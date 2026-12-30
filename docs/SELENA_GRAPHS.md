@@ -40,7 +40,10 @@ camera controls and closes after 120 frames.
 [Parallax](../examples/selena/stream/scene.sel) animates 16,384 manta rays
 in 32 schools. The GPU moves each ray, culls by viewing frustum and projected
 size, compacts the visible poses and picks four detail pages. The material
-deforms the fins and tail. A final pass adds water, light and depth haze.
+deforms the fins and tail and adjusts the normals as they bend. Light patterns
+move across the skin in world space. Water absorbs each color at a different
+rate. The water pass writes the linear composite to `beauty`. A separate
+display pass adds bloom, grades the colors, applies AgX and dithers the result.
 
 Run these commands from the Kuda checkout or an unpacked native kit. Use
 a new asset directory and new HTML files.
@@ -72,6 +75,29 @@ moved and animated frames and saves a snapshot. The native example feeds
 pages from memory between renders. The browser example exercises live
 network delivery.
 
+### Export an ungraded frame
+
+On an Apple Silicon Mac, choose a new filename and run the example from
+the project root. The first command takes a sharp frame at time zero.
+The second averages eight poses around the one-second mark.
+
+```sh
+kuda run examples/selena/stream -- --exr ray.exr
+kuda run examples/selena/stream -- --exr flight.exr 24 8
+```
+
+The optional frame number runs from 0 through 1439 at 24 fps. Choose
+1 through 16 samples. With more than one, the camera opens for 1/48 of
+a second, centered on the requested frame. At frame zero the shutter
+wraps around the 60-second loop. If a sample needs different meshes,
+the renderer loads them and redraws at the same time before adding it
+to the exposure.
+
+The 1536 × 1536 [OpenEXR](SELENA_FILM.md#capture-a-linear-hdr-pass-on-metal)
+stores scene-linear B, G and R as 32-bit floats. Values above 1 survive.
+The browser and PNG preview include the display pass. Use the EXR to
+set your own exposure and grade.
+
 ### Cull a million animated instances
 
 Use the same geometry, camera and shading passes with the
@@ -84,7 +110,8 @@ kuda run scripts/selena_serve -- reef/wide.html reef/geometry.bin 8080
 
 Stop the earlier preview first, or choose another port. For an offline
 copy, switch to `--pages`. Use `--verify-wide` in place of `--verify` for
-the corresponding offscreen Metal check.
+the corresponding offscreen Metal check. Use `--exr-wide` in place of
+`--exr` to capture the larger scene.
 
 The virtual population is 1,048,576. A compute pass tests 16,384 pairs of
 opposite clusters, each cluster containing 32 swimmers. It can reject
@@ -96,7 +123,9 @@ the frustum and those with projected radius below about 1.13 pixels at
 depends on the camera and time.
 
 The larger graph keeps the same four geometry slots. It reserves more
-storage for cluster lengths, compacted poses and draw inputs. Inspect
+storage for cluster lengths, compacted poses and draw inputs. Both graphs
+reserve 45 MiB for render targets. Their declared resource budgets are
+48 MiB and 72 MiB respectively. Inspect
 both allocations with `kuda selena --plan examples/selena/stream/wide.sel`
 and the canvas counters described below.
 

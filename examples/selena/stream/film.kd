@@ -1,0 +1,180 @@
+pkg parallax
+
+import (
+    std.selena
+    std.text
+    std.wire
+)
+
+const (
+    filmSide: usize = 1536
+    filmPixels: usize = filmSide * filmSide
+    filmRate: usize = 24
+    filmFrames: usize = 60 * filmRate
+    shutterLimit: usize = 16
+)
+
+struct Exposure {
+    path: str,
+    frame: usize,
+    samples: usize,
+}
+
+func exposure(args: []str) -> Exposure {
+    if args.len < 1 || args.len > 3 || args[0].len == 0 || args[0].starts_with("-") {
+        return Exposure.{  }
+    }
+    var shot = Exposure.{ path: args[0], samples: 1 }
+    if args.len >= 2 {
+        let frame = text.ParseUint(args[1].bytes())
+        if frame.err != 0 || frame.val >= filmFrames as u64 {
+            return Exposure.{  }
+        }
+        shot.frame = frame.val as usize
+    }
+    if args.len == 3 {
+        let samples = text.ParseUint(args[2].bytes())
+        if samples.err != 0 || samples.val == 0 || samples.val > shutterLimit as u64 {
+            return Exposure.{  }
+        }
+        shot.samples = samples.val as usize
+    }
+    return shot
+}
+
+// A 180-degree shutter covers half a frame centered on the requested
+// timestamp. The midpoints are symmetric. One sample is exactly on time.
+// Frame zero straddles the beginning of the 60-second camera cycle.
+func shutterTime(shot: &Exposure, sample: usize) -> f64 {
+    let center = ((sample as f64) + 0.5) / (shot.samples as f64) - 0.5
+    var time = ((shot.frame as f64) + 0.5 * center) / (filmRate as f64)
+    if time < 0.0 {
+        time += 60.0
+    }
+    return time
+}
+
+// A single half-float readback fits in the scratch space used for the
+// final FLOAT scanlines, header and row offsets. Only the RGB sum persists.
+var filmScratch: [filmPixels * 12 + filmSide * 16 + 512]u8
+
+var filmSum: [filmPixels * 3]f32
+
+func integrate(raw: []u8, mut sum: []mut f32, first: bool) -> bool {
+    if raw.len == 0 || raw.len % 8 != 0 || sum.len != 3 * (raw.len / 8) {
+        return false
+    }
+    var row: [filmSide * 3]f32
+    var at: usize
+    while at < sum.len {
+        let n = math.min(row.len, sum.len - at)
+        let start = at / 3 * 8
+        if !selena.UnpackRGBA16Float(raw[start..start + n / 3 * 8], true, row[..n]) {
+            return false
+        }
+        for i in 0..n {
+            if first {
+                sum[at + i] = row[i]
+            } else {
+                sum[at + i] += row[i]
+            }
+        }
+        at += n
+    }
+    return true
+}
+
+func resolveExposure(mut sum: []mut f32, samples: usize) -> f32 {
+    var peak = 0.0f32
+    for i in 0..sum.len {
+        sum[i] /= samples as f32
+        peak = math.max(peak, sum[i])
+    }
+    return peak
+}
+
+// Compare the table actually bound to the graph against its feedback.
+// The same four meshes often satisfy several consecutive shutter samples.
+func resident(directory: &selena.MeshPages, requested: []u32) -> bool {
+    if !validSlots(requested) {
+        return false
+    }
+    for slot in 0..slots {
+        let id = (requested[slot] as usize) - 1
+        let first = directory.baseIndices + directory.slotIndices * slot
+        var mapping = wire.NewByteReader(heap.table[id * 8..])
+        if wire.ReadU32LE(&mut mapping) as usize != first || wire.ReadU32LE(&mut mapping) as usize != directory.pages[id].indices {
+            return false
+        }
+    }
+    return true
+}
+
+func filmSample(directory: &selena.MeshPages, population: u32, view: []u8) -> bool uses /gpu:rw, /io/stderr:wo {
+    let v = 32 * (directory.baseVertices + slots * directory.slotVertices)
+    let ix = 4 * (directory.baseIndices + slots * directory.slotIndices)
+    let frame = selena.GraphFrame.{ width: side, height: side, vertices: heap.vertices[..v], indices: heap.indices[..ix] }
+    let inputs = [selena.GraphBinding.{ name: "view", bytes: view }, selena.GraphBinding.{ name: "pages", bytes: heap.table[..] }]
+    var feedback: [64]u8
+    var words: [16]u32
+    var initial: [16]u32
+    // Both attempts use the exact same view and simulation time. Never
+    // blend the provisional frame into the exposure when a page changes.
+    for attempt in 0..2 {
+        let result = selena.RenderGraphTexture(&program, data[..], &frame, inputs[..], "beauty", filmScratch[..filmPixels * 8], feedback[..])
+        if result.err != 0 {
+            eprintln("Cannot read the linear beauty texture. {}", selena.GraphMessage(result.err))
+            return false
+        }
+        var reader = wire.NewByteReader(feedback[..])
+        for i in 0..16 {
+            words[i] = wire.ReadU32LE(&mut reader)
+            if attempt == 1 && i != 4 && i != 5 && initial[i] != words[i] {
+                return false
+            }
+        }
+        if words[0] != 1 || words[1] != population || words[2] == 0 || words[2] > population || words[3] != population - words[2] || words[6] > words[2] || words[7] < slots as u32 || words[7] > pageCount as u32 || words[7] > words[6] {
+            return false
+        }
+        if resident(directory, words[8..12]) {
+            return words[4] >= slots as u32 && words[4] <= words[6] && words[5] == words[2] - words[4]
+        }
+        if attempt != 0 || !deliver(directory, words[8..12]) {
+            return false
+        }
+        initial = words
+    }
+    return false
+}
+
+func capture(proxy: selena.MeshPage, length: usize, wide: bool, shot: &Exposure) -> bool uses /fs:rw, /gpu:rw, /io/stdout:wo, /io/stderr:wo {
+    let population = if wide {
+        1048576u32
+    } else {
+        16384u32
+    }
+    var directory: selena.MeshPages
+    var out: selena.GraphOutput
+    var view: [144]u8
+    if !pin(proxy, length, &mut directory) || !compileScene(&mut out, wide) || !selena.GraphDefaults(&program, data[..], "view", view[..]) {
+        eprintln("Cannot prepare the EXR shot. Run from the Kuda root. {}", out.message[..out.messageBytes].as_str())
+        return false
+    }
+    for i in 0..shot.samples {
+        if !Animate(shutterTime(shot, i), 0.0, 0.0, 1.0, view[..]) || !filmSample(&directory, population, view[..]) || !integrate(filmScratch[..filmPixels * 8], filmSum[..], i == 0) {
+            eprintln("Expected a finite HDR frame and a settled page table at sample {}.", i + 1)
+            return false
+        }
+    }
+    let peak = resolveExposure(filmSum[..], shot.samples)
+    let names = ["B", "G", "R"]
+    let n = selena.EncodeExr(filmSide, filmSide, names[..], filmSum[..], filmScratch[..])
+    if n == 0 || !writeNew(shot.path, filmScratch[..n]) {
+        eprintln("Cannot save EXR. Supply a new writable file.")
+        return false
+    }
+    var digits: [32]u8
+    let value = text.FormatF64(peak as f64, 4, false, 0, 32, digits[..]) ?? b"unknown"
+    println("Wrote {} bytes to {}. {}x{} scene-linear EXR, frame {}, samples {}, peak channel {}.", n, shot.path, filmSide, filmSide, shot.frame, shot.samples, value.as_str())
+    return true
+}

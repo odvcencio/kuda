@@ -6,6 +6,11 @@ Keep the floating-point OpenEXR as your linear master. Use
 
 ## Capture a linear HDR pass on Metal
 
+For a working example, run
+`kuda run examples/selena/stream -- --exr flight.exr 24 8` on Apple Silicon.
+[Parallax](SELENA_GRAPHS.md#export-an-ungraded-frame) integrates eight
+shutter samples before encoding the frame.
+
 Keep the scene in an internal `rgba16float` target named `beauty`. Write
 linear RGB to it, then tone map it in a separate pass for the display.
 With `std.selena` imported as `film`, the following code reads the target
