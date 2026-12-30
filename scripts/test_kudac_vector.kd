@@ -887,6 +887,79 @@ func vectorFacts(source: str, option: str, want: usize) -> bool uses /proc:exec,
     return false
 }
 
+// A Haswell build can be inspected even on a machine without AVX2.
+// This program has no other operation that uses a YMM register.
+func hasUpperClear(source: str, cpu: str, expected: bool) -> bool uses /proc:exec, /fs:rw {
+    guard build(source, cpu, "--simd=auto") == 0 else {
+        return false
+    }
+    let fd = fs.open_ro(path("program"))
+    guard fd.err == 0 else {
+        return false
+    }
+    defer fs.close(fd.val)
+    let data = fs.pread(fd.val, 0 as u64, output[..])
+    guard data.err == 0 && data.val < output.len else {
+        return false
+    }
+    for i in 2..data.val {
+        if output[i - 2] == 0xc5u8 && output[i - 1] == 0xf8u8 && output[i] == 0x77u8 {
+            return expected
+        }
+    }
+    return !expected
+}
+
+func eightLanes() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let arithmetic = """
+        pkg t
+        var values: [34]f32
+        @inline(never)
+        func work(scale: f32) {
+            for i in 0..8 {
+                let x = math.sqrt(values[i + 2]) * scale
+                let y = values[i + 10]
+                var low = y
+                var high = y
+                if x < y { low = x }
+                if x > y { high = x }
+                values[i + 18] = (x + y) / 2.0f32 - 1.0f32
+                values[i + 26] = high - low
+            }
+        }
+        func main() uses /io/stdout:wo {
+            for i in 0..8 {
+                values[i + 2] = ((i + 1) * (i + 1)) as f32
+                values[i + 10] = 8.0
+            }
+            work(2.0)
+            for i in 0..8 { println("{} {}", values[i + 18] as i32, values[i + 26] as i32) }
+        }
+        """
+    let want = "4 6\n5 4\n6 2\n7 0\n8 2\n9 4\n10 6\n11 8\n"
+    slowOnArm = mirOnly(1)
+    check("eight lanes at a shared nonzero offset", arithmetic, mirOnly(1), 0, want)
+    slowOnArm = 0
+    if !mac && !direct {
+        verdict("eight lanes agree with scalar on the host CPU", agree("eight lanes", arithmetic, "--cpu=native", 0, want))
+        verdict("only the Haswell build uses YMM registers", hasUpperClear(arithmetic, "--cpu=haswell", true) && hasUpperClear(arithmetic, "--cpu=generic", false))
+        verdict("eight lanes respect scalar mode", counted("eight lanes", arithmetic, "--simd=scalar", 0))
+    }
+    check("eight lanes with a four-element dependency stay scalar", """
+        pkg t
+        var a: [12]f32
+        @inline(never)
+        func work() {
+            for i in 0..8 { a[i + 4] = a[i] + 1.0f32 }
+        }
+        func main() uses /io/stdout:wo {
+            a[3] = 5.0
+            work()
+            println("{} {}", a[8] as i32, a[11] as i32)
+        }
+        """, 0, 0, "2 7\n")
+}
+
 // Four independent f32 lanes can share an XMM register. Check the
 // scalar switch separately from the proof switch used by check().
 func fourLanes() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
@@ -1038,6 +1111,7 @@ func both() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         direct = way
         types()
         fourLanes()
+        eightLanes()
         forms()
         ends()
         edges()
