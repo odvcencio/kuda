@@ -110,11 +110,15 @@ func main() uses /fs:rw, /proc:exec, /io/stdout:wo {
     let root = "/tmp/kuda_wasm_lift_test"
     let kd_dir = "/tmp/kuda_wasm_lift_test/kd_out"
     let mvp_dir = "/tmp/kuda_wasm_lift_test/mvp_out"
+    let zig_dir = "/tmp/kuda_wasm_lift_test/zig_out"
+    let mf_dir = "/tmp/kuda_wasm_lift_test/mf_out"
     let neg_dir = "/tmp/kuda_wasm_lift_test/neg_out"
     let rm_init: [3]str = ["rm", "-rf", root]
     let _ = proc.run("/usr/bin/env", rm_init, b"", out_buf, &mut out_len, 30000)
     assert(fs.mkdir_all(kd_dir).err == 0)
     assert(fs.mkdir_all(mvp_dir).err == 0)
+    assert(fs.mkdir_all(zig_dir).err == 0)
+    assert(fs.mkdir_all(mf_dir).err == 0)
     assert(fs.mkdir_all(neg_dir).err == 0)
     // ── 1) Real Kuda --target=wasm32 -> --from-wasm --target=gopkg ────────────
     let kd_src = """
@@ -474,6 +478,172 @@ func TestWasmLiftAsmOOBSafety(t *testing.T) {
 }
 """
     assert(fs.write_file("/tmp/kuda_wasm_lift_test/mvp_out/wlmvp_asm_oob_test.go", str.as_bytes(mvp_asm_oob)).val == mvp_asm_oob.len)
+    // ── 2b) Real zig C->wasm32 (helper call + active Data LUT at 0x100000) ───
+    let zig_hex = "0061736d01000000010c0260027f7f017f60017f017f030302000105030100110609017f01418080c0000b071902066d656d6f727902000c706f70636f756e745f62756600000a5b023701017f41002102024020014101480d00034020002d000010818080800020026a2102200041016a21002001417f6a22010d000b0b20020b21002000410476418080c080006a2d00002000410f71418080c080006a2d00006a0b0b190100418080c0000b1000010102010202030102020302030304"
+    let zig_len = hex_decode(zig_hex)
+    let zig_wasm = "/tmp/kuda_wasm_lift_test/zig_pop.wasm"
+    assert(fs.write_file(zig_wasm, bin_buf[0..zig_len]).val == zig_len)
+    var lift_zig: [9]str = [kuda_bin, "build", "--from-wasm", "--target=gopkg", "-pkg", "wlzig", "-o", zig_dir, zig_wasm]
+    run_env(lift_zig, "kuda build --from-wasm (zig C->wasm32)")
+    var read_zig_s: [2]str = ["cat", "/tmp/kuda_wasm_lift_test/zig_out/wlzig_amd64.s"]
+    run_env(read_zig_s, "cat wlzig_amd64.s")
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmPopcountBuf(SB), NOSPLIT")))
+    let zig_test = """
+package wlzig
+
+import (
+	"math/bits"
+	"math/rand"
+	"testing"
+)
+
+func TestZigPopcountLiftParity(t *testing.T) {
+	if InitData(make([]byte, 16)) {
+		t.Fatal("expected InitData to reject undersized mem")
+	}
+	memAsm := make([]byte, 1048576+4096)
+	memPure := make([]byte, 1048576+4096)
+	if !InitData(memAsm) || !InitData(memPure) {
+		t.Fatal("InitData failed on valid mem")
+	}
+	rng := rand.New(rand.NewSource(7))
+	for trial := 0; trial < 300; trial++ {
+		ln := rng.Intn(256)
+		off := rng.Intn(4096)
+		want := 0
+		for i := 0; i < ln; i++ {
+			b := byte(rng.Intn(256))
+			memAsm[off+i] = b
+			memPure[off+i] = b
+			want += bits.OnesCount8(b)
+		}
+		if got := PopcountBuf(int32(off), int32(ln), memAsm); got != int32(want) {
+			t.Fatalf("PopcountBuf trial %d: got %d want %d", trial, got, want)
+		}
+		if got := PureGoPopcountBuf(int32(off), int32(ln), memPure); got != int32(want) {
+			t.Fatalf("PureGoPopcountBuf trial %d: got %d want %d", trial, got, want)
+		}
+	}
+}
+"""
+    assert(fs.write_file("/tmp/kuda_wasm_lift_test/zig_out/wlzig_test.go", str.as_bytes(zig_test)).val == zig_test.len)
+    // ── 2c) Multi-fn 2-level inline + mutable global + immutable global + active Data + select(bool)
+    let mf_hex = "0061736d01000000010c0260017f017f60027f7f017f030504000101010503010001060c027f014180200b7f00410d0b071f020d737461636b5f6c75745f73756d00020b73656c6563745f626f6f6c00030a8d01043b01027f20004100480440417f0f0b230041046b2202240020022000410f712d004020016a360200200228020023016a2101200241046a240020010b09002000200110006a0b3501027f410021024100210302400340200320014e0d012002200020036a2c000010012102200341016a21030c000b0b200223006a0b0f0020002001484109200020014a1b0b0b17010041c0000b1003010401050902060503050809070903"
+    let mf_len = hex_decode(mf_hex)
+    let mf_wasm = "/tmp/kuda_wasm_lift_test/multifn.wasm"
+    assert(fs.write_file(mf_wasm, bin_buf[0..mf_len]).val == mf_len)
+    var lift_mf: [9]str = [kuda_bin, "build", "--from-wasm", "--target=gopkg", "-pkg", "wlmf", "-o", mf_dir, mf_wasm]
+    run_env(lift_mf, "kuda build --from-wasm (multifn+globals+data)")
+    var read_mf_s: [2]str = ["cat", "/tmp/kuda_wasm_lift_test/mf_out/wlmf_amd64.s"]
+    run_env(read_mf_s, "cat wlmf_amd64.s")
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmStackLutSum(SB), NOSPLIT")))
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmSelectBool(SB), NOSPLIT")))
+    let mf_test = """
+package wlmf
+
+import (
+	"math/rand"
+	"testing"
+)
+
+var refLUT = [16]int32{3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3}
+
+func refStackLutSum(data []byte) int32 {
+	acc := int32(0)
+	for _, raw := range data {
+		b := int32(int8(raw))
+		if b < 0 {
+			acc += -1
+		} else {
+			acc += refLUT[b&15] + 13
+		}
+	}
+	return acc + 4096
+}
+
+func TestMultiFnGlobalsDataParity(t *testing.T) {
+	if InitData(make([]byte, 64)) {
+		t.Fatal("expected InitData to reject undersized mem")
+	}
+	memAsm := make([]byte, 65536)
+	memPure := make([]byte, 65536)
+	if !InitData(memAsm) || !InitData(memPure) {
+		t.Fatal("InitData failed")
+	}
+	rng := rand.New(rand.NewSource(123))
+	for trial := 0; trial < 300; trial++ {
+		ln := rng.Intn(64)
+		off := 128 + rng.Intn(1024)
+		for i := 0; i < ln; i++ {
+			b := byte(rng.Intn(256))
+			memAsm[off+i] = b
+			memPure[off+i] = b
+		}
+		want := refStackLutSum(memAsm[off : off+ln])
+		if got := StackLutSum(int32(off), int32(ln), memAsm); got != want {
+			t.Fatalf("StackLutSum trial %d: got %d want %d", trial, got, want)
+		}
+		if got := PureGoStackLutSum(int32(off), int32(ln), memPure); got != want {
+			t.Fatalf("PureGoStackLutSum trial %d: got %d want %d", trial, got, want)
+		}
+		a := int32(rng.Intn(20) - 10)
+		b := int32(rng.Intn(20) - 10)
+		wantSel := int32(9)
+		if a > b {
+			wantSel = 0
+		}
+		if got := SelectBool(a, b); got != wantSel {
+			t.Fatalf("SelectBool(%d,%d) = %d want %d", a, b, got, wantSel)
+		}
+		if got := PureGoSelectBool(a, b); got != wantSel {
+			t.Fatalf("PureGoSelectBool(%d,%d) = %d want %d", a, b, got, wantSel)
+		}
+	}
+}
+"""
+    assert(fs.write_file("/tmp/kuda_wasm_lift_test/mf_out/wlmf_test.go", str.as_bytes(mf_test)).val == mf_test.len)
+    // ── 2d) Inlined callee unwind across unwrapped outer block + wrapped loop ─
+    let unw_dir = "/tmp/kuda_wasm_lift_test/unw_out"
+    assert(fs.mkdir_all(unw_dir).err == 0)
+    let unw_hex = "0061736d0100000001060160017f017f030504000000000724020f746573745f756e77696e645f72657400020e746573745f756e77696e645f627200030a6a042801017f02404100210103402001200046044041070f0b200141016a22014105480d000b0b41e3000b2901017f024041002101034020012000460440412a0c030b200141016a22014105480d000b0b41d8000b0a002000100041e4006a0b0a002000100141c8016a0b"
+    let unw_len = hex_decode(unw_hex)
+    let unw_wasm = "/tmp/kuda_wasm_lift_test/unwind.wasm"
+    assert(fs.write_file(unw_wasm, bin_buf[0..unw_len]).val == unw_len)
+    var lift_unw: [9]str = [kuda_bin, "build", "--from-wasm", "--target=gopkg", "-pkg", "wlunw", "-o", unw_dir, unw_wasm]
+    run_env(lift_unw, "kuda build --from-wasm (inline unwind)")
+    var read_unw_s: [2]str = ["cat", "/tmp/kuda_wasm_lift_test/unw_out/wlunw_amd64.s"]
+    run_env(read_unw_s, "cat wlunw_amd64.s")
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmTestUnwindRet(SB), NOSPLIT")))
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmTestUnwindBr(SB), NOSPLIT")))
+    let unw_test = """
+package wlunw
+
+import "testing"
+
+func TestInlineCalleeUnwindParity(t *testing.T) {
+	for n := int32(-2); n <= 8; n++ {
+		wantRet := int32(199)
+		wantBr := int32(288)
+		if n >= 0 && n < 5 {
+			wantRet = 107
+			wantBr = 242
+		}
+		if got := TestUnwindRet(n); got != wantRet {
+			t.Fatalf("TestUnwindRet(%d) = %d, want %d", n, got, wantRet)
+		}
+		if got := PureGoTestUnwindRet(n); got != wantRet {
+			t.Fatalf("PureGoTestUnwindRet(%d) = %d, want %d", n, got, wantRet)
+		}
+		if got := TestUnwindBr(n); got != wantBr {
+			t.Fatalf("TestUnwindBr(%d) = %d, want %d", n, got, wantBr)
+		}
+		if got := PureGoTestUnwindBr(n); got != wantBr {
+			t.Fatalf("PureGoTestUnwindBr(%d) = %d, want %d", n, got, wantBr)
+		}
+	}
+}
+"""
+    assert(fs.write_file("/tmp/kuda_wasm_lift_test/unw_out/wlunw_test.go", str.as_bytes(unw_test)).val == unw_test.len)
     var t1: [8]str = ["env", "-C", root, "CGO_ENABLED=0", "go", "test", "-v", "./..."]
     run_env(t1, "go test -v amd64 .s")
     var t2: [9]str = ["env", "-C", root, "CGO_ENABLED=0", "go", "test", "-tags", "purego", "./..."]
@@ -487,12 +657,16 @@ func TestWasmLiftAsmOOBSafety(t *testing.T) {
     expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_ver.wasm", "0061736d02000000", neg_dir, "bad version")
     expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_noexp.wasm", "0061736d010000000105016000017f030201000a0601040041000b", neg_dir, "no exports")
     expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_f32.wasm", "0061736d010000000105016000017f03020100070501016600000a0c010a0043000000001a41000b", neg_dir, "f32 opcode")
-    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_call.wasm", "0061736d010000000105016000017f03020100070501016600000a0601040010000b", neg_dir, "call opcode")
-    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_glob.wasm", "0061736d010000000105016000017f03020100070501016600000a0601040023000b", neg_dir, "global.get opcode")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_call.wasm", "0061736d010000000105016000017f03020100070501016600000a0601040010000b", neg_dir, "recursive call")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_glob_oob.wasm", "0061736d010000000105016000017f03020100070501016600000a0601040023000b", neg_dir, "global index out of range")
     expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_grow.wasm", "0061736d010000000105016000017f030201000503010001070501016600000a08010600410140000b", neg_dir, "memory.grow opcode")
     expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_mval.wasm", "0061736d010000000106016000027f7f03020100070501016600000a08010600410041010b", neg_dir, "multi-value result")
     expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_imp.wasm", "0061736d01000000010401600000020701016501660000", neg_dir, "import section")
-    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_data.wasm", "0061736d010000000105016000017f0302010005030100010b07010041000b0141070501016600000a0601040041000b", neg_dir, "non-empty data section")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_pdata.wasm", "0061736d010000000105016000017f030201000503010001070501016600000a0601040041000b0b0401010141", neg_dir, "passive data segment")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_expg.wasm", "0061736d010000000105016000017f030201000606017f0141000b07090201660000016703000a0601040023000b", neg_dir, "exported mutable global")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_setimmg.wasm", "0061736d010000000105016000017f030201000606017f0041000b070501016600000a0a0108004101240041000b", neg_dir, "set immutable global")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_sleb32.wasm", "0061736d010000000105016000017f03020100070501016600000a0a0108004180808080700b", neg_dir, "non-canonical sleb32")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_sleb64.wasm", "0061736d010000000105016000017e03020100070501016600000a0f010d0042808080808080808080010b", neg_dir, "non-canonical sleb64")
     let rm_end: [3]str = ["rm", "-rf", root]
     let _ = proc.run("/usr/bin/env", rm_end, b"", out_buf, &mut out_len, 30000)
     println("ALL WASM LIFT TESTS PASSED")

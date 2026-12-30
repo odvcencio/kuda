@@ -7,7 +7,7 @@ This page is for people who change the compiler, the library or the docs in this
 - A Linux/amd64 machine and Git.
 - A `kuda` binary. The [README](README.md) says how to install one. The compiler is written in Kuda, so it takes a compiler to build the compiler.
 
-Nothing else is needed to build and check the compiler. Some test suites use more tools, for example Bubblewrap, or QEMU for Linux/arm64 programs. The comment at the top of each suite in `scripts/` says what it uses.
+Nothing else is needed to build and check the compiler. Some test suites use more tools, for example Bubblewrap, or QEMU for Linux/arm64 programs. The comment at the top of most suites in `scripts/` says what they use.
 
 ## Build and check a change
 
@@ -24,6 +24,8 @@ Run these from the top folder of a checkout. `KUDA_BIN` must be an absolute path
    ```sh
    "$KUDA_BIN" run build.kd -- build
    ```
+
+   The task compiles the compiler with `KUDA_BIN` and again with the result, and compares the two. If `KUDA_BIN` is another version, such as the newest release, it compiles a third time and compares the last two. `compiler rebuild mismatch` means that your change makes the compiler write other bytes each time.
 
 3. Check each file and package that you changed.
 
@@ -89,6 +91,9 @@ The script needs user namespaces of the Linux kernel. If the kernel refuses them
 | Seals, the sandbox and private namespaces | `test_kudac_seal.kd`, `test_kudac_cell.kd`, `test_kudac_namespace.kd` |
 | Tasks, channels and the network | `test_kudac_net_wakeup.kd`, `test_kudac_uring.kd` |
 | Another platform | `test_kudac_arm64.kd`, `test_kudac_darwin.kd`, `test_kudac_windows.kd` |
+| Kuda Markup (`.kdm`) | `test_kudac_markup.kd`, `test_kudac_kdm_tools.kd` |
+
+[The map of the compiler](kudac/README.md#suites) lists the other suites.
 
 ## Rules for every change
 

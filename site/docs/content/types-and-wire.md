@@ -80,6 +80,7 @@ func main() uses /io/stdout:wo {
 - The smallest number divided by `-1` is itself, because the result wraps.
 - A cast between integers keeps the low bits. A cast from floating point drops the fraction and stops at the limits of the type.
 - A conversion that could lose something needs a cast. Without `as`, a `u64` in a `u16` is the error `KD2402`.
+- `%` also works on floating point, with the sign of the left number: `7.5 % 2.0` is `1.5`.
 
 The [Specification](/docs/spec) says which operator comes first.
 
@@ -106,6 +107,30 @@ In the first line the division happens in `f64`. In the second it happens in int
 
 A result that is not a number (NaN) can have either sign: amd64 and arm64 differ. Do not compare the bits of a NaN between machines.
 
+### Constants
+
+The compiler computes a constant exactly, and the result must fit its type. A constant can also hold a table:
+
+```kuda
+pkg main
+
+const Base = 3
+
+const Half: i64 = -Base / 2
+
+const Weights: [4]u32 = [1, 2, 1 << 4, 99]
+
+func main() uses /io/stdout:wo {
+    println("{Half} {} {Weights[2]}", -Base < 0)
+}
+```
+
+```text
+-1 true 16
+```
+
+A constant that is too large for its type, such as `const X: u64 = 1 << 64`, is the error `KD2004`. A constant below zero needs a type. The manual has [all rules for constants](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#constants-and-float-output).
+
 ## Times and sizes
 
 ```kuda
@@ -124,7 +149,7 @@ func main() uses /io/stdout:wo {
 65536 bytes
 ```
 
-The units are `ns`, `us`, `ms`, `s`, `m` and `h` for a time. For a size they are `B`, `KiB`, `MiB` and `GiB` in steps of 1024, and `KB`, `MB` and `GB` in steps of 1000. An amount such as `$2.50` is a `Money`. Two different units do not mix: to add a `Duration` to a `Bytes`, or to pass one for the other, is the error `KD2101`. A bare number is still accepted as an argument, so write the unit.
+The units are `ns`, `us`, `ms`, `s`, `m` and `h` for a time. For a size they are `B`, `KiB`, `MiB` and `GiB` in steps of 1024, and `KB`, `MB` and `GB` in steps of 1000. An amount such as `$2.50` is a `Money`. Two different units do not mix: to add a `Duration` to a `Bytes`, or to pass one for the other, is the error `KD2101`. A bare number is still accepted as an argument, so write the unit. A variable of such a type cannot be multiplied: take its number first, as in `wait.as_u64() * 2`.
 
 ## Arrays and slices
 
@@ -181,6 +206,8 @@ the piano is at 3
 
 `s.bytes()` gives the bytes, and `data.as_str()` reads bytes as text. Neither makes a copy. `b"KUDA"` is a slice of bytes from the start.
 
+`==` and `<` compare two texts byte by byte. To put a text together, write it into a buffer with `format`, as the [Language tour](/docs/tour) shows.
+
 ## Structs with a fixed layout
 
 The compiler places the fields of an ordinary struct. Choose the layout yourself with an attribute:
@@ -192,7 +219,7 @@ The compiler places the fields of an ordinary struct. Choose the layout yourself
 
 A field with an order in its type, such as `u32be`, reads and writes like any other number. The compiler swaps the bytes where it must.
 
-`kuda explain` prints the layout of every struct in a file, or in a package if you name its folder:
+`kuda explain` prints the capabilities, the structs and the cost of the functions of a file, or of a package if you name its folder. For the struct above it says:
 
 ```sh
 kuda explain packet.kd
@@ -232,7 +259,7 @@ func main() uses /io/stdout:wo {
 Write is 5 in 1 byte
 ```
 
-The type after the name sets the size. Without it an enum has 4 bytes. [Errors and recovery](/docs/errors-and-recovery) shows enums that carry data.
+The type after the name sets the size. Without it an enum has 4 bytes. The [Language tour](/docs/tour) shows an enum that carries data, and [Errors and recovery](/docs/errors-and-recovery) uses such enums as errors. An enum with data needs a tag and room for its largest case, so `enum Shape { Dot, Circle(i64) }` has 16 bytes.
 
 ## Facts that you can ask for
 

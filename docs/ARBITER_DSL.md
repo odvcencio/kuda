@@ -1,6 +1,6 @@
 # Arbiter rules
 
-Kuda once had a command, `kuda arb`, that compiled rule files (`.arb`) of the Arbiter project. It was removed in v0.12.0, together with its package and its tools for editors. This compiler reads no `.arb` files.
+Kuda once had a command, `kuda arb`, that compiled rule files (`.arb`) of the Arbiter project. It was removed in v0.12.0, together with its package and its tools for editors, so v0.11.0 is the last release that has it. This compiler reads no `.arb` files.
 
 ## Write the rules in Kuda
 
@@ -57,7 +57,7 @@ tests=2 passed=2 failed=0
 ```
 
 - Keep money in whole cents. `std.decimal` has fees, discounts and shares that report an overflow.
-- `Decide` has no `uses` row, so the compiler guarantees that a decision reads no file, no clock and no network.
+- The row of `main` names only `/io/stdout:wo`, so no part of this program can read a file, the clock or the network, and `Decide` is a part of it. The compiler checks this for the whole program. It does not find every such call when it looks at `Decide` alone: see [paths and modes](SPEC.md#41-paths-and-modes).
 - Nothing proves that two rules do not contradict each other. Write a test for each pair that matters.
 
 [What Kuda checks, proves and tests](VERIFICATION.md) has more on tests and on state machines. The measurements of the old rule compiler are in [Benchmarks](../BENCHMARKS.md).

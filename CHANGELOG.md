@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The native kits include the Parallax streaming scene and the local geometry server. The WebGPU checker exercises full-heap replacement, cancellation and recovery. The player now releases the response reader when delivery fails or the camera cancels a request.
+- `std.factotum` Vault primitives: Shamir Secret Sharing over GF(256) (`0x11b` polynomial: `ShamirSplit`, `ShamirSplitRand`, `ShamirCombine`, `ShareToHex`, `ShareFromHex`), ChaCha20-Poly1305 MEK wrapping and encrypted-at-rest secret storage (`WrapKey`, `UnwrapKey`, `EncryptSecretAtRest`, `DecryptSecretAtRest`), 4-version Transit encryption, rotation, and rewrap (`VaultPutVersion`, `VaultRotate`, `VaultLatestVersion`, `VaultTransitEncrypt`, `VaultTransitDecrypt`, `VaultTransitRewrap`), and scoped lease/TTL policy filtering (`PolicyScope`, `PolicyInit`, `PolicyAllowName`, `PolicyAllows`, `HandleFrameScoped`).
+- `kuda.toml` capability ceiling and lockfile support for `/factotum:ro`, `/factotum:rw`, and `/factotum:ctl` (`PKG_CAP_FACTOTUM_*` in `kudac/pkg.kd` and `kudac/standalone/lock.kd`), fixing `KD4202` rejections when declaring `allow = ["/factotum:ctl", ...]`.
+- `std.plan9.P9_DOTL_CREAT` alias (`64`, matching `P9_DOTL_CREATE`).
+
+### Fixed
+
+- `scripts/selfhost_native.kd` now isolates `diagnostic()` test fixtures under `<output>/diag` and unlinks each fixture after checking so sibling files sharing a package name cannot interfere during `kuda verify`.
+
 - First-class `/factotum` capability (`SEMA_USE_FACTOTUM`, path bit `2048u64`, `Allowed.factotum` in `cell-run`, `SealInfo.Factotum` in `std.plan9.VerifyElfSeal`), `AF_UNIX`-only runtime bridge (`factotum.dial_unix`/`read`/`write`/`close` on Linux amd64/arm64, macOS arm64 libSystem, and Windows stubs), and the new `std.factotum` stdlib module (`Vault` with HMAC-SHA256, ChaCha20-Poly1305 AEAD, metadata-only JSON, byte-zeroing wipe, and secret scrubbing; pure 9P2000.L `HandleFrame` server and `ServeConn`; and zero-ambient-secret `ClientDialUnix` client requiring only `/factotum:ctl, /clock:ro` with zero `/net`, `/env`, or `/fs`).
 - `std.plan9` now also exports `Tstatfs`/`Rstatfs` (`8`/`9`), `Tlcreate`/`Rlcreate` (`14`/`15`), `Tmkdir`/`Rmkdir` (`72`/`73`), `Tunlinkat`/`Runlinkat` (`76`/`77`) wire codecs and the reusable zero-GC `ExportDir` host-directory 9P2000.L handler (`ExportDirState`, `ExportDirInit`, `ExportDirHandleFrame`) with strict path-traversal rejection and read-only gating.
 - `std.plan9` now provides the complete 9P2000.L message/flag/errno constant set, a pure zero-allocation wire codec (`VersionMsg`, `AttachReq`, `WalkReq`/`WalkResp`, `LopenReq`/`RlopenResp`, `GetattrReq`/`Attr` with exact 153-byte `v9fs`-compatible payload, `ReadReq`/`Rread`, `WriteReq`/`Rwrite`, `ReaddirReq`/`Rreaddir` with `AppendDirent`/`ReadDirent`, `Tclunk`/`Rclunk`, `Tflush`/`Rflush`, `Rlerror`), a 64-slot fixed-slab `FidTable`, a fail-closed ELF64 `.kuda.seal` verifier (`VerifyElfSeal`) matching `kudac/standalone/cell.kd`, and a thin TCP/`AF_UNIX` framing transport and client (`ReadFrame`, `WriteFrame`, `ClientDial`, `ClientHandshake`, `ClientWalk`, `ClientOpen`, `ClientGetattr`, `ClientRead`, `ClientWrite`, `ClientReaddir`, `ClientClunk`, `ClientReadFile`, `ClientWriteFile`). All previous exports remain compatible.
@@ -69,9 +78,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kuda build --direct` generates code without the MIR optimizer, as `--mir=off` does.
 - `std.selena.RenderGraphTexture` reads one surviving `rgba16float` attachment on Metal, optionally with GPU feedback. `UnpackRGBA16Float` converts the samples to RGB, BGR, RGBA or ABGR for OpenEXR and PNG output.
 - A program that is built with `--pprof` also writes its profile to the file in `KUDA_CPUPROFILE` when you start it without `--cpuprofile=`. See [the profiling guide](docs/PROFILING.md).
+- `kuda build --target=webgpu` writes one HTML page that runs a Selena pass graph with WebGPU. See [pass graphs](docs/SELENA_GRAPHS.md).
+- `--seal` builds for Linux/arm64. A test checks the file. No test starts a sealed program on an Arm machine.
+- A sealed program can be kept to folders. A row of `main` such as `/fs/srv/in:ro` or `/fs/srv/out:rw` names them, and so do the build flags `--seal-ro=<path>` and `--seal-rw=<path>`. See [Keep a program to some folders](kudac/standalone/README.md#keep-a-program-to-some-folders).
+- `std.mldsa` signs with ML-DSA-65 and verifies the signature. Do not rely on it for secret keys: no command measures its timing.
+- `x.mdpp` turns Markdown into HTML while the program runs, with formulas and footnotes: `mdpp.Render(src, out)`. `@mdpp` and `@mdpp_file` use it, so a page with formulas or footnotes builds.
+- `std.env` reads an environment variable as text, a number or a `bool`, with a default. `std.uuid` makes random UUIDs (version 4), and reads and writes them.
+- `kuda build --target=browser --compact` writes a shorter module, with short names and no line breaks. Exported names stay.
+- `std.tls` and `std.https` offer the key exchange X25519MLKEM768 beside X25519, and the server chooses. v0.20.0 offered X25519 only.
 
 ### Changed
 
+- `kuda build` uses the intermediate form MIR by default for Linux and macOS. In v0.20.0 you had to pass `--mir`. `--direct` or `--mir=off` turns it off.
+- A row of `main` for a folder, such as `/fs/data:ro`, covers file calls. v0.20.0 refused it with `KD4201`. The compiler does not compare the folder with the paths that the program opens: only `--seal` keeps the program to it.
+- A sealed program may call `clock.sleep_ms`. In v0.20.0 the build stopped with `system call 35 has no name`.
+- `x.slides` is gone: `import x.slides` stops with `KD5002`. **Breaking** for a program that imports it. Its timing and easing functions, from `Clamp01` to `BeatPulse`, are in `std.keyframes`, and `MixPcm16Clamped` is in `x.media`. `TransitionWeight`, the four `Kinetic` functions, `SynthAudioCueSample` and `FillAudioCueBuf` left this repository, and so did the program in `slides/`.
 - `kuda verify` on one file with `@realtime` reads the package of the file and checks the machine code of its functions. Before, it printed `@realtime is not verified in one file of a package` and passed. A file that breaks the rule, or whose imports are not in the module cache, fails now. `kuda check` on one file still prints that note.
 - `kuda verify --protocol` takes a file without `func main` and reads its package. Before, it stopped with `pass a package directory or a program with main`.
 - `kuda build` is faster. The programs keep their bytes, except with `--pprof`, which has the new variable. These are medians on one Linux x86-64 machine with other work on it. The runs of the old and the new compiler took turns.
@@ -94,6 +115,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `kuda run build.kd -- build` and `-- install` work when `KUDA_BIN` is another version of the compiler, such as the newest release. They stopped with `compiler rebuild mismatch`. The task now compares the second and the third build in that case.
 - `kuda lock` / `.kdm` markup scanner now parses valid dotted package names (e.g. `package shimu.web.html`), eliminating spurious `KD5000` errors on transitive `.kdm` files in dependencies.
 - The Selena compiler no longer keeps text of a parser that has ended, and `kuda test kudac/standalone/selena` passes again. The check for views that outlive their storage refused three places there, and it was right: the parser of a shader keeps views of the text that it makes for BVH declarations, so nothing it holds can outlive it.
   - The Metal pass of a compute stage gave its message and its token to the parser of the caller, which lives longer. They are copied now. If the 24 KiB text of that parser has no room for the message, the message is `compute stage that translates to Metal`.

@@ -42,8 +42,9 @@ in 32 schools. The GPU moves each ray, culls by viewing frustum and projected
 size, compacts the visible poses and picks four detail pages. The material
 deforms the fins and tail. A final pass adds water, light and depth haze.
 
-Run these commands from the Kuda checkout or an unpacked native kit. Use
-a new asset directory and new HTML files.
+Run these commands from the Kuda checkout. The release archive does not
+contain this example or its server. Use a new asset directory and new HTML
+files.
 
 ```sh
 kuda run examples/selena/stream -- reef
@@ -69,8 +70,8 @@ also works with your own meshes and ranker.
 On an Apple Silicon Mac, `kuda run examples/selena/stream -- --verify ray.png`
 renders the same graph offscreen on Metal. It checks the cold, promoted,
 moved and animated frames and saves a snapshot. The native example feeds
-pages from memory between renders. The browser example exercises live
-network delivery.
+pages from memory between renders. The browser example loads them over the
+network.
 
 ### Cull a million animated instances
 
@@ -177,13 +178,19 @@ The version 1 root plan contains the following data.
 
 | Field | Meaning |
 | --- | --- |
+| `kind`, `version`, `name` | The word `graph`, the number 1 and the name of the graph |
+| `maxSide`, `budgetBytes`, `commandLimit` | The values of `@budget` |
+| `targetCount`, `targetBytes` | Number of physical textures and their size at `maxSide` |
+| `bufferBytes` | Total size of the declared buffers |
+| `programCount` | Number of distinct pipelines |
+| `onceCount`, `usesTiles` | Number of `once` passes, and whether a dispatch uses `tiles` |
 | `shaders` | Relative plan paths and the stages used by the graph |
 | `uniforms` | Names and shader owners of parameter blocks |
 | `textures` | Format, optional fixed extent, sampling, repeat mode and physical slot for each owned target |
 | `buffers` | Element type, count, bytes, mode and use as instance or indirect data |
 | `passes` | Dependencies, program owners, materials, binding sources, dispatch sizes and attachments |
 | `firstCommands`, `nextCommands` | Command bytes before application uploads on the first and following frames |
-| `frameBytes` | First-frame storage including the KGPU header, commands, WGSL, binding records and declared buffer uploads |
+| `frameBytes` | Size of the first frame in [KGPU, the binary format for GPU commands](WEB_AND_GFX3D.md#draw-a-3d-scene). It includes the header, commands, WGSL, binding records and declared buffer uploads. |
 | `slots` | Persistent KGPU slots needed by the plan |
 
 A texture with no width or height follows the surface size unless marked
@@ -230,9 +237,10 @@ compilation returns. The result owns its plan and diagnostic bytes.
 
 On failure, read `line` and `message[..messageBytes]`. A nonzero
 `failedShader` names the source at index `failedShader - 1` in the supplied
-shader slice. A graph can contain up to 64 passes. The graph source is
-limited to 128 KiB, and the CLI reads the graph and its shaders into a
-shared 6 MiB source buffer.
+shader slice. A graph can contain up to 64 passes, 63 textures, 64 buffers
+and 64 uniform blocks. One pass can have 1 through 128 indirect draws. The
+graph source is limited to 128 KiB, and the CLI reads the graph and its
+shaders into a shared 6 MiB source buffer.
 
 ## Open a graph in a browser
 
@@ -369,7 +377,7 @@ page can still draw its fallback. **Retry detail** repeats only failed
 requests for the current view. Paused scenes redraw after successful
 uploads without advancing the animation clock.
 
-Streaming arms the 64-byte feedback readback automatically. Inspect the
+Streaming turns on the 64-byte feedback readback. Inspect the
 canvas's `data-stream-source` (`embedded` or `http`), `data-stream-slots`
 (current page IDs), and `data-stream-error` for the latest unresolved
 delivery error. The comma-separated fields of `data-stream` are page count,
@@ -421,6 +429,34 @@ kuda run scripts/selena_webgpu -- "$PWD/brooch.html" frames
 kuda run scripts/selena_webgpu -- --pixel "$PWD/sky.html" 31 115 184
 kuda run scripts/selena_webgpu -- --feedback "$PWD/pulse.html" 10
 ```
+
+To exercise Parallax, pass the embedded page or its loopback HTTP URL.
+Each check needs a new output directory for screenshots. The HTTP check
+also inspects the partial responses observed by Chrome.
+
+```sh
+kuda run scripts/selena_webgpu -- --frames 600 --stream "$PWD/parallax.html" local-frames
+kuda run scripts/selena_webgpu -- --frames 600 --stream http://127.0.0.1:8080/index.html served-frames
+```
+
+For the next test start the preview server with `--delay-ms 1500`. The
+check turns the camera with requests pending, verifies that stale pages
+never reach the heap and compares the same paused view before and after
+promotion. It also interrupts replacements with the heap full and checks
+that **Retry detail** recovers the missing meshes without resetting the
+camera. The last command deliberately opens a page that needs HTTP as a
+local file. The fallback should stay visible without repeated downloads.
+
+```sh
+kuda run scripts/selena_webgpu -- --stream --churn http://127.0.0.1:8080/index.html interrupted-frames
+kuda run scripts/selena_webgpu -- --stream --missing "$PWD/reef/live.html" fallback-frames
+```
+
+The streaming check expects the example's first eight feedback words in
+order. They count frames, total population, visible instances, culled
+instances, full meshes, fallback meshes, nearby instances and distinct
+pages requested by nearby instances. Other graphs can use their own
+meaning for these eight words.
 
 The first command checks input, motion, pause, reset, the number of
 pending frames and a narrow viewport. It saves desktop, mobile and
@@ -531,8 +567,8 @@ Each poll replaces the input fields in `DisplayWindow`. Consume them
 before polling again. The [live example](../examples/selena/metal/live.kd)
 accumulates drag in drawable pixels, wheel motion in logical points and
 arrow and zoom key repeats in steps. Right and down are positive.
-Skip minimized frames. The current limits are eight sessions per process
-and 2,048 pixels per axis, subject to `maxSide`.
+Skip minimized frames. The current limits are one window and eight sessions
+per process, and 2,048 pixels per axis, subject to `maxSide`.
 
 When the drawable size changes, stop submitting, collect every ticket
 and call `selena.ResizeGraph(&session, display.width, display.height)`.
@@ -590,7 +626,9 @@ spread its samples across the output pixel. It uses four HDR samples at
 ### Render a solid color
 
 The following program fills a 16 × 8 image. Save it as `tile.kd` and run
-`kuda run tile.kd`. It prints `RGBA 64 128 255 255` on Metal.
+`kuda run tile.kd`. It prints `RGBA 64 128 255 255` on Metal. On a platform
+without Metal it prints `no native graph backend on this platform` and exits
+with status 1.
 
 ```kd
 pkg tile

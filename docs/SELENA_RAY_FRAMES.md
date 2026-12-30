@@ -1,6 +1,8 @@
 # Start the next ray on the correct side of a triangle
 
-Use `trianglePoint`, `triangleError` and `rayOrigin` together after a
+A reflected ray can hit the surface that it starts from, because its start
+point is rounded. To prevent this, use `trianglePoint`, `triangleError` and
+`rayOrigin` together after a
 [closest-hit query](SELENA_RAYS.md). The offset depends on the shape,
 position and arithmetic precision. A secondary ray can start at
 `tMin = 0` without a fixed scene-wide distance cutoff.
@@ -98,8 +100,9 @@ an anisotropic material must follow a particular texture direction.
 
 ## Generate camera rays and dielectric refraction
 
-Selena also provides three on-demand camera and dielectric optics helpers
-(zero bytes emitted when unreferenced via `librarySelection`):
+Selena also has three functions for cameras and for clear materials such as
+glass (dielectrics). The compiler writes a function to the output only if your
+shader calls it:
 
 - `cameraRay(uv, right, up, forward, tanHalfFov, aspect)` returns a unit
   primary ray for viewport `uv` in `[0, 1]^2` (`vec3(0.0)` when `forward`

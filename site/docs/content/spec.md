@@ -68,9 +68,9 @@ You cannot use these words as names:
 | Choices and loops | `if`, `else`, `guard`, `match`, `while`, `for`, `in` |
 | Errors and cleaning up | `fail`, `defer`, `errdefer` |
 | Memory, tasks and rights | `arena`, `par`, `alt`, `chan`, `rfork`, `uses` |
-| Values | `true`, `false` |
+| Values | `true`, `false`, `none` |
 
-Other words have a meaning in their place only: `return`, `break`, `continue`, `none`, `capability`, `at`, `file`, `dir`, `mount`, `bind`, `timeout`, and the modes `ro`, `wo`, `rw`, `stat`, `ctl` and `exec`. The compiler accepts them as names, but they make a program hard to read.
+Other words have a meaning in their place only: `return`, `break`, `continue`, `capability`, `at`, `file`, `dir`, `mount`, `bind`, `timeout`, and the modes `ro`, `wo`, `rw`, `stat`, `ctl` and `exec`. The compiler accepts them as names, but they make a program hard to read.
 
 ## Numbers and text
 
@@ -85,7 +85,7 @@ Other words have a meaning in their place only: `return`, `break`, `continue`, `
 | `""" ... """` | A text with several lines. The spaces before the closing quotes are removed from each line |
 | `"{name} {1 + 2} {n:04}"` | In `print`, `println`, `eprint`, `eprintln` and `format`, the values in the braces. A format such as `:04` can follow a value |
 
-A number without a type takes the type that its place needs. [Types and wire layout](/docs/types-and-wire) says how to choose one, and what happens when a result does not fit.
+A number without a type takes the type that its place needs. The same holds for a constant: `const Limit = 300` fits an `i64` and a `u16`, and gives `KD2004` where a `u8` is needed. A constant below zero needs a type, as in `const Low: i64 = -3`. [Types and wire layout](/docs/types-and-wire) says how to choose one, and what happens when a result does not fit.
 
 ## Operators
 
@@ -131,7 +131,7 @@ Assignments are statements: `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`,
 | `Box<T>` | A type of your own [with a parameter](/docs/generics-and-traits) |
 | `*T` | A raw pointer, only with `uses /unsafe/raw` |
 
-`type Id = u64` gives a type a second name.
+`type Id = u64` gives a type a second name. A variant of an enum can hold values, as in `enum Shape { Dot, Circle(i64) }`: [the language tour](/docs/tour) shows how to read them with `match`.
 
 ## Statements
 
@@ -162,8 +162,8 @@ An attribute stands before a declaration. The compiler checks these:
 | `@wire(size = N, align = A)`, `@repr(c)` | The layout of a struct: [Types and wire layout](/docs/types-and-wire) |
 | `@derive(Json)` | Functions that the compiler writes for a struct: [Generics and traits](/docs/generics-and-traits) |
 | `@json("name")` | The name of a field in JSON, before the field |
-| `@specialize` | Marks an `impl` for one type. Each type can have one (`KD2804`) |
-| `@unit(m)`, `@fsm`, `@transition`, `@typestate` | Units and state machines: [Verification](/docs/verification) |
+| `@specialize` | Marks an `impl` for one type. `kuda check` allows one for each type (`KD2804`), and a build stops at it with `KD2415` for now |
+| `@unit("m")`, `@fsm`, `@transition`, `@typestate` | Units of constants, and state machines: [Verification](/docs/verification) |
 | `@requires`, `@ensures` | Conditions for the parameters and the result |
 | `@assert_fact(frame_bytes <= 256)` | Facts about the machine code |
 | `@realtime`, `@budget`, `@loop_bound(N)` | Limits for memory, stack and steps |
@@ -172,6 +172,8 @@ An attribute stands before a declaration. The compiler checks these:
 | `@deterministic`, `@fastmath` | How to compute with [floating-point numbers](/docs/simd-and-math) |
 | `@grad` | The function must be a plain computation with a floating-point result |
 | `@deprecated("use fresh")` | A warning for everybody who calls the function |
+| `@export("name")` | The name of a function in a [WebAssembly or JavaScript module](/docs/targets) |
+| `@banked` | [Two copies](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#keep-two-copies-of-a-package-variable) of a package variable, one of them in use |
 
 :::warning
 The compiler ignores an attribute that it does not know. A spelling mistake in `@no_panic` gives no message, and nothing is checked.

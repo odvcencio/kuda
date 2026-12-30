@@ -1,5 +1,9 @@
 # Sample a path in Kuda and Selena
 
+A path tracer makes many random choices for each path of light. `sample1D`
+and `sample2D` give evenly spread numbers for these choices, and the same
+arguments always give the same numbers.
+
 Use the same pixel ID and sample index throughout a path. Give each
 decision its own dimension. This screen shader shows 256 pixel streams
 across the image and 256 successive cosine-weighted directions down it.
@@ -31,7 +35,7 @@ later sample positions unchanged.
 | `sample2D(pixel,index,d)` | A `vec2` containing the scalar coordinates for `d` and `d+1u`. Start at an even dimension for 2D stratification. |
 | `cosineHemisphere(xi)` | A local +Z unit direction in `xyz` and its solid-angle density in `w`. |
 | `uniformDisk(xi)` | Concentric area-preserving unit disk point `(x, y)` in `vec2`. |
-| `uniformSphere(xi)` | Uniform unit sphere direction in `xyz` and constant PDF `1/(4*pi)` in `w`. |
+| `uniformSphere(xi)` | Uniform unit sphere direction in `xyz` and its constant probability density (PDF) `1/(4*pi)` in `w`. |
 | `uniformCone(cosThetaMax,xi)` | Uniform local +Z cone direction in `xyz` and solid-angle PDF in `w` (`0.0` at `cosThetaMax == 1.0`). |
 | `powerHeuristic(a,b)` | The multiple importance sampling weight for the first strategy. |
 
@@ -79,8 +83,8 @@ with the PDF `0.0`.
 [concentric mapping](https://pbr-book.org/4ed/Sampling_Algorithms/Sampling_Multidimensional_Functions)
 and projects it onto the upper hemisphere. Its PDF is `z/π` per
 steradian. Transform its direction to world space with an orthonormal
-surface frame. For Lambertian scattering, the BRDF times the incident
-cosine divided by this PDF reduces to the diffuse albedo.
+surface frame. For a matte (Lambertian) surface, the reflection function
+(BRDF) times the incident cosine divided by this PDF is the diffuse albedo.
 
 When two strategies sample the same contribution, evaluate both PDFs
 at the chosen direction in the same measure. Include each strategy's
@@ -104,12 +108,13 @@ scrambles each coordinate with a nested binary permutation following
 [Burley's approach](https://jcgt.org/published/0009/04/01/). It uses
 wrapping 32-bit arithmetic and bit reversal with no sample tables.
 
-The first `2^k` points in a pair cover every dyadic grid of that size
-once. For example, 64 points occupy all cells in a 4 by 16 grid and
+Take the first `2^k` points of a pair and any grid of `2^k` cells whose two
+sides are powers of two. Each cell then holds one point. For example,
+64 points occupy all cells in a 4 by 16 grid and
 in an 8 by 8 grid. The guarantee applies through 23 bits per coordinate.
 An odd start crosses two separately shuffled pairs and loses the joint
 grid guarantee. The conversion returns the midpoint of a 23-bit interval,
-so both endpoints are excluded and every value fits exactly in binary32.
+so both endpoints are excluded and every value fits exactly in a 32-bit float.
 
 ## Verify the CPU and GPU
 
@@ -133,5 +138,5 @@ Render the [sampling probes](../examples/selena/sampling/sample.sel)
 to a 256 by 256 linear RGBA8 target with opaque writes. Preserve alpha
 and save the raw bytes without display conversion or row padding.
 Run `kuda run examples/selena/sampling/check -- first.rgba` to compare
-all 16 binary32 sample coordinates bit for bit. The 16 cosine and
+all 16 sample coordinates, as 32-bit floats, bit for bit. The 16 cosine and
 weight probes allow one encoded step for arithmetic differences.

@@ -73,7 +73,7 @@ cap WalStore at "/fs/wal" {
 
 ## What `kuda lint` checks
 
-`kuda lint <file.kd>` reads one file. `kuda explain-error <code>` describes a code.
+`kuda lint <file.kd>` reads one file, and `kuda lint <folder>` each `.kd` file in a folder and the folders below it. `kuda explain-error <code>` describes a code.
 
 | Code | It reports | When |
 | --- | --- | --- |
