@@ -1,9 +1,13 @@
-// std.ec — ECDSA signature checks on the curves P-256 and P-384 (FIPS 186-4).
+// std.ec — ECDSA signature verification and deterministic P-256 signing
+// (FIPS 186-4, RFC 6979).
 //
-// It only verifies. All inputs are public, so the time depends on them.
+// Built on std.bigmod; execution time depends on inputs.
 pkg std.ec
 
-import std.bigmod
+import (
+    std.bigmod
+    std.crypto
+)
 
 enum Curve {
     P256,
@@ -310,4 +314,281 @@ func Verify(c: Curve, key: []u8, hash: []u8, r: []u8, s: []u8) -> bool {
         let _ = bigmod.take(z[0..n], order)
     }
     return bigmod.Same(z[0..n], rw[0..n])
+}
+
+func scalarMul(f: &Field, scalar: []u32, base: &Point, out: &mut Point) {
+    var sum: Point
+    var i = f.size * 8
+    while i > 0 {
+        i -= 1
+        double(f, &mut sum)
+        if bit(scalar, i) {
+            add(f, &mut sum, base)
+        }
+    }
+    * out = sum
+}
+
+func affineX(f: &Field, pt: &Point, x_out: []mut u32) -> bool {
+    let n = f.n
+    if bigmod.IsZero(pt.z[0..n]) {
+        return false
+    }
+    var z: [12]u32
+    invert(&f.p, pt.z[0..n], z[0..n])
+    bigmod.Mul(&f.p, z[0..n], z[0..n], z[0..n])
+    bigmod.Mul(&f.p, pt.x[0..n], z[0..n], x_out)
+    bigmod.Leave(&f.p, x_out, x_out)
+    return true
+}
+
+func affineXY(f: &Field, pt: &Point, x_out: []mut u32, y_out: []mut u32) -> bool {
+    let n = f.n
+    if bigmod.IsZero(pt.z[0..n]) {
+        return false
+    }
+    var zinv: [12]u32
+    var z2: [12]u32
+    var z3: [12]u32
+    invert(&f.p, pt.z[0..n], zinv[0..n])
+    bigmod.Mul(&f.p, zinv[0..n], zinv[0..n], z2[0..n])
+    bigmod.Mul(&f.p, z2[0..n], zinv[0..n], z3[0..n])
+    bigmod.Mul(&f.p, pt.x[0..n], z2[0..n], x_out)
+    bigmod.Leave(&f.p, x_out, x_out)
+    bigmod.Mul(&f.p, pt.y[0..n], z3[0..n], y_out)
+    bigmod.Leave(&f.p, y_out, y_out)
+    return true
+}
+
+func wipeU8(mut b: []mut u8) {
+    for i in 0..b.len {
+        b[i] = 0u8
+    }
+}
+
+func wipeU32(mut b: []mut u32) {
+    for i in 0..b.len {
+        b[i] = 0u32
+    }
+}
+
+// PublicKey computes the uncompressed public key (0x04 || X || Y) for `priv`.
+// Returns false when `priv` is wrong-sized, zero, >= curve order, or `pub_out`
+// is too small.
+func PublicKey(c: Curve, priv: []u8, mut pub_out: []mut u8) -> bool {
+    var f: Field
+    if !choose(&mut f, c) || priv.len != f.size || pub_out.len < 1 + 2 * f.size {
+        return false
+    }
+    let n = f.n
+    let order = f.q.m[0..n]
+    var d: [12]u32
+    if !bigmod.Read(priv, d[0..n]) || bigmod.IsZero(d[0..n]) || !bigmod.Less(d[0..n], order) {
+        wipeU32(d[..])
+        return false
+    }
+    var pt: Point
+    scalarMul(&f, d[0..n], &f.base, &mut pt)
+    wipeU32(d[..])
+    var x: [12]u32
+    var y: [12]u32
+    if !affineXY(&f, &pt, x[0..n], y[0..n]) {
+        return false
+    }
+    pub_out[0] = 4u8
+    bigmod.Write(x[0..n], pub_out[1..1 + f.size])
+    bigmod.Write(y[0..n], pub_out[1 + f.size..1 + 2 * f.size])
+    return true
+}
+
+// SignDeterministic signs a 32-byte digest with a P-256 private scalar using
+// RFC 6979 HMAC-SHA256 deterministic nonce generation.
+func SignDeterministic(c: Curve, priv: []u8, hash: []u8, mut r_out: []mut u8, mut s_out: []mut u8) -> bool {
+    if c != Curve.P256 || priv.len != 32 || hash.len != 32 || r_out.len < 32 || s_out.len < 32 {
+        return false
+    }
+    var f: Field
+    if !choose(&mut f, c) {
+        return false
+    }
+    let n = f.n
+    let q = &f.q
+    let order = q.m[0..n]
+    var d: [12]u32
+    if !bigmod.Read(priv, d[0..n]) || bigmod.IsZero(d[0..n]) || !bigmod.Less(d[0..n], order) {
+        wipeU32(d[..])
+        return false
+    }
+    var e: [12]u32
+    if !bigmod.Read(hash, e[0..n]) {
+        wipeU32(d[..])
+        return false
+    }
+    if !bigmod.Less(e[0..n], order) {
+        let _ = bigmod.take(e[0..n], order)
+    }
+    var x_oct: [32]u8
+    var h1_oct: [32]u8
+    bigmod.Write(d[0..n], x_oct[..])
+    bigmod.Write(e[0..n], h1_oct[..])
+    // RFC 6979 Section 3.2 (HMAC-SHA256).
+    var v: [32]u8
+    var k_hmac: [32]u8
+    for i in 0..32 {
+        v[i] = 1u8
+        k_hmac[i] = 0u8
+    }
+    var msg: [97]u8
+    for i in 0..32 {
+        msg[i] = v[i]
+    }
+    msg[32] = 0u8
+    for i in 0..32 {
+        msg[33 + i] = x_oct[i]
+        msg[65 + i] = h1_oct[i]
+    }
+    if !crypto.HmacSha256Into(k_hmac[..], msg[..], k_hmac[..]) || !crypto.HmacSha256Into(k_hmac[..], v[..], v[..]) {
+        wipeU32(d[..])
+        wipeU8(x_oct[..])
+        wipeU8(k_hmac[..])
+        wipeU8(msg[..])
+        return false
+    }
+    for i in 0..32 {
+        msg[i] = v[i]
+    }
+    msg[32] = 1u8
+    if !crypto.HmacSha256Into(k_hmac[..], msg[..], k_hmac[..]) || !crypto.HmacSha256Into(k_hmac[..], v[..], v[..]) {
+        wipeU32(d[..])
+        wipeU8(x_oct[..])
+        wipeU8(k_hmac[..])
+        wipeU8(msg[..])
+        return false
+    }
+    var dm: [12]u32
+    var em: [12]u32
+    bigmod.Enter(q, d[0..n], dm[0..n])
+    bigmod.Enter(q, e[0..n], em[0..n])
+    var ok = false
+    for _attempt in 0..1024 {
+        if !crypto.HmacSha256Into(k_hmac[..], v[..], v[..]) {
+            break
+        }
+        var kw: [12]u32
+        if bigmod.Read(v[..], kw[0..n]) && !bigmod.IsZero(kw[0..n]) && bigmod.Less(kw[0..n], order) {
+            var pt: Point
+            scalarMul(&f, kw[0..n], &f.base, &mut pt)
+            var rw: [12]u32
+            if affineX(&f, &pt, rw[0..n]) {
+                if !bigmod.Less(rw[0..n], order) {
+                    let _ = bigmod.take(rw[0..n], order)
+                }
+                if !bigmod.IsZero(rw[0..n]) {
+                    var km: [12]u32
+                    var kinv_m: [12]u32
+                    var rm: [12]u32
+                    var rd_m: [12]u32
+                    var num_m: [12]u32
+                    var sm: [12]u32
+                    var sw: [12]u32
+                    bigmod.Enter(q, kw[0..n], km[0..n])
+                    invert(q, km[0..n], kinv_m[0..n])
+                    bigmod.Enter(q, rw[0..n], rm[0..n])
+                    bigmod.Mul(q, rm[0..n], dm[0..n], rd_m[0..n])
+                    bigmod.Add(q, em[0..n], rd_m[0..n], num_m[0..n])
+                    bigmod.Mul(q, kinv_m[0..n], num_m[0..n], sm[0..n])
+                    bigmod.Leave(q, sm[0..n], sw[0..n])
+                    wipeU32(km[..])
+                    wipeU32(kinv_m[..])
+                    wipeU32(sm[..])
+                    if !bigmod.IsZero(sw[0..n]) {
+                        bigmod.Write(rw[0..n], r_out[0..32])
+                        bigmod.Write(sw[0..n], s_out[0..32])
+                        ok = true
+                        wipeU32(kw[..])
+                        break
+                    }
+                }
+            }
+        }
+        wipeU32(kw[..])
+        for i in 0..32 {
+            msg[i] = v[i]
+        }
+        msg[32] = 0u8
+        if !crypto.HmacSha256Into(k_hmac[..], msg[0..33], k_hmac[..]) || !crypto.HmacSha256Into(k_hmac[..], v[..], v[..]) {
+            break
+        }
+    }
+    wipeU32(d[..])
+    wipeU32(dm[..])
+    wipeU8(x_oct[..])
+    wipeU8(v[..])
+    wipeU8(k_hmac[..])
+    wipeU8(msg[..])
+    return ok
+}
+
+func trimIntBytes(b: []u8) -> []u8 {
+    var i: usize = 0
+    while i + 1 < b.len && b[i] == 0u8 {
+        i += 1
+    }
+    return b[i..b.len]
+}
+
+// EncodeDerSig encodes ECDSA (r, s) integers as canonical ASN.1 DER
+// SEQUENCE { INTEGER r, INTEGER s }. Returns the written byte length, or 0
+// when inputs are empty or `der_out` is too small.
+func EncodeDerSig(r: []u8, s: []u8, mut der_out: []mut u8) -> usize {
+    if r.len == 0 || s.len == 0 {
+        return 0
+    }
+    let rt = trimIntBytes(r)
+    let st = trimIntBytes(s)
+    var r_pad: usize = 0
+    if rt[0] >= 0x80u8 {
+        r_pad = 1
+    }
+    var s_pad: usize = 0
+    if st[0] >= 0x80u8 {
+        s_pad = 1
+    }
+    let r_len = r_pad + rt.len
+    let s_len = s_pad + st.len
+    let body_len = (2 + r_len) + (2 + s_len)
+    if r_len > 127 || s_len > 127 || body_len > 127 {
+        return 0
+    }
+    let total = 2 + body_len
+    if der_out.len < total {
+        return 0
+    }
+    var p: usize = 0
+    der_out[p] = 0x30u8
+    der_out[p + 1] = body_len as u8
+    p += 2
+    der_out[p] = 0x02u8
+    der_out[p + 1] = r_len as u8
+    p += 2
+    if r_pad != 0 {
+        der_out[p] = 0u8
+        p += 1
+    }
+    for i in 0..rt.len {
+        der_out[p + i] = rt[i]
+    }
+    p += rt.len
+    der_out[p] = 0x02u8
+    der_out[p + 1] = s_len as u8
+    p += 2
+    if s_pad != 0 {
+        der_out[p] = 0u8
+        p += 1
+    }
+    for i in 0..st.len {
+        der_out[p + i] = st[i]
+    }
+    p += st.len
+    return p
 }

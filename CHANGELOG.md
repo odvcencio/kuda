@@ -9,12 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `std.ec`: added `PublicKey`, RFC 6979 deterministic P-256 signing `SignDeterministic`, and canonical ASN.1 DER encoder `EncodeDerSig`.
+- `std.x509`: added `MakeSelfSignedP256` (X.509 v3 DER certificate with CN + SAN `dNSName`, critical `BasicConstraints CA:TRUE`, and critical `KeyUsage digitalSignature|keyCertSign`) and 64-char-wrapped `DerToPem`.
+- `std.factotum`: added keyless P-256 signing (`KEY_P256 = 4`, `VaultSignP256`, 9P path `/sign-p256/<name>` checked under `PolicyScope.AllowSign`, and `ClientSignP256`).
+- `std.tls`: added RFC 8446 TLS 1.3 *server* mode with hybrid post-quantum `X25519MLKEM768` (`0x11EC`) and classical `X25519` (`0x001D`) fallback (`ServerStartHandshake`, `ServerFinishHandshake`, `ServerTakeClientFinished`, `Accept`, `AcceptBegin`, `AcceptComplete`), decoupled from `std.factotum` for keyless remote signing handshakes.
+- `std.mesh`: new post-quantum zero-trust UDP mesh module (`X25519 + ML-KEM-768 + ML-DSA-65 + ChaCha20-Poly1305`) with `Identity`, `GenerateIdentity`, `IdentityFingerprint`, 64-packet sliding `ReplayWindow` (`ReplayInit`, `ReplayCheck`, `ReplayAccept`, formally verified in `scripts/verify_mesh.kd`), `Session`, `BuildHandshakeInit`, `RespondHandshake`, `CompleteHandshake`, `SealPacket`, `OpenPacket`, and `UdpBind`/`UdpSendPacket`/`UdpRecvPacket`.
 - `std.factotum` Vault primitives: Shamir Secret Sharing over GF(256) (`0x11b` polynomial: `ShamirSplit`, `ShamirSplitRand`, `ShamirCombine`, `ShareToHex`, `ShareFromHex`), ChaCha20-Poly1305 MEK wrapping and encrypted-at-rest secret storage (`WrapKey`, `UnwrapKey`, `EncryptSecretAtRest`, `DecryptSecretAtRest`), 4-version Transit encryption, rotation, and rewrap (`VaultPutVersion`, `VaultRotate`, `VaultLatestVersion`, `VaultTransitEncrypt`, `VaultTransitDecrypt`, `VaultTransitRewrap`), and scoped lease/TTL policy filtering (`PolicyScope`, `PolicyInit`, `PolicyAllowName`, `PolicyAllows`, `HandleFrameScoped`).
 - `kuda.toml` capability ceiling and lockfile support for `/factotum:ro`, `/factotum:rw`, and `/factotum:ctl` (`PKG_CAP_FACTOTUM_*` in `kudac/pkg.kd` and `kudac/standalone/lock.kd`), fixing `KD4202` rejections when declaring `allow = ["/factotum:ctl", ...]`.
 - `std.plan9.P9_DOTL_CREAT` alias (`64`, matching `P9_DOTL_CREATE`).
 
 ### Fixed
 
+- `kuda lock` now ignores `.eusocia` directories (`lk_is_ignored_dir` in `kudac/standalone/lock.kd`) and `kudac/standalone/packages.kd` skips `CheckSourceBytes` (`KD5010`) for `*_test.kd` files even when compiled directly outside `kuda test`.
 - A program can have 2,097,152 tokens and 12,582,912 bytes of source. The limits were 1,048,576 tokens and 6,291,456 bytes. The compiler's own source had reached 1,013,270 tokens for Linux and 1,041,617 for macOS, and 5,551,688 bytes: 6,955 more tokens would have stopped the macOS build of the compiler with `compiler capacity: more than 1048576 tokens`. The compiler now reserves 1,004 MB of address space at each start, 82 MB more. A check of a file with one function uses 18 MB instead of 16 MB, and a build of the compiler itself 223 MB as before.
   - A build that is refused for the size of its source names the limit before the file: `compiler capacity: more than 12582912 bytes of source in all packages`. `kuda check` did; `kuda build` printed only `source size limit`.
   - `scripts/test_kudac_capacity.kd` builds and runs a program above each former limit, and expects the refusal above each new one.

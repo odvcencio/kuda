@@ -1,0 +1,289 @@
+// End-to-end verification suite for Wave 4 (Proving Ground 1):
+// - ec.PublicKey + ec.SignDeterministic + ec.EncodeDerSig + ec.Verify
+// - x509.MakeSelfSignedP256 + x509.DerToPem verified by x509.Parse & x509.CheckSignature & x509.Verify
+// - Live loopback Hybrid PQ X25519MLKEM768 (0x11EC) TLS 1.3 between tls.ConnectHybrid and tls.Accept
+// - Live loopback Keyless Factotum Hybrid PQ TLS 1.3:
+//   AcceptBegin -> factotum.ClientSignP256 over AF_UNIX -> AcceptComplete
+//   (TLS server never holds the P-256 private key!)
+pkg main
+
+import (
+    std.crypto
+    std.ec
+    std.factotum as ft
+    std.tls
+    std.x509
+)
+
+var g_priv_p256: [32]u8
+
+var g_cert_der: [2048]u8
+
+var g_cert_der_len: usize
+
+var g_cert_pem: [4096]u8
+
+var g_cert_pem_len: usize
+
+var g_srv_conn: tls.Conn
+
+var g_cli_conn: tls.Conn
+
+var g_srv_port: i64
+
+var g_srv_ready: i64
+
+var g_ft_ready: i64
+
+var g_ft_done: i64
+
+var g_now: i64 = 1767225600
+
+func appendBytes(mut dst: []mut u8, off: usize, src: []u8) -> usize {
+    for i in 0..src.len {
+        dst[off + i] = src[i]
+    }
+    return off + src.len
+}
+
+func appendUint(mut dst: []mut u8, off: usize, val: usize) -> usize {
+    var tmp: [24]u8
+    var p: usize = 24
+    var x = val
+    while true {
+        p -= 1
+        tmp[p] = (48 + (x % 10)) as u8
+        x /= 10
+        if x == 0 {
+            break
+        }
+    }
+    return appendBytes(dst, off, tmp[p..24])
+}
+
+func formatLocalAddr(port: u16, mut out: []mut u8) -> str {
+    var n = appendBytes(out, 0, b"127.0.0.1:")
+    n = appendUint(out, n, port as usize)
+    return out[0..n].as_str()
+}
+
+func makeSockPath(mut buf: []mut u8) -> str {
+    var n = appendBytes(buf, 0, b"/tmp/kuda-tls-ft-")
+    n = appendUint(buf, n, os.pid())
+    n = appendBytes(buf, n, b".sock")
+    return buf[0..n].as_str()
+}
+
+func testEcAndX509() -> void ! x509.CertErr uses /io/stdout:wo {
+    // Non-zero valid P-256 private scalar.
+    for i in 0..32 {
+        g_priv_p256[i] = (i + 0x11) as u8
+    }
+    // Reject zero and out-of-range scalars.
+    var zero_sk: [32]u8
+    var pub65: [65]u8
+    assert(!ec.PublicKey(ec.Curve.P256, zero_sk[..], pub65[..]))
+    assert(!ec.PublicKey(ec.Curve.P256, ec.P256_N, pub65[..]))
+    // Valid key derivation & curve check.
+    assert(ec.PublicKey(ec.Curve.P256, g_priv_p256[..], pub65[..]))
+    assert(pub65[0] == 4u8 && ec.ValidKey(ec.Curve.P256, pub65[..]))
+    // Deterministic RFC 6979 sign + verify round-trip.
+    var hash: [32]u8
+    assert(crypto.Sha256Into(b"kuda-wave4-ecdsa-p256-test", hash[..]))
+    var r1: [32]u8
+    var s1: [32]u8
+    var r2: [32]u8
+    var s2: [32]u8
+    assert(ec.SignDeterministic(ec.Curve.P256, g_priv_p256[..], hash[..], r1[..], s1[..]))
+    assert(ec.SignDeterministic(ec.Curve.P256, g_priv_p256[..], hash[..], r2[..], s2[..]))
+    assert(r1[..] == r2[..] && s1[..] == s2[..])
+    assert(ec.Verify(ec.Curve.P256, pub65[..], hash[..], r1[..], s1[..]))
+    // Flip a byte in hash -> must fail.
+    hash[0] ^= 0x01u8
+    assert(!ec.Verify(ec.Curve.P256, pub65[..], hash[..], r1[..], s1[..]))
+    hash[0] ^= 0x01u8
+    // EncodeDerSig canonical DER check.
+    var der_sig: [80]u8
+    let der_sig_len = ec.EncodeDerSig(r1[..], s1[..], der_sig[..])
+    assert(der_sig_len >= 68 && der_sig_len <= 72 && der_sig[0] == 0x30u8)
+    println("PASS ec_p256_sign_and_der")
+    // Self-signed X.509 v3 certificate generation & full verification.
+    let not_before = g_now - 86400
+    let not_after = g_now + 86400 * 365
+    g_cert_der_len = x509.MakeSelfSignedP256(g_priv_p256[..], b"localhost", not_before, not_after, g_cert_der[..])?
+    let cert_der = g_cert_der[0..g_cert_der_len]
+    let parsed = x509.Parse(cert_der)?
+    assert(parsed.version == 3 && parsed.authority && parsed.signsData && parsed.signsCertificates)
+    assert(parsed.notBefore == not_before && parsed.notAfter == not_after)
+    assert(parsed.key.kind == x509.KeyKind.P256 && parsed.key.point == pub65[..])
+    x509.CheckSignature(&parsed.key, parsed.algorithm, parsed.signed, parsed.signature)?
+    // PEM round-trip via DerToPem -> NextPem -> x509.Verify.
+    g_cert_pem_len = x509.DerToPem(cert_der, g_cert_pem[..])?
+    let cert_pem = g_cert_pem[0..g_cert_pem_len]
+    var pem_at: usize = 0
+    var pem_der_buf: [2048]u8
+    let pem_n = x509.NextPem(cert_pem, &mut pem_at, pem_der_buf[..])
+    assert(pem_n.has_val && pem_n.val == g_cert_der_len)
+    assert(pem_der_buf[0..pem_n.val] == cert_der)
+    var chain: [1][]u8 = [cert_der]
+    let verified_key = x509.Verify(chain[..], b"localhost", cert_pem, g_now)?
+    assert(verified_key.kind == x509.KeyKind.P256)
+    println("PASS x509_self_signed_p256_and_pem")
+}
+
+func runLocalTlsServer() uses /net:rw, /clock:ro, /rand:ro, /io/stdout:wo {
+    let ln = net.listen("127.0.0.1:0")
+    assert(ln.err == 0)
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    assert(port.err == 0)
+    atomic.store_i64(&mut g_srv_port, port.val as i64)
+    atomic.store_i64(&mut g_srv_ready, 1)
+    let fd = net.accept_timeout(ln.val, 15000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let ar = tls.Accept(&mut g_srv_conn, fd.val, g_cert_der[0..g_cert_der_len], g_priv_p256[..], 15000)
+    assert(ar.err == 0)
+    assert(tls.IsOpen(&g_srv_conn))
+    assert(tls.NegotiatedGroup(&g_srv_conn) == 0x11ec)
+    assert(tls.IsPostQuantum(&g_srv_conn))
+    var buf: [256]u8
+    let rn = tls.Read(&mut g_srv_conn, fd.val, buf[..])
+    assert(rn.err == 0 && buf[0..rn.val].as_str() == "hello-pq-tls-1.3")
+    let wr = tls.Write(&mut g_srv_conn, fd.val, b"reply-from-kuda-tls-server")
+    assert(wr.err == 0)
+    tls.Close(&mut g_srv_conn, fd.val)
+    println("PASS tls_server_hybrid_pq_0x11ec")
+}
+
+func runLocalTlsClient() uses /net:rw, /fs:ro, /clock:ro, /rand:ro, /io/stdout:wo {
+    while atomic.load_i64(&g_srv_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    var abuf: [32]u8
+    let addr = formatLocalAddr(atomic.load_i64(&g_srv_port) as u16, abuf[..])
+    let fd = net.dial_timeout(addr, 10000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let cr = tls.ConnectHybrid(&mut g_cli_conn, fd.val, b"localhost", g_cert_pem[0..g_cert_pem_len], 15000)
+    assert(cr.err == 0)
+    assert(tls.IsOpen(&g_cli_conn))
+    assert(tls.NegotiatedGroup(&g_cli_conn) == 0x11ec)
+    assert(tls.IsPostQuantum(&g_cli_conn))
+    let wr = tls.Write(&mut g_cli_conn, fd.val, b"hello-pq-tls-1.3")
+    assert(wr.err == 0)
+    var buf: [256]u8
+    let rn = tls.Read(&mut g_cli_conn, fd.val, buf[..])
+    assert(rn.err == 0 && buf[0..rn.val].as_str() == "reply-from-kuda-tls-server")
+    tls.Close(&mut g_cli_conn, fd.val)
+    println("PASS tls_client_hybrid_pq_0x11ec")
+}
+
+func runFactotumP256Server() uses /net:rw, /clock:ro, /fs:rw {
+    var sbuf: [128]u8
+    let sock_path = makeSockPath(sbuf[..])
+    var epbuf: [160]u8
+    var m = appendBytes(epbuf, 0, b"unix:")
+    m = appendBytes(epbuf, m, sock_path.bytes())
+    let endpoint = epbuf[0..m].as_str()
+    fs.unlink(sock_path)
+    let ln = net.listen(endpoint)
+    assert(ln.err == 0)
+    defer {
+        net.close(ln.val)
+        fs.unlink(sock_path)
+    }
+    var v: ft.Vault
+    ft.VaultInit(&mut v)
+    let pr = ft.VaultPut(&mut v, "tls-leaf", "prod", ft.KEY_P256, g_priv_p256[..])
+    assert(pr.err == 0)
+    atomic.store_i64(&mut g_ft_ready, 1)
+    let conn = net.accept_timeout(ln.val, 15000)
+    assert(conn.err == 0)
+    let _ig = ft.ServeConn(&mut v, conn.val, 15000)
+    net.close(conn.val)
+    ft.VaultWipe(&mut v)
+    atomic.store_i64(&mut g_ft_done, 1)
+}
+
+func runKeylessTlsServer() uses /net:rw, /factotum:ctl, /clock:ro, /rand:ro, /io/stdout:wo {
+    while atomic.load_i64(&g_ft_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    let ln = net.listen("127.0.0.1:0")
+    assert(ln.err == 0)
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    assert(port.err == 0)
+    atomic.store_i64(&mut g_srv_port, port.val as i64)
+    atomic.store_i64(&mut g_srv_ready, 1)
+    let fd = net.accept_timeout(ln.val, 15000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    // Begin handshake WITHOUT the private key.
+    var cv_digest: [32]u8
+    let br = tls.AcceptBegin(&mut g_srv_conn, fd.val, g_cert_der[0..g_cert_der_len], cv_digest[..], 15000)
+    assert(br.err == 0)
+    assert(tls.NegotiatedGroup(&g_srv_conn) == 0x11ec)
+    // Sign CertificateVerify digest remotely over AF_UNIX via std.factotum.
+    var sbuf: [128]u8
+    let sock_path = makeSockPath(sbuf[..])
+    var ftc = ft.ClientDialUnix(sock_path, 5000)
+    assert(ftc.err == 0)
+    var client = ftc.val
+    var der_sig: [80]u8
+    let slen = ft.ClientSignP256(&mut client, "tls-leaf", cv_digest[..], der_sig[..], 5000)
+    ft.ClientClose(&mut client)
+    assert(slen.err == 0 && slen.val >= 68 && slen.val <= 72)
+    // Complete TLS 1.3 handshake with the remote DER signature.
+    let cr = tls.AcceptComplete(&mut g_srv_conn, fd.val, der_sig[0..slen.val], 15000)
+    assert(cr.err == 0 && tls.IsOpen(&g_srv_conn) && tls.IsPostQuantum(&g_srv_conn))
+    var buf: [256]u8
+    let rn = tls.Read(&mut g_srv_conn, fd.val, buf[..])
+    assert(rn.err == 0 && buf[0..rn.val].as_str() == "keyless-request")
+    let wr = tls.Write(&mut g_srv_conn, fd.val, b"keyless-factotum-ok")
+    assert(wr.err == 0)
+    tls.Close(&mut g_srv_conn, fd.val)
+    println("PASS keyless_factotum_tls_server")
+}
+
+func runKeylessTlsClient() uses /net:rw, /fs:ro, /clock:ro, /rand:ro, /io/stdout:wo {
+    while atomic.load_i64(&g_srv_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    var abuf: [32]u8
+    let addr = formatLocalAddr(atomic.load_i64(&g_srv_port) as u16, abuf[..])
+    let fd = net.dial_timeout(addr, 10000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let cr = tls.ConnectHybrid(&mut g_cli_conn, fd.val, b"localhost", g_cert_pem[0..g_cert_pem_len], 15000)
+    assert(cr.err == 0 && tls.IsOpen(&g_cli_conn) && tls.NegotiatedGroup(&g_cli_conn) == 0x11ec)
+    let wr = tls.Write(&mut g_cli_conn, fd.val, b"keyless-request")
+    assert(wr.err == 0)
+    var buf: [256]u8
+    let rn = tls.Read(&mut g_cli_conn, fd.val, buf[..])
+    assert(rn.err == 0 && buf[0..rn.val].as_str() == "keyless-factotum-ok")
+    tls.Close(&mut g_cli_conn, fd.val)
+    println("PASS keyless_factotum_tls_client")
+}
+
+func main() -> i32 ! x509.CertErr uses /net:rw, /factotum:ctl, /fs:rw, /clock:ro, /rand:ro, /io/stdout:wo {
+    testEcAndX509()?
+    // 1. Live loopback Hybrid PQ X25519MLKEM768 (0x11EC) TLS 1.3.
+    atomic.store_i64(&mut g_srv_ready, 0)
+    par {
+        runLocalTlsServer()
+        runLocalTlsClient()
+    }
+    // 2. Live loopback Keyless Factotum Hybrid PQ TLS 1.3.
+    atomic.store_i64(&mut g_srv_ready, 0)
+    atomic.store_i64(&mut g_ft_ready, 0)
+    atomic.store_i64(&mut g_ft_done, 0)
+    par {
+        runFactotumP256Server()
+        runKeylessTlsServer()
+        runKeylessTlsClient()
+    }
+    println("ALL std.tls SERVER TESTS PASS")
+    return 0
+}

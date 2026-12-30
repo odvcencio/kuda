@@ -7,6 +7,7 @@
 pkg std.x509
 
 import (
+    std.base64
     std.crypto
     std.ec
     std.rsa
@@ -938,4 +939,260 @@ func Verify(chain: [][]u8, host: []u8, roots: []u8, now: i64) -> PublicKey ! Cer
         fail s.why
     }
     return leaf.key
+}
+
+// ── Self-Signed X.509 v3 Certificate Generation & PEM Encoding ───────────────
+func derLenSize(n: usize) -> usize {
+    if n < 128 {
+        return 1
+    }
+    if n < 256 {
+        return 2
+    }
+    return 3
+}
+
+func derPutHeader(mut dst: []mut u8, pos: usize, tag: u8, body_len: usize) -> usize ! CertErr {
+    let lsz = derLenSize(body_len)
+    if pos > dst.len || dst.len - pos < 1 + lsz {
+        fail CertErr.TooLong
+    }
+    var p = pos
+    dst[p] = tag
+    p += 1
+    if body_len < 128 {
+        dst[p] = body_len as u8
+        return p + 1
+    }
+    if body_len < 256 {
+        dst[p] = 0x81u8
+        dst[p + 1] = body_len as u8
+        return p + 2
+    }
+    if body_len > 65535 {
+        fail CertErr.TooLong
+    }
+    dst[p] = 0x82u8
+    dst[p + 1] = (body_len >> 8) as u8
+    dst[p + 2] = body_len as u8
+    return p + 3
+}
+
+func derPutRaw(mut dst: []mut u8, pos: usize, src: []u8) -> usize ! CertErr {
+    if pos > dst.len || dst.len - pos < src.len {
+        fail CertErr.TooLong
+    }
+    for i in 0..src.len {
+        dst[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+func derPutTlv(mut dst: []mut u8, pos: usize, tag: u8, body: []u8) -> usize ! CertErr {
+    let p = derPutHeader(dst, pos, tag, body.len)?
+    return derPutRaw(dst, p, body)?
+}
+
+func writeTwoDigits(mut dst: []mut u8, pos: usize, val: i64) {
+    dst[pos] = (48 + (val / 10)) as u8
+    dst[pos + 1] = (48 + (val % 10)) as u8
+}
+
+// Converts Unix seconds to DER UTCTime (1950..2049) or GeneralizedTime.
+func derPutTime(mut dst: []mut u8, pos: usize, ts: i64) -> usize ! CertErr {
+    if ts < 0 {
+        fail CertErr.Syntax
+    }
+    let z = (ts / 86400) + 719468
+    let secs = ts % 86400
+    var era = z / 146097
+    if z < 0 && z % 146097 != 0 {
+        era -= 1
+    }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    var year = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    var month = mp + 3
+    if mp >= 10 {
+        month = mp - 9
+    }
+    if month <= 2 {
+        year += 1
+    }
+    let hour = secs / 3600
+    let rem = secs % 3600
+    let minute = rem / 60
+    let second = rem % 60
+    var buf: [15]u8
+    if year >= 1950 && year <= 2049 {
+        writeTwoDigits(buf[..], 0, year % 100)
+        writeTwoDigits(buf[..], 2, month)
+        writeTwoDigits(buf[..], 4, day)
+        writeTwoDigits(buf[..], 6, hour)
+        writeTwoDigits(buf[..], 8, minute)
+        writeTwoDigits(buf[..], 10, second)
+        buf[12] = 90u8
+        return derPutTlv(dst, pos, 0x17u8, buf[0..13])?
+    }
+    writeTwoDigits(buf[..], 0, year / 100)
+    writeTwoDigits(buf[..], 2, year % 100)
+    writeTwoDigits(buf[..], 4, month)
+    writeTwoDigits(buf[..], 6, day)
+    writeTwoDigits(buf[..], 8, hour)
+    writeTwoDigits(buf[..], 10, minute)
+    writeTwoDigits(buf[..], 12, second)
+    buf[14] = 90u8
+    return derPutTlv(dst, pos, 0x18u8, buf[0..15])?
+}
+
+// MakeSelfSignedP256 generates a valid X.509 v3 DER certificate signed with
+// ECDSA P-256 (RFC 6979 deterministic nonce), containing CN + SAN dNSName,
+// critical BasicConstraints CA:TRUE, and critical KeyUsage
+// digitalSignature|keyCertSign.
+func MakeSelfSignedP256(priv32: []u8, dns_name: []u8, not_before: i64, not_after: i64, mut der_out: []mut u8) -> usize ! CertErr {
+    if priv32.len != 32 {
+        fail CertErr.Key
+    }
+    if dns_name.len == 0 || dns_name.len > 253 {
+        fail CertErr.HostName
+    }
+    if not_before < 0 || not_after < not_before {
+        fail CertErr.Syntax
+    }
+    var pub65: [65]u8
+    if !ec.PublicKey(ec.Curve.P256, priv32, pub65[..]) {
+        fail CertErr.Key
+    }
+    // Derive a deterministic positive non-zero 16-byte serial number.
+    var pub_hash: [32]u8
+    if !crypto.Sha256Into(pub65[..], pub_hash[..]) {
+        fail CertErr.Key
+    }
+    var serial: [16]u8
+    for i in 0..16 {
+        serial[i] = pub_hash[i]
+    }
+    serial[0] = (serial[0] & 0x7fu8) | 0x01u8
+    // Build commonName RDN Name: SEQUENCE { SET { SEQUENCE { OID 2.5.4.3, UTF8String dns_name } } }
+    var attr_body: [280]u8
+    var ap = derPutRaw(attr_body[..], 0, b"\x06\x03\x55\x04\x03")?
+    ap = derPutTlv(attr_body[..], ap, 0x0cu8, dns_name)?
+    var atv_buf: [288]u8
+    let atv_len = derPutTlv(atv_buf[..], 0, 0x30u8, attr_body[0..ap])?
+    var rdn_buf: [296]u8
+    let rdn_len = derPutTlv(rdn_buf[..], 0, 0x31u8, atv_buf[0..atv_len])?
+    var name_buf: [304]u8
+    let name_len = derPutTlv(name_buf[..], 0, 0x30u8, rdn_buf[0..rdn_len])?
+    // Build validity SEQUENCE.
+    var val_body: [64]u8
+    var vp = derPutTime(val_body[..], 0, not_before)?
+    vp = derPutTime(val_body[..], vp, not_after)?
+    var val_buf: [72]u8
+    let val_len = derPutTlv(val_buf[..], 0, 0x30u8, val_body[0..vp])?
+    // Build SubjectPublicKeyInfo SEQUENCE.
+    var spki_body: [128]u8
+    var sp = derPutTlv(spki_body[..], 0, 0x30u8, KEY_P256)?
+    var spki_bits: [66]u8
+    spki_bits[0] = 0u8
+    for i in 0..65 {
+        spki_bits[1 + i] = pub65[i]
+    }
+    sp = derPutTlv(spki_body[..], sp, 0x03u8, spki_bits[..])?
+    var spki_buf: [136]u8
+    let spki_len = derPutTlv(spki_buf[..], 0, 0x30u8, spki_body[0..sp])?
+    // Build extensions: BasicConstraints (CA:TRUE, critical), KeyUsage (digitalSignature|keyCertSign, critical), SAN (dNSName).
+    var ext_list: [384]u8
+    var ep: usize = 0
+    // BasicConstraints: 2.5.29.19, critical=TRUE, value=SEQUENCE{BOOLEAN TRUE}
+    ep = derPutRaw(ext_list[..], ep, b"\x30\x0f\x06\x03\x55\x1d\x13\x01\x01\xff\x04\x05\x30\x03\x01\x01\xff")?
+    // KeyUsage: 2.5.29.15, critical=TRUE, value=BIT STRING(2 unused bits, 0x84)
+    ep = derPutRaw(ext_list[..], ep, b"\x30\x0e\x06\x03\x55\x1d\x0f\x01\x01\xff\x04\x04\x03\x02\x02\x84")?
+    // SubjectAltName: 2.5.29.17, value=SEQUENCE{[2] IMPLICIT dNSName}
+    var san_seq_body: [264]u8
+    let san_sb_len = derPutTlv(san_seq_body[..], 0, 0x82u8, dns_name)?
+    var san_val: [272]u8
+    let san_val_len = derPutTlv(san_val[..], 0, 0x30u8, san_seq_body[0..san_sb_len])?
+    var san_ext_body: [296]u8
+    var sep = derPutRaw(san_ext_body[..], 0, b"\x06\x03\x55\x1d\x11")?
+    sep = derPutTlv(san_ext_body[..], sep, 0x04u8, san_val[0..san_val_len])?
+    ep = derPutTlv(ext_list[..], ep, 0x30u8, san_ext_body[0..sep])?
+    var exts_seq: [400]u8
+    let exts_seq_len = derPutTlv(exts_seq[..], 0, 0x30u8, ext_list[0..ep])?
+    var exts_wrapped: [408]u8
+    let exts_len = derPutTlv(exts_wrapped[..], 0, 0xa3u8, exts_seq[0..exts_seq_len])?
+    // signatureAlgorithm SEQUENCE { OID ecdsa-with-SHA256 }
+    var alg_buf: [16]u8
+    let alg_len = derPutTlv(alg_buf[..], 0, 0x30u8, OID_ECDSA_SHA256)?
+    // Assemble tbsCertificate body.
+    var tbs_body: [1536]u8
+    var tp: usize = 0
+    // [0] EXPLICIT version v3 (2)
+    tp = derPutRaw(tbs_body[..], tp, b"\xa0\x03\x02\x01\x02")?
+    tp = derPutTlv(tbs_body[..], tp, 0x02u8, serial[..])?
+    tp = derPutRaw(tbs_body[..], tp, alg_buf[0..alg_len])?
+    tp = derPutRaw(tbs_body[..], tp, name_buf[0..name_len])?
+    tp = derPutRaw(tbs_body[..], tp, val_buf[0..val_len])?
+    tp = derPutRaw(tbs_body[..], tp, name_buf[0..name_len])?
+    tp = derPutRaw(tbs_body[..], tp, spki_buf[0..spki_len])?
+    tp = derPutRaw(tbs_body[..], tp, exts_wrapped[0..exts_len])?
+    var tbs: [1600]u8
+    let tbs_len = derPutTlv(tbs[..], 0, 0x30u8, tbs_body[0..tp])?
+    // Hash and sign tbsCertificate with ECDSA P-256 deterministic nonce.
+    var digest: [32]u8
+    if !crypto.Sha256Into(tbs[0..tbs_len], digest[..]) {
+        fail CertErr.Key
+    }
+    var r: [32]u8
+    var s: [32]u8
+    if !ec.SignDeterministic(ec.Curve.P256, priv32, digest[..], r[..], s[..]) {
+        fail CertErr.Key
+    }
+    var sig_der: [80]u8
+    let sig_len = ec.EncodeDerSig(r[..], s[..], sig_der[..])
+    if sig_len == 0 {
+        fail CertErr.BadSignature
+    }
+    var sig_bits: [81]u8
+    sig_bits[0] = 0u8
+    for i in 0..sig_len {
+        sig_bits[1 + i] = sig_der[i]
+    }
+    // Outer Certificate SEQUENCE.
+    var outer_body_len = tbs_len + alg_len
+    outer_body_len += 1 + derLenSize(1 + sig_len) + 1 + sig_len
+    var out_pos = derPutHeader(der_out, 0, 0x30u8, outer_body_len)?
+    out_pos = derPutRaw(der_out, out_pos, tbs[0..tbs_len])?
+    out_pos = derPutRaw(der_out, out_pos, alg_buf[0..alg_len])?
+    out_pos = derPutTlv(der_out, out_pos, 0x03u8, sig_bits[0..1 + sig_len])?
+    return out_pos
+}
+
+// DerToPem encodes a DER certificate as PEM wrapped at 64 base64 characters per line.
+func DerToPem(der: []u8, mut pem_out: []mut u8) -> usize ! CertErr {
+    let head = b"-----BEGIN CERTIFICATE-----\n"
+    let tail = b"-----END CERTIFICATE-----\n"
+    var p = derPutRaw(pem_out, 0, head)?
+    var off: usize = 0
+    while off < der.len {
+        var chunk_end = off + 48
+        if chunk_end > der.len {
+            chunk_end = der.len
+        }
+        let need = base64.EncodedLen(chunk_end - off)
+        if p > pem_out.len || pem_out.len - p < need + 1 {
+            fail CertErr.TooLong
+        }
+        let wrote = base64.Encode(der[off..chunk_end], pem_out[p..p + need])
+        if wrote.err != 0 {
+            fail CertErr.Syntax
+        }
+        p += wrote.val
+        pem_out[p] = 10u8
+        p += 1
+        off = chunk_end
+    }
+    return derPutRaw(pem_out, p, tail)?
 }

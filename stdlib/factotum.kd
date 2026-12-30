@@ -6,12 +6,14 @@ import (
     std.plan9 as p9
     std.crypto
     std.aead
+    std.ec
 )
 
 const (
     KEY_HMAC: u8 = 1
     KEY_AEAD: u8 = 2
     KEY_OPAQUE: u8 = 3
+    KEY_P256: u8 = 4
     VAULT_SLOTS: usize = 32
     VAULT_MAX_VERSIONS: usize = 4
     VAULT_NAME_MAX: usize = 64
@@ -39,6 +41,8 @@ const (
     NODE_OP_VERIFY: u8 = 9
     NODE_OP_SEAL: u8 = 10
     NODE_OP_OPEN: u8 = 11
+    NODE_DIR_SIGN_P256: u8 = 12
+    NODE_OP_SIGN_P256: u8 = 13
     // Error codes matching std.plan9 / Linux errno.
     FT_ENOENT: i32 = 2
     FT_EIO: i32 = 5
@@ -266,7 +270,10 @@ func VaultPut(v: &mut Vault, name: str, namespace: str, kind: u8, key_bytes: []u
     guard validKeyName(nb) && nsb.len <= VAULT_NS_MAX && key_bytes.len > 0 && key_bytes.len <= VAULT_KEY_MAX else {
         fail FT_EINVAL
     }
-    guard kind == KEY_HMAC || kind == KEY_AEAD || kind == KEY_OPAQUE else {
+    guard kind == KEY_HMAC || kind == KEY_AEAD || kind == KEY_OPAQUE || kind == KEY_P256 else {
+        fail FT_EINVAL
+    }
+    if kind == KEY_P256 && key_bytes.len != 32 {
         fail FT_EINVAL
     }
     var idx = vaultFind(v, nb) ?? VAULT_SLOTS
@@ -301,7 +308,10 @@ func VaultPutVersion(v: &mut Vault, name: str, namespace: str, kind: u8, version
     guard validKeyName(nb) && nsb.len <= VAULT_NS_MAX && key_bytes.len > 0 && key_bytes.len <= VAULT_KEY_MAX && version >= 1u32 else {
         fail FT_EINVAL
     }
-    guard kind == KEY_HMAC || kind == KEY_AEAD || kind == KEY_OPAQUE else {
+    guard kind == KEY_HMAC || kind == KEY_AEAD || kind == KEY_OPAQUE || kind == KEY_P256 else {
+        fail FT_EINVAL
+    }
+    if kind == KEY_P256 && key_bytes.len != 32 {
         fail FT_EINVAL
     }
     var idx = vaultFind(v, nb) ?? VAULT_SLOTS
@@ -440,6 +450,9 @@ func kindLabel(kind: u8) -> []u8 {
     if kind == KEY_AEAD {
         return b"aead"
     }
+    if kind == KEY_P256 {
+        return b"p256"
+    }
     return b"opaque"
 }
 
@@ -486,6 +499,46 @@ func VaultVerifyHMAC(v: &Vault, name: str, msg: []u8, expected_hex: []u8) -> !bo
     let ok = crypto.ConstTimeEq(computed[..], expected_hex)
     zeroBytes(computed[..])
     return ok
+}
+
+// VaultSignP256 signs a 32-byte digest with a stored 32-byte P-256 private key
+// using RFC 6979 deterministic ECDSA and returns the ASN.1 DER signature length.
+// The raw private key never leaves the Vault.
+func VaultSignP256(v: &Vault, name: str, digest32: []u8, mut der_sig_out: []mut u8) -> !usize {
+    let idx = vaultFind(v, name.bytes()) ?? VAULT_SLOTS
+    guard idx < VAULT_SLOTS else {
+        fail FT_ENOENT
+    }
+    guard v.Slots[idx].Kind == KEY_P256 else {
+        fail FT_EACCES
+    }
+    guard v.Slots[idx].KeyLen == 32 && digest32.len == 32 else {
+        fail FT_EINVAL
+    }
+    var r: [32]u8
+    var s: [32]u8
+    let signed = ec.SignDeterministic(ec.Curve.P256, v.Slots[idx].Key[0..32], digest32, r[..], s[..])
+    if !signed {
+        zeroBytes(r[..])
+        zeroBytes(s[..])
+        fail FT_EINVAL
+    }
+    var der: [80]u8
+    let dlen = ec.EncodeDerSig(r[..], s[..], der[..])
+    zeroBytes(r[..])
+    zeroBytes(s[..])
+    guard dlen > 0 else {
+        fail FT_EINVAL
+    }
+    guard der_sig_out.len >= dlen else {
+        zeroBytes(der[0..dlen])
+        fail FT_ENOSPC
+    }
+    for i in 0..dlen {
+        der_sig_out[i] = der[i]
+    }
+    zeroBytes(der[0..dlen])
+    return dlen
 }
 
 func deriveAeadKey(raw_key: []u8, mut out_key: []mut u8) {
@@ -1220,8 +1273,12 @@ func vaultListKeysJSONFiltered(v: &Vault, scope: &PolicyScope, filter: bool, mut
     return appendBytes(out, p, b"]")?
 }
 
+func isOpNode(kind: u8) -> bool {
+    return kind == NODE_OP_SIGN || kind == NODE_OP_VERIFY || kind == NODE_OP_SEAL || kind == NODE_OP_OPEN || kind == NODE_OP_SIGN_P256
+}
+
 func opNameForNode(kind: u8) -> []u8 {
-    if kind == NODE_DIR_SIGN || kind == NODE_OP_SIGN {
+    if kind == NODE_DIR_SIGN || kind == NODE_OP_SIGN || kind == NODE_DIR_SIGN_P256 || kind == NODE_OP_SIGN_P256 {
         return b"sign"
     }
     if kind == NODE_DIR_VERIFY || kind == NODE_OP_VERIFY {
@@ -1243,7 +1300,7 @@ func opNameForNode(kind: u8) -> []u8 {
 }
 
 func nodeOpAllowed(scope: &PolicyScope, kind: u8) -> bool {
-    if kind == NODE_DIR_SIGN || kind == NODE_OP_SIGN {
+    if kind == NODE_DIR_SIGN || kind == NODE_OP_SIGN || kind == NODE_DIR_SIGN_P256 || kind == NODE_OP_SIGN_P256 {
         return scope.AllowSign
     }
     if kind == NODE_DIR_VERIFY || kind == NODE_OP_VERIFY {
@@ -1379,6 +1436,8 @@ func handleCtlWrite(v: &mut Vault, data: []u8) -> !void {
             kind = KEY_AEAD
         } else if kind_tok == b"opaque" {
             kind = KEY_OPAQUE
+        } else if kind_tok == b"p256" {
+            kind = KEY_P256
         } else {
             fail FT_EINVAL
         }
@@ -1395,6 +1454,9 @@ func handleCtlWrite(v: &mut Vault, data: []u8) -> !void {
 func execOpWrite(v: &Vault, kind: u8, key_name: str, data: []u8, mut out: []mut u8) -> !usize {
     if kind == NODE_OP_SIGN {
         return VaultSignHMAC(v, key_name, data, out)?
+    }
+    if kind == NODE_OP_SIGN_P256 {
+        return VaultSignP256(v, key_name, data, out)?
     }
     if kind == NODE_OP_VERIFY {
         guard data.len >= 64 else {
@@ -1465,9 +1527,14 @@ func walkOneNode(v: &Vault, cur_kind: u8, seg: []u8, mut out_qid: &mut p9.P9Qid,
             * out_kind = NODE_DIR_OPEN
             return true
         }
+        if seg == b"sign-p256" {
+            *out_qid = ftQid(p9.P9_QTDIR, 8u64)
+            * out_kind = NODE_DIR_SIGN_P256
+            return true
+        }
         return false
     }
-    if cur_kind == NODE_DIR_SIGN || cur_kind == NODE_DIR_VERIFY || cur_kind == NODE_DIR_SEAL || cur_kind == NODE_DIR_OPEN {
+    if cur_kind == NODE_DIR_SIGN || cur_kind == NODE_DIR_VERIFY || cur_kind == NODE_DIR_SEAL || cur_kind == NODE_DIR_OPEN || cur_kind == NODE_DIR_SIGN_P256 {
         let idx = vaultFind(v, seg) ?? VAULT_SLOTS
         if idx >= VAULT_SLOTS {
             return false
@@ -1478,6 +1545,9 @@ func walkOneNode(v: &Vault, cur_kind: u8, seg: []u8, mut out_qid: &mut p9.P9Qid,
         if (cur_kind == NODE_DIR_SEAL || cur_kind == NODE_DIR_OPEN) && v.Slots[idx].Kind != KEY_AEAD {
             return false
         }
+        if cur_kind == NODE_DIR_SIGN_P256 && v.Slots[idx].Kind != KEY_P256 {
+            return false
+        }
         var op_kind: u8 = NODE_OP_OPEN
         if cur_kind == NODE_DIR_SIGN {
             op_kind = NODE_OP_SIGN
@@ -1485,6 +1555,8 @@ func walkOneNode(v: &Vault, cur_kind: u8, seg: []u8, mut out_qid: &mut p9.P9Qid,
             op_kind = NODE_OP_VERIFY
         } else if cur_kind == NODE_DIR_SEAL {
             op_kind = NODE_OP_SEAL
+        } else if cur_kind == NODE_DIR_SIGN_P256 {
+            op_kind = NODE_OP_SIGN_P256
         }
         * out_kind = op_kind
         * out_qid = ftQid(p9.P9_QTFILE, 100u64 + ((op_kind as u64) * 64u64) + (idx as u64))
@@ -1574,7 +1646,7 @@ func handleFrameImpl(v: &mut Vault, st: &mut ServerState, scope: &PolicyScope, n
                 break
             }
             if enforced {
-                if next_kind >= NODE_OP_SIGN {
+                if isOpNode(next_kind) {
                     if !PolicyAllows(scope, seg, opNameForNode(next_kind), now_ms) {
                         denied = true
                         break
@@ -1588,7 +1660,7 @@ func handleFrameImpl(v: &mut Vault, st: &mut ServerState, scope: &PolicyScope, n
             cur_kind = next_kind
             qids[nwqid] = next_qid
             nwqid += 1
-            if next_kind >= NODE_OP_SIGN {
+            if isOpNode(next_kind) {
                 key_len = 0
                 for j in 0..seg.len {
                     if j < key_name.len {
@@ -1603,7 +1675,7 @@ func handleFrameImpl(v: &mut Vault, st: &mut ServerState, scope: &PolicyScope, n
         }
         if nwqid == w.val.nwname {
             if w.val.newfid == w.val.fid {
-                if st.Fids.Slots[src_slot].Kind >= NODE_OP_SIGN && st.Fids.Slots[src_slot].Open {
+                if isOpNode(st.Fids.Slots[src_slot].Kind) && st.Fids.Slots[src_slot].Open {
                     freeOpSlot(st, st.Fids.Slots[src_slot].NodeId)
                 }
                 st.Fids.Slots[src_slot].Qid = cur_qid
@@ -1634,7 +1706,7 @@ func handleFrameImpl(v: &mut Vault, st: &mut ServerState, scope: &PolicyScope, n
         }
         let kind = st.Fids.Slots[slot].Kind
         if enforced {
-            if kind >= NODE_OP_SIGN {
+            if isOpNode(kind) {
                 let key_name = p9.FidPath(&st.Fids, slot)
                 if !PolicyAllows(scope, key_name, opNameForNode(kind), now_ms) {
                     return p9.EncodeRlerror(resp, tag, p9.P9_EACCES)?
@@ -1646,7 +1718,7 @@ func handleFrameImpl(v: &mut Vault, st: &mut ServerState, scope: &PolicyScope, n
         if kind == NODE_KEYS && (lo.val.flags & (p9.P9_DOTL_WRONLY | p9.P9_DOTL_RDWR | p9.P9_DOTL_TRUNC)) != 0u32 {
             return p9.EncodeRlerror(resp, tag, p9.P9_EROFS)?
         }
-        if kind >= NODE_OP_SIGN && !st.Fids.Slots[slot].Open {
+        if isOpNode(kind) && !st.Fids.Slots[slot].Open {
             let op_slot = allocOpSlot(st)
             if op_slot.err != 0 {
                 return p9.EncodeRlerror(resp, tag, op_slot.err as u32)?
@@ -1681,7 +1753,7 @@ func handleFrameImpl(v: &mut Vault, st: &mut ServerState, scope: &PolicyScope, n
             mode = 0o100444u32
         }
         var size: u64 = 0u64
-        if st.Fids.Slots[slot].Kind >= NODE_OP_SIGN && st.Fids.Slots[slot].Open {
+        if isOpNode(st.Fids.Slots[slot].Kind) && st.Fids.Slots[slot].Open {
             let idx = st.Fids.Slots[slot].NodeId as usize
             if idx < FT_OP_SLOTS {
                 size = st.OpRespLen[idx] as u64
@@ -1710,12 +1782,12 @@ func handleFrameImpl(v: &mut Vault, st: &mut ServerState, scope: &PolicyScope, n
         }
         var out_pos: usize = 0
         if kind == NODE_ROOT {
-            let names: [6]str = ["ctl", "keys", "sign", "verify", "seal", "open"]
-            let qtypes: [6]u8 = [p9.P9_QTFILE, p9.P9_QTFILE, p9.P9_QTDIR, p9.P9_QTDIR, p9.P9_QTDIR, p9.P9_QTDIR]
-            let paths: [6]u64 = [2u64, 3u64, 4u64, 5u64, 6u64, 7u64]
-            let nkinds: [6]u8 = [NODE_CTL, NODE_KEYS, NODE_DIR_SIGN, NODE_DIR_VERIFY, NODE_DIR_SEAL, NODE_DIR_OPEN]
+            let names: [7]str = ["ctl", "keys", "sign", "verify", "seal", "open", "sign-p256"]
+            let qtypes: [7]u8 = [p9.P9_QTFILE, p9.P9_QTFILE, p9.P9_QTDIR, p9.P9_QTDIR, p9.P9_QTDIR, p9.P9_QTDIR, p9.P9_QTDIR]
+            let paths: [7]u64 = [2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64]
+            let nkinds: [7]u8 = [NODE_CTL, NODE_KEYS, NODE_DIR_SIGN, NODE_DIR_VERIFY, NODE_DIR_SEAL, NODE_DIR_OPEN, NODE_DIR_SIGN_P256]
             var emit_idx: u64 = 0u64
-            for i in 0..6 {
+            for i in 0..7 {
                 if enforced && !nodeOpAllowed(scope, nkinds[i]) {
                     continue
                 }
@@ -1736,13 +1808,15 @@ func handleFrameImpl(v: &mut Vault, st: &mut ServerState, scope: &PolicyScope, n
             }
             return p9.EncodeRreaddir(resp, tag, out_buf[0..out_pos])?
         }
-        if kind == NODE_DIR_SIGN || kind == NODE_DIR_VERIFY || kind == NODE_DIR_SEAL || kind == NODE_DIR_OPEN {
+        if kind == NODE_DIR_SIGN || kind == NODE_DIR_VERIFY || kind == NODE_DIR_SEAL || kind == NODE_DIR_OPEN || kind == NODE_DIR_SIGN_P256 {
             if enforced && !nodeOpAllowed(scope, kind) {
                 return p9.EncodeRlerror(resp, tag, p9.P9_EACCES)?
             }
             var want_kind: u8 = KEY_AEAD
             if kind == NODE_DIR_SIGN || kind == NODE_DIR_VERIFY {
                 want_kind = KEY_HMAC
+            } else if kind == NODE_DIR_SIGN_P256 {
+                want_kind = KEY_P256
             }
             let op_name = opNameForNode(kind)
             var idx: u64 = 0u64
@@ -1790,7 +1864,7 @@ func handleFrameImpl(v: &mut Vault, st: &mut ServerState, scope: &PolicyScope, n
             }
             return p9.EncodeRwrite(resp, tag, data.len as u32)?
         }
-        if kind >= NODE_OP_SIGN {
+        if isOpNode(kind) {
             if !st.Fids.Slots[slot].Open {
                 return p9.EncodeRlerror(resp, tag, p9.P9_EBADF)?
             }
@@ -1843,7 +1917,7 @@ func handleFrameImpl(v: &mut Vault, st: &mut ServerState, scope: &PolicyScope, n
             p = appendUsizeDec(data_buf, p, VaultCount(v))?
             p = appendBytes(data_buf, p, b"\n")?
             src = data_buf[0..p]
-        } else if kind >= NODE_OP_SIGN {
+        } else if isOpNode(kind) {
             let key_bytes = p9.FidPath(&st.Fids, slot)
             if enforced && !PolicyAllows(scope, key_bytes, opNameForNode(kind), now_ms) {
                 return p9.EncodeRlerror(resp, tag, p9.P9_EACCES)?
@@ -1872,7 +1946,7 @@ func handleFrameImpl(v: &mut Vault, st: &mut ServerState, scope: &PolicyScope, n
             return p9.EncodeRlerror(resp, tag, p9.P9_EINVAL)?
         }
         let slot = p9.FidFind(&st.Fids, fid.val) ?? p9.P9_FID_SLOTS
-        if slot < p9.P9_FID_SLOTS && st.Fids.Slots[slot].Kind >= NODE_OP_SIGN && st.Fids.Slots[slot].Open {
+        if slot < p9.P9_FID_SLOTS && isOpNode(st.Fids.Slots[slot].Kind) && st.Fids.Slots[slot].Open {
             freeOpSlot(st, st.Fids.Slots[slot].NodeId)
         }
         let _removed = p9.FidRemove(&mut st.Fids, fid.val)
@@ -2172,6 +2246,18 @@ func ClientSignHMAC(c: &mut Client, name: str, msg: []u8, mut hex_out: []mut u8,
         fail FT_EIO
     }
     return 64
+}
+
+// ClientSignP256 asks a remote Factotum over AF_UNIX to sign a 32-byte digest
+// with a stored P-256 key and returns the ASN.1 DER signature length.
+func ClientSignP256(c: &mut Client, name: str, digest32: []u8, mut der_sig_out: []mut u8, timeout_ms: u32) -> !usize uses /factotum:ctl, /clock:ro {
+    guard digest32.len == 32 else {
+        fail FT_EINVAL
+    }
+    guard der_sig_out.len >= 64 else {
+        fail FT_ENOSPC
+    }
+    return ftOpRoundTrip(c, "sign-p256", name, digest32, der_sig_out, timeout_ms)?
 }
 
 func ClientVerifyHMAC(c: &mut Client, name: str, msg: []u8, expected_hex: []u8, timeout_ms: u32) -> !bool uses /factotum:ctl, /clock:ro {
