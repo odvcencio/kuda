@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `std.plan9` now provides the complete 9P2000.L message/flag/errno constant set, a pure zero-allocation wire codec (`VersionMsg`, `AttachReq`, `WalkReq`/`WalkResp`, `LopenReq`/`RlopenResp`, `GetattrReq`/`Attr` with exact 153-byte `v9fs`-compatible payload, `ReadReq`/`Rread`, `WriteReq`/`Rwrite`, `ReaddirReq`/`Rreaddir` with `AppendDirent`/`ReadDirent`, `Tclunk`/`Rclunk`, `Tflush`/`Rflush`, `Rlerror`), a 64-slot fixed-slab `FidTable`, a fail-closed ELF64 `.kuda.seal` verifier (`VerifyElfSeal`) matching `kudac/standalone/cell.kd`, and a thin TCP/`AF_UNIX` framing transport and client (`ReadFrame`, `WriteFrame`, `ClientDial`, `ClientHandshake`, `ClientWalk`, `ClientOpen`, `ClientGetattr`, `ClientRead`, `ClientWrite`, `ClientReaddir`, `ClientClunk`, `ClientReadFile`, `ClientWriteFile`). All previous exports remain compatible.
+
 - `scripts/ptx_rows.kd` prints shaders for Apple GPUs in Metal Shading Language. The new module `metal-glimmer` holds the kernels of the Glimmer model: paired normalization, packed projections, attention over a ring or over pages, matrix tiles, attention for a prompt, cache writes and the choice of the next token. The attention of the `metal-decoder` module now guards against scores of negative infinity. See [the native reference](docs/NATIVE.md#shaders-for-apple-gpus).
 
 - The browser target supports asynchronous functions and callbacks with `browser.Await`, `browser.TryAsync`, optional method calls with `browser.Invoke`, and block-scoped `defer` for cleanup on success and failure.

@@ -187,7 +187,7 @@ The [compiler manual](../kudac/standalone/README.md) describes `kuda get --archi
 | `std.wire` | read and write binary fields; CRC-32 (IEEE) | `EncodeUvarint(v: u64, mut dst: []mut u8) -> ?[]u8` |
 | `std.flate` | unpack gzip files and DEFLATE data | `Unpack(z: &mut Reader, data: []u8, out: []mut u8) -> usize ! FlateErr` |
 | `std.tar` | read tar archives | `CheckPath(path: []u8) -> void ! TarErr` |
-| `std.plan9` | headers and open modes of 9P2000.L | `P9ModeAllowsWrite(mode: OpenMode) -> bool` |
+| `std.plan9` | 9P2000.L constants, pure wire codec, fixed-slab `FidTable`, ELF `.kuda.seal` verifier, and thin TCP/`AF_UNIX` client | `VerifyElfSeal(path: str, mut manifest_out: []mut u8, mut out_len: &mut usize) -> !SealInfo uses /fs:ro` |
 | `std.task` | check KDT1 and KDJ1 frames; add up numbers in a fixed tree order | `Crc32c(data: []u8) -> u32` |
 
 ### Network
