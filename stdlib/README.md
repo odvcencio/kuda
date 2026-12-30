@@ -53,6 +53,7 @@ To look something up:
 | `std.url` | Takes `http`, `https` and `unix` addresses apart, and has percent-encoding |
 | `std.tls` | A TLS 1.3 client. Nobody outside this project has reviewed it. |
 | `std.x509` | Reads certificates and checks a chain |
+| `std.mesh` | Encrypted packets between two nodes over UDP, with keys that are meant to resist quantum computers. Nobody outside this project has reviewed it. |
 | `std.plan9` | The messages of the 9P2000.L protocol, a small client for TCP and Unix sockets, a server for one folder, and a check of the seal in a program file |
 
 ### Cryptography

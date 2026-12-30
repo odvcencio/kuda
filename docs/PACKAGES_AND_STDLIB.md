@@ -223,10 +223,10 @@ The [compiler manual](../kudac/standalone/README.md#fetch-a-module) describes `k
 | `std.url` | take an `http`, `https` or `unix` address apart; percent-encoding | `Parse(raw: str) -> URL ! UrlErr` |
 | `std.tls` | TLS 1.3 client and server (RFC 8446) with hybrid post-quantum `X25519MLKEM768` (`0x11EC`), mutual TLS 1.3 (mTLS), and keyless Factotum P-256 signing hooks | `Connect`, `ConnectHybrid`, `ConnectMtls`, `ConnectHybridMtls`, `ConnectMtlsBegin`, `ConnectMtlsComplete`, `Accept`, `AcceptBegin`, `AcceptComplete`, `AcceptMtls`, `AcceptMtlsBegin`, `AcceptMtlsComplete`, `PeerCommonName`, `PeerCertSha256`, `PeerCertNotAfter`, `IsMutualTls` |
 | `std.x509` | read certificates, verify server and client chains, extract subject CN, generate self-signed and CA-issued P-256 v3 DER certs (local or keyless), and encode PEM | `Parse`, `Verify`, `VerifyClient`, `SubjectCN`, `MakeSelfSignedP256`, `BuildLeafTbsP256`, `AssembleSignedCertP256`, `SignLeafCertP256`, `DerToPem` |
-| `std.mesh` | post-quantum zero-trust UDP mesh (`X25519` + `ML-KEM-768` + `ML-DSA-65` + `ChaCha20-Poly1305`) with a 64-packet sliding `ReplayWindow` | `BuildHandshakeInit`, `RespondHandshake`, `CompleteHandshake`, `SealPacket`, `OpenPacket`, `UdpBind`, `UdpSendPacket`, `UdpRecvPacket` |
+| `std.mesh` | post-quantum zero-trust UDP mesh (`X25519` + `ML-KEM-768` + `ML-DSA-65` + `ChaCha20-Poly1305`) with a 64-packet sliding `ReplayWindow`; see [the guide](#talk-to-another-node-over-udp) | `BuildHandshakeInit(local_id: &Identity, peer_pk: []u8, sender_id: u32, mut hs: &mut Handshake, mut out: []mut u8) -> !usize uses /rand:ro`, `RespondHandshake`, `CompleteHandshake`, `SealPacket`, `OpenPacket`, `CloseSession`, `WipeHandshake`, `UdpBind`, `UdpSendPacket`, `UdpRecvPacket` |
 | `x.web` | WebSocket, server-sent events, signed sessions, page patches | `WsEncode(mut out: []mut u8, op: u8, data: []u8, mask: []u8) -> usize` |
 
-Nobody outside this project has reviewed `std.tls`. `std.x509` does not ask whether a certificate was revoked.
+Nobody outside this project has reviewed `std.tls` and `std.mesh`. `std.x509` does not ask whether a certificate was revoked.
 
 ### Cryptography
 
@@ -245,7 +245,7 @@ Nobody outside this project has reviewed `std.tls`. `std.x509` does not ask whet
 - `std.bigmod`, `std.ec` and `std.rsa` take a time that depends on their inputs. Use them with public values only.
 - `Seal` encrypts `buf` in place and puts the tag into its last 16 bytes.
 - Pass the same array of 25 `u64` as `st` and `st_ro` to `Sha3256Oneshot`. With two arrays the digest is wrong, and there is no message.
-- `kuda check` and `kuda build` refuse a function with `@constant_time` if its machine code divides with a hardware instruction, or if a branch or an index depends on a secret (`KD4401`). No command measures the time. Do not rely on `std.pqc` or `std.mldsa` for secret keys.
+- `kuda check` and `kuda build` refuse a function with `@constant_time` if its machine code divides with a hardware instruction, or if a branch or an index depends on a secret (`KD4401`). No command measures the time. Do not rely on `std.pqc` or `std.mldsa` for secret keys. `std.mesh` uses both with secret keys, so this limit holds for it too.
 
 ### Graphics, sound and games
 
@@ -598,6 +598,72 @@ func Send(socket: i32, file: i32, request: &http.Request) -> !void uses /net:rw,
 If the program has nothing else to do, `http.SendFileStream(fd, 200, b"audio/mpeg", b"", path)` sends the whole file with one call, in parts of 8 KiB. It does not answer a request for a range.
 
 `Response.EmbeddedHTML` sends an HTML page that a page of the same origin may show in a frame. Use `Send` for all other pages.
+
+### Talk to another node over UDP
+
+`std.mesh` gives two nodes an encrypted connection over UDP. Each node has an `Identity`, a pair of ML-DSA-65 keys, and knows the public key of the other one. This program plays both nodes, `a` and `b`:
+
+```kuda
+pkg main
+
+import std.mesh
+
+func main() -> !void uses /net/udp:rw, /net/tcp:stat, /rand:ro, /io/stdout:wo {
+    var a: mesh.Identity
+    var b: mesh.Identity
+    guard mesh.GenerateIdentity(&mut a) && mesh.GenerateIdentity(&mut b) else {
+        fail 5
+    }
+    let fa = mesh.UdpBind("127.0.0.1:0")?
+    let fb = mesh.UdpBind("127.0.0.1:0")?
+    var at: [64]u8
+    let toB = format(at[..], "127.0.0.1:{net.local_port(fb)?}") ?? ""
+    var from: [64]u8
+    var wire: [8221]u8
+    var first: [mesh.MESH_INIT_LEN]u8
+    var answer: [mesh.MESH_RESP_LEN]u8
+    // a names b and sends the first packet.
+    var hs: mesh.Handshake
+    let n1 = mesh.BuildHandshakeInit(&a, b.Pk[..], 1, &mut hs, first[..])?
+    mesh.UdpSendPacket(fa, toB, first[0..n1])?
+    // b answers a packet of a.
+    var sb: mesh.Session
+    let n2 = mesh.UdpRecvPacket(fb, wire[..], from[..], 1000)?
+    let n3 = mesh.RespondHandshake(&b, a.Pk[..], wire[0..n2], 2, &mut sb, answer[..])?
+    var len: usize
+    while len < from.len && from[len] != 0 {
+        len += 1
+    }
+    mesh.UdpSendPacket(fb, from[0..len].as_str(), answer[0..n3])?
+    // a has its session, and sends first.
+    var sa: mesh.Session
+    let n4 = mesh.UdpRecvPacket(fa, wire[..], from[..], 1000)?
+    mesh.CompleteHandshake(&mut hs, wire[0..n4], &mut sa)?
+    let n5 = mesh.SealPacket(&mut sa, b"hello", wire[..])?
+    mesh.UdpSendPacket(fa, toB, wire[0..n5])?
+    var text: [mesh.MESH_MAX_PAYLOAD]u8
+    let n6 = mesh.UdpRecvPacket(fb, wire[..], from[..], 1000)?
+    let n7 = mesh.OpenPacket(&mut sb, wire[0..n6], text[..])?
+    println("{text[0..n7].as_str()}, established: {sb.Established}")
+    mesh.CloseSession(&mut sa)
+    mesh.CloseSession(&mut sb)
+}
+```
+
+It prints `hello, established: true`.
+
+| Packet | What it carries | What its ML-DSA-65 signature covers |
+|---|---|---|
+| First, 4,562 bytes | number of the initiator, SHA-256 of the public key of the responder, X25519 key, ML-KEM-768 key | the role "initiator", the SHA-256 of both public keys, and the packet up to the signature |
+| Answer, 4,438 bytes | both numbers, X25519 key, ML-KEM-768 ciphertext | the role "responder", the SHA-256 of both public keys, the whole first packet, and the answer up to the signature |
+
+- **Keys.** Both sides derive one ChaCha20-Poly1305 key for each direction from the two shared secrets, both public keys and both packets. The library draws the secrets for each handshake and wipes them after it.
+- **The initiator sends first.** The session of the responder is `Pending` until it opens a packet of the initiator, and `SealPacket` fails with 13 until then. Seal an empty payload if the initiator has nothing to say. Trust `PeerFp` only when `Established` is true.
+- **Lost packets.** Send the same bytes again. A second call of `RespondHandshake` or `CompleteHandshake` for a session that is in use fails with 114 and changes nothing.
+- **A peer that stays silent.** `CloseSession` and `WipeHandshake` wipe the state, and you can use the variable again.
+- **Do not copy** a `Session` or a `Handshake`. Two copies would use the same packet numbers under the same key.
+- **Not included.** Each first packet costs the responder one signature check, also a forged one, because there is no cookie. A recorded first packet that comes again gives a session that stays `Pending`. So use a `Session` of its own for each first packet that you answer.
+- **Nobody outside this project has reviewed `std.mesh`.** It uses `std.pqc` and `std.mldsa` with secret keys, and no command measures their time.
 
 ### Compose a shared scene for rendering and physics
 
