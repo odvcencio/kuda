@@ -11,7 +11,11 @@ The [runner](run_scene_bench.kd) uses `dist/kuda` by default. Set `KUDA_BIN` to 
 
 The scene has 16,384 moving boxes and 256 rigs with 64 bones each. Each frame refits the bounding volume hierarchy, culls boxes outside the camera view, computes joint and normal matrices, sorts visible draws and packs 128 bytes of uniforms per draw. The benchmark measures CPU work through the last packed command. It issues no GPU calls.
 
-Each tree node has two four-float rows. The first three lanes hold the bounds and the fourth carries the leaf ID or count. Culling moves four boxes together and tests them against each of the six camera planes. It computes depth only for visible boxes. Skinning processes the same bone in four rigs at once. Each lane normalizes its quaternion and composes the bone with its parent, which has already been processed. The normal matrix uses the three cofactor columns and a shared reciprocal determinant for each lane. The timed pass writes both matrix buffers in the original rig order.
+Each tree node has two four-float rows. The first three lanes hold the bounds and the fourth carries the leaf ID or count. Initialization sets those fixed leaf values. Each frame updates all bounds, including those of rejected boxes, and refits the tree from the leaves to the root.
+
+Culling prepares the six camera planes once per frame. It computes motion and camera depth for four boxes at a time, then checks each box against three pairs of opposite planes. A box touching a plane remains visible. Only visible boxes write poses for the draw pass.
+
+Skinning processes the same bone in four rigs at once. Each lane normalizes its quaternion and composes the bone with its parent, which has already been processed. The normal matrix uses the three cofactor columns and a shared reciprocal determinant for each lane. The timed pass writes both matrix buffers in the original rig order.
 
 Material IDs already order draws by pass and pipeline, and culling emits instance IDs in ascending order. Three stable 10-bit radix passes sort the 29 bits for material, depth and mesh while preserving the instance ID as the tie-breaker.
 
