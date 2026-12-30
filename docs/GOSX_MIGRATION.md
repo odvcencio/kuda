@@ -9,10 +9,10 @@ GoSX is a web framework written in Go. This page is for people who have a GoSX a
 | Pages, routes, forms and live updates on the server | [Shimu](https://github.com/odvcencio/shimu), a web framework in Kuda. `std.http` is the HTTP part of the library, if you want no framework. |
 | Interactive parts of a page, in TypeScript or TinyGo | `kuda build --target=browser` writes a JavaScript file |
 | Number work in WebAssembly | `kuda build --target=wasm32` writes a module with no imports |
-| 3D scenes | `x.scene3d` in the library, and the scene packages of Shimu |
+| 3D scenes | `std.scene3d` in the library, and the scene packages of Shimu |
 | Message headers that are written twice, in Go and TypeScript | One `@wire` struct. The compiler checks its size. |
 
-[Web pages and 3D graphics](WEB_AND_GFX3D.md) explains the targets and `x.scene3d`. The [Shimu documentation](https://shimu.m31labs.dev) explains the framework.
+[Web pages and 3D graphics](WEB_AND_GFX3D.md) explains the targets and `std.scene3d`. The [Shimu documentation](https://shimu.m31labs.dev) explains the framework.
 
 Attributes and message formats are not the same as in GoSX. Shimu uses names such as `data-shimu-island`, and sends page changes in its own format, KDB.
 

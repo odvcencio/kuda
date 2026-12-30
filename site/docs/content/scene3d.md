@@ -2,7 +2,38 @@
 
 [[toc]]
 
-`x.scene3d` describes a scene as a small packet of bytes. Your program sends a full packet first and then only what moved. The same module turns the packets into drawing commands that a page plays with WebGPU.
+Try [Parallax](/scene3d) in a browser with WebGPU. Shimu streams geometry as you move the camera. Selena shaders draw the rays and the light in the water. Select **Lens**, wait for the image to settle, then tap a ray to focus. **Save EXR** exports the linear image before tone mapping.
+
+You can also open the [standalone player](/selena/index.html), try [1,048,576 instances](/selena/wide.html) or explore the [four KGPU demos](/scene3d/classic).
+
+## Build Parallax
+
+Choose the part of a scene you want to control.
+
+| You want to | Start with |
+| --- | --- |
+| Change lighting or materials | [Write a shader](#write-a-shader) with Selena |
+| Change the camera, focus or animation | [Kuda motion module](https://github.com/odvcencio/kuda/blob/main/examples/selena/stream/motion.kd) |
+| Move the same object in a renderer and a simulation | [Build a scene from layers](#build-a-scene-from-layers) with [`std.scene`](/api/std.scene) |
+| Send one changed transform to a browser | [Send scene updates](#send-scene-updates) with [`std.scene3d`](/api/std.scene3d) |
+| Export a model, image or animation | [`std.selena` examples](/docs/stdlib#stdselena) and [API reference](/api/std.selena) |
+
+A **graph** connects the shaders that work on one frame. In the [Parallax graph](https://github.com/odvcencio/kuda/blob/main/examples/selena/stream/scene.sel), compute passes move 16,384 rays, keep the visible ones and request geometry for nearby schools. The render pass draws the instances the GPU selected. The water pass combines the light and water into a linear image. The display pass applies bloom, color grading and tone mapping for the screen.
+
+From the root of a Kuda checkout, choose a new directory for the geometry and a new filename for the page.
+
+```sh
+kuda run examples/selena/stream -- reef
+kuda build --target=webgpu --assets reef --pages reef/geometry.bin --motion examples/selena/stream/motion.kd --accumulate water --focus-depth z -o lens.html examples/selena/stream/scene.sel
+```
+
+Open `lens.html` in a browser with WebGPU. Press **F** to hold time still and combine samples of the water pass. Tap a ray to read its distance from the depth texture `z`. Moving the camera or changing focus restarts the exposure. The image settles after 32 samples by default. **Save EXR** saves the result before display grading.
+
+The command embeds the geometry in the page. To fetch detail as the view changes, use [the streaming build](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_GRAPHS.md#swim-through-a-streamed-scene). The player asks the server for byte ranges in `geometry.bin`. [This site’s server](https://github.com/odvcencio/kuda/blob/main/site/server/selena.kd) serves the same bank to both versions of Parallax.
+
+## Send scene updates
+
+`std.scene3d` describes a scene as a small packet of bytes. Your program sends a full packet first and then only what moved. The same module turns the packets into drawing commands that a page plays with WebGPU.
 
 This program places two copies of a shape, moves one, and prints how much there is to send:
 
@@ -10,8 +41,8 @@ This program places two copies of a shape, moves one, and prints how much there 
 pkg main
 
 import (
+    std.scene3d
     std.wire
-    x.scene3d
 )
 
 // place writes a matrix that scales by s and moves by x and y.
@@ -111,37 +142,53 @@ The packets above draw a built-in triangle. For your own shapes, start with `Sce
 | `ScenePutMesh` | The points and the triangles of one object |
 | `ScenePutMeshDrawCount` | How many of its copies to draw |
 
-Read such packets with `SceneEncodeMeshFrameV2`. A material is opaque or lets light through: `scene3d.MeshOpaque` or `scene3d.MeshAlpha`. The file [`x/testdata/scene3d_mesh/main.kd`](https://github.com/odvcencio/kuda/blob/main/x/testdata/scene3d_mesh/main.kd) builds a complete packet with three shapes.
+Read such packets with `SceneEncodeMeshFrameV2`. A material is opaque or lets light through: `scene3d.MeshOpaque` or `scene3d.MeshAlpha`. The file [`stdlib/testdata/scene3d_mesh/main.kd`](https://github.com/odvcencio/kuda/blob/main/stdlib/testdata/scene3d_mesh/main.kd) builds a complete packet with three shapes.
 
 ## Draw it in a page
 
-The commands go to a small player in JavaScript, [`site/public/gpu.js`](https://github.com/odvcencio/kuda/blob/main/site/public/gpu.js). Let your server send the bytes in `frame`, and give them to the player:
+Serve a frame at `/frame` and the [KGPU player](https://github.com/odvcencio/kuda/blob/main/site/public/gpu.js) at `/gpu.js`. A page with a `<canvas>` can play the frame with this Kuda host. Save it as `player.kd`.
 
-```js
-import { createGPUPlayer } from "/gpu.js";
+```kuda no_check
+pkg player
 
-const adapter = await navigator.gpu.requestAdapter();
-const device = await adapter.requestDevice();
-const context = document.querySelector("canvas").getContext("webgpu");
-const format = navigator.gpu.getPreferredCanvasFormat();
-context.configure({ device, format, alphaMode: "opaque" });
+import (
+    x.browser
+    "/gpu.js" as gpu
+)
 
-const player = createGPUPlayer({ gpuDevice: device, gpuContext: context, gpuFormat: format });
-const answer = await fetch("/frame");
-await player.replay(new Uint8Array(await answer.arrayBuffer()));
+func main() {
+    let env = browser.Global()
+    let adapter = browser.Await(env.navigator.gpu.requestAdapter())
+    let device = browser.Await(adapter.requestDevice())
+    let canvas = env.document.querySelector("canvas")
+    let context = canvas.getContext("webgpu")
+    let format = "bgra8unorm"
+    context.configure(browser.Object.{ device: device, format: format, alphaMode: "opaque" })
+    let player = gpu.createGPUPlayer(browser.Object.{
+        gpuDevice: device, gpuContext: context, gpuFormat: format,
+    })
+    let response = browser.Await(env.fetch("/frame"))
+    let data = browser.New(env.Uint8Array, browser.Await(response.arrayBuffer()))
+    let result = browser.Await(player.replay(data))
+    if result < 0 {
+        env.console.warn("KGPU frame failed", result)
+    }
+}
 ```
 
-Wait for `replay` before you send the next frame. The page needs a browser with WebGPU.
+```sh
+kuda build --target=browser player.kd player.mjs
+```
 
-:::note
-`x.scene3d` works in programs for Linux, macOS and Windows. The targets `wasm32` and `browser` cannot import it yet, so make the commands on the server. `kuda web-build --scene3d` writes a page that asks for WebGPU and calls your function `scene_frame` for each picture. That page draws nothing by itself.
-:::
+Load `<script type="module" src="/player.mjs"></script>` in the page. This example assumes a WebGPU adapter and a valid first frame. The canvas format matches the mesh pipeline. Wait for `replay` before reusing frame bytes.
 
-[Shimu](https://github.com/odvcencio/shimu), the web framework, has a 3D renderer of its own. It uses another format and does not read these packets.
+The [four classic scenes](/scene3d/classic) build KGPU commands directly in [a WebAssembly module](https://github.com/odvcencio/kuda/blob/main/site/scene/classic/client.kd). Their [browser host](https://github.com/odvcencio/kuda/blob/main/site/scene/host.kd) also handles camera input and reports a missing adapter. For a Kuda server, build the packet encoder above as a native program.
+
+Shimu also hosts [an eight-instance Selena demo](https://shimu.m31labs.dev/selena.html). Its [walkthrough](https://shimu.m31labs.dev/docs/selena-graph) links the camera, mesh and graph.
 
 ## Write a shader
 
-Selena is a small language for materials. The compiler turns it into WGSL for WebGPU and into Metal:
+Selena is Kuda’s shader language. Give the compiler a material and it writes WGSL and Metal source. Save this one as `sunset.sel`.
 
 ```text
 material Sunset {
@@ -159,7 +206,7 @@ kuda build -o sunset sunset.sel
 kuda selena --wgsl sunset.sel
 ```
 
-The second command creates the folder `sunset` with `render.wgsl`, `render.metal`, `plan.json` with the bindings, and `defaults.bin` with the values of the parameters. The third prints the WGSL. A program can do the same at run time with `selena.CompileShader` from `std.selena`.
+The second command creates the folder `sunset` with `render.wgsl`, `render.metal`, `plan.json` with the bindings, and `defaults.bin` with the values of the parameters. The third prints the WGSL. A program can do the same at run time with [`selena.CompileShader`](/api/std.selena#CompileShader).
 
 Selena has functions for the usual parts of a picture. This material is brighter than a screen can show, and `toneKhronosPBR` brings its colors back into range:
 
@@ -179,7 +226,7 @@ material Warm {
 | Glass, and rays from a camera | [SELENA_RAY_FRAMES.md](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_RAY_FRAMES.md) |
 | Colors and tone mapping | [SELENA_COLOR.md](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_COLOR.md) |
 
-A **graph** joins several shaders, so that one draws what the next one needs. The compiler can write a graph as one HTML page that draws with WebGPU. Try it in the top folder of the Kuda repository:
+For a smaller graph, try [Pulse](https://github.com/odvcencio/kuda/blob/main/examples/selena/feedback/scene.sel). Its compute pass updates bar positions and writes draw arguments. The render pass uses those arguments in an indirect draw. Build it from the Kuda checkout.
 
 ```sh
 kuda build --target=webgpu -o pulse.html examples/selena/feedback/scene.sel
@@ -222,4 +269,4 @@ func main() uses /io/stdout:wo {
 25000 micrometers, from the layer library
 ```
 
-[Extended modules](/docs/x-modules) lists all of `x.scene3d`, and [Standard library](/docs/stdlib) lists `std.scene`, `std.selena`, `std.math3d` and `std.keyframes`.
+Read the signatures for [`scene.Resolve`](/api/std.scene#Resolve), [`scene.Source`](/api/std.scene#Source) and [`scene.Changes`](/api/std.scene#Changes). For camera math and animation, see [`std.math3d`](/api/std.math3d) and [`std.keyframes`](/api/std.keyframes).

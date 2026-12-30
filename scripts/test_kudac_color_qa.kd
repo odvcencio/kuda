@@ -1,0 +1,558 @@
+pkg main
+
+// Verification suite for std.space (Normal<S> + typed color spaces),
+// std.color (CIE 1931, matrices, hero-wavelength spectral, dispersion,
+// sigmoid upsampling, ACES 2.0-style output transform & 3D LUT baker),
+// and std.imageqa (CIEDE2000 Sharma 2005, 11x11 Gaussian SSIM, HpRatio,
+// worst tiles, luma stats, and CompareImages verdicts).
+import (
+    std.color
+    std.imageqa
+    std.math as smath
+    std.math3d
+    std.space
+)
+
+const CieYIntCheck: f64 = 106.857028330325
+
+// Published CIE D65 relative SPD sampled at 10 nm steps from 380..=780 nm
+// (41 samples) for white-point spectral integration sanity check.
+const D65Spd10nm: [41]f64 = [49.9755, 54.6482, 82.7549, 91.486, 93.4318, 86.6823, 104.865, 117.008, 117.812, 114.861, 115.923, 108.811, 109.354, 107.802, 104.79, 107.689, 104.405, 104.046, 100.0, 96.3342, 95.788, 88.6856, 90.0062, 89.5991, 87.6987, 83.2886, 83.6992, 80.0268, 80.2146, 82.2778, 78.2842, 69.7213, 71.6091, 74.349, 61.604, 69.8856, 75.087, 63.5927, 46.4182, 66.8054, 63.3828]
+
+struct De00Case {
+    l1: f64,
+    a1: f64,
+    b1: f64,
+    l2: f64,
+    a2: f64,
+    b2: f64,
+    want: f64,
+}
+
+func maxErr3(a: [3]f64, b: [3]f64) -> f64 {
+    return math.max(math.abs(a[0] - b[0]), math.max(math.abs(a[1] - b[1]), math.abs(a[2] - b[2])))
+}
+
+func testSpaceNormalsAndColors() -> bool uses /io/stdout:wo, /io/stderr:wo {
+    let scaleXf: space.Xform<space.Model, space.World> = space.Xform.{ m: math3d.Mat4Scale(2.0f32, 1.0f32, 1.0f32) }
+    let nIn: space.Normal<space.Model> = space.Normal.{ x: 1.0f32, y: 1.0f32, z: 0.0f32 }
+    let tIn: space.Dir<space.Model> = space.Dir.{ x: 1.0f32, y: -1.0f32, z: 0.0f32 }
+    guard math.abs(nIn.Dot(tIn)) < 1.0e-6 else {
+        eprintln("FAIL initial normal/tangent not orthogonal")
+        return false
+    }
+    let nOutOpt = space.TransformNormal(nIn, scaleXf)
+    guard nOutOpt.has_val else {
+        eprintln("FAIL TransformNormal returned none on non-uniform scale")
+        return false
+    }
+    let nOut = nOutOpt.val
+    let invLen = 1.0 / math.sqrt(0.5 * 0.5 + 1.0 * 1.0)
+    let wantX = 0.5 * invLen
+    let wantY = 1.0 * invLen
+    guard math.abs((nOut.x as f64) - wantX) < 1.0e-6 && math.abs((nOut.y as f64) - wantY) < 1.0e-6 && math.abs(nOut.z as f64) < 1.0e-6 else {
+        eprintln("FAIL TransformNormal scale (2,1,1) got ({}, {}, {})", nOut.x, nOut.y, nOut.z)
+        return false
+    }
+    let tOut = scaleXf.Direction(tIn)
+    guard math.abs(nOut.Dot(tOut)) < 1.0e-5 else {
+        eprintln("FAIL transformed normal not orthogonal to tangent: dot={}", nOut.Dot(tOut))
+        return false
+    }
+    // Mirror reflection flips determinant sign -> preserves outward normal orientation.
+    let mirrorXf: space.Xform<space.Model, space.World> = space.Xform.{ m: math3d.Mat4Scale(-1.0f32, 1.0f32, 1.0f32) }
+    let nX: space.Normal<space.Model> = space.Normal.{ x: 1.0f32, y: 0.0f32, z: 0.0f32 }
+    let nMir = space.TransformNormal(nX, mirrorXf)
+    guard nMir.has_val && math.abs((nMir.val.x as f64) + 1.0) < 1.0e-6 else {
+        eprintln("FAIL mirror TransformNormal orientation")
+        return false
+    }
+    // Singular scale and zero normal return none.
+    let singXf: space.Xform<space.Model, space.World> = space.Xform.{ m: math3d.Mat4Scale(0.0f32, 1.0f32, 1.0f32) }
+    guard space.TransformNormal(nIn, singXf).is_none() else {
+        eprintln("FAIL singular TransformNormal must return none")
+        return false
+    }
+    let zeroN: space.Normal<space.Model> = space.Normal.{  }
+    guard zeroN.Unit().is_none() && space.TransformNormal(zeroN, scaleXf).is_none() else {
+        eprintln("FAIL zero Normal must return none")
+        return false
+    }
+    let unitN = nIn.Unit()
+    guard unitN.has_val && math.abs((unitN.val.Raw().x as f64) - 0.70710678) < 1.0e-6 else {
+        eprintln("FAIL Normal.Unit/Raw")
+        return false
+    }
+    // Zero-cost typed color-space conversions round-trip cleanly in f32.
+    let cLin: space.Color<space.Linear> = space.Color.{ r: 0.5f32, g: 0.25f32, b: 0.75f32, a: 0.4f32 }
+    let rt1 = space.FromACEScg(cLin.ToACEScg())
+    let rt2 = space.FromRec2020(cLin.ToACEScg().ToRec2020())
+    let rt3 = space.FromXyz(cLin.ToRec709().ToXyz().ToRec2020().ToXyz())
+    guard math.abs(rt1.r - cLin.r) < 1.0e-5 && math.abs(rt1.g - cLin.g) < 1.0e-5 && math.abs(rt1.b - cLin.b) < 1.0e-5 && rt1.a == cLin.a else {
+        eprintln("FAIL space.Color Linear<->ACEScg round-trip")
+        return false
+    }
+    guard math.abs(rt2.r - cLin.r) < 1.0e-5 && math.abs(rt2.g - cLin.g) < 1.0e-5 && math.abs(rt2.b - cLin.b) < 1.0e-5 else {
+        eprintln("FAIL space.Color ACEScg<->Rec2020 round-trip")
+        return false
+    }
+    guard math.abs(rt3.r - cLin.r) < 1.0e-5 && math.abs(rt3.g - cLin.g) < 1.0e-5 && math.abs(rt3.b - cLin.b) < 1.0e-5 else {
+        eprintln("FAIL space.Color XYZ chain round-trip")
+        return false
+    }
+    // White-point-qualified XyzD65 / XyzD60 conversions preserve white under Bradford adaptation.
+    let w709: space.Color<space.Rec709> = space.Color.{ r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    let w709ToCg65 = w709.ToXyzD65().ToACEScg()
+    let w709ToCg60 = w709.ToXyzD60().ToACEScg()
+    let wCg: space.Color<space.ACEScg> = space.Color.{ r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    let wCgTo709_60 = wCg.ToXyzD60().ToRec709()
+    let wCgTo709_65 = wCg.ToXyzD65().ToRec709()
+    guard math.abs(w709ToCg65.r - 1.0f32) < 1.0e-5 && math.abs(w709ToCg65.g - 1.0f32) < 1.0e-5 && math.abs(w709ToCg65.b - 1.0f32) < 1.0e-5 else {
+        eprintln("FAIL Rec709->XyzD65->ACEScg white: ({}, {}, {})", w709ToCg65.r, w709ToCg65.g, w709ToCg65.b)
+        return false
+    }
+    guard math.abs(w709ToCg60.r - 1.0f32) < 1.0e-5 && math.abs(w709ToCg60.g - 1.0f32) < 1.0e-5 && math.abs(w709ToCg60.b - 1.0f32) < 1.0e-5 else {
+        eprintln("FAIL Rec709->XyzD60->ACEScg white: ({}, {}, {})", w709ToCg60.r, w709ToCg60.g, w709ToCg60.b)
+        return false
+    }
+    guard math.abs(wCgTo709_60.r - 1.0f32) < 1.0e-5 && math.abs(wCgTo709_60.g - 1.0f32) < 1.0e-5 && math.abs(wCgTo709_60.b - 1.0f32) < 1.0e-5 else {
+        eprintln("FAIL ACEScg->XyzD60->Rec709 white: ({}, {}, {})", wCgTo709_60.r, wCgTo709_60.g, wCgTo709_60.b)
+        return false
+    }
+    guard math.abs(wCgTo709_65.r - 1.0f32) < 1.0e-5 && math.abs(wCgTo709_65.g - 1.0f32) < 1.0e-5 && math.abs(wCgTo709_65.b - 1.0f32) < 1.0e-5 else {
+        eprintln("FAIL ACEScg->XyzD65->Rec709 white: ({}, {}, {})", wCgTo709_65.r, wCgTo709_65.g, wCgTo709_65.b)
+        return false
+    }
+    let xyzRt = space.FromXyzD60(cLin.ToXyzD65().ToXyzD60().ToXyzD65().ToXyzD60())
+    guard math.abs(xyzRt.r - cLin.r) < 1.0e-5 && math.abs(xyzRt.g - cLin.g) < 1.0e-5 && math.abs(xyzRt.b - cLin.b) < 1.0e-5 else {
+        eprintln("FAIL space.Color XyzD65<->XyzD60 round-trip")
+        return false
+    }
+    println("PASS std.space Normal<S> cofactor transforms and typed color spaces (incl. XyzD65/XyzD60)")
+    return true
+}
+
+func testColorMatrices() -> bool uses /io/stdout:wo, /io/stderr:wo {
+    let samples: [4][3]f64 = [[0.18, 0.35, 0.72], [1.0, 1.0, 1.0], [0.95, 0.05, 0.12], [0.02, 0.88, 0.44]]
+    var worst = 0.0
+    for s in samples {
+        worst = math.max(worst, maxErr3(color.ACEScgToXyz(color.XyzToACEScg(s)), s))
+        worst = math.max(worst, maxErr3(color.AP0ToXyz(color.XyzToAP0(s)), s))
+        worst = math.max(worst, maxErr3(color.Rec709ToXyz(color.XyzToRec709(s)), s))
+        worst = math.max(worst, maxErr3(color.Rec2020ToXyz(color.XyzToRec2020(s)), s))
+        worst = math.max(worst, maxErr3(color.ACEScgToRec709(color.Rec709ToACEScg(s)), s))
+        worst = math.max(worst, maxErr3(color.Rec2020ToACEScg(color.ACEScgToRec2020(s)), s))
+        worst = math.max(worst, maxErr3(color.Rec2020ToRec709(color.Rec709ToRec2020(s)), s))
+        worst = math.max(worst, maxErr3(color.LabD65ToXyz(color.XyzToLabD65(s)), s))
+        let adapted = color.BradfordAdapt(color.WhiteD65(), color.WhiteD60(), color.WhiteD65())
+        worst = math.max(worst, maxErr3(adapted, color.WhiteD60()))
+    }
+    guard worst < 1.0e-10 else {
+        eprintln("FAIL matrix/lab round-trip worst={}", worst)
+        return false
+    }
+    let white = color.Rec709ToACEScg([1.0, 1.0, 1.0])
+    guard maxErr3(white, [1.0, 1.0, 1.0]) < 1.0e-12 else {
+        eprintln("FAIL D65->D60 white preservation")
+        return false
+    }
+    // Verify MatACEScgToLms * MatLmsToACEScg == I and reverse to < 1e-12.
+    let fwdInv = color.Mul3x3(color.MatACEScgToLms, color.MatLmsToACEScg)
+    let invFwd = color.Mul3x3(color.MatLmsToACEScg, color.MatACEScgToLms)
+    var lmsErr = 0.0
+    for r in 0..3 {
+        for c in 0..3 {
+            let want = if r == c {
+                1.0
+            } else {
+                0.0
+            }
+            lmsErr = math.max(lmsErr, math.abs(fwdInv[r * 3 + c] - want))
+            lmsErr = math.max(lmsErr, math.abs(invFwd[r * 3 + c] - want))
+        }
+    }
+    guard lmsErr < 1.0e-12 else {
+        eprintln("FAIL LMS matrix inverse err={}", lmsErr)
+        return false
+    }
+    println("PASS std.color matrices, LMS inverse (err={}e-16), Bradford, Lab round-trips (worst={}e-12)", lmsErr * 1.0e16, worst * 1.0e12)
+    return true
+}
+
+func testSpectralAndDispersion() -> bool uses /io/stdout:wo, /io/stderr:wo {
+    // D65 white integration against pinned CIE 1931 2-degree CMF table.
+    var x = 0.0
+    var y = 0.0
+    var z = 0.0
+    for i in 0..41 {
+        let lam = 380.0 + (i as f64) * 10.0
+        let cmf = color.CieXyzAt(lam)
+        var wt = 10.0
+        if i == 0 || i == 40 {
+            wt = 5.0
+        }
+        x += D65Spd10nm[i] * cmf[0] * wt
+        y += D65Spd10nm[i] * cmf[1] * wt
+        z += D65Spd10nm[i] * cmf[2] * wt
+    }
+    let cx = x / (x + y + z)
+    let cy = y / (x + y + z)
+    // Standard CIE D65 chromaticity (0.3127, 0.3290) within 10 nm quadrature precision.
+    guard math.abs(cx - 0.3127) < 0.001 && math.abs(cy - 0.3290) < 0.001 else {
+        eprintln("FAIL D65 spectral chromaticity got ({}, {})", cx, cy)
+        return false
+    }
+    // Equal-energy white integration via hero-wavelength stratification (low-discrepancy average).
+    var eeSum: [3]f64
+    var heroSum: [3]f64
+    let nSamp: usize = 256
+    var pdfIntegral = 0.0
+    for i in 0..nSamp {
+        let u = ((i as f64) + 0.5) / (nSamp as f64)
+        var w = color.SampleVisibleWavelengths(u)
+        let s = color.Spectrum4.{ v: [1.0, 1.0, 1.0, 1.0] }
+        let xyz = color.SpectrumToXyz(s, w)
+        eeSum[0] += xyz[0]
+        eeSum[1] += xyz[1]
+        eeSum[2] += xyz[2]
+        pdfIntegral += w.pdf[0] * (color.LambdaMaxNm - color.LambdaMinNm)
+        color.CollapseToHero(&mut w)
+        guard w.activeMask == 1 && w.pdf[1] == 0.0 && w.pdf[2] == 0.0 && w.pdf[3] == 0.0 else {
+            eprintln("FAIL CollapseToHero mask/pdf")
+            return false
+        }
+        let hxyz = color.SpectrumToXyz(s, w)
+        heroSum[0] += hxyz[0]
+        heroSum[1] += hxyz[1]
+        heroSum[2] += hxyz[2]
+    }
+    let invN = 1.0 / (nSamp as f64)
+    guard math.abs(pdfIntegral * invN - 1.0) < 1.0e-12 else {
+        eprintln("FAIL hero PDF normalization")
+        return false
+    }
+    let eeY = eeSum[1] * invN
+    let heroY = heroSum[1] * invN
+    guard math.abs(eeY - 1.0) < 0.005 && math.abs(heroY - 1.0) < 0.01 else {
+        eprintln("FAIL equal-energy integration eeY={} heroY={}", eeY, heroY)
+        return false
+    }
+    // SpectrumToXyz must reject invalid/nonpositive/NaN/Inf PDF lanes before counting active lanes.
+    let badW = color.Wavelengths4.{ lambdaNm: [550.0, 550.0, 550.0, 550.0], pdf: [1.0 / 470.0, 0.0, -1.0, math.f64_from_bits(0x7ff8000000000001)], activeMask: 0x0f }
+    var oneW = color.Wavelengths4.{ lambdaNm: [550.0, 550.0, 550.0, 550.0], pdf: [1.0 / 470.0, 0.0, 0.0, 0.0], activeMask: 0x01 }
+    let sOne = color.Spectrum4.{ v: [1.0, 1.0, 1.0, 1.0] }
+    let xyzBad = color.SpectrumToXyz(sOne, badW)
+    let xyzOne = color.SpectrumToXyz(sOne, oneW)
+    guard maxErr3(xyzBad, xyzOne) < 1.0e-12 else {
+        eprintln("FAIL SpectrumToXyz counted invalid PDF lanes: got ({},{},{}) want ({},{},{})", xyzBad[0], xyzBad[1], xyzBad[2], xyzOne[0], xyzOne[1], xyzOne[2])
+        return false
+    }
+    // Abbe-Cauchy dispersion for Schott N-BK7 and dense flint.
+    let bk7D = color.AbbeCauchyIOR(1.5168, 64.17, 587.6)
+    let bk7F = color.AbbeCauchyIOR(1.5168, 64.17, 486.1)
+    let bk7C = color.AbbeCauchyIOR(1.5168, 64.17, 656.3)
+    let bk7Vd = (bk7D - 1.0) / (bk7F - bk7C)
+    guard math.abs(bk7D - 1.5168) < 1.0e-12 && math.abs(bk7Vd - 64.17) < 1.0e-9 && bk7F > bk7D && bk7D > bk7C else {
+        eprintln("FAIL BK7 AbbeCauchyIOR d={} Vd={}", bk7D, bk7Vd)
+        return false
+    }
+    let flintD = color.AbbeCauchyIOR(1.62, 36.4, 587.6)
+    let flintF = color.AbbeCauchyIOR(1.62, 36.4, 486.1)
+    let flintC = color.AbbeCauchyIOR(1.62, 36.4, 656.3)
+    let flintVd = (flintD - 1.0) / (flintF - flintC)
+    guard math.abs(flintD - 1.62) < 1.0e-12 && math.abs(flintVd - 36.4) < 1.0e-9 && (flintF - flintC) > (bk7F - bk7C) else {
+        eprintln("FAIL flint AbbeCauchyIOR d={} Vd={}", flintD, flintVd)
+        return false
+    }
+    // Smooth D60-normalized sigmoid RGB-to-spectrum upsampling round-trip.
+    let testColors: [6][3]f64 = [[0.18, 0.18, 0.18], [0.5, 0.5, 0.5], [1.0, 1.0, 1.0], [0.7, 0.4, 0.2], [0.2, 0.4, 0.7], [0.65, 0.42, 0.3]]
+    var worstSig = 0.0
+    for rgb in testColors {
+        let fit = color.FitSigmoidSpectrumChecked(rgb)
+        let coeffs = color.FitRgbToSpectrum(rgb)
+        var ix = 0.0
+        var iy = 0.0
+        var iz = 0.0
+        for i in 0..color.LambdaCount {
+            let lam = color.LambdaMinNm + (i as f64) * color.LambdaStepNm
+            let val = color.EvalSpectrumSigmoid(coeffs, lam)
+            guard val > 0.0 && val < 1.0 else {
+                eprintln("FAIL sigmoid out of (0,1): {}", val)
+                return false
+            }
+            var wt = color.LambdaStepNm
+            if i == 0 || i == color.LambdaCount - 1 {
+                wt = 0.5 * color.LambdaStepNm
+            }
+            let cmf = color.CieXyzAt(lam)
+            ix += val * cmf[0] * wt * color.D60XNorm
+            iy += val * cmf[1] * wt * color.D60YNorm
+            iz += val * cmf[2] * wt * color.D60ZNorm
+        }
+        let got = color.XyzToACEScg([ix, iy, iz])
+        let err = maxErr3(got, rgb)
+        worstSig = math.max(worstSig, err)
+        guard fit.converged && fit.maxErr < 1.0e-5 else {
+            eprintln("FAIL sigmoid checked fit did not converge for ({},{},{}): maxErr={}", rgb[0], rgb[1], rgb[2], fit.maxErr)
+            return false
+        }
+    }
+    guard worstSig < 1.0e-5 else {
+        eprintln("FAIL sigmoid upsampling round-trip worst={}", worstSig)
+        return false
+    }
+    // Saturated primaries outside the bounded reflectance gamut report non-convergence and residual.
+    let satRed = color.FitSigmoidSpectrumChecked([1.0, 0.0, 0.0])
+    let satGrn = color.FitSigmoidSpectrumChecked([0.0, 1.0, 0.0])
+    guard !satRed.converged && satRed.maxErr > 0.05 && satRed.residualRms > 0.01 else {
+        eprintln("FAIL saturated red sigmoid must report non-convergence: conv={} maxErr={}", satRed.converged, satRed.maxErr)
+        return false
+    }
+    guard !satGrn.converged && satGrn.maxErr > 0.05 && satGrn.residualRms > 0.01 else {
+        eprintln("FAIL saturated green sigmoid must report non-convergence: conv={} maxErr={}", satGrn.converged, satGrn.maxErr)
+        return false
+    }
+    println("PASS std.color spectral D65 ({}, {}), hero PDF/collapse, AbbeCauchy, D60 sigmoid worst={}e-6", cx, cy, worstSig * 1.0e6)
+    return true
+}
+
+func testACES2AndLut() -> bool uses /io/stdout:wo, /io/stderr:wo {
+    let cfg = color.DefaultACES2Config()
+    // ACES 2.0 100-nit reference luminance checks (< 0.5% error):
+    //   0.18 -> 10.000 nits, 1.00 -> 45.757 nits.
+    let midGrayNits = color.ACES2TransformACEScgToRec709(cfg, [0.18, 0.18, 0.18])[0] * 100.0
+    let white1Nits = color.ACES2TransformACEScgToRec709(cfg, [1.0, 1.0, 1.0])[0] * 100.0
+    guard math.abs(midGrayNits - 10.0) / 10.0 < 0.005 else {
+        eprintln("FAIL ACES2 0.18 luminance: got {} nits, want 10.000", midGrayNits)
+        return false
+    }
+    guard math.abs(white1Nits - 45.757) / 45.757 < 0.005 else {
+        eprintln("FAIL ACES2 1.00 luminance: got {} nits, want 45.757", white1Nits)
+        return false
+    }
+    var prev = -1.0
+    for stop in 0..11 {
+        let v = smath.ExpF64(((stop as f64) - 5.0) * 0.6931471805599453)
+        let o709 = color.ACES2TransformACEScgToRec709(cfg, [v, v, v])
+        let o2020 = color.ACES2TransformACEScgToRec2020(cfg, [v, v, v])
+        guard o709[0] > prev && o709[0] >= 0.0 && o709[0] <= 1.0 else {
+            eprintln("FAIL ACES2 monotonicity at stop {}", stop - 5)
+            return false
+        }
+        guard math.abs(o709[0] - o709[1]) < 1.0e-12 && math.abs(o709[1] - o709[2]) < 1.0e-12 else {
+            eprintln("FAIL ACES2 Rec709 achromatic neutrality")
+            return false
+        }
+        guard math.abs(o2020[0] - o2020[1]) < 1.0e-12 && math.abs(o2020[1] - o2020[2]) < 1.0e-12 else {
+            eprintln("FAIL ACES2 Rec2020 achromatic neutrality")
+            return false
+        }
+        prev = o709[0]
+    }
+    // Negative / HDR out-of-gamut inputs compress smoothly into [0, 1].
+    let neg = color.ACES2TransformACEScgToRec709(cfg, [-0.5, 2.5, 0.1])
+    let hdr = color.ACES2TransformACEScgToRec709(cfg, [120.0, 20.0, -2.0])
+    for ch in 0..3 {
+        guard neg[ch] >= 0.0 && neg[ch] <= 1.0 && hdr[ch] >= 0.0 && hdr[ch] <= 1.0 else {
+            eprintln("FAIL ACES2 gamut compression bounds")
+            return false
+        }
+    }
+    // 3D LUT bake (side = 5 -> 125 entries * 3 floats = 375).
+    var lut: [375]f32
+    var tooSmall: [10]f32
+    guard !color.BakeOutputLut3D(cfg, 1, lut[..]) && !color.BakeOutputLut3D(cfg, 5, tooSmall[..]) else {
+        eprintln("FAIL BakeOutputLut3D guards")
+        return false
+    }
+    guard color.BakeOutputLut3D(cfg, 5, lut[..]) else {
+        eprintln("FAIL BakeOutputLut3D(5) failed")
+        return false
+    }
+    // Diagonal entries (i, i, i) must be achromatic and strictly increasing.
+    var prevLut = -1.0f32
+    for i in 0..5 {
+        let idx = ((i * 5 + i) * 5 + i) * 3
+        let r = lut[idx]
+        let g = lut[idx + 1]
+        let b = lut[idx + 2]
+        guard math.abs(r - g) < 1.0e-6 && math.abs(g - b) < 1.0e-6 && r > prevLut else {
+            eprintln("FAIL LUT diagonal at {}: ({}, {}, {})", i, r, g, b)
+            return false
+        }
+        prevLut = r
+    }
+    println("PASS std.color ACES2 (0.18={} nits, 1.00={} nits), 10-stop monotonic, achromatic, RGC bounds, 3D LUT bake", midGrayNits, white1Nits)
+    return true
+}
+
+func testImageQA() -> bool uses /io/stdout:wo, /io/stderr:wo {
+    // 1. Sharma, Wu & Dalal (2005) published CIEDE2000 pairs (< 1e-4 on every pair)
+    //    plus exact 180-degree antipodal pair (50, 1, 21) vs (50, -1, -21) == 31.867.
+    let antipode = imageqa.DeltaE00([50.0, 1.0, 21.0], [50.0, -1.0, -21.0])
+    guard math.abs(antipode - 31.866863) < 1.0e-4 else {
+        eprintln("FAIL CIEDE2000 antipodal pair: got {} want 31.866863", antipode)
+        return false
+    }
+    let sharmaCases: [18]De00Case = [De00Case.{ l1: 50.0, a1: 2.6772, b1: -79.7751, l2: 50.0, a2: 0.0, b2: -82.7485, want: 2.0425 }, De00Case.{ l1: 50.0, a1: 3.1571, b1: -77.2803, l2: 50.0, a2: 0.0, b2: -82.7485, want: 2.8615 }, De00Case.{ l1: 50.0, a1: 2.8361, b1: -74.02, l2: 50.0, a2: 0.0, b2: -82.7485, want: 3.4412 }, De00Case.{ l1: 50.0, a1: -1.3802, b1: -84.2814, l2: 50.0, a2: 0.0, b2: -82.7485, want: 1.0 }, De00Case.{ l1: 50.0, a1: 0.0, b1: 0.0, l2: 50.0, a2: -1.0, b2: 2.0, want: 2.3669 }, De00Case.{ l1: 50.0, a1: -1.0, b1: 2.0, l2: 50.0, a2: 0.0, b2: 0.0, want: 2.3669 }, De00Case.{ l1: 50.0, a1: 2.49, b1: -0.001, l2: 50.0, a2: -2.49, b2: 0.0009, want: 7.1792 }, De00Case.{ l1: 50.0, a1: 2.49, b1: -0.001, l2: 50.0, a2: -2.49, b2: 0.0011, want: 7.2195 }, De00Case.{ l1: 50.0, a1: -0.001, b1: 2.49, l2: 50.0, a2: 0.0009, b2: -2.49, want: 4.8045 }, De00Case.{ l1: 50.0, a1: -0.001, b1: 2.49, l2: 50.0, a2: 0.0011, b2: -2.49, want: 4.7461 }, De00Case.{ l1: 50.0, a1: 2.5, b1: 0.0, l2: 50.0, a2: 0.0, b2: -2.5, want: 4.3065 }, De00Case.{ l1: 50.0, a1: 2.5, b1: 0.0, l2: 73.0, a2: 25.0, b2: -18.0, want: 27.1492 }, De00Case.{ l1: 50.0, a1: 2.5, b1: 0.0, l2: 56.0, a2: -27.0, b2: -3.0, want: 31.903 }, De00Case.{ l1: 50.0, a1: 2.5, b1: 0.0, l2: 50.0, a2: 3.1736, b2: 0.5854, want: 1.0 }, De00Case.{ l1: 60.2574, a1: -34.0099, b1: 36.2677, l2: 60.4626, a2: -34.1751, b2: 39.4387, want: 1.2644 }, De00Case.{ l1: 22.7233, a1: 20.0904, b1: -46.694, l2: 23.0331, a2: 14.973, b2: -42.5619, want: 2.0373 }, De00Case.{ l1: 36.4612, a1: 47.858, b1: 18.3852, l2: 36.2715, a2: 50.5065, b2: 21.2231, want: 1.4146 }, De00Case.{ l1: 2.0776, a1: 0.0795, b1: -1.135, l2: 0.9033, a2: -0.0636, b2: -0.5514, want: 0.9082 }]
+    var worstDe = 0.0
+    for i, tc in sharmaCases {
+        let got = imageqa.DeltaE00([tc.l1, tc.a1, tc.b1], [tc.l2, tc.a2, tc.b2])
+        let err = math.abs(got - tc.want)
+        if err > worstDe {
+            worstDe = err
+        }
+        guard err < 1.0e-4 else {
+            eprintln("FAIL CIEDE2000 case {}: got {} want {} err {}", i, got, tc.want, err)
+            return false
+        }
+    }
+    // 2. Build a 16x16 textured test image (16*16*3 = 768 floats).
+    var refImg: [768]f32
+    var candGood: [768]f32
+    var candNoisy: [768]f32
+    var candBlur: [768]f32
+    for y in 0..16 {
+        for x in 0..16 {
+            let idx = (y * 16 + x) * 3
+            let checker = if ((x + y) & 1) == 0 {
+                0.8f32
+            } else {
+                0.2f32
+            }
+            let r = (x as f32) / 15.0f32 * 0.6f32 + checker * 0.3f32
+            let g = (y as f32) / 15.0f32 * 0.5f32 + checker * 0.35f32
+            let b = 0.15f32 + checker * 0.5f32
+            refImg[idx] = r
+            refImg[idx + 1] = g
+            refImg[idx + 2] = b
+            candGood[idx] = r + 0.001f32
+            candGood[idx + 1] = g - 0.001f32
+            candGood[idx + 2] = b
+            let n = if x >= 8 && y >= 8 {
+                0.35f32
+            } else {
+                0.0f32
+            }
+            candNoisy[idx] = math.min(1.0f32, r + n)
+            candNoisy[idx + 1] = math.min(1.0f32, g + n)
+            candNoisy[idx + 2] = math.min(1.0f32, b + n)
+            candBlur[idx] = 0.5f32
+            candBlur[idx + 1] = 0.45f32
+            candBlur[idx + 2] = 0.4f32
+        }
+    }
+    let ssimSame = imageqa.ComputeSSIM(refImg[..], refImg[..], 16, 16)
+    let ssimNoisy = imageqa.ComputeSSIM(refImg[..], candNoisy[..], 16, 16)
+    let ssimBlur = imageqa.ComputeSSIM(refImg[..], candBlur[..], 16, 16)
+    // Shifted image by 1 pixel in x: checker phase flips -> low SSIM.
+    var candShift: [768]f32
+    for y in 0..16 {
+        for x in 0..16 {
+            let sx = (x + 1) % 16
+            let dst = (y * 16 + x) * 3
+            let src = (y * 16 + sx) * 3
+            candShift[dst] = refImg[src]
+            candShift[dst + 1] = refImg[src + 1]
+            candShift[dst + 2] = refImg[src + 2]
+        }
+    }
+    let ssimShift = imageqa.ComputeSSIM(refImg[..], candShift[..], 16, 16)
+    guard math.abs(ssimSame - 1.0) < 1.0e-12 && ssimNoisy < 0.95 && ssimBlur < 0.8 && ssimShift < 0.5 else {
+        eprintln("FAIL SSIM same={} noisy={} blur={} shift={}", ssimSame, ssimNoisy, ssimBlur, ssimShift)
+        return false
+    }
+    let hpSame = imageqa.HpRatio(refImg[..], refImg[..], 16, 16)
+    let hpBlur = imageqa.HpRatio(refImg[..], candBlur[..], 16, 16)
+    guard math.abs(hpSame - 1.0) < 1.0e-12 && hpBlur < 0.05 else {
+        eprintln("FAIL HpRatio same={} blur={}", hpSame, hpBlur)
+        return false
+    }
+    // Worst tile must be bottom-right (tx=1, ty=1) where the 0.35 perturbation sits.
+    var tiles: [4]imageqa.TileError
+    let nTiles = imageqa.FindWorstTiles(refImg[..], candNoisy[..], 16, 16, 8, tiles[..])
+    guard nTiles == 4 && tiles[0].tx == 1 && tiles[0].ty == 1 && tiles[0].mse > tiles[1].mse else {
+        eprintln("FAIL FindWorstTiles top=({}, {}) mse={}", tiles[0].tx, tiles[0].ty, tiles[0].mse)
+        return false
+    }
+    let stats = imageqa.ComputeLumaStats(refImg[..], 16, 16)
+    guard stats.p10 <= stats.p50 && stats.p50 <= stats.p90 && stats.p90 <= stats.p99 else {
+        eprintln("FAIL LumaStats ordering")
+        return false
+    }
+    let thresh = imageqa.DefaultQaThresholds()
+    let repSame = imageqa.CompareImages(refImg[..], refImg[..], 16, 16, thresh)
+    let repGood = imageqa.CompareImages(refImg[..], candGood[..], 16, 16, thresh)
+    let repBad = imageqa.CompareImages(refImg[..], candNoisy[..], 16, 16, thresh)
+    guard repSame.passed && repSame.de00Max == 0.0 && repSame.de00P95 == 0.0 && repSame.psnrDb == 999.0 else {
+        eprintln("FAIL CompareImages identical: p95={} max={}", repSame.de00P95, repSame.de00Max)
+        return false
+    }
+    guard repGood.passed && !repBad.passed && repBad.de00P95 > thresh.maxDe00P95 else {
+        eprintln("FAIL CompareImages verdicts good={} bad={} p95={}", repGood.passed, repBad.passed, repBad.de00P95)
+        return false
+    }
+    // 21-pixel 2-outlier P95 regression (must report ~2.383 and FAIL default gate).
+    var ref21: [63]f32
+    var cand21: [63]f32
+    for p in 0..21 {
+        let idx = p * 3
+        ref21[idx] = 0.18f32
+        ref21[idx + 1] = 0.18f32
+        ref21[idx + 2] = 0.18f32
+        cand21[idx] = 0.18f32
+        cand21[idx + 1] = 0.18f32
+        cand21[idx + 2] = 0.18f32
+    }
+    for p in 19..21 {
+        let idx = p * 3
+        cand21[idx] = 0.19f32
+        cand21[idx + 1] = 0.177f32
+        cand21[idx + 2] = 0.18f32
+    }
+    let rep21 = imageqa.CompareImages(ref21[..], cand21[..], 21, 1, thresh)
+    guard !rep21.passed && math.abs(rep21.de00P95 - 2.382766) < 0.01 else {
+        eprintln("FAIL 21-pixel P95 regression: passed={} p95={}", rep21.passed, rep21.de00P95)
+        return false
+    }
+    // 1-pixel image returns its exact ΔE00 value.
+    let p1Ref: [3]f32 = [0.18f32, 0.18f32, 0.18f32]
+    let p1Cand: [3]f32 = [0.19f32, 0.177f32, 0.18f32]
+    let rep1 = imageqa.CompareImages(p1Ref[..], p1Cand[..], 1, 1, thresh)
+    guard !rep1.passed && math.abs(rep1.de00P95 - rep1.de00Max) < 1.0e-12 && rep1.de00P95 > 2.3 else {
+        eprintln("FAIL 1-pixel CompareImages: passed={} p95={} max={}", rep1.passed, rep1.de00P95, rep1.de00Max)
+        return false
+    }
+    // SSIM boundary continuity across 10x11 vs 11x11 (single red corner pixel).
+    var blk10: [330]f32
+    var corner10: [330]f32
+    corner10[0] = 1.0f32
+    var blk11: [363]f32
+    var corner11: [363]f32
+    corner11[0] = 1.0f32
+    let ssim10 = imageqa.ComputeSSIM(blk10[..], corner10[..], 10, 11)
+    let ssim11 = imageqa.ComputeSSIM(blk11[..], corner11[..], 11, 11)
+    guard math.abs(ssim10 - ssim11) < 0.05 && ssim10 > 0.8 && ssim11 > 0.8 else {
+        eprintln("FAIL SSIM 10x11 vs 11x11 continuity: {} vs {}", ssim10, ssim11)
+        return false
+    }
+    // Flat reference vs textured candidate HpRatio returns +Inf (not 0.0).
+    var flatRef: [27]f32
+    var texCand: [27]f32
+    texCand[12] = 1.0f32
+    let hpInf = imageqa.HpRatio(flatRef[..], texCand[..], 3, 3)
+    guard hpInf == math.f64_from_bits(0x7ff0000000000000) else {
+        eprintln("FAIL flat-ref textured-cand HpRatio: got {} want +Inf", hpInf)
+        return false
+    }
+    println("PASS std.imageqa CIEDE2000 18 Sharma + antipode, SSIM (10x11={} 11x11={} same={} noisy={} blur={} shift={}), HpRatio (+Inf flat-ref), 21px P95={}, tiles, stats, CompareImages", ssim10, ssim11, ssimSame, ssimNoisy, ssimBlur, ssimShift, rep21.de00P95)
+    return true
+}
+
+func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    if !testSpaceNormalsAndColors() || !testColorMatrices() || !testSpectralAndDispersion() || !testACES2AndLut() || !testImageQA() {
+        return 1
+    }
+    println("ALL COLOR/SPACE/IMAGEQA CHECKS PASSED")
+    return 0
+}

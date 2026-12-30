@@ -1,0 +1,1487 @@
+// Shared-material Studio Path Tracer unifying OpenPBR 1.1.1, 4-hero Spectral
+// transport (std.color), TLAS+BLAS instancing with motion blur, SAH Light Tree
+// NEE with MIS power heuristic, deterministic counter-based QMC sampling,
+// resumable KTJ1 tile journals, full component AOV decomposition, Cryptomatte
+// object IDs, and live std.stage provenance pixel picking.
+pkg std.render
+
+import (
+    std.color
+    std.math as smath
+    std.selena
+    std.stage
+)
+
+const (
+    stPi: f64 = 3.141592653589793
+    stRayEps: f64 = 1.0e-4
+    stFar: f64 = 1.0e9
+    stByteQuote: u8 = 34
+    stByteBackslash: u8 = 92
+    stByteNewline: u8 = 10
+    stByteCR: u8 = 13
+    stByteTab: u8 = 9
+)
+
+struct StudioCamera {
+    pos: selena.Vec3,
+    target: selena.Vec3,
+    up: selena.Vec3,
+    fovYDeg: f64,
+    aperture: f64,
+    focusDist: f64,
+    shutterOpen: f64,
+    shutterClose: f64,
+    width: usize,
+    height: usize,
+}
+
+struct StudioMaterial {
+    slug: str,
+    params: selena.OpenPBRParams,
+    medium: selena.MediumSpec,
+    baseSpec: color.SpectrumCoeffs,
+    specSpec: color.SpectrumCoeffs,
+    transSpec: color.SpectrumCoeffs,
+    emitSpec: color.SpectrumCoeffs,
+    emitGain: f64,
+}
+
+struct StudioScene {
+    tlasNodes: []selena.BVHNode,
+    tlasOrder: []u32,
+    instances: []selena.TlasInstance,
+    blasList: []selena.BlasMesh,
+    materials: []StudioMaterial,
+    lights: []selena.LightPrim,
+    lightNodes: []selena.LightTreeNode,
+    lightOrder: []u32,
+    envColor: selena.Vec3,
+    envSpec: color.SpectrumCoeffs,
+}
+
+struct RenderConfig {
+    width: usize,
+    height: usize,
+    samplesPerPixel: u32,
+    maxBounces: u32,
+    seed: u32,
+    frame: u32,
+    tileSize: u32,
+    useSpectral: bool,
+}
+
+// Caller-owned flat film buffers.
+// RGB buffers hold width * height * 3 f32 entries; scalar buffers hold width * height.
+struct FilmAovs {
+    beauty: []mut f32,
+    emission: []mut f32,
+    directDiffuse: []mut f32,
+    indirectDiffuse: []mut f32,
+    directGlossy: []mut f32,
+    indirectGlossy: []mut f32,
+    transmission: []mut f32,
+    albedo: []mut f32,
+    normal: []mut f32,
+    depth: []mut f32,
+    cryptoId: []mut f32,
+    cryptoCov: []mut f32,
+}
+
+struct PickResult {
+    hit: bool,
+    primPath: str,
+    instanceId: usize,
+    objectId: u32,
+    materialSlug: str,
+    worldPos: selena.Vec3,
+    geomNormal: selena.Vec3,
+    shadingNormal: selena.Vec3,
+    uv: [2]f64,
+    depth: f64,
+    winningLayer: str,
+    winningArc: str,
+    directRadiance: selena.Vec3,
+    indirectRadiance: selena.Vec3,
+}
+
+struct stRay {
+    orig: selena.Vec3,
+    dir: selena.Vec3,
+}
+
+struct stLightHit {
+    hit: bool,
+    t: f64,
+    lightIdx: usize,
+    normal: selena.Vec3,
+    areaPdf: f64,
+}
+
+enum stBucket : u8 {
+    Emission,
+    DirectDiffuse,
+    IndirectDiffuse,
+    DirectGlossy,
+    IndirectGlossy,
+    Transmission,
+}
+
+@assert_fact(allocates == none)
+func stVecAdd(a: selena.Vec3, b: selena.Vec3) -> selena.Vec3 {
+    return selena.Vec3.{ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+@assert_fact(allocates == none)
+func stVecSub(a: selena.Vec3, b: selena.Vec3) -> selena.Vec3 {
+    return selena.Vec3.{ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+@assert_fact(allocates == none)
+func stVecScale(a: selena.Vec3, s: f64) -> selena.Vec3 {
+    return selena.Vec3.{ x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+@assert_fact(allocates == none)
+func stVecMul(a: selena.Vec3, b: selena.Vec3) -> selena.Vec3 {
+    return selena.Vec3.{ x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+@assert_fact(allocates == none)
+func stVecDot(a: selena.Vec3, b: selena.Vec3) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@assert_fact(allocates == none)
+func stVecCross(a: selena.Vec3, b: selena.Vec3) -> selena.Vec3 {
+    return selena.Vec3.{ x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+@assert_fact(allocates == none)
+func stVecLen2(a: selena.Vec3) -> f64 {
+    return a.x * a.x + a.y * a.y + a.z * a.z
+}
+
+@assert_fact(allocates == none)
+func stVecUnit(a: selena.Vec3) -> selena.Vec3 {
+    let l2 = stVecLen2(a)
+    if l2 <= 1.0e-24 || !smath.IsFiniteF64(l2) {
+        return selena.Vec3.{  }
+    }
+    let inv = 1.0 / math.sqrt(l2)
+    return selena.Vec3.{ x: a.x * inv, y: a.y * inv, z: a.z * inv }
+}
+
+@assert_fact(allocates == none)
+func stFiniteVec(v: selena.Vec3) -> bool {
+    return smath.IsFiniteF64(v.x) && smath.IsFiniteF64(v.y) && smath.IsFiniteF64(v.z)
+}
+
+@assert_fact(allocates == none)
+func stVecMin(a: selena.Vec3, b: selena.Vec3) -> selena.Vec3 {
+    return selena.Vec3.{ x: math.min(a.x, b.x), y: math.min(a.y, b.y), z: math.min(a.z, b.z) }
+}
+
+@assert_fact(allocates == none)
+func stVecSubClamp0(a: selena.Vec3, b: selena.Vec3) -> selena.Vec3 {
+    return selena.Vec3.{ x: math.max(0.0, a.x - b.x), y: math.max(0.0, a.y - b.y), z: math.max(0.0, a.z - b.z) }
+}
+
+@assert_fact(allocates == none)
+func stSanitizeSigned(v: selena.Vec3) -> selena.Vec3 {
+    let rx = if smath.IsFiniteF64(v.x) {
+        v.x
+    } else {
+        0.0
+    }
+    let ry = if smath.IsFiniteF64(v.y) {
+        v.y
+    } else {
+        0.0
+    }
+    let rz = if smath.IsFiniteF64(v.z) {
+        v.z
+    } else {
+        0.0
+    }
+    return selena.Vec3.{ x: rx, y: ry, z: rz }
+}
+
+@assert_fact(allocates == none)
+func stSanitize(v: selena.Vec3) -> selena.Vec3 {
+    let rx = if smath.IsFiniteF64(v.x) && v.x > 0.0 {
+        v.x
+    } else {
+        0.0
+    }
+    let ry = if smath.IsFiniteF64(v.y) && v.y > 0.0 {
+        v.y
+    } else {
+        0.0
+    }
+    let rz = if smath.IsFiniteF64(v.z) && v.z > 0.0 {
+        v.z
+    } else {
+        0.0
+    }
+    return selena.Vec3.{ x: rx, y: ry, z: rz }
+}
+
+@assert_fact(allocates == none)
+func stBuildTangent(n: selena.Vec3) -> selena.Vec3 {
+    let refAxis = if math.abs(n.y) < 0.9 {
+        selena.Vec3.{ y: 1.0 }
+    } else {
+        selena.Vec3.{ x: 1.0 }
+    }
+    let t = stVecUnit(stVecCross(refAxis, n))
+    if stVecLen2(t) > 1.0e-12 {
+        return t
+    }
+    return selena.Vec3.{ x: 1.0 }
+}
+
+@assert_fact(allocates == none)
+func stHash32(x: u32) -> u32 {
+    var h = x
+    h ^= h >> 16
+    h *= 0x7feb352du32
+    h ^= h >> 15
+    h *= 0x846ca68bu32
+    h ^= h >> 16
+    return h
+}
+
+// Deterministic counter-based QMC pixel/bounce key. Independent of tile order
+// or interruption/resume boundaries so KTJ1 resumes are bitwise-identical.
+@assert_fact(allocates == none)
+func StudioSamplerKey(seed: u32, frame: u32, pixel: u32, bounce: u32) -> u32 {
+    let h0 = stHash32(seed ^ (frame * 0x9e3779b9u32))
+    let h1 = stHash32(h0 ^ (pixel * 0x85ebca6bu32))
+    return stHash32(h1 ^ (bounce * 0xc2b2ae35u32))
+}
+
+@assert_fact(allocates == none)
+func stSpecScale(s: color.Spectrum4, k: f64) -> color.Spectrum4 {
+    return color.Spectrum4.{ v: [s.v[0] * k, s.v[1] * k, s.v[2] * k, s.v[3] * k] }
+}
+
+@assert_fact(allocates == none)
+func stSpecMul(a: color.Spectrum4, b: color.Spectrum4) -> color.Spectrum4 {
+    return color.Spectrum4.{ v: [a.v[0] * b.v[0], a.v[1] * b.v[1], a.v[2] * b.v[2], a.v[3] * b.v[3]] }
+}
+
+@assert_fact(allocates == none)
+func stSpecAdd(a: color.Spectrum4, b: color.Spectrum4) -> color.Spectrum4 {
+    return color.Spectrum4.{ v: [a.v[0] + b.v[0], a.v[1] + b.v[1], a.v[2] + b.v[2], a.v[3] + b.v[3]] }
+}
+
+@assert_fact(allocates == none)
+func stSpecMax(s: color.Spectrum4) -> f64 {
+    let m01 = math.max(math.abs(s.v[0]), math.abs(s.v[1]))
+    let m23 = math.max(math.abs(s.v[2]), math.abs(s.v[3]))
+    return math.max(m01, m23)
+}
+
+@assert_fact(allocates == none)
+func stEvalCoeffs4(c: color.SpectrumCoeffs, w: color.Wavelengths4, gain: f64) -> color.Spectrum4 {
+    var out: color.Spectrum4
+    for i in 0..4 {
+        out.v[i] = color.EvalSpectrumSigmoid(c, w.lambdaNm[i]) * gain
+    }
+    return out
+}
+
+@assert_fact(allocates == none)
+func stFitScaledWithGain(rgb: selena.Vec3) -> (color.SpectrumCoeffs, f64) {
+    let v = stSanitize(rgb)
+    let peak = math.max(v.x, math.max(v.y, v.z))
+    if peak <= 0.0 {
+        return (color.FitRgbToSpectrum([0.0001, 0.0001, 0.0001]), 0.0)
+    }
+    if peak > 1.0 {
+        let inv = 1.0 / peak
+        return (color.FitRgbToSpectrum([v.x * inv, v.y * inv, v.z * inv]), peak)
+    }
+    return (color.FitRgbToSpectrum([v.x, v.y, v.z]), 1.0)
+}
+
+@assert_fact(allocates == none)
+func stFitScaled(rgb: selena.Vec3) -> color.SpectrumCoeffs {
+    let (coeffs, _gain) = stFitScaledWithGain(rgb)
+    return coeffs
+}
+
+// Upsample a linear non-negative ACEScg RGB value to a 4-wavelength spectrum,
+// preserving exact zero and HDR peak gain. Neutral grays take the exact
+// constant-spectrum fast path (D60 ACEScg white point).
+@assert_fact(allocates == none)
+func stEvalRgbSpec(rgb: selena.Vec3, w: color.Wavelengths4) -> color.Spectrum4 {
+    let v = stSanitize(rgb)
+    let peak = math.max(v.x, math.max(v.y, v.z))
+    if peak <= 0.0 {
+        return color.Spectrum4.{  }
+    }
+    let lo = math.min(v.x, math.min(v.y, v.z))
+    if peak - lo <= 1.0e-6 * peak {
+        return color.Spectrum4.{ v: [peak, peak, peak, peak] }
+    }
+    let (coeffs, gain) = stFitScaledWithGain(v)
+    if gain <= 0.0 {
+        return color.Spectrum4.{  }
+    }
+    return stEvalCoeffs4(coeffs, w, gain)
+}
+
+// Scale a pre-fitted unit spectrum shape (`c`, fitted to `refRgb`) to match
+// an arbitrary linear value `val` without re-running curve fitting.
+@assert_fact(allocates == none)
+func stScaleSpecShape(c: color.SpectrumCoeffs, refRgb: selena.Vec3, val: selena.Vec3, w: color.Wavelengths4) -> color.Spectrum4 {
+    let valLum = 0.2722287 * val.x + 0.6740818 * val.y + 0.0536895 * val.z
+    if valLum <= 0.0 || !smath.IsFiniteF64(valLum) {
+        return color.Spectrum4.{  }
+    }
+    let refLum = 0.2722287 * refRgb.x + 0.6740818 * refRgb.y + 0.0536895 * refRgb.z
+    if refLum <= 1.0e-5 {
+        return color.Spectrum4.{ v: [valLum, valLum, valLum, valLum] }
+    }
+    let ratio = valLum / refLum
+    let refPeak = math.max(refRgb.x, math.max(refRgb.y, refRgb.z))
+    let refScale = if refPeak > 1.0 {
+        refPeak
+    } else {
+        1.0
+    }
+    return stEvalCoeffs4(c, w, refScale * ratio)
+}
+
+// Wavelength-dependent Beer-Lambert transmittance over distance `dist`.
+// Fits normalized sigmaA(lambda) so split segments satisfy exp(-s*d1)*exp(-s*d2) == exp(-s*(d1+d2)).
+@assert_fact(allocates == none)
+func stBeerLambertSpec(sigmaA: selena.Vec3, dist: f64, w: color.Wavelengths4) -> color.Spectrum4 {
+    if dist <= 0.0 || !smath.IsFiniteF64(dist) {
+        return color.Spectrum4.{ v: [1.0, 1.0, 1.0, 1.0] }
+    }
+    let s = stSanitize(sigmaA)
+    let peak = math.max(s.x, math.max(s.y, s.z))
+    if peak <= 0.0 {
+        return color.Spectrum4.{ v: [1.0, 1.0, 1.0, 1.0] }
+    }
+    let lo = math.min(s.x, math.min(s.y, s.z))
+    if peak - lo <= 1.0e-6 * peak {
+        let t = smath.ExpF64(-peak * dist)
+        return color.Spectrum4.{ v: [t, t, t, t] }
+    }
+    let inv = 1.0 / peak
+    let coeffs = color.FitRgbToSpectrum([s.x * inv, s.y * inv, s.z * inv])
+    var out: color.Spectrum4
+    for i in 0..4 {
+        let sigLambda = math.max(0.0, color.EvalSpectrumSigmoid(coeffs, w.lambdaNm[i]) * peak)
+        out.v[i] = smath.ExpF64(-sigLambda * dist)
+    }
+    return out
+}
+
+// Preserve finite signed linear ACEScg values through accumulation; display
+// clipping is applied after reconstruction.
+@assert_fact(allocates == none)
+func stSpecToRgb(s: color.Spectrum4, w: color.Wavelengths4) -> selena.Vec3 {
+    let rgb = color.SpectrumToACEScg(s, w)
+    return stSanitizeSigned(selena.Vec3.{ x: rgb[0], y: rgb[1], z: rgb[2] })
+}
+
+// Construct a StudioMaterial with pre-fitted smooth sigmoid spectra, preserved
+// HDR emission gain, and a distinct nested-dielectric volumeId derived from slug.
+@assert_fact(allocates == none)
+func MakeStudioMaterial(slug: str, params: selena.OpenPBRParams) -> StudioMaterial {
+    var vid = selena.MurmurHash3_32(slug.bytes(), 0x564f4c49u32)
+    if vid == 0 {
+        vid = 1
+    }
+    var med = selena.MediumSpec.{ ior: params.specularIor, abbeVd: 0.0, priority: 1, volumeId: vid }
+    if params.transmissionWeight > 0.0 {
+        if params.transmissionDispersionScale > 0.0 {
+            med.abbeVd = params.transmissionDispersionAbbeNumber
+        }
+        med.sigmaA = selena.TransmissionSigmaA(params.transmissionColor, params.transmissionDepth)
+    }
+    let (emitSpec, emitGain) = stFitScaledWithGain(params.emissionColor)
+    return StudioMaterial.{ slug: slug, params: params, medium: med, baseSpec: stFitScaled(params.baseColor), specSpec: stFitScaled(params.specularColor), transSpec: stFitScaled(params.transmissionColor), emitSpec: emitSpec, emitGain: emitGain }
+}
+
+@assert_fact(allocates == none)
+func stInstanceMedium(base: selena.MediumSpec, instIdx: usize, objectId: u32) -> selena.MediumSpec {
+    let instKey = if objectId != 0 {
+        objectId
+    } else {
+        (instIdx as u32) + 1
+    }
+    var vid = stHash32(base.volumeId ^ (instKey * 0x9e3779b9u32))
+    if vid == 0 {
+        vid = 1
+    }
+    var m = base
+    m.volumeId = vid
+    return m
+}
+
+@assert_fact(allocates == none)
+func stActiveMedium(s: &selena.MediumStack) -> selena.MediumSpec {
+    if s.len == 0 {
+        return selena.MediumSpec.{ ior: 1.0 }
+    }
+    var bestIdx: usize = 0
+    var bestPrio: u8 = s.entries[0].priority
+    for i in 1..s.len {
+        let p = s.entries[i].priority
+        if p >= bestPrio {
+            bestIdx = i
+            bestPrio = p
+        }
+    }
+    return s.entries[bestIdx]
+}
+
+@assert_fact(allocates == none)
+func stDispersiveIor(m: &selena.MediumSpec, lambdaNm: f64) -> f64 {
+    if m.abbeVd > 0.0 {
+        return math.max(1.0e-4, color.AbbeCauchyIOR(m.ior, m.abbeVd, lambdaNm))
+    }
+    return math.max(1.0e-4, m.ior)
+}
+
+@assert_fact(allocates == none)
+func CameraRay(cam: &StudioCamera, px: f64, py: f64, xiLens: [2]f64, xiTime: f64) -> (stRay, f64) {
+    let fwd = stVecUnit(stVecSub(cam.target, cam.pos))
+    let right = stVecUnit(stVecCross(fwd, cam.up))
+    let up = stVecUnit(stVecCross(right, fwd))
+    let aspect = (cam.width as f64) / math.max(1.0, cam.height as f64)
+    let halfH = smath.TanF64(0.5 * cam.fovYDeg * (stPi / 180.0))
+    let halfW = halfH * aspect
+    let ndcX = (2.0 * px / math.max(1.0, cam.width as f64)) - 1.0
+    let ndcY = 1.0 - (2.0 * py / math.max(1.0, cam.height as f64))
+    let dirPin = stVecUnit(stVecAdd(stVecAdd(fwd, stVecScale(right, ndcX * halfW)), stVecScale(up, ndcY * halfH)))
+    var orig = cam.pos
+    var dir = dirPin
+    if cam.aperture > 0.0 && cam.focusDist > 0.0 {
+        let disk = selena.UniformDisk(xiLens)
+        let lensR = 0.5 * cam.aperture
+        let offset = stVecAdd(stVecScale(right, disk[0] * lensR), stVecScale(up, disk[1] * lensR))
+        let fDot = math.max(1.0e-6, stVecDot(dirPin, fwd))
+        let focusPt = stVecAdd(cam.pos, stVecScale(dirPin, cam.focusDist / fDot))
+        orig = stVecAdd(cam.pos, offset)
+        dir = stVecUnit(stVecSub(focusPt, orig))
+    }
+    let t0 = cam.shutterOpen
+    let t1 = cam.shutterClose
+    let time = t0 + (t1 - t0) * smath.SaturateF64(xiTime)
+    return (stRay.{ orig: orig, dir: dir }, smath.SaturateF64(time))
+}
+
+@assert_fact(allocates == none)
+func stIntersectLightsExclude(lights: []selena.LightPrim, orig: selena.Vec3, dir: selena.Vec3, tMin: f64, tMax: f64, excludeIdx: usize, hasExclude: bool) -> stLightHit {
+    var best: stLightHit
+    var limit = tMax
+    for i in 0..lights.len {
+        if hasExclude && i == excludeIdx {
+            continue
+        }
+        let lp = &lights[i]
+        if lp.kind != selena.LightKind.AreaQuad {
+            continue
+        }
+        let p0 = lp.pos
+        let p1 = stVecAdd(p0, lp.edgeU)
+        let p2 = stVecAdd(p1, lp.edgeV)
+        let p3 = stVecAdd(p0, lp.edgeV)
+        let h0 = selena.RayTriangle(orig, dir, p0, p1, p2)
+        let h1 = selena.RayTriangle(orig, dir, p0, p2, p3)
+        var tHit = limit + 1.0
+        if h0.valid && h0.t >= tMin && h0.t <= limit {
+            tHit = h0.t
+        }
+        if h1.valid && h1.t >= tMin && h1.t <= limit && h1.t < tHit {
+            tHit = h1.t
+        }
+        if tHit <= limit {
+            let area = math.sqrt(stVecLen2(stVecCross(lp.edgeU, lp.edgeV)))
+            if area > 1.0e-18 {
+                best = stLightHit.{ hit: true, t: tHit, lightIdx: i, normal: lp.normal, areaPdf: 1.0 / area }
+                limit = tHit
+            }
+        }
+    }
+    return best
+}
+
+@assert_fact(allocates == none)
+func stIntersectLights(lights: []selena.LightPrim, orig: selena.Vec3, dir: selena.Vec3, tMin: f64, tMax: f64) -> stLightHit {
+    return stIntersectLightsExclude(lights, orig, dir, tMin, tMax, 0, false)
+}
+
+// Shared bounded shadow visibility checking both TLAS geometry and explicit
+// area-light quads (excluding only the sampled target emitter).
+@assert_fact(allocates == none)
+func stShadowVisible(scene: &StudioScene, orig: selena.Vec3, dir: selena.Vec3, tMin: f64, tMax: f64, time: f64, excludeLightIdx: usize, hasExclude: bool) -> bool {
+    if tMax <= tMin {
+        return true
+    }
+    if selena.AnyTlas(scene.tlasNodes, scene.tlasOrder, scene.instances, scene.blasList, orig, dir, tMin, tMax, time) {
+        return false
+    }
+    let lBlock = stIntersectLightsExclude(scene.lights, orig, dir, tMin, tMax, excludeLightIdx, hasExclude)
+    return !lBlock.hit
+}
+
+// Classify emitter, environment, and self-emission hits by the number of
+// preceding scattering events so BSDF hits and NEE always land in matching AOVs.
+@assert_fact(allocates == none)
+func stBucketForEmitterHit(bounce: u32, firstLobe: u32) -> stBucket {
+    if bounce == 0 {
+        return stBucket.Emission
+    }
+    if (firstLobe & selena.LobeTransmission) != 0 {
+        return stBucket.Transmission
+    }
+    let isDirect = bounce == 1
+    if (firstLobe & (selena.LobeGlossy | selena.LobeCoat)) != 0 {
+        return if isDirect {
+            stBucket.DirectGlossy
+        } else {
+            stBucket.IndirectGlossy
+        }
+    }
+    return if isDirect {
+        stBucket.DirectDiffuse
+    } else {
+        stBucket.IndirectDiffuse
+    }
+}
+
+// Classify NEE contributions by primary-bounce lobe when bounce == 0 and by the
+// first scattering lobe on subsequent bounces.
+@assert_fact(allocates == none)
+func stBucketForNee(bounce: u32, firstLobe: u32, neeLobe: u32) -> stBucket {
+    if bounce == 0 {
+        if (neeLobe & selena.LobeTransmission) != 0 {
+            return stBucket.Transmission
+        }
+        if (neeLobe & (selena.LobeGlossy | selena.LobeCoat)) != 0 {
+            return stBucket.DirectGlossy
+        }
+        return stBucket.DirectDiffuse
+    }
+    if (firstLobe & selena.LobeTransmission) != 0 {
+        return stBucket.Transmission
+    }
+    if (firstLobe & (selena.LobeGlossy | selena.LobeCoat)) != 0 {
+        return stBucket.IndirectGlossy
+    }
+    return stBucket.IndirectDiffuse
+}
+
+struct stLobeSplit {
+    total: selena.Vec3,
+    diffuse: selena.Vec3,
+    glossy: selena.Vec3,
+    transmission: selena.Vec3,
+    coat: selena.Vec3,
+    fuzz: selena.Vec3,
+    dielSpec: selena.Vec3,
+    metal: selena.Vec3,
+}
+
+// Evaluate OpenPBR BSDF split into diffuse / glossy / transmission components
+// using the explicit resolved (etaI, etaT) interface. Guarantees
+// diffuse + glossy + transmission == total per channel.
+@assert_fact(allocates == none)
+func stEvalLobeSplit(p: &selena.OpenPBRParams, ns: selena.Vec3, tang: selena.Vec3, wo: selena.Vec3, wi: selena.Vec3, etaI: f64, etaT: f64) -> stLobeSplit {
+    let fFull = stSanitize(selena.EvalOpenPBRInterface(p, ns, tang, wo, wi, etaI, etaT))
+    if stVecLen2(fFull) <= 1.0e-30 {
+        return stLobeSplit.{  }
+    }
+    if stVecDot(ns, wo) > 0.0 && stVecDot(ns, wi) < 0.0 {
+        return stLobeSplit.{ total: fFull, transmission: fFull }
+    }
+    if p.weave.enabled {
+        return stLobeSplit.{ total: fFull, diffuse: fFull }
+    }
+    if p.baseMetalness >= 0.999999 && p.coatWeight <= 0.0 && p.fuzzWeight <= 0.0 {
+        return stLobeSplit.{ total: fFull, glossy: fFull, metal: fFull }
+    }
+    var fCoat: selena.Vec3
+    if p.coatWeight > 0.0 {
+        var pCoat = *p
+        pCoat.baseWeight = 0.0
+        pCoat.baseMetalness = 0.0
+        pCoat.specularWeight = 0.0
+        pCoat.transmissionWeight = 0.0
+        pCoat.fuzzWeight = 0.0
+        pCoat.subsurfaceWeight = 0.0
+        fCoat = stSanitize(selena.EvalOpenPBRInterface(&pCoat, ns, tang, wo, wi, etaI, etaT))
+    }
+    var fFuzz: selena.Vec3
+    if p.fuzzWeight > 0.0 {
+        var pFuzz = *p
+        pFuzz.baseWeight = 0.0
+        pFuzz.baseMetalness = 0.0
+        pFuzz.specularWeight = 0.0
+        pFuzz.coatWeight = 0.0
+        pFuzz.transmissionWeight = 0.0
+        pFuzz.subsurfaceWeight = 0.0
+        fFuzz = stSanitize(selena.EvalOpenPBRInterface(&pFuzz, ns, tang, wo, wi, etaI, etaT))
+    }
+    let fCoatC = stVecMin(fCoat, fFull)
+    let remAfterCoat = stVecSubClamp0(fFull, fCoatC)
+    let fFuzzC = stVecMin(fFuzz, remAfterCoat)
+    let remBase = stVecSubClamp0(remAfterCoat, fFuzzC)
+    var fMetal: selena.Vec3
+    if p.baseMetalness > 0.0 && stVecLen2(remBase) > 1.0e-30 {
+        var pMetal = *p
+        pMetal.baseMetalness = 1.0
+        let fMetalAll = stSanitize(selena.EvalOpenPBRInterface(&pMetal, ns, tang, wo, wi, etaI, etaT))
+        let fMetalBase = stVecSubClamp0(stVecSubClamp0(fMetalAll, fCoatC), fFuzzC)
+        fMetal = stVecScale(fMetalBase, p.baseMetalness)
+    }
+    var fDielSpec: selena.Vec3
+    if p.baseMetalness < 1.0 && p.specularWeight > 0.0 && stVecLen2(remBase) > 1.0e-30 {
+        var pDS = *p
+        pDS.baseMetalness = 0.0
+        pDS.baseWeight = 0.0
+        pDS.subsurfaceWeight = 0.0
+        let fDSAll = stSanitize(selena.EvalOpenPBRInterface(&pDS, ns, tang, wo, wi, etaI, etaT))
+        let fDSBase = stVecSubClamp0(stVecSubClamp0(fDSAll, fCoatC), fFuzzC)
+        fDielSpec = stVecScale(fDSBase, 1.0 - p.baseMetalness)
+    }
+    let fMetalC = stVecMin(fMetal, remBase)
+    let remAfterMetal = stVecSubClamp0(remBase, fMetalC)
+    let fDielSpecC = stVecMin(fDielSpec, remAfterMetal)
+    let fDiffC = stVecSubClamp0(remAfterMetal, fDielSpecC)
+    let glossy = stVecAdd(fCoatC, stVecAdd(fMetalC, fDielSpecC))
+    let diffuse = stVecAdd(fFuzzC, fDiffC)
+    return stLobeSplit.{ total: fFull, diffuse: diffuse, glossy: glossy, coat: fCoatC, fuzz: fFuzzC, dielSpec: fDielSpecC, metal: fMetalC }
+}
+
+@assert_fact(allocates == none)
+func stLobeSplitToSpec(split: &stLobeSplit, w: color.Wavelengths4) -> (color.Spectrum4, color.Spectrum4, color.Spectrum4) {
+    let diffOnly = stVecSubClamp0(split.diffuse, split.fuzz)
+    let diffSpec = stSpecAdd(stEvalRgbSpec(split.fuzz, w), stEvalRgbSpec(diffOnly, w))
+    let glossySpec = stSpecAdd(stEvalRgbSpec(split.coat, w), stSpecAdd(stEvalRgbSpec(split.metal, w), stEvalRgbSpec(split.dielSpec, w)))
+    let transSpec = stEvalRgbSpec(split.transmission, w)
+    return (diffSpec, glossySpec, transSpec)
+}
+
+@assert_fact(allocates == none)
+func stZeroRgb(mut buf: []mut f32, pix: usize) {
+    let i = pix * 3
+    buf[i] = 0.0f32
+    buf[i + 1] = 0.0f32
+    buf[i + 2] = 0.0f32
+}
+
+@assert_fact(allocates == none)
+func stAddRgb(mut buf: []mut f32, pix: usize, v: selena.Vec3) {
+    let i = pix * 3
+    buf[i] += v.x as f32
+    buf[i + 1] += v.y as f32
+    buf[i + 2] += v.z as f32
+}
+
+@assert_fact(allocates == none)
+func stScaleRgb(mut buf: []mut f32, pix: usize, s: f32) {
+    let i = pix * 3
+    buf[i] *= s
+    buf[i + 1] *= s
+    buf[i + 2] *= s
+}
+
+struct stSampleAccum {
+    beauty: selena.Vec3,
+    emission: selena.Vec3,
+    directDiffuse: selena.Vec3,
+    indirectDiffuse: selena.Vec3,
+    directGlossy: selena.Vec3,
+    indirectGlossy: selena.Vec3,
+    transmission: selena.Vec3,
+    albedo: selena.Vec3,
+    normal: selena.Vec3,
+    depth: f64,
+    cryptoId: f32,
+    cryptoCov: f32,
+}
+
+@assert_fact(allocates == none)
+func stDeposit(acc: &mut stSampleAccum, bucket: stBucket, contrib: selena.Vec3) {
+    let c = stSanitizeSigned(contrib)
+    acc.beauty = stVecAdd(acc.beauty, c)
+    match bucket {
+        .Emission => {
+            acc.emission = stVecAdd(acc.emission, c)
+        },
+        .DirectDiffuse => {
+            acc.directDiffuse = stVecAdd(acc.directDiffuse, c)
+        },
+        .IndirectDiffuse => {
+            acc.indirectDiffuse = stVecAdd(acc.indirectDiffuse, c)
+        },
+        .DirectGlossy => {
+            acc.directGlossy = stVecAdd(acc.directGlossy, c)
+        },
+        .IndirectGlossy => {
+            acc.indirectGlossy = stVecAdd(acc.indirectGlossy, c)
+        },
+        .Transmission => {
+            acc.transmission = stVecAdd(acc.transmission, c)
+        },
+    }
+}
+
+@assert_fact(allocates == none)
+func stDepositMaybeSpectral(acc: &mut stSampleAccum, bucket: stBucket, rgb: selena.Vec3, spec: color.Spectrum4, wl: color.Wavelengths4, useSpectral: bool) {
+    if useSpectral {
+        stDeposit(acc, bucket, stSpecToRgb(spec, wl))
+    } else {
+        stDeposit(acc, bucket, rgb)
+    }
+}
+
+@assert_fact(allocates == none)
+func stFaceForward(n: selena.Vec3, wo: selena.Vec3) -> (selena.Vec3, bool) {
+    if stVecDot(n, wo) >= 0.0 {
+        return (n, true)
+    }
+    return (stVecScale(n, -1.0), false)
+}
+
+@assert_fact(allocates == none)
+func stPathEstimateRay(scene: &StudioScene, cfg: &RenderConfig, ray0: stRay, time: f64, px: usize, py: usize, sampleIdx: u32) -> stSampleAccum {
+    var acc: stSampleAccum
+    let pixelIdx = (py * cfg.width + px) as u32
+    let camKey = StudioSamplerKey(cfg.seed, cfg.frame, pixelIdx, 0)
+    let xiWave = selena.Sample1D(camKey, sampleIdx, 5)
+    var ray = ray0
+    var wl = color.SampleVisibleWavelengths(xiWave)
+    var thrRgb = selena.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }
+    var thrSpec = color.Spectrum4.{ v: [1.0, 1.0, 1.0, 1.0] }
+    var mStack = selena.MediumStackNew()
+    var prevBsdfPdf = 0.0
+    var prevShadingPos = selena.Vec3.{  }
+    var prevShadingNormal = selena.Vec3.{  }
+    var prevNeeEligible = false
+    var firstLobe: u32 = selena.LobeDiffuse
+    var prevWasDelta = false
+    for bounce in 0..(cfg.maxBounces + 1) {
+        let bKey = StudioSamplerKey(cfg.seed, cfg.frame, pixelIdx, bounce + 1)
+        let hit = selena.TraceTlas(scene.tlasNodes, scene.tlasOrder, scene.instances, scene.blasList, ray.orig, ray.dir, stRayEps, stFar, time)
+        let maxLightT = if hit.hit {
+            hit.t
+        } else {
+            stFar
+        }
+        let lHit = stIntersectLights(scene.lights, ray.orig, ray.dir, stRayEps, maxLightT)
+        if lHit.hit {
+            // Apply Beer-Lambert attenuation along the segment reaching the emitter.
+            if mStack.len > 0 {
+                let activeM = stActiveMedium(&mStack)
+                if stVecLen2(activeM.sigmaA) > 0.0 {
+                    let att = selena.BeerLambertTransmit(activeM.sigmaA, lHit.t)
+                    thrRgb = stVecMul(thrRgb, att)
+                    if cfg.useSpectral {
+                        thrSpec = stSpecMul(thrSpec, stBeerLambertSpec(activeM.sigmaA, lHit.t, wl))
+                    }
+                }
+            }
+            let lp = &scene.lights[lHit.lightIdx]
+            let hitPos = stVecAdd(ray.orig, stVecScale(ray.dir, lHit.t))
+            let cosL = stVecDot(lHit.normal, stVecScale(ray.dir, -1.0))
+            if cosL > 0.0 || lp.twoSided {
+                var misW = 1.0
+                if bounce > 0 && !prevWasDelta && prevNeeEligible && scene.lightNodes.len > 0 {
+                    let toL = stVecSub(hitPos, prevShadingPos)
+                    let dist2 = stVecLen2(toL)
+                    if dist2 > 1.0e-18 {
+                        let wiFromPrev = stVecScale(toL, 1.0 / math.sqrt(dist2))
+                        let absCosL = math.max(1.0e-6, math.abs(stVecDot(lHit.normal, stVecScale(wiFromPrev, -1.0))))
+                        let selectPdf = selena.PdfLightTree(scene.lightNodes, scene.lightOrder, scene.lights, prevShadingPos, prevShadingNormal, lHit.lightIdx)
+                        let lightPdfSa = (selectPdf * lHit.areaPdf * dist2) / absCosL
+                        misW = selena.PowerHeuristic(prevBsdfPdf, lightPdfSa)
+                    }
+                }
+                let emitRgb = stVecScale(stVecMul(thrRgb, lp.radiance), misW)
+                var emitSpec = color.Spectrum4.{  }
+                if cfg.useSpectral {
+                    emitSpec = stSpecScale(stSpecMul(thrSpec, stEvalRgbSpec(lp.radiance, wl)), misW)
+                }
+                let bucket = stBucketForEmitterHit(bounce, firstLobe)
+                stDepositMaybeSpectral(&mut acc, bucket, emitRgb, emitSpec, wl, cfg.useSpectral)
+                if bounce == 0 {
+                    acc.depth = lHit.t
+                    acc.normal = lHit.normal
+                    acc.albedo = lp.radiance
+                    acc.cryptoId = 0.0f32
+                    acc.cryptoCov = 0.0f32
+                }
+            }
+            break
+        }
+        if !hit.hit {
+            let envRgb = stVecMul(thrRgb, scene.envColor)
+            var envSpec = color.Spectrum4.{  }
+            if cfg.useSpectral {
+                envSpec = stSpecMul(thrSpec, stScaleSpecShape(scene.envSpec, scene.envColor, scene.envColor, wl))
+            }
+            let bucket = stBucketForEmitterHit(bounce, firstLobe)
+            stDepositMaybeSpectral(&mut acc, bucket, envRgb, envSpec, wl, cfg.useSpectral)
+            if bounce == 0 {
+                acc.depth = 0.0
+                acc.cryptoId = 0.0f32
+                acc.cryptoCov = 0.0f32
+            }
+            break
+        }
+        let matIdx = hit.materialId as usize
+        if matIdx >= scene.materials.len {
+            break
+        }
+        let mat = &scene.materials[matIdx]
+        let p = &mat.params
+        let wo = stVecScale(ray.dir, -1.0)
+        // Use un-flipped geometric normal dot product for medium stack interface direction.
+        let frontFace = stVecDot(hit.geomNormal, wo) >= 0.0
+        let ng = if frontFace {
+            hit.geomNormal
+        } else {
+            stVecScale(hit.geomNormal, -1.0)
+        }
+        var ns = hit.shadingNormal
+        if stVecDot(ns, ng) < 0.0 {
+            ns = stVecScale(ns, -1.0)
+        }
+        let tang = stBuildTangent(ns)
+        // Beer-Lambert absorption for active interior medium (wavelength-dependent in spectral mode).
+        let activeBefore = stActiveMedium(&mStack)
+        if mStack.len > 0 && stVecLen2(activeBefore.sigmaA) > 0.0 {
+            let att = selena.BeerLambertTransmit(activeBefore.sigmaA, hit.t)
+            thrRgb = stVecMul(thrRgb, att)
+            if cfg.useSpectral {
+                thrSpec = stSpecMul(thrSpec, stBeerLambertSpec(activeBefore.sigmaA, hit.t, wl))
+            }
+        }
+        // Resolve nested-dielectric interface BEFORE evaluation, PDF, and sampling.
+        let isSolidDielectric = p.transmissionWeight > 0.0 && !p.geometryThinWalled
+        let hitMed = stInstanceMedium(mat.medium, hit.instIdx, hit.objectId)
+        var evalEtaI = 1.0
+        var evalEtaT = math.max(1.0e-4, p.specularIor)
+        var iface: selena.InterfaceResolution
+        if isSolidDielectric {
+            iface = mStack.ResolveInterface(hitMed, frontFace)
+            if iface.skip {
+                if frontFace {
+                    if !mStack.Push(hitMed) {
+                        break
+                    }
+                } else {
+                    if !mStack.Pop(hitMed) {
+                        break
+                    }
+                }
+                ray = stRay.{ orig: stVecAdd(hit.worldPos, stVecScale(ng, -stRayEps)), dir: ray.dir }
+                continue
+            }
+            evalEtaI = math.max(1.0e-4, iface.iorFrom)
+            evalEtaT = math.max(1.0e-4, iface.iorTo)
+        } else if mStack.len > 0 {
+            evalEtaI = math.max(1.0e-4, activeBefore.ior)
+        }
+        var sampParams = *p
+        let useDispersion = cfg.useSpectral && isSolidDielectric && p.transmissionDispersionScale > 0.0 && p.transmissionDispersionAbbeNumber > 0.0
+        if useDispersion {
+            let heroMatIor = stDispersiveIor(&hitMed, wl.lambdaNm[0])
+            if frontFace {
+                evalEtaI = stDispersiveIor(&activeBefore, wl.lambdaNm[0])
+                evalEtaT = heroMatIor
+            } else {
+                evalEtaI = heroMatIor
+                evalEtaT = stDispersiveIor(&iface.active, wl.lambdaNm[0])
+            }
+            sampParams.specularIor = heroMatIor
+            color.CollapseToHero(&mut wl)
+        }
+        if bounce == 0 {
+            acc.albedo = p.baseColor
+            acc.normal = ns
+            acc.depth = hit.t
+            let hash = selena.MurmurHash3_32(hit.primPath.bytes(), 0)
+            acc.cryptoId = selena.CryptoHashToFloat32(hash)
+            acc.cryptoCov = 1.0f32
+        }
+        // Surface self-emission (restoring stored HDR gain for spectral mode).
+        if p.emissionLuminance > 0.0 {
+            let emitRgb = stVecScale(stVecMul(thrRgb, p.emissionColor), p.emissionLuminance)
+            var emitSpec = color.Spectrum4.{  }
+            if cfg.useSpectral {
+                let eSpec = if mat.emitGain > 0.0 {
+                    stEvalCoeffs4(mat.emitSpec, wl, p.emissionLuminance * mat.emitGain)
+                } else {
+                    color.Spectrum4.{  }
+                }
+                emitSpec = stSpecMul(thrSpec, eSpec)
+            }
+            let b = stBucketForEmitterHit(bounce, firstLobe)
+            stDepositMaybeSpectral(&mut acc, b, emitRgb, emitSpec, wl, cfg.useSpectral)
+        }
+        let willContinue = bounce < cfg.maxBounces
+        // Next Event Estimation via SAH Light Tree + MIS power heuristic.
+        // Enabled for reflective lobes on all materials (including transmissive ones).
+        let neeEnabled = scene.lights.len > 0 && scene.lightNodes.len > 0
+        if neeEnabled {
+            let xiPick = selena.Sample1D(bKey, sampleIdx, 0)
+            let xiSurf = selena.Sample2D(bKey, sampleIdx, 2)
+            let pick = selena.SampleLightTree(scene.lightNodes, scene.lightOrder, scene.lights, hit.worldPos, ns, xiPick)
+            if pick.valid && pick.pdf > 0.0 {
+                let lp = &scene.lights[pick.lightIdx]
+                let sPos = selena.SampleLightSurface(lp, xiSurf)
+                if sPos.valid {
+                    let toL = stVecSub(sPos.pos, hit.worldPos)
+                    let dist2 = stVecLen2(toL)
+                    let dist = math.sqrt(dist2)
+                    if dist > 2.0 * stRayEps {
+                        let wi = stVecScale(toL, 1.0 / dist)
+                        let cosSurf = stVecDot(ns, wi)
+                        let cosGeom = stVecDot(ng, wi)
+                        if cosSurf > 0.0 && cosGeom > 0.0 {
+                            let cosL = if lp.kind == selena.LightKind.Point {
+                                1.0
+                            } else {
+                                stVecDot(sPos.normal, stVecScale(wi, -1.0))
+                            }
+                            if cosL > 0.0 || lp.twoSided {
+                                let absCosL = math.max(1.0e-6, math.abs(cosL))
+                                let shadowOrig = stVecAdd(hit.worldPos, stVecScale(ng, stRayEps))
+                                let isArea = lp.kind == selena.LightKind.AreaQuad
+                                if stShadowVisible(scene, shadowOrig, wi, stRayEps, dist - 2.0 * stRayEps, time, pick.lightIdx, isArea) {
+                                    let split = stEvalLobeSplit(&sampParams, ns, tang, wo, wi, evalEtaI, evalEtaT)
+                                    let bsdfPdf = selena.PdfOpenPBRInterface(&sampParams, ns, tang, wo, wi, evalEtaI, evalEtaT)
+                                    let lightPdfSa = if lp.kind == selena.LightKind.Point {
+                                        pick.pdf * dist2
+                                    } else {
+                                        (pick.pdf * sPos.areaPdf * dist2) / absCosL
+                                    }
+                                    if lightPdfSa > 1.0e-12 {
+                                        // Sole participating technique gets weight 1.0:
+                                        // at bounce == maxBounces or for discrete point lights, no BSDF continuation competes.
+                                        let bsdfCanSample = willContinue && lp.kind != selena.LightKind.Point
+                                        let misW = if bsdfCanSample {
+                                            selena.PowerHeuristic(lightPdfSa, bsdfPdf)
+                                        } else {
+                                            1.0
+                                        }
+                                        let neeScale = (cosSurf * misW) / lightPdfSa
+                                        // Apply Beer-Lambert attenuation along shadow segment inside active medium.
+                                        var shadowAttRgb = selena.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }
+                                        var shadowAttSpec = color.Spectrum4.{ v: [1.0, 1.0, 1.0, 1.0] }
+                                        if mStack.len > 0 && stVecLen2(activeBefore.sigmaA) > 0.0 {
+                                            shadowAttRgb = selena.BeerLambertTransmit(activeBefore.sigmaA, dist)
+                                            if cfg.useSpectral {
+                                                shadowAttSpec = stBeerLambertSpec(activeBefore.sigmaA, dist, wl)
+                                            }
+                                        }
+                                        let effThrRgb = stVecMul(thrRgb, shadowAttRgb)
+                                        var lSpec = color.Spectrum4.{  }
+                                        var effThrSpec = color.Spectrum4.{  }
+                                        var dSpec = color.Spectrum4.{  }
+                                        var gSpec = color.Spectrum4.{  }
+                                        if cfg.useSpectral {
+                                            lSpec = stEvalRgbSpec(lp.radiance, wl)
+                                            effThrSpec = stSpecMul(thrSpec, shadowAttSpec)
+                                            let (ds, gs, _ts) = stLobeSplitToSpec(&split, wl)
+                                            dSpec = ds
+                                            gSpec = gs
+                                        }
+                                        if stVecLen2(split.diffuse) > 1.0e-30 {
+                                            let dRgb = stVecScale(stVecMul(effThrRgb, stVecMul(split.diffuse, lp.radiance)), neeScale)
+                                            let dS = if cfg.useSpectral {
+                                                stSpecScale(stSpecMul(effThrSpec, stSpecMul(dSpec, lSpec)), neeScale)
+                                            } else {
+                                                color.Spectrum4.{  }
+                                            }
+                                            stDepositMaybeSpectral(&mut acc, stBucketForNee(bounce, firstLobe, selena.LobeDiffuse), dRgb, dS, wl, cfg.useSpectral)
+                                        }
+                                        if stVecLen2(split.glossy) > 1.0e-30 {
+                                            let gRgb = stVecScale(stVecMul(effThrRgb, stVecMul(split.glossy, lp.radiance)), neeScale)
+                                            let gS = if cfg.useSpectral {
+                                                stSpecScale(stSpecMul(effThrSpec, stSpecMul(gSpec, lSpec)), neeScale)
+                                            } else {
+                                                color.Spectrum4.{  }
+                                            }
+                                            stDepositMaybeSpectral(&mut acc, stBucketForNee(bounce, firstLobe, selena.LobeGlossy), gRgb, gS, wl, cfg.useSpectral)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !willContinue {
+            break
+        }
+        // Importance-sample OpenPBR BSDF for continuation ray with resolved (etaI, etaT).
+        let xiBsdf0 = selena.Sample2D(bKey, sampleIdx, 4)
+        let xiBsdf1 = selena.Sample2D(bKey, sampleIdx, 6)
+        let samp = selena.SampleOpenPBRInterface(&sampParams, ns, tang, wo, [xiBsdf0[0], xiBsdf0[1], xiBsdf1[0], xiBsdf1[1]], evalEtaI, evalEtaT)
+        if !samp.valid || samp.pdf <= 1.0e-12 || !stFiniteVec(samp.dir) || !stFiniteVec(samp.weight) {
+            break
+        }
+        if bounce == 0 {
+            firstLobe = samp.lobeFlags
+        }
+        let sampDir = stVecUnit(samp.dir)
+        thrRgb = stVecMul(thrRgb, stSanitize(samp.weight))
+        if cfg.useSpectral {
+            if samp.measure == selena.ScatterMeasure.Discrete {
+                thrSpec = stSpecMul(thrSpec, stEvalRgbSpec(samp.weight, wl))
+            } else {
+                let cSplit = stEvalLobeSplit(&sampParams, ns, tang, wo, sampDir, evalEtaI, evalEtaT)
+                let (dS, gS, tS) = stLobeSplitToSpec(&cSplit, wl)
+                let cSpec = stSpecAdd(dS, stSpecAdd(gS, tS))
+                let cosI = math.abs(stVecDot(ns, sampDir))
+                thrSpec = stSpecMul(thrSpec, stSpecScale(cSpec, cosI / samp.pdf))
+            }
+        }
+        prevBsdfPdf = samp.pdf
+        prevWasDelta = samp.measure == selena.ScatterMeasure.Discrete
+        prevShadingPos = hit.worldPos
+        prevShadingNormal = ns
+        prevNeeEligible = neeEnabled && (samp.lobeFlags & selena.LobeTransmission) == 0 && !prevWasDelta && stVecDot(ns, sampDir) > 0.0 && stVecDot(ng, sampDir) > 0.0
+        // Commit nested-dielectric stack transition ONLY after actual transmission.
+        var nextOrig = stVecAdd(hit.worldPos, stVecScale(ng, stRayEps))
+        if (samp.lobeFlags & selena.LobeTransmission) != 0 {
+            nextOrig = stVecAdd(hit.worldPos, stVecScale(ng, -stRayEps))
+            if isSolidDielectric {
+                if frontFace {
+                    if !mStack.Push(hitMed) {
+                        break
+                    }
+                } else {
+                    if !mStack.Pop(hitMed) {
+                        break
+                    }
+                }
+            }
+        }
+        ray = stRay.{ orig: nextOrig, dir: sampDir }
+        // Russian roulette after bounce 2.
+        if bounce >= 2 {
+            let maxThr = if cfg.useSpectral {
+                stSpecMax(thrSpec)
+            } else {
+                math.max(thrRgb.x, math.max(thrRgb.y, thrRgb.z))
+            }
+            let q = math.min(0.95, maxThr)
+            let xiRr = selena.Sample1D(bKey, sampleIdx, 8)
+            if q <= 1.0e-5 || xiRr >= q {
+                break
+            }
+            thrRgb = stVecScale(thrRgb, 1.0 / q)
+            thrSpec = stSpecScale(thrSpec, 1.0 / q)
+        }
+    }
+    return acc
+}
+
+@assert_fact(allocates == none)
+func stPathEstimate(scene: &StudioScene, cam: &StudioCamera, cfg: &RenderConfig, px: usize, py: usize, sampleIdx: u32) -> stSampleAccum {
+    let pixelIdx = (py * cfg.width + px) as u32
+    let camKey = StudioSamplerKey(cfg.seed, cfg.frame, pixelIdx, 0)
+    let xiJit = selena.Sample2D(camKey, sampleIdx, 0)
+    let xiLens = selena.Sample2D(camKey, sampleIdx, 2)
+    let xiTime = selena.Sample1D(camKey, sampleIdx, 4)
+    let (ray0, time) = CameraRay(cam, (px as f64) + xiJit[0], (py as f64) + xiJit[1], xiLens, xiTime)
+    return stPathEstimateRay(scene, cfg, ray0, time, px, py, sampleIdx)
+}
+
+// Render a single pixel averaging samples [sStart .. sStart + sCount) into aovs.
+// Accumulates Cryptomatte coverage per distinct non-zero object ID and writes
+// the winning ID alongside its normalized coverage (sampleCount_id / sCount).
+@assert_fact(allocates == none)
+func RenderPixel(scene: &StudioScene, cam: &StudioCamera, cfg: &RenderConfig, px: usize, py: usize, sStart: u32, sCount: u32, mut aovs: &mut FilmAovs) {
+    guard px < cfg.width && py < cfg.height && sCount > 0 else {
+        return
+    }
+    let pix = py * cfg.width + px
+    var sum: stSampleAccum
+    var cryptoIds: [64]f32
+    var cryptoBits: [64]u32
+    var cryptoCovs: [64]f64
+    var cryptoLen: usize = 0
+    for s in 0..sCount {
+        let sa = stPathEstimate(scene, cam, cfg, px, py, sStart + s)
+        sum.beauty = stVecAdd(sum.beauty, sa.beauty)
+        sum.emission = stVecAdd(sum.emission, sa.emission)
+        sum.directDiffuse = stVecAdd(sum.directDiffuse, sa.directDiffuse)
+        sum.indirectDiffuse = stVecAdd(sum.indirectDiffuse, sa.indirectDiffuse)
+        sum.directGlossy = stVecAdd(sum.directGlossy, sa.directGlossy)
+        sum.indirectGlossy = stVecAdd(sum.indirectGlossy, sa.indirectGlossy)
+        sum.transmission = stVecAdd(sum.transmission, sa.transmission)
+        sum.albedo = stVecAdd(sum.albedo, sa.albedo)
+        sum.normal = stVecAdd(sum.normal, sa.normal)
+        sum.depth += sa.depth
+        let idBits = math.f32_bits(sa.cryptoId)
+        if sa.cryptoCov > 0.0f32 && idBits != 0 {
+            var found = false
+            for ci in 0..cryptoLen {
+                if cryptoBits[ci] == idBits {
+                    cryptoCovs[ci] += sa.cryptoCov as f64
+                    found = true
+                    break
+                }
+            }
+            if !found && cryptoLen < 64 {
+                cryptoIds[cryptoLen] = sa.cryptoId
+                cryptoBits[cryptoLen] = idBits
+                cryptoCovs[cryptoLen] = sa.cryptoCov as f64
+                cryptoLen += 1
+            }
+        }
+    }
+    let inv = 1.0 / (sCount as f64)
+    stZeroRgb(aovs.beauty, pix)
+    stAddRgb(aovs.beauty, pix, stVecScale(sum.beauty, inv))
+    stZeroRgb(aovs.emission, pix)
+    stAddRgb(aovs.emission, pix, stVecScale(sum.emission, inv))
+    stZeroRgb(aovs.directDiffuse, pix)
+    stAddRgb(aovs.directDiffuse, pix, stVecScale(sum.directDiffuse, inv))
+    stZeroRgb(aovs.indirectDiffuse, pix)
+    stAddRgb(aovs.indirectDiffuse, pix, stVecScale(sum.indirectDiffuse, inv))
+    stZeroRgb(aovs.directGlossy, pix)
+    stAddRgb(aovs.directGlossy, pix, stVecScale(sum.directGlossy, inv))
+    stZeroRgb(aovs.indirectGlossy, pix)
+    stAddRgb(aovs.indirectGlossy, pix, stVecScale(sum.indirectGlossy, inv))
+    stZeroRgb(aovs.transmission, pix)
+    stAddRgb(aovs.transmission, pix, stVecScale(sum.transmission, inv))
+    stZeroRgb(aovs.albedo, pix)
+    stAddRgb(aovs.albedo, pix, stVecScale(sum.albedo, inv))
+    stZeroRgb(aovs.normal, pix)
+    stAddRgb(aovs.normal, pix, stVecUnit(sum.normal))
+    if pix < aovs.depth.len {
+        aovs.depth[pix] = (sum.depth * inv) as f32
+    }
+    var bestId = 0.0f32
+    var bestBits: u32 = 0
+    var bestCov = 0.0
+    for ci in 0..cryptoLen {
+        if cryptoCovs[ci] > bestCov || (cryptoCovs[ci] == bestCov && cryptoBits[ci] < bestBits) {
+            bestId = cryptoIds[ci]
+            bestBits = cryptoBits[ci]
+            bestCov = cryptoCovs[ci]
+        }
+    }
+    if pix < aovs.cryptoId.len {
+        aovs.cryptoId[pix] = bestId
+    }
+    if pix < aovs.cryptoCov.len {
+        aovs.cryptoCov[pix] = (bestCov * inv) as f32
+    }
+}
+
+// Render the full frame into caller-owned FilmAovs.
+@assert_fact(allocates == none)
+func RenderFrame(scene: &StudioScene, cam: &StudioCamera, cfg: &RenderConfig, mut aovs: &mut FilmAovs) {
+    for py in 0..cfg.height {
+        for px in 0..cfg.width {
+            RenderPixel(scene, cam, cfg, px, py, 0, cfg.samplesPerPixel, aovs)
+        }
+    }
+}
+
+@assert_fact(allocates == none)
+func stClearNonBeautyAovs(mut aovs: &mut FilmAovs, pixels: usize) {
+    let rgbCount = pixels * 3
+    for i in 0..rgbCount {
+        if i < aovs.emission.len {
+            aovs.emission[i] = 0.0f32
+        }
+        if i < aovs.directDiffuse.len {
+            aovs.directDiffuse[i] = 0.0f32
+        }
+        if i < aovs.indirectDiffuse.len {
+            aovs.indirectDiffuse[i] = 0.0f32
+        }
+        if i < aovs.directGlossy.len {
+            aovs.directGlossy[i] = 0.0f32
+        }
+        if i < aovs.indirectGlossy.len {
+            aovs.indirectGlossy[i] = 0.0f32
+        }
+        if i < aovs.transmission.len {
+            aovs.transmission[i] = 0.0f32
+        }
+        if i < aovs.albedo.len {
+            aovs.albedo[i] = 0.0f32
+        }
+        if i < aovs.normal.len {
+            aovs.normal[i] = 0.0f32
+        }
+    }
+    for p in 0..pixels {
+        if p < aovs.depth.len {
+            aovs.depth[p] = 0.0f32
+        }
+        if p < aovs.cryptoId.len {
+            aovs.cryptoId[p] = 0.0f32
+        }
+        if p < aovs.cryptoCov.len {
+            aovs.cryptoCov[p] = 0.0f32
+        }
+    }
+}
+
+// Beauty-only resumable tiled renderer backed by an append-only KTJ1 journal
+// (hdr.channels == 3). All non-beauty AOV planes in `aovs` are explicitly zeroed
+// so stale non-beauty contents are never silently preserved alongside resumed
+// beauty. If stopAfterTiles > 0, cleanly stops after appending that many new
+// tile records so a subsequent call resumes from disk and produces
+// bitwise-identical beauty pixels.
+func RenderTiledResumable(scene: &StudioScene, cam: &StudioCamera, cfg: &RenderConfig, journalPath: str, hdr: &selena.JournalHeader, stopAfterTiles: usize, mut aovs: &mut FilmAovs, mut tileSums: []mut f32, mut recBuf: []mut u8, mut metaScratch: []mut selena.TileRecordMeta, mut covered: []mut u32, mut fileBuf: []mut u8) -> (selena.JournalReplayStats, usize) ! selena.JournalErr uses /fs:rw {
+    let fd = selena.JournalOpenOrCreate(journalPath, hdr)?
+    defer fs.close(fd)
+    let _pre = selena.JournalReplayIntoFilm(journalPath, hdr, aovs.beauty, covered, metaScratch, fileBuf)?
+    let tilesX = selena.JournalTileCountX(hdr)
+    let tilesY = selena.JournalTileCountY(hdr)
+    var rendered: usize = 0
+    for ty in 0..tilesY {
+        for tx in 0..tilesX {
+            if stopAfterTiles > 0 && rendered >= stopAfterTiles {
+                break
+            }
+            let ti = (ty * tilesX + tx) as usize
+            if covered[ti] >= hdr.targetSamples {
+                continue
+            }
+            let sStart = covered[ti]
+            let sCount = hdr.targetSamples - sStart
+            let tw = selena.JournalTileWidth(hdr, tx) as usize
+            let th = selena.JournalTileHeight(hdr, ty) as usize
+            let x0 = (tx * hdr.tileSize) as usize
+            let y0 = (ty * hdr.tileSize) as usize
+            let floatsNeeded = tw * th * 3
+            guard tileSums.len >= floatsNeeded else {
+                fail selena.JournalErr.ShortBuffer
+            }
+            var localIdx: usize = 0
+            for ly in 0..th {
+                let py = y0 + ly
+                for lx in 0..tw {
+                    let px = x0 + lx
+                    var sum: selena.Vec3
+                    for s in 0..sCount {
+                        let sa = stPathEstimate(scene, cam, cfg, px, py, sStart + s)
+                        sum = stVecAdd(sum, sa.beauty)
+                    }
+                    tileSums[localIdx] = sum.x as f32
+                    tileSums[localIdx + 1] = sum.y as f32
+                    tileSums[localIdx + 2] = sum.z as f32
+                    localIdx += 3
+                }
+            }
+            let recLen = selena.JournalEncodeTileF32(hdr, tx, ty, sStart, sCount, tileSums[0..floatsNeeded], recBuf)?
+            let sz = fs.fsize(fd)
+            if sz.err != 0 {
+                fail selena.JournalErr.Io(sz.err)
+            }
+            let w = fs.pwrite(fd, sz.val, recBuf[0..recLen])
+            if w.err != 0 || w.val != recLen {
+                fail selena.JournalErr.Io(w.err)
+            }
+            let sy = fs.fsync(fd)
+            if sy.err != 0 {
+                fail selena.JournalErr.Io(sy.err)
+            }
+            rendered += 1
+        }
+    }
+    let stats = selena.JournalReplayIntoFilm(journalPath, hdr, aovs.beauty, covered, metaScratch, fileBuf)?
+    selena.FilmNormalizeSamples(hdr, covered, aovs.beauty)?
+    stClearNonBeautyAovs(aovs, (hdr.width as usize) * (hdr.height as usize))
+    return (stats, rendered)
+}
+
+func stArcName(a: stage.ArcKind) -> str {
+    return match a {
+        .Local => "local",
+        .Sublayer => "sublayer",
+        .Reference => "reference",
+        .Variant => "variant",
+        .Prototype => "prototype",
+        .Override => "override",
+    }
+}
+
+@assert_fact(allocates == none)
+func stFindAttrOrigin(st: &stage.FlatStage, prim: str, attrName: str) -> (str, str) {
+    if attrName.len == 0 {
+        return ("", "")
+    }
+    let orig = stage.GetOrigin(st, prim, attrName)
+    if !orig.has_val {
+        return ("", "")
+    }
+    return (orig.val.layer, stArcName(orig.val.arc))
+}
+
+// Exact center-of-pixel ray pick honoring the computed shutter time, checking
+// both TLAS geometry and explicit area-light quads, estimating radiance along
+// the selected primary ray using `cfg`, and resolving provenance strictly for
+// the requested `attrName`.
+@assert_fact(allocates == none)
+func PickPixelWithAttr(scene: &StudioScene, cam: &StudioCamera, cfg: &RenderConfig, st: &stage.FlatStage, px: usize, py: usize, attrName: str) -> PickResult {
+    var out: PickResult
+    guard px < cam.width && py < cam.height else {
+        return out
+    }
+    let (ray, time) = CameraRay(cam, (px as f64) + 0.5, (py as f64) + 0.5, [0.5, 0.5], 0.5)
+    let hit = selena.TraceTlas(scene.tlasNodes, scene.tlasOrder, scene.instances, scene.blasList, ray.orig, ray.dir, stRayEps, stFar, time)
+    let maxLightT = if hit.hit {
+        hit.t
+    } else {
+        stFar
+    }
+    let lHit = stIntersectLights(scene.lights, ray.orig, ray.dir, stRayEps, maxLightT)
+    if lHit.hit {
+        let lp = &scene.lights[lHit.lightIdx]
+        let pos = stVecAdd(ray.orig, stVecScale(ray.dir, lHit.t))
+        return PickResult.{ hit: true, primPath: "", instanceId: lHit.lightIdx, objectId: 0, materialSlug: "area_light", worldPos: pos, geomNormal: lHit.normal, shadingNormal: lHit.normal, uv: [0.0, 0.0], depth: lHit.t, winningLayer: "", winningArc: "", directRadiance: lp.radiance, indirectRadiance: selena.Vec3.{  } }
+    }
+    guard hit.hit else {
+        return out
+    }
+    let matIdx = hit.materialId as usize
+    var slug = ""
+    if matIdx < scene.materials.len {
+        slug = scene.materials[matIdx].slug
+    }
+    let (winLayer, winArc) = stFindAttrOrigin(st, hit.primPath, attrName)
+    let spp = if cfg.samplesPerPixel > 0 {
+        cfg.samplesPerPixel
+    } else {
+        1u32
+    }
+    var direct: selena.Vec3
+    var indirect: selena.Vec3
+    for s in 0..spp {
+        let sa = stPathEstimateRay(scene, cfg, ray, time, px, py, s)
+        direct = stVecAdd(direct, stVecAdd(sa.directDiffuse, sa.directGlossy))
+        indirect = stVecAdd(indirect, stVecAdd(sa.indirectDiffuse, stVecAdd(sa.indirectGlossy, sa.transmission)))
+    }
+    let inv = 1.0 / (spp as f64)
+    direct = stVecScale(direct, inv)
+    indirect = stVecScale(indirect, inv)
+    return PickResult.{ hit: true, primPath: hit.primPath, instanceId: hit.instIdx, objectId: hit.objectId, materialSlug: slug, worldPos: hit.worldPos, geomNormal: hit.geomNormal, shadingNormal: hit.shadingNormal, uv: [hit.u, hit.v], depth: hit.t, winningLayer: winLayer, winningArc: winArc, directRadiance: direct, indirectRadiance: indirect }
+}
+
+@assert_fact(allocates == none)
+func PickPixelWithConfig(scene: &StudioScene, cam: &StudioCamera, cfg: &RenderConfig, st: &stage.FlatStage, px: usize, py: usize) -> PickResult {
+    return PickPixelWithAttr(scene, cam, cfg, st, px, py, "material")
+}
+
+// Backwards-compatible wrapper resolving provenance for the "material" attribute
+// with a default RenderConfig matching the camera dimensions.
+@assert_fact(allocates == none)
+func PickPixel(scene: &StudioScene, cam: &StudioCamera, st: &stage.FlatStage, px: usize, py: usize) -> PickResult {
+    let cfg = RenderConfig.{ width: cam.width, height: cam.height, samplesPerPixel: 4, maxBounces: 2, seed: 1337, frame: 0, tileSize: 128, useSpectral: false }
+    return PickPixelWithAttr(scene, cam, &cfg, st, px, py, "material")
+}
+
+func stAppendBytes(mut out: []mut u8, pos: &mut usize, src: []u8) -> bool {
+    guard *pos <= out.len && src.len <= out.len - *pos else {
+        return false
+    }
+    for i in 0..src.len {
+        out[*pos + i] = src[i]
+    }
+    * pos += src.len
+    return true
+}
+
+func stAppendStr(mut out: []mut u8, pos: &mut usize, s: str) -> bool {
+    return stAppendBytes(out, pos, s.bytes())
+}
+
+func stAppendJsonStr(mut out: []mut u8, pos: &mut usize, s: str) -> bool {
+    if !stAppendBytes(out, pos, b"\"") {
+        return false
+    }
+    for i in 0..s.len {
+        let c = s[i]
+        if c == stByteQuote {
+            if !stAppendBytes(out, pos, b"\\\"") {
+                return false
+            }
+        } else if c == stByteBackslash {
+            if !stAppendBytes(out, pos, b"\\\\") {
+                return false
+            }
+        } else if c == stByteNewline {
+            if !stAppendBytes(out, pos, b"\\n") {
+                return false
+            }
+        } else if c == stByteCR {
+            if !stAppendBytes(out, pos, b"\\r") {
+                return false
+            }
+        } else if c == stByteTab {
+            if !stAppendBytes(out, pos, b"\\t") {
+                return false
+            }
+        } else {
+            guard *pos < out.len else {
+                return false
+            }
+            out[*pos] = c
+            * pos += 1
+        }
+    }
+    return stAppendBytes(out, pos, b"\"")
+}
+
+func stAppendF64(mut out: []mut u8, pos: &mut usize, v: f64) -> bool {
+    var tmp: [64]u8
+    let res = format(tmp[..], "{v}")
+    guard res.has_val else {
+        return false
+    }
+    return stAppendStr(out, pos, res.val)
+}
+
+func stAppendU64(mut out: []mut u8, pos: &mut usize, v: u64) -> bool {
+    var tmp: [32]u8
+    let res = format(tmp[..], "{v}")
+    guard res.has_val else {
+        return false
+    }
+    return stAppendStr(out, pos, res.val)
+}
+
+func stAppendVec3(mut out: []mut u8, pos: &mut usize, v: selena.Vec3) -> bool {
+    return stAppendStr(out, pos, "[") && stAppendF64(out, pos, v.x) && stAppendStr(out, pos, ",") && stAppendF64(out, pos, v.y) && stAppendStr(out, pos, ",") && stAppendF64(out, pos, v.z) && stAppendStr(out, pos, "]")
+}
+
+// Serialize a PickResult as JSON into caller-owned out. Returns none if out is
+// too small (never truncates).
+func FormatPickJson(pick: &PickResult, mut out: []mut u8) -> ?usize {
+    var pos: usize = 0
+    guard stAppendStr(out, &mut pos, "{\"hit\":") else {
+        return none
+    }
+    let hitStr = if pick.hit {
+        "true"
+    } else {
+        "false"
+    }
+    guard stAppendStr(out, &mut pos, hitStr) && stAppendStr(out, &mut pos, ",\"primPath\":") && stAppendJsonStr(out, &mut pos, pick.primPath) && stAppendStr(out, &mut pos, ",\"instanceId\":") && stAppendU64(out, &mut pos, pick.instanceId as u64) && stAppendStr(out, &mut pos, ",\"objectId\":") && stAppendU64(out, &mut pos, pick.objectId as u64) && stAppendStr(out, &mut pos, ",\"materialSlug\":") && stAppendJsonStr(out, &mut pos, pick.materialSlug) && stAppendStr(out, &mut pos, ",\"worldPos\":") && stAppendVec3(out, &mut pos, pick.worldPos) && stAppendStr(out, &mut pos, ",\"geomNormal\":") && stAppendVec3(out, &mut pos, pick.geomNormal) && stAppendStr(out, &mut pos, ",\"shadingNormal\":") && stAppendVec3(out, &mut pos, pick.shadingNormal) && stAppendStr(out, &mut pos, ",\"uv\":[") && stAppendF64(out, &mut pos, pick.uv[0]) && stAppendStr(out, &mut pos, ",") && stAppendF64(out, &mut pos, pick.uv[1]) && stAppendStr(out, &mut pos, "],\"depth\":") && stAppendF64(out, &mut pos, pick.depth) && stAppendStr(out, &mut pos, ",\"winningLayer\":") && stAppendJsonStr(out, &mut pos, pick.winningLayer) && stAppendStr(out, &mut pos, ",\"winningArc\":") && stAppendJsonStr(out, &mut pos, pick.winningArc) && stAppendStr(out, &mut pos, ",\"directRadiance\":") && stAppendVec3(out, &mut pos, pick.directRadiance) && stAppendStr(out, &mut pos, ",\"indirectRadiance\":") && stAppendVec3(out, &mut pos, pick.indirectRadiance) && stAppendStr(out, &mut pos, "}") else {
+        return none
+    }
+    return some(pos)
+}

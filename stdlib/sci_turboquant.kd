@@ -1,0 +1,186 @@
+// std.sci — zero-alloc pure-Kuda primitives for TurboQuant (arXiv 2504.19874):
+// Fast Walsh-Hadamard Transform, 2/3/4-bit packing, 1-bit QJL sign dot product, and 4-bit ADC LUT scoring.
+pkg std.sci
+
+func L2NormSqF32(v: []f32) -> f32 {
+    var acc: f32 = 0.0f32
+    for i in 0..v.len {
+        let x: f32 = v[i]
+        acc += x * x
+    }
+    return acc
+}
+
+// In-place unnormalized Fast Walsh-Hadamard Transform for power-of-two slice lengths.
+func FwhtInplaceF32(mut v: []mut f32) {
+    let n: usize = v.len
+    guard n > 1 && (n & (n - 1)) == 0 else {
+        return
+    }
+    var h: usize = 1
+    while h < n {
+        let step: usize = h + h
+        var i: usize = 0
+        while i < n {
+            for j in i..(i + h) {
+                let u: f32 = v[j]
+                let w: f32 = v[j + h]
+                v[j] = u + w
+                v[j + h] = u - w
+            }
+            i += step
+        }
+        h = step
+    }
+}
+
+func Pack2bit(indices: []u8, mut dst: []mut u8) -> usize {
+    let need: usize = (indices.len + 3) / 4
+    guard dst.len >= need else {
+        return 0
+    }
+    for k in 0..need {
+        dst[k] = 0
+    }
+    for i in 0..indices.len {
+        let bi: usize = i >> 2
+        let sh: u8 = ((i & 3) * 2) as u8
+        dst[bi] |= ((indices[i] & 3) << sh)
+    }
+    return need
+}
+
+func Unpack2bit(packed: []u8, mut dst: []mut u8, dim: usize) {
+    let need: usize = (dim + 3) / 4
+    guard packed.len >= need && dst.len >= dim else {
+        return
+    }
+    for i in 0..dim {
+        let bi: usize = i >> 2
+        let sh: u8 = ((i & 3) * 2) as u8
+        dst[i] = (packed[bi] >> sh) & 3
+    }
+}
+
+func Pack3bit(indices: []u8, mut dst: []mut u8) -> usize {
+    let need: usize = (indices.len * 3 + 7) / 8
+    guard dst.len >= need else {
+        return 0
+    }
+    for k in 0..need {
+        dst[k] = 0
+    }
+    var acc: u32 = 0
+    var acc_bits: u32 = 0
+    var out: usize = 0
+    for i in 0..indices.len {
+        acc |= (((indices[i] & 7) as u32) << acc_bits)
+        acc_bits += 3
+        while acc_bits >= 8 {
+            dst[out] = acc as u8
+            out += 1
+            acc >>= 8
+            acc_bits -= 8
+        }
+    }
+    if acc_bits > 0 {
+        dst[out] = acc as u8
+    }
+    return need
+}
+
+func Unpack3bit(packed: []u8, mut dst: []mut u8, dim: usize) {
+    let need: usize = (dim * 3 + 7) / 8
+    guard packed.len >= need && dst.len >= dim else {
+        return
+    }
+    var acc: u32 = 0
+    var acc_bits: u32 = 0
+    var inp: usize = 0
+    for i in 0..dim {
+        while acc_bits < 3 {
+            acc |= ((packed[inp] as u32) << acc_bits)
+            inp += 1
+            acc_bits += 8
+        }
+        dst[i] = (acc & 7) as u8
+        acc >>= 3
+        acc_bits -= 3
+    }
+}
+
+func Pack4bit(indices: []u8, mut dst: []mut u8) -> usize {
+    let need: usize = (indices.len + 1) / 2
+    guard dst.len >= need else {
+        return 0
+    }
+    for k in 0..need {
+        dst[k] = 0
+    }
+    for i in 0..indices.len {
+        let bi: usize = i >> 1
+        if (i & 1) == 0 {
+            dst[bi] = indices[i] & 15
+        } else {
+            dst[bi] |= ((indices[i] & 15) << 4)
+        }
+    }
+    return need
+}
+
+func Unpack4bit(packed: []u8, mut dst: []mut u8, dim: usize) {
+    let need: usize = (dim + 1) / 2
+    guard packed.len >= need && dst.len >= dim else {
+        return
+    }
+    for i in 0..dim {
+        let bi: usize = i >> 1
+        if (i & 1) == 0 {
+            dst[i] = packed[bi] & 15
+        } else {
+            dst[i] = (packed[bi] >> 4) & 15
+        }
+    }
+}
+
+func popcnt_u64(x: u64) -> u64 {
+    var v: u64 = x
+    v -= ((v >> 1) & 0x5555555555555555)
+    v = (v & 0x3333333333333333) + ((v >> 2) & 0x3333333333333333)
+    v = (v + (v >> 4)) & 0x0f0f0f0f0f0f0f0f
+    return (v * 0x0101010101010101) >> 56
+}
+
+// Signed bipolar (+1/-1) dot product between bit-packed 1-bit QJL sign vectors.
+func QjlSignDotU64(a: []u64, b: []u64) -> i64 {
+    var n: usize = a.len
+    if b.len < n {
+        n = b.len
+    }
+    var mismatches: u64 = 0
+    for i in 0..n {
+        mismatches += popcnt_u64(a[i] ^ b[i])
+    }
+    let total: i64 = (n as i64) * 64
+    return total - 2 * (mismatches as i64)
+}
+
+// Prepared-query 4-bit Asymmetric Distance Computation (ADC) LUT scorer.
+func AdcScoreLut4bit(packed: []u8, lut: []f32, dim: usize) -> f32 {
+    let need: usize = (dim + 1) / 2
+    guard packed.len >= need && lut.len >= dim * 16 else {
+        return 0.0f32
+    }
+    var acc: f32 = 0.0f32
+    for i in 0..dim {
+        let bi: usize = i >> 1
+        var idx: usize = 0
+        if (i & 1) == 0 {
+            idx = (packed[bi] & 15) as usize
+        } else {
+            idx = ((packed[bi] >> 4) & 15) as usize
+        }
+        acc += lut[i * 16 + idx]
+    }
+    return acc
+}

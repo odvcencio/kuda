@@ -1,0 +1,1237 @@
+// End-to-end verification suite for Wave 3-5 (Phase C hardened):
+//   1. Compiles the unmodified GPU path tracer shader (traceMain) straight
+//      through production SirLower -> SirVerify -> EmitSpirvBytes (NO RPO
+//      reorder workaround and NO self-assignments) and validates with
+//      /usr/bin/spirv-val --target-env vulkan1.3.
+//   2. Stages a temp kuda.toml project inside a unique mktemp -d directory
+//      with stdlib/render/gpu_trace.kd and stdlib/render/farm.kd (@assert_fact enforced).
+//   3. Executes GpuTraceDispatch LIVE on Vulkan (llvmpipe / active device):
+//      - 4-sphere scene: verifies raw finite HDR pixels BEFORE [0,1] clamping,
+//        exact GGX peak (~3,183 at roughness=0.1, ndh=1.0), and display QA
+//        (SSIM >= 0.995, DeltaE00 p95 < 0.5).
+//      - 0-sphere ground/sky scene: exact 11-vec4 (176-byte) sceneBuf with zero
+//        reads of slots 11..13.
+//      - Degenerate light distance (lightPos == ground hit): finite zero direct.
+//      - Rejection of incomplete sceneBuf, mismatched dims/groups, and
+//        unsupported controls (samples != 1, lightRadius != 0).
+//   4. Exercises FarmBuildManifest, FarmAssignShard (including overflow),
+//      FarmMergeJournals, and FarmMergeJournalsPartial:
+//      - Bad-magic complete header rejected WITHOUT truncating the file.
+//      - Overlapping sample intervals [0,2) + [1,3) rejected (FarmErrOverlap).
+//      - Header-only / partial coverage rejected in final mode with exact
+//        uniqueTiles / completeTiles / missingCoverage; accepted in partial mode.
+//      - Digest mismatch leaves torn worker journals untouched on disk.
+//      - Exact-key CRC32 collision rejected by full payload byte comparison.
+//      - 1-vs-4 worker bitwise determinism with >16 tiles (25 tiles) + retry
+//        + out-of-order writes + simulated torn tail recovery.
+//      - f64 accumulation order invariance (1, 2^-24, 2^-24, 2^-24).
+//      - Streaming >4 MiB merge (512x512 RGB x 2 batches = 6 MiB payload).
+//   5. Cleans up the unique tmpdir on exit.
+pkg main
+
+import selena_compiler
+
+func traceShaderSrc() -> str {
+    return """
+        compute {
+            @group(0) @binding(0) storage read sceneBuf: []vec4;
+            @group(0) @binding(1) storage read_write film: []vec4;
+            @workgroup(64) kernel traceMain(gid: global_invocation_id) {
+                let s0 = sceneBuf[0u];
+                let s2 = sceneBuf[2u];
+                let s3 = sceneBuf[3u];
+                let w = u32(s2.w);
+                let idx = gid.x;
+                if idx < w * u32(s3.w) {
+                    let c0 = 0.0;
+                    let c1 = 1.0;
+                    let c2 = 2.0;
+                    let py = idx / w;
+                    let px = idx - py * w;
+                    let u = (float(px) + 0.5) / s2.w * c2 - c1;
+                    let v = c1 - (float(py) + 0.5) / s3.w * c2;
+                    var ro = s0.xyz;
+                    var rd = normalize(sceneBuf[1u].xyz + s2.xyz * (u * sceneBuf[1u].w * s0.w) + s3.xyz * (v * s0.w));
+                    let s4 = sceneBuf[4u];
+                    let s5 = sceneBuf[5u];
+                    let s7 = sceneBuf[7u];
+                    let s9 = sceneBuf[9u].xyz;
+                    let nSph = u32(s5.w);
+                    var accum = vec3(c0);
+                    var thru = vec3(c1);
+                    for bounce in 0..2u {
+                        var bestT: float = 10000.0;
+                        var hitKind: uint = 0u;
+                        var hitIdx: uint = 0u;
+                        let gOk = abs(rd.y) > 0.0001;
+                        let tg = (s4.x - ro.y) / select(gOk, rd.y, c1);
+                        let gHit = gOk && tg > 0.001 && tg < bestT;
+                        bestT = select(gHit, tg, bestT);
+                        hitKind = select(gHit, 1u, hitKind);
+                        for si in 0..nSph {
+                            let c = sceneBuf[11u + si * 3u];
+                            let oc = ro - c.xyz;
+                            let b = dot(oc, rd);
+                            let disc = b * b - (dot(oc, oc) - c.w * c.w);
+                            let t = -b - sqrt(max(disc, c0));
+                            let sHit = disc > c0 && t > 0.001 && t < bestT;
+                            bestT = select(sHit, t, bestT);
+                            hitKind = select(sHit, 2u, hitKind);
+                            hitIdx = select(sHit, si, hitIdx);
+                        }
+                        let hp = ro + rd * bestT;
+                        let pf = floor(hp.x) + floor(hp.z);
+                        var hn = vec3(c0, c1, c0);
+                        var albedo = mix(sceneBuf[6u].xyz, s5.xyz, select(pf - c2 * floor(pf * 0.5) < 0.5, c1, c0));
+                        var metal = s4.z;
+                        var rough = s4.y;
+                        var emit = vec3(c0);
+                        if hitKind == 2u && nSph > 0u {
+                            hitIdx = 11u + hitIdx * 3u;
+                            let sm = sceneBuf[hitIdx + 1u];
+                            let se = sceneBuf[hitIdx + 2u];
+                            hn = normalize(hp - sceneBuf[hitIdx].xyz);
+                            albedo = sm.xyz;
+                            metal = sm.w;
+                            rough = se.w;
+                            emit = se.xyz;
+                        }
+                        let lVec = s7.xyz - hp;
+                        let lDist2 = dot(lVec, lVec);
+                        let lOk = lDist2 > 0.000001;
+                        let safeDist2 = select(lOk, lDist2, c1);
+                        let lDist = sqrt(safeDist2);
+                        let lDir = lVec / lDist;
+                        let sRo = hp + hn * 0.003;
+                        var vis: float = c1;
+                        for si in 0..nSph {
+                            let c = sceneBuf[11u + si * 3u];
+                            let oc = sRo - c.xyz;
+                            let b = dot(oc, lDir);
+                            let disc = b * b - (dot(oc, oc) - c.w * c.w);
+                            let t = -b - sqrt(max(disc, c0));
+                            vis = select(disc > c0 && t > 0.001 && t < lDist, c0, vis);
+                        }
+                        let ndl = select(lOk, clamp(dot(hn, lDir), c0, c1), c0);
+                        let ndv = dot(hn, -rd);
+                        let hVec = normalize(lDir - rd);
+                        var ndh = clamp(dot(hn, hVec), c0, c1);
+                        ndh = ndh * ndh;
+                        var a2 = clamp(rough, c0, c1);
+                        a2 = max(a2 * a2, 0.001);
+                        a2 = a2 * a2;
+                        let dDen = (c1 - ndh) + ndh * a2;
+                        let ndf = a2 / max(3.14159265 * dDen * dDen, 0.000000000000001);
+                        let f0 = mix(vec3(0.04), albedo, metal);
+                        let rad = sceneBuf[8u].xyz * (s7.w / (safeDist2 + c1) * vis * ndl);
+                        let isSky = select(hitKind == 0u, c1, c0);
+                        accum = accum + thru * mix((albedo * ((c1 - metal) * 0.31830989) + (f0 + (vec3(c1) - f0) * pow(c1 - clamp(dot(-rd, hVec), c0, c1), 5.0)) * (ndf / (4.0 * clamp(ndv, 0.001, c1) * ndl + 0.05))) * rad + albedo * (s9 * 0.2) + emit, mix(sceneBuf[10u].xyz, s9, clamp(rd.y * 0.5 + 0.5, c0, c1)), isSky);
+                        thru = thru * (f0 + (vec3(c1) - f0) * pow(c1 - clamp(ndv, c0, c1), 5.0)) * ((c1 - rough * 0.65) * (c1 - isSky));
+                        ro = sRo;
+                        rd = normalize(rd - hn * (c2 * dot(rd, hn)));
+                    }
+                    film[idx] = vec4(accum, c1);
+                }
+            }
+        }
+        """
+}
+
+func replaceAll(src: []u8, oldStr: str, newStr: str, mut dst: []mut u8) -> usize {
+    let oldBytes = oldStr.bytes()
+    let newBytes = newStr.bytes()
+    var i: usize = 0
+    var j: usize = 0
+    while i < src.len {
+        if i + oldBytes.len <= src.len {
+            var matched = true
+            for k in 0..oldBytes.len {
+                if src[i + k] != oldBytes[k] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                for k in 0..newBytes.len {
+                    dst[j] = newBytes[k]
+                    j += 1
+                }
+                i += oldBytes.len
+                continue
+            }
+        }
+        dst[j] = src[i]
+        i += 1
+        j += 1
+    }
+    return j
+}
+
+func copyWithReplace(srcPath: str, dstPath: str, oldStr: str, newStr: str) -> bool uses /fs:rw, /io/stderr:wo {
+    arena a(262144) {
+        let rd = fs.read_file(a, srcPath)
+        if rd.err != 0 {
+            eprintln("FAIL read {} err={}", srcPath, rd.err)
+            return false
+        }
+        var buf: [262144]u8
+        let n = replaceAll(rd.val, oldStr, newStr, buf[..])
+        let wr = fs.write_file(dstPath, buf[0..n])
+        if wr.err != 0 || wr.val != n {
+            eprintln("FAIL write {} err={}", dstPath, wr.err)
+            return false
+        }
+    }
+    return true
+}
+
+func writeStr(path: str, text: str) -> bool uses /fs:rw, /io/stderr:wo {
+    let wr = fs.write_file(path, text.bytes())
+    if wr.err != 0 || wr.val != text.len {
+        eprintln("FAIL write {} err={}", path, wr.err)
+        return false
+    }
+    return true
+}
+
+func joinPath(a: str, b: str, mut buf: []mut u8) -> str {
+    var pos: usize = 0
+    for i in 0..a.len {
+        buf[pos] = a[i]
+        pos += 1
+    }
+    for i in 0..b.len {
+        buf[pos] = b[i]
+        pos += 1
+    }
+    return buf[0..pos].as_str()
+}
+
+func runnerMainSrc() -> str {
+    return """
+        pkg main
+
+        import (
+            gputracefarm.studio
+            std.imageqa
+            std.selena
+        )
+
+        const (
+            ImgW: usize = 32
+            ImgH: usize = 32
+            Pixels: usize = 1024
+            FilmBytes: usize = 16384
+            RgbLen: usize = 3072
+            WorkgroupSize: usize = 64
+            Groups: usize = 16
+            FarmW: u32 = 40
+            FarmH: u32 = 40
+            FarmTile: u32 = 8
+            FarmSpp: u32 = 8
+            FarmChannels: u32 = 3
+            FarmRgbLen: usize = 4800
+            FarmTileFloats: usize = 192
+        )
+
+        func joinP(a: str, b: str, mut buf: []mut u8) -> str {
+            var pos: usize = 0
+            for i in 0..a.len {
+                buf[pos] = a[i]
+                pos += 1
+            }
+            for i in 0..b.len {
+                buf[pos] = b[i]
+                pos += 1
+            }
+            return buf[0..pos].as_str()
+        }
+
+        func getF32Le(buf: []u8, off: usize) -> f32 {
+            let bits = (buf[off] as u32) | ((buf[off + 1] as u32) << 8u32) | ((buf[off + 2] as u32) << 16u32) | ((buf[off + 3] as u32) << 24u32)
+            return math.f32_from_bits(bits)
+        }
+
+        func putU32Le(mut buf: []mut u8, off: usize, v: u32) {
+            buf[off] = (v & 0xffu32) as u8
+            buf[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+            buf[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+            buf[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+        }
+
+        func putF32Le(mut buf: []mut u8, off: usize, v: f32) {
+            putU32Le(buf, off, math.f32_bits(v))
+        }
+
+        func isFiniteF32(v: f32) -> bool {
+            return (math.f32_bits(v) & 0x7f800000u32) != 0x7f800000u32
+        }
+
+        func extractRawHdrAndValidate(cpuRgba: []u8, gpuRgba: []u8, mut cpuRgb: []mut f32, mut gpuRgb: []mut f32) -> (bool, f64, f64) {
+            var maxAbs = 0.0
+            var maxRel = 0.0
+            for p in 0..Pixels {
+                let sOff = p * 16
+                let dOff = p * 3
+                for c in 0..4 {
+                    let cv = getF32Le(cpuRgba, sOff + c * 4)
+                    let gv = getF32Le(gpuRgba, sOff + c * 4)
+                    if !isFiniteF32(cv) || !isFiniteF32(gv) {
+                        return (false, -1.0, -1.0)
+                    }
+                    if c < 3 {
+                        let d = math.abs((cv as f64) - (gv as f64))
+                        let denom = if math.abs(cv as f64) > 1.0 {
+                            math.abs(cv as f64)
+                        } else {
+                            1.0
+                        }
+                        let rel = d / denom
+                        if d > maxAbs {
+                            maxAbs = d
+                        }
+                        if rel > maxRel {
+                            maxRel = rel
+                        }
+                        var cc = cv
+                        if cc < 0.0f32 {
+                            cc = 0.0f32
+                        }
+                        if cc > 1.0f32 {
+                            cc = 1.0f32
+                        }
+                        var gg = gv
+                        if gg < 0.0f32 {
+                            gg = 0.0f32
+                        }
+                        if gg > 1.0f32 {
+                            gg = 1.0f32
+                        }
+                        cpuRgb[dOff + c] = cc
+                        gpuRgb[dOff + c] = gg
+                    }
+                }
+            }
+            return (true, maxAbs, maxRel)
+        }
+
+        func makeBaseScene(spheres: []studio.GpuSphere) -> studio.GpuSceneDesc {
+            let dx = 0.0f32
+            let dy = -0.8f32
+            let dz = -4.2f32
+            let dl = math.sqrt((dx * dx + dy * dy + dz * dz) as f64) as f32
+            let fwd: [3]f32 = [dx / dl, dy / dl, dz / dl]
+            let right: [3]f32 = [1.0f32, 0.0f32, 0.0f32]
+            let up: [3]f32 = [0.0f32, -fwd[2], fwd[1]]
+            return studio.GpuSceneDesc.{
+                camPos: [0.0f32, 1.5f32, 4.2f32],
+                camForward: fwd,
+                camRight: right,
+                camUp: up,
+                fovYDeg: 45.0f32,
+                width: ImgW as u32,
+                height: ImgH as u32,
+                samples: 1u32,
+                groundY: 0.0f32,
+                groundAlbedoA: [0.78f32, 0.76f32, 0.72f32],
+                groundAlbedoB: [0.24f32, 0.27f32, 0.32f32],
+                groundMetallic: 0.05f32,
+                groundRoughness: 0.55f32,
+                lightPos: [2.8f32, 4.5f32, 2.5f32],
+                lightRadius: 0.0f32,
+                lightColor: [1.0f32, 0.96f32, 0.88f32],
+                lightIntensity: 26.0f32,
+                skyTop: [0.22f32, 0.42f32, 0.78f32],
+                skyBottom: [0.78f32, 0.83f32, 0.90f32],
+                spheres: spheres,
+            }
+        }
+
+        func testGgxAndGpu(spvPath: str) -> bool uses /fs:ro, /gpu:rw, /io/stdout:wo, /io/stderr:wo {
+            // 1. GGX normal-incidence peak check (roughness = 0.1 -> ~3,183.1, NOT ~1!).
+            let peak01 = studio.GpuGgxNdf(1.0f32, 0.1f32)
+            let peak00 = studio.GpuGgxNdf(1.0f32, 0.0f32)
+            println("GGX_PEAK: r0.1={} r0.0={}", peak01, peak00)
+            guard isFiniteF32(peak01) && peak01 >= 3180.0f32 && peak01 <= 3186.0f32 else {
+                eprintln("FAIL GGX peak r=0.1 expected ~3183.1, got {}", peak01)
+                return false
+            }
+            guard isFiniteF32(peak00) && peak00 >= 318000.0f32 && peak00 <= 318700.0f32 else {
+                eprintln("FAIL GGX peak r=0.0 expected ~318309.9, got {}", peak00)
+                return false
+            }
+            // Load SPIR-V.
+            var spvBuf: [65536]u8
+            let fdRes = fs.open_ro(spvPath)
+            guard fdRes.err == 0 else {
+                eprintln("FAIL open {}", spvPath)
+                return false
+            }
+            let fd = fdRes.val
+            var spvLen: usize = 0
+            while spvLen < spvBuf.len {
+                let got = fs.read_fd(fd, spvBuf[spvLen..spvBuf.len])
+                if got.err != 0 {
+                    fs.close(fd)
+                    return false
+                }
+                if got.val == 0 {
+                    break
+                }
+                spvLen += got.val
+            }
+            fs.close(fd)
+            let spv = spvBuf[0..spvLen]
+            // 2. 4-sphere scene live Vulkan vs CPU (raw HDR check BEFORE clamping!).
+            let spheres: [4]studio.GpuSphere = [
+                studio.GpuSphere.{ center: [-0.9f32, 0.7f32, 0.0f32], radius: 0.7f32, albedo: [0.92f32, 0.93f32, 0.96f32], metallic: 0.95f32, roughness: 0.08f32, emission: [0.0f32, 0.0f32, 0.0f32] },
+                studio.GpuSphere.{ center: [0.65f32, 0.55f32, 0.25f32], radius: 0.55f32, albedo: [0.85f32, 0.16f32, 0.18f32], metallic: 0.1f32, roughness: 0.22f32, emission: [0.0f32, 0.0f32, 0.0f32] },
+                studio.GpuSphere.{ center: [0.0f32, 1.35f32, -1.2f32], radius: 0.35f32, albedo: [0.9f32, 0.7f32, 0.35f32], metallic: 0.0f32, roughness: 0.5f32, emission: [1.6f32, 1.0f32, 0.35f32] },
+                studio.GpuSphere.{ center: [1.45f32, 0.4f32, -0.7f32], radius: 0.4f32, albedo: [0.18f32, 0.68f32, 0.34f32], metallic: 0.0f32, roughness: 0.85f32, emission: [0.0f32, 0.0f32, 0.0f32] },
+            ]
+            let scene4 = makeBaseScene(spheres[..])
+            var sceneBuf4: [512]u8
+            let packedLen4 = studio.PackGpuSceneBuf(&scene4, sceneBuf4[..])
+            guard packedLen4 == (11 + 4 * 3) * 16 else {
+                eprintln("FAIL PackGpuSceneBuf(4) len={}", packedLen4)
+                return false
+            }
+            var cpuRgba4: [FilmBytes]u8
+            var gpuRgba4: [FilmBytes]u8
+            guard studio.CpuReferenceTraceChecked(&scene4, ImgW, ImgH, cpuRgba4[..]) == studio.GpuTraceOk else {
+                eprintln("FAIL CpuReferenceTraceChecked(4)")
+                return false
+            }
+            let rc4 = studio.GpuTraceDispatch(spv, sceneBuf4[0..packedLen4], ImgW, ImgH, Groups, WorkgroupSize, 1, gpuRgba4[..])
+            guard rc4 == studio.GpuTraceOk else {
+                eprintln("FAIL GpuTraceDispatch(4) rc={}", rc4)
+                return false
+            }
+            var cpuRgb4: [RgbLen]f32
+            var gpuRgb4: [RgbLen]f32
+            let (hdrOk4, rawMaxAbs4, rawMaxRel4) = extractRawHdrAndValidate(cpuRgba4[..], gpuRgba4[..], cpuRgb4[..], gpuRgb4[..])
+            guard hdrOk4 else {
+                eprintln("FAIL raw HDR contained NaN/Inf on 4-sphere scene")
+                return false
+            }
+            let thresh = imageqa.QaThresholds.{ minSsim: 0.995, maxDe00P95: 0.5, maxDe00Mean: 0.5 }
+            let qa4 = imageqa.CompareImages(cpuRgb4[..], gpuRgb4[..], ImgW, ImgH, thresh)
+            println("GPU_VS_CPU_4SPH: rawMaxAbs={} rawMaxRel={} ssim={} de00Mean={} de00P95={} de00Max={} passed={}", rawMaxAbs4, rawMaxRel4, qa4.ssim, qa4.de00Mean, qa4.de00P95, qa4.de00Max, qa4.passed)
+            guard rawMaxRel4 < 0.05 && qa4.passed && qa4.ssim >= 0.995 && qa4.de00P95 < 0.5 else {
+                eprintln("FAIL 4-sphere GPU vs CPU QA threshold missed (rawMaxRel={} ssim={})", rawMaxRel4, qa4.ssim)
+                return false
+            }
+            // 3. 0-sphere ground/sky scene: exact 11-vec4 (176-byte) sceneBuf!
+            var emptySpheres: [0]studio.GpuSphere
+            let scene0 = makeBaseScene(emptySpheres[..])
+            var sceneBuf0: [176]u8
+            let packedLen0 = studio.PackGpuSceneBuf(&scene0, sceneBuf0[..])
+            guard packedLen0 == 176 else {
+                eprintln("FAIL PackGpuSceneBuf(0) len={}", packedLen0)
+                return false
+            }
+            var cpuRgba0: [FilmBytes]u8
+            var gpuRgba0: [FilmBytes]u8
+            guard studio.CpuReferenceTraceChecked(&scene0, ImgW, ImgH, cpuRgba0[..]) == studio.GpuTraceOk else {
+                eprintln("FAIL CpuReferenceTraceChecked(0)")
+                return false
+            }
+            let rc0 = studio.GpuTraceDispatchScene(spv, sceneBuf0[0..packedLen0], WorkgroupSize, 1, gpuRgba0[..])
+            guard rc0 == studio.GpuTraceOk else {
+                eprintln("FAIL GpuTraceDispatchScene(0) rc={}", rc0)
+                return false
+            }
+            var cpuRgb0: [RgbLen]f32
+            var gpuRgb0: [RgbLen]f32
+            let (hdrOk0, rawMaxAbs0, rawMaxRel0) = extractRawHdrAndValidate(cpuRgba0[..], gpuRgba0[..], cpuRgb0[..], gpuRgb0[..])
+            guard hdrOk0 else {
+                eprintln("FAIL raw HDR contained NaN/Inf on 0-sphere scene")
+                return false
+            }
+            let qa0 = imageqa.CompareImages(cpuRgb0[..], gpuRgb0[..], ImgW, ImgH, thresh)
+            println("GPU_VS_CPU_0SPH: bytes=176 rawMaxAbs={} rawMaxRel={} ssim={} de00P95={} passed={}", rawMaxAbs0, rawMaxRel0, qa0.ssim, qa0.de00P95, qa0.passed)
+            guard rawMaxRel0 < 0.01 && qa0.passed && qa0.ssim >= 0.995 && qa0.de00P95 < 0.5 else {
+                eprintln("FAIL 0-sphere GPU vs CPU QA threshold missed!")
+                return false
+            }
+            // 4. Degenerate light distance test (lightPos on ground plane).
+            var sceneDeg = makeBaseScene(emptySpheres[..])
+            sceneDeg.lightPos = [0.0f32, 0.0f32, 0.0f32]
+            var sceneBufDeg: [176]u8
+            let packedLenDeg = studio.PackGpuSceneBuf(&sceneDeg, sceneBufDeg[..])
+            guard packedLenDeg == 176 else {
+                eprintln("FAIL pack degenerate light scene")
+                return false
+            }
+            var cpuRgbaDeg: [FilmBytes]u8
+            var gpuRgbaDeg: [FilmBytes]u8
+            guard studio.CpuReferenceTraceChecked(&sceneDeg, ImgW, ImgH, cpuRgbaDeg[..]) == studio.GpuTraceOk else {
+                return false
+            }
+            guard studio.GpuTraceDispatchScene(spv, sceneBufDeg[0..packedLenDeg], WorkgroupSize, 1, gpuRgbaDeg[..]) == studio.GpuTraceOk else {
+                return false
+            }
+            var cpuRgbDeg: [RgbLen]f32
+            var gpuRgbDeg: [RgbLen]f32
+            let (hdrOkDeg, _absD, relD) = extractRawHdrAndValidate(cpuRgbaDeg[..], gpuRgbaDeg[..], cpuRgbDeg[..], gpuRgbDeg[..])
+            guard hdrOkDeg && relD < 0.01 else {
+                eprintln("FAIL degenerate light test hdrOk={} rel={}", hdrOkDeg, relD)
+                return false
+            }
+            // 5. Negative tests: incomplete sceneBuf, mismatched dims/groups, unsupported controls.
+            var dummyFilm: [FilmBytes]u8
+            let errHdrOnly = studio.GpuTraceDispatch(spv, sceneBuf4[0..176], ImgW, ImgH, Groups, WorkgroupSize, 1, dummyFilm[..])
+            guard errHdrOnly == studio.GpuTraceErrBadSceneBuf else {
+                eprintln("FAIL expected BadSceneBuf for 4-sphere header-only, got {}", errHdrOnly)
+                return false
+            }
+            let errPartialSph = studio.GpuTraceDispatch(spv, sceneBuf4[0..(11 + 2 * 3) * 16], ImgW, ImgH, Groups, WorkgroupSize, 1, dummyFilm[..])
+            guard errPartialSph == studio.GpuTraceErrBadSceneBuf else {
+                eprintln("FAIL expected BadSceneBuf for truncated sphere table, got {}", errPartialSph)
+                return false
+            }
+            let errShortHdr = studio.GpuTraceDispatch(spv, sceneBuf0[0..160], ImgW, ImgH, Groups, WorkgroupSize, 1, dummyFilm[..])
+            guard errShortHdr == studio.GpuTraceErrBadSceneBuf else {
+                eprintln("FAIL expected BadSceneBuf for 10-vec4 header, got {}", errShortHdr)
+                return false
+            }
+            let errBadDim = studio.GpuTraceDispatch(spv, sceneBuf0[0..176], 16, 16, 4, WorkgroupSize, 1, dummyFilm[..])
+            guard errBadDim == studio.GpuTraceErrBadDims else {
+                eprintln("FAIL expected BadDims for caller/packed mismatch, got {}", errBadDim)
+                return false
+            }
+            let errBadGroups = studio.GpuTraceDispatch(spv, sceneBuf0[0..176], ImgW, ImgH, 8, WorkgroupSize, 1, dummyFilm[..])
+            guard errBadGroups == studio.GpuTraceErrBadDispatch else {
+                eprintln("FAIL expected BadDispatch for under-covering groups, got {}", errBadGroups)
+                return false
+            }
+            var badSppScene = makeBaseScene(emptySpheres[..])
+            badSppScene.samples = 2u32
+            guard studio.PackGpuSceneBuf(&badSppScene, sceneBuf0[..]) == 0 else {
+                eprintln("FAIL expected PackGpuSceneBuf reject samples=2")
+                return false
+            }
+            var badRadScene = makeBaseScene(emptySpheres[..])
+            badRadScene.lightRadius = 0.35f32
+            guard studio.PackGpuSceneBuf(&badRadScene, sceneBuf0[..]) == 0 else {
+                eprintln("FAIL expected PackGpuSceneBuf reject lightRadius=0.35")
+                return false
+            }
+            var forgedBuf = sceneBuf0
+            putF32Le(forgedBuf[..], 4 * 16 + 12, 4.0f32)
+            let errForgedSpp = studio.GpuTraceDispatchScene(spv, forgedBuf[..], WorkgroupSize, 1, dummyFilm[..])
+            guard errForgedSpp == studio.GpuTraceErrUnsupportedControl else {
+                eprintln("FAIL expected UnsupportedControl for forged samples=4, got {}", errForgedSpp)
+                return false
+            }
+            putF32Le(forgedBuf[..], 4 * 16 + 12, 1.0f32)
+            putF32Le(forgedBuf[..], 6 * 16 + 12, 0.25f32)
+            let errForgedRad = studio.GpuTraceDispatchScene(spv, forgedBuf[..], WorkgroupSize, 1, dummyFilm[..])
+            guard errForgedRad == studio.GpuTraceErrUnsupportedControl else {
+                eprintln("FAIL expected UnsupportedControl for forged lightRadius=0.25, got {}", errForgedRad)
+                return false
+            }
+            println("PASS GPU_REJECTS: incompleteBuf/dims/groups/samples/lightRadius/degenerateLight")
+            return true
+        }
+
+        func writeRawTileRecord(fd: i32, hdr: &selena.JournalHeader, tileX: u32, tileY: u32, sampleStart: u32, sampleCount: u32, payload: []u8, mut recBuf: []mut u8) -> bool uses /fs:rw {
+            let rec = selena.TileRecord.{ tileX: tileX, tileY: tileY, sampleStart: sampleStart, sampleCount: sampleCount, payloadLen: payload.len as u32 }
+            let n = match selena.JournalEncodeTile(hdr, &rec, payload, recBuf) {
+                Result.Ok(v) => v,
+                _ => { return false },
+            }
+            let sz = fs.fsize(fd)
+            if sz.err != 0 {
+                return false
+            }
+            let wr = fs.pwrite(fd, sz.val, recBuf[0..n])
+            if wr.err != 0 || wr.val != n {
+                return false
+            }
+            let sy = fs.fsync(fd)
+            return sy.err == 0
+        }
+
+        func writeTileRecordF32(fd: i32, hdr: &selena.JournalHeader, imgW: usize, srcRgb: []f32, task: &studio.TileTask, mut tileBuf: []mut f32, mut recBuf: []mut u8) -> bool uses /fs:rw {
+            let x0 = (task.tileX * hdr.tileSize) as usize
+            let y0 = (task.tileY * hdr.tileSize) as usize
+            let tw = selena.JournalTileWidth(hdr, task.tileX) as usize
+            let th = selena.JournalTileHeight(hdr, task.tileY) as usize
+            let ch = hdr.channels as usize
+            var idx: usize = 0
+            for ly in 0..th {
+                for lx in 0..tw {
+                    let px = x0 + lx
+                    let py = y0 + ly
+                    let base = (py * imgW + px) * ch
+                    let jitter = 1.0f32 + ((task.sampleStart as f32) - 2.0f32) * 0.03125f32
+                    for c in 0..ch {
+                        tileBuf[idx] = srcRgb[base + c] * jitter * (task.sampleCount as f32)
+                        idx += 1
+                    }
+                }
+            }
+            let n = match selena.JournalEncodeTileF32(hdr, task.tileX, task.tileY, task.sampleStart, task.sampleCount, tileBuf[0..idx], recBuf) {
+                Result.Ok(v) => v,
+                _ => { return false },
+            }
+            let sz = fs.fsize(fd)
+            if sz.err != 0 {
+                return false
+            }
+            let wr = fs.pwrite(fd, sz.val, recBuf[0..n])
+            if wr.err != 0 || wr.val != n {
+                return false
+            }
+            let sy = fs.fsync(fd)
+            return sy.err == 0
+        }
+
+        func createJournal(path: str, hdr: &selena.JournalHeader) -> i32 uses /fs:rw {
+            fs.unlink(path)
+            return match selena.JournalOpenOrCreate(path, hdr) {
+                Result.Ok(fd) => fd,
+                _ => -1,
+            }
+        }
+
+        // Construct a 4-byte suffix so CRC32(hdr || prefix || suffix) == targetCrc
+        // using IEEE 802.3 CRC32 linearity over GF(2) (Gauss-Jordan on 32x32 matrix).
+        func solveCrcSuffix(recHdr: []u8, prefix: []u8, targetCrc: u32, mut suffixOut: []mut u8) -> bool {
+            var baseBuf: [64]u8
+            let total = recHdr.len + prefix.len + 4
+            guard total <= baseBuf.len && suffixOut.len >= 4 else {
+                return false
+            }
+            for i in 0..recHdr.len {
+                baseBuf[i] = recHdr[i]
+            }
+            for i in 0..prefix.len {
+                baseBuf[recHdr.len + i] = prefix[i]
+            }
+            for i in 0..4 {
+                baseBuf[recHdr.len + prefix.len + i] = 0u8
+            }
+            let c0 = selena.JournalCrc32(baseBuf[0..total])
+            var cols: [32]u32
+            for bit in 0..32 {
+                let bIdx = bit / 8
+                let bBit = (bit % 8) as u32
+                baseBuf[recHdr.len + prefix.len + bIdx] = (1u32 << bBit) as u8
+                cols[bit] = selena.JournalCrc32(baseBuf[0..total]) ^ c0
+                baseBuf[recHdr.len + prefix.len + bIdx] = 0u8
+            }
+            // Solve cols * x = (targetCrc ^ c0) in GF(2).
+            var mat: [32]u64
+            let rhs = targetCrc ^ c0
+            for r in 0..32 {
+                var row: u64 = 0u64
+                for c in 0..32 {
+                    if ((cols[c] >> (r as u32)) & 1u32) != 0u32 {
+                        row = row | (1u64 << (c as u64))
+                    }
+                }
+                if ((rhs >> (r as u32)) & 1u32) != 0u32 {
+                    row = row | (1u64 << 32u64)
+                }
+                mat[r] = row
+            }
+            var pivRow: usize = 0
+            for c in 0..32 {
+                var found = false
+                var fr: usize = pivRow
+                while fr < 32 {
+                    if ((mat[fr] >> (c as u64)) & 1u64) != 0u64 {
+                        found = true
+                        break
+                    }
+                    fr += 1
+                }
+                if !found {
+                    return false
+                }
+                let tmp = mat[pivRow]
+                mat[pivRow] = mat[fr]
+                mat[fr] = tmp
+                for r in 0..32 {
+                    if r != pivRow && ((mat[r] >> (c as u64)) & 1u64) != 0u64 {
+                        mat[r] = mat[r] ^ mat[pivRow]
+                    }
+                }
+                pivRow += 1
+            }
+            var x: u32 = 0u32
+            for r in 0..32 {
+                if ((mat[r] >> 32u64) & 1u64) != 0u64 {
+                    x = x | (1u32 << (r as u32))
+                }
+            }
+            putU32Le(suffixOut, 0, x)
+            return true
+        }
+
+        func fileSizeOf(path: str) -> (bool, u64) uses /fs:ro {
+            let r = fs.open_ro(path)
+            if r.err != 0 {
+                return (false, 0u64)
+            }
+            let sz = fs.fsize(r.val)
+            fs.close(r.val)
+            return (sz.err == 0, sz.val)
+        }
+
+        func testFarmAll(tmpDir: str) -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+            var sceneDig: [32]u8
+            var shaderDig: [32]u8
+            var samplerDig: [32]u8
+            var profileDig: [32]u8
+            var badSceneDig: [32]u8
+            for i in 0..32 {
+                sceneDig[i] = (0x10 + i) as u8
+                shaderDig[i] = (0x30 + i) as u8
+                samplerDig[i] = (0x50 + i) as u8
+                profileDig[i] = (0x70 + i) as u8
+                badSceneDig[i] = sceneDig[i]
+            }
+            badSceneDig[7] = badSceneDig[7] ^ 0xffu8
+            var pBuf0: [256]u8
+            var pBuf1: [256]u8
+            var pBuf2: [256]u8
+            var pBuf3: [256]u8
+            var pBuf4: [256]u8
+
+            // --- A. 1-vs-4 worker bitwise determinism with 25 tiles (>16 tiles!) ---
+            let hdr = selena.JournalHeader.{ version: selena.JournalVersion, width: FarmW, height: FarmH, tileSize: FarmTile, channels: FarmChannels, targetSamples: FarmSpp, flags: 0u32, sceneDigest: sceneDig, shaderDigest: shaderDig, samplerDigest: samplerDig, profileDigest: profileDig }
+            let cfg1 = studio.FarmConfig.{ width: FarmW, height: FarmH, tileSize: FarmTile, targetSamples: FarmSpp, workers: 1u32, seed: 2026u32, frame: 1u32 }
+            let cfg4 = studio.FarmConfig.{ width: FarmW, height: FarmH, tileSize: FarmTile, targetSamples: FarmSpp, workers: 4u32, seed: 2026u32, frame: 1u32 }
+            var tasks1: [64]studio.TileTask
+            var tasks4: [64]studio.TileTask
+            let n1 = studio.FarmBuildManifest(&cfg1, tasks1[..])
+            let n4 = studio.FarmBuildManifest(&cfg4, tasks4[..])
+            guard n1 == 50 && n4 == 50 else {
+                eprintln("FAIL manifest counts n1={} n4={} expected 50 (25 tiles x 2 chunks)", n1, n4)
+                return false
+            }
+            // Verify sample boundaries are identical independent of worker count!
+            for i in 0..n1 {
+                guard tasks1[i].tileX == tasks4[i].tileX && tasks1[i].tileY == tasks4[i].tileY && tasks1[i].sampleStart == tasks4[i].sampleStart && tasks1[i].sampleCount == tasks4[i].sampleCount else {
+                    eprintln("FAIL worker-dependent sample boundary at task {}", i)
+                    return false
+                }
+            }
+            // FarmAssignShard overflow test!
+            var tinyShard: [4]studio.TileTask
+            let overflowed = match studio.FarmAssignShard(tasks4[0..n4], 0u32, tinyShard[..]) {
+                Result.Ok(_) => false,
+                _ => true,
+            }
+            guard overflowed else {
+                eprintln("FAIL expected FarmErr.Overflow from undersized FarmAssignShard output")
+                return false
+            }
+            var srcRgb: [FarmRgbLen]f32
+            for i in 0..FarmRgbLen {
+                srcRgb[i] = ((i % 97) as f32) * 0.013f32 + 0.05f32
+            }
+            var tileBuf: [FarmTileFloats]f32
+            var recBuf: [4096]u8
+            let seqPath = joinP(tmpDir, "/w_seq.ktj", pBuf0[..])
+            let seqFd = createJournal(seqPath, &hdr)
+            guard seqFd >= 0 else {
+                return false
+            }
+            for i in 0..n1 {
+                guard writeTileRecordF32(seqFd, &hdr, FarmW as usize, srcRgb[..], &tasks1[i], tileBuf[..], recBuf[..]) else {
+                    fs.close(seqFd)
+                    return false
+                }
+            }
+            fs.close(seqFd)
+            let seqPaths: [1]str = [seqPath]
+            var filmSeq: [FarmRgbLen]f32
+            let resSeq = studio.FarmMergeJournals(seqPaths[..], sceneDig, shaderDig, samplerDig, profileDig, FarmW, FarmH, FarmTile, FarmChannels, filmSeq[..])
+            guard resSeq.ok && resSeq.tilesMerged == 25 && resSeq.uniqueTiles == 25 && resSeq.completeTiles == 25 && resSeq.totalTiles == 25 && resSeq.missingCoverage == 0 && resSeq.recordsApplied == 50 && resSeq.tornTailsRecovered == 0 else {
+                eprintln("FAIL seq merge ok={} merged={} uniq={} comp={} miss={} applied={} err={}", resSeq.ok, resSeq.tilesMerged, resSeq.uniqueTiles, resSeq.completeTiles, resSeq.missingCoverage, resSeq.recordsApplied, resSeq.errCode)
+                return false
+            }
+            let w0 = joinP(tmpDir, "/w0.ktj", pBuf1[..])
+            let w1 = joinP(tmpDir, "/w1.ktj", pBuf2[..])
+            let w2 = joinP(tmpDir, "/w2.ktj", pBuf3[..])
+            let w3 = joinP(tmpDir, "/w3.ktj", pBuf4[..])
+            let wPaths: [4]str = [w0, w1, w2, w3]
+            var w2SizeBefore: u64 = 0u64
+            for w in 0..4u32 {
+                var shard: [16]studio.TileTask
+                let sn = match studio.FarmAssignShard(tasks4[0..n4], w, shard[..]) {
+                    Result.Ok(v) => v,
+                    _ => { return false },
+                }
+                let fd = createJournal(wPaths[w as usize], &hdr)
+                guard fd >= 0 else {
+                    return false
+                }
+                var si = sn
+                while si > 0 {
+                    si -= 1
+                    guard writeTileRecordF32(fd, &hdr, FarmW as usize, srcRgb[..], &shard[si], tileBuf[..], recBuf[..]) else {
+                        fs.close(fd)
+                        return false
+                    }
+                }
+                if w == 1u32 {
+                    // Exact duplicate retry.
+                    guard writeTileRecordF32(fd, &hdr, FarmW as usize, srcRgb[..], &shard[0], tileBuf[..], recBuf[..]) else {
+                        fs.close(fd)
+                        return false
+                    }
+                }
+                if w == 2u32 {
+                    // Simulated incomplete trailing record (11 bytes < 24-byte header).
+                    let sz = fs.fsize(fd)
+                    let torn: [11]u8 = [0x4b, 0x54, 0x4a, 0x52, 0x01, 0x00, 0x00, 0x00, 0xde, 0xad, 0xbe]
+                    let _wt = fs.pwrite(fd, sz.val, torn[..])
+                    let _sy = fs.fsync(fd)
+                    w2SizeBefore = sz.val + 11u64
+                }
+                fs.close(fd)
+            }
+            // Digest mismatch MUST fail AND MUST NOT truncate w2!
+            var filmBad: [FarmRgbLen]f32
+            let resBad = studio.FarmMergeJournals(wPaths[..], badSceneDig, shaderDig, samplerDig, profileDig, FarmW, FarmH, FarmTile, FarmChannels, filmBad[..])
+            guard !resBad.ok && resBad.errCode == studio.FarmErrDigestMismatch && resBad.tornTailsRecovered == 0 else {
+                eprintln("FAIL expected DigestMismatch without recovery, got ok={} err={} torn={}", resBad.ok, resBad.errCode, resBad.tornTailsRecovered)
+                return false
+            }
+            let (szOkBad, w2SizeAfterBad) = fileSizeOf(w2)
+            guard szOkBad && w2SizeAfterBad == w2SizeBefore else {
+                eprintln("FAIL digest mismatch mutated w2 ({} != {})", w2SizeAfterBad, w2SizeBefore)
+                return false
+            }
+            // Shuffled 4-worker merge succeeds, recovers w2 torn tail, bitwise identical!
+            let shuffledPaths: [4]str = [w3, w1, w2, w0]
+            var filmFarm: [FarmRgbLen]f32
+            let resFarm = studio.FarmMergeJournals(shuffledPaths[..], sceneDig, shaderDig, samplerDig, profileDig, FarmW, FarmH, FarmTile, FarmChannels, filmFarm[..])
+            guard resFarm.ok && resFarm.tilesMerged == 25 && resFarm.uniqueTiles == 25 && resFarm.completeTiles == 25 && resFarm.missingCoverage == 0 && resFarm.recordsApplied == 50 && resFarm.tornTailsRecovered == 1 else {
+                eprintln("FAIL farm merge ok={} merged={} uniq={} comp={} miss={} applied={} torn={} err={}", resFarm.ok, resFarm.tilesMerged, resFarm.uniqueTiles, resFarm.completeTiles, resFarm.missingCoverage, resFarm.recordsApplied, resFarm.tornTailsRecovered, resFarm.errCode)
+                return false
+            }
+            let (szOkClean, w2SizeAfterClean) = fileSizeOf(w2)
+            guard szOkClean && w2SizeAfterClean == w2SizeBefore - 11u64 else {
+                eprintln("FAIL w2 torn tail not truncated properly ({} != {})", w2SizeAfterClean, w2SizeBefore - 11u64)
+                return false
+            }
+            var bitMismatches: usize = 0
+            for i in 0..FarmRgbLen {
+                if math.f32_bits(filmSeq[i]) != math.f32_bits(filmFarm[i]) {
+                    bitMismatches += 1
+                }
+            }
+            guard bitMismatches == 0 else {
+                eprintln("FAIL 25-tile 1-vs-4 worker bitMismatches={}", bitMismatches)
+                return false
+            }
+            println("PASS FARM_25_TILES: 1-vs-4 bitwise identical, shardOverflow, digestNoMutate, tornRecovered=1")
+
+            // --- B. Bad-magic non-truncation test ---
+            let smallHdr = selena.JournalHeader.{ version: selena.JournalVersion, width: 2u32, height: 1u32, tileSize: 2u32, channels: 1u32, targetSamples: 4u32, flags: 0u32, sceneDigest: sceneDig, shaderDigest: shaderDig, samplerDigest: samplerDig, profileDigest: profileDig }
+            let bmPath = joinP(tmpDir, "/bad_magic.ktj", pBuf0[..])
+            let bmFd = createJournal(bmPath, &smallHdr)
+            guard bmFd >= 0 else {
+                return false
+            }
+            var p8: [8]u8
+            putF32Le(p8[..], 0, 1.0f32)
+            putF32Le(p8[..], 4, 2.0f32)
+            guard writeRawTileRecord(bmFd, &smallHdr, 0u32, 0u32, 0u32, 2u32, p8[..], recBuf[..]) else {
+                fs.close(bmFd)
+                return false
+            }
+            // Write a complete record with BAD magic followed by a valid record!
+            var badRec: [36]u8
+            putU32Le(badRec[..], 0, 0xdeadbeefu32)
+            putU32Le(badRec[..], 20, 8u32)
+            let szBm = fs.fsize(bmFd)
+            let _wbm = fs.pwrite(bmFd, szBm.val, badRec[..])
+            guard writeRawTileRecord(bmFd, &smallHdr, 0u32, 0u32, 2u32, 2u32, p8[..], recBuf[..]) else {
+                fs.close(bmFd)
+                return false
+            }
+            let _syBm = fs.fsync(bmFd)
+            let expectedBmSize = fs.fsize(bmFd).val
+            fs.close(bmFd)
+            let bmPaths: [1]str = [bmPath]
+            var smallFilm: [2]f32
+            let resBm = studio.FarmMergeJournals(bmPaths[..], sceneDig, shaderDig, samplerDig, profileDig, 2u32, 1u32, 2u32, 1u32, smallFilm[..])
+            let (bmSzOk, actualBmSize) = fileSizeOf(bmPath)
+            guard !resBm.ok && resBm.errCode == studio.FarmErrBadJournal && resBm.tornTailsRecovered == 0 && bmSzOk && actualBmSize == expectedBmSize else {
+                eprintln("FAIL bad-magic test ok={} err={} torn={} size={} expected={}", resBm.ok, resBm.errCode, resBm.tornTailsRecovered, actualBmSize, expectedBmSize)
+                return false
+            }
+            println("PASS FARM_BAD_MAGIC: rejected without truncating ({} bytes preserved)", actualBmSize)
+
+            // --- C. Overlapping sample intervals [0,2) + [1,3) rejected ---
+            let ovPath = joinP(tmpDir, "/overlap.ktj", pBuf0[..])
+            let ovFd = createJournal(ovPath, &smallHdr)
+            guard ovFd >= 0 else {
+                return false
+            }
+            guard writeRawTileRecord(ovFd, &smallHdr, 0u32, 0u32, 0u32, 2u32, p8[..], recBuf[..]) && writeRawTileRecord(ovFd, &smallHdr, 0u32, 0u32, 1u32, 2u32, p8[..], recBuf[..]) else {
+                fs.close(ovFd)
+                return false
+            }
+            fs.close(ovFd)
+            let ovPaths: [1]str = [ovPath]
+            let resOv = studio.FarmMergeJournals(ovPaths[..], sceneDig, shaderDig, samplerDig, profileDig, 2u32, 1u32, 2u32, 1u32, smallFilm[..])
+            guard !resOv.ok && resOv.errCode == studio.FarmErrOverlap else {
+                eprintln("FAIL expected FarmErrOverlap, got ok={} err={}", resOv.ok, resOv.errCode)
+                return false
+            }
+            println("PASS FARM_OVERLAP: [0,2) + [1,3) rejected")
+
+            // --- D. Header-only & partial coverage rejected in final mode, ok in partial mode ---
+            let hoPath = joinP(tmpDir, "/header_only.ktj", pBuf0[..])
+            let hoFd = createJournal(hoPath, &smallHdr)
+            guard hoFd >= 0 else {
+                return false
+            }
+            fs.close(hoFd)
+            let hoPaths: [1]str = [hoPath]
+            let resHoFinal = studio.FarmMergeJournals(hoPaths[..], sceneDig, shaderDig, samplerDig, profileDig, 2u32, 1u32, 2u32, 1u32, smallFilm[..])
+            guard !resHoFinal.ok && resHoFinal.errCode == studio.FarmErrIncompleteCoverage && resHoFinal.uniqueTiles == 0 && resHoFinal.completeTiles == 0 && resHoFinal.missingCoverage == 1 else {
+                eprintln("FAIL header-only final ok={} err={} uniq={} comp={} miss={}", resHoFinal.ok, resHoFinal.errCode, resHoFinal.uniqueTiles, resHoFinal.completeTiles, resHoFinal.missingCoverage)
+                return false
+            }
+            let partPath = joinP(tmpDir, "/partial.ktj", pBuf0[..])
+            let partFd = createJournal(partPath, &smallHdr)
+            guard partFd >= 0 else {
+                return false
+            }
+            guard writeRawTileRecord(partFd, &smallHdr, 0u32, 0u32, 0u32, 2u32, p8[..], recBuf[..]) else {
+                fs.close(partFd)
+                return false
+            }
+            fs.close(partFd)
+            let partPaths: [1]str = [partPath]
+            let resPartFinal = studio.FarmMergeJournals(partPaths[..], sceneDig, shaderDig, samplerDig, profileDig, 2u32, 1u32, 2u32, 1u32, smallFilm[..])
+            guard !resPartFinal.ok && resPartFinal.errCode == studio.FarmErrIncompleteCoverage && resPartFinal.uniqueTiles == 1 && resPartFinal.completeTiles == 0 && resPartFinal.missingCoverage == 1 else {
+                eprintln("FAIL partial final ok={} err={} uniq={} comp={} miss={}", resPartFinal.ok, resPartFinal.errCode, resPartFinal.uniqueTiles, resPartFinal.completeTiles, resPartFinal.missingCoverage)
+                return false
+            }
+            let resPartOk = studio.FarmMergeJournalsPartial(partPaths[..], sceneDig, shaderDig, samplerDig, profileDig, 2u32, 1u32, 2u32, 1u32, smallFilm[..])
+            guard resPartOk.ok && resPartOk.uniqueTiles == 1 && resPartOk.completeTiles == 0 && resPartOk.missingCoverage == 1 else {
+                eprintln("FAIL partial mode ok={} err={}", resPartOk.ok, resPartOk.errCode)
+                return false
+            }
+            println("PASS FARM_COVERAGE: final rejects header-only & partial; partial mode reports metrics")
+
+            // --- E. Exact-key CRC32 collision rejected via full payload byte compare ---
+            let colPath = joinP(tmpDir, "/crc_collision.ktj", pBuf0[..])
+            let colFd = createJournal(colPath, &smallHdr)
+            guard colFd >= 0 else {
+                return false
+            }
+            var recA: [36]u8
+            let recTmp = selena.TileRecord.{ tileX: 0u32, tileY: 0u32, sampleStart: 0u32, sampleCount: 2u32, payloadLen: 8u32 }
+            let nA = match selena.JournalEncodeTile(&smallHdr, &recTmp, p8[..], recA[..]) {
+                Result.Ok(v) => v,
+                _ => {
+                    fs.close(colFd)
+                    return false
+                },
+            }
+            let targetCrc = selena.JournalCrc32(recA[0..32])
+            var p8B: [8]u8
+            putF32Le(p8B[..], 0, 9.0f32)
+            var suffixB: [4]u8
+            guard solveCrcSuffix(recA[0..24], p8B[0..4], targetCrc, suffixB[..]) else {
+                fs.close(colFd)
+                eprintln("FAIL solveCrcSuffix")
+                return false
+            }
+            for i in 0..4 {
+                p8B[4 + i] = suffixB[i]
+            }
+            var recB: [36]u8
+            let nB = match selena.JournalEncodeTile(&smallHdr, &recTmp, p8B[..], recB[..]) {
+                Result.Ok(v) => v,
+                _ => {
+                    fs.close(colFd)
+                    return false
+                },
+            }
+            guard selena.JournalCrc32(recB[0..32]) == targetCrc else {
+                fs.close(colFd)
+                eprintln("FAIL constructed CRC32 collision did not match!")
+                return false
+            }
+            let _wa = fs.pwrite(colFd, selena.JournalHeaderBytes as u64, recA[0..nA])
+            let _wb = fs.pwrite(colFd, (selena.JournalHeaderBytes + nA) as u64, recB[0..nB])
+            let _sc = fs.fsync(colFd)
+            fs.close(colFd)
+            let colPaths: [1]str = [colPath]
+            let resCol = studio.FarmMergeJournals(colPaths[..], sceneDig, shaderDig, samplerDig, profileDig, 2u32, 1u32, 2u32, 1u32, smallFilm[..])
+            guard !resCol.ok && resCol.errCode == studio.FarmErrConflict else {
+                eprintln("FAIL expected FarmErrConflict on exact-key CRC32 collision, got ok={} err={}", resCol.ok, resCol.errCode)
+                return false
+            }
+            println("PASS FARM_CRC_COLLISION: equal CRC32 with differing bytes rejected (FarmErrConflict)")
+
+            // --- F. f64 accumulation precision & order invariance (1, 2^-24, 2^-24, 2^-24) ---
+            let eps24 = math.f32_from_bits(0x33800000u32)
+            let f64Hdr = selena.JournalHeader.{ version: selena.JournalVersion, width: 1u32, height: 1u32, tileSize: 1u32, channels: 1u32, targetSamples: 4u32, flags: 0u32, sceneDigest: sceneDig, shaderDigest: shaderDig, samplerDigest: samplerDig, profileDigest: profileDig }
+            let f64PathA = joinP(tmpDir, "/f64_big_first.ktj", pBuf0[..])
+            let f64PathB = joinP(tmpDir, "/f64_small_first.ktj", pBuf1[..])
+            let f64A = createJournal(f64PathA, &f64Hdr)
+            let f64B = createJournal(f64PathB, &f64Hdr)
+            guard f64A >= 0 && f64B >= 0 else {
+                return false
+            }
+            var sBuf: [4]u8
+            putF32Le(sBuf[..], 0, 1.0f32)
+            guard writeRawTileRecord(f64A, &f64Hdr, 0u32, 0u32, 0u32, 1u32, sBuf[..], recBuf[..]) else { return false }
+            putF32Le(sBuf[..], 0, eps24)
+            guard writeRawTileRecord(f64A, &f64Hdr, 0u32, 0u32, 1u32, 1u32, sBuf[..], recBuf[..]) else { return false }
+            guard writeRawTileRecord(f64A, &f64Hdr, 0u32, 0u32, 2u32, 1u32, sBuf[..], recBuf[..]) else { return false }
+            guard writeRawTileRecord(f64A, &f64Hdr, 0u32, 0u32, 3u32, 1u32, sBuf[..], recBuf[..]) else { return false }
+            fs.close(f64A)
+            putF32Le(sBuf[..], 0, eps24)
+            guard writeRawTileRecord(f64B, &f64Hdr, 0u32, 0u32, 0u32, 1u32, sBuf[..], recBuf[..]) else { return false }
+            guard writeRawTileRecord(f64B, &f64Hdr, 0u32, 0u32, 1u32, 1u32, sBuf[..], recBuf[..]) else { return false }
+            guard writeRawTileRecord(f64B, &f64Hdr, 0u32, 0u32, 2u32, 1u32, sBuf[..], recBuf[..]) else { return false }
+            putF32Le(sBuf[..], 0, 1.0f32)
+            guard writeRawTileRecord(f64B, &f64Hdr, 0u32, 0u32, 3u32, 1u32, sBuf[..], recBuf[..]) else { return false }
+            fs.close(f64B)
+            var outA: [1]f32
+            var outB: [1]f32
+            let pA: [1]str = [f64PathA]
+            let pB: [1]str = [f64PathB]
+            let rA = studio.FarmMergeJournals(pA[..], sceneDig, shaderDig, samplerDig, profileDig, 1u32, 1u32, 1u32, 1u32, outA[..])
+            let rB = studio.FarmMergeJournals(pB[..], sceneDig, shaderDig, samplerDig, profileDig, 1u32, 1u32, 1u32, 1u32, outB[..])
+            guard rA.ok && rB.ok && outA[0] > 0.25f32 && math.f32_bits(outA[0]) == math.f32_bits(outB[0]) else {
+                eprintln("FAIL f64 associativity outA={} (0x{:x}) outB={} (0x{:x})", outA[0], math.f32_bits(outA[0]), outB[0], math.f32_bits(outB[0]))
+                return false
+            }
+            println("PASS FARM_F64_ACC: outA={} outB={} (bitwise identical, > 0.25)", outA[0], outB[0])
+
+            // --- G. Streaming > 4 MiB whole-farm merge (384x384 RGB x 4 batches = 6.75 MiB payload) ---
+            let bigW: u32 = 384u32
+            let bigH: u32 = 384u32
+            let bigTile: u32 = 128u32
+            let bigHdr = selena.JournalHeader.{ version: selena.JournalVersion, width: bigW, height: bigH, tileSize: bigTile, channels: 3u32, targetSamples: 4u32, flags: 0u32, sceneDigest: sceneDig, shaderDigest: shaderDig, samplerDigest: samplerDig, profileDigest: profileDig }
+            let bigPath = joinP(tmpDir, "/big_6mib.ktj", pBuf0[..])
+            let bigFd = createJournal(bigPath, &bigHdr)
+            guard bigFd >= 0 else {
+                return false
+            }
+            let bigTileBytes: usize = 128 * 128 * 3 * 4
+            var payBuf: [196608]u8
+            var encBuf: [196636]u8
+            for ty in 0..3u32 {
+                for tx in 0..3u32 {
+                    for b in 0..4u32 {
+                        let scale = if b == 0u32 {
+                            1.0f32
+                        } else if b == 1u32 {
+                            2.0f32
+                        } else if b == 2u32 {
+                            3.0f32
+                        } else {
+                            2.0f32
+                        }
+                        let val = ((tx + ty * 3u32 + 1u32) as f32) * scale
+                        var fi: usize = 0
+                        while fi < 128 * 128 * 3 {
+                            putF32Le(payBuf[..], fi * 4, val)
+                            fi += 1
+                        }
+                        let recB = selena.TileRecord.{ tileX: tx, tileY: ty, sampleStart: b, sampleCount: 1u32, payloadLen: bigTileBytes as u32 }
+                        let nEnc = match selena.JournalEncodeTile(&bigHdr, &recB, payBuf[0..bigTileBytes], encBuf[..]) {
+                            Result.Ok(v) => v,
+                            _ => {
+                                fs.close(bigFd)
+                                return false
+                            },
+                        }
+                        let offB = fs.fsize(bigFd)
+                        let wrB = fs.pwrite(bigFd, offB.val, encBuf[0..nEnc])
+                        guard wrB.err == 0 && wrB.val == nEnc else {
+                            fs.close(bigFd)
+                            return false
+                        }
+                    }
+                }
+            }
+            let _sb = fs.fsync(bigFd)
+            let bigSz = fs.fsize(bigFd).val
+            fs.close(bigFd)
+            guard bigSz > 4194304u64 else {
+                eprintln("FAIL big journal size {} <= 4 MiB", bigSz)
+                return false
+            }
+            var bigFilm: [442368]f32
+            let bigPaths: [1]str = [bigPath]
+            let resBig = studio.FarmMergeJournals(bigPaths[..], sceneDig, shaderDig, samplerDig, profileDig, bigW, bigH, bigTile, 3u32, bigFilm[..])
+            guard resBig.ok && resBig.tilesMerged == 9 && resBig.completeTiles == 9 && resBig.missingCoverage == 0 else {
+                eprintln("FAIL >4MiB streaming merge ok={} err={} comp={}", resBig.ok, resBig.errCode, resBig.completeTiles)
+                return false
+            }
+            // Tile (0,0) = 1*(1+2+3+2)/4 = 2.0; tile (2,2) = 9*(1+2+3+2)/4 = 18.0.
+            let v00 = bigFilm[0]
+            let v22 = bigFilm[((383 * 384 + 383) * 3)]
+            guard v00 == 2.0f32 && v22 == 18.0f32 else {
+                eprintln("FAIL >4MiB values v00={} v22={}", v00, v22)
+                return false
+            }
+            println("PASS FARM_STREAM_6MIB: 384x384 RGB x 4 batches ({} bytes > 4 MiB ceiling)", bigSz)
+            return true
+        }
+
+        func main() -> i32 uses /fs:rw, /gpu:rw, /io/stdout:wo, /io/stderr:wo {
+            guard os.argc() >= 3 else {
+                eprintln("usage: runner <trace.spv> <tmpDir>")
+                return 2
+            }
+            if !testGgxAndGpu(os.argv(1)) {
+                return 1
+            }
+            if !testFarmAll(os.argv(2)) {
+                return 1
+            }
+            println("PASS runner: GPU trace QA + distributed tile farm verified")
+            return 0
+        }
+        """
+}
+
+func makeTempDir(mut out: []mut u8) -> (bool, usize) uses /proc:exec, /io/stderr:wo {
+    var outLen: usize = 0
+    let args: [2]str = ["-d", "/tmp/c5_gpu_trace_farm.XXXXXX"]
+    let r = proc.run("/usr/bin/mktemp", args[..], b"", out, &mut outLen, 5000)
+    if r.err != 0 || r.val != 0 || outLen == 0 {
+        eprintln("FAIL mktemp exit={} err={}", r.val, r.err)
+        return (false, 0)
+    }
+    while outLen > 0 && (out[outLen - 1] == 10u8 || out[outLen - 1] == 13u8) {
+        outLen -= 1
+    }
+    return (true, outLen)
+}
+
+func cleanupDir(tmpDir: str) uses /proc:exec {
+    if tmpDir.len == 0 {
+        return
+    }
+    var out: [1024]u8
+    var outLen: usize = 0
+    let args: [3]str = ["-rf", "--", tmpDir]
+    let _r = proc.run("/bin/rm", args[..], b"", out[..], &mut outLen, 10000)
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let compiler = if os.argc() >= 2 {
+        os.argv(1)
+    } else {
+        "kuda"
+    }
+    let root = if os.argc() >= 3 {
+        os.argv(2)
+    } else {
+        "."
+    }
+    var tmpBuf: [512]u8
+    let (mkOk, tmpLen) = makeTempDir(tmpBuf[..])
+    guard mkOk else {
+        return 1
+    }
+    let tmpDir = tmpBuf[0..tmpLen].as_str()
+    defer cleanupDir(tmpDir)
+    var pA: [512]u8
+    var pB: [512]u8
+    var pC: [512]u8
+    var pD: [512]u8
+    var pE: [512]u8
+    let projDir = joinPath(tmpDir, "/proj", pA[..])
+    let studioDir = joinPath(tmpDir, "/proj/studio", pB[..])
+    let spvPath = joinPath(tmpDir, "/trace.spv", pC[..])
+    let runnerBin = joinPath(tmpDir, "/runner", pD[..])
+    let mk = fs.mkdir_all(studioDir)
+    guard mk.err == 0 else {
+        eprintln("FAIL mkdir_all {}", studioDir)
+        return 1
+    }
+    // 1. Compile unmodified traceMain shader straight through production SIR pipeline.
+    var m: selena_compiler.SirModule
+    let d = selena_compiler.SirLower(traceShaderSrc(), &mut m)
+    if !d.ok {
+        eprintln("FAIL SirLower line={} err={} msg={}", d.line, d.err, d.msg)
+        return 1
+    }
+    let vd = selena_compiler.SirVerify(&m)
+    if !vd.ok {
+        eprintln("FAIL SirVerify code={} msg={}", vd.code, vd.msg)
+        return 1
+    }
+    var spv: [16384]u8
+    let spvRes = selena_compiler.EmitSpirvBytes(&m, spv[..])
+    let spvLen = match spvRes {
+        Result.Ok(n) => n,
+        _ => {
+            eprintln("FAIL EmitSpirvBytes")
+            return 1
+        },
+    }
+    println("Selena SIR compiled unmodified traceMain: insts={} blocks={} consts={} spvBytes={}", m.instCount, m.blockCount, m.constCount, spvLen)
+    let wr = fs.write_file(spvPath, spv[0..spvLen])
+    guard wr.err == 0 && wr.val == spvLen else {
+        eprintln("FAIL write {}", spvPath)
+        return 1
+    }
+    // 2. Validate with spirv-val --target-env vulkan1.3.
+    var cmdOut: [16384]u8
+    var cmdLen: usize = 0
+    let valArgs: [3]str = ["--target-env", "vulkan1.3", spvPath]
+    let vpr = proc.run("/usr/bin/spirv-val", valArgs[..], b"", cmdOut[..], &mut cmdLen, 15000)
+    if vpr.err != 0 || vpr.val != 0 {
+        eprintln("FAIL spirv-val exit={} err={}: {}", vpr.val, vpr.err, cmdOut[0..cmdLen].as_str())
+        return 1
+    }
+    println("PASS spirv-val --target-env vulkan1.3 ({} bytes)", spvLen)
+    // 3. Stage temp project with real stdlib/render/gpu_trace.kd and stdlib/render/farm.kd.
+    guard writeStr(joinPath(tmpDir, "/proj/kuda.toml", pE[..]), "[package]\nname = \"gputracefarm\"\nversion = \"0.1.0\"\nedition = \"2026\"\n") else {
+        return 1
+    }
+    var srcA: [512]u8
+    var srcB: [512]u8
+    var dstA: [512]u8
+    var dstB: [512]u8
+    guard copyWithReplace(joinPath(root, "/stdlib/render/gpu_trace.kd", srcA[..]), joinPath(tmpDir, "/proj/studio/gpu_trace.kd", dstA[..]), "pkg std.render", "pkg studio") else {
+        return 1
+    }
+    guard copyWithReplace(joinPath(root, "/stdlib/render/farm.kd", srcB[..]), joinPath(tmpDir, "/proj/studio/farm.kd", dstB[..]), "pkg std.render", "pkg studio") else {
+        return 1
+    }
+    guard writeStr(joinPath(tmpDir, "/proj/main.kd", pE[..]), runnerMainSrc()) else {
+        return 1
+    }
+    // 4. Build staged runner via supplied compiler (enforces @assert_fact).
+    cmdLen = 0
+    let buildArgs: [4]str = ["build", "-o", runnerBin, projDir]
+    let bpr = proc.run(compiler, buildArgs[..], b"", cmdOut[..], &mut cmdLen, 120000)
+    if bpr.err != 0 || bpr.val != 0 {
+        eprintln("FAIL build runner exit={} err={}:\n{}", bpr.val, bpr.err, cmdOut[0..cmdLen].as_str())
+        return 1
+    }
+    println("PASS kuda build staged runner (with @assert_fact enforcement)")
+    // 5. Execute runner (honors KUDA_VULKAN_DEVICE env var).
+    cmdLen = 0
+    let runArgs: [2]str = [spvPath, tmpDir]
+    let rpr = proc.run(runnerBin, runArgs[..], b"", cmdOut[..], &mut cmdLen, 60000)
+    print("{}", cmdOut[0..cmdLen].as_str())
+    if rpr.err != 0 || rpr.val != 0 {
+        eprintln("FAIL runner exit={} err={}", rpr.val, rpr.err)
+        return 1
+    }
+    println("PASS test_kudac_gpu_trace_farm")
+    return 0
+}

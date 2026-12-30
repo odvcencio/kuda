@@ -1,0 +1,212 @@
+pkg webgpu_check
+
+import (
+    std.path
+    std.text
+)
+
+// Keep the camera metadata tied to a completed, fully promoted GPU frame.
+// A new lens setting or a new geometry page must discard all earlier samples.
+struct ExposureProof {
+    epoch: u64,
+    limit: usize,
+    focus: f64,
+    aperture: f64,
+}
+
+func exposureState(attrs: []u8, completed: usize, on: bool) -> ?ExposureProof {
+    let state = attribute(attrs, "data-exposure")
+    let count = text.ParseUint(attribute(attrs, "data-samples").bytes())
+    let limit = counter(attrs, "data-sample-limit")
+    let epoch = text.ParseUint(attribute(attrs, "data-exposure-epoch").bytes())
+    let focus = text.ParseFloat(attribute(attrs, "data-focus").bytes()) ?? 0.0
+    let aperture = text.ParseFloat(attribute(attrs, "data-f-number").bytes()) ?? 0.0
+    guard count.err == 0 && epoch.err == 0 && limit >= 2 && limit <= 64 && focus >= 1.0 && focus <= 120.0 && aperture >= 0.81 && aperture <= 64.0 else {
+        return none
+    }
+    if completed == 0 || counter(attrs, "data-submitted") != completed || counter(attrs, "data-completed") != completed || attribute(attrs, "data-pending") != "0" || attribute(attrs, "data-state") != "paused" {
+        return none
+    }
+    if on {
+        if state != "ready" || count.val != limit as u64 {
+            return none
+        }
+    } else if state != "off" || count.val != 0 {
+        return none
+    }
+    return some(ExposureProof.{ epoch: epoch.val, limit: limit, focus: focus, aperture: aperture })
+}
+
+func exposureRead(page: &Page, completed: usize, on: bool) -> ?ExposureProof uses /net:rw, /rand:ro, /io/stderr:wo {
+    let attrs = field(node("DOM.getAttributes", page.canvas, ""), "attributes")
+    let proof = exposureState(attrs, completed, on)
+    if !proof.has_val {
+        eprintln("Expected a settled lens at frame {}. Check --accumulate and the camera counters. {}", completed, attrs.as_str())
+    }
+    return proof
+}
+
+// Changing focus may queue multiple frames before the next screenshot.
+// Require at least a full exposure after the final control and verify that
+// no earlier exposure can be mistaken for its result.
+func exposureStep(page: &Page, s: &mut StreamSample, lens: &mut ExposureProof, kind: str) -> bool uses /net:rw, /rand:ro, /clock:ro, /io/stderr:wo {
+    let on = kind != "off"
+    var focus = lens.focus
+    if node("DOM.focus", page.canvas, "").len == 0 {
+        return false
+    }
+    if kind == "on" || kind == "off" {
+        if !keyboard("f", "KeyF") {
+            return false
+        }
+    } else if kind == "far" || kind == "near" {
+        for i in 0..3 {
+            if kind == "far" {
+                if !keyboard("]", "BracketRight") {
+                    return false
+                }
+                focus *= 2.0
+            } else {
+                if !keyboard("[", "BracketLeft") {
+                    return false
+                }
+                focus *= 0.5
+            }
+        }
+    } else if kind == "drag" {
+        if !gesture(page.canvas, 300) {
+            return false
+        }
+    } else if kind != "home" || !cameraInput("Home") {
+        return false
+    }
+    // Move the keyboard focus ring outside the canvas for exact comparisons.
+    if node("DOM.focus", page.play, "").len == 0 {
+        return false
+    }
+    let phase = if on {
+        StreamCheck.Exposure
+    } else {
+        StreamCheck.Steady
+    }
+    let frames = if on {
+        lens.limit
+    } else {
+        1usize
+    }
+    if !streamWait(page, s, phase, s.completed + frames) {
+        return false
+    }
+    let next = exposureRead(page, s.completed, on)
+    if !next.has_val {
+        return false
+    }
+    let view = next.val
+    if view.limit != lens.limit || view.aperture != lens.aperture || math.abs(view.focus - focus) > 0.00001 || (on && view.epoch <= lens.epoch) {
+        eprintln("Lens {} expected focus {} after epoch {}, got {} at epoch {}.", kind, focus, lens.epoch, view.focus, view.epoch)
+        return false
+    }
+    * lens = view
+    return true
+}
+
+// Sum squared horizontal and vertical color differences. The same two
+// rectangles cover the hero's eyes and the distant water in both graphs.
+// Ignore alpha and compare within one device to avoid display calibration.
+func edgeEnergy(channels: usize, x: usize, y: usize, width: usize, height: usize) -> u64 {
+    let stride = 1 + 1024 * channels
+    var total: u64
+    for row in y..y + height {
+        for col in x..x + width {
+            let start = 1 + row * stride + col * channels
+            for c in 0..3 {
+                let at = start + c
+                let v = rows[at] as i32
+                let dx = v - rows[at + channels] as i32
+                let dy = v - rows[at + stride] as i32
+                total += (dx * dx + dy * dy) as u64
+            }
+        }
+    }
+    return total
+}
+
+struct FocusImage {
+    changed: i32,
+    eyes: u64,
+    background: u64,
+}
+
+func focusImage(dir: str, name: str, remember: bool) -> FocusImage uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stderr:wo {
+    let channels = capture(dir, name, 1024, 1024, true)
+    if channels == 0 {
+        return FocusImage.{ changed: -1 }
+    }
+    return FocusImage.{ changed: compareRows(channels, remember, 4).changed, eyes: edgeEnergy(channels, 494, 380, 132, 112), background: edgeEnergy(channels, 165, 46, 295, 221) }
+}
+
+func checkExposure(page: &Page, dir: str, context: str, pick: bool) -> bool uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var s: StreamSample
+    if !streamWait(page, &mut s, StreamCheck.Steady, 1) || !backing(page, 1024) {
+        return false
+    }
+    let initial = exposureRead(page, s.completed, false)
+    if context != "" && find(page.root, "button#save-exr:disabled[hidden]") == 0 {
+        eprintln("Save EXR should stay hidden and disabled in pinhole mode.")
+        return false
+    }
+    if !initial.has_val || initial.val.focus > 15.0 || canvasChange(dir, "pinhole.png", 8) < 10000 {
+        return false
+    }
+    var lens = initial.val
+    if !exposureStep(page, &mut s, &mut lens, "on") {
+        return false
+    }
+    let near = focusImage(dir, "near.png", true)
+    let first = s
+    clock.sleep_ms(250)
+    if near.changed < 1000 || canvasChange("", "", 0) != 0 || !exposureRead(page, first.completed, true).has_val {
+        eprintln("Exposure must change the pinhole image and then stop at {} samples.", lens.limit)
+        return false
+    }
+    if context != "" && (visible(dir, "desktop.png", desktopWidth, desktopHeight) < 1000 || !saveExposure(page, dir, first.completed)) {
+        return false
+    }
+    if !exposureStep(page, &mut s, &mut lens, "far") {
+        return false
+    }
+    let far = focusImage(dir, "far.png", false)
+    println("Refocusing from {:.3} to {:.3} meters at f/{:.2} changed {} pixels. Eye edge energy {} to {}, background {} to {}.", initial.val.focus, lens.focus, lens.aperture, far.changed, near.eyes, far.eyes, near.background, far.background)
+    if far.changed < 1000 || near.eyes <= far.eyes || far.background <= near.background {
+        eprintln("Expected the eyes to soften and the distant water to sharpen.")
+        return false
+    }
+    if context != "" && !saveFarExposure(page, dir, context, s.completed) {
+        return false
+    }
+    if !exposureStep(page, &mut s, &mut lens, "near") || canvasChange("", "", 0) != 0 {
+        eprintln("Returning to near focus did not reproduce the original exposure.")
+        return false
+    }
+    let before = s
+    if !exposureStep(page, &mut s, &mut lens, "drag") {
+        return false
+    }
+    let moved = compareRows(capture(dir, "camera.png", 1024, 1024, true), false, 8).changed
+    if moved < 1000 || s.evictions <= before.evictions {
+        eprintln("Camera motion changed {} pixels and evicted {} pages. Expected both movement and replacement.", moved, s.evictions - before.evictions)
+        return false
+    }
+    if !exposureStep(page, &mut s, &mut lens, "home") || canvasChange("", "", 0) != 0 {
+        eprintln("Home failed to restore the same lens exposure after changing geometry.")
+        return false
+    }
+    var buf: [4096]u8
+    let file = path.JoinInto(dir.bytes(), b"pinhole.png", buf[..]) ?? b""
+    if !exposureStep(page, &mut s, &mut lens, "off") || measure(file.as_str(), true).changed < 0 || canvasChange("", "", 0) != 0 {
+        eprintln("Pinhole restoration failed.")
+        return false
+    }
+    println("Converged at {} samples, with no idle submissions. {} evictions. Focus reset, Home and pinhole restoration matched exactly.", lens.limit, s.evictions - first.evictions)
+    return (!pick || checkPicks(page, dir, &mut s, &mut lens)) && checkDelivery(s.slots)
+}

@@ -35,56 +35,56 @@ Ada is 36, Bob is 0
 taken out: 9
 ```
 
-Only the functions that you call end up in your program.
+Only the functions that you call end up in your program. Find a declaration by name in the [API reference](/api) or choose a module below to see its signatures and source files.
 
 ## The modules
 
 | Module | What it is for |
 | --- | --- |
-| `std.text` | Search, split, trim, parse and format text |
-| `std.json` | Read and write JSON |
-| `std.csv` | Read and write CSV |
-| `std.toml` | Read and write TOML |
-| `std.xml` | Read and write XML |
-| `std.cbor` | Read and write CBOR |
-| `std.base64` | Read and write Base64 |
-| `std.hex` | Read and write hexadecimal digits |
-| `std.uuid` | Make and check random ids (UUID) |
-| `std.wire` | Read and write numbers in binary data |
-| `std.decimal` | Money and other exact decimals |
-| `std.time` | Dates and times |
-| `std.collections` | Lists, maps, sets, queues and arenas |
-| `std.sort` | Sort, search and select |
-| `std.core` | Small helpers for numbers and bytes |
-| `std.task` | Checksums and parallel sums |
-| `std.path` | Take paths apart and join them |
-| `std.fs` | Copy, delete and check whole trees, read and replace files |
-| `std.env` | Read settings from environment variables |
-| `std.http` | Write a web server, or send a request without encryption |
-| `std.https` | Fetch a file over HTTPS |
-| `std.url` | Take addresses apart and encode their parts |
-| `std.tls` | The client side of TLS 1.3 |
-| `std.tar` | Read tar archives |
-| `std.flate` | Unpack gzip and DEFLATE data |
-| `std.plan9` | Read and write files over the 9P protocol, and check the seal of a program |
-| `std.crypto` | SHA-256, HMAC, checksums and safe comparison |
-| `std.aead` | Encrypt and check a message |
-| `std.sha512` | SHA-384 and SHA-512 |
-| `std.x25519` | Agree on a key with another machine |
-| `std.x509` | Read and check certificates |
-| `std.ec` | Check ECDSA signatures |
-| `std.rsa` | Check RSA signatures |
-| `std.bigmod` | Arithmetic with very large numbers |
-| `std.pqc` | Agree on a key with ML-KEM-768 |
-| `std.mldsa` | Sign and check with ML-DSA-65 |
-| `std.factotum` | Keep secret keys in one place, and sign and seal with them |
-| `std.math` | Exponentials, logarithms, angles and rounding |
-| `std.sci` | Statistics, signals and small vectors |
-| `std.math3d` | Vectors, rotations and matrices |
-| `std.space` | Positions that know their space |
-| `std.keyframes` | Values that change over time, and soft starts and stops |
-| `std.scene` | Describe a scene in layers |
-| `std.selena` | Compile shaders, run graphs of GPU passes, work on meshes, write images |
+| [`std.text`](/api/std.text) | Search, split, trim, parse and format text |
+| [`std.json`](/api/std.json) | Read and write JSON |
+| [`std.csv`](/api/std.csv) | Read and write CSV |
+| [`std.toml`](/api/std.toml) | Read and write TOML |
+| [`std.xml`](/api/std.xml) | Read and write XML |
+| [`std.cbor`](/api/std.cbor) | Read and write CBOR |
+| [`std.base64`](/api/std.base64) | Read and write Base64 |
+| [`std.hex`](/api/std.hex) | Read and write hexadecimal digits |
+| [`std.uuid`](/api/std.uuid) | Make and check random ids (UUID) |
+| [`std.wire`](/api/std.wire) | Read and write numbers in binary data |
+| [`std.decimal`](/api/std.decimal) | Money and other exact decimals |
+| [`std.time`](/api/std.time) | Dates and times |
+| [`std.collections`](/api/std.collections) | Lists, maps, sets, queues and arenas |
+| [`std.sort`](/api/std.sort) | Sort, search and select |
+| [`std.core`](/api/std.core) | Small helpers for numbers and bytes |
+| [`std.task`](/api/std.task) | Checksums and parallel sums |
+| [`std.path`](/api/std.path) | Take paths apart and join them |
+| [`std.fs`](/api/std.fs) | Copy, delete and check whole trees, read and replace files |
+| [`std.env`](/api/std.env) | Read settings from environment variables |
+| [`std.http`](/api/std.http) | Write a web server, or send a request without encryption |
+| [`std.https`](/api/std.https) | Fetch a file over HTTPS |
+| [`std.url`](/api/std.url) | Take addresses apart and encode their parts |
+| [`std.tls`](/api/std.tls) | The client side of TLS 1.3 |
+| [`std.tar`](/api/std.tar) | Read tar archives |
+| [`std.flate`](/api/std.flate) | Unpack gzip and DEFLATE data |
+| [`std.plan9`](/api/std.plan9) | Read and write files over the 9P protocol, and check the seal of a program |
+| [`std.crypto`](/api/std.crypto) | SHA-256, HMAC, checksums and safe comparison |
+| [`std.aead`](/api/std.aead) | Encrypt and check a message |
+| [`std.sha512`](/api/std.sha512) | SHA-384 and SHA-512 |
+| [`std.x25519`](/api/std.x25519) | Agree on a key with another machine |
+| [`std.x509`](/api/std.x509) | Read and check certificates |
+| [`std.ec`](/api/std.ec) | Check ECDSA signatures |
+| [`std.rsa`](/api/std.rsa) | Check RSA signatures |
+| [`std.bigmod`](/api/std.bigmod) | Arithmetic with very large numbers |
+| [`std.pqc`](/api/std.pqc) | Agree on a key with ML-KEM-768 |
+| [`std.mldsa`](/api/std.mldsa) | Sign and check with ML-DSA-65 |
+| [`std.factotum`](/api/std.factotum) | Keep secret keys in one place, and sign and seal with them |
+| [`std.math`](/api/std.math) | Exponentials, logarithms, angles and rounding |
+| [`std.sci`](/api/std.sci) | Statistics, signals and small vectors |
+| [`std.math3d`](/api/std.math3d) | Vectors, rotations and matrices |
+| [`std.space`](/api/std.space) | Positions that know their space |
+| [`std.keyframes`](/api/std.keyframes) | Values that change over time, and soft starts and stops |
+| [`std.scene`](/api/std.scene) | Describe a scene in layers |
+| [`std.selena`](/api/std.selena) | Compile shaders, run graphs of GPU passes, work on meshes, write images |
 
 Some functions need no module at all. `fs`, `net`, `io`, `os`, `proc`, `clock`, `str` and parts of `math` are built in, and `kuda api builtins` lists them.
 
@@ -2055,7 +2055,7 @@ false
 One program can keep the vault for others. `ServeConn` serves it as files of the 9P2000.L protocol, and `ClientDialUnix` connects to it through a Unix socket. A client needs only `/factotum:ctl` and `/clock:ro`: no files, no network and no environment.
 
 :::note
-This module is in `main` and not in a release yet. A test runs a server and a sealed client on Linux for x86-64. No test runs it on Arm, macOS or Windows.
+Read the [package reference](/api/std.factotum) for the declarations included in this build.
 :::
 
 - Types: `Vault`, `VaultSlot`, `ServerState`, `Client`.
@@ -2441,7 +2441,7 @@ func BeatPulse(beat_phase: f64) -> f64
 
 ### std.scene
 
-[3D scenes](/docs/scene3d) has a sample.
+[Resolve an object from two layers](/docs/scene3d#build-a-scene-from-layers) and trace a value to its source. [`std.scene`](/api/std.scene) also reports which geometry, rendering and physics fields changed between two revisions.
 
 - Types: `Values`, `Weight`, `Edit`, `Layer`, `Origin`, `Result`, `WeightResult`.
 - Constants: `Asset` = 1, `Position` = 2, `Diameter` = 4, `Bore` = 8, `Height` = 16, `Grooves` = 32, `Tolerance` = 64, `Color` = 128, `Metallic` = 256, `Roughness` = 512, `Visible` = 1024, `Density` = 2048, `Collision` = 4096, `Dynamic` = 8192, `Reference` = 16384, `GeometryFields` = 125, `RenderFields` = 1920, `PhysicsFields` = 14336, `Ok` = 0, `InvalidLayer` = 1.
@@ -2460,7 +2460,7 @@ func Changes(before: &Result, after: &Result) -> u32
 
 ### std.selena
 
-Shaders, graphs of GPU passes, turned and lofted solids, sculpting, ray queries, materials, curves, volumes and files. This program writes a picture of four pixels:
+[Build an interactive scene](/docs/scene3d#build-parallax), [compile a material](/api/std.selena#CompileShader) or [look up a mesh, lighting or export function](/api/std.selena). For a first image, this program writes four pixels to a PNG buffer.
 
 ```kuda
 pkg main

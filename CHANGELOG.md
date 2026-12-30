@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Selena post shaders can return explicit color outputs through `Fragment`. This lets a tone-mapping pass preserve alpha at the silhouette.
+
+- Use [`?embed&transparent`](docs/SELENA_GRAPHS.md#embed-a-graph-in-a-page) on a Selena WebGPU graph to composite its premultiplied output over another scene or the page.
+
+- Open a compiled Selena WebGPU page [with `?embed`](docs/SELENA_GRAPHS.md#embed-a-graph-in-a-page) to control playback, reset the camera and sample a lens exposure from a Kuda browser module. The graph pauses work outside the viewport. A motion kernel can export `Control` to edit its own uniforms without reloading the graph.
+- The [Kuda site](site/README.md) now builds the specification, EBNF summary, parser rules and idioms guide from the same sources as the compiler documentation. Open `/docs` for walkthroughs or search `/api` for library declarations.
+
+- The native kits include the Parallax streaming scene and the local geometry server. The WebGPU checker exercises full-heap replacement, cancellation and recovery. The player now releases the response reader when delivery fails or the camera cancels a request.
 - `std.tls`: added `PeerIssuerCommonName` (cleared on `Clear`) and `std.x509`: added `IssuerCN` (factored with `SubjectCN` via `extractCN`) exposing the verified leaf client certificate's issuer CN on mutual-TLS server connections for confused-deputy-proof multi-CA RBAC across federated clusters.
 - `std.tls`: added `PeerCertSha256` and `PeerCertNotAfter` (cleared on `Clear`) exposing the verified leaf client certificate's SHA-256 DER digest and `notAfter` Unix timestamp on mutual-TLS server connections for exact certificate revocation (CRL) checks.
 - `std.x509`: added `OID_CLIENT` (`id-kp-clientAuth`), `SubjectCN`, `VerifyClient`, and keyless-capable Cluster CA leaf builders (`BuildLeafTbsP256`, `AssembleSignedCertP256`, `SignLeafCertP256`).
@@ -108,6 +116,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The copies are in `$KUDA_CACHE_DIR`, `$XDG_CACHE_HOME/kuda/build` or `$HOME/.cache/kuda/build`, at most 512 programs and 268,435,456 bytes. Delete the folder to clear it.
   - `--no-cache` builds without it, and `KUDA_NO_CACHE=1` does so for every build. A build that prints a `note:` line or writes a report never uses the cache.
 - `kuda build --direct` generates code without the MIR optimizer, as `--mir=off` does.
+- `std.selena.RenderGraphTexture` reads one surviving `rgba16float` attachment on Metal, optionally with GPU feedback. `UnpackRGBA16Float` converts the samples to RGB, BGR, RGBA or ABGR for OpenEXR and PNG output.
+- The [Parallax example](docs/SELENA_GRAPHS.md#export-an-ungraded-frame) separates the underwater lighting from the display grade. On Apple Silicon it saves linear OpenEXR and 16-bit sRGB PNG frames with up to 16 shutter samples or 64 samples with `--lens`.
+- [`std.selena.SampleLens` and `FocusedCameraRay`](docs/SELENA_FILM.md#focus-a-ray-and-a-raster-camera) let ray tracing and rasterization share a pupil sample and focus plane.
+- [`kuda build --target=webgpu --accumulate PASS`](docs/SELENA_GRAPHS.md#focus-a-still-in-webgpu) lets a Kuda motion file sample a lens over a paused frame. WebGPU averages the samples in the existing HDR target and restarts after camera or geometry changes.
+- [WebGPU stills](docs/SELENA_FILM.md#save-a-webgpu-still) can now save a linear HALF OpenEXR before grading. Add `--focus-depth TEXTURE` and a Kuda `FocusDistance` export to set focus by tapping the scene.
+- [The Kuda site](site/README.md#build) serves the two Parallax players through Shimu and builds the classic scenes with Kuda's browser and WebAssembly targets. `std.http.BeginEmbeddedHTMLFile` opts a streamed HTML file into same-origin framing.
 - A program that is built with `--pprof` also writes its profile to the file in `KUDA_CPUPROFILE` when you start it without `--cpuprofile=`. See [the profiling guide](docs/PROFILING.md).
 - `kuda build --target=webgpu` writes one HTML page that runs a Selena pass graph with WebGPU. See [pass graphs](docs/SELENA_GRAPHS.md).
 - `--seal` builds for Linux/arm64. A test checks the file. No test starts a sealed program on an Arm machine.
@@ -119,6 +133,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `std.tls` and `std.https` offer the key exchange X25519MLKEM768 beside X25519, and the server chooses. v0.20.0 offered X25519 only.
 
 ### Changed
+
+- **Promoted `x.*` modules into `std.*` and moved `x.netplay` out of repo.** **Breaking** for programs importing the old `x.*` names:
+  - `x.web` -> `std.web`
+  - `x.mdpp` -> `std.mdpp`
+  - `x.media` -> `std.media`
+  - `x.scene3d` -> `std.scene3d`
+  - `x.font` + `x.textlayout` -> `std.textlayout` (plus full i18n/BiDi/Arabic shaping, grapheme/line breaking, paragraph presentation, vertical writing modes, and hit-testing/caret geometry)
+  - `x.turboquant` -> folded into `std.sci`
+  - `x.netplay` -> moved to `shimu.netplay`
+  - `x/` is now strictly an experimental incubator (currently hosting `x.browser` for `--target=browser`).
 
 - `kuda build` uses the intermediate form MIR by default for Linux and macOS. In v0.20.0 you had to pass `--mir`. `--direct` or `--mir=off` turns it off.
 - A row of `main` for a folder, such as `/fs/data:ro`, covers file calls. v0.20.0 refused it with `KD4201`. The compiler does not compare the folder with the paths that the program opens: only `--seal` keeps the program to it.

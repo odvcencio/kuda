@@ -1,0 +1,2015 @@
+pkg selena_compiler
+
+import std.text
+
+const KdMaxDepth: u32 = 48
+
+struct KdBuf {
+    data: []mut u8,
+    len: usize,
+    overflow: bool,
+}
+
+func kdPut(b: &mut KdBuf, s: str) {
+    if b.overflow {
+        return
+    }
+    if s.len > b.data.len - b.len {
+        b.overflow = true
+        return
+    }
+    for i in 0..s.len {
+        b.data[b.len + i] = s[i]
+    }
+    b.len += s.len
+}
+
+func kdPutU32(b: &mut KdBuf, v: u32) {
+    var tmp: [24]u8
+    let s = text.FormatU64(v as u64, tmp[..]) ?? b"0"
+    kdPut(b, str.from_bytes(s))
+}
+
+func kdPutU64(b: &mut KdBuf, v: u64) {
+    var tmp: [24]u8
+    let s = text.FormatU64(v, tmp[..]) ?? b"0"
+    kdPut(b, str.from_bytes(s))
+}
+
+func kdPutI32(b: &mut KdBuf, v: i32) {
+    var tmp: [24]u8
+    let s = text.FormatI64(v as i64, tmp[..]) ?? b"0"
+    kdPut(b, str.from_bytes(s))
+}
+
+// Exact bit-preserving f64 constant serialization (100% round-trip).
+func kdPutF64Exact(b: &mut KdBuf, v: f64) {
+    let bits = math.f64_bits(v)
+    kdPut(b, "math.f64_from_bits(")
+    kdPutU64(b, bits)
+    kdPut(b, "u64)")
+}
+
+func kdPutF32Exact(b: &mut KdBuf, bits: u32) {
+    kdPut(b, "(math.f32_from_bits(")
+    kdPutU32(b, bits)
+    kdPut(b, "u32) as f64)")
+}
+
+func kdIndent(b: &mut KdBuf, depth: u32) {
+    for _ in 0..depth as usize {
+        kdPut(b, "    ")
+    }
+}
+
+func kdMatColName(idx: u32) -> str {
+    return match idx {
+        0 => "c0",
+        1 => "c1",
+        2 => "c2",
+        3 => "c3",
+        _ => "c0",
+    }
+}
+
+func kdPutScalarType(b: &mut KdBuf, s: SirScalar) {
+    match s {
+        .Void => kdPut(b, "void"),
+        .Bool => kdPut(b, "bool"),
+        .I32 => kdPut(b, "i32"),
+        .U32 => kdPut(b, "u32"),
+        .F32 | .F64 => kdPut(b, "f64"),
+    }
+}
+
+func kdIsVecLike(m: &SirModule, tyIdx: u32) -> bool {
+    if tyIdx >= m.typeCount {
+        return false
+    }
+    return sirPhysKind(m.types[tyIdx as usize].kind) == SirTypeKind.Vec
+}
+
+func kdIsMatLike(m: &SirModule, tyIdx: u32) -> bool {
+    if tyIdx >= m.typeCount {
+        return false
+    }
+    return sirPhysKind(m.types[tyIdx as usize].kind) == SirTypeKind.Mat
+}
+
+func kdTypeWidth(m: &SirModule, tyIdx: u32) -> u8 {
+    if tyIdx >= m.typeCount {
+        return 1
+    }
+    return sirTypeWidth(&m.types[tyIdx as usize])
+}
+
+func kdTypeRows(m: &SirModule, tyIdx: u32) -> u8 {
+    if tyIdx >= m.typeCount {
+        return 0
+    }
+    return sirTypeRows(&m.types[tyIdx as usize])
+}
+
+func kdPutType(b: &mut KdBuf, m: &SirModule, tyIdx: u32) -> SirErr {
+    if tyIdx >= m.typeCount {
+        return SirErr.BadRef
+    }
+    let t = m.types[tyIdx as usize]
+    let pk = sirPhysKind(t.kind)
+    if pk == SirTypeKind.Scalar {
+        kdPutScalarType(b, t.scalar)
+        return SirErr.Ok
+    }
+    if pk == SirTypeKind.Vec {
+        let w = sirTypeWidth(&t)
+        if w < 2 || w > 4 {
+            return SirErr.BadRef
+        }
+        kdPut(b, "KdVec")
+        kdPutU32(b, w as u32)
+        if sirScalarIsFloat(t.scalar) {
+            return SirErr.Ok
+        } else if t.scalar == SirScalar.U32 {
+            kdPut(b, "U")
+        } else if t.scalar == SirScalar.I32 {
+            kdPut(b, "I")
+        } else if t.scalar == SirScalar.Bool {
+            kdPut(b, "B")
+        } else {
+            return SirErr.BadRef
+        }
+        return SirErr.Ok
+    }
+    if pk == SirTypeKind.Mat {
+        let cols = sirTypeWidth(&t)
+        let rows = sirTypeRows(&t)
+        if !sirScalarIsFloat(t.scalar) || cols != rows || cols < 2 || cols > 4 {
+            return SirErr.BadRef
+        }
+        kdPut(b, "KdMat")
+        kdPutU32(b, cols as u32)
+        return SirErr.Ok
+    }
+    if pk == SirTypeKind.Struct {
+        kdPut(b, "SirStruct")
+        kdPutU32(b, tyIdx)
+        return SirErr.Ok
+    }
+    if pk == SirTypeKind.RuntimeArray || pk == SirTypeKind.Pointer {
+        return kdPutType(b, m, t.elem)
+    }
+    if pk == SirTypeKind.Array {
+        kdPut(b, "[")
+        kdPutU32(b, t.count)
+        kdPut(b, "]")
+        return kdPutType(b, m, t.elem)
+    }
+    return SirErr.BadRef
+}
+
+func kdPutZero(b: &mut KdBuf, m: &SirModule, tyIdx: u32) -> SirErr {
+    if tyIdx >= m.typeCount {
+        return SirErr.BadRef
+    }
+    let t = m.types[tyIdx as usize]
+    let pk = sirPhysKind(t.kind)
+    if pk == SirTypeKind.Scalar {
+        match t.scalar {
+            .Bool => kdPut(b, "false"),
+            .I32 => kdPut(b, "0i32"),
+            .U32 => kdPut(b, "0u32"),
+            .F32 | .F64 => kdPut(b, "0.0"),
+            .Void => {
+                return SirErr.BadRef
+            },
+        }
+        return SirErr.Ok
+    }
+    if pk == SirTypeKind.Vec {
+        let w = sirTypeWidth(&t)
+        let err = kdPutType(b, m, tyIdx)
+        if err != SirErr.Ok {
+            return err
+        }
+        kdPut(b, ".{ ")
+        let z = if sirScalarIsFloat(t.scalar) {
+            "0.0"
+        } else if t.scalar == SirScalar.U32 {
+            "0u32"
+        } else if t.scalar == SirScalar.I32 {
+            "0i32"
+        } else {
+            "false"
+        }
+        for c in 0..w as usize {
+            if c > 0 {
+                kdPut(b, ", ")
+            }
+            kdPut(b, wgCompName(c as u32))
+            kdPut(b, ": ")
+            kdPut(b, z)
+        }
+        kdPut(b, " }")
+        return SirErr.Ok
+    }
+    if pk == SirTypeKind.Mat {
+        let cols = sirTypeWidth(&t)
+        let rows = sirTypeRows(&t)
+        if cols != rows || cols < 2 || cols > 4 {
+            return SirErr.BadRef
+        }
+        kdPut(b, "KdMat")
+        kdPutU32(b, cols as u32)
+        kdPut(b, ".{ ")
+        for c in 0..cols as usize {
+            if c > 0 {
+                kdPut(b, ", ")
+            }
+            kdPut(b, kdMatColName(c as u32))
+            kdPut(b, ": KdVec")
+            kdPutU32(b, rows as u32)
+            kdPut(b, ".{ ")
+            for r in 0..rows as usize {
+                if r > 0 {
+                    kdPut(b, ", ")
+                }
+                kdPut(b, wgCompName(r as u32))
+                kdPut(b, ": 0.0")
+            }
+            kdPut(b, " }")
+        }
+        kdPut(b, " }")
+        return SirErr.Ok
+    }
+    if pk == SirTypeKind.Struct {
+        if !sirSliceInBounds(t.memberStart, t.memberCount, m.memberCount) {
+            return SirErr.BadRef
+        }
+        kdPut(b, "SirStruct")
+        kdPutU32(b, tyIdx)
+        kdPut(b, ".{ ")
+        for mi in 0..t.memberCount as usize {
+            if mi > 0 {
+                kdPut(b, ", ")
+            }
+            let mem = m.members[(t.memberStart as usize) + mi]
+            kdPut(b, mem.name)
+            kdPut(b, ": ")
+            let err = kdPutZero(b, m, mem.ty)
+            if err != SirErr.Ok {
+                return err
+            }
+        }
+        kdPut(b, " }")
+        return SirErr.Ok
+    }
+    return SirErr.BadRef
+}
+
+func kdPutConst(b: &mut KdBuf, m: &SirModule, cIdx: u32) -> SirErr {
+    if cIdx >= m.constCount {
+        return SirErr.BadRef
+    }
+    let c = m.consts[cIdx as usize]
+    let t = m.types[c.ty as usize]
+    let pk = sirPhysKind(t.kind)
+    if c.cCount > 0 {
+        let err = kdPutType(b, m, c.ty)
+        if err != SirErr.Ok {
+            return err
+        }
+        kdPut(b, ".{ ")
+        for j in 0..c.cCount as usize {
+            if j > 0 {
+                kdPut(b, ", ")
+            }
+            if pk == SirTypeKind.Mat {
+                kdPut(b, kdMatColName(j as u32))
+            } else if pk == SirTypeKind.Struct {
+                kdPut(b, wgStructMemberName(m, c.ty, j as u32))
+            } else {
+                kdPut(b, wgCompName(j as u32))
+            }
+            kdPut(b, ": ")
+            let e2 = kdPutConst(b, m, m.args[(c.cStart as usize) + j])
+            if e2 != SirErr.Ok {
+                return e2
+            }
+        }
+        kdPut(b, " }")
+        return SirErr.Ok
+    }
+    if t.kind == SirTypeKind.Scalar {
+        match t.scalar {
+            .Bool => {
+                if c.uVal != 0 {
+                    kdPut(b, "true")
+                } else {
+                    kdPut(b, "false")
+                }
+            },
+            .U32 => {
+                kdPutU32(b, c.uVal as u32)
+                kdPut(b, "u32")
+            },
+            .I32 => {
+                kdPutI32(b, (c.uVal as u32) as i32)
+                kdPut(b, "i32")
+            },
+            .F32 => kdPutF32Exact(b, c.uVal as u32),
+            .F64 => kdPutF64Exact(b, c.fVal),
+            .Void => {
+                return SirErr.BadRef
+            },
+        }
+        return SirErr.Ok
+    }
+    return kdPutZero(b, m, c.ty)
+}
+
+func kdPutInstRef(b: &mut KdBuf, m: &SirModule, iIdx: u32) -> SirErr {
+    if iIdx >= m.instCount {
+        return SirErr.BadRef
+    }
+    let inst = m.insts[iIdx as usize]
+    if inst.op == SirOp.Const {
+        return kdPutConst(b, m, inst.imm)
+    }
+    if inst.op == SirOp.GlobalRef {
+        kdPut(b, m.globals[inst.imm as usize].name)
+        return SirErr.Ok
+    }
+    if inst.op == SirOp.SpaceCast {
+        return kdPutInstRef(b, m, m.args[inst.argStart as usize])
+    }
+    kdPut(b, "v_")
+    kdPutU32(b, iIdx)
+    return SirErr.Ok
+}
+
+func kdPutAddr(b: &mut KdBuf, m: &SirModule, iIdx: u32) -> SirErr {
+    if iIdx >= m.instCount {
+        return SirErr.BadRef
+    }
+    let inst = m.insts[iIdx as usize]
+    if inst.op == SirOp.GlobalRef {
+        kdPut(b, m.globals[inst.imm as usize].name)
+        return SirErr.Ok
+    }
+    if inst.op == SirOp.AccessChain {
+        let baseIdx = m.args[inst.argStart as usize]
+        let baseInst = m.insts[baseIdx as usize]
+        let basePtrTy = m.types[baseInst.ty as usize]
+        let baseElemTyIdx = basePtrTy.elem
+        if msIsWrapperRuntimeArray(m, baseElemTyIdx) && inst.argCount >= 3 {
+            let err = kdPutAddr(b, m, baseIdx)
+            if err != SirErr.Ok {
+                return err
+            }
+            kdPut(b, "[(")
+            let e2 = kdPutInstRef(b, m, m.args[(inst.argStart + 2) as usize])
+            if e2 != SirErr.Ok {
+                return e2
+            }
+            kdPut(b, ") as usize]")
+            return SirErr.Ok
+        }
+        let err = kdPutAddr(b, m, baseIdx)
+        if err != SirErr.Ok {
+            return err
+        }
+        var curTyIdx = baseElemTyIdx
+        for k in 1..inst.argCount as usize {
+            if curTyIdx >= m.typeCount {
+                return SirErr.BadRef
+            }
+            let ct = m.types[curTyIdx as usize]
+            let idxArg = m.args[(inst.argStart as usize) + k]
+            if ct.kind == SirTypeKind.Struct {
+                let memInst = m.insts[idxArg as usize]
+                if memInst.op != SirOp.Const {
+                    return SirErr.BadRef
+                }
+                let memIdx = m.consts[memInst.imm as usize].uVal as u32
+                if memIdx >= ct.memberCount {
+                    return SirErr.BadRef
+                }
+                let mem = m.members[(ct.memberStart + memIdx) as usize]
+                kdPut(b, ".")
+                kdPut(b, mem.name)
+                curTyIdx = mem.ty
+            } else {
+                kdPut(b, "[(")
+                let e2 = kdPutInstRef(b, m, idxArg)
+                if e2 != SirErr.Ok {
+                    return e2
+                }
+                kdPut(b, ") as usize]")
+                curTyIdx = ct.elem
+            }
+        }
+        return SirErr.Ok
+    }
+    return kdPutInstRef(b, m, iIdx)
+}
+
+func kdPutVecBin(b: &mut KdBuf, m: &SirModule, resTyIdx: u32, op: SirOp, a: u32, bArg: u32) -> SirErr {
+    let resTy = m.types[resTyIdx as usize]
+    let w = sirTypeWidth(&resTy)
+    let aTy = m.types[m.insts[a as usize].ty as usize]
+    let bTy = m.types[m.insts[bArg as usize].ty as usize]
+    let isFloat = sirScalarIsFloat(aTy.scalar)
+    let isShift = op == SirOp.Shl || op == SirOp.Shr
+    let err = kdPutType(b, m, resTyIdx)
+    if err != SirErr.Ok {
+        return err
+    }
+    kdPut(b, ".{ ")
+    for c in 0..w as usize {
+        if c > 0 {
+            kdPut(b, ", ")
+        }
+        let cn = wgCompName(c as u32)
+        kdPut(b, cn)
+        kdPut(b, ": ")
+        if op == SirOp.Mod && isFloat {
+            kdPut(b, "kdFmod(")
+            let e1 = kdPutInstRef(b, m, a)
+            if e1 != SirErr.Ok {
+                return e1
+            }
+            if sirPhysKind(aTy.kind) == SirTypeKind.Vec {
+                kdPut(b, ".")
+                kdPut(b, cn)
+            }
+            kdPut(b, ", ")
+            let e2 = kdPutInstRef(b, m, bArg)
+            if e2 != SirErr.Ok {
+                return e2
+            }
+            if sirPhysKind(bTy.kind) == SirTypeKind.Vec {
+                kdPut(b, ".")
+                kdPut(b, cn)
+            }
+            kdPut(b, ")")
+        } else {
+            let e1 = kdPutInstRef(b, m, a)
+            if e1 != SirErr.Ok {
+                return e1
+            }
+            if sirPhysKind(aTy.kind) == SirTypeKind.Vec {
+                kdPut(b, ".")
+                kdPut(b, cn)
+            }
+            kdPut(b, " ")
+            kdPut(b, wgBinOpStr(op))
+            kdPut(b, " ")
+            if isShift {
+                kdPut(b, "(")
+            }
+            let e2 = kdPutInstRef(b, m, bArg)
+            if e2 != SirErr.Ok {
+                return e2
+            }
+            if sirPhysKind(bTy.kind) == SirTypeKind.Vec {
+                kdPut(b, ".")
+                kdPut(b, cn)
+            }
+            if isShift {
+                kdPut(b, ") as u32")
+            }
+        }
+    }
+    kdPut(b, " }")
+    return SirErr.Ok
+}
+
+func kdPutVecUnary(b: &mut KdBuf, m: &SirModule, resTyIdx: u32, op: SirOp, a: u32) -> SirErr {
+    let resTy = m.types[resTyIdx as usize]
+    let w = sirTypeWidth(&resTy)
+    let aTy = m.types[m.insts[a as usize].ty as usize]
+    let err = kdPutType(b, m, resTyIdx)
+    if err != SirErr.Ok {
+        return err
+    }
+    kdPut(b, ".{ ")
+    for c in 0..w as usize {
+        if c > 0 {
+            kdPut(b, ", ")
+        }
+        let cn = wgCompName(c as u32)
+        kdPut(b, cn)
+        kdPut(b, ": ")
+        if op == SirOp.Neg {
+            kdPut(b, "-(")
+            let e1 = kdPutInstRef(b, m, a)
+            if e1 != SirErr.Ok {
+                return e1
+            }
+            kdPut(b, ".")
+            kdPut(b, cn)
+            kdPut(b, ")")
+        } else if op == SirOp.Not {
+            kdPut(b, "!(")
+            let e1 = kdPutInstRef(b, m, a)
+            if e1 != SirErr.Ok {
+                return e1
+            }
+            kdPut(b, ".")
+            kdPut(b, cn)
+            kdPut(b, ")")
+        } else if op == SirOp.Abs {
+            if sirScalarIsUnsigned(aTy.scalar) {
+                let e1 = kdPutInstRef(b, m, a)
+                if e1 != SirErr.Ok {
+                    return e1
+                }
+                kdPut(b, ".")
+                kdPut(b, cn)
+            } else if sirScalarIsSigned(aTy.scalar) {
+                kdPut(b, "kdAbsI32(")
+                let e1 = kdPutInstRef(b, m, a)
+                if e1 != SirErr.Ok {
+                    return e1
+                }
+                kdPut(b, ".")
+                kdPut(b, cn)
+                kdPut(b, ")")
+            } else {
+                kdPut(b, "math.abs(")
+                let e1 = kdPutInstRef(b, m, a)
+                if e1 != SirErr.Ok {
+                    return e1
+                }
+                kdPut(b, ".")
+                kdPut(b, cn)
+                kdPut(b, ")")
+            }
+        } else {
+            let fnName = match op {
+                .Sqrt => "math.sqrt",
+                .Exp => "math.exp",
+                .Log => "smath.LogF64",
+                .Sin => "math.sin",
+                .Cos => "math.cos",
+                .Floor => "math.floor",
+                _ => {
+                return SirErr.BadRef
+            },
+            }
+            kdPut(b, fnName)
+            kdPut(b, "(")
+            let e1 = kdPutInstRef(b, m, a)
+            if e1 != SirErr.Ok {
+                return e1
+            }
+            kdPut(b, ".")
+            kdPut(b, cn)
+            kdPut(b, ")")
+        }
+    }
+    kdPut(b, " }")
+    return SirErr.Ok
+}
+
+func kdPutVecTri(b: &mut KdBuf, m: &SirModule, resTyIdx: u32, op: SirOp, a: u32, bArg: u32, cArg: u32) -> SirErr {
+    let w = kdTypeWidth(m, resTyIdx)
+    let err = kdPutType(b, m, resTyIdx)
+    if err != SirErr.Ok {
+        return err
+    }
+    kdPut(b, ".{ ")
+    for c in 0..w as usize {
+        if c > 0 {
+            kdPut(b, ", ")
+        }
+        let cn = wgCompName(c as u32)
+        kdPut(b, cn)
+        kdPut(b, ": ")
+        if op == SirOp.Fma {
+            let e1 = kdPutInstRef(b, m, a)
+            if e1 != SirErr.Ok {
+                return e1
+            }
+            kdPut(b, ".")
+            kdPut(b, cn)
+            kdPut(b, " * ")
+            let e2 = kdPutInstRef(b, m, bArg)
+            if e2 != SirErr.Ok {
+                return e2
+            }
+            kdPut(b, ".")
+            kdPut(b, cn)
+            kdPut(b, " + ")
+            let e3 = kdPutInstRef(b, m, cArg)
+            if e3 != SirErr.Ok {
+                return e3
+            }
+            kdPut(b, ".")
+            kdPut(b, cn)
+        } else if op == SirOp.Mix {
+            kdPut(b, "kdMix(")
+            let e1 = kdPutInstRef(b, m, a)
+            if e1 != SirErr.Ok {
+                return e1
+            }
+            kdPut(b, ".")
+            kdPut(b, cn)
+            kdPut(b, ", ")
+            let e2 = kdPutInstRef(b, m, bArg)
+            if e2 != SirErr.Ok {
+                return e2
+            }
+            kdPut(b, ".")
+            kdPut(b, cn)
+            kdPut(b, ", ")
+            let e3 = kdPutInstRef(b, m, cArg)
+            if e3 != SirErr.Ok {
+                return e3
+            }
+            kdPut(b, ".")
+            kdPut(b, cn)
+            kdPut(b, ")")
+        } else {
+            let resTy = m.types[resTyIdx as usize]
+            if sirScalarIsFloat(resTy.scalar) {
+                kdPut(b, "kdClamp(")
+            } else if sirScalarIsSigned(resTy.scalar) {
+                kdPut(b, "kdClampI(")
+            } else {
+                kdPut(b, "kdClampU(")
+            }
+            let e1 = kdPutInstRef(b, m, a)
+            if e1 != SirErr.Ok {
+                return e1
+            }
+            kdPut(b, ".")
+            kdPut(b, cn)
+            kdPut(b, ", ")
+            let e2 = kdPutInstRef(b, m, bArg)
+            if e2 != SirErr.Ok {
+                return e2
+            }
+            kdPut(b, ".")
+            kdPut(b, cn)
+            kdPut(b, ", ")
+            let e3 = kdPutInstRef(b, m, cArg)
+            if e3 != SirErr.Ok {
+                return e3
+            }
+            kdPut(b, ".")
+            kdPut(b, cn)
+            kdPut(b, ")")
+        }
+    }
+    kdPut(b, " }")
+    return SirErr.Ok
+}
+
+func kdPutColorConvert(b: &mut KdBuf, m: &SirModule, srcIdx: u32, dstTyIdx: u32) -> SirErr {
+    let srcTy = m.types[m.insts[srcIdx as usize].ty as usize]
+    let dstTy = m.types[dstTyIdx as usize]
+    if !wgValidateColorPair(&srcTy, &dstTy) {
+        return SirErr.BadRef
+    }
+    if srcTy.space == dstTy.space {
+        return kdPutInstRef(b, m, srcIdx)
+    }
+    let wantLinDst = if dstTy.space == SirSpace.Srgb {
+        SirSpace.Linear
+    } else {
+        dstTy.space
+    }
+    var curSpace = srcTy.space
+    var openCalls: u32 = 0
+    if dstTy.space == SirSpace.Srgb {
+        kdPut(b, "kdLinearToSrgb(")
+        openCalls += 1
+    }
+    if curSpace == SirSpace.Srgb {
+        curSpace = SirSpace.Linear
+    }
+    var needFromLin = false
+    var needToLin = false
+    if curSpace != wantLinDst {
+        if curSpace == SirSpace.ACEScg || curSpace == SirSpace.Rec2020 {
+            needToLin = true
+        }
+        if wantLinDst == SirSpace.ACEScg || wantLinDst == SirSpace.Rec2020 {
+            needFromLin = true
+        }
+    }
+    if needFromLin {
+        if wantLinDst == SirSpace.ACEScg {
+            kdPut(b, "kdLinearToAces(")
+        } else {
+            kdPut(b, "kdLinearToRec2020(")
+        }
+        openCalls += 1
+    }
+    if needToLin {
+        if curSpace == SirSpace.ACEScg {
+            kdPut(b, "kdAcesToLinear(")
+        } else {
+            kdPut(b, "kdRec2020ToLinear(")
+        }
+        openCalls += 1
+    }
+    if srcTy.space == SirSpace.Srgb {
+        kdPut(b, "kdSrgbToLinear(")
+        openCalls += 1
+    }
+    let err = kdPutInstRef(b, m, srcIdx)
+    if err != SirErr.Ok {
+        return err
+    }
+    for _ in 0..openCalls as usize {
+        kdPut(b, ")")
+    }
+    return SirErr.Ok
+}
+
+func kdPutInstExpr(b: &mut KdBuf, m: &SirModule, iIdx: u32) -> SirErr {
+    let inst = m.insts[iIdx as usize]
+    let op = inst.op
+    let a = if inst.argCount >= 1 {
+        m.args[inst.argStart as usize]
+    } else {
+        0
+    }
+    let bArg = if inst.argCount >= 2 {
+        m.args[(inst.argStart + 1) as usize]
+    } else {
+        0
+    }
+    let cArg = if inst.argCount >= 3 {
+        m.args[(inst.argStart + 2) as usize]
+    } else {
+        0
+    }
+    if op == SirOp.Load {
+        return kdPutAddr(b, m, a)
+    }
+    if op == SirOp.ArrayLength {
+        kdPut(b, "(")
+        let err = kdPutAddr(b, m, a)
+        if err != SirErr.Ok {
+            return err
+        }
+        kdPut(b, ".len) as u32")
+        return SirErr.Ok
+    }
+    if op == SirOp.Extract {
+        let aTy = m.types[m.insts[a as usize].ty as usize]
+        let pk = sirPhysKind(aTy.kind)
+        let err = kdPutInstRef(b, m, a)
+        if err != SirErr.Ok {
+            return err
+        }
+        if pk == SirTypeKind.Mat {
+            kdPut(b, ".")
+            kdPut(b, kdMatColName(inst.imm))
+            return SirErr.Ok
+        }
+        if pk == SirTypeKind.Struct {
+            kdPut(b, ".")
+            kdPut(b, wgStructMemberName(m, m.insts[a as usize].ty, inst.imm))
+            return SirErr.Ok
+        }
+        if pk == SirTypeKind.Array || pk == SirTypeKind.RuntimeArray {
+            kdPut(b, "[")
+            kdPutU32(b, inst.imm)
+            kdPut(b, "]")
+            return SirErr.Ok
+        }
+        kdPut(b, ".")
+        kdPut(b, wgCompName(inst.imm))
+        return SirErr.Ok
+    }
+    if op == SirOp.Insert {
+        return SirErr.BadRef
+    }
+    if op == SirOp.Composite {
+        let resTy = m.types[inst.ty as usize]
+        let pk = sirPhysKind(resTy.kind)
+        let err = kdPutType(b, m, inst.ty)
+        if err != SirErr.Ok {
+            return err
+        }
+        kdPut(b, ".{ ")
+        for k in 0..inst.argCount as usize {
+            if k > 0 {
+                kdPut(b, ", ")
+            }
+            if pk == SirTypeKind.Mat {
+                kdPut(b, kdMatColName(k as u32))
+            } else if pk == SirTypeKind.Struct {
+                kdPut(b, wgStructMemberName(m, inst.ty, k as u32))
+            } else {
+                kdPut(b, wgCompName(k as u32))
+            }
+            kdPut(b, ": ")
+            let e2 = kdPutInstRef(b, m, m.args[(inst.argStart as usize) + k])
+            if e2 != SirErr.Ok {
+                return e2
+            }
+        }
+        kdPut(b, " }")
+        return SirErr.Ok
+    }
+    if op == SirOp.Neg {
+        if kdIsVecLike(m, inst.ty) {
+            return kdPutVecUnary(b, m, inst.ty, op, a)
+        }
+        kdPut(b, "-(")
+        let err = kdPutInstRef(b, m, a)
+        if err != SirErr.Ok {
+            return err
+        }
+        kdPut(b, ")")
+        return SirErr.Ok
+    }
+    if op == SirOp.Not {
+        if kdIsVecLike(m, inst.ty) {
+            return kdPutVecUnary(b, m, inst.ty, op, a)
+        }
+        kdPut(b, "!(")
+        let err = kdPutInstRef(b, m, a)
+        if err != SirErr.Ok {
+            return err
+        }
+        kdPut(b, ")")
+        return SirErr.Ok
+    }
+    if op == SirOp.Cast {
+        kdPut(b, "(")
+        let err = kdPutInstRef(b, m, a)
+        if err != SirErr.Ok {
+            return err
+        }
+        kdPut(b, ") as ")
+        return kdPutType(b, m, inst.ty)
+    }
+    if op == SirOp.Bitcast {
+        let srcTy = m.types[m.insts[a as usize].ty as usize]
+        let dstTy = m.types[inst.ty as usize]
+        if srcTy.kind != SirTypeKind.Scalar || dstTy.kind != SirTypeKind.Scalar {
+            return SirErr.BadRef
+        }
+        let ss = srcTy.scalar
+        let ds = dstTy.scalar
+        if ss == ds && (ss == SirScalar.U32 || ss == SirScalar.I32 || ss == SirScalar.Bool || ss == SirScalar.F32 || ss == SirScalar.F64) {
+            return kdPutInstRef(b, m, a)
+        }
+        if ss == SirScalar.U32 && ds == SirScalar.I32 {
+            kdPut(b, "(")
+            let err = kdPutInstRef(b, m, a)
+            if err != SirErr.Ok {
+                return err
+            }
+            kdPut(b, ") as i32")
+            return SirErr.Ok
+        }
+        if ss == SirScalar.I32 && ds == SirScalar.U32 {
+            kdPut(b, "(")
+            let err = kdPutInstRef(b, m, a)
+            if err != SirErr.Ok {
+                return err
+            }
+            kdPut(b, ") as u32")
+            return SirErr.Ok
+        }
+        if ss == SirScalar.F32 && (ds == SirScalar.U32 || ds == SirScalar.I32) {
+            kdPut(b, "(math.f32_bits((")
+            let err = kdPutInstRef(b, m, a)
+            if err != SirErr.Ok {
+                return err
+            }
+            kdPut(b, ") as f32))")
+            if ds == SirScalar.I32 {
+                kdPut(b, " as i32")
+            }
+            return SirErr.Ok
+        }
+        if (ss == SirScalar.U32 || ss == SirScalar.I32) && ds == SirScalar.F32 {
+            kdPut(b, "(math.f32_from_bits((")
+            let err = kdPutInstRef(b, m, a)
+            if err != SirErr.Ok {
+                return err
+            }
+            kdPut(b, ") as u32)) as f64")
+            return SirErr.Ok
+        }
+        return SirErr.BadRef
+    }
+    if op == SirOp.Select {
+        kdPut(b, "if ")
+        let e1 = kdPutInstRef(b, m, a)
+        if e1 != SirErr.Ok {
+            return e1
+        }
+        kdPut(b, " { ")
+        let e2 = kdPutInstRef(b, m, bArg)
+        if e2 != SirErr.Ok {
+            return e2
+        }
+        kdPut(b, " } else { ")
+        let e3 = kdPutInstRef(b, m, cArg)
+        if e3 != SirErr.Ok {
+            return e3
+        }
+        kdPut(b, " }")
+        return SirErr.Ok
+    }
+    if op == SirOp.TransformPos {
+        kdPut(b, "kdTransformPos(")
+        let e1 = kdPutInstRef(b, m, a)
+        if e1 != SirErr.Ok {
+            return e1
+        }
+        kdPut(b, ", ")
+        let e2 = kdPutInstRef(b, m, bArg)
+        if e2 != SirErr.Ok {
+            return e2
+        }
+        kdPut(b, ")")
+        return SirErr.Ok
+    }
+    if op == SirOp.TransformDir {
+        kdPut(b, "kdTransformDir(")
+        let e1 = kdPutInstRef(b, m, a)
+        if e1 != SirErr.Ok {
+            return e1
+        }
+        kdPut(b, ", ")
+        let e2 = kdPutInstRef(b, m, bArg)
+        if e2 != SirErr.Ok {
+            return e2
+        }
+        kdPut(b, ")")
+        return SirErr.Ok
+    }
+    if op == SirOp.TransformNormal {
+        kdPut(b, "kdTransformNormal(")
+        let e1 = kdPutInstRef(b, m, a)
+        if e1 != SirErr.Ok {
+            return e1
+        }
+        kdPut(b, ", ")
+        let e2 = kdPutInstRef(b, m, bArg)
+        if e2 != SirErr.Ok {
+            return e2
+        }
+        kdPut(b, ")")
+        return SirErr.Ok
+    }
+    if op == SirOp.ColorConvert {
+        return kdPutColorConvert(b, m, a, inst.ty)
+    }
+    if op == SirOp.Dot {
+        let w = kdTypeWidth(m, m.insts[a as usize].ty)
+        kdPut(b, "kdDot")
+        kdPutU32(b, w as u32)
+        kdPut(b, "(")
+        let e1 = kdPutInstRef(b, m, a)
+        if e1 != SirErr.Ok {
+            return e1
+        }
+        kdPut(b, ", ")
+        let e2 = kdPutInstRef(b, m, bArg)
+        if e2 != SirErr.Ok {
+            return e2
+        }
+        kdPut(b, ")")
+        return SirErr.Ok
+    }
+    if op == SirOp.Cross {
+        kdPut(b, "kdCross3(")
+        let e1 = kdPutInstRef(b, m, a)
+        if e1 != SirErr.Ok {
+            return e1
+        }
+        kdPut(b, ", ")
+        let e2 = kdPutInstRef(b, m, bArg)
+        if e2 != SirErr.Ok {
+            return e2
+        }
+        kdPut(b, ")")
+        return SirErr.Ok
+    }
+    if op == SirOp.Normalize {
+        let w = kdTypeWidth(m, inst.ty)
+        if w < 2 || w > 4 {
+            return SirErr.BadRef
+        }
+        kdPut(b, "kdNorm")
+        kdPutU32(b, w as u32)
+        kdPut(b, "(")
+        let e1 = kdPutInstRef(b, m, a)
+        if e1 != SirErr.Ok {
+            return e1
+        }
+        kdPut(b, ")")
+        return SirErr.Ok
+    }
+    if op == SirOp.Abs {
+        let aTy = m.types[m.insts[a as usize].ty as usize]
+        if kdIsVecLike(m, inst.ty) {
+            return kdPutVecUnary(b, m, inst.ty, op, a)
+        }
+        if sirScalarIsUnsigned(aTy.scalar) {
+            return kdPutInstRef(b, m, a)
+        }
+        if sirScalarIsSigned(aTy.scalar) {
+            kdPut(b, "kdAbsI32(")
+            let err = kdPutInstRef(b, m, a)
+            if err != SirErr.Ok {
+                return err
+            }
+            kdPut(b, ")")
+            return SirErr.Ok
+        }
+        kdPut(b, "math.abs(")
+        let err = kdPutInstRef(b, m, a)
+        if err != SirErr.Ok {
+            return err
+        }
+        kdPut(b, ")")
+        return SirErr.Ok
+    }
+    if op == SirOp.Sqrt || op == SirOp.Exp || op == SirOp.Log || op == SirOp.Sin || op == SirOp.Cos || op == SirOp.Floor {
+        if kdIsVecLike(m, inst.ty) {
+            return kdPutVecUnary(b, m, inst.ty, op, a)
+        }
+        let fnName = match op {
+            .Sqrt => "math.sqrt",
+            .Exp => "math.exp",
+            .Log => "smath.LogF64",
+            .Sin => "math.sin",
+            .Cos => "math.cos",
+            .Floor => "math.floor",
+            _ => {
+                return SirErr.BadRef
+            },
+        }
+        kdPut(b, fnName)
+        kdPut(b, "(")
+        let err = kdPutInstRef(b, m, a)
+        if err != SirErr.Ok {
+            return err
+        }
+        kdPut(b, ")")
+        return SirErr.Ok
+    }
+    if op == SirOp.Pow {
+        kdPut(b, "math.exp((")
+        let e1 = kdPutInstRef(b, m, bArg)
+        if e1 != SirErr.Ok {
+            return e1
+        }
+        kdPut(b, ") * smath.LogF64(")
+        let e2 = kdPutInstRef(b, m, a)
+        if e2 != SirErr.Ok {
+            return e2
+        }
+        kdPut(b, "))")
+        return SirErr.Ok
+    }
+    if op == SirOp.Min || op == SirOp.Max {
+        let fnName = if op == SirOp.Min {
+            "min"
+        } else {
+            "max"
+        }
+        if kdIsVecLike(m, inst.ty) {
+            let w = kdTypeWidth(m, inst.ty)
+            let err = kdPutType(b, m, inst.ty)
+            if err != SirErr.Ok {
+                return err
+            }
+            kdPut(b, ".{ ")
+            for c in 0..w as usize {
+                if c > 0 {
+                    kdPut(b, ", ")
+                }
+                let cn = wgCompName(c as u32)
+                kdPut(b, cn)
+                kdPut(b, ": ")
+                kdPut(b, fnName)
+                kdPut(b, "(")
+                let e1 = kdPutInstRef(b, m, a)
+                if e1 != SirErr.Ok {
+                    return e1
+                }
+                kdPut(b, ".")
+                kdPut(b, cn)
+                kdPut(b, ", ")
+                let e2 = kdPutInstRef(b, m, bArg)
+                if e2 != SirErr.Ok {
+                    return e2
+                }
+                kdPut(b, ".")
+                kdPut(b, cn)
+                kdPut(b, ")")
+            }
+            kdPut(b, " }")
+            return SirErr.Ok
+        }
+        kdPut(b, fnName)
+        kdPut(b, "(")
+        let e1 = kdPutInstRef(b, m, a)
+        if e1 != SirErr.Ok {
+            return e1
+        }
+        kdPut(b, ", ")
+        let e2 = kdPutInstRef(b, m, bArg)
+        if e2 != SirErr.Ok {
+            return e2
+        }
+        kdPut(b, ")")
+        return SirErr.Ok
+    }
+    if op == SirOp.Clamp {
+        if kdIsVecLike(m, inst.ty) {
+            return kdPutVecTri(b, m, inst.ty, op, a, bArg, cArg)
+        }
+        let resTy = m.types[inst.ty as usize]
+        if sirScalarIsFloat(resTy.scalar) {
+            kdPut(b, "kdClamp(")
+        } else if sirScalarIsSigned(resTy.scalar) {
+            kdPut(b, "kdClampI(")
+        } else {
+            kdPut(b, "kdClampU(")
+        }
+        let e1 = kdPutInstRef(b, m, a)
+        if e1 != SirErr.Ok {
+            return e1
+        }
+        kdPut(b, ", ")
+        let e2 = kdPutInstRef(b, m, bArg)
+        if e2 != SirErr.Ok {
+            return e2
+        }
+        kdPut(b, ", ")
+        let e3 = kdPutInstRef(b, m, cArg)
+        if e3 != SirErr.Ok {
+            return e3
+        }
+        kdPut(b, ")")
+        return SirErr.Ok
+    }
+    if op == SirOp.Mix {
+        if kdIsVecLike(m, inst.ty) {
+            return kdPutVecTri(b, m, inst.ty, op, a, bArg, cArg)
+        }
+        kdPut(b, "kdMix(")
+        let e1 = kdPutInstRef(b, m, a)
+        if e1 != SirErr.Ok {
+            return e1
+        }
+        kdPut(b, ", ")
+        let e2 = kdPutInstRef(b, m, bArg)
+        if e2 != SirErr.Ok {
+            return e2
+        }
+        kdPut(b, ", ")
+        let e3 = kdPutInstRef(b, m, cArg)
+        if e3 != SirErr.Ok {
+            return e3
+        }
+        kdPut(b, ")")
+        return SirErr.Ok
+    }
+    if op == SirOp.Fma {
+        if kdIsVecLike(m, inst.ty) {
+            return kdPutVecTri(b, m, inst.ty, op, a, bArg, cArg)
+        }
+        kdPut(b, "((")
+        let e1 = kdPutInstRef(b, m, a)
+        if e1 != SirErr.Ok {
+            return e1
+        }
+        kdPut(b, ") * (")
+        let e2 = kdPutInstRef(b, m, bArg)
+        if e2 != SirErr.Ok {
+            return e2
+        }
+        kdPut(b, ") + (")
+        let e3 = kdPutInstRef(b, m, cArg)
+        if e3 != SirErr.Ok {
+            return e3
+        }
+        kdPut(b, "))")
+        return SirErr.Ok
+    }
+    if op == SirOp.Call {
+        kdPut(b, m.funcs[inst.imm as usize].name)
+        kdPut(b, "(")
+        for k in 0..inst.argCount as usize {
+            if k > 0 {
+                kdPut(b, ", ")
+            }
+            let e2 = kdPutInstRef(b, m, m.args[(inst.argStart as usize) + k])
+            if e2 != SirErr.Ok {
+                return e2
+            }
+        }
+        kdPut(b, ")")
+        return SirErr.Ok
+    }
+    if op == SirOp.Mul {
+        let aTyIdx = m.insts[a as usize].ty
+        let bTyIdx = m.insts[bArg as usize].ty
+        if kdIsMatLike(m, aTyIdx) && kdIsVecLike(m, bTyIdx) {
+            let cols = kdTypeWidth(m, aTyIdx)
+            if cols < 2 || cols > 4 || cols != kdTypeRows(m, aTyIdx) {
+                return SirErr.BadRef
+            }
+            kdPut(b, "kdMat")
+            kdPutU32(b, cols as u32)
+            kdPut(b, "MulVec")
+            kdPutU32(b, cols as u32)
+            kdPut(b, "(")
+            let e1 = kdPutInstRef(b, m, a)
+            if e1 != SirErr.Ok {
+                return e1
+            }
+            kdPut(b, ", ")
+            let e2 = kdPutInstRef(b, m, bArg)
+            if e2 != SirErr.Ok {
+                return e2
+            }
+            kdPut(b, ")")
+            return SirErr.Ok
+        }
+        if kdIsMatLike(m, aTyIdx) && kdIsMatLike(m, bTyIdx) {
+            return SirErr.BadRef
+        }
+        if kdIsVecLike(m, aTyIdx) && kdIsMatLike(m, bTyIdx) {
+            return SirErr.BadRef
+        }
+    }
+    if kdIsVecLike(m, inst.ty) && (op == SirOp.Add || op == SirOp.Sub || op == SirOp.Mul || op == SirOp.Div || op == SirOp.Mod || op == SirOp.BitAnd || op == SirOp.BitOr || op == SirOp.BitXor || op == SirOp.Shl || op == SirOp.Shr) {
+        return kdPutVecBin(b, m, inst.ty, op, a, bArg)
+    }
+    if op == SirOp.Mod && sirScalarIsFloat(m.types[m.insts[a as usize].ty as usize].scalar) {
+        kdPut(b, "kdFmod(")
+        let e1 = kdPutInstRef(b, m, a)
+        if e1 != SirErr.Ok {
+            return e1
+        }
+        kdPut(b, ", ")
+        let e2 = kdPutInstRef(b, m, bArg)
+        if e2 != SirErr.Ok {
+            return e2
+        }
+        kdPut(b, ")")
+        return SirErr.Ok
+    }
+    if wgIsBinOp(op) {
+        kdPut(b, "(")
+        let e1 = kdPutInstRef(b, m, a)
+        if e1 != SirErr.Ok {
+            return e1
+        }
+        kdPut(b, " ")
+        kdPut(b, wgBinOpStr(op))
+        kdPut(b, " ")
+        if op == SirOp.Shl || op == SirOp.Shr {
+            kdPut(b, "(")
+            let e2 = kdPutInstRef(b, m, bArg)
+            if e2 != SirErr.Ok {
+                return e2
+            }
+            kdPut(b, ") as u32")
+        } else {
+            let e2 = kdPutInstRef(b, m, bArg)
+            if e2 != SirErr.Ok {
+                return e2
+            }
+        }
+        kdPut(b, ")")
+        return SirErr.Ok
+    }
+    return SirErr.BadRef
+}
+
+func kdEmitPhiCopies(b: &mut KdBuf, m: &SirModule, fromBlk: u32, toBlk: u32, depth: u32) -> SirErr {
+    if toBlk >= m.blockCount {
+        return SirErr.Ok
+    }
+    let tb = m.blocks[toBlk as usize]
+    var count: u32 = 0
+    for ii in 0..tb.instCount as usize {
+        let iIdx = (tb.firstInst as usize) + ii
+        let inst = m.insts[iIdx]
+        if inst.op != SirOp.Phi {
+            break
+        }
+        var k: u32 = 0
+        while k < inst.argCount {
+            if m.args[(inst.argStart + k + 1) as usize] == fromBlk {
+                kdIndent(b, depth)
+                kdPut(b, "let phi_t_")
+                kdPutU32(b, count)
+                kdPut(b, "_")
+                kdPutU32(b, iIdx as u32)
+                kdPut(b, ": ")
+                let e1 = kdPutType(b, m, inst.ty)
+                if e1 != SirErr.Ok {
+                    return e1
+                }
+                kdPut(b, " = ")
+                let e2 = kdPutInstRef(b, m, m.args[(inst.argStart + k) as usize])
+                if e2 != SirErr.Ok {
+                    return e2
+                }
+                kdPut(b, "\n")
+                count += 1
+                break
+            }
+            k += 2
+        }
+    }
+    var idx2: u32 = 0
+    for ii in 0..tb.instCount as usize {
+        let iIdx = (tb.firstInst as usize) + ii
+        let inst = m.insts[iIdx]
+        if inst.op != SirOp.Phi {
+            break
+        }
+        var k: u32 = 0
+        while k < inst.argCount {
+            if m.args[(inst.argStart + k + 1) as usize] == fromBlk {
+                kdIndent(b, depth)
+                kdPut(b, "v_")
+                kdPutU32(b, iIdx as u32)
+                kdPut(b, " = phi_t_")
+                kdPutU32(b, idx2)
+                kdPut(b, "_")
+                kdPutU32(b, iIdx as u32)
+                kdPut(b, "\n")
+                idx2 += 1
+                break
+            }
+            k += 2
+        }
+    }
+    return SirErr.Ok
+}
+
+func kdEmitBlockInsts(b: &mut KdBuf, m: &SirModule, ctx: &WgCtx, blkIdx: u32, depth: u32) -> SirErr {
+    let blk = m.blocks[blkIdx as usize]
+    for ii in 0..blk.instCount as usize {
+        let iIdx = (blk.firstInst as usize) + ii
+        let inst = m.insts[iIdx]
+        let op = inst.op
+        if op == SirOp.Phi || op == SirOp.Const || wgIsAddrExpr(op) || op == SirOp.SpaceCast || op == SirOp.SelectionMerge || op == SirOp.LoopMerge || sirOpIsTerminator(op) {
+            continue
+        }
+        // Single-threaded CPU reference cannot model workgroup barriers.
+        if op == SirOp.Barrier {
+            return SirErr.BadRef
+        }
+        if op == SirOp.Store {
+            kdIndent(b, depth)
+            let e1 = kdPutAddr(b, m, m.args[inst.argStart as usize])
+            if e1 != SirErr.Ok {
+                return e1
+            }
+            kdPut(b, " = ")
+            let e2 = kdPutInstRef(b, m, m.args[(inst.argStart + 1) as usize])
+            if e2 != SirErr.Ok {
+                return e2
+            }
+            kdPut(b, "\n")
+            continue
+        }
+        kdIndent(b, depth)
+        if ctx.hoist[iIdx] {
+            kdPut(b, "v_")
+            kdPutU32(b, iIdx as u32)
+            kdPut(b, " = ")
+        } else {
+            kdPut(b, "let v_")
+            kdPutU32(b, iIdx as u32)
+            kdPut(b, ": ")
+            let e1 = kdPutType(b, m, inst.ty)
+            if e1 != SirErr.Ok {
+                return e1
+            }
+            kdPut(b, " = ")
+        }
+        let e2 = kdPutInstExpr(b, m, iIdx as u32)
+        if e2 != SirErr.Ok {
+            return e2
+        }
+        kdPut(b, "\n")
+    }
+    return SirErr.Ok
+}
+
+func kdEmitRegion(b: &mut KdBuf, m: &SirModule, ctx: &mut WgCtx, startBlk: u32, stopBlk: u32, loopHdr: u32, loopCont: u32, loopExit: u32, retTyIdx: u32, depth: u32) -> SirErr {
+    if depth > KdMaxDepth || startBlk >= m.blockCount || startBlk == stopBlk {
+        return SirErr.Ok
+    }
+    var cur = startBlk
+    var steps: u32 = 0
+    while cur < m.blockCount && cur != stopBlk && steps < 128 {
+        steps += 1
+        let blk = m.blocks[cur as usize]
+        if blk.instCount == 0 {
+            return SirErr.Ok
+        }
+        var mergeBlk: u32 = SirNoRef
+        var contBlk: u32 = SirNoRef
+        var isSel = false
+        var isLoop = false
+        if blk.instCount >= 2 {
+            let prev = m.insts[(blk.firstInst + blk.instCount - 2) as usize]
+            if prev.op == SirOp.SelectionMerge {
+                isSel = true
+                mergeBlk = prev.imm
+            } else if prev.op == SirOp.LoopMerge {
+                isLoop = true
+                mergeBlk = prev.imm
+                contBlk = prev.aux
+            }
+        }
+        let term = m.insts[(blk.firstInst + blk.instCount - 1) as usize]
+        if isLoop {
+            kdIndent(b, depth)
+            kdPut(b, "while true {\n")
+            let e0 = kdEmitBlockInsts(b, m, ctx, cur, depth + 1)
+            if e0 != SirErr.Ok {
+                return e0
+            }
+            if term.op == SirOp.BranchCond {
+                let condRef = m.args[term.argStart as usize]
+                let tBlk = term.imm
+                let fBlk = term.aux
+                if fBlk == mergeBlk {
+                    kdIndent(b, depth + 1)
+                    kdPut(b, "if !(")
+                    let ec = kdPutInstRef(b, m, condRef)
+                    if ec != SirErr.Ok {
+                        return ec
+                    }
+                    kdPut(b, ") {\n")
+                    let ep1 = kdEmitPhiCopies(b, m, cur, fBlk, depth + 2)
+                    if ep1 != SirErr.Ok {
+                        return ep1
+                    }
+                    kdIndent(b, depth + 2)
+                    kdPut(b, "break\n")
+                    kdIndent(b, depth + 1)
+                    kdPut(b, "}\n")
+                    let ep2 = kdEmitPhiCopies(b, m, cur, tBlk, depth + 1)
+                    if ep2 != SirErr.Ok {
+                        return ep2
+                    }
+                    let er = kdEmitRegion(b, m, ctx, tBlk, contBlk, cur, contBlk, mergeBlk, retTyIdx, depth + 1)
+                    if er != SirErr.Ok {
+                        return er
+                    }
+                } else {
+                    kdIndent(b, depth + 1)
+                    kdPut(b, "if ")
+                    let ec = kdPutInstRef(b, m, condRef)
+                    if ec != SirErr.Ok {
+                        return ec
+                    }
+                    kdPut(b, " {\n")
+                    let ep1 = kdEmitPhiCopies(b, m, cur, tBlk, depth + 2)
+                    if ep1 != SirErr.Ok {
+                        return ep1
+                    }
+                    kdIndent(b, depth + 2)
+                    kdPut(b, "break\n")
+                    kdIndent(b, depth + 1)
+                    kdPut(b, "}\n")
+                    let ep2 = kdEmitPhiCopies(b, m, cur, fBlk, depth + 1)
+                    if ep2 != SirErr.Ok {
+                        return ep2
+                    }
+                    let er = kdEmitRegion(b, m, ctx, fBlk, contBlk, cur, contBlk, mergeBlk, retTyIdx, depth + 1)
+                    if er != SirErr.Ok {
+                        return er
+                    }
+                }
+            } else if term.op == SirOp.Branch {
+                let ep = kdEmitPhiCopies(b, m, cur, term.imm, depth + 1)
+                if ep != SirErr.Ok {
+                    return ep
+                }
+                let er = kdEmitRegion(b, m, ctx, term.imm, contBlk, cur, contBlk, mergeBlk, retTyIdx, depth + 1)
+                if er != SirErr.Ok {
+                    return er
+                }
+            }
+            if contBlk != SirNoRef && contBlk < m.blockCount && contBlk != cur {
+                let er = kdEmitRegion(b, m, ctx, contBlk, cur, cur, contBlk, mergeBlk, retTyIdx, depth + 1)
+                if er != SirErr.Ok {
+                    return er
+                }
+            }
+            kdIndent(b, depth)
+            kdPut(b, "}\n")
+            cur = mergeBlk
+            continue
+        }
+        let eb = kdEmitBlockInsts(b, m, ctx, cur, depth)
+        if eb != SirErr.Ok {
+            return eb
+        }
+        if isSel && term.op == SirOp.BranchCond {
+            let condRef = m.args[term.argStart as usize]
+            let tBlk = term.imm
+            let fBlk = term.aux
+            if tBlk == mergeBlk && fBlk == mergeBlk {
+                let ep = kdEmitPhiCopies(b, m, cur, mergeBlk, depth)
+                if ep != SirErr.Ok {
+                    return ep
+                }
+            } else if fBlk == mergeBlk {
+                kdIndent(b, depth)
+                kdPut(b, "if ")
+                let ec = kdPutInstRef(b, m, condRef)
+                if ec != SirErr.Ok {
+                    return ec
+                }
+                kdPut(b, " {\n")
+                let ep1 = kdEmitPhiCopies(b, m, cur, tBlk, depth + 1)
+                if ep1 != SirErr.Ok {
+                    return ep1
+                }
+                let er = kdEmitRegion(b, m, ctx, tBlk, mergeBlk, loopHdr, loopCont, loopExit, retTyIdx, depth + 1)
+                if er != SirErr.Ok {
+                    return er
+                }
+                kdIndent(b, depth)
+                kdPut(b, "}")
+                if wgHasPhiFrom(m, cur, fBlk) {
+                    kdPut(b, " else {\n")
+                    let ep2 = kdEmitPhiCopies(b, m, cur, fBlk, depth + 1)
+                    if ep2 != SirErr.Ok {
+                        return ep2
+                    }
+                    kdIndent(b, depth)
+                    kdPut(b, "}")
+                }
+                kdPut(b, "\n")
+            } else if tBlk == mergeBlk {
+                kdIndent(b, depth)
+                kdPut(b, "if !(")
+                let ec = kdPutInstRef(b, m, condRef)
+                if ec != SirErr.Ok {
+                    return ec
+                }
+                kdPut(b, ") {\n")
+                let ep1 = kdEmitPhiCopies(b, m, cur, fBlk, depth + 1)
+                if ep1 != SirErr.Ok {
+                    return ep1
+                }
+                let er = kdEmitRegion(b, m, ctx, fBlk, mergeBlk, loopHdr, loopCont, loopExit, retTyIdx, depth + 1)
+                if er != SirErr.Ok {
+                    return er
+                }
+                kdIndent(b, depth)
+                kdPut(b, "}")
+                if wgHasPhiFrom(m, cur, tBlk) {
+                    kdPut(b, " else {\n")
+                    let ep2 = kdEmitPhiCopies(b, m, cur, tBlk, depth + 1)
+                    if ep2 != SirErr.Ok {
+                        return ep2
+                    }
+                    kdIndent(b, depth)
+                    kdPut(b, "}")
+                }
+                kdPut(b, "\n")
+            } else {
+                kdIndent(b, depth)
+                kdPut(b, "if ")
+                let ec = kdPutInstRef(b, m, condRef)
+                if ec != SirErr.Ok {
+                    return ec
+                }
+                kdPut(b, " {\n")
+                let ep1 = kdEmitPhiCopies(b, m, cur, tBlk, depth + 1)
+                if ep1 != SirErr.Ok {
+                    return ep1
+                }
+                let er1 = kdEmitRegion(b, m, ctx, tBlk, mergeBlk, loopHdr, loopCont, loopExit, retTyIdx, depth + 1)
+                if er1 != SirErr.Ok {
+                    return er1
+                }
+                kdIndent(b, depth)
+                kdPut(b, "} else {\n")
+                let ep2 = kdEmitPhiCopies(b, m, cur, fBlk, depth + 1)
+                if ep2 != SirErr.Ok {
+                    return ep2
+                }
+                let er2 = kdEmitRegion(b, m, ctx, fBlk, mergeBlk, loopHdr, loopCont, loopExit, retTyIdx, depth + 1)
+                if er2 != SirErr.Ok {
+                    return er2
+                }
+                kdIndent(b, depth)
+                kdPut(b, "}\n")
+            }
+            cur = mergeBlk
+            continue
+        }
+        if term.op == SirOp.BranchCond {
+            return SirErr.BadRef
+        }
+        if term.op == SirOp.Branch {
+            let tgt = term.imm
+            let ep = kdEmitPhiCopies(b, m, cur, tgt, depth)
+            if ep != SirErr.Ok {
+                return ep
+            }
+            if tgt == stopBlk || tgt == loopHdr || tgt == loopCont {
+                return SirErr.Ok
+            }
+            if tgt == loopExit {
+                kdIndent(b, depth)
+                kdPut(b, "break\n")
+                return SirErr.Ok
+            }
+            cur = tgt
+            continue
+        }
+        if term.op == SirOp.ReturnVoid {
+            kdIndent(b, depth)
+            kdPut(b, "return\n")
+            return SirErr.Ok
+        }
+        if term.op == SirOp.Return {
+            kdIndent(b, depth)
+            kdPut(b, "return ")
+            let err = kdPutInstRef(b, m, m.args[term.argStart as usize])
+            if err != SirErr.Ok {
+                return err
+            }
+            kdPut(b, "\n")
+            return SirErr.Ok
+        }
+        if term.op == SirOp.Unreachable {
+            kdIndent(b, depth)
+            let rt = m.types[retTyIdx as usize]
+            if rt.kind == SirTypeKind.Scalar && rt.scalar == SirScalar.Void {
+                kdPut(b, "return\n")
+            } else {
+                kdPut(b, "return ")
+                let ez = kdPutZero(b, m, retTyIdx)
+                if ez != SirErr.Ok {
+                    return ez
+                }
+                kdPut(b, "\n")
+            }
+            return SirErr.Ok
+        }
+        return SirErr.BadRef
+    }
+    return SirErr.Ok
+}
+
+func kdEmitStructDeps(b: &mut KdBuf, m: &SirModule, tyIdx: u32, emitted: &mut [128]bool, visiting: &mut [128]bool, depth: u32) -> SirErr {
+    if tyIdx >= m.typeCount || depth > 16 {
+        return SirErr.Ok
+    }
+    let t = m.types[tyIdx as usize]
+    let pk = sirPhysKind(t.kind)
+    if pk == SirTypeKind.Array || pk == SirTypeKind.RuntimeArray || pk == SirTypeKind.Pointer {
+        return kdEmitStructDeps(b, m, t.elem, emitted, visiting, depth + 1)
+    }
+    if pk != SirTypeKind.Struct {
+        return SirErr.Ok
+    }
+    let sIdx = tyIdx as usize
+    if emitted[sIdx] {
+        return SirErr.Ok
+    }
+    if visiting[sIdx] {
+        return SirErr.BadRef
+    }
+    visiting[sIdx] = true
+    if !sirSliceInBounds(t.memberStart, t.memberCount, m.memberCount) {
+        return SirErr.BadRef
+    }
+    for mi in 0..t.memberCount as usize {
+        let err = kdEmitStructDeps(b, m, m.members[(t.memberStart as usize) + mi].ty, emitted, visiting, depth + 1)
+        if err != SirErr.Ok {
+            return err
+        }
+    }
+    visiting[sIdx] = false
+    emitted[sIdx] = true
+    if msIsWrapperRuntimeArray(m, tyIdx) {
+        return SirErr.Ok
+    }
+    kdPut(b, "struct SirStruct")
+    kdPutU32(b, tyIdx)
+    kdPut(b, " {\n")
+    for mi in 0..t.memberCount as usize {
+        let mem = m.members[(t.memberStart as usize) + mi]
+        kdPut(b, "    ")
+        kdPut(b, mem.name)
+        kdPut(b, ": ")
+        let err = kdPutType(b, m, mem.ty)
+        if err != SirErr.Ok {
+            return err
+        }
+        kdPut(b, ",\n")
+    }
+    kdPut(b, "}\n\n")
+    return SirErr.Ok
+}
+
+func kdNeedsStdMath(m: &SirModule) -> bool {
+    for i in 0..m.instCount as usize {
+        let op = m.insts[i].op
+        if op == SirOp.Log || op == SirOp.Pow {
+            return true
+        }
+        if op == SirOp.ColorConvert {
+            let srcIdx = m.args[m.insts[i].argStart as usize]
+            let srcTy = m.types[m.insts[srcIdx as usize].ty as usize]
+            let dstTy = m.types[m.insts[i].ty as usize]
+            if srcTy.space != dstTy.space && (srcTy.space == SirSpace.Srgb || dstTy.space == SirSpace.Srgb) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// 4th backend: Deterministic SIR -> pure Kuda f64 CPU reference emitter.
+func EmitKudaF64(m: &SirModule, mut out: []mut u8) -> usize ! SirErr {
+    let diag = SirVerify(m)
+    guard diag.ok else {
+        fail SirErr.BadRef
+    }
+    var b = KdBuf.{ data: out, len: 0, overflow: false }
+    let needSMath = kdNeedsStdMath(m)
+    kdPut(&mut b, "pkg main\n\n")
+    if needSMath {
+        kdPut(&mut b, "import std.math as smath\n\n")
+    }
+    kdPut(&mut b, "// Generated from SirModule by selena_compiler EmitKudaF64.\n")
+    kdPut(&mut b, "struct KdVec2 { x: f64, y: f64 }\n")
+    kdPut(&mut b, "struct KdVec3 { x: f64, y: f64, z: f64 }\n")
+    kdPut(&mut b, "struct KdVec4 { x: f64, y: f64, z: f64, w: f64 }\n")
+    kdPut(&mut b, "struct KdVec2U { x: u32, y: u32 }\n")
+    kdPut(&mut b, "struct KdVec3U { x: u32, y: u32, z: u32 }\n")
+    kdPut(&mut b, "struct KdVec4U { x: u32, y: u32, z: u32, w: u32 }\n")
+    kdPut(&mut b, "struct KdVec2I { x: i32, y: i32 }\n")
+    kdPut(&mut b, "struct KdVec3I { x: i32, y: i32, z: i32 }\n")
+    kdPut(&mut b, "struct KdVec4I { x: i32, y: i32, z: i32, w: i32 }\n")
+    kdPut(&mut b, "struct KdVec2B { x: bool, y: bool }\n")
+    kdPut(&mut b, "struct KdVec3B { x: bool, y: bool, z: bool }\n")
+    kdPut(&mut b, "struct KdVec4B { x: bool, y: bool, z: bool, w: bool }\n")
+    kdPut(&mut b, "struct KdMat2 { c0: KdVec2, c1: KdVec2 }\n")
+    kdPut(&mut b, "struct KdMat3 { c0: KdVec3, c1: KdVec3, c2: KdVec3 }\n")
+    kdPut(&mut b, "struct KdMat4 { c0: KdVec4, c1: KdVec4, c2: KdVec4, c3: KdVec4 }\n\n")
+    kdPut(&mut b, "func kdFmod(a: f64, b: f64) -> f64 { return a - b * math.trunc(a / b) }\n")
+    kdPut(&mut b, "func kdAbsI32(x: i32) -> i32 {\n    if x < 0i32 { return -x }\n    return x\n}\n")
+    kdPut(&mut b, "func kdClamp(x: f64, lo: f64, hi: f64) -> f64 {\n")
+    kdPut(&mut b, "    if x < lo { return lo }\n")
+    kdPut(&mut b, "    if x > hi { return hi }\n")
+    kdPut(&mut b, "    return x\n")
+    kdPut(&mut b, "}\n")
+    kdPut(&mut b, "func kdClampI(x: i32, lo: i32, hi: i32) -> i32 {\n")
+    kdPut(&mut b, "    if x < lo { return lo }\n")
+    kdPut(&mut b, "    if x > hi { return hi }\n")
+    kdPut(&mut b, "    return x\n")
+    kdPut(&mut b, "}\n")
+    kdPut(&mut b, "func kdClampU(x: u32, lo: u32, hi: u32) -> u32 {\n")
+    kdPut(&mut b, "    if x < lo { return lo }\n")
+    kdPut(&mut b, "    if x > hi { return hi }\n")
+    kdPut(&mut b, "    return x\n")
+    kdPut(&mut b, "}\n")
+    kdPut(&mut b, "func kdMix(a: f64, b: f64, t: f64) -> f64 { return a * (1.0 - t) + b * t }\n")
+    kdPut(&mut b, "func kdDot2(a: KdVec2, b: KdVec2) -> f64 { return a.x * b.x + a.y * b.y }\n")
+    kdPut(&mut b, "func kdDot3(a: KdVec3, b: KdVec3) -> f64 { return a.x * b.x + a.y * b.y + a.z * b.z }\n")
+    kdPut(&mut b, "func kdDot4(a: KdVec4, b: KdVec4) -> f64 { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }\n")
+    kdPut(&mut b, "func kdCross3(a: KdVec3, b: KdVec3) -> KdVec3 {\n")
+    kdPut(&mut b, "    return KdVec3.{ x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }\n")
+    kdPut(&mut b, "}\n")
+    kdPut(&mut b, "func kdNorm2(v: KdVec2) -> KdVec2 {\n")
+    kdPut(&mut b, "    let l = math.sqrt(kdDot2(v, v))\n")
+    kdPut(&mut b, "    if l == 0.0 { return KdVec2.{ x: 0.0, y: 0.0 } }\n")
+    kdPut(&mut b, "    return KdVec2.{ x: v.x / l, y: v.y / l }\n")
+    kdPut(&mut b, "}\n")
+    kdPut(&mut b, "func kdNorm3(v: KdVec3) -> KdVec3 {\n")
+    kdPut(&mut b, "    let l = math.sqrt(kdDot3(v, v))\n")
+    kdPut(&mut b, "    if l == 0.0 { return KdVec3.{ x: 0.0, y: 0.0, z: 0.0 } }\n")
+    kdPut(&mut b, "    return KdVec3.{ x: v.x / l, y: v.y / l, z: v.z / l }\n")
+    kdPut(&mut b, "}\n")
+    kdPut(&mut b, "func kdNorm4(v: KdVec4) -> KdVec4 {\n")
+    kdPut(&mut b, "    let l = math.sqrt(kdDot4(v, v))\n")
+    kdPut(&mut b, "    if l == 0.0 { return KdVec4.{ x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }\n")
+    kdPut(&mut b, "    return KdVec4.{ x: v.x / l, y: v.y / l, z: v.z / l, w: v.w / l }\n")
+    kdPut(&mut b, "}\n")
+    kdPut(&mut b, "func kdMat2MulVec2(m: KdMat2, v: KdVec2) -> KdVec2 {\n")
+    kdPut(&mut b, "    return KdVec2.{ x: m.c0.x * v.x + m.c1.x * v.y, y: m.c0.y * v.x + m.c1.y * v.y }\n")
+    kdPut(&mut b, "}\n")
+    kdPut(&mut b, "func kdMat3MulVec3(m: KdMat3, v: KdVec3) -> KdVec3 {\n")
+    kdPut(&mut b, "    return KdVec3.{\n")
+    kdPut(&mut b, "        x: m.c0.x * v.x + m.c1.x * v.y + m.c2.x * v.z,\n")
+    kdPut(&mut b, "        y: m.c0.y * v.x + m.c1.y * v.y + m.c2.y * v.z,\n")
+    kdPut(&mut b, "        z: m.c0.z * v.x + m.c1.z * v.y + m.c2.z * v.z,\n")
+    kdPut(&mut b, "    }\n")
+    kdPut(&mut b, "}\n")
+    kdPut(&mut b, "func kdMat4MulVec4(m: KdMat4, v: KdVec4) -> KdVec4 {\n")
+    kdPut(&mut b, "    return KdVec4.{\n")
+    kdPut(&mut b, "        x: m.c0.x * v.x + m.c1.x * v.y + m.c2.x * v.z + m.c3.x * v.w,\n")
+    kdPut(&mut b, "        y: m.c0.y * v.x + m.c1.y * v.y + m.c2.y * v.z + m.c3.y * v.w,\n")
+    kdPut(&mut b, "        z: m.c0.z * v.x + m.c1.z * v.y + m.c2.z * v.z + m.c3.z * v.w,\n")
+    kdPut(&mut b, "        w: m.c0.w * v.x + m.c1.w * v.y + m.c2.w * v.z + m.c3.w * v.w,\n")
+    kdPut(&mut b, "    }\n")
+    kdPut(&mut b, "}\n")
+    kdPut(&mut b, "func kdTransformPos(m: KdMat4, p: KdVec3) -> KdVec3 {\n")
+    kdPut(&mut b, "    let r = kdMat4MulVec4(m, KdVec4.{ x: p.x, y: p.y, z: p.z, w: 1.0 })\n")
+    kdPut(&mut b, "    return KdVec3.{ x: r.x, y: r.y, z: r.z }\n")
+    kdPut(&mut b, "}\n")
+    kdPut(&mut b, "func kdTransformDir(m: KdMat4, d: KdVec3) -> KdVec3 {\n")
+    kdPut(&mut b, "    let r = kdMat4MulVec4(m, KdVec4.{ x: d.x, y: d.y, z: d.z, w: 0.0 })\n")
+    kdPut(&mut b, "    return KdVec3.{ x: r.x, y: r.y, z: r.z }\n")
+    kdPut(&mut b, "}\n")
+    kdPut(&mut b, "func kdTransformNormal(m: KdMat4, n: KdVec3) -> KdVec3 {\n")
+    kdPut(&mut b, "    let c0 = KdVec3.{ x: m.c0.x, y: m.c0.y, z: m.c0.z }\n")
+    kdPut(&mut b, "    let c1 = KdVec3.{ x: m.c1.x, y: m.c1.y, z: m.c1.z }\n")
+    kdPut(&mut b, "    let c2 = KdVec3.{ x: m.c2.x, y: m.c2.y, z: m.c2.z }\n")
+    kdPut(&mut b, "    let r0 = kdCross3(c1, c2)\n")
+    kdPut(&mut b, "    let r1 = kdCross3(c2, c0)\n")
+    kdPut(&mut b, "    let r2 = kdCross3(c0, c1)\n")
+    kdPut(&mut b, "    let det = kdDot3(c0, r0)\n")
+    kdPut(&mut b, "    if math.abs(det) <= 0.00000001 { return KdVec3.{ x: 0.0, y: 0.0, z: 0.0 } }\n")
+    kdPut(&mut b, "    let cof = KdMat3.{ c0: r0, c1: r1, c2: r2 }\n")
+    kdPut(&mut b, "    let raw = kdMat3MulVec3(cof, n)\n")
+    kdPut(&mut b, "    let scaled = KdVec3.{ x: raw.x / det, y: raw.y / det, z: raw.z / det }\n")
+    kdPut(&mut b, "    let l = math.sqrt(kdDot3(scaled, scaled))\n")
+    kdPut(&mut b, "    if l <= 0.00000001 { return KdVec3.{ x: 0.0, y: 0.0, z: 0.0 } }\n")
+    kdPut(&mut b, "    return KdVec3.{ x: scaled.x / l, y: scaled.y / l, z: scaled.z / l }\n")
+    kdPut(&mut b, "}\n")
+    if needSMath {
+        kdPut(&mut b, "func kdSrgbToLinCh(x: f64) -> f64 {\n")
+        kdPut(&mut b, "    let c = kdClamp(x, 0.0, 1.0)\n")
+        kdPut(&mut b, "    if c <= 0.04045 { return c * 0.0773993808 }\n")
+        kdPut(&mut b, "    return math.exp(2.4 * smath.LogF64((c + 0.055) * 0.9478672986))\n")
+        kdPut(&mut b, "}\n")
+        kdPut(&mut b, "func kdLinToSrgbCh(x: f64) -> f64 {\n")
+        kdPut(&mut b, "    let c = kdClamp(x, 0.0, 1.0)\n")
+        kdPut(&mut b, "    if c <= 0.0031308 { return c * 12.92 }\n")
+        kdPut(&mut b, "    return math.exp(0.416666667 * smath.LogF64(max(c, 0.0031308))) * 1.055 - 0.055\n")
+        kdPut(&mut b, "}\n")
+        kdPut(&mut b, "func kdSrgbToLinear(c: KdVec3) -> KdVec3 {\n")
+        kdPut(&mut b, "    return KdVec3.{ x: kdSrgbToLinCh(c.x), y: kdSrgbToLinCh(c.y), z: kdSrgbToLinCh(c.z) }\n")
+        kdPut(&mut b, "}\n")
+        kdPut(&mut b, "func kdLinearToSrgb(c: KdVec3) -> KdVec3 {\n")
+        kdPut(&mut b, "    return KdVec3.{ x: kdLinToSrgbCh(c.x), y: kdLinToSrgbCh(c.y), z: kdLinToSrgbCh(c.z) }\n")
+        kdPut(&mut b, "}\n")
+    }
+    kdPut(&mut b, "func kdAcesToLinear(c: KdVec3) -> KdVec3 {\n")
+    kdPut(&mut b, "    return KdVec3.{\n")
+    kdPut(&mut b, "        x: 1.705051 * c.x + -0.621792 * c.y + -0.083259 * c.z,\n")
+    kdPut(&mut b, "        y: -0.130256 * c.x + 1.140805 * c.y + -0.010548 * c.z,\n")
+    kdPut(&mut b, "        z: -0.024003 * c.x + -0.128969 * c.y + 1.152972 * c.z,\n")
+    kdPut(&mut b, "    }\n")
+    kdPut(&mut b, "}\n")
+    kdPut(&mut b, "func kdLinearToAces(c: KdVec3) -> KdVec3 {\n")
+    kdPut(&mut b, "    return KdVec3.{\n")
+    kdPut(&mut b, "        x: 0.613097 * c.x + 0.339523 * c.y + 0.047379 * c.z,\n")
+    kdPut(&mut b, "        y: 0.070194 * c.x + 0.916354 * c.y + 0.013452 * c.z,\n")
+    kdPut(&mut b, "        z: 0.020616 * c.x + 0.109570 * c.y + 0.869815 * c.z,\n")
+    kdPut(&mut b, "    }\n")
+    kdPut(&mut b, "}\n")
+    kdPut(&mut b, "func kdRec2020ToLinear(c: KdVec3) -> KdVec3 {\n")
+    kdPut(&mut b, "    return KdVec3.{\n")
+    kdPut(&mut b, "        x: 1.660491 * c.x + -0.587641 * c.y + -0.072850 * c.z,\n")
+    kdPut(&mut b, "        y: -0.124550 * c.x + 1.132900 * c.y + -0.008349 * c.z,\n")
+    kdPut(&mut b, "        z: -0.018151 * c.x + -0.100579 * c.y + 1.118730 * c.z,\n")
+    kdPut(&mut b, "    }\n")
+    kdPut(&mut b, "}\n")
+    kdPut(&mut b, "func kdLinearToRec2020(c: KdVec3) -> KdVec3 {\n")
+    kdPut(&mut b, "    return KdVec3.{\n")
+    kdPut(&mut b, "        x: 0.627404 * c.x + 0.329283 * c.y + 0.043313 * c.z,\n")
+    kdPut(&mut b, "        y: 0.069097 * c.x + 0.919540 * c.y + 0.011362 * c.z,\n")
+    kdPut(&mut b, "        z: 0.016391 * c.x + 0.088013 * c.y + 0.895595 * c.z,\n")
+    kdPut(&mut b, "    }\n")
+    kdPut(&mut b, "}\n\n")
+    // Emit non-wrapper struct types transitively in dependency order.
+    var emittedStruct: [128]bool
+    var visitingStruct: [128]bool
+    for gi in 0..m.globalCount as usize {
+        let g = m.globals[gi]
+        let pTy = m.types[g.ty as usize]
+        if pTy.kind != SirTypeKind.Pointer || pTy.elem >= m.typeCount {
+            continue
+        }
+        let err = kdEmitStructDeps(&mut b, m, pTy.elem, &mut emittedStruct, &mut visitingStruct, 0)
+        guard err == SirErr.Ok else {
+            fail err
+        }
+    }
+    var ctx: WgCtx
+    wgBuildCtx(m, &mut ctx)
+    var hasGid = false
+    var gidName = "gid"
+    for gi in 0..m.globalCount as usize {
+        if m.globals[gi].builtin == SirBuiltin.GlobalInvocationId {
+            hasGid = true
+            gidName = m.globals[gi].name
+        }
+    }
+    for fi in 0..m.funcCount as usize {
+        let fn = m.funcs[fi]
+        kdPut(&mut b, "func ")
+        kdPut(&mut b, fn.name)
+        kdPut(&mut b, "(")
+        var pCount: u32 = 0
+        if fn.isEntry && fn.stage == SirStage.Compute {
+            for gi in 0..m.globalCount as usize {
+                let g = m.globals[gi]
+                if g.addr != SirAddrSpace.Storage && g.addr != SirAddrSpace.Uniform {
+                    continue
+                }
+                let pTy = m.types[g.ty as usize]
+                if pCount > 0 {
+                    kdPut(&mut b, ", ")
+                }
+                if msIsWrapperRuntimeArray(m, pTy.elem) {
+                    let st = m.types[pTy.elem as usize]
+                    let rta = m.types[m.members[st.memberStart as usize].ty as usize]
+                    if g.storageKind == SirStorageKind.StorageRead {
+                        kdPut(&mut b, g.name)
+                        kdPut(&mut b, ": []")
+                    } else {
+                        kdPut(&mut b, "mut ")
+                        kdPut(&mut b, g.name)
+                        kdPut(&mut b, ": []mut ")
+                    }
+                    let err = kdPutType(&mut b, m, rta.elem)
+                    guard err == SirErr.Ok else {
+                        fail err
+                    }
+                } else {
+                    kdPut(&mut b, g.name)
+                    kdPut(&mut b, ": &")
+                    let err = kdPutType(&mut b, m, pTy.elem)
+                    guard err == SirErr.Ok else {
+                        fail err
+                    }
+                }
+                pCount += 1
+            }
+            if hasGid {
+                if pCount > 0 {
+                    kdPut(&mut b, ", ")
+                }
+                kdPut(&mut b, gidName)
+                kdPut(&mut b, ": KdVec3U")
+            }
+        }
+        kdPut(&mut b, ")")
+        let retTy = m.types[fn.retTy as usize]
+        if retTy.kind != SirTypeKind.Scalar || retTy.scalar != SirScalar.Void {
+            kdPut(&mut b, " -> ")
+            let err = kdPutType(&mut b, m, fn.retTy)
+            guard err == SirErr.Ok else {
+                fail err
+            }
+        }
+        kdPut(&mut b, " {\n")
+        for bi in 0..fn.blockCount as usize {
+            let blkIdx = (fn.firstBlock as usize) + bi
+            let blk = m.blocks[blkIdx]
+            for ii in 0..blk.instCount as usize {
+                let iIdx = (blk.firstInst as usize) + ii
+                if ctx.hoist[iIdx] {
+                    kdIndent(&mut b, 1)
+                    kdPut(&mut b, "var v_")
+                    kdPutU32(&mut b, iIdx as u32)
+                    kdPut(&mut b, ": ")
+                    let err = kdPutType(&mut b, m, m.insts[iIdx].ty)
+                    guard err == SirErr.Ok else {
+                        fail err
+                    }
+                    kdPut(&mut b, "\n")
+                }
+            }
+        }
+        if fn.blockCount > 0 {
+            let err = kdEmitRegion(&mut b, m, &mut ctx, fn.firstBlock, SirNoRef, SirNoRef, SirNoRef, SirNoRef, fn.retTy, 1)
+            guard err == SirErr.Ok else {
+                fail err
+            }
+        }
+        kdPut(&mut b, "}\n")
+    }
+    guard !b.overflow else {
+        fail SirErr.Capacity
+    }
+    return b.len
+}

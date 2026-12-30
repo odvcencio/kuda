@@ -197,7 +197,7 @@ The module exports `Twice` and imports nothing. A folder also works: `kuda build
 - Top-level functions in the root package become exports. Put `@export("counter_step")` above `func Step` to expose only `counter_step` to the browser. Kuda code still calls `Step`. The alias must be a unique ASCII identifier. Methods and functions from imported packages stay internal.
 - Call a method on a local or global struct or a borrowed one. Write it as `func (p: &Point) Sum() -> i64`: the target refuses methods of an `impl` block. A method with an `&mut T` receiver needs writable storage. A `guard` can return early.
 - A function can return a typed optional such as `?usize`. Use `some(0usize)` or `none` and check `.is_some()` or `.is_none()` before reading `.val`. With `lookup(id) ?? fallback()`, the module calls `lookup` once and calls `fallback` only for `none`.
-- Build a folder to link numeric and byte helpers from `std.text`, `std.math` and `x.web`. For example, `text.Put` writes a byte literal into a mutable slice. A single file cannot use an import, and the other library modules do not link. Printing, files, `str` values and host calls are refused.
+- Build a folder to link numeric and byte helpers from `std.text`, `std.math` and `std.web`. For example, `text.Put` writes a byte literal into a mutable slice. A single file cannot use an import, and the other library modules do not link. Printing, files, `str` values and host calls are refused.
 - A slice parameter becomes two `i32` values: the offset in bytes and the number of elements. A function that returns a slice has these two values as its results. JavaScript gets them as an array, such as `[16, 4]`.
 - A `&T` or `&mut T` parameter for a struct becomes one `i32` offset. A reference to a number is refused.
 - A `b"..."` literal can be passed as a `[]u8`.
@@ -446,7 +446,7 @@ Load the modules of `scripts/ptx_tq3.kd` and `scripts/ptx_tq3.kd -- tensor` (SM 
 
 ### Attention over a compressed cache
 
-`scripts/ptx_turboquant.kd` has the GPU side of `x.turboquant`: a Walsh-Hadamard transform and 4 or 8 bits for each value. `D` is 64 or 128, with three rounds. Launch in this order:
+`scripts/ptx_turboquant.kd` has the GPU side of the TurboQuant primitives in `std.sci`: a Walsh-Hadamard transform and 4 or 8 bits for each value. `D` is 64 or 128, with three rounds. Launch in this order:
 
 | Kernel | Threads | Blocks |
 |---|---|---|

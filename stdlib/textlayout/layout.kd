@@ -1,0 +1,3501 @@
+// std.textlayout — zero-alloc pure-Kuda OpenType/TrueType parser, shaper,
+// CSS-grade line breaker, shelf-packing GPU glyph atlas, SDF/MSDF rasterizer,
+// native font authoring IR (.kdfont), i18n/bidi/script tables, and presentation.
+// Designed for 32 KiB fiber stacks: zero module globals, zero heap allocations,
+// and caller-supplied output slices for outlines, glyphs, tokens, lines, atlas, and bitmaps.
+pkg std.textlayout
+
+// ── Error & Mode Constants ────────────────────────────────────────────────────
+const (
+    TL_OK: i32 = 0
+    TL_ERR_TRUNCATED: i32 = 1
+    TL_ERR_TTC: i32 = 2
+    TL_ERR_TABLE_DIR: i32 = 3
+    TL_ERR_TABLE_OOB: i32 = 4
+    TL_ERR_MISSING_TABLE: i32 = 5
+    TL_ERR_INVALID_METRICS: i32 = 6
+    TL_ERR_NO_CMAP: i32 = 7
+    TL_ERR_INVALID_UTF8: i32 = 8
+    TL_ERR_INVALID_GLYPH: i32 = 9
+    TL_ERR_BUFFER_FULL: i32 = 10
+    TL_ERR_INVALID_ARG: i32 = 11
+    TL_ERR_ATLAS_FULL: i32 = 12
+    TL_ERR_INVALID_OUTLINE: i32 = 13
+    TL_ERR_INVALID_RANGE: i32 = 14
+    WS_NORMAL: i32 = 0
+    WS_NOWRAP: i32 = 1
+    WS_PRE: i32 = 2
+    WS_PRE_WRAP: i32 = 3
+    WS_PRE_LINE: i32 = 4
+    OVERFLOW_CLIP: i32 = 0
+    OVERFLOW_ELLIPSIS: i32 = 1
+    DIR_LTR: i32 = 0
+    DIR_RTL: i32 = 1
+    DIR_TTB: i32 = 2
+    TOK_WORD: i32 = 0
+    TOK_SPACE: i32 = 1
+    TOK_TAB: i32 = 2
+    TOK_NEWLINE: i32 = 3
+    TOK_SOFT_HYPHEN: i32 = 4
+    TOK_BREAK: i32 = 5
+    MAX_COMPOSITE_DEPTH: usize = 4
+    MAX_COMPOSITE_COMPONENTS: i32 = 64
+)
+
+// ── Scalar / Math / Binary Helpers (zero libm) ────────────────────────────────
+func is_finite_f64(x: f64) -> bool {
+    if x != x {
+        return false
+    }
+    let diff: f64 = x - x
+    return diff == 0.0
+}
+
+func abs_f64(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+func sqrt_f64(x: f64) -> f64 {
+    if !is_finite_f64(x) || x <= 0.0 {
+        return 0.0
+    }
+    var m: f64 = x
+    var scale: f64 = 1.0
+    var steps: i32 = 0
+    while m >= 4.0 && steps < 520 {
+        m *= 0.25
+        scale *= 2.0
+        steps += 1
+    }
+    steps = 0
+    while m < 0.25 && steps < 520 {
+        m *= 4.0
+        scale *= 0.5
+        steps += 1
+    }
+    var g: f64 = 0.5 * (m + 1.0)
+    for _i in 0..8 {
+        if g > 0.0 {
+            g = 0.5 * (g + m / g)
+        }
+    }
+    return g * scale
+}
+
+func hypot_f64(dx: f64, dy: f64) -> f64 {
+    let ax: f64 = abs_f64(dx)
+    let ay: f64 = abs_f64(dy)
+    if ax == 0.0 {
+        return ay
+    }
+    if ay == 0.0 {
+        return ax
+    }
+    if ax >= ay {
+        let r: f64 = ay / ax
+        return ax * sqrt_f64(1.0 + r * r)
+    }
+    let r2: f64 = ax / ay
+    return ay * sqrt_f64(1.0 + r2 * r2)
+}
+
+func round_to_u8(v: f64) -> u8 {
+    if !is_finite_f64(v) || v <= 0.0 {
+        return 0u8
+    }
+    if v >= 255.0 {
+        return 255u8
+    }
+    return ((v + 0.5) as u8)
+}
+
+func read_u16_be(data: []u8, off: usize) -> u16 {
+    if off + 2 > data.len {
+        return 0u16
+    }
+    let hi: u16 = (data[off] as u16) << 8
+    let lo: u16 = data[off + 1] as u16
+    return hi | lo
+}
+
+func read_i16_be(data: []u8, off: usize) -> i16 {
+    return read_u16_be(data, off) as i16
+}
+
+func read_u32_be(data: []u8, off: usize) -> u32 {
+    if off + 4 > data.len {
+        return 0u32
+    }
+    let b0: u32 = (data[off] as u32) << 24
+    let b1: u32 = (data[off + 1] as u32) << 16
+    let b2: u32 = (data[off + 2] as u32) << 8
+    let b3: u32 = data[off + 3] as u32
+    return b0 | b1 | b2 | b3
+}
+
+func tag_eq(data: []u8, off: usize, a: u8, b: u8, c: u8, d: u8) -> bool {
+    if off + 4 > data.len {
+        return false
+    }
+    return data[off] == a && data[off + 1] == b && data[off + 2] == c && data[off + 3] == d
+}
+
+// ── UTF-8 Decoder & Validation ────────────────────────────────────────────────
+struct Utf8Rune {
+    size: usize,
+    cp: u32,
+    ok: bool,
+}
+
+func DecodeUtf8(text: []u8, pos: usize) -> Utf8Rune {
+    if pos >= text.len {
+        return Utf8Rune.{ cp: 0u32, size: 0, ok: false }
+    }
+    let b0: u8 = text[pos]
+    if b0 < 0x80u8 {
+        return Utf8Rune.{ cp: b0 as u32, size: 1, ok: true }
+    }
+    if b0 >= 0xc2u8 && b0 <= 0xdfu8 {
+        if pos + 2 > text.len {
+            return Utf8Rune.{ cp: 0xfffdu32, size: 1, ok: false }
+        }
+        let b1: u8 = text[pos + 1]
+        if (b1 & 0xc0u8) != 0x80u8 {
+            return Utf8Rune.{ cp: 0xfffdu32, size: 1, ok: false }
+        }
+        let cp2: u32 = (((b0 & 0x1fu8) as u32) << 6) | ((b1 & 0x3fu8) as u32)
+        return Utf8Rune.{ cp: cp2, size: 2, ok: true }
+    }
+    if b0 >= 0xe0u8 && b0 <= 0xefu8 {
+        if pos + 3 > text.len {
+            return Utf8Rune.{ cp: 0xfffdu32, size: 1, ok: false }
+        }
+        let b1: u8 = text[pos + 1]
+        let b2: u8 = text[pos + 2]
+        if (b1 & 0xc0u8) != 0x80u8 || (b2 & 0xc0u8) != 0x80u8 {
+            return Utf8Rune.{ cp: 0xfffdu32, size: 1, ok: false }
+        }
+        if b0 == 0xe0u8 && b1 < 0xa0u8 {
+            return Utf8Rune.{ cp: 0xfffdu32, size: 1, ok: false }
+        }
+        if b0 == 0xedu8 && b1 >= 0xa0u8 {
+            return Utf8Rune.{ cp: 0xfffdu32, size: 1, ok: false }
+        }
+        let cp3: u32 = (((b0 & 0x0fu8) as u32) << 12) | (((b1 & 0x3fu8) as u32) << 6) | ((b2 & 0x3fu8) as u32)
+        return Utf8Rune.{ cp: cp3, size: 3, ok: true }
+    }
+    if b0 >= 0xf0u8 && b0 <= 0xf4u8 {
+        if pos + 4 > text.len {
+            return Utf8Rune.{ cp: 0xfffdu32, size: 1, ok: false }
+        }
+        let b1: u8 = text[pos + 1]
+        let b2: u8 = text[pos + 2]
+        let b3: u8 = text[pos + 3]
+        if (b1 & 0xc0u8) != 0x80u8 || (b2 & 0xc0u8) != 0x80u8 || (b3 & 0xc0u8) != 0x80u8 {
+            return Utf8Rune.{ cp: 0xfffdu32, size: 1, ok: false }
+        }
+        if b0 == 0xf0u8 && b1 < 0x90u8 {
+            return Utf8Rune.{ cp: 0xfffdu32, size: 1, ok: false }
+        }
+        if b0 == 0xf4u8 && b1 >= 0x90u8 {
+            return Utf8Rune.{ cp: 0xfffdu32, size: 1, ok: false }
+        }
+        let cp4: u32 = (((b0 & 0x07u8) as u32) << 18) | (((b1 & 0x3fu8) as u32) << 12) | (((b2 & 0x3fu8) as u32) << 6) | ((b3 & 0x3fu8) as u32)
+        return Utf8Rune.{ cp: cp4, size: 4, ok: true }
+    }
+    return Utf8Rune.{ cp: 0xfffdu32, size: 1, ok: false }
+}
+
+func IsValidUtf8(text: []u8) -> bool {
+    var i: usize = 0
+    while i < text.len {
+        let r: Utf8Rune = DecodeUtf8(text, i)
+        if !r.ok {
+            return false
+        }
+        i += r.size
+    }
+    return true
+}
+
+func CountUtf8Runes(text: []u8) -> usize {
+    var i: usize = 0
+    var n: usize = 0
+    while i < text.len {
+        let r: Utf8Rune = DecodeUtf8(text, i)
+        i += r.size
+        n += 1
+    }
+    return n
+}
+
+// ── SFNT / OpenType / TrueType Parser ─────────────────────────────────────────
+struct TableSpan {
+    off: u32,
+    len: u32,
+}
+
+struct FontFace {
+    cmap_off: u32,
+    cmap_len: u32,
+    hmtx_off: u32,
+    hmtx_len: u32,
+    kern_off: u32,
+    kern_len: u32,
+    gpos_off: u32,
+    gpos_len: u32,
+    gsub_off: u32,
+    gsub_len: u32,
+    loca_off: u32,
+    loca_len: u32,
+    glyf_off: u32,
+    glyf_len: u32,
+    fvar_off: u32,
+    fvar_len: u32,
+    avar_off: u32,
+    avar_len: u32,
+    gvar_off: u32,
+    gvar_len: u32,
+    hvar_off: u32,
+    hvar_len: u32,
+    stat_off: u32,
+    stat_len: u32,
+    axis_count: u16,
+    units_per_em: u16,
+    ascender: i16,
+    descender: i16,
+    line_gap: i16,
+    num_h_metrics: u16,
+    num_glyphs: u16,
+    index_to_loc_format: i16,
+    cmap_format: u16,
+    valid: bool,
+}
+
+struct FontParseResult {
+    face: FontFace,
+    err: i32,
+}
+
+struct GlyphMetrics {
+    advance_width: u16,
+    left_side_bearing: i16,
+    advance_em: f64,
+    lsb_em: f64,
+}
+
+struct OutlinePoint {
+    x: f64,
+    y: f64,
+}
+
+struct OutlineContour {
+    start: u32,
+    count: u32,
+}
+
+struct OutlineExtractResult {
+    point_count: u32,
+    contour_count: u32,
+    x_min: i16,
+    y_min: i16,
+    x_max: i16,
+    y_max: i16,
+    empty: bool,
+    err: i32,
+}
+
+struct LigatureMatch {
+    consumed: u32,
+    glyph_id: u16,
+    matched: bool,
+}
+
+func validate_cmap12(data: []u8, off: usize, avail: usize) -> bool {
+    if avail < 16 {
+        return false
+    }
+    let length: u64 = read_u32_be(data, off + 4) as u64
+    let groups: u64 = read_u32_be(data, off + 12) as u64
+    if length < 16u64 || length > (avail as u64) {
+        return false
+    }
+    if groups > (length - 16u64) / 12u64 {
+        return false
+    }
+    var i: u64 = 0u64
+    while i < groups {
+        let p: usize = off + 16 + ((i * 12u64) as usize)
+        let start_cp: u32 = read_u32_be(data, p)
+        let end_cp: u32 = read_u32_be(data, p + 4)
+        if end_cp < start_cp || end_cp > 0x10ffffu32 {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+func validate_cmap4(data: []u8, off: usize, avail: usize) -> bool {
+    if avail < 16 {
+        return false
+    }
+    let length: usize = read_u16_be(data, off + 2) as usize
+    if length < 16 || length > avail {
+        return false
+    }
+    let seg_count_x2: usize = read_u16_be(data, off + 6) as usize
+    let seg_count: usize = seg_count_x2 / 2
+    if seg_count == 0 || (seg_count_x2 & 1) != 0 {
+        return false
+    }
+    if 16 + seg_count * 8 > length {
+        return false
+    }
+    let end_off: usize = off + 14
+    let start_off: usize = end_off + seg_count * 2 + 2
+    let range_off: usize = start_off + seg_count * 4
+    var i: usize = 0
+    while i < seg_count {
+        let end_cp: u16 = read_u16_be(data, end_off + i * 2)
+        let start_cp: u16 = read_u16_be(data, start_off + i * 2)
+        if end_cp < start_cp {
+            return false
+        }
+        let ro_pos: usize = range_off + i * 2
+        let ro: usize = read_u16_be(data, ro_pos) as usize
+        if ro != 0 && end_cp != 0xffffu16 {
+            let last_rel: u64 = ((ro_pos - off) as u64) + (ro as u64) + (((end_cp - start_cp) as u64) * 2u64) + 2u64
+            if last_rel > (length as u64) {
+                return false
+            }
+        }
+        i += 1
+    }
+    return true
+}
+
+func ParseFont(data: []u8) -> FontParseResult {
+    var face: FontFace = FontFace.{  }
+    if data.len < 12 {
+        return FontParseResult.{ face: face, err: TL_ERR_TRUNCATED }
+    }
+    if tag_eq(data, 0, 116u8, 116u8, 99u8, 102u8) {
+        return FontParseResult.{ face: face, err: TL_ERR_TTC }
+    }
+    let num_tables: usize = read_u16_be(data, 4) as usize
+    if num_tables == 0 || num_tables > (data.len - 12) / 16 {
+        return FontParseResult.{ face: face, err: TL_ERR_TABLE_DIR }
+    }
+    var head: TableSpan = TableSpan.{  }
+    var hhea: TableSpan = TableSpan.{  }
+    var maxp: TableSpan = TableSpan.{  }
+    var hmtx: TableSpan = TableSpan.{  }
+    var cmap: TableSpan = TableSpan.{  }
+    var kern: TableSpan = TableSpan.{  }
+    var gpos: TableSpan = TableSpan.{  }
+    var gsub: TableSpan = TableSpan.{  }
+    var loca: TableSpan = TableSpan.{  }
+    var glyf: TableSpan = TableSpan.{  }
+    var fvar: TableSpan = TableSpan.{  }
+    var avar: TableSpan = TableSpan.{  }
+    var gvar: TableSpan = TableSpan.{  }
+    var hvar: TableSpan = TableSpan.{  }
+    var stat: TableSpan = TableSpan.{  }
+    var i: usize = 0
+    while i < num_tables {
+        let p: usize = 12 + i * 16
+        let off: u32 = read_u32_be(data, p + 8)
+        let sz: u32 = read_u32_be(data, p + 12)
+        if (off as u64) + (sz as u64) > (data.len as u64) {
+            return FontParseResult.{ face: face, err: TL_ERR_TABLE_OOB }
+        }
+        if tag_eq(data, p, 104u8, 101u8, 97u8, 100u8) {
+            head = TableSpan.{ off: off, len: sz }
+        } else if tag_eq(data, p, 104u8, 104u8, 101u8, 97u8) {
+            hhea = TableSpan.{ off: off, len: sz }
+        } else if tag_eq(data, p, 109u8, 97u8, 120u8, 112u8) {
+            maxp = TableSpan.{ off: off, len: sz }
+        } else if tag_eq(data, p, 104u8, 109u8, 116u8, 120u8) {
+            hmtx = TableSpan.{ off: off, len: sz }
+        } else if tag_eq(data, p, 99u8, 109u8, 97u8, 112u8) {
+            cmap = TableSpan.{ off: off, len: sz }
+        } else if tag_eq(data, p, 107u8, 101u8, 114u8, 110u8) {
+            kern = TableSpan.{ off: off, len: sz }
+        } else if tag_eq(data, p, 71u8, 80u8, 79u8, 83u8) {
+            gpos = TableSpan.{ off: off, len: sz }
+        } else if tag_eq(data, p, 71u8, 83u8, 85u8, 66u8) {
+            gsub = TableSpan.{ off: off, len: sz }
+        } else if tag_eq(data, p, 108u8, 111u8, 99u8, 97u8) {
+            loca = TableSpan.{ off: off, len: sz }
+        } else if tag_eq(data, p, 103u8, 108u8, 121u8, 102u8) {
+            glyf = TableSpan.{ off: off, len: sz }
+        } else if tag_eq(data, p, 102u8, 118u8, 97u8, 114u8) {
+            fvar = TableSpan.{ off: off, len: sz }
+        } else if tag_eq(data, p, 97u8, 118u8, 97u8, 114u8) {
+            avar = TableSpan.{ off: off, len: sz }
+        } else if tag_eq(data, p, 103u8, 118u8, 97u8, 114u8) {
+            gvar = TableSpan.{ off: off, len: sz }
+        } else if tag_eq(data, p, 72u8, 86u8, 65u8, 82u8) {
+            hvar = TableSpan.{ off: off, len: sz }
+        } else if tag_eq(data, p, 83u8, 84u8, 65u8, 84u8) {
+            stat = TableSpan.{ off: off, len: sz }
+        }
+        i += 1
+    }
+    if head.len < 54u32 || hhea.len < 36u32 || maxp.len < 6u32 || hmtx.len < 4u32 || cmap.len < 4u32 {
+        return FontParseResult.{ face: face, err: TL_ERR_MISSING_TABLE }
+    }
+    let head_off: usize = head.off as usize
+    let hhea_off: usize = hhea.off as usize
+    let maxp_off: usize = maxp.off as usize
+    let upm: u16 = read_u16_be(data, head_off + 18)
+    let ng: u16 = read_u16_be(data, maxp_off + 4)
+    let nm: u16 = read_u16_be(data, hhea_off + 34)
+    let loca_fmt: i16 = read_i16_be(data, head_off + 50)
+    if upm == 0u16 || ng == 0u16 {
+        return FontParseResult.{ face: face, err: TL_ERR_INVALID_METRICS }
+    }
+    if nm < 1u16 || nm > ng {
+        return FontParseResult.{ face: face, err: TL_ERR_INVALID_METRICS }
+    }
+    let hmtx_min: u64 = (nm as u64) * 4u64 + ((ng - nm) as u64) * 2u64
+    if (hmtx.len as u64) < hmtx_min {
+        return FontParseResult.{ face: face, err: TL_ERR_INVALID_METRICS }
+    }
+    if loca.len > 0u32 && loca_fmt != 0i16 && loca_fmt != 1i16 {
+        return FontParseResult.{ face: face, err: TL_ERR_INVALID_METRICS }
+    }
+    // Choose best Unicode cmap subtable (format 12 or format 4).
+    let cmap_base: usize = cmap.off as usize
+    let cmap_sz: usize = cmap.len as usize
+    let sub_count: usize = read_u16_be(data, cmap_base + 2) as usize
+    if sub_count > (cmap_sz - 4) / 8 {
+        return FontParseResult.{ face: face, err: TL_ERR_NO_CMAP }
+    }
+    var best_score: i32 = -1
+    var best_off: u32 = 0u32
+    var best_len: u32 = 0u32
+    var best_fmt: u16 = 0u16
+    var si: usize = 0
+    while si < sub_count {
+        let p: usize = cmap_base + 4 + si * 8
+        let plat: u16 = read_u16_be(data, p)
+        let enc: u16 = read_u16_be(data, p + 2)
+        let rel: u32 = read_u32_be(data, p + 4)
+        if (rel as u64) + 2u64 <= (cmap_sz as u64) {
+            let sub_off: usize = cmap_base + (rel as usize)
+            let avail: usize = cmap_sz - (rel as usize)
+            let fmt: u16 = read_u16_be(data, sub_off)
+            var score: i32 = 0
+            if plat == 0u16 {
+                score += 20
+            }
+            if plat == 3u16 && (enc == 1u16 || enc == 10u16) {
+                score += 10
+            }
+            var ok: bool = false
+            if fmt == 12u16 {
+                score += 5
+                ok = validate_cmap12(data, sub_off, avail)
+            } else if fmt == 4u16 {
+                score += 3
+                ok = validate_cmap4(data, sub_off, avail)
+            }
+            if ok && score > best_score {
+                best_score = score
+                best_off = sub_off as u32
+                best_len = avail as u32
+                best_fmt = fmt
+            }
+        }
+        si += 1
+    }
+    if best_score < 0 {
+        return FontParseResult.{ face: face, err: TL_ERR_NO_CMAP }
+    }
+    var n_axes: u16 = 0u16
+    if fvar.len >= 16u32 {
+        let fo: usize = fvar.off as usize
+        let axes_off: usize = read_u16_be(data, fo + 4) as usize
+        let ac: usize = read_u16_be(data, fo + 8) as usize
+        let asz: usize = read_u16_be(data, fo + 10) as usize
+        if asz >= 20 && (axes_off as u64) + (ac as u64) * (asz as u64) <= (fvar.len as u64) {
+            n_axes = ac as u16
+        }
+    }
+    face = FontFace.{ units_per_em: upm, ascender: read_i16_be(data, hhea_off + 4), descender: read_i16_be(data, hhea_off + 6), line_gap: read_i16_be(data, hhea_off + 8), num_h_metrics: nm, num_glyphs: ng, index_to_loc_format: loca_fmt, cmap_off: best_off, cmap_len: best_len, cmap_format: best_fmt, hmtx_off: hmtx.off, hmtx_len: hmtx.len, kern_off: kern.off, kern_len: kern.len, gpos_off: gpos.off, gpos_len: gpos.len, gsub_off: gsub.off, gsub_len: gsub.len, loca_off: loca.off, loca_len: loca.len, glyf_off: glyf.off, glyf_len: glyf.len, fvar_off: fvar.off, fvar_len: fvar.len, avar_off: avar.off, avar_len: avar.len, gvar_off: gvar.off, gvar_len: gvar.len, hvar_off: hvar.off, hvar_len: hvar.len, stat_off: stat.off, stat_len: stat.len, axis_count: n_axes, valid: true }
+    return FontParseResult.{ face: face, err: TL_OK }
+}
+
+// ── Variable Font Table Parsing (`fvar`, `avar`, `gvar`, `HVAR`, `STAT`) ─────
+struct VarAxisInfo {
+    tag: u32,
+    min_val: f64,
+    def_val: f64,
+    max_val: f64,
+    flags: u16,
+    name_id: u16,
+    valid: bool,
+}
+
+func read_fixed_16_16(data: []u8, off: usize) -> f64 {
+    let raw: i32 = read_u32_be(data, off) as i32
+    return (raw as f64) / 65536.0
+}
+
+func HasVariableTables(face: &FontFace) -> bool {
+    return face.valid && face.axis_count > 0u16 && face.fvar_len >= 16u32
+}
+
+func GetVarAxisCount(face: &FontFace) -> u16 {
+    if !face.valid {
+        return 0u16
+    }
+    return face.axis_count
+}
+
+func GetVarAxis(face: &FontFace, data: []u8, idx: u16) -> VarAxisInfo {
+    if !face.valid || idx >= face.axis_count || face.fvar_len < 16u32 {
+        return VarAxisInfo.{  }
+    }
+    let fo: usize = face.fvar_off as usize
+    let axes_off: usize = read_u16_be(data, fo + 4) as usize
+    let asz: usize = read_u16_be(data, fo + 10) as usize
+    let p: usize = fo + axes_off + (idx as usize) * asz
+    if p + 20 > fo + (face.fvar_len as usize) {
+        return VarAxisInfo.{  }
+    }
+    return VarAxisInfo.{ tag: read_u32_be(data, p), min_val: read_fixed_16_16(data, p + 4), def_val: read_fixed_16_16(data, p + 8), max_val: read_fixed_16_16(data, p + 12), flags: read_u16_be(data, p + 16), name_id: read_u16_be(data, p + 18), valid: true }
+}
+
+func apply_avar_segment_map(face: &FontFace, data: []u8, axis_idx: u16, coord: f64) -> f64 {
+    if face.avar_len < 8u32 {
+        return coord
+    }
+    let ao: usize = face.avar_off as usize
+    let aend: usize = ao + (face.avar_len as usize)
+    let ac: u16 = read_u16_be(data, ao + 6)
+    if axis_idx >= ac {
+        return coord
+    }
+    var p: usize = ao + 8
+    var i: u16 = 0u16
+    while i < ac {
+        if p + 2 > aend {
+            return coord
+        }
+        let cnt: usize = read_u16_be(data, p) as usize
+        p += 2
+        if p + cnt * 4 > aend {
+            return coord
+        }
+        if i == axis_idx && cnt >= 2 {
+            var prev_f: f64 = read_f2dot14(data, p)
+            var prev_t: f64 = read_f2dot14(data, p + 2)
+            if coord <= prev_f {
+                return prev_t
+            }
+            var j: usize = 1
+            while j < cnt {
+                let cf: f64 = read_f2dot14(data, p + j * 4)
+                let ct: f64 = read_f2dot14(data, p + j * 4 + 2)
+                if coord <= cf {
+                    let span: f64 = cf - prev_f
+                    if span <= 0.0 {
+                        return ct
+                    }
+                    let t: f64 = (coord - prev_f) / span
+                    return prev_t + (ct - prev_t) * t
+                }
+                prev_f = cf
+                prev_t = ct
+                j += 1
+            }
+            return prev_t
+        }
+        p += cnt * 4
+        i += 1u16
+    }
+    return coord
+}
+
+func NormalizeVarCoord(face: &FontFace, data: []u8, axis_idx: u16, user_val: f64) -> f64 {
+    let ax: VarAxisInfo = GetVarAxis(face, data, axis_idx)
+    if !ax.valid || !is_finite_f64(user_val) {
+        return 0.0
+    }
+    var v: f64 = user_val
+    if v < ax.min_val {
+        v = ax.min_val
+    }
+    if v > ax.max_val {
+        v = ax.max_val
+    }
+    var norm: f64 = 0.0
+    if v < ax.def_val && ax.def_val > ax.min_val {
+        norm = (v - ax.def_val) / (ax.def_val - ax.min_val)
+    } else if v > ax.def_val && ax.max_val > ax.def_val {
+        norm = (v - ax.def_val) / (ax.max_val - ax.def_val)
+    }
+    return apply_avar_segment_map(face, data, axis_idx, norm)
+}
+
+func GetVarAdvanceDelta(face: &FontFace, data: []u8, gid: u16, norm_coords: []f64) -> i16 {
+    if !face.valid || face.hvar_len < 20u32 || gid >= face.num_glyphs {
+        return 0i16
+    }
+    let ho: usize = face.hvar_off as usize
+    let hend: usize = ho + (face.hvar_len as usize)
+    let ivs_rel: usize = read_u32_be(data, ho + 4) as usize
+    let adv_map_rel: usize = read_u32_be(data, ho + 8) as usize
+    if ivs_rel == 0 || ho + ivs_rel + 12 > hend {
+        return 0i16
+    }
+    var outer: usize = 0
+    var inner: usize = gid as usize
+    if adv_map_rel != 0 && ho + adv_map_rel + 4 <= hend {
+        let mp: usize = ho + adv_map_rel
+        let map_fmt: u8 = data[mp]
+        let mfmt: u8 = data[mp + 1]
+        let entry_sz: usize = (((mfmt >> 4) & 3u8) as usize) + 1
+        let inner_bits: u32 = ((mfmt & 15u8) as u32) + 1u32
+        var map_cnt: usize = 0
+        var map_data_off: usize = mp + 4
+        if map_fmt == 0u8 {
+            map_cnt = read_u16_be(data, mp + 2) as usize
+            map_data_off = mp + 4
+        } else if map_fmt == 1u8 {
+            if mp + 6 > hend {
+                return 0i16
+            }
+            map_cnt = read_u32_be(data, mp + 2) as usize
+            map_data_off = mp + 6
+        } else {
+            return 0i16
+        }
+        if map_cnt == 0 {
+            return 0i16
+        }
+        var m_idx: usize = gid as usize
+        if m_idx >= map_cnt {
+            m_idx = map_cnt - 1
+        }
+        let ep: usize = map_data_off + m_idx * entry_sz
+        if ep + entry_sz > hend {
+            return 0i16
+        }
+        var raw_e: u32 = 0u32
+        var bi: usize = 0
+        while bi < entry_sz {
+            raw_e = (raw_e << 8) | (data[ep + bi] as u32)
+            bi += 1
+        }
+        outer = (raw_e >> inner_bits) as usize
+        inner = (raw_e & ((1u32 << inner_bits) - 1u32)) as usize
+    }
+    let ivs: usize = ho + ivs_rel
+    if read_u16_be(data, ivs) != 1u16 {
+        return 0i16
+    }
+    let reg_off: usize = ivs + (read_u32_be(data, ivs + 2) as usize)
+    let data_cnt: usize = read_u16_be(data, ivs + 6) as usize
+    if outer >= data_cnt || ivs + 8 + (outer + 1) * 4 > hend || reg_off + 4 > hend {
+        return 0i16
+    }
+    let axis_cnt: usize = read_u16_be(data, reg_off) as usize
+    let reg_cnt: usize = read_u16_be(data, reg_off + 2) as usize
+    let ivd_rel: usize = read_u32_be(data, ivs + 8 + outer * 4) as usize
+    let ivd: usize = ivs + ivd_rel
+    if ivd + 6 > hend {
+        return 0i16
+    }
+    let item_cnt: usize = read_u16_be(data, ivd) as usize
+    let word_cnt_raw: u16 = read_u16_be(data, ivd + 2)
+    let long_words: bool = (word_cnt_raw & 0x8000u16) != 0u16
+    let word_cnt: usize = (word_cnt_raw & 0x7fffu16) as usize
+    let ri_cnt: usize = read_u16_be(data, ivd + 4) as usize
+    if inner >= item_cnt || ivd + 6 + ri_cnt * 2 > hend {
+        return 0i16
+    }
+    let row_bytes: usize = if long_words {
+        word_cnt * 4 + (ri_cnt - word_cnt) * 2
+    } else {
+        word_cnt * 2 + (ri_cnt - word_cnt)
+    }
+    let row_p: usize = ivd + 6 + ri_cnt * 2 + inner * row_bytes
+    if row_p + row_bytes > hend || word_cnt > ri_cnt {
+        return 0i16
+    }
+    var total: f64 = 0.0
+    var cur_p: usize = row_p
+    var k: usize = 0
+    while k < ri_cnt {
+        let ridx: usize = read_u16_be(data, ivd + 6 + k * 2) as usize
+        if ridx >= reg_cnt {
+            return 0i16
+        }
+        var delta: f64 = 0.0
+        if long_words {
+            if k < word_cnt {
+                delta = (read_u32_be(data, cur_p) as i32) as f64
+                cur_p += 4
+            } else {
+                delta = read_i16_be(data, cur_p) as f64
+                cur_p += 2
+            }
+        } else {
+            if k < word_cnt {
+                delta = read_i16_be(data, cur_p) as f64
+                cur_p += 2
+            } else {
+                delta = (data[cur_p] as i8) as f64
+                cur_p += 1
+            }
+        }
+        var scalar: f64 = 1.0
+        var ai: usize = 0
+        while ai < axis_cnt && scalar > 0.0 {
+            let rp: usize = reg_off + 4 + (ridx * axis_cnt + ai) * 6
+            if rp + 6 > hend {
+                return 0i16
+            }
+            let sc: f64 = read_f2dot14(data, rp)
+            let pc: f64 = read_f2dot14(data, rp + 2)
+            let ec: f64 = read_f2dot14(data, rp + 4)
+            var coord: f64 = 0.0
+            if ai < norm_coords.len {
+                coord = norm_coords[ai]
+            }
+            if pc == 0.0 {
+                ai += 1
+                continue
+            }
+            if sc > pc || pc > ec || (sc < 0.0 && ec > 0.0) {
+                scalar = 0.0
+            } else if coord < sc || coord > ec {
+                scalar = 0.0
+            } else if coord < pc {
+                scalar *= (coord - sc) / (pc - sc)
+            } else if coord > pc {
+                scalar *= (ec - coord) / (ec - pc)
+            }
+            ai += 1
+        }
+        total += delta * scalar
+        k += 1
+    }
+    if total >= 0.0 {
+        return (total + 0.5) as i16
+    }
+    return (total - 0.5) as i16
+}
+
+func LookupGlyph(face: &FontFace, data: []u8, cp: u32) -> u16 {
+    if !face.valid {
+        return 0u16
+    }
+    let off: usize = face.cmap_off as usize
+    let avail: usize = face.cmap_len as usize
+    if (off as u64) + (avail as u64) > (data.len as u64) {
+        return 0u16
+    }
+    if face.cmap_format == 12u16 {
+        if avail < 16 {
+            return 0u16
+        }
+        let groups: u32 = read_u32_be(data, off + 12)
+        var lo: u32 = 0u32
+        var hi: u32 = groups
+        while lo < hi {
+            let mid: u32 = lo + (hi - lo) / 2u32
+            let p: usize = off + 16 + ((mid as usize) * 12)
+            let start_cp: u32 = read_u32_be(data, p)
+            let end_cp: u32 = read_u32_be(data, p + 4)
+            if cp < start_cp {
+                hi = mid
+            } else if cp > end_cp {
+                lo = mid + 1u32
+            } else {
+                let gid_base: u32 = read_u32_be(data, p + 8)
+                let gid: u32 = gid_base + (cp - start_cp)
+                if gid < (face.num_glyphs as u32) {
+                    return gid as u16
+                }
+                return 0u16
+            }
+        }
+        return 0u16
+    }
+    if face.cmap_format == 4u16 {
+        if cp >= 0xffffu32 || avail < 16 {
+            return 0u16
+        }
+        let length: usize = read_u16_be(data, off + 2) as usize
+        let seg_count: usize = (read_u16_be(data, off + 6) as usize) / 2
+        let end_off: usize = off + 14
+        let start_off: usize = end_off + seg_count * 2 + 2
+        let delta_off: usize = start_off + seg_count * 2
+        let range_off: usize = delta_off + seg_count * 2
+        var i: usize = 0
+        while i < seg_count {
+            let end_cp: u32 = read_u16_be(data, end_off + i * 2) as u32
+            if cp <= end_cp {
+                let start_cp: u32 = read_u16_be(data, start_off + i * 2) as u32
+                if cp < start_cp {
+                    return 0u16
+                }
+                let delta: i32 = read_i16_be(data, delta_off + i * 2) as i32
+                let ro_pos: usize = range_off + i * 2
+                let ro: usize = read_u16_be(data, ro_pos) as usize
+                var raw_gid: u32 = 0u32
+                if ro == 0 {
+                    raw_gid = (cp + (delta as u32)) & 0xffffu32
+                } else {
+                    let addr: usize = ro_pos + ro + ((cp - start_cp) as usize) * 2
+                    if addr + 2 > off + length {
+                        return 0u16
+                    }
+                    let g: u32 = read_u16_be(data, addr) as u32
+                    if g != 0u32 {
+                        raw_gid = (g + (delta as u32)) & 0xffffu32
+                    }
+                }
+                if raw_gid < (face.num_glyphs as u32) {
+                    return raw_gid as u16
+                }
+                return 0u16
+            }
+            i += 1
+        }
+    }
+    return 0u16
+}
+
+func GetGlyphMetrics(face: &FontFace, data: []u8, gid: u16) -> GlyphMetrics {
+    if !face.valid || gid >= face.num_glyphs || face.units_per_em == 0u16 {
+        return GlyphMetrics.{  }
+    }
+    let base: usize = face.hmtx_off as usize
+    let nm: u16 = face.num_h_metrics
+    var adv: u16 = 0u16
+    var lsb: i16 = 0i16
+    if gid < nm {
+        let p: usize = base + (gid as usize) * 4
+        adv = read_u16_be(data, p)
+        lsb = read_i16_be(data, p + 2)
+    } else {
+        let lp: usize = base + ((nm - 1u16) as usize) * 4
+        adv = read_u16_be(data, lp)
+        let sp: usize = base + (nm as usize) * 4 + ((gid - nm) as usize) * 2
+        lsb = read_i16_be(data, sp)
+    }
+    let inv_upm: f64 = 1.0 / (face.units_per_em as f64)
+    return GlyphMetrics.{ advance_width: adv, left_side_bearing: lsb, advance_em: (adv as f64) * inv_upm, lsb_em: (lsb as f64) * inv_upm }
+}
+
+func GlyphAdvanceEm(face: &FontFace, data: []u8, gid: u16) -> f64 {
+    return GetGlyphMetrics(face, data, gid).advance_em
+}
+
+// ── Legacy `kern` + OpenType `GPOS` Pair Positioning (Format 1 & Format 2) ────
+func value_record_size(fmt: u16) -> usize {
+    var n: usize = 0
+    var bit: u16 = 0u16
+    while bit < 16u16 {
+        if (fmt & (1u16 << bit)) != 0u16 {
+            n += 2
+        }
+        bit += 1u16
+    }
+    return n
+}
+
+func read_x_advance(data: []u8, off: usize, fmt: u16) -> i16 {
+    if (fmt & 4u16) == 0u16 {
+        return 0i16
+    }
+    var p: usize = off
+    if (fmt & 1u16) != 0u16 {
+        p += 2
+    }
+    if (fmt & 2u16) != 0u16 {
+        p += 2
+    }
+    return read_i16_be(data, p)
+}
+
+// coverage_index returns the coverage index of gid, or -1 if absent.
+func coverage_index(data: []u8, cov_off: usize, limit: usize, gid: u16) -> i32 {
+    if cov_off + 4 > limit {
+        return -1
+    }
+    let fmt: u16 = read_u16_be(data, cov_off)
+    let count: usize = read_u16_be(data, cov_off + 2) as usize
+    if fmt == 1u16 {
+        if count > (limit - cov_off - 4) / 2 {
+            return -1
+        }
+        var lo: usize = 0
+        var hi: usize = count
+        while lo < hi {
+            let mid: usize = lo + (hi - lo) / 2
+            let g: u16 = read_u16_be(data, cov_off + 4 + mid * 2)
+            if gid < g {
+                hi = mid
+            } else if gid > g {
+                lo = mid + 1
+            } else {
+                return mid as i32
+            }
+        }
+        return -1
+    }
+    if fmt == 2u16 {
+        if count > (limit - cov_off - 4) / 6 {
+            return -1
+        }
+        var lo2: usize = 0
+        var hi2: usize = count
+        while lo2 < hi2 {
+            let mid2: usize = lo2 + (hi2 - lo2) / 2
+            let p: usize = cov_off + 4 + mid2 * 6
+            let start_g: u16 = read_u16_be(data, p)
+            let end_g: u16 = read_u16_be(data, p + 2)
+            if gid < start_g {
+                hi2 = mid2
+            } else if gid > end_g {
+                lo2 = mid2 + 1
+            } else {
+                let start_idx: u16 = read_u16_be(data, p + 4)
+                return ((start_idx as u32) + ((gid - start_g) as u32)) as i32
+            }
+        }
+    }
+    return -1
+}
+
+func class_def_get(data: []u8, off: usize, limit: usize, gid: u16) -> u16 {
+    if off + 4 > limit {
+        return 0u16
+    }
+    let fmt: u16 = read_u16_be(data, off)
+    if fmt == 1u16 {
+        if off + 6 > limit {
+            return 0u16
+        }
+        let start_g: u16 = read_u16_be(data, off + 2)
+        let count: u16 = read_u16_be(data, off + 4)
+        if gid < start_g || gid - start_g >= count {
+            return 0u16
+        }
+        let p: usize = off + 6 + ((gid - start_g) as usize) * 2
+        if p + 2 > limit {
+            return 0u16
+        }
+        return read_u16_be(data, p)
+    }
+    if fmt == 2u16 {
+        let count2: usize = read_u16_be(data, off + 2) as usize
+        if count2 > (limit - off - 4) / 6 {
+            return 0u16
+        }
+        var lo: usize = 0
+        var hi: usize = count2
+        while lo < hi {
+            let mid: usize = lo + (hi - lo) / 2
+            let p2: usize = off + 4 + mid * 6
+            let s: u16 = read_u16_be(data, p2)
+            let e: u16 = read_u16_be(data, p2 + 2)
+            if gid < s {
+                hi = mid
+            } else if gid > e {
+                lo = mid + 1
+            } else {
+                return read_u16_be(data, p2 + 4)
+            }
+        }
+    }
+    return 0u16
+}
+
+func lookup_pair_pos(data: []u8, off: usize, limit: usize, left_gid: u16, right_gid: u16) -> i16 {
+    if off + 10 > limit {
+        return 0i16
+    }
+    let fmt: u16 = read_u16_be(data, off)
+    let cov_rel: usize = read_u16_be(data, off + 2) as usize
+    let vf1: u16 = read_u16_be(data, off + 4)
+    let vf2: u16 = read_u16_be(data, off + 6)
+    if (vf1 & 4u16) == 0u16 {
+        return 0i16
+    }
+    let cov_off: usize = off + cov_rel
+    let ci: i32 = coverage_index(data, cov_off, limit, left_gid)
+    if ci < 0 {
+        return 0i16
+    }
+    let sz1: usize = value_record_size(vf1)
+    let sz2: usize = value_record_size(vf2)
+    if fmt == 1u16 {
+        let pair_set_count: usize = read_u16_be(data, off + 8) as usize
+        if (ci as usize) >= pair_set_count || pair_set_count > (limit - off - 10) / 2 {
+            return 0i16
+        }
+        let ps_rel: usize = read_u16_be(data, off + 10 + (ci as usize) * 2) as usize
+        let ps_off: usize = off + ps_rel
+        if ps_off + 2 > limit {
+            return 0i16
+        }
+        let count: usize = read_u16_be(data, ps_off) as usize
+        let rec_sz: usize = 2 + sz1 + sz2
+        if rec_sz == 0 || count > (limit - ps_off - 2) / rec_sz {
+            return 0i16
+        }
+        var j: usize = 0
+        while j < count {
+            let q: usize = ps_off + 2 + j * rec_sz
+            let second: u16 = read_u16_be(data, q)
+            if second == right_gid {
+                return read_x_advance(data, q + 2, vf1)
+            }
+            if second > right_gid {
+                return 0i16
+            }
+            j += 1
+        }
+        return 0i16
+    }
+    if fmt == 2u16 {
+        if off + 16 > limit {
+            return 0i16
+        }
+        let cd1_off: usize = off + (read_u16_be(data, off + 8) as usize)
+        let cd2_off: usize = off + (read_u16_be(data, off + 10) as usize)
+        let c1_count: usize = read_u16_be(data, off + 12) as usize
+        let c2_count: usize = read_u16_be(data, off + 14) as usize
+        let rec_sz2: usize = sz1 + sz2
+        if rec_sz2 == 0 || c1_count == 0 || c2_count == 0 {
+            return 0i16
+        }
+        let c1: usize = class_def_get(data, cd1_off, limit, left_gid) as usize
+        let c2: usize = class_def_get(data, cd2_off, limit, right_gid) as usize
+        if c1 >= c1_count || c2 >= c2_count {
+            return 0i16
+        }
+        let total_cells: u64 = (c1_count as u64) * (c2_count as u64) * (rec_sz2 as u64)
+        if total_cells > ((limit - off - 16) as u64) {
+            return 0i16
+        }
+        let cell: usize = off + 16 + (c1 * c2_count + c2) * rec_sz2
+        return read_x_advance(data, cell, vf1)
+    }
+    return 0i16
+}
+
+func lookup_gpos_kern(face: &FontFace, data: []u8, left_gid: u16, right_gid: u16) -> i16 {
+    if face.gpos_len < 10u32 {
+        return 0i16
+    }
+    let base: usize = face.gpos_off as usize
+    let limit: usize = base + (face.gpos_len as usize)
+    if limit > data.len {
+        return 0i16
+    }
+    let lookup_off: usize = base + (read_u16_be(data, base + 8) as usize)
+    if lookup_off + 2 > limit {
+        return 0i16
+    }
+    let lookup_count: usize = read_u16_be(data, lookup_off) as usize
+    if lookup_count > (limit - lookup_off - 2) / 2 {
+        return 0i16
+    }
+    var i: usize = 0
+    while i < lookup_count {
+        let lo: usize = lookup_off + (read_u16_be(data, lookup_off + 2 + i * 2) as usize)
+        if lo + 6 <= limit {
+            let typ: u16 = read_u16_be(data, lo)
+            let sub_count: usize = read_u16_be(data, lo + 4) as usize
+            if sub_count <= (limit - lo - 6) / 2 {
+                var j: usize = 0
+                while j < sub_count {
+                    let so: usize = lo + (read_u16_be(data, lo + 6 + j * 2) as usize)
+                    if typ == 2u16 {
+                        let kv: i16 = lookup_pair_pos(data, so, limit, left_gid, right_gid)
+                        if kv != 0i16 {
+                            return kv
+                        }
+                    } else if typ == 9u16 && so + 8 <= limit {
+                        let ext_typ: u16 = read_u16_be(data, so + 2)
+                        let ext_off: u32 = read_u32_be(data, so + 4)
+                        if ext_typ == 2u16 && (so as u64) + (ext_off as u64) < (limit as u64) {
+                            let kv2: i16 = lookup_pair_pos(data, so + (ext_off as usize), limit, left_gid, right_gid)
+                            if kv2 != 0i16 {
+                                return kv2
+                            }
+                        }
+                    }
+                    j += 1
+                }
+            }
+        }
+        i += 1
+    }
+    return 0i16
+}
+
+func lookup_legacy_kern(face: &FontFace, data: []u8, left_gid: u16, right_gid: u16) -> i16 {
+    if face.kern_len < 4u32 {
+        return 0i16
+    }
+    let base: usize = face.kern_off as usize
+    let limit: usize = base + (face.kern_len as usize)
+    if limit > data.len {
+        return 0i16
+    }
+    let tables: usize = read_u16_be(data, base + 2) as usize
+    var off: usize = base + 4
+    var i: usize = 0
+    while i < tables && off + 6 <= limit {
+        let length: usize = read_u16_be(data, off + 2) as usize
+        if length < 6 || off + length > limit {
+            return 0i16
+        }
+        let cov: u16 = read_u16_be(data, off + 4)
+        let fmt: u16 = cov >> 8
+        if fmt == 0u16 && length >= 14 {
+            let n: usize = read_u16_be(data, off + 6) as usize
+            let p: usize = off + 14
+            if n <= (off + length - p) / 6 {
+                var lo: usize = 0
+                var hi: usize = n
+                let want_pair: u32 = ((left_gid as u32) << 16) | (right_gid as u32)
+                var found_sorted: bool = false
+                while lo < hi {
+                    let mid: usize = lo + (hi - lo) / 2
+                    let q: usize = p + mid * 6
+                    let pair: u32 = read_u32_be(data, q)
+                    if want_pair < pair {
+                        hi = mid
+                    } else if want_pair > pair {
+                        lo = mid + 1
+                    } else {
+                        found_sorted = true
+                        return read_i16_be(data, q + 4)
+                    }
+                }
+                if !found_sorted {
+                    // Fallback linear scan if table is unsorted.
+                    var j: usize = 0
+                    while j < n {
+                        let q2: usize = p + j * 6
+                        if read_u32_be(data, q2) == want_pair {
+                            return read_i16_be(data, q2 + 4)
+                        }
+                        j += 1
+                    }
+                }
+            }
+        }
+        off += length
+        i += 1
+    }
+    return 0i16
+}
+
+func LookupKernUnits(face: &FontFace, data: []u8, left_gid: u16, right_gid: u16) -> i16 {
+    if !face.valid {
+        return 0i16
+    }
+    let gk: i16 = lookup_gpos_kern(face, data, left_gid, right_gid)
+    if gk != 0i16 {
+        return gk
+    }
+    return lookup_legacy_kern(face, data, left_gid, right_gid)
+}
+
+func LookupKernEm(face: &FontFace, data: []u8, left_gid: u16, right_gid: u16) -> f64 {
+    if !face.valid || face.units_per_em == 0u16 {
+        return 0.0
+    }
+    return (LookupKernUnits(face, data, left_gid, right_gid) as f64) / (face.units_per_em as f64)
+}
+
+// ── OpenType `GSUB` Simple Ligature Lookup ────────────────────────────────────
+func gsub_feature_uses_lookup(data: []u8, feat_off: usize, limit: usize, lookup_idx: u16) -> bool {
+    if feat_off + 2 > limit {
+        return true
+    }
+    let fc: usize = read_u16_be(data, feat_off) as usize
+    if fc == 0 || fc > (limit - feat_off - 2) / 6 {
+        return true
+    }
+    var i: usize = 0
+    while i < fc {
+        let p: usize = feat_off + 2 + i * 6
+        let is_liga: bool = tag_eq(data, p, 108u8, 105u8, 103u8, 97u8)
+        let is_rlig: bool = tag_eq(data, p, 114u8, 108u8, 105u8, 103u8)
+        let is_clig: bool = tag_eq(data, p, 99u8, 108u8, 105u8, 103u8)
+        if is_liga || is_rlig || is_clig {
+            let fo: usize = feat_off + (read_u16_be(data, p + 4) as usize)
+            if fo + 4 <= limit {
+                let n: usize = read_u16_be(data, fo + 2) as usize
+                if n <= (limit - fo - 4) / 2 {
+                    var j: usize = 0
+                    while j < n {
+                        if read_u16_be(data, fo + 4 + j * 2) == lookup_idx {
+                            return true
+                        }
+                        j += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+func match_ligature_subtable(data: []u8, off: usize, limit: usize, glyphs: []u16, start: usize, best: &mut LigatureMatch) {
+    if start >= glyphs.len {
+        return
+    }
+    if off + 6 > limit || read_u16_be(data, off) != 1u16 {
+        return
+    }
+    let cov_off: usize = off + (read_u16_be(data, off + 2) as usize)
+    let sets: usize = read_u16_be(data, off + 4) as usize
+    if sets > (limit - off - 6) / 2 {
+        return
+    }
+    let ci: i32 = coverage_index(data, cov_off, limit, glyphs[start])
+    if ci < 0 || (ci as usize) >= sets {
+        return
+    }
+    let set_off: usize = off + (read_u16_be(data, off + 6 + (ci as usize) * 2) as usize)
+    if set_off + 2 > limit {
+        return
+    }
+    let lig_count: usize = read_u16_be(data, set_off) as usize
+    if lig_count > (limit - set_off - 2) / 2 {
+        return
+    }
+    var j: usize = 0
+    while j < lig_count {
+        let lig_off: usize = set_off + (read_u16_be(data, set_off + 2 + j * 2) as usize)
+        if lig_off + 4 <= limit {
+            let lig_gid: u16 = read_u16_be(data, lig_off)
+            let comp_count: usize = read_u16_be(data, lig_off + 2) as usize
+            if comp_count >= 2 && comp_count <= (limit - lig_off - 4) / 2 + 1 && start + comp_count <= glyphs.len {
+                var ok: bool = true
+                var k: usize = 1
+                while k < comp_count {
+                    if glyphs[start + k] != read_u16_be(data, lig_off + 2 + k * 2) {
+                        ok = false
+                        break
+                    }
+                    k += 1
+                }
+                if ok && (comp_count as u32) > best.consumed {
+                    best.glyph_id = lig_gid
+                    best.consumed = comp_count as u32
+                    best.matched = true
+                }
+            }
+        }
+        j += 1
+    }
+}
+
+func LookupLigature(face: &FontFace, data: []u8, glyphs: []u16, start: usize) -> LigatureMatch {
+    var best: LigatureMatch = LigatureMatch.{  }
+    if !face.valid || face.gsub_len < 10u32 || start + 1 >= glyphs.len {
+        return best
+    }
+    let base: usize = face.gsub_off as usize
+    let limit: usize = base + (face.gsub_len as usize)
+    if limit > data.len {
+        return best
+    }
+    let feat_off: usize = base + (read_u16_be(data, base + 6) as usize)
+    let lookup_off: usize = base + (read_u16_be(data, base + 8) as usize)
+    if lookup_off + 2 > limit {
+        return best
+    }
+    let lookup_count: usize = read_u16_be(data, lookup_off) as usize
+    if lookup_count > (limit - lookup_off - 2) / 2 {
+        return best
+    }
+    var i: usize = 0
+    while i < lookup_count {
+        if gsub_feature_uses_lookup(data, feat_off, limit, i as u16) {
+            let lo: usize = lookup_off + (read_u16_be(data, lookup_off + 2 + i * 2) as usize)
+            if lo + 6 <= limit {
+                let typ: u16 = read_u16_be(data, lo)
+                let n: usize = read_u16_be(data, lo + 4) as usize
+                if n <= (limit - lo - 6) / 2 {
+                    var j: usize = 0
+                    while j < n {
+                        let so: usize = lo + (read_u16_be(data, lo + 6 + j * 2) as usize)
+                        if typ == 4u16 {
+                            match_ligature_subtable(data, so, limit, glyphs, start, &mut best)
+                        } else if typ == 7u16 && so + 8 <= limit {
+                            let ext_typ: u16 = read_u16_be(data, so + 2)
+                            let ext_off: u32 = read_u32_be(data, so + 4)
+                            if ext_typ == 4u16 && (so as u64) + (ext_off as u64) < (limit as u64) {
+                                match_ligature_subtable(data, so + (ext_off as usize), limit, glyphs, start, &mut best)
+                            }
+                        }
+                        j += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return best
+}
+
+// ── `loca` & `glyf` Simple + Composite Outline Extraction ─────────────────────
+func GetGlyphDataRange(face: &FontFace, data: []u8, gid: u16) -> TableSpan {
+    if !face.valid || gid >= face.num_glyphs || face.loca_len == 0u32 || face.glyf_len == 0u32 {
+        return TableSpan.{  }
+    }
+    let loca_base: usize = face.loca_off as usize
+    var start: u64 = 0u64
+    var end: u64 = 0u64
+    if face.index_to_loc_format == 0i16 {
+        let need: u64 = ((gid as u64) + 2u64) * 2u64
+        if need > (face.loca_len as u64) {
+            return TableSpan.{  }
+        }
+        let p: usize = loca_base + (gid as usize) * 2
+        start = (read_u16_be(data, p) as u64) * 2u64
+        end = (read_u16_be(data, p + 2) as u64) * 2u64
+    } else {
+        let need2: u64 = ((gid as u64) + 2u64) * 4u64
+        if need2 > (face.loca_len as u64) {
+            return TableSpan.{  }
+        }
+        let p2: usize = loca_base + (gid as usize) * 4
+        start = read_u32_be(data, p2) as u64
+        end = read_u32_be(data, p2 + 4) as u64
+    }
+    if end <= start || end > (face.glyf_len as u64) {
+        return TableSpan.{  }
+    }
+    let abs_off: u64 = (face.glyf_off as u64) + start
+    let span_len: u64 = end - start
+    if abs_off + span_len > (data.len as u64) {
+        return TableSpan.{  }
+    }
+    return TableSpan.{ off: abs_off as u32, len: span_len as u32 }
+}
+
+struct OutlineCursor {
+    pt_count: u32,
+    contour_count: u32,
+}
+
+func emit_outline_pt(mut pts: []mut OutlinePoint, cur: &mut OutlineCursor, x: f64, y: f64) -> bool {
+    let idx: usize = cur.pt_count as usize
+    if idx >= pts.len {
+        return false
+    }
+    pts[idx] = OutlinePoint.{ x: x, y: y }
+    cur.pt_count += 1u32
+    return true
+}
+
+func emit_quad_curve(mut pts: []mut OutlinePoint, cur: &mut OutlineCursor, x0: f64, y0: f64, cx: f64, cy: f64, x1: f64, y1: f64, steps: i32) -> bool {
+    if steps <= 0 {
+        return true
+    }
+    var s: i32 = 1
+    while s <= steps {
+        let t: f64 = (s as f64) / (steps as f64)
+        let u: f64 = 1.0 - t
+        let px: f64 = u * u * x0 + 2.0 * u * t * cx + t * t * x1
+        let py: f64 = u * u * y0 + 2.0 * u * t * cy + t * t * y1
+        if !emit_outline_pt(pts, cur, px, py) {
+            return false
+        }
+        s += 1
+    }
+    return true
+}
+
+struct CompFrame {
+    off: usize,
+    limit: usize,
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    tx: f64,
+    ty: f64,
+    pt_start: u32,
+    comps: i32,
+}
+
+func read_f2dot14(data: []u8, off: usize) -> f64 {
+    return (read_i16_be(data, off) as f64) / 16384.0
+}
+
+func extract_simple_glyph(data: []u8, g_off: usize, g_len: usize, num_contours: usize, scale: f64, steps: i32, mut pts: []mut OutlinePoint, mut contours: []mut OutlineContour, cur: &mut OutlineCursor) -> i32 {
+    let g_end: usize = g_off + g_len
+    let end_pts_off: usize = g_off + 10
+    if end_pts_off + num_contours * 2 + 2 > g_end {
+        return TL_ERR_INVALID_GLYPH
+    }
+    let total_pts: usize = (read_u16_be(data, end_pts_off + (num_contours - 1) * 2) as usize) + 1
+    let ins_len: usize = read_u16_be(data, end_pts_off + num_contours * 2) as usize
+    let flags_start: usize = end_pts_off + num_contours * 2 + 2 + ins_len
+    if flags_start > g_end {
+        return TL_ERR_INVALID_GLYPH
+    }
+    // Pass 1 over flags to compute exact x and y coordinate stream start offsets.
+    var f_pos: usize = flags_start
+    var x_bytes: usize = 0
+    var y_bytes: usize = 0
+    var p_idx: usize = 0
+    while p_idx < total_pts {
+        if f_pos >= g_end {
+            return TL_ERR_INVALID_GLYPH
+        }
+        let fl: u8 = data[f_pos]
+        f_pos += 1
+        var rep: usize = 1
+        if (fl & 0x08u8) != 0u8 {
+            if f_pos >= g_end {
+                return TL_ERR_INVALID_GLYPH
+            }
+            rep = (data[f_pos] as usize) + 1
+            f_pos += 1
+        }
+        if p_idx + rep > total_pts {
+            return TL_ERR_INVALID_GLYPH
+        }
+        var dx_sz: usize = 0
+        if (fl & 0x02u8) != 0u8 {
+            dx_sz = 1
+        } else if (fl & 0x10u8) == 0u8 {
+            dx_sz = 2
+        }
+        var dy_sz: usize = 0
+        if (fl & 0x04u8) != 0u8 {
+            dy_sz = 1
+        } else if (fl & 0x20u8) == 0u8 {
+            dy_sz = 2
+        }
+        x_bytes += dx_sz * rep
+        y_bytes += dy_sz * rep
+        p_idx += rep
+    }
+    let x_start: usize = f_pos
+    let y_start: usize = x_start + x_bytes
+    if y_start + y_bytes > g_end {
+        return TL_ERR_INVALID_GLYPH
+    }
+    // Pass 2: stream contours with O(1) stack state (first/second/prev points only).
+    var fc: usize = flags_start
+    var f_rem: usize = 0
+    var cur_fl: u8 = 0u8
+    var xp: usize = x_start
+    var yp: usize = y_start
+    var cx_i: i32 = 0
+    var cy_i: i32 = 0
+    var c_start_idx: usize = 0
+    var c_idx: usize = 0
+    while c_idx < num_contours {
+        let c_end_idx: usize = read_u16_be(data, end_pts_off + c_idx * 2) as usize
+        if c_end_idx < c_start_idx || c_end_idx >= total_pts {
+            return TL_ERR_INVALID_GLYPH
+        }
+        let c_out_start: u32 = cur.pt_count
+        var started: bool = false
+        var start_x: f64 = 0.0
+        var start_y: f64 = 0.0
+        var first_x: f64 = 0.0
+        var first_y: f64 = 0.0
+        var first_on: bool = false
+        var has_ctrl: bool = false
+        var ctrl_x: f64 = 0.0
+        var ctrl_y: f64 = 0.0
+        var last_on_x: f64 = 0.0
+        var last_on_y: f64 = 0.0
+        var local_n: usize = 0
+        var pi: usize = c_start_idx
+        while pi <= c_end_idx {
+            if f_rem == 0 {
+                if fc >= g_end {
+                    return TL_ERR_INVALID_GLYPH
+                }
+                cur_fl = data[fc]
+                fc += 1
+                f_rem = 1
+                if (cur_fl & 0x08u8) != 0u8 {
+                    if fc >= g_end {
+                        return TL_ERR_INVALID_GLYPH
+                    }
+                    f_rem = (data[fc] as usize) + 1
+                    fc += 1
+                }
+            }
+            f_rem -= 1
+            var dx: i32 = 0
+            if (cur_fl & 0x02u8) != 0u8 {
+                let mag: i32 = data[xp] as i32
+                xp += 1
+                if (cur_fl & 0x10u8) != 0u8 {
+                    dx = mag
+                } else {
+                    dx = -mag
+                }
+            } else if (cur_fl & 0x10u8) == 0u8 {
+                dx = read_i16_be(data, xp) as i32
+                xp += 2
+            }
+            var dy: i32 = 0
+            if (cur_fl & 0x04u8) != 0u8 {
+                let magy: i32 = data[yp] as i32
+                yp += 1
+                if (cur_fl & 0x20u8) != 0u8 {
+                    dy = magy
+                } else {
+                    dy = -magy
+                }
+            } else if (cur_fl & 0x20u8) == 0u8 {
+                dy = read_i16_be(data, yp) as i32
+                yp += 2
+            }
+            cx_i += dx
+            cy_i += dy
+            let px: f64 = (cx_i as f64) * scale
+            let py: f64 = (cy_i as f64) * scale
+            let on_curve: bool = (cur_fl & 0x01u8) != 0u8
+            if local_n == 0 {
+                first_x = px
+                first_y = py
+                first_on = on_curve
+                if on_curve {
+                    start_x = px
+                    start_y = py
+                    last_on_x = px
+                    last_on_y = py
+                    started = true
+                    if !emit_outline_pt(pts, cur, px, py) {
+                        return TL_ERR_BUFFER_FULL
+                    }
+                }
+            } else if !started {
+                // First point was off-curve; compute effective start point.
+                if on_curve {
+                    start_x = px
+                    start_y = py
+                    last_on_x = px
+                    last_on_y = py
+                    has_ctrl = false
+                } else {
+                    start_x = 0.5 * (first_x + px)
+                    start_y = 0.5 * (first_y + py)
+                    last_on_x = start_x
+                    last_on_y = start_y
+                    has_ctrl = true
+                    ctrl_x = px
+                    ctrl_y = py
+                }
+                started = true
+                if !emit_outline_pt(pts, cur, start_x, start_y) {
+                    return TL_ERR_BUFFER_FULL
+                }
+            } else if on_curve {
+                if has_ctrl {
+                    if !emit_quad_curve(pts, cur, last_on_x, last_on_y, ctrl_x, ctrl_y, px, py, steps) {
+                        return TL_ERR_BUFFER_FULL
+                    }
+                    has_ctrl = false
+                } else {
+                    if !emit_outline_pt(pts, cur, px, py) {
+                        return TL_ERR_BUFFER_FULL
+                    }
+                }
+                last_on_x = px
+                last_on_y = py
+            } else {
+                if has_ctrl {
+                    let mid_x: f64 = 0.5 * (ctrl_x + px)
+                    let mid_y: f64 = 0.5 * (ctrl_y + py)
+                    if !emit_quad_curve(pts, cur, last_on_x, last_on_y, ctrl_x, ctrl_y, mid_x, mid_y, steps) {
+                        return TL_ERR_BUFFER_FULL
+                    }
+                    last_on_x = mid_x
+                    last_on_y = mid_y
+                }
+                has_ctrl = true
+                ctrl_x = px
+                ctrl_y = py
+            }
+            local_n += 1
+            pi += 1
+        }
+        // Close contour back to effective start point.
+        if started && local_n >= 2 {
+            if !first_on {
+                if has_ctrl {
+                    let mid_close_x: f64 = 0.5 * (ctrl_x + first_x)
+                    let mid_close_y: f64 = 0.5 * (ctrl_y + first_y)
+                    if !emit_quad_curve(pts, cur, last_on_x, last_on_y, ctrl_x, ctrl_y, mid_close_x, mid_close_y, steps) {
+                        return TL_ERR_BUFFER_FULL
+                    }
+                    last_on_x = mid_close_x
+                    last_on_y = mid_close_y
+                }
+                if !emit_quad_curve(pts, cur, last_on_x, last_on_y, first_x, first_y, start_x, start_y, steps) {
+                    return TL_ERR_BUFFER_FULL
+                }
+            } else if has_ctrl {
+                if !emit_quad_curve(pts, cur, last_on_x, last_on_y, ctrl_x, ctrl_y, start_x, start_y, steps) {
+                    return TL_ERR_BUFFER_FULL
+                }
+            }
+            // Drop duplicated closing point equal to start if present.
+            let written: u32 = cur.pt_count - c_out_start
+            if written >= 2u32 {
+                let last_i: usize = (cur.pt_count - 1u32) as usize
+                let first_i: usize = c_out_start as usize
+                if abs_f64(pts[last_i].x - pts[first_i].x) < 0.000000001 && abs_f64(pts[last_i].y - pts[first_i].y) < 0.000000001 {
+                    cur.pt_count -= 1u32
+                }
+            }
+            let final_n: u32 = cur.pt_count - c_out_start
+            if final_n >= 3u32 {
+                if (cur.contour_count as usize) >= contours.len {
+                    return TL_ERR_BUFFER_FULL
+                }
+                contours[cur.contour_count as usize] = OutlineContour.{ start: c_out_start, count: final_n }
+                cur.contour_count += 1u32
+            } else {
+                cur.pt_count = c_out_start
+            }
+        }
+        c_start_idx = c_end_idx + 1
+        c_idx += 1
+    }
+    return TL_OK
+}
+
+func ExtractGlyphOutline(face: &FontFace, data: []u8, gid: u16, scale: f64, flatten_steps: i32, mut pts_out: []mut OutlinePoint, mut contours_out: []mut OutlineContour) -> OutlineExtractResult {
+    var res: OutlineExtractResult = OutlineExtractResult.{  }
+    if !face.valid || gid >= face.num_glyphs {
+        res.err = TL_ERR_INVALID_GLYPH
+        return res
+    }
+    if !is_finite_f64(scale) || scale <= 0.0 {
+        res.err = TL_ERR_INVALID_ARG
+        return res
+    }
+    var steps: i32 = flatten_steps
+    if steps <= 0 {
+        steps = 4
+    }
+    if steps > 16 {
+        steps = 16
+    }
+    let root_span: TableSpan = GetGlyphDataRange(face, data, gid)
+    if root_span.len == 0u32 {
+        res.empty = true
+        res.err = TL_OK
+        return res
+    }
+    let r_off: usize = root_span.off as usize
+    if root_span.len < 10u32 {
+        res.err = TL_ERR_INVALID_GLYPH
+        return res
+    }
+    res.x_min = read_i16_be(data, r_off + 2)
+    res.y_min = read_i16_be(data, r_off + 4)
+    res.x_max = read_i16_be(data, r_off + 6)
+    res.y_max = read_i16_be(data, r_off + 8)
+    var cur: OutlineCursor = OutlineCursor.{  }
+    let root_nc: i16 = read_i16_be(data, r_off)
+    if root_nc == 0i16 {
+        res.empty = true
+        return res
+    }
+    if root_nc > 0i16 {
+        let rc: i32 = extract_simple_glyph(data, r_off, root_span.len as usize, root_nc as usize, scale, steps, pts_out, contours_out, &mut cur)
+        res.point_count = cur.pt_count
+        res.contour_count = cur.contour_count
+        res.err = rc
+        return res
+    }
+    // Composite glyph via explicit small stack (zero recursion, < 512 B stack).
+    var stack: [4]CompFrame
+    stack[0] = CompFrame.{ off: r_off + 10, limit: r_off + (root_span.len as usize), a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0, pt_start: 0u32, comps: 0 }
+    var sp: usize = 1
+    while sp > 0 {
+        let top: usize = sp - 1
+        let pos: usize = stack[top].off
+        let lim: usize = stack[top].limit
+        if pos + 4 > lim || stack[top].comps >= MAX_COMPOSITE_COMPONENTS {
+            res.err = TL_ERR_INVALID_GLYPH
+            return res
+        }
+        let flags: u16 = read_u16_be(data, pos)
+        let sub_gid: u16 = read_u16_be(data, pos + 2)
+        var p: usize = pos + 4
+        var arg1: i32 = 0
+        var arg2: i32 = 0
+        if (flags & 0x0001u16) != 0u16 {
+            if p + 4 > lim {
+                res.err = TL_ERR_INVALID_GLYPH
+                return res
+            }
+            arg1 = read_i16_be(data, p) as i32
+            arg2 = read_i16_be(data, p + 2) as i32
+            p += 4
+        } else {
+            if p + 2 > lim {
+                res.err = TL_ERR_INVALID_GLYPH
+                return res
+            }
+            arg1 = (data[p] as i8) as i32
+            arg2 = (data[p + 1] as i8) as i32
+            p += 2
+        }
+        var la: f64 = 1.0
+        var lb: f64 = 0.0
+        var lc: f64 = 0.0
+        var ld: f64 = 1.0
+        if (flags & 0x0008u16) != 0u16 {
+            if p + 2 > lim {
+                res.err = TL_ERR_INVALID_GLYPH
+                return res
+            }
+            let s: f64 = read_f2dot14(data, p)
+            la = s
+            ld = s
+            p += 2
+        } else if (flags & 0x0040u16) != 0u16 {
+            if p + 4 > lim {
+                res.err = TL_ERR_INVALID_GLYPH
+                return res
+            }
+            la = read_f2dot14(data, p)
+            ld = read_f2dot14(data, p + 2)
+            p += 4
+        } else if (flags & 0x0080u16) != 0u16 {
+            if p + 8 > lim {
+                res.err = TL_ERR_INVALID_GLYPH
+                return res
+            }
+            la = read_f2dot14(data, p)
+            lb = read_f2dot14(data, p + 2)
+            lc = read_f2dot14(data, p + 4)
+            ld = read_f2dot14(data, p + 6)
+            p += 8
+        }
+        var ltx: f64 = 0.0
+        var lty: f64 = 0.0
+        if (flags & 0x0002u16) != 0u16 {
+            ltx = (arg1 as f64) * scale
+            lty = (arg2 as f64) * scale
+        }
+        // Compose parent affine with local affine: parent * local.
+        let pa: f64 = stack[top].a
+        let pb: f64 = stack[top].b
+        let pc: f64 = stack[top].c
+        let pd: f64 = stack[top].d
+        let ptx: f64 = stack[top].tx
+        let pty: f64 = stack[top].ty
+        let ca: f64 = pa * la + pc * lb
+        let cb: f64 = pb * la + pd * lb
+        let cc: f64 = pa * lc + pc * ld
+        let cd: f64 = pb * lc + pd * ld
+        let ctx: f64 = pa * ltx + pc * lty + ptx
+        let cty: f64 = pb * ltx + pd * lty + pty
+        stack[top].comps += 1
+        if (flags & 0x0020u16) != 0u16 {
+            stack[top].off = p
+        } else {
+            sp -= 1
+        }
+        let sub_span: TableSpan = GetGlyphDataRange(face, data, sub_gid)
+        if sub_span.len >= 10u32 {
+            let s_off: usize = sub_span.off as usize
+            let sub_nc: i16 = read_i16_be(data, s_off)
+            if sub_nc > 0i16 {
+                let prev_pt_count: u32 = cur.pt_count
+                let rc2: i32 = extract_simple_glyph(data, s_off, sub_span.len as usize, sub_nc as usize, scale, steps, pts_out, contours_out, &mut cur)
+                if rc2 != TL_OK {
+                    res.err = rc2
+                    return res
+                }
+                var k: u32 = prev_pt_count
+                while k < cur.pt_count {
+                    let ox: f64 = pts_out[k as usize].x
+                    let oy: f64 = pts_out[k as usize].y
+                    pts_out[k as usize] = OutlinePoint.{ x: ca * ox + cc * oy + ctx, y: cb * ox + cd * oy + cty }
+                    k += 1u32
+                }
+            } else if sub_nc < 0i16 && sp < MAX_COMPOSITE_DEPTH {
+                stack[sp] = CompFrame.{ off: s_off + 10, limit: s_off + (sub_span.len as usize), a: ca, b: cb, c: cc, d: cd, tx: ctx, ty: cty, pt_start: cur.pt_count, comps: 0 }
+                sp += 1
+            }
+        }
+    }
+    res.point_count = cur.pt_count
+    res.contour_count = cur.contour_count
+    res.empty = cur.contour_count == 0u32
+    res.err = TL_OK
+    return res
+}
+
+// ── Shaper & Measurement ──────────────────────────────────────────────────────
+struct ClusterOffset {
+    byte_start: usize,
+    byte_end: usize,
+    rune_start: usize,
+    rune_end: usize,
+}
+
+struct ShapedGlyph {
+    id: u32,
+    face_index: u16,
+    advance_x: f64,
+    advance_y: f64,
+    kerning_x: f64,
+    kerning_y: f64,
+    offset_x: f64,
+    offset_y: f64,
+    cluster: ClusterOffset,
+}
+
+struct ShapeResult {
+    glyph_count: usize,
+    advance_x: f64,
+    advance_y: f64,
+    direction: i32,
+    err: i32,
+}
+
+func is_rtl_cp(cp: u32) -> bool {
+    let bc: i32 = CodepointBidiClass(cp)
+    return bc == BIDI_R || bc == BIDI_AL
+}
+
+func is_ltr_strong_cp(cp: u32) -> bool {
+    return CodepointBidiClass(cp) == BIDI_L
+}
+
+func LookupGlyphFallback(primary: &FontFace, primary_data: []u8, fallback: &FontFace, fallback_data: []u8, cp: u32) -> u32 {
+    let g: u16 = LookupGlyph(primary, primary_data, cp)
+    if g != 0u16 {
+        return g as u32
+    }
+    if fallback.valid {
+        return LookupGlyph(fallback, fallback_data, cp) as u32
+    }
+    return 0u32
+}
+
+func shape_range_ligatures_and_kern(face: &FontFace, data: []u8, apply_ligatures: bool, apply_kerning: bool, mut out: []mut ShapedGlyph, run_start: usize, run_end: usize) -> usize {
+    var cur_end: usize = run_end
+    if apply_ligatures && face.gsub_len >= 10u32 && run_end - run_start >= 2 {
+        var gids_buf: [16]u16
+        var read_i: usize = run_start
+        var write_i: usize = run_start
+        while read_i < run_end {
+            var win: usize = run_end - read_i
+            if win > 16 {
+                win = 16
+            }
+            var wi: usize = 0
+            while wi < win {
+                gids_buf[wi] = out[read_i + wi].id as u16
+                wi += 1
+            }
+            let lm: LigatureMatch = LookupLigature(face, data, gids_buf[0..win], 0)
+            if lm.matched && (lm.consumed as usize) >= 2 && read_i + (lm.consumed as usize) <= run_end {
+                let last_i: usize = read_i + (lm.consumed as usize) - 1
+                var merged: ShapedGlyph = out[read_i]
+                merged.id = lm.glyph_id as u32
+                merged.advance_x = GlyphAdvanceEm(face, data, lm.glyph_id)
+                merged.advance_y = 0.0
+                merged.cluster.byte_end = out[last_i].cluster.byte_end
+                merged.cluster.rune_end = out[last_i].cluster.rune_end
+                out[write_i] = merged
+                write_i += 1
+                read_i += (lm.consumed as usize)
+            } else {
+                out[write_i] = out[read_i]
+                write_i += 1
+                read_i += 1
+            }
+        }
+        cur_end = write_i
+    }
+    if apply_kerning && cur_end - run_start >= 2 {
+        var ki: usize = run_start + 1
+        while ki < cur_end {
+            let lg: u16 = out[ki - 1].id as u16
+            let rg: u16 = out[ki].id as u16
+            out[ki].kerning_x = LookupKernEm(face, data, lg, rg)
+            ki += 1
+        }
+    }
+    return cur_end
+}
+
+func shape_text_impl(primary: &FontFace, primary_data: []u8, fallback: &FontFace, fallback_data: []u8, use_fallback: bool, text: []u8, apply_ligatures: bool, apply_kerning: bool, mut out: []mut ShapedGlyph) -> ShapeResult {
+    var res: ShapeResult = ShapeResult.{ direction: DIR_LTR, err: TL_OK }
+    if !primary.valid {
+        res.err = TL_ERR_INVALID_ARG
+        return res
+    }
+    if text.len == 0 {
+        return res
+    }
+    var pos: usize = 0
+    var ri: usize = 0
+    var count: usize = 0
+    var dir_set: bool = false
+    while pos < text.len {
+        let r: Utf8Rune = DecodeUtf8(text, pos)
+        if !r.ok {
+            res.err = TL_ERR_INVALID_UTF8
+            return res
+        }
+        if !dir_set {
+            if is_rtl_cp(r.cp) {
+                res.direction = DIR_RTL
+                dir_set = true
+            } else if is_ltr_strong_cp(r.cp) {
+                res.direction = DIR_LTR
+                dir_set = true
+            }
+        }
+        if count >= out.len {
+            res.err = TL_ERR_BUFFER_FULL
+            return res
+        }
+        var fi: u16 = 0u16
+        var gid: u16 = LookupGlyph(primary, primary_data, r.cp)
+        var adv: f64 = 0.0
+        if gid == 0u16 && use_fallback && fallback.valid {
+            let fg: u16 = LookupGlyph(fallback, fallback_data, r.cp)
+            if fg != 0u16 {
+                fi = 1u16
+                gid = fg
+                adv = GlyphAdvanceEm(fallback, fallback_data, gid)
+            } else {
+                adv = GlyphAdvanceEm(primary, primary_data, 0u16)
+            }
+        } else {
+            adv = GlyphAdvanceEm(primary, primary_data, gid)
+        }
+        out[count] = ShapedGlyph.{ id: gid as u32, face_index: fi, advance_x: adv, advance_y: 0.0, kerning_x: 0.0, kerning_y: 0.0, offset_x: 0.0, offset_y: 0.0, cluster: ClusterOffset.{ byte_start: pos, byte_end: pos + r.size, rune_start: ri, rune_end: ri + 1 } }
+        count += 1
+        pos += r.size
+        ri += 1
+    }
+    // Shape each contiguous same-face run in place.
+    var read_run: usize = 0
+    var write_total: usize = 0
+    while read_run < count {
+        let fi_run: u16 = out[read_run].face_index
+        var run_end: usize = read_run + 1
+        while run_end < count && out[run_end].face_index == fi_run {
+            run_end += 1
+        }
+        if write_total != read_run {
+            var mv: usize = read_run
+            while mv < run_end {
+                out[write_total + (mv - read_run)] = out[mv]
+                mv += 1
+            }
+        }
+        let shifted_end: usize = write_total + (run_end - read_run)
+        var new_end: usize = shifted_end
+        if fi_run == 0u16 {
+            new_end = shape_range_ligatures_and_kern(primary, primary_data, apply_ligatures, apply_kerning, out, write_total, shifted_end)
+        } else {
+            new_end = shape_range_ligatures_and_kern(fallback, fallback_data, apply_ligatures, apply_kerning, out, write_total, shifted_end)
+        }
+        write_total = new_end
+        read_run = run_end
+    }
+    var total_adv: f64 = 0.0
+    var ti: usize = 0
+    while ti < write_total {
+        total_adv = total_adv + out[ti].advance_x + out[ti].kerning_x
+        ti += 1
+    }
+    res.glyph_count = write_total
+    res.advance_x = total_adv
+    return res
+}
+
+func ShapeText(face: &FontFace, data: []u8, text: []u8, apply_ligatures: bool, apply_kerning: bool, mut out: []mut ShapedGlyph) -> ShapeResult {
+    return shape_text_impl(face, data, face, data, false, text, apply_ligatures, apply_kerning, out)
+}
+
+func ShapeTextFallback(primary: &FontFace, primary_data: []u8, fallback: &FontFace, fallback_data: []u8, text: []u8, apply_ligatures: bool, apply_kerning: bool, mut out: []mut ShapedGlyph) -> ShapeResult {
+    return shape_text_impl(primary, primary_data, fallback, fallback_data, true, text, apply_ligatures, apply_kerning, out)
+}
+
+func measure_text_width_impl(primary: &FontFace, primary_data: []u8, fallback: &FontFace, fallback_data: []u8, use_fallback: bool, text: []u8, font_size: f64, apply_kerning: bool) -> f64 {
+    if !primary.valid || !is_finite_f64(font_size) || font_size <= 0.0 {
+        return 0.0
+    }
+    var pos: usize = 0
+    var total: f64 = 0.0
+    var has_prev: bool = false
+    var prev_gid: u16 = 0u16
+    var prev_fi: u16 = 0u16
+    while pos < text.len {
+        let r: Utf8Rune = DecodeUtf8(text, pos)
+        var fi: u16 = 0u16
+        var gid: u16 = LookupGlyph(primary, primary_data, r.cp)
+        var adv: f64 = 0.0
+        if gid == 0u16 && use_fallback && fallback.valid {
+            let fg: u16 = LookupGlyph(fallback, fallback_data, r.cp)
+            if fg != 0u16 {
+                fi = 1u16
+                gid = fg
+                adv = GlyphAdvanceEm(fallback, fallback_data, gid)
+            } else {
+                adv = GlyphAdvanceEm(primary, primary_data, 0u16)
+            }
+        } else {
+            adv = GlyphAdvanceEm(primary, primary_data, gid)
+        }
+        if apply_kerning && has_prev && prev_fi == fi {
+            if fi == 0u16 {
+                total += LookupKernEm(primary, primary_data, prev_gid, gid)
+            } else {
+                total += LookupKernEm(fallback, fallback_data, prev_gid, gid)
+            }
+        }
+        total += adv
+        has_prev = true
+        prev_gid = gid
+        prev_fi = fi
+        pos += r.size
+    }
+    return total * font_size
+}
+
+func MeasureTextWidth(face: &FontFace, data: []u8, text: []u8, font_size: f64, apply_kerning: bool) -> f64 {
+    return measure_text_width_impl(face, data, face, data, false, text, font_size, apply_kerning)
+}
+
+func MeasureTextWidthFallback(primary: &FontFace, primary_data: []u8, fallback: &FontFace, fallback_data: []u8, text: []u8, font_size: f64, apply_kerning: bool) -> f64 {
+    return measure_text_width_impl(primary, primary_data, fallback, fallback_data, true, text, font_size, apply_kerning)
+}
+
+// ── CSS-Grade Line Breaking & Layout ──────────────────────────────────────────
+struct LayoutToken {
+    kind: i32,
+    byte_start: usize,
+    byte_end: usize,
+    rune_start: usize,
+    rune_end: usize,
+    width: f64,
+}
+
+struct PrepareOptions {
+    white_space: i32,
+    tab_size: i32,
+}
+
+struct LayoutOptions {
+    max_width: f64,
+    line_height: f64,
+    max_lines: i32,
+    overflow: i32,
+    space_width: f64,
+    hyphen_width: f64,
+    ellipsis_width: f64,
+    white_space: i32,
+    tab_size: i32,
+}
+
+struct LineRange {
+    start: usize,
+    end: usize,
+    byte_start: usize,
+    byte_end: usize,
+    rune_start: usize,
+    rune_end: usize,
+    display_byte_end: usize,
+    display_rune_end: usize,
+    width: f64,
+    hard_break: bool,
+    soft_break: bool,
+    truncated: bool,
+    ellipsis: bool,
+}
+
+struct LayoutMetrics {
+    line_count: usize,
+    height: f64,
+    max_line_width: f64,
+    byte_len: usize,
+    rune_count: usize,
+    truncated: bool,
+}
+
+struct PrepareResult {
+    token_count: usize,
+    byte_len: usize,
+    rune_count: usize,
+    white_space: i32,
+    tab_size: i32,
+    err: i32,
+}
+
+struct LayoutResult {
+    metrics: LayoutMetrics,
+    err: i32,
+}
+
+func norm_ws(ws: i32) -> i32 {
+    if ws == WS_NOWRAP || ws == WS_PRE || ws == WS_PRE_WRAP || ws == WS_PRE_LINE {
+        return ws
+    }
+    return WS_NORMAL
+}
+
+func norm_overflow(mode: i32) -> i32 {
+    if mode == OVERFLOW_ELLIPSIS {
+        return OVERFLOW_ELLIPSIS
+    }
+    return OVERFLOW_CLIP
+}
+
+func IsWhiteSpaceRune(cp: u32) -> bool {
+    if cp == 0x20u32 || cp == 0x09u32 || cp == 0x0au32 || cp == 0x0bu32 || cp == 0x0cu32 || cp == 0x0du32 {
+        return true
+    }
+    if cp == 0x85u32 || cp == 0x1680u32 || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x205fu32 || cp == 0x3000u32 {
+        return true
+    }
+    return cp >= 0x2000u32 && cp <= 0x200au32
+}
+
+func is_no_break_cp(cp: u32) -> bool {
+    return cp == 0x2060u32 || cp == 0x2011u32
+}
+
+func IsLineStartProhibited(cp: u32) -> bool {
+    if cp == 0x2eu32 || cp == 0x2cu32 || cp == 0x21u32 || cp == 0x3fu32 || cp == 0x3au32 || cp == 0x3bu32 || cp == 0x29u32 || cp == 0x5du32 || cp == 0x7du32 || cp == 0x25u32 || cp == 0x22u32 {
+        return true
+    }
+    if cp == 0x201du32 || cp == 0x2019u32 || cp == 0xbbu32 || cp == 0x203au32 || cp == 0x2025u32 || cp == 0x2026u32 || cp == 0x2030u32 {
+        return true
+    }
+    if cp == 0x3001u32 || cp == 0x3002u32 || cp == 0xff0cu32 || cp == 0xff0eu32 || cp == 0xff01u32 || cp == 0xff1fu32 || cp == 0xff1au32 || cp == 0xff1bu32 || cp == 0xff05u32 {
+        return true
+    }
+    if cp == 0xff09u32 || cp == 0xff3du32 || cp == 0xff5du32 || cp == 0x3011u32 || cp == 0x300du32 || cp == 0x300fu32 || cp == 0x300bu32 || cp == 0x3009u32 || cp == 0x3015u32 || cp == 0x3017u32 || cp == 0x3019u32 || cp == 0x301bu32 {
+        return true
+    }
+    if cp == 0x301cu32 || cp == 0xff5eu32 || cp == 0x30fbu32 || cp == 0x30a0u32 || cp == 0x30fcu32 || cp == 0x3005u32 || cp == 0x303bu32 || cp == 0x309du32 || cp == 0x309eu32 || cp == 0x30fdu32 || cp == 0x30feu32 {
+        return true
+    }
+    if cp == 0xff61u32 || cp == 0xff63u32 || cp == 0xff64u32 || cp == 0xff65u32 || cp == 0xff70u32 {
+        return true
+    }
+    if cp == 0x3041u32 || cp == 0x3043u32 || cp == 0x3045u32 || cp == 0x3047u32 || cp == 0x3049u32 || cp == 0x3063u32 || cp == 0x3083u32 || cp == 0x3085u32 || cp == 0x3087u32 || cp == 0x308eu32 || cp == 0x3095u32 || cp == 0x3096u32 {
+        return true
+    }
+    return cp == 0x30a1u32 || cp == 0x30a3u32 || cp == 0x30a5u32 || cp == 0x30a7u32 || cp == 0x30a9u32 || cp == 0x30c3u32 || cp == 0x30e3u32 || cp == 0x30e5u32 || cp == 0x30e7u32 || cp == 0x30eeu32 || cp == 0x30f5u32 || cp == 0x30f6u32
+}
+
+func IsLineEndProhibited(cp: u32) -> bool {
+    if cp == 0x22u32 || cp == 0x201cu32 || cp == 0x2018u32 || cp == 0xabu32 || cp == 0x2039u32 || cp == 0x28u32 || cp == 0x5bu32 || cp == 0x7bu32 {
+        return true
+    }
+    if cp == 0xff08u32 || cp == 0xff3bu32 || cp == 0xff5bu32 || cp == 0xff62u32 || cp == 0x3010u32 || cp == 0x300cu32 || cp == 0x300eu32 || cp == 0x300au32 || cp == 0x3008u32 || cp == 0x3014u32 || cp == 0x3016u32 || cp == 0x3018u32 || cp == 0x301au32 {
+        return true
+    }
+    return cp == 0x24u32 || cp == 0xa3u32 || cp == 0xa5u32 || cp == 0x20acu32 || cp == 0xffe5u32 || cp == 0xff04u32 || cp == 0xffe1u32
+}
+
+struct TokenCursor {
+    n: usize,
+}
+
+func emit_tok(mut out: []mut LayoutToken, cur: &mut TokenCursor, tok: LayoutToken) -> bool {
+    if cur.n >= out.len {
+        return false
+    }
+    out[cur.n] = tok
+    cur.n += 1
+    return true
+}
+
+func seg_class(cp: u32) -> i32 {
+    if is_no_break_cp(cp) {
+        return 5
+    }
+    if IsCombiningMark(cp) {
+        return 6
+    }
+    if IsLineEndProhibited(cp) {
+        return 1
+    }
+    if IsLineStartProhibited(cp) {
+        return 2
+    }
+    if cp == 0x2du32 || cp == 0x2fu32 {
+        return 3
+    }
+    if IsIdeographicBreakable(cp) {
+        return 4
+    }
+    return 0
+}
+
+func opener_is_closed_immediately(text: []u8, p_start: usize, run_b1: usize) -> bool {
+    var q: usize = p_start
+    while q < run_b1 {
+        let r: Utf8Rune = DecodeUtf8(text, q)
+        let c: i32 = seg_class(r.cp)
+        if c == 1 || c == 6 {
+            q += r.size
+            continue
+        }
+        return c == 2 || c == 5
+    }
+    return false
+}
+
+// append_word_run segments a contiguous non-whitespace word run using UAX #14
+// break opportunities: ideographic/CJK breaks, Kinsoku Shori opener/closer
+// prohibitions, combining marks attached to their base rune, and U+2060/U+2011
+// no-break joiners. Empty opener/closer pairs like `()`, `[]`, `{}` stay intact.
+func append_word_run(text: []u8, run_b0: usize, run_b1: usize, run_r0: usize, mut out: []mut LayoutToken, cur: &mut TokenCursor) -> bool {
+    if run_b0 >= run_b1 {
+        return true
+    }
+    var p: usize = run_b0
+    var r_off: usize = run_r0
+    var tok_b0: usize = run_b0
+    var tok_r0: usize = run_r0
+    var has_tok: bool = false
+    var prev_cls: i32 = -1
+    var join_next: bool = false
+    var emitted: bool = false
+    while p < run_b1 {
+        let r: Utf8Rune = DecodeUtf8(text, p)
+        let cls: i32 = seg_class(r.cp)
+        var brk_before: bool = false
+        if has_tok && !join_next {
+            if cls == 5 || cls == 6 || cls == 2 || prev_cls == 1 || IsWhiteSpaceRune(r.cp) {
+                brk_before = false
+            } else if prev_cls == 4 || cls == 4 {
+                brk_before = true
+            } else if prev_cls == 3 && cls != 3 {
+                brk_before = true
+            } else if prev_cls == 2 && cls == 0 {
+                brk_before = true
+            } else if cls == 1 && !opener_is_closed_immediately(text, p + r.size, run_b1) {
+                brk_before = true
+            }
+        }
+        if brk_before {
+            if emitted {
+                if !emit_tok(out, cur, LayoutToken.{ kind: TOK_BREAK, byte_start: tok_b0, byte_end: tok_b0, rune_start: tok_r0, rune_end: tok_r0, width: 0.0 }) {
+                    return false
+                }
+            }
+            if !emit_tok(out, cur, LayoutToken.{ kind: TOK_WORD, byte_start: tok_b0, byte_end: p, rune_start: tok_r0, rune_end: r_off, width: 0.0 }) {
+                return false
+            }
+            emitted = true
+            tok_b0 = p
+            tok_r0 = r_off
+        }
+        has_tok = true
+        if cls == 5 {
+            join_next = true
+        } else if cls != 6 && !IsWhiteSpaceRune(r.cp) {
+            join_next = false
+            prev_cls = cls
+        }
+        p += r.size
+        r_off += 1
+    }
+    if has_tok {
+        if emitted {
+            if !emit_tok(out, cur, LayoutToken.{ kind: TOK_BREAK, byte_start: tok_b0, byte_end: tok_b0, rune_start: tok_r0, rune_end: tok_r0, width: 0.0 }) {
+                return false
+            }
+        }
+        if !emit_tok(out, cur, LayoutToken.{ kind: TOK_WORD, byte_start: tok_b0, byte_end: run_b1, rune_start: tok_r0, rune_end: r_off, width: 0.0 }) {
+            return false
+        }
+    }
+    return true
+}
+
+func PrepareTokens(text: []u8, opts: PrepareOptions, mut out: []mut LayoutToken) -> PrepareResult {
+    let ws: i32 = norm_ws(opts.white_space)
+    var tab_size: i32 = opts.tab_size
+    if tab_size <= 0 {
+        tab_size = 8
+    }
+    let collapse_spaces: bool = ws == WS_NORMAL || ws == WS_NOWRAP || ws == WS_PRE_LINE
+    let collapse_newlines: bool = ws == WS_NORMAL || ws == WS_NOWRAP
+    var cur: TokenCursor = TokenCursor.{  }
+    var pos: usize = 0
+    var ri: usize = 0
+    var word_active: bool = false
+    var word_b0: usize = 0
+    var word_r0: usize = 0
+    var space_active: bool = false
+    var space_b0: usize = 0
+    var space_b1: usize = 0
+    var space_r0: usize = 0
+    var space_r1: usize = 0
+    while pos < text.len {
+        let r: Utf8Rune = DecodeUtf8(text, pos)
+        var step: usize = r.size
+        var cp: u32 = r.cp
+        if cp == 0x0du32 {
+            // Treat CRLF or bare CR as newline.
+            if pos + 1 < text.len && text[pos + 1] == 0x0au8 {
+                step = 2
+            }
+            cp = 0x0au32
+        }
+        let b_start: usize = pos
+        let b_end: usize = pos + step
+        let r_start: usize = ri
+        let r_end: usize = ri + 1
+        if cp == 0x0au32 {
+            if word_active {
+                if !append_word_run(text, word_b0, b_start, word_r0, out, &mut cur) {
+                    return PrepareResult.{ token_count: cur.n, byte_len: text.len, rune_count: ri, white_space: ws, tab_size: tab_size, err: TL_ERR_BUFFER_FULL }
+                }
+                word_active = false
+            }
+            if collapse_newlines {
+                if cur.n > 0 {
+                    if out[cur.n - 1].kind == TOK_SPACE {
+                        out[cur.n - 1].byte_end = b_end
+                        out[cur.n - 1].rune_end = r_end
+                    } else {
+                        if !emit_tok(out, &mut cur, LayoutToken.{ kind: TOK_SPACE, byte_start: b_start, byte_end: b_end, rune_start: r_start, rune_end: r_end, width: 0.0 }) {
+                            return PrepareResult.{ token_count: cur.n, byte_len: text.len, rune_count: ri, white_space: ws, tab_size: tab_size, err: TL_ERR_BUFFER_FULL }
+                        }
+                    }
+                }
+            } else {
+                if space_active {
+                    if !emit_tok(out, &mut cur, LayoutToken.{ kind: TOK_SPACE, byte_start: space_b0, byte_end: space_b1, rune_start: space_r0, rune_end: space_r1, width: 0.0 }) {
+                        return PrepareResult.{ token_count: cur.n, byte_len: text.len, rune_count: ri, white_space: ws, tab_size: tab_size, err: TL_ERR_BUFFER_FULL }
+                    }
+                    space_active = false
+                }
+                if !emit_tok(out, &mut cur, LayoutToken.{ kind: TOK_NEWLINE, byte_start: b_start, byte_end: b_end, rune_start: r_start, rune_end: r_end, width: 0.0 }) {
+                    return PrepareResult.{ token_count: cur.n, byte_len: text.len, rune_count: ri, white_space: ws, tab_size: tab_size, err: TL_ERR_BUFFER_FULL }
+                }
+            }
+        } else if cp == 0x09u32 {
+            if word_active {
+                if !append_word_run(text, word_b0, b_start, word_r0, out, &mut cur) {
+                    return PrepareResult.{ token_count: cur.n, byte_len: text.len, rune_count: ri, white_space: ws, tab_size: tab_size, err: TL_ERR_BUFFER_FULL }
+                }
+                word_active = false
+            }
+            if collapse_spaces {
+                let at_line_start: bool = cur.n == 0 || out[cur.n - 1].kind == TOK_NEWLINE
+                if !at_line_start {
+                    if out[cur.n - 1].kind == TOK_SPACE {
+                        out[cur.n - 1].byte_end = b_end
+                        out[cur.n - 1].rune_end = r_end
+                    } else {
+                        if !emit_tok(out, &mut cur, LayoutToken.{ kind: TOK_SPACE, byte_start: b_start, byte_end: b_end, rune_start: r_start, rune_end: r_end, width: 0.0 }) {
+                            return PrepareResult.{ token_count: cur.n, byte_len: text.len, rune_count: ri, white_space: ws, tab_size: tab_size, err: TL_ERR_BUFFER_FULL }
+                        }
+                    }
+                }
+            } else {
+                if space_active {
+                    if !emit_tok(out, &mut cur, LayoutToken.{ kind: TOK_SPACE, byte_start: space_b0, byte_end: space_b1, rune_start: space_r0, rune_end: space_r1, width: 0.0 }) {
+                        return PrepareResult.{ token_count: cur.n, byte_len: text.len, rune_count: ri, white_space: ws, tab_size: tab_size, err: TL_ERR_BUFFER_FULL }
+                    }
+                    space_active = false
+                }
+                if !emit_tok(out, &mut cur, LayoutToken.{ kind: TOK_TAB, byte_start: b_start, byte_end: b_end, rune_start: r_start, rune_end: r_end, width: 0.0 }) {
+                    return PrepareResult.{ token_count: cur.n, byte_len: text.len, rune_count: ri, white_space: ws, tab_size: tab_size, err: TL_ERR_BUFFER_FULL }
+                }
+            }
+        } else if cp == 0x00adu32 || cp == 0x200bu32 {
+            if word_active {
+                if !append_word_run(text, word_b0, b_start, word_r0, out, &mut cur) {
+                    return PrepareResult.{ token_count: cur.n, byte_len: text.len, rune_count: ri, white_space: ws, tab_size: tab_size, err: TL_ERR_BUFFER_FULL }
+                }
+                word_active = false
+            }
+            if space_active {
+                if !emit_tok(out, &mut cur, LayoutToken.{ kind: TOK_SPACE, byte_start: space_b0, byte_end: space_b1, rune_start: space_r0, rune_end: space_r1, width: 0.0 }) {
+                    return PrepareResult.{ token_count: cur.n, byte_len: text.len, rune_count: ri, white_space: ws, tab_size: tab_size, err: TL_ERR_BUFFER_FULL }
+                }
+                space_active = false
+            }
+            var bkind: i32 = TOK_BREAK
+            if cp == 0x00adu32 {
+                bkind = TOK_SOFT_HYPHEN
+            }
+            if !emit_tok(out, &mut cur, LayoutToken.{ kind: bkind, byte_start: b_start, byte_end: b_end, rune_start: r_start, rune_end: r_end, width: 0.0 }) {
+                return PrepareResult.{ token_count: cur.n, byte_len: text.len, rune_count: ri, white_space: ws, tab_size: tab_size, err: TL_ERR_BUFFER_FULL }
+            }
+        } else if IsWhiteSpaceRune(cp) {
+            if word_active {
+                if !append_word_run(text, word_b0, b_start, word_r0, out, &mut cur) {
+                    return PrepareResult.{ token_count: cur.n, byte_len: text.len, rune_count: ri, white_space: ws, tab_size: tab_size, err: TL_ERR_BUFFER_FULL }
+                }
+                word_active = false
+            }
+            if collapse_spaces {
+                let at_line_start2: bool = cur.n == 0 || out[cur.n - 1].kind == TOK_NEWLINE
+                if !at_line_start2 {
+                    if out[cur.n - 1].kind == TOK_SPACE {
+                        out[cur.n - 1].byte_end = b_end
+                        out[cur.n - 1].rune_end = r_end
+                    } else {
+                        if !emit_tok(out, &mut cur, LayoutToken.{ kind: TOK_SPACE, byte_start: b_start, byte_end: b_end, rune_start: r_start, rune_end: r_end, width: 0.0 }) {
+                            return PrepareResult.{ token_count: cur.n, byte_len: text.len, rune_count: ri, white_space: ws, tab_size: tab_size, err: TL_ERR_BUFFER_FULL }
+                        }
+                    }
+                }
+            } else {
+                if !space_active {
+                    space_active = true
+                    space_b0 = b_start
+                    space_r0 = r_start
+                }
+                space_b1 = b_end
+                space_r1 = r_end
+            }
+        } else if cp == 0x2060u32 && !word_active && !space_active && cur.n > 0 && out[cur.n - 1].kind == TOK_SPACE && out[cur.n - 1].byte_end == b_start {
+            // UAX #14 LB11: SP x WJ suppresses breaking before a Word Joiner.
+            word_active = true
+            word_b0 = out[cur.n - 1].byte_start
+            word_r0 = out[cur.n - 1].rune_start
+            cur.n -= 1
+            if cur.n > 0 && out[cur.n - 1].kind == TOK_WORD && out[cur.n - 1].byte_end == word_b0 {
+                word_b0 = out[cur.n - 1].byte_start
+                word_r0 = out[cur.n - 1].rune_start
+                cur.n -= 1
+            }
+        } else {
+            if space_active {
+                if cp == 0x2060u32 {
+                    // UAX #14 LB11: SP x WJ keeps the preceding space attached.
+                    word_active = true
+                    word_b0 = space_b0
+                    word_r0 = space_r0
+                    if cur.n > 0 && out[cur.n - 1].kind == TOK_WORD && out[cur.n - 1].byte_end == word_b0 {
+                        word_b0 = out[cur.n - 1].byte_start
+                        word_r0 = out[cur.n - 1].rune_start
+                        cur.n -= 1
+                    }
+                    space_active = false
+                } else {
+                    if !emit_tok(out, &mut cur, LayoutToken.{ kind: TOK_SPACE, byte_start: space_b0, byte_end: space_b1, rune_start: space_r0, rune_end: space_r1, width: 0.0 }) {
+                        return PrepareResult.{ token_count: cur.n, byte_len: text.len, rune_count: ri, white_space: ws, tab_size: tab_size, err: TL_ERR_BUFFER_FULL }
+                    }
+                    space_active = false
+                }
+            }
+            if !word_active {
+                word_active = true
+                word_b0 = b_start
+                word_r0 = r_start
+            }
+        }
+        pos = b_end
+        ri += 1
+    }
+    if word_active {
+        if !append_word_run(text, word_b0, text.len, word_r0, out, &mut cur) {
+            return PrepareResult.{ token_count: cur.n, byte_len: text.len, rune_count: ri, white_space: ws, tab_size: tab_size, err: TL_ERR_BUFFER_FULL }
+        }
+    }
+    if space_active {
+        if !emit_tok(out, &mut cur, LayoutToken.{ kind: TOK_SPACE, byte_start: space_b0, byte_end: space_b1, rune_start: space_r0, rune_end: space_r1, width: 0.0 }) {
+            return PrepareResult.{ token_count: cur.n, byte_len: text.len, rune_count: ri, white_space: ws, tab_size: tab_size, err: TL_ERR_BUFFER_FULL }
+        }
+    }
+    return PrepareResult.{ token_count: cur.n, byte_len: text.len, rune_count: ri, white_space: ws, tab_size: tab_size, err: TL_OK }
+}
+
+func MeasureTokensMonospace(text: []u8, advance: f64, white_space: i32, mut tokens: []mut LayoutToken, token_count: usize) {
+    let ws: i32 = norm_ws(white_space)
+    var adv: f64 = 1.0
+    if advance > 0.0 {
+        adv = advance
+    }
+    var i: usize = 0
+    while i < token_count && i < tokens.len {
+        let kind: i32 = tokens[i].kind
+        if kind == TOK_NEWLINE || kind == TOK_TAB || kind == TOK_SOFT_HYPHEN || kind == TOK_BREAK {
+            tokens[i].width = 0.0
+        } else if kind == TOK_SPACE && (ws == WS_NORMAL || ws == WS_NOWRAP || ws == WS_PRE_LINE) {
+            tokens[i].width = adv
+        } else {
+            let b0: usize = tokens[i].byte_start
+            let b1: usize = tokens[i].byte_end
+            if b0 <= b1 && b1 <= text.len {
+                tokens[i].width = (CountUtf8Runes(text[b0..b1]) as f64) * adv
+            } else {
+                tokens[i].width = 0.0
+            }
+        }
+        i += 1
+    }
+}
+
+func MeasureTokensFont(face: &FontFace, data: []u8, text: []u8, font_size: f64, white_space: i32, apply_kerning: bool, mut tokens: []mut LayoutToken, token_count: usize) {
+    let ws: i32 = norm_ws(white_space)
+    let sp_w: f64 = MeasureTextWidth(face, data, b" ", font_size, false)
+    var i: usize = 0
+    while i < token_count && i < tokens.len {
+        let kind: i32 = tokens[i].kind
+        if kind == TOK_NEWLINE || kind == TOK_TAB || kind == TOK_SOFT_HYPHEN || kind == TOK_BREAK {
+            tokens[i].width = 0.0
+        } else if kind == TOK_SPACE && (ws == WS_NORMAL || ws == WS_NOWRAP || ws == WS_PRE_LINE) {
+            tokens[i].width = sp_w
+        } else {
+            let b0: usize = tokens[i].byte_start
+            let b1: usize = tokens[i].byte_end
+            if b0 <= b1 && b1 <= text.len {
+                tokens[i].width = MeasureTextWidth(face, data, text[b0..b1], font_size, apply_kerning)
+            } else {
+                tokens[i].width = 0.0
+            }
+        }
+        i += 1
+    }
+}
+
+func MeasureTokensFontFallback(primary: &FontFace, primary_data: []u8, fallback: &FontFace, fallback_data: []u8, text: []u8, font_size: f64, white_space: i32, apply_kerning: bool, mut tokens: []mut LayoutToken, token_count: usize) {
+    let ws: i32 = norm_ws(white_space)
+    let sp_w: f64 = MeasureTextWidthFallback(primary, primary_data, fallback, fallback_data, b" ", font_size, false)
+    var i: usize = 0
+    while i < token_count && i < tokens.len {
+        let kind: i32 = tokens[i].kind
+        if kind == TOK_NEWLINE || kind == TOK_TAB || kind == TOK_SOFT_HYPHEN || kind == TOK_BREAK {
+            tokens[i].width = 0.0
+        } else if kind == TOK_SPACE && (ws == WS_NORMAL || ws == WS_NOWRAP || ws == WS_PRE_LINE) {
+            tokens[i].width = sp_w
+        } else {
+            let b0: usize = tokens[i].byte_start
+            let b1: usize = tokens[i].byte_end
+            if b0 <= b1 && b1 <= text.len {
+                tokens[i].width = MeasureTextWidthFallback(primary, primary_data, fallback, fallback_data, text[b0..b1], font_size, apply_kerning)
+            } else {
+                tokens[i].width = 0.0
+            }
+        }
+        i += 1
+    }
+}
+
+func tab_advance(opts: &LayoutOptions, line_width: f64) -> f64 {
+    var ts: i32 = opts.tab_size
+    if ts <= 0 {
+        ts = 8
+    }
+    var sw: f64 = opts.space_width
+    if sw <= 0.0 {
+        sw = 1.0
+    }
+    let stop: f64 = (ts as f64) * sw
+    if stop <= 0.0 {
+        return 0.0
+    }
+    let q: i64 = (line_width / stop) as i64
+    var rem: f64 = line_width - (q as f64) * stop
+    if rem < 0.0 {
+        rem += stop
+    }
+    if rem < 0.000000001 || stop - rem < 0.000000001 {
+        return stop
+    }
+    return stop - rem
+}
+
+func hyphen_adv(opts: &LayoutOptions) -> f64 {
+    if opts.hyphen_width > 0.0 {
+        return opts.hyphen_width
+    }
+    return 1.0
+}
+
+func ellipsis_adv(opts: &LayoutOptions) -> f64 {
+    if opts.ellipsis_width > 0.0 {
+        return opts.ellipsis_width
+    }
+    return 1.0
+}
+
+func can_break_after(kind: i32) -> bool {
+    return kind == TOK_SPACE || kind == TOK_TAB || kind == TOK_SOFT_HYPHEN || kind == TOK_BREAK
+}
+
+func collapses_trailing_space(ws: i32) -> bool {
+    return ws == WS_NORMAL || ws == WS_NOWRAP || ws == WS_PRE_LINE
+}
+
+func token_progress_width(opts: &LayoutOptions, line_width: f64, tok: &LayoutToken) -> f64 {
+    if tok.kind == TOK_TAB {
+        return tab_advance(opts, line_width)
+    }
+    if tok.kind == TOK_SOFT_HYPHEN || tok.kind == TOK_BREAK || tok.kind == TOK_NEWLINE {
+        return 0.0
+    }
+    return tok.width
+}
+
+func token_fit_advance(opts: &LayoutOptions, ws: i32, tok: &LayoutToken) -> f64 {
+    if tok.kind == TOK_SPACE {
+        if collapses_trailing_space(ws) {
+            return 0.0
+        }
+        return tok.width
+    }
+    if tok.kind == TOK_TAB || tok.kind == TOK_BREAK || tok.kind == TOK_NEWLINE {
+        return 0.0
+    }
+    if tok.kind == TOK_SOFT_HYPHEN {
+        return hyphen_adv(opts)
+    }
+    return tok.width
+}
+
+func token_paint_advance(opts: &LayoutOptions, ws: i32, line_width: f64, tok: &LayoutToken, is_soft: bool) -> f64 {
+    if tok.kind == TOK_SPACE {
+        if collapses_trailing_space(ws) {
+            return 0.0
+        }
+        return tok.width
+    }
+    if tok.kind == TOK_TAB {
+        return tab_advance(opts, line_width)
+    }
+    if tok.kind == TOK_SOFT_HYPHEN {
+        if is_soft {
+            return hyphen_adv(opts)
+        }
+        return 0.0
+    }
+    if tok.kind == TOK_BREAK || tok.kind == TOK_NEWLINE {
+        return 0.0
+    }
+    return tok.width
+}
+
+func line_display_width(tokens: []LayoutToken, opts: &LayoutOptions, ws: i32, start: usize, end: usize, soft_break: bool) -> f64 {
+    if start >= end {
+        return 0.0
+    }
+    var progress: f64 = 0.0
+    var display: f64 = 0.0
+    var i: usize = start
+    while i < end {
+        let prev_progress: f64 = progress
+        progress += token_progress_width(opts, progress, &tokens[i])
+        let is_soft: bool = soft_break && i + 1 == end && tokens[i].kind == TOK_SOFT_HYPHEN
+        display = prev_progress + token_paint_advance(opts, ws, prev_progress, &tokens[i], is_soft)
+        i += 1
+    }
+    return display
+}
+
+func all_line_end_prohibited(text: []u8, tok: &LayoutToken) -> bool {
+    if tok.kind != TOK_WORD || tok.byte_start >= tok.byte_end || tok.byte_end > text.len {
+        return false
+    }
+    var p: usize = tok.byte_start
+    while p < tok.byte_end {
+        let r: Utf8Rune = DecodeUtf8(text, p)
+        if !IsLineEndProhibited(r.cp) {
+            return false
+        }
+        p += r.size
+    }
+    return true
+}
+
+func all_line_start_prohibited(text: []u8, tok: &LayoutToken) -> bool {
+    if tok.kind != TOK_WORD || tok.byte_start >= tok.byte_end || tok.byte_end > text.len {
+        return false
+    }
+    var p: usize = tok.byte_start
+    while p < tok.byte_end {
+        let r: Utf8Rune = DecodeUtf8(text, p)
+        if !IsLineStartProhibited(r.cp) {
+            return false
+        }
+        p += r.size
+    }
+    return true
+}
+
+func trim_display_end(tokens: []LayoutToken, ws: i32, start: usize, end: usize) -> usize {
+    if !collapses_trailing_space(ws) {
+        return end
+    }
+    var e: usize = end
+    while e > start && tokens[e - 1].kind == TOK_SPACE {
+        e -= 1
+    }
+    return e
+}
+
+func build_line_range(tokens: []LayoutToken, ws: i32, start: usize, end: usize, hard_break: bool, soft_break: bool, width: f64) -> LineRange {
+    var lr: LineRange = LineRange.{ start: start, end: end, width: width, hard_break: hard_break, soft_break: soft_break }
+    if start < end && end <= tokens.len {
+        lr.byte_start = tokens[start].byte_start
+        lr.byte_end = tokens[end - 1].byte_end
+        lr.rune_start = tokens[start].rune_start
+        lr.rune_end = tokens[end - 1].rune_end
+        let disp_end: usize = trim_display_end(tokens, ws, start, end)
+        if disp_end > start && disp_end <= tokens.len {
+            lr.display_byte_end = tokens[disp_end - 1].byte_end
+            lr.display_rune_end = tokens[disp_end - 1].rune_end
+        } else {
+            lr.display_byte_end = lr.byte_start
+            lr.display_rune_end = lr.rune_start
+        }
+    }
+    return lr
+}
+
+func norm_wrapped_start(tokens: []LayoutToken, token_count: usize, start: usize, ws: i32) -> usize {
+    var s: usize = start
+    while s < token_count {
+        let k: i32 = tokens[s].kind
+        if k == TOK_BREAK || k == TOK_SOFT_HYPHEN {
+            s += 1
+        } else if k == TOK_SPACE && collapses_trailing_space(ws) {
+            s += 1
+        } else {
+            return s
+        }
+    }
+    return s
+}
+
+func clamp_line_range(tokens: []LayoutToken, opts: &LayoutOptions, ws: i32, line: &LineRange) -> LineRange {
+    var out: LineRange = *line
+    out.truncated = true
+    out.hard_break = false
+    out.soft_break = false
+    if norm_overflow(opts.overflow) != OVERFLOW_ELLIPSIS {
+        return out
+    }
+    let ew: f64 = ellipsis_adv(opts)
+    if opts.max_width <= 0.0 {
+        out.ellipsis = true
+        out.width += ew
+        return out
+    }
+    let allowed: f64 = opts.max_width - ew
+    var end: usize = trim_display_end(tokens, ws, out.start, out.end)
+    while end > out.start && line_display_width(tokens, opts, ws, out.start, end, false) > allowed {
+        end -= 1
+        end = trim_display_end(tokens, ws, out.start, end)
+    }
+    if end <= out.start {
+        out.end = out.start
+        out.byte_end = out.byte_start
+        out.rune_end = out.rune_start
+        out.display_byte_end = out.byte_start
+        out.display_rune_end = out.rune_start
+        out.width = ew
+        if ew > opts.max_width {
+            out.width = opts.max_width
+        }
+        out.ellipsis = true
+        return out
+    }
+    out.end = end
+    out.byte_end = tokens[end - 1].byte_end
+    out.rune_end = tokens[end - 1].rune_end
+    out.display_byte_end = out.byte_end
+    out.display_rune_end = out.rune_end
+    let tw: f64 = line_display_width(tokens, opts, ws, out.start, end, false) + ew
+    out.width = tw
+    if tw > opts.max_width {
+        out.width = opts.max_width
+    }
+    out.ellipsis = true
+    return out
+}
+
+func LayoutRanges(text: []u8, tokens: []LayoutToken, token_count: usize, opts: LayoutOptions, mut lines_out: []mut LineRange) -> LayoutResult {
+    let ws: i32 = norm_ws(opts.white_space)
+    var lh: f64 = 1.0
+    if opts.line_height > 0.0 {
+        lh = opts.line_height
+    }
+    let rune_total: usize = CountUtf8Runes(text)
+    var tc: usize = token_count
+    if tc > tokens.len {
+        tc = tokens.len
+    }
+    var metrics: LayoutMetrics = LayoutMetrics.{ byte_len: text.len, rune_count: rune_total }
+    if tc == 0 {
+        if lines_out.len == 0 {
+            return LayoutResult.{ metrics: metrics, err: TL_ERR_BUFFER_FULL }
+        }
+        lines_out[0] = LineRange.{ byte_start: text.len, byte_end: text.len, rune_start: rune_total, rune_end: rune_total, display_byte_end: text.len, display_rune_end: rune_total }
+        metrics.line_count = 1
+        metrics.height = lh
+        return LayoutResult.{ metrics: metrics, err: TL_OK }
+    }
+    var start: usize = 0
+    var lc: usize = 0
+    while start < tc {
+        let ls: usize = norm_wrapped_start(tokens, tc, start, ws)
+        if ls >= tc {
+            break
+        }
+        var line: LineRange = LineRange.{  }
+        var next: usize = tc
+        if tokens[ls].kind == TOK_NEWLINE {
+            line = LineRange.{ start: ls, end: ls, byte_start: tokens[ls].byte_start, byte_end: tokens[ls].byte_start, rune_start: tokens[ls].rune_start, rune_end: tokens[ls].rune_start, display_byte_end: tokens[ls].byte_start, display_rune_end: tokens[ls].rune_start, hard_break: true }
+            next = ls + 1
+        } else if ws == WS_PRE || ws == WS_NOWRAP {
+            var end_p: usize = ls
+            var hit_nl: bool = false
+            while end_p < tc {
+                if tokens[end_p].kind == TOK_NEWLINE {
+                    hit_nl = true
+                    break
+                }
+                end_p += 1
+            }
+            let w_p: f64 = line_display_width(tokens, &opts, ws, ls, end_p, false)
+            line = build_line_range(tokens, ws, ls, end_p, hit_nl, false, w_p)
+            if hit_nl {
+                next = end_p + 1
+            } else {
+                next = tc
+            }
+        } else {
+            var lw: f64 = 0.0
+            var last_brk: i32 = -1
+            var last_brk_w: f64 = 0.0
+            var last_brk_soft: bool = false
+            var done_line: bool = false
+            var i: usize = ls
+            while i < tc {
+                let kind: i32 = tokens[i].kind
+                if kind == TOK_NEWLINE {
+                    let w_nl: f64 = line_display_width(tokens, &opts, ws, ls, i, false)
+                    line = build_line_range(tokens, ws, ls, i, true, false, w_nl)
+                    next = i + 1
+                    done_line = true
+                    break
+                }
+                let tw: f64 = token_progress_width(&opts, lw, &tokens[i])
+                let fit_a: f64 = token_fit_advance(&opts, ws, &tokens[i])
+                let paint_a: f64 = token_paint_advance(&opts, ws, lw, &tokens[i], kind == TOK_SOFT_HYPHEN)
+                if can_break_after(kind) && (kind != TOK_SOFT_HYPHEN || opts.max_width <= 0.0 || lw + paint_a <= opts.max_width) {
+                    last_brk = (i + 1) as i32
+                    last_brk_w = lw + paint_a
+                    last_brk_soft = kind == TOK_SOFT_HYPHEN
+                }
+                let cand: f64 = lw + tw
+                if opts.max_width > 0.0 && cand > opts.max_width {
+                    if can_break_after(kind) && lw + fit_a <= opts.max_width {
+                        let w1: f64 = line_display_width(tokens, &opts, ws, ls, i + 1, kind == TOK_SOFT_HYPHEN)
+                        line = build_line_range(tokens, ws, ls, i + 1, false, kind == TOK_SOFT_HYPHEN, w1)
+                        next = norm_wrapped_start(tokens, tc, i + 1, ws)
+                    } else if last_brk > (ls as i32) {
+                        line = build_line_range(tokens, ws, ls, last_brk as usize, false, last_brk_soft, last_brk_w)
+                        next = norm_wrapped_start(tokens, tc, last_brk as usize, ws)
+                    } else if i > ls && all_line_end_prohibited(text, &tokens[i - 1]) {
+                        let w2: f64 = line_display_width(tokens, &opts, ws, ls, i + 1, false)
+                        line = build_line_range(tokens, ws, ls, i + 1, false, false, w2)
+                        next = norm_wrapped_start(tokens, tc, i + 1, ws)
+                    } else if lw > 0.0 && all_line_start_prohibited(text, &tokens[i]) {
+                        let w3: f64 = line_display_width(tokens, &opts, ws, ls, i + 1, false)
+                        line = build_line_range(tokens, ws, ls, i + 1, false, false, w3)
+                        next = norm_wrapped_start(tokens, tc, i + 1, ws)
+                    } else if lw == 0.0 {
+                        let w4: f64 = line_display_width(tokens, &opts, ws, ls, i + 1, false)
+                        line = build_line_range(tokens, ws, ls, i + 1, false, false, w4)
+                        next = norm_wrapped_start(tokens, tc, i + 1, ws)
+                    } else {
+                        let w5: f64 = line_display_width(tokens, &opts, ws, ls, i, false)
+                        line = build_line_range(tokens, ws, ls, i, false, false, w5)
+                        next = norm_wrapped_start(tokens, tc, i, ws)
+                    }
+                    done_line = true
+                    break
+                }
+                lw = cand
+                i += 1
+            }
+            if !done_line {
+                let w_end: f64 = line_display_width(tokens, &opts, ws, ls, tc, false)
+                line = build_line_range(tokens, ws, ls, tc, false, false, w_end)
+                next = tc
+            }
+        }
+        if lc >= lines_out.len {
+            return LayoutResult.{ metrics: metrics, err: TL_ERR_BUFFER_FULL }
+        }
+        let next_count: usize = lc + 1
+        let has_more: bool = next < tc || (tc > 0 && tokens[tc - 1].kind == TOK_NEWLINE)
+        if opts.max_lines > 0 && (next_count as i32) == opts.max_lines && has_more {
+            line = clamp_line_range(tokens, &opts, ws, &line)
+            lines_out[lc] = line
+            lc = next_count
+            if line.width > metrics.max_line_width {
+                metrics.max_line_width = line.width
+            }
+            metrics.truncated = true
+            metrics.line_count = lc
+            metrics.height = (lc as f64) * lh
+            return LayoutResult.{ metrics: metrics, err: TL_OK }
+        }
+        lines_out[lc] = line
+        lc = next_count
+        if line.width > metrics.max_line_width {
+            metrics.max_line_width = line.width
+        }
+        if line.truncated {
+            metrics.truncated = true
+        }
+        if next <= start {
+            start += 1
+        } else {
+            start = next
+        }
+    }
+    if tc > 0 && tokens[tc - 1].kind == TOK_NEWLINE {
+        if opts.max_lines <= 0 || (lc as i32) < opts.max_lines {
+            if lc >= lines_out.len {
+                return LayoutResult.{ metrics: metrics, err: TL_ERR_BUFFER_FULL }
+            }
+            lines_out[lc] = LineRange.{ start: tc, end: tc, byte_start: text.len, byte_end: text.len, rune_start: rune_total, rune_end: rune_total, display_byte_end: text.len, display_rune_end: rune_total }
+            lc += 1
+        }
+    }
+    metrics.line_count = lc
+    metrics.height = (lc as f64) * lh
+    return LayoutResult.{ metrics: metrics, err: TL_OK }
+}
+
+func FormatLineText(text: []u8, line: &LineRange, tokens: []LayoutToken, white_space: i32, mut out: []mut u8) -> usize {
+    let ws: i32 = norm_ws(white_space)
+    let text_end: usize = trim_display_end(tokens, ws, line.start, line.end)
+    var w: usize = 0
+    var i: usize = line.start
+    while i < text_end && i < tokens.len {
+        let k: i32 = tokens[i].kind
+        if k == TOK_SPACE && collapses_trailing_space(ws) {
+            if w < out.len {
+                out[w] = 32u8
+                w += 1
+            }
+        } else if k != TOK_NEWLINE && k != TOK_SOFT_HYPHEN && k != TOK_BREAK {
+            let b0: usize = tokens[i].byte_start
+            let b1: usize = tokens[i].byte_end
+            if b0 <= b1 && b1 <= text.len {
+                var p: usize = b0
+                while p < b1 && w < out.len {
+                    out[w] = text[p]
+                    w += 1
+                    p += 1
+                }
+            }
+        }
+        i += 1
+    }
+    if line.soft_break && w < out.len {
+        out[w] = 45u8
+        w += 1
+    }
+    if line.ellipsis && w + 3 <= out.len {
+        out[w] = 0xe2u8
+        out[w + 1] = 0x80u8
+        out[w + 2] = 0xa6u8
+        w += 3
+    }
+    return w
+}
+
+// ── Shelf-Packing GPU Glyph Atlas ─────────────────────────────────────────────
+struct GlyphKey {
+    font_id: u32,
+    glyph_id: u32,
+}
+
+struct AtlasRect {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    u0: f64,
+    v0: f64,
+    u1: f64,
+    v1: f64,
+}
+
+struct AtlasEntry {
+    key: GlyphKey,
+    rect: AtlasRect,
+    used: bool,
+}
+
+struct AtlasPackResult {
+    rect: AtlasRect,
+    found: bool,
+    err: i32,
+}
+
+struct AtlasLookupResult {
+    rect: AtlasRect,
+    found: bool,
+}
+
+struct GlyphAtlas {
+    width: i32,
+    height: i32,
+    padding: i32,
+    cursor_x: i32,
+    cursor_y: i32,
+    row_height: i32,
+    len: usize,
+    overflows: u64,
+}
+
+func AtlasInit(a: &mut GlyphAtlas, width: i32, height: i32, padding: i32, mut entries: []mut AtlasEntry) {
+    a.width = width
+    a.height = height
+    a.padding = padding
+    a.cursor_x = 0
+    a.cursor_y = 0
+    a.row_height = 0
+    a.len = 0
+    a.overflows = 0u64
+    var i: usize = 0
+    while i < entries.len {
+        entries[i].used = false
+        i += 1
+    }
+}
+
+func AtlasReset(a: &mut GlyphAtlas, mut entries: []mut AtlasEntry) {
+    a.cursor_x = 0
+    a.cursor_y = 0
+    a.row_height = 0
+    a.len = 0
+    a.overflows = 0u64
+    var i: usize = 0
+    while i < entries.len {
+        entries[i].used = false
+        i += 1
+    }
+}
+
+func AtlasLen(a: &GlyphAtlas) -> usize {
+    return a.len
+}
+
+func AtlasOverflowCount(a: &GlyphAtlas) -> u64 {
+    return a.overflows
+}
+
+func key_eq(x: GlyphKey, y: GlyphKey) -> bool {
+    return x.font_id == y.font_id && x.glyph_id == y.glyph_id
+}
+
+func AtlasLookup(a: &GlyphAtlas, entries: []AtlasEntry, key: GlyphKey) -> AtlasLookupResult {
+    var i: usize = 0
+    while i < a.len && i < entries.len {
+        if entries[i].used && key_eq(entries[i].key, key) {
+            return AtlasLookupResult.{ rect: entries[i].rect, found: true }
+        }
+        i += 1
+    }
+    return AtlasLookupResult.{ rect: AtlasRect.{  }, found: false }
+}
+
+struct ShelfCursor {
+    x: i32,
+    y: i32,
+    row_h: i32,
+}
+
+func atlas_place_rect(w: i32, h: i32, pad: i32, cur: &mut ShelfCursor, bw: i32, bh: i32) -> AtlasPackResult {
+    if w <= 0 || h <= 0 || pad < 0 || bw <= 0 || bh <= 0 {
+        return AtlasPackResult.{ err: TL_ERR_INVALID_ARG }
+    }
+    if bw > w - 2 * pad || bh > h - 2 * pad {
+        return AtlasPackResult.{ err: TL_ERR_ATLAS_FULL }
+    }
+    let pw: i32 = bw + 2 * pad
+    let ph: i32 = bh + 2 * pad
+    var x: i32 = cur.x
+    var y: i32 = cur.y
+    var row_h: i32 = cur.row_h
+    if x > w - pw {
+        x = 0
+        y += row_h
+        row_h = 0
+    }
+    if y > h - ph {
+        return AtlasPackResult.{ err: TL_ERR_ATLAS_FULL }
+    }
+    let rx: i32 = x + pad
+    let ry: i32 = y + pad
+    let inv_w: f64 = 1.0 / (w as f64)
+    let inv_h: f64 = 1.0 / (h as f64)
+    let rect: AtlasRect = AtlasRect.{ x: rx, y: ry, width: bw, height: bh, u0: (rx as f64) * inv_w, v0: (ry as f64) * inv_h, u1: ((rx + bw) as f64) * inv_w, v1: ((ry + bh) as f64) * inv_h }
+    cur.x = x + pw
+    cur.y = y
+    if ph > row_h {
+        row_h = ph
+    }
+    cur.row_h = row_h
+    return AtlasPackResult.{ rect: rect, found: true, err: TL_OK }
+}
+
+func AtlasPack(a: &mut GlyphAtlas, mut entries: []mut AtlasEntry, key: GlyphKey, bitmap_width: i32, bitmap_height: i32) -> AtlasPackResult {
+    if a.width <= 0 || a.height <= 0 || a.padding < 0 || bitmap_width <= 0 || bitmap_height <= 0 {
+        return AtlasPackResult.{ err: TL_ERR_INVALID_ARG }
+    }
+    var i: usize = 0
+    while i < a.len && i < entries.len {
+        if entries[i].used && key_eq(entries[i].key, key) {
+            if entries[i].rect.width != bitmap_width || entries[i].rect.height != bitmap_height {
+                return AtlasPackResult.{ err: TL_ERR_INVALID_ARG }
+            }
+            return AtlasPackResult.{ rect: entries[i].rect, found: true, err: TL_OK }
+        }
+        i += 1
+    }
+    if a.len >= entries.len {
+        a.overflows += 1u64
+        return AtlasPackResult.{ err: TL_ERR_ATLAS_FULL }
+    }
+    var cur: ShelfCursor = ShelfCursor.{ x: a.cursor_x, y: a.cursor_y, row_h: a.row_height }
+    let placed: AtlasPackResult = atlas_place_rect(a.width, a.height, a.padding, &mut cur, bitmap_width, bitmap_height)
+    if placed.err != TL_OK {
+        a.overflows += 1u64
+        return placed
+    }
+    a.cursor_x = cur.x
+    a.cursor_y = cur.y
+    a.row_height = cur.row_h
+    entries[a.len] = AtlasEntry.{ key: key, rect: placed.rect, used: true }
+    a.len += 1
+    return placed
+}
+
+func entry_before(l: &AtlasEntry, r: &AtlasEntry) -> bool {
+    if l.rect.y != r.rect.y {
+        return l.rect.y < r.rect.y
+    }
+    if l.rect.x != r.rect.x {
+        return l.rect.x < r.rect.x
+    }
+    if l.key.font_id != r.key.font_id {
+        return l.key.font_id < r.key.font_id
+    }
+    return l.key.glyph_id < r.key.glyph_id
+}
+
+func AtlasEvict(a: &mut GlyphAtlas, mut entries: []mut AtlasEntry, key: GlyphKey) -> bool {
+    var found_idx: i32 = -1
+    var i: usize = 0
+    while i < a.len && i < entries.len {
+        if entries[i].used && key_eq(entries[i].key, key) {
+            found_idx = i as i32
+            break
+        }
+        i += 1
+    }
+    if found_idx < 0 {
+        return false
+    }
+    let last: usize = a.len - 1
+    entries[found_idx as usize] = entries[last]
+    entries[last].used = false
+    a.len = last
+    // Insertion-sort remaining entries deterministically by (y, x, font_id, glyph_id).
+    var s: usize = 1
+    while s < a.len {
+        let cur: AtlasEntry = entries[s]
+        var j: usize = s
+        while j > 0 && entry_before(&cur, &entries[j - 1]) {
+            entries[j] = entries[j - 1]
+            j -= 1
+        }
+        entries[j] = cur
+        s += 1
+    }
+    // Two-pass fail-closed shelf compaction in place.
+    var dry: ShelfCursor = ShelfCursor.{  }
+    var k: usize = 0
+    while k < a.len {
+        let chk: AtlasPackResult = atlas_place_rect(a.width, a.height, a.padding, &mut dry, entries[k].rect.width, entries[k].rect.height)
+        if chk.err != TL_OK {
+            return false
+        }
+        k += 1
+    }
+    var cur: ShelfCursor = ShelfCursor.{  }
+    k = 0
+    while k < a.len {
+        let placed: AtlasPackResult = atlas_place_rect(a.width, a.height, a.padding, &mut cur, entries[k].rect.width, entries[k].rect.height)
+        entries[k].rect = placed.rect
+        k += 1
+    }
+    a.cursor_x = cur.x
+    a.cursor_y = cur.y
+    a.row_height = cur.row_h
+    return true
+}
+
+// ── SDF & MSDF Distance-Field Rasterizer ──────────────────────────────────────
+struct GlyphBitmapInfo {
+    pixel_range: f64,
+    byte_len: usize,
+    width: i32,
+    height: i32,
+    channels: i32,
+    err: i32,
+}
+
+func Median3(a: f64, b: f64, c: f64) -> f64 {
+    var x: f64 = a
+    var y: f64 = b
+    var z: f64 = c
+    if x > y {
+        let t: f64 = x
+        x = y
+        y = t
+    }
+    if y > z {
+        let t2: f64 = y
+        y = z
+        z = t2
+    }
+    if x > y {
+        let t3: f64 = x
+        x = y
+        y = t3
+    }
+    return y
+}
+
+func DecodeMSDF(r: f64, g: f64, b: f64) -> f64 {
+    return Median3(r, g, b)
+}
+
+func Median3Bytes(r: u8, g: u8, b: u8) -> u8 {
+    var x: u8 = r
+    var y: u8 = g
+    var z: u8 = b
+    if x > y {
+        let t: u8 = x
+        x = y
+        y = t
+    }
+    if y > z {
+        let t2: u8 = y
+        y = z
+        z = t2
+    }
+    if x > y {
+        let t3: u8 = x
+        x = y
+        y = t3
+    }
+    return y
+}
+
+func DecodeMSDFByte(r: u8, g: u8, b: u8) -> u8 {
+    return Median3Bytes(r, g, b)
+}
+
+func SignedDistance(encoded: f64, pixel_range: f64) -> f64 {
+    return (encoded - 0.5) * 2.0 * pixel_range
+}
+
+func dist_to_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx: f64 = bx - ax
+    let dy: f64 = by - ay
+    let l2: f64 = dx * dx + dy * dy
+    if l2 == 0.0 {
+        return hypot_f64(px - ax, py - ay)
+    }
+    var t: f64 = ((px - ax) * dx + (py - ay) * dy) / l2
+    if t < 0.0 {
+        t = 0.0
+    } else if t > 1.0 {
+        t = 1.0
+    }
+    return hypot_f64(px - (ax + t * dx), py - (ay + t * dy))
+}
+
+func encode_distance(dist: f64, inv_range: f64) -> u8 {
+    return round_to_u8(128.0 + dist * inv_range)
+}
+
+func rasterize_distance(pts: []OutlinePoint, contours: []OutlineContour, width: i32, height: i32, pixel_range: f64, multi: bool, mut pixels_out: []mut u8) -> GlyphBitmapInfo {
+    var info: GlyphBitmapInfo = GlyphBitmapInfo.{ width: width, height: height, pixel_range: pixel_range }
+    if width <= 0 || height <= 0 || contours.len == 0 {
+        info.err = TL_ERR_INVALID_OUTLINE
+        return info
+    }
+    if !is_finite_f64(pixel_range) || pixel_range <= 0.0 {
+        info.err = TL_ERR_INVALID_RANGE
+        return info
+    }
+    var ch: i32 = 1
+    if multi {
+        ch = 3
+    }
+    info.channels = ch
+    let need_u64: u64 = (width as u64) * (height as u64) * (ch as u64)
+    if need_u64 > (pixels_out.len as u64) {
+        info.err = TL_ERR_BUFFER_FULL
+        return info
+    }
+    var total_edges: usize = 0
+    var ci: usize = 0
+    while ci < contours.len {
+        let cs: usize = contours[ci].start as usize
+        let cn: usize = contours[ci].count as usize
+        if cn < 3 || cs + cn > pts.len {
+            info.err = TL_ERR_INVALID_OUTLINE
+            return info
+        }
+        var vi: usize = 0
+        while vi < cn {
+            let a: OutlinePoint = pts[cs + vi]
+            let b: OutlinePoint = pts[cs + ((vi + 1) % cn)]
+            if !is_finite_f64(a.x) || !is_finite_f64(a.y) || !is_finite_f64(b.x) || !is_finite_f64(b.y) {
+                info.err = TL_ERR_INVALID_OUTLINE
+                return info
+            }
+            if a.x != b.x || a.y != b.y {
+                total_edges += 1
+            }
+            vi += 1
+        }
+        ci += 1
+    }
+    if total_edges == 0 {
+        info.err = TL_ERR_INVALID_OUTLINE
+        return info
+    }
+    let inv_range: f64 = 127.0 / pixel_range
+    let big: f64 = 1000000000000000.0
+    var y: i32 = 0
+    while y < height {
+        let py: f64 = (y as f64) + 0.5
+        var x: i32 = 0
+        while x < width {
+            let px: f64 = (x as f64) + 0.5
+            var inside: bool = false
+            var all_d: f64 = big
+            var nr: f64 = big
+            var ng: f64 = big
+            var nb: f64 = big
+            ci = 0
+            while ci < contours.len {
+                let cs2: usize = contours[ci].start as usize
+                let cn2: usize = contours[ci].count as usize
+                var vi2: usize = 0
+                while vi2 < cn2 {
+                    let a2: OutlinePoint = pts[cs2 + vi2]
+                    let b2: OutlinePoint = pts[cs2 + ((vi2 + 1) % cn2)]
+                    if (a2.y > py) != (b2.y > py) {
+                        let ix: f64 = (b2.x - a2.x) * (py - a2.y) / (b2.y - a2.y) + a2.x
+                        if px < ix {
+                            inside = !inside
+                        }
+                    }
+                    if a2.x != b2.x || a2.y != b2.y {
+                        let d: f64 = dist_to_segment(px, py, a2.x, a2.y, b2.x, b2.y)
+                        if d < all_d {
+                            all_d = d
+                        }
+                        if multi {
+                            var color: usize = vi2 % 3
+                            // Closing-corner protection: avoid matching edge 0 color on 4, 7, ... edges.
+                            if cn2 % 3 == 1 && vi2 == cn2 - 1 {
+                                color = 1
+                            }
+                            if color == 0 && d < nr {
+                                nr = d
+                            } else if color == 1 && d < ng {
+                                ng = d
+                            } else if color == 2 && d < nb {
+                                nb = d
+                            }
+                        }
+                    }
+                    vi2 += 1
+                }
+                ci += 1
+            }
+            var sign: f64 = -1.0
+            if inside {
+                sign = 1.0
+            }
+            let idx: usize = ((y * width + x) * ch) as usize
+            if multi {
+                var dr: f64 = nr
+                if nr >= big {
+                    dr = all_d
+                }
+                var dg: f64 = ng
+                if ng >= big {
+                    dg = all_d
+                }
+                var db: f64 = nb
+                if nb >= big {
+                    db = all_d
+                }
+                pixels_out[idx] = encode_distance(sign * dr, inv_range)
+                pixels_out[idx + 1] = encode_distance(sign * dg, inv_range)
+                pixels_out[idx + 2] = encode_distance(sign * db, inv_range)
+            } else {
+                pixels_out[idx] = encode_distance(sign * all_d, inv_range)
+            }
+            x += 1
+        }
+        y += 1
+    }
+    info.byte_len = need_u64 as usize
+    info.err = TL_OK
+    return info
+}
+
+func RasterizeSDF(pts: []OutlinePoint, contours: []OutlineContour, width: i32, height: i32, pixel_range: f64, mut pixels_out: []mut u8) -> GlyphBitmapInfo {
+    return rasterize_distance(pts, contours, width, height, pixel_range, false, pixels_out)
+}
+
+func RasterizeMSDF(pts: []OutlinePoint, contours: []OutlineContour, width: i32, height: i32, pixel_range: f64, mut pixels_out: []mut u8) -> GlyphBitmapInfo {
+    return rasterize_distance(pts, contours, width, height, pixel_range, true, pixels_out)
+}

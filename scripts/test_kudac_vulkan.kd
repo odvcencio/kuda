@@ -1,0 +1,340 @@
+pkg main
+
+// Live pure-Kuda Vulkan compute verification test.
+// Dispatches a spirv-val-verified 67-element compute shader (workgroup size 64,
+// partial final workgroup of 3 active threads) for 3 serial repeats:
+//   sums[i] = sums[i] + terms[i]
+// Initial sums[i] = 13, terms[i] = i + 1, expected = 13 + 3 * (i + 1).
+func putU32LE(mut buf: []mut u8, off: usize, v: u32) {
+    buf[off] = (v & 0xffu32) as u8
+    buf[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    buf[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    buf[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func getU32LE(buf: []u8, off: usize) -> u32 {
+    return (buf[off] as u32) | ((buf[off + 1] as u32) << 8u32) | ((buf[off + 2] as u32) << 16u32) | ((buf[off + 3] as u32) << 24u32)
+}
+
+func getU16LE(buf: []u8, off: usize) -> u32 {
+    return (buf[off] as u32) | ((buf[off + 1] as u32) << 8u32)
+}
+
+func getU64LE(buf: []u8, off: usize) -> u64 {
+    return (getU32LE(buf, off) as u64) | ((getU32LE(buf, off + 4) as u64) << 32u64)
+}
+
+func inspectElf(path: str, expectDynamic: bool) -> bool uses /fs:ro, /io/stderr:wo {
+    let fdRes = fs.open_ro(path)
+    if fdRes.err != 0 {
+        eprintln("failed to open ELF {} (error {})", path, fdRes.err)
+        return false
+    }
+    let fd = fdRes.val
+    defer fs.close(fd)
+    var hdr: [1024]u8
+    let got = fs.read_fd(fd, hdr[..])
+    if got.err != 0 || got.val < 64 {
+        eprintln("short ELF header in {}", path)
+        return false
+    }
+    let n = got.val
+    if hdr[0] != 0x7f || hdr[1] != 0x45 || hdr[2] != 0x4c || hdr[3] != 0x46 {
+        eprintln("bad ELF magic in {}", path)
+        return false
+    }
+    let phoff = getU64LE(hdr[..], 32) as usize
+    let phentsize = getU16LE(hdr[..], 54) as usize
+    let phnum = getU16LE(hdr[..], 56) as usize
+    if phentsize < 56 || phoff + phnum * phentsize > n {
+        eprintln("invalid ELF program header table in {}", path)
+        return false
+    }
+    var hasInterp = false
+    var hasDynamic = false
+    for i in 0..phnum {
+        let ptype = getU32LE(hdr[..], phoff + i * phentsize)
+        if ptype == 3u32 {
+            hasInterp = true
+        }
+        if ptype == 2u32 {
+            hasDynamic = true
+        }
+    }
+    if expectDynamic {
+        if phnum != 7 || !hasInterp || !hasDynamic {
+            eprintln("expected dynamic 7-PHDR ELF for {} (phnum={}, interp={}, dynamic={})", path, phnum, hasInterp, hasDynamic)
+            return false
+        }
+    } else {
+        if phnum != 3 || hasInterp || hasDynamic {
+            eprintln("expected static 3-PHDR ELF for {} (phnum={}, interp={}, dynamic={})", path, phnum, hasInterp, hasDynamic)
+            return false
+        }
+    }
+    return true
+}
+
+func writeTextFile(path: str, text: str) -> bool uses /fs:rw, /io/stderr:wo {
+    let fdRes = fs.open_rw(path)
+    if fdRes.err != 0 {
+        eprintln("failed to create {} (error {})", path, fdRes.err)
+        return false
+    }
+    let fd = fdRes.val
+    defer fs.close(fd)
+    let data = text.bytes()
+    let wr = fs.pwrite(fd, 0, data)
+    if wr.err != 0 || wr.val != data.len {
+        eprintln("failed to write {} (error {})", path, wr.err)
+        return false
+    }
+    return true
+}
+
+func compileAndCheckElf(kudaBin: str, src: str, outBin: str, expectDynamic: bool) -> bool uses /fs:ro, /proc:exec, /io/stderr:wo {
+    var outBuf: [16384]u8
+    var outLen: usize = 0
+    let args: [4]str = ["build", "-o", outBin, src]
+    let r = proc.run(kudaBin, args[..], b"", outBuf[..], &mut outLen, 60000)
+    if r.err != 0 || r.val != 0 {
+        eprintln("build {} failed (err={}, rc={}): {}", src, r.err, r.val, str.from_bytes(outBuf[0..outLen]))
+        return false
+    }
+    return inspectElf(outBin, expectDynamic)
+}
+
+func joinInto(mut buf: []mut u8, a: str, b: str) -> str {
+    let ab = a.bytes()
+    let bb = b.bytes()
+    var n: usize = 0
+    for i in 0..ab.len {
+        buf[n] = ab[i]
+        n += 1
+    }
+    for i in 0..bb.len {
+        buf[n] = bb[i]
+        n += 1
+    }
+    return str.from_bytes(buf[0..n])
+}
+
+func checkElfLinkageModes(kudaBin: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    var pidBuf: [24]u8
+    var x = os.pid()
+    var k: usize = 24
+    while true {
+        k -= 1
+        pidBuf[k] = (48 + x % 10) as u8
+        x /= 10
+        if x == 0 {
+            break
+        }
+    }
+    let pidStr = str.from_bytes(pidBuf[k..24])
+    var dirBuf: [128]u8
+    let tmpDir = joinInto(dirBuf[..], "/tmp/kudac-vulkan-elf-", pidStr)
+    var mkOut: [1024]u8
+    var mkLen: usize = 0
+    let mkArgs: [3]str = ["mkdir", "-p", tmpDir]
+    let mk = proc.run("/usr/bin/env", mkArgs[..], b"", mkOut[..], &mut mkLen, 10000)
+    if mk.err != 0 || mk.val != 0 {
+        eprintln("failed to create temp dir {}", tmpDir)
+        return false
+    }
+    defer {
+        var rmOut: [1024]u8
+        var rmLen: usize = 0
+        let rmArgs: [3]str = ["rm", "-rf", tmpDir]
+        let _rm = proc.run("/usr/bin/env", rmArgs[..], b"", rmOut[..], &mut rmLen, 10000)
+    }
+    var p0: [192]u8
+    var p1: [192]u8
+    var p2: [192]u8
+    var p3: [192]u8
+    var p4: [192]u8
+    var p5: [192]u8
+    var p6: [192]u8
+    var p7: [192]u8
+    var p8: [192]u8
+    let libDir = joinInto(p0[..], tmpDir, "/gpulib")
+    let mkLibArgs: [3]str = ["mkdir", "-p", libDir]
+    let mkLib = proc.run("/usr/bin/env", mkLibArgs[..], b"", mkOut[..], &mut mkLen, 10000)
+    if mkLib.err != 0 || mkLib.val != 0 {
+        eprintln("failed to create lib dir {}", libDir)
+        return false
+    }
+    let plainSrc = joinInto(p1[..], tmpDir, "/plain.kd")
+    let plainBin = joinInto(p2[..], tmpDir, "/plain.elf")
+    let nestedSrc = joinInto(p3[..], tmpDir, "/nested.kd")
+    let nestedBin = joinInto(p4[..], tmpDir, "/nested.elf")
+    let libSrc = joinInto(p5[..], libDir, "/lib.kd")
+    let impSrc = joinInto(p6[..], tmpDir, "/imported.kd")
+    let impBin = joinInto(p7[..], tmpDir, "/imported.elf")
+    let manifestPath = joinInto(p8[..], tmpDir, "/kuda.toml")
+    // 1. Non-/gpu program must remain a static 3-PHDR ELF.
+    if !writeTextFile(plainSrc, "pkg main\nfunc main() -> i32 { return 0 }\n") {
+        return false
+    }
+    if !compileAndCheckElf(kudaBin, plainSrc, plainBin, false) {
+        return false
+    }
+    // 2. Unrelated nested /foo/gpu:rw capability must NOT trigger dynamic Vulkan ELF.
+    if !writeTextFile(nestedSrc, "pkg main\nfunc helper() -> i32 uses /foo/gpu:rw { return 0 }\nfunc main() -> i32 { return 0 }\n") {
+        return false
+    }
+    if !compileAndCheckElf(kudaBin, nestedSrc, nestedBin, false) {
+        return false
+    }
+    // 3. Imported user library declaring uses /gpu:rw must trigger dynamic 7-PHDR Vulkan ELF
+    // even when the root package itself does not mention /gpu:rw.
+    if !writeTextFile(manifestPath, "[package]\nname = \"vktest\"\nversion = \"0.1.0\"\n") {
+        return false
+    }
+    if !writeTextFile(libSrc, "pkg gpulib\nfunc ping() -> i32 { return 7 }\nfunc touch_gpu() uses /gpu:rw {}\n") {
+        return false
+    }
+    if !writeTextFile(impSrc, "pkg main\nimport vktest.gpulib\nfunc main() -> i32 { return gpulib.ping() - 7 }\n") {
+        return false
+    }
+    if !compileAndCheckElf(kudaBin, impSrc, impBin, true) {
+        return false
+    }
+    return true
+}
+
+func main() -> i32 uses /gpu:rw, /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("usage: test_kudac_vulkan <shader.spv> [kuda-compiler]")
+        return 2
+    }
+    let fdRes = fs.open_ro(os.argv(1))
+    if fdRes.err != 0 {
+        eprintln("failed to open shader (error {})", fdRes.err)
+        return 2
+    }
+    let fd = fdRes.val
+    var spvBuf: [65536]u8
+    var spvLen: usize = 0
+    while spvLen < spvBuf.len {
+        let got = fs.read_fd(fd, spvBuf[spvLen..spvBuf.len])
+        if got.err != 0 {
+            fs.close(fd)
+            eprintln("failed to read shader (error {})", got.err)
+            return 2
+        }
+        if got.val == 0 {
+            break
+        }
+        spvLen += got.val
+    }
+    fs.close(fd)
+    let spv = spvBuf[0..spvLen]
+    // Non-SPIR-V input must still return 2 (ComputeUnsupported).
+    var dummy: [4]u8
+    let emptyInputs: [0][]u8 = []
+    let oneStride: [1]usize = [4]
+    let nonSpvRc = gpu.dispatch("metal source", "accumulate", emptyInputs[..], dummy[..], oneStride[..], 1, 1, 1)
+    if nonSpvRc != 2 {
+        eprintln("expected rc=2 for non-SPIR-V source, got {}", nonSpvRc)
+        return 1
+    }
+    // Direct runtime rejection tests: invalid SPIR-V header/bytes.
+    let badSpv: [4]u8 = [0, 1, 2, 3]
+    let badHdrRc = gpu.dispatch(badSpv[..].as_str(), "main", emptyInputs[..], dummy[..], oneStride[..], 1, 1, 1)
+    if badHdrRc != 2 {
+        eprintln("expected rc=2 for invalid SPIR-V header, got {}", badHdrRc)
+        return 1
+    }
+    // Direct runtime rejection tests: oversize dispatch parameters.
+    let zeroGroupsRc = gpu.dispatch(spv.as_str(), "main", emptyInputs[..], dummy[..], oneStride[..], 0, 64, 1)
+    if zeroGroupsRc != 1 {
+        eprintln("expected rc=1 for zero workgroups, got {}", zeroGroupsRc)
+        return 1
+    }
+    let hugeGroupsRc = gpu.dispatch(spv.as_str(), "main", emptyInputs[..], dummy[..], oneStride[..], 0x100000000, 64, 1)
+    if hugeGroupsRc != 1 {
+        eprintln("expected rc=1 for >u32::MAX workgroups, got {}", hugeGroupsRc)
+        return 1
+    }
+    let badWidthRc = gpu.dispatch(spv.as_str(), "main", emptyInputs[..], dummy[..], oneStride[..], 1, 1025, 1)
+    if badWidthRc != 1 {
+        eprintln("expected rc=1 for oversize workgroup width, got {}", badWidthRc)
+        return 1
+    }
+    // Valid SPIR-V magic with truncated/corrupt module body must be rejected by vkCreateShaderModule.
+    var corruptSpv: [20]u8
+    putU32LE(corruptSpv[..], 0, 0x07230203u32)
+    putU32LE(corruptSpv[..], 4, 0x00010000u32)
+    putU32LE(corruptSpv[..], 8, 0u32)
+    putU32LE(corruptSpv[..], 12, 99u32)
+    putU32LE(corruptSpv[..], 16, 0xffffffffu32)
+    let corruptRc = gpu.dispatch(corruptSpv[..].as_str(), "main", emptyInputs[..], dummy[..], oneStride[..], 1, 64, 1)
+    // Drivers may reject malformed SPIR-V either in vkCreateShaderModule (4)
+    // or lazily during vkCreateComputePipelines (5, e.g., Mesa lavapipe).
+    if corruptRc != 4 && corruptRc != 5 {
+        eprintln("expected rc=4 or rc=5 for corrupt SPIR-V module, got {}", corruptRc)
+        return 1
+    }
+    var terms: [268]u8
+    var sums: [268]u8
+    for i in 0..67 {
+        putU32LE(terms[..], i * 4, (i + 1) as u32)
+        putU32LE(sums[..], i * 4, 13u32)
+    }
+    let inputs: [1][]u8 = [terms[..]]
+    let strides: [2]usize = [4, 4]
+    // Workgroup count exceeding device maxComputeWorkGroupCount[0] must return 1.
+    let devLimitRc = gpu.dispatch(spv.as_str(), "main", inputs[..], sums[..], strides[..], 0xffffffff, 64, 1)
+    if devLimitRc != 1 {
+        eprintln("expected rc=1 for dispatch exceeding device limit, got {}", devLimitRc)
+        return 1
+    }
+    // 67 items with workgroup size 64 -> 2 groups (64 + 3 active threads).
+    let rc = gpu.dispatch(spv.as_str(), "main", inputs[..], sums[..], strides[..], 2, 64, 3)
+    if rc != 0 {
+        eprintln("gpu.dispatch failed with rc={}", rc)
+        return rc
+    }
+    for i in 0..67 {
+        let got = getU32LE(sums[..], i * 4)
+        let want = (13 + 3 * (i + 1)) as u32
+        if got != want {
+            eprintln("mismatch at {}: got {}, want {}", i, got, want)
+            return 1
+        }
+    }
+    // Exercise unaligned pCode slice fallback (copy into aligned mmap page).
+    if spvLen + 1 <= spvBuf.len {
+        var unalignedBuf: [65537]u8
+        for i in 0..spvLen {
+            unalignedBuf[i + 1] = spv[i]
+        }
+        let unalignedSpv = unalignedBuf[1..1 + spvLen]
+        var sums2: [268]u8
+        for i in 0..67 {
+            putU32LE(sums2[..], i * 4, 5u32)
+        }
+        let rcUnaligned = gpu.dispatch(unalignedSpv.as_str(), "main", inputs[..], sums2[..], strides[..], 2, 64, 1)
+        if rcUnaligned != 0 {
+            eprintln("unaligned SPIR-V gpu.dispatch failed with rc={}", rcUnaligned)
+            return rcUnaligned
+        }
+        for i in 0..67 {
+            let got = getU32LE(sums2[..], i * 4)
+            let want = (5 + (i + 1)) as u32
+            if got != want {
+                eprintln("unaligned mismatch at {}: got {}, want {}", i, got, want)
+                return 1
+            }
+        }
+    }
+    if os.argc() >= 3 {
+        if !checkElfLinkageModes(os.argv(2)) {
+            return 1
+        }
+        println("Vulkan verified ELF linkage modes (static non-/gpu, static /foo/gpu:rw, dynamic imported /gpu:rw).")
+    }
+    println("Vulkan verified 67 sums after 3 serial dispatches (partial workgroup 64+3).")
+    return 0
+}
