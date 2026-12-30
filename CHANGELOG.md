@@ -113,6 +113,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `kuda check kudac` passes again. It stopped at `kudac/wasm_lift.kd` with `checker capacity: more than 32 nested syntax levels`, because each arm of an `else if` chain is one level for the checker, and the chains of one function there, one inside another, need more than 32. The checker now follows 128 levels: an `else if` chain can have 124 arms, and `if` or `while` blocks can be 62 deep, one inside the other. Both limits were 32. Kuda Markup keeps its limit of 32 nested blocks.
 - `kuda run build.kd -- build` and `-- install` work when `KUDA_BIN` is another version of the compiler, such as the newest release. They stopped with `compiler rebuild mismatch`. The task now compares the second and the third build in that case.
 - `kuda lock` / `.kdm` markup scanner now parses valid dotted package names (e.g. `package shimu.web.html`), eliminating spurious `KD5000` errors on transitive `.kdm` files in dependencies.
 - The Selena compiler no longer keeps text of a parser that has ended, and `kuda test kudac/standalone/selena` passes again. The check for views that outlive their storage refused three places there, and it was right: the parser of a shader keeps views of the text that it makes for BVH declarations, so nothing it holds can outlive it.
