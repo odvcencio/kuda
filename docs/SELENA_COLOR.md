@@ -12,7 +12,7 @@ Matching double-precision CPU reference functions live in
 | `srgbToLinear(rgb: vec3) -> vec3` | `SRGBToLinear(rgb: Vec3) -> Vec3` | IEC 61966-2-1 piecewise sRGB-to-linear inverse transfer function (clamped `[0, 1]`). |
 | `toneACES(linearRgb: vec3) -> vec3` | `ToneACES(linearRgb: Vec3) -> Vec3` | Narkowicz ACES filmic approximation clamped to `[0, 1]`. |
 | `toneReinhard(linearRgb: vec3) -> vec3` | `ToneReinhard(linearRgb: Vec3) -> Vec3` | Luminance-preserving Reinhard operator (`c / (1 + luma)`). |
-| `toneKhronosPBR(linearRgb: vec3) -> vec3` | `ToneKhronosPBR(linearRgb: Vec3) -> Vec3` | Khronos PBR Neutral tone mapper preserving midtone hue with smooth HDR roll-off. |
+| `toneKhronosPBR(linearRgb: vec3) -> vec3` | `ToneKhronosPBR(linearRgb: Vec3) -> Vec3` | Khronos PBR Neutral tone mapper preserving midtone hue with smooth HDR roll-off. Negative input counts as `0`; the result is clamped to `[0, 1]`. |
 | `rgbToOklab(linearRgb: vec3) -> vec3` | `RGBToOklab(linearRgb: Vec3) -> Vec3` | Bjorn Ottosson linear RGB to OKLab perceptual space conversion. |
 | `oklabToRgb(lab: vec3) -> vec3` | `OklabToRGB(lab: Vec3) -> Vec3` | Bjorn Ottosson OKLab to linear RGB inverse conversion. |
 | `rgbToHsv(rgb: vec3) -> vec3` | `RGBToHSV(rgb: Vec3) -> Vec3` | Clamped `[0, 1]` RGB to HSV (`h` in `[0, 1)`, `s` in `[0, 1]`, `v` in `[0, 1]`). |

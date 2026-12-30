@@ -52,6 +52,27 @@ Reserve extra pairs when you need additional decisions. For example,
 a [fiber bounce](SELENA_FIBERS.md) takes four variates. Never reuse the
 same pair for both choosing a light and sampling a direction.
 
+## Sample the sun or another narrow cone
+
+`uniformCone` takes the cosine of the half angle. The half angle of the sun is
+about 0.27 degrees or 0.0047 radians, and its cosine is `0.99998896`:
+
+```selena
+material SunRays kind screen {
+    surface(screen) -> color {
+        let xi = sample2D(u32(screen.uv.x*256.0),u32(screen.uv.y*256.0),4u)
+        let ray = uniformCone(0.99998896,xi)
+        return vec3(ray.xy*100.0+vec2(0.5),ray.z)
+    }
+}
+```
+
+The function works with `1 - cos` inside, so the directions fill the cone
+evenly. Only the argument is rounded: next to one, a 32-bit float has steps of
+`6e-8`, so the solid angle of the sun is right to about 0.3%. The cosine of a
+half angle below 0.014 degrees rounds to one, and the result is then the axis
+with the PDF `0.0`.
+
 ## Use the PDF in a path weight
 
 `cosineHemisphere` maps the unit square to a disk with the
