@@ -87,7 +87,7 @@ install -D -m 755 bin/kuda "$HOME/.local/bin/kuda"
 
 ```text
 $ kuda version
-kuda 0.22.0 (pure-Kuda native compiler, linux/amd64)
+kuda 0.23.0 (pure-Kuda native compiler, linux/amd64)
 ```
 
 **From source.** Kuda is written in Kuda, so you need a working `kuda` first. In a checkout of this repository:
