@@ -21,7 +21,7 @@ This guide is for human contributors and coding agents modifying `github.com/odv
 | `kudac/standalone/` | Self-hosted zero-Go native compiler & CLI (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`), bundling `pkg kudac`, `runtime/`, and `generator/` |
 | `kudac/` | Pure-Kuda compiler library: `gtsv3`, `ast`, `sema`, `ir`, `lower`, `emit_*`, `native_*`, `entity`, `pkg`, `lint`, `fmt`, `verify`, `doc`, `test_runner`, `lsp`, `mcp`, `cli_main` |
 | `build.kd` & `scripts/` | Pure-KudaScript task runner, policy gate (`check_policy.kd`), 4-stage self-host packager (`package_selfhost_native.kd`), PTX generators, and native verification suites |
-| `grammar/` | Canonical `GLR=0` `.kd` grammar (`kuda.rules`, `kuda.bin`, tree-sitter queries) |
+| `grammar/` | Canonical `GLR=0` `.kd` grammar (`kuda.rules` and tree-sitter queries). The native compiler builds the parser table from the rules. |
 | `stdlib/` | Embedded core Kuda modules imported as `std.*` |
 | `x/` | Embedded application modules imported as `x.*` (`font`, `mdpp`, `media`, `netplay`, `scene3d`, `textlayout`, `turboquant`, `web`) |
 | `emit/` | Pure-Kuda native Linux runtime helper (`emit/native/linux.kd`) |
