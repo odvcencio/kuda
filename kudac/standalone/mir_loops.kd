@@ -7,6 +7,172 @@ pkg main
 //
 // The builder tests the condition of a loop before the loop and again at its
 // end, so the first block of a loop always runs when the loop is entered.
+// Comparison predicates stored in MCmp.s.
+const (
+    CmpUlt: usize = 2
+    CmpEq: usize = 4
+    CmpNe: usize = 5
+    CmpUgt: usize = 7
+)
+
+// Reduction tags stored in MSum.s (and paired dot-product MFill.s).
+const (
+    SumInt: usize = 0
+    SumF32: usize = 1
+    SumF64: usize = 2
+    DotI32: usize = 10
+    DotI64: usize = 11
+    DotF32: usize = 12
+    DotF64: usize = 13
+)
+
+// Elementwise vector tags stored in paired MFill.s / MMove.s.
+const (
+    VecI32Add: usize = 1
+    VecI32Sub: usize = 2
+    VecI32Mul: usize = 3
+    VecF32Add: usize = 4
+    VecF32Sub: usize = 5
+    VecF32Mul: usize = 6
+    VecF64Add: usize = 7
+    VecF64Sub: usize = 8
+    VecF64Mul: usize = 9
+    VecI32And: usize = 10
+    VecI32Or: usize = 11
+    VecI32Xor: usize = 12
+    VecI64Add: usize = 13
+    VecI64Sub: usize = 14
+    VecI64And: usize = 15
+    VecI64Or: usize = 16
+    VecI64Xor: usize = 17
+)
+
+const MirHoists: usize = 6 // values that a loop may keep in registers for it
+
+struct MirCounted {
+    start: usize,
+    limit: usize,
+}
+
+struct MirReduce {
+    idxPhi: usize,
+    accPhi: usize,
+    start: usize,
+    init: usize,
+}
+
+// --- Shared edge and instruction helpers ---
+func mirEdgeFrom(edge: usize) -> usize {
+    return edge / 2
+}
+
+func mirTrueEdge(b: usize) -> usize {
+    return b * 2
+}
+
+func mirFalseEdge(b: usize) -> usize {
+    return b * 2 + 1
+}
+
+func mirUncountOf(i: usize) {
+    mirCountOf(i, 0 - 1)
+}
+
+func mirValidElemBytes(bytes: usize) -> bool {
+    return bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8
+}
+
+func mirIsSelfLoop(h: usize, end: usize) -> bool {
+    return mirTarget(mirTrueEdge(h)) == h && insts[end].op == MBranch && mirTarget(mirFalseEdge(h)) != h
+}
+
+func mirIndexedBy(mem: usize, idx: usize, bytes: usize, h: usize) -> bool {
+    return insts[mem].b == idx && (1 << insts[mem].s) == bytes && mirSteady(insts[mem].a, h)
+}
+
+func mirHoistBase(before: usize, mem: usize, start: usize) -> usize {
+    let addr = mirAtEnd(before, MAddr, MirPtr, insts[mem].a, start)
+    if !mirHalted {
+        insts[addr].s = insts[mem].s
+        insts[addr].n = insts[mem].n
+    }
+    return addr
+}
+
+func mirMatchPair(i: usize, x: usize, y: usize) -> bool {
+    let a = insts[i].a
+    let b = insts[i].b
+    return a == x && b == y || a == y && b == x
+}
+
+func mirCollapseLoop(h: usize, end: usize) {
+    let leave = mirFalseEdge(h)
+    mirRename(mirTarget(leave), leave, mirTrueEdge(h))
+    insts[end].op = MJump
+    insts[end].n = insts[end].s
+    insts[end].s = 0
+    insts[end].a = 0
+}
+
+func mirSetInst(i: usize, op: usize, ty: usize, a: usize, b: usize, c: usize, s: usize, n: usize) {
+    insts[i].op = op
+    insts[i].ty = ty
+    insts[i].a = a
+    insts[i].b = b
+    insts[i].c = c
+    insts[i].s = s
+    insts[i].n = n
+}
+
+func mirMatchCounted(h: usize, before: usize, phi: usize, next: usize, test: usize, minBytes: usize, bytes: usize, out: &mut MirCounted) -> bool {
+    let limit = insts[test].b
+    let end = blocks[h].last
+    guard insts[next].a == phi && mirIs(insts[next].b, 1) && mirBytes(insts[phi].ty) == 8 else {
+        return false
+    }
+    guard insts[test].a == next && insts[test].s == CmpUlt && mirSteady(limit, h) && insts[end].a == test else {
+        return false
+    }
+    guard mirUseCount[next] == 2 && mirUseCount[test] == 1 else {
+        return false
+    }
+    let start = mirIncoming(phi, mirTrueEdge(before))
+    if insts[start].op == MConst && insts[limit].op == MConst {
+        guard insts[start].n < insts[limit].n else {
+            return false
+        }
+        guard minBytes == 0 || (insts[limit].n - insts[start].n) * bytes >= minBytes else {
+            return false
+        }
+    } else if !mirEntered(start, limit, before) {
+        return false
+    }
+    out.start = start
+    out.limit = limit
+    return true
+}
+
+func mirMatchReducePhis(h: usize, before: usize, phi0: usize, phi1: usize, next: usize, add: usize, out: &mut MirReduce) -> bool {
+    guard insts[phi0].op == MPhi && insts[phi1].op == MPhi && insts[phi0].b == 2 && insts[phi1].b == 2 else {
+        return false
+    }
+    var idxPhi = phi0
+    var accPhi = phi1
+    // Accept either phi ordering: (idx, acc) or (acc, idx).
+    if insts[next].a == phi1 {
+        idxPhi = phi1
+        accPhi = phi0
+    }
+    guard mirUseCount[accPhi] == 1 && mirIncoming(accPhi, mirTrueEdge(h)) == add && mirIncoming(idxPhi, mirTrueEdge(h)) == next else {
+        return false
+    }
+    out.idxPhi = idxPhi
+    out.accPhi = accPhi
+    out.start = mirIncoming(idxPhi, mirTrueEdge(before))
+    out.init = mirIncoming(accPhi, mirTrueEdge(before))
+    return true
+}
+
 // --- Choices ---
 // Move instruction i to block b, before the instruction `next` there.
 func mirPutBefore(i: usize, b: usize, next: usize) {
@@ -18,10 +184,10 @@ func mirPutBefore(i: usize, b: usize, next: usize) {
 
 // A computation that costs about one cycle and cannot stop the program.
 func mirQuick(i: usize) -> bool {
-    let op = insts[i].op
-    if floating(insts[i].ty) {
+    guard !floating(insts[i].ty) else {
         return false
     }
+    let op = insts[i].op
     return op == MAdd || op == MSub || op >= MAnd && op <= MNot || op == MAddr || op == MConv && !floating(insts[i].s)
 }
 
@@ -42,43 +208,45 @@ func mirPicks() {
 
 func mirPickSide(b: usize, slot: usize) -> bool {
     let end = blocks[b].last
-    let side = mirTarget(b * 2 + slot)
-    let to = mirTarget(b * 2 + 1 - slot)
+    let sideEdge = mirTrueEdge(b) + slot
+    let otherEdge = mirTrueEdge(b) + 1 - slot
+    let side = mirTarget(sideEdge)
+    let to = mirTarget(otherEdge)
     let e = blocks[side].preds
-    if side == to || side == b || edgeLink[e - 1] != 0 || insts[blocks[side].last].op != MJump || mirTarget(side * 2) != to {
+    guard side != to && side != b && edgeLink[e - 1] == 0 && insts[blocks[side].last].op == MJump && mirTarget(mirTrueEdge(side)) == to else {
         return false
     }
-    var count: usize = 0
+    var count: usize
     var i = blocks[side].first
     while i != blocks[side].last {
-        if !mirQuick(i) {
+        guard mirQuick(i) else {
             return false
         }
         count += 1
         i = insts[i].next
     }
     // The phis of `to` that need a choice.
-    var phi: usize = 0
+    var phi: usize
     i = blocks[to].first
     while i != 0 && insts[i].op == MPhi {
-        if mirReal(mirIncoming(i, side * 2)) != mirReal(mirIncoming(i, b * 2 + 1 - slot)) {
-            if phi != 0 {
+        if mirReal(mirIncoming(i, mirTrueEdge(side))) != mirReal(mirIncoming(i, otherEdge)) {
+            guard phi == 0 else {
                 return false
             }
             phi = i
         }
         i = insts[i].next
     }
-    if phi == 0 || count > 2 || insts[phi].ty == Void {
+    guard phi != 0 && count <= 2 && insts[phi].ty != Void else {
         return false
     }
-    let x = mirReal(mirIncoming(phi, side * 2))
-    let y = mirReal(mirIncoming(phi, b * 2 + 1 - slot))
-    if !mirGives(x, insts[phi].ty) || !mirGives(y, insts[phi].ty) {
+    let x = mirReal(mirIncoming(phi, mirTrueEdge(side)))
+    let y = mirReal(mirIncoming(phi, otherEdge))
+    guard mirGives(x, insts[phi].ty) && mirGives(y, insts[phi].ty) else {
         return false
     }
     let pick = mirNew(MPick, insts[phi].ty)
-    if mirHalted {
+    guard !mirHalted else {
         return false
     }
     while blocks[side].first != blocks[side].last {
@@ -105,19 +273,19 @@ func mirPickSide(b: usize, slot: usize) -> bool {
     insts[pick].c = c
     mirInsert(b, insts[end].prev, pick)
     for j in insts[phi].a..insts[phi].a + insts[phi].b {
-        if mirFrom[j] == b * 2 + 1 - slot {
+        if mirFrom[j] == otherEdge {
             mirArgs[j] = pick
         }
     }
-    mirCut(to, side * 2)
-    mirRename(to, b * 2 + 1 - slot, b * 2)
+    mirCut(to, mirTrueEdge(side))
+    mirRename(to, otherEdge, mirTrueEdge(b))
     insts[end].op = MJump
     insts[end].a = 0
     insts[end].n = to
     insts[end].s = 0
     // Nothing reaches the side any more.
     blocks[side].order = 0
-    var kept: usize = 0
+    var kept: usize
     for k in 0..placed {
         if mirOrder[k] != side {
             mirOrder[kept] = mirOrder[k]
@@ -145,19 +313,17 @@ var mirWide: [MirBlocks]usize
 
 var mirWides: usize
 
-const MirHoists: usize = 6 // values that a loop may keep in registers for it
-
 func mirLoops() {
     mirEdges()
     mirDominators()
-    var heads: usize = 0
+    var heads: usize
     for k in 0..placed {
         let h = mirSorted[k]
         var e = blocks[h].preds
-        var ways: usize = 0
-        var backs: usize = 0
+        var ways: usize
+        var backs: usize
         while e != 0 {
-            let p = (e - 1) / 2
+            let p = mirEdgeFrom(e - 1)
             if mirOver(h, p) {
                 backs += 1
                 mirLoopEnd[h] = p
@@ -176,18 +342,18 @@ func mirLoops() {
         mirLoopHeads[heads] = h
         heads += 1
     }
-    if heads == 0 {
+    guard heads != 0 else {
         return
     }
     for k in 0..heads {
         let h = mirLoopHeads[k]
         let edge = mirLoopEntry[h]
-        if mirExits(edge / 2) == 1 {
-            mirLoopEntry[h] = edge / 2
+        if mirExits(mirEdgeFrom(edge)) == 1 {
+            mirLoopEntry[h] = mirEdgeFrom(edge)
         } else {
             mirLoopEntry[h] = mirBefore(h, edge)
         }
-        if mirHalted {
+        guard !mirHalted else {
             return
         }
     }
@@ -199,24 +365,25 @@ func mirLoops() {
     while k > 0 {
         k -= 1
         let h = mirLoopHeads[k]
+        let entry = mirLoopEntry[h]
         mirLoopBlocks(h)
-        mirHoist(h, mirLoopEntry[h])
+        mirHoist(h, entry)
         if mirLoopEnd[h] != 0 {
             if proofs {
-                mirLiftChecks(h, mirLoopEntry[h], mirLoopEnd[h])
+                mirLiftChecks(h, entry, mirLoopEnd[h])
             }
-            mirSteps(h, mirLoopEntry[h], mirLoopEnd[h])
+            mirSteps(h, entry, mirLoopEnd[h])
             mirResolveAll()
             if vectors && proofs {
-                if mirFillLoop(h, mirLoopEntry[h]) || mirCopyLoop(h, mirLoopEntry[h]) {
+                if mirFillLoop(h, entry) || mirCopyLoop(h, entry) {
                     mirWide[mirWides] = blocks[h].body
                     mirWides += 1
-                } else if !mirSumLoop(h, mirLoopEntry[h]) && !mirDotLoop(h, mirLoopEntry[h]) {
-                    mirVecLoop(h, mirLoopEntry[h])
+                } else if !mirSumLoop(h, entry) && !mirDotLoop(h, entry) {
+                    mirVecLoop(h, entry)
                 }
             }
         }
-        if mirHalted {
+        guard !mirHalted else {
             return
         }
     }
@@ -225,15 +392,15 @@ func mirLoops() {
 
 // A new block on the edge into loop h.
 func mirBefore(h: usize, edge: usize) -> usize {
-    let n = mirNewBlock(blocks[edge / 2].depth)
+    let n = mirNewBlock(blocks[mirEdgeFrom(edge)].depth)
     let jump = mirNew(MJump, Void)
-    if mirHalted {
+    guard !mirHalted else {
         return n
     }
     insts[jump].n = h
     mirInsert(n, 0, jump)
     mirAim(edge, n)
-    mirRename(h, edge, n * 2)
+    mirRename(h, edge, mirTrueEdge(n))
     let at = blocks[h].order - 1
     var k = placed
     while k > at {
@@ -284,10 +451,10 @@ func mirLoopBlocks(h: usize) {
         blocks[mirOrder[k]].seen = 0
     }
     blocks[h].seen = h
-    var n: usize = 0
+    var n: usize
     var e = blocks[h].preds
     while e != 0 {
-        let p = (e - 1) / 2
+        let p = mirEdgeFrom(e - 1)
         if mirOver(h, p) && blocks[p].seen != h {
             blocks[p].seen = h
             mirStack[n] = p
@@ -299,7 +466,7 @@ func mirLoopBlocks(h: usize) {
         n -= 1
         e = blocks[mirStack[n]].preds
         while e != 0 {
-            let p = (e - 1) / 2
+            let p = mirEdgeFrom(e - 1)
             if blocks[p].seen != h {
                 blocks[p].seen = h
                 mirStack[n] = p
@@ -323,7 +490,7 @@ func mirFixedAll(i: usize, h: usize) -> bool {
 // A new instruction at the end of block b.
 func mirAtEnd(b: usize, op: usize, ty: usize, x: usize, y: usize) -> usize {
     let i = mirNew(op, ty)
-    if mirHalted {
+    guard !mirHalted else {
         return i
     }
     insts[i].a = x
@@ -364,19 +531,29 @@ func mirHoist(h: usize, before: usize) {
             let next = insts[i].next
             let op = insts[i].op
             var goes = false
-            if op == MCheck {
-                goes = proofs && first && mirFixedAll(i, h)
-                if !goes {
-                    first = false
-                }
-            } else if op == MLoad || op == MSame {
-                goes = first && mirFixedAll(i, h) && !writes
-            } else if op == MSum {
-                goes = first && insts[i].s < 10 && mirFixedAll(i, h) && !writes
-            } else if mirWrites(op) || mirEnds(op) {
-                first = false
-            } else if op > MPhi && op != MCmp && !mirCheap(i) && mirFixedAll(i, h) {
-                goes = mirQuick(i) && mirHoisted < MirHoists || !mirQuick(i) && (op != MDiv && op != MRem || insts[insts[i].b].op == MConst && insts[insts[i].b].n != 0)
+            match op {
+                MCheck => {
+                    goes = proofs && first && mirFixedAll(i, h)
+                    if !goes {
+                        first = false
+                    }
+                },
+                MLoad => {
+                    goes = first && mirFixedAll(i, h) && !writes
+                },
+                MSame => {
+                    goes = first && mirFixedAll(i, h) && !writes
+                },
+                MSum => {
+                    goes = first && insts[i].s < DotI32 && mirFixedAll(i, h) && !writes
+                },
+                _ => {
+                    if mirWrites(op) || mirEnds(op) {
+                        first = false
+                    } else if op > MPhi && op != MCmp && !mirCheap(i) && mirFixedAll(i, h) {
+                        goes = mirQuick(i) && mirHoisted < MirHoists || !mirQuick(i) && (op != MDiv && op != MRem || insts[insts[i].b].op == MConst && insts[insts[i].b].n != 0)
+                    }
+                },
             }
             if goes {
                 if op != MCheck {
@@ -395,7 +572,7 @@ func mirHoist(h: usize, before: usize) {
 // is computed before the loop.
 func mirSplitAddress(i: usize, h: usize, before: usize) {
     let x = insts[i].b
-    if x == 0 || insts[x].op != MAdd || mirUseCount[x] != 1 || mirBytes(insts[x].ty) != 8 || mirSteady(x, h) || !mirSteady(insts[i].a, h) || mirHoisted >= MirHoists {
+    guard x != 0 && insts[x].op == MAdd && mirUseCount[x] == 1 && mirBytes(insts[x].ty) == 8 && !mirSteady(x, h) && mirSteady(insts[i].a, h) && mirHoisted < MirHoists else {
         return
     }
     var u = insts[x].a
@@ -404,16 +581,16 @@ func mirSplitAddress(i: usize, h: usize, before: usize) {
         u = v
         v = insts[x].a
     }
-    if !mirSteady(u, h) || mirSteady(v, h) || insts[u].op == MConst {
+    guard mirSteady(u, h) && !mirSteady(v, h) && insts[u].op != MConst else {
         return
     }
     let base = mirAtEnd(before, MAddr, MirPtr, insts[i].a, u)
-    if mirHalted {
+    guard !mirHalted else {
         return
     }
     insts[base].s = insts[i].s
     insts[base].n = insts[i].n
-    mirCountOf(i, 0 - 1)
+    mirUncountOf(i)
     insts[i].a = base
     insts[i].b = v
     insts[i].n = 0
@@ -425,22 +602,25 @@ func mirSplitAddress(i: usize, h: usize, before: usize) {
 // end at the comparison of its last block, and it runs at least once.
 func mirCounter(h: usize, before: usize, last: usize) -> usize {
     let end = blocks[last].last
-    if insts[end].op != MBranch || mirTarget(last * 2) != h {
+    guard insts[end].op == MBranch && mirTarget(mirTrueEdge(last)) == h else {
         return 0
     }
     let test = insts[end].a
-    if insts[test].op != MCmp || insts[test].s != 2 || !mirSteady(insts[test].b, h) {
+    guard insts[test].op == MCmp && insts[test].s == CmpUlt && mirSteady(insts[test].b, h) else {
         return 0
     }
     let next = insts[test].a
     let phi = insts[next].a
-    if insts[next].op != MAdd || mirSteady(next, h) || !mirIs(insts[next].b, 1) || insts[phi].op != MPhi || insts[phi].block != h || mirBytes(insts[phi].ty) != 8 || insts[phi].b != 2 || mirIncoming(phi, last * 2) != next {
+    guard insts[next].op == MAdd && !mirSteady(next, h) && mirIs(insts[next].b, 1) else {
         return 0
     }
-    let start = mirIncoming(phi, before * 2)
+    guard insts[phi].op == MPhi && insts[phi].block == h && mirBytes(insts[phi].ty) == 8 && insts[phi].b == 2 && mirIncoming(phi, mirTrueEdge(last)) == next else {
+        return 0
+    }
+    let start = mirIncoming(phi, mirTrueEdge(before))
     let limit = insts[test].b
     if insts[start].op == MConst && insts[limit].op == MConst {
-        if insts[start].n >= insts[limit].n {
+        guard insts[start].n < insts[limit].n else {
             return 0
         }
     } else if !mirEntered(start, limit, before) {
@@ -454,31 +634,31 @@ func mirCounter(h: usize, before: usize, last: usize) -> usize {
 // and all its checks must print the same message.
 func mirLiftChecks(h: usize, before: usize, last: usize) {
     let phi = mirCounter(h, before, last)
-    if phi == 0 {
+    guard phi != 0 else {
         return
     }
-    var line: usize = 0
-    var unit: usize = 0
-    var count: usize = 0
+    var line: usize
+    var unit: usize
+    var count: usize
     for k in 0..placed {
         let b = mirSorted[k]
         if blocks[b].seen != h {
             continue
         }
         for j in 0..mirExits(b) {
-            if blocks[mirTarget(b * 2 + j)].seen != h && b != last {
+            guard blocks[mirTarget(mirTrueEdge(b) + j)].seen == h || b == last else {
                 return
             }
         }
         var i = blocks[b].first
         while i != 0 {
             let op = insts[i].op
-            if op == MCall || op == MRet || op == MTrap {
+            guard op != MCall && op != MRet && op != MTrap else {
                 return
             }
             if op == MCheck {
                 let at = insts[i].at
-                if insts[i].s != IndexFault || insts[i].a != phi || !mirSteady(insts[i].b, h) || !mirOver(b, last) || count != 0 && (tokens[at].line != line || tokens[at].unit != unit) {
+                guard insts[i].s == IndexFault && insts[i].a == phi && mirSteady(insts[i].b, h) && mirOver(b, last) && (count == 0 || tokens[at].line == line && tokens[at].unit == unit) else {
                     return
                 }
                 line = tokens[at].line
@@ -488,7 +668,7 @@ func mirLiftChecks(h: usize, before: usize, last: usize) {
             i = insts[i].next
         }
     }
-    if count == 0 {
+    guard count != 0 else {
         return
     }
     let limit = insts[insts[blocks[last].last].a].b
@@ -499,7 +679,7 @@ func mirLiftChecks(h: usize, before: usize, last: usize) {
         while i != 0 && blocks[b].seen == h {
             let next = insts[i].next
             if insts[i].op == MCheck && !mirHalted {
-                mirCountOf(i, 0 - 1)
+                mirUncountOf(i)
                 insts[i].a = top
                 mirCountOf(i, 1)
                 mirPutBefore(i, before, blocks[before].last)
@@ -513,7 +693,7 @@ func mirLiftChecks(h: usize, before: usize, last: usize) {
 // A product of the counter of loop h with a number that stays the same
 // becomes a counter of its own, and so does its sum with such a number.
 func mirSteps(h: usize, before: usize, last: usize) {
-    var made: usize = 0
+    var made: usize
     var phi = blocks[h].first
     while phi != 0 && insts[phi].op == MPhi && made < 4 {
         let after = insts[phi].next
@@ -530,7 +710,7 @@ func mirSteps(h: usize, before: usize, last: usize) {
                     if insts[i].op == MMul && mirReal(insts[i].a) == phi && mirSteady(insts[i].b, h) && mirBytes(insts[i].ty) == 8 {
                         mirStep(i, phi, next, h, before)
                         made += 1
-                        if mirHalted {
+                        guard !mirHalted else {
                             return
                         }
                     }
@@ -545,7 +725,7 @@ func mirSteps(h: usize, before: usize, last: usize) {
 // The operand of a phi of a loop that comes from inside.
 func mirBackValue(phi: usize, before: usize) -> usize {
     for k in insts[phi].a..insts[phi].a + insts[phi].b {
-        if mirFrom[k] / 2 != before {
+        if mirEdgeFrom(mirFrom[k]) != before {
             return mirArgs[k]
         }
     }
@@ -556,7 +736,7 @@ func mirStep(product: usize, phi: usize, next: usize, h: usize, before: usize) {
     let by = mirReal(insts[product].b)
     let ty = insts[product].ty
     var x = product
-    var plus: usize = 0
+    var plus: usize
     // The only use of the product may be such a sum.
     if mirUseCount[product] == 1 {
         let i = insts[product].next
@@ -570,14 +750,14 @@ func mirStep(product: usize, phi: usize, next: usize, h: usize, before: usize) {
             }
         }
     }
-    var start = mirAtEnd(before, MMul, ty, mirReal(mirIncoming(phi, before * 2)), by)
+    var start = mirAtEnd(before, MMul, ty, mirReal(mirIncoming(phi, mirTrueEdge(before))), by)
     if plus != 0 {
         start = mirAtEnd(before, MAdd, ty, start, plus)
     }
     let step = mirAtEnd(before, MMul, ty, mirReal(insts[next].b), by)
     let counter = mirNew(MPhi, ty)
     let more = mirNew(MAdd, ty)
-    if mirHalted || argCount + 2 >= mirArgs.len {
+    guard !mirHalted && argCount + 2 < mirArgs.len else {
         mirStop("too many operands")
         return
     }
@@ -587,11 +767,11 @@ func mirStep(product: usize, phi: usize, next: usize, h: usize, before: usize) {
     insts[counter].a = argCount
     insts[counter].b = 2
     mirArgs[argCount] = start
-    mirFrom[argCount] = before * 2
+    mirFrom[argCount] = mirTrueEdge(before)
     mirArgs[argCount + 1] = more
     mirFrom[argCount + 1] = 0
     for k in insts[phi].a..insts[phi].a + insts[phi].b {
-        if mirFrom[k] / 2 != before {
+        if mirEdgeFrom(mirFrom[k]) != before {
             mirFrom[argCount + 1] = mirFrom[k]
         }
     }
@@ -604,59 +784,37 @@ func mirStep(product: usize, phi: usize, next: usize, h: usize, before: usize) {
 }
 
 // --- Fills, copies, and sums ---
-// The loop is one block that stores the same value to neighboring elements
-// and nothing else.
+// Single-block loop: dst[i] = val -> vectorized MFill.
 func mirFillLoop(h: usize, before: usize) -> bool {
     let phi = blocks[h].first
     let end = blocks[h].last
-    if mirTarget(h * 2) != h || insts[end].op != MBranch || mirTarget(h * 2 + 1) == h {
+    guard mirIsSelfLoop(h, end) else {
         return false
     }
     let store = insts[phi].next
     let next = insts[store].next
     let test = insts[next].next
-    if insts[phi].op != MPhi || insts[store].op != MStore || insts[next].op != MAdd || insts[test].op != MCmp || insts[test].next != end {
+    guard insts[phi].op == MPhi && insts[store].op == MStore && insts[next].op == MAdd && insts[test].op == MCmp && insts[test].next == end else {
         return false
     }
     let bytes = mirBytes(insts[store].ty)
-    let limit = insts[test].b
-    if insts[store].b != phi || (1 << insts[store].s) != bytes || !mirSteady(insts[store].a, h) || !mirSteady(insts[store].c, h) {
+    guard mirIndexedBy(store, phi, bytes, h) && mirSteady(insts[store].c, h) else {
         return false
     }
-    if insts[next].a != phi || !mirIs(insts[next].b, 1) || mirBytes(insts[phi].ty) != 8 || insts[test].a != next || insts[test].s != 2 || !mirSteady(limit, h) || insts[end].a != test {
+    guard mirUseCount[phi] == 2 && insts[phi].b == 2 else {
         return false
     }
-    if mirUseCount[phi] != 2 || mirUseCount[next] != 2 || mirUseCount[test] != 1 || insts[phi].b != 2 {
+    var c: MirCounted
+    guard mirMatchCounted(h, before, phi, next, test, 16, bytes, &mut c) else {
         return false
     }
-    let start = mirIncoming(phi, before * 2)
-    if insts[start].op == MConst && insts[limit].op == MConst {
-        if insts[start].n >= insts[limit].n || (insts[limit].n - insts[start].n) * bytes < 16 {
-            return false
-        }
-    } else if !mirEntered(start, limit, before) {
+    let count = mirAtEnd(before, MSub, U64, c.limit, c.start)
+    let to = mirHoistBase(before, store, c.start)
+    guard !mirHalted else {
         return false
     }
-    let count = mirAtEnd(before, MSub, U64, limit, start)
-    let to = mirAtEnd(before, MAddr, MirPtr, insts[store].a, start)
-    if mirHalted {
-        return false
-    }
-    insts[to].s = insts[store].s
-    insts[to].n = insts[store].n
-    let value = insts[store].c
-    insts[store].op = MFill
-    insts[store].ty = Void
-    insts[store].a = to
-    insts[store].b = count
-    insts[store].c = value
-    insts[store].s = 0
-    insts[store].n = bytes
-    mirRename(mirTarget(h * 2 + 1), h * 2 + 1, h * 2)
-    insts[end].op = MJump
-    insts[end].n = insts[end].s
-    insts[end].s = 0
-    insts[end].a = 0
+    mirSetInst(store, MFill, Void, to, count, insts[store].c, 0, bytes)
+    mirCollapseLoop(h, end)
     mirRemove(phi)
     mirRemove(next)
     mirRemove(test)
@@ -668,63 +826,38 @@ func mirFillLoop(h: usize, before: usize) -> bool {
 func mirCopyLoop(h: usize, before: usize) -> bool {
     let phi = blocks[h].first
     let end = blocks[h].last
-    if mirTarget(h * 2) != h || insts[end].op != MBranch || mirTarget(h * 2 + 1) == h {
+    guard mirIsSelfLoop(h, end) else {
         return false
     }
     let load = insts[phi].next
     let store = insts[load].next
     let next = insts[store].next
     let test = insts[next].next
-    if insts[phi].op != MPhi || insts[load].op != MLoad || insts[store].op != MStore || insts[next].op != MAdd || insts[test].op != MCmp || insts[test].next != end {
+    guard insts[phi].op == MPhi && insts[load].op == MLoad && insts[store].op == MStore && insts[next].op == MAdd && insts[test].op == MCmp && insts[test].next == end else {
         return false
     }
     let bytes = mirBytes(insts[store].ty)
-    if bytes != mirBytes(insts[load].ty) || (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8) {
+    guard bytes == mirBytes(insts[load].ty) && mirValidElemBytes(bytes) else {
         return false
     }
-    let limit = insts[test].b
-    if insts[load].b != phi || (1 << insts[load].s) != bytes || !mirSteady(insts[load].a, h) {
+    guard insts[store].c == load && mirIndexedBy(load, phi, bytes, h) && mirIndexedBy(store, phi, bytes, h) else {
         return false
     }
-    if insts[store].b != phi || (1 << insts[store].s) != bytes || !mirSteady(insts[store].a, h) || insts[store].c != load {
+    guard mirUseCount[phi] == 3 && mirUseCount[load] == 1 && insts[phi].b == 2 else {
         return false
     }
-    if insts[next].a != phi || !mirIs(insts[next].b, 1) || mirBytes(insts[phi].ty) != 8 || insts[test].a != next || insts[test].s != 2 || !mirSteady(limit, h) || insts[end].a != test {
+    var c: MirCounted
+    guard mirMatchCounted(h, before, phi, next, test, 16, bytes, &mut c) else {
         return false
     }
-    if mirUseCount[phi] != 3 || mirUseCount[load] != 1 || mirUseCount[next] != 2 || mirUseCount[test] != 1 || insts[phi].b != 2 {
+    let count = mirAtEnd(before, MSub, U64, c.limit, c.start)
+    let to = mirHoistBase(before, store, c.start)
+    let from = mirHoistBase(before, load, c.start)
+    guard !mirHalted else {
         return false
     }
-    let start = mirIncoming(phi, before * 2)
-    if insts[start].op == MConst && insts[limit].op == MConst {
-        if insts[start].n >= insts[limit].n || (insts[limit].n - insts[start].n) * bytes < 16 {
-            return false
-        }
-    } else if !mirEntered(start, limit, before) {
-        return false
-    }
-    let count = mirAtEnd(before, MSub, U64, limit, start)
-    let to = mirAtEnd(before, MAddr, MirPtr, insts[store].a, start)
-    let from = mirAtEnd(before, MAddr, MirPtr, insts[load].a, start)
-    if mirHalted {
-        return false
-    }
-    insts[to].s = insts[store].s
-    insts[to].n = insts[store].n
-    insts[from].s = insts[load].s
-    insts[from].n = insts[load].n
-    insts[store].op = MMove
-    insts[store].ty = Void
-    insts[store].a = to
-    insts[store].b = from
-    insts[store].c = count
-    insts[store].s = 0
-    insts[store].n = bytes
-    mirRename(mirTarget(h * 2 + 1), h * 2 + 1, h * 2)
-    insts[end].op = MJump
-    insts[end].n = insts[end].s
-    insts[end].s = 0
-    insts[end].a = 0
+    mirSetInst(store, MMove, Void, to, from, count, 0, bytes)
+    mirCollapseLoop(h, end)
     mirRemove(phi)
     mirRemove(load)
     mirRemove(next)
@@ -738,95 +871,59 @@ func mirSumLoop(h: usize, before: usize) -> bool {
     let phi0 = blocks[h].first
     let phi1 = insts[phi0].next
     let end = blocks[h].last
-    if mirTarget(h * 2) != h || insts[end].op != MBranch || mirTarget(h * 2 + 1) == h {
+    guard mirIsSelfLoop(h, end) else {
         return false
     }
-    if insts[phi0].op != MPhi || insts[phi1].op != MPhi || insts[phi0].b != 2 || insts[phi1].b != 2 {
+    guard insts[phi0].op == MPhi && insts[phi1].op == MPhi && insts[phi0].b == 2 && insts[phi1].b == 2 else {
         return false
     }
-    var idxPhi = phi0
-    var accPhi = phi1
     let load = insts[phi1].next
     let add = insts[load].next
     let next = insts[add].next
     let test = insts[next].next
-    if insts[load].op != MLoad || insts[add].op != MAdd || insts[next].op != MAdd || insts[test].op != MCmp || insts[test].next != end {
+    guard insts[load].op == MLoad && insts[add].op == MAdd && insts[next].op == MAdd && insts[test].op == MCmp && insts[test].next == end else {
         return false
     }
-    // Accept either phi ordering: (idx, acc) or (acc, idx).
-    if insts[next].a == phi1 {
-        idxPhi = phi1
-        accPhi = phi0
+    var r: MirReduce
+    guard mirMatchReducePhis(h, before, phi0, phi1, next, add, &mut r) else {
+        return false
     }
     let lty = insts[load].ty
     let bytes = mirBytes(lty)
-    let accTy = insts[accPhi].ty
-    var sumTag: usize = 0
+    let accTy = insts[r.accPhi].ty
+    var sumTag: usize = SumInt
     if floating(accTy) || floating(lty) {
-        if !fastMath || accTy != lty || (lty != F32 && lty != F64) {
+        guard fastMath && accTy == lty && (lty == F32 || lty == F64) else {
             return false
         }
-        if lty == F32 {
-            sumTag = 1
-        } else {
-            sumTag = 2
+        sumTag = match lty {
+            F32 => SumF32,
+            _ => SumF64,
         }
     } else {
-        if bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8 {
-            return false
-        }
-        if bytes < 8 && signed(mirPlainType(lty)) {
+        guard mirValidElemBytes(bytes) && (bytes == 8 || !signed(mirPlainType(lty))) else {
             return false
         }
     }
-    let sumA = insts[add].a
-    let sumB = insts[add].b
-    let validSum = sumA == accPhi && sumB == load || sumA == load && sumB == accPhi
-    if !validSum || insts[load].b != idxPhi || (1 << insts[load].s) != bytes || !mirSteady(insts[load].a, h) {
-        return false
-    }
-    let limit = insts[test].b
-    if insts[next].a != idxPhi || !mirIs(insts[next].b, 1) || mirBytes(insts[idxPhi].ty) != 8 || insts[test].a != next || insts[test].s != 2 || !mirSteady(limit, h) || insts[end].a != test {
+    guard mirMatchPair(add, r.accPhi, load) && mirIndexedBy(load, r.idxPhi, bytes, h) else {
         return false
     }
     // Only the accumulator (add) may be used outside the loop.
-    if mirUseCount[idxPhi] != 2 || mirUseCount[load] != 1 || mirUseCount[accPhi] != 1 || mirUseCount[next] != 2 || mirUseCount[test] != 1 {
+    guard mirUseCount[r.idxPhi] == 2 && mirUseCount[load] == 1 else {
         return false
     }
-    if mirIncoming(accPhi, h * 2) != add || mirIncoming(idxPhi, h * 2) != next {
+    var c: MirCounted
+    guard mirMatchCounted(h, before, r.idxPhi, next, test, 0, bytes, &mut c) else {
         return false
     }
-    let start = mirIncoming(idxPhi, before * 2)
-    let init = mirIncoming(accPhi, before * 2)
-    if insts[start].op == MConst && insts[limit].op == MConst {
-        if insts[start].n >= insts[limit].n {
-            return false
-        }
-    } else if !mirEntered(start, limit, before) {
+    let count = mirAtEnd(before, MSub, U64, c.limit, c.start)
+    let from = mirHoistBase(before, load, c.start)
+    guard !mirHalted else {
         return false
     }
-    let count = mirAtEnd(before, MSub, U64, limit, start)
-    let from = mirAtEnd(before, MAddr, MirPtr, insts[load].a, start)
-    if mirHalted {
-        return false
-    }
-    insts[from].s = insts[load].s
-    insts[from].n = insts[load].n
-    insts[load].op = MSum
-    insts[load].ty = accTy
-    insts[load].a = from
-    insts[load].b = count
-    insts[load].s = sumTag
-    insts[load].n = bytes
-    insts[add].op = MAdd
-    insts[add].ty = accTy
-    insts[add].a = init
-    insts[add].b = load
-    mirRename(mirTarget(h * 2 + 1), h * 2 + 1, h * 2)
-    insts[end].op = MJump
-    insts[end].n = insts[end].s
-    insts[end].s = 0
-    insts[end].a = 0
+    mirSetInst(load, MSum, accTy, from, count, 0, sumTag, bytes)
+    mirSetInst(add, MAdd, accTy, r.init, load, 0, 0, 0)
+    mirCollapseLoop(h, end)
     mirRemove(phi0)
     mirRemove(phi1)
     mirRemove(next)
@@ -836,15 +933,14 @@ func mirSumLoop(h: usize, before: usize) -> bool {
 }
 
 // Single-block loop: acc += a[i] * b[i] -> paired MFill (stash srcB) + MSum.
-// Tags: 10 = i32/u32, 11 = i64/u64, 12 = f32 (fastMath), 13 = f64 (fastMath).
 func mirDotLoop(h: usize, before: usize) -> bool {
     let phi0 = blocks[h].first
     let phi1 = insts[phi0].next
     let end = blocks[h].last
-    if mirTarget(h * 2) != h || insts[end].op != MBranch || mirTarget(h * 2 + 1) == h {
+    guard mirIsSelfLoop(h, end) else {
         return false
     }
-    if insts[phi0].op != MPhi || insts[phi1].op != MPhi || insts[phi0].b != 2 || insts[phi1].b != 2 {
+    guard insts[phi0].op == MPhi && insts[phi1].op == MPhi && insts[phi0].b == 2 && insts[phi1].b == 2 else {
         return false
     }
     let load0 = insts[phi1].next
@@ -853,108 +949,57 @@ func mirDotLoop(h: usize, before: usize) -> bool {
     let add = insts[mul].next
     let next = insts[add].next
     let test = insts[next].next
-    if insts[load0].op != MLoad || insts[load1].op != MLoad || insts[mul].op != MMul || insts[add].op != MAdd || insts[next].op != MAdd || insts[test].op != MCmp || insts[test].next != end {
+    guard insts[load0].op == MLoad && insts[load1].op == MLoad && insts[mul].op == MMul && insts[add].op == MAdd && insts[next].op == MAdd && insts[test].op == MCmp && insts[test].next == end else {
         return false
     }
-    // Accept either phi ordering: (idx, acc) or (acc, idx).
-    var idxPhi = phi0
-    var accPhi = phi1
-    if insts[next].a == phi1 {
-        idxPhi = phi1
-        accPhi = phi0
+    var r: MirReduce
+    guard mirMatchReducePhis(h, before, phi0, phi1, next, add, &mut r) else {
+        return false
     }
-    let ty = insts[accPhi].ty
-    var tag: usize = 0
+    let ty = insts[r.accPhi].ty
+    var tag: usize
     if ty == I32 || ty == U32 {
-        tag = 10
+        tag = DotI32
     } else if ty == I64 || ty == U64 {
-        tag = 11
+        tag = DotI64
     } else if ty == F32 && fastMath {
-        tag = 12
+        tag = DotF32
     } else if ty == F64 && fastMath {
-        tag = 13
+        tag = DotF64
     } else {
         return false
     }
-    var loadA = load0
-    var loadB = load1
-    if insts[mul].a == load1 && insts[mul].b == load0 {
-        loadA = load1
-        loadB = load0
-    } else if insts[mul].a != load0 || insts[mul].b != load1 {
+    guard mirMatchPair(mul, load0, load1) && mirMatchPair(add, r.accPhi, mul) else {
         return false
     }
-    let validSum = insts[add].a == accPhi && insts[add].b == mul || insts[add].a == mul && insts[add].b == accPhi
+    let loadA = insts[mul].a
+    let loadB = insts[mul].b
     let bytes = mirBytes(ty)
-    if !validSum || insts[loadA].ty != ty || insts[loadB].ty != ty || insts[mul].ty != ty {
+    guard insts[loadA].ty == ty && insts[loadB].ty == ty && insts[mul].ty == ty else {
         return false
     }
-    if insts[loadA].b != idxPhi || insts[loadB].b != idxPhi || (1 << insts[loadA].s) != bytes || (1 << insts[loadB].s) != bytes {
+    guard mirIndexedBy(loadA, r.idxPhi, bytes, h) && mirIndexedBy(loadB, r.idxPhi, bytes, h) else {
         return false
     }
-    if !mirSteady(insts[loadA].a, h) || !mirSteady(insts[loadB].a, h) {
+    guard mirUseCount[r.idxPhi] == 3 && mirUseCount[loadA] == 1 && mirUseCount[loadB] == 1 && mirUseCount[mul] == 1 else {
         return false
     }
-    let limit = insts[test].b
-    if insts[next].a != idxPhi || !mirIs(insts[next].b, 1) || mirBytes(insts[idxPhi].ty) != 8 || insts[test].a != next || insts[test].s != 2 || !mirSteady(limit, h) || insts[end].a != test {
+    var c: MirCounted
+    guard mirMatchCounted(h, before, r.idxPhi, next, test, 0, bytes, &mut c) else {
         return false
     }
-    if mirUseCount[idxPhi] != 3 || mirUseCount[loadA] != 1 || mirUseCount[loadB] != 1 || mirUseCount[mul] != 1 || mirUseCount[accPhi] != 1 || mirUseCount[next] != 2 || mirUseCount[test] != 1 {
+    let count = mirAtEnd(before, MSub, U64, c.limit, c.start)
+    let srcA = mirHoistBase(before, loadA, c.start)
+    let srcB = mirHoistBase(before, loadB, c.start)
+    guard !mirHalted else {
         return false
     }
-    if mirIncoming(accPhi, h * 2) != add || mirIncoming(idxPhi, h * 2) != next {
-        return false
-    }
-    let start = mirIncoming(idxPhi, before * 2)
-    let init = mirIncoming(accPhi, before * 2)
-    if insts[start].op == MConst && insts[limit].op == MConst {
-        if insts[start].n >= insts[limit].n {
-            return false
-        }
-    } else if !mirEntered(start, limit, before) {
-        return false
-    }
-    let aBase = insts[loadA].a
-    let aS = insts[loadA].s
-    let aN = insts[loadA].n
-    let bBase = insts[loadB].a
-    let bS = insts[loadB].s
-    let bN = insts[loadB].n
-    let count = mirAtEnd(before, MSub, U64, limit, start)
-    let srcA = mirAtEnd(before, MAddr, MirPtr, aBase, start)
-    let srcB = mirAtEnd(before, MAddr, MirPtr, bBase, start)
-    if mirHalted {
-        return false
-    }
-    insts[srcA].s = aS
-    insts[srcA].n = aN
-    insts[srcB].s = bS
-    insts[srcB].n = bN
     // Rewrite load1 -> MFill (immediately before mul -> MSum) so srcB is
     // stashed in scratch xmm2/v2 right before the reduction executes.
-    insts[load1].op = MFill
-    insts[load1].ty = Void
-    insts[load1].a = srcA
-    insts[load1].b = srcB
-    insts[load1].c = count
-    insts[load1].s = tag
-    insts[load1].n = bytes
-    insts[mul].op = MSum
-    insts[mul].ty = ty
-    insts[mul].a = srcA
-    insts[mul].b = count
-    insts[mul].c = 0
-    insts[mul].s = tag
-    insts[mul].n = bytes
-    insts[add].op = MAdd
-    insts[add].ty = ty
-    insts[add].a = init
-    insts[add].b = mul
-    mirRename(mirTarget(h * 2 + 1), h * 2 + 1, h * 2)
-    insts[end].op = MJump
-    insts[end].n = insts[end].s
-    insts[end].s = 0
-    insts[end].a = 0
+    mirSetInst(load1, MFill, Void, srcA, srcB, count, tag, bytes)
+    mirSetInst(mul, MSum, ty, srcA, count, 0, tag, bytes)
+    mirSetInst(add, MAdd, ty, r.init, mul, 0, 0, 0)
+    mirCollapseLoop(h, end)
     mirRemove(phi0)
     mirRemove(phi1)
     mirRemove(load0)
@@ -964,57 +1009,55 @@ func mirDotLoop(h: usize, before: usize) -> bool {
     return true
 }
 
-// Elementwise vector tag encoded in MFill/MMove.s:
-// 1..3 = i32/u32 (+, -, *), 4..6 = f32 (+, -, *), 7..9 = f64 (+, -, *),
-// 10..12 = i32/u32 (&, |, ^), 13..17 = i64/u64 (+, -, &, |, ^).
+// Elementwise vector tag encoded in MFill/MMove.s.
 func mirVecTag(op: usize, ty: usize) -> usize {
     if ty == I32 || ty == U32 {
         return match op {
-            MAdd => 1,
-            MSub => 2,
-            MMul => 3,
-            MAnd => 10,
-            MOr => 11,
-            MXor => 12,
+            MAdd => VecI32Add,
+            MSub => VecI32Sub,
+            MMul => VecI32Mul,
+            MAnd => VecI32And,
+            MOr => VecI32Or,
+            MXor => VecI32Xor,
             _ => 0,
         }
     }
     if ty == F32 {
         return match op {
-            MAdd => 4,
-            MSub => 5,
-            MMul => 6,
+            MAdd => VecF32Add,
+            MSub => VecF32Sub,
+            MMul => VecF32Mul,
             _ => 0,
         }
     }
     if ty == F64 {
         return match op {
-            MAdd => 7,
-            MSub => 8,
-            MMul => 9,
+            MAdd => VecF64Add,
+            MSub => VecF64Sub,
+            MMul => VecF64Mul,
             _ => 0,
         }
     }
     if ty == I64 || ty == U64 {
         return match op {
-            MAdd => 13,
-            MSub => 14,
-            MAnd => 15,
-            MOr => 16,
-            MXor => 17,
+            MAdd => VecI64Add,
+            MSub => VecI64Sub,
+            MAnd => VecI64And,
+            MOr => VecI64Or,
+            MXor => VecI64Xor,
             _ => 0,
         }
     }
     return 0
 }
 
-// Single-block loop: dst[i] = a[i] op b[i] (+, -, *) on i32/u32/f32/f64.
+// Single-block loop: dst[i] = a[i] op b[i] on i32/u32/f32/f64/i64/u64.
 // Encoded as a paired MFill (setup srcB into scratch v2/xmm2) + MMove
-// (execute 128-bit SSE2/NEON loop with runtime aliasing check and scalar tail).
+// (execute 128-bit SSE2/NEON or 256-bit AVX2 loop with aliasing guard).
 func mirVecLoop(h: usize, before: usize) -> bool {
     let phi = blocks[h].first
     let end = blocks[h].last
-    if mirTarget(h * 2) != h || insts[end].op != MBranch || mirTarget(h * 2 + 1) == h {
+    guard mirIsSelfLoop(h, end) else {
         return false
     }
     let load0 = insts[phi].next
@@ -1023,91 +1066,40 @@ func mirVecLoop(h: usize, before: usize) -> bool {
     let store = insts[arith].next
     let next = insts[store].next
     let test = insts[next].next
-    if insts[phi].op != MPhi || insts[load0].op != MLoad || insts[load1].op != MLoad || insts[store].op != MStore || insts[next].op != MAdd || insts[test].op != MCmp || insts[test].next != end {
+    guard insts[phi].op == MPhi && insts[load0].op == MLoad && insts[load1].op == MLoad && insts[store].op == MStore && insts[next].op == MAdd && insts[test].op == MCmp && insts[test].next == end else {
         return false
     }
     let ty = insts[store].ty
     let tag = mirVecTag(insts[arith].op, ty)
-    if tag == 0 {
+    guard tag != 0 && mirMatchPair(arith, load0, load1) else {
         return false
     }
-    var loadA = load0
-    var loadB = load1
-    if insts[arith].a == load1 && insts[arith].b == load0 {
-        loadA = load1
-        loadB = load0
-    } else if insts[arith].a != load0 || insts[arith].b != load1 {
-        return false
-    }
+    let loadA = insts[arith].a
+    let loadB = insts[arith].b
     let bytes = mirBytes(ty)
-    if insts[loadA].ty != ty || insts[loadB].ty != ty || insts[arith].ty != ty {
+    guard insts[loadA].ty == ty && insts[loadB].ty == ty && insts[arith].ty == ty && insts[store].c == arith else {
         return false
     }
-    if insts[store].c != arith || insts[loadA].b != phi || insts[loadB].b != phi || insts[store].b != phi {
+    guard mirIndexedBy(loadA, phi, bytes, h) && mirIndexedBy(loadB, phi, bytes, h) && mirIndexedBy(store, phi, bytes, h) else {
         return false
     }
-    if (1 << insts[loadA].s) != bytes || (1 << insts[loadB].s) != bytes || (1 << insts[store].s) != bytes {
+    guard mirUseCount[phi] == 4 && mirUseCount[loadA] == 1 && mirUseCount[loadB] == 1 && mirUseCount[arith] == 1 && insts[phi].b == 2 else {
         return false
     }
-    if !mirSteady(insts[loadA].a, h) || !mirSteady(insts[loadB].a, h) || !mirSteady(insts[store].a, h) {
+    var c: MirCounted
+    guard mirMatchCounted(h, before, phi, next, test, 16, bytes, &mut c) else {
         return false
     }
-    let limit = insts[test].b
-    if insts[next].a != phi || !mirIs(insts[next].b, 1) || mirBytes(insts[phi].ty) != 8 || insts[test].a != next || insts[test].s != 2 || !mirSteady(limit, h) || insts[end].a != test {
+    let count = mirAtEnd(before, MSub, U64, c.limit, c.start)
+    let dst = mirHoistBase(before, store, c.start)
+    let srcA = mirHoistBase(before, loadA, c.start)
+    let srcB = mirHoistBase(before, loadB, c.start)
+    guard !mirHalted else {
         return false
     }
-    if mirUseCount[phi] != 4 || mirUseCount[loadA] != 1 || mirUseCount[loadB] != 1 || mirUseCount[arith] != 1 || mirUseCount[next] != 2 || mirUseCount[test] != 1 || insts[phi].b != 2 {
-        return false
-    }
-    let start = mirIncoming(phi, before * 2)
-    if insts[start].op == MConst && insts[limit].op == MConst {
-        if insts[start].n >= insts[limit].n || (insts[limit].n - insts[start].n) * bytes < 16 {
-            return false
-        }
-    } else if !mirEntered(start, limit, before) {
-        return false
-    }
-    let dstBase = insts[store].a
-    let dstS = insts[store].s
-    let dstN = insts[store].n
-    let aBase = insts[loadA].a
-    let aS = insts[loadA].s
-    let aN = insts[loadA].n
-    let bBase = insts[loadB].a
-    let bS = insts[loadB].s
-    let bN = insts[loadB].n
-    let count = mirAtEnd(before, MSub, U64, limit, start)
-    let dst = mirAtEnd(before, MAddr, MirPtr, dstBase, start)
-    let srcA = mirAtEnd(before, MAddr, MirPtr, aBase, start)
-    let srcB = mirAtEnd(before, MAddr, MirPtr, bBase, start)
-    if mirHalted {
-        return false
-    }
-    insts[dst].s = dstS
-    insts[dst].n = dstN
-    insts[srcA].s = aS
-    insts[srcA].n = aN
-    insts[srcB].s = bS
-    insts[srcB].n = bN
-    insts[arith].op = MFill
-    insts[arith].ty = Void
-    insts[arith].a = dst
-    insts[arith].b = srcB
-    insts[arith].c = count
-    insts[arith].s = tag
-    insts[arith].n = bytes
-    insts[store].op = MMove
-    insts[store].ty = Void
-    insts[store].a = dst
-    insts[store].b = srcA
-    insts[store].c = count
-    insts[store].s = tag
-    insts[store].n = bytes
-    mirRename(mirTarget(h * 2 + 1), h * 2 + 1, h * 2)
-    insts[end].op = MJump
-    insts[end].n = insts[end].s
-    insts[end].s = 0
-    insts[end].a = 0
+    mirSetInst(arith, MFill, Void, dst, srcB, count, tag, bytes)
+    mirSetInst(store, MMove, Void, dst, srcA, count, tag, bytes)
+    mirCollapseLoop(h, end)
     mirRemove(phi)
     mirRemove(load0)
     mirRemove(load1)
@@ -1122,16 +1114,16 @@ func mirEntered(start: usize, limit: usize, before: usize) -> bool {
     var b = before
     for tries in 0..4 {
         let e = blocks[b].preds
-        if e == 0 || edgeLink[e - 1] != 0 {
+        guard e != 0 && edgeLink[e - 1] == 0 else {
             return false
         }
-        b = (e - 1) / 2
+        b = mirEdgeFrom(e - 1)
         let end = blocks[b].last
         if insts[end].op == MJump {
             continue
         }
         let x = insts[end].a
-        if insts[x].op != MCmp {
+        guard insts[x].op == MCmp else {
             return false
         }
         var rel = insts[x].s
@@ -1139,9 +1131,9 @@ func mirEntered(start: usize, limit: usize, before: usize) -> bool {
             rel = mirOpposite(rel)
         }
         if insts[x].a == start && insts[x].b == limit {
-            return rel == 2
+            return rel == CmpUlt
         }
-        return insts[x].a == limit && insts[x].b == start && (rel == 7 || rel == 5 && mirIs(start, 0))
+        return insts[x].a == limit && insts[x].b == start && (rel == CmpUgt || rel == CmpNe && mirIs(start, 0))
     }
     return false
 }
