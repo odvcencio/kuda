@@ -236,8 +236,56 @@ func exposureGraph(graph: str, setup: str, finish: str) uses /fs:rw {
     save(graph, src.bytes())
 }
 
+func focusTests(bin: str, graph: str, kernel: str, html: str, shader: str, finish: str) uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let args = ["build", "--target=webgpu", "--motion", kernel, "--accumulate", "water", "--focus-depth", "z", "-o", html, graph]
+    let twice = ["build", "--target=webgpu", "--motion", kernel, "--accumulate", "water", "--focus-depth", "z", "--focus-depth", "z", "-o", html, graph]
+    let missing = ["build", "--target=webgpu", "--motion", kernel, "--focus-depth", "z", "-o", html, graph]
+    rejectBank(bin, twice, html, 2, "usage: kuda build")
+    rejectBank(bin, missing, html, 2, "--focus-depth needs --accumulate")
+    rejectBank(bin, args, html, 1, "graph depth attachment")
+    let setup = "resource z: textureDepth2d(size) pass light = render paint(view) -> color(hdr), depth(z) pass water = post tone(view, selScene: hdr) -> color(sum)"
+    exposureGraph(graph, setup, finish)
+    save(shader, b"material Paint kind screen { render { blend opaque depth test } surface(screen) -> color { return vec3(1.0) } }")
+    rejectBank(bin, args, html, 1, "shader that writes depth")
+    save(shader, b"material Paint kind screen { render { blend opaque depth write } surface(screen) -> color { return vec3(1.0) } }")
+    let color = ["build", "--target=webgpu", "--motion", kernel, "--accumulate", "water", "--focus-depth", "hdr", "-o", html, graph]
+    rejectBank(bin, color, html, 1, "internal depth32float texture")
+    rejectBank(bin, args, html, 1, "must export func FocusDistance")
+    // Both invalid slices have the same Wasm signature as []u8.
+    let expose = "func Expose(i: f64, n: f64, z: f64, f: f64, mut view: []mut u8) -> bool { return view.len > 0 && n > i && z > f }"
+    let body = "{ return depth + view.len as f64 }"
+    let signatures = ["mut view: []mut u8", "view: []u32", "view: []u8"]
+    for i in 0..signatures.len {
+        var buf: [2048]u8
+        let param = signatures[i]
+        let src = format(buf[..], "{motion}\n{expose}\nfunc FocusDistance(depth: f64, {param}) -> f64 {body}\n") ?? ""
+        assert(src.len > 0)
+        save(kernel, src.bytes())
+        if i < 2 {
+            rejectBank(bin, args, html, 1, "must export func FocusDistance")
+        }
+    }
+    // The graph itself never samples z. The probe is its only reader.
+    expect(bin, args, 0, "")
+    let page = fs.mmap_ro(html)
+    assert(page.err == 0)
+    var decoded: [65536]u8
+    assert(block(page.val, "exposure", decoded[..]) == b"water")
+    assert(block(page.val, "focus-depth", decoded[..]) == b"z")
+    assert(block(page.val, "motion", decoded[..]).as_str().contains("FocusDistance"))
+    let wgsl = block(page.val, "focus-kernel", decoded[..]).as_str()
+    assert(wgsl.contains("@workgroup_size(1) fn focusDepth") && wgsl.contains("textureLoad(source") && wgsl.contains("bitcast<u32>"))
+    assert(wgsl.contains("@binding(0) var<uniform> coords: Pixel") && wgsl.contains("@binding(1) var source: texture_depth_2d") && wgsl.contains("@binding(2) var<storage, read_write> answer: array<u32, 1>"))
+    fs.munmap(page.val)
+    fs.unlink(html)
+    exposureGraph(graph, "resource z: textureDepth2d(size) pass light = once render paint(view) -> color(hdr), depth(z) pass water = post tone(view, selScene: hdr) -> color(sum)", finish)
+    rejectBank(bin, args, html, 1, "unconditional per-frame depth writer")
+    exposureGraph(graph, "resource z: textureDepth2d(size) resource back: textureDepth2d(size) pass light = render paint(view) -> color(hdr), depth(z) pass layer = render paint(view) -> load(hdr), depth(back) pass water = post tone(view, selScene: hdr) -> color(sum)", finish)
+    rejectBank(bin, args, html, 1, "share its texture slot with pass layer")
+}
+
 func exposures(bin: str, root: []u8, graph: str, kernel: str, html: str) uses /fs:rw, /proc:exec, /io/stderr:wo {
-    var paths: [2][4096]u8
+    var paths: [3][4096]u8
     let tone = fixture(root, "tone.sel", paths[0][..])
     let grade = fixture(root, "grade.sel", paths[1][..])
     let post = b"material Tone kind post { surface(screen) -> color { return sceneColor(screen.uv).rgb } }"
@@ -276,6 +324,7 @@ func exposures(bin: str, root: []u8, graph: str, kernel: str, html: str) uses /f
     assert(block(page.val, "exposure", decoded[..]) == b"water")
     assert(block(page.val, "exr-kernel", decoded[..]).as_str().contains("ResolveExr"))
     assert(block(page.val, "motion", decoded[..]).as_str().contains("Expose"))
+    assert(!page.val.as_str().contains("id=\"focus-depth\"") && !page.val.as_str().contains("id=\"focus-kernel\""))
     fs.munmap(page.val)
     fs.unlink(html)
     let wrong = ["light", "show", "sum"]
@@ -291,6 +340,8 @@ func exposures(bin: str, root: []u8, graph: str, kernel: str, html: str) uses /f
     // sum, which a following frame's light pass would overwrite.
     exposureGraph(graph, "resource tmp: texture2d(rgba16float, size) pass light = render paint(view) -> color(hdr) pass mid = post tone(view, selScene: hdr) -> color(tmp) pass water = post tone(view, selScene: tmp) -> color(sum)", finish)
     rejectBank(bin, args, html, 1, "share its texture slot with pass light")
+    exposureGraph(graph, setup, finish)
+    focusTests(bin, graph, kernel, html, fixture(root, "paint.sel", paths[2][..]), finish)
     fs.unlink(tone)
     fs.unlink(grade)
 }
@@ -371,5 +422,5 @@ func main() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     }
     let remove = [root.as_str()]
     expect("/bin/rmdir", remove, 0, "")
-    println("PASS WebGPU export, progressive exposure, animated indirect mesh, embedded and streamed pages, asset checks and output protection")
+    println("PASS WebGPU export, progressive exposure, depth focus, animated indirect mesh, embedded and streamed pages, asset checks and output protection")
 }

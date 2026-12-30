@@ -28,6 +28,9 @@ const (
         main{display:grid;place-items:center;container-type:size;position:relative;isolation:isolate}
         canvas{width:min(100cqw,100cqh);height:auto;aspect-ratio:1;display:block;outline-offset:-3px}
         canvas[data-interactive]{cursor:grab;touch-action:none}
+        canvas[data-pick-state][data-exposure=ready]:not(:active){cursor:crosshair}
+        #focus-guide{color:var(--muted);font-size:11px;letter-spacing:.08em}
+        @media(max-width:520px){header:has(#focus-guide:not([hidden])) span:last-of-type{display:none}}
         canvas:active{cursor:grabbing}
         footer{position:relative;padding-bottom:max(8px,env(safe-area-inset-bottom))}
         #name{font:400 clamp(22px,3vw,32px) Georgia,serif;overflow-wrap:anywhere}
@@ -58,7 +61,7 @@ const (
         @media(max-height:480px){header{display:none}body{grid-template-rows:minmax(0,1fr) auto}footer{min-height:48px;padding-bottom:4px}}
         </style>
         <body>
-        <header><strong>Kuda / Selena</strong><span>WebGPU</span><button id="retry-pages" hidden title="Showing fallback geometry. Retry failed downloads without resetting the view.">Retry detail</button></header>
+        <header><strong>Kuda / Selena</strong><span id="focus-guide" hidden></span><span>WebGPU</span><button id="retry-pages" hidden title="Showing fallback geometry. Retry failed downloads without resetting the view.">Retry detail</button></header>
         <main>
         <canvas id="frame" tabindex="0" aria-label="Scene. Space toggles playback. Use the arrow keys to turn, plus and minus to zoom, Home to reset."></canvas>
         <aside><p id="status" role="status">Preparing the scene…</p><button id="retry" hidden>Try again</button></aside>
@@ -87,6 +90,7 @@ struct WebGraph {
     assets: str,
     motion: str,
     accumulate: str,
+    focusDepth: str,
     pages: str,
     external: bool,
 }
@@ -238,13 +242,24 @@ func pageMesh(page: &mut WebPage, g: &shader.Graph) -> bool uses /fs:rw, /io/std
     return true
 }
 
-func pagePrograms(page: &mut WebPage, g: &shader.Graph, list: []shader.GraphShader, motion: bool) -> bool uses /fs:rw, /io/stderr:wo {
+func pagePrograms(page: &mut WebPage, g: &shader.Graph, list: []shader.GraphShader, options: &WebGraph) -> bool uses /fs:rw, /io/stderr:wo {
     var stage: shader.ShaderOutput
     var view = false
     for i in 0..list.len {
         let item = list[i]
-        if !shader.Compile(item.source, item.material, &mut stage) || !pageData(page, "shader-", item.alias, stage.plan[..stage.planBytes]) {
+        var parser = shader.Parser.{ src: item.source, requested: item.material }
+        if !shader.compileStages(&mut parser, &mut stage) || !pageData(page, "shader-", item.alias, stage.plan[..stage.planBytes]) {
             return false
+        }
+        // A test-only attachment would always pick its clear value.
+        if options.focusDepth != "" && shader.targetDepth(&parser.shader) == "test" {
+            for j in 0..g.passCount {
+                let pass = &g.passes[j]
+                if pass.shader == item.alias && g.resources[pass.depth].id == options.focusDepth {
+                    eprintln("--focus-depth {} needs a shader that writes depth", options.focusDepth)
+                    return false
+                }
+            }
         }
         if stage.renderBytes > 0 && (stage.defaultBytes < 112 || !shader.nativeTransforms(stage.defaults[..stage.defaultBytes])) {
             return false
@@ -262,7 +277,7 @@ func pagePrograms(page: &mut WebPage, g: &shader.Graph, list: []shader.GraphShad
             }
         }
     }
-    if motion && !view {
+    if options.motion != "" && !view {
         eprintln("--motion needs a graph uniform named view")
         return false
     }
@@ -336,9 +351,16 @@ func pageScripts(page: &mut WebPage, options: &WebGraph) -> bool uses /fs:rw, /i
                 return false
             }
         }
+        if options.focusDepth != "" && !webFocusMotionValid() {
+            eprintln("{} must export func FocusDistance(depth: f64, view: []u8) -> f64", motion)
+            return false
+        }
         if !pageData(page, "motion", "", kudac.Built()) {
             return false
         }
+    }
+    if options.focusDepth != "" && !webFocusData(page, options.focusDepth) {
+        return false
     }
     if options.pages != "" && !webStreamScripts(page, blob) {
         return false
@@ -383,11 +405,14 @@ func webContents(page: &mut WebPage, g: &shader.Graph, list: []shader.GraphShade
             return false
         }
     }
-    return pageExternalTextures(page, g) && pagePrograms(page, g, list, options.motion != "") && pageScripts(page, options)
+    return pageExternalTextures(page, g) && pagePrograms(page, g, list, options) && pageScripts(page, options)
 }
 
 func saveWebGraph(file: str, options: &WebGraph, g: &shader.Graph, list: []shader.GraphShader, graph: &shader.GraphOutput) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if options.accumulate != "" && !webExposureValid(g, options.accumulate) {
+        return 1
+    }
+    if options.focusDepth != "" && !webFocusValid(g, options.focusDepth) {
         return 1
     }
     if options.assets != "" && !tl_is_dir(options.assets) {

@@ -106,6 +106,9 @@ func attachment(s: browser.Value, item: browser.Value) -> browser.Value {
     if s.photo && s.photo.target == item.name {
         s.photo.texture = tex
     }
+    if s.photo && s.photo.depthName == item.name {
+        s.photo.depthTexture = tex
+    }
     return browser.Object.{ texture: tex, view: tex.createView(), fixed: !!item.width }
 }
 
@@ -442,6 +445,14 @@ func pipelines(s: browser.Value) -> browser.Value {
             s.checks = pipeline
         }))
     }
+    if s.photo && s.photo.depthName {
+        let source = s.device.createShaderModule(browser.Object.{ label: "Selena focus", code: browser.New(env.TextDecoder).decode(unpack("focus-kernel")) })
+        let stage = browser.Object.{ module: source, entryPoint: "focusDepth" }
+        let job = s.device.createComputePipelineAsync(browser.Object.{ layout: "auto", compute: stage })
+        jobs.push(job.then(|pipeline: browser.Value| {
+            s.photo.probe = pipeline
+        }))
+    }
     s.plan.passes.forEach(|p: browser.Value| {
         if p.conditional && s.count == 0 {
             return
@@ -749,6 +760,80 @@ func saveExposure(s: browser.Value) {
     })
 }
 
+// Sample one texel of the last completed view. A depth attachment cannot
+// be portably copied as a one-pixel rectangle, so Selena loads it on GPU.
+func readFocus(s: browser.Value, x: f64, y: f64) -> browser.Value {
+    let env = browser.Global()
+    let flags = env.GPUBufferUsage
+    let coords = browser.New(env.Uint32Array, browser.Array(x, y, 0, 0))
+    let cursor = allocate(s, "Focus pixel", flags.UNIFORM + flags.COPY_DST, 16, coords)
+    defer cursor.destroy()
+    let value = allocate(s, "Focus depth", flags.STORAGE + flags.COPY_SRC, 4, null)
+    defer value.destroy()
+    let stage = allocate(s, "Depth readback", flags.COPY_DST + flags.MAP_READ, 4, null)
+    defer stage.destroy()
+    let inputs = browser.Array()
+    inputs.push(browser.Object.{ binding: 0, resource: browser.Object.{ buffer: cursor } })
+    inputs.push(browser.Object.{ binding: 1, resource: s.views.get(s.photo.depthName) })
+    inputs.push(browser.Object.{ binding: 2, resource: browser.Object.{ buffer: value } })
+    let probe = s.photo.probe
+    let bindings = s.device.createBindGroup(browser.Object.{ layout: probe.getBindGroupLayout(0), entries: inputs })
+    let encoder = s.device.createCommandEncoder()
+    let pass = encoder.beginComputePass()
+    pass.setPipeline(probe)
+    pass.setBindGroup(0, bindings)
+    pass.dispatchWorkgroups(1)
+    pass.end()
+    encoder.copyBufferToBuffer(value, 0, stage, 0, 4)
+    s.device.queue.submit(browser.Array(encoder.finish()))
+    browser.Await(stage.mapAsync(env.GPUMapMode.READ))
+    let z = browser.New(env.Float32Array, stage.getMappedRange())[0]
+    stage.unmap()
+    return z
+}
+
+func pickFocus(s: browser.Value, e: browser.Value) {
+    let env = browser.Global()
+    let p = s.photo
+    let data = s.canvas.dataset
+    if s.closed || s.resize || !p || !p.probe || p.picking || data.exposure != "ready" {
+        return
+    }
+    let rect = s.canvas.getBoundingClientRect()
+    let u = (e.clientX - rect.left) / rect.width
+    let v = (e.clientY - rect.top) / rect.height
+    if !(u >= 0 && u < 1 && v >= 0 && v < 1) {
+        return
+    }
+    let epoch = p.epoch
+    p.picking = true
+    data.pickState = "reading"
+    let x = env.Math.floor(u * p.depthTexture.width)
+    let y = env.Math.floor(v * p.depthTexture.height)
+    readFocus(s, x, y).then(|depth: f64| {
+        p.picking = false
+        // A drag, camera change or new geometry supersedes the sampled view.
+        if s.closed || s.resize || epoch != p.epoch {
+            return
+        }
+        let distance = s.motion.FocusDistance(depth, s.view.byteOffset, s.view.length)
+        if !(depth >= 0 && depth <= 1 && distance >= 1 && distance <= 120) {
+            data.pickState = "error"
+            element("focus-guide").textContent = "Try another point"
+            return
+        }
+        p.focus = distance
+        updateLens(s)
+        data.pickState = "ready"
+    }, |err: browser.Value| {
+        p.picking = false
+        if !s.closed && epoch == p.epoch {
+            data.pickState = "error"
+            element("focus-guide").textContent = "Try another point"
+        }
+    })
+}
+
 // The opt-in motion kernel owns the mapping from these physical controls
 // to its uniforms. A stopped clock prevents motion during accumulation.
 func photoNumber(query: browser.Value, name: str, low: f64, high: f64, fallback: f64) -> f64 {
@@ -769,6 +854,10 @@ func setupExposure(s: browser.Value, query: browser.Value) {
     s.photo = browser.Object.{ passName: passName, focus: focus, fNumber: fNumber, limit: limit, active: query.has("photo"), count: 0, epoch: 0 }
     let writer = s.plan.passes.find(|pass: browser.Value| pass.name == passName)
     s.photo.target = writer.colors[0]
+    if element("focus-depth") {
+        s.photo.depthName = browser.New(env.TextDecoder).decode(unpack("focus-depth"))
+        s.canvas.dataset.pickState = "idle"
+    }
     if s.photo.active {
         s.play = false
     }
@@ -789,6 +878,10 @@ func exposureReady(s: browser.Value, ticket: f64) {
         return
     }
     s.canvas.dataset.exposure = "ready"
+    if p.probe {
+        element("focus-guide").textContent = "Tap to focus"
+        element("focus-guide").hidden = false
+    }
     element("progress").textContent = p.limit + " ready"
     saveStatus(s, s.canvas.dataset.exportState)
 }
@@ -807,6 +900,10 @@ func restartExposure(s: browser.Value) {
     data.focus = p.focus
     data.fNumber = p.fNumber
     data.exposure = "off"
+    if p.probe {
+        data.pickState = "idle"
+        element("focus-guide").hidden = true
+    }
     saveStatus(s, data.exportState || "idle")
     if p.active {
         data.exposure = "sampling"
@@ -849,6 +946,9 @@ func lensControls(s: browser.Value) {
         toggleExposure(s)
     }
     s.canvas.setAttribute("aria-description", "F toggles the lens. Left and right brackets change focus distance.")
+    if p.probe {
+        s.canvas.setAttribute("aria-description", "F toggles the lens. Tap a surface when ready or use the brackets to focus.")
+    }
     element("focus-distance").oninput = |e: browser.Value| {
         p.focus = env.Math.min(120, env.Math.exp(env.Number(e.target.value)))
         updateLens(s)
@@ -966,18 +1066,36 @@ func controls(s: browser.Value) {
     canvas.dataset.interactive = true
     var startX = 0
     var startY = 0
+    var tapping = false
     canvas.onpointerdown = |e: browser.Value| {
         if e.button == 0 && e.isPrimary {
             startX = e.clientX
             startY = e.clientY
+            tapping = s.photo && s.photo.probe && canvas.dataset.exposure == "ready"
             canvas.setPointerCapture(e.pointerId)
         }
     }
     canvas.onpointermove = |e: browser.Value| {
         if canvas.hasPointerCapture(e.pointerId) && e.isPrimary {
-            orbit(s, (e.clientX - startX) * 5 / canvas.clientWidth, (startY - e.clientY) / canvas.clientHeight, 1)
+            let dx = e.clientX - startX
+            let dy = startY - e.clientY
+            if (dx == 0 && dy == 0) || (tapping && dx * dx + dy * dy <= 9) {
+                return
+            }
+            tapping = false
+            orbit(s, dx * 5 / canvas.clientWidth, dy / canvas.clientHeight, 1)
             startX = e.clientX
             startY = e.clientY
+        }
+    }
+    canvas.onpointerup = |e: browser.Value| {
+        if tapping && e.isPrimary && canvas.hasPointerCapture(e.pointerId) {
+            tapping = false
+            let dx = e.clientX - startX
+            let dy = e.clientY - startY
+            if dx * dx + dy * dy <= 9 {
+                pickFocus(s, e)
+            }
         }
     }
     canvas.onwheel = |e: browser.Value| {
@@ -993,7 +1111,9 @@ func controls(s: browser.Value) {
         }
     }
     canvas.ondblclick = |e: browser.Value| {
-        resetView(s)
+        if !s.photo || !s.photo.active || !s.photo.probe {
+            resetView(s)
+        }
     }
 }
 
