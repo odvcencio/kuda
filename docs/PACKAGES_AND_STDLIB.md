@@ -244,7 +244,9 @@ Nobody outside this project has reviewed `std.tls` and `std.mesh`. `std.x509` do
 | `std.pqc` | agree on a key with ML-KEM-768, alone or together with X25519; SHA3 and SHAKE | `MlKem768Encaps(ek: []u8, mut ct_out: []mut u8, mut ss_out: []mut u8) -> bool uses /rand:ro` |
 | `std.mldsa` | sign with ML-DSA-65 and verify the signature | `MlDsa65Verify(pk: []u8, msg: []u8, ctx: []u8, sig: []u8) -> bool` |
 
-- `std.bigmod`, `std.ec` and `std.rsa` take a time that depends on their inputs. Use them with public values only.
+- `std.bigmod` and `std.rsa` take a time that depends on their inputs. Use them with public values only. The same holds for `std.ec`, except for `SignDeterministic` and `PublicKey`.
+- `SignDeterministic` and `PublicKey` work on P-256 only and refuse P-384. They have no branch, index, loop count or division that depends on the private key or on the nonce.
+- `SignDeterministic` computes four candidates for the nonce of RFC 6979 each time and takes the first good one. It returns `false` if it refuses all four, which has a probability of about 2^-128.
 - `Seal` encrypts `buf` in place and puts the tag into its last 16 bytes.
 - Pass the same array of 25 `u64` as `st` and `st_ro` to `Sha3256Oneshot`. With two arrays the digest is wrong, and there is no message.
 - `kuda check` and `kuda build` refuse a function with `@constant_time` if its machine code divides with a hardware instruction, or if a branch or an index depends on a secret (`KD4401`). No command measures the time. Do not rely on `std.pqc` or `std.mldsa` for secret keys. `std.mesh` uses both with secret keys, so this limit holds for it too.

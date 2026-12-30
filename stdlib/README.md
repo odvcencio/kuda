@@ -64,14 +64,14 @@ To look something up:
 | `std.sha512` | SHA-384 and SHA-512 |
 | `std.aead` | Encryption with ChaCha20 and Poly1305 |
 | `std.x25519` | Key exchange |
-| `std.ec` | Checks ECDSA signatures on P-256 and P-384 |
+| `std.ec` | Checks ECDSA signatures on P-256 and P-384, and signs and makes public keys on P-256 |
 | `std.rsa` | Checks RSA signatures |
 | `std.bigmod` | Arithmetic modulo a large public number |
 | `std.pqc` | Key exchange with ML-KEM-768, alone or together with X25519, and SHA3 and SHAKE |
 | `std.mldsa` | Digital signatures with ML-DSA-65 |
 | `std.factotum` | A vault of up to 32 secret keys that signs and seals for other programs and does not give a key out |
 
-`std.ec`, `std.rsa` and `std.bigmod` take time that depends on their input. Use them with public values only, never with a private key.
+`std.rsa` and `std.bigmod` take time that depends on their input. Use them with public values only, never with a private key. In `std.ec` only `SignDeterministic` and `PublicKey` are for private keys: no branch, index, loop count or division in them depends on the key or on the nonce. Both work on P-256 only and refuse P-384.
 
 ### Graphics, animation and tasks
 
@@ -129,7 +129,7 @@ To replace a function, add the new one, mark the old one `@deprecated("use Port"
 
 ## When you change a module
 
-1. Put a `test` block for each error variant into the module and run it with `kuda test stdlib/json.kd`. The files of `std.text`, `std.crypto`, `std.sort` and `x.turboquant` cannot be tested this way, because every program contains them. `std.bigmod`, `std.ec` and `std.tls` cannot either: a check of these files alone stops with `KD3002`. `scripts/test_kudac_tls.kd` tests them as imports.
+1. Put a `test` block for each error variant into the module and run it with `kuda test stdlib/json.kd`. The files of `std.text`, `std.crypto`, `std.sort` and `x.turboquant` cannot be tested this way, because every program contains them. `std.bigmod`, `std.ec` and `std.tls` cannot either: a check of these files alone stops with `KD3002`. `scripts/test_kudac_tls.kd` tests them as imports, and `scripts/test_std_ec.kd` the signatures of `std.ec`.
 2. Add one program for the module to `scripts/test_kudac_stdlib.kd`. For `std.collections`, call each new public function in `scripts/test_kudac_collections.kd`.
 3. In `std.collections`, `u64` and `usize` are one type. Two `impl` blocks for them must have the same methods.
 4. Use the bounds `T: Eq` and `T: Ord` instead of one function for each element type. The compiler answers them without an `impl`. `Contains(items, want)` and `Max(items)` in `std.collections` show how.
