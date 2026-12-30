@@ -290,8 +290,8 @@ kuda build --target=wasm32 wave.kd wave.wasm
    Writes a WebAssembly module of functions that only compute. @export("name") before a
    function sets its name in the module.
 
-Servers: std.http reads requests and sends responses. x.web has WebSocket, server-sent
-events, signed sessions and page patches. x.scene3d writes GPU commands for scenes.
+Servers: std.http reads requests and sends responses. std.web has WebSocket, server-sent
+events, signed sessions and page patches. std.scene3d writes GPU commands for scenes.
 Pages: a .kdm file in the folder of a package holds HTML components. `kuda check` and
 `kuda build` compile it with the package. See docs/KUDA_MARKUP.md of the Kuda repository.
 
@@ -301,20 +301,20 @@ Import a module by name: `import std.text`, then `text.Trim...`. No download is 
 Text and data
    std.text  std.json  std.toml  std.xml  std.csv  std.cbor  std.wire
    std.time  std.decimal  std.path  std.collections  std.sort  std.core  std.base64
-   std.hex  std.uuid  x.mdpp
+   std.hex  std.uuid  std.mdpp
 Files and archives
    std.fs  std.tar  std.flate  std.env
 Network
-   std.http  std.https  std.url  std.tls  std.x509  std.mesh  x.web
+   std.http  std.https  std.url  std.tls  std.x509  std.mesh  std.web
 Cryptography
    std.crypto  std.sha512  std.aead  std.x25519  std.ec  std.rsa  std.bigmod  std.pqc
    std.mldsa  std.factotum
 Numbers and space
-   std.math  std.math3d  std.sci  std.space  std.keyframes  x.turboquant
+   std.math  std.math3d  std.sci  std.space  std.keyframes
 Graphics, fonts and media
-   std.scene  std.selena  x.scene3d  x.font  x.textlayout  x.media
+   std.scene  std.selena  std.scene3d  std.textlayout  std.media
 Protocols
-   std.plan9  std.task  x.netplay
+   std.plan9  std.task
 
 x.browser exists only in a build with --target=browser. See `kuda api web`.
 `kuda doc <file.kd>` prints the exported declarations of a file.

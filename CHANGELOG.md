@@ -133,6 +133,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Promoted `x.*` modules into `std.*` and moved `x.netplay` out of repo.** **Breaking** for programs importing the old `x.*` names:
+  - `x.web` -> `std.web`
+  - `x.mdpp` -> `std.mdpp`
+  - `x.media` -> `std.media`
+  - `x.scene3d` -> `std.scene3d`
+  - `x.font` + `x.textlayout` -> `std.textlayout` (plus full i18n/BiDi/Arabic shaping, grapheme/line breaking, paragraph presentation, vertical writing modes, and hit-testing/caret geometry)
+  - `x.turboquant` -> folded into `std.sci`
+  - `x.netplay` -> moved to `shimu.netplay`
+  - `x/` is now strictly an experimental incubator (currently hosting `x.browser` for `--target=browser`).
+
 - `kuda build` uses the intermediate form MIR by default for Linux and macOS. In v0.20.0 you had to pass `--mir`. `--direct` or `--mir=off` turns it off.
 - A row of `main` for a folder, such as `/fs/data:ro`, covers file calls. v0.20.0 refused it with `KD4201`. The compiler does not compare the folder with the paths that the program opens: only `--seal` keeps the program to it.
 - A sealed program may call `clock.sleep_ms`. In v0.20.0 the build stopped with `system call 35 has no name`.

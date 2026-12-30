@@ -15,7 +15,7 @@ Choose the part of a scene you want to control.
 | Change lighting or materials | [Write a shader](#write-a-shader) with Selena |
 | Change the camera, focus or animation | [Kuda motion module](https://github.com/odvcencio/kuda/blob/main/examples/selena/stream/motion.kd) |
 | Move the same object in a renderer and a simulation | [Build a scene from layers](#build-a-scene-from-layers) with [`std.scene`](/api/std.scene) |
-| Send one changed transform to a browser | [Send scene updates](#send-scene-updates) with [`x.scene3d`](/api/x.scene3d) |
+| Send one changed transform to a browser | [Send scene updates](#send-scene-updates) with [`std.scene3d`](/api/std.scene3d) |
 | Export a model, image or animation | [`std.selena` examples](/docs/stdlib#stdselena) and [API reference](/api/std.selena) |
 
 A **graph** connects the shaders that work on one frame. In the [Parallax graph](https://github.com/odvcencio/kuda/blob/main/examples/selena/stream/scene.sel), compute passes move 16,384 rays, keep the visible ones and request geometry for nearby schools. The render pass draws the instances the GPU selected. The water pass combines the light and water into a linear image. The display pass applies bloom, color grading and tone mapping for the screen.
@@ -33,7 +33,7 @@ The command embeds the geometry in the page. To fetch detail as the view changes
 
 ## Send scene updates
 
-`x.scene3d` describes a scene as a small packet of bytes. Your program sends a full packet first and then only what moved. The same module turns the packets into drawing commands that a page plays with WebGPU.
+`std.scene3d` describes a scene as a small packet of bytes. Your program sends a full packet first and then only what moved. The same module turns the packets into drawing commands that a page plays with WebGPU.
 
 This program places two copies of a shape, moves one, and prints how much there is to send:
 
@@ -41,8 +41,8 @@ This program places two copies of a shape, moves one, and prints how much there 
 pkg main
 
 import (
+    std.scene3d
     std.wire
-    x.scene3d
 )
 
 // place writes a matrix that scales by s and moves by x and y.
@@ -142,7 +142,7 @@ The packets above draw a built-in triangle. For your own shapes, start with `Sce
 | `ScenePutMesh` | The points and the triangles of one object |
 | `ScenePutMeshDrawCount` | How many of its copies to draw |
 
-Read such packets with `SceneEncodeMeshFrameV2`. A material is opaque or lets light through: `scene3d.MeshOpaque` or `scene3d.MeshAlpha`. The file [`x/testdata/scene3d_mesh/main.kd`](https://github.com/odvcencio/kuda/blob/main/x/testdata/scene3d_mesh/main.kd) builds a complete packet with three shapes.
+Read such packets with `SceneEncodeMeshFrameV2`. A material is opaque or lets light through: `scene3d.MeshOpaque` or `scene3d.MeshAlpha`. The file [`stdlib/testdata/scene3d_mesh/main.kd`](https://github.com/odvcencio/kuda/blob/main/stdlib/testdata/scene3d_mesh/main.kd) builds a complete packet with three shapes.
 
 ## Draw it in a page
 

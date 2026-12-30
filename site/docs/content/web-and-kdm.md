@@ -159,14 +159,14 @@ A task that waits for the network takes no thread. [Concurrency](/docs/concurren
 
 ## Remember a visitor
 
-`x.web` signs a session, so that a visitor cannot change the cookie:
+`std.web` signs a session, so that a visitor cannot change the cookie:
 
 ```kuda
 pkg main
 
 import (
     std.text
-    x.web
+    std.web
 )
 
 func main() uses /io/stdout:wo, /clock:ro {
@@ -195,7 +195,7 @@ in two hours: false
 changed: false
 ```
 
-Read the real key from the environment, and make each session id from random bytes. `web.SignCsrf` and `web.VerifyCsrf` protect a form in the same way. `x.web` also has WebSocket frames, server-sent events and cache tags: [Extended modules](/docs/x-modules) lists them.
+Read the real key from the environment, and make each session id from random bytes. `web.SignCsrf` and `web.VerifyCsrf` protect a form in the same way. `std.web` also has WebSocket frames, server-sent events and cache tags: [Standard library](/docs/stdlib) lists them.
 
 ## Write the page's program in Kuda
 

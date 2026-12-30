@@ -1,23 +1,23 @@
 # Model inference: TurboQuant and GPU kernels
 
-This page is for people who run machine learning models. Kuda has two things for them: `x.turboquant`, a small library that packs vectors into few bits, and scripts that write kernels for NVIDIA and Apple GPUs. The command `kuda eos` is gone: v0.11.0 is the last release that has it, and [the end of this page](#what-was-here-before) says what went with it.
+This page is for people who run machine learning models. Kuda has two things for them: the TurboQuant primitives in `std.sci`, which pack vectors into few bits, and scripts that write kernels for NVIDIA and Apple GPUs. The command `kuda eos` is gone: v0.11.0 is the last release that has it, and [the end of this page](#what-was-here-before) says what went with it.
 
-## Pack vectors with x.turboquant
+## Pack vectors with std.sci
 
-[TurboQuant](https://arxiv.org/abs/2504.19874) is a method that stores vectors, for example the key and value cache of a model, in a few bits for each number. The module has the basic steps of it. You supply the choice of codes and the rotation signs.
+[TurboQuant](https://arxiv.org/abs/2504.19874) is a method that stores vectors, for example the key and value cache of a model, in a few bits for each number. `std.sci` has the basic steps of it. You supply the choice of codes and the rotation signs.
 
 ```kuda
 pkg main
 
-import x.turboquant
+import std.sci
 
 func main() uses /io/stdout:wo {
     let codes: [8]u8 = [3, 9, 15, 0, 7, 12, 1, 4]
     var packed: [4]u8
-    let used = turboquant.Pack4bit(codes[..], packed[..])
+    let used = sci.Pack4bit(codes[..], packed[..])
 
     var back: [8]u8
-    turboquant.Unpack4bit(packed[..], back[..], 8)
+    sci.Unpack4bit(packed[..], back[..], 8)
 
     println("{} codes in {} bytes, third code {}", codes.len, used, back[2])
 }
@@ -73,4 +73,4 @@ kuda run scripts/ptx_rows.kd -- metal-decoder > decoder.metal
 
 ## What was here before
 
-`kuda eos`, which compiled `.eos` pipeline files, was removed in v0.12.0. So was the TurboQuant library in Go, with its quantizers and cache pages. `x.turboquant` has the basic steps only. `examples/score.eos` is a pipeline from that time, and nothing in this repository reads it. The old measurements are in [Benchmarks](../BENCHMARKS.md).
+`kuda eos`, which compiled `.eos` pipeline files, was removed in v0.12.0. So was the TurboQuant library in Go, with its quantizers and cache pages. `std.sci` has the basic TurboQuant steps only. `examples/score.eos` is a pipeline from that time, and nothing in this repository reads it. The old measurements are in [Benchmarks](../BENCHMARKS.md).

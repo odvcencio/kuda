@@ -1,52 +1,33 @@
-# Extended modules
+# Experimental modules (`x/`)
 
 [[toc]]
 
-The `x` modules are for larger jobs: web servers, 3D scenes, fonts, sound and games. Like the [standard library](/docs/stdlib), they are inside the compiler, and you import one by its name:
+The `x/` directory is strictly an experimental incubator for modules that are not yet part of the stable [standard library](/docs/stdlib). Currently it holds only `x.browser` (target-specific JavaScript interop for `--target=browser`).
 
-```kuda
-pkg main
+All previously shipped `x.*` modules have graduated into `std.*` (or moved to Shimu):
 
-import (
-    std.text
-    x.web
-)
+| Former module | Current home |
+| --- | --- |
+| `x.web` | `std.web` |
+| `x.mdpp` | `std.mdpp` |
+| `x.scene3d` | `std.scene3d` |
+| `x.textlayout` | `std.textlayout` (now includes i18n, BiDi, Arabic shaping, presentation, and font authoring) |
+| `x.font` | `std.textlayout` |
+| `x.media` | `std.media` |
+| `x.turboquant` | `std.sci` |
+| `x.netplay` | `shimu.netplay` |
 
-func main() uses /io/stdout:wo {
-    var space: [128]u8
-    let n = web.SseEncode(space, b"7", b"price", -1, b"42")
-    guard n != text.Bad() else {
-        return
-    }
-    print("{}", space[0..n].as_str())
-}
-```
+The reference sections below remain for readers migrating from earlier releases; update imports to their graduated `std.*` names (or `shimu.netplay`).
 
-```text
-id: 7
-event: price
-data: 42
-```
-
-The same rules hold as for the standard library: you give each function its memory, and only what you call ends up in your program.
-
-## The modules
+## Active incubator modules
 
 Select a module to see the declarations from its source files. You can also [search by function or type](/api). The compiler provides `x.browser` directly for browser builds.
 
 | Module | What it is for |
 | --- | --- |
-| [`x.web`](/api/x.web) | HTTP messages, WebSocket, server-sent events, signed sessions |
-| [`x.mdpp`](/api/x.mdpp) | Turn Markdown into HTML while the program runs |
-| [`x.scene3d`](/api/x.scene3d) | 3D scenes as bytes, and commands for WebGPU |
-| [`x.textlayout`](/api/x.textlayout) | Read fonts, place letters, break lines, draw glyphs |
-| [`x.font`](/api/x.font) | Make, check and change font files |
-| [`x.media`](/api/x.media) | Pieces of audio and video decoders, and clamped PCM mixing |
-| [`x.netplay`](/api/x.netplay) | Games that play the same on each machine |
-| [`x.turboquant`](/api/x.turboquant) | Pack vectors into a few bits per number |
 | [`x.browser`](/docs/web-and-kdm#write-the-pages-program-in-kuda) | The page and its elements, only with `--target=browser` |
 
-## x.web
+## Graduated: `std.web` (formerly `x.web`)
 
 Building blocks for web servers and clients: HTTP messages, WebSocket frames, server-sent events, signed sessions and cache headers. The program at the top of this page writes one server-sent event.
 
@@ -129,14 +110,14 @@ func Escaped(mut out: []mut u8, at: usize, value: []u8) -> usize
 func SafeHref(value: []u8) -> bool
 ```
 
-## x.mdpp
+## Graduated: `std.mdpp` (formerly `x.mdpp`)
 
 It turns Markdown++ into HTML. Markdown++ is Markdown with colored boxes, mathematics, footnotes and more. Use it for a text that arrives while the program runs, such as a post from a database. For a page that you know beforehand, `@mdpp_file` does the same [during the build](/docs/markdown-and-docs#put-a-page-into-a-program).
 
 ```kuda
 pkg main
 
-import x.mdpp
+import std.mdpp
 
 func main() uses /io/stdout:wo {
     var space: [4096]u8
@@ -193,9 +174,9 @@ func CollectDirectives(src: []u8, mut out: []mut DirectiveBlock) -> usize
 func CollectFootnotes(src: []u8, mut out: []mut FootnoteEntry) -> usize
 ```
 
-## x.scene3d
+## Graduated: `std.scene3d` (formerly `x.scene3d`)
 
-[Send scene updates](/docs/scene3d#send-scene-updates) to a WebGPU player with [`x.scene3d`](/api/x.scene3d). The `Scene` functions describe the scene. The `Gpu` functions write draw commands. To schedule compute, indirect draws and post-processing in a graph, see [Selena](/docs/scene3d#build-parallax).
+[Send scene updates](/docs/scene3d#send-scene-updates) to a WebGPU player with [`std.scene3d`](/api/std.scene3d). The `Scene` functions describe the scene. The `Gpu` functions write draw commands. To schedule compute, indirect draws and post-processing in a graph, see [Selena](/docs/scene3d#build-parallax).
 
 - Types: `DrawCmdHeader`, `Aabb`, `SceneSyncHeader`, `CameraSync`, `TransformSync`, `MaterialSync`, `InstanceDelta`, `MeshSurface`, `MeshSync`.
 - Values of `RenderPass`: `Opaque`, `AlphaMask`, `Transparent`, `Shadow`, `PostFX`.
@@ -251,9 +232,9 @@ func SceneEncodeMeshFrameV2(mut state: []mut u8, packet: []u8, mut b: []mut u8) 
 func SceneEncodeMeshFrameWithShaderV2(mut state: []mut u8, packet: []u8, mut b: []mut u8, shader: []u8) -> u32
 ```
 
-## x.textlayout
+## Graduated: `std.textlayout` (formerly `x.textlayout` and `x.font`)
 
-It reads TrueType fonts, places the letters with their kerning, breaks lines, and draws letters into a bitmap or an atlas for the graphics card. The sample under `x.font` measures a word with it.
+It reads TrueType fonts, places the letters with their kerning, shapes i18n/BiDi/Arabic text, breaks lines, presents paragraphs, and draws letters into a bitmap or an atlas for the graphics card. The sample below measures a word with it.
 
 Results with an `err` field use the numbers of the `TL_ERR_...` constants. 0 means that all went well.
 
@@ -311,26 +292,23 @@ func RasterizeSDF(pts: []OutlinePoint, contours: []OutlineContour, width: i32, h
 func RasterizeMSDF(pts: []OutlinePoint, contours: []OutlineContour, width: i32, height: i32, pixel_range: f64, mut pixels_out: []mut u8) -> GlyphBitmapInfo
 ```
 
-## x.font
+## Font authoring in `std.textlayout` (formerly `x.font`)
 
 This program draws a simple sans-serif font, writes it as a TrueType file in memory and measures a word with it:
 
 ```kuda
 pkg main
 
-import (
-    x.font
-    x.textlayout
-)
+import std.textlayout
 
-var doc: font.FontDoc
+var doc: textlayout.FontDoc
 var file: [200000]u8
 
 func main() uses /io/stdout:wo {
-    let dna = font.DefaultSansDNA()
-    font.DocInit(&mut doc, "Demo", "Regular", dna)
-    font.GenerateParametricASCII(&mut doc, dna)
-    let made = font.EncodeTTF(&doc, file)
+    let dna = textlayout.DefaultSansDNA()
+    textlayout.DocInit(&mut doc, "Demo", "Regular", dna)
+    textlayout.GenerateParametricASCII(&mut doc, dna)
+    let made = textlayout.EncodeTTF(&doc, file)
     println("{} bytes, error {}", made.len, made.err)
 
     let data = file[0..made.len]
@@ -415,7 +393,7 @@ func LintFace(doc: &FontDoc, mut diags: []mut LintDiag) -> LintResult
 func RenderSpecimenSVG(doc: &FontDoc, hero_cp: u32, mut out: []mut u8) -> usize
 ```
 
-## x.media
+## Graduated: `std.media` (formerly `x.media`)
 
 Reading single bits, a small audio codec (IMA ADPCM), comparing blocks of pixels, turning YUV colors into RGB, positions in an audio ring buffer, and clamped PCM mixing. The module also declares two capabilities, `MediaVideo` and `MediaAudio`.
 
@@ -438,14 +416,14 @@ func AudioRingNextSlot(pos: u64, mask: u64) -> usize
 func MixPcm16Clamped(a: i32, b: i32) -> i32
 ```
 
-## x.netplay
+## Moved: `shimu.netplay` (formerly `x.netplay`)
 
-In a game over the network, each machine computes the world from the same inputs, and a checksum shows whether they still agree:
+`x.netplay` moved out of this repository into `shimu.netplay`. The sample below illustrates the API:
 
-```kuda
+```kuda no_check
 pkg main
 
-import x.netplay
+import shimu.netplay
 
 func play(presses: [3]u16) -> u64 {
     var state: u64 = 1
@@ -478,21 +456,21 @@ func InputFrameValid(f: InputFrame) -> bool
 func RollbackStepWorld(state_hash: u64, frame: u32, ax: i16, ay: i16, buttons: u16) -> u64
 ```
 
-## x.turboquant
+## Folded: `std.sci` (formerly `x.turboquant`)
 
-For search in large lists of vectors, as in the TurboQuant paper (arXiv 2504.19874). This program packs four numbers of 4 bits into two bytes and unpacks them again:
+For search in large lists of vectors, as in the TurboQuant paper (arXiv 2504.19874). These primitives now live in `std.sci`. This program packs four numbers of 4 bits into two bytes and unpacks them again:
 
 ```kuda
 pkg main
 
-import x.turboquant
+import std.sci
 
 func main() uses /io/stdout:wo {
     let codes: [4]u8 = [3, 15, 0, 7]
     var packed: [2]u8
-    println("{} bytes", turboquant.Pack4bit(codes, packed))
+    println("{} bytes", sci.Pack4bit(codes, packed))
     var back: [4]u8
-    turboquant.Unpack4bit(packed, back, 4)
+    sci.Unpack4bit(packed, back, 4)
     println("{} {} {} {}", back[0], back[1], back[2], back[3])
 }
 ```

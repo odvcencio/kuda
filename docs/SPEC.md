@@ -988,7 +988,7 @@ Phantom parameters are not units. `@unit("m/s")` on a constant gives it a dimens
 
    | Import | Finds |
    |---|---|
-   | `import std.text`, `import x.web` | a module inside the compiler (`KD5002` if unknown) |
+   | `import std.text`, `import std.web` | a module inside the compiler (`KD5002` if unknown) |
    | `import app.store.codec` | the folder `store/codec` of the project `app` |
    | `import shimu` | a dependency from `kuda.toml` |
    | `import "std/text"`, `import "example.com/you/app/store"` | the same, as a path |
