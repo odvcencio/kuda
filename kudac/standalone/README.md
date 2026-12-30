@@ -31,7 +31,7 @@ The commands in this manual run in the folder of an extracted release archive, w
 | You want to | Read |
 |---|---|
 | Take the first steps | [Get help](#get-help), [Run a program or rebuild from a checkout](#run-a-program-or-rebuild-from-a-checkout), [Build a program again](#build-a-program-again) |
-| Write and check code | [Check a package and inspect a file](#check-a-package-and-inspect-a-file), [Typed errors](#typed-errors), [Tuples](#tuples), [Enums with data and `match`](#enums-with-data-and-match), [Generic types and functions](#generic-types-and-functions), [Function values and closures](#function-values-and-closures), [Print values in a text](#print-values-in-a-text), [Constants and float output](#constants-and-float-output), [Copy elements between two slices](#copy-elements-between-two-slices), [Keep two copies of a package variable](#keep-two-copies-of-a-package-variable), [Serve an editor or an agent](#serve-an-editor-or-an-agent) |
+| Write and check code | [Check a package and inspect a file](#check-a-package-and-inspect-a-file), [Typed errors](#typed-errors), [Drop a linear value at the end of its scope](#drop-a-linear-value-at-the-end-of-its-scope), [Tuples](#tuples), [Enums with data and `match`](#enums-with-data-and-match), [Generic types and functions](#generic-types-and-functions), [Function values and closures](#function-values-and-closures), [Print values in a text](#print-values-in-a-text), [Constants and float output](#constants-and-float-output), [Copy elements between two slices](#copy-elements-between-two-slices), [Keep two copies of a package variable](#keep-two-copies-of-a-package-variable), [Serve an editor or an agent](#serve-an-editor-or-an-agent) |
 | Test | [Run tests](#run-tests) |
 | Build for another platform or target | [Build for Linux on arm64](#build-for-linux-on-arm64), [Build for macOS on Apple Silicon](#build-for-macos-on-apple-silicon), [Build a browser module](#build-a-browser-module), [Build for Windows](#build-for-windows), [Compile a shader graph](#compile-a-shader-graph), [Compile arithmetic for NVIDIA GPUs](#compile-arithmetic-for-nvidia-gpus) |
 | Make a program safer | [Seal a program](#seal-a-program), [Run a sealed program in a sandbox](#run-a-sealed-program-in-a-sandbox), [Verify a realtime function](#verify-a-realtime-function) |
@@ -944,7 +944,7 @@ Each read has its own timeout. Close the connection after one request. The funct
 
 | Subject | What the checker does | What it does not see |
 |---|---|---|
-| Borrows and `linear` values | Follows moves and borrows of locals, each branch at the end of a scope, and typestate transitions. Reports unsafe cleanup and cancellation. | Aliases and indirect calls |
+| Borrows and `linear` values | Follows moves and borrows of locals, each branch at the end of a scope, and typestate transitions. Reports unsafe cleanup and cancellation. | Aliases, indirect calls, and linear types of another package |
 | Errors | Reports unhandled results, a wrong `?` and an incomplete `match` | |
 | `@fsm` | Checks the first state, the transition names, states that nothing reaches, and states without a way out that are not terminal | |
 | `@no_panic` | Follows direct calls in the package. Accepts a division by a nonzero literal, or a return right after a guard against zero. | Longer proofs and indirect calls. `check` and `build` refuse the operation with `KD3204`. |
@@ -1177,7 +1177,7 @@ panic("no route to worker-{id:04}")
 
 The text is a string literal with the [fields](#print-values-in-a-text) of `println`. The fields of an `assert` run only if the condition is false. A function that ends in `panic` needs no `return`. Neither call needs a capability. A `@realtime` function can use only a text without fields (`KD3405`).
 
-- After a failed check, `defer` does not run.
+- After a failed check, `defer` and [`drop`](#drop-a-linear-value-at-the-end-of-its-scope) do not run.
 - The file is relative to the folder that holds `kuda.toml`. Without a manifest it is the last folder and the file name. So the program does not depend on where the checkout lives.
 - The single-file driver prints `line N:` for an `assert` and no place for the other checks. A division by zero there also ends with the signal of the processor, which a shell reports as 136.
 - An error number that cannot enter a typed error set prints `error number is in the range of typed errors`. See [The error code at run time](#the-error-code-at-run-time).
@@ -2384,7 +2384,7 @@ These suites in `scripts` read the same variable:
 
 | Suite | With an emulator |
 |---|---|
-| `test_kudac_codegen.kd`, `test_kudac_vector.kd`, `test_kudac_darwin.kd`, `test_kudac_format.kd`, `test_kudac_collections.kd`, `test_kudac_const.kd` | Runs its programs on Linux/arm64 too, except one that starts itself, and prints how many ran |
+| `test_kudac_codegen.kd`, `test_kudac_vector.kd`, `test_kudac_darwin.kd`, `test_kudac_format.kd`, `test_kudac_collections.kd`, `test_kudac_const.kd`, `test_kudac_drop.kd` | Runs its programs on Linux/arm64 too, except one that starts itself, and prints how many ran |
 | `test_kudac_mir.kd` | Runs the programs that it builds with and without [`--mir`](#compile-through-the-intermediate-form) |
 | `test_kudac_tape.kd`, `test_kudac_where.kd` | Runs each case a second time for Linux/arm64 |
 | `test_kudac_tape_cross.kd` | Replays each tape on the platform that did not record it |
@@ -2818,6 +2818,7 @@ A call has a cost even when the function does little. The compiler puts the body
 - The body is one `return` statement of at most 24 tokens. For a function that calls itself, any simple body of at most 40 tokens will do.
 - The function returns one scalar value or nothing.
 - The body has no loop, `match`, `defer`, `par`, `fail`, `?`, `assert` or print call, and no parameter or local above 32 bytes.
+- No parameter has a linear type with a [`drop` method](#drop-a-linear-value-at-the-end-of-its-scope).
 - The function is not generic and has no `@budget`, `@stack_bound`, `@assert_fact` or disk limit. A function with `@realtime` can be expanded.
 - The call is not in a `par` branch or a `defer` body.
 
@@ -2910,13 +2911,14 @@ b3:
 }
 ```
 
-MIR covers numbers, text, slices, arrays, structs, references, optionals, results with `?` and `??`, `match` on numbers, text and enums without data, `if`, `while`, `for`, `break`, `continue`, `defer`, `return`, `fail`, calls and `print`. A function falls back when it uses one of these:
+MIR covers numbers, text, slices, arrays, structs, references, optionals, results with `?` and `??`, `match` on numbers, text and enums without data, `if`, `while`, `for`, `break`, `continue`, `defer`, the calls of `drop` at the end of a scope, `return`, `fail`, calls and `print`. A function falls back when it uses one of these:
 
 - `par`, `alt`, channels, `arena` or network calls.
 - Vector values, matrices, or one of the `math` functions `sqrt`, `sin`, `cos`, `tan`, `exp`, `atan2` and `copysign`.
 - A [`@banked` variable](#keep-two-copies-of-a-package-variable), or `proc.fork` in a program with tasks.
 - `@assert_fact` or a budget for disk writes.
 - An enum with data, or a `match` with a condition, a name for the value or a block that gives a value.
+- A local of a `linear enum` without data whose `drop` method takes a reference.
 - A [function value or a closure](#function-values-and-closures).
 - More than 32,768 instructions, 2,048 blocks or 512 variables.
 
@@ -4636,7 +4638,7 @@ A tuple is a value. It has the size and the alignment of a struct with the same 
 The rules for a struct with the same fields hold for a tuple:
 
 - A tuple with a slice of a local, or with a reference to it, cannot leave the function (`KD3002`).
-- A `linear` value in a tuple is moved once. If you skip it with `_`, or do not use the name, the build stops with `KD3101`.
+- A `linear` value in a tuple is moved once. If you skip it with `_`, or do not use the name, the build stops with `KD3101`, unless its type has a [`drop` method](#drop-a-linear-value-at-the-end-of-its-scope).
 - `var t: (&i32, i32)` needs a value, because a reference has no zero value (`KD2018`).
 - An integer literal takes the type of its place in the tuple. Another value that the place cannot hold needs a cast (`KD2402`).
 
@@ -4944,6 +4946,84 @@ Each of these stops the build with `KD2415`, except where the list gives another
 - An arm for all errors (`Result.Err(e)`) and an arm for a whole enum. Write one arm for each variant, `_`, or a name for the whole result.
 - A struct or a generic enum as an error type, an error enum in which two variants have the same number, and a variant number above 65535.
 - `fail` with an enum in an untyped `!T` function (`KD3210`). The number of the first variant is 0, which means success. `fail e as i32` passes the number on.
+
+## Drop a linear value at the end of its scope
+
+A `linear struct` or a `linear enum` can have a method named `drop`. The compiler calls it where the scope of a local ends, if the local still holds its value:
+
+```kuda
+pkg main
+
+linear struct Lock { id: i32 }
+
+func (l: &mut Lock) drop() uses /io/stdout:wo {
+    println("release {}", l.id)
+}
+
+func Acquire(id: i32) -> Lock uses /io/stdout:wo {
+    println("acquire {}", id)
+    return Lock.{ id: id }
+}
+
+func Store(l: Lock) uses /io/stdout:wo {
+    println("store {}", l.id)
+}
+
+func Work(n: i32) -> i32 uses /io/stdout:wo {
+    let a = Acquire(1)
+    defer println("defer")
+    let b = Acquire(2)
+    for i in 0..n {
+        let c = Acquire(10 + i)
+        if i == 1 { return c.id }
+    }
+    Store(b)
+    return 0
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    println("result {}", Work(2))
+    println("result {}", Work(0))
+    return 0
+}
+```
+
+After the word `result`, the call `Work(2)` prints `acquire 1`, `acquire 2`, `acquire 10`, `release 10`, `acquire 11`, `release 11`, `release 2`, `defer`, `release 1` and `11`. The call `Work(0)` prints `acquire 1`, `acquire 2`, `store 2`, `release 2`, `defer`, `release 1` and `0`.
+
+### When `drop` runs
+
+- **Scope.** The body of a function or closure, a branch of `if`, an arm of `match`, a branch of `par`, the block of a `defer` and one round of a loop are scopes. A local is dropped at the end of its own scope, and not at the end of the function.
+- **Ways out.** `return`, `break`, `continue`, `fail` and `?` drop the locals of each scope that they leave, the inner scope first. The result of `return` is computed before.
+- **Order.** The newest local is dropped first. A `defer` or `errdefer` between two locals runs between their drops.
+- **Parameters.** A function owns the values that it takes by value. It drops them after its locals, the last parameter first.
+- **A value without a name.** The result of a call that stands alone, as in `Acquire(1)`, is dropped at the end of the statement. With `let _ = Acquire(1)` it is dropped at the end of the scope.
+- **A match on a result.** In `.Ok(l) => { ... }` the arm owns `l`.
+- **A new value.** `l = Acquire(2)` drops the old value after the new one is computed. The checker allows this only if `l` was moved before (`KD3101`). It does not follow a type of another package, so there the old value can still be live.
+
+### When it does not run
+
+- **A moved value.** You move a local when you pass it by value, return it, assign it to another name, send it on a channel, or put it in a tuple, an enum, a struct or an array. The new owner drops it, if that is a local or a parameter. If only one path moves it, the other paths drop it.
+- **The end of the program.** `os.exit`, `panic`, a failed `assert` and every other [failed check](#messages-from-a-failed-check-at-runtime) call no `drop`.
+- **A value inside another one.** A field, an array element, the data of an enum, an optional and a result that you keep are not followed, and neither are package variables. A tuple or an array literal that holds a linear value and that nothing takes stops the build with `KD3101`. If you read such a value into a local, the scope drops the local. A second read gives a second local, and `drop` runs for both. So read it once.
+- **A value inside an expression.** In `println("{}", Acquire(1).id)` and `Show(&Acquire(1))` nothing drops the lock. Give it a name first.
+- **WebAssembly.** `--target=wasm32` accepts such a type and does not call `drop`. `gopkg`, `ptx`, `browser` and the single-file driver of `--target=native` refuse it.
+
+### Write the method
+
+- The receiver can be `&T`, `&mut T` or `T`. With `T`, the method does not drop its own receiver again. But if it passes the receiver on by value, the function that takes it calls `drop` again, until the stack is full.
+- A parameter or a result stops the build with `KD2415`.
+- The method cannot allocate or panic (`KD3106`).
+- `main` must have the capabilities of the method (`KD4201`), also if no line of the program calls it.
+- A call in your program, such as `l.drop()`, does not replace the call at the end of the scope if the receiver is a reference. Then `drop` runs twice. Make a second call harmless, for example with a field that says that the lock is released. With a receiver `T`, the call moves the value and `drop` runs once.
+- A function such as `Close(l: Lock)` ends with the drop of `l`. So put the work in `drop`, and not in both.
+
+One function can have 256 `defer` statements and values with `drop` active at one place.
+
+Run the suite with the compiler to test. With the variable `KUDA_ARM64_RUNNER` it also runs each program for [Linux on arm64](#build-for-linux-on-arm64):
+
+```sh
+./bin/kuda run scripts/test_kudac_drop.kd -- ./bin/kuda
+```
 
 ## Serve many connections with io_uring
 

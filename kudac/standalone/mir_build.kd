@@ -24,6 +24,7 @@ struct MirInline {
     depth: usize,
     exits: usize, // open jumps of its return statements
     home: usize, // where they leave the result
+    defers: usize, // the entries of `defers` that belong to the caller
 }
 
 var mirInside: MirInline
@@ -47,6 +48,7 @@ func mirReadBody(f: usize) {
     pos = decls[d].body
     locals = 0
     ndef = 0
+    givenCount = 0
     mirLooping = 0
     mirInside = MirInline.{  }
     expandedTokens = 0
@@ -73,6 +75,13 @@ func mirReadBody(f: usize) {
         return
     }
     if mirGoesOn() {
+        if ndef != 0 {
+            let dropped = mirCleanup(0)
+            if dropped.err != 0 || mirHalted {
+                mirStop("a form that the builder does not know")
+                return
+            }
+        }
         mirLeave(funcs[f].result)
     }
 }
@@ -94,6 +103,9 @@ func mirParameters(f: usize) {
         } else {
             mirDeclare(p.name, p.ty, x)
         }
+    }
+    for i in 0..funcs[f].args {
+        mirOwn(i + 1)
     }
 }
 
@@ -118,6 +130,7 @@ func mirBody() -> !void {
     while !take("}") {
         let mark = mirSlots
         let used = mirVarCount
+        let given = givenCount
         if take("var") || take("let") {
             if namesTuple() {
                 mirTupleDecl()?
@@ -126,6 +139,7 @@ func mirBody() -> !void {
             }
         } else {
             mirStatement()?
+            mirGivenUp(given)
             mirSlots = mark
             mirVarCount = used
         }
@@ -141,10 +155,22 @@ func mirBody() -> !void {
 }
 
 func mirCleanup(depth: usize) -> !void {
+    if ndef > depth {
+        mirRunDeferred(depth)?
+    }
+}
+
+// The counterpart of runDeferred.
+func mirRunDeferred(depth: usize) -> !void {
     let saved = pos
     let old = ndef
+    let kept = defers
     while ndef > depth {
         ndef -= 1
+        if defers[ndef] >= DropTag {
+            mirDropLocal(defers[ndef] - DropTag)?
+            continue
+        }
         pos = defers[ndef]
         var skip: usize = 0
         if tokens[pos - 1].word == "errdefer" {
@@ -165,12 +191,14 @@ func mirCleanup(depth: usize) -> !void {
             mirSeal(b)
             mirStart(b)
         }
+        defers = kept
     }
     ndef = old
     pos = saved
 }
 
 func mirLocal() -> !void {
+    let given = givenCount
     let name = pos
     ident()
     var t: usize = 0
@@ -186,10 +214,13 @@ func mirLocal() -> !void {
             t = unspanned(t)
         }
         mirDeclare(name, t, mirCoerce(x, t)?)
+        mirGivenUp(given)
+        mirOwn(locals)
         return
     }
     if !block(t) && types[t].size != 0 {
         mirDeclare(name, t, mirPlain(mirNothing(mirType(t)), t))
+        mirOwn(locals)
         return
     }
     if view(t) && !isTaken(name) {
@@ -199,6 +230,7 @@ func mirLocal() -> !void {
     let at = mirSlot(types[t].size)
     mirClear(mirLeaf(MFrame, MirPtr, at), 0, types[t].size)
     bindLocal(name, t, at)
+    mirOwn(locals)
 }
 
 // The block that follows an `if` or an arm: it continues from here and from
@@ -471,6 +503,7 @@ func mirStatement() -> !void {
     if is("match") {
         unusedMatch = pos
     }
+    let start = pos
     let x = mirExpr(0, 1)?
     if is("<-") {
         fail mirNo("a channel")
@@ -478,6 +511,7 @@ func mirStatement() -> !void {
     let op = word()
     if tokens[pos].kind != 0 || !isAssignment(op) {
         mirDropped(x)
+        mirDropResult(start, x)?
         return
     }
     if x.kind != NVar && x.kind != NPlace {
@@ -485,9 +519,17 @@ func mirStatement() -> !void {
     }
     let t = x.ty
     if op == "=" {
+        let whole = ownedPlace(start)
+        let given = givenCount
         pos += 1
-        let y = mirCoerce(mirValue(t)?, t)?
+        var y = mirCoerce(mirValue(t)?, t)?
+        if whole != 0 {
+            y = mirReplaceOwned(whole, y, given)?
+        }
         mirPut(x, y, t)
+        if whole != 0 {
+            mirWrite(ownedIn[whole] - VarHome, mirNumberOf(1))
+        }
         return
     }
     let at = pos
@@ -508,6 +550,7 @@ func mirDropped(x: Node) {
 
 func mirReturn() -> !void {
     let ret = funcs[currentFn].result
+    let given = givenCount
     if mirInside.depth != 0 {
         if ret != Void {
             let x = mirCoerce(mirValue(ret)?, ret)?
@@ -515,6 +558,8 @@ func mirReturn() -> !void {
         } else if !is("}") && !is(";") && tokens[pos].line == tokens[pos - 1].line {
             mirDropped(mirValue(ret)?)
         }
+        mirGivenUp(given)
+        mirCleanup(mirInside.defers)?
         mirInside.exits = mirJoined(mirEnd(MJump, 0), mirInside.exits)
         mirLost()
         return
@@ -546,6 +591,7 @@ func mirReturn() -> !void {
             }
         }
     }
+    mirGivenUp(given)
     mirCleanup(0)?
     mirMake(MRet, Void, x, 0)
     mirLost()
@@ -553,6 +599,7 @@ func mirReturn() -> !void {
 
 func mirFail() -> !void {
     let ret = funcs[currentFn].result
+    let given = givenCount
     let out = mirLeaf(MOut, MirPtr, 0)
     if typed(ret) {
         mirTypedFail(ret)?
@@ -560,6 +607,7 @@ func mirFail() -> !void {
         let x = mirValue(I32)?
         mirStoreTo(out, 0, I32, mirConvert(mirScalar(x), x.ty, I32))
     }
+    mirGivenUp(given)
     mirCleanup(0)?
     mirMake(MRet, Void, 0, 0)
     mirLost()

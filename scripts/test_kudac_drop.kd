@@ -1,0 +1,1434 @@
+#!/usr/bin/env -S kuda run
+
+// The calls of `drop` at the end of a scope. A local whose type is a linear
+// struct or enum with a method named drop is dropped where its scope ends, if
+// the program has not given its value away. Supply the standalone compiler.
+//
+// Each program opens values with a number, and prints when one is opened, used
+// and dropped. It is built with --mir=off and with --mir=verify, and both must
+// print the same. It must also build for darwin/arm64 and windows/amd64. The
+// variable KUDA_ARM64_RUNNER may hold the path of a program that runs
+// Linux/arm64 programs, such as an emulator. The suite then runs each program
+// for linux/arm64 too, also both ways.
+//
+// The suite goes on after a failure, so that it shows every row that fails.
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+// The program that runs Linux/arm64 programs, or empty, and how many ran.
+var runner: str
+
+var emulated: usize
+
+var passed: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func save(file: str, data: str) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func check(source: str) -> i32 uses /proc:exec {
+    let args: [5]str = ["-i", "PATH=", compiler, "check", source]
+    return run("/usr/bin/env", args)
+}
+
+func build(way: str, platform: str, source: str, out: str) -> i32 uses /proc:exec, /fs:rw {
+    fs.unlink(out)
+    let args: [9]str = ["-i", "PATH=", compiler, "build", way, platform, "-o", out, source]
+    return run("/usr/bin/env", args)
+}
+
+// Run out through a shell that joins both outputs, on the runner if it is not
+// empty.
+func start(out: str, on: str) -> i32 uses /proc:exec {
+    let args: [4]str = ["-c", "cd \"$0\" && \"$@\" 2>&1", folder, out]
+    if on == "" {
+        return run("/bin/sh", args)
+    }
+    let other: [5]str = [args[0], args[1], args[2], on, out]
+    emulated += 1
+    return run("/bin/sh", other)
+}
+
+// The program at source ends with this status and prints want. The text want
+// has no line end after the last line.
+func behaves(name: str, source: str, status: i32, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    if check(source) != 0 {
+        eprintln("FAIL {}: check refused it: [{}]", name, text())
+        return false
+    }
+    let out = path("program")
+    let platforms: [4]str = ["--platform=linux/amd64", "--platform=linux/arm64", "--platform=darwin/arm64", "--platform=windows/amd64"]
+    let ways: [2]str = ["--mir=off", "--mir=verify"]
+    for i, platform in platforms {
+        if i == 1 && runner == "" {
+            continue
+        }
+        for way in ways {
+            if build(way, platform, source, out) != 0 {
+                eprintln("FAIL {}: no build with {} {}: [{}]", name, platform, way, text())
+                return false
+            }
+            if i > 1 {
+                continue
+            }
+            var on = ""
+            if i == 1 {
+                on = runner
+            }
+            let rc = start(out, on)
+            if rc != status || text().trim() != want.trim() {
+                eprintln("FAIL {}: {} {} ended with status {}; output [{}], expected [{}]", name, platform, way, rc, text(), want)
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func count(name: str, ok: bool) uses /io/stdout:wo {
+    if ok {
+        println("PASS {}", name)
+        passed += 1
+    } else {
+        failed += 1
+    }
+}
+
+// A type with a drop method, a function that makes a value and one that takes
+// it. The rest of the program follows.
+func program(rest: str) -> str {
+    return cat("""
+        pkg main
+
+        linear struct Handle { id: i32 }
+
+        func open(id: i32) -> Handle uses /io/stdout:wo {
+            println("open {}", id)
+            return Handle.{ id: id }
+        }
+
+        func (self: &mut Handle) drop() uses /io/stdout:wo {
+            println("drop {}", self.id)
+        }
+
+        func consume(h: Handle) uses /io/stdout:wo {
+            println("consume {}", h.id)
+        }
+
+        """, rest)
+}
+
+func ends(name: str, source: str, status: i32, want: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let src = path("src/program.kd")
+    count(name, save(src, source) && behaves(name, src, status, want))
+    used = mark
+}
+
+func prints(name: str, rest: str, want: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    ends(name, program(rest), 0, want)
+    used = mark
+}
+
+// check and build refuse the program with this text.
+func refused(name: str, reason: str, source: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let src = path("src/program.kd")
+    var ok = save(src, source)
+    if ok && (check(src) != 1 || !str.contains(text(), reason)) {
+        eprintln("FAIL {}: check did not report {}: [{}]", name, reason, text())
+        ok = false
+    }
+    if ok && (build("--mir=off", "--platform=linux/amd64", src, path("program")) <= 0 || !str.contains(text(), reason) || fs.exists(path("program"))) {
+        eprintln("FAIL {}: build did not report {}: [{}]", name, reason, text())
+        ok = false
+    }
+    count(name, ok)
+    used = mark
+}
+
+func scopes() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    prints("the end of a function drops the newest first", """
+        func inner() -> i32 uses /io/stdout:wo {
+            let h = open(3)
+            println("inner")
+            return 7
+        }
+
+        func nothing() uses /io/stdout:wo {
+            let h = open(4)
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let a = open(1)
+            let b = open(2)
+            let n = inner()
+            nothing()
+            println("body {} {} {}", a.id, b.id, n)
+            return 0
+        }
+        """, """
+        open 1
+        open 2
+        open 3
+        inner
+        drop 3
+        open 4
+        drop 4
+        body 1 2 7
+        drop 2
+        drop 1
+        """)
+    prints("a loop body drops at the end of each round", """
+        func main() -> i32 uses /io/stdout:wo {
+            for i in 0..2 {
+                let h = open(10 + i)
+                println("round {}", h.id)
+            }
+            var n: i32 = 20
+            while n < 22 {
+                let h = open(n)
+                n += 1
+            }
+            let xs: [2]i32 = [30, 31]
+            for x in xs {
+                let h = open(x)
+            }
+            println("end")
+            return 0
+        }
+        """, """
+        open 10
+        round 10
+        drop 10
+        open 11
+        round 11
+        drop 11
+        open 20
+        drop 20
+        open 21
+        drop 21
+        open 30
+        drop 30
+        open 31
+        drop 31
+        end
+        """)
+    prints("a branch and a match arm drop their own locals", """
+        func pick(k: i32) uses /io/stdout:wo {
+            let a = open(k)
+            if k == 1 {
+                let h = open(10)
+                println("then")
+            } else if k == 2 {
+                let h = open(20)
+                println("else if")
+            } else {
+                let h = open(30)
+                println("else")
+            }
+            match k {
+                1 => {
+                    let h = open(11)
+                    println("arm")
+                },
+                _ => println("no arm"),
+            }
+            let n: i32 = match k {
+                2 => {
+                    let h = open(22)
+                    h.id + 1
+                },
+                _ => 0,
+            }
+            println("n {}", n)
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            for k in 1..4 {
+                pick(k)
+            }
+            return 0
+        }
+        """, """
+        open 1
+        open 10
+        then
+        drop 10
+        open 11
+        arm
+        drop 11
+        n 0
+        drop 1
+        open 2
+        open 20
+        else if
+        drop 20
+        no arm
+        open 22
+        drop 22
+        n 23
+        drop 2
+        open 3
+        open 30
+        else
+        drop 30
+        no arm
+        n 0
+        drop 3
+        """)
+}
+
+func exits() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    prints("return, break and continue leave the inner scope first", """
+        func early(k: i32) -> i32 uses /io/stdout:wo {
+            let a = open(1)
+            for i in 0..4 {
+                let b = open(10 + i)
+                if i == 0 {
+                    let c = open(20)
+                    continue
+                }
+                if i == k {
+                    break
+                }
+                if true {
+                    let d = open(30)
+                    if k == 9 {
+                        return a.id + b.id + d.id
+                    }
+                }
+                println("round {}", i)
+            }
+            println("tail")
+            return a.id
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let x = early(2)
+            println("got {}", x)
+            let y = early(9)
+            println("got {}", y)
+            return 0
+        }
+        """, """
+        open 1
+        open 10
+        open 20
+        drop 20
+        drop 10
+        open 11
+        open 30
+        drop 30
+        round 1
+        drop 11
+        open 12
+        drop 12
+        tail
+        drop 1
+        got 1
+        open 1
+        open 10
+        open 20
+        drop 20
+        drop 10
+        open 11
+        open 30
+        drop 30
+        drop 11
+        drop 1
+        got 42
+        """)
+    prints("the result of return is computed before the drops", """
+        linear struct Guard { p: &mut i64 }
+
+        func (g: &mut Guard) drop() {
+            *g.p = *g.p + 100
+        }
+
+        func before(n: &mut i64) -> i64 {
+            let g = Guard.{ p: n }
+            return *g.p + 1
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            var n: i64 = 5
+            let r = before(&mut n)
+            println("{} {}", r, n)
+            return 0
+        }
+        """, "6 105")
+    prints("fail and ? drop every scope that they leave", """
+        func bad(n: i32) -> !i32 {
+            if n > 1 {
+                fail 5
+            }
+            return n
+        }
+
+        func work(n: i32) -> !i32 uses /io/stdout:wo {
+            let a = open(1)
+            if true {
+                let b = open(2)
+                let v = bad(n)?
+                println("v {}", v)
+                if n == 0 {
+                    let c = open(3)
+                    fail 6
+                }
+            }
+            println("tail")
+            return n
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            for n in 0..3 {
+                let r = work(n)
+                println("err {}", r.err)
+            }
+            return 0
+        }
+        """, """
+        open 1
+        open 2
+        v 0
+        open 3
+        drop 3
+        drop 2
+        drop 1
+        err 6
+        open 1
+        open 2
+        v 1
+        drop 2
+        tail
+        drop 1
+        err 0
+        open 1
+        open 2
+        drop 2
+        drop 1
+        err 5
+        """)
+    prints("one order with defer and errdefer", """
+        func work(bad: bool) -> !i32 uses /io/stdout:wo {
+            defer println("defer 1")
+            let a = open(1)
+            errdefer println("errdefer {}", a.id)
+            defer println("defer 2")
+            let b = open(2)
+            defer println("defer {}", b.id + 1)
+            if bad {
+                fail 4
+            }
+            return 0
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            println("err {}", work(true).err)
+            println("err {}", work(false).err)
+            return 0
+        }
+        """, """
+        err open 1
+        open 2
+        defer 3
+        drop 2
+        defer 2
+        errdefer 1
+        drop 1
+        defer 1
+        4
+        err open 1
+        open 2
+        defer 3
+        drop 2
+        defer 2
+        drop 1
+        defer 1
+        0
+        """)
+    prints("the body of a defer has a scope of its own", """
+        func work(k: i32) -> i32 uses /io/stdout:wo {
+            defer println("outer")
+            defer {
+                let g = open(50 + k)
+                defer println("inner {}", g.id)
+            }
+            let h = open(k)
+            if k == 1 {
+                return h.id
+            }
+            println("tail")
+            return 0
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            println("got {}", work(1))
+            println("got {}", work(2))
+            return 0
+        }
+        """, """
+        got open 1
+        drop 1
+        open 51
+        inner 51
+        drop 51
+        outer
+        1
+        got open 2
+        tail
+        drop 2
+        open 52
+        inner 52
+        drop 52
+        outer
+        0
+        """)
+}
+
+func moves() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    prints("a value that was passed, returned or assigned", """
+        func pass(h: Handle) -> Handle uses /io/stdout:wo {
+            println("pass {}", h.id)
+            return h
+        }
+
+        func make(id: i32) -> Handle uses /io/stdout:wo {
+            let h = open(id)
+            return h
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let a = open(1)
+            consume(a)
+            println("after consume")
+            let b = pass(make(2))
+            let c = b
+            println("after let {}", c.id)
+            var d = open(3)
+            consume(d)
+            d = open(4)
+            println("after assignment {}", d.id)
+            return 0
+        }
+        """, """
+        open 1
+        consume 1
+        drop 1
+        after consume
+        open 2
+        pass 2
+        after let 2
+        open 3
+        consume 3
+        drop 3
+        open 4
+        after assignment 4
+        drop 4
+        drop 2
+        """)
+    prints("a value in a tuple", """
+        func both() -> (Handle, Handle) uses /io/stdout:wo {
+            let a = open(1)
+            let b = open(2)
+            return (a, b)
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let (a, b) = both()
+            println("got {} {}", a.id, b.id)
+            consume(a)
+            let (_, n) = (open(3), 5)
+            println("end {}", n)
+            return 0
+        }
+        """, """
+        open 1
+        open 2
+        got 1 2
+        consume 1
+        drop 1
+        open 3
+        end 5
+        drop 3
+        drop 2
+        """)
+    prints("a value in an enum, a struct and an optional is not followed", """
+        enum Slot { Empty, Full(Handle) }
+
+        struct Holder { h: Handle, n: i32 }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let before = open(9)
+            let a = open(1)
+            let s = Slot.Full(a)
+            match s {
+                .Full(x) => println("full {}", x.id),
+                .Empty => println("empty"),
+            }
+            let b = open(2)
+            let k = Holder.{ h: b, n: 1 }
+            let o: ?Handle = some(open(3))
+            println("end {} {}", k.h.id, o.has_val)
+            consume(k.h)
+            return 0
+        }
+        """, """
+        open 9
+        open 1
+        full 1
+        open 2
+        open 3
+        end 2 true
+        consume 2
+        drop 2
+        drop 9
+        """)
+    prints("a value that was sent on a channel", """
+        linear enum Token { Red, Blue }
+
+        func (t: Token) drop() uses /io/stdout:wo {
+            println("drop token {}", t as i32)
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let c = chan<Token>(2)
+            let a = Token.Blue
+            let b = Token.Red
+            c <- a
+            println("sent")
+            let got = <-c
+            println("got {}", got as i32)
+            return 0
+        }
+        """, """
+        sent
+        got 1
+        drop token 1
+        drop token 0
+        """)
+    prints("a value that only one path moved", """
+        func work(k: i32) -> i32 uses /io/stdout:wo {
+            let h = open(k)
+            if k == 1 {
+                consume(h)
+                return 1
+            }
+            if k == 2 {
+                return 2
+            }
+            for i in 0..3 {
+                if i == 1 && k == 3 {
+                    consume(h)
+                    return 3
+                }
+            }
+            if k == 4 {
+                consume(h)
+            } else {
+                println("other")
+                consume(h)
+            }
+            println("tail")
+            return 0
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            for k in 1..6 {
+                let r = work(k)
+                println("got {}", r)
+            }
+            return 0
+        }
+        """, """
+        open 1
+        consume 1
+        drop 1
+        got 1
+        open 2
+        drop 2
+        got 2
+        open 3
+        consume 3
+        drop 3
+        got 3
+        open 4
+        consume 4
+        drop 4
+        tail
+        got 0
+        open 5
+        other
+        consume 5
+        drop 5
+        tail
+        got 0
+        """)
+    prints("a call takes its arguments when it starts", """
+        func two(h: Handle, n: i32) uses /io/stdout:wo {
+            println("two {} {}", h.id, n)
+        }
+
+        func bad(n: i32) -> !i32 {
+            if n > 1 {
+                fail 4
+            }
+            return n
+        }
+
+        func work(n: i32) -> !void uses /io/stdout:wo {
+            let h = open(n)
+            two(h, bad(n)?)
+            println("after")
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let a = work(1)
+            println("err {}", a.err)
+            let b = work(2)
+            println("err {}", b.err)
+            return 0
+        }
+        """, """
+        open 1
+        two 1 1
+        drop 1
+        after
+        err 0
+        open 2
+        drop 2
+        err 4
+        """)
+}
+
+func owners() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    prints("a function drops its parameters after its locals", """
+        func take(a: Handle, n: i32, b: Handle) -> i32 uses /io/stdout:wo {
+            let c = open(9)
+            println("take {} {}", a.id, b.id)
+            if n == 0 {
+                return 5
+            }
+            consume(b)
+            return a.id
+        }
+
+        func leaf(h: Handle, n: i32) -> i32 {
+            if n == 0 { return n }
+            return h.id
+        }
+
+        func unused(_: Handle) {}
+
+        func main() -> i32 uses /io/stdout:wo {
+            let x = take(open(1), 0, open(2))
+            println("got {}", x)
+            let y = take(open(3), 1, open(4))
+            println("got {}", y)
+            let z = leaf(open(5), 0) + leaf(open(6), 1)
+            println("got {}", z)
+            unused(open(7))
+            return 0
+        }
+        """, """
+        open 1
+        open 2
+        open 9
+        take 1 2
+        drop 9
+        drop 2
+        drop 1
+        got 5
+        open 3
+        open 4
+        open 9
+        take 3 4
+        consume 4
+        drop 4
+        drop 9
+        drop 3
+        got 3
+        open 5
+        drop 5
+        open 6
+        drop 6
+        got 6
+        open 7
+        drop 7
+        """)
+    prints("a result that nobody names", """
+        func maybe(id: i32) -> !Handle uses /io/stdout:wo {
+            if id < 0 {
+                fail 3
+            }
+            return open(id)
+        }
+
+        func work(k: i32) -> !void uses /io/stdout:wo {
+            maybe(k)?
+            println("after ?")
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            open(1)
+            println("after the statement")
+            let _ = open(2)
+            println("after let _")
+            match 7 {
+                7 => open(3),
+                _ => open(4),
+            }
+            println("after the arm")
+            let a = work(5)
+            let b = work(-5)
+            println("end {} {}", a.err, b.err)
+            return 0
+        }
+        """, """
+        open 1
+        drop 1
+        after the statement
+        open 2
+        after let _
+        open 3
+        drop 3
+        after the arm
+        open 5
+        drop 5
+        after ?
+        end 0 3
+        drop 2
+        """)
+    prints("the name of a value in a match on a result", """
+        func maybe(id: i32) -> !Handle uses /io/stdout:wo {
+            if id > 90 {
+                fail 3
+            }
+            return open(id)
+        }
+
+        func work(k: i32) -> i32 uses /io/stdout:wo {
+            let n = match maybe(k) {
+                .Ok(h) => h.id + 1,
+                _ => 0,
+            }
+            match maybe(k + 1) {
+                .Ok(h) => consume(h),
+                _ => println("none"),
+            }
+            match maybe(k + 2) {
+                .Ok(h) => {
+                    println("arm {}", h.id)
+                    if k > 10 {
+                        return n
+                    }
+                },
+                _ => {},
+            }
+            let last = match maybe(k + 3) {
+                .Ok(h) => h,
+                _ => open(99),
+            }
+            println("last {}", last.id)
+            return n
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            println("got {}", work(1))
+            println("got {}", work(20))
+            println("got {}", work(100))
+            return 0
+        }
+        """, """
+        got open 1
+        drop 1
+        open 2
+        consume 2
+        drop 2
+        open 3
+        arm 3
+        drop 3
+        open 4
+        last 4
+        drop 4
+        2
+        got open 20
+        drop 20
+        open 21
+        consume 21
+        drop 21
+        open 22
+        arm 22
+        drop 22
+        21
+        got none
+        open 99
+        last 99
+        drop 99
+        0
+        """)
+    prints("a call of drop in the program does not replace the one of the scope", """
+        func main() -> i32 uses /io/stdout:wo {
+            var h = open(1)
+            h.drop()
+            println("end")
+            return 0
+        }
+        """, """
+        open 1
+        drop 1
+        end
+        drop 1
+        """)
+    prints("a value inside a larger expression is not dropped", """
+        func main() -> i32 uses /io/stdout:wo {
+            println("id {}", open(1).id)
+            let h = open(2)
+            println("end")
+            return 0
+        }
+        """, """
+        id open 1
+        1
+        open 2
+        end
+        drop 2
+        """)
+}
+
+func types() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    ends("a drop method that takes its receiver by value", """
+        pkg main
+
+        linear struct Handle { id: i32 }
+
+        func open(id: i32) -> Handle uses /io/stdout:wo {
+            println("open {}", id)
+            return Handle.{ id: id }
+        }
+
+        func (h: Handle) drop() uses /io/stdout:wo {
+            println("drop {}", h.id)
+        }
+
+        func work(k: i32) -> i32 uses /io/stdout:wo {
+            let a = open(1)
+            for i in 0..3 {
+                let b = open(10 + i)
+                if i == k {
+                    return i
+                }
+            }
+            return 7
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let r = work(1)
+            println("got {}", r)
+            let h = open(3)
+            h.drop()
+            println("end")
+            return 0
+        }
+        """, 0, """
+        open 1
+        open 10
+        drop 10
+        open 11
+        drop 11
+        drop 1
+        got 1
+        open 3
+        drop 3
+        end
+        """)
+    ends("drop methods of impl blocks, enums, and generic, large and empty types", """
+        pkg main
+
+        linear struct Block { id: i32 }
+
+        impl Block {
+            func drop(self: &mut Self) uses /io/stdout:wo {
+                println("drop block {}", self.id)
+            }
+
+            func close(self: Self) uses /io/stdout:wo {
+                println("close block {}", self.id)
+            }
+        }
+
+        linear enum Door { Open(i32), Shut }
+
+        func (d: &Door) drop() uses /io/stdout:wo {
+            match *d {
+                .Open(n) => println("drop door {}", n),
+                .Shut => println("drop shut door"),
+            }
+        }
+
+        linear enum Mode { Read, Write }
+
+        func (m: &mut Mode) drop() uses /io/stdout:wo {
+            println("drop mode")
+        }
+
+        linear struct Own<T> { v: T, id: i32 }
+
+        func (o: &mut Own<T>) drop() uses /io/stdout:wo {
+            println("drop own {} {}", o.v, o.id)
+        }
+
+        linear struct Large { bytes: [400]u8, id: i32 }
+
+        func (l: &Large) drop() uses /io/stdout:wo {
+            println("drop large {} {}", l.bytes[399], l.id)
+        }
+
+        linear struct Empty {}
+
+        func (e: &Empty) drop() uses /io/stdout:wo {
+            println("drop empty")
+        }
+
+        func keep<T>(x: T) -> T {
+            return x
+        }
+
+        func sink<T>(x: T) {}
+
+        func main() -> i32 uses /io/stdout:wo {
+            let a = Block.{ id: 1 }
+            let b = Block.{ id: 2 }
+            b.close()
+            let c = Door.Open(3)
+            let d = Door.Shut
+            let e = Mode.Write
+            let f: Own<bool> = Own.{ v: true, id: 4 }
+            let g = keep(f)
+            var h: Large
+            h.bytes[399] = 8
+            h.id = 5
+            let i = Empty.{}
+            sink(Block.{ id: 6 })
+            println("end {}", g.id)
+            return 0
+        }
+        """, 0, """
+        close block 2
+        drop block 2
+        drop block 6
+        end 4
+        drop empty
+        drop large 8 5
+        drop own true 4
+        drop mode
+        drop shut door
+        drop door 3
+        drop block 1
+        """)
+    prints("a function that calls itself", """
+        func down(n: i32) -> i32 uses /io/stdout:wo {
+            let h = open(n)
+            if n == 0 { return n }
+            return down(n - 1) + h.id
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            println("got {}", down(2))
+            return 0
+        }
+        """, """
+        got open 2
+        open 1
+        open 0
+        drop 0
+        drop 1
+        drop 2
+        3
+        """)
+}
+
+func tasks() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    prints("a branch of par drops its locals before the group ends", """
+        func work(id: i32) uses /io/stdout:wo {
+            let h = open(id)
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let outer = open(1)
+            par {
+                {
+                    let h = open(2)
+                    println("branch {}", h.id)
+                }
+            }
+            println("joined")
+            par {
+                work(3)
+            }
+            let given = open(4)
+            par {
+                consume(given)
+            }
+            println("end")
+            return 0
+        }
+        """, """
+        open 1
+        open 2
+        branch 2
+        drop 2
+        joined
+        open 3
+        drop 3
+        open 4
+        consume 4
+        drop 4
+        end
+        drop 1
+        """)
+    prints("the task of a branch runs drop", """
+        linear struct Signal { to: chan<i32>, id: i32 }
+
+        func (s: &mut Signal) drop() {
+            s.to <- s.id
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let done = chan<i32>(1)
+            par {
+                {
+                    let a = Signal.{ to: done, id: 1 }
+                }
+                {
+                    let b = Signal.{ to: done, id: 2 }
+                }
+                {
+                    let sum = <-done + <-done
+                    println("sum {}", sum)
+                }
+            }
+            return 0
+        }
+        """, "sum 3")
+    prints("the body of a closure", """
+        func with(f: &func(i32) -> i32 uses /io/stdout:wo) -> i32 uses /io/stdout:wo {
+            return f(5)
+        }
+
+        func give(f: func(Handle) -> i32 uses /io/stdout:wo) -> i32 uses /io/stdout:wo {
+            return f(open(8))
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let base = 10
+            let x = with(|n: i32| {
+                let h = open(n)
+                println("in {}", h.id)
+                return h.id + base
+            })
+            println("got {}", x)
+            let y = give(|h: Handle| h.id * 2)
+            println("got {}", y)
+            let z = give(consumer)
+            println("got {}", z)
+            return 0
+        }
+
+        func consumer(h: Handle) -> i32 uses /io/stdout:wo {
+            consume(h)
+            return 3
+        }
+        """, """
+        open 5
+        in 5
+        drop 5
+        got 15
+        open 8
+        drop 8
+        got 16
+        open 8
+        consume 8
+        drop 8
+        got 3
+        """)
+}
+
+func early() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let body = """
+        func work() uses /io/stdout:wo {
+            let h = open(2)
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let h = open(1)
+            work()
+            STOP
+            return 0
+        }
+        """
+    ends("os.exit drops nothing", program(replaced(body, "os.exit(3)")), 3, "open 1\nopen 2\ndrop 2")
+    ends("a failed assert drops nothing", program(replaced(body, "assert(h.id == 2)")), 70, "open 1\nopen 2\ndrop 2\nsrc/program.kd:24: assertion failed: h.id == 2")
+    ends("panic drops nothing", program(replaced(body, "panic(\"stop\")")), 70, "open 1\nopen 2\ndrop 2\nsrc/program.kd:24: panic: stop")
+    used = mark
+}
+
+// The text s with this statement in the place of STOP.
+func replaced(s: str, statement: str) -> str {
+    var i: usize = 0
+    while s[i..i + 4] != "STOP" {
+        i += 1
+    }
+    return cat(s[0..i], cat(statement, s[i + 4..s.len]))
+}
+
+// The checker does not follow a linear value of another package, so a program
+// can move it on one path only, and assign over a live one.
+func imported() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let name = "a value of a type of another package"
+    let mark = used
+    let vault = """
+        pkg vault
+
+        linear struct Handle { id: i32 }
+
+        func Open(id: i32) -> Handle uses /io/stdout:wo {
+            println("open {}", id)
+            return Handle.{ id: id }
+        }
+
+        func (self: &mut Handle) drop() uses /io/stdout:wo {
+            println("drop {}", self.id)
+        }
+
+        func Consume(h: Handle) uses /io/stdout:wo {
+            println("consume {}", h.id)
+        }
+        """
+    let first = """
+        pkg main
+
+        import "example.com/app/vault"
+
+        func onePath(c: bool) uses /io/stdout:wo {
+            let h = vault.Open(1)
+            if c {
+                vault.Consume(h)
+            }
+            println("end of one path")
+        }
+
+        func again() uses /io/stdout:wo {
+            var h = vault.Open(2)
+            h = vault.Open(3)
+            println("have {}", h.id)
+        }
+
+        func rounds() uses /io/stdout:wo {
+            var h = vault.Open(10)
+            for i in 0..3 {
+                if i == 1 {
+                    vault.Consume(h)
+                    h = vault.Open(11)
+                    continue
+                }
+                if i == 2 {
+                    vault.Consume(h)
+                    break
+                }
+            }
+            println("end of rounds")
+        }
+
+        func chosen(c: bool) -> vault.Handle uses /io/stdout:wo {
+            let a = vault.Open(20)
+            let b = vault.Open(21)
+            return if c { a } else { b }
+        }
+
+        func also(c: bool) uses /io/stdout:wo {
+            let h = vault.Open(30)
+            if c && eats(h) {
+                println("eaten")
+            }
+        }
+
+        func eats(h: vault.Handle) -> bool {
+            return true
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            onePath(true)
+            onePath(false)
+            again()
+            rounds()
+            let r = chosen(true)
+            println("chosen {}", r.id)
+            also(true)
+            also(false)
+            return 0
+        }
+        """
+    let want = """
+        open 1
+        consume 1
+        drop 1
+        end of one path
+        open 1
+        end of one path
+        drop 1
+        open 2
+        open 3
+        drop 2
+        have 3
+        drop 3
+        open 10
+        consume 10
+        drop 10
+        open 11
+        consume 11
+        drop 11
+        end of rounds
+        open 20
+        open 21
+        drop 21
+        chosen 20
+        open 30
+        drop 30
+        eaten
+        open 30
+        drop 30
+        drop 20
+        """
+    let make: [3]str = ["-p", path("app/vault"), path("app/first")]
+    let saved = run("/bin/mkdir", make) == 0 && save(path("app/kuda.toml"), "[package]\nname = \"app\"\nmodule = \"example.com/app\"\nedition = \"2026\"\n") && save(path("app/vault/vault.kd"), vault) && save(path("app/first/first.kd"), first)
+    count(name, saved && behaves(name, path("app/first"), 0, want))
+    used = mark
+}
+
+func refusals() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let reason = "a method drop with a parameter or a result for the linear type Handle"
+    refused("a drop method with a parameter", reason, """
+        pkg main
+
+        linear struct Handle { id: i32 }
+
+        func (h: &mut Handle) drop(n: i32) {}
+
+        func main() -> i32 {
+            let h = Handle.{ id: 1 }
+            return 0
+        }
+        """)
+    refused("a drop method with a result", reason, """
+        pkg main
+
+        linear struct Handle { id: i32 }
+
+        func (h: &mut Handle) drop() -> i32 {
+            return h.id
+        }
+
+        func main() -> i32 {
+            let h = Handle.{ id: 1 }
+            return 0
+        }
+        """)
+    refused("a right that only drop needs", "KD4201", """
+        pkg main
+
+        linear struct Handle { id: i32 }
+
+        func (h: &mut Handle) drop() uses /io/stdout:wo {
+            println("drop {}", h.id)
+        }
+
+        func main() -> i32 {
+            let h = Handle.{ id: 1 }
+            return 0
+        }
+        """)
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_drop path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    runner = os.env("KUDA_ARM64_RUNNER") ?? ""
+    let mk: [3]str = ["-d", "-t", "kudac-drop.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    let make: [1]str = [path("src")]
+    if run("/bin/mkdir", make) != 0 {
+        eprintln("FAIL creating a folder")
+        return 1
+    }
+    scopes()
+    exits()
+    moves()
+    owners()
+    types()
+    tasks()
+    early()
+    imported()
+    refusals()
+    println("{} passed, {} failed", passed, failed)
+    if runner != "" {
+        println("{} programs for linux/arm64 ran", emulated)
+    }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || failed != 0 {
+        return 1
+    }
+    return 0
+}

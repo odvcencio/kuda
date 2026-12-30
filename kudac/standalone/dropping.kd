@@ -1,0 +1,405 @@
+pkg main
+
+// The calls of `drop` that no program writes. A local whose type is linear
+// and has a method named drop is dropped where its scope ends, unless the
+// program has given its value away.
+//
+// The declaration of such a local puts an entry in `defers`, as if a `defer`
+// stood there. So every way out of a scope drops it in one order with the
+// defer statements of the scope: see cleanup in statement.kd.
+//
+// The program gives a value away when it names the local alone where a value
+// is wanted: as an argument, as a result, or as a part of a new value. A call
+// takes its arguments when it starts, so a `?` in a later argument still drops
+// the earlier ones. A local that some statement can give away has a flag in
+// the frame: 1 while it holds its value and 0 afterwards.
+const DropTag: usize = 0x100000000
+
+// For each local: 0 if its scope does not drop it, 1 if every way out does,
+// or else the slot of its flag.
+var ownedIn: [8192]usize
+
+// The locals whose values an unfinished expression has taken.
+var givenLocals: [256]usize
+
+var givenCount: usize
+
+// 1 plus the declaration of the drop method of each type, or 1 if the type
+// has none. 0 until someone asks.
+var dropOf: [16384]usize
+
+// The tokens of a call `drop()` that belong to the declaration or statement at
+// token `at`. An error or a replay stop in the call shows that line.
+struct DropSite {
+    at: usize,
+    open: usize,
+}
+
+var dropSites: [16384]DropSite
+
+var dropSiteCount: usize
+
+// The method that a scope calls for a value of type t, or 0.
+func dropMethod(t: usize) -> usize {
+    let k = types[t].kind
+    if (k != Record && k != Union && k != Enum) || !decls[types[t].decl].owned {
+        return 0
+    }
+    if dropOf[t] == 0 {
+        dropOf[t] = method(t, "drop") + 1
+    }
+    return dropOf[t] - 1
+}
+
+// A scope passes nothing to the method and has no use for a result.
+func requireDrop(d: usize, t: usize, at: usize) {
+    var open = decls[d].start
+    while tokens[open].word != "(" {
+        open += 1
+    }
+    let close = tokens[open].mate
+    var n: usize = 0
+    for i in open + 1..close {
+        if mark(i) == ":" {
+            n += 1
+        }
+    }
+    // An impl block writes the receiver in the list.
+    if open == decls[d].receiver && n != 0 {
+        n -= 1
+    }
+    if n != 0 || (mark(close + 1) == "->" && mark(close + 2) != "void") {
+        errorAt(at, join("a method drop with a parameter or a result for the linear type ", typeName(t), " (the end of a scope calls drop with nothing and uses no result)"))
+    }
+}
+
+// The scope of local id drops it from here on. A method `drop` that takes its
+// receiver by value does not drop that receiver again.
+func own(id: usize) {
+    let t = temporary[id].ty
+    let d = dropMethod(t)
+    if d == 0 || (id == 1 && funcs[currentFn].decl == d) {
+        return
+    }
+    requireDrop(d, t, temporary[id].name)
+    pushDrop(id)
+    ownedIn[id] = 1
+    if givenLater(id) {
+        ownedIn[id] = slot(8)
+        setFlag(id, 1)
+    }
+}
+
+func pushDrop(id: usize) {
+    if ndef == defers.len {
+        full(pos, ndef, "active defer statements and values with drop")
+    }
+    defers[ndef] = DropTag + id
+    ndef += 1
+}
+
+func ownParameters(f: usize) {
+    if decls[funcs[f].decl].body == 0 {
+        return
+    }
+    for i in 0..funcs[f].args {
+        own(i + 1)
+    }
+}
+
+// Some token of the function after the declaration of local id can give its
+// value away. An address, a field and a method that takes a reference do not.
+func givenLater(id: usize) -> bool {
+    let name = temporary[id].name
+    if spelling(name) == "_" {
+        return false
+    }
+    let c = closureOf[currentFn]
+    var i = decls[funcs[currentFn].decl].body
+    var end = tokens[i].mate
+    if c != 0 {
+        end = closures[c].end
+    }
+    if name > i {
+        i = name + 1
+    }
+    while i < end {
+        if tokens[i].kind == 1 && tokens[i].word == tokens[name].word && givesAway(i, temporary[id].ty) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func givesAway(i: usize, t: usize) -> bool {
+    let before = mark(i - 1)
+    if before == "." || before == "&" || (before == "mut" && mark(i - 2) == "&") {
+        return false
+    }
+    if mark(i + 1) != "." {
+        return true
+    }
+    if mark(i + 3) != "(" {
+        return false
+    }
+    let m = method(t, mark(i + 2))
+    return m == 0 || !parameterRef(decls[m].receiver + 1)
+}
+
+// The value of type t that ends at token last is wanted by value. If it is the
+// whole of an owned local, the local is given away when givenUp runs.
+func giveValue(t: usize, last: usize) {
+    if (held & 3) != 1 || (held >> 2) > locals || ownedIn[held >> 2] == 0 {
+        return
+    }
+    let id = held >> 2
+    var i = last
+    while mark(i) == ")" {
+        i -= 1
+    }
+    // The arms of an `if` or a `match` have given their own values.
+    if temporary[id].ty != t || mark(i) == "}" {
+        return
+    }
+    if ownedIn[id] == 1 {
+        errorAt(last, "a use of a linear value that the compiler did not foresee")
+    }
+    if givenCount == givenLocals.len {
+        full(pos, givenCount, "linear values in one expression")
+    }
+    givenLocals[givenCount] = id
+    givenCount += 1
+}
+
+// The call or the store that takes the values above `first` runs now. The
+// pending operand stays as it is.
+func givenUp(first: usize) {
+    while givenCount > first {
+        givenCount -= 1
+        if reached() {
+            setFlag(givenLocals[givenCount], 0)
+        }
+    }
+}
+
+func setFlag(id: usize, live: usize) {
+    let kept = pend
+    let was = place
+    pend = constant(live)
+    storeAt(ownedIn[id], U64)
+    pend = kept
+    place = was
+}
+
+// Call the drop method of local id if it still holds its value.
+func dropLocal(id: usize) {
+    if !reached() {
+        return
+    }
+    drop()
+    var given: usize = 0
+    if ownedIn[id] != 1 {
+        compareNumber(inFrame(ownedIn[id]), 0, 8)
+        given = jump(4)
+    }
+    let end = codecCallEnd
+    let t = temporary[id].ty
+    pos = dropSite(temporary[id].name)
+    localPlace(id)
+    held = 0
+    invoke(dropMethod(t), t)
+    drop()
+    here(given)
+    codecCallEnd = end
+}
+
+func dropSite(at: usize) -> usize {
+    var i = dropSiteCount
+    while i > 0 {
+        i -= 1
+        if dropSites[i].at == at {
+            return dropSites[i].open
+        }
+    }
+    if dropSiteCount == dropSites.len {
+        full(at, dropSiteCount, "values with drop")
+    }
+    let from = tokens[at]
+    // The first token ends the source before it.
+    addToken(0, ";", from.line, from.from, from.to)
+    addToken(1, "drop", from.line, from.from, from.to)
+    let open = addToken(0, "(", from.line, from.from, from.to)
+    let close = addToken(0, ")", from.line, from.from, from.to)
+    tokens[open].mate = close
+    tokens[close].mate = open
+    for i in open - 2..close + 1 {
+        tokens[i].unit = from.unit
+    }
+    dropSites[dropSiteCount] = DropSite.{ at: at, open: open }
+    dropSiteCount += 1
+    return open
+}
+
+// The pending value of type t belongs to nobody after this statement or arm,
+// which starts at token from.
+func dropResult(from: usize, t: usize) {
+    if dropMethod(t) == 0 || !reached() || !freshResult(from) {
+        return
+    }
+    requireDrop(dropMethod(t), t, from)
+    loadValue(t)
+    let p = slot(types[t].size)
+    storeAt(p, t)
+    locals += 1
+    if locals == temporary.len {
+        full(from, locals - 1, "locals in one function")
+    }
+    temporary[locals] = Member.{ name: from, ty: t, offset: p }
+    candidateOf[locals] = 0
+    captured[locals] = false
+    noteOf[locals] = noteOf[locals - 1]
+    ownedIn[locals] = 1
+    pushDrop(locals)
+    cleanup(ndef - 1)
+    ndef -= 1
+    locals -= 1
+}
+
+// The expression between token `from` and pos makes a new value. A place, such
+// as `h` or `a[0]`, has an owner.
+func freshResult(from: usize) -> bool {
+    var first = from
+    var last = pos - 1
+    while mark(first) == "(" && tokens[first].mate == last {
+        first += 1
+        last -= 1
+    }
+    let end = mark(last)
+    return (end == ")" || end == "?" || end == "}") && mark(first) != "*" && mark(first) != "match"
+}
+
+// The owned local that the tokens from `from` to pos name alone, or 0.
+func ownedPlace(from: usize) -> usize {
+    if pos != from + 1 || (held & 3) != 1 || ownedIn[held >> 2] == 0 {
+        return 0
+    }
+    return held >> 2
+}
+
+// Local id gets the pending value of type t. The value is ready before the old
+// one is dropped.
+func replaceOwned(id: usize, t: usize, first: usize) {
+    let p = slot(types[t].size)
+    storeAt(p, t)
+    givenUp(first)
+    pushDrop(id)
+    cleanup(ndef - 1)
+    ndef -= 1
+    addr(p)
+    loadValue(t)
+}
+
+// The entries above depth belong to the names in the pattern of an arm, which
+// ends here with a value of type t, or with none if that is Void.
+func endOwned(depth: usize, t: usize) {
+    if ndef != depth && reached() {
+        keepValue(t, depth)
+    }
+    ndef = depth
+}
+
+// --- The same in the MIR builder ---
+// Here a flag is a variable. Where the builder knows its value, the call needs
+// no test, or there is no call.
+func mirOwn(id: usize) {
+    let t = temporary[id].ty
+    let d = dropMethod(t)
+    if d == 0 || (id == 1 && funcs[currentFn].decl == d) || mirHalted {
+        return
+    }
+    if mirAt(temporary[id].offset, t).kind == NVar && parameterRef(decls[d].receiver + 1) {
+        mirStop("the address of a variable")
+        return
+    }
+    pushDrop(id)
+    ownedIn[id] = 1
+    if givenLater(id) {
+        let v = mirVariable(U64)
+        ownedIn[id] = VarHome + v
+        mirWrite(v, mirNumberOf(1))
+    }
+}
+
+func mirGivenUp(first: usize) {
+    while givenCount > first {
+        givenCount -= 1
+        mirWrite(ownedIn[givenLocals[givenCount]] - VarHome, mirNumberOf(0))
+    }
+}
+
+func mirDropLocal(id: usize) -> !void {
+    if !mirGoesOn() {
+        return
+    }
+    var given: usize = 0
+    if ownedIn[id] != 1 {
+        let live = mirRead(ownedIn[id] - VarHome)
+        if mirIs(live, 0) {
+            return
+        }
+        if !mirIs(live, 1) {
+            let c = mirTest(mirPlain(mirCompare(5, live, mirNumberOf(0)), Bool))
+            given = c.b
+            mirOpen(c.a)
+        }
+    }
+    let t = temporary[id].ty
+    pos = dropSite(temporary[id].name)
+    held = 0
+    mirInvoke(dropMethod(t), mirAt(temporary[id].offset, t), t, 0)?
+    if given != 0 {
+        mirMeet(given)
+    }
+}
+
+// The counterpart of dropResult.
+func mirDropResult(from: usize, x: Node) -> !void {
+    let d = dropMethod(x.ty)
+    if d == 0 || !mirGoesOn() || !freshResult(from) {
+        return
+    }
+    let saved = pos
+    pos = dropSite(from)
+    held = 0
+    mirInvoke(d, x, x.ty, 0)?
+    pos = saved
+}
+
+// The counterpart of replaceOwned.
+func mirReplaceOwned(id: usize, x: Node, first: usize) -> !Node {
+    let y = mirApart(x)
+    mirGivenUp(first)
+    pushDrop(id)
+    mirCleanup(ndef - 1)?
+    ndef -= 1
+    return y
+}
+
+// A block that no call of drop can change: a copy, unless the place is new.
+func mirApart(x: Node) -> Node {
+    if !block(x.ty) || x.fresh || x.kind != NPlace {
+        return x
+    }
+    let y = mirInSlot(mirSlot(types[x.ty].size), x.ty)
+    mirPut(y, x, x.ty)
+    return y
+}
+
+// The counterpart of endOwned.
+func mirEndOwned(depth: usize) -> !void {
+    if ndef != depth && mirGoesOn() {
+        mirCleanup(depth)?
+    }
+    ndef = depth
+}

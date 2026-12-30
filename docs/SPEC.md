@@ -306,7 +306,7 @@ func main() uses /io/stdout:wo {
 
 A case of an error enum can carry data. Declare `BadDigit(usize)`, fail with `PortErr.BadDigit(i)`, and match with `PortErr.BadDigit(at) => ...`. [`stdlib/README.md`](../stdlib/README.md) has the rules for errors in library functions.
 
-**Clean-up.** `defer` runs a call or a block at the end of the enclosing block, for every way out of it. `errdefer` runs only when the function fails, and needs a function that can fail (`KD3205`). Several of them run in reverse order. Each round of a loop has its own list, which also runs before `continue` and `break`. A return value is computed before the clean-up runs.
+**Clean-up.** `defer` runs a call or a block at the end of the enclosing block, for every way out of it. `errdefer` runs only when the function fails, and needs a function that can fail (`KD3205`). Several of them run in reverse order, together with the calls of [`drop`](#5-memory). Each round of a loop has its own list, which also runs before `continue` and `break`. A return value is computed before the clean-up runs.
 
 **Order of evaluation.** The receiver comes first, then the arguments from left to right. Fields of a literal, elements of an array and slice bounds follow the order of the source. The right side of `&&`, `||`, `??` and the argument of `unwrap_or` run only when they are needed. The bounds of a range loop are computed once.
 
@@ -614,6 +614,40 @@ func main() -> i32 {
 ```
 
 Without the call of `Close`, the build stops with `KD3101`. A linear value inside an ordinary struct is not followed.
+
+**Clean-up with `drop`.** A `linear struct` or a `linear enum` can have a method named `drop`. A local of such a type needs no call like `Close`. If the program has not moved the value away, `drop` runs where the scope of the local ends:
+
+```kuda
+linear struct Lock {
+    id: i32,
+}
+
+func (l: &mut Lock) drop() uses /io/stdout:wo {
+    println("release {}", l.id)
+}
+
+func Acquire(id: i32) -> Lock uses /io/stdout:wo {
+    println("acquire {}", id)
+    return Lock.{ id: id }
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    let a = Acquire(1)
+    let b = Acquire(2)
+    println("work")
+    return 0
+}
+```
+
+It prints `acquire 1`, `acquire 2`, `work`, `release 2` and `release 1`.
+
+- The scope can be a function, a branch, an arm or one round of a loop. `drop` runs for every way out of it, like `defer`: also for `return`, `break`, `continue`, `fail` and `?`.
+- The newest value is dropped first. `defer`, `errdefer` and `drop` share this order. A return value is computed before.
+- A moved value belongs to its new owner. A function drops its parameters when it ends.
+- `drop` takes no parameter, returns nothing, and cannot allocate or panic (`KD3106`).
+- `os.exit`, `panic` and a failed `assert` end the program without a call of `drop`.
+
+The [compiler manual](../kudac/standalone/README.md#drop-a-linear-value-at-the-end-of-its-scope) lists the values that are not dropped.
 
 **Arenas.** An `arena` block takes a fixed amount of memory at its start and gives it back at its end, for every way out of the block:
 

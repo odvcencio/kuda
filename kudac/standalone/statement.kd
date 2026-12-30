@@ -32,8 +32,26 @@ func cleanup(depth: usize) {
         deferring = pos
     }
     let led = openStatement()
+    if ndef > depth {
+        runDeferred(depth)
+    }
+    closeStatement(led)
+    ndef = old
+    pos = saved
+    deferring = outer
+    scratchUsed |= busy
+}
+
+func runDeferred(depth: usize) {
+    // The body of a defer statement can hold entries of its own. The other
+    // ways out of this scope still need the ones that they overwrite.
+    let kept = defers
     while ndef > depth {
         ndef -= 1
+        if defers[ndef] >= DropTag {
+            dropLocal(defers[ndef] - DropTag)
+            continue
+        }
         pos = defers[ndef]
         var skip: usize = 0
         if tokens[pos - 1].word == "errdefer" {
@@ -50,12 +68,8 @@ func cleanup(depth: usize) {
         if skip != 0 {
             here(skip)
         }
+        defers = kept
     }
-    closeStatement(led)
-    ndef = old
-    pos = saved
-    deferring = outer
-    scratchUsed |= busy
 }
 
 func leave() {
@@ -133,6 +147,7 @@ func returnValue(failed: bool) {
         probeReturn(failed)
         return
     }
+    let given = givenCount
     let fallible = types[ret].kind == Result
     let expression = pos == closureStart
     var returnedResult = false
@@ -184,6 +199,7 @@ func returnValue(failed: bool) {
     } else if ret != Void && (!fallible || types[ret].elem != Void) {
         errorAt(pos - 1, "KD2016 missing return value")
     }
+    givenUp(given)
     let before = holdFacts()
     cleanup(0)
     if tracingProtocol != 0 {
@@ -203,6 +219,7 @@ func returnValue(failed: bool) {
 }
 
 func localDecl() {
+    let given = givenCount
     let name = pos
     ident()
     var t: usize = 0
@@ -229,6 +246,7 @@ func localDecl() {
         coerce(actual, t)
         off = home(name, t)
         store(placeOf(off, t, 0), t)
+        givenUp(given)
     } else {
         if t == 0 {
             errorAt(name, "KD2018 declaration requires a type or value")
@@ -258,6 +276,7 @@ func localDecl() {
     } else if view(t) {
         describeLength(locals, from, pos)
     }
+    own(locals)
 }
 
 func body() {
@@ -275,6 +294,7 @@ func body() {
             syntax()
         }
         let mark = frame
+        let given = givenCount
         let led = openStatement()
         if take("var") || take("let") {
             if namesTuple() {
@@ -284,6 +304,7 @@ func body() {
             }
         } else {
             statement()
+            givenUp(given)
             frame = mark
         }
         closeStatement(led)
@@ -314,7 +335,7 @@ func conditional() {
     }
     let to = pos
     test()
-    if tracingProtocol == 0 && expansion.depth != 0 && pend.kind == Truth && pend.index == 0 && returnsPlain(to) {
+    if tracingProtocol == 0 && expansion.depth != 0 && ndef == expansion.defers && pend.kind == Truth && pend.index == 0 && returnsPlain(to) {
         quickReturn()
         assume(from, to, false)
         return
@@ -629,6 +650,7 @@ func statement() {
         if pos == closureLast && closureLoose && t != Void {
             errorAt(start, "a value as the last expression of a closure: write return before it, or let _ = if nothing uses it")
         }
+        dropResult(start, t)
         return
     }
     if take("=") {
@@ -641,10 +663,20 @@ func statement() {
         storing(start)
         storedTo(pend.owner)
         let at = pos - 1
+        pos -= 1
+        let whole = ownedPlace(start)
+        pos += 1
+        let given = givenCount
         let dest = stash()
         let actual = value(t)
         coerce(actual, t)
+        if whole != 0 {
+            replaceOwned(whole, t, given)
+        }
         deposit(dest, t)
+        if whole != 0 {
+            setFlag(whole, 1)
+        }
         assigned(at, t, "")
         if tracingProtocol != 0 {
             protocolStore(start, at, at + 1, false)
@@ -697,6 +729,7 @@ func emitFunction(f: usize) {
     peak = 8
     locals = 0
     ndef = 0
+    givenCount = 0
     resultAt = 0
     tick = 0
     stashCount = 0
@@ -760,6 +793,7 @@ func emitFunction(f: usize) {
     if arm64 && promoted {
         loadPins()
     }
+    ownParameters(f)
     countEvent(0, 0, decls[d].name)
     if pos == 0 {
         runtimeFunction(f)
@@ -769,6 +803,9 @@ func emitFunction(f: usize) {
         body()
     }
     if reached() {
+        if ndef != 0 {
+            cleanup(0)
+        }
         if tracingProtocol != 0 {
             protocolMark("return", pos - 1)
         }

@@ -39,6 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A `linear struct` or `linear enum` with a method `drop` is dropped at the end of its scope. Before, the native compiler accepted such a program and never called `drop`, although the notes of 0.6.0 promise it. So a file that only `drop` closes stayed open, without a message. **Breaking** for a program that cleaned up in another way because `drop` did not run.
+  - `drop` runs for a local that still holds its value, for every way out of its scope: the end of a block or a loop round, `return`, `break`, `continue`, `fail` and `?`. The newest value goes first, in one order with `defer` and `errdefer`.
+  - A function drops its parameters. So a function such as `Close(l: Lock)` drops `l` when it ends.
+  - `os.exit`, `panic` and a failed `assert` call no `drop`. Neither does `--target=wasm32`. A value in a field, an array, an enum or an optional is not followed.
+  - `KD2415` refuses a method `drop` with a parameter or a result, if a local has its type. Such a program was accepted before.
+  - `main` needs the capabilities of `drop` (`KD4201`).
+  - A program without such a type has the same bytes as before.
+  - New suite `scripts/test_kudac_drop.kd`.
+- A `defer` inside the block of another `defer` took its place in the list. When the scope had two ways out, the second one ran the inner `defer` and not the outer block.
 - A constant is computed exactly, and it has to be a value of its type. Before, each of these built and gave another number without a message. **Breaking** for a program that relied on one of them:
   - With `const B = 3`, `const Half: i64 = -B / 2` was 9223372036854775806 and is -1. `-B < 0` was false and is true.
   - With `const Ones: u8 = ~0`, `const Wide: u32 = Ones` was 4294967295 and is 255. `const N: u8 = ~0 >> 4` was 255 and is 15.
