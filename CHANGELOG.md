@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `kuda explain-error` knows `KD2603`, `KD2604` and `KD2605` (`@derive`) and `KD5015` (`kuda audit`: a version that is neither a tag nor a commit). The compiler printed these four codes, and `explain-error` answered `unknown diagnostic code`. The advice for `KD1000` named a Go test of the retired compiler; it now says to install the compiler again.
 - `@constant_time` checks the statement that follows a `var` or `let` without a first value. The check skipped the first token of the next line, so `var x: u64` followed by `if secret != 0 { ... }` built without `KD4401`.
 - `kuda lock` now leaves `commit = ""` for the root package (`source = "root"`) so committing `kuda.lock` does not cause `KD5010` drift when root `HEAD` advances. Dependency git commits remain pinned as before.
 - `kuda lock` now ignores `.eusocia` directories (`lk_is_ignored_dir` in `kudac/standalone/lock.kd`).
