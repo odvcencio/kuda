@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `kuda targets` and `kuda help build` say what each platform has today. `kuda targets` said that Linux/arm64 has no `--seal`, which it has, and it did not name `--pprof` and `--io=uring`, which only Linux/amd64 has. `kuda help build` named three of the six platforms; it points to `kuda targets` now.
+- `kuda lsp` and `kuda mcp` report the version of `kuda version` in their greeting. They said `0.9.0-dev`. `scripts/test_kudac_tools.kd` compares the four places, so a release cannot miss one again.
+- `scripts/run_suites.kd` and the release package run 23 more test scripts, 72 suites in all. No list named them, so nothing ran them, and three had gone wrong unseen:
+  - `scripts/test_kudac_wasm_methods.kd` called the functions of a WebAssembly module by their Kuda names. It failed since `@export("name")` gives the name in the module.
+  - `scripts/test_kudac_gopkg.kd` and `scripts/test_kudac_wasm_lift.kd` held the path of a compiler on one machine as their default. The default is `./bin/kuda`, and both print `SKIP` if there is no `go` on `PATH`.
+  - One case of `scripts/test_kudac_tape.kd` expected two lines of four tasks next to each other. On a busy machine another line comes between them, and the case failed.
 - `scripts/selfhost_native.kd` now isolates `diagnostic()` test fixtures under `<output>/diag` and unlinks each fixture after checking so sibling files sharing a package name cannot interfere during `kuda verify`.
 
 - First-class `/factotum` capability (`SEMA_USE_FACTOTUM`, path bit `2048u64`, `Allowed.factotum` in `cell-run`, `SealInfo.Factotum` in `std.plan9.VerifyElfSeal`), `AF_UNIX`-only runtime bridge (`factotum.dial_unix`/`read`/`write`/`close` on Linux amd64/arm64, macOS arm64 libSystem, and Windows stubs), and the new `std.factotum` stdlib module (`Vault` with HMAC-SHA256, ChaCha20-Poly1305 AEAD, metadata-only JSON, byte-zeroing wipe, and secret scrubbing; pure 9P2000.L `HandleFrame` server and `ServeConn`; and zero-ambient-secret `ClientDialUnix` client requiring only `/factotum:ctl, /clock:ro` with zero `/net`, `/env`, or `/fs`).
