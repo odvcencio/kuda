@@ -914,6 +914,65 @@ These points differ from Linux:
 - `net.poll` can return up to 1 ms late when a descriptor has news that the caller did not ask for.
 - A task takes 1.25 MiB of memory when it starts. A later task uses the same memory again.
 - Use the functions of `window` from `main` only. Windows sends the events of a window to the thread that opened it, and `main` stays on the first thread.
+- The build refuses `net.wss_dial`, `net.wss_send`, `net.wss_close` and `window.caption` with `KD2415`. They wait inside Windows, which would stop the other tasks of the thread.
+
+#### Send binary messages from a Windows window
+
+A program for Windows can open a secure WebSocket (`wss://`) to a server and send binary messages:
+
+```kuda
+pkg main
+
+func main() uses /window:rw, /net:rw, /io/stdout:wo {
+    guard window.open("Sender", 320, 120, true) else {
+        return
+    }
+    defer window.close()
+    window.caption("Connecting")
+    let link = net.wss_dial("example.org", 443, "/controller", "")
+    if link.err != 0 {
+        println("no connection: error {}", link.err)
+        return
+    }
+    defer net.wss_close(link.val)
+    window.caption("Connected")
+    let sent = net.wss_send(link.val, b"hello")
+    if sent.err != 0 {
+        println("not sent: error {}", sent.err)
+    }
+}
+```
+
+| Call | Use | Row of `main` |
+|---|---|---|
+| `net.wss_dial(host, port, path, bearer) -> !i32` | Opens a connection. `host` is a DNS name and `path` starts with `/`. `bearer` goes into the `Authorization` header, and an empty one omits it. The result is the handle of one of 16 connections. | `/net:rw` |
+| `net.wss_send(handle, bytes) -> !usize` | Sends one binary message, which cannot be empty | `/net/tcp:wo` |
+| `net.wss_close(handle)` | Says goodbye to the server and frees the handle. Call it after a send error too. | `/net/tcp:stat` |
+| `window.caption(title) -> bool` | Changes the title of the open window. It is false if no window is open or the title is empty. | `/window:rw` |
+
+The runtime uses WinHTTP over TLS. Windows checks the certificate and the host name, and a program cannot turn that off. A redirect is refused. The handles are not those of TCP sockets, so `net.write` and `net.close` do not take them.
+
+`net.wss_dial` looks up the name of the host, so `/net/tcp:rw` alone does not allow it (`KD4201`).
+
+| Error | Meaning |
+|---|---|
+| 5 | Windows refused to prepare the request |
+| 9 | The handle is not open |
+| 22 | The host, port, path, bearer or message is not valid |
+| 24 | 16 connections are open |
+| 71 | The server did not change to a WebSocket |
+| 104 | The server did not answer, or the connection broke |
+| 111 | The host name is unknown, or the server cannot be reached |
+| 129 | Windows could not make a secure connection: it refused the certificate of the server, or the server does not speak TLS |
+
+These limits hold:
+
+- **Nothing reads the connection.** There is no call to receive. A server that waits for an answer to its pings can drop the program, and one that sends much can get stuck.
+- **A dial can block for up to 13.5 s:** 3 s to look up the name, 4 s to connect, 1.5 s to send the request and 5 s for the answer. The window does not react in that time.
+- `net.wss_close` waits up to 1 s for the goodbye of the server. That gives the server time to read the last message.
+- **Only the failures have run on Windows so far.** On Windows 11 with servers on 127.0.0.1: the input checks pass, a closed port gives 111 after about 2 s, and a self-signed certificate and a server without TLS give 129. A dial that succeeds, a send, the goodbye and `window.caption` have not run on Windows.
+- A program with `par`, `chan` or `alt`, in its own code or in an imported package that is not bundled with the compiler, cannot use the four calls (`KD2415`).
+- `net.wss_dial`, `net.wss_send` and `net.wss_close` build only for `windows/amd64`. On Linux and macOS, `window.caption` returns false.
 
 #### Run the compiler on Windows
 
