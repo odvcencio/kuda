@@ -166,7 +166,7 @@ Give such a parameter the type `&func(...)`, not `func(...)`. Then the closure c
 
 ## 5. Types and literals
 
-- Leave the suffix off a literal when the context gives the type: `var total: u64 = 0`, not `0u64`.
+- Leave the suffix off a literal when the context gives the type: `var limit: u64 = 64`, not `64u64`.
 - A literal without a context is `i64`. Above the `i64` maximum it needs a type or a `u64` suffix (`KD2004`).
 - Write `as` where a value gets narrower. The compiler refuses a silent narrowing (`KD2402`).
 - Use `let` for a value that never changes, and `var` only when you assign to it again.
@@ -193,7 +193,7 @@ The caller takes it apart: `let (low, high) = extremes(xs) ?? (0, 0)`.
 
 ## 6. Ask for the smallest capability
 
-A capability is a path and a mode after `uses`. Give each function the weakest mode that works: `/fs:ro` to read files, `/io/stderr:wo` to print errors. Functions that only compute need no `uses` clause; most of `stdlib/` and `x/` has none.
+A capability is a path and a mode after `uses`. Give each function the weakest mode that works: `/fs:ro` to read files, `/io/stderr:wo` to print errors. Functions that only compute need no `uses` clause; most of `stdlib/` has none.
 
 The compiler checks the row of `main` completely, and stops with `KD4201` when an entry is missing. In the row of another function it finds only some missing entries, so write that row with care. [`SPEC.md`](SPEC.md#41-paths-and-modes) has the rule.
 
@@ -262,14 +262,71 @@ func save(path: str, partial: str, data: []u8) -> !void uses /fs:rw {
 - When a fixed buffer fills up, record it and refuse to write the result. `kudac/standalone/runtime/pprof.kd` does this with `pprofOverflow`.
 - Compare against the space that is left. `start + size <= limit` wraps around for a large `size`; `size <= limit - start` does not, once you know that `start <= limit`.
 
-## 9. Formatting and the policy check
+## 9. Imports, rich `match`, and explicit references
 
-Run both before you open a pull request in this repository. `kuda fmt --check` takes one file. When the file is not in canonical form, it exits with status 1 and names the first line that differs.
+- Use selective imports or aliases to keep call sites concise and explicit:
+
+```kuda
+import std.math.{min, max}
+import std.text as txt
+
+func clampLen(s: str, lo: i64, hi: i64) -> i64 {
+    return min(hi, max(lo, txt.Trim(s).len as i64))
+}
+```
+
+- `match` lowers to flat sequential dispatch (constant nesting depth even for 24+ arms), so prefer a single `match` over long `else if` ladders. Negative literals, OR-patterns, struct-variant field patterns, and arm guards all compose cleanly:
+
+```kuda
+enum Packet {
+    Ping,
+    Data { kind: u8, len: usize },
+    Code(i64),
+}
+
+func classifyPacket(p: Packet) -> i32 {
+    return match p {
+        .Ping => 0,
+        .Code(-1) => -1,
+        .Data { kind: 1, len: n } if n <= 64 => 1,
+        .Data { kind: 2, len: _ } | .Data { kind: 3, len: _ } => 2,
+        .Data { kind: _, len: _ } | .Code(_) => 3,
+    }
+}
+```
+
+- Dereference `&T` and `&mut T` references explicitly with `*p` in arithmetic and comparisons (never rely on implicit auto-deref for operators).
+
+## 10. `@constant_time` crypto discipline
+
+Mark secret-handling routines `@constant_time` and keep both the function and every callee it invokes (including single-return wrapper functions) free of:
+
+- secret-dependent branches (`if`, `match`, early `guard` returns);
+- variable-divisor `/` or `%` (constant compile-time divisors lower to branchless magic multiplies, which stay constant-time);
+- secret-dependent array indexing.
+
+When clearing sensitive stack frames after signing or key generation, verify the enlarged frame still fits caller `@budget(stack = ...)` ceilings (`KD8003`).
+
+## 11. Zero-alloc proofs and performance idioms
+
+- Assert zero heap/arena allocation on hot paths with `@assert_fact(allocates == none)` and inspect whole-binary costs with `kuda build --facts`.
+- Write counted loops (`for i in 0..n`) with contiguous slices and upfront `guard` bounds checks so MIR eliminates bounds checks and auto-vectorizes (`AVX2`+`FMA` / `SSE2` / `NEON`).
+- Write recursive loops in direct tail position (`return f(n - 1, acc + n)`) so MIR rewrites them into zero-frame self-TCO loops (`frame_bytes: 0`).
+- Use fused iterator pipelines (`xs[..].filter(...).map(...).sum()`) for single-pass, zero-allocation transforms (up to 16 stages).
+- Prefer compile-time constant divisors in hot arithmetic so MIR emits shift/magic-multiply sequences instead of `idiv`.
+
+## 12. Formatting, strict lint, and the policy check
+
+Run formatting, strict lint, lock verification, and the policy check before opening a pull request in this repository. `kuda fmt --check` takes one file. When the file is not in canonical form, it exits with status 1 and names the first line that differs.
 
 ```sh
 kuda fmt --check stdlib/path.kd
+kuda lint --strict stdlib/path.kd
+kuda lock --verify
 kuda run scripts/check_policy.kd -- origin/main
 ```
+
+`kuda lint --strict` enforces Watch-Outs `KD7001`–`KD7004`, unused locals `KD7010`, dead branches `KD7011`, and one-spelling rules `KD7015` (`x = x + y`), `KD7016` (`module`), `KD7017` (unprinted `{name}`), `KD7018` (`@deprecated`, skipped in same-package `test` blocks), and `KD7019` (redundant `var x: T = 0/0.0/false`).
 
 `scripts/check_policy.kd` compares your branch with the given base. It refuses a new `.go` file, a net growth of Go lines, a Makefile and a `.sh` script. Automation belongs in `build.kd` and `scripts/*.kd`.
 
@@ -284,7 +341,12 @@ kuda run scripts/check_policy.kd -- origin/main
 | Two results | an out-parameter, or a struct that one function uses | a tuple: `-> (i64, i64)` |
 | Cases | `_ => false` over an enum | one arm per case: `.Read => false` |
 | Counting | `var i: usize = 0; while i < n { ...; i = i + 1 }` | `for i in 0..n { ... }` |
-| Literals | `var total: u64 = 0u64` | `var total: u64` |
+| Literals | `var total: u64 = 0u64` | `var total: u64` (`KD7019`) |
+| Imports | pulling whole module for 2 helpers | `import std.math.{min, max}` or `import std.text as txt` |
+| Dispatch | long `else if` chains | flat `match` with negative, OR, struct-field, or guard arms |
+| References | `y * p` expecting auto-deref | `y * *p` with explicit dereference |
+| Secrets | early `guard` return or `x / y` in `@constant_time` | branchless masks and constant-time callees |
+| Hot loops | uncounted `while` with heap scratch | `for i in 0..n` + `@assert_fact(allocates == none)` + `--facts` |
 | Output | a global buffer | `mut out: []mut u8` from the caller |
 | Capabilities | `/fs:rw` in a function that only reads | `/fs:ro` |
 | Text from parts | one call or loop for each part: a digit writer, a `put` helper, `text.FormatU64` and a copy | `format(line[..], "{host}:{port}")`, then `.has_val` or `??` for a buffer that is too small |
@@ -295,4 +357,4 @@ kuda run scripts/check_policy.kd -- origin/main
 
 Files that show these patterns: `kudac/standalone/embed.kd` (guards and bounds), `stdlib/path.kd` (named errors and output slices), `stdlib/plan9.kd` (`match`), `stdlib/collections.kd` (loops, and `TableEach` with a function as an argument), `stdlib/sort.kd` (`SortWith`), `stdlib/https.kd` and `stdlib/http.kd` (`format`), `scripts/check_policy.kd` (a script). The [compiler manual](../kudac/standalone/README.md#function-values-and-closures) has a table of handlers.
 
-In `kudac/`, and in the library files that the compiler uses, write only forms that the newest release can build, because that release builds the next compiler ([CONTRIBUTING.md](../CONTRIBUTING.md)). v0.20.0 builds every form in this guide.
+In `kudac/`, and in the library files that the compiler uses, write only forms that the newest release can build, because that release builds the next compiler ([CONTRIBUTING.md](../CONTRIBUTING.md)). `v0.21.0+` builds every form in this guide.

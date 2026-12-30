@@ -706,7 +706,8 @@ Kuda sometimes accepts several spellings. `lint --strict` asks for one of them. 
 | `KD7015` | Write `x += y`, not `x = x + y`. It covers `+ - * / % \| & ^`, and `<<` and `>>` with a decimal literal as the count. It skips a target that makes a call, because `a[next()] = a[next()] + 1` calls `next` twice. |
 | `KD7016` | Write `pkg name`, not `module name` |
 | `KD7017` | Only the text of a print call, `format`, `assert` or `panic` fills in `"{name}"`. The rule reports a string elsewhere if `name` is a parameter or a local in scope. |
-| `KD7018` | A call of a function marked `@deprecated`. `lint` without `--strict` prints it too and exits with status 0. |
+| `KD7018` | A call of a function marked `@deprecated`. `lint` without `--strict` prints it too and exits with status 0. Same-package `test` blocks are skipped so deprecation-compatibility tests stay quiet. |
+| `KD7019` | Write `var x: T`, not `var x: T = 0`, `= 0.0`, or `= false` on an explicit scalar type. Untyped `var x = 0` is allowed. |
 
 ### Calls of deprecated functions
 
