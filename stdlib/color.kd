@@ -13,6 +13,11 @@ const (
     LambdaCount: usize = 95
     // Exact trapezoidal integral of CieYbar over [360, 830] nm at 5 nm step.
     CieYIntegral: f64 = 106.857028330325
+    // Channel normalization scales mapping the equal-energy CMF integrals to
+    // the D60 white point (so uniform reflectance s(λ)=1 maps to ACEScg (1,1,1)).
+    D60XNorm: f64 = 0.0089144505480049773
+    D60YNorm: f64 = 0.0093582988000444848
+    D60ZNorm: f64 = 0.0094378158562303839
     // Fraunhofer reference wavelengths (nm) for Abbe-Cauchy dispersion.
     FraunhoferFNm: f64 = 486.1
     FraunhoferDNm: f64 = 587.6
@@ -60,7 +65,8 @@ const (
     MatBradfordInv: [9]f64 = [0.98699290546671226, -0.14705425642099013, 0.15996265166373122, 0.43230526972339456, 0.51836027153677755, 0.049291228212855601, -0.0085286645751773277, 0.040042821654084869, 0.96848669578755009]
     // Cone response matrix for JMh/Hellwig-style perceptual tonescale (from AP1).
     MatACEScgToLms: [9]f64 = [0.48139916, 0.46211214, 0.05648870, 0.22883226, 0.65324258, 0.11792516, 0.08047311, 0.28179469, 0.63773220]
-    MatLmsToACEScg: [9]f64 = [2.987735581450205, -2.144943568230159, 0.1572079867799543, -1.038050608135375, 2.288687809100353, -0.2506372009649783, 0.08152946778073688, -0.7407480405626237, 1.659218572781887]
+    // Exact full-precision f64 inverse of MatACEScgToLms (forward*inverse == I to ~2.2e-16).
+    MatLmsToACEScg: [9]f64 = [3.1379125539722938, -2.2819219138794176, 0.1440093599071238, -1.1168236223113566, 2.4756853449213208, -0.35886172260996457, 0.09752900089992704, -0.80598350079017156, 1.7084544998902447]
 )
 
 // ── Matrix Helpers ───────────────────────────────────────────────────────────
@@ -321,16 +327,18 @@ func SpectrumToXyz(s: Spectrum4, w: Wavelengths4) -> [3]f64 {
     var x = 0.0
     var y = 0.0
     var z = 0.0
+    let f64Inf = math.f64_from_bits(0x7ff0000000000000)
     for i in 0..4 {
         let bit = (1u8 << (i as u8))
         if (w.activeMask & bit) == 0 {
             continue
         }
-        active += 1
         let p = w.pdf[i]
-        if p <= 0.0 {
+        // Reject nonpositive, NaN, and infinite PDF lanes before counting active lanes.
+        if !(p > 0.0 && p < f64Inf) {
             continue
         }
+        active += 1
         let cmf = CieXyzAt(w.lambdaNm[i])
         let wt = s.v[i] / p
         x += wt * cmf[0]
@@ -370,6 +378,15 @@ struct SpectrumCoeffs {
     c2: f64,
 }
 
+struct SigmoidFitResult {
+    coeffs: SpectrumCoeffs,
+    reconstructed: [3]f64,
+    residualRms: f64,
+    maxErr: f64,
+    converged: bool,
+    iterations: usize,
+}
+
 @assert_fact(allocates == none)
 func EvalSpectrumSigmoid(c: SpectrumCoeffs, lambdaNm: f64) -> f64 {
     let t = (lambdaNm - 595.0) / 235.0
@@ -377,8 +394,10 @@ func EvalSpectrumSigmoid(c: SpectrumCoeffs, lambdaNm: f64) -> f64 {
     return 0.5 + 0.5 * x / math.sqrt(1.0 + x * x)
 }
 
+// Integrate bounded reflectance against CIE 1931 2-degree CMFs normalized to
+// the D60 white point so neutral reflectance s(λ)=g maps to ACEScg (g, g, g).
 @assert_fact(allocates == none)
-func evalSigmoidACEScg(c: SpectrumCoeffs) -> [3]f64 {
+func EvalSigmoidACEScgD60(c: SpectrumCoeffs) -> [3]f64 {
     var x = 0.0
     var y = 0.0
     var z = 0.0
@@ -389,12 +408,11 @@ func evalSigmoidACEScg(c: SpectrumCoeffs) -> [3]f64 {
             wt = 0.5 * LambdaStepNm
         }
         let s = EvalSpectrumSigmoid(c, lam) * wt
-        x += s * CieXbar[i]
-        y += s * CieYbar[i]
-        z += s * CieZbar[i]
+        x += s * CieXbar[i] * D60XNorm
+        y += s * CieYbar[i] * D60YNorm
+        z += s * CieZbar[i] * D60ZNorm
     }
-    let invY = 1.0 / CieYIntegral
-    return XyzToACEScg([x * invY, y * invY, z * invY])
+    return XyzToACEScg([x, y, z])
 }
 
 @assert_fact(allocates == none)
@@ -402,18 +420,21 @@ func clampCoeff(v: f64) -> f64 {
     return smath.ClampF64(v, -500.0, 500.0)
 }
 
-// Fit bounded sigmoid polynomial coefficients so integrating the spectrum
-// against CIE 1931 2-degree CMFs matches the given ACEScg RGB in [0, 1]^3.
+// Fit bounded sigmoid polynomial coefficients so integrating the reflectance
+// spectrum under a D60-normalized observer matches the target ACEScg RGB in
+// [0, 1]^3. Reports reconstructed RGB, RMS/max residual against the unclamped
+// target, convergence flag (maxErr < 1e-3), and iteration count.
 // Uses damped Levenberg-Marquardt with backtracking line search and zero allocation.
 @assert_fact(allocates == none)
-func FitRgbToSpectrum(rgb: [3]f64) -> SpectrumCoeffs {
-    let tr: [3]f64 = [smath.ClampF64(rgb[0], 0.0001, 0.9999), smath.ClampF64(rgb[1], 0.0001, 0.9999), smath.ClampF64(rgb[2], 0.0001, 0.9999)]
+func FitSigmoidSpectrumChecked(rgb: [3]f64) -> SigmoidFitResult {
+    let tr: [3]f64 = [smath.ClampF64(rgb[0], 1.0e-6, 0.999999), smath.ClampF64(rgb[1], 1.0e-6, 0.999999), smath.ClampF64(rgb[2], 1.0e-6, 0.999999)]
     let m = 0.27222871678091454 * tr[0] + 0.67408176581114854 * tr[1] + 0.053689517407937058 * tr[2]
     let u = 2.0 * m - 1.0
-    let denom = math.sqrt(math.max(1.0e-8, 1.0 - u * u))
-    var c = SpectrumCoeffs.{ c0: 0.0, c1: 0.0, c2: u / denom }
-    let invY = 1.0 / CieYIntegral
-    for _iter in 0..24 {
+    let denom = math.sqrt(math.max(1.0e-12, 1.0 - u * u))
+    var c = SpectrumCoeffs.{ c0: 0.0, c1: 0.0, c2: clampCoeff(u / denom) }
+    var iters: usize = 0
+    for iter in 0..32 {
+        iters = iter + 1
         var fXyz: [3]f64
         var jXyz: [9]f64
         for i in 0..LambdaCount {
@@ -423,13 +444,13 @@ func FitRgbToSpectrum(rgb: [3]f64) -> SpectrumCoeffs {
             let invR = 1.0 / math.sqrt(1.0 + x * x)
             let s = 0.5 + 0.5 * x * invR
             let ds = 0.5 * invR * invR * invR
-            var wt = LambdaStepNm * invY
+            var wt = LambdaStepNm
             if i == 0 || i == LambdaCount - 1 {
-                wt = 0.5 * LambdaStepNm * invY
+                wt = 0.5 * LambdaStepNm
             }
-            let bx = CieXbar[i] * wt
-            let by = CieYbar[i] * wt
-            let bz = CieZbar[i] * wt
+            let bx = CieXbar[i] * wt * D60XNorm
+            let by = CieYbar[i] * wt * D60YNorm
+            let bz = CieZbar[i] * wt * D60ZNorm
             fXyz[0] += s * bx
             fXyz[1] += s * by
             fXyz[2] += s * bz
@@ -475,9 +496,9 @@ func FitRgbToSpectrum(rgb: [3]f64) -> SpectrumCoeffs {
         let dc2 = -(inv[6] * jtr[0] + inv[7] * jtr[1] + inv[8] * jtr[2])
         var step = 1.0
         var accepted = false
-        for _ls in 0..8 {
+        for _ls in 0..10 {
             let cand = SpectrumCoeffs.{ c0: clampCoeff(c.c0 + step * dc0), c1: clampCoeff(c.c1 + step * dc1), c2: clampCoeff(c.c2 + step * dc2) }
-            let ca = evalSigmoidACEScg(cand)
+            let ca = EvalSigmoidACEScgD60(cand)
             let e0 = ca[0] - tr[0]
             let e1 = ca[1] - tr[1]
             let e2 = ca[2] - tr[2]
@@ -492,7 +513,20 @@ func FitRgbToSpectrum(rgb: [3]f64) -> SpectrumCoeffs {
             break
         }
     }
-    return c
+    let rec = EvalSigmoidACEScgD60(c)
+    let e0 = rec[0] - rgb[0]
+    let e1 = rec[1] - rgb[1]
+    let e2 = rec[2] - rgb[2]
+    let rms = math.sqrt((e0 * e0 + e1 * e1 + e2 * e2) / 3.0)
+    let maxE = math.max(math.abs(e0), math.max(math.abs(e1), math.abs(e2)))
+    return SigmoidFitResult.{ coeffs: c, reconstructed: rec, residualRms: rms, maxErr: maxE, converged: maxE < 1.0e-3, iterations: iters }
+}
+
+// Backwards-compatible wrapper returning only the fitted sigmoid coefficients.
+// Prefer FitSigmoidSpectrumChecked when residual/convergence diagnostics matter.
+@assert_fact(allocates == none)
+func FitRgbToSpectrum(rgb: [3]f64) -> SpectrumCoeffs {
+    return FitSigmoidSpectrumChecked(rgb).coeffs
 }
 
 // ── ACES 2.0-Style JMh/Hellwig-Calibrated Output Transform ───────────────────
@@ -544,20 +578,45 @@ func applyRgcAP1(rgb: [3]f64, strength: f64) -> [3]f64 {
     return [math.max(r, 0.0), math.max(g, 0.0), math.max(b, 0.0)]
 }
 
+// ACES 2.0 Single-Stage Tone Scale (Daniele/aces-core Lib.Academy.Tonescale.ctl).
+// Calibrated for SDR (100 nits) and HDR (up to 10,000 nits):
+//   n_r = 100.0 nits, g = 1.15 (surround/power), c = 0.18 (scene middle gray),
+//   c_d = 10.013 nits (SDR display middle gray anchor), w_g = 0.14 (HDR gray
+//   gain per stop), t_1 = 0.04 (shadow flare), r_hit_min = 128, r_hit_max = 896.
+// At peakNits = 100.0: 0.18 -> 9.9999 nits (0.099999), 1.00 -> 45.7566 nits (0.457566).
+// Returns normalized display-linear luminance in [0, 1] relative to peakNits.
 @assert_fact(allocates == none)
 func jmhToneScale(y: f64, peakNits: f64) -> f64 {
     guard y > 0.0 else {
         return 0.0
     }
-    // Strictly monotonic Michaelis-Menten / Naka-Rushton tonescale anchored so
-    // middle gray (0.18) maps naturally on 100-nit SDR and scales smoothly for HDR.
-    let peak = math.max(peakNits, 1.0)
-    let pivot = 0.18 * smath.ExpF64(0.15 * smath.LogF64(peak / 100.0))
-    let contrast = 1.15
-    let yp = powPos(y, contrast)
-    let kp = powPos(pivot * 4.2, contrast)
-    let norm = yp / (yp + kp)
-    return smath.ClampF64(norm, 0.0, 1.0)
+    let n = smath.ClampF64(peakNits, 100.0, 10000.0)
+    let nR = 100.0
+    let g = 1.15
+    let c = 0.18
+    let cD = 10.013
+    let wG = 0.14
+    let t1 = 0.04
+    let rHitMin = 128.0
+    let rHitMax = 896.0
+    let logPeakSpan = smath.LogF64(n / nR)
+    let rHit = rHitMin + (rHitMax - rHitMin) * (logPeakSpan / smath.LogF64(10000.0 / 100.0))
+    let m0 = n / nR
+    let m1 = 0.5 * (m0 + math.sqrt(m0 * (m0 + 4.0 * t1)))
+    let wI = logPeakSpan / Ln2
+    let cT = (cD / nR) * (1.0 + wI * wG)
+    let gIp = 0.5 * (cT + math.sqrt(cT * (cT + 4.0 * t1)))
+    let u = powPos((rHit / m1) / ((rHit / m1) + 1.0), g)
+    let m = m1 / u
+    let gInv = powPos(gIp / m, 1.0 / g)
+    let gIpp2 = -(m1 * gInv) / (gInv - 1.0)
+    let w2 = c / gIpp2
+    let s2 = w2 * m1
+    let u2 = powPos((rHit / m1) / ((rHit / m1) + w2), g)
+    let m2 = m1 / u2
+    let f = m2 * powPos(y / (y + s2), g)
+    let h = math.max(0.0, (f * f) / (f + t1))
+    return smath.ClampF64(h * nR / n, 0.0, 1.0)
 }
 
 @assert_fact(allocates == none)

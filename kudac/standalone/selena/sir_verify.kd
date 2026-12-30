@@ -20,6 +20,11 @@ enum SirDiagCode : u8 {
     BadPhi,
     BadStructMember,
     BadReturn,
+    TypeCycle,
+    ConstCycle,
+    BadCfg,
+    BadDominance,
+    BadSwizzleOrIndex,
 }
 
 struct SirDiag {
@@ -31,6 +36,41 @@ struct SirDiag {
     msg: str,
 }
 
+struct SirBitSet128 {
+    lo: u64,
+    hi: u64,
+}
+
+func sirBsEmpty() -> SirBitSet128 {
+    return SirBitSet128.{ lo: 0, hi: 0 }
+}
+
+func sirBsSet(b: &mut SirBitSet128, idx: u32) {
+    if idx < 64 {
+        b.lo = b.lo | ((1 as u64) << idx)
+    } else if idx < 128 {
+        b.hi = b.hi | ((1 as u64) << (idx - 64))
+    }
+}
+
+func sirBsHas(b: &SirBitSet128, idx: u32) -> bool {
+    if idx < 64 {
+        return (b.lo & ((1 as u64) << idx)) != 0
+    }
+    if idx < 128 {
+        return (b.hi & ((1 as u64) << (idx - 64))) != 0
+    }
+    return false
+}
+
+func sirBsEq(a: &SirBitSet128, b: &SirBitSet128) -> bool {
+    return a.lo == b.lo && a.hi == b.hi
+}
+
+func sirBsAnd(a: &SirBitSet128, b: &SirBitSet128) -> SirBitSet128 {
+    return SirBitSet128.{ lo: a.lo & b.lo, hi: a.hi & b.hi }
+}
+
 func sirOk() -> SirDiag {
     return SirDiag.{ ok: true, code: SirDiagCode.Ok, funcIdx: SirNoRef, blockIdx: SirNoRef, instIdx: SirNoRef, msg: "" }
 }
@@ -39,11 +79,15 @@ func sirFail(code: SirDiagCode, f: u32, b: u32, i: u32, msg: str) -> SirDiag {
     return SirDiag.{ ok: false, code: code, funcIdx: f, blockIdx: b, instIdx: i, msg: msg }
 }
 
-func sirInstType(m: &SirModule, idx: u32) -> u32 {
+func sirSafeInstType(m: &SirModule, idx: u32) -> u32 {
     if idx >= m.instCount {
         return SirNoRef
     }
-    return m.insts[idx as usize].ty
+    let inst = m.insts[idx as usize]
+    if !sirOpHasValue(inst.op) || inst.ty >= m.typeCount {
+        return SirNoRef
+    }
+    return inst.ty
 }
 
 func sirCheckSpacePair(a: &SirType, b: &SirType, f: u32, blk: u32, inst: u32) -> SirDiag {
@@ -60,7 +104,71 @@ func sirCheckSpacePair(a: &SirType, b: &SirType, f: u32, blk: u32, inst: u32) ->
     return sirOk()
 }
 
-func sirCheckAddSub(m: &SirModule, op: SirOp, res: &SirType, la: &SirType, rb: &SirType, f: u32, blk: u32, inst: u32) -> SirDiag {
+func sirConstIntIndex(m: &SirModule, instIdx: u32, outVal: &mut u32) -> bool {
+    if instIdx >= m.instCount {
+        return false
+    }
+    let inst = m.insts[instIdx as usize]
+    if inst.op != SirOp.Const || inst.imm >= m.constCount {
+        return false
+    }
+    let c = m.consts[inst.imm as usize]
+    if c.cCount != 0 || c.ty >= m.typeCount {
+        return false
+    }
+    let ct = m.types[c.ty as usize]
+    if ct.kind != SirTypeKind.Scalar || !sirScalarIsInt(ct.scalar) {
+        return false
+    }
+    if ct.scalar == SirScalar.I32 {
+        let low = (c.uVal & 4294967295) as u32
+        if (low & 2147483648) != 0 {
+            return false
+        }
+        *outVal = low
+        return true
+    }
+    if c.uVal > 4294967295 {
+        return false
+    }
+    *outVal = c.uVal as u32
+    return true
+}
+
+func sirIsPtrReadOnly(m: &SirModule, ptrInstIdx: u32) -> bool {
+    var cur = ptrInstIdx
+    var steps: u32 = 0
+    while cur < m.instCount && steps <= m.instCount {
+        let inst = m.insts[cur as usize]
+        if inst.op == SirOp.GlobalRef {
+            if inst.imm >= m.globalCount {
+                return true
+            }
+            let g = m.globals[inst.imm as usize]
+            if g.addr == SirAddrSpace.Uniform || g.addr == SirAddrSpace.Input {
+                return true
+            }
+            if g.storageKind == SirStorageKind.StorageRead || g.storageKind == SirStorageKind.Uniform || g.storageKind == SirStorageKind.Input {
+                return true
+            }
+            return false
+        }
+        if inst.op == SirOp.AccessChain && inst.argCount >= 1 && sirSliceInBounds(inst.argStart, inst.argCount, m.argCount) {
+            cur = m.args[inst.argStart as usize]
+            steps += 1
+            continue
+        }
+        if inst.op == SirOp.SpaceCast && inst.argCount == 1 && sirSliceInBounds(inst.argStart, inst.argCount, m.argCount) {
+            cur = m.args[inst.argStart as usize]
+            steps += 1
+            continue
+        }
+        return false
+    }
+    return true
+}
+
+func sirCheckAddSub(op: SirOp, res: &SirType, la: &SirType, rb: &SirType, f: u32, blk: u32, inst: u32) -> SirDiag {
     if op == SirOp.Add {
         if la.kind == SirTypeKind.Pos && rb.kind == SirTypeKind.Pos {
             return sirFail(SirDiagCode.PosPlusPos, f, blk, inst, "cannot add two Pos values; use Pos + Dir or Pos - Pos")
@@ -99,6 +207,9 @@ func sirCheckAddSub(m: &SirModule, op: SirOp, res: &SirType, la: &SirType, rb: &
     if !sd.ok {
         return sd
     }
+    if !sirTypeIsNumeric(la) || !sirTypeIsNumeric(rb) {
+        return sirFail(SirDiagCode.TypeMismatch, f, blk, inst, "Add/Sub operands must be numeric")
+    }
     if !sirTypeEq(la, rb) {
         return sirFail(SirDiagCode.TypeMismatch, f, blk, inst, "binary operand types must match")
     }
@@ -108,9 +219,294 @@ func sirCheckAddSub(m: &SirModule, op: SirOp, res: &SirType, la: &SirType, rb: &
     return sirOk()
 }
 
-func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
+func sirCheckMul(res: &SirType, la: &SirType, rb: &SirType, f: u32, blk: u32, inst: u32) -> SirDiag {
+    // Scalar * (vec/dir/color/mat) or (vec/dir/color/mat) * scalar
+    if la.kind == SirTypeKind.Scalar && sirTypeIsNumeric(la) && (sirTypeIsVecLike(rb) || sirTypeIsMatLike(rb)) {
+        if rb.kind == SirTypeKind.Pos || rb.kind == SirTypeKind.Normal {
+            return sirFail(SirDiagCode.TypeMismatch, f, blk, inst, "cannot scale Pos or Normal directly")
+        }
+        if la.scalar == rb.scalar && sirTypeEq(res, rb) {
+            return sirOk()
+        }
+        return sirFail(SirDiagCode.TypeMismatch, f, blk, inst, "scalar-composite Mul type mismatch")
+    }
+    if rb.kind == SirTypeKind.Scalar && sirTypeIsNumeric(rb) && (sirTypeIsVecLike(la) || sirTypeIsMatLike(la)) {
+        if la.kind == SirTypeKind.Pos || la.kind == SirTypeKind.Normal {
+            return sirFail(SirDiagCode.TypeMismatch, f, blk, inst, "cannot scale Pos or Normal directly")
+        }
+        if la.scalar == rb.scalar && sirTypeEq(res, la) {
+            return sirOk()
+        }
+        return sirFail(SirDiagCode.TypeMismatch, f, blk, inst, "composite-scalar Mul type mismatch")
+    }
+    // Matrix * Vector (raw Vec)
+    if la.kind == SirTypeKind.Mat && rb.kind == SirTypeKind.Vec && sirScalarIsFloat(la.scalar) && la.scalar == rb.scalar {
+        if rb.width == la.width && res.kind == SirTypeKind.Vec && res.scalar == la.scalar && res.width == la.rows {
+            return sirOk()
+        }
+        return sirFail(SirDiagCode.TypeMismatch, f, blk, inst, "mat*vec Mul dimension mismatch")
+    }
+    // Vector * Matrix (raw Vec)
+    if la.kind == SirTypeKind.Vec && rb.kind == SirTypeKind.Mat && sirScalarIsFloat(la.scalar) && la.scalar == rb.scalar {
+        if la.width == rb.rows && res.kind == SirTypeKind.Vec && res.scalar == la.scalar && res.width == rb.width {
+            return sirOk()
+        }
+        return sirFail(SirDiagCode.TypeMismatch, f, blk, inst, "vec*mat Mul dimension mismatch")
+    }
+    // Matrix * Matrix
+    if la.kind == SirTypeKind.Mat && rb.kind == SirTypeKind.Mat && sirScalarIsFloat(la.scalar) && la.scalar == rb.scalar {
+        if la.width == rb.rows && res.kind == SirTypeKind.Mat && res.scalar == la.scalar && res.width == rb.width && res.rows == la.rows {
+            return sirOk()
+        }
+        return sirFail(SirDiagCode.TypeMismatch, f, blk, inst, "mat*mat Mul dimension mismatch")
+    }
+    let sd = sirCheckSpacePair(la, rb, f, blk, inst)
+    if !sd.ok {
+        return sd
+    }
+    if la.kind == SirTypeKind.Pos || la.kind == SirTypeKind.Normal {
+        return sirFail(SirDiagCode.TypeMismatch, f, blk, inst, "cannot multiply Pos or Normal component-wise")
+    }
+    if !sirTypeIsNumeric(la) || !sirTypeEq(la, rb) || !sirTypeEq(res, la) {
+        return sirFail(SirDiagCode.TypeMismatch, f, blk, inst, "Mul operand/result types must match and be numeric")
+    }
+    return sirOk()
+}
+
+func sirVerifyCompositeElem(m: &SirModule, compTy: &SirType, idx: u32, elemTy: &SirType) -> bool {
+    if compTy.kind == SirTypeKind.Vec || compTy.kind == SirTypeKind.Pos || compTy.kind == SirTypeKind.Dir || compTy.kind == SirTypeKind.Normal || compTy.kind == SirTypeKind.Color {
+        return idx < (sirTypeWidth(compTy) as u32) && elemTy.kind == SirTypeKind.Scalar && elemTy.scalar == compTy.scalar
+    }
+    if compTy.kind == SirTypeKind.Mat || compTy.kind == SirTypeKind.Xform {
+        return idx < (sirTypeWidth(compTy) as u32) && elemTy.kind == SirTypeKind.Vec && elemTy.scalar == compTy.scalar && elemTy.width == sirTypeRows(compTy)
+    }
+    if compTy.kind == SirTypeKind.Array {
+        return idx < compTy.count && compTy.elem < m.typeCount && sirTypeEq(elemTy, &m.types[compTy.elem as usize])
+    }
+    if compTy.kind == SirTypeKind.Struct {
+        if idx >= compTy.memberCount || !sirSliceInBounds(compTy.memberStart, compTy.memberCount, m.memberCount) {
+            return false
+        }
+        let mtIdx = m.members[(compTy.memberStart + idx) as usize].ty
+        return mtIdx < m.typeCount && sirTypeEq(elemTy, &m.types[mtIdx as usize])
+    }
+    return false
+}
+
+func sirVerifyTypes(m: &SirModule) -> SirDiag {
+    for i in 0..m.typeCount as usize {
+        let t = m.types[i]
+        if t.kind == SirTypeKind.Scalar {
+            continue
+        }
+        if t.kind == SirTypeKind.Vec {
+            if t.scalar == SirScalar.Void || t.width < 2 || t.width > 4 {
+                return sirFail(SirDiagCode.BadTypeRef, SirNoRef, SirNoRef, SirNoRef, "Vec requires non-void scalar and width 2..4")
+            }
+        } else if t.kind == SirTypeKind.Mat {
+            if !sirScalarIsFloat(t.scalar) || t.width < 2 || t.width > 4 || t.rows < 2 || t.rows > 4 {
+                return sirFail(SirDiagCode.BadTypeRef, SirNoRef, SirNoRef, SirNoRef, "Mat requires float scalar and dims 2..4")
+            }
+        } else if t.kind == SirTypeKind.Pos || t.kind == SirTypeKind.Dir || t.kind == SirTypeKind.Normal {
+            if !sirScalarIsFloat(t.scalar) || t.width != 3 || !sirIsGeomSpace(t.space) {
+                return sirFail(SirDiagCode.SpaceMismatch, SirNoRef, SirNoRef, SirNoRef, "Pos/Dir/Normal require float vec3 and geometric space")
+            }
+        } else if t.kind == SirTypeKind.Xform {
+            if !sirScalarIsFloat(t.scalar) || t.width != 4 || t.rows != 4 || !sirIsGeomSpace(t.space) || !sirIsGeomSpace(t.toSpace) {
+                return sirFail(SirDiagCode.TransformSpaceMismatch, SirNoRef, SirNoRef, SirNoRef, "Xform requires float 4x4 and geometric source/target spaces")
+            }
+        } else if t.kind == SirTypeKind.Color {
+            if !sirScalarIsFloat(t.scalar) || t.width < 3 || t.width > 4 || !sirIsColorSpace(t.space) {
+                return sirFail(SirDiagCode.ColorSpaceMismatch, SirNoRef, SirNoRef, SirNoRef, "Color requires float vec3/vec4 and color space")
+            }
+        } else if t.kind == SirTypeKind.Array {
+            if t.elem >= m.typeCount || t.count == 0 {
+                return sirFail(SirDiagCode.BadTypeRef, SirNoRef, SirNoRef, SirNoRef, "Array requires valid elem type and count > 0")
+            }
+        } else if t.kind == SirTypeKind.RuntimeArray {
+            if t.elem >= m.typeCount {
+                return sirFail(SirDiagCode.BadTypeRef, SirNoRef, SirNoRef, SirNoRef, "RuntimeArray element type out of range")
+            }
+        } else if t.kind == SirTypeKind.Pointer {
+            if t.elem >= m.typeCount {
+                return sirFail(SirDiagCode.BadTypeRef, SirNoRef, SirNoRef, SirNoRef, "Pointer element type out of range")
+            }
+            if m.types[t.elem as usize].kind == SirTypeKind.Scalar && m.types[t.elem as usize].scalar == SirScalar.Void {
+                return sirFail(SirDiagCode.BadPointer, SirNoRef, SirNoRef, SirNoRef, "Pointer cannot point to Void")
+            }
+        } else if t.kind == SirTypeKind.Struct {
+            if !sirSliceInBounds(t.memberStart, t.memberCount, m.memberCount) {
+                return sirFail(SirDiagCode.BadStructMember, SirNoRef, SirNoRef, SirNoRef, "struct member slice out of range")
+            }
+            for j in 0..t.memberCount as usize {
+                if m.members[(t.memberStart as usize) + j].ty >= m.typeCount {
+                    return sirFail(SirDiagCode.BadTypeRef, SirNoRef, SirNoRef, SirNoRef, "struct member type out of range")
+                }
+            }
+        }
+    }
+    // 3-color iterative DFS cycle check on all type edges.
+    var color: [128]u8
+    var stackNode: [128]u32
+    var stackNext: [128]u32
+    for start in 0..m.typeCount as usize {
+        if color[start] != 0 {
+            continue
+        }
+        var sp: usize = 0
+        color[start] = 1
+        stackNode[sp] = start as u32
+        stackNext[sp] = 0
+        sp += 1
+        while sp > 0 {
+            let top = sp - 1
+            let u = stackNode[top]
+            let idx = stackNext[top]
+            let t = m.types[u as usize]
+            var hasChild = false
+            var child: u32 = SirNoRef
+            if (t.kind == SirTypeKind.Array || t.kind == SirTypeKind.RuntimeArray || t.kind == SirTypeKind.Pointer) && idx == 0 {
+                hasChild = true
+                child = t.elem
+            } else if t.kind == SirTypeKind.Struct && idx < t.memberCount {
+                hasChild = true
+                child = m.members[(t.memberStart + idx) as usize].ty
+            }
+            if hasChild {
+                stackNext[top] = idx + 1
+                if child >= m.typeCount {
+                    return sirFail(SirDiagCode.BadTypeRef, SirNoRef, SirNoRef, SirNoRef, "type child out of range")
+                }
+                if color[child as usize] == 1 {
+                    return sirFail(SirDiagCode.TypeCycle, SirNoRef, SirNoRef, SirNoRef, "recursive type cycle detected")
+                }
+                if color[child as usize] == 0 {
+                    if sp >= 128 {
+                        return sirFail(SirDiagCode.TypeCycle, SirNoRef, SirNoRef, SirNoRef, "type nesting exceeds verifier limit")
+                    }
+                    color[child as usize] = 1
+                    stackNode[sp] = child
+                    stackNext[sp] = 0
+                    sp += 1
+                }
+            } else {
+                color[u as usize] = 2
+                sp -= 1
+            }
+        }
+    }
+    return sirOk()
+}
+
+func sirVerifyConsts(m: &SirModule) -> SirDiag {
+    for i in 0..m.constCount as usize {
+        let c = m.consts[i]
+        if c.ty >= m.typeCount {
+            return sirFail(SirDiagCode.BadTypeRef, SirNoRef, SirNoRef, SirNoRef, "constant type out of range")
+        }
+        let ct = m.types[c.ty as usize]
+        if c.cCount > 0 {
+            if !sirSliceInBounds(c.cStart, c.cCount, m.argCount) {
+                return sirFail(SirDiagCode.BadConstRef, SirNoRef, SirNoRef, SirNoRef, "composite constant slice out of range")
+            }
+            for j in 0..c.cCount as usize {
+                let elemC = m.args[(c.cStart as usize) + j]
+                if elemC >= m.constCount {
+                    return sirFail(SirDiagCode.BadConstRef, SirNoRef, SirNoRef, SirNoRef, "composite constant elem out of range")
+                }
+                let etIdx = m.consts[elemC as usize].ty
+                if etIdx >= m.typeCount {
+                    return sirFail(SirDiagCode.BadTypeRef, SirNoRef, SirNoRef, SirNoRef, "composite constant elem type out of range")
+                }
+                if !sirVerifyCompositeElem(m, &ct, j as u32, &m.types[etIdx as usize]) {
+                    return sirFail(SirDiagCode.TypeMismatch, SirNoRef, SirNoRef, SirNoRef, "composite constant element mismatch")
+                }
+            }
+            if ct.kind == SirTypeKind.Vec || ct.kind == SirTypeKind.Pos || ct.kind == SirTypeKind.Dir || ct.kind == SirTypeKind.Normal || ct.kind == SirTypeKind.Color {
+                if c.cCount != (sirTypeWidth(&ct) as u32) {
+                    return sirFail(SirDiagCode.TypeMismatch, SirNoRef, SirNoRef, SirNoRef, "composite vector constant component count mismatch")
+                }
+            } else if ct.kind == SirTypeKind.Mat || ct.kind == SirTypeKind.Xform {
+                if c.cCount != (sirTypeWidth(&ct) as u32) {
+                    return sirFail(SirDiagCode.TypeMismatch, SirNoRef, SirNoRef, SirNoRef, "composite matrix constant column count mismatch")
+                }
+            } else if ct.kind == SirTypeKind.Array {
+                if c.cCount != ct.count {
+                    return sirFail(SirDiagCode.TypeMismatch, SirNoRef, SirNoRef, SirNoRef, "composite array constant length mismatch")
+                }
+            } else if ct.kind == SirTypeKind.Struct {
+                if c.cCount != ct.memberCount {
+                    return sirFail(SirDiagCode.TypeMismatch, SirNoRef, SirNoRef, SirNoRef, "composite struct constant member count mismatch")
+                }
+            } else {
+                return sirFail(SirDiagCode.TypeMismatch, SirNoRef, SirNoRef, SirNoRef, "composite constant requires composite type")
+            }
+        } else {
+            if ct.kind != SirTypeKind.Scalar || ct.scalar == SirScalar.Void {
+                return sirFail(SirDiagCode.BadConstRef, SirNoRef, SirNoRef, SirNoRef, "scalar constant requires non-void scalar type")
+            }
+        }
+    }
+    // 3-color iterative DFS cycle check on composite constants.
+    var color: [128]u8
+    var stackNode: [128]u32
+    var stackNext: [128]u32
+    for start in 0..m.constCount as usize {
+        if color[start] != 0 || m.consts[start].cCount == 0 {
+            continue
+        }
+        var sp: usize = 0
+        color[start] = 1
+        stackNode[sp] = start as u32
+        stackNext[sp] = 0
+        sp += 1
+        while sp > 0 {
+            let top = sp - 1
+            let u = stackNode[top]
+            let idx = stackNext[top]
+            let c = m.consts[u as usize]
+            if idx < c.cCount {
+                stackNext[top] = idx + 1
+                let child = m.args[(c.cStart + idx) as usize]
+                if child >= m.constCount {
+                    return sirFail(SirDiagCode.BadConstRef, SirNoRef, SirNoRef, SirNoRef, "constant child out of range")
+                }
+                if color[child as usize] == 1 {
+                    return sirFail(SirDiagCode.ConstCycle, SirNoRef, SirNoRef, SirNoRef, "recursive composite constant cycle detected")
+                }
+                if color[child as usize] == 0 && m.consts[child as usize].cCount > 0 {
+                    if sp >= 128 {
+                        return sirFail(SirDiagCode.ConstCycle, SirNoRef, SirNoRef, SirNoRef, "composite constant nesting exceeds verifier limit")
+                    }
+                    color[child as usize] = 1
+                    stackNode[sp] = child
+                    stackNext[sp] = 0
+                    sp += 1
+                }
+            } else {
+                color[u as usize] = 2
+                sp -= 1
+            }
+        }
+    }
+    return sirOk()
+}
+
+func sirVerifyInst(
+    m: &SirModule,
+    fIdx: u32,
+    bIdx: u32,
+    iIdx: u32,
+    isReachable: bool,
+    instOwnerBlock: &[512]u32,
+    instOwnerFunc: &[512]u32,
+    blockOwnerFunc: &[128]u32,
+    dom: &[128]SirBitSet128,
+    blkReachable: &[128]bool,
+    fnFirstBlock: u32,
+) -> SirDiag {
     let inst = m.insts[iIdx as usize]
-    if (inst.argStart as usize) + (inst.argCount as usize) > (m.argCount as usize) {
+    if !sirSliceInBounds(inst.argStart, inst.argCount, m.argCount) {
         return sirFail(SirDiagCode.BadInstRef, fIdx, bIdx, iIdx, "instruction arg slice out of bounds")
     }
     if sirOpHasValue(inst.op) && inst.ty >= m.typeCount {
@@ -118,9 +514,14 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
     }
     // Validate operand refs (Phi alternates value/block refs).
     if inst.op == SirOp.Phi {
+        if bIdx == fnFirstBlock {
+            return sirFail(SirDiagCode.BadPhi, fIdx, bIdx, iIdx, "Phi not allowed in function entry block")
+        }
         if inst.argCount < 2 || (inst.argCount & 1) != 0 {
             return sirFail(SirDiagCode.BadPhi, fIdx, bIdx, iIdx, "Phi requires an even number of (value, block) arguments")
         }
+        let rt = m.types[inst.ty as usize]
+        var seenPred = sirBsEmpty()
         var k: u32 = 0
         while k < inst.argCount {
             let vRef = m.args[(inst.argStart + k) as usize]
@@ -128,11 +529,35 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
             if vRef >= m.instCount {
                 return sirFail(SirDiagCode.BadInstRef, fIdx, bIdx, iIdx, "Phi value ref out of range")
             }
-            if blkRef >= m.blockCount {
-                return sirFail(SirDiagCode.BadBlockRef, fIdx, bIdx, iIdx, "Phi predecessor block ref out of range")
+            if !sirOpHasValue(m.insts[vRef as usize].op) {
+                return sirFail(SirDiagCode.BadPhi, fIdx, bIdx, iIdx, "Phi value ref must produce a value")
             }
-            let vt = m.types[m.insts[vRef as usize].ty as usize]
-            let rt = m.types[inst.ty as usize]
+            let vTyIdx = sirSafeInstType(m, vRef)
+            if vTyIdx == SirNoRef {
+                return sirFail(SirDiagCode.BadTypeRef, fIdx, bIdx, iIdx, "Phi incoming value has invalid type")
+            }
+            if instOwnerFunc[vRef as usize] != fIdx {
+                return sirFail(SirDiagCode.BadPhi, fIdx, bIdx, iIdx, "Phi value ref must belong to same function")
+            }
+            if blkRef >= m.blockCount || blockOwnerFunc[blkRef as usize] != fIdx {
+                return sirFail(SirDiagCode.BadBlockRef, fIdx, bIdx, iIdx, "Phi predecessor block ref out of function")
+            }
+            let localPred = blkRef - fnFirstBlock
+            if sirBsHas(&seenPred, localPred) {
+                return sirFail(SirDiagCode.BadPhi, fIdx, bIdx, iIdx, "Phi contains duplicate predecessor block")
+            }
+            sirBsSet(&mut seenPred, localPred)
+            if isReachable && blkReachable[localPred as usize] {
+                let defBlk = instOwnerBlock[vRef as usize]
+                if defBlk == SirNoRef || blockOwnerFunc[defBlk as usize] != fIdx {
+                    return sirFail(SirDiagCode.BadDominance, fIdx, bIdx, iIdx, "Phi operand has no owning block")
+                }
+                let localDef = defBlk - fnFirstBlock
+                if !sirBsHas(&dom[localPred as usize], localDef) {
+                    return sirFail(SirDiagCode.BadDominance, fIdx, bIdx, iIdx, "Phi operand does not dominate predecessor edge")
+                }
+            }
+            let vt = m.types[vTyIdx as usize]
             let sd = sirCheckSpacePair(&vt, &rt, fIdx, bIdx, iIdx)
             if !sd.ok {
                 return sd
@@ -144,14 +569,39 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         }
         return sirOk()
     }
+    // Non-Phi operand validation: value-producing, valid type, same function, dominance.
     for k in 0..inst.argCount as usize {
-        if m.args[(inst.argStart as usize) + k] >= m.instCount {
+        let vRef = m.args[(inst.argStart as usize) + k]
+        if vRef >= m.instCount {
             return sirFail(SirDiagCode.BadInstRef, fIdx, bIdx, iIdx, "instruction operand out of range")
+        }
+        if !sirOpHasValue(m.insts[vRef as usize].op) {
+            return sirFail(SirDiagCode.BadInstRef, fIdx, bIdx, iIdx, "instruction operand does not produce a value")
+        }
+        if m.insts[vRef as usize].ty >= m.typeCount {
+            return sirFail(SirDiagCode.BadTypeRef, fIdx, bIdx, iIdx, "instruction operand has invalid type")
+        }
+        if instOwnerFunc[vRef as usize] != fIdx {
+            return sirFail(SirDiagCode.BadInstRef, fIdx, bIdx, iIdx, "instruction operand belongs to another function")
+        }
+        if isReachable {
+            let defBlk = instOwnerBlock[vRef as usize]
+            if defBlk == bIdx {
+                if vRef >= iIdx {
+                    return sirFail(SirDiagCode.BadDominance, fIdx, bIdx, iIdx, "instruction operand used before definition")
+                }
+            } else {
+                let localCur = bIdx - fnFirstBlock
+                let localDef = defBlk - fnFirstBlock
+                if !sirBsHas(&dom[localCur as usize], localDef) {
+                    return sirFail(SirDiagCode.BadDominance, fIdx, bIdx, iIdx, "instruction operand does not dominate use")
+                }
+            }
         }
     }
     let op = inst.op
     if op == SirOp.Const {
-        if inst.imm >= m.constCount {
+        if inst.argCount != 0 || inst.imm >= m.constCount {
             return sirFail(SirDiagCode.BadConstRef, fIdx, bIdx, iIdx, "const ref out of range")
         }
         if m.consts[inst.imm as usize].ty != inst.ty {
@@ -160,7 +610,7 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         return sirOk()
     }
     if op == SirOp.GlobalRef {
-        if inst.imm >= m.globalCount {
+        if inst.argCount != 0 || inst.imm >= m.globalCount {
             return sirFail(SirDiagCode.BadGlobalRef, fIdx, bIdx, iIdx, "global ref out of range")
         }
         if m.globals[inst.imm as usize].ty != inst.ty {
@@ -169,8 +619,11 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         return sirOk()
     }
     if op == SirOp.Branch {
-        if inst.imm >= m.blockCount {
-            return sirFail(SirDiagCode.BadBlockRef, fIdx, bIdx, iIdx, "branch target out of range")
+        if inst.argCount != 0 || inst.imm >= m.blockCount || blockOwnerFunc[inst.imm as usize] != fIdx {
+            return sirFail(SirDiagCode.BadBlockRef, fIdx, bIdx, iIdx, "branch target out of function")
+        }
+        if inst.imm == fnFirstBlock {
+            return sirFail(SirDiagCode.BadCfg, fIdx, bIdx, iIdx, "cannot branch to function entry block")
         }
         return sirOk()
     }
@@ -178,28 +631,49 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         if inst.argCount != 1 {
             return sirFail(SirDiagCode.BadCondType, fIdx, bIdx, iIdx, "BranchCond requires 1 condition operand")
         }
-        let ct = m.types[sirInstType(m, m.args[inst.argStart as usize]) as usize]
+        let ct = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
         if ct.kind != SirTypeKind.Scalar || ct.scalar != SirScalar.Bool {
             return sirFail(SirDiagCode.BadCondType, fIdx, bIdx, iIdx, "BranchCond condition must be bool")
         }
-        if inst.imm >= m.blockCount || inst.aux >= m.blockCount {
-            return sirFail(SirDiagCode.BadBlockRef, fIdx, bIdx, iIdx, "BranchCond target out of range")
+        if inst.imm >= m.blockCount || inst.aux >= m.blockCount || blockOwnerFunc[inst.imm as usize] != fIdx || blockOwnerFunc[inst.aux as usize] != fIdx {
+            return sirFail(SirDiagCode.BadBlockRef, fIdx, bIdx, iIdx, "BranchCond target out of function")
+        }
+        if inst.imm == fnFirstBlock || inst.aux == fnFirstBlock {
+            return sirFail(SirDiagCode.BadCfg, fIdx, bIdx, iIdx, "cannot branch to function entry block")
         }
         return sirOk()
     }
     if op == SirOp.SelectionMerge {
-        if inst.imm >= m.blockCount {
-            return sirFail(SirDiagCode.BadBlockRef, fIdx, bIdx, iIdx, "SelectionMerge block out of range")
+        if inst.argCount != 0 || inst.imm >= m.blockCount || blockOwnerFunc[inst.imm as usize] != fIdx {
+            return sirFail(SirDiagCode.BadBlockRef, fIdx, bIdx, iIdx, "SelectionMerge block out of function")
+        }
+        if inst.imm == fnFirstBlock {
+            return sirFail(SirDiagCode.BadCfg, fIdx, bIdx, iIdx, "SelectionMerge cannot target entry block")
         }
         return sirOk()
     }
     if op == SirOp.LoopMerge {
-        if inst.imm >= m.blockCount || inst.aux >= m.blockCount {
-            return sirFail(SirDiagCode.BadBlockRef, fIdx, bIdx, iIdx, "LoopMerge target block out of range")
+        if inst.argCount != 0 || inst.imm >= m.blockCount || inst.aux >= m.blockCount || blockOwnerFunc[inst.imm as usize] != fIdx || blockOwnerFunc[inst.aux as usize] != fIdx {
+            return sirFail(SirDiagCode.BadBlockRef, fIdx, bIdx, iIdx, "LoopMerge target block out of function")
+        }
+        if inst.imm == fnFirstBlock || inst.aux == fnFirstBlock {
+            return sirFail(SirDiagCode.BadCfg, fIdx, bIdx, iIdx, "LoopMerge cannot target entry block")
+        }
+        if inst.imm == inst.aux {
+            return sirFail(SirDiagCode.BadCfg, fIdx, bIdx, iIdx, "LoopMerge merge and continue targets must differ")
+        }
+        return sirOk()
+    }
+    if op == SirOp.Barrier || op == SirOp.Unreachable {
+        if inst.argCount != 0 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Barrier/Unreachable take 0 operands")
         }
         return sirOk()
     }
     if op == SirOp.ReturnVoid {
+        if inst.argCount != 0 {
+            return sirFail(SirDiagCode.BadReturn, fIdx, bIdx, iIdx, "ReturnVoid takes 0 operands")
+        }
         let rt = m.types[m.funcs[fIdx as usize].retTy as usize]
         if rt.kind != SirTypeKind.Scalar || rt.scalar != SirScalar.Void {
             return sirFail(SirDiagCode.BadReturn, fIdx, bIdx, iIdx, "ReturnVoid in non-void function")
@@ -210,7 +684,7 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         if inst.argCount != 1 {
             return sirFail(SirDiagCode.BadReturn, fIdx, bIdx, iIdx, "Return requires 1 value operand")
         }
-        let vt = m.types[sirInstType(m, m.args[inst.argStart as usize]) as usize]
+        let vt = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
         let rt = m.types[m.funcs[fIdx as usize].retTy as usize]
         let sd = sirCheckSpacePair(&vt, &rt, fIdx, bIdx, iIdx)
         if !sd.ok {
@@ -225,7 +699,7 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         if inst.argCount != 1 {
             return sirFail(SirDiagCode.BadPointer, fIdx, bIdx, iIdx, "Load requires 1 pointer operand")
         }
-        let pt = m.types[sirInstType(m, m.args[inst.argStart as usize]) as usize]
+        let pt = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
         if pt.kind != SirTypeKind.Pointer || pt.elem >= m.typeCount {
             return sirFail(SirDiagCode.BadPointer, fIdx, bIdx, iIdx, "Load operand must be a pointer")
         }
@@ -244,12 +718,16 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         if inst.argCount != 2 {
             return sirFail(SirDiagCode.BadPointer, fIdx, bIdx, iIdx, "Store requires pointer and value operands")
         }
-        let pt = m.types[sirInstType(m, m.args[inst.argStart as usize]) as usize]
+        let ptrRef = m.args[inst.argStart as usize]
+        let pt = m.types[m.insts[ptrRef as usize].ty as usize]
         if pt.kind != SirTypeKind.Pointer || pt.elem >= m.typeCount {
             return sirFail(SirDiagCode.BadPointer, fIdx, bIdx, iIdx, "Store destination must be a pointer")
         }
+        if pt.addr == SirAddrSpace.Uniform || pt.addr == SirAddrSpace.Input || sirIsPtrReadOnly(m, ptrRef) {
+            return sirFail(SirDiagCode.BadPointer, fIdx, bIdx, iIdx, "cannot Store to read-only address space or binding")
+        }
         let et = m.types[pt.elem as usize]
-        let vt = m.types[sirInstType(m, m.args[(inst.argStart + 1) as usize]) as usize]
+        let vt = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
         let sd = sirCheckSpacePair(&et, &vt, fIdx, bIdx, iIdx)
         if !sd.ok {
             return sd
@@ -263,13 +741,71 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         if inst.argCount < 2 {
             return sirFail(SirDiagCode.BadPointer, fIdx, bIdx, iIdx, "AccessChain requires base pointer and index")
         }
-        let pt = m.types[sirInstType(m, m.args[inst.argStart as usize]) as usize]
-        if pt.kind != SirTypeKind.Pointer {
+        let basePtr = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        if basePtr.kind != SirTypeKind.Pointer || basePtr.elem >= m.typeCount {
             return sirFail(SirDiagCode.BadPointer, fIdx, bIdx, iIdx, "AccessChain base must be a pointer")
         }
         let res = m.types[inst.ty as usize]
-        if res.kind != SirTypeKind.Pointer {
+        if res.kind != SirTypeKind.Pointer || res.elem >= m.typeCount {
             return sirFail(SirDiagCode.BadPointer, fIdx, bIdx, iIdx, "AccessChain result must be a pointer")
+        }
+        if res.addr != basePtr.addr {
+            return sirFail(SirDiagCode.BadPointer, fIdx, bIdx, iIdx, "AccessChain must preserve address space")
+        }
+        var cur = m.types[basePtr.elem as usize]
+        for k in 1..inst.argCount as usize {
+            let idxRef = m.args[(inst.argStart as usize) + k]
+            let idxTy = m.types[m.insts[idxRef as usize].ty as usize]
+            if idxTy.kind != SirTypeKind.Scalar || !sirScalarIsInt(idxTy.scalar) {
+                return sirFail(SirDiagCode.BadPointer, fIdx, bIdx, iIdx, "AccessChain index must be scalar integer")
+            }
+            if cur.kind == SirTypeKind.Struct {
+                var memIdx: u32 = 0
+                if !sirConstIntIndex(m, idxRef, &mut memIdx) {
+                    return sirFail(SirDiagCode.BadStructMember, fIdx, bIdx, iIdx, "struct AccessChain index must be non-negative constant integer")
+                }
+                if memIdx >= cur.memberCount || !sirSliceInBounds(cur.memberStart, cur.memberCount, m.memberCount) {
+                    return sirFail(SirDiagCode.BadStructMember, fIdx, bIdx, iIdx, "struct AccessChain member index out of range")
+                }
+                let nextTy = m.members[(cur.memberStart + memIdx) as usize].ty
+                if nextTy >= m.typeCount {
+                    return sirFail(SirDiagCode.BadTypeRef, fIdx, bIdx, iIdx, "struct member type out of range")
+                }
+                cur = m.types[nextTy as usize]
+            } else if cur.kind == SirTypeKind.Array || cur.kind == SirTypeKind.RuntimeArray {
+                if cur.kind == SirTypeKind.Array {
+                    var cIdx: u32 = 0
+                    if m.insts[idxRef as usize].op == SirOp.Const && sirConstIntIndex(m, idxRef, &mut cIdx) && cIdx >= cur.count {
+                        return sirFail(SirDiagCode.BadSwizzleOrIndex, fIdx, bIdx, iIdx, "array AccessChain constant index out of bounds")
+                    }
+                }
+                if cur.elem >= m.typeCount {
+                    return sirFail(SirDiagCode.BadTypeRef, fIdx, bIdx, iIdx, "array element type out of range")
+                }
+                cur = m.types[cur.elem as usize]
+            } else if sirTypeIsVecLike(&cur) {
+                var cIdx: u32 = 0
+                if m.insts[idxRef as usize].op == SirOp.Const && sirConstIntIndex(m, idxRef, &mut cIdx) && cIdx >= (sirTypeWidth(&cur) as u32) {
+                    return sirFail(SirDiagCode.BadSwizzleOrIndex, fIdx, bIdx, iIdx, "vector AccessChain constant index out of bounds")
+                }
+                cur = SirType.{ kind: SirTypeKind.Scalar, scalar: cur.scalar, elem: SirNoRef }
+            } else if sirTypeIsMatLike(&cur) {
+                var cIdx: u32 = 0
+                if m.insts[idxRef as usize].op == SirOp.Const && sirConstIntIndex(m, idxRef, &mut cIdx) && cIdx >= (sirTypeWidth(&cur) as u32) {
+                    return sirFail(SirDiagCode.BadSwizzleOrIndex, fIdx, bIdx, iIdx, "matrix AccessChain constant index out of bounds")
+                }
+                cur = SirType.{ kind: SirTypeKind.Vec, scalar: cur.scalar, width: sirTypeRows(&cur), elem: SirNoRef }
+            } else {
+                return sirFail(SirDiagCode.BadPointer, fIdx, bIdx, iIdx, "cannot index non-aggregate type in AccessChain")
+            }
+        }
+        let targetTy = m.types[res.elem as usize]
+        let sd = sirCheckSpacePair(&cur, &targetTy, fIdx, bIdx, iIdx)
+        if !sd.ok {
+            return sd
+        }
+        if !sirTypeEq(&cur, &targetTy) {
+            return sirFail(SirDiagCode.BadPointer, fIdx, bIdx, iIdx, "AccessChain result pointee does not match walked aggregate member")
         }
         return sirOk()
     }
@@ -277,17 +813,76 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         if inst.argCount != 1 {
             return sirFail(SirDiagCode.BadPointer, fIdx, bIdx, iIdx, "ArrayLength requires struct pointer operand")
         }
-        let pt = m.types[sirInstType(m, m.args[inst.argStart as usize]) as usize]
+        let pt = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
         if pt.kind != SirTypeKind.Pointer || pt.elem >= m.typeCount {
             return sirFail(SirDiagCode.BadPointer, fIdx, bIdx, iIdx, "ArrayLength base must be pointer to struct")
         }
         let st = m.types[pt.elem as usize]
-        if st.kind != SirTypeKind.Struct || inst.imm >= st.memberCount {
+        if st.kind != SirTypeKind.Struct || inst.imm >= st.memberCount || !sirSliceInBounds(st.memberStart, st.memberCount, m.memberCount) {
             return sirFail(SirDiagCode.BadStructMember, fIdx, bIdx, iIdx, "ArrayLength member out of range")
         }
         let mt = m.types[m.members[(st.memberStart + inst.imm) as usize].ty as usize]
         if mt.kind != SirTypeKind.RuntimeArray {
             return sirFail(SirDiagCode.BadStructMember, fIdx, bIdx, iIdx, "ArrayLength member must be RuntimeArray")
+        }
+        let rt = m.types[inst.ty as usize]
+        if rt.kind != SirTypeKind.Scalar || rt.scalar != SirScalar.U32 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "ArrayLength result must be u32")
+        }
+        return sirOk()
+    }
+    if op == SirOp.Composite {
+        let rt = m.types[inst.ty as usize]
+        if rt.kind == SirTypeKind.Vec || rt.kind == SirTypeKind.Pos || rt.kind == SirTypeKind.Dir || rt.kind == SirTypeKind.Normal || rt.kind == SirTypeKind.Color {
+            if inst.argCount != (sirTypeWidth(&rt) as u32) {
+                return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Composite vector component count mismatch")
+            }
+        } else if rt.kind == SirTypeKind.Mat || rt.kind == SirTypeKind.Xform {
+            if inst.argCount != (sirTypeWidth(&rt) as u32) {
+                return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Composite matrix column count mismatch")
+            }
+        } else if rt.kind == SirTypeKind.Array {
+            if inst.argCount != rt.count {
+                return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Composite array length mismatch")
+            }
+        } else if rt.kind == SirTypeKind.Struct {
+            if inst.argCount != rt.memberCount {
+                return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Composite struct member count mismatch")
+            }
+        } else {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Composite result must be aggregate type")
+        }
+        for k in 0..inst.argCount as usize {
+            let et = m.types[m.insts[m.args[(inst.argStart as usize) + k] as usize].ty as usize]
+            if !sirVerifyCompositeElem(m, &rt, k as u32, &et) {
+                return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Composite operand type mismatch")
+            }
+        }
+        return sirOk()
+    }
+    if op == SirOp.Extract {
+        if inst.argCount != 1 {
+            return sirFail(SirDiagCode.BadSwizzleOrIndex, fIdx, bIdx, iIdx, "Extract requires 1 composite operand")
+        }
+        let ct = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let rt = m.types[inst.ty as usize]
+        if !sirVerifyCompositeElem(m, &ct, inst.imm, &rt) {
+            return sirFail(SirDiagCode.BadSwizzleOrIndex, fIdx, bIdx, iIdx, "Extract index out of bounds or result type mismatch")
+        }
+        return sirOk()
+    }
+    if op == SirOp.Insert {
+        if inst.argCount != 2 {
+            return sirFail(SirDiagCode.BadSwizzleOrIndex, fIdx, bIdx, iIdx, "Insert requires (composite, value)")
+        }
+        let ct = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let vt = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
+        let rt = m.types[inst.ty as usize]
+        if !sirTypeEq(&ct, &rt) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Insert result type must match composite type")
+        }
+        if !sirVerifyCompositeElem(m, &ct, inst.imm, &vt) {
+            return sirFail(SirDiagCode.BadSwizzleOrIndex, fIdx, bIdx, iIdx, "Insert index out of bounds or element type mismatch")
         }
         return sirOk()
     }
@@ -295,8 +890,8 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         if inst.argCount != 2 {
             return sirFail(SirDiagCode.TransformSpaceMismatch, fIdx, bIdx, iIdx, "TransformPos requires (xform, pos)")
         }
-        let xf = m.types[sirInstType(m, m.args[inst.argStart as usize]) as usize]
-        let pv = m.types[sirInstType(m, m.args[(inst.argStart + 1) as usize]) as usize]
+        let xf = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let pv = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
         let rt = m.types[inst.ty as usize]
         if xf.kind != SirTypeKind.Xform {
             return sirFail(SirDiagCode.TransformSpaceMismatch, fIdx, bIdx, iIdx, "TransformPos first arg must be Xform")
@@ -304,7 +899,7 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         if pv.kind != SirTypeKind.Pos || pv.space != xf.space {
             return sirFail(SirDiagCode.TransformSpaceMismatch, fIdx, bIdx, iIdx, "TransformPos input Pos space must match Xform source space")
         }
-        if rt.kind != SirTypeKind.Pos || rt.space != xf.toSpace {
+        if rt.kind != SirTypeKind.Pos || rt.space != xf.toSpace || rt.scalar != xf.scalar {
             return sirFail(SirDiagCode.TransformSpaceMismatch, fIdx, bIdx, iIdx, "TransformPos result Pos space must match Xform target space")
         }
         return sirOk()
@@ -313,8 +908,8 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         if inst.argCount != 2 {
             return sirFail(SirDiagCode.TransformSpaceMismatch, fIdx, bIdx, iIdx, "TransformDir requires (xform, dir)")
         }
-        let xf = m.types[sirInstType(m, m.args[inst.argStart as usize]) as usize]
-        let dv = m.types[sirInstType(m, m.args[(inst.argStart + 1) as usize]) as usize]
+        let xf = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let dv = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
         let rt = m.types[inst.ty as usize]
         if xf.kind != SirTypeKind.Xform {
             return sirFail(SirDiagCode.TransformSpaceMismatch, fIdx, bIdx, iIdx, "TransformDir first arg must be Xform")
@@ -325,7 +920,7 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         if dv.kind != SirTypeKind.Dir || dv.space != xf.space {
             return sirFail(SirDiagCode.TransformSpaceMismatch, fIdx, bIdx, iIdx, "TransformDir input Dir space must match Xform source space")
         }
-        if rt.kind != SirTypeKind.Dir || rt.space != xf.toSpace {
+        if rt.kind != SirTypeKind.Dir || rt.space != xf.toSpace || rt.scalar != xf.scalar {
             return sirFail(SirDiagCode.TransformSpaceMismatch, fIdx, bIdx, iIdx, "TransformDir result Dir space must match Xform target space")
         }
         return sirOk()
@@ -334,8 +929,8 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         if inst.argCount != 2 {
             return sirFail(SirDiagCode.TransformSpaceMismatch, fIdx, bIdx, iIdx, "TransformNormal requires (xform, normal)")
         }
-        let xf = m.types[sirInstType(m, m.args[inst.argStart as usize]) as usize]
-        let nv = m.types[sirInstType(m, m.args[(inst.argStart + 1) as usize]) as usize]
+        let xf = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let nv = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
         let rt = m.types[inst.ty as usize]
         if xf.kind != SirTypeKind.Xform {
             return sirFail(SirDiagCode.TransformSpaceMismatch, fIdx, bIdx, iIdx, "TransformNormal first arg must be Xform")
@@ -343,7 +938,7 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         if nv.kind != SirTypeKind.Normal || nv.space != xf.space {
             return sirFail(SirDiagCode.TransformSpaceMismatch, fIdx, bIdx, iIdx, "TransformNormal input Normal space must match Xform source space")
         }
-        if rt.kind != SirTypeKind.Normal || rt.space != xf.toSpace {
+        if rt.kind != SirTypeKind.Normal || rt.space != xf.toSpace || rt.scalar != xf.scalar {
             return sirFail(SirDiagCode.TransformSpaceMismatch, fIdx, bIdx, iIdx, "TransformNormal result Normal space must match Xform target space")
         }
         return sirOk()
@@ -352,7 +947,7 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         if inst.argCount != 1 {
             return sirFail(SirDiagCode.ColorSpaceMismatch, fIdx, bIdx, iIdx, "ColorConvert requires 1 color operand")
         }
-        let src = m.types[sirInstType(m, m.args[inst.argStart as usize]) as usize]
+        let src = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
         let dst = m.types[inst.ty as usize]
         if src.kind != SirTypeKind.Color || dst.kind != SirTypeKind.Color {
             return sirFail(SirDiagCode.ColorSpaceMismatch, fIdx, bIdx, iIdx, "ColorConvert requires Color source and destination types")
@@ -360,38 +955,138 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         if !sirIsColorSpace(src.space) || !sirIsColorSpace(dst.space) {
             return sirFail(SirDiagCode.ColorSpaceMismatch, fIdx, bIdx, iIdx, "ColorConvert requires valid color spaces")
         }
+        if src.scalar != dst.scalar || src.width != dst.width {
+            return sirFail(SirDiagCode.ColorSpaceMismatch, fIdx, bIdx, iIdx, "ColorConvert source and destination precision/width must match")
+        }
         return sirOk()
     }
     if op == SirOp.Add || op == SirOp.Sub {
         if inst.argCount != 2 {
             return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Add/Sub require 2 operands")
         }
-        let la = m.types[sirInstType(m, m.args[inst.argStart as usize]) as usize]
-        let rb = m.types[sirInstType(m, m.args[(inst.argStart + 1) as usize]) as usize]
+        let la = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let rb = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
         let res = m.types[inst.ty as usize]
-        return sirCheckAddSub(m, op, &res, &la, &rb, fIdx, bIdx, iIdx)
+        return sirCheckAddSub(op, &res, &la, &rb, fIdx, bIdx, iIdx)
     }
-    if op == SirOp.Mul || op == SirOp.Div || op == SirOp.Mod || op == SirOp.BitAnd || op == SirOp.BitOr || op == SirOp.BitXor || op == SirOp.Shl || op == SirOp.Shr || op == SirOp.Min || op == SirOp.Max || op == SirOp.Pow {
+    if op == SirOp.Mul {
         if inst.argCount != 2 {
-            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "binary op requires 2 operands")
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Mul requires 2 operands")
         }
-        let la = m.types[sirInstType(m, m.args[inst.argStart as usize]) as usize]
-        let rb = m.types[sirInstType(m, m.args[(inst.argStart + 1) as usize]) as usize]
+        let la = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let rb = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
+        return sirCheckMul(&res, &la, &rb, fIdx, bIdx, iIdx)
+    }
+    if op == SirOp.Div || op == SirOp.Mod {
+        if inst.argCount != 2 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Div/Mod require 2 operands")
+        }
+        let la = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let rb = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
         let sd = sirCheckSpacePair(&la, &rb, fIdx, bIdx, iIdx)
         if !sd.ok {
             return sd
+        }
+        if !sirTypeIsNumeric(&la) || !sirTypeEq(&la, &rb) || !sirTypeEq(&res, &la) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Div/Mod operands and result must match and be numeric")
         }
         return sirOk()
     }
-    if op == SirOp.Eq || op == SirOp.Ne || op == SirOp.Lt || op == SirOp.Le || op == SirOp.Gt || op == SirOp.Ge || op == SirOp.And || op == SirOp.Or {
+    if op == SirOp.BitAnd || op == SirOp.BitOr || op == SirOp.BitXor {
         if inst.argCount != 2 {
-            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "comparison/logical op requires 2 operands")
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "bitwise op requires 2 operands")
         }
-        let la = m.types[sirInstType(m, m.args[inst.argStart as usize]) as usize]
-        let rb = m.types[sirInstType(m, m.args[(inst.argStart + 1) as usize]) as usize]
+        let la = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let rb = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
+        if !sirTypeIsIntLike(&la) || !sirTypeEq(&la, &rb) || !sirTypeEq(&res, &la) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "bitwise op requires matching integer operands and result")
+        }
+        return sirOk()
+    }
+    if op == SirOp.Shl || op == SirOp.Shr {
+        if inst.argCount != 2 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "shift op requires 2 operands")
+        }
+        let la = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let rb = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
+        if !sirTypeIsIntLike(&la) || !sirTypeIsIntLike(&rb) || sirTypeWidth(&la) != sirTypeWidth(&rb) || !sirTypeEq(&res, &la) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "shift op requires matching-width integer operands and result matching LHS")
+        }
+        return sirOk()
+    }
+    if op == SirOp.Eq || op == SirOp.Ne {
+        if inst.argCount != 2 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Eq/Ne require 2 operands")
+        }
+        let la = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let rb = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
         let sd = sirCheckSpacePair(&la, &rb, fIdx, bIdx, iIdx)
         if !sd.ok {
             return sd
+        }
+        if (!sirTypeIsNumeric(&la) && !sirTypeIsBoolLike(&la)) || !sirTypeEq(&la, &rb) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Eq/Ne require matching scalar/vector operands")
+        }
+        if !sirTypeIsBoolLike(&res) || sirTypeWidth(&res) != sirTypeWidth(&la) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Eq/Ne result must be bool matching operand width")
+        }
+        return sirOk()
+    }
+    if op == SirOp.Lt || op == SirOp.Le || op == SirOp.Gt || op == SirOp.Ge {
+        if inst.argCount != 2 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "comparison op requires 2 operands")
+        }
+        let la = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let rb = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
+        let sd = sirCheckSpacePair(&la, &rb, fIdx, bIdx, iIdx)
+        if !sd.ok {
+            return sd
+        }
+        if !sirTypeIsNumeric(&la) || !sirTypeEq(&la, &rb) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "comparison op requires matching numeric operands")
+        }
+        if !sirTypeIsBoolLike(&res) || sirTypeWidth(&res) != sirTypeWidth(&la) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "comparison result must be bool matching operand width")
+        }
+        return sirOk()
+    }
+    if op == SirOp.And || op == SirOp.Or {
+        if inst.argCount != 2 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "logical op requires 2 operands")
+        }
+        let la = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let rb = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
+        if !sirTypeIsBoolLike(&la) || !sirTypeEq(&la, &rb) || !sirTypeEq(&res, &la) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "logical op requires matching bool operands and result")
+        }
+        return sirOk()
+    }
+    if op == SirOp.Not {
+        if inst.argCount != 1 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Not requires 1 operand")
+        }
+        let a = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
+        if !sirTypeIsBoolLike(&a) || !sirTypeEq(&res, &a) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Not requires matching bool operand and result")
+        }
+        return sirOk()
+    }
+    if op == SirOp.Neg {
+        if inst.argCount != 1 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Neg requires 1 operand")
+        }
+        let a = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
+        if !(sirTypeIsFloatLike(&a) || (sirTypeIsIntLike(&a) && sirScalarIsSigned(a.scalar))) || !sirTypeEq(&res, &a) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Neg requires signed int or float operand matching result")
         }
         return sirOk()
     }
@@ -399,9 +1094,13 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         if inst.argCount != 3 {
             return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Select requires (cond, a, b)")
         }
-        let la = m.types[sirInstType(m, m.args[(inst.argStart + 1) as usize]) as usize]
-        let rb = m.types[sirInstType(m, m.args[(inst.argStart + 2) as usize]) as usize]
+        let cond = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let la = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
+        let rb = m.types[m.insts[m.args[(inst.argStart + 2) as usize] as usize].ty as usize]
         let res = m.types[inst.ty as usize]
+        if !sirTypeIsBoolLike(&cond) {
+            return sirFail(SirDiagCode.BadCondType, fIdx, bIdx, iIdx, "Select condition must be bool scalar or bool vector")
+        }
         let sd = sirCheckSpacePair(&la, &rb, fIdx, bIdx, iIdx)
         if !sd.ok {
             return sd
@@ -409,36 +1108,197 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         if !sirTypeEq(&la, &rb) || !sirTypeEq(&res, &la) {
             return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Select branches and result must have identical type")
         }
-        return sirOk()
-    }
-    if op == SirOp.Mix || op == SirOp.Clamp || op == SirOp.Fma {
-        if inst.argCount != 3 {
-            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "ternary op requires 3 operands")
-        }
-        let a = m.types[sirInstType(m, m.args[inst.argStart as usize]) as usize]
-        let b = m.types[sirInstType(m, m.args[(inst.argStart + 1) as usize]) as usize]
-        let sd = sirCheckSpacePair(&a, &b, fIdx, bIdx, iIdx)
-        if !sd.ok {
-            return sd
-        }
-        if op == SirOp.Clamp {
-            let c = m.types[sirInstType(m, m.args[(inst.argStart + 2) as usize]) as usize]
-            let sd2 = sirCheckSpacePair(&a, &c, fIdx, bIdx, iIdx)
-            if !sd2.ok {
-                return sd2
+        if sirTypeIsVecLike(&la) {
+            if cond.kind == SirTypeKind.Vec && cond.width != sirTypeWidth(&la) {
+                return sirFail(SirDiagCode.BadCondType, fIdx, bIdx, iIdx, "Select vector condition width must match operands")
             }
+        } else if cond.kind != SirTypeKind.Scalar {
+            return sirFail(SirDiagCode.BadCondType, fIdx, bIdx, iIdx, "Select scalar value requires scalar bool condition")
         }
         return sirOk()
     }
-    if op == SirOp.Dot || op == SirOp.Cross {
+    if op == SirOp.Min || op == SirOp.Max {
         if inst.argCount != 2 {
-            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Dot/Cross require 2 vector operands")
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Min/Max require 2 operands")
         }
-        let a = m.types[sirInstType(m, m.args[inst.argStart as usize]) as usize]
-        let b = m.types[sirInstType(m, m.args[(inst.argStart + 1) as usize]) as usize]
+        let la = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let rb = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
+        let sd = sirCheckSpacePair(&la, &rb, fIdx, bIdx, iIdx)
+        if !sd.ok {
+            return sd
+        }
+        if !sirTypeIsNumeric(&la) || !sirTypeEq(&la, &rb) || !sirTypeEq(&res, &la) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Min/Max operands and result must match and be numeric")
+        }
+        return sirOk()
+    }
+    if op == SirOp.Pow {
+        if inst.argCount != 2 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Pow requires 2 operands")
+        }
+        let la = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let rb = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
+        let sd = sirCheckSpacePair(&la, &rb, fIdx, bIdx, iIdx)
+        if !sd.ok {
+            return sd
+        }
+        if !sirTypeIsFloatLike(&la) || !sirTypeEq(&la, &rb) || !sirTypeEq(&res, &la) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Pow requires matching float operands and result")
+        }
+        return sirOk()
+    }
+    if op == SirOp.Sqrt || op == SirOp.Exp || op == SirOp.Log || op == SirOp.Sin || op == SirOp.Cos || op == SirOp.Floor {
+        if inst.argCount != 1 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "unary math op requires 1 operand")
+        }
+        let a = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
+        if !sirTypeIsFloatLike(&a) || !sirTypeEq(&res, &a) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "unary math op requires matching float operand and result")
+        }
+        return sirOk()
+    }
+    if op == SirOp.Abs {
+        if inst.argCount != 1 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Abs requires 1 operand")
+        }
+        let a = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
+        if !sirTypeIsNumeric(&a) || !sirTypeEq(&res, &a) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Abs requires matching numeric operand and result")
+        }
+        return sirOk()
+    }
+    if op == SirOp.Normalize {
+        if inst.argCount != 1 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Normalize requires 1 operand")
+        }
+        let a = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
+        if !sirTypeIsVecLike(&a) || !sirScalarIsFloat(a.scalar) || !sirTypeEq(&res, &a) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Normalize requires float vector matching result")
+        }
+        return sirOk()
+    }
+    if op == SirOp.Mix {
+        if inst.argCount != 3 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Mix requires 3 operands")
+        }
+        let a = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let b = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
+        let t = m.types[m.insts[m.args[(inst.argStart + 2) as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
         let sd = sirCheckSpacePair(&a, &b, fIdx, bIdx, iIdx)
         if !sd.ok {
             return sd
+        }
+        if !sirTypeIsFloatLike(&a) || !sirTypeEq(&a, &b) || !sirTypeEq(&res, &a) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Mix requires matching float operands and result")
+        }
+        let tOk = sirTypeEq(&t, &a) || (t.kind == SirTypeKind.Scalar && t.scalar == a.scalar)
+        if !tOk {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Mix interpolant must match operand type or scalar precision")
+        }
+        return sirOk()
+    }
+    if op == SirOp.Clamp {
+        if inst.argCount != 3 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Clamp requires 3 operands")
+        }
+        let a = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let b = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
+        let c = m.types[m.insts[m.args[(inst.argStart + 2) as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
+        let sd = sirCheckSpacePair(&a, &b, fIdx, bIdx, iIdx)
+        if !sd.ok {
+            return sd
+        }
+        let sd2 = sirCheckSpacePair(&a, &c, fIdx, bIdx, iIdx)
+        if !sd2.ok {
+            return sd2
+        }
+        if !sirTypeIsNumeric(&a) || !sirTypeEq(&a, &b) || !sirTypeEq(&a, &c) || !sirTypeEq(&res, &a) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Clamp operands and result must match and be numeric")
+        }
+        return sirOk()
+    }
+    if op == SirOp.Fma {
+        if inst.argCount != 3 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Fma requires 3 operands")
+        }
+        let a = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let b = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
+        let c = m.types[m.insts[m.args[(inst.argStart + 2) as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
+        let sd = sirCheckSpacePair(&a, &b, fIdx, bIdx, iIdx)
+        if !sd.ok {
+            return sd
+        }
+        let sd2 = sirCheckSpacePair(&a, &c, fIdx, bIdx, iIdx)
+        if !sd2.ok {
+            return sd2
+        }
+        if !sirTypeIsFloatLike(&a) || !sirTypeEq(&a, &b) || !sirTypeEq(&a, &c) || !sirTypeEq(&res, &a) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Fma operands and result must match and be float")
+        }
+        return sirOk()
+    }
+    if op == SirOp.Dot {
+        if inst.argCount != 2 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Dot requires 2 vector operands")
+        }
+        let a = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let b = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
+        let sd = sirCheckSpacePair(&a, &b, fIdx, bIdx, iIdx)
+        if !sd.ok {
+            return sd
+        }
+        if !sirTypeIsVecLike(&a) || !sirScalarIsFloat(a.scalar) || !sirTypeEq(&a, &b) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Dot requires matching float vector operands")
+        }
+        if res.kind != SirTypeKind.Scalar || res.scalar != a.scalar {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Dot result must be scalar matching vector precision")
+        }
+        return sirOk()
+    }
+    if op == SirOp.Cross {
+        if inst.argCount != 2 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Cross requires 2 vector operands")
+        }
+        let a = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let b = m.types[m.insts[m.args[(inst.argStart + 1) as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
+        let sd = sirCheckSpacePair(&a, &b, fIdx, bIdx, iIdx)
+        if !sd.ok {
+            return sd
+        }
+        if !sirTypeIsVecLike(&a) || !sirScalarIsFloat(a.scalar) || sirTypeWidth(&a) != 3 || !sirTypeEq(&a, &b) || !sirTypeEq(&res, &a) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Cross requires matching float vec3 operands and result")
+        }
+        return sirOk()
+    }
+    if op == SirOp.Cast {
+        if inst.argCount != 1 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Cast requires 1 operand")
+        }
+        let a = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
+        if !sirTypeIsNumeric(&a) || !sirTypeIsNumeric(&res) || sirTypeWidth(&a) != sirTypeWidth(&res) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Cast requires matching-width numeric types")
+        }
+        return sirOk()
+    }
+    if op == SirOp.Bitcast {
+        if inst.argCount != 1 {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Bitcast requires 1 operand")
+        }
+        let a = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
+        let res = m.types[inst.ty as usize]
+        if !sirTypeIsNumeric(&a) || !sirTypeIsNumeric(&res) || sirTypeWidth(&a) != sirTypeWidth(&res) || sirScalarBytes(a.scalar) != sirScalarBytes(res.scalar) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Bitcast requires numeric types with identical width and bit size")
         }
         return sirOk()
     }
@@ -446,16 +1306,26 @@ func sirVerifyInst(m: &SirModule, fIdx: u32, bIdx: u32, iIdx: u32) -> SirDiag {
         if inst.imm >= m.funcCount {
             return sirFail(SirDiagCode.BadFuncRef, fIdx, bIdx, iIdx, "Call target function out of range")
         }
+        let targetRet = m.funcs[inst.imm as usize].retTy
+        if targetRet >= m.typeCount || !sirTypeEq(&m.types[inst.ty as usize], &m.types[targetRet as usize]) {
+            return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "Call result type must match callee return type")
+        }
         return sirOk()
     }
     if op == SirOp.SpaceCast {
         if inst.argCount != 1 {
             return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "SpaceCast requires 1 operand")
         }
-        let src = m.types[sirInstType(m, m.args[inst.argStart as usize]) as usize]
+        let src = m.types[m.insts[m.args[inst.argStart as usize] as usize].ty as usize]
         let dst = m.types[inst.ty as usize]
         if !sirTypePhysEq(&src, &dst) {
             return sirFail(SirDiagCode.TypeMismatch, fIdx, bIdx, iIdx, "SpaceCast source and target must share physical layout")
+        }
+        if sirTypeIsTagged(&src) && sirTypeIsTagged(&dst) && !sirTypeEq(&src, &dst) {
+            if src.kind == SirTypeKind.Color || dst.kind == SirTypeKind.Color {
+                return sirFail(SirDiagCode.ColorSpaceMismatch, fIdx, bIdx, iIdx, "SpaceCast cannot retag between color/tagged spaces; use ColorConvert")
+            }
+            return sirFail(SirDiagCode.SpaceMismatch, fIdx, bIdx, iIdx, "SpaceCast cannot retag between distinct phantom spaces")
         }
         return sirOk()
     }
@@ -484,56 +1354,56 @@ func SirVerify(m: &SirModule) -> SirDiag {
     if (m.instCount as usize) > SirMaxInsts {
         return sirFail(SirDiagCode.BadInstRef, SirNoRef, SirNoRef, SirNoRef, "instCount exceeds arena")
     }
-    for i in 0..m.typeCount as usize {
-        let t = m.types[i]
-        if (t.kind == SirTypeKind.Array || t.kind == SirTypeKind.RuntimeArray || t.kind == SirTypeKind.Pointer) && t.elem >= m.typeCount {
-            return sirFail(SirDiagCode.BadTypeRef, SirNoRef, SirNoRef, SirNoRef, "composite element type out of range")
-        }
-        if t.kind == SirTypeKind.Struct {
-            if t.memberStart + t.memberCount > m.memberCount {
-                return sirFail(SirDiagCode.BadStructMember, SirNoRef, SirNoRef, SirNoRef, "struct member slice out of range")
-            }
-            for j in 0..t.memberCount as usize {
-                if m.members[(t.memberStart as usize) + j].ty >= m.typeCount {
-                    return sirFail(SirDiagCode.BadTypeRef, SirNoRef, SirNoRef, SirNoRef, "struct member type out of range")
-                }
-            }
-        }
+    if (m.argCount as usize) > SirMaxArgs {
+        return sirFail(SirDiagCode.BadInstRef, SirNoRef, SirNoRef, SirNoRef, "argCount exceeds arena")
     }
-    for i in 0..m.constCount as usize {
-        let c = m.consts[i]
-        if c.ty >= m.typeCount {
-            return sirFail(SirDiagCode.BadTypeRef, SirNoRef, SirNoRef, SirNoRef, "constant type out of range")
-        }
-        if c.cCount > 0 {
-            if c.cStart + c.cCount > m.argCount {
-                return sirFail(SirDiagCode.BadConstRef, SirNoRef, SirNoRef, SirNoRef, "composite constant slice out of range")
-            }
-            for j in 0..c.cCount as usize {
-                if m.args[(c.cStart as usize) + j] >= m.constCount {
-                    return sirFail(SirDiagCode.BadConstRef, SirNoRef, SirNoRef, SirNoRef, "composite constant elem out of range")
-                }
-            }
-        }
+    let td = sirVerifyTypes(m)
+    if !td.ok {
+        return td
+    }
+    let cd = sirVerifyConsts(m)
+    if !cd.ok {
+        return cd
     }
     for i in 0..m.globalCount as usize {
         let g = m.globals[i]
         if g.ty >= m.typeCount || m.types[g.ty as usize].kind != SirTypeKind.Pointer {
             return sirFail(SirDiagCode.BadGlobalRef, SirNoRef, SirNoRef, SirNoRef, "global must have pointer type")
         }
+        if m.types[g.ty as usize].addr != g.addr {
+            return sirFail(SirDiagCode.BadPointer, SirNoRef, SirNoRef, SirNoRef, "global address space must match pointer type")
+        }
+    }
+    // Build global ownership tables and reject overlapping function/block slices.
+    var blockOwnerFunc: [128]u32
+    var instOwnerBlock: [512]u32
+    var instOwnerFunc: [512]u32
+    for i in 0..128usize {
+        blockOwnerFunc[i] = SirNoRef
+    }
+    for i in 0..512usize {
+        instOwnerBlock[i] = SirNoRef
+        instOwnerFunc[i] = SirNoRef
     }
     for fi in 0..m.funcCount as usize {
         let fn = m.funcs[fi]
         if fn.retTy >= m.typeCount {
             return sirFail(SirDiagCode.BadTypeRef, fi as u32, SirNoRef, SirNoRef, "function return type out of range")
         }
-        if fn.firstBlock + fn.blockCount > m.blockCount {
+        if !sirSliceInBounds(fn.firstBlock, fn.blockCount, m.blockCount) {
             return sirFail(SirDiagCode.BadBlockRef, fi as u32, SirNoRef, SirNoRef, "function block slice out of range")
+        }
+        if fn.blockCount == 0 {
+            return sirFail(SirDiagCode.BlockUnterminated, fi as u32, SirNoRef, SirNoRef, "function must contain at least one block")
         }
         for bi in 0..fn.blockCount as usize {
             let blkIdx = (fn.firstBlock as usize) + bi
+            if blockOwnerFunc[blkIdx] != SirNoRef {
+                return sirFail(SirDiagCode.BadBlockRef, fi as u32, blkIdx as u32, SirNoRef, "block owned by multiple functions")
+            }
+            blockOwnerFunc[blkIdx] = fi as u32
             let blk = m.blocks[blkIdx]
-            if blk.firstInst + blk.instCount > m.instCount {
+            if !sirSliceInBounds(blk.firstInst, blk.instCount, m.instCount) {
                 return sirFail(SirDiagCode.BadInstRef, fi as u32, blkIdx as u32, SirNoRef, "block inst slice out of range")
             }
             if blk.instCount == 0 {
@@ -541,14 +1411,208 @@ func SirVerify(m: &SirModule) -> SirDiag {
             }
             for ii in 0..blk.instCount as usize {
                 let iIdx = (blk.firstInst as usize) + ii
-                let d = sirVerifyInst(m, fi as u32, blkIdx as u32, iIdx as u32)
-                if !d.ok {
-                    return d
+                if instOwnerBlock[iIdx] != SirNoRef {
+                    return sirFail(SirDiagCode.BadInstRef, fi as u32, blkIdx as u32, iIdx as u32, "instruction owned by multiple blocks")
+                }
+                instOwnerBlock[iIdx] = blkIdx as u32
+                instOwnerFunc[iIdx] = fi as u32
+            }
+        }
+    }
+    // Verify each function's CFG, structured merges, dominators, Phis, and instructions.
+    for fi in 0..m.funcCount as usize {
+        let fn = m.funcs[fi]
+        let n = fn.blockCount as usize
+        // Pre-pass: check terminators, Phi prefix, merge placement, and build predecessor sets.
+        var predSets: [128]SirBitSet128
+        var predCounts: [128]u32
+        for bi in 0..n {
+            predSets[bi] = sirBsEmpty()
+            predCounts[bi] = 0
+        }
+        for bi in 0..n {
+            let blkIdx = (fn.firstBlock as usize) + bi
+            let blk = m.blocks[blkIdx]
+            var seenNonPhi = false
+            var mergeCount: u32 = 0
+            for ii in 0..blk.instCount as usize {
+                let iIdx = (blk.firstInst as usize) + ii
+                let inst = m.insts[iIdx]
+                if !sirSliceInBounds(inst.argStart, inst.argCount, m.argCount) {
+                    return sirFail(SirDiagCode.BadInstRef, fi as u32, blkIdx as u32, iIdx as u32, "instruction arg slice out of bounds")
+                }
+                if inst.op == SirOp.Phi {
+                    if seenNonPhi {
+                        return sirFail(SirDiagCode.BadPhi, fi as u32, blkIdx as u32, iIdx as u32, "Phi must appear in block prefix before non-Phi instructions")
+                    }
+                } else {
+                    seenNonPhi = true
+                }
+                let isLast = (ii + 1 == (blk.instCount as usize))
+                if sirOpIsTerminator(inst.op) && !isLast {
+                    return sirFail(SirDiagCode.BadCfg, fi as u32, blkIdx as u32, iIdx as u32, "terminator instruction inside basic block")
+                }
+                if isLast && !sirOpIsTerminator(inst.op) {
+                    return sirFail(SirDiagCode.BlockUnterminated, fi as u32, blkIdx as u32, iIdx as u32, "basic block missing terminator")
+                }
+                if inst.op == SirOp.SelectionMerge || inst.op == SirOp.LoopMerge {
+                    mergeCount += 1
+                    if mergeCount > 1 || ii + 2 != (blk.instCount as usize) {
+                        return sirFail(SirDiagCode.BadCfg, fi as u32, blkIdx as u32, iIdx as u32, "merge instruction must appear uniquely immediately before terminator")
+                    }
+                    let termOp = m.insts[(blk.firstInst + blk.instCount - 1) as usize].op
+                    if inst.op == SirOp.SelectionMerge && termOp != SirOp.BranchCond {
+                        return sirFail(SirDiagCode.BadCfg, fi as u32, blkIdx as u32, iIdx as u32, "SelectionMerge must precede BranchCond")
+                    }
+                    if inst.op == SirOp.LoopMerge && termOp != SirOp.BranchCond && termOp != SirOp.Branch {
+                        return sirFail(SirDiagCode.BadCfg, fi as u32, blkIdx as u32, iIdx as u32, "LoopMerge must precede Branch or BranchCond")
+                    }
                 }
             }
             let lastIdx = (blk.firstInst + blk.instCount - 1) as usize
-            if !sirOpIsTerminator(m.insts[lastIdx].op) {
-                return sirFail(SirDiagCode.BlockUnterminated, fi as u32, blkIdx as u32, lastIdx as u32, "basic block missing terminator")
+            let term = m.insts[lastIdx]
+            if term.op == SirOp.Branch {
+                if term.imm >= m.blockCount || blockOwnerFunc[term.imm as usize] != (fi as u32) {
+                    return sirFail(SirDiagCode.BadBlockRef, fi as u32, blkIdx as u32, lastIdx as u32, "branch target out of function")
+                }
+                let succ = (term.imm - fn.firstBlock) as usize
+                if !sirBsHas(&predSets[succ], bi as u32) {
+                    sirBsSet(&mut predSets[succ], bi as u32)
+                    predCounts[succ] += 1
+                }
+            } else if term.op == SirOp.BranchCond {
+                if term.imm >= m.blockCount || term.aux >= m.blockCount || blockOwnerFunc[term.imm as usize] != (fi as u32) || blockOwnerFunc[term.aux as usize] != (fi as u32) {
+                    return sirFail(SirDiagCode.BadBlockRef, fi as u32, blkIdx as u32, lastIdx as u32, "BranchCond target out of function")
+                }
+                let s0 = (term.imm - fn.firstBlock) as usize
+                if !sirBsHas(&predSets[s0], bi as u32) {
+                    sirBsSet(&mut predSets[s0], bi as u32)
+                    predCounts[s0] += 1
+                }
+                let s1 = (term.aux - fn.firstBlock) as usize
+                if !sirBsHas(&predSets[s1], bi as u32) {
+                    sirBsSet(&mut predSets[s1], bi as u32)
+                    predCounts[s1] += 1
+                }
+            }
+        }
+        // Compute reachability from entry block (local index 0).
+        var reachable: [128]bool
+        var queue: [128]u32
+        var qHead: usize = 0
+        var qTail: usize = 0
+        reachable[0] = true
+        queue[qTail] = 0
+        qTail += 1
+        while qHead < qTail {
+            let u = queue[qHead]
+            qHead += 1
+            let blk = m.blocks[(fn.firstBlock + u) as usize]
+            let term = m.insts[(blk.firstInst + blk.instCount - 1) as usize]
+            if term.op == SirOp.Branch {
+                let s = term.imm - fn.firstBlock
+                if !reachable[s as usize] {
+                    reachable[s as usize] = true
+                    queue[qTail] = s
+                    qTail += 1
+                }
+            } else if term.op == SirOp.BranchCond {
+                let s0 = term.imm - fn.firstBlock
+                if !reachable[s0 as usize] {
+                    reachable[s0 as usize] = true
+                    queue[qTail] = s0
+                    qTail += 1
+                }
+                let s1 = term.aux - fn.firstBlock
+                if !reachable[s1 as usize] {
+                    reachable[s1 as usize] = true
+                    queue[qTail] = s1
+                    qTail += 1
+                }
+            }
+        }
+        // Compute exact dominator bitsets over reachable blocks.
+        var allReach = sirBsEmpty()
+        for bi in 0..n {
+            if reachable[bi] {
+                sirBsSet(&mut allReach, bi as u32)
+            }
+        }
+        var dom: [128]SirBitSet128
+        dom[0] = sirBsEmpty()
+        sirBsSet(&mut dom[0], 0)
+        for bi in 1..n {
+            if reachable[bi] {
+                dom[bi] = allReach
+            } else {
+                dom[bi] = sirBsEmpty()
+            }
+        }
+        var changed = true
+        while changed {
+            changed = false
+            for bi in 1..n {
+                if !reachable[bi] {
+                    continue
+                }
+                var first = true
+                var inter = sirBsEmpty()
+                for pi in 0..n {
+                    if reachable[pi] && sirBsHas(&predSets[bi], pi as u32) {
+                        if first {
+                            inter = dom[pi]
+                            first = false
+                        } else {
+                            inter = sirBsAnd(&inter, &dom[pi])
+                        }
+                    }
+                }
+                sirBsSet(&mut inter, bi as u32)
+                if !sirBsEq(&inter, &dom[bi]) {
+                    dom[bi] = inter
+                    changed = true
+                }
+            }
+        }
+        // Verify all instructions and exact Phi predecessor-set equality.
+        for bi in 0..n {
+            let blkIdx = (fn.firstBlock as usize) + bi
+            let blk = m.blocks[blkIdx]
+            for ii in 0..blk.instCount as usize {
+                let iIdx = (blk.firstInst as usize) + ii
+                let d = sirVerifyInst(
+                    m,
+                    fi as u32,
+                    blkIdx as u32,
+                    iIdx as u32,
+                    reachable[bi],
+                    &instOwnerBlock,
+                    &instOwnerFunc,
+                    &blockOwnerFunc,
+                    &dom,
+                    &reachable,
+                    fn.firstBlock,
+                )
+                if !d.ok {
+                    return d
+                }
+                if m.insts[iIdx].op == SirOp.Phi {
+                    let inst = m.insts[iIdx]
+                    var phiPreds = sirBsEmpty()
+                    var k: u32 = 0
+                    while k < inst.argCount {
+                        let predBlk = m.args[(inst.argStart + k + 1) as usize]
+                        let lp = predBlk - fn.firstBlock
+                        if !sirBsHas(&predSets[bi], lp) {
+                            return sirFail(SirDiagCode.BadPhi, fi as u32, blkIdx as u32, iIdx as u32, "Phi lists block that is not a CFG predecessor")
+                        }
+                        sirBsSet(&mut phiPreds, lp)
+                        k += 2
+                    }
+                    if !sirBsEq(&phiPreds, &predSets[bi]) {
+                        return sirFail(SirDiagCode.BadPhi, fi as u32, blkIdx as u32, iIdx as u32, "Phi predecessor set must equal CFG predecessor set")
+                    }
+                }
             }
         }
     }

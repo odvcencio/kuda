@@ -17,7 +17,10 @@ const (
     SsimC2: f64 = 0.0009
     LumaBins: usize = 1024
     De00Bins: usize = 2048
+    De00SubBins: usize = 64
     De00HistMax: f64 = 100.0
+    // Tolerance for exact 180-degree antipodal hue differences in CIEDE2000.
+    HueAntipodeEpsDeg: f64 = 1.0e-12
 )
 
 // Normalized 11-tap 1D Gaussian kernel (sigma = 1.5, sum = 1.0).
@@ -112,7 +115,7 @@ func DeltaE00(lab1: [3]f64, lab2: [3]f64) -> f64 {
     var dhp = 0.0
     if prod != 0.0 {
         let dh = h2p - h1p
-        if math.abs(dh) <= 180.0 {
+        if math.abs(dh) <= 180.0 + HueAntipodeEpsDeg {
             dhp = dh
         } else if dh > 180.0 {
             dhp = dh - 360.0
@@ -125,7 +128,7 @@ func DeltaE00(lab1: [3]f64, lab2: [3]f64) -> f64 {
     let cpBar = 0.5 * (c1p + c2p)
     var hpBar = h1p + h2p
     if prod != 0.0 {
-        if math.abs(h1p - h2p) <= 180.0 {
+        if math.abs(h1p - h2p) <= 180.0 + HueAntipodeEpsDeg {
             hpBar = 0.5 * (h1p + h2p)
         } else if h1p + h2p < 360.0 {
             hpBar = 0.5 * (h1p + h2p + 360.0)
@@ -168,44 +171,35 @@ func validRgbPair(refRgb: []f32, candRgb: []f32, width: usize, height: usize) ->
     return true
 }
 
+@assert_fact(allocates == none)
+func reflectIndex(idx: i64, size: usize) -> usize {
+    if size <= 1 {
+        return 0
+    }
+    let n = size as i64
+    var i = idx
+    while i < 0 || i >= n {
+        if i < 0 {
+            i = -i - 1
+        } else if i >= n {
+            i = 2 * n - 1 - i
+        }
+    }
+    return i as usize
+}
+
 // 11x11 Gaussian SSIM on Rec.709 luminance (sigma = 1.5, K1 = 0.01, K2 = 0.03, L = 1.0).
-// Falls back to global SSIM when either dimension is smaller than 11 pixels.
+// Uses consistent reflected boundary padding across all image dimensions so
+// small and medium images transition smoothly without a size cliff.
 @assert_fact(allocates == none)
 func ComputeSSIM(refRgb: []f32, candRgb: []f32, width: usize, height: usize) -> f64 {
     guard validRgbPair(refRgb, candRgb, width, height) else {
         return 0.0
     }
-    if width < 11 || height < 11 {
-        let pixels = width * height
-        let inv = 1.0 / (pixels as f64)
-        var muX = 0.0
-        var muY = 0.0
-        var xx = 0.0
-        var yy = 0.0
-        var xy = 0.0
-        for p in 0..pixels {
-            let idx = p * 3
-            let vx = 0.2126 * (refRgb[idx] as f64) + 0.7152 * (refRgb[idx + 1] as f64) + 0.0722 * (refRgb[idx + 2] as f64)
-            let vy = 0.2126 * (candRgb[idx] as f64) + 0.7152 * (candRgb[idx + 1] as f64) + 0.0722 * (candRgb[idx + 2] as f64)
-            muX += vx
-            muY += vy
-            xx += vx * vx
-            yy += vy * vy
-            xy += vx * vy
-        }
-        muX *= inv
-        muY *= inv
-        let varX = math.max(0.0, xx * inv - muX * muX)
-        let varY = math.max(0.0, yy * inv - muY * muY)
-        let covXY = xy * inv - muX * muY
-        let num = (2.0 * muX * muY + SsimC1) * (2.0 * covXY + SsimC2)
-        let den = (muX * muX + muY * muY + SsimC1) * (varX + varY + SsimC2)
-        return num / den
-    }
     var sum = 0.0
     var count: usize = 0
-    for y in 5..(height - 5) {
-        for x in 5..(width - 5) {
+    for y in 0..height {
+        for x in 0..width {
             var muX = 0.0
             var muY = 0.0
             var xx = 0.0
@@ -213,10 +207,10 @@ func ComputeSSIM(refRgb: []f32, candRgb: []f32, width: usize, height: usize) -> 
             var xy = 0.0
             for ky in 0..11 {
                 let wy = Gauss11[ky]
-                let sy = y + ky - 5
+                let sy = reflectIndex((y as i64) + (ky as i64) - 5, height)
                 for kx in 0..11 {
                     let w = wy * Gauss11[kx]
-                    let sx = x + kx - 5
+                    let sx = reflectIndex((x as i64) + (kx as i64) - 5, width)
                     let vx = lumaAt(refRgb, sx, sy, width)
                     let vy = lumaAt(candRgb, sx, sy, width)
                     muX += w * vx
@@ -275,7 +269,8 @@ func HpRatio(refRgb: []f32, candRgb: []f32, width: usize, height: usize) -> f64 
         return 1.0
     }
     guard refEnergy > 0.0 else {
-        return 0.0
+        // Flat reference with textured candidate has unbounded high-pass ratio.
+        return math.f64_from_bits(0x7ff0000000000000)
     }
     return math.sqrt(candEnergy / refEnergy)
 }
@@ -352,11 +347,15 @@ func histPercentile(hist: &[1024]usize, total: usize, frac: f64) -> f64 {
     guard total > 0 else {
         return 0.0
     }
-    let target = frac * ((total - 1) as f64)
+    // Zero-based rank: select the first cumulative count strictly > targetRank.
+    let target = math.floor(frac * ((total - 1) as f64))
     var acc: usize = 0
     for i in 0..LumaBins {
         acc += hist[i]
-        if (acc as f64) >= target {
+        if (acc as f64) > target {
+            if i == 0 {
+                return 0.0
+            }
             return ((i as f64) + 0.5) / (LumaBins as f64)
         }
     }
@@ -396,25 +395,69 @@ func ComputeLumaStats(rgb: []f32, width: usize, height: usize) -> LumaStats {
 }
 
 @assert_fact(allocates == none)
-func de00Percentile(hist: &[2048]usize, total: usize, frac: f64, maxVal: f64) -> f64 {
-    guard total > 0 else {
-        return 0.0
+func de00BinOf(de: f64) -> usize {
+    if de <= 0.0 {
+        return 0
     }
-    let target = frac * ((total - 1) as f64)
+    if de >= De00HistMax {
+        return De00Bins - 1
+    }
+    let interior = (De00Bins - 2) as f64
+    let bin = 1 + (math.floor(de / De00HistMax * interior) as usize)
+    if bin >= De00Bins - 1 {
+        return De00Bins - 2
+    }
+    return bin
+}
+
+@assert_fact(allocates == none)
+func de00BinRange(bin: usize, maxVal: f64) -> (f64, f64) {
+    if bin == 0 {
+        return (0.0, 0.0)
+    }
+    if bin >= De00Bins - 1 {
+        return (De00HistMax, math.max(De00HistMax, maxVal))
+    }
+    let width = De00HistMax / ((De00Bins - 2) as f64)
+    let lo = ((bin - 1) as f64) * width
+    return (lo, lo + width)
+}
+
+@assert_fact(allocates == none)
+func de00PercentileBin(hist: &[2048]usize, total: usize, frac: f64) -> (usize, usize) {
+    guard total > 0 else {
+        return (0, 0)
+    }
+    // Zero-based rank: select the first cumulative count strictly > targetRank.
+    let target = math.floor(frac * ((total - 1) as f64))
     var acc: usize = 0
     for i in 0..De00Bins {
+        let before = acc
         acc += hist[i]
-        if (acc as f64) >= target {
-            if i == De00Bins - 1 {
-                return maxVal
-            }
-            return ((i as f64) + 0.5) * (De00HistMax / ((De00Bins - 1) as f64))
+        if (acc as f64) > target {
+            return (i, before)
         }
     }
-    return maxVal
+    return (De00Bins - 1, total)
+}
+
+@assert_fact(allocates == none)
+func pixelDe00(refRgb: []f32, candRgb: []f32, p: usize) -> f64 {
+    let idx = p * 3
+    let r1 = math.max(0.0, refRgb[idx] as f64)
+    let g1 = math.max(0.0, refRgb[idx + 1] as f64)
+    let b1 = math.max(0.0, refRgb[idx + 2] as f64)
+    let r2 = math.max(0.0, candRgb[idx] as f64)
+    let g2 = math.max(0.0, candRgb[idx + 1] as f64)
+    let b2 = math.max(0.0, candRgb[idx + 2] as f64)
+    let lab1 = color.XyzToLabD65(color.Rec709ToXyz([r1, g1, b1]))
+    let lab2 = color.XyzToLabD65(color.Rec709ToXyz([r2, g2, b2]))
+    return DeltaE00(lab1, lab2)
 }
 
 // Compare two linear Rec.709 RGB image buffers and evaluate pass/fail thresholds.
+// Bin 0 is reserved exclusively for exact zero; pass/fail gates use exact
+// threshold exceedance counts decoupled from histogram bin midpoints.
 @assert_fact(allocates == none)
 func CompareImages(refRgb: []f32, candRgb: []f32, width: usize, height: usize, thresh: QaThresholds) -> QaReport {
     var report: QaReport
@@ -425,36 +468,23 @@ func CompareImages(refRgb: []f32, candRgb: []f32, width: usize, height: usize, t
     var deHist: [2048]usize
     var deSum = 0.0
     var deMax = 0.0
+    var deExceedP95: usize = 0
     var sumSq = 0.0
     for p in 0..pixels {
         let idx = p * 3
-        let r1 = math.max(0.0, refRgb[idx] as f64)
-        let g1 = math.max(0.0, refRgb[idx + 1] as f64)
-        let b1 = math.max(0.0, refRgb[idx + 2] as f64)
-        let r2 = math.max(0.0, candRgb[idx] as f64)
-        let g2 = math.max(0.0, candRgb[idx + 1] as f64)
-        let b2 = math.max(0.0, candRgb[idx + 2] as f64)
         let d0 = (refRgb[idx] as f64) - (candRgb[idx] as f64)
         let d1 = (refRgb[idx + 1] as f64) - (candRgb[idx + 1] as f64)
         let d2 = (refRgb[idx + 2] as f64) - (candRgb[idx + 2] as f64)
         sumSq += d0 * d0 + d1 * d1 + d2 * d2
-        let lab1 = color.XyzToLabD65(color.Rec709ToXyz([r1, g1, b1]))
-        let lab2 = color.XyzToLabD65(color.Rec709ToXyz([r2, g2, b2]))
-        let de = DeltaE00(lab1, lab2)
+        let de = pixelDe00(refRgb, candRgb, p)
         deSum += de
         if de > deMax {
             deMax = de
         }
-        var bin: usize = 0
-        if de >= De00HistMax {
-            bin = De00Bins - 1
-        } else {
-            bin = math.floor(de / De00HistMax * ((De00Bins - 1) as f64)) as usize
-            if bin >= De00Bins {
-                bin = De00Bins - 1
-            }
+        if de > thresh.maxDe00P95 {
+            deExceedP95 += 1
         }
-        deHist[bin] += 1
+        deHist[de00BinOf(de)] += 1
     }
     let mse = sumSq / ((pixels * 3) as f64)
     let psnr = if mse == 0.0 {
@@ -463,11 +493,69 @@ func CompareImages(refRgb: []f32, candRgb: []f32, width: usize, height: usize, t
         10.0 * smath.Log10F64(1.0 / mse)
     }
     let deMean = deSum / (pixels as f64)
-    let deP95 = de00Percentile(&deHist, pixels, 0.95, deMax)
+    let p95Rank = math.floor(0.95 * ((pixels - 1) as f64)) as usize
+    var deP95 = 0.0
+    if pixels == 1 {
+        deP95 = deMax
+    } else {
+        let (selBin, beforeCount) = de00PercentileBin(&deHist, pixels, 0.95)
+        if selBin == 0 {
+            deP95 = 0.0
+        } else {
+            let (lo, hi) = de00BinRange(selBin, deMax)
+            let span = hi - lo
+            if span <= 0.0 {
+                deP95 = lo
+            } else {
+                // Second-pass sub-bin refinement within [lo, hi] (including overflow).
+                var subHist: [64]usize
+                var subMin = hi
+                var subMax = lo
+                var subCount: usize = 0
+                let subScale = ((De00SubBins - 1) as f64) / span
+                for p in 0..pixels {
+                    let de = pixelDe00(refRgb, candRgb, p)
+                    if de00BinOf(de) != selBin {
+                        continue
+                    }
+                    if de < subMin {
+                        subMin = de
+                    }
+                    if de > subMax {
+                        subMax = de
+                    }
+                    var sb = math.floor((de - lo) * subScale) as usize
+                    if sb >= De00SubBins {
+                        sb = De00SubBins - 1
+                    }
+                    subHist[sb] += 1
+                    subCount += 1
+                }
+                if subCount == 0 {
+                    deP95 = lo
+                } else if subMax - subMin <= 1.0e-12 {
+                    deP95 = subMin
+                } else {
+                    let localRank = p95Rank - beforeCount
+                    var acc: usize = 0
+                    deP95 = subMax
+                    for sb in 0..De00SubBins {
+                        acc += subHist[sb]
+                        if acc > localRank {
+                            let est = lo + (((sb as f64) + 0.5) / (De00SubBins as f64)) * span
+                            deP95 = smath.ClampF64(est, subMin, subMax)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let maxAllowedExceed = (pixels - 1) - p95Rank
     let ssim = ComputeSSIM(refRgb, candRgb, width, height)
     let hp = HpRatio(refRgb, candRgb, width, height)
     let refStats = ComputeLumaStats(refRgb, width, height)
     let candStats = ComputeLumaStats(candRgb, width, height)
-    report = QaReport.{ ssim: ssim, de00Mean: deMean, de00P95: deP95, de00Max: deMax, hpRatio: hp, mse: mse, psnrDb: psnr, refStats: refStats, candStats: candStats, passed: ssim >= thresh.minSsim && deP95 <= thresh.maxDe00P95 && deMean <= thresh.maxDe00Mean }
+    report = QaReport.{ ssim: ssim, de00Mean: deMean, de00P95: deP95, de00Max: deMax, hpRatio: hp, mse: mse, psnrDb: psnr, refStats: refStats, candStats: candStats, passed: ssim >= thresh.minSsim && deExceedP95 <= maxAllowedExceed && deMean <= thresh.maxDe00Mean }
     return report
 }

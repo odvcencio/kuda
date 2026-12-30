@@ -474,6 +474,657 @@ func testRangeReflection() -> bool uses /io/stdout:wo, /io/stderr:wo {
     return true
 }
 
+func testHardenedClosureWeights() -> bool uses /io/stdout:wo, /io/stderr:wo {
+    // 1. Nested dynamic Mix: Mix(wOuter, Mix(0.25, A, B), C)
+    // Expected weights at wOuter = 0.4:
+    //   A = (1 - 0.4) * (1 - 0.25) = 0.45
+    //   B = (1 - 0.4) * 0.25       = 0.15
+    //   C = 0.40
+    var g: ClosureGraph
+    ClosureReset(&mut g)
+    let lobeA = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Diffuse, childA: SirNoRef, childB: SirNoRef, weightIsConst: true, weightConst: 1.0f32 }) ?? SirNoRef
+    let lobeB = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Ggx, childA: SirNoRef, childB: SirNoRef, weightIsConst: true, weightConst: 1.0f32 }) ?? SirNoRef
+    let lobeC = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Conductor, childA: SirNoRef, childB: SirNoRef, weightIsConst: true, weightConst: 1.0f32 }) ?? SirNoRef
+    let innerMix = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Mix, childA: lobeA, childB: lobeB, weightIsConst: true, weightConst: 0.25f32 }) ?? SirNoRef
+    let outerMix = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Mix, childA: innerMix, childB: lobeC, weightIsConst: false, weightVal: 7, flags: ClosureFlagDynamic }) ?? SirNoRef
+    var flat: FlatClosure
+    let prog = MaterialProgram.{ surface: outerMix, emission: SirNoRef, opacity: SirNoRef, displacement: SirNoRef }
+    if !FlattenClosures(&mut g, prog, &mut flat) {
+        eprintln("FAIL nested Mix FlattenClosures returned false")
+        return false
+    }
+    if flat.count != 3 {
+        eprintln("FAIL nested Mix expected 3 lobes, got {}", flat.count)
+        return false
+    }
+    let dynIds: [1]u32 = [outerMix]
+    let dynVals: [1]f32 = [0.4f32]
+    let wA = ClosureEvalWeightExpr(&flat, flat.lobes[0].weightExpr, dynIds[..], dynVals[..])
+    let wB = ClosureEvalWeightExpr(&flat, flat.lobes[1].weightExpr, dynIds[..], dynVals[..])
+    let wC = ClosureEvalWeightExpr(&flat, flat.lobes[2].weightExpr, dynIds[..], dynVals[..])
+    if math.abs(wA - 0.45f32) > 0.0001f32 || math.abs(wB - 0.15f32) > 0.0001f32 || math.abs(wC - 0.40f32) > 0.0001f32 {
+        eprintln("FAIL nested Mix weights expected (0.45, 0.15, 0.40), got ({}, {}, {})", wA, wB, wC)
+        return false
+    }
+    if math.abs(flat.lobes[0].weightScale - 0.75f32) > 0.0001f32 || math.abs(flat.lobes[1].weightScale - 0.25f32) > 0.0001f32 {
+        eprintln("FAIL nested Mix constant factor lost below dynamic ancestor: ({}, {})", flat.lobes[0].weightScale, flat.lobes[1].weightScale)
+        return false
+    }
+    // 2. Zero-scale wrapper MUST NOT prune differentiable descendant.
+    ClosureReset(&mut g)
+    let diffChild = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Sheen, childA: SirNoRef, childB: SirNoRef, weightIsConst: true, weightConst: 1.0f32, flags: ClosureFlagDiff }) ?? SirNoRef
+    let zeroWrap = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Scale, childA: diffChild, childB: SirNoRef, weightIsConst: true, weightConst: 0.0f32 }) ?? SirNoRef
+    let prog2 = MaterialProgram.{ surface: zeroWrap, emission: SirNoRef, opacity: SirNoRef, displacement: SirNoRef }
+    if !FlattenClosures(&mut g, prog2, &mut flat) || flat.count != 1 || !g.nodes[diffChild as usize].live {
+        eprintln("FAIL zero-scale wrapper pruned differentiable descendant (count={})", flat.count)
+        return false
+    }
+    // 3. Mix(0.0, A, B_diff) MUST keep B_diff live.
+    ClosureReset(&mut g)
+    let mA = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Diffuse, childA: SirNoRef, childB: SirNoRef, weightIsConst: true, weightConst: 1.0f32 }) ?? SirNoRef
+    let mB = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Ggx, childA: SirNoRef, childB: SirNoRef, weightIsConst: true, weightConst: 1.0f32, flags: ClosureFlagDiff }) ?? SirNoRef
+    let m0 = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Mix, childA: mA, childB: mB, weightIsConst: true, weightConst: 0.0f32 }) ?? SirNoRef
+    let prog3 = MaterialProgram.{ surface: m0, emission: SirNoRef, opacity: SirNoRef, displacement: SirNoRef }
+    if !FlattenClosures(&mut g, prog3, &mut flat) || flat.count != 2 || !g.nodes[mB as usize].live {
+        eprintln("FAIL Mix(0.0) pruned differentiable child B (count={})", flat.count)
+        return false
+    }
+    // 4. Add preserves its own dynamic flag & weight.
+    ClosureReset(&mut g)
+    let a1 = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Diffuse, childA: SirNoRef, childB: SirNoRef, weightIsConst: true, weightConst: 1.0f32 }) ?? SirNoRef
+    let a2 = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Dielectric, childA: SirNoRef, childB: SirNoRef, weightIsConst: true, weightConst: 1.0f32 }) ?? SirNoRef
+    let addDyn = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Add, childA: a1, childB: a2, weightIsConst: false, weightVal: 9, flags: ClosureFlagDynamic }) ?? SirNoRef
+    let prog4 = MaterialProgram.{ surface: addDyn, emission: SirNoRef, opacity: SirNoRef, displacement: SirNoRef }
+    if !FlattenClosures(&mut g, prog4, &mut flat) || flat.count != 2 || !flat.lobes[0].dynamicWeight || !flat.lobes[1].dynamicWeight {
+        eprintln("FAIL Add did not propagate dynamic state to children")
+        return false
+    }
+    let addIds: [1]u32 = [addDyn]
+    let addVals: [1]f32 = [0.6f32]
+    let wa0 = ClosureEvalWeightExpr(&flat, flat.lobes[0].weightExpr, addIds[..], addVals[..])
+    let wa1 = ClosureEvalWeightExpr(&flat, flat.lobes[1].weightExpr, addIds[..], addVals[..])
+    if math.abs(wa0 - 0.6f32) > 0.0001f32 || math.abs(wa1 - 0.6f32) > 0.0001f32 {
+        eprintln("FAIL Add dynamic weight expected (0.6, 0.6), got ({}, {})", wa0, wa1)
+        return false
+    }
+    // 5. Shared child visited via two Mix paths yields two distinct weighted lobes.
+    ClosureReset(&mut g)
+    let shared = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Diffuse, childA: SirNoRef, childB: SirNoRef, weightIsConst: true, weightConst: 1.0f32 }) ?? SirNoRef
+    let other = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Ggx, childA: SirNoRef, childB: SirNoRef, weightIsConst: true, weightConst: 1.0f32 }) ?? SirNoRef
+    let subAdd = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Add, childA: shared, childB: other, weightIsConst: true, weightConst: 1.0f32 }) ?? SirNoRef
+    let shMix = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Mix, childA: shared, childB: subAdd, weightIsConst: false, weightVal: 3, flags: ClosureFlagDynamic }) ?? SirNoRef
+    let prog5 = MaterialProgram.{ surface: shMix, emission: SirNoRef, opacity: SirNoRef, displacement: SirNoRef }
+    if !FlattenClosures(&mut g, prog5, &mut flat) || flat.count != 3 {
+        eprintln("FAIL shared child Mix expected 3 lobes, got {}", flat.count)
+        return false
+    }
+    let shIds: [1]u32 = [shMix]
+    let shVals: [1]f32 = [0.25f32]
+    let ws0 = ClosureEvalWeightExpr(&flat, flat.lobes[0].weightExpr, shIds[..], shVals[..])
+    let ws1 = ClosureEvalWeightExpr(&flat, flat.lobes[1].weightExpr, shIds[..], shVals[..])
+    if math.abs(ws0 - 0.75f32) > 0.0001f32 || math.abs(ws1 - 0.25f32) > 0.0001f32 {
+        eprintln("FAIL shared child weights expected (0.75, 0.25), got ({}, {})", ws0, ws1)
+        return false
+    }
+    println("PASS hardened FlattenClosures (nested weights, diff survival, Add state, shared child)")
+    return true
+}
+
+func runHardenedNegCases() -> bool ! SirErr uses /io/stdout:wo, /io/stderr:wo {
+    var m: SirModule
+    // 1. Void Phi reference (ReturnVoid) must fail without crashing.
+    SirReset(&mut m)
+    let vTy = SirTypeScalar(&mut m, SirScalar.Void)?
+    let bTy = SirTypeScalar(&mut m, SirScalar.Bool)?
+    let fTy = SirTypeScalar(&mut m, SirScalar.F32)?
+    let cT = SirAddConstBool(&mut m, true)?
+    let _ = SirBeginFunc(&mut m, "vp", SirStage.Compute, vTy, true, 1, 1, 1)?
+    let e = SirAddBlock(&mut m, "e")?
+    let t = SirAddBlock(&mut m, "t")?
+    let j = SirAddBlock(&mut m, "j")?
+    let _ = SirSetBlock(&mut m, e)?
+    let kt = SirEmitConst(&mut m, cT)?
+    let _ = SirEmitBranchCond(&mut m, kt, t, j)?
+    let _ = SirSetBlock(&mut m, t)?
+    let rv = SirEmitReturnVoid(&mut m)?
+    let _ = SirSetBlock(&mut m, j)?
+    let _ = SirEmitPhi2(&mut m, fTy, rv, e, rv, e)?
+    let _ = SirEmitReturnVoid(&mut m)?
+    if SirVerify(&m).ok {
+        eprintln("FAIL void Phi ref unexpectedly passed")
+        return false
+    }
+    // 2. Non-bool Select condition (i32) must fail.
+    SirReset(&mut m)
+    let v2 = SirTypeScalar(&mut m, SirScalar.Void)?
+    let i2 = SirTypeScalar(&mut m, SirScalar.I32)?
+    let f2 = SirTypeScalar(&mut m, SirScalar.F32)?
+    let ci2 = SirAddConstI32(&mut m, 1)?
+    let cf2 = SirAddConstF32(&mut m, 2.0f32)?
+    let _ = SirBeginFunc(&mut m, "ns", SirStage.Compute, v2, true, 1, 1, 1)?
+    let _ = SirAddBlock(&mut m, "e")?
+    let ki = SirEmitConst(&mut m, ci2)?
+    let kf = SirEmitConst(&mut m, cf2)?
+    let _ = SirEmitTri(&mut m, SirOp.Select, f2, ki, kf, kf)?
+    let _ = SirEmitReturnVoid(&mut m)?
+    let dNs = SirVerify(&m)
+    if dNs.ok || dNs.code != SirDiagCode.BadCondType {
+        eprintln("FAIL non-bool Select expected BadCondType got ok={} msg={}", dNs.ok, dNs.msg)
+        return false
+    }
+    // 3. Bad AccessChain (address space mismatch Uniform -> Storage) must fail.
+    SirReset(&mut m)
+    let v3 = SirTypeScalar(&mut m, SirScalar.Void)?
+    let f3 = SirTypeScalar(&mut m, SirScalar.F32)?
+    let u3 = SirTypeScalar(&mut m, SirScalar.U32)?
+    let mem3: [1]SirMember = [SirMember.{ name: "x", ty: f3, offset: 0 }]
+    let st3 = SirTypeStruct(&mut m, mem3[..])?
+    let pUni = SirTypePtr(&mut m, SirAddrSpace.Uniform, st3)?
+    let pStoF = SirTypePtr(&mut m, SirAddrSpace.Storage, f3)?
+    let g3 = SirAddBinding(&mut m, "u", pUni, 0, 0, SirStorageKind.Uniform, 1)?
+    let c03 = SirAddConstU32(&mut m, 0)?
+    let _ = SirBeginFunc(&mut m, "bac", SirStage.Compute, v3, true, 1, 1, 1)?
+    let _ = SirAddBlock(&mut m, "e")?
+    let gp3 = SirEmitGlobal(&mut m, g3)?
+    let k03 = SirEmitConst(&mut m, c03)?
+    let _ = SirEmitAccessChain1(&mut m, pStoF, gp3, k03)?
+    let _ = SirEmitReturnVoid(&mut m)?
+    if SirVerify(&m).ok {
+        eprintln("FAIL bad AccessChain addr change unexpectedly passed")
+        return false
+    }
+    // 4. Duplicate Phi predecessor block must fail.
+    SirReset(&mut m)
+    let v4 = SirTypeScalar(&mut m, SirScalar.Void)?
+    let b4 = SirTypeScalar(&mut m, SirScalar.Bool)?
+    let f4 = SirTypeScalar(&mut m, SirScalar.F32)?
+    let ct4 = SirAddConstBool(&mut m, true)?
+    let cf4 = SirAddConstF32(&mut m, 1.0f32)?
+    let _ = SirBeginFunc(&mut m, "dp", SirStage.Compute, v4, true, 1, 1, 1)?
+    let e4 = SirAddBlock(&mut m, "e")?
+    let l4 = SirAddBlock(&mut m, "l")?
+    let r4 = SirAddBlock(&mut m, "r")?
+    let m4 = SirAddBlock(&mut m, "m")?
+    let _ = SirSetBlock(&mut m, e4)?
+    let kt4 = SirEmitConst(&mut m, ct4)?
+    let kf4 = SirEmitConst(&mut m, cf4)?
+    let _ = SirEmitSelectionMerge(&mut m, m4)?
+    let _ = SirEmitBranchCond(&mut m, kt4, l4, r4)?
+    let _ = SirSetBlock(&mut m, l4)?
+    let _ = SirEmitBranch(&mut m, m4)?
+    let _ = SirSetBlock(&mut m, r4)?
+    let _ = SirEmitBranch(&mut m, m4)?
+    let _ = SirSetBlock(&mut m, m4)?
+    let _ = SirEmitPhi2(&mut m, f4, kf4, l4, kf4, l4)?
+    let _ = SirEmitReturnVoid(&mut m)?
+    let dDp = SirVerify(&m)
+    if dDp.ok || dDp.code != SirDiagCode.BadPhi {
+        eprintln("FAIL dup Phi pred expected BadPhi got ok={} msg={}", dDp.ok, dDp.msg)
+        return false
+    }
+    // 5. argCount overflow (> SirMaxArgs) must fail cleanly.
+    SirReset(&mut m)
+    m.argCount = (SirMaxArgs as u32) + 5
+    if SirVerify(&m).ok {
+        eprintln("FAIL argCount overflow unexpectedly passed")
+        return false
+    }
+    // 6. Recursive type cycle must fail.
+    SirReset(&mut m)
+    let v6 = SirTypeScalar(&mut m, SirScalar.Void)?
+    let f6 = SirTypeScalar(&mut m, SirScalar.F32)?
+    let cyc = SirTypeArray(&mut m, f6, 2, 4)?
+    m.types[cyc as usize].elem = cyc
+    let _ = SirBeginFunc(&mut m, "tc", SirStage.Compute, v6, true, 1, 1, 1)?
+    let _ = SirAddBlock(&mut m, "e")?
+    let _ = SirEmitReturnVoid(&mut m)?
+    let dTc = SirVerify(&m)
+    if dTc.ok || dTc.code != SirDiagCode.TypeCycle {
+        eprintln("FAIL type cycle expected TypeCycle got ok={} msg={}", dTc.ok, dTc.msg)
+        return false
+    }
+    // 7. Fma 3rd operand space mismatch must fail.
+    SirReset(&mut m)
+    let v7 = SirTypeScalar(&mut m, SirScalar.Void)?
+    let cA7 = SirTypeColor(&mut m, SirScalar.F32, 3, SirSpace.ACEScg)?
+    let cS7 = SirTypeColor(&mut m, SirScalar.F32, 3, SirSpace.Srgb)?
+    let cf7 = SirAddConstF32(&mut m, 0.5f32)?
+    let ce7: [3]u32 = [cf7, cf7, cf7]
+    let kA7 = SirAddConstComposite(&mut m, cA7, ce7[..])?
+    let kS7 = SirAddConstComposite(&mut m, cS7, ce7[..])?
+    let _ = SirBeginFunc(&mut m, "fma", SirStage.Compute, v7, true, 1, 1, 1)?
+    let _ = SirAddBlock(&mut m, "e")?
+    let a7 = SirEmitConst(&mut m, kA7)?
+    let s7 = SirEmitConst(&mut m, kS7)?
+    let _ = SirEmitTri(&mut m, SirOp.Fma, cA7, a7, a7, s7)?
+    let _ = SirEmitReturnVoid(&mut m)?
+    let dFma = SirVerify(&m)
+    if dFma.ok || dFma.code != SirDiagCode.ColorSpaceMismatch {
+        eprintln("FAIL Fma 3rd operand space mismatch expected ColorSpaceMismatch got ok={} msg={}", dFma.ok, dFma.msg)
+        return false
+    }
+    // 8. SpaceCast direct tagged->tagged retag (Pos<Model> -> Pos<World>) must fail.
+    SirReset(&mut m)
+    let v8 = SirTypeScalar(&mut m, SirScalar.Void)?
+    let pM8 = SirTypePos(&mut m, SirScalar.F32, SirSpace.Model)?
+    let pW8 = SirTypePos(&mut m, SirScalar.F32, SirSpace.World)?
+    let cf8 = SirAddConstF32(&mut m, 1.0f32)?
+    let ce8: [3]u32 = [cf8, cf8, cf8]
+    let kM8 = SirAddConstComposite(&mut m, pM8, ce8[..])?
+    let _ = SirBeginFunc(&mut m, "sc", SirStage.Compute, v8, true, 1, 1, 1)?
+    let _ = SirAddBlock(&mut m, "e")?
+    let pm = SirEmitConst(&mut m, kM8)?
+    let _ = SirEmitUnary(&mut m, SirOp.SpaceCast, pW8, pm)?
+    let _ = SirEmitReturnVoid(&mut m)?
+    if SirVerify(&m).ok {
+        eprintln("FAIL SpaceCast Pos<Model>->Pos<World> unexpectedly passed")
+        return false
+    }
+    // 9. M4 builder sealed & closed block enforcement.
+    SirReset(&mut m)
+    let v9 = SirTypeScalar(&mut m, SirScalar.Void)?
+    let _ = SirBeginFunc(&mut m, "m4", SirStage.Compute, v9, true, 1, 1, 1)?
+    let bA = SirAddBlock(&mut m, "a")?
+    let bB = SirAddBlock(&mut m, "b")?
+    let _ = SirSetBlock(&mut m, bA)?
+    let _ = SirEmitReturnVoid(&mut m)?
+    let _ = SirSealBlock(&mut m, bA)?
+    let sealedRes = SirEmitReturnVoid(&mut m)
+    let gotSealed = match sealedRes {
+        SirErr.BlockSealed => true,
+        _ => false,
+    }
+    if !gotSealed {
+        eprintln("FAIL sealed block did not return BlockSealed")
+        return false
+    }
+    let _ = SirSetBlock(&mut m, bB)?
+    let _ = SirEmitReturnVoid(&mut m)?
+    // Unseal A artificially and try reopening A after B emitted -> must fail BlockClosed.
+    m.blocks[bA as usize].sealed = false
+    let _ = SirSetBlock(&mut m, bA)?
+    let closedRes = SirEmitReturnVoid(&mut m)
+    let gotClosed = match closedRes {
+        SirErr.BlockClosed => true,
+        _ => false,
+    }
+    if !gotClosed {
+        eprintln("FAIL reopened closed block did not return BlockClosed")
+        return false
+    }
+    // 10. Non-void compute entry rejected by EmitSpirv.
+    SirReset(&mut m)
+    let f10 = SirTypeScalar(&mut m, SirScalar.F32)?
+    let c10 = SirAddConstF32(&mut m, 1.0f32)?
+    let _ = SirBeginFunc(&mut m, "badEntry", SirStage.Compute, f10, true, 1, 1, 1)?
+    let _ = SirAddBlock(&mut m, "e")?
+    let k10 = SirEmitConst(&mut m, c10)?
+    let _ = SirEmitReturn(&mut m, k10)?
+    var tmpWords: [512]u32
+    let eRes = EmitSpirv(&m, tmpWords[..])
+    let gotEntryErr = match eRes {
+        SpirvErr.UnsupportedEntrySig => true,
+        _ => false,
+    }
+    if !gotEntryErr {
+        eprintln("FAIL non-void compute entry did not return UnsupportedEntrySig")
+        return false
+    }
+    println("PASS all 10 hardened negative SirVerify/Builder/ABI checks")
+    return true
+}
+
+// Nested if inside loop where loopCont is allocated BEFORE inner if blocks (M1),
+// plus chained loop-carried SpaceCast on back-edge (M11),
+// plus both-branch-returning if/else with SirOp.Unreachable merge (M3).
+func buildRpoNestedLoopAndSpaceCastKernel(m: &mut SirModule) -> bool ! SirErr {
+    SirReset(m)
+    let voidTy = SirTypeScalar(m, SirScalar.Void)?
+    let boolTy = SirTypeScalar(m, SirScalar.Bool)?
+    let u32Ty = SirTypeScalar(m, SirScalar.U32)?
+    let f32Ty = SirTypeScalar(m, SirScalar.F32)?
+    let v3fTy = SirTypeVec(m, SirScalar.F32, 3)?
+    let dirW = SirTypeDir(m, SirScalar.F32, SirSpace.World)?
+    let v3uTy = SirTypeVec(m, SirScalar.U32, 3)?
+    let rtaF = SirTypeRuntimeArray(m, f32Ty, 4)?
+    let mems: [1]SirMember = [SirMember.{ name: "d", ty: rtaF, offset: 0 }]
+    let bufStruct = SirTypeStruct(m, mems[..])?
+    let ptrBuf = SirTypePtr(m, SirAddrSpace.Storage, bufStruct)?
+    let ptrF = SirTypePtr(m, SirAddrSpace.Storage, f32Ty)?
+    let ptrGid = SirTypePtr(m, SirAddrSpace.Input, v3uTy)?
+    let c0U = SirAddConstU32(m, 0)?
+    let c1U = SirAddConstU32(m, 1)?
+    let c4U = SirAddConstU32(m, 4)?
+    let c0F = SirAddConstF32(m, 0.0f32)?
+    let c1F = SirAddConstF32(m, 1.0f32)?
+    let cV3Elems: [3]u32 = [c1F, c0F, c0F]
+    let cDir = SirAddConstComposite(m, dirW, cV3Elems[..])?
+    let gidG = SirAddGlobal(m, "gid", ptrGid, SirAddrSpace.Input, SirStorageKind.Input, SirBuiltin.GlobalInvocationId)?
+    let outG = SirAddBinding(m, "outBuf", ptrBuf, 0, 0, SirStorageKind.StorageReadWrite, 2)?
+    let _ = SirBeginFunc(m, "rpoNested", SirStage.Compute, voidTy, true, 64, 1, 1)?
+    // Allocate loopCont BEFORE inner if blocks (reproduces M1 ordering hazard!).
+    let entry = SirAddBlock(m, "entry")?
+    let loopHdr = SirAddBlock(m, "loopHdr")?
+    let loopBody = SirAddBlock(m, "loopBody")?
+    let loopCont = SirAddBlock(m, "loopCont")?
+    let loopExit = SirAddBlock(m, "loopExit")?
+    let ifThen = SirAddBlock(m, "ifThen")?
+    let ifElse = SirAddBlock(m, "ifElse")?
+    let ifMerge = SirAddBlock(m, "ifMerge")?
+    // entry
+    let _ = SirSetBlock(m, entry)?
+    let gidPtr = SirEmitGlobal(m, gidG)?
+    let gidVec = SirEmitLoad(m, v3uTy, gidPtr)?
+    let gidX = SirEmitExtract(m, u32Ty, gidVec, 0)?
+    let outPtr = SirEmitGlobal(m, outG)?
+    let k0U = SirEmitConst(m, c0U)?
+    let k1U = SirEmitConst(m, c1U)?
+    let k4U = SirEmitConst(m, c4U)?
+    let kDir = SirEmitConst(m, cDir)?
+    let initDirRaw = SirEmitUnary(m, SirOp.SpaceCast, v3fTy, kDir)?
+    let _ = SirEmitBranch(m, loopHdr)?
+    // loopHdr
+    let _ = SirSetBlock(m, loopHdr)?
+    let phiI = SirEmitPhi2(m, u32Ty, k0U, entry, 0, loopCont)?
+    let phiV = SirEmitPhi2(m, v3fTy, initDirRaw, entry, 0, loopCont)?
+    let cond = SirEmitBin(m, SirOp.Lt, boolTy, phiI, k4U)?
+    let _ = SirEmitLoopMerge(m, loopExit, loopCont)?
+    let _ = SirEmitBranchCond(m, cond, loopBody, loopExit)?
+    // loopBody: nested if/else whose merge feeds loopCont
+    let _ = SirSetBlock(m, loopBody)?
+    let isEven = SirEmitBin(m, SirOp.Eq, boolTy, SirEmitBin(m, SirOp.BitAnd, u32Ty, phiI, k1U)?, k0U)?
+    let _ = SirEmitSelectionMerge(m, ifMerge)?
+    let _ = SirEmitBranchCond(m, isEven, ifThen, ifElse)?
+    // ifThen
+    let _ = SirSetBlock(m, ifThen)?
+    let x0 = SirEmitExtract(m, f32Ty, phiV, 0)?
+    let y0 = SirEmitExtract(m, f32Ty, phiV, 1)?
+    let z0 = SirEmitExtract(m, f32Ty, phiV, 2)?
+    let ceT: [3]u32 = [y0, x0, z0]
+    let vThen = SirEmit(m, SirOp.Composite, v3fTy, ceT[..], 0, 0)?
+    let _ = SirEmitBranch(m, ifMerge)?
+    // ifElse
+    let _ = SirSetBlock(m, ifElse)?
+    let _ = SirEmitBranch(m, ifMerge)?
+    // ifMerge
+    let _ = SirSetBlock(m, ifMerge)?
+    let phiBranch = SirEmitPhi2(m, v3fTy, vThen, ifThen, phiV, ifElse)?
+    let _ = SirEmitBranch(m, loopCont)?
+    // loopCont: chained SpaceCast back-edge (M11)!
+    let _ = SirSetBlock(m, loopCont)?
+    let nextI = SirEmitBin(m, SirOp.Add, u32Ty, phiI, k1U)?
+    let asDir = SirEmitUnary(m, SirOp.SpaceCast, dirW, phiBranch)?
+    let backRaw = SirEmitUnary(m, SirOp.SpaceCast, v3fTy, asDir)?
+    let _ = SirEmitBranch(m, loopHdr)?
+    m.args[(m.insts[phiI as usize].argStart + 2) as usize] = nextI
+    m.args[(m.insts[phiV as usize].argStart + 2) as usize] = backRaw
+    // loopExit: write result and return
+    let _ = SirSetBlock(m, loopExit)?
+    let outX = SirEmitExtract(m, f32Ty, phiV, 0)?
+    let elemP = SirEmitAccessChain2(m, ptrF, outPtr, k0U, gidX)?
+    let _ = SirEmitStore(m, elemP, outX)?
+    let _ = SirEmitReturnVoid(m)?
+    return true
+}
+
+func buildUnreachableMergeKernel(m: &mut SirModule) -> bool ! SirErr {
+    SirReset(m)
+    let voidTy = SirTypeScalar(m, SirScalar.Void)?
+    let boolTy = SirTypeScalar(m, SirScalar.Bool)?
+    let cT = SirAddConstBool(m, true)?
+    let _ = SirBeginFunc(m, "unreachMerge", SirStage.Compute, voidTy, true, 1, 1, 1)?
+    let entry = SirAddBlock(m, "entry")?
+    let thenB = SirAddBlock(m, "then")?
+    let elseB = SirAddBlock(m, "else")?
+    let mergeB = SirAddBlock(m, "merge")?
+    let _ = SirSetBlock(m, entry)?
+    let kt = SirEmitConst(m, cT)?
+    let _ = SirEmitSelectionMerge(m, mergeB)?
+    let _ = SirEmitBranchCond(m, kt, thenB, elseB)?
+    let _ = SirSetBlock(m, thenB)?
+    let _ = SirEmitReturnVoid(m)?
+    let _ = SirSetBlock(m, elseB)?
+    let _ = SirEmitReturnVoid(m)?
+    let _ = SirSetBlock(m, mergeB)?
+    let _ = SirEmitUnreachable(m)?
+    return true
+}
+
+func spvCountOpcode(words: []u32, targetOp: u32) -> u32 {
+    var count: u32 = 0
+    var pos: usize = 5 // skip 5-word SPIR-V header
+    while pos < words.len {
+        let hdr = words[pos]
+        let wc = (hdr >> 16) as usize
+        let op = hdr & 65535
+        if wc == 0 || pos + wc > words.len {
+            break
+        }
+        if op == targetOp {
+            count += 1
+        }
+        pos += wc
+    }
+    return count
+}
+
+func spvHasDecorationValue(words: []u32, decoOp: u32, decoKind: u32, expectedVal: u32) -> bool {
+    var pos: usize = 5
+    while pos < words.len {
+        let hdr = words[pos]
+        let wc = (hdr >> 16) as usize
+        let op = hdr & 65535
+        if wc == 0 || pos + wc > words.len {
+            break
+        }
+        if op == decoOp && decoOp == SpvOpDecorate && wc >= 4 {
+            if words[pos + 2] == decoKind && words[pos + 3] == expectedVal {
+                return true
+            }
+        } else if op == decoOp && decoOp == SpvOpMemberDecorate && wc >= 5 {
+            if words[pos + 3] == decoKind && words[pos + 4] == expectedVal {
+                return true
+            }
+        }
+        pos += wc
+    }
+    return false
+}
+
+func testDedupLayoutLargeStructAndOps() -> bool ! SirErr uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var m: SirModule
+    var words: [4096]u32
+    // 1. Two void kernels -> exactly 1 OpTypeFunction.
+    SirReset(&mut m)
+    let vTy = SirTypeScalar(&mut m, SirScalar.Void)?
+    let _ = SirBeginFunc(&mut m, "kernA", SirStage.Compute, vTy, true, 1, 1, 1)?
+    let _ = SirAddBlock(&mut m, "eA")?
+    let _ = SirEmitReturnVoid(&mut m)?
+    let _ = SirBeginFunc(&mut m, "kernB", SirStage.Compute, vTy, true, 1, 1, 1)?
+    let _ = SirAddBlock(&mut m, "eB")?
+    let _ = SirEmitReturnVoid(&mut m)?
+    if !spvValCheck("dedup-void-kernels", &m) {
+        return false
+    }
+    let wc1 = match EmitSpirv(&m, words[..]) {
+        Result.Ok(n) => n,
+        _ => {
+            eprintln("FAIL dedup-void-kernels EmitSpirv")
+            return false
+        },
+    }
+    let fnTyCount = spvCountOpcode(words[0..wc1], SpvOpTypeFunction)
+    if fnTyCount != 1 {
+        eprintln("FAIL expected 1 OpTypeFunction, got {}", fnTyCount)
+        return false
+    }
+    // 2. Std430 layout helper checks + mat3/[]mat4 decorations + mat3/ACES OpTypeMatrix dedup.
+    SirReset(&mut m)
+    let v2 = SirTypeScalar(&mut m, SirScalar.Void)?
+    let u2 = SirTypeScalar(&mut m, SirScalar.U32)?
+    let f2 = SirTypeScalar(&mut m, SirScalar.F32)?
+    let v3f = SirTypeVec(&mut m, SirScalar.F32, 3)?
+    let m3f = SirTypeMat(&mut m, SirScalar.F32, 3, 3)?
+    let m4f = SirTypeMat(&mut m, SirScalar.F32, 4, 4)?
+    let rtaV3 = SirTypeRuntimeArray(&mut m, v3f, 0)?
+    // Deliberately pass wrong stride 16 to verify emitter enforces std430 stride 64!
+    let rtaM4 = SirTypeRuntimeArray(&mut m, m4f, 16)?
+    let lV3 = SirStd430Layout(&m, v3f)
+    let lM3 = SirStd430Layout(&m, m3f)
+    let lRtaV3 = SirStd430Layout(&m, rtaV3)
+    let lRtaM4 = SirStd430Layout(&m, rtaM4)
+    if !lV3.ok || lV3.align != 16 || lV3.size != 12 {
+        eprintln("FAIL vec3 std430 layout: align={} size={}", lV3.align, lV3.size)
+        return false
+    }
+    if !lM3.ok || lM3.align != 16 || lM3.size != 48 || lM3.matrixStride != 16 {
+        eprintln("FAIL mat3 std430 layout: align={} size={} matStride={}", lM3.align, lM3.size, lM3.matrixStride)
+        return false
+    }
+    if !lRtaV3.ok || lRtaV3.arrayStride != 16 {
+        eprintln("FAIL []vec3 std430 stride: {}", lRtaV3.arrayStride)
+        return false
+    }
+    if !lRtaM4.ok || lRtaM4.arrayStride != 64 || lRtaM4.matrixStride != 16 {
+        eprintln("FAIL []mat4 std430 stride: arr={} mat={}", lRtaM4.arrayStride, lRtaM4.matrixStride)
+        return false
+    }
+    let colA = SirTypeColor(&mut m, SirScalar.F32, 3, SirSpace.ACEScg)?
+    let colS = SirTypeColor(&mut m, SirScalar.F32, 3, SirSpace.Srgb)?
+    let memMat: [2]SirMember = [SirMember.{ name: "basis", ty: m3f, offset: 0 }, SirMember.{ name: "mats", ty: rtaM4, offset: 48 }]
+    let matBuf = SirTypeStruct(&mut m, memMat[..])?
+    let pMatBuf = SirTypePtr(&mut m, SirAddrSpace.Storage, matBuf)?
+    let gMat = SirAddBinding(&mut m, "matBuf", pMatBuf, 0, 0, SirStorageKind.StorageReadWrite, 2)?
+    let cf2 = SirAddConstF32(&mut m, 0.25f32)?
+    let ce2: [3]u32 = [cf2, cf2, cf2]
+    let kColA = SirAddConstComposite(&mut m, colA, ce2[..])?
+    let _ = SirBeginFunc(&mut m, "matLayoutAndDedup", SirStage.Compute, v2, true, 1, 1, 1)?
+    let _ = SirAddBlock(&mut m, "e")?
+    let _ = SirEmitGlobal(&mut m, gMat)?
+    let ac = SirEmitConst(&mut m, kColA)?
+    let _ = SirEmitColorConvert(&mut m, colS, ac)?
+    let _ = SirEmitReturnVoid(&mut m)?
+    if !spvValCheck("mat3-rta-mat4-dedup", &m) {
+        return false
+    }
+    let wc2 = match EmitSpirv(&m, words[..]) {
+        Result.Ok(n) => n,
+        _ => {
+            eprintln("FAIL mat3-rta-mat4-dedup EmitSpirv")
+            return false
+        },
+    }
+    let matTyCount = spvCountOpcode(words[0..wc2], SpvOpTypeMatrix)
+    // Expect exactly 2 OpTypeMatrix: mat3<f32> (shared by basis & ACES matrix!) and mat4<f32>.
+    if matTyCount != 2 {
+        eprintln("FAIL expected 2 OpTypeMatrix (deduped mat3 + mat4), got {}", matTyCount)
+        return false
+    }
+    if !spvHasDecorationValue(words[0..wc2], SpvOpDecorate, SpvDecArrayStride, 64) {
+        eprintln("FAIL []mat4 missing ArrayStride 64")
+        return false
+    }
+    if !spvHasDecorationValue(words[0..wc2], SpvOpMemberDecorate, SpvDecMatrixStride, 16) {
+        eprintln("FAIL mat3/[]mat4 missing MatrixStride 16")
+        return false
+    }
+    // 3. 40-member struct emission (verifies > 32 members are all emitted cleanly).
+    SirReset(&mut m)
+    let v3 = SirTypeScalar(&mut m, SirScalar.Void)?
+    let f3 = SirTypeScalar(&mut m, SirScalar.F32)?
+    var bigMems: [40]SirMember
+    for i in 0..40usize {
+        bigMems[i] = SirMember.{ name: "f", ty: f3, offset: (i * 4) as u32 }
+    }
+    let bigSt = SirTypeStruct(&mut m, bigMems[..])?
+    let pBig = SirTypePtr(&mut m, SirAddrSpace.Uniform, bigSt)?
+    let gBig = SirAddBinding(&mut m, "big", pBig, 0, 0, SirStorageKind.Uniform, 1)?
+    let _ = SirBeginFunc(&mut m, "bigStruct40", SirStage.Compute, v3, true, 1, 1, 1)?
+    let _ = SirAddBlock(&mut m, "e")?
+    let _ = SirEmitGlobal(&mut m, gBig)?
+    let _ = SirEmitReturnVoid(&mut m)?
+    if !spvValCheck("struct-40-members", &m) {
+        return false
+    }
+    // 4. M15: abs(u32) is identity (no SAbs), float % emits OpFRem (not OpFMod), signed shift normalized.
+    SirReset(&mut m)
+    let v4 = SirTypeScalar(&mut m, SirScalar.Void)?
+    let u4 = SirTypeScalar(&mut m, SirScalar.U32)?
+    let i4 = SirTypeScalar(&mut m, SirScalar.I32)?
+    let f4 = SirTypeScalar(&mut m, SirScalar.F32)?
+    let cuMax = SirAddConstU32(&mut m, 4294967295)?
+    let ci2 = SirAddConstI32(&mut m, 2)?
+    let cfNeg5 = SirAddConstF32(&mut m, -5.0f32)?
+    let cf3 = SirAddConstF32(&mut m, 3.0f32)?
+    let _ = SirBeginFunc(&mut m, "m15ops", SirStage.Compute, v4, true, 1, 1, 1)?
+    let _ = SirAddBlock(&mut m, "e")?
+    let kuMax = SirEmitConst(&mut m, cuMax)?
+    let ki2 = SirEmitConst(&mut m, ci2)?
+    let kn5 = SirEmitConst(&mut m, cfNeg5)?
+    let k3 = SirEmitConst(&mut m, cf3)?
+    let _ = SirEmitUnary(&mut m, SirOp.Abs, u4, kuMax)?
+    let _ = SirEmitBin(&mut m, SirOp.Shl, u4, kuMax, ki2)?
+    let _ = SirEmitBin(&mut m, SirOp.Mod, f4, kn5, k3)?
+    let _ = SirEmitReturnVoid(&mut m)?
+    if !spvValCheck("m15-abs-frem-shift", &m) {
+        return false
+    }
+    let wc4 = match EmitSpirv(&m, words[..]) {
+        Result.Ok(n) => n,
+        _ => {
+            eprintln("FAIL m15-abs-frem-shift EmitSpirv")
+            return false
+        },
+    }
+    if spvCountOpcode(words[0..wc4], SpvOpFRem) != 1 || spvCountOpcode(words[0..wc4], SpvOpFMod) != 0 {
+        eprintln("FAIL float %% must emit OpFRem (1) and not OpFMod (0)")
+        return false
+    }
+    // 5. M13: non-void Fragment entry point returns Color<Srgb, 3> via Location 0 void wrapper.
+    SirReset(&mut m)
+    let cSrgb = SirTypeColor(&mut m, SirScalar.F32, 3, SirSpace.Srgb)?
+    let cLin = SirTypeColor(&mut m, SirScalar.F32, 3, SirSpace.Linear)?
+    let cR2020 = SirTypeColor(&mut m, SirScalar.F32, 3, SirSpace.Rec2020)?
+    let cAces = SirTypeColor(&mut m, SirScalar.F32, 3, SirSpace.ACEScg)?
+    let cf5 = SirAddConstF32(&mut m, 0.5f32)?
+    let ce5: [3]u32 = [cf5, cf5, cf5]
+    let kLin = SirAddConstComposite(&mut m, cLin, ce5[..])?
+    let _ = SirBeginFunc(&mut m, "fragMain", SirStage.Fragment, cSrgb, true, 1, 1, 1)?
+    let _ = SirAddBlock(&mut m, "e")?
+    let linV = SirEmitConst(&mut m, kLin)?
+    let r20 = SirEmitColorConvert(&mut m, cR2020, linV)?
+    let ac5 = SirEmitColorConvert(&mut m, cAces, r20)?
+    let sr5 = SirEmitColorConvert(&mut m, cSrgb, ac5)?
+    let _ = SirEmitReturn(&mut m, sr5)?
+    if !spvValCheck("frag-color-convert-wrapper", &m) {
+        return false
+    }
+    // 6. M19: unsupported Spectral color conversion fails explicitly.
+    SirReset(&mut m)
+    let v6 = SirTypeScalar(&mut m, SirScalar.Void)?
+    let cSpec = SirTypeColor(&mut m, SirScalar.F32, 3, SirSpace.Spectral)?
+    let cLin6 = SirTypeColor(&mut m, SirScalar.F32, 3, SirSpace.Linear)?
+    let cf6 = SirAddConstF32(&mut m, 0.5f32)?
+    let ce6: [3]u32 = [cf6, cf6, cf6]
+    let kSpec = SirAddConstComposite(&mut m, cSpec, ce6[..])?
+    let _ = SirBeginFunc(&mut m, "specBad", SirStage.Compute, v6, true, 1, 1, 1)?
+    let _ = SirAddBlock(&mut m, "e")?
+    let sv = SirEmitConst(&mut m, kSpec)?
+    let _ = SirEmitColorConvert(&mut m, cLin6, sv)?
+    let _ = SirEmitReturnVoid(&mut m)?
+    let specRes = EmitSpirv(&m, words[..])
+    let gotSpecErr = match specRes {
+        SpirvErr.UnsupportedColorConvert => true,
+        _ => false,
+    }
+    if !gotSpecErr {
+        eprintln("FAIL Spectral ColorConvert did not fail with UnsupportedColorConvert")
+        return false
+    }
+    println("PASS dedup, std430 layout, 40-member struct, M15 ops, M13 frag wrapper, M19 color convert")
+    return true
+}
+
 func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     var m: SirModule
     if !(buildPrefixSumKernel(&mut m) ?? false) || !spvValCheck("prefix-sum-67", &m) {
@@ -485,10 +1136,25 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     if !(buildArithSelectKernel(&mut m) ?? false) || !spvValCheck("arith-select", &m) {
         return 1
     }
+    if !(buildRpoNestedLoopAndSpaceCastKernel(&mut m) ?? false) || !spvValCheck("rpo-nested-loop-spacecast", &m) {
+        return 1
+    }
+    if !(buildUnreachableMergeKernel(&mut m) ?? false) || !spvValCheck("unreachable-merge", &m) {
+        return 1
+    }
     if !(runNegCases() ?? false) {
         return 1
     }
+    if !(runHardenedNegCases() ?? false) {
+        return 1
+    }
     if !testClosureFlattening() {
+        return 1
+    }
+    if !testHardenedClosureWeights() {
+        return 1
+    }
+    if !(testDedupLayoutLargeStructAndOps() ?? false) {
         return 1
     }
     if !testRangeReflection() {

@@ -44,7 +44,7 @@ func outText() -> str {
     return output[0..outputSize].as_str()
 }
 
-func replacePkg(src: []u8, oldPkg: str, newPkg: str, mut dst: []mut u8) -> usize {
+func replacePkg(src: []u8, oldPkg: str, newPkg: str, mut dst: []mut u8) -> ?usize {
     let oldBytes = oldPkg.bytes()
     let newBytes = newPkg.bytes()
     var i: usize
@@ -60,6 +60,9 @@ func replacePkg(src: []u8, oldPkg: str, newPkg: str, mut dst: []mut u8) -> usize
                 }
             }
             if matched {
+                guard newBytes.len <= dst.len - j else {
+                    return none
+                }
                 for k in 0..newBytes.len {
                     dst[j] = newBytes[k]
                     j += 1
@@ -69,11 +72,14 @@ func replacePkg(src: []u8, oldPkg: str, newPkg: str, mut dst: []mut u8) -> usize
                 continue
             }
         }
+        guard j < dst.len else {
+            return none
+        }
         dst[j] = src[i]
         i += 1
         j += 1
     }
-    return j
+    return some(j)
 }
 
 func copyWithPkg(srcPath: str, dstPath: str, oldPkg: str, newPkg: str) -> bool uses /fs:rw {
@@ -84,7 +90,12 @@ func copyWithPkg(srcPath: str, dstPath: str, oldPkg: str, newPkg: str) -> bool u
             return false
         }
         var buf: [262144]u8
-        let n = replacePkg(data.val, oldPkg, newPkg, buf[..])
+        let nOpt = replacePkg(data.val, oldPkg, newPkg, buf[..])
+        if !nOpt.has_val {
+            println("FAIL: copy buffer overflow for {srcPath}")
+            return false
+        }
+        let n = nOpt.val
         let w = fs.write_file(dstPath, buf[0..n])
         if w.err != 0 || w.val != n {
             println("FAIL: write {dstPath}: errno {w.err}")
@@ -92,6 +103,14 @@ func copyWithPkg(srcPath: str, dstPath: str, oldPkg: str, newPkg: str) -> bool u
         }
     }
     return true
+}
+
+func trimNl(s: str) -> str {
+    var hi = s.len
+    while hi > 0 && (s[hi - 1] == 10 || s[hi - 1] == 13) {
+        hi -= 1
+    }
+    return s[0..hi]
 }
 
 func writeText(path: str, text: str) -> bool uses /fs:rw {
@@ -103,9 +122,21 @@ func writeText(path: str, text: str) -> bool uses /fs:rw {
     return true
 }
 
+func makeUniqueTempDir() -> str uses /proc:exec {
+    let args: [4]str = ["-d", "-p", "/tmp", "a6_stage.XXXXXXXX"]
+    let rc = run("/usr/bin/mktemp", args[..])
+    assert(rc == 0, "mktemp failed")
+    let raw = trimNl(outText())
+    assert(raw.len > 0, "mktemp returned empty path")
+    return cat(raw, "")
+}
+
 func cleanupTemp(dir: str) uses /fs:rw {
     fs.unlink(cat(dir, "/journal.ktj"))
     fs.unlink(cat(dir, "/journal_bad.ktj"))
+    fs.unlink(cat(dir, "/journal_corrupt.ktj"))
+    fs.unlink(cat(dir, "/journal_magic.ktj"))
+    fs.unlink(cat(dir, "/journal_handle.ktj"))
     fs.unlink(cat(dir, "/stage_runner"))
     fs.unlink(cat(dir, "/proj/stage/stage_time.kd"))
     fs.unlink(cat(dir, "/proj/stage/stage.kd"))
@@ -157,6 +188,24 @@ func checkTimeCode() {
     let bigA = stage.TimeCode.{ num: 0x3fffffffffffffff, den: 0xffffffff }
     let bigB = stage.TimeCode.{ num: 0x3ffffffffffffffe, den: 0xffffffff }
     assert(stage.Compare(bigA, bigB) == 1, "large rational compare overflow-safe")
+    // S4-M11: intermediate numerator overflow in Subframe(2^62, 0.5, 3, 1) -> 3074457345618258603 / 2.
+    let subWide = stage.Subframe(4611686018427387904, 0.5, 3, 1)
+    assert(stage.TimeCodeIsValid(subWide) && subWide.num == 3074457345618258603 && subWide.den == 2, "Subframe 2^62 exact reduction")
+    // S4-M11: FromFrames supports i64::MIN.
+    let minI64: i64 = -0x7fffffffffffffff - 1
+    let tfMin = stage.FromFrames(minI64, 1, 1)
+    assert(stage.TimeCodeIsValid(tfMin) && tfMin.num == minI64 && tfMin.den == 1, "FromFrames i64::MIN valid")
+    let tfMinHalf = stage.FromFrames(minI64, 2, 1)
+    assert(stage.TimeCodeIsValid(tfMinHalf) && tfMinHalf.num == -4611686018427387904 && tfMinHalf.den == 1, "FromFrames i64::MIN / 2")
+    // S4-M11: unrepresentable Subframe overflow returns invalid TimeCode.
+    let subOv = stage.Subframe(0x7fffffffffffffff, 0.0, 1, 2)
+    assert(!stage.TimeCodeIsValid(subOv), "unrepresentable Subframe returns invalid")
+    // S4-M11: TimeCodeAlpha at a = 2^53 stays exact (0.5, not 0.0).
+    let two53: i64 = 9007199254740992
+    let ta = stage.TimeCode.{ num: two53, den: 1 }
+    let tm = stage.TimeCode.{ num: two53 + 1, den: 1 }
+    let tb = stage.TimeCode.{ num: two53 + 2, den: 1 }
+    assert(approxEq(stage.TimeCodeAlpha(ta, tb, tm), 0.5, 0.000000001), "TimeCodeAlpha at 2^53 exact 0.5")
     println("ok: timecode")
 }
 
@@ -172,6 +221,9 @@ func checkQuatAndTracks() {
     assert(approxEq(norm, 1.0, 0.000000001), "QuatSlerp unit norm")
     let endA = stage.QuatSlerp(qa, qbNeg, 0.0)
     assert(approxEq(endA.w, 1.0, 0.000000001), "QuatSlerp t=0")
+    // S4-P1: t == 1.0 must preserve shortest-arc hemisphere sign continuity.
+    let endB = stage.QuatSlerp(qa, qbNeg, 1.0)
+    assert(endB.w > 0.7 && endB.y > 0.7, "QuatSlerp t=1.0 hemisphere continuity")
     let close = stage.QuatNormalize(stage.Quat.{ x: 0.0, y: 0.001, z: 0.0, w: 1.0 })
     let midClose = stage.QuatSlerp(qa, close, 0.5)
     assert(midClose.y > 0.0004 && midClose.w > 0.999, "QuatSlerp near-identical fallback")
@@ -201,6 +253,8 @@ func checkQuatAndTracks() {
     qs[1] = stage.QuatSample.{ time: stage.TimeCode.{ num: 1, den: 1 }, value: qbNeg, mode: stage.InterpMode.Slerp }
     let qTrack = stage.EvalQuatTrack(qs[..], stage.TimeCode.{ num: 1, den: 2 }, qa)
     assert(qTrack.w > 0.9 && qTrack.y > 0.3, "quat track slerp shortest arc")
+    let qTrackEnd = stage.EvalQuatTrack(qs[..], stage.TimeCode.{ num: 1, den: 1 }, qa)
+    assert(qTrackEnd.w > 0.7 && qTrackEnd.y > 0.7, "quat track exact endpoint hemisphere continuity")
     println("ok: quat_and_tracks")
 }
 
@@ -315,17 +369,162 @@ func checkStageResolution() {
     selfRef[0] = stage.ReferenceArc.{ prim: "/A", targetPrim: "/A" }
     cycLayer[0] = stage.StageLayer.{ name: "selfcyc", references: selfRef[..] }
     assert(stage.Flatten(cycLayer[..], t1, &mut scratch, &mut flatCyc) == stage.StageStatus.ReferenceCycle, "self cycle detected")
+
+    // S4-M7: Ordered multi-reference composition, diamond DAG, cycle via 2nd ref, missing target, descendant remap.
+    var mrOps: [5]stage.AttrOpinion
+    mrOps[0] = stage.AttrOpinion.{ prim: "/Asset/A", name: "shared", value: stage.AttrFloat(1.0, stage.ParamDomain.Geo), hasDefault: true }
+    mrOps[1] = stage.AttrOpinion.{ prim: "/Asset/A", name: "only_a", value: stage.AttrFloat(10.0, stage.ParamDomain.Geo), hasDefault: true }
+    mrOps[2] = stage.AttrOpinion.{ prim: "/Asset/B", name: "shared", value: stage.AttrFloat(2.0, stage.ParamDomain.Geo), hasDefault: true }
+    mrOps[3] = stage.AttrOpinion.{ prim: "/Asset/B", name: "only_b", value: stage.AttrFloat(20.0, stage.ParamDomain.Geo), hasDefault: true }
+    mrOps[4] = stage.AttrOpinion.{ prim: "/Asset/A/Cape", name: "cloth", value: stage.AttrFloat(3.5, stage.ParamDomain.Geo), hasDefault: true }
+    var mrRefs: [2]stage.ReferenceArc
+    mrRefs[0] = stage.ReferenceArc.{ prim: "/Shot/Hero", targetPrim: "/Asset/A" }
+    mrRefs[1] = stage.ReferenceArc.{ prim: "/Shot/Hero", targetPrim: "/Asset/B" }
+    var mrLayer: [1]stage.StageLayer
+    mrLayer[0] = stage.StageLayer.{ name: "multi", opinions: mrOps[..], references: mrRefs[..] }
+    var flatMr: stage.FlatStage
+    assert(stage.Flatten(mrLayer[..], t1, &mut scratch, &mut flatMr) == stage.StageStatus.Ok, "multi-ref flatten ok")
+    let mrShared = stage.GetAttr(&flatMr, "/Shot/Hero", "shared")
+    assert(mrShared.has_val && approxEq(mrShared.val.value.f, 1.0, 0.000000001), "first ref wins shared attr")
+    let mrA = stage.GetAttr(&flatMr, "/Shot/Hero", "only_a")
+    let mrB = stage.GetAttr(&flatMr, "/Shot/Hero", "only_b")
+    assert(mrA.has_val && approxEq(mrA.val.value.f, 10.0, 0.000000001), "first ref exclusive attr")
+    assert(mrB.has_val && approxEq(mrB.val.value.f, 20.0, 0.000000001), "second ref exclusive attr")
+    let mrDesc = stage.GetAttr(&flatMr, "/Shot/Hero/Cape", "cloth")
+    assert(mrDesc.has_val && approxEq(mrDesc.val.value.f, 3.5, 0.000000001), "descendant namespace remapped")
+
+    // Cycle reachable only through second reference must be caught.
+    var c2Ops: [1]stage.AttrOpinion
+    c2Ops[0] = stage.AttrOpinion.{ prim: "/Ok", name: "x", value: stage.AttrFloat(1.0, stage.ParamDomain.Geo), hasDefault: true }
+    var c2Refs: [2]stage.ReferenceArc
+    c2Refs[0] = stage.ReferenceArc.{ prim: "/Root", targetPrim: "/Ok" }
+    c2Refs[1] = stage.ReferenceArc.{ prim: "/Root", targetPrim: "/Root" }
+    mrLayer[0] = stage.StageLayer.{ name: "cyc2", opinions: c2Ops[..], references: c2Refs[..] }
+    assert(stage.Flatten(mrLayer[..], t1, &mut scratch, &mut flatMr) == stage.StageStatus.ReferenceCycle, "cycle in 2nd ref caught")
+
+    // Diamond DAG is allowed (path-local cycle detection).
+    var dOps: [1]stage.AttrOpinion
+    dOps[0] = stage.AttrOpinion.{ prim: "/D", name: "v", value: stage.AttrFloat(7.0, stage.ParamDomain.Geo), hasDefault: true }
+    var dRefs: [4]stage.ReferenceArc
+    dRefs[0] = stage.ReferenceArc.{ prim: "/Top", targetPrim: "/B" }
+    dRefs[1] = stage.ReferenceArc.{ prim: "/Top", targetPrim: "/C" }
+    dRefs[2] = stage.ReferenceArc.{ prim: "/B", targetPrim: "/D" }
+    dRefs[3] = stage.ReferenceArc.{ prim: "/C", targetPrim: "/D" }
+    mrLayer[0] = stage.StageLayer.{ name: "diamond", opinions: dOps[..], references: dRefs[..] }
+    assert(stage.Flatten(mrLayer[..], t1, &mut scratch, &mut flatMr) == stage.StageStatus.Ok, "diamond DAG allowed")
+
+    // Missing reference target must fail with MissingReference.
+    var missRef: [1]stage.ReferenceArc
+    missRef[0] = stage.ReferenceArc.{ prim: "/Root", targetPrim: "/Nope" }
+    mrLayer[0] = stage.StageLayer.{ name: "miss", references: missRef[..] }
+    assert(stage.Flatten(mrLayer[..], t1, &mut scratch, &mut flatMr) == stage.StageStatus.MissingReference, "missing ref target rejected")
+
+    // S4-M8: Variant selection carried through reference & source opinions scoped to targetLayer.
+    var assetOps: [2]stage.AttrOpinion
+    assetOps[0] = stage.AttrOpinion.{ prim: "/Asset/Hero", name: "detail", value: stage.AttrFloat(1.0, stage.ParamDomain.Geo), hasDefault: true, variantSet: "lod", variant: "low" }
+    assetOps[1] = stage.AttrOpinion.{ prim: "/Asset/Hero", name: "detail", value: stage.AttrFloat(9.0, stage.ParamDomain.Geo), hasDefault: true, variantSet: "lod", variant: "high" }
+    var assetVars: [1]stage.VariantSelect
+    assetVars[0] = stage.VariantSelect.{ prim: "/Asset/Hero", set: "lod", selected: "low" }
+    var shotRefs: [1]stage.ReferenceArc
+    shotRefs[0] = stage.ReferenceArc.{ prim: "/Shot/Hero", targetPrim: "/Asset/Hero", targetLayer: "asset" }
+    var shotVars: [1]stage.VariantSelect
+    shotVars[0] = stage.VariantSelect.{ prim: "/Shot/Hero", set: "lod", selected: "high" }
+    var leakOps: [1]stage.AttrOpinion
+    leakOps[0] = stage.AttrOpinion.{ prim: "/Asset/Hero", name: "leak", value: stage.AttrFloat(99.0, stage.ParamDomain.Look), hasDefault: true }
+    var vLayers: [3]stage.StageLayer
+    vLayers[0] = stage.StageLayer.{ name: "asset", opinions: assetOps[..], variants: assetVars[..] }
+    vLayers[1] = stage.StageLayer.{ name: "shot", references: shotRefs[..], variants: shotVars[..] }
+    vLayers[2] = stage.StageLayer.{ name: "unrelated", opinions: leakOps[..] }
+    var flatVar: stage.FlatStage
+    assert(stage.Flatten(vLayers[..], t1, &mut scratch, &mut flatVar) == stage.StageStatus.Ok, "ref variant flatten ok")
+    let det = stage.GetAttr(&flatVar, "/Shot/Hero", "detail")
+    assert(det.has_val && approxEq(det.val.value.f, 9.0, 0.000000001), "carried variant selects high inside ref")
+    assert(!stage.GetAttr(&flatVar, "/Shot/Hero", "leak").has_val, "unrelated layer does not leak into layer-scoped ref")
+
+    // S4-P2: >32 distinct variant selections must return Overflow.
+    var manyVars: [33]stage.VariantSelect
+    let setNames: [33]str = ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s12", "s13", "s14", "s15", "s16", "s17", "s18", "s19", "s20", "s21", "s22", "s23", "s24", "s25", "s26", "s27", "s28", "s29", "s30", "s31", "s32"]
+    for vi in 0..33 {
+        manyVars[vi] = stage.VariantSelect.{ prim: "/P", set: setNames[vi], selected: "on" }
+    }
+    mrLayer[0] = stage.StageLayer.{ name: "manyv", variants: manyVars[..] }
+    assert(stage.Flatten(mrLayer[..], t1, &mut scratch, &mut flatMr) == stage.StageStatus.Overflow, "33rd variant selection returns Overflow")
+
+    // S4-M9: Prototype follows refs and detects mutual prototype cycles.
+    var pOps: [1]stage.AttrOpinion
+    pOps[0] = stage.AttrOpinion.{ prim: "/BaseMesh", name: "verts", value: stage.AttrInt(12, stage.ParamDomain.Geo), hasDefault: true }
+    var pRefs: [1]stage.ReferenceArc
+    pRefs[0] = stage.ReferenceArc.{ prim: "/Proto/Chair", targetPrim: "/BaseMesh" }
+    var pInsts: [1]stage.InstanceBinding
+    pInsts[0] = stage.InstanceBinding.{ instancePath: "/Set/Chair1", prototypePath: "/Proto/Chair" }
+    mrLayer[0] = stage.StageLayer.{ name: "proto_ref", opinions: pOps[..], references: pRefs[..], instances: pInsts[..] }
+    assert(stage.Flatten(mrLayer[..], t1, &mut scratch, &mut flatMr) == stage.StageStatus.Ok, "proto->ref flatten ok")
+    let pVerts = stage.GetAttr(&flatMr, "/Set/Chair1", "verts")
+    assert(pVerts.has_val && pVerts.val.value.i == 12, "instance inherits attr through prototype ref")
+
+    var pCyc: [2]stage.InstanceBinding
+    pCyc[0] = stage.InstanceBinding.{ instancePath: "/PA", prototypePath: "/PB" }
+    pCyc[1] = stage.InstanceBinding.{ instancePath: "/PB", prototypePath: "/PA" }
+    mrLayer[0] = stage.StageLayer.{ name: "proto_cyc", instances: pCyc[..] }
+    assert(stage.Flatten(mrLayer[..], t1, &mut scratch, &mut flatMr) == stage.StageStatus.ReferenceCycle, "mutual prototype cycle detected")
+
+    // S4-M10: Same-opinion nonempty numeric time sample unblocks same-opinion default ValueBlock; Color3 samples preserved.
+    var cSamples: [2]stage.Vec3Sample
+    cSamples[0] = stage.Vec3Sample.{ time: stage.TimeCode.{ num: 0, den: 1 }, value: stage.Vec3.{ x: 0.0, y: 0.5, z: 1.0 }, mode: stage.InterpMode.Linear }
+    cSamples[1] = stage.Vec3Sample.{ time: stage.TimeCode.{ num: 2, den: 1 }, value: stage.Vec3.{ x: 1.0, y: 0.5, z: 0.0 }, mode: stage.InterpMode.Linear }
+    var sOps: [2]stage.AttrOpinion
+    sOps[0] = stage.AttrOpinion.{ prim: "/P", name: "col", value: stage.AttrValueBlock(stage.ParamDomain.Look), hasDefault: true, vec3Samples: cSamples[..], hasSamples: true, sampleKind: stage.AttrKind.Color3 }
+    sOps[1] = stage.AttrOpinion.{ prim: "/P", name: "empty_mask", value: stage.AttrFloat(5.0, stage.ParamDomain.Look), hasDefault: true }
+    var sEmptyOps: [1]stage.AttrOpinion
+    sEmptyOps[0] = stage.AttrOpinion.{ prim: "/P", name: "empty_mask", value: stage.AttrFloat(99.0, stage.ParamDomain.Look), hasSamples: true, sampleKind: stage.AttrKind.Float }
+    var sLayers: [2]stage.StageLayer
+    sLayers[0] = stage.StageLayer.{ name: "s0", opinions: sOps[..] }
+    sLayers[1] = stage.StageLayer.{ name: "s1", opinions: sEmptyOps[..] }
+    assert(stage.Flatten(sLayers[..], t1, &mut scratch, &mut flatMr) == stage.StageStatus.Ok, "same-opinion sample+block ok")
+    let colAttr = stage.GetAttr(&flatMr, "/P", "col")
+    assert(colAttr.has_val && colAttr.val.value.kind == stage.AttrKind.Color3 && approxEq(colAttr.val.value.v3[0], 0.5, 0.000000001), "Color3 sample unblocks same-opinion ValueBlock")
+    let emAttr = stage.GetAttr(&flatMr, "/P", "empty_mask")
+    assert(emAttr.has_val && approxEq(emAttr.val.value.f, 5.0, 0.000000001), "empty sample track does not mask weaker opinion")
+
+    // Unsorted sample track rejected.
+    var badSamples: [2]stage.FloatSample
+    badSamples[0] = stage.FloatSample.{ time: stage.TimeCode.{ num: 2, den: 1 }, value: 1.0, mode: stage.InterpMode.Linear }
+    badSamples[1] = stage.FloatSample.{ time: stage.TimeCode.{ num: 1, den: 1 }, value: 2.0, mode: stage.InterpMode.Linear }
+    var badSOps: [1]stage.AttrOpinion
+    badSOps[0] = stage.AttrOpinion.{ prim: "/P", name: "x", floatSamples: badSamples[..], hasSamples: true, sampleKind: stage.AttrKind.Float }
+    mrLayer[0] = stage.StageLayer.{ name: "bad_s", opinions: badSOps[..] }
+    assert(stage.Flatten(mrLayer[..], t1, &mut scratch, &mut flatMr) == stage.StageStatus.InvalidTime, "unsorted sample track rejected")
+
+    // S4-M12: Structural change (adding attribute-free prim) dirties DomainGeo.
+    var structA: [1]stage.StageLayer
+    var stVarsA: [1]stage.VariantSelect
+    stVarsA[0] = stage.VariantSelect.{ prim: "/Only", set: "s", selected: "a" }
+    structA[0] = stage.StageLayer.{ name: "st", variants: stVarsA[..] }
+    var structB: [1]stage.StageLayer
+    var stVarsB: [2]stage.VariantSelect
+    stVarsB[0] = stVarsA[0]
+    stVarsB[1] = stage.VariantSelect.{ prim: "/Added", set: "s", selected: "a" }
+    structB[0] = stage.StageLayer.{ name: "st", variants: stVarsB[..] }
+    var flatSA: stage.FlatStage
+    var flatSB: stage.FlatStage
+    assert(stage.Flatten(structA[..], t1, &mut scratch, &mut flatSA) == stage.StageStatus.Ok, "structA ok")
+    assert(stage.Flatten(structB[..], t1, &mut scratch, &mut flatSB) == stage.StageStatus.Ok, "structB ok")
+    assert((stage.ComputeChanges(&flatSA, &flatSB) & stage.DomainGeo) != 0, "added attr-free prim dirties DomainGeo")
+    assert((stage.ComputeChanges(&flatSB, &flatSA) & stage.DomainGeo) != 0, "removed attr-free prim dirties DomainGeo")
     println("ok: stage_resolution")
 }
 
 func checkSetOverrides() {
     var qualityChoices: [3]str = ["draft", "final", "hero"]
-    var specs: [5]stage.ParamSpec
+    var specs: [8]stage.ParamSpec
     specs[0] = stage.ParamSpec.{ path: "/Set/Vase.coat_roughness", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Look, unit: "", hasRange: true, minVal: 0.0, maxVal: 1.0, help: "Clearcoat roughness" }
     specs[1] = stage.ParamSpec.{ path: "key_az", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Look, unit: "rad", hasRange: true, minVal: -3.141592653589793, maxVal: 3.141592653589793, help: "Key light azimuth" }
     specs[2] = stage.ParamSpec.{ path: "/Rig/Cam.focal", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Camera, unit: "m", hasRange: true, minVal: 0.01, maxVal: 0.2, help: "Focal length" }
     specs[3] = stage.ParamSpec.{ path: "quality", kind: stage.AttrKind.String, domain: stage.ParamDomain.Post, choices: qualityChoices[..], help: "Quality preset" }
     specs[4] = stage.ParamSpec.{ path: "enabled", kind: stage.AttrKind.Bool, domain: stage.ParamDomain.Sim, help: "Enable simulation" }
+    specs[5] = stage.ParamSpec.{ path: "tiny", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Look, unit: "", help: "Tiny float" }
+    specs[6] = stage.ParamSpec.{ path: "big_int", kind: stage.AttrKind.Int, domain: stage.ParamDomain.Sim, hasRange: true, minVal: 0.0, maxVal: 9007199254740992.0, help: "Exact int bound" }
+    specs[7] = stage.ParamSpec.{ path: "bad_unit_spec", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Look, unit: "bogus", help: "Invalid canonical unit" }
 
     var parsed: stage.ParsedOverride
     assert(stage.ParseSetOverride("/Set/Vase.coat_roughness=0.25", specs[..], &mut parsed) == stage.OverrideErr.None, "parse coat_roughness")
@@ -348,6 +547,15 @@ func checkSetOverrides() {
     assert(stage.ParseSetOverride("key_az=12parsec", specs[..], &mut parsed) == stage.OverrideErr.InvalidUnit, "reject bad unit")
     assert(stage.ParseSetOverride("key_az=5m", specs[..], &mut parsed) == stage.OverrideErr.UnitMismatch, "reject unit mismatch")
     assert(stage.ParseSetOverride("quality=ultra", specs[..], &mut parsed) == stage.OverrideErr.InvalidChoice, "reject choice")
+    // S4-M13: tiny exponent must not overflow 10^309 to zero.
+    assert(stage.ParseSetOverride("tiny=1e-309", specs[..], &mut parsed) == stage.OverrideErr.None, "parse tiny=1e-309")
+    assert(parsed.value.f > 0.0, "1e-309 stays strictly positive")
+    assert(stage.ParseSetOverride("tiny=1e309", specs[..], &mut parsed) == stage.OverrideErr.InvalidValue, "reject 1e309 overflow")
+    // S4-M13: exact i64 bound comparison rejects 2^53 + 1 when max is 2^53.
+    assert(stage.ParseSetOverride("big_int=9007199254740992", specs[..], &mut parsed) == stage.OverrideErr.None, "accept exact max 2^53")
+    assert(stage.ParseSetOverride("big_int=9007199254740993", specs[..], &mut parsed) == stage.OverrideErr.OutOfRange, "reject 2^53 + 1")
+    // S4-M13: validate unit before equality shortcut.
+    assert(stage.ParseSetOverride("bad_unit_spec=5bogus", specs[..], &mut parsed) == stage.OverrideErr.InvalidUnit, "reject unsupported matching unit")
 
     var jsonBuf: [2048]u8
     let jLen = stage.EmitParamSchemaJson(specs[..], jsonBuf[..])
@@ -660,7 +868,136 @@ func checkTileJournal(journalPath: str) uses /fs:rw {
         selena.JournalErr.Conflict => {},
         _ => panic("unexpected error variant for conflict"),
     }
+
+    // S4-C2: Overlapping intervals [0,2) + [1,3) for targetSamples=4 MUST be rejected.
+    var ovHdr = smallHdr
+    ovHdr.targetSamples = 4
+    var ovBuf: [4096]u8
+    let _oh = mustEncodeHeader(&ovHdr, ovBuf[..])
+    let ov1 = mustEncodeTileF32(&ovHdr, 0, 0, 0, 2, s1[..], ovBuf[164..])
+    let ov2 = mustEncodeTileF32(&ovHdr, 0, 0, 1, 2, s1[..], ovBuf[164 + ov1..])
+    match selena.JournalReplayBuffer(ovBuf[0..164 + ov1 + ov2], &ovHdr, sFilm[..], sCov[..], sMeta[..]) {
+        Result.Ok(_) => panic("expected overlap rejection"),
+        selena.JournalErr.Overlap => {},
+        _ => panic("unexpected error variant for overlap"),
+    }
+
+    // S4-C2: Coverage gap [0,1) + [2,4) must NOT report tile complete.
+    let gp1 = mustEncodeTileF32(&ovHdr, 0, 0, 0, 1, s1[..], ovBuf[164..])
+    let gp2 = mustEncodeTileF32(&ovHdr, 0, 0, 2, 2, s1[..], ovBuf[164 + gp1..])
+    match selena.JournalReplayBuffer(ovBuf[0..164 + gp1 + gp2], &ovHdr, sFilm[..], sCov[..], sMeta[..]) {
+        Result.Ok(gs) => assert(gs.completeTiles == 0, "gapped tile must not be complete"),
+        _ => panic("expected gapped replay ok with completeTiles==0"),
+    }
+
+    // S4-C3: Oversized dimensions exceeding u32 payload or addressable film must fail with Overflow.
+    var hugeHdr = smallHdr
+    hugeHdr.width = 32768
+    hugeHdr.height = 32768
+    hugeHdr.tileSize = 32768
+    hugeHdr.channels = 1
+    var hugeOut: [256]u8
+    match selena.JournalEncodeHeader(&hugeHdr, hugeOut[..]) {
+        Result.Ok(_) => panic("expected 4GiB tile overflow rejection"),
+        selena.JournalErr.Overflow => {},
+        _ => panic("unexpected error variant for tile overflow"),
+    }
+
+    // S4-M1: Corrupt CRC inside a complete record MUST fail JournalOpenOrCreate.
+    let corruptPath = catPath(journalPath, "_corrupt")
+    var corruptBuf: [4096]u8
+    let _ch = mustEncodeHeader(&smallHdr, corruptBuf[..])
+    let cr1 = mustEncodeTileF32(&smallHdr, 0, 0, 0, 1, s1[..], corruptBuf[164..])
+    corruptBuf[164 + 28] ^= 0x40
+    let wCorrupt = fs.write_file(corruptPath, corruptBuf[0..164 + cr1])
+    assert(wCorrupt.err == 0 && wCorrupt.val == 164 + cr1, "write corrupt journal")
+    match selena.JournalOpenOrCreate(corruptPath, &smallHdr) {
+        Result.Ok(cfd) => {
+            fs.close(cfd)
+            fs.unlink(corruptPath)
+            panic("expected corrupt CRC failure on reopen")
+        },
+        selena.JournalErr.BadCrc => {
+            fs.unlink(corruptPath)
+        },
+        _ => {
+            fs.unlink(corruptPath)
+            panic("unexpected error variant on corrupt reopen")
+        },
+    }
+
+    // S4-M1: Bad magic inside a complete record MUST fail JournalOpenOrCreate.
+    let magicPath = catPath(journalPath, "_magic")
+    corruptBuf[164 + 28] ^= 0x40
+    corruptBuf[164] ^= 0xff
+    let wMagic = fs.write_file(magicPath, corruptBuf[0..164 + cr1])
+    assert(wMagic.err == 0 && wMagic.val == 164 + cr1, "write bad-magic journal")
+    match selena.JournalOpenOrCreate(magicPath, &smallHdr) {
+        Result.Ok(mfd) => {
+            fs.close(mfd)
+            fs.unlink(magicPath)
+            panic("expected bad magic failure on reopen")
+        },
+        selena.JournalErr.BadMagic => {
+            fs.unlink(magicPath)
+        },
+        _ => {
+            fs.unlink(magicPath)
+            panic("unexpected error variant on bad-magic reopen")
+        },
+    }
+
+    // S4-M5: JournalHandle binds verified header and rejects mismatched append headers.
+    let hPath = catPath(journalPath, "_handle")
+    var handle: selena.JournalHandle
+    match selena.JournalOpenHandle(hPath, &smallHdr) {
+        Result.Ok(h) => {
+            handle = h
+        },
+        _ => panic("JournalOpenHandle failed"),
+    }
+    var wrongHdr = smallHdr
+    wrongHdr.sceneDigest[0] ^= 0xff
+    var sBytes: [64]u8
+    let sBLen = packF32ToBytes(s1[..], sBytes[..])
+    let hRec = selena.TileRecord.{ tileX: 0, tileY: 0, sampleStart: 0, sampleCount: 1, payloadLen: sBLen as u32 }
+    match selena.JournalAppendChecked(&mut handle, &wrongHdr, &hRec, sBytes[0..sBLen], frameBuf[..]) {
+        Result.Ok(_) => {
+            selena.JournalCloseHandle(&mut handle)
+            fs.unlink(hPath)
+            panic("expected DigestMismatch on mismatched header append")
+        },
+        selena.JournalErr.DigestMismatch => {},
+        _ => {
+            selena.JournalCloseHandle(&mut handle)
+            fs.unlink(hPath)
+            panic("unexpected error variant on mismatched header append")
+        },
+    }
+    match selena.JournalAppendChecked(&mut handle, &smallHdr, &hRec, sBytes[0..sBLen], frameBuf[..]) {
+        Result.Ok(n) => assert(n == 28 + sBLen, "checked append ok"),
+        _ => {
+            selena.JournalCloseHandle(&mut handle)
+            fs.unlink(hPath)
+            panic("JournalAppendChecked failed")
+        },
+    }
+    selena.JournalCloseHandle(&mut handle)
+    fs.unlink(hPath)
     println("ok: tile_journal")
+}
+
+var pathScratch: [512]u8
+
+func catPath(a: str, b: str) -> str {
+    assert(a.len + b.len <= pathScratch.len, "catPath overflow")
+    for i in 0..a.len {
+        pathScratch[i] = a[i]
+    }
+    for i in 0..b.len {
+        pathScratch[a.len + i] = b[i]
+    }
+    return pathScratch[0..a.len + b.len].as_str()
 }
 
 func main() -> i32 uses /fs:rw, /io/stdout:wo {
@@ -691,8 +1028,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo {
             root = a
         }
     }
-    let dir = "/tmp/kuda_test_stage"
-    cleanupTemp(dir)
+    let dir = makeUniqueTempDir()
     defer cleanupTemp(dir)
     let projDir = cat(dir, "/proj")
     let stageDir = cat(projDir, "/stage")

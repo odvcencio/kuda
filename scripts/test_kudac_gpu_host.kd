@@ -3,51 +3,85 @@
 // kuda 0.20.0 (before std.gpu is bundled into native.libs).
 // Build with ordinary `kuda build` so @assert_fact(allocates == none) is enforced:
 //   kuda build -o /tmp/test-gpu-host scripts/test_kudac_gpu_host.kd stdlib/gpu/*.kd
-//   kuda verify --protocol scripts/gpu_host.protocol scripts/test_kudac_gpu_host.kd
+// To verify scripts/gpu_host.protocol, stage the package files together in one dir:
+//   mkdir -p /tmp/gpu-verify && cp stdlib/gpu/*.kd scripts/test_kudac_gpu_host.kd /tmp/gpu-verify/
+//   kuda verify --protocol scripts/gpu_host.protocol /tmp/gpu-verify/test_kudac_gpu_host.kd
 pkg std.gpu
 
 import std.math as sm
 
 // ── Protocol-checked lifecycle drivers (see scripts/gpu_host.protocol) ──────
-func slotOpen() {}
-
-func slotSubmit() {}
-
-func slotPoll() {}
-
-func slotCollect() {}
-
-func slotResize() {}
-
-func slotClose() {}
-
-func frameCycle(doResize: bool) {
-    slotOpen()
-    slotSubmit()
-    slotPoll()
-    slotCollect()
-    if doResize {
-        slotResize()
-    }
-    slotClose()
+func slotOpen(ring: &mut FrameRing) {
+    assert(ring.Init(2, 64, 256), "cycle ring init")
+    assert(ring.Alloc(32, 16).is_some(), "cycle ring alloc")
 }
 
-func leaseBind() {}
+func slotSubmit(ring: &mut FrameRing, fence: Fence) {
+    assert(ring.FinishFrame(fence), "cycle ring submit")
+}
 
-func leaseSubmit() {}
+func slotPoll(ring: &FrameRing) {
+    assert(ring.SlotBusy(0) && ring.BusyCount() == 1, "cycle ring poll")
+}
 
-func leaseRetire() {}
+func slotCollect(ring: &mut FrameRing, fence: Fence) {
+    assert(ring.Complete(fence), "cycle ring collect")
+}
 
-func leaseComplete() {}
+func slotResize(ring: &mut FrameRing) {
+    assert(ring.GrowActive(128).unwrap_or(0) == 128, "cycle ring resize")
+}
 
-func leaseReclaim() {}
+func slotClose(ring: &FrameRing) {
+    assert(ring.BusyCount() == 0 && !ring.SlotBusy(0), "cycle ring close")
+}
+
+func frameCycle(doResize: bool) {
+    var ring = FrameRing.{  }
+    let f = Fence.{ epoch: 1, deviceGen: 1, serial: 1 }
+    slotOpen(&mut ring)
+    slotSubmit(&mut ring, f)
+    slotPoll(&ring)
+    slotCollect(&mut ring, f)
+    if doResize {
+        slotResize(&mut ring)
+    }
+    slotClose(&ring)
+}
+
+func leaseBind(lt: &mut LeaseTracker, id: ResourceId) {
+    assert(lt.Init(1, 1, 4, 4), "cycle lease init")
+    assert(lt.Bind(id), "cycle lease bind")
+}
+
+func leaseSubmit(lt: &mut LeaseTracker, id: ResourceId) -> Fence {
+    let ids: [1]ResourceId = [id]
+    let f = lt.Submit(ids[..]).unwrap_or(emptyFence())
+    assert(f.serial != 0 && lt.InFlight() == 1, "cycle lease submit")
+    return f
+}
+
+func leaseRetire(lt: &mut LeaseTracker, id: ResourceId) {
+    assert(lt.Retire(id), "cycle lease retire")
+}
+
+func leaseComplete(lt: &mut LeaseTracker, f: Fence) {
+    assert(lt.Complete(f), "cycle lease complete")
+}
+
+func leaseReclaim(lt: &mut LeaseTracker) {
+    var out: [4]ResourceId
+    assert(lt.Reclaim(out[..]) == 1 && lt.RetiredCount() == 0, "cycle lease reclaim")
+}
 
 func leaseCycle() {
-    leaseBind()
-    leaseSubmit()
-    leaseRetire()
-    leaseComplete()
-    leaseReclaim()
+    var lt = LeaseTracker.{  }
+    let id = ResourceId.{ epoch: 1, deviceGen: 1, slot: 0, gen: 1 }
+    leaseBind(&mut lt, id)
+    let f = leaseSubmit(&mut lt, id)
+    leaseRetire(&mut lt, id)
+    leaseComplete(&mut lt, f)
+    leaseReclaim(&mut lt)
 }
 
 // ── Test 1: layout, alignment, RowLayout, CopyRows, DeviceBox ───────────────
@@ -137,6 +171,11 @@ func testLayout() {
     assert(inter.x0 == 10 && inter.y0 == 10 && inter.x1 == 12 && inter.y1 == 16, "box intersect")
     let b3 = DeviceBoxNew(50, 50, 60, 60).unwrap_or(DeviceBox.{ x0: 0, y0: 0, x1: 0, y1: 0 })
     assert(b1.Intersect(b3).is_none(), "box disjoint")
+    // Regression: fractional padding applied before outward rounding, integer box non-empty.
+    assert(DeviceBoxFromPtRect(-0.6, 0.0, 0.1, 1.0, 1.0, 0.2, 10, 10).is_none(), "box frac pad empty rejected")
+    let bFrac = DeviceBoxFromPtRect(1.1, 1.1, 0.2, 0.2, 1.0, 0.2, 10, 10).unwrap_or(DeviceBox.{ x0: 0, y0: 0, x1: 0, y1: 0 })
+    assert(bFrac.x0 == 0 && bFrac.y0 == 0 && bFrac.x1 == 2 && bFrac.y1 == 2, "box frac pad outward round")
+    assert(bFrac.Width() > 0 && bFrac.Height() > 0, "box frac pad non-empty")
 }
 
 // ── Test 2: LeaseTracker atomic submit, out-of-order, FIFO reclaim, loss ────
@@ -251,6 +290,22 @@ func testLease() {
         let wantLive = (i & 1) == 0
         assert(st.IsLive(id) == wantLive, "stress lookup after backward-shift")
     }
+    // Regression: reinit preserves serial uniqueness and rejects stale/backward epochs & gens.
+    var rt = LeaseTracker.{  }
+    assert(rt.Init(10, 1, 4, 4), "reinit test init")
+    let rr = ResourceId.{ epoch: 10, deviceGen: 1, slot: 0, gen: 1 }
+    assert(rt.Bind(rr), "reinit bind 1")
+    let rIds: [1]ResourceId = [rr]
+    let rf1 = rt.Submit(rIds[..]).unwrap_or(emptyFence())
+    assert(rt.Init(10, 1, 4, 4), "reinit same epoch/gen preserves serial")
+    assert(rt.Bind(rr), "reinit bind 2")
+    let rf2 = rt.Submit(rIds[..]).unwrap_or(emptyFence())
+    assert(rf2.serial > rf1.serial, "reinit serial strictly monotonic")
+    assert(!rt.Complete(rf1) && rt.InFlight() == 1, "stale fence rejected after reinit")
+    assert(rt.Complete(rf2) && rt.InFlight() == 0, "new fence accepted after reinit")
+    assert(!rt.Init(9, 1, 4, 4), "backward epoch rejected")
+    assert(rt.RetireDevice(), "reinit retire device")
+    assert(!rt.Init(10, 1, 4, 4), "backward deviceGen rejected")
 }
 
 // ── Test 3: FrameRing rotation, growth, out-of-order completion ─────────────
@@ -293,6 +348,14 @@ func testRing() {
     assert(ring.GrowActive(300).unwrap_or(0) == 512, "grow idle empty after complete")
     assert(ring.Complete(f1), "complete f1")
     assert(ring.BusyCount() == 0, "all idle")
+    // Regression: duplicate active fence rejected without advancing active slot.
+    assert(ring.ActiveSlot() == 0, "ring active 0 before dup test")
+    assert(ring.FinishFrame(f0), "ring finish f0")
+    assert(ring.ActiveSlot() == 1 && ring.BusyCount() == 1, "ring active 1 after f0")
+    assert(!ring.FinishFrame(f0), "dup active fence rejected")
+    assert(ring.ActiveSlot() == 1 && ring.BusyCount() == 1, "ring state untouched on dup reject")
+    assert(ring.Complete(f0), "ring complete f0")
+    assert(!ring.Complete(f0), "ring dup complete f0 rejected")
 }
 
 // ── Test 4: CacheKey, LruIndex lease-aware eviction, CacheHeader ────────────
@@ -334,6 +397,20 @@ func testCache() {
     assert(lru.Remove(hp1), "remove hp1")
     assert(lru.Insert(hp2, 100, false, none), "insert hp2 after explicit remove")
     assert(lru.UsedBytes() == 300 && lru.Count() == 3, "budget balanced")
+    // Regression: double-bind F1 and F2; completing F2 leaves entry protected while F1 is pending.
+    let f1 = Fence.{ epoch: 1, deviceGen: 1, serial: 101 }
+    let f2 = Fence.{ epoch: 1, deviceGen: 1, serial: 102 }
+    assert(lru.BindFence(hp2, f1), "bind f1 to hp2")
+    assert(lru.BindFence(hp2, f2), "bind f2 to hp2")
+    assert(lru.BindFence(hp2, f1), "dup bind f1 idempotent")
+    assert(lru.ReleaseFence(f2) == 1, "release f2")
+    assert(lru.ReleaseFence(f2) == 0, "dup release f2 zero")
+    assert(lru.Peek(hp2).unwrap_or(emptyLruEntry()).inFlight == 1, "hp2 still in-flight while f1 pending")
+    assert(!lru.Remove(hp2), "remove hp2 refused while f1 pending")
+    assert(lru.NextEvict().unwrap_or(CacheKey.{ lo: 0, hi: 0 }).Equal(k1), "nextEvict skips hp2 while f1 pending")
+    assert(lru.ReleaseFence(f1) == 1, "release f1")
+    assert(lru.Peek(hp2).unwrap_or(emptyLruEntry()).inFlight == 0, "hp2 idle after f1 released")
+    assert(lru.Remove(hp2), "remove hp2 allowed after f1 released")
     // CacheHeader 48-byte LE round-trip & corruption detection.
     let hdr = CacheHeader.{ key: hp1, payloadLen: 123456789, flags: 0x05 }
     var raw: [48]u8
@@ -474,6 +551,106 @@ func testSim() {
         assert(op.seq > prevSeq, "tape seq monotonic")
         prevSeq = op.seq
     }
+    // Regression: cross-kind handle destruction/access rejection.
+    var ksim = GpuSim.{  }
+    ksim.Init(77, SimMemCap as u64)
+    let kb = ksim.CreateBuffer(77, 64).unwrap_or(emptyResourceId())
+    let kt = ksim.CreateTexture(77, 4, 4, 4).unwrap_or(emptyResourceId())
+    let ks = ksim.CompileShader(77, CacheKeyFromU64(1, 7)).unwrap_or(emptyResourceId())
+    assert(kb.slot != kt.slot && kb.slot != ks.slot && kt.slot != ks.slot, "disjoint resource kind handles")
+    match ksim.DestroyBuffer(77, kt) {
+        SimErr.BadHandle => assert(true, "tex cannot destroy buffer"),
+        _ => assert(false, "expected BadHandle for tex->DestroyBuffer"),
+    }
+    match ksim.DestroyBuffer(77, ks) {
+        SimErr.BadHandle => assert(true, "shader cannot destroy buffer"),
+        _ => assert(false, "expected BadHandle for shader->DestroyBuffer"),
+    }
+    match ksim.DestroyTexture(77, kb) {
+        SimErr.BadHandle => assert(true, "buf cannot destroy texture"),
+        _ => assert(false, "expected BadHandle for buf->DestroyTexture"),
+    }
+    match ksim.DestroyTexture(77, ks) {
+        SimErr.BadHandle => assert(true, "shader cannot destroy texture"),
+        _ => assert(false, "expected BadHandle for shader->DestroyTexture"),
+    }
+    match ksim.WriteBuffer(77, kt, 0, payload[..]) {
+        SimErr.BadHandle => assert(true, "tex cannot WriteBuffer"),
+        _ => assert(false, "expected BadHandle for tex->WriteBuffer"),
+    }
+    var dummyRead: [8]u8
+    match ksim.ReadBuffer(77, kt, 0, dummyRead[..]) {
+        SimErr.BadHandle => assert(true, "tex cannot ReadBuffer"),
+        _ => assert(false, "expected BadHandle for tex->ReadBuffer"),
+    }
+    let untagged = ResourceId.{ epoch: 77, deviceGen: ksim.DeviceGen(), slot: 0, gen: 1 }
+    match ksim.DestroyBuffer(77, untagged) {
+        SimErr.BadHandle => assert(true, "untagged handle rejected"),
+        _ => assert(false, "expected BadHandle for untagged handle"),
+    }
+    assert(ksim.LiveBuffers() == 1 && ksim.LiveTextures() == 1 && ksim.LiveShaders() == 1, "cross-kind rejects preserve live counts")
+    // Regression: >64 submissions succeed with auto-complete and historical polling semantics.
+    ksim.SetAutoComplete(true)
+    var firstAuto = emptyFence()
+    for i in 0..100 {
+        let af = ksim.Submit(77).unwrap_or(emptyFence())
+        assert(af.serial != 0, "auto submit >64 succeeds")
+        if i == 0 {
+            firstAuto = af
+        }
+    }
+    assert(ksim.PollFence(firstAuto).unwrap_or(false), "recycled auto fence polls done")
+    assert(!ksim.CompleteFence(firstAuto).unwrap_or(true), "recycled auto fence dup complete false")
+    assert(ksim.WaitFence(firstAuto).unwrap_or(false), "recycled auto fence wait true")
+    match ksim.PollFence(Fence.{ epoch: 77, deviceGen: ksim.DeviceGen(), serial: 9999 }) {
+        SimErr.NoFence => assert(true, "future unissued fence rejected"),
+        _ => assert(false, "expected NoFence for future fence"),
+    }
+    // Regression: manual mode recycles completed slot (not in-flight slots).
+    var msim = GpuSim.{  }
+    msim.Init(88, 1024)
+    msim.SetAutoComplete(false)
+    var pendingFences: [64]Fence
+    for i in 0..64 {
+        pendingFences[i] = msim.Submit(88).unwrap_or(emptyFence())
+        assert(pendingFences[i].serial != 0, "fill 64 pending fences")
+    }
+    match msim.Submit(88) {
+        SimErr.TableFull => assert(true, "65th pending fence table full"),
+        _ => assert(false, "expected TableFull with 64 pending fences"),
+    }
+    assert(msim.CompleteFence(pendingFences[5]).unwrap_or(false), "complete fence 5 out of order")
+    let f65 = msim.Submit(88).unwrap_or(emptyFence())
+    assert(f65.serial == 65 && msim.InFlightFences() == 64, "65th recycled completed slot 5")
+    assert(msim.PollFence(pendingFences[5]).unwrap_or(false), "recycled fence 5 still polls done")
+    for i in 0..64 {
+        if i != 5 {
+            assert(msim.CompleteFence(pendingFences[i]).unwrap_or(false), "drain pending fence")
+        }
+    }
+    assert(msim.CompleteFence(f65).unwrap_or(false), "complete f65")
+    assert(msim.InFlightFences() == 0, "all manual fences drained")
+    // Regression: non-LIFO buffer reclamation with free-list coalescing.
+    var fsim = GpuSim.{  }
+    fsim.Init(99, SimMemCap as u64)
+    let fa = fsim.CreateBuffer(99, 20000).unwrap_or(emptyResourceId())
+    let fb = fsim.CreateBuffer(99, 20000).unwrap_or(emptyResourceId())
+    let fc = fsim.CreateBuffer(99, 20000).unwrap_or(emptyResourceId())
+    assert(fsim.WriteBuffer(99, fc, 0, payload[..]).err == 0, "write fc sentinel")
+    assert(fsim.DestroyBuffer(99, fa).err == 0, "destroy fa non-LIFO")
+    assert(fsim.DestroyBuffer(99, fb).err == 0, "destroy fb non-LIFO coalesces with fa")
+    assert(fsim.UsedBytes() == 20000, "usedBytes after non-LIFO destroy")
+    let fd = fsim.CreateBuffer(99, 36000).unwrap_or(emptyResourceId())
+    assert(fd.gen != 0 && fsim.UsedBytes() == 56000, "reallocated coalesced range 36000")
+    var sentinelOut: [8]u8
+    assert(fsim.ReadBuffer(99, fc, 0, sentinelOut[..]).err == 0, "read fc sentinel intact")
+    for i in 0..8 {
+        assert(sentinelOut[i] == payload[i], "fc data untouched by fd reuse")
+    }
+    assert(fsim.DestroyBuffer(99, fc).err == 0, "destroy fc")
+    assert(fsim.DestroyBuffer(99, fd).err == 0, "destroy fd")
+    let fAll = fsim.CreateBuffer(99, SimMemCap as u64).unwrap_or(emptyResourceId())
+    assert(fAll.gen != 0 && fsim.UsedBytes() == (SimMemCap as u64), "full capacity restored via coalescing")
 }
 
 func main() uses /io/stdout:wo {
@@ -485,5 +662,5 @@ func main() uses /io/stdout:wo {
     testRing()
     testCache()
     testSim()
-    println("PASS gpu_host (layout, lease, ring, cache, sim, protocol)")
+    println("PASS gpu_host (layout, lease, ring, cache, sim, lifecycle)")
 }

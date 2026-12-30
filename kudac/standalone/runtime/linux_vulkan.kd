@@ -3,6 +3,15 @@ pkg system
 // Pure-Kuda Linux/amd64 Vulkan compute runtime.
 // Overrides system.kd's gpu_dispatch when /gpu:rw or /gpu:ctl is declared.
 // Non-SPIR-V sources (such as Metal text) return 2 (ComputeUnsupported).
+const (
+    VK_LOCAL_ERROR_DEVICE_LOST: i32 = -4
+    VK_LOCAL_ACCESS_HOST_READ_BIT: u32 = 0x00002000
+    VK_LOCAL_PIPELINE_STAGE_HOST_BIT: u32 = 0x00004000
+    VK_LOCAL_PROP_OFF_MAX_STORAGE_BUFFER_RANGE: usize = 324
+    VK_LOCAL_PROP_OFF_MAX_PER_STAGE_STORAGE_BUFFERS: usize = 372
+    VK_LOCAL_PROP_OFF_MAX_COMPUTE_WORK_GROUP_COUNT_X: usize = 516
+)
+
 func vkShapeValid(bytes: usize, stride: usize) -> bool {
     if stride != 4 && stride != 8 && stride != 16 && stride != 48 && stride != 64 {
         return false
@@ -254,8 +263,11 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
     if instance == 0 {
         return 3
     }
+    // Guards teardown: stays true until queueSubmit succeeds; restored to true
+    // only after queueWaitIdle returns VK_SUCCESS or VK_ERROR_DEVICE_LOST.
+    var canDestroy = true
     defer {
-        if procs.destroyInstance != 0 {
+        if canDestroy && procs.destroyInstance != 0 {
             vkCall2(procs.destroyInstance, instance, 0)
         }
     }
@@ -287,6 +299,9 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
     var chosenPhys: usize = 0
     var chosenQueue: i32 = -1
     var bestScore: i32 = -1
+    var chosenMaxGroupsX: u32 = 0
+    var chosenMaxStorageBufs: u32 = 0
+    var chosenMaxStorageRange: u32 = 0
     var props: [1024]u8
     for i in 0..devCount {
         let phys = vkGetU64(devs[..], i * 8) as usize
@@ -304,10 +319,26 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
             chosenPhys = phys
             chosenQueue = qf
             bestScore = score
+            chosenMaxStorageRange = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_STORAGE_BUFFER_RANGE)
+            chosenMaxStorageBufs = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_PER_STAGE_STORAGE_BUFFERS)
+            chosenMaxGroupsX = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_COMPUTE_WORK_GROUP_COUNT_X)
         }
     }
     if chosenPhys == 0 || chosenQueue < 0 {
         return 3
+    }
+    // Validate dispatch, descriptor count, and buffer sizes against device limits.
+    let bindingCount = inputs.len + 1
+    if groups > (chosenMaxGroupsX as usize) || bindingCount > (chosenMaxStorageBufs as usize) {
+        return 1
+    }
+    if out.len > (chosenMaxStorageRange as usize) {
+        return 1
+    }
+    for i in 0..inputs.len {
+        if inputs[i].len > (chosenMaxStorageRange as usize) {
+            return 1
+        }
     }
     var memProps: [1024]u8
     vkZero(memProps[..])
@@ -334,31 +365,54 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
     if device == 0 {
         return 3
     }
-    if !vkLoadDeviceProcs(device, &mut procs) {
+    let devProcsLoaded = vkLoadDeviceProcs(device, &mut procs)
+    defer {
+        if canDestroy && procs.destroyDevice != 0 {
+            vkCall2(procs.destroyDevice, device, 0)
+        }
+    }
+    if !devProcsLoaded {
         return 3
     }
-    defer vkCall2(procs.destroyDevice, device, 0)
     vkZero(handle[..])
     vkCall4(procs.getDeviceQueue, device, chosenQueue as usize, 0, (&handle[0]) as usize)
     let queue = vkGetU64(handle[..], 0) as usize
     if queue == 0 {
         return 3
     }
-    // Create shader module.
+    // Create shader module, ensuring pCode is 4-byte aligned.
+    var codePtr = (&spv[0]) as usize
+    var alignedSpvAddr: usize = 0
+    if (codePtr & 3) != 0 {
+        // mmap anonymous returns a page-aligned (4096-byte aligned) mapping.
+        let addr = sys(9, 0, spv.len, 3, 0x22, VK_WHOLE_SIZE as usize, 0)
+        if addr < 0 {
+            return 4
+        }
+        alignedSpvAddr = addr as usize
+        let _spvCopied = tryForwardCopy(alignedSpvAddr, codePtr, spv.len)
+        codePtr = alignedSpvAddr
+    }
     var smci: [40]u8
     vkZero(smci[..])
     vkPutU32(smci[..], 0, VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO)
     vkPutU64(smci[..], 24, spv.len as u64)
-    vkPutU64(smci[..], 32, ((&spv[0]) as usize) as u64)
+    vkPutU64(smci[..], 32, codePtr as u64)
     vkZero(handle[..])
     let rcShader = vkCall4(procs.createShaderModule, device, (&smci[0]) as usize, 0, (&handle[0]) as usize) as i32
+    if alignedSpvAddr != 0 {
+        sys(11, alignedSpvAddr, spv.len, 0, 0, 0, 0)
+    }
     if rcShader != VK_SUCCESS {
         return 4
     }
     let shaderMod = vkGetU64(handle[..], 0) as usize
-    defer vkCall3(procs.destroyShaderModule, device, shaderMod, 0)
+    defer {
+        if canDestroy {
+            vkCall3(procs.destroyShaderModule, device, shaderMod, 0)
+        }
+    }
     // Descriptor set layout (binding 0..bindingCount-1 storage buffers).
-    let bindingCount = inputs.len + 1
     var bindings: [192]u8 // 8 * 24 bytes
     vkZero(bindings[..])
     for i in 0..bindingCount {
@@ -379,7 +433,11 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
         return 5
     }
     let setLayout = vkGetU64(handle[..], 0) as usize
-    defer vkCall3(procs.destroyDescriptorSetLayout, device, setLayout, 0)
+    defer {
+        if canDestroy {
+            vkCall3(procs.destroyDescriptorSetLayout, device, setLayout, 0)
+        }
+    }
     var setLayoutArr: [8]u8
     vkPutU64(setLayoutArr[..], 0, setLayout as u64)
     var plci: [48]u8
@@ -393,7 +451,11 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
         return 5
     }
     let pipeLayout = vkGetU64(handle[..], 0) as usize
-    defer vkCall3(procs.destroyPipelineLayout, device, pipeLayout, 0)
+    defer {
+        if canDestroy {
+            vkCall3(procs.destroyPipelineLayout, device, pipeLayout, 0)
+        }
+    }
     var cpci: [96]u8
     vkZero(cpci[..])
     vkPutU32(cpci[..], 0, VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO)
@@ -410,13 +472,21 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
         return 5
     }
     let pipeline = vkGetU64(handle[..], 0) as usize
-    defer vkCall3(procs.destroyPipeline, device, pipeline, 0)
+    defer {
+        if canDestroy {
+            vkCall3(procs.destroyPipeline, device, pipeline, 0)
+        }
+    }
     // Allocate and upload host-visible coherent storage buffers (output last).
     var buffers: [8]usize
     var memories: [8]usize
     var mapped: [8]usize
     var sizes: [8]u64
-    defer vkDestroyBuffers(&procs, device, buffers[0..bindingCount], memories[0..bindingCount], mapped[0..bindingCount])
+    defer {
+        if canDestroy {
+            vkDestroyBuffers(&procs, device, buffers[0..bindingCount], memories[0..bindingCount], mapped[0..bindingCount])
+        }
+    }
     for i in 0..bindingCount {
         var bytes: []u8 = out
         if i < inputs.len {
@@ -443,7 +513,11 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
         return 7
     }
     let descPool = vkGetU64(handle[..], 0) as usize
-    defer vkCall3(procs.destroyDescriptorPool, device, descPool, 0)
+    defer {
+        if canDestroy {
+            vkCall3(procs.destroyDescriptorPool, device, descPool, 0)
+        }
+    }
     var dsai: [40]u8
     vkZero(dsai[..])
     vkPutU32(dsai[..], 0, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO)
@@ -485,7 +559,11 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
         return 7
     }
     let cmdPool = vkGetU64(handle[..], 0) as usize
-    defer vkCall3(procs.destroyCommandPool, device, cmdPool, 0)
+    defer {
+        if canDestroy {
+            vkCall3(procs.destroyCommandPool, device, cmdPool, 0)
+        }
+    }
     var cbai: [32]u8
     vkZero(cbai[..])
     vkPutU32(cbai[..], 0, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
@@ -521,6 +599,14 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
         }
         vkCall4(procs.cmdDispatch, cmdBuf, groups, 1, 1)
     }
+    // Explicit compute -> host barrier so final shader writes are available and
+    // visible to host readback (required even for coherent memory).
+    var hostBarrier: [24]u8
+    vkZero(hostBarrier[..])
+    vkPutU32(hostBarrier[..], 0, VK_STRUCTURE_TYPE_MEMORY_BARRIER)
+    vkPutU32(hostBarrier[..], 16, VK_ACCESS_SHADER_WRITE_BIT)
+    vkPutU32(hostBarrier[..], 20, VK_LOCAL_ACCESS_HOST_READ_BIT)
+    vkCall10(procs.cmdPipelineBarrier, cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT as usize, VK_LOCAL_PIPELINE_STAGE_HOST_BIT as usize, 0, 1, (&hostBarrier[0]) as usize, 0, 0, 0, 0)
     let rcEnd = vkCall1(procs.endCommandBuffer, cmdBuf) as i32
     if rcEnd != VK_SUCCESS {
         return 7
@@ -536,7 +622,13 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
     if rcSub != VK_SUCCESS {
         return 8
     }
+    // Work is now submitted: do not destroy submitted objects, pools, buffers,
+    // device, or instance unless completion or device loss is confirmed.
+    canDestroy = false
     let rcWait = vkCall1(procs.queueWaitIdle, queue) as i32
+    if rcWait == VK_SUCCESS || rcWait == VK_LOCAL_ERROR_DEVICE_LOST {
+        canDestroy = true
+    }
     if rcWait != VK_SUCCESS {
         return 8
     }

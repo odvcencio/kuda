@@ -9,6 +9,7 @@ const (
     CacheHeaderMagic: u32 = 0x4350474b
     CacheHeaderVersion: u32 = 1
     LruMaxEntries: usize = 64
+    LruMaxPendingFences: usize = 256
 )
 
 struct CacheKey {
@@ -127,6 +128,16 @@ func emptyLruEntry() -> LruEntry {
     return LruEntry.{ used: 0, pinned: 0, inFlight: 0, key: CacheKey.{ lo: 0, hi: 0 }, bytes: 0, tick: 0, fence: emptyFence() }
 }
 
+struct lruFenceBinding {
+    used: u8,
+    entryIdx: u16,
+    fence: Fence,
+}
+
+func emptyLruFenceBinding() -> lruFenceBinding {
+    return lruFenceBinding.{ used: 0, entryIdx: 0, fence: emptyFence() }
+}
+
 // LruIndex tracks cached entries against a byte budget with explicit,
 // lease-aware eviction. Insert never evicts or destroys existing entries.
 struct LruIndex {
@@ -135,6 +146,7 @@ struct LruIndex {
     count: usize,
     clock: u64,
     entries: [64]LruEntry,
+    bindings: [256]lruFenceBinding,
 }
 
 @assert_fact(allocates == none)
@@ -146,6 +158,41 @@ func (self: &mut LruIndex) Init(maxBytes: u64) {
     for i in 0..LruMaxEntries {
         self.entries[i] = emptyLruEntry()
     }
+    for i in 0..LruMaxPendingFences {
+        self.bindings[i] = emptyLruFenceBinding()
+    }
+}
+
+func (self: &LruIndex) findBinding(entryIdx: usize, fence: Fence) -> i32 {
+    let ei = entryIdx as u16
+    for i in 0..LruMaxPendingFences {
+        if self.bindings[i].used != 0 && self.bindings[i].entryIdx == ei && fenceEq(self.bindings[i].fence, fence) {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+func (self: &LruIndex) findFreeBinding() -> i32 {
+    for i in 0..LruMaxPendingFences {
+        if self.bindings[i].used == 0 {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+func (self: &mut LruIndex) syncEntryFenceState(entryIdx: usize) {
+    let ei = entryIdx as u16
+    for i in 0..LruMaxPendingFences {
+        if self.bindings[i].used != 0 && self.bindings[i].entryIdx == ei {
+            self.entries[entryIdx].inFlight = 1
+            self.entries[entryIdx].fence = self.bindings[i].fence
+            return
+        }
+    }
+    self.entries[entryIdx].inFlight = 0
+    self.entries[entryIdx].fence = emptyFence()
 }
 
 func (self: &LruIndex) findSlot(key: CacheKey) -> i32 {
@@ -187,8 +234,18 @@ func (self: &mut LruIndex) BindFence(key: CacheKey, fence: Fence) -> bool {
         return false
     }
     let iu = idx as usize
+    if self.findBinding(iu, fence) >= 0 {
+        return true
+    }
+    let bIdx = self.findFreeBinding()
+    guard bIdx >= 0 else {
+        return false
+    }
+    self.bindings[bIdx as usize] = lruFenceBinding.{ used: 1, entryIdx: iu as u16, fence: fence }
     self.entries[iu].inFlight = 1
-    self.entries[iu].fence = fence
+    if self.entries[iu].fence.serial == 0 {
+        self.entries[iu].fence = fence
+    }
     return true
 }
 
@@ -198,11 +255,14 @@ func (self: &mut LruIndex) ReleaseFence(fence: Fence) -> usize {
         return 0
     }
     var released: usize = 0
-    for i in 0..LruMaxEntries {
-        if self.entries[i].used != 0 && self.entries[i].inFlight != 0 && fenceEq(self.entries[i].fence, fence) {
-            self.entries[i].inFlight = 0
-            self.entries[i].fence = emptyFence()
+    for i in 0..LruMaxPendingFences {
+        if self.bindings[i].used != 0 && fenceEq(self.bindings[i].fence, fence) {
+            let entryIdx = self.bindings[i].entryIdx as usize
+            self.bindings[i] = emptyLruFenceBinding()
             released += 1
+            if entryIdx < LruMaxEntries && self.entries[entryIdx].used != 0 {
+                self.syncEntryFenceState(entryIdx)
+            }
         }
     }
     return released
@@ -252,12 +312,6 @@ func (self: &mut LruIndex) Insert(key: CacheKey, bytes: u64, pinned: bool, fence
     guard freeIdx >= 0 else {
         return false
     }
-    self.clock += 1
-    let pinByte: u8 = if pinned {
-        1
-    } else {
-        0
-    }
     let hasFence: u8 = if fence.is_some() && fence.unwrap_or(emptyFence()).serial != 0 {
         1
     } else {
@@ -268,7 +322,24 @@ func (self: &mut LruIndex) Insert(key: CacheKey, bytes: u64, pinned: bool, fence
     } else {
         emptyFence()
     }
-    self.entries[freeIdx as usize] = LruEntry.{ used: 1, pinned: pinByte, inFlight: hasFence, key: key, bytes: bytes, tick: self.clock, fence: f }
+    var bIdx: i32 = -1
+    if hasFence != 0 {
+        bIdx = self.findFreeBinding()
+        guard bIdx >= 0 else {
+            return false
+        }
+    }
+    self.clock += 1
+    let pinByte: u8 = if pinned {
+        1
+    } else {
+        0
+    }
+    let fu = freeIdx as usize
+    self.entries[fu] = LruEntry.{ used: 1, pinned: pinByte, inFlight: hasFence, key: key, bytes: bytes, tick: self.clock, fence: f }
+    if hasFence != 0 {
+        self.bindings[bIdx as usize] = lruFenceBinding.{ used: 1, entryIdx: fu as u16, fence: f }
+    }
     self.usedBytes += bytes
     self.count += 1
     return true

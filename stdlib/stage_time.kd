@@ -11,8 +11,24 @@ const (
     SlerpLinearThreshold: f64 = 0.9995
     QuatZeroEps: f64 = 0.000000000001
     MaxU32: u64 = 0xffffffff
+    MaxU64: u64 = 0xffffffffffffffff
     MaxI64: i64 = 0x7fffffffffffffff
+    MinI64: i64 = -0x7fffffffffffffff - 1
+    MinI64Mag: u64 = 0x8000000000000000
+    TwoPow64F64: f64 = 18446744073709551616.0
 )
+
+// Exact 128-bit unsigned integer (hi * 2^64 + lo).
+struct U128 {
+    hi: u64,
+    lo: u64,
+}
+
+// Exact signed-magnitude 128-bit integer.
+struct SM128 {
+    neg: bool,
+    mag: U128,
+}
 
 // Exact rational time in seconds (num / den). A zero denominator is invalid.
 struct TimeCode {
@@ -98,28 +114,64 @@ func absI64ToU64(v: i64) -> u64 {
     if v >= 0 {
         return v as u64
     }
-    return (0u64 - (v as u64))
+    if v == MinI64 {
+        return MinI64Mag
+    }
+    return (0 - v) as u64
 }
 
 @assert_fact(allocates == none)
-func TimeCodeNorm(tc: TimeCode) -> TimeCode {
-    guard tc.den > 0 else {
-        return TimeCode.{ num: 0, den: 0 }
+func u128Zero() -> U128 {
+    return U128.{ hi: 0, lo: 0 }
+}
+
+@assert_fact(allocates == none)
+func u128IsZero(a: U128) -> bool {
+    return a.hi == 0 && a.lo == 0
+}
+
+@assert_fact(allocates == none)
+func u128Cmp(a: U128, b: U128) -> i32 {
+    if a.hi < b.hi {
+        return -1
     }
-    if tc.num == 0 {
-        return TimeCode.{ num: 0, den: 1 }
+    if a.hi > b.hi {
+        return 1
     }
-    let mag = absI64ToU64(tc.num)
-    let g = gcdU64(mag, tc.den as u64)
-    if g <= 1 {
-        return tc
+    if a.lo < b.lo {
+        return -1
     }
-    let n = (mag / g) as i64
-    let d = ((tc.den as u64) / g) as u32
-    if tc.num < 0 {
-        return TimeCode.{ num: 0 - n, den: d }
+    if a.lo > b.lo {
+        return 1
     }
-    return TimeCode.{ num: n, den: d }
+    return 0
+}
+
+@assert_fact(allocates == none)
+func u128Add(a: U128, b: U128) -> U128 {
+    let lo = a.lo + b.lo
+    let carry: u64 = if lo < a.lo {
+        1u64
+    } else {
+        0u64
+    }
+    return U128.{ hi: a.hi + b.hi + carry, lo: lo }
+}
+
+// Requires a >= b.
+@assert_fact(allocates == none)
+func u128Sub(a: U128, b: U128) -> U128 {
+    let borrow: u64 = if a.lo < b.lo {
+        1u64
+    } else {
+        0u64
+    }
+    let lo = if a.lo >= b.lo {
+        a.lo - b.lo
+    } else {
+        (MaxU64 - b.lo) + a.lo + 1u64
+    }
+    return U128.{ hi: a.hi - b.hi - borrow, lo: lo }
 }
 
 // Multiply two u64 values into (hi, lo) without overflowing.
@@ -138,6 +190,143 @@ func mulU64Wide(a: u64, b: u64) -> (u64, u64) {
     let hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
     let lo = (p0 & mask) | (mid << 32)
     return (hi, lo)
+}
+
+@assert_fact(allocates == none)
+func u128MulU64(a: U128, b: u64) -> (U128, bool) {
+    let (loHi, loLo) = mulU64Wide(a.lo, b)
+    let (hiHi, hiLo) = mulU64Wide(a.hi, b)
+    let overflow = hiHi != 0 || hiLo > MaxU64 - loHi
+    return (U128.{ hi: hiLo + loHi, lo: loLo }, overflow)
+}
+
+@assert_fact(allocates == none)
+func divRemU128ByU64(n: U128, d: u64) -> (U128, u64) {
+    if n.hi == 0 {
+        return (U128.{ hi: 0, lo: n.lo / d }, n.lo % d)
+    }
+    let qHi = n.hi / d
+    var rem = n.hi % d
+    var qLo: u64
+    var bit: i32 = 63
+    while bit >= 0 {
+        let topBit = (n.lo >> (bit as u32)) & 1u64
+        let carry = rem >> 63
+        rem = (rem << 1) | topBit
+        if carry != 0 {
+            rem = (MaxU64 - d) + rem + 1u64
+            qLo |= 1u64 << (bit as u32)
+        } else if rem >= d {
+            rem -= d
+            qLo |= 1u64 << (bit as u32)
+        }
+        bit -= 1
+    }
+    return (U128.{ hi: qHi, lo: qLo }, rem)
+}
+
+@assert_fact(allocates == none)
+func gcdU128WithU64(a: U128, b: u64) -> u64 {
+    if b == 0 {
+        return 0
+    }
+    let (_q, r) = divRemU128ByU64(a, b)
+    return gcdU64(b, r)
+}
+
+@assert_fact(allocates == none)
+func u128ToF64(a: U128) -> f64 {
+    if a.hi == 0 {
+        return a.lo as f64
+    }
+    return (a.hi as f64) * TwoPow64F64 + (a.lo as f64)
+}
+
+@assert_fact(allocates == none)
+func sm128FromI64(v: i64) -> SM128 {
+    return SM128.{ neg: v < 0, mag: U128.{ hi: 0, lo: absI64ToU64(v) } }
+}
+
+@assert_fact(allocates == none)
+func sm128Add(a: SM128, b: SM128) -> SM128 {
+    if u128IsZero(a.mag) {
+        return b
+    }
+    if u128IsZero(b.mag) {
+        return a
+    }
+    if a.neg == b.neg {
+        return SM128.{ neg: a.neg, mag: u128Add(a.mag, b.mag) }
+    }
+    let cmp = u128Cmp(a.mag, b.mag)
+    if cmp == 0 {
+        return SM128.{ neg: false, mag: u128Zero() }
+    }
+    if cmp > 0 {
+        return SM128.{ neg: a.neg, mag: u128Sub(a.mag, b.mag) }
+    }
+    return SM128.{ neg: b.neg, mag: u128Sub(b.mag, a.mag) }
+}
+
+@assert_fact(allocates == none)
+func sm128Sub(a: SM128, b: SM128) -> SM128 {
+    return sm128Add(a, SM128.{ neg: !b.neg && !u128IsZero(b.mag), mag: b.mag })
+}
+
+@assert_fact(allocates == none)
+func sm128MulU64(a: SM128, b: u64) -> (SM128, bool) {
+    if b == 0 || u128IsZero(a.mag) {
+        return (SM128.{ neg: false, mag: u128Zero() }, false)
+    }
+    let (m, ov) = u128MulU64(a.mag, b)
+    return (SM128.{ neg: a.neg, mag: m }, ov)
+}
+
+@assert_fact(allocates == none)
+func sm128ToI64Checked(a: SM128) -> ?i64 {
+    if a.mag.hi != 0 {
+        return none
+    }
+    if u128IsZero(a.mag) {
+        return some(0i64)
+    }
+    if a.neg {
+        if a.mag.lo > MinI64Mag {
+            return none
+        }
+        if a.mag.lo == MinI64Mag {
+            return some(MinI64)
+        }
+        return some(0 - (a.mag.lo as i64))
+    }
+    if a.mag.lo > (MaxI64 as u64) {
+        return none
+    }
+    return some(a.mag.lo as i64)
+}
+
+@assert_fact(allocates == none)
+func TimeCodeNorm(tc: TimeCode) -> TimeCode {
+    guard tc.den > 0 else {
+        return TimeCode.{ num: 0, den: 0 }
+    }
+    if tc.num == 0 {
+        return TimeCode.{ num: 0, den: 1 }
+    }
+    let mag = absI64ToU64(tc.num)
+    let g = gcdU64(mag, tc.den as u64)
+    if g <= 1 {
+        return tc
+    }
+    let d = ((tc.den as u64) / g) as u32
+    let nMag = mag / g
+    if tc.num < 0 {
+        if nMag == MinI64Mag {
+            return TimeCode.{ num: MinI64, den: d }
+        }
+        return TimeCode.{ num: 0 - (nMag as i64), den: d }
+    }
+    return TimeCode.{ num: nMag as i64, den: d }
 }
 
 // Floor division of signed num by positive den: returns (q, r) with 0 <= r < den.
@@ -205,7 +394,7 @@ func ToSeconds(tc: TimeCode) -> f64 {
 }
 
 // Build an exact TimeCode for an integer frame at fpsNum / fpsDen frames/sec.
-// Time in seconds is frame * fpsDen / fpsNum.
+// Time in seconds is frame * fpsDen / fpsNum. Supports i64::MIN cleanly.
 @assert_fact(allocates == none)
 func FromFrames(frame: i64, fpsNum: u32, fpsDen: u32) -> TimeCode {
     guard fpsNum > 0 && fpsDen > 0 else {
@@ -225,103 +414,127 @@ func FromFrames(frame: i64, fpsNum: u32, fpsDen: u32) -> TimeCode {
     num /= g2
     den /= g2
     let (hi, lo) = mulU64Wide(mag, num)
-    if hi != 0 || lo > (MaxI64 as u64) || den > MaxU32 {
+    if hi != 0 || den > MaxU32 {
         return TimeCode.{ num: 0, den: 0 }
     }
-    let signed = if neg {
-        0 - (lo as i64)
-    } else {
-        lo as i64
+    if neg {
+        if lo > MinI64Mag {
+            return TimeCode.{ num: 0, den: 0 }
+        }
+        if lo == MinI64Mag {
+            return TimeCode.{ num: MinI64, den: den as u32 }
+        }
+        return TimeCode.{ num: 0 - (lo as i64), den: den as u32 }
     }
-    return TimeCode.{ num: signed, den: den as u32 }
+    if lo > (MaxI64 as u64) {
+        return TimeCode.{ num: 0, den: 0 }
+    }
+    return TimeCode.{ num: lo as i64, den: den as u32 }
 }
 
 // Build a rational TimeCode for (frame + shutterOffset) / (fpsNum / fpsDen).
 // shutterOffset is quantized on a 60,000-tick grid (exact for halves, quarters,
-// eighths, tenths, thirds, sixths, twelfths, and 1/100ths) and reduced to fit
-// cleanly inside TimeCode.den (u32).
+// eighths, tenths, thirds, sixths, twelfths, and 1/100ths). Uses exact 128-bit
+// signed-magnitude arithmetic and reduces fully before checking i64/u32 limits.
+// Returns an invalid TimeCode (den == 0) if the reduced result cannot fit.
 @assert_fact(allocates == none)
 func Subframe(frame: i64, shutterOffset: f64, fpsNum: u32, fpsDen: u32) -> TimeCode {
     guard fpsNum > 0 && fpsDen > 0 && dmath.IsFiniteF64(shutterOffset) else {
         return TimeCode.{ num: 0, den: 0 }
     }
     let wholeOffset = dmath.FloorF64(shutterOffset)
+    guard wholeOffset >= -9223372036854775808.0 && wholeOffset < 9223372036854775808.0 else {
+        return TimeCode.{ num: 0, den: 0 }
+    }
     let fracOffset = shutterOffset - wholeOffset
     var tick = (fracOffset * (SubframeTicks as f64) + 0.5) as i64
-    var whole = frame + (wholeOffset as i64)
+    var wholeSm = sm128Add(sm128FromI64(frame), sm128FromI64(wholeOffset as i64))
     if tick >= (SubframeTicks as i64) {
-        whole += 1
+        wholeSm = sm128Add(wholeSm, sm128FromI64(1))
         tick -= SubframeTicks as i64
     }
     if tick < 0 {
-        whole -= 1
+        wholeSm = sm128Sub(wholeSm, sm128FromI64(1))
         tick += SubframeTicks as i64
     }
-    if tick == 0 {
-        return FromFrames(whole, fpsNum, fpsDen)
+    var sn: u64 = tick as u64
+    var sd: u64 = SubframeTicks
+    if sn == 0 {
+        sd = 1u64
+    } else {
+        let g = gcdU64(sn, sd)
+        sn /= g
+        sd /= g
     }
-    // Frame + tick / SubframeTicks = (whole * sd + sn) / sd.
-    var sd = SubframeTicks
-    var sn = tick as u64
-    let g = gcdU64(sn, sd)
-    sn /= g
-    sd /= g
     var fNum = fpsDen as u64
     var fDen = fpsNum as u64
     let gf = gcdU64(fNum, fDen)
     fNum /= gf
     fDen /= gf
-    // Reduce shared factors between sd and fNum before multiplying denominators.
-    let gs = gcdU64(sd, fNum)
-    let sdRed = sd / gs
-    var totalDen = sdRed * fDen
-    // If denominator exceeds u32 (extreme NTSC/high-fps), coarsen fraction by 2.
-    while totalDen > MaxU32 && sd > 1 {
-        sd = (sd + 1) / 2
-        sn /= 2
-        let g2 = gcdU64(sn, sd)
-        if g2 > 1 {
-            sn /= g2
-            sd /= g2
-        }
-        let gs2 = gcdU64(sd, fNum)
-        totalDen = (sd / gs2) * fDen
-    }
-    guard totalDen > 0 && totalDen <= MaxU32 else {
+    // Exact numerator of (whole + sn/sd) in SM128.
+    let (scaledWhole, ovW) = sm128MulU64(wholeSm, sd)
+    if ovW {
         return TimeCode.{ num: 0, den: 0 }
     }
-    // Compute numerator = (whole * sd + sn) * (fNum / gcd(sd, fNum)) reduced with totalDen.
-    var scaled = whole * (sd as i64) + (sn as i64)
-    let neg = scaled < 0
-    var scaledMag = absI64ToU64(scaled)
-    let gs3 = gcdU64(sd, fNum)
-    let fNumFinal = fNum / gs3
-    var denFinal = (sd / gs3) * fDen
-    let gn1 = gcdU64(scaledMag, denFinal)
-    scaledMag /= gn1
-    denFinal /= gn1
-    let (hi, lo) = mulU64Wide(scaledMag, fNumFinal)
-    if hi != 0 || lo > (MaxI64 as u64) || denFinal > MaxU32 {
-        return TimeCode.{ num: 0, den: 0 }
-    }
-    let outNum = if neg {
-        0 - (lo as i64)
+    let rawNum = if sn == 0 {
+        scaledWhole
     } else {
-        lo as i64
+        sm128Add(scaledWhole, SM128.{ neg: false, mag: U128.{ hi: 0, lo: sn } })
     }
-    return TimeCode.{ num: outNum, den: denFinal as u32 }
+    if u128IsZero(rawNum.mag) {
+        return TimeCode.{ num: 0, den: 1 }
+    }
+    // Full exact cancellation before applying storage limits:
+    // (rawNum / sd) * (fNum / fDen)
+    let gs = gcdU64(sd, fNum)
+    sd /= gs
+    fNum /= gs
+    // sd <= 60000 and fDen <= u32::MAX, so sd * fDen always fits in u64.
+    var totalDen = sd * fDen
+    let gn = gcdU128WithU64(rawNum.mag, totalDen)
+    let (numRed, _rem) = divRemU128ByU64(rawNum.mag, gn)
+    totalDen /= gn
+    let (finalMag, ovF) = u128MulU64(numRed, fNum)
+    if ovF || totalDen == 0 || totalDen > MaxU32 {
+        return TimeCode.{ num: 0, den: 0 }
+    }
+    let finalNumOpt = sm128ToI64Checked(SM128.{ neg: rawNum.neg, mag: finalMag })
+    if !finalNumOpt.has_val {
+        return TimeCode.{ num: 0, den: 0 }
+    }
+    return TimeCode.{ num: finalNumOpt.val, den: totalDen as u32 }
 }
 
+// Compute exact rational difference (a - b) as a signed-magnitude U128 ratio
+// over (a.den * b.den), returning (alpha = (t - a) / (b - a)) without
+// losing precision near large origins like a = 2^53.
 @assert_fact(allocates == none)
 func TimeCodeAlpha(a: TimeCode, b: TimeCode, t: TimeCode) -> f64 {
-    let ta = ToSeconds(a)
-    let tb = ToSeconds(b)
-    let tt = ToSeconds(t)
-    let span = tb - ta
-    if !(span > 0.0) {
+    guard a.den > 0 && b.den > 0 && t.den > 0 else {
         return 0.0
     }
-    let alpha = (tt - ta) / span
+    if TimeCodeCompare(b, a) <= 0 || TimeCodeCompare(t, a) <= 0 {
+        return 0.0
+    }
+    if TimeCodeCompare(t, b) >= 0 {
+        return 1.0
+    }
+    // Since a < t < b, both (t.num*a.den - a.num*t.den) and
+    // (b.num*a.den - a.num*b.den) are strictly positive and fit in 96 bits.
+    // Multiplying by b.den / t.den (<= 2^32 - 1) always fits in 128 bits.
+    let (ta1, _) = sm128MulU64(sm128FromI64(t.num), a.den as u64)
+    let (ta2, _) = sm128MulU64(sm128FromI64(a.num), t.den as u64)
+    let numDiff = sm128Sub(ta1, ta2)
+    let (ba1, _) = sm128MulU64(sm128FromI64(b.num), a.den as u64)
+    let (ba2, _) = sm128MulU64(sm128FromI64(a.num), b.den as u64)
+    let denDiff = sm128Sub(ba1, ba2)
+    let (num128, _ov1) = u128MulU64(numDiff.mag, b.den as u64)
+    let (den128, _ov2) = u128MulU64(denDiff.mag, t.den as u64)
+    let denF = u128ToF64(den128)
+    if !(denF > 0.0) {
+        return 0.0
+    }
+    let alpha = u128ToF64(num128) / denF
     if alpha < 0.0 {
         return 0.0
     }
@@ -329,6 +542,24 @@ func TimeCodeAlpha(a: TimeCode, b: TimeCode, t: TimeCode) -> f64 {
         return 1.0
     }
     return alpha
+}
+
+// Compute exact (b - a) in seconds using wide signed arithmetic before f64 conversion.
+@assert_fact(allocates == none)
+func TimeCodeDiffSeconds(a: TimeCode, b: TimeCode) -> f64 {
+    guard a.den > 0 && b.den > 0 else {
+        return 0.0
+    }
+    let (ba1, _) = sm128MulU64(sm128FromI64(b.num), a.den as u64)
+    let (ba2, _) = sm128MulU64(sm128FromI64(a.num), b.den as u64)
+    let diff = sm128Sub(ba1, ba2)
+    let denF = ((a.den as u64) * (b.den as u64)) as f64
+    let magF = u128ToF64(diff.mag) / denF
+    return if diff.neg {
+        -magF
+    } else {
+        magF
+    }
 }
 
 @assert_fact(allocates == none)
@@ -357,21 +588,22 @@ func QuatNormalize(q: Quat) -> Quat {
 }
 
 // Spherical linear interpolation with shortest-arc hemisphere flip (dot < 0).
+// Hemisphere alignment is applied before endpoint return so t == 1.0 stays continuous.
 @assert_fact(allocates == none)
 func QuatSlerp(a: Quat, b: Quat, t: f64) -> Quat {
     let qa = QuatNormalize(a)
     var qb = QuatNormalize(b)
     let u = dmath.ClampF64(t, 0.0, 1.0)
+    var dot = QuatDot(qa, qb)
+    if dot < 0.0 {
+        qb = Quat.{ x: -qb.x, y: -qb.y, z: -qb.z, w: -qb.w }
+        dot = -dot
+    }
     if u == 0.0 {
         return qa
     }
     if u == 1.0 {
         return qb
-    }
-    var dot = QuatDot(qa, qb)
-    if dot < 0.0 {
-        qb = Quat.{ x: -qb.x, y: -qb.y, z: -qb.z, w: -qb.w }
-        dot = -dot
     }
     if dot > 1.0 {
         dot = 1.0
@@ -431,7 +663,7 @@ func EvalFloatTrack(samples: []FloatSample, time: TimeCode, fallback: f64) -> f6
     return match a.mode {
         .Step => a.value,
         .Linear | .Slerp => a.value + (b.value - a.value) * u,
-        .CubicHermite => hermiteScalar(a.value, b.value, a.outTangent, b.inTangent, ToSeconds(b.time) - ToSeconds(a.time), u),
+        .CubicHermite => hermiteScalar(a.value, b.value, a.outTangent, b.inTangent, TimeCodeDiffSeconds(a.time, b.time), u),
     }
 }
 
@@ -463,12 +695,21 @@ func EvalVec3Track(samples: []Vec3Sample, time: TimeCode, fallback: Vec3) -> Vec
         return b.value
     }
     let u = TimeCodeAlpha(a.time, b.time, time)
-    let dt = ToSeconds(b.time) - ToSeconds(a.time)
+    let dt = TimeCodeDiffSeconds(a.time, b.time)
     return match a.mode {
         .Step => a.value,
         .Linear | .Slerp => Vec3.{ x: a.value.x + (b.value.x - a.value.x) * u, y: a.value.y + (b.value.y - a.value.y) * u, z: a.value.z + (b.value.z - a.value.z) * u },
         .CubicHermite => Vec3.{ x: hermiteScalar(a.value.x, b.value.x, a.outTangent.x, b.inTangent.x, dt, u), y: hermiteScalar(a.value.y, b.value.y, a.outTangent.y, b.inTangent.y, dt, u), z: hermiteScalar(a.value.z, b.value.z, a.outTangent.z, b.inTangent.z, dt, u) },
     }
+}
+
+@assert_fact(allocates == none)
+func alignQuatHemisphere(prev: Quat, cur: Quat) -> Quat {
+    let q = QuatNormalize(cur)
+    if QuatDot(prev, q) < 0.0 {
+        return Quat.{ x: -q.x, y: -q.y, z: -q.z, w: -q.w }
+    }
+    return q
 }
 
 @assert_fact(allocates == none)
@@ -481,7 +722,11 @@ func EvalQuatTrack(samples: []QuatSample, time: TimeCode, fallback: Quat) -> Qua
     }
     let last = samples.len - 1
     if TimeCodeCompare(time, samples[last].time) >= 0 {
-        return QuatNormalize(samples[last].value)
+        var acc = QuatNormalize(samples[0].value)
+        for i in 1..samples.len {
+            acc = alignQuatHemisphere(acc, samples[i].value)
+        }
+        return acc
     }
     var lo: usize
     var hi = last
@@ -493,14 +738,19 @@ func EvalQuatTrack(samples: []QuatSample, time: TimeCode, fallback: Quat) -> Qua
             hi = mid
         }
     }
+    var qa = QuatNormalize(samples[0].value)
+    for i in 1..lo + 1 {
+        qa = alignQuatHemisphere(qa, samples[i].value)
+    }
+    let qb = alignQuatHemisphere(qa, samples[hi].value)
     let a = samples[lo]
     let b = samples[hi]
     if TimeCodeCompare(a.time, b.time) == 0 {
-        return QuatNormalize(b.value)
+        return qb
     }
     let u = TimeCodeAlpha(a.time, b.time, time)
     return match a.mode {
-        .Step => QuatNormalize(a.value),
-        .Linear | .CubicHermite | .Slerp => QuatSlerp(a.value, b.value, u),
+        .Step => qa,
+        .Linear | .CubicHermite | .Slerp => QuatSlerp(qa, qb, u),
     }
 }

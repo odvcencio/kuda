@@ -25,6 +25,8 @@ enum SirErr : u8 {
     NoFunc,
     NoBlock,
     Capacity,
+    BlockSealed,
+    BlockClosed,
 }
 
 enum SirStorageKind : u8 {
@@ -112,6 +114,7 @@ enum SirOp : u8 {
     ReturnVoid,
     Phi,
     Loop,
+    Unreachable,
 }
 
 struct SirMember {
@@ -197,14 +200,138 @@ struct SirModule {
 
 func sirOpIsTerminator(op: SirOp) -> bool {
     return match op {
-        .Branch | .BranchCond | .Return | .ReturnVoid => true,
+        .Branch | .BranchCond | .Return | .ReturnVoid | .Unreachable => true,
         .Const | .GlobalRef | .Add | .Sub | .Mul | .Div | .Mod | .Neg | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .And | .Or | .Not | .Select | .Composite | .Extract | .Insert | .AccessChain | .ArrayLength | .Load | .Store | .Cast | .Bitcast | .Call | .Dot | .Cross | .Normalize | .Clamp | .Mix | .Sqrt | .Exp | .Log | .Sin | .Cos | .Pow | .Abs | .Min | .Max | .Floor | .Fma | .SpaceCast | .TransformPos | .TransformDir | .TransformNormal | .ColorConvert | .Barrier | .SelectionMerge | .LoopMerge | .Phi | .Loop => false,
     }
 }
 
 func sirOpHasValue(op: SirOp) -> bool {
     return match op {
-        .Store | .Barrier | .SelectionMerge | .LoopMerge | .Branch | .BranchCond | .Return | .ReturnVoid | .Loop => false,
+        .Store | .Barrier | .SelectionMerge | .LoopMerge | .Branch | .BranchCond | .Return | .ReturnVoid | .Loop | .Unreachable => false,
         .Const | .GlobalRef | .Add | .Sub | .Mul | .Div | .Mod | .Neg | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .And | .Or | .Not | .Select | .Composite | .Extract | .Insert | .AccessChain | .ArrayLength | .Load | .Cast | .Bitcast | .Call | .Dot | .Cross | .Normalize | .Clamp | .Mix | .Sqrt | .Exp | .Log | .Sin | .Cos | .Pow | .Abs | .Min | .Max | .Floor | .Fma | .SpaceCast | .TransformPos | .TransformDir | .TransformNormal | .ColorConvert | .Phi => true,
     }
+}
+
+struct SirLayout {
+    align: u32,
+    size: u32,
+    arrayStride: u32,
+    matrixStride: u32,
+    ok: bool,
+}
+
+func sirSliceInBounds(start: u32, count: u32, limit: u32) -> bool {
+    return start <= limit && count <= limit - start
+}
+
+func sirRoundUpU64(val: u64, align: u32) -> u64 {
+    if align <= 1 {
+        return val
+    }
+    let a = align as u64
+    let rem = val % a
+    if rem == 0 {
+        return val
+    }
+    return val + (a - rem)
+}
+
+func sirStd430LayoutRec(m: &SirModule, tyIdx: u32, depth: u32) -> SirLayout {
+    let bad = SirLayout.{ align: 0, size: 0, arrayStride: 0, matrixStride: 0, ok: false }
+    if tyIdx >= m.typeCount || depth > 16 {
+        return bad
+    }
+    let t = m.types[tyIdx as usize]
+    if t.kind == SirTypeKind.Scalar {
+        let bytes = sirScalarBytes(t.scalar)
+        if bytes == 0 {
+            return bad
+        }
+        return SirLayout.{ align: bytes, size: bytes, arrayStride: 0, matrixStride: 0, ok: true }
+    }
+    if sirTypeIsVecLike(&t) {
+        let bytes = sirScalarBytes(t.scalar)
+        let w = sirTypeWidth(&t) as u32
+        if bytes == 0 || w < 2 || w > 4 {
+            return bad
+        }
+        let align = (if w == 2 {
+            2u32
+        } else {
+            4u32
+        }) * bytes
+        let size = w * bytes
+        return SirLayout.{ align: align, size: size, arrayStride: 0, matrixStride: 0, ok: true }
+    }
+    if sirTypeIsMatLike(&t) {
+        let bytes = sirScalarBytes(t.scalar)
+        let cols = sirTypeWidth(&t) as u32
+        let rows = sirTypeRows(&t) as u32
+        if bytes == 0 || cols < 2 || cols > 4 || rows < 2 || rows > 4 {
+            return bad
+        }
+        let colAlign = (if rows == 2 {
+            2u32
+        } else {
+            4u32
+        }) * bytes
+        let size64 = (cols as u64) * (colAlign as u64)
+        if size64 > 4294967295 {
+            return bad
+        }
+        return SirLayout.{ align: colAlign, size: size64 as u32, arrayStride: 0, matrixStride: colAlign, ok: true }
+    }
+    if t.kind == SirTypeKind.Array || t.kind == SirTypeKind.RuntimeArray {
+        let el = sirStd430LayoutRec(m, t.elem, depth + 1)
+        if !el.ok || el.align == 0 {
+            return bad
+        }
+        let stride64 = sirRoundUpU64(el.size as u64, el.align)
+        if stride64 == 0 || stride64 > 4294967295 {
+            return bad
+        }
+        let stride = stride64 as u32
+        if t.kind == SirTypeKind.RuntimeArray {
+            return SirLayout.{ align: el.align, size: 0, arrayStride: stride, matrixStride: el.matrixStride, ok: true }
+        }
+        let total64 = stride64 * (t.count as u64)
+        if total64 > 4294967295 {
+            return bad
+        }
+        return SirLayout.{ align: el.align, size: total64 as u32, arrayStride: stride, matrixStride: el.matrixStride, ok: true }
+    }
+    if t.kind == SirTypeKind.Struct {
+        if !sirSliceInBounds(t.memberStart, t.memberCount, m.memberCount) {
+            return bad
+        }
+        var maxAlign: u32 = 1
+        var cursor: u64 = 0
+        for mi in 0..t.memberCount as usize {
+            let mem = m.members[(t.memberStart as usize) + mi]
+            let ml = sirStd430LayoutRec(m, mem.ty, depth + 1)
+            if !ml.ok || ml.align == 0 {
+                return bad
+            }
+            if ml.align > maxAlign {
+                maxAlign = ml.align
+            }
+            cursor = sirRoundUpU64(cursor, ml.align)
+            cursor += ml.size as u64
+            if cursor > 4294967295 {
+                return bad
+            }
+        }
+        let total64 = sirRoundUpU64(cursor, maxAlign)
+        if total64 > 4294967295 {
+            return bad
+        }
+        return SirLayout.{ align: maxAlign, size: total64 as u32, arrayStride: 0, matrixStride: 0, ok: true }
+    }
+    return bad
+}
+
+// Recursive Vulkan std430 buffer layout helper.
+// Returns alignment, occupied size, array stride, and matrix column stride.
+func SirStd430Layout(m: &SirModule, tyIdx: u32) -> SirLayout {
+    return sirStd430LayoutRec(m, tyIdx, 0)
 }

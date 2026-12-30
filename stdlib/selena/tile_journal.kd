@@ -43,6 +43,8 @@ const (
     JournalRecordOverheadBytes: usize = 28
     JournalDigestBytes: usize = 32
     JournalFloatBytes: usize = 4
+    JournalMaxU32U64: u64 = 0xffffffffu64
+    JournalMaxAddressable: u64 = 0x7fffffffffffffffu64
 )
 
 enum JournalErr {
@@ -57,8 +59,17 @@ enum JournalErr {
     BadPayloadLen,
     Truncated,
     Conflict,
+    Overlap,
+    Poisoned,
     Overflow,
     Io(i32),
+}
+
+struct JournalHandle {
+    fd: i32,
+    header: JournalHeader,
+    endOffset: u64,
+    poisoned: bool,
 }
 
 struct JournalHeader {
@@ -107,6 +118,42 @@ struct JournalReplayStats {
 
 func JournalCrc32(data: []u8) -> u32 {
     return wire.Crc32Ieee(data)
+}
+
+func crc32BuildTable(mut table: &mut [256]u32) {
+    for i in 0..256 {
+        var r = i as u32
+        for _bit in 0..8 {
+            if (r & 1) != 0 {
+                r = (r >> 1) ^ 0xedb88320
+            } else {
+                r >>= 1
+            }
+        }
+        table[i] = r
+    }
+}
+
+func crc32UpdateTable(crcIn: u32, table: &[256]u32, data: []u8) -> u32 {
+    var crc = crcIn
+    for i in 0..data.len {
+        crc = (crc >> 8) ^ table[(crc ^ (data[i] as u32)) & 255]
+    }
+    return crc
+}
+
+func checkedMulU64(a: u64, b: u64) -> u64 ! JournalErr {
+    if a != 0 && b > 0xffffffffffffffffu64 / a {
+        fail JournalErr.Overflow
+    }
+    return a * b
+}
+
+func checkedAddU64(a: u64, b: u64) -> u64 ! JournalErr {
+    if b > 0xffffffffffffffffu64 - a {
+        fail JournalErr.Overflow
+    }
+    return a + b
 }
 
 func readU32Le(data: []u8, off: usize) -> u32 {
@@ -159,38 +206,108 @@ func JournalTileCount(hdr: &JournalHeader) -> u64 {
     return (JournalTileCountX(hdr) as u64) * (JournalTileCountY(hdr) as u64)
 }
 
+func JournalTileCountChecked(hdr: &JournalHeader) -> u64 ! JournalErr {
+    guard hdr.tileSize > 0 && hdr.width > 0 && hdr.height > 0 else {
+        fail JournalErr.BadHeader
+    }
+    let tx = JournalTileCountX(hdr) as u64
+    let ty = JournalTileCountY(hdr) as u64
+    let total = checkedMulU64(tx, ty)?
+    guard total <= JournalMaxU32U64 else {
+        fail JournalErr.Overflow
+    }
+    return total
+}
+
+func JournalTileIndexChecked(hdr: &JournalHeader, tx: u32, ty: u32) -> u32 ! JournalErr {
+    let tilesX = JournalTileCountX(hdr)
+    let tilesY = JournalTileCountY(hdr)
+    guard tx < tilesX && ty < tilesY else {
+        fail JournalErr.BadTile
+    }
+    let row = checkedMulU64(ty as u64, tilesX as u64)?
+    let idx = checkedAddU64(row, tx as u64)?
+    guard idx <= JournalMaxU32U64 else {
+        fail JournalErr.Overflow
+    }
+    return idx as u32
+}
+
 func JournalTileWidth(hdr: &JournalHeader, tx: u32) -> u32 {
-    let x0 = tx * hdr.tileSize
-    if x0 >= hdr.width {
+    let x0 = (tx as u64) * (hdr.tileSize as u64)
+    if x0 >= (hdr.width as u64) {
         return 0
     }
-    let rem = hdr.width - x0
-    if rem < hdr.tileSize {
-        return rem
+    let rem = (hdr.width as u64) - x0
+    if rem < (hdr.tileSize as u64) {
+        return rem as u32
     }
     return hdr.tileSize
 }
 
 func JournalTileHeight(hdr: &JournalHeader, ty: u32) -> u32 {
-    let y0 = ty * hdr.tileSize
-    if y0 >= hdr.height {
+    let y0 = (ty as u64) * (hdr.tileSize as u64)
+    if y0 >= (hdr.height as u64) {
         return 0
     }
-    let rem = hdr.height - y0
-    if rem < hdr.tileSize {
-        return rem
+    let rem = (hdr.height as u64) - y0
+    if rem < (hdr.tileSize as u64) {
+        return rem as u32
     }
     return hdr.tileSize
 }
 
-func JournalTilePayloadBytes(hdr: &JournalHeader, tx: u32, ty: u32) -> u64 {
+func JournalTilePayloadBytesChecked(hdr: &JournalHeader, tx: u32, ty: u32) -> u64 ! JournalErr {
+    let tilesX = JournalTileCountX(hdr)
+    let tilesY = JournalTileCountY(hdr)
+    guard tx < tilesX && ty < tilesY else {
+        fail JournalErr.BadTile
+    }
     let w = JournalTileWidth(hdr, tx) as u64
     let h = JournalTileHeight(hdr, ty) as u64
-    return w * h * (hdr.channels as u64) * (JournalFloatBytes as u64)
+    let pix = checkedMulU64(w, h)?
+    let floats = checkedMulU64(pix, hdr.channels as u64)?
+    let bytes = checkedMulU64(floats, JournalFloatBytes as u64)?
+    guard bytes <= JournalMaxU32U64 else {
+        fail JournalErr.Overflow
+    }
+    return bytes
+}
+
+func JournalFilmLenChecked(hdr: &JournalHeader) -> u64 ! JournalErr {
+    guard hdr.width > 0 && hdr.height > 0 && hdr.channels > 0 && hdr.channels <= 16 else {
+        fail JournalErr.BadHeader
+    }
+    let pix = checkedMulU64(hdr.width as u64, hdr.height as u64)?
+    let filmLen = checkedMulU64(pix, hdr.channels as u64)?
+    let filmBytes = checkedMulU64(filmLen, JournalFloatBytes as u64)?
+    guard filmBytes <= JournalMaxAddressable else {
+        fail JournalErr.Overflow
+    }
+    return filmLen
+}
+
+func JournalTilePayloadBytes(hdr: &JournalHeader, tx: u32, ty: u32) -> u64 {
+    return match JournalTilePayloadBytesChecked(hdr, tx, ty) {
+        Result.Ok(n) => n,
+        _ => 0u64,
+    }
+}
+
+func JournalHeaderValidChecked(hdr: &JournalHeader) -> void ! JournalErr {
+    guard hdr.version == JournalVersion && hdr.width > 0 && hdr.height > 0 && hdr.tileSize > 0 && hdr.channels > 0 && hdr.channels <= 16 && hdr.targetSamples > 0 else {
+        fail JournalErr.BadHeader
+    }
+    let _totalTiles = JournalTileCountChecked(hdr)?
+    let _filmLen = JournalFilmLenChecked(hdr)?
+    let _maxTileBytes = JournalTilePayloadBytesChecked(hdr, 0, 0)?
 }
 
 func JournalHeaderValid(hdr: &JournalHeader) -> bool {
-    return hdr.version == JournalVersion && hdr.width > 0 && hdr.height > 0 && hdr.tileSize > 0 && hdr.channels > 0 && hdr.channels <= 16 && hdr.targetSamples > 0
+    return match JournalHeaderValidChecked(hdr) {
+        Result.Ok(_) => true,
+        _ => false,
+    }
 }
 
 func JournalHeadersCompatible(a: &JournalHeader, b: &JournalHeader) -> void ! JournalErr {
@@ -206,9 +323,7 @@ func JournalHeadersCompatible(a: &JournalHeader, b: &JournalHeader) -> void ! Jo
 }
 
 func JournalEncodeHeader(hdr: &JournalHeader, mut out: []mut u8) -> usize ! JournalErr {
-    guard JournalHeaderValid(hdr) else {
-        fail JournalErr.BadHeader
-    }
+    JournalHeaderValidChecked(hdr)?
     guard out.len >= JournalHeaderBytes else {
         fail JournalErr.ShortBuffer
     }
@@ -250,40 +365,41 @@ func JournalDecodeHeader(data: []u8) -> JournalHeader ! JournalErr {
     copyBufToDigest(data, 64, &mut hdr.shaderDigest)
     copyBufToDigest(data, 96, &mut hdr.samplerDigest)
     copyBufToDigest(data, 128, &mut hdr.profileDigest)
-    guard JournalHeaderValid(&hdr) else {
-        fail JournalErr.BadHeader
-    }
+    JournalHeaderValidChecked(&hdr)?
     return hdr
 }
 
 func validateTileBounds(hdr: &JournalHeader, rec: &TileRecord, payloadLen: usize) -> void ! JournalErr {
-    let tilesX = JournalTileCountX(hdr)
-    let tilesY = JournalTileCountY(hdr)
-    guard rec.tileX < tilesX && rec.tileY < tilesY else {
-        fail JournalErr.BadTile
-    }
+    let _tileIdx = JournalTileIndexChecked(hdr, rec.tileX, rec.tileY)?
     guard rec.sampleCount > 0 && rec.sampleStart < hdr.targetSamples && rec.sampleCount <= hdr.targetSamples - rec.sampleStart else {
         fail JournalErr.BadTile
     }
-    let want = JournalTilePayloadBytes(hdr, rec.tileX, rec.tileY)
+    let want = JournalTilePayloadBytesChecked(hdr, rec.tileX, rec.tileY)?
     guard (payloadLen as u64) == want else {
         fail JournalErr.BadPayloadLen
     }
 }
 
 func JournalEncodeTile(hdr: &JournalHeader, rec: &TileRecord, payload: []u8, mut out: []mut u8) -> usize ! JournalErr {
+    JournalHeaderValidChecked(hdr)?
     validateTileBounds(hdr, rec, payload.len)?
-    let bodyLen = JournalRecordHeaderBytes + payload.len
-    let total = bodyLen + JournalFloatBytes
-    guard out.len >= total else {
+    let pLenU64 = payload.len as u64
+    guard pLenU64 <= JournalMaxU32U64 else {
+        fail JournalErr.Overflow
+    }
+    let bodyLenU64 = checkedAddU64(JournalRecordHeaderBytes as u64, pLenU64)?
+    let totalU64 = checkedAddU64(bodyLenU64, JournalFloatBytes as u64)?
+    guard totalU64 <= (out.len as u64) else {
         fail JournalErr.ShortBuffer
     }
+    let bodyLen = bodyLenU64 as usize
+    let total = totalU64 as usize
     writeU32Le(out, 0, JournalRecordMagic)
     writeU32Le(out, 4, rec.tileX)
     writeU32Le(out, 8, rec.tileY)
     writeU32Le(out, 12, rec.sampleStart)
     writeU32Le(out, 16, rec.sampleCount)
-    writeU32Le(out, 20, payload.len as u32)
+    writeU32Le(out, 20, pLenU64 as u32)
     for i in 0..payload.len {
         out[JournalRecordHeaderBytes + i] = payload[i]
     }
@@ -293,20 +409,27 @@ func JournalEncodeTile(hdr: &JournalHeader, rec: &TileRecord, payload: []u8, mut
 }
 
 func JournalEncodeTileF32(hdr: &JournalHeader, tileX: u32, tileY: u32, sampleStart: u32, sampleCount: u32, samples: []f32, mut out: []mut u8) -> usize ! JournalErr {
-    let payloadLen = samples.len * JournalFloatBytes
-    let rec = TileRecord.{ tileX: tileX, tileY: tileY, sampleStart: sampleStart, sampleCount: sampleCount, payloadLen: payloadLen as u32 }
+    JournalHeaderValidChecked(hdr)?
+    let pLenU64 = checkedMulU64(samples.len as u64, JournalFloatBytes as u64)?
+    guard pLenU64 <= JournalMaxU32U64 else {
+        fail JournalErr.Overflow
+    }
+    let payloadLen = pLenU64 as usize
+    let rec = TileRecord.{ tileX: tileX, tileY: tileY, sampleStart: sampleStart, sampleCount: sampleCount, payloadLen: pLenU64 as u32 }
     validateTileBounds(hdr, &rec, payloadLen)?
-    let bodyLen = JournalRecordHeaderBytes + payloadLen
-    let total = bodyLen + JournalFloatBytes
-    guard out.len >= total else {
+    let bodyLenU64 = checkedAddU64(JournalRecordHeaderBytes as u64, pLenU64)?
+    let totalU64 = checkedAddU64(bodyLenU64, JournalFloatBytes as u64)?
+    guard totalU64 <= (out.len as u64) else {
         fail JournalErr.ShortBuffer
     }
+    let bodyLen = bodyLenU64 as usize
+    let total = totalU64 as usize
     writeU32Le(out, 0, JournalRecordMagic)
     writeU32Le(out, 4, tileX)
     writeU32Le(out, 8, tileY)
     writeU32Le(out, 12, sampleStart)
     writeU32Le(out, 16, sampleCount)
-    writeU32Le(out, 20, payloadLen as u32)
+    writeU32Le(out, 20, pLenU64 as u32)
     for i in 0..samples.len {
         writeU32Le(out, JournalRecordHeaderBytes + i * JournalFloatBytes, math.f32_bits(samples[i]))
     }
@@ -374,7 +497,6 @@ func sortMeta(mut metas: []mut TileRecordMeta, count: usize) {
 // A truncated trailing record stops scanning cleanly and reports tail bytes.
 // A corrupted CRC inside a complete record fails with JournalErr.BadCrc.
 func scanRecords(journal: []u8, hdr: &JournalHeader, mut metas: []mut TileRecordMeta) -> (usize, usize) ! JournalErr {
-    let tilesX = JournalTileCountX(hdr)
     var off = JournalHeaderBytes
     var count: usize
     while off < journal.len {
@@ -391,6 +513,7 @@ func scanRecords(journal: []u8, hdr: &JournalHeader, mut metas: []mut TileRecord
         let sStart = readU32Le(journal, off + 12)
         let sCount = readU32Le(journal, off + 16)
         let pLen = readU32Le(journal, off + 20) as usize
+        let tileIdx = JournalTileIndexChecked(hdr, tx, ty)?
         let recProbe = TileRecord.{ tileX: tx, tileY: ty, sampleStart: sStart, sampleCount: sCount, payloadLen: pLen as u32 }
         validateTileBounds(hdr, &recProbe, pLen)?
         if pLen > rem - JournalRecordOverheadBytes {
@@ -406,7 +529,6 @@ func scanRecords(journal: []u8, hdr: &JournalHeader, mut metas: []mut TileRecord
         guard count < metas.len else {
             fail JournalErr.Overflow
         }
-        let tileIdx = ty * tilesX + tx
         metas[count] = TileRecordMeta.{ offset: off, tileIndex: tileIdx, tileX: tx, tileY: ty, sampleStart: sStart, sampleCount: sCount, payloadLen: pLen as u32, crc32: expectedCrc }
         count += 1
         off += total
@@ -414,13 +536,28 @@ func scanRecords(journal: []u8, hdr: &JournalHeader, mut metas: []mut TileRecord
     return (count, off)
 }
 
+func recordPayloadsEqual(journal: []u8, a: &TileRecordMeta, b: &TileRecordMeta) -> bool {
+    if a.payloadLen != b.payloadLen {
+        return false
+    }
+    let pLen = a.payloadLen as usize
+    let aOff = a.offset + JournalRecordHeaderBytes
+    let bOff = b.offset + JournalRecordHeaderBytes
+    for i in 0..pLen {
+        if journal[aOff + i] != journal[bOff + i] {
+            return false
+        }
+    }
+    return true
+}
+
 func accumulateTileRecord(journal: []u8, hdr: &JournalHeader, meta: &TileRecordMeta, mut film: []mut f32) {
     let tw = JournalTileWidth(hdr, meta.tileX) as usize
     let th = JournalTileHeight(hdr, meta.tileY) as usize
     let ch = hdr.channels as usize
     let imgW = hdr.width as usize
-    let x0 = (meta.tileX * hdr.tileSize) as usize
-    let y0 = (meta.tileY * hdr.tileSize) as usize
+    let x0 = ((meta.tileX as u64) * (hdr.tileSize as u64)) as usize
+    let y0 = ((meta.tileY as u64) * (hdr.tileSize as u64)) as usize
     let payloadOff = meta.offset + JournalRecordHeaderBytes
     var localIdx: usize
     for ly in 0..th {
@@ -440,14 +577,15 @@ func accumulateTileRecord(journal: []u8, hdr: &JournalHeader, meta: &TileRecordM
 // Replay a complete or partially-written KTJ1 journal buffer into film.
 // film holds width * height * channels f32 accumulators (zeroed before replay).
 // covered holds one u32 completed-sample count per tile.
-// Accumulates per tile in strict ascending sampleStart order and deduplicates
-// identical (tile, sampleStart, sampleCount, crc32) records so replay is
-// idempotent and bitwise-identical regardless of write order or duplicates.
+// Accumulates per tile in strict ascending sampleStart order, deduplicates
+// exact (tile, sampleStart, sampleCount, crc32, payloadBytes) retries, and
+// rejects partially overlapping intervals so replay is deterministic and
+// exact-coverage verified.
 func JournalReplayBuffer(journal: []u8, expected: &JournalHeader, mut film: []mut f32, mut covered: []mut u32, mut scratch: []mut TileRecordMeta) -> JournalReplayStats ! JournalErr {
     let hdr = JournalDecodeHeader(journal)?
     JournalHeadersCompatible(&hdr, expected)?
-    let totalTilesU64 = JournalTileCount(&hdr)
-    let filmLenU64 = (hdr.width as u64) * (hdr.height as u64) * (hdr.channels as u64)
+    let totalTilesU64 = JournalTileCountChecked(&hdr)?
+    let filmLenU64 = JournalFilmLenChecked(&hdr)?
     guard (film.len as u64) >= filmLenU64 && (covered.len as u64) >= totalTilesU64 else {
         fail JournalErr.ShortBuffer
     }
@@ -463,13 +601,18 @@ func JournalReplayBuffer(journal: []u8, expected: &JournalHeader, mut film: []mu
     sortMeta(scratch, count)
     var applied: usize
     var dupes: usize
+    var complete: usize
+    var hasPrevTile = false
+    var prevTile: u32
+    var prevEnd: u64
+    var tileContiguous = true
     var i: usize
     while i < count {
         let cur = scratch[i]
         if i > 0 {
             let prev = scratch[i - 1]
             if cur.tileIndex == prev.tileIndex && cur.sampleStart == prev.sampleStart && cur.sampleCount == prev.sampleCount {
-                if cur.crc32 != prev.crc32 {
+                if cur.crc32 != prev.crc32 || !recordPayloadsEqual(journal, &cur, &prev) {
                     fail JournalErr.Conflict
                 }
                 dupes += 1
@@ -477,35 +620,49 @@ func JournalReplayBuffer(journal: []u8, expected: &JournalHeader, mut film: []mu
                 continue
             }
         }
+        if !hasPrevTile || cur.tileIndex != prevTile {
+            if hasPrevTile && tileContiguous && prevEnd == (hdr.targetSamples as u64) {
+                complete += 1
+            }
+            hasPrevTile = true
+            prevTile = cur.tileIndex
+            prevEnd = 0u64
+            tileContiguous = true
+        }
+        if (cur.sampleStart as u64) < prevEnd {
+            fail JournalErr.Overlap
+        }
+        if (cur.sampleStart as u64) > prevEnd {
+            tileContiguous = false
+        }
         accumulateTileRecord(journal, &hdr, &cur, film)
         let ti = cur.tileIndex as usize
         covered[ti] += cur.sampleCount
+        prevEnd = (cur.sampleStart as u64) + (cur.sampleCount as u64)
         applied += 1
         i += 1
     }
-    var complete: usize
-    for ti in 0..totalTiles {
-        if covered[ti] == hdr.targetSamples {
-            complete += 1
-        }
+    if hasPrevTile && tileContiguous && prevEnd == (hdr.targetSamples as u64) {
+        complete += 1
     }
     return JournalReplayStats.{ recordsValid: count, recordsApplied: applied, duplicatesSkipped: dupes, truncatedTailBytes: journal.len - validEnd, completeTiles: complete, totalTiles: totalTiles, validEndOffset: validEnd }
 }
 
 // Convert accumulated f32 sums into mean values using each tile's covered sample count.
 func FilmNormalizeSamples(hdr: &JournalHeader, covered: []u32, mut film: []mut f32) -> void ! JournalErr {
-    let totalTiles = JournalTileCount(hdr) as usize
+    JournalHeaderValidChecked(hdr)?
+    let totalTilesU64 = JournalTileCountChecked(hdr)?
+    let filmLenU64 = JournalFilmLenChecked(hdr)?
     let tilesX = JournalTileCountX(hdr)
     let tilesY = JournalTileCountY(hdr)
     let ch = hdr.channels as usize
     let imgW = hdr.width as usize
-    let filmLen = (hdr.width as usize) * (hdr.height as usize) * ch
-    guard film.len >= filmLen && covered.len >= totalTiles else {
+    guard (film.len as u64) >= filmLenU64 && (covered.len as u64) >= totalTilesU64 else {
         fail JournalErr.ShortBuffer
     }
     for ty in 0..tilesY {
         for tx in 0..tilesX {
-            let ti = (ty * tilesX + tx) as usize
+            let ti = (JournalTileIndexChecked(hdr, tx, ty)?) as usize
             let sc = covered[ti]
             if sc == 0 {
                 continue
@@ -513,8 +670,8 @@ func FilmNormalizeSamples(hdr: &JournalHeader, covered: []u32, mut film: []mut f
             let inv = 1.0f32 / (sc as f32)
             let tw = JournalTileWidth(hdr, tx) as usize
             let th = JournalTileHeight(hdr, ty) as usize
-            let x0 = (tx * hdr.tileSize) as usize
-            let y0 = (ty * hdr.tileSize) as usize
+            let x0 = ((tx as u64) * (hdr.tileSize as u64)) as usize
+            let y0 = ((ty as u64) * (hdr.tileSize as u64)) as usize
             for ly in 0..th {
                 let rowBase = ((y0 + ly) * imgW + x0) * ch
                 for lx in 0..tw {
@@ -543,13 +700,22 @@ func readExact(fd: i32, off: u64, mut dst: []mut u8) -> usize ! JournalErr uses 
     return got
 }
 
-// Open an existing KTJ1 journal and verify its header and all four digests,
-// truncating any incomplete trailing record left by an interrupted write.
-// If the file does not exist or is empty, writes a fresh KTJ1 header and fsyncs.
-func JournalOpenOrCreate(path: str, expected: &JournalHeader) -> i32 ! JournalErr uses /fs:rw {
-    guard JournalHeaderValid(expected) else {
-        fail JournalErr.BadHeader
+func writeAll(fd: i32, off: u64, data: []u8) -> void ! JournalErr uses /fs:rw {
+    var written: usize
+    while written < data.len {
+        let w = fs.pwrite(fd, off + (written as u64), data[written..data.len])
+        if w.err != 0 {
+            fail JournalErr.Io(w.err)
+        }
+        if w.val == 0 {
+            fail JournalErr.Truncated
+        }
+        written += w.val
     }
+}
+
+func openOrCreateVerified(path: str, expected: &JournalHeader) -> (i32, JournalHeader, u64) ! JournalErr uses /fs:rw {
+    JournalHeaderValidChecked(expected)?
     let openRes = fs.open_rw(path)
     if openRes.err != 0 {
         fail JournalErr.Io(openRes.err)
@@ -563,15 +729,12 @@ func JournalOpenOrCreate(path: str, expected: &JournalHeader) -> i32 ! JournalEr
     if sizeRes.val == 0 {
         var hdrBuf: [JournalHeaderBytes]u8
         let n = JournalEncodeHeader(expected, hdrBuf[..])?
-        let w = fs.pwrite(fd, 0, hdrBuf[0..n])
-        if w.err != 0 || w.val != n {
-            fail JournalErr.Io(w.err)
-        }
+        writeAll(fd, 0, hdrBuf[0..n])?
         let s = fs.fsync(fd)
         if s.err != 0 {
             fail JournalErr.Io(s.err)
         }
-        return fd
+        return (fd, *expected, JournalHeaderBytes as u64)
     }
     var hdrBuf: [JournalHeaderBytes]u8
     let got = readExact(fd, 0, hdrBuf[..])?
@@ -580,17 +743,21 @@ func JournalOpenOrCreate(path: str, expected: &JournalHeader) -> i32 ! JournalEr
     }
     let onDisk = JournalDecodeHeader(hdrBuf[..])?
     JournalHeadersCompatible(&onDisk, expected)?
-    // Walk record headers to locate and cleanly truncate any partial tail record.
-    let fileSize = sizeRes.val as usize
-    var off = JournalHeaderBytes
+    // Walk and CRC-verify every complete record; truncate ONLY a genuinely
+    // incomplete trailing record left by an interrupted write.
+    let fileSize = sizeRes.val
+    var off = JournalHeaderBytes as u64
     var recHdr: [JournalRecordHeaderBytes]u8
     var crcBuf: [JournalFloatBytes]u8
+    var chunk: [4096]u8
+    var crcTable: [256]u32
+    crc32BuildTable(&mut crcTable)
     while off < fileSize {
         let rem = fileSize - off
-        if rem < JournalRecordOverheadBytes {
+        if rem < (JournalRecordHeaderBytes as u64) {
             break
         }
-        let hGot = readExact(fd, off as u64, recHdr[..])?
+        let hGot = readExact(fd, off, recHdr[..])?
         if hGot < JournalRecordHeaderBytes {
             break
         }
@@ -601,20 +768,48 @@ func JournalOpenOrCreate(path: str, expected: &JournalHeader) -> i32 ! JournalEr
         let ty = readU32Le(recHdr[..], 8)
         let sStart = readU32Le(recHdr[..], 12)
         let sCount = readU32Le(recHdr[..], 16)
-        let pLen = readU32Le(recHdr[..], 20) as usize
-        let probe = TileRecord.{ tileX: tx, tileY: ty, sampleStart: sStart, sampleCount: sCount, payloadLen: pLen as u32 }
-        validateTileBounds(&onDisk, &probe, pLen)?
-        if pLen > rem - JournalRecordOverheadBytes {
+        let pLenU32 = readU32Le(recHdr[..], 20)
+        let pLen = pLenU32 as u64
+        let probe = TileRecord.{ tileX: tx, tileY: ty, sampleStart: sStart, sampleCount: sCount, payloadLen: pLenU32 }
+        validateTileBounds(&onDisk, &probe, pLen as usize)?
+        let totalU64 = checkedAddU64(JournalRecordOverheadBytes as u64, pLen)?
+        if rem < totalU64 {
             break
         }
-        let cGot = readExact(fd, (off + JournalRecordHeaderBytes + pLen) as u64, crcBuf[..])?
+        var crc = crc32UpdateTable(0xffffffff, &crcTable, recHdr[..])
+        var pOff: u64
+        var truncatedPayload = false
+        while pOff < pLen {
+            let left = pLen - pOff
+            let want = if left < (chunk.len as u64) {
+                left as usize
+            } else {
+                chunk.len
+            }
+            let pGot = readExact(fd, off + (JournalRecordHeaderBytes as u64) + pOff, chunk[0..want])?
+            if pGot < want {
+                truncatedPayload = true
+                break
+            }
+            crc = crc32UpdateTable(crc, &crcTable, chunk[0..pGot])
+            pOff += pGot as u64
+        }
+        if truncatedPayload {
+            break
+        }
+        let cGot = readExact(fd, off + (JournalRecordHeaderBytes as u64) + pLen, crcBuf[..])?
         if cGot < JournalFloatBytes {
             break
         }
-        off += JournalRecordOverheadBytes + pLen
+        let expectedCrc = readU32Le(crcBuf[..], 0)
+        let actualCrc = crc ^ 0xffffffff
+        guard actualCrc == expectedCrc else {
+            fail JournalErr.BadCrc
+        }
+        off = checkedAddU64(off, totalU64)?
     }
     if off < fileSize {
-        let tr = fs.truncate(fd, off as u64)
+        let tr = fs.truncate(fd, off)
         if tr.err != 0 {
             fail JournalErr.Io(tr.err)
         }
@@ -623,20 +818,82 @@ func JournalOpenOrCreate(path: str, expected: &JournalHeader) -> i32 ! JournalEr
             fail JournalErr.Io(sy.err)
         }
     }
+    return (fd, onDisk, off)
+}
+
+// Open an existing KTJ1 journal and verify its header, all four digests, and
+// every complete record's CRC32, truncating any incomplete trailing record.
+// If the file does not exist or is empty, writes a fresh KTJ1 header and fsyncs.
+func JournalOpenOrCreate(path: str, expected: &JournalHeader) -> i32 ! JournalErr uses /fs:rw {
+    let (fd, _hdr, _endOff) = openOrCreateVerified(path, expected)?
     return fd
+}
+
+// Open an existing KTJ1 journal and return a handle binding its verified fd,
+// header, and end offset for checked appends.
+func JournalOpenHandle(path: str, expected: &JournalHeader) -> JournalHandle ! JournalErr uses /fs:rw {
+    let (fd, onDisk, endOff) = openOrCreateVerified(path, expected)?
+    return JournalHandle.{ fd: fd, header: onDisk, endOffset: endOff, poisoned: false }
+}
+
+func JournalCloseHandle(mut h: &mut JournalHandle) uses /fs:rw {
+    if h.fd >= 0 {
+        fs.close(h.fd)
+        h.fd = -1
+    }
+}
+
+// Append one validated tile record bound to a verified JournalHandle.
+// Rejects mismatched headers, concurrent external length changes, and poisons
+// the handle on any partial/failed write until recovery via reopen.
+func JournalAppendChecked(mut h: &mut JournalHandle, hdr: &JournalHeader, rec: &TileRecord, payload: []u8, mut frameBuf: []mut u8) -> usize ! JournalErr uses /fs:rw {
+    guard h.fd >= 0 else {
+        fail JournalErr.BadHeader
+    }
+    guard !h.poisoned else {
+        fail JournalErr.Poisoned
+    }
+    JournalHeadersCompatible(&h.header, hdr)?
+    let n = JournalEncodeTile(&h.header, rec, payload, frameBuf)?
+    let sizeRes = fs.fsize(h.fd)
+    if sizeRes.err != 0 {
+        fail JournalErr.Io(sizeRes.err)
+    }
+    if sizeRes.val != h.endOffset {
+        h.poisoned = true
+        fail JournalErr.Conflict
+    }
+    var written: usize
+    while written < n {
+        let w = fs.pwrite(h.fd, h.endOffset + (written as u64), frameBuf[written..n])
+        if w.err != 0 {
+            h.poisoned = true
+            fail JournalErr.Io(w.err)
+        }
+        if w.val == 0 {
+            h.poisoned = true
+            fail JournalErr.Truncated
+        }
+        written += w.val
+    }
+    let s = fs.fsync(h.fd)
+    if s.err != 0 {
+        h.poisoned = true
+        fail JournalErr.Io(s.err)
+    }
+    h.endOffset += n as u64
+    return n
 }
 
 // Append one validated tile record to fd at the current end of file and fsync.
 func JournalAppendTile(fd: i32, hdr: &JournalHeader, rec: &TileRecord, payload: []u8, mut frameBuf: []mut u8) -> usize ! JournalErr uses /fs:rw {
+    JournalHeaderValidChecked(hdr)?
     let n = JournalEncodeTile(hdr, rec, payload, frameBuf)?
     let sizeRes = fs.fsize(fd)
     if sizeRes.err != 0 {
         fail JournalErr.Io(sizeRes.err)
     }
-    let w = fs.pwrite(fd, sizeRes.val, frameBuf[0..n])
-    if w.err != 0 || w.val != n {
-        fail JournalErr.Io(w.err)
-    }
+    writeAll(fd, sizeRes.val, frameBuf[0..n])?
     let s = fs.fsync(fd)
     if s.err != 0 {
         fail JournalErr.Io(s.err)
@@ -646,6 +903,7 @@ func JournalAppendTile(fd: i32, hdr: &JournalHeader, rec: &TileRecord, payload: 
 
 // Replay a KTJ1 journal file on disk into film using caller-provided fileBuf.
 func JournalReplayIntoFilm(path: str, expected: &JournalHeader, mut film: []mut f32, mut covered: []mut u32, mut scratch: []mut TileRecordMeta, mut fileBuf: []mut u8) -> JournalReplayStats ! JournalErr uses /fs:ro {
+    JournalHeaderValidChecked(expected)?
     let openRes = fs.open_ro(path)
     if openRes.err != 0 {
         fail JournalErr.Io(openRes.err)
@@ -656,10 +914,11 @@ func JournalReplayIntoFilm(path: str, expected: &JournalHeader, mut film: []mut 
     if sizeRes.err != 0 {
         fail JournalErr.Io(sizeRes.err)
     }
-    let fileSize = sizeRes.val as usize
-    guard fileSize <= fileBuf.len else {
+    let fileSizeU64 = sizeRes.val
+    guard fileSizeU64 <= (fileBuf.len as u64) else {
         fail JournalErr.ShortBuffer
     }
+    let fileSize = fileSizeU64 as usize
     let got = readExact(fd, 0, fileBuf[0..fileSize])?
     guard got == fileSize else {
         fail JournalErr.Truncated
