@@ -324,7 +324,7 @@ To turn the cache off for one build, use `--no-cache`. To turn it off for all, s
 rm -r ~/.cache/kuda/build
 ```
 
-These builds always generate code, and the cache keeps nothing of them:
+The following builds always generate the executable again. When a bundle includes `grammar/kuda.gtsv3raw`, the compiler can still reuse a parser table built from the same grammar and compiler. The cache options above apply to both.
 
 - A build that prints a line `note: ...`. You see the note each time.
 - A build with an option that prints a report or writes another file, such as `--facts`, `--seal`, `--tape`, `--pprof`, `--instrument=counts` or `--mir=count`, and a build with `--pgo`, `--bundle` or `--tables`.
@@ -332,7 +332,7 @@ These builds always generate code, and the cache keeps nothing of them:
 
 Limits:
 
-- The folder holds at most 512 programs and 268,435,456 bytes of them. Above that, the compiler deletes programs until three quarters are left. It does not look for the oldest one.
+- Executables and parser tables share a limit of 512 entries and 268,435,456 bytes. Above either limit, the compiler trims the cache to three quarters of the limits. It does not look for the oldest one.
 - **Keep the folder to yourself.** The SHA-256 finds a damaged file, not a forged one. A person who can write to the folder can give you another program.
 - A small program gains little or nothing, because its code takes about as long as the search for the copy. On one Linux machine `examples/hello_cell.kd` took 9.3 ms with a copy and 9.8 ms without. A database server of 308,729 bytes took 66 ms with a copy and 105 ms without.
 - If the cache cannot read or write a file, the build goes on without it and prints nothing.
@@ -3526,13 +3526,13 @@ GCC calls `memset` and `memcpy` for the first two.
 
 For MIR loops, `--cpu=generic` keeps the SSE2 or NEON baseline. On Linux amd64, `--cpu=native` enables features found on the build machine. `--cpu=haswell` selects AVX2 and FMA for an amd64 target without checking the machine that will run the binary. Use `--fast-math` to permit regrouping floating-point reductions and using fused multiply-add in dot products. The result can round differently. Integer dot products on 64-bit elements still use scalar multiplication.
 
-The code uses SSE2, which every x86-64 processor has, or NEON, which every arm64 processor has. It adds up to about 150 bytes for each loop. `--simd=scalar` leaves it out and keeps the proofs. `--proof-opt=off` leaves out both. A program built with `--tape` or `--instrument=counts` also handles one element at a time, because a replay and a count refer to single iterations.
+For the baseline, the code uses SSE2 on x86-64 and NEON on arm64. `--simd=scalar` leaves it out and keeps the proofs. `--proof-opt=off` leaves out both. A program built with `--tape` or `--instrument=counts` also handles one element at a time, because a replay and a count refer to single iterations.
 
 ### Small functions expanded at their calls
 
 A call has a cost even when the function does little. The compiler puts the body in place of the call when all of this holds:
 
-- The body is one `return` statement of at most 24 tokens. For a function that calls itself, any simple body of at most 40 tokens will do.
+- The body is one `return` statement of at most 36 tokens. For a function that calls itself, any simple body of at most 40 tokens will do.
 - The function returns one scalar value or nothing.
 - The body has no loop, `match`, `defer`, `par`, `fail`, `?`, `assert` or print call, and no parameter or local above 32 bytes.
 - The function is not generic and has no `@budget`, `@stack_bound`, `@assert_fact` or disk limit. A function with `@realtime` can be expanded.
