@@ -1,9 +1,9 @@
 pkg main
 
 // AVX2/FMA/SSE2 bulk fill, copy, elementwise vector, float-sum, and dot-product
-// emitters for Linux/amd64. Only rax, rcx, rdx, rsi, rdi and xmm0..xmm2/ymm0..ymm2
-// are touched; callee-saved GPRs and allocated FP registers xmm3..xmm15 are never
-// clobbered. Every path that touches a ymm register exits through vzeroupper.
+// emitters for Linux/amd64. The bulk operations use only rax, rcx, rdx,
+// rsi, rdi and xmm0..xmm2/ymm0..ymm2. Fixed-size loops below reuse the
+// allocator's registers. Each path that touches YMM exits through vzeroupper.
 // Store a repeated value using 32-byte AVX2 stores when cpuAvx2 is set, falling
 // through to 16-byte SSE2 and scalar tails.
 func mirSimdFillOut(i: usize) {
@@ -612,18 +612,18 @@ func mirSimdSumOut(i: usize) {
     mirFpDone(i, 0)
 }
 
-// A four-lane loop can use the scalar allocator's XMM assignments if all
-// its intermediate values stay in registers and none leave the loop.
+// A fixed-size loop can reuse the scalar allocator's register assignments
+// if every intermediate stays in a register and none leave the loop.
 // Frame and global addresses belong to separate regions. Within a region,
-// every indexed access starts at the same residue modulo 16. Two such
-// accesses are either disjoint or refer to the same lane in each iteration.
-func mirFourRegion(i: usize) -> usize {
+// all indexed accesses must start at the same residue modulo the batch
+// size. They are then disjoint or refer to the same lane in each iteration.
+func mirPackedRegion(i: usize, mask: usize, mut residues: []mut usize) -> usize {
     var base = insts[i].a
     var offset = insts[i].n
     if insts[base].op == MAddr {
         let index = insts[base].b
         if index != 0 {
-            // A record stride can be a multiple of 16 without being a
+            // A record stride can be a multiple of the batch size without being a
             // power of two. Both forms preserve the base residue.
             let op = insts[index].op
             let factor = insts[index].b
@@ -631,8 +631,8 @@ func mirFourRegion(i: usize) -> usize {
                 return 0
             }
             let n = insts[factor].n
-            let shifted = op == MShl && (n & 63) >= 4
-            let scaled = op == MMul && (n & 15) == 0
+            let shifted = op == MShl && (1 << (n & 63)) > mask
+            let scaled = op == MMul && (n & mask) == 0
             guard shifted || scaled else {
                 return 0
             }
@@ -644,16 +644,22 @@ func mirFourRegion(i: usize) -> usize {
     guard op == MGlobal || op == MFrame else {
         return 0
     }
-    if insts[i].b != 0 && ((insts[base].n + offset) & 15) != 0 {
-        return 0
+    let region = if op == MGlobal {
+        1usize
+    } else {
+        2usize
     }
-    if op == MGlobal {
-        return 1
+    if insts[i].b != 0 {
+        let residue = 1 + ((insts[base].n + offset) & mask)
+        if residues[region] != 0 && residues[region] != residue {
+            return 0
+        }
+        residues[region] = residue
     }
-    return 2
+    return region
 }
 
-func mirFourLocal(i: usize, h: usize) -> bool {
+func mirPackedLocal(i: usize, h: usize) -> bool {
     var u = mirFirstUse[i]
     while u != 0 {
         if mirUseList[u].edge != 0 || insts[mirUseList[u].inst].block != h {
@@ -667,12 +673,13 @@ func mirFourLocal(i: usize, h: usize) -> bool {
 // Recognize "if a < b { result = a }" with b as the default (and
 // similarly for >). MINPS and MAXPS keep the second operand on ties
 // and unordered comparisons. Reversing either input would change that.
-func mirFourPick(i: usize) -> bool {
+func mirPackedPick(i: usize) -> bool {
     let c = insts[i].prev
     return insts[i].op == MPick && insts[i].c == c && insts[c].op == MFcmp && mirUseCount[c] == 1 && (insts[c].s == CmpUlt || insts[c].s == CmpUgt) && insts[c].a == insts[i].a && insts[c].b == insts[i].b
 }
 
-func mirFourBody(h: usize, phi: usize, step: usize) -> bool {
+func mirPackedBody(h: usize, phi: usize, step: usize, lanes: usize) -> bool {
+    var residues: [3]usize
     var writes: usize
     var broadcasts: usize
     var i = insts[phi].next
@@ -687,18 +694,18 @@ func mirFourBody(h: usize, phi: usize, step: usize) -> bool {
             i = insts[i].next
             continue
         }
-        if op == MFcmp && mirFourPick(insts[i].next) {
+        if op == MFcmp && mirPackedPick(insts[i].next) {
             i = insts[i].next
             continue
         }
         guard insts[i].ty == F32 else {
             return false
         }
-        if op != MStore && (mirFpReg[i] == 0 || !mirFourLocal(i, h)) {
+        if op != MStore && (mirFpReg[i] == 0 || !mirPackedLocal(i, h)) {
             return false
         }
         if op == MLoad || op == MStore {
-            let region = mirFourRegion(i)
+            let region = mirPackedRegion(i, lanes * 4 - 1, residues)
             guard region != 0 else {
                 return false
             }
@@ -709,7 +716,7 @@ func mirFourBody(h: usize, phi: usize, step: usize) -> bool {
             } else if op == MStore {
                 writes |= region
             }
-        } else if op != MAdd && op != MSub && op != MMul && op != MDiv && op != MSqrt && !mirFourPick(i) {
+        } else if op != MAdd && op != MSub && op != MMul && op != MDiv && op != MSqrt && !mirPackedPick(i) {
             return false
         }
         i = insts[i].next
@@ -717,21 +724,75 @@ func mirFourBody(h: usize, phi: usize, step: usize) -> bool {
     return writes != 0 && (writes & broadcasts) == 0
 }
 
-func mirFourSplat(r: usize) {
+// Emit a three-byte VEX prefix. The high register bits and the first
+// source (vvvv) are inverted. Pass zero for a reserved vvvv field.
+func mirVex(map: usize, flags: usize, dst: usize, lhs: usize, highBase: bool, highIndex: bool) {
+    var ext = 0xe0 | map
+    if dst >= 8 {
+        ext ^= 0x80
+    }
+    if highBase {
+        ext ^= 0x20
+    }
+    if highIndex {
+        ext ^= 0x40
+    }
+    byte(0xc4)
+    byte(ext)
+    byte(((15 - lhs) << 3) | flags)
+}
+
+func mirVexReg(map: usize, flags: usize, opcode: usize, dst: usize, lhs: usize, rhs: usize) {
+    mirVex(map, flags, dst, lhs, rhs >= 8, false)
+    byte(opcode)
+    byte(0xc0 | ((dst & 7) << 3) | (rhs & 7))
+}
+
+// vmovups or vbroadcastss. The latter reads exactly one f32.
+func mirYmmMemory(opcode: usize, reg: usize, m: Operand) {
+    if opcode == 0x18 {
+        mirVex(2, 5, reg, 0, m.base > 8, m.index > 8)
+    } else {
+        mirVex(1, 4, reg, 0, m.base > 8, m.index > 8)
+    }
+    byte(opcode)
+    memoryAddress(reg, m)
+}
+
+// Keep scalar loads and broadcasts VEX-encoded while YMM lanes are live.
+func mirYmmSplat(x: usize, scratch: usize) {
+    var src = scratch
+    if mirFpReg[x] != 0 {
+        src = mirFpGoal(x)
+    } else if mirSpot[x] != 0 && mirReg[x] == 0 {
+        mirYmmMemory(0x18, scratch, mirSlotAt(mirSpot[x] - 1))
+        return
+    } else {
+        let reg = mirRegister(x, 0)
+        mirVexReg(1, 1, 0x6e, scratch, 0, reg) // vmovd
+    }
+    mirVexReg(2, 5, 0x18, scratch, 0, src) // vbroadcastss
+}
+
+func mirPackedSplat(r: usize) {
     mirXmmReg(0, 0x0f, 0xc6, r, r) // shufps r, r, 0
     byte(0)
 }
 
-func mirFourInput(x: usize, h: usize, scratch: usize) -> usize {
+func mirPackedInput(x: usize, h: usize, scratch: usize, wide: bool) -> usize {
     if insts[x].block == h {
         return mirFpGoal(x)
     }
-    mirFpFetch(scratch, x)
-    mirFourSplat(scratch)
+    if wide {
+        mirYmmSplat(x, scratch)
+    } else {
+        mirFpFetch(scratch, x)
+        mirPackedSplat(scratch)
+    }
     return scratch
 }
 
-func mirFourInstruction(i: usize, h: usize) {
+func mirPackedInstruction(i: usize, h: usize, wide: bool, offset: usize) {
     let op = insts[i].op
     if op == MAddr {
         mirOne(i, 0)
@@ -741,31 +802,48 @@ func mirFourInstruction(i: usize, h: usize) {
         return
     }
     if op == MStore {
-        let src = mirFourInput(insts[i].c, h, 1)
-        memory(0x0f11, src, false, mirBaseOf(insts[i].a, insts[i].n, 0))
+        let src = mirPackedInput(insts[i].c, h, 1, wide)
+        let addr = mirBaseOf(insts[i].a, insts[i].n + offset, 0)
+        if wide {
+            mirYmmMemory(0x11, src, addr)
+        } else {
+            memory(0x0f11, src, false, addr)
+        }
         return
     }
     let dst = mirFpGoal(i)
     if op == MLoad {
-        let addr = mirBaseOf(insts[i].a, insts[i].n, 0)
-        if insts[i].b == 0 {
+        let scalar = insts[i].b == 0
+        let extra = if scalar {
+            0usize
+        } else {
+            offset
+        }
+        let addr = mirBaseOf(insts[i].a, insts[i].n + extra, 0)
+        if wide {
+            mirYmmMemory(if scalar {
+                0x18usize
+            } else {
+                0x10usize
+            }, dst, addr)
+        } else if scalar {
             mirFpLoadMem(dst, addr, F32)
-            mirFourSplat(dst)
+            mirPackedSplat(dst)
         } else {
             memory(0x0f10, dst, false, addr) // movups
         }
         return
     }
-    let lhs = mirFourInput(insts[i].a, h, 0)
+    let lhs = mirPackedInput(insts[i].a, h, 0, wide)
     if op == MSqrt {
-        mirXmmReg(0, 0x0f, 0x51, dst, lhs) // sqrtps
+        if wide {
+            mirVexReg(1, 4, 0x51, dst, 0, lhs) // vsqrtps
+        } else {
+            mirXmmReg(0, 0x0f, 0x51, dst, lhs) // sqrtps
+        }
         return
     }
-    let rhs = mirFourInput(insts[i].b, h, 1)
-    var out = dst
-    if dst == rhs {
-        out = 2
-    }
+    let rhs = mirPackedInput(insts[i].b, h, 1, wide)
     var opcode: usize = 0x58 // addps
     if op == MSub {
         opcode = 0x5c
@@ -779,15 +857,23 @@ func mirFourInstruction(i: usize, h: usize) {
             opcode = 0x5f
         }
     }
+    if wide {
+        mirVexReg(1, 4, opcode, dst, lhs, rhs)
+        return
+    }
+    var out = dst
+    if dst == rhs {
+        out = 2
+    }
     mirFpCopy(out, lhs, F32)
     mirXmmReg(0, 0x0f, opcode, out, rhs)
     mirFpCopy(dst, out, F32)
 }
 
 // mirSplit places an empty jump block on the back edge to the sole phi.
-// Only replace an exact 0..4 loop. Any remaining check, side exit, spill
+// Only replace exact 0..4 and 0..8 loops. Any remaining check, side exit, spill
 // or unproved memory dependence leaves the original scalar loop intact.
-func mirFourLoop(h: usize, next: usize) -> bool {
+func mirPackedLoop(h: usize, next: usize) -> bool {
     let phi = blocks[h].first
     let end = blocks[h].last
     guard insts[phi].op == MPhi && insts[phi].b == 2 && insts[phi].ty == U64 && insts[end].op == MBranch else {
@@ -800,10 +886,14 @@ func mirFourLoop(h: usize, next: usize) -> bool {
     }
     let test = insts[end].prev
     let step = insts[test].prev
-    guard insts[end].a == test && insts[test].op == MCmp && insts[test].s == CmpUlt && insts[test].a == step && mirIs(insts[test].b, 4) && mirUseCount[test] == 1 else {
+    guard insts[end].a == test && insts[test].op == MCmp && insts[test].s == CmpUlt && insts[test].a == step && mirUseCount[test] == 1 else {
         return false
     }
-    guard insts[step].op == MAdd && insts[step].ty == U64 && insts[step].a == phi && mirIs(insts[step].b, 1) && mirUseCount[step] == 2 && mirFourLocal(phi, h) else {
+    let limit = insts[test].b
+    guard mirIs(limit, 4) || mirIs(limit, 8) else {
+        return false
+    }
+    guard insts[step].op == MAdd && insts[step].ty == U64 && insts[step].a == phi && mirIs(insts[step].b, 1) && mirUseCount[step] == 2 && mirPackedLocal(phi, h) else {
         return false
     }
     let edge = mirTrueEdge(back)
@@ -815,14 +905,27 @@ func mirFourLoop(h: usize, next: usize) -> bool {
             return false
         }
     }
-    guard mirFourBody(h, phi, step) else {
+    let lanes = insts[limit].n
+    guard mirPackedBody(h, phi, step, lanes) else {
         return false
     }
     checkTally.loops += 1
-    var i = insts[phi].next
-    while i != step {
-        mirFourInstruction(i, h)
-        i = insts[i].next
+    // Generic amd64 executes an eight-lane batch as two SSE2 halves.
+    let wide = lanes == 8 && cpuAvx2
+    let width = if wide {
+        8usize
+    } else {
+        4usize
+    }
+    for part in 0..lanes / width {
+        var i = insts[phi].next
+        while i != step {
+            mirPackedInstruction(i, h, wide, part * 16)
+            i = insts[i].next
+        }
+    }
+    if wide {
+        raw(b"\xc5\xf8\x77") // vzeroupper
     }
     let exit = mirLanding(insts[end].s)
     if exit != next {
