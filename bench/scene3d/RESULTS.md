@@ -15,7 +15,9 @@ Each tree node has two four-float rows. The first three lanes hold the bounds an
 
 Culling prepares the six camera planes once per frame. It computes motion and camera depth for eight boxes at a time, then checks each box against three pairs of opposite planes. A box touching a plane remains visible. Only visible boxes write poses for the draw pass.
 
-Skinning processes the same bone in eight rigs at once. Each lane normalizes its quaternion and composes the bone with its parent, which has already been processed. Composition reuses each parent row across two columns. The normal matrix uses the three cofactor columns and a shared reciprocal determinant for each lane. The timed pass writes both matrix buffers in the original rig order.
+Skinning processes the same bone in eight rigs at once. Each lane normalizes its quaternion and composes the bone with its parent, which has already been processed. Composition reuses each parent row across two columns. The normal matrix uses the three cofactor columns and a shared reciprocal determinant for each lane.
+
+The timed pass transposes those eight lanes into complete columns in the renderer's rig order. On AVX2, each pair of columns can share a 32-byte store. The last normal column uses a 16-byte store. The output includes every homogeneous coordinate, determinant and padding word before timing ends.
 
 Material IDs already order draws by pass and pipeline. Initialization stores the fixed key fields for each instance. Each frame adds the current depth, reversing its order for transparent materials, and counts all three radix digits in one scan.
 
