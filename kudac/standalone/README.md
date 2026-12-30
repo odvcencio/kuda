@@ -3456,8 +3456,8 @@ The compiler has two ways to write the machine code of a function. The direct pa
 
 ```text
 $ ./bin/kuda build --mir=count -o ./rebuilt kudac/standalone
-mir: 5105 of 5165 functions (98.8 percent) went through MIR, 60 fell back
-mir: 58 fell back: a loop with vector code
+mir: 5226 of 5289 functions (98.8 percent) went through MIR, 63 fell back
+mir: 61 fell back: a loop with vector code
 mir: 2 fell back: a function value
 ```
 

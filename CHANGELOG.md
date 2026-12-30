@@ -75,7 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   | `examples/hello_cell.kd`, 40 runs each | 12.8 ms | 9.8 ms | 9.3 ms |
 
   The first build that fills the cache takes some milliseconds more: 107 ms for `deltadbd` and 11.9 ms for `hello_cell.kd`.
-- A default build sends more functions through the intermediate form MIR. For the compiler's own source it is 5,105 of 5,165 functions (98.8 percent), and it was 97.4 percent. `kuda build --mir=count` prints the share of your program. Programs print the same as before. See "Compile through the intermediate form" in `kudac/standalone/README.md`.
+- A default build sends more functions through the intermediate form MIR. For the compiler's own source it is 5,226 of 5,289 functions (98.8 percent), and it was 97.4 percent. `kuda build --mir=count` prints the share of your program. Programs print the same as before. See "Compile through the intermediate form" in `kudac/standalone/README.md`.
   - `arena` blocks, `os.resources()` and most loops that fill or copy no longer keep a function out of MIR.
   - `xs[i] = ys[i] + zs[i]`, and the same with `-` and `*`, handles 16 bytes per step for `i32`, `u32`, `f32` and `f64`.
   - MIR computes an equal value once across branches, uses a shift or a mask for `/` and `%` of an unsigned number by a power of two, and leaves out a store that a later store covers.
