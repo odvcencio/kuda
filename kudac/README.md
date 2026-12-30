@@ -65,6 +65,7 @@ A compiler that builds itself must reach a **fixed point**: the second and the t
 |---|---|
 | `sema.kd` | Names, types, capabilities, contracts and the state rules of handles |
 | `match.kd` | Rules for enums with data and for the arms of `match` |
+| `borrow.kd` | Rules for borrows: which places overlap, and what a value borrows from |
 | `lint.kd` | Rules of `kuda lint` (`KD70xx`) |
 | `verify.kd` | Rules of `kuda verify` on the source, such as `@constant_time`, `@no_panic` and layouts |
 | `verify_blocks.kd` | Proofs of `verify` blocks |
@@ -341,6 +342,7 @@ Each suite is a program in `scripts/`. Its first comment says what it tests and 
 | You changed | Run |
 |---|---|
 | Checker, or what `check` and `build` accept | `test_kudac_verdict.kd`, `test_kudac_wave5_lang.kd`, `test_kudac_errors.kd`, `test_kudac_derive.kd` |
+| Borrows: overlapping views, and views that outlive their storage | `test_kudac_borrow.kd` |
 | Enums and `match`, tuples, function values, generic code and methods, formats, constants | `test_kudac_enum.kd`, `test_kudac_tuple.kd`, `test_kudac_funcval.kd`, `test_kudac_generic.kd`, `test_kudac_format.kd`, `test_kudac_const.kd` |
 | Command line | `test_kudac_cli.kd`, `test_kudac_tools.kd`, `test_kudac_capacity.kd`, `test_kudac_lock.kd` |
 | Formatter | `test_kudac_fmt.kd` |
