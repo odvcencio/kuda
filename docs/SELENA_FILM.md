@@ -52,6 +52,33 @@ the same physical slot, capture the final output instead.
 The [Metal graph tests](../examples/selena/graph_tests/main.kd) show an
 executable example with different texture and viewport sizes.
 
+## Focus a ray and a raster camera
+
+Use the same units for the pupil radius, the camera position and the
+distance to the focus plane. Here a 32.04 mm lens at f/1.2 has a radius
+of 0.01335 meters. Divide the focal length by twice the f-number.
+
+```kuda
+let xi = film.Sample2D(0, sampleIndex, 0)
+let lens = film.SampleLens(2.78, 0.01335, xi)
+let ray = film.FocusedCameraRay(eye, uv, right, up, forward, 1.0 / 1.78, 1.0, lens)
+```
+
+Check `ray.valid` before tracing from `ray.origin` along `ray.direction`.
+The three camera axes must be perpendicular. UV starts at the top left.
+The last two numbers before `lens` are the tangent of half the vertical
+field of view and the aspect ratio. A zero pupil radius returns the
+original pinhole direction.
+
+For rasterization, use `lens.pupil` as the camera-plane offset and
+`lens.slope` as the projection correction. For a point `p` in camera
+space with positive forward depth, project
+`(p.xy - pupil) / p.z + slope` before applying the focal scale. At the
+focus distance the two lens terms cancel. Keep the depth test and use
+the displaced eye for highlights. [Parallax](SELENA_GRAPHS.md#focus-through-an-aperture)
+shows how to add subpixel offsets and keep the whole aperture inside
+the culling bounds.
+
 ## Resolve one frame twice
 
 This example keeps highlights above 1 in the EXR. The PNG compresses the

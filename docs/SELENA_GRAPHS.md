@@ -96,8 +96,33 @@ to the exposure.
 
 The 1536 × 1536 [OpenEXR](SELENA_FILM.md#capture-a-linear-hdr-pass-on-metal)
 stores scene-linear B, G and R as 32-bit floats. Values above 1 survive.
-The browser and PNG preview include the display pass. Use the EXR to
+The browser and `--verify` preview include the display pass. Use the EXR to
 set your own exposure and grade.
+
+### Focus through an aperture
+
+In the opening pose, the eyes of the nearest ray are about 2.78 meters
+from the camera. To hold them in focus while softening the distant school,
+sample the pupil of a 32.04 mm lens at f/1.2. The two commands use the
+same sample pattern.
+
+```sh
+kuda run examples/selena/stream -- --exr focused.exr 0 32 --lens 2.78 1.2
+kuda run examples/selena/stream -- --png focused.png 0 32 --lens 2.78 1.2
+```
+
+The two lens values are axial focus distance in meters (1 through 120)
+and f-number (0.81 through 64). A smaller f-number opens the pupil and
+softens objects further from the focus plane. With `--lens`, supply a
+frame and 2 through 64 samples. Each sample moves the eye, offsets the
+projection and samples a fraction of a pixel. Both levels of culling
+cover the full aperture. A lens sample can reveal an object behind a fin
+even when the center of the pupil cannot see it.
+
+The `--png` proof compresses highlights and writes 16-bit sRGB after
+averaging the linear samples. It omits the browser's bloom and creative
+grade. The [camera primitives](SELENA_FILM.md#focus-a-ray-and-a-raster-camera)
+also work with other scenes.
 
 ### Cull a million animated instances
 
@@ -112,7 +137,8 @@ kuda run scripts/selena_serve -- reef/wide.html reef/geometry.bin 8080
 Stop the earlier preview first, or choose another port. For an offline
 copy, switch to `--pages`. Use `--verify-wide` in place of `--verify` for
 the corresponding offscreen Metal check. Use `--exr-wide` in place of
-`--exr` to capture the larger scene.
+`--exr` to capture the larger scene. The corresponding PNG mode is
+`--png-wide`. For frame zero, try a focus distance of 3.13 meters.
 
 The virtual population is 1,048,576. A compute pass tests 16,384 pairs of
 opposite clusters, each cluster containing 32 swimmers. It can reject
