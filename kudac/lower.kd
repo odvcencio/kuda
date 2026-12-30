@@ -919,6 +919,12 @@ func lw_named_type(src: []u8, st: u32, en: u32) -> u32 {
     if ast_src_eq(src, st, en, "f64") {
         return IR_TY_F64
     }
+    if lw_linking {
+        let target = lw_select(src, st, en)
+        if target != IR_NONE {
+            return lw_record_type(lw_sel_last_remote, target)
+        }
+    }
     return lw_record_type(lw_hash_span(src, st, en), lw_owner)
 }
 
@@ -1006,6 +1012,11 @@ func lw_type(src: []u8, n: u32, depth: u32) -> u32 {
         }
         return lw_ref(lw_type(src, lw_last[n], depth + 1))
     }
+    if (lw_native || lw_wasm_records) && (cst_sym[n] as u32) == lw_s_error_union_type {
+        let val = lw_type(src, lw_first[n], depth + 1)
+        let mask = lw_error_set(src, n)
+        return lw_result_type(val, mask)
+    }
     if lw_wasm_records && (cst_sym[n] as u32) == lw_s_optional {
         return lw_option_type(lw_type(src, lw_last[n], depth + 1))
     }
@@ -1029,6 +1040,21 @@ func lw_type(src: []u8, n: u32, depth: u32) -> u32 {
             if target != IR_NONE {
                 owner = target
                 h = lw_hash(src, lw_last[size])
+            } else if lw_linking {
+                var found_local = false
+                for i in 0..g_ir_const_count {
+                    if ir_const_name_hash[i] == h && lw_const_owner[i] == lw_owner {
+                        found_local = true
+                        break
+                    }
+                }
+                if !found_local {
+                    let sel_target: u32 = lw_select(src, lw_start[size], lw_start[size] + cst_size[size])
+                    if sel_target != IR_NONE {
+                        owner = sel_target
+                        h = lw_sel_last_remote
+                    }
+                }
             }
             for i in 0..g_ir_const_count {
                 if ir_const_name_hash[i] == h && (!lw_linking || lw_const_owner[i] == owner) {
@@ -1461,6 +1487,12 @@ func lw_call(src: []u8, n: u32, depth: u32, propagate: bool, want: u32) -> u32 {
             return lw_invoke(src, n, depth, propagate, ch, method, target, IR_NONE)
         }
     }
+    if lw_linking && lw_is_ident_sym(name_sym) && !lw_shadowed(src, name) {
+        let target: u32 = lw_select(src, lw_start[name], lw_start[name] + cst_size[name])
+        if target != IR_NONE {
+            return lw_invoke_hash(src, n, depth, propagate, ch, name, lw_sel_last_remote, target, IR_NONE)
+        }
+    }
     if lw_wasm_records && lw_eq(src, name, "some") && ch != end_args && lw_next[ch] == end_args && lw_is_option(want) {
         let field = mir_struct_field_start(mir_ty_elem(want))
         let value = lw_expr(src, ch, mir_field_ty(field), depth + 1)
@@ -1818,8 +1850,11 @@ func lw_call(src: []u8, n: u32, depth: u32, propagate: bool, want: u32) -> u32 {
 }
 
 func lw_invoke(src: []u8, n: u32, depth: u32, propagate: bool, firstArg: u32, name: u32, owner: u32, obj: u32) -> u32 {
+    return lw_invoke_hash(src, n, depth, propagate, firstArg, name, lw_hash(src, name), owner, obj)
+}
+
+func lw_invoke_hash(src: []u8, n: u32, depth: u32, propagate: bool, firstArg: u32, name: u32, h: u64, owner: u32, obj: u32) -> u32 {
     var ch: u32 = firstArg
-    let h: u64 = lw_hash(src, name)
     var fi: u32
     while fi < g_ir_fn_count {
         if ir_fn_name_hash[fi] == h {
@@ -1897,7 +1932,7 @@ func lw_invoke(src: []u8, n: u32, depth: u32, propagate: bool, firstArg: u32, na
     if propagate && !fallible {
         return lw_bad()
     }
-    if lw_native && fallible {
+    if (lw_native || (lw_wasm_records && fi < g_ir_fn_count && ir_fn_fallible[fi] == 3u8)) && fallible {
         if mir_ty_kind(ret) != IR_TY_RESULT {
             ret = lw_result_type(ret, LW_ERRNO)
         }
@@ -2033,7 +2068,7 @@ func lw_invoke(src: []u8, n: u32, depth: u32, propagate: bool, firstArg: u32, na
     }
     g_lw_total_calls += 1
     let call: u32 = mir_expr_call_n(ret, fi, start, count)
-    if lw_native && propagate {
+    if (lw_native || (lw_wasm_records && fi < g_ir_fn_count && ir_fn_fallible[fi] == 3u8)) && propagate {
         return lw_propagate(lw_temp(ret, call), IR_NONE)
     }
     if propagate {
@@ -2174,7 +2209,13 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
         return mir_expr_bool(0u8)
     }
     if lw_is_ident_sym(sym) {
-        let val = lw_lookup(lw_hash(src, n))
+        var val = lw_lookup(lw_hash(src, n))
+        if val == IR_NONE && lw_linking {
+            let target = lw_select(src, lw_start[n], lw_start[n] + cst_size[n])
+            if target != IR_NONE {
+                val = lw_external(lw_sel_last_remote, target)
+            }
+        }
         if val == IR_NONE {
             return lw_bad()
         }
@@ -2335,7 +2376,7 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
     if sym == lw_s_call_expr {
         return lw_call(src, n, depth, false, want)
     }
-    if lw_native && sym == lw_s_try_expr {
+    if (lw_native || lw_wasm_records) && sym == lw_s_try_expr {
         if (cst_sym[a] as u32) != lw_s_call_expr {
             return lw_propagate(lw_expr(src, a, want, d), IR_NONE)
         }
@@ -2391,7 +2432,16 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
             let h = lw_hash(src, a)
             obj = lw_lookup(h)
             if obj == IR_NONE {
-                let ev = lw_enum_variant(h, lw_hash(src, z), lw_owner)
+                var eh = h
+                var owner = lw_owner
+                if lw_linking {
+                    let target = lw_select(src, lw_start[a], lw_start[a] + cst_size[a])
+                    if target != IR_NONE {
+                        eh = lw_sel_last_remote
+                        owner = target
+                    }
+                }
+                let ev = lw_enum_variant(eh, lw_hash(src, z), owner)
                 if ev == IR_NONE {
                     return lw_bad()
                 }
@@ -2508,7 +2558,7 @@ func lw_pattern(src: []u8, n: u32, x: u32, depth: u32) -> u32 {
         let r: u32 = lw_pattern(src, lw_last[n], x, depth + 1)
         return mir_expr_binop(IR_TY_BOOL, IR_OP_LOR, l, r)
     }
-    if lw_native && mir_ty_kind(mir_ex_ty(x)) == IR_TY_RESULT {
+    if (lw_native || lw_wasm_records) && mir_ty_kind(mir_ex_ty(x)) == IR_TY_RESULT {
         return lw_result_pattern(src, n, x)
     }
     let problem = mt_scalar_problem(src, n, lw_table_kind(mir_ex_ty(x)))
@@ -3073,7 +3123,7 @@ func lw_stmt(src: []u8, n: u32, dst: u32, depth: u32) {
         }
         if b != lw_last[n] {
             var ex: u32 = lw_expr(src, b, t, d)
-            if lw_native && ir_fn_fallible[lw_fi] != 0 && mir_ty_kind(mir_ex_ty(ex)) == IR_TY_RESULT {
+            if (lw_native || lw_wasm_records) && ir_fn_fallible[lw_fi] != 0 && mir_ty_kind(mir_ex_ty(ex)) == IR_TY_RESULT {
                 ex = lw_propagate(ex, IR_NONE)
             }
             if t == IR_TY_VOID {
@@ -3091,7 +3141,9 @@ func lw_stmt(src: []u8, n: u32, dst: u32, depth: u32) {
         if rich {
             let ret = ir_fn_ret_ty[lw_fi]
             let result = lw_temp(ret, mir_expr_node(IR_EXPR_ZERO, ret, IR_NONE, 0))
-            lw_put_field(lw_result_field(result, t, 0), v)
+            if t != IR_TY_VOID {
+                lw_put_field(lw_result_field(result, t, 0), v)
+            }
             v = result
         }
         if !lw_in_defer {
@@ -3733,7 +3785,7 @@ func lw_signature(src: []u8, di: u32) {
     }
     var result_node: u32 = lw_after(src, n, "->")
     let fallible: bool = result_node != 0 && (cst_sym[result_node] as u32) == lw_s_error_type
-    let rich = lw_native && (cst_sym[result_node] as u32) == lw_s_error_union_type
+    let rich = (lw_native || lw_wasm_records) && (cst_sym[result_node] as u32) == lw_s_error_union_type
     var errors = LW_ERRNO
     if rich {
         errors = lw_error_set(src, result_node)
@@ -3934,6 +3986,17 @@ func lower_register_unit_decls(blob: []u8, src: []u8, unit: u32) -> bool {
         lw_layout(t, 0u32)
         t += 1
     }
+    t = 16
+    while t < g_ir_ty_count {
+        if ir_ty_kind[t] == IR_TY_RESULT {
+            let sz = lw_result_size(ir_ty_elem[t], lw_errors[t])
+            if sz == IR_NONE {
+                return false
+            }
+            ir_ty_size[t] = sz
+        }
+        t += 1
+    }
     while gi < g_ir_glob_count {
         ir_glob_owner[gi] = unit as u8
         gi += 1
@@ -4041,6 +4104,12 @@ func lw_lower_bodies(src: []u8, unit: u32) {
         if ir_fn_fallible[lw_fi] == 2u8 && mir_stmt_kind(lw_tail[lw_level]) != IR_STMT_RETURN {
             lw_unwind()
             lw_simple(IR_STMT_RETURN, IR_NONE, mir_expr_int(IR_TY_I32, 0))
+        }
+        if ir_fn_fallible[lw_fi] == 3u8 && mir_ty_elem(ir_fn_ret_ty[lw_fi]) == IR_TY_VOID && mir_stmt_kind(lw_tail[lw_level]) != IR_STMT_RETURN {
+            lw_unwind()
+            let ret = ir_fn_ret_ty[lw_fi]
+            let result = lw_temp(ret, mir_expr_node(IR_EXPR_ZERO, ret, IR_NONE, 0))
+            lw_simple(IR_STMT_RETURN, IR_NONE, result)
         }
         lw_patch_exits()
         mir_set_func_body(lw_fi, lw_pop())
@@ -4666,12 +4735,7 @@ func lw_variant_shape(src: []u8, n: u32) -> u32 {
     return lw_shape(types, names, count)
 }
 
-func lw_result_type(val: u32, mask: u64) -> u32 {
-    for j in 16..g_ir_ty_count {
-        if ir_ty_kind[j] == IR_TY_RESULT && ir_ty_elem[j] == val && lw_errors[j] == mask {
-            return j as u32
-        }
-    }
+func lw_result_size(val: u32, mask: u64) -> u32 {
     var size: u32
     for j in 0..g_ir_en_count {
         if (mask & (1u64 << (j as u64))) == 0 {
@@ -4685,7 +4749,30 @@ func lw_result_type(val: u32, mask: u64) -> u32 {
             }
         }
     }
-    let t = mir_add_type(IR_TY_RESULT, val, lw_align(mir_ty_size(val), 8) + lw_align(size, 8) + 8)
+    let val_bytes = mir_ty_size(val)
+    if val_bytes > 4294967288u32 || size > 4294967288u32 {
+        return lw_bad_at(0u32, "error union size overflows u32")
+    }
+    let val_aligned: u64 = (((val_bytes as u64) + 7u64) / 8u64) * 8u64
+    let err_aligned: u64 = (((size as u64) + 7u64) / 8u64) * 8u64
+    let total: u64 = val_aligned + err_aligned + 8u64
+    if total > 4294967288u64 || total == 0u64 {
+        return lw_bad_at(0u32, "error union size overflows u32")
+    }
+    return total as u32
+}
+
+func lw_result_type(val: u32, mask: u64) -> u32 {
+    for j in 16..g_ir_ty_count {
+        if ir_ty_kind[j] == IR_TY_RESULT && ir_ty_elem[j] == val && lw_errors[j] == mask {
+            return j as u32
+        }
+    }
+    let total = lw_result_size(val, mask)
+    if total == IR_NONE {
+        return IR_NONE
+    }
+    let t = mir_add_type(IR_TY_RESULT, val, total)
     if t == IR_NONE {
         return lw_bad()
     }
@@ -4706,10 +4793,34 @@ func lw_data(obj: u32, ty: u32) -> u32 {
 }
 
 func lw_variant_id(src: []u8, path: u32, mask: u64) -> u32 {
-    let enum_name = lw_hash(src, lw_first[path])
+    let first = lw_first[path]
+    var enum_name = lw_hash(src, first)
+    var owner = lw_owner
+    var has_owner = false
+    if lw_linking {
+        let first_sym = cst_sym[first] as u32
+        if first_sym == lw_s_field_expr || first_sym == lw_s_scoped_identifier {
+            let target = lw_qualifier(src, first)
+            if target != IR_NONE {
+                enum_name = lw_hash(src, lw_last[first])
+                owner = target
+                has_owner = true
+            }
+        } else {
+            let target = lw_select(src, lw_start[first], lw_start[first] + cst_size[first])
+            if target != IR_NONE {
+                enum_name = lw_sel_last_remote
+                owner = target
+                has_owner = true
+            }
+        }
+    }
     let variant = lw_hash(src, lw_last[path])
     for i in 0..g_ir_en_count {
         if ir_en_name_hash[i] != enum_name || (mask & (1u64 << (i as u64))) == 0 {
+            continue
+        }
+        if has_owner && lw_enum_owner[i] != owner {
             continue
         }
         let start = ir_en_variant_start[i]
@@ -4719,7 +4830,7 @@ func lw_variant_id(src: []u8, path: u32, mask: u64) -> u32 {
             }
         }
     }
-    return lw_bad()
+    return lw_bad_at(lw_start[path], "unknown error enum variant")
 }
 
 func lw_put_field(place: u32, value: u32) {
@@ -4784,7 +4895,12 @@ func lw_fail_variant(src: []u8, n: u32, depth: u32) {
 }
 
 func lw_result_pattern(src: []u8, pattern: u32, obj: u32) -> u32 {
-    let path = lw_first[pattern]
+    let pat_sym = cst_sym[pattern] as u32
+    var path = lw_first[pattern]
+    let has_args = pat_sym == lw_s_variant_pattern
+    if !has_args {
+        path = pattern
+    }
     let ty = mir_ex_ty(obj)
     let tag = lw_tag(obj)
     var code: i64
@@ -4806,8 +4922,11 @@ func lw_result_pattern(src: []u8, pattern: u32, obj: u32) -> u32 {
         payload = lw_payload[v]
     }
     var pos: u32
-    var ch = lw_next[lw_next[path]]
-    while ch != 0 && ch != lw_last[pattern] {
+    var ch: u32
+    if has_args && lw_next[path] != 0 {
+        ch = lw_next[lw_next[path]]
+    }
+    while has_args && lw_next[path] != 0 && ch != 0 && ch != lw_last[pattern] {
         if !lw_eq(src, ch, ",") {
             var bound = value
             if payload != IR_NONE {
@@ -4815,9 +4934,12 @@ func lw_result_pattern(src: []u8, pattern: u32, obj: u32) -> u32 {
                 if lw_eq(src, lw_next[path], "{") {
                     f = lw_field(payload, lw_hash(src, ch))
                 }
+                if f == IR_NONE {
+                    return lw_bad_at(lw_start[ch], "unknown error variant payload field")
+                }
                 bound = lw_member(lw_data(obj, payload), f)
             } else if pos != 0 || value == IR_NONE {
-                return lw_bad()
+                return lw_bad_at(lw_start[ch], "unexpected error variant payload binding")
             }
             if !lw_eq(src, ch, "_") {
                 let id = lw_local(src, ch, mir_ex_ty(bound), 0u8)
@@ -4864,6 +4986,9 @@ func lw_propagate(obj: u32, context: u32) -> u32 {
         lw_simple(IR_STMT_TRAP, IR_NONE, IR_NONE)
     }
     let _st = lw_emit(IR_STMT_IF, IR_NONE, mir_expr_binop(IR_TY_BOOL, IR_OP_NE, tag, mir_expr_int(IR_TY_I32, 0)), lw_pop(), IR_NONE)
+    if mir_ty_elem(t) == IR_TY_VOID {
+        return mir_expr_int(IR_TY_VOID, 0)
+    }
     return lw_result_field(obj, mir_ty_elem(t), 0)
 }
 

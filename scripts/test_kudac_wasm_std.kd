@@ -376,22 +376,348 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     check("wasm32 builds pkg main with func main() and std.text", runCmd(compiler, buildMainFn) == 0)
     let runMainFnNode: [4]str = ["node", "-e", mainTextNodeJs, mainFnWasm]
     check("wasm32 pkg main func main()+std.text runs in Node", runCmd("/usr/bin/env", runMainFnNode) == 0)
-    // 8. Selective imports remain explicitly unsupported on wasm32.
+    // 8. Selective imports (including aliasing) link cleanly with zero imports on wasm32.
     let selSrc = makePath(root, pathA, "sel_import.kd")
     let selWasm = makePath(root, pathB, "sel_import.wasm")
     let selCode = """
         pkg selwasm
-        import std.json.{SkipWs}
+        import std.text.{Equal, Put, FmtI64 as fmt_i64}
+        import std.json.{ReadU64, SkipWs, JsonErr}
 
         @export("skip")
         func skip() -> i32 {
             return SkipWs(b"  1", 0) as i32
         }
+
+        @export("sel_text")
+        func sel_text(x: i32) -> i32 {
+            var buf: [64]u8
+            let n = Put(buf[..], 0, b"hello")
+            if !Equal(buf[0..n], b"hello") {
+                return -1
+            }
+            var nbuf: [32]u8
+            let m = fmt_i64(x as i64, nbuf[..])
+            return (n + m) as i32
+        }
+
+        @export("sel_read_u64")
+        func sel_read_u64(mode: i32) -> i32 {
+            if mode == 0 {
+                return match ReadU64(b" 42 ") {
+                    Result.Ok(v) => v as i32,
+                    _ => -1,
+                }
+            }
+            if mode == 1 {
+                return match ReadU64(b"01") {
+                    Result.Ok(v) => v as i32,
+                    JsonErr.Syntax(p) => -100 - (p as i32),
+                    _ => -99,
+                }
+            }
+            if mode == 2 {
+                return match ReadU64(b"   ") {
+                    Result.Ok(v) => v as i32,
+                    JsonErr.End => -200,
+                    _ => -99,
+                }
+            }
+            return match ReadU64(b"99999999999999999999999999") {
+                Result.Ok(v) => v as i32,
+                JsonErr.Range(p) => -300 - (p as i32),
+                _ => -99,
+            }
+        }
     """
     check("write sel_import.kd", save(selSrc, selCode))
     let buildSel: [4]str = ["build", "--target=wasm32", selSrc, selWasm]
-    let selRc = runCmd(compiler, buildSel)
-    check("wasm32 reports unsupported selective import cleanly", selRc != 0 && str.contains(outText(), "does not support selective imports"))
+    check("wasm32 builds selective imports with alias and json.ReadU64", runCmd(compiler, buildSel) == 0)
+    let selNodeJs = """
+        const fs = require("fs");
+        const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+        if (WebAssembly.Module.imports(mod).length !== 0) {
+            console.error("unexpected imports:", WebAssembly.Module.imports(mod));
+            process.exit(1);
+        }
+        const e = new WebAssembly.Instance(mod, {}).exports;
+        if (e.skip() !== 2) process.exit(2);
+        if (e.sel_text(-42) !== 8) process.exit(3);
+        if (e.sel_read_u64(0) !== 42) process.exit(4);
+        if (e.sel_read_u64(1) !== -101) process.exit(5);
+        if (e.sel_read_u64(2) !== -200) process.exit(6);
+        if (e.sel_read_u64(3) !== -300) process.exit(7);
+    """
+    let runSelNode: [4]str = ["node", "-e", selNodeJs, selWasm]
+    check("wasm32 selective imports and json.ReadU64 run with zero imports in Node", runCmd("/usr/bin/env", runSelNode) == 0)
+    // 9. Selective import from a host package remains rejected by trusted-package check.
+    let badSelSrc = makePath(root, pathA, "bad_sel_host.kd")
+    let badSelWasm = makePath(root, pathB, "bad_sel_host.wasm")
+    let badSelCode = """
+        pkg badselhost
+        import std.http.{ParseMethod}
+
+        @export("ok")
+        func ok() -> i32 {
+            return ParseMethod(b"GET") as i32
+        }
+    """
+    check("write bad_sel_host.kd", save(badSelSrc, badSelCode))
+    let buildBadSel: [4]str = ["build", "--target=wasm32", badSelSrc, badSelWasm]
+    let badSelRc = runCmd(compiler, buildBadSel)
+    check("wasm32 refuses selective import from trusted host package", badSelRc != 0 && str.contains(outText(), "cannot link trusted package import"))
+    // 10. Custom error-union (!T) functions with void ! E, ?, payloads, and unit variants.
+    let errSrc = makePath(root, pathA, "custom_err.kd")
+    let errWasm = makePath(root, pathB, "custom_err.wasm")
+    let errCode = """
+        pkg customerr
+
+        enum MyErr {
+            Bad(u32),
+            Empty,
+        }
+
+        func check_nz(x: i32) -> void ! MyErr {
+            guard x != 0 else {
+                fail MyErr.Empty
+            }
+        }
+
+        func parse_pos(x: i32) -> i32 ! MyErr {
+            check_nz(x)?
+            guard x > 0 else {
+                fail MyErr.Bad((-x) as u32)
+            }
+            return x * 2
+        }
+
+        @export("run")
+        func run(x: i32) -> i32 {
+            return match parse_pos(x) {
+                Result.Ok(v) => v,
+                MyErr.Bad(c) => -(c as i32) - 10,
+                MyErr.Empty => -999,
+            }
+        }
+    """
+    check("write custom_err.kd", save(errSrc, errCode))
+    let buildErr: [4]str = ["build", "--target=wasm32", errSrc, errWasm]
+    check("wasm32 builds custom error-union (!T) module", runCmd(compiler, buildErr) == 0)
+    let errNodeJs = """
+        const fs = require("fs");
+        const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+        if (WebAssembly.Module.imports(mod).length !== 0) {
+            console.error("unexpected imports:", WebAssembly.Module.imports(mod));
+            process.exit(1);
+        }
+        const e = new WebAssembly.Instance(mod, {}).exports;
+        if (e.run(5) !== 10) process.exit(2);
+        if (e.run(0) !== -999) process.exit(3);
+        if (e.run(-3) !== -13) process.exit(4);
+    """
+    let runErrNode: [4]str = ["node", "-e", errNodeJs, errWasm]
+    check("wasm32 custom error-union (!T) runs with zero imports in Node", runCmd("/usr/bin/env", runErrNode) == 0)
+    // 11. Selective import of a constant alone (no imported function) compiles cleanly on wasm32.
+    let constSrc = makePath(root, pathA, "sel_const_only.kd")
+    let constWasm = makePath(root, pathB, "sel_const_only.wasm")
+    let constCode = """
+        pkg selconst
+        import std.json.{MaxDepth}
+
+        @export("max_depth")
+        func max_depth() -> i32 {
+            return MaxDepth as i32
+        }
+    """
+    check("write sel_const_only.kd", save(constSrc, constCode))
+    let buildConst: [4]str = ["build", "--target=wasm32", constSrc, constWasm]
+    check("wasm32 builds selective constant-only import", runCmd(compiler, buildConst) == 0)
+    let constNodeJs = """
+        const fs = require("fs");
+        const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+        if (WebAssembly.Module.imports(mod).length !== 0) process.exit(1);
+        const e = new WebAssembly.Instance(mod, {}).exports;
+        if (e.max_depth() !== 64) process.exit(2);
+    """
+    let runConstNode: [4]str = ["node", "-e", constNodeJs, constWasm]
+    check("wasm32 selective constant-only import runs in Node", runCmd("/usr/bin/env", runConstNode) == 0)
+    // 12. Explicit error-union type annotation on a local variable (`let a: i32 ! E = ...`).
+    let localErrSrc = makePath(root, pathA, "local_err.kd")
+    let localErrWasm = makePath(root, pathB, "local_err.wasm")
+    let localErrCode = """
+        pkg localerr
+
+        enum E {
+            Bad,
+        }
+
+        func f(i: i32) -> i32 ! E {
+            if i == 0 {
+                fail E.Bad
+            }
+            return i
+        }
+
+        @export("g")
+        func g(i: i32) -> i32 {
+            let a: i32 ! E = f(i)
+            return match a {
+                Result.Ok(v) => v,
+                E.Bad => -1,
+            }
+        }
+    """
+    check("write local_err.kd", save(localErrSrc, localErrCode))
+    let buildLocalErr: [4]str = ["build", "--target=wasm32", localErrSrc, localErrWasm]
+    check("wasm32 builds local with explicit !E type annotation", runCmd(compiler, buildLocalErr) == 0)
+    let localErrNodeJs = """
+        const fs = require("fs");
+        const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+        if (WebAssembly.Module.imports(mod).length !== 0) process.exit(1);
+        const e = new WebAssembly.Instance(mod, {}).exports;
+        if (e.g(7) !== 7) process.exit(2);
+        if (e.g(0) !== -1) process.exit(3);
+    """
+    let runLocalErrNode: [4]str = ["node", "-e", localErrNodeJs, localErrWasm]
+    check("wasm32 local explicit !E annotation runs in Node", runCmd("/usr/bin/env", runLocalErrNode) == 0)
+    // 13. Aliased selective error enum used in `fail E.End` and `match` arms.
+    let aliasErrSrc = makePath(root, pathA, "alias_err.kd")
+    let aliasErrWasm = makePath(root, pathB, "alias_err.wasm")
+    let aliasErrCode = """
+        pkg aliaserr
+        import std.json.{ReadU64 as read, JsonErr as E}
+
+        func wrap(s: []u8) -> u64 ! E {
+            let x = read(s)?
+            if x == 0 {
+                fail E.End
+            }
+            return x
+        }
+
+        @export("h")
+        func h(mode: i32) -> i32 {
+            if mode == 0 {
+                return match wrap(b"42") {
+                    Result.Ok(v) => v as i32,
+                    E.End => -1,
+                    _ => -2,
+                }
+            }
+            return match wrap(b"0") {
+                Result.Ok(v) => v as i32,
+                E.End => -1,
+                _ => -2,
+            }
+        }
+    """
+    check("write alias_err.kd", save(aliasErrSrc, aliasErrCode))
+    let buildAliasErr: [4]str = ["build", "--target=wasm32", aliasErrSrc, aliasErrWasm]
+    check("wasm32 builds aliased selective error enum in fail/match", runCmd(compiler, buildAliasErr) == 0)
+    let aliasErrNodeJs = """
+        const fs = require("fs");
+        const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+        if (WebAssembly.Module.imports(mod).length !== 0) process.exit(1);
+        const e = new WebAssembly.Instance(mod, {}).exports;
+        if (e.h(0) !== 42) process.exit(2);
+        if (e.h(1) !== -1) process.exit(3);
+    """
+    let runAliasErrNode: [4]str = ["node", "-e", aliasErrNodeJs, aliasErrWasm]
+    check("wasm32 aliased selective error enum runs in Node", runCmd("/usr/bin/env", runAliasErrNode) == 0)
+    // 14. Oversized error-union (`[4294967288]u8 ! E`) fails cleanly instead of wrapping mod 2^32.
+    let wrapSrc = makePath(root, pathA, "zero_wrap.kd")
+    let wrapWasm = makePath(root, pathB, "zero_wrap.wasm")
+    let wrapCode = """
+        pkg zerowrap
+
+        enum E {
+            Bad,
+        }
+
+        @export("wrap")
+        func wrap() -> i32 {
+            return 0
+        }
+
+        func big() -> [4294967288]u8 ! E {
+            fail E.Bad
+        }
+    """
+    check("write zero_wrap.kd", save(wrapSrc, wrapCode))
+    let buildWrap: [4]str = ["build", "--target=wasm32", wrapSrc, wrapWasm]
+    let wrapRc = runCmd(compiler, buildWrap)
+    check("wasm32 rejects u32-overflowing error union size cleanly", wrapRc != 0 && str.contains(outText(), "overflows u32"))
+    // 15. Parameter-first registration of `!E` still enforces error-union overflow checks after layout.
+    let up1Src = makePath(root, pathA, "unused_param_ovf1.kd")
+    let up1Wasm = makePath(root, pathB, "unused_param_ovf1.wasm")
+    let up1Code = """
+        pkg upovf1
+        enum E {
+            Bad([4294967280]u8),
+        }
+        func f() -> i64 ! E {
+            return 0
+        }
+        @export("run")
+        func run() -> i32 {
+            return 0
+        }
+        func discard(x: i64 ! E) -> i32 {
+            return 0
+        }
+    """
+    check("write unused_param_ovf1.kd", save(up1Src, up1Code))
+    let buildUp1: [4]str = ["build", "--target=wasm32", up1Src, up1Wasm]
+    let up1Rc = runCmd(compiler, buildUp1)
+    check("wasm32 rejects unused-param 4294967280 error-union overflow", up1Rc != 0 && str.contains(outText(), "overflows u32"))
+    let up2Src = makePath(root, pathA, "unused_param_ovf2.kd")
+    let up2Wasm = makePath(root, pathB, "unused_param_ovf2.wasm")
+    let up2Code = """
+        pkg upovf2
+        enum E {
+            Bad([4294967272]u8),
+        }
+        func f() -> i64 ! E {
+            return 0
+        }
+        @export("run")
+        func run() -> i32 {
+            return 0
+        }
+        func discard(x: i64 ! E) -> i32 {
+            return 0
+        }
+    """
+    check("write unused_param_ovf2.kd", save(up2Src, up2Code))
+    let buildUp2: [4]str = ["build", "--target=wasm32", up2Src, up2Wasm]
+    let up2Rc = runCmd(compiler, buildUp2)
+    check("wasm32 rejects unused-param 4294967272 oversized error union", up2Rc != 0)
+    // 16. Local const shadows selectively imported aliased const in array lengths.
+    let shSrc = makePath(root, pathA, "shadow_const.kd")
+    let shWasm = makePath(root, pathB, "shadow_const.wasm")
+    let shCode = """
+        pkg shadowc
+        import std.json.{MaxDepth as N}
+        const N: usize = 1
+
+        @export("run")
+        func run() -> i32 {
+            var buf: [N][8192]u8
+            return (buf.len - N) as i32
+        }
+    """
+    check("write shadow_const.kd", save(shSrc, shCode))
+    let buildSh: [4]str = ["build", "--target=wasm32", shSrc, shWasm]
+    check("wasm32 builds local const shadowing selective import alias", runCmd(compiler, buildSh) == 0)
+    let shNodeJs = """
+        const fs = require("fs");
+        const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+        if (WebAssembly.Module.imports(mod).length !== 0) process.exit(1);
+        const e = new WebAssembly.Instance(mod, {}).exports;
+        if (e.run() !== 0) process.exit(2);
+    """
+    let runShNode: [4]str = ["node", "-e", shNodeJs, shWasm]
+    check("wasm32 local const shadow runs with zero imports in Node", runCmd("/usr/bin/env", runShNode) == 0)
     let rmArgs: [3]str = ["-rf", "--", root]
     let _ = runCmd("/bin/rm", rmArgs)
     println("wasm_std: {} passed, {} failed", passed, failed)
