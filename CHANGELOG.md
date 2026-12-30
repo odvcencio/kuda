@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `scripts/ptx_rows.kd` prints shaders for Apple GPUs in Metal Shading Language. The new module `metal-glimmer` holds the kernels of the Glimmer model: paired normalization, packed projections, attention over a ring or over pages, matrix tiles, attention for a prompt, cache writes and the choice of the next token. The attention of the `metal-decoder` module now guards against scores of negative infinity. See [the native reference](docs/NATIVE.md#shaders-for-apple-gpus).
+
 - The browser target supports asynchronous functions and callbacks with `browser.Await`, `browser.TryAsync`, optional method calls with `browser.Invoke`, and block-scoped `defer` for cleanup on success and failure.
 
 - Browser modules can embed text with `@embed_str`, export constants, iterate host collections, choose values with `if`, read optional properties and handle 32-bit flags. See [the browser reference](docs/WEB_AND_GFX3D.md).

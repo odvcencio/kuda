@@ -218,7 +218,7 @@ kuda run scripts/ptx_decode.kd -- both > decode.ptx
 | `scripts/ptx_prefill.kd` | - | attention for a prompt |
 | `scripts/ptx_projection.kd` | - | projections with Tensor Cores (SM 8.0) |
 | `scripts/ptx_q8.kd` | - or `q4` | projections with 8-bit or 4-bit weights |
-| `scripts/ptx_rows.kd` | - | projections for short prompts |
+| `scripts/ptx_rows.kd` | - | projections for short prompts (with `metal`, `metal-decoder` or `metal-glimmer` it prints [shaders for Apple GPUs](#shaders-for-apple-gpus)) |
 | `scripts/ptx_readout.kd` | -, `segmented` or `router` | experts, routing, speech and embeddings |
 | `scripts/ptx_paging.kd` | - | loading experts from the host in windows |
 | `scripts/ptx_tq3.kd` | - or `tensor` | experts with 3-bit weights |
@@ -486,6 +486,24 @@ The modes change the module. Use one mode for a whole cache:
 - `nedo_history` needs `16 + 6N` values of control: a header of 16, `3N` displacements of the anchor and `3N` actual ones. It needs `6 + 3N` values of data, with the positions from the seventh on, and `3N × (1 + 2K)` of input.
 - `nedo_v4_pack_precond` needs at least `7 + 6K` features and `N × F + 2` input values. The last one is the scale of the step before.
 - Launch `kd_depth_bounds` before `kd_selena_rgba` on the same stream. In the gray output, near points are bright. Points without a positive, finite depth are black, and so is a picture with only one depth.
+
+## Shaders for Apple GPUs
+
+`scripts/ptx_rows.kd` also prints Metal Shading Language, the shader language of Apple GPUs. Its argument picks the module:
+
+| Argument | Prints |
+|---|---|
+| `metal` | `kd_metal_rows` and `kd_metal_prefill` |
+| `metal-decoder` | `kd_metal_elements`, `kd_metal_norm_kv` and `kd_metal_attention` |
+| `metal-glimmer` | the kernels of the Glimmer model: `kd_glimmer_norm_pair`, packed projections, attention over a ring or over pages, matrix tiles, attention for a prompt, cache writes and the choice of the next token |
+
+```sh
+kuda run scripts/ptx_rows.kd -- metal-glimmer > glimmer_kernels.metal
+```
+
+The `metal-glimmer` module is not complete alone. It calls `glimmer_tg_sum_512`, a helper of the program that uses the kernels, so append the module after that helper.
+
+`scripts/test_ptx_packed.kd` checks that `kuda run` and the built generator print the same text for each module, and that the text names each kernel. This repository does not compile the shaders and does not run them.
 
 ## Inspect a model directory
 
