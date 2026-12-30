@@ -5,6 +5,94 @@ OpenEXR as your linear master. Use
 `std.selena.EncodePng` for an sRGB proof, a transparent layer or a
 16-bit image for editing. Both encoders can read the same pixel buffer.
 
+## Save a WebGPU still
+
+Build the [WebGPU lens example](SELENA_GRAPHS.md#focus-a-still-in-webgpu),
+select **Lens** and wait for the sample count to say **ready**. Select
+**Save EXR** to download `selena.exr`. The player copies the completed
+linear target once. Saving does not render another frame.
+
+The file stores uncompressed B, G and R scanlines as 16-bit floating-point
+samples (HALF). Values above 1 survive. The file omits alpha, row padding
+and the display grade. Its dimensions come from the accumulated texture.
+Parallax exports 1536 × 1536 even when the canvas is smaller. The Kuda
+encoder rejects nonfinite components. The readback must fit the device's
+buffer limit and each side must fit 8192 pixels.
+
+## Capture a linear HDR pass on Metal
+
+For a working example, run
+`kuda run examples/selena/stream -- --exr flight.exr 24 8` on Apple Silicon.
+[Parallax](SELENA_GRAPHS.md#export-an-ungraded-frame) integrates eight
+shutter samples before encoding the frame.
+
+Keep the scene in an internal `rgba16float` target named `beauty`. Write
+linear RGB to it, then tone map it in a separate pass for the display.
+With `std.selena` imported as `film`, the following code reads the target
+and stores its BGR channels as floating-point OpenEXR samples.
+
+```kuda
+func capture(program: &film.NativeGraph, data: []u8, frame: &film.GraphFrame,
+    inputs: []film.GraphBinding, width: usize, height: usize,
+    mut raw: []mut u8, mut bgr: []mut f32, mut master: []mut u8) -> !usize uses /gpu:rw {
+    let channels = ["B", "G", "R"]
+    let size = film.ExrSize(width, height, channels[..])
+    if size == 0 || master.len < size || raw.len != width * height * 8 ||
+       bgr.len != width * height * 3 { fail 22 }
+    var feedback: [64]u8
+    film.RenderGraphTexture(program, data, frame, inputs, "beauty", raw, feedback[..0])?
+    if !film.UnpackRGBA16Float(raw, true, bgr) { fail 22 }
+    let n = film.EncodeExr(width, height, channels[..], bgr, master)
+    if n != size { fail 22 }
+    return n
+}
+```
+
+Use the target's dimensions, which may differ from the display size.
+Reserve separate buffers. Rows start at the top left and contain eight
+bytes per pixel in little-endian RGBA half-float order. The unpacker
+takes three or four floats per pixel. Pass `false` for RGB or RGBA, or
+`true` for BGR or ABGR. It rejects nonfinite input before writing any
+pixels. Negative values and highlights above 1 survive the conversion.
+
+Use `feedback[..]` in place of `feedback[..0]` to collect a declared
+64-byte feedback buffer from the same submission. To validate the
+request without a GPU, pass the target name and the two byte lengths
+to `CheckGraphTexture`. Both calls require a single frame, with
+`captureAll` disabled. The requested attachment must still hold its
+own data at the end of the active passes. If a later pass overwrites
+the same physical slot, capture the final output instead.
+
+The [Metal graph tests](../examples/selena/graph_tests/main.kd) show an
+executable example with different texture and viewport sizes.
+
+## Focus a ray and a raster camera
+
+Use the same units for the pupil radius, the camera position and the
+distance to the focus plane. Here a 32.04 mm lens at f/1.2 has a radius
+of 0.01335 meters. Divide the focal length by twice the f-number.
+
+```kuda
+let xi = film.Sample2D(0, sampleIndex, 0)
+let lens = film.SampleLens(2.78, 0.01335, xi)
+let ray = film.FocusedCameraRay(eye, uv, right, up, forward, 1.0 / 1.78, 1.0, lens)
+```
+
+Check `ray.valid` before tracing from `ray.origin` along `ray.direction`.
+The three camera axes must be perpendicular. UV starts at the top left.
+The last two numbers before `lens` are the tangent of half the vertical
+field of view and the aspect ratio. A zero pupil radius returns the
+original pinhole direction.
+
+For rasterization, use `lens.pupil` as the camera-plane offset and
+`lens.slope` as the projection correction. For a point `p` in camera
+space with positive forward depth, project
+`(p.xy - pupil) / p.z + slope` before applying the focal scale. At the
+focus distance the two lens terms cancel. Keep the depth test and use
+the displaced eye for highlights. [Parallax](SELENA_GRAPHS.md#focus-through-an-aperture)
+shows how to add subpixel offsets and keep the whole aperture inside
+the culling bounds.
+
 ## Resolve one frame twice
 
 This example keeps highlights above 1 in the EXR. The PNG compresses the

@@ -1,10 +1,23 @@
 # The Kuda website
 
-This folder holds the site of the Kuda language, <https://kuda.m31labs.dev>: the landing page, the documentation, a 3D demo and a playground. The site itself is a Kuda program on top of `std.http` and [Shimu](https://github.com/odvcencio/shimu).
+The [Kuda site](https://kuda.m31labs.dev) runs on `std.http` and [Shimu](https://github.com/odvcencio/shimu). Open `/docs` to read a program line by line, try it in the playground or look up a language rule. Use `/api?q=TrimAscii` to jump from a search result to a declaration in `std.text`.
+
+## Where the reference comes from
+
+| Route | Build input |
+| --- | --- |
+| `/docs/spec` | The language specification in [docs/SPEC.md](../docs/SPEC.md) |
+| `/docs/grammar` | The EBNF summary from the specification and the parser productions in [grammar/kuda.rules](../grammar/kuda.rules) |
+| `/docs/idioms` | The same [guide](../docs/IDIOMATIC_KUDA.md) as `kuda api idioms` |
+| `/api`, `/api/std.selena` | `kuda doc --json` on the standard and extension libraries bundled by [native.libs](../kudac/standalone/native.libs) |
+
+Run `kuda run scripts/language.kd` in this directory to regenerate the three embedded references. Rebuild the server to pick up their contents. To refresh library declarations, run `kuda run scripts/reference.kd` and restart the server. Both commands run as part of the full build below.
+
+The API generator writes `dist/api.catalog`. Keep this file next to the other files in `dist/` when packaging the site. Shimu reads it once at startup. Search and navigation work without browser scripts. Package descriptions live in `scripts/reference.kd`. Edit the comments on declarations in their source files to update the API prose.
 
 ## Change the text
 
-The documentation is Markdown, one file per chapter in `docs/content/`.
+The tutorials and explainers use one Markdown file per chapter in `docs/content/`.
 
 1. Edit the chapter, for example `docs/content/tour.md`.
 2. Run each sample that you changed, and paste its real output into the page:
@@ -27,14 +40,33 @@ These rules keep the samples correct:
 | `main.kd`, `server/server.kd` | The program and its pages |
 | `server/exec.kd` | The playground: which command it runs, and what it refuses |
 | `pages/views.kdm`, `pages/render.kd` | The text and the HTML of the landing page, the playground and the 3D page |
-| `docs/docs.kd`, `docs/content/` | The documentation |
+| `docs/docs.kd`, `docs/content/`, `pages/reference.kd` | The guide registry, articles, search and package views |
 | `presets/presets.kd` | The sample programs of the playground |
-| `scene/client.kd`, `scene/highlight.kd` | WebAssembly for the 3D demo and for colors in the playground's editor |
-| `public/` | The style sheet and the JavaScript for the 3D demo |
+| `../examples/selena/stream/`, `server/selena.kd` | The Parallax WebGPU graph, geometry generator, camera and HTTP range handler |
+| `scene/classic/client.kd`, `scene/host.kd` | WebAssembly frame writer and Kuda browser host for the four classic KGPU scenes |
+| `scene/highlight.kd` | WebAssembly syntax highlighter for the playground |
+| `public/` | The style sheet and the KGPU v2 player |
 | `../assets/brand/` | The logos. The site has no copy of its own |
 | `scripts/deploy.kd`, `Dockerfile`, `k8s/` | Deployment |
 
-The landing page and the documentation send no JavaScript. The playground works without it too, and loads WebAssembly only to color the source text.
+The documentation and API search send no scripts. The landing page renders
+the knight and a packet layout on the server. Kuda compiles
+[`scene/prism.kd`](scene/prism.kd) to a browser module that makes the packet
+editable and connects the controls to the [Selena player](../docs/SELENA_GRAPHS.md#embed-a-graph-in-a-page).
+Without WebGPU the page shows `public/parallax.webp`, a 1280 × 1280 capture
+of `/selena/index.html?embed&paused&size=1280` after the four mesh slots fill.
+The playground works without scripts too, and loads WebAssembly only to color the source text.
+
+On the home page, drag to turn the camera or use the arrow keys. Move either
+lens slider to freeze the action for eight samples. When the image settles,
+tap a ray to focus on it. Press Play to leave the lens. The two scene sizes
+simulate 16,384 or 1,048,576 instances. The counts below the image come from
+GPU culling and the geometry stream. Changing the scene size starts a new
+graph and resets the camera. Reduced motion starts the scene paused.
+
+In the packet inspector, change `version` to 513. The two bytes at offset
+four become `01 02`. The compiler calculates each field offset with
+`@offsetof`. Check the layout with `kuda test pages/packet.kd`.
 
 ## Version numbers
 
@@ -42,27 +74,34 @@ The text does not name the current version of Kuda, so a release does not change
 
 ## Build
 
-The server and its pages build with the current compiler. From this folder:
+Build the compiler from this checkout first with `kuda run build.kd -- build`
+at the repository root. Then run these commands from `site/` on Linux.
 
 ```sh
-kuda get
-kuda check --embed shimu-mark.svg=pages/shimu-mark.svg .
-kuda build --embed shimu-mark.svg=pages/shimu-mark.svg -o dist/kuda-site .
+export KUDA_BIN="$PWD/../dist/kuda"
+"$KUDA_BIN" get
+"$KUDA_BIN" run scripts/deploy.kd -- --build-only
 KUDA_SITE_ADDR=127.0.0.1:8080 ./dist/kuda-site
 ```
 
-`kuda get` loads the modules that the site needs into your module cache. Without it, the other commands stop with `KD5014`. `--embed` names the file that `pages/render.kd` reads with `@embed_bytes("shimu-mark.svg")`.
+`kuda get` uses Git to load the pinned Shimu revision. The build embeds the site
+mark, compiles the server and generates the browser modules and scenes.
+`--build-only` stops before container staging and deployment.
 
 Without `KUDA_SITE_ADDR` the server listens on `0.0.0.0:8080`. `GET /healthz` and `GET /readyz` answer `ok`.
 
-Two parts do not build or work yet:
+Run `kuda test docs` and `kuda test scripts/language.kd` to check the chapter registry and generated references.
 
-| Part | What happens |
-| --- | --- |
-| `scene/client.kd` | `kuda build --target=wasm32 scene/client.kd dist/client.wasm` stops with `lowering failed in matTransform`. The page `/scene3d` loads, but its scenes need this file |
-| `boot.js` in `scripts/deploy.kd` | The flags `--target=js` and `--browser-runtime` no longer exist |
+Open `/scene3d` to orbit Parallax. The regular and million-instance
+players at `/selena/index.html` and `/selena/wide.html` share one geometry
+bank. The renderer requests the byte ranges it needs. Keep the HTML and
+`geometry.bin` files together. Select **Lens**, let the exposure settle
+and tap the image to focus. **Save EXR** downloads the linear frame.
 
-So `scripts/deploy.kd` stops at its third step. `kuda build --target=wasm32 scene/highlight.kd dist/highlight.wasm` builds.
+Open `/scene3d/classic` for the four original WebAssembly demos. Run
+`kuda test scene/classic` and `kuda test server` for the frame and file
+transfer tests. See the [graph guide](../docs/SELENA_GRAPHS.md) for
+the WebGPU browser checks.
 
 ## Settings
 
@@ -73,7 +112,7 @@ So `scripts/deploy.kd` stops at its third step. `kuda build --target=wasm32 scen
 | `KUDA_SITE_ADDR` | The address to listen on, for example `127.0.0.1:8080`. Without it, `0.0.0.0:8080` |
 | `KUDA_BIN` | The compiler for the playground. Without it, the server uses `/app/bin/kuda`, and then `/usr/local/bin/kuda` |
 
-`scripts/deploy.kd` reads `KUDA_BIN`, `FTLC`, `KUDA_SITE_IMAGE`, `KUDA_SITE_NS` and `KUDA_SITE_HEALTHZ`. With `--dry-run` it only prints its steps.
+`scripts/deploy.kd` reads `KUDA_BIN`, `KUDA_SITE_IMAGE`, `KUDA_SITE_NS` and `KUDA_SITE_HEALTHZ`. With `--dry-run` it only prints its steps.
 
 ## The playground
 

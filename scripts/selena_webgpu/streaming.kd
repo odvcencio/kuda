@@ -1,0 +1,398 @@
+pkg webgpu_check
+
+import std.text
+
+func simpleName(stem: str) -> bool {
+    for c in stem.bytes() {
+        if (c < 48 || c > 57) && (c < 65 || c > 90) && (c < 97 || c > 122) && c != 45 && c != 95 {
+            return false
+        }
+    }
+    return stem.len != 0
+}
+
+// Only the streaming exercise needs an HTTP server. It accepts one HTML
+// basename at the root or in the site's Selena directory on IPv4
+// loopback. The checker owns the query and checks the
+// document URL after navigation to reject a redirect.
+func streamURL(raw: str, mut dst: []mut u8) -> str {
+    let prefix = "http://127.0.0.1:"
+    if !raw.starts_with(prefix) || !raw.ends_with(".html") || raw.len < prefix.len + 8 || raw[prefix.len] == 48 {
+        return ""
+    }
+    let port = text.ScanU64(raw.bytes()[prefix.len..], 65535)
+    let start = prefix.len + port.consumed + 1
+    if !port.ok || port.val == 0 || start >= raw.len - 5 || raw[start - 1] != 47 {
+        return ""
+    }
+    let name = if raw[start..].starts_with("selena/") {
+        start + 7
+    } else {
+        start
+    }
+    if name >= raw.len - 5 || !simpleName(raw[name..raw.len - 5]) {
+        return ""
+    }
+    var b = text.NewStringBuilder(dst)
+    if !b.Append("{\"url\":\"") {
+        return ""
+    }
+    // Chromium omits the default port in documentURL and request URLs.
+    if port.val == 80 {
+        if !b.Append("http://127.0.0.1/") || !b.Append(raw[start..]) {
+            return ""
+        }
+    } else if !b.Append(raw) {
+        return ""
+    }
+    // A streamed graph must arm feedback even without the debug query.
+    if !b.Append("?paused\"}") {
+        return ""
+    }
+    return b.String()
+}
+
+test "streaming accepts one loopback HTML basename with a valid port" {
+    var url: [256]u8
+    assert(streamURL("http://127.0.0.1:1/s.html", url[..]) == "{\"url\":\"http://127.0.0.1:1/s.html?paused\"}")
+    assert(streamURL("http://127.0.0.1:65535/Scene_2-a.html", url[..]) != "")
+    assert(streamURL("http://127.0.0.1:80/selena/index.html", url[..]) == "{\"url\":\"http://127.0.0.1/selena/index.html?paused\"}")
+    assert(streamURL("http://127.0.0.1:8080/selena/../wide.html", url[..]) == "")
+    assert(streamURL("http://127.0.0.1:8080/selena//wide.html", url[..]) == "")
+    assert(streamURL("http://127.0.0.1:80/s.html", url[..]) == "{\"url\":\"http://127.0.0.1/s.html?paused\"}")
+    assert(streamURL("http://127.0.0.1:9080/a.html", url[..8]) == "")
+    let bad = ["http://localhost:80/a.html", "http://192.0.2.1:80/a.html", "http://127.0.0.1@host:80/a.html", "http://127.0.0.1:0/a.html", "http://127.0.0.1:0080/a.html", "http://127.0.0.1:65536/a.html", "http://127.0.0.1:8080/.html", "http://127.0.0.1:80/../a.html", "http://127.0.0.1:80/site/a.html", "http://127.0.0.1:80/%2Fa.html", "http://127.0.0.1:80/a?b.html", "http://127.0.0.1:80/a#b.html", "http://127.0.0.1:80/a.html?paused", "http://127.0.0.1:80/a.bin"]
+    for s in bad {
+        assert(streamURL(s, url[..]) == "")
+    }
+}
+
+enum StreamCheck {
+    Off,
+    Steady,
+    Playing,
+    Missing,
+    Interrupted,
+    Retry,
+    Churn,
+    Exposure,
+}
+
+struct StreamSample {
+    submitted: usize,
+    completed: usize,
+    frame: u64,
+    total: u64,
+    visible: u64,
+    full: u64,
+    near: u64,
+    wanted: u64,
+    demand: [8]u64,
+    pages: u64,
+    slots: u64,
+    capacity: u64,
+    residents: u64,
+    bytes: u64,
+    uploads: u64,
+    evictions: u64,
+    pending: u64,
+    requests: u64,
+    discarded: u64,
+    failed: u64,
+    settled: u64,
+    peak: u64,
+}
+
+// The 16 GPU words and 13 host counters are read from one DOM snapshot.
+// Validate both independently. Host payload totals exclude the pinned mesh.
+func streamWords(gpu: str, heap: str, s: &mut StreamSample) -> bool {
+    var w: [16]u64
+    var h: [13]u64
+    if (text.ParseUintList(gpu.bytes(), 44, w[..]) ?? 0) != w.len || (text.ParseUintList(heap.bytes(), 44, h[..]) ?? 0) != h.len {
+        return false
+    }
+    for value in w {
+        if value > 4294967295u64 {
+            return false
+        }
+    }
+    for value in h {
+        if value > 9007199254740991u64 {
+            return false
+        }
+    }
+    var next = StreamSample.{ submitted: s.submitted, completed: s.completed, frame: w[0], total: w[1], visible: w[2], full: w[4], near: w[6], wanted: w[7], pages: h[0], slots: h[1], capacity: h[2], residents: h[3], bytes: h[4], uploads: h[5], evictions: h[6], pending: h[7], requests: h[8], discarded: h[9], failed: h[10], settled: h[11], peak: h[12] }
+    if next.pages <= next.slots || next.slots == 0 || next.slots > 8 || next.capacity == 0 || next.residents > next.slots || next.bytes > next.capacity || (next.residents == 0) != (next.bytes == 0) || next.pending > next.peak || next.peak > next.slots {
+        return false
+    }
+    if next.frame == 0 || next.total == 0 || next.visible + w[3] != next.total || next.full + w[5] != next.visible || next.full > next.near || next.near > next.visible || next.wanted > next.near || next.wanted > next.pages || (next.near == 0) != (next.wanted == 0) {
+        return false
+    }
+    if next.requests != next.pending + next.uploads + next.discarded + next.failed || next.uploads != next.residents + next.evictions {
+        return false
+    }
+    // A nonzero request encodes the virtual page number plus one.
+    var count: u64
+    for i in 8..16 {
+        if w[i] != 0 {
+            if (i - 8) as u64 >= next.slots || w[i] > next.pages {
+                return false
+            }
+            for j in 8..i {
+                if w[i] == w[j] {
+                    return false
+                }
+            }
+            next.demand[i - 8] = w[i]
+            count += 1
+        }
+    }
+    if count != math.min(next.slots, next.wanted) {
+        return false
+    }
+    * s = next
+    return true
+}
+
+// A requested ID need not be resident until that frame has settled. A
+// zero request permits retaining a cached page even after the queue drains.
+func streamSlots(s: &StreamSample, slots: str) -> bool {
+    var ids: [8]u64
+    let n = text.ParseUintList(slots.bytes(), 44, ids[..]) ?? 0
+    if n as u64 != s.slots {
+        return false
+    }
+    var count: u64
+    for i in 0..n {
+        if ids[i] > s.pages || (s.settled == s.frame && s.demand[i] != 0 && ids[i] != s.demand[i]) {
+            return false
+        }
+        if ids[i] != 0 {
+            for j in 0..i {
+                if ids[i] == ids[j] {
+                    return false
+                }
+            }
+            count += 1
+        }
+    }
+    return count == s.residents
+}
+
+func streamAdvances(old: &StreamSample, next: &StreamSample) -> bool {
+    if next.frame > next.submitted as u64 || next.settled > next.frame || next.submitted < old.submitted || next.completed < old.completed || next.frame < old.frame {
+        return false
+    }
+    if old.frame == 0 {
+        return true
+    }
+    return next.pages == old.pages && next.capacity == old.capacity && next.slots == old.slots && next.total == old.total && next.uploads >= old.uploads && next.evictions >= old.evictions && next.requests >= old.requests && next.discarded >= old.discarded && next.peak >= old.peak && next.failed >= old.failed
+}
+
+func streamReady(s: &StreamSample) -> bool {
+    return s.failed == 0 && currentDetail(s)
+}
+
+func currentDetail(s: &StreamSample) -> bool {
+    let promoted = math.min(s.wanted, s.slots)
+    if s.residents < promoted || s.full < promoted || s.full + s.wanted > s.near + promoted || (s.wanted <= s.slots && s.full != s.near) {
+        return false
+    }
+    return s.submitted == s.completed && s.frame == s.submitted as u64 && s.settled == s.frame && s.pending == 0 && s.requests == s.uploads + s.discarded + s.failed && s.uploads == s.evictions + s.residents
+}
+
+func streamWait(page: &Page, s: &mut StreamSample, phase: StreamCheck, minimum: usize) -> bool uses /net:rw, /rand:ro, /clock:ro, /io/stderr:wo {
+    let playing = phase == StreamCheck.Playing
+    let source = if phase == StreamCheck.Missing || delivery.origin != 0 {
+        "http"
+    } else {
+        "embedded"
+    }
+    let start = clock.mono_ns()
+    var progress = start
+    var quiet: u64
+    while clock.mono_ns() - progress < 20000000000u64 {
+        let attrs = field(node("DOM.getAttributes", page.canvas, ""), "attributes")
+        let mode = attribute(attrs, "data-state")
+        if mode == "error" || mode == "closed" || attrs.len == 0 {
+            break
+        }
+        let sent = counter(attrs, "data-submitted")
+        let done = counter(attrs, "data-completed")
+        let pending = text.ParseUint(attribute(attrs, "data-pending").bytes()) ?? 4
+        if (sent > 0 || done > 0) && !queueMatches(sent, done, pending) {
+            eprintln("Invalid WebGPU queue. {} submitted, {} complete, {} pending.", sent, done, pending)
+            return false
+        }
+        if done > 0 {
+            var sample = StreamSample.{ submitted: sent, completed: done }
+            let heap = attribute(attrs, "data-stream")
+            let words = attribute(attrs, "data-feedback")
+            let frame = counter(attrs, "data-feedback-frame")
+            let slots = attribute(attrs, "data-stream-slots")
+            if attribute(attrs, "data-stream-source") != source || counter(attrs, "data-passes") < 2 || counter(attrs, "data-programs") == 0 || attribute(attrs, "data-interactive") != "true" {
+                eprintln("Expected an interactive {} stream with compute and draw passes.", source)
+                return false
+            }
+            let fault = phase == StreamCheck.Missing || phase == StreamCheck.Interrupted || phase == StreamCheck.Retry
+            if !streamWords(words, heap, &mut sample) || sample.frame != frame as u64 || !streamAdvances(s, &sample) || (!fault && sample.failed > 0) {
+                eprintln("Invalid streaming counters at submission {}, feedback {}. GPU [{}] heap [{}].", sent, frame, words, heap)
+                return false
+            }
+            if !streamSlots(&sample, slots) {
+                eprintln("Invalid resident slots [{}] at feedback {}. GPU [{}] heap [{}].", slots, frame, words, heap)
+                return false
+            }
+            if done > s.completed {
+                quiet = 0
+                if playing && mode == "playing" {
+                    progress = clock.mono_ns()
+                }
+            }
+            * s = sample
+            if phase == StreamCheck.Churn {
+                if delivery.responses != 0 || s.uploads != 0 {
+                    eprintln("Geometry arrived before the cold camera test finished. Increase --delay-ms on the HTTP server.")
+                    return false
+                }
+                if mode == "paused" && done >= minimum && done == sent && s.frame == done as u64 && s.pending == s.slots && delivery.requests as u64 >= s.slots {
+                    return true
+                }
+                clock.sleep_ms(12)
+                continue
+            }
+            if playing && mode == "playing" && done >= minimum && clock.mono_ns() - start >= 500000000u64 {
+                return true
+            }
+            let ready = if phase == StreamCheck.Missing {
+                fallbackReady(s, attribute(attrs, "data-stream-error"))
+            } else if phase == StreamCheck.Interrupted {
+                s.submitted == s.completed && s.frame == s.submitted as u64 && s.pending == 0 && s.settled == 0 && s.failed > 0 && attribute(attrs, "data-stream-error") != ""
+            } else if phase == StreamCheck.Retry {
+                currentDetail(s) && attribute(attrs, "data-stream-error") == ""
+            } else if phase == StreamCheck.Exposure {
+                streamReady(s) && attribute(attrs, "data-exposure") == "ready"
+            } else {
+                streamReady(s)
+            }
+            if !playing && mode == "paused" && done >= minimum && ready {
+                if quiet == 0 {
+                    quiet = clock.mono_ns()
+                } else if clock.mono_ns() - quiet >= 150000000u64 {
+                    return true
+                }
+            } else {
+                quiet = 0
+            }
+        }
+        clock.sleep_ms(35)
+    }
+    let status = field(node("DOM.getOuterHTML", page.status, ""), "outerHTML")
+    eprintln("Streaming stalled waiting for frame {}. {} submitted, {} complete, {} settled, {} pages pending. {}", minimum, s.submitted, s.completed, s.settled, s.pending, status[..math.min(512usize, status.len)].as_str())
+    return false
+}
+
+// A failed page cannot be settled. Require terminal errors and no
+// resident payload while the pinned mesh still covers all visible draws.
+func fallbackReady(s: &StreamSample, err: str) -> bool {
+    return s.submitted == s.completed && s.frame == s.submitted as u64 && s.pending == 0 && s.settled == 0 && s.failed > 0 && s.failed + s.discarded == s.requests && s.uploads == 0 && s.evictions == 0 && s.residents == 0 && s.bytes == 0 && s.full == 0 && s.visible > 0 && s.wanted > 0 && err != ""
+}
+
+func checkMissing(page: &Page, dir: str) -> bool uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var sample: StreamSample
+    if !streamWait(page, &mut sample, StreamCheck.Missing, 1) || !backing(page, 1024) {
+        return false
+    }
+    let first = sample
+    if visible(dir, "desktop.png", desktopWidth, desktopHeight) < 1000 || canvasChange(dir, "canvas.png", 8) < 10000 {
+        eprintln("The fallback image was empty.")
+        return false
+    }
+    clock.sleep_ms(500)
+    let drift = canvasChange("", "", 0)
+    if drift != 0 || !streamWait(page, &mut sample, StreamCheck.Missing, first.completed) || sample.completed != first.completed || sample.requests != first.requests {
+        eprintln("The paused fallback changed {} pixels, submitted another frame or retried a page.", drift)
+        return false
+    }
+    if page.retry == 0 || !gesture(page.retry, 0) || !streamWait(page, &mut sample, StreamCheck.Missing, first.completed) || sample.completed != first.completed || sample.requests != first.requests * 2 || canvasChange("", "", 0) != 0 {
+        eprintln("Retry must repeat only the failed requests and preserve the paused frame.")
+        return false
+    }
+    println("{} failed requests followed by {} retries left {} visible proxies, no resident bytes and a stable paused image.", first.failed, sample.failed - first.failed, sample.visible)
+    return true
+}
+
+func checkStream(page: &Page, dir: str, frames: usize) -> bool uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var sample: StreamSample
+    if !streamWait(page, &mut sample, StreamCheck.Steady, 1) || !backing(page, 1024) {
+        return false
+    }
+    let first = sample
+    if first.visible == 0 || first.visible == first.total || first.full == 0 || first.full == first.visible || first.uploads == 0 || first.peak == 0 {
+        eprintln("Expected visible and culled instances, full meshes and proxies, and demand uploads on the settled initial frame.")
+        return false
+    }
+    if visible(dir, "desktop.png", desktopWidth, desktopHeight) < 1000 || canvasChange(dir, "canvas.png", 8) < 10000 {
+        eprintln("The initial stream image was empty.")
+        return false
+    }
+    if !gesture(page.canvas, 300) || !streamWait(page, &mut sample, StreamCheck.Steady, first.completed + 1) {
+        return false
+    }
+    let turned = sample
+    let changed = compareRows(capture(dir, "camera.png", 1024, 1024, true), false, 12).changed
+    if changed < 1000 || !cameraInput("wheel") || !streamWait(page, &mut sample, StreamCheck.Steady, turned.completed + 1) {
+        eprintln("The camera changed {} pixels or failed to zoom.", changed)
+        return false
+    }
+    if turned.visible == first.visible && sample.visible == first.visible {
+        eprintln("Camera motion and zoom left all {} visible instance counts unchanged.", first.visible)
+        return false
+    }
+    let zoomed = sample
+    if !gesture(page.reset, 0) || !streamWait(page, &mut sample, StreamCheck.Steady, zoomed.completed + 1) {
+        return false
+    }
+    let residual = canvasChange("", "", 0)
+    if sample.visible != first.visible || sample.full != first.full || residual != 0 {
+        eprintln("Reset left {} pixels different, with {} visible and {} full instances.", residual, sample.visible, sample.full)
+        return false
+    }
+    let restored = sample
+    let start = clock.mono_ns()
+    if !gesture(page.play, 0) || !streamWait(page, &mut sample, StreamCheck.Playing, restored.completed + frames) {
+        return false
+    }
+    let elapsed = (clock.mono_ns() - start) / 1000000
+    let running = sample
+    if !gesture(page.play, 0) || !streamWait(page, &mut sample, StreamCheck.Steady, running.completed) {
+        return false
+    }
+    let paused = sample
+    let moved = canvasChange(dir, "motion.png", 12)
+    if moved < 1000 || paused.evictions <= first.evictions || paused.uploads <= first.uploads || paused.requests <= first.requests {
+        eprintln("Expected animation and page replacement. {} changed pixels, {} uploads, {} evictions.", moved, paused.uploads, paused.evictions)
+        return false
+    }
+    clock.sleep_ms(250)
+    let drift = canvasChange("", "", 0)
+    if drift != 0 || !streamWait(page, &mut sample, StreamCheck.Steady, paused.completed) || sample.completed != paused.completed || sample.requests != paused.requests {
+        eprintln("The paused stream changed {} pixels, submitted a frame or fetched a page.", drift)
+        return false
+    }
+    if !gesture(page.reset, 0) || !streamWait(page, &mut sample, StreamCheck.Steady, paused.completed + 1) {
+        return false
+    }
+    let reset = sample
+    if !viewport(true) || !streamWait(page, &mut sample, StreamCheck.Steady, reset.completed + 1) || !backing(page, 390) || visible(dir, "mobile.png", 390, 844) < 100 {
+        eprintln("Stream resize or mobile image failed.")
+        return false
+    }
+    if !checkDelivery(first.slots) {
+        return false
+    }
+    println("Streamed {} instances. Initially {} visible, {} culled, {} full, {} proxies. Drag showed {} and zoom {}.", first.total, first.visible, first.total - first.visible, first.full, first.visible - first.full, turned.visible, zoomed.visible)
+    println("{} virtual pages shared {} slots of {} bytes total. {} resident bytes, {} requests, {} uploads, {} evictions, {} discarded and {} peak pending.", sample.pages, sample.slots, sample.capacity, sample.bytes, sample.requests, sample.uploads, sample.evictions, sample.discarded, sample.peak)
+    println("Playback advanced {} frames in {} ms. Drag changed {} pixels, animation changed {}, pause and reset changed none.", running.completed - restored.completed, elapsed, changed, moved)
+    return true
+}
