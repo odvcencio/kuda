@@ -1,0 +1,612 @@
+// End-to-end verification suite for OpenPBR 1.1.1 closure (openpbr.kd) and
+// multi-part Studio OpenEXR 2.0+ / Deep / Cryptomatte 1.2.0 (exr_studio.kd).
+pkg main
+
+import (
+    std.math as trig
+    std.selena
+)
+
+func absF64(x: f64) -> f64 {
+    return if x < 0.0 {
+        -x
+    } else {
+        x
+    }
+}
+
+func approxF64(a: f64, b: f64, tol: f64) -> bool {
+    return absF64(a - b) <= tol
+}
+
+func vecApprox(a: selena.Vec3, b: selena.Vec3, tol: f64) -> bool {
+    return approxF64(a.x, b.x, tol) && approxF64(a.y, b.y, tol) && approxF64(a.z, b.z, tol)
+}
+
+func whiteParams() -> selena.OpenPBRParams {
+    var p = selena.DefaultOpenPBR()
+    p.baseWeight = 1.0
+    p.baseColor = selena.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }
+    p.baseDiffuseRoughness = 0.0
+    p.baseMetalness = 0.0
+    p.specularWeight = 0.0
+    p.specularColor = selena.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }
+    p.specularEdgeTint = selena.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }
+    p.specularIor = 1.5
+    p.coatWeight = 0.0
+    p.coatColor = selena.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }
+    p.coatIor = 1.5
+    p.coatDarkening = 0.0
+    p.fuzzWeight = 0.0
+    p.fuzzColor = selena.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }
+    return p
+}
+
+// Compute directional hemispherical reflectance via deterministic
+// quasi-Monte Carlo importance sampling over OpenPBR's own sampler
+// (rejected draws count as 0).
+func furnaceAlbedo(p: &selena.OpenPBRParams, nv: f64, nSide: usize) -> selena.Vec3 {
+    let n = selena.Vec3.{ z: 1.0 }
+    let t = selena.Vec3.{ x: 1.0 }
+    let wo = selena.Vec3.{ x: math.sqrt(math.max(0.0, 1.0 - nv * nv)), z: nv }
+    var sum: selena.Vec3
+    let totalCount = nSide * nSide
+    let total = totalCount as f64
+    for k in 0..totalCount {
+        let kf = (k as f64) + 0.5
+        // Independent R3 plastic-ratio low-discrepancy triple for (u0, u1, u2).
+        let u0 = trig.FractF64(kf * 0.8191725133961644)
+        let u1 = trig.FractF64(kf * 0.6710436067037893)
+        let u2 = trig.FractF64(kf * 0.5497004779019703)
+        let s = selena.SampleOpenPBR(p, n, t, wo, [u0, u1, u2, 0.5])
+        if s.valid && s.dir.z > 0.0 {
+            sum.x += s.weight.x
+            sum.y += s.weight.y
+            sum.z += s.weight.z
+        }
+    }
+    return selena.Vec3.{ x: sum.x / total, y: sum.y / total, z: sum.z / total }
+}
+
+func checkFurnaceGrid(label: str, pBase: &selena.OpenPBRParams) -> bool uses /io/stdout:wo {
+    let roughs: [8]f64 = [0.05, 0.1, 0.2, 0.35, 0.5, 0.7, 0.85, 1.0]
+    let views: [8]f64 = [0.05, 0.1, 0.2, 0.35, 0.5, 0.7, 0.85, 1.0]
+    var minE = 10.0
+    var maxE = 0.0
+    for ri in 0..8 {
+        var p = *pBase
+        p.specularRoughness = roughs[ri]
+        for vi in 0..8 {
+            let e = furnaceAlbedo(&p, views[vi], 48)
+            let emax = math.max(e.x, math.max(e.y, e.z))
+            let emin = math.min(e.x, math.min(e.y, e.z))
+            if emin < minE {
+                minE = emin
+            }
+            if emax > maxE {
+                maxE = emax
+            }
+            if emax > 1.005 {
+                println("FAIL furnace {} r={} nv={} maxE={}", label, roughs[ri], views[vi], emax)
+                return false
+            }
+        }
+    }
+    println("PASS furnace {}: minE={} maxE={} (limit <= 1.005)", label, minE, maxE)
+    return true
+}
+
+func testFurnace() -> bool uses /io/stdout:wo {
+    // 1. White conductor
+    var conductor = whiteParams()
+    conductor.baseMetalness = 1.0
+    conductor.specularWeight = 1.0
+    if !checkFurnaceGrid("white_conductor", &conductor) {
+        return false
+    }
+    // 2. White diffuse
+    let diffuse = whiteParams()
+    if !checkFurnaceGrid("white_diffuse", &diffuse) {
+        return false
+    }
+    // 3. White dielectric
+    var dielectric = whiteParams()
+    dielectric.specularWeight = 1.0
+    dielectric.specularIor = 1.5
+    if !checkFurnaceGrid("white_dielectric", &dielectric) {
+        return false
+    }
+    // 4. Coated white
+    var coated = whiteParams()
+    coated.specularWeight = 1.0
+    coated.specularIor = 1.5
+    coated.coatWeight = 1.0
+    coated.coatRoughness = 0.1
+    coated.coatIor = 1.5
+    if !checkFurnaceGrid("coated_white", &coated) {
+        return false
+    }
+    return true
+}
+
+func checkMcConsistency(label: str, p: &selena.OpenPBRParams, checkQuad: bool) -> bool uses /io/stdout:wo {
+    let n = selena.Vec3.{ z: 1.0 }
+    let t = selena.Vec3.{ x: 1.0 }
+    let wo = selena.Vec3.{ x: 0.48, y: 0.24, z: 0.8438 }
+    let woLen = math.sqrt(wo.x * wo.x + wo.y * wo.y + wo.z * wo.z)
+    let woU = selena.Vec3.{ x: wo.x / woLen, y: wo.y / woLen, z: wo.z / woLen }
+    var maxRelErr = 0.0
+    var validCount: usize = 0
+    var mcSum = 0.0
+    let trials: usize = 1024
+    for i in 0..trials {
+        let u0 = trig.FractF64(((i + 1) as f64) * 0.7548776662466927)
+        let u1 = trig.FractF64(((i + 1) as f64) * 0.5698402909980532)
+        let u2 = trig.FractF64(((i + 1) as f64) * 0.6180339887498949)
+        let s = selena.SampleOpenPBR(p, n, t, woU, [u0, u1, u2, 0.5])
+        if !s.valid {
+            continue
+        }
+        validCount += 1
+        let d2 = s.dir.x * s.dir.x + s.dir.y * s.dir.y + s.dir.z * s.dir.z
+        if absF64(d2 - 1.0) > 1.0e-8 || s.pdf <= 0.0 {
+            println("FAIL mc {} invalid dir/pdf at {}", label, i)
+            return false
+        }
+        if s.measure == selena.ScatterMeasure.SolidAngle {
+            let pdf = selena.PdfOpenPBR(p, n, t, woU, s.dir)
+            if absF64(pdf - s.pdf) > 1.0e-8 * math.max(1.0, pdf) {
+                println("FAIL mc {} pdf mismatch: sample={} eval={}", label, s.pdf, pdf)
+                return false
+            }
+            let f = selena.EvalOpenPBR(p, n, t, woU, s.dir)
+            let cosI = absF64(s.dir.z)
+            let lhs = s.weight.x * s.pdf
+            let rhs = f.x * cosI
+            let err = absF64(lhs - rhs) / math.max(1.0e-6, absF64(rhs))
+            if err > maxRelErr {
+                maxRelErr = err
+            }
+            if err > 1.0e-6 {
+                println("FAIL mc {} consistency lhs={} rhs={} err={}", label, lhs, rhs, err)
+                return false
+            }
+        }
+        mcSum += (s.weight.x + s.weight.y + s.weight.z) / 3.0
+    }
+    if validCount < trials / 2 {
+        println("FAIL mc {} too few valid samples: {}", label, validCount)
+        return false
+    }
+    let mcMean = mcSum / (trials as f64)
+    if checkQuad {
+        // Uniform-hemisphere quadrature cross-check for reflection-only BSDFs.
+        let nT: usize = 32
+        let nP: usize = 64
+        let tau = 6.283185307179586
+        var qSum = 0.0
+        for i in 0..nT {
+            let cz = ((i as f64) + 0.5) / (nT as f64)
+            let r = math.sqrt(math.max(0.0, 1.0 - cz * cz))
+            for j in 0..nP {
+                let sc = trig.SinCosF64(tau * (((j as f64) + 0.5) / (nP as f64)))
+                let wi = selena.Vec3.{ x: r * sc.cos, y: r * sc.sin, z: cz }
+                let f = selena.EvalOpenPBR(p, n, t, woU, wi)
+                qSum += ((f.x + f.y + f.z) / 3.0) * cz
+            }
+        }
+        let qMean = tau * qSum / ((nT * nP) as f64)
+        if absF64(mcMean - qMean) > 0.05 {
+            println("FAIL mc {} integral mismatch mc={} quad={}", label, mcMean, qMean)
+            return false
+        }
+        println("PASS mc {}: valid={}/{} maxRelErr={} mcMean={} quadMean={}", label, validCount, trials, maxRelErr, mcMean, qMean)
+    } else {
+        println("PASS mc {}: valid={}/{} maxRelErr={} mcMean={}", label, validCount, trials, maxRelErr, mcMean)
+    }
+    return true
+}
+
+func testMcConsistency() -> bool uses /io/stdout:wo {
+    let diffuse = whiteParams()
+    if !checkMcConsistency("diffuse", &diffuse, true) {
+        return false
+    }
+    let gold = selena.FindRecipe("gold_24k") ?? selena.RecipeAt(0)
+    let glass = selena.FindRecipe("glass_bk7") ?? selena.RecipeAt(0)
+    let enamel = selena.FindRecipe("enamel_crimson") ?? selena.RecipeAt(0)
+    let silk = selena.FindRecipe("silk_satin_ivory") ?? selena.RecipeAt(0)
+    if gold.slug != "gold_24k" || glass.slug != "glass_bk7" || enamel.slug != "enamel_crimson" || silk.slug != "silk_satin_ivory" {
+        println("FAIL missing canonical recipe")
+        return false
+    }
+    let g = gold.params
+    let gl = glass.params
+    let en = enamel.params
+    let sk = silk.params
+    if !checkMcConsistency("gold_24k", &g, false) {
+        return false
+    }
+    if !checkMcConsistency("glass_bk7", &gl, false) {
+        return false
+    }
+    if !checkMcConsistency("enamel_crimson", &en, true) {
+        return false
+    }
+    if !checkMcConsistency("silk_satin_ivory", &sk, true) {
+        return false
+    }
+    return true
+}
+
+func testMediumStack() -> bool uses /io/stdout:wo {
+    var s = selena.MediumStackNew()
+    let glass = selena.MediumSpec.{ ior: 1.5, abbeVd: 64.0, sigmaA: selena.Vec3.{ x: 0.02, y: 0.01, z: 0.01 }, sigmaS: selena.Vec3.{  }, priority: 2 }
+    let water = selena.MediumSpec.{ ior: 1.333, abbeVd: 55.0, sigmaA: selena.Vec3.{ x: 0.1, y: 0.04, z: 0.02 }, sigmaS: selena.Vec3.{  }, priority: 1 }
+    let bubble = selena.MediumSpec.{ ior: 1.0, abbeVd: 0.0, sigmaA: selena.Vec3.{  }, sigmaS: selena.Vec3.{  }, priority: 3 }
+    // 1. Air -> Glass (p=2 >= 0): real interface 1.0 -> 1.5
+    let r1 = s.ResolveInterface(glass, true)
+    guard !r1.skip && approxF64(r1.iorFrom, 1.0, 1.0e-6) && approxF64(r1.iorTo, 1.5, 1.0e-6) && s.Push(glass) else {
+        println("FAIL medium step 1")
+        return false
+    }
+    // 2. Inside Glass -> enter Water (p=1 < 2): swallowed!
+    let r2 = s.ResolveInterface(water, true)
+    guard r2.skip && approxF64(r2.eta, 1.0, 1.0e-6) && approxF64(r2.active.ior, 1.5, 1.0e-6) && s.Push(water) else {
+        println("FAIL medium step 2")
+        return false
+    }
+    // 3. Inside Glass+Water -> enter Air Bubble (p=3 >= 2): real interface 1.5 -> 1.0
+    let r3 = s.ResolveInterface(bubble, true)
+    guard !r3.skip && approxF64(r3.iorFrom, 1.5, 1.0e-6) && approxF64(r3.iorTo, 1.0, 1.0e-6) && s.Push(bubble) else {
+        println("FAIL medium step 3")
+        return false
+    }
+    // 4. Exit Air Bubble -> back to Glass (p=2 beats water p=1)
+    let r4 = s.ResolveInterface(bubble, false)
+    guard !r4.skip && approxF64(r4.iorFrom, 1.0, 1.0e-6) && approxF64(r4.iorTo, 1.5, 1.0e-6) && s.Pop(bubble) else {
+        println("FAIL medium step 4")
+        return false
+    }
+    // 5. Exit Water -> still swallowed under Glass
+    let r5 = s.ResolveInterface(water, false)
+    guard r5.skip && approxF64(r5.eta, 1.0, 1.0e-6) && s.Pop(water) else {
+        println("FAIL medium step 5")
+        return false
+    }
+    // 6. Exit Glass -> back to Air
+    let r6 = s.ResolveInterface(glass, false)
+    guard !r6.skip && approxF64(r6.iorFrom, 1.5, 1.0e-6) && approxF64(r6.iorTo, 1.0, 1.0e-6) && s.Pop(glass) && s.len == 0 else {
+        println("FAIL medium step 6")
+        return false
+    }
+    // Capacity limit: max 8 entries
+    for _i in 0..8 {
+        if !s.Push(water) {
+            println("FAIL medium push capacity")
+            return false
+        }
+    }
+    if s.Push(water) {
+        println("FAIL medium overflow not rejected")
+        return false
+    }
+    println("PASS nested dielectric stack (Schmidt & Budge 2002, max 8)")
+    return true
+}
+
+func testOpticsAndRecipes() -> bool uses /io/stdout:wo {
+    // Toksvig monotonicity
+    let r0 = selena.SpecularAARoughness(0.2, 0.0, 1.0)
+    let r1 = selena.SpecularAARoughness(0.2, 0.05, 1.0)
+    let r2 = selena.SpecularAARoughness(0.2, 0.25, 1.0)
+    let r3 = selena.SpecularAARoughness(0.2, 10.0, 2.0)
+    guard approxF64(r0, 0.2, 1.0e-12) && r1 > r0 && r2 > r1 && r3 >= r2 && r3 <= 1.0 else {
+        println("FAIL specular AA monotonicity: {} {} {} {}", r0, r1, r2, r3)
+        return false
+    }
+    // Airy thin-film bounds & wavelength interference
+    let tfR = selena.ThinFilmFresnel(0.85, 320.0, 1.45, 1.52, 650.0)
+    let tfG = selena.ThinFilmFresnel(0.85, 320.0, 1.45, 1.52, 550.0)
+    let tfB = selena.ThinFilmFresnel(0.85, 320.0, 1.45, 1.52, 450.0)
+    let tfZero = selena.ThinFilmFresnel(1.0, 0.0, 1.45, 1.5, 550.0)
+    guard tfR >= 0.0 && tfR <= 1.0 && tfG >= 0.0 && tfG <= 1.0 && tfB >= 0.0 && tfB <= 1.0 && approxF64(tfZero, 0.04, 1.0e-4) else {
+        println("FAIL thin film bounds: R={} G={} B={} zero={}", tfR, tfG, tfB, tfZero)
+        return false
+    }
+    guard absF64(tfR - tfB) > 0.005 else {
+        println("FAIL thin film no spectral interference")
+        return false
+    }
+    // Conductor F82 limits
+    let fNorm = selena.ConductorF82Fresnel(1.0, selena.Vec3.{ x: 0.9, y: 0.7, z: 0.3 }, selena.Vec3.{ x: 0.5, y: 0.8, z: 0.9 })
+    let fGraze = selena.ConductorF82Fresnel(0.0, selena.Vec3.{ x: 0.9, y: 0.7, z: 0.3 }, selena.Vec3.{ x: 0.5, y: 0.8, z: 0.9 })
+    let fWhite = selena.ConductorF82Fresnel(0.14285714285714285, selena.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, selena.Vec3.{ x: 1.0, y: 1.0, z: 1.0 })
+    guard vecApprox(fNorm, selena.Vec3.{ x: 0.9, y: 0.7, z: 0.3 }, 1.0e-12) && vecApprox(fGraze, selena.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, 1.0e-12) && vecApprox(fWhite, selena.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, 1.0e-12) else {
+        println("FAIL ConductorF82 limits")
+        return false
+    }
+    // Beer-Lambert transmittance
+    let tr = selena.BeerLambertTransmit(selena.Vec3.{ x: 0.0, y: 1.0, z: 2.0 }, 1.0)
+    guard approxF64(tr.x, 1.0, 1.0e-12) && approxF64(tr.y, trig.ExpF64(-1.0), 1.0e-12) && approxF64(tr.z, trig.ExpF64(-2.0), 1.0e-12) else {
+        println("FAIL BeerLambert")
+        return false
+    }
+    // Hair adapter bridging into FiberScatter
+    let hScatter = selena.OpenPBRHairAdapter(selena.Vec3.{ y: 1.0 }, selena.Vec3.{ z: 1.0 }, selena.Vec3.{ x: 0.6, z: 0.8 }, 0.3, 0.2, 0.25, 0.35, 0.035, 1.55, 0.2)
+    guard trig.IsFiniteF64(hScatter.x) && hScatter.x >= hScatter.z && hScatter.x > 0.0 else {
+        println("FAIL OpenPBRHairAdapter: {} {} {}", hScatter.x, hScatter.y, hScatter.z)
+        return false
+    }
+    // All 24 recipes
+    guard selena.RecipeCount() == 24 else {
+        println("FAIL RecipeCount != 24")
+        return false
+    }
+    for i in 0..24 {
+        let r = selena.RecipeAt(i)
+        guard r.slug.len > 0 && r.family.len > 0 && r.metersPerUnit > 0.0 else {
+            println("FAIL recipe {} invalid", i)
+            return false
+        }
+        let found = selena.FindRecipe(r.slug)
+        guard found != none else {
+            println("FAIL FindRecipe({})", r.slug)
+            return false
+        }
+        for j in 0..i {
+            guard selena.RecipeAt(j).slug != r.slug else {
+                println("FAIL duplicate recipe slug {}", r.slug)
+                return false
+            }
+        }
+    }
+    guard selena.FindRecipe("nonexistent_material") == none else {
+        println("FAIL FindRecipe found nonexistent")
+        return false
+    }
+    println("PASS optics (Toksvig, Airy, F82, Beer-Lambert, HairAdapter) & 24 calibrated recipes")
+    return true
+}
+
+func testHalfExactness() -> bool uses /io/stdout:wo {
+    let cases: [12]f32 = [0.0f32, -0.0f32, 1.0f32, -1.0f32, 0.5f32, 65504.0f32, 6.103515625e-5f32, 5.960464477539063e-8f32, 1.1920928955078125e-7f32, -3.140625f32, 128.0f32, 0.000244140625f32]
+    for v in cases {
+        let h = selena.F32ToHalf(v)
+        let back = selena.HalfToF32(h)
+        guard math.f32_bits(v) == math.f32_bits(back) else {
+            println("FAIL HALF roundtrip {} -> {:#x} -> {}", v, h, back)
+            return false
+        }
+    }
+    // Check subnormal round-to-nearest-even (tie at 0.5 ULP of min subnormal rounds to 0).
+    let halfMinSub = 2.9802322387695313e-8f32
+    guard selena.F32ToHalf(halfMinSub) == 0 else {
+        println("FAIL HALF tie-to-even expected 0")
+        return false
+    }
+    // 1.5 * min subnormal rounds to even (2 * min subnormal = 0x0002).
+    guard selena.F32ToHalf(halfMinSub * 3.0f32) == 2 else {
+        println("FAIL HALF tie-to-even expected 2")
+        return false
+    }
+    // Inf, -Inf, overflow, underflow, NaN
+    let posInf = math.f32_from_bits(0x7f800000u32)
+    let negInf = math.f32_from_bits(0xff800000u32)
+    let qNaN = math.f32_from_bits(0x7fc00123u32)
+    guard selena.F32ToHalf(posInf) == 0x7c00 && selena.F32ToHalf(negInf) == 0xfc00 else {
+        println("FAIL HALF inf")
+        return false
+    }
+    guard math.f32_bits(selena.HalfToF32(0x7c00)) == 0x7f800000u32 && math.f32_bits(selena.HalfToF32(0xfc00)) == 0xff800000u32 else {
+        println("FAIL HALF inf decode")
+        return false
+    }
+    guard selena.F32ToHalf(100000.0f32) == 0x7c00 && selena.F32ToHalf(-100000.0f32) == 0xfc00 else {
+        println("FAIL HALF overflow")
+        return false
+    }
+    guard selena.F32ToHalf(1.0e-10f32) == 0x0000 && selena.F32ToHalf(-1.0e-10f32) == 0x8000 else {
+        println("FAIL HALF underflow")
+        return false
+    }
+    let nanH = selena.F32ToHalf(qNaN)
+    let nanBack = selena.HalfToF32(nanH)
+    guard (nanH & 0x7c00) == 0x7c00 && (nanH & 0x03ff) != 0 && trig.IsNaNF32(nanBack) else {
+        println("FAIL HALF NaN")
+        return false
+    }
+    println("PASS IEEE 754 HALF exactness (0, -0, normals, subnormals, RTE ties, inf, NaN)")
+    return true
+}
+
+func putU16LE(mut buf: []mut u8, off: usize, v: u16) {
+    buf[off] = (v & 0xff) as u8
+    buf[off + 1] = ((v >> 8) & 0xff) as u8
+}
+
+func putU32LE(mut buf: []mut u8, off: usize, v: u32) {
+    buf[off] = (v & 0xff) as u8
+    buf[off + 1] = ((v >> 8) & 0xff) as u8
+    buf[off + 2] = ((v >> 16) & 0xff) as u8
+    buf[off + 3] = ((v >> 24) & 0xff) as u8
+}
+
+func testMultiPartExrAndCrypto() -> bool uses /io/stdout:wo {
+    // Cryptomatte 1.2.0 tests
+    guard selena.MurmurHash3_32(b"", 0) == 0x00000000u32 else {
+        println("FAIL MurmurHash3 empty")
+        return false
+    }
+    let hHello = selena.MurmurHash3_32(b"hello", 0)
+    guard hHello == 0x248bfa47u32 else {
+        println("FAIL MurmurHash3 'hello' got {}", hHello)
+        return false
+    }
+    let edgeHashes: [6]u32 = [0x00000000u32, 0x00000001u32, 0x7f800000u32, 0x7fc00001u32, 0xff800000u32, 0xffffffffu32]
+    for eh in edgeHashes {
+        let fv = selena.CryptoHashToFloat32(eh)
+        guard trig.IsFiniteF32(fv) && !trig.IsNaNF32(fv) && !trig.IsSubnormalF32(fv) && fv != 0.0f32 else {
+            println("FAIL CryptoHashToFloat32 bad float for {}", eh)
+            return false
+        }
+    }
+    let rawIds: [8]f32 = [1.0f32, 2.0f32, 1.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32]
+    let rawCov: [8]f32 = [0.2f32, 0.35f32, 0.25f32, 0.08f32, 0.05f32, 0.04f32, 0.02f32, 0.01f32]
+    let top6 = selena.CryptoTopK(rawIds[..], rawCov[..])
+    guard top6.count == 6 && top6.entries[0].id == 1.0f32 && math.abs((top6.entries[0].coverage - 0.45f32) as f64) < 1.0e-5 && top6.entries[1].id == 2.0f32 else {
+        println("FAIL CryptoTopK merge/sort")
+        return false
+    }
+    let cryptoNames: [2]str = ["hero_vase", "oak_table"]
+    var keyBuf: [256]u8
+    var manifestBuf: [512]u8
+    var cryptoAttrs: [4]selena.ExrStringAttr
+    let nAttrsRes = selena.CryptoFormatHeaders("CryptoObject", cryptoNames[..], keyBuf[..], manifestBuf[..], cryptoAttrs[..])
+    guard nAttrsRes.err == 0 && nAttrsRes.val == 4 else {
+        println("FAIL CryptoFormatHeaders")
+        return false
+    }
+    guard cryptoAttrs[0].name.starts_with("cryptomatte/") && cryptoAttrs[0].name.ends_with("/name") && cryptoAttrs[3].name.ends_with("/manifest") && cryptoAttrs[3].value.starts_with("{\"hero_vase\":\"") else {
+        println("FAIL CryptoFormatHeaders content: {} {}", cryptoAttrs[0].name, cryptoAttrs[3].value)
+        return false
+    }
+    println("PASS Cryptomatte 1.2.0 (MurmurHash3_32, float32 IDs, Top-6 rank, manifest)")
+    // Multi-part OpenEXR 2.0+ round-trip:
+    // Part 0: beauty (HALF RGBA-ish B,G,R, ZIP, 20x18)
+    // Part 1: mixed  (HALF A, FLOAT B, UINT id, ZIP, 16x17)
+    // Part 2: deep   (deepscanline FLOAT A, Z, ZIP, 8x6, variable sample counts)
+    let beautyChs: [3]selena.ExrChannelSpec = [selena.ExrChannelSpec.{ name: "B", pixelType: selena.EXR_HALF, pLinear: 0, xSampling: 1, ySampling: 1 }, selena.ExrChannelSpec.{ name: "G", pixelType: selena.EXR_HALF, pLinear: 0, xSampling: 1, ySampling: 1 }, selena.ExrChannelSpec.{ name: "R", pixelType: selena.EXR_HALF, pLinear: 0, xSampling: 1, ySampling: 1 }]
+    let mixedChs: [3]selena.ExrChannelSpec = [selena.ExrChannelSpec.{ name: "A", pixelType: selena.EXR_HALF, pLinear: 0, xSampling: 1, ySampling: 1 }, selena.ExrChannelSpec.{ name: "B", pixelType: selena.EXR_FLOAT, pLinear: 0, xSampling: 1, ySampling: 1 }, selena.ExrChannelSpec.{ name: "id", pixelType: selena.EXR_UINT, pLinear: 0, xSampling: 1, ySampling: 1 }]
+    let deepChs: [2]selena.ExrChannelSpec = [selena.ExrChannelSpec.{ name: "A", pixelType: selena.EXR_FLOAT, pLinear: 0, xSampling: 1, ySampling: 1 }, selena.ExrChannelSpec.{ name: "Z", pixelType: selena.EXR_FLOAT, pLinear: 0, xSampling: 1, ySampling: 1 }]
+    var beautyPixels: [2160]u8 // 20 * 18 * 6
+    for y in 0..18 {
+        let rowOff = y * 20 * 6
+        for c in 0..3 {
+            for x in 0..20 {
+                let v = ((x + y * 2 + c * 5) as f32) * 0.125f32
+                putU16LE(beautyPixels[..], rowOff + c * 40 + x * 2, selena.F32ToHalf(v))
+            }
+        }
+    }
+    var mixedPixels: [2720]u8 // 16 * 17 * (2 + 4 + 4) = 2720
+    for y in 0..17 {
+        let rowOff = y * 16 * 10
+        for x in 0..16 {
+            putU16LE(mixedPixels[..], rowOff + x * 2, selena.F32ToHalf(((x + y) as f32) * 0.03125f32))
+            putU32LE(mixedPixels[..], rowOff + 32 + x * 4, math.f32_bits(((y * 16 + x) as f32) * 0.5f32))
+            putU32LE(mixedPixels[..], rowOff + 96 + x * 4, ((y * 100 + x) % 5) as u32)
+        }
+    }
+    var deepCounts: [48]u32 // 8 * 6
+    var totalDeepSamples: usize = 0
+    for i in 0..48 {
+        let c = (i % 4) as u32
+        deepCounts[i] = c
+        totalDeepSamples += c as usize
+    }
+    var deepSamples: [576]u8 // max 72 samples * 8 bytes = 576
+    var sOff: usize = 0
+    for y in 0..6 {
+        var rowN: usize = 0
+        for x in 0..8 {
+            rowN += deepCounts[y * 8 + x] as usize
+        }
+        for s in 0..rowN {
+            putU32LE(deepSamples[..], sOff + s * 4, math.f32_bits(0.25f32 + (s as f32) * 0.1f32))
+            putU32LE(deepSamples[..], sOff + rowN * 4 + s * 4, math.f32_bits(1.0f32 + (y as f32) + (s as f32) * 0.5f32))
+        }
+        sOff += rowN * 8
+    }
+    let parts: [3]selena.ExrPartSpec = [selena.ExrPartSpec.{ name: "beauty", kind: "scanlineimage", width: 20, height: 18, compression: selena.EXR_COMPRESSION_ZIP, channels: beautyChs[..], attrs: cryptoAttrs[..] }, selena.ExrPartSpec.{ name: "mixed", kind: "scanlineimage", width: 16, height: 17, compression: selena.EXR_COMPRESSION_ZIP, channels: mixedChs[..], attrs: [] }, selena.ExrPartSpec.{ name: "deep", kind: "deepscanline", width: 8, height: 6, compression: selena.EXR_COMPRESSION_ZIP, channels: deepChs[..], attrs: [] }]
+    let payloads: [3]selena.ExrPartPayload = [selena.ExrPartPayload.{ isDeep: false, pixels: beautyPixels[..], deepCounts: [], deepSamples: [] }, selena.ExrPartPayload.{ isDeep: false, pixels: mixedPixels[..], deepCounts: [], deepSamples: [] }, selena.ExrPartPayload.{ isDeep: true, pixels: [], deepCounts: deepCounts[..], deepSamples: deepSamples[..sOff] }]
+    var exrBuf: [32768]u8
+    var scratch: [16384]u8
+    let encRes = selena.ExrEncodeMultiPart(parts[..], payloads[..], exrBuf[..], scratch[..])
+    guard encRes.err == 0 else {
+        println("FAIL ExrEncodeMultiPart err={}", encRes.err)
+        return false
+    }
+    let exrBytes = exrBuf[..encRes.val]
+    let rawTotal = beautyPixels.len + mixedPixels.len + sOff
+    guard exrBytes.len < rawTotal + 512 else {
+        println("FAIL EXR ZIP did not compress reasonably: {} vs raw {}", exrBytes.len, rawTotal)
+        return false
+    }
+    let hdrRes = selena.ExrInspectMultiPart(exrBytes)
+    guard hdrRes.err == 0 && hdrRes.val.partCount == 3 && hdrRes.val.isMultiPart && hdrRes.val.hasDeep else {
+        println("FAIL ExrInspectMultiPart")
+        return false
+    }
+    // Verify Part 0 round-trip
+    var beautyOut: [2160]u8
+    let d0 = selena.ExrDecodeScanlinePart(exrBytes, 0, beautyOut[..], scratch[..])
+    guard d0.err == 0 && d0.val == beautyPixels.len else {
+        println("FAIL ExrDecodeScanlinePart(0) err={}", d0.err)
+        return false
+    }
+    for i in 0..beautyPixels.len {
+        guard beautyOut[i] == beautyPixels[i] else {
+            println("FAIL beauty byte mismatch at {}", i)
+            return false
+        }
+    }
+    // Verify Part 1 round-trip (HALF + FLOAT + UINT)
+    var mixedOut: [2720]u8
+    let d1 = selena.ExrDecodeScanlinePart(exrBytes, 1, mixedOut[..], scratch[..])
+    guard d1.err == 0 && d1.val == mixedPixels.len else {
+        println("FAIL ExrDecodeScanlinePart(1) err={}", d1.err)
+        return false
+    }
+    for i in 0..mixedPixels.len {
+        guard mixedOut[i] == mixedPixels[i] else {
+            println("FAIL mixed byte mismatch at {}", i)
+            return false
+        }
+    }
+    // Verify Part 2 (deepscanline) round-trip
+    var deepCountsOut: [48]u32
+    var deepSamplesOut: [576]u8
+    let d2 = selena.ExrDecodeDeepPart(exrBytes, 2, deepCountsOut[..], deepSamplesOut[..], scratch[..])
+    guard d2.err == 0 && d2.val == sOff else {
+        println("FAIL ExrDecodeDeepPart(2) err={} val={} expect={}", d2.err, d2.val, sOff)
+        return false
+    }
+    for i in 0..48 {
+        guard deepCountsOut[i] == deepCounts[i] else {
+            println("FAIL deep count mismatch at {}", i)
+            return false
+        }
+    }
+    for i in 0..sOff {
+        guard deepSamplesOut[i] == deepSamples[i] else {
+            println("FAIL deep sample byte mismatch at {}", i)
+            return false
+        }
+    }
+    println("PASS multi-part EXR 2.0+ ZIP round-trip (beauty HALF, mixed HALF+FLOAT+UINT, deepscanline): encoded={}B raw={}B", exrBytes.len, rawTotal)
+    return true
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    if !testFurnace() {
+        return 1
+    }
+    if !testMcConsistency() {
+        return 2
+    }
+    if !testMediumStack() {
+        return 3
+    }
+    if !testOpticsAndRecipes() {
+        return 4
+    }
+    if !testHalfExactness() {
+        return 5
+    }
+    if !testMultiPartExrAndCrypto() {
+        return 6
+    }
+    println("PASS test_kudac_openpbr_exr: all OpenPBR 1.1.1 & Studio EXR checks passed")
+    return 0
+}

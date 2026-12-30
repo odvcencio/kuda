@@ -1,0 +1,184 @@
+pkg selena_compiler
+
+const (
+    ClosureMaxNodes: usize = 64
+    ClosureMaxFlat: usize = 64
+    ClosureFlagNone: u32 = 0
+    ClosureFlagDiff: u32 = 1
+    ClosureFlagDynamic: u32 = 2
+)
+
+enum ClosureOp : u8 {
+    Diffuse,
+    Ggx,
+    Conductor,
+    Dielectric,
+    Sheen,
+    Subsurface,
+    Hair,
+    Phase,
+    Emission,
+    Mix,
+    Layer,
+    Add,
+    Scale,
+}
+
+struct ClosureNode {
+    op: ClosureOp,
+    childA: u32,
+    childB: u32,
+    weightVal: u32,
+    weightIsConst: bool,
+    weightConst: f32,
+    params: [4]u32,
+    paramCount: u8,
+    flags: u32,
+    live: bool,
+}
+
+struct ClosureGraph {
+    nodes: [64]ClosureNode,
+    count: u32,
+}
+
+struct MaterialProgram {
+    surface: u32,
+    emission: u32,
+    opacity: u32,
+    displacement: u32,
+}
+
+struct FlatLobe {
+    op: ClosureOp,
+    nodeIdx: u32,
+    weightScale: f32,
+    dynamicWeight: bool,
+    diffMarked: bool,
+    weightVal: u32,
+    params: [4]u32,
+    paramCount: u8,
+    slot: u8,
+}
+
+struct FlatClosure {
+    lobes: [64]FlatLobe,
+    count: u32,
+    prunedCount: u32,
+}
+
+func ClosureReset(g: &mut ClosureGraph) {
+    g.count = 0
+}
+
+func ClosureAddNode(g: &mut ClosureGraph, n: ClosureNode) -> ?u32 {
+    guard (g.count as usize) < ClosureMaxNodes else {
+        return none
+    }
+    let id = g.count
+    g.nodes[id as usize] = n
+    g.count += 1
+    return some(id)
+}
+
+func closureIsLockedLive(n: &ClosureNode) -> bool {
+    return (n.flags & (ClosureFlagDiff | ClosureFlagDynamic)) != 0 || !n.weightIsConst
+}
+
+func closureIsZero(n: &ClosureNode) -> bool {
+    return n.weightIsConst && n.weightConst == 0.0f32 && (n.flags & (ClosureFlagDiff | ClosureFlagDynamic)) == 0
+}
+
+func closureIsOne(n: &ClosureNode) -> bool {
+    return n.weightIsConst && n.weightConst == 1.0f32 && (n.flags & (ClosureFlagDiff | ClosureFlagDynamic)) == 0
+}
+
+func flattenNode(g: &mut ClosureGraph, idx: u32, slot: u8, scale: f32, dynW: bool, diffW: bool, out: &mut FlatClosure, depth: u32) -> bool {
+    if idx == SirNoRef {
+        return true
+    }
+    guard idx < g.count && depth < 32 else {
+        return false
+    }
+    let n = g.nodes[idx as usize]
+    let nodeDiff = (n.flags & ClosureFlagDiff) != 0
+    let nodeDyn = (n.flags & ClosureFlagDynamic) != 0 || !n.weightIsConst
+    let effDiff = diffW || nodeDiff
+    let effDyn = dynW || nodeDyn
+    if n.op == ClosureOp.Scale {
+        if closureIsZero(&n) {
+            out.prunedCount += 1
+            return true
+        }
+        var nextScale = scale
+        if n.weightIsConst && !nodeDiff && !nodeDyn {
+            nextScale = scale * n.weightConst
+        }
+        g.nodes[idx as usize].live = true
+        return flattenNode(g, n.childA, slot, nextScale, effDyn, effDiff, out, depth + 1)
+    }
+    if n.op == ClosureOp.Add {
+        g.nodes[idx as usize].live = true
+        return flattenNode(g, n.childA, slot, scale, dynW, diffW, out, depth + 1) && flattenNode(g, n.childB, slot, scale, dynW, diffW, out, depth + 1)
+    }
+    if n.op == ClosureOp.Mix {
+        if closureIsZero(&n) {
+            out.prunedCount += 1
+            g.nodes[idx as usize].live = true
+            return flattenNode(g, n.childA, slot, scale, dynW, diffW, out, depth + 1)
+        }
+        if closureIsOne(&n) {
+            out.prunedCount += 1
+            g.nodes[idx as usize].live = true
+            return flattenNode(g, n.childB, slot, scale, dynW, diffW, out, depth + 1)
+        }
+        var scaleA = scale
+        var scaleB = scale
+        if !effDyn && !effDiff && n.weightIsConst {
+            scaleA = scale * (1.0f32 - n.weightConst)
+            scaleB = scale * n.weightConst
+        }
+        g.nodes[idx as usize].live = true
+        return flattenNode(g, n.childA, slot, scaleA, effDyn, effDiff, out, depth + 1) && flattenNode(g, n.childB, slot, scaleB, effDyn, effDiff, out, depth + 1)
+    }
+    if n.op == ClosureOp.Layer {
+        if closureIsZero(&n) {
+            out.prunedCount += 1
+            g.nodes[idx as usize].live = true
+            return flattenNode(g, n.childB, slot, scale, dynW, diffW, out, depth + 1)
+        }
+        var topScale = scale
+        if !effDyn && !effDiff && n.weightIsConst {
+            topScale = scale * n.weightConst
+        }
+        g.nodes[idx as usize].live = true
+        return flattenNode(g, n.childA, slot, topScale, effDyn, effDiff, out, depth + 1) && flattenNode(g, n.childB, slot, scale, dynW, diffW, out, depth + 1)
+    }
+    // Leaf BSDF/emission/phase lobe.
+    if closureIsZero(&n) || (scale == 0.0f32 && !effDyn && !effDiff) {
+        out.prunedCount += 1
+        return true
+    }
+    guard (out.count as usize) < ClosureMaxFlat else {
+        return false
+    }
+    var lobeScale = scale
+    if n.weightIsConst && !nodeDiff && !nodeDyn {
+        lobeScale = scale * n.weightConst
+    }
+    g.nodes[idx as usize].live = true
+    out.lobes[out.count as usize] = FlatLobe.{ op: n.op, nodeIdx: idx, weightScale: lobeScale, dynamicWeight: effDyn, diffMarked: effDiff, weightVal: n.weightVal, params: n.params, paramCount: n.paramCount, slot: slot }
+    out.count += 1
+    return true
+}
+
+// Compile-time dead-lobe pruning & flattening into a flat zero-branch lobe list.
+// Constant 0.0 weights prune entire subtrees unless dynamic or differentiable.
+func FlattenClosures(g: &mut ClosureGraph, prog: MaterialProgram, out: &mut FlatClosure) -> bool {
+    out.count = 0
+    out.prunedCount = 0
+    for i in 0..g.count as usize {
+        g.nodes[i].live = false
+    }
+    return flattenNode(g, prog.surface, 0, 1.0f32, false, false, out, 0) && flattenNode(g, prog.emission, 1, 1.0f32, false, false, out, 0) && flattenNode(g, prog.opacity, 2, 1.0f32, false, false, out, 0) && flattenNode(g, prog.displacement, 3, 1.0f32, false, false, out, 0)
+}

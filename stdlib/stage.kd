@@ -1,0 +1,1457 @@
+// Layered non-destructive USD-style scene stage and programmatic --set control
+// engine. Layers are ordered weakest to strongest. Resolution is iterative,
+// fixed-capacity, and zero-allocation using caller-owned FlatStage/StageScratch.
+pkg std.stage
+
+import std.math as dmath
+
+const (
+    ByteSlash: u8 = 47
+    ByteDot: u8 = 46
+    ByteEq: u8 = 61
+    ByteComma: u8 = 44
+    ByteColon: u8 = 58
+    ByteUnderscore: u8 = 95
+    ByteMinus: u8 = 45
+    BytePlus: u8 = 43
+    ByteZero: u8 = 48
+    ByteNine: u8 = 57
+    ByteUpperA: u8 = 65
+    ByteUpperZ: u8 = 90
+    ByteLowerA: u8 = 97
+    ByteLowerZ: u8 = 122
+    ByteLowerE: u8 = 101
+    ByteUpperE: u8 = 69
+    ByteQuote: u8 = 34
+    ByteBackslash: u8 = 92
+    ByteSpace: u8 = 32
+    ByteTab: u8 = 9
+    ByteNewline: u8 = 10
+    ByteCR: u8 = 13
+    DomainGeo: u32 = 1
+    DomainSim: u32 = 2
+    DomainLook: u32 = 4
+    DomainCamera: u32 = 8
+    DomainPost: u32 = 16
+    DomainAudio: u32 = 32
+    DomainAll: u32 = 63
+    MaxStagePrims: usize = 64
+    MaxFlatAttrs: usize = 256
+    MaxRefsDepth: usize = 16
+    MaxVariantSelects: usize = 32
+    MaxInstances: usize = 32
+)
+
+enum AttrKind : u8 {
+    None,
+    Bool,
+    Int,
+    Float,
+    Vec2,
+    Vec3,
+    Vec4,
+    Mat4,
+    Color3,
+    String,
+    AssetPath,
+    ValueBlock,
+}
+
+enum ParamDomain : u8 {
+    Geo,
+    Sim,
+    Look,
+    Camera,
+    Post,
+    Audio,
+    All,
+}
+
+enum ArcKind : u8 {
+    Local,
+    Sublayer,
+    Reference,
+    Variant,
+    Prototype,
+    Override,
+}
+
+enum StageStatus : u8 {
+    Ok,
+    InvalidLayer,
+    InvalidPath,
+    InvalidAttr,
+    InvalidValue,
+    ReferenceCycle,
+    MissingReference,
+    Overflow,
+    InvalidTime,
+}
+
+enum OverrideErr : u8 {
+    None,
+    Syntax,
+    UnknownParam,
+    InvalidUnit,
+    UnitMismatch,
+    InvalidValue,
+    OutOfRange,
+    InvalidChoice,
+    BufferTooShort,
+}
+
+struct AttrValue {
+    kind: AttrKind,
+    domain: ParamDomain,
+    b: bool,
+    i: i64,
+    f: f64,
+    v2: [2]f64,
+    v3: [3]f64,
+    v4: [4]f64,
+    m4: [16]f64,
+    s: str,
+}
+
+struct Origin {
+    layer: str,
+    prim: str,
+    arc: ArcKind,
+    variantSet: str,
+    variant: str,
+}
+
+struct AttrOpinion {
+    prim: str,
+    name: str,
+    value: AttrValue,
+    hasDefault: bool,
+    floatSamples: []FloatSample,
+    vec3Samples: []Vec3Sample,
+    quatSamples: []QuatSample,
+    hasSamples: bool,
+    sampleKind: AttrKind,
+    arc: ArcKind,
+    variantSet: str,
+    variant: str,
+}
+
+struct ReferenceArc {
+    prim: str,
+    targetPrim: str,
+    targetLayer: str,
+}
+
+struct VariantSelect {
+    prim: str,
+    set: str,
+    selected: str,
+}
+
+struct InstanceBinding {
+    instancePath: str,
+    prototypePath: str,
+}
+
+struct StageLayer {
+    name: str,
+    isOverride: bool,
+    opinions: []AttrOpinion,
+    references: []ReferenceArc,
+    variants: []VariantSelect,
+    instances: []InstanceBinding,
+}
+
+struct FlatPrim {
+    path: str,
+    prototypePath: str,
+    isInstance: bool,
+}
+
+struct FlatAttr {
+    prim: str,
+    name: str,
+    value: AttrValue,
+    origin: Origin,
+    blocked: bool,
+    fromTimeSample: bool,
+}
+
+struct FlatStage {
+    prims: [MaxStagePrims]FlatPrim,
+    primCount: usize,
+    attrs: [MaxFlatAttrs]FlatAttr,
+    attrCount: usize,
+    time: TimeCode,
+    status: StageStatus,
+    problemLayer: str,
+    problemPrim: str,
+    problemAttr: str,
+}
+
+struct StageScratch {
+    visitedPrims: [MaxRefsDepth]str,
+    visitedLayers: [MaxRefsDepth]str,
+    visitedCount: usize,
+    varSets: [MaxVariantSelects]str,
+    varChoices: [MaxVariantSelects]str,
+    varCount: usize,
+    seenNames: [MaxFlatAttrs]str,
+    seenCount: usize,
+    instPaths: [MaxInstances]str,
+    protoPaths: [MaxInstances]str,
+    instCount: usize,
+}
+
+struct ParamSpec {
+    path: str,
+    kind: AttrKind,
+    domain: ParamDomain,
+    unit: str,
+    hasRange: bool,
+    minVal: f64,
+    maxVal: f64,
+    choices: []str,
+    help: str,
+}
+
+struct ParsedOverride {
+    path: str,
+    prim: str,
+    attr: str,
+    value: AttrValue,
+    rawUnit: str,
+    canonicalUnit: str,
+    specIndex: usize,
+}
+
+@assert_fact(allocates == none)
+func DomainBit(domain: ParamDomain) -> u32 {
+    return match domain {
+        .Geo => DomainGeo,
+        .Sim => DomainSim,
+        .Look => DomainLook,
+        .Camera => DomainCamera,
+        .Post => DomainPost,
+        .Audio => DomainAudio,
+        .All => DomainAll,
+    }
+}
+
+@assert_fact(allocates == none)
+func AttrBool(v: bool, domain: ParamDomain) -> AttrValue {
+    return AttrValue.{ kind: AttrKind.Bool, domain: domain, b: v }
+}
+
+@assert_fact(allocates == none)
+func AttrInt(v: i64, domain: ParamDomain) -> AttrValue {
+    return AttrValue.{ kind: AttrKind.Int, domain: domain, i: v }
+}
+
+@assert_fact(allocates == none)
+func AttrFloat(v: f64, domain: ParamDomain) -> AttrValue {
+    return AttrValue.{ kind: AttrKind.Float, domain: domain, f: v }
+}
+
+@assert_fact(allocates == none)
+func AttrVec2(x: f64, y: f64, domain: ParamDomain) -> AttrValue {
+    return AttrValue.{ kind: AttrKind.Vec2, domain: domain, v2: [x, y] }
+}
+
+@assert_fact(allocates == none)
+func AttrVec3(x: f64, y: f64, z: f64, domain: ParamDomain) -> AttrValue {
+    return AttrValue.{ kind: AttrKind.Vec3, domain: domain, v3: [x, y, z] }
+}
+
+@assert_fact(allocates == none)
+func AttrVec4(x: f64, y: f64, z: f64, w: f64, domain: ParamDomain) -> AttrValue {
+    return AttrValue.{ kind: AttrKind.Vec4, domain: domain, v4: [x, y, z, w] }
+}
+
+@assert_fact(allocates == none)
+func AttrColor3(r: f64, g: f64, b: f64, domain: ParamDomain) -> AttrValue {
+    return AttrValue.{ kind: AttrKind.Color3, domain: domain, v3: [r, g, b] }
+}
+
+@assert_fact(allocates == none)
+func AttrString(v: str, domain: ParamDomain) -> AttrValue {
+    return AttrValue.{ kind: AttrKind.String, domain: domain, s: v }
+}
+
+@assert_fact(allocates == none)
+func AttrAssetPath(v: str, domain: ParamDomain) -> AttrValue {
+    return AttrValue.{ kind: AttrKind.AssetPath, domain: domain, s: v }
+}
+
+@assert_fact(allocates == none)
+func AttrValueBlock(domain: ParamDomain) -> AttrValue {
+    return AttrValue.{ kind: AttrKind.ValueBlock, domain: domain }
+}
+
+@assert_fact(allocates == none)
+func f64SameBits(a: f64, b: f64) -> bool {
+    return math.f64_bits(a) == math.f64_bits(b)
+}
+
+@assert_fact(allocates == none)
+func mat4SameBits(a: &[16]f64, b: &[16]f64) -> bool {
+    for i in 0..16 {
+        if !f64SameBits(a[i], b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+@assert_fact(allocates == none)
+func mat4Finite(m: &[16]f64) -> bool {
+    for i in 0..16 {
+        if !dmath.IsFiniteF64(m[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+@assert_fact(allocates == none)
+func AttrValueEquals(a: &AttrValue, b: &AttrValue) -> bool {
+    if a.kind != b.kind || a.domain != b.domain {
+        return false
+    }
+    return match a.kind {
+        .None | .ValueBlock => true,
+        .Bool => a.b == b.b,
+        .Int => a.i == b.i,
+        .Float => f64SameBits(a.f, b.f),
+        .Vec2 => f64SameBits(a.v2[0], b.v2[0]) && f64SameBits(a.v2[1], b.v2[1]),
+        .Vec3 | .Color3 => f64SameBits(a.v3[0], b.v3[0]) && f64SameBits(a.v3[1], b.v3[1]) && f64SameBits(a.v3[2], b.v3[2]),
+        .Vec4 => f64SameBits(a.v4[0], b.v4[0]) && f64SameBits(a.v4[1], b.v4[1]) && f64SameBits(a.v4[2], b.v4[2]) && f64SameBits(a.v4[3], b.v4[3]),
+        .Mat4 => mat4SameBits(&a.m4, &b.m4),
+        .String | .AssetPath => a.s == b.s,
+    }
+}
+
+@assert_fact(allocates == none)
+func isIdentStart(c: u8) -> bool {
+    return (c >= ByteUpperA && c <= ByteUpperZ) || (c >= ByteLowerA && c <= ByteLowerZ) || c == ByteUnderscore
+}
+
+@assert_fact(allocates == none)
+func isIdentCont(c: u8) -> bool {
+    return isIdentStart(c) || (c >= ByteZero && c <= ByteNine)
+}
+
+@assert_fact(allocates == none)
+func validIdentifiers(text: str, first: usize, sep: u8) -> bool {
+    var start = true
+    for i in first..text.len {
+        let c = text[i]
+        if c == sep {
+            if start {
+                return false
+            }
+            start = true
+        } else if start {
+            if !isIdentStart(c) {
+                return false
+            }
+            start = false
+        } else if !isIdentCont(c) {
+            return false
+        }
+    }
+    return !start
+}
+
+// Strict ASCII USD-style prim path: /Set/Hero/Cup.
+@assert_fact(allocates == none)
+func ValidPrimPath(path: str) -> bool {
+    return path.len >= 2 && path[0] == ByteSlash && validIdentifiers(path, 1, ByteSlash)
+}
+
+// Strict ASCII attribute name with optional colon namespaces (e.g. coat_roughness).
+@assert_fact(allocates == none)
+func ValidAttrName(name: str) -> bool {
+    return name.len > 0 && validIdentifiers(name, 0, ByteColon)
+}
+
+@assert_fact(allocates == none)
+func SplitPrimAttr(spec: str) -> ?(str, str) {
+    var dot = spec.len
+    for i in 0..spec.len {
+        if spec[i] == ByteDot {
+            if dot != spec.len {
+                return none
+            }
+            dot = i
+        }
+    }
+    guard dot > 0 && dot + 1 < spec.len else {
+        return none
+    }
+    let prim = spec[0..dot]
+    let attr = spec[dot + 1..spec.len]
+    guard ValidPrimPath(prim) && ValidAttrName(attr) else {
+        return none
+    }
+    return some((prim, attr))
+}
+
+@assert_fact(allocates == none)
+func findLayerIndex(layers: []StageLayer, name: str) -> usize {
+    for i in 0..layers.len {
+        if layers[i].name == name {
+            return i
+        }
+    }
+    return layers.len
+}
+
+@assert_fact(allocates == none)
+func checkValueFinite(v: &AttrValue) -> bool {
+    return match v.kind {
+        .None | .Bool | .Int | .String | .AssetPath | .ValueBlock => true,
+        .Float => dmath.IsFiniteF64(v.f),
+        .Vec2 => dmath.IsFiniteF64(v.v2[0]) && dmath.IsFiniteF64(v.v2[1]),
+        .Vec3 | .Color3 => dmath.IsFiniteF64(v.v3[0]) && dmath.IsFiniteF64(v.v3[1]) && dmath.IsFiniteF64(v.v3[2]),
+        .Vec4 => dmath.IsFiniteF64(v.v4[0]) && dmath.IsFiniteF64(v.v4[1]) && dmath.IsFiniteF64(v.v4[2]) && dmath.IsFiniteF64(v.v4[3]),
+        .Mat4 => mat4Finite(&v.m4),
+    }
+}
+
+@assert_fact(allocates == none)
+func addPrim(mut out: &mut FlatStage, path: str) -> bool {
+    for i in 0..out.primCount {
+        if out.prims[i].path == path {
+            return true
+        }
+    }
+    guard out.primCount < MaxStagePrims else {
+        return false
+    }
+    out.prims[out.primCount] = FlatPrim.{ path: path }
+    out.primCount += 1
+    return true
+}
+
+@assert_fact(allocates == none)
+func findInstanceBinding(scratch: &StageScratch, instPath: str) -> ?str {
+    for i in 0..scratch.instCount {
+        if scratch.instPaths[i] == instPath {
+            return some(scratch.protoPaths[i])
+        }
+    }
+    return none
+}
+
+@assert_fact(allocates == none)
+func collectVariantSelections(layers: []StageLayer, prim: str, mut scratch: &mut StageScratch) {
+    scratch.varCount = 0
+    // Strongest to weakest: first selection for a given set name wins.
+    var li = layers.len
+    while li > 0 {
+        li -= 1
+        let layer = &layers[li]
+        for j in 0..layer.variants.len {
+            let vs = &layer.variants[j]
+            if vs.prim != prim {
+                continue
+            }
+            var exists = false
+            for k in 0..scratch.varCount {
+                if scratch.varSets[k] == vs.set {
+                    exists = true
+                    break
+                }
+            }
+            if !exists && scratch.varCount < MaxVariantSelects {
+                scratch.varSets[scratch.varCount] = vs.set
+                scratch.varChoices[scratch.varCount] = vs.selected
+                scratch.varCount += 1
+            }
+        }
+    }
+}
+
+@assert_fact(allocates == none)
+func variantMatches(scratch: &StageScratch, set: str, variant: str) -> bool {
+    for i in 0..scratch.varCount {
+        if scratch.varSets[i] == set && scratch.varChoices[i] == variant {
+            return true
+        }
+    }
+    return false
+}
+
+@assert_fact(allocates == none)
+func addSeenName(mut scratch: &mut StageScratch, name: str) -> bool {
+    for i in 0..scratch.seenCount {
+        if scratch.seenNames[i] == name {
+            return true
+        }
+    }
+    guard scratch.seenCount < MaxFlatAttrs else {
+        return false
+    }
+    scratch.seenNames[scratch.seenCount] = name
+    scratch.seenCount += 1
+    return true
+}
+
+@assert_fact(allocates == none)
+func opinionArc(layer: &StageLayer, layerIdx: usize, layerCount: usize, op: &AttrOpinion, activeArc: ArcKind) -> ArcKind {
+    if activeArc == ArcKind.Reference {
+        return ArcKind.Reference
+    }
+    if activeArc == ArcKind.Prototype {
+        return ArcKind.Prototype
+    }
+    if op.variantSet.len > 0 {
+        return ArcKind.Variant
+    }
+    if layer.isOverride || op.arc == ArcKind.Override {
+        return ArcKind.Override
+    }
+    if op.arc != ArcKind.Local {
+        return op.arc
+    }
+    if layerIdx + 1 == layerCount {
+        return ArcKind.Local
+    }
+    return ArcKind.Sublayer
+}
+
+@assert_fact(allocates == none)
+func evalOpinionSample(op: &AttrOpinion, time: TimeCode) -> AttrValue {
+    var v = AttrValue.{ kind: op.sampleKind, domain: op.value.domain }
+    if op.sampleKind == AttrKind.Float {
+        v.f = EvalFloatTrack(op.floatSamples, time, op.value.f)
+    } else if op.sampleKind == AttrKind.Vec3 {
+        let fallback = Vec3.{ x: op.value.v3[0], y: op.value.v3[1], z: op.value.v3[2] }
+        let s = EvalVec3Track(op.vec3Samples, time, fallback)
+        v.v3 = [s.x, s.y, s.z]
+        if op.value.kind == AttrKind.Color3 {
+            v.kind = AttrKind.Color3
+        }
+    } else if op.sampleKind == AttrKind.Vec4 {
+        let fallback = Quat.{ x: op.value.v4[0], y: op.value.v4[1], z: op.value.v4[2], w: op.value.v4[3] }
+        let q = EvalQuatTrack(op.quatSamples, time, fallback)
+        v.v4 = [q.x, q.y, q.z, q.w]
+    }
+    return v
+}
+
+// Resolve a single attribute on (prim, name) within a specific layer range
+// [0..layerLimit] (restricted to one layer when singleLayer is true).
+// Follows USD rule:
+// - ValueBlock explicitly un-authors and stops weaker layers.
+// - Stronger time sample wins over weaker layers.
+// - Stronger default wins and MASKS weaker layers' time samples.
+// - Within a single opinion, time samples win over default.
+@assert_fact(allocates == none)
+func resolveAttrInPrim(layers: []StageLayer, singleLayer: bool, targetLayerIdx: usize, prim: str, attrName: str, time: TimeCode, activeArc: ArcKind, variantPass: bool, scratch: &StageScratch, mut outAttr: &mut FlatAttr) -> bool {
+    var li = if singleLayer {
+        targetLayerIdx + 1
+    } else {
+        layers.len
+    }
+    let minLayer = if singleLayer {
+        targetLayerIdx
+    } else {
+        0usize
+    }
+    while li > minLayer {
+        li -= 1
+        let layer = &layers[li]
+        for j in 0..layer.opinions.len {
+            let op = &layer.opinions[j]
+            if op.prim != prim || op.name != attrName {
+                continue
+            }
+            if !variantPass {
+                if op.variantSet.len > 0 {
+                    continue
+                }
+            } else {
+                if op.variantSet.len == 0 || !variantMatches(scratch, op.variantSet, op.variant) {
+                    continue
+                }
+            }
+            let arc = opinionArc(layer, li, layers.len, op, activeArc)
+            let orig = Origin.{ layer: layer.name, prim: prim, arc: arc, variantSet: op.variantSet, variant: op.variant }
+            if op.value.kind == AttrKind.ValueBlock {
+                outAttr.value = op.value
+                outAttr.origin = orig
+                outAttr.blocked = true
+                outAttr.fromTimeSample = false
+                return true
+            }
+            if op.hasSamples {
+                outAttr.value = evalOpinionSample(op, time)
+                outAttr.origin = orig
+                outAttr.blocked = false
+                outAttr.fromTimeSample = true
+                return true
+            }
+            if op.hasDefault {
+                outAttr.value = op.value
+                outAttr.origin = orig
+                outAttr.blocked = false
+                outAttr.fromTimeSample = false
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Find winning ReferenceArc for prim across layers (strongest to weakest).
+@assert_fact(allocates == none)
+func findWinningReference(layers: []StageLayer, singleLayer: bool, targetLayerIdx: usize, prim: str) -> ?ReferenceArc {
+    var li = if singleLayer {
+        targetLayerIdx + 1
+    } else {
+        layers.len
+    }
+    let minLayer = if singleLayer {
+        targetLayerIdx
+    } else {
+        0usize
+    }
+    while li > minLayer {
+        li -= 1
+        let layer = &layers[li]
+        for j in 0..layer.references.len {
+            if layer.references[j].prim == prim {
+                return some(layer.references[j])
+            }
+        }
+    }
+    return none
+}
+
+@assert_fact(allocates == none)
+func failStage(mut out: &mut FlatStage, status: StageStatus, layer: str, prim: str, attr: str) -> StageStatus {
+    out.status = status
+    out.problemLayer = layer
+    out.problemPrim = prim
+    out.problemAttr = attr
+    return status
+}
+
+@assert_fact(allocates == none)
+func validateLayers(layers: []StageLayer, time: TimeCode, mut scratch: &mut StageScratch, mut out: &mut FlatStage) -> StageStatus {
+    guard TimeCodeIsValid(time) else {
+        return failStage(out, StageStatus.InvalidTime, "", "", "")
+    }
+    scratch.instCount = 0
+    for i in 0..layers.len {
+        let layer = &layers[i]
+        guard layer.name.len > 0 else {
+            return failStage(out, StageStatus.InvalidLayer, "", "", "")
+        }
+        for k in 0..i {
+            if layers[k].name == layer.name {
+                return failStage(out, StageStatus.InvalidLayer, layer.name, "", "")
+            }
+        }
+        for j in 0..layer.opinions.len {
+            let op = &layer.opinions[j]
+            guard ValidPrimPath(op.prim) else {
+                return failStage(out, StageStatus.InvalidPath, layer.name, op.prim, op.name)
+            }
+            guard ValidAttrName(op.name) else {
+                return failStage(out, StageStatus.InvalidAttr, layer.name, op.prim, op.name)
+            }
+            if op.hasDefault && !checkValueFinite(&op.value) {
+                return failStage(out, StageStatus.InvalidValue, layer.name, op.prim, op.name)
+            }
+            if !addPrim(out, op.prim) {
+                return failStage(out, StageStatus.Overflow, layer.name, op.prim, op.name)
+            }
+        }
+        for j in 0..layer.references.len {
+            let r = &layer.references[j]
+            guard ValidPrimPath(r.prim) && ValidPrimPath(r.targetPrim) else {
+                return failStage(out, StageStatus.InvalidPath, layer.name, r.prim, r.targetPrim)
+            }
+            if r.targetLayer.len > 0 && findLayerIndex(layers, r.targetLayer) == layers.len {
+                return failStage(out, StageStatus.MissingReference, layer.name, r.prim, r.targetLayer)
+            }
+            if !addPrim(out, r.prim) {
+                return failStage(out, StageStatus.Overflow, layer.name, r.prim, "")
+            }
+        }
+        for j in 0..layer.variants.len {
+            let vs = &layer.variants[j]
+            guard ValidPrimPath(vs.prim) && vs.set.len > 0 && vs.selected.len > 0 else {
+                return failStage(out, StageStatus.InvalidPath, layer.name, vs.prim, vs.set)
+            }
+            if !addPrim(out, vs.prim) {
+                return failStage(out, StageStatus.Overflow, layer.name, vs.prim, "")
+            }
+        }
+        for j in 0..layer.instances.len {
+            let inst = &layer.instances[j]
+            guard ValidPrimPath(inst.instancePath) && ValidPrimPath(inst.prototypePath) else {
+                return failStage(out, StageStatus.InvalidPath, layer.name, inst.instancePath, inst.prototypePath)
+            }
+            if !addPrim(out, inst.instancePath) {
+                return failStage(out, StageStatus.Overflow, layer.name, inst.instancePath, "")
+            }
+        }
+    }
+    // Collect winning instance -> prototype bindings (strongest to weakest).
+    var li = layers.len
+    while li > 0 {
+        li -= 1
+        let layer = &layers[li]
+        for j in 0..layer.instances.len {
+            let inst = &layer.instances[j]
+            var seen = false
+            for k in 0..scratch.instCount {
+                if scratch.instPaths[k] == inst.instancePath {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                guard scratch.instCount < MaxInstances else {
+                    return failStage(out, StageStatus.Overflow, layer.name, inst.instancePath, "")
+                }
+                scratch.instPaths[scratch.instCount] = inst.instancePath
+                scratch.protoPaths[scratch.instCount] = inst.prototypePath
+                scratch.instCount += 1
+            }
+        }
+    }
+    return StageStatus.Ok
+}
+
+// Check reference cycle for a prim starting in (prim, targetLayer).
+@assert_fact(allocates == none)
+func buildRefChain(layers: []StageLayer, startPrim: str, mut scratch: &mut StageScratch, mut out: &mut FlatStage) -> StageStatus {
+    scratch.visitedCount = 0
+    var curPrim = startPrim
+    var curLayer = ""
+    while true {
+        for i in 0..scratch.visitedCount {
+            if scratch.visitedPrims[i] == curPrim && scratch.visitedLayers[i] == curLayer {
+                return failStage(out, StageStatus.ReferenceCycle, curLayer, curPrim, "")
+            }
+        }
+        guard scratch.visitedCount < MaxRefsDepth else {
+            return failStage(out, StageStatus.Overflow, curLayer, curPrim, "")
+        }
+        scratch.visitedPrims[scratch.visitedCount] = curPrim
+        scratch.visitedLayers[scratch.visitedCount] = curLayer
+        scratch.visitedCount += 1
+        let single = curLayer.len > 0
+        var lIdx: usize
+        if single {
+            lIdx = findLayerIndex(layers, curLayer)
+            if lIdx == layers.len {
+                return failStage(out, StageStatus.MissingReference, curLayer, curPrim, "")
+            }
+        }
+        let nextRef = findWinningReference(layers, single, lIdx, curPrim)
+        if !nextRef.has_val {
+            break
+        }
+        let r = nextRef.val
+        curPrim = r.targetPrim
+        curLayer = r.targetLayer
+    }
+    return StageStatus.Ok
+}
+
+@assert_fact(allocates == none)
+func collectAttrNamesForNode(layers: []StageLayer, single: bool, lIdx: usize, prim: str, scratch: &mut StageScratch) -> bool {
+    var li = if single {
+        lIdx + 1
+    } else {
+        layers.len
+    }
+    let minLayer = if single {
+        lIdx
+    } else {
+        0usize
+    }
+    while li > minLayer {
+        li -= 1
+        let layer = &layers[li]
+        for j in 0..layer.opinions.len {
+            let op = &layer.opinions[j]
+            if op.prim != prim {
+                continue
+            }
+            if op.variantSet.len > 0 && !variantMatches(scratch, op.variantSet, op.variant) {
+                continue
+            }
+            if !addSeenName(scratch, op.name) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// Flatten a weakest-to-strongest stack of StageLayers at rational time `time`
+// into caller-owned `out`. Performs zero heap allocation.
+@assert_fact(allocates == none)
+func Flatten(layers: []StageLayer, time: TimeCode, mut scratch: &mut StageScratch, mut out: &mut FlatStage) -> StageStatus {
+    out.primCount = 0
+    out.attrCount = 0
+    out.time = time
+    out.status = StageStatus.Ok
+    out.problemLayer = ""
+    out.problemPrim = ""
+    out.problemAttr = ""
+    let vStatus = validateLayers(layers, time, scratch, out)
+    if vStatus != StageStatus.Ok {
+        return vStatus
+    }
+    for pi in 0..out.primCount {
+        let primPath = out.prims[pi].path
+        let protoOpt = findInstanceBinding(scratch, primPath)
+        if protoOpt.has_val {
+            out.prims[pi].isInstance = true
+            out.prims[pi].prototypePath = protoOpt.val
+        }
+        // Build reference chain for this prim (detecting cycles).
+        let rcStatus = buildRefChain(layers, primPath, scratch, out)
+        if rcStatus != StageStatus.Ok {
+            return rcStatus
+        }
+        // Save ref chain count before iterating names.
+        let refCount = scratch.visitedCount
+        scratch.seenCount = 0
+        // Collect candidate attribute names across ref chain.
+        for ri in 0..refCount {
+            let nodePrim = scratch.visitedPrims[ri]
+            let nodeLayer = scratch.visitedLayers[ri]
+            let single = nodeLayer.len > 0
+            let lIdx = if single {
+                findLayerIndex(layers, nodeLayer)
+            } else {
+                0usize
+            }
+            collectVariantSelections(layers, nodePrim, scratch)
+            if !collectAttrNamesForNode(layers, single, lIdx, nodePrim, scratch) {
+                return failStage(out, StageStatus.Overflow, nodeLayer, nodePrim, "")
+            }
+        }
+        // Also collect candidate attributes from prototype if instanced.
+        if protoOpt.has_val {
+            let protoPrim = protoOpt.val
+            collectVariantSelections(layers, protoPrim, scratch)
+            if !collectAttrNamesForNode(layers, false, 0, protoPrim, scratch) {
+                return failStage(out, StageStatus.Overflow, "", protoPrim, "")
+            }
+        }
+        // Resolve each attribute in LIVRPS order.
+        for ai in 0..scratch.seenCount {
+            let attrName = scratch.seenNames[ai]
+            var resolved = FlatAttr.{ prim: primPath, name: attrName }
+            var found = false
+            for ri in 0..refCount {
+                let nodePrim = scratch.visitedPrims[ri]
+                let nodeLayer = scratch.visitedLayers[ri]
+                let single = nodeLayer.len > 0
+                let lIdx = if single {
+                    findLayerIndex(layers, nodeLayer)
+                } else {
+                    0usize
+                }
+                let baseArc = if ri == 0 {
+                    ArcKind.Local
+                } else {
+                    ArcKind.Reference
+                }
+                collectVariantSelections(layers, nodePrim, scratch)
+                // Direct (Local / Sublayer / Override / Reference) beats Variants.
+                if resolveAttrInPrim(layers, single, lIdx, nodePrim, attrName, time, baseArc, false, scratch, &mut resolved) {
+                    found = true
+                    break
+                }
+                if resolveAttrInPrim(layers, single, lIdx, nodePrim, attrName, time, baseArc, true, scratch, &mut resolved) {
+                    found = true
+                    break
+                }
+            }
+            // Fallback to prototype binding if unresolved on instance.
+            if !found && protoOpt.has_val {
+                let protoPrim = protoOpt.val
+                collectVariantSelections(layers, protoPrim, scratch)
+                if resolveAttrInPrim(layers, false, 0, protoPrim, attrName, time, ArcKind.Prototype, false, scratch, &mut resolved) {
+                    found = true
+                } else if resolveAttrInPrim(layers, false, 0, protoPrim, attrName, time, ArcKind.Prototype, true, scratch, &mut resolved) {
+                    found = true
+                }
+            }
+            if found {
+                guard out.attrCount < MaxFlatAttrs else {
+                    return failStage(out, StageStatus.Overflow, "", primPath, attrName)
+                }
+                out.attrs[out.attrCount] = resolved
+                out.attrCount += 1
+            }
+        }
+    }
+    return StageStatus.Ok
+}
+
+@assert_fact(allocates == none)
+func FindAttr(stage: &FlatStage, prim: str, name: str) -> ?usize {
+    for i in 0..stage.attrCount {
+        if stage.attrs[i].prim == prim && stage.attrs[i].name == name {
+            return some(i)
+        }
+    }
+    return none
+}
+
+// Returns none if the attribute does not exist OR was explicitly un-authored
+// via a stronger layer's ValueBlock.
+@assert_fact(allocates == none)
+func GetAttr(stage: &FlatStage, prim: str, name: str) -> ?FlatAttr {
+    let idx = FindAttr(stage, prim, name)
+    if !idx.has_val {
+        return none
+    }
+    let attr = stage.attrs[idx.val]
+    if attr.blocked {
+        return none
+    }
+    return some(attr)
+}
+
+// Returns provenance even when an attribute was blocked by a ValueBlock.
+@assert_fact(allocates == none)
+func GetOrigin(stage: &FlatStage, prim: str, name: str) -> ?Origin {
+    let idx = FindAttr(stage, prim, name)
+    if !idx.has_val {
+        return none
+    }
+    return some(stage.attrs[idx.val].origin)
+}
+
+// Compute dirty ParamDomain bitmask between two flattened stages.
+// Origin-only changes produce 0. Editing a Look attribute never dirties Geo.
+@assert_fact(allocates == none)
+func ComputeChanges(before: &FlatStage, after: &FlatStage) -> u32 {
+    if before.status != StageStatus.Ok || after.status != StageStatus.Ok {
+        return DomainAll
+    }
+    var dirty: u32
+    for i in 0..before.attrCount {
+        let a = &before.attrs[i]
+        let idx = FindAttr(after, a.prim, a.name)
+        if !idx.has_val {
+            dirty |= DomainBit(a.value.domain)
+            continue
+        }
+        let b = &after.attrs[idx.val]
+        if a.blocked != b.blocked || (!a.blocked && !AttrValueEquals(&a.value, &b.value)) {
+            dirty |= DomainBit(a.value.domain) | DomainBit(b.value.domain)
+        }
+    }
+    for i in 0..after.attrCount {
+        let b = &after.attrs[i]
+        if !FindAttr(before, b.prim, b.name).has_val {
+            dirty |= DomainBit(b.value.domain)
+        }
+    }
+    return dirty
+}
+
+// ── Programmatic --set Control Engine ─────────────────────────────────────────
+@assert_fact(allocates == none)
+func trimSpace(s: str) -> str {
+    var lo: usize
+    var hi = s.len
+    while lo < hi && (s[lo] == ByteSpace || s[lo] == ByteTab || s[lo] == ByteNewline || s[lo] == ByteCR) {
+        lo += 1
+    }
+    while hi > lo && (s[hi - 1] == ByteSpace || s[hi - 1] == ByteTab || s[hi - 1] == ByteNewline || s[hi - 1] == ByteCR) {
+        hi -= 1
+    }
+    return s[lo..hi]
+}
+
+@assert_fact(allocates == none)
+func parseI64Strict(s: str) -> ?i64 {
+    guard s.len > 0 else {
+        return none
+    }
+    var i: usize
+    var neg = false
+    if s[0] == ByteMinus {
+        neg = true
+        i = 1
+    } else if s[0] == BytePlus {
+        i = 1
+    }
+    guard i < s.len else {
+        return none
+    }
+    var acc: u64
+    let limit = if neg {
+        0x8000000000000000u64
+    } else {
+        0x7fffffffffffffffu64
+    }
+    while i < s.len {
+        let c = s[i]
+        guard c >= ByteZero && c <= ByteNine else {
+            return none
+        }
+        let d = (c - ByteZero) as u64
+        guard acc <= (limit - d) / 10 else {
+            return none
+        }
+        acc = acc * 10 + d
+        i += 1
+    }
+    if neg {
+        return some((0u64 - acc) as i64)
+    }
+    return some(acc as i64)
+}
+
+@assert_fact(allocates == none)
+func parseF64Prefix(s: str) -> ?(f64, usize) {
+    guard s.len > 0 else {
+        return none
+    }
+    var i: usize
+    var neg = false
+    if s[0] == ByteMinus {
+        neg = true
+        i = 1
+    } else if s[0] == BytePlus {
+        i = 1
+    }
+    var intPart: f64
+    var digits: usize
+    while i < s.len && s[i] >= ByteZero && s[i] <= ByteNine {
+        intPart = intPart * 10.0 + ((s[i] - ByteZero) as f64)
+        digits += 1
+        i += 1
+    }
+    var fracPart: f64
+    var fracScale = 1.0
+    if i < s.len && s[i] == ByteDot {
+        i += 1
+        while i < s.len && s[i] >= ByteZero && s[i] <= ByteNine {
+            fracPart = fracPart * 10.0 + ((s[i] - ByteZero) as f64)
+            fracScale *= 10.0
+            digits += 1
+            i += 1
+        }
+    }
+    guard digits > 0 else {
+        return none
+    }
+    var val = intPart + fracPart / fracScale
+    if i < s.len && (s[i] == ByteLowerE || s[i] == ByteUpperE) {
+        let expStart = i
+        i += 1
+        var expNeg = false
+        if i < s.len && s[i] == ByteMinus {
+            expNeg = true
+            i += 1
+        } else if i < s.len && s[i] == BytePlus {
+            i += 1
+        }
+        var expDigits: usize
+        var expVal: i64
+        while i < s.len && s[i] >= ByteZero && s[i] <= ByteNine {
+            if expVal < 10000 {
+                expVal = expVal * 10 + ((s[i] - ByteZero) as i64)
+            }
+            expDigits += 1
+            i += 1
+        }
+        if expDigits == 0 {
+            i = expStart
+        } else {
+            var p = 1.0
+            var k: i64
+            while k < expVal && k < 320 {
+                p *= 10.0
+                k += 1
+            }
+            if expNeg {
+                val /= p
+            } else {
+                val *= p
+            }
+        }
+    }
+    if neg {
+        val = -val
+    }
+    guard dmath.IsFiniteF64(val) else {
+        return none
+    }
+    return some((val, i))
+}
+
+@assert_fact(allocates == none)
+func isSupportedUnit(u: str) -> bool {
+    return u == "deg" || u == "rad" || u == "mm" || u == "cm" || u == "m"
+}
+
+@assert_fact(allocates == none)
+func convertUnit(val: f64, fromUnit: str, toUnit: str) -> (f64, OverrideErr) {
+    if fromUnit.len == 0 || fromUnit == toUnit {
+        return (val, OverrideErr.None)
+    }
+    guard isSupportedUnit(fromUnit) else {
+        return (val, OverrideErr.InvalidUnit)
+    }
+    if toUnit.len == 0 {
+        return (val, OverrideErr.UnitMismatch)
+    }
+    if fromUnit == "deg" && toUnit == "rad" {
+        return (val * (Pi / 180.0), OverrideErr.None)
+    }
+    if fromUnit == "rad" && toUnit == "deg" {
+        return (val * (180.0 / Pi), OverrideErr.None)
+    }
+    if fromUnit == "mm" && toUnit == "m" {
+        return (val * 0.001, OverrideErr.None)
+    }
+    if fromUnit == "mm" && toUnit == "cm" {
+        return (val * 0.1, OverrideErr.None)
+    }
+    if fromUnit == "cm" && toUnit == "m" {
+        return (val * 0.01, OverrideErr.None)
+    }
+    if fromUnit == "cm" && toUnit == "mm" {
+        return (val * 10.0, OverrideErr.None)
+    }
+    if fromUnit == "m" && toUnit == "cm" {
+        return (val * 100.0, OverrideErr.None)
+    }
+    if fromUnit == "m" && toUnit == "mm" {
+        return (val * 1000.0, OverrideErr.None)
+    }
+    return (val, OverrideErr.UnitMismatch)
+}
+
+@assert_fact(allocates == none)
+func matchChoice(val: str, choices: []str) -> bool {
+    for i in 0..choices.len {
+        if choices[i] == val {
+            return true
+        }
+    }
+    return false
+}
+
+@assert_fact(allocates == none)
+func parseFloatTuple(raw: str, count: usize, mut dst: []mut f64) -> bool {
+    var start: usize
+    for ci in 0..count {
+        var end = raw.len
+        if ci + 1 < count {
+            end = start
+            while end < raw.len && raw[end] != ByteComma {
+                end += 1
+            }
+            guard end < raw.len else {
+                return false
+            }
+        }
+        let part = trimSpace(raw[start..end])
+        let parsed = parseF64Prefix(part)
+        guard parsed.has_val else {
+            return false
+        }
+        let (v, used) = parsed.val
+        guard used == part.len else {
+            return false
+        }
+        dst[ci] = v
+        start = end + 1
+    }
+    return true
+}
+
+// Parse a programmatic override like "/Set/Vase.coat_roughness=0.25" or
+// "key_az=35deg". Fails closed on unknown params, bad units, or out-of-range values.
+@assert_fact(allocates == none)
+func ParseSetOverride(arg: str, specs: []ParamSpec, mut out: &mut ParsedOverride) -> OverrideErr {
+    var eq = arg.len
+    for i in 0..arg.len {
+        if arg[i] == ByteEq {
+            eq = i
+            break
+        }
+    }
+    guard eq > 0 && eq < arg.len else {
+        return OverrideErr.Syntax
+    }
+    let key = trimSpace(arg[0..eq])
+    let rawVal = trimSpace(arg[eq + 1..arg.len])
+    guard key.len > 0 && rawVal.len > 0 else {
+        return OverrideErr.Syntax
+    }
+    var idx = specs.len
+    for i in 0..specs.len {
+        if specs[i].path == key {
+            idx = i
+            break
+        }
+    }
+    guard idx < specs.len else {
+        return OverrideErr.UnknownParam
+    }
+    let spec = &specs[idx]
+    var prim = ""
+    var attr = key
+    let split = SplitPrimAttr(key)
+    if split.has_val {
+        let (p, a) = split.val
+        prim = p
+        attr = a
+    }
+    var val = AttrValue.{ kind: spec.kind, domain: spec.domain }
+    var rawUnit = ""
+    var err = OverrideErr.None
+    match spec.kind {
+        .Bool => {
+            if rawVal == "true" || rawVal == "1" {
+                val.b = true
+            } else if rawVal == "false" || rawVal == "0" {
+                val.b = false
+            } else {
+                err = OverrideErr.InvalidValue
+            }
+        },
+        .Int => {
+            let parsed = parseI64Strict(rawVal)
+            if !parsed.has_val {
+                err = OverrideErr.InvalidValue
+            } else {
+                let iv = parsed.val
+                val.i = iv
+                if spec.hasRange && ((iv as f64) < spec.minVal || (iv as f64) > spec.maxVal) {
+                    err = OverrideErr.OutOfRange
+                }
+            }
+        },
+        .Float => {
+            let parsed = parseF64Prefix(rawVal)
+            if !parsed.has_val {
+                err = OverrideErr.InvalidValue
+            } else {
+                let (fvRaw, used) = parsed.val
+                rawUnit = trimSpace(rawVal[used..rawVal.len])
+                let (fv, uErr) = convertUnit(fvRaw, rawUnit, spec.unit)
+                if uErr != OverrideErr.None {
+                    err = uErr
+                } else if !dmath.IsFiniteF64(fv) {
+                    err = OverrideErr.InvalidValue
+                } else if spec.hasRange && (fv < spec.minVal || fv > spec.maxVal) {
+                    err = OverrideErr.OutOfRange
+                } else {
+                    val.f = fv
+                }
+            }
+        },
+        .Vec2 => {
+            var tmp: [2]f64
+            if !parseFloatTuple(rawVal, 2, tmp[..]) {
+                err = OverrideErr.InvalidValue
+            } else if spec.hasRange && (tmp[0] < spec.minVal || tmp[0] > spec.maxVal || tmp[1] < spec.minVal || tmp[1] > spec.maxVal) {
+                err = OverrideErr.OutOfRange
+            } else {
+                val.v2 = tmp
+            }
+        },
+        .Vec3 | .Color3 => {
+            var tmp: [3]f64
+            if !parseFloatTuple(rawVal, 3, tmp[..]) {
+                err = OverrideErr.InvalidValue
+            } else if spec.hasRange && (tmp[0] < spec.minVal || tmp[0] > spec.maxVal || tmp[1] < spec.minVal || tmp[1] > spec.maxVal || tmp[2] < spec.minVal || tmp[2] > spec.maxVal) {
+                err = OverrideErr.OutOfRange
+            } else {
+                val.v3 = tmp
+            }
+        },
+        .Vec4 => {
+            var tmp: [4]f64
+            if !parseFloatTuple(rawVal, 4, tmp[..]) {
+                err = OverrideErr.InvalidValue
+            } else if spec.hasRange && (tmp[0] < spec.minVal || tmp[0] > spec.maxVal || tmp[1] < spec.minVal || tmp[1] > spec.maxVal || tmp[2] < spec.minVal || tmp[2] > spec.maxVal || tmp[3] < spec.minVal || tmp[3] > spec.maxVal) {
+                err = OverrideErr.OutOfRange
+            } else {
+                val.v4 = tmp
+            }
+        },
+        .String | .AssetPath => {
+            if spec.choices.len > 0 && !matchChoice(rawVal, spec.choices) {
+                err = OverrideErr.InvalidChoice
+            } else {
+                val.s = rawVal
+            }
+        },
+        .None | .Mat4 | .ValueBlock => {
+            err = OverrideErr.InvalidValue
+        },
+    }
+    if err != OverrideErr.None {
+        return err
+    }
+    out.path = key
+    out.prim = prim
+    out.attr = attr
+    out.value = val
+    out.rawUnit = rawUnit
+    out.canonicalUnit = spec.unit
+    out.specIndex = idx
+    return OverrideErr.None
+}
+
+func kindName(k: AttrKind) -> str {
+    return match k {
+        .None => "none",
+        .Bool => "bool",
+        .Int => "int",
+        .Float => "float",
+        .Vec2 => "vec2",
+        .Vec3 => "vec3",
+        .Vec4 => "vec4",
+        .Mat4 => "mat4",
+        .Color3 => "color3",
+        .String => "string",
+        .AssetPath => "asset_path",
+        .ValueBlock => "value_block",
+    }
+}
+
+func domainName(d: ParamDomain) -> str {
+    return match d {
+        .Geo => "geo",
+        .Sim => "sim",
+        .Look => "look",
+        .Camera => "camera",
+        .Post => "post",
+        .Audio => "audio",
+        .All => "all",
+    }
+}
+
+func appendBytes(mut out: []mut u8, pos: &mut usize, src: []u8) -> bool {
+    guard *pos <= out.len && src.len <= out.len - *pos else {
+        return false
+    }
+    for i in 0..src.len {
+        out[*pos + i] = src[i]
+    }
+    * pos += src.len
+    return true
+}
+
+func appendStr(mut out: []mut u8, pos: &mut usize, s: str) -> bool {
+    return appendBytes(out, pos, s.bytes())
+}
+
+func appendJsonStr(mut out: []mut u8, pos: &mut usize, s: str) -> bool {
+    if !appendBytes(out, pos, b"\"") {
+        return false
+    }
+    for i in 0..s.len {
+        let c = s[i]
+        if c == ByteQuote {
+            if !appendBytes(out, pos, b"\\\"") {
+                return false
+            }
+        } else if c == ByteBackslash {
+            if !appendBytes(out, pos, b"\\\\") {
+                return false
+            }
+        } else if c == ByteNewline {
+            if !appendBytes(out, pos, b"\\n") {
+                return false
+            }
+        } else if c == ByteCR {
+            if !appendBytes(out, pos, b"\\r") {
+                return false
+            }
+        } else if c == ByteTab {
+            if !appendBytes(out, pos, b"\\t") {
+                return false
+            }
+        } else {
+            guard *pos < out.len else {
+                return false
+            }
+            out[*pos] = c
+            * pos += 1
+        }
+    }
+    return appendBytes(out, pos, b"\"")
+}
+
+func appendJsonF64(mut out: []mut u8, pos: &mut usize, v: f64) -> bool {
+    var tmp: [64]u8
+    let res = format(tmp[..], "{v}")
+    guard res.has_val else {
+        return false
+    }
+    return appendStr(out, pos, res.val)
+}
+
+// Emit a clean JSON schema describing all controllable parameters for CLI, MCP,
+// and live UI sliders. Returns none if out is too small (never truncates).
+func EmitParamSchemaJson(specs: []ParamSpec, mut out: []mut u8) -> ?usize {
+    var pos: usize
+    guard appendStr(out, &mut pos, "{\"params\":[") else {
+        return none
+    }
+    for i in 0..specs.len {
+        if i > 0 {
+            guard appendStr(out, &mut pos, ",") else {
+                return none
+            }
+        }
+        let sp = &specs[i]
+        guard appendStr(out, &mut pos, "{\"path\":") && appendJsonStr(out, &mut pos, sp.path) && appendStr(out, &mut pos, ",\"type\":") && appendJsonStr(out, &mut pos, kindName(sp.kind)) && appendStr(out, &mut pos, ",\"domain\":") && appendJsonStr(out, &mut pos, domainName(sp.domain)) && appendStr(out, &mut pos, ",\"unit\":") && appendJsonStr(out, &mut pos, sp.unit) else {
+            return none
+        }
+        if sp.hasRange {
+            guard appendStr(out, &mut pos, ",\"min\":") && appendJsonF64(out, &mut pos, sp.minVal) && appendStr(out, &mut pos, ",\"max\":") && appendJsonF64(out, &mut pos, sp.maxVal) else {
+                return none
+            }
+        }
+        if sp.choices.len > 0 {
+            guard appendStr(out, &mut pos, ",\"choices\":[") else {
+                return none
+            }
+            for ci in 0..sp.choices.len {
+                if ci > 0 {
+                    guard appendStr(out, &mut pos, ",") else {
+                        return none
+                    }
+                }
+                guard appendJsonStr(out, &mut pos, sp.choices[ci]) else {
+                    return none
+                }
+            }
+            guard appendStr(out, &mut pos, "]") else {
+                return none
+            }
+        }
+        guard appendStr(out, &mut pos, ",\"help\":") && appendJsonStr(out, &mut pos, sp.help) && appendStr(out, &mut pos, "}") else {
+            return none
+        }
+    }
+    guard appendStr(out, &mut pos, "]}") else {
+        return none
+    }
+    return some(pos)
+}

@@ -1,0 +1,1339 @@
+// Multi-part OpenEXR 2.0+ studio writer/reader with IEEE 754 HALF conversion,
+// pure-Kuda zlib/DEFLATE ZIP scanline compression, deepscanline parts, and
+// Cryptomatte 1.2.0 hashing, top-6 coverage ranking, and JSON manifest export.
+// https://openexr.com/en/latest/OpenEXRFileLayout.html
+pkg std.selena
+
+import (
+    std.flate
+    std.wire
+)
+
+const (
+    EXR_MAGIC: u32 = 20000630
+    EXR_VERSION: u32 = 2
+    EXR_FLAG_LONG_NAMES: u32 = 0x0400
+    EXR_FLAG_NON_IMAGE: u32 = 0x0800
+    EXR_FLAG_MULTIPART: u32 = 0x1000
+    EXR_UINT: u32 = 0
+    EXR_HALF: u32 = 1
+    EXR_FLOAT: u32 = 2
+    EXR_COMPRESSION_NONE: u8 = 0
+    EXR_COMPRESSION_ZIP: u8 = 3
+    EXR_ZIP_LINES: usize = 16
+    exrMaxParts: usize = 16
+    exrMaxChannels: usize = 16
+    exrMaxAttrs: usize = 16
+    exrAdlerMod: u32 = 65521
+    exrDeflateBlockMax: usize = 65535
+)
+
+enum ExrErr {
+    InvalidSpec,
+    Short,
+    Truncated,
+    Magic,
+    Version,
+    Header,
+    Channel,
+    Compression,
+    Checksum,
+    PartIndex,
+    PixelType,
+}
+
+struct ExrChannelSpec {
+    name: str,
+    pixelType: u32,
+    pLinear: u8,
+    xSampling: i32,
+    ySampling: i32,
+}
+
+struct ExrStringAttr {
+    name: str,
+    value: str,
+}
+
+struct ExrPartSpec {
+    name: str,
+    kind: str,
+    width: usize,
+    height: usize,
+    compression: u8,
+    channels: []ExrChannelSpec,
+    attrs: []ExrStringAttr,
+}
+
+struct ExrPartPayload {
+    isDeep: bool,
+    // For "scanlineimage": row-major, planar per channel within each scanline.
+    pixels: []u8,
+    // For "deepscanline": per-pixel sample count (len = width * height) and
+    // per-scanline planar channel bytes.
+    deepCounts: []u32,
+    deepSamples: []u8,
+}
+
+struct ExrHeaderInfo {
+    partCount: usize,
+    version: u32,
+    isMultiPart: bool,
+    hasDeep: bool,
+}
+
+struct ExrPartInfo {
+    name: str,
+    kind: str,
+    width: usize,
+    height: usize,
+    compression: u8,
+    channelCount: usize,
+    channels: [16]ExrChannelSpec,
+    attrCount: usize,
+    attrs: [16]ExrStringAttr,
+    chunkCount: usize,
+    chunkTableOffset: usize,
+}
+
+struct CryptoEntry {
+    id: f32,
+    coverage: f32,
+}
+
+struct CryptoTop6 {
+    entries: [6]CryptoEntry,
+    count: usize,
+}
+
+// ── IEEE 754 binary16 (HALF) round-to-nearest-even ───────────────────────────
+func F32ToHalf(v: f32) -> u16 {
+    let bits = math.f32_bits(v)
+    let sign = (bits >> 16) & 0x8000u32
+    let exp = (bits >> 23) & 0xffu32
+    let mant = bits & 0x7fffffu32
+    if exp == 0xffu32 {
+        if mant == 0 {
+            return (sign | 0x7c00u32) as u16
+        }
+        var payload = mant >> 13
+        if payload == 0 {
+            payload = 1
+        }
+        return (sign | 0x7c00u32 | payload) as u16
+    }
+    let unbiased = (exp as i32) - 127
+    if unbiased > 15 {
+        return (sign | 0x7c00u32) as u16
+    }
+    if unbiased >= -14 {
+        var halfExp = (unbiased + 15) as u32
+        var halfMant = mant >> 13
+        let roundBit = (mant >> 12) & 1u32
+        let sticky = mant & 0x0fffu32
+        if roundBit != 0 && (sticky != 0 || (halfMant & 1u32) != 0) {
+            halfMant += 1
+            if halfMant == 0x0400u32 {
+                halfMant = 0
+                halfExp += 1
+                if halfExp >= 31 {
+                    return (sign | 0x7c00u32) as u16
+                }
+            }
+        }
+        return (sign | (halfExp << 10) | halfMant) as u16
+    }
+    if unbiased >= -25 {
+        let sig = mant | 0x00800000u32
+        let shift = ((-14 - unbiased) + 13) as u32
+        var halfMant = sig >> shift
+        let roundMask = 1u32 << (shift - 1)
+        let stickyMask = roundMask - 1
+        let roundBit = sig & roundMask
+        let sticky = sig & stickyMask
+        if roundBit != 0 && (sticky != 0 || (halfMant & 1u32) != 0) {
+            halfMant += 1
+        }
+        return (sign | halfMant) as u16
+    }
+    return sign as u16
+}
+
+func HalfToF32(h: u16) -> f32 {
+    let bits = h as u32
+    let sign = (bits & 0x8000u32) << 16
+    let exp = (bits >> 10) & 0x1fu32
+    let mant = bits & 0x03ffu32
+    if exp == 0 {
+        if mant == 0 {
+            return math.f32_from_bits(sign)
+        }
+        var m = mant
+        var fExp: u32 = 113
+        while (m & 0x0400u32) == 0 {
+            m <<= 1
+            fExp -= 1
+        }
+        m &= 0x03ffu32
+        return math.f32_from_bits(sign | (fExp << 23) | (m << 13))
+    }
+    if exp == 0x1fu32 {
+        if mant == 0 {
+            return math.f32_from_bits(sign | 0x7f800000u32)
+        }
+        return math.f32_from_bits(sign | 0x7fc00000u32 | (mant << 13))
+    }
+    return math.f32_from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+}
+
+// ── Adler-32 & OpenEXR byte-reorder + delta predictor ────────────────────────
+func exrAdler32(data: []u8) -> u32 {
+    var s1: u32 = 1
+    var s2: u32 = 0
+    for b in data {
+        s1 += b as u32
+        if s1 >= exrAdlerMod {
+            s1 -= exrAdlerMod
+        }
+        s2 += s1
+        if s2 >= exrAdlerMod {
+            s2 -= exrAdlerMod
+        }
+    }
+    return (s2 << 16) | s1
+}
+
+// Forward OpenEXR ZIP preconditioning: interleave even/odd bytes then apply
+// delta predictor p[i] = (p[i] - p[i-1] + 128) & 0xff.
+func exrZipReorderAndPredict(src: []u8, mut dst: []mut u8) -> usize ! ExrErr {
+    guard dst.len >= src.len else {
+        fail ExrErr.Short
+    }
+    let n = src.len
+    let half = (n + 1) / 2
+    var i: usize = 0
+    var t1: usize = 0
+    var t2: usize = half
+    while i < n {
+        dst[t1] = src[i]
+        t1 += 1
+        i += 1
+        if i < n {
+            dst[t2] = src[i]
+            t2 += 1
+            i += 1
+        }
+    }
+    if n > 1 {
+        var p = n - 1
+        while p > 0 {
+            let d = (dst[p] as i32) - (dst[p - 1] as i32) + 128
+            dst[p] = (d & 0xff) as u8
+            p -= 1
+        }
+    }
+    return n
+}
+
+func exrZipUnpredictAndUnreorder(mut work: []mut u8, mut dst: []mut u8) -> usize ! ExrErr {
+    guard dst.len >= work.len else {
+        fail ExrErr.Short
+    }
+    let n = work.len
+    for p in 1..n {
+        let d = (work[p - 1] as i32) + (work[p] as i32) - 128
+        work[p] = (d & 0xff) as u8
+    }
+    let half = (n + 1) / 2
+    var i: usize = 0
+    var t1: usize = 0
+    var t2: usize = half
+    while i < n {
+        dst[i] = work[t1]
+        t1 += 1
+        i += 1
+        if i < n {
+            dst[i] = work[t2]
+            t2 += 1
+            i += 1
+        }
+    }
+    return n
+}
+
+// ── Pure-Kuda RFC 1951 bit writer & zlib/DEFLATE encoder ─────────────────────
+struct exrBitWriter {
+    bits: u64,
+    count: u32,
+    pos: usize,
+    overflow: bool,
+}
+
+func exrBwPut(bw: &mut exrBitWriter, mut dst: []mut u8, code: u32, nbits: u32) {
+    bw.bits |= (code as u64) << (bw.count as u64)
+    bw.count += nbits
+    while bw.count >= 8 {
+        if bw.pos >= dst.len {
+            bw.overflow = true
+            return
+        }
+        dst[bw.pos] = (bw.bits & 0xff) as u8
+        bw.pos += 1
+        bw.bits >>= 8
+        bw.count -= 8
+    }
+}
+
+func exrBwPutMSB(bw: &mut exrBitWriter, mut dst: []mut u8, code: u32, nbits: u32) {
+    var rev: u32 = 0
+    var c = code
+    for _i in 0..nbits {
+        rev = (rev << 1) | (c & 1)
+        c >>= 1
+    }
+    exrBwPut(bw, dst, rev, nbits)
+}
+
+func exrBwFlush(bw: &mut exrBitWriter, mut dst: []mut u8) {
+    if bw.count > 0 {
+        if bw.pos >= dst.len {
+            bw.overflow = true
+            return
+        }
+        dst[bw.pos] = (bw.bits & 0xff) as u8
+        bw.pos += 1
+        bw.bits = 0
+        bw.count = 0
+    }
+}
+
+func exrFixedLit(bw: &mut exrBitWriter, mut dst: []mut u8, sym: u32) {
+    if sym <= 143 {
+        exrBwPutMSB(bw, dst, 0x30 + sym, 8)
+    } else if sym <= 255 {
+        exrBwPutMSB(bw, dst, 0x190 + (sym - 144), 9)
+    } else if sym <= 279 {
+        exrBwPutMSB(bw, dst, sym - 256, 7)
+    } else {
+        exrBwPutMSB(bw, dst, 0xc0 + (sym - 280), 8)
+    }
+}
+
+func exrEmitLength(bw: &mut exrBitWriter, mut dst: []mut u8, length: usize) {
+    if length == 258 {
+        exrFixedLit(bw, dst, 285)
+        return
+    }
+    let bases: [28]u32 = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227]
+    let extras: [28]u32 = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5]
+    let len32 = length as u32
+    var i: usize = 27
+    while i > 0 && bases[i] > len32 {
+        i -= 1
+    }
+    exrFixedLit(bw, dst, 257 + (i as u32))
+    if extras[i] > 0 {
+        exrBwPut(bw, dst, len32 - bases[i], extras[i])
+    }
+}
+
+func exrEmitDist(bw: &mut exrBitWriter, mut dst: []mut u8, dist: usize) {
+    let bases: [30]u32 = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+    let extras: [30]u32 = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+    let d32 = dist as u32
+    var i: usize = 29
+    while i > 0 && bases[i] > d32 {
+        i -= 1
+    }
+    exrBwPutMSB(bw, dst, i as u32, 5)
+    if extras[i] > 0 {
+        exrBwPut(bw, dst, d32 - bases[i], extras[i])
+    }
+}
+
+// Pure-Kuda zlib stream encoder using fixed-Huffman LZ77 (BFINAL=1, BTYPE=01),
+// with automatic stored-block fallback when fixed Huffman would expand data.
+func exrZlibCompress(src: []u8, mut dst: []mut u8) -> usize ! ExrErr {
+    guard dst.len >= 6 else {
+        fail ExrErr.Short
+    }
+    dst[0] = 0x78
+    dst[1] = 0x9c
+    var bw = exrBitWriter.{ pos: 2 }
+    // Fixed Huffman block header: BFINAL=1, BTYPE=01 (LSB first).
+    exrBwPut(&mut bw, dst, 1, 1)
+    exrBwPut(&mut bw, dst, 1, 2)
+    var head: [4096]i32
+    for i in 0..4096 {
+        head[i] = -1
+    }
+    let n = src.len
+    var pos: usize = 0
+    while pos < n && !bw.overflow {
+        var bestLen: usize = 0
+        var bestDist: usize = 0
+        if pos + 3 <= n {
+            let h = ((((src[pos] as u32) << 8) ^ ((src[pos + 1] as u32) << 4) ^ (src[pos + 2] as u32)) * 2654435761u32) >> 20
+            let slot = (h & 4095) as usize
+            let prev = head[slot]
+            head[slot] = pos as i32
+            if prev >= 0 {
+                let p = prev as usize
+                let dist = pos - p
+                if dist >= 1 && dist <= 32768 {
+                    var maxLen = n - pos
+                    if maxLen > 258 {
+                        maxLen = 258
+                    }
+                    var m: usize = 0
+                    while m < maxLen && src[p + m] == src[pos + m] {
+                        m += 1
+                    }
+                    if m >= 3 {
+                        bestLen = m
+                        bestDist = dist
+                    }
+                }
+            }
+        }
+        if bestLen >= 3 {
+            exrEmitLength(&mut bw, dst, bestLen)
+            exrEmitDist(&mut bw, dst, bestDist)
+            pos += bestLen
+        } else {
+            exrFixedLit(&mut bw, dst, src[pos] as u32)
+            pos += 1
+        }
+    }
+    exrFixedLit(&mut bw, dst, 256)
+    exrBwFlush(&mut bw, dst)
+    let adler = exrAdler32(src)
+    let blocks = if n == 0 {
+        1usize
+    } else {
+        1 + (n - 1) / exrDeflateBlockMax
+    }
+    let storedSize = 6 + n + 5 * blocks
+    if !bw.overflow && bw.pos + 4 <= dst.len && bw.pos + 4 <= storedSize {
+        let p = bw.pos
+        dst[p] = ((adler >> 24) & 0xff) as u8
+        dst[p + 1] = ((adler >> 16) & 0xff) as u8
+        dst[p + 2] = ((adler >> 8) & 0xff) as u8
+        dst[p + 3] = (adler & 0xff) as u8
+        return p + 4
+    }
+    // Stored-block fallback for incompressible inputs.
+    guard dst.len >= storedSize else {
+        fail ExrErr.Short
+    }
+    var w = wire.NewByteWriter(dst[..storedSize])
+    wire.WriteU8(&mut w, 0x78)
+    wire.WriteU8(&mut w, 0x9c)
+    var off: usize = 0
+    for b in 0..blocks {
+        let last: u8 = if b + 1 == blocks {
+            1
+        } else {
+            0
+        }
+        var chunk = n - off
+        if chunk > exrDeflateBlockMax {
+            chunk = exrDeflateBlockMax
+        }
+        wire.WriteU8(&mut w, last)
+        wire.WriteU16LE(&mut w, chunk as u16)
+        wire.WriteU16LE(&mut w, (chunk as u16) ^ 0xffff)
+        for j in 0..chunk {
+            wire.WriteU8(&mut w, src[off + j])
+        }
+        off += chunk
+    }
+    wire.WriteU32BE(&mut w, adler)
+    if w.err != wire.CursorError.Ok {
+        fail ExrErr.Short
+    }
+    return w.pos
+}
+
+// Reuses std.flate streaming decoder and verifies zlib framing + Adler-32.
+func exrZlibDecompress(src: []u8, mut dst: []mut u8) -> usize ! ExrErr {
+    guard src.len >= 6 else {
+        fail ExrErr.Truncated
+    }
+    let cmf = src[0]
+    let flg = src[1]
+    guard (cmf & 0x0f) == 8 && (((cmf as u32) << 8) + (flg as u32)) % 31 == 0 && (flg & 0x20) == 0 else {
+        fail ExrErr.Compression
+    }
+    var z: flate.Reader
+    flate.StartRaw(&mut z)
+    let unpacked = flate.Unpack(&mut z, src[2..src.len - 4], dst)
+    if unpacked.err != 0 {
+        fail ExrErr.Compression
+    }
+    let outLen = unpacked.val
+    let expectAdler = ((src[src.len - 4] as u32) << 24) | ((src[src.len - 3] as u32) << 16) | ((src[src.len - 2] as u32) << 8) | (src[src.len - 1] as u32)
+    guard exrAdler32(dst[..outLen]) == expectAdler else {
+        fail ExrErr.Checksum
+    }
+    return outLen
+}
+
+// ── Multi-part OpenEXR 2.0+ helpers ──────────────────────────────────────────
+func exrPixelByteSize(pixelType: u32) -> usize ! ExrErr {
+    if pixelType == EXR_HALF {
+        return 2
+    }
+    if pixelType == EXR_UINT || pixelType == EXR_FLOAT {
+        return 4
+    }
+    fail ExrErr.PixelType
+}
+
+func exrStrEq(a: str, b: str) -> bool {
+    return a == b
+}
+
+func exrBytesEqStr(b: []u8, s: str) -> bool {
+    if b.len != s.len {
+        return false
+    }
+    for i in 0..s.len {
+        if b[i] != s[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func exrWriteCStr(w: &mut wire.ByteWriter, s: str) {
+    for i in 0..s.len {
+        wire.WriteU8(w, s[i])
+    }
+    wire.WriteU8(w, 0)
+}
+
+func exrWriteAttrHead(w: &mut wire.ByteWriter, name: str, kind: str, size: u32) {
+    exrWriteCStr(w, name)
+    exrWriteCStr(w, kind)
+    wire.WriteU32LE(w, size)
+}
+
+func exrWriteBox2i(w: &mut wire.ByteWriter, name: str, width: usize, height: usize) {
+    exrWriteAttrHead(w, name, "box2i", 16)
+    wire.WriteU32LE(w, 0)
+    wire.WriteU32LE(w, 0)
+    wire.WriteU32LE(w, (width - 1) as u32)
+    wire.WriteU32LE(w, (height - 1) as u32)
+}
+
+func exrWriteStrAttr(w: &mut wire.ByteWriter, name: str, value: str) {
+    exrWriteAttrHead(w, name, "string", value.len as u32)
+    for i in 0..value.len {
+        wire.WriteU8(w, value[i])
+    }
+}
+
+func exrReadCStr(data: []u8, pos: &mut usize) -> str ! ExrErr {
+    let start = *pos
+    var i = start
+    while i < data.len && data[i] != 0 {
+        i += 1
+    }
+    guard i < data.len else {
+        fail ExrErr.Truncated
+    }
+    * pos = i + 1
+    return data[start..i].as_str()
+}
+
+struct exrPartPlan {
+    sampleBytes: usize,
+    chunkCount: usize,
+    isDeep: bool,
+    longNames: bool,
+}
+
+func exrValidatePartSpec(spec: &ExrPartSpec) -> exrPartPlan ! ExrErr {
+    guard spec.name.len > 0 && spec.width > 0 && spec.height > 0 && spec.channels.len > 0 && spec.channels.len <= exrMaxChannels else {
+        fail ExrErr.InvalidSpec
+    }
+    let isDeep = exrStrEq(spec.kind, "deepscanline")
+    guard isDeep || exrStrEq(spec.kind, "scanlineimage") else {
+        fail ExrErr.InvalidSpec
+    }
+    guard spec.compression == EXR_COMPRESSION_NONE || spec.compression == EXR_COMPRESSION_ZIP else {
+        fail ExrErr.Compression
+    }
+    var longNames = spec.name.len > 31
+    var sampleBytes: usize = 0
+    for i in 0..spec.channels.len {
+        let ch = spec.channels[i]
+        guard ch.name.len > 0 && ch.name.len <= 255 else {
+            fail ExrErr.Channel
+        }
+        if ch.name.len > 31 {
+            longNames = true
+        }
+        if i > 0 && !exrBefore(spec.channels[i - 1].name, ch.name) {
+            fail ExrErr.Channel
+        }
+        sampleBytes += exrPixelByteSize(ch.pixelType)?
+    }
+    let chunkCount = if isDeep {
+        spec.height
+    } else if spec.compression == EXR_COMPRESSION_ZIP {
+        1 + (spec.height - 1) / EXR_ZIP_LINES
+    } else {
+        spec.height
+    }
+    return exrPartPlan.{ sampleBytes: sampleBytes, chunkCount: chunkCount, isDeep: isDeep, longNames: longNames }
+}
+
+func ExrDeepSampleByteSize(channels: []ExrChannelSpec) -> usize ! ExrErr {
+    var total: usize = 0
+    for i in 0..channels.len {
+        total += exrPixelByteSize(channels[i].pixelType)?
+    }
+    return total
+}
+
+func ExrDeepRowSampleOffset(sampleCounts: []u32, width: usize, y: usize) -> usize {
+    var off: usize = 0
+    let end = y * width
+    for i in 0..end {
+        off += sampleCounts[i] as usize
+    }
+    return off
+}
+
+func exrWritePartHeader(w: &mut wire.ByteWriter, spec: &ExrPartSpec, chunkCount: usize, isDeep: bool) {
+    var chlistSize: usize = 1
+    for i in 0..spec.channels.len {
+        chlistSize += spec.channels[i].name.len + 17
+    }
+    exrWriteAttrHead(w, "channels", "chlist", chlistSize as u32)
+    for i in 0..spec.channels.len {
+        let ch = spec.channels[i]
+        exrWriteCStr(w, ch.name)
+        wire.WriteU32LE(w, ch.pixelType)
+        wire.WriteU8(w, ch.pLinear)
+        wire.WriteU8(w, 0)
+        wire.WriteU8(w, 0)
+        wire.WriteU8(w, 0)
+        wire.WriteU32LE(w, (if ch.xSampling <= 0 {
+            1
+        } else {
+            ch.xSampling
+        }
+        ) as u32)
+        wire.WriteU32LE(w, (if ch.ySampling <= 0 {
+            1
+        } else {
+            ch.ySampling
+        }
+        ) as u32)
+    }
+    wire.WriteU8(w, 0)
+    exrWriteAttrHead(w, "compression", "compression", 1)
+    wire.WriteU8(w, spec.compression)
+    exrWriteBox2i(w, "dataWindow", spec.width, spec.height)
+    exrWriteBox2i(w, "displayWindow", spec.width, spec.height)
+    exrWriteAttrHead(w, "lineOrder", "lineOrder", 1)
+    wire.WriteU8(w, 0)
+    exrWriteAttrHead(w, "pixelAspectRatio", "float", 4)
+    wire.WriteF32LE(w, 1.0f32)
+    exrWriteAttrHead(w, "screenWindowCenter", "v2f", 8)
+    wire.WriteF32LE(w, 0.0f32)
+    wire.WriteF32LE(w, 0.0f32)
+    exrWriteAttrHead(w, "screenWindowWidth", "float", 4)
+    wire.WriteF32LE(w, 1.0f32)
+    exrWriteStrAttr(w, "name", spec.name)
+    exrWriteStrAttr(w, "type", spec.kind)
+    exrWriteAttrHead(w, "chunkCount", "int", 4)
+    wire.WriteU32LE(w, chunkCount as u32)
+    if isDeep {
+        exrWriteAttrHead(w, "version", "int", 4)
+        wire.WriteU32LE(w, 1)
+    }
+    for i in 0..spec.attrs.len {
+        exrWriteStrAttr(w, spec.attrs[i].name, spec.attrs[i].value)
+    }
+    wire.WriteU8(w, 0)
+}
+
+func exrCompressIfZip(compression: u8, raw: []u8, mut scratch: []mut u8, mut out: []mut u8) -> usize ! ExrErr {
+    if compression == EXR_COMPRESSION_ZIP {
+        guard scratch.len >= raw.len else {
+            fail ExrErr.Short
+        }
+        exrZipReorderAndPredict(raw, scratch[..raw.len])?
+        let zLen = exrZlibCompress(scratch[..raw.len], out)?
+        if zLen < raw.len {
+            return zLen
+        }
+    }
+    guard out.len >= raw.len else {
+        fail ExrErr.Short
+    }
+    for i in 0..raw.len {
+        out[i] = raw[i]
+    }
+    return raw.len
+}
+
+func exrDecompressIfZip(compression: u8, packed: []u8, rawSize: usize, mut dst: []mut u8, mut scratch: []mut u8) -> usize ! ExrErr {
+    guard dst.len >= rawSize else {
+        fail ExrErr.Short
+    }
+    if compression == EXR_COMPRESSION_ZIP && packed.len < rawSize {
+        guard scratch.len >= rawSize else {
+            fail ExrErr.Short
+        }
+        let dec = exrZlibDecompress(packed, scratch[..rawSize])?
+        guard dec == rawSize else {
+            fail ExrErr.Compression
+        }
+        return exrZipUnpredictAndUnreorder(scratch[..rawSize], dst[..rawSize])?
+    }
+    guard packed.len == rawSize else {
+        fail ExrErr.Truncated
+    }
+    for i in 0..rawSize {
+        dst[i] = packed[i]
+    }
+    return rawSize
+}
+
+func ExrEncodeMultiPart(parts: []ExrPartSpec, payloads: []ExrPartPayload, mut dst: []mut u8, mut scratch: []mut u8) -> usize ! ExrErr {
+    guard parts.len > 0 && parts.len <= exrMaxParts && parts.len == payloads.len else {
+        fail ExrErr.InvalidSpec
+    }
+    var version: u32 = EXR_VERSION | EXR_FLAG_MULTIPART
+    var chunkCounts: [16]usize
+    var sampleBytesList: [16]usize
+    var isDeepList: [16]bool
+    for i in 0..parts.len {
+        let info = exrValidatePartSpec(&parts[i])?
+        sampleBytesList[i] = info.sampleBytes
+        chunkCounts[i] = info.chunkCount
+        isDeepList[i] = info.isDeep
+        if info.isDeep {
+            version |= EXR_FLAG_NON_IMAGE
+        }
+        if info.longNames {
+            version |= EXR_FLAG_LONG_NAMES
+        }
+        guard payloads[i].isDeep == info.isDeep else {
+            fail ExrErr.InvalidSpec
+        }
+        if info.isDeep {
+            guard payloads[i].deepCounts.len == parts[i].width * parts[i].height else {
+                fail ExrErr.InvalidSpec
+            }
+        } else {
+            guard payloads[i].pixels.len == info.sampleBytes * parts[i].width * parts[i].height else {
+                fail ExrErr.InvalidSpec
+            }
+        }
+    }
+    var w = wire.NewByteWriter(dst)
+    wire.WriteU32LE(&mut w, EXR_MAGIC)
+    wire.WriteU32LE(&mut w, version)
+    for i in 0..parts.len {
+        exrWritePartHeader(&mut w, &parts[i], chunkCounts[i], isDeepList[i])
+    }
+    // End of header list.
+    wire.WriteU8(&mut w, 0)
+    var tableOffsets: [16]usize
+    for i in 0..parts.len {
+        tableOffsets[i] = w.pos
+        for _c in 0..chunkCounts[i] {
+            wire.WriteU64LE(&mut w, 0)
+        }
+    }
+    guard w.err == wire.CursorError.Ok else {
+        fail ExrErr.Short
+    }
+    for i in 0..parts.len {
+        let spec = parts[i]
+        let pay = payloads[i]
+        let sb = sampleBytesList[i]
+        if !isDeepList[i] {
+            let rowBytes = spec.width * sb
+            let linesPerChunk = if spec.compression == EXR_COMPRESSION_ZIP {
+                EXR_ZIP_LINES
+            } else {
+                1usize
+            }
+            var cIdx: usize = 0
+            var y: usize = 0
+            while y < spec.height {
+                var rows = spec.height - y
+                if rows > linesPerChunk {
+                    rows = linesPerChunk
+                }
+                let rawStart = y * rowBytes
+                let rawLen = rows * rowBytes
+                let chunkPos = w.pos
+                var tw = wire.NewByteWriter(dst[tableOffsets[i] + cIdx * 8..tableOffsets[i] + cIdx * 8 + 8])
+                wire.WriteU64LE(&mut tw, chunkPos as u64)
+                wire.WriteU32LE(&mut w, i as u32)
+                wire.WriteU32LE(&mut w, y as u32)
+                let sizePos = w.pos
+                wire.WriteU32LE(&mut w, 0)
+                guard w.err == wire.CursorError.Ok else {
+                    fail ExrErr.Short
+                }
+                let packedLen = exrCompressIfZip(spec.compression, pay.pixels[rawStart..rawStart + rawLen], scratch, dst[w.pos..])?
+                var sw = wire.NewByteWriter(dst[sizePos..sizePos + 4])
+                wire.WriteU32LE(&mut sw, packedLen as u32)
+                w.pos += packedLen
+                cIdx += 1
+                y += rows
+            }
+        } else {
+            var sampleOff: usize = 0
+            for y in 0..spec.height {
+                let rowStart = y * spec.width
+                let tableBytes = spec.width * 4
+                guard scratch.len >= tableBytes else {
+                    fail ExrErr.Short
+                }
+                var cum: u32 = 0
+                var cbw = wire.NewByteWriter(scratch[..tableBytes])
+                for x in 0..spec.width {
+                    cum += pay.deepCounts[rowStart + x]
+                    wire.WriteU32LE(&mut cbw, cum)
+                }
+                let rowSamples = cum as usize
+                let dataBytes = rowSamples * sb
+                guard sampleOff + dataBytes <= pay.deepSamples.len else {
+                    fail ExrErr.InvalidSpec
+                }
+                let chunkPos = w.pos
+                var tw = wire.NewByteWriter(dst[tableOffsets[i] + y * 8..tableOffsets[i] + y * 8 + 8])
+                wire.WriteU64LE(&mut tw, chunkPos as u64)
+                wire.WriteU32LE(&mut w, i as u32)
+                wire.WriteU32LE(&mut w, y as u32)
+                let sizesPos = w.pos
+                wire.WriteU64LE(&mut w, 0)
+                wire.WriteU64LE(&mut w, 0)
+                wire.WriteU64LE(&mut w, dataBytes as u64)
+                guard w.err == wire.CursorError.Ok else {
+                    fail ExrErr.Short
+                }
+                // Compress cumulative sample count table using upper half of scratch if available.
+                guard scratch.len >= tableBytes + tableBytes else {
+                    fail ExrErr.Short
+                }
+                let tblPacked = exrCompressIfZip(spec.compression, scratch[..tableBytes], scratch[tableBytes..], dst[w.pos..])?
+                w.pos += tblPacked
+                let dataPacked = exrCompressIfZip(spec.compression, pay.deepSamples[sampleOff..sampleOff + dataBytes], scratch, dst[w.pos..])?
+                w.pos += dataPacked
+                var sw = wire.NewByteWriter(dst[sizesPos..sizesPos + 16])
+                wire.WriteU64LE(&mut sw, tblPacked as u64)
+                wire.WriteU64LE(&mut sw, dataPacked as u64)
+                sampleOff += dataBytes
+            }
+        }
+    }
+    return w.pos
+}
+
+// ── Multi-part OpenEXR reader ────────────────────────────────────────────────
+func exrReadU32LE(data: []u8, pos: usize) -> u32 {
+    var r = wire.NewByteReader(data[pos..pos + 4])
+    return wire.ReadU32LE(&mut r)
+}
+
+func exrReadU64LE(data: []u8, pos: usize) -> u64 {
+    var r = wire.NewByteReader(data[pos..pos + 8])
+    return wire.ReadU64LE(&mut r)
+}
+
+func exrParsePartHeader(data: []u8, pos: &mut usize) -> ExrPartInfo ! ExrErr {
+    var info: ExrPartInfo
+    var x0: i32 = 0
+    var y0: i32 = 0
+    var x1: i32 = -1
+    var y1: i32 = -1
+    while true {
+        guard *pos < data.len else {
+            fail ExrErr.Truncated
+        }
+        if data[*pos] == 0 {
+            *pos += 1
+            break
+        }
+        let attrName = exrReadCStr(data, pos)?
+        let attrType = exrReadCStr(data, pos)?
+        guard *pos + 4 <= data.len else {
+            fail ExrErr.Truncated
+        }
+        let attrSize = exrReadU32LE(data, *pos) as usize
+        * pos += 4
+        guard *pos + attrSize <= data.len else {
+            fail ExrErr.Truncated
+        }
+        let vStart = *pos
+        * pos += attrSize
+        if exrStrEq(attrName, "channels") && exrStrEq(attrType, "chlist") {
+            var cp = vStart
+            while cp < vStart + attrSize {
+                if data[cp] == 0 {
+                    cp += 1
+                    break
+                }
+                guard info.channelCount < exrMaxChannels else {
+                    fail ExrErr.Channel
+                }
+                let chName = exrReadCStr(data, &mut cp)?
+                guard cp + 16 <= vStart + attrSize else {
+                    fail ExrErr.Header
+                }
+                let pt = exrReadU32LE(data, cp)
+                let pl = data[cp + 4]
+                let xs = exrReadU32LE(data, cp + 8) as i32
+                let ys = exrReadU32LE(data, cp + 12) as i32
+                cp += 16
+                info.channels[info.channelCount] = ExrChannelSpec.{ name: chName, pixelType: pt, pLinear: pl, xSampling: xs, ySampling: ys }
+                info.channelCount += 1
+            }
+        } else if exrStrEq(attrName, "compression") && attrSize == 1 {
+            info.compression = data[vStart]
+        } else if exrStrEq(attrName, "dataWindow") && attrSize == 16 {
+            x0 = exrReadU32LE(data, vStart) as i32
+            y0 = exrReadU32LE(data, vStart + 4) as i32
+            x1 = exrReadU32LE(data, vStart + 8) as i32
+            y1 = exrReadU32LE(data, vStart + 12) as i32
+        } else if exrStrEq(attrName, "name") && exrStrEq(attrType, "string") {
+            info.name = data[vStart..vStart + attrSize].as_str()
+        } else if exrStrEq(attrName, "type") && exrStrEq(attrType, "string") {
+            info.kind = data[vStart..vStart + attrSize].as_str()
+        } else if exrStrEq(attrName, "chunkCount") && attrSize == 4 {
+            info.chunkCount = exrReadU32LE(data, vStart) as usize
+        } else if exrStrEq(attrType, "string") && info.attrCount < exrMaxAttrs {
+            info.attrs[info.attrCount] = ExrStringAttr.{ name: attrName, value: data[vStart..vStart + attrSize].as_str() }
+            info.attrCount += 1
+        }
+    }
+    guard x1 >= x0 && y1 >= y0 else {
+        fail ExrErr.Header
+    }
+    info.width = (x1 - x0 + 1) as usize
+    info.height = (y1 - y0 + 1) as usize
+    return info
+}
+
+func ExrInspectMultiPart(data: []u8) -> ExrHeaderInfo ! ExrErr {
+    guard data.len >= 9 else {
+        fail ExrErr.Truncated
+    }
+    guard exrReadU32LE(data, 0) == EXR_MAGIC else {
+        fail ExrErr.Magic
+    }
+    let ver = exrReadU32LE(data, 4)
+    guard (ver & 0xff) == EXR_VERSION else {
+        fail ExrErr.Version
+    }
+    let isMulti = (ver & EXR_FLAG_MULTIPART) != 0
+    let hasDeep = (ver & EXR_FLAG_NON_IMAGE) != 0
+    var pos: usize = 8
+    var parts: usize = 0
+    if isMulti {
+        while true {
+            guard pos < data.len else {
+                fail ExrErr.Truncated
+            }
+            if data[pos] == 0 {
+                pos += 1
+                break
+            }
+            let _h = exrParsePartHeader(data, &mut pos)?
+            parts += 1
+            guard parts <= exrMaxParts else {
+                fail ExrErr.Header
+            }
+        }
+    } else {
+        let _h = exrParsePartHeader(data, &mut pos)?
+        parts = 1
+    }
+    return ExrHeaderInfo.{ partCount: parts, version: ver, isMultiPart: isMulti, hasDeep: hasDeep }
+}
+
+func ExrReadPartInfo(data: []u8, partIdx: usize) -> ExrPartInfo ! ExrErr {
+    guard data.len >= 9 else {
+        fail ExrErr.Truncated
+    }
+    guard exrReadU32LE(data, 0) == EXR_MAGIC else {
+        fail ExrErr.Magic
+    }
+    let ver = exrReadU32LE(data, 4)
+    guard (ver & 0xff) == EXR_VERSION else {
+        fail ExrErr.Version
+    }
+    let isMulti = (ver & EXR_FLAG_MULTIPART) != 0
+    var pos: usize = 8
+    var target: ExrPartInfo
+    var counts: [16]usize
+    var count: usize = 0
+    if isMulti {
+        while true {
+            guard pos < data.len else {
+                fail ExrErr.Truncated
+            }
+            if data[pos] == 0 {
+                pos += 1
+                break
+            }
+            let h = exrParsePartHeader(data, &mut pos)?
+            counts[count] = h.chunkCount
+            if count == partIdx {
+                target = h
+            }
+            count += 1
+            guard count <= exrMaxParts else {
+                fail ExrErr.Header
+            }
+        }
+    } else {
+        let h = exrParsePartHeader(data, &mut pos)?
+        counts[0] = h.chunkCount
+        target = h
+        count = 1
+    }
+    guard partIdx < count else {
+        fail ExrErr.PartIndex
+    }
+    var tblOff = pos
+    for i in 0..partIdx {
+        tblOff += counts[i] * 8
+    }
+    target.chunkTableOffset = tblOff
+    return target
+}
+
+func ExrDecodeScanlinePart(data: []u8, partIdx: usize, mut out: []mut u8, mut scratch: []mut u8) -> usize ! ExrErr {
+    let hdr = ExrInspectMultiPart(data)?
+    let info = ExrReadPartInfo(data, partIdx)?
+    guard !exrStrEq(info.kind, "deepscanline") else {
+        fail ExrErr.InvalidSpec
+    }
+    var sb: usize = 0
+    for c in 0..info.channelCount {
+        sb += exrPixelByteSize(info.channels[c].pixelType)?
+    }
+    let rowBytes = info.width * sb
+    let totalBytes = rowBytes * info.height
+    guard out.len >= totalBytes else {
+        fail ExrErr.Short
+    }
+    let linesPerChunk = if info.compression == EXR_COMPRESSION_ZIP {
+        EXR_ZIP_LINES
+    } else {
+        1usize
+    }
+    for c in 0..info.chunkCount {
+        let offPos = info.chunkTableOffset + c * 8
+        guard offPos + 8 <= data.len else {
+            fail ExrErr.Truncated
+        }
+        var p = exrReadU64LE(data, offPos) as usize
+        if hdr.isMultiPart {
+            guard p + 4 <= data.len else {
+                fail ExrErr.Truncated
+            }
+            guard exrReadU32LE(data, p) as usize == partIdx else {
+                fail ExrErr.PartIndex
+            }
+            p += 4
+        }
+        guard p + 8 <= data.len else {
+            fail ExrErr.Truncated
+        }
+        let y = exrReadU32LE(data, p) as usize
+        let packedSize = exrReadU32LE(data, p + 4) as usize
+        p += 8
+        guard p + packedSize <= data.len && y < info.height else {
+            fail ExrErr.Truncated
+        }
+        var rows = info.height - y
+        if rows > linesPerChunk {
+            rows = linesPerChunk
+        }
+        let rawSize = rows * rowBytes
+        let dstOff = y * rowBytes
+        exrDecompressIfZip(info.compression, data[p..p + packedSize], rawSize, out[dstOff..dstOff + rawSize], scratch)?
+    }
+    return totalBytes
+}
+
+func ExrDecodeDeepPart(data: []u8, partIdx: usize, mut outCounts: []mut u32, mut outSamples: []mut u8, mut scratch: []mut u8) -> usize ! ExrErr {
+    let hdr = ExrInspectMultiPart(data)?
+    let info = ExrReadPartInfo(data, partIdx)?
+    guard exrStrEq(info.kind, "deepscanline") else {
+        fail ExrErr.InvalidSpec
+    }
+    guard outCounts.len >= info.width * info.height else {
+        fail ExrErr.Short
+    }
+    var sb: usize = 0
+    for c in 0..info.channelCount {
+        sb += exrPixelByteSize(info.channels[c].pixelType)?
+    }
+    var sampleOff: usize = 0
+    let tableBytes = info.width * 4
+    guard scratch.len >= tableBytes * 2 else {
+        fail ExrErr.Short
+    }
+    for c in 0..info.chunkCount {
+        let offPos = info.chunkTableOffset + c * 8
+        guard offPos + 8 <= data.len else {
+            fail ExrErr.Truncated
+        }
+        var p = exrReadU64LE(data, offPos) as usize
+        if hdr.isMultiPart {
+            guard p + 4 <= data.len else {
+                fail ExrErr.Truncated
+            }
+            guard exrReadU32LE(data, p) as usize == partIdx else {
+                fail ExrErr.PartIndex
+            }
+            p += 4
+        }
+        guard p + 28 <= data.len else {
+            fail ExrErr.Truncated
+        }
+        let y = exrReadU32LE(data, p) as usize
+        let tblPacked = exrReadU64LE(data, p + 4) as usize
+        let dataPacked = exrReadU64LE(data, p + 12) as usize
+        let dataUnpacked = exrReadU64LE(data, p + 20) as usize
+        p += 28
+        guard p + tblPacked + dataPacked <= data.len && y < info.height else {
+            fail ExrErr.Truncated
+        }
+        exrDecompressIfZip(info.compression, data[p..p + tblPacked], tableBytes, scratch[..tableBytes], scratch[tableBytes..])?
+        var prev: u32 = 0
+        let rowStart = y * info.width
+        for x in 0..info.width {
+            let cum = exrReadU32LE(scratch[..tableBytes], x * 4)
+            guard cum >= prev else {
+                fail ExrErr.Header
+            }
+            outCounts[rowStart + x] = cum - prev
+            prev = cum
+        }
+        guard (prev as usize) * sb == dataUnpacked else {
+            fail ExrErr.Header
+        }
+        guard sampleOff + dataUnpacked <= outSamples.len else {
+            fail ExrErr.Short
+        }
+        exrDecompressIfZip(info.compression, data[p + tblPacked..p + tblPacked + dataPacked], dataUnpacked, outSamples[sampleOff..sampleOff + dataUnpacked], scratch)?
+        sampleOff += dataUnpacked
+    }
+    return sampleOff
+}
+
+// ── Cryptomatte 1.2.0 ────────────────────────────────────────────────────────
+func cryptoRotl32(x: u32, r: u32) -> u32 {
+    return (x << r) | (x >> (32 - r))
+}
+
+func MurmurHash3_32(data: []u8, seed: u32) -> u32 {
+    let c1: u32 = 0xcc9e2d51
+    let c2: u32 = 0x1b873593
+    var h = seed
+    let nblocks = data.len / 4
+    for i in 0..nblocks {
+        let off = i * 4
+        var k = (data[off] as u32) | ((data[off + 1] as u32) << 8) | ((data[off + 2] as u32) << 16) | ((data[off + 3] as u32) << 24)
+        k *= c1
+        k = cryptoRotl32(k, 15)
+        k *= c2
+        h ^= k
+        h = cryptoRotl32(h, 13)
+        h = h * 5 + 0xe6546b64
+    }
+    let tail = nblocks * 4
+    let rem = data.len - tail
+    var k1: u32 = 0
+    if rem >= 3 {
+        k1 ^= (data[tail + 2] as u32) << 16
+    }
+    if rem >= 2 {
+        k1 ^= (data[tail + 1] as u32) << 8
+    }
+    if rem >= 1 {
+        k1 ^= data[tail] as u32
+        k1 *= c1
+        k1 = cryptoRotl32(k1, 15)
+        k1 *= c2
+        h ^= k1
+    }
+    h ^= data.len as u32
+    h ^= h >> 16
+    h *= 0x85ebca6b
+    h ^= h >> 13
+    h *= 0xc2b2ae35
+    h ^= h >> 16
+    return h
+}
+
+// Exact Psyop Cryptomatte 1.2.0 float32 ID conversion: clamps exponent to
+// [1, 254] so NaN, Inf, zero, and subnormals can never appear as object IDs.
+func CryptoHashToFloat32(h: u32) -> f32 {
+    let mant = h & 0x007fffffu32
+    var exp = (h >> 23) & 0xffu32
+    if exp == 0 {
+        exp = 1
+    }
+    if exp == 255 {
+        exp = 254
+    }
+    return math.f32_from_bits((h & 0x80000000u32) | (exp << 23) | mant)
+}
+
+// Rank Cryptomatte samples per pixel, merging duplicate IDs and returning the
+// top-6 entries sorted descending by coverage (ties broken by ID bits).
+func CryptoTopK(rawIds: []f32, rawCoverages: []f32) -> CryptoTop6 {
+    var accIds: [64]f32
+    var accCov: [64]f32
+    var accLen: usize = 0
+    var n = rawIds.len
+    if rawCoverages.len < n {
+        n = rawCoverages.len
+    }
+    for i in 0..n {
+        let cov = rawCoverages[i]
+        if cov <= 0.0f32 {
+            continue
+        }
+        let idBits = math.f32_bits(rawIds[i])
+        var merged = false
+        for j in 0..accLen {
+            if math.f32_bits(accIds[j]) == idBits {
+                accCov[j] += cov
+                merged = true
+                break
+            }
+        }
+        if !merged && accLen < 64 {
+            accIds[accLen] = rawIds[i]
+            accCov[accLen] = cov
+            accLen += 1
+        }
+    }
+    // Simple insertion sort descending by coverage.
+    for i in 1..accLen {
+        let keyId = accIds[i]
+        let keyCov = accCov[i]
+        let keyBits = math.f32_bits(keyId)
+        var j = i
+        while j > 0 && (accCov[j - 1] < keyCov || (accCov[j - 1] == keyCov && math.f32_bits(accIds[j - 1]) > keyBits)) {
+            accIds[j] = accIds[j - 1]
+            accCov[j] = accCov[j - 1]
+            j -= 1
+        }
+        accIds[j] = keyId
+        accCov[j] = keyCov
+    }
+    var out: CryptoTop6
+    var k = accLen
+    if k > 6 {
+        k = 6
+    }
+    out.count = k
+    for i in 0..k {
+        out.entries[i] = CryptoEntry.{ id: accIds[i], coverage: accCov[i] }
+    }
+    return out
+}
+
+func cryptoHexDigit(v: u32) -> u8 {
+    let d = v & 0xfu32
+    if d < 10 {
+        return (48 + d) as u8
+    }
+    return (87 + d) as u8
+}
+
+func cryptoWriteHex8(w: &mut wire.ByteWriter, h: u32) {
+    var i: u32 = 8
+    while i > 0 {
+        i -= 1
+        wire.WriteU8(w, cryptoHexDigit(h >> (i * 4)))
+    }
+}
+
+func cryptoWriteHex7(w: &mut wire.ByteWriter, h: u32) {
+    var i: u32 = 8
+    while i > 1 {
+        i -= 1
+        wire.WriteU8(w, cryptoHexDigit(h >> (i * 4)))
+    }
+}
+
+func CryptoFormatManifest(names: []str, mut dst: []mut u8) -> usize ! ExrErr {
+    var w = wire.NewByteWriter(dst)
+    wire.WriteU8(&mut w, 123) // {
+    for i in 0..names.len {
+        if i > 0 {
+            wire.WriteU8(&mut w, 44) // ,
+        }
+        let s = names[i]
+        wire.WriteU8(&mut w, 34) // "
+        for j in 0..s.len {
+            let b = s[j]
+            if b == 34 || b == 92 {
+                wire.WriteU8(&mut w, 92)
+            }
+            wire.WriteU8(&mut w, b)
+        }
+        wire.WriteU8(&mut w, 34) // "
+        wire.WriteU8(&mut w, 58) // :
+        wire.WriteU8(&mut w, 34) // "
+        cryptoWriteHex8(&mut w, MurmurHash3_32(s.bytes(), 0))
+        wire.WriteU8(&mut w, 34) // "
+    }
+    wire.WriteU8(&mut w, 125) // }
+    guard w.err == wire.CursorError.Ok else {
+        fail ExrErr.Short
+    }
+    return w.pos
+}
+
+// Formats the 4 Cryptomatte 1.2.0 header string attributes:
+//   cryptomatte/<7hex>/name
+//   cryptomatte/<7hex>/hash
+//   cryptomatte/<7hex>/conversion
+//   cryptomatte/<7hex>/manifest
+func CryptoFormatHeaders(layerName: str, names: []str, mut keyBuf: []mut u8, mut manifestBuf: []mut u8, mut outAttrs: []mut ExrStringAttr) -> usize ! ExrErr {
+    guard outAttrs.len >= 4 else {
+        fail ExrErr.Short
+    }
+    let mLen = CryptoFormatManifest(names, manifestBuf)?
+    let h = MurmurHash3_32(layerName.bytes(), 0)
+    var kw = wire.NewByteWriter(keyBuf)
+    let suffixes = ["/name", "/hash", "/conversion", "/manifest"]
+    let vals = [layerName, "MurmurHash3_32", "uint32_to_float32", manifestBuf[..mLen].as_str()]
+    for i in 0..4 {
+        let start = kw.pos
+        let prefix = "cryptomatte/"
+        for j in 0..prefix.len {
+            wire.WriteU8(&mut kw, prefix[j])
+        }
+        cryptoWriteHex7(&mut kw, h)
+        let suf = suffixes[i]
+        for j in 0..suf.len {
+            wire.WriteU8(&mut kw, suf[j])
+        }
+        guard kw.err == wire.CursorError.Ok else {
+            fail ExrErr.Short
+        }
+        outAttrs[i] = ExrStringAttr.{ name: keyBuf[start..kw.pos].as_str(), value: vals[i] }
+    }
+    return 4
+}

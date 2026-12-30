@@ -1,0 +1,313 @@
+// std.gpu — layout, alignment, row-pitch copy, and fail-closed device box helpers.
+pkg std.gpu
+
+import std.math as sm
+
+const (
+    WebgpuRowAlign: u32 = 256
+    WebgpuCopyAlign: u64 = 4
+    U32Max: u64 = 0xffffffff
+    U64Max: u64 = 0xffffffffffffffffu64
+)
+
+@assert_fact(allocates == none)
+func IsPow2U32(n: u32) -> bool {
+    return n != 0 && (n & (n - 1)) == 0
+}
+
+@assert_fact(allocates == none)
+func IsPow2U64(n: u64) -> bool {
+    return n != 0 && (n & (n - 1)) == 0
+}
+
+@assert_fact(allocates == none)
+func AlignUpU32(value: u32, align: u32) -> ?u32 {
+    guard IsPow2U32(align) else {
+        return none
+    }
+    let mask = align - 1
+    guard value <= (U32Max as u32) - mask else {
+        return none
+    }
+    return some((value + mask) & (~mask))
+}
+
+@assert_fact(allocates == none)
+func AlignUpU64(value: u64, align: u64) -> ?u64 {
+    guard IsPow2U64(align) else {
+        return none
+    }
+    let mask = align - 1
+    guard value <= U64Max - mask else {
+        return none
+    }
+    return some((value + mask) & (~mask))
+}
+
+// NextCapPow2 grows current to at least needed by powers of two starting from
+// initial, never exceeding limit. If the next doubling would cross limit while
+// needed <= limit, it returns some(limit).
+@assert_fact(allocates == none)
+func NextCapPow2(current: u64, needed: u64, initial: u64, limit: u64) -> ?u64 {
+    guard needed <= limit else {
+        return none
+    }
+    if needed == 0 {
+        guard current <= limit else {
+            return none
+        }
+        return some(current)
+    }
+    if current >= needed && current <= limit {
+        return some(current)
+    }
+    var sz = current
+    if sz < initial {
+        sz = initial
+    }
+    if sz == 0 {
+        sz = 1
+    }
+    if sz > limit {
+        return some(limit)
+    }
+    let halfLimit = limit >> 1
+    while sz < needed {
+        if sz > halfLimit {
+            return some(limit)
+        }
+        sz <<= 1
+    }
+    return some(sz)
+}
+
+// RowLayout holds validated row-pitch geometry for texture/buffer transfers.
+// Construct only via New or Tight so alignment and multiplication overflow are checked.
+struct RowLayout {
+    tightBpr: u64,
+    alignedBpr: u64,
+    rows: u32,
+    align: u32,
+}
+
+func (self: &RowLayout) TightBpr() -> u64 {
+    return self.tightBpr
+}
+
+func (self: &RowLayout) AlignedBpr() -> u64 {
+    return self.alignedBpr
+}
+
+func (self: &RowLayout) AlignedBprU32() -> ?u32 {
+    guard self.alignedBpr <= U32Max else {
+        return none
+    }
+    return some(self.alignedBpr as u32)
+}
+
+func (self: &RowLayout) TightBytes() -> ?u64 {
+    let r = self.rows as u64
+    if r == 0 || self.tightBpr == 0 {
+        return some(0)
+    }
+    guard self.tightBpr <= U64Max / r else {
+        return none
+    }
+    return some(self.tightBpr * r)
+}
+
+func (self: &RowLayout) TotalBytes() -> ?u64 {
+    let r = self.rows as u64
+    if r == 0 || self.alignedBpr == 0 {
+        return some(0)
+    }
+    guard self.alignedBpr <= U64Max / r else {
+        return none
+    }
+    return some(self.alignedBpr * r)
+}
+
+func (self: &RowLayout) IsTight() -> bool {
+    return self.tightBpr == self.alignedBpr
+}
+
+@assert_fact(allocates == none)
+func RowLayoutNew(rowBytes: u64, rows: u32, align: u32) -> ?RowLayout {
+    guard IsPow2U32(align) else {
+        return none
+    }
+    let aligned = AlignUpU64(rowBytes, align as u64)
+    guard aligned.is_some() else {
+        return none
+    }
+    let bpr = aligned.unwrap_or(0)
+    let r = rows as u64
+    if r > 0 && bpr > 0 {
+        guard bpr <= U64Max / r else {
+            return none
+        }
+    }
+    return some(RowLayout.{ tightBpr: rowBytes, alignedBpr: bpr, rows: rows, align: align })
+}
+
+@assert_fact(allocates == none)
+func RowLayoutTight(rowBytes: u64, rows: u32) -> ?RowLayout {
+    return RowLayoutNew(rowBytes, rows, 1)
+}
+
+@assert_fact(allocates == none)
+func rowSpanFits(bufLen: usize, stride: u64, rowBytes: u64, rows: u32) -> bool {
+    guard rows > 0 && rowBytes > 0 else {
+        return true
+    }
+    guard stride >= rowBytes else {
+        return false
+    }
+    let lastIdx = (rows - 1) as u64
+    if lastIdx > 0 {
+        guard stride <= U64Max / lastIdx else {
+            return false
+        }
+    }
+    let lastOff = lastIdx * stride
+    guard rowBytes <= U64Max - lastOff else {
+        return false
+    }
+    return lastOff + rowBytes <= (bufLen as u64)
+}
+
+// CopyRows copies rows of rowBytes from src (with srcBpr) into dst (with dstBpr).
+// Uses a single bulk storage.copy when both sides are tightly packed.
+@assert_fact(allocates == none)
+func CopyRows(mut dst: []mut u8, dstBpr: u64, src: []u8, srcBpr: u64, rowBytes: u64, rows: u32) -> bool {
+    if rows == 0 || rowBytes == 0 {
+        return true
+    }
+    guard rowSpanFits(dst.len, dstBpr, rowBytes, rows) else {
+        return false
+    }
+    guard rowSpanFits(src.len, srcBpr, rowBytes, rows) else {
+        return false
+    }
+    let rowU = rowBytes as usize
+    if dstBpr == rowBytes && srcBpr == rowBytes {
+        let total = (rows as u64) * rowBytes
+        let totalU = total as usize
+        return storage.copy(dst[0..totalU], src[0..totalU]) == totalU
+    }
+    let dstStride = dstBpr as usize
+    let srcStride = srcBpr as usize
+    for r in 0..rows {
+        let ru = r as usize
+        let dOff = ru * dstStride
+        let sOff = ru * srcStride
+        if storage.copy(dst[dOff..dOff + rowU], src[sOff..sOff + rowU]) != rowU {
+            return false
+        }
+    }
+    return true
+}
+
+// DeviceBox is a non-empty half-open pixel rectangle [x0, x1) x [y0, y1).
+struct DeviceBox {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+}
+
+func (self: &DeviceBox) Width() -> u32 {
+    return self.x1 - self.x0
+}
+
+func (self: &DeviceBox) Height() -> u32 {
+    return self.y1 - self.y0
+}
+
+func (self: &DeviceBox) Union(other: DeviceBox) -> DeviceBox {
+    return DeviceBox.{ x0: min(self.x0, other.x0), y0: min(self.y0, other.y0), x1: max(self.x1, other.x1), y1: max(self.y1, other.y1) }
+}
+
+func (self: &DeviceBox) Intersect(other: DeviceBox) -> ?DeviceBox {
+    let nx0 = max(self.x0, other.x0)
+    let ny0 = max(self.y0, other.y0)
+    let nx1 = min(self.x1, other.x1)
+    let ny1 = min(self.y1, other.y1)
+    guard nx1 > nx0 && ny1 > ny0 else {
+        return none
+    }
+    return some(DeviceBox.{ x0: nx0, y0: ny0, x1: nx1, y1: ny1 })
+}
+
+@assert_fact(allocates == none)
+func DeviceBoxNew(x0: u32, y0: u32, x1: u32, y1: u32) -> ?DeviceBox {
+    guard x1 > x0 && y1 > y0 else {
+        return none
+    }
+    return some(DeviceBox.{ x0: x0, y0: y0, x1: x1, y1: y1 })
+}
+
+// DeviceBoxFromPtRect converts a point-space rect (x, y, w, h) at scale with
+// pixel padding into a clipped non-empty DeviceBox within [0, maxW) x [0, maxH).
+// Fails closed on NaN, Inf, non-positive size/scale, negative padding, or empty clip.
+@assert_fact(allocates == none)
+func DeviceBoxFromPtRect(x: f64, y: f64, w: f64, h: f64, scale: f64, padPx: f64, maxW: u32, maxH: u32) -> ?DeviceBox {
+    guard maxW > 0 && maxH > 0 else {
+        return none
+    }
+    guard sm.IsFiniteF64(x) && sm.IsFiniteF64(y) && sm.IsFiniteF64(w) && sm.IsFiniteF64(h) else {
+        return none
+    }
+    guard sm.IsFiniteF64(scale) && sm.IsFiniteF64(padPx) else {
+        return none
+    }
+    guard scale > 0.0 && w > 0.0 && h > 0.0 && padPx >= 0.0 else {
+        return none
+    }
+    let rx1 = x + w
+    let ry1 = y + h
+    guard sm.IsFiniteF64(rx1) && sm.IsFiniteF64(ry1) else {
+        return none
+    }
+    let sx0 = math.floor(x * scale) - padPx
+    let sy0 = math.floor(y * scale) - padPx
+    let sx1 = math.ceil(rx1 * scale) + padPx
+    let sy1 = math.ceil(ry1 * scale) + padPx
+    guard sm.IsFiniteF64(sx0) && sm.IsFiniteF64(sy0) && sm.IsFiniteF64(sx1) && sm.IsFiniteF64(sy1) else {
+        return none
+    }
+    let mw = maxW as f64
+    let mh = maxH as f64
+    let cx0 = if sx0 < 0.0 {
+        0.0
+    } else if sx0 > mw {
+        mw
+    } else {
+        sx0
+    }
+    let cy0 = if sy0 < 0.0 {
+        0.0
+    } else if sy0 > mh {
+        mh
+    } else {
+        sy0
+    }
+    let cx1 = if sx1 < 0.0 {
+        0.0
+    } else if sx1 > mw {
+        mw
+    } else {
+        sx1
+    }
+    let cy1 = if sy1 < 0.0 {
+        0.0
+    } else if sy1 > mh {
+        mh
+    } else {
+        sy1
+    }
+    guard cx1 > cx0 && cy1 > cy0 else {
+        return none
+    }
+    return some(DeviceBox.{ x0: cx0 as u32, y0: cy0 as u32, x1: cx1 as u32, y1: cy1 as u32 })
+}

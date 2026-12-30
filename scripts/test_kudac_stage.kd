@@ -1,0 +1,725 @@
+#!/usr/bin/env -S kuda run
+
+// Verification suite for std.stage (stage_time.kd, stage.kd) and
+// std.selena KTJ1 tile journal (tile_journal.kd).
+//
+// Builds a temporary project with the real source files using an ordinary
+// `kuda build` so @assert_fact(allocates == none) is enforced, executes the
+// compiled binary, and cleans up all temporary files.
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [1048576]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var root: str
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used, "path pool full")
+    for i in 0..a.len {
+        pool[start + i] = a[i]
+    }
+    for i in 0..b.len {
+        pool[start + a.len + i] = b[i]
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 120000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func outText() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func replacePkg(src: []u8, oldPkg: str, newPkg: str, mut dst: []mut u8) -> usize {
+    let oldBytes = oldPkg.bytes()
+    let newBytes = newPkg.bytes()
+    var i: usize
+    var j: usize
+    var replaced = false
+    while i < src.len {
+        if !replaced && i + oldBytes.len <= src.len {
+            var matched = true
+            for k in 0..oldBytes.len {
+                if src[i + k] != oldBytes[k] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                for k in 0..newBytes.len {
+                    dst[j] = newBytes[k]
+                    j += 1
+                }
+                i += oldBytes.len
+                replaced = true
+                continue
+            }
+        }
+        dst[j] = src[i]
+        i += 1
+        j += 1
+    }
+    return j
+}
+
+func copyWithPkg(srcPath: str, dstPath: str, oldPkg: str, newPkg: str) -> bool uses /fs:rw {
+    arena a(262144) {
+        let data = fs.read_file(a, srcPath)
+        if data.err != 0 {
+            println("FAIL: read {srcPath}: errno {data.err}")
+            return false
+        }
+        var buf: [262144]u8
+        let n = replacePkg(data.val, oldPkg, newPkg, buf[..])
+        let w = fs.write_file(dstPath, buf[0..n])
+        if w.err != 0 || w.val != n {
+            println("FAIL: write {dstPath}: errno {w.err}")
+            return false
+        }
+    }
+    return true
+}
+
+func writeText(path: str, text: str) -> bool uses /fs:rw {
+    let w = fs.write_file(path, text.bytes())
+    if w.err != 0 || w.val != text.len {
+        println("FAIL: write {path}: errno {w.err}")
+        return false
+    }
+    return true
+}
+
+func cleanupTemp(dir: str) uses /fs:rw {
+    fs.unlink(cat(dir, "/journal.ktj"))
+    fs.unlink(cat(dir, "/journal_bad.ktj"))
+    fs.unlink(cat(dir, "/stage_runner"))
+    fs.unlink(cat(dir, "/proj/stage/stage_time.kd"))
+    fs.unlink(cat(dir, "/proj/stage/stage.kd"))
+    fs.unlink(cat(dir, "/proj/selena/tile_journal.kd"))
+    fs.unlink(cat(dir, "/proj/main.kd"))
+    fs.unlink(cat(dir, "/proj/kuda.toml"))
+    fs.rmdir(cat(dir, "/proj/stage"))
+    fs.rmdir(cat(dir, "/proj/selena"))
+    fs.rmdir(cat(dir, "/proj"))
+    fs.rmdir(dir)
+}
+
+func harnessSource() -> str {
+    return """
+pkg main
+
+import (
+    stagetest.stage
+    stagetest.selena
+)
+
+func approxEq(a: f64, b: f64, eps: f64) -> bool {
+    var d = a - b
+    if d < 0.0 {
+        d = -d
+    }
+    return d <= eps
+}
+
+func checkTimeCode() {
+    let t0 = stage.FromFrames(0, 24, 1)
+    let t1 = stage.FromFrames(24, 24, 1)
+    let tHalf = stage.Subframe(12, 0.0, 24, 1)
+    assert(stage.TimeCodeIsValid(t0), "t0 valid")
+    assert(stage.Compare(t0, t1) == -1, "t0 < t1")
+    assert(stage.Compare(t1, t0) == 1, "t1 > t0")
+    assert(stage.Compare(stage.TimeCode.{ num: 1, den: 2 }, stage.TimeCode.{ num: 2, den: 4 }) == 0, "1/2 == 2/4")
+    assert(stage.Compare(stage.TimeCode.{ num: -3, den: 4 }, stage.TimeCode.{ num: -1, den: 2 }) == -1, "-3/4 < -1/2")
+    assert(approxEq(stage.ToSeconds(t1), 1.0, 0.000000001), "24f@24 == 1s")
+    assert(approxEq(stage.ToSeconds(tHalf), 0.5, 0.000000001), "12f@24 == 0.5s")
+    let sub = stage.Subframe(10, 0.25, 24, 1)
+    assert(sub.num == 41 && sub.den == 96, "Subframe(10, 0.25, 24, 1) == 41/96")
+    let ntsc = stage.Subframe(10, 0.5, 24000, 1001)
+    assert(ntsc.num == 7007 && ntsc.den == 16000, "NTSC subframe exact reduced")
+    assert(stage.Compare(ntsc, stage.TimeCode.{ num: 21021, den: 48000 }) == 0, "NTSC subframe == 21021/48000")
+    let bad = stage.FromFrames(1, 0, 1)
+    assert(!stage.TimeCodeIsValid(bad), "zero fpsNum invalid")
+    assert(stage.Compare(bad, t0) == -1, "invalid sorts before valid")
+    let bigA = stage.TimeCode.{ num: 0x3fffffffffffffff, den: 0xffffffff }
+    let bigB = stage.TimeCode.{ num: 0x3ffffffffffffffe, den: 0xffffffff }
+    assert(stage.Compare(bigA, bigB) == 1, "large rational compare overflow-safe")
+    println("ok: timecode")
+}
+
+func checkQuatAndTracks() {
+    let qa = stage.Quat.{ x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    // Antipodal hemisphere representation of a 90-degree Y rotation.
+    let s = math.sqrt(0.5)
+    let qbNeg = stage.Quat.{ x: 0.0, y: -s, z: 0.0, w: -s }
+    let mid = stage.QuatSlerp(qa, qbNeg, 0.5)
+    // Shortest arc must take the positive-w hemisphere (w > 0.9, y > 0.3).
+    assert(mid.w > 0.9 && mid.y > 0.3, "QuatSlerp flips hemisphere for shortest arc")
+    let norm = mid.x * mid.x + mid.y * mid.y + mid.z * mid.z + mid.w * mid.w
+    assert(approxEq(norm, 1.0, 0.000000001), "QuatSlerp unit norm")
+    let endA = stage.QuatSlerp(qa, qbNeg, 0.0)
+    assert(approxEq(endA.w, 1.0, 0.000000001), "QuatSlerp t=0")
+    let close = stage.QuatNormalize(stage.Quat.{ x: 0.0, y: 0.001, z: 0.0, w: 1.0 })
+    let midClose = stage.QuatSlerp(qa, close, 0.5)
+    assert(midClose.y > 0.0004 && midClose.w > 0.999, "QuatSlerp near-identical fallback")
+
+    var fs: [3]stage.FloatSample
+    fs[0] = stage.FloatSample.{ time: stage.FromFrames(0, 24, 1), value: 0.0, mode: stage.InterpMode.Linear }
+    fs[1] = stage.FloatSample.{ time: stage.FromFrames(12, 24, 1), value: 1.0, mode: stage.InterpMode.Step }
+    fs[2] = stage.FloatSample.{ time: stage.FromFrames(24, 24, 1), value: 3.0, mode: stage.InterpMode.Linear }
+    assert(approxEq(stage.EvalFloatTrack(fs[..], stage.FromFrames(-5, 24, 1), 9.0), 0.0, 0.000000001), "float clamp low")
+    assert(approxEq(stage.EvalFloatTrack(fs[..], stage.FromFrames(6, 24, 1), 9.0), 0.5, 0.000000001), "float linear mid")
+    assert(approxEq(stage.EvalFloatTrack(fs[..], stage.FromFrames(18, 24, 1), 9.0), 1.0, 0.000000001), "float step hold")
+    assert(approxEq(stage.EvalFloatTrack(fs[..], stage.FromFrames(40, 24, 1), 9.0), 3.0, 0.000000001), "float clamp high")
+
+    var hs: [2]stage.FloatSample
+    hs[0] = stage.FloatSample.{ time: stage.TimeCode.{ num: 0, den: 1 }, value: 0.0, mode: stage.InterpMode.CubicHermite, outTangent: 0.0 }
+    hs[1] = stage.FloatSample.{ time: stage.TimeCode.{ num: 1, den: 1 }, value: 1.0, mode: stage.InterpMode.CubicHermite, inTangent: 0.0 }
+    assert(approxEq(stage.EvalFloatTrack(hs[..], stage.TimeCode.{ num: 1, den: 2 }, 0.0), 0.5, 0.000000001), "hermite midpoint")
+
+    var vs: [2]stage.Vec3Sample
+    vs[0] = stage.Vec3Sample.{ time: stage.TimeCode.{ num: 0, den: 1 }, value: stage.Vec3.{ x: 0.0, y: 2.0, z: 4.0 }, mode: stage.InterpMode.Linear }
+    vs[1] = stage.Vec3Sample.{ time: stage.TimeCode.{ num: 2, den: 1 }, value: stage.Vec3.{ x: 4.0, y: 6.0, z: 0.0 }, mode: stage.InterpMode.Linear }
+    let vMid = stage.EvalVec3Track(vs[..], stage.TimeCode.{ num: 1, den: 1 }, stage.Vec3Zero())
+    assert(approxEq(vMid.x, 2.0, 0.000000001) && approxEq(vMid.y, 4.0, 0.000000001) && approxEq(vMid.z, 2.0, 0.000000001), "vec3 lerp")
+
+    var qs: [2]stage.QuatSample
+    qs[0] = stage.QuatSample.{ time: stage.TimeCode.{ num: 0, den: 1 }, value: qa, mode: stage.InterpMode.Slerp }
+    qs[1] = stage.QuatSample.{ time: stage.TimeCode.{ num: 1, den: 1 }, value: qbNeg, mode: stage.InterpMode.Slerp }
+    let qTrack = stage.EvalQuatTrack(qs[..], stage.TimeCode.{ num: 1, den: 2 }, qa)
+    assert(qTrack.w > 0.9 && qTrack.y > 0.3, "quat track slerp shortest arc")
+    println("ok: quat_and_tracks")
+}
+
+func checkStageResolution() {
+    assert(stage.ValidPrimPath("/Set/Hero/Cup"), "valid prim path")
+    assert(!stage.ValidPrimPath("Set/Hero"), "missing leading slash")
+    assert(!stage.ValidPrimPath("/Set//Cup"), "empty segment")
+    assert(!stage.ValidPrimPath("/Set/1Cup"), "leading digit")
+    assert(!stage.ValidPrimPath("/Set/Cup/"), "trailing slash")
+
+    var radiusSamples: [2]stage.FloatSample
+    radiusSamples[0] = stage.FloatSample.{ time: stage.TimeCode.{ num: 0, den: 1 }, value: 1.0, mode: stage.InterpMode.Linear }
+    radiusSamples[1] = stage.FloatSample.{ time: stage.TimeCode.{ num: 2, den: 1 }, value: 3.0, mode: stage.InterpMode.Linear }
+
+    var roughSamples: [2]stage.FloatSample
+    roughSamples[0] = stage.FloatSample.{ time: stage.TimeCode.{ num: 0, den: 1 }, value: 0.2, mode: stage.InterpMode.Linear }
+    roughSamples[1] = stage.FloatSample.{ time: stage.TimeCode.{ num: 2, den: 1 }, value: 0.8, mode: stage.InterpMode.Linear }
+
+    // Layer 0 (base): asset geometry + time samples + variants + prototype.
+    var baseOps: [6]stage.AttrOpinion
+    baseOps[0] = stage.AttrOpinion.{ prim: "/Proto/Vase", name: "height", value: stage.AttrFloat(0.4, stage.ParamDomain.Geo), hasDefault: true }
+    baseOps[1] = stage.AttrOpinion.{ prim: "/Set/Vase", name: "radius", value: stage.AttrFloat(0.0, stage.ParamDomain.Geo), floatSamples: radiusSamples[..], hasSamples: true, sampleKind: stage.AttrKind.Float }
+    baseOps[2] = stage.AttrOpinion.{ prim: "/Set/Vase", name: "coat_roughness", value: stage.AttrFloat(0.0, stage.ParamDomain.Look), floatSamples: roughSamples[..], hasSamples: true, sampleKind: stage.AttrKind.Float }
+    baseOps[3] = stage.AttrOpinion.{ prim: "/Set/Vase", name: "temp_attr", value: stage.AttrFloat(42.0, stage.ParamDomain.Look), hasDefault: true }
+    baseOps[4] = stage.AttrOpinion.{ prim: "/Set/Vase", name: "finish_spec", value: stage.AttrFloat(0.1, stage.ParamDomain.Look), hasDefault: true, variantSet: "finish", variant: "glossy" }
+    baseOps[5] = stage.AttrOpinion.{ prim: "/Set/Vase", name: "finish_spec", value: stage.AttrFloat(0.9, stage.ParamDomain.Look), hasDefault: true, variantSet: "finish", variant: "matte" }
+
+    var baseVars: [1]stage.VariantSelect
+    baseVars[0] = stage.VariantSelect.{ prim: "/Set/Vase", set: "finish", selected: "glossy" }
+
+    var baseRefs: [1]stage.ReferenceArc
+    baseRefs[0] = stage.ReferenceArc.{ prim: "/Set/Vase", targetPrim: "/Proto/Vase", targetLayer: "base" }
+
+    var baseInsts: [1]stage.InstanceBinding
+    baseInsts[0] = stage.InstanceBinding.{ instancePath: "/Set/VaseCopy", prototypePath: "/Proto/Vase" }
+
+    // Layer 1 (override): default masks weaker time sample, ValueBlock un-authors,
+    // variant switches to matte.
+    var overOps: [2]stage.AttrOpinion
+    overOps[0] = stage.AttrOpinion.{ prim: "/Set/Vase", name: "coat_roughness", value: stage.AttrFloat(0.25, stage.ParamDomain.Look), hasDefault: true }
+    overOps[1] = stage.AttrOpinion.{ prim: "/Set/Vase", name: "temp_attr", value: stage.AttrValueBlock(stage.ParamDomain.Look), hasDefault: true }
+
+    var overVars: [1]stage.VariantSelect
+    overVars[0] = stage.VariantSelect.{ prim: "/Set/Vase", set: "finish", selected: "matte" }
+
+    var layers: [2]stage.StageLayer
+    layers[0] = stage.StageLayer.{ name: "base", opinions: baseOps[..], references: baseRefs[..], variants: baseVars[..], instances: baseInsts[..] }
+    layers[1] = stage.StageLayer.{ name: "look_over", isOverride: true, opinions: overOps[..], variants: overVars[..] }
+
+    var scratch: stage.StageScratch
+    var flat: stage.FlatStage
+    let t1 = stage.TimeCode.{ num: 1, den: 1 }
+    let st = stage.Flatten(layers[..], t1, &mut scratch, &mut flat)
+    assert(st == stage.StageStatus.Ok, "flatten ok")
+
+    // Weaker layer time sample wins when stronger layer has no opinion.
+    let rad = stage.GetAttr(&flat, "/Set/Vase", "radius")
+    assert(rad.has_val && approxEq(rad.val.value.f, 2.0, 0.000000001), "weaker time sample wins")
+    assert(rad.val.fromTimeSample && rad.val.origin.arc == stage.ArcKind.Sublayer && rad.val.origin.layer == "base", "sublayer sample provenance")
+
+    // Stronger layer default MASKS weaker layer time samples (USD rule!).
+    let rough = stage.GetAttr(&flat, "/Set/Vase", "coat_roughness")
+    assert(rough.has_val && approxEq(rough.val.value.f, 0.25, 0.000000001), "stronger default masks weaker time samples")
+    assert(!rough.val.fromTimeSample && rough.val.origin.arc == stage.ArcKind.Override && rough.val.origin.layer == "look_over", "override origin")
+
+    // ValueBlock explicitly un-authors; provenance remains visible via GetOrigin.
+    assert(!stage.GetAttr(&flat, "/Set/Vase", "temp_attr").has_val, "ValueBlock un-authors attr")
+    let blkOrig = stage.GetOrigin(&flat, "/Set/Vase", "temp_attr")
+    assert(blkOrig.has_val && blkOrig.val.layer == "look_over", "ValueBlock origin preserved")
+
+    // Variant selection from stronger layer wins.
+    let fin = stage.GetAttr(&flat, "/Set/Vase", "finish_spec")
+    assert(fin.has_val && approxEq(fin.val.value.f, 0.9, 0.000000001), "variant matte selected")
+    assert(fin.val.origin.arc == stage.ArcKind.Variant && fin.val.origin.variantSet == "finish" && fin.val.origin.variant == "matte", "variant origin")
+
+    // Reference resolution & provenance.
+    let hRef = stage.GetAttr(&flat, "/Set/Vase", "height")
+    assert(hRef.has_val && approxEq(hRef.val.value.f, 0.4, 0.000000001), "reference height")
+    assert(hRef.val.origin.arc == stage.ArcKind.Reference && hRef.val.origin.prim == "/Proto/Vase", "reference origin")
+
+    // Prototype / instance binding provenance.
+    let hInst = stage.GetAttr(&flat, "/Set/VaseCopy", "height")
+    assert(hInst.has_val && approxEq(hInst.val.value.f, 0.4, 0.000000001), "prototype height")
+    assert(hInst.val.origin.arc == stage.ArcKind.Prototype, "prototype origin")
+
+    // ParamDomain change isolation: Look edit does NOT dirty Geo.
+    var overOps2: [2]stage.AttrOpinion
+    overOps2[0] = stage.AttrOpinion.{ prim: "/Set/Vase", name: "coat_roughness", value: stage.AttrFloat(0.65, stage.ParamDomain.Look), hasDefault: true }
+    overOps2[1] = overOps[1]
+    layers[1] = stage.StageLayer.{ name: "look_over", isOverride: true, opinions: overOps2[..], variants: overVars[..] }
+    var flat2: stage.FlatStage
+    assert(stage.Flatten(layers[..], t1, &mut scratch, &mut flat2) == stage.StageStatus.Ok, "flatten2 ok")
+    let dirty = stage.ComputeChanges(&flat, &flat2)
+    assert(dirty == stage.DomainLook, "only Look domain dirty")
+    assert((dirty & stage.DomainGeo) == 0, "Geo domain stays clean")
+
+    // Identical flatten produces zero dirty flags.
+    assert(stage.ComputeChanges(&flat2, &flat2) == 0, "no change -> zero dirty")
+
+    // Cycle detection (3-hop cycle A -> B -> C -> A).
+    var cycRefs: [3]stage.ReferenceArc
+    cycRefs[0] = stage.ReferenceArc.{ prim: "/A", targetPrim: "/B" }
+    cycRefs[1] = stage.ReferenceArc.{ prim: "/B", targetPrim: "/C" }
+    cycRefs[2] = stage.ReferenceArc.{ prim: "/C", targetPrim: "/A" }
+    var cycLayer: [1]stage.StageLayer
+    cycLayer[0] = stage.StageLayer.{ name: "cyc", references: cycRefs[..] }
+    var flatCyc: stage.FlatStage
+    assert(stage.Flatten(cycLayer[..], t1, &mut scratch, &mut flatCyc) == stage.StageStatus.ReferenceCycle, "3-hop cycle detected")
+
+    // Self cycle detection (A -> A).
+    var selfRef: [1]stage.ReferenceArc
+    selfRef[0] = stage.ReferenceArc.{ prim: "/A", targetPrim: "/A" }
+    cycLayer[0] = stage.StageLayer.{ name: "selfcyc", references: selfRef[..] }
+    assert(stage.Flatten(cycLayer[..], t1, &mut scratch, &mut flatCyc) == stage.StageStatus.ReferenceCycle, "self cycle detected")
+    println("ok: stage_resolution")
+}
+
+func checkSetOverrides() {
+    var qualityChoices: [3]str = ["draft", "final", "hero"]
+    var specs: [5]stage.ParamSpec
+    specs[0] = stage.ParamSpec.{ path: "/Set/Vase.coat_roughness", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Look, unit: "", hasRange: true, minVal: 0.0, maxVal: 1.0, help: "Clearcoat roughness" }
+    specs[1] = stage.ParamSpec.{ path: "key_az", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Look, unit: "rad", hasRange: true, minVal: -3.141592653589793, maxVal: 3.141592653589793, help: "Key light azimuth" }
+    specs[2] = stage.ParamSpec.{ path: "/Rig/Cam.focal", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Camera, unit: "m", hasRange: true, minVal: 0.01, maxVal: 0.2, help: "Focal length" }
+    specs[3] = stage.ParamSpec.{ path: "quality", kind: stage.AttrKind.String, domain: stage.ParamDomain.Post, choices: qualityChoices[..], help: "Quality preset" }
+    specs[4] = stage.ParamSpec.{ path: "enabled", kind: stage.AttrKind.Bool, domain: stage.ParamDomain.Sim, help: "Enable simulation" }
+
+    var parsed: stage.ParsedOverride
+    assert(stage.ParseSetOverride("/Set/Vase.coat_roughness=0.25", specs[..], &mut parsed) == stage.OverrideErr.None, "parse coat_roughness")
+    assert(parsed.prim == "/Set/Vase" && parsed.attr == "coat_roughness" && approxEq(parsed.value.f, 0.25, 0.000000001), "coat_roughness fields")
+
+    assert(stage.ParseSetOverride("key_az=35deg", specs[..], &mut parsed) == stage.OverrideErr.None, "parse key_az=35deg")
+    assert(approxEq(parsed.value.f, 35.0 * 3.14159265358979323846 / 180.0, 0.000000001), "deg -> rad conversion")
+
+    assert(stage.ParseSetOverride("/Rig/Cam.focal=50mm", specs[..], &mut parsed) == stage.OverrideErr.None, "parse focal=50mm")
+    assert(approxEq(parsed.value.f, 0.05, 0.000000001), "mm -> m conversion")
+
+    assert(stage.ParseSetOverride("quality=hero", specs[..], &mut parsed) == stage.OverrideErr.None, "parse choice")
+    assert(parsed.value.s == "hero", "choice value")
+    assert(stage.ParseSetOverride("enabled=true", specs[..], &mut parsed) == stage.OverrideErr.None && parsed.value.b, "parse bool")
+
+    // Fail-closed rejections.
+    assert(stage.ParseSetOverride("unknown=1", specs[..], &mut parsed) == stage.OverrideErr.UnknownParam, "reject unknown")
+    assert(stage.ParseSetOverride("no_equals", specs[..], &mut parsed) == stage.OverrideErr.Syntax, "reject syntax")
+    assert(stage.ParseSetOverride("/Set/Vase.coat_roughness=1.5", specs[..], &mut parsed) == stage.OverrideErr.OutOfRange, "reject range")
+    assert(stage.ParseSetOverride("key_az=12parsec", specs[..], &mut parsed) == stage.OverrideErr.InvalidUnit, "reject bad unit")
+    assert(stage.ParseSetOverride("key_az=5m", specs[..], &mut parsed) == stage.OverrideErr.UnitMismatch, "reject unit mismatch")
+    assert(stage.ParseSetOverride("quality=ultra", specs[..], &mut parsed) == stage.OverrideErr.InvalidChoice, "reject choice")
+
+    var jsonBuf: [2048]u8
+    let jLen = stage.EmitParamSchemaJson(specs[..], jsonBuf[..])
+    assert(jLen.has_val && jLen.val > 50, "schema json emitted")
+    let js = jsonBuf[0..jLen.val].as_str()
+    assert(js.starts_with("{\\\"params\\\":[{"), "schema starts with object")
+    assert(js.ends_with("}]}"), "schema ends cleanly")
+    var tiny: [16]u8
+    assert(!stage.EmitParamSchemaJson(specs[..], tiny[..]).has_val, "short buffer rejected")
+    println("ok: set_overrides")
+}
+
+func fillDigest(seed: u8, mut out: &mut [32]u8) {
+    for i in 0..32 {
+        out[i] = (seed + (i as u8) * 7)
+    }
+}
+
+func fillTileSamples(tx: u32, ty: u32, sStart: u32, sCount: u32, hdr: &selena.JournalHeader, mut out: []mut f32) -> usize {
+    let tw = selena.JournalTileWidth(hdr, tx) as usize
+    let th = selena.JournalTileHeight(hdr, ty) as usize
+    let ch = hdr.channels as usize
+    var idx: usize
+    for ly in 0..th {
+        for lx in 0..tw {
+            for c in 0..ch {
+                let x = (tx * hdr.tileSize) as usize + lx
+                let y = (ty * hdr.tileSize) as usize + ly
+                // Non-power-of-two fractions to catch any floating-point re-ordering drift!
+                let base = ((x * 3 + y * 5 + c) as f32) * 0.137f32
+                let wave = ((sStart + 1) as f32) * 0.03125f32 + ((sCount) as f32) * 0.007f32
+                out[idx] = base + wave
+                idx += 1
+            }
+        }
+    }
+    return idx
+}
+
+func packF32ToBytes(src: []f32, mut dst: []mut u8) -> usize {
+    for i in 0..src.len {
+        let bits = math.f32_bits(src[i])
+        let off = i * 4
+        dst[off] = bits as u8
+        dst[off + 1] = (bits >> 8) as u8
+        dst[off + 2] = (bits >> 16) as u8
+        dst[off + 3] = (bits >> 24) as u8
+    }
+    return src.len * 4
+}
+
+func accumulateRefTile(hdr: &selena.JournalHeader, tx: u32, ty: u32, samples: []f32, mut film: []mut f32) {
+    let tw = selena.JournalTileWidth(hdr, tx) as usize
+    let th = selena.JournalTileHeight(hdr, ty) as usize
+    let ch = hdr.channels as usize
+    let imgW = hdr.width as usize
+    let x0 = (tx * hdr.tileSize) as usize
+    let y0 = (ty * hdr.tileSize) as usize
+    var idx: usize
+    for ly in 0..th {
+        let rowBase = ((y0 + ly) * imgW + x0) * ch
+        for lx in 0..tw {
+            let pixBase = rowBase + lx * ch
+            for c in 0..ch {
+                film[pixBase + c] = film[pixBase + c] + samples[idx]
+                idx += 1
+            }
+        }
+    }
+}
+
+func isDigestErr(e: selena.JournalErr) -> bool {
+    return match e {
+        .DigestMismatch => true,
+        _ => false,
+    }
+}
+
+func isCrcErr(e: selena.JournalErr) -> bool {
+    return match e {
+        .BadCrc => true,
+        _ => false,
+    }
+}
+
+func isConflictErr(e: selena.JournalErr) -> bool {
+    return match e {
+        .Conflict => true,
+        _ => false,
+    }
+}
+
+var refFilm: [67200]f32
+var resumedFilm: [67200]f32
+var tileF32: [49152]f32
+var tileBytes: [196608]u8
+var frameBuf: [196660]u8
+var fileBuf: [4194304]u8
+
+func mustOpen(path: str, hdr: &selena.JournalHeader) -> i32 uses /fs:rw {
+    match selena.JournalOpenOrCreate(path, hdr) {
+        Result.Ok(fd) => {
+            return fd
+        },
+        _ => {
+            panic("JournalOpenOrCreate failed")
+        },
+    }
+    return -1
+}
+
+func mustAppend(fd: i32, hdr: &selena.JournalHeader, rec: &selena.TileRecord, payload: []u8) uses /fs:rw {
+    match selena.JournalAppendTile(fd, hdr, rec, payload, frameBuf[..]) {
+        Result.Ok(_) => {},
+        _ => panic("JournalAppendTile failed"),
+    }
+}
+
+func mustEncodeTile(hdr: &selena.JournalHeader, rec: &selena.TileRecord, payload: []u8) -> usize {
+    match selena.JournalEncodeTile(hdr, rec, payload, frameBuf[..]) {
+        Result.Ok(n) => {
+            return n
+        },
+        _ => {
+            panic("JournalEncodeTile failed")
+        },
+    }
+    return 0
+}
+
+func mustEncodeHeader(hdr: &selena.JournalHeader, mut dst: []mut u8) -> usize {
+    match selena.JournalEncodeHeader(hdr, dst) {
+        Result.Ok(n) => {
+            return n
+        },
+        _ => {
+            panic("JournalEncodeHeader failed")
+        },
+    }
+    return 0
+}
+
+func mustEncodeTileF32(hdr: &selena.JournalHeader, tx: u32, ty: u32, sStart: u32, sCount: u32, samples: []f32, mut dst: []mut u8) -> usize {
+    match selena.JournalEncodeTileF32(hdr, tx, ty, sStart, sCount, samples, dst) {
+        Result.Ok(n) => {
+            return n
+        },
+        _ => {
+            panic("JournalEncodeTileF32 failed")
+        },
+    }
+    return 0
+}
+
+func checkTileJournal(journalPath: str) uses /fs:rw {
+    var hdr = selena.JournalHeader.{ version: 1, width: 160, height: 140, tileSize: 128, channels: 3, targetSamples: 8 }
+    fillDigest(11, &mut hdr.sceneDigest)
+    fillDigest(22, &mut hdr.shaderDigest)
+    fillDigest(33, &mut hdr.samplerDigest)
+    fillDigest(44, &mut hdr.profileDigest)
+
+    // Reference accumulation: canonical tile order, ascending sampleStart.
+    let batchStarts: [3]u32 = [0, 3, 5]
+    let batchCounts: [3]u32 = [3, 2, 3]
+    for ty in 0..2 {
+        for tx in 0..2 {
+            for bi in 0..3 {
+                let n = fillTileSamples(tx as u32, ty as u32, batchStarts[bi], batchCounts[bi], &hdr, tileF32[..])
+                accumulateRefTile(&hdr, tx as u32, ty as u32, tileF32[0..n], refFilm[..])
+            }
+        }
+    }
+
+    // First session: write out-of-order subset of tile batches + simulated crash tail.
+    fs.unlink(journalPath)
+    let fd1 = mustOpen(journalPath, &hdr)
+    let n1 = fillTileSamples(1, 1, 5, 3, &hdr, tileF32[..])
+    let p1 = packF32ToBytes(tileF32[0..n1], tileBytes[..])
+    let r1 = selena.TileRecord.{ tileX: 1, tileY: 1, sampleStart: 5, sampleCount: 3, payloadLen: p1 as u32 }
+    mustAppend(fd1, &hdr, &r1, tileBytes[0..p1])
+    let n2 = fillTileSamples(0, 0, 0, 3, &hdr, tileF32[..])
+    let p2 = packF32ToBytes(tileF32[0..n2], tileBytes[..])
+    let r2 = selena.TileRecord.{ tileX: 0, tileY: 0, sampleStart: 0, sampleCount: 3, payloadLen: p2 as u32 }
+    mustAppend(fd1, &hdr, &r2, tileBytes[0..p2])
+    // Write a truncated tail record (first 37 bytes of a valid encoded record) simulating kill.
+    let szRes = fs.fsize(fd1)
+    assert(szRes.err == 0, "fsize before crash")
+    let _encLen = mustEncodeTile(&hdr, &r2, tileBytes[0..p2])
+    let wCrash = fs.pwrite(fd1, szRes.val, frameBuf[0..37])
+    assert(wCrash.err == 0 && wCrash.val == 37, "write truncated tail")
+    fs.close(fd1)
+
+    // Verify digest mismatch rejection on all 4 digests before resuming.
+    for di in 0..4 {
+        var badHdr = hdr
+        if di == 0 {
+            badHdr.sceneDigest[0] ^= 0xff
+        } else if di == 1 {
+            badHdr.shaderDigest[5] ^= 0xff
+        } else if di == 2 {
+            badHdr.samplerDigest[11] ^= 0xff
+        } else {
+            badHdr.profileDigest[31] ^= 0xff
+        }
+        match selena.JournalOpenOrCreate(journalPath, &badHdr) {
+            Result.Ok(badFd) => {
+                fs.close(badFd)
+                panic("expected digest mismatch")
+            },
+            selena.JournalErr.DigestMismatch => {},
+            _ => panic("unexpected error variant for digest mismatch"),
+        }
+    }
+
+    // Reopen (recovers truncated tail cleanly) and verify header/tail recovery.
+    let fd2 = mustOpen(journalPath, &hdr)
+    fs.close(fd2)
+    fs.unlink(journalPath)
+
+    // Full kill-and-resume bitwise-identical test across all 4 tiles (including partial edge tiles).
+    let fda = mustOpen(journalPath, &hdr)
+    // Write first half in reverse tile/batch order.
+    for ty in 0..2 {
+        for tx in 0..2 {
+            for bi in 0..2 {
+                let rbi = 2 - bi
+                let n = fillTileSamples((1 - tx) as u32, (1 - ty) as u32, batchStarts[rbi], batchCounts[rbi], &hdr, tileF32[..])
+                let p = packF32ToBytes(tileF32[0..n], tileBytes[..])
+                let rec = selena.TileRecord.{ tileX: (1 - tx) as u32, tileY: (1 - ty) as u32, sampleStart: batchStarts[rbi], sampleCount: batchCounts[rbi], payloadLen: p as u32 }
+                mustAppend(fda, &hdr, &rec, tileBytes[0..p])
+            }
+        }
+    }
+    // Simulate kill mid-write with a 55-byte truncated record tail.
+    let szKill = fs.fsize(fda)
+    assert(szKill.err == 0, "fsize kill")
+    assert(fs.pwrite(fda, szKill.val, frameBuf[0..55]).err == 0, "write crash tail")
+    fs.close(fda)
+
+    // Resume: truncates the 55-byte tail, appends remaining batch + duplicate batch 2.
+    let fdb = mustOpen(journalPath, &hdr)
+    for ty in 0..2 {
+        for tx in 0..2 {
+            let n0 = fillTileSamples(tx as u32, ty as u32, batchStarts[0], batchCounts[0], &hdr, tileF32[..])
+            let p0 = packF32ToBytes(tileF32[0..n0], tileBytes[..])
+            let rec0 = selena.TileRecord.{ tileX: tx as u32, tileY: ty as u32, sampleStart: batchStarts[0], sampleCount: batchCounts[0], payloadLen: p0 as u32 }
+            mustAppend(fdb, &hdr, &rec0, tileBytes[0..p0])
+            let nd = fillTileSamples(tx as u32, ty as u32, batchStarts[2], batchCounts[2], &hdr, tileF32[..])
+            let pd = packF32ToBytes(tileF32[0..nd], tileBytes[..])
+            let recd = selena.TileRecord.{ tileX: tx as u32, tileY: ty as u32, sampleStart: batchStarts[2], sampleCount: batchCounts[2], payloadLen: pd as u32 }
+            mustAppend(fdb, &hdr, &recd, tileBytes[0..pd])
+        }
+    }
+    fs.close(fdb)
+
+    // Replay into resumedFilm and compare EVERY SINGLE BIT with refFilm.
+    var covered: [4]u32
+    var metaScratch: [32]selena.TileRecordMeta
+    var st: selena.JournalReplayStats
+    match selena.JournalReplayIntoFilm(journalPath, &hdr, resumedFilm[..], covered[..], metaScratch[..], fileBuf[..]) {
+        Result.Ok(s) => {
+            st = s
+        },
+        _ => panic("JournalReplayIntoFilm failed"),
+    }
+    assert(st.truncatedTailBytes == 0, "tail already recovered")
+    assert(st.duplicatesSkipped == 4, "4 duplicate records skipped")
+    assert(st.recordsApplied == 12, "12 unique records applied")
+    assert(st.completeTiles == 4 && st.totalTiles == 4, "all 4 tiles complete")
+    for i in 0..refFilm.len {
+        let a = math.f32_bits(refFilm[i])
+        let b = math.f32_bits(resumedFilm[i])
+        assert(a == b, "bitwise mismatch at pixel {i}: ref={a} resumed={b}")
+    }
+
+    // Buffer-level tests: truncated tail reporting, corrupt CRC rejection, conflict rejection.
+    var smallHdr = selena.JournalHeader.{ version: 1, width: 4, height: 4, tileSize: 128, channels: 1, targetSamples: 2 }
+    fillDigest(1, &mut smallHdr.sceneDigest)
+    fillDigest(2, &mut smallHdr.shaderDigest)
+    fillDigest(3, &mut smallHdr.samplerDigest)
+    fillDigest(4, &mut smallHdr.profileDigest)
+    var smallBuf: [4096]u8
+    let hLen = mustEncodeHeader(&smallHdr, smallBuf[..])
+    assert(hLen == 164, "header len 164")
+    let s1: [16]f32 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]
+    let rLen = mustEncodeTileF32(&smallHdr, 0, 0, 0, 1, s1[..], smallBuf[164..])
+    let total = 164 + rLen
+    // Truncated tail (keep extra 10 bytes after complete record).
+    var sFilm: [16]f32
+    var sCov: [1]u32
+    var sMeta: [8]selena.TileRecordMeta
+    match selena.JournalReplayBuffer(smallBuf[0..total + 10], &smallHdr, sFilm[..], sCov[..], sMeta[..]) {
+        Result.Ok(ts) => assert(ts.truncatedTailBytes == 10 && ts.recordsApplied == 1, "truncated tail reported"),
+        _ => panic("expected truncated tail recovery"),
+    }
+    // Corrupt CRC detection.
+    smallBuf[164 + 28] ^= 1
+    match selena.JournalReplayBuffer(smallBuf[0..total], &smallHdr, sFilm[..], sCov[..], sMeta[..]) {
+        Result.Ok(_) => panic("expected corrupt crc rejection"),
+        selena.JournalErr.BadCrc => {},
+        _ => panic("unexpected error variant for bad crc"),
+    }
+    smallBuf[164 + 28] ^= 1
+    // Conflict detection (same tile/sampleStart/sampleCount, different payload).
+    var s2 = s1
+    s2[0] = 99.0
+    let rLen2 = mustEncodeTileF32(&smallHdr, 0, 0, 0, 1, s2[..], smallBuf[total..])
+    match selena.JournalReplayBuffer(smallBuf[0..total + rLen2], &smallHdr, sFilm[..], sCov[..], sMeta[..]) {
+        Result.Ok(_) => panic("expected conflicting duplicate rejection"),
+        selena.JournalErr.Conflict => {},
+        _ => panic("unexpected error variant for conflict"),
+    }
+    println("ok: tile_journal")
+}
+
+func main() -> i32 uses /fs:rw, /io/stdout:wo {
+    let journalPath = os.argv(1)
+    checkTimeCode()
+    checkQuatAndTracks()
+    checkStageResolution()
+    checkSetOverrides()
+    checkTileJournal(journalPath)
+    println("PASS: all stage and tile_journal checks")
+    return 0
+}
+"""
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo {
+    compiler = "kuda"
+    root = "."
+    if os.argc() >= 2 {
+        let a = os.argv(1)
+        if a.len > 0 {
+            compiler = a
+        }
+    }
+    if os.argc() >= 3 {
+        let a = os.argv(2)
+        if a.len > 0 {
+            root = a
+        }
+    }
+    let dir = "/tmp/kuda_test_stage"
+    cleanupTemp(dir)
+    defer cleanupTemp(dir)
+    let projDir = cat(dir, "/proj")
+    let stageDir = cat(projDir, "/stage")
+    let selenaDir = cat(projDir, "/selena")
+    let mk1 = fs.mkdir_all(stageDir)
+    let mk2 = fs.mkdir_all(selenaDir)
+    assert(mk1.err == 0 && mk2.err == 0, "mkdir temp proj")
+    assert(writeText(cat(projDir, "/kuda.toml"), "[package]\nname = \"stagetest\"\nversion = \"0.1.0\"\nedition = \"2026\"\n"), "write kuda.toml")
+    assert(copyWithPkg(cat(root, "/stdlib/stage_time.kd"), cat(stageDir, "/stage_time.kd"), "pkg std.stage", "pkg stage"), "copy stage_time.kd")
+    assert(copyWithPkg(cat(root, "/stdlib/stage.kd"), cat(stageDir, "/stage.kd"), "pkg std.stage", "pkg stage"), "copy stage.kd")
+    assert(copyWithPkg(cat(root, "/stdlib/selena/tile_journal.kd"), cat(selenaDir, "/tile_journal.kd"), "pkg std.selena", "pkg selena"), "copy tile_journal.kd")
+    assert(writeText(cat(projDir, "/main.kd"), harnessSource()), "write main.kd")
+    let binPath = cat(dir, "/stage_runner")
+    let buildArgs: [4]str = ["build", "-o", binPath, projDir]
+    let brc = run(compiler, buildArgs[..])
+    if brc != 0 {
+        println("FAIL: ordinary kuda build failed (exit {brc}):")
+        println("{outText()}")
+        return 1
+    }
+    println("ok: ordinary kuda build (with @assert_fact enforcement)")
+    let runArgs: [1]str = [cat(dir, "/journal.ktj")]
+    let rrc = run(binPath, runArgs[..])
+    println("{outText()}")
+    if rrc != 0 {
+        println("FAIL: stage_runner failed (exit {rrc})")
+        return 1
+    }
+    return 0
+}

@@ -1,0 +1,1188 @@
+// OpenPBR 1.1.1 surface closure, weave BSDF, nested-dielectric medium stack,
+// hair melanin adapter, and 24 calibrated physical material recipes.
+// Local shading coordinates put the geometric normal on +Z; both wo and wi
+// point away from the surface hit.
+pkg std.selena
+
+import std.math as trig
+
+const (
+    opbrPi: f64 = 3.141592653589793
+    opbrInvPi: f64 = 0.3183098861837907
+    opbrTau: f64 = 6.283185307179586
+    opbrMinAlpha: f64 = 0.01
+    opbrMuBar: f64 = 0.14285714285714285 // 1/7 ≈ cos(81.79°) for F82 tint
+    opbrMediumMax: usize = 8
+    opbrRecipeTotal: usize = 24
+)
+
+const (
+    LobeDiffuse: u32 = 1 << 0
+    LobeGlossy: u32 = 1 << 1
+    LobeTransmission: u32 = 1 << 2
+    LobeCoat: u32 = 1 << 3
+    LobeFuzz: u32 = 1 << 4
+    LobeHair: u32 = 1 << 5
+    LobeSubsurface: u32 = 1 << 6
+)
+
+enum ScatterMeasure : u8 {
+    SolidAngle,
+    Discrete,
+    Area,
+    Distance,
+}
+
+struct ScatterSample {
+    dir: Vec3,
+    weight: Vec3,
+    pdf: f64,
+    measure: ScatterMeasure,
+    lobeFlags: u32,
+    eta: f64,
+    valid: bool,
+}
+
+struct WeaveParams {
+    warpTint: Vec3,
+    weftTint: Vec3,
+    warpRoughness: f64,
+    weftRoughness: f64,
+    warpAnisotropy: f64,
+    weftAnisotropy: f64,
+    coverWarp: f64,
+    coverWeft: f64,
+    fiberTtWeight: f64,
+    fiberTtRoughness: f64,
+    fiberRWeight: f64,
+    fiberTint: Vec3,
+    fuzzWeight: f64,
+    fuzzRoughness: f64,
+    cavityAo: f64,
+    enabled: bool,
+}
+
+struct OpenPBRParams {
+    // Base
+    baseWeight: f64,
+    baseColor: Vec3,
+    baseDiffuseRoughness: f64,
+    baseMetalness: f64,
+    // Specular
+    specularWeight: f64,
+    specularColor: Vec3,
+    specularRoughness: f64,
+    specularRoughnessAnisotropy: f64,
+    specularIor: f64,
+    // F82 conductor edge tint (default white = pure Schlick)
+    specularEdgeTint: Vec3,
+    // Transmission
+    transmissionWeight: f64,
+    transmissionColor: Vec3,
+    transmissionDepth: f64,
+    transmissionScatter: Vec3,
+    transmissionScatterAnisotropy: f64,
+    transmissionDispersionScale: f64,
+    transmissionDispersionAbbeNumber: f64,
+    // Subsurface
+    subsurfaceWeight: f64,
+    subsurfaceColor: Vec3,
+    subsurfaceRadius: f64,
+    subsurfaceRadiusScale: Vec3,
+    subsurfaceScatterAnisotropy: f64,
+    // Coat
+    coatWeight: f64,
+    coatColor: Vec3,
+    coatRoughness: f64,
+    coatRoughnessAnisotropy: f64,
+    coatIor: f64,
+    coatDarkening: f64,
+    // Fuzz
+    fuzzWeight: f64,
+    fuzzColor: Vec3,
+    fuzzRoughness: f64,
+    // Thin film (thickness in nanometers)
+    thinFilmWeight: f64,
+    thinFilmThickness: f64,
+    thinFilmIor: f64,
+    // Emission
+    emissionLuminance: f64,
+    emissionColor: Vec3,
+    // Geometry
+    geometryOpacity: f64,
+    geometryThinWalled: bool,
+    // Optional woven-fabric closure extension
+    weave: WeaveParams,
+}
+
+struct MediumSpec {
+    ior: f64,
+    abbeVd: f64,
+    sigmaA: Vec3,
+    sigmaS: Vec3,
+    priority: u8,
+}
+
+struct InterfaceResolution {
+    enter: bool,
+    skip: bool,
+    iorFrom: f64,
+    iorTo: f64,
+    eta: f64,
+    sigmaA: Vec3,
+    sigmaS: Vec3,
+    active: MediumSpec,
+}
+
+struct MediumStack {
+    entries: [8]MediumSpec,
+    len: usize,
+}
+
+struct MaterialRecipe {
+    slug: str,
+    family: str,
+    metersPerUnit: f64,
+    params: OpenPBRParams,
+}
+
+struct opbrFrame {
+    n: Vec3,
+    t: Vec3,
+    b: Vec3,
+    valid: bool,
+}
+
+struct opbrLobeWeights {
+    pCoat: f64,
+    pFuzz: f64,
+    pSpec: f64,
+    pTrans: f64,
+    pDiff: f64,
+    coatWeight: f64,
+    fuzzWeight: f64,
+    metalness: f64,
+    transWeight: f64,
+    diffWeight: f64,
+    specWeight: f64,
+    specAlpha: [2]f64,
+    coatAlpha: [2]f64,
+    coatIor: f64,
+    specIor: f64,
+    coatF0: f64,
+    dielF0: f64,
+}
+
+// ── Vector & scalar helpers ──────────────────────────────────────────────────
+@assert_fact(allocates == none)
+func opbrClamp(x: f64, lo: f64, hi: f64) -> f64 {
+    return trig.ClampF64(x, lo, hi)
+}
+
+@assert_fact(allocates == none)
+func opbrSat(x: f64) -> f64 {
+    return trig.SaturateF64(x)
+}
+
+@assert_fact(allocates == none)
+func opbrClampVec(v: Vec3) -> Vec3 {
+    return Vec3.{ x: opbrSat(v.x), y: opbrSat(v.y), z: opbrSat(v.z) }
+}
+
+@assert_fact(allocates == none)
+func opbrMaxVec(v: Vec3) -> Vec3 {
+    return Vec3.{ x: math.max(0.0, v.x), y: math.max(0.0, v.y), z: math.max(0.0, v.z) }
+}
+
+@assert_fact(allocates == none)
+func opbrMixVec(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    return Vec3.{ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t }
+}
+
+@assert_fact(allocates == none)
+func opbrScale(v: Vec3, s: f64) -> Vec3 {
+    return Vec3.{ x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+@assert_fact(allocates == none)
+func opbrMul(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3.{ x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+@assert_fact(allocates == none)
+func opbrLum(c: Vec3) -> f64 {
+    return math.max(0.0, 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z)
+}
+
+@assert_fact(allocates == none)
+func opbrPow5(x: f64) -> f64 {
+    let x2 = x * x
+    return x2 * x2 * x
+}
+
+@assert_fact(allocates == none)
+func opbrPow6(x: f64) -> f64 {
+    let x2 = x * x
+    return x2 * x2 * x2
+}
+
+@assert_fact(allocates == none)
+func opbrPowPos(x: f64, e: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    return trig.ExpF64(e * trig.LogF64(x))
+}
+
+@assert_fact(allocates == none)
+func opbrIorToF0(ior: f64) -> f64 {
+    let n = math.max(1.0, ior)
+    let r = (n - 1.0) / (n + 1.0)
+    return r * r
+}
+
+@assert_fact(allocates == none)
+func opbrSchlick1(cosTheta: f64, f0: f64) -> f64 {
+    let t = 1.0 - opbrSat(cosTheta)
+    return opbrSat(f0 + (1.0 - f0) * opbrPow5(t))
+}
+
+@assert_fact(allocates == none)
+func opbrSchlickVec(cosTheta: f64, f0: Vec3) -> Vec3 {
+    let t = opbrPow5(1.0 - opbrSat(cosTheta))
+    let b = opbrClampVec(f0)
+    return Vec3.{ x: b.x + (1.0 - b.x) * t, y: b.y + (1.0 - b.y) * t, z: b.z + (1.0 - b.z) * t }
+}
+
+@assert_fact(allocates == none)
+func opbrDielectricFresnel(cosThetaI: f64, etaI: f64, etaT: f64) -> f64 {
+    let ci = opbrClamp(cosThetaI, 0.0, 1.0)
+    let ni = math.max(1.0e-4, etaI)
+    let nt = math.max(1.0e-4, etaT)
+    let sinT2 = (ni / nt) * (ni / nt) * math.max(0.0, 1.0 - ci * ci)
+    if sinT2 >= 1.0 {
+        return 1.0
+    }
+    let ct = math.sqrt(1.0 - sinT2)
+    let rs = (ni * ci - nt * ct) / math.max(1.0e-9, ni * ci + nt * ct)
+    let rp = (nt * ci - ni * ct) / math.max(1.0e-9, nt * ci + ni * ct)
+    return opbrSat(0.5 * (rs * rs + rp * rp))
+}
+
+@assert_fact(allocates == none)
+func opbrMakeFrame(n: Vec3, t: Vec3) -> opbrFrame {
+    let nn = vecUnit(n)
+    if vecLength2(nn) == 0.0 || !vecFinite(t) {
+        return opbrFrame.{  }
+    }
+    let tp = vecAdd(t, nn, -fieldDot(nn, t))
+    var tn: Vec3
+    if vecLength2(tp) > 1.0e-12 {
+        tn = vecUnit(tp)
+    } else if math.abs(nn.z) < 0.99 {
+        tn = vecUnit(vecCross(Vec3.{ z: 1.0 }, nn))
+    } else {
+        tn = vecUnit(vecCross(Vec3.{ y: 1.0 }, nn))
+    }
+    return opbrFrame.{ n: nn, t: tn, b: vecCross(nn, tn), valid: true }
+}
+
+@assert_fact(allocates == none)
+func opbrToLocal(f: &opbrFrame, v: Vec3) -> Vec3 {
+    return Vec3.{ x: fieldDot(v, f.t), y: fieldDot(v, f.b), z: fieldDot(v, f.n) }
+}
+
+@assert_fact(allocates == none)
+func opbrToWorld(f: &opbrFrame, v: Vec3) -> Vec3 {
+    return vecUnit(vecAdd(vecAdd(opbrScale(f.t, v.x), f.b, v.y), f.n, v.z))
+}
+
+@assert_fact(allocates == none)
+func opbrAnisoAlpha(roughness: f64, anisotropy: f64) -> [2]f64 {
+    let r = opbrSat(roughness)
+    let a = math.max(opbrMinAlpha, r * r)
+    let an = opbrClamp(anisotropy, -0.99, 0.99)
+    let aspect = math.sqrt(math.max(0.01, 1.0 - 0.9 * math.abs(an)))
+    var ax = a * aspect
+    var ay = a / aspect
+    if an >= 0.0 {
+        ax = a / aspect
+        ay = a * aspect
+    }
+    return [opbrClamp(ax, opbrMinAlpha, 1.0), opbrClamp(ay, opbrMinAlpha, 1.0)]
+}
+
+@assert_fact(allocates == none)
+func opbrCosineSample(xi: [2]f64) -> Vec3 {
+    let u0 = opbrSat(xi[0])
+    let r = math.sqrt(u0)
+    let sc = trig.SinCosF64(opbrTau * trig.FractF64(xi[1]))
+    let z = math.sqrt(math.max(0.0, 1.0 - u0))
+    return Vec3.{ x: r * sc.cos, y: r * sc.sin, z: z }
+}
+
+// Exact single-scattering white GGX directional albedo E(mu, alpha) table
+// for height-correlated Smith masking-shadowing (knots match r in [0.1..1.0]
+// and mu in [0.05..1.0]). Zero heap allocation.
+const opbrGgxRKnots: [7]f64 = [0.1, 0.2, 0.35, 0.5, 0.7, 0.85, 1.0]
+
+const opbrGgxMuKnots: [8]f64 = [0.05, 0.1, 0.2, 0.35, 0.5, 0.7, 0.85, 1.0]
+
+const opbrGgxEAvgTable: [7]f64 = [0.999644, 0.995331, 0.961049, 0.882332, 0.707436, 0.552607, 0.409152]
+
+const opbrGgxETable: [56]f64 = [0.976138, 0.993996, 0.999085, 0.999817, 0.999924, 0.999974, 0.999990, 1.000000, 0.891959, 0.929897, 0.975964, 0.992146, 0.996334, 0.998345, 0.999787, 0.999980, 0.918429, 0.884209, 0.888053, 0.928686, 0.954983, 0.972133, 0.978299, 0.982197, 0.933177, 0.891771, 0.848257, 0.839832, 0.857339, 0.885261, 0.902578, 0.915504, 0.913921, 0.862007, 0.792616, 0.733466, 0.703944, 0.690601, 0.691617, 0.697687, 0.884283, 0.816393, 0.723903, 0.635768, 0.578442, 0.528431, 0.503356, 0.485477, 0.847650, 0.760214, 0.641680, 0.527544, 0.450712, 0.378854, 0.338963, 0.306866]
+
+@assert_fact(allocates == none)
+func opbrGgxAlbedo(mu: f64, alpha: f64) -> f64 {
+    let nv = opbrClamp(mu, 0.05, 1.0)
+    let r = opbrClamp(math.sqrt(opbrClamp(alpha, opbrMinAlpha, 1.0)), 0.1, 1.0)
+    var ri: usize = 0
+    while ri < 5 && r > opbrGgxRKnots[ri + 1] {
+        ri += 1
+    }
+    var mi: usize = 0
+    while mi < 6 && nv > opbrGgxMuKnots[mi + 1] {
+        mi += 1
+    }
+    let tr = opbrSat((r - opbrGgxRKnots[ri]) / (opbrGgxRKnots[ri + 1] - opbrGgxRKnots[ri]))
+    let tm = opbrSat((nv - opbrGgxMuKnots[mi]) / (opbrGgxMuKnots[mi + 1] - opbrGgxMuKnots[mi]))
+    let e00 = opbrGgxETable[ri * 8 + mi]
+    let e01 = opbrGgxETable[ri * 8 + mi + 1]
+    let e10 = opbrGgxETable[(ri + 1) * 8 + mi]
+    let e11 = opbrGgxETable[(ri + 1) * 8 + mi + 1]
+    let e0 = e00 + (e01 - e00) * tm
+    let e1 = e10 + (e11 - e10) * tm
+    return opbrClamp(e0 + (e1 - e0) * tr, 0.05, 1.0)
+}
+
+@assert_fact(allocates == none)
+func opbrGgxAlbedoAvg(alpha: f64) -> f64 {
+    let r = opbrClamp(math.sqrt(opbrClamp(alpha, opbrMinAlpha, 1.0)), 0.1, 1.0)
+    var ri: usize = 0
+    while ri < 5 && r > opbrGgxRKnots[ri + 1] {
+        ri += 1
+    }
+    let tr = opbrSat((r - opbrGgxRKnots[ri]) / (opbrGgxRKnots[ri + 1] - opbrGgxRKnots[ri]))
+    let e0 = opbrGgxEAvgTable[ri]
+    let e1 = opbrGgxEAvgTable[ri + 1]
+    return opbrClamp(e0 + (e1 - e0) * tr, 0.1, 1.0)
+}
+
+// Reuses GGXEnergyCompensation from ggx.kd for callers wanting the fast
+// multiplicative single-scatter compensation factor.
+@assert_fact(allocates == none)
+func OpenPBRMetalCompensation(nv: f64, roughness: f64, f0: Vec3) -> Vec3 {
+    return GGXEnergyCompensation(nv, roughness, f0)
+}
+
+// ── Default OpenPBR 1.1.1 parameter constructor ──────────────────────────────
+@assert_fact(allocates == none)
+func DefaultOpenPBR() -> OpenPBRParams {
+    return OpenPBRParams.{ baseWeight: 1.0, baseColor: Vec3.{ x: 0.8, y: 0.8, z: 0.8 }, baseDiffuseRoughness: 0.0, baseMetalness: 0.0, specularWeight: 1.0, specularColor: Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, specularRoughness: 0.3, specularRoughnessAnisotropy: 0.0, specularIor: 1.5, specularEdgeTint: Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, transmissionWeight: 0.0, transmissionColor: Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, transmissionDepth: 0.0, transmissionScatter: Vec3.{  }, transmissionScatterAnisotropy: 0.0, transmissionDispersionScale: 0.0, transmissionDispersionAbbeNumber: 20.0, subsurfaceWeight: 0.0, subsurfaceColor: Vec3.{ x: 0.8, y: 0.8, z: 0.8 }, subsurfaceRadius: 1.0, subsurfaceRadiusScale: Vec3.{ x: 1.0, y: 0.5, z: 0.25 }, subsurfaceScatterAnisotropy: 0.0, coatWeight: 0.0, coatColor: Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, coatRoughness: 0.0, coatRoughnessAnisotropy: 0.0, coatIor: 1.6, coatDarkening: 0.0, fuzzWeight: 0.0, fuzzColor: Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, fuzzRoughness: 0.5, thinFilmWeight: 0.0, thinFilmThickness: 500.0, thinFilmIor: 1.4, emissionLuminance: 0.0, emissionColor: Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, geometryOpacity: 1.0, geometryThinWalled: false, weave: WeaveParams.{  } }
+}
+
+// ── Nested Dielectric Stack (Schmidt & Budge 2002, up to 8 overlapping) ──────
+@assert_fact(allocates == none)
+func MediumStackNew() -> MediumStack {
+    return MediumStack.{  }
+}
+
+@assert_fact(allocates == none)
+func opbrVacuum() -> MediumSpec {
+    return MediumSpec.{ ior: 1.0, abbeVd: 0.0, sigmaA: Vec3.{  }, sigmaS: Vec3.{  }, priority: 0 }
+}
+
+@assert_fact(allocates == none)
+func opbrMediumMatches(a: &MediumSpec, b: &MediumSpec) -> bool {
+    return a.priority == b.priority && math.abs(a.ior - b.ior) <= 1.0e-7 && math.abs(a.abbeVd - b.abbeVd) <= 1.0e-6
+}
+
+@assert_fact(allocates == none)
+func (s: &MediumStack) opbrTopIndex(skipIdx: usize, hasSkip: bool) -> usize {
+    var bestIdx: usize = opbrMediumMax
+    var bestPrio: u8 = 0
+    for i in 0..s.len {
+        if hasSkip && i == skipIdx {
+            continue
+        }
+        let p = s.entries[i].priority
+        // Ties break toward the most recently pushed medium (>=).
+        if bestIdx == opbrMediumMax || p >= bestPrio {
+            bestIdx = i
+            bestPrio = p
+        }
+    }
+    return bestIdx
+}
+
+@assert_fact(allocates == none)
+func (s: &MediumStack) opbrActiveSpec(idx: usize) -> MediumSpec {
+    if idx >= s.len || idx >= opbrMediumMax {
+        return opbrVacuum()
+    }
+    return s.entries[idx]
+}
+
+@assert_fact(allocates == none)
+func (s: &mut MediumStack) Push(m: MediumSpec) -> bool {
+    guard s.len < opbrMediumMax else {
+        return false
+    }
+    s.entries[s.len] = m
+    s.len += 1
+    return true
+}
+
+@assert_fact(allocates == none)
+func (s: &mut MediumStack) Pop(m: MediumSpec) -> bool {
+    if s.len == 0 {
+        return false
+    }
+    var found: usize = opbrMediumMax
+    var i = s.len
+    while i > 0 {
+        i -= 1
+        if opbrMediumMatches(&s.entries[i], &m) {
+            found = i
+            break
+        }
+    }
+    if found == opbrMediumMax {
+        return false
+    }
+    var j = found
+    while j + 1 < s.len {
+        s.entries[j] = s.entries[j + 1]
+        j += 1
+    }
+    s.len -= 1
+    s.entries[s.len] = opbrVacuum()
+    return true
+}
+
+// Resolve a ray crossing the boundary of medium `m` (`entering = true` on
+// front-face hit, `false` on exit). Call Push(m) / Pop(m) after crossing.
+@assert_fact(allocates == none)
+func (s: &MediumStack) ResolveInterface(m: MediumSpec, entering: bool) -> InterfaceResolution {
+    let prevIdx = s.opbrTopIndex(opbrMediumMax, false)
+    let prev = s.opbrActiveSpec(prevIdx)
+    if entering {
+        if prevIdx == opbrMediumMax || m.priority >= prev.priority {
+            let ni = math.max(1.0e-4, prev.ior)
+            let nt = math.max(1.0e-4, m.ior)
+            return InterfaceResolution.{ enter: true, skip: false, iorFrom: ni, iorTo: nt, eta: ni / nt, sigmaA: m.sigmaA, sigmaS: m.sigmaS, active: m }
+        }
+        let ni = math.max(1.0e-4, prev.ior)
+        return InterfaceResolution.{ enter: true, skip: true, iorFrom: ni, iorTo: ni, eta: 1.0, sigmaA: prev.sigmaA, sigmaS: prev.sigmaS, active: prev }
+    }
+    // Exiting: find the most recent matching stack entry.
+    var remIdx: usize = opbrMediumMax
+    var k = s.len
+    while k > 0 {
+        k -= 1
+        if opbrMediumMatches(&s.entries[k], &m) {
+            remIdx = k
+            break
+        }
+    }
+    let nextIdx = s.opbrTopIndex(remIdx, remIdx != opbrMediumMax)
+    let next = s.opbrActiveSpec(nextIdx)
+    if remIdx == prevIdx {
+        let ni = math.max(1.0e-4, prev.ior)
+        let nt = math.max(1.0e-4, next.ior)
+        return InterfaceResolution.{ enter: false, skip: false, iorFrom: ni, iorTo: nt, eta: ni / nt, sigmaA: next.sigmaA, sigmaS: next.sigmaS, active: next }
+    }
+    let ni = math.max(1.0e-4, prev.ior)
+    return InterfaceResolution.{ enter: false, skip: true, iorFrom: ni, iorTo: ni, eta: 1.0, sigmaA: prev.sigmaA, sigmaS: prev.sigmaS, active: prev }
+}
+
+// ── Core physical optics functions ───────────────────────────────────────────
+// Toksvig / LEADR specular anti-aliasing roughness filter.
+// alpha_out^2 = clamp(alpha^2 + 2 * strength * normalVariance, 0, 1).
+@assert_fact(allocates == none)
+func SpecularAARoughness(roughness: f64, normalVariance: f64, strength: f64) -> f64 {
+    let r = opbrSat(roughness)
+    let v = math.max(0.0, normalVariance)
+    let s = math.max(0.0, strength)
+    let a = r * r
+    let a2 = opbrSat(a * a + 2.0 * s * v)
+    return opbrSat(math.sqrt(math.sqrt(a2)))
+}
+
+// Single-layer Airy thin-film interference reflectance (unpolarized) for
+// air (n0 = 1.0) / film (filmIor, thicknessNm) / base (baseIor) at lambdaNm.
+@assert_fact(allocates == none)
+func ThinFilmFresnel(cosTheta: f64, thicknessNm: f64, filmIor: f64, baseIor: f64, lambdaNm: f64) -> f64 {
+    let c0 = opbrClamp(cosTheta, 0.0, 1.0)
+    let d = math.max(0.0, thicknessNm)
+    let n0 = 1.0
+    let n1 = math.max(1.0e-4, filmIor)
+    let n2 = math.max(1.0e-4, baseIor)
+    let lam = math.max(1.0, lambdaNm)
+    let sin0Sq = math.max(0.0, 1.0 - c0 * c0)
+    let sin1Sq = sin0Sq / (n1 * n1)
+    if sin1Sq >= 1.0 {
+        return 1.0
+    }
+    let c1 = math.sqrt(1.0 - sin1Sq)
+    let sin2Sq = sin0Sq / (n2 * n2)
+    if sin2Sq >= 1.0 {
+        return 1.0
+    }
+    let c2 = math.sqrt(1.0 - sin2Sq)
+    let rs01 = (n0 * c0 - n1 * c1) / math.max(1.0e-9, n0 * c0 + n1 * c1)
+    let rp01 = (n1 * c0 - n0 * c1) / math.max(1.0e-9, n1 * c0 + n0 * c1)
+    let rs12 = (n1 * c1 - n2 * c2) / math.max(1.0e-9, n1 * c1 + n2 * c2)
+    let rp12 = (n2 * c1 - n1 * c2) / math.max(1.0e-9, n2 * c1 + n1 * c2)
+    let phase = (4.0 * opbrPi * n1 * d * c1) / lam
+    let cp = trig.CosF64(phase)
+    let rs01_2 = rs01 * rs01
+    let rs12_2 = rs12 * rs12
+    let rsNum = rs01_2 + rs12_2 + 2.0 * rs01 * rs12 * cp
+    let rsDen = math.max(1.0e-9, 1.0 + rs01_2 * rs12_2 + 2.0 * rs01 * rs12 * cp)
+    let rp01_2 = rp01 * rp01
+    let rp12_2 = rp12 * rp12
+    let rpNum = rp01_2 + rp12_2 + 2.0 * rp01 * rp12 * cp
+    let rpDen = math.max(1.0e-9, 1.0 + rp01_2 * rp12_2 + 2.0 * rp01 * rp12 * cp)
+    return opbrSat(0.5 * (rsNum / rsDen + rpNum / rpDen))
+}
+
+@assert_fact(allocates == none)
+func opbrThinFilmRGB(cosTheta: f64, thicknessNm: f64, filmIor: f64, baseIor: f64) -> Vec3 {
+    return Vec3.{ x: ThinFilmFresnel(cosTheta, thicknessNm, filmIor, baseIor, 612.0), y: ThinFilmFresnel(cosTheta, thicknessNm, filmIor, baseIor, 549.0), z: ThinFilmFresnel(cosTheta, thicknessNm, filmIor, baseIor, 464.0) }
+}
+
+// OpenPBR 1.1.1 F82-tint conductor Fresnel (Kutz et al. 2021).
+@assert_fact(allocates == none)
+func ConductorF82Fresnel(cosTheta: f64, baseColor: Vec3, edgeTint: Vec3) -> Vec3 {
+    let mu = opbrClamp(cosTheta, 0.0, 1.0)
+    let f0 = opbrClampVec(baseColor)
+    let et = opbrClampVec(edgeTint)
+    let fSchlick = opbrSchlickVec(mu, f0)
+    let fBar = opbrSchlickVec(opbrMuBar, f0)
+    let denom = opbrMuBar * opbrPow6(1.0 - opbrMuBar)
+    let factor = (mu * opbrPow6(1.0 - mu)) / denom
+    return Vec3.{ x: opbrSat(fSchlick.x - fBar.x * (1.0 - et.x) * factor), y: opbrSat(fSchlick.y - fBar.y * (1.0 - et.y) * factor), z: opbrSat(fSchlick.z - fBar.z * (1.0 - et.z) * factor) }
+}
+
+// Beer-Lambert volume transmittance over distance `dist`.
+@assert_fact(allocates == none)
+func BeerLambertTransmit(sigmaA: Vec3, dist: f64) -> Vec3 {
+    let d = math.max(0.0, dist)
+    return Vec3.{ x: trig.ExpF64(-math.max(0.0, sigmaA.x) * d), y: trig.ExpF64(-math.max(0.0, sigmaA.y) * d), z: trig.ExpF64(-math.max(0.0, sigmaA.z) * d) }
+}
+
+// ── Hair adapter into std.selena FiberScatter ────────────────────────────────
+// Bridges OpenPBR/d'Eon melanin and pheomelanin pigment concentrations into
+// existing cylindrical hair scattering (`FiberScatter`).
+@assert_fact(allocates == none)
+func OpenPBRHairAdapter(t: Vec3, wo: Vec3, wi: Vec3, melanin: f64, pheomelanin: f64, roughness: f64, azimuthalRoughness: f64, cuticleTiltRad: f64, ior: f64, h: f64) -> Vec3 {
+    let eu = math.max(0.0, melanin)
+    let ph = math.max(0.0, pheomelanin)
+    let sigmaA = Vec3.{ x: eu * 0.419 + ph * 0.187, y: eu * 0.697 + ph * 0.400, z: eu * 1.370 + ph * 1.050 }
+    let optics = [opbrClamp(ior, 1.0001, 3.0), opbrClamp(roughness, 0.02, 1.0), opbrClamp(azimuthalRoughness, 0.02, 1.0), cuticleTiltRad]
+    return FiberScatter(t, wo, wi, sigmaA, optics, h)
+}
+
+// ── Microfiber fuzz & Oren-Nayar/EON diffuse helpers ─────────────────────────
+@assert_fact(allocates == none)
+func opbrFuzzEval(v: Vec3, l: Vec3, roughness: f64) -> f64 {
+    if v.z <= 0.0 || l.z <= 0.0 {
+        return 0.0
+    }
+    let sum = vecAdd(v, l, 1.0)
+    if vecLength2(sum) < 1.0e-18 {
+        return 0.0
+    }
+    let h = vecUnit(sum)
+    let nh = opbrSat(h.z)
+    let r = opbrClamp(roughness, 0.08, 1.0)
+    let invA = 1.0 / math.max(0.0064, r * r)
+    let sin2h = math.max(0.0, 1.0 - nh * nh)
+    let d = (2.0 + invA) * opbrPowPos(math.max(sin2h, 1.0e-6), 0.5 * invA) / opbrTau
+    let vis = 1.0 / math.max(0.01, 4.0 * (l.z + v.z - l.z * v.z))
+    return opbrClamp(d * vis, 0.0, 16.0)
+}
+
+// Conservative hemispherical albedo upper bound for opbrFuzzEval so layering
+// fuzz over base never exceeds 1.0 in a white furnace.
+@assert_fact(allocates == none)
+func opbrFuzzAlbedo(mu: f64, roughness: f64) -> f64 {
+    let r = opbrClamp(roughness, 0.08, 1.0)
+    let nv = opbrClamp(mu, 0.0, 1.0)
+    let grazing = opbrPowPos(1.0 - nv, 2.2)
+    return opbrSat(0.08 + 0.55 * (1.0 - r * 0.55) * (0.25 + 0.75 * grazing))
+}
+
+// Fujii energy-preserving Oren-Nayar diffuse BSDF. Reduces to Lambert (albedo/pi)
+// when roughness == 0.
+@assert_fact(allocates == none)
+func opbrDiffuseEval(v: Vec3, l: Vec3, albedo: Vec3, roughness: f64) -> Vec3 {
+    if v.z <= 0.0 || l.z <= 0.0 {
+        return Vec3.{  }
+    }
+    let base = opbrClampVec(albedo)
+    let r = opbrSat(roughness)
+    if r <= 1.0e-5 {
+        return opbrScale(base, opbrInvPi)
+    }
+    let s = fieldDot(v, l) - v.z * l.z
+    var st = 0.0
+    if s > 0.0 {
+        st = s / math.max(1.0e-4, math.max(v.z, l.z))
+    }
+    let af = 1.0 / (1.0 + 0.5 * r)
+    let bf = r * af
+    // Energy-conserving normalization factor per Fujii / OpenPBR EON.
+    let eOn = af + bf * 0.28
+    let single = (af + bf * st) * opbrInvPi / math.max(1.0, eOn)
+    return opbrScale(base, single)
+}
+
+// ── Woven fabric closure (WeaveEval) ─────────────────────────────────────────
+@assert_fact(allocates == none)
+func WeaveEval(w: &WeaveParams, n: Vec3, t: Vec3, wo: Vec3, wi: Vec3) -> Vec3 {
+    let f = opbrMakeFrame(n, t)
+    guard f.valid else {
+        return Vec3.{  }
+    }
+    let v = opbrToLocal(&f, vecUnit(wo))
+    let l = opbrToLocal(&f, vecUnit(wi))
+    if v.z <= 0.0 || l.z <= 0.0 {
+        return Vec3.{  }
+    }
+    let cw = math.max(0.0, w.coverWarp)
+    let cf = math.max(0.0, w.coverWeft)
+    let cSum = cw + cf
+    var wWarp = 0.5
+    var wWeft = 0.5
+    if cSum > 1.0e-6 {
+        wWarp = cw / cSum
+        wWeft = cf / cSum
+    }
+    let aWarp = opbrAnisoAlpha(w.warpRoughness, w.warpAnisotropy)
+    let aWeft = opbrAnisoAlpha(w.weftRoughness, -math.abs(w.weftAnisotropy))
+    let f0Warp = opbrClampVec(w.warpTint)
+    let f0Weft = opbrClampVec(w.weftTint)
+    let dWarp = opbrDiffuseEval(v, l, f0Warp, opbrSat(w.warpRoughness))
+    let dWeft = opbrDiffuseEval(v, l, f0Weft, opbrSat(w.weftRoughness))
+    let sWarp = GGXBRDF(v, l, aWarp, opbrMixVec(Vec3.{ x: 0.04, y: 0.04, z: 0.04 }, f0Warp, 0.2))
+    let sWeft = GGXBRDF(v, l, aWeft, opbrMixVec(Vec3.{ x: 0.04, y: 0.04, z: 0.04 }, f0Weft, 0.2))
+    let evW = opbrGgxAlbedo(v.z, 0.5 * (aWarp[0] + aWarp[1])) * 0.15
+    let evF = opbrGgxAlbedo(v.z, 0.5 * (aWeft[0] + aWeft[1])) * 0.15
+    let warpCol = vecAdd(opbrScale(dWarp, 1.0 - evW), sWarp, math.max(0.0, w.fiberRWeight) * 0.35)
+    let weftCol = vecAdd(opbrScale(dWeft, 1.0 - evF), sWeft, math.max(0.0, w.fiberRWeight) * 0.35)
+    var total = vecAdd(opbrScale(warpCol, wWarp), weftCol, wWeft)
+    // Forward-grazing fiber TT glint (capped so energy remains bounded).
+    let ttW = opbrSat(w.fiberTtWeight)
+    if ttW > 0.0 {
+        let ttR = opbrClamp(w.fiberTtRoughness, 0.08, 1.0)
+        let ftt = opbrFuzzEval(v, l, ttR) * ttW * 0.25
+        let att = opbrSat(1.0 - ttW * opbrFuzzAlbedo(v.z, ttR) * 0.35)
+        total = vecAdd(opbrScale(total, att), opbrClampVec(w.fiberTint), ftt)
+    }
+    // Microfiber fuzz veil.
+    let fzW = opbrSat(w.fuzzWeight)
+    if fzW > 0.0 {
+        let fz = opbrFuzzEval(v, l, w.fuzzRoughness) * fzW
+        let fzAlb = opbrFuzzAlbedo(math.min(v.z, l.z), w.fuzzRoughness)
+        total = vecAdd(opbrScale(total, opbrSat(1.0 - fzW * fzAlb)), opbrClampVec(w.fiberTint), fz)
+    }
+    let ao = opbrSat(if w.cavityAo <= 0.0 {
+        1.0
+    } else {
+        w.cavityAo
+    })
+    return opbrScale(total, ao)
+}
+
+// ── Shared lobe weighting & GGX single+multi-scatter evaluation ──────────────
+@assert_fact(allocates == none)
+func opbrComputeWeights(p: &OpenPBRParams, v: Vec3) -> opbrLobeWeights {
+    var lw: opbrLobeWeights
+    lw.coatWeight = opbrSat(p.coatWeight)
+    lw.fuzzWeight = opbrSat(p.fuzzWeight)
+    lw.metalness = opbrSat(p.baseMetalness)
+    lw.specWeight = math.max(0.0, p.specularWeight)
+    lw.coatIor = math.max(1.0, p.coatIor)
+    lw.specIor = math.max(1.0, p.specularIor)
+    lw.coatF0 = opbrIorToF0(lw.coatIor)
+    lw.dielF0 = opbrIorToF0(lw.specIor) * opbrSat(lw.specWeight)
+    lw.coatAlpha = opbrAnisoAlpha(p.coatRoughness, p.coatRoughnessAnisotropy)
+    lw.specAlpha = opbrAnisoAlpha(p.specularRoughness, p.specularRoughnessAnisotropy)
+    let dielShare = 1.0 - lw.metalness
+    lw.transWeight = dielShare * opbrSat(p.transmissionWeight)
+    lw.diffWeight = dielShare * (1.0 - opbrSat(p.transmissionWeight)) * opbrSat(p.baseWeight)
+    let mu = opbrSat(math.abs(v.z))
+    let fCoat = lw.coatWeight * opbrSchlick1(mu, lw.coatF0)
+    let fFuzz = lw.fuzzWeight * opbrFuzzAlbedo(mu, p.fuzzRoughness)
+    let aSpecIso = 0.5 * (lw.specAlpha[0] + lw.specAlpha[1])
+    let eMetal = opbrGgxAlbedo(mu, aSpecIso)
+    let fSpec = lw.metalness * eMetal + dielShare * opbrSat(lw.specWeight) * opbrSchlick1(mu, opbrIorToF0(lw.specIor))
+    let wCoat = fCoat
+    let remFuzz = 1.0 - wCoat
+    let wFuzz = remFuzz * fFuzz
+    let remBase = remFuzz * (1.0 - fFuzz)
+    let wSpec = remBase * fSpec
+    let wMetalMs = remBase * lw.metalness * (1.0 - eMetal)
+    let wTrans = remBase * (1.0 - fSpec) * lw.transWeight
+    let wDiff = remBase * (1.0 - fSpec) * (1.0 - opbrSat(p.transmissionWeight)) * dielShare + wMetalMs
+    let sum = wCoat + wFuzz + wSpec + wTrans + wDiff
+    if sum > 1.0e-12 {
+        let inv = 1.0 / sum
+        lw.pCoat = wCoat * inv
+        lw.pFuzz = wFuzz * inv
+        lw.pSpec = wSpec * inv
+        lw.pTrans = wTrans * inv
+        lw.pDiff = wDiff * inv
+    } else {
+        lw.pDiff = 1.0
+    }
+    return lw
+}
+
+// Single + conservative Kulla-Conty multi-scatter GGX conductor/dielectric BSDF.
+@assert_fact(allocates == none)
+func opbrGgxLayerEval(v: Vec3, l: Vec3, alpha: [2]f64, fresnel: Vec3, fAvg: Vec3) -> Vec3 {
+    let ss = GGXBRDF(v, l, alpha, Vec3.{ x: 1.0, y: 1.0, z: 1.0 })
+    let aIso = 0.5 * (alpha[0] + alpha[1])
+    let ev = opbrGgxAlbedo(v.z, aIso)
+    let el = opbrGgxAlbedo(l.z, aIso)
+    let eAvg = opbrGgxAlbedoAvg(aIso)
+    let msScale = 0.995 * ((1.0 - ev) * (1.0 - el)) / math.max(1.0e-5, opbrPi * (1.0 - eAvg))
+    // Clamp multi-scatter factor safely for grazing angles.
+    let ms = opbrMul(fAvg, opbrMul(fAvg, Vec3.{ x: msScale, y: msScale, z: msScale }))
+    return vecAdd(opbrMul(ss, fresnel), ms, 1.0)
+}
+
+@assert_fact(allocates == none)
+func opbrGgxBTDF(v: Vec3, l: Vec3, alpha: [2]f64, eta: f64, tint: Vec3) -> Vec3 {
+    if v.z <= 0.0 || l.z >= 0.0 || eta <= 1.0e-4 {
+        return Vec3.{  }
+    }
+    var h = vecUnit(vecAdd(v, l, eta))
+    if h.z < 0.0 {
+        h = opbrScale(h, -1.0)
+    }
+    let vh = fieldDot(v, h)
+    let lh = fieldDot(l, h)
+    if vh <= 0.0 || lh >= 0.0 {
+        return Vec3.{  }
+    }
+    let a = ggxSlopes(alpha)
+    let d = ggxDistribution(h, a)
+    let g1v = (2.0 * v.z) / math.max(1.0e-9, v.z + math.sqrt(vecLength2(ggxStretch(v, a))))
+    let al = math.abs(l.z)
+    let g1l = (2.0 * al) / math.max(1.0e-9, al + math.sqrt(vecLength2(ggxStretch(l, a))))
+    let denom = vh + eta * lh
+    let denom2 = denom * denom
+    if denom2 < 1.0e-18 {
+        return Vec3.{  }
+    }
+    let f = opbrDielectricFresnel(vh, 1.0, eta)
+    let factor = ((1.0 - f) * d * g1v * g1l * vh * math.abs(lh) * eta * eta) / math.max(1.0e-9, v.z * al * denom2)
+    return opbrScale(opbrClampVec(tint), factor)
+}
+
+@assert_fact(allocates == none)
+func opbrGgxBtdfPdf(v: Vec3, l: Vec3, alpha: [2]f64, eta: f64) -> f64 {
+    if v.z <= 0.0 || l.z >= 0.0 || eta <= 1.0e-4 {
+        return 0.0
+    }
+    var h = vecUnit(vecAdd(v, l, eta))
+    if h.z < 0.0 {
+        h = opbrScale(h, -1.0)
+    }
+    let vh = fieldDot(v, h)
+    let lh = fieldDot(l, h)
+    if vh <= 0.0 || lh >= 0.0 {
+        return 0.0
+    }
+    let a = ggxSlopes(alpha)
+    let d = ggxDistribution(h, a)
+    let g1v = (2.0 * v.z) / math.max(1.0e-9, v.z + math.sqrt(vecLength2(ggxStretch(v, a))))
+    let denom = vh + eta * lh
+    let denom2 = denom * denom
+    if denom2 < 1.0e-18 {
+        return 0.0
+    }
+    let jacobian = (eta * eta * math.abs(lh)) / denom2
+    return (g1v * vh * d / math.max(1.0e-9, v.z)) * jacobian
+}
+
+// ── EvalOpenPBR / PdfOpenPBR / SampleOpenPBR ─────────────────────────────────
+@assert_fact(allocates == none)
+func opbrEvalLocal(p: &OpenPBRParams, lw: &opbrLobeWeights, v: Vec3, l: Vec3) -> Vec3 {
+    // Transmission branch (opposite hemispheres).
+    if v.z > 0.0 && l.z < 0.0 {
+        if lw.transWeight <= 0.0 || p.geometryThinWalled {
+            return Vec3.{  }
+        }
+        let btdf = opbrGgxBTDF(v, l, lw.specAlpha, lw.specIor, p.transmissionColor)
+        let coatAtt = if lw.coatWeight > 0.0 {
+            1.0 - lw.coatWeight * opbrSchlick1(v.z, lw.coatF0)
+        } else {
+            1.0
+        }
+        return opbrScale(btdf, lw.transWeight * coatAtt)
+    }
+    if v.z <= 0.0 || l.z <= 0.0 {
+        return Vec3.{  }
+    }
+    let sum = vecAdd(v, l, 1.0)
+    if vecLength2(sum) < 1.0e-18 {
+        return Vec3.{  }
+    }
+    let h = vecUnit(sum)
+    let vh = opbrSat(fieldDot(v, h))
+    // 1. Base diffuse / subsurface layer (Lambert or EON Oren-Nayar).
+    let baseAlbedo = opbrClampVec(opbrMixVec(p.baseColor, p.subsurfaceColor, opbrSat(p.subsurfaceWeight)))
+    let diff = opbrDiffuseEval(v, l, baseAlbedo, p.baseDiffuseRoughness)
+    // 2. Dielectric base = specular + energy-compensated diffuse.
+    let specTint = opbrClampVec(p.specularColor)
+    let specVis = opbrSat(lw.specWeight)
+    let rawDielF0 = opbrIorToF0(lw.specIor)
+    var fDiel = opbrScale(specTint, specVis * opbrSchlick1(vh, rawDielF0))
+    if p.thinFilmWeight > 0.0 {
+        let tf = opbrThinFilmRGB(vh, p.thinFilmThickness, p.thinFilmIor, lw.specIor)
+        fDiel = opbrMixVec(fDiel, tf, opbrSat(p.thinFilmWeight))
+    }
+    let aSpecIso = 0.5 * (lw.specAlpha[0] + lw.specAlpha[1])
+    let dielSS = opbrMul(GGXBRDF(v, l, lw.specAlpha, Vec3.{ x: 1.0, y: 1.0, z: 1.0 }), fDiel)
+    let evS = opbrGgxAlbedo(v.z, aSpecIso)
+    let elS = opbrGgxAlbedo(l.z, aSpecIso)
+    let eSpecV = specVis * opbrSchlick1(v.z, rawDielF0) * evS
+    let eSpecL = specVis * opbrSchlick1(l.z, rawDielF0) * elS
+    let diffAtt = opbrSat(1.0 - math.max(eSpecV, eSpecL))
+    let dielectric = vecAdd(dielSS, diff, lw.diffWeight * diffAtt)
+    // 3. Conductor base (F82-tint model with multi-scatter compensation).
+    var fMetal = ConductorF82Fresnel(vh, opbrMul(opbrClampVec(p.baseColor), opbrScale(specTint, 1.0)), p.specularEdgeTint)
+    if p.thinFilmWeight > 0.0 {
+        let tfm = opbrThinFilmRGB(vh, p.thinFilmThickness, p.thinFilmIor, math.max(1.5, lw.specIor))
+        fMetal = opbrMixVec(fMetal, tfm, opbrSat(p.thinFilmWeight))
+    }
+    let fMetalAvg = opbrClampVec(opbrMixVec(p.baseColor, p.specularEdgeTint, 0.14))
+    let metal = opbrGgxLayerEval(v, l, lw.specAlpha, fMetal, fMetalAvg)
+    var base = opbrMixVec(dielectric, metal, lw.metalness)
+    // 4. Coat layer attenuating base by (1 - F_coat) and applying coatColor tint.
+    if lw.coatWeight > 0.0 {
+        let fCoatV = lw.coatWeight * opbrSchlick1(v.z, lw.coatF0)
+        let fCoatL = lw.coatWeight * opbrSchlick1(l.z, lw.coatF0)
+        let fCoatH = lw.coatWeight * opbrSchlick1(vh, lw.coatF0)
+        let aCoatIso = 0.5 * (lw.coatAlpha[0] + lw.coatAlpha[1])
+        let evC = opbrGgxAlbedo(v.z, aCoatIso)
+        let elC = opbrGgxAlbedo(l.z, aCoatIso)
+        let coatSS = opbrScale(GGXBRDF(v, l, lw.coatAlpha, Vec3.{ x: 1.0, y: 1.0, z: 1.0 }), fCoatH)
+        let coatAtt = opbrSat(1.0 - math.max(fCoatV * evC, fCoatL * elC))
+        let coatTint = opbrMixVec(Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, opbrClampVec(p.coatColor), lw.coatWeight)
+        // Optional coat darkening for dielectric bases under clearcoat.
+        let dark = opbrSat(p.coatDarkening) * lw.coatWeight * (1.0 - lw.metalness)
+        let darkTint = opbrMixVec(Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, baseAlbedo, dark * 0.35)
+        base = vecAdd(opbrMul(opbrMul(base, coatTint), opbrScale(darkTint, coatAtt)), coatSS, 1.0)
+    }
+    // 5. Fuzz / microfiber sheen layer attenuating everything below.
+    if lw.fuzzWeight > 0.0 {
+        let fz = opbrFuzzEval(v, l, p.fuzzRoughness) * lw.fuzzWeight
+        let fzAlb = opbrFuzzAlbedo(math.min(v.z, l.z), p.fuzzRoughness)
+        let fuzzAtt = opbrSat(1.0 - lw.fuzzWeight * fzAlb)
+        base = vecAdd(opbrScale(base, fuzzAtt), opbrClampVec(p.fuzzColor), fz)
+    }
+    return base
+}
+
+@assert_fact(allocates == none)
+func opbrPdfLocal(p: &OpenPBRParams, lw: &opbrLobeWeights, v: Vec3, l: Vec3) -> f64 {
+    if v.z > 0.0 && l.z < 0.0 {
+        if lw.pTrans <= 0.0 || p.geometryThinWalled {
+            return 0.0
+        }
+        return lw.pTrans * opbrGgxBtdfPdf(v, l, lw.specAlpha, lw.specIor)
+    }
+    if v.z <= 0.0 || l.z <= 0.0 {
+        return 0.0
+    }
+    let pdfCoat = GGXPDF(v, l, lw.coatAlpha)
+    let pdfSpec = GGXPDF(v, l, lw.specAlpha)
+    let pdfCos = l.z * opbrInvPi
+    return lw.pCoat * pdfCoat + lw.pSpec * pdfSpec + (lw.pFuzz + lw.pDiff) * pdfCos
+}
+
+// Evaluate OpenPBR 1.1.1 BSDF f(wo, wi) (without |n·wi| cosine factor).
+@assert_fact(allocates == none)
+func EvalOpenPBR(p: &OpenPBRParams, n: Vec3, t: Vec3, wo: Vec3, wi: Vec3) -> Vec3 {
+    if p.weave.enabled {
+        return WeaveEval(&p.weave, n, t, wo, wi)
+    }
+    let f = opbrMakeFrame(n, t)
+    guard f.valid else {
+        return Vec3.{  }
+    }
+    let v = opbrToLocal(&f, vecUnit(wo))
+    let l = opbrToLocal(&f, vecUnit(wi))
+    let lw = opbrComputeWeights(p, v)
+    return opbrEvalLocal(p, &lw, v, l)
+}
+
+// Evaluate OpenPBR 1.1.1 solid-angle PDF matching SampleOpenPBR.
+@assert_fact(allocates == none)
+func PdfOpenPBR(p: &OpenPBRParams, n: Vec3, t: Vec3, wo: Vec3, wi: Vec3) -> f64 {
+    let f = opbrMakeFrame(n, t)
+    guard f.valid else {
+        return 0.0
+    }
+    let v = opbrToLocal(&f, vecUnit(wo))
+    let l = opbrToLocal(&f, vecUnit(wi))
+    if p.weave.enabled {
+        if v.z <= 0.0 || l.z <= 0.0 {
+            return 0.0
+        }
+        return l.z * opbrInvPi
+    }
+    let lw = opbrComputeWeights(p, v)
+    return opbrPdfLocal(p, &lw, v, l)
+}
+
+// Importance-sample OpenPBR 1.1.1 closure.
+// Returns weight = f(wo, wi) * |n·wi| / pdf for continuous lobes so the
+// Monte Carlo furnace estimator is simply mean(sample.weight).
+@assert_fact(allocates == none)
+func SampleOpenPBR(p: &OpenPBRParams, n: Vec3, t: Vec3, wo: Vec3, xi: [4]f64) -> ScatterSample {
+    let f = opbrMakeFrame(n, t)
+    guard f.valid else {
+        return ScatterSample.{  }
+    }
+    let v = opbrToLocal(&f, vecUnit(wo))
+    if v.z <= 0.0 {
+        return ScatterSample.{  }
+    }
+    if p.weave.enabled {
+        let l = opbrCosineSample([xi[1], xi[2]])
+        let pdf = l.z * opbrInvPi
+        if pdf <= 1.0e-12 {
+            return ScatterSample.{  }
+        }
+        let wi = opbrToWorld(&f, l)
+        let bsdf = WeaveEval(&p.weave, f.n, f.t, wo, wi)
+        return ScatterSample.{ dir: wi, weight: opbrScale(bsdf, l.z / pdf), pdf: pdf, measure: ScatterMeasure.SolidAngle, lobeFlags: LobeDiffuse | LobeGlossy, eta: 1.0, valid: true }
+    }
+    let lw = opbrComputeWeights(p, v)
+    let u = opbrSat(xi[0])
+    var l: Vec3
+    var lobeFlags: u32 = LobeDiffuse
+    var eta = 1.0
+    if u < lw.pCoat {
+        let s = GGXReflection(v, lw.coatAlpha, [xi[1], xi[2]])
+        if s.pdf <= 0.0 {
+            return ScatterSample.{  }
+        }
+        l = s.direction
+        lobeFlags = LobeCoat
+    } else if u < lw.pCoat + lw.pSpec {
+        let s = GGXReflection(v, lw.specAlpha, [xi[1], xi[2]])
+        if s.pdf <= 0.0 {
+            return ScatterSample.{  }
+        }
+        l = s.direction
+        lobeFlags = LobeGlossy
+    } else if u < lw.pCoat + lw.pSpec + lw.pTrans && lw.transWeight > 0.0 {
+        if p.geometryThinWalled {
+            let lThin = Vec3.{ x: -v.x, y: -v.y, z: -v.z }
+            let tint = opbrScale(opbrClampVec(p.transmissionColor), lw.transWeight / math.max(1.0e-6, lw.pTrans))
+            return ScatterSample.{ dir: opbrToWorld(&f, lThin), weight: tint, pdf: lw.pTrans, measure: ScatterMeasure.Discrete, lobeFlags: LobeTransmission, eta: 1.0, valid: true }
+        }
+        let h = GGXVisible(v, lw.specAlpha, [xi[1], xi[2]])
+        let vh = fieldDot(v, h)
+        if vh <= 0.0 {
+            return ScatterSample.{  }
+        }
+        let invEta = 1.0 / lw.specIor
+        let k = 1.0 - invEta * invEta * (1.0 - vh * vh)
+        if k <= 0.0 {
+            // Total internal reflection fallback.
+            l = vecUnit(vecAdd(opbrScale(v, -1.0), h, 2.0 * vh))
+            if l.z <= 0.0 {
+                return ScatterSample.{  }
+            }
+            lobeFlags = LobeGlossy
+        } else {
+            let cosT = math.sqrt(k)
+            l = vecUnit(vecAdd(opbrScale(v, -invEta), h, invEta * vh - cosT))
+            if l.z >= 0.0 {
+                return ScatterSample.{  }
+            }
+            lobeFlags = LobeTransmission
+            eta = invEta
+        }
+    } else if u < lw.pCoat + lw.pSpec + lw.pTrans + lw.pFuzz {
+        l = opbrCosineSample([xi[1], xi[2]])
+        lobeFlags = LobeFuzz
+    } else {
+        l = opbrCosineSample([xi[1], xi[2]])
+        lobeFlags = if opbrSat(p.subsurfaceWeight) > 0.0 {
+            LobeSubsurface
+        } else {
+            LobeDiffuse
+        }
+    }
+    let pdf = opbrPdfLocal(p, &lw, v, l)
+    if pdf <= 1.0e-12 {
+        return ScatterSample.{  }
+    }
+    let bsdf = opbrEvalLocal(p, &lw, v, l)
+    let cosI = math.abs(l.z)
+    return ScatterSample.{ dir: opbrToWorld(&f, l), weight: opbrScale(bsdf, cosI / pdf), pdf: pdf, measure: ScatterMeasure.SolidAngle, lobeFlags: lobeFlags, eta: eta, valid: true }
+}
+
+// ── 24 Calibrated Physical Material Recipes ──────────────────────────────────
+func RecipeCount() -> usize {
+    return opbrRecipeTotal
+}
+
+func opbrMetal(color: Vec3, edge: Vec3, rough: f64, aniso: f64) -> OpenPBRParams {
+    var p = DefaultOpenPBR()
+    p.baseColor = color
+    p.baseMetalness = 1.0
+    p.specularEdgeTint = edge
+    p.specularRoughness = rough
+    p.specularRoughnessAnisotropy = aniso
+    return p
+}
+
+func opbrCoat(color: Vec3, rough: f64, coatR: f64, coatIor: f64, coatTint: Vec3, darkening: f64) -> OpenPBRParams {
+    var p = DefaultOpenPBR()
+    p.baseColor = color
+    p.specularRoughness = rough
+    p.coatWeight = 1.0
+    p.coatRoughness = coatR
+    p.coatIor = coatIor
+    p.coatColor = coatTint
+    p.coatDarkening = darkening
+    return p
+}
+
+func opbrFabric(warp: Vec3, weft: Vec3, warpR: f64, weftR: f64, aniso: f64, fuzzW: f64, fuzzR: f64, fuzzCol: Vec3, ttW: f64, ao: f64) -> OpenPBRParams {
+    var p = DefaultOpenPBR()
+    p.baseColor = opbrMixVec(warp, weft, 0.5)
+    p.specularWeight = 0.25
+    p.specularRoughness = 0.5 * (warpR + weftR)
+    p.fuzzWeight = fuzzW
+    p.fuzzColor = fuzzCol
+    p.fuzzRoughness = fuzzR
+    p.weave = WeaveParams.{ warpTint: warp, weftTint: weft, warpRoughness: warpR, weftRoughness: weftR, warpAnisotropy: aniso, weftAnisotropy: aniso, coverWarp: 0.55, coverWeft: 0.45, fiberTtWeight: ttW, fiberTtRoughness: 0.35, fiberRWeight: 0.4, fiberTint: fuzzCol, fuzzWeight: fuzzW, fuzzRoughness: fuzzR, cavityAo: ao, enabled: true }
+    return p
+}
+
+func RecipeAt(i: usize) -> MaterialRecipe {
+    return match i {
+        // Metals (6)
+        0 => MaterialRecipe.{ slug: "brass_brushed", family: "metal", metersPerUnit: 1.0, params: opbrMetal(Vec3.{ x: 0.91, y: 0.78, z: 0.42 }, Vec3.{ x: 0.96, y: 0.88, z: 0.62 }, 0.28, 0.55) },
+        1 => MaterialRecipe.{ slug: "steel_brushed", family: "metal", metersPerUnit: 1.0, params: opbrMetal(Vec3.{ x: 0.66, y: 0.68, z: 0.71 }, Vec3.{ x: 0.85, y: 0.86, z: 0.88 }, 0.24, 0.62) },
+        2 => {
+            var p = opbrMetal(Vec3.{ x: 0.85, y: 0.45, z: 0.31 }, Vec3.{ x: 0.72, y: 0.84, z: 0.76 }, 0.52, 0.15)
+            p.baseMetalness = 0.72
+            p.thinFilmWeight = 0.35
+            p.thinFilmThickness = 260.0
+            p.thinFilmIor = 1.65
+            MaterialRecipe.{ slug: "copper_oxidized", family: "metal", metersPerUnit: 1.0, params: p }
+        },
+        3 => MaterialRecipe.{ slug: "gold_24k", family: "metal", metersPerUnit: 1.0, params: opbrMetal(Vec3.{ x: 1.0, y: 0.782, z: 0.344 }, Vec3.{ x: 0.99, y: 0.89, z: 0.64 }, 0.08, 0.0) },
+        4 => MaterialRecipe.{ slug: "chrome_mirror", family: "metal", metersPerUnit: 1.0, params: opbrMetal(Vec3.{ x: 0.82, y: 0.84, z: 0.86 }, Vec3.{ x: 0.95, y: 0.96, z: 0.97 }, 0.02, 0.0) },
+        5 => {
+            var p = opbrCoat(Vec3.{ x: 0.09, y: 0.095, z: 0.105 }, 0.55, 0.28, 1.52, Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, 0.3)
+            p.baseMetalness = 0.35
+            MaterialRecipe.{ slug: "cast_iron_painted", family: "metal", metersPerUnit: 1.0, params: p }
+        },
+        // Coatings (4)
+        6 => MaterialRecipe.{ slug: "enamel_crimson", family: "coating", metersPerUnit: 1.0, params: opbrCoat(Vec3.{ x: 0.48, y: 0.04, z: 0.05 }, 0.26, 0.06, 1.55, Vec3.{ x: 1.0, y: 0.96, z: 0.96 }, 0.4) },
+        7 => MaterialRecipe.{ slug: "piano_black_clearcoat", family: "coating", metersPerUnit: 1.0, params: opbrCoat(Vec3.{ x: 0.02, y: 0.02, z: 0.024 }, 0.12, 0.03, 1.62, Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, 0.6) },
+        8 => {
+            var p = opbrCoat(Vec3.{ x: 0.46, y: 0.58, z: 0.50 }, 0.22, 0.07, 1.54, Vec3.{ x: 0.86, y: 0.95, z: 0.89 }, 0.35)
+            p.subsurfaceWeight = 0.2
+            p.subsurfaceColor = Vec3.{ x: 0.52, y: 0.66, z: 0.55 }
+            MaterialRecipe.{ slug: "celadon_glaze", family: "coating", metersPerUnit: 1.0, params: p }
+        },
+        9 => {
+            var p = opbrCoat(Vec3.{ x: 0.10, y: 0.26, z: 0.58 }, 0.22, 0.04, 1.58, Vec3.{ x: 0.94, y: 0.96, z: 1.0 }, 0.5)
+            p.baseMetalness = 0.82
+            p.thinFilmWeight = 0.25
+            p.thinFilmThickness = 380.0
+            p.thinFilmIor = 1.48
+            MaterialRecipe.{ slug: "car_paint_flake", family: "coating", metersPerUnit: 1.0, params: p }
+        },
+        // Fabrics (6)
+        10 => MaterialRecipe.{ slug: "linen_natural", family: "fabric", metersPerUnit: 1.0, params: opbrFabric(Vec3.{ x: 0.66, y: 0.60, z: 0.49 }, Vec3.{ x: 0.60, y: 0.54, z: 0.44 }, 0.68, 0.72, 0.25, 0.25, 0.65, Vec3.{ x: 0.82, y: 0.78, z: 0.70 }, 0.05, 0.88) },
+        11 => MaterialRecipe.{ slug: "tweed_herringbone", family: "fabric", metersPerUnit: 1.0, params: opbrFabric(Vec3.{ x: 0.26, y: 0.23, z: 0.19 }, Vec3.{ x: 0.38, y: 0.34, z: 0.27 }, 0.76, 0.80, 0.35, 0.45, 0.70, Vec3.{ x: 0.62, y: 0.57, z: 0.48 }, 0.08, 0.82) },
+        12 => MaterialRecipe.{ slug: "velvet_crimson", family: "fabric", metersPerUnit: 1.0, params: opbrFabric(Vec3.{ x: 0.34, y: 0.025, z: 0.045 }, Vec3.{ x: 0.22, y: 0.015, z: 0.03 }, 0.58, 0.62, 0.12, 0.92, 0.32, Vec3.{ x: 0.85, y: 0.20, z: 0.26 }, 0.12, 0.78) },
+        13 => MaterialRecipe.{ slug: "silk_satin_ivory", family: "fabric", metersPerUnit: 1.0, params: opbrFabric(Vec3.{ x: 0.86, y: 0.82, z: 0.74 }, Vec3.{ x: 0.78, y: 0.73, z: 0.64 }, 0.22, 0.46, 0.72, 0.18, 0.42, Vec3.{ x: 0.96, y: 0.93, z: 0.86 }, 0.32, 0.95) },
+        14 => MaterialRecipe.{ slug: "wool_kilim", family: "fabric", metersPerUnit: 1.0, params: opbrFabric(Vec3.{ x: 0.46, y: 0.16, z: 0.11 }, Vec3.{ x: 0.18, y: 0.24, z: 0.31 }, 0.82, 0.84, 0.22, 0.55, 0.78, Vec3.{ x: 0.72, y: 0.52, z: 0.42 }, 0.04, 0.80) },
+        15 => {
+            var p = opbrCoat(Vec3.{ x: 0.24, y: 0.06, z: 0.045 }, 0.42, 0.28, 1.48, Vec3.{ x: 0.95, y: 0.88, z: 0.86 }, 0.35)
+            p.baseDiffuseRoughness = 0.25
+            MaterialRecipe.{ slug: "leather_oxblood", family: "fabric", metersPerUnit: 1.0, params: p }
+        },
+        // Organics / Mineral (8)
+        16 => MaterialRecipe.{ slug: "oak_quartersawn", family: "organic", metersPerUnit: 1.0, params: opbrCoat(Vec3.{ x: 0.44, y: 0.30, z: 0.17 }, 0.48, 0.32, 1.48, Vec3.{ x: 0.98, y: 0.94, z: 0.88 }, 0.28) },
+        17 => MaterialRecipe.{ slug: "walnut_dark", family: "organic", metersPerUnit: 1.0, params: opbrCoat(Vec3.{ x: 0.18, y: 0.11, z: 0.07 }, 0.40, 0.22, 1.50, Vec3.{ x: 0.96, y: 0.90, z: 0.84 }, 0.38) },
+        18 => {
+            var p = DefaultOpenPBR()
+            p.baseColor = Vec3.{ x: 0.78, y: 0.75, z: 0.69 }
+            p.baseDiffuseRoughness = 0.45
+            p.specularWeight = 0.35
+            p.specularRoughness = 0.72
+            MaterialRecipe.{ slug: "plaster_lime", family: "mineral", metersPerUnit: 1.0, params: p }
+        },
+        19 => MaterialRecipe.{ slug: "terrazzo_waxed", family: "mineral", metersPerUnit: 1.0, params: opbrCoat(Vec3.{ x: 0.62, y: 0.58, z: 0.53 }, 0.28, 0.16, 1.52, Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, 0.22) },
+        20 => {
+            var p = DefaultOpenPBR()
+            p.baseColor = Vec3.{ x: 0.86, y: 0.85, z: 0.83 }
+            p.specularRoughness = 0.14
+            p.specularIor = 1.54
+            p.subsurfaceWeight = 0.45
+            p.subsurfaceColor = Vec3.{ x: 0.90, y: 0.87, z: 0.81 }
+            p.subsurfaceRadius = 0.015
+            MaterialRecipe.{ slug: "marble_carrara", family: "mineral", metersPerUnit: 1.0, params: p }
+        },
+        21 => {
+            var p = DefaultOpenPBR()
+            p.baseColor = Vec3.{ x: 0.45, y: 0.40, z: 0.35 }
+            p.baseDiffuseRoughness = 0.35
+            p.specularWeight = 0.55
+            p.specularRoughness = 0.46
+            MaterialRecipe.{ slug: "stoneware_urn", family: "mineral", metersPerUnit: 1.0, params: p }
+        },
+        22 => {
+            var p = DefaultOpenPBR()
+            p.baseColor = Vec3.{ x: 1.0, y: 1.0, z: 1.0 }
+            p.specularRoughness = 0.02
+            p.specularIor = 1.5168
+            p.transmissionWeight = 1.0
+            p.transmissionColor = Vec3.{ x: 0.985, y: 0.996, z: 0.992 }
+            p.transmissionDepth = 0.25
+            p.transmissionDispersionAbbeNumber = 64.17
+            MaterialRecipe.{ slug: "glass_bk7", family: "mineral", metersPerUnit: 1.0, params: p }
+        },
+        23 => {
+            var p = DefaultOpenPBR()
+            p.baseColor = Vec3.{ x: 0.92, y: 0.94, z: 0.97 }
+            p.baseDiffuseRoughness = 0.22
+            p.specularWeight = 0.45
+            p.specularRoughness = 0.38
+            p.specularIor = 1.31
+            p.subsurfaceWeight = 0.65
+            p.subsurfaceColor = Vec3.{ x: 0.88, y: 0.93, z: 0.99 }
+            p.subsurfaceRadius = 0.04
+            MaterialRecipe.{ slug: "snow_powder", family: "organic", metersPerUnit: 1.0, params: p }
+        },
+        _ => MaterialRecipe.{ slug: "", family: "", metersPerUnit: 1.0, params: DefaultOpenPBR() },
+    }
+}
+
+func FindRecipe(slug: str) -> ?MaterialRecipe {
+    for i in 0..opbrRecipeTotal {
+        let r = RecipeAt(i)
+        if r.slug == slug {
+            return some(r)
+        }
+    }
+    return none
+}

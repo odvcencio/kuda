@@ -1,0 +1,433 @@
+// std.gpu — fixed-capacity, zero-allocation GPU resource lease tracker with
+// backward-shift open addressing, atomic Submit, out-of-order fence completion,
+// device-loss retirement, and strict FIFO reclaim.
+pkg std.gpu
+
+const (
+    LeaseMapCap: usize = 256
+    LeaseMapMask: usize = 255
+    LeaseMapMaxLoad: usize = 192
+    LeaseMaxFlights: usize = 64
+    LeaseMaxUses: usize = 512
+    LeaseNilIdx: i32 = -1
+)
+
+struct ResourceId {
+    epoch: u64,
+    deviceGen: u64,
+    slot: u32,
+    gen: u64,
+}
+
+func resourceIdEq(a: ResourceId, b: ResourceId) -> bool {
+    return a.epoch == b.epoch && a.deviceGen == b.deviceGen && a.slot == b.slot && a.gen == b.gen
+}
+
+func emptyResourceId() -> ResourceId {
+    return ResourceId.{ epoch: 0, deviceGen: 0, slot: 0, gen: 0 }
+}
+
+struct Fence {
+    epoch: u64,
+    deviceGen: u64,
+    serial: u64,
+}
+
+func fenceEq(a: Fence, b: Fence) -> bool {
+    return a.epoch == b.epoch && a.deviceGen == b.deviceGen && a.serial == b.serial
+}
+
+func emptyFence() -> Fence {
+    return Fence.{ epoch: 0, deviceGen: 0, serial: 0 }
+}
+
+enum LeaseErr {
+    BadDevice,
+    StaleResource,
+    NotLive,
+    FullFlights,
+    FullUses,
+    SerialExhausted,
+}
+
+struct leaseEntry {
+    used: u8,
+    live: u8,
+    retired: u8,
+    id: ResourceId,
+    useCount: u32,
+}
+
+func emptyLeaseEntry() -> leaseEntry {
+    return leaseEntry.{ used: 0, live: 0, retired: 0, id: emptyResourceId(), useCount: 0 }
+}
+
+struct leaseUse {
+    id: ResourceId,
+    next: i32,
+}
+
+struct leaseFlight {
+    active: u8,
+    fence: Fence,
+    useHead: i32,
+}
+
+func mix64(x: u64) -> u64 {
+    var z = x
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    return z ^ (z >> 31)
+}
+
+func hashResourceId(id: ResourceId) -> usize {
+    let h = mix64(id.epoch) ^ mix64(id.deviceGen + 0x9e3779b97f4a7c15u64) ^ mix64(id.gen) ^ mix64((id.slot as u64) + 0x517cc1b727220a95u64)
+    return (h as usize) & LeaseMapMask
+}
+
+// LeaseTracker tracks live and retired resources and the in-flight fences that
+// reference them. All storage is inline with zero heap allocation after Init.
+struct LeaseTracker {
+    epoch: u64,
+    deviceGen: u64,
+    serial: u64,
+    maxFlights: usize,
+    maxUses: usize,
+    entries: [256]leaseEntry,
+    mapCount: usize,
+    liveCount: usize,
+    retiredCount: usize,
+    retiredRing: [256]ResourceId,
+    retiredHead: usize,
+    retiredTail: usize,
+    flights: [64]leaseFlight,
+    flightCount: usize,
+    uses: [512]leaseUse,
+    freeUseHead: i32,
+    useCount: usize,
+}
+
+@assert_fact(allocates == none)
+func (self: &mut LeaseTracker) Init(epoch: u64, deviceGen: u64, maxFlights: usize, maxUses: usize) -> bool {
+    guard epoch != 0 && maxFlights > 0 && maxFlights <= LeaseMaxFlights && maxUses > 0 && maxUses <= LeaseMaxUses else {
+        return false
+    }
+    self.epoch = epoch
+    self.deviceGen = deviceGen
+    self.serial = 0
+    self.maxFlights = maxFlights
+    self.maxUses = maxUses
+    self.mapCount = 0
+    self.liveCount = 0
+    self.retiredCount = 0
+    self.retiredHead = 0
+    self.retiredTail = 0
+    self.flightCount = 0
+    self.useCount = 0
+    for i in 0..LeaseMapCap {
+        self.entries[i] = emptyLeaseEntry()
+        self.retiredRing[i] = emptyResourceId()
+    }
+    for i in 0..LeaseMaxFlights {
+        self.flights[i] = leaseFlight.{ active: 0, fence: emptyFence(), useHead: LeaseNilIdx }
+    }
+    for i in 0..LeaseMaxUses {
+        let next = if i + 1 < LeaseMaxUses {
+            (i + 1) as i32
+        } else {
+            LeaseNilIdx
+        }
+        self.uses[i] = leaseUse.{ id: emptyResourceId(), next: next }
+    }
+    self.freeUseHead = 0
+    return true
+}
+
+func (self: &LeaseTracker) findSlot(id: ResourceId) -> i32 {
+    var idx = hashResourceId(id)
+    for _step in 0..LeaseMapCap {
+        let e = self.entries[idx]
+        if e.used == 0 {
+            return LeaseNilIdx
+        }
+        if resourceIdEq(e.id, id) {
+            return idx as i32
+        }
+        idx = (idx + 1) & LeaseMapMask
+    }
+    return LeaseNilIdx
+}
+
+func (self: &mut LeaseTracker) removeAt(idx: usize) {
+    var hole = idx
+    var curr = (hole + 1) & LeaseMapMask
+    while self.entries[curr].used != 0 {
+        let ideal = hashResourceId(self.entries[curr].id)
+        let distCurr = (curr - ideal) & LeaseMapMask
+        let distHole = (hole - ideal) & LeaseMapMask
+        if distHole < distCurr {
+            self.entries[hole] = self.entries[curr]
+            hole = curr
+        }
+        curr = (curr + 1) & LeaseMapMask
+    }
+    self.entries[hole] = emptyLeaseEntry()
+    self.mapCount -= 1
+}
+
+func (self: &mut LeaseTracker) pushRetired(id: ResourceId) {
+    self.retiredRing[self.retiredTail] = id
+    self.retiredTail = (self.retiredTail + 1) & LeaseMapMask
+    self.retiredCount += 1
+}
+
+@assert_fact(allocates == none)
+func (self: &mut LeaseTracker) Bind(id: ResourceId) -> bool {
+    guard id.epoch == self.epoch && id.deviceGen == self.deviceGen && id.gen != 0 else {
+        return false
+    }
+    guard self.mapCount < LeaseMapMaxLoad else {
+        return false
+    }
+    var idx = hashResourceId(id)
+    for _step in 0..LeaseMapCap {
+        if self.entries[idx].used == 0 {
+            self.entries[idx] = leaseEntry.{ used: 1, live: 1, retired: 0, id: id, useCount: 0 }
+            self.mapCount += 1
+            self.liveCount += 1
+            return true
+        }
+        if resourceIdEq(self.entries[idx].id, id) {
+            return false
+        }
+        idx = (idx + 1) & LeaseMapMask
+    }
+    return false
+}
+
+@assert_fact(allocates == none)
+func (self: &LeaseTracker) IsLive(id: ResourceId) -> bool {
+    guard id.epoch == self.epoch && id.deviceGen == self.deviceGen else {
+        return false
+    }
+    let idx = self.findSlot(id)
+    guard idx >= 0 else {
+        return false
+    }
+    let e = self.entries[idx as usize]
+    return e.live != 0 && e.retired == 0
+}
+
+@assert_fact(allocates == none)
+func (self: &mut LeaseTracker) Retire(id: ResourceId) -> bool {
+    guard id.epoch == self.epoch && id.deviceGen == self.deviceGen else {
+        return false
+    }
+    let idx = self.findSlot(id)
+    guard idx >= 0 else {
+        return false
+    }
+    let u = idx as usize
+    guard self.entries[u].live != 0 && self.entries[u].retired == 0 else {
+        return false
+    }
+    self.entries[u].live = 0
+    self.entries[u].retired = 1
+    self.liveCount -= 1
+    self.pushRetired(id)
+    return true
+}
+
+// RetireDevice simulates device loss: drops all in-flight fences on the old
+// device generation, retires every remaining live resource of the old
+// generation in FIFO queue order with zero outstanding uses, and advances
+// deviceGen.
+@assert_fact(allocates == none)
+func (self: &mut LeaseTracker) RetireDevice() -> bool {
+    guard self.deviceGen < 0xffffffffffffffffu64 else {
+        return false
+    }
+    // Release every active flight and its use nodes.
+    for i in 0..LeaseMaxFlights {
+        if self.flights[i].active != 0 {
+            var cur = self.flights[i].useHead
+            while cur != LeaseNilIdx {
+                let cu = cur as usize
+                let next = self.uses[cu].next
+                let slot = self.findSlot(self.uses[cu].id)
+                if slot >= 0 {
+                    let su = slot as usize
+                    if self.entries[su].useCount > 0 {
+                        self.entries[su].useCount -= 1
+                    }
+                }
+                self.uses[cu].next = self.freeUseHead
+                self.freeUseHead = cur
+                cur = next
+                self.useCount -= 1
+            }
+            self.flights[i].active = 0
+            self.flights[i].fence = emptyFence()
+            self.flights[i].useHead = LeaseNilIdx
+        }
+    }
+    self.flightCount = 0
+    // Retire all live resources belonging to the lost device generation.
+    for i in 0..LeaseMapCap {
+        if self.entries[i].used != 0 && self.entries[i].live != 0 && self.entries[i].retired == 0 {
+            self.entries[i].live = 0
+            self.entries[i].retired = 1
+            self.entries[i].useCount = 0
+            self.liveCount -= 1
+            self.pushRetired(self.entries[i].id)
+        }
+    }
+    self.deviceGen += 1
+    return true
+}
+
+// Submit atomically records a new flight referencing ids. If any check fails,
+// tracker state is completely untouched.
+@assert_fact(allocates == none)
+func (self: &mut LeaseTracker) Submit(ids: []ResourceId) -> Fence ! LeaseErr {
+    guard self.serial < 0xffffffffffffffffu64 else {
+        fail LeaseErr.SerialExhausted
+    }
+    guard self.flightCount < self.maxFlights else {
+        fail LeaseErr.FullFlights
+    }
+    guard ids.len <= self.maxUses - self.useCount else {
+        fail LeaseErr.FullUses
+    }
+    for i in 0..ids.len {
+        let id = ids[i]
+        guard id.epoch == self.epoch && id.deviceGen == self.deviceGen else {
+            fail LeaseErr.BadDevice
+        }
+        let slot = self.findSlot(id)
+        guard slot >= 0 else {
+            fail LeaseErr.StaleResource
+        }
+        let e = self.entries[slot as usize]
+        guard e.live != 0 && e.retired == 0 else {
+            fail LeaseErr.NotLive
+        }
+    }
+    var flightIdx: i32 = LeaseNilIdx
+    for i in 0..LeaseMaxFlights {
+        if self.flights[i].active == 0 {
+            flightIdx = i as i32
+            break
+        }
+    }
+    guard flightIdx >= 0 else {
+        fail LeaseErr.FullFlights
+    }
+    self.serial += 1
+    let fence = Fence.{ epoch: self.epoch, deviceGen: self.deviceGen, serial: self.serial }
+    var head: i32 = LeaseNilIdx
+    for i in 0..ids.len {
+        let nodeIdx = self.freeUseHead
+        let nu = nodeIdx as usize
+        self.freeUseHead = self.uses[nu].next
+        self.uses[nu] = leaseUse.{ id: ids[i], next: head }
+        head = nodeIdx
+        let slot = self.findSlot(ids[i])
+        self.entries[slot as usize].useCount += 1
+        self.useCount += 1
+    }
+    let fu = flightIdx as usize
+    self.flights[fu] = leaseFlight.{ active: 1, fence: fence, useHead: head }
+    self.flightCount += 1
+    return fence
+}
+
+// Complete marks an exact in-flight fence complete (supporting out-of-order
+// completion). Rejects stale, unknown, wrong-device, or duplicate fences.
+@assert_fact(allocates == none)
+func (self: &mut LeaseTracker) Complete(fence: Fence) -> bool {
+    guard fence.epoch == self.epoch && fence.deviceGen == self.deviceGen && fence.serial != 0 else {
+        return false
+    }
+    var flightIdx: i32 = LeaseNilIdx
+    for i in 0..LeaseMaxFlights {
+        if self.flights[i].active != 0 && fenceEq(self.flights[i].fence, fence) {
+            flightIdx = i as i32
+            break
+        }
+    }
+    guard flightIdx >= 0 else {
+        return false
+    }
+    let fu = flightIdx as usize
+    var cur = self.flights[fu].useHead
+    while cur != LeaseNilIdx {
+        let cu = cur as usize
+        let next = self.uses[cu].next
+        let slot = self.findSlot(self.uses[cu].id)
+        if slot >= 0 {
+            let su = slot as usize
+            if self.entries[su].useCount > 0 {
+                self.entries[su].useCount -= 1
+            }
+        }
+        self.uses[cu].next = self.freeUseHead
+        self.freeUseHead = cur
+        cur = next
+        self.useCount -= 1
+    }
+    self.flights[fu] = leaseFlight.{ active: 0, fence: emptyFence(), useHead: LeaseNilIdx }
+    self.flightCount -= 1
+    return true
+}
+
+// Reclaim pops retired resources in strict FIFO order as long as the oldest
+// retired resource has zero outstanding in-flight uses.
+@assert_fact(allocates == none)
+func (self: &mut LeaseTracker) Reclaim(mut out: []mut ResourceId) -> usize {
+    var count: usize = 0
+    while count < out.len && self.retiredCount > 0 {
+        let id = self.retiredRing[self.retiredHead]
+        let slot = self.findSlot(id)
+        if slot < 0 {
+            self.retiredHead = (self.retiredHead + 1) & LeaseMapMask
+            self.retiredCount -= 1
+            continue
+        }
+        let su = slot as usize
+        if self.entries[su].useCount != 0 {
+            break
+        }
+        out[count] = id
+        count += 1
+        self.removeAt(su)
+        self.retiredHead = (self.retiredHead + 1) & LeaseMapMask
+        self.retiredCount -= 1
+    }
+    return count
+}
+
+@assert_fact(allocates == none)
+func (self: &LeaseTracker) InFlight() -> usize {
+    return self.flightCount
+}
+
+@assert_fact(allocates == none)
+func (self: &LeaseTracker) LiveCount() -> usize {
+    return self.liveCount
+}
+
+@assert_fact(allocates == none)
+func (self: &LeaseTracker) RetiredCount() -> usize {
+    return self.retiredCount
+}
+
+@assert_fact(allocates == none)
+func (self: &LeaseTracker) DeviceGen() -> u64 {
+    return self.deviceGen
+}
+
+@assert_fact(allocates == none)
+func (self: &LeaseTracker) Epoch() -> u64 {
+    return self.epoch
+}

@@ -1,0 +1,506 @@
+// Rational frame clock, quaternion math, and time-sample tracks for std.stage.
+// All routines are pure and allocate nothing so stage evaluation stays safe on
+// deterministic and realtime paths.
+pkg std.stage
+
+import std.math as dmath
+
+const (
+    Pi: f64 = 3.14159265358979323846
+    SubframeTicks: u64 = 60000
+    SlerpLinearThreshold: f64 = 0.9995
+    QuatZeroEps: f64 = 0.000000000001
+    MaxU32: u64 = 0xffffffff
+    MaxI64: i64 = 0x7fffffffffffffff
+)
+
+// Exact rational time in seconds (num / den). A zero denominator is invalid.
+struct TimeCode {
+    num: i64,
+    den: u32,
+}
+
+// Interpolation mode applied across the span [sample[i], sample[i + 1]).
+enum InterpMode : u8 {
+    Step,
+    Linear,
+    CubicHermite,
+    Slerp,
+}
+
+struct Vec3 {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+struct Quat {
+    x: f64,
+    y: f64,
+    z: f64,
+    w: f64,
+}
+
+struct TimeSample<T> {
+    time: TimeCode,
+    value: T,
+    mode: InterpMode,
+    inTangent: T,
+    outTangent: T,
+}
+
+struct FloatSample {
+    time: TimeCode,
+    value: f64,
+    mode: InterpMode,
+    inTangent: f64,
+    outTangent: f64,
+}
+
+struct Vec3Sample {
+    time: TimeCode,
+    value: Vec3,
+    mode: InterpMode,
+    inTangent: Vec3,
+    outTangent: Vec3,
+}
+
+struct QuatSample {
+    time: TimeCode,
+    value: Quat,
+    mode: InterpMode,
+}
+
+@assert_fact(allocates == none)
+func TimeCodeZero() -> TimeCode {
+    return TimeCode.{ num: 0, den: 1 }
+}
+
+@assert_fact(allocates == none)
+func TimeCodeIsValid(tc: TimeCode) -> bool {
+    return tc.den > 0
+}
+
+@assert_fact(allocates == none)
+func gcdU64(a: u64, b: u64) -> u64 {
+    var x = a
+    var y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    return x
+}
+
+@assert_fact(allocates == none)
+func absI64ToU64(v: i64) -> u64 {
+    if v >= 0 {
+        return v as u64
+    }
+    return (0u64 - (v as u64))
+}
+
+@assert_fact(allocates == none)
+func TimeCodeNorm(tc: TimeCode) -> TimeCode {
+    guard tc.den > 0 else {
+        return TimeCode.{ num: 0, den: 0 }
+    }
+    if tc.num == 0 {
+        return TimeCode.{ num: 0, den: 1 }
+    }
+    let mag = absI64ToU64(tc.num)
+    let g = gcdU64(mag, tc.den as u64)
+    if g <= 1 {
+        return tc
+    }
+    let n = (mag / g) as i64
+    let d = ((tc.den as u64) / g) as u32
+    if tc.num < 0 {
+        return TimeCode.{ num: 0 - n, den: d }
+    }
+    return TimeCode.{ num: n, den: d }
+}
+
+// Multiply two u64 values into (hi, lo) without overflowing.
+@assert_fact(allocates == none)
+func mulU64Wide(a: u64, b: u64) -> (u64, u64) {
+    let mask = 0xffffffffu64
+    let aLo = a & mask
+    let aHi = a >> 32
+    let bLo = b & mask
+    let bHi = b >> 32
+    let p0 = aLo * bLo
+    let p1 = aLo * bHi
+    let p2 = aHi * bLo
+    let p3 = aHi * bHi
+    let mid = (p0 >> 32) + (p1 & mask) + (p2 & mask)
+    let hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+    let lo = (p0 & mask) | (mid << 32)
+    return (hi, lo)
+}
+
+// Floor division of signed num by positive den: returns (q, r) with 0 <= r < den.
+@assert_fact(allocates == none)
+func floorDivMod(num: i64, den: u32) -> (i64, u64) {
+    let d = den as i64
+    var q = num / d
+    var r = num % d
+    if r < 0 {
+        q -= 1
+        r += d
+    }
+    return (q, r as u64)
+}
+
+// Exact rational comparison returning -1, 0, or +1.
+// Invalid TimeCodes (den == 0) sort before valid ones and equal each other.
+@assert_fact(allocates == none)
+func TimeCodeCompare(a: TimeCode, b: TimeCode) -> i32 {
+    if a.den == 0 && b.den == 0 {
+        return 0
+    }
+    if a.den == 0 {
+        return -1
+    }
+    if b.den == 0 {
+        return 1
+    }
+    let (qa, ra) = floorDivMod(a.num, a.den)
+    let (qb, rb) = floorDivMod(b.num, b.den)
+    if qa < qb {
+        return -1
+    }
+    if qa > qb {
+        return 1
+    }
+    let (laHi, laLo) = mulU64Wide(ra, b.den as u64)
+    let (lbHi, lbLo) = mulU64Wide(rb, a.den as u64)
+    if laHi < lbHi {
+        return -1
+    }
+    if laHi > lbHi {
+        return 1
+    }
+    if laLo < lbLo {
+        return -1
+    }
+    if laLo > lbLo {
+        return 1
+    }
+    return 0
+}
+
+@assert_fact(allocates == none)
+func Compare(a: TimeCode, b: TimeCode) -> i32 {
+    return TimeCodeCompare(a, b)
+}
+
+@assert_fact(allocates == none)
+func ToSeconds(tc: TimeCode) -> f64 {
+    guard tc.den > 0 else {
+        return 0.0
+    }
+    return (tc.num as f64) / (tc.den as f64)
+}
+
+// Build an exact TimeCode for an integer frame at fpsNum / fpsDen frames/sec.
+// Time in seconds is frame * fpsDen / fpsNum.
+@assert_fact(allocates == none)
+func FromFrames(frame: i64, fpsNum: u32, fpsDen: u32) -> TimeCode {
+    guard fpsNum > 0 && fpsDen > 0 else {
+        return TimeCode.{ num: 0, den: 0 }
+    }
+    if frame == 0 {
+        return TimeCode.{ num: 0, den: 1 }
+    }
+    let neg = frame < 0
+    var mag = absI64ToU64(frame)
+    var num = fpsDen as u64
+    var den = fpsNum as u64
+    let g1 = gcdU64(mag, den)
+    mag /= g1
+    den /= g1
+    let g2 = gcdU64(num, den)
+    num /= g2
+    den /= g2
+    let (hi, lo) = mulU64Wide(mag, num)
+    if hi != 0 || lo > (MaxI64 as u64) || den > MaxU32 {
+        return TimeCode.{ num: 0, den: 0 }
+    }
+    let signed = if neg {
+        0 - (lo as i64)
+    } else {
+        lo as i64
+    }
+    return TimeCode.{ num: signed, den: den as u32 }
+}
+
+// Build a rational TimeCode for (frame + shutterOffset) / (fpsNum / fpsDen).
+// shutterOffset is quantized on a 60,000-tick grid (exact for halves, quarters,
+// eighths, tenths, thirds, sixths, twelfths, and 1/100ths) and reduced to fit
+// cleanly inside TimeCode.den (u32).
+@assert_fact(allocates == none)
+func Subframe(frame: i64, shutterOffset: f64, fpsNum: u32, fpsDen: u32) -> TimeCode {
+    guard fpsNum > 0 && fpsDen > 0 && dmath.IsFiniteF64(shutterOffset) else {
+        return TimeCode.{ num: 0, den: 0 }
+    }
+    let wholeOffset = dmath.FloorF64(shutterOffset)
+    let fracOffset = shutterOffset - wholeOffset
+    var tick = (fracOffset * (SubframeTicks as f64) + 0.5) as i64
+    var whole = frame + (wholeOffset as i64)
+    if tick >= (SubframeTicks as i64) {
+        whole += 1
+        tick -= SubframeTicks as i64
+    }
+    if tick < 0 {
+        whole -= 1
+        tick += SubframeTicks as i64
+    }
+    if tick == 0 {
+        return FromFrames(whole, fpsNum, fpsDen)
+    }
+    // Frame + tick / SubframeTicks = (whole * sd + sn) / sd.
+    var sd = SubframeTicks
+    var sn = tick as u64
+    let g = gcdU64(sn, sd)
+    sn /= g
+    sd /= g
+    var fNum = fpsDen as u64
+    var fDen = fpsNum as u64
+    let gf = gcdU64(fNum, fDen)
+    fNum /= gf
+    fDen /= gf
+    // Reduce shared factors between sd and fNum before multiplying denominators.
+    let gs = gcdU64(sd, fNum)
+    let sdRed = sd / gs
+    var totalDen = sdRed * fDen
+    // If denominator exceeds u32 (extreme NTSC/high-fps), coarsen fraction by 2.
+    while totalDen > MaxU32 && sd > 1 {
+        sd = (sd + 1) / 2
+        sn /= 2
+        let g2 = gcdU64(sn, sd)
+        if g2 > 1 {
+            sn /= g2
+            sd /= g2
+        }
+        let gs2 = gcdU64(sd, fNum)
+        totalDen = (sd / gs2) * fDen
+    }
+    guard totalDen > 0 && totalDen <= MaxU32 else {
+        return TimeCode.{ num: 0, den: 0 }
+    }
+    // Compute numerator = (whole * sd + sn) * (fNum / gcd(sd, fNum)) reduced with totalDen.
+    var scaled = whole * (sd as i64) + (sn as i64)
+    let neg = scaled < 0
+    var scaledMag = absI64ToU64(scaled)
+    let gs3 = gcdU64(sd, fNum)
+    let fNumFinal = fNum / gs3
+    var denFinal = (sd / gs3) * fDen
+    let gn1 = gcdU64(scaledMag, denFinal)
+    scaledMag /= gn1
+    denFinal /= gn1
+    let (hi, lo) = mulU64Wide(scaledMag, fNumFinal)
+    if hi != 0 || lo > (MaxI64 as u64) || denFinal > MaxU32 {
+        return TimeCode.{ num: 0, den: 0 }
+    }
+    let outNum = if neg {
+        0 - (lo as i64)
+    } else {
+        lo as i64
+    }
+    return TimeCode.{ num: outNum, den: denFinal as u32 }
+}
+
+@assert_fact(allocates == none)
+func TimeCodeAlpha(a: TimeCode, b: TimeCode, t: TimeCode) -> f64 {
+    let ta = ToSeconds(a)
+    let tb = ToSeconds(b)
+    let tt = ToSeconds(t)
+    let span = tb - ta
+    if !(span > 0.0) {
+        return 0.0
+    }
+    let alpha = (tt - ta) / span
+    if alpha < 0.0 {
+        return 0.0
+    }
+    if alpha > 1.0 {
+        return 1.0
+    }
+    return alpha
+}
+
+@assert_fact(allocates == none)
+func Vec3Zero() -> Vec3 {
+    return Vec3.{ x: 0.0, y: 0.0, z: 0.0 }
+}
+
+@assert_fact(allocates == none)
+func QuatIdentity() -> Quat {
+    return Quat.{ x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+@assert_fact(allocates == none)
+func QuatDot(a: Quat, b: Quat) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+}
+
+@assert_fact(allocates == none)
+func QuatNormalize(q: Quat) -> Quat {
+    let n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    guard dmath.IsFiniteF64(n2) && n2 > QuatZeroEps else {
+        return QuatIdentity()
+    }
+    let inv = 1.0 / math.sqrt(n2)
+    return Quat.{ x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+}
+
+// Spherical linear interpolation with shortest-arc hemisphere flip (dot < 0).
+@assert_fact(allocates == none)
+func QuatSlerp(a: Quat, b: Quat, t: f64) -> Quat {
+    let qa = QuatNormalize(a)
+    var qb = QuatNormalize(b)
+    let u = dmath.ClampF64(t, 0.0, 1.0)
+    if u == 0.0 {
+        return qa
+    }
+    if u == 1.0 {
+        return qb
+    }
+    var dot = QuatDot(qa, qb)
+    if dot < 0.0 {
+        qb = Quat.{ x: -qb.x, y: -qb.y, z: -qb.z, w: -qb.w }
+        dot = -dot
+    }
+    if dot > 1.0 {
+        dot = 1.0
+    }
+    if dot > SlerpLinearThreshold {
+        let lin = Quat.{ x: qa.x + (qb.x - qa.x) * u, y: qa.y + (qb.y - qa.y) * u, z: qa.z + (qb.z - qa.z) * u, w: qa.w + (qb.w - qa.w) * u }
+        return QuatNormalize(lin)
+    }
+    let sinTheta = math.sqrt(1.0 - dot * dot)
+    let theta = dmath.Atan2F64(sinTheta, dot)
+    let invSin = 1.0 / sinTheta
+    let wa = dmath.SinF64((1.0 - u) * theta) * invSin
+    let wb = dmath.SinF64(u * theta) * invSin
+    return QuatNormalize(Quat.{ x: qa.x * wa + qb.x * wb, y: qa.y * wa + qb.y * wb, z: qa.z * wa + qb.z * wb, w: qa.w * wa + qb.w * wb })
+}
+
+@assert_fact(allocates == none)
+func hermiteScalar(p0: f64, p1: f64, m0: f64, m1: f64, dt: f64, u: f64) -> f64 {
+    let u2 = u * u
+    let u3 = u2 * u
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+    let h10 = u3 - 2.0 * u2 + u
+    let h01 = -2.0 * u3 + 3.0 * u2
+    let h11 = u3 - u2
+    return h00 * p0 + h10 * dt * m0 + h01 * p1 + h11 * dt * m1
+}
+
+@assert_fact(allocates == none)
+func EvalFloatTrack(samples: []FloatSample, time: TimeCode, fallback: f64) -> f64 {
+    guard samples.len > 0 else {
+        return fallback
+    }
+    if samples.len == 1 || TimeCodeCompare(time, samples[0].time) <= 0 {
+        return samples[0].value
+    }
+    let last = samples.len - 1
+    if TimeCodeCompare(time, samples[last].time) >= 0 {
+        return samples[last].value
+    }
+    // Binary search for the largest index lo with samples[lo].time <= time.
+    var lo: usize
+    var hi = last
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if TimeCodeCompare(samples[mid].time, time) <= 0 {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let a = samples[lo]
+    let b = samples[hi]
+    if TimeCodeCompare(a.time, b.time) == 0 {
+        return b.value
+    }
+    let u = TimeCodeAlpha(a.time, b.time, time)
+    return match a.mode {
+        .Step => a.value,
+        .Linear | .Slerp => a.value + (b.value - a.value) * u,
+        .CubicHermite => hermiteScalar(a.value, b.value, a.outTangent, b.inTangent, ToSeconds(b.time) - ToSeconds(a.time), u),
+    }
+}
+
+@assert_fact(allocates == none)
+func EvalVec3Track(samples: []Vec3Sample, time: TimeCode, fallback: Vec3) -> Vec3 {
+    guard samples.len > 0 else {
+        return fallback
+    }
+    if samples.len == 1 || TimeCodeCompare(time, samples[0].time) <= 0 {
+        return samples[0].value
+    }
+    let last = samples.len - 1
+    if TimeCodeCompare(time, samples[last].time) >= 0 {
+        return samples[last].value
+    }
+    var lo: usize
+    var hi = last
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if TimeCodeCompare(samples[mid].time, time) <= 0 {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let a = samples[lo]
+    let b = samples[hi]
+    if TimeCodeCompare(a.time, b.time) == 0 {
+        return b.value
+    }
+    let u = TimeCodeAlpha(a.time, b.time, time)
+    let dt = ToSeconds(b.time) - ToSeconds(a.time)
+    return match a.mode {
+        .Step => a.value,
+        .Linear | .Slerp => Vec3.{ x: a.value.x + (b.value.x - a.value.x) * u, y: a.value.y + (b.value.y - a.value.y) * u, z: a.value.z + (b.value.z - a.value.z) * u },
+        .CubicHermite => Vec3.{ x: hermiteScalar(a.value.x, b.value.x, a.outTangent.x, b.inTangent.x, dt, u), y: hermiteScalar(a.value.y, b.value.y, a.outTangent.y, b.inTangent.y, dt, u), z: hermiteScalar(a.value.z, b.value.z, a.outTangent.z, b.inTangent.z, dt, u) },
+    }
+}
+
+@assert_fact(allocates == none)
+func EvalQuatTrack(samples: []QuatSample, time: TimeCode, fallback: Quat) -> Quat {
+    guard samples.len > 0 else {
+        return fallback
+    }
+    if samples.len == 1 || TimeCodeCompare(time, samples[0].time) <= 0 {
+        return QuatNormalize(samples[0].value)
+    }
+    let last = samples.len - 1
+    if TimeCodeCompare(time, samples[last].time) >= 0 {
+        return QuatNormalize(samples[last].value)
+    }
+    var lo: usize
+    var hi = last
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if TimeCodeCompare(samples[mid].time, time) <= 0 {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let a = samples[lo]
+    let b = samples[hi]
+    if TimeCodeCompare(a.time, b.time) == 0 {
+        return QuatNormalize(b.value)
+    }
+    let u = TimeCodeAlpha(a.time, b.time, time)
+    return match a.mode {
+        .Step => QuatNormalize(a.value),
+        .Linear | .CubicHermite | .Slerp => QuatSlerp(a.value, b.value, u),
+    }
+}

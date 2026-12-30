@@ -1,0 +1,489 @@
+// Standalone verification suite for std.gpu host primitives.
+// Uses `pkg std.gpu` so it compiles directly alongside `stdlib/gpu/*.kd` with
+// kuda 0.20.0 (before std.gpu is bundled into native.libs).
+// Build with ordinary `kuda build` so @assert_fact(allocates == none) is enforced:
+//   kuda build -o /tmp/test-gpu-host scripts/test_kudac_gpu_host.kd stdlib/gpu/*.kd
+//   kuda verify --protocol scripts/gpu_host.protocol scripts/test_kudac_gpu_host.kd
+pkg std.gpu
+
+import std.math as sm
+
+// ── Protocol-checked lifecycle drivers (see scripts/gpu_host.protocol) ──────
+func slotOpen() {}
+
+func slotSubmit() {}
+
+func slotPoll() {}
+
+func slotCollect() {}
+
+func slotResize() {}
+
+func slotClose() {}
+
+func frameCycle(doResize: bool) {
+    slotOpen()
+    slotSubmit()
+    slotPoll()
+    slotCollect()
+    if doResize {
+        slotResize()
+    }
+    slotClose()
+}
+
+func leaseBind() {}
+
+func leaseSubmit() {}
+
+func leaseRetire() {}
+
+func leaseComplete() {}
+
+func leaseReclaim() {}
+
+func leaseCycle() {
+    leaseBind()
+    leaseSubmit()
+    leaseRetire()
+    leaseComplete()
+    leaseReclaim()
+}
+
+// ── Test 1: layout, alignment, RowLayout, CopyRows, DeviceBox ───────────────
+func testLayout() {
+    assert(!IsPow2U32(0), "pow2 u32 0")
+    assert(IsPow2U32(1), "pow2 u32 1")
+    assert(IsPow2U32(256), "pow2 u32 256")
+    assert(!IsPow2U32(255), "pow2 u32 255")
+    assert(!IsPow2U32(3), "pow2 u32 3")
+    assert(!IsPow2U64(0), "pow2 u64 0")
+    assert(IsPow2U64(1u64 << 63), "pow2 u64 high bit")
+    assert(!IsPow2U64((1u64 << 63) + 1), "pow2 u64 non-pow2")
+    assert(AlignUpU32(0, 256).unwrap_or(999) == 0, "align u32 0")
+    assert(AlignUpU32(1, 256).unwrap_or(0) == 256, "align u32 1->256")
+    assert(AlignUpU32(256, 256).unwrap_or(0) == 256, "align u32 exact")
+    assert(AlignUpU32(1, 3).is_none(), "align u32 non-pow2")
+    assert(AlignUpU32(0, 0).is_none(), "align u32 zero align")
+    assert(AlignUpU32(U32Max as u32, 256).is_none(), "align u32 overflow")
+    assert(AlignUpU64(0, 4).unwrap_or(99) == 0, "align u64 0")
+    assert(AlignUpU64(5, 4).unwrap_or(0) == 8, "align u64 5->8")
+    assert(AlignUpU64(1, 6).is_none(), "align u64 non-pow2")
+    assert(AlignUpU64(U64Max - 2, 16).is_none(), "align u64 overflow")
+    assert(NextCapPow2(0, 0, 16, 1024).unwrap_or(99) == 0, "nextcap 0 needed")
+    assert(NextCapPow2(0, 10, 16, 1024).unwrap_or(0) == 16, "nextcap initial")
+    assert(NextCapPow2(16, 17, 16, 1024).unwrap_or(0) == 32, "nextcap double")
+    assert(NextCapPow2(16, 100, 16, 1024).unwrap_or(0) == 128, "nextcap jump")
+    assert(NextCapPow2(128, 64, 16, 1024).unwrap_or(0) == 128, "nextcap keep")
+    assert(NextCapPow2(64, 100, 16, 120).unwrap_or(0) == 120, "nextcap clamp limit")
+    assert(NextCapPow2(64, 121, 16, 120).is_none(), "nextcap over limit")
+    assert(NextCapPow2(1u64 << 62, U64Max, 16, U64Max).unwrap_or(0) == U64Max, "nextcap near u64 max")
+    assert(RowLayoutNew(100, 4, 3).is_none(), "rowlayout bad align")
+    assert(RowLayoutNew(U64Max, 1, 256).is_none(), "rowlayout align overflow")
+    assert(RowLayoutNew(1u64 << 60, 32, 256).is_none(), "rowlayout mul overflow")
+    let lay = RowLayoutNew(100, 3, WebgpuRowAlign).unwrap_or(RowLayout.{ tightBpr: 0, alignedBpr: 0, rows: 0, align: 1 })
+    assert(lay.TightBpr() == 100, "tightBpr")
+    assert(lay.AlignedBpr() == 256, "alignedBpr")
+    assert(lay.AlignedBprU32().unwrap_or(0) == 256, "alignedBprU32")
+    assert(lay.TightBytes().unwrap_or(0) == 300, "tightBytes")
+    assert(lay.TotalBytes().unwrap_or(0) == 768, "totalBytes")
+    assert(!lay.IsTight(), "not tight")
+    let tight = RowLayoutTight(64, 4).unwrap_or(RowLayout.{ tightBpr: 0, alignedBpr: 0, rows: 0, align: 1 })
+    assert(tight.IsTight(), "is tight")
+    assert(tight.TotalBytes().unwrap_or(0) == 256, "tight total")
+    let huge = RowLayoutNew(U32Max + 16, 1, 1).unwrap_or(RowLayout.{ tightBpr: 0, alignedBpr: 0, rows: 0, align: 1 })
+    assert(huge.AlignedBprU32().is_none(), "alignedBprU32 overflow")
+    // CopyRows tight bulk path
+    var srcTight: [12]u8
+    var dstTight: [12]u8
+    for i in 0..12 {
+        srcTight[i] = (i + 1) as u8
+    }
+    assert(CopyRows(dstTight[..], 4, srcTight[..], 4, 4, 3), "copy tight ok")
+    for i in 0..12 {
+        assert(dstTight[i] == srcTight[i], "copy tight byte")
+    }
+    // CopyRows padded dst
+    var dstPad: [20]u8
+    assert(CopyRows(dstPad[..], 8, srcTight[..], 4, 4, 3), "copy padded ok")
+    assert(dstPad[0] == 1 && dstPad[3] == 4, "row 0")
+    assert(dstPad[8] == 5 && dstPad[11] == 8, "row 1")
+    assert(dstPad[16] == 9 && dstPad[19] == 12, "row 2")
+    // CopyRows short / invalid
+    assert(!CopyRows(dstTight[..11], 4, srcTight[..], 4, 4, 3), "copy short dst")
+    assert(!CopyRows(dstTight[..], 3, srcTight[..], 4, 4, 3), "copy stride < rowBytes")
+    assert(!CopyRows(dstTight[..], U64Max, srcTight[..], 4, 4, 3), "copy stride overflow")
+    assert(CopyRows(dstTight[..0], 0, srcTight[..0], 0, 4, 0), "copy zero rows")
+    // DeviceBox
+    assert(DeviceBoxNew(10, 10, 10, 20).is_none(), "box empty w")
+    assert(DeviceBoxNew(0, 5, 10, 5).is_none(), "box empty h")
+    let nan = math.f64_from_bits(0x7ff8000000000000)
+    let inf = math.f64_from_bits(0x7ff0000000000000)
+    assert(DeviceBoxFromPtRect(nan, 0.0, 10.0, 10.0, 1.0, 0.0, 100, 100).is_none(), "box nan")
+    assert(DeviceBoxFromPtRect(0.0, inf, 10.0, 10.0, 1.0, 0.0, 100, 100).is_none(), "box inf")
+    assert(DeviceBoxFromPtRect(0.0, 0.0, 10.0, 10.0, -1.0, 0.0, 100, 100).is_none(), "box neg scale")
+    assert(DeviceBoxFromPtRect(0.0, 0.0, 10.0, 10.0, 1.0, -1.0, 100, 100).is_none(), "box neg pad")
+    assert(DeviceBoxFromPtRect(0.0, 0.0, 0.0, 10.0, 1.0, 0.0, 100, 100).is_none(), "box zero w")
+    assert(DeviceBoxFromPtRect(200.0, 0.0, 10.0, 10.0, 1.0, 0.0, 100, 100).is_none(), "box empty clip")
+    assert(DeviceBoxFromPtRect(0.0, 0.0, 10.0, 10.0, 1.0, 0.0, 0, 100).is_none(), "box zero maxW")
+    assert(!sm.IsNaNF64(1.0), "sanity")
+    let b1 = DeviceBoxFromPtRect(1.2, 2.3, 4.0, 5.0, 2.0, 1.0, 100, 100).unwrap_or(DeviceBox.{ x0: 0, y0: 0, x1: 0, y1: 0 })
+    assert(b1.x0 == 1 && b1.y0 == 3 && b1.x1 == 12 && b1.y1 == 16, "box scaled padded")
+    assert(b1.Width() == 11 && b1.Height() == 13, "box wh")
+    let b2 = DeviceBoxNew(10, 10, 20, 25).unwrap_or(DeviceBox.{ x0: 0, y0: 0, x1: 0, y1: 0 })
+    let u = b1.Union(b2)
+    assert(u.x0 == 1 && u.y0 == 3 && u.x1 == 20 && u.y1 == 25, "box union")
+    let inter = b1.Intersect(b2).unwrap_or(DeviceBox.{ x0: 0, y0: 0, x1: 0, y1: 0 })
+    assert(inter.x0 == 10 && inter.y0 == 10 && inter.x1 == 12 && inter.y1 == 16, "box intersect")
+    let b3 = DeviceBoxNew(50, 50, 60, 60).unwrap_or(DeviceBox.{ x0: 0, y0: 0, x1: 0, y1: 0 })
+    assert(b1.Intersect(b3).is_none(), "box disjoint")
+}
+
+// ── Test 2: LeaseTracker atomic submit, out-of-order, FIFO reclaim, loss ────
+func testLease() {
+    var lt = LeaseTracker.{  }
+    assert(!lt.Init(0, 1, 2, 4), "lease bad epoch")
+    assert(lt.Init(7, 1, 2, 4), "lease init")
+    let r1 = ResourceId.{ epoch: 7, deviceGen: 1, slot: 0, gen: 1 }
+    let r2 = ResourceId.{ epoch: 7, deviceGen: 1, slot: 1, gen: 1 }
+    let r3 = ResourceId.{ epoch: 7, deviceGen: 1, slot: 2, gen: 1 }
+    let badDev = ResourceId.{ epoch: 7, deviceGen: 9, slot: 0, gen: 1 }
+    let stale = ResourceId.{ epoch: 7, deviceGen: 1, slot: 9, gen: 1 }
+    assert(lt.Bind(r1), "bind r1")
+    assert(!lt.Bind(r1), "dup bind r1")
+    assert(lt.Bind(r2), "bind r2")
+    assert(lt.Bind(r3), "bind r3")
+    assert(!lt.Bind(badDev), "bind badDev")
+    assert(lt.IsLive(r1) && lt.LiveCount() == 3, "live count 3")
+    // Atomic failure on bad device leaves state untouched.
+    let badIds: [2]ResourceId = [r1, badDev]
+    match lt.Submit(badIds[..]) {
+        LeaseErr.BadDevice => assert(true, "bad dev"),
+        _ => assert(false, "expected BadDevice"),
+    }
+    assert(lt.InFlight() == 0, "atomic fail inFlight 0")
+    // Atomic failure on stale resource.
+    let staleIds: [2]ResourceId = [r1, stale]
+    match lt.Submit(staleIds[..]) {
+        LeaseErr.StaleResource => assert(true, "stale"),
+        _ => assert(false, "expected StaleResource"),
+    }
+    assert(lt.InFlight() == 0, "atomic fail stale inFlight 0")
+    // Submit flight 1 (r1) and flight 2 (r2).
+    let ids1: [1]ResourceId = [r1]
+    let f1 = lt.Submit(ids1[..]).unwrap_or(Fence.{ epoch: 0, deviceGen: 0, serial: 0 })
+    assert(f1.serial == 1 && lt.InFlight() == 1, "flight 1")
+    let ids2: [1]ResourceId = [r2]
+    let f2 = lt.Submit(ids2[..]).unwrap_or(Fence.{ epoch: 0, deviceGen: 0, serial: 0 })
+    assert(f2.serial == 2 && lt.InFlight() == 2, "flight 2")
+    // FullFlights atomic failure.
+    let ids3: [1]ResourceId = [r3]
+    match lt.Submit(ids3[..]) {
+        LeaseErr.FullFlights => assert(true, "full flights"),
+        _ => assert(false, "expected FullFlights"),
+    }
+    assert(lt.InFlight() == 2, "inFlight still 2")
+    // Retire r1 then r2 (FIFO order: r1 first, r2 second).
+    assert(lt.Retire(r1), "retire r1")
+    assert(!lt.Retire(r1), "double retire r1")
+    assert(lt.Retire(r2), "retire r2")
+    assert(!lt.IsLive(r1) && lt.LiveCount() == 1 && lt.RetiredCount() == 2, "counts after retire")
+    // Submit on retired resource fails atomically with NotLive.
+    assert(lt.Complete(f2), "complete f2 out of order")
+    assert(!lt.Complete(f2), "duplicate complete f2")
+    assert(!lt.Complete(Fence.{ epoch: 7, deviceGen: 1, serial: 999 }), "unknown fence")
+    assert(!lt.Complete(Fence.{ epoch: 8, deviceGen: 1, serial: 1 }), "stale epoch fence")
+    match lt.Submit(ids1[..]) {
+        LeaseErr.NotLive => assert(true, "not live"),
+        _ => assert(false, "expected NotLive"),
+    }
+    // Strict FIFO reclaim: r2 is idle, but r1 is head and still in flight!
+    var out: [4]ResourceId
+    assert(lt.Reclaim(out[..]) == 0, "fifo blocked by r1")
+    // Complete f1 -> now both r1 and r2 reclaim strictly in FIFO order.
+    assert(lt.Complete(f1), "complete f1")
+    let n = lt.Reclaim(out[..])
+    assert(n == 2, "reclaimed 2")
+    assert(out[0].slot == 0 && out[1].slot == 1, "fifo order r1 then r2")
+    assert(lt.RetiredCount() == 0 && lt.InFlight() == 0, "empty after reclaim")
+    // FullUses check (maxUses = 2).
+    assert(lt.Init(7, 1, 8, 2), "reinit small uses")
+    assert(lt.Bind(r1) && lt.Bind(r2) && lt.Bind(r3), "rebind")
+    let three: [3]ResourceId = [r1, r2, r3]
+    match lt.Submit(three[..]) {
+        LeaseErr.FullUses => assert(true, "full uses"),
+        _ => assert(false, "expected FullUses"),
+    }
+    assert(lt.InFlight() == 0, "atomic FullUses")
+    // SerialExhausted atomic failure.
+    lt.serial = U64Max
+    let one: [1]ResourceId = [r1]
+    match lt.Submit(one[..]) {
+        LeaseErr.SerialExhausted => assert(true, "serial exhausted"),
+        _ => assert(false, "expected SerialExhausted"),
+    }
+    assert(lt.InFlight() == 0, "atomic SerialExhausted")
+    lt.serial = 0
+    // Device-loss retirement drops in-flight fences and retires live resources.
+    let fOld = lt.Submit(one[..]).unwrap_or(Fence.{ epoch: 0, deviceGen: 0, serial: 0 })
+    assert(lt.RetireDevice(), "retire device")
+    assert(lt.DeviceGen() == 2 && lt.InFlight() == 0 && lt.LiveCount() == 0 && lt.RetiredCount() == 3, "post device loss")
+    assert(!lt.Complete(fOld), "old fence rejected after device loss")
+    let drained = lt.Reclaim(out[..])
+    assert(drained == 3 && lt.RetiredCount() == 0, "drained lost device resources")
+    // Backward-shift open-addressing stress: bind 64, retire/reclaim odds, verify evens.
+    var st = LeaseTracker.{  }
+    assert(st.Init(1, 1, 8, 16), "stress init")
+    for i in 0..64 {
+        let id = ResourceId.{ epoch: 1, deviceGen: 1, slot: i as u32, gen: (i + 1) as u64 }
+        assert(st.Bind(id), "stress bind")
+    }
+    for i in 0..64 {
+        if (i & 1) == 1 {
+            let id = ResourceId.{ epoch: 1, deviceGen: 1, slot: i as u32, gen: (i + 1) as u64 }
+            assert(st.Retire(id), "stress retire odd")
+        }
+    }
+    var recBuf: [64]ResourceId
+    assert(st.Reclaim(recBuf[..]) == 32, "stress reclaim 32")
+    for i in 0..64 {
+        let id = ResourceId.{ epoch: 1, deviceGen: 1, slot: i as u32, gen: (i + 1) as u64 }
+        let wantLive = (i & 1) == 0
+        assert(st.IsLive(id) == wantLive, "stress lookup after backward-shift")
+    }
+}
+
+// ── Test 3: FrameRing rotation, growth, out-of-order completion ─────────────
+func testRing() {
+    var ring = FrameRing.{  }
+    assert(!ring.Init(0, 64, 512), "ring 0 slots")
+    assert(!ring.Init(9, 64, 512), "ring 9 slots")
+    assert(ring.Init(3, 64, 512), "ring init 3")
+    assert(ring.ActiveSlot() == 0 && ring.BusyCount() == 0, "ring initial")
+    // GrowActive allowed when idle and empty.
+    assert(ring.GrowActive(100).unwrap_or(0) == 128, "grow active 128")
+    assert(ring.SlotCapacity(0) == 128, "slot 0 cap 128")
+    // Alloc with alignment.
+    let a1 = ring.Alloc(10, 4).unwrap_or(RingSlice.{ slot: 9, offset: 0, size: 0 })
+    assert(a1.slot == 0 && a1.offset == 0 && a1.size == 10, "alloc 1")
+    let a2 = ring.Alloc(16, 16).unwrap_or(RingSlice.{ slot: 9, offset: 0, size: 0 })
+    assert(a2.slot == 0 && a2.offset == 16 && a2.size == 16, "alloc 2 aligned")
+    assert(ring.Alloc(16, 3).is_none(), "alloc bad align")
+    // GrowActive rejected when slot is non-empty.
+    assert(ring.GrowActive(256).is_none(), "grow non-empty rejected")
+    let f0 = Fence.{ epoch: 1, deviceGen: 1, serial: 10 }
+    let f1 = Fence.{ epoch: 1, deviceGen: 1, serial: 11 }
+    let f2 = Fence.{ epoch: 1, deviceGen: 1, serial: 12 }
+    assert(ring.FinishFrame(f0), "finish 0")
+    assert(ring.ActiveSlot() == 1 && ring.BusyCount() == 1, "rotated to 1")
+    assert(ring.FinishFrame(f1), "finish 1")
+    assert(ring.FinishFrame(f2), "finish 2")
+    assert(ring.ActiveSlot() == 0 && ring.BusyCount() == 3, "wrapped to 0 all busy")
+    // Active slot 0 is busy -> Alloc, GrowActive, FinishFrame all fail.
+    assert(ring.Alloc(4, 4).is_none(), "alloc busy rejected")
+    assert(ring.GrowActive(256).is_none(), "grow busy rejected")
+    assert(!ring.FinishFrame(Fence.{ epoch: 1, deviceGen: 1, serial: 13 }), "finish busy rejected")
+    // Out-of-order completion.
+    assert(!ring.Complete(Fence.{ epoch: 1, deviceGen: 1, serial: 99 }), "complete unknown")
+    assert(ring.Complete(f2), "complete f2 first")
+    assert(!ring.Complete(f2), "dup complete f2")
+    assert(ring.BusyCount() == 2 && !ring.SlotBusy(2) && ring.SlotUsed(2) == 0, "slot 2 cleared")
+    assert(ring.Complete(f0), "complete f0")
+    assert(ring.BusyCount() == 1 && ring.ActiveSlot() == 0, "slot 0 idle again")
+    assert(ring.GrowActive(300).unwrap_or(0) == 512, "grow idle empty after complete")
+    assert(ring.Complete(f1), "complete f1")
+    assert(ring.BusyCount() == 0, "all idle")
+}
+
+// ── Test 4: CacheKey, LruIndex lease-aware eviction, CacheHeader ────────────
+func testCache() {
+    let k1 = CacheKeyFromU64(1, 42)
+    let k2 = CacheKeyFromU64(2, 42)
+    assert(!k1.Equal(k2), "u64 domain separation")
+    let hb1 = CacheKeyHashBytes(b"shader", b"abc")
+    let hb2 = CacheKeyHashBytes(b"pipeline", b"abc")
+    assert(!hb1.Equal(hb2), "bytes domain separation")
+    // Length-prefixed pair separation: ("ab", "c") != ("a", "bc")
+    let hp1 = CacheKeyHashPair(b"pair", b"ab", b"c")
+    let hp2 = CacheKeyHashPair(b"pair", b"a", b"bc")
+    assert(!hp1.Equal(hp2), "pair length prefix separation")
+    let hp3 = CacheKeyHashPair(b"pair", b"ab", b"c")
+    assert(hp1.Equal(hp3), "pair determinism")
+    // LruIndex: explicit lease-aware eviction, zero implicit destroy.
+    var lru = LruIndex.{  }
+    lru.Init(300)
+    let fInFlight = Fence.{ epoch: 1, deviceGen: 1, serial: 5 }
+    assert(lru.Insert(k1, 100, false, some(fInFlight)), "insert k1 in-flight")
+    assert(lru.Insert(k2, 100, true, none), "insert k2 pinned")
+    assert(lru.Insert(hp1, 100, false, none), "insert hp1 evictable")
+    // Over budget -> Insert refuses without implicit eviction!
+    assert(!lru.Insert(hp2, 100, false, none), "over budget refused")
+    assert(lru.Count() == 3 && lru.UsedBytes() == 300, "no implicit eviction")
+    // Peek does NOT change recency; NextEvict skips k1 (in-flight) and k2 (pinned).
+    assert(lru.Peek(hp1).is_some(), "peek hp1")
+    let ev1 = lru.NextEvict().unwrap_or(CacheKey.{ lo: 0, hi: 0 })
+    assert(ev1.Equal(hp1), "nextEvict skips in-flight & pinned")
+    // Remove rejects in-flight entry.
+    assert(!lru.Remove(k1), "remove in-flight refused")
+    // Release fence makes k1 oldest evictable!
+    assert(lru.ReleaseFence(Fence.{ epoch: 1, deviceGen: 1, serial: 999 }) == 0, "wrong fence")
+    assert(lru.ReleaseFence(fInFlight) == 1, "released k1 fence")
+    assert(lru.NextEvict().unwrap_or(CacheKey.{ lo: 0, hi: 0 }).Equal(k1), "k1 now LRU evictable")
+    assert(lru.Touch(k1), "touch k1")
+    assert(lru.NextEvict().unwrap_or(CacheKey.{ lo: 0, hi: 0 }).Equal(hp1), "hp1 LRU after touch k1")
+    assert(lru.Remove(hp1), "remove hp1")
+    assert(lru.Insert(hp2, 100, false, none), "insert hp2 after explicit remove")
+    assert(lru.UsedBytes() == 300 && lru.Count() == 3, "budget balanced")
+    // CacheHeader 48-byte LE round-trip & corruption detection.
+    let hdr = CacheHeader.{ key: hp1, payloadLen: 123456789, flags: 0x05 }
+    var raw: [48]u8
+    assert(hdr.Encode(raw[..]), "encode header")
+    let dec = DecodeCacheHeader(raw[..]).unwrap_or(CacheHeader.{ key: CacheKey.{ lo: 0, hi: 0 }, payloadLen: 0, flags: 0 })
+    assert(dec.key.Equal(hp1) && dec.payloadLen == 123456789 && dec.flags == 5, "decode roundtrip")
+    match DecodeCacheHeader(raw[..47]) {
+        CacheHeaderErr.Short => assert(true, "short header"),
+        _ => assert(false, "expected Short"),
+    }
+    var badMagic = raw
+    badMagic[0] ^= 0xff
+    match DecodeCacheHeader(badMagic[..]) {
+        CacheHeaderErr.BadMagic => assert(true, "bad magic"),
+        _ => assert(false, "expected BadMagic"),
+    }
+    var badVer = raw
+    badVer[4] = 99
+    match DecodeCacheHeader(badVer[..]) {
+        CacheHeaderErr.BadVersion => assert(true, "bad ver"),
+        _ => assert(false, "expected BadVersion"),
+    }
+    var badRes = raw
+    badRes[36] = 1
+    match DecodeCacheHeader(badRes[..]) {
+        CacheHeaderErr.BadReserved => assert(true, "bad reserved"),
+        _ => assert(false, "expected BadReserved"),
+    }
+    var badCrc = raw
+    badCrc[16] ^= 0x01
+    match DecodeCacheHeader(badCrc[..]) {
+        CacheHeaderErr.BadCrc => assert(true, "bad crc"),
+        _ => assert(false, "expected BadCrc"),
+    }
+}
+
+// ── Test 5: GpuSim executor, faults, deferred fences, VRAM cap, tape ────────
+func testSim() {
+    var sim = GpuSim.{  }
+    sim.Init(42, 1024)
+    sim.SetAutoComplete(false)
+    // Issuer isolation.
+    match sim.CreateBuffer(99, 64) {
+        SimErr.BadIssuer => assert(true, "bad issuer"),
+        _ => assert(false, "expected BadIssuer"),
+    }
+    // Alignment enforcement.
+    match sim.CreateBuffer(42, 6) {
+        SimErr.BadAlign => assert(true, "bad align create"),
+        _ => assert(false, "expected BadAlign"),
+    }
+    // Buffer create, write, read, alignment & bounds checks.
+    let b1 = sim.CreateBuffer(42, 256).unwrap_or(ResourceId.{ epoch: 0, deviceGen: 0, slot: 0, gen: 0 })
+    assert(sim.LiveBuffers() == 1 && sim.UsedBytes() == 256, "buf created")
+    let payload: [8]u8 = [1, 2, 3, 4, 5, 6, 7, 8]
+    match sim.WriteBuffer(42, b1, 2, payload[..]) {
+        SimErr.BadAlign => assert(true, "bad align write off"),
+        _ => assert(false, "expected BadAlign"),
+    }
+    match sim.WriteBuffer(42, b1, 0, payload[..3]) {
+        SimErr.BadAlign => assert(true, "bad align write len"),
+        _ => assert(false, "expected BadAlign"),
+    }
+    assert(sim.WriteBuffer(42, b1, 16, payload[..]).err == 0, "write ok")
+    var readOut: [8]u8
+    assert(sim.ReadBuffer(42, b1, 16, readOut[..]).err == 0, "read ok")
+    for i in 0..8 {
+        assert(readOut[i] == payload[i], "readback match")
+    }
+    match sim.ReadBuffer(42, b1, 256, readOut[..]) {
+        SimErr.OutOfBounds => assert(true, "read oob"),
+        _ => assert(false, "expected OutOfBounds"),
+    }
+    // Stale handle rejected after destroy and slot reuse.
+    let bTemp = sim.CreateBuffer(42, 64).unwrap_or(ResourceId.{ epoch: 0, deviceGen: 0, slot: 0, gen: 0 })
+    assert(sim.DestroyBuffer(42, bTemp).err == 0, "destroy bTemp")
+    let bReused = sim.CreateBuffer(42, 64).unwrap_or(ResourceId.{ epoch: 0, deviceGen: 0, slot: 0, gen: 0 })
+    assert(bReused.slot == bTemp.slot && bReused.gen > bTemp.gen, "slot reused with new gen")
+    match sim.DestroyBuffer(42, bTemp) {
+        SimErr.BadHandle => assert(true, "stale buffer handle"),
+        _ => assert(false, "expected BadHandle"),
+    }
+    assert(sim.DestroyBuffer(42, bReused).err == 0, "destroy bReused")
+    // Texture uses aligned 256-byte row pitch: 10*4=40 -> 256 * 2 = 512 bytes.
+    let t1 = sim.CreateTexture(42, 10, 2, 4).unwrap_or(ResourceId.{ epoch: 0, deviceGen: 0, slot: 0, gen: 0 })
+    assert(sim.LiveTextures() == 1 && sim.UsedBytes() == 768, "tex budget 512")
+    // VRAM budget cap: 768 + 512 > 1024.
+    match sim.CreateBuffer(42, 512) {
+        SimErr.OutOfBudget => assert(true, "out of budget"),
+        _ => assert(false, "expected OutOfBudget"),
+    }
+    // Fault injection: fails once, then recovers.
+    let sKey = CacheKeyFromU64(9, 1)
+    sim.InjectFault(.CompileShader, 1)
+    match sim.CompileShader(42, sKey) {
+        SimErr.FaultInjected => assert(true, "fault injected"),
+        _ => assert(false, "expected FaultInjected"),
+    }
+    let sh = sim.CompileShader(42, sKey).unwrap_or(ResourceId.{ epoch: 0, deviceGen: 0, slot: 0, gen: 0 })
+    assert(sh.gen == 1 && sim.LiveShaders() == 1, "shader compiled after fault")
+    // Deferred manual out-of-order fence completion.
+    let f1 = sim.Submit(42).unwrap_or(Fence.{ epoch: 0, deviceGen: 0, serial: 0 })
+    let f2 = sim.Submit(42).unwrap_or(Fence.{ epoch: 0, deviceGen: 0, serial: 0 })
+    assert(sim.InFlightFences() == 2, "2 fences in flight")
+    assert(!sim.PollFence(f1).unwrap_or(true), "f1 pending")
+    assert(sim.CompleteFence(f2).unwrap_or(false), "complete f2 out of order")
+    assert(!sim.CompleteFence(f2).unwrap_or(true), "dup complete f2 false")
+    assert(sim.PollFence(f2).unwrap_or(false), "f2 done")
+    assert(!sim.PollFence(f1).unwrap_or(true), "f1 still pending")
+    assert(sim.WaitFence(f1).unwrap_or(false), "wait f1 completes")
+    assert(sim.InFlightFences() == 0, "0 fences in flight")
+    // Device loss + recovery invalidates old fences and handles.
+    let fLoss = sim.Submit(42).unwrap_or(Fence.{ epoch: 0, deviceGen: 0, serial: 0 })
+    sim.TriggerDeviceLoss()
+    assert(sim.IsDeviceLost() && sim.InFlightFences() == 0, "device lost")
+    match sim.Submit(42) {
+        SimErr.DeviceLost => assert(true, "submit while lost"),
+        _ => assert(false, "expected DeviceLost"),
+    }
+    sim.RecoverDevice()
+    assert(!sim.IsDeviceLost() && sim.DeviceGen() == 2, "device recovered gen 2")
+    assert(sim.LiveBuffers() == 0 && sim.LiveTextures() == 0 && sim.LiveShaders() == 0 && sim.UsedBytes() == 0, "reset on recover")
+    match sim.PollFence(fLoss) {
+        SimErr.DeviceLost => assert(true, "old fence rejected after recover"),
+        _ => assert(false, "expected DeviceLost for old fence"),
+    }
+    match sim.DestroyBuffer(42, b1) {
+        SimErr.BadHandle => assert(true, "old handle rejected after recover"),
+        _ => assert(false, "expected BadHandle"),
+    }
+    assert(sim.DestroyTexture(42, t1).err != 0, "old tex rejected after recover")
+    // Verify canonical tape recorded ops monotonically.
+    let nOps = sim.OpCount()
+    assert(nOps >= 20, "tape recorded ops")
+    var prevSeq: u64 = 0
+    for i in 0..nOps {
+        let op = sim.TapeOp(i).unwrap_or(SimOp.{ seq: 0, kind: .Submit, deviceGen: 0, id: 0, arg0: 0, arg1: 0, status: 0 })
+        assert(op.seq > prevSeq, "tape seq monotonic")
+        prevSeq = op.seq
+    }
+}
+
+func main() uses /io/stdout:wo {
+    frameCycle(false)
+    frameCycle(true)
+    leaseCycle()
+    testLayout()
+    testLease()
+    testRing()
+    testCache()
+    testSim()
+    println("PASS gpu_host (layout, lease, ring, cache, sim, protocol)")
+}

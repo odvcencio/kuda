@@ -1,0 +1,499 @@
+pkg selena_compiler
+
+// Smoke & verification suite for Selena SSA IR, coordinate/color space verifier,
+// dead-lobe closure flattener, SPIR-V 1.5 binary emitter (spirv-val vulkan1.3),
+// and @range reflection JSON in plan.kd.
+func spvValCheck(name: str, m: &SirModule) -> bool uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let diag = SirVerify(m)
+    if !diag.ok {
+        eprintln("FAIL {} verify: {}", name, diag.msg)
+        return false
+    }
+    var bytesA: [16384]u8
+    var bytesB: [16384]u8
+    let resA = EmitSpirvBytes(m, bytesA[..])
+    let lenA = match resA {
+        Result.Ok(n) => n,
+        _ => {
+            eprintln("FAIL {} emit A", name)
+            return false
+        },
+    }
+    let resB = EmitSpirvBytes(m, bytesB[..])
+    let lenB = match resB {
+        Result.Ok(n) => n,
+        _ => {
+            eprintln("FAIL {} emit B", name)
+            return false
+        },
+    }
+    if lenA == 0 || lenA != lenB {
+        eprintln("FAIL {} determinism len {} != {}", name, lenA, lenB)
+        return false
+    }
+    for i in 0..lenA {
+        if bytesA[i] != bytesB[i] {
+            eprintln("FAIL {} byte mismatch at {}", name, i)
+            return false
+        }
+    }
+    // Check header: magic 0x07230203, version 0x00010500 (SPIR-V 1.5).
+    let magic = (bytesA[0] as u32) | ((bytesA[1] as u32) << 8) | ((bytesA[2] as u32) << 16) | ((bytesA[3] as u32) << 24)
+    let version = (bytesA[4] as u32) | ((bytesA[5] as u32) << 8) | ((bytesA[6] as u32) << 16) | ((bytesA[7] as u32) << 24)
+    if magic != SpirvMagic || version != SpirvVersion15 {
+        eprintln("FAIL {} bad header magic={} version={}", name, magic, version)
+        return false
+    }
+    var pathBuf: [128]u8
+    var pos: usize = 0
+    let prefix = "/tmp/selena-ir-test-"
+    for b in prefix {
+        pathBuf[pos] = b
+        pos += 1
+    }
+    for b in name {
+        pathBuf[pos] = b
+        pos += 1
+    }
+    let suffix = ".spv"
+    for b in suffix {
+        pathBuf[pos] = b
+        pos += 1
+    }
+    let spvPath = pathBuf[0..pos].as_str()
+    defer fs.unlink(spvPath)
+    let wr = fs.write_file(spvPath, bytesA[0..lenA])
+    if wr.err != 0 || wr.val != lenA {
+        eprintln("FAIL {} write {}", name, spvPath)
+        return false
+    }
+    var out: [8192]u8
+    var outLen: usize = 0
+    let args: [3]str = ["--target-env", "vulkan1.3", spvPath]
+    let pr = proc.run("/usr/bin/spirv-val", args[..], b"", out[..], &mut outLen, 15000)
+    if pr.err != 0 || pr.val != 0 {
+        eprintln("FAIL {} spirv-val exit={} err={}: {}", name, pr.val, pr.err, out[0..outLen].as_str())
+        return false
+    }
+    println("PASS spirv-val vulkan1.3: {} ({} bytes, deterministic)", name, lenA)
+    return true
+}
+
+// Kernel 1: 67-element running/prefix-sum compute kernel matching dispatch shape.
+// Uses OpArrayLength, SelectionMerge, LoopMerge, and Phi (pure SSA loop).
+func buildPrefixSumKernel(m: &mut SirModule) -> bool ! SirErr {
+    SirReset(m)
+    let voidTy = SirTypeScalar(m, SirScalar.Void)?
+    let boolTy = SirTypeScalar(m, SirScalar.Bool)?
+    let u32Ty = SirTypeScalar(m, SirScalar.U32)?
+    let f32Ty = SirTypeScalar(m, SirScalar.F32)?
+    let v3uTy = SirTypeVec(m, SirScalar.U32, 3)?
+    let rtaF32 = SirTypeRuntimeArray(m, f32Ty, 4)?
+    let mems: [1]SirMember = [SirMember.{ name: "data", ty: rtaF32, offset: 0 }]
+    let bufStruct = SirTypeStruct(m, mems[..])?
+    let ptrBuf = SirTypePtr(m, SirAddrSpace.Storage, bufStruct)?
+    let ptrElem = SirTypePtr(m, SirAddrSpace.Storage, f32Ty)?
+    let ptrGid = SirTypePtr(m, SirAddrSpace.Input, v3uTy)?
+    let cZeroU = SirAddConstU32(m, 0)?
+    let cOneU = SirAddConstU32(m, 1)?
+    let cZeroF = SirAddConstF32(m, 0.0f32)?
+    let gidG = SirAddGlobal(m, "gid", ptrGid, SirAddrSpace.Input, SirStorageKind.Input, SirBuiltin.GlobalInvocationId)?
+    let inG = SirAddBinding(m, "inBuf", ptrBuf, 0, 0, SirStorageKind.StorageRead, 1)?
+    let outG = SirAddBinding(m, "outBuf", ptrBuf, 0, 1, SirStorageKind.StorageReadWrite, 2)?
+    let _ = SirBeginFunc(m, "prefixSum", SirStage.Compute, voidTy, true, 64, 1, 1)?
+    let entry = SirAddBlock(m, "entry")?
+    let thenBlk = SirAddBlock(m, "inBounds")?
+    let loopHdr = SirAddBlock(m, "loopHdr")?
+    let loopBody = SirAddBlock(m, "loopBody")?
+    let loopCont = SirAddBlock(m, "loopCont")?
+    let loopExit = SirAddBlock(m, "loopExit")?
+    let mergeBlk = SirAddBlock(m, "merge")?
+    // entry: gid.x < arrayLength(&inBuf) && gid.x < arrayLength(&outBuf)
+    let _ = SirSetBlock(m, entry)?
+    let gidPtr = SirEmitGlobal(m, gidG)?
+    let gidVec = SirEmitLoad(m, v3uTy, gidPtr)?
+    let gidX = SirEmitExtract(m, u32Ty, gidVec, 0)?
+    let inPtr = SirEmitGlobal(m, inG)?
+    let outPtr = SirEmitGlobal(m, outG)?
+    let inLen = SirEmitArrayLength(m, inPtr, 0)?
+    let outLen = SirEmitArrayLength(m, outPtr, 0)?
+    let k0U = SirEmitConst(m, cZeroU)?
+    let k1U = SirEmitConst(m, cOneU)?
+    let k0F = SirEmitConst(m, cZeroF)?
+    let okIn = SirEmitBin(m, SirOp.Lt, boolTy, gidX, inLen)?
+    let okOut = SirEmitBin(m, SirOp.Lt, boolTy, gidX, outLen)?
+    let okBoth = SirEmitBin(m, SirOp.And, boolTy, okIn, okOut)?
+    let _ = SirEmitSelectionMerge(m, mergeBlk)?
+    let _ = SirEmitBranchCond(m, okBoth, thenBlk, mergeBlk)?
+    // inBounds: branch into loop header
+    let _ = SirSetBlock(m, thenBlk)?
+    let _ = SirEmitBranch(m, loopHdr)?
+    // loopHdr: Phi(i), Phi(acc), cond i <= gid.x
+    let _ = SirSetBlock(m, loopHdr)?
+    let phiI = SirEmitPhi2(m, u32Ty, k0U, thenBlk, 0, loopCont)?
+    let phiAcc = SirEmitPhi2(m, f32Ty, k0F, thenBlk, 0, loopCont)?
+    let condLoop = SirEmitBin(m, SirOp.Le, boolTy, phiI, gidX)?
+    let _ = SirEmitLoopMerge(m, loopExit, loopCont)?
+    let _ = SirEmitBranchCond(m, condLoop, loopBody, loopExit)?
+    // loopBody: acc + inBuf.data[i]
+    let _ = SirSetBlock(m, loopBody)?
+    let inElemPtr = SirEmitAccessChain2(m, ptrElem, inPtr, k0U, phiI)?
+    let inVal = SirEmitLoad(m, f32Ty, inElemPtr)?
+    let nextAcc = SirEmitBin(m, SirOp.Add, f32Ty, phiAcc, inVal)?
+    let _ = SirEmitBranch(m, loopCont)?
+    // loopCont: i + 1 -> loopHdr
+    let _ = SirSetBlock(m, loopCont)?
+    let nextI = SirEmitBin(m, SirOp.Add, u32Ty, phiI, k1U)?
+    let _ = SirEmitBranch(m, loopHdr)?
+    // Patch Phi back-edge operands.
+    m.args[(m.insts[phiI as usize].argStart + 2) as usize] = nextI
+    m.args[(m.insts[phiAcc as usize].argStart + 2) as usize] = nextAcc
+    // loopExit: outBuf.data[gid.x] = acc
+    let _ = SirSetBlock(m, loopExit)?
+    let outElemPtr = SirEmitAccessChain2(m, ptrElem, outPtr, k0U, gidX)?
+    let _ = SirEmitStore(m, outElemPtr, phiAcc)?
+    let _ = SirEmitBranch(m, mergeBlk)?
+    // merge: return
+    let _ = SirSetBlock(m, mergeBlk)?
+    let _ = SirEmitReturnVoid(m)?
+    return true
+}
+
+// Kernel 2: Typed-space vector FMA shader (Pos<Model>, Xform<Model,World>, Normal<Model>, Color<ACEScg>).
+func buildTypedSpaceKernel(m: &mut SirModule) -> bool ! SirErr {
+    SirReset(m)
+    let voidTy = SirTypeScalar(m, SirScalar.Void)?
+    let u32Ty = SirTypeScalar(m, SirScalar.U32)?
+    let f32Ty = SirTypeScalar(m, SirScalar.F32)?
+    let v3fTy = SirTypeVec(m, SirScalar.F32, 3)?
+    let v3uTy = SirTypeVec(m, SirScalar.U32, 3)?
+    let posModel = SirTypePos(m, SirScalar.F32, SirSpace.Model)?
+    let posWorld = SirTypePos(m, SirScalar.F32, SirSpace.World)?
+    let nrmModel = SirTypeNormal(m, SirScalar.F32, SirSpace.Model)?
+    let nrmWorld = SirTypeNormal(m, SirScalar.F32, SirSpace.World)?
+    let xfMW = SirTypeXform(m, SirScalar.F32, SirSpace.Model, SirSpace.World)?
+    let colACES = SirTypeColor(m, SirScalar.F32, 3, SirSpace.ACEScg)?
+    let colSrgb = SirTypeColor(m, SirScalar.F32, 3, SirSpace.Srgb)?
+    let memsU: [3]SirMember = [SirMember.{ name: "modelToWorld", ty: xfMW, offset: 0 }, SirMember.{ name: "pos", ty: posModel, offset: 64 }, SirMember.{ name: "nrm", ty: nrmModel, offset: 80 }]
+    let uStruct = SirTypeStruct(m, memsU[..])?
+    let ptrU = SirTypePtr(m, SirAddrSpace.Uniform, uStruct)?
+    let ptrXf = SirTypePtr(m, SirAddrSpace.Uniform, xfMW)?
+    let ptrPosM = SirTypePtr(m, SirAddrSpace.Uniform, posModel)?
+    let ptrNrmM = SirTypePtr(m, SirAddrSpace.Uniform, nrmModel)?
+    let rtaV3 = SirTypeRuntimeArray(m, v3fTy, 16)?
+    let memsO: [1]SirMember = [SirMember.{ name: "out", ty: rtaV3, offset: 0 }]
+    let oStruct = SirTypeStruct(m, memsO[..])?
+    let ptrO = SirTypePtr(m, SirAddrSpace.Storage, oStruct)?
+    let ptrV3Out = SirTypePtr(m, SirAddrSpace.Storage, v3fTy)?
+    let ptrGid = SirTypePtr(m, SirAddrSpace.Input, v3uTy)?
+    let c0U = SirAddConstU32(m, 0)?
+    let c1U = SirAddConstU32(m, 1)?
+    let c2U = SirAddConstU32(m, 2)?
+    let c0F = SirAddConstF32(m, 0.0f32)?
+    let c1F = SirAddConstF32(m, 1.0f32)?
+    let cR = SirAddConstF32(m, 0.8f32)?
+    let cG = SirAddConstF32(m, 0.3f32)?
+    let cB = SirAddConstF32(m, 0.1f32)?
+    let cColElems: [3]u32 = [cR, cG, cB]
+    let cACES = SirAddConstComposite(m, colACES, cColElems[..])?
+    let gidG = SirAddGlobal(m, "gid", ptrGid, SirAddrSpace.Input, SirStorageKind.Input, SirBuiltin.GlobalInvocationId)?
+    let uG = SirAddBinding(m, "params", ptrU, 0, 0, SirStorageKind.Uniform, 1)?
+    let oG = SirAddBinding(m, "outBuf", ptrO, 0, 1, SirStorageKind.StorageReadWrite, 2)?
+    let _ = SirBeginFunc(m, "shadeSpaces", SirStage.Compute, voidTy, true, 64, 1, 1)?
+    let _ = SirAddBlock(m, "entry")?
+    let gidPtr = SirEmitGlobal(m, gidG)?
+    let gidVec = SirEmitLoad(m, v3uTy, gidPtr)?
+    let gidX = SirEmitExtract(m, u32Ty, gidVec, 0)?
+    let k0U = SirEmitConst(m, c0U)?
+    let k1U = SirEmitConst(m, c1U)?
+    let k2U = SirEmitConst(m, c2U)?
+    let k0F = SirEmitConst(m, c0F)?
+    let k1F = SirEmitConst(m, c1F)?
+    let uPtr = SirEmitGlobal(m, uG)?
+    let xfP = SirEmitAccessChain1(m, ptrXf, uPtr, k0U)?
+    let pmP = SirEmitAccessChain1(m, ptrPosM, uPtr, k1U)?
+    let nmP = SirEmitAccessChain1(m, ptrNrmM, uPtr, k2U)?
+    let xf = SirEmitLoad(m, xfMW, xfP)?
+    let pM = SirEmitLoad(m, posModel, pmP)?
+    let nM = SirEmitLoad(m, nrmModel, nmP)?
+    let pW = SirEmitTransformPos(m, posWorld, xf, pM)?
+    let nW = SirEmitTransformNormal(m, nrmWorld, xf, nM)?
+    let pRaw = SirEmitUnary(m, SirOp.SpaceCast, v3fTy, pW)?
+    let nRaw = SirEmitUnary(m, SirOp.SpaceCast, v3fTy, nW)?
+    let pNorm = SirEmitUnary(m, SirOp.Normalize, v3fTy, pRaw)?
+    let ndotl = SirEmitBin(m, SirOp.Dot, f32Ty, nRaw, pNorm)?
+    let lit = SirEmitTri(m, SirOp.Clamp, f32Ty, ndotl, k0F, k1F)?
+    let litArgs: [3]u32 = [lit, lit, lit]
+    let litVec = SirEmit(m, SirOp.Composite, v3fTy, litArgs[..], 0, 0)?
+    let ac = SirEmitConst(m, cACES)?
+    let sr = SirEmitColorConvert(m, colSrgb, ac)?
+    let srRaw = SirEmitUnary(m, SirOp.SpaceCast, v3fTy, sr)?
+    let finalRgb = SirEmitTri(m, SirOp.Fma, v3fTy, srRaw, litVec, pRaw)?
+    let oPtr = SirEmitGlobal(m, oG)?
+    let oElem = SirEmitAccessChain2(m, ptrV3Out, oPtr, k0U, gidX)?
+    let _ = SirEmitStore(m, oElem, finalRgb)?
+    let _ = SirEmitReturnVoid(m)?
+    return true
+}
+
+// Kernel 3: Arithmetic, integer, uint, bool, and select kernel.
+func buildArithSelectKernel(m: &mut SirModule) -> bool ! SirErr {
+    SirReset(m)
+    let voidTy = SirTypeScalar(m, SirScalar.Void)?
+    let boolTy = SirTypeScalar(m, SirScalar.Bool)?
+    let i32Ty = SirTypeScalar(m, SirScalar.I32)?
+    let u32Ty = SirTypeScalar(m, SirScalar.U32)?
+    let f32Ty = SirTypeScalar(m, SirScalar.F32)?
+    let v3uTy = SirTypeVec(m, SirScalar.U32, 3)?
+    let rtaF = SirTypeRuntimeArray(m, f32Ty, 4)?
+    let mems: [1]SirMember = [SirMember.{ name: "vals", ty: rtaF, offset: 0 }]
+    let bufStruct = SirTypeStruct(m, mems[..])?
+    let ptrBuf = SirTypePtr(m, SirAddrSpace.Storage, bufStruct)?
+    let ptrElem = SirTypePtr(m, SirAddrSpace.Storage, f32Ty)?
+    let ptrGid = SirTypePtr(m, SirAddrSpace.Input, v3uTy)?
+    let c0U = SirAddConstU32(m, 0)?
+    let c1U = SirAddConstU32(m, 1)?
+    let c7I = SirAddConstI32(m, 7)?
+    let c3I = SirAddConstI32(m, 3)?
+    let cTwoF = SirAddConstF32(m, 2.0f32)?
+    let cNegF = SirAddConstF32(m, -1.5f32)?
+    let cTrue = SirAddConstBool(m, true)?
+    let gidG = SirAddGlobal(m, "gid", ptrGid, SirAddrSpace.Input, SirStorageKind.Input, SirBuiltin.GlobalInvocationId)?
+    let outG = SirAddBinding(m, "outBuf", ptrBuf, 0, 0, SirStorageKind.StorageReadWrite, 2)?
+    let _ = SirBeginFunc(m, "arithSelect", SirStage.Compute, voidTy, true, 64, 1, 1)?
+    let _ = SirAddBlock(m, "entry")?
+    let gidPtr = SirEmitGlobal(m, gidG)?
+    let gidVec = SirEmitLoad(m, v3uTy, gidPtr)?
+    let gidX = SirEmitExtract(m, u32Ty, gidVec, 0)?
+    let k0U = SirEmitConst(m, c0U)?
+    let k1U = SirEmitConst(m, c1U)?
+    let k7I = SirEmitConst(m, c7I)?
+    let k3I = SirEmitConst(m, c3I)?
+    let kTwoF = SirEmitConst(m, cTwoF)?
+    let kNegF = SirEmitConst(m, cNegF)?
+    let kTrue = SirEmitConst(m, cTrue)?
+    let masked = SirEmitBin(m, SirOp.BitAnd, u32Ty, gidX, k1U)?
+    let isOdd = SirEmitBin(m, SirOp.Ne, boolTy, masked, k0U)?
+    let flag = SirEmitBin(m, SirOp.And, boolTy, isOdd, kTrue)?
+    let iv = SirEmitBin(m, SirOp.Add, i32Ty, k7I, k3I)?
+    let fv = SirEmitUnary(m, SirOp.Cast, f32Ty, iv)?
+    let posF = SirEmitUnary(m, SirOp.Abs, f32Ty, kNegF)?
+    let fsum = SirEmitBin(m, SirOp.Mul, f32Ty, fv, kTwoF)?
+    let chosen = SirEmitTri(m, SirOp.Select, f32Ty, flag, fsum, posF)?
+    let outPtr = SirEmitGlobal(m, outG)?
+    let elemPtr = SirEmitAccessChain2(m, ptrElem, outPtr, k0U, gidX)?
+    let _ = SirEmitStore(m, elemPtr, chosen)?
+    let _ = SirEmitReturnVoid(m)?
+    return true
+}
+
+func runNegCases() -> bool ! SirErr uses /io/stdout:wo, /io/stderr:wo {
+    var m: SirModule
+    // 1. Pos<World> + Pos<Model> must fail!
+    SirReset(&mut m)
+    let vTy = SirTypeScalar(&mut m, SirScalar.Void)?
+    let pW = SirTypePos(&mut m, SirScalar.F32, SirSpace.World)?
+    let pM = SirTypePos(&mut m, SirScalar.F32, SirSpace.Model)?
+    let c0 = SirAddConstF32(&mut m, 1.0f32)?
+    let ce: [3]u32 = [c0, c0, c0]
+    let ccW = SirAddConstComposite(&mut m, pW, ce[..])?
+    let ccM = SirAddConstComposite(&mut m, pM, ce[..])?
+    let _ = SirBeginFunc(&mut m, "neg1", SirStage.Compute, vTy, true, 1, 1, 1)?
+    let _ = SirAddBlock(&mut m, "e")?
+    let a = SirEmitConst(&mut m, ccW)?
+    let b = SirEmitConst(&mut m, ccM)?
+    let _ = SirEmitBin(&mut m, SirOp.Add, pW, a, b)?
+    let _ = SirEmitReturnVoid(&mut m)?
+    let d1 = SirVerify(&m)
+    if d1.ok || d1.code != SirDiagCode.PosPlusPos {
+        eprintln("FAIL neg1 expected PosPlusPos got ok={} msg={}", d1.ok, d1.msg)
+        return false
+    }
+    // 2. Pos<World> + Pos<World> (Pos + Pos) must fail!
+    SirReset(&mut m)
+    let v2 = SirTypeScalar(&mut m, SirScalar.Void)?
+    let pW2 = SirTypePos(&mut m, SirScalar.F32, SirSpace.World)?
+    let c02 = SirAddConstF32(&mut m, 1.0f32)?
+    let ce2: [3]u32 = [c02, c02, c02]
+    let cc2 = SirAddConstComposite(&mut m, pW2, ce2[..])?
+    let _ = SirBeginFunc(&mut m, "neg2", SirStage.Compute, v2, true, 1, 1, 1)?
+    let _ = SirAddBlock(&mut m, "e")?
+    let a2 = SirEmitConst(&mut m, cc2)?
+    let b2 = SirEmitConst(&mut m, cc2)?
+    let _ = SirEmitBin(&mut m, SirOp.Add, pW2, a2, b2)?
+    let _ = SirEmitReturnVoid(&mut m)?
+    let d2 = SirVerify(&m)
+    if d2.ok || d2.code != SirDiagCode.PosPlusPos {
+        eprintln("FAIL neg2 expected PosPlusPos got ok={} msg={}", d2.ok, d2.msg)
+        return false
+    }
+    // 3. Pos<World> - Pos<Model> (space mismatch) must fail!
+    SirReset(&mut m)
+    let v3 = SirTypeScalar(&mut m, SirScalar.Void)?
+    let pW3 = SirTypePos(&mut m, SirScalar.F32, SirSpace.World)?
+    let pM3 = SirTypePos(&mut m, SirScalar.F32, SirSpace.Model)?
+    let dW3 = SirTypeDir(&mut m, SirScalar.F32, SirSpace.World)?
+    let c03 = SirAddConstF32(&mut m, 1.0f32)?
+    let ce3: [3]u32 = [c03, c03, c03]
+    let ccW3 = SirAddConstComposite(&mut m, pW3, ce3[..])?
+    let ccM3 = SirAddConstComposite(&mut m, pM3, ce3[..])?
+    let _ = SirBeginFunc(&mut m, "neg3", SirStage.Compute, v3, true, 1, 1, 1)?
+    let _ = SirAddBlock(&mut m, "e")?
+    let a3 = SirEmitConst(&mut m, ccW3)?
+    let b3 = SirEmitConst(&mut m, ccM3)?
+    let _ = SirEmitBin(&mut m, SirOp.Sub, dW3, a3, b3)?
+    let _ = SirEmitReturnVoid(&mut m)?
+    let d3 = SirVerify(&m)
+    if d3.ok || d3.code != SirDiagCode.SpaceMismatch {
+        eprintln("FAIL neg3 expected SpaceMismatch got ok={} msg={}", d3.ok, d3.msg)
+        return false
+    }
+    // 4. TransformDir on Normal<Model> must fail with NormalTransformDir!
+    SirReset(&mut m)
+    let v4 = SirTypeScalar(&mut m, SirScalar.Void)?
+    let xf4 = SirTypeXform(&mut m, SirScalar.F32, SirSpace.Model, SirSpace.World)?
+    let nM4 = SirTypeNormal(&mut m, SirScalar.F32, SirSpace.Model)?
+    let dW4 = SirTypeDir(&mut m, SirScalar.F32, SirSpace.World)?
+    let ptrXf4 = SirTypePtr(&mut m, SirAddrSpace.Uniform, xf4)?
+    let ptrN4 = SirTypePtr(&mut m, SirAddrSpace.Uniform, nM4)?
+    let gXf4 = SirAddBinding(&mut m, "xf", ptrXf4, 0, 0, SirStorageKind.Uniform, 1)?
+    let gN4 = SirAddBinding(&mut m, "n", ptrN4, 0, 1, SirStorageKind.Uniform, 1)?
+    let _ = SirBeginFunc(&mut m, "neg4", SirStage.Compute, v4, true, 1, 1, 1)?
+    let _ = SirAddBlock(&mut m, "e")?
+    let rXf4 = SirEmitGlobal(&mut m, gXf4)?
+    let rN4 = SirEmitGlobal(&mut m, gN4)?
+    let xfV4 = SirEmitLoad(&mut m, xf4, rXf4)?
+    let nV4 = SirEmitLoad(&mut m, nM4, rN4)?
+    let _ = SirEmitTransformDir(&mut m, dW4, xfV4, nV4)?
+    let _ = SirEmitReturnVoid(&mut m)?
+    let d4 = SirVerify(&m)
+    if d4.ok || d4.code != SirDiagCode.NormalTransformDir {
+        eprintln("FAIL neg4 expected NormalTransformDir got ok={} msg={}", d4.ok, d4.msg)
+        return false
+    }
+    // 5. Xform<Model, World> applied to Pos<View> must fail with TransformSpaceMismatch!
+    SirReset(&mut m)
+    let v5 = SirTypeScalar(&mut m, SirScalar.Void)?
+    let xf5 = SirTypeXform(&mut m, SirScalar.F32, SirSpace.Model, SirSpace.World)?
+    let pV5 = SirTypePos(&mut m, SirScalar.F32, SirSpace.View)?
+    let pW5 = SirTypePos(&mut m, SirScalar.F32, SirSpace.World)?
+    let ptrXf5 = SirTypePtr(&mut m, SirAddrSpace.Uniform, xf5)?
+    let ptrP5 = SirTypePtr(&mut m, SirAddrSpace.Uniform, pV5)?
+    let gXf5 = SirAddBinding(&mut m, "xf", ptrXf5, 0, 0, SirStorageKind.Uniform, 1)?
+    let gP5 = SirAddBinding(&mut m, "p", ptrP5, 0, 1, SirStorageKind.Uniform, 1)?
+    let _ = SirBeginFunc(&mut m, "neg5", SirStage.Compute, v5, true, 1, 1, 1)?
+    let _ = SirAddBlock(&mut m, "e")?
+    let rXf5 = SirEmitGlobal(&mut m, gXf5)?
+    let rP5 = SirEmitGlobal(&mut m, gP5)?
+    let xfV5 = SirEmitLoad(&mut m, xf5, rXf5)?
+    let pV5Val = SirEmitLoad(&mut m, pV5, rP5)?
+    let _ = SirEmitTransformPos(&mut m, pW5, xfV5, pV5Val)?
+    let _ = SirEmitReturnVoid(&mut m)?
+    let d5 = SirVerify(&m)
+    if d5.ok || d5.code != SirDiagCode.TransformSpaceMismatch {
+        eprintln("FAIL neg5 expected TransformSpaceMismatch got ok={} msg={}", d5.ok, d5.msg)
+        return false
+    }
+    // 6. Mixing Color<ACEScg> and Color<Srgb> without ColorConvert must fail!
+    SirReset(&mut m)
+    let v6 = SirTypeScalar(&mut m, SirScalar.Void)?
+    let cA = SirTypeColor(&mut m, SirScalar.F32, 3, SirSpace.ACEScg)?
+    let cS = SirTypeColor(&mut m, SirScalar.F32, 3, SirSpace.Srgb)?
+    let cf6 = SirAddConstF32(&mut m, 0.5f32)?
+    let c36: [3]u32 = [cf6, cf6, cf6]
+    let ccA = SirAddConstComposite(&mut m, cA, c36[..])?
+    let ccS = SirAddConstComposite(&mut m, cS, c36[..])?
+    let _ = SirBeginFunc(&mut m, "neg6", SirStage.Compute, v6, true, 1, 1, 1)?
+    let _ = SirAddBlock(&mut m, "e")?
+    let a6 = SirEmitConst(&mut m, ccA)?
+    let b6 = SirEmitConst(&mut m, ccS)?
+    let _ = SirEmitBin(&mut m, SirOp.Add, cA, a6, b6)?
+    let _ = SirEmitReturnVoid(&mut m)?
+    let d6 = SirVerify(&m)
+    if d6.ok || d6.code != SirDiagCode.ColorSpaceMismatch {
+        eprintln("FAIL neg6 expected ColorSpaceMismatch got ok={} msg={}", d6.ok, d6.msg)
+        return false
+    }
+    println("PASS all 6 negative SirVerify space/color checks")
+    return true
+}
+
+func testClosureFlattening() -> bool uses /io/stdout:wo, /io/stderr:wo {
+    var g: ClosureGraph
+    ClosureReset(&mut g)
+    // Opaque porcelain: diffuse (1.0) + dielectric coat (0.5), transmission=0.0, hair=0.0, phase=0.0
+    let diff = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Diffuse, childA: SirNoRef, childB: SirNoRef, weightIsConst: true, weightConst: 1.0f32 }) ?? SirNoRef
+    let coat = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Dielectric, childA: SirNoRef, childB: SirNoRef, weightIsConst: true, weightConst: 0.5f32 }) ?? SirNoRef
+    let trans = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Dielectric, childA: SirNoRef, childB: SirNoRef, weightIsConst: true, weightConst: 0.0f32 }) ?? SirNoRef
+    let hair = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Hair, childA: SirNoRef, childB: SirNoRef, weightIsConst: true, weightConst: 0.0f32 }) ?? SirNoRef
+    let vol = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Phase, childA: SirNoRef, childB: SirNoRef, weightIsConst: true, weightConst: 0.0f32 }) ?? SirNoRef
+    // Dynamic/differentiable lobe with current value 0.0 MUST STAY LIVE!
+    let diffEmission = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Emission, childA: SirNoRef, childB: SirNoRef, weightIsConst: true, weightConst: 0.0f32, flags: ClosureFlagDiff }) ?? SirNoRef
+    let dynSheen = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Sheen, childA: SirNoRef, childB: SirNoRef, weightIsConst: false, flags: ClosureFlagDynamic }) ?? SirNoRef
+    let addBase = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Add, childA: diff, childB: coat, weightIsConst: true, weightConst: 1.0f32 }) ?? SirNoRef
+    let addDead1 = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Add, childA: trans, childB: hair, weightIsConst: true, weightConst: 1.0f32 }) ?? SirNoRef
+    let addDead2 = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Add, childA: addDead1, childB: vol, weightIsConst: true, weightConst: 1.0f32 }) ?? SirNoRef
+    let deadScale = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Scale, childA: addDead2, childB: SirNoRef, weightIsConst: true, weightConst: 0.0f32 }) ?? SirNoRef
+    let withDead = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Add, childA: addBase, childB: deadScale, weightIsConst: true, weightConst: 1.0f32 }) ?? SirNoRef
+    let surf = ClosureAddNode(&mut g, ClosureNode.{ op: ClosureOp.Add, childA: withDead, childB: dynSheen, weightIsConst: true, weightConst: 1.0f32 }) ?? SirNoRef
+    let prog = MaterialProgram.{ surface: surf, emission: diffEmission, opacity: SirNoRef, displacement: SirNoRef }
+    var flat: FlatClosure
+    if !FlattenClosures(&mut g, prog, &mut flat) {
+        eprintln("FAIL FlattenClosures returned false")
+        return false
+    }
+    if flat.count != 4 || flat.prunedCount != 1 {
+        eprintln("FAIL expected 4 live lobes (diffuse, coat, dynSheen, diffEmission) and 1 pruned subtree, got count={} pruned={}", flat.count, flat.prunedCount)
+        return false
+    }
+    if g.nodes[trans as usize].live || g.nodes[hair as usize].live || g.nodes[vol as usize].live {
+        eprintln("FAIL dead transmission/hair/volume lobes stayed live")
+        return false
+    }
+    if !g.nodes[diff as usize].live || !g.nodes[coat as usize].live || !g.nodes[diffEmission as usize].live || !g.nodes[dynSheen as usize].live {
+        eprintln("FAIL expected live lobes were pruned")
+        return false
+    }
+    println("PASS FlattenClosures (pruned dead transmission/hair/volume; kept diff & dynamic lobes)")
+    return true
+}
+
+func testRangeReflection() -> bool uses /io/stdout:wo, /io/stderr:wo {
+    let src = "material Glaze { @range(0.05, 1.0, 0.05) param roughness: float = 0.25; @range(-1.0, 1.0) param bias: float = 0.0; surface(g) -> color { return vec3(roughness + bias) } }"
+    var out: ShaderOutput
+    if !Compile(src, "", &mut out) {
+        eprintln("FAIL Compile @range material: {}", out.message[0..out.messageBytes].as_str())
+        return false
+    }
+    let p = out.plan[0..out.planBytes].as_str()
+    if !str.contains(p, "\"min\":0.05,\"max\":1.0,\"step\":0.05") || !str.contains(p, "\"min\":-1.0,\"max\":1.0") {
+        eprintln("FAIL @range reflection JSON missing min/max/step: {}", p)
+        return false
+    }
+    println("PASS plan.kd @range JSON reflection (min/max/step)")
+    return true
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var m: SirModule
+    if !(buildPrefixSumKernel(&mut m) ?? false) || !spvValCheck("prefix-sum-67", &m) {
+        return 1
+    }
+    if !(buildTypedSpaceKernel(&mut m) ?? false) || !spvValCheck("typed-space-fma", &m) {
+        return 1
+    }
+    if !(buildArithSelectKernel(&mut m) ?? false) || !spvValCheck("arith-select", &m) {
+        return 1
+    }
+    if !(runNegCases() ?? false) {
+        return 1
+    }
+    if !testClosureFlattening() {
+        return 1
+    }
+    if !testRangeReflection() {
+        return 1
+    }
+    println("ALL SELENA SIR/SPIR-V TESTS PASSED")
+    return 0
+}
