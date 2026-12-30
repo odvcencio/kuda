@@ -82,6 +82,7 @@ The script needs user namespaces of the Linux kernel. If the kernel refuses them
 | Rules of the checker | `test_kudac_verdict.kd`, `test_kudac_errors.kd` |
 | The code generator | `test_kudac_codegen.kd`, `test_kudac_vector.kd`, `test_kudac_mir.kd` |
 | Commands and flags | `test_kudac_cli.kd`, `test_kudac_tools.kd` |
+| The build cache, or anything that a program depends on | `test_kudac_cache.kd` |
 | The formatter | `test_kudac_fmt.kd` |
 | The editor and agent servers | `test_kudac_native_serve.kd` |
 | `std` modules | `test_kudac_stdlib.kd`, `test_kudac_collections.kd`, `test_kudac_tls.kd` |

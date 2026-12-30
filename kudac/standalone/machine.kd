@@ -17,11 +17,18 @@ const (
     PtGnuStack: usize = 0x6474e551
     PfRX: usize = 5
     PfRW: usize = 6
+    HugePageSize: usize = 2097152
+    HugePageMask: usize = 2097151
+    ThpThreshold: usize = 262144
 )
 
 var image: [16777216]u8
 
 var pc: usize = ElfStart
+
+var suppressEmit: bool
+
+var thpHinted: bool
 
 var bss: usize = 256
 
@@ -72,7 +79,83 @@ func slot(n: usize) -> usize {
     return frame
 }
 
+func adviseHugeSpan(start: usize, size: usize) {
+    if size < HugePageSize || start > 0 - size {
+        return
+    }
+    let end = start + size
+    let alignedStart = (start + HugePageMask) & (0 - HugePageSize)
+    if alignedStart < start || alignedStart >= end {
+        return
+    }
+    let alignedLen = (end - alignedStart) & (0 - HugePageSize)
+    if alignedLen >= HugePageSize {
+        os.huge_pages(alignedStart, alignedLen)
+    }
+}
+
+func hintHugePages() {
+    if thpHinted {
+        return
+    }
+    thpHinted = true
+    if darwin || windows || ios {
+        return
+    }
+    let imgStart = (&image[0]) as usize
+    adviseHugeSpan(imgStart, image.len)
+    let storStart = (&storage[0]) as usize
+    adviseHugeSpan(storStart, storage.len)
+    let tokStart = (&tokens[0]) as usize
+    let tokEnd = (&tokens[tokens.len - 1]) as usize
+    if tokEnd > tokStart {
+        adviseHugeSpan(tokStart, tokEnd - tokStart)
+    }
+}
+
 func patch(at: usize, value: usize, width: usize) {
+    if suppressEmit {
+        return
+    }
+    if width == 4 {
+        if at > image.len - 4 {
+            problem("native patch overflow")
+        }
+        image[at] = value as u8
+        image[at + 1] = (value >> 8) as u8
+        image[at + 2] = (value >> 16) as u8
+        image[at + 3] = (value >> 24) as u8
+        return
+    }
+    if width == 8 {
+        if at > image.len - 8 {
+            problem("native patch overflow")
+        }
+        image[at] = value as u8
+        image[at + 1] = (value >> 8) as u8
+        image[at + 2] = (value >> 16) as u8
+        image[at + 3] = (value >> 24) as u8
+        image[at + 4] = (value >> 32) as u8
+        image[at + 5] = (value >> 40) as u8
+        image[at + 6] = (value >> 48) as u8
+        image[at + 7] = (value >> 56) as u8
+        return
+    }
+    if width == 1 {
+        if at >= image.len {
+            problem("native patch overflow")
+        }
+        image[at] = value as u8
+        return
+    }
+    if width == 2 {
+        if at > image.len - 2 {
+            problem("native patch overflow")
+        }
+        image[at] = value as u8
+        image[at + 1] = (value >> 8) as u8
+        return
+    }
     if at > image.len || width > image.len - at {
         problem("native patch overflow")
     }
@@ -90,7 +173,9 @@ func byte(n: usize) {
     if pc >= image.len {
         full(pos, pc, "bytes of machine code and data")
     }
-    image[pc] = n as u8
+    if !suppressEmit {
+        image[pc] = n as u8
+    }
     pc += 1
 }
 
@@ -126,20 +211,44 @@ func raw(s: []u8) {
     if s.len > image.len - pc {
         full(pos, image.len, "bytes of machine code and data")
     }
-    for i in 0..s.len {
-        image[pc + i] = s[i]
+    if !suppressEmit {
+        for i in 0..s.len {
+            image[pc + i] = s[i]
+        }
     }
     pc += s.len
 }
 
 func int32(n: usize) {
-    patch(pc, n, 4)
-    pc += 4
+    let at = pc
+    if at > image.len - 4 {
+        problem("native patch overflow")
+    }
+    if !suppressEmit {
+        image[at] = n as u8
+        image[at + 1] = (n >> 8) as u8
+        image[at + 2] = (n >> 16) as u8
+        image[at + 3] = (n >> 24) as u8
+    }
+    pc = at + 4
 }
 
 func int64(n: usize) {
-    patch(pc, n, 8)
-    pc += 8
+    let at = pc
+    if at > image.len - 8 {
+        problem("native patch overflow")
+    }
+    if !suppressEmit {
+        image[at] = n as u8
+        image[at + 1] = (n >> 8) as u8
+        image[at + 2] = (n >> 16) as u8
+        image[at + 3] = (n >> 24) as u8
+        image[at + 4] = (n >> 32) as u8
+        image[at + 5] = (n >> 40) as u8
+        image[at + 6] = (n >> 48) as u8
+        image[at + 7] = (n >> 56) as u8
+    }
+    pc = at + 8
 }
 
 func imm(n: usize) {
@@ -209,6 +318,17 @@ func jump(cond: usize) -> usize {
     if arm64 {
         return armJump(cond)
     }
+    if suppressEmit {
+        if pend.kind != 0 {
+            settle()
+        }
+        if cond == 0 {
+            pc += 5
+        } else {
+            pc += 6
+        }
+        return pc
+    }
     if cond == 0 {
         byte(0xe9)
     } else {
@@ -221,6 +341,9 @@ func jump(cond: usize) -> usize {
 }
 
 func fix(at: usize, dest: usize) {
+    if suppressEmit {
+        return
+    }
     if arm64 {
         armFix(at, dest)
         return
@@ -242,12 +365,18 @@ func here(at: usize) {
         return
     }
     label()
+    if suppressEmit {
+        return
+    }
     forgetLed(at)
     fix(at, pc)
 }
 
 // The current position, as a target for jumps.
 func label() -> usize {
+    if !thpHinted && (pc > ThpThreshold || filled > ThpThreshold) {
+        hintHugePages()
+    }
     settle()
     labelPC = pc
     return pc
@@ -256,6 +385,17 @@ func label() -> usize {
 func branch(cond: usize, dest: usize) {
     if dest == trapPC {
         noteReach(StopBit)
+    }
+    if suppressEmit {
+        settle()
+        if arm64 {
+            pc += 4
+        } else if cond == 0 {
+            pc += 2
+        } else {
+            pc += 6
+        }
+        return
     }
     if !arm64 && cond == 0 {
         settle()

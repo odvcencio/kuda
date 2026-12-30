@@ -55,11 +55,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Definition also finds a declaration in an imported package of the same module, if its folder is on disk.
   - Completion lists at most 200 names, each with its type or signature. It works in a line that is not finished yet, such as `let a = point.`.
 - `kuda mcp` takes up to 262,144 bytes of source per call. The limit was 49,152 bytes. A message and a reply can have 1,048,576 bytes.
+- `kuda build -o` keeps a copy of each program in a build cache, and the next build with the same input copies it. The program has the same bytes as without the cache. See [The build cache](kudac/standalone/README.md#the-build-cache).
+  - The key covers the whole compiler, every argument except the output name, the platform, `kuda.toml`, `kuda.lock`, the variables that decide where imports come from, and the text of every source.
+  - The copies are in `$KUDA_CACHE_DIR`, `$XDG_CACHE_HOME/kuda/build` or `$HOME/.cache/kuda/build`, at most 512 programs and 268,435,456 bytes. Delete the folder to clear it.
+  - `--no-cache` builds without it, and `KUDA_NO_CACHE=1` does so for every build. A build that prints a `note:` line or writes a report never uses the cache.
+- `kuda build --direct` generates code without the MIR optimizer, as `--mir=off` does.
+- A program that is built with `--pprof` also writes its profile to the file in `KUDA_CPUPROFILE` when you start it without `--cpuprofile=`. See [the profiling guide](docs/PROFILING.md).
 
 ### Changed
 
 - `kuda verify` on one file with `@realtime` reads the package of the file and checks the machine code of its functions. Before, it printed `@realtime is not verified in one file of a package` and passed. A file that breaks the rule, or whose imports are not in the module cache, fails now. `kuda check` on one file still prints that note.
 - `kuda verify --protocol` takes a file without `func main` and reads its package. Before, it stopped with `pass a package directory or a program with main`.
+- `kuda build` is faster. The programs keep their bytes, except with `--pprof`, which has the new variable. These are medians on one Linux x86-64 machine with other work on it. The runs of the old and the new compiler took turns.
+
+  | Build | Before | Now, without the cache | Now, copied from the cache |
+  |---|---|---|---|
+  | The compiler itself, 9 runs each | 2,884 ms | 1,304 ms | not cached |
+  | `deltadbd`, a database server of 308,729 bytes, 10 runs each | 211 ms | 105 ms | 66 ms |
+  | `examples/hello_cell.kd`, 40 runs each | 12.8 ms | 9.8 ms | 9.3 ms |
+
+  The first build that fills the cache takes some milliseconds more: 107 ms for `deltadbd` and 11.9 ms for `hello_cell.kd`.
 - Hover in `kuda lsp` shows the name under the cursor: `next: Point` for a local or a parameter, `Point.x: i64` for a field, and for a declaration its signature and the comment above it. Before, it showed the signature of the function around the cursor for all of them. It still does that on a keyword, a literal and in a comment. On a name that the server does not know, such as `println`, hover is now empty.
 
 ### Fixed
