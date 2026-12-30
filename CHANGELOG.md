@@ -9,12 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `std.ec`: added `PublicKey`, RFC 6979 deterministic P-256 signing `SignDeterministic`, and canonical ASN.1 DER encoder `EncodeDerSig`.
+- `std.x509`: added `MakeSelfSignedP256` (X.509 v3 DER certificate with CN + SAN `dNSName`, critical `BasicConstraints CA:TRUE`, and critical `KeyUsage digitalSignature|keyCertSign`) and 64-char-wrapped `DerToPem`.
+- `std.factotum`: added keyless P-256 signing (`KEY_P256 = 4`, `VaultSignP256`, 9P path `/sign-p256/<name>` checked under `PolicyScope.AllowSign`, and `ClientSignP256`).
+- `std.tls`: added RFC 8446 TLS 1.3 *server* mode with hybrid post-quantum `X25519MLKEM768` (`0x11EC`) and classical `X25519` (`0x001D`) fallback (`ServerStartHandshake`, `ServerFinishHandshake`, `ServerTakeClientFinished`, `Accept`, `AcceptBegin`, `AcceptComplete`), decoupled from `std.factotum` for keyless remote signing handshakes.
+- `std.mesh`: new post-quantum zero-trust UDP mesh module (`X25519 + ML-KEM-768 + ML-DSA-65 + ChaCha20-Poly1305`) with `Identity`, `GenerateIdentity`, `IdentityFingerprint`, 64-packet sliding `ReplayWindow` (`ReplayInit`, `ReplayCheck`, `ReplayAccept`, formally verified in `scripts/verify_mesh.kd`), `Session`, `BuildHandshakeInit`, `RespondHandshake`, `CompleteHandshake`, `SealPacket`, `OpenPacket`, and `UdpBind`/`UdpSendPacket`/`UdpRecvPacket`.
 - `std.factotum` Vault primitives: Shamir Secret Sharing over GF(256) (`0x11b` polynomial: `ShamirSplit`, `ShamirSplitRand`, `ShamirCombine`, `ShareToHex`, `ShareFromHex`), ChaCha20-Poly1305 MEK wrapping and encrypted-at-rest secret storage (`WrapKey`, `UnwrapKey`, `EncryptSecretAtRest`, `DecryptSecretAtRest`), 4-version Transit encryption, rotation, and rewrap (`VaultPutVersion`, `VaultRotate`, `VaultLatestVersion`, `VaultTransitEncrypt`, `VaultTransitDecrypt`, `VaultTransitRewrap`), and scoped lease/TTL policy filtering (`PolicyScope`, `PolicyInit`, `PolicyAllowName`, `PolicyAllows`, `HandleFrameScoped`).
 - `kuda.toml` capability ceiling and lockfile support for `/factotum:ro`, `/factotum:rw`, and `/factotum:ctl` (`PKG_CAP_FACTOTUM_*` in `kudac/pkg.kd` and `kudac/standalone/lock.kd`), fixing `KD4202` rejections when declaring `allow = ["/factotum:ctl", ...]`.
 - `std.plan9.P9_DOTL_CREAT` alias (`64`, matching `P9_DOTL_CREATE`).
 
 ### Fixed
 
+- `kuda lock` now ignores `.eusocia` directories (`lk_is_ignored_dir` in `kudac/standalone/lock.kd`) and `kudac/standalone/packages.kd` skips `CheckSourceBytes` (`KD5010`) for `*_test.kd` files even when compiled directly outside `kuda test`.
 - `scripts/selfhost_native.kd` now isolates `diagnostic()` test fixtures under `<output>/diag` and unlinks each fixture after checking so sibling files sharing a package name cannot interfere during `kuda verify`.
 
 - First-class `/factotum` capability (`SEMA_USE_FACTOTUM`, path bit `2048u64`, `Allowed.factotum` in `cell-run`, `SealInfo.Factotum` in `std.plan9.VerifyElfSeal`), `AF_UNIX`-only runtime bridge (`factotum.dial_unix`/`read`/`write`/`close` on Linux amd64/arm64, macOS arm64 libSystem, and Windows stubs), and the new `std.factotum` stdlib module (`Vault` with HMAC-SHA256, ChaCha20-Poly1305 AEAD, metadata-only JSON, byte-zeroing wipe, and secret scrubbing; pure 9P2000.L `HandleFrame` server and `ServeConn`; and zero-ambient-secret `ClientDialUnix` client requiring only `/factotum:ctl, /clock:ro` with zero `/net`, `/env`, or `/fs`).

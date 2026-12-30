@@ -1,0 +1,452 @@
+// std.mesh — Post-Quantum Zero-Trust UDP Mesh (X25519 + ML-KEM-768 +
+// ML-DSA-65 + ChaCha20-Poly1305) with a 64-packet sliding ReplayWindow.
+pkg std.mesh
+
+import (
+    std.aead
+    std.crypto
+    std.mldsa
+    std.pqc
+    std.x25519
+)
+
+const (
+    PKT_INIT: u8 = 1
+    PKT_DATA: u8 = 2
+    PKT_RESP: u8 = 3
+    MESH_HDR_LEN: usize = 13
+    MESH_TAG_LEN: usize = 16
+    MESH_INIT_HDR_LEN: usize = 1 + 4 + 32 + 1184
+    MESH_INIT_LEN: usize = MESH_INIT_HDR_LEN + 3309
+    MESH_RESP_HDR_LEN: usize = 1 + 4 + 4 + 32 + 1088
+    MESH_RESP_LEN: usize = MESH_RESP_HDR_LEN + 3309
+    MESH_MAX_PAYLOAD: usize = 8192
+    MESH_EACCES: i32 = 13
+    MESH_EINVAL: i32 = 22
+    MESH_ENOSPC: i32 = 28
+    MESH_EBADMSG: i32 = 74
+    MESH_EREPLAY: i32 = 75
+    INIT_SIG_CTX: []u8 = b"kuda-mesh-init-v1"
+    RESP_SIG_CTX: []u8 = b"kuda-mesh-resp-v1"
+)
+
+struct Identity {
+    Pk: [1952]u8,
+    Sk: [4032]u8,
+}
+
+struct ReplayWindow {
+    MaxSeq: u64,
+    Bitmap: u64,
+}
+
+struct Session {
+    Established: bool,
+    SessionId: u32,
+    SendKey: [32]u8,
+    RecvKey: [32]u8,
+    SendSeq: u64,
+    RecvWin: ReplayWindow,
+    PeerFp: [64]u8,
+}
+
+func zeroBytes(mut b: []mut u8) {
+    for i in 0..b.len {
+        b[i] = 0u8
+    }
+}
+
+func hexNibble(v: u8) -> u8 {
+    if v < 10u8 {
+        return 48u8 + v
+    }
+    return 97u8 + (v - 10u8)
+}
+
+func putU32LE(mut dst: []mut u8, off: usize, v: u32) {
+    dst[off] = (v & 0xffu32) as u8
+    dst[off + 1] = ((v >> 8) & 0xffu32) as u8
+    dst[off + 2] = ((v >> 16) & 0xffu32) as u8
+    dst[off + 3] = ((v >> 24) & 0xffu32) as u8
+}
+
+func getU32LE(src: []u8, off: usize) -> u32 {
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8) | ((src[off + 2] as u32) << 16) | ((src[off + 3] as u32) << 24)
+}
+
+func putU64LE(mut dst: []mut u8, off: usize, v: u64) {
+    for i in 0..8 {
+        dst[off + i] = ((v >> ((i * 8) as u64)) & 0xffu64) as u8
+    }
+}
+
+func getU64LE(src: []u8, off: usize) -> u64 {
+    var v: u64 = 0u64
+    for i in 0..8 {
+        v |= (src[off + i] as u64) << ((i * 8) as u64)
+    }
+    return v
+}
+
+// GenerateIdentity generates a fresh ML-DSA-65 mesh node identity using /rand:ro.
+func GenerateIdentity(id: &mut Identity) -> bool uses /rand:ro {
+    return mldsa.MlDsa65KeyGen(id.Pk[..], id.Sk[..])
+}
+
+// IdentityFingerprint writes the 64-byte lowercase hex SHA-256 fingerprint of
+// an ML-DSA-65 public key into `hex_out`. Returns 64 on success, or 0 on invalid input.
+func IdentityFingerprint(pk: []u8, mut hex_out: []mut u8) -> usize {
+    if pk.len == 0 || hex_out.len < 64 {
+        return 0
+    }
+    var digest: [32]u8
+    if !crypto.Sha256Into(pk, digest[..]) {
+        return 0
+    }
+    for i in 0..32 {
+        let b = digest[i]
+        hex_out[i * 2] = hexNibble((b >> 4) & 0x0fu8)
+        hex_out[i * 2 + 1] = hexNibble(b & 0x0fu8)
+    }
+    return 64
+}
+
+// ReplayInit initializes a 64-packet sliding replay window.
+func ReplayInit(w: &mut ReplayWindow) {
+    w.MaxSeq = 0u64
+    w.Bitmap = 0u64
+}
+
+// ReplayCheck reports whether `seq` is fresh (non-zero, within the 64-packet
+// window, and not previously accepted) without mutating window state.
+func ReplayCheck(w: &ReplayWindow, seq: u64) -> bool {
+    if seq == 0u64 {
+        return false
+    }
+    if w.MaxSeq == 0u64 {
+        return true
+    }
+    if seq > w.MaxSeq {
+        return true
+    }
+    let diff = w.MaxSeq - seq
+    if diff >= 64u64 {
+        return false
+    }
+    return ((w.Bitmap >> diff) & 1u64) == 0u64
+}
+
+// ReplayAccept records `seq` in the window if fresh. Returns false on replay,
+// zero, or stale sequence numbers (seq + 64 <= MaxSeq).
+func ReplayAccept(w: &mut ReplayWindow, seq: u64) -> bool {
+    if !ReplayCheck(w, seq) {
+        return false
+    }
+    if w.MaxSeq == 0u64 {
+        w.MaxSeq = seq
+        w.Bitmap = 1u64
+        return true
+    }
+    if seq > w.MaxSeq {
+        let shift = seq - w.MaxSeq
+        if shift >= 64u64 {
+            w.Bitmap = 1u64
+        } else {
+            w.Bitmap = (w.Bitmap << shift) | 1u64
+        }
+        w.MaxSeq = seq
+        return true
+    }
+    let diff = w.MaxSeq - seq
+    w.Bitmap |= 1u64 << diff
+    return true
+}
+
+func transcriptHash(init_hdr: []u8, resp_hdr: []u8, mut out32: []mut u8) -> bool {
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    crypto.Sha256Update(&mut st, init_hdr)
+    crypto.Sha256Update(&mut st, resp_hdr)
+    var d: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut d)
+    for i in 0..32 {
+        out32[i] = d.bytes[i]
+    }
+    return true
+}
+
+func deriveKeys(th32: []u8, x_ss32: []u8, kem_ss32: []u8, mut i2r_out: []mut u8, mut r2i_out: []mut u8) -> bool {
+    var ikm: [64]u8
+    for i in 0..32 {
+        ikm[i] = x_ss32[i]
+        ikm[32 + i] = kem_ss32[i]
+    }
+    var prk: [32]u8
+    let ok = crypto.HmacSha256Into(th32, ikm[..], prk[..]) && crypto.HmacSha256Into(prk[..], b"mesh-i2r-v1", i2r_out) && crypto.HmacSha256Into(prk[..], b"mesh-r2i-v1", r2i_out)
+    zeroBytes(ikm[..])
+    zeroBytes(prk[..])
+    return ok
+}
+
+// BuildHandshakeInit builds a signed post-quantum mesh initiation packet
+// containing the initiator's X25519 ephemeral public key, ML-KEM-768
+// encapsulation key, and deterministic ML-DSA-65 signature.
+func BuildHandshakeInit(local_id: &Identity, x25519_sk: []u8, mlkem_ek: []u8, sender_id: u32, mut out: []mut u8) -> !usize {
+    guard x25519_sk.len == 32 && mlkem_ek.len == pqc.MLKEM768_PK_BYTES else {
+        fail MESH_EINVAL
+    }
+    guard out.len >= MESH_INIT_LEN else {
+        fail MESH_ENOSPC
+    }
+    var x_pk: [32]u8
+    guard x25519.Public(x_pk[..], x25519_sk) else {
+        fail MESH_EINVAL
+    }
+    out[0] = PKT_INIT
+    putU32LE(out, 1, sender_id)
+    for i in 0..32 {
+        out[5 + i] = x_pk[i]
+    }
+    for i in 0..pqc.MLKEM768_PK_BYTES {
+        out[37 + i] = mlkem_ek[i]
+    }
+    guard mldsa.MlDsa65SignDeterministic(local_id.Sk[..], out[0..MESH_INIT_HDR_LEN], INIT_SIG_CTX, out[MESH_INIT_HDR_LEN..MESH_INIT_LEN]) else {
+        fail MESH_EINVAL
+    }
+    return MESH_INIT_LEN
+}
+
+// RespondHandshake verifies the initiator's ML-DSA-65 identity signature,
+// completes hybrid X25519 + ML-KEM-768 encapsulation, derives directional
+// ChaCha20-Poly1305 session keys, and emits the signed responder packet.
+func RespondHandshake(local_id: &Identity, expected_peer_pk: []u8, init_pkt: []u8, x25519_sk: []u8, kem_rnd32: []u8, resp_id: u32, mut sess_out: &mut Session, mut resp_out: []mut u8) -> !usize {
+    sess_out.Established = false
+    guard expected_peer_pk.len == mldsa.MLDSA65_PK_BYTES && x25519_sk.len == 32 && kem_rnd32.len == 32 else {
+        fail MESH_EINVAL
+    }
+    guard init_pkt.len == MESH_INIT_LEN && init_pkt[0] == PKT_INIT else {
+        fail MESH_EBADMSG
+    }
+    guard resp_out.len >= MESH_RESP_LEN else {
+        fail MESH_ENOSPC
+    }
+    guard mldsa.MlDsa65Verify(expected_peer_pk, init_pkt[0..MESH_INIT_HDR_LEN], INIT_SIG_CTX, init_pkt[MESH_INIT_HDR_LEN..MESH_INIT_LEN]) else {
+        fail MESH_EACCES
+    }
+    let sender_id = getU32LE(init_pkt, 1)
+    let peer_x_pk = init_pkt[5..37]
+    let peer_ek = init_pkt[37..MESH_INIT_HDR_LEN]
+    var x_pk: [32]u8
+    var x_ss: [32]u8
+    guard x25519.Public(x_pk[..], x25519_sk) && x25519.Shared(x_ss[..], x25519_sk, peer_x_pk) else {
+        zeroBytes(x_ss[..])
+        fail MESH_EINVAL
+    }
+    var kem_ss: [32]u8
+    resp_out[0] = PKT_RESP
+    putU32LE(resp_out, 1, sender_id)
+    putU32LE(resp_out, 5, resp_id)
+    for i in 0..32 {
+        resp_out[9 + i] = x_pk[i]
+    }
+    let ct_end = 41 + pqc.MLKEM768_CT_BYTES
+    guard pqc.MlKem768EncapsInternal(peer_ek, kem_rnd32, resp_out[41..ct_end], kem_ss[..]) else {
+        zeroBytes(x_ss[..])
+        zeroBytes(kem_ss[..])
+        fail MESH_EINVAL
+    }
+    var th: [32]u8
+    guard transcriptHash(init_pkt[0..MESH_INIT_HDR_LEN], resp_out[0..MESH_RESP_HDR_LEN], th[..]) else {
+        zeroBytes(x_ss[..])
+        zeroBytes(kem_ss[..])
+        fail MESH_EINVAL
+    }
+    guard mldsa.MlDsa65SignDeterministic(local_id.Sk[..], th[..], RESP_SIG_CTX, resp_out[MESH_RESP_HDR_LEN..MESH_RESP_LEN]) else {
+        zeroBytes(x_ss[..])
+        zeroBytes(kem_ss[..])
+        fail MESH_EINVAL
+    }
+    var i2r: [32]u8
+    var r2i: [32]u8
+    let ok = deriveKeys(th[..], x_ss[..], kem_ss[..], i2r[..], r2i[..])
+    zeroBytes(x_ss[..])
+    zeroBytes(kem_ss[..])
+    guard ok else {
+        zeroBytes(i2r[..])
+        zeroBytes(r2i[..])
+        fail MESH_EINVAL
+    }
+    sess_out.SessionId = sender_id ^ resp_id
+    for i in 0..32 {
+        sess_out.SendKey[i] = r2i[i]
+        sess_out.RecvKey[i] = i2r[i]
+    }
+    zeroBytes(i2r[..])
+    zeroBytes(r2i[..])
+    sess_out.SendSeq = 0u64
+    ReplayInit(&mut sess_out.RecvWin)
+    let _fp = IdentityFingerprint(expected_peer_pk, sess_out.PeerFp[..])
+    sess_out.Established = true
+    return MESH_RESP_LEN
+}
+
+// CompleteHandshake verifies the responder's transcript-bound ML-DSA-65
+// signature, decapsulates the hybrid X25519 + ML-KEM-768 shared secret, and
+// activates the initiator's directional session keys.
+func CompleteHandshake(expected_peer_pk: []u8, x25519_sk: []u8, mlkem_dk: []u8, init_pkt: []u8, resp_pkt: []u8, mut sess_out: &mut Session) -> !void {
+    sess_out.Established = false
+    guard expected_peer_pk.len == mldsa.MLDSA65_PK_BYTES && x25519_sk.len == 32 && mlkem_dk.len == pqc.MLKEM768_SK_BYTES else {
+        fail MESH_EINVAL
+    }
+    guard init_pkt.len == MESH_INIT_LEN && init_pkt[0] == PKT_INIT else {
+        fail MESH_EBADMSG
+    }
+    guard resp_pkt.len == MESH_RESP_LEN && resp_pkt[0] == PKT_RESP else {
+        fail MESH_EBADMSG
+    }
+    let sender_id = getU32LE(init_pkt, 1)
+    let resp_sender_id = getU32LE(resp_pkt, 1)
+    guard sender_id == resp_sender_id else {
+        fail MESH_EBADMSG
+    }
+    let resp_id = getU32LE(resp_pkt, 5)
+    var th: [32]u8
+    guard transcriptHash(init_pkt[0..MESH_INIT_HDR_LEN], resp_pkt[0..MESH_RESP_HDR_LEN], th[..]) else {
+        fail MESH_EINVAL
+    }
+    guard mldsa.MlDsa65Verify(expected_peer_pk, th[..], RESP_SIG_CTX, resp_pkt[MESH_RESP_HDR_LEN..MESH_RESP_LEN]) else {
+        fail MESH_EACCES
+    }
+    let peer_x_pk = resp_pkt[9..41]
+    let ct_end = 41 + pqc.MLKEM768_CT_BYTES
+    let kem_ct = resp_pkt[41..ct_end]
+    var x_ss: [32]u8
+    var kem_ss: [32]u8
+    guard x25519.Shared(x_ss[..], x25519_sk, peer_x_pk) else {
+        zeroBytes(x_ss[..])
+        fail MESH_EINVAL
+    }
+    guard pqc.MlKem768Decaps(mlkem_dk, kem_ct, kem_ss[..]) else {
+        zeroBytes(x_ss[..])
+        zeroBytes(kem_ss[..])
+        fail MESH_EINVAL
+    }
+    var i2r: [32]u8
+    var r2i: [32]u8
+    let ok = deriveKeys(th[..], x_ss[..], kem_ss[..], i2r[..], r2i[..])
+    zeroBytes(x_ss[..])
+    zeroBytes(kem_ss[..])
+    guard ok else {
+        zeroBytes(i2r[..])
+        zeroBytes(r2i[..])
+        fail MESH_EINVAL
+    }
+    sess_out.SessionId = sender_id ^ resp_id
+    for i in 0..32 {
+        sess_out.SendKey[i] = i2r[i]
+        sess_out.RecvKey[i] = r2i[i]
+    }
+    zeroBytes(i2r[..])
+    zeroBytes(r2i[..])
+    sess_out.SendSeq = 0u64
+    ReplayInit(&mut sess_out.RecvWin)
+    let _fp = IdentityFingerprint(expected_peer_pk, sess_out.PeerFp[..])
+    sess_out.Established = true
+}
+
+// SealPacket encrypts `payload` into `[type=2][session_id:4][seq:8][ct+tag16]`.
+func SealPacket(sess: &mut Session, payload: []u8, mut pkt_out: []mut u8) -> !usize {
+    guard sess.Established else {
+        fail MESH_EACCES
+    }
+    guard sess.SendSeq < 0xffffffffffffffffu64 else {
+        fail MESH_EINVAL
+    }
+    guard payload.len <= MESH_MAX_PAYLOAD else {
+        fail MESH_ENOSPC
+    }
+    let total = MESH_HDR_LEN + payload.len + MESH_TAG_LEN
+    guard pkt_out.len >= total else {
+        fail MESH_ENOSPC
+    }
+    let seq = sess.SendSeq + 1u64
+    pkt_out[0] = PKT_DATA
+    putU32LE(pkt_out, 1, sess.SessionId)
+    putU64LE(pkt_out, 5, seq)
+    var nonce: [12]u8
+    putU32LE(nonce[..], 0, sess.SessionId)
+    putU64LE(nonce[..], 4, seq)
+    for i in 0..payload.len {
+        pkt_out[MESH_HDR_LEN + i] = payload[i]
+    }
+    for i in 0..MESH_TAG_LEN {
+        pkt_out[MESH_HDR_LEN + payload.len + i] = 0u8
+    }
+    let ok = aead.Seal(sess.SendKey[..], nonce[..], pkt_out[0..MESH_HDR_LEN], pkt_out[MESH_HDR_LEN..total])
+    zeroBytes(nonce[..])
+    guard ok else {
+        zeroBytes(pkt_out[0..total])
+        fail MESH_EINVAL
+    }
+    sess.SendSeq = seq
+    return total
+}
+
+// OpenPacket checks session_id, ReplayCheck, and ChaCha20-Poly1305 AEAD tag
+// before advancing the sliding ReplayWindow with ReplayAccept.
+func OpenPacket(sess: &mut Session, pkt: []u8, mut payload_out: []mut u8) -> !usize {
+    guard sess.Established else {
+        fail MESH_EACCES
+    }
+    guard pkt.len >= MESH_HDR_LEN + MESH_TAG_LEN && pkt[0] == PKT_DATA else {
+        fail MESH_EBADMSG
+    }
+    let sid = getU32LE(pkt, 1)
+    guard sid == sess.SessionId else {
+        fail MESH_EACCES
+    }
+    let seq = getU64LE(pkt, 5)
+    guard ReplayCheck(&sess.RecvWin, seq) else {
+        fail MESH_EREPLAY
+    }
+    let sealed_len = pkt.len - MESH_HDR_LEN
+    let pt_len = sealed_len - MESH_TAG_LEN
+    guard pt_len <= MESH_MAX_PAYLOAD && payload_out.len >= pt_len else {
+        fail MESH_ENOSPC
+    }
+    var work: [MESH_MAX_PAYLOAD + MESH_TAG_LEN]u8
+    for i in 0..sealed_len {
+        work[i] = pkt[MESH_HDR_LEN + i]
+    }
+    var nonce: [12]u8
+    putU32LE(nonce[..], 0, sid)
+    putU64LE(nonce[..], 4, seq)
+    let ok = aead.Open(sess.RecvKey[..], nonce[..], pkt[0..MESH_HDR_LEN], work[0..sealed_len])
+    zeroBytes(nonce[..])
+    guard ok else {
+        zeroBytes(work[0..sealed_len])
+        fail MESH_EACCES
+    }
+    let _accepted = ReplayAccept(&mut sess.RecvWin, seq)
+    for i in 0..pt_len {
+        payload_out[i] = work[i]
+    }
+    zeroBytes(work[0..sealed_len])
+    return pt_len
+}
+
+// UdpBind binds a UDP socket on `addr` (e.g. "127.0.0.1:0").
+func UdpBind(addr: str) -> !i32 uses /net/udp:rw {
+    return net.udp_bind(addr)?
+}
+
+// UdpSendPacket sends a datagram to `addr` over UDP socket `fd`.
+func UdpSendPacket(fd: i32, addr: str, pkt: []u8) -> !usize uses /net/udp:rw {
+    return net.udp_send_to(fd, addr, pkt)?
+}
+
+// UdpRecvPacket receives a datagram from UDP socket `fd`, writing the sender
+// address into `addr_out`.
+func UdpRecvPacket(fd: i32, mut buf: []mut u8, mut addr_out: []mut u8, timeout_ms: u32) -> !usize uses /net/udp:rw {
+    return net.udp_recv_from(fd, buf, addr_out, timeout_ms)?
+}

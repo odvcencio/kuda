@@ -1,0 +1,172 @@
+// End-to-end verification suite for std.mesh:
+// - ML-DSA-65 identity generation & SHA-256 hex fingerprint
+// - ReplayWindow sliding-window unit tests (seq=0, dup, stale, advance, out-of-order)
+// - Live loopback UDP PQ Mesh handshake (X25519 + ML-KEM-768 + ML-DSA-65)
+// - Bidirectional ChaCha20-Poly1305 encrypted UDP datagrams
+// - Replay attack rejection, ciphertext tamper rejection, rogue ML-DSA-65 peer rejection
+pkg main
+
+import (
+    std.mesh as mesh
+    std.pqc
+)
+
+func bytesEq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func formatAddr(port: u16, mut out: []mut u8) -> str {
+    let prefix = b"127.0.0.1:"
+    for i in 0..prefix.len {
+        out[i] = prefix[i]
+    }
+    var digits: [8]u8
+    var k: usize = 8
+    var x = port as usize
+    while true {
+        k -= 1
+        digits[k] = (48 + (x % 10)) as u8
+        x /= 10
+        if x == 0 {
+            break
+        }
+    }
+    var p = prefix.len
+    for i in k..8 {
+        out[p] = digits[i]
+        p += 1
+    }
+    return out[0..p].as_str()
+}
+
+func testReplayWindow() uses /io/stdout:wo {
+    var w: mesh.ReplayWindow
+    mesh.ReplayInit(&mut w)
+    assert(!mesh.ReplayCheck(&w, 0u64))
+    assert(!mesh.ReplayAccept(&mut w, 0u64))
+    assert(mesh.ReplayAccept(&mut w, 1u64))
+    assert(w.MaxSeq == 1u64 && (w.Bitmap & 1u64) == 1u64)
+    assert(!mesh.ReplayAccept(&mut w, 1u64))
+    assert(mesh.ReplayAccept(&mut w, 5u64))
+    assert(w.MaxSeq == 5u64 && (w.Bitmap & 1u64) == 1u64)
+    assert(mesh.ReplayAccept(&mut w, 3u64))
+    assert(!mesh.ReplayAccept(&mut w, 3u64))
+    assert(!mesh.ReplayAccept(&mut w, 1u64))
+    assert(mesh.ReplayAccept(&mut w, 70u64))
+    assert(w.MaxSeq == 70u64 && (w.Bitmap & 1u64) == 1u64)
+    assert(!mesh.ReplayCheck(&w, 6u64))
+    assert(!mesh.ReplayAccept(&mut w, 6u64))
+    assert(mesh.ReplayAccept(&mut w, 7u64))
+    assert(mesh.ReplayAccept(&mut w, 200u64))
+    assert(w.MaxSeq == 200u64 && w.Bitmap == 1u64)
+    println("PASS replay_window")
+}
+
+func testLiveUdpMesh() -> !void uses /net:rw, /rand:ro, /io/stdout:wo {
+    var id_a: mesh.Identity
+    var id_b: mesh.Identity
+    var id_rogue: mesh.Identity
+    assert(mesh.GenerateIdentity(&mut id_a))
+    assert(mesh.GenerateIdentity(&mut id_b))
+    assert(mesh.GenerateIdentity(&mut id_rogue))
+    var fp_a: [64]u8
+    var fp_b: [64]u8
+    assert(mesh.IdentityFingerprint(id_a.Pk[..], fp_a[..]) == 64)
+    assert(mesh.IdentityFingerprint(id_b.Pk[..], fp_b[..]) == 64)
+    assert(!bytesEq(fp_a[..], fp_b[..]))
+    // Generate ephemeral X25519 + ML-KEM-768 keys.
+    var x_sk_a: [32]u8
+    var x_sk_b: [32]u8
+    var kem_rnd: [32]u8
+    os.random(x_sk_a[..])?
+    os.random(x_sk_b[..])?
+    os.random(kem_rnd[..])?
+    var ek: [1184]u8
+    var dk: [2400]u8
+    assert(pqc.MlKem768KeyGen(ek[..], dk[..]))
+    // Bind two live UDP loopback sockets.
+    let fd_a = mesh.UdpBind("127.0.0.1:0")?
+    let fd_b = mesh.UdpBind("127.0.0.1:0")?
+    let port_a = net.local_port(fd_a)?
+    let port_b = net.local_port(fd_b)?
+    var addr_a_buf: [32]u8
+    var addr_b_buf: [32]u8
+    let addr_a = formatAddr(port_a, addr_a_buf[..])
+    let addr_b = formatAddr(port_b, addr_b_buf[..])
+    // Build & send Init over UDP.
+    var init_pkt: [4530]u8
+    let init_len = mesh.BuildHandshakeInit(&id_a, x_sk_a[..], ek[..], 0x11223344u32, init_pkt[..])?
+    assert(init_len == mesh.MESH_INIT_LEN)
+    let _s1 = mesh.UdpSendPacket(fd_a, addr_b, init_pkt[0..init_len])?
+    var recv_buf: [8192]u8
+    var peer_buf: [64]u8
+    let r1 = mesh.UdpRecvPacket(fd_b, recv_buf[..], peer_buf[..], 5000u32)?
+    assert(r1 == mesh.MESH_INIT_LEN)
+    // Rogue ML-DSA-65 peer check must fail closed.
+    var sess_b: mesh.Session
+    var resp_pkt: [4438]u8
+    let rogue_res = mesh.RespondHandshake(&id_b, id_rogue.Pk[..], recv_buf[0..r1], x_sk_b[..], kem_rnd[..], 0x55667788u32, &mut sess_b, resp_pkt[..])
+    assert(rogue_res.err == mesh.MESH_EACCES && !sess_b.Established)
+    // Genuine responder verifies initiator & sends Resp over UDP.
+    let resp_len = mesh.RespondHandshake(&id_b, id_a.Pk[..], recv_buf[0..r1], x_sk_b[..], kem_rnd[..], 0x55667788u32, &mut sess_b, resp_pkt[..])?
+    assert(resp_len == mesh.MESH_RESP_LEN && sess_b.Established)
+    assert(bytesEq(sess_b.PeerFp[..], fp_a[..]))
+    let _s2 = mesh.UdpSendPacket(fd_b, addr_a, resp_pkt[0..resp_len])?
+    let r2 = mesh.UdpRecvPacket(fd_a, recv_buf[..], peer_buf[..], 5000u32)?
+    assert(r2 == mesh.MESH_RESP_LEN)
+    // Initiator rejects rogue responder identity.
+    var sess_a: mesh.Session
+    let rogue_resp = mesh.CompleteHandshake(id_rogue.Pk[..], x_sk_a[..], dk[..], init_pkt[..], recv_buf[0..r2], &mut sess_a)
+    assert(rogue_resp.err == mesh.MESH_EACCES && !sess_a.Established)
+    // Initiator completes handshake with genuine responder.
+    mesh.CompleteHandshake(id_b.Pk[..], x_sk_a[..], dk[..], init_pkt[..], recv_buf[0..r2], &mut sess_a)?
+    assert(sess_a.Established && sess_a.SessionId == sess_b.SessionId)
+    assert(bytesEq(sess_a.PeerFp[..], fp_b[..]))
+    assert(bytesEq(sess_a.SendKey[..], sess_b.RecvKey[..]))
+    assert(bytesEq(sess_b.SendKey[..], sess_a.RecvKey[..]))
+    // Bidirectional ChaCha20-Poly1305 encrypted UDP datagrams.
+    var wire_ab: [256]u8
+    let wab_len = mesh.SealPacket(&mut sess_a, b"ping-pq-mesh", wire_ab[..])?
+    assert(wire_ab[0] == mesh.PKT_DATA)
+    let _sab = mesh.UdpSendPacket(fd_a, addr_b, wire_ab[0..wab_len])?
+    let rab = mesh.UdpRecvPacket(fd_b, recv_buf[..], peer_buf[..], 5000u32)?
+    var pt: [256]u8
+    let pt_len = mesh.OpenPacket(&mut sess_b, recv_buf[0..rab], pt[..])?
+    assert(pt[0..pt_len].as_str() == "ping-pq-mesh")
+    // Replay attack must fail closed.
+    let replay_r = mesh.OpenPacket(&mut sess_b, recv_buf[0..rab], pt[..])
+    assert(replay_r.err == mesh.MESH_EREPLAY)
+    // Reply B -> A.
+    var wire_ba: [256]u8
+    let wba_len = mesh.SealPacket(&mut sess_b, b"pong-zero-trust", wire_ba[..])?
+    let _sba = mesh.UdpSendPacket(fd_b, addr_a, wire_ba[0..wba_len])?
+    let rba = mesh.UdpRecvPacket(fd_a, recv_buf[..], peer_buf[..], 5000u32)?
+    let pt2_len = mesh.OpenPacket(&mut sess_a, recv_buf[0..rba], pt[..])?
+    assert(pt[0..pt2_len].as_str() == "pong-zero-trust")
+    // Ciphertext tamper must fail closed.
+    var wire_tamper: [256]u8
+    let wt_len = mesh.SealPacket(&mut sess_a, b"authentic-frame", wire_tamper[..])?
+    wire_tamper[wt_len - 1] ^= 0x01u8
+    let tamper_r = mesh.OpenPacket(&mut sess_b, wire_tamper[0..wt_len], pt[..])
+    assert(tamper_r.err == mesh.MESH_EACCES)
+    // Original untampered copy of same seq must still succeed (tamper did not advance ReplayWindow).
+    wire_tamper[wt_len - 1] ^= 0x01u8
+    let ok_len = mesh.OpenPacket(&mut sess_b, wire_tamper[0..wt_len], pt[..])?
+    assert(pt[0..ok_len].as_str() == "authentic-frame")
+    println("PASS live_udp_pq_mesh")
+}
+
+func main() -> !i32 uses /net:rw, /rand:ro, /io/stdout:wo {
+    testReplayWindow()
+    testLiveUdpMesh()?
+    println("ALL std.mesh TESTS PASS")
+    return 0
+}
