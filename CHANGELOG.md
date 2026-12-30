@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `scripts/ptx_rows.kd` prints shaders for Apple GPUs in Metal Shading Language. The new module `metal-glimmer` holds the kernels of the Glimmer model: paired normalization, packed projections, attention over a ring or over pages, matrix tiles, attention for a prompt, cache writes and the choice of the next token. The attention of the `metal-decoder` module now guards against scores of negative infinity. See [the native reference](docs/NATIVE.md#shaders-for-apple-gpus).
+
 - The browser target supports asynchronous functions and callbacks with `browser.Await`, `browser.TryAsync`, optional method calls with `browser.Invoke`, and block-scoped `defer` for cleanup on success and failure.
 
 - Browser modules can embed text with `@embed_str`, export constants, iterate host collections, choose values with `if`, read optional properties and handle 32-bit flags. See [the browser reference](docs/WEB_AND_GFX3D.md).
@@ -26,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `clock.sleep_ms` in a program with tasks waits and lets the other tasks run. In a Windows program without tasks it still returns at once.
   - A Windows program that uses the network through a library, such as `x.web` or `std.https`, now builds. Before, the build stopped with `unsupported Linux system call on Windows`.
   - A program that has no tasks has the same bytes as before.
+- Programs for `windows/amd64` can send binary messages over a secure WebSocket with `net.wss_dial`, `net.wss_send` and `net.wss_close`, and change the title of their window with `window.caption`. See "Send binary messages from a Windows window" in `kudac/standalone/README.md`.
+  - `net.wss_dial` needs `/net:rw`, because it looks up the name of the host. A certificate that Windows refuses gives error 129, and so does a server without TLS.
+  - There is no call to receive, and a dial can block for up to 13.5 s.
+  - A program with `par`, `chan` or `alt` cannot use these four calls. The build says so with `KD2415`.
 - `kuda lsp` answers `textDocument/definition`, `references`, `prepareRename`, `rename` and `completion` for `.kd` documents. It knows functions, methods, structs, enums, variants, fields, constants, package variables, parameters and locals, in all files of the package. See "Names" in `kudac/standalone/README.md`.
   - Where the server is not sure what a name means, it answers `null` or an empty list.
   - A rename changes every use in the package or nothing. The server checks the result before it answers. Otherwise it gives the error `-32602` with the reason, for example `the package already declares Sum`.
@@ -53,6 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `let z = -B` was the `u64` 18446744073709551613 and is the `i64` -3. `let n = B` is an `i64` and was a `u64`.
   - With `const C = 300`, `let w: u8 = C` was 44. It gets `KD2004`: `the constant C is 300, which overflows type u8`. `C as u8` is still 44.
   - `let w: u8 = -B` was 253. It gets `KD2004`, as `let w: u8 = -3` does.
+- A call can change one field of a struct and read another one: `load(&mut s.words, s.block[..])`. The self-hosted compiler refused it with `KD3002`, because it compared only the names of the structs. It now compares the fields at every depth, elements with different constant indexes, and ranges that share a split index. `stdlib/flate.kd` passes `check` now. Two borrows of one field, of a struct and its own field, or of `xs[i]` and `xs[j]` stay refused if one of them can change it. A method that changes both of two slices no longer accepts slices of one array that overlap, as in `s.Two(b[0..8], b[4..12])`.
 
 ### Security
 
@@ -63,6 +70,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `KD6000`: a `<!--` without `-->`, a `}` in text, one more than a limit of the file (these were left out without a message), more than 64 levels of markup or 32 levels of blocks, and forms that gave Kuda code that does not build. An `@island` with `/dom` only in a comment gives `KD6006`, a line break in an import path `KD6009`, and text for a number `KD6010`.
   - Content that does not fit a buffer no longer gives a cut page, in which a value could become an attribute. The render function returns a result larger than the buffer, or the stream ends as failed.
   - These now give code that builds: a `f32` or `f64` value, a number in a URL attribute, text for a `?str` prop, a `;` in a string in `@let`, an enum case in `@match` on a prop, the length or an element of a prop, as in `{names.len}` and `{prices[0]}`, and an import with quotes.
+- A program can no longer give a view of its own storage to its caller by way of a name or of a call. The checker looked only at the expression that leaves the function. It accepted `let v = room[..]`, `let w = v`, `return w`, and `return Make(room[..])` where `Make` puts the slice in a struct. The caller then read memory that later calls use. The self-hosted compiler now refuses such programs with `KD3002`, so a program that built before can stop here. Let the caller own the array, or return the array itself.
+  - The rule follows a view through any number of names, through `if`, `match` and loops, and through structs, tuples, enums, optionals, results, arrays, generic types, methods, trait methods, function values and closures. It covers what a function returns, gives with `fail` or `?`, stores in a package variable or through a parameter, also in a `defer`, and sends over a channel.
+  - A reference that gets another target in a branch, in a loop or in a call counts with all targets that it can have. This also holds for two arguments of one call: `let r = &mut a`, `if k { r = &mut b }`, `f(r, &mut b)` is refused.
+  - The fields of a struct variable count apart. If `w.parts` is a view of a local, the function can still return `w.problem`.
+  - The checker reads what a called function returns and stores, also in imported packages and in the bundled library. A function that returns only its second argument borrows only from that one, and a result that cannot hold a view borrows nothing.
+  - The check does not change the code of a program that it accepts.
+  - The check still misses some mistakes, such as a function that keeps a view of its parameter in a package variable, and it refuses some correct programs, such as one that returns `xs[1]` after `xs[0] = room[..]`. "Views that outlive their storage" in `kudac/standalone/README.md` lists both, each with an example.
 
 ## [0.20.0] - 2026-12-29
 

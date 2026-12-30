@@ -110,6 +110,32 @@ func imports(data: []u8, opt: usize, section: usize, network: bool) {
     }
 }
 
+// Does the import directory name this function of this library? A name in the
+// text of the program does not count.
+func imported(data: []u8, library: str, symbol: str) -> bool {
+    let opt = word(data, 60) + 24
+    let base = word(data, opt + 292)
+    let raw = word(data, opt + 300)
+    let table = data[raw..raw + word(data, opt + 296)]
+    var row = word(data, opt + 120) - base
+    while word(table, row + 12) != 0 {
+        var lookup = word(table, row) - base
+        while name(table, word(table, row + 12) - base) == library && little(table, lookup, 8) != 0 {
+            if name(table, little(table, lookup, 8) - base + 2) == symbol {
+                return true
+            }
+            lookup += 8
+        }
+        row += 20
+    }
+    return false
+}
+
+// The bytes of the import address table.
+func slots(data: []u8) -> usize {
+    return word(data, word(data, 60) + 236)
+}
+
 // The loader rebases only the pointer in each literal descriptor. A program
 // with no literals still has a relocation block with two padding entries.
 func relocations(data: []u8) -> usize {
@@ -304,6 +330,50 @@ func main() uses /fs:rw, /proc:exec, /io/stdout:wo {
         fs.unlink(out)
     }
     println("PASS windows/amd64 PE32+ layout, ASLR, deterministic I/O and network imports")
+    assert(build("scripts/testdata/windows_wss.kd", out, Windows, Native) == 0)
+    let socket = fs.mmap_ro(out)
+    assert(socket.err == 0 && relocations(socket.val) > 0)
+    let secure: [12]str = ["WinHttpOpen", "WinHttpSetTimeouts", "WinHttpConnect", "WinHttpOpenRequest", "WinHttpSetOption", "WinHttpSendRequest", "WinHttpReceiveResponse", "WinHttpWebSocketCompleteUpgrade", "WinHttpWebSocketSend", "WinHttpWebSocketClose", "WinHttpWebSocketShutdown", "WinHttpCloseHandle"]
+    for symbol in secure {
+        assert(imported(socket.val, "WINHTTP.dll", symbol))
+    }
+    let widest = slots(socket.val)
+    fs.munmap(socket.val)
+    fs.unlink(out)
+    // Only a program with a WebSocket has a row for WINHTTP.dll in its table.
+    let titled = "pkg app\nfunc main() uses /window:rw, /io/stdout:wo { println(\"{}\", window.caption(\"Title\")) }"
+    let kept = fs.write_file(src, titled.bytes())
+    assert(kept.err == 0 && kept.val == titled.len)
+    assert(build(src, out, Windows, Native) == 0)
+    let titles = fs.mmap_ro(out)
+    assert(titles.err == 0 && relocations(titles.val) > 0)
+    assert(imported(titles.val, "USER32.dll", "SetWindowTextW") && !imported(titles.val, "USER32.dll", "WinHttpOpen"))
+    assert(!titles.val.as_str().contains("WINHTTP.dll") && slots(titles.val) + 1024 == widest)
+    fs.munmap(titles.val)
+    fs.unlink(out)
+    if !os.arm64() && !os.darwin() && !os.windows() {
+        assert(build(src, out, "--platform=linux/amd64", Native) == 0)
+        let empty: [0]str = []
+        assert(invoke(out, empty) == 0 && output[..used].as_str() == "false\n")
+        fs.unlink(out)
+    }
+    reject(src, out, "pkg app\nfunc main() uses /net/tcp:ro { let r = net.wss_dial(\"host\",443,\"/\",\"\") }", "KD4201")
+    // The name of the host needs a lookup, so no row for TCP allows a dial.
+    reject(src, out, "pkg app\nfunc main() uses /net/tcp:rw { let r = net.wss_dial(\"host\",443,\"/\",\"\") }", "KD4201")
+    reject(src, out, "pkg app\nfunc main() uses /net/tcp:rw, /net/udp:rw { let r = net.wss_dial(\"host\",443,\"/\",\"\") }", "KD4201")
+    reject(src, out, "pkg app\nfunc main() uses /net/tcp:ro { let r = net.wss_send(0,b\"x\") }", "KD4201")
+    reject(src, out, "pkg app\nfunc main() { net.wss_close(0) }", "KD4201")
+    reject(src, out, "pkg app\nfunc main() { window.caption(\"Title\") }", "missing capability: main needs /window")
+    reject(src, out, "pkg app\n@realtime\nfunc main() uses /net/tcp:wo { let r = net.wss_send(0,b\"x\") }", "KD3405")
+    reject(src, out, "pkg app\n@realtime\nfunc main() uses /window:rw { let r = window.caption(\"Title\") }", "KD3405")
+    // The four calls wait inside Windows, so a program with tasks has none.
+    reject(src, out, "pkg app\nfunc main() uses /net:rw { let r = net.wss_dial(\"host\",443,\"/\",\"\"); par { {} {} } }", "net.wss_dial in a Windows program with tasks (par, chan or alt)")
+    reject(src, out, "pkg app\nfunc main() uses /net:rw { let c = chan<i32>(3); let r = net.wss_send(0,b\"x\") }", "net.wss_send in a Windows program with tasks (par, chan or alt)")
+    reject(src, out, "pkg app\nfunc main() uses /net:rw { net.wss_close(0); alt { timeout(1ms) => {} } }", "net.wss_close in a Windows program with tasks (par, chan or alt)")
+    reject(src, out, "pkg app\nfunc main() uses /window:rw { window.caption(\"Title\"); par { {} {} } }", "window.caption in a Windows program with tasks (par, chan or alt)")
+    assert(build(src, out, "--platform=linux/amd64", Native) == 0)
+    fs.unlink(out)
+    println("PASS outbound WebSocket and window title: imports, rights and limits")
     assert(build("scripts/testdata/windows_window.kd", out, Windows, Native) == 0)
     let desktop = fs.mmap_ro(out)
     assert(desktop.err == 0)

@@ -349,6 +349,7 @@ Memory      storage.copy(dst, src) storage.select_bank
 Network     net.listen net.accept net.dial net.read net.write net.close net.shutdown
             net.try_read net.try_peek net.try_write, which do not wait
             net.udp_bind net.udp_send_to net.udp_recv_from, and forms with a timeout
+            net.wss_dial net.wss_send net.wss_close, only on Windows and without tasks
 Numbers     math.sqrt math.exp math.sin math.cos math.tan math.asin math.acos
             math.atan2(y, x) math.floor math.ceil math.trunc math.round math.round_even
             math.copysign math.hypot math.f32_bits math.f64_bits
