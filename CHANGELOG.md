@@ -55,6 +55,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Definition also finds a declaration in an imported package of the same module, if its folder is on disk.
   - Completion lists at most 200 names, each with its type or signature. It works in a line that is not finished yet, such as `let a = point.`.
 - `kuda mcp` takes up to 262,144 bytes of source per call. The limit was 49,152 bytes. A message and a reply can have 1,048,576 bytes.
+- Selena samples area lights: `uniformDisk`, `uniformSphere` and `uniformCone` give a point or a direction with its density. A cone as narrow as the sun keeps its shape in 32-bit floats. See [sampling](docs/SELENA_SAMPLING.md) (`#379`).
+- Selena shades metals from measured indices: `ggxConductorFresnel` takes the index of refraction and the extinction, and `ggxEnergyCompensation` gives back the light that `ggxBRDF` loses on a rough metal, for each view angle. See [GGX](docs/SELENA_GGX.md#correct-a-rough-metal) (`#380`).
+- Selena has a pinhole camera and glass: `cameraRay`, `refractRay` and `fresnelDielectric`. `cameraRay` puts `uv = (0, 0)` at the top left, as `screen.uv` does. `refractRay` takes the same normal and index ratio for a ray that enters and a ray that leaves. See [ray frames](docs/SELENA_RAY_FRAMES.md#generate-camera-rays-and-dielectric-refraction) (`#384`).
+- Selena lights a surface from its surroundings: `pbrEnvBRDFApprox` for the reflection and `pbrSkyIrradiance` for a sky of three colors. See [materials](docs/SELENA_PBR.md#light-a-surface-with-the-three-color-sky) (`#385`).
+- Selena has the tone mapper Khronos PBR Neutral, `toneKhronosPBR`, and converts colors with `rgbToHsv` and `hsvToRgb`. See [color spaces](docs/SELENA_COLOR.md) (`#389`).
 - `kuda build -o` keeps a copy of each program in a build cache, and the next build with the same input copies it. The program has the same bytes as without the cache. See [The build cache](kudac/standalone/README.md#the-build-cache).
   - The key covers the whole compiler, every argument except the output name, the platform, `kuda.toml`, `kuda.lock`, the variables that decide where imports come from, and the text of every source.
   - The copies are in `$KUDA_CACHE_DIR`, `$XDG_CACHE_HOME/kuda/build` or `$HOME/.cache/kuda/build`, at most 512 programs and 268,435,456 bytes. Delete the folder to clear it.
