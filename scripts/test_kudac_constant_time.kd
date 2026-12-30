@@ -3,6 +3,7 @@
 // Machine-code @constant_time verification tests:
 //   - positive checks on branchless code, power-of-two shifts/masks, stdlib/aead.kd,
 //     stdlib/x25519.kd across linux/amd64, linux/arm64, and darwin/arm64
+//   - P-256 signing and public keys in stdlib/ec.kd on the same three platforms
 //   - negative fail-closed checks catching hardware div/idiv/udiv/sdiv,
 //     secret-dependent conditional branches/loops/match/short-circuit,
 //     secret-indexed table lookups/slices, loop-carried taint, and transitive callees
@@ -90,6 +91,31 @@ func has(hay: str, needle: str) -> bool {
         i += 1
     }
     return false
+}
+
+// Whether the facts in `output` list a function whose name starts with `prefix`,
+// and call every such function constant time.
+func allConstantTime(prefix: str) -> bool {
+    let facts = text()
+    let name = cat("{\"name\": \"", prefix)
+    var found = false
+    var start: usize = 0
+    for i, c in facts {
+        if c != 10 {
+            continue
+        }
+        let line = facts[start..i].as_str()
+        start = i + 1
+        // The list of the largest functions has names without this fact.
+        if !has(line, name) || !has(line, "\"constant_time\": ") {
+            continue
+        }
+        if !has(line, "\"constant_time\": true") {
+            return false
+        }
+        found = true
+    }
+    return found
 }
 
 func kuda(args: []str) -> i32 uses /proc:exec {
@@ -274,6 +300,49 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let xDarwin: [5]str = ["facts", "--platform=darwin/arm64", "--all", "--json", "stdlib/x25519.kd"]
     let rcXDarwin = kuda(xDarwin[0..5])
     check("stdlib/x25519.kd darwin/arm64 all constant_time true", rcXDarwin == 0 && !has(text(), "\"constant_time\": false"), text())
+    // P-256 with a private key. The program that signs must reach no function of
+    // std.bigmod, whose time depends on its input.
+    let signSrc = """
+        pkg main
+
+        import std.ec
+
+        func main() -> i32 {
+            let key: [32]u8 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+            var r: [32]u8
+            var s: [32]u8
+            if ec.SignDeterministic(ec.Curve.P256, key[..], key[..], r[..], s[..]) {
+                return 0
+            }
+            return 1
+        }
+        """
+    let publicSrc = """
+        pkg main
+
+        import std.ec
+
+        func main() -> i32 {
+            let key: [32]u8 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+            var point: [65]u8
+            if ec.PublicKey(ec.Curve.P256, key[..], point[..]) {
+                return 0
+            }
+            return 1
+        }
+        """
+    let platforms: [3]str = ["linux/amd64", "linux/arm64", "darwin/arm64"]
+    assert(save(path("p256_sign.kd"), signSrc) && save(path("p256_public.kd"), publicSrc))
+    for platform in platforms {
+        let option = cat("--platform=", platform)
+        let signArgs: [4]str = ["facts", "--json", option, path("p256_sign.kd")]
+        let rcSign = kuda(signArgs[0..4])
+        check(cat("std.ec P-256 signing is constant_time on ", platform), rcSign == 0 && allConstantTime("ec.SignDeterministic\"") && allConstantTime("ec."), text())
+        check(cat("std.ec P-256 signing does not use std.bigmod on ", platform), rcSign == 0 && !has(text(), "\"bigmod."), text())
+        let publicArgs: [4]str = ["facts", "--json", option, path("p256_public.kd")]
+        let rcPublic = kuda(publicArgs[0..4])
+        check(cat("std.ec P-256 public key is constant_time on ", platform), rcPublic == 0 && allConstantTime("ec.publicP256\"") && allConstantTime("ec.mulBase\""), text())
+    }
     // 4. Negative: unsigned hardware div / mod on amd64 and arm64.
     let divSrc = """
         pkg bad

@@ -4287,7 +4287,7 @@ These parts are missing:
 - It does not use a proxy.
 - A server with TLS 1.2 only, or with AES only, cannot be reached.
 
-X25519 and ChaCha20-Poly1305 have no branch and no array index that depends on a secret. `kuda verify` checks that in their source, and `check` and `build` check the functions with [`@constant_time`](#check-code-that-handles-secrets) also in the machine code. The inner functions of `std.pqc` that work on secrets carry `@constant_time` too. The packages `std.bigmod`, `std.ec` and `std.rsa` are for public keys and signatures only. Their time depends on their input.
+X25519 and ChaCha20-Poly1305 have no branch and no array index that depends on a secret. `kuda verify` checks that in their source, and `check` and `build` check the functions with [`@constant_time`](#check-code-that-handles-secrets) also in the machine code. The inner functions of `std.pqc` that work on secrets carry `@constant_time` too. So do `SignDeterministic` of `std.ec` and the functions below `PublicKey` for P-256, which work on a private key. The time of `std.bigmod`, of `std.rsa` and of the rest of `std.ec` depends on the input: use them for public keys and for checking signatures only.
 
 ### Verify with the TLS suite
 
