@@ -4,6 +4,48 @@ Keep the floating-point OpenEXR as your linear master. Use
 `std.selena.EncodePng` for an sRGB proof, a transparent layer or a
 16-bit image for editing. Both encoders can read the same pixel buffer.
 
+## Capture a linear HDR pass on Metal
+
+Keep the scene in an internal `rgba16float` target named `beauty`. Write
+linear RGB to it, then tone map it in a separate pass for the display.
+With `std.selena` imported as `film`, the following code reads the target
+and stores its BGR channels as floating-point OpenEXR samples.
+
+```kuda
+func capture(program: &film.NativeGraph, data: []u8, frame: &film.GraphFrame,
+    inputs: []film.GraphBinding, width: usize, height: usize,
+    mut raw: []mut u8, mut bgr: []mut f32, mut master: []mut u8) -> !usize uses /gpu:rw {
+    let channels = ["B", "G", "R"]
+    let size = film.ExrSize(width, height, channels[..])
+    if size == 0 || master.len < size || raw.len != width * height * 8 ||
+       bgr.len != width * height * 3 { fail 22 }
+    var feedback: [64]u8
+    film.RenderGraphTexture(program, data, frame, inputs, "beauty", raw, feedback[..0])?
+    if !film.UnpackRGBA16Float(raw, true, bgr) { fail 22 }
+    let n = film.EncodeExr(width, height, channels[..], bgr, master)
+    if n != size { fail 22 }
+    return n
+}
+```
+
+Use the target's dimensions, which may differ from the display size.
+Reserve separate buffers. Rows start at the top left and contain eight
+bytes per pixel in little-endian RGBA half-float order. The unpacker
+takes three or four floats per pixel. Pass `false` for RGB or RGBA, or
+`true` for BGR or ABGR. It rejects nonfinite input before writing any
+pixels. Negative values and highlights above 1 survive the conversion.
+
+Use `feedback[..]` in place of `feedback[..0]` to collect a declared
+64-byte feedback buffer from the same submission. To validate the
+request without a GPU, pass the target name and the two byte lengths
+to `CheckGraphTexture`. Both calls require a single frame, with
+`captureAll` disabled. The requested attachment must still hold its
+own data at the end of the active passes. If a later pass overwrites
+the same physical slot, capture the final output instead.
+
+The [Metal graph tests](../examples/selena/graph_tests/main.kd) show an
+executable example with different texture and viewport sizes.
+
 ## Resolve one frame twice
 
 This example keeps highlights above 1 in the EXR. The PNG uses a smooth
