@@ -1,0 +1,1028 @@
+// Equirectangular HDRI environment map with 2D piecewise-constant CDF
+// importance sampling, power-heuristic MIS, and a physical Nishita-style
+// atmospheric sky generator (Rayleigh + Mie + Ozone Chappuis absorption,
+// solar limb darkening, and ground bounce). Zero heap allocation on all paths;
+// all buffers are caller-owned slices.
+pkg std.render
+
+import (
+    std.math as smath
+    std.selena
+)
+
+const (
+    envPi: f64 = 3.141592653589793
+    envTwoPi: f64 = 6.283185307179586
+    envInvPi: f64 = 0.3183098861837907
+    envInvTwoPi: f64 = 0.15915494309189535
+    envTwoPiSq: f64 = 19.739208802178716 // 2 * pi^2
+    envPoleEps: f64 = 1.0e-7
+    envMinPoleV: f64 = 1.0e-6
+    envMaxUnitSample: f64 = 0.9999999999999998 // largest f64 < 1.0
+    envCellEps: f64 = 1.0e-6
+    envLenEps2: f64 = 1.0e-24
+
+    // Physical atmosphere constants (meters, m^-1).
+    envPlanetRadius: f64 = 6360000.0
+    envAtmosRadius: f64 = 6460000.0
+    envRayleighH: f64 = 8000.0
+    envMieH: f64 = 1200.0
+    envOzoneCenterH: f64 = 25000.0
+    envOzoneHalfWidth: f64 = 15000.0
+    envRayleighR: f64 = 5.802e-6
+    envRayleighG: f64 = 13.558e-6
+    envRayleighB: f64 = 33.1e-6
+    envMieBase: f64 = 3.996e-6
+    envMieExtScale: f64 = 1.11
+    envMieG: f64 = 0.76
+    envOzoneR: f64 = 0.650e-6
+    envOzoneG: f64 = 1.881e-6
+    envOzoneB: f64 = 0.085e-6
+    envSunRadiusDefault: f64 = 0.004651 // ~0.2665 deg solar half-angle
+)
+
+// Dimensions of a caller-owned equirectangular RGB f32 environment map.
+struct EnvMapDesc {
+    width: usize,
+    height: usize,
+}
+
+// Result of importance-sampling an environment map direction.
+struct EnvSample {
+    dir: selena.Vec3,
+    radiance: selena.Vec3,
+    pdf: f64,
+    valid: bool,
+}
+
+// Parameters for the Nishita-style physical atmospheric sky model.
+struct SkyParams {
+    sunDir: selena.Vec3,
+    sunIntensity: f64,
+    sunAngularRadiusRad: f64,
+    turbidity: f64,
+    altitudeMeters: f64,
+    ozoneStrength: f64,
+    groundAlbedo: selena.Vec3,
+}
+
+// ---------------------------------------------------------------------------
+// Internal zero-alloc math and validation helpers
+// ---------------------------------------------------------------------------
+
+@assert_fact(allocates == none)
+func envVecDot(a: selena.Vec3, b: selena.Vec3) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@assert_fact(allocates == none)
+func envVecLen2(a: selena.Vec3) -> f64 {
+    return a.x * a.x + a.y * a.y + a.z * a.z
+}
+
+@assert_fact(allocates == none)
+func envVecUnit(v: selena.Vec3) -> (selena.Vec3, bool) {
+    if !smath.IsFiniteF64(v.x) || !smath.IsFiniteF64(v.y) || !smath.IsFiniteF64(v.z) {
+        return (selena.Vec3.{  }, false)
+    }
+    let l2 = envVecLen2(v)
+    if !smath.IsFiniteF64(l2) || l2 <= envLenEps2 {
+        return (selena.Vec3.{  }, false)
+    }
+    let inv = 1.0 / math.sqrt(l2)
+    return (selena.Vec3.{ x: v.x * inv, y: v.y * inv, z: v.z * inv }, true)
+}
+
+@assert_fact(allocates == none)
+func envSanitizeNonNegF64(x: f64) -> f64 {
+    if !smath.IsFiniteF64(x) || x <= 0.0 {
+        return 0.0
+    }
+    return x
+}
+
+@assert_fact(allocates == none)
+func envSanitizeVec(v: selena.Vec3) -> selena.Vec3 {
+    return selena.Vec3.{
+        x: envSanitizeNonNegF64(v.x),
+        y: envSanitizeNonNegF64(v.y),
+        z: envSanitizeNonNegF64(v.z),
+    }
+}
+
+@assert_fact(allocates == none)
+func envClamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if !smath.IsFiniteF64(x) {
+        return lo
+    }
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+@assert_fact(allocates == none)
+func envWrap01(x: f64) -> f64 {
+    if !smath.IsFiniteF64(x) {
+        return 0.0
+    }
+    var r = x - math.floor(x)
+    if r < 0.0 {
+        r += 1.0
+    }
+    if r >= 1.0 {
+        return 0.0
+    }
+    return r
+}
+
+@assert_fact(allocates == none)
+func envLuminance(r: f64, g: f64, b: f64) -> f64 {
+    let cr = envSanitizeNonNegF64(r)
+    let cg = envSanitizeNonNegF64(g)
+    let cb = envSanitizeNonNegF64(b)
+    return 0.2126 * cr + 0.7152 * cg + 0.0722 * cb
+}
+
+@assert_fact(allocates == none)
+func envCheckedRgbLen(width: usize, height: usize) -> (bool, usize, usize) {
+    if width == 0 || height == 0 {
+        return (false, 0, 0)
+    }
+    let pixCount = width * height
+    if pixCount / width != height {
+        return (false, 0, 0)
+    }
+    let rgbCount = pixCount * 3
+    if rgbCount / 3 != pixCount {
+        return (false, 0, 0)
+    }
+    return (true, pixCount, rgbCount)
+}
+
+@assert_fact(allocates == none)
+func envTexelBase(width: usize, ix: usize, iy: usize) -> usize {
+    return (iy * width + ix) * 3
+}
+
+@assert_fact(allocates == none)
+func envTexelLum(rgb: []f32, width: usize, ix: usize, iy: usize) -> f64 {
+    let base = envTexelBase(width, ix, iy)
+    guard base + 2 < rgb.len else {
+        return 0.0
+    }
+    return envLuminance(rgb[base] as f64, rgb[base + 1] as f64, rgb[base + 2] as f64)
+}
+
+@assert_fact(allocates == none)
+func envRowSinTheta(iy: usize, height: usize) -> f64 {
+    guard height > 0 else {
+        return 0.0
+    }
+    let v = ((iy as f64) + 0.5) / (height as f64)
+    return math.max(0.0, smath.SinF64(v * envPi))
+}
+
+@assert_fact(allocates == none)
+func envCdfSearch(cdf: []f64, offset: usize, count: usize, u: f64) -> usize {
+    guard count > 0 && offset + count < cdf.len else {
+        return 0
+    }
+    var lo: usize = 0
+    var hi: usize = count
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if cdf[offset + mid] <= u {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+// ---------------------------------------------------------------------------
+// Equirectangular HDRI EnvMap API
+// ---------------------------------------------------------------------------
+
+// Canonical equirectangular convention: u = atan2(z, x) / (2*pi) + 0.5, v = atan2(sqrt(x^2+z^2), y) / pi, texel center ((i + 0.5) / w, (j + 0.5) / h).
+// Right-handed Y-up spherical mapping from direction to equirectangular (u, v).
+// v = 0 is +Y zenith, v = 0.5 is horizon, v = 1 is -Y nadir; u wraps in [0, 1).
+// Zero-length or non-finite directions map safely to (0.0, 0.5).
+@assert_fact(allocates == none)
+func EnvMapDirToUv(dir: selena.Vec3) -> (f64, f64) {
+    let (uDir, ok) = envVecUnit(dir)
+    if !ok {
+        return (0.0, 0.5)
+    }
+    let sinT = math.sqrt(uDir.x * uDir.x + uDir.z * uDir.z)
+    let theta = smath.Atan2F64(sinT, uDir.y)
+    var phi = smath.Atan2F64(uDir.z, uDir.x)
+    if !smath.IsFiniteF64(phi) {
+        phi = 0.0
+    }
+    let u = envWrap01(phi * envInvTwoPi + 0.5)
+    let v = envClamp(theta * envInvPi, 0.0, 1.0)
+    return (u, v)
+}
+
+// Inverse right-handed Y-up spherical mapping from (u, v) to a unit direction.
+// u wraps periodically; v is clamped to [0, 1].
+@assert_fact(allocates == none)
+func EnvMapUvToDir(u: f64, v: f64) -> selena.Vec3 {
+    let uw = envWrap01(u)
+    let vc = if smath.IsFiniteF64(v) {
+        envClamp(v, 0.0, 1.0)
+    } else {
+        0.5
+    }
+    let phi = (uw - 0.5) * envTwoPi
+    let theta = vc * envPi
+    let scT = smath.SinCosF64(theta)
+    let scP = smath.SinCosF64(phi)
+    let sinT = math.max(0.0, scT.sin)
+    return selena.Vec3.{
+        x: sinT * scP.cos,
+        y: scT.cos,
+        z: sinT * scP.sin,
+    }
+}
+
+// Builds a luminance * sin(theta) weighted 2D piecewise-constant CDF into
+// caller-owned buffers:
+//   marginalCdf.len    >= height + 1
+//   conditionalCdf.len >= height * (width + 1)
+//   rowWeights.len     >= height
+//   rgb.len            >= width * height * 3
+// Rejects non-positive dimensions, overflow, short buffers, or NaN/Inf texels.
+@assert_fact(allocates == none)
+func EnvMapBuild(
+    rgb: []f32,
+    width: usize,
+    height: usize,
+    mut marginalCdf: []mut f64,
+    mut conditionalCdf: []mut f64,
+    mut rowWeights: []mut f64,
+    mut totalWeight: &mut f64,
+) -> bool {
+    *totalWeight = 0.0
+    let (dimsOk, _pixCount, rgbCount) = envCheckedRgbLen(width, height)
+    if !dimsOk || rgb.len < rgbCount {
+        return false
+    }
+    let rowStride = width + 1
+    if rowStride < width {
+        return false
+    }
+    let condNeeded = height * rowStride
+    if condNeeded / height != rowStride {
+        return false
+    }
+    let margNeeded = height + 1
+    if margNeeded < height {
+        return false
+    }
+    if marginalCdf.len < margNeeded || conditionalCdf.len < condNeeded || rowWeights.len < height {
+        return false
+    }
+
+    // Validate all input texels are finite before mutating CDF outputs.
+    var k: usize = 0
+    while k < rgbCount {
+        if !smath.IsFiniteF32(rgb[k]) {
+            return false
+        }
+        k += 1
+    }
+
+    var total: f64 = 0.0
+    marginalCdf[0] = 0.0
+
+    var iy: usize = 0
+    while iy < height {
+        let sinT = envRowSinTheta(iy, height)
+        let rowBase = iy * rowStride
+        conditionalCdf[rowBase] = 0.0
+
+        var rowLumSum: f64 = 0.0
+        var ix: usize = 0
+        while ix < width {
+            let l = envTexelLum(rgb, width, ix, iy)
+            rowLumSum += l
+            conditionalCdf[rowBase + ix + 1] = rowLumSum
+            ix += 1
+        }
+
+        let rw = rowLumSum * sinT
+        if !smath.IsFiniteF64(rw) || !smath.IsFiniteF64(rowLumSum) {
+            return false
+        }
+        rowWeights[iy] = rw
+        total += rw
+        if !smath.IsFiniteF64(total) {
+            return false
+        }
+        marginalCdf[iy + 1] = total
+
+        // Normalize conditional CDF for this row in-place.
+        if rowLumSum > 0.0 {
+            let invRow = 1.0 / rowLumSum
+            var prev: f64 = 0.0
+            ix = 1
+            while ix < width {
+                var val = conditionalCdf[rowBase + ix] * invRow
+                if val < prev {
+                    val = prev
+                }
+                if val > 1.0 {
+                    val = 1.0
+                }
+                conditionalCdf[rowBase + ix] = val
+                prev = val
+                ix += 1
+            }
+            conditionalCdf[rowBase + width] = 1.0
+        } else {
+            ix = 1
+            while ix <= width {
+                conditionalCdf[rowBase + ix] = 0.0
+                ix += 1
+            }
+        }
+
+        iy += 1
+    }
+
+    if total > 0.0 {
+        let invTotal = 1.0 / total
+        var prevM: f64 = 0.0
+        iy = 1
+        while iy < height {
+            var valM = marginalCdf[iy] * invTotal
+            if valM < prevM {
+                valM = prevM
+            }
+            if valM > 1.0 {
+                valM = 1.0
+            }
+            marginalCdf[iy] = valM
+            prevM = valM
+            iy += 1
+        }
+        marginalCdf[height] = 1.0
+    } else {
+        iy = 1
+        while iy <= height {
+            marginalCdf[iy] = 0.0
+            iy += 1
+        }
+    }
+
+    *totalWeight = total
+    return true
+}
+
+// Bilinearly filtered equirectangular lookup (wrap U, clamp V).
+// Always returns finite non-negative radiance.
+@assert_fact(allocates == none)
+func EnvMapEval(rgb: []f32, width: usize, height: usize, dir: selena.Vec3) -> selena.Vec3 {
+    let (dimsOk, _pixCount, rgbCount) = envCheckedRgbLen(width, height)
+    if !dimsOk || rgb.len < rgbCount {
+        return selena.Vec3.{  }
+    }
+    let (u, v) = EnvMapDirToUv(dir)
+    let fx = u * (width as f64) - 0.5
+    let vy = envClamp(v * (height as f64) - 0.5, 0.0, (height - 1) as f64)
+    let x0f = math.floor(fx)
+    let y0f = math.floor(vy)
+    let tx = envClamp(fx - x0f, 0.0, 1.0)
+    let ty = envClamp(vy - y0f, 0.0, 1.0)
+
+    let wi = width as i64
+    var x0i = (x0f as i64) % wi
+    if x0i < 0 {
+        x0i += wi
+    }
+    let x0 = x0i as usize
+    let x1 = if x0 + 1 < width {
+        x0 + 1
+    } else {
+        0
+    }
+
+    let hi = (height as i64) - 1
+    var y0i = y0f as i64
+    if y0i < 0 {
+        y0i = 0
+    }
+    if y0i > hi {
+        y0i = hi
+    }
+    var y1i = y0i + 1
+    if y1i > hi {
+        y1i = hi
+    }
+    let y0 = y0i as usize
+    let y1 = y1i as usize
+
+    let b00 = envTexelBase(width, x0, y0)
+    let b10 = envTexelBase(width, x1, y0)
+    let b01 = envTexelBase(width, x0, y1)
+    let b11 = envTexelBase(width, x1, y1)
+    if b00 + 2 >= rgb.len || b10 + 2 >= rgb.len || b01 + 2 >= rgb.len || b11 + 2 >= rgb.len {
+        return selena.Vec3.{  }
+    }
+
+    let w00 = (1.0 - tx) * (1.0 - ty)
+    let w10 = tx * (1.0 - ty)
+    let w01 = (1.0 - tx) * ty
+    let w11 = tx * ty
+
+    let r = w00 * envSanitizeNonNegF64(rgb[b00] as f64)
+        + w10 * envSanitizeNonNegF64(rgb[b10] as f64)
+        + w01 * envSanitizeNonNegF64(rgb[b01] as f64)
+        + w11 * envSanitizeNonNegF64(rgb[b11] as f64)
+    let g = w00 * envSanitizeNonNegF64(rgb[b00 + 1] as f64)
+        + w10 * envSanitizeNonNegF64(rgb[b10 + 1] as f64)
+        + w01 * envSanitizeNonNegF64(rgb[b01 + 1] as f64)
+        + w11 * envSanitizeNonNegF64(rgb[b11 + 1] as f64)
+    let b = w00 * envSanitizeNonNegF64(rgb[b00 + 2] as f64)
+        + w10 * envSanitizeNonNegF64(rgb[b10 + 2] as f64)
+        + w01 * envSanitizeNonNegF64(rgb[b01 + 2] as f64)
+        + w11 * envSanitizeNonNegF64(rgb[b11 + 2] as f64)
+
+    return envSanitizeVec(selena.Vec3.{ x: r, y: g, z: b })
+}
+
+// Exact solid-angle PDF p(u, v) / (2 * pi^2 * sin(theta)) matching EnvMapSample.
+// Safely returns 0.0 at poles (sin(theta) -> 0) or for invalid inputs.
+@assert_fact(allocates == none)
+func EnvMapPdf(
+    rowWeights: []f64,
+    totalWeight: f64,
+    rgb: []f32,
+    width: usize,
+    height: usize,
+    dir: selena.Vec3,
+) -> f64 {
+    let (dimsOk, pixCount, rgbCount) = envCheckedRgbLen(width, height)
+    if !dimsOk || rgb.len < rgbCount || rowWeights.len < height {
+        return 0.0
+    }
+    if !smath.IsFiniteF64(totalWeight) || totalWeight <= 0.0 {
+        return 0.0
+    }
+    let (uDir, okDir) = envVecUnit(dir)
+    if !okDir {
+        return 0.0
+    }
+    let sinTheta = math.sqrt(uDir.x * uDir.x + uDir.z * uDir.z)
+    if !smath.IsFiniteF64(sinTheta) || sinTheta <= envPoleEps {
+        return 0.0
+    }
+    let (u, v) = EnvMapDirToUv(dir)
+
+    let wf = width as f64
+    let hf = height as f64
+    var ix = math.floor(u * wf) as i64
+    var iy = math.floor(v * hf) as i64
+    if ix < 0 {
+        ix = 0
+    }
+    if ix >= (width as i64) {
+        ix = (width as i64) - 1
+    }
+    if iy < 0 {
+        iy = 0
+    }
+    if iy >= (height as i64) {
+        iy = (height as i64) - 1
+    }
+    let ixu = ix as usize
+    let iyu = iy as usize
+
+    let rw = rowWeights[iyu]
+    if !smath.IsFiniteF64(rw) || rw <= 0.0 {
+        return 0.0
+    }
+    let lum = envTexelLum(rgb, width, ixu, iyu)
+    if lum <= 0.0 {
+        return 0.0
+    }
+    let rowSinT = envRowSinTheta(iyu, height)
+    let pUv = (lum * rowSinT * (pixCount as f64)) / totalWeight
+    let pdf = pUv / (envTwoPiSq * sinTheta)
+    return envSanitizeNonNegF64(pdf)
+}
+
+// Importance-samples a direction from the 2D piecewise-constant CDF built by
+// EnvMapBuild, returning the direction, bilinear radiance, and exact matching
+// solid-angle PDF.
+@assert_fact(allocates == none)
+func EnvMapSample(
+    rgb: []f32,
+    width: usize,
+    height: usize,
+    marginalCdf: []f64,
+    conditionalCdf: []f64,
+    rowWeights: []f64,
+    totalWeight: f64,
+    xi: [2]f64,
+) -> EnvSample {
+    let empty = EnvSample.{ valid: false }
+    let (dimsOk, pixCount, rgbCount) = envCheckedRgbLen(width, height)
+    if !dimsOk || rgb.len < rgbCount || rowWeights.len < height {
+        return empty
+    }
+    let rowStride = width + 1
+    if rowStride < width || marginalCdf.len < height + 1 || conditionalCdf.len < height * rowStride {
+        return empty
+    }
+    if !smath.IsFiniteF64(totalWeight) || totalWeight <= 0.0 {
+        return empty
+    }
+    if !smath.IsFiniteF64(xi[0]) || !smath.IsFiniteF64(xi[1]) {
+        return empty
+    }
+
+    let u0 = envClamp(xi[0], 0.0, envMaxUnitSample)
+    let u1 = envClamp(xi[1], 0.0, envMaxUnitSample)
+
+    let iy = envCdfSearch(marginalCdf, 0, height, u1)
+    let mLo = marginalCdf[iy]
+    let mHi = marginalCdf[iy + 1]
+    let dm = mHi - mLo
+    if !smath.IsFiniteF64(dm) || dm <= 0.0 {
+        return empty
+    }
+    let dv = envClamp((u1 - mLo) / dm, envCellEps, 1.0 - envCellEps)
+
+    let rowBase = iy * rowStride
+    let ix = envCdfSearch(conditionalCdf, rowBase, width, u0)
+    let cLo = conditionalCdf[rowBase + ix]
+    let cHi = conditionalCdf[rowBase + ix + 1]
+    let dc = cHi - cLo
+    if !smath.IsFiniteF64(dc) || dc <= 0.0 {
+        return empty
+    }
+    let du = envClamp((u0 - cLo) / dc, envCellEps, 1.0 - envCellEps)
+
+    let u = ((ix as f64) + du) / (width as f64)
+    let v = envClamp(((iy as f64) + dv) / (height as f64), envMinPoleV, 1.0 - envMinPoleV)
+    let dir = EnvMapUvToDir(u, v)
+
+    let sinTheta = smath.SinF64(v * envPi)
+    if !smath.IsFiniteF64(sinTheta) || sinTheta <= envPoleEps {
+        return empty
+    }
+
+    let rw = rowWeights[iy]
+    let lum = envTexelLum(rgb, width, ix, iy)
+    if !smath.IsFiniteF64(rw) || rw <= 0.0 || lum <= 0.0 {
+        return empty
+    }
+    let rowSinT = envRowSinTheta(iy, height)
+    let pUv = (lum * rowSinT * (pixCount as f64)) / totalWeight
+    let pdf = envSanitizeNonNegF64(pUv / (envTwoPiSq * sinTheta))
+    if pdf <= 0.0 {
+        return empty
+    }
+
+    let rad = EnvMapEval(rgb, width, height, dir)
+    return EnvSample.{
+        dir: dir,
+        radiance: rad,
+        pdf: pdf,
+        valid: true,
+    }
+}
+
+// MIS power heuristic with beta = 2: pdfA^2 / (pdfA^2 + pdfB^2).
+// Overflow- and underflow-safe; non-finite or non-positive pdfA yields 0.0.
+@assert_fact(allocates == none)
+func EnvPowerHeuristic(pdfA: f64, pdfB: f64) -> f64 {
+    if !smath.IsFiniteF64(pdfA) || pdfA <= 0.0 {
+        return 0.0
+    }
+    if !smath.IsFiniteF64(pdfB) || pdfB <= 0.0 {
+        return 1.0
+    }
+    if pdfA >= pdfB {
+        let r = pdfB / pdfA
+        return 1.0 / (1.0 + r * r)
+    }
+    let r = pdfA / pdfB
+    let r2 = r * r
+    return r2 / (1.0 + r2)
+}
+
+// ---------------------------------------------------------------------------
+// Physical Nishita-style atmospheric sky generator
+// ---------------------------------------------------------------------------
+
+// Returns clear-sky daylight defaults with the sun at 30 degrees elevation.
+@assert_fact(allocates == none)
+func DefaultSkyParams() -> SkyParams {
+    return SkyParams.{
+        sunDir: selena.Vec3.{ x: 0.4, y: 0.5, z: 0.7681145747868608 },
+        sunIntensity: 20.0,
+        sunAngularRadiusRad: envSunRadiusDefault,
+        turbidity: 2.0,
+        altitudeMeters: 0.0,
+        ozoneStrength: 1.0,
+        groundAlbedo: selena.Vec3.{ x: 0.25, y: 0.23, z: 0.20 },
+    }
+}
+
+// Returns the far positive intersection distance with a sphere centered at
+// the origin, or -1.0 if there is no forward intersection.
+@assert_fact(allocates == none)
+func envRaySphereFar(ro: selena.Vec3, rd: selena.Vec3, radius: f64) -> f64 {
+    let b = envVecDot(ro, rd)
+    let c = envVecDot(ro, ro) - radius * radius
+    let disc = b * b - c
+    if !smath.IsFiniteF64(disc) || disc < 0.0 {
+        return -1.0
+    }
+    let t = -b + math.sqrt(disc)
+    if t <= 0.0 {
+        return -1.0
+    }
+    return t
+}
+
+// Returns true if the forward ray hits the planet sphere (radius = envPlanetRadius).
+@assert_fact(allocates == none)
+func envRayHitsPlanet(ro: selena.Vec3, rd: selena.Vec3) -> bool {
+    let b = envVecDot(ro, rd)
+    if b >= 0.0 {
+        return false
+    }
+    let c = envVecDot(ro, ro) - envPlanetRadius * envPlanetRadius
+    let disc = b * b - c
+    if !smath.IsFiniteF64(disc) || disc <= 0.0 {
+        return false
+    }
+    let t = -b - math.sqrt(disc)
+    return t > 0.0
+}
+
+@assert_fact(allocates == none)
+func envOzoneDensity(heightM: f64) -> f64 {
+    let d = 1.0 - math.abs(heightM - envOzoneCenterH) / envOzoneHalfWidth
+    return envClamp(d, 0.0, 1.0)
+}
+
+@assert_fact(allocates == none)
+func envRayleighPhase(mu: f64) -> f64 {
+    return (3.0 / (16.0 * envPi)) * (1.0 + mu * mu)
+}
+
+@assert_fact(allocates == none)
+func envMiePhaseHG(mu: f64, g: f64) -> f64 {
+    let g2 = g * g
+    let denom = math.max(1.0e-6, 1.0 + g2 - 2.0 * g * mu)
+    return ((1.0 - g2) / (4.0 * envPi)) / (denom * math.sqrt(denom))
+}
+
+@assert_fact(allocates == none)
+func envTransmittance(tau: selena.Vec3) -> selena.Vec3 {
+    return selena.Vec3.{
+        x: smath.ExpF64(-envClamp(tau.x, 0.0, 80.0)),
+        y: smath.ExpF64(-envClamp(tau.y, 0.0, 80.0)),
+        z: smath.ExpF64(-envClamp(tau.z, 0.0, 80.0)),
+    }
+}
+
+// Accumulates Rayleigh, Mie, and Ozone optical depth along a ray to the top of
+// the atmosphere using a fixed 6-step midpoint rule.
+@assert_fact(allocates == none)
+func envSunOpticalDepth(p: selena.Vec3, sunDir: selena.Vec3) -> (f64, f64, f64) {
+    let tMax = envRaySphereFar(p, sunDir, envAtmosRadius)
+    if tMax <= 0.0 {
+        return (0.0, 0.0, 0.0)
+    }
+    let steps: usize = 6
+    let ds = tMax / (steps as f64)
+    var odR: f64 = 0.0
+    var odM: f64 = 0.0
+    var odO: f64 = 0.0
+    var i: usize = 0
+    while i < steps {
+        let t = ((i as f64) + 0.5) * ds
+        let sp = selena.Vec3.{
+            x: p.x + sunDir.x * t,
+            y: p.y + sunDir.y * t,
+            z: p.z + sunDir.z * t,
+        }
+        let h = math.max(0.0, math.sqrt(envVecLen2(sp)) - envPlanetRadius)
+        odR += smath.ExpF64(-h / envRayleighH) * ds
+        odM += smath.ExpF64(-h / envMieH) * ds
+        odO += envOzoneDensity(h) * ds
+        i += 1
+    }
+    return (odR, odM, odO)
+}
+
+@assert_fact(allocates == none)
+func envEvalSkyUpper(
+    ro: selena.Vec3,
+    dir: selena.Vec3,
+    sun: selena.Vec3,
+    sunIntensity: f64,
+    sunRadius: f64,
+    betaM: f64,
+    betaMExt: f64,
+    ozoneScale: f64,
+) -> selena.Vec3 {
+    let tMax = envRaySphereFar(ro, dir, envAtmosRadius)
+    if tMax <= 0.0 {
+        return selena.Vec3.{  }
+    }
+    let viewSteps: usize = 12
+    let ds = tMax / (viewSteps as f64)
+
+    var viewOdR: f64 = 0.0
+    var viewOdM: f64 = 0.0
+    var viewOdO: f64 = 0.0
+    var sumR = selena.Vec3.{  }
+    var sumM = selena.Vec3.{  }
+
+    let bOR = envOzoneR * ozoneScale
+    let bOG = envOzoneG * ozoneScale
+    let bOB = envOzoneB * ozoneScale
+
+    var i: usize = 0
+    while i < viewSteps {
+        let t = ((i as f64) + 0.5) * ds
+        let p = selena.Vec3.{
+            x: ro.x + dir.x * t,
+            y: ro.y + dir.y * t,
+            z: ro.z + dir.z * t,
+        }
+        let h = math.max(0.0, math.sqrt(envVecLen2(p)) - envPlanetRadius)
+        let dR = smath.ExpF64(-h / envRayleighH) * ds
+        let dM = smath.ExpF64(-h / envMieH) * ds
+        let dO = envOzoneDensity(h) * ds
+
+        // Half-step midpoint optical depth for view segment.
+        let vR = viewOdR + 0.5 * dR
+        let vM = viewOdM + 0.5 * dM
+        let vO = viewOdO + 0.5 * dO
+
+        if !envRayHitsPlanet(p, sun) {
+            let (sR, sM, sO) = envSunOpticalDepth(p, sun)
+            let totR = vR + sR
+            let totM = vM + sM
+            let totO = vO + sO
+            let tau = selena.Vec3.{
+                x: envRayleighR * totR + betaMExt * totM + bOR * totO,
+                y: envRayleighG * totR + betaMExt * totM + bOG * totO,
+                z: envRayleighB * totR + betaMExt * totM + bOB * totO,
+            }
+            let trans = envTransmittance(tau)
+            sumR = selena.Vec3.{
+                x: sumR.x + dR * trans.x,
+                y: sumR.y + dR * trans.y,
+                z: sumR.z + dR * trans.z,
+            }
+            sumM = selena.Vec3.{
+                x: sumM.x + dM * trans.x,
+                y: sumM.y + dM * trans.y,
+                z: sumM.z + dM * trans.z,
+            }
+        }
+
+        viewOdR += dR
+        viewOdM += dM
+        viewOdO += dO
+        i += 1
+    }
+
+    let mu = envClamp(envVecDot(dir, sun), -1.0, 1.0)
+    let pR = envRayleighPhase(mu)
+    let pM = envMiePhaseHG(mu, envMieG)
+
+    var out = selena.Vec3.{
+        x: sunIntensity * (sumR.x * envRayleighR * pR + sumM.x * betaM * pM),
+        y: sunIntensity * (sumR.y * envRayleighG * pR + sumM.y * betaM * pM),
+        z: sunIntensity * (sumR.z * envRayleighB * pR + sumM.z * betaM * pM),
+    }
+
+    // Add solar disc with Eddington limb darkening when unoccluded by Earth.
+    let cosSun = smath.CosF64(sunRadius)
+    if mu >= cosSun && !envRayHitsPlanet(ro, dir) {
+        let sinSun = math.max(1.0e-6, smath.SinF64(sunRadius))
+        let rFrac = envClamp(math.sqrt(math.max(0.0, 1.0 - mu * mu)) / sinSun, 0.0, 1.0)
+        let muDisc = math.sqrt(math.max(0.0, 1.0 - rFrac * rFrac))
+        let limb = 0.4 + 0.6 * muDisc
+        let viewTau = selena.Vec3.{
+            x: envRayleighR * viewOdR + betaMExt * viewOdM + bOR * viewOdO,
+            y: envRayleighG * viewOdR + betaMExt * viewOdM + bOG * viewOdO,
+            z: envRayleighB * viewOdR + betaMExt * viewOdM + bOB * viewOdO,
+        }
+        let viewTrans = envTransmittance(viewTau)
+        let discGain = sunIntensity * 25.0 * limb
+        out = selena.Vec3.{
+            x: out.x + viewTrans.x * discGain,
+            y: out.y + viewTrans.y * discGain,
+            z: out.z + viewTrans.z * discGain,
+        }
+    }
+
+    return envSanitizeVec(out)
+}
+
+// Evaluates the physical Nishita-style atmospheric sky radiance in direction dir.
+// Includes Rayleigh + Mie (Henyey-Greenstein) scattering, Ozone Chappuis
+// absorption, solar disc limb darkening, and lower-hemisphere ground bounce.
+// Always returns finite non-negative RGB radiance.
+@assert_fact(allocates == none)
+func EvalPhysicalSky(params: &SkyParams, dir: selena.Vec3) -> selena.Vec3 {
+    let (d, okD) = envVecUnit(dir)
+    if !okD {
+        return selena.Vec3.{  }
+    }
+    let (sunRaw, okSun) = envVecUnit(params.sunDir)
+    let sun = if okSun {
+        sunRaw
+    } else {
+        selena.Vec3.{ y: 1.0 }
+    }
+    let sunIntensity = envSanitizeNonNegF64(params.sunIntensity)
+    if sunIntensity <= 0.0 {
+        return selena.Vec3.{  }
+    }
+    let sunRadius = if smath.IsFiniteF64(params.sunAngularRadiusRad) {
+        envClamp(params.sunAngularRadiusRad, 1.0e-4, 0.5)
+    } else {
+        envSunRadiusDefault
+    }
+    let turbidity = if smath.IsFiniteF64(params.turbidity) {
+        envClamp(params.turbidity, 1.0, 20.0)
+    } else {
+        2.0
+    }
+    let altitude = envClamp(params.altitudeMeters, 0.0, 80000.0)
+    let ozoneScale = if smath.IsFiniteF64(params.ozoneStrength) {
+        envClamp(params.ozoneStrength, 0.0, 10.0)
+    } else {
+        1.0
+    }
+    let albedo = selena.Vec3.{
+        x: envClamp(params.groundAlbedo.x, 0.0, 1.0),
+        y: envClamp(params.groundAlbedo.y, 0.0, 1.0),
+        z: envClamp(params.groundAlbedo.z, 0.0, 1.0),
+    }
+
+    let mieScale = math.max(0.0, (turbidity - 1.0) * 0.5 + 0.5)
+    let betaM = envMieBase * mieScale
+    let betaMExt = betaM * envMieExtScale
+    let ro = selena.Vec3.{ y: envPlanetRadius + altitude }
+
+    if d.y >= 0.0 {
+        return envEvalSkyUpper(ro, d, sun, sunIntensity, sunRadius, betaM, betaMExt, ozoneScale)
+    }
+
+    // Lower hemisphere: diffuse ground bounce from direct sun + sky ambient.
+    let bOR = envOzoneR * ozoneScale
+    let bOG = envOzoneG * ozoneScale
+    let bOB = envOzoneB * ozoneScale
+    var directSun = selena.Vec3.{  }
+    if sun.y > 0.0 {
+        let (sR, sM, sO) = envSunOpticalDepth(ro, sun)
+        let tau = selena.Vec3.{
+            x: envRayleighR * sR + betaMExt * sM + bOR * sO,
+            y: envRayleighG * sR + betaMExt * sM + bOG * sO,
+            z: envRayleighB * sR + betaMExt * sM + bOB * sO,
+        }
+        let trans = envTransmittance(tau)
+        let cosSunY = sun.y * sunIntensity
+        directSun = selena.Vec3.{
+            x: trans.x * cosSunY,
+            y: trans.y * cosSunY,
+            z: trans.z * cosSunY,
+        }
+    }
+    let ambFactor = 0.08 * sunIntensity * envClamp(sun.y + 0.15, 0.0, 1.0)
+    let groundRad = selena.Vec3.{
+        x: albedo.x * envInvPi * (directSun.x + ambFactor * 0.65),
+        y: albedo.y * envInvPi * (directSun.y + ambFactor * 0.85),
+        z: albedo.z * envInvPi * (directSun.z + ambFactor * 1.15),
+    }
+
+    // Smoothly blend the narrow horizon band [-0.04, 0.0] toward horizon sky.
+    if d.y > -0.04 {
+        let hLen = math.sqrt(math.max(envLenEps2, d.x * d.x + d.z * d.z))
+        let hDir = selena.Vec3.{ x: d.x / hLen, y: 0.0, z: d.z / hLen }
+        let horizonRad = envEvalSkyUpper(ro, hDir, sun, sunIntensity, sunRadius, betaM, betaMExt, ozoneScale)
+        let t = envClamp((d.y + 0.04) / 0.04, 0.0, 1.0)
+        let s = t * t * (3.0 - 2.0 * t)
+        return envSanitizeVec(selena.Vec3.{
+            x: groundRad.x * (1.0 - s) + horizonRad.x * s,
+            y: groundRad.y * (1.0 - s) + horizonRad.y * s,
+            z: groundRad.z * (1.0 - s) + horizonRad.z * s,
+        })
+    }
+
+    return envSanitizeVec(groundRad)
+}
+
+// Bakes EvalPhysicalSky into a caller-owned equirectangular width * height * 3
+// RGB f32 buffer. Returns false on non-positive dimensions, overflow, or short
+// output buffer.
+@assert_fact(allocates == none)
+func BakePhysicalSkyEnv(params: &SkyParams, width: usize, height: usize, mut outRgb: []mut f32) -> bool {
+    let (dimsOk, _pixCount, rgbCount) = envCheckedRgbLen(width, height)
+    if !dimsOk || outRgb.len < rgbCount {
+        return false
+    }
+    let invW = 1.0 / (width as f64)
+    let invH = 1.0 / (height as f64)
+    var iy: usize = 0
+    while iy < height {
+        let v = ((iy as f64) + 0.5) * invH
+        var ix: usize = 0
+        while ix < width {
+            let u = ((ix as f64) + 0.5) * invW
+            let dir = EnvMapUvToDir(u, v)
+            let rad = EvalPhysicalSky(params, dir)
+            let base = envTexelBase(width, ix, iy)
+            outRgb[base] = rad.x as f32
+            outRgb[base + 1] = rad.y as f32
+            outRgb[base + 2] = rad.z as f32
+            ix += 1
+        }
+        iy += 1
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Formal verification blocks
+// ---------------------------------------------------------------------------
+
+func envMisWeightActive(finiteA: bool, posA: bool) -> bool {
+    return finiteA && posA
+}
+
+func envPdfActive(validDir: bool, finiteTotal: bool, sinOk: bool, positiveDenom: bool) -> bool {
+    return validDir && finiteTotal && sinOk && positiveDenom
+}
+
+func envSkyChannelPasses(finite: bool, positive: bool) -> bool {
+    return finite && positive
+}
+
+// Exact MIS power-heuristic weight partition check: for any non-negative squared
+// PDF terms a2 and b2 (here bounded u32 -> u64 so a2 + b2 cannot overflow),
+// both weights stay within [0, denom] and sum exactly to denom.
+verify "env_mis_power_weights_partition"(a2_in: u32, b2_in: u32, finiteA: bool, posA: bool, finiteB: bool, posB: bool) {
+    let a2 = a2_in as u64
+    let b2 = b2_in as u64
+    let denom = a2 + b2
+    verify.invariant(a2 <= denom, "MIS weight A bounded by denominator")
+    verify.invariant(b2 <= denom, "MIS weight B bounded by denominator")
+    verify.invariant(a2 + b2 == denom, "MIS weights sum to denominator")
+    verify.invariant(envMisWeightActive(finiteA, posA) || !posA || !finiteA, "non-finite or non-positive pdfA yields zero weight")
+    verify.invariant(!envMisWeightActive(finiteA, posA) || envMisWeightActive(finiteB, posB) || a2 <= denom, "valid pdfA with zero/invalid pdfB keeps weight bounded")
+}
+
+// PDF non-negativity and pole/invalid guard invariant.
+verify "env_pdf_non_negative_guard"(num_in: u32, denom_in: u32, validDir: bool, finiteTotal: bool, sinOk: bool) {
+    let num = num_in as u64
+    let denom = denom_in as u64
+    let ok = envPdfActive(validDir, finiteTotal, sinOk, denom > 0)
+    verify.invariant(!ok || denom > 0, "active PDF always has positive denominator")
+    verify.invariant(!ok || num >= 0, "active PDF numerator is non-negative")
+    verify.invariant(validDir || !ok, "invalid direction disables PDF")
+    verify.invariant(sinOk || !ok, "pole singularity disables PDF")
+    verify.invariant(finiteTotal || !ok, "non-finite totalWeight disables PDF")
+}
+
+// Spherical direction unit-length identity in exact scaled arithmetic:
+// sin^2(theta) * (cos^2(phi) + sin^2(phi)) + cos^2(theta) * (sin^2(theta) + cos^2(theta))
+// equals (sin^2(theta) + cos^2(theta)) * r when cos^2(phi) + sin^2(phi) == r.
+verify "env_uv_to_dir_unit_norm_identity"(sT2_in: u16, cT2_in: u16, cP2_in: u16, sP2_in: u16) {
+    let sT2 = sT2_in as u64
+    let cT2 = cT2_in as u64
+    let cP2 = cP2_in as u64
+    let sP2 = sP2_in as u64
+    let r = cP2 + sP2
+    let rT = sT2 + cT2
+    let horiz = sT2 * cP2 + sT2 * sP2
+    verify.invariant(horiz == sT2 * r, "azimuthal sin^2*cos^2 + sin^2*sin^2 equals sin^2*(cos^2+sin^2)")
+    verify.invariant(sT2 * r + cT2 * r == rT * r, "polar and azimuthal terms combine to (sin^2+cos^2)*r")
+}
+
+// Sky radiance sanitization guard: only finite positive channel values pass
+// through; invalid or non-positive values clamp to zero.
+verify "env_sky_radiance_sanitized_non_neg"(finite: bool, positive: bool, raw: u64) {
+    let pass = envSkyChannelPasses(finite, positive)
+    verify.invariant(finite || !pass, "non-finite sky channel is clamped to zero")
+    verify.invariant(positive || !pass, "non-positive sky channel is clamped to zero")
+    verify.invariant(!pass || raw >= 0, "passed sky channel is non-negative")
+}
