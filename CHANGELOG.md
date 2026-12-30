@@ -45,6 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Selena compiler no longer keeps text of a parser that has ended, and `kuda test kudac/standalone/selena` passes again. The check for views that outlive their storage refused three places there, and it was right: the parser of a shader keeps views of the text that it makes for BVH declarations, so nothing it holds can outlive it.
+  - The Metal pass of a compute stage gave its message and its token to the parser of the caller, which lives longer. They are copied now. If the 24 KiB text of that parser has no room for the message, the message is `compute stage that translates to Metal`.
+  - A native graph kept the blend and depth words of the parser of each shader. Those are fixed texts now (`opaque`, `alpha`, `premultiplied`, `additive`; `off`, `test`, `write`), with the same spelling as before.
+  - `scripts/test_kudac_stdlib.kd` runs the tests of `kudac/standalone/selena` and `stdlib/selena/geometry`. No suite ran them, so the refusal reached `main` unseen.
 - A constant is computed exactly, and it has to be a value of its type. Before, each of these built and gave another number without a message. **Breaking** for a program that relied on one of them:
   - With `const B = 3`, `const Half: i64 = -B / 2` was 9223372036854775806 and is -1. `-B < 0` was false and is true.
   - With `const Ones: u8 = ~0`, `const Wide: u32 = Ones` was 4294967295 and is 255. `const N: u8 = ~0 >> 4` was 255 and is 15.
