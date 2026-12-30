@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- On amd64, `-O2` can transpose independent streams of four or eight `f32` values into consecutive record fields. AVX2 builds can write eight fields at a time and align global arrays whose size is a multiple of 32 bytes to a 32-byte boundary.
 - On amd64, `-O2` can pack loops of four or eight independent `f32` iterations, including division, square root and ordered minimum and maximum selections. Eight iterations use one AVX2 vector on supported `--cpu=native` builds or two SSE2 vectors on generic builds. Use `--simd=scalar` to compare results. The `vectors` field in `--facts` reports how many loops use vector instructions in each function.
 - Linux builds with `--seal --facts` bind the facts file to the executable. Use [`kuda verify-receipt --require-facts`](kudac/standalone/README.md#sign-and-verify-a-sealed-program) to reject missing or mismatched reports.
 - The [LRAT example](examples/lrat/README.md) checks text and binary proof streams and shows how to replay an accepted or rejected submission.

@@ -910,6 +910,158 @@ func hasUpperClear(source: str, cpu: str, expected: bool) -> bool uses /proc:exe
     return !expected
 }
 
+func transposeLanes() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let paired = """
+        pkg t
+        var a: [8]f32
+        var b: [8]f32
+        var c: [8]f32
+        var d: [8]f32
+        var rows: [8][8]f32
+        @inline(never)
+        func work() {
+            for i in 0..8 {
+                rows[i][0] = a[i]
+                rows[i][1] = b[i]
+                rows[i][2] = c[i]
+                rows[i][3] = 0.0
+                rows[i][4] = d[i]
+                rows[i][5] = c[i]
+                rows[i][6] = b[i]
+                rows[i][7] = 1.0
+            }
+        }
+        func main() uses /io/stdout:wo {
+            for i in 0..8 {
+                a[i] = (i + 1) as f32
+                b[i] = (i + 11) as f32
+                c[i] = (i + 21) as f32
+                d[i] = (i + 31) as f32
+            }
+            a[4] = math.f32_from_bits(0x80000000u32)
+            b[7] = math.f32_from_bits(0x7fc00001u32)
+            work()
+            for i in 0..8 {
+                for j in 0..8 { println("{}", math.f32_bits(rows[i][j])) }
+            }
+        }
+        """
+    let strided = """
+        pkg t
+        var src: [4][8]f32
+        var dst: [2][8][3][4]f32
+        @inline(never)
+        func work(group: usize, slot: usize) {
+            for i in 0..8 {
+                dst[group][i][slot][0] = src[0][i]
+                dst[group][i][slot][1] = src[1][i]
+                dst[group][i][slot][2] = src[2][i]
+                dst[group][i][slot][3] = src[3][i]
+            }
+        }
+        func main() uses /io/stdout:wo {
+            for i in 0..8 {
+                src[0][i] = (i + 1) as f32
+                src[1][i] = (i + 11) as f32
+                src[2][i] = (i + 21) as f32
+                src[3][i] = (i + 31) as f32
+            }
+            dst[1][7][2][0] = 99.0
+            work(1, 1)
+            for i in 0..8 {
+                for j in 0..4 { println("{}", dst[1][i][1][j] as i32) }
+            }
+            println("{}", dst[1][7][2][0] as i32)
+        }
+        """
+    let localFrame = """
+        pkg t
+        var a: [8]f32
+        var b: [8]f32
+        var c: [8]f32
+        var d: [8]f32
+        @inline(never)
+        func work() -> i32 {
+            var guardBefore: i64 = 123456789
+            var rows: [8][4]f32
+            var guardAfter: i64 = 987654321
+            for i in 0..8 {
+                rows[i][0] = a[i]
+                rows[i][1] = b[i]
+                rows[i][2] = c[i]
+                rows[i][3] = d[i]
+            }
+            var sum: i32
+            for i in 0..8 {
+                for j in 0..4 {
+                    sum += rows[i][j] as i32
+                }
+            }
+            if guardBefore != 123456789 || guardAfter != 987654321 {
+                return -1
+            }
+            return sum + (rows[7][3] as i32)
+        }
+        func main() uses /io/stdout:wo {
+            for i in 0..8 {
+                a[i] = (i + 1) as f32
+                b[i] = (i + 11) as f32
+                c[i] = (i + 21) as f32
+                d[i] = (i + 31) as f32
+            }
+            println("{}", work())
+        }
+        """
+    slowOnArm = mirOnly(1)
+    check("eight lanes interleave two columns with bit-exact padding", paired, mirOnly(1), 0, "2143289345\n1065353216\n")
+    check("interleave with a 48-byte stride and a checked dynamic offset", strided, mirOnly(1), 0, "28\n38\n99\n")
+    check("interleave into a local stack array preserves surrounding locals", localFrame, mirOnly(1), 0, "662\n")
+    slowOnArm = 0
+    if !mac && !direct {
+        verdict("native paired stores agree with scalar", agree("paired", paired, "--cpu=native", 0, "2143289345\n1065353216\n"))
+        verdict("native strided stores agree with scalar", agree("strided", strided, "--cpu=native", 0, "28\n38\n99\n"))
+        verdict("native local stack interleave agrees with scalar", agree("localFrame", localFrame, "--cpu=native", 0, "662\n"))
+        verdict("interleaving respects scalar mode", counted("paired", paired, "--simd=scalar", 0))
+        verdict("Haswell transposes both halves", hasUpperClear(paired, "--cpu=haswell", true))
+    }
+    check("an overlapping input stays scalar", """
+        pkg t
+        var a: [8][8]f32
+        @inline(never)
+        func work() {
+            for i in 0..8 {
+                a[i][0] = a[0][i]
+                a[i][1] = 1.0
+                a[i][2] = 2.0
+                a[i][3] = 3.0
+            }
+        }
+        func main() uses /io/stdout:wo {
+            a[0][1] = 42.0
+            work()
+            println("{}", a[1][0] as i32)
+        }
+        """, 0, 0, "1\n")
+    check("three stores leave the fourth word intact", """
+        pkg t
+        var a: [4]f32
+        var rows: [4][4]f32
+        @inline(never)
+        func work() {
+            for i in 0..4 {
+                rows[i][0] = a[i]
+                rows[i][1] = 1.0
+                rows[i][2] = 2.0
+            }
+        }
+        func main() uses /io/stdout:wo {
+            rows[3][3] = 42.0
+            work()
+            println("{}", rows[3][3] as i32)
+        }
+        """, 0, 0, "42\n")
+}
+
 func eightLanes() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let arithmetic = """
         pkg t
@@ -1112,6 +1264,7 @@ func both() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         types()
         fourLanes()
         eightLanes()
+        transposeLanes()
         forms()
         ends()
         edges()

@@ -870,34 +870,12 @@ func mirPackedInstruction(i: usize, h: usize, wide: bool, offset: usize) {
     mirFpCopy(dst, out, F32)
 }
 
-// mirSplit places an empty jump block on the back edge to the sole phi.
-// Only replace exact 0..4 and 0..8 loops. Any remaining check, side exit, spill
-// or unproved memory dependence leaves the original scalar loop intact.
-func mirPackedLoop(h: usize, next: usize) -> bool {
-    let phi = blocks[h].first
-    let end = blocks[h].last
-    guard insts[phi].op == MPhi && insts[phi].b == 2 && insts[phi].ty == U64 && insts[end].op == MBranch else {
+// A zero-based induction variable with a single back edge.
+func mirPackedCounter(h: usize, phi: usize, step: usize, edge: usize) -> bool {
+    guard insts[phi].op == MPhi && insts[phi].b == 2 && insts[phi].ty == U64 && mirPackedLocal(phi, h) else {
         return false
     }
-    let back = insts[end].n
-    let jumpBack = blocks[back].first
-    guard jumpBack == blocks[back].last && insts[jumpBack].op == MJump && insts[jumpBack].n == h && insts[end].s != back else {
-        return false
-    }
-    let test = insts[end].prev
-    let step = insts[test].prev
-    guard insts[end].a == test && insts[test].op == MCmp && insts[test].s == CmpUlt && insts[test].a == step && mirUseCount[test] == 1 else {
-        return false
-    }
-    let limit = insts[test].b
-    guard mirIs(limit, 4) || mirIs(limit, 8) else {
-        return false
-    }
-    guard insts[step].op == MAdd && insts[step].ty == U64 && insts[step].a == phi && mirIs(insts[step].b, 1) && mirUseCount[step] == 2 && mirPackedLocal(phi, h) else {
-        return false
-    }
-    let edge = mirTrueEdge(back)
-    guard mirIncoming(phi, edge) == step else {
+    guard insts[step].op == MAdd && insts[step].ty == U64 && insts[step].a == phi && mirIncoming(phi, edge) == step else {
         return false
     }
     for j in insts[phi].a..insts[phi].a + 2 {
@@ -905,25 +883,68 @@ func mirPackedLoop(h: usize, next: usize) -> bool {
             return false
         }
     }
-    let lanes = insts[limit].n
-    guard mirPackedBody(h, phi, step, lanes) else {
+    return true
+}
+
+// mirSplit places an empty jump block on the back edge. An interleaved
+// store may also have a strength-reduced byte offset on that edge.
+func mirPackedLoop(h: usize, next: usize) -> bool {
+    let first = blocks[h].first
+    let end = blocks[h].last
+    guard insts[first].op == MPhi && insts[end].op == MBranch else {
         return false
     }
-    checkTally.loops += 1
-    // Generic amd64 executes an eight-lane batch as two SSE2 halves.
-    let wide = lanes == 8 && cpuAvx2
-    let width = if wide {
-        8usize
-    } else {
-        4usize
+    let back = insts[end].n
+    let jumpBack = blocks[back].first
+    guard jumpBack == blocks[back].last && insts[jumpBack].op == MJump && insts[jumpBack].n == h && insts[end].s != back else {
+        return false
     }
-    for part in 0..lanes / width {
-        var i = insts[phi].next
-        while i != step {
-            mirPackedInstruction(i, h, wide, part * 16)
-            i = insts[i].next
+    let compare = insts[end].prev
+    let step = insts[compare].a
+    guard insts[end].a == compare && insts[compare].op == MCmp && insts[compare].s == CmpUlt && mirUseCount[compare] == 1 else {
+        return false
+    }
+    let limit = insts[compare].b
+    guard mirIs(limit, 4) || mirIs(limit, 8) else {
+        return false
+    }
+    let edge = mirTrueEdge(back)
+    var phi = first
+    var last = compare
+    if insts[insts[first].next].op == MPhi {
+        phi = insts[first].next
+        last = insts[compare].prev
+        guard mirPackedCounter(h, first, last, edge) && mirUseCount[last] == 1 else {
+            return false
         }
     }
+    guard insts[last].prev == step && mirPackedCounter(h, phi, step, edge) && mirIs(insts[step].b, 1) && mirUseCount[step] == 2 else {
+        return false
+    }
+    let lanes = insts[limit].n
+    let wide = lanes == 8 && cpuAvx2
+    if first == phi && mirPackedBody(h, phi, step, lanes) {
+        // Generic amd64 executes an eight-lane batch as two SSE2 halves.
+        let width = if wide {
+            8usize
+        } else {
+            4usize
+        }
+        for part in 0..lanes / width {
+            var i = insts[phi].next
+            while i != step {
+                mirPackedInstruction(i, h, wide, part * 16)
+                i = insts[i].next
+            }
+        }
+    } else {
+        var plan: MirInterleave
+        guard mirInterleaveBody(h, phi, step, lanes, &mut plan) else {
+            return false
+        }
+        mirInterleaveOut(&plan, lanes, wide)
+    }
+    checkTally.loops += 1
     if wide {
         raw(b"\xc5\xf8\x77") // vzeroupper
     }
