@@ -14,12 +14,16 @@ struct Boxes {
 
 var boxes: [Groups]Boxes
 
+// Broadcast coefficients once per camera update. Each lane tests a
+// different box against the same plane.
 struct Plane {
-    x: f32,
-    y: f32,
-    z: f32,
-    w: f32,
-    extent: Point,
+    x: [4]f32,
+    y: [4]f32,
+    z: [4]f32,
+    w: [4]f32,
+    ax: [4]f32,
+    ay: [4]f32,
+    az: [4]f32,
 }
 
 struct Pose {
@@ -92,16 +96,44 @@ func camera(t: f32) {
         let px = a * scale
         let py = b * scale
         let pz = c * scale
-        planes[i] = Plane.{ x: px, y: py, z: pz, w: raw[k + 3] * scale, extent: Point.{ x: math.abs(px), y: math.abs(py), z: math.abs(pz) } }
+        let pw = raw[k + 3] * scale
+        let ax = math.abs(px)
+        let ay = math.abs(py)
+        let az = math.abs(pz)
+        for j in 0..4 {
+            planes[i].x[j] = px
+            planes[i].y[j] = py
+            planes[i].z[j] = pz
+            planes[i].w[j] = pw
+            planes[i].ax[j] = ax
+            planes[i].ay[j] = ay
+            planes[i].az[j] = az
+        }
     }
+}
+
+@inline(always)
+func planeMargin(p: usize, group: usize, i: usize, x: f32, y: f32, z: f32) -> f32 {
+    let distance = planes[p].x[i] * x + planes[p].y[i] * y + planes[p].z[i] * z + planes[p].w[i]
+    let extent = planes[p].ax[i] * boxes[group].hx[i] + planes[p].ay[i] * boxes[group].hy[i] + planes[p].az[i] * boxes[group].hz[i]
+    return distance + extent
+}
+
+@inline(always)
+func smallerMargin(a: f32, b: f32) -> f32 {
+    var low = b
+    if a < b {
+        low = a
+    }
+    return low
 }
 
 func cullFour(group: usize, s1: f32, c1: f32, s2: f32, c2: f32) -> u32 {
     var x: [4]f32
     var y: [4]f32
     var z: [4]f32
+    var view: [4]f32
     var wave: [4]f32
-    // Starting at zero leaves a negative margin only for rejected boxes.
     var margin: [4]f32
     for i in 0..4 {
         let phase = boxes[group].phase[i]
@@ -112,46 +144,44 @@ func cullFour(group: usize, s1: f32, c1: f32, s2: f32, c2: f32) -> u32 {
         y[i] = boxes[group].y[i] + b * 1.5f32
         z[i] = boxes[group].z[i] + (a - b) * 1.75f32
         wave[i] = a
+        view[i] = viewZ[0] * x[i] + viewZ[1] * y[i] + viewZ[2] * z[i] + viewZ[3]
     }
-    for p in 0..6 {
-        let px = planes[p].x
-        let py = planes[p].y
-        let pz = planes[p].z
-        let pw = planes[p].w
-        let ax = planes[p].extent.x
-        let ay = planes[p].extent.y
-        let az = planes[p].extent.z
-        for i in 0..4 {
-            let distance = px * x[i] + py * y[i] + pz * z[i] + pw
-            let extent = ax * boxes[group].hx[i] + ay * boxes[group].hy[i] + az * boxes[group].hz[i]
-            let d = distance + extent
-            var low = margin[i]
-            if d < low {
-                low = d
-            }
-            margin[i] = low
-        }
+    // Pair opposite planes. A box touching a plane remains visible.
+    for i in 0..4 {
+        let left = planeMargin(0, group, i, x[i], y[i], z[i])
+        let right = planeMargin(1, group, i, x[i], y[i], z[i])
+        let bottom = planeMargin(2, group, i, x[i], y[i], z[i])
+        let top = planeMargin(3, group, i, x[i], y[i], z[i])
+        let near = planeMargin(4, group, i, x[i], y[i], z[i])
+        let far = planeMargin(5, group, i, x[i], y[i], z[i])
+        let sides = smallerMargin(left, right)
+        let vertical = smallerMargin(bottom, top)
+        let depth = smallerMargin(near, far)
+        margin[i] = smallerMargin(smallerMargin(sides, vertical), depth)
     }
     var mask: u32
+    var end = count
     for i in 0..4 {
         let id = group * 4 + i
         let k = Instances + id
         nodes[k][0] = x[i] - boxes[group].hx[i]
         nodes[k][1] = y[i] - boxes[group].hy[i]
         nodes[k][2] = z[i] - boxes[group].hz[i]
-        nodes[k][3] = id as f32
         nodes[k][4] = x[i] + boxes[group].hx[i]
         nodes[k][5] = y[i] + boxes[group].hy[i]
         nodes[k][6] = z[i] + boxes[group].hz[i]
-        nodes[k][7] = 1.0
         if margin[i] >= 0.0f32 {
-            let depth = -(viewZ[0] * x[i] + viewZ[1] * y[i] + viewZ[2] * z[i] + viewZ[3])
-            poses[id] = Pose.{ center: Point.{ x: x[i], y: y[i], z: z[i] }, wave: wave[i], depth: depth }
+            poses[id].center.x = x[i]
+            poses[id].center.y = y[i]
+            poses[id].center.z = z[i]
+            poses[id].wave = wave[i]
+            poses[id].depth = -view[i]
             mask |= 1u32 << i
-            visible[count] = id as u32
-            count += 1
+            visible[end] = id as u32
+            end += 1
         }
     }
+    count = end
     return mask
 }
 
@@ -171,9 +201,9 @@ func Cull(frame: u32) -> u32 {
         }
         masks[word] = mask
     }
-    var index = Instances
-    while index > 1 {
-        index -= 1
+    // Visit children before their parent, stopping at the root (node 1).
+    for offset in 1..Instances {
+        let index = Instances - offset
         let left = index * 2
         let right = left + 1
         // The fourth lane propagates the first leaf ID and leaf count.
@@ -191,4 +221,34 @@ func Cull(frame: u32) -> u32 {
         }
     }
     return count as u32
+}
+
+test "each plane keeps touching boxes and compacts visible lanes in order" {
+    Init(0)
+    // Use the last group so both the mask and leaf indices reach lane 3.
+    let group = Groups - 1
+    let first = Instances - 4
+    for i in 0..4 {
+        boxes[group].x[i] = (i as f32) - 3.0f32
+        boxes[group].hx[i] = 1.0
+    }
+    for p in 0..6 {
+        // Only this plane rejects boxes. Lane 2 touches x = 0.
+        for j in 0..6 {
+            planes[j] = Plane.{  }
+        }
+        for i in 0..4 {
+            planes[p].x[i] = 1.0
+            planes[p].ax[i] = 1.0
+        }
+        count = 1
+        visible[0] = 7
+        assert(cullFour(group, 0.0, 0.0, 0.0, 0.0) == 12)
+        assert(count == 3 && visible[0] == 7)
+        assert(visible[1] == (first + 2) as u32 && visible[2] == (first + 3) as u32)
+        // Even the rejected leaves must participate in the tree refit.
+        assert(nodes[Instances + first][0] == -4.0f32)
+        assert(nodes[Instances + first][3] == first as f32)
+        assert(nodes[NodeCount - 1][7] == 1.0f32)
+    }
 }
