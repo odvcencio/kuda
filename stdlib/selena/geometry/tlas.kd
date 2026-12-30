@@ -1,0 +1,468 @@
+// Two-Level Acceleration Structure (TLAS + BLAS instancing) over Kuda's
+// threaded BVHNode hierarchy with shutter-time motion-blur transform
+// interpolation, exact inverse-transpose normal transport, and Cryptomatte
+// objectId / primPath propagation. Zero heap allocation on trace paths.
+pkg std.selena
+
+import std.math as numeric
+
+// Row-major 4x4 affine transform matrix.
+struct TlasMat4 {
+    m: [16]f64,
+}
+
+struct BlasMesh {
+    points: []Vec3,
+    normals: []Vec3,
+    uvs: []Vec3,
+    indices: []u32,
+    nodes: []BVHNode,
+    order: []u32,
+    localBox: BVHBox,
+}
+
+struct TlasInstance {
+    blasIdx: usize,
+    xform0: TlasMat4,
+    invXform0: TlasMat4,
+    xform1: TlasMat4,
+    invXform1: TlasMat4,
+    materialId: u32,
+    objectId: u32,
+    primPath: str,
+    worldBox: BVHBox,
+}
+
+struct TlasHit {
+    hit: bool,
+    t: f64,
+    worldPos: Vec3,
+    geomNormal: Vec3,
+    shadingNormal: Vec3,
+    u: f64,
+    v: f64,
+    triIdx: usize,
+    instIdx: usize,
+    materialId: u32,
+    objectId: u32,
+    primPath: str,
+}
+
+@assert_fact(allocates == none)
+func TlasIdentity() -> TlasMat4 {
+    return TlasMat4.{ m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+@assert_fact(allocates == none)
+func TlasTranslate(v: Vec3) -> TlasMat4 {
+    return TlasMat4.{ m: [1.0, 0.0, 0.0, v.x, 0.0, 1.0, 0.0, v.y, 0.0, 0.0, 1.0, v.z, 0.0, 0.0, 0.0, 1.0] }
+}
+
+@assert_fact(allocates == none)
+func TlasScale(s: Vec3) -> TlasMat4 {
+    return TlasMat4.{ m: [s.x, 0.0, 0.0, 0.0, 0.0, s.y, 0.0, 0.0, 0.0, 0.0, s.z, 0.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+@assert_fact(allocates == none)
+func TlasRotateX(rad: f64) -> TlasMat4 {
+    let sc = numeric.SinCosF64(rad)
+    return TlasMat4.{ m: [1.0, 0.0, 0.0, 0.0, 0.0, sc.cos, -sc.sin, 0.0, 0.0, sc.sin, sc.cos, 0.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+@assert_fact(allocates == none)
+func TlasRotateY(rad: f64) -> TlasMat4 {
+    let sc = numeric.SinCosF64(rad)
+    return TlasMat4.{ m: [sc.cos, 0.0, sc.sin, 0.0, 0.0, 1.0, 0.0, 0.0, -sc.sin, 0.0, sc.cos, 0.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+@assert_fact(allocates == none)
+func TlasRotateZ(rad: f64) -> TlasMat4 {
+    let sc = numeric.SinCosF64(rad)
+    return TlasMat4.{ m: [sc.cos, -sc.sin, 0.0, 0.0, sc.sin, sc.cos, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+@assert_fact(allocates == none)
+func TlasMul(a: TlasMat4, b: TlasMat4) -> TlasMat4 {
+    var out: TlasMat4
+    for r in 0..4 {
+        for c in 0..4 {
+            out.m[r * 4 + c] = a.m[r * 4] * b.m[c] + a.m[r * 4 + 1] * b.m[4 + c] + a.m[r * 4 + 2] * b.m[8 + c] + a.m[r * 4 + 3] * b.m[12 + c]
+        }
+    }
+    return out
+}
+
+// Exact inverse of a row-major affine 4x4 matrix. Returns none if singular.
+@assert_fact(allocates == none)
+func TlasInvert(xf: TlasMat4) -> ?TlasMat4 {
+    let a00 = xf.m[0]
+    let a01 = xf.m[1]
+    let a02 = xf.m[2]
+    let tx = xf.m[3]
+    let a10 = xf.m[4]
+    let a11 = xf.m[5]
+    let a12 = xf.m[6]
+    let ty = xf.m[7]
+    let a20 = xf.m[8]
+    let a21 = xf.m[9]
+    let a22 = xf.m[10]
+    let tz = xf.m[11]
+    let c00 = a11 * a22 - a12 * a21
+    let c01 = a12 * a20 - a10 * a22
+    let c02 = a10 * a21 - a11 * a20
+    let det = a00 * c00 + a01 * c01 + a02 * c02
+    if math.abs(det) <= 1.0e-24 || !numeric.IsFiniteF64(det) {
+        return none
+    }
+    let inv = 1.0 / det
+    let r00 = c00 * inv
+    let r01 = (a02 * a21 - a01 * a22) * inv
+    let r02 = (a01 * a12 - a02 * a11) * inv
+    let r10 = c01 * inv
+    let r11 = (a00 * a22 - a02 * a20) * inv
+    let r12 = (a02 * a10 - a00 * a12) * inv
+    let r20 = c02 * inv
+    let r21 = (a01 * a20 - a00 * a21) * inv
+    let r22 = (a00 * a11 - a01 * a10) * inv
+    let itx = -(r00 * tx + r01 * ty + r02 * tz)
+    let ity = -(r10 * tx + r11 * ty + r12 * tz)
+    let itz = -(r20 * tx + r21 * ty + r22 * tz)
+    if !numeric.IsFiniteF64(r00) || !numeric.IsFiniteF64(r01) || !numeric.IsFiniteF64(r02) || !numeric.IsFiniteF64(r10) || !numeric.IsFiniteF64(r11) || !numeric.IsFiniteF64(r12) || !numeric.IsFiniteF64(r20) || !numeric.IsFiniteF64(r21) || !numeric.IsFiniteF64(r22) || !numeric.IsFiniteF64(itx) || !numeric.IsFiniteF64(ity) || !numeric.IsFiniteF64(itz) {
+        return none
+    }
+    return some(TlasMat4.{ m: [r00, r01, r02, itx, r10, r11, r12, ity, r20, r21, r22, itz, 0.0, 0.0, 0.0, 1.0] })
+}
+
+@assert_fact(allocates == none)
+func TlasLerp(a: TlasMat4, b: TlasMat4, t: f64) -> TlasMat4 {
+    let s = numeric.SaturateF64(t)
+    let o = 1.0 - s
+    var out: TlasMat4
+    for i in 0..16 {
+        out.m[i] = a.m[i] * o + b.m[i] * s
+    }
+    return out
+}
+
+@assert_fact(allocates == none)
+func tlasMatEqual(a: &TlasMat4, b: &TlasMat4) -> bool {
+    for i in 0..16 {
+        if a.m[i] != b.m[i] {
+            return false
+        }
+    }
+    return true
+}
+
+@assert_fact(allocates == none)
+func TlasTransformPoint(xf: &TlasMat4, p: Vec3) -> Vec3 {
+    return Vec3.{ x: xf.m[0] * p.x + xf.m[1] * p.y + xf.m[2] * p.z + xf.m[3], y: xf.m[4] * p.x + xf.m[5] * p.y + xf.m[6] * p.z + xf.m[7], z: xf.m[8] * p.x + xf.m[9] * p.y + xf.m[10] * p.z + xf.m[11] }
+}
+
+@assert_fact(allocates == none)
+func TlasTransformVector(xf: &TlasMat4, v: Vec3) -> Vec3 {
+    return Vec3.{ x: xf.m[0] * v.x + xf.m[1] * v.y + xf.m[2] * v.z, y: xf.m[4] * v.x + xf.m[5] * v.y + xf.m[6] * v.z, z: xf.m[8] * v.x + xf.m[9] * v.y + xf.m[10] * v.z }
+}
+
+// Inverse-transpose normal transform using the inverse matrix directly.
+@assert_fact(allocates == none)
+func TlasTransformNormal(invXf: &TlasMat4, n: Vec3) -> Vec3 {
+    let w = Vec3.{ x: invXf.m[0] * n.x + invXf.m[4] * n.y + invXf.m[8] * n.z, y: invXf.m[1] * n.x + invXf.m[5] * n.y + invXf.m[9] * n.z, z: invXf.m[2] * n.x + invXf.m[6] * n.y + invXf.m[10] * n.z }
+    return vecUnit(w)
+}
+
+@assert_fact(allocates == none)
+func TlasTransformBox(xf: &TlasMat4, box: BVHBox) -> BVHBox {
+    var lo = TlasTransformPoint(xf, Vec3.{ x: box.lo.x, y: box.lo.y, z: box.lo.z })
+    var hi = lo
+    for mask in 1..8 {
+        let cx = if (mask & 1) != 0 {
+            box.hi.x
+        } else {
+            box.lo.x
+        }
+        let cy = if (mask & 2) != 0 {
+            box.hi.y
+        } else {
+            box.lo.y
+        }
+        let cz = if (mask & 4) != 0 {
+            box.hi.z
+        } else {
+            box.lo.z
+        }
+        let p = TlasTransformPoint(xf, Vec3.{ x: cx, y: cy, z: cz })
+        lo = bvhMin(lo, p)
+        hi = bvhMax(hi, p)
+    }
+    return BVHBox.{ lo: lo, hi: hi }
+}
+
+// Construct a BlasMesh wrapper referencing an already-built triangle BVH.
+@assert_fact(allocates == none)
+func MakeBlasMesh(points: []Vec3, normals: []Vec3, uvs: []Vec3, indices: []u32, nodes: []BVHNode, order: []u32) -> BlasMesh {
+    var box = BVHBox.{  }
+    if nodes.len > 0 {
+        box = BVHBox.{ lo: nodes[0].lo, hi: nodes[0].hi }
+    }
+    return BlasMesh.{ points: points, normals: normals, uvs: uvs, indices: indices, nodes: nodes, order: order, localBox: box }
+}
+
+// Construct a static or motion-blurred TlasInstance with conservative world bounds.
+// Shutter-time motion uses linear affine matrix interpolation (TlasLerp), which
+// is exact for pure translation and small rotations; for large rigid rotations
+// (e.g. 180 deg) whose midpoint affine blend becomes singular, TraceTlas and
+// AnyTlas safely skip the singular instance instead of fabricating an inverse.
+@assert_fact(allocates == none)
+func MakeTlasInstance(blasIdx: usize, localBox: BVHBox, xform0: TlasMat4, xform1: TlasMat4, materialId: u32, objectId: u32, primPath: str) -> ?TlasInstance {
+    let inv0 = TlasInvert(xform0)
+    guard inv0.has_val else {
+        return none
+    }
+    let inv1 = TlasInvert(xform1)
+    guard inv1.has_val else {
+        return none
+    }
+    let b0 = TlasTransformBox(&xform0, localBox)
+    let b1 = TlasTransformBox(&xform1, localBox)
+    let worldBox = BVHBox.{ lo: bvhMin(b0.lo, b1.lo), hi: bvhMax(b0.hi, b1.hi) }
+    return some(TlasInstance.{ blasIdx: blasIdx, xform0: xform0, invXform0: inv0.val, xform1: xform1, invXform1: inv1.val, materialId: materialId, objectId: objectId, primPath: primPath, worldBox: worldBox })
+}
+
+@assert_fact(allocates == none)
+func tlasSplit(mut order: []mut u32, boxes: []BVHNode, centers: BVHBox, span: f64) -> usize {
+    return bvhSplit(order, boxes, centers, span)
+}
+
+// Build a threaded SAH TLAS over `instances` using Kuda's existing BVHNode
+// representation. Reserve 2*N-1 nodes and N order slots. Returns live node count.
+@assert_fact(allocates == none)
+func BuildTlas(instances: []TlasInstance, mut nodes: []mut BVHNode, mut order: []mut u32) -> usize {
+    let n = instances.len
+    if n == 0 || order.len < n || nodes.len < 2 * n - 1 {
+        return 0
+    }
+    for i in 0..n {
+        order[i] = i as u32
+    }
+    var stack: [64]BVHWork
+    stack[0] = BVHWork.{ end: n }
+    var top: usize = 1
+    var used: usize = 0
+    while top > 0 {
+        top -= 1
+        let task = stack[top]
+        let count = task.end - task.first
+        var bounds: BVHBin
+        var centers: BVHBox
+        for j in 0..count {
+            let box = instances[order[task.first + j] as usize].worldBox
+            bvhInclude(&mut bounds, box, 1)
+            if count > 4 {
+                nodes[used + j].lo = box.lo
+                nodes[used + j].hi = box.hi
+                let c = cageMidpoint(box.lo, box.hi)
+                if j == 0 {
+                    centers = BVHBox.{ lo: c, hi: c }
+                }
+                centers.lo = bvhMin(centers.lo, c)
+                centers.hi = bvhMax(centers.hi, c)
+            }
+        }
+        var node = BVHNode.{ lo: bounds.box.lo, hi: bounds.box.hi }
+        if count <= 4 {
+            node.first = task.first as u32
+            node.count = count as u32
+            node.skip = (used + 1) as u32
+        } else {
+            let size = vecAdd(node.hi, node.lo, -1.0)
+            let span = math.max(size.x, math.max(size.y, size.z))
+            var left = count / 2
+            if task.depth < 32 && span > 0.0 && numeric.IsFiniteF64(span) {
+                left = tlasSplit(order[task.first..task.end], nodes[used..used + count], centers, span)
+            }
+            let mid = task.first + left
+            stack[top] = BVHWork.{ first: mid, end: task.end, depth: task.depth + 1 }
+            stack[top + 1] = BVHWork.{ first: task.first, end: mid, depth: task.depth + 1 }
+            top += 2
+        }
+        nodes[used] = node
+        used += 1
+    }
+    for j in 0..used {
+        let i = used - 1 - j
+        if nodes[i].count == 0 {
+            let right = nodes[i + 1].skip as usize
+            nodes[i].skip = nodes[right].skip
+        }
+    }
+    return used
+}
+
+struct tlasResolvedXform {
+    xf: TlasMat4,
+    invXf: TlasMat4,
+    valid: bool,
+}
+
+// Resolve affine transform and exact inverse at shutter time t in [0, 1].
+// Returns valid == false when linear interpolation yields a singular matrix
+// (e.g. 180-degree rigid rotation at t = 0.5). Callers must skip invalid
+// entries rather than lerping endpoint inverses.
+@assert_fact(allocates == none)
+func tlasResolveXforms(inst: &TlasInstance, t: f64) -> tlasResolvedXform {
+    if t <= 0.0 || tlasMatEqual(&inst.xform0, &inst.xform1) {
+        return tlasResolvedXform.{ xf: inst.xform0, invXf: inst.invXform0, valid: true }
+    }
+    if t >= 1.0 {
+        return tlasResolvedXform.{ xf: inst.xform1, invXf: inst.invXform1, valid: true }
+    }
+    let xf = TlasLerp(inst.xform0, inst.xform1, t)
+    let invOpt = TlasInvert(xf)
+    if invOpt.has_val {
+        return tlasResolvedXform.{ xf: xf, invXf: invOpt.val, valid: true }
+    }
+    return tlasResolvedXform.{ valid: false }
+}
+
+// Trace a world-space ray through the two-level hierarchy at shutter `time` in
+// [0, 1]. Leaves local ray direction unnormalized so t matches world space.
+@assert_fact(allocates == none)
+func TraceTlas(tlasNodes: []BVHNode, order: []u32, instances: []TlasInstance, blasList: []BlasMesh, orig: Vec3, dir: Vec3, tMin: f64, tMax: f64, time: f64) -> TlasHit {
+    if tlasNodes.len == 0 || (tlasNodes[0].skip as usize) != tlasNodes.len || order.len != instances.len || !vecFinite(orig) || !vecFinite(dir) || (dir.x == 0.0 && dir.y == 0.0 && dir.z == 0.0) || !numeric.IsFiniteF64(tMin) || !(tMin >= 0.0 && tMax >= tMin) {
+        return TlasHit.{  }
+    }
+    let tShutter = numeric.SaturateF64(time)
+    let worldRay = BVHRay.{ origin: orig, direction: dir, tMin: tMin, tMax: tMax }
+    var limit = tMax
+    var best: TlasHit
+    var i: usize = 0
+    while i < tlasNodes.len {
+        let node = tlasNodes[i]
+        let next = node.skip as usize
+        if next <= i || next > tlasNodes.len {
+            return TlasHit.{  }
+        }
+        if !bvhVisible(&node, &worldRay, limit) {
+            i = next
+            continue
+        }
+        i += 1
+        let count = node.count as usize
+        if count == 0 {
+            continue
+        }
+        let first = node.first as usize
+        if count > 4 || first > order.len || count > order.len - first {
+            return TlasHit.{  }
+        }
+        for slot in first..(first + count) {
+            let instIdx = order[slot] as usize
+            if instIdx >= instances.len {
+                continue
+            }
+            let inst = &instances[instIdx]
+            if inst.blasIdx >= blasList.len {
+                continue
+            }
+            let blas = &blasList[inst.blasIdx]
+            let resolved = tlasResolveXforms(inst, tShutter)
+            if !resolved.valid {
+                continue
+            }
+            let invXf = resolved.invXf
+            let localOrig = TlasTransformPoint(&invXf, orig)
+            let localDir = TlasTransformVector(&invXf, dir)
+            let localRay = BVHRay.{ origin: localOrig, direction: localDir, tMin: tMin, tMax: limit }
+            let hit = ClosestBVH(blas.points, blas.indices, blas.nodes, blas.order, localRay)
+            if !hit.valid || hit.t < tMin || hit.t > limit {
+                continue
+            }
+            if best.hit && hit.t == limit && instIdx >= best.instIdx {
+                continue
+            }
+            let face = hit.face
+            let ia = blas.indices[3 * face] as usize
+            let ib = blas.indices[3 * face + 1] as usize
+            let ic = blas.indices[3 * face + 2] as usize
+            let pa = blas.points[ia]
+            let pb = blas.points[ib]
+            let pc = blas.points[ic]
+            let localNg = vecCross(vecAdd(pb, pa, -1.0), vecAdd(pc, pa, -1.0))
+            let worldNg = TlasTransformNormal(&invXf, localNg)
+            var worldNs = worldNg
+            let w = hit.weights
+            if blas.normals.len == blas.points.len {
+                let localNs = Vec3.{ x: blas.normals[ia].x * w.x + blas.normals[ib].x * w.y + blas.normals[ic].x * w.z, y: blas.normals[ia].y * w.x + blas.normals[ib].y * w.y + blas.normals[ic].y * w.z, z: blas.normals[ia].z * w.x + blas.normals[ib].z * w.y + blas.normals[ic].z * w.z }
+                let ns = TlasTransformNormal(&invXf, localNs)
+                if vecLength2(ns) > 1.0e-12 {
+                    worldNs = ns
+                }
+            }
+            var u = w.y
+            var v = w.z
+            if blas.uvs.len == blas.points.len {
+                u = blas.uvs[ia].x * w.x + blas.uvs[ib].x * w.y + blas.uvs[ic].x * w.z
+                v = blas.uvs[ia].y * w.x + blas.uvs[ib].y * w.y + blas.uvs[ic].y * w.z
+            }
+            let worldPos = vecAdd(orig, dir, hit.t)
+            best = TlasHit.{ hit: true, t: hit.t, worldPos: worldPos, geomNormal: worldNg, shadingNormal: worldNs, u: u, v: v, triIdx: face, instIdx: instIdx, materialId: inst.materialId, objectId: inst.objectId, primPath: inst.primPath }
+            limit = hit.t
+        }
+    }
+    return best
+}
+
+// Fast bounded visibility query for shadow rays at shutter `time` in [0, 1].
+@assert_fact(allocates == none)
+func AnyTlas(tlasNodes: []BVHNode, order: []u32, instances: []TlasInstance, blasList: []BlasMesh, orig: Vec3, dir: Vec3, tMin: f64, tMax: f64, time: f64) -> bool {
+    if tlasNodes.len == 0 || (tlasNodes[0].skip as usize) != tlasNodes.len || order.len != instances.len || !vecFinite(orig) || !vecFinite(dir) || (dir.x == 0.0 && dir.y == 0.0 && dir.z == 0.0) || !numeric.IsFiniteF64(tMin) || !(tMin >= 0.0 && tMax >= tMin) {
+        return false
+    }
+    let tShutter = numeric.SaturateF64(time)
+    let worldRay = BVHRay.{ origin: orig, direction: dir, tMin: tMin, tMax: tMax }
+    var i: usize = 0
+    while i < tlasNodes.len {
+        let node = tlasNodes[i]
+        let next = node.skip as usize
+        if next <= i || next > tlasNodes.len {
+            return false
+        }
+        if !bvhVisible(&node, &worldRay, tMax) {
+            i = next
+            continue
+        }
+        i += 1
+        let count = node.count as usize
+        if count == 0 {
+            continue
+        }
+        let first = node.first as usize
+        if count > 4 || first > order.len || count > order.len - first {
+            return false
+        }
+        for slot in first..(first + count) {
+            let instIdx = order[slot] as usize
+            if instIdx >= instances.len {
+                continue
+            }
+            let inst = &instances[instIdx]
+            if inst.blasIdx >= blasList.len {
+                continue
+            }
+            let blas = &blasList[inst.blasIdx]
+            let resolved = tlasResolveXforms(inst, tShutter)
+            if !resolved.valid {
+                continue
+            }
+            let invXf = resolved.invXf
+            let localOrig = TlasTransformPoint(&invXf, orig)
+            let localDir = TlasTransformVector(&invXf, dir)
+            let localRay = BVHRay.{ origin: localOrig, direction: localDir, tMin: tMin, tMax: tMax }
+            if AnyBVH(blas.points, blas.indices, blas.nodes, blas.order, localRay) {
+                return true
+            }
+        }
+    }
+    return false
+}

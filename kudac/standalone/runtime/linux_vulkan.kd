@@ -1,0 +1,650 @@
+pkg system
+
+// Pure-Kuda Linux/amd64 Vulkan compute runtime.
+// Overrides system.kd's gpu_dispatch when /gpu:rw or /gpu:ctl is declared.
+// Non-SPIR-V sources (such as Metal text) return 2 (ComputeUnsupported).
+const (
+    VK_LOCAL_ERROR_DEVICE_LOST: i32 = -4
+    VK_LOCAL_ACCESS_HOST_READ_BIT: u32 = 0x00002000
+    VK_LOCAL_PIPELINE_STAGE_HOST_BIT: u32 = 0x00004000
+    VK_LOCAL_PROP_OFF_MAX_STORAGE_BUFFER_RANGE: usize = 324
+    VK_LOCAL_PROP_OFF_MAX_PER_STAGE_STORAGE_BUFFERS: usize = 372
+    VK_LOCAL_PROP_OFF_MAX_COMPUTE_WORK_GROUP_COUNT_X: usize = 516
+)
+
+func vkShapeValid(bytes: usize, stride: usize) -> bool {
+    if stride != 4 && stride != 8 && stride != 16 && stride != 48 && stride != 64 {
+        return false
+    }
+    return bytes > 0 && bytes % stride == 0 && bytes / stride <= 0xffffffff
+}
+
+func vkIsSpirv(data: []u8) -> bool {
+    return data.len >= 20 && data.len % 4 == 0 && vkGetU32(data, 0) == SPIRV_MAGIC
+}
+
+func vkAsciiLower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 {
+        return c + 32
+    }
+    return c
+}
+
+func vkContainsLower(hay: []u8, needle: str) -> bool {
+    let nb = needle.bytes()
+    if nb.len == 0 || nb.len > hay.len {
+        return false
+    }
+    var i: usize = 0
+    while i + nb.len <= hay.len {
+        var matched = true
+        for j in 0..nb.len {
+            if vkAsciiLower(hay[i + j]) != vkAsciiLower(nb[j]) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func vkDeviceScore(props: []u8, mode: str) -> i32 {
+    let devType = vkGetU32(props, 16)
+    var nameLen: usize = 0
+    while nameLen < 256 && props[20 + nameLen] != 0 {
+        nameLen += 1
+    }
+    let name = props[20..20 + nameLen]
+    let isSoft = devType == VK_PHYSICAL_DEVICE_TYPE_CPU || vkContainsLower(name, "llvmpipe") || vkContainsLower(name, "lavapipe") || vkContainsLower(name, "swiftshader")
+    if mode == "llvmpipe" || mode == "cpu" {
+        if vkContainsLower(name, "llvmpipe") || vkContainsLower(name, "lavapipe") {
+            return 100
+        }
+        if isSoft {
+            return 50
+        }
+        return -1
+    }
+    if mode == "gpu" || mode == "discrete" {
+        if isSoft {
+            return -1
+        }
+        if devType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU {
+            return 100
+        }
+        if devType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU {
+            return 80
+        }
+        if devType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU {
+            return 60
+        }
+        return -1
+    }
+    if devType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU {
+        return 100
+    }
+    if devType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU {
+        return 80
+    }
+    if devType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU {
+        return 60
+    }
+    if devType == VK_PHYSICAL_DEVICE_TYPE_CPU {
+        return 40
+    }
+    return 10
+}
+
+func vkFindComputeQueue(procs: &VkProcs, phys: usize) -> i32 {
+    var count: [4]u8
+    vkZero(count[..])
+    vkCall3(procs.getPhysicalDeviceQueueFamilyProperties, phys, (&count[0]) as usize, 0)
+    var n = vkGetU32(count[..], 0) as usize
+    if n == 0 {
+        return -1
+    }
+    if n > 32 {
+        n = 32
+    }
+    vkPutU32(count[..], 0, n as u32)
+    var qprops: [768]u8
+    vkZero(qprops[..])
+    vkCall3(procs.getPhysicalDeviceQueueFamilyProperties, phys, (&count[0]) as usize, (&qprops[0]) as usize)
+    let got = vkGetU32(count[..], 0) as usize
+    for i in 0..got {
+        let flags = vkGetU32(qprops[..], i * 24)
+        let qcount = vkGetU32(qprops[..], i * 24 + 4)
+        if qcount > 0 && (flags & VK_QUEUE_COMPUTE_BIT) != 0 {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+func vkFindMemoryType(memProps: []u8, typeBits: u32, required: u32) -> i32 {
+    var count = vkGetU32(memProps, 0) as usize
+    if count > 32 {
+        count = 32
+    }
+    for i in 0..count {
+        let bit = 1u32 << (i as u32)
+        if (typeBits & bit) != 0 {
+            let flags = vkGetU32(memProps, 4 + i * 8)
+            if (flags & required) == required {
+                return i as i32
+            }
+        }
+    }
+    return -1
+}
+
+func vkDestroyBuffers(procs: &VkProcs, device: usize, buffers: []usize, memories: []usize, mapped: []usize) {
+    for i in 0..buffers.len {
+        if mapped[i] != 0 && memories[i] != 0 {
+            vkCall2(procs.unmapMemory, device, memories[i])
+        }
+        if buffers[i] != 0 {
+            vkCall3(procs.destroyBuffer, device, buffers[i], 0)
+        }
+        if memories[i] != 0 {
+            vkCall3(procs.freeMemory, device, memories[i], 0)
+        }
+    }
+}
+
+func vkCreateStorageBuffer(procs: &VkProcs, device: usize, memProps: []u8, src: []u8, outBuf: &mut usize, outMem: &mut usize, outMap: &mut usize) -> bool {
+    var bci: [56]u8
+    vkZero(bci[..])
+    vkPutU32(bci[..], 0, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
+    vkPutU64(bci[..], 24, src.len as u64)
+    vkPutU32(bci[..], 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
+    vkPutU32(bci[..], 36, VK_SHARING_MODE_EXCLUSIVE)
+    var handle: [8]u8
+    vkZero(handle[..])
+    let rcBuf = vkCall4(procs.createBuffer, device, (&bci[0]) as usize, 0, (&handle[0]) as usize) as i32
+    if rcBuf != VK_SUCCESS {
+        return false
+    }
+    let buf = vkGetU64(handle[..], 0) as usize
+    * outBuf = buf
+    var req: [24]u8
+    vkZero(req[..])
+    vkCall3(procs.getBufferMemoryRequirements, device, buf, (&req[0]) as usize)
+    let allocSize = vkGetU64(req[..], 0)
+    let typeBits = vkGetU32(req[..], 16)
+    let memIdx = vkFindMemoryType(memProps, typeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+    if memIdx < 0 {
+        return false
+    }
+    var mai: [32]u8
+    vkZero(mai[..])
+    vkPutU32(mai[..], 0, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
+    vkPutU64(mai[..], 16, allocSize)
+    vkPutU32(mai[..], 24, memIdx as u32)
+    vkZero(handle[..])
+    let rcMem = vkCall4(procs.allocateMemory, device, (&mai[0]) as usize, 0, (&handle[0]) as usize) as i32
+    if rcMem != VK_SUCCESS {
+        return false
+    }
+    let mem = vkGetU64(handle[..], 0) as usize
+    * outMem = mem
+    let rcBind = vkCall4(procs.bindBufferMemory, device, buf, mem, 0) as i32
+    if rcBind != VK_SUCCESS {
+        return false
+    }
+    vkZero(handle[..])
+    let rcMap = vkCall6(procs.mapMemory, device, mem, 0, src.len as u64, 0, (&handle[0]) as usize) as i32
+    if rcMap != VK_SUCCESS {
+        return false
+    }
+    let ptr = vkGetU64(handle[..], 0) as usize
+    if ptr == 0 {
+        return false
+    }
+    * outMap = ptr
+    let _copied = tryForwardCopy(ptr, (&src[0]) as usize, src.len)
+    return true
+}
+
+func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, strides: []usize, groups: usize, width: usize, repeats: usize) -> i32 {
+    if !vkIsSpirv(spv) || entry.len == 0 || inputs.len > 7 || strides.len != inputs.len + 1 {
+        return 1
+    }
+    if groups == 0 || groups > 0xffffffff || width == 0 || width > 1024 || repeats == 0 || repeats > 65535 {
+        return 1
+    }
+    if !vkShapeValid(out.len, strides[inputs.len]) {
+        return 1
+    }
+    for i in 0..inputs.len {
+        if !vkShapeValid(inputs[i].len, strides[i]) {
+            return 1
+        }
+    }
+    var entryBuf: [128]u8
+    let entryPtr = copyPath(entry, entryBuf[..])
+    if entryPtr.err != 0 {
+        return 1
+    }
+    let gipa = vkGetProcAddrSlot()
+    if gipa == 0 {
+        return 2
+    }
+    var procs: VkProcs
+    if !vkLoadGlobalProcs(gipa, &mut procs) {
+        return 2
+    }
+    var appName: [16]u8
+    let appNamePtr = copyPath("kuda", appName[..])
+    if appNamePtr.err != 0 {
+        return 3
+    }
+    var appInfo: [48]u8
+    vkZero(appInfo[..])
+    vkPutU32(appInfo[..], 0, VK_STRUCTURE_TYPE_APPLICATION_INFO)
+    vkPutU64(appInfo[..], 16, appNamePtr.val as u64)
+    vkPutU64(appInfo[..], 32, appNamePtr.val as u64)
+    vkPutU32(appInfo[..], 44, VK_API_VERSION_1_2)
+    var ici: [64]u8
+    vkZero(ici[..])
+    vkPutU32(ici[..], 0, VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO)
+    vkPutU64(ici[..], 24, ((&appInfo[0]) as usize) as u64)
+    var handle: [8]u8
+    vkZero(handle[..])
+    let rcInst = vkCall3(procs.createInstance, (&ici[0]) as usize, 0, (&handle[0]) as usize) as i32
+    if rcInst != VK_SUCCESS {
+        return 3
+    }
+    let instance = vkGetU64(handle[..], 0) as usize
+    if instance == 0 {
+        return 3
+    }
+    // Guards teardown: stays true until queueSubmit succeeds; restored to true
+    // only after queueWaitIdle returns VK_SUCCESS or VK_ERROR_DEVICE_LOST.
+    var canDestroy = true
+    defer {
+        if canDestroy && procs.destroyInstance != 0 {
+            vkCall2(procs.destroyInstance, instance, 0)
+        }
+    }
+    if !vkLoadInstanceProcs(instance, &mut procs) {
+        return 3
+    }
+    var countBuf: [4]u8
+    vkZero(countBuf[..])
+    let rcCnt = vkCall3(procs.enumeratePhysicalDevices, instance, (&countBuf[0]) as usize, 0) as i32
+    if rcCnt != VK_SUCCESS {
+        return 3
+    }
+    var devCount = vkGetU32(countBuf[..], 0) as usize
+    if devCount == 0 {
+        return 3
+    }
+    if devCount > 16 {
+        devCount = 16
+    }
+    vkPutU32(countBuf[..], 0, devCount as u32)
+    var devs: [128]u8
+    vkZero(devs[..])
+    let rcEnum = vkCall3(procs.enumeratePhysicalDevices, instance, (&countBuf[0]) as usize, (&devs[0]) as usize) as i32
+    if rcEnum != VK_SUCCESS {
+        return 3
+    }
+    devCount = vkGetU32(countBuf[..], 0) as usize
+    let mode = os_env("KUDA_VULKAN_DEVICE") ?? ""
+    var chosenPhys: usize = 0
+    var chosenQueue: i32 = -1
+    var bestScore: i32 = -1
+    var chosenMaxGroupsX: u32 = 0
+    var chosenMaxStorageBufs: u32 = 0
+    var chosenMaxStorageRange: u32 = 0
+    var props: [1024]u8
+    for i in 0..devCount {
+        let phys = vkGetU64(devs[..], i * 8) as usize
+        if phys == 0 {
+            continue
+        }
+        vkZero(props[..])
+        vkCall2(procs.getPhysicalDeviceProperties, phys, (&props[0]) as usize)
+        let score = vkDeviceScore(props[..], mode)
+        if score <= bestScore {
+            continue
+        }
+        let qf = vkFindComputeQueue(&procs, phys)
+        if qf >= 0 {
+            chosenPhys = phys
+            chosenQueue = qf
+            bestScore = score
+            chosenMaxStorageRange = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_STORAGE_BUFFER_RANGE)
+            chosenMaxStorageBufs = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_PER_STAGE_STORAGE_BUFFERS)
+            chosenMaxGroupsX = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_COMPUTE_WORK_GROUP_COUNT_X)
+        }
+    }
+    if chosenPhys == 0 || chosenQueue < 0 {
+        return 3
+    }
+    // Validate dispatch, descriptor count, and buffer sizes against device limits.
+    let bindingCount = inputs.len + 1
+    if groups > (chosenMaxGroupsX as usize) || bindingCount > (chosenMaxStorageBufs as usize) {
+        return 1
+    }
+    if out.len > (chosenMaxStorageRange as usize) {
+        return 1
+    }
+    for i in 0..inputs.len {
+        if inputs[i].len > (chosenMaxStorageRange as usize) {
+            return 1
+        }
+    }
+    var memProps: [1024]u8
+    vkZero(memProps[..])
+    vkCall2(procs.getPhysicalDeviceMemoryProperties, chosenPhys, (&memProps[0]) as usize)
+    var prio: [4]u8
+    vkPutU32(prio[..], 0, 0x3f800000u32) // 1.0f
+    var qci: [40]u8
+    vkZero(qci[..])
+    vkPutU32(qci[..], 0, VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)
+    vkPutU32(qci[..], 20, chosenQueue as u32)
+    vkPutU32(qci[..], 24, 1)
+    vkPutU64(qci[..], 32, ((&prio[0]) as usize) as u64)
+    var dci: [72]u8
+    vkZero(dci[..])
+    vkPutU32(dci[..], 0, VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)
+    vkPutU32(dci[..], 20, 1)
+    vkPutU64(dci[..], 24, ((&qci[0]) as usize) as u64)
+    vkZero(handle[..])
+    let rcDev = vkCall4(procs.createDevice, chosenPhys, (&dci[0]) as usize, 0, (&handle[0]) as usize) as i32
+    if rcDev != VK_SUCCESS {
+        return 3
+    }
+    let device = vkGetU64(handle[..], 0) as usize
+    if device == 0 {
+        return 3
+    }
+    let devProcsLoaded = vkLoadDeviceProcs(device, &mut procs)
+    defer {
+        if canDestroy && procs.destroyDevice != 0 {
+            vkCall2(procs.destroyDevice, device, 0)
+        }
+    }
+    if !devProcsLoaded {
+        return 3
+    }
+    vkZero(handle[..])
+    vkCall4(procs.getDeviceQueue, device, chosenQueue as usize, 0, (&handle[0]) as usize)
+    let queue = vkGetU64(handle[..], 0) as usize
+    if queue == 0 {
+        return 3
+    }
+    // Create shader module, ensuring pCode is 4-byte aligned.
+    var codePtr = (&spv[0]) as usize
+    var alignedSpvAddr: usize = 0
+    if (codePtr & 3) != 0 {
+        // mmap anonymous returns a page-aligned (4096-byte aligned) mapping.
+        let addr = sys(9, 0, spv.len, 3, 0x22, VK_WHOLE_SIZE as usize, 0)
+        if addr < 0 {
+            return 4
+        }
+        alignedSpvAddr = addr as usize
+        let _spvCopied = tryForwardCopy(alignedSpvAddr, codePtr, spv.len)
+        codePtr = alignedSpvAddr
+    }
+    var smci: [40]u8
+    vkZero(smci[..])
+    vkPutU32(smci[..], 0, VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO)
+    vkPutU64(smci[..], 24, spv.len as u64)
+    vkPutU64(smci[..], 32, codePtr as u64)
+    vkZero(handle[..])
+    let rcShader = vkCall4(procs.createShaderModule, device, (&smci[0]) as usize, 0, (&handle[0]) as usize) as i32
+    if alignedSpvAddr != 0 {
+        sys(11, alignedSpvAddr, spv.len, 0, 0, 0, 0)
+    }
+    if rcShader != VK_SUCCESS {
+        return 4
+    }
+    let shaderMod = vkGetU64(handle[..], 0) as usize
+    defer {
+        if canDestroy {
+            vkCall3(procs.destroyShaderModule, device, shaderMod, 0)
+        }
+    }
+    // Descriptor set layout (binding 0..bindingCount-1 storage buffers).
+    var bindings: [192]u8 // 8 * 24 bytes
+    vkZero(bindings[..])
+    for i in 0..bindingCount {
+        let off = i * 24
+        vkPutU32(bindings[..], off, i as u32)
+        vkPutU32(bindings[..], off + 4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        vkPutU32(bindings[..], off + 8, 1)
+        vkPutU32(bindings[..], off + 12, VK_SHADER_STAGE_COMPUTE_BIT)
+    }
+    var dslci: [32]u8
+    vkZero(dslci[..])
+    vkPutU32(dslci[..], 0, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO)
+    vkPutU32(dslci[..], 20, bindingCount as u32)
+    vkPutU64(dslci[..], 24, ((&bindings[0]) as usize) as u64)
+    vkZero(handle[..])
+    let rcDsl = vkCall4(procs.createDescriptorSetLayout, device, (&dslci[0]) as usize, 0, (&handle[0]) as usize) as i32
+    if rcDsl != VK_SUCCESS {
+        return 5
+    }
+    let setLayout = vkGetU64(handle[..], 0) as usize
+    defer {
+        if canDestroy {
+            vkCall3(procs.destroyDescriptorSetLayout, device, setLayout, 0)
+        }
+    }
+    var setLayoutArr: [8]u8
+    vkPutU64(setLayoutArr[..], 0, setLayout as u64)
+    var plci: [48]u8
+    vkZero(plci[..])
+    vkPutU32(plci[..], 0, VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO)
+    vkPutU32(plci[..], 20, 1)
+    vkPutU64(plci[..], 24, ((&setLayoutArr[0]) as usize) as u64)
+    vkZero(handle[..])
+    let rcPl = vkCall4(procs.createPipelineLayout, device, (&plci[0]) as usize, 0, (&handle[0]) as usize) as i32
+    if rcPl != VK_SUCCESS {
+        return 5
+    }
+    let pipeLayout = vkGetU64(handle[..], 0) as usize
+    defer {
+        if canDestroy {
+            vkCall3(procs.destroyPipelineLayout, device, pipeLayout, 0)
+        }
+    }
+    var cpci: [96]u8
+    vkZero(cpci[..])
+    vkPutU32(cpci[..], 0, VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO)
+    // Embedded VkPipelineShaderStageCreateInfo at offset 24
+    vkPutU32(cpci[..], 24, VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)
+    vkPutU32(cpci[..], 44, VK_SHADER_STAGE_COMPUTE_BIT)
+    vkPutU64(cpci[..], 48, shaderMod as u64)
+    vkPutU64(cpci[..], 56, entryPtr.val as u64)
+    vkPutU64(cpci[..], 72, pipeLayout as u64)
+    vkPutU32(cpci[..], 88, 0xffffffffu32)
+    vkZero(handle[..])
+    let rcPipe = vkCall6(procs.createComputePipelines, device, 0, 1, (&cpci[0]) as usize, 0, (&handle[0]) as usize) as i32
+    if rcPipe != VK_SUCCESS {
+        return 5
+    }
+    let pipeline = vkGetU64(handle[..], 0) as usize
+    defer {
+        if canDestroy {
+            vkCall3(procs.destroyPipeline, device, pipeline, 0)
+        }
+    }
+    // Allocate and upload host-visible coherent storage buffers (output last).
+    var buffers: [8]usize
+    var memories: [8]usize
+    var mapped: [8]usize
+    var sizes: [8]u64
+    defer {
+        if canDestroy {
+            vkDestroyBuffers(&procs, device, buffers[0..bindingCount], memories[0..bindingCount], mapped[0..bindingCount])
+        }
+    }
+    for i in 0..bindingCount {
+        var bytes: []u8 = out
+        if i < inputs.len {
+            bytes = inputs[i]
+        }
+        sizes[i] = bytes.len as u64
+        if !vkCreateStorageBuffer(&procs, device, memProps[..], bytes, &mut buffers[i], &mut memories[i], &mut mapped[i]) {
+            return 6
+        }
+    }
+    // Descriptor pool + set allocation + writes.
+    var poolSize: [8]u8
+    vkPutU32(poolSize[..], 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+    vkPutU32(poolSize[..], 4, bindingCount as u32)
+    var dpci: [40]u8
+    vkZero(dpci[..])
+    vkPutU32(dpci[..], 0, VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO)
+    vkPutU32(dpci[..], 20, 1)
+    vkPutU32(dpci[..], 24, 1)
+    vkPutU64(dpci[..], 32, ((&poolSize[0]) as usize) as u64)
+    vkZero(handle[..])
+    let rcDp = vkCall4(procs.createDescriptorPool, device, (&dpci[0]) as usize, 0, (&handle[0]) as usize) as i32
+    if rcDp != VK_SUCCESS {
+        return 7
+    }
+    let descPool = vkGetU64(handle[..], 0) as usize
+    defer {
+        if canDestroy {
+            vkCall3(procs.destroyDescriptorPool, device, descPool, 0)
+        }
+    }
+    var dsai: [40]u8
+    vkZero(dsai[..])
+    vkPutU32(dsai[..], 0, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO)
+    vkPutU64(dsai[..], 16, descPool as u64)
+    vkPutU32(dsai[..], 24, 1)
+    vkPutU64(dsai[..], 32, ((&setLayoutArr[0]) as usize) as u64)
+    vkZero(handle[..])
+    let rcDs = vkCall3(procs.allocateDescriptorSets, device, (&dsai[0]) as usize, (&handle[0]) as usize) as i32
+    if rcDs != VK_SUCCESS {
+        return 7
+    }
+    let descSet = vkGetU64(handle[..], 0) as usize
+    var bufInfos: [192]u8 // 8 * 24 bytes
+    var writes: [512]u8 // 8 * 64 bytes
+    vkZero(bufInfos[..])
+    vkZero(writes[..])
+    for i in 0..bindingCount {
+        let biOff = i * 24
+        vkPutU64(bufInfos[..], biOff, buffers[i] as u64)
+        vkPutU64(bufInfos[..], biOff + 8, 0)
+        vkPutU64(bufInfos[..], biOff + 16, sizes[i])
+        let wOff = i * 64
+        vkPutU32(writes[..], wOff, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
+        vkPutU64(writes[..], wOff + 16, descSet as u64)
+        vkPutU32(writes[..], wOff + 24, i as u32)
+        vkPutU32(writes[..], wOff + 32, 1)
+        vkPutU32(writes[..], wOff + 36, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        vkPutU64(writes[..], wOff + 48, ((&bufInfos[biOff]) as usize) as u64)
+    }
+    vkCall5(procs.updateDescriptorSets, device, bindingCount, (&writes[0]) as usize, 0, 0)
+    // Command pool + primary command buffer.
+    var cmdPoolInfo: [24]u8
+    vkZero(cmdPoolInfo[..])
+    vkPutU32(cmdPoolInfo[..], 0, VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO)
+    vkPutU32(cmdPoolInfo[..], 20, chosenQueue as u32)
+    vkZero(handle[..])
+    let rcCp = vkCall4(procs.createCommandPool, device, (&cmdPoolInfo[0]) as usize, 0, (&handle[0]) as usize) as i32
+    if rcCp != VK_SUCCESS {
+        return 7
+    }
+    let cmdPool = vkGetU64(handle[..], 0) as usize
+    defer {
+        if canDestroy {
+            vkCall3(procs.destroyCommandPool, device, cmdPool, 0)
+        }
+    }
+    var cbai: [32]u8
+    vkZero(cbai[..])
+    vkPutU32(cbai[..], 0, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
+    vkPutU64(cbai[..], 16, cmdPool as u64)
+    vkPutU32(cbai[..], 24, VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+    vkPutU32(cbai[..], 28, 1)
+    vkZero(handle[..])
+    let rcCb = vkCall3(procs.allocateCommandBuffers, device, (&cbai[0]) as usize, (&handle[0]) as usize) as i32
+    if rcCb != VK_SUCCESS {
+        return 7
+    }
+    let cmdBuf = vkGetU64(handle[..], 0) as usize
+    var beginInfo: [32]u8
+    vkZero(beginInfo[..])
+    vkPutU32(beginInfo[..], 0, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
+    vkPutU32(beginInfo[..], 16, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
+    let rcBegin = vkCall2(procs.beginCommandBuffer, cmdBuf, (&beginInfo[0]) as usize) as i32
+    if rcBegin != VK_SUCCESS {
+        return 7
+    }
+    var descSetArr: [8]u8
+    vkPutU64(descSetArr[..], 0, descSet as u64)
+    vkCall3(procs.cmdBindPipeline, cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE as usize, pipeline)
+    vkCall8(procs.cmdBindDescriptorSets, cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE as usize, pipeLayout, 0, 1, (&descSetArr[0]) as usize, 0, 0)
+    var barrier: [24]u8
+    vkZero(barrier[..])
+    vkPutU32(barrier[..], 0, VK_STRUCTURE_TYPE_MEMORY_BARRIER)
+    vkPutU32(barrier[..], 16, VK_ACCESS_SHADER_WRITE_BIT)
+    vkPutU32(barrier[..], 20, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)
+    for r in 0..repeats {
+        if r > 0 {
+            vkCall10(procs.cmdPipelineBarrier, cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT as usize, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT as usize, 0, 1, (&barrier[0]) as usize, 0, 0, 0, 0)
+        }
+        vkCall4(procs.cmdDispatch, cmdBuf, groups, 1, 1)
+    }
+    // Explicit compute -> host barrier so final shader writes are available and
+    // visible to host readback (required even for coherent memory).
+    var hostBarrier: [24]u8
+    vkZero(hostBarrier[..])
+    vkPutU32(hostBarrier[..], 0, VK_STRUCTURE_TYPE_MEMORY_BARRIER)
+    vkPutU32(hostBarrier[..], 16, VK_ACCESS_SHADER_WRITE_BIT)
+    vkPutU32(hostBarrier[..], 20, VK_LOCAL_ACCESS_HOST_READ_BIT)
+    vkCall10(procs.cmdPipelineBarrier, cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT as usize, VK_LOCAL_PIPELINE_STAGE_HOST_BIT as usize, 0, 1, (&hostBarrier[0]) as usize, 0, 0, 0, 0)
+    let rcEnd = vkCall1(procs.endCommandBuffer, cmdBuf) as i32
+    if rcEnd != VK_SUCCESS {
+        return 7
+    }
+    var cmdArr: [8]u8
+    vkPutU64(cmdArr[..], 0, cmdBuf as u64)
+    var submit: [72]u8
+    vkZero(submit[..])
+    vkPutU32(submit[..], 0, VK_STRUCTURE_TYPE_SUBMIT_INFO)
+    vkPutU32(submit[..], 40, 1)
+    vkPutU64(submit[..], 48, ((&cmdArr[0]) as usize) as u64)
+    let rcSub = vkCall4(procs.queueSubmit, queue, 1, (&submit[0]) as usize, 0) as i32
+    if rcSub != VK_SUCCESS {
+        return 8
+    }
+    // Work is now submitted: do not destroy submitted objects, pools, buffers,
+    // device, or instance unless completion or device loss is confirmed.
+    canDestroy = false
+    let rcWait = vkCall1(procs.queueWaitIdle, queue) as i32
+    if rcWait == VK_SUCCESS || rcWait == VK_LOCAL_ERROR_DEVICE_LOST {
+        canDestroy = true
+    }
+    if rcWait != VK_SUCCESS {
+        return 8
+    }
+    // Copy output back only after confirmed completion.
+    let outPtr = mapped[inputs.len]
+    let result = borrow(outPtr, out.len).bytes()
+    for i in 0..out.len {
+        out[i] = result[i]
+    }
+    return 0
+}
+
+func gpu_dispatch(source: str, entry: str, inputs: [][]u8, mut out: []mut u8, strides: []usize, groups: usize, width: usize, repeats: usize) -> i32 {
+    let bytes = source.bytes()
+    if !vkIsSpirv(bytes) {
+        return 2
+    }
+    return gpu_dispatch_spirv(bytes, entry, inputs, out, strides, groups, width, repeats)
+}

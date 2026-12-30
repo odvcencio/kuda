@@ -49,6 +49,23 @@ var g_rogue_cli_pub65: [65]u8
 var g_rogue_cli_cert_der: [2048]u8
 var g_rogue_cli_cert_len: usize
 
+var g_fed_ca1_priv: [32]u8
+var g_fed_ca1_der: [2048]u8
+var g_fed_ca1_der_len: usize
+var g_fed_ca2_priv: [32]u8
+var g_fed_ca2_der: [2048]u8
+var g_fed_ca2_der_len: usize
+var g_fed_bundle_pem: [8192]u8
+var g_fed_bundle_pem_len: usize
+var g_fed_srv_priv: [32]u8
+var g_fed_srv_pub65: [65]u8
+var g_fed_srv_cert_der: [2048]u8
+var g_fed_srv_cert_len: usize
+var g_fed_cli_priv: [32]u8
+var g_fed_cli_pub65: [65]u8
+var g_fed_cli_cert_der: [2048]u8
+var g_fed_cli_cert_len: usize
+
 var g_srv_conn: tls.Conn
 var g_cli_conn: tls.Conn
 var g_ft_vault: ft.Vault
@@ -109,11 +126,17 @@ func initKeys() {
         g_cli_priv[i] = (i + 0x41) as u8
         g_cli_keyless_priv[i] = (i + 0x61) as u8
         g_rogue_cli_priv[i] = (i + 0x71) as u8
+        g_fed_ca1_priv[i] = (i + 0x81) as u8
+        g_fed_ca2_priv[i] = (i + 0x91) as u8
+        g_fed_srv_priv[i] = (i + 0xa1) as u8
+        g_fed_cli_priv[i] = (i + 0xb1) as u8
     }
     assert(ec.PublicKey(ec.Curve.P256, g_srv_priv[..], g_srv_pub65[..]))
     assert(ec.PublicKey(ec.Curve.P256, g_cli_priv[..], g_cli_pub65[..]))
     assert(ec.PublicKey(ec.Curve.P256, g_cli_keyless_priv[..], g_cli_keyless_pub65[..]))
     assert(ec.PublicKey(ec.Curve.P256, g_rogue_cli_priv[..], g_rogue_cli_pub65[..]))
+    assert(ec.PublicKey(ec.Curve.P256, g_fed_srv_priv[..], g_fed_srv_pub65[..]))
+    assert(ec.PublicKey(ec.Curve.P256, g_fed_cli_priv[..], g_fed_cli_pub65[..]))
 }
 
 func runFactotumCaServer() uses /net:rw, /clock:ro, /fs:rw {
@@ -188,6 +211,21 @@ func testCertIssuanceAndVerify() -> void ! x509.CertErr uses /factotum:ctl, /clo
     assert(srv_key.kind == x509.KeyKind.P256 && srv_key.point == g_srv_pub65[..])
     let srv_parsed = x509.Parse(g_srv_cert_der[0..g_srv_cert_len])?
     assert(x509.SubjectCN(&srv_parsed) == b"localhost")
+    assert(x509.IssuerCN(&srv_parsed) == b"kuda-cluster-ca")
+    let cli_parsed = x509.Parse(g_cli_cert_der[0..g_cli_cert_len])?
+    assert(x509.SubjectCN(&cli_parsed) == b"agent-alpha")
+    assert(x509.IssuerCN(&cli_parsed) == b"kuda-cluster-ca")
+    // Federated multi-CA trust bundle: distinct CAs "k8d-ca-alpha" and "k8d-ca-beta".
+    g_fed_ca1_der_len = x509.MakeSelfSignedP256(g_fed_ca1_priv[..], b"k8d-ca-alpha", nb, na, g_fed_ca1_der[..])?
+    g_fed_ca2_der_len = x509.MakeSelfSignedP256(g_fed_ca2_priv[..], b"k8d-ca-beta", nb, na, g_fed_ca2_der[..])?
+    let ca1_pem_len = x509.DerToPem(g_fed_ca1_der[0..g_fed_ca1_der_len], g_fed_bundle_pem[0..4096])?
+    let ca2_pem_len = x509.DerToPem(g_fed_ca2_der[0..g_fed_ca2_der_len], g_fed_bundle_pem[ca1_pem_len..8192])?
+    g_fed_bundle_pem_len = ca1_pem_len + ca2_pem_len
+    g_fed_srv_cert_len = x509.SignLeafCertP256(g_fed_ca1_priv[..], b"k8d-ca-alpha", b"localhost", b"localhost", g_fed_srv_pub65[..], nb, na, true, false, g_fed_srv_cert_der[..])?
+    g_fed_cli_cert_len = x509.SignLeafCertP256(g_fed_ca2_priv[..], b"k8d-ca-beta", b"k8d-admin", b"", g_fed_cli_pub65[..], nb, na, false, true, g_fed_cli_cert_der[..])?
+    let fed_cli_parsed = x509.Parse(g_fed_cli_cert_der[0..g_fed_cli_cert_len])?
+    assert(x509.SubjectCN(&fed_cli_parsed) == b"k8d-admin")
+    assert(x509.IssuerCN(&fed_cli_parsed) == b"k8d-ca-beta")
     // Verify both local-signed and keyless-signed client leaves via x509.VerifyClient.
     var cn_buf: [128]u8
     var cn_len: usize = 0
@@ -232,6 +270,7 @@ func runLocalMtlsServer() uses /net:rw, /clock:ro, /rand:ro, /io/stdout:wo {
     assert(ar.err == 0)
     assert(tls.IsOpen(&g_srv_conn) && tls.IsPostQuantum(&g_srv_conn) && tls.IsMutualTls(&g_srv_conn))
     assert(tls.PeerCommonName(&g_srv_conn) == b"agent-alpha")
+    assert(tls.PeerIssuerCommonName(&g_srv_conn) == b"kuda-cluster-ca")
     var exp_dig: [32]u8
     assert(crypto.Sha256Into(g_cli_cert_der[0..g_cli_cert_len], exp_dig[..]))
     assert(tls.PeerCertSha256(&g_srv_conn) == exp_dig[..])
@@ -241,6 +280,8 @@ func runLocalMtlsServer() uses /net:rw, /clock:ro, /rand:ro, /io/stdout:wo {
     assert(rn.err == 0 && buf[0..rn.val].as_str() == "mtls-ping")
     assert(tls.Write(&mut g_srv_conn, fd.val, b"mtls-pong").err == 0)
     tls.Close(&mut g_srv_conn, fd.val)
+    assert(tls.PeerCommonName(&g_srv_conn) == b"")
+    assert(tls.PeerIssuerCommonName(&g_srv_conn) == b"")
     assert(tls.PeerCertSha256(&g_srv_conn) == b"")
     assert(tls.PeerCertNotAfter(&g_srv_conn) == 0)
     println("PASS mtls_server_hybrid_pq_local")
@@ -284,6 +325,7 @@ func runDoubleKeylessServer() uses /net:rw, /factotum:ctl, /clock:ro, /rand:ro, 
     let cr = tls.AcceptMtlsComplete(&mut g_srv_conn, fd.val, der_sig[0..sig_len], 15000)
     assert(cr.err == 0 && tls.IsOpen(&g_srv_conn) && tls.IsPostQuantum(&g_srv_conn) && tls.IsMutualTls(&g_srv_conn))
     assert(tls.PeerCommonName(&g_srv_conn) == b"agent-keyless")
+    assert(tls.PeerIssuerCommonName(&g_srv_conn) == b"kuda-cluster-ca")
     var exp_dig: [32]u8
     assert(crypto.Sha256Into(g_cli_keyless_cert_der[0..g_cli_keyless_cert_len], exp_dig[..]))
     assert(tls.PeerCertSha256(&g_srv_conn) == exp_dig[..])
@@ -293,6 +335,8 @@ func runDoubleKeylessServer() uses /net:rw, /factotum:ctl, /clock:ro, /rand:ro, 
     assert(rn.err == 0 && buf[0..rn.val].as_str() == "double-keyless-req")
     assert(tls.Write(&mut g_srv_conn, fd.val, b"double-keyless-ack").err == 0)
     tls.Close(&mut g_srv_conn, fd.val)
+    assert(tls.PeerCommonName(&g_srv_conn) == b"")
+    assert(tls.PeerIssuerCommonName(&g_srv_conn) == b"")
     assert(tls.PeerCertSha256(&g_srv_conn) == b"")
     assert(tls.PeerCertNotAfter(&g_srv_conn) == 0)
     println("PASS mtls_server_double_keyless_hybrid_pq")
@@ -321,6 +365,51 @@ func runDoubleKeylessClient() uses /net:rw, /factotum:ctl, /clock:ro, /rand:ro, 
     assert(rn.err == 0 && buf[0..rn.val].as_str() == "double-keyless-ack")
     tls.Close(&mut g_cli_conn, fd.val)
     println("PASS mtls_client_double_keyless_hybrid_pq")
+}
+
+func runMultiCaMtlsServer() uses /net:rw, /clock:ro, /rand:ro, /io/stdout:wo {
+    let ln = net.listen("127.0.0.1:0")
+    assert(ln.err == 0)
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    assert(port.err == 0)
+    atomic.store_i64(&mut g_srv_port, port.val as i64)
+    atomic.store_i64(&mut g_srv_ready, 1)
+    let fd = net.accept_timeout(ln.val, 15000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let ar = tls.AcceptMtls(&mut g_srv_conn, fd.val, g_fed_srv_cert_der[0..g_fed_srv_cert_len], g_fed_srv_priv[..], g_fed_bundle_pem[0..g_fed_bundle_pem_len], 15000)
+    assert(ar.err == 0)
+    assert(tls.IsOpen(&g_srv_conn) && tls.IsPostQuantum(&g_srv_conn) && tls.IsMutualTls(&g_srv_conn))
+    assert(tls.PeerCommonName(&g_srv_conn) == b"k8d-admin")
+    assert(tls.PeerIssuerCommonName(&g_srv_conn) == b"k8d-ca-beta")
+    var buf: [256]u8
+    let rn = tls.Read(&mut g_srv_conn, fd.val, buf[..])
+    assert(rn.err == 0 && buf[0..rn.val].as_str() == "fed-ping")
+    assert(tls.Write(&mut g_srv_conn, fd.val, b"fed-pong").err == 0)
+    tls.Close(&mut g_srv_conn, fd.val)
+    assert(tls.PeerCommonName(&g_srv_conn) == b"")
+    assert(tls.PeerIssuerCommonName(&g_srv_conn) == b"")
+    println("PASS mtls_server_multi_ca_issuer_cn")
+}
+
+func runMultiCaMtlsClient() uses /net:rw, /clock:ro, /rand:ro, /io/stdout:wo {
+    while atomic.load_i64(&g_srv_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    var abuf: [32]u8
+    let addr = formatLocalAddr(atomic.load_i64(&g_srv_port) as u16, abuf[..])
+    let fd = net.dial_timeout(addr, 10000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let cr = tls.ConnectHybridMtls(&mut g_cli_conn, fd.val, b"localhost", g_fed_bundle_pem[0..g_fed_bundle_pem_len], g_fed_cli_cert_der[0..g_fed_cli_cert_len], g_fed_cli_priv[..], 15000)
+    assert(cr.err == 0 && tls.IsOpen(&g_cli_conn) && tls.IsPostQuantum(&g_cli_conn))
+    assert(tls.Write(&mut g_cli_conn, fd.val, b"fed-ping").err == 0)
+    var buf: [256]u8
+    let rn = tls.Read(&mut g_cli_conn, fd.val, buf[..])
+    assert(rn.err == 0 && buf[0..rn.val].as_str() == "fed-pong")
+    tls.Close(&mut g_cli_conn, fd.val)
+    println("PASS mtls_client_multi_ca_issuer_cn")
 }
 
 func runNegServer() uses /net:rw, /clock:ro, /rand:ro {
@@ -405,6 +494,13 @@ func runAllScenarios() -> void ! x509.CertErr uses /net:rw, /factotum:ctl, /fs:r
     par {
         runDoubleKeylessServer()
         runDoubleKeylessClient()
+    }
+    // 2b. Multi-CA trust bundle mTLS: CA1 ("k8d-ca-alpha") + CA2 ("k8d-ca-beta"),
+    // proving cross-CA confused-deputy discrimination via PeerIssuerCommonName.
+    atomic.store_i64(&mut g_srv_ready, 0)
+    par {
+        runMultiCaMtlsServer()
+        runMultiCaMtlsClient()
     }
     // 3. Negative: client without cert -> TlsErr.ClientCertificate.
     atomic.store_i64(&mut g_srv_ready, 0)

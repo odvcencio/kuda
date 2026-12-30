@@ -21,9 +21,11 @@ The reference sections below remain for readers migrating from earlier releases;
 
 ## Active incubator modules
 
+Select a module to see the declarations from its source files. You can also [search by function or type](/api). The compiler provides `x.browser` directly for browser builds.
+
 | Module | What it is for |
 | --- | --- |
-| `x.browser` | The page and its elements, only with `--target=browser` |
+| [`x.browser`](/docs/web-and-kdm#write-the-pages-program-in-kuda) | The page and its elements, only with `--target=browser` |
 
 ## Graduated: `std.web` (formerly `x.web`)
 
@@ -174,7 +176,7 @@ func CollectFootnotes(src: []u8, mut out: []mut FootnoteEntry) -> usize
 
 ## Graduated: `std.scene3d` (formerly `x.scene3d`)
 
-[3D scenes](/docs/scene3d) explains the two kinds of bytes, with samples: `Scene...` functions describe the scene, and `Gpu...` functions write commands for the graphics card.
+[Send scene updates](/docs/scene3d#send-scene-updates) to a WebGPU player with [`std.scene3d`](/api/std.scene3d). The `Scene` functions describe the scene. The `Gpu` functions write draw commands. To schedule compute, indirect draws and post-processing in a graph, see [Selena](/docs/scene3d#build-parallax).
 
 - Types: `DrawCmdHeader`, `Aabb`, `SceneSyncHeader`, `CameraSync`, `TransformSync`, `MaterialSync`, `InstanceDelta`, `MeshSurface`, `MeshSync`.
 - Values of `RenderPass`: `Opaque`, `AlphaMask`, `Transparent`, `Shadow`, `PostFX`.

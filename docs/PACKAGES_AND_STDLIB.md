@@ -140,15 +140,17 @@ The cache is `$KUDA_MOD_CACHE`, or `$XDG_CACHE_HOME/kuda/mod`, or `$HOME/.cache/
 
 ### The lockfile
 
-`kuda lock` writes `kuda.lock` with a digest of each source of your project and its dependencies:
+`kuda lock` writes `kuda.lock` with a digest of each source and each `*_test.kd` file of your project and its dependencies:
 
 ```sh
 kuda lock              # write kuda.lock
-kuda lock --verify     # compare it with the sources
+kuda lock --verify     # compare it with the files
 kuda audit             # the same, and check capabilities and versions
 ```
 
-Keep the file with your sources. When it is there, `kuda check` and `kuda build` refuse a source that changed (`KD5010`). Run `kuda lock` again after a change that you want. The [compiler manual](../kudac/standalone/README.md#write-and-check-a-lockfile) has the details.
+Keep the file with your sources. When it is there, `kuda check` and `kuda build` refuse a source that changed (`KD5010`). Run `kuda lock` again after a change that you want.
+
+`kuda test` reads the `*_test.kd` files without the lock, so you can change a test and run it. A `build`, `run` or `check` that names such a file, for example `kuda build -o e2e tests/e2e_test.kd`, compares it with the lock like any other source. v0.20.0 refuses a lock that lists tests, so everyone who builds the project needs a newer compiler. The [compiler manual](../kudac/standalone/README.md#write-and-check-a-lockfile) has the details.
 
 ### Private modules
 
@@ -221,8 +223,8 @@ The [compiler manual](../kudac/standalone/README.md#fetch-a-module) describes `k
 | `std.http` | write an HTTP/1.1 server | `Bind(addr: str) -> !Listener uses /net:rw` |
 | `std.https` | fetch a file over HTTPS | `Read(c: &mut Client, out: []mut u8) -> usize ! (HttpErr \| tls.TlsErr \| x509.CertErr \| x509.StoreErr \| Errno) uses /net:rw, /clock:ro` |
 | `std.url` | take an `http`, `https` or `unix` address apart; percent-encoding | `Parse(raw: str) -> URL ! UrlErr` |
-| `std.tls` | TLS 1.3 client and server (RFC 8446) with hybrid post-quantum `X25519MLKEM768` (`0x11EC`), mutual TLS 1.3 (mTLS), and keyless Factotum P-256 signing hooks | `Connect`, `ConnectHybrid`, `ConnectMtls`, `ConnectHybridMtls`, `ConnectMtlsBegin`, `ConnectMtlsComplete`, `Accept`, `AcceptBegin`, `AcceptComplete`, `AcceptMtls`, `AcceptMtlsBegin`, `AcceptMtlsComplete`, `PeerCommonName`, `PeerCertSha256`, `PeerCertNotAfter`, `IsMutualTls` |
-| `std.x509` | read certificates, verify server and client chains, extract subject CN, generate self-signed and CA-issued P-256 v3 DER certs (local or keyless), and encode PEM | `Parse`, `Verify`, `VerifyClient`, `SubjectCN`, `MakeSelfSignedP256`, `BuildLeafTbsP256`, `AssembleSignedCertP256`, `SignLeafCertP256`, `DerToPem` |
+| `std.tls` | TLS 1.3 client and server (RFC 8446) with hybrid post-quantum `X25519MLKEM768` (`0x11EC`), mutual TLS 1.3 (mTLS), and keyless Factotum P-256 signing hooks | `Connect`, `ConnectHybrid`, `ConnectMtls`, `ConnectHybridMtls`, `ConnectMtlsBegin`, `ConnectMtlsComplete`, `Accept`, `AcceptBegin`, `AcceptComplete`, `AcceptMtls`, `AcceptMtlsBegin`, `AcceptMtlsComplete`, `PeerCommonName`, `PeerIssuerCommonName`, `PeerCertSha256`, `PeerCertNotAfter`, `IsMutualTls` |
+| `std.x509` | read certificates, verify server and client chains, extract subject and issuer CN, generate self-signed and CA-issued P-256 v3 DER certs (local or keyless), and encode PEM | `Parse`, `Verify`, `VerifyClient`, `SubjectCN`, `IssuerCN`, `MakeSelfSignedP256`, `BuildLeafTbsP256`, `AssembleSignedCertP256`, `SignLeafCertP256`, `DerToPem` |
 | `std.mesh` | post-quantum zero-trust UDP mesh (`X25519` + `ML-KEM-768` + `ML-DSA-65` + `ChaCha20-Poly1305`) with a 64-packet sliding `ReplayWindow`; see [the guide](#talk-to-another-node-over-udp) | `BuildHandshakeInit(local_id: &Identity, peer_pk: []u8, sender_id: u32, mut hs: &mut Handshake, mut out: []mut u8) -> !usize uses /rand:ro`, `RespondHandshake`, `CompleteHandshake`, `SealPacket`, `OpenPacket`, `CloseSession`, `WipeHandshake`, `UdpBind`, `UdpSendPacket`, `UdpRecvPacket` |
 | `std.web` | WebSocket, server-sent events, signed sessions, page patches | `WsEncode(mut out: []mut u8, op: u8, data: []u8, mask: []u8) -> usize` |
 
@@ -242,7 +244,9 @@ Nobody outside this project has reviewed `std.tls` and `std.mesh`. `std.x509` do
 | `std.pqc` | agree on a key with ML-KEM-768, alone or together with X25519; SHA3 and SHAKE | `MlKem768Encaps(ek: []u8, mut ct_out: []mut u8, mut ss_out: []mut u8) -> bool uses /rand:ro` |
 | `std.mldsa` | sign with ML-DSA-65 and verify the signature | `MlDsa65Verify(pk: []u8, msg: []u8, ctx: []u8, sig: []u8) -> bool` |
 
-- `std.bigmod`, `std.ec` and `std.rsa` take a time that depends on their inputs. Use them with public values only.
+- `std.bigmod` and `std.rsa` take a time that depends on their inputs. Use them with public values only. The same holds for `std.ec`, except for `SignDeterministic` and `PublicKey`.
+- `SignDeterministic` and `PublicKey` work on P-256 only and refuse P-384. They have no branch, index, loop count or division that depends on the private key or on the nonce.
+- `SignDeterministic` computes four candidates for the nonce of RFC 6979 each time and takes the first good one. It returns `false` if it refuses all four, which has a probability of about 2^-128.
 - `Seal` encrypts `buf` in place and puts the tag into its last 16 bytes.
 - Pass the same array of 25 `u64` as `st` and `st_ro` to `Sha3256Oneshot`. With two arrays the digest is wrong, and there is no message.
 - `kuda check` and `kuda build` refuse a function with `@constant_time` if its machine code divides with a hardware instruction, or if a branch or an index depends on a secret (`KD4401`). No command measures the time. Do not rely on `std.pqc` or `std.mldsa` for secret keys. `std.mesh` uses both with secret keys, so this limit holds for it too.
