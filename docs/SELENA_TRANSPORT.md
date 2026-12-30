@@ -1,5 +1,7 @@
 # Trace a studio scene with Kuda and Selena
 
+This example is a path tracer: it follows light through a scene, on the CPU in
+Kuda or on a GPU in Selena.
 From the Kuda repository root, render a small reference image to a new directory.
 
 ```text

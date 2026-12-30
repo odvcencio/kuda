@@ -38,7 +38,7 @@ svc/
 
 `main.kd` uses the package `store` with `import svc.store`, where `svc` is the name in `kuda.toml`. The name after `pkg` must be the name of the folder (`KD5003`). [`SPEC.md`](SPEC.md) has the rules for imports, `internal` folders and exported names.
 
-`kuda build`, `run`, `check`, `test` and `verify` take a file or a folder. `kuda check` and `kuda pkg` also take the path of a `kuda.toml`.
+`kuda build`, `run`, `check`, `test` and `verify` take a file or a folder. `kuda check`, `verify` and `pkg` also take the path of a `kuda.toml`.
 
 ### The manifest
 
@@ -70,13 +70,28 @@ Write each value on one line. A list over several lines stops the build with `KD
 
 ### Limit what a program can do
 
-`allow` lists paths and modes as in a `uses` row. The build stops with `KD4202` when a function of the project, or of a package that it imports, declares more. A project without `allow` has no limit. An empty list allows nothing.
+`allow` lists capabilities as in a `uses` row. The build stops with `KD4202` when a function of the project, or of a package that it imports, declares one that is not in the list. A project without `allow` has no limit. An empty list allows nothing.
 
-- An entry covers exactly its path: `/fs:ro` does not cover a function with `uses /fs/data:ro`. A stronger mode covers a weaker one.
+`allow` and `caps` know these entries:
+
+| Path | Modes |
+|---|---|
+| `/fs` | `ro`, `rw` |
+| `/net`, `/net/tcp`, `/net/udp` | `stat`, `ro`, `wo`, `rw` |
+| `/clock`, `/rand`, `/env`, `/io/stdin` | `ro` |
+| `/io/stdout`, `/io/stderr` | `wo` |
+| `/proc` | `exec`, `ctl` |
+| `/proc/fork`, `/gpu` | `ctl` |
+| `/unsafe`, `/unsafe/raw`, `/unsafe/ffi`, `/unsafe/mmio`, `/unsafe/asm` | without a mode, or with the usual one |
+
+- **Any other entry allows nothing, and there is no message.** Examples are `/window:rw`, `/gpu:rw`, `/fs:ctl` and `/fs/data:ro`. A program that declares one of these builds only without `allow`.
+- `rw` covers `ro`, and for `/net` also `wo` and `stat`. `/net` covers `/net/tcp` and `/net/udp`. `/proc:ctl` covers `/proc:exec` and `/proc/fork:ctl`.
 - Only the manifest of the project that you build counts. The `allow` row of a dependency does not limit that dependency.
-- `caps` on a dependency limits that dependency, and `pure = true` allows it nothing. More than that stops the build with `KD4305`.
+- `caps` on a dependency limits what that dependency declares, and `pure = true` allows it to declare nothing. More than that stops the build with `KD4305`.
 
-These are checks of the source. To enforce limits on the running program, use `kuda build --seal` or `kuda cell-run`, which the [compiler manual](../kudac/standalone/README.md) describes.
+These checks compare `uses` rows. The compiler makes sure that the row of `main` is complete, also for what the libraries do, so `allow` holds for the whole program. The row of another function can miss an entry. A dependency with `pure = true` that reads the clock in a function without a row still builds, and only the row of `main` shows `/clock:ro`. [`SPEC.md`](SPEC.md#41-paths-and-modes) has the rules for rows.
+
+To enforce limits on the running program, use [`kuda build --seal`](../kudac/standalone/README.md#seal-a-program) or [`kuda cell-run`](../kudac/standalone/README.md#run-a-sealed-program-in-a-sandbox).
 
 ### Dependencies
 
@@ -88,7 +103,7 @@ These are checks of the source. To enforce limits on the running program, use `k
 | `lib = { path = "../lib", caps = ["/net:ro"] }` | with a limit on its capabilities; `pure = true` allows none |
 | `lib = { module = "...", version = "...", private = true }` | a private module |
 
-The name on the left must be the `name` in the manifest of that package (`KD5000`). `import lib` uses its top folder, and `import lib.util` its folder `util`.
+The name on the left must be the `name` in the manifest of that package (`KD5000`). A package that you name by its module path also needs the same path as `module` in its own manifest (`KD5014`). `import lib` uses its top folder, and `import lib.util` its folder `util`.
 
 A build uses no network. Fetch modules first:
 
@@ -96,6 +111,8 @@ A build uses no network. Fetch modules first:
 kuda get                              # everything in [dependencies]
 kuda get github.com/odvcencio/deltadb@v0.5.0
 ```
+
+On Linux, `kuda get` fetches a public module from GitHub with `git`, if `git` is on your `PATH`. Otherwise it uses an HTTPS client of its own, which nobody outside this project has reviewed. [Fetch a module](../kudac/standalone/README.md#fetch-a-module) has the options.
 
 The compiler looks for a package in this order:
 
@@ -117,7 +134,8 @@ The cache is `$KUDA_MOD_CACHE`, or `$XDG_CACHE_HOME/kuda/mod`, or `$HOME/.cache/
 | `KD5004` | an `internal` package is used from outside its parent folder |
 | `KD5005` | one folder has two `pkg` names; the message lists them with a file of each |
 | `KD5010` | a source does not match `kuda.lock` |
-| `KD5014` | the module is not in the cache, or has another name or version |
+| `KD5011` | one file imports two packages with the same last name; give one another name with `as` |
+| `KD5014` | the module is not in the cache, or its manifest has another module path or version |
 | `KD5015` | `kuda audit`: a version is neither a version tag nor a commit |
 
 ### The lockfile
@@ -142,7 +160,7 @@ A module is private when its line has `private = true`, when `kuda get` gets `--
 - `git` cannot ask for a password (`GIT_TERMINAL_PROMPT=0`).
 - The files go to `private/` in the cache, in a folder with mode 0700.
 
-The [compiler manual](../kudac/standalone/README.md) describes `kuda get --archive`, the limits for archives, and what happens on macOS.
+The [compiler manual](../kudac/standalone/README.md#fetch-a-module) describes `kuda get --archive`, the limits for archives, and what happens on macOS.
 
 ---
 
@@ -153,7 +171,8 @@ The [compiler manual](../kudac/standalone/README.md) describes `kuda get --archi
 - `kuda doc stdlib/text.kd` prints the public declarations of a module, from a copy of this repository.
 - Modules allocate no memory. Where a result needs room, you pass a buffer.
 - A function that can fail says why with a typed error such as `NumberErr`. A search that finds nothing, and a formatter whose buffer is too short, return `none`. [`stdlib/README.md`](../stdlib/README.md) has the full rule.
-- A module needs a capability only where the table shows one.
+- `kuda doc` also shows the `uses` row of each function that needs a capability. A module can have more of them than the one call in the table.
+- The manual has [notes on single modules](../kudac/standalone/README.md#notes-on-single-libraries), such as the functions of `std.fs` and `std.http`.
 - `import std.fs` hides the built-in `fs` calls. Write `import std.fs as stdfs` to use both.
 
 ### Text, numbers and time
@@ -162,6 +181,8 @@ The [compiler manual](../kudac/standalone/README.md) describes `kuda get --archi
 |---|---|---|
 | `std.text` | search, split, parse and format text; Base64, hexadecimal and URL encoding | `ParseInt(data: []u8) -> i64 ! NumberErr` |
 | `std.base64` | encode and decode Base64, and get the size of the buffer first | `Encode(src: []u8, mut dst: []mut u8) -> usize ! Base64Err` |
+| `std.hex` | encode, decode and check hexadecimal text | `Encode(src: []u8, mut dst: []mut u8) -> usize ! HexErr` |
+| `std.uuid` | make random UUIDs (version 4), read and write them | `V4() -> !Uuid uses /rand:ro` |
 | `std.core` | clamp, align and hash small values; typed IDs | `ClampI64(v: i64, lo: i64, hi: i64) -> i64` |
 | `std.sort` | sort slices in place, also with your own order | `SortU32(mut a: []mut u32)` |
 | `std.collections` | lists, maps, sets, rings, heaps and arenas over your buffers | `NewList<T>(mut data: []mut T) -> List<T>` |
@@ -171,7 +192,7 @@ The [compiler manual](../kudac/standalone/README.md) describes `kuda get --archi
 | `std.math3d` | vectors, matrices and fixed-point numbers for 3D | `Vec3Dot(a: Vec3f, b: Vec3f) -> f32` |
 | `std.space` | give positions and transforms a type for their space | `Compose<A, B, C>(first: Xform<A, B>, second: Xform<B, C>) -> Xform<A, C>` |
 | `std.sci` | statistics, Fourier transforms and geometry | `MeanF64(xs: []f64) -> f64` |
-| `std.keyframes` | control curves, timing conversions, easing, and spring functions | `Evaluate(points: []Point, clock: u64, rate: u32, divisor: u32, cursor: &mut usize) -> f64` |
+| `std.keyframes` | read a control curve at any sample rate; convert between frames, beats and milliseconds; ease a movement | `Evaluate(points: []Point, clock: u64, rate: u32, divisor: u32, cursor: &mut usize) -> f64` |
 
 ### Files and data formats
 
@@ -179,6 +200,7 @@ The [compiler manual](../kudac/standalone/README.md) describes `kuda get --archi
 |---|---|---|
 | `std.fs` | copy and remove folders, hash files, read a whole file, replace a file in one step | `WriteFileAtomic(path: str, data: []u8) -> !usize uses /fs:rw, /rand:ro` |
 | `std.path` | join and normalize paths | `JoinInto(a: []u8, b: []u8, mut out: []mut u8) -> ?[]u8` |
+| `std.env` | read an environment variable as text, a number or a `bool`, with a default | `Int(name: str, fallback: i64) -> i64 uses /env:ro` |
 | `std.json` | read and write JSON | `ReadU64(s: []u8) -> u64 ! JsonErr` |
 | `std.toml` | read and write TOML 1.0 | `Next(r: &mut TomlReader) -> TomlToken ! TomlErr` |
 | `std.csv` | read and write CSV | `NewReader(data: []u8, delimiter: u8) -> CsvReader ! CsvErr` |
@@ -187,8 +209,9 @@ The [compiler manual](../kudac/standalone/README.md) describes `kuda get --archi
 | `std.wire` | read and write binary fields; CRC-32 (IEEE) | `EncodeUvarint(v: u64, mut dst: []mut u8) -> ?[]u8` |
 | `std.flate` | unpack gzip files and DEFLATE data | `Unpack(z: &mut Reader, data: []u8, out: []mut u8) -> usize ! FlateErr` |
 | `std.tar` | read tar archives | `CheckPath(path: []u8) -> void ! TarErr` |
-| `std.plan9` | 9P2000.L constants, pure wire codec (incl. `Tstatfs`, `Tlcreate`, `Tmkdir`, `Tunlinkat`), fixed-slab `FidTable`, reusable `ExportDir` host-directory 9P2000.L handler, ELF `.kuda.seal` verifier (incl. `Factotum`), and thin TCP/`AF_UNIX` client | `VerifyElfSeal(path: str, mut manifest_out: []mut u8, mut out_len: &mut usize) -> !SealInfo uses /fs:ro`, `ExportDirHandleFrame(root_dir: str, read_only: bool, st: &mut ExportDirState, req: []u8, mut resp: []mut u8) -> !usize uses /fs:rw` |
-| `std.factotum` | Zero-GC 32-slot `Vault` (HMAC-SHA256, ChaCha20-Poly1305 AEAD, 4-version Transit rotation/rewrap, metadata-only JSON, scrub, wipe), Shamir Secret Sharing over GF(256) (`ShamirSplit`, `ShamirSplitRand`, `ShamirCombine`, hex codecs), MEK wrapping & encrypted-at-rest storage (`WrapKey`, `UnwrapKey`, `EncryptSecretAtRest`, `DecryptSecretAtRest`), pure 9P2000.L Factotum server (`HandleFrame`, `HandleFrameScoped` with `PolicyScope`, `ServeConn`), and zero-ambient-secret `AF_UNIX` client (`ClientDialUnix` using only `/factotum:ctl, /clock:ro`) | `ShamirSplit(secret: []u8, total: u8, threshold: u8, entropy: []u8, mut shares_out: []mut u8) -> !usize`, `VaultTransitRewrap(v: &Vault, name: str, new_nonce12: []u8, aad: []u8, old_token: []u8, mut new_token: []mut u8) -> !usize`, `HandleFrameScoped(v: &mut Vault, st: &mut ServerState, scope: &PolicyScope, now_ms: i64, req: []u8, mut resp: []mut u8) -> !usize` |
+| `x.mdpp` | turn Markdown into HTML while the program runs, with formulas and footnotes | `Render(src: []u8, out: []mut u8) -> Result` |
+| `std.plan9` | read and write the messages of 9P2000.L, a protocol for files over a network, with `Tstatfs`, `Tlcreate`, `Tmkdir` and `Tunlinkat` (incl. `P9_DOTL_CREAT`); keep a table of open files; serve a folder of the host, read only if you ask (`ExportDirHandleFrame`); talk to a server over TCP or a Unix socket; check the seal of a program file (incl. `Factotum`) | `VerifyElfSeal(path: str, mut manifest_out: []mut u8, mut out_len: &mut usize) -> !SealInfo uses /fs:ro`, `ExportDirHandleFrame(root_dir: str, read_only: bool, st: &mut ExportDirState, req: []u8, mut resp: []mut u8) -> !usize uses /fs:rw` |
+| `std.factotum` | keep up to 32 secret keys in memory (`Vault`) with 4-version Transit rotation/rewrap, HMAC-SHA256, ChaCha20-Poly1305 AEAD, metadata-only JSON, scrub and wipe; Shamir Secret Sharing over GF(256) (`ShamirSplit`, `ShamirSplitRand`, `ShamirCombine`, hex codecs); MEK wrapping and encrypted-at-rest storage (`WrapKey`, `UnwrapKey`, `EncryptSecretAtRest`, `DecryptSecretAtRest`); serve the keys as 9P2000.L files (`HandleFrame`, `HandleFrameScoped` with `PolicyScope`, `ServeConn`); a client that needs only `/factotum:ctl` and `/clock:ro` (`ClientDialUnix`) | `ShamirSplit(secret: []u8, total: u8, threshold: u8, entropy: []u8, mut shares_out: []mut u8) -> !usize`, `VaultTransitRewrap(v: &Vault, name: str, new_nonce12: []u8, aad: []u8, old_token: []u8, mut new_token: []mut u8) -> !usize`, `HandleFrameScoped(v: &mut Vault, st: &mut ServerState, scope: &PolicyScope, now_ms: i64, req: []u8, mut resp: []mut u8) -> !usize`, `ClientDialUnix(sock_path: str, timeout_ms: u32) -> !Client uses /factotum:ctl, /clock:ro` |
 | `std.task` | check KDT1 and KDJ1 frames; add up numbers in a fixed tree order | `Crc32c(data: []u8) -> u32` |
 
 ### Network
@@ -216,11 +239,12 @@ Nobody outside this project has reviewed `std.tls`. `std.x509` does not ask whet
 | `std.rsa` | verify RSA signatures | `VerifyPss(modulus: []u8, exponent: []u8, digest: []u8, signature: []u8) -> bool` |
 | `std.bigmod` | calculate modulo a public odd number of up to 4,096 bits | `Set(m: &mut Modulus, b: []u8) -> bool` |
 | `std.pqc` | agree on a key with ML-KEM-768, alone or together with X25519; SHA3 and SHAKE | `MlKem768Encaps(ek: []u8, mut ct_out: []mut u8, mut ss_out: []mut u8) -> bool uses /rand:ro` |
+| `std.mldsa` | sign with ML-DSA-65 and verify the signature | `MlDsa65Verify(pk: []u8, msg: []u8, ctx: []u8, sig: []u8) -> bool` |
 
 - `std.bigmod`, `std.ec` and `std.rsa` take a time that depends on their inputs. Use them with public values only.
 - `Seal` encrypts `buf` in place and puts the tag into its last 16 bytes.
-- Pass the same array of 25 `u64` as `st` and `st_ro` to `Sha3256Oneshot`.
-- `kuda check` and `kuda build` refuse a function with `@constant_time` if its machine code divides with a hardware instruction, or if a branch or an index depends on a secret (`KD4401`). No command measures the time. Do not rely on `std.pqc` for secret keys.
+- Pass the same array of 25 `u64` as `st` and `st_ro` to `Sha3256Oneshot`. With two arrays the digest is wrong, and there is no message.
+- `kuda check` and `kuda build` refuse a function with `@constant_time` if its machine code divides with a hardware instruction, or if a branch or an index depends on a secret (`KD4401`). No command measures the time. Do not rely on `std.pqc` or `std.mldsa` for secret keys.
 
 ### Graphics, sound and games
 
@@ -427,6 +451,33 @@ func main() -> i32 {
 }
 ```
 
+### Read a setting and write an ID
+
+`std.env` gives a default for a variable that is not set or is not a number. `std.hex` and `std.uuid` write text into your buffer:
+
+```kuda
+pkg example
+
+import (
+    std.env
+    std.hex
+    std.uuid
+)
+
+func main() -> i32 ! (hex.HexErr | uuid.UuidErr | Errno) uses /env:ro, /rand:ro, /io/stdout:wo {
+    println("port {}", env.Int("PORT", 8080))
+    var digits: [8]u8
+    let n = hex.Encode(b"KUDA", digits)?
+    println("{}", digits[0..n].as_str())
+    var id: [36]u8
+    let size = uuid.Format(uuid.V4()?, id)?
+    println("{}", id[0..size].as_str())
+    return 0
+}
+```
+
+Without `PORT`, this prints `port 8080`, then `4b554441` and a UUID that is new for each run.
+
 ### Split a line into a name and a value
 
 `text.Cut(bytes, delim)` returns the bytes before the first delimiter and the bytes after it as a tuple, or `none` if there is no delimiter. Both parts are slices of the input, so nothing is copied.
@@ -469,7 +520,7 @@ func main() -> i32 {
 
 - `EncodeBase64`, `FormatU64` and similar calls write to the start of your buffer and return the part that they wrote, or `none`.
 - `FromBase64`, `FromBase64Url`, `FromUrl` and `FromForm` fail with `CodecErr.Truncated`, `CodecErr.BadByte(offset)` or `CodecErr.Short`. Discard the output after an error.
-- `FromBase64` needs the padding `=`, and `FromBase64Url` works without it. `FromForm` reads `+` as a space, and `FromUrl` does not.
+- `FromBase64` needs the padding `=`, and `FromBase64Url` refuses it. `FromForm` reads `+` as a space, and `FromUrl` does not.
 - `Put` and `Byte` return the next position, or `text.Bad()`. A chain of them needs one test at its end.
 
 **`std.crypto`.**
@@ -483,6 +534,7 @@ func main() -> i32 {
 | Calls | Rules |
 |---|---|
 | `Parse`, `ParseEOF`, `Unchunk` | `Parse` reads HTTP/1.1. `state` is 0 when it needs more bytes, 1 when it used `used` bytes, and -1 on an error. Pass `true` for the answer to a `HEAD` request. Call `ParseEOF` when the connection closes. `Unchunk` takes the bytes from `body` on. |
+| `ReadFixedHead`, `ReadFixedBody` | They read one request from a connection in two steps, so you can check the headers first. See [the manual](../kudac/standalone/README.md#read-a-request-without-a-scheduler). |
 | `Status`, `Security`, `Cookie`, `Body`, `Chunk` | They write the parts of a response into your buffer. |
 | `WsEncode`, `WsDecode` | They work on whole frames. A client passes a new mask of four bytes from `os.random` for each frame. A server passes an empty mask and refuses frames without one. |
 | `SseEncode`, `SseNext` | `SseNext` reads events from a buffer that grows. Keep the buffer and the output between calls. |
@@ -801,6 +853,34 @@ To edit a curve:
 - `OverlayMany(base, points, starts, fallback, final, dst)` does so for several parts. `starts = [0, 3]` with five points means two parts: points 0 to 2, and points 3 and 4.
 
 These three return `none` for wrong data or a buffer that is too short. Use a separate buffer for each argument.
+
+The module also has the timing of an animation. This program moves a value from 0 to 200, starts after 100 ms and takes 400 ms:
+
+```kuda
+pkg example
+
+import std.keyframes
+
+func main() uses /io/stdout:wo {
+    for step in 0..6 {
+        let now = 100 * step
+        let t = keyframes.CueProgress(now, 100, 400)
+        println("{} ms: {:.1}", now, 200.0 * keyframes.EaseInOutCubic(t))
+    }
+}
+```
+
+```text
+0 ms: 0.0
+100 ms: 0.0
+200 ms: 12.5
+300 ms: 100.0
+400 ms: 187.5
+500 ms: 200.0
+```
+
+- `FrameToMs`, `MsToFrame`, `BeatToMs` and `MsToBeat` convert between frames, beats and milliseconds.
+- `EaseInCubic`, `EaseOutCubic`, `EaseCubicBezier`, `EaseSteps` and `SpringDamped` are other ways to move.
 
 ### Wrap a phase or take the shortest turn
 

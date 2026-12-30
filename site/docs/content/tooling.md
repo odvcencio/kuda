@@ -43,6 +43,8 @@ The dot is the package in the folder where you are. You can also name one file. 
 | `kuda api` | Search the reference |
 | `kuda idioms` | Print the style guide |
 | `kuda doc` | Print the documentation of a file: [Markdown and documentation](/docs/markdown-and-docs) |
+| `kuda md` | Turn Markdown into HTML |
+| `kuda highlight` | Print code as HTML with colors |
 
 | Projects and files | |
 | --- | --- |
@@ -63,7 +65,7 @@ The dot is the package in the folder where you are. You can also name one file. 
 Commands that report something take `--json`, for example `kuda check --json .`, so that a script can read the result.
 
 :::note
-At its end, `kuda help` names four more commands: `fix`, `miri`, `mod` and `verify-receipt`. They belong to the older compiler, which was written in Go and is retired. This program does not run them. Ten other commands of that compiler have no successor: `acid`, `bootstrap`, `emit-c23-parser`, `eval`, `highlight`, `k8s`, `md`, `pprof`, `resume` and `task`. Its last release is `v0.15.1`, and its source is at the Git tag `bootstrap-go-archive`.
+At its end, `kuda help` names four more commands: `fix`, `miri`, `mod` and `verify-receipt`. They belong to the older compiler, which was written in Go and is retired. This program does not run them. Eight other commands of that compiler have no successor: `acid`, `bootstrap`, `emit-c23-parser`, `eval`, `k8s`, `pprof`, `resume` and `task`. Its last release is `v0.15.1`, and its source is at the Git tag `bootstrap-go-archive`.
 :::
 
 ## Scripts
@@ -88,12 +90,34 @@ kuda fmt main.kd > main.new && mv main.new main.kd
 
 ## Lint
 
-`kuda lint .` finds code that builds but looks like a mistake:
+`kuda lint` finds code that builds but looks like a mistake. This is `report.kd`:
+
+```kuda
+pkg main
+
+@deprecated("use fresh")
+func old() -> i32 {
+    return 1
+}
+
+func main() -> i32 {
+    let unused = 3
+    let n = old()
+    if false {
+        return n
+    }
+    return 0
+}
+```
+
+```sh
+kuda lint report.kd
+```
 
 ```text
-report.kd:9:5: KD7010 at byte 111: unused local variable
-report.kd:13:8: KD7011 at byte 197: branch or loop never runs
-report.kd:10:18: KD7018 at byte 143: old is deprecated: use fresh
+report.kd:9:5: KD7010 at byte 96: unused local variable
+report.kd:11:8: KD7011 at byte 136: branch or loop never runs
+report.kd:10:13: KD7018 at byte 123: old is deprecated: use fresh
 ```
 
 | Code | What it finds | With `--strict` only |
@@ -132,7 +156,7 @@ To use a copy on your own disk, set a replacement. The first that exists wins:
 3. A dependency that is a folder: `deltadb = { path = "../deltadb" }`.
 4. The version in the cache.
 
-A folder in `kuda.toml` starts at the folder of that file.
+A folder in `kuda.toml` starts at the folder of that file. The copy needs a `kuda.toml` with the name of the module, such as `module = "github.com/odvcencio/deltadb"`. Without it, the build stops with `KD5014`.
 
 ### Where modules come from
 
@@ -153,7 +177,7 @@ Modules are stored in `$XDG_CACHE_HOME/kuda/mod` or `$HOME/.cache/kuda/mod`. Set
 
 ### The lock file
 
-If a project has a `kuda.lock`, every build compares the sources with the digests in it and stops with `KD5010` when one differs. A lock of version 2 also stops a module that asks for more permissions than before (`KD4305`), or for unsafe ones that nobody approved (`KD4306`). `kuda lock` writes the file, in version 1, and `kuda lock --verify` compares it with the sources. `kuda audit` also reports a version that is neither a version tag nor a commit (`KD5015`).
+If a project has a `kuda.lock`, every build compares the `.kd` and `.kdm` files of the modules with the digests in it and stops with `KD5010` when one differs. A lock of version 2 also stops a module that asks for more permissions than before (`KD4305`), or for unsafe ones that nobody approved (`KD4306`). With `caps` in `kuda.toml` you set the limit yourself, also without a lock: `lib = { path = "../lib", caps = ["/io/stdout:wo"] }` stops a build with `KD4305` when `lib` asks for more. `kuda lock` writes the file, in version 1, and `kuda lock --verify` compares it with the sources. `kuda audit` also reports a version that is neither a version tag nor a commit (`KD5015`).
 
 ## Compare and merge by declaration
 
@@ -186,10 +210,10 @@ echo '*.kd merge=kuda' >> .gitattributes
 
 ## Editors
 
-`kuda lsp` is a language server. It shows errors and lint findings while you type, the type or the signature of the name under the cursor, the outline of a file, and the standard format. It completes names, goes to a definition, finds references and renames a declaration. Above each function it shows what the function costs:
+`kuda lsp` is a language server. It shows errors and four of the lint findings (`KD7001`, `KD7003`, `KD7004` and `KD7011`) while you type, the type or the signature of the name under the cursor, the outline of a file, and the standard format. It completes names, goes to a definition, finds references and renames a declaration. Above each function it shows what the function costs, here for a `main` that prints one line:
 
 ```text
-code 113 B · frame 112 B · 3 calls · no allocation · write
+code 82 B · frame 48 B · 1 call · no allocation · write
 ```
 
 Settings for four editors are in the folder [`editors`](https://github.com/odvcencio/kuda/tree/main/editors) of the repository:
@@ -203,7 +227,7 @@ Settings for four editors are in the folder [`editors`](https://github.com/odvce
 
 For another editor, start `kuda lsp` without options and speak to it over its standard input and output. For errors, it looks at the other files of the package on the disk, so save a file to make its new names known.
 
-A rename changes every file of the package, or nothing. The server refuses it with a message if it could miss a use, for example while a file of the package has a syntax error. It does not change other packages that use the name, and not the `.kdm` files.
+A rename changes every file of the package, or nothing. The server refuses it with a message if it could miss a use, for example while a file of the package has a syntax error, or when a `.kdm` file uses the name. It does not change other packages that use the name.
 
 ## Agents
 
@@ -211,7 +235,7 @@ A rename changes every file of the package, or nothing. The server refuses it wi
 
 | Tool | Result |
 | --- | --- |
-| `kuda_check`, `kuda_lint`, `kuda_verify` | Findings with codes and places |
+| `kuda_check`, `kuda_lint`, `kuda_verify` | Findings with codes and places. `kuda_lint` has the same four rules as the editor |
 | `kuda_fmt` | The text in the standard format |
 | `kuda_symbols` | The declarations |
 | `kuda_api` | A page of the reference |

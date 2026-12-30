@@ -94,7 +94,7 @@ circle 3.141590
 
 - `<T: Area + Name>` asks for two traits.
 - You can implement a trait for a built-in type too, such as `impl Area for i64`.
-- The method to call is fixed when you build. There is no list that holds a square and a circle.
+- The method to call is fixed when you build. For a list that holds squares and circles, put them in an enum with data, such as `enum Shape { Square(Square), Circle(Circle) }`.
 
 A type without the trait is the error `KD2802`, and an `impl` that forgets a method is `KD2801`.
 
@@ -269,7 +269,7 @@ id 7, name Ada
 
 You give the buffer, and the result is a part of it. `UserFromJson` is strict: each field must be there once and have the right type, and a name that the struct does not have is an error. Only a field of a type such as `?str` can be missing.
 
-`Xml` and `Wire` work in the same way for XML and for packed binary data. `@derive(Eq, Clone)` is accepted, but it gives you no `==` for the struct: compare the fields that matter.
+`Xml` and `Wire` work in the same way for XML and for packed binary data. `ToXml` takes the name of the outer tag before the buffer. `@derive(Eq, Clone)` is accepted, but it gives you no `==` for the struct: compare the fields that matter.
 
 ## Collections with a fixed size
 
@@ -304,7 +304,7 @@ push 3: false
 3 items, last 20
 ```
 
-`push` returns `false` when the container is full, so a full list is never an overflow. The [standard library](/docs/stdlib) chapter has the full signatures, also for maps.
+`push` returns `false` when the container is full, so a full list is never an overflow. For any slice, `collections.Contains(items, want)` looks for an item, and `collections.Max(items)` gives the largest one or `none`. The [standard library](/docs/stdlib) chapter has the full signatures, also for maps.
 
 ## When the build stops
 
@@ -320,4 +320,4 @@ push 3: false
 | `KD2906` | A number breaks the rule in `@requires` |
 | `KD2907` | The struct is too large for a 32-bit target |
 
-A function, a struct, an enum or a `type` alias takes up to 16 type parameters.
+A function, a struct, an enum, an `impl` block or a `type` alias takes up to 16 type parameters. The manual has [the full rules](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#generic-types-and-functions).

@@ -28,7 +28,7 @@ kuda check kudac/standalone
 kuda build --bundle kudac/standalone/native.libs -o ./kuda-new kudac/standalone
 ```
 
-3. Run the suites of the part that you changed. [Suites](#suites) has the list. Each one takes the path of the compiler:
+3. Run the suites of the part that you changed. [Suites](#suites) has the list. Most take the path of the compiler:
 
 ```sh
 kuda run scripts/test_kudac_cli.kd -- ./kuda-new
@@ -47,7 +47,7 @@ A compiler that builds itself must reach a **fixed point**: the second and the t
 5. The writer of the platform puts code, texts and tables into one file.
 6. `standalone/output.kd` replaces the output file at the end, so a build that fails changes nothing.
 
-A default build then sends each function that it can express through a second path between steps 4 and 5: the typed intermediate form MIR and its passes. `build --direct` leaves this out. [Compile through the intermediate form](standalone/README.md#compile-through-the-intermediate-form) says which functions keep the code of step 4.
+For Linux and macOS, a default build then sends each function that it can express through a second path between steps 4 and 5: the typed intermediate form MIR and its passes. `build --direct`, or `--mir=off`, leaves this out. [Compile through the intermediate form](standalone/README.md#compile-through-the-intermediate-form) says which functions keep the code of step 4.
 
 ## The checker library
 
@@ -70,6 +70,8 @@ A default build then sends each function that it can express through a second pa
 | `verify.kd` | Rules of `kuda verify` on the source, such as `@constant_time`, `@no_panic` and layouts |
 | `verify_blocks.kd` | Proofs of `verify` blocks |
 | `verify_order.kd` | The solver for comparisons that those proofs use |
+| `verify_finite.kd` | Tries every value of a small domain when the solver cannot decide |
+| `verify_polynomial.kd` | Equality of sums and products of checked unsigned numbers |
 | `pkg.kd` | `kuda.toml` and `kuda.lock`: dependencies, cycles, capability ceilings and digests |
 
 ### Tools on source files
@@ -84,6 +86,7 @@ A default build then sends each function that it can express through a second pa
 | `lsp_names.kd` | Its replies about names: definition, references, rename, completion and hover |
 | `names.kd` | What each name in a package stands for, and the types of values |
 | `mcp.kd` | Replies of the agent server |
+| `kdm_tools.kd` | Kuda Markup (`.kdm`) in `lint`, `fmt`, `web-build` and the editor and agent servers |
 | `cli_main.kd` | The commands that work on one file, and the entry point of the package `kudac` |
 
 ### Generate code for a single file
@@ -98,6 +101,8 @@ A default build then sends each function that it can express through a second pa
 | `emit_wasm32.kd` | WebAssembly |
 | `emit_browser.kd` | JavaScript for `x.browser`, directly from the syntax tree |
 | `emit_gopkg.kd` | A Go package |
+| `emit_gopkg_asm.kd` | Its assembly for amd64 and arm64 |
+| `emit_gopkg_mir_amd64.kd` | Assembly for amd64 from any function over whole numbers and slices that calls no other |
 | `emit_ptx.kd` | PTX for NVIDIA GPUs, directly from the syntax tree |
 | `emit_native.kd` | Machine code of the single-file driver |
 | `native_machine.kd` | Its instructions for amd64 and arm64 |
@@ -125,7 +130,10 @@ A default build then sends each function that it can express through a second pa
 | `standalone/part.kd` | One file of a package as the argument of `test`, `verify` or `explain`: whether it needs the other files, and which ones |
 | `standalone/embed.kd` | `--embed`, and reading the pages of `@mdpp_file` |
 | `standalone/mdpp.kd` | `@mdpp` and `@mdpp_file`: the path rules, and the HTML as a value of the program |
-| `standalone/markdown.kd`, `standalone/markdown_text.kd`, `standalone/markdown_code.kd` | Markdown to HTML: the blocks of a page, the text in a block, and the colours of code |
+| `standalone/markdown.kd`, `standalone/markdown_code.kd` | `kuda md`, and the calls into `x.mdpp`, which turns Markdown into HTML and colours code |
+| `standalone/markdown_text.kd` | Empty. Its code is in `x/mdpp/inline.kd` |
+| `standalone/highlight.kd` | `kuda highlight` |
+| `standalone/markup.kd` | Compiles Kuda Markup (`.kdm`) to Kuda, with the checks `KD6000` to `KD6010` |
 | `standalone/host.kd` | Embedded library, and reading source files |
 | `standalone/output.kd` | Replaces output files after a complete build |
 | `standalone/cache.kd` | The build cache: its key and its files |
@@ -252,7 +260,16 @@ A default build then sends each function that it can express through a second pa
 
 ### Selena shaders
 
-`standalone/selena_driver.kd` handles `kuda selena` and `kuda build` of a `.sel` file. The other files are a package of their own:
+`standalone/selena_driver.kd` handles `kuda selena` and `kuda build` of a `.sel` file. These files make the page of `--target=webgpu`:
+
+| File | What it does |
+|---|---|
+| `standalone/asset_webgpu.kd` | The HTML page, with the shaders, assets and meshes in it |
+| `standalone/webgpu_motion.kd` | Checks the WebAssembly module of `--motion` |
+| `standalone/webgpu_pages.kd` | `--pages` and `--stream-pages`: parts of a mesh that load on demand |
+| `standalone/webgpu_texture.kd` | Texture files and depth maps |
+
+The other files are a package of their own:
 
 | File | What it does |
 |---|---|
@@ -276,10 +293,12 @@ A default build then sends each function that it can express through a second pa
 | `standalone/selena/fibers.kd`, `standalone/selena/fiberbind.kd` | Hair and fibers |
 | `standalone/selena/fractal.kd` | Fractal noise |
 | `standalone/selena/volume.kd` | Volumes |
-| `standalone/selena/ggx.kd` | Reflection of brushed and polished metal |
-| `standalone/selena/pbr.kd` | Clearcoat, Fresnel rim, sheen and the AgX tone curve |
-| `standalone/selena/sampling.kd` | Sobol samples |
-| `standalone/selena/rayframe.kd` | Points on a triangle, and safe origins for the next ray |
+| `standalone/selena/ggx.kd` | Reflection of brushed, polished and rough metal |
+| `standalone/selena/pbr.kd` | Clearcoat, Fresnel rim, sheen, light from the surroundings and the AgX tone curve |
+| `standalone/selena/color.kd` | Color spaces and the other tone curves |
+| `standalone/selena/post.kd` | Bloom, color grading, dithering and other effects on a finished image |
+| `standalone/selena/sampling.kd` | Sobol samples, and random points on disks, spheres, cones and hemispheres |
+| `standalone/selena/rayframe.kd` | Points on a triangle, safe origins for the next ray, camera rays and refraction |
 | `standalone/selena/outputs.kd` | Color and depth outputs |
 | `standalone/selena/plan.kd` | The JSON plan of the bindings |
 | `standalone/selena/translate.kd` | Entry point: source to WGSL and Metal |
@@ -289,9 +308,12 @@ A default build then sends each function that it can express through a second pa
 | `standalone/selena/graph_schedule.kd` | Order of the passes, and which targets share memory |
 | `standalone/selena/graph_budget.kd` | Limits on memory and commands |
 | `standalone/selena/graph_plan.kd` | The JSON plan of the graph |
+| `standalone/selena/graph_indirect.kd` | The compute shader that checks indirect draws |
+| `standalone/selena/graph_native.kd` | A graph with its Metal shaders, for a program that runs it |
+| `standalone/selena/paging.kd`, `standalone/selena/page_data.kd` | Files of mesh parts that load on demand. `page_data.kd` also runs in the page, as WebAssembly |
 | `standalone/selena/checks.kd` | Tests that `kuda selena --self-test` runs |
-| `standalone/selena/bitops_test.kd`, `standalone/selena/dispatch_test.kd`, `standalone/selena/expressions_test.kd`, `standalone/selena/fractal_test.kd`, `standalone/selena/pbr_test.kd`, `standalone/selena/queries_test.kd`, `standalone/selena/volume_test.kd` | Tests of shaders |
-| `standalone/selena/graph_test.kd`, `standalone/selena/graph_budget_test.kd`, `standalone/selena/graph_schedule_test.kd`, `standalone/selena/graph_shader_test.kd` | Tests of graphs |
+| `standalone/selena/bitops_test.kd`, `standalone/selena/color_test.kd`, `standalone/selena/dispatch_test.kd`, `standalone/selena/expressions_test.kd`, `standalone/selena/fractal_test.kd`, `standalone/selena/ggx_test.kd`, `standalone/selena/pbr_test.kd`, `standalone/selena/post_test.kd`, `standalone/selena/queries_test.kd`, `standalone/selena/rayframe_test.kd`, `standalone/selena/sampling_test.kd`, `standalone/selena/volume_test.kd` | Tests of shaders |
+| `standalone/selena/graph_test.kd`, `standalone/selena/graph_budget_test.kd`, `standalone/selena/graph_indirect_test.kd`, `standalone/selena/graph_native_test.kd`, `standalone/selena/graph_schedule_test.kd`, `standalone/selena/graph_shader_test.kd`, `standalone/selena/paging_test.kd` | Tests of graphs |
 
 ## The runtime
 
@@ -313,6 +335,13 @@ The compiler carries these files and puts the parts that a program uses into it.
 | `standalone/runtime/darwin_tasks.kd` | The scheduler on macOS |
 | `standalone/runtime/darwin_net.kd` | The network on macOS |
 | `standalone/runtime/darwin_metal.kd` | Runs a Selena compute shader with Metal on macOS |
+| `standalone/runtime/darwin_graph.kd` | Runs one frame of a Selena pass graph with Metal |
+| `standalone/runtime/darwin_graph_decode.kd` | Reads the description of the graph |
+| `standalone/runtime/darwin_graph_resources.kd`, `standalone/runtime/darwin_graph_pipeline.kd` | Its buffers and textures, and its pipelines and samplers |
+| `standalone/runtime/darwin_graph_encode.kd` | The compute and draw passes of a frame |
+| `standalone/runtime/darwin_graph_indirect.kd` | Checks indirect draws before they run |
+| `standalone/runtime/darwin_graph_live.kd`, `standalone/runtime/darwin_graph_frames.kd` | A graph that stays open: its session, and the frames in flight |
+| `standalone/runtime/darwin_graph_window.kd` | The window of a live graph |
 | `standalone/runtime/ios.kd` | Window, touch and frames on iOS |
 | `standalone/runtime/ios_net.kd` | Datagrams on iOS |
 | `standalone/runtime/windows.kd` | The functions of `system.kd` that differ on Windows |
@@ -339,28 +368,35 @@ Four more files are part of the compiler only:
 
 ## Suites
 
-Each suite is a program in `scripts/`. Its first comment says what it tests and which tools it needs.
+Each suite is a program in `scripts/`. The first comment of most suites says what they test, what they take and which tools they need.
 
 | You changed | Run |
 |---|---|
 | Checker, or what `check` and `build` accept | `test_kudac_verdict.kd`, `test_kudac_wave5_lang.kd`, `test_kudac_errors.kd`, `test_kudac_derive.kd` |
 | Borrows: overlapping views, and views that outlive their storage | `test_kudac_borrow.kd` |
 | Enums and `match`, tuples, function values, generic code and methods, formats, constants | `test_kudac_enum.kd`, `test_kudac_tuple.kd`, `test_kudac_funcval.kd`, `test_kudac_generic.kd`, `test_kudac_format.kd`, `test_kudac_const.kd` |
-| Command line | `test_kudac_cli.kd`, `test_kudac_cache.kd`, `test_kudac_tools.kd`, `test_kudac_capacity.kd`, `test_kudac_lock.kd` |
+| Command line | `test_kudac_cli.kd`, `test_kudac_cache.kd`, `test_kudac_tools.kd`, `test_kudac_capacity.kd`, `test_kudac_lock.kd`, `test_kuda_lock_multipkg.kd`, `test_mll_directory.kd` |
 | Formatter | `test_kudac_fmt.kd` |
 | Markdown pages (`@mdpp`, `@mdpp_file`) | `test_kudac_mdpp.kd` |
+| Kuda Markup (`.kdm`) | `test_kudac_markup.kd`, `test_kudac_kdm_tools.kd` |
 | Editor and agent servers | `test_kudac_native_serve.kd` |
 | Code for amd64 | `test_kudac_codegen.kd`, `test_kudac_vector.kd`, `test_kudac_proof_fuzz.kd`, `test_kudac_native_io.kd`, `test_kudac_native_v011.kd` |
 | Code for arm64 | `test_kudac_arm64.kd` |
 | macOS, Windows | `test_kudac_darwin.kd`, `test_kudac_darwin_tasks.kd`, `test_kudac_windows.kd` |
 | Browser target | `test_kudac_browser.kd` |
+| WebAssembly target | `test_kudac_wasm_methods.kd` |
+| Go target | `test_kudac_gopkg.kd` |
+| WebGPU pages | `test_kudac_webgpu.kd`, `test_kudac_webgpu_texture.kd` |
+| Generators of GPU kernels (`scripts/ptx_*.kd`) | `test_ptx_decode.kd`, `test_ptx_packed.kd`, `test_ptx_prefill.kd`, `test_ptx_projection.kd` |
 | MIR | `test_kudac_mir.kd`, `test_kudac_mir_opt.kd` |
 | Facts, `@realtime`, `@constant_time`, profiles | `test_kudac_facts.kd`, `test_kudac_realtime.kd`, `test_kudac_constant_time.kd`, `test_kudac_pprof.kd` |
 | Seal and sandbox | `test_kudac_seal.kd`, `test_kudac_cell.kd` |
 | Private namespaces (`rfork`, `bind`) | `test_kudac_namespace.kd` |
+| Child processes and Unix sockets | `test_native_proc_unix_cell.kd` |
 | Tape | `test_kudac_tape.kd`, `test_kudac_where.kd`, `test_kudac_tape_cross.kd` |
 | Scheduler and network | `test_kudac_net_wakeup.kd`, `test_kudac_uring.kd` |
-| Libraries | `test_kudac_stdlib.kd`, `test_kudac_collections.kd`, `test_kudac_space.kd`, `test_kudac_tls.kd`, `test_kudac_archive.kd`, `test_kudac_font.kd`, `test_kudac_math3d.kd`, `test_kudac_pqc.kd`, `test_stdlib_ergonomics.kd`, `test_stdlib_url_http_mode.kd` |
+| Libraries | `test_kudac_stdlib.kd`, `test_kudac_collections.kd`, `test_kudac_space.kd`, `test_kudac_tls.kd`, `test_kudac_archive.kd`, `test_kudac_font.kd`, `test_kudac_math3d.kd`, `test_kudac_pqc.kd`, `test_kudac_mldsa.kd`, `test_std_plan9.kd`, `test_sci_remainders.kd`, `test_http_client_and_cell_limit.kd`, `test_stdlib_ergonomics.kd`, `test_stdlib_env_fs_http.kd`, `test_stdlib_fs_https.kd`, `test_stdlib_hex_fs_http.kd`, `test_stdlib_url_http_mode.kd`, `test_stdlib_uuid_fs_http.kd` |
+| Faults that v0.13.0 and v0.14.0 fixed | `test_v013_fixes.kd`, `test_v014_fixes.kd` |
 
 `kuda run scripts/run_suites.kd -- <path-to-kuda>` runs the suites of a release at the same time. The list is in that script. Name one or more suites after the compiler to run only those.
 

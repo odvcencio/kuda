@@ -18,7 +18,7 @@ func main() uses /io/stdout:wo {
 hello, kuda
 ```
 
-`uses /io/stdout:wo` says that `main` may write to standard output. Every function in Kuda declares what it may touch, and the compiler checks it. Leave that part out, and the program does not build:
+`uses /io/stdout:wo` says that the program may write to standard output. The words after `uses` on `main` name everything that the program may touch, and the compiler checks that nothing is missing. Leave that part out, and the program does not build:
 
 ```text
 hello.kd:4 near '(': KD4201 missing capability: main needs /io (stdout) in uses
@@ -26,14 +26,17 @@ hello.kd:4 near '(': KD4201 missing capability: main needs /io (stdout) in uses
 
 ## Install Kuda
 
-Kuda is one program, `kuda`. It needs no C compiler, linker, assembler or Go. The release archives are for Linux: `kuda-selfhost-linux-amd64.tar.gz` and `kuda-selfhost-linux-arm64.tar.gz`, from the [Kuda repository](https://github.com/odvcencio/kuda).
+Kuda is one program, `kuda`. It needs no C compiler, linker, assembler or Go. The release archives are for Linux: `kuda-selfhost-linux-amd64.tar.gz`, and `arm64` in place of `amd64` for a 64-bit Arm processor.
 
-1. Unpack the archive and go to its folder.
-2. Check the files with `sha256sum`.
-3. Put the folder `bin` on your `PATH`.
-4. Check that the compiler starts.
+1. Download the archive and the `.sha256` file beside it from the [releases page](https://github.com/odvcencio/kuda/releases).
+2. Check the archive with `sha256sum`.
+3. Unpack it and go to its folder.
+4. Check the files in it.
+5. Put the folder `bin` on your `PATH`.
+6. Check that the compiler starts.
 
 ```sh
+sha256sum -c kuda-selfhost-linux-amd64.tar.gz.sha256
 tar -xzf kuda-selfhost-linux-amd64.tar.gz
 cd kuda-selfhost-linux-amd64
 sha256sum -c SHA256SUMS
@@ -47,6 +50,8 @@ kuda doctor
 :::tip
 You can also copy `bin/kuda` alone to a folder that is on your `PATH`. The standard library is inside the program.
 :::
+
+The compiler also runs on a Mac with Apple Silicon and on Windows. There is no archive for them: build it on Linux, as the manual shows for [macOS](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#build-for-macos-on-apple-silicon) and for [Windows](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#run-the-compiler-on-windows).
 
 ## Write your first program
 
