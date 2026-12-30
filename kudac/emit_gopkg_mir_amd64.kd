@@ -162,6 +162,32 @@ var kgp_m_cmp_signed: bool = false
 
 var kgp_m_cmp_is_test: bool = false
 
+var kgp_m_cold_lbl: [128]u32
+
+var kgp_m_cold_head: [128]u32
+
+var kgp_m_cold_lend: [128]u32
+
+var kgp_m_cold_lcont: [128]u32
+
+var kgp_m_cold_has_loop: [128]bool
+
+var kgp_m_cold_count: usize = 0
+
+var kgp_m_in_cold: bool = false
+
+var kgp_m_cse_valid: [4]bool
+
+var kgp_m_cse_base: [4]i32
+
+var kgp_m_cse_mul: [4]u64
+
+var kgp_m_cse_reg: [4]i32
+
+var kgp_m_cse_ty: [4]u32
+
+var kgp_m_cse_next: usize = 0
+
 var kgp_m_loop_cont: [32]u32
 
 var kgp_m_loop_end: [32]u32
@@ -360,10 +386,13 @@ func kgp_m_scan_expr(e: u32, depth: u32, if_depth: u32, edepth: u32, stmt_depth:
         if idx < 0 || !kgp_m_loc_is_slice[idx as usize] {
             return false
         }
-        let sbonus: u32 = if if_depth > 0u32 {
-            1u32
-        } else {
-            2u32
+        var sbonus: u32 = 1u32
+        if if_depth == 0u32 {
+            sbonus = if depth >= 2u32 {
+                8u32
+            } else {
+                2u32
+            }
         }
         kgp_m_add_weight(idx, depth, if_depth, sbonus)
         if !kgp_m_is_scalar_ty(mir_ex_ty(r)) {
@@ -424,7 +453,6 @@ func kgp_m_scan_block(head: u32, depth: u32, if_depth: u32, sdepth: u32) -> bool
             }
             kgp_m_touch_loc(idx, true)
         } else if k == IR_STMT_INDEX_SET {
-            kgp_m_cmp_valid = false
             let dst = mir_st_target(s)
             if dst >= mir_ex_count() || mir_ex_kind(dst) != IR_EXPR_INDEX {
                 return false
@@ -438,10 +466,13 @@ func kgp_m_scan_block(head: u32, depth: u32, if_depth: u32, sdepth: u32) -> bool
             if sidx < 0 || !kgp_m_loc_is_slice[sidx as usize] {
                 return false
             }
-            let sbonus: u32 = if if_depth > 0u32 {
-                1u32
-            } else {
-                2u32
+            var sbonus: u32 = 1u32
+            if if_depth == 0u32 {
+                sbonus = if depth >= 2u32 {
+                    8u32
+                } else {
+                    2u32
+                }
             }
             kgp_m_add_weight(sidx, depth, if_depth, sbonus)
             if !kgp_m_scan_expr(idx_ex, depth, if_depth, 0u32, 0u32) {
@@ -510,6 +541,13 @@ func kgp_m_prepare(fi: u32) -> bool {
     kgp_m_used_div0 = false
     kgp_m_last_ax_loc = -1
     kgp_m_cmp_valid = false
+    kgp_m_cold_count = 0
+    kgp_m_in_cold = false
+    kgp_m_cse_valid[0] = false
+    kgp_m_cse_valid[1] = false
+    kgp_m_cse_valid[2] = false
+    kgp_m_cse_valid[3] = false
+    kgp_m_cse_next = 0
     kgp_m_scan_pos = 0u32
     kgp_m_w_count = 0
     kgp_m_reuse_disabled = false
@@ -1295,6 +1333,9 @@ func kgp_m_expr_max_bound(e: u32, depth: u32) -> u64 {
 }
 
 func kgp_m_idx_is_safe(idx_ex: u32, pi: usize) -> bool {
+    if kgp_m_in_cold {
+        return false
+    }
     if idx_ex < mir_ex_count() && ir_ex_check_elided[idx_ex] != 0u8 {
         return true
     }
@@ -2373,6 +2414,53 @@ func kgp_m_emit_expr_to(e: u32, dst: str, d: u32) {
         if op >= IR_OP_EQ && op <= IR_OP_GE {
             common = mir_ex_ty(l)
         }
+        if (r_kind == IR_EXPR_INT || r_kind == IR_EXPR_BOOL) && op == IR_OP_DIV && !kgp_m_is_signed(t) && kgp_m_ty_size(t) == 8u32 {
+            let dval = mir_ex_ival(r) as u64
+            if dval == 1u64 {
+                kgp_m_emit_expr_to(l, dst, d)
+                if dst == "AX" {
+                    kgp_m_last_ax_loc = -1
+                }
+                return
+            }
+            if dval > 0u64 && (dval & (dval - 1u64)) == 0u64 {
+                var dsh: u32 = 0u32
+                var dtmp = dval
+                while (dtmp & 1u64) == 0u64 && dsh < 64u32 {
+                    dtmp = dtmp >> 1u64
+                    dsh += 1u32
+                }
+                kgp_m_emit_expr_to(l, dst, d)
+                kgp_str("\tSHRQ $")
+                kgp_num(dsh as u64)
+                kgp_str(", ")
+                kgp_str(dst)
+                kgp_b(ASCII_NL)
+                if dst == "AX" {
+                    kgp_m_last_ax_loc = -1
+                }
+                return
+            }
+            if dval == 3u64 || dval == 6u64 || dval == 12u64 {
+                var msh: u32 = 1u32
+                if dval == 6u64 {
+                    msh = 2u32
+                } else if dval == 12u64 {
+                    msh = 3u32
+                }
+                kgp_m_emit_expr_to(l, "AX", d)
+                kgp_str("\tMOVQ $12297829382473034411, CX\n\tMULQ CX\n\tMOVQ DX, AX\n\tSHRQ $")
+                kgp_num(msh as u64)
+                kgp_str(", AX\n")
+                kgp_m_last_ax_loc = -1
+                if dst != "AX" {
+                    kgp_str("\tMOVQ AX, ")
+                    kgp_str(dst)
+                    kgp_b(ASCII_NL)
+                }
+                return
+            }
+        }
         if (r_kind == IR_EXPR_INT || r_kind == IR_EXPR_BOOL) && op != IR_OP_DIV && op != IR_OP_MOD && op != IR_OP_MUL {
             var rv = mir_ex_ival(r)
             if r_kind == IR_EXPR_INT && mir_ty_repr(mir_ex_ty(r)) != IR_TY_U64 {
@@ -2985,6 +3073,304 @@ func kgp_m_emit_block(head: u32) {
     kgp_m_emit_block_to(head, -1)
 }
 
+func kgp_m_cse_clear() {
+    kgp_m_cse_valid[0] = false
+    kgp_m_cse_valid[1] = false
+    kgp_m_cse_valid[2] = false
+    kgp_m_cse_valid[3] = false
+    kgp_m_cse_next = 0
+}
+
+func kgp_m_cse_inv_loc(loc_idx: i32) {
+    var i: usize = 0
+    while i < 4 {
+        if kgp_m_cse_valid[i] && kgp_m_cse_base[i] == loc_idx {
+            kgp_m_cse_valid[i] = false
+        }
+        i += 1
+    }
+}
+
+func kgp_m_cse_inv_reg(reg_id: i32) {
+    if reg_id < 0 {
+        return
+    }
+    var i: usize = 0
+    while i < 4 {
+        if kgp_m_cse_valid[i] && kgp_m_cse_reg[i] == reg_id {
+            kgp_m_cse_valid[i] = false
+        }
+        i += 1
+    }
+}
+
+func kgp_m_cse_match_scaled(e: u32, base_out: &mut i32, mul_out: &mut u64) -> bool {
+    if e >= mir_ex_count() || mir_ex_kind(e) != IR_EXPR_BINOP {
+        return false
+    }
+    let op = mir_ex_op(e)
+    if kgp_m_is_signed(mir_ex_ty(e)) || kgp_m_ty_size(mir_ex_ty(e)) != 8u32 {
+        return false
+    }
+    let l = mir_ex_lhs(e)
+    let r = mir_ex_rhs(e)
+    if mir_ex_kind(r) != IR_EXPR_INT {
+        return false
+    }
+    let bl = kgp_m_unwrap_u_local(l)
+    if bl < 0 || kgp_m_is_signed(kgp_m_loc_ty[bl as usize]) {
+        return false
+    }
+    if op == IR_OP_MUL && mir_ex_ival(r) > 0i64 {
+        *base_out = bl
+        * mul_out = mir_ex_ival(r) as u64
+        return true
+    }
+    if op == IR_OP_SHL && mir_ex_ival(r) > 0i64 && mir_ex_ival(r) < 32i64 {
+        *base_out = bl
+        * mul_out = 1u64 << (mir_ex_ival(r) as u64)
+        return true
+    }
+    return false
+}
+
+func kgp_m_is_cold_eligible(head: u32) -> bool {
+    if kgp_m_in_cold || kgp_m_cold_count >= 128 {
+        return false
+    }
+    if !kgp_m_block_ends_exit(head, 0u32) {
+        return false
+    }
+    var cur = head
+    var n_real: u32 = 0u32
+    var steps: u32 = 0u32
+    while cur < mir_st_count() && steps < IR_MAX_STMTS {
+        steps += 1u32
+        let k = mir_st_kind(cur)
+        if k == IR_STMT_IF || k == IR_STMT_WHILE {
+            return false
+        }
+        if k != IR_STMT_NOP {
+            n_real += 1u32
+            if n_real > 4u32 {
+                return false
+            }
+        }
+        cur = mir_st_next(cur)
+    }
+    return n_real >= 1u32
+}
+
+func kgp_m_emit_cmovcc(op: u32, signed: bool, src: str, dst: str) {
+    if op == IR_OP_EQ {
+        kgp_str("\tCMOVQEQ ")
+    } else if op == IR_OP_NE {
+        kgp_str("\tCMOVQNE ")
+    } else if op == IR_OP_LT {
+        if signed {
+            kgp_str("\tCMOVQLT ")
+        } else {
+            kgp_str("\tCMOVQCS ")
+        }
+    } else if op == IR_OP_LE {
+        if signed {
+            kgp_str("\tCMOVQLE ")
+        } else {
+            kgp_str("\tCMOVQLS ")
+        }
+    } else if op == IR_OP_GT {
+        if signed {
+            kgp_str("\tCMOVQGT ")
+        } else {
+            kgp_str("\tCMOVQHI ")
+        }
+    } else if op == IR_OP_GE {
+        if signed {
+            kgp_str("\tCMOVQGE ")
+        } else {
+            kgp_str("\tCMOVQCC ")
+        }
+    }
+    kgp_str(src)
+    kgp_str(", ")
+    kgp_str(dst)
+    kgp_b(ASCII_NL)
+}
+
+// Emit branchless CMOV for bare 1-stmt `if cond { x = rhs }` on GPR-resident 64-bit x.
+func kgp_m_try_emit_cmov(cond: u32, then_head: u32) -> bool {
+    if cond >= mir_ex_count() || mir_ex_kind(cond) != IR_EXPR_BINOP {
+        return false
+    }
+    let cop = mir_ex_op(cond)
+    if cop < IR_OP_EQ || cop > IR_OP_GE {
+        return false
+    }
+    let cl = mir_ex_lhs(cond)
+    let cr = mir_ex_rhs(cond)
+    if mir_ex_kind(cl) != IR_EXPR_LOCAL {
+        return false
+    }
+    let cl_idx = kgp_m_find_loc(mir_ex_lhs(cl))
+    if cl_idx < 0 || kgp_m_loc_reg[cl_idx as usize] < 0 {
+        return false
+    }
+    let cr_k = mir_ex_kind(cr)
+    var cr_reg: i32 = -1
+    var cr_imm: i64 = 0i64
+    var cr_is_imm = false
+    if cr_k == IR_EXPR_INT || cr_k == IR_EXPR_BOOL {
+        cr_imm = mir_ex_ival(cr)
+        if cr_k == IR_EXPR_INT && mir_ty_repr(mir_ex_ty(cr)) != IR_TY_U64 {
+            cr_imm = ir_narrow(mir_ex_ty(cr), cr_imm)
+        }
+        if !kgp_m_fits_i32(cr_imm) {
+            return false
+        }
+        cr_is_imm = true
+    } else if cr_k == IR_EXPR_LOCAL && mir_ex_ty(cr) == mir_ex_ty(cl) {
+        let cri = kgp_m_find_loc(mir_ex_lhs(cr))
+        if cri < 0 || kgp_m_loc_reg[cri as usize] < 0 {
+            return false
+        }
+        cr_reg = kgp_m_loc_reg[cri as usize]
+    } else {
+        return false
+    }
+    // Check then_head has exactly one real stmt: SET/LET x = rhs.
+    var st = then_head
+    var only_st = IR_NONE
+    var steps: u32 = 0u32
+    while st < mir_st_count() && steps < IR_MAX_STMTS {
+        steps += 1u32
+        let sk = mir_st_kind(st)
+        if sk != IR_STMT_NOP {
+            if only_st != IR_NONE {
+                return false
+            }
+            only_st = st
+        }
+        st = mir_st_next(st)
+    }
+    if only_st == IR_NONE {
+        return false
+    }
+    let osk = mir_st_kind(only_st)
+    if osk != IR_STMT_SET {
+        return false
+    }
+    let tid = mir_st_target(only_st)
+    let x_idx = kgp_m_find_loc(tid)
+    if x_idx < 0 || kgp_m_loc_reg[x_idx as usize] < 0 {
+        return false
+    }
+    let x_ty = kgp_m_loc_ty[x_idx as usize]
+    if kgp_m_ty_size(x_ty) != 8u32 {
+        return false
+    }
+    let x_reg_id = kgp_m_loc_reg[x_idx as usize]
+    let x_reg = kgp_m_reg_name(x_reg_id)
+    let rhs = mir_st_expr(only_st)
+    let rk = mir_ex_kind(rhs)
+    let signed = kgp_m_is_signed(mir_ex_ty(cl))
+    let l_reg = kgp_m_reg_name(kgp_m_loc_reg[cl_idx as usize])
+    // Determine src operand for CMOV (must NOT clobber EFLAGS or l_reg/cr_reg).
+    var src_op: str = ""
+    if rk == IR_EXPR_LOCAL && mir_ex_ty(rhs) == x_ty {
+        let rli = kgp_m_find_loc(mir_ex_lhs(rhs))
+        if rli >= 0 && kgp_m_loc_reg[rli as usize] >= 0 && kgp_m_loc_reg[rli as usize] != x_reg_id {
+            src_op = kgp_m_reg_name(kgp_m_loc_reg[rli as usize])
+        } else {
+            return false
+        }
+    } else if rk == IR_EXPR_INT || rk == IR_EXPR_BOOL || rk == IR_EXPR_ZERO {
+        var rimm: i64 = 0i64
+        if rk == IR_EXPR_INT {
+            rimm = mir_ex_ival(rhs)
+            if mir_ty_repr(mir_ex_ty(rhs)) != IR_TY_U64 {
+                rimm = ir_narrow(mir_ex_ty(rhs), rimm)
+            }
+        } else if rk == IR_EXPR_BOOL {
+            rimm = mir_ex_ival(rhs)
+        }
+        if !kgp_m_fits_i32(rimm) {
+            return false
+        }
+        if rimm == 0i64 {
+            kgp_str("\tXORQ AX, AX\n")
+        } else {
+            kgp_str("\tMOVQ $")
+            kgp_signed(rimm)
+            kgp_str(", AX\n")
+        }
+        src_op = "AX"
+        kgp_m_last_ax_loc = -1
+    } else if rk == IR_EXPR_BINOP && mir_ex_ty(rhs) == x_ty && (mir_ex_op(rhs) == IR_OP_ADD || mir_ex_op(rhs) == IR_OP_SUB) {
+        let bl = mir_ex_lhs(rhs)
+        let br = mir_ex_rhs(rhs)
+        if mir_ex_kind(bl) == IR_EXPR_LOCAL && mir_ex_lhs(bl) == tid && mir_ex_kind(br) == IR_EXPR_INT {
+            var dval = mir_ex_ival(br)
+            if mir_ty_repr(mir_ex_ty(br)) != IR_TY_U64 {
+                dval = ir_narrow(mir_ex_ty(br), dval)
+            }
+            if !kgp_m_fits_i32(dval) {
+                return false
+            }
+            if mir_ex_op(rhs) == IR_OP_SUB {
+                dval = -dval
+            }
+            if kgp_m_fits_i32(dval) {
+                kgp_str("\tLEAQ ")
+                kgp_signed(dval)
+                kgp_b(40u8)
+                kgp_str(x_reg)
+                kgp_str("), AX\n")
+                src_op = "AX"
+                kgp_m_last_ax_loc = -1
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+    } else {
+        return false
+    }
+    if cr_is_imm {
+        kgp_str("\tCMPQ ")
+        kgp_str(l_reg)
+        kgp_str(", $")
+        kgp_signed(cr_imm)
+        kgp_b(ASCII_NL)
+    } else {
+        kgp_str("\tCMPQ ")
+        kgp_str(l_reg)
+        kgp_str(", ")
+        kgp_str(kgp_m_reg_name(cr_reg))
+        kgp_b(ASCII_NL)
+    }
+    kgp_m_emit_cmovcc(cop, signed, src_op, x_reg)
+    let pre_max = kgp_m_loc_max[x_idx as usize]
+    var rhs_max: u64 = KGP_M_MAX_U64
+    if !kgp_m_is_signed(x_ty) && !kgp_m_is_signed(mir_ex_ty(rhs)) {
+        rhs_max = kgp_m_expr_max_bound(rhs, 0u32)
+    }
+    kgp_m_invalidate_loc_facts(x_idx as usize)
+    if !kgp_m_is_signed(x_ty) {
+        var jmax = pre_max
+        if rhs_max > jmax {
+            jmax = rhs_max
+        }
+        if jmax < kgp_m_loc_max[x_idx as usize] {
+            kgp_m_loc_max[x_idx as usize] = jmax
+        }
+    }
+    kgp_m_cmp_valid = false
+    kgp_m_cse_inv_loc(x_idx)
+    kgp_m_cse_inv_reg(x_reg_id)
+    return true
+}
+
 func kgp_m_emit_block_to(head: u32, fall_target: i32) {
     var s = head
     var steps: u32 = 0u32
@@ -3000,12 +3386,14 @@ func kgp_m_emit_block_to(head: u32, fall_target: i32) {
             kgp_b(ASCII_NL)
             kgp_m_last_ax_loc = -1
             kgp_m_cmp_valid = false
+            kgp_m_cse_clear()
         } else if k == IR_STMT_CONTINUE {
             kgp_str("\tJMP ")
             kgp_m_lbl(kgp_m_loop_cont[kgp_m_loop_depth - 1])
             kgp_b(ASCII_NL)
             kgp_m_last_ax_loc = -1
             kgp_m_cmp_valid = false
+            kgp_m_cse_clear()
         } else if k == IR_STMT_LET || k == IR_STMT_SET {
             kgp_m_cmp_valid = false
             let tid = mir_st_target(s)
@@ -3038,6 +3426,51 @@ func kgp_m_emit_block_to(head: u32, fall_target: i32) {
                     }
                 }
             }
+            // Local basic-block CSE for scaled address exprs (x * K / x << S).
+            var cse_b: i32 = -1
+            var cse_m: u64 = 0u64
+            let is_cse_expr = dst_reg >= 0 && kgp_m_cse_match_scaled(e, &mut cse_b, &mut cse_m)
+            if is_cse_expr {
+                var ci_hit: i32 = -1
+                var ci_q: usize = 0
+                while ci_q < 4 {
+                    if kgp_m_cse_valid[ci_q] && kgp_m_cse_base[ci_q] == cse_b && kgp_m_cse_mul[ci_q] == cse_m && kgp_m_cse_ty[ci_q] == dst_t {
+                        ci_hit = ci_q as i32
+                        break
+                    }
+                    ci_q += 1
+                }
+                if ci_hit >= 0 {
+                    let hit_r = kgp_m_cse_reg[ci_hit as usize]
+                    if hit_r != dst_reg {
+                        kgp_str("\tMOVQ ")
+                        kgp_str(kgp_m_reg_name(hit_r))
+                        kgp_str(", ")
+                        kgp_str(kgp_m_reg_name(dst_reg))
+                        kgp_b(ASCII_NL)
+                    }
+                    kgp_m_invalidate_loc_facts(idx)
+                    kgp_m_cse_inv_loc(idx as i32)
+                    kgp_m_cse_inv_reg(dst_reg)
+                    if next_max < kgp_m_loc_max[idx] {
+                        kgp_m_loc_max[idx] = next_max
+                    }
+                    if scale_bl >= 0 {
+                        var ai_cs: usize = 0
+                        while ai_cs < orig_aff_n {
+                            if kgp_m_aff_loc[ai_cs] == scale_bl && kgp_m_aff_k[ai_cs] == scale_bk {
+                                let ac = kgp_m_aff_c[ai_cs]
+                                if ac <= KGP_M_MAX_U64 && kgp_m_loc_max[scale_bl as usize] <= (KGP_M_MAX_U64 - ac) / scale_bk {
+                                    kgp_m_add_affine_fact(idx as i32, 1u64, ac, kgp_m_aff_pi[ai_cs])
+                                }
+                            }
+                            ai_cs += 1
+                        }
+                    }
+                    s = mir_st_next(s)
+                    continue
+                }
+            }
             // Fast in-place update for x = x (+|-|^|&||) imm|local (GPR or spill!).
             if ek == IR_EXPR_BINOP && mir_ex_ty(e) == dst_t {
                 let bop = mir_ex_op(e)
@@ -3061,6 +3494,8 @@ func kgp_m_emit_block_to(head: u32, fall_target: i32) {
                                 kgp_m_norm(kgp_m_reg_name(dst_reg), dst_t)
                             }
                             kgp_m_invalidate_loc_facts(idx)
+                            kgp_m_cse_inv_loc(idx as i32)
+                            kgp_m_cse_inv_reg(dst_reg)
                             if next_max < kgp_m_loc_max[idx] {
                                 kgp_m_loc_max[idx] = next_max
                             }
@@ -3080,6 +3515,8 @@ func kgp_m_emit_block_to(head: u32, fall_target: i32) {
                                 kgp_m_norm(kgp_m_reg_name(dst_reg), dst_t)
                             }
                             kgp_m_invalidate_loc_facts(idx)
+                            kgp_m_cse_inv_loc(idx as i32)
+                            kgp_m_cse_inv_reg(dst_reg)
                             if next_max < kgp_m_loc_max[idx] {
                                 kgp_m_loc_max[idx] = next_max
                             }
@@ -3172,6 +3609,17 @@ func kgp_m_emit_block_to(head: u32, fall_target: i32) {
             }
             if next_max < kgp_m_loc_max[idx] {
                 kgp_m_loc_max[idx] = next_max
+            }
+            kgp_m_cse_inv_loc(idx as i32)
+            kgp_m_cse_inv_reg(dst_reg)
+            if is_cse_expr && cse_b != (idx as i32) && kgp_m_loc_reg[cse_b as usize] != dst_reg {
+                let cslot = kgp_m_cse_next
+                kgp_m_cse_valid[cslot] = true
+                kgp_m_cse_base[cslot] = cse_b
+                kgp_m_cse_mul[cslot] = cse_m
+                kgp_m_cse_reg[cslot] = dst_reg
+                kgp_m_cse_ty[cslot] = dst_t
+                kgp_m_cse_next = (cslot + 1) & 3
             }
             if copy_src >= 0 {
                 kgp_m_lt_slice[idx] = copy_lt
@@ -3336,8 +3784,31 @@ func kgp_m_emit_block_to(head: u32, fall_target: i32) {
             let breg = kgp_m_slice_ptr_reg(pi, "CX")
             kgp_m_store_elem("AX", breg, "DX", elem_ty, elem_sz)
         } else if k == IR_STMT_IF {
+            kgp_m_cse_clear()
             let has_else = mir_st_else(s) < mir_st_count()
             let then_exits = kgp_m_block_ends_exit(mir_st_then(s), 0u32)
+            // Cold-block outlining for short exiting guards (keeps hot fallthrough straight-line!).
+            if !has_else && then_exits && kgp_m_is_cold_eligible(mir_st_then(s)) {
+                let l_cold = kgp_m_next_lbl()
+                let ci = kgp_m_cold_count
+                kgp_m_cold_lbl[ci] = l_cold
+                kgp_m_cold_head[ci] = mir_st_then(s)
+                kgp_m_cold_has_loop[ci] = kgp_m_loop_depth > 0
+                if kgp_m_loop_depth > 0 {
+                    kgp_m_cold_lend[ci] = kgp_m_loop_end[kgp_m_loop_depth - 1]
+                    kgp_m_cold_lcont[ci] = kgp_m_loop_cont[kgp_m_loop_depth - 1]
+                }
+                kgp_m_cold_count = ci + 1
+                kgp_m_emit_branch(e, true, l_cold)
+                kgp_m_record_cond_fact(e, false)
+                s = mir_st_next(s)
+                continue
+            }
+            // Branchless CMOV for bare 1-stmt `if cond { x = rhs }`.
+            if !has_else && !then_exits && kgp_m_try_emit_cmov(e, mir_st_then(s)) {
+                s = mir_st_next(s)
+                continue
+            }
             let is_last = kgp_m_is_last_non_nop(mir_st_next(s))
             let thread_end = is_last && fall_target >= 0
             let l_else = if !has_else && thread_end {
@@ -3383,6 +3854,7 @@ func kgp_m_emit_block_to(head: u32, fall_target: i32) {
                 kgp_str(":\n")
                 kgp_m_last_ax_loc = -1
                 kgp_m_cmp_valid = false
+                kgp_m_cse_clear()
                 kgp_m_restore_facts(false)
                 kgp_m_record_cond_fact(e, false)
                 kgp_m_emit_block_to(mir_st_else(s), inner_fall)
@@ -3399,6 +3871,7 @@ func kgp_m_emit_block_to(head: u32, fall_target: i32) {
                 }
                 kgp_m_last_ax_loc = -1
                 kgp_m_cmp_valid = false
+                kgp_m_cse_clear()
                 kgp_m_restore_facts(true)
                 kgp_m_clear_modified_in_block(mir_st_then(s), 0u32)
                 kgp_m_clear_modified_in_block(mir_st_else(s), 0u32)
@@ -3441,6 +3914,7 @@ func kgp_m_emit_block_to(head: u32, fall_target: i32) {
                 }
                 kgp_m_last_ax_loc = -1
                 kgp_m_cmp_valid = false
+                kgp_m_cse_clear()
                 kgp_m_restore_facts(true)
                 if then_exits {
                     // Guard early-return/break/continue: negated condition holds on fallthrough!
@@ -3473,6 +3947,7 @@ func kgp_m_emit_block_to(head: u32, fall_target: i32) {
             }
         } else if k == IR_STMT_WHILE {
             kgp_m_cmp_valid = false
+            kgp_m_cse_clear()
             let l_cont = kgp_m_next_lbl()
             let l_end = kgp_m_next_lbl()
             kgp_m_save_facts()
@@ -3485,6 +3960,7 @@ func kgp_m_emit_block_to(head: u32, fall_target: i32) {
             kgp_str(":\n")
             kgp_m_last_ax_loc = -1
             kgp_m_cmp_valid = false
+            kgp_m_cse_clear()
             kgp_m_emit_branch(e, false, l_end)
             kgp_m_record_cond_fact(e, true)
             kgp_m_emit_block_to(mir_st_then(s), l_cont as i32)
@@ -3495,11 +3971,13 @@ func kgp_m_emit_block_to(head: u32, fall_target: i32) {
             kgp_str(":\n")
             kgp_m_last_ax_loc = -1
             kgp_m_cmp_valid = false
+            kgp_m_cse_clear()
             kgp_m_loop_depth -= 1
             kgp_m_restore_facts(true)
             kgp_m_clear_modified_keep_bounds(mir_st_then(s))
         } else if k == IR_STMT_RETURN {
             kgp_m_cmp_valid = false
+            kgp_m_cse_clear()
             if kgp_m_ret_ty != IR_TY_VOID {
                 let r_loc = if mir_ex_kind(e) == IR_EXPR_LOCAL {
                     kgp_m_find_loc(mir_ex_lhs(e))
@@ -3567,6 +4045,41 @@ func kgp_amd64_emit_mir(fi: u32, sym: str) {
     kgp_m_emit_block(head)
     if mir_st_kind(ir_tail_of(head)) != IR_STMT_RETURN {
         kgp_m_emit_ret_zero()
+    }
+    // Emit outlined cold stubs with strictly conservative bounds (safe = false).
+    if kgp_m_cold_count > 0 {
+        kgp_m_in_cold = true
+        var ci_o: usize = 0
+        while ci_o < kgp_m_cold_count {
+            kgp_m_lbl(kgp_m_cold_lbl[ci_o])
+            kgp_str(":\n")
+            kgp_m_last_ax_loc = -1
+            kgp_m_cmp_valid = false
+            kgp_m_cse_clear()
+            var q_c: usize = 0
+            while q_c < kgp_m_param_count {
+                kgp_m_len_min[q_c] = 0u64
+                q_c += 1
+            }
+            q_c = 0
+            while q_c < kgp_m_loc_count {
+                kgp_m_lt_slice[q_c] = 0u32
+                kgp_m_loc_max[q_c] = kgp_m_ty_max_u64(kgp_m_loc_ty[q_c])
+                q_c += 1
+            }
+            kgp_m_aff_count = 0
+            if kgp_m_cold_has_loop[ci_o] {
+                kgp_m_loop_depth = 1
+                kgp_m_loop_end[0] = kgp_m_cold_lend[ci_o]
+                kgp_m_loop_cont[0] = kgp_m_cold_lcont[ci_o]
+            } else {
+                kgp_m_loop_depth = 0
+            }
+            kgp_m_emit_block_to(kgp_m_cold_head[ci_o], -1)
+            ci_o += 1
+        }
+        kgp_m_loop_depth = 0
+        kgp_m_in_cold = false
     }
     if kgp_m_used_oob {
         kgp_m_lbl(999998u32)
