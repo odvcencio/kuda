@@ -119,7 +119,8 @@ This is a summary. `grammar/kuda.rules` is the complete grammar. `[ ]` marks an 
 file         = { pkg | import | { attribute } item } ;
 pkg          = "pkg" path ;
 import       = "import" ( spec | "(" { spec } ")" ) ;
-spec         = ( path | string ) [ "as" name | "." "{" name { "," name } [ "," ] "}" ] ;
+spec         = ( path | string ) [ "as" name | "." "{" imported { "," imported } [ "," ] "}" ] ;
+imported     = name [ "as" name ] ;
 attribute    = "@" name [ "(" argument { "," argument } ")" ] ;
 
 item         = function | struct | enum | trait | impl | const | global | alias
@@ -130,7 +131,9 @@ function     = "func" [ "(" parameter ")" ] name [ type_params ]
                [ "->" type | "!" ] [ "uses" use { "," use } ] block ;
 parameter    = [ "mut" ] name ":" type ;
 type_params  = "<" type_param { "," type_param } ">" ;
-type_param   = name [ ":" path { "+" path } ] | "const" name ":" type ;
+type_param   = name [ ":" bounds ] | "const" name ":" type ;
+bounds       = bound { "+" bound } ;
+bound        = path [ "<" type { "," type } ">" ] ;
 use          = capability_path [ ":" mode ] ;
 mode         = "ro" | "wo" | "rw" | "ctl" | "stat" | "exec" | "none" ;
 
@@ -138,7 +141,7 @@ struct       = [ "linear" ] "struct" name [ type_params ] "{" { field } "}" ;
 field        = name ":" type [ "=" expr ] ;
 enum         = [ "linear" ] "enum" name [ type_params ] [ ":" type ] "{" { variant } "}" ;
 variant      = name [ "=" expr | "(" int ")" | "(" type { "," type } ")" | "{" { field } "}" ] ;
-trait        = "trait" name [ type_params ] "{" { function } "}" ;
+trait        = "trait" name [ type_params ] [ ":" bounds ] "{" { function } "}" ;
 impl         = "impl" [ type_params ] type [ "for" type ] "{" { function } "}" ;
 const        = "const" ( const_spec | "(" { const_spec } ")" ) ;
 const_spec   = name [ ":" type ] "=" expr ;
@@ -160,6 +163,10 @@ statement    = "let" ( var_spec | "(" name "," name { "," name } ")" "=" expr )
 expr         = "if" expr block "else" ( block | expr ) | "match" expr "{" { arm } "}"
              | "par" block | operator_expression ;
 arm          = pattern { "|" pattern } [ "if" expr ] "=>" ( operator_expression "," | block [ "," ] ) ;
+pattern      = "_" | name | literal | "-" ( int | float )
+             | variant_name [ "(" pattern { "," pattern } ")" | "{" [ pat_field { "," pat_field } ] "}" ] ;
+variant_name = "." name | path "." name ;
+pat_field    = name [ ":" pattern ] ;
 closure      = "|" name ":" type { "," name ":" type } "|" ( expr | block ) ;
 
 func_type    = "func" "(" [ func_param { "," func_param } [ "," ] ] ")" [ "->" type ] ;
@@ -167,7 +174,7 @@ func_param   = [ name ":" ] [ "mut" ] type ;
 tuple_type   = "(" type "," type { "," type } ")" ;
 ```
 
-`import std.text.{ParseU64, SplitNext}` brings those exported names into this file. Normal package visibility and capability checks still apply. A selective import cannot also have an `as` alias.
+`import std.text.{ParseU64 as Parse, SplitNext}` brings `Parse` and `SplitNext` into this file. A quoted path also accepts a selection, as in `import "demo/lib".{Add, Sub as Minus}`. Rename individual names inside the braces. Each local name must be unique. Package visibility, deprecation warnings and capability checks still apply.
 
 A native package can declare `extern "c"` functions. Calling one requires `/unsafe/ffi:ctl`. The static native linker cannot resolve dynamic C symbols. Both `check` and `build` report `KD2415` for such calls, while `explain --caps` can inspect their requirements.
 
@@ -262,8 +269,9 @@ func Port(name: str) -> u16 {
 ```
 
 - Patterns are enum cases, numbers, `true` and `false`, text, bytes, names of constants and `_`. `|` joins alternatives. Alternatives that bind a name must bind the same names with matching types. In a result match, a bare error enum covers all its variants without covering the other error types.
+- A numeric pattern can have a leading minus sign. In `-128 | 127 => 1,` both alternatives fit an `i8`. A literal outside the range of the subject gives `KD2004`. A float pattern on an integer gives `KD2015`. Float equality treats both signs of zero alike. NaN never matches a numeric literal.
+- In `.Rect { w: 4, h: height }`, the arm tests `w` and binds `h` to `height`. A field can contain a nested variant, as in `.Wrap { item: .Point { x: -1, y } }`. Use `.Empty {}` for a variant with no fields. A literal test leaves other values of the variant uncovered.
 - A new name as a pattern takes every value that is left, and holds a copy of it. The name of a local or a parameter is refused (`KD2302`). Write `x if x == limit => ...`.
-- A number below zero cannot stand in a pattern. Give it a name with `const Low: i64 = -1`, or use a condition.
 - `pattern if condition` takes a value only when the condition is true. If not, the next arm is tried.
 - A `match` covers every case (`KD2301`). For an enum and a `bool` that means an arm for each case, a `_` arm or an arm that is a name. For numbers and text it means one of the last two. An arm with a condition does not count.
 - An arm that can never be taken is refused (`KD2302`).
@@ -892,6 +900,8 @@ func main() uses /io/stdout:wo {
 | An unknown type name | `KD2005` |
 
 **Const parameters.** `struct Grid<T, const N: usize> { cells: [N * 2]T }` takes a number as an argument: `Grid<u8, 3>`.
+
+**Trait arguments.** In `func read<T, U: Named<T>>(x: U) -> T`, the bound requires an implementation of `Named<T>` for `U`. A supertrait can use the same type parameter, as in `trait Sub<T>: Tag<T>`. Join multiple bounds with `+`.
 
 **Traits.** A trait lists methods. A bound asks for them (`KD2802` when they are missing):
 

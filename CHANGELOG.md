@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Selective imports accept aliases and quoted paths. A trait bound can take type arguments. `match` accepts negative numbers, nested enum fields and empty variant braces. See the [language reference](docs/SPEC.md).
+
 - Native programs can use signed `par for` ranges, nested `par`, channel selection with `alt`, computed arena and channel sizes, and fused iterator pipelines. [The language reference](docs/SPEC.md) describes the checks and runtime limits.
 
 - Native packages support selective imports, generic traits, record and enum initializers, and optional propagation. `kuda test --list` includes `unit` and `bench` blocks. A `bench` block runs once without timing.
@@ -23,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Run `kuda miri` to interpret a program and `kuda sim` to compare repeated executions on Linux. The standalone compiler also provides `acid`, `fix`, `mod`, `pprof top`, `explain --caps` and `verify-receipt`. See the [tooling guide](docs/TOOLING_AND_ENTERPRISE.md#inspect-a-program).
 
 ### Fixed
+
+- A source limit error identifies the file that exceeds the limit, including in `check --json`.
+
+- Float patterns now compare both signs of zero equally in direct and optimized builds. The compiler rejects out-of-range integer patterns before conversion on native, WebAssembly and Go package targets. Aliases keep deprecation warnings attached to the imported function.
+
+- The site uses the grammar bundled with `kuda highlight`. The retired `grammar/kuda.bin` file is no longer distributed. Use `kuda grammar grammar/kuda.rules out.raw` to generate a native parser table.
 
 - `kuda verify` now distinguishes a float divisor that might be zero from one known to be zero at the division. It still reports `div_non_zero COUNTEREXAMPLE` for zero literals and branches such as `if d == 0.0 { return 1.0 / d }`. Integer checks are unchanged. A divisor with an unknown type reports `UNPROVEN` and exits with status 1.
 

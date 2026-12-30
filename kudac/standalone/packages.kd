@@ -622,7 +622,7 @@ func dataSize(data: []u8, p: usize) -> usize {
 func copyBundleSource(data: []u8, dataOff: usize, m: usize, name: str) {
     let start = filled
     if m > storage.len - filled {
-        full(pos, storage.len, "bytes of source in all packages")
+        sourceFull(name, m)
     }
     let dst = storage[filled..filled + m]
     let src = data[dataOff..dataOff + m]
@@ -887,17 +887,17 @@ func bindSelectEdge(u: usize, target: usize) {
     bindImport(u, "", target)
 }
 
-func bindSelect(u: usize, tok: usize, target: usize) {
-    let sym = tokenSym[tok]
-    let name = tokens[tok].word
+func bindSelect(u: usize, remoteTok: usize, localTok: usize, target: usize) {
+    let sym = tokenSym[localTok]
+    let name = tokens[localTok].word
     if hasImportBinding(u, name) || hasSelectBinding(u, sym) {
-        errorAt(tok, "KD5011 duplicate import binding")
+        errorAt(localTok, "KD5011 duplicate import binding")
     }
     if selectCount + 1 == selected.len {
         problem("selective import capacity")
     }
     selectCount += 1
-    selected[selectCount] = SelectBinding.{ local: name, sym: sym, target: target, at: tok, next: selectHead[u] }
+    selected[selectCount] = SelectBinding.{ local: name, sym: sym, target: target, at: remoteTok, next: selectHead[u] }
     selectHead[u] = selectCount
 }
 
@@ -914,12 +914,13 @@ func validateSelects() {
         var s = selectHead[u]
         while s != 0 {
             let sel = selected[s]
-            let d = lookupDeclSym(sel.target, sel.sym)
+            let remote = tokens[sel.at].word
+            let d = lookupDeclSym(sel.target, tokenSym[sel.at])
             if d == 0 {
-                errorAt(sel.at, join("KD2002 undefined name: ", sel.local, ""))
+                errorAt(sel.at, join("KD2002 undefined name: ", remote, ""))
             }
-            if !isExportedName(sel.local) {
-                errorAt(sel.at, join("KD5003 unexported import item: ", sel.local, ""))
+            if !isExportedName(remote) {
+                errorAt(sel.at, join("KD5003 unexported import item: ", remote, ""))
             }
             s = sel.next
         }
@@ -1008,8 +1009,9 @@ func resolveImport(u: usize) uses /fs:rw {
     var alias = name
     var selective = false
     var selToks: [128]usize
+    var selLocalToks: [128]usize
     var selCount: usize = 0
-    if tokens[at].kind != 3 && isSym(SymDot) && tokenSym[pos + 1] == SymLBrace {
+    if isSym(SymDot) && tokenSym[pos + 1] == SymLBrace {
         selective = true
         pos += 2
         if isSym(SymRBrace) {
@@ -1019,8 +1021,15 @@ func resolveImport(u: usize) uses /fs:rw {
             if selCount == selToks.len {
                 problem("selective import capacity")
             }
-            selToks[selCount] = pos
+            let remoteTok = pos
             ident()
+            var localTok = remoteTok
+            if takeSym(SymAs) {
+                localTok = pos
+                ident()
+            }
+            selToks[selCount] = remoteTok
+            selLocalToks[selCount] = localTok
             selCount += 1
             if !takeSym(SymComma) {
                 needSym(SymRBrace)
@@ -1153,7 +1162,7 @@ func resolveImport(u: usize) uses /fs:rw {
     if selective {
         bindSelectEdge(u, other)
         for i in 0..selCount {
-            bindSelect(u, selToks[i], other)
+            bindSelect(u, selToks[i], selLocalToks[i], other)
         }
     } else {
         bindImport(u, alias, other)
@@ -1522,16 +1531,13 @@ func diffRunOne(bin: str, args: []str, outPath: str, errPath: str, exitCode: &mu
     return true
 }
 
-func runDiffOpt(sources: []str, args: []str) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
+func runDiffOpt(sources: []str, args: []str, cpu: str) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
     var exeBuf: [4096]u8
     var selfExe = os.self_exe(exeBuf[..])
     if selfExe == "" {
         selfExe = os.argv(0)
     }
-    var tmpDir = "/tmp"
-    if os.windows() {
-        tmpDir = os.env("TEMP") ?? "."
-    }
+    let tmpDir = temporaryFolder()
     var pidBuf: [24]u8
     var nsBuf: [24]u8
     let prefix = join(join(tmpDir, "/kuda-diffopt-", diffU64Text(os.pid() as u64, pidBuf[..])), "-", diffU64Text(clock.mono_ns(), nsBuf[..]))
@@ -1555,6 +1561,18 @@ func runDiffOpt(sources: []str, args: []str) -> i32 uses /fs:rw, /proc:exec, /cl
     da += 1
     directArgs[da] = "--no-cache"
     da += 1
+    if cpu != "" {
+        directArgs[da] = join("--cpu=", cpu, "")
+        da += 1
+    }
+    if fastMath {
+        directArgs[da] = "--fast-math"
+        da += 1
+    }
+    if !vectors {
+        directArgs[da] = "--simd=scalar"
+        da += 1
+    }
     directArgs[da] = "-o"
     da += 1
     directArgs[da] = directBin
@@ -1575,6 +1593,18 @@ func runDiffOpt(sources: []str, args: []str) -> i32 uses /fs:rw, /proc:exec, /cl
     ma += 1
     mirArgs[ma] = "--no-cache"
     ma += 1
+    if cpu != "" {
+        mirArgs[ma] = join("--cpu=", cpu, "")
+        ma += 1
+    }
+    if fastMath {
+        mirArgs[ma] = "--fast-math"
+        ma += 1
+    }
+    if !vectors {
+        mirArgs[ma] = "--simd=scalar"
+        ma += 1
+    }
     mirArgs[ma] = "-o"
     ma += 1
     mirArgs[ma] = mirBin
@@ -1735,7 +1765,7 @@ func pgoSplitArgs(text: str, mut out: []mut str, outCount: &mut usize) -> bool u
         out[count] = str.slice(text, start, i)
         count += 1
     }
-    *outCount = count
+    * outCount = count
     return true
 }
 
@@ -1744,7 +1774,7 @@ func pgoPushArg(mut dst: []mut str, count: &mut usize, val: str) {
         problem("too many build arguments for --pgo-train")
     }
     dst[*count] = val
-    *count += 1
+    * count += 1
 }
 
 func pgoCollectFlags(argc: usize, mut dst: []mut str, count: &mut usize, includeFinalOnly: bool) {
@@ -1763,9 +1793,9 @@ func pgoCollectFlags(argc: usize, mut dst: []mut str, count: &mut usize, include
                 continue
             }
         }
-        if s.starts_with("--cpu=") || s == "--fast-math" || s.starts_with("--simd=") || s.starts_with("--proof-opt=") || s.starts_with("--platform=") || s.starts_with("--io=") {
+        if s.starts_with("--cpu=") || s == "--fast-math" || s.starts_with("--simd=") || s.starts_with("--proof-opt=") || s.starts_with("--platform=") || s.starts_with("--io=") || s.starts_with("--seal") || s.starts_with("--tape") {
             pgoPushArg(dst, count, s)
-        } else if includeFinalOnly && (s == "--facts" || s == "--no-cache" || s == "--pprof" || s == "--time" || s.starts_with("--seal") || s.starts_with("--sign-key=") || s.starts_with("--tape") || s == "--mir" || s.starts_with("--mir=") || s == "-O2") {
+        } else if includeFinalOnly && (s == "--facts" || s == "--no-cache" || s == "--pprof" || s == "--time" || s.starts_with("--sign-key=") || s == "--mir" || s.starts_with("--mir=") || s == "-O2") {
             pgoPushArg(dst, count, s)
         }
         i += 1
@@ -1787,14 +1817,19 @@ func runPgoTrain(sources: []str, trainArgsStr: str, outPath: str, argc: usize) -
     if !optionReady("--instrument=counts") {
         return 2
     }
-    if !pprofReady() || !sealReady() || !ringReady() || !tapeReady() || !factsReady() {
+    if os.darwin() || os.windows() || os.arm64() != arm64 {
+        eprintln("kuda: --pgo-train must run on the target Linux architecture")
         return 2
     }
     // Reject incompatible flags before creating temp files or building.
     var fi: usize = 2
     while fi < argc {
         let fs_arg = os.argv(fi)
-        if fs_arg.starts_with("--pgo=") || fs_arg.starts_with("--instrument=") || fs_arg == "--direct" || fs_arg == "-O0" || fs_arg == "--fast" || fs_arg == "--mir=off" {
+        if fs_arg == "-o" || fs_arg == "--embed" || fs_arg == "--bundle" || fs_arg == "--tables" {
+            fi += 2
+            continue
+        }
+        if fs_arg.starts_with("--mir=check:") || fs_arg.starts_with("--pgo=") || fs_arg.starts_with("--instrument=") || fs_arg == "--direct" || fs_arg == "-O0" || fs_arg == "--fast" || fs_arg == "--mir=off" {
             eprintln("KD3402 --pgo-train cannot be combined with {}", fs_arg)
             return 2
         }
@@ -1810,20 +1845,16 @@ func runPgoTrain(sources: []str, trainArgsStr: str, outPath: str, argc: usize) -
     if selfExe == "" {
         selfExe = os.argv(0)
     }
-    var tmpDir = "/tmp"
-    if os.windows() {
-        tmpDir = os.env("TEMP") ?? "."
-    }
+    let tmpDir = temporaryFolder()
     var pidBuf: [24]u8
     var nsBuf: [24]u8
     let prefix = join(join(tmpDir, "/kuda-pgo-", diffU64Text(os.pid() as u64, pidBuf[..])), "-", diffU64Text(clock.mono_ns(), nsBuf[..]))
     let tmpBin = join(prefix, "-train", "")
-    let tmpOut = join(prefix, "-train.out", "")
+    let tmpSeal = join(tmpBin, ".seal.json", "")
     let tmpCounts = join(prefix, "-counts.txt", "")
     defer fs.unlink(tmpBin)
-    defer fs.unlink(tmpOut)
+    defer fs.unlink(tmpSeal)
     defer fs.unlink(tmpCounts)
-
     var trainBuildArgs: [560]str
     var ta: usize = 0
     pgoPushArg(trainBuildArgs[..], &mut ta, "build")
@@ -1841,41 +1872,9 @@ func runPgoTrain(sources: []str, trainArgsStr: str, outPath: str, argc: usize) -
         eprintln("pgo-train: instrumented build failed (exit={}, err={}):\n{}", tb.val, tb.err, diffBuildOut[0..buildLen].as_str())
         return 1
     }
-
-    var exitCode: i32 = 0
-    var emptyEnv: [0]str
-    let spawned = proc.start(tmpBin, runArgs[0..runArgCount], emptyEnv[..], "", "", tmpOut, tmpCounts)
-    if spawned.err != 0 {
-        eprintln("pgo-train: failed to run {} (err={})", tmpBin, spawned.err)
+    if !pgoChild("training run", tmpBin, runArgs[0..runArgCount], "/dev/null", tmpCounts, 60000000000u64) {
         return 1
     }
-    var done = false
-    let deadline = clock.mono_ns() + 60000000000u64
-    while !done {
-        let w = proc.wait_nb(spawned.val, &mut exitCode)
-        if w.err != 0 {
-            let _k = proc.kill(spawned.val, 9)
-            pgoReapChild(spawned.val, &mut exitCode)
-            eprintln("pgo-train: wait failed for {} (err={})", tmpBin, w.err)
-            return 1
-        }
-        if w.val {
-            done = true
-        } else {
-            if clock.mono_ns() >= deadline {
-                let _k = proc.kill(spawned.val, 9)
-                pgoReapChild(spawned.val, &mut exitCode)
-                eprintln("pgo-train: timed out running {}", tmpBin)
-                return 1
-            }
-            clock.sleep_ms(1)
-        }
-    }
-    if exitCode != 0 {
-        eprintln("pgo-train: training run exited with status {}", exitCode)
-        return 1
-    }
-
     var finalArgs: [560]str
     var fa: usize = 0
     pgoPushArg(finalArgs[..], &mut fa, "build")
@@ -1886,13 +1885,44 @@ func runPgoTrain(sources: []str, trainArgsStr: str, outPath: str, argc: usize) -
     for i in 0..sources.len {
         pgoPushArg(finalArgs[..], &mut fa, sources[i])
     }
-    buildLen = 0
-    let fb = proc.run(selfExe, finalArgs[0..fa], b"", diffBuildOut[..], &mut buildLen, 120000)
-    if fb.err != 0 || fb.val != 0 {
-        eprintln("pgo-train: PGO rebuild failed (exit={}, err={}):\n{}", fb.val, fb.err, diffBuildOut[0..buildLen].as_str())
+    // Inherit the two streams separately. --mir=print can exceed the
+    // instrumented build's diagnostic buffer and must reach stdout intact.
+    if !pgoChild("rebuild", selfExe, finalArgs[0..fa], "", "", 120000000000u64) {
         return 1
     }
     return 0
+}
+
+func pgoChild(step: str, bin: str, args: []str, outPath: str, errPath: str, timeout: u64) -> bool uses /proc:exec, /clock:ro, /io/stderr:wo {
+    var emptyEnv: [0]str
+    let child = proc.start(bin, args, emptyEnv[..], "", "", outPath, errPath)
+    if child.err != 0 {
+        eprintln("pgo-train: could not start {} (err={})", step, child.err)
+        return false
+    }
+    var code: i32 = 0
+    let deadline = clock.mono_ns() + timeout
+    while true {
+        let w = proc.wait_nb(child.val, &mut code)
+        if w.err == 0 && w.val {
+            if code != 0 {
+                eprintln("pgo-train: {} exited with status {}", step, code)
+            }
+            return code == 0
+        }
+        if w.err != 0 || clock.mono_ns() >= deadline {
+            let _k = proc.kill(child.val, 9)
+            pgoReapChild(child.val, &mut code)
+            if w.err != 0 {
+                eprintln("pgo-train: wait failed for {} (err={})", step, w.err)
+            } else {
+                eprintln("pgo-train: timed out during {}", step)
+            }
+            return false
+        }
+        clock.sleep_ms(1)
+    }
+    return false
 }
 
 func main() -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro, /rand:ro {
@@ -2282,6 +2312,10 @@ func main() -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:
                 return 2
             }
         } else if s.starts_with("--pgo-train=") {
+            if pgoTrainSet {
+                eprintln("kuda: supply --pgo-train only once")
+                return 2
+            }
             pgoTrainCmd = str.slice(s, 12, s.len)
             pgoTrainSet = true
         } else if s.starts_with("--cpu=") {
@@ -2327,13 +2361,21 @@ func main() -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:
         }
         arg += 1
     }
+    if cpuMode == "haswell" && arm64 {
+        eprintln("kuda: --cpu=haswell requires an amd64 target")
+        return 2
+    }
     resolveCpuOption(cpuMode)
     if diffOpt {
+        if pgoTrainSet {
+            eprintln("KD3402 --pgo-train cannot be combined with --diff-opt")
+            return 2
+        }
         if n == 0 {
             eprintln("kuda: --diff-opt needs a source file or a directory")
             return usageOf(cmd)
         }
-        return runDiffOpt(source[0..n], diffArgs[0..diffArgCount])
+        return runDiffOpt(source[0..n], diffArgs[0..diffArgCount], cpuMode)
     }
     if outputPath == "" {
         eprintln("kuda: a build needs -o <output>")
@@ -2342,9 +2384,6 @@ func main() -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:
     if n == 0 {
         eprintln("kuda: a build needs a source file or a directory")
         return usageOf(cmd)
-    }
-    if pgoTrainSet {
-        return runPgoTrain(source[0..n], pgoTrainCmd, outputPath, argc)
     }
     if counting && !optionReady("--instrument=counts") {
         return 2
@@ -2359,6 +2398,9 @@ func main() -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:
     }
     if !staleSidesReady(outputPath, sealing, facting) {
         return 1
+    }
+    if pgoTrainSet {
+        return runPgoTrain(source[0..n], pgoTrainCmd, outputPath, argc)
     }
     var tStart: u64 = 0
     var tBundle: u64 = 0
