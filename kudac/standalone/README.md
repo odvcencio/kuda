@@ -5471,8 +5471,8 @@ The compiler counts the program with all imported packages. The message starts w
 
 | What | Limit |
 |---|---|
-| Source | 6,291,456 bytes |
-| Tokens | 1,048,576 |
+| Source | 12,582,912 bytes |
+| Tokens | 2,097,152 |
 | Functions | 32,767 |
 | Declarations | 32,767 |
 | Machine code and data | 16,777,216 bytes |
@@ -5481,7 +5481,7 @@ The compiler counts the program with all imported packages. The message starts w
 
 #### Memory
 
-The tables have a fixed size, so the compiler reserves 922 MB of address space at each start. It uses only the part that a package fills: 17 MB for a check of a file with one function and 212 MB for a check of `kudac/standalone`.
+The tables have a fixed size, so the compiler reserves 1,004 MB of address space at each start. It uses only the part that a package fills: 18 MB for a check of a file with one function and 212 MB for a check of `kudac/standalone`.
 
 The largest package of this repository is the checker library, the files with `kudac=` in `kudac/standalone/native.libs`. A build of the compiler embeds them without a check. This suite checks them as one package and tests the limits:
 
