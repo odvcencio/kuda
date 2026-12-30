@@ -1,0 +1,79 @@
+pkg main
+
+// Live pure-Kuda Vulkan compute verification test.
+// Dispatches a spirv-val-verified 67-element compute shader (workgroup size 64,
+// partial final workgroup of 3 active threads) for 3 serial repeats:
+//   sums[i] = sums[i] + terms[i]
+// Initial sums[i] = 13, terms[i] = i + 1, expected = 13 + 3 * (i + 1).
+func putU32LE(mut buf: []mut u8, off: usize, v: u32) {
+    buf[off] = (v & 0xffu32) as u8
+    buf[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    buf[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    buf[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func getU32LE(buf: []u8, off: usize) -> u32 {
+    return (buf[off] as u32) | ((buf[off + 1] as u32) << 8u32) | ((buf[off + 2] as u32) << 16u32) | ((buf[off + 3] as u32) << 24u32)
+}
+
+func main() -> i32 uses /gpu:rw, /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("usage: test_kudac_vulkan <shader.spv>")
+        return 2
+    }
+    let fdRes = fs.open_ro(os.argv(1))
+    if fdRes.err != 0 {
+        eprintln("failed to open shader (error {})", fdRes.err)
+        return 2
+    }
+    let fd = fdRes.val
+    var spvBuf: [65536]u8
+    var spvLen: usize = 0
+    while spvLen < spvBuf.len {
+        let got = fs.read_fd(fd, spvBuf[spvLen..spvBuf.len])
+        if got.err != 0 {
+            fs.close(fd)
+            eprintln("failed to read shader (error {})", got.err)
+            return 2
+        }
+        if got.val == 0 {
+            break
+        }
+        spvLen += got.val
+    }
+    fs.close(fd)
+    let spv = spvBuf[0..spvLen]
+    // Non-SPIR-V input must still return 2 (ComputeUnsupported).
+    var dummy: [4]u8
+    let emptyInputs: [0][]u8 = []
+    let oneStride: [1]usize = [4]
+    let nonSpvRc = gpu.dispatch("metal source", "accumulate", emptyInputs[..], dummy[..], oneStride[..], 1, 1, 1)
+    if nonSpvRc != 2 {
+        eprintln("expected rc=2 for non-SPIR-V source, got {}", nonSpvRc)
+        return 1
+    }
+    var terms: [268]u8
+    var sums: [268]u8
+    for i in 0..67 {
+        putU32LE(terms[..], i * 4, (i + 1) as u32)
+        putU32LE(sums[..], i * 4, 13u32)
+    }
+    let inputs: [1][]u8 = [terms[..]]
+    let strides: [2]usize = [4, 4]
+    // 67 items with workgroup size 64 -> 2 groups (64 + 3 active threads).
+    let rc = gpu.dispatch_spirv(spv, "main", inputs[..], sums[..], strides[..], 2, 64, 3)
+    if rc != 0 {
+        eprintln("gpu.dispatch_spirv failed with rc={}", rc)
+        return rc
+    }
+    for i in 0..67 {
+        let got = getU32LE(sums[..], i * 4)
+        let want = (13 + 3 * (i + 1)) as u32
+        if got != want {
+            eprintln("mismatch at {}: got {}, want {}", i, got, want)
+            return 1
+        }
+    }
+    println("Vulkan verified 67 sums after 3 serial dispatches (partial workgroup 64+3).")
+    return 0
+}
