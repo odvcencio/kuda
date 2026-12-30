@@ -75,6 +75,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   | `examples/hello_cell.kd`, 40 runs each | 12.8 ms | 9.8 ms | 9.3 ms |
 
   The first build that fills the cache takes some milliseconds more: 107 ms for `deltadbd` and 11.9 ms for `hello_cell.kd`.
+- A default build sends more functions through the intermediate form MIR. For the compiler's own source it is 5,105 of 5,165 functions (98.8 percent), and it was 97.4 percent. `kuda build --mir=count` prints the share of your program. Programs print the same as before. See "Compile through the intermediate form" in `kudac/standalone/README.md`.
+  - `arena` blocks, `os.resources()` and most loops that fill or copy no longer keep a function out of MIR.
+  - `xs[i] = ys[i] + zs[i]`, and the same with `-` and `*`, handles 16 bytes per step for `i32`, `u32`, `f32` and `f64`.
+  - MIR computes an equal value once across branches, uses a shift or a mask for `/` and `%` of an unsigned number by a power of two, and leaves out a store that a later store covers.
+  - A loop keeps the vector code that `--direct` gives it. If MIR has none for the loop, such as `if xs[i] != ys[i] { ... }`, the whole function is compiled as with `--direct`. "Which loops get vector code" in the same file lists both.
+  - `--mir=print` leaves out the functions that fall back, and `--mir=check:FILE` reads everything that `--mir=print` writes.
+  - `scripts/test_kudac_vector.kd` runs each case twice, with the default options and with `--direct`. The new suite `scripts/test_kudac_mir_opt.kd` tests the passes of MIR.
 - Hover in `kuda lsp` shows the name under the cursor: `next: Point` for a local or a parameter, `Point.x: i64` for a field, and for a declaration its signature and the comment above it. Before, it showed the signature of the function around the cursor for all of them. It still does that on a keyword, a literal and in a comment. On a name that the server does not know, such as `println`, hover is now empty.
 
 ### Fixed

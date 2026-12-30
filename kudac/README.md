@@ -47,7 +47,7 @@ A compiler that builds itself must reach a **fixed point**: the second and the t
 5. The writer of the platform puts code, texts and tables into one file.
 6. `standalone/output.kd` replaces the output file at the end, so a build that fails changes nothing.
 
-`build --mir` sends each function that it can express through a second path between steps 4 and 5: the typed intermediate form MIR and its passes.
+A default build then sends each function that it can express through a second path between steps 4 and 5: the typed intermediate form MIR and its passes. `build --direct` leaves this out. [Compile through the intermediate form](standalone/README.md#compile-through-the-intermediate-form) says which functions keep the code of step 4.
 
 ## The checker library
 
@@ -213,7 +213,7 @@ A compiler that builds itself must reach a **fixed point**: the second and the t
 | `standalone/windows.kd` | Calls into Windows, and the Windows program file |
 | `standalone/windows_parallel.kd` | Tasks on Windows |
 
-### The intermediate form of `build --mir`
+### The intermediate form MIR
 
 | File | What it does |
 |---|---|
@@ -354,7 +354,7 @@ Each suite is a program in `scripts/`. Its first comment says what it tests and 
 | Code for arm64 | `test_kudac_arm64.kd` |
 | macOS, Windows | `test_kudac_darwin.kd`, `test_kudac_darwin_tasks.kd`, `test_kudac_windows.kd` |
 | Browser target | `test_kudac_browser.kd` |
-| MIR | `test_kudac_mir.kd` |
+| MIR | `test_kudac_mir.kd`, `test_kudac_mir_opt.kd` |
 | Facts, `@realtime`, `@constant_time`, profiles | `test_kudac_facts.kd`, `test_kudac_realtime.kd`, `test_kudac_constant_time.kd`, `test_kudac_pprof.kd` |
 | Seal and sandbox | `test_kudac_seal.kd`, `test_kudac_cell.kd` |
 | Private namespaces (`rfork`, `bind`) | `test_kudac_namespace.kd` |

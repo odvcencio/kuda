@@ -3109,7 +3109,7 @@ Four suites run on the Mac. For each one, you build the suite for macOS on Linux
 
 `programs` then holds the sources and binaries, and you can delete it.
 
-**[Loops with vector code](#loops-that-handle-16-bytes-per-step).** The cases cover every length from 0 to 70 at every start offset from 0 to 17, overlapping slices, ranges that end outside a slice, and slices that end where the memory of the program ends. The suite on Linux writes the output and the status of each program to `results.txt` in the folder, and the Mac must give the same.
+**[Loops with vector code](#loops-that-handle-16-bytes-per-step).** The cases cover every length from 0 to 70 at every start offset from 0 to 17, overlapping slices, ranges that end outside a slice, and slices that end where the memory of the program ends. Each case runs twice: with the default options and with `--direct`. The suite on Linux writes the output and the status of each program to `results.txt` in the folder, and the Mac must give the same.
 
 1. On Linux, build the suite, and run it with a new folder as the second argument:
 
@@ -3344,8 +3344,8 @@ For the compiler itself:
 
 ```text
 $ ./bin/kuda build --proof-opt=count -o ./rebuilt kudac/standalone
-proof-opt: removed 1410 of 19602 index checks and 28 of 69 division checks
-proof-opt: loops with vector code: 93
+proof-opt: removed 1970 of 26069 index checks and 44 of 103 division checks
+proof-opt: loops with vector code: 142
 ```
 
 The numbers count places in the emitted code, so a function that is expanded twice counts twice. A division by a literal other than 0 has no check and is not counted.
@@ -3371,7 +3371,9 @@ func equal(xs: []u8, ys: []u8, n: usize) -> bool {
 
 The program behaves as if each loop took one element at a time. That includes slices that overlap and an index check that fails.
 
-The compiler looks for these shapes and no others:
+This section describes the direct path of the compiler, which writes the code of a function in one pass. A default build also uses [an intermediate form](#compile-through-the-intermediate-form), which has vector code for more loops, such as a sum. [Which loops get vector code](#which-loops-get-vector-code) compares the two.
+
+The direct path looks for these shapes and no others:
 
 | Shape | The whole body of the `for` loop | Elements |
 | --- | --- | --- |
@@ -3384,7 +3386,7 @@ The compiler looks for these shapes and no others:
 - `xs` and `ys` are arrays or slices, given by a name or by struct fields as in `self.data[i]`. A reference to an array works too.
 - `c` is a value that the loop does not change. It can use arithmetic and casts, but no call, no element of an array, `/` or `%`.
 
-A loop that differs in any point runs one element at a time. So does a loop in a `par` branch or a `defer` body, a fill or copy over a constant range of fewer than 32 elements, and a compare of fewer than 64 bytes.
+On the direct path, a loop that differs in any point runs one element at a time. So does a loop in a `par` branch or a `defer` body, a fill or copy over a constant range of fewer than 32 elements, and a compare of fewer than 64 bytes.
 
 The compiler emits the usual loop and puts a faster one in front of it. When the program reaches the loop, the faster one does this:
 
@@ -3448,27 +3450,29 @@ An entry counts when the package, function, line and loop number all match, so m
 
 ### Compile through the intermediate form
 
-The compiler puts an intermediate form between a function and its machine code, called MIR. It is a first version. It is on by default. `--direct` turns it off: the compiler then reads a function and writes its machine code in one pass.
+The compiler has two ways to write the machine code of a function. The direct path reads the function and writes its code in one pass. The other way puts an intermediate form between the two, called MIR, and improves the function there. A default build uses MIR for each function that it can express, and the direct path for the others. `--direct` turns MIR off.
 
-`--mir=count` prints how much of the program used it. For the compiler itself:
+`--mir=count` prints how much of the program went through MIR. For the compiler itself:
 
 ```text
 $ ./bin/kuda build --mir=count -o ./rebuilt kudac/standalone
-mir: 3984 of 3993 functions (99.7 percent) went through MIR, 9 fell back
-mir: 8 fell back: the statement arena
-mir: 1 fell back: os.resources
+mir: 5105 of 5165 functions (98.8 percent) went through MIR, 60 fell back
+mir: 58 fell back: a loop with vector code
+mir: 2 fell back: a function value
 ```
 
-A function that MIR cannot express is compiled as without the flag, so a program that builds without `--mir` also builds with it. The program prints the same text, stops at the same checks with the same messages and ends with the same status.
+The numbers belong to this one program. They count each function that gets code, so a function that is [expanded at all its calls](#small-functions-expanded-at-their-calls) does not count. `100.0 percent` means that no function of the program fell back. It does not mean that MIR knows the whole language, and the next program can have another share.
+
+A function that falls back is compiled as with `--direct`, so a program that builds with `--direct` also builds without it. Both programs print the same text, stop at the same checks with the same messages and end with the same status.
 
 | Flag | Effect |
 | --- | --- |
 | `--mir` | Uses MIR for each function that it can express. This is the default |
+| `--direct`, `--mir=off` | Uses the direct path for all functions |
 | `--mir=count` | The same, and prints the counts and the first reason of each function that fell back |
-| `--mir=print` | The same, and writes the MIR of each function to standard output |
+| `--mir=print` | The same, and writes the MIR of each function that did not fall back to standard output |
 | `--mir=verify` | The same, and checks the MIR after it is built and after each pass. A broken rule stops the build |
-| `--mir=check:FILE` | Reads MIR in the form of `--mir=print` from `FILE` and checks it against the functions of the program. This writes no program. The status is 1 if a function breaks a rule |
-| `--mir=off`, `--direct` | Uses no MIR |
+| `--mir=check:FILE` | Reads what `--mir=print` wrote from `FILE` and checks it against the functions of the program. This writes no program. The status is 1 if a function breaks a rule |
 
 You can give the flag more than once, for example `--mir=count --mir=verify`.
 
@@ -3506,34 +3510,64 @@ b3:
 }
 ```
 
-MIR covers numbers, text, slices, arrays, structs, references, optionals, results with `?` and `??`, `match` on numbers, text and enums without data, `if`, `while`, `for`, `break`, `continue`, `defer`, `return`, `fail`, calls and `print`. A function falls back when it uses one of these:
+MIR covers these statements: `let`, `var`, assignments, `if`, `guard`, `while`, `for`, `match`, `break`, `continue`, `defer`, `errdefer`, `return`, `fail`, `arena` and calls. It covers numbers, text, slices, arrays, structs, tuples, references, optionals, results with `?` and `??`, enums without data, the `atomic` functions, `os.resources` and `print`. A function falls back when it has one of these:
 
-- `par`, `alt`, channels, `arena` or network calls.
+- A loop with vector code that only the direct path has. See [the next section](#which-loops-get-vector-code).
+- `par`, `alt`, channels or network calls.
 - Vector values, matrices, or one of the `math` functions `sqrt`, `sin`, `cos`, `tan`, `exp`, `atan2` and `copysign`.
 - A [`@banked` variable](#keep-two-copies-of-a-package-variable), or `proc.fork` in a program with tasks.
 - `@assert_fact` or a budget for disk writes.
+- An entry in the report that you give with [`--pgo`](#use-measured-counts).
 - An enum with data, or a `match` with a condition, a name for the value or a block that gives a value.
 - A [function value or a closure](#function-values-and-closures).
 - More than 32,768 instructions, 2,048 blocks or 512 variables.
 
-The passes compute constants, remove copies, repeated and unused work, and move work that does not change out of a loop. In a loop that calls nothing and has one exit, an index check that would run in each step runs once before the loop, for the last index.
+The passes compute constants, remove copies, repeated and unused work, and move work that does not change out of a loop. They turn `/` and `%` of an unsigned number by a power of two into a shift or a mask, and leave out a store that a later store covers. In a loop that calls nothing and has one exit, an index check that would run in each step runs once before the loop, for the last index.
 
-Measure your program before you decide. This is the best of seven runs on the host of the first table, with other work running:
+This is the median of 15 runs on a host with the same processor as the first table, with other work running:
 
-| Program | Without `--mir` | With `--mir` | `gcc -O2` |
-| --- | --- | --- | --- |
-| Prime sieve | 133 ms | 134 ms | 109 ms |
-| Recursive Fibonacci | 34 ms | 38 ms | 23 ms |
-| FNV hash over 1 MiB, 200 rounds | 162 ms | 161 ms | 162 ms |
-| Matrix multiplication | 17 ms | 12 ms | 13 ms |
+| Program | `--direct` | Default |
+| --- | --- | --- |
+| Prime sieve | 167 ms | 167 ms |
+| Recursive Fibonacci | 51 ms | 59 ms |
+| FNV hash over 1 MiB, 200 rounds | 231 ms | 227 ms |
+| Matrix multiplication | 24 ms | 16 ms |
+| Comparison of 1 MiB of `u8`, 2,000 rounds | 73 ms | 77 ms |
 
-What to know before you use it:
+The default is slower for Fibonacci. Measure your program with both.
 
-- It works for Linux/amd64, Linux/arm64 and macOS. The Linux/arm64 programs were tested in an emulator only.
-- `--tape`, `--instrument=counts` and a build of a library without `main` do not use MIR. `--pgo` has no effect on a function that goes through MIR.
-- MIR has vector code for a fill, a copy and a sum of elements, but not for a comparison. A loop that compares large data is much slower than without the flag. A loop that adds up the elements of a slice is faster.
-- Frames have other sizes with `--mir`. When a stack limit or an `@assert_fact` does not hold because of that, the whole program is compiled without MIR. A limit that holds only with the smaller frames of MIR passes a build with `--mir` and stops one without it.
-- `kuda build --facts` describes the code of that build. `kuda facts` has no `--mir`.
+What to know:
+
+- MIR works for Linux/amd64, Linux/arm64 and macOS. Programs for Windows and iOS take the direct path. The Linux/arm64 programs were tested in an emulator only.
+- `--tape`, `--instrument=counts`, `--pprof`, `kuda test` and a build of a library without `main` do not use MIR.
+- The two paths give a function frames of other sizes. When a stack limit or an `@assert_fact` does not hold because of MIR, the whole program takes the direct path. A limit that holds only with the smaller frames of MIR passes a default build and stops one with `--direct`.
+- `kuda build --facts` describes the code of that build. `kuda facts` has no flag for the path.
+
+### Which loops get vector code
+
+A loop with vector code handles 16 bytes per step instead of one element. Each path knows some loops that the other does not:
+
+| Loop | Direct path | MIR |
+| --- | --- | --- |
+| Fill, `xs[i] = c`, or copy, `xs[i] = ys[i]` | `bool` and integers | Any number, also in a `while` loop. The index is `i`, and no index check stays in the loop |
+| Fill or copy with an offset, `xs[at + i] = ys[i]` | `bool` and integers | No, unless all index checks are proven or run before the loop |
+| Compare, `if xs[i] != ys[i] { ... }` | `bool` and integers | No |
+| Sum, `total += xs[i] as u64` | No | `u8`. On amd64 also `u32`, `u64` and `i64` |
+| `xs[i] = ys[i] + zs[i]`, or with `-` or `*` | No | `i32`, `u32`, `f32` and `f64` |
+
+A default build never loses vector code that the direct path has. When the direct path has vector code for a loop and MIR does not, the whole function takes the direct path. So this function has vector code for the comparison and adds one element at a time:
+
+```kuda
+func check(xs: []u8, ys: []u8) -> u64 {
+    guard xs.len == ys.len else { return 0 }
+    var total: u64 = 0
+    for i in 0..xs.len { total += xs[i] as u64 }
+    for i in 0..xs.len { if xs[i] != ys[i] { return 0 } }
+    return total
+}
+```
+
+Put the two loops in two functions, and both have vector code. `--proof-opt=count` prints how many loops got it. `--simd=scalar` and `--proof-opt=off` leave out all of it, on both paths.
 
 ### Speed of macOS programs
 
