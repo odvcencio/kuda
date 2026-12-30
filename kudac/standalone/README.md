@@ -3524,6 +3524,8 @@ The table shows the best of 15 runs with 1 MiB of `u8`, 400 rounds, on the Linux
 
 GCC calls `memset` and `memcpy` for the first two.
 
+For MIR loops, `--cpu=generic` keeps the SSE2 or NEON baseline. On Linux amd64, `--cpu=native` enables features found on the build machine. `--cpu=haswell` selects AVX2 and FMA for an amd64 target without checking the machine that will run the binary. Use `--fast-math` to permit regrouping floating-point reductions and using fused multiply-add in dot products. The result can round differently. Integer dot products on 64-bit elements still use scalar multiplication.
+
 The code uses SSE2, which every x86-64 processor has, or NEON, which every arm64 processor has. It adds up to about 150 bytes for each loop. `--simd=scalar` leaves it out and keeps the proofs. `--proof-opt=off` leaves out both. A program built with `--tape` or `--instrument=counts` also handles one element at a time, because a replay and a count refer to single iterations.
 
 ### Small functions expanded at their calls
@@ -3560,7 +3562,15 @@ This example is made to show the largest effect. Expect less from ordinary progr
 
 A profile changes which locals get registers and which functions are expanded. A simple function of up to 120 tokens is expanded if it was called at least 1,000 times. A function that never ran is not expanded.
 
-An entry counts when the package, function, line and loop number all match, so make a new report after you edit the source. A build with `--pgo` does not use [the intermediate form](#compile-through-the-intermediate-form), so compare its speed with a normal build before you ship it. Functions without a matching entry, and functions that never ran, use loop depth. When nothing matches, the compiler prints a note and continues. It skips the program's own lines in the file, and you can append reports from several runs.
+An entry counts when the package, function, line and loop number all match. Make a new report when you edit the source. The [intermediate form](#compile-through-the-intermediate-form) uses loop counts relative to calls of the enclosing function to prioritize values in frequently executed blocks when assigning registers. Without useful counts, the compiler estimates the frequency from the loop depth. When nothing matches, the compiler prints a note and continues. It skips the program's own lines in the file, and you can append reports from several runs.
+
+On Linux, when the host and target architectures match, you can do all three steps in one build.
+
+```sh
+./bin/kuda build --pgo-train="README.md" -o ./tuned examples/wc_script.kd
+```
+
+The compiler runs the instrumented program with a 60-second time limit. The program can have side effects. It must exit successfully. Its standard output goes to `/dev/null` and its standard error supplies the counts. Reports such as `--time` and `--mir=count` describe the final build. Use `--pgo-train=` for no arguments. The compiler splits the value at whitespace without invoking a shell. For arguments that contain spaces, longer runs, or counts from several inputs, use the separate commands above.
 
 - The build stops with `KD3402` and writes no output when the file is missing, has no `kuda-count` line, or has a damaged one.
 - For a macOS program, make the counts with a Linux/amd64 build, because `--instrument=counts` does not build for macOS.
@@ -3585,8 +3595,8 @@ A function that falls back is compiled as with `--direct`, so a program that bui
 
 | Flag | Effect |
 | --- | --- |
-| `--mir` | Uses MIR for each function that it can express. This is the default |
-| `--direct`, `--mir=off` | Uses the direct path for all functions |
+| `--mir`, `-O2` | Uses MIR for each function that it can express. This is the default |
+| `--direct`, `--mir=off`, `--fast`, `-O0` | Uses the direct path for all functions |
 | `--mir=count` | The same, and prints the counts and the first reason of each function that fell back |
 | `--mir=print` | The same, and writes the MIR of each function that did not fall back to standard output |
 | `--mir=verify` | The same, and checks the MIR after it is built and after each pass. A broken rule stops the build |
@@ -3635,7 +3645,6 @@ MIR covers these statements: `let`, `var`, assignments, `if`, `guard`, `while`, 
 - Vector values, matrices, or one of the `math` functions `sqrt`, `sin`, `cos`, `tan`, `exp`, `atan2` and `copysign`.
 - A [`@banked` variable](#keep-two-copies-of-a-package-variable), or `proc.fork` in a program with tasks.
 - `@assert_fact` or a budget for disk writes.
-- An entry in the report that you give with [`--pgo`](#use-measured-counts).
 - An enum with data, or a `match` with a condition, a name for the value or a block that gives a value.
 - A [function value or a closure](#function-values-and-closures).
 - More than 32,768 instructions, 2,048 blocks or 512 variables.

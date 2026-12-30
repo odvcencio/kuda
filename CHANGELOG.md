@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Native builds support [CPU selection, optional floating-point reductions and one-command profile training](docs/NATIVE.md#choose-a-cpu-and-measure-a-build). The optimizer can turn simple tail recursion into a loop and use measured loop counts to assign registers.
+
 - Selective imports accept aliases and quoted paths. A trait bound can take type arguments. `match` accepts negative numbers, nested enum fields and empty variant braces. See the [language reference](docs/SPEC.md).
 
 - `std.tls`: added RFC 7301 ALPN negotiation (`OfferAlpn`, `NegotiatedAlpn`) (`#502`). `OfferAlpn` accepts comma-separated printable ASCII protocol names (up to 32 bytes each, 64 bytes total) only when the connection is in `Phase.Idle`, `Phase.Closed`, or `Phase.Failed`. The server selects the first protocol in its own offer present in the client's list, sends fatal alert `120` (`no_application_protocol`) encrypted under handshake keys and returns `TlsErr.Alert(120)` when both sides offer ALPN with no overlap, and preserves configured offers across server and mTLS handshakes via `clearKeepAlpn` (and `saveAlpnOffer`/`restoreAlpnOffer` in client starts).
@@ -27,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Run `kuda miri` to interpret a program and `kuda sim` to compare repeated executions on Linux. The standalone compiler also provides `acid`, `fix`, `mod`, `pprof top`, `explain --caps` and `verify-receipt`. See the [tooling guide](docs/TOOLING_AND_ENTERPRISE.md#inspect-a-program).
 
 ### Fixed
+
+- Rebuilding the compiler after an equal-length edit to the grammar now regenerates the parser table. The slim bootstrap includes the dependencies needed by the module tools.
 
 - A source limit error identifies the file that exceeds the limit, including in `check --json`.
 

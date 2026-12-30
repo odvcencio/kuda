@@ -24,6 +24,11 @@ func mirImprove() {
     mirDeadStores()
     mirDead()
     mirVerifyAfter("picks")
+    mirTailCalls()
+    if mirTailCallCount != 0 {
+        mirSimplify()
+        mirDead()
+    }
     mirLoops()
     mirSimplify()
     mirDeadStores()
@@ -206,6 +211,294 @@ func mirFolds(op: usize, ty: usize, x: usize, y: usize) -> bool {
     return true
 }
 
+// --- Self-tail-call optimization ---
+func mirParamToPhi(x: usize, params: []usize, phis: []usize, nargs: usize) -> usize {
+    if x != 0 && insts[x].op == MParam {
+        let idx = insts[x].n
+        if idx < nargs && params[idx] == x {
+            return phis[idx]
+        }
+    }
+    return x
+}
+
+// Follow trivial jump/phi-only return chains (created when self-inlining
+// nests tail calls) from block `b` carrying value `call`. Returns true if
+// every instruction along the chain is MPhi/MJump and the chain ends in MRet
+// of the tracked value (or void).
+func mirTailReturns(call: usize, fromBlock: usize, gives: bool) -> bool {
+    var curVal = call
+    var curEdge = fromBlock * 2
+    var nextB = mirTarget(curEdge)
+    for steps in 0..16 {
+        if nextB == 0 || nextB == 1 {
+            return false
+        }
+        var nextVal = curVal
+        var i = blocks[nextB].first
+        while i != 0 && insts[i].op == MPhi {
+            let inc = mirReal(mirIncoming(i, curEdge))
+            if gives && inc == curVal {
+                nextVal = i
+            }
+            i = insts[i].next
+        }
+        if i == 0 || i != blocks[nextB].last {
+            return false
+        }
+        let op = insts[i].op
+        if op == MRet {
+            if !gives {
+                return insts[i].a == 0
+            }
+            return mirReal(insts[i].a) == nextVal
+        }
+        if op == MJump {
+            curVal = nextVal
+            curEdge = nextB * 2
+            nextB = mirTarget(curEdge)
+            continue
+        }
+        return false
+    }
+    return false
+}
+
+func mirTailCalls() {
+    let f = mirFn
+    if funcs[f].size != 0 || !funcs[f].direct {
+        return
+    }
+    mirEdges()
+    let nargs = funcs[f].args
+    if nargs > ParameterLimit || mirArity(f) != nargs {
+        return
+    }
+    for j in 0..nargs {
+        let p = formal[funcs[f].firstArg + j]
+        if p.reg == 0 || mirType(p.ty) == Void || types[p.ty].size == 0 {
+            return
+        }
+    }
+    if placed == 0 || mirOrder[0] != 1 || blocks[1].preds != 0 {
+        return
+    }
+    // Keep leading MParam and mirCheap (MConst/MGlobal/MText) instructions in
+    // block 1 so they stay in the entry block and dominate H.
+    var splitAfter: usize = 0
+    var params: [ParameterLimit]usize
+    var inPrefix = true
+    var p = blocks[1].first
+    while p != 0 {
+        let op = insts[p].op
+        if op == MParam {
+            if !inPrefix {
+                return
+            }
+            let idx = insts[p].n
+            if idx >= nargs || params[idx] != 0 {
+                return
+            }
+            params[idx] = p
+            splitAfter = p
+        } else if inPrefix && mirCheap(p) {
+            splitAfter = p
+        } else if op == MPhi {
+            return
+        } else {
+            inPrefix = false
+        }
+        p = insts[p].next
+    }
+    // Require no MFrame or MOut anywhere in the function, and collect all
+    // direct self-tail-call sites where MCall(f) immediately precedes MRet
+    // or a trivial jump/phi-only chain ending in MRet.
+    let gives = types[funcs[f].result].size != 0
+    var tailCalls: [128]usize
+    var tailEnds: [128]usize
+    var tailCut: [128]usize
+    var siteCount: usize = 0
+    for k in 0..placed {
+        let b = mirOrder[k]
+        var i = blocks[b].first
+        while i != 0 {
+            let op = insts[i].op
+            if op == MFrame || op == MOut {
+                return
+            }
+            if op == MParam && b != 1 {
+                return
+            }
+            i = insts[i].next
+        }
+        let end = blocks[b].last
+        if end == 0 {
+            continue
+        }
+        let endOp = insts[end].op
+        if endOp != MRet && endOp != MJump {
+            continue
+        }
+        let call = insts[end].prev
+        if call == 0 || insts[call].op != MCall || insts[call].n != f || insts[call].b != nargs {
+            continue
+        }
+        var ok = false
+        var cutTarget: usize = 0
+        if endOp == MRet {
+            ok = (!gives && insts[end].a == 0) || (gives && mirReal(insts[end].a) == call)
+        } else if mirTailReturns(call, b, gives) {
+            ok = true
+            cutTarget = mirTarget(b * 2)
+        }
+        if ok {
+            if siteCount >= tailCalls.len {
+                return
+            }
+            tailCalls[siteCount] = call
+            tailEnds[siteCount] = end
+            tailCut[siteCount] = cutTarget
+            siteCount += 1
+        }
+    }
+    if siteCount == 0 {
+        return
+    }
+    if blockCount + 2 >= blocks.len || placed + 1 >= mirOrder.len {
+        return
+    }
+    if instCount + nargs + 4 >= insts.len {
+        return
+    }
+    if argCount + nargs * (1 + siteCount) >= mirArgs.len {
+        return
+    }
+    var firstMoved = blocks[1].first
+    if splitAfter != 0 {
+        firstMoved = insts[splitAfter].next
+    }
+    if firstMoved == 0 {
+        return
+    }
+    // Split block 1 immediately after the parameter/leaf prefix into H.
+    let h = mirNewBlock(blocks[1].depth)
+    blocks[h].sealed = true
+    blocks[h].body = blocks[1].body
+    blocks[1].body = 0
+    blocks[h].first = firstMoved
+    blocks[h].last = blocks[1].last
+    insts[firstMoved].prev = 0
+    if splitAfter != 0 {
+        insts[splitAfter].next = 0
+        blocks[1].last = splitAfter
+    } else {
+        blocks[1].first = 0
+        blocks[1].last = 0
+    }
+    mirHead = splitAfter
+    var m = firstMoved
+    while m != 0 {
+        insts[m].block = h
+        m = insts[m].next
+    }
+    // Insert H right after block 1 in mirOrder (at index 1).
+    var idx = placed
+    while idx > 1 {
+        mirOrder[idx] = mirOrder[idx - 1]
+        blocks[mirOrder[idx]].order = idx + 1
+        idx -= 1
+    }
+    mirOrder[1] = h
+    blocks[h].order = 2
+    placed += 1
+    // Terminate block 1 with MJump(H).
+    let entryJump = mirNew(MJump, Void)
+    insts[entryJump].n = h
+    mirInsert(1, splitAfter, entryJump)
+    // Rename outgoing edges from block 1 to originate from H in successor phis.
+    for k in 0..mirExits(h) {
+        let oldEdge = 1 * 2 + k
+        let newEdge = h * 2 + k
+        mirRename(mirTarget(newEdge), oldEdge, newEdge)
+    }
+    // Create a phi for each live parameter. Dead-code elimination can drop
+    // an unused parameter before this pass. Side effects from its argument
+    // stay in the calling block before the back edge.
+    var phis: [ParameterLimit]usize
+    var j = nargs
+    while j > 0 {
+        j -= 1
+        if params[j] == 0 {
+            continue
+        }
+        let phi = mirNew(MPhi, insts[params[j]].ty)
+        let first = argCount
+        mirFrom[first] = 1 * 2
+        mirArgs[first] = params[j]
+        for t in 0..siteCount {
+            let call = tailCalls[t]
+            let bt = insts[tailEnds[t]].block
+            mirFrom[first + 1 + t] = bt * 2
+            mirArgs[first + 1 + t] = mirArgs[insts[call].a + j]
+        }
+        insts[phi].a = first
+        insts[phi].b = 1 + siteCount
+        argCount += 1 + siteCount
+        mirInsert(h, 0, phi)
+        phis[j] = phi
+    }
+    // Rewrite each self-tail-call site into MJump(H) and remove the MCall.
+    for t in 0..siteCount {
+        let call = tailCalls[t]
+        let end = tailEnds[t]
+        let bt = insts[end].block
+        if tailCut[t] != 0 {
+            mirCut(tailCut[t], bt * 2)
+        }
+        mirRemove(call)
+        insts[end].op = MJump
+        insts[end].a = 0
+        insts[end].n = h
+        insts[end].s = 0
+    }
+    // Rewrite every use of each MParam outside block 1 (keeping H's entry phi
+    // edge 1*2 pointing at the original MParam).
+    if nargs > 0 {
+        for k in 0..placed {
+            let b = mirOrder[k]
+            if b == 1 {
+                continue
+            }
+            var i = blocks[b].first
+            while i != 0 {
+                let use = mirUses(insts[i].op)
+                if (use & UseA) != 0 {
+                    insts[i].a = mirParamToPhi(insts[i].a, params[0..nargs], phis[0..nargs], nargs)
+                }
+                if (use & UseB) != 0 {
+                    insts[i].b = mirParamToPhi(insts[i].b, params[0..nargs], phis[0..nargs], nargs)
+                }
+                if (use & UseC) != 0 {
+                    insts[i].c = mirParamToPhi(insts[i].c, params[0..nargs], phis[0..nargs], nargs)
+                }
+                if (use & UseList) != 0 {
+                    let isNewPhi = b == h && insts[i].op == MPhi
+                    for q in insts[i].a..insts[i].a + insts[i].b {
+                        if isNewPhi && mirFrom[q] == 1 * 2 {
+                            continue
+                        }
+                        mirArgs[q] = mirParamToPhi(mirArgs[q], params[0..nargs], phis[0..nargs], nargs)
+                    }
+                }
+                i = insts[i].next
+            }
+        }
+    }
+    mirReachable()
+    mirTailCallCount = siteCount
+    mirVerifyAfter("tail call optimization")
+}
+
 // --- Simplify ---
 // Forward replaced values, fold numbers, drop phis with one value, and
 // decide branches, until nothing changes.
@@ -315,6 +608,7 @@ func mirAs(i: usize, x: usize, ty: usize) -> usize {
     insts[i].a = x
     insts[i].b = 0
     insts[i].s = insts[x].ty
+    mirChanged = true
     return 0
 }
 
@@ -393,6 +687,18 @@ func mirBetter(i: usize) -> usize {
         if a == b && (op == MAnd || op == MOr) {
             return mirAs(i, a, ty)
         }
+        if insts[a].op == MConst && insts[a].n == 0 {
+            if op == MShl || op == MShr {
+                return mirNumberOf(0)
+            }
+            if op == MSub && ty != Bool {
+                insts[i].op = MNeg
+                insts[i].a = b
+                insts[i].b = 0
+                mirChanged = true
+                return 0
+            }
+        }
         return 0
     }
     let n = insts[b].n
@@ -438,6 +744,9 @@ func mirBetter(i: usize) -> usize {
                 return mirAs(i, a, ty)
             }
         }
+    }
+    if op == MOr && n == 0 - 1 && ty != Bool {
+        return mirNumberOf(narrowed(0 - 1, mirPlainType(ty)))
     }
     if op == MMul && k >= 1 && k < bits {
         insts[i].op = MShl
