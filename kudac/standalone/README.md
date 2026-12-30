@@ -70,7 +70,7 @@ Use `kuda md render -` and `kuda highlight --html -` to render standard input. [
 
 Eight more commands have no successor. `acid`, `bootstrap`, `emit-c23-parser`, `eval`, `k8s`, `pprof`, `resume` and `task` are unknown commands.
 
-`check`, `verify`, `build` and `run` accept `--no-cache` and ignore it, because this compiler has no cache.
+`kuda build` keeps the programs that it makes, and `--no-cache` turns that off. See [The build cache](#the-build-cache). `check`, `verify` and `run` accept the option and ignore it, because they use no cache.
 
 Three options of `kuda build` have no section of their own:
 
@@ -263,6 +263,58 @@ If you kill a compiler while it writes, it can leave a file such as `.kuda-build
 ```
 
 Each folder is one package. The compiler reads its visible `.kd` files in the order of their names, leaves out `_test.kd` files, and links the packages that it imports. The module exports the functions of the first package. This target is for numeric code. A build stops at an operation that it lacks and names it.
+
+### The build cache
+
+`kuda build -o` keeps a copy of each program. The next build with the same input copies the program and does not generate its code again:
+
+```sh
+./bin/kuda build -o ./report ./cmd/report              # generates code
+./bin/kuda build -o ./report ./cmd/report              # copies the program
+./bin/kuda build --no-cache -o ./report ./cmd/report   # generates code
+```
+
+The compiler still reads and checks the sources each time, so you see the same errors. All three programs have the same bytes.
+
+The copies are in the first of these folders whose variable is set. With none of the three there is no cache:
+
+| Variable | Folder |
+|---|---|
+| `KUDA_CACHE_DIR` | The folder that it names. Use one that holds nothing else |
+| `XDG_CACHE_HOME` | `$XDG_CACHE_HOME/kuda/build` |
+| `HOME` | `$HOME/.cache/kuda/build` |
+
+Each program has two files. `<key>.bin` is the program and `<key>.sha` is its SHA-256. If the two do not agree, the compiler deletes both and compiles.
+
+The key is a SHA-256 of everything that decides the bytes of a program. If one byte of this changes, the compiler makes a new program:
+
+- The compiler: each byte of its file, with the libraries inside it.
+- The platform, and each argument except `-o` and its file.
+- The variables `HOME`, `XDG_CACHE_HOME`, `KUDA_MOD_CACHE` and `KUDA_REPLACE`, which decide where imports come from.
+- The folder of `kuda.toml`, and the text of `kuda.toml` and `kuda.lock`.
+- The name and the text of each source, also of imported packages and of bundled libraries, and the files that `--embed` and `@mdpp_file` put into the program.
+
+The dates of files do not count.
+
+To turn the cache off for one build, use `--no-cache`. To turn it off for all, set `KUDA_NO_CACHE` to any text, for example `KUDA_NO_CACHE=1`. To clear it, delete the folder. The next build makes it again:
+
+```sh
+rm -r ~/.cache/kuda/build
+```
+
+These builds always generate code, and the cache keeps nothing of them:
+
+- A build that prints a line `note: ...`. You see the note each time.
+- A build with an option that prints a report or writes another file, such as `--facts`, `--seal`, `--tape`, `--pprof`, `--instrument=counts` or `--mir=count`, and a build with `--pgo`, `--bundle` or `--tables`.
+- The forms that name the output last, the other targets such as `--target=wasm32`, and `kuda run` and `kuda test`.
+
+Limits:
+
+- The folder holds at most 512 programs and 268,435,456 bytes of them. Above that, the compiler deletes programs until three quarters are left. It does not look for the oldest one.
+- **Keep the folder to yourself.** The SHA-256 finds a damaged file, not a forged one. A person who can write to the folder can give you another program.
+- A small program gains little or nothing, because its code takes about as long as the search for the copy. On one Linux machine `examples/hello_cell.kd` took 9.3 ms with a copy and 9.8 ms without. A database server of 308,729 bytes took 66 ms with a copy and 105 ms without.
+- If the cache cannot read or write a file, the build goes on without it and prints nothing.
+- If you kill a compiler while it writes, a file whose name starts with `.tmp-` can stay in the folder. Clear the cache to delete it.
 
 ## Run a program or rebuild from a checkout
 
@@ -3396,7 +3448,7 @@ An entry counts when the package, function, line and loop number all match, so m
 
 ### Compile through the intermediate form
 
-The compiler reads a function and writes its machine code in one pass. `--mir` puts an intermediate form between the two, called MIR. It is a first version, for people who work on the compiler and for programs with hot loops over numbers. It is off by default.
+The compiler puts an intermediate form between a function and its machine code, called MIR. It is a first version. It is on by default. `--direct` turns it off: the compiler then reads a function and writes its machine code in one pass.
 
 `--mir=count` prints how much of the program used it. For the compiler itself:
 
@@ -3411,11 +3463,12 @@ A function that MIR cannot express is compiled as without the flag, so a program
 
 | Flag | Effect |
 | --- | --- |
-| `--mir` | Uses MIR for each function that it can express |
+| `--mir` | Uses MIR for each function that it can express. This is the default |
 | `--mir=count` | The same, and prints the counts and the first reason of each function that fell back |
 | `--mir=print` | The same, and writes the MIR of each function to standard output |
 | `--mir=verify` | The same, and checks the MIR after it is built and after each pass. A broken rule stops the build |
 | `--mir=check:FILE` | Reads MIR in the form of `--mir=print` from `FILE` and checks it against the functions of the program. This writes no program. The status is 1 if a function breaks a rule |
+| `--mir=off`, `--direct` | Uses no MIR |
 
 You can give the flag more than once, for example `--mir=count --mir=verify`.
 
@@ -5215,7 +5268,7 @@ The compiler counts the program with all imported packages. The message starts w
 
 #### Memory
 
-The tables have a fixed size, so the compiler reserves 898 MB of address space at each start. It uses only the part that a package fills: 20 MB for a check of a small file and 188 MB for a check of `kudac/standalone`.
+The tables have a fixed size, so the compiler reserves 920 MB of address space at each start. It uses only the part that a package fills: 21 MB for a check of a small file and 205 MB for a check of `kudac/standalone`.
 
 The largest package of this repository is the checker library, the files with `kudac=` in `kudac/standalone/native.libs`. A build of the compiler embeds them without a check. This suite checks them as one package and tests the limits:
 

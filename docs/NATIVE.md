@@ -11,6 +11,8 @@ kuda build -o wc examples/wc_script.kd
 
 It prints the name of the file with its number of lines and bytes. The compiler writes the executable itself. It needs no C compiler, assembler, linker or SDK.
 
+The compiler keeps a copy of the program in `~/.cache/kuda/build`, and the next build with the same input takes it from there. `--no-cache` turns this off. [The build cache](../kudac/standalone/README.md#the-build-cache) says what the copy depends on and how to clear the folder.
+
 ## Build for another platform
 
 ```sh

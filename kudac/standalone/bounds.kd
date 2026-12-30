@@ -62,6 +62,28 @@ var boundFacts: [256]BoundFact
 
 var factCount: usize
 
+// Per-node outgoing edge lists indexed by `a` (`valueNode`/`lengthNode` span
+// `0..2*temporary.len = 16384`), storing `factIdx + 1` so 0 means empty.
+// A list goes from the oldest fact to the newest. `search` stops after a fixed
+// number of steps, so the order decides which proofs it finds.
+var factHead: [16384]u16
+
+var factTail: [16384]u16
+
+var factNext: [256]u16
+
+var factPrev: [256]u16
+
+var touchedNodes: [256]u16
+
+var touchedCount: usize
+
+var touchedOverflow: bool
+
+var adjCount: usize
+
+var adjDirty: bool
+
 var searched: usize
 
 var heldLimit: [16384]i64
@@ -70,6 +92,8 @@ var heldCount: usize
 
 // Names whose address the current function takes.
 var takenName: [1024]usize
+
+var takenSym: [1024]u32
 
 var takenFirst: usize
 
@@ -153,11 +177,148 @@ func lower(a: i64, b: i64) -> i64 {
     return -upper(-a, -b)
 }
 
+func localIDTok(tok: usize) -> usize {
+    let sym = tokenSym[tok]
+    var i = locals
+    if sym != 0 {
+        while i > localFloor {
+            if tokenSym[temporary[i].name] == sym {
+                return i
+            }
+            i -= 1
+        }
+        return 0
+    }
+    let name = tokens[tok].word
+    while i > localFloor {
+        if tokens[temporary[i].name].word == name {
+            return i
+        }
+        i -= 1
+    }
+    return 0
+}
+
+func recordTouched(a: usize) {
+    if touchedCount < touchedNodes.len {
+        touchedNodes[touchedCount] = a as u16
+        touchedCount += 1
+    } else {
+        touchedOverflow = true
+    }
+}
+
+func linkFact(i: usize) {
+    let a = boundFacts[i].a
+    if a >= factHead.len {
+        return
+    }
+    let prev = factTail[a]
+    if prev == 0 {
+        recordTouched(a)
+        factHead[a] = (i + 1) as u16
+    } else {
+        factNext[(prev as usize) - 1] = (i + 1) as u16
+    }
+    factPrev[i] = prev
+    factNext[i] = 0
+    factTail[a] = (i + 1) as u16
+}
+
+func popFacts(target: usize) {
+    while adjCount > target {
+        adjCount -= 1
+        let a = boundFacts[adjCount].a
+        if a < factHead.len {
+            let prev = factPrev[adjCount]
+            factTail[a] = prev
+            if prev == 0 {
+                factHead[a] = 0
+            } else {
+                factNext[(prev as usize) - 1] = 0
+            }
+        }
+    }
+}
+
+func clearAdj() {
+    if touchedOverflow {
+        for i in 0..factHead.len {
+            factHead[i] = 0
+            factTail[i] = 0
+        }
+        touchedOverflow = false
+    } else {
+        for i in 0..touchedCount {
+            factHead[touchedNodes[i] as usize] = 0
+            factTail[touchedNodes[i] as usize] = 0
+        }
+    }
+    touchedCount = 0
+    adjCount = 0
+}
+
+func rebuildAdj() {
+    clearAdj()
+    adjDirty = false
+    for i in 0..factCount {
+        linkFact(i)
+    }
+    adjCount = factCount
+}
+
+func syncAdj() {
+    if adjDirty {
+        rebuildAdj()
+        return
+    }
+    if factCount == adjCount {
+        return
+    }
+    if factCount < adjCount {
+        popFacts(factCount)
+        return
+    }
+    rebuildAdj()
+}
+
+func setFactCount(target: usize) {
+    if target > factCount || target > adjCount {
+        adjDirty = true
+    } else if !adjDirty {
+        popFacts(target)
+    }
+    factCount = target
+}
+
+func resetFacts() {
+    if !adjDirty && factCount <= adjCount {
+        popFacts(0)
+        touchedCount = 0
+        touchedOverflow = false
+    } else {
+        clearAdj()
+        adjDirty = false
+    }
+    factCount = 0
+}
+
 func addFact(a: usize, b: usize, c: i64) {
     if a == b || c >= Huge || c <= -Huge || factCount == boundFacts.len || insideBranch {
         return
     }
+    if !adjDirty && factCount != adjCount {
+        if factCount < adjCount {
+            popFacts(factCount)
+        } else {
+            adjDirty = true
+        }
+    }
     boundFacts[factCount] = BoundFact.{ a: a, b: b, c: c }
+    if !adjDirty {
+        linkFact(factCount)
+        adjCount = factCount + 1
+    }
     factCount += 1
 }
 
@@ -192,7 +353,7 @@ func holdFacts() -> Facts {
 }
 
 func returnFacts(h: Facts) {
-    factCount = h.count
+    setFactCount(h.count)
     if h.from == heldLimit.len {
         dropAllFacts()
         return
@@ -203,7 +364,7 @@ func returnFacts(h: Facts) {
 }
 
 func mergeFacts(h: Facts) {
-    factCount = h.count
+    setFactCount(h.count)
     if h.from == heldLimit.len {
         dropAllFacts()
         return
@@ -236,6 +397,7 @@ func nodeLow(n: usize) -> i64 {
 
 // The least c for which the facts prove a - b <= c, or Huge.
 func gap(a: usize, b: usize) -> i64 {
+    syncAdj()
     searched = 0
     return search(a, b, SearchDepth)
 }
@@ -258,11 +420,16 @@ func search(a: usize, b: usize, depth: usize) -> i64 {
     if a != 0 && b != 0 {
         best = upper(nodeHigh(a), search(0, b, depth - 1))
     }
-    for i in 0..factCount {
-        if boundFacts[i].a != a || boundFacts[i].c == Huge {
-            continue
+    if a < factHead.len {
+        var edge = factHead[a] as usize
+        while edge != 0 {
+            let i = edge - 1
+            edge = factNext[i] as usize
+            if boundFacts[i].c == Huge {
+                continue
+            }
+            best = less(best, upper(boundFacts[i].c, search(boundFacts[i].b, b, depth - 1)))
         }
-        best = less(best, upper(boundFacts[i].c, search(boundFacts[i].b, b, depth - 1)))
     }
     return best
 }
@@ -277,7 +444,11 @@ func mark(i: usize) -> str {
 }
 
 func opens(s: str) -> bool {
-    return s == "(" || s == "[" || s == "{"
+    return s.len == 1 && (s[0] == 40u8 || s[0] == 91u8 || s[0] == 123u8)
+}
+
+func opensSym(sym: u32) -> bool {
+    return sym == SymLParen || sym == SymLBracket || sym == SymLBrace
 }
 
 // Collect the names whose address the function body at token open can take:
@@ -290,25 +461,28 @@ func collectTaken(open: usize) {
 func collectTakenIn(open: usize, end: usize) {
     takenFirst = takenCount
     for i in open..end {
-        let s = mark(i)
-        if s == "&" {
+        let sym = tokenSym[i]
+        if sym == SymAmp {
             var at = i + 1
-            if mark(at) == "mut" {
+            if tokenSym[at] == SymMut {
                 at += 1
             }
             if tokens[at].kind == 1 {
-                if mark(at + 1) != "[" && mark(at + 1) != "." {
+                let nextSym = tokenSym[at + 1]
+                if nextSym != SymLBracket && nextSym != SymDot {
                     takeNames(at, at + 1)
                 }
-            } else if mark(at) == "(" {
+            } else if tokenSym[at] == SymLParen {
                 takeNames(at, tokens[at].mate)
             }
-        }
-        if (tokens[i].kind == 1 || s == ")") && mark(i + 1) == "." && tokens[i + 2].kind == 1 && mark(i + 3) == "(" && !readsText(mark(i + 2)) {
-            if s == ")" {
-                takeNames(tokens[i].mate, i)
-            } else {
-                takeNames(i, i + 1)
+        } else if (sym >= SymUnderscore || sym == SymRParen) && tokenSym[i + 1] == SymDot && tokenSym[i + 3] == SymLParen {
+            let msym = tokenSym[i + 2]
+            if msym >= SymUnderscore && !readsTextSym(msym) && tokens[i + 2].kind == 1 && (sym == SymRParen || tokens[i].kind == 1) {
+                if sym == SymRParen {
+                    takeNames(tokens[i].mate, i)
+                } else {
+                    takeNames(i, i + 1)
+                }
             }
         }
     }
@@ -324,20 +498,51 @@ func takeNames(from: usize, to: usize) {
             return
         }
         takenName[takenCount] = i
+        takenSym[takenCount] = tokenSym[i]
         takenCount += 1
     }
 }
 
+func readsTextSym(sym: u32) -> bool {
+    return sym >= SymBytes && sym <= SymEndsWith
+}
+
 func readsText(name: str) -> bool {
-    return name == "bytes" || name == "as_bytes" || name == "as_str" || name == "contains" || name == "starts_with" || name == "ends_with"
+    let n = name.len
+    if n == 5 {
+        return name == "bytes"
+    }
+    if n == 6 {
+        return name == "as_str"
+    }
+    if n == 8 {
+        return name == "as_bytes" || name == "contains"
+    }
+    if n == 9 {
+        return name == "ends_with"
+    }
+    if n == 11 {
+        return name == "starts_with"
+    }
+    return false
 }
 
 func isTaken(name: usize) -> bool {
     if takenFirst == takenName.len {
         return true
     }
+    let sym = tokenSym[name]
+    if sym != 0 {
+        for i in takenFirst..takenCount {
+            if takenSym[i] == sym {
+                return true
+            }
+        }
+        return false
+    }
+    let w = tokens[name].word
     for i in takenFirst..takenCount {
-        if tokens[takenName[i]].word == tokens[name].word {
+        if tokens[takenName[i]].word == w {
             return true
         }
     }
@@ -393,13 +598,35 @@ func converted(x: Known, t: usize) -> Known {
 }
 
 func operated(x: Known, op: str, y: Known) -> Known {
+    let n = op.len
+    if n == 1 {
+        let c = op[0]
+        if c < 128u8 {
+            return operatedSym(x, byteSym[c], y)
+        }
+        return Known.{  }
+    }
+    if n == 2 {
+        let c0 = op[0]
+        let c1 = op[1]
+        if c0 == 60u8 && c1 == 60u8 {
+            return operatedSym(x, SymShl, y)
+        }
+        if c0 == 62u8 && c1 == 62u8 {
+            return operatedSym(x, SymShr, y)
+        }
+    }
+    return operatedSym(x, 0, y)
+}
+
+func operatedSym(x: Known, opSym: u32, y: Known) -> Known {
     let t = x.ty
     if !x.ok || !y.ok || !counted(t) || !counted(y.ty) {
         return Known.{  }
     }
     var z = Known.{ ok: true, ty: t, lo: -Huge, hi: Huge }
     let fixed = y.exact && y.top == 0
-    if op == "+" {
+    if opSym == SymPlus {
         z.lo = lower(x.lo, y.lo)
         z.hi = upper(x.hi, y.hi)
         if fixed {
@@ -415,7 +642,7 @@ func operated(x: Known, op: str, y: Known) -> Known {
         }
         return within(z, t)
     }
-    if op == "-" {
+    if opSym == SymMinus {
         z.lo = lower(x.lo, -y.hi)
         z.hi = upper(x.hi, -y.lo)
         if x.exact && y.exact {
@@ -441,10 +668,10 @@ func operated(x: Known, op: str, y: Known) -> Known {
     if x.lo < 0 || y.lo < 0 {
         return anyOf(t)
     }
-    if op == "*" || (op == "<<" && fixed && y.room < 31) {
+    if opSym == SymStar || (opSym == SymShl && fixed && y.room < 31) {
         var a = y.lo
         var b = y.hi
-        if op == "<<" {
+        if opSym == SymShl {
             a = (1 as i64) << (y.room as u32)
             b = a
         }
@@ -461,7 +688,7 @@ func operated(x: Known, op: str, y: Known) -> Known {
     z.bounded = x.bounded
     z.top = x.top
     z.room = x.room
-    if op == "&" {
+    if opSym == SymAmp {
         z.hi = less(x.hi, y.hi)
         if !x.bounded {
             z.bounded = y.bounded
@@ -470,7 +697,7 @@ func operated(x: Known, op: str, y: Known) -> Known {
         }
         return z
     }
-    if op == "%" {
+    if opSym == SymPercent {
         z.hi = less(x.hi, y.hi - 1)
         if y.hi >= Huge {
             z.hi = x.hi
@@ -482,9 +709,9 @@ func operated(x: Known, op: str, y: Known) -> Known {
         }
         return z
     }
-    if (op == "/" && fixed && y.room > 0) || (op == ">>" && fixed && y.room < 31) {
+    if (opSym == SymSlash && fixed && y.room > 0) || (opSym == SymShr && fixed && y.room < 31) {
         var by = y.room
-        if op == ">>" {
+        if opSym == SymShr {
             by = (1 as i64) << (y.room as u32)
         }
         if x.hi < Huge {
@@ -502,19 +729,25 @@ func operated(x: Known, op: str, y: Known) -> Known {
 // is not ok when the expression holds anything that is not listed here.
 func estimate(want: usize, minPrec: usize) -> Known {
     var x = knownAtom(want)
-    while x.ok && tokens[pos].kind < 3 {
-        if take(".") {
+    while x.ok {
+        let sym = tokenSym[pos]
+        if sym == 0 {
+            break
+        }
+        if sym == SymDot {
+            pos += 1
             x = knownMember(x)
             continue
         }
-        if is("[") {
+        if sym == SymLBracket {
             let end = tokens[pos].mate
             var i = pos + 1
             while i < end {
-                if mark(i) == ".." {
+                let isym = tokenSym[i]
+                if isym == SymDotDot {
                     return Known.{  }
                 }
-                if opens(mark(i)) {
+                if opensSym(isym) {
                     i = tokens[i].mate
                 }
                 i += 1
@@ -530,10 +763,11 @@ func estimate(want: usize, minPrec: usize) -> Known {
             x = anyOf(types[t].elem)
             continue
         }
-        if is("?") || is("??") {
+        if sym == SymQuestion || sym == SymCoalesce {
             return Known.{  }
         }
-        if minPrec <= 12 && take("as") {
+        if minPrec <= 12 && sym == SymAs {
+            pos += 1
             let t = primitive(word())
             pos += 1
             if t == 0 {
@@ -542,8 +776,7 @@ func estimate(want: usize, minPrec: usize) -> Known {
             x = converted(x, t)
             continue
         }
-        let op = word()
-        let prec = priority(op)
+        let prec = prioritySym(sym)
         if prec < minPrec || prec == 0 || tokens[pos].line != tokens[pos - 1].line {
             break
         }
@@ -551,7 +784,7 @@ func estimate(want: usize, minPrec: usize) -> Known {
             return Known.{  }
         }
         pos += 1
-        x = operated(x, op, estimate(x.ty, prec + 1))
+        x = operatedSym(x, sym, estimate(x.ty, prec + 1))
         x.local = 0
     }
     return x
@@ -578,9 +811,9 @@ func knownAtom(want: usize) -> Known {
         }
         return number64(n as i64, t)
     }
-    if take("(") {
+    if takeSym(SymLParen) {
         let x = estimate(want, 1)
-        if !take(")") {
+        if !takeSym(SymRParen) {
             return Known.{  }
         }
         return x
@@ -588,14 +821,16 @@ func knownAtom(want: usize) -> Known {
     if k != 1 {
         return Known.{  }
     }
-    let name = ident()
-    let id = localID(name)
-    if is("(") {
+    let tok = pos
+    pos += 1
+    if tokenSym[pos] == SymLParen {
         return Known.{  }
     }
+    let id = localIDTok(tok)
     if id != 0 {
         return aLocal(id)
     }
+    let name = tokens[tok].word
     let i = countNamed(name)
     if i != 0 {
         let n = types[binding[i - 1]].length
@@ -604,8 +839,8 @@ func knownAtom(want: usize) -> Known {
         }
         return number64(n as i64, countOf[i - 1])
     }
-    let d = qualified(namespace, name)
-    if d == 0 || is("(") {
+    let d = qualifiedTok(namespace, tok)
+    if d == 0 || tokenSym[pos] == SymLParen {
         return Known.{  }
     }
     let t = decls[d].ty
@@ -623,16 +858,17 @@ func knownAtom(want: usize) -> Known {
 }
 
 func knownMember(x: Known) -> Known {
-    let name = word()
+    let tok = pos
+    let sym = tokenSym[tok]
     pos += 1
-    if is("(") {
+    if tokenSym[pos] == SymLParen {
         return Known.{  }
     }
     var t = x.ty
     if types[t].kind == Ref {
         t = types[t].elem
     }
-    if name == "len" {
+    if sym != 0 && sym == SymLen {
         if types[t].kind == Array {
             if types[t].length >= (Huge as usize) {
                 return Known.{  }
@@ -656,7 +892,18 @@ func knownMember(x: Known) -> Known {
     if types[t].kind != Record {
         return Known.{  }
     }
-    for i in types[t].first..types[t].first + types[t].fields {
+    let first = types[t].first
+    let stop = first + types[t].fields
+    if sym != 0 {
+        for i in first..stop {
+            if tokenSym[members[i].name] == sym {
+                return anyOf(members[i].ty)
+            }
+        }
+        return Known.{  }
+    }
+    let name = tokens[tok].word
+    for i in first..stop {
         if tokens[members[i].name].word == name {
             return anyOf(members[i].ty)
         }
@@ -732,10 +979,10 @@ func describeLength(id: usize, from: usize, to: usize) {
     let saved = pos
     pos = from + 2
     var low = number64(0, U64)
-    if !is("..") {
+    if !isSym(SymDotDot) {
         low = estimate(U64, 1)
     }
-    if take("..") {
+    if takeSym(SymDotDot) {
         let high = estimate(U64, 1)
         if low.ok && low.exact && low.top == 0 && high.ok && high.exact && high.top != node && pos + 1 == to {
             addFact(node, high.top, high.room - low.room)
@@ -777,8 +1024,8 @@ func assigned(at: usize, t: usize, op: str) {
     if first == 0 {
         return
     }
-    let id = localID(tokens[first].word)
-    if first + 1 != at || mark(first - 1) == "." || id == 0 || temporary[id].ty != t {
+    let id = localIDTok(first)
+    if first + 1 != at || tokenSym[first - 1] == SymDot || id == 0 || temporary[id].ty != t {
         dropAssigned(at, at + 1)
         return
     }
@@ -792,6 +1039,10 @@ func assigned(at: usize, t: usize, op: str) {
     }
 }
 
+func isAssignmentSym(sym: u32) -> bool {
+    return sym == SymEq || (sym >= SymPlusEq && sym <= SymCaretEq) || sym == SymShlEq || sym == SymShrEq
+}
+
 func isAssignment(s: str) -> bool {
     return s == "=" || s == "+=" || s == "-=" || s == "*=" || s == "/=" || s == "%=" || s == "|=" || s == "&=" || s == "^=" || s == "<<=" || s == ">>="
 }
@@ -799,27 +1050,37 @@ func isAssignment(s: str) -> bool {
 // The names that an assignment with its operator at token i can change are
 // in the tokens from the result up to i. Zero means that it changes no local.
 func targets(i: usize) -> usize {
-    if !isAssignment(mark(i)) || i == 0 {
+    if !isAssignmentSym(tokenSym[i]) || i == 0 {
         return 0
     }
     if tokens[i - 1].kind == 1 {
         return i - 1
     }
-    if mark(i - 1) == ")" {
+    if tokenSym[i - 1] == SymRParen {
         return tokens[i - 1].mate
     }
     return 0
 }
 
 func assignedIn(name: usize, from: usize, to: usize) -> bool {
+    let sym = tokenSym[name]
     for i in from..to {
         let first = targets(i)
         if first == 0 {
             continue
         }
-        for j in first..i {
-            if tokens[j].kind == 1 && tokens[j].word == tokens[name].word {
-                return true
+        if sym != 0 {
+            for j in first..i {
+                if tokenSym[j] == sym && tokens[j].kind == 1 {
+                    return true
+                }
+            }
+        } else {
+            let w = tokens[name].word
+            for j in first..i {
+                if tokens[j].kind == 1 && tokens[j].word == w {
+                    return true
+                }
             }
         }
     }
@@ -841,7 +1102,7 @@ func dropAssigned(from: usize, to: usize) {
             if tokens[j].kind != 1 {
                 continue
             }
-            let id = localID(tokens[j].word)
+            let id = localIDTok(j)
             if id != 0 {
                 dropFacts(id)
             }
@@ -854,14 +1115,14 @@ func dropAssigned(from: usize, to: usize) {
 func whileEnd(from: usize) -> usize {
     var i = from
     while i < count {
-        let s = mark(i)
-        if s == "match" {
+        let sym = tokenSym[i]
+        if sym == SymMatch {
             dropAllFacts()
         }
-        if s == "{" && mark(i - 1) != "." {
+        if sym == SymLBrace && tokenSym[i - 1] != SymDot {
             return tokens[i].mate
         }
-        if opens(s) {
+        if opensSym(sym) {
             i = tokens[i].mate
         }
         i += 1
@@ -957,7 +1218,7 @@ func assume(from: usize, to: usize, holds: bool) {
         dropAssigned(from, to)
         return
     }
-    if mark(from) == "(" && tokens[from].mate + 1 == to {
+    if tokenSym[from] == SymLParen && tokens[from].mate + 1 == to {
         assume(from + 1, to - 1, holds)
         return
     }
@@ -968,20 +1229,23 @@ func assume(from: usize, to: usize, holds: bool) {
     var several = false
     var i = from
     while i < to {
-        let s = mark(i)
-        if opens(s) {
+        let sym = tokenSym[i]
+        if opensSym(sym) {
             i = tokens[i].mate + 1
             continue
         }
-        if s == "||" {
+        if sym == SymOrOr {
             either = true
-        } else if s == "&&" {
+        } else if sym == SymAndAnd {
             both = true
-        } else if priority(s) == 7 || priority(s) == 8 {
-            if compare != 0 {
-                several = true
+        } else {
+            let p = prioritySym(sym)
+            if p == 7 || p == 8 {
+                if compare != 0 {
+                    several = true
+                }
+                compare = i
             }
-            compare = i
         }
         i += 1
     }
@@ -990,18 +1254,18 @@ func assume(from: usize, to: usize, holds: bool) {
         if either == holds {
             return
         }
-        var word = "&&"
+        var sep = SymAndAnd
         if either {
-            word = "||"
+            sep = SymOrOr
         }
         i = from
         while i < to {
-            let s = mark(i)
-            if opens(s) {
+            let sym = tokenSym[i]
+            if opensSym(sym) {
                 i = tokens[i].mate + 1
                 continue
             }
-            if s == word {
+            if sym == sep {
                 assume(part, i, holds)
                 part = i + 1
             }
@@ -1028,20 +1292,20 @@ func assume(from: usize, to: usize, holds: bool) {
     if !ordered(a, sign) || !ordered(b, sign) {
         return
     }
-    let op = tokens[compare].word
-    if (op == "==" && holds) || (op == "!=" && !holds) {
+    let op = tokenSym[compare]
+    if (op == SymEqEq && holds) || (op == SymNotEq && !holds) {
         atMost(a, b, 0)
         atMost(b, a, 0)
-    } else if op == "==" || op == "!=" {
+    } else if op == SymEqEq || op == SymNotEq {
         // A value that is not its lowest one is larger.
         if a.exact && a.top != 0 && b.exact && b.top == 0 && b.room == a.lo {
             addFact(0, a.top, a.room - a.lo - 1)
         }
-    } else if (op == "<" && holds) || (op == ">=" && !holds) {
+    } else if (op == SymLT && holds) || (op == SymGE && !holds) {
         atMost(a, b, 1)
-    } else if (op == "<=" && holds) || (op == ">" && !holds) {
+    } else if (op == SymLE && holds) || (op == SymGT && !holds) {
         atMost(a, b, 0)
-    } else if (op == ">" && holds) || (op == "<=" && !holds) {
+    } else if (op == SymGT && holds) || (op == SymLE && !holds) {
         atMost(b, a, 1)
     } else {
         atMost(b, a, 0)
@@ -1054,19 +1318,145 @@ func indexProven(t: usize, at: usize) -> bool {
     if !proofs || insideBranch {
         return false
     }
-    let x = knownIn(at + 1, tokens[at].mate, U64)
+    let isArr = types[t].kind == Array
+    var s: usize = 0
+    if !isArr {
+        if tokens[at - 1].kind != 1 || tokenSym[at - 2] == SymDot {
+            return false
+        }
+        s = localIDTok(at - 1)
+        if s == 0 || unsteady[s] || temporary[s].ty != t {
+            return false
+        }
+    }
+    let mate = tokens[at].mate
+    if mate == at + 2 {
+        let idxTok = at + 1
+        let idxKind = tokens[idxTok].kind
+        if idxKind == 2 {
+            let w = tokens[idxTok].word
+            if w.len > 0 && w.len <= 18 {
+                var plainDigits = true
+                var n: usize = 0
+                for j in 0..w.len {
+                    let ch = w[j]
+                    if ch < ByteZero || ch > ByteNine {
+                        plainDigits = false
+                        break
+                    }
+                    n = n * 10 + ((ch - ByteZero) as usize)
+                }
+                if plainDigits && n < (Huge as usize) {
+                    if isArr {
+                        if types[t].length < (Huge as usize) && n < types[t].length {
+                            return true
+                        }
+                        return false
+                    }
+                    if factCount != 0 {
+                        let lenNode = lengthNode(s)
+                        let lim = -(n as i64)
+                        syncAdj()
+                        var zedge = factHead[0] as usize
+                        while zedge != 0 {
+                            let zi = zedge - 1
+                            zedge = factNext[zi] as usize
+                            let zc = boundFacts[zi].c
+                            if zc != Huge && boundFacts[zi].b == lenNode && zc < lim {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        } else if idxKind == 1 {
+            let idx = localIDTok(idxTok)
+            if idx != 0 {
+                let idxTy = temporary[idx].ty
+                if !counted(idxTy) {
+                    return false
+                }
+                let isSigned = signed(idxTy)
+                if isArr {
+                    let arrLen = types[t].length
+                    if arrLen < (Huge as usize) {
+                        let arrLim = arrLen as i64
+                        if !isSigned && highest(idxTy) < arrLim {
+                            return true
+                        }
+                        if !unsteady[idx] && factCount != 0 {
+                            let idxNode = valueNode(idx)
+                            if idxNode < factHead.len {
+                                syncAdj()
+                                var edge = factHead[idxNode] as usize
+                                var upperOk = false
+                                while edge != 0 {
+                                    let fi = edge - 1
+                                    edge = factNext[fi] as usize
+                                    let c = boundFacts[fi].c
+                                    if c != Huge && boundFacts[fi].b == 0 && c < arrLim {
+                                        upperOk = true
+                                        break
+                                    }
+                                }
+                                if upperOk {
+                                    if !isSigned {
+                                        return true
+                                    }
+                                    var zedge = factHead[0] as usize
+                                    while zedge != 0 {
+                                        let zi = zedge - 1
+                                        zedge = factNext[zi] as usize
+                                        let zc = boundFacts[zi].c
+                                        if zc != Huge && boundFacts[zi].b == idxNode && zc <= 0 {
+                                            return true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if !unsteady[idx] && factCount != 0 {
+                    let idxNode = valueNode(idx)
+                    if idxNode < factHead.len {
+                        let lenNode = lengthNode(s)
+                        syncAdj()
+                        var edge = factHead[idxNode] as usize
+                        var upperOk = false
+                        while edge != 0 {
+                            let fi = edge - 1
+                            edge = factNext[fi] as usize
+                            let c = boundFacts[fi].c
+                            if c != Huge && boundFacts[fi].b == lenNode && c < 0 {
+                                upperOk = true
+                                break
+                            }
+                        }
+                        if upperOk {
+                            if !isSigned {
+                                return true
+                            }
+                            var zedge = factHead[0] as usize
+                            while zedge != 0 {
+                                let zi = zedge - 1
+                                zedge = factNext[zi] as usize
+                                let zc = boundFacts[zi].c
+                                if zc != Huge && boundFacts[zi].b == idxNode && zc <= 0 {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let x = knownIn(at + 1, mate, U64)
     if !x.ok || !counted(x.ty) || x.lo < 0 {
         return false
     }
-    if types[t].kind == Array {
+    if isArr {
         return x.hi < Huge && types[t].length < (Huge as usize) && x.hi < (types[t].length as i64)
-    }
-    if tokens[at - 1].kind != 1 || mark(at - 2) == "." {
-        return false
-    }
-    let s = localID(tokens[at - 1].word)
-    if s == 0 || unsteady[s] || temporary[s].ty != t {
-        return false
     }
     if x.bounded && upper(gap(x.top, lengthNode(s)), x.room) < 0 {
         return true
