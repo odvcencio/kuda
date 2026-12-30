@@ -705,6 +705,7 @@ func kgp_m_prepare(fi: u32) -> bool {
         gi += 1
     }
     var assigned_cnt: usize = 0
+    var pinned_slices: u32 = 0u32
     while assigned_cnt < kgp_m_loc_count {
         var best: i32 = -1
         var best_w: u32 = 0u32
@@ -722,6 +723,10 @@ func kgp_m_prepare(fi: u32) -> bool {
         let bu = best as usize
         used[bu] = true
         assigned_cnt += 1
+        // Cap permanently pinned slice-base GPRs to at most 4 highest-weighted slices.
+        if kgp_m_loc_is_slice[bu] && pinned_slices >= 4u32 {
+            continue
+        }
         var chosen: i32 = KGP_M_NO_REG
         var rc: i32 = 0
         while rc < 10 {
@@ -756,6 +761,7 @@ func kgp_m_prepare(fi: u32) -> bool {
             kgp_m_loc_reg[bu] = chosen
             gpr_taken[chosen as usize] = true
             if kgp_m_loc_is_slice[bu] {
+                pinned_slices += 1u32
                 let p_i = kgp_m_loc_param_idx[bu]
                 if p_i >= 0 {
                     kgp_m_param_base_reg[p_i as usize] = chosen
@@ -1629,6 +1635,43 @@ func kgp_m_load_tmp(reg: str, d: u32) {
     }
 }
 
+func kgp_m_out_eq(pos: u32, s: str) -> bool {
+    var i: usize = 0
+    while i < s.len {
+        if pos + (i as u32) >= g_kgp_len || ir_out_buf[pos + (i as u32)] != s[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// True iff the immediately preceding emitted line is a 32-bit x86-64 op
+// targeting `reg` (which already zero-extends bits 32..63 to 0).
+func kgp_m_prev_line_zeroext32(reg: str) -> bool {
+    if g_kgp_len < 6u32 || ir_out_buf[g_kgp_len - 1u32] != ASCII_NL {
+        return false
+    }
+    let end = g_kgp_len - 1u32
+    var start = end
+    while start > 0u32 && ir_out_buf[start - 1u32] != ASCII_NL {
+        start -= 1u32
+    }
+    if start >= end || ir_out_buf[start] != 9u8 {
+        return false
+    }
+    let rlen = reg.len as u32
+    if end - start < rlen + 4u32 {
+        return false
+    }
+    let dst_pos = end - rlen
+    if !kgp_m_out_eq(dst_pos, reg) || ir_out_buf[dst_pos - 1u32] != 32u8 || ir_out_buf[dst_pos - 2u32] != 44u8 {
+        return false
+    }
+    let op_pos = start + 1u32
+    return kgp_m_out_eq(op_pos, "MOVL ") || kgp_m_out_eq(op_pos, "MOVBLZX ") || kgp_m_out_eq(op_pos, "MOVWLZX ") || kgp_m_out_eq(op_pos, "ADDL ") || kgp_m_out_eq(op_pos, "SUBL ") || kgp_m_out_eq(op_pos, "ANDL ") || kgp_m_out_eq(op_pos, "ORL ") || kgp_m_out_eq(op_pos, "XORL ") || kgp_m_out_eq(op_pos, "SHLL ") || kgp_m_out_eq(op_pos, "SHRL ") || kgp_m_out_eq(op_pos, "IMULL ")
+}
+
 func kgp_m_norm(reg: str, t: u32) {
     let k = mir_ty_kind(t)
     if k == IR_TY_U8 {
@@ -1656,6 +1699,9 @@ func kgp_m_norm(reg: str, t: u32) {
         kgp_str(reg)
         kgp_b(ASCII_NL)
     } else if k == IR_TY_U32 {
+        if kgp_m_prev_line_zeroext32(reg) {
+            return
+        }
         kgp_str("\tMOVL ")
         kgp_str(reg)
         kgp_str(", ")
@@ -2409,10 +2455,158 @@ func kgp_m_emit_expr_to(e: u32, dst: str, d: u32) {
             return
         }
         // Fast immediate RHS path
+        let l_kind = mir_ex_kind(l)
         let r_kind = mir_ex_kind(r)
         var common = t
         if op >= IR_OP_EQ && op <= IR_OP_GE {
             common = mir_ex_ty(l)
+        }
+        // InstCombine: constant folding (c1 op c2) for pure integer/bitwise/shift ops.
+        if (l_kind == IR_EXPR_INT || l_kind == IR_EXPR_BOOL) && (r_kind == IR_EXPR_INT || r_kind == IR_EXPR_BOOL) && (op == IR_OP_ADD || op == IR_OP_SUB || op == IR_OP_MUL || op == IR_OP_AND || op == IR_OP_OR || op == IR_OP_XOR || op == IR_OP_SHL || op == IR_OP_SHR) {
+            var lv_c = mir_ex_ival(l)
+            if l_kind == IR_EXPR_INT && mir_ty_repr(mir_ex_ty(l)) != IR_TY_U64 {
+                lv_c = ir_narrow(mir_ex_ty(l), lv_c)
+            }
+            var rv_c = mir_ex_ival(r)
+            if r_kind == IR_EXPR_INT && mir_ty_repr(mir_ex_ty(r)) != IR_TY_U64 {
+                rv_c = ir_narrow(mir_ex_ty(r), rv_c)
+            }
+            var shmask: u64 = 31u64
+            if kgp_m_ty_size(t) == 8u32 {
+                shmask = 63u64
+            }
+            var cv: u64 = 0u64
+            if op == IR_OP_ADD {
+                cv = (lv_c as u64) + (rv_c as u64)
+            } else if op == IR_OP_SUB {
+                cv = (lv_c as u64) - (rv_c as u64)
+            } else if op == IR_OP_MUL {
+                cv = (lv_c as u64) * (rv_c as u64)
+            } else if op == IR_OP_AND {
+                cv = (lv_c as u64) & (rv_c as u64)
+            } else if op == IR_OP_OR {
+                cv = (lv_c as u64) | (rv_c as u64)
+            } else if op == IR_OP_XOR {
+                cv = (lv_c as u64) ^ (rv_c as u64)
+            } else if op == IR_OP_SHL {
+                cv = (lv_c as u64) << ((rv_c as u64) & shmask)
+            } else if kgp_m_is_signed(t) {
+                cv = (lv_c >> ((rv_c as u64) & shmask)) as u64
+            } else {
+                cv = (lv_c as u64) >> ((rv_c as u64) & shmask)
+            }
+            if mir_ty_repr(t) != IR_TY_U64 {
+                cv = ir_narrow(t, cv as i64) as u64
+            }
+            kgp_m_emit_const_to(dst, t, cv as i64)
+            return
+        }
+        // InstCombine: algebraic identity folding on RHS constant.
+        if (r_kind == IR_EXPR_INT || r_kind == IR_EXPR_BOOL) && (op == IR_OP_ADD || op == IR_OP_SUB || op == IR_OP_OR || op == IR_OP_XOR || op == IR_OP_MUL || op == IR_OP_SHL || op == IR_OP_SHR || op == IR_OP_AND) {
+            var rv_id = mir_ex_ival(r)
+            if r_kind == IR_EXPR_INT && mir_ty_repr(mir_ex_ty(r)) != IR_TY_U64 {
+                rv_id = ir_narrow(mir_ex_ty(r), rv_id)
+            }
+            var id_shmask: i64 = 31i64
+            if kgp_m_ty_size(t) == 8u32 {
+                id_shmask = 63i64
+            }
+            let is_id = ((op == IR_OP_ADD || op == IR_OP_SUB || op == IR_OP_OR || op == IR_OP_XOR) && rv_id == 0i64) || (op == IR_OP_MUL && rv_id == 1i64) || ((op == IR_OP_SHL || op == IR_OP_SHR) && (rv_id & id_shmask) == 0i64)
+            if is_id {
+                kgp_m_emit_expr_to(l, dst, d)
+                if mir_ex_ty(l) != t {
+                    kgp_m_norm(dst, t)
+                }
+                return
+            }
+            if op == IR_OP_AND && rv_id == 0i64 && (l_kind == IR_EXPR_LOCAL || l_kind == IR_EXPR_INT || l_kind == IR_EXPR_BOOL || l_kind == IR_EXPR_ZERO || l_kind == IR_EXPR_LEN) {
+                kgp_str("\tXORQ ")
+                kgp_str(dst)
+                kgp_str(", ")
+                kgp_str(dst)
+                kgp_b(ASCII_NL)
+                if dst == "AX" {
+                    kgp_m_last_ax_loc = -1
+                }
+                return
+            }
+        }
+        // InstCombine: algebraic identity folding on LHS constant (commutative).
+        if (l_kind == IR_EXPR_INT || l_kind == IR_EXPR_BOOL) && (op == IR_OP_ADD || op == IR_OP_OR || op == IR_OP_XOR || op == IR_OP_MUL || op == IR_OP_AND) {
+            var lv_id = mir_ex_ival(l)
+            if l_kind == IR_EXPR_INT && mir_ty_repr(mir_ex_ty(l)) != IR_TY_U64 {
+                lv_id = ir_narrow(mir_ex_ty(l), lv_id)
+            }
+            let is_lid = ((op == IR_OP_ADD || op == IR_OP_OR || op == IR_OP_XOR) && lv_id == 0i64) || (op == IR_OP_MUL && lv_id == 1i64)
+            if is_lid {
+                kgp_m_emit_expr_to(r, dst, d)
+                if mir_ex_ty(r) != t {
+                    kgp_m_norm(dst, t)
+                }
+                return
+            }
+            if op == IR_OP_AND && lv_id == 0i64 && (r_kind == IR_EXPR_LOCAL || r_kind == IR_EXPR_INT || r_kind == IR_EXPR_BOOL || r_kind == IR_EXPR_ZERO || r_kind == IR_EXPR_LEN) {
+                kgp_str("\tXORQ ")
+                kgp_str(dst)
+                kgp_str(", ")
+                kgp_str(dst)
+                kgp_b(ASCII_NL)
+                if dst == "AX" {
+                    kgp_m_last_ax_loc = -1
+                }
+                return
+            }
+        }
+        // 3-address LEAQ for 64-bit `gpr + imm`, `gpr - imm`, and `gpr1 + gpr2` (preserves EFLAGS!).
+        if kgp_m_ty_size(t) == 8u32 && (op == IR_OP_ADD || op == IR_OP_SUB) && l_kind == IR_EXPR_LOCAL && mir_ex_ty(l) == t {
+            let l_li = kgp_m_find_loc(mir_ex_lhs(l))
+            if l_li >= 0 && kgp_m_loc_reg[l_li as usize] >= 0 {
+                let lrn = kgp_m_reg_name(kgp_m_loc_reg[l_li as usize])
+                if lrn != dst && (r_kind == IR_EXPR_INT || r_kind == IR_EXPR_BOOL) {
+                    var lrv = mir_ex_ival(r)
+                    if r_kind == IR_EXPR_INT && mir_ty_repr(mir_ex_ty(r)) != IR_TY_U64 {
+                        lrv = ir_narrow(mir_ex_ty(r), lrv)
+                    }
+                    if kgp_m_fits_i32(lrv) {
+                        var disp_l = lrv
+                        if op == IR_OP_SUB {
+                            disp_l = -disp_l
+                        }
+                        if disp_l != 0i64 && kgp_m_fits_i32(disp_l) {
+                            kgp_str("\tLEAQ ")
+                            kgp_signed(disp_l)
+                            kgp_b(40u8)
+                            kgp_str(lrn)
+                            kgp_str("), ")
+                            kgp_str(dst)
+                            kgp_b(ASCII_NL)
+                            if dst == "AX" {
+                                kgp_m_last_ax_loc = -1
+                            }
+                            return
+                        }
+                    }
+                }
+                if op == IR_OP_ADD && r_kind == IR_EXPR_LOCAL && mir_ex_ty(r) == t && lrn != dst {
+                    let r_li = kgp_m_find_loc(mir_ex_lhs(r))
+                    if r_li >= 0 && kgp_m_loc_reg[r_li as usize] >= 0 {
+                        let rrn = kgp_m_reg_name(kgp_m_loc_reg[r_li as usize])
+                        if rrn != dst {
+                            kgp_str("\tLEAQ (")
+                            kgp_str(lrn)
+                            kgp_str(")(")
+                            kgp_str(rrn)
+                            kgp_str("*1), ")
+                            kgp_str(dst)
+                            kgp_b(ASCII_NL)
+                            if dst == "AX" {
+                                kgp_m_last_ax_loc = -1
+                            }
+                            return
+                        }
+                    }
+                }
+            }
         }
         if (r_kind == IR_EXPR_INT || r_kind == IR_EXPR_BOOL) && op == IR_OP_DIV && !kgp_m_is_signed(t) && kgp_m_ty_size(t) == 8u32 {
             let dval = mir_ex_ival(r) as u64
@@ -3429,7 +3623,7 @@ func kgp_m_emit_block_to(head: u32, fall_target: i32) {
             // Local basic-block CSE for scaled address exprs (x * K / x << S).
             var cse_b: i32 = -1
             var cse_m: u64 = 0u64
-            let is_cse_expr = dst_reg >= 0 && kgp_m_cse_match_scaled(e, &mut cse_b, &mut cse_m)
+            let is_cse_expr = dst_reg >= 0 && dst_t == mir_ex_ty(e) && kgp_m_cse_match_scaled(e, &mut cse_b, &mut cse_m)
             if is_cse_expr {
                 var ci_hit: i32 = -1
                 var ci_q: usize = 0
