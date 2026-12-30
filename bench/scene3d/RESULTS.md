@@ -21,7 +21,11 @@ The timed pass transposes those eight lanes into complete columns in the rendere
 
 Material IDs already order draws by pass and pipeline. Initialization stores the fixed key fields for each instance. Each frame adds the current depth, reversing its order for transparent materials, and counts all three radix digits in one scan.
 
+Depth bins are 1/64 of a scene unit wide. The draw pass truncates the scaled depth by shifting the float's significand. Values below the first bin map to zero and values at or above 511 clamp to bin 32,704.
+
 The stable sort processes 11 bits, then 9, then 9. After the first pass the remaining 18 sort bits and the 14-bit instance ID fit in a 32-bit word. Culling emits IDs in ascending order, so tied draws keep that order throughout the sort.
+
+The last pass writes instance IDs in draw order. Each material occupies eight consecutive buckets. Their final offsets give the end of each material's range, so the packer reads material values once per nonempty range. It writes the uniforms and commands in order and counts pipeline changes across those ranges.
 
 The JSON report gives frame times in nanoseconds for 500 frames after 30 warm-up frames. A separate 200-frame run measures the median time of each of the three kernels. The `@realtime` check on `Step` covers allocation and stack use. Frame times are measurements on the machine that ran the benchmark.
 
