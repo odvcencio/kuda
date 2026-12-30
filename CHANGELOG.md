@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The [Kuda site](site/README.md) now builds the specification, EBNF summary, parser rules and idioms guide from the same sources as the compiler documentation. Open `/docs` for walkthroughs or search `/api` for library declarations.
+
 - The native kits include the Parallax streaming scene and the local geometry server. The WebGPU checker exercises full-heap replacement, cancellation and recovery. The player now releases the response reader when delivery fails or the camera cancels a request.
 - `std.factotum` Vault primitives: Shamir Secret Sharing over GF(256) (`0x11b` polynomial: `ShamirSplit`, `ShamirSplitRand`, `ShamirCombine`, `ShareToHex`, `ShareFromHex`), ChaCha20-Poly1305 MEK wrapping and encrypted-at-rest secret storage (`WrapKey`, `UnwrapKey`, `EncryptSecretAtRest`, `DecryptSecretAtRest`), 4-version Transit encryption, rotation, and rewrap (`VaultPutVersion`, `VaultRotate`, `VaultLatestVersion`, `VaultTransitEncrypt`, `VaultTransitDecrypt`, `VaultTransitRewrap`), and scoped lease/TTL policy filtering (`PolicyScope`, `PolicyInit`, `PolicyAllowName`, `PolicyAllows`, `HandleFrameScoped`).
 - `kuda.toml` capability ceiling and lockfile support for `/factotum:ro`, `/factotum:rw`, and `/factotum:ctl` (`PKG_CAP_FACTOTUM_*` in `kudac/pkg.kd` and `kudac/standalone/lock.kd`), fixing `KD4202` rejections when declaring `allow = ["/factotum:ctl", ...]`.

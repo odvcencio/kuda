@@ -32,17 +32,19 @@ The same rules hold as for the standard library: you give each function its memo
 
 ## The modules
 
+Select a module to see the declarations from its source files. You can also [search by function or type](/api). The compiler provides `x.browser` directly for browser builds.
+
 | Module | What it is for |
 | --- | --- |
-| `x.web` | HTTP messages, WebSocket, server-sent events, signed sessions |
-| `x.mdpp` | Turn Markdown into HTML while the program runs |
-| `x.scene3d` | 3D scenes as bytes, and commands for WebGPU |
-| `x.textlayout` | Read fonts, place letters, break lines, draw glyphs |
-| `x.font` | Make, check and change font files |
-| `x.media` | Pieces of audio and video decoders, and clamped PCM mixing |
-| `x.netplay` | Games that play the same on each machine |
-| `x.turboquant` | Pack vectors into a few bits per number |
-| `x.browser` | The page and its elements, only with `--target=browser` |
+| [`x.web`](/api/x.web) | HTTP messages, WebSocket, server-sent events, signed sessions |
+| [`x.mdpp`](/api/x.mdpp) | Turn Markdown into HTML while the program runs |
+| [`x.scene3d`](/api/x.scene3d) | 3D scenes as bytes, and commands for WebGPU |
+| [`x.textlayout`](/api/x.textlayout) | Read fonts, place letters, break lines, draw glyphs |
+| [`x.font`](/api/x.font) | Make, check and change font files |
+| [`x.media`](/api/x.media) | Pieces of audio and video decoders, and clamped PCM mixing |
+| [`x.netplay`](/api/x.netplay) | Games that play the same on each machine |
+| [`x.turboquant`](/api/x.turboquant) | Pack vectors into a few bits per number |
+| [`x.browser`](/docs/web-and-kdm#write-the-pages-program-in-kuda) | The page and its elements, only with `--target=browser` |
 
 ## x.web
 
@@ -193,7 +195,7 @@ func CollectFootnotes(src: []u8, mut out: []mut FootnoteEntry) -> usize
 
 ## x.scene3d
 
-[3D scenes](/docs/scene3d) explains the two kinds of bytes, with samples: `Scene...` functions describe the scene, and `Gpu...` functions write commands for the graphics card.
+[Send scene updates](/docs/scene3d#send-scene-updates) to a WebGPU player with [`x.scene3d`](/api/x.scene3d). The `Scene` functions describe the scene. The `Gpu` functions write draw commands. To schedule compute, indirect draws and post-processing in a graph, see [Selena](/docs/scene3d#build-parallax).
 
 - Types: `DrawCmdHeader`, `Aabb`, `SceneSyncHeader`, `CameraSync`, `TransformSync`, `MaterialSync`, `InstanceDelta`, `MeshSurface`, `MeshSync`.
 - Values of `RenderPass`: `Opaque`, `AlphaMask`, `Transparent`, `Shadow`, `PostFX`.
