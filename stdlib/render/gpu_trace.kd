@@ -30,6 +30,17 @@ const (
     GpuTraceFar: f32 = 10000.0f32
     GpuTraceEps: f32 = 0.001f32
     GpuTraceBias: f32 = 0.003f32
+    GpuTraceMinAlpha: f32 = 0.001f32
+    GpuTraceMinGgxDenom: f32 = 0.000000000000001f32
+    GpuTraceMinLightDist2: f32 = 0.000001f32
+    GpuTraceMaxExactF32Int: u64 = 16777216u64
+    GpuTraceOk: i32 = 0
+    GpuTraceErrBadDims: i32 = 1
+    GpuTraceErrShortFilm: i32 = 2
+    GpuTraceErrBadSceneBuf: i32 = 3
+    GpuTraceErrUnsupportedControl: i32 = 4
+    GpuTraceErrBadDispatch: i32 = 5
+    GpuTraceErrBadSpv: i32 = 6
 )
 
 struct GpuSphere {
@@ -65,6 +76,118 @@ struct GpuSceneDesc {
 }
 
 @assert_fact(allocates == none)
+func gtCheckedMulU64(a: u64, b: u64) -> (bool, u64) {
+    if a != 0u64 && b > 0xffffffffffffffffu64 / a {
+        return (false, 0u64)
+    }
+    return (true, a * b)
+}
+
+@assert_fact(allocates == none)
+func gtCheckedAddU64(a: u64, b: u64) -> (bool, u64) {
+    if b > 0xffffffffffffffffu64 - a {
+        return (false, 0u64)
+    }
+    return (true, a + b)
+}
+
+@assert_fact(allocates == none)
+func gtIsFiniteF32(v: f32) -> bool {
+    let bits = math.f32_bits(v)
+    return (bits & 0x7f800000u32) != 0x7f800000u32
+}
+
+@assert_fact(allocates == none)
+func gtGetF32Le(src: []u8, off: usize) -> f32 {
+    let bits = (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+    return math.f32_from_bits(bits)
+}
+
+@assert_fact(allocates == none)
+func gtDecodeExactU64(v: f32) -> (bool, u64) {
+    guard gtIsFiniteF32(v) && v >= 0.0f32 && v <= (GpuTraceMaxExactF32Int as f32) else {
+        return (false, 0u64)
+    }
+    let fl = math.floor(v as f64) as f32
+    guard fl == v else {
+        return (false, 0u64)
+    }
+    return (true, v as u64)
+}
+
+@assert_fact(allocates == none)
+func GpuSceneControlsSupported(samples: u32, lightRadius: f32) -> bool {
+    // Only single-sample point-light tracing is implemented by traceMain and
+    // CpuReferenceTrace; reject unsupported multi-sample or area-light settings.
+    return samples == 1u32 && gtIsFiniteF32(lightRadius) && lightRadius == 0.0f32
+}
+
+@assert_fact(allocates == none)
+func GpuTraceRequiredGroups(width: usize, height: usize, workgroupSize: usize) -> usize {
+    guard width > 0 && height > 0 && workgroupSize > 0 else {
+        return 0
+    }
+    let (okPix, pixU64) = gtCheckedMulU64(width as u64, height as u64)
+    guard okPix && pixU64 > 0u64 else {
+        return 0
+    }
+    let wgU64 = workgroupSize as u64
+    let groupsU64 = 1u64 + (pixU64 - 1u64) / wgU64
+    return groupsU64 as usize
+}
+
+// Validate a packed std430 scene buffer header, supported controls, and full
+// sphere-table extent using checked arithmetic.
+// Returns (errCode, width, height, expectedBytes).
+@assert_fact(allocates == none)
+func GpuSceneBufValidate(sceneBuf: []u8) -> (i32, usize, usize, usize) {
+    let headerBytes = GpuSceneHeaderVec4s * GpuSceneVec4Bytes
+    guard sceneBuf.len >= headerBytes else {
+        return (GpuTraceErrBadSceneBuf, 0, 0, 0)
+    }
+    for slot in 0..GpuSceneHeaderVec4s {
+        let base = slot * GpuSceneVec4Bytes
+        for lane in 0..4 {
+            if !gtIsFiniteF32(gtGetF32Le(sceneBuf, base + lane * 4)) {
+                return (GpuTraceErrBadSceneBuf, 0, 0, 0)
+            }
+        }
+    }
+    let (okW, wU64) = gtDecodeExactU64(gtGetF32Le(sceneBuf, 2 * GpuSceneVec4Bytes + 12))
+    let (okH, hU64) = gtDecodeExactU64(gtGetF32Le(sceneBuf, 3 * GpuSceneVec4Bytes + 12))
+    guard okW && okH && wU64 >= 1u64 && hU64 >= 1u64 else {
+        return (GpuTraceErrBadDims, 0, 0, 0)
+    }
+    let (okPix, pixU64) = gtCheckedMulU64(wU64, hU64)
+    let (okFilm, _filmU64) = gtCheckedMulU64(pixU64, GpuSceneVec4Bytes as u64)
+    guard okPix && okFilm else {
+        return (GpuTraceErrBadDims, 0, 0, 0)
+    }
+    let (okSpp, sppU64) = gtDecodeExactU64(gtGetF32Le(sceneBuf, 4 * GpuSceneVec4Bytes + 12))
+    let lightRadius = gtGetF32Le(sceneBuf, 6 * GpuSceneVec4Bytes + 12)
+    guard okSpp && sppU64 == 1u64 && lightRadius == 0.0f32 else {
+        return (GpuTraceErrUnsupportedControl, 0, 0, 0)
+    }
+    let (okSph, sphU64) = gtDecodeExactU64(gtGetF32Le(sceneBuf, 5 * GpuSceneVec4Bytes + 12))
+    guard okSph else {
+        return (GpuTraceErrBadSceneBuf, 0, 0, 0)
+    }
+    let (okSphSlots, sphSlots) = gtCheckedMulU64(sphU64, GpuSceneSphereVec4s as u64)
+    guard okSphSlots else {
+        return (GpuTraceErrBadSceneBuf, 0, 0, 0)
+    }
+    let (okTotalSlots, totalSlots) = gtCheckedAddU64(GpuSceneHeaderVec4s as u64, sphSlots)
+    guard okTotalSlots else {
+        return (GpuTraceErrBadSceneBuf, 0, 0, 0)
+    }
+    let (okBytes, expectedBytesU64) = gtCheckedMulU64(totalSlots, GpuSceneVec4Bytes as u64)
+    guard okBytes && (sceneBuf.len as u64) >= expectedBytesU64 else {
+        return (GpuTraceErrBadSceneBuf, 0, 0, 0)
+    }
+    return (GpuTraceOk, wU64 as usize, hU64 as usize, expectedBytesU64 as usize)
+}
+
+@assert_fact(allocates == none)
 func gtPutF32Le(mut dst: []mut u8, off: usize, v: f32) {
     let bits = math.f32_bits(v)
     dst[off] = (bits & 0xffu32) as u8
@@ -89,34 +212,44 @@ func gtTanHalfFov(fovYDeg: f32) -> f32 {
 }
 
 // Pack GpuSceneDesc into a std430-aligned []vec4 buffer.
-// Returns total bytes written, or 0 if out is too small or scene dims are invalid.
+// Returns total bytes written, or 0 if out is too small, dims overflow or lose
+// f32 integer precision, or unsupported controls (samples != 1, lightRadius != 0)
+// are requested.
 @assert_fact(allocates == none)
 func PackGpuSceneBuf(scene: &GpuSceneDesc, mut out: []mut u8) -> usize {
-    guard scene.width > 0 && scene.height > 0 else {
+    guard scene.width > 0u32 && scene.height > 0u32 && (scene.width as u64) <= GpuTraceMaxExactF32Int && (scene.height as u64) <= GpuTraceMaxExactF32Int else {
         return 0
     }
-    let slots = GpuSceneHeaderVec4s + scene.spheres.len * GpuSceneSphereVec4s
-    let totalBytes = slots * GpuSceneVec4Bytes
-    guard out.len >= totalBytes else {
+    guard (scene.spheres.len as u64) <= GpuTraceMaxExactF32Int else {
         return 0
     }
+    guard GpuSceneControlsSupported(scene.samples, scene.lightRadius) else {
+        return 0
+    }
+    let (okPix, pixU64) = gtCheckedMulU64(scene.width as u64, scene.height as u64)
+    let (okFilm, _filmU64) = gtCheckedMulU64(pixU64, GpuSceneVec4Bytes as u64)
+    guard okPix && okFilm else {
+        return 0
+    }
+    let (okSphSlots, sphSlots) = gtCheckedMulU64(scene.spheres.len as u64, GpuSceneSphereVec4s as u64)
+    let (okTotalSlots, totalSlots) = gtCheckedAddU64(GpuSceneHeaderVec4s as u64, sphSlots)
+    let (okBytes, totalBytesU64) = gtCheckedMulU64(totalSlots, GpuSceneVec4Bytes as u64)
+    guard okSphSlots && okTotalSlots && okBytes && (out.len as u64) >= totalBytesU64 else {
+        return 0
+    }
+    let totalBytes = totalBytesU64 as usize
     let tanHalf = gtTanHalfFov(scene.fovYDeg)
     let wF = scene.width as f32
     let hF = scene.height as f32
     let aspect = wF / hF
     let sCount = scene.spheres.len as f32
-    let samplesF = if scene.samples > 0 {
-        scene.samples as f32
-    } else {
-        1.0f32
-    }
     gtPutVec4Le(out, 0, scene.camPos[0], scene.camPos[1], scene.camPos[2], tanHalf)
     gtPutVec4Le(out, 1, scene.camForward[0], scene.camForward[1], scene.camForward[2], aspect)
     gtPutVec4Le(out, 2, scene.camRight[0], scene.camRight[1], scene.camRight[2], wF)
     gtPutVec4Le(out, 3, scene.camUp[0], scene.camUp[1], scene.camUp[2], hF)
-    gtPutVec4Le(out, 4, scene.groundY, scene.groundRoughness, scene.groundMetallic, samplesF)
+    gtPutVec4Le(out, 4, scene.groundY, scene.groundRoughness, scene.groundMetallic, 1.0f32)
     gtPutVec4Le(out, 5, scene.groundAlbedoA[0], scene.groundAlbedoA[1], scene.groundAlbedoA[2], sCount)
-    gtPutVec4Le(out, 6, scene.groundAlbedoB[0], scene.groundAlbedoB[1], scene.groundAlbedoB[2], scene.lightRadius)
+    gtPutVec4Le(out, 6, scene.groundAlbedoB[0], scene.groundAlbedoB[1], scene.groundAlbedoB[2], 0.0f32)
     gtPutVec4Le(out, 7, scene.lightPos[0], scene.lightPos[1], scene.lightPos[2], scene.lightIntensity)
     gtPutVec4Le(out, 8, scene.lightColor[0], scene.lightColor[1], scene.lightColor[2], 0.0f32)
     gtPutVec4Le(out, 9, scene.skyTop[0], scene.skyTop[1], scene.skyTop[2], 0.0f32)
@@ -132,20 +265,52 @@ func PackGpuSceneBuf(scene: &GpuSceneDesc, mut out: []mut u8) -> usize {
 }
 
 // Single coarse Vulkan compute submission writing RGBA32F pixels (16 bytes/pixel).
+// Validates packed dimensions, supported controls, complete sphere-table extent,
+// caller dimension agreement, checked film byte size, and exact workgroup coverage.
 func GpuTraceDispatch(spv: []u8, sceneBuf: []u8, width: usize, height: usize, groups: usize, workgroupSize: usize, repeats: usize, mut filmRgba32f: []mut u8) -> i32 uses /gpu:rw {
+    guard spv.len > 0 && (spv.len & 3) == 0 else {
+        return GpuTraceErrBadSpv
+    }
     guard width > 0 && height > 0 else {
-        return 1
+        return GpuTraceErrBadDims
     }
-    let filmBytes = width * height * GpuSceneVec4Bytes
-    guard filmRgba32f.len >= filmBytes else {
-        return 1
+    let (vErr, packedW, packedH, expectedBytes) = GpuSceneBufValidate(sceneBuf)
+    guard vErr == GpuTraceOk else {
+        return vErr
     }
-    guard sceneBuf.len >= GpuSceneHeaderVec4s * GpuSceneVec4Bytes else {
-        return 1
+    guard packedW == width && packedH == height else {
+        return GpuTraceErrBadDims
     }
-    let inputs: [1][]u8 = [sceneBuf]
+    let (okPix, pixU64) = gtCheckedMulU64(width as u64, height as u64)
+    let (okFilm, filmBytesU64) = gtCheckedMulU64(pixU64, GpuSceneVec4Bytes as u64)
+    guard okPix && okFilm else {
+        return GpuTraceErrBadDims
+    }
+    guard (filmRgba32f.len as u64) >= filmBytesU64 else {
+        return GpuTraceErrShortFilm
+    }
+    let reqGroups = GpuTraceRequiredGroups(width, height, workgroupSize)
+    guard reqGroups > 0 && groups == reqGroups && repeats > 0 else {
+        return GpuTraceErrBadDispatch
+    }
+    let filmBytes = filmBytesU64 as usize
+    let inputs: [1][]u8 = [sceneBuf[0..expectedBytes]]
     let strides: [2]usize = [GpuSceneVec4Bytes, GpuSceneVec4Bytes]
     return gpu.dispatch_spirv(spv, "traceMain", inputs[..], filmRgba32f[0..filmBytes], strides[..], groups, workgroupSize, repeats)
+}
+
+// Convenience wrapper deriving dispatch dimensions and workgroup count solely
+// from the validated packed scene descriptor.
+func GpuTraceDispatchScene(spv: []u8, sceneBuf: []u8, workgroupSize: usize, repeats: usize, mut filmRgba32f: []mut u8) -> i32 uses /gpu:rw {
+    let (vErr, packedW, packedH, _expectedBytes) = GpuSceneBufValidate(sceneBuf)
+    guard vErr == GpuTraceOk else {
+        return vErr
+    }
+    let groups = GpuTraceRequiredGroups(packedW, packedH, workgroupSize)
+    guard groups > 0 else {
+        return GpuTraceErrBadDispatch
+    }
+    return GpuTraceDispatch(spv, sceneBuf, packedW, packedH, groups, workgroupSize, repeats, filmRgba32f)
 }
 
 @assert_fact(allocates == none)
@@ -266,24 +431,64 @@ func gtShadowFactor(scene: &GpuSceneDesc, sRo: [3]f32, lDir: [3]f32, lDist: f32)
     return vis
 }
 
+// Exact GGX (Trowbridge-Reitz) normal distribution function.
+// Uses alpha = max(roughness^2, 0.001) and cancellation-free denominator
+// (1 - ndh^2) + ndh^2 * alpha^2 floored at 1e-15 so smooth materials retain
+// their true peak (~3183.1 at ndh = 1, roughness = 0.1).
+@assert_fact(allocates == none)
+func GpuGgxNdf(ndh: f32, rough: f32) -> f32 {
+    let r = gtClampF32(rough, 0.0f32, 1.0f32)
+    let r2 = r * r
+    let alpha = if r2 > GpuTraceMinAlpha {
+        r2
+    } else {
+        GpuTraceMinAlpha
+    }
+    let a2 = alpha * alpha
+    let ndhCl = gtClampF32(ndh, 0.0f32, 1.0f32)
+    let ndh2 = ndhCl * ndhCl
+    let dDen = (1.0f32 - ndh2) + ndh2 * a2
+    let rawDen = GpuTracePi * dDen * dDen
+    let safeDen = if rawDen > GpuTraceMinGgxDenom {
+        rawDen
+    } else {
+        GpuTraceMinGgxDenom
+    }
+    return a2 / safeDen
+}
+
 @assert_fact(allocates == none)
 func gtShadeDirect(scene: &GpuSceneDesc, hp: [3]f32, hn: [3]f32, v: [3]f32, albedo: [3]f32, metal: f32, rough: f32, emit: [3]f32) -> [3]f32 {
     let lVec = gtV3Sub(scene.lightPos, hp)
     let lDist2 = gtV3Dot(lVec, lVec)
-    let lDist = math.sqrt(lDist2 as f64) as f32
-    let lDir = gtV3Scale(lVec, 1.0f32 / lDist)
+    let lOk = lDist2 > GpuTraceMinLightDist2
+    let safeDist2 = if lOk {
+        lDist2
+    } else {
+        1.0f32
+    }
+    let lDist = math.sqrt(safeDist2 as f64) as f32
+    let lDir = if lOk {
+        gtV3Scale(lVec, 1.0f32 / lDist)
+    } else {
+        [0.0f32, 1.0f32, 0.0f32]
+    }
     let sRo = gtV3Add(hp, gtV3Scale(hn, GpuTraceBias))
-    let vis = gtShadowFactor(scene, sRo, lDir, lDist)
-    let ndl = gtClampF32(gtV3Dot(hn, lDir), 0.0f32, 1.0f32)
+    let vis = if lOk {
+        gtShadowFactor(scene, sRo, lDir, lDist)
+    } else {
+        0.0f32
+    }
+    let ndl = if lOk {
+        gtClampF32(gtV3Dot(hn, lDir), 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
     let ndv = gtClampF32(gtV3Dot(hn, v), 0.001f32, 1.0f32)
     let hVec = gtV3Norm(gtV3Add(lDir, v))
     let ndh = gtClampF32(gtV3Dot(hn, hVec), 0.0f32, 1.0f32)
     let vdh = gtClampF32(gtV3Dot(v, hVec), 0.0f32, 1.0f32)
-    let r = gtClampF32(rough, 0.05f32, 1.0f32)
-    let a = r * r
-    let a2 = a * a
-    let dDen = ndh * ndh * (a2 - 1.0f32) + 1.0f32
-    let ndf = a2 / (GpuTracePi * dDen * dDen + 0.0001f32)
+    let ndf = GpuGgxNdf(ndh, rough)
     let om = 1.0f32 - vdh
     let om2 = om * om
     let om5 = om2 * om2 * om
@@ -292,7 +497,7 @@ func gtShadeDirect(scene: &GpuSceneDesc, hp: [3]f32, hn: [3]f32, v: [3]f32, albe
     let specDen = 4.0f32 * ndv * ndl + 0.05f32
     let spec = gtV3Scale(fres, ndf / specDen)
     let diff = gtV3Scale(albedo, (1.0f32 - metal) / GpuTracePi)
-    let rad = gtV3Scale(scene.lightColor, scene.lightIntensity / (lDist2 + 1.0f32) * vis * ndl)
+    let rad = gtV3Scale(scene.lightColor, scene.lightIntensity / (safeDist2 + 1.0f32) * vis * ndl)
     let direct = gtV3Mul(gtV3Add(diff, spec), rad)
     let amb = gtV3Mul(albedo, gtV3Scale(scene.skyTop, 0.2f32))
     return gtV3Add(gtV3Add(direct, amb), emit)
@@ -300,10 +505,25 @@ func gtShadeDirect(scene: &GpuSceneDesc, hp: [3]f32, hn: [3]f32, v: [3]f32, albe
 
 // Exact CPU reference matching the Selena SPIR-V traceMain compute shader:
 // 2-bounce ray-sphere + checkerboard ground plane + shadow ray + GGX/diffuse + emission.
+// Returns GpuTraceOk on success, or an explicit error code on invalid dims/controls.
 @assert_fact(allocates == none)
-func CpuReferenceTrace(scene: &GpuSceneDesc, width: usize, height: usize, mut filmRgba32f: []mut u8) {
-    guard width > 0 && height > 0 && filmRgba32f.len >= width * height * GpuSceneVec4Bytes else {
-        return
+func CpuReferenceTraceChecked(scene: &GpuSceneDesc, width: usize, height: usize, mut filmRgba32f: []mut u8) -> i32 {
+    guard width > 0 && height > 0 && (width as u64) <= GpuTraceMaxExactF32Int && (height as u64) <= GpuTraceMaxExactF32Int else {
+        return GpuTraceErrBadDims
+    }
+    guard width == (scene.width as usize) && height == (scene.height as usize) else {
+        return GpuTraceErrBadDims
+    }
+    guard GpuSceneControlsSupported(scene.samples, scene.lightRadius) else {
+        return GpuTraceErrUnsupportedControl
+    }
+    let (okPix, pixU64) = gtCheckedMulU64(width as u64, height as u64)
+    let (okFilm, filmBytesU64) = gtCheckedMulU64(pixU64, GpuSceneVec4Bytes as u64)
+    guard okPix && okFilm else {
+        return GpuTraceErrBadDims
+    }
+    guard (filmRgba32f.len as u64) >= filmBytesU64 else {
+        return GpuTraceErrShortFilm
     }
     let tanHalf = gtTanHalfFov(scene.fovYDeg)
     let wF = width as f32
@@ -334,7 +554,7 @@ func CpuReferenceTrace(scene: &GpuSceneDesc, width: usize, height: usize, mut fi
                         var metal = scene.groundMetallic
                         var rough = scene.groundRoughness
                         var emit: [3]f32 = [0.0f32, 0.0f32, 0.0f32]
-                        if hitKind == 2 {
+                        if hitKind == 2 && scene.spheres.len > 0 {
                             let sp = scene.spheres[hitIdx]
                             hn = gtV3Norm(gtV3Sub(hp, sp.center))
                             albedo = sp.albedo
@@ -362,4 +582,10 @@ func CpuReferenceTrace(scene: &GpuSceneDesc, width: usize, height: usize, mut fi
             gtPutVec4Le(filmRgba32f, slot, accum[0], accum[1], accum[2], 1.0f32)
         }
     }
+    return GpuTraceOk
+}
+
+@assert_fact(allocates == none)
+func CpuReferenceTrace(scene: &GpuSceneDesc, width: usize, height: usize, mut filmRgba32f: []mut u8) {
+    let _rc = CpuReferenceTraceChecked(scene, width, height, filmRgba32f)
 }

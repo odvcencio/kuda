@@ -1,6 +1,19 @@
 // Forward-mode (JVP) and Reverse-mode (VJP) automatic differentiation over
 // straight-line (single basic block) Selena SSA IR modules (`SirModule`).
 //
+// Execution contract (C7):
+//   Generated AD kernels write tangents/gradients to static per-ordinal or
+//   per-parameter buffer slots and therefore require a single-invocation
+//   workgroup size `(1, 1, 1)` (effective `localSizeX/Y/Z <= 1`) dispatched
+//   as a single workgroup. Multi-invocation workgroups are rejected with
+//   `SirDiffErr.RaceHazard`.
+//
+// Memory contract (C6):
+//   Requires pure SSA dataflow between loads and stores: read-after-write or
+//   write-before-read on the same global/binding, repeated writes to the same
+//   output slot, ambiguous aliases, and dynamic indexing on differentiated or
+//   output slots are rejected with `SirDiffErr.MemoryDependency`.
+//
 // Both `SirDiffForward` and `SirDiffReverse` emit fresh, `SirVerify`-clean
 // `SirModule`s compatible with both `EmitSpirvBytes` (Vulkan 1.3) and
 // `EmitKudaF64`. Unsupported ops, multi-block CFG, or loops fail explicitly
@@ -8,8 +21,6 @@
 pkg selena_compiler
 
 const (
-    SirAdEpsF32: f64 = 1.0e-6
-    SirAdEpsF64: f64 = 1.0e-12
     SirAdMaxStores: usize = 32
     SirAdMaxParams: usize = 64
 )
@@ -24,6 +35,9 @@ enum SirDiffErr : u8 {
     ParamNotFound,
     OutputNotFound,
     Capacity,
+    MemoryDependency,
+    RaceHazard,
+    InvalidBinding,
 }
 
 struct SirDiffDiag {
@@ -40,14 +54,21 @@ struct sirAdStoreRec {
     ptrInst: u32,
     valInst: u32,
     globalIdx: u32,
+    memberIdx: u32,
     elemIdx: u32,
+    isDynamic: bool,
+    isAmbiguous: bool,
 }
 
-struct sirAdParamRec {
-    loadInst: u32,
-    elemIdx: u32,
-    width: u8,
-    ty: u32,
+struct sirAdMemInfo {
+    instGlobal: [512]u32,
+    instMemberIdx: [512]u32,
+    instElemIdx: [512]u32,
+    instDepth: [512]u8,
+    instDynamic: [512]bool,
+    instAmbiguous: [512]bool,
+    stores: [32]sirAdStoreRec,
+    storeCount: usize,
 }
 
 struct sirAdCtx {
@@ -59,12 +80,10 @@ struct sirAdCtx {
     oneF32: u32,
     negOneF32: u32,
     halfF32: u32,
-    epsF32: u32,
     zeroF64: u32,
     oneF64: u32,
     negOneF64: u32,
     halfF64: u32,
-    epsF64: u32,
     cZeroU32: u32,
 }
 
@@ -77,7 +96,7 @@ func sirDiffFail(err: SirDiffErr, instIdx: u32, msg: str) -> SirDiffDiag {
 }
 
 func sirAdInitCtx(m: &mut SirModule) -> sirAdCtx {
-    return sirAdCtx.{ f32Ty: SirNoRef, f64Ty: SirNoRef, boolTy: SirNoRef, u32Ty: SirNoRef, zeroF32: SirNoRef, oneF32: SirNoRef, negOneF32: SirNoRef, halfF32: SirNoRef, epsF32: SirNoRef, zeroF64: SirNoRef, oneF64: SirNoRef, negOneF64: SirNoRef, halfF64: SirNoRef, epsF64: SirNoRef, cZeroU32: SirNoRef }
+    return sirAdCtx.{ f32Ty: SirNoRef, f64Ty: SirNoRef, boolTy: SirNoRef, u32Ty: SirNoRef, zeroF32: SirNoRef, oneF32: SirNoRef, negOneF32: SirNoRef, halfF32: SirNoRef, zeroF64: SirNoRef, oneF64: SirNoRef, negOneF64: SirNoRef, halfF64: SirNoRef, cZeroU32: SirNoRef }
 }
 
 func sirAdIsFloatTy(m: &SirModule, tyIdx: u32) -> bool {
@@ -204,19 +223,6 @@ func sirAdHalfScalar(m: &mut SirModule, c: &mut sirAdCtx, s: SirScalar) -> u32 !
         c.halfF32 = sirAdEmitConstScalar(m, s, 0.5)?
     }
     return c.halfF32
-}
-
-func sirAdEpsScalar(m: &mut SirModule, c: &mut sirAdCtx, s: SirScalar) -> u32 ! SirErr {
-    if s == SirScalar.F64 {
-        if c.epsF64 == SirNoRef {
-            c.epsF64 = sirAdEmitConstScalar(m, s, SirAdEpsF64)?
-        }
-        return c.epsF64
-    }
-    if c.epsF32 == SirNoRef {
-        c.epsF32 = sirAdEmitConstScalar(m, s, SirAdEpsF32)?
-    }
-    return c.epsF32
 }
 
 func sirAdSplat(m: &mut SirModule, tyIdx: u32, scalarRef: u32) -> u32 ! SirErr {
@@ -358,17 +364,32 @@ func sirAdSelectScalarCond(m: &mut SirModule, c: &mut sirAdCtx, tyIdx: u32, cond
     return SirEmit(m, SirOp.Composite, tyIdx, args[0..w], 0, 0)
 }
 
-// Emits component-wise mask: (inRange: x > lo && x < hi) ? val : 0.
-func sirAdClampMask(m: &mut SirModule, c: &mut sirAdCtx, tyIdx: u32, x: u32, lo: u32, hi: u32, val: u32) -> u32 ! SirErr {
+// Mutually exclusive component-wise clamp mask:
+//   inBounds = (x >= lo) && (x <= hi)
+//   below    = !inBounds && (x < lo)
+//   above    = !inBounds && (x > hi)
+// Ensures clamp(x, x, x) has derivative 1 (never double-counted as 2).
+// mode: 0 = inBounds (dx), 1 = below (dlo), 2 = above (dhi).
+func sirAdClampPartMask(m: &mut SirModule, c: &mut sirAdCtx, tyIdx: u32, x: u32, lo: u32, hi: u32, val: u32, mode: u8) -> u32 ! SirErr {
     let boolTy = sirAdEnsureBoolTy(m, c)?
     let s = sirAdScalarOf(m, tyIdx)
     let sTy = sirAdEnsureScalarTy(m, c, s)?
     let z = sirAdZeroScalar(m, c, s)?
     if !sirAdIsVec(m, tyIdx) {
-        let gtLo = SirEmitBin(m, SirOp.Gt, boolTy, x, lo)?
-        let ltHi = SirEmitBin(m, SirOp.Lt, boolTy, x, hi)?
-        let inR = SirEmitBin(m, SirOp.And, boolTy, gtLo, ltHi)?
-        return SirEmitTri(m, SirOp.Select, sTy, inR, val, z)
+        let geLo = SirEmitBin(m, SirOp.Ge, boolTy, x, lo)?
+        let leHi = SirEmitBin(m, SirOp.Le, boolTy, x, hi)?
+        let inR = SirEmitBin(m, SirOp.And, boolTy, geLo, leHi)?
+        if mode == 0 {
+            return SirEmitTri(m, SirOp.Select, sTy, inR, val, z)
+        }
+        let notIn = SirEmitUnary(m, SirOp.Not, boolTy, inR)?
+        let cmp = if mode == 1 {
+            SirEmitBin(m, SirOp.Lt, boolTy, x, lo)?
+        } else {
+            SirEmitBin(m, SirOp.Gt, boolTy, x, hi)?
+        }
+        let mask = SirEmitBin(m, SirOp.And, boolTy, notIn, cmp)?
+        return SirEmitTri(m, SirOp.Select, sTy, mask, val, z)
     }
     let w = sirAdWidthOf(m, tyIdx) as usize
     var args: [4]u32
@@ -377,67 +398,96 @@ func sirAdClampMask(m: &mut SirModule, c: &mut sirAdCtx, tyIdx: u32, x: u32, lo:
         let loc = SirEmitExtract(m, sTy, lo, k as u32)?
         let hic = SirEmitExtract(m, sTy, hi, k as u32)?
         let vc = SirEmitExtract(m, sTy, val, k as u32)?
-        let gtLo = SirEmitBin(m, SirOp.Gt, boolTy, xc, loc)?
-        let ltHi = SirEmitBin(m, SirOp.Lt, boolTy, xc, hic)?
-        let inR = SirEmitBin(m, SirOp.And, boolTy, gtLo, ltHi)?
-        args[k] = SirEmitTri(m, SirOp.Select, sTy, inR, vc, z)?
+        let geLo = SirEmitBin(m, SirOp.Ge, boolTy, xc, loc)?
+        let leHi = SirEmitBin(m, SirOp.Le, boolTy, xc, hic)?
+        let inR = SirEmitBin(m, SirOp.And, boolTy, geLo, leHi)?
+        if mode == 0 {
+            args[k] = SirEmitTri(m, SirOp.Select, sTy, inR, vc, z)?
+        } else {
+            let notIn = SirEmitUnary(m, SirOp.Not, boolTy, inR)?
+            let cmp = if mode == 1 {
+                SirEmitBin(m, SirOp.Lt, boolTy, xc, loc)?
+            } else {
+                SirEmitBin(m, SirOp.Gt, boolTy, xc, hic)?
+            }
+            let mask = SirEmitBin(m, SirOp.And, boolTy, notIn, cmp)?
+            args[k] = SirEmitTri(m, SirOp.Select, sTy, mask, vc, z)?
+        }
     }
     return SirEmit(m, SirOp.Composite, tyIdx, args[0..w], 0, 0)
 }
 
-func sirAdCmpMask(m: &mut SirModule, c: &mut sirAdCtx, tyIdx: u32, cmpOp: SirOp, lhs: u32, rhs: u32, val: u32) -> u32 ! SirErr {
+func sirAdClampMask(m: &mut SirModule, c: &mut sirAdCtx, tyIdx: u32, x: u32, lo: u32, hi: u32, val: u32) -> u32 ! SirErr {
+    return sirAdClampPartMask(m, c, tyIdx, x, lo, hi, val, 0)
+}
+
+// Exact log/pow quotient: x > 0 ? num / x : 0.
+// Avoids epsilon clamping so d/dx log(1e-7) == 1e7 and d/dx pow(1e-7, 1) == 1.
+func sirAdDivPosGuard(m: &mut SirModule, c: &mut sirAdCtx, tyIdx: u32, num: u32, x: u32) -> u32 ! SirErr {
     let boolTy = sirAdEnsureBoolTy(m, c)?
     let s = sirAdScalarOf(m, tyIdx)
     let sTy = sirAdEnsureScalarTy(m, c, s)?
     let z = sirAdZeroScalar(m, c, s)?
+    let one = sirAdOneScalar(m, c, s)?
     if !sirAdIsVec(m, tyIdx) {
-        let cond = SirEmitBin(m, cmpOp, boolTy, lhs, rhs)?
-        return SirEmitTri(m, SirOp.Select, sTy, cond, val, z)
+        let pos = SirEmitBin(m, SirOp.Gt, boolTy, x, z)?
+        let safeX = SirEmitTri(m, SirOp.Select, sTy, pos, x, one)?
+        let q = SirEmitBin(m, SirOp.Div, sTy, num, safeX)?
+        return SirEmitTri(m, SirOp.Select, sTy, pos, q, z)
     }
     let w = sirAdWidthOf(m, tyIdx) as usize
     var args: [4]u32
     for k in 0..w {
-        let lc = SirEmitExtract(m, sTy, lhs, k as u32)?
-        let rc = SirEmitExtract(m, sTy, rhs, k as u32)?
-        let vc = SirEmitExtract(m, sTy, val, k as u32)?
-        let cond = SirEmitBin(m, cmpOp, boolTy, lc, rc)?
-        args[k] = SirEmitTri(m, SirOp.Select, sTy, cond, vc, z)?
+        let nc = SirEmitExtract(m, sTy, num, k as u32)?
+        let xc = SirEmitExtract(m, sTy, x, k as u32)?
+        let pos = SirEmitBin(m, SirOp.Gt, boolTy, xc, z)?
+        let safeX = SirEmitTri(m, SirOp.Select, sTy, pos, xc, one)?
+        let q = SirEmitBin(m, SirOp.Div, sTy, nc, safeX)?
+        args[k] = SirEmitTri(m, SirOp.Select, sTy, pos, q, z)?
     }
     return SirEmit(m, SirOp.Composite, tyIdx, args[0..w], 0, 0)
 }
 
-// Safe positive clamping for derivatives: Select(x > eps, x, eps).
-func sirAdSafePos(m: &mut SirModule, c: &mut sirAdCtx, tyIdx: u32, x: u32) -> u32 ! SirErr {
+// Exact pow exponent factor: x > 0 ? r * log(x) : 0.
+func sirAdPowDerivY(m: &mut SirModule, c: &mut sirAdCtx, tyIdx: u32, px: u32, pr: u32) -> u32 ! SirErr {
     let boolTy = sirAdEnsureBoolTy(m, c)?
     let s = sirAdScalarOf(m, tyIdx)
     let sTy = sirAdEnsureScalarTy(m, c, s)?
-    let eps = sirAdEpsScalar(m, c, s)?
+    let z = sirAdZeroScalar(m, c, s)?
+    let one = sirAdOneScalar(m, c, s)?
     if !sirAdIsVec(m, tyIdx) {
-        let gt = SirEmitBin(m, SirOp.Gt, boolTy, x, eps)?
-        return SirEmitTri(m, SirOp.Select, sTy, gt, x, eps)
+        let pos = SirEmitBin(m, SirOp.Gt, boolTy, px, z)?
+        let safeX = SirEmitTri(m, SirOp.Select, sTy, pos, px, one)?
+        let lnx = SirEmitUnary(m, SirOp.Log, sTy, safeX)?
+        let rlnx = SirEmitBin(m, SirOp.Mul, sTy, pr, lnx)?
+        return SirEmitTri(m, SirOp.Select, sTy, pos, rlnx, z)
     }
     let w = sirAdWidthOf(m, tyIdx) as usize
     var args: [4]u32
     for k in 0..w {
-        let xc = SirEmitExtract(m, sTy, x, k as u32)?
-        let gt = SirEmitBin(m, SirOp.Gt, boolTy, xc, eps)?
-        args[k] = SirEmitTri(m, SirOp.Select, sTy, gt, xc, eps)?
+        let xc = SirEmitExtract(m, sTy, px, k as u32)?
+        let rc = SirEmitExtract(m, sTy, pr, k as u32)?
+        let pos = SirEmitBin(m, SirOp.Gt, boolTy, xc, z)?
+        let safeX = SirEmitTri(m, SirOp.Select, sTy, pos, xc, one)?
+        let lnx = SirEmitUnary(m, SirOp.Log, sTy, safeX)?
+        let rlnx = SirEmitBin(m, SirOp.Mul, sTy, rc, lnx)?
+        args[k] = SirEmitTri(m, SirOp.Select, sTy, pos, rlnx, z)?
     }
     return SirEmit(m, SirOp.Composite, tyIdx, args[0..w], 0, 0)
 }
 
-// Derivative factor for sqrt(x): r > 0 ? 0.5 / max(r, eps) : 0.
+// Derivative factor for sqrt(x): r > 0 ? 0.5 / r : 0.
+// Guards only the exact r == 0 singularity (no epsilon distortion).
 func sirAdSqrtDeriv(m: &mut SirModule, c: &mut sirAdCtx, tyIdx: u32, r: u32) -> u32 ! SirErr {
     let boolTy = sirAdEnsureBoolTy(m, c)?
     let s = sirAdScalarOf(m, tyIdx)
     let sTy = sirAdEnsureScalarTy(m, c, s)?
     let z = sirAdZeroScalar(m, c, s)?
+    let one = sirAdOneScalar(m, c, s)?
     let half = sirAdHalfScalar(m, c, s)?
-    let eps = sirAdEpsScalar(m, c, s)?
     if !sirAdIsVec(m, tyIdx) {
         let pos = SirEmitBin(m, SirOp.Gt, boolTy, r, z)?
-        let gtEps = SirEmitBin(m, SirOp.Gt, boolTy, r, eps)?
-        let safeR = SirEmitTri(m, SirOp.Select, sTy, gtEps, r, eps)?
+        let safeR = SirEmitTri(m, SirOp.Select, sTy, pos, r, one)?
         let inv = SirEmitBin(m, SirOp.Div, sTy, half, safeR)?
         return SirEmitTri(m, SirOp.Select, sTy, pos, inv, z)
     }
@@ -446,8 +496,7 @@ func sirAdSqrtDeriv(m: &mut SirModule, c: &mut sirAdCtx, tyIdx: u32, r: u32) -> 
     for k in 0..w {
         let rc = SirEmitExtract(m, sTy, r, k as u32)?
         let pos = SirEmitBin(m, SirOp.Gt, boolTy, rc, z)?
-        let gtEps = SirEmitBin(m, SirOp.Gt, boolTy, rc, eps)?
-        let safeR = SirEmitTri(m, SirOp.Select, sTy, gtEps, rc, eps)?
+        let safeR = SirEmitTri(m, SirOp.Select, sTy, pos, rc, one)?
         let inv = SirEmitBin(m, SirOp.Div, sTy, half, safeR)?
         args[k] = SirEmitTri(m, SirOp.Select, sTy, pos, inv, z)?
     }
@@ -521,11 +570,16 @@ func sirAdCopyHeaderAndGlobals(src: &SirModule, out: &mut SirModule) -> SirDiffD
 }
 
 func sirAdAddRwBuffer(out: &mut SirModule, name: str, elemTy: u32, binding: u32) -> (u32, u32, u32) ! SirErr {
-    let t = out.types[elemTy as usize]
-    var stride = sirScalarBytes(t.scalar)
-    if sirPhysKind(t.kind) == SirTypeKind.Vec {
-        stride *= sirTypeWidth(&t) as u32
+    // Use canonical Vulkan std430 layout (e.g. vec3<f32> gets stride 16, not 12).
+    let el = SirStd430Layout(out, elemTy)
+    guard el.ok && el.align > 0 else {
+        fail SirErr.BadRef
     }
+    let stride64 = sirRoundUpU64(el.size as u64, el.align)
+    guard stride64 > 0 && stride64 <= 4294967295 else {
+        fail SirErr.BadRef
+    }
+    let stride = stride64 as u32
     let rta = SirTypeRuntimeArray(out, elemTy, stride)?
     let mems: [1]SirMember = [SirMember.{ name: "data", ty: rta, offset: 0 }]
     let st = SirTypeStruct(out, mems[..])?
@@ -535,27 +589,27 @@ func sirAdAddRwBuffer(out: &mut SirModule, name: str, elemTy: u32, binding: u32)
     return (gIdx, ptrElem, elemTy)
 }
 
-func sirAdConstU32Val(src: &SirModule, instIdx: u32) -> ?u32 {
+func sirAdConstU32Val(src: &SirModule, instIdx: u32) -> (bool, u32) {
     if instIdx >= src.instCount {
-        return none
+        return (false, 0)
     }
     let inst = src.insts[instIdx as usize]
     if inst.op != SirOp.Const {
-        return none
+        return (false, 0)
     }
     let cc = src.consts[inst.imm as usize]
     let ct = src.types[cc.ty as usize]
     if ct.kind == SirTypeKind.Scalar && sirScalarIsInt(ct.scalar) {
-        return some(cc.uVal as u32)
+        return (true, cc.uVal as u32)
     }
-    return none
+    return (false, 0)
 }
 
 func sirAdIsSupportedOp(op: SirOp) -> SirDiffErr {
     return match op {
         .Const | .GlobalRef | .AccessChain | .Load | .Store | .SpaceCast | .ReturnVoid | .Return | .Add | .Sub | .Mul | .Div | .Neg | .Fma | .Dot | .Mix | .Clamp | .Sqrt | .Exp | .Log | .Sin | .Cos | .Pow | .Abs | .Select | .Composite | .Extract | .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .And | .Or | .Not => SirDiffErr.Ok,
         .Branch | .BranchCond | .SelectionMerge | .LoopMerge | .Phi | .Loop => SirDiffErr.MultiBlock,
-        .Mod | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .Insert | .ArrayLength | .Cast | .Bitcast | .Call | .Cross | .Normalize | .Min | .Max | .Floor | .TransformPos | .TransformDir | .TransformNormal | .ColorConvert | .Barrier => SirDiffErr.UnsupportedOp,
+        .Mod | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .Insert | .ArrayLength | .Cast | .Bitcast | .Call | .Cross | .Normalize | .Min | .Max | .Floor | .TransformPos | .TransformDir | .TransformNormal | .ColorConvert | .Barrier | .Unreachable => SirDiffErr.UnsupportedOp,
     }
 }
 
@@ -569,6 +623,11 @@ func sirAdValidateSrc(src: &SirModule) -> SirDiffDiag {
     }
     if src.blockCount != 1 {
         return sirDiffFail(SirDiffErr.MultiBlock, SirNoRef, "autodiff requires single basic block (no branches or loops)")
+    }
+    // C7: Enforce single-invocation workgroup contract (1, 1, 1).
+    let fn = src.funcs[0]
+    if fn.localSizeX > 1 || fn.localSizeY > 1 || fn.localSizeZ > 1 {
+        return sirDiffFail(SirDiffErr.RaceHazard, SirNoRef, "autodiff requires single-invocation workgroup size (1,1,1); multi-invocation workgroups race on static tangent/gradient slots")
     }
     let blk = src.blocks[0]
     for ii in 0..blk.instCount as usize {
@@ -587,64 +646,194 @@ func sirAdValidateSrc(src: &SirModule) -> SirDiffDiag {
     return sirDiffOk(SirNoRef, 0)
 }
 
-func sirAdAnalyzeMemory(src: &SirModule, instGlobal: &mut [512]u32, instElemIdx: &mut [512]u32, stores: &mut [32]sirAdStoreRec, storeCount: &mut usize) -> SirDiffDiag {
+func sirAdIsResourceAddr(addr: SirAddrSpace) -> bool {
+    return addr == SirAddrSpace.Storage || addr == SirAddrSpace.Uniform
+}
+
+func sirAdGlobalsAlias(a: &SirGlobal, b: &SirGlobal) -> bool {
+    return sirAdIsResourceAddr(a.addr) && sirAdIsResourceAddr(b.addr) && a.set == b.set && a.binding == b.binding
+}
+
+func sirAdAnalyzeMemory(src: &SirModule, mem: &mut sirAdMemInfo) -> SirDiffDiag {
     let blk = src.blocks[0]
-    * storeCount = 0
+    mem.storeCount = 0
     for i in 0..512usize {
-        instGlobal[i] = SirNoRef
-        instElemIdx[i] = SirNoRef
+        mem.instGlobal[i] = SirNoRef
+        mem.instMemberIdx[i] = SirNoRef
+        mem.instElemIdx[i] = SirNoRef
+        mem.instDepth[i] = 0
+        mem.instDynamic[i] = false
+        mem.instAmbiguous[i] = false
     }
     for ii in 0..blk.instCount as usize {
         let iIdx = (blk.firstInst as usize) + ii
         let inst = src.insts[iIdx]
         if inst.op == SirOp.GlobalRef {
-            instGlobal[iIdx] = inst.imm
-            instElemIdx[iIdx] = 0
+            mem.instGlobal[iIdx] = inst.imm
+            mem.instMemberIdx[iIdx] = 0
+            mem.instElemIdx[iIdx] = 0
+            mem.instDepth[iIdx] = 0
+        } else if inst.op == SirOp.SpaceCast {
+            let base = src.args[inst.argStart as usize] as usize
+            mem.instGlobal[iIdx] = mem.instGlobal[base]
+            mem.instMemberIdx[iIdx] = mem.instMemberIdx[base]
+            mem.instElemIdx[iIdx] = mem.instElemIdx[base]
+            mem.instDepth[iIdx] = mem.instDepth[base]
+            mem.instDynamic[iIdx] = mem.instDynamic[base]
+            mem.instAmbiguous[iIdx] = mem.instAmbiguous[base]
         } else if inst.op == SirOp.AccessChain {
-            let base = src.args[inst.argStart as usize]
-            instGlobal[iIdx] = instGlobal[base as usize]
-            var elemIdx = SirNoRef
-            if inst.argCount >= 3 {
-                elemIdx = sirAdConstU32Val(src, src.args[(inst.argStart + 2) as usize]) ?? SirNoRef
-            } else if inst.argCount == 2 {
-                elemIdx = sirAdConstU32Val(src, src.args[(inst.argStart + 1) as usize]) ?? SirNoRef
+            let base = src.args[inst.argStart as usize] as usize
+            mem.instGlobal[iIdx] = mem.instGlobal[base]
+            mem.instDepth[iIdx] = if mem.instDepth[base] < 255 {
+                mem.instDepth[base] + 1
+            } else {
+                255
             }
-            instElemIdx[iIdx] = elemIdx
+            if mem.instGlobal[base] == SirNoRef || mem.instAmbiguous[base] || mem.instDepth[base] > 0 {
+                mem.instAmbiguous[iIdx] = true
+                mem.instDynamic[iIdx] = true
+            } else if inst.argCount == 3 {
+                let (mOk, mv) = sirAdConstU32Val(src, src.args[(inst.argStart + 1) as usize])
+                let (eOk, ev) = sirAdConstU32Val(src, src.args[(inst.argStart + 2) as usize])
+                if mOk {
+                    mem.instMemberIdx[iIdx] = mv
+                } else {
+                    mem.instDynamic[iIdx] = true
+                }
+                if eOk {
+                    mem.instElemIdx[iIdx] = ev
+                } else {
+                    mem.instDynamic[iIdx] = true
+                }
+            } else if inst.argCount == 2 {
+                let (eOk, ev) = sirAdConstU32Val(src, src.args[(inst.argStart + 1) as usize])
+                mem.instMemberIdx[iIdx] = 0
+                if eOk {
+                    mem.instElemIdx[iIdx] = ev
+                } else {
+                    mem.instDynamic[iIdx] = true
+                }
+            } else {
+                mem.instAmbiguous[iIdx] = true
+                mem.instDynamic[iIdx] = true
+            }
         } else if inst.op == SirOp.Store {
-            if *storeCount >= SirAdMaxStores {
+            if mem.storeCount >= SirAdMaxStores {
                 return sirDiffFail(SirDiffErr.Capacity, iIdx as u32, "too many Store instructions")
             }
             let ptrInst = src.args[inst.argStart as usize]
             let valInst = src.args[(inst.argStart + 1) as usize]
-            stores[*storeCount] = sirAdStoreRec.{ instIdx: iIdx as u32, ptrInst: ptrInst, valInst: valInst, globalIdx: instGlobal[ptrInst as usize], elemIdx: instElemIdx[ptrInst as usize] }
-            * storeCount += 1
+            let pi = ptrInst as usize
+            let gi = mem.instGlobal[pi]
+            let isDyn = mem.instDynamic[pi]
+            let isAmb = mem.instAmbiguous[pi]
+            let eIdx = mem.instElemIdx[pi]
+            let mIdx = mem.instMemberIdx[pi]
+            if gi == SirNoRef || isAmb || isDyn || eIdx == SirNoRef {
+                return sirDiffFail(SirDiffErr.MemoryDependency, iIdx as u32, "store target must be a statically indexed global slot (no dynamic index or ambiguous alias)")
+            }
+            mem.stores[mem.storeCount] = sirAdStoreRec.{ instIdx: iIdx as u32, ptrInst: ptrInst, valInst: valInst, globalIdx: gi, memberIdx: mIdx, elemIdx: eIdx, isDynamic: isDyn, isAmbiguous: isAmb }
+            mem.storeCount += 1
         }
     }
-    if *storeCount == 0 {
+    if mem.storeCount == 0 {
         return sirDiffFail(SirDiffErr.OutputNotFound, SirNoRef, "kernel has no Store output")
     }
-    return sirDiffOk(SirNoRef, *storeCount as u32)
+    // C6: Reject repeated writes to the same output slot (including aliased bindings).
+    for a in 0..mem.storeCount {
+        let sa = mem.stores[a]
+        for b in (a + 1)..mem.storeCount {
+            let sb = mem.stores[b]
+            let sameTarget = sa.globalIdx == sb.globalIdx || sirAdGlobalsAlias(&src.globals[sa.globalIdx as usize], &src.globals[sb.globalIdx as usize])
+            if sameTarget && sa.memberIdx == sb.memberIdx && sa.elemIdx == sb.elemIdx {
+                return sirDiffFail(SirDiffErr.MemoryDependency, sb.instIdx, "repeated write to the same output slot is not supported without memory SSA")
+            }
+        }
+    }
+    // C6: Reject loads from unknown/ambiguous pointers and any global/binding written anywhere in the function.
+    for ii in 0..blk.instCount as usize {
+        let iIdx = (blk.firstInst as usize) + ii
+        let inst = src.insts[iIdx]
+        if inst.op == SirOp.Load {
+            let pi = src.args[inst.argStart as usize] as usize
+            let lg = mem.instGlobal[pi]
+            if lg == SirNoRef || mem.instAmbiguous[pi] {
+                return sirDiffFail(SirDiffErr.MemoryDependency, iIdx as u32, "load from unknown or ambiguously aliased pointer is not supported")
+            }
+            for s in 0..mem.storeCount {
+                let sg = mem.stores[s].globalIdx
+                if lg == sg || sirAdGlobalsAlias(&src.globals[lg as usize], &src.globals[sg as usize]) {
+                    return sirDiffFail(SirDiffErr.MemoryDependency, iIdx as u32, "read/write memory dependency: cannot load from a global/binding written in the same function")
+                }
+            }
+        }
+    }
+    return sirDiffOk(SirNoRef, mem.storeCount as u32)
 }
 
-func sirAdMaxBinding(src: &SirModule) -> u32 {
+func sirAdCheckDiffInput(src: &SirModule, mem: &sirAdMemInfo, paramG: u32) -> SirDiffDiag {
+    let pg = src.globals[paramG as usize]
+    for s in 0..mem.storeCount {
+        let sg = mem.stores[s].globalIdx
+        if sg == paramG || sirAdGlobalsAlias(&src.globals[sg as usize], &pg) {
+            return sirDiffFail(SirDiffErr.MemoryDependency, mem.stores[s].instIdx, "cannot differentiate when output aliases input parameter binding")
+        }
+    }
+    let blk = src.blocks[0]
+    for ii in 0..blk.instCount as usize {
+        let iIdx = (blk.firstInst as usize) + ii
+        let inst = src.insts[iIdx]
+        if inst.op == SirOp.Load {
+            let pi = src.args[inst.argStart as usize] as usize
+            let lg = mem.instGlobal[pi]
+            if lg != SirNoRef && (lg == paramG || sirAdGlobalsAlias(&src.globals[lg as usize], &pg)) {
+                if mem.instDynamic[pi] || mem.instAmbiguous[pi] || mem.instElemIdx[pi] == SirNoRef {
+                    return sirDiffFail(SirDiffErr.MemoryDependency, iIdx as u32, "dynamic or ambiguous index on differentiated parameter slot is not supported")
+                }
+            }
+        }
+    }
+    return sirDiffOk(SirNoRef, 0)
+}
+
+func sirAdNextBindingOnSet(src: &SirModule, set: u32) -> (u32, bool) {
+    var hasAny = false
     var mx: u32 = 0
     for i in 0..src.globalCount as usize {
         let g = src.globals[i]
-        if (g.addr == SirAddrSpace.Storage || g.addr == SirAddrSpace.Uniform) && g.binding > mx {
-            mx = g.binding
+        if sirAdIsResourceAddr(g.addr) && g.set == set {
+            if !hasAny || g.binding > mx {
+                mx = g.binding
+                hasAny = true
+            }
         }
     }
-    return mx
+    if !hasAny {
+        return (0, true)
+    }
+    if mx == 4294967295 {
+        return (0, false)
+    }
+    return (mx + 1, true)
 }
 
-func sirAdFindGlobalByBinding(m: &SirModule, binding: u32) -> u32 {
+// Match resource binding strictly by (set, binding, resource address space, non-builtin).
+// Rejects ambiguous duplicate resource bindings on the same (set, binding).
+func sirAdFindResourceGlobal(m: &SirModule, set: u32, binding: u32, notFoundErr: SirDiffErr) -> (u32, SirDiffErr) {
+    var found = SirNoRef
     for i in 0..m.globalCount as usize {
         let g = m.globals[i]
-        if (g.addr == SirAddrSpace.Storage || g.addr == SirAddrSpace.Uniform) && g.binding == binding {
-            return i as u32
+        if sirAdIsResourceAddr(g.addr) && g.builtin == SirBuiltin.None && g.set == set && g.binding == binding {
+            if found != SirNoRef {
+                return (SirNoRef, SirDiffErr.InvalidBinding)
+            }
+            found = i as u32
         }
     }
-    return SirNoRef
+    if found == SirNoRef {
+        return (SirNoRef, notFoundErr)
+    }
+    return (found, SirDiffErr.Ok)
 }
 
 func sirAdIsWrapperBuf(m: &SirModule, gIdx: u32) -> bool {
@@ -670,42 +859,62 @@ func sirAdWrapperElemTy(m: &SirModule, gIdx: u32) -> u32 {
     return rta.elem
 }
 
+func sirAdWrapperStride(m: &SirModule, gIdx: u32) -> u32 {
+    let pTy = m.types[m.globals[gIdx as usize].ty as usize]
+    let st = m.types[pTy.elem as usize]
+    let rta = m.types[m.members[st.memberStart as usize].ty as usize]
+    return rta.arrayStride
+}
+
 // Forward-mode automatic differentiation (JVP).
+// Requires single-invocation workgroup size (1, 1, 1).
 // Preserves `src`'s primal outputs at their original binding(s), and writes
 // corresponding tangent outputs `dy/dx` to a freshly added StorageReadWrite
-// runtime-array binding `tanBinding = maxBinding + 1` (returned in `diag.auxBinding`).
+// runtime-array binding `tanBinding = maxSet0Binding + 1` (returned in `diag.auxBinding`).
+// Tangent array stride follows Vulkan std430 layout via `SirStd430Layout`.
 func SirDiffForward(src: &SirModule, seedBinding: u32, seedIdx: u32, out: &mut SirModule) -> SirDiffDiag {
     let vd = sirAdValidateSrc(src)
     if !vd.ok {
         return vd
     }
-    var instGlobal: [512]u32
-    var instElemIdx: [512]u32
-    var stores: [32]sirAdStoreRec
-    var storeCount: usize = 0
-    let md = sirAdAnalyzeMemory(src, &mut instGlobal, &mut instElemIdx, &mut stores, &mut storeCount)
+    var mem: sirAdMemInfo
+    let md = sirAdAnalyzeMemory(src, &mut mem)
     if !md.ok {
         return md
     }
-    let seedG = sirAdFindGlobalByBinding(src, seedBinding)
-    if seedG == SirNoRef {
-        return sirDiffFail(SirDiffErr.SeedNotFound, SirNoRef, "seedBinding not found in source module")
+    let (seedG, seedErr) = sirAdFindResourceGlobal(src, 0, seedBinding, SirDiffErr.SeedNotFound)
+    if seedErr != SirDiffErr.Ok {
+        let msg = if seedErr == SirDiffErr.InvalidBinding {
+            "ambiguous duplicate resource binding for seedBinding"
+        } else {
+            "seedBinding not found in source module"
+        }
+        return sirDiffFail(seedErr, SirNoRef, msg)
     }
-    let outG = stores[0].globalIdx
-    if outG == SirNoRef {
-        return sirDiffFail(SirDiffErr.OutputNotFound, stores[0].instIdx, "output Store pointer does not trace to a global binding")
+    let idCheck = sirAdCheckDiffInput(src, &mem, seedG)
+    if !idCheck.ok {
+        return idCheck
     }
-    let outValTy = src.insts[stores[0].valInst as usize].ty
+    let outValTy = src.insts[mem.stores[0].valInst as usize].ty
     if !sirAdIsFloatTy(src, outValTy) {
-        return sirDiffFail(SirDiffErr.UnsupportedType, stores[0].instIdx, "output value is not float scalar/vector")
+        return sirDiffFail(SirDiffErr.UnsupportedType, mem.stores[0].instIdx, "output value is not float scalar/vector")
+    }
+    for s in 1..mem.storeCount {
+        let sTy = src.insts[mem.stores[s].valInst as usize].ty
+        if !sirAdIsFloatTy(src, sTy) || sTy != outValTy {
+            return sirDiffFail(SirDiffErr.UnsupportedType, mem.stores[s].instIdx, "all forward AD output stores must share the same float scalar/vector type")
+        }
+    }
+    let (tanBinding, bindOk) = sirAdNextBindingOnSet(src, 0)
+    if !bindOk {
+        return sirDiffFail(SirDiffErr.Capacity, SirNoRef, "binding index overflow allocating tangent buffer")
     }
     let cd = sirAdCopyHeaderAndGlobals(src, out)
     if !cd.ok {
         return cd
     }
-    let tanBinding = sirAdMaxBinding(src) + 1
     let fn = src.funcs[0]
-    let res = sirAdForwardBody(src, out, &fn, seedBinding, seedIdx, tanBinding, outValTy, &instGlobal, &instElemIdx, &stores, storeCount)
+    let res = sirAdForwardBody(src, out, &fn, seedG, seedIdx, tanBinding, outValTy, &mem)
     match res {
         Result.Ok(diag) => {
             if !diag.ok {
@@ -723,7 +932,7 @@ func SirDiffForward(src: &SirModule, seedBinding: u32, seedIdx: u32, out: &mut S
     }
 }
 
-func sirAdForwardBody(src: &SirModule, out: &mut SirModule, fn: &SirFunc, seedBinding: u32, seedIdx: u32, tanBinding: u32, outValTy: u32, instGlobal: &[512]u32, instElemIdx: &[512]u32, stores: &[32]sirAdStoreRec, storeCount: usize) -> SirDiffDiag ! SirErr {
+func sirAdForwardBody(src: &SirModule, out: &mut SirModule, fn: &SirFunc, seedG: u32, seedIdx: u32, tanBinding: u32, outValTy: u32, mem: &sirAdMemInfo) -> SirDiffDiag ! SirErr {
     let (tanGIdx, tanPtrElemTy, _) = sirAdAddRwBuffer(out, "tanBuf", outValTy, tanBinding)?
     SirBeginFunc(out, fn.name, fn.stage, fn.retTy, fn.isEntry, fn.localSizeX, fn.localSizeY, fn.localSizeZ)?
     SirAddBlock(out, "entry")?
@@ -761,12 +970,9 @@ func sirAdForwardBody(src: &SirModule, out: &mut SirModule, fn: &SirFunc, seedBi
         }
         if op == SirOp.Load {
             let ptrIdx = src.args[inst.argStart as usize]
-            let gIdx = instGlobal[ptrIdx as usize]
-            if gIdx == SirNoRef {
-                continue
-            }
-            if src.globals[gIdx as usize].binding == seedBinding {
-                let elemIdx = instElemIdx[ptrIdx as usize]
+            let gIdx = mem.instGlobal[ptrIdx as usize]
+            if gIdx == seedG {
+                let elemIdx = mem.instElemIdx[ptrIdx as usize]
                 if elemIdx != SirNoRef {
                     if !sirAdIsVec(src, inst.ty) {
                         if elemIdx == seedIdx {
@@ -774,9 +980,11 @@ func sirAdForwardBody(src: &SirModule, out: &mut SirModule, fn: &SirFunc, seedBi
                             seeded = true
                         }
                     } else {
-                        let w = sirAdWidthOf(src, inst.ty) as u32
-                        if seedIdx >= elemIdx * w && seedIdx < (elemIdx + 1) * w {
-                            tanMap[iIdx] = sirAdBasisVec(out, &mut c, inst.ty, seedIdx - elemIdx * w)?
+                        let w = sirAdWidthOf(src, inst.ty) as u64
+                        let lo = (elemIdx as u64) * w
+                        let hi = lo + w
+                        if (seedIdx as u64) >= lo && (seedIdx as u64) < hi {
+                            tanMap[iIdx] = sirAdBasisVec(out, &mut c, inst.ty, ((seedIdx as u64) - lo) as u32)?
                             seeded = true
                         }
                     }
@@ -855,13 +1063,19 @@ func sirAdForwardBody(src: &SirModule, out: &mut SirModule, fn: &SirFunc, seedBi
             if da == SirNoRef && db == SirNoRef {
                 continue
             }
-            let pa = primalMap[a as usize]
+            // Avoid squaring large divisors: d(a/b) = (da - (a/b)*db) / b.
             let pb = primalMap[b as usize]
-            let t1 = sirAdOptMul(out, ty, da, pb)?
-            let t2 = sirAdOptMul(out, ty, pa, db)?
-            let num = sirAdOptSub(out, ty, t1, t2)?
-            let denom = SirEmitBin(out, SirOp.Mul, ty, pb, pb)?
-            tanMap[iIdx] = sirAdOptDiv(out, ty, num, denom)?
+            if db == SirNoRef {
+                tanMap[iIdx] = SirEmitBin(out, SirOp.Div, ty, da, pb)?
+            } else {
+                let qdb = SirEmitBin(out, SirOp.Mul, ty, pRef, db)?
+                let num = if da != SirNoRef {
+                    SirEmitBin(out, SirOp.Sub, ty, da, qdb)?
+                } else {
+                    SirEmitUnary(out, SirOp.Neg, ty, qdb)?
+                }
+                tanMap[iIdx] = SirEmitBin(out, SirOp.Div, ty, num, pb)?
+            }
             continue
         }
         if op == SirOp.Fma {
@@ -935,16 +1149,17 @@ func sirAdForwardBody(src: &SirModule, out: &mut SirModule, fn: &SirFunc, seedBi
             if dx == SirNoRef && dlo == SirNoRef && dhi == SirNoRef {
                 continue
             }
+            // M22: Mutually exclusive branch masks prevent double-counting coincident bounds.
             var acc = SirNoRef
             if dx != SirNoRef {
-                acc = sirAdClampMask(out, &mut c, ty, primalMap[x as usize], primalMap[lo as usize], primalMap[hi as usize], dx)?
+                acc = sirAdClampPartMask(out, &mut c, ty, primalMap[x as usize], primalMap[lo as usize], primalMap[hi as usize], dx, 0)?
             }
             if dlo != SirNoRef {
-                let tlo = sirAdCmpMask(out, &mut c, ty, SirOp.Le, primalMap[x as usize], primalMap[lo as usize], dlo)?
+                let tlo = sirAdClampPartMask(out, &mut c, ty, primalMap[x as usize], primalMap[lo as usize], primalMap[hi as usize], dlo, 1)?
                 acc = sirAdOptAdd(out, ty, acc, tlo)?
             }
             if dhi != SirNoRef {
-                let thi = sirAdCmpMask(out, &mut c, ty, SirOp.Ge, primalMap[x as usize], primalMap[hi as usize], dhi)?
+                let thi = sirAdClampPartMask(out, &mut c, ty, primalMap[x as usize], primalMap[lo as usize], primalMap[hi as usize], dhi, 2)?
                 acc = sirAdOptAdd(out, ty, acc, thi)?
             }
             tanMap[iIdx] = acc
@@ -973,8 +1188,7 @@ func sirAdForwardBody(src: &SirModule, out: &mut SirModule, fn: &SirFunc, seedBi
             if dx == SirNoRef {
                 continue
             }
-            let safeX = sirAdSafePos(out, &mut c, ty, primalMap[x as usize])?
-            tanMap[iIdx] = SirEmitBin(out, SirOp.Div, ty, dx, safeX)?
+            tanMap[iIdx] = sirAdDivPosGuard(out, &mut c, ty, dx, primalMap[x as usize])?
             continue
         }
         if op == SirOp.Sin {
@@ -1008,18 +1222,14 @@ func sirAdForwardBody(src: &SirModule, out: &mut SirModule, fn: &SirFunc, seedBi
             }
             let px = primalMap[x as usize]
             let py = primalMap[y as usize]
-            let safeX = sirAdSafePos(out, &mut c, ty, px)?
             var acc = SirNoRef
             if dx != SirNoRef {
                 let yr = SirEmitBin(out, SirOp.Mul, ty, py, pRef)?
-                let dfdx = SirEmitBin(out, SirOp.Div, ty, yr, safeX)?
+                let dfdx = sirAdDivPosGuard(out, &mut c, ty, yr, px)?
                 acc = SirEmitBin(out, SirOp.Mul, ty, dfdx, dx)?
             }
             if dy != SirNoRef {
-                let lnx = sirAdUnaryElem(out, &mut c, SirOp.Log, ty, safeX)?
-                let rlnx = SirEmitBin(out, SirOp.Mul, ty, pRef, lnx)?
-                let z = sirAdZero(out, &mut c, ty)?
-                let dfdy = sirAdCmpMask(out, &mut c, ty, SirOp.Gt, px, z, rlnx)?
+                let dfdy = sirAdPowDerivY(out, &mut c, ty, px, pRef)?
                 let term = SirEmitBin(out, SirOp.Mul, ty, dfdy, dy)?
                 acc = sirAdOptAdd(out, ty, acc, term)?
             }
@@ -1066,8 +1276,8 @@ func sirAdForwardBody(src: &SirModule, out: &mut SirModule, fn: &SirFunc, seedBi
     // Store tangent output for each original Store into tanBuf[i].
     let u32Ty = sirAdEnsureU32Ty(out, &mut c)?
     let zU = sirAdEnsureZeroU32(out, &mut c)?
-    for s in 0..storeCount {
-        let rec = stores[s]
+    for s in 0..mem.storeCount {
+        let rec = mem.stores[s]
         let tv = tanMap[rec.valInst as usize]
         let outVal = if tv != SirNoRef {
             tv
@@ -1081,14 +1291,16 @@ func sirAdForwardBody(src: &SirModule, out: &mut SirModule, fn: &SirFunc, seedBi
         let _unusedU = u32Ty
     }
     SirEmitReturnVoid(out)?
-    return sirDiffOk(tanBinding, storeCount as u32)
+    return sirDiffOk(tanBinding, mem.storeCount as u32)
 }
 
 // Reverse-mode automatic differentiation (VJP).
+// Requires single-invocation workgroup size (1, 1, 1).
 // Walks `src`'s SSA instructions in reverse topological order, accumulating
 // adjoints `dOut/dParam[0..paramCount]` purely in SSA and storing the final
 // gradient vector into `gradBinding` (created as StorageReadWrite runtime
-// array if not already present in `src`).
+// array using std430 stride if not already present; strictly validated for
+// shape, precision, address space, writability, and non-aliasing if reused).
 func SirDiffReverse(src: &SirModule, paramBinding: u32, gradBinding: u32, paramCount: usize, out: &mut SirModule) -> SirDiffDiag {
     let vd = sirAdValidateSrc(src)
     if !vd.ok {
@@ -1097,24 +1309,30 @@ func SirDiffReverse(src: &SirModule, paramBinding: u32, gradBinding: u32, paramC
     if paramCount == 0 || paramCount > SirAdMaxParams {
         return sirDiffFail(SirDiffErr.ParamNotFound, SirNoRef, "paramCount out of supported range")
     }
-    var instGlobal: [512]u32
-    var instElemIdx: [512]u32
-    var stores: [32]sirAdStoreRec
-    var storeCount: usize = 0
-    let md = sirAdAnalyzeMemory(src, &mut instGlobal, &mut instElemIdx, &mut stores, &mut storeCount)
+    var mem: sirAdMemInfo
+    let md = sirAdAnalyzeMemory(src, &mut mem)
     if !md.ok {
         return md
     }
-    let paramG = sirAdFindGlobalByBinding(src, paramBinding)
-    if paramG == SirNoRef {
-        return sirDiffFail(SirDiffErr.ParamNotFound, SirNoRef, "paramBinding not found in source module")
+    let (paramG, paramErr) = sirAdFindResourceGlobal(src, 0, paramBinding, SirDiffErr.ParamNotFound)
+    if paramErr != SirDiffErr.Ok {
+        let msg = if paramErr == SirDiffErr.InvalidBinding {
+            "ambiguous duplicate resource binding for paramBinding"
+        } else {
+            "paramBinding not found in source module"
+        }
+        return sirDiffFail(paramErr, SirNoRef, msg)
+    }
+    let idCheck = sirAdCheckDiffInput(src, &mem, paramG)
+    if !idCheck.ok {
+        return idCheck
     }
     let cd = sirAdCopyHeaderAndGlobals(src, out)
     if !cd.ok {
         return cd
     }
     let fn = src.funcs[0]
-    let res = sirAdReverseBody(src, out, &fn, paramBinding, gradBinding, paramCount, &instGlobal, &instElemIdx, &stores, storeCount)
+    let res = sirAdReverseBody(src, out, &fn, paramG, gradBinding, paramCount, &mem)
     match res {
         Result.Ok(diag) => {
             if !diag.ok {
@@ -1145,39 +1363,131 @@ func sirAdAccum(m: &mut SirModule, tyIdx: u32, adj: &mut [512]u32, idx: u32, con
     return true
 }
 
-func sirAdReverseBody(src: &SirModule, out: &mut SirModule, fn: &SirFunc, paramBinding: u32, gradBinding: u32, paramCount: usize, instGlobal: &[512]u32, instElemIdx: &[512]u32, stores: &[32]sirAdStoreRec, storeCount: usize) -> SirDiffDiag ! SirErr {
-    // Determine scalar precision from the first param load or first store.
+func sirAdValidateExistingGradBinding(src: &SirModule, mem: &sirAdMemInfo, paramG: u32, gradBinding: u32, paramScalar: SirScalar) -> (u32, SirDiffDiag) {
+    let (gradGIdx, findErr) = sirAdFindResourceGlobal(src, 0, gradBinding, SirDiffErr.Ok)
+    if findErr == SirDiffErr.InvalidBinding {
+        return (SirNoRef, sirDiffFail(SirDiffErr.InvalidBinding, SirNoRef, "ambiguous duplicate resource binding for gradBinding"))
+    }
+    if gradGIdx == SirNoRef {
+        return (SirNoRef, sirDiffOk(gradBinding, 0))
+    }
+    let g = src.globals[gradGIdx as usize]
+    if g.builtin != SirBuiltin.None {
+        return (SirNoRef, sirDiffFail(SirDiffErr.InvalidBinding, SirNoRef, "existing gradBinding cannot be a builtin"))
+    }
+    if g.addr != SirAddrSpace.Storage {
+        return (SirNoRef, sirDiffFail(SirDiffErr.InvalidBinding, SirNoRef, "existing gradBinding must reside in Storage address space"))
+    }
+    if g.storageKind != SirStorageKind.StorageReadWrite || g.access != 2 {
+        return (SirNoRef, sirDiffFail(SirDiffErr.InvalidBinding, SirNoRef, "existing gradBinding must be StorageReadWrite (writable)"))
+    }
+    if gradGIdx == paramG || sirAdGlobalsAlias(&g, &src.globals[paramG as usize]) {
+        return (SirNoRef, sirDiffFail(SirDiffErr.InvalidBinding, SirNoRef, "existing gradBinding aliases paramBinding"))
+    }
+    for s in 0..mem.storeCount {
+        let sg = mem.stores[s].globalIdx
+        if gradGIdx == sg || sirAdGlobalsAlias(&g, &src.globals[sg as usize]) {
+            return (SirNoRef, sirDiffFail(SirDiffErr.InvalidBinding, SirNoRef, "existing gradBinding aliases primal output binding"))
+        }
+    }
+    let blk = src.blocks[0]
+    for ii in 0..blk.instCount as usize {
+        let iIdx = (blk.firstInst as usize) + ii
+        let inst = src.insts[iIdx]
+        if inst.op == SirOp.Load {
+            let lg = mem.instGlobal[src.args[inst.argStart as usize] as usize]
+            if lg != SirNoRef && (gradGIdx == lg || sirAdGlobalsAlias(&g, &src.globals[lg as usize])) {
+                return (SirNoRef, sirDiffFail(SirDiffErr.InvalidBinding, iIdx as u32, "existing gradBinding aliases primal input load"))
+            }
+        }
+    }
+    if !sirAdIsWrapperBuf(src, gradGIdx) {
+        return (SirNoRef, sirDiffFail(SirDiffErr.InvalidBinding, SirNoRef, "existing gradBinding must be a 1-member struct wrapping a RuntimeArray"))
+    }
+    let eTy = sirAdWrapperElemTy(src, gradGIdx)
+    if eTy >= src.typeCount {
+        return (SirNoRef, sirDiffFail(SirDiffErr.InvalidBinding, SirNoRef, "existing gradBinding has invalid element type"))
+    }
+    let et = src.types[eTy as usize]
+    if sirPhysKind(et.kind) != SirTypeKind.Scalar || et.scalar != paramScalar {
+        return (SirNoRef, sirDiffFail(SirDiffErr.InvalidBinding, SirNoRef, "existing gradBinding scalar precision or shape does not match parameters"))
+    }
+    let lay = SirStd430Layout(src, eTy)
+    let wantStride = sirRoundUpU64(lay.size as u64, lay.align)
+    if !lay.ok || (sirAdWrapperStride(src, gradGIdx) as u64) != wantStride {
+        return (SirNoRef, sirDiffFail(SirDiffErr.InvalidBinding, SirNoRef, "existing gradBinding RuntimeArray stride does not match std430 layout"))
+    }
+    return (gradGIdx, sirDiffOk(gradBinding, 0))
+}
+
+func sirAdReverseBody(src: &SirModule, out: &mut SirModule, fn: &SirFunc, paramG: u32, gradBinding: u32, paramCount: usize, mem: &sirAdMemInfo) -> SirDiffDiag ! SirErr {
+    // M24: Track distinct parameter slots independently of total load count.
     var paramScalar = SirScalar.F32
     var foundScalar = false
+    var slotSeen: [64]bool
+    for k in 0..64usize {
+        slotSeen[k] = false
+    }
+    var distinctSlots: usize = 0
     let blk = src.blocks[0]
-    var params: [64]sirAdParamRec
-    var paramRecCount: usize = 0
     for ii in 0..blk.instCount as usize {
         let iIdx = (blk.firstInst as usize) + ii
         let inst = src.insts[iIdx]
         if inst.op == SirOp.Load {
             let ptrIdx = src.args[inst.argStart as usize]
-            let gIdx = instGlobal[ptrIdx as usize]
-            if gIdx != SirNoRef && src.globals[gIdx as usize].binding == paramBinding {
-                if !foundScalar && sirAdIsFloatTy(src, inst.ty) {
-                    paramScalar = sirAdScalarOf(src, inst.ty)
-                    foundScalar = true
+            let gIdx = mem.instGlobal[ptrIdx as usize]
+            if gIdx == paramG {
+                if !sirAdIsFloatTy(src, inst.ty) {
+                    return sirDiffFail(SirDiffErr.UnsupportedType, iIdx as u32, "parameter load is not float scalar/vector")
                 }
-                let eIdx = instElemIdx[ptrIdx as usize]
-                if eIdx != SirNoRef && paramRecCount < SirAdMaxParams {
-                    let w = sirAdWidthOf(src, inst.ty)
-                    params[paramRecCount] = sirAdParamRec.{ loadInst: iIdx as u32, elemIdx: eIdx, width: w, ty: inst.ty }
-                    paramRecCount += 1
+                let sc = sirAdScalarOf(src, inst.ty)
+                if !foundScalar {
+                    paramScalar = sc
+                    foundScalar = true
+                } else if sc != paramScalar {
+                    return sirDiffFail(SirDiffErr.UnsupportedType, iIdx as u32, "mixed scalar precision across parameter loads is not supported")
+                }
+                let eIdx = mem.instElemIdx[ptrIdx as usize]
+                if eIdx == SirNoRef {
+                    return sirDiffFail(SirDiffErr.MemoryDependency, iIdx as u32, "non-constant parameter index is not supported")
+                }
+                if !sirAdIsVec(src, inst.ty) {
+                    let slot = eIdx as usize
+                    if slot >= paramCount {
+                        return sirDiffFail(SirDiffErr.ParamNotFound, iIdx as u32, "parameter slot index exceeds paramCount")
+                    }
+                    if !slotSeen[slot] {
+                        slotSeen[slot] = true
+                        distinctSlots += 1
+                    }
+                } else {
+                    let w = sirAdWidthOf(src, inst.ty) as u64
+                    let base64 = (eIdx as u64) * w
+                    if base64 + w > (paramCount as u64) {
+                        return sirDiffFail(SirDiffErr.ParamNotFound, iIdx as u32, "vector parameter slot exceeds paramCount")
+                    }
+                    for k in 0..w {
+                        let slot = (base64 + k) as usize
+                        if !slotSeen[slot] {
+                            slotSeen[slot] = true
+                            distinctSlots += 1
+                        }
+                    }
                 }
             }
         }
     }
-    if paramRecCount == 0 {
+    if distinctSlots == 0 {
         return sirDiffFail(SirDiffErr.ParamNotFound, SirNoRef, "no Load matched paramBinding")
+    }
+    // M25: Validate existing gradient binding strictly before reuse.
+    let (existingGradG, gDiag) = sirAdValidateExistingGradBinding(src, mem, paramG, gradBinding, paramScalar)
+    if !gDiag.ok {
+        return gDiag
     }
     var c = sirAdInitCtx(out)
     let gradElemTy = sirAdEnsureScalarTy(out, &mut c, paramScalar)?
-    var gradGIdx = sirAdFindGlobalByBinding(out, gradBinding)
+    var gradGIdx = existingGradG
     var gradPtrElemTy = SirNoRef
     if gradGIdx == SirNoRef {
         let (gi, pe, _) = sirAdAddRwBuffer(out, "gradBuf", gradElemTy, gradBinding)?
@@ -1210,9 +1520,9 @@ func sirAdReverseBody(src: &SirModule, out: &mut SirModule, fn: &SirFunc, paramB
         }
         primalMap[iIdx] = SirEmit(out, inst.op, inst.ty, pArgs[0..ac], inst.imm, inst.aux)?
     }
-    // Seed output adjoint(s) with 1.0 (sum of outputs if multiple stores).
-    for s in 0..storeCount {
-        let valIdx = stores[s].valInst
+    // Seed output adjoint(s) with 1.0 (sum of outputs if multiple distinct stores).
+    for s in 0..mem.storeCount {
+        let valIdx = mem.stores[s].valInst
         let valTy = src.insts[valIdx as usize].ty
         if sirAdIsFloatTy(src, valTy) {
             let seed = sirAdOne(out, &mut c, valTy)?
@@ -1272,12 +1582,10 @@ func sirAdReverseBody(src: &SirModule, out: &mut SirModule, fn: &SirFunc, paramB
         if op == SirOp.Div {
             let a = src.args[inst.argStart as usize]
             let b = src.args[(inst.argStart + 1) as usize]
-            let pa = primalMap[a as usize]
             let pb = primalMap[b as usize]
+            // Avoid squaring large divisors: gb = -(g / b) * (a / b).
             let ga = SirEmitBin(out, SirOp.Div, ty, g, pb)?
-            let bb = SirEmitBin(out, SirOp.Mul, ty, pb, pb)?
-            let gaNum = SirEmitBin(out, SirOp.Mul, ty, g, pa)?
-            let gbPos = SirEmitBin(out, SirOp.Div, ty, gaNum, bb)?
+            let gbPos = SirEmitBin(out, SirOp.Mul, ty, ga, primalMap[iIdx])?
             let gb = SirEmitUnary(out, SirOp.Neg, ty, gbPos)?
             sirAdAccum(out, ty, &mut adj, a, ga)?
             sirAdAccum(out, ty, &mut adj, b, gb)?
@@ -1331,14 +1639,15 @@ func sirAdReverseBody(src: &SirModule, out: &mut SirModule, fn: &SirFunc, paramB
             let x = src.args[inst.argStart as usize]
             let lo = src.args[(inst.argStart + 1) as usize]
             let hi = src.args[(inst.argStart + 2) as usize]
-            let gx = sirAdClampMask(out, &mut c, ty, primalMap[x as usize], primalMap[lo as usize], primalMap[hi as usize], g)?
+            // M22: Mutually exclusive masks prevent double-counting coincident bounds.
+            let gx = sirAdClampPartMask(out, &mut c, ty, primalMap[x as usize], primalMap[lo as usize], primalMap[hi as usize], g, 0)?
             sirAdAccum(out, ty, &mut adj, x, gx)?
             if src.insts[lo as usize].op != SirOp.Const {
-                let glo = sirAdCmpMask(out, &mut c, ty, SirOp.Le, primalMap[x as usize], primalMap[lo as usize], g)?
+                let glo = sirAdClampPartMask(out, &mut c, ty, primalMap[x as usize], primalMap[lo as usize], primalMap[hi as usize], g, 1)?
                 sirAdAccum(out, ty, &mut adj, lo, glo)?
             }
             if src.insts[hi as usize].op != SirOp.Const {
-                let ghi = sirAdCmpMask(out, &mut c, ty, SirOp.Ge, primalMap[x as usize], primalMap[hi as usize], g)?
+                let ghi = sirAdClampPartMask(out, &mut c, ty, primalMap[x as usize], primalMap[lo as usize], primalMap[hi as usize], g, 2)?
                 sirAdAccum(out, ty, &mut adj, hi, ghi)?
             }
             continue
@@ -1358,8 +1667,7 @@ func sirAdReverseBody(src: &SirModule, out: &mut SirModule, fn: &SirFunc, paramB
         }
         if op == SirOp.Log {
             let x = src.args[inst.argStart as usize]
-            let safeX = sirAdSafePos(out, &mut c, ty, primalMap[x as usize])?
-            let gx = SirEmitBin(out, SirOp.Div, ty, g, safeX)?
+            let gx = sirAdDivPosGuard(out, &mut c, ty, g, primalMap[x as usize])?
             sirAdAccum(out, ty, &mut adj, x, gx)?
             continue
         }
@@ -1384,16 +1692,12 @@ func sirAdReverseBody(src: &SirModule, out: &mut SirModule, fn: &SirFunc, paramB
             let px = primalMap[x as usize]
             let py = primalMap[y as usize]
             let pr = primalMap[iIdx]
-            let safeX = sirAdSafePos(out, &mut c, ty, px)?
             let yr = SirEmitBin(out, SirOp.Mul, ty, py, pr)?
-            let dfdx = SirEmitBin(out, SirOp.Div, ty, yr, safeX)?
+            let dfdx = sirAdDivPosGuard(out, &mut c, ty, yr, px)?
             let gx = SirEmitBin(out, SirOp.Mul, ty, g, dfdx)?
             sirAdAccum(out, ty, &mut adj, x, gx)?
             if src.insts[y as usize].op != SirOp.Const {
-                let lnx = sirAdUnaryElem(out, &mut c, SirOp.Log, ty, safeX)?
-                let rlnx = SirEmitBin(out, SirOp.Mul, ty, pr, lnx)?
-                let z = sirAdZero(out, &mut c, ty)?
-                let dfdy = sirAdCmpMask(out, &mut c, ty, SirOp.Gt, px, z, rlnx)?
+                let dfdy = sirAdPowDerivY(out, &mut c, ty, px, pr)?
                 let gy = SirEmitBin(out, SirOp.Mul, ty, g, dfdy)?
                 sirAdAccum(out, ty, &mut adj, y, gy)?
             }
@@ -1436,37 +1740,43 @@ func sirAdReverseBody(src: &SirModule, out: &mut SirModule, fn: &SirFunc, paramB
             continue
         }
     }
-    // Accumulate parameter adjoints into flat SSA slots 0..paramCount.
+    // Accumulate parameter adjoints into flat SSA slots 0..paramCount
+    // directly across all parameter Load instructions (no 64-load cap).
     var slotGrad: [64]u32
     for k in 0..paramCount {
         slotGrad[k] = SirNoRef
     }
-    for p in 0..paramRecCount {
-        let rec = params[p]
-        let pa = adj[rec.loadInst as usize]
+    for ii in 0..blk.instCount as usize {
+        let iIdx = (blk.firstInst as usize) + ii
+        let inst = src.insts[iIdx]
+        if inst.op != SirOp.Load {
+            continue
+        }
+        let ptrIdx = src.args[inst.argStart as usize]
+        if mem.instGlobal[ptrIdx as usize] != paramG {
+            continue
+        }
+        let pa = adj[iIdx]
         if pa == SirNoRef {
             continue
         }
-        if !sirAdIsVec(src, rec.ty) {
-            let slot = rec.elemIdx as usize
-            if slot < paramCount {
-                if slotGrad[slot] == SirNoRef {
-                    slotGrad[slot] = pa
-                } else {
-                    slotGrad[slot] = SirEmitBin(out, SirOp.Add, gradElemTy, slotGrad[slot], pa)?
-                }
+        let elemIdx = mem.instElemIdx[ptrIdx as usize]
+        if !sirAdIsVec(src, inst.ty) {
+            let slot = elemIdx as usize
+            if slotGrad[slot] == SirNoRef {
+                slotGrad[slot] = pa
+            } else {
+                slotGrad[slot] = SirEmitBin(out, SirOp.Add, gradElemTy, slotGrad[slot], pa)?
             }
         } else {
-            let w = rec.width as usize
+            let w = sirAdWidthOf(src, inst.ty) as usize
             for k in 0..w {
-                let slot = (rec.elemIdx as usize) * w + k
-                if slot < paramCount {
-                    let gc = SirEmitExtract(out, gradElemTy, pa, k as u32)?
-                    if slotGrad[slot] == SirNoRef {
-                        slotGrad[slot] = gc
-                    } else {
-                        slotGrad[slot] = SirEmitBin(out, SirOp.Add, gradElemTy, slotGrad[slot], gc)?
-                    }
+                let slot = (elemIdx as usize) * w + k
+                let gc = SirEmitExtract(out, gradElemTy, pa, k as u32)?
+                if slotGrad[slot] == SirNoRef {
+                    slotGrad[slot] = gc
+                } else {
+                    slotGrad[slot] = SirEmitBin(out, SirOp.Add, gradElemTy, slotGrad[slot], gc)?
                 }
             }
         }

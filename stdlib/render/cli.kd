@@ -22,6 +22,7 @@ const (
     SessionMaxRgb: usize = 12288
     SessionMaxOverrides: usize = 32
     SessionMaxParams: usize = 12
+    SessionMaxSamples: u32 = 1024
     SessionStrPoolCap: usize = 4096
     SessionBoxVerts: usize = 24
     SessionBoxIdx: usize = 36
@@ -129,6 +130,7 @@ struct StudioSession {
     maxBounces: u32,
     seed: u32,
     frame: u32,
+    baseSpectral: bool,
     useSpectral: bool,
     vaseHeight: f64,
     // Shared unit geometry + BVHs.
@@ -172,6 +174,28 @@ struct StudioSession {
     exrScratch: [SessionExrScratchCap]u8,
 }
 
+struct SessionOverrideStage {
+    entries: [SessionMaxOverrides]SessionOverrideEntry,
+    count: usize,
+    pool: [SessionStrPoolCap]u8,
+    used: usize,
+}
+
+struct SessionSceneConfig {
+    materials: [SessionMatCount]StudioMaterial,
+    lights: [SessionLightCount]selena.LightPrim,
+    lightNodes: [SessionLightNodes]selena.LightTreeNode,
+    lightOrder: [SessionLightCount]u32,
+    lightNodeCount: usize,
+    instances: [SessionPrimCount]selena.TlasInstance,
+    tlasNodes: [SessionTlasNodes]selena.BVHNode,
+    tlasOrder: [SessionPrimCount]u32,
+    tlasNodeCount: usize,
+    camFovYDeg: f64,
+    useSpectral: bool,
+    vaseHeight: f64,
+}
+
 func stCliCopyRange(pool: &mut [SessionStrPoolCap]u8, used: &mut usize, s: str) -> ?(usize, usize) {
     guard s.len <= pool.len - *used else {
         return none
@@ -182,6 +206,32 @@ func stCliCopyRange(pool: &mut [SessionStrPoolCap]u8, used: &mut usize, s: str) 
     }
     * used = start + s.len
     return some((start, *used))
+}
+
+func stCliCheckedSamplesU64(v: u64) -> ?u32 {
+    guard v > 0 && v <= (SessionMaxSamples as u64) else {
+        return none
+    }
+    return some(v as u32)
+}
+
+func StudioParseSamplesU32(s: str) -> ?u32 {
+    guard s.len > 0 else {
+        return none
+    }
+    var acc: u64 = 0
+    for i in 0..s.len {
+        let c = s[i]
+        guard c >= stCliByteZero && c <= stCliByteNine else {
+            return none
+        }
+        let d = (c - stCliByteZero) as u64
+        guard acc <= ((SessionMaxSamples as u64) - d) / 10 else {
+            return none
+        }
+        acc = acc * 10 + d
+    }
+    return stCliCheckedSamplesU64(acc)
 }
 
 func stCliFillUnitBox(pts: &mut [SessionBoxVerts]selena.Vec3, nms: &mut [SessionBoxVerts]selena.Vec3, idx: &mut [SessionBoxIdx]u32) {
@@ -278,11 +328,16 @@ func stCliBuildParamSpecs(out: &mut [SessionMaxParams]stage.ParamSpec) {
     out[11] = stage.ParamSpec.{ path: "/Set/Hero/Vase.height", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Geo, unit: "m", hasRange: true, minVal: 0.2, maxVal: 3.0, choices: stNoChoices[..], help: "Hero vase height in meters (dirties Geo)" }
 }
 
-func stCliFillStageOps(overrides: []SessionOverrideEntry, strPool: []u8, noF: []stage.FloatSample, noV: []stage.Vec3Sample, noQ: []stage.QuatSample, baseOps: &mut [16]stage.AttrOpinion, lookOps: &mut [1]stage.AttrOpinion, sessOps: &mut [SessionMaxOverrides]stage.AttrOpinion) {
+func stCliFillStageOps(overrides: []SessionOverrideEntry, strPool: []u8, baseSpectral: bool, noF: []stage.FloatSample, noV: []stage.Vec3Sample, noQ: []stage.QuatSample, baseOps: &mut [16]stage.AttrOpinion, lookOps: &mut [1]stage.AttrOpinion, sessOps: &mut [SessionMaxOverrides]stage.AttrOpinion) {
     let celadonDef = selena.FindRecipe("celadon_glaze").val.params
     let brassDef = selena.FindRecipe("brass_brushed").val.params
     let glassDef = selena.FindRecipe("glass_bk7").val.params
     let silkDef = selena.FindRecipe("silk_satin_ivory").val.params
+    let baseMode = if baseSpectral {
+        "spectral"
+    } else {
+        "rgb"
+    }
     baseOps[0] = stage.AttrOpinion.{ prim: "/Set/Hero/Vase", name: "coat_roughness", value: stage.AttrFloat(celadonDef.coatRoughness, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
     baseOps[1] = stage.AttrOpinion.{ prim: "/Set/Hero/Vase", name: "coat_weight", value: stage.AttrFloat(celadonDef.coatWeight, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
     baseOps[2] = stage.AttrOpinion.{ prim: "/Set/Hero/Vase", name: "base_color", value: stage.AttrColor3(celadonDef.baseColor.x, celadonDef.baseColor.y, celadonDef.baseColor.z, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
@@ -297,7 +352,7 @@ func stCliFillStageOps(overrides: []SessionOverrideEntry, strPool: []u8, noF: []
     baseOps[11] = stage.AttrOpinion.{ prim: "/Lights/Key", name: "intensity", value: stage.AttrFloat(1.0, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
     baseOps[12] = stage.AttrOpinion.{ prim: "/Lights/Fill", name: "intensity", value: stage.AttrFloat(1.0, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
     baseOps[13] = stage.AttrOpinion.{ prim: "/Camera/Main", name: "fov", value: stage.AttrFloat(38.0, stage.ParamDomain.Camera), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
-    baseOps[14] = stage.AttrOpinion.{ prim: "/Render/Settings", name: "mode", value: stage.AttrString("rgb", stage.ParamDomain.Post), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
+    baseOps[14] = stage.AttrOpinion.{ prim: "/Render/Settings", name: "mode", value: stage.AttrString(baseMode, stage.ParamDomain.Post), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
     baseOps[15] = stage.AttrOpinion.{ prim: "/Set/Hero/Vase", name: "material", value: stage.AttrString("celadon_glaze", stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
     lookOps[0] = stage.AttrOpinion.{ prim: "/Set/Hero/Vase", name: "specular_roughness", value: stage.AttrFloat(0.18, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Sublayer }
     let count = overrides.len
@@ -312,33 +367,136 @@ func stCliFillStageOps(overrides: []SessionOverrideEntry, strPool: []u8, noF: []
     }
 }
 
-func stCliFlattenWith(overrides: []SessionOverrideEntry, strPool: []u8, noF: []stage.FloatSample, noV: []stage.Vec3Sample, noQ: []stage.QuatSample, noRefs: []stage.ReferenceArc, noVars: []stage.VariantSelect, noInsts: []stage.InstanceBinding, baseOps: &mut [16]stage.AttrOpinion, lookOps: &mut [1]stage.AttrOpinion, sessOps: &mut [SessionMaxOverrides]stage.AttrOpinion, outFlat: &mut stage.FlatStage) -> stage.StageStatus {
-    stCliFillStageOps(overrides, strPool, noF, noV, noQ, baseOps, lookOps, sessOps)
+func stCliFlattenWith(overrides: []SessionOverrideEntry, strPool: []u8, baseSpectral: bool, noF: []stage.FloatSample, noV: []stage.Vec3Sample, noQ: []stage.QuatSample, noRefs: []stage.ReferenceArc, noVars: []stage.VariantSelect, noInsts: []stage.InstanceBinding, baseOps: &mut [16]stage.AttrOpinion, lookOps: &mut [1]stage.AttrOpinion, sessOps: &mut [SessionMaxOverrides]stage.AttrOpinion, outFlat: &mut stage.FlatStage) -> stage.StageStatus {
+    stCliFillStageOps(overrides, strPool, baseSpectral, noF, noV, noQ, baseOps, lookOps, sessOps)
     let count = overrides.len
     let layers: [3]stage.StageLayer = [stage.StageLayer.{ name: "base", isOverride: false, opinions: baseOps[..], references: noRefs, variants: noVars, instances: noInsts }, stage.StageLayer.{ name: "look", isOverride: false, opinions: lookOps[..], references: noRefs, variants: noVars, instances: noInsts }, stage.StageLayer.{ name: "session", isOverride: true, opinions: sessOps[0..count], references: noRefs, variants: noVars, instances: noInsts }]
     var scratch: stage.StageScratch
     return stage.Flatten(layers[..], stage.TimeCode.{ num: 0, den: 24 }, &mut scratch, outFlat)
 }
 
-func stCliRebuildTlasAndLights(sess: &mut StudioSession) {
-    var emptyUv: [0]selena.Vec3
-    let blasList: [2]selena.BlasMesh = [selena.MakeBlasMesh(sess.boxPts[..], sess.boxNms[..], emptyUv[..], sess.boxIdx[..], sess.boxNodes[0..sess.boxNodeCount], sess.boxOrder[..]), selena.MakeBlasMesh(sess.quadPts[..], sess.quadNms[..], emptyUv[..], sess.quadIdx[..], sess.quadNodes[0..sess.quadNodeCount], sess.quadOrder[..])]
-    let vaseY = 0.5 * sess.vaseHeight
-    let xFloor = selena.TlasScale(selena.Vec3.{ x: 10.0, y: 1.0, z: 10.0 })
-    let xSilk = selena.TlasMul(selena.TlasTranslate(selena.Vec3.{ x: 0.0, y: 2.0, z: -2.2 }), selena.TlasMul(selena.TlasRotateX(stCliHalfPi), selena.TlasScale(selena.Vec3.{ x: 8.0, y: 1.0, z: 4.0 })))
-    let xHero = selena.TlasMul(selena.TlasTranslate(selena.Vec3.{ x: 0.0, y: vaseY, z: 0.0 }), selena.TlasMul(selena.TlasRotateY(0.35), selena.TlasScale(selena.Vec3.{ x: 0.9, y: sess.vaseHeight, z: 0.9 })))
-    let xBrass = selena.TlasMul(selena.TlasTranslate(selena.Vec3.{ x: -1.35, y: 0.55, z: -0.25 }), selena.TlasMul(selena.TlasRotateY(-0.5), selena.TlasScale(selena.Vec3.{ x: 0.75, y: 1.1, z: 0.75 })))
-    let xGlass = selena.TlasMul(selena.TlasTranslate(selena.Vec3.{ x: 1.3, y: 0.45, z: 0.2 }), selena.TlasMul(selena.TlasRotateY(0.25), selena.TlasScale(selena.Vec3.{ x: 0.75, y: 0.9, z: 0.75 })))
-    sess.instances[0] = selena.MakeTlasInstance(1, blasList[1].localBox, xFloor, xFloor, 4, 1, "/Set/Room/Floor").val
-    sess.instances[1] = selena.MakeTlasInstance(1, blasList[1].localBox, xSilk, xSilk, 3, 2, "/Set/Set/Silk").val
-    sess.instances[2] = selena.MakeTlasInstance(0, blasList[0].localBox, xHero, xHero, 0, 3, "/Set/Hero/Vase").val
-    sess.instances[3] = selena.MakeTlasInstance(0, blasList[0].localBox, xBrass, xBrass, 1, 4, "/Set/Props/Brass").val
-    sess.instances[4] = selena.MakeTlasInstance(0, blasList[0].localBox, xGlass, xGlass, 2, 5, "/Set/Props/Glass").val
-    sess.tlasNodeCount = selena.BuildTlas(sess.instances[..], sess.tlasNodes[..], sess.tlasOrder[..])
-    sess.lightNodeCount = selena.BuildLightTree(sess.lights[..], sess.lightNodes[..], sess.lightOrder[..])
+func stCliStageOverrides(baseEntries: []SessionOverrideEntry, basePool: []u8, parsed: []stage.ParsedOverride, outStage: &mut SessionOverrideStage) -> ?str {
+    outStage.count = 0
+    outStage.used = 0
+    // Step 1: Compact existing entries, applying last matching override in place.
+    for k in 0..baseEntries.len {
+        let existing = &baseEntries[k]
+        let ePrim = basePool[existing.prim0..existing.prim1].as_str()
+        let eAttr = basePool[existing.attr0..existing.attr1].as_str()
+        let ePath = basePool[existing.path0..existing.path1].as_str()
+        var matchIdx = parsed.len
+        for i in 0..parsed.len {
+            if parsed[i].prim == ePrim && parsed[i].attr == eAttr {
+                matchIdx = i
+            }
+        }
+        guard outStage.count < SessionMaxOverrides else {
+            return some("too many session overrides")
+        }
+        let rPath = stCliCopyRange(&mut outStage.pool, &mut outStage.used, ePath)
+        let rPrim = stCliCopyRange(&mut outStage.pool, &mut outStage.used, ePrim)
+        let rAttr = stCliCopyRange(&mut outStage.pool, &mut outStage.used, eAttr)
+        guard rPath.has_val && rPrim.has_val && rAttr.has_val else {
+            return some("session string pool full")
+        }
+        let (p0, p1) = rPath.val
+        let (pr0, pr1) = rPrim.val
+        let (a0, a1) = rAttr.val
+        var vs0: usize = 0
+        var vs1: usize = 0
+        if matchIdx < parsed.len {
+            let p = &parsed[matchIdx]
+            if p.value.kind == stage.AttrKind.String || p.value.kind == stage.AttrKind.AssetPath {
+                let rng = stCliCopyRange(&mut outStage.pool, &mut outStage.used, p.value.s)
+                guard rng.has_val else {
+                    return some("session string pool full")
+                }
+                let (s0, s1) = rng.val
+                vs0 = s0
+                vs1 = s1
+            }
+            outStage.entries[outStage.count] = SessionOverrideEntry.{ path0: p0, path1: p1, prim0: pr0, prim1: pr1, attr0: a0, attr1: a1, valStr0: vs0, valStr1: vs1, kind: p.value.kind, domain: p.value.domain, b: p.value.b, i: p.value.i, f: p.value.f, v2: p.value.v2, v3: p.value.v3, v4: p.value.v4 }
+        } else {
+            if existing.kind == stage.AttrKind.String || existing.kind == stage.AttrKind.AssetPath {
+                let oldVal = basePool[existing.valStr0..existing.valStr1].as_str()
+                let rng = stCliCopyRange(&mut outStage.pool, &mut outStage.used, oldVal)
+                guard rng.has_val else {
+                    return some("session string pool full")
+                }
+                let (s0, s1) = rng.val
+                vs0 = s0
+                vs1 = s1
+            }
+            outStage.entries[outStage.count] = SessionOverrideEntry.{ path0: p0, path1: p1, prim0: pr0, prim1: pr1, attr0: a0, attr1: a1, valStr0: vs0, valStr1: vs1, kind: existing.kind, domain: existing.domain, b: existing.b, i: existing.i, f: existing.f, v2: existing.v2, v3: existing.v3, v4: existing.v4 }
+        }
+        outStage.count += 1
+    }
+    // Step 2: Append genuinely new entries (deduplicated, last-write-wins).
+    for i in 0..parsed.len {
+        let p = &parsed[i]
+        var inBase = false
+        for k in 0..baseEntries.len {
+            let existing = &baseEntries[k]
+            if basePool[existing.prim0..existing.prim1].as_str() == p.prim && basePool[existing.attr0..existing.attr1].as_str() == p.attr {
+                inBase = true
+                break
+            }
+        }
+        if inBase {
+            continue
+        }
+        var shadowed = false
+        for j in (i + 1)..parsed.len {
+            if parsed[j].prim == p.prim && parsed[j].attr == p.attr {
+                shadowed = true
+                break
+            }
+        }
+        if shadowed {
+            continue
+        }
+        guard outStage.count < SessionMaxOverrides else {
+            return some("too many session overrides")
+        }
+        let rPath = stCliCopyRange(&mut outStage.pool, &mut outStage.used, p.path)
+        let rPrim = stCliCopyRange(&mut outStage.pool, &mut outStage.used, p.prim)
+        let rAttr = stCliCopyRange(&mut outStage.pool, &mut outStage.used, p.attr)
+        guard rPath.has_val && rPrim.has_val && rAttr.has_val else {
+            return some("session string pool full")
+        }
+        let (p0, p1) = rPath.val
+        let (pr0, pr1) = rPrim.val
+        let (a0, a1) = rAttr.val
+        var vs0: usize = 0
+        var vs1: usize = 0
+        if p.value.kind == stage.AttrKind.String || p.value.kind == stage.AttrKind.AssetPath {
+            let rng = stCliCopyRange(&mut outStage.pool, &mut outStage.used, p.value.s)
+            guard rng.has_val else {
+                return some("session string pool full")
+            }
+            let (s0, s1) = rng.val
+            vs0 = s0
+            vs1 = s1
+        }
+        outStage.entries[outStage.count] = SessionOverrideEntry.{ path0: p0, path1: p1, prim0: pr0, prim1: pr1, attr0: a0, attr1: a1, valStr0: vs0, valStr1: vs1, kind: p.value.kind, domain: p.value.domain, b: p.value.b, i: p.value.i, f: p.value.f, v2: p.value.v2, v3: p.value.v3, v4: p.value.v4 }
+        outStage.count += 1
+    }
+    return none
 }
 
-func stCliApplyFlatToScene(sess: &mut StudioSession, flat: &stage.FlatStage, dirty: u32) {
+func stCliCommitOverrides(sess: &mut StudioSession, cand: &SessionOverrideStage, baseSpectral: bool) {
+    sess.overrideCount = cand.count
+    for i in 0..cand.count {
+        sess.overrides[i] = cand.entries[i]
+    }
+    sess.strUsed = cand.used
+    for i in 0..cand.used {
+        sess.strPool[i] = cand.pool[i]
+    }
+    sess.baseSpectral = baseSpectral
+}
+
+func stCliBuildSceneFromFlat(sess: &StudioSession, flat: &stage.FlatStage, dirty: u32, cfg: &mut SessionSceneConfig) {
     var celadon = selena.FindRecipe("celadon_glaze").val.params
     var brass = selena.FindRecipe("brass_brushed").val.params
     var glass = selena.FindRecipe("glass_bk7").val.params
@@ -373,11 +531,11 @@ func stCliApplyFlatToScene(sess: &mut StudioSession, flat: &stage.FlatStage, dir
     if aSilkFuzz.has_val {
         silk.fuzzWeight = aSilkFuzz.val.value.f
     }
-    sess.materials[0] = MakeStudioMaterial("celadon_glaze", celadon)
-    sess.materials[1] = MakeStudioMaterial("brass_brushed", brass)
-    sess.materials[2] = MakeStudioMaterial("glass_bk7", glass)
-    sess.materials[3] = MakeStudioMaterial("silk_satin_ivory", silk)
-    sess.materials[4] = MakeStudioMaterial("plaster_lime", plaster)
+    cfg.materials[0] = MakeStudioMaterial("celadon_glaze", celadon)
+    cfg.materials[1] = MakeStudioMaterial("brass_brushed", brass)
+    cfg.materials[2] = MakeStudioMaterial("glass_bk7", glass)
+    cfg.materials[3] = MakeStudioMaterial("silk_satin_ivory", silk)
+    cfg.materials[4] = MakeStudioMaterial("plaster_lime", plaster)
     var keyMul = 1.0
     let aKey = stage.GetAttr(flat, "/Lights/Key", "intensity")
     if aKey.has_val {
@@ -388,24 +546,82 @@ func stCliApplyFlatToScene(sess: &mut StudioSession, flat: &stage.FlatStage, dir
     if aFill.has_val {
         fillMul = aFill.val.value.f
     }
-    sess.lights[0] = selena.MakeAreaQuadLight(selena.Vec3.{ x: -2.6, y: 3.4, z: 0.8 }, selena.Vec3.{ x: 2.0, y: 0.0, z: 0.0 }, selena.Vec3.{ x: 0.0, y: 0.0, z: -2.0 }, selena.Vec3.{ x: 18.0 * keyMul, y: 15.5 * keyMul, z: 12.0 * keyMul }, 0, false)
-    sess.lights[1] = selena.MakeAreaQuadLight(selena.Vec3.{ x: 2.4, y: 2.4, z: 1.8 }, selena.Vec3.{ x: -1.6, y: 0.0, z: 0.0 }, selena.Vec3.{ x: 0.0, y: 0.0, z: -1.6 }, selena.Vec3.{ x: 5.0 * fillMul, y: 7.0 * fillMul, z: 11.0 * fillMul }, 1, false)
-    sess.lightNodeCount = selena.BuildLightTree(sess.lights[..], sess.lightNodes[..], sess.lightOrder[..])
+    cfg.lights[0] = selena.MakeAreaQuadLight(selena.Vec3.{ x: -2.6, y: 3.4, z: 0.8 }, selena.Vec3.{ x: 2.0, y: 0.0, z: 0.0 }, selena.Vec3.{ x: 0.0, y: 0.0, z: -2.0 }, selena.Vec3.{ x: 18.0 * keyMul, y: 15.5 * keyMul, z: 12.0 * keyMul }, 0, false)
+    cfg.lights[1] = selena.MakeAreaQuadLight(selena.Vec3.{ x: 2.4, y: 2.4, z: 1.8 }, selena.Vec3.{ x: -1.6, y: 0.0, z: 0.0 }, selena.Vec3.{ x: 0.0, y: 0.0, z: -1.6 }, selena.Vec3.{ x: 5.0 * fillMul, y: 7.0 * fillMul, z: 11.0 * fillMul }, 1, false)
+    cfg.lightNodeCount = selena.BuildLightTree(cfg.lights[..], cfg.lightNodes[..], cfg.lightOrder[..])
+    cfg.camFovYDeg = sess.camFovYDeg
     let aFov = stage.GetAttr(flat, "/Camera/Main", "fov")
     if aFov.has_val {
-        sess.camFovYDeg = aFov.val.value.f
+        cfg.camFovYDeg = aFov.val.value.f
     }
     let aMode = stage.GetAttr(flat, "/Render/Settings", "mode")
-    if aMode.has_val {
-        sess.useSpectral = aMode.val.value.s == "spectral"
+    cfg.useSpectral = if aMode.has_val {
+        aMode.val.value.s == "spectral"
+    } else {
+        false
     }
+    cfg.vaseHeight = sess.vaseHeight
     let aHeight = stage.GetAttr(flat, "/Set/Hero/Vase", "height")
     if aHeight.has_val {
-        sess.vaseHeight = aHeight.val.value.f
+        cfg.vaseHeight = aHeight.val.value.f
     }
     if (dirty & stage.DomainGeo) != 0 || sess.tlasNodeCount == 0 {
-        stCliRebuildTlasAndLights(sess)
+        var emptyUv: [0]selena.Vec3
+        let blasList: [2]selena.BlasMesh = [selena.MakeBlasMesh(sess.boxPts[..], sess.boxNms[..], emptyUv[..], sess.boxIdx[..], sess.boxNodes[0..sess.boxNodeCount], sess.boxOrder[..]), selena.MakeBlasMesh(sess.quadPts[..], sess.quadNms[..], emptyUv[..], sess.quadIdx[..], sess.quadNodes[0..sess.quadNodeCount], sess.quadOrder[..])]
+        let vaseY = 0.5 * cfg.vaseHeight
+        let xFloor = selena.TlasScale(selena.Vec3.{ x: 10.0, y: 1.0, z: 10.0 })
+        let xSilk = selena.TlasMul(selena.TlasTranslate(selena.Vec3.{ x: 0.0, y: 2.0, z: -2.2 }), selena.TlasMul(selena.TlasRotateX(stCliHalfPi), selena.TlasScale(selena.Vec3.{ x: 8.0, y: 1.0, z: 4.0 })))
+        let xHero = selena.TlasMul(selena.TlasTranslate(selena.Vec3.{ x: 0.0, y: vaseY, z: 0.0 }), selena.TlasMul(selena.TlasRotateY(0.35), selena.TlasScale(selena.Vec3.{ x: 0.9, y: cfg.vaseHeight, z: 0.9 })))
+        let xBrass = selena.TlasMul(selena.TlasTranslate(selena.Vec3.{ x: -1.35, y: 0.55, z: -0.25 }), selena.TlasMul(selena.TlasRotateY(-0.5), selena.TlasScale(selena.Vec3.{ x: 0.75, y: 1.1, z: 0.75 })))
+        let xGlass = selena.TlasMul(selena.TlasTranslate(selena.Vec3.{ x: 1.3, y: 0.45, z: 0.2 }), selena.TlasMul(selena.TlasRotateY(0.25), selena.TlasScale(selena.Vec3.{ x: 0.75, y: 0.9, z: 0.75 })))
+        cfg.instances[0] = selena.MakeTlasInstance(1, blasList[1].localBox, xFloor, xFloor, 4, 1, "/Set/Room/Floor").val
+        cfg.instances[1] = selena.MakeTlasInstance(1, blasList[1].localBox, xSilk, xSilk, 3, 2, "/Set/Set/Silk").val
+        cfg.instances[2] = selena.MakeTlasInstance(0, blasList[0].localBox, xHero, xHero, 0, 3, "/Set/Hero/Vase").val
+        cfg.instances[3] = selena.MakeTlasInstance(0, blasList[0].localBox, xBrass, xBrass, 1, 4, "/Set/Props/Brass").val
+        cfg.instances[4] = selena.MakeTlasInstance(0, blasList[0].localBox, xGlass, xGlass, 2, 5, "/Set/Props/Glass").val
+        cfg.tlasNodeCount = selena.BuildTlas(cfg.instances[..], cfg.tlasNodes[..], cfg.tlasOrder[..])
+    } else {
+        for i in 0..SessionPrimCount {
+            cfg.instances[i] = sess.instances[i]
+            cfg.tlasOrder[i] = sess.tlasOrder[i]
+        }
+        for i in 0..SessionTlasNodes {
+            cfg.tlasNodes[i] = sess.tlasNodes[i]
+        }
+        cfg.tlasNodeCount = sess.tlasNodeCount
     }
+}
+
+func stCliCommitScene(sess: &mut StudioSession, cfg: &SessionSceneConfig, dirty: u32) {
+    for i in 0..SessionMatCount {
+        sess.materials[i] = cfg.materials[i]
+    }
+    for i in 0..SessionLightCount {
+        sess.lights[i] = cfg.lights[i]
+        sess.lightOrder[i] = cfg.lightOrder[i]
+    }
+    for i in 0..SessionLightNodes {
+        sess.lightNodes[i] = cfg.lightNodes[i]
+    }
+    sess.lightNodeCount = cfg.lightNodeCount
+    for i in 0..SessionPrimCount {
+        sess.instances[i] = cfg.instances[i]
+        sess.tlasOrder[i] = cfg.tlasOrder[i]
+    }
+    for i in 0..SessionTlasNodes {
+        sess.tlasNodes[i] = cfg.tlasNodes[i]
+    }
+    sess.tlasNodeCount = cfg.tlasNodeCount
+    sess.camFovYDeg = cfg.camFovYDeg
+    sess.useSpectral = cfg.useSpectral
+    sess.vaseHeight = cfg.vaseHeight
+    sess.lastDirtyDomain = dirty
+}
+
+func stCliApplyFlatToScene(sess: &mut StudioSession, flat: &stage.FlatStage, dirty: u32) {
+    var cfg: SessionSceneConfig
+    stCliBuildSceneFromFlat(sess, flat, dirty, &mut cfg)
+    stCliCommitScene(sess, &cfg, dirty)
 }
 
 // Initialize a StudioSession with the calibrated hero studio shot and default
@@ -422,6 +638,7 @@ func StudioSessionInit(sess: &mut StudioSession) {
     sess.maxBounces = stCliDefaultBounces
     sess.seed = stCliDefaultSeed
     sess.frame = stCliDefaultFrame
+    sess.baseSpectral = false
     sess.useSpectral = false
     sess.vaseHeight = 1.3
     sess.envColor = selena.Vec3.{ x: 0.14, y: 0.17, z: 0.22 }
@@ -446,7 +663,7 @@ func StudioSessionInit(sess: &mut StudioSession) {
     var lookOps: [1]stage.AttrOpinion
     var sessOps: [SessionMaxOverrides]stage.AttrOpinion
     var flat: stage.FlatStage
-    let _st = stCliFlattenWith(sess.overrides[0..0], sess.strPool[..], noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps, &mut lookOps, &mut sessOps, &mut flat)
+    let _st = stCliFlattenWith(sess.overrides[0..0], sess.strPool[..], false, noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps, &mut lookOps, &mut sessOps, &mut flat)
     stCliApplyFlatToScene(sess, &flat, stage.DomainAll)
 }
 
@@ -467,16 +684,16 @@ func stCliClearOverrides(sess: &mut StudioSession) -> u32 {
     var lookOps0: [1]stage.AttrOpinion
     var sessOps0: [SessionMaxOverrides]stage.AttrOpinion
     var before: stage.FlatStage
-    let _s0 = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps0, &mut lookOps0, &mut sessOps0, &mut before)
-    sess.overrideCount = 0
-    sess.strUsed = 0
+    let _s0 = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], sess.baseSpectral, noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps0, &mut lookOps0, &mut sessOps0, &mut before)
     var baseOps1: [16]stage.AttrOpinion
     var lookOps1: [1]stage.AttrOpinion
     var sessOps1: [SessionMaxOverrides]stage.AttrOpinion
     var after: stage.FlatStage
-    let _s1 = stCliFlattenWith(sess.overrides[0..0], sess.strPool[..], noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps1, &mut lookOps1, &mut sessOps1, &mut after)
+    let _s1 = stCliFlattenWith(sess.overrides[0..0], sess.strPool[..], false, noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps1, &mut lookOps1, &mut sessOps1, &mut after)
     let dirty = stage.ComputeChanges(&before, &after)
-    sess.lastDirtyDomain = dirty
+    sess.overrideCount = 0
+    sess.strUsed = 0
+    sess.baseSpectral = false
     stCliApplyFlatToScene(sess, &after, dirty)
     return dirty
 }
@@ -637,12 +854,18 @@ func stCliApplyOverrides(sess: &mut StudioSession, items: []str, mut outErrBuf: 
     guard items.len > 0 && items.len <= SessionMaxOverrides else {
         return stCliWriteError(outErrBuf, "syntax", "expected 1..32 override arguments", "", 1)
     }
-    // Validate ALL overrides before mutating the session layer (fail-closed).
+    // Validate ALL overrides before staging or mutating the session (fail-closed).
     for i in 0..items.len {
         let err = stage.ParseSetOverride(items[i], specs[..], &mut parsed[i])
         if err != stage.OverrideErr.None {
             return stCliWriteError(outErrBuf, stCliOverrideErrName(err), "invalid override", items[i], 1)
         }
+    }
+    // Stage into a compacted candidate override table + string pool.
+    var cand: SessionOverrideStage
+    let stageErr = stCliStageOverrides(sess.overrides[0..sess.overrideCount], sess.strPool[..], parsed[0..items.len], &mut cand)
+    if stageErr.has_val {
+        return stCliWriteError(outErrBuf, "buffer_too_short", stageErr.val, "", 1)
     }
     var noF: [0]stage.FloatSample
     var noV: [0]stage.Vec3Sample
@@ -654,60 +877,21 @@ func stCliApplyOverrides(sess: &mut StudioSession, items: []str, mut outErrBuf: 
     var lookOps0: [1]stage.AttrOpinion
     var sessOps0: [SessionMaxOverrides]stage.AttrOpinion
     var before: stage.FlatStage
-    let _b = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps0, &mut lookOps0, &mut sessOps0, &mut before)
-    // Apply validated overrides into persistent pure-index session storage.
-    for i in 0..items.len {
-        let p = &parsed[i]
-        var vs0: usize = 0
-        var vs1: usize = 0
-        if p.value.kind == stage.AttrKind.String || p.value.kind == stage.AttrKind.AssetPath {
-            let rng = stCliCopyRange(&mut sess.strPool, &mut sess.strUsed, p.value.s)
-            guard rng.has_val else {
-                return stCliWriteError(outErrBuf, "buffer_too_short", "session string pool full", items[i], 1)
-            }
-            let (s0, s1) = rng.val
-            vs0 = s0
-            vs1 = s1
-        }
-        var foundIdx = sess.overrideCount
-        for k in 0..sess.overrideCount {
-            let existing = &sess.overrides[k]
-            if sess.strPool[existing.prim0..existing.prim1].as_str() == p.prim && sess.strPool[existing.attr0..existing.attr1].as_str() == p.attr {
-                foundIdx = k
-                break
-            }
-        }
-        if foundIdx == sess.overrideCount {
-            guard sess.overrideCount < SessionMaxOverrides else {
-                return stCliWriteError(outErrBuf, "overflow", "too many session overrides", items[i], 1)
-            }
-            let rPath = stCliCopyRange(&mut sess.strPool, &mut sess.strUsed, p.path)
-            let rPrim = stCliCopyRange(&mut sess.strPool, &mut sess.strUsed, p.prim)
-            let rAttr = stCliCopyRange(&mut sess.strPool, &mut sess.strUsed, p.attr)
-            guard rPath.has_val && rPrim.has_val && rAttr.has_val else {
-                return stCliWriteError(outErrBuf, "buffer_too_short", "session string pool full", items[i], 1)
-            }
-            let (p0, p1) = rPath.val
-            let (pr0, pr1) = rPrim.val
-            let (a0, a1) = rAttr.val
-            sess.overrides[foundIdx] = SessionOverrideEntry.{ path0: p0, path1: p1, prim0: pr0, prim1: pr1, attr0: a0, attr1: a1, valStr0: vs0, valStr1: vs1, kind: p.value.kind, domain: p.value.domain, b: p.value.b, i: p.value.i, f: p.value.f, v2: p.value.v2, v3: p.value.v3, v4: p.value.v4 }
-            sess.overrideCount += 1
-        } else {
-            let keep = sess.overrides[foundIdx]
-            sess.overrides[foundIdx] = SessionOverrideEntry.{ path0: keep.path0, path1: keep.path1, prim0: keep.prim0, prim1: keep.prim1, attr0: keep.attr0, attr1: keep.attr1, valStr0: vs0, valStr1: vs1, kind: p.value.kind, domain: p.value.domain, b: p.value.b, i: p.value.i, f: p.value.f, v2: p.value.v2, v3: p.value.v3, v4: p.value.v4 }
-        }
-    }
+    let _b = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], sess.baseSpectral, noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps0, &mut lookOps0, &mut sessOps0, &mut before)
     var baseOps1: [16]stage.AttrOpinion
     var lookOps1: [1]stage.AttrOpinion
     var sessOps1: [SessionMaxOverrides]stage.AttrOpinion
     var after: stage.FlatStage
-    let st = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps1, &mut lookOps1, &mut sessOps1, &mut after)
+    let st = stCliFlattenWith(cand.entries[0..cand.count], cand.pool[..], sess.baseSpectral, noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps1, &mut lookOps1, &mut sessOps1, &mut after)
     guard st == stage.StageStatus.Ok else {
         return stCliWriteError(outErrBuf, "stage_error", "stage flatten failed", "", 1)
     }
     let dirty = stage.ComputeChanges(&before, &after)
-    sess.lastDirtyDomain = dirty
-    stCliApplyFlatToScene(sess, &after, dirty)
+    var sceneCfg: SessionSceneConfig
+    stCliBuildSceneFromFlat(sess, &after, dirty, &mut sceneCfg)
+    // Commit atomically once staging, flattening, and scene build succeed.
+    stCliCommitOverrides(sess, &cand, sess.baseSpectral)
+    stCliCommitScene(sess, &sceneCfg, dirty)
     var w = json.JsonInit(outErrBuf.len)
     json.ObjBegin(&mut w, outErrBuf)
     json.Key(&mut w, outErrBuf, b"ok")
@@ -760,7 +944,7 @@ func stCliInspectParams(sess: &StudioSession, mut outBuf: []mut u8) -> StudioCmd
     var lookOps: [1]stage.AttrOpinion
     var sessOps: [SessionMaxOverrides]stage.AttrOpinion
     var flat: stage.FlatStage
-    let _st = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps, &mut lookOps, &mut sessOps, &mut flat)
+    let _st = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], sess.baseSpectral, noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps, &mut lookOps, &mut sessOps, &mut flat)
     var w = json.JsonInit(outBuf.len)
     json.ObjBegin(&mut w, outBuf)
     json.Key(&mut w, outBuf, b"params")
@@ -890,7 +1074,7 @@ func stCliPick(sess: &StudioSession, px: usize, py: usize, mut outBuf: []mut u8)
     var lookOps: [1]stage.AttrOpinion
     var sessOps: [SessionMaxOverrides]stage.AttrOpinion
     var flat: stage.FlatStage
-    let _st = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps, &mut lookOps, &mut sessOps, &mut flat)
+    let _st = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], sess.baseSpectral, noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps, &mut lookOps, &mut sessOps, &mut flat)
     var emptyUv: [0]selena.Vec3
     let blasList: [2]selena.BlasMesh = [selena.MakeBlasMesh(sess.boxPts[..], sess.boxNms[..], emptyUv[..], sess.boxIdx[..], sess.boxNodes[0..sess.boxNodeCount], sess.boxOrder[..]), selena.MakeBlasMesh(sess.quadPts[..], sess.quadNms[..], emptyUv[..], sess.quadIdx[..], sess.quadNodes[0..sess.quadNodeCount], sess.quadOrder[..])]
     let scene = StudioScene.{ tlasNodes: sess.tlasNodes[0..sess.tlasNodeCount], tlasOrder: sess.tlasOrder[..], instances: sess.instances[..], blasList: blasList[..], materials: sess.materials[..], lights: sess.lights[..], lightNodes: sess.lightNodes[0..sess.lightNodeCount], lightOrder: sess.lightOrder[..], envColor: sess.envColor, envSpec: sess.envSpec }
@@ -952,7 +1136,7 @@ func stCliEncodeExr(sess: &mut StudioSession, width: usize, height: usize, path:
             for x in 0..width {
                 let pix = y * width + x
                 var fv = 0.0f32
-                if ch == 0 {
+                if ch == 2 {
                     fv = sess.workAov.cryptoCov[pix]
                 }
                 if ch == 3 {
@@ -993,14 +1177,11 @@ func stCliEncodeExr(sess: &mut StudioSession, width: usize, height: usize, path:
     return (encRes.val, true)
 }
 
-func stCliRender(sess: &mut StudioSession, width: usize, height: usize, samples: u32, spectral: bool, outputPath: str, dirty: u32, mut outBuf: []mut u8) -> StudioCmdResult uses /fs:rw {
-    guard width > 0 && height > 0 && width <= SessionMaxW && height <= SessionMaxH && width * height <= SessionMaxPixels && samples > 0 else {
+func stCliRenderTx(sess: &mut StudioSession, width: usize, height: usize, samples: u32, outputPath: str, hasCandidate: bool, cand: &SessionOverrideStage, baseSpectral: bool, dirty: u32, sceneCfg: &SessionSceneConfig, mut outBuf: []mut u8) -> StudioCmdResult uses /fs:rw {
+    guard width > 0 && height > 0 && width <= SessionMaxW && height <= SessionMaxH && width * height <= SessionMaxPixels && samples > 0 && samples <= SessionMaxSamples else {
         return stCliWriteError(outBuf, "out_of_range", "render size/samples out of range", "", 1)
     }
-    sess.width = width
-    sess.height = height
-    sess.samples = samples
-    sess.useSpectral = spectral
+    let spectral = sceneCfg.useSpectral
     let pixels = width * height
     let rgbLen = pixels * 3
     for i in 0..rgbLen {
@@ -1021,8 +1202,8 @@ func stCliRender(sess: &mut StudioSession, width: usize, height: usize, samples:
     }
     var emptyUv: [0]selena.Vec3
     let blasList: [2]selena.BlasMesh = [selena.MakeBlasMesh(sess.boxPts[..], sess.boxNms[..], emptyUv[..], sess.boxIdx[..], sess.boxNodes[0..sess.boxNodeCount], sess.boxOrder[..]), selena.MakeBlasMesh(sess.quadPts[..], sess.quadNms[..], emptyUv[..], sess.quadIdx[..], sess.quadNodes[0..sess.quadNodeCount], sess.quadOrder[..])]
-    let scene = StudioScene.{ tlasNodes: sess.tlasNodes[0..sess.tlasNodeCount], tlasOrder: sess.tlasOrder[..], instances: sess.instances[..], blasList: blasList[..], materials: sess.materials[..], lights: sess.lights[..], lightNodes: sess.lightNodes[0..sess.lightNodeCount], lightOrder: sess.lightOrder[..], envColor: sess.envColor, envSpec: sess.envSpec }
-    let cam = StudioCamera.{ pos: sess.camPos, target: sess.camTarget, up: sess.camUp, fovYDeg: sess.camFovYDeg, aperture: 0.0, focusDist: 4.1, shutterOpen: 0.0, shutterClose: 1.0, width: width, height: height }
+    let scene = StudioScene.{ tlasNodes: sceneCfg.tlasNodes[0..sceneCfg.tlasNodeCount], tlasOrder: sceneCfg.tlasOrder[..], instances: sceneCfg.instances[..], blasList: blasList[..], materials: sceneCfg.materials[..], lights: sceneCfg.lights[..], lightNodes: sceneCfg.lightNodes[0..sceneCfg.lightNodeCount], lightOrder: sceneCfg.lightOrder[..], envColor: sess.envColor, envSpec: sess.envSpec }
+    let cam = StudioCamera.{ pos: sess.camPos, target: sess.camTarget, up: sess.camUp, fovYDeg: sceneCfg.camFovYDeg, aperture: 0.0, focusDist: 4.1, shutterOpen: 0.0, shutterClose: 1.0, width: width, height: height }
     let cfg = RenderConfig.{ width: width, height: height, samplesPerPixel: samples, maxBounces: sess.maxBounces, seed: sess.seed, frame: sess.frame, tileSize: stCliDefaultTile, useSpectral: spectral }
     var aovs = FilmAovs.{ beauty: sess.workAov.beauty[0..rgbLen], emission: sess.workAov.emission[0..rgbLen], directDiffuse: sess.workAov.directDiffuse[0..rgbLen], indirectDiffuse: sess.workAov.indirectDiffuse[0..rgbLen], directGlossy: sess.workAov.directGlossy[0..rgbLen], indirectGlossy: sess.workAov.indirectGlossy[0..rgbLen], transmission: sess.workAov.transmission[0..rgbLen], albedo: sess.workAov.albedo[0..rgbLen], normal: sess.workAov.normal[0..rgbLen], depth: sess.workAov.depth[0..pixels], cryptoId: sess.workAov.cryptoId[0..pixels], cryptoCov: sess.workAov.cryptoCov[0..pixels] }
     RenderFrame(&scene, &cam, &cfg, &mut aovs)
@@ -1046,7 +1227,26 @@ func stCliRender(sess: &mut StudioSession, width: usize, height: usize, samples:
         meanLum += 0.2126 * (sess.workAov.beauty[i] as f64) + 0.7152 * (sess.workAov.beauty[i + 1] as f64) + 0.0722 * (sess.workAov.beauty[i + 2] as f64)
     }
     meanLum /= (pixels as f64)
-    // Shift previous lastFilm -> prevFilm, store new render into lastFilm.
+    var exrBytes: usize = 0
+    if outputPath.len > 0 {
+        let (nb, exrOk) = stCliEncodeExr(sess, width, height, outputPath)
+        guard exrOk else {
+            return stCliWriteError(outBuf, "io_error", "failed to encode or write EXR", outputPath, 1)
+        }
+        exrBytes = nb
+    }
+    guard maxAovErr < stCliMaxAovTol else {
+        return stCliWriteError(outBuf, "aov_mismatch", "AOV decomposition error exceeded tolerance", "", 1)
+    }
+    // Commit candidate overrides, scene config, dimensions, and film rotation
+    // ONLY after rendering, EXR encoding/write, and AOV verification succeed.
+    if hasCandidate {
+        stCliCommitOverrides(sess, cand, baseSpectral)
+    }
+    stCliCommitScene(sess, sceneCfg, dirty)
+    sess.width = width
+    sess.height = height
+    sess.samples = samples
     stCliShiftFilm(&mut sess.prevFilm, &sess.lastFilm)
     sess.lastFilm.width = width
     sess.lastFilm.height = height
@@ -1060,18 +1260,10 @@ func stCliRender(sess: &mut StudioSession, width: usize, height: usize, samples:
         sess.lastFilm.cryptoId[i] = sess.workAov.cryptoId[i]
         sess.lastFilm.cryptoCov[i] = sess.workAov.cryptoCov[i]
     }
-    var exrBytes: usize = 0
-    if outputPath.len > 0 {
-        let (nb, exrOk) = stCliEncodeExr(sess, width, height, outputPath)
-        guard exrOk else {
-            return stCliWriteError(outBuf, "io_error", "failed to encode or write EXR", outputPath, 1)
-        }
-        exrBytes = nb
-    }
     var w = json.JsonInit(outBuf.len)
     json.ObjBegin(&mut w, outBuf)
     json.Key(&mut w, outBuf, b"ok")
-    json.BoolVal(&mut w, outBuf, maxAovErr < stCliMaxAovTol)
+    json.BoolVal(&mut w, outBuf, true)
     json.Key(&mut w, outBuf, b"width")
     json.U64Val(&mut w, outBuf, width as u64)
     json.Key(&mut w, outBuf, b"height")
@@ -1093,12 +1285,7 @@ func stCliRender(sess: &mut StudioSession, width: usize, height: usize, samples:
         json.StrVal(&mut w, outBuf, outputPath.bytes())
     }
     json.ObjEnd(&mut w, outBuf)
-    let ok = maxAovErr < stCliMaxAovTol
-    return stCliFinishJson(&w, outBuf, ok, if ok {
-        0
-    } else {
-        1
-    }, dirty)
+    return stCliFinishJson(&w, outBuf, true, 0, dirty)
 }
 
 func stCliCompare(sess: &StudioSession, thresh: imageqa.QaThresholds, mut outBuf: []mut u8) -> StudioCmdResult {
@@ -1152,7 +1339,7 @@ func StudioHasOverride(sess: &StudioSession, prim: str, attr: str) -> bool {
     var lookOps: [1]stage.AttrOpinion
     var sessOps: [SessionMaxOverrides]stage.AttrOpinion
     var flat: stage.FlatStage
-    let _st = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps, &mut lookOps, &mut sessOps, &mut flat)
+    let _st = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], sess.baseSpectral, noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps, &mut lookOps, &mut sessOps, &mut flat)
     let orig = stage.GetOrigin(&flat, prim, attr)
     return orig.has_val && orig.val.layer == "session" && orig.val.arc == stage.ArcKind.Override
 }
@@ -1215,11 +1402,12 @@ func StudioLoadTakeJson(sess: &mut StudioSession, takeJson: []u8, mut outBuf: []
     var newW = sess.width
     var newH = sess.height
     var newSpp = sess.samples
+    var hasSpectralField = false
     var newSpec = sess.useSpectral
     let wSpan = json.Field(takeJson, b"width")
     if wSpan.err == 0 {
         let wu = json.ReadU64(takeJson[wSpan.val.start..wSpan.val.end])
-        if wu.err != 0 || wu.val == 0 || (wu.val as usize) > SessionMaxW {
+        if wu.err != 0 || wu.val == 0 || wu.val > (SessionMaxW as u64) {
             return stCliWriteError(outBuf, "invalid_take", "invalid take width", "", 1)
         }
         newW = wu.val as usize
@@ -1227,18 +1415,25 @@ func StudioLoadTakeJson(sess: &mut StudioSession, takeJson: []u8, mut outBuf: []
     let hSpan = json.Field(takeJson, b"height")
     if hSpan.err == 0 {
         let hu = json.ReadU64(takeJson[hSpan.val.start..hSpan.val.end])
-        if hu.err != 0 || hu.val == 0 || (hu.val as usize) > SessionMaxH {
+        if hu.err != 0 || hu.val == 0 || hu.val > (SessionMaxH as u64) {
             return stCliWriteError(outBuf, "invalid_take", "invalid take height", "", 1)
         }
         newH = hu.val as usize
     }
+    guard newW * newH <= SessionMaxPixels else {
+        return stCliWriteError(outBuf, "invalid_take", "take pixel count exceeds limit", "", 1)
+    }
     let sSpan = json.Field(takeJson, b"samples")
     if sSpan.err == 0 {
         let su = json.ReadU64(takeJson[sSpan.val.start..sSpan.val.end])
-        if su.err != 0 || su.val == 0 {
+        if su.err != 0 {
             return stCliWriteError(outBuf, "invalid_take", "invalid take samples", "", 1)
         }
-        newSpp = su.val as u32
+        let checked = stCliCheckedSamplesU64(su.val)
+        guard checked.has_val else {
+            return stCliWriteError(outBuf, "out_of_range", "take samples out of range", "", 1)
+        }
+        newSpp = checked.val
     }
     let spSpan = json.Field(takeJson, b"spectral")
     if spSpan.err == 0 {
@@ -1246,6 +1441,7 @@ func StudioLoadTakeJson(sess: &mut StudioSession, takeJson: []u8, mut outBuf: []
         if sb.err != 0 {
             return stCliWriteError(outBuf, "invalid_take", "invalid take spectral flag", "", 1)
         }
+        hasSpectralField = true
         newSpec = sb.val.val
     }
     let ovSpan = json.Field(takeJson, b"overrides")
@@ -1302,34 +1498,70 @@ func StudioLoadTakeJson(sess: &mut StudioSession, takeJson: []u8, mut outBuf: []
         setItems[setCount] = tmpBuf[start..tmpUsed].as_str()
         setCount += 1
     }
-    // Validate all parsed overrides before mutating session state.
+    // Validate and stage ALL candidate overrides BEFORE mutating the session.
     var specs: [SessionMaxParams]stage.ParamSpec
     stCliBuildParamSpecs(&mut specs)
-    var checkOv: stage.ParsedOverride
+    var parsed: [SessionMaxOverrides]stage.ParsedOverride
     for i in 0..setCount {
-        let err = stage.ParseSetOverride(setItems[i], specs[..], &mut checkOv)
+        let err = stage.ParseSetOverride(setItems[i], specs[..], &mut parsed[i])
         if err != stage.OverrideErr.None {
             return stCliWriteError(outBuf, stCliOverrideErrName(err), "invalid override in take", setItems[i], 1)
         }
     }
-    let _cleared = stCliClearOverrides(sess)
+    var emptyEntries: [0]SessionOverrideEntry
+    var emptyPool: [0]u8
+    var cand: SessionOverrideStage
+    let stageErr = stCliStageOverrides(emptyEntries[..], emptyPool[..], parsed[0..setCount], &mut cand)
+    if stageErr.has_val {
+        return stCliWriteError(outBuf, "buffer_too_short", stageErr.val, "", 1)
+    }
+    let candBaseSpectral = if hasSpectralField {
+        newSpec
+    } else {
+        false
+    }
+    var noF: [0]stage.FloatSample
+    var noV: [0]stage.Vec3Sample
+    var noQ: [0]stage.QuatSample
+    var noRefs: [0]stage.ReferenceArc
+    var noVars: [0]stage.VariantSelect
+    var noInsts: [0]stage.InstanceBinding
+    var baseOps0: [16]stage.AttrOpinion
+    var lookOps0: [1]stage.AttrOpinion
+    var sessOps0: [SessionMaxOverrides]stage.AttrOpinion
+    var before: stage.FlatStage
+    let _b = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], sess.baseSpectral, noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps0, &mut lookOps0, &mut sessOps0, &mut before)
+    var baseOps1: [16]stage.AttrOpinion
+    var lookOps1: [1]stage.AttrOpinion
+    var sessOps1: [SessionMaxOverrides]stage.AttrOpinion
+    var after: stage.FlatStage
+    let st = stCliFlattenWith(cand.entries[0..cand.count], cand.pool[..], candBaseSpectral, noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps1, &mut lookOps1, &mut sessOps1, &mut after)
+    guard st == stage.StageStatus.Ok else {
+        return stCliWriteError(outBuf, "stage_error", "stage flatten failed for take", "", 1)
+    }
+    let dirty = stage.ComputeChanges(&before, &after)
+    var sceneCfg: SessionSceneConfig
+    stCliBuildSceneFromFlat(sess, &after, dirty, &mut sceneCfg)
+    // Commit atomically once candidate staging, flatten, and scene build succeed.
+    stCliCommitOverrides(sess, &cand, candBaseSpectral)
+    stCliCommitScene(sess, &sceneCfg, dirty)
     sess.width = newW
     sess.height = newH
     sess.samples = newSpp
-    sess.useSpectral = newSpec
-    if setCount == 0 {
-        var w = json.JsonInit(outBuf.len)
-        json.ObjBegin(&mut w, outBuf)
-        json.Key(&mut w, outBuf, b"ok")
-        json.BoolVal(&mut w, outBuf, true)
-        json.Key(&mut w, outBuf, b"loaded")
-        json.U64Val(&mut w, outBuf, 0)
-        json.Key(&mut w, outBuf, b"dirtyDomain")
-        json.U64Val(&mut w, outBuf, sess.lastDirtyDomain as u64)
-        json.ObjEnd(&mut w, outBuf)
-        return stCliFinishJson(&w, outBuf, true, 0, sess.lastDirtyDomain)
-    }
-    return stCliApplyOverrides(sess, setItems[0..setCount], outBuf)
+    var w = json.JsonInit(outBuf.len)
+    json.ObjBegin(&mut w, outBuf)
+    json.Key(&mut w, outBuf, b"ok")
+    json.BoolVal(&mut w, outBuf, true)
+    json.Key(&mut w, outBuf, b"loaded")
+    json.U64Val(&mut w, outBuf, setCount as u64)
+    json.Key(&mut w, outBuf, b"applied")
+    json.U64Val(&mut w, outBuf, setCount as u64)
+    json.Key(&mut w, outBuf, b"dirtyDomain")
+    json.U64Val(&mut w, outBuf, dirty as u64)
+    json.Key(&mut w, outBuf, b"dirtyDomains")
+    stCliWriteDirtyDomainsArr(&mut w, outBuf, dirty)
+    json.ObjEnd(&mut w, outBuf)
+    return stCliFinishJson(&w, outBuf, true, 0, dirty)
 }
 
 // Execute a unified Studio CLI command against a live StudioSession.
@@ -1399,7 +1631,6 @@ func StudioExecCommand(sess: &mut StudioSession, args: []str, mut outBuf: []mut 
         var width = sess.width
         var height = sess.height
         var samples = sess.samples
-        var spectral = sess.useSpectral
         var outputPath = ""
         var inlineSets: [SessionMaxOverrides]str
         var inlineCount: usize = 0
@@ -1416,17 +1647,25 @@ func StudioExecCommand(sess: &mut StudioSession, args: []str, mut outBuf: []mut 
                 height = rh
                 i += 2
             } else if a == "--samples" && i + 1 < args.len {
-                let spp = stCliParseUsize(args[i + 1])
-                guard spp.has_val && spp.val > 0 else {
-                    return stCliWriteError(outBuf, "syntax", "invalid --samples value", args[i + 1], 1)
+                let spp = StudioParseSamplesU32(args[i + 1])
+                guard spp.has_val else {
+                    return stCliWriteError(outBuf, "out_of_range", "invalid --samples value", args[i + 1], 1)
                 }
-                samples = spp.val as u32
+                samples = spp.val
                 i += 2
             } else if a == "--spectral" {
-                spectral = true
+                guard inlineCount < SessionMaxOverrides else {
+                    return stCliWriteError(outBuf, "overflow", "too many inline --set overrides", a, 1)
+                }
+                inlineSets[inlineCount] = "/Render/Settings.mode=spectral"
+                inlineCount += 1
                 i += 1
             } else if a == "--rgb" {
-                spectral = false
+                guard inlineCount < SessionMaxOverrides else {
+                    return stCliWriteError(outBuf, "overflow", "too many inline --set overrides", a, 1)
+                }
+                inlineSets[inlineCount] = "/Render/Settings.mode=rgb"
+                inlineCount += 1
                 i += 1
             } else if a == "--set" && i + 1 < args.len {
                 guard inlineCount < SessionMaxOverrides else {
@@ -1444,15 +1683,61 @@ func StudioExecCommand(sess: &mut StudioSession, args: []str, mut outBuf: []mut 
                 return stCliWriteError(outBuf, "unknown_flag", "unexpected argument for render", a, 1)
             }
         }
-        var dirty: u32 = 0
-        if inlineCount > 0 {
-            let setRes = stCliApplyOverrides(sess, inlineSets[0..inlineCount], outBuf)
-            if !setRes.ok {
-                return setRes
-            }
-            dirty = setRes.dirtyDomain
+        guard width > 0 && height > 0 && width <= SessionMaxW && height <= SessionMaxH && width * height <= SessionMaxPixels && samples > 0 && samples <= SessionMaxSamples else {
+            return stCliWriteError(outBuf, "out_of_range", "render size/samples out of range", "", 1)
         }
-        return stCliRender(sess, width, height, samples, spectral, outputPath, dirty, outBuf)
+        var noF: [0]stage.FloatSample
+        var noV: [0]stage.Vec3Sample
+        var noQ: [0]stage.QuatSample
+        var noRefs: [0]stage.ReferenceArc
+        var noVars: [0]stage.VariantSelect
+        var noInsts: [0]stage.InstanceBinding
+        var cand: SessionOverrideStage
+        var hasCandidate = false
+        var dirty: u32 = 0
+        var sceneCfg: SessionSceneConfig
+        if inlineCount > 0 {
+            var specs: [SessionMaxParams]stage.ParamSpec
+            stCliBuildParamSpecs(&mut specs)
+            var parsed: [SessionMaxOverrides]stage.ParsedOverride
+            for k in 0..inlineCount {
+                let err = stage.ParseSetOverride(inlineSets[k], specs[..], &mut parsed[k])
+                if err != stage.OverrideErr.None {
+                    return stCliWriteError(outBuf, stCliOverrideErrName(err), "invalid override", inlineSets[k], 1)
+                }
+            }
+            let stageErr = stCliStageOverrides(sess.overrides[0..sess.overrideCount], sess.strPool[..], parsed[0..inlineCount], &mut cand)
+            if stageErr.has_val {
+                return stCliWriteError(outBuf, "buffer_too_short", stageErr.val, "", 1)
+            }
+            var baseOps0: [16]stage.AttrOpinion
+            var lookOps0: [1]stage.AttrOpinion
+            var sessOps0: [SessionMaxOverrides]stage.AttrOpinion
+            var before: stage.FlatStage
+            let _b = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], sess.baseSpectral, noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps0, &mut lookOps0, &mut sessOps0, &mut before)
+            var baseOps1: [16]stage.AttrOpinion
+            var lookOps1: [1]stage.AttrOpinion
+            var sessOps1: [SessionMaxOverrides]stage.AttrOpinion
+            var after: stage.FlatStage
+            let st = stCliFlattenWith(cand.entries[0..cand.count], cand.pool[..], sess.baseSpectral, noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps1, &mut lookOps1, &mut sessOps1, &mut after)
+            guard st == stage.StageStatus.Ok else {
+                return stCliWriteError(outBuf, "stage_error", "stage flatten failed", "", 1)
+            }
+            dirty = stage.ComputeChanges(&before, &after)
+            stCliBuildSceneFromFlat(sess, &after, dirty, &mut sceneCfg)
+            hasCandidate = true
+        } else {
+            var baseOps: [16]stage.AttrOpinion
+            var lookOps: [1]stage.AttrOpinion
+            var sessOps: [SessionMaxOverrides]stage.AttrOpinion
+            var flat: stage.FlatStage
+            let st = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], sess.baseSpectral, noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps, &mut lookOps, &mut sessOps, &mut flat)
+            guard st == stage.StageStatus.Ok else {
+                return stCliWriteError(outBuf, "stage_error", "stage flatten failed", "", 1)
+            }
+            stCliBuildSceneFromFlat(sess, &flat, 0, &mut sceneCfg)
+        }
+        return stCliRenderTx(sess, width, height, samples, outputPath, hasCandidate, &cand, sess.baseSpectral, dirty, &sceneCfg, outBuf)
     }
     if cmd == "compare" {
         var thresh = imageqa.DefaultQaThresholds()

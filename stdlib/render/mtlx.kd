@@ -1,4 +1,4 @@
-// MaterialX 1.39 XML <-> OpenPBR 1.1.1 (std.selena.OpenPBRParams) interchange.
+// MaterialX 1.39.4 XML <-> OpenPBR 1.1.1 (std.selena.OpenPBRParams) interchange.
 // Zero heap allocation; reuses std.xml for strict XML 1.0 escaping, arbitrary
 // attribute order, and fail-closed syntax validation.
 pkg x.studio
@@ -12,8 +12,14 @@ import (
 
 const (
     mtlxByteZero: u8 = 48
+    mtlxByteNine: u8 = 57
     mtlxByteComma: u8 = 44
     mtlxByteDot: u8 = 46
+    mtlxByteQuote: u8 = 34
+    mtlxByteUpperA: u8 = 65
+    mtlxByteUpperZ: u8 = 90
+    mtlxByteLowerA: u8 = 97
+    mtlxByteLowerZ: u8 = 122
     mtlxByteLowerE: u8 = 101
     mtlxByteUpperE: u8 = 69
     mtlxByteUnderscore: u8 = 95
@@ -21,6 +27,7 @@ const (
     mtlxMaxName: usize = 256
     mtlxMaxVal: usize = 256
     mtlxMaxType: usize = 32
+    mtlxEdgeExtPrefix: str = "kuda_ext:specular_edge_tint="
 )
 
 enum MtlxErr {
@@ -30,6 +37,10 @@ enum MtlxErr {
     MissingNode,
     BadValue,
     UnknownInput,
+    InvalidName,
+    DuplicateInput,
+    UnsupportedFeature,
+    AmbiguousMaterial,
 }
 
 func mtlxCopyBytes(mut dst: []mut u8, src: []u8) -> usize ! MtlxErr {
@@ -42,9 +53,30 @@ func mtlxCopyBytes(mut dst: []mut u8, src: []u8) -> usize ! MtlxErr {
     return src.len
 }
 
+// MaterialX 1.39 identifier grammar: non-empty ASCII [A-Za-z_][A-Za-z0-9_]*.
+// Independent of XML attribute escaping (display labels belong in uiname).
+func mtlxIsValidIdent(name: []u8) -> bool {
+    if name.len == 0 {
+        return false
+    }
+    let c0 = name[0]
+    let startOk = (c0 >= mtlxByteUpperA && c0 <= mtlxByteUpperZ) || (c0 >= mtlxByteLowerA && c0 <= mtlxByteLowerZ) || c0 == mtlxByteUnderscore
+    if !startOk {
+        return false
+    }
+    for i in 1..name.len {
+        let c = name[i]
+        let ok = (c >= mtlxByteUpperA && c <= mtlxByteUpperZ) || (c >= mtlxByteLowerA && c <= mtlxByteLowerZ) || (c >= mtlxByteZero && c <= mtlxByteNine) || c == mtlxByteUnderscore
+        if !ok {
+            return false
+        }
+    }
+    return true
+}
+
 func mtlxMakeShaderName(matName: str, mut dst: []mut u8) -> []u8 ! MtlxErr {
-    guard matName.len > 0 else {
-        fail MtlxErr.BadValue
+    guard mtlxIsValidIdent(matName.bytes()) else {
+        fail MtlxErr.InvalidName
     }
     guard matName.len <= dst.len && 3 <= dst.len - matName.len else {
         fail MtlxErr.ShortBuffer
@@ -58,27 +90,57 @@ func mtlxMakeShaderName(matName: str, mut dst: []mut u8) -> []u8 ! MtlxErr {
     return dst[0..3 + matName.len]
 }
 
-func mtlxTrimFracZeros(buf: []u8) -> []u8 {
-    var dotIdx = buf.len
-    for i in 0..buf.len {
-        let c = buf[i]
+// Trim trailing fractional zeros in scientific notation produced with 17
+// significant digits (precision=16), and drop redundant e+00 / e-00 exponents.
+func mtlxTrimSci(src: []u8, mut out: []mut u8) -> []u8 ! MtlxErr {
+    var eIdx = src.len
+    var dotIdx = src.len
+    for i in 0..src.len {
+        let c = src[i]
         if c == mtlxByteLowerE || c == mtlxByteUpperE {
-            return buf
+            eIdx = i
+            break
         }
         if c == mtlxByteDot {
             dotIdx = i
         }
     }
-    if dotIdx == buf.len {
-        return buf
+    if eIdx == src.len {
+        let n = mtlxCopyBytes(out, src)?
+        return out[0..n]
     }
-    var end = buf.len
-    while end > dotIdx + 2 && buf[end - 1] == mtlxByteZero {
-        end -= 1
+    var mantEnd = eIdx
+    if dotIdx < eIdx {
+        while mantEnd > dotIdx + 2 && src[mantEnd - 1] == mtlxByteZero {
+            mantEnd -= 1
+        }
     }
-    return buf[0..end]
+    var expStart = eIdx + 1
+    if expStart < src.len && (src[expStart] == 43 || src[expStart] == 45) {
+        expStart += 1
+    }
+    var expZero = expStart < src.len
+    for i in expStart..src.len {
+        if src[i] != mtlxByteZero {
+            expZero = false
+            break
+        }
+    }
+    var n = mtlxCopyBytes(out, src[0..mantEnd])?
+    if !expZero {
+        let tail = src[eIdx..src.len]
+        guard tail.len <= out.len - n else {
+            fail MtlxErr.ShortBuffer
+        }
+        for i in 0..tail.len {
+            out[n + i] = tail[i]
+        }
+        n += tail.len
+    }
+    return out[0..n]
 }
 
+// Format f64 with 17 significant digits for full IEEE binary64 round-trip fidelity.
 func mtlxFormatFloat(v: f64, mut out: []mut u8) -> []u8 ! MtlxErr {
     guard mmath.IsFiniteF64(v) else {
         fail MtlxErr.BadValue
@@ -88,21 +150,16 @@ func mtlxFormatFloat(v: f64, mut out: []mut u8) -> []u8 ! MtlxErr {
     } else {
         v
     }
-    let av = math.abs(clean)
-    let useSci = av > 0.0 && (av < 1.0e-6 || av >= 1.0e9)
-    let prec: usize = if useSci {
-        12
-    } else {
-        9
+    if clean == 0.0 {
+        let n = mtlxCopyBytes(out, b"0.0")?
+        return out[0..n]
     }
-    let res = text.FormatF64(clean, prec, useSci, 0, 32, out)
+    var rawBuf: [64]u8
+    let res = text.FormatF64(clean, 16, true, 0, 32, rawBuf[..])
     guard res.has_val else {
         fail MtlxErr.ShortBuffer
     }
-    if useSci {
-        return res.val
-    }
-    return mtlxTrimFracZeros(res.val)
+    return mtlxTrimSci(res.val, out)
 }
 
 func mtlxFormatColor3(c: selena.Vec3, mut out: []mut u8) -> []u8 ! MtlxErr {
@@ -140,7 +197,7 @@ func mtlxEmitFloat(w: &mut xml.XmlBuf, name: []u8, v: f64) -> void ! MtlxErr {
 }
 
 func mtlxEmitColor3(w: &mut xml.XmlBuf, name: []u8, c: selena.Vec3) -> void ! MtlxErr {
-    var buf: [192]u8
+    var buf: [224]u8
     let val = mtlxFormatColor3(c, buf[..])?
     xml.Text(w, b"\n    ")
     xml.ElemBegin(w, b"input")
@@ -178,32 +235,45 @@ func mtlxFinishXml(w: &xml.XmlBuf) -> []u8 ! MtlxErr {
     fail MtlxErr.MalformedXml
 }
 
-// Emit a spec-compliant MaterialX 1.39 document containing an open_pbr_surface
-// shader node ("SR_<name>") bound to a surfacematerial ("<name>").
-func MtlxExportOpenPBR(name: str, p: &selena.OpenPBRParams, mut out: []mut u8) -> usize ! MtlxErr {
+// Emit a spec-compliant MaterialX 1.39.4 document containing strictly the 37
+// standard open_pbr_surface inputs on shader "SR_<name>" bound to a
+// surfacematerial "<name>" with optional XML-escaped display label `uiname`.
+// Kuda's nonstandard specularEdgeTint extension is emitted as an explicit
+// XML comment when non-default so <open_pbr_surface> remains schema-clean.
+func MtlxExportOpenPBRWithUIName(name: str, uiname: str, p: &selena.OpenPBRParams, mut out: []mut u8) -> usize ! MtlxErr {
     var srBuf: [mtlxMaxName]u8
     let srName = mtlxMakeShaderName(name, srBuf[..])?
-    var w = xml.XmlInit(out)
-    xml.Decl(&mut w)
+    let decl = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    var pos = mtlxCopyBytes(out, decl)?
+    let needEdge = p.specularEdgeTint.x != 1.0 || p.specularEdgeTint.y != 1.0 || p.specularEdgeTint.z != 1.0
+    if needEdge {
+        var edgeBuf: [224]u8
+        let edgeVal = mtlxFormatColor3(p.specularEdgeTint, edgeBuf[..])?
+        pos += mtlxCopyBytes(out[pos..], b"<!-- ")?
+        pos += mtlxCopyBytes(out[pos..], mtlxEdgeExtPrefix.bytes())?
+        pos += mtlxCopyBytes(out[pos..], b"\"")?
+        pos += mtlxCopyBytes(out[pos..], edgeVal)?
+        pos += mtlxCopyBytes(out[pos..], b"\" -->\n")?
+    }
+    var w = xml.XmlInit(out[pos..])
     xml.ElemBegin(&mut w, b"materialx")
     xml.Attr(&mut w, b"version", mtlxVersion.bytes())
     xml.Text(&mut w, b"\n  ")
     xml.ElemBegin(&mut w, b"open_pbr_surface")
     xml.Attr(&mut w, b"name", srName)
     xml.Attr(&mut w, b"type", b"surfaceshader")
-    // Base
+    // Base (4 inputs)
     mtlxEmitFloat(&mut w, b"base_weight", p.baseWeight)?
     mtlxEmitColor3(&mut w, b"base_color", p.baseColor)?
     mtlxEmitFloat(&mut w, b"base_diffuse_roughness", p.baseDiffuseRoughness)?
     mtlxEmitFloat(&mut w, b"base_metalness", p.baseMetalness)?
-    // Specular
+    // Specular (5 standard inputs; specular_edge_tint lives in extension comment)
     mtlxEmitFloat(&mut w, b"specular_weight", p.specularWeight)?
     mtlxEmitColor3(&mut w, b"specular_color", p.specularColor)?
     mtlxEmitFloat(&mut w, b"specular_roughness", p.specularRoughness)?
     mtlxEmitFloat(&mut w, b"specular_roughness_anisotropy", p.specularRoughnessAnisotropy)?
     mtlxEmitFloat(&mut w, b"specular_ior", p.specularIor)?
-    mtlxEmitColor3(&mut w, b"specular_edge_tint", p.specularEdgeTint)?
-    // Transmission
+    // Transmission (7 inputs)
     mtlxEmitFloat(&mut w, b"transmission_weight", p.transmissionWeight)?
     mtlxEmitColor3(&mut w, b"transmission_color", p.transmissionColor)?
     mtlxEmitFloat(&mut w, b"transmission_depth", p.transmissionDepth)?
@@ -211,31 +281,31 @@ func MtlxExportOpenPBR(name: str, p: &selena.OpenPBRParams, mut out: []mut u8) -
     mtlxEmitFloat(&mut w, b"transmission_scatter_anisotropy", p.transmissionScatterAnisotropy)?
     mtlxEmitFloat(&mut w, b"transmission_dispersion_scale", p.transmissionDispersionScale)?
     mtlxEmitFloat(&mut w, b"transmission_dispersion_abbe_number", p.transmissionDispersionAbbeNumber)?
-    // Subsurface
+    // Subsurface (5 inputs)
     mtlxEmitFloat(&mut w, b"subsurface_weight", p.subsurfaceWeight)?
     mtlxEmitColor3(&mut w, b"subsurface_color", p.subsurfaceColor)?
     mtlxEmitFloat(&mut w, b"subsurface_radius", p.subsurfaceRadius)?
     mtlxEmitColor3(&mut w, b"subsurface_radius_scale", p.subsurfaceRadiusScale)?
     mtlxEmitFloat(&mut w, b"subsurface_scatter_anisotropy", p.subsurfaceScatterAnisotropy)?
-    // Coat
+    // Coat (6 inputs)
     mtlxEmitFloat(&mut w, b"coat_weight", p.coatWeight)?
     mtlxEmitColor3(&mut w, b"coat_color", p.coatColor)?
     mtlxEmitFloat(&mut w, b"coat_roughness", p.coatRoughness)?
     mtlxEmitFloat(&mut w, b"coat_roughness_anisotropy", p.coatRoughnessAnisotropy)?
     mtlxEmitFloat(&mut w, b"coat_ior", p.coatIor)?
     mtlxEmitFloat(&mut w, b"coat_darkening", p.coatDarkening)?
-    // Fuzz
+    // Fuzz (3 inputs)
     mtlxEmitFloat(&mut w, b"fuzz_weight", p.fuzzWeight)?
     mtlxEmitColor3(&mut w, b"fuzz_color", p.fuzzColor)?
     mtlxEmitFloat(&mut w, b"fuzz_roughness", p.fuzzRoughness)?
-    // Thin film
+    // Thin film (3 inputs)
     mtlxEmitFloat(&mut w, b"thin_film_weight", p.thinFilmWeight)?
     mtlxEmitFloat(&mut w, b"thin_film_thickness", p.thinFilmThickness)?
     mtlxEmitFloat(&mut w, b"thin_film_ior", p.thinFilmIor)?
-    // Emission
+    // Emission (2 inputs)
     mtlxEmitFloat(&mut w, b"emission_luminance", p.emissionLuminance)?
     mtlxEmitColor3(&mut w, b"emission_color", p.emissionColor)?
-    // Geometry
+    // Geometry (2 inputs)
     mtlxEmitFloat(&mut w, b"geometry_opacity", p.geometryOpacity)?
     mtlxEmitBool(&mut w, b"geometry_thin_walled", p.geometryThinWalled)
     xml.Text(&mut w, b"\n  ")
@@ -244,6 +314,9 @@ func MtlxExportOpenPBR(name: str, p: &selena.OpenPBRParams, mut out: []mut u8) -
     xml.ElemBegin(&mut w, b"surfacematerial")
     xml.Attr(&mut w, b"name", name.bytes())
     xml.Attr(&mut w, b"type", b"material")
+    if uiname.len > 0 {
+        xml.Attr(&mut w, b"uiname", uiname.bytes())
+    }
     xml.Text(&mut w, b"\n    ")
     xml.ElemBegin(&mut w, b"input")
     xml.Attr(&mut w, b"name", b"surfaceshader")
@@ -255,7 +328,11 @@ func MtlxExportOpenPBR(name: str, p: &selena.OpenPBRParams, mut out: []mut u8) -
     xml.Text(&mut w, b"\n")
     xml.ElemEnd(&mut w, b"materialx")
     let res = mtlxFinishXml(&w)?
-    return res.len
+    return pos + res.len
+}
+
+func MtlxExportOpenPBR(name: str, p: &selena.OpenPBRParams, mut out: []mut u8) -> usize ! MtlxErr {
+    return MtlxExportOpenPBRWithUIName(name, "", p, out)
 }
 
 func mtlxNextTok(r: &mut xml.XmlReader) -> xml.XmlTok ! MtlxErr {
@@ -365,194 +442,261 @@ func mtlxIsWsOnly(raw: []u8) -> bool {
     return text.TrimAscii(raw).len == 0
 }
 
-func mtlxApplyInput(name: []u8, typ: []u8, val: []u8, mut out: &mut selena.OpenPBRParams) -> void ! MtlxErr {
+func mtlxMarkInput(mut seenMask: &mut u64, bitIdx: u32) -> void ! MtlxErr {
+    let bit = 1u64 << bitIdx
+    guard (*seenMask & bit) == 0u64 else {
+        fail MtlxErr.DuplicateInput
+    }
+    * seenMask |= bit
+}
+
+func mtlxIsStdGeomInput(n: str) -> bool {
+    return n == "geometry_normal" || n == "geometry_coat_normal" || n == "geometry_tangent" || n == "geometry_coat_tangent"
+}
+
+func mtlxParseEdgeExtComment(raw: []u8) -> (bool, selena.Vec3) ! MtlxErr {
+    let trimmed = text.TrimAscii(raw)
+    let pfx = mtlxEdgeExtPrefix.bytes()
+    if trimmed.len < pfx.len {
+        return (false, selena.Vec3.{})
+    }
+    for i in 0..pfx.len {
+        if trimmed[i] != pfx[i] {
+            return (false, selena.Vec3.{})
+        }
+    }
+    let rest = trimmed[pfx.len..trimmed.len]
+    guard rest.len >= 2 && rest[0] == mtlxByteQuote && rest[rest.len - 1] == mtlxByteQuote else {
+        fail MtlxErr.BadValue
+    }
+    let c = mtlxParseColor3Strict(rest[1..rest.len - 1])?
+    return (true, c)
+}
+
+func mtlxApplyInput(name: []u8, typ: []u8, val: []u8, mut seenMask: &mut u64, mut out: &mut selena.OpenPBRParams) -> void ! MtlxErr {
     let n = name.as_str()
+    if mtlxIsStdGeomInput(n) {
+        mtlxRequireType(typ, b"vector3")?
+        fail MtlxErr.UnsupportedFeature
+    }
     if n == "base_weight" {
+        mtlxMarkInput(seenMask, 0)?
         mtlxRequireType(typ, b"float")?
         out.baseWeight = mtlxParseFloatStrict(val)?
         return
     }
     if n == "base_color" {
+        mtlxMarkInput(seenMask, 1)?
         mtlxRequireType(typ, b"color3")?
         out.baseColor = mtlxParseColor3Strict(val)?
         return
     }
     if n == "base_diffuse_roughness" {
+        mtlxMarkInput(seenMask, 2)?
         mtlxRequireType(typ, b"float")?
         out.baseDiffuseRoughness = mtlxParseFloatStrict(val)?
         return
     }
     if n == "base_metalness" {
+        mtlxMarkInput(seenMask, 3)?
         mtlxRequireType(typ, b"float")?
         out.baseMetalness = mtlxParseFloatStrict(val)?
         return
     }
     if n == "specular_weight" {
+        mtlxMarkInput(seenMask, 4)?
         mtlxRequireType(typ, b"float")?
         out.specularWeight = mtlxParseFloatStrict(val)?
         return
     }
     if n == "specular_color" {
+        mtlxMarkInput(seenMask, 5)?
         mtlxRequireType(typ, b"color3")?
         out.specularColor = mtlxParseColor3Strict(val)?
         return
     }
     if n == "specular_roughness" {
+        mtlxMarkInput(seenMask, 6)?
         mtlxRequireType(typ, b"float")?
         out.specularRoughness = mtlxParseFloatStrict(val)?
         return
     }
     if n == "specular_roughness_anisotropy" {
+        mtlxMarkInput(seenMask, 7)?
         mtlxRequireType(typ, b"float")?
         out.specularRoughnessAnisotropy = mtlxParseFloatStrict(val)?
         return
     }
     if n == "specular_ior" {
+        mtlxMarkInput(seenMask, 8)?
         mtlxRequireType(typ, b"float")?
         out.specularIor = mtlxParseFloatStrict(val)?
         return
     }
-    if n == "specular_edge_tint" {
-        mtlxRequireType(typ, b"color3")?
-        out.specularEdgeTint = mtlxParseColor3Strict(val)?
-        return
-    }
     if n == "transmission_weight" {
+        mtlxMarkInput(seenMask, 9)?
         mtlxRequireType(typ, b"float")?
         out.transmissionWeight = mtlxParseFloatStrict(val)?
         return
     }
     if n == "transmission_color" {
+        mtlxMarkInput(seenMask, 10)?
         mtlxRequireType(typ, b"color3")?
         out.transmissionColor = mtlxParseColor3Strict(val)?
         return
     }
     if n == "transmission_depth" {
+        mtlxMarkInput(seenMask, 11)?
         mtlxRequireType(typ, b"float")?
         out.transmissionDepth = mtlxParseFloatStrict(val)?
         return
     }
     if n == "transmission_scatter" {
+        mtlxMarkInput(seenMask, 12)?
         mtlxRequireType(typ, b"color3")?
         out.transmissionScatter = mtlxParseColor3Strict(val)?
         return
     }
     if n == "transmission_scatter_anisotropy" {
+        mtlxMarkInput(seenMask, 13)?
         mtlxRequireType(typ, b"float")?
         out.transmissionScatterAnisotropy = mtlxParseFloatStrict(val)?
         return
     }
     if n == "transmission_dispersion_scale" {
+        mtlxMarkInput(seenMask, 14)?
         mtlxRequireType(typ, b"float")?
         out.transmissionDispersionScale = mtlxParseFloatStrict(val)?
         return
     }
     if n == "transmission_dispersion_abbe_number" {
+        mtlxMarkInput(seenMask, 15)?
         mtlxRequireType(typ, b"float")?
         out.transmissionDispersionAbbeNumber = mtlxParseFloatStrict(val)?
         return
     }
     if n == "subsurface_weight" {
+        mtlxMarkInput(seenMask, 16)?
         mtlxRequireType(typ, b"float")?
         out.subsurfaceWeight = mtlxParseFloatStrict(val)?
         return
     }
     if n == "subsurface_color" {
+        mtlxMarkInput(seenMask, 17)?
         mtlxRequireType(typ, b"color3")?
         out.subsurfaceColor = mtlxParseColor3Strict(val)?
         return
     }
     if n == "subsurface_radius" {
+        mtlxMarkInput(seenMask, 18)?
         mtlxRequireType(typ, b"float")?
         out.subsurfaceRadius = mtlxParseFloatStrict(val)?
         return
     }
     if n == "subsurface_radius_scale" {
+        mtlxMarkInput(seenMask, 19)?
         mtlxRequireType(typ, b"color3")?
         out.subsurfaceRadiusScale = mtlxParseColor3Strict(val)?
         return
     }
     if n == "subsurface_scatter_anisotropy" {
+        mtlxMarkInput(seenMask, 20)?
         mtlxRequireType(typ, b"float")?
         out.subsurfaceScatterAnisotropy = mtlxParseFloatStrict(val)?
         return
     }
     if n == "coat_weight" {
+        mtlxMarkInput(seenMask, 21)?
         mtlxRequireType(typ, b"float")?
         out.coatWeight = mtlxParseFloatStrict(val)?
         return
     }
     if n == "coat_color" {
+        mtlxMarkInput(seenMask, 22)?
         mtlxRequireType(typ, b"color3")?
         out.coatColor = mtlxParseColor3Strict(val)?
         return
     }
     if n == "coat_roughness" {
+        mtlxMarkInput(seenMask, 23)?
         mtlxRequireType(typ, b"float")?
         out.coatRoughness = mtlxParseFloatStrict(val)?
         return
     }
     if n == "coat_roughness_anisotropy" {
+        mtlxMarkInput(seenMask, 24)?
         mtlxRequireType(typ, b"float")?
         out.coatRoughnessAnisotropy = mtlxParseFloatStrict(val)?
         return
     }
     if n == "coat_ior" {
+        mtlxMarkInput(seenMask, 25)?
         mtlxRequireType(typ, b"float")?
         out.coatIor = mtlxParseFloatStrict(val)?
         return
     }
     if n == "coat_darkening" {
+        mtlxMarkInput(seenMask, 26)?
         mtlxRequireType(typ, b"float")?
         out.coatDarkening = mtlxParseFloatStrict(val)?
         return
     }
     if n == "fuzz_weight" {
+        mtlxMarkInput(seenMask, 27)?
         mtlxRequireType(typ, b"float")?
         out.fuzzWeight = mtlxParseFloatStrict(val)?
         return
     }
     if n == "fuzz_color" {
+        mtlxMarkInput(seenMask, 28)?
         mtlxRequireType(typ, b"color3")?
         out.fuzzColor = mtlxParseColor3Strict(val)?
         return
     }
     if n == "fuzz_roughness" {
+        mtlxMarkInput(seenMask, 29)?
         mtlxRequireType(typ, b"float")?
         out.fuzzRoughness = mtlxParseFloatStrict(val)?
         return
     }
     if n == "thin_film_weight" {
+        mtlxMarkInput(seenMask, 30)?
         mtlxRequireType(typ, b"float")?
         out.thinFilmWeight = mtlxParseFloatStrict(val)?
         return
     }
     if n == "thin_film_thickness" {
+        mtlxMarkInput(seenMask, 31)?
         mtlxRequireType(typ, b"float")?
         out.thinFilmThickness = mtlxParseFloatStrict(val)?
         return
     }
     if n == "thin_film_ior" {
+        mtlxMarkInput(seenMask, 32)?
         mtlxRequireType(typ, b"float")?
         out.thinFilmIor = mtlxParseFloatStrict(val)?
         return
     }
     if n == "emission_luminance" {
+        mtlxMarkInput(seenMask, 33)?
         mtlxRequireType(typ, b"float")?
         out.emissionLuminance = mtlxParseFloatStrict(val)?
         return
     }
     if n == "emission_color" {
+        mtlxMarkInput(seenMask, 34)?
         mtlxRequireType(typ, b"color3")?
         out.emissionColor = mtlxParseColor3Strict(val)?
         return
     }
     if n == "geometry_opacity" {
+        mtlxMarkInput(seenMask, 35)?
         mtlxRequireType(typ, b"float")?
         out.geometryOpacity = mtlxParseFloatStrict(val)?
         return
     }
     if n == "geometry_thin_walled" {
+        mtlxMarkInput(seenMask, 36)?
         mtlxRequireType(typ, b"boolean")?
         out.geometryThinWalled = mtlxParseBoolStrict(val)?
         return
@@ -560,16 +704,21 @@ func mtlxApplyInput(name: []u8, typ: []u8, val: []u8, mut out: &mut selena.OpenP
     fail MtlxErr.UnknownInput
 }
 
-// Parse a MaterialX 1.39 document into an OpenPBRParams struct and material name.
-// Fails closed on malformed XML, wrong MaterialX version, missing open_pbr_surface
-// node, unknown inputs, or invalid numeric/vector/boolean values.
-func MtlxImportOpenPBR(xmlBytes: []u8, mut outName: []mut u8, mut outNameLen: &mut usize, mut out: &mut selena.OpenPBRParams) -> void ! MtlxErr {
+// Parse a MaterialX 1.39.4 document into an OpenPBRParams struct, validated
+// MaterialX material identifier, and optional XML-decoded uiname label.
+// Fails closed on malformed XML, wrong MaterialX version, invalid identifiers,
+// missing/ambiguous/disconnected material bindings, duplicate inputs, standard
+// unsupported geometry inputs, nonstandard inputs, or invalid values.
+func MtlxImportOpenPBRWithUIName(xmlBytes: []u8, mut outName: []mut u8, mut outNameLen: &mut usize, mut outUIName: []mut u8, mut outUINameLen: &mut usize, mut out: &mut selena.OpenPBRParams) -> void ! MtlxErr {
     var parsed = selena.DefaultOpenPBR()
     var r = xml.NewXmlReader(xmlBytes)
     var depth: usize
     var seenRoot = false
     var seenShader = false
     var seenMaterial = false
+    var seenBound = false
+    var seenEdgeExt = false
+    var seenInputs: u64 = 0
     var inShader = false
     var shaderDepth: usize
     var inMaterial = false
@@ -578,6 +727,8 @@ func MtlxImportOpenPBR(xmlBytes: []u8, mut outName: []mut u8, mut outNameLen: &m
     var shaderNameLen: usize
     var matNameBuf: [mtlxMaxName]u8
     var matNameLen: usize
+    var uiNameBuf: [mtlxMaxName]u8
+    var uiNameLen: usize
     var boundBuf: [mtlxMaxName]u8
     var boundLen: usize
     var verBuf: [mtlxMaxType]u8
@@ -590,7 +741,18 @@ func MtlxImportOpenPBR(xmlBytes: []u8, mut outName: []mut u8, mut outNameLen: &m
         if tok.kind == xml.XmlKind.EOF {
             break
         }
-        if tok.kind == xml.XmlKind.Decl || tok.kind == xml.XmlKind.Comment || tok.kind == xml.XmlKind.PI {
+        if tok.kind == xml.XmlKind.Decl || tok.kind == xml.XmlKind.PI {
+            continue
+        }
+        if tok.kind == xml.XmlKind.Comment {
+            let (isExt, edgeColor) = mtlxParseEdgeExtComment(tok.value)?
+            if isExt {
+                guard !seenEdgeExt else {
+                    fail MtlxErr.DuplicateInput
+                }
+                seenEdgeExt = true
+                parsed.specularEdgeTint = edgeColor
+            }
             continue
         }
         if tok.kind == xml.XmlKind.Text || tok.kind == xml.XmlKind.CData {
@@ -629,6 +791,9 @@ func MtlxImportOpenPBR(xmlBytes: []u8, mut outName: []mut u8, mut outNameLen: &m
                     break
                 }
                 if a.name == b"version" {
+                    guard !hasVer else {
+                        fail MtlxErr.MalformedXml
+                    }
                     let v = mtlxUnescape(a.value, verBuf[..])?
                     verLen = v.len
                     hasVer = true
@@ -642,8 +807,9 @@ func MtlxImportOpenPBR(xmlBytes: []u8, mut outName: []mut u8, mut outNameLen: &m
         }
         if elemDepth == 2 && tok.name == b"open_pbr_surface" {
             guard !seenShader else {
-                fail MtlxErr.MalformedXml
+                fail MtlxErr.AmbiguousMaterial
             }
+            var hasName = false
             var hasType = false
             var typeLen: usize
             shaderNameLen = 0
@@ -653,13 +819,23 @@ func MtlxImportOpenPBR(xmlBytes: []u8, mut outName: []mut u8, mut outNameLen: &m
                     break
                 }
                 if a.name == b"name" {
+                    guard !hasName else {
+                        fail MtlxErr.MalformedXml
+                    }
                     let s = mtlxUnescape(a.value, shaderNameBuf[..])?
                     shaderNameLen = s.len
+                    hasName = true
                 } else if a.name == b"type" {
+                    guard !hasType else {
+                        fail MtlxErr.MalformedXml
+                    }
                     let t = mtlxUnescape(a.value, typeBuf[..])?
                     typeLen = t.len
                     hasType = true
                 }
+            }
+            guard hasName && mtlxIsValidIdent(shaderNameBuf[0..shaderNameLen]) else {
+                fail MtlxErr.InvalidName
             }
             if hasType {
                 mtlxRequireType(typeBuf[0..typeLen], b"surfaceshader")?
@@ -672,22 +848,45 @@ func MtlxImportOpenPBR(xmlBytes: []u8, mut outName: []mut u8, mut outNameLen: &m
             continue
         }
         if elemDepth == 2 && tok.name == b"surfacematerial" {
+            guard !seenMaterial else {
+                fail MtlxErr.AmbiguousMaterial
+            }
+            var hasName = false
             var hasType = false
+            var hasUIName = false
             var typeLen: usize
             matNameLen = 0
+            uiNameLen = 0
             while true {
                 let a = mtlxNextAttr(&mut r)?
                 if a.name.len == 0 {
                     break
                 }
                 if a.name == b"name" {
+                    guard !hasName else {
+                        fail MtlxErr.MalformedXml
+                    }
                     let s = mtlxUnescape(a.value, matNameBuf[..])?
                     matNameLen = s.len
+                    hasName = true
                 } else if a.name == b"type" {
+                    guard !hasType else {
+                        fail MtlxErr.MalformedXml
+                    }
                     let t = mtlxUnescape(a.value, typeBuf[..])?
                     typeLen = t.len
                     hasType = true
+                } else if a.name == b"uiname" {
+                    guard !hasUIName else {
+                        fail MtlxErr.MalformedXml
+                    }
+                    let u = mtlxUnescape(a.value, uiNameBuf[..])?
+                    uiNameLen = u.len
+                    hasUIName = true
                 }
+            }
+            guard hasName && mtlxIsValidIdent(matNameBuf[0..matNameLen]) else {
+                fail MtlxErr.InvalidName
             }
             if hasType {
                 mtlxRequireType(typeBuf[0..typeLen], b"material")?
@@ -709,29 +908,53 @@ func MtlxImportOpenPBR(xmlBytes: []u8, mut outName: []mut u8, mut outNameLen: &m
             var typeLen: usize
             var hasVal = false
             var valLen: usize
+            var hasNode = false
             while true {
                 let a = mtlxNextAttr(&mut r)?
                 if a.name.len == 0 {
                     break
                 }
                 if a.name == b"name" {
+                    guard !hasName else {
+                        fail MtlxErr.MalformedXml
+                    }
                     let s = mtlxUnescape(a.value, nameBuf[..])?
                     nameLen = s.len
                     hasName = true
                 } else if a.name == b"type" {
+                    guard !hasType else {
+                        fail MtlxErr.MalformedXml
+                    }
                     let t = mtlxUnescape(a.value, typeBuf[..])?
                     typeLen = t.len
                     hasType = true
                 } else if a.name == b"value" {
+                    guard !hasVal else {
+                        fail MtlxErr.MalformedXml
+                    }
                     let v = mtlxUnescape(a.value, valBuf[..])?
                     valLen = v.len
                     hasVal = true
+                } else if a.name == b"nodename" {
+                    guard !hasNode else {
+                        fail MtlxErr.MalformedXml
+                    }
+                    let _nd = mtlxUnescape(a.value, nodeRefBuf[..])?
+                    hasNode = true
                 }
             }
-            guard hasName && hasType && hasVal else {
+            guard hasName && hasType else {
                 fail MtlxErr.BadValue
             }
-            mtlxApplyInput(nameBuf[0..nameLen], typeBuf[0..typeLen], valBuf[0..valLen], &mut parsed)?
+            let inName = nameBuf[0..nameLen]
+            if mtlxIsStdGeomInput(inName.as_str()) {
+                mtlxRequireType(typeBuf[0..typeLen], b"vector3")?
+                fail MtlxErr.UnsupportedFeature
+            }
+            guard hasVal && !hasNode else {
+                fail MtlxErr.BadValue
+            }
+            mtlxApplyInput(inName, typeBuf[0..typeLen], valBuf[0..valLen], &mut seenInputs, &mut parsed)?
             continue
         }
         if inMaterial && elemDepth == materialDepth + 1 {
@@ -748,26 +971,40 @@ func MtlxImportOpenPBR(xmlBytes: []u8, mut outName: []mut u8, mut outNameLen: &m
                         break
                     }
                     if a.name == b"name" {
+                        guard !hasName else {
+                            fail MtlxErr.MalformedXml
+                        }
                         let s = mtlxUnescape(a.value, nameBuf[..])?
                         nameLen = s.len
                         hasName = true
                     } else if a.name == b"type" {
+                        guard !hasType else {
+                            fail MtlxErr.MalformedXml
+                        }
                         let t = mtlxUnescape(a.value, typeBuf[..])?
                         typeLen = t.len
                         hasType = true
                     } else if a.name == b"nodename" {
+                        guard !hasNode else {
+                            fail MtlxErr.MalformedXml
+                        }
                         let nd = mtlxUnescape(a.value, nodeRefBuf[..])?
                         nodeLen = nd.len
                         hasNode = true
                     }
                 }
                 if hasName && nameBuf[0..nameLen] == b"surfaceshader" {
+                    guard !seenBound else {
+                        fail MtlxErr.DuplicateInput
+                    }
                     if hasType {
                         mtlxRequireType(typeBuf[0..typeLen], b"surfaceshader")?
                     }
-                    if hasNode {
-                        boundLen = mtlxCopyBytes(boundBuf[..], nodeRefBuf[0..nodeLen])?
+                    guard hasNode && mtlxIsValidIdent(nodeRefBuf[0..nodeLen]) else {
+                        fail MtlxErr.InvalidName
                     }
+                    boundLen = mtlxCopyBytes(boundBuf[..], nodeRefBuf[0..nodeLen])?
+                    seenBound = true
                 }
             }
             continue
@@ -775,24 +1012,21 @@ func MtlxImportOpenPBR(xmlBytes: []u8, mut outName: []mut u8, mut outNameLen: &m
         // Drain attributes on ignored elements.
         while mtlxNextAttr(&mut r)?.name.len > 0 {}
     }
-    guard seenRoot && seenShader else {
+    guard seenRoot && seenShader && seenMaterial && seenBound else {
         fail MtlxErr.MissingNode
     }
-    if seenMaterial && boundLen > 0 && shaderNameLen > 0 {
-        guard boundBuf[0..boundLen] == shaderNameBuf[0..shaderNameLen] else {
-            fail MtlxErr.MissingNode
-        }
+    guard boundBuf[0..boundLen] == shaderNameBuf[0..shaderNameLen] else {
+        fail MtlxErr.MissingNode
     }
-    var chosen = matNameBuf[0..matNameLen]
-    if chosen.len == 0 {
-        let sn = shaderNameBuf[0..shaderNameLen]
-        if sn.len > 3 && sn[0] == 83 && sn[1] == 82 && sn[2] == mtlxByteUnderscore {
-            chosen = sn[3..sn.len]
-        } else {
-            chosen = sn
-        }
-    }
-    let copied = mtlxCopyBytes(outName, chosen)?
+    let copied = mtlxCopyBytes(outName, matNameBuf[0..matNameLen])?
+    let uiCopied = mtlxCopyBytes(outUIName, uiNameBuf[0..uiNameLen])?
     * outNameLen = copied
+    * outUINameLen = uiCopied
     * out = parsed
+}
+
+func MtlxImportOpenPBR(xmlBytes: []u8, mut outName: []mut u8, mut outNameLen: &mut usize, mut out: &mut selena.OpenPBRParams) -> void ! MtlxErr {
+    var uiBuf: [mtlxMaxName]u8
+    var uiLen: usize
+    MtlxImportOpenPBRWithUIName(xmlBytes, outName, outNameLen, uiBuf[..], &mut uiLen, out)?
 }

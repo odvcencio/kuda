@@ -6,13 +6,20 @@
 // Stages a temporary kuda.toml project with the real source files under an
 // ordinary `kuda build` so @assert_fact(allocates == none) is enforced, then
 // verifies:
-//   1. ReSTIR DI over a 64-light scene matches exact analytic ground truth (< 3% rel error).
-//   2. ReSTIR DI cuts variance by >= 4x vs 1-spp naive uniform single-light sampling.
-//   3. Temporal disocclusion rejection resets cleanly on depth jump, normal flip, and objectId change.
-//   4. Temporal history confidence clamping bounds M by maxM + curr.m.
-//   5. ReSTIR GI Jacobian shift factor matches analytic closed form to machine precision.
-//   6. Unbiased ResMerge combines pairwise-MIS reservoirs accurately for both DI and GI.
-//   7. Spatial reuse reduces error/variance while preserving unbiased expectation.
+//   1. ReSTIR DI over 64 real disk emitters matches independent polar-quadrature
+//      ground truth (< 3% rel error), beats 1-spp naive by >= 4x variance
+//      reduction, and compares against a matched-budget baseline.
+//   2. Near-field unit-radius disk at unit distance yields exact 0.5 (not 1.0),
+//      and quad emitter sampling matches independent 2D quadrature.
+//   3. Temporal disocclusion rejects depth jump, normal flip, objectId change,
+//      NaN/Inf/negative depths; clamps M to maxM + curr.m; immediately drops
+//      stale radiance when a light switches off, changes intensity, or is removed.
+//   4. Symmetric Jacobian reciprocity holds (fwd * rev == 1 or both 0) across
+//      distance (including 4e6 extremes) and grazing-angle extremes.
+//   5. Area-measure GI ResMerge and RestirSpatialPass match independent analytic
+//      radiance (ratio 1.0, no double-counted Jacobian) and patch MC integral (< 1%).
+//   6. 20-round temporal+spatial feedback stays strictly bounded with zero u32
+//      overflow, and overflowing wSum / finalized W produce finite 0.0 weights.
 var pool: [1048576]u8
 
 var used: usize
@@ -118,7 +125,29 @@ func writeText(path: str, text: str) -> bool uses /fs:rw {
     return true
 }
 
+func makeTempDir() -> str uses /proc:exec, /io/stdout:wo {
+    let mk = ["-d", "-t", "kuda-restir.XXXXXXXX"]
+    var buf: [4096]u8
+    var n: usize
+    let made = proc.run("/usr/bin/mktemp", mk, b"", buf, &mut n, 5000)
+    if made.err != 0 || made.val != 0 || n <= 1 || buf[n - 1] != 10 {
+        println("FAIL: mktemp failed err={} rc={}", made.err, made.val)
+        return ""
+    }
+    let start = used
+    let len = n - 1
+    assert(len <= pool.len - used, "path pool full")
+    for i in 0..len {
+        pool[start + i] = buf[i]
+    }
+    used = start + len
+    return pool[start..used].as_str()
+}
+
 func cleanupTemp(dir: str) uses /fs:rw {
+    if dir.len == 0 {
+        return
+    }
     fs.unlink(cat(dir, "/restir_runner"))
     fs.unlink(cat(dir, "/proj/sel/subdivision.kd"))
     fs.unlink(cat(dir, "/proj/studio/restir.kd"))
@@ -135,16 +164,22 @@ func runnerSrcPartA() -> str {
 pkg main
 
 import (
+    std.math as smath
     restirtest.sel
     restirtest.studio
 )
 
 const (
     NumLights: usize = 64
-    Trials: usize = 256
+    Trials: usize = 1024
     InitCandidates: u32 = 16
+    MatchedBudget: usize = 128
     Pi: f64 = 3.141592653589793
 )
+
+func vAdd(a: sel.Vec3, b: sel.Vec3) -> sel.Vec3 {
+    return sel.Vec3.{ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
 
 func vSub(a: sel.Vec3, b: sel.Vec3) -> sel.Vec3 {
     return sel.Vec3.{ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
@@ -184,8 +219,8 @@ func rand01(seed: u32) -> f64 {
     return (hash32(seed) as f64) * 2.3283064365386963e-10
 }
 
-// Build a 64-light studio rig with high dynamic range (3 bright key lights +
-// 61 dimmer fill/practical lights) where naive 1-spp sampling has high variance.
+// Build a 64-light studio rig with real disk emitters (high dynamic range:
+// 3 bright key lights + 61 dimmer fill/practical lights).
 func buildRig(lights: &mut [NumLights]studio.RestirLight) {
     for i in 0..NumLights {
         let row = (i / 8) as f64
@@ -208,12 +243,13 @@ func buildRig(lights: &mut [NumLights]studio.RestirLight) {
         } else {
             0.25
         }
-        lights[i] = studio.RestirLight.{ pos: sel.Vec3.{ x: x, y: y, z: z }, normal: sel.Vec3.{ y: -1.0 }, radiance: rad, area: area }
+        let radius = math.sqrt(area / Pi)
+        lights[i] = studio.RestirLight.{ lightId: (i + 1) as u32, revision: 1u32, shape: studio.LightShapeDisk, pos: sel.Vec3.{ x: x, y: y, z: z }, normal: sel.Vec3.{ y: -1.0 }, tangent: sel.Vec3.{ x: 1.0 }, bitangent: sel.Vec3.{ z: 1.0 }, radiance: rad, area: area, radius: radius }
     }
 }
 
-func analyticLightContrib(surf: &studio.RestirSurface, l: &studio.RestirLight) -> sel.Vec3 {
-    let toL = vSub(l.pos, surf.pos)
+func pointContrib(surf: &studio.RestirSurface, lPos: sel.Vec3, lNormal: sel.Vec3, lRad: sel.Vec3) -> sel.Vec3 {
+    let toL = vSub(lPos, surf.pos)
     let d2 = vLen2(toL)
     if d2 <= 1.0e-12 {
         return sel.Vec3.{  }
@@ -221,23 +257,69 @@ func analyticLightContrib(surf: &studio.RestirSurface, l: &studio.RestirLight) -
     let d = math.sqrt(d2)
     let wi = vScale(toL, 1.0 / d)
     let cosS = vDot(surf.normal, wi)
-    let cosL = vDot(l.normal, vScale(wi, -1.0))
+    let cosL = vDot(lNormal, vScale(wi, -1.0))
     if cosS <= 0.0 || cosL <= 0.0 {
         return sel.Vec3.{  }
     }
     let g = (cosS * cosL) / d2
-    return vScale(vMul(surf.albedo, l.radiance), (1.0 / Pi) * g * l.area)
+    return vScale(vMul(surf.albedo, lRad), (1.0 / Pi) * g)
+}
+
+// Independent polar midpoint quadrature over a disk emitter (does not reuse
+// studio sampling code or the point-light approximation).
+func diskQuadrature(surf: &studio.RestirSurface, l: &studio.RestirLight, nR: usize, nT: usize) -> sel.Vec3 {
+    let area = Pi * l.radius * l.radius
+    let dA = area / ((nR * nT) as f64)
+    var sum = sel.Vec3.{  }
+    for ir in 0..nR {
+        let u = ((ir as f64) + 0.5) / (nR as f64)
+        let r = l.radius * math.sqrt(u)
+        for it in 0..nT {
+            let phi = 2.0 * Pi * (((it as f64) + 0.5) / (nT as f64))
+            let sc = smath.SinCosF64(phi)
+            let p = sel.Vec3.{ x: l.pos.x + r * sc.cos, y: l.pos.y, z: l.pos.z + r * sc.sin }
+            let c = pointContrib(surf, p, l.normal, l.radiance)
+            sum.x += c.x * dA
+            sum.y += c.y * dA
+            sum.z += c.z * dA
+        }
+    }
+    return sum
+}
+
+func quadQuadrature(surf: &studio.RestirSurface, l: &studio.RestirLight, nU: usize, nV: usize) -> sel.Vec3 {
+    let area = studio.RestirLightArea(l)
+    let dA = area / ((nU * nV) as f64)
+    var sum = sel.Vec3.{  }
+    for iu in 0..nU {
+        let su = 2.0 * (((iu as f64) + 0.5) / (nU as f64)) - 1.0
+        for iv in 0..nV {
+            let sv = 2.0 * (((iv as f64) + 0.5) / (nV as f64)) - 1.0
+            let p = vAdd(l.pos, vAdd(vScale(l.tangent, su), vScale(l.bitangent, sv)))
+            let c = pointContrib(surf, p, l.normal, l.radiance)
+            sum.x += c.x * dA
+            sum.y += c.y * dA
+            sum.z += c.z * dA
+        }
+    }
+    return sum
 }
 
 func analyticTruth(surf: &studio.RestirSurface, lights: []studio.RestirLight) -> sel.Vec3 {
     var sum = sel.Vec3.{  }
     for i in 0..lights.len {
-        let c = analyticLightContrib(surf, &lights[i])
+        let c = diskQuadrature(surf, &lights[i], 12, 24)
         sum.x += c.x
         sum.y += c.y
         sum.z += c.z
     }
     return sum
+}
+
+func sampleDiskUniformDirect(l: &studio.RestirLight, u1: f64, u2: f64) -> sel.Vec3 {
+    let r = l.radius * math.sqrt(u1)
+    let sc = smath.SinCosF64(2.0 * Pi * u2)
+    return sel.Vec3.{ x: l.pos.x + r * sc.cos, y: l.pos.y, z: l.pos.z + r * sc.sin }
 }
 """
 }
@@ -254,9 +336,10 @@ func testDi64Lights() -> bool uses /io/stdout:wo, /io/stderr:wo {
         eprintln("FAIL analytic truth luminance is zero")
         return false
     }
-    // Compare 1-spp naive uniform single-light sampling vs ReSTIR DI (initial + temporal + spatial).
     var naiveSum = 0.0
     var naiveSq = 0.0
+    var matchedSum = 0.0
+    var matchedSq = 0.0
     var risSum = 0.0
     var risSq = 0.0
     var restirSum = 0.0
@@ -264,30 +347,51 @@ func testDi64Lights() -> bool uses /io/stdout:wo, /io/stderr:wo {
     var restirRgb = sel.Vec3.{  }
     let nF = NumLights as f64
     let tF = Trials as f64
+    let bF = MatchedBudget as f64
     for t in 0..Trials {
-        let seedBase = 10000u32 + (t as u32) * 97u32
-        // Naive 1-spp uniform single-light sample.
+        let seedBase = 10000u32 + (t as u32) * 397u32
+        // Naive 1-spp uniform single-light area sample.
         var li = (rand01(seedBase) * nF) as usize
         if li >= NumLights {
             li = NumLights - 1
         }
-        let naiveEst = vScale(analyticLightContrib(&surf, &lights[li]), nF)
+        let lp = sampleDiskUniformDirect(&lights[li], rand01(seedBase + 1u32), rand01(seedBase + 2u32))
+        let lArea = Pi * lights[li].radius * lights[li].radius
+        let naiveEst = vScale(pointContrib(&surf, lp, lights[li].normal, lights[li].radiance), nF * lArea)
         let naiveL = vLum(naiveEst)
         naiveSum += naiveL
         naiveSq += naiveL * naiveL
+        // Matched-budget uniform area sampling (128 spp = 4*16 temporal + 4*16 spatial).
+        var mAcc = sel.Vec3.{  }
+        for s in 0..MatchedBudget {
+            let sb = seedBase + 50000u32 + (s as u32) * 3u32
+            var mi = (rand01(sb) * nF) as usize
+            if mi >= NumLights {
+                mi = NumLights - 1
+            }
+            let mp = sampleDiskUniformDirect(&lights[mi], rand01(sb + 1u32), rand01(sb + 2u32))
+            let mArea = Pi * lights[mi].radius * lights[mi].radius
+            let c = vScale(pointContrib(&surf, mp, lights[mi].normal, lights[mi].radiance), nF * mArea)
+            mAcc.x += c.x
+            mAcc.y += c.y
+            mAcc.z += c.z
+        }
+        let matchedL = vLum(vScale(mAcc, 1.0 / bF))
+        matchedSum += matchedL
+        matchedSq += matchedL * matchedL
         // Initial M=16 RIS reservoir.
         let rInit = studio.RestirInitialPass(&surf, lights[..], InitCandidates, seedBase + 11u32)
         let risEst = studio.RestirEvalRadiance(&surf, &rInit)
         let risL = vLum(risEst)
         risSum += risL
         risSq += risL * risL
-        // Temporal accumulation across 4 frames at same surface (simulating history).
+        // Temporal accumulation across 4 frames at same surface.
         var rTemp = rInit
         for fr in 1..4 {
             let rNext = studio.RestirInitialPass(&surf, lights[..], InitCandidates, seedBase + 100u32 + (fr as u32) * 31u32)
             let prevCopy = rTemp
             let surfPrev = surf
-            rTemp = studio.RestirTemporalPass(&rNext, &prevCopy, &surf, &surfPrev, 64u32, seedBase + 500u32 + (fr as u32))
+            rTemp = studio.RestirTemporalPassWithLights(&rNext, &prevCopy, &surf, &surfPrev, lights[..], 64u32, seedBase + 500u32 + (fr as u32))
         }
         // Spatial reuse with 4 similar neighbors.
         var nbs: [4]studio.Reservoir
@@ -321,6 +425,8 @@ func testDi64Lights() -> bool uses /io/stdout:wo, /io/stderr:wo {
     }
     let naiveMean = naiveSum / tF
     let naiveVar = math.max(0.0, naiveSq / tF - naiveMean * naiveMean)
+    let matchedMean = matchedSum / tF
+    let matchedVar = math.max(0.0, matchedSq / tF - matchedMean * matchedMean)
     let risMean = risSum / tF
     let risVar = math.max(0.0, risSq / tF - risMean * risMean)
     let restirMean = restirSum / tF
@@ -332,9 +438,14 @@ func testDi64Lights() -> bool uses /io/stdout:wo, /io/stderr:wo {
     } else {
         1.0e9
     }
+    let matchedRed = if restirVar > 0.0 {
+        matchedVar / restirVar
+    } else {
+        1.0e9
+    }
     println("METRIC 64-light truthLum={} restirMean={} relErr={} rgbRelErr={}", truthLum, restirMean, relErr, rgbErr)
-    println("METRIC variance naive={} ris16={} restir={} reduction={}x", naiveVar, risVar, restirVar, varRed)
-    guard relErr < 0.03 && rgbErr < 0.03 else {
+    println("METRIC variance naive1={} matched128={} ris16={} restir={} vsNaive={}x vsMatched={}x", naiveVar, matchedVar, risVar, restirVar, varRed, matchedRed)
+    guard smath.IsFiniteF64(relErr) && relErr < 0.03 && rgbErr < 0.03 else {
         eprintln("FAIL ReSTIR DI relative error {} (rgb {}) exceeds 3%", relErr, rgbErr)
         return false
     }
@@ -342,11 +453,59 @@ func testDi64Lights() -> bool uses /io/stdout:wo, /io/stderr:wo {
         eprintln("FAIL ReSTIR DI variance reduction {}x < 4x", varRed)
         return false
     }
-    println("PASS ReSTIR DI 64-light ground truth & variance reduction")
+    guard smath.IsFiniteF64(matchedRed) && matchedRed >= 0.9 else {
+        eprintln("FAIL ReSTIR DI vs matched-128 baseline {}x < 0.9x", matchedRed)
+        return false
+    }
+    println("PASS ReSTIR DI 64-light quadrature ground truth, 1-spp & matched-128 variance")
     return true
 }
 
-func testDisocclusionAndClamp() -> bool uses /io/stdout:wo, /io/stderr:wo {
+func testNearFieldAreaSampling() -> bool uses /io/stdout:wo, /io/stderr:wo {
+    // Analytic near-field unit-radius disk at unit distance:
+    //   albedo = 1, radiance = 1, R = 1, h = 1 -> L_o = R^2 / (h^2 + R^2) = 0.5
+    // (Point approximation erroneously returns 1.0.)
+    let surf = studio.RestirSurface.{ pos: sel.Vec3.{  }, normal: sel.Vec3.{ y: 1.0 }, albedo: sel.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, roughness: 0.5, depth: 2.0, objectId: 1 }
+    var disk: [1]studio.RestirLight
+    disk[0] = studio.RestirLight.{ lightId: 1u32, revision: 1u32, shape: studio.LightShapeDisk, pos: sel.Vec3.{ y: 1.0 }, normal: sel.Vec3.{ y: -1.0 }, radiance: sel.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, radius: 1.0 }
+    let diskTrials: usize = 2048
+    var diskSum = 0.0
+    for t in 0..diskTrials {
+        let r = studio.RestirInitialPass(&surf, disk[..], 16u32, 70000u32 + (t as u32) * 19u32)
+        diskSum += vLum(studio.RestirEvalRadiance(&surf, &r))
+    }
+    let diskMean = diskSum / (diskTrials as f64)
+    let diskErr = math.abs(diskMean - 0.5)
+    println("METRIC near-field disk mean={} want=0.5 absErr={}", diskMean, diskErr)
+    guard smath.IsFiniteF64(diskMean) && diskErr < 0.01 else {
+        eprintln("FAIL near-field unit disk expected 0.5, got {}", diskMean)
+        return false
+    }
+    // Near-field quad emitter checked against independent 2D midpoint quadrature.
+    var quad: [1]studio.RestirLight
+    quad[0] = studio.RestirLight.{ lightId: 2u32, revision: 1u32, shape: studio.LightShapeQuad, pos: sel.Vec3.{ x: 0.2, y: 1.2, z: -0.1 }, normal: sel.Vec3.{ y: -1.0 }, tangent: sel.Vec3.{ x: 0.8 }, bitangent: sel.Vec3.{ z: 0.6 }, radiance: sel.Vec3.{ x: 2.0, y: 1.5, z: 1.0 } }
+    let quadTruth = vLum(quadQuadrature(&surf, &quad[0], 32, 32))
+    var quadSum = 0.0
+    for t in 0..diskTrials {
+        let r = studio.RestirInitialPass(&surf, quad[..], 16u32, 120000u32 + (t as u32) * 23u32)
+        quadSum += vLum(studio.RestirEvalRadiance(&surf, &r))
+    }
+    let quadMean = quadSum / (diskTrials as f64)
+    let quadRelErr = math.abs(quadMean - quadTruth) / quadTruth
+    println("METRIC near-field quad mean={} want={} relErr={}", quadMean, quadTruth, quadRelErr)
+    guard smath.IsFiniteF64(quadMean) && quadRelErr < 0.015 else {
+        eprintln("FAIL near-field quad expected {}, got {}", quadTruth, quadMean)
+        return false
+    }
+    println("PASS Near-field disk (0.5) & quad area emitter sampling")
+    return true
+}
+"""
+}
+
+func runnerSrcPartC() -> str {
+    return """
+func testDisocclusionAndTemporalInvalidation() -> bool uses /io/stdout:wo, /io/stderr:wo {
     var lights: [NumLights]studio.RestirLight
     buildRig(&mut lights)
     let currSurf = studio.RestirSurface.{ pos: sel.Vec3.{ x: 0.0, y: 0.0, z: 0.0 }, normal: sel.Vec3.{ y: 1.0 }, albedo: sel.Vec3.{ x: 0.8, y: 0.8, z: 0.8 }, roughness: 0.5, depth: 5.0, objectId: 1 }
@@ -373,62 +532,340 @@ func testDisocclusionAndClamp() -> bool uses /io/stdout:wo, /io/stderr:wo {
         eprintln("FAIL objectId change did not reset reservoir")
         return false
     }
-    // 4. Compatible surface clamps prev.m to maxM=12 -> output m <= 12 + rCurr.m (20).
+    // 4. Nonfinite and negative depths (NaN, +Inf, -Inf, -1) must reject prev.
+    let nanVal = 0.0 / 0.0
+    let infVal = 1.0 / 0.0
+    let badDepths: [4]f64 = [nanVal, infVal, -infVal, -1.0]
+    for bi in 0..4 {
+        let badSurf = studio.RestirSurface.{ pos: currSurf.pos, normal: currSurf.normal, albedo: currSurf.albedo, roughness: currSurf.roughness, depth: badDepths[bi], objectId: 1 }
+        let rb = studio.RestirTemporalPass(&rCurr, &rPrev, &currSurf, &badSurf, 20u32, 7u32)
+        guard rb.m == rCurr.m && rb.sampleId == rCurr.sampleId && rb.weight == rCurr.weight else {
+            eprintln("FAIL invalid depth case {} did not reset reservoir", bi)
+            return false
+        }
+        let rbl = studio.RestirTemporalPassWithLights(&rCurr, &rPrev, &currSurf, &badSurf, lights[..], 20u32, 7u32)
+        guard rbl.m == rCurr.m && rbl.sampleId == rCurr.sampleId && rbl.weight == rCurr.weight else {
+            eprintln("FAIL invalid depth (with lights) case {} did not reset reservoir", bi)
+            return false
+        }
+    }
+    // 5. Compatible surface clamps prev.m to maxM=12 -> output m == 12 + rCurr.m (20).
     let surfPrev = currSurf
-    let rc = studio.RestirTemporalPass(&rCurr, &rPrev, &currSurf, &surfPrev, 12u32, 7u32)
+    let rc = studio.RestirTemporalPassWithLights(&rCurr, &rPrev, &currSurf, &surfPrev, lights[..], 12u32, 7u32)
     guard rc.m == 20u32 else {
         eprintln("FAIL maxM clamping expected m=20, got {}", rc.m)
         return false
     }
-    println("PASS Temporal disocclusion rejection (depth/normal/objectId) & maxM clamp")
+    // 6. Single light switching off must immediately yield 0.0 (never 50% stale).
+    var oneOn: [1]studio.RestirLight
+    oneOn[0] = studio.RestirLight.{ lightId: 10u32, revision: 1u32, shape: studio.LightShapeDisk, pos: sel.Vec3.{ y: 2.0 }, normal: sel.Vec3.{ y: -1.0 }, radiance: sel.Vec3.{ x: 10.0, y: 10.0, z: 10.0 }, radius: 0.5 }
+    var oneOff: [1]studio.RestirLight
+    oneOff[0] = studio.RestirLight.{ lightId: 10u32, revision: 1u32, shape: studio.LightShapeDisk, pos: sel.Vec3.{ y: 2.0 }, normal: sel.Vec3.{ y: -1.0 }, radiance: sel.Vec3.{  }, radius: 0.5 }
+    let rFrame1 = studio.RestirInitialPass(&currSurf, oneOn[..], 16u32, 101u32)
+    let rFrame2Off = studio.RestirInitialPass(&currSurf, oneOff[..], 16u32, 102u32)
+    guard vLum(studio.RestirEvalRadiance(&currSurf, &rFrame1)) > 0.0 else {
+        eprintln("FAIL frame 1 lit reservoir had zero radiance")
+        return false
+    }
+    let rSwitchedOff = studio.RestirTemporalPassWithLights(&rFrame2Off, &rFrame1, &currSurf, &surfPrev, oneOff[..], 64u32, 103u32)
+    let offLum = vLum(studio.RestirEvalRadiance(&currSurf, &rSwitchedOff))
+    guard offLum == 0.0 && rSwitchedOff.m == rFrame2Off.m else {
+        eprintln("FAIL light switch-off retained stale radiance: lum={} m={}", offLum, rSwitchedOff.m)
+        return false
+    }
+    // 7. Light intensity change (without revision bump) must immediately drop stale history.
+    var oneDim: [1]studio.RestirLight
+    oneDim[0] = studio.RestirLight.{ lightId: 10u32, revision: 1u32, shape: studio.LightShapeDisk, pos: sel.Vec3.{ y: 2.0 }, normal: sel.Vec3.{ y: -1.0 }, radiance: sel.Vec3.{ x: 2.0, y: 2.0, z: 2.0 }, radius: 0.5 }
+    let rFrame2Dim = studio.RestirInitialPass(&currSurf, oneDim[..], 16u32, 104u32)
+    let rDimmed = studio.RestirTemporalPassWithLights(&rFrame2Dim, &rFrame1, &currSurf, &surfPrev, oneDim[..], 64u32, 105u32)
+    guard rDimmed.m == rFrame2Dim.m && rDimmed.weight == rFrame2Dim.weight else {
+        eprintln("FAIL light intensity change retained stale history")
+        return false
+    }
+    // 8. Revision bump must invalidate history even if radiance is unchanged.
+    var oneRev2: [1]studio.RestirLight
+    oneRev2[0] = oneOn[0]
+    oneRev2[0].revision = 2u32
+    let rFrame2Rev = studio.RestirInitialPass(&currSurf, oneRev2[..], 16u32, 106u32)
+    let rRev = studio.RestirTemporalPassWithLights(&rFrame2Rev, &rFrame1, &currSurf, &surfPrev, oneRev2[..], 64u32, 107u32)
+    guard rRev.m == rFrame2Rev.m && rRev.weight == rFrame2Rev.weight else {
+        eprintln("FAIL light revision bump retained stale history")
+        return false
+    }
+    // 9. Deleted light must invalidate history immediately.
+    let emptyLights: [0]studio.RestirLight = []
+    let rDeleted = studio.RestirTemporalPassWithLights(&rFrame2Off, &rFrame1, &currSurf, &surfPrev, emptyLights[..], 64u32, 108u32)
+    guard rDeleted.m == rFrame2Off.m && rDeleted.weight == rFrame2Off.weight else {
+        eprintln("FAIL deleted light retained stale history")
+        return false
+    }
+    println("PASS Temporal disocclusion (incl. NaN/Inf depths), maxM clamp, & light invalidation")
     return true
 }
 
-func testGiJacobianAndResMerge() -> bool uses /io/stdout:wo, /io/stderr:wo {
+func testJacobianReciprocity() -> bool uses /io/stdout:wo, /io/stderr:wo {
     // Analytic Jacobian test:
     //   samplePos = (0, 2, 0), sampleNormal = (0, -1, 0)
     //   srcPos = (0, 0, 0) -> distQ = 2, cosQ = 1
     //   dstPos = (2, 0, 0) -> distR = sqrt(8), cosR = 2 / sqrt(8)
-    //   |J_{src -> dst}| = (cosR / cosQ) * (distQ^2 / distR^2)
-    //                    = (2 / sqrt(8)) * (4 / 8) = 1 / (2 * sqrt(2))
+    //   |J_{src -> dst}| = 1 / (2 * sqrt(2))
     let samplePos = sel.Vec3.{ x: 0.0, y: 2.0, z: 0.0 }
     let sampleNormal = sel.Vec3.{ y: -1.0 }
+    let srcPos = sel.Vec3.{ x: 0.0, y: 0.0, z: 0.0 }
+    let dstPos = sel.Vec3.{ x: 2.0, y: 0.0, z: 0.0 }
+    let wantJ = 1.0 / (2.0 * math.sqrt(2.0))
+    let gotJ = studio.RestirJacobian(srcPos, dstPos, samplePos, sampleNormal)
+    let revJ = studio.RestirJacobian(dstPos, srcPos, samplePos, sampleNormal)
+    guard math.abs(gotJ - wantJ) < 1.0e-12 && math.abs(gotJ * revJ - 1.0) < 1.0e-12 else {
+        eprintln("FAIL RestirJacobian got={} rev={} want={}", gotJ, revJ, wantJ)
+        return false
+    }
+    // Backfacing sample returns 0.0 in both directions.
+    let backFwd = studio.RestirJacobian(srcPos, sel.Vec3.{ x: 0.0, y: 4.0, z: 0.0 }, samplePos, sampleNormal)
+    let backRev = studio.RestirJacobian(sel.Vec3.{ x: 0.0, y: 4.0, z: 0.0 }, srcPos, samplePos, sampleNormal)
+    guard backFwd == 0.0 && backRev == 0.0 else {
+        eprintln("FAIL backfacing Jacobian expected 0/0, got {}/{}", backFwd, backRev)
+        return false
+    }
+    // Distance extreme: 4e6 ratio (dSrc = 2000, dDst = 1) must reject BOTH directions
+    // (previously clipped forward to 1e6 and left reverse 2.5e-7 -> product 0.25).
+    let farA = sel.Vec3.{ x: 0.0, y: -2000.0, z: 0.0 }
+    let nearB = sel.Vec3.{ x: 0.0, y: -1.0, z: 0.0 }
+    let origin = sel.Vec3.{  }
+    let jFarNear = studio.RestirJacobian(farA, nearB, origin, sampleNormal)
+    let jNearFar = studio.RestirJacobian(nearB, farA, origin, sampleNormal)
+    guard jFarNear == 0.0 && jNearFar == 0.0 else {
+        eprintln("FAIL 4e6 distance extreme not symmetrically rejected: fwd={} rev={}", jFarNear, jNearFar)
+        return false
+    }
+    // Grazing-angle asymmetry extreme: cosA = 1e-7, cosB = 0.5 must reject BOTH directions.
+    let gEps = 1.0e-7
+    let grazeA = sel.Vec3.{ x: math.sqrt(1.0 - gEps * gEps), y: -gEps, z: 0.0 }
+    let steepB = sel.Vec3.{ x: math.sqrt(0.75), y: -0.5, z: 0.0 }
+    let jGrazeFwd = studio.RestirJacobian(grazeA, steepB, origin, sampleNormal)
+    let jGrazeRev = studio.RestirJacobian(steepB, grazeA, origin, sampleNormal)
+    guard jGrazeFwd == 0.0 && jGrazeRev == 0.0 else {
+        eprintln("FAIL grazing extreme not symmetrically rejected: fwd={} rev={}", jGrazeFwd, jGrazeRev)
+        return false
+    }
+    // Sweep across moderate & extreme distance/angle pairs: fwd * rev == 1 or both == 0.
+    let dists: [5]f64 = [0.25, 1.0, 10.0, 100.0, 500.0]
+    let coses: [5]f64 = [0.0001, 0.01, 0.2, 0.7, 1.0]
+    for i in 0..5 {
+        for j in 0..5 {
+            let ca = coses[i]
+            let cb = coses[j]
+            let pa = sel.Vec3.{ x: dists[i] * math.sqrt(1.0 - ca * ca), y: -dists[i] * ca, z: 0.0 }
+            let pb = sel.Vec3.{ x: dists[j] * math.sqrt(1.0 - cb * cb), y: -dists[j] * cb, z: 0.0 }
+            let jf = studio.RestirJacobian(pa, pb, origin, sampleNormal)
+            let jr = studio.RestirJacobian(pb, pa, origin, sampleNormal)
+            if jf == 0.0 || jr == 0.0 {
+                guard jf == 0.0 && jr == 0.0 else {
+                    eprintln("FAIL asymmetric rejection at ({},{}): jf={} jr={}", i, j, jf, jr)
+                    return false
+                }
+            } else {
+                let prod = jf * jr
+                guard smath.IsFiniteF64(prod) && math.abs(prod - 1.0) < 1.0e-12 else {
+                    eprintln("FAIL Jacobian reciprocity at ({},{}): jf={} jr={} prod={}", i, j, jf, jr, prod)
+                    return false
+                }
+            }
+        }
+    }
+    println("PASS Symmetric Jacobian reciprocity across distance & grazing extremes")
+    return true
+}
+"""
+}
+
+func runnerSrcPartD() -> str {
+    return """
+func testGiMeasureAndSpatialIntegral() -> bool uses /io/stdout:wo, /io/stderr:wo {
+    // 1. Astra's exact geometry:
+    //   src = (0,0,0), dst = (2,0,0), sample = (0,2,0), n = (0,-1,0), L = (4,4,4)
+    //   In area measure with unit initial weights W = 1, both ResMerge and
+    //   RestirSpatialPass(isGi=true) MUST yield W = 1.0 and final radiance ratio = 1.0
+    //   (NOT 0.406052 from double-counting the solid-angle Jacobian).
+    let samplePos = sel.Vec3.{ x: 0.0, y: 2.0, z: 0.0 }
+    let sampleNormal = sel.Vec3.{ y: -1.0 }
+    let rad = sel.Vec3.{ x: 4.0, y: 4.0, z: 4.0 }
     let srcSurf = studio.RestirSurface.{ pos: sel.Vec3.{ x: 0.0, y: 0.0, z: 0.0 }, normal: sel.Vec3.{ y: 1.0 }, albedo: sel.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, roughness: 0.5, depth: 5.0, objectId: 1 }
     let dstSurf = studio.RestirSurface.{ pos: sel.Vec3.{ x: 2.0, y: 0.0, z: 0.0 }, normal: sel.Vec3.{ y: 1.0 }, albedo: sel.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, roughness: 0.5, depth: 5.0, objectId: 1 }
-    let wantJ = 1.0 / (2.0 * math.sqrt(2.0))
-    let gotJ = studio.RestirJacobian(srcSurf.pos, dstSurf.pos, samplePos, sampleNormal)
-    guard math.abs(gotJ - wantJ) < 1.0e-12 else {
-        eprintln("FAIL RestirJacobian got={} want={}", gotJ, wantJ)
-        return false
-    }
-    // Backfacing sample returns Jacobian 0.
-    let backJ = studio.RestirJacobian(srcSurf.pos, sel.Vec3.{ x: 0.0, y: 4.0, z: 0.0 }, samplePos, sampleNormal)
-    guard backJ == 0.0 else {
-        eprintln("FAIL backfacing Jacobian expected 0, got {}", backJ)
-        return false
-    }
-    // Unbiased GI ResMerge with single reservoir shifts weight by exact |J_{src -> dst}|.
-    let rad = sel.Vec3.{ x: 4.0, y: 4.0, z: 4.0 }
     let pSrc = studio.RestirTargetPdf(&srcSurf, samplePos, sampleNormal, rad)
-    let rSrc = studio.Reservoir.{ sampleId: 3u32, pos: samplePos, normal: sampleNormal, radiance: rad, wSum: pSrc * 2.5, m: 4u32, weight: 2.5, targetPdf: pSrc }
+    let pDst = studio.RestirTargetPdf(&dstSurf, samplePos, sampleNormal, rad)
+    let rSrc = studio.Reservoir.{ sampleId: 3u32, revision: 1u32, pos: samplePos, normal: sampleNormal, radiance: rad, wSum: pSrc * 1.0, m: 16u32, weight: 1.0, targetPdf: pSrc }
+    let rDst = studio.Reservoir.{ sampleId: 4u32, revision: 1u32, pos: samplePos, normal: sampleNormal, radiance: rad, wSum: pDst * 1.0, m: 16u32, weight: 1.0, targetPdf: pDst }
+    // Direct ResMerge check (single reservoir W=2.5 must preserve W=2.5 in area measure).
+    let rSingle = studio.Reservoir.{ sampleId: 3u32, revision: 1u32, pos: samplePos, normal: sampleNormal, radiance: rad, wSum: pSrc * 2.5, m: 4u32, weight: 2.5, targetPdf: pSrc }
     var mergedGi = studio.ResInit()
-    let selGi = studio.ResMerge(&mut mergedGi, &rSrc, &dstSurf, &srcSurf, 1.0, true, 0.25)
-    guard selGi && math.abs(mergedGi.weight - rSrc.weight * wantJ) < 1.0e-12 else {
-        eprintln("FAIL GI ResMerge weight got={} want={}", mergedGi.weight, rSrc.weight * wantJ)
+    let selGi = studio.ResMerge(&mut mergedGi, &rSingle, &dstSurf, &srcSurf, 1.0, true, 0.25)
+    guard selGi && math.abs(mergedGi.weight - 2.5) < 1.0e-12 else {
+        eprintln("FAIL area-measure GI ResMerge weight got={} want=2.5", mergedGi.weight)
         return false
     }
-    // Unbiased DI ResMerge of two equal-MIS reservoirs preserves exact weight W.
-    let rA = studio.Reservoir.{ sampleId: 1u32, pos: samplePos, normal: sampleNormal, radiance: rad, wSum: pSrc * 3.0, m: 2u32, weight: 3.0, targetPdf: pSrc }
-    let rB = studio.Reservoir.{ sampleId: 2u32, pos: samplePos, normal: sampleNormal, radiance: rad, wSum: pSrc * 3.0, m: 2u32, weight: 3.0, targetPdf: pSrc }
-    let srcSurfCopy = srcSurf
+    // Spatial GI pass on Astra's exact pair: expected radiance == pointContrib(dst, sample, n, rad) * 1.0
+    var nbs: [1]studio.Reservoir
+    var nbSurfs: [1]studio.RestirSurface
+    nbs[0] = rSrc
+    nbSurfs[0] = srcSurf
+    let rSpatial = studio.RestirSpatialPass(&rDst, &dstSurf, nbs[..], nbSurfs[..], true, 123u32)
+    let gotRad = studio.RestirEvalRadiance(&dstSurf, &rSpatial)
+    let refRad = pointContrib(&dstSurf, samplePos, sampleNormal, rad)
+    let ratio = vLum(gotRad) / vLum(refRad)
+    println("METRIC GI spatial exact ratio={} gotW={} wantW=1.0", ratio, rSpatial.weight)
+    guard math.abs(ratio - 1.0) < 1.0e-12 && math.abs(rSpatial.weight - 1.0) < 1.0e-12 else {
+        eprintln("FAIL GI spatial energy ratio={} (want 1.0, not 0.406052)", ratio)
+        return false
+    }
+    // 2. Unbiased GI spatial reuse against independent analytic patch integral:
+    //   Unit-radius disk patch at (0, 2, 0), normal (0, -1, 0), radiance (4, 4, 4)
+    //   At center (0, 0, 0): R=1, h=2 -> L_o = (4) * R^2 / (h^2 + R^2) = 4 / 5 = 0.8
+    //   Each surface draws a sample on the patch, converted from solid-angle weight
+    //   via RestirSolidAngleToAreaWeight, then spatially reused with isGi=true.
+    let patchCenter = sel.Vec3.{ x: 0.0, y: 2.0, z: 0.0 }
+    let patchN = sel.Vec3.{ y: -1.0 }
+    let patchR = 1.0
+    let patchArea = Pi * patchR * patchR
+    let patchL = studio.RestirLight.{ lightId: 1u32, revision: 1u32, shape: studio.LightShapeDisk, pos: patchCenter, normal: patchN, radiance: rad, radius: patchR }
+    let giCenterSurf = studio.RestirSurface.{ pos: sel.Vec3.{  }, normal: sel.Vec3.{ y: 1.0 }, albedo: sel.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, roughness: 0.5, depth: 5.0, objectId: 1 }
+    let giWant = 4.0 * (patchR * patchR) / (4.0 + patchR * patchR)
+    let giTrials: usize = 4096
+    var giSum = 0.0
+    for t in 0..giTrials {
+        let sb = 300000u32 + (t as u32) * 37u32
+        let pC = sampleDiskUniformDirect(&patchL, rand01(sb), rand01(sb + 1u32))
+        let toC = vSub(giCenterSurf.pos, pC)
+        let dC2 = vLen2(toC)
+        let cosC = vDot(patchN, vScale(toC, 1.0 / math.sqrt(dC2)))
+        // Solid-angle PDF for uniform area sample: p_omega = d^2 / (patchArea * cosC)
+        let wOmegaC = (patchArea * cosC) / dC2
+        let wAC = studio.RestirSolidAngleToAreaWeight(wOmegaC, giCenterSurf.pos, pC, patchN)
+        let pHatC = studio.RestirTargetPdf(&giCenterSurf, pC, patchN, rad)
+        let rC = studio.Reservoir.{ sampleId: 1u32, revision: 1u32, pos: pC, normal: patchN, radiance: rad, wSum: pHatC * wAC, m: 1u32, weight: wAC, targetPdf: pHatC }
+        var giNbs: [4]studio.Reservoir
+        var giNbSurfs: [4]studio.RestirSurface
+        for k in 0..4 {
+            let ox = if k == 0 {
+                -0.8
+            } else if k == 1 {
+                0.8
+            } else {
+                0.0
+            }
+            let oz = if k == 2 {
+                -0.8
+            } else if k == 3 {
+                0.8
+            } else {
+                0.0
+            }
+            giNbSurfs[k] = studio.RestirSurface.{ pos: sel.Vec3.{ x: ox, y: 0.0, z: oz }, normal: sel.Vec3.{ y: 1.0 }, albedo: sel.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, roughness: 0.5, depth: 5.0, objectId: 1 }
+            let sk = sb + 10u32 + (k as u32) * 3u32
+            let pN = sampleDiskUniformDirect(&patchL, rand01(sk), rand01(sk + 1u32))
+            let toN = vSub(giNbSurfs[k].pos, pN)
+            let dN2 = vLen2(toN)
+            let cosN = vDot(patchN, vScale(toN, 1.0 / math.sqrt(dN2)))
+            let wOmegaN = (patchArea * cosN) / dN2
+            let wAN = studio.RestirSolidAngleToAreaWeight(wOmegaN, giNbSurfs[k].pos, pN, patchN)
+            let pHatN = studio.RestirTargetPdf(&giNbSurfs[k], pN, patchN, rad)
+            giNbs[k] = studio.Reservoir.{ sampleId: 1u32, revision: 1u32, pos: pN, normal: patchN, radiance: rad, wSum: pHatN * wAN, m: 1u32, weight: wAN, targetPdf: pHatN }
+        }
+        let rOut = studio.RestirSpatialPass(&rC, &giCenterSurf, giNbs[..], giNbSurfs[..], true, sb + 31u32)
+        giSum += vLum(studio.RestirEvalRadiance(&giCenterSurf, &rOut))
+    }
+    let giMean = giSum / (giTrials as f64)
+    let giRelErr = math.abs(giMean - giWant) / giWant
+    println("METRIC GI patch spatial mean={} want={} relErr={}", giMean, giWant, giRelErr)
+    guard smath.IsFiniteF64(giMean) && giRelErr < 0.01 else {
+        eprintln("FAIL GI patch integral relErr={} >= 1%", giRelErr)
+        return false
+    }
+    // 3. Unbiased DI ResMerge of two equal-MIS reservoirs preserves exact weight W.
+    let rA = studio.Reservoir.{ sampleId: 1u32, revision: 1u32, pos: samplePos, normal: sampleNormal, radiance: rad, wSum: pSrc * 3.0, m: 2u32, weight: 3.0, targetPdf: pSrc }
+    let rB = studio.Reservoir.{ sampleId: 2u32, revision: 1u32, pos: samplePos, normal: sampleNormal, radiance: rad, wSum: pSrc * 3.0, m: 2u32, weight: 3.0, targetPdf: pSrc }
+    let srcCopy = srcSurf
     var mergedDi = studio.ResInit()
-    let _sa = studio.ResMerge(&mut mergedDi, &rA, &srcSurf, &srcSurfCopy, 0.5, false, 0.1)
-    let _sb = studio.ResMerge(&mut mergedDi, &rB, &srcSurf, &srcSurfCopy, 0.5, false, 0.9)
+    let _sa = studio.ResMerge(&mut mergedDi, &rA, &srcSurf, &srcCopy, 0.5, false, 0.1)
+    let _sb = studio.ResMerge(&mut mergedDi, &rB, &srcSurf, &srcCopy, 0.5, false, 0.9)
     guard mergedDi.m == 4u32 && math.abs(mergedDi.weight - 3.0) < 1.0e-12 else {
         eprintln("FAIL unbiased DI ResMerge got m={} W={}, want m=4 W=3.0", mergedDi.m, mergedDi.weight)
         return false
     }
-    println("PASS ReSTIR GI Jacobian shift (got={} want={}) & unbiased ResMerge", gotJ, wantJ)
+    println("PASS GI area-measure spatial reuse (exact 1.0 & patch integral < 1%)")
+    return true
+}
+
+func testBoundedMAndFiniteWeights() -> bool uses /io/stdout:wo, /io/stderr:wo {
+    var lights: [NumLights]studio.RestirLight
+    buildRig(&mut lights)
+    let surf = studio.RestirSurface.{ pos: sel.Vec3.{ x: 0.0, y: 0.0, z: 0.0 }, normal: sel.Vec3.{ y: 1.0 }, albedo: sel.Vec3.{ x: 0.8, y: 0.8, z: 0.8 }, roughness: 0.5, depth: 5.0, objectId: 1 }
+    let surfCopy = surf
+    // 1. 20-round temporal + spatial feedback with maxM=0 (previously overflowed
+    //    u32 at round 12 with 8,789,062,480).
+    var r = studio.RestirInitialPass(&surf, lights[..], 16u32, 9001u32)
+    for round in 0..20 {
+        let rFresh = studio.RestirInitialPass(&surf, lights[..], 16u32, 9100u32 + (round as u32) * 13u32)
+        let prev = r
+        r = studio.RestirTemporalPassWithLights(&rFresh, &prev, &surf, &surfCopy, lights[..], 0u32, 9500u32 + (round as u32))
+        var nbs: [4]studio.Reservoir
+        var nbSurfs: [4]studio.RestirSurface
+        for k in 0..4 {
+            nbs[k] = r
+            nbSurfs[k] = surf
+        }
+        r = studio.RestirSpatialPass(&r, &surf, nbs[..], nbSurfs[..], false, 9900u32 + (round as u32))
+        let lum = vLum(studio.RestirEvalRadiance(&surf, &r))
+        guard r.m > 0u32 && r.m <= 1024u32 && smath.IsFiniteF64(r.weight) && smath.IsFiniteF64(lum) else {
+            eprintln("FAIL feedback round {} out of bounds: m={} W={} lum={}", round, r.m, r.weight, lum)
+            return false
+        }
+    }
+    println("METRIC 20-round feedback final m={} W={}", r.m, r.weight)
+    // 2. Direct u32::MAX stress into temporal & spatial passes must never wrap.
+    var huge = r
+    huge.m = 4294967295u32
+    let rT = studio.RestirTemporalPass(&huge, &huge, &surf, &surfCopy, 0u32, 77u32)
+    guard rT.m > 0u32 && rT.m <= 65536u32 && smath.IsFiniteF64(rT.weight) else {
+        eprintln("FAIL u32::MAX temporal wrapped or nonfinite: m={} W={}", rT.m, rT.weight)
+        return false
+    }
+    var hugeNbs: [2]studio.Reservoir
+    var hugeSurfs: [2]studio.RestirSurface
+    hugeNbs[0] = huge
+    hugeNbs[1] = huge
+    hugeSurfs[0] = surf
+    hugeSurfs[1] = surf
+    let rS = studio.RestirSpatialPass(&huge, &surf, hugeNbs[..], hugeSurfs[..], false, 78u32)
+    guard rS.m > 0u32 && rS.m <= 1024u32 && smath.IsFiniteF64(rS.weight) else {
+        eprintln("FAIL u32::MAX spatial wrapped or nonfinite: m={} W={}", rS.m, rS.weight)
+        return false
+    }
+    // 3. Finite weights whose accumulated wSum overflows f64 must yield weight 0.0.
+    let sPos = sel.Vec3.{ x: 0.0, y: 2.0, z: 0.0 }
+    let sNorm = sel.Vec3.{ y: -1.0 }
+    let rad = sel.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }
+    let p = studio.RestirTargetPdf(&surf, sPos, sNorm, rad)
+    let big = studio.Reservoir.{ sampleId: 1u32, revision: 1u32, pos: sPos, normal: sNorm, radiance: rad, wSum: 1.0e308, m: 1u32, weight: 1.0e308, targetPdf: p }
+    var ov = studio.ResInit()
+    let _o1 = studio.ResMerge(&mut ov, &big, &surf, &surfCopy, 1.0, false, 0.1)
+    let _o2 = studio.ResMerge(&mut ov, &big, &surf, &surfCopy, 1.0, false, 0.9)
+    guard ov.weight == 0.0 && smath.IsFiniteF64(ov.weight) else {
+        eprintln("FAIL overflowing wSum produced non-zero or nonfinite weight: {}", ov.weight)
+        return false
+    }
+    // 4. Tiny targetPdf causing wSum / targetPdf overflow to +inf must yield weight 0.0.
+    let bigSrc = studio.Reservoir.{ sampleId: 1u32, revision: 1u32, pos: sPos, normal: sNorm, radiance: rad, wSum: 1.0e200, m: 1u32, weight: 1.0e200, targetPdf: p }
+    let tinyRad = sel.Vec3.{ x: 1.0e-200, y: 1.0e-200, z: 1.0e-200 }
+    let tinySrc = studio.Reservoir.{ sampleId: 2u32, revision: 1u32, pos: sPos, normal: sNorm, radiance: tinyRad, wSum: 1.0, m: 1u32, weight: 1.0e200, targetPdf: 1.0e-200 }
+    var ovDiv = studio.ResInit()
+    let _od1 = studio.ResMerge(&mut ovDiv, &bigSrc, &surf, &surfCopy, 0.5, false, 0.0)
+    let _od2 = studio.ResMerge(&mut ovDiv, &tinySrc, &surf, &surfCopy, 0.5, false, 0.0)
+    guard ovDiv.sampleId == 2u32 && ovDiv.weight == 0.0 && smath.IsFiniteF64(ovDiv.weight) else {
+        eprintln("FAIL overflowing final W division produced id={} weight={}", ovDiv.sampleId, ovDiv.weight)
+        return false
+    }
+    println("PASS Bounded M (20-round feedback & u32::MAX) & finite weight guards")
     return true
 }
 
@@ -436,11 +873,20 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
     if !testDi64Lights() {
         return 1
     }
-    if !testDisocclusionAndClamp() {
+    if !testNearFieldAreaSampling() {
         return 2
     }
-    if !testGiJacobianAndResMerge() {
+    if !testDisocclusionAndTemporalInvalidation() {
         return 3
+    }
+    if !testJacobianReciprocity() {
+        return 4
+    }
+    if !testGiMeasureAndSpatialIntegral() {
+        return 5
+    }
+    if !testBoundedMAndFiniteWeights() {
+        return 6
     }
     println("PASS test_kudac_restir: all ReSTIR DI/GI checks passed")
     return 0
@@ -449,15 +895,19 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
 }
 
 func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
-    compiler = "/tmp/kuda-w2-boot"
-    root = "."
-    if os.argc() >= 2 {
-        compiler = os.argv(1)
+    if os.argc() < 2 {
+        eprintln("usage: test_kudac_restir <kuda-compiler-path> [repo-root]")
+        return 2
     }
+    compiler = os.argv(1)
+    root = "."
     if os.argc() >= 3 {
         root = os.argv(2)
     }
-    let dir = "/tmp/kuda-restir-verify"
+    let dir = makeTempDir()
+    if dir.len == 0 {
+        return 1
+    }
     let projDir = cat(dir, "/proj")
     let selDir = cat(projDir, "/sel")
     let stuDir = cat(projDir, "/studio")
@@ -477,7 +927,9 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
         return 1
     }
     let ab = cat(runnerSrcPartA(), runnerSrcPartB())
-    if !writeText(cat(projDir, "/main.kd"), ab) {
+    let cd = cat(runnerSrcPartC(), runnerSrcPartD())
+    let full = cat(ab, cd)
+    if !writeText(cat(projDir, "/main.kd"), full) {
         cleanupTemp(dir)
         return 1
     }
