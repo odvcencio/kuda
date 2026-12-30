@@ -10,8 +10,8 @@ Run this in the folder of a project. Each command ends with a status other than 
 set -e
 for f in *.kd; do
     kuda fmt --check "$f"
-    kuda lint "$f"
 done
+kuda lint .
 kuda check .
 kuda test .
 kuda verify .
@@ -27,7 +27,7 @@ kuda build --facts -o app .
 | `kuda verify` | Do the `verify` blocks hold? [Verification](VERIFICATION.md) explains them. |
 | `kuda build --facts` | It writes the program, and `app.facts.json` with the cost of each function |
 
-`check`, `lint` and `verify` take `--json` and then print one JSON object. `kuda fmt` and `kuda lint` take one file, the others also a folder.
+`check`, `lint` and `verify` take `--json` and then print one JSON object. `kuda fmt` takes one file, the others also a folder.
 
 To run fewer tests while you work:
 
@@ -56,7 +56,7 @@ Each of them starts `kuda` from your `PATH`. In Neovim, the commands `:KudaAcid`
 
 ## Connect an agent
 
-`kuda mcp` is a Model Context Protocol server on standard input and output. It opens no files and no network connections. Each tool takes the text of a program and returns JSON.
+`kuda mcp` is a Model Context Protocol server on standard input and output. It opens no files and no network connections. Each tool takes the text of a program, up to 262,144 bytes, and returns JSON.
 
 | Tool | Result |
 | --- | --- |
@@ -82,6 +82,8 @@ Most agents take a command to start. Use `kuda` with the argument `mcp`. The ser
 | What each function costs | `kuda facts main.kd` |
 | Which version, cache and Git this machine has | `kuda doctor` |
 
+Two commands write HTML for a page of your own: `kuda highlight main.kd` prints code with colours, and `kuda md render - < notes.md` turns Markdown into HTML. [The compiler manual](../kudac/standalone/README.md#print-code-as-html) lists the classes and limits.
+
 ## Merge by declaration
 
 Git merges lines. Kuda can merge functions, types and constants, so two people who add different functions at the same place get no conflict.
@@ -106,7 +108,7 @@ kuda merge --base base.kd --check -o result.kd ours.kd theirs.kd
 
 `--check` checks the merged text before it is written. The status is 0 for a clean merge, 1 for a conflict and 2 for an error. A conflict is marked in the text with `<<<<<<<` and `>>>>>>>`, as Git does it.
 
-**A merge never gives a function more permissions in silence.** If the other side adds or widens a `uses` row, you get a conflict. `kuda merge --allow-cap-widening` accepts the change; the Git driver has no such option.
+**A merge never widens a `uses` row in silence.** If the other side adds or widens one, you get a conflict. `kuda merge --allow-cap-widening` accepts the change; the Git driver has no such option.
 
 `kuda entity diff old.kd new.kd` shows what changed between two versions by declaration, also when the file was reordered:
 
@@ -127,14 +129,14 @@ KUDA_RECORD=run.tape ./count notes.txt
 KUDA_REPLAY=run.tape ./count
 ```
 
-`kuda tape list run.tape` prints the events, and `kuda tape diff` compares two tapes. **A tape holds all input, and the value of each environment variable that the program names, so it can hold passwords.** Look at it before you share it. The [compiler manual](../kudac/standalone/README.md) shows how to stop a replay at a line and look at the variables.
+`kuda tape list run.tape` prints the events, and `kuda tape diff` compares two tapes. **A tape holds all input, and the value of each environment variable that the program names, so it can hold passwords.** Look at it before you share it. The compiler manual shows how to [choose the variables on a tape](../kudac/standalone/README.md#choose-the-variables-on-a-tape), and how to [stop a replay at a line](../kudac/standalone/README.md#look-inside-a-replay) and look at the values.
 
 ## Know what you ship
 
 - **Same input, same program.** Two builds of the same source with the same compiler give the same bytes. The compiler itself is checked this way, see [How the compiler builds itself](SELF_HOSTING.md).
 - **A list of permissions.** `kuda build --seal` writes `<program>.seal.json` with the capabilities and system calls of the program, and the kernel enforces them. See [The sandbox](CELLS_RUNTIME.md).
-- **Locked sources.** If the project has a `kuda.lock`, a build stops with `KD5010` when a source file changed. `kuda lock .` writes the file, `kuda lock --verify .` compares it with the sources, and `kuda audit .` also reports dependencies that need more than the manifest allows. The compiler manual shows [how to work with a lockfile](../kudac/standalone/README.md#write-and-check-a-lockfile).
+- **Locked sources.** If the project has a `kuda.lock`, `check` and `build` stop with `KD5010` when a source file changed, `.kd` or `.kdm`. `kuda lock .` writes the file, `kuda lock --verify .` compares it with the sources, and `kuda audit .` also reports dependencies that need more than the manifest allows. The compiler manual shows [how to work with a lockfile](../kudac/standalone/README.md#write-and-check-a-lockfile).
 
 ## What is gone
 
-The Go-based compiler had more commands: `fix`, `miri`, `mod` and `verify-receipt`, and ten others such as `k8s`, `md` and `pprof`. It also wrote build receipts in the SLSA and CycloneDX formats. Today's compiler has none of these. When you type one of the first four, `kuda` names the last release that has it. The others are unknown commands. In both cases the status is 2. The source of that compiler is at the Git tag `bootstrap-go-archive`.
+The Go-based compiler had more commands: `fix`, `miri`, `mod` and `verify-receipt`, and eight others such as `eval`, `k8s` and `pprof`. It also wrote build receipts in the SLSA and CycloneDX formats. Today's compiler has none of these. When you type one of the first four, `kuda` names the last release that has it. The others are unknown commands. In both cases the status is 2. The source of that compiler is at the Git tag `bootstrap-go-archive`.

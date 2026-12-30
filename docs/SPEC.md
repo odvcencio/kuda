@@ -21,7 +21,7 @@ Related documents:
 
 ## 1. Six core rules
 
-1. **Capabilities are declared.** A function names the paths that it may touch after `uses`. The row of `main` covers everything that the program reaches, or the build stops (`KD4201`).
+1. **Capabilities are declared.** The row after `uses` names the paths that a function may touch. The row of `main` covers everything that the program reaches, or the build stops (`KD4201`). [Section 4.1](#41-paths-and-modes) says what the compiler checks in the other rows.
 2. **Memory has an owner, and there is no garbage collector.** A value lives in its function, in an `arena` block or in a package variable. A reference cannot outlive what it points to (`KD3002`). You write no lifetime names in types.
 3. **Layout is visible.** `@sizeof` and `@offsetof` give the layout in memory. `@derive(Wire)` writes a struct byte by byte in a stated byte order.
 4. **The grammar has no conflicts.** `kuda grammar grammar/kuda.rules out.raw` prints `conflicts=0`. Parsing, checking and formatting never run code from your program.
@@ -34,13 +34,15 @@ Related documents:
 
 ### 2.1 Lexical elements
 
-**Names.** A name is an ASCII letter or `_`, then letters, digits and `_`. A declaration whose name starts with a capital letter is exported from its package. These words cannot be names:
+**Names.** A name is an ASCII letter or `_`, then letters, digits and `_`. A declaration whose name starts with a capital letter is exported from its package. Do not use these words as names:
 
 ```text
-alt arena as cap chan const defer else enum errdefer extern fail false for func
-guard if impl import in let linear match module mut none par pkg rfork struct
-test trait true type uses var verify while
+alt arena as break cap chan const continue defer else enum errdefer extern fail
+false for func guard if impl import in let linear match module mut none par pkg
+return rfork struct test trait true type uses var verify while
 ```
+
+The compiler refuses some of them as the name of any variable or function, such as `if` and `match`, others only at the start of a statement, and a few nowhere. `kuda lsp` never renames a declaration to one of them.
 
 **Comments.** `//` runs to the end of the line. `/* ... */` can span lines and does not nest.
 
@@ -50,7 +52,7 @@ test trait true type uses var verify while
 - The line ends with an operator that still needs its right side.
 - The next line starts with `.`, `{`, `,`, `=`, `else`, a closing bracket or an operator that takes two operands.
 
-A line that starts with `*name =` is a new statement, because it stores through a reference. Use `;` to put two statements on one line. A bare block after a call needs a `;` in front of it, because `{` would continue the call.
+A line that starts with `*name =` is a new statement, because it stores through a reference. So is a line that starts with `(`. Use `;` to put two statements on one line. A bare block after a call needs a `;` in front of it, because `{` would continue the call.
 
 **Integer literals.** Decimal `4096`, hexadecimal `0x4d58_5347`, binary `0b1010_0101` and octal `0o17`. `_` can stand between digits. A suffix gives the type: `u8` `u16` `u32` `u64` `usize` `i8` `i16` `i32` `i64` `isize`. A literal that does not fit its type is refused (`KD2004`, `KD2401`).
 
@@ -66,7 +68,7 @@ A line that starts with `*name =` is a new statement, because it stores through 
 | `Bytes` | bytes | `B`, then `KiB` `MiB` `GiB` (steps of 1024) and `KB` `MB` `GB` (steps of 1000) |
 | `Money` | micro-dollars | `$2.00`, with up to six digits after the point |
 
-**Text.** `"..."` is a `str` in UTF-8. `"""` starts a text over several lines. Its indentation is that of the closing quotes, and the compiler removes it:
+**Text.** `"..."` is a `str` in UTF-8. `"""` starts a text over several lines. Its indentation is that of the closing quotes, and the compiler removes it. The line break before the closing quotes is not part of the text:
 
 ```kuda
 func banner() -> str {
@@ -77,7 +79,7 @@ func banner() -> str {
 }
 ```
 
-The result is `kuda\n  status="ready"\n`.
+The result is `kuda\n  status="ready"`. Leave an empty line before the closing quotes to end the text with a line break.
 
 **Bytes.** `b"KUDA\x01"` is a `[]u8`. There is no character literal; write the number or a named constant. `@bytes("...")` is not built yet.
 
@@ -103,7 +105,7 @@ func main() uses /io/stdout:wo {
 | `@offsetof(T, field)` | the offset of a field, as a `u64` |
 | `@at(T, a)` | the byte array `a` read as the struct type `T` |
 | `@embed_bytes("name")`, `@embed_str("name")` | a file that the build names with `--embed name=path` |
-| `@mdpp("...")`, `@mdpp_file("path")` | HTML from Markdown; not built yet |
+| `@mdpp("...")`, `@mdpp_file("path")` | the HTML of a Markdown text or file, as `[]u8`; see [Markdown pages](../kudac/standalone/README.md#markdown-pages) |
 
 **Files and scripts.** A file starts with its `pkg` line. A script starts with `#!/usr/bin/env -S kuda run` and can leave out the `pkg` line; it then belongs to `pkg main`.
 
@@ -147,7 +149,8 @@ test         = "test" ( string | name ) [ "uses" use { "," use } ] block ;
 verify       = "verify" ( string | name ) [ "(" { parameter } ")" ] block ;
 
 block        = "{" { statement } "}" ;
-statement    = "let" var_spec | "var" var_spec | "return" [ expr ] | "fail" expr
+statement    = "let" ( var_spec | "(" name "," name { "," name } ")" "=" expr )
+             | "var" var_spec | "return" [ expr ] | "fail" expr
              | "guard" expr "else" block | "defer" ( block | expr ) | "errdefer" ( block | expr )
              | "while" expr block | "for" [ name "," ] name "in" expr block
              | "break" | "continue" | "arena" name "(" expr ")" block
@@ -156,15 +159,15 @@ statement    = "let" var_spec | "var" var_spec | "return" [ expr ] | "fail" expr
              | expr assign_op expr | expr | block ;
 expr         = "if" expr block "else" ( block | expr ) | "match" expr "{" { arm } "}"
              | "par" block | operator_expression ;
-arm          = pattern { "|" pattern } [ "if" expr ] "=>" ( expr "," | block [ "," ] ) ;
-closure      = "|" name [ ":" type ] { "," name [ ":" type ] } "|" ( expr | block ) ;
+arm          = pattern { "|" pattern } [ "if" expr ] "=>" ( operator_expression "," | block [ "," ] ) ;
+closure      = "|" name ":" type { "," name ":" type } "|" ( expr | block ) ;
 
 func_type    = "func" "(" [ func_param { "," func_param } [ "," ] ] ")" [ "->" type ] ;
 func_param   = [ name ":" ] [ "mut" ] type ;
 tuple_type   = "(" type "," type { "," type } ")" ;
 ```
 
-The grammar also has forms that are not built yet: `module` as another word for `pkg`, `a.{x, y}` in an import path, `let ( ... )` groups inside a function, `for (a, b) in ...`, `extern "C"` and `mount`. `rfork` and `bind` need Linux; see [section 4.2](#42-namespaces).
+The grammar also has forms that are not built yet: `module` as another word for `pkg`, `a.{x, y}` in an import path, `let ( ... )` and `var ( ... )` groups inside a function, `for (a, b) in ...`, `extern` functions, `mount`, and the test forms `unit`, `integration`, `e2e`, `table` and `property`. `rfork` and `bind` need Linux; see [section 4.2](#42-namespaces).
 
 **Functions.** Parameters cannot be assigned to, except when they are marked `mut` (`KD3005`). A function has at most 32 parameters. The program starts in `func main()`. Its result is the exit status:
 
@@ -174,6 +177,7 @@ The grammar also has forms that are not built yet: `module` as another word for 
 | `func main() -> i32` | the returned number |
 | `func main() !` | 0, or the error number after `fail` or `?` |
 | `func main() -> i32 ! E` | the returned number, or 1 after an error |
+| `func main() -> i32 ! (A \| B)` | the returned number, or the position of the type of the error: 1 for the first name in alphabetical order |
 
 `!` without a type is short for `-> !void`. A value as the last expression of a function, without `return`, is not built yet.
 
@@ -193,7 +197,7 @@ const Order: [2]Color = [.Blue, .Red]
 
 Write the type with the number of elements, and give that many elements (`KD2015`). Each element is a constant expression of the element type: a number, a `bool`, a text, or a value of an enum without data. A `const` array is read-only (`KD3005`). A `var` array has these values at each start of the program.
 
-Not built yet as the value of a package constant or variable: a struct literal, an array with structs, tuples, optionals or enums with data in it, and an element of another package array. `%` on floats and `@offsetof` are not built yet in a constant.
+Not built yet as the value of a package constant or variable: a struct literal, a tuple, the result of a call, an array with structs, tuples, optionals or enums with data in it, and an element of another package array. `%` on floats and `@offsetof` are not built yet in a constant.
 
 **Control flow.**
 
@@ -254,13 +258,14 @@ func Port(name: str) -> u16 {
 ```
 
 - Patterns are enum cases, numbers, `true` and `false`, text, bytes, names of constants and `_`. `|` joins alternatives.
-- A new name as a pattern takes every value that is left, and holds a copy of it.
+- A new name as a pattern takes every value that is left, and holds a copy of it. The name of a local or a parameter is refused (`KD2302`): write `x if x == limit => ...`.
+- A number below zero cannot stand in a pattern. Give it a name with `const Low: i64 = -1`, or use a condition.
 - `pattern if condition` takes a value only when the condition is true. If not, the next arm is tried.
 - A `match` covers every case (`KD2301`). For an enum and a `bool` that means an arm for each case, a `_` arm or an arm that is a name. For numbers and text it means one of the last two. An arm with a condition does not count.
 - An arm that can never be taken is refused (`KD2302`).
-- A pattern of another type than the value is refused (`KD2015`).
-- An arm is an expression or a block. In a `match` that gives a value, the last expression of the block is the value.
-- [Section 3.4](#34-enums-with-data) has the patterns for enums with data. A `match` on a struct, an array or an optional is not built yet.
+- A pattern of another type than the value is refused (`KD2015`). For a value behind a reference `p`, write `match *p`.
+- An arm is an expression or a block. An `if` or a `match` as an arm needs a block around it. In a `match` that gives a value, the last expression of the block is the value.
+- [Section 3.4](#34-enums-with-data) has the patterns for enums with data. A `match` on a struct, a tuple, an array or an optional is not built yet.
 
 **Errors.** A function that can fail says so in its result type.
 
@@ -305,7 +310,35 @@ func main() uses /io/stdout:wo {
 }
 ```
 
-A case of an error enum can carry data. Declare `BadDigit(usize)`, fail with `PortErr.BadDigit(i)`, and match with `PortErr.BadDigit(at) => ...`. [`stdlib/README.md`](../stdlib/README.md) has the rules for errors in library functions.
+A case of an error enum can carry data. Declare `BadDigit(usize)`, fail with `PortErr.BadDigit(i)`, and match with `PortErr.BadDigit(at) => ...`.
+
+`Errno` in a set of errors stands for the numbers of the operating system, and `.Errno(n)` is their pattern:
+
+```kuda
+enum ReadErr {
+    Empty,
+}
+
+func size(path: str) -> u64 ! (ReadErr | Errno) uses /fs:ro {
+    let file = fs.open_ro(path)?
+    defer fs.close(file)
+    let bytes = fs.fsize(file)?
+    guard bytes > 0 else {
+        fail ReadErr.Empty
+    }
+    return bytes
+}
+
+func main() uses /fs:ro, /io/stdout:wo {
+    match size("no-such-file") {
+        Result.Ok(n) => println("{n} bytes"),
+        ReadErr.Empty => println("empty"),
+        .Errno(n) => println("error {n}"),
+    }
+}
+```
+
+It prints `error 2`. An error that the set does not name is refused after `fail` (`KD3210`), an arm that is never taken is refused (`KD3206`), and so is a comparison of the `.err` of such a result with a number other than 0 (`KD3211`). [Typed errors](../kudac/standalone/README.md#typed-errors) in the compiler manual has the full rules. [`stdlib/README.md`](../stdlib/README.md) has the rules for errors in library functions.
 
 **Clean-up.** `defer` runs a call or a block at the end of the enclosing block, for every way out of it. `errdefer` runs only when the function fails, and needs a function that can fail (`KD3205`). Several of them run in reverse order. Each round of a loop has its own list, which also runs before `continue` and `break`. A return value is computed before the clean-up runs.
 
@@ -375,7 +408,7 @@ Sizes on the 64-bit platforms:
 
 Not built yet: `i128`, `u128`, `Fid`, `Idx<T>` and `Arena` as the type of a parameter.
 
-**Conversions.** An integer widens on its own when every value fits. Every other conversion needs `as` (`KD2402`). A cast to a smaller integer keeps the low bits. A cast from a float drops the fraction and stops at the limits of the target type, and a NaN becomes 0.
+**Conversions.** An integer widens on its own when every value fits. An `f32` becomes an `f64`, and an integer becomes a float, on its own too; a large integer is then rounded. Every other conversion needs `as` (`KD2402`). A cast to a smaller integer keeps the low bits. A cast from a float drops the fraction and stops at the limits of the target type, and a NaN becomes 0.
 
 **Arithmetic.** Integers wrap around on overflow. A division by zero stops the program with status 70. Integer division drops the fraction, so `-7 / 2` is `-3`. A shift uses its count modulo the width of the type. `==` compares text and bytes by content.
 
@@ -464,9 +497,9 @@ func initial() -> Event {
 }
 ```
 
-A case that has data must be written with it, with the right number of values and the right types (`KD2040`, or `KD3210` after `fail`). A case with named fields takes them by name: `Shape.Rect.{ w: 2, h: 5 }`.
+A case that has data must be written with it. A wrong number of values is refused with `KD2040`, or with `KD3210` after `fail`, and a value of another type with `KD2015`. A case with named fields takes them by name: `Shape.Rect.{ w: 2, h: 5 }`.
 
-Only a `match` reads the data. `Level.Gain(n)` names the parts by position, `Shape.Rect { w, h }` names fields, and `_` skips a part. Each name is a read-only copy. The rules for the arms are under "Match" in [section 2.2](#22-grammar).
+Only a `match` reads the data. `==` on such an enum is refused (`KD2015`). `Level.Gain(n)` names the parts by position, `Shape.Rect { w, h }` names fields, and `_` skips a part. Each name is a read-only copy. The rules for the arms are under "Match" in [section 2.2](#22-grammar), and the [compiler manual](../kudac/standalone/README.md#enums-with-data-and-match) has a program for each form.
 
 An enum that contains itself has no finite size (`KD2504`). Store a slice of it or an index, because the data cannot hold a reference (`KD3001`).
 
@@ -485,7 +518,7 @@ func rest(xs: []u8) -> []u8 {
 }
 ```
 
-`let (a, b) = value` gives a read-only name to each element, and `_` skips one. A wrong count or a name that occurs twice is refused (`KD3304`). The rules for borrowed values, linear values and zero values see through a tuple to its elements.
+`let (a, b) = value` gives a read-only name to each element, and `_` skips one. A wrong count or a name that occurs twice is refused (`KD3304`). The rules for borrowed values, linear values and zero values see through a tuple to its elements. The [compiler manual](../kudac/standalone/README.md#tuples) lists the uses that stop the build.
 
 #### Function types and closures
 
@@ -495,16 +528,36 @@ A `uses` row belongs to a function type only in a parameter, in a field, in a va
 
 A function converts to a function type when the parameters, their `mut` and the result are the same (`KD2015`), and when the rights of the function are in the row of the type (`KD4201`). A call through a value needs the row of the type. A variable with a function type starts unset, and a call of an unset value stops the program with status 70.
 
-A closure `|x: T| expression` or `|x: T| { ... }` copies the variables that it names, at the place where it is written. It cannot change a copy (`KD3005`), return a reference to one (`KD3002`), or capture a linear value (`KD3303`). A closure with captures cannot be returned (`KD3302`) or stored (`KD2015`).
+A closure `|x: T| expression` or `|x: T| { ... }` copies the variables that it names, at the place where it is written. It cannot change a copy (`KD3005`), return a reference to one (`KD3002`), or capture a linear value (`KD3303`). A closure with captures cannot be returned (`KD3302`) or stored (`KD2015`). Each parameter needs a type (`KD3301`), and in a closure with braces only `return` gives a result.
 
-A linear or an optional result of a call through a value has the rules of a call by name (`KD3101`, `KD2017`). A `@constant_time` function cannot make or reach such a call (`KD4401`).
+```kuda
+func count(items: []i64, keep: &func(i64) -> bool) -> usize {
+    var n: usize = 0
+    for x in items {
+        if keep(x) {
+            n += 1
+        }
+    }
+    return n
+}
+
+func main() uses /io/stdout:wo {
+    let limit = 10
+    let items: [3]i64 = [3, 12, 40]
+    println("{}", count(items[..], |x: i64| x > limit))
+}
+```
+
+It prints 2.
+
+A linear or an optional result of a call through a value has the rules of a call by name (`KD3101`, `KD2017`). A `@constant_time` function cannot make or reach such a call (`KD4401`). [Function values and closures](../kudac/standalone/README.md#function-values-and-closures) in the compiler manual lists what is not built yet.
 
 ### 3.5 No silent zero
 
 A program must not get a zero where it did not write one, and must not lose a failure. `check`, `verify` and `build` enforce these rules.
 
 1. **A fallible result is used.** A call that can fail cannot stand alone as a statement (`KD3203`). Pass the error on with `?`, handle it, or write `let _ = call()`. The compiler checks this only for a direct call of a function in the same package. It does not report a dropped result of a method that you wrote, of a function in another package or of a runtime call such as `fs.write_file`.
-2. **A function that declares a value returns one.** Each path ends with `return` or `fail` (`KD2016`).
+2. **A function that declares a value returns one.** Each path ends with `return`, `fail` or `panic`, or in a `while true` loop without `break` (`KD2016`).
 3. **A declaration without an initializer needs a zero value.** A reference has none. Neither has a struct that holds a reference without a default, nor a tuple with such an element, nor an enum whose stated numbers all differ from zero or whose first case holds data without a zero value (`KD2018`).
 4. **A `match` takes every value** (`KD2301`). On literals it has a last arm that is `_` or a name. On an enum or a `bool` it can have an arm for each case instead. An arm with a condition does not count.
 5. **A conversion on its own keeps each value.** An integer widens within its signedness, and an unsigned integer widens to a larger signed type. Every other integer conversion, `f64` to `f32`, and a float to an integer need `as` (`KD2402`).
@@ -513,7 +566,7 @@ A program must not get a zero where it did not write one, and must not lose a fa
 8. **Two `par` branches do not share a package variable.** If one branch stores it and another reads or stores it, the program is refused, also when a called function does the access (`KD3007`). Atomic operations are exempt. `@guarded` on the variable says that the program orders the accesses itself.
 9. **A truth value and a number do not meet in one operator** (`KD2015`). `&`, `|`, `^`, `==` and `!=` take a `bool` on both sides; no other arithmetic, shift or comparison operator takes one. Mix them with a cast, as in `(f as u8) ^ 0x5a`.
 
-The [compiler manual](../kudac/standalone/README.md) gives the exact conditions and the limits of each rule.
+The [compiler manual](../kudac/standalone/README.md#rules-that-reject-a-silent-zero) gives the exact conditions and the limits of each rule.
 
 ### 3.6 Deprecated functions
 
@@ -534,10 +587,10 @@ func (t: &Tally) Total() -> u64 {
 }
 ```
 
-A call still compiles and runs. The tools report it with the name and the message, for example `KD7018 at byte 204: Sum is deprecated: use Tally.Total`. The attribute also works on a method.
+A call still compiles and runs. The tools report it with the place, the name and the message, for example `app.kd:18:13: KD7018 at byte 229: Sum is deprecated: use Tally.Total`. The attribute also works on a method.
 
 - `kuda lint file.kd` reports calls of functions in the same file. With `--strict` a finding gives status 1.
-- `kuda check <dir>` also reports calls of functions in other files and in imported packages. These lines are warnings and do not change the exit status.
+- `kuda check <dir>` also reports calls of functions in other files and in imported packages. `kuda check` of a file with `func main` reports those in the file and in imported packages. These lines are warnings and do not change the exit status.
 
 A deprecated function can call another one of its own package without a report.
 
@@ -563,17 +616,17 @@ func countBytes(path: str) -> !u64 uses /fs:ro {
 none < stat < ro, wo < rw < ctl
 ```
 
-`ro` and `wo` do not contain each other. `exec` allows starting programs; only `ctl` contains it, and it contains none of the others. A path without a mode means `ro`. Another word as a mode is refused (`KD4200`).
+`ro` and `wo` do not contain each other. `exec` allows starting programs; only `ctl` contains it, and it contains none of the others. Write the mode: a path without one, such as `uses /fs`, does not cover a call that needs `ro` (`KD4201`). Another word as a mode is refused (`KD4200`).
 
 **Paths.** A path covers the paths below it. `/fs` covers `/fs/journal`, but not `/fs2` or `/net`.
 
-**`main`.** The row of `main` must cover every capability that the program reaches, in your code and in the libraries (`KD4201`). Read that row to know what a program can touch. A runtime call needs the path of its table row in [section 5.4](#54-runtime-calls-and-their-capabilities), so `/fs/data:ro` on `main` does not allow `fs.open_ro`.
+**`main`.** The row of `main` must cover every capability that the program reaches, in your code and in the libraries (`KD4201`). Read that row to know what a program can touch. A runtime call needs the path of its table row in [section 5.4](#54-runtime-calls-and-their-capabilities). For a file call, a row for a folder also counts: `/fs/data:ro` on `main` covers `fs.open_ro`. The compiler does not compare that folder with the paths that the program opens, so the program can open any file. Only a program built with `--seal` is kept to the folders of its row; see [Keep a program to some folders](../kudac/standalone/README.md#keep-a-program-to-some-folders). v0.20.0 refuses a folder row for a file call.
 
 **Other functions.** A function with a `uses` row, and every exported function, is a boundary. Its row must cover the rows of the functions that it calls in the package. A private function without a row passes its needs on to its callers.
 
 The compiler does not find every missing entry in these rows. It checks `net` calls and some `fs` and `proc` calls. It accepts, for example, `fs.open_ro`, `fs.unlink`, `clock.wall_ns` or `os.env` in a function whose row does not name them. The check of `main` is complete.
 
-**Manifest.** `[capabilities] allow` in `kuda.toml` limits every package that the program imports (`KD4202`). An entry such as `/fs/workspace:ro` allows that path, and not a path below it.
+**Manifest.** `[capabilities] allow` in `kuda.toml` limits the packages of the project and every package that the program imports (`KD4202`). An entry names a top path and a mode, such as `/fs:ro`. The list does not know folders: a row of `main` for a folder, such as `/fs/workspace:ro`, stops with `KD4202` in a project that has a list, also when the list names that folder.
 
 **Unsafe code.** A read through a raw pointer needs `/unsafe/raw:ro` (`KD4301`). `(&x) as *u8` views the bytes of a value; the [compiler manual](../kudac/standalone/README.md) has the rules.
 
@@ -665,11 +718,22 @@ A `[]mut T` needs a `var` array or another `[]mut T`. Writing through a `[]T` is
 
 **Text.** Positions in a `str` are byte positions in UTF-8. `"Aλ🎹".len` is 7. `str.index_of("Aλ🎹", "🎹")` is 3, and `-1` when there is no match. A slice can cut a character in two. `s.bytes()` views a text as `[]u8`, and `b.as_str()` views bytes as text, without a copy.
 
-**Not checked yet.** The compiler accepts these three programs although rule 2 forbids them, so avoid them:
+**Not checked yet.** The compiler accepts this program although rule 2 forbids it. `kept` shows memory of `f` after `f` has ended:
 
-- returning `b[..].as_str()` of a local array `b`;
-- storing a view of a local array in a `[]mut str` of the caller;
-- keeping a `str` parameter in a package variable.
+```kuda
+var kept: str
+
+func keep(s: str) {
+    kept = s
+}
+
+func f() {
+    var room: [8]u8
+    keep(room[..].as_str())
+}
+```
+
+[Views that outlive their storage](../kudac/standalone/README.md#views-that-outlive-their-storage) in the compiler manual lists the other mistakes that the check does not find.
 
 #### Splitting a mutable slice
 
@@ -767,7 +831,7 @@ func f(h: &mut Held) {
 
 A reference can get a new target, as in `r = &other`. After an assignment in a branch or in a loop it can have the old target or the new one, and the check counts both. A closure that captured a reference sees what the reference leads to when the closure runs, not when it was made.
 
-"Views that outlive their storage" in `kudac/standalone/README.md` lists the mistakes that the check does not find and the correct programs that it refuses, each with an example.
+[Views that outlive their storage](../kudac/standalone/README.md#views-that-outlive-their-storage) in the compiler manual lists the mistakes that the check does not find and the correct programs that it refuses, each with an example.
 
 ### 5.1 Generics, traits and `@derive`
 
@@ -831,7 +895,7 @@ func Total<T: Area>(items: []T) -> i64 {
 }
 ```
 
-**`@derive`** adds methods to a struct. `@derive(Json)` adds `ToJson(buf)`, which writes the struct as JSON into a buffer. `@derive(Wire)` adds `ToWire(buf)`, described in [section 3.2](#32-layout). Another word in the list is refused (`KD2603`). `Eq`, `Debug`, `Hash` and `Clone` are accepted, but the functions that they should add are not built yet.
+**`@derive`** adds methods to a struct. `@derive(Json)` adds `ToJson(buf)`, which writes the struct as JSON into a buffer. `@derive(Xml)` adds `ToXml(tag, buf)`; see [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md#turn-a-struct-into-json-xml-or-bytes). `@derive(Wire)` adds `ToWire(buf)`, described in [section 3.2](#32-layout). Another word in the list is refused (`KD2603`). `Eq`, `Debug`, `Hash` and `Clone` are accepted, but the functions that they should add are not built yet.
 
 **Other generic declarations.** An enum and a `type` alias take type parameters too: `enum Found<T> { Nothing, Value(T) }` and `type Pair<T> = (T, T)`. A declaration has at most 16 type parameters.
 
@@ -966,7 +1030,7 @@ To give each branch its own part of an array, take the parts before the `par` (`
 
 **Cancellation.** `cancel.token()` makes a token, `cancel.trigger(t)` sets it, and `cancel.is_cancelled(t)` reads it.
 
-**Limits.** A program has 128 fibers, or 4,096 when it is built with `--io=uring`. `@budget(threads = 2)` on a function refuses a `par` with more than two branches in it (`KD3006`).
+**Limits.** `par`, channels and `alt` work in native programs for Linux, macOS and Windows; [Tasks on Windows](../kudac/standalone/README.md#tasks-on-windows) lists the differences. A program has 128 fibers, or 4,096 when it is built with `--io=uring`. `@budget(threads = 2)` on a function refuses a `par` with more than two branches in it (`KD3006`).
 
 Not built yet: channels of structs, text and slices, `chan<T>()` without a size, the methods `send`, `recv`, `try_send` and `close`, `alt` with receive, send or `_` arms, and `par for` in a native program.
 
@@ -1000,11 +1064,15 @@ An attribute stands before a declaration. The compiler ignores a name that it do
 | `@budget(stack = 4KiB)` | a limit on stack use | check (`KD8003`) |
 | `@budget(steps = 100)` | a limit on statements and rounds | check (`KD8005`) |
 | `@budget(threads = 2)` | at most 2 branches in each `par` of the function, without the functions that it calls | check (`KD3006`) |
+| `@loop_bound(10)`, `@stack_bound(128B)` | your promise about the rounds of a loop, or about the stack of a recursive function, that `@budget` relies on | nothing |
 | `@constant_time` | no branch, index or hardware division on the arguments | build, check, `kuda verify` (`KD4401`) |
 | `@deprecated("...")` | see [section 3.6](#36-deprecated-functions) | `kuda lint`, `kuda check` |
 | `@derive(...)`, `@repr(c)`, `@wire(...)`, `@soa` | see sections [3.2](#32-layout) and [5.1](#51-generics-traits-and-derive) | check |
 | `@fsm(...)`, `@transition(...)` | see [section 5.5](#55-state-machines) | check |
 | `@guarded` | the program orders the access to this variable itself | nothing |
+| `@unit("m/s")` | the dimension of a constant, see [phantom type parameters](#phantom-type-parameters) | check (`KD2903`) |
+| `@banked` | two copies of a package variable, see [the manual](../kudac/standalone/README.md#keep-two-copies-of-a-package-variable) | nothing |
+| `@export("name")` | the name of a function in a WebAssembly or browser module; in a Go file, `double_it` names the wrapper `DoubleIt` | nothing |
 
 **Contracts.** A condition can be quoted, which allows `&&` and `||`: `@requires("lo <= hi && x >= 0")`. `kuda verify` reports a division whose divisor can be zero with `COUNTEREXAMPLE`; `@requires(d != 0)` settles it. The program does not test a contract when it runs, and `kuda verify` does not prove `@ensures`. Use `guard` or `assert` where a wrong value must stop the work.
 
@@ -1032,7 +1100,7 @@ These calls need no import. The table names the weakest row of `main` that allow
 | `eprint` `eprintln` | `/io/stderr:wo` |
 | `format([]mut u8, "{name}-{id:04}", ...) -> ?str`, `panic("no route to {name}", ...)`, `assert(cond)`, `assert(cond, "{n} of 4 rows", ...)` | none |
 | `io.read_stdin(arena) -> []u8`, `io.read_stdin_some([]mut u8) -> !usize` | `/io/stdin:ro` |
-| `os.argc() -> usize`, `os.argv(usize) -> str`, `os.exit(i32)`, `os.pid() -> usize` | none |
+| `os.argc() -> usize`, `os.argv(usize) -> str`, `os.exit(i32)`, `os.pid() -> usize`, `os.self_exe([]mut u8) -> str`, `os.windows() -> bool` | none |
 | `os.random([]mut u8) -> !void` | `/rand:ro` |
 | `os.env(str) -> ?str` | `/env:ro` |
 | `clock.mono_ns() -> u64`, `clock.wall_ns() -> u64`, `clock.sleep_ms(u32)` | `/clock:ro` |
@@ -1057,9 +1125,11 @@ These calls need no import. The table names the weakest row of `main` that allow
 | `net.wss_dial(str, u16, str, str) -> !i32` | `/net:rw` |
 | `net.wss_send(i32, []u8) -> !usize` | `/net/tcp:wo` |
 | `net.wss_close(i32)` | `/net/tcp:stat` |
+| `factotum.dial_unix(str, ms) -> !i32`, `factotum.read(i32, []mut u8, ms) -> !usize`, `factotum.write(i32, []u8, ms) -> !usize`, `factotum.close(i32)` | `/factotum:rw` |
 | `proc.run(str, []str, []u8, []mut u8, &mut usize, ms) -> !i32` | `/proc:exec` |
 | `proc.exec(str, []str) -> !void`, `proc.spawn(str, []str) -> !i32`, `proc.kill(pid, signal) -> !void` | `/proc:exec` |
 | `proc.start(str, []str, []str, str, str, str, str) -> !i32`, `proc.wait_nb(i32, &mut i32) -> !bool` | `/proc:exec` |
+| `proc.start_pipes(str, []str, []str, str, &mut i32, &mut i32) -> !i32` | `/proc:exec` |
 | `proc.fork() -> !i32`, `proc.try_wait(i32) -> !i32` | `/proc/fork:ctl` |
 | the statement `rfork(1) { ... }` with its `bind(str, str, flags)` | `/proc/ns:ctl` |
 | `disk.set_write_budget(u64)`, `disk.bytes_written() -> u64` | none |
@@ -1146,10 +1216,11 @@ The compiler is written in Kuda and builds itself. [`SELF_HOSTING.md`](SELF_HOST
 | Target | Command | Input |
 |---|---|---|
 | Native program | `kuda build -o app main.kd` | a file or a folder with `func main` |
-| WebAssembly module | `kuda build --target=wasm32 twice.kd twice.wasm` | functions that only compute |
+| WebAssembly module | `kuda build --target=wasm32 twice.kd twice.wasm` | a file or a folder with functions that only compute |
 | Go file | `kuda build --target=gopkg twice.kd twice.go` | functions that only compute |
 | GPU kernels | `kuda build --target=ptx maps.kd maps.ptx` | functions with one `par for` |
 | Browser module | `kuda build --target=browser -o app.js app.kd` | functions that use `x.browser` |
+| WebGPU page | `kuda build --target=webgpu -o scene.html scene.sel` | a Selena graph, see [`SELENA_GRAPHS.md`](SELENA_GRAPHS.md) |
 
 `kuda targets` prints the targets and the platforms of a native build. `kuda help` lists the commands, and `kuda help build` the options of one. The [compiler manual](../kudac/standalone/README.md) explains them.
 
