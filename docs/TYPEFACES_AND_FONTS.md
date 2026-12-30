@@ -1,6 +1,6 @@
 # Typefaces and fonts
 
-`kuda font` makes, checks, edits and shrinks TrueType fonts, with or without variable axes, and writes them as TTF, WOFF or WOFF 2.0. This page is for people who design a small typeface, change an existing one, or prepare a font for a web page or a 3D scene. The library behind the command is [`x.font`](../x/font.kd).
+`kuda font` makes, checks, edits and shrinks TrueType fonts, with or without variable axes, and writes them as TTF, WOFF or WOFF 2.0. This page is for people who design a small typeface, change an existing one, or prepare a font for a web page or a 3D scene. The library behind the command is [`std.textlayout`](../stdlib/textlayout/font_author.kd).
 
 ## Make a font
 
@@ -227,29 +227,29 @@ A WOFF 2.0 file has the 48-byte header with the signature `wOF2`, a directory wi
 
 ## Use the library
 
-`x.font` has the same functions for a Kuda program. It has no global state and does not allocate: you pass the document and the buffers.
+`std.textlayout` has the same font authoring functions for a Kuda program. It has no global state and does not allocate: you pass the document and the buffers.
 
 ```kuda
 pkg main
 
-import x.font
+import std.textlayout
 
 // The document and the output are large, so keep them out of the stack.
-var doc: font.FontDoc
+var doc: textlayout.FontDoc
 
 var ttf: [262144]u8
 
 func main() -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    let dna = font.DefaultMonoDNA()
-    font.DocInit(&mut doc, "Example Mono", "Regular", dna)
-    if font.GenerateParametricASCII(&mut doc, dna) != font.KF_OK {
+    let dna = textlayout.DefaultMonoDNA()
+    textlayout.DocInit(&mut doc, "Example Mono", "Regular", dna)
+    if textlayout.GenerateParametricASCII(&mut doc, dna) != textlayout.KF_OK {
         eprintln("invalid design parameters")
         return 1
     }
-    var found: [64]font.LintDiag
-    let lint = font.LintFace(&doc, found)
-    let out = font.EncodeTTF(&doc, ttf)
-    if out.err != font.KF_OK || fs.write_file("mono.ttf", ttf[0..out.len]).err != 0 {
+    var found: [64]textlayout.LintDiag
+    let lint = textlayout.LintFace(&doc, found)
+    let out = textlayout.EncodeTTF(&doc, ttf)
+    if out.err != textlayout.KF_OK || fs.write_file("mono.ttf", ttf[0..out.len]).err != 0 {
         eprintln("cannot write mono.ttf")
         return 1
     }
@@ -331,7 +331,7 @@ WOFF 1.0 and WOFF 2.0 files hold all of these tables.
 
 ### Shape and draw text
 
-[`x.textlayout`](../x/textlayout.kd) reads a font and lays out text with it.
+[`std.textlayout`](../stdlib/textlayout/layout.kd) reads a font and lays out text with it (including i18n script segmentation, BiDi reordering, Arabic joining, grapheme clusters, fallback font chains, vertical writing modes, and hit-testing/caret geometry).
 
 | Task | Calls |
 |---|---|

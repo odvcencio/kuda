@@ -1,0 +1,189 @@
+pkg parallax
+
+import (
+    std.selena
+    std.wire
+)
+
+test "the PNG proof preserves the master and reads its blue-first pixels in RGB order" {
+    let bgr = [0.0f32, 0.25f32, 2.0f32]
+    let rgb = [2.0f32, 0.25f32, 0.0f32]
+    var file: [512]u8
+    var expected: [512]u8
+    let options = selena.FilmOptions.{ depth: 16, filmic: true }
+    let size = selena.EncodePng(1, 1, options, rgb[..], expected[..])
+    assert(size > 26 && expected[24] == 16 && expected[25] == 2)
+    assert(encodeShot(1, 1, true, bgr[..], file[..]) == size && file[..size] == expected[..size])
+    assert(encodeShot(1, 1, true, bgr[..], file[..size - 1]) == 0)
+    let n = encodeShot(1, 1, false, bgr[..], file[..])
+    assert(n > 0 && file[0] == 118 && file[1] == 47 && file[2] == 49 && file[3] == 1)
+    assert(bgr[2] == 2.0f32)
+}
+
+test "EXR frames cover one 60-second cycle with a bounded shutter" {
+    let args = ["image.exr", "1439", "16"]
+    assert(exposure(args[..0]).samples == 0)
+    let still = exposure(args[..1])
+    assert(still.path == "image.exr" && still.frame == 0 && still.samples == 1)
+    assert(exposure(args[..2]).frame == 1439 && exposure(args[..2]).samples == 1)
+    assert(exposure(args[..]).samples == 16)
+    let tooMany = ["out", "0", "1", "2"]
+    assert(exposure(tooMany[..]).samples == 0)
+    let badPaths = ["", "-o"]
+    for path in badPaths {
+        let values = [path]
+        assert(exposure(values[..]).samples == 0)
+    }
+    let badFrames = ["", "-1", "1.5", "1440", "18446744073709551616"]
+    for frame in badFrames {
+        let values = ["out.exr", frame]
+        assert(exposure(values[..]).samples == 0)
+    }
+    let badCounts = ["", "-1", "0", "17", "3x", "18446744073709551616"]
+    for samples in badCounts {
+        let values = ["out.exr", "0", samples]
+        assert(exposure(values[..]).samples == 0)
+    }
+}
+
+test "a lens requires a frame, 2 to 64 samples, finite focus and a physical aperture" {
+    let args = ["image.exr", "1439", "64", "--lens", "1", "0.81"]
+    let shot = exposure(args[..])
+    assert(shot.samples == 64 && shot.frame == 1439 && shot.focus == 1.0)
+    assert(math.abs(shot.radius - 0.03204 / 1.62) < 1.0e-12 && shot.radius < 0.02)
+    let far = ["out", "0", "2", "--lens", "120", "64"]
+    assert(exposure(far[..]).samples == 2 && exposure(far[..]).focus == 120.0)
+    assert(exposure(args[..4]).samples == 0 && exposure(args[..5]).samples == 0)
+    let wrong = ["out", "1", "4", "--lenses", "2.8", "2.8"]
+    let extra = ["out", "1", "4", "--lens", "2.8", "2.8", "1"]
+    assert(exposure(wrong[..]).samples == 0 && exposure(extra[..]).samples == 0)
+    let badCounts = ["0", "1", "65", "-1", "18446744073709551616"]
+    for n in badCounts {
+        let values = ["out", "0", n, "--lens", "2.78", "2.8"]
+        assert(exposure(values[..]).samples == 0)
+    }
+    let badNumbers = ["", "-1", "0", "NaN", "Inf", "1e999", "2x", "0.8", "121"]
+    for value in badNumbers {
+        let focus = ["out", "0", "8", "--lens", value, "1.4"]
+        let aperture = ["out", "0", "8", "--lens", "3.13", value]
+        assert(exposure(focus[..]).samples == 0 && exposure(aperture[..]).samples == 0)
+    }
+    let near = ["out", "0", "2", "--lens", "0.999", "2.8"]
+    let small = ["out", "0", "2", "--lens", "2.78", "64.01"]
+    assert(exposure(near[..]).samples == 0 && exposure(small[..]).samples == 0)
+}
+
+test "the centered shutter wraps frame zero and single samples are sharp" {
+    var shot = Exposure.{ frame: 97, samples: 1 }
+    assert(shutterTime(&shot, 0) == 97.0 / 24.0)
+    for n in 1..lensLimit + 1 {
+        shot.samples = n
+        let center = 97.0 / 24.0
+        var previous = center - 1.0 / 96.0
+        for sample in 0..n {
+            let time = shutterTime(&shot, sample)
+            let opposite = shutterTime(&shot, n - 1 - sample)
+            assert(time > previous && time < center + 1.0 / 96.0)
+            assert(math.abs(time + opposite - 2.0 * center) < 1.0e-12)
+            previous = time
+        }
+    }
+    shot.frame = 0
+    shot.samples = 2
+    assert(math.abs(shutterTime(&shot, 0) - (60.0 - 1.0 / 192.0)) < 1.0e-12)
+    assert(math.abs(shutterTime(&shot, 1) - 1.0 / 192.0) < 1.0e-12)
+}
+
+test "every shutter balances its pupil and pixel samples on the focus plane" {
+    let args = ["image.exr", "0", "64", "--lens", "2.78", "1.4"]
+    var shot = exposure(args[..])
+    var view: [viewBytes]u8
+    var other: [viewBytes]u8
+    let half = (filmSide as f64) * 0.5
+    let slope = filmFocal * shot.radius / shot.focus + 1.0 / (filmSide as f64)
+    for n in 2..lensLimit + 1 {
+        shot.samples = n
+        var sum: [4]f64
+        var disk: f64
+        var pixel: f64
+        for i in 0..n {
+            assert(filmView(&shot, i, view[..]))
+            assert(filmView(&shot, i, other[..]))
+            for j in 144..viewBytes {
+                assert(view[j] == other[j])
+            }
+            var r = wire.NewByteReader(view[144..])
+            var optics: [4]f64
+            for j in 0..4 {
+                optics[j] = wire.ReadF32LE(&mut r) as f64
+                sum[j] += optics[j]
+                if n % 2 == 1 && i == n / 2 {
+                    assert(optics[j] == 0.0)
+                }
+            }
+            assert(wire.ReadF32LE(&mut r) == shot.radius as f32)
+            assert(wire.ReadF32LE(&mut r) == slope as f32)
+            assert(wire.ReadF32LE(&mut r) == 0.0 && wire.ReadF32LE(&mut r) == 0.0)
+            // Reproject a point on the optical axis at the focus depth.
+            // Only subpixel jitter may remain after the pupil shift.
+            let dx = half * (filmFocal * optics[0] / shot.focus - optics[2])
+            let dy = half * (optics[3] - filmFocal * optics[1] / shot.focus)
+            let r2 = (optics[0] * optics[0] + optics[1] * optics[1]) / (shot.radius * shot.radius)
+            assert(r2 <= 1.000001 && math.abs(dx) <= 0.500001 && math.abs(dy) <= 0.500001)
+            assert(math.abs(optics[2]) <= slope && math.abs(optics[3]) <= slope)
+            disk += r2
+            pixel += dx * dx + dy * dy
+        }
+        for value in sum {
+            assert(math.abs(value) < 1.0e-12)
+        }
+        if n == lensLimit {
+            // The unit disk and unit pixel have mean square radii 1/2 and 1/6.
+            assert(math.abs(disk / (n as f64) - 0.5) < 0.06)
+            assert(math.abs(pixel / (n as f64) - 1.0 / 6.0) < 0.02)
+        }
+    }
+    assert(!filmView(&shot, shot.samples, view[..]) && !filmView(&shot, 0, view[..144]))
+    let pinhole = exposure(args[..1])
+    assert(filmView(&pinhole, 0, view[..]))
+    for j in 144..viewBytes {
+        assert(view[j] == 0)
+    }
+}
+
+test "integrate averages HDR half samples in linear BGR before EXR encoding" {
+    // Red 4 plus 2, green minus 0.25 plus 0.5, blue 0.5 plus 1.
+    let a = [0u8, 68, 0, 180, 0, 56, 0, 60]
+    let b = [0u8, 64, 0, 56, 0, 60, 0, 60]
+    var sum: [3]f32
+    sum[0] = 9.0
+    assert(integrate(a[..], sum[..], true))
+    assert(sum[0] == 0.5 && sum[1] == -0.25 && sum[2] == 4.0)
+    assert(integrate(b[..], sum[..], false))
+    assert(resolveExposure(sum[..], 2) == 3.0)
+    let names = ["B", "G", "R"]
+    var encoded: [512]u8
+    let n = selena.EncodeExr(1, 1, names[..], sum[..], encoded[..])
+    assert(n == selena.ExrSize(1, 1, names[..]) && n > 12)
+    var r = wire.NewByteReader(encoded[n - 12..n])
+    assert(wire.ReadF32LE(&mut r) == 0.75 && wire.ReadF32LE(&mut r) == 0.125 && wire.ReadF32LE(&mut r) == 3.0)
+    let bad = [0u8, 124, 0, 0, 0, 0, 0, 0]
+    assert(!integrate(bad[..], sum[..], true))
+    assert(!integrate(a[..7], sum[..], false) && !integrate(a[..], sum[..2], false))
+    assert(selena.ExrSize(filmSide, filmSide, names[..]) <= filmScratch.len)
+}
+
+test "the camera sample requires the exact page and slot bindings" {
+    let proxy = mesh(pageCount)
+    let length = pack(proxy)
+    var directory: selena.MeshPages
+    assert(pin(proxy, length, &mut directory))
+    let first = [1u32, 29u32, 5u32, 32u32]
+    let swap = [29u32, 1u32, 5u32, 32u32]
+    assert(!resident(&directory, first[..]))
+    assert(deliver(&directory, first[..]) && resident(&directory, first[..]))
+    assert(!resident(&directory, swap[..]) && !resident(&directory, first[..3]))
+    heap.table[4] ^= 1
+    assert(!resident(&directory, first[..]))
+    assert(deliver(&directory, swap[..]) && resident(&directory, swap[..]))
+}

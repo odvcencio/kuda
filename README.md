@@ -87,7 +87,7 @@ install -D -m 755 bin/kuda "$HOME/.local/bin/kuda"
 
 ```text
 $ kuda version
-kuda 0.20.0 (pure-Kuda native compiler, linux/amd64)
+kuda 0.21.0 (pure-Kuda native compiler, linux/amd64)
 ```
 
 **From source.** Kuda is written in Kuda, so you need a working `kuda` first. In a checkout of this repository:
@@ -149,7 +149,7 @@ tests=1 passed=1 failed=0
 | `--target=browser` | A JavaScript file that works with the page |
 | `--target=gopkg` | A Go source file of numeric functions. In `main`, `-o <folder>` writes a package with assembly for amd64 and arm64. |
 | `--target=ptx` | Kernels for NVIDIA GPUs |
-| `--target=webgpu` | One HTML page that runs a [Selena pass graph](docs/SELENA_GRAPHS.md) with WebGPU. It is in `main` and not in v0.20.0. |
+| `--target=webgpu` | One HTML page that runs a [Selena pass graph](docs/SELENA_GRAPHS.md) with WebGPU. |
 
 [Platforms and concurrency](docs/MULTIPLATFORM_AND_CONCURRENCY.md) says what each platform leaves out.
 
@@ -230,7 +230,7 @@ Internals:
 | `cmd/`, `mcp/`, `kdm/` | Files left from the earlier compiler, which was written in Go |
 | `assets/` | Logos |
 
-The source of that earlier compiler is at the Git tag `bootstrap-go-archive`; its last release was `v0.15.1`. Four of its commands are still in `kuda help`: `fix`, `miri`, `mod` and `verify-receipt`. `kuda` refuses them with status 2 and says how to install `v0.15.1`.
+The source of the earlier compiler is at the Git tag `bootstrap-go-archive`. The standalone compiler implements `acid`, `fix`, `miri`, `mod`, `pprof`, `sim` and `verify-receipt` in Kuda. See [the tooling guide](docs/TOOLING_AND_ENTERPRISE.md#inspect-a-program).
 
 ## Contributing, security and licence
 

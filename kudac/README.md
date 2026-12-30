@@ -132,8 +132,8 @@ For Linux and macOS, a default build then sends each function that it can expres
 | `standalone/part.kd` | One file of a package as the argument of `test`, `verify` or `explain`: whether it needs the other files, and which ones |
 | `standalone/embed.kd` | `--embed`, and reading the pages of `@mdpp_file` |
 | `standalone/mdpp.kd` | `@mdpp` and `@mdpp_file`: the path rules, and the HTML as a value of the program |
-| `standalone/markdown.kd`, `standalone/markdown_code.kd` | `kuda md`, and the calls into `x.mdpp`, which turns Markdown into HTML and colours code |
-| `standalone/markdown_text.kd` | Empty. Its code is in `x/mdpp/inline.kd` |
+| `standalone/markdown.kd`, `standalone/markdown_code.kd` | `kuda md`, and the calls into `std.mdpp`, which turns Markdown into HTML and colours code |
+| `standalone/markdown_text.kd` | Empty. Its code is in `stdlib/mdpp/inline.kd` |
 | `standalone/highlight.kd` | `kuda highlight` |
 | `standalone/markup.kd` | Compiles Kuda Markup (`.kdm`) to Kuda, with the checks `KD6000` to `KD6010` |
 | `standalone/host.kd` | Embedded library, and reading source files |

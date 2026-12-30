@@ -988,7 +988,7 @@ Phantom parameters are not units. `@unit("m/s")` on a constant gives it a dimens
 
    | Import | Finds |
    |---|---|
-   | `import std.text`, `import x.web` | a module inside the compiler (`KD5002` if unknown) |
+   | `import std.text`, `import std.web` | a module inside the compiler (`KD5002` if unknown) |
    | `import app.store.codec` | the folder `store/codec` of the project `app` |
    | `import shimu` | a dependency from `kuda.toml` |
    | `import "std/text"`, `import "example.com/you/app/store"` | the same, as a path |
@@ -1074,7 +1074,7 @@ An attribute stands before a declaration. The compiler ignores a name that it do
 | `@banked` | two copies of a package variable, see [the manual](../kudac/standalone/README.md#keep-two-copies-of-a-package-variable) | nothing |
 | `@export("name")` | the name of a function in a WebAssembly or browser module; in a Go file, `double_it` names the wrapper `DoubleIt` | nothing |
 
-**Contracts.** A condition can be quoted, which allows `&&` and `||`: `@requires("lo <= hi && x >= 0")`. `kuda verify` reports a division of integers whose divisor can be zero with `COUNTEREXAMPLE`; `@requires(d != 0)` settles it. It reports a division of floats only if the divisor is zero for every input, as in `x / 0.0`. If it does not know the type, as for a type parameter `T`, it reports `UNPROVEN`. The program does not test a contract when it runs, and `kuda verify` does not prove `@ensures`. Use `guard` or `assert` where a wrong value must stop the work.
+**Contracts.** A condition can be quoted, which allows `&&` and `||`: `@requires("lo <= hi && x >= 0")`. `kuda verify` reports a division of integers whose divisor can be zero with `COUNTEREXAMPLE`; `@requires(d != 0)` settles it. It reports a division of floats when the divisor is known to be zero at that point, including `x / 0.0` and `x / d` inside `if d == 0.0`. If it does not know the type, as for a type parameter `T`, it reports `UNPROVEN`. The program does not test a contract when it runs, and `kuda verify` does not prove `@ensures`. Use `guard` or `assert` where a wrong value must stop the work.
 
 **Automatic derivatives.** `@grad` is accepted on a function. The function `name_grad` that it should add is not built yet.
 
@@ -1224,7 +1224,7 @@ The compiler is written in Kuda and builds itself. [`SELF_HOSTING.md`](SELF_HOST
 
 `kuda targets` prints the targets and the platforms of a native build. `kuda help` lists the commands, and `kuda help build` the options of one. The [compiler manual](../kudac/standalone/README.md) explains them.
 
-`kuda acid`, `bootstrap`, `emit-c23-parser`, `eval`, `k8s`, `pprof`, `resume` and `task` ended with the retired Go-based compiler. `v0.15.1` is the last release that has them.
+The [tooling guide](TOOLING_AND_ENTERPRISE.md#inspect-a-program) explains how to inspect a program with `kuda acid`, interpret it with `kuda miri`, simulate it with `kuda sim` and inspect a profile with `kuda pprof top`. The retired commands are `bootstrap`, `emit-c23-parser`, `eval`, `k8s`, `resume` and `task`.
 
 ---
 

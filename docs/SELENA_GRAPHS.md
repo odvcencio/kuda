@@ -40,7 +40,10 @@ camera controls and closes after 120 frames.
 [Parallax](../examples/selena/stream/scene.sel) animates 16,384 manta rays
 in 32 schools. The GPU moves each ray, culls by viewing frustum and projected
 size, compacts the visible poses and picks four detail pages. The material
-deforms the fins and tail. A final pass adds water, light and depth haze.
+deforms the fins and tail and adjusts the normals as they bend. Light patterns
+move across the skin in world space. Water absorbs each color at a different
+rate. The water pass writes the linear composite to `beauty`. A separate
+display pass adds bloom, grades the colors, applies AgX and dithers the result.
 
 Run these commands from the Kuda checkout. The release archive does not
 contain this example or its server. Use a new asset directory and new HTML
@@ -73,6 +76,82 @@ moved and animated frames and saves a snapshot. The native example feeds
 pages from memory between renders. The browser example loads them over the
 network.
 
+### Focus a still in WebGPU
+
+Use the `reef` assets above. Both the embedded and HTTP page modes support
+progressive exposure. This example names the pass that writes the linear
+water composite before the display grade.
+
+```sh
+kuda build --target=webgpu --assets reef --pages reef/geometry.bin --motion examples/selena/stream/motion.kd --accumulate water --focus-depth z -o lens.html examples/selena/stream/scene.sel
+```
+
+Open `lens.html`, select **Lens** or focus the canvas and press **F**.
+Time stops. Try 2.78 m at f/1.2, then press **]** three times to bring
+the distant water into focus. **[** halves the distance. Drag to turn,
+scroll to zoom or press Home to reset the camera. The image refines over
+2 to 64 samples. Changing the camera or replacing a mesh starts a fresh
+exposure. The page stops submitting frames when the image settles.
+When **Tap to focus** appears, tap the manta to focus on it. Tap clear
+water to focus at the far end of the lens. A drag still turns the camera.
+Select **Save EXR** to download the [linear frame](SELENA_FILM.md#save-a-webgpu-still)
+before grading. You can save with or without `--focus-depth`.
+Press **F** again to inspect the pinhole image or Space to play.
+
+To open directly on a still, append
+`?photo&focus=2.78&fstop=1.2&samples=32`. The three numbers are the
+defaults. The browser holds time fixed across pupil and subpixel samples.
+For a time interval that includes motion blur, use the native shutter
+controls below.
+
+### Export an ungraded frame
+
+On an Apple Silicon Mac, choose a new filename and run the example from
+the project root. The first command takes a sharp frame at time zero.
+The second averages eight poses around the one-second mark.
+
+```sh
+kuda run examples/selena/stream -- --exr ray.exr
+kuda run examples/selena/stream -- --exr flight.exr 24 8
+```
+
+The optional frame number runs from 0 through 1439 at 24 fps. Choose
+1 through 16 samples. With more than one, the camera opens for 1/48 of
+a second, centered on the requested frame. At frame zero the shutter
+wraps around the 60-second loop. If a sample needs different meshes,
+the renderer loads them and redraws at the same time before adding it
+to the exposure.
+
+The 1536 × 1536 [OpenEXR](SELENA_FILM.md#capture-a-linear-hdr-pass-on-metal)
+stores scene-linear B, G and R as 32-bit floats. Values above 1 survive.
+The browser and `--verify` preview include the display pass. Use the EXR to
+set your own exposure and grade.
+
+### Focus through an aperture
+
+In the opening pose, the eyes of the nearest ray are about 2.78 meters
+from the camera. To hold them in focus while softening the distant school,
+sample the pupil of a 32.04 mm lens at f/1.2. The two commands use the
+same sample pattern.
+
+```sh
+kuda run examples/selena/stream -- --exr focused.exr 0 32 --lens 2.78 1.2
+kuda run examples/selena/stream -- --png focused.png 0 32 --lens 2.78 1.2
+```
+
+The two lens values are axial focus distance in meters (1 through 120)
+and f-number (0.81 through 64). A smaller f-number opens the pupil and
+softens objects further from the focus plane. With `--lens`, supply a
+frame and 2 through 64 samples. Each sample moves the eye, offsets the
+projection and samples a fraction of a pixel. Both levels of culling
+cover the full aperture. A lens sample can reveal an object behind a fin
+even when the center of the pupil cannot see it.
+
+The `--png` proof compresses highlights and writes 16-bit sRGB after
+averaging the linear samples. It omits the browser's bloom and creative
+grade. The [camera primitives](SELENA_FILM.md#focus-a-ray-and-a-raster-camera)
+also work with other scenes.
+
 ### Cull a million animated instances
 
 Use the same geometry, camera and shading passes with the
@@ -85,7 +164,9 @@ kuda run scripts/selena_serve -- reef/wide.html reef/geometry.bin 8080
 
 Stop the earlier preview first, or choose another port. For an offline
 copy, switch to `--pages`. Use `--verify-wide` in place of `--verify` for
-the corresponding offscreen Metal check.
+the corresponding offscreen Metal check. Use `--exr-wide` in place of
+`--exr` to capture the larger scene. The corresponding PNG mode is
+`--png-wide`. For frame zero, try a focus distance of 3.13 meters.
 
 The virtual population is 1,048,576. A compute pass tests 16,384 pairs of
 opposite clusters, each cluster containing 32 swimmers. It can reject
@@ -97,7 +178,9 @@ the frustum and those with projected radius below about 1.13 pixels at
 depends on the camera and time.
 
 The larger graph keeps the same four geometry slots. It reserves more
-storage for cluster lengths, compacted poses and draw inputs. Inspect
+storage for cluster lengths, compacted poses and draw inputs. Both graphs
+reserve 45 MiB for render targets. Their declared resource budgets are
+48 MiB and 72 MiB respectively. Inspect
 both allocations with `kuda selena --plan examples/selena/stream/wide.sel`
 and the canvas counters described below.
 
@@ -309,10 +392,135 @@ on an invalid block. Drag to turn, scroll to zoom and use Reset to return
 to time zero. With focus on the picture, use Space, the arrow keys,
 plus, minus and Home. The page starts paused for reduced motion.
 
+For [progressive stills](#focus-a-still-in-webgpu), pass
+`--accumulate PASS` and provide a second export in the motion file.
+
+```kd
+func Expose(sample: f64, samples: f64, focus: f64, fNumber: f64, mut view: []mut u8) -> bool
+```
+
+Kuda first calls `Animate` at a fixed time, then `Expose` with a zero-based
+index, the total sample count, the focus distance in meters and the
+f-number. Use the mutable view for one sample's projection and culling
+bounds. The player restores the unjittered block after queueing each draw.
+See [motion.kd](../examples/selena/stream/motion.kd) for a balanced
+disk sampler that also covers each subpixel stratum.
+
+Choose an opaque post pass that clears one internal `rgba16float` output
+on every frame. A later pass must sample the result. Kuda rejects a depth
+attachment, a conditional writer, a layer or a physical slot another pass
+can overwrite. The first sample replaces the old image. Each later sample
+contributes a weight of `1 / (sample + 1)` through WebGPU blending in
+the same half-float target. This trades precision for a fixed footprint.
+The display grade runs after the blend.
+
+To focus on a visible surface, also pass `--focus-depth TEXTURE`. Name
+an internal `depth32float` attachment with a private slot and a single
+unconditional writer on every frame. Add this export to the motion file.
+
+```kd
+func FocusDistance(depth: f64, view: []u8) -> f64
+```
+
+The player dispatches a Selena compute kernel for one pixel of the last
+sample and reads back four bytes. The kernel sees the depth of that
+sample, which can vary at a silhouette. Convert the normalized depth
+to an axial distance in meters using the restored view. Return 1 through
+120 to set focus or zero to decline the tap. Parallax inverts its own
+projection and maps clear depth to the far plane. The player drops the
+result if the view or resident geometry changes during the readback.
+
 Append `?paused&size=1024` to inspect the first frame at a fixed resolution.
 Otherwise, the square canvas follows the display scale up to the graph's
 `maxSide`. Use `?count=8` for a graph with conditional passes. The default
 of zero skips those passes and uses their fallback buffers.
+
+### Embed a graph in a page
+
+Load the compiled HTML in a square iframe with `?embed&paused`. The canvas
+fills the frame and keeps drag, keyboard and tap-to-focus controls. Wheel
+and vertical touch scrolling stay with the page. Embedded playback stops
+submitting work out of view and resumes without advancing the scene clock
+by the time spent offscreen. Leave off `paused` for autoplay that respects
+the reader's reduced-motion preference.
+
+From a same-origin Kuda browser module, find `frame` in the iframe's
+`contentDocument`. Its `selena` property becomes available when the canvas
+fires `selena-ready`. Check the property first in case the event already
+fired. It clears on device loss. No cross-origin message channel is needed.
+
+Use `?embed&transparent` to draw a model over HTML or another scene.
+Set `color-scheme: dark` on the iframe itself to match the player.
+Browsers may paint an opaque backdrop when the frame and document
+disagree about the color scheme, even if the canvas is transparent.
+The player clears the page background and configures the WebGPU surface
+with premultiplied alpha. Clear uncovered pixels to transparent black.
+If a post pass resolves partial coverage, multiply the final display RGB
+by that coverage and write the coverage to alpha. An opaque sky or a post
+pass that writes alpha 1 everywhere will still hide the page underneath.
+Check `canvas.selena.transparent` before hiding a fallback illustration.
+Standalone pages and embeds without `transparent` keep an opaque surface.
+
+An ordinary `surface(screen) -> color` writes alpha 1. To preserve a
+transparent silhouette through a post pass, declare a `vec4` output and
+return a `Fragment`. This example unpremultiplies filtered light before
+tone mapping so a partially covered edge keeps its color.
+
+```sel
+material Film kind post {
+    output rgba: vec4
+    surface(screen) -> Fragment {
+        let pixel = sceneColor(screen.uv)
+        let light = pixel.rgb / max(pixel.a, 0.0001)
+        let rgb = linearToSRGB(toneAgX(light))
+        return Fragment(vec4(rgb * pixel.a, pixel.a))
+    }
+}
+```
+
+Each post color output needs a matching graph attachment. As with mesh
+passes, declare graph outputs as `vec4` in consecutive location order.
+Post shaders still cannot declare depth outputs or render state.
+
+| Call on `canvas.selena` | Result |
+| --- | --- |
+| `setPlaying(false)` | Pause at the current time. Use `true` to leave exposure mode and play. |
+| `reset()` | Restore the first frame and camera without changing playback. |
+| `expose(2.78, 1.4, 16)` | Freeze the scene and accumulate 16 samples at 2.78 m and f/1.4. Only present with `--accumulate`. |
+
+`expose` returns false without changing the camera if the focus is outside
+1–120 m, aperture outside f/0.81–64 or sample count outside 2–64 whole
+samples. Read `canvas.dataset.exposure` for `off`, `sampling` or `ready`.
+
+#### Change a material without replacing the frame
+
+The optional motion export below lets a page adjust a scene while it plays
+or while it is paused. For example, a view with a mode at byte 152 can
+switch between three ways of shading the same mesh.
+
+```kd
+func Control(channel: f64, x: f64, y: f64, z: f64, mut view: []mut u8) -> bool {
+    guard channel == 0.0 && y == 0.0 && z == 0.0 && view.len == 176 else {
+        return false
+    }
+    guard x == 0.0 || x == 1.0 || x == 2.0 else { return false }
+    let bits = math.f32_bits(x as f32)
+    for i in 0..4 {
+        view[152 + i] = (bits >> ((8 * i) as u32)) as u8
+    }
+    return true
+}
+```
+
+Call `canvas.selena.control(0, 2, 0, 0)` to select mode 2. Kuda checks the
+signature before emitting the page. The first argument must be a nonnegative
+safe integer, and the other three must be finite. The scene owns their meaning.
+Return true to keep the edit, restart any exposure and schedule a frame.
+Return false to restore the previous view bytes. Keep edits in the view and
+leave those bytes alone in `Animate`. The player preserves the clock, camera,
+geometry and GPU allocations.
+
+### Frame scheduling
 
 The player compiles pipelines asynchronously and records reusable WebGPU
 render bundles. It keeps the mesh, pipelines, buffers and fixed targets
@@ -429,6 +637,41 @@ kuda run scripts/selena_webgpu -- "$PWD/brooch.html" frames
 kuda run scripts/selena_webgpu -- --pixel "$PWD/sky.html" 31 115 184
 kuda run scripts/selena_webgpu -- --feedback "$PWD/pulse.html" 10
 ```
+
+To exercise Parallax, pass the embedded page or its loopback HTTP URL.
+Each check needs a new output directory for screenshots. The HTTP check
+also inspects the partial responses observed by Chrome.
+
+```sh
+kuda run scripts/selena_webgpu -- --frames 600 --stream "$PWD/parallax.html" local-frames
+kuda run scripts/selena_webgpu -- --frames 600 --stream http://127.0.0.1:8080/index.html served-frames
+kuda run scripts/selena_webgpu -- --exposure "$PWD/lens.html" focused-frames
+kuda run scripts/selena_webgpu -- --exposure --pick --exr "$PWD/lens.html" "$PWD/lens-exports"
+```
+
+`--pick` clicks the background and the manta and checks the change in
+focus and eye detail. `--exr` uses a separate browser context and needs
+an absolute path to a new directory the browser can write. It compares
+two downloaded files, including dimensions, channel order and highlights.
+
+For the next test start the preview server with `--delay-ms 1500`. The
+check turns the camera with requests pending, verifies that stale pages
+never reach the heap and compares the same paused view before and after
+promotion. It also interrupts replacements with the heap full and checks
+that **Retry detail** recovers the missing meshes without resetting the
+camera. The last command deliberately opens a page that needs HTTP as a
+local file. The fallback should stay visible without repeated downloads.
+
+```sh
+kuda run scripts/selena_webgpu -- --stream --churn http://127.0.0.1:8080/index.html interrupted-frames
+kuda run scripts/selena_webgpu -- --stream --missing "$PWD/reef/live.html" fallback-frames
+```
+
+The streaming check expects the example's first eight feedback words in
+order. They count frames, total population, visible instances, culled
+instances, full meshes, fallback meshes, nearby instances and distinct
+pages requested by nearby instances. Other graphs can use their own
+meaning for these eight words.
 
 The first command checks input, motion, pause, reset, the number of
 pending frames and a narrow viewport. It saves desktop, mobile and

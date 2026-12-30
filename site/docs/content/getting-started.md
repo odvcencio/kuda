@@ -223,7 +223,7 @@ Builds never use the network. They read the module from the cache and stop with 
 | Command | What it does |
 | --- | --- |
 | `kuda fmt main.kd` | Print the file in the standard format |
-| `kuda fmt --check main.kd` | Print nothing, and fail if the format differs |
+| `kuda fmt --check main.kd` | Print nothing if the format is standard; else fail and name the first line that differs |
 | `kuda check .` | Report errors, and write no program |
 | `kuda lint .` | Report code that is allowed but doubtful |
 | `kuda test .` | Run the `test` blocks |

@@ -495,8 +495,86 @@ func editor() -> bool uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
     return true
 }
 
+func buildNoMir(name: str, source: str, platform: str) -> i32 uses /proc:exec, /fs:rw {
+    let out = path(name)
+    let src = cat(out, ".kd")
+    fs.unlink(out)
+    if !save(src, source.bytes()) {
+        return -1
+    }
+    let args: [8]str = ["-i", "PATH=", compiler, "build", "--mir=off", cat("--platform=linux/", platform), "-o", out]
+    var all: [9]str
+    for i in 0..args.len {
+        all[i] = args[i]
+    }
+    all[8] = src
+    return run("/usr/bin/env", all)
+}
+
+func refProg(stmt: str) -> str {
+    return cat("pkg main\nfunc id<T>(v: T) -> T { return v }\nfunc main() uses /io/stdout:wo {\n    var x: i64 = 7\n    var b: bool = true\n    var y: i64 = 5\n    var p = id(&x)\n    var q = id(&x)\n    var pb = id(&b)\n    ", cat(stmt, "\n}\n"))
+}
+
+func refBad(name: str, stmt: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = refProg(stmt)
+    let full = cat("KD2015 ", want)
+    if !refusedOn("amd64", name, src, full) || !refusedOn("arm64", name, src, full) {
+        return false
+    }
+    let rc = buildNoMir(name, src, "amd64")
+    if rc == 2 && str.contains(text(), full) && !fs.exists(path(name)) {
+        return true
+    }
+    eprintln("FAIL {} --mir=off exit {}, output [{}] expected [{}]", name, rc, text(), full)
+    return false
+}
+
+func refNoMainBad(name: str, source: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = cat(path(name), ".kd")
+    if !save(src, source.bytes()) {
+        return false
+    }
+    let rc = check(name)
+    if rc == 1 && str.contains(text(), "KD2015") && str.contains(text(), want) {
+        return true
+    }
+    eprintln("FAIL check {} exit {}, output [{}] expected [{}]", name, rc, text(), want)
+    return false
+}
+
+// Operators on &T must fail with KD2015 instead of operating on the address.
+func refOperators() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !refBad("ref-mul", "assert(y * p == 35)", "incompatible operation: i64 * &i64: dereference with *") || !refBad("ref-eq-r", "assert(p == 7)", "incompatible operation: &i64 == i64: dereference with *") || !refBad("ref-eq-l", "assert(7 == p)", "incompatible operation: i64 == &i64: dereference with *") || !refBad("ref-add", "let _ = p + 1", "incompatible operation: &i64 + i64: dereference with *") || !refBad("ref-lt", "let _ = p < q", "incompatible operation: &i64 < &i64") || !refBad("ref-neg", "let _ = -p", "incompatible operation: -&i64") || !refBad("ref-tilde", "let _ = ~p", "incompatible operation: ~&i64") || !refBad("ref-bang", "let _ = !pb", "incompatible operation: !&bool") || !refBad("ref-addeq", "p += 1", "incompatible operation: &i64 + i64: dereference with *") || !refBad("ref-muleq", "y *= p", "incompatible operation: i64 * &i64: dereference with *") {
+        return false
+    }
+    if !refNoMainBad("ref-nm-mul", "pkg p\nfunc f(p: &i64, y: i64) -> bool { return y * p == 35 }\n", "incompatible operation: i64 * &i64: dereference with *") || !refNoMainBad("ref-nm-eq", "pkg p\nfunc f(p: &i64) -> bool { return p == 7 }\n", "incompatible operation: &i64 == i64: dereference with *") || !refNoMainBad("ref-nm-borrow-mismatch", "pkg p\nfunc f(p: &i64, q: u8) -> bool { return p == &q }\n", "incompatible operation: &i64 == &u8") || !refNoMainBad("ref-nm-arr-len", "pkg p\nstruct Box<T> { v: T }\nfunc f(a: &[2]u8, b: &[3]u8) -> bool { return a == b }\n", "incompatible operation: &[2]u8 == &[3]u8") || !refNoMainBad("ref-nm-chan-arr-len", "pkg p\nstruct Box<T> { v: T }\nfunc f(a: chan<[2]u8>, b: chan<[3]u8>) -> bool { return a == b }\n", "incompatible operation: chan<[2]u8> == chan<[3]u8>") {
+        return false
+    }
+    let nmIdOkSrc = cat(path("ref-nm-id-ok"), ".kd")
+    if !save(nmIdOkSrc, "pkg p\nfunc id<T>(x: T) -> T { return x }\nfunc f(p: &i64) -> bool { return p == id(p) }\n".bytes()) {
+        return false
+    }
+    if check("ref-nm-id-ok") != 0 {
+        eprintln("FAIL check ref-nm-id-ok output [{}]", text())
+        return false
+    }
+    let nmInferOkSrc = cat(path("ref-nm-infer-ok"), ".kd")
+    if !save(nmInferOkSrc, "pkg p\nfunc f(p: &u8) -> bool {\n    let x = 7u8\n    return p == &x\n}\n".bytes()) {
+        return false
+    }
+    if check("ref-nm-infer-ok") != 0 {
+        eprintln("FAIL check ref-nm-infer-ok output [{}]", text())
+        return false
+    }
+    if !accepted("ref-ok", refProg("assert(y * *p == 35 && *p == 7 && p == q && !(p != q))\n    println(\"ok\")"), "ok\n") {
+        return false
+    }
+    println("PASS operators on references refused (MIR, direct, arm64, sema) and dereferenced/same-type == allowed")
+    return true
+}
+
 func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    return phantom() && zeroCost() && geometry() && colours() && mistakes() && operators() && editor()
+    return phantom() && zeroCost() && geometry() && colours() && mistakes() && operators() && refOperators() && editor()
 }
 
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {

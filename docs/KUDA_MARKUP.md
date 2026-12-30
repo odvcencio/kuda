@@ -81,7 +81,7 @@ Run `kuda check pages` on the folder of the package. A `.kdm` file alone is refu
 
 - `{expr}` writes a value. Text (`str` and `[]u8`) is escaped for HTML.
 - Spaces and line breaks with nothing else between two tags or values are dropped: `{first} {last}` writes the two names without a space. Write the space as a value: `{first}{" "}{last}`.
-- URL attributes (`href`, `src`, `action`, `poster`, `formaction`, `xlink:href`, `xml:base`, `data`, `cite`, `background`, `manifest`, `ping`, `longdesc`, `codebase`, `dynsrc`, `lowsrc`) take only a safe address: a path, or one that starts with `http:`, `https:`, `mailto:` or `tel:`. The compiler checks text (`KD6003`). A value is checked when the page is written, with `SafeHref` of `x.web`, and an unsafe one leaves the whole attribute out. A character reference in the scheme, as in `javascript&#58;`, is refused too.
+- URL attributes (`href`, `src`, `action`, `poster`, `formaction`, `xlink:href`, `xml:base`, `data`, `cite`, `background`, `manifest`, `ping`, `longdesc`, `codebase`, `dynsrc`, `lowsrc`) take only a safe address: a path, or one that starts with `http:`, `https:`, `mailto:` or `tel:`. The compiler checks text (`KD6003`). A value is checked when the page is written, with `SafeHref` of `std.web`, and an unsafe one leaves the whole attribute out. A character reference in the scheme, as in `javascript&#58;`, is refused too.
 - `srcset` and `imagesrcset` take only text, and each address in it is checked: `srcset="/a.png 1x, /b.png 2x"`. A value, as in `srcset={u}`, gives `KD6003`.
 - `style` takes only text, and the CSS rules below hold for it: `style="color: red"`. A value, as in `style={s}`, gives `KD6005`. Use `class:name={cond}` for a style that depends on a value.
 - `@html(expr)` and `{@html(expr)}` write text without escaping. Use them only for HTML that you made or checked. They work between tags only: `title={@html(s)}` gives `KD6002`.
@@ -212,10 +212,10 @@ Save it as `page.kd`, run `kuda run page.kd` and open <http://127.0.0.1:8080/>. 
 | `{value}` | `w.WriteEsc(value.bytes())` |
 | `@if`, `@for`, `@match` | `if`, `for`, `match` |
 | `<Slot />` | Two functions, one for the markup before the content and one for the markup after it |
-| `href={url}` with a URL from outside | Check it with `web.SafeHref` from `x.web`, then write it with `WriteEsc` |
+| `href={url}` with a URL from outside | Check it with `web.SafeHref` from `std.web`, then write it with `WriteEsc` |
 | `<style>` | A CSS file that the page links to. Class names are global, so choose names that do not clash |
 | `@island component` | A `wasm32` kernel, browser code in Kuda, or both. See [Web and 3D graphics](WEB_AND_GFX3D.md) |
-| `@action` and `<Form>` | A handler that reads `req.FormValue` and checks a token with `web.VerifyCsrf` from `x.web` |
+| `@action` and `<Form>` | A handler that reads `req.FormValue` and checks a token with `web.VerifyCsrf` from `std.web` |
 | `@requires`, `@ensures`, `@invariant` | Contracts in Kuda code, checked by `kuda verify`. See [Verification](VERIFICATION.md) |
 
 [Shimu](https://github.com/odvcencio/shimu) is a web framework written in Kuda. It has file routes, `layout.html` files with a `<Slot />`, fragments, CSS for each page and signed forms. It builds pages from HTML files, not from `.kdm`.
@@ -356,7 +356,7 @@ No command turns a folder of `.kdm` files into a site. Choose the page for a pat
 
 `@action func subscribe(email: str) uses /fs/leads:wo { ... }` declares a function that a form names. `<Form action={subscribe} method="post">` becomes `<form action="/_kdm/action/subscribe" method="post">`. The rest is up to your server:
 
-1. Make a token with `web.SignCsrf` from `x.web` and pass it to the page as a prop.
+1. Make a token with `web.SignCsrf` from `std.web` and pass it to the page as a prop.
 2. Put it in the form: `<input type="hidden" name="csrf" value={token} />`.
 3. Answer `POST /_kdm/action/subscribe`. Read the fields with `req.FormValue`, check the token with `web.VerifyCsrf`, and then call `subscribe`.
 

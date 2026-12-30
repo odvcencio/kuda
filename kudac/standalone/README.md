@@ -64,11 +64,11 @@ kuda: unknown flag "--arch" for "kuda lint"
 usage: kuda lint [--strict] [--json] <file.kd>
 ```
 
-The last group of the list holds four commands that only the Go-based compiler had: `fix`, `miri`, `mod` and `verify-receipt`. That compiler is retired: its source is at the Git tag `bootstrap-go-archive`, and its last release is v0.15.1. `kuda` refuses these commands with status 2, says how to install the old compiler, and never starts it.
+Use `kuda miri main.kd` to check one execution or `kuda sim main.kd` to repeat a program with controlled seeds. The [tooling guide](../../docs/TOOLING_AND_ENTERPRISE.md#inspect-a-program) covers both commands, `acid`, `fix`, `mod`, `pprof` and `verify-receipt`.
 
 Use `kuda md render -` and `kuda highlight --html -` to render standard input. [Native markup](../../docs/KUDA_MARKUP.md) compiles `.kdm` components in packages.
 
-Eight more commands have no successor. `acid`, `bootstrap`, `emit-c23-parser`, `eval`, `k8s`, `pprof`, `resume` and `task` are unknown commands.
+The retired commands are `bootstrap`, `emit-c23-parser`, `eval`, `k8s`, `resume` and `task`.
 
 `kuda build` keeps the programs that it makes, and `--no-cache` turns that off. See [The build cache](#the-build-cache). `check`, `verify` and `run` accept the option and ignore it, because they use no cache.
 
@@ -77,7 +77,7 @@ These options of `kuda build` have no section of their own:
 | Option | Effect |
 |---|---|
 | `--embed <name>=<path>` | Puts a file into the program. The source reads it as `@embed_bytes("name")` or `@embed_str("name")` and never sees the path. `check` and `run` take the option too. |
-| `--pprof` | Builds a program that writes a CPU profile in the pprof format when you start it with `--cpuprofile=<path>`. Read the profile with `go tool pprof` |
+| `--pprof` | Builds a program that writes a CPU profile in the pprof format when you start it with `--cpuprofile=<path>`. Read the profile with `kuda pprof top <path>` |
 | `--target=browser` | Writes JavaScript for a file that imports `x.browser`. See [Build a browser module](#build-a-browser-module) |
 | `--target=webgpu` | Writes a web page that draws a Selena graph. See [Open a graph in a browser](../../docs/SELENA_GRAPHS.md#open-a-graph-in-a-browser) |
 | `--target=gopkg` | Writes a Go package that a Go program can import. See `docs/GO_INTEROP.md` |
@@ -87,7 +87,7 @@ These options of `kuda build` have no section of their own:
 | Command | Use |
 |---|---|
 | `kuda new app`, `kuda init` | Make a project with `kuda.toml` and `main.kd`, in a new folder or in this one |
-| `kuda fmt file.kd` | Prints the file in the standard format and does not change it. `--check` prints nothing and exits with status 1 if the format differs |
+| `kuda fmt file.kd` | Prints the file in the standard format and does not change it. `--check` prints nothing if the file is in the standard format. If it is not, it exits with status 1 and names the file and the first line that differs on the error stream, as `main.kd:12: the format differs from the output of kuda fmt, first on this line` |
 | `kuda doc file.kd` | Prints the declarations of a file with their comments, as Markdown |
 | `kuda highlight file.kd` | Prints the code as HTML with a `<span class="tk-kw">` around each coloured part, for a page that shows code. `-` reads standard input. See [Print code as HTML](#print-code-as-html) |
 | `kuda explain file.kd`, `kuda explain folder` | Prints the capabilities, the layout of each struct, and size and stack of each function: of one file, or of a whole package |
@@ -413,7 +413,7 @@ tests=2 passed=1 failed=1
 
 To run the tests of one file of a larger package, pass that file. `kuda test` then reads the other files of the package too: see [Name one file of a package](#name-one-file-of-a-package).
 
-To test a package, pass its folder. The command then also reads the `*_test.kd` files, which `build`, `run` and `check` skip. They need the same `pkg` name. No build ships them, so `kuda.lock` and the capability list in `kuda.toml` do not cover them. Tests in imported packages do not run.
+To test a package, pass its folder. The command then also reads the `*_test.kd` files, which `build`, `run` and `check` skip. They need the same `pkg` name. `kuda test` compares them neither with `kuda.lock` nor with the capability list in `kuda.toml`. This holds for `kuda test` only: a `build` or `run` that names a `*_test.kd` file reads it as source and [checks both](#build-a-test-program-in-a-project-with-a-lockfile). Tests in imported packages do not run.
 
 `kuda test --list calc.kd` prints the tests of one file and runs nothing. `kuda test --emit-harness calc.kd` prints the source of a program that runs them.
 
@@ -863,7 +863,7 @@ probe.kd:2:44: slice_bounds COUNTEREXAMPLE at byte 53
 probe.kd:3:44: div_non_zero COUNTEREXAMPLE at byte 104
 ```
 
-A division of floats by zero gives an infinity or a NaN and does not stop the program. It is reported only if the divisor is zero for every input: a literal such as `0.0` or `-0.0`, a constant of the same package that is zero, or a `let` or `var` that has no other value at that place. If the verifier does not know the type of a division, as in `func f<T>(a: T, b: T) -> T { return a / b }`, the line has `UNPROVEN` in place of `COUNTEREXAMPLE`, and the exit status is 1 too. With `--json` it is an entry of its own in `contracts`, with that `status`. The verifier does not look at `/=` and `%=`, and it does not follow a divisor through a cast or a reference.
+A division of floats by zero gives an infinity or a NaN and does not stop the program. It is reported when the verifier knows the divisor is zero where it is used. Examples include `0.0` or `-0.0`, a constant of the same package that is zero, or a `let` or `var` that has no other value at that place. A test such as `if d == 0.0` also establishes zero inside that branch. If the verifier does not know the type of a division, as in `func f<T>(a: T, b: T) -> T { return a / b }`, the line has `UNPROVEN` in place of `COUNTEREXAMPLE`, and the exit status is 1 too. With `--json` it is an entry of its own in `contracts`, with that `status`. The verifier does not look at `/=` and `%=`, and it does not follow a divisor through a cast or a reference.
 
 An `assert` that stops such an argument is not an error. `--json` counts it in `assertion_exits`. **An empty list of counterexamples does not prove that a function is safe for every input.**
 
@@ -1145,7 +1145,7 @@ The compiler itself is one of these programs:
 
 `net.try_read(fd, dst)` does the same and takes the bytes. `net.try_write(fd, src)` sends what fits and returns that count, which can be less than `src.len`. It needs `/net/tcp:wo`, and error 11 means that there is no room now.
 
-`x.web` reads an HTTP request with a fixed length in two steps:
+`std.web` reads an HTTP request with a fixed length in two steps:
 
 1. Call `web.ReadFixedHead(fd, buf, timeoutMs)`. Check the route, the permissions and the declared length before you go on. State 0 means that the body is not complete.
 2. Pass the same bytes at the start of a large enough buffer to `web.ReadFixedBody(fd, buf, head, timeoutMs)`. Read `buf[msg.body..msg.used]` only in state 1.
@@ -1196,6 +1196,7 @@ keys.kd:6 near 'Pick': KD4401 @constant_time violated in main.Pick: variable-lat
 
 - `check` and `build` look at the functions that the program uses. For a library without `main`, and for a function that nothing calls, use `kuda verify`, which checks the source only.
 - `--tape` and `--instrument=counts` skip this check, and the build prints a note.
+- The check does not follow a secret that a called function writes through a `&mut` argument or into a slice. A variable that is filled that way counts as public in the caller, so a branch on it passes. Return the value instead, or keep the code that branches out of the function with `@constant_time`.
 - **The check finds known causes. It does not measure time**, and it knows nothing about a certain processor.
 
 ### Rules that reject a silent zero
@@ -3851,7 +3852,12 @@ The compiler does not enforce every policy that a workspace can declare.
 
 ### Write and check a lockfile
 
-`kuda lock` writes `kuda.lock` beside the manifest. The file has the version, the digests and the capabilities of your package and of each dependency, also of a dependency with a path. `[package.sources]` lists each `.kd` and `.kdm` file of the package, without the tests. A path starts at `src/` if the package has that folder, and otherwise at the folder of the package. The list leaves out a folder with a `kuda.toml` of its own and the folders `.git`, `.kuda`, `.k8d`, `.cache` and `dist`:
+`kuda lock` writes `kuda.lock` beside the manifest. The file has the version, the digests and the capabilities of your package and of each dependency, also of a dependency with a path. For each package it lists the SHA-256 digests of the files:
+
+- `[package.sources]` has each `.kd` and `.kdm` file, without the tests. A path starts at `src/` if the package has that folder, and otherwise at the folder of the package.
+- `[package.tests]` has each `*_test.kd` file, also one outside `src/`. A path starts at the folder of the package. A package without such a file has no such table.
+
+Both leave out a folder with a `kuda.toml` of its own and the folders `.git`, `.kuda`, `.k8d`, `.cache`, `.eusocia` and `dist`.
 
 ```text
 $ ./bin/kuda lock app
@@ -3860,7 +3866,7 @@ $ ./bin/kuda lock --verify app
 kuda lock: ok (2 package(s) verified)
 ```
 
-The same sources give the same file. After a source of the dependency changed, the checks fail:
+The same files give the same lock. After a source of the dependency changed, the checks fail:
 
 ```text
 $ ./bin/kuda lock --verify app
@@ -3870,13 +3876,32 @@ kuda lock: KD5010 [app] kuda.lock drift at line 22
 | Command | What it does |
 |---|---|
 | `kuda lock` | Writes the file |
-| `kuda lock --verify` | Compares the file with the sources and writes nothing |
+| `kuda lock --verify` | Compares the file with the sources and the tests and writes nothing |
 | `kuda audit` | The same comparison. It also reports a dependency that needs more than the manifest allows (`KD4202`, `KD4305`, `KD4306`), and a version that is neither a version tag nor a commit, because its content can change (`KD5015`) |
 | `check`, `build` | Refuse a package whose sources do not match an existing file |
 
 `--json` works with `lock` and `audit`. All of them end with status 1 when something does not match, except `build`, which ends with status 2.
 
 `kuda lock` writes version 1 of the format. The compiler also reads version 2, which records capabilities, the four budgets of the package, the exported `@no_panic` functions and the exported `@shareable` types.
+
+### Build a test program in a project with a lockfile
+
+A `*_test.kd` file can be a program of its own, with `pkg main` and a `main`:
+
+```sh
+./bin/kuda lock
+./bin/kuda build -o ./e2e tests/e2e_test.kd
+```
+
+- `build`, `run` and `check` compare the file that you name with `[package.tests]`. They stop with `KD5010` if it changed or is not in the table. Run `kuda lock` again after a change that you want.
+- A changed test that you do not name stops no build. `kuda lock --verify` and `kuda audit` report it.
+- `uses` in the lock leaves out the capabilities of the tests. The program itself can use only what `[capabilities]` in `kuda.toml` allows (`KD4202`).
+
+Some commands do not read the lock, for tests or for any other source: `check` of one file without a `main`, and a build of one file with `--target=wasm32`, `--target=browser` or `--target=gopkg`.
+
+A lock without `[package.tests]`, for example one from v0.20.0, stays valid, but a build that names a `*_test.kd` file stops with `KD5010` until you run `kuda lock`. The other way round does not work: if the lock has the table, `build`, `run`, `check` and `test` of v0.20.0 stop with `KD5010`.
+
+A lock has at most 8,192 files in the tables of all packages together, and at most 1 MiB. `kuda lock` leaves out a test with `"`, `\`, `=` or a control character in its path, so a build that names that file stops with `KD5010`.
 
 ## Build DeltaDB
 
@@ -3980,13 +4005,13 @@ func main() uses /io/stdout:wo, /io/stderr:wo {
 | Purpose | Modules |
 |---|---|
 | Text and data in memory | `std.text`, `std.collections`, `std.sort`, `std.core` |
-| Formats | `std.base64`, `std.cbor`, `std.csv`, `std.decimal`, `std.hex`, `std.json`, `std.time`, `std.toml`, `std.uuid`, `std.wire`, `std.xml`, [`x.mdpp`](#markdown-pages) |
+| Formats | `std.base64`, `std.cbor`, `std.csv`, `std.decimal`, `std.hex`, `std.json`, `std.time`, `std.toml`, `std.uuid`, `std.wire`, `std.xml`, [`std.mdpp`](#markdown-pages) |
 | Files and archives | `std.env`, `std.flate`, `std.fs`, `std.path`, `std.tar` |
-| Network | `std.http`, `std.https`, `std.url`, `std.tls`, `std.x509`, `std.plan9`, `x.web`, `x.netplay` |
+| Network | `std.http`, `std.https`, `std.url`, `std.tls`, `std.x509`, `std.mesh`, `std.plan9`, `std.web` |
 | Cryptography | `std.crypto`, `std.aead`, `std.bigmod`, `std.ec`, `std.factotum`, `std.mldsa`, `std.pqc`, `std.rsa`, `std.sha512`, `std.x25519` |
-| Mathematics | `std.math`, `std.math3d`, `std.sci`, `std.space`, `x.turboquant` |
+| Mathematics | `std.math`, `std.math3d`, `std.sci`, `std.space` |
 | Tasks | `std.task` |
-| Graphics, sound and text | `std.keyframes`, `std.scene`, `std.selena`, `x.font`, `x.media`, `x.scene3d`, `x.textlayout` |
+| Graphics, sound and text | `std.keyframes`, `std.media`, `std.scene`, `std.scene3d`, `std.selena`, `std.textlayout` |
 
 `kuda doc` prints the declarations of a library with their comments, for example `./bin/kuda doc stdlib/json.kd`. `stdlib/README.md` in a checkout describes the libraries.
 
@@ -4173,7 +4198,7 @@ One program can keep the vault for others. `HandleFrame` and `ServeConn` serve i
 
 The first suite covers the typed functions of the eleven modules above. The second one runs a program for each type of `std.collections` and compares the output with stored results.
 
-`kuda test stdlib/json.kd` runs the test blocks of one library. It refuses the source files of `std.text`, `std.crypto`, `std.sort` and `x.turboquant` with `cannot extend bundled package`, because every build loads these four. The first suite runs a copy of `stdlib/text.kd` under another package name.
+`kuda test stdlib/json.kd` runs the test blocks of one library. It refuses the source files of `std.text`, `std.crypto`, `std.sort` and `std.sci` with `cannot extend bundled package`, because every build loads these four. The first suite runs a copy of `stdlib/text.kd` under another package name.
 
 ## Fetch a file over HTTPS
 
@@ -4265,7 +4290,7 @@ These parts are missing:
 - It does not use a proxy.
 - A server with TLS 1.2 only, or with AES only, cannot be reached.
 
-X25519 and ChaCha20-Poly1305 have no branch and no array index that depends on a secret. `kuda verify` checks that in their source, and `check` and `build` check the functions with [`@constant_time`](#check-code-that-handles-secrets) also in the machine code. The inner functions of `std.pqc` that work on secrets carry `@constant_time` too. The packages `std.bigmod`, `std.ec` and `std.rsa` are for public keys and signatures only. Their time depends on their input.
+X25519 and ChaCha20-Poly1305 have no branch and no array index that depends on a secret. `kuda verify` checks that in their source, and `check` and `build` check the functions with [`@constant_time`](#check-code-that-handles-secrets) also in the machine code. The inner functions of `std.pqc` that work on secrets carry `@constant_time` too. So do `SignDeterministic` of `std.ec` and the functions below `PublicKey` for P-256, which work on a private key. The time of `std.bigmod`, of `std.rsa` and of the rest of `std.ec` depends on the input: use them for public keys and for checking signatures only.
 
 ### Verify with the TLS suite
 
@@ -5224,7 +5249,7 @@ such as `onclick`. A `\` before `$`, `:`, `{` or `[` makes it a plain character.
 `\|` in a table is a `|` in its cell, in each page. Markdown++ 0.6.3 cut the row
 there in a page of 2,048 bytes or more with at least three headings, and 33 rows
 of the manuals lost their layout. The constant `MdSplitEscapedPipes` in
-`x/mdpp/blocks.kd` brings that HTML back, to compare a page with
+`stdlib/mdpp/blocks.kd` brings that HTML back, to compare a page with
 Markdown++ 0.6.3. A row with fewer cells than the heading gets no empty cells.
 
 Limits: 1,048,576 bytes and 65,534 blocks in one page, 65,536 bytes of text in
@@ -5233,12 +5258,12 @@ one paragraph, 64 nested blocks, 256 columns in a table, and 1,024 pages with
 block of more than 65,536 bytes has no colours.
 
 A program can also render Markdown while it runs, with the same renderer.
-`import x.mdpp` puts it into the program:
+`import std.mdpp` puts it into the program:
 
 ```kuda
 pkg main
 
-import x.mdpp
+import std.mdpp
 
 var html: [65536]u8
 

@@ -1,0 +1,1549 @@
+pkg main
+
+import (
+    kudac
+    std.crypto
+    std.mldsa
+)
+
+// Pure-Kuda `kuda mod`: signed module pack, verify, and keygen using
+// FIPS 204 ML-DSA-65 (`std.mldsa`) and SHA-256 Merkle trees (`std.crypto`).
+const (
+    ModMagic: str = "KUDA-MOD-V1"
+    ModAlg: str = "ML-DSA-65"
+    ModCtx: str = "kuda-mod-v1"
+    ModMaxFiles: usize = 256
+    ModMaxCaps: usize = 64
+    ModMaxFindings: usize = 64
+    ModMaxDepth: usize = 16
+    ModMaxQueue: usize = 256
+    ModMaxArchive: usize = 4194304
+    ModMaxFileBytes: usize = 1048576
+    ModMaxArena: usize = 262144
+    ModMaxCanon: usize = 16384
+    ModMaxKeyFile: usize = 32768
+    ModDirKindDir: u8 = 4
+    ModDirKindFile: u8 = 8
+    ModHexShaLen: usize = 64
+    ModHexSeedLen: usize = 64
+    ModHexPkLen: usize = 3904
+    ModHexSkLen: usize = 8064
+    ModHexSigLen: usize = 6618
+)
+
+struct ModFile {
+    rel: str,
+    full: str,
+    sha_raw: [32]u8,
+    sha_hex: str,
+    size: usize,
+    data_off: usize,
+}
+
+var mod_arena: [262144]u8
+
+var mod_arena_used: usize
+
+var mod_overflow: bool
+
+var mod_uncertain: bool
+
+var mod_files: [256]ModFile
+
+var mod_file_count: usize
+
+var mod_order: [256]usize
+
+var mod_caps: [64]str
+
+var mod_cap_count: usize
+
+var mod_findings: [64]str
+
+var mod_finding_count: usize
+
+var mod_archive: [4194304]u8
+
+var mod_archive_len: usize
+
+var mod_file_buf: [1048576]u8
+
+var mod_canon_buf: [16384]u8
+
+var mod_canon_len: usize
+
+var mod_key_buf: [32768]u8
+
+var mod_seed: [32]u8
+
+var mod_pk: [1952]u8
+
+var mod_sk: [4032]u8
+
+var mod_sig: [3309]u8
+
+var mod_override_pk: [1952]u8
+
+var mod_nodes_a: [8192]u8
+
+var mod_nodes_b: [8192]u8
+
+var mod_hex_pk: [3904]u8
+
+var mod_hex_sk: [8064]u8
+
+var mod_hex_sig: [6618]u8
+
+var mod_hex_seed: [64]u8
+
+var mod_hex_root: [64]u8
+
+var mod_hex_tmp: [64]u8
+
+var mod_dir_buf: [65536]u8
+
+var mod_caps_csv: [2048]u8
+
+var mod_caps_csv_len: usize
+
+var mod_hash_state: crypto.Sha256State
+
+var mod_digest: crypto.Sha256Digest
+
+func mod_reset() {
+    mod_arena_used = 0
+    mod_overflow = false
+    mod_uncertain = false
+    mod_file_count = 0
+    mod_cap_count = 0
+    mod_finding_count = 0
+    mod_archive_len = 0
+    mod_canon_len = 0
+    mod_caps_csv_len = 0
+}
+
+func mod_store_bytes(b: []u8) -> str {
+    if b.len > mod_arena.len - mod_arena_used {
+        mod_overflow = true
+        return ""
+    }
+    let st = mod_arena_used
+    for i in 0..b.len {
+        mod_arena[st + i] = b[i]
+    }
+    mod_arena_used = st + b.len
+    return mod_arena[st..mod_arena_used].as_str()
+}
+
+func mod_store(s: str) -> str {
+    return mod_store_bytes(s.bytes())
+}
+
+func mod_join2(a: str, b: str) -> str {
+    if a.len + b.len > mod_arena.len - mod_arena_used {
+        mod_overflow = true
+        return ""
+    }
+    let st = mod_arena_used
+    for i in 0..a.len {
+        mod_arena[st + i] = a[i]
+    }
+    for i in 0..b.len {
+        mod_arena[st + a.len + i] = b[i]
+    }
+    mod_arena_used = st + a.len + b.len
+    return mod_arena[st..mod_arena_used].as_str()
+}
+
+func mod_join3(a: str, b: str, c: str) -> str {
+    if a.len + b.len + c.len > mod_arena.len - mod_arena_used {
+        mod_overflow = true
+        return ""
+    }
+    let st = mod_arena_used
+    var n = st
+    for i in 0..a.len {
+        mod_arena[n] = a[i]
+        n += 1
+    }
+    for i in 0..b.len {
+        mod_arena[n] = b[i]
+        n += 1
+    }
+    for i in 0..c.len {
+        mod_arena[n] = c[i]
+        n += 1
+    }
+    mod_arena_used = n
+    return mod_arena[st..n].as_str()
+}
+
+func mod_add_finding(msg: str) {
+    if mod_finding_count < ModMaxFindings {
+        mod_findings[mod_finding_count] = mod_store(msg)
+        mod_finding_count += 1
+    }
+}
+
+func mod_hex_encode(src: []u8, mut dst: []mut u8) {
+    for i in 0..src.len {
+        let b = src[i] as u32
+        dst[i * 2] = lk_hex_digit(b >> 4u32)
+        dst[i * 2 + 1] = lk_hex_digit(b)
+    }
+}
+
+func mod_hex_nibble(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 {
+        return (c - 48u8) as i32
+    }
+    if c >= 97u8 && c <= 102u8 {
+        return (c - 87u8) as i32
+    }
+    if c >= 65u8 && c <= 70u8 {
+        return (c - 55u8) as i32
+    }
+    return -1
+}
+
+func mod_hex_decode(src: str, mut dst: []mut u8) -> bool {
+    if src.len != dst.len * 2 {
+        return false
+    }
+    for i in 0..dst.len {
+        let hi = mod_hex_nibble(src[i * 2])
+        let lo = mod_hex_nibble(src[i * 2 + 1])
+        if hi < 0 || lo < 0 {
+            return false
+        }
+        dst[i] = ((hi << 4) | lo) as u8
+    }
+    return true
+}
+
+func mod_sha256_bytes(data: []u8, mut raw_out: []mut u8) {
+    crypto.Sha256Init(&mut mod_hash_state)
+    crypto.Sha256Update(&mut mod_hash_state, data)
+    crypto.Sha256Final(&mut mod_hash_state, &mut mod_digest)
+    for i in 0..32 {
+        raw_out[i] = mod_digest.bytes[i]
+    }
+}
+
+func mod_trim(s: str) -> str {
+    var a: usize = 0
+    var b = s.len
+    while a < b && (s[a] == 32u8 || s[a] == 9u8 || s[a] == 13u8 || s[a] == 10u8) {
+        a += 1
+    }
+    while b > a && (s[b - 1] == 32u8 || s[b - 1] == 9u8 || s[b - 1] == 13u8 || s[b - 1] == 10u8) {
+        b -= 1
+    }
+    return str.slice(s, a, b)
+}
+
+func mod_strip_dot_slash(p: str) -> str {
+    var s = p
+    while s.starts_with("./") {
+        s = str.slice(s, 2, s.len)
+    }
+    while s.len > 1 && s[s.len - 1] == 47u8 {
+        s = str.slice(s, 0, s.len - 1)
+    }
+    return s
+}
+
+func mod_basename(p: str) -> str {
+    let s = mod_strip_dot_slash(p)
+    var last: usize = 0
+    for i in 0..s.len {
+        if s[i] == 47u8 {
+            last = i + 1
+        }
+    }
+    if last >= s.len {
+        return s
+    }
+    return str.slice(s, last, s.len)
+}
+
+func mod_str_eq_bytes(a: str, b: str) -> bool {
+    return a == b
+}
+
+func mod_add_cap(cap: str) {
+    if cap == "" {
+        return
+    }
+    for i in 0..mod_cap_count {
+        if mod_caps[i] == cap {
+            return
+        }
+    }
+    if mod_cap_count >= ModMaxCaps {
+        mod_overflow = true
+        return
+    }
+    mod_caps[mod_cap_count] = mod_store(cap)
+    mod_cap_count += 1
+}
+
+func mod_sort_caps_and_format() -> str {
+    var i: usize = 1
+    while i < mod_cap_count {
+        let cur = mod_caps[i]
+        var j = i
+        while j > 0 && lk_str_lt(cur, mod_caps[j - 1]) {
+            mod_caps[j] = mod_caps[j - 1]
+            j -= 1
+        }
+        mod_caps[j] = cur
+        i += 1
+    }
+    mod_caps_csv_len = 0
+    for k in 0..mod_cap_count {
+        if k > 0 {
+            if mod_caps_csv_len >= mod_caps_csv.len {
+                mod_overflow = true
+                return ""
+            }
+            mod_caps_csv[mod_caps_csv_len] = 44u8
+            mod_caps_csv_len += 1
+        }
+        let c = mod_caps[k]
+        if c.len > mod_caps_csv.len - mod_caps_csv_len {
+            mod_overflow = true
+            return ""
+        }
+        for m in 0..c.len {
+            mod_caps_csv[mod_caps_csv_len + m] = c[m]
+        }
+        mod_caps_csv_len += c.len
+    }
+    return mod_caps_csv[0..mod_caps_csv_len].as_str()
+}
+
+func mod_has_unsafe_cap() -> bool {
+    for i in 0..mod_cap_count {
+        if mod_caps[i] == "/unsafe" || mod_caps[i].starts_with("/unsafe/") || mod_caps[i].starts_with("/unsafe:") {
+            return true
+        }
+    }
+    return false
+}
+
+func mod_is_build_script(rel: str) -> bool {
+    let base = mod_basename(rel)
+    return base == "Makefile" || base == "makefile" || base == "GNUmakefile" || base == "build.rs" || base.ends_with(".sh")
+}
+
+// Only portable, relative components have a single archive spelling.
+func mod_valid_path(rel: str) -> bool {
+    var start: usize = 0
+    for i in 0..rel.len + 1 {
+        if i == rel.len || rel[i] == ByteSlash {
+            if i == start || rel[start] == ByteDot {
+                return false
+            }
+            start = i + 1
+        } else if rel[i] <= 31 || rel[i] == 127 || rel[i] == ByteBackslash || rel[i] == ByteColon {
+            return false
+        }
+    }
+    return true
+}
+
+// Refuse copies of the signing file, including the plain seed form accepted
+// by mod_load_keyfile. Also catch other Kuda private key files in the tree.
+func mod_key_material(data: []u8) -> bool {
+    let text = data.as_str()
+    var start: usize = 0
+    for i in 0..text.len + 1 {
+        if i < text.len && text[i] != ByteNewline {
+            continue
+        }
+        let line = mod_trim(str.slice(text, start, i))
+        start = i + 1
+        if line.starts_with("seed=") || line.starts_with("sk=") {
+            return true
+        }
+        if line.len == ModHexSeedLen || line.len == ModHexSkLen {
+            var hex = true
+            for j in 0..line.len {
+                if mod_hex_nibble(line[j]) < 0 {
+                    hex = false
+                    break
+                }
+            }
+            if hex {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Use the compiler lexer for all literals, comments and format expressions.
+// A row is optional in Kuda. A call may have an effect even without a row,
+// so --pure only accepts a conservative, call-free subset of the language.
+func mod_scan_kd_bytes(rel: str, src: []u8, has_init_out: &mut bool) {
+    if src.len > storage.len - filled {
+        mod_overflow = true
+        return
+    }
+    let begin = filled
+    for i, b in src {
+        storage[begin + i] = b
+    }
+    filled += src.len
+    scriptHeader(begin)
+    let first = count
+    lex(rel, begin, filled)
+    let end = count - 1
+    var i = first
+    while i < end {
+        let s = tokenSym[i]
+        if s == SymFunc && i + 2 < end && tokens[i + 1].word == "init" && tokenSym[i + 2] == SymLParen {
+            *has_init_out = true
+        }
+        if s == SymImport || (s == SymLParen && (i < first + 2 || tokenSym[i - 2] != SymFunc)) {
+            mod_uncertain = true
+        }
+        if tokens[i].kind == 1 && tokens[i].word == "uses" {
+            i += 1
+            if i >= end || tokenSym[i] != SymSlash {
+                mod_uncertain = true
+            }
+            while i < end && tokenSym[i] == SymSlash {
+                let from = i
+                let start = written
+                while i < end && (tokenSym[i] == SymSlash || tokenSym[i] == SymColon || tokens[i].kind == 1 || tokens[i].kind == 2 || tokenSym[i] == SymDot || tokenSym[i] == SymMinus) {
+                    if i != from && tokens[i].line > tokens[i - 1].line && tokenSym[i - 1] != SymSlash && tokenSym[i - 1] != SymColon {
+                        break
+                    }
+                    appendText(tokens[i].word)
+                    i += 1
+                }
+                mod_add_cap(spellings[start..written].as_str())
+                if i >= end || tokenSym[i] != SymComma {
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        i += 1
+    }
+}
+
+func mod_scan_source(rel: str, data: []u8, has_init: &mut bool) {
+    if rel.ends_with(".kd") {
+        mod_scan_kd_bytes(rel, data, has_init)
+    } else if rel.ends_with(".kdm") {
+        let generated = markupForScan(rel, data)
+        if generated.len == 0 {
+            mod_overflow = true
+            return
+        }
+        mod_scan_kd_bytes(rel, generated, has_init)
+    }
+}
+
+func mod_unquote_toml(raw: str) -> str {
+    var end = raw.len
+    var in_q = false
+    for i in 0..raw.len {
+        let c = raw[i]
+        if c == 34u8 {
+            in_q = !in_q
+        } else if c == 35u8 && !in_q {
+            end = i
+            break
+        }
+    }
+    let s = mod_trim(str.slice(raw, 0, end))
+    if s.len >= 2 && s[0] == 34u8 && s[s.len - 1] == 34u8 {
+        return str.slice(s, 1, s.len - 1)
+    }
+    return s
+}
+
+func mod_parse_manifest(dir: str, name_out: &mut str, ver_out: &mut str) uses /fs:ro, /env:ro {
+    var name = mod_basename(dir)
+    if name == "" || name == "." {
+        let pwd = os.env("PWD") ?? ""
+        let base = mod_basename(pwd)
+        if base != "" && base != "." {
+            name = base
+        } else {
+            name = "module"
+        }
+    }
+    * name_out = mod_store(name)
+    * ver_out = "0.0.0"
+    let man_path = mod_join2(mod_strip_dot_slash(dir), "/kuda.toml")
+    let rd = lk_read_small_file(man_path, mod_file_buf)
+    if rd.err != 0 {
+        return
+    }
+    let text = mod_file_buf[0..rd.val].as_str()
+    var section = ""
+    var start: usize = 0
+    for i in 0..text.len + 1 {
+        if i < text.len && text[i] != 10u8 {
+            continue
+        }
+        let line = mod_trim(str.slice(text, start, i))
+        start = i + 1
+        if line == "" || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("[") {
+            let rb = str.slice(line, 1, line.len)
+            var end: usize = 0
+            while end < rb.len && rb[end] != 93u8 {
+                end += 1
+            }
+            section = mod_trim(str.slice(rb, 0, end))
+            continue
+        }
+        if section != "" && section != "package" {
+            continue
+        }
+        var eq: usize = 0
+        var found = false
+        for j in 0..line.len {
+            if line[j] == 61u8 {
+                eq = j
+                found = true
+                break
+            }
+        }
+        if !found {
+            continue
+        }
+        let k = mod_trim(str.slice(line, 0, eq))
+        let v = mod_unquote_toml(str.slice(line, eq + 1, line.len))
+        if k == "name" && v != "" {
+            *name_out = mod_store(v)
+        } else if k == "version" && v != "" {
+            *ver_out = mod_store(v)
+        }
+    }
+}
+
+func mod_compute_merkle_root(count: usize, use_order: bool, mut root_hex_out: []mut u8) {
+    if count == 0 {
+        var empty_raw: [32]u8
+        mod_sha256_bytes(b"", empty_raw[..])
+        mod_hex_encode(empty_raw[..], root_hex_out)
+        return
+    }
+    var n = count
+    for i in 0..n {
+        let idx = if use_order {
+            mod_order[i]
+        } else {
+            i
+        }
+        crypto.Sha256Init(&mut mod_hash_state)
+        crypto.Sha256Update(&mut mod_hash_state, b"leaf\x00")
+        crypto.Sha256Update(&mut mod_hash_state, mod_files[idx].rel.bytes())
+        crypto.Sha256Update(&mut mod_hash_state, b"\x00")
+        crypto.Sha256Update(&mut mod_hash_state, mod_files[idx].sha_raw[..])
+        crypto.Sha256Final(&mut mod_hash_state, &mut mod_digest)
+        for b in 0..32 {
+            mod_nodes_a[i * 32 + b] = mod_digest.bytes[b]
+        }
+    }
+    var use_a = true
+    while n > 1 {
+        let next_n = (n + 1) / 2
+        for k in 0..next_n {
+            let l_idx = k * 2
+            var r_idx = l_idx + 1
+            if r_idx >= n {
+                r_idx = l_idx
+            }
+            crypto.Sha256Init(&mut mod_hash_state)
+            if use_a {
+                crypto.Sha256Update(&mut mod_hash_state, mod_nodes_a[l_idx * 32..(l_idx + 1) * 32])
+                crypto.Sha256Update(&mut mod_hash_state, mod_nodes_a[r_idx * 32..(r_idx + 1) * 32])
+            } else {
+                crypto.Sha256Update(&mut mod_hash_state, mod_nodes_b[l_idx * 32..(l_idx + 1) * 32])
+                crypto.Sha256Update(&mut mod_hash_state, mod_nodes_b[r_idx * 32..(r_idx + 1) * 32])
+            }
+            crypto.Sha256Final(&mut mod_hash_state, &mut mod_digest)
+            if use_a {
+                for b in 0..32 {
+                    mod_nodes_b[k * 32 + b] = mod_digest.bytes[b]
+                }
+            } else {
+                for b in 0..32 {
+                    mod_nodes_a[k * 32 + b] = mod_digest.bytes[b]
+                }
+            }
+        }
+        use_a = !use_a
+        n = next_n
+    }
+    if use_a {
+        mod_hex_encode(mod_nodes_a[0..32], root_hex_out)
+    } else {
+        mod_hex_encode(mod_nodes_b[0..32], root_hex_out)
+    }
+}
+
+func mod_canon_put(s: str) {
+    if s.len > mod_canon_buf.len - mod_canon_len {
+        mod_overflow = true
+        return
+    }
+    for i in 0..s.len {
+        mod_canon_buf[mod_canon_len + i] = s[i]
+    }
+    mod_canon_len += s.len
+}
+
+func mod_bool_str(v: bool) -> str {
+    if v {
+        return "true"
+    }
+    return "false"
+}
+
+func mod_build_canonical_header(name: str, version: str, alg: str, merkle_hex: str, pure: bool, zero_build: bool, zero_init: bool, caps_csv: str) -> []u8 {
+    mod_canon_len = 0
+    mod_canon_put(ModMagic)
+    mod_canon_put("\nname=")
+    mod_canon_put(name)
+    mod_canon_put("\nversion=")
+    mod_canon_put(version)
+    mod_canon_put("\nalgorithm=")
+    mod_canon_put(alg)
+    mod_canon_put("\nmerkle_root=")
+    mod_canon_put(merkle_hex)
+    mod_canon_put("\npure=")
+    mod_canon_put(mod_bool_str(pure))
+    mod_canon_put("\nzero_build_scripts=")
+    mod_canon_put(mod_bool_str(zero_build))
+    mod_canon_put("\nzero_ambient_init=")
+    mod_canon_put(mod_bool_str(zero_init))
+    mod_canon_put("\ncaps=")
+    mod_canon_put(caps_csv)
+    mod_canon_put("\n")
+    return mod_canon_buf[0..mod_canon_len]
+}
+
+func mod_arch_put_str(s: str) {
+    if s.len > mod_archive.len - mod_archive_len {
+        mod_overflow = true
+        return
+    }
+    for i in 0..s.len {
+        mod_archive[mod_archive_len + i] = s[i]
+    }
+    mod_archive_len += s.len
+}
+
+func mod_arch_put_bytes(b: []u8) {
+    if b.len > mod_archive.len - mod_archive_len {
+        mod_overflow = true
+        return
+    }
+    for i in 0..b.len {
+        mod_archive[mod_archive_len + i] = b[i]
+    }
+    mod_archive_len += b.len
+}
+
+func mod_arch_put_byte(b: u8) {
+    if mod_archive_len >= mod_archive.len {
+        mod_overflow = true
+        return
+    }
+    mod_archive[mod_archive_len] = b
+    mod_archive_len += 1
+}
+
+func mod_arch_put_u64(v: u64) {
+    var buf: [24]u8
+    let n = lk_format_u64(buf, 0, v)
+    mod_arch_put_bytes(buf[0..n])
+}
+
+func mod_print_caps_json(csv: str) uses /io/stdout:wo {
+    print("[")
+    if csv != "" {
+        var first = true
+        var start: usize = 0
+        for i in 0..csv.len + 1 {
+            if i < csv.len && csv[i] != 44u8 {
+                continue
+            }
+            if !first {
+                print(",")
+            }
+            first = false
+            tl_print_json_str(str.slice(csv, start, i))
+            start = i + 1
+        }
+    }
+    print("]")
+}
+
+func mod_print_findings_json() uses /io/stdout:wo {
+    print("[")
+    for i in 0..mod_finding_count {
+        if i > 0 {
+            print(",")
+        }
+        tl_print_json_str(mod_findings[i])
+    }
+    print("]")
+}
+
+func mod_load_keyfile(path: str) -> bool uses /fs:ro, /io/stderr:wo {
+    let rd = lk_read_small_file(path, mod_key_buf)
+    if rd.err != 0 {
+        eprintln("kuda mod: cannot read key file {}", path)
+        return false
+    }
+    let text = mod_key_buf[0..rd.val].as_str()
+    var seed_hex = ""
+    var sk_hex = ""
+    var pk_hex = ""
+    var start: usize = 0
+    for i in 0..text.len + 1 {
+        if i < text.len && text[i] != 10u8 {
+            continue
+        }
+        let line = mod_trim(str.slice(text, start, i))
+        start = i + 1
+        if line == "" || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("seed=") {
+            seed_hex = mod_trim(str.slice(line, 5, line.len))
+        } else if line.starts_with("sk=") {
+            sk_hex = mod_trim(str.slice(line, 3, line.len))
+        } else if line.starts_with("pubkey=") {
+            pk_hex = mod_trim(str.slice(line, 7, line.len))
+        } else if line.starts_with("algorithm=") {
+            let alg = mod_trim(str.slice(line, 10, line.len))
+            if alg != ModAlg {
+                eprintln("kuda mod: unsupported key algorithm {}", alg)
+                return false
+            }
+        } else if seed_hex == "" && sk_hex == "" {
+            if line.len == ModHexSeedLen {
+                seed_hex = line
+            } else if line.len == ModHexSkLen {
+                sk_hex = line
+            }
+        }
+    }
+    if seed_hex != "" {
+        if !mod_hex_decode(seed_hex, mod_seed[..]) {
+            eprintln("kuda mod: invalid 32-byte hex seed in {}", path)
+            return false
+        }
+        if !mldsa.MlDsa65KeyGenInternal(mod_seed[..], mod_pk[..], mod_sk[..]) {
+            eprintln("kuda mod: ML-DSA-65 key derivation failed")
+            return false
+        }
+        return true
+    }
+    if sk_hex != "" {
+        if pk_hex == "" {
+            eprintln("kuda mod: key file with raw sk requires pubkey=<hex>")
+            return false
+        }
+        if !mod_hex_decode(sk_hex, mod_sk[..]) || !mod_hex_decode(pk_hex, mod_pk[..]) {
+            eprintln("kuda mod: invalid ML-DSA-65 sk/pubkey hex in {}", path)
+            return false
+        }
+        return true
+    }
+    eprintln("kuda mod: key file {} contains no seed or sk", path)
+    return false
+}
+
+func mod_walk_dir(root_dir: str, out_path: str, key_path: str) -> bool uses /fs:rw, /io/stderr:wo {
+    var queue: [256]str
+    var depth: [256]usize
+    var q_head: usize = 0
+    var q_tail: usize = 1
+    queue[0] = ""
+    depth[0] = 0
+    let norm_root = mod_strip_dot_slash(root_dir)
+    let norm_out = mod_strip_dot_slash(out_path)
+    while q_head < q_tail {
+        let rel_dir = queue[q_head]
+        let cur_depth = depth[q_head]
+        q_head += 1
+        var full_dir = norm_root
+        if rel_dir != "" {
+            full_dir = mod_join3(norm_root, "/", rel_dir)
+        }
+        let listed = fs.list(full_dir, mod_dir_buf)
+        if listed.err != 0 {
+            eprintln("kuda mod: cannot list directory {}", full_dir)
+            return false
+        }
+        let nbytes = listed.val
+        var off: usize = 0
+        while off < nbytes {
+            if nbytes - off < 20 {
+                eprintln("kuda mod: corrupt directory entry")
+                return false
+            }
+            let width = (mod_dir_buf[off + 16] as usize) + (mod_dir_buf[off + 17] as usize) * 256
+            if width < 20 || width > nbytes - off {
+                eprintln("kuda mod: invalid directory record")
+                return false
+            }
+            let kind = mod_dir_buf[off + 18]
+            let n_start = off + 19
+            off += width
+            var n_end = n_start
+            while n_end < off && mod_dir_buf[n_end] != 0u8 {
+                n_end += 1
+            }
+            let name = mod_dir_buf[n_start..n_end].as_str()
+            if name == "." || name == ".." {
+                continue
+            }
+            var rel = mod_store(name)
+            if rel_dir != "" {
+                rel = mod_join3(rel_dir, "/", name)
+            }
+            let full = mod_join3(norm_root, "/", rel)
+            if mod_overflow {
+                eprintln("kuda mod: path arena overflow")
+                return false
+            }
+            if kind != ModDirKindDir && kind != ModDirKindFile {
+                eprintln("kuda mod pack: unsupported directory entry {}", rel)
+                return false
+            }
+            if name.starts_with(".") || (kind == ModDirKindDir && cur_depth == 0 && name == "dist") {
+                eprintln("kuda mod pack: skipping {}", rel)
+                continue
+            }
+            if !mod_valid_path(rel) {
+                eprintln("kuda mod pack: invalid module path {}", rel)
+                return false
+            }
+            if kind == ModDirKindDir {
+                if cur_depth + 1 >= ModMaxDepth || q_tail >= ModMaxQueue {
+                    eprintln("kuda mod: directory depth or queue limit exceeded")
+                    return false
+                }
+                queue[q_tail] = rel
+                depth[q_tail] = cur_depth + 1
+                q_tail += 1
+            } else if kind == ModDirKindFile {
+                let norm_full = mod_strip_dot_slash(full)
+                if sameFile(full, key_path) {
+                    eprintln("kuda mod pack: move signing key {} outside the module", rel)
+                    return false
+                }
+                if norm_full == norm_out || sameFile(full, out_path) {
+                    if !name.ends_with(".kdmod") {
+                        eprintln("kuda mod pack: output would replace module input {}", rel)
+                        return false
+                    }
+                    eprintln("kuda mod pack: skipping output {}", rel)
+                    continue
+                }
+                if mod_file_count >= ModMaxFiles {
+                    eprintln("kuda mod: file count limit exceeded")
+                    return false
+                }
+                mod_files[mod_file_count].rel = rel
+                mod_files[mod_file_count].full = full
+                mod_file_count += 1
+            }
+        }
+    }
+    return true
+}
+
+func mod_sort_files() {
+    for i in 0..mod_file_count {
+        mod_order[i] = i
+    }
+    var i: usize = 1
+    while i < mod_file_count {
+        let cur = mod_order[i]
+        var j = i
+        while j > 0 && lk_str_lt(mod_files[cur].rel, mod_files[mod_order[j - 1]].rel) {
+            mod_order[j] = mod_order[j - 1]
+            j -= 1
+        }
+        mod_order[j] = cur
+        i += 1
+    }
+}
+
+func mod_keygen(cmd: usize) -> i32 uses /fs:rw, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    var out_path = ""
+    var json = false
+    var i: usize = 3
+    while i < os.argc() {
+        let a = os.argv(i)
+        if a == "--out" {
+            i += 1
+            if i >= os.argc() || os.argv(i) == "" {
+                return usageOf(cmd)
+            }
+            out_path = os.argv(i)
+        } else if a == "--json" {
+            json = true
+        } else {
+            return usageOf(cmd)
+        }
+        i += 1
+    }
+    let got = os.random(mod_seed[..])
+    if got.err != 0 {
+        eprintln("kuda mod keygen: OS random source failed")
+        return 1
+    }
+    if !mldsa.MlDsa65KeyGenInternal(mod_seed[..], mod_pk[..], mod_sk[..]) {
+        eprintln("kuda mod keygen: ML-DSA-65 key generation failed")
+        return 1
+    }
+    mod_hex_encode(mod_seed[..], mod_hex_seed[..])
+    mod_hex_encode(mod_pk[..], mod_hex_pk[..])
+    let seed_hex = mod_hex_seed[..].as_str()
+    let pk_hex = mod_hex_pk[..].as_str()
+    if out_path != "" {
+        mod_archive_len = 0
+        mod_arch_put_str("algorithm=")
+        mod_arch_put_str(ModAlg)
+        mod_arch_put_str("\nseed=")
+        mod_arch_put_str(seed_hex)
+        mod_arch_put_str("\npubkey=")
+        mod_arch_put_str(pk_hex)
+        mod_arch_put_str("\n")
+        let writtenKey = fs.create_new(out_path, mod_archive[0..mod_archive_len], 384)
+        if writtenKey.err != 0 || writtenKey.val != mod_archive_len {
+            eprintln("kuda mod keygen: cannot write {}", out_path)
+            return 1
+        }
+        if json {
+            print("{\"ok\":true,\"algorithm\":")
+            tl_print_json_str(ModAlg)
+            print(",\"output\":")
+            tl_print_json_str(out_path)
+            print(",\"pubkey\":")
+            tl_print_json_str(pk_hex)
+            println("}")
+        } else {
+            println("wrote {} ({})", out_path, ModAlg)
+            println("pubkey={}", pk_hex)
+        }
+        return 0
+    }
+    if json {
+        print("{\"ok\":true,\"algorithm\":")
+        tl_print_json_str(ModAlg)
+        print(",\"seed\":")
+        tl_print_json_str(seed_hex)
+        print(",\"pubkey\":")
+        tl_print_json_str(pk_hex)
+        println("}")
+    } else {
+        println("algorithm={}", ModAlg)
+        println("seed={}", seed_hex)
+        println("pubkey={}", pk_hex)
+    }
+    return 0
+}
+
+func mod_pack(cmd: usize) -> i32 uses /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var out_path = ""
+    var key_path = ""
+    var dir = "."
+    var has_dir = false
+    var json = false
+    var i: usize = 3
+    while i < os.argc() {
+        let a = os.argv(i)
+        if a == "--out" {
+            i += 1
+            if i >= os.argc() || os.argv(i) == "" {
+                return usageOf(cmd)
+            }
+            out_path = os.argv(i)
+        } else if a == "--key" {
+            i += 1
+            if i >= os.argc() || os.argv(i) == "" {
+                return usageOf(cmd)
+            }
+            key_path = os.argv(i)
+        } else if a == "--json" {
+            json = true
+        } else if a.starts_with("-") {
+            return usageOf(cmd)
+        } else if !has_dir {
+            dir = a
+            has_dir = true
+        } else {
+            return usageOf(cmd)
+        }
+        i += 1
+    }
+    mod_reset()
+    var name = ""
+    var version = ""
+    mod_parse_manifest(dir, &mut name, &mut version)
+    if out_path == "" {
+        out_path = mod_join2(name, ".kdmod")
+    }
+    if key_path == "" {
+        eprintln("kuda mod pack: --key is required, create a key with kuda mod keygen")
+        return 2
+    }
+    if sameFile(key_path, out_path) || !outputReady(out_path) {
+        eprintln("kuda mod pack: invalid output path")
+        return 1
+    }
+    if !mod_walk_dir(dir, out_path, key_path) {
+        return 1
+    }
+    mod_sort_files()
+    var zero_build = true
+    var has_init = false
+    for oi in 0..mod_file_count {
+        let idx = mod_order[oi]
+        let rel = mod_files[idx].rel
+        if mod_is_build_script(rel) {
+            zero_build = false
+        }
+        let rd = lk_read_small_file(mod_files[idx].full, mod_file_buf)
+        if rd.err != 0 {
+            eprintln("kuda mod pack: cannot read {}", mod_files[idx].full)
+            return 1
+        }
+        let data = mod_file_buf[0..rd.val]
+        mod_files[idx].size = data.len
+        mod_sha256_bytes(data, mod_files[idx].sha_raw[..])
+        mod_hex_encode(mod_files[idx].sha_raw[..], mod_hex_tmp[..])
+        mod_files[idx].sha_hex = mod_store_bytes(mod_hex_tmp[..])
+        if mod_key_material(data) {
+            eprintln("kuda mod pack: refusing private key material in {}", rel)
+            return 1
+        }
+        mod_scan_source(rel, data, &mut has_init)
+    }
+    if mod_overflow {
+        eprintln("kuda mod pack: metadata buffer overflow")
+        return 1
+    }
+    let zero_init = !has_init
+    let caps_csv = mod_sort_caps_and_format()
+    let pure = mod_cap_count == 0 && !mod_uncertain && !mod_overflow
+    mod_compute_merkle_root(mod_file_count, true, mod_hex_root[..])
+    let merkle_hex = mod_hex_root[..].as_str()
+    if !mod_load_keyfile(key_path) {
+        return 1
+    }
+    let canon = mod_build_canonical_header(name, version, ModAlg, merkle_hex, pure, zero_build, zero_init, caps_csv)
+    if mod_overflow {
+        eprintln("kuda mod pack: canonical header overflow")
+        return 1
+    }
+    if !mldsa.MlDsa65SignDeterministic(mod_sk[..], canon, ModCtx.bytes(), mod_sig[..]) {
+        eprintln("kuda mod pack: ML-DSA-65 signing failed")
+        return 1
+    }
+    mod_hex_encode(mod_pk[..], mod_hex_pk[..])
+    mod_hex_encode(mod_sig[..], mod_hex_sig[..])
+    let pk_hex = mod_hex_pk[..].as_str()
+    let sig_hex = mod_hex_sig[..].as_str()
+    mod_archive_len = 0
+    mod_arch_put_bytes(canon)
+    mod_arch_put_str("pubkey=")
+    mod_arch_put_str(pk_hex)
+    mod_arch_put_str("\nsig=")
+    mod_arch_put_str(sig_hex)
+    mod_arch_put_str("\nfiles=")
+    mod_arch_put_u64(mod_file_count as u64)
+    mod_arch_put_byte(10u8)
+    for oi in 0..mod_file_count {
+        let idx = mod_order[oi]
+        let f = mod_files[idx]
+        let rd = lk_read_small_file(f.full, mod_file_buf)
+        if rd.err != 0 || rd.val != f.size {
+            eprintln("kuda mod pack: file changed during pack: {}", f.full)
+            return 1
+        }
+        var digest: [32]u8
+        mod_sha256_bytes(mod_file_buf[0..rd.val], digest[..])
+        if digest[..].as_str() != f.sha_raw[..].as_str() {
+            eprintln("kuda mod pack: file changed during pack: {}", f.full)
+            return 1
+        }
+        mod_arch_put_str("file ")
+        mod_arch_put_u64(f.rel.len as u64)
+        mod_arch_put_byte(32u8)
+        mod_arch_put_u64(rd.val as u64)
+        mod_arch_put_byte(32u8)
+        mod_arch_put_str(f.sha_hex)
+        mod_arch_put_byte(10u8)
+        mod_arch_put_str(f.rel)
+        mod_arch_put_bytes(mod_file_buf[0..rd.val])
+        mod_arch_put_byte(10u8)
+    }
+    if mod_overflow {
+        eprintln("kuda mod pack: archive exceeds 4 MiB limit")
+        return 1
+    }
+    if !stageFile(out_path, mod_archive[0..mod_archive_len], 384) || !publish() {
+        eprintln("kuda mod pack: cannot write {}", out_path)
+        return 1
+    }
+    if json {
+        print("{\"ok\":true,\"output\":")
+        tl_print_json_str(out_path)
+        print(",\"name\":")
+        tl_print_json_str(name)
+        print(",\"version\":")
+        tl_print_json_str(version)
+        print(",\"algorithm\":")
+        tl_print_json_str(ModAlg)
+        print(",\"size_bytes\":")
+        print("{}", mod_archive_len)
+        print(",\"merkle_root\":")
+        tl_print_json_str(merkle_hex)
+        print(",\"pubkey\":")
+        tl_print_json_str(pk_hex)
+        print(",\"pure\":")
+        print("{}", pure)
+        print(",\"zero_build_scripts\":")
+        print("{}", zero_build)
+        print(",\"zero_ambient_init\":")
+        print("{}", zero_init)
+        print(",\"caps\":")
+        mod_print_caps_json(caps_csv)
+        print(",\"files\":[")
+        for i in 0..mod_file_count {
+            if i > 0 {
+                print(",")
+            }
+            tl_print_json_str(mod_files[mod_order[i]].rel)
+        }
+        println("]}")
+    } else {
+        println("packed {} ({}@{}, {} bytes, {} files, pure={}, zero_build_scripts={}, zero_ambient_init={})", out_path, name, version, mod_archive_len, mod_file_count, pure, zero_build, zero_init)
+        for i in 0..mod_file_count {
+            println("  {}", mod_files[mod_order[i]].rel)
+        }
+        println("merkle_root={}", merkle_hex)
+        println("pubkey={}", pk_hex)
+    }
+    return 0
+}
+
+func mod_read_line(data: []u8, pos: &mut usize, line_out: &mut str) -> bool {
+    if *pos >= data.len {
+        return false
+    }
+    let st = *pos
+    var i = st
+    while i < data.len && data[i] != 10u8 {
+        i += 1
+    }
+    if i >= data.len {
+        return false
+    }
+    * line_out = data[st..i].as_str()
+    * pos = i + 1
+    return true
+}
+
+func mod_parse_u64_strict(s: str, out: &mut u64) -> bool {
+    if s == "" {
+        return false
+    }
+    var v: u64 = 0
+    for i in 0..s.len {
+        let c = s[i]
+        if c < 48u8 || c > 57u8 {
+            return false
+        }
+        let d = (c - 48u8) as u64
+        if v > (18446744073709551615u64 - d) / 10u64 {
+            return false
+        }
+        v = v * 10u64 + d
+    }
+    * out = v
+    return true
+}
+
+func mod_parse_bool_strict(s: str, out: &mut bool) -> bool {
+    if s == "true" {
+        *out = true
+        return true
+    }
+    if s == "false" {
+        *out = false
+        return true
+    }
+    return false
+}
+
+func mod_expect_kv(data: []u8, pos: &mut usize, key: str, val_out: &mut str) -> bool {
+    var line = ""
+    if !mod_read_line(data, pos, &mut line) {
+        return false
+    }
+    if !line.starts_with(key) {
+        return false
+    }
+    let eq = key.len
+    if eq >= line.len || line[eq] != 61u8 {
+        return false
+    }
+    * val_out = str.slice(line, eq + 1, line.len)
+    return true
+}
+
+func mod_parse_file_header(line: str, path_len_out: &mut usize, byte_len_out: &mut usize, sha_hex_out: &mut str) -> bool {
+    if !line.starts_with("file ") {
+        return false
+    }
+    var p: usize = 5
+    var sp1 = p
+    while sp1 < line.len && line[sp1] != 32u8 {
+        sp1 += 1
+    }
+    if sp1 >= line.len {
+        return false
+    }
+    var p_len: u64 = 0
+    if !mod_parse_u64_strict(str.slice(line, p, sp1), &mut p_len) {
+        return false
+    }
+    p = sp1 + 1
+    var sp2 = p
+    while sp2 < line.len && line[sp2] != 32u8 {
+        sp2 += 1
+    }
+    if sp2 >= line.len {
+        return false
+    }
+    var b_len: u64 = 0
+    if !mod_parse_u64_strict(str.slice(line, p, sp2), &mut b_len) {
+        return false
+    }
+    let sha = str.slice(line, sp2 + 1, line.len)
+    if sha.len != ModHexShaLen {
+        return false
+    }
+    if p_len > (ModMaxArena as u64) || b_len > (ModMaxArchive as u64) {
+        return false
+    }
+    * path_len_out = p_len as usize
+    * byte_len_out = b_len as usize
+    * sha_hex_out = sha
+    return true
+}
+
+func mod_emit_verify_result(file: str, name: str, version: str, alg: str, accepted: bool, pure: bool, sig_ok: bool, merkle_ok: bool, zero_build: bool, zero_init: bool, caps_csv: str, json: bool) uses /io/stdout:wo {
+    var fingerprint: [64]u8
+    if sig_ok {
+        var hash: [32]u8
+        mod_sha256_bytes(mod_override_pk[..], hash[..])
+        mod_hex_encode(hash[..], fingerprint[..])
+    }
+    if json {
+        print("{\"file\":")
+        tl_print_json_str(file)
+        print(",\"name\":")
+        tl_print_json_str(name)
+        print(",\"version\":")
+        tl_print_json_str(version)
+        print(",\"algorithm\":")
+        tl_print_json_str(alg)
+        print(",\"accepted\":")
+        print("{}", accepted)
+        print(",\"pure\":")
+        print("{}", pure)
+        print(",\"sig_valid\":")
+        print("{}", sig_ok)
+        if sig_ok {
+            print(",\"publisher_sha256\":")
+            tl_print_json_str(fingerprint[..].as_str())
+        }
+        print(",\"merkle_valid\":")
+        print("{}", merkle_ok)
+        print(",\"zero_build_scripts\":")
+        print("{}", zero_build)
+        print(",\"zero_ambient_init\":")
+        print("{}", zero_init)
+        print(",\"caps\":")
+        mod_print_caps_json(caps_csv)
+        print(",\"findings\":")
+        mod_print_findings_json()
+        println("}")
+        return
+    }
+    let verdict = if accepted {
+        "accepted"
+    } else {
+        "rejected"
+    }
+    println("kuda mod verify {}: {} ({}@{}, {}, sig_valid={}, merkle_valid={}, pure={}, zero_build_scripts={}, zero_ambient_init={})", file, verdict, name, version, alg, sig_ok, merkle_ok, pure, zero_build, zero_init)
+    if sig_ok {
+        println("  publisher_sha256={}", fingerprint[..].as_str())
+    }
+    if caps_csv != "" {
+        println("  caps: {}", caps_csv)
+    }
+    for i in 0..mod_finding_count {
+        println("  finding: {}", mod_findings[i])
+    }
+}
+
+func mod_verify(cmd: usize) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    var require_pure = false
+    var allow_unsafe = false
+    var pubkey_arg = ""
+    var file_path = ""
+    var json = false
+    var i: usize = 3
+    while i < os.argc() {
+        let a = os.argv(i)
+        if a == "--pure" {
+            require_pure = true
+        } else if a == "--allow-unsafe" {
+            allow_unsafe = true
+        } else if a == "--pubkey" {
+            i += 1
+            if i >= os.argc() || os.argv(i) == "" {
+                return usageOf(cmd)
+            }
+            pubkey_arg = os.argv(i)
+        } else if a == "--json" {
+            json = true
+        } else if a.starts_with("-") {
+            return usageOf(cmd)
+        } else if file_path == "" {
+            file_path = a
+        } else {
+            return usageOf(cmd)
+        }
+        i += 1
+    }
+    if file_path == "" {
+        return usageOf(cmd)
+    }
+    mod_reset()
+    let rd = lk_read_small_file(file_path, mod_archive)
+    if rd.err != 0 {
+        mod_add_finding("cannot read archive file")
+        mod_emit_verify_result(file_path, "", "", ModAlg, false, false, false, false, false, false, "", json)
+        return 1
+    }
+    let data = mod_archive[0..rd.val]
+    var pos: usize = 0
+    var magic = ""
+    var name = ""
+    var version = ""
+    var alg = ""
+    var merkle_hdr = ""
+    var pure_s = ""
+    var zero_build_s = ""
+    var zero_init_s = ""
+    var caps_hdr = ""
+    var pk_hex = ""
+    var sig_hex = ""
+    var files_s = ""
+    if !mod_read_line(data, &mut pos, &mut magic) || magic != ModMagic {
+        mod_add_finding("malformed archive: bad magic header")
+        mod_emit_verify_result(file_path, "", "", ModAlg, false, false, false, false, false, false, "", json)
+        return 1
+    }
+    let hdr_ok = mod_expect_kv(data, &mut pos, "name", &mut name) && mod_expect_kv(data, &mut pos, "version", &mut version) && mod_expect_kv(data, &mut pos, "algorithm", &mut alg) && mod_expect_kv(data, &mut pos, "merkle_root", &mut merkle_hdr) && mod_expect_kv(data, &mut pos, "pure", &mut pure_s) && mod_expect_kv(data, &mut pos, "zero_build_scripts", &mut zero_build_s) && mod_expect_kv(data, &mut pos, "zero_ambient_init", &mut zero_init_s) && mod_expect_kv(data, &mut pos, "caps", &mut caps_hdr)
+    if !hdr_ok {
+        mod_add_finding("malformed archive: invalid metadata header")
+        mod_emit_verify_result(file_path, name, version, alg, false, false, false, false, false, false, caps_hdr, json)
+        return 1
+    }
+    let canon_end = pos
+    var pure_hdr = false
+    var zero_build_hdr = false
+    var zero_init_hdr = false
+    if alg != ModAlg || merkle_hdr.len != ModHexShaLen || !mod_parse_bool_strict(pure_s, &mut pure_hdr) || !mod_parse_bool_strict(zero_build_s, &mut zero_build_hdr) || !mod_parse_bool_strict(zero_init_s, &mut zero_init_hdr) {
+        mod_add_finding("malformed archive: invalid header values")
+        mod_emit_verify_result(file_path, name, version, alg, false, pure_hdr, false, false, zero_build_hdr, zero_init_hdr, caps_hdr, json)
+        return 1
+    }
+    if !mod_expect_kv(data, &mut pos, "pubkey", &mut pk_hex) || !mod_expect_kv(data, &mut pos, "sig", &mut sig_hex) || !mod_expect_kv(data, &mut pos, "files", &mut files_s) {
+        mod_add_finding("malformed archive: missing pubkey, sig, or files header")
+        mod_emit_verify_result(file_path, name, version, alg, false, pure_hdr, false, false, zero_build_hdr, zero_init_hdr, caps_hdr, json)
+        return 1
+    }
+    var file_count_u64: u64 = 0
+    if !mod_parse_u64_strict(files_s, &mut file_count_u64) || file_count_u64 > (ModMaxFiles as u64) {
+        mod_add_finding("malformed archive: invalid file count")
+        mod_emit_verify_result(file_path, name, version, alg, false, pure_hdr, false, false, zero_build_hdr, zero_init_hdr, caps_hdr, json)
+        return 1
+    }
+    let file_count = file_count_u64 as usize
+    var sig_valid = true
+    if !mod_hex_decode(pk_hex, mod_pk[..]) {
+        sig_valid = false
+        mod_add_finding("invalid embedded pubkey hex")
+    }
+    if !mod_hex_decode(sig_hex, mod_sig[..]) {
+        sig_valid = false
+        mod_add_finding("invalid signature hex")
+    }
+    if pubkey_arg == "" {
+        sig_valid = false
+        mod_add_finding("unpinned publisher: --pubkey is required")
+    } else {
+        if !mod_hex_decode(pubkey_arg, mod_override_pk[..]) {
+            sig_valid = false
+            mod_add_finding("invalid --pubkey hex")
+        } else if sig_valid && !mod_str_eq_bytes(mod_pk[..].as_str(), mod_override_pk[..].as_str()) {
+            sig_valid = false
+            mod_add_finding("pubkey mismatch against --pubkey")
+        }
+    }
+    if sig_valid {
+        let canon = data[0..canon_end]
+        if !mldsa.MlDsa65Verify(mod_override_pk[..], canon, ModCtx.bytes(), mod_sig[..]) {
+            sig_valid = false
+            mod_add_finding("ML-DSA-65 signature verification failed")
+        }
+    }
+    var merkle_valid = true
+    var actual_zero_build = true
+    var actual_has_init = false
+    var prev_rel = ""
+    for fi in 0..file_count {
+        var hdr_line = ""
+        if !mod_read_line(data, &mut pos, &mut hdr_line) {
+            merkle_valid = false
+            mod_add_finding("malformed archive: truncated file entry header")
+            break
+        }
+        var p_len: usize = 0
+        var b_len: usize = 0
+        var rec_sha_hex = ""
+        if !mod_parse_file_header(hdr_line, &mut p_len, &mut b_len, &mut rec_sha_hex) {
+            merkle_valid = false
+            mod_add_finding("malformed archive: invalid file entry header")
+            break
+        }
+        if p_len > data.len - pos || b_len > data.len - pos - p_len || pos + p_len + b_len >= data.len {
+            merkle_valid = false
+            mod_add_finding("malformed archive: truncated file entry payload")
+            break
+        }
+        let rel = data[pos..pos + p_len].as_str()
+        if !mod_valid_path(rel) {
+            merkle_valid = false
+            mod_add_finding("malformed archive: invalid file path")
+            break
+        }
+        pos += p_len
+        let body = data[pos..pos + b_len]
+        pos += b_len
+        if data[pos] != 10u8 {
+            merkle_valid = false
+            mod_add_finding("malformed archive: missing entry terminator")
+            break
+        }
+        pos += 1
+        if fi > 0 && !lk_str_lt(prev_rel, rel) {
+            merkle_valid = false
+            mod_add_finding("malformed archive: file entries not strictly sorted")
+        }
+        prev_rel = rel
+        mod_files[fi].rel = rel
+        mod_files[fi].size = b_len
+        mod_sha256_bytes(body, mod_files[fi].sha_raw[..])
+        mod_hex_encode(mod_files[fi].sha_raw[..], mod_hex_tmp[..])
+        if mod_hex_tmp[..].as_str() != rec_sha_hex {
+            merkle_valid = false
+            mod_add_finding(mod_join2("file sha256 mismatch: ", rel))
+        }
+        if mod_is_build_script(rel) {
+            actual_zero_build = false
+        }
+        mod_scan_source(rel, body, &mut actual_has_init)
+    }
+    if merkle_valid && pos != data.len {
+        merkle_valid = false
+        mod_add_finding("malformed archive: trailing bytes after file entries")
+    }
+    if merkle_valid {
+        mod_compute_merkle_root(file_count, false, mod_hex_root[..])
+        if mod_hex_root[..].as_str() != merkle_hdr {
+            merkle_valid = false
+            mod_add_finding("merkle_root mismatch")
+        }
+    }
+    let actual_zero_init = !actual_has_init
+    let actual_caps = mod_sort_caps_and_format()
+    let actual_pure = mod_cap_count == 0 && !mod_uncertain && !mod_overflow
+    let actual_unsafe = mod_has_unsafe_cap()
+    if mod_overflow {
+        mod_add_finding("module metadata or source scan exceeds supported limits")
+    }
+    if zero_build_hdr != actual_zero_build {
+        mod_add_finding("header zero_build_scripts does not match archive contents")
+    }
+    if zero_init_hdr != actual_zero_init {
+        mod_add_finding("header zero_ambient_init does not match archive contents")
+    }
+    if pure_hdr != actual_pure {
+        mod_add_finding("header pure does not match archive contents")
+    }
+    if caps_hdr != actual_caps {
+        mod_add_finding("header caps do not match archive contents")
+    }
+    if !actual_zero_build {
+        mod_add_finding("build script detected (zero_build_scripts=false)")
+    }
+    if !actual_zero_init {
+        mod_add_finding("ambient init hook detected (zero_ambient_init=false)")
+    }
+    if require_pure && (!actual_pure || caps_hdr != "") {
+        mod_add_finding("--pure requires call-free source without imports or declared capabilities")
+    }
+    if !allow_unsafe && actual_unsafe {
+        mod_add_finding("module uses /unsafe capability without --allow-unsafe")
+    }
+    let accepted = !mod_overflow && sig_valid && merkle_valid && actual_zero_build && actual_zero_init && (!require_pure || actual_pure) && (allow_unsafe || !actual_unsafe) && mod_finding_count == 0
+    mod_emit_verify_result(file_path, name, version, alg, accepted, actual_pure && pure_hdr, sig_valid, merkle_valid, actual_zero_build && zero_build_hdr, actual_zero_init && zero_init_hdr, caps_hdr, json)
+    if accepted {
+        return 0
+    }
+    return 1
+}
+
+func modCommand(cmd: usize) -> i32 uses /fs:rw, /rand:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 3 {
+        return usageOf(cmd)
+    }
+    let sub = os.argv(2)
+    if sub == "keygen" {
+        return mod_keygen(cmd)
+    }
+    if sub == "pack" {
+        return mod_pack(cmd)
+    }
+    if sub == "verify" {
+        return mod_verify(cmd)
+    }
+    return usageOf(cmd)
+}

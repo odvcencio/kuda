@@ -116,7 +116,7 @@ func Ratio(part: f64, whole: f64) -> f64 {
 }
 ```
 
-A float divisor that is zero for every input is a mistake, and it is reported:
+The verifier reports a float divisor that it knows is zero where the division runs.
 
 ```kuda
 pkg main
@@ -134,6 +134,8 @@ hours.kd:6:17: div_non_zero COUNTEREXAMPLE at byte 80
 ```
 
 The verifier knows that these are zero: a literal such as `0.0`, `0.0f64` or `-0.0`, a constant of the same package that is zero, and a `let` or `var` that has no other value at that place. A `var` that an `if`, a loop or a `&mut` can change counts as a divisor that can be zero.
+
+A comparison can establish that a divisor is zero in one branch. For example, `if d == 0.0 { return 1.0 / d }` reports `div_non_zero COUNTEREXAMPLE`. The same applies in the failure block of `guard d != 0.0`. Assigning a new value to `d` or leaving the block ends that inference.
 
 Sometimes the verifier does not know the type of the numbers. It then says `UNPROVEN`, and the command still ends with status 1. This happens in a function with a type parameter, because a call can choose `i64` or `f64`:
 

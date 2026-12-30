@@ -1,25 +1,38 @@
-// std.tls — a TLS 1.3 client (RFC 8446).
+// std.tls — TLS 1.3 (RFC 8446), client and server, with or without a client
+// certificate.
 //
 // It supports hybrid post-quantum X25519MLKEM768 (named group 0x11EC,
 // draft-ietf-tls-ecdhe-mlkem) with classical X25519 (0x001D) fallback, and
-// one cipher suite, TLS_CHACHA20_POLY1305_SHA256. Connect prefers
-// X25519MLKEM768 and falls back to X25519 on classical-only servers;
+// one cipher suite, TLS_CHACHA20_POLY1305_SHA256. Connect and Accept prefer
+// X25519MLKEM768 and fall back to X25519 if the peer has only that;
 // ConnectHybrid requires X25519MLKEM768 and refuses classical downgrade.
-// It offers no earlier version, no session resumption, no early data and no
-// client certificate. A message, an extension or an algorithm that it does not
-// know ends the connection with an error. Nothing turns off the check of the
-// certificate.
+// There is no earlier version, no session resumption and no early data. A
+// message or an algorithm that it does not know ends the connection with an
+// error. Nothing turns off the check of a certificate.
 //
 // Nobody outside this project has reviewed this code.
 //
-// Connect does the handshake over a connected socket. Then use Read, Write and
-// Close. The functions Start, Pending and Take below them do the same without
-// a socket: they turn the records of the server into the bytes to send.
+// These functions do the handshake over a connected socket. Then use Read,
+// Write and Close.
+//
+//                                client            server
+//   no client certificate        Connect           Accept
+//   with a client certificate    ConnectMtls       AcceptMtls
+//
+// Connect refuses a server that asks for a client certificate. AcceptMtls
+// refuses a client without one, and PeerCertSha256 and PeerCommonName say who
+// the client is. To sign with a key that another program holds, use the two
+// steps of a function, such as AcceptMtlsBegin and AcceptMtlsComplete.
+//
+// The functions Start, Pending and Take do the part of a client without a
+// socket: they turn the records of the server into the bytes to send. The
+// functions whose names begin with Server do the part of a server.
 pkg std.tls
 
 import (
     std.aead
     std.crypto
+    std.ec
     std.pqc
     std.x25519
     std.x509
@@ -51,17 +64,19 @@ enum TlsErr {
     KeyShare,
     // An extension that the client did not ask for, or one that came twice.
     Extension,
-    // The server signed with a scheme that does not fit its key.
+    // The peer signed with a scheme that does not fit its key, or the server
+    // does not take the one scheme that this client can sign with, ECDSA with
+    // P-256 and SHA-256.
     Scheme,
     BadSignature,
     BadFinished,
-    // The server sent no certificate.
+    // The peer sent no certificate.
     NoCertificate,
     // The server asks the client for a certificate.
     ClientCertificate,
     // A message or a chain that is larger than the buffers.
     TooLarge,
-    // The server ended the connection with this alert (RFC 8446, section 6).
+    // The peer ended the connection with this alert (RFC 8446, section 6).
     Alert(u8),
 }
 
@@ -72,6 +87,11 @@ enum Phase {
     Certificates,
     Proof,
     Finish,
+    ClientProof,
+    ServerProof,
+    ServerClientCert,
+    ServerClientProof,
+    ServerFinish,
     Open,
     Closed,
     Failed,
@@ -119,8 +139,8 @@ struct Conn {
     // Handshake messages that are not complete yet.
     message: [32768]u8,
     size: usize,
-    // Bytes for the server.
-    out: [4200]u8,
+    // Bytes for the peer.
+    out: [8192]u8,
     queued: usize,
     // Records without data since the last one with data.
     idle: usize,
@@ -130,6 +150,28 @@ struct Conn {
     spec: bool,
     // Suppress sending a fatal alert on the next stop() (e.g. write-side failure).
     noAlert: bool,
+    // mTLS state (RFC 8446): serverFinHash pins Transcript-Hash(ClientHello..server Finished).
+    serverFinHash: [32]u8,
+    requireClientCert: bool,
+    clientCertRequested: bool,
+    clientCert: []u8,
+    clientPrivP256: [32]u8,
+    hasClientPriv: bool,
+    clientKeyless: bool,
+    clientCvDigest: [32]u8,
+    clientRoots: []u8,
+    peerCn: [256]u8,
+    peerCnLen: usize,
+    peerIssuerCn: [256]u8,
+    peerIssuerCnLen: usize,
+    peerCertSha256: [32]u8,
+    peerCertNotAfter: i64,
+    peerAuthenticated: bool,
+    // RFC 7301 ALPN (extension 0x0010).
+    alpnOffer: [64]u8,
+    alpnOfferLen: usize,
+    alpnSelected: [32]u8,
+    alpnSelectedLen: usize,
 }
 
 const (
@@ -370,6 +412,138 @@ func put16(w: &mut Writer, x: usize) {
     w.n += 2
 }
 
+// ── RFC 7301 ALPN (extension 0x0010) ─────────────────────────────────────────
+func validAlpnOffer(protocols: []u8) -> bool {
+    if protocols.len == 0 || protocols.len > 64 {
+        return false
+    }
+    var entryLen: usize = 0
+    for b in protocols {
+        if b == 44 {
+            if entryLen == 0 || entryLen > 32 {
+                return false
+            }
+            entryLen = 0
+        } else {
+            if b <= 0x20 || b >= 0x7f {
+                return false
+            }
+            entryLen += 1
+            if entryLen > 32 {
+                return false
+            }
+        }
+    }
+    return entryLen > 0 && entryLen <= 32
+}
+
+func alpnOfferContains(offer: []u8, proto: []u8) -> bool {
+    if proto.len == 0 {
+        return false
+    }
+    var start: usize = 0
+    var i: usize = 0
+    while i <= offer.len {
+        if i == offer.len || offer[i] == 44 {
+            if offer[start..i] == proto {
+                return true
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    return false
+}
+
+func clientAlpnListContains(list: []u8, proto: []u8) -> bool {
+    var at: usize = 0
+    while at < list.len {
+        let n = list[at] as usize
+        at += 1
+        if n == 0 || n > list.len - at {
+            return false
+        }
+        if list[at..at + n] == proto {
+            return true
+        }
+        at += n
+    }
+    return false
+}
+
+func selectServerAlpn(c: &mut Conn, client_list: []u8) {
+    c.alpnSelectedLen = 0
+    if c.alpnOfferLen == 0 || client_list.len == 0 {
+        return
+    }
+    let offer = c.alpnOffer[0..c.alpnOfferLen]
+    var start: usize = 0
+    var i: usize = 0
+    while i <= offer.len {
+        if i == offer.len || offer[i] == 44 {
+            let cand = offer[start..i]
+            if cand.len > 0 && cand.len <= c.alpnSelected.len && clientAlpnListContains(client_list, cand) {
+                for j in 0..cand.len {
+                    c.alpnSelected[j] = cand[j]
+                }
+                c.alpnSelectedLen = cand.len
+                return
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+func appendAlpnExtension(w: &mut Writer, offer: []u8) {
+    put16(w, 16)
+    let extLenPos = w.n
+    put16(w, 0)
+    let listLenPos = w.n
+    put16(w, 0)
+    var start: usize = 0
+    var i: usize = 0
+    while i <= offer.len {
+        if i == offer.len || offer[i] == 44 {
+            let entry = offer[start..i]
+            if entry.len > 0 {
+                w.b[w.n] = entry.len as u8
+                w.n += 1
+                put(w, entry)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    let listLen = w.n - listLenPos - 2
+    let extLen = w.n - extLenPos - 2
+    w.b[listLenPos] = (listLen >> 8) as u8
+    w.b[listLenPos + 1] = listLen as u8
+    w.b[extLenPos] = (extLen >> 8) as u8
+    w.b[extLenPos + 1] = extLen as u8
+}
+
+func saveAlpnOffer(c: &Conn, out: []mut u8) -> usize {
+    let n = c.alpnOfferLen
+    if n == 0 || n > out.len {
+        return 0
+    }
+    for i in 0..n {
+        out[i] = c.alpnOffer[i]
+    }
+    return n
+}
+
+func restoreAlpnOffer(c: &mut Conn, saved: []u8, n: usize) {
+    if n == 0 || n > c.alpnOffer.len {
+        return
+    }
+    for i in 0..n {
+        c.alpnOffer[i] = saved[i]
+    }
+    c.alpnOfferLen = n
+}
+
 func emitClientHello(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []u8, x25519Pk: []u8, hybridPk: []u8, allowFallback: bool) -> void ! TlsErr {
     for i in 0..host.len {
         c.host[i] = host[i]
@@ -430,6 +604,10 @@ func emitClientHello(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []
         put(&mut w, b"\x00\x33\x00\x26\x00\x24\x00\x1d\x00\x20")
         put(&mut w, x25519Pk)
     }
+    // application_layer_protocol_negotiation (RFC 7301, 0x0010)
+    if c.alpnOfferLen > 0 && c.alpnOfferLen <= c.alpnOffer.len {
+        appendAlpnExtension(&mut w, c.alpnOffer[0..c.alpnOfferLen])
+    }
     let n = w.n - extensions - 2
     w.b[extensions] = (n >> 8) as u8
     w.b[extensions + 1] = n as u8
@@ -447,7 +625,11 @@ func emitClientHello(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []
 // `random` and `private` are 32 fresh random bytes each. `now` is in seconds
 // since 1970. Use StartHybrid or Connect for post-quantum X25519MLKEM768.
 func Start(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []u8, private: []u8) -> void ! TlsErr {
+    var alpnSaved: [64]u8
+    let alpnSavedLen = saveAlpnOffer(c, alpnSaved[..])
     Clear(c)
+    restoreAlpnOffer(c, alpnSaved[..], alpnSavedLen)
+    wipe(alpnSaved[..])
     c.phase = Phase.Failed
     if !x509.ValidHost(host) {
         fail TlsErr.Host
@@ -478,7 +660,11 @@ func Start(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []u8, privat
 // fails closed with TlsErr.KeyShare. All four seed slices must be 32 fresh
 // random bytes each.
 func StartHybrid(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []u8, x25519Sk: []u8, mlkemD: []u8, mlkemZ: []u8, allowFallback: bool) -> void ! TlsErr {
+    var alpnSaved: [64]u8
+    let alpnSavedLen = saveAlpnOffer(c, alpnSaved[..])
     Clear(c)
+    restoreAlpnOffer(c, alpnSaved[..], alpnSavedLen)
+    wipe(alpnSaved[..])
     c.phase = Phase.Failed
     if !x509.ValidHost(host) {
         fail TlsErr.Host
@@ -515,6 +701,14 @@ func Clear(c: &mut Conn) {
     wipe(c.server[..])
     wipe(c.handshake[..])
     wipe(c.record[..])
+    wipe(c.serverFinHash[..])
+    wipe(c.clientPrivP256[..])
+    wipe(c.clientCvDigest[..])
+    wipe(c.peerCn[..])
+    wipe(c.peerIssuerCn[..])
+    wipe(c.peerCertSha256[..])
+    wipe(c.alpnOffer[..])
+    wipe(c.alpnSelected[..])
     c.phase = Phase.Idle
     c.hybridOffered = false
     c.requireHybrid = false
@@ -527,6 +721,19 @@ func Clear(c: &mut Conn) {
     c.changed = false
     c.spec = false
     c.noAlert = false
+    c.roots = b""
+    c.requireClientCert = false
+    c.clientCertRequested = false
+    c.clientCert = b""
+    c.hasClientPriv = false
+    c.clientKeyless = false
+    c.clientRoots = b""
+    c.peerCnLen = 0
+    c.peerIssuerCnLen = 0
+    c.peerCertNotAfter = 0
+    c.peerAuthenticated = false
+    c.alpnOfferLen = 0
+    c.alpnSelectedLen = 0
     c.keyKind = x509.KeyKind.Other
 }
 
@@ -677,6 +884,7 @@ func encryptedExtensions(c: &mut Conn, body: []u8) -> void ! TlsErr {
     done(&r)?
     var name = false
     var groups = false
+    var alpn = false
     while list.at < list.data.len {
         let kind = number(&mut list, 2)?
         let value = field(&mut list, 2)?
@@ -693,11 +901,53 @@ func encryptedExtensions(c: &mut Conn, body: []u8) -> void ! TlsErr {
             if all.len == 0 || all.len % 2 != 0 {
                 fail TlsErr.Message
             }
+        } else if kind == 16 && !alpn && c.alpnOfferLen > 0 {
+            alpn = true
+            var a = reader(value)
+            let plist = field(&mut a, 2)?
+            done(&a)?
+            if plist.len == 0 {
+                fail TlsErr.Extension
+            }
+            var p = reader(plist)
+            let proto = field(&mut p, 1)?
+            if p.at != p.data.len || proto.len == 0 || proto.len > c.alpnSelected.len {
+                fail TlsErr.Extension
+            }
+            if !alpnOfferContains(c.alpnOffer[0..c.alpnOfferLen], proto) {
+                fail TlsErr.Extension
+            }
+            for i in 0..proto.len {
+                c.alpnSelected[i] = proto[i]
+            }
+            c.alpnSelectedLen = proto.len
         } else {
             fail TlsErr.Extension
         }
     }
     c.phase = Phase.Certificates
+}
+
+func saveVerifiedKey(c: &mut Conn, key: &x509.PublicKey) -> void ! x509.CertErr {
+    // The message buffer is used again, so keep the key itself.
+    c.keyKind = key.kind
+    c.keySize = key.point.len
+    c.exponentSize = 0
+    var main = key.point
+    if key.kind == x509.KeyKind.Rsa {
+        main = key.modulus
+        c.keySize = key.modulus.len
+        c.exponentSize = key.exponent.len
+    }
+    if c.keySize + c.exponentSize > c.keyBytes.len {
+        fail x509.CertErr.Key
+    }
+    for i in 0..c.keySize {
+        c.keyBytes[i] = main[i]
+    }
+    for i in 0..c.exponentSize {
+        c.keyBytes[c.keySize + i] = key.exponent[i]
+    }
 }
 
 func certificates(c: &mut Conn, body: []u8) -> void ! (TlsErr | x509.CertErr) {
@@ -725,30 +975,11 @@ func certificates(c: &mut Conn, body: []u8) -> void ! (TlsErr | x509.CertErr) {
         fail TlsErr.NoCertificate
     }
     let key = x509.Verify(chain[0..n], c.host[0..c.hostSize], c.roots, c.now)?
-    // The message buffer is used again, so keep the key itself.
-    c.keyKind = key.kind
-    c.keySize = key.point.len
-    c.exponentSize = 0
-    var main = key.point
-    if key.kind == x509.KeyKind.Rsa {
-        main = key.modulus
-        c.keySize = key.modulus.len
-        c.exponentSize = key.exponent.len
-    }
-    if c.keySize + c.exponentSize > c.keyBytes.len {
-        fail x509.CertErr.Key
-    }
-    for i in 0..c.keySize {
-        c.keyBytes[i] = main[i]
-    }
-    for i in 0..c.exponentSize {
-        c.keyBytes[c.keySize + i] = key.exponent[i]
-    }
+    saveVerifiedKey(c, &key)?
     c.phase = Phase.Proof
 }
 
-// The signature that shows that the server has the private key.
-func certificateVerify(c: &mut Conn, body: []u8) -> void ! (TlsErr | x509.CertErr) {
+func verifyCertVerify(c: &Conn, body: []u8, label: []u8) -> void ! (TlsErr | x509.CertErr) {
     var r = reader(body)
     let scheme = number(&mut r, 2)?
     let signature = field(&mut r, 2)?
@@ -775,15 +1006,18 @@ func certificateVerify(c: &mut Conn, body: []u8) -> void ! (TlsErr | x509.CertEr
     if algorithm == x509.Algorithm.Other {
         fail TlsErr.Scheme
     }
-    // 64 spaces, a text, a zero and the transcript up to the certificate.
+    // 64 spaces, a 33-byte role label, a zero byte, and the 32-byte transcript hash.
+    if label.len != 33 {
+        fail TlsErr.Unexpected
+    }
     var signed: [130]u8
-    let label = b"TLS 1.3, server CertificateVerify"
     for i in 0..64 {
         signed[i] = 32
     }
     for i in 0..label.len {
         signed[64 + i] = label[i]
     }
+    signed[97] = 0
     var hash: [32]u8
     digest(c, &mut hash)
     for i in 0..32 {
@@ -797,7 +1031,134 @@ func certificateVerify(c: &mut Conn, body: []u8) -> void ! (TlsErr | x509.CertEr
         _ => {},
     }
     valid?
+}
+
+// The signature that shows that the server has the private key.
+func certificateVerify(c: &mut Conn, body: []u8) -> void ! (TlsErr | x509.CertErr) {
+    verifyCertVerify(c, body, b"TLS 1.3, server CertificateVerify")?
     c.phase = Phase.Finish
+}
+
+func certificateRequest(c: &mut Conn, body: []u8) -> void ! TlsErr {
+    if c.clientCertRequested {
+        fail TlsErr.Unexpected
+    }
+    var r = reader(body)
+    if field(&mut r, 1)?.len != 0 {
+        fail TlsErr.Message
+    }
+    var list = reader(field(&mut r, 2)?)
+    done(&r)?
+    var has_sig_algs = false
+    var takes_p256 = false
+    while list.at < list.data.len {
+        let ext_kind = number(&mut list, 2)?
+        var e = reader(field(&mut list, 2)?)
+        if ext_kind == 13 {
+            if has_sig_algs {
+                fail TlsErr.Extension
+            }
+            let algs = field(&mut e, 2)?
+            done(&e)?
+            if algs.len == 0 || (algs.len % 2) != 0 {
+                fail TlsErr.Message
+            }
+            has_sig_algs = true
+            var i: usize = 0
+            while i < algs.len {
+                if algs[i] == 0x04 && algs[i + 1] == 0x03 {
+                    takes_p256 = true
+                }
+                i += 2
+            }
+        }
+    }
+    if !has_sig_algs {
+        fail TlsErr.Extension
+    }
+    // This client signs with ecdsa_secp256r1_sha256 only, and RFC 8446, section
+    // 4.4.3, wants a scheme from the list. Stop before the certificate goes out.
+    if !takes_p256 {
+        fail TlsErr.Scheme
+    }
+    c.clientCertRequested = true
+}
+
+func emitCertificateMsg(c: &mut Conn, cert_der: []u8) -> void ! TlsErr {
+    if cert_der.len == 0 || cert_der.len > 3800 {
+        fail TlsErr.TooLarge
+    }
+    var cert_msg: [4096]u8
+    let entry_len = 3 + cert_der.len + 2
+    let body_len = 1 + 3 + entry_len
+    cert_msg[0] = 11
+    put24(cert_msg[..], 1, body_len)
+    cert_msg[4] = 0
+    put24(cert_msg[..], 5, entry_len)
+    put24(cert_msg[..], 8, cert_der.len)
+    for i in 0..cert_der.len {
+        cert_msg[11 + i] = cert_der[i]
+    }
+    cert_msg[11 + cert_der.len] = 0
+    cert_msg[12 + cert_der.len] = 0
+    let cert_total = 4 + body_len
+    queue(c, HANDSHAKE, cert_msg[0..cert_total])?
+    crypto.Sha256Update(&mut c.transcript, cert_msg[0..cert_total])
+}
+
+func emitCertificateVerifyMsg(c: &mut Conn, der_sig: []u8) -> void ! TlsErr {
+    if der_sig.len == 0 || der_sig.len > 256 {
+        fail TlsErr.BadSignature
+    }
+    var cv_msg: [264]u8
+    cv_msg[0] = 15
+    put24(cv_msg[..], 1, 4 + der_sig.len)
+    cv_msg[4] = 0x04
+    cv_msg[5] = 0x03
+    cv_msg[6] = (der_sig.len >> 8) as u8
+    cv_msg[7] = der_sig.len as u8
+    for i in 0..der_sig.len {
+        cv_msg[8 + i] = der_sig[i]
+    }
+    let cv_total = 8 + der_sig.len
+    queue(c, HANDSHAKE, cv_msg[0..cv_total])?
+    crypto.Sha256Update(&mut c.transcript, cv_msg[0..cv_total])
+}
+
+func finishClientTraffic(c: &mut Conn) -> void ! TlsErr {
+    var fin_hash: [32]u8
+    digest(c, &mut fin_hash)
+    // Client Finished uses the handshake write key and covers the full
+    // transcript through any client Certificate/CertificateVerify.
+    var reply: [36]u8
+    reply[0] = 20
+    reply[3] = 32
+    if !FinishedMac(c.client[..], fin_hash[..], reply[4..36]) {
+        fail TlsErr.Unexpected
+    }
+    queue(c, HANDSHAKE, reply[..])?
+    // RFC 8446 §7.1: application traffic secrets ALWAYS use serverFinHash
+    // = Transcript-Hash(ClientHello..server Finished).
+    var master: [32]u8
+    let good = MasterSecret(c.handshake[..], master[..]) && ExpandLabel(master[..], b"c ap traffic", c.serverFinHash[..], c.client[..]) && ExpandLabel(master[..], b"s ap traffic", c.serverFinHash[..], c.server[..])
+    wipe(master[..])
+    wipe(c.handshake[..])
+    wipe(c.clientCvDigest[..])
+    wipe(c.serverFinHash[..])
+    if !good {
+        fail TlsErr.Unexpected
+    }
+    setKeys(&mut c.reading, c.server[..])?
+    setKeys(&mut c.writing, c.client[..])?
+    c.changed = true
+    wipe(c.client[..])
+    wipe(c.server[..])
+    c.phase = Phase.Open
+}
+
+func finishClientFlight(c: &mut Conn, der_sig: []u8) -> void ! TlsErr {
+    emitCertificateVerifyMsg(c, der_sig)?
+    finishClientTraffic(c)?
 }
 
 func finished(c: &mut Conn, message: []u8) -> void ! TlsErr {
@@ -808,28 +1169,46 @@ func finished(c: &mut Conn, message: []u8) -> void ! TlsErr {
         fail TlsErr.BadFinished
     }
     crypto.Sha256Update(&mut c.transcript, message)
-    digest(c, &mut hash)
-    // The answer still uses the handshake key.
-    var reply: [36]u8
-    reply[0] = 20
-    reply[3] = 32
-    if !FinishedMac(c.client[..], hash[..], reply[4..36]) {
-        fail TlsErr.Unexpected
+    var sf: [32]u8
+    digest(c, &mut sf)
+    c.serverFinHash = sf
+    if !c.clientCertRequested {
+        finishClientTraffic(c)?
+        return
     }
-    queue(c, HANDSHAKE, reply[..])?
-    var master: [32]u8
-    let good = MasterSecret(c.handshake[..], master[..]) && ExpandLabel(master[..], b"c ap traffic", hash[..], c.client[..]) && ExpandLabel(master[..], b"s ap traffic", hash[..], c.server[..])
-    wipe(master[..])
-    wipe(c.handshake[..])
-    if !good {
-        fail TlsErr.Unexpected
+    let client_cert = c.clientCert
+    c.clientCert = b""
+    emitCertificateMsg(c, client_cert)?
+    var cv: [32]u8
+    writeCvDigestFor(c, b"TLS 1.3, client CertificateVerify", cv[..])?
+    c.clientCvDigest = cv
+    if c.clientKeyless {
+        c.phase = Phase.ClientProof
+        return
     }
-    setKeys(&mut c.reading, c.server[..])?
-    setKeys(&mut c.writing, c.client[..])?
-    c.changed = true
-    wipe(c.client[..])
-    wipe(c.server[..])
-    c.phase = Phase.Open
+    if !c.hasClientPriv {
+        fail TlsErr.ClientCertificate
+    }
+    var r: [32]u8
+    var s: [32]u8
+    let signed_ok = ec.SignDeterministic(ec.Curve.P256, c.clientPrivP256[..], c.clientCvDigest[..], r[..], s[..])
+    wipe(c.clientPrivP256[..])
+    c.hasClientPriv = false
+    if !signed_ok {
+        wipe(r[..])
+        wipe(s[..])
+        wipe(c.clientCvDigest[..])
+        fail TlsErr.BadSignature
+    }
+    var der_sig: [80]u8
+    let der_len = ec.EncodeDerSig(r[..], s[..], der_sig[..])
+    wipe(r[..])
+    wipe(s[..])
+    wipe(c.clientCvDigest[..])
+    if der_len == 0 {
+        fail TlsErr.BadSignature
+    }
+    finishClientFlight(c, der_sig[0..der_len])?
 }
 
 // A ticket for a later session. The client reads its form and drops it, because
@@ -896,7 +1275,12 @@ func handle(c: &mut Conn, was: Phase, message: []u8) -> void ! (TlsErr | x509.Ce
     } else if was == Phase.Finish && kind == 20 {
         finished(c, message)?
     } else if was == Phase.Certificates && kind == 13 {
-        fail TlsErr.ClientCertificate
+        if c.clientCert.len == 0 {
+            fail TlsErr.ClientCertificate
+        }
+        certificateRequest(c, body)?
+        crypto.Sha256Update(&mut c.transcript, message)
+        c.phase = Phase.Certificates
     } else {
         fail TlsErr.Unexpected
     }
@@ -929,6 +1313,13 @@ func messages(c: &mut Conn, data: []u8) -> void ! (TlsErr | x509.CertErr) {
         c.changed = false
         handle(c, was, c.message[at..at + n])?
         at += n
+        if c.phase == Phase.ClientProof {
+            if at != c.size {
+                c.phase = Phase.Failed
+                fail TlsErr.Unexpected
+            }
+            break
+        }
         // The first message under a new key starts a new record.
         if c.changed && at != c.size {
             c.phase = Phase.Failed
@@ -1100,6 +1491,86 @@ func IsPostQuantum(c: &Conn) -> bool {
     return c.group == GROUP_X25519_MLKEM768
 }
 
+// PeerCommonName returns the common name in the verified client certificate, on
+// the server side of a mutual-TLS connection. b"" has two meanings: no client
+// was authenticated, or its certificate has no common name that x509.SubjectCN
+// can read. Ask IsMutualTls whether the client was authenticated. A name longer
+// than 256 bytes ends the handshake with x509.CertErr.TooLong.
+//
+// This function, PeerCertSha256 and PeerCertNotAfter answer once the client has
+// proven its key. IsMutualTls also waits for the client's Finished message.
+func PeerCommonName(c: &Conn) -> []u8 {
+    if !c.peerAuthenticated {
+        return b""
+    }
+    return c.peerCn[0..c.peerCnLen]
+}
+
+// PeerIssuerCommonName returns the verified client certificate issuer CN on a
+// mutual-TLS server connection, or b"" when the peer was not authenticated.
+func PeerIssuerCommonName(c: &Conn) -> []u8 {
+    if !c.peerAuthenticated {
+        return b""
+    }
+    return c.peerIssuerCn[0..c.peerIssuerCnLen]
+}
+
+// PeerCertSha256 returns the SHA-256 digest of the verified leaf client
+// certificate DER on a mutual-TLS server connection, or b"" when the peer was
+// not authenticated.
+func PeerCertSha256(c: &Conn) -> []u8 {
+    if !c.peerAuthenticated {
+        return b""
+    }
+    return c.peerCertSha256[0..32]
+}
+
+// PeerCertNotAfter returns the Unix timestamp (seconds) of the verified leaf
+// client certificate's notAfter validity bound on a mutual-TLS server
+// connection, or 0 when the peer was not authenticated.
+func PeerCertNotAfter(c: &Conn) -> i64 {
+    if !c.peerAuthenticated {
+        return 0
+    }
+    return c.peerCertNotAfter
+}
+
+// IsMutualTls returns true when the server connection authenticated a client
+// certificate via RFC 8446 mTLS and is currently open.
+func IsMutualTls(c: &Conn) -> bool {
+    return c.peerAuthenticated && c.phase == Phase.Open
+}
+
+// OfferAlpn configures RFC 7301 ALPN protocols (comma-separated, e.g.
+// b"h2,http/1.1" or b"h2") for either client or server handshakes.
+// Rejects empty/invalid entries, whitespace, control/non-ASCII bytes,
+// single entries > 32 bytes, or total length > 64 bytes.
+func OfferAlpn(c: &mut Conn, protocols: []u8) -> bool {
+    if c.phase != Phase.Idle && c.phase != Phase.Closed && c.phase != Phase.Failed {
+        return false
+    }
+    if !validAlpnOffer(protocols) {
+        return false
+    }
+    wipe(c.alpnOffer[..])
+    wipe(c.alpnSelected[..])
+    for i in 0..protocols.len {
+        c.alpnOffer[i] = protocols[i]
+    }
+    c.alpnOfferLen = protocols.len
+    c.alpnSelectedLen = 0
+    return true
+}
+
+// NegotiatedAlpn returns the RFC 7301 ALPN protocol selected during the
+// handshake, or b"" when no ALPN protocol was negotiated.
+func NegotiatedAlpn(c: &Conn) -> []u8 {
+    if c.alpnSelectedLen == 0 || c.alpnSelectedLen > c.alpnSelected.len {
+        return b""
+    }
+    return c.alpnSelected[0..c.alpnSelectedLen]
+}
+
 // ── Sockets ──────────────────────────────────────────────────────────────────
 // Fill `out` from the OS CSPRNG (getrandom on Linux, getentropy on macOS).
 func Random(out: []mut u8) -> void ! TlsErr uses /rand:ro {
@@ -1157,6 +1628,46 @@ func shake(c: &mut Conn, fd: i32, host: []u8, roots: []u8, until: u64, allowFall
         receive(c, fd, until)?
     }
     flush(c, fd, until)?
+}
+
+func alertForTls(r: void ! TlsErr) -> u8 {
+    return match r {
+        Result.Ok => 0,
+        TlsErr.Alert(code) => 0,
+        TlsErr.Random | TlsErr.Host | TlsErr.Truncated => 0,
+        TlsErr.Record => 22,
+        TlsErr.BadRecord => 20,
+        TlsErr.Message => 50,
+        TlsErr.Unexpected | TlsErr.Retry | TlsErr.ClientCertificate => 10,
+        TlsErr.Version => 70,
+        TlsErr.CipherSuite | TlsErr.KeyShare | TlsErr.Scheme => 47,
+        TlsErr.Extension => 110,
+        TlsErr.BadSignature | TlsErr.BadFinished => 51,
+        TlsErr.NoCertificate => 50,
+        TlsErr.TooLarge => 80,
+    }
+}
+
+func alertForFlight(r: void ! (TlsErr | x509.CertErr)) -> u8 {
+    return match r {
+        Result.Ok => 0,
+        TlsErr.Alert(code) => 0,
+        TlsErr.Random | TlsErr.Host | TlsErr.Truncated => 0,
+        TlsErr.Record => 22,
+        TlsErr.BadRecord => 20,
+        TlsErr.Message => 50,
+        TlsErr.Unexpected | TlsErr.Retry | TlsErr.ClientCertificate => 10,
+        TlsErr.Version => 70,
+        TlsErr.CipherSuite | TlsErr.KeyShare | TlsErr.Scheme => 47,
+        TlsErr.Extension => 110,
+        TlsErr.BadSignature | TlsErr.BadFinished => 51,
+        TlsErr.NoCertificate => 50,
+        TlsErr.TooLarge => 80,
+        x509.CertErr.Algorithm | x509.CertErr.Version | x509.CertErr.CriticalExtension | x509.CertErr.NameConstraints => 43,
+        x509.CertErr.Expired | x509.CertErr.NotYetValid => 45,
+        x509.CertErr.SelfSigned | x509.CertErr.UnknownRoot => 48,
+        x509.CertErr.Syntax | x509.CertErr.Key | x509.CertErr.HostName | x509.CertErr.Purpose | x509.CertErr.NotAuthority | x509.CertErr.PathLength | x509.CertErr.BadSignature | x509.CertErr.TooLong => 42,
+    }
 }
 
 // The alert that tells the server why the client stops, or 0 for none.
@@ -1230,6 +1741,145 @@ func ConnectHybrid(c: &mut Conn, fd: i32, host: []u8, roots: []u8, ms: u32) -> v
     return r
 }
 
+func shakeMtlsLocal(c: &mut Conn, fd: i32, host: []u8, roots: []u8, client_cert_der: []u8, client_priv_p256: []u8, until: u64, allowFallback: bool) -> void ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /clock:ro, /rand:ro {
+    // Forget the last peer before anything can fail.
+    clearKeepAlpn(c)
+    c.phase = Phase.Failed
+    if client_cert_der.len == 0 || client_cert_der.len > 3800 {
+        fail TlsErr.TooLarge
+    }
+    if client_priv_p256.len != 32 {
+        fail TlsErr.BadSignature
+    }
+    var seed: [128]u8
+    Random(seed[..])?
+    let now = (clock.wall_ns() / 1000000000) as i64
+    let started = StartHybrid(c, host, roots, now, seed[0..32], seed[32..64], seed[64..96], seed[96..128], allowFallback)
+    wipe(seed[..])
+    started?
+    c.clientCert = client_cert_der
+    for i in 0..32 {
+        c.clientPrivP256[i] = client_priv_p256[i]
+    }
+    c.hasClientPriv = true
+    c.clientKeyless = false
+    flush(c, fd, until)?
+    while c.phase != Phase.Open {
+        receive(c, fd, until)?
+    }
+    flush(c, fd, until)?
+}
+
+func shakeMtlsBegin(c: &mut Conn, fd: i32, host: []u8, roots: []u8, client_cert_der: []u8, mut cv_digest32_out: []mut u8, mut need_sig: &mut bool, until: u64, allowFallback: bool) -> void ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /clock:ro, /rand:ro {
+    *need_sig = false
+    // Forget the last peer before anything can fail.
+    clearKeepAlpn(c)
+    c.phase = Phase.Failed
+    if client_cert_der.len == 0 || client_cert_der.len > 3800 {
+        fail TlsErr.TooLarge
+    }
+    if cv_digest32_out.len < 32 {
+        fail TlsErr.Message
+    }
+    var seed: [128]u8
+    Random(seed[..])?
+    let now = (clock.wall_ns() / 1000000000) as i64
+    let started = StartHybrid(c, host, roots, now, seed[0..32], seed[32..64], seed[64..96], seed[96..128], allowFallback)
+    wipe(seed[..])
+    started?
+    c.clientCert = client_cert_der
+    c.hasClientPriv = false
+    c.clientKeyless = true
+    flush(c, fd, until)?
+    while c.phase != Phase.Open && c.phase != Phase.ClientProof {
+        receive(c, fd, until)?
+    }
+    if c.phase == Phase.ClientProof {
+        *need_sig = true
+        for i in 0..32 {
+            cv_digest32_out[i] = c.clientCvDigest[i]
+        }
+        return
+    }
+    flush(c, fd, until)?
+}
+
+// ConnectMtls performs a TLS 1.3 handshake preferring X25519MLKEM768 with
+// X25519 fallback, presenting `client_cert_der` signed locally with
+// `client_priv_p256` if the server sends CertificateRequest.
+func ConnectMtls(c: &mut Conn, fd: i32, host: []u8, roots: []u8, client_cert_der: []u8, client_priv_p256: []u8, ms: u32) -> void ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /clock:ro, /rand:ro {
+    c.timeout = ms
+    let r = shakeMtlsLocal(c, fd, host, roots, client_cert_der, client_priv_p256, clock.mono_ns() + (ms as u64) * 1000000, true)
+    c.roots = b""
+    c.clientCert = b""
+    wipe(c.clientPrivP256[..])
+    c.hasClientPriv = false
+    if r.err != 0 {
+        stop(c, fd, alertFor(r))
+    }
+    return r
+}
+
+// ConnectHybridMtls performs a strict post-quantum X25519MLKEM768 mTLS 1.3
+// client handshake with local P-256 client certificate signing.
+func ConnectHybridMtls(c: &mut Conn, fd: i32, host: []u8, roots: []u8, client_cert_der: []u8, client_priv_p256: []u8, ms: u32) -> void ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /clock:ro, /rand:ro {
+    c.timeout = ms
+    let r = shakeMtlsLocal(c, fd, host, roots, client_cert_der, client_priv_p256, clock.mono_ns() + (ms as u64) * 1000000, false)
+    c.roots = b""
+    c.clientCert = b""
+    wipe(c.clientPrivP256[..])
+    c.hasClientPriv = false
+    if r.err != 0 {
+        stop(c, fd, alertFor(r))
+    }
+    return r
+}
+
+// ConnectMtlsBegin begins a keyless mTLS 1.3 client handshake. Returns true
+// (and fills `cv_digest32_out[0..32]`) if the server requested a client
+// certificate and ConnectMtlsComplete must be called with the DER ECDSA P-256
+// signature; returns false if the connection is already open without mTLS.
+func ConnectMtlsBegin(c: &mut Conn, fd: i32, host: []u8, roots: []u8, client_cert_der: []u8, mut cv_digest32_out: []mut u8, allowFallback: bool, ms: u32) -> bool ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /clock:ro, /rand:ro {
+    c.timeout = ms
+    var need_sig = false
+    let r = shakeMtlsBegin(c, fd, host, roots, client_cert_der, cv_digest32_out, &mut need_sig, clock.mono_ns() + (ms as u64) * 1000000, allowFallback)
+    c.roots = b""
+    c.clientCert = b""
+    wipe(c.clientPrivP256[..])
+    c.hasClientPriv = false
+    if r.err != 0 {
+        stop(c, fd, alertFor(r))
+        r?
+    }
+    return need_sig
+}
+
+// ConnectMtlsComplete finishes a keyless mTLS 1.3 client handshake with the
+// DER ECDSA P-256 signature over the digest returned by ConnectMtlsBegin.
+func ConnectMtlsComplete(c: &mut Conn, fd: i32, der_sig: []u8, ms: u32) -> void ! (TlsErr | Errno) uses /net:rw, /clock:ro {
+    c.timeout = ms
+    let until = clock.mono_ns() + (ms as u64) * 1000000
+    c.roots = b""
+    c.clientCert = b""
+    wipe(c.clientPrivP256[..])
+    c.hasClientPriv = false
+    if c.phase != Phase.ClientProof {
+        Clear(c)
+        c.phase = Phase.Failed
+        fail TlsErr.Unexpected
+    }
+    let fr = finishClientFlight(c, der_sig)
+    if fr.err != 0 {
+        stop(c, fd, alertForTls(fr))
+        fr?
+    }
+    let fl = flush(c, fd, until)
+    if fl.err != 0 {
+        stop(c, fd, 0)
+        fl?
+    }
+}
+
 // Read returns the number of bytes that it put into `out`. 0 means that the
 // server ended the data in the way that TLS prescribes. A connection that just
 // breaks off gives TlsErr.Truncated.
@@ -1301,4 +1951,859 @@ func Close(c: &mut Conn, fd: i32) uses /net:rw, /clock:ro {
         say(c, fd, 1, 0)
     }
     Clear(c)
+}
+
+// ── TLS 1.3 Server (RFC 8446) with Hybrid PQ X25519MLKEM768 ──────────────────
+func writeCvDigestFor(c: &Conn, label: []u8, mut cv_digest32_out: []mut u8) -> void ! TlsErr {
+    if cv_digest32_out.len < 32 {
+        fail TlsErr.Message
+    }
+    if label.len != 33 {
+        fail TlsErr.Unexpected
+    }
+    var signed: [130]u8
+    for i in 0..64 {
+        signed[i] = 32
+    }
+    for i in 0..label.len {
+        signed[64 + i] = label[i]
+    }
+    signed[97] = 0
+    var hash: [32]u8
+    digest(c, &mut hash)
+    for i in 0..32 {
+        signed[98 + i] = hash[i]
+    }
+    if !crypto.Sha256Into(signed[..], cv_digest32_out[0..32]) {
+        fail TlsErr.Unexpected
+    }
+}
+
+func put24(mut dst: []mut u8, pos: usize, x: usize) {
+    dst[pos] = (x >> 16) as u8
+    dst[pos + 1] = (x >> 8) as u8
+    dst[pos + 2] = x as u8
+}
+
+func clearKeepAlpn(c: &mut Conn) {
+    var alpnSaved: [64]u8
+    let alpnSavedLen = saveAlpnOffer(c, alpnSaved[..])
+    Clear(c)
+    restoreAlpnOffer(c, alpnSaved[..], alpnSavedLen)
+    wipe(alpnSaved[..])
+}
+
+func serverStartHandshakeCore(c: &mut Conn, client_hello_rec: []u8, server_random: []u8, x25519_sk: []u8, kem_entropy32: []u8, cert_der: []u8, require_mtls: bool, client_roots: []u8, now: i64, mut cv_digest32_out: []mut u8) -> void ! TlsErr {
+    clearKeepAlpn(c)
+    c.phase = Phase.Failed
+    if server_random.len != 32 || x25519_sk.len != 32 || kem_entropy32.len != 32 {
+        fail TlsErr.Random
+    }
+    if cert_der.len == 0 || cert_der.len > 3800 {
+        fail TlsErr.TooLarge
+    }
+    if require_mtls && client_roots.len == 0 {
+        fail TlsErr.NoCertificate
+    }
+    if cv_digest32_out.len < 32 {
+        fail TlsErr.Message
+    }
+    if client_hello_rec.len < HEADER + 4 {
+        fail TlsErr.Record
+    }
+    if client_hello_rec[0] != HANDSHAKE || client_hello_rec[1] != 3 {
+        fail TlsErr.Record
+    }
+    let rec_len = (client_hello_rec[3] as usize) * 256 + (client_hello_rec[4] as usize)
+    if rec_len != client_hello_rec.len - HEADER || rec_len < 4 || rec_len > MAX_PLAIN {
+        fail TlsErr.Record
+    }
+    let ch_msg = client_hello_rec[HEADER..HEADER + rec_len]
+    if ch_msg[0] != 1 {
+        fail TlsErr.Unexpected
+    }
+    let hs_len = (ch_msg[1] as usize) * 65536 + (ch_msg[2] as usize) * 256 + (ch_msg[3] as usize)
+    if hs_len != ch_msg.len - 4 {
+        fail TlsErr.Message
+    }
+    var r = reader(ch_msg[4..ch_msg.len])
+    let legacy_ver = number(&mut r, 2)?
+    if legacy_ver != 0x0303 {
+        fail TlsErr.Version
+    }
+    let _client_random = bytes(&mut r, 32)?
+    let session_id = field(&mut r, 1)?
+    if session_id.len > 32 {
+        fail TlsErr.Message
+    }
+    let suites = field(&mut r, 2)?
+    if suites.len == 0 || (suites.len % 2) != 0 {
+        fail TlsErr.Message
+    }
+    var has_chacha = false
+    var si: usize = 0
+    while si < suites.len {
+        if suites[si] == 0x13 && suites[si + 1] == 0x03 {
+            has_chacha = true
+        }
+        si += 2
+    }
+    if !has_chacha {
+        fail TlsErr.CipherSuite
+    }
+    let comps = field(&mut r, 1)?
+    var has_null_comp = false
+    for b in comps {
+        if b == 0 {
+            has_null_comp = true
+        }
+    }
+    if !has_null_comp {
+        fail TlsErr.Message
+    }
+    if r.at == r.data.len {
+        fail TlsErr.Version
+    }
+    var exts = reader(field(&mut r, 2)?)
+    done(&r)?
+    var has_tls13 = false
+    var has_alpn = false
+    var client_alpn_list: []u8 = b""
+    var hybrid_pk: []u8 = b""
+    var x25519_pk: []u8 = b""
+    while exts.at < exts.data.len {
+        let kind = number(&mut exts, 2)?
+        var e = reader(field(&mut exts, 2)?)
+        if kind == 43 {
+            let vlist = field(&mut e, 1)?
+            done(&e)?
+            if (vlist.len % 2) != 0 {
+                fail TlsErr.Message
+            }
+            var vi: usize = 0
+            while vi < vlist.len {
+                if vlist[vi] == 0x03 && vlist[vi + 1] == 0x04 {
+                    has_tls13 = true
+                }
+                vi += 2
+            }
+        } else if kind == 51 {
+            var ks = reader(field(&mut e, 2)?)
+            done(&e)?
+            while ks.at < ks.data.len {
+                let grp = number(&mut ks, 2)?
+                let share = field(&mut ks, 2)?
+                if grp == GROUP_X25519_MLKEM768 && share.len == pqc.X25519MLKEM768_PK_BYTES && hybrid_pk.len == 0 {
+                    hybrid_pk = share
+                } else if grp == GROUP_X25519 && share.len == 32 && x25519_pk.len == 0 {
+                    x25519_pk = share
+                }
+            }
+        } else if kind == 16 {
+            if has_alpn {
+                fail TlsErr.Extension
+            }
+            has_alpn = true
+            let plist = field(&mut e, 2)?
+            done(&e)?
+            if plist.len < 2 {
+                fail TlsErr.Message
+            }
+            var ap = reader(plist)
+            while ap.at < ap.data.len {
+                let proto = field(&mut ap, 1)?
+                if proto.len == 0 {
+                    fail TlsErr.Message
+                }
+            }
+            client_alpn_list = plist
+        }
+    }
+    if !has_tls13 {
+        fail TlsErr.Version
+    }
+    var chosen_group: usize = 0
+    var shared: [pqc.X25519MLKEM768_SS_BYTES]u8
+    var shared_len: usize = 32
+    var sh_share: [pqc.X25519MLKEM768_CT_BYTES]u8
+    var sh_share_len: usize = 0
+    if hybrid_pk.len == pqc.X25519MLKEM768_PK_BYTES {
+        chosen_group = GROUP_X25519_MLKEM768
+        if !pqc.X25519MlKem768EncapsInternal(hybrid_pk, kem_entropy32, x25519_sk, sh_share[..], shared[..]) {
+            wipe(shared[..])
+            fail TlsErr.KeyShare
+        }
+        sh_share_len = pqc.X25519MLKEM768_CT_BYTES
+        shared_len = pqc.X25519MLKEM768_SS_BYTES
+    } else if x25519_pk.len == 32 {
+        chosen_group = GROUP_X25519
+        if !x25519.Public(sh_share[0..32], x25519_sk) || !x25519.Shared(shared[0..32], x25519_sk, x25519_pk) {
+            wipe(shared[..])
+            fail TlsErr.KeyShare
+        }
+        sh_share_len = 32
+    } else {
+        fail TlsErr.KeyShare
+    }
+    c.group = chosen_group
+    crypto.Sha256Init(&mut c.transcript)
+    crypto.Sha256Update(&mut c.transcript, ch_msg)
+    // Emit ServerHello.
+    var w: Writer
+    put(&mut w, b"\x02\x00\x00\x00\x03\x03")
+    put(&mut w, server_random)
+    w.b[w.n] = session_id.len as u8
+    w.n += 1
+    put(&mut w, session_id)
+    put(&mut w, b"\x13\x03\x00")
+    let ext_pos = w.n
+    put16(&mut w, 0)
+    // supported_versions: TLS 1.3 (0x0304)
+    put(&mut w, b"\x00\x2b\x00\x02\x03\x04")
+    // key_share
+    put16(&mut w, 51)
+    put16(&mut w, 4 + sh_share_len)
+    put16(&mut w, chosen_group)
+    put16(&mut w, sh_share_len)
+    put(&mut w, sh_share[0..sh_share_len])
+    let ext_len = w.n - ext_pos - 2
+    w.b[ext_pos] = (ext_len >> 8) as u8
+    w.b[ext_pos + 1] = ext_len as u8
+    put24(w.b[..], 1, w.n - 4)
+    crypto.Sha256Update(&mut c.transcript, w.b[0..w.n])
+    queue(c, HANDSHAKE, w.b[0..w.n])?
+    // Compatibility ChangeCipherSpec record (RFC 8446 Section 5).
+    queue(c, CHANGE_CIPHER, b"\x01")?
+    var sh_hash: [32]u8
+    digest(c, &mut sh_hash)
+    let good = HandshakeSecret(shared[0..shared_len], c.handshake[..]) && ExpandLabel(c.handshake[..], b"c hs traffic", sh_hash[..], c.client[..]) && ExpandLabel(c.handshake[..], b"s hs traffic", sh_hash[..], c.server[..])
+    wipe(shared[..])
+    if !good {
+        fail TlsErr.Unexpected
+    }
+    setKeys(&mut c.writing, c.server[..])?
+    setKeys(&mut c.reading, c.client[..])?
+    // Select highest-priority server ALPN protocol matching client's list.
+    if has_alpn && c.alpnOfferLen > 0 {
+        selectServerAlpn(c, client_alpn_list)
+        if c.alpnSelectedLen == 0 {
+            // RFC 7301 Section 3.2: no common protocol -> fatal no_application_protocol (120).
+            let qr = queue(c, ALERT, b"\x02\x78")
+            clearKeys(&mut c.writing)
+            clearKeys(&mut c.reading)
+            wipe(c.handshake[..])
+            wipe(c.client[..])
+            wipe(c.server[..])
+            qr?
+            fail TlsErr.Alert(120)
+        }
+    }
+    // EncryptedExtensions (optionally carrying selected ALPN 0x0010).
+    if c.alpnSelectedLen > 0 {
+        var ee: [80]u8
+        let proto_len = c.alpnSelectedLen
+        let list_len = 1 + proto_len
+        let ext_val_len = 2 + list_len
+        let exts_len = 4 + ext_val_len
+        let body_len = 2 + exts_len
+        ee[0] = 8
+        put24(ee[..], 1, body_len)
+        ee[4] = (exts_len >> 8) as u8
+        ee[5] = exts_len as u8
+        ee[6] = 0
+        ee[7] = 16
+        ee[8] = (ext_val_len >> 8) as u8
+        ee[9] = ext_val_len as u8
+        ee[10] = (list_len >> 8) as u8
+        ee[11] = list_len as u8
+        ee[12] = proto_len as u8
+        for i in 0..proto_len {
+            ee[13 + i] = c.alpnSelected[i]
+        }
+        let ee_total = 4 + body_len
+        queue(c, HANDSHAKE, ee[0..ee_total])?
+        crypto.Sha256Update(&mut c.transcript, ee[0..ee_total])
+    } else {
+        let ee_msg = b"\x08\x00\x00\x02\x00\x00"
+        queue(c, HANDSHAKE, ee_msg)?
+        crypto.Sha256Update(&mut c.transcript, ee_msg)
+    }
+    // Optional RFC 8446 CertificateRequest before server Certificate.
+    if require_mtls {
+        // type=13, len=15, ctx_len=0, exts_len=12, sig_algs(0x000d) len=8, list_len=6:
+        // ECDSA-P256(0x0403), ECDSA-P384(0x0503), RSA-PSS-SHA256(0x0804).
+        let cr_msg = b"\x0d\x00\x00\x0f\x00\x00\x0c\x00\x0d\x00\x08\x00\x06\x04\x03\x05\x03\x08\x04"
+        queue(c, HANDSHAKE, cr_msg)?
+        crypto.Sha256Update(&mut c.transcript, cr_msg)
+        c.requireClientCert = true
+        c.clientRoots = client_roots
+        c.now = now
+    }
+    // Certificate message carrying single leaf/self-signed DER cert.
+    emitCertificateMsg(c, cert_der)?
+    writeCvDigestFor(c, b"TLS 1.3, server CertificateVerify", cv_digest32_out)?
+    c.phase = Phase.ServerProof
+}
+
+// ServerStartHandshake parses a TLS 1.3 ClientHello record, prefers hybrid PQ
+// X25519MLKEM768 (0x11EC) with classical X25519 (0x001D) fallback, emits
+// ServerHello + CCS compat record + encrypted EncryptedExtensions +
+// Certificate, and writes the 32-byte CertificateVerify SHA-256 digest into
+// `cv_digest32_out` for local or keyless (e.g. Factotum) ECDSA P-256 signing.
+func ServerStartHandshake(c: &mut Conn, client_hello_rec: []u8, server_random: []u8, x25519_sk: []u8, kem_entropy32: []u8, cert_der: []u8, mut cv_digest32_out: []mut u8) -> void ! TlsErr {
+    serverStartHandshakeCore(c, client_hello_rec, server_random, x25519_sk, kem_entropy32, cert_der, false, b"", 0, cv_digest32_out)?
+}
+
+// ServerStartHandshakeMtls starts a mutual-TLS 1.3 server handshake, emitting
+// CertificateRequest right after EncryptedExtensions and pinning `client_roots`
+// and `now` for ServerTakeClientFlight.
+func ServerStartHandshakeMtls(c: &mut Conn, client_hello_rec: []u8, server_random: []u8, x25519_sk: []u8, kem_entropy32: []u8, cert_der: []u8, client_roots: []u8, now: i64, mut cv_digest32_out: []mut u8) -> void ! TlsErr {
+    serverStartHandshakeCore(c, client_hello_rec, server_random, x25519_sk, kem_entropy32, cert_der, true, client_roots, now, cv_digest32_out)?
+}
+
+// ServerFinishHandshake emits encrypted CertificateVerify (ecdsa_secp256r1_sha256)
+// and server Finished, keeping client handshake keys armed for the client flight.
+// If the client has to show a certificate, every later record of the server is
+// under its application key, so the client can read why it is refused.
+func ServerFinishHandshake(c: &mut Conn, der_sig: []u8) -> void ! TlsErr {
+    if c.phase != Phase.ServerProof {
+        fail TlsErr.Unexpected
+    }
+    emitCertificateVerifyMsg(c, der_sig)?
+    var cv_hash: [32]u8
+    digest(c, &mut cv_hash)
+    var fin_msg: [36]u8
+    fin_msg[0] = 20
+    fin_msg[3] = 32
+    if !FinishedMac(c.server[..], cv_hash[..], fin_msg[4..36]) {
+        fail TlsErr.Unexpected
+    }
+    queue(c, HANDSHAKE, fin_msg[..])?
+    crypto.Sha256Update(&mut c.transcript, fin_msg[..])
+    var sf: [32]u8
+    digest(c, &mut sf)
+    c.serverFinHash = sf
+    if c.requireClientCert {
+        // The one place that sets this key for a client with a certificate. A
+        // second time would start at record number 0 again under the same key.
+        c.phase = Phase.Failed
+        var master: [32]u8
+        var s_ap: [32]u8
+        defer wipe(s_ap[..])
+        let good = MasterSecret(c.handshake[..], master[..]) && ExpandLabel(master[..], b"s ap traffic", sf[..], s_ap[..])
+        wipe(master[..])
+        if !good {
+            fail TlsErr.Unexpected
+        }
+        setKeys(&mut c.writing, s_ap[..])?
+        c.phase = Phase.ServerClientCert
+    } else {
+        c.phase = Phase.ServerFinish
+    }
+}
+
+// An alert that ends the handshake: the client does not go on.
+func refusedByClient(c: &mut Conn, data: []u8) -> void ! TlsErr {
+    let r = alert(c, data)
+    Clear(c)
+    c.phase = Phase.Failed
+    r?
+}
+
+func serverTakeClientFlightInner(c: &mut Conn, record: []u8) -> void ! (TlsErr | x509.CertErr) {
+    // Without a request there is no certificate to check.
+    if !c.requireClientCert {
+        fail TlsErr.Unexpected
+    }
+    if c.phase != Phase.ServerClientCert && c.phase != Phase.ServerClientProof && c.phase != Phase.ServerFinish {
+        fail TlsErr.Unexpected
+    }
+    if record.len < HEADER || record.len > c.record.len {
+        fail TlsErr.Record
+    }
+    let n = record.len - HEADER
+    if n != (record[3] as usize) * 256 + (record[4] as usize) || record[1] != 3 {
+        fail TlsErr.Record
+    }
+    if record[0] == CHANGE_CIPHER {
+        if c.spec || n != 1 || record[HEADER] != 1 {
+            fail TlsErr.Unexpected
+        }
+        c.spec = true
+        return
+    }
+    // Until its first encrypted record, a client can send an alert without
+    // encryption.
+    if record[0] == ALERT && c.reading.sequence == 0 {
+        refusedByClient(c, record[HEADER..record.len])?
+    }
+    if record[0] != DATA || n < 17 || n > MAX_RECORD {
+        fail TlsErr.Record
+    }
+    for i in 0..record.len {
+        c.record[i] = record[i]
+    }
+    var nonce: [12]u8
+    RecordNonce(c.reading.iv[..], c.reading.sequence, nonce[..])
+    let body = c.record[HEADER..HEADER + n]
+    let opened = aead.Open(c.reading.key[..], nonce[..], c.record[0..HEADER], body)
+    wipe(nonce[..])
+    if !opened {
+        fail TlsErr.BadRecord
+    }
+    c.reading.sequence += 1
+    var end = n - 16
+    while end > 0 && body[end - 1] == 0 {
+        end -= 1
+    }
+    if end != 0 && body[end - 1] == ALERT {
+        refusedByClient(c, body[0..end - 1])?
+    }
+    if end == 0 || body[end - 1] != HANDSHAKE {
+        fail TlsErr.Unexpected
+    }
+    let plain = body[0..end - 1]
+    if plain.len == 0 || plain.len > c.message.len - c.size {
+        fail TlsErr.TooLarge
+    }
+    for i in 0..plain.len {
+        c.message[c.size + i] = plain[i]
+    }
+    c.size += plain.len
+    var consumed: usize = 0
+    while c.size - consumed >= 4 {
+        let msg_len = 4 + (c.message[consumed + 1] as usize) * 65536 + (c.message[consumed + 2] as usize) * 256 + (c.message[consumed + 3] as usize)
+        if msg_len > c.message.len {
+            fail TlsErr.TooLarge
+        }
+        if msg_len > c.size - consumed {
+            break
+        }
+        let msg = c.message[consumed..consumed + msg_len]
+        let kind = msg[0]
+        let msg_body = msg[4..msg.len]
+        if c.phase == Phase.ServerClientCert {
+            if kind != 11 {
+                fail TlsErr.Unexpected
+            }
+            var r = reader(msg_body)
+            if field(&mut r, 1)?.len != 0 {
+                fail TlsErr.Message
+            }
+            var list = reader(field(&mut r, 3)?)
+            done(&r)?
+            var chain: [10][]u8
+            var cn: usize = 0
+            while list.at < list.data.len {
+                let der = field(&mut list, 3)?
+                let exts = field(&mut list, 2)?
+                if exts.len != 0 {
+                    fail TlsErr.Extension
+                }
+                if cn == chain.len {
+                    fail TlsErr.TooLarge
+                }
+                chain[cn] = der
+                cn += 1
+            }
+            if cn == 0 {
+                fail TlsErr.NoCertificate
+            }
+            let key = x509.VerifyClient(chain[0..cn], c.clientRoots, c.now, c.peerCn[..], &mut c.peerCnLen)?
+            var dig: [32]u8
+            if !crypto.Sha256Into(chain[0], dig[..]) {
+                fail TlsErr.Unexpected
+            }
+            c.peerCertSha256 = dig
+            let leaf = x509.Parse(chain[0])?
+            c.peerCertNotAfter = leaf.notAfter
+            // A cut name could be the start of another issuer's name.
+            let icn = x509.IssuerCN(&leaf)
+            var icn_buf: [256]u8
+            if icn.len > icn_buf.len {
+                fail x509.CertErr.TooLong
+            }
+            for i in 0..icn.len {
+                icn_buf[i] = icn[i]
+            }
+            c.peerIssuerCn = icn_buf
+            c.peerIssuerCnLen = icn.len
+            saveVerifiedKey(c, &key)?
+            crypto.Sha256Update(&mut c.transcript, msg)
+            c.phase = Phase.ServerClientProof
+            consumed += msg_len
+        } else if c.phase == Phase.ServerClientProof {
+            if kind != 15 {
+                fail TlsErr.Unexpected
+            }
+            verifyCertVerify(c, msg_body, b"TLS 1.3, client CertificateVerify")?
+            crypto.Sha256Update(&mut c.transcript, msg)
+            c.peerAuthenticated = true
+            c.phase = Phase.ServerFinish
+            consumed += msg_len
+        } else if c.phase == Phase.ServerFinish {
+            if kind != 20 || msg.len != 36 || msg[1] != 0 || msg[2] != 0 || msg[3] != 32 {
+                fail TlsErr.Unexpected
+            }
+            var fin_hash: [32]u8
+            digest(c, &mut fin_hash)
+            var mac: [32]u8
+            if !FinishedMac(c.client[..], fin_hash[..], mac[..]) || !crypto.ConstTimeEq(mac[..], msg[4..36]) {
+                wipe(mac[..])
+                fail TlsErr.BadFinished
+            }
+            wipe(mac[..])
+            var master: [32]u8
+            var c_ap: [32]u8
+            let good = MasterSecret(c.handshake[..], master[..]) && ExpandLabel(master[..], b"c ap traffic", c.serverFinHash[..], c_ap[..])
+            wipe(master[..])
+            wipe(c.handshake[..])
+            wipe(c.client[..])
+            wipe(c.server[..])
+            wipe(c.serverFinHash[..])
+            if !good {
+                wipe(c_ap[..])
+                fail TlsErr.Unexpected
+            }
+            // ServerFinishHandshake has set the key for writing already.
+            setKeys(&mut c.reading, c_ap[..])?
+            wipe(c_ap[..])
+            consumed += msg_len
+            if consumed != c.size {
+                fail TlsErr.Unexpected
+            }
+            c.at = 0
+            c.end = 0
+            c.size = 0
+            c.idle = 0
+            c.phase = Phase.Open
+            return
+        } else {
+            fail TlsErr.Unexpected
+        }
+    }
+    for i in consumed..c.size {
+        c.message[i - consumed] = c.message[i]
+    }
+    c.size -= consumed
+}
+
+// ServerTakeClientFlight processes the client mTLS flight (optional CCS compat
+// record, client Certificate, client CertificateVerify, and client Finished),
+// verifying the client certificate chain and signature before installing the
+// application key for reading, derived from serverFinHash. It fails with
+// TlsErr.Unexpected if the server did not ask for a certificate: use
+// ServerTakeClientFinished then.
+func ServerTakeClientFlight(c: &mut Conn, record: []u8) -> void ! (TlsErr | x509.CertErr) {
+    let r = serverTakeClientFlightInner(c, record)
+    if r.err != 0 {
+        Clear(c)
+        c.phase = Phase.Failed
+    }
+    r?
+}
+
+// ServerTakeClientFinished decrypts and verifies the client Finished record
+// (ignoring an optional RFC 8446 ChangeCipherSpec compat record) and installs
+// application traffic keys, transitioning the connection to Phase.Open. It is
+// for a server that did not ask for a client certificate, and fails with
+// TlsErr.Unexpected after ServerStartHandshakeMtls.
+func ServerTakeClientFinished(c: &mut Conn, record: []u8) -> void ! TlsErr {
+    if c.phase != Phase.ServerFinish || c.requireClientCert {
+        fail TlsErr.Unexpected
+    }
+    if record.len < HEADER || record.len > c.record.len {
+        fail TlsErr.Record
+    }
+    let n = record.len - HEADER
+    if n != (record[3] as usize) * 256 + (record[4] as usize) || record[1] != 3 {
+        fail TlsErr.Record
+    }
+    if record[0] == CHANGE_CIPHER {
+        if c.spec || n != 1 || record[HEADER] != 1 {
+            fail TlsErr.Unexpected
+        }
+        c.spec = true
+        return
+    }
+    // Until its first encrypted record, a client can send an alert without
+    // encryption.
+    if record[0] == ALERT && c.reading.sequence == 0 {
+        refusedByClient(c, record[HEADER..record.len])?
+    }
+    if record[0] != DATA || n < 17 || n > MAX_RECORD {
+        fail TlsErr.Record
+    }
+    for i in 0..record.len {
+        c.record[i] = record[i]
+    }
+    var nonce: [12]u8
+    RecordNonce(c.reading.iv[..], c.reading.sequence, nonce[..])
+    let body = c.record[HEADER..HEADER + n]
+    let opened = aead.Open(c.reading.key[..], nonce[..], c.record[0..HEADER], body)
+    wipe(nonce[..])
+    if !opened {
+        Clear(c)
+        c.phase = Phase.Failed
+        fail TlsErr.BadRecord
+    }
+    c.reading.sequence += 1
+    var end = n - 16
+    while end > 0 && body[end - 1] == 0 {
+        end -= 1
+    }
+    if end != 0 && body[end - 1] == ALERT {
+        refusedByClient(c, body[0..end - 1])?
+    }
+    if end == 0 || body[end - 1] != HANDSHAKE {
+        Clear(c)
+        c.phase = Phase.Failed
+        fail TlsErr.Unexpected
+    }
+    let fin = body[0..end - 1]
+    if fin.len != 36 || fin[0] != 20 || fin[1] != 0 || fin[2] != 0 || fin[3] != 32 {
+        Clear(c)
+        c.phase = Phase.Failed
+        fail TlsErr.Unexpected
+    }
+    var sf_hash: [32]u8
+    digest(c, &mut sf_hash)
+    var mac: [32]u8
+    if !FinishedMac(c.client[..], sf_hash[..], mac[..]) || !crypto.ConstTimeEq(mac[..], fin[4..36]) {
+        wipe(mac[..])
+        Clear(c)
+        c.phase = Phase.Failed
+        fail TlsErr.BadFinished
+    }
+    wipe(mac[..])
+    var master: [32]u8
+    var c_ap: [32]u8
+    var s_ap: [32]u8
+    let good = MasterSecret(c.handshake[..], master[..]) && ExpandLabel(master[..], b"c ap traffic", sf_hash[..], c_ap[..]) && ExpandLabel(master[..], b"s ap traffic", sf_hash[..], s_ap[..])
+    wipe(master[..])
+    wipe(c.handshake[..])
+    wipe(c.client[..])
+    wipe(c.server[..])
+    if !good {
+        wipe(c_ap[..])
+        wipe(s_ap[..])
+        Clear(c)
+        c.phase = Phase.Failed
+        fail TlsErr.Unexpected
+    }
+    setKeys(&mut c.reading, c_ap[..])?
+    setKeys(&mut c.writing, s_ap[..])?
+    wipe(c_ap[..])
+    wipe(s_ap[..])
+    c.at = 0
+    c.end = 0
+    c.size = 0
+    c.idle = 0
+    c.phase = Phase.Open
+}
+
+func readFullRecord(fd: i32, mut buf: []mut u8, until: u64) -> usize ! (TlsErr | Errno) uses /net:rw, /clock:ro {
+    fill(fd, buf[0..HEADER], until)?
+    let n = (buf[3] as usize) * 256 + (buf[4] as usize)
+    if n > MAX_RECORD || HEADER + n > buf.len {
+        fail TlsErr.Record
+    }
+    fill(fd, buf[HEADER..HEADER + n], until)?
+    return HEADER + n
+}
+
+// AcceptBegin reads the client's ClientHello, negotiates X25519MLKEM768 (or
+// X25519 fallback), queues ServerHello + CCS + EncryptedExtensions +
+// Certificate, and writes the 32-byte CertificateVerify digest for keyless
+// signing into `cv_digest32_out`.
+func AcceptBegin(c: &mut Conn, fd: i32, cert_der: []u8, mut cv_digest32_out: []mut u8, ms: u32) -> void ! (TlsErr | Errno) uses /net:rw, /clock:ro, /rand:ro {
+    // Forget the last peer before anything can fail.
+    clearKeepAlpn(c)
+    c.phase = Phase.Failed
+    c.timeout = ms
+    let until = clock.mono_ns() + (ms as u64) * 1000000
+    var rec_buf: [MAX_RECORD + HEADER]u8
+    let rec_len = readFullRecord(fd, rec_buf[..], until)?
+    var seed: [96]u8
+    Random(seed[..])?
+    let res = ServerStartHandshake(c, rec_buf[0..rec_len], seed[0..32], seed[32..64], seed[64..96], cert_der, cv_digest32_out)
+    wipe(seed[..])
+    if res.err != 0 {
+        let send_no_alpn = match res {
+            TlsErr.Alert(code) => code == 120,
+            _ => false,
+        }
+        if send_no_alpn && c.queued != 0 {
+            let _ = flush(c, fd, clock.mono_ns() + 1000000000)
+        }
+        Clear(c)
+        c.phase = Phase.Failed
+        res?
+    }
+    c.timeout = ms
+}
+
+// AcceptComplete finishes a keyless TLS 1.3 server handshake using a DER
+// ECDSA P-256 signature over the digest produced by AcceptBegin.
+func AcceptComplete(c: &mut Conn, fd: i32, der_sig: []u8, ms: u32) -> void ! (TlsErr | Errno) uses /net:rw, /clock:ro {
+    c.timeout = ms
+    let until = clock.mono_ns() + (ms as u64) * 1000000
+    let fin_r = ServerFinishHandshake(c, der_sig)
+    if fin_r.err != 0 {
+        Clear(c)
+        c.phase = Phase.Failed
+        fin_r?
+    }
+    let fl_r = flush(c, fd, until)
+    if fl_r.err != 0 {
+        Clear(c)
+        c.phase = Phase.Failed
+        fl_r?
+    }
+    var rec_buf: [MAX_RECORD + HEADER]u8
+    while c.phase != Phase.Open {
+        let rr = readFullRecord(fd, rec_buf[..], until)
+        if rr.err != 0 {
+            Clear(c)
+            c.phase = Phase.Failed
+            rr?
+        }
+        let tk = ServerTakeClientFinished(c, rec_buf[0..rr.val])
+        if tk.err != 0 {
+            Clear(c)
+            c.phase = Phase.Failed
+            tk?
+        }
+    }
+}
+
+// Accept completes a TLS 1.3 server handshake (preferring hybrid PQ
+// X25519MLKEM768) using a local 32-byte P-256 private scalar.
+func Accept(c: &mut Conn, fd: i32, cert_der: []u8, priv_p256: []u8, ms: u32) -> void ! (TlsErr | Errno) uses /net:rw, /clock:ro, /rand:ro {
+    var cv_digest: [32]u8
+    AcceptBegin(c, fd, cert_der, cv_digest[..], ms)?
+    var r: [32]u8
+    var s: [32]u8
+    if !ec.SignDeterministic(ec.Curve.P256, priv_p256, cv_digest[..], r[..], s[..]) {
+        wipe(cv_digest[..])
+        Clear(c)
+        c.phase = Phase.Failed
+        fail TlsErr.BadSignature
+    }
+    var der_sig: [80]u8
+    let der_len = ec.EncodeDerSig(r[..], s[..], der_sig[..])
+    wipe(r[..])
+    wipe(s[..])
+    wipe(cv_digest[..])
+    if der_len == 0 {
+        Clear(c)
+        c.phase = Phase.Failed
+        fail TlsErr.BadSignature
+    }
+    AcceptComplete(c, fd, der_sig[0..der_len], ms)?
+}
+
+// AcceptMtlsBegin reads the client's ClientHello, starts a mutual-TLS 1.3
+// handshake (preferring X25519MLKEM768), requests a client certificate verified
+// against `client_roots`, and writes the 32-byte server CertificateVerify
+// digest into `cv_digest32_out` for local or keyless signing.
+func AcceptMtlsBegin(c: &mut Conn, fd: i32, cert_der: []u8, client_roots: []u8, mut cv_digest32_out: []mut u8, ms: u32) -> void ! (TlsErr | Errno) uses /net:rw, /clock:ro, /rand:ro {
+    // Forget the last peer before anything can fail.
+    clearKeepAlpn(c)
+    c.phase = Phase.Failed
+    c.timeout = ms
+    let until = clock.mono_ns() + (ms as u64) * 1000000
+    var rec_buf: [MAX_RECORD + HEADER]u8
+    let rec_len = readFullRecord(fd, rec_buf[..], until)?
+    var seed: [96]u8
+    Random(seed[..])?
+    let now = (clock.wall_ns() / 1000000000) as i64
+    let res = ServerStartHandshakeMtls(c, rec_buf[0..rec_len], seed[0..32], seed[32..64], seed[64..96], cert_der, client_roots, now, cv_digest32_out)
+    wipe(seed[..])
+    if res.err != 0 {
+        let send_no_alpn = match res {
+            TlsErr.Alert(code) => code == 120,
+            _ => false,
+        }
+        if send_no_alpn && c.queued != 0 {
+            let _ = flush(c, fd, clock.mono_ns() + 1000000000)
+        }
+        Clear(c)
+        c.phase = Phase.Failed
+        res?
+    }
+    c.timeout = ms
+}
+
+// AcceptMtlsComplete finishes a keyless mutual-TLS 1.3 server handshake using
+// the DER ECDSA P-256 signature over the digest from AcceptMtlsBegin, then
+// receives and verifies the client's Certificate, CertificateVerify, and Finished.
+// After AcceptBegin, which asks for no certificate, it fails with
+// TlsErr.Unexpected and sends nothing.
+func AcceptMtlsComplete(c: &mut Conn, fd: i32, der_sig: []u8, ms: u32) -> void ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /clock:ro {
+    if !c.requireClientCert {
+        Clear(c)
+        c.phase = Phase.Failed
+        fail TlsErr.Unexpected
+    }
+    c.timeout = ms
+    let until = clock.mono_ns() + (ms as u64) * 1000000
+    let fin_r = ServerFinishHandshake(c, der_sig)
+    if fin_r.err != 0 {
+        c.clientRoots = b""
+        Clear(c)
+        c.phase = Phase.Failed
+        fin_r?
+    }
+    let fl_r = flush(c, fd, until)
+    if fl_r.err != 0 {
+        c.clientRoots = b""
+        Clear(c)
+        c.phase = Phase.Failed
+        fl_r?
+    }
+    var rec_buf: [MAX_RECORD + HEADER]u8
+    while c.phase != Phase.Open {
+        let rr = readFullRecord(fd, rec_buf[..], until)
+        if rr.err != 0 {
+            c.clientRoots = b""
+            Clear(c)
+            c.phase = Phase.Failed
+            rr?
+        }
+        let rec_len = rr.val
+        let tk = serverTakeClientFlightInner(c, rec_buf[0..rec_len])
+        if tk.err != 0 {
+            c.clientRoots = b""
+            stop(c, fd, alertForFlight(tk))
+            tk?
+        }
+    }
+    c.clientRoots = b""
+}
+
+// AcceptMtls completes a mutual-TLS 1.3 server handshake (preferring hybrid PQ
+// X25519MLKEM768) using a local 32-byte P-256 private scalar.
+func AcceptMtls(c: &mut Conn, fd: i32, cert_der: []u8, priv_p256: []u8, client_roots: []u8, ms: u32) -> void ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /clock:ro, /rand:ro {
+    var cv_digest: [32]u8
+    AcceptMtlsBegin(c, fd, cert_der, client_roots, cv_digest[..], ms)?
+    var r: [32]u8
+    var s: [32]u8
+    if !ec.SignDeterministic(ec.Curve.P256, priv_p256, cv_digest[..], r[..], s[..]) {
+        wipe(cv_digest[..])
+        Clear(c)
+        c.phase = Phase.Failed
+        fail TlsErr.BadSignature
+    }
+    var der_sig: [80]u8
+    let der_len = ec.EncodeDerSig(r[..], s[..], der_sig[..])
+    wipe(r[..])
+    wipe(s[..])
+    wipe(cv_digest[..])
+    if der_len == 0 {
+        Clear(c)
+        c.phase = Phase.Failed
+        fail TlsErr.BadSignature
+    }
+    AcceptMtlsComplete(c, fd, der_sig[0..der_len], ms)?
 }
