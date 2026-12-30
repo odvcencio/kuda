@@ -18,9 +18,11 @@ Without `--platform`, the program is for the system that the compiler runs on.
 | Platform | Output | Not available |
 | --- | --- | --- |
 | `linux/amd64` | A static program | nothing |
-| `linux/arm64` | A static program | `--seal`, `--io=uring`, `--pprof` |
+| `linux/arm64` | A static program | `--io=uring`, `--pprof`. v0.20.0 also refuses `--seal`. |
 | `darwin/arm64` | A program for macOS 12 or later on Apple silicon | `--seal`, `--io=uring`, `--pprof`, `--instrument=counts`. A `--tape` program can replay but not record. |
 | `windows/amd64` | A 64-bit console program | `--seal`, `--io=uring`, `--pprof`, `--instrument=counts`, `--tape`, `--facts` |
+
+A Windows program can also [open a window and draw in it](NATIVE.md#windows-on-a-screen), and [send messages over a secure WebSocket](../kudac/standalone/README.md#send-binary-messages-from-a-windows-window).
 
 When a program or an option does not fit the platform, the build stops and names it:
 
@@ -49,10 +51,11 @@ The [compiler manual](../kudac/standalone/README.md) lists the small differences
 | `kuda build --target=browser page.kd page.js` | A JavaScript file that works with the page | [Web pages and 3D graphics](WEB_AND_GFX3D.md) |
 | `kuda build --target=gopkg dot.kd dot.go` | A Go source file of numeric functions | [Kuda from Go](GO_INTEROP.md) |
 | `kuda build --target=ptx maps.kd maps.ptx` | Kernels for NVIDIA GPUs | [Native code](NATIVE.md) |
+| `kuda build --target=webgpu -o scene.html scene.sel` | An HTML page that runs a graph of Selena shaders. Newer than v0.20.0. | [Selena graphs](SELENA_GRAPHS.md#open-a-graph-in-a-browser) |
 
 ## Run tasks at the same time
 
-`par` starts one task for each block in it, and ends when all of them have ended. No task can outlive its `par`. A channel, `chan<T>(size)`, carries values between tasks.
+`par` starts one task for each block in it, and ends when all of them have ended. No task can outlive its `par`. A channel, `chan<T>(size)`, carries values between tasks. The same source works on Linux, macOS and Windows. v0.20.0 does not build it for Windows, and no version builds it for iOS.
 
 ```kuda
 pkg main
@@ -82,7 +85,7 @@ func main() uses /io/stdout:wo {
 
 This prints `499500`. `out <- total` sends a value and waits while the channel is full. `<-results` receives one and waits while it is empty.
 
-`@budget(threads = 2)` sets how many threads of the system run the tasks, four if you do not say. A `par` with more branches than that number does not build (`KD3006`).
+`@budget(threads = 2)` sets how many threads of the system run the tasks. Without it there are four. With it, a `par` that has more branches than threads does not build (`KD3006`).
 
 ### Share a counter
 
@@ -107,7 +110,7 @@ func main() uses /io/stdout:wo {
 
 This prints `3`.
 
-**The check does not see everything.** It compares names, and it follows calls within a package. It accepts two slices with different names that point into the same array, and it does not look into functions of other packages. When two tasks get slices, make sure that the slices do not overlap.
+**The check does not see everything.** It compares names, and it follows calls within a package. It accepts two slices with different names that point into the same array, and it does not look into functions of other packages. When two tasks get slices, make sure that the slices do not overlap. A branch that calls a function through a variable does not build (`KD2415`).
 
 ### Wait for a time
 
@@ -138,7 +141,9 @@ To tell several tasks to stop, share a token: `cancel.token()` makes one, `cance
 | `par for` | Only in kernels for `--target=ptx` |
 | Deadlocks | Not found by `kuda check` or `kuda verify`. If every task waits for a channel, the program ends with status 35 and prints nothing. |
 
-A task that computes without waiting keeps its thread.
+Tasks that wait for the same channel go on in the order in which they came. The compiler manual has [the exact rule](../kudac/standalone/README.md#runtime-limits).
+
+A task that computes without waiting keeps its thread. So does `clock.sleep_ms` on Linux: it stops every task of its thread. Use `alt` with a `timeout` to wait. [Tasks on Windows](../kudac/standalone/README.md#tasks-on-windows) and [on macOS](../kudac/standalone/README.md#tasks-and-the-network-on-macos) list what differs there.
 
 ### Many connections
 

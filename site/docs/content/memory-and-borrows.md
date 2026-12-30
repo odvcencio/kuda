@@ -63,7 +63,7 @@ func dangling() -> []u8 {
 }
 ```
 
-Let the caller bring the buffer, and return the part that you filled:
+The array itself can be returned, because it is a value: with `-> [16]u8` and `return local` the function gives a copy. For data of an unknown length, let the caller bring the buffer, and return the part that you filled:
 
 ```kuda
 pkg main
@@ -91,8 +91,6 @@ func main() uses /io/stdout:wo {
 ```text
 hello, Ada
 ```
-
-A fixed array can be returned, because it is a value: `func rows() -> [2][3]i32`.
 
 ## Borrow without a copy
 
@@ -147,24 +145,89 @@ func main() uses /io/stdout:wo {
 5 1
 ```
 
-A call with `buf[0..5]` and `buf[3..8]` is the error `KD3002`.
+A call with `buf[0..5]` and `buf[3..8]` is the error `KD3002`. Two different fields of one struct do not overlap either, so `load(s.words[..], s.block[..])` may change one and read the other.
 
 ## What the compiler checks, and what it does not
 
-It refuses these mistakes with `KD3002`:
+A slice, a `str` or a reference must not live longer than the memory that it points into. The compiler follows it through variables, structs and calls. In this program, `room` ends with the function `lost`, but the result still points into it:
 
-- To return a slice of a local array, or a struct that holds one
-- To return memory from an arena
+```kuda no_check
+pkg main
+
+struct Held {
+    view: []u8,
+}
+
+func wrap(p: []u8) -> Held {
+    return Held.{ view: p }
+}
+
+func lost() -> Held {
+    var room: [8]u8
+    let v = room[..]
+    let h = wrap(v)
+    return h // KD3002: h holds a view of room
+}
+
+func main() uses /io/stdout:wo {
+    println("{} bytes", lost().view.len)
+}
+```
+
+`kuda check lost.kd` refuses it and names the `return`:
+
+```text
+kuda: sema failed (1 errors)
+lost.kd:15:12: KD3002 at byte 197: escaping or overlapping borrow
+```
+
+When the caller owns the array, the same steps are correct:
+
+```kuda
+pkg main
+
+struct Held {
+    view: []u8,
+}
+
+func wrap(p: []u8) -> Held {
+    return Held.{ view: p }
+}
+
+func fill(room: []mut u8) -> Held {
+    room[0] = 75
+    let v = room[..1]
+    let h = wrap(v)
+    return h
+}
+
+func main() uses /io/stdout:wo {
+    var room: [8]u8
+    let h = fill(room[..])
+    println("{} byte, {}", h.view.len, h.view.as_str())
+}
+```
+
+```text
+1 byte, K
+```
+
+The compiler refuses these mistakes with `KD3002`:
+
+- To return a view of a local array or of an arena, alone or inside a struct, a tuple, an optional or an error
+- To store such a view in a variable outside all functions, or in memory of the caller
 - To pass two parts of one buffer that overlap, when one of them can be written
 
 :::warning
-The check does not follow every path. These mistakes compile today, so look for them yourself:
+The check does not find every mistake. These two compile today, so look for them yourself:
 
-- `let s = local[..]` and then `return s`
-- `return local[..].as_str()`
-- A slice of a local array that you store in a variable outside all functions, or in an array of the caller
-- Two overlapping `[]mut` slices that you hold in variables
+- A function that keeps its parameter in a variable outside all functions. The variable still points to the memory of the caller after that memory is gone.
+- Two overlapping `[]mut` slices that you hold in variables and then pass to one call
+
+The manual lists [more mistakes that the check misses](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#still-accepted-although-wrong).
 :::
+
+The check also refuses some correct programs, for example one that returns `xs[1]` after `xs[0] = room[..]`, because an array counts as a whole. The manual shows [such programs](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#still-refused-although-right). Often a second variable is enough.
 
 An index is always checked when the program runs, whatever slice you use.
 

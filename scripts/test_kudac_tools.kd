@@ -110,13 +110,41 @@ func testDoctor() uses /proc:exec, /io/stdout:wo {
     let a1: [1]str = ["doctor"]
     let rc1 = kudaIn(folder, a1)
     let t1 = text()
-    let ok1 = rc1 == 0 && str.contains(t1, "0.20.0") && str.contains(t1, "module cache:") && str.contains(t1, "temp dir:") && str.contains(t1, "read/write ok") && str.contains(t1, "zero-Go self-hosted") && str.contains(t1, "apidoc=true") && str.contains(t1, "idioms=true")
+    let ok1 = rc1 == 0 && str.contains(t1, "0.21.0") && str.contains(t1, "module cache:") && str.contains(t1, "temp dir:") && str.contains(t1, "read/write ok") && str.contains(t1, "zero-Go self-hosted") && str.contains(t1, "apidoc=true") && str.contains(t1, "idioms=true")
     report("doctor plain", ok1, t1)
     let a2: [2]str = ["doctor", "--json"]
     let rc2 = kudaIn(folder, a2)
     let t2 = text()
-    let ok2 = rc2 == 0 && str.contains(t2, "\"version\":\"0.20.0\"") && str.contains(t2, "\"temp_rw_ok\":true") && str.contains(t2, "\"zero_go\":true") && str.contains(t2, "\"embedded_apidoc\":true") && str.contains(t2, "\"embedded_idioms\":true")
+    let ok2 = rc2 == 0 && str.contains(t2, "\"version\":\"0.21.0\"") && str.contains(t2, "\"temp_rw_ok\":true") && str.contains(t2, "\"zero_go\":true") && str.contains(t2, "\"embedded_apidoc\":true") && str.contains(t2, "\"embedded_idioms\":true")
     report("doctor --json", ok2, t2)
+}
+
+// `kuda version`, `kuda doctor` and the greetings of the editor server and
+// the agent server name one version. A release changes it in each place.
+func testVersions() uses /proc:exec, /io/stdout:wo {
+    let a: [1]str = ["version"]
+    let rc = kudaIn(folder, a)
+    let line = text()
+    var end: usize = 5
+    while end < line.len && line[end] != 32u8 {
+        end += 1
+    }
+    let ok = rc == 0 && line.starts_with("kuda ") && end > 5 && end < line.len
+    report("version prints a number", ok, line)
+    if !ok {
+        return
+    }
+    let field = cat(cat("\"version\":\"", line[5..end]), "\"")
+    let d: [2]str = ["doctor", "--json"]
+    let rcd = kudaIn(folder, d)
+    report("doctor names the version of kuda version", rcd == 0 && str.contains(text(), field), text())
+    let hello = "'{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}'"
+    let rcm = shell(cat(cat("printf '%s\\n' ", hello), " | \"$0\" mcp"))
+    report("the agent server names the version of kuda version", rcm == 0 && str.contains(text(), cat("\"name\":\"kudac-mcp\",", field)), text())
+    // The editor server ends with status 1 when its input ends without a
+    // shutdown request, so only its greeting counts here.
+    let _ended = shell(cat(cat("printf 'Content-Length: 58\\r\\n\\r\\n%s' ", hello), " | \"$0\" lsp"))
+    report("the editor server names the version of kuda version", str.contains(text(), cat("\"name\":\"kudac-lsp\",", field)), text())
 }
 
 func testApi() uses /proc:exec, /io/stdout:wo {
@@ -234,6 +262,53 @@ func testInitAndNew() uses /proc:exec, /fs:rw, /io/stdout:wo {
     report("new kuda.toml edition 2026", rcCat == 0 && text() == "1\n", text())
 }
 
+func testNativeTools() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let file = pjoin(folder, "repair.kd")
+    let apply = ["fix", "--write", "--json", "repair.kd"]
+    save(file, "pkg main\nfunc say<T>(x: T) { println(\"hi\") }\nfunc main() { say(1) }\n")
+    assert(fs.chmod(file, 0o755).err == 0)
+    let changed = kudaIn(folder, apply[..])
+    let fixed = text()
+    report("fix uses the checked generic call and preserves executable mode", changed == 0 && str.contains(fixed, "\"applied\":true") && str.contains(fixed, "/io/stdout:wo") && ((fs.mode(file) ?? 0) & 0o777) == 0o755, fixed)
+    let again = kudaIn(folder, apply[..])
+    report("fix is idempotent", again == 0 && str.contains(text(), "\"fixes\":[]"), text())
+    save(file, "pkg main\nfunc main() uses /fs/data:ro { fs.unlink(\"unused\") }\n")
+    let refused = kudaIn(folder, apply[..])
+    report("fix preserves the scope of existing permissions", refused != 0 && str.contains(text(), "/fs/data"), text())
+    save(file, "pkg main\nstruct Bag { n: i32 }\nfunc (b: Bag) value() -> i32 { return b.n }\nfunc main() { let raw = Bag.{ n: 1 }; let x = raw.value() }\n")
+    let clean = kudaIn(folder, apply[..])
+    report("fix does not infer unsafe rights from a receiver name", clean == 0 && str.contains(text(), "\"fixes\":[]"), text())
+    save(file, "pkg main\nfunc main() { println(\"hi\") }\n")
+    let link = ["-s", "repair.kd", pjoin(folder, "link.kd")]
+    let linked = run("/bin/ln", link[..])
+    let viaLink = ["fix", "--write", "link.kd"]
+    var buf: [64]u8
+    report("fix leaves a symbolic link intact", linked == 0 && kudaIn(folder, viaLink[..]) != 0 && fs.readlink(link[2], buf[..]).err == 0, text())
+    save(file, "pkg main\nfunc inner(p: str) { fs.unlink(p) }\nfunc outer() { inner(\"unused\") }\nfunc main() uses /fs:rw { outer() }\n")
+    let acid = ["acid", "repair.kd:2"]
+    let rc = kudaIn(folder, acid[..])
+    let graph = text()
+    report("acid names the caller and implicit effect before inlining", rc == 0 && str.contains(graph, "callers: main.outer") && str.contains(graph, "transitive uses: /fs:rw"), graph)
+    let caps = ["explain", "--caps", "repair.kd"]
+    report("explain follows implicit effects through a helper", kudaIn(folder, caps[..]) == 0 && str.contains(text(), "main.outer: direct=(none) transitive=/fs:rw"), text())
+    let seal = ["build", "--seal", "-o", "sealed", "repair.kd"]
+    let receipt = ["verify-receipt", "--json", "sealed"]
+    let built = kudaIn(folder, seal[..])
+    report("verify-receipt reads the compiler's own seal", built == 0 && kudaIn(folder, receipt[..]) == 0 && str.contains(text(), "\"valid\":true"), text())
+    save(pjoin(folder, "sealed"), "not a sealed program")
+    report("verify-receipt refuses a file without a receipt", kudaIn(folder, receipt[..]) != 0, text())
+    // One sample at a location with two inlined functions, leaf first.
+    let profile = pjoin(folder, "tiny.prof")
+    let bytes = b"\x32\x00\x32\x04leaf\x32\x05outer\x2a\x04\x08\x01\x10\x01\x2a\x04\x08\x02\x10\x02\x22\x0a\x08\x01\x22\x02\x08\x01\x22\x02\x08\x02\x12\x04\x08\x01\x10\x05"
+    assert(fs.write_file(profile, bytes).err == 0)
+    let top = ["pprof", "top", "--json", "tiny.prof"]
+    let status = kudaIn(folder, top[..])
+    let table = text()
+    report("pprof attributes the leaf once and includes inline parents", status == 0 && str.contains(table, "\"function\":\"leaf\"") && str.contains(table, "\"function\":\"outer\"") && str.contains(table, "\"flat\":0") && str.contains(table, "\"total\":5"), table)
+    assert(fs.write_file(profile, b"\x12\x0b\x10\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01").err == 0)
+    report("pprof refuses negative time instead of reporting zero", kudaIn(folder, top[..]) != 0, text())
+}
+
 func testExplain() uses /proc:exec, /fs:rw, /io/stdout:wo {
     let f = pjoin(folder, "explain_sample.kd")
     save(f, """
@@ -261,6 +336,50 @@ func testExplain() uses /proc:exec, /fs:rw, /io/stdout:wo {
     report("explain missing file exits 2", kudaIn(folder, aMiss) == 2, text())
 }
 
+// One file of a package, and the whole package.
+func testExplainPackage() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let _made = shell("mkdir shop")
+    save(pjoin(folder, "shop/cart.kd"), """
+        pkg shop
+
+        struct Cart {
+            total: i64,
+        }
+
+        func Add(c: Cart, i: Item) -> i64 {
+            return c.total + i.price
+        }
+        """)
+    save(pjoin(folder, "shop/item.kd"), """
+        pkg shop
+
+        struct Item {
+            price: i64,
+        }
+
+        func Free() -> Item {
+            return Item.{ price: 0 }
+        }
+        """)
+    let one: [2]str = ["explain", "shop/cart.kd"]
+    let rcOne = kudaIn(folder, one)
+    let t = text()
+    report("explain one file of a package", rcOne == 0 && t.starts_with("package: shop (shop/cart.kd)\n") && str.contains(t, "struct Cart: size=8 B") && str.contains(t, "shop.Add"), t)
+    report("explain leaves out the other files", rcOne == 0 && !str.contains(t, "struct Item") && !str.contains(t, "shop.Free"), t)
+    let all: [2]str = ["explain", "shop"]
+    let rcAll = kudaIn(folder, all)
+    let u = text()
+    report("explain a folder", rcAll == 0 && u.starts_with("package: shop (shop)\n") && str.contains(u, "struct Cart") && str.contains(u, "struct Item") && str.contains(u, "shop.Add") && str.contains(u, "shop.Free"), u)
+    let beside = pjoin(folder, "explain_beside.kd")
+    save(beside, "pkg main\nfunc broken() -> i32 { return missing }\n")
+    let whole: [2]str = ["explain", "explain_sample.kd"]
+    let rcWhole = kudaIn(folder, whole)
+    report("explain a whole program beside another file", rcWhole == 0 && str.contains(text(), "main.sum") && !str.contains(text(), "broken"), text())
+    save(pjoin(folder, "shop/other.kd"), "pkg other\n")
+    let rcTwo = kudaIn(folder, all)
+    report("explain a folder with two packages", rcTwo == 2 && str.contains(text(), "KD5005") && str.contains(text(), "shop (cart.kd), other (other.kd)"), text())
+}
+
 func testExplainError() uses /proc:exec, /io/stdout:wo {
     let a1: [2]str = ["explain-error", "KD2004"]
     let rc1 = kudaIn(folder, a1)
@@ -277,6 +396,16 @@ func testExplainError() uses /proc:exec, /io/stdout:wo {
     let a5: [2]str = ["explain-error", "--all"]
     let rc5 = kudaIn(folder, a5)
     report("explain-error --all", rc5 == 0 && str.contains(text(), "KD1001") && str.contains(text(), "KD8214"), text())
+    // Codes that the compiler prints and the explainer did not know.
+    let late: [4]str = ["KD2603", "KD2604", "KD2605", "KD5015"]
+    for code in late {
+        let one: [2]str = ["explain-error", code]
+        let rc = kudaIn(folder, one)
+        report("explain-error knows a code the compiler prints", rc == 0 && str.contains(text(), code) && str.contains(text(), "fix:"), text())
+    }
+    let a7: [2]str = ["explain-error", "KD1000"]
+    let rc7 = kudaIn(folder, a7)
+    report("explain-error KD1000 names no Go command", rc7 == 0 && !str.contains(text(), "go test"), text())
     let a6: [2]str = ["explain-error", "KD9999"]
     report("explain-error unknown exits 2", kudaIn(folder, a6) == 2, text())
 }
@@ -398,10 +527,13 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     folder = cat(output[0..outputSize - 1].as_str(), "")
     testHelpGroups()
     testDoctor()
+    testVersions()
     testApi()
     testIdioms()
     testInitAndNew()
+    testNativeTools()
     testExplain()
+    testExplainPackage()
     testExplainError()
     testWebBuild()
     testGet()

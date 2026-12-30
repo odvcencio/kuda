@@ -54,5 +54,5 @@ cues: launch, command
 # Your turn.
 :::
 :::motion {cue=command preset=blur-in duration=260}
-[badge] kuda slides render deck.md --out hype.mp4
+[badge] shimu slides video deck.md --out hype.mp4
 :::

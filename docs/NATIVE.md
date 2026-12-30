@@ -11,6 +11,8 @@ kuda build -o wc examples/wc_script.kd
 
 It prints the name of the file with its number of lines and bytes. The compiler writes the executable itself. It needs no C compiler, assembler, linker or SDK.
 
+The compiler keeps a copy of the program in `~/.cache/kuda/build`, and the next build with the same input takes it from there. `--no-cache` turns this off. [The build cache](../kudac/standalone/README.md#the-build-cache) says what the copy depends on and how to clear the folder.
+
 ## Build for another platform
 
 ```sh
@@ -22,16 +24,20 @@ kuda build --platform=windows/amd64 -o wc.exe examples/wc_script.kd
 | `--platform` | Result | Not available |
 |---|---|---|
 | `linux/amd64` | static ELF file | - |
-| `linux/arm64` | static ELF file | `--seal`, `--io=uring` |
-| `darwin/arm64` | Mach-O file for macOS with an ad hoc signature | `--seal`, `--instrument`; `--tape` only replays |
-| `windows/amd64` | console program (PE32+) | `--seal`, `--tape`, `--facts`, `--instrument` |
-| `ios/arm64`, `ios-simulator/arm64` | executable for the bundle of a UIKit app, see [iOS apps](#ios-apps) | `par`, `chan`, `alt`, TCP, `--seal`, `--tape`, `--facts`, `--instrument` |
+| `linux/arm64` | static ELF file | `--io=uring`, `--pprof` |
+| `darwin/arm64` | Mach-O file for macOS with an ad hoc signature | `rfork`, `--seal`, `--io=uring`, `--instrument`, `--pprof`; `--tape` only replays |
+| `windows/amd64` | console program (PE32+) | `rfork`, `--seal`, `--io=uring`, `--tape`, `--facts`, `--instrument`, `--pprof` |
+| `ios/arm64`, `ios-simulator/arm64` | executable for the bundle of a UIKit app, see [iOS apps](#ios-apps) | `par`, `chan`, `alt`, `rfork`, TCP, `--seal`, `--io=uring`, `--tape`, `--facts`, `--instrument`, `--pprof` |
 
-- Without `--platform`, the build is for the machine that runs it. `kuda targets` prints this list.
+- Without `--platform`, the build is for the machine that runs it. `kuda targets` prints the platforms and the other targets.
+- `--seal` builds for `linux/arm64`, and a test checks the file. No test starts a sealed program on an Arm machine, so try yours there first.
+- `par`, `chan` and `alt` work on Windows, with a few differences: see [Tasks on Windows](../kudac/standalone/README.md#tasks-on-windows).
 - An ad hoc signature lets a program run on a Mac. An app store asks for more.
-- Test a program on its own system before you ship it. The manual shows how to run arm64 programs with an emulator.
+- Test a program on its own system before you ship it. The manual shows how to [run arm64 programs with an emulator](../kudac/standalone/README.md#test-these-programs-without-an-arm-machine).
+- `rfork` and `bind` start a program with [a private view of the files](../kudac/standalone/README.md#start-a-program-in-a-private-namespace). They use mount namespaces, which only Linux has. For another platform the build stops with a line such as `rfork on darwin/arm64: a private namespace needs Linux`.
 - On Windows, a program can have 1,024 files open, and one read returns at most 1 GiB.
 - `--platform` takes one platform. Run the command once for each one.
+- Two targets make files for a browser: `--target=browser` writes [JavaScript](WEB_AND_GFX3D.md#write-browser-code-in-kuda), and `--target=webgpu` writes [a page that runs a Selena graph](SELENA_GRAPHS.md#open-a-graph-in-a-browser).
 
 ## Build one file for more systems
 
@@ -126,6 +132,7 @@ It prints `hello` and exits with 9, because `revoke` also ends every handle that
 | `window.poll(input: []mut i32) -> bool` | read the input since the last call |
 | `window.present(pixels: []u32) -> bool` | show an image of the size of the window, one `0xRRGGBB` value for each pixel, from the top |
 | `window.wait(ms)` | sleep between frames, for at most 100 ms |
+| `window.caption(title: str) -> bool` | change the title of the open window |
 | `window.paste_text(out: []mut u8) -> usize` | copy the text of the clipboard |
 | `window.close()` | close the window |
 
@@ -139,6 +146,8 @@ It prints `hello` and exits with 9, because `revoke` also ends every handle that
 | 261 to 268 | a game controller: connected, buttons, two triggers, two sticks |
 | 269 | pressure of the pen, from 0 to 1024; a pen without a sensor reports 1024 |
 | 270 | 2 while a pen touches |
+
+`window.caption` returns false if no window is open, or if the title is empty, longer than 4,095 bytes or not valid UTF-8. A Windows program with `par`, `chan` or `alt` cannot use it (`KD2415`). The same holds for `net.wss_dial` and the calls that go with it, which [send messages over a secure WebSocket](../kudac/standalone/README.md#send-binary-messages-from-a-windows-window).
 
 Call `window.paste_text` only after the user asked to paste. It works while the window has the focus. It returns the number of bytes in UTF-8, or 0 when there is no text or `out` is too short for all of it.
 
@@ -186,10 +195,10 @@ kuda build --target=wasm32 twice.kd twice.wasm
 The module exports `Twice` and imports nothing. A folder also works: `kuda build --target=wasm32 geometry geometry.wasm`.
 
 - Top-level functions in the root package become exports. Put `@export("counter_step")` above `func Step` to expose only `counter_step` to the browser. Kuda code still calls `Step`. The alias must be a unique ASCII identifier. Methods and functions from imported packages stay internal.
-- Call a method on a local or global record or a borrowed record. A method with an `&mut T` receiver needs writable storage. A `guard` can return early.
+- Call a method on a local or global struct or a borrowed one. Write it as `func (p: &Point) Sum() -> i64`: the target refuses methods of an `impl` block. A method with an `&mut T` receiver needs writable storage. A `guard` can return early.
 - A function can return a typed optional such as `?usize`. Use `some(0usize)` or `none` and check `.is_some()` or `.is_none()` before reading `.val`. With `lookup(id) ?? fallback()`, the module calls `lookup` once and calls `fallback` only for `none`.
-- Build a folder to link reachable numeric and byte helpers from `std.text`, `std.math` and `x.web`. For example, `text.Put` writes a byte literal into a mutable slice. Printing, files, `str` values and host calls are refused.
-- A slice parameter becomes two `i32` values: the offset in bytes and the number of elements. A function cannot return a slice.
+- Build a folder to link numeric and byte helpers from `std.text`, `std.math` and `std.web`. For example, `text.Put` writes a byte literal into a mutable slice. A single file cannot use an import, and the other library modules do not link. Printing, files, `str` values and host calls are refused.
+- A slice parameter becomes two `i32` values: the offset in bytes and the number of elements. A function that returns a slice has these two values as its results. JavaScript gets them as an array, such as `[16, 4]`.
 - A `&T` or `&mut T` parameter for a struct becomes one `i32` offset. A reference to a number is refused.
 - A `b"..."` literal can be passed as a `[]u8`.
 - An offset or a slice outside the memory stops the call (`unreachable`). A range such as `xs[lo..]` is cut to the length of the slice instead.
@@ -200,7 +209,7 @@ The module exports its memory as `memory` when it needs one. Get room for your o
 
 ## Go files
 
-`kuda build --target=gopkg twice.kd twice.go` writes a Go file with the same functions. The input has the limits of a WebAssembly module: it can only compute. [`GO_INTEROP.md`](GO_INTEROP.md) has more on Go.
+`kuda build --target=gopkg twice.kd twice.go` writes a Go file with the same functions. The input is one file that only computes. This target takes less than the WebAssembly one: it refuses methods, optionals, byte literals, imports, and functions such as `math.sin`. [`GO_INTEROP.md`](GO_INTEROP.md) has more on Go.
 
 ## Kernels for NVIDIA GPUs
 
@@ -218,7 +227,7 @@ kuda run scripts/ptx_decode.kd -- both > decode.ptx
 | `scripts/ptx_prefill.kd` | - | attention for a prompt |
 | `scripts/ptx_projection.kd` | - | projections with Tensor Cores (SM 8.0) |
 | `scripts/ptx_q8.kd` | - or `q4` | projections with 8-bit or 4-bit weights |
-| `scripts/ptx_rows.kd` | - | projections for short prompts |
+| `scripts/ptx_rows.kd` | - | projections for short prompts (with `metal`, `metal-decoder` or `metal-glimmer` it prints [shaders for Apple GPUs](#shaders-for-apple-gpus)) |
 | `scripts/ptx_readout.kd` | -, `segmented` or `router` | experts, routing, speech and embeddings |
 | `scripts/ptx_paging.kd` | - | loading experts from the host in windows |
 | `scripts/ptx_tq3.kd` | - or `tensor` | experts with 3-bit weights |
@@ -315,7 +324,7 @@ A projection computes `X[T,K] × W[N,K]ᵀ + bias[N]`. Weights have one row for 
 
 - Batch 1 takes any width and group size. Each Q4 row starts at a new byte.
 - Batches 2 and 4 need `K` and the group size divisible by 8 for Q4 and by 4 for Q8. FP32 needs `K` divisible by 4.
-- `kd_rows_expand_q8_64` takes codes, scales, output and `N`, a number of four-byte words. It writes the weights as FP32.
+- `kd_rows_expand_q8_64` takes codes, scales, output and `N`, a number of four-byte words. It writes the weights as FP32. `kd_rows_expand_q4_64` does the same for Q4 codes.
 - `kd_rows_add_bias` takes output, bias, the number of values and `WIDTH`. It adds the bias to each row.
 
 ### Experts, routing and readout
@@ -437,7 +446,7 @@ Load the modules of `scripts/ptx_tq3.kd` and `scripts/ptx_tq3.kd -- tensor` (SM 
 
 ### Attention over a compressed cache
 
-`scripts/ptx_turboquant.kd` has the GPU side of `x.turboquant`: a Walsh-Hadamard transform and 4 or 8 bits for each value. `D` is 64 or 128, with three rounds. Launch in this order:
+`scripts/ptx_turboquant.kd` has the GPU side of the TurboQuant primitives in `std.sci`: a Walsh-Hadamard transform and 4 or 8 bits for each value. `D` is 64 or 128, with three rounds. Launch in this order:
 
 | Kernel | Threads | Blocks |
 |---|---|---|
@@ -486,6 +495,24 @@ The modes change the module. Use one mode for a whole cache:
 - `nedo_history` needs `16 + 6N` values of control: a header of 16, `3N` displacements of the anchor and `3N` actual ones. It needs `6 + 3N` values of data, with the positions from the seventh on, and `3N × (1 + 2K)` of input.
 - `nedo_v4_pack_precond` needs at least `7 + 6K` features and `N × F + 2` input values. The last one is the scale of the step before.
 - Launch `kd_depth_bounds` before `kd_selena_rgba` on the same stream. In the gray output, near points are bright. Points without a positive, finite depth are black, and so is a picture with only one depth.
+
+## Shaders for Apple GPUs
+
+`scripts/ptx_rows.kd` also prints Metal Shading Language, the shader language of Apple GPUs. Its argument picks the module:
+
+| Argument | Prints |
+|---|---|
+| `metal` | `kd_metal_rows` and `kd_metal_prefill` |
+| `metal-decoder` | `kd_metal_elements`, `kd_metal_norm_kv` and `kd_metal_attention` |
+| `metal-glimmer` | the kernels of the Glimmer model: `kd_glimmer_norm_pair`, packed projections, attention over a ring or over pages, matrix tiles, attention for a prompt, cache writes and the choice of the next token |
+
+```sh
+kuda run scripts/ptx_rows.kd -- metal-glimmer > glimmer_kernels.metal
+```
+
+The `metal-glimmer` module is not complete alone. It calls `glimmer_tg_sum_512`, a helper of the program that uses the kernels, so append the module after that helper.
+
+`scripts/test_ptx_packed.kd` checks that `kuda run` and the built generator print the same text for each module, and that the text names each kernel. This repository does not compile the shaders and does not run them.
 
 ## Inspect a model directory
 

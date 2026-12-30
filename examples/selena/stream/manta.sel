@@ -3,6 +3,10 @@ material Manta {
     // lens = pinned index count, LOD radius, near and far distances.
     param camera: vec4 = vec4(0.0, 0.0, 1.78, 0.0)
     param lens: vec4 = vec4(558.0, 0.038, 0.1, 120.0)
+    // optics.xy is a position in the entrance pupil, zw a clip-space
+    // slope. spread.xy bounds the pupil and slopes over all samples.
+    param optics: vec4 = vec4(0.0)
+    param spread: vec4 = vec4(0.0)
     instance pose: vec4
     varying normal: vec3
     varying shell: vec4
@@ -24,9 +28,16 @@ material Manta {
         let tail = max(0.0, -p.y - 0.34)
         let curl = 0.18 * sin(phase + 7.0 * tail) * tail * tail
         let q = vec3(p.x + curl, p.y, p.z + wave + 0.09 * tail * sin(phase))
-        // Transport the dorsal normal by the displacement's derivative.
-        let slope = vec2(2.0 * p.x * (sway - 1.65 * dW), -1.7 * dW)
-        let n = normalize(vec3(geo.normal.xy - geo.normal.z * slope, geo.normal.z))
+        // Inverse-transpose of the wing and tail deformation. A sideways
+        // curl changes both tangent vectors, including the tail's twist.
+        let phaseD = vec2(-3.3 * p.x, -1.7)
+        let tailD = vec2(0.0, -step(0.34, -p.y))
+        let angle = phase + 7.0 * tail
+        let curlD = 0.18 * tail * (tail * cos(angle) * (phaseD + 7.0 * tailD) + 2.0 * sin(angle) * tailD)
+        let slope = vec2(2.0 * p.x * sway, 0.0) + dW * phaseD
+            + 0.09 * (tail * cos(phase) * phaseD + sin(phase) * tailD)
+        let nx = (geo.normal.x - geo.normal.z * slope.x) / max(0.25, 1.0 + curlD.x)
+        let n = normalize(vec3(nx, geo.normal.y - geo.normal.z * slope.y - nx * curlD.y, geo.normal.z))
 
         // Bank about the heading, then pitch forward. The local z axis
         // faces the observer and the camera-space z axis points away.
@@ -44,9 +55,12 @@ material Manta {
         normal = n.x * wing + n.y * lead + n.z * back
         disc = p
         shell = vec4(geo.uv, fract(0.37 * species + 0.19 * seed), pos.z)
-        Fresnel = vec4(-pos.x, -pos.y, pos.z, camera.z * body / pose.z)
+        let relative = pos.xy - optics.xy
+        Fresnel = vec4(-relative, pos.z, camera.z * body / pose.z)
         let z = lens.w * (pos.z - lens.z) / (lens.w - lens.z)
-        return vec4(camera.z * pos.xy, z, pos.z)
+        // Displace the eye parallel to the sensor. The slope cancels
+        // the shift on the focus plane without rotating the camera.
+        return vec4(camera.z * relative + optics.zw * pos.z, z, pos.z)
     }
 
     surface(geo) -> color {
@@ -74,8 +88,10 @@ material Manta {
         let veins = abs(sin(23.0 * contour + 0.52 * ripple + 1.8 * sin(14.0 * u + v)))
         let ridge = pow(1.0 - veins, 2.8) * closeUp
         let ink = 0.5 + 0.5 * cos(12.0 * contour + 0.75 * ripple - 3.0 * u)
-        let trim = 1.0 - smoothstep(0.004, 0.021, abs(edge))
-        let cord = 1.0 - smoothstep(0.001, 0.009, abs(contour))
+        let edgeWidth = max(0.0085, 0.5 * fwidth(edge))
+        let lineWidth = max(0.004, 0.5 * fwidth(contour))
+        let trim = (1.0 - smoothstep(0.0125 - edgeWidth, 0.0125 + edgeWidth, abs(edge))) * min(1.0, 0.02 / edgeWidth)
+        let cord = (1.0 - smoothstep(0.005 - lineWidth, 0.005 + lineWidth, abs(contour))) * min(1.0, 0.008 / lineWidth)
         let gold = max(trim, cord * flank) + 0.46 * smoothstep(0.93, 1.0, u)
         let stem = 1.0 - smoothstep(0.007, 0.044, u)
         let ribs = pow(0.5 + 0.5 * cos(121.0 * y - 46.0 * u), 4.0)
@@ -95,17 +111,39 @@ material Manta {
         let coral = mix(opal, vec3(0.54, 0.049, 0.18), smoothstep(0.46, 0.97, hue))
         let silk = mix(vec3(0.006, 0.014, 0.068), coral, 0.14 + 0.48 * ink + 0.31 * ridge)
         let pigment = mix(silk, amber, min(1.0, gold))
-        let sun = pbrDirect(n, view, light, pigment, 0.13 + 0.51 * trim, 0.31)
+        // Reflect a layered water column through a varying nacre film.
+        // Filter the fine surface grain in screen space to avoid sparkle.
+        let grain = filteredNoise(vec2(82.0 * geo.disc.x, 116.0 * y + 3.2 * ripple))
+        let rough = clamp(0.34 + 0.085 * grain - 0.095 * trim + 0.05 * ink, 0.21, 0.52)
+        let coating = thinFilm(facing, 348.0 + 73.0 * ripple + 38.0 * grain, 1.38)
+        let refl = 2.0 * dot(n, view) * n - view
+        let column = pbrSkyIrradiance(refl, vec3(0.006, 0.03, 0.07), vec3(0.09, 0.44, 0.68), vec3(2.6, 3.0, 2.7))
+        let brdf = pbrEnvBRDFApprox(facing, rough)
+        let skyLight = column * (coating * brdf.x + vec3(brdf.y))
+        let sun = pbrDirect(n, view, light, pigment, 0.13 + 0.51 * trim, rough)
         let coat = pbrClearcoat(n, view, light, 0.81, 0.23)
         let scatter = pbrSubsurfaceWrap(n, view, light, pigment, 0.43, 0.67)
-        let horizon = pow(1.0 - abs(dot(n, normalize(vec3(-0.46, 0.78, -0.32)))), 8.0)
+        let horizon = pow(max(0.0, 1.0 - abs(dot(n, normalize(vec3(-0.46, 0.78, -0.32))))), 8.0)
         let glint = pow(max(0.0, dot(n, normalize(view + light))), 34.0)
-        let wash = 0.5 + 0.5 * sin(11.0 * geo.disc.x + 7.7 * y + 0.37 * ripple + 3.0 * camera.w)
-        let glimmer = 0.64 + 1.65 * wash * wash
+        // Project rippling sunlight through the water instead of painting
+        // the light pattern on the skin. Reconstruct world coordinates
+        // before projection so orbiting the camera does not drag the light.
+        let eye = vec3(optics.xy - geo.Fresnel.xy, geo.Fresnel.z)
+        let height = eye.y * cos(camera.y) + eye.z * sin(camera.y)
+        let forward = eye.z * cos(camera.y) - eye.y * sin(camera.y)
+        let sea = vec2(eye.x * cos(camera.x) + forward * sin(camera.x), forward * cos(camera.x) - eye.x * sin(camera.x))
+        let q = 6.0 * (sea + height * vec2(0.33, -0.48))
+        let swell = sin(q.x * 0.75 + 0.61 * sin(q.y * 1.3) + 2.1 * camera.w)
+        let bend = cos(q.y - 1.2 * swell - 3.0 * camera.w)
+        let wash = abs(0.49 * swell + 0.39 * bend + 0.19 * cos(1.76 * q.x + q.y + 1.4 * bend))
+        let focus = 1.0 - smoothstep(0.01, 0.19 + 0.4 * fwidth(wash), wash)
+        let glimmer = 0.81 + 0.34 * bend + 1.65 * focus * closeUp
         var lin = pigment * 0.26 + glimmer * (5.9 * sun + 0.32 * scatter + vec3(2.2 * coat))
+        lin += skyLight * (0.32 + 0.68 * closeUp)
         lin += milk * (0.72 * glint + 0.17 * ridge + 0.046 * horizon) * closeUp
         lin += aqua * (0.65 * rim + 0.23 * ink * iridescence + 0.29 * spine)
-        lin += mix(milk, amber, id) * (2.5 * spots + 2.3 * dots)
+        let pearl = mix(milk, amber, 0.21 + 0.79 * fract(4.73 * id))
+        lin += pearl * (2.5 * spots + 2.3 * dots)
         lin += amber * (0.31 + 1.4 * closeUp) * gold
         if geo.shell.x > 1.5 {
             let tail = geo.shell.x - 2.0
@@ -115,16 +153,19 @@ material Manta {
             lin += amber * (0.22 + 2.9 * keel) * (0.24 + spark)
         }
         if geo.shell.x > 3.25 {
-            let eye = vec2(geo.shell.x - 4.0, v - 0.5)
-            let radius = length(eye)
+            let irisUV = vec2(geo.shell.x - 4.0, v - 0.5)
+            let radius = length(irisUV)
             let iris = 1.0 - smoothstep(0.022, 0.078, abs(radius - 0.315))
             let ring = sin(74.0 * radius + 3.1 * n.y)
-            let highlight = 1.0 - smoothstep(0.016, 0.1, length(eye - vec2(-0.072, 0.106)))
+            let highlight = 1.0 - smoothstep(0.016, 0.1, length(irisUV - vec2(-0.072, 0.106)))
             lin = vec3(0.001, 0.004, 0.023) + 1.4 * rim * aqua + 3.7 * glint * milk
             lin += (2.31 + ring) * iris * amber + 5.7 * milk * highlight
         }
-        let haze = exp(-0.083 * max(0.0, geo.shell.w - 2.2))
-        let silhouette = mix(vec3(0.008, 0.064, 0.14), vec3(0.017, 0.23, 0.35), hue)
-        return mix(silhouette, lin, haze)
+        // The red channel attenuates faster with distance. The optical
+        // path is the distance to the eye, including off-axis swimmers.
+        let travel = max(0.0, length(eye) - 2.0)
+        let transmittance = volumeTransmittance(vec3(0.186, 0.086, 0.069), travel)
+        let veil = mix(vec3(0.006, 0.042, 0.11), vec3(0.018, 0.225, 0.34), clamp(0.44 + 0.21 * hue + 0.66 * height / length(eye), 0.0, 1.0))
+        return veil + (lin - veil) * transmittance
     }
 }

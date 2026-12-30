@@ -1,0 +1,220 @@
+#!/usr/bin/env -S kuda run
+
+// End-to-end verification suite for the Wave-3 À-Trous SVGF interactive
+// denoiser (stdlib/render/svgf.kd).
+//
+// Stages a temporary kuda.toml project with the real stdlib/render/svgf.kd source
+// under an ordinary `kuda build` so @assert_fact(allocates == none) is enforced
+// on every pixel kernel, runs a 6-frame noisy 1-spp 32x32 synthetic sequence
+// with silhouette discontinuity, high-frequency checkerboard albedo, and a
+// moving occluder triggering disocclusion reset, verifies all metrics via
+// std.imageqa, and cleans up.
+const (
+    PathPoolCap: usize = 65536
+    OutBufCap: usize = 262144
+    SrcBufCap: usize = 65536
+    RunTimeoutMs: i32 = 180000
+)
+
+var pool: [PathPoolCap]u8
+
+var used: usize
+
+var output: [OutBufCap]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var root: str
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len <= pool.len - used && b.len <= pool.len - used - a.len, "path pool full")
+    for i in 0..a.len {
+        pool[start + i] = a[i]
+    }
+    for i in 0..b.len {
+        pool[start + a.len + i] = b[i]
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, RunTimeoutMs)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func outText() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func replaceAll(src: []u8, oldStr: str, newStr: str, mut dst: []mut u8) -> usize {
+    let oldBytes = oldStr.bytes()
+    let newBytes = newStr.bytes()
+    var i: usize
+    var j: usize
+    while i < src.len {
+        if oldBytes.len <= src.len - i {
+            var matched = true
+            for k in 0..oldBytes.len {
+                if src[i + k] != oldBytes[k] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                for k in 0..newBytes.len {
+                    dst[j] = newBytes[k]
+                    j += 1
+                }
+                i += oldBytes.len
+                continue
+            }
+        }
+        dst[j] = src[i]
+        i += 1
+        j += 1
+    }
+    return j
+}
+
+func copyTransform(srcPath: str, dstPath: str, oldA: str, newA: str) -> bool uses /fs:rw {
+    arena a(262144) {
+        let data = fs.read_file(a, srcPath)
+        if data.err != 0 {
+            println("FAIL: read {srcPath}: errno {data.err}")
+            return false
+        }
+        var buf: [OutBufCap]u8
+        let n = replaceAll(data.val, oldA, newA, buf[..])
+        let w = fs.write_file(dstPath, buf[0..n])
+        if w.err != 0 || w.val != n {
+            println("FAIL: write {dstPath}: errno {w.err}")
+            return false
+        }
+    }
+    return true
+}
+
+func writeText(path: str, text: str) -> bool uses /fs:rw {
+    let w = fs.write_file(path, text.bytes())
+    if w.err != 0 || w.val != text.len {
+        println("FAIL: write {path}: errno {w.err}")
+        return false
+    }
+    return true
+}
+
+func cleanupTemp(dir: str) uses /fs:rw {
+    fs.unlink(cat(dir, "/svgf_runner"))
+    fs.unlink(cat(dir, "/proj/studio/svgf.kd"))
+    fs.unlink(cat(dir, "/proj/main.kd"))
+    fs.unlink(cat(dir, "/proj/kuda.toml"))
+    fs.rmdir(cat(dir, "/proj/studio"))
+    fs.rmdir(cat(dir, "/proj"))
+    fs.rmdir(dir)
+}
+
+func appendPart(dst: &mut [SrcBufCap]u8, pos: &mut usize, s: str) {
+    assert(s.len <= dst.len - *pos, "runner source overflow")
+    for i in 0..s.len {
+        dst[*pos + i] = s[i]
+    }
+    * pos += s.len
+}
+
+func runnerPartA() -> str {
+    return "pkg main\n\nimport (\n    std.imageqa\n    std.math as smath\n    svgftest.studio\n)\n\nconst (\n    ImgW: usize = 32\n    ImgH: usize = 32\n    Pixels: usize = 1024\n    RgbLen: usize = 3072\n    PairLen: usize = 2048\n    NumFrames: u32 = 6\n    FgX0: usize = 6\n    FgX1: usize = 18\n    FgY0: usize = 6\n    FgY1: usize = 26\n    OccW: usize = 5\n    OccY0: usize = 12\n    OccY1: usize = 18\n    OccBaseX: usize = 20\n    OccStepX: usize = 3\n)\n\nstruct SvgfStorage {\n    noisyRgb: [RgbLen]f32,\n    cleanRgb: [RgbLen]f32,\n    albedo: [RgbLen]f32,\n    normal: [RgbLen]f32,\n    depth: [Pixels]f32,\n    motion: [PairLen]f32,\n    objectId: [Pixels]u32,\n    prevNormal: [RgbLen]f32,\n    prevDepth: [Pixels]f32,\n    prevObjectId: [Pixels]u32,\n    historyRgb: [RgbLen]f32,\n    prevHistoryRgb: [RgbLen]f32,\n    moments: [PairLen]f32,\n    prevMoments: [PairLen]f32,\n    historyLen: [Pixels]u32,\n    prevHistoryLen: [Pixels]u32,\n    variance: [Pixels]f32,\n    varianceTmp: [Pixels]f32,\n    pingRgb: [RgbLen]f32,\n    pongRgb: [RgbLen]f32,\n    denoisedRgb: [RgbLen]f32,\n}\n\n"
+}
+
+func runnerPartB() -> str {
+    return "func makeBuffers(s: &mut SvgfStorage) -> studio.SvgfBuffers {\n    return studio.SvgfBuffers.{ width: ImgW, height: ImgH, noisyRgb: s.noisyRgb[..], albedo: s.albedo[..], normal: s.normal[..], depth: s.depth[..], motion: s.motion[..], objectId: s.objectId[..], prevNormal: s.prevNormal[..], prevDepth: s.prevDepth[..], prevObjectId: s.prevObjectId[..], historyRgb: s.historyRgb[..], prevHistoryRgb: s.prevHistoryRgb[..], moments: s.moments[..], prevMoments: s.prevMoments[..], historyLen: s.historyLen[..], prevHistoryLen: s.prevHistoryLen[..], variance: s.variance[..], varianceTmp: s.varianceTmp[..], pingRgb: s.pingRgb[..], pongRgb: s.pongRgb[..], denoisedRgb: s.denoisedRgb[..] }\n}\n\nfunc hash32(x: u32) -> u32 {\n    var h = x\n    h ^= h >> 16\n    h *= 0x7feb352du32\n    h ^= h >> 15\n    h *= 0x846ca68bu32\n    h ^= h >> 16\n    return h\n}\n\nfunc randUnit(frame: u32, p: usize, ch: u32, tap: u32) -> f64 {\n    let key = hash32((frame * 0x9e3779b9u32) ^ ((p as u32) * 0x85ebca6bu32) ^ (ch * 0xc2b2ae35u32) ^ (tap * 0x27d4eb2fu32))\n    return ((key & 0x00ffffffu32) as f64) / 16777216.0\n}\n\n// Approximate zero-mean unit-variance Gaussian via sum of 4 uniforms (Irwin-Hall).\nfunc randNoise(frame: u32, p: usize, ch: u32) -> f64 {\n    let s = randUnit(frame, p, ch, 0) + randUnit(frame, p, ch, 1) + randUnit(frame, p, ch, 2) + randUnit(frame, p, ch, 3) - 2.0\n    return s * 1.7320508075688772\n}\n\nfunc occStartX(frame: u32) -> usize {\n    if frame == 5 {\n        return OccBaseX + OccStepX\n    }\n    return OccBaseX\n}\n\nfunc lumaOf(rgb: []f32, p: usize) -> f64 {\n    let i = p * 3\n    return 0.2126 * (rgb[i] as f64) + 0.7152 * (rgb[i + 1] as f64) + 0.0722 * (rgb[i + 2] as f64)\n}\n\n"
+}
+
+func runnerPartC() -> str {
+    return "func buildFrame(s: &mut SvgfStorage, frame: u32) {\n    let ox0 = occStartX(frame)\n    let ox1 = ox0 + OccW\n    let prevOx0 = if frame > 0 { occStartX(frame - 1) } else { ox0 }\n    let moveDx = (prevOx0 as f64) - (ox0 as f64)\n    for y in 0..ImgH {\n        for x in 0..ImgW {\n            let p = y * ImgW + x\n            let p2 = p * 2\n            let p3 = p * 3\n            let inFg = x >= FgX0 && x < FgX1 && y >= FgY0 && y < FgY1\n            let inOcc = x >= ox0 && x < ox1 && y >= OccY0 && y < OccY1\n            var albR = 0.45\n            var albG = 0.48\n            var albB = 0.55\n            var irrR = 0.30\n            var irrG = 0.34\n            var irrB = 0.42\n            var nx = 0.0\n            var ny = 0.0\n            var nz = 1.0\n            var depth = 10.0\n            var objId: u32 = 1\n            var mx = 0.0\n            var my = 0.0\n            var sigma = 0.22\n            if inFg {\n                let bright = ((x + y) & 1) == 0\n                if bright {\n                    albR = 0.90\n                    albG = 0.88\n                    albB = 0.84\n                } else {\n                    albR = 0.20\n                    albG = 0.18\n                    albB = 0.16\n                }\n                irrR = 1.35\n                irrG = 1.25\n                irrB = 1.10\n                nx = 0.8\n                ny = 0.0\n                nz = 0.6\n                depth = 2.0\n                objId = 2\n                sigma = 0.38\n            } else if inOcc {\n                albR = 0.72\n                albG = 0.42\n                albB = 0.32\n                irrR = 0.90\n                irrG = 0.78\n                irrB = 0.68\n                nx = 0.0\n                ny = 0.8\n                nz = 0.6\n                depth = 3.5\n                objId = 3\n                mx = moveDx\n                sigma = 0.28\n            }\n            let nr = math.max(0.0, irrR + sigma * randNoise(frame, p, 0))\n            let ng = math.max(0.0, irrG + sigma * randNoise(frame, p, 1))\n            let nb = math.max(0.0, irrB + sigma * randNoise(frame, p, 2))\n            s.albedo[p3] = albR as f32\n            s.albedo[p3 + 1] = albG as f32\n            s.albedo[p3 + 2] = albB as f32\n            s.cleanRgb[p3] = (albR * irrR) as f32\n            s.cleanRgb[p3 + 1] = (albG * irrG) as f32\n            s.cleanRgb[p3 + 2] = (albB * irrB) as f32\n            s.noisyRgb[p3] = (albR * nr) as f32\n            s.noisyRgb[p3 + 1] = (albG * ng) as f32\n            s.noisyRgb[p3 + 2] = (albB * nb) as f32\n            s.normal[p3] = nx as f32\n            s.normal[p3 + 1] = ny as f32\n            s.normal[p3 + 2] = nz as f32\n            s.depth[p] = depth as f32\n            s.motion[p2] = mx as f32\n            s.motion[p2 + 1] = my as f32\n            s.objectId[p] = objId\n        }\n    }\n}\n\n"
+}
+
+func runnerPartD() -> str {
+    return "func computeRmse(refRgb: []f32, candRgb: []f32) -> f64 {\n    var sumSq = 0.0\n    for i in 0..RgbLen {\n        let d = (refRgb[i] as f64) - (candRgb[i] as f64)\n        sumSq += d * d\n    }\n    return math.sqrt(sumSq / (RgbLen as f64))\n}\n\nfunc testBlackSafety() -> bool uses /io/stdout:wo {\n    var rgb: [12]f32\n    var alb: [12]f32\n    var irr: [12]f32\n    var out: [12]f32\n    // Pixel 0: pure black albedo & black rgb.\n    // Pixel 1: near-zero albedo (1e-6) with non-zero radiance.\n    alb[3] = 1.0e-6f32\n    alb[4] = 1.0e-6f32\n    alb[5] = 1.0e-6f32\n    rgb[3] = 0.05f32\n    rgb[4] = 0.05f32\n    rgb[5] = 0.05f32\n    // Pixel 2: negative input clamp.\n    alb[6] = 0.5f32\n    alb[7] = 0.5f32\n    alb[8] = 0.5f32\n    rgb[6] = -1.0f32\n    rgb[7] = 0.25f32\n    rgb[8] = 0.5f32\n    // Pixel 3: normal mid-gray round-trip.\n    alb[9] = 0.5f32\n    alb[10] = 0.8f32\n    alb[11] = 0.2f32\n    rgb[9] = 0.4f32\n    rgb[10] = 0.64f32\n    rgb[11] = 0.16f32\n    if !studio.SvgfDemodulate(rgb[..], alb[..], irr[..], 4, 1) || !studio.SvgfRemodulate(irr[..], alb[..], out[..], 4, 1) {\n        println(\"FAIL demod/remod returned false\")\n        return false\n    }\n    for i in 0..12 {\n        if !smath.IsFiniteF32(irr[i]) || !smath.IsFiniteF32(out[i]) {\n            println(\"FAIL black safety NaN/Inf at {}\", i)\n            return false\n        }\n    }\n    if out[0] != 0.0f32 || out[6] != 0.0f32 {\n        println(\"FAIL black/neg clamp out0={} out6={}\", out[0], out[6])\n        return false\n    }\n    if math.abs((out[9] as f64) - 0.4) > 1.0e-5 || math.abs((out[10] as f64) - 0.64) > 1.0e-5 || math.abs((out[11] as f64) - 0.16) > 1.0e-5 {\n        println(\"FAIL demod/remod round-trip mismatch\")\n        return false\n    }\n    // Ensure epsilon floor prevents 1e-6 blowup (0.05 / 1e-4 = 500, not 50000)\n    // AND consistent modulation factor preserves 100% energy (remod == 0.05).\n    if (irr[3] as f64) > 501.0 || math.abs((out[3] as f64) - 0.05) > 1.0e-5 {\n        println(\"FAIL dark-albedo energy preservation irr3={} out3={}\", irr[3], out[3])\n        return false\n    }\n    println(\"PASS demod/remod safety: black=0 epsFloorIrr={} darkRemod={} roundTrip=exact\", irr[3], out[3])\n    return true\n}\n\n"
+}
+
+func runnerPartE() -> str {
+    return "func testFireflyContainment() -> bool uses /io/stdout:wo {\n    let w: usize = 5\n    let h: usize = 5\n    let px: usize = 25\n    var noisy: [75]f32\n    var alb: [75]f32\n    var nrm: [75]f32\n    var z: [25]f32\n    var mot: [50]f32\n    var oid: [25]u32\n    var pnrm: [75]f32\n    var pz: [25]f32\n    var poid: [25]u32\n    var hrgb: [75]f32\n    var phrgb: [75]f32\n    var mom: [50]f32\n    var pmom: [50]f32\n    var hlen: [25]u32\n    var phlen: [25]u32\n    var vbuf: [25]f32\n    var vtmp: [25]f32\n    var ping: [75]f32\n    var pong: [75]f32\n    var den: [75]f32\n    for i in 0..px {\n        let i3 = i * 3\n        alb[i3] = 1.0f32\n        alb[i3 + 1] = 1.0f32\n        alb[i3 + 2] = 1.0f32\n        nrm[i3 + 2] = 1.0f32\n        z[i] = 5.0f32\n        oid[i] = 1\n    }\n    // Coplanar dark-albedo pixel (2,2) with radiance 0.05 (demod irr = 500).\n    let c = 2 * w + 2\n    let c3 = c * 3\n    alb[c3] = 1.0e-6f32\n    alb[c3 + 1] = 1.0e-6f32\n    alb[c3 + 2] = 1.0e-6f32\n    noisy[c3] = 0.05f32\n    noisy[c3 + 1] = 0.05f32\n    noisy[c3 + 2] = 0.05f32\n    // Coplanar saturated dark-channel pixel (0,0) with emissive R/B.\n    alb[0] = 1.0e-6f32\n    alb[1] = 1.0f32\n    alb[2] = 1.0e-6f32\n    noisy[0] = 0.05f32\n    noisy[1] = 0.0f32\n    noisy[2] = 0.05f32\n    var buf = studio.SvgfBuffers.{ width: w, height: h, noisyRgb: noisy[..], albedo: alb[..], normal: nrm[..], depth: z[..], motion: mot[..], objectId: oid[..], prevNormal: pnrm[..], prevDepth: pz[..], prevObjectId: poid[..], historyRgb: hrgb[..], prevHistoryRgb: phrgb[..], moments: mom[..], prevMoments: pmom[..], historyLen: hlen[..], prevHistoryLen: phlen[..], variance: vbuf[..], varianceTmp: vtmp[..], pingRgb: ping[..], pongRgb: pong[..], denoisedRgb: den[..] }\n    let params = studio.DefaultSvgfParams()\n    if !studio.SvgfDenoiseFrame(&mut buf, &params) {\n        println(\"FAIL firefly containment frame returned false\")\n        return false\n    }\n    var maxLeak = 0.0\n    for i in 0..px {\n        if i == c || i == 0 {\n            continue\n        }\n        let i3 = i * 3\n        let m = math.max(den[i3] as f64, math.max(den[i3 + 1] as f64, den[i3 + 2] as f64))\n        if m > maxLeak {\n            maxLeak = m\n        }\n    }\n    if maxLeak > 1.0e-4 {\n        println(\"FAIL firefly leaked onto coplanar black neighbor maxLeak={}\", maxLeak)\n        return false\n    }\n    if math.abs((den[c3] as f64) - 0.05) > 1.0e-4 {\n        println(\"FAIL dark-albedo center energy lost got={}\", den[c3])\n        return false\n    }\n    println(\"PASS firefly containment: neighborLeak={} darkCenter={}\", maxLeak, den[c3])\n    return true\n}\n\n"
+}
+
+func runnerPartF() -> str {
+    return "func testDisocclusionCases() -> bool uses /io/stdout:wo {\n    // 12 single-row pixels testing geometric, OOB, and invalid motion/depth triggers.\n    let w: usize = 12\n    var curIrr: [36]f32\n    var prevIrr: [36]f32\n    var curN: [36]f32\n    var prevN: [36]f32\n    var curZ: [12]f32\n    var prevZ: [12]f32\n    var motion: [24]f32\n    var curId: [12]u32\n    var prevId: [12]u32\n    var prevMom: [24]f32\n    var prevLen: [12]u32\n    var outIrr: [36]f32\n    var outMom: [24]f32\n    var outLen: [12]u32\n    let zero: f32 = 0.0f32\n    let one: f32 = 1.0f32\n    let nanV = zero / zero\n    let posInf = one / zero\n    let negInf = (0.0f32 - one) / zero\n    for i in 0..12 {\n        curIrr[i * 3] = 1.0f32\n        prevIrr[i * 3] = 0.2f32\n        curN[i * 3 + 2] = 1.0f32\n        prevN[i * 3 + 2] = 1.0f32\n        curZ[i] = 2.0f32\n        prevZ[i] = 2.0f32\n        curId[i] = 1\n        prevId[i] = 1\n        prevLen[i] = 5\n    }\n    curZ[0] = 5.0f32\n    curN[1 * 3] = 1.0f32\n    curN[1 * 3 + 2] = 0.0f32\n    curId[2] = 2\n    motion[3 * 2] = 20.0f32\n    // Pixel 4: valid consistent history -> increments 5 -> 6.\n    motion[5 * 2] = nanV\n    motion[6 * 2 + 1] = posInf\n    motion[7 * 2] = negInf\n    curZ[8] = nanV\n    curZ[9] = posInf\n    prevZ[10] = nanV\n    curZ[11] = -1.0f32\n    let params = studio.DefaultSvgfParams()\n    if !studio.SvgfTemporalAccumulate(curIrr[..], curN[..], curZ[..], motion[..], curId[..], prevIrr[..], prevMom[..], prevLen[..], prevN[..], prevZ[..], prevId[..], w, 1, &params, outIrr[..], outMom[..], outLen[..]) {\n        println(\"FAIL temporal accumulate returned false\")\n        return false\n    }\n    for i in 0..12 {\n        if i == 4 {\n            if outLen[i] != 6 {\n                println(\"FAIL valid pixel 4 historyLen={} != 6\", outLen[i])\n                return false\n            }\n        } else if outLen[i] != 1 {\n            println(\"FAIL disocclusion trigger pixel {} historyLen={} != 1\", i, outLen[i])\n            return false\n        }\n    }\n    // Fractional motion test (3x1): partial tap match vs all-reject vs slight OOB.\n    var fCurIrr: [9]f32\n    var fPrevIrr: [9]f32\n    var fN: [9]f32\n    var fZ: [3]f32\n    var fMot: [6]f32\n    var fCurId: [3]u32\n    var fPrevId: [3]u32\n    var fPrevMom: [6]f32\n    var fPrevLen: [3]u32\n    var fOutIrr: [9]f32\n    var fOutMom: [6]f32\n    var fOutLen: [3]u32\n    for i in 0..3 {\n        fCurIrr[i * 3] = 1.0f32\n        fN[i * 3 + 2] = 1.0f32\n        fZ[i] = 2.0f32\n    }\n    fPrevIrr[0] = 0.4f32\n    fPrevIrr[3] = 100.0f32\n    fPrevIrr[6] = 100.0f32\n    fCurId[0] = 1\n    fPrevId[0] = 1\n    fPrevLen[0] = 5\n    fCurId[1] = 3\n    fPrevId[1] = 2\n    fPrevLen[1] = 10\n    fCurId[2] = 4\n    fPrevId[2] = 2\n    fPrevLen[2] = 10\n    fMot[0] = 0.5f32\n    fMot[2] = -0.5f32\n    fMot[4] = -0.5f32\n    if !studio.SvgfTemporalAccumulate(fCurIrr[..], fN[..], fZ[..], fMot[..], fCurId[..], fPrevIrr[..], fPrevMom[..], fPrevLen[..], fN[..], fZ[..], fPrevId[..], 3, 1, &params, fOutIrr[..], fOutMom[..], fOutLen[..]) {\n        println(\"FAIL fractional motion accumulate returned false\")\n        return false\n    }\n    if fOutLen[0] != 6 || (fOutIrr[0] as f64) > 1.01 || fOutLen[1] != 1 || fOutLen[2] != 1 {\n        println(\"FAIL fractional motion outLen=({},{},{}) outIrr0={}\", fOutLen[0], fOutLen[1], fOutLen[2], fOutIrr[0])\n        return false\n    }\n    println(\"PASS disocclusion & invalid motion/depth: 11/11 resets valid=6 fracMotion=ok\")\n    return true\n}\n\n"
+}
+
+func runnerPartG() -> str {
+    return "func testShortHistoryVariance() -> bool uses /io/stdout:wo {\n    let w: usize = 5\n    let h: usize = 5\n    let px: usize = 25\n    let rgbN: usize = 75\n    let pairN: usize = 50\n    var irr: [75]f32\n    var pIrr: [75]f32\n    var nrm: [75]f32\n    var alb: [75]f32\n    var z: [25]f32\n    var mot: [50]f32\n    var oid: [25]u32\n    var pMom: [50]f32\n    var pLen: [25]u32\n    var oIrr: [75]f32\n    var oMom: [50]f32\n    var oLen: [25]u32\n    var vTmp: [25]f32\n    var vOut: [25]f32\n    for i in 0..px {\n        let i3 = i * 3\n        alb[i3] = 1.0f32\n        alb[i3 + 1] = 1.0f32\n        alb[i3 + 2] = 1.0f32\n        nrm[i3 + 2] = 1.0f32\n        z[i] = 4.0f32\n        oid[i] = 1\n    }\n    let params = studio.DefaultSvgfParams()\n    // Frame 0: uniform luminance 0.\n    if !studio.SvgfTemporalAccumulate(irr[..], nrm[..], z[..], mot[..], oid[..], pIrr[..], pMom[..], pLen[..], nrm[..], z[..], oid[..], w, h, &params, oIrr[..], oMom[..], oLen[..]) {\n        println(\"FAIL short-history frame 0 returned false\")\n        return false\n    }\n    for i in 0..rgbN {\n        pIrr[i] = oIrr[i]\n    }\n    for i in 0..pairN {\n        pMom[i] = oMom[i]\n    }\n    for i in 0..px {\n        pLen[i] = oLen[i]\n    }\n    // Frame 1: uniform luminance 2 -> m1=1, m2=2, var=1 (boosted 2.0 at hLen=2).\n    for i in 0..rgbN {\n        irr[i] = 2.0f32\n    }\n    if !studio.SvgfTemporalAccumulate(irr[..], nrm[..], z[..], mot[..], oid[..], pIrr[..], pMom[..], pLen[..], nrm[..], z[..], oid[..], w, h, &params, oIrr[..], oMom[..], oLen[..]) {\n        println(\"FAIL short-history frame 1 returned false\")\n        return false\n    }\n    if !studio.SvgfEstimateVariance(oIrr[..], oMom[..], oLen[..], nrm[..], z[..], oid[..], alb[..], w, h, &params, vTmp[..], vOut[..]) {\n        println(\"FAIL short-history estimate variance returned false\")\n        return false\n    }\n    let c = 2 * w + 2\n    if oLen[c] != 2 || (vOut[c] as f64) <= 0.5 {\n        println(\"FAIL short-history variance hLen={} var={} <= 0.5\", oLen[c], vOut[c])\n        return false\n    }\n    println(\"PASS short-history variance: alternating(0,2) hLen={} var={}\", oLen[c], vOut[c])\n    return true\n}\n\nfunc testThinSilhouetteBleed() -> bool uses /io/stdout:wo {\n    let w: usize = 7\n    let h: usize = 7\n    var irr: [147]f32\n    var alb: [147]f32\n    var nrm: [147]f32\n    var z: [49]f32\n    var oid: [49]u32\n    var vIn: [49]f32\n    var outIrr: [147]f32\n    var outVar: [49]f32\n    for y in 0..h {\n        for x in 0..w {\n            let p = y * w + x\n            let p3 = p * 3\n            alb[p3] = 1.0f32\n            alb[p3 + 1] = 1.0f32\n            alb[p3 + 2] = 1.0f32\n            nrm[p3 + 2] = 1.0f32\n            oid[p] = 1\n            vIn[p] = 1.0f32\n            if x == 3 {\n                z[p] = 2.0f32\n                irr[p3] = 10.0f32\n                irr[p3 + 1] = 10.0f32\n                irr[p3 + 2] = 10.0f32\n            } else {\n                z[p] = 10.0f32\n            }\n        }\n    }\n    let params = studio.DefaultSvgfParams()\n    var maxBleed = 0.0\n    let steps: [3]usize = [1, 2, 4]\n    for si in 0..3 {\n        if !studio.SvgfAtrousStep(irr[..], vIn[..], nrm[..], z[..], oid[..], alb[..], w, h, steps[si], &params, outIrr[..], outVar[..]) {\n            println(\"FAIL thin silhouette atrous step={} returned false\", steps[si])\n            return false\n        }\n        for y in 0..h {\n            for x in 0..w {\n                if x == 3 {\n                    continue\n                }\n                let p = y * w + x\n                let bleed = (outIrr[p * 3] as f64) / 10.0\n                if bleed > maxBleed {\n                    maxBleed = bleed\n                }\n            }\n        }\n        let fgVal = outIrr[(3 * w + 3) * 3] as f64\n        if math.abs(fgVal - 10.0) > 1.0e-4 {\n            println(\"FAIL thin silhouette fg diluted step={} val={}\", steps[si], fgVal)\n            return false\n        }\n    }\n    if maxBleed >= 0.01 {\n        println(\"FAIL thin silhouette bleed {} >= 0.01\", maxBleed)\n        return false\n    }\n    // Verify geometric variance isolation across objectId boundary at equal depth.\n    let pBg = 3 * w + 2\n    let pFg = 3 * w + 3\n    z[pBg] = 10.0f32\n    z[pFg] = 10.0f32\n    oid[pBg] = 1\n    oid[pFg] = 2\n    vIn[pBg] = 10000.0f32\n    vIn[pFg] = 0.0f32\n    irr[pBg * 3] = 5.0f32\n    irr[pFg * 3] = 1.0f32\n    if !studio.SvgfAtrousStep(irr[..], vIn[..], nrm[..], z[..], oid[..], alb[..], w, h, 1, &params, outIrr[..], outVar[..]) {\n        println(\"FAIL var isolation atrous returned false\")\n        return false\n    }\n    if math.abs((outIrr[pFg * 3] as f64) - 1.0) > 1.0e-4 {\n        println(\"FAIL variance/objectId bled into fg got={}\", outIrr[pFg * 3])\n        return false\n    }\n    println(\"PASS thin silhouette bleed: maxBleed={} (<< 0.368) varIsolation=ok\", maxBleed)\n    return true\n}\n\nfunc testShortBufferNoMutate() -> bool uses /io/stdout:wo {\n    let w: usize = 4\n    let h: usize = 4\n    let px: usize = 16\n    let pairN: usize = 32\n    var noisy: [48]f32\n    var alb: [48]f32\n    var nrm: [48]f32\n    var z: [16]f32\n    var mot: [32]f32\n    var oid: [16]u32\n    var pnrm: [48]f32\n    var pz: [16]f32\n    var poid: [16]u32\n    var hrgb: [48]f32\n    var phrgb: [48]f32\n    var mom: [32]f32\n    var pmom: [32]f32\n    var hlen: [16]u32\n    var phlen: [16]u32\n    var vbuf: [16]f32\n    var vtmp: [16]f32\n    var ping: [48]f32\n    var pong: [48]f32\n    var den: [48]f32\n    for i in 0..px {\n        let i3 = i * 3\n        noisy[i3] = 0.5f32\n        alb[i3] = 0.8f32\n        alb[i3 + 1] = 0.8f32\n        alb[i3 + 2] = 0.8f32\n        nrm[i3 + 2] = 1.0f32\n        z[i] = 5.0f32\n        oid[i] = 1\n    }\n    let params = studio.DefaultSvgfParams()\n    var buf = studio.SvgfBuffers.{ width: w, height: h, noisyRgb: noisy[..], albedo: alb[..], normal: nrm[..], depth: z[..], motion: mot[..], objectId: oid[..], prevNormal: pnrm[..], prevDepth: pz[..], prevObjectId: poid[..], historyRgb: hrgb[..], prevHistoryRgb: phrgb[..], moments: mom[..], prevMoments: pmom[..], historyLen: hlen[..], prevHistoryLen: phlen[..], variance: vbuf[..], varianceTmp: vtmp[..], pingRgb: ping[..], pongRgb: pong[..], denoisedRgb: den[..] }\n    if !studio.SvgfDenoiseFrame(&mut buf, &params) || !studio.SvgfDenoiseFrame(&mut buf, &params) {\n        println(\"FAIL valid short-buffer setup frames returned false\")\n        return false\n    }\n    let savedLen = phlen[0]\n    let savedRgb = phrgb[0]\n    let savedZ = pz[0]\n    if savedLen != 2 {\n        println(\"FAIL expected savedLen=2 got {}\", savedLen)\n        return false\n    }\n    // Short motion buffer must fail upfront without advancing/mutating history.\n    var badBuf = studio.SvgfBuffers.{ width: w, height: h, noisyRgb: noisy[..], albedo: alb[..], normal: nrm[..], depth: z[..], motion: mot[0..pairN - 1], objectId: oid[..], prevNormal: pnrm[..], prevDepth: pz[..], prevObjectId: poid[..], historyRgb: hrgb[..], prevHistoryRgb: phrgb[..], moments: mom[..], prevMoments: pmom[..], historyLen: hlen[..], prevHistoryLen: phlen[..], variance: vbuf[..], varianceTmp: vtmp[..], pingRgb: ping[..], pongRgb: pong[..], denoisedRgb: den[..] }\n    if studio.SvgfDenoiseFrame(&mut badBuf, &params) {\n        println(\"FAIL short motion buffer unexpectedly succeeded\")\n        return false\n    }\n    if phlen[0] != savedLen || phrgb[0] != savedRgb || pz[0] != savedZ {\n        println(\"FAIL short motion buffer mutated history\")\n        return false\n    }\n    var badParams = studio.DefaultSvgfParams()\n    badParams.levels = 99\n    if studio.SvgfDenoiseFrame(&mut buf, &badParams) {\n        println(\"FAIL invalid level count unexpectedly succeeded\")\n        return false\n    }\n    if phlen[0] != savedLen {\n        println(\"FAIL invalid level count mutated history\")\n        return false\n    }\n    var zeroBuf = studio.SvgfBuffers.{ width: 0, height: h, noisyRgb: noisy[..], albedo: alb[..], normal: nrm[..], depth: z[..], motion: mot[..], objectId: oid[..], prevNormal: pnrm[..], prevDepth: pz[..], prevObjectId: poid[..], historyRgb: hrgb[..], prevHistoryRgb: phrgb[..], moments: mom[..], prevMoments: pmom[..], historyLen: hlen[..], prevHistoryLen: phlen[..], variance: vbuf[..], varianceTmp: vtmp[..], pingRgb: ping[..], pongRgb: pong[..], denoisedRgb: den[..] }\n    if studio.SvgfDenoiseFrame(&mut zeroBuf, &params) {\n        println(\"FAIL zero-width buffer unexpectedly succeeded\")\n        return false\n    }\n    println(\"PASS upfront validation: shortBuf=false badLevels=false zeroDim=false historyUnchanged=true\")\n    return true\n}\n\n"
+}
+
+func runnerPartH() -> str {
+    return "func main() -> i32 uses /io/stdout:wo {\n    if !testBlackSafety() {\n        return 1\n    }\n    if !testFireflyContainment() {\n        return 1\n    }\n    if !testDisocclusionCases() {\n        return 1\n    }\n    if !testShortHistoryVariance() {\n        return 1\n    }\n    if !testThinSilhouetteBleed() {\n        return 1\n    }\n    if !testShortBufferNoMutate() {\n        return 1\n    }\n    var storage: SvgfStorage\n    let params = studio.DefaultSvgfParams()\n    var buf = makeBuffers(&mut storage)\n    for frame in 0..NumFrames {\n        buildFrame(&mut storage, frame)\n        if !studio.SvgfDenoiseFrame(&mut buf, &params) {\n            println(\"FAIL SvgfDenoiseFrame returned false at frame {}\", frame)\n            return 2\n        }\n    }\n    // 1. Finite check across all output and state buffers + odd-level variance publication.\n    for i in 0..RgbLen {\n        if !smath.IsFiniteF32(storage.denoisedRgb[i]) || !smath.IsFiniteF32(storage.historyRgb[i]) {\n            println(\"FAIL NaN/Inf in SVGF output at {}\", i)\n            return 2\n        }\n    }\n    for i in 0..Pixels {\n        if !smath.IsFiniteF32(storage.variance[i]) {\n            println(\"FAIL NaN/Inf in SVGF variance at {}\", i)\n            return 2\n        }\n        // Default levels = 5 (odd): final variance must be published into buf.variance.\n        if storage.variance[i] != storage.varianceTmp[i] {\n            println(\"FAIL odd-level final variance mismatch at {} var={} tmp={}\", i, storage.variance[i], storage.varianceTmp[i])\n            return 2\n        }\n    }\n    // 2. RMSE & SSIM improvement via std.imageqa.\n    let rawRmse = computeRmse(storage.cleanRgb[..], storage.noisyRgb[..])\n    let denRmse = computeRmse(storage.cleanRgb[..], storage.denoisedRgb[..])\n    let rmseRatio = rawRmse / math.max(denRmse, 1.0e-12)\n    let rawSsim = imageqa.ComputeSSIM(storage.cleanRgb[..], storage.noisyRgb[..], ImgW, ImgH)\n    let denSsim = imageqa.ComputeSSIM(storage.cleanRgb[..], storage.denoisedRgb[..], ImgW, ImgH)\n    println(\"INFO SVGF frame {}: rawRmse={} denRmse={} ratio={}x rawSsim={} denSsim={}\", NumFrames - 1, rawRmse, denRmse, rmseRatio, rawSsim, denSsim)\n    if rmseRatio < 3.0 {\n        println(\"FAIL RMSE drop ratio {} < 3.0\", rmseRatio)\n        return 3\n    }\n    if denSsim <= rawSsim || denSsim < 0.90 {\n        println(\"FAIL SSIM improvement raw={} den={}\", rawSsim, denSsim)\n        return 4\n    }\n    // 3. Sharp silhouette bleed across static foreground depth/normal step.\n    let fgBrightStep = (0.2126 * 0.90 * 1.35 + 0.7152 * 0.88 * 1.25 + 0.0722 * 0.84 * 1.10) - (0.2126 * 0.45 * 0.30 + 0.7152 * 0.48 * 0.34 + 0.0722 * 0.55 * 0.42)\n    var maxBleedFrac = 0.0\n    for y in (FgY0 + 1)..(FgY1 - 1) {\n        let pOutL = y * ImgW + (FgX0 - 1)\n        let pInL = y * ImgW + FgX0\n        let pInR = y * ImgW + (FgX1 - 1)\n        let pOutR = y * ImgW + FgX1\n        let edges: [4]usize = [pOutL, pInL, pInR, pOutR]\n        for ei in 0..4 {\n            let ep = edges[ei]\n            let bleed = math.abs(lumaOf(storage.denoisedRgb[..], ep) - lumaOf(storage.cleanRgb[..], ep)) / fgBrightStep\n            if bleed > maxBleedFrac {\n                maxBleedFrac = bleed\n            }\n        }\n    }\n    println(\"INFO SVGF silhouette maxBleed={}%\", maxBleedFrac * 100.0)\n    if maxBleedFrac >= 0.05 {\n        println(\"FAIL silhouette bleed {} >= 5%\", maxBleedFrac * 100.0)\n        return 5\n    }\n    // 4. High-frequency checkerboard texture contrast preserved after demod/remod.\n    var refHi = 0.0\n    var refLo = 0.0\n    var denHi = 0.0\n    var denLo = 0.0\n    var nHi: usize = 0\n    var nLo: usize = 0\n    for y in (FgY0 + 2)..(FgY1 - 2) {\n        for x in (FgX0 + 2)..(FgX1 - 2) {\n            let p = y * ImgW + x\n            let rl = lumaOf(storage.cleanRgb[..], p)\n            let dl = lumaOf(storage.denoisedRgb[..], p)\n            if ((x + y) & 1) == 0 {\n                refHi += rl\n                denHi += dl\n                nHi += 1\n            } else {\n                refLo += rl\n                denLo += dl\n                nLo += 1\n            }\n        }\n    }\n    let refContrast = (refHi / (nHi as f64)) - (refLo / (nLo as f64))\n    let denContrast = (denHi / (nHi as f64)) - (denLo / (nLo as f64))\n    let contrastRatio = denContrast / math.max(refContrast, 1.0e-12)\n    println(\"INFO SVGF checkerboard contrast ratio={} (ref={} den={})\", contrastRatio, refContrast, denContrast)\n    if contrastRatio < 0.92 {\n        println(\"FAIL checkerboard contrast lost ratio={}\", contrastRatio)\n        return 6\n    }\n    // 5. Moving occluder disocclusion resets historyLen == 1 on newly revealed background.\n    var disoccResetOk = true\n    var disoccCount: usize = 0\n    for y in OccY0..OccY1 {\n        for x in OccBaseX..(OccBaseX + OccStepX) {\n            let p = y * ImgW + x\n            disoccCount += 1\n            if storage.historyLen[p] != 1 {\n                println(\"FAIL disoccluded bg pixel ({},{}) historyLen={} != 1\", x, y, storage.historyLen[p])\n                disoccResetOk = false\n            }\n        }\n    }\n    guard disoccResetOk && disoccCount == 18 else {\n        return 7\n    }\n    // 6. Tracked moving occluder pixels reproject cleanly via motion vectors -> historyLen == 6.\n    var trackedOccCount: usize = 0\n    for y in OccY0..OccY1 {\n        for x in (OccBaseX + OccStepX)..(OccBaseX + OccStepX + OccW) {\n            let p = y * ImgW + x\n            trackedOccCount += 1\n            if storage.historyLen[p] != NumFrames {\n                println(\"FAIL tracked occluder pixel ({},{}) historyLen={} != {}\", x, y, storage.historyLen[p], NumFrames)\n                return 8\n            }\n        }\n    }\n    // Static interior pixels must have accumulated all 6 frames.\n    let staticBg = 2 * ImgW + 2\n    let staticFg = 14 * ImgW + 12\n    if storage.historyLen[staticBg] != NumFrames || storage.historyLen[staticFg] != NumFrames {\n        println(\"FAIL static historyLen bg={} fg={} expected {}\", storage.historyLen[staticBg], storage.historyLen[staticFg], NumFrames)\n        return 9\n    }\n    println(\"PASS test_kudac_svgf: rmse={}x ssim={}->{} bleed={}% contrast={} disoccReset={}/18 trackedOcc={}/30 oddVarPublished=true\", rmseRatio, rawSsim, denSsim, maxBleedFrac * 100.0, contrastRatio, disoccCount, trackedOccCount)\n    return 0\n}\n"
+}
+
+func main() -> i32 uses /io/stdout:wo, /fs:rw, /proc:exec {
+    compiler = "kuda"
+    root = "."
+    if os.argc() >= 2 {
+        let a = os.argv(1)
+        if a.len > 0 {
+            compiler = a
+        }
+    }
+    if os.argc() >= 3 {
+        let a = os.argv(2)
+        if a.len > 0 {
+            root = a
+        }
+    }
+    let mk: [3]str = ["-d", "-t", "c3_svgf.XXXXXXXX"]
+    guard run("/usr/bin/mktemp", mk[..]) == 0 && outputSize >= 2 && output[outputSize - 1] == 10u8 else {
+        println("FAIL: mktemp failed")
+        return 1
+    }
+    let dir = cat(output[0..outputSize - 1].as_str(), "")
+    defer cleanupTemp(dir)
+    let projDir = cat(dir, "/proj")
+    let stDir = cat(projDir, "/studio")
+    let mkDir = fs.mkdir_all(stDir)
+    assert(mkDir.err == 0, "mkdir temp proj")
+    assert(writeText(cat(projDir, "/kuda.toml"), "[package]\nname = \"svgftest\"\nversion = \"0.1.0\"\nedition = \"2026\"\n"), "write kuda.toml")
+    assert(copyTransform(cat(root, "/stdlib/render/svgf.kd"), cat(stDir, "/svgf.kd"), "pkg std.render", "pkg studio"), "copy svgf.kd")
+    var srcBuf: [SrcBufCap]u8
+    var srcLen: usize
+    appendPart(&mut srcBuf, &mut srcLen, runnerPartA())
+    appendPart(&mut srcBuf, &mut srcLen, runnerPartB())
+    appendPart(&mut srcBuf, &mut srcLen, runnerPartC())
+    appendPart(&mut srcBuf, &mut srcLen, runnerPartD())
+    appendPart(&mut srcBuf, &mut srcLen, runnerPartE())
+    appendPart(&mut srcBuf, &mut srcLen, runnerPartF())
+    appendPart(&mut srcBuf, &mut srcLen, runnerPartG())
+    appendPart(&mut srcBuf, &mut srcLen, runnerPartH())
+    assert(writeText(cat(projDir, "/main.kd"), srcBuf[0..srcLen].as_str()), "write main.kd")
+    let binPath = cat(dir, "/svgf_runner")
+    let buildArgs: [4]str = ["build", "-o", binPath, projDir]
+    let brc = run(compiler, buildArgs[..])
+    if brc != 0 {
+        println("FAIL: ordinary kuda build failed (exit {brc}):")
+        println("{outText()}")
+        return 1
+    }
+    println("ok: ordinary kuda build (with @assert_fact enforcement)")
+    var noArgs: [0]str
+    let rrc = run(binPath, noArgs[..])
+    println("{outText()}")
+    if rrc != 0 {
+        println("FAIL: svgf_runner failed (exit {rrc})")
+        return 1
+    }
+    return 0
+}

@@ -145,19 +145,183 @@ func mirShifts(i: usize) {
     mirDone1(i, to)
 }
 
+struct MirMagU {
+    m: usize,
+    s: usize,
+    add: bool,
+}
+
+func mirCtz(n: usize) -> usize {
+    var k: usize = 0
+    var x = n
+    while k < 64 && (x & 1) == 0 {
+        x >>= 1
+        k += 1
+    }
+    return k
+}
+
+// Granlund-Montgomery / Hacker's Delight Fig. 10-2 unsigned magic numbers
+// for 1 < d <= 2^bits - 1 (d not a power of 2), pure unsigned 64-bit math.
+func mirMagicU(d: usize, bits: usize) -> MirMagU {
+    var mask: usize = 0xffffffff
+    var high: usize = 0x80000000
+    if bits == 64 {
+        mask = 0xffffffffffffffff
+        high = 0x8000000000000000
+    }
+    var add = false
+    let nc = mask - (((mask - d + 1) & mask) % d)
+    var p = bits - 1
+    var q1 = high / nc
+    var r1 = high - q1 * nc
+    var q2 = (high - 1) / d
+    var r2 = (high - 1) - q2 * d
+    while true {
+        p += 1
+        if r1 >= nc - r1 {
+            q1 = ((q1 << 1) + 1) & mask
+            r1 = ((r1 << 1) - nc) & mask
+        } else {
+            q1 = (q1 << 1) & mask
+            r1 = (r1 << 1) & mask
+        }
+        if r2 + 1 >= d - r2 {
+            if q2 >= high - 1 {
+                add = true
+            }
+            q2 = ((q2 << 1) + 1) & mask
+            r2 = ((r2 << 1) + 1 - d) & mask
+        } else {
+            if q2 >= high {
+                add = true
+            }
+            q2 = (q2 << 1) & mask
+            r2 = ((r2 << 1) + 1) & mask
+        }
+        let delta = d - 1 - r2
+        if p >= bits * 2 || (q1 >= delta && (q1 != delta || r1 != 0)) {
+            break
+        }
+    }
+    var s = p - bits
+    if add {
+        s -= 1
+    }
+    return MirMagU.{ m: (q2 + 1) & mask, s: s, add: add }
+}
+
 func mirDivide(i: usize) {
     let t = mirPlainType(insts[i].ty)
+    let sz = types[t].size
+    let isRem = insts[i].op == MRem
     let b = insts[i].b
     let n = insts[b].n
     let number = insts[b].op == MConst
+    if number && mirGives(b, insts[i].ty) && n != 0 {
+        if n == 1 {
+            if isRem {
+                raw(b"\x31\xc0") // xor eax, eax
+            } else {
+                mirFetch(0, insts[i].a)
+            }
+            mirDivMagic += 1
+            mirDone1(i, 0)
+            return
+        }
+        if !signed(t) {
+            var mask: usize = 0xffffffffffffffff
+            if sz == 1 {
+                mask = 0xff
+            } else if sz == 2 {
+                mask = 0xffff
+            } else if sz == 4 {
+                mask = 0xffffffff
+            }
+            let d = n & mask
+            if d > 1 && (d & (d - 1)) == 0 {
+                let k = mirCtz(d)
+                mirFetch(0, insts[i].a)
+                if isRem {
+                    arith(4, 0, constant(d - 1), true)
+                } else {
+                    shift(5, 0, k, true)
+                }
+                mirDivMagic += 1
+                mirDone1(i, 0)
+                return
+            }
+            if d > 1 {
+                let is64 = sz == 8
+                var bits: usize = 32
+                if is64 {
+                    bits = 64
+                }
+                let mg = mirMagicU(d, bits)
+                mirFetch(0, insts[i].a)
+                immediate(1, mg.m)
+                registers(0xf7, 4, 1, is64) // mul rcx / mul ecx -> rdx:rax
+                if mg.add {
+                    mirFetch(0, insts[i].a) // reload a (mul overwrote rax with product low half)
+                    registers(0x2b, 0, 2, is64) // sub rax, rdx
+                    shift(5, 0, 1, is64) // shr rax, 1
+                    registers(0x03, 2, 0, is64) // add rdx, rax
+                }
+                shift(5, 2, mg.s, is64) // shr rdx, s
+                if isRem {
+                    multiply(2, 2, d, is64) // rdx = q * d
+                    mirFetch(0, insts[i].a) // rax = orig
+                    registers(0x2b, 0, 2, is64) // sub rax, rdx
+                    mirDivMagic += 1
+                    mirDone1(i, 0)
+                } else {
+                    mirDivMagic += 1
+                    mirDone1(i, 2)
+                }
+                return
+            }
+        } else {
+            var signBit: usize = 0x8000000000000000
+            if sz == 1 {
+                signBit = 0x80
+            } else if sz == 2 {
+                signBit = 0x8000
+            } else if sz == 4 {
+                signBit = 0x80000000
+            }
+            if n > 1 && n < signBit && (n & (n - 1)) == 0 {
+                let k = mirCtz(n)
+                mirFetch(0, insts[i].a)
+                move(2, 0, U64)
+                if k == 1 {
+                    shift(5, 2, 63, true) // shr rdx, 63
+                } else {
+                    shift(7, 2, 63, true) // sar rdx, 63
+                    shift(5, 2, 64 - k, true) // shr rdx, 64 - k
+                }
+                registers(0x03, 2, 0, true) // add rdx, rax
+                shift(7, 2, k, true) // sar rdx, k
+                if isRem {
+                    shift(4, 2, k, true) // shl rdx, k
+                    registers(0x2b, 0, 2, true) // sub rax, rdx
+                    mirDivMagic += 1
+                    mirDone1(i, 0)
+                } else {
+                    mirDivMagic += 1
+                    mirDone1(i, 2)
+                }
+                return
+            }
+        }
+    }
     let r = mirRegister(b, 1)
     mirFetch(0, insts[i].a)
-    let half = types[t].size < 8 && mirGives(b, insts[i].ty)
+    let half = sz < 8 && mirGives(b, insts[i].ty)
     if !signed(t) {
         raw(b"\x31\xd2")
         registers(0xf7, 6, r, !half)
     } else if number && n != 0 - 1 {
-        if half && types[t].size == 4 {
+        if half && sz == 4 {
             byte(153)
             registers(0xf7, 7, r, false)
         } else {
@@ -176,7 +340,7 @@ func mirDivide(i: usize) {
         here(done)
     }
     var from: usize = 0
-    if insts[i].op == MRem {
+    if isRem {
         from = 2
     }
     if signed(t) || !mirGives(b, insts[i].ty) {

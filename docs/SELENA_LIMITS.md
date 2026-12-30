@@ -1,6 +1,8 @@
 # Evaluate and dice a quad cage
 
-Use `std.selena.LimitSurface` to sample an indexed quad cage at a
+A quad cage is a coarse mesh of four-sided faces. Its limit surface is the
+smooth surface that repeated Catmull–Clark subdivision comes closer to.
+Use `std.selena.LimitSurface` to sample that surface at a
 specific face and local coordinates. A regular region goes directly to
 a [bicubic Catmull–Clark patch](SELENA_PATCHES.md). Around an irregular
 corner or a crease, Kuda refines only the child containing the sample
@@ -45,6 +47,10 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
 }
 ```
 
+```text
+Point (-0.430556, 0.430556, 1.000000)
+```
+
 Each consecutive group of four indices defines a face. Its corner
 coordinates are (0, 0), (1, 0), (1, 1), (0, 1), in that order.
 Adjacent faces must traverse a shared edge in opposite directions.
@@ -61,8 +67,9 @@ Adjacent faces must traverse a shared edge in opposite directions.
 
 `Build` rejects invalid indices, repeated vertices in a quad, isolated
 controls, disconnected fans, repeated directed edges and more than
-two incident faces per edge. Valence is the number of edges incident
-to a vertex. The current maximum is 32.
+two incident faces per edge. A fan is the group of faces around one
+vertex. Valence is the number of edges incident to a vertex. The current
+maximum is 32.
 
 ## Choose how creases soften
 
@@ -81,9 +88,9 @@ Use a shared index at a crease to keep the surface connected.
 These choices follow the regular patch and uniform sharpness concepts
 in [OpenSubdiv's surface guide](https://opensubdiv.org/docs/subdivision_surfaces.html).
 Kuda uses its own local evaluation code. The supported inputs are
-manifold quads. Mixed polygon faces, holes tagged inside the cage,
-Chaikin sharpness and independent face-varying attribute rules are
-outside this API.
+manifold quads. Kuda does not support mixed polygon faces, holes tagged
+inside the cage, Chaikin sharpness or independent face-varying attribute
+rules.
 
 ## Sample an animated face
 
@@ -95,13 +102,14 @@ let p = face.Sample(0.37, 0.41)
 
 `Prepare` copies the four adjacent vertex fans. Call `Sample` repeatedly
 on the same prepared face to avoid gathering them again. Its result
-uses the [PatchSample fields](SELENA_PATCHES.md#use-the-derivatives),
+uses the [PatchSample fields](SELENA_PATCHES.md#the-calls),
 including derivatives in the original face coordinates.
 
 - Check `p.valid` before using the position and `p.regular` before
   using derivatives. Local descent stops after 52 bisections and
   reports an invalid result if it cannot isolate a patch.
-- At an exact extraordinary vertex the UV derivatives can vanish or
+- An extraordinary vertex has a valence other than four. Exactly at such a
+  vertex the UV derivatives can vanish or
   diverge. Kuda returns the limit position with `regular = false`.
   A smooth fan can still supply a normal from its characteristic
   tangent plane. Check for a zero normal before using it.

@@ -179,6 +179,40 @@ func runBuilt(rel: str) -> str uses /proc:exec {
     return runText()
 }
 
+func same(a: str, b: str) -> bool uses /fs:ro {
+    let n = readAll(path(a), bufA[..])
+    let m = readAll(path(b), bufB[..])
+    return bufA[0..n].as_str() == bufB[0..m].as_str()
+}
+
+// Change one byte of a file in place, so that it keeps its size and its inode.
+// The byte is number skip of the first place that holds text.
+func changeByte(file: str, text: str, skip: usize, value: u8) uses /fs:rw {
+    let n = readAll(file, bufA[..])
+    var at: usize = 0
+    while at + text.len <= n && bufA[at..at + text.len].as_str() != text {
+        at += 1
+    }
+    assert(at + text.len <= n && bufA[at + skip] != value)
+    let f = fs.open_rw(file)
+    assert(f.err == 0)
+    defer fs.close(f.val)
+    let one: [1]u8 = [value]
+    let put = fs.pwrite(f.val, (at + skip) as u64, one[..])
+    assert(put.err == 0 && put.val == 1)
+}
+
+// Build with a cache, and again with --no-cache. True if the programs are equal
+// and both builds print the same text.
+func agrees(env: []str, build: [6]str) -> bool uses /proc:exec, /fs:rw {
+    if kudaWithEnv(env, build[..]) != 0 {
+        return false
+    }
+    let text = runText()
+    let plain: [7]str = ["build", "--no-cache", build[1], "-o", "plain", build[4], build[5]]
+    return kudaWithEnv(env, plain[..]) == 0 && runText() == text && same(build[3], "plain")
+}
+
 func report(name: str, ok: bool, detail: str) uses /io/stdout:wo {
     cases += 1
     if ok {
@@ -237,7 +271,23 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo, /clock
     let outWarm = runBuilt("app2")
     println("timing: cold={}ms warm={}ms sha={}", coldMs, warmMs, shaCold)
     report("warm cached rebuild byte-identical", rcWarm == 0 && shaCold == shaWarm && outWarm == "v1\n", cat(shaCold, cat(" vs ", shaWarm)))
-    report("warm cached rebuild under 50ms", warmMs < 50u64, "warm build exceeded 50ms")
+    // Put another program behind the key. A build that reads the cache gives it back.
+    save("other.kd", "pkg main\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"from the cache\")\n    return 0\n}\n")
+    let buildOther: [5]str = ["build", "--no-cache", "-o", "other", "other.kd"]
+    assert(kudaWithEnv(env1, buildOther) == 0)
+    let planted = readAll(path("other"), bufB[..])
+    let entryBin = findFirstFile("cache1", ".bin")
+    let entrySha = findFirstFile("cache1", ".sha")
+    let kept = readAll(path(entryBin), bufA[..])
+    let putBin = fs.write_file(path(entryBin), bufB[0..planted])
+    assert(putBin.err == 0 && putBin.val == planted)
+    save(entrySha, sha256Hex(bufB[0..planted]))
+    let rcPlanted = kudaWithEnv(env1, build2)
+    let outPlanted = runBuilt("app2")
+    report("a second build reads the cache", rcPlanted == 0 && outPlanted == "from the cache\n", outPlanted)
+    let backBin = fs.write_file(path(entryBin), bufA[0..kept])
+    assert(backBin.err == 0 && backBin.val == kept)
+    save(entrySha, shaCold)
     // 2. Editing 1 byte in main.kd invalidates cache
     save("proj/main.kd", "pkg main\nimport proj.helper\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"m{}\", helper.Greet())\n    return 0\n}\n")
     let rcMainEdit = kudaWithEnv(env1, build2)
@@ -270,6 +320,12 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo, /clock
     let mirBytes = readAll(path("f_mir"), bufB[..])
     // ELF e_machine at offset 18: 0x3E (62) for x86_64
     report("linux/amd64 MIR cached binary stays x86_64", rMir2 == 0 && mirBytes > 20 && bufB[18] == 62u8, "wrong ELF e_machine")
+    // The values of an option differ in a few bytes, and so do the programs.
+    save("index.kd", "pkg main\nvar table: [8]u8\nfunc main() -> i32 {\n    var sum: usize = 0\n    for i in 0..table.len {\n        sum += table[i] as usize\n    }\n    return sum as i32\n}\n")
+    let proofOn: [6]str = ["build", "--proof-opt=on", "-o", "p_on", "--simd=scalar", "index.kd"]
+    let proofOff: [6]str = ["build", "--proof-opt=off", "-o", "p_off", "--simd=scalar", "index.kd"]
+    let proofsAgree = agrees(envFlags, proofOn) && agrees(envFlags, proofOff) && agrees(envFlags, proofOn) && agrees(envFlags, proofOff)
+    report("each value of an option has its own program", proofsAgree && !same("p_on", "p_off") && countCacheEntries("cache_flags", ".bin") == 6, "expected 2 more entries")
     // 5. --embed asset changes invalidate cache
     mkdir("cache_embed")
     save("asset.txt", "alpha")
@@ -292,6 +348,9 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo, /clock
     let bEnvBypass: [4]str = ["build", "-o", "nb2", "proj/main.kd"]
     let rEnvBypass = kudaWithEnv(envNoCache, bEnvBypass)
     report("KUDA_NO_CACHE=1 bypasses cache write", rEnvBypass == 0 && countCacheEntries("cache_bypass", ".bin") == 0 && countCacheEntries("cache_bypass", ".sha") == 0, "cache should remain empty")
+    let envAny: [2]str = [cat("KUDA_CACHE_DIR=", path("cache_bypass")), "KUDA_NO_CACHE=true"]
+    let rAny = kudaWithEnv(envAny, bEnvBypass)
+    report("KUDA_NO_CACHE takes any text", rAny == 0 && countCacheEntries("cache_bypass", ".bin") == 0, "cache should remain empty")
     // 7. Corrupting .bin is detected via SHA-256 mismatch and cleanly rebuilt
     mkdir("cache_corrupt")
     let envCorrupt: [1]str = [cat("KUDA_CACHE_DIR=", path("cache_corrupt"))]
@@ -348,20 +407,101 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo, /clock
     let rMc = kudaWithEnv(envModes, bMirCount)
     let rMf = kudaWithEnv(envModes, bFacts)
     report("bypass flags skip cache", rMc == 0 && rMf == 0 && countCacheEntries("cache_modes", ".bin") == 0, "expected 0 entries for bypass flags")
-    // 12. Compiler rebuild (copied binary = new inode) invalidates cache
+    // 12. The bytes of the compiler count, not its name or its inode
     mkdir("cache_compiler")
+    save("hex.kd", "pkg main\nimport std.hex\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"{}\", hex.EncodedLen(5))\n    return 0\n}\n")
     let c2Path = path("kuda_copy")
     let cpArgs: [2]str = [compiler, c2Path]
     assert(run("/bin/cp", cpArgs) == 0)
     assert(fs.chmod(c2Path, 493).err == 0)
     let envComp: [1]str = [cat("KUDA_CACHE_DIR=", path("cache_compiler"))]
-    let bComp: [4]str = ["build", "-o", "comp_out", "proj/main.kd"]
-    let rComp1 = kudaWithEnv(envComp, bComp)
+    let bComp: [6]str = ["build", "--platform=linux/amd64", "-o", "comp_out", "--mir", "hex.kd"]
+    let rComp1 = agrees(envComp, bComp)
     let savedCompiler = compiler
     compiler = c2Path
-    let rComp2 = kudaWithEnv(envComp, bComp)
+    let rComp2 = agrees(envComp, bComp)
+    report("a copy of the compiler shares the program", rComp1 && rComp2 && runBuilt("comp_out") == "10\n" && countCacheEntries("cache_compiler", ".bin") == 1, "expected 1 entry for two equal compilers")
+    changeByte(c2Path, "compile a program or shader", 0, 67)
+    let rComp3 = agrees(envComp, bComp)
+    report("one byte of the compiler, changed in place, makes a new key", rComp3 && countCacheEntries("cache_compiler", ".bin") == 2, "expected 2 entries")
+    changeByte(c2Path, "func EncodedLen(n: usize) -> usize {\n    return n * 2\n}", 52, 57)
+    let rComp4 = agrees(envComp, bComp)
+    let outComp4 = runBuilt("comp_out")
+    report("one byte of a bundled source, changed in place, makes a new program", rComp4 && outComp4 == "45\n" && countCacheEntries("cache_compiler", ".bin") == 3, outComp4)
+    // The last bytes of the file are not a whole word.
+    let c2Size = readAll(c2Path, bufA[..])
+    let tail = fs.open_rw(c2Path)
+    assert(tail.err == 0)
+    let space: [1]u8 = [32]
+    assert(bufA[c2Size - 1] != 32 && fs.pwrite(tail.val, (c2Size - 1) as u64, space[..]).err == 0)
+    fs.close(tail.val)
+    let rComp5 = kudaWithEnv(envComp, bComp[..])
+    report("the last byte of the compiler makes a new key", rComp5 == 0 && countCacheEntries("cache_compiler", ".bin") == 4, "expected 4 entries")
     compiler = savedCompiler
-    report("rebuilt compiler binary invalidates cache", rComp1 == 0 && rComp2 == 0 && countCacheEntries("cache_compiler", ".bin") == 2, "expected 2 entries for distinct compiler inodes")
+    // 13. The messages of a program name its files from the folder of kuda.toml
+    mkdir("cache_project")
+    mkdir("top/sub")
+    let envProject: [1]str = [cat("KUDA_CACHE_DIR=", path("cache_project"))]
+    let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"
+    save("top/kuda.toml", manifest)
+    save("top/sub/main.kd", "pkg main\nfunc main() -> i32 {\n    assert(os.argc() > 1)\n    return 0\n}\n")
+    let bProject: [6]str = ["build", "--platform=linux/amd64", "-o", "project", "--mir", "top/sub/main.kd"]
+    let rProject1 = agrees(envProject, bProject)
+    fs.unlink(path("top/kuda.toml"))
+    save("top/sub/kuda.toml", manifest)
+    let rProject2 = agrees(envProject, bProject)
+    report("another folder for kuda.toml makes a new program", rProject1 && rProject2 && countCacheEntries("cache_project", ".bin") == 2, "expected 2 entries")
+    save("top/sub/kuda.toml", cat(manifest, "\n"))
+    let rProject3 = agrees(envProject, bProject)
+    report("one byte of kuda.toml makes a new key", rProject3 && countCacheEntries("cache_project", ".bin") == 3, "expected 3 entries")
+    // 14. Each variable that the search for modules reads
+    let vars: [4]str = ["KUDA_MOD_CACHE=/none", "XDG_CACHE_HOME=/none", "HOME=/none", "KUDA_REPLACE=none=/none"]
+    for i, v in vars {
+        let envVar: [2]str = [cat("KUDA_CACHE_DIR=", path("cache_project")), v]
+        let rVar = kudaWithEnv(envVar, bProject[..])
+        report(cat("a new key for ", v), rVar == 0 && countCacheEntries("cache_project", ".bin") == 4 + i, runText())
+    }
+    // 15. A build prints the same notes with and without the cache
+    mkdir("cache_notes")
+    let envNotes: [1]str = [cat("KUDA_CACHE_DIR=", path("cache_notes"))]
+    save("hot.kd", "pkg main\n@realtime\nfunc hot(x: u64) -> u64 {\n    return x * 3\n}\nfunc main() -> i32 {\n    return 0\n}\n")
+    let bHot: [6]str = ["build", "--platform=linux/amd64", "-o", "hot", "--mir", "hot.kd"]
+    let hotNote = "note: @realtime is not verified for hot, because nothing calls it\n"
+    report("a note about @realtime comes back", agrees(envNotes, bHot) && runText() == hotNote && agrees(envNotes, bHot) && runText() == hotNote, runText())
+    save("tasks.kd", "pkg main\nfunc work(c: chan<u64>, n: u64) {\n    c <- n * n\n}\nfunc main() -> i32 {\n    let results = chan<u64>(2)\n    par {\n        work(results, 3)\n        work(results, 4)\n    }\n    let a = <-results\n    let b = <-results\n    return (a + b) as i32\n}\n")
+    let bTasks: [6]str = ["build", "--platform=linux/amd64", "-o", "tasks", "--io=uring", "tasks.kd"]
+    report("--io=uring prints no false note", agrees(envNotes, bTasks) && runText() == "" && agrees(envNotes, bTasks) && runText() == "" && countCacheEntries("cache_notes", ".bin") == 1, runText())
+    let bIdle: [6]str = ["build", "--platform=linux/amd64", "-o", "idle", "--io=uring", "other.kd"]
+    let idleNote = "note: --io=uring changes nothing in this program: it uses no par, chan, alt or net\n"
+    report("the note about --io=uring comes back", agrees(envNotes, bIdle) && runText() == idleNote && agrees(envNotes, bIdle) && runText() == idleNote, runText())
+    // 16. The folder has a limit, and the cache deletes only its own files
+    mkdir("cache_full")
+    let envFull: [1]str = [cat("KUDA_CACHE_DIR=", path("cache_full"))]
+    let bFull: [6]str = ["build", "--platform=linux/amd64", "-o", "full", "--mir", "other.kd"]
+    save("cache_full/notes.bin", "mine")
+    var fake: [64]u8
+    for i in 0..64 {
+        fake[i] = 97
+    }
+    for i in 0..520 {
+        let mark = used
+        fake[0] = hexDigit((i & 15) as u8)
+        fake[1] = hexDigit((i >> 4) as u8)
+        fake[2] = hexDigit((i >> 8) as u8)
+        save(cat("cache_full/", cat(fake[..].as_str(), ".bin")), "old")
+        used = mark
+    }
+    let rFull = agrees(envFull, bFull)
+    let leftFull = countCacheEntries("cache_full", ".bin")
+    // Three quarters of 512, and notes.bin. The new program can be one more.
+    report("the cache keeps at most 512 programs", rFull && (leftFull == 385 || leftFull == 386) && countCacheEntries("cache_full", ".sha") == 1 && fs.exists(path("cache_full/notes.bin")), "unexpected number of files")
+    mkdir("cache_large")
+    let envLarge: [1]str = [cat("KUDA_CACHE_DIR=", path("cache_large"))]
+    let large = path(cat("cache_large/", cat(fake[..].as_str(), ".bin")))
+    let hole = fs.open_new(large)
+    assert(hole.err == 0 && fs.truncate(hole.val, 268435457).err == 0)
+    fs.close(hole.val)
+    report("the cache keeps at most 256 MiB", agrees(envLarge, bFull) && !fs.exists(large) && countCacheEntries("cache_large", ".bin") == 1, "expected 1 entry")
     let cleanup: [3]str = ["-rf", "--", folder]
     let cleaned = run("/bin/rm", cleanup)
     if failed != 0 {

@@ -1,0 +1,414 @@
+// Compile with kuda build --target=browser. No renderer lives in the parent:
+// the same Selena gallery page owns the graph, stream queue and camera.
+pkg prism
+
+import x.browser
+
+func byId(id: str) -> browser.Value {
+    return browser.Global().document.getElementById(id)
+}
+
+func show(node: browser.Value, value: str) {
+    if node.textContent != value {
+        node.textContent = value
+    }
+}
+
+func inspectPacket() {
+    let env = browser.Global()
+    let fields = env.document.querySelectorAll(".wire-field")
+    let cells = byId("bytes").children
+    let note = byId("wire-note")
+    let reset = byId("wire-reset")
+    let draw = |field: browser.Value| {
+        let input = field.querySelector("input")
+        let first = env.Number(field.dataset.start)
+        let end = env.Number(field.dataset.end)
+        let valid = input.validity.valid
+        input.setAttribute("aria-invalid", !valid)
+        let value = input.valueAsNumber
+        for i in 0..cells.length {
+            let cell = cells[i]
+            let selected = i >= first && i < end
+            cell.classList.toggle("selected", selected)
+            if selected {
+                if valid {
+                    let octet = env.Math.floor(value / env.Math.pow(256, i - first)) % 256
+                    show(cell, octet.toString(16).toUpperCase().padStart(2, "0"))
+                } else {
+                    show(cell, "—")
+                }
+            }
+        }
+        if valid {
+            show(note, field.querySelector("span").textContent + " · " + (end - first) + " bytes at offset " + first)
+        } else {
+            show(note, "Use a whole number from 0 to " + input.max)
+        }
+    }
+    for field in fields {
+        let input = field.querySelector("input")
+        input.disabled = false
+        input.oninput = |e: browser.Value| draw(field)
+        input.onfocus = |e: browser.Value| draw(field)
+        field.onpointerenter = |e: browser.Value| draw(field)
+    }
+    reset.onclick = |e: browser.Value| {
+        for field in fields {
+            let input = field.querySelector("input")
+            input.value = input.defaultValue
+            draw(field)
+        }
+        draw(fields[0])
+    }
+    byId("wire-hint").hidden = false
+    reset.hidden = false
+    draw(fields[0])
+}
+
+func readLens(canvas: browser.Value) {
+    let env = browser.Global()
+    let data = canvas.dataset
+    let playing = data.state == "playing"
+    let label = if playing {
+        "Pause"
+    } else {
+        "Play"
+    }
+    let button = byId("play-reef")
+    button.title = label
+    button.setAttribute("aria-label", label)
+    button.dataset.playing = playing
+    let iris = env.Number(data.fNumber)
+    let focus = env.Number(data.focus)
+    byId("iris").value = iris
+    byId("range").value = 1000 * env.Math.log(focus) / env.Math.log(120)
+    byId("range").setAttribute("aria-valuetext", focus.toFixed(2) + " m")
+    show(byId("iris-value"), "f/" + iris.toFixed(1))
+    show(byId("range-value"), focus.toFixed(2) + " m")
+    let status = byId("scene-state")
+    if data.exposure == "ready" {
+        show(status, "Tap to focus")
+    } else if data.exposure == "sampling" {
+        show(status, "Focusing…")
+    } else if playing {
+        show(status, "Live · WebGPU")
+    } else {
+        show(status, "Paused")
+    }
+}
+
+func readStream(canvas: browser.Value) {
+    let env = browser.Global()
+    let data = canvas.dataset
+    if !data.feedback || !data.stream {
+        return
+    }
+    let frame = data.feedback.split(",")
+    let pages = data.stream.split(",")
+    let total = env.Number(frame[1]).toLocaleString("en-US")
+    let visible = env.Number(frame[2]).toLocaleString("en-US")
+    let message = visible + " / " + total + " visible · " + pages[3] + "/" + pages[1] + " pages"
+    show(byId("telemetry"), message)
+}
+
+func loadScene(wide: bool) {
+    let env = browser.Global()
+    let water = byId("water")
+    let panel = byId("lens-panel")
+    let switches = byId("drive")
+    let stage = byId("prism")
+    let status = byId("scene-state")
+    let frame = env.document.createElement("iframe")
+    let paused = byId("play-reef").dataset.playing == "false"
+    panel.hidden = true
+    stage.classList.remove("streaming")
+    show(status, "Loading…")
+    show(byId("telemetry"), "Preparing geometry")
+    byId("standard").setAttribute("aria-pressed", !wide)
+    byId("wide").setAttribute("aria-pressed", wide)
+    frame.title = "Parallax · Drag to turn the camera"
+    let path = if wide {
+        "/selena/wide.html"
+    } else {
+        "/selena/index.html"
+    }
+    let query = if paused {
+        "?paused&"
+    } else {
+        "?"
+    }
+    frame.src = path + query + "embed&feedback&fstop=1.4&focus=2.8&samples=8"
+    let offline = |e: browser.Value| {
+        if !frame.isConnected {
+            return
+        }
+        stage.classList.remove("streaming")
+        frame.remove()
+        panel.hidden = true
+        show(status, "Still · WebGPU unavailable")
+        show(byId("telemetry"), "Parallax · Rendered with Selena")
+    }
+    frame.onerror = offline
+    frame.onload = |e: browser.Value| {
+        let doc = frame.contentDocument
+        let canvas = doc && doc.getElementById("frame")
+        if !canvas || !frame.isConnected {
+            offline(e)
+            return
+        }
+        doc.addEventListener("pointermove", byId("hero").onpointermove)
+        let last = browser.Object.{ at: 0 }
+        let update = |event: browser.Value| {
+            if !frame.isConnected {
+                return
+            }
+            let data = canvas.dataset
+            if data.state == "error" || data.state == "closed" {
+                offline(event)
+                return
+            }
+            if !data.completed {
+                return
+            }
+            // A cached player from before the embedding API may still
+            // draw successfully. Don't leave a hidden GPU loop behind.
+            if !canvas.selena || !canvas.selena.expose {
+                offline(event)
+                return
+            }
+            if panel.hidden {
+                stage.classList.add("streaming")
+                panel.hidden = false
+                switches.hidden = false
+            }
+            let now = env.performance.now()
+            if event.type != "selena-feedback" || data.state != "playing" || now - last.at > 250 || last.at == 0 {
+                readLens(canvas)
+                readStream(canvas)
+                last.at = now
+            }
+        }
+        let watcher = browser.New(env.MutationObserver, update)
+        watcher.observe(canvas, browser.Object.{ attributes: true, attributeFilter: browser.Array("data-state", "data-exposure", "data-focus", "data-f-number") })
+        canvas.addEventListener("selena-feedback", update)
+        let expose = |event: browser.Value| {
+            let focus = env.Math.pow(120, byId("range").valueAsNumber / 1000)
+            let aperture = byId("iris").valueAsNumber
+            if canvas.selena {
+                canvas.selena.expose(focus, aperture, 8)
+            }
+        }
+        byId("iris").oninput = expose
+        byId("range").oninput = expose
+        byId("play-reef").onclick = |event: browser.Value| {
+            if canvas.selena {
+                canvas.selena.setPlaying(canvas.dataset.state != "playing")
+            }
+        }
+        byId("reset-reef").onclick = |event: browser.Value| {
+            if canvas.selena {
+                canvas.selena.reset()
+                if canvas.dataset.exposure != "off" {
+                    canvas.selena.expose(2.8, 1.4, 8)
+                }
+            }
+        }
+        update(e)
+    }
+    water.replaceChildren(frame)
+}
+
+// The model and its studio share one canvas. A non-modal dialog sits over
+// the ocean until the reader asks to examine the carving at full size.
+func knightStudio(frame: browser.Value, canvas: browser.Value, motion: browser.Value) {
+    let env = browser.Global()
+    let api = canvas.selena
+    let studio = byId("studio")
+    let turn = byId("turn")
+    let trigger = byId("inspect")
+    let horizontal = byId("key-light")
+    let vertical = byId("height-light")
+    let boost = byId("fill-light")
+    let stones = studio.querySelectorAll("[data-stone]")
+    let looks = studio.querySelectorAll("[data-look]")
+    let bounces = studio.querySelectorAll("[data-bounces]")
+    let light = |event: browser.Value| {
+        let x = horizontal.valueAsNumber
+        let y = vertical.valueAsNumber
+        let amount = boost.valueAsNumber
+        if api.control(0, x / 100, y / 100, amount / 100) {
+            show(byId("key-percent"), x + "%")
+            show(byId("height-percent"), y + "%")
+            show(byId("fill-percent"), amount + "%")
+        }
+    }
+    let choose = |tiles: browser.Value, node: browser.Value, channel: f64, value: browser.Value| {
+        if api.control(channel, env.Number(value), 0, 0) {
+            for tile in tiles {
+                tile.setAttribute("aria-pressed", tile == node)
+            }
+        }
+    }
+    for tile in stones {
+        tile.onclick = |e: browser.Value| choose(stones, tile, 1, tile.dataset.stone)
+    }
+    for tile in looks {
+        tile.onclick = |e: browser.Value| choose(looks, tile, 2, tile.dataset.look)
+    }
+    for tile in bounces {
+        tile.onclick = |e: browser.Value| choose(bounces, tile, 3, tile.dataset.bounces)
+    }
+    horizontal.oninput = light
+    vertical.oninput = light
+    boost.oninput = light
+    byId("origin").onclick = |e: browser.Value| {
+        api.reset()
+        horizontal.value = 0
+        vertical.value = 0
+        boost.value = 0
+        light(e)
+        choose(stones, stones[0], 1, stones[0].dataset.stone)
+        choose(looks, looks[0], 2, looks[0].dataset.look)
+        choose(bounces, bounces[3], 3, bounces[3].dataset.bounces)
+    }
+    let ocean = browser.Object.{ api: null }
+    let release = |e: browser.Value| {
+        e.preventDefault()
+        studio.close()
+        if canvas.isConnected && canvas.dataset.state != "error" && canvas.dataset.state != "closed" {
+            studio.open = true
+            trigger.focus(browser.Object.{ preventScroll: true })
+        }
+        if ocean.api && !motion.matches {
+            ocean.api.setPlaying(true)
+        }
+        ocean.api = null
+    }
+    byId("leave").onclick = release
+    studio.oncancel = release
+    trigger.onclick = |e: browser.Value| {
+        let water = byId("water").querySelector("iframe")
+        let doc = water && water.contentDocument
+        let reef = doc && doc.getElementById("frame")
+        if reef && reef.selena && reef.dataset.state == "playing" {
+            ocean.api = reef.selena
+            ocean.api.setPlaying(false)
+        }
+        studio.close()
+        studio.showModal()
+        frame.focus()
+        canvas.focus()
+    }
+    canvas.ownerDocument.addEventListener("keydown", |event: browser.Value| {
+        if event.key == "Escape" && studio.matches(":modal") {
+            release(event)
+        }
+    })
+    let toggle = |event: browser.Value| api.setPlaying(canvas.dataset.state != "playing")
+    turn.onclick = toggle
+    let sync = |event: browser.Value| {
+        let playing = canvas.dataset.state == "playing"
+        let action = if playing {
+            "Pause"
+        } else {
+            "Play"
+        }
+        turn.title = action + " knight animation"
+        turn.setAttribute("aria-label", turn.title)
+        if playing {
+            show(turn, "Ⅱ")
+        } else {
+            show(turn, "▶")
+        }
+    }
+    let state = browser.New(env.MutationObserver, sync)
+    state.observe(canvas, browser.Object.{ attributeFilter: ["data-state"] })
+    motion.addEventListener("change", |e: browser.Value| {
+        if e.matches {
+            api.setPlaying(false)
+        }
+    })
+    sync(null)
+}
+
+func loadKnight(motion: browser.Value) {
+    let env = browser.Global()
+    let studio = byId("studio")
+    let stage = byId("prism")
+    let frame = env.document.createElement("iframe")
+    frame.title = "The Kuda knight. Drag to rotate."
+    frame.src = "/selena/knight.html?embed&transparent&size=1024&v=3"
+    let offline = |e: browser.Value| {
+        if studio.matches(":modal") {
+            byId("leave").click()
+        }
+        studio.close()
+        studio.hidden = true
+        stage.classList.remove("sculpted")
+        frame.remove()
+    }
+    frame.onerror = offline
+    frame.onload = |e: browser.Value| {
+        let doc = frame.contentDocument
+        let canvas = doc && doc.getElementById("frame")
+        if !canvas {
+            offline(e)
+            return
+        }
+        let sync = |event: browser.Value| {
+            let data = canvas.dataset
+            if data.state == "closed" || data.state == "error" {
+                offline(event)
+                return
+            }
+            if data.completed && !stage.classList.contains("sculpted") {
+                if !canvas.selena || !canvas.selena.transparent || !canvas.selena.control {
+                    offline(event)
+                    return
+                }
+                knightStudio(frame, canvas, motion)
+                stage.classList.add("sculpted")
+            }
+        }
+        let changes = browser.New(env.MutationObserver, sync)
+        changes.observe(canvas, browser.Object.{ attributeFilter: ["data-state", "data-completed"] })
+        sync(e)
+    }
+    studio.hidden = false
+    // Calling show() would move keyboard focus into the hero on load.
+    studio.open = true
+    byId("figurine").append(frame)
+}
+
+func main() {
+    inspectPacket()
+    let env = browser.Global()
+    let stage = byId("prism")
+    let reduced = env.matchMedia("(prefers-reduced-motion: reduce)")
+    let hero = byId("hero")
+    hero.onpointermove = |e: browser.Value| {
+        if !reduced.matches && e.pointerType != "touch" {
+            let x = e.clientX / hero.clientWidth
+            stage.style.setProperty("--glint", 0.24 + 0.76 * x)
+            stage.style.setProperty("--light", (100 * x) + "%")
+        }
+    }
+    if !env.navigator.gpu {
+        return
+    }
+    for mode in byId("drive").children {
+        mode.onclick = |e: browser.Value| {
+            if mode.getAttribute("aria-pressed") != "true" {
+                loadScene(mode.id == "wide")
+            }
+        }
+    }
+    reduced.onchange = |e: browser.Value| {
+        if e.matches && byId("play-reef").dataset.playing == "true" {
+            byId("play-reef").click()
+        }
+    }
+    loadKnight(reduced)
+    loadScene(false)
+}

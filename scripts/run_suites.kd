@@ -1,0 +1,537 @@
+#!/usr/bin/env -S kuda run
+
+// Run the test suites at the same time, each with a /tmp of its own.
+//
+//   kuda run scripts/run_suites.kd -- <compiler> [--jobs=N] [--out=<folder>] [suite ...]
+//
+// Run it from the top of a checkout or of a release archive, with a compiler
+// that has `rfork`. A suite is a name such as test_kudac_cli. Without names it
+// runs all suites below; scripts/package_selfhost_native.kd does the same.
+//
+// Many suites write to fixed paths below /tmp. So each one starts in a private
+// namespace, where /tmp is the folder <out>/tmp/<suite>. TMPDIR is /tmp there,
+// so the other files of a suite, some of which need a short path, go to the
+// same folder. Its output is in <out>/<suite>.out. If the kernel refuses such namespaces, the suites run one
+// after another with the real /tmp.
+import std.plan9
+
+const (
+    MostSuites: usize = 128
+    MostJobs: usize = 64
+    // A suite that runs longer than this has stopped making progress.
+    LimitSeconds: u64 = 1500
+    Second: u64 = 1000000000
+    ShownFailures: usize = 5
+    ShownBytes: usize = 260
+)
+
+var pool: [262144]u8
+
+var used: usize
+
+var names: [MostSuites]str
+
+var count: usize
+
+var compiler: str
+
+// The program for Linux/arm64 that some suites use, or "".
+var emulator: str
+
+var out: str
+
+var here: str
+
+// Private folders, or false if every suite sees the real /tmp.
+var private: bool
+
+struct Job {
+    name: str,
+    pid: i32, // 0 for a free place
+    since: u64,
+    stopped: bool,
+}
+
+struct Lines {
+    pass: usize,
+    fail: usize,
+}
+
+var jobs: [MostJobs]Job
+
+var bad: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used, "more names than this script can hold")
+    for i in 0..a.len {
+        pool[start + i] = a[i]
+    }
+    for i in 0..b.len {
+        pool[start + a.len + i] = b[i]
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func suite(name: str) {
+    assert(count < names.len, "more than {MostSuites} suites")
+    names[count] = name
+    count += 1
+}
+
+// The suites of a release, also for scripts/package_selfhost_native.kd. The
+// ones that take longest come first, so that none of them starts late.
+func allSuites() {
+    suite("test_kudac_mir")
+    suite("test_kudac_tape")
+    suite("test_kudac_vector")
+    suite("test_kudac_verdict")
+    suite("test_kudac_arm64")
+    suite("test_kudac_uring")
+    suite("test_kudac_tape_cross")
+    suite("test_kudac_darwin_tasks")
+    suite("test_kudac_capacity")
+    suite("test_kudac_codegen")
+    suite("test_kudac_tls")
+    suite("test_kudac_funcval")
+    suite("test_kudac_darwin")
+    suite("test_kudac_where")
+    suite("test_kudac_archive")
+    suite("test_kudac_windows")
+    suite("test_kudac_cli")
+    suite("test_kudac_enum")
+    suite("test_kudac_generic")
+    suite("test_kudac_const")
+    suite("test_kudac_net_wakeup")
+    suite("test_kudac_seal")
+    suite("test_kudac_cap")
+    suite("test_kudac_rfork_isolate")
+    suite("test_kudac_receipts")
+    suite("test_kudac_tuple")
+    suite("test_kudac_collections")
+    suite("test_kudac_format")
+    suite("test_kudac_font")
+    suite("test_kudac_textlayout_i18n")
+    suite("test_kudac_cell")
+    suite("test_kudac_namespace")
+    suite("test_kudac_cache")
+    suite("test_kudac_mir_opt")
+    suite("test_kudac_ftlc_opt")
+    suite("test_kudac_borrow")
+    suite("test_kudac_native_io")
+    suite("test_kudac_native_serve")
+    suite("test_kudac_native_v011")
+    suite("test_kudac_space")
+    suite("test_kudac_errors")
+    suite("test_kudac_facts")
+    suite("test_kudac_realtime")
+    suite("test_kudac_stdlib")
+    suite("test_kudac_derive")
+    suite("test_kudac_fmt")
+    suite("test_kudac_mdpp")
+    suite("test_kudac_markup")
+    suite("test_kudac_wave5_lang")
+    suite("test_kudac_tools")
+    suite("test_kudac_miri")
+    suite("test_kudac_mod")
+    suite("test_kudac_sim")
+    suite("test_kudac_pprof")
+    suite("test_kudac_browser")
+    suite("test_kudac_webgpu")
+    suite("test_kudac_webgpu_texture")
+    suite("test_kudac_lock")
+    suite("test_kudac_kdm_tools")
+    suite("test_kuda_lock_multipkg")
+    suite("test_kudac_constant_time")
+    suite("test_kudac_proof_fuzz")
+    suite("test_kudac_gopkg")
+    suite("test_kudac_wasm_lift")
+    suite("test_kudac_wasm_methods")
+    suite("test_kudac_math3d")
+    suite("test_kudac_mldsa")
+    suite("test_kudac_pqc")
+    suite("test_std_factotum")
+    suite("test_std_plan9")
+    suite("test_std_mesh")
+    suite("test_std_tls_server")
+    suite("test_std_tls_mtls")
+    suite("test_std_ec")
+    suite("test_mll_directory")
+    suite("test_native_proc_unix_cell")
+    suite("test_http_client_and_cell_limit")
+    suite("test_sci_remainders")
+    suite("test_stdlib_env_fs_http")
+    suite("test_stdlib_ergonomics")
+    suite("test_stdlib_fs_https")
+    suite("test_stdlib_hex_fs_http")
+    suite("test_stdlib_url_http_mode")
+    suite("test_stdlib_uuid_fs_http")
+}
+
+func absolute(path: str) -> str {
+    if path.starts_with("/") {
+        return path
+    }
+    return cat(here, cat("/", path))
+}
+
+// The path of a file without "..", "." and symbolic links. The bindings for
+// /tmp need it: "/tmp/a/../b" is not below "/tmp/a".
+func resolved(path: str) -> str uses /fs:ro {
+    var name: [40]u8
+    var data: [4096]u8
+    let fd = fs.open_ro(path) ?? -1
+    if fd < 0 {
+        return path
+    }
+    let n = fs.readlink(format(name[..], "/proc/self/fd/{fd}") ?? "", data[..]) ?? 0
+    fs.close(fd)
+    return if n == 0 {
+        path
+    } else {
+        cat(data[0..n].as_str(), "")
+    }
+}
+
+func parent(path: str) -> str {
+    var n = path.len
+    while n > 0 {
+        n -= 1
+        if path[n] == 47 {
+            return str.slice(path, 0, n)
+        }
+    }
+    return ""
+}
+
+func wholeNumber(s: str) -> usize {
+    var n: usize = 0
+    for i in 0..s.len {
+        if s[i] < 48 || s[i] > 57 || n > 1000000 {
+            return 0
+        }
+        n = n * 10 + ((s[i] - 48) as usize)
+    }
+    return n
+}
+
+// The processors that this process may use: the bits of one line such as
+// "Cpus_allowed:	fffff" in /proc/self/status.
+func processors() -> usize uses /fs:ro {
+    var data: [8192]u8
+    let fd = fs.open_ro("/proc/self/status") ?? -1
+    if fd < 0 {
+        return 1
+    }
+    let n = fs.read_fd(fd, data[..]) ?? 0
+    fs.close(fd)
+    let text = data[0..n].as_str()
+    let key = "Cpus_allowed:"
+    let at = str.index_of(text, key)
+    if at < 0 {
+        return 1
+    }
+    var i = (at as usize) + key.len
+    var count: usize = 0
+    while i < n && data[i] != 10 {
+        let c = data[i]
+        var x: u8 = 0
+        if c >= 48 && c <= 57 {
+            x = c - 48
+        } else if c >= 97 && c <= 102 {
+            x = c - 87
+        }
+        while x != 0 {
+            count += (x & 1) as usize
+            x >>= 1
+        }
+        i += 1
+    }
+    return if count == 0 {
+        1
+    } else {
+        count
+    }
+}
+
+func privateFolder(name: str) -> str {
+    return cat(out, cat("/tmp/", name))
+}
+
+// Where a binding shows a file or folder that lies below /tmp in the private
+// one, or "". The checkout can be there, and so can a program that the suites
+// need. Of a program in /tmp itself only the file is shown.
+func keep(path: str, private_tmp: str) -> str uses /fs:rw, /io/stderr:wo {
+    if !path.starts_with("/tmp/") {
+        return ""
+    }
+    let place = cat(private_tmp, str.slice(path, 4, path.len))
+    if path == compiler || path == emulator {
+        let file = fs.write_file(place, b"")
+        failed(place, file.err)
+        return place
+    }
+    let made = fs.mkdir_all(place)
+    failed(place, made.err)
+    return place
+}
+
+func failed(place: str, error: i32) uses /io/stderr:wo {
+    if error != 0 {
+        eprintln("cannot create {} (error {})", place, error)
+        os.exit(1)
+    }
+}
+
+// The folder of a program, or the program itself if it lies in /tmp.
+func home(program: str) -> str {
+    let folder = parent(program)
+    return if folder == "/tmp" {
+        program
+    } else {
+        folder
+    }
+}
+
+// Start the compiler in a namespace where /tmp is private_tmp. The shell only
+// sets TMPDIR: it passes on the other variables and keeps the process number.
+func startPrivate(private_tmp: str, args: []str, log: str) -> !i32 uses /fs:rw, /proc:exec, /proc/ns:ctl, /io/stderr:wo {
+    let needed: [3]str = [here, home(compiler), home(emulator)]
+    var places: [3]str
+    for i in 0..needed.len {
+        places[i] = keep(needed[i], private_tmp)
+    }
+    var line: [8]str
+    line[0] = "-c"
+    line[1] = "export TMPDIR=/tmp; exec \"$0\" \"$@\""
+    line[2] = compiler
+    for i in 0..args.len {
+        line[i + 3] = args[i]
+    }
+    let same: [1]str = [""]
+    rfork(plan9.RFNAMEG) {
+        for i in 0..needed.len {
+            if places[i] != "" {
+                bind(needed[i], places[i])
+            }
+        }
+        bind(private_tmp, "/tmp")
+        return proc.start("/bin/sh", line[0..args.len + 3], same[0..0], "", "", log, log)?
+    }
+}
+
+func startSuite(name: str) -> !i32 uses /fs:rw, /proc:exec, /proc/ns:ctl, /io/stderr:wo {
+    let args: [4]str = ["run", cat("scripts/", cat(name, ".kd")), "--", compiler]
+    let log = cat(out, cat("/", cat(name, ".out")))
+    if private {
+        let folder = privateFolder(name)
+        fs.mkdir_all(folder)?
+        return startPrivate(folder, args[..], log)?
+    }
+    let same: [1]str = [""]
+    return proc.start(compiler, args[..], same[0..0], "", "", log, log)?
+}
+
+func waitFor(pid: i32) -> i32 uses /proc:exec, /clock:ro {
+    var status: i32 = 0
+    while true {
+        let done = proc.wait_nb(pid, &mut status)
+        if done.err != 0 {
+            return 255
+        }
+        if done.val {
+            return status
+        }
+        clock.sleep_ms(10)
+    }
+}
+
+// Whether this kernel makes such a namespace: try it with the compiler.
+func namespacesWork() -> bool uses /fs:rw, /proc:exec, /proc/ns:ctl, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    let folder = privateFolder("probe")
+    let made = fs.mkdir_all(folder)
+    failed(folder, made.err)
+    if here == "/tmp" {
+        println("run_suites: a private /tmp would hide this folder. The suites run one after another")
+        return false
+    }
+    let args: [1]str = ["version"]
+    let tried = startPrivate(folder, args[..], cat(out, "/probe.out"))
+    if tried.err != 0 {
+        println("run_suites: the kernel refuses a private namespace (error {}). The suites run one after another", tried.err)
+        return false
+    }
+    let status = waitFor(tried.val)
+    if status != 0 {
+        println("run_suites: {} does not start in a private namespace (status {}). The suites run one after another", compiler, status)
+        return false
+    }
+    return true
+}
+
+// Count the lines that start with PASS and FAIL, and print the first few that
+// start with FAIL.
+func readLog(name: str, show: bool) -> Lines uses /fs:ro, /io/stdout:wo {
+    var lines: Lines
+    let fd = fs.open_ro(cat(out, cat("/", cat(name, ".out")))) ?? -1
+    if fd < 0 {
+        return lines
+    }
+    var data: [65536]u8
+    var line: [ShownBytes]u8
+    var size: usize = 0
+    while true {
+        let n = fs.read_fd(fd, data[..]) ?? 0
+        for i in 0..n + 1 {
+            let last = i == n
+            if (last && n == 0) || (!last && data[i] == 10) {
+                let text = line[0..size].as_str()
+                if text.starts_with("PASS") {
+                    lines.pass += 1
+                }
+                if text.starts_with("FAIL") {
+                    lines.fail += 1
+                    if show && lines.fail <= ShownFailures {
+                        println("{text}")
+                    }
+                }
+                size = 0
+            } else if !last && size < line.len {
+                line[size] = data[i]
+                size += 1
+            }
+        }
+        if n == 0 {
+            break
+        }
+    }
+    fs.close(fd)
+    return lines
+}
+
+func finish(j: usize, status: i32) uses /fs:ro, /clock:ro, /io/stdout:wo {
+    let job = jobs[j]
+    let lines = readLog(job.name, false)
+    let seconds = (clock.mono_ns() - job.since + Second / 2) / Second
+    println("suite {job.name}: rc={status} pass={lines.pass} fail={lines.fail} in {seconds} s")
+    if job.stopped {
+        println("stopped after {LimitSeconds} s")
+    }
+    let _shown = readLog(job.name, true)
+    if status != 0 {
+        bad += 1
+    }
+    jobs[j].pid = 0
+}
+
+func poll(j: usize) uses /fs:ro, /proc:exec, /clock:ro, /io/stdout:wo {
+    if jobs[j].pid == 0 {
+        return
+    }
+    var status: i32 = 0
+    let done = proc.wait_nb(jobs[j].pid, &mut status)
+    if done.err != 0 {
+        finish(j, 255)
+    } else if done.val {
+        finish(j, status)
+    } else if !jobs[j].stopped && clock.mono_ns() - jobs[j].since > LimitSeconds * Second {
+        let _sent = proc.kill(jobs[j].pid, 9)
+        jobs[j].stopped = true
+    }
+}
+
+func usage() -> i32 uses /io/stderr:wo {
+    eprintln("usage: run_suites <compiler> [--jobs=N] [--out=<new folder>] [suite ...]")
+    return 2
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /proc/ns:ctl, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var folder: [4096]u8
+    here = cat(folder[0..fs.readlink("/proc/self/cwd", folder[..]) ?? 0].as_str(), "")
+    var most: usize = 0
+    for i in 1..os.argc() {
+        let arg = os.argv(i)
+        if arg.starts_with("--jobs=") {
+            most = wholeNumber(str.slice(arg, 7, arg.len))
+            if most == 0 || most > MostJobs {
+                eprintln("--jobs takes a number from 1 to {}", MostJobs)
+                return 2
+            }
+        } else if arg.starts_with("--out=") && arg.len > 6 {
+            out = absolute(str.slice(arg, 6, arg.len))
+        } else if arg == "" || arg.starts_with("-") {
+            return usage()
+        } else if compiler == "" {
+            compiler = resolved(absolute(arg))
+        } else {
+            suite(arg)
+        }
+    }
+    if compiler == "" {
+        return usage()
+    }
+    if count == 0 {
+        allSuites()
+    }
+    emulator = resolved(os.env("KUDA_ARM64_RUNNER") ?? "")
+    for i in 0..count {
+        let file = cat("scripts/", cat(names[i], ".kd"))
+        if !fs.exists(file) {
+            eprintln("no suite {}: run this in the top folder of a checkout", file)
+            return 2
+        }
+    }
+    if out == "" {
+        var number: [24]u8
+        let pid = os.pid()
+        let base = os.env("TMPDIR") ?? "/tmp"
+        out = absolute(cat(base, cat("/kuda-suites-", format(number[..], "{pid}") ?? "")))
+    }
+    if fs.exists(cat(out, "/tmp")) {
+        eprintln("{} holds an earlier run: name a new folder with --out", out)
+        return 2
+    }
+    if most == 0 {
+        most = processors()
+        if most > 8 {
+            most = 8
+        }
+    }
+    private = namespacesWork()
+    if !private {
+        most = 1
+    }
+    println("run_suites: {count} suites, {most} at a time, output in {out}")
+    let begin = clock.mono_ns()
+    var next: usize = 0
+    var running: usize = 1
+    while running != 0 || next < count {
+        running = 0
+        for j in 0..most {
+            poll(j)
+            if jobs[j].pid == 0 && next < count {
+                jobs[j] = Job.{ name: names[next], since: clock.mono_ns() }
+                next += 1
+                let pid = startSuite(jobs[j].name)
+                if pid.err != 0 {
+                    println("suite {jobs[j].name}: cannot start (error {pid.err})")
+                    bad += 1
+                } else {
+                    jobs[j].pid = pid.val
+                }
+            }
+            if jobs[j].pid != 0 {
+                running += 1
+            }
+        }
+        clock.sleep_ms(20)
+    }
+    let seconds = (clock.mono_ns() - begin + Second / 2) / Second
+    println("run_suites: {count} suites in {seconds} s with {most} at a time; not rc=0: {bad}")
+    return if bad == 0 {
+        0
+    } else {
+        1
+    }
+}

@@ -35,51 +35,56 @@ Ada is 36, Bob is 0
 taken out: 9
 ```
 
-Only the functions that you call end up in your program.
+Only the functions that you call end up in your program. Find a declaration by name in the [API reference](/api) or choose a module below to see its signatures and source files.
 
 ## The modules
 
 | Module | What it is for |
 | --- | --- |
-| `std.text` | Search, split, trim, parse and format text |
-| `std.json` | Read and write JSON |
-| `std.csv` | Read and write CSV |
-| `std.toml` | Read and write TOML |
-| `std.xml` | Read and write XML |
-| `std.cbor` | Read and write CBOR |
-| `std.base64` | Read and write Base64 |
-| `std.wire` | Read and write numbers in binary data |
-| `std.decimal` | Money and other exact decimals |
-| `std.time` | Dates and times |
-| `std.collections` | Lists, maps, sets, queues and arenas |
-| `std.sort` | Sort, search and select |
-| `std.core` | Small helpers for numbers and bytes |
-| `std.task` | Checksums and parallel sums |
-| `std.path` | Take paths apart and join them |
-| `std.fs` | Copy, delete and check whole trees, read and replace files |
-| `std.http` | Write a web server |
-| `std.https` | Fetch a file over HTTPS |
-| `std.url` | Take addresses apart and encode their parts |
-| `std.tls` | The client side of TLS 1.3 |
-| `std.tar` | Read tar archives |
-| `std.flate` | Unpack gzip and DEFLATE data |
-| `std.plan9` | Names and numbers of the 9P protocol |
-| `std.crypto` | SHA-256, HMAC, checksums and safe comparison |
-| `std.aead` | Encrypt and check a message |
-| `std.sha512` | SHA-384 and SHA-512 |
-| `std.x25519` | Agree on a key with another machine |
-| `std.x509` | Read and check certificates |
-| `std.ec` | Check ECDSA signatures |
-| `std.rsa` | Check RSA signatures |
-| `std.bigmod` | Arithmetic with very large numbers |
-| `std.pqc` | Agree on a key with ML-KEM-768 |
-| `std.math` | Exponentials, logarithms, angles and rounding |
-| `std.sci` | Statistics, signals and small vectors |
-| `std.math3d` | Vectors, rotations and matrices |
-| `std.space` | Positions that know their space |
-| `std.keyframes` | Values that change over time |
-| `std.scene` | Describe a scene in layers |
-| `std.selena` | Compile shaders and work on meshes |
+| [`std.text`](/api/std.text) | Search, split, trim, parse and format text |
+| [`std.json`](/api/std.json) | Read and write JSON |
+| [`std.csv`](/api/std.csv) | Read and write CSV |
+| [`std.toml`](/api/std.toml) | Read and write TOML |
+| [`std.xml`](/api/std.xml) | Read and write XML |
+| [`std.cbor`](/api/std.cbor) | Read and write CBOR |
+| [`std.base64`](/api/std.base64) | Read and write Base64 |
+| [`std.hex`](/api/std.hex) | Read and write hexadecimal digits |
+| [`std.uuid`](/api/std.uuid) | Make and check random ids (UUID) |
+| [`std.wire`](/api/std.wire) | Read and write numbers in binary data |
+| [`std.decimal`](/api/std.decimal) | Money and other exact decimals |
+| [`std.time`](/api/std.time) | Dates and times |
+| [`std.collections`](/api/std.collections) | Lists, maps, sets, queues and arenas |
+| [`std.sort`](/api/std.sort) | Sort, search and select |
+| [`std.core`](/api/std.core) | Small helpers for numbers and bytes |
+| [`std.task`](/api/std.task) | Checksums and parallel sums |
+| [`std.path`](/api/std.path) | Take paths apart and join them |
+| [`std.fs`](/api/std.fs) | Copy, delete and check whole trees, read and replace files |
+| [`std.env`](/api/std.env) | Read settings from environment variables |
+| [`std.http`](/api/std.http) | Write a web server, or send a request without encryption |
+| [`std.https`](/api/std.https) | Fetch a file over HTTPS |
+| [`std.url`](/api/std.url) | Take addresses apart and encode their parts |
+| [`std.tls`](/api/std.tls) | The client side of TLS 1.3 |
+| [`std.tar`](/api/std.tar) | Read tar archives |
+| [`std.flate`](/api/std.flate) | Unpack gzip and DEFLATE data |
+| [`std.plan9`](/api/std.plan9) | Read and write files over the 9P protocol, and check the seal of a program |
+| [`std.crypto`](/api/std.crypto) | SHA-256, HMAC, checksums and safe comparison |
+| [`std.aead`](/api/std.aead) | Encrypt and check a message |
+| [`std.sha512`](/api/std.sha512) | SHA-384 and SHA-512 |
+| [`std.x25519`](/api/std.x25519) | Agree on a key with another machine |
+| [`std.x509`](/api/std.x509) | Read and check certificates |
+| [`std.ec`](/api/std.ec) | Check ECDSA signatures |
+| [`std.rsa`](/api/std.rsa) | Check RSA signatures |
+| [`std.bigmod`](/api/std.bigmod) | Arithmetic with very large numbers |
+| [`std.pqc`](/api/std.pqc) | Agree on a key with ML-KEM-768 |
+| [`std.mldsa`](/api/std.mldsa) | Sign and check with ML-DSA-65 |
+| [`std.factotum`](/api/std.factotum) | Keep secret keys in one place, and sign and seal with them |
+| [`std.math`](/api/std.math) | Exponentials, logarithms, angles and rounding |
+| [`std.sci`](/api/std.sci) | Statistics, signals and small vectors |
+| [`std.math3d`](/api/std.math3d) | Vectors, rotations and matrices |
+| [`std.space`](/api/std.space) | Positions that know their space |
+| [`std.keyframes`](/api/std.keyframes) | Values that change over time, and soft starts and stops |
+| [`std.scene`](/api/std.scene) | Describe a scene in layers |
+| [`std.selena`](/api/std.selena) | Compile shaders, run graphs of GPU passes, work on meshes, write images |
 
 Some functions need no module at all. `fs`, `net`, `io`, `os`, `proc`, `clock`, `str` and parts of `math` are built in, and `kuda api builtins` lists them.
 
@@ -91,19 +96,22 @@ A function that makes a text takes a buffer and gives back the part that it fill
 
 ### The result says how it can fail
 
-Three forms cover nearly all functions:
+Four forms cover nearly all functions:
 
 | Result | When | How to use it |
 | --- | --- | --- |
 | `?T` | There may be no answer, or the buffer is too short | `text.FindByte(line, 61) ?? line.len` |
 | `T ! Err` | The cause matters. Each cause has a name. | `?` passes it on, `match` handles each |
+| `!T` | The system refused, for example because a file is missing. The error is its number. | `?` passes it on, `.err` is the number |
 | `bool` | A question, or a write that did not fit | `if !list.Push(4) { ... }` |
 
-[Errors and recovery](/docs/errors-and-recovery) explains all three. A module that has been replaced in part keeps its old names. They still work, and `kuda check .` tells you the new one with `KD7018`.
+[Errors and recovery](/docs/errors-and-recovery) explains the first three. A module that has been replaced in part keeps its old names. They still work, and `kuda check .` tells you the new one with `KD7018`.
 
 ### Permissions are in the signature
 
-A function with `uses /net:rw` needs the same line in your function. All others only compute.
+A signature with `uses /net:rw` says that the function needs the network. One that takes random bytes from the system, such as `uuid.V4`, says `uses /rand:ro`. The functions without such a line only compute.
+
+The line of your `main` must name everything that the program reaches, in your code and in the library. If a right is missing there, the build stops with `KD4201` and names it. A private function of yours without a line passes its needs on to its callers. If you give a function other than `main` a line, the compiler does not find every entry that is missing in it. So read the line of `main` to know what a program can touch. [Capabilities](/docs/capabilities) lists the rights.
 
 ## Text and data formats
 
@@ -141,6 +149,27 @@ a &lt; b
 a3VkYQ==
 ```
 
+`Cut` splits at the first separator and gives both sides as a tuple. 61 is the character `=`.
+
+```kuda
+pkg main
+
+import std.text
+
+func main() uses /io/stdout:wo {
+    let (name, value) = text.Cut(b"port = 8080", 61) ?? (b"", b"")
+    println("{} is {}", text.TrimAscii(name), text.TrimAscii(value))
+}
+```
+
+```text
+port is 8080
+```
+
+`Splice` replaces one part of a text and `SpliceMany` several. `ParseUintList` reads numbers with a separator, such as `3,15,7`.
+
+For a short text with values in it you need no module: `format(space, "{name}-{id:04}")` writes into the buffer `space` and gives a `?str`. [The compiler's manual](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#build-a-text-in-a-buffer) has the rules.
+
 - Types: `SplitSpan`, `Parsed<T>`, `Edit`, `DecimalScan`, `Codepoint`, `StringBuilder`, `DecimalDigits`.
 - Errors of `NumberErr`: `Empty`, `BadDigit(usize)`, `Range`.
 - Errors of `Utf8Err`: `End`, `Truncated`, `Invalid`.
@@ -163,6 +192,7 @@ func SpliceMany(src: []u8, edits: []Edit, mut dst: []mut u8) -> ?usize
 func SplitNextStart(data: []u8, pos: usize, delim: u8) -> usize
 func SplitNextEnd(data: []u8, start: usize, delim: u8) -> usize
 func SplitNext(data: []u8, pos: usize, delim: u8) -> ?SplitSpan
+func Cut(data: []u8, delim: u8) -> ?([]u8, []u8)
 func ScanU64(data: []u8, limit: u64) -> DecimalScan
 func ParseUint(data: []u8) -> u64 ! NumberErr
 func ParseUintList(data: []u8, separator: u8, mut out: []mut u64) -> ?usize
@@ -282,7 +312,7 @@ func Field(data: []u8, key: []u8) -> JsonSpan ! (JsonErr | KeyErr)
 
 ### std.csv
 
-The separator is any ASCII character. 44 is the comma.
+The separator is a tab or any printable ASCII character but `"`. 44 is the comma.
 
 ```kuda
 pkg main
@@ -372,8 +402,9 @@ name is "kuda"
 done
 ```
 
-- Types: `TomlToken`, `Number`, `KeyPart`, `TomlReader`, `Container`, `TomlBuf`.
+- Types: `TomlToken`, `KeyPart`, `TomlReader`, `Container`, `TomlBuf`.
 - Values of `TomlKind`: `Eof`, `Table`, `ArrayTable`, `String`, `Integer`, `Float`, `Boolean`, `Array`, `Inline`, `DateTime`.
+- Values of `Number`: `Integer(i64)`, `Real(f64)`.
 - Values of `KeyKind`: `Implicit`, `Dotted`, `Table`, `ArrayTable`, `Value`.
 - Errors of `TomlErr`: `Syntax`, `Range`, `Duplicate`, `Depth`, `Capacity`, `Short`.
 - Constants: `MaxDepth` = 32.
@@ -495,6 +526,84 @@ func Decode(src: []u8, mut dst: []mut u8) -> usize ! Base64Err
 func EncodeURL(src: []u8, mut dst: []mut u8) -> usize ! Base64Err
 func EncodeURLRaw(src: []u8, mut dst: []mut u8) -> usize ! Base64Err
 func DecodeURL(src: []u8, mut dst: []mut u8) -> usize ! Base64Err
+```
+
+### std.hex
+
+Two digits stand for each byte. `Encode` writes small letters and `EncodeUpper` capital ones. `Decode` takes both. `EncodedLen` and `DecodedLen` say how large your buffer must be.
+
+```kuda
+pkg main
+
+import std.hex
+
+func main() uses /io/stdout:wo {
+    var space: [16]u8
+    let n = hex.Encode(b"Kuda", space) ?? 0
+    println("{}", space[0..n].as_str())
+
+    var back: [8]u8
+    match hex.Decode(b"4b75zz", back) {
+        Result.Ok(m) => println("{} bytes", m),
+        hex.HexErr.OddLength => println("a digit is missing"),
+        hex.HexErr.InvalidByte => println("not a hex digit"),
+        hex.HexErr.BufferTooSmall => println("buffer too small"),
+    }
+}
+```
+
+```text
+4b756461
+not a hex digit
+```
+
+- Errors of `HexErr`: `OddLength`, `InvalidByte`, `BufferTooSmall`.
+
+```text
+func EncodedLen(n: usize) -> usize
+func DecodedLen(n: usize) -> usize
+func Encode(src: []u8, mut dst: []mut u8) -> usize ! HexErr
+func EncodeUpper(src: []u8, mut dst: []mut u8) -> usize ! HexErr
+func Decode(src: []u8, mut dst: []mut u8) -> usize ! HexErr
+func IsValid(src: []u8) -> bool
+```
+
+### std.uuid
+
+A UUID is an id of 16 bytes that a program can make without asking anyone. `V4` makes a random one (version 4 of RFC 4122), so it needs `/rand:ro`. `Format` writes it as 36 characters, such as `9f1c2e4a-0b7d-4c55-8a3e-6d2f90b1c7e4`. `Parse` reads that form, with small or capital letters.
+
+```kuda
+pkg main
+
+import std.uuid
+
+func main() uses /rand:ro, /io/stdout:wo {
+    let id = uuid.V4()
+    guard id.err == 0 else {
+        return
+    }
+    var space: [36]u8
+    let n = uuid.Format(id.val, space) ?? 0
+    let same = uuid.Parse(space[0..n])
+    println("{} characters, same: {}", n, same.err == 0 && uuid.Equal(id.val, same.val))
+    println("{}", uuid.IsValid(b"not-an-id"))
+}
+```
+
+```text
+36 characters, same: true
+false
+```
+
+- Types: `Uuid`.
+- Errors of `UuidErr`: `InvalidLength`, `InvalidHex`, `InvalidDash`, `BufferTooSmall`.
+
+```text
+func V4() -> !Uuid uses /rand:ro
+func Format(u: Uuid, mut dst: []mut u8) -> usize ! UuidErr
+func Parse(s: []u8) -> Uuid ! UuidErr
+func IsValid(s: []u8) -> bool
+func Equal(a: Uuid, b: Uuid) -> bool
 ```
 
 ### std.wire
@@ -689,10 +798,35 @@ func BeforeExpiry(now: i64, expires: i64) -> bool
 
 You give each container its memory, so a full one says `false` and never grows in secret.
 
-The program at the top of this page uses a map and a list.
+The program at the top of this page uses a map and a list. `TableEach` calls a function for each entry of a map. A closure changes a local variable through a reference, as `sum` shows:
 
-- Types: `BitSet256`, `GenHandle`, `Slab64`, `TableKey`, `MapSlot<K, V>`, `Map<K, V>`, `Set<T>`, `OrderedMap<K, V>`, `SlabArena`, `ArenaBlock`, `Vec<T>`, `ArenaMap`, `TestingAllocator`, `Ring<T>`, `Deque<T>`, `GenIdx<T>`, `SlabSlot<T>`, `Slab<T>`, `SmallVec<T>`, `Heap<T>`, `List<T>`, `ArrayVec<T, const N: usize>`, `RingSegments<T>`, `Ring<T, const N: usize>`.
+```kuda
+pkg main
+
+import std.collections
+
+func main() uses /io/stdout:wo {
+    var slots: [8]collections.MapSlot<str, i64>
+    var stock: collections.Map<str, i64>
+    stock.Init(slots)
+    stock.Put("apples", 3)
+    stock.Put("pears", 4)
+    var total: i64 = 0
+    let sum = &mut total
+    collections.TableEach(&stock, |name: str, count: i64| {
+        *sum += count
+    })
+    println("{} pieces of fruit", total)
+}
+```
+
+```text
+7 pieces of fruit
+```
+
+- Types: `BitSet256`, `GenHandle`, `Slab64`, `MapSlot<K, V>`, `Map<K, V>`, `Set<T>`, `OrderedMap<K, V>`, `SlabArena`, `ArenaBlock`, `Vec<T>`, `ArenaMap`, `TestingAllocator`, `Ring<T>`, `Deque<T>`, `GenIdx<T>`, `SlabSlot<T>`, `Slab<T>`, `SmallVec<T>`, `Heap<T>`, `List<T>`, `ArrayVec<T, const N: usize>`, `RingSegments<T>`, `Ring<T, const N: usize>`.
 - More types: `BitSet<const N: usize>`, `SmallVec<T, const N: usize>`.
+- Traits: `TableKey`, for the keys of a map. Whole numbers and `str` have it, and an enum can get it with `impl`.
 - Errors of `ArenaErr`: `Ok`, `OutOfMemory`, `InvalidArg`, `Full`, `NotFound`, `LeakDetected`, `UnexpectedAlloc`.
 
 `ArenaVecU8`, `ArenaVecU32`, `ArenaVecI64`, `ArenaVecF32` and `ArenaVecF64` are other names for `Vec` with that type. Each has the functions of `Vec` under its own name, such as `ArenaVecU8Push`.
@@ -713,6 +847,7 @@ func SlabFree(s: &mut Slab64, h: GenHandle) -> bool
 func TableInit<K, V>(m: &mut Map<K, V>, mut slots: []mut MapSlot<K, V>)
 func TableFind<K, V>(m: &Map<K, V>, key: K) -> usize
 func TableGet<K, V>(m: &Map<K, V>, key: K) -> MapSlot<K, V>
+func TableEach<K, V>(m: &Map<K, V>, visit: &func(key: K, value: V))
 func TablePut<K, V>(m: &mut Map<K, V>, key: K, value: V) -> bool
 func TableDelete<K, V>(m: &mut Map<K, V>, key: K) -> bool
 type SetSlot<T> = MapSlot<T, u8>
@@ -895,6 +1030,24 @@ func main() uses /io/stdout:wo {
 12 Ada
 ```
 
+`SortWith` takes the order as a function or a closure, so you need no struct:
+
+```kuda
+pkg main
+
+import std.sort
+
+func main() uses /io/stdout:wo {
+    var words: [3]str = ["pear", "fig", "banana"]
+    sort.SortWith(words, |a: &str, b: &str| a.len < b.len)
+    println("{} {} {}", words[0], words[1], words[2])
+}
+```
+
+```text
+fig pear banana
+```
+
 - Types: `OrderU32`, `OrderI64`, `OrderU64`, `OrderF64`, `EqualRun`.
 - Old names: `BinarySearch` (use `Search`).
 
@@ -915,6 +1068,7 @@ func SortU32(mut a: []mut u32)
 func SortI64(mut a: []mut i64)
 func SortU64(mut a: []mut u64)
 func SortF64(mut a: []mut f64)
+func SortWith<T>(mut items: []mut T, less: &func(a: &T, b: &T) -> bool)
 ```
 
 ### std.core
@@ -972,7 +1126,7 @@ func ParFoldTreeSumF64(xs: []f64) -> f64
 
 ### std.path
 
-It works on the text of a path and opens nothing. `IsSafeRel` says whether a path from outside stays in its folder.
+It works on the text of a path and opens nothing. `IsSafeRel` says whether a path from outside stays in its folder. In a Windows program `ToSlash` turns each `\` of a path into `/`. On other platforms it changes nothing.
 
 ```kuda
 pkg main
@@ -1015,7 +1169,40 @@ func IsSafeRel(p: []u8) -> bool
 
 The built-in functions `fs.open_ro`, `fs.pread` and so on need no import. This module has the same short name and would hide them, so import it under another name: `import std.fs as files`.
 
-`ReadFileAll` reads a whole file into your buffer, and fails with error 28 if it does not fit. `WriteFileAtomic` writes a new file and then gives it the name, so a reader sees the old content or the new one. `TempDir` makes a new folder in `/tmp`.
+`ReadFileAll` reads a whole file into your buffer, and fails with error 28 if it does not fit. `ReadTrimmed` does the same and leaves out spaces and line ends around the text. `WriteFileAtomic` writes a new file and then gives it the name, so a reader sees the old content or the new one. `TempDir` makes a new folder in `/tmp`. `WriteFileAtomic` and `TempDir` need `/rand:ro`, because a part of the name is random.
+
+```kuda
+pkg main
+
+import std.fs as files
+
+func save(path: str) -> !void uses /fs:rw, /rand:ro, /io/stdout:wo {
+    files.EnsureDir("notes")?
+    let _saved = files.WriteFileAtomic(path, b"buy milk\n")?
+    let _more = files.AppendFile(path, b"call Ada\n")?
+    var space: [256]u8
+    println("{} bytes", files.FileSize(path)?)
+    println("{}", files.ReadTrimmed(path, space)?)
+    files.RemoveAll("notes")?
+    println("still there: {}", files.IsDir("notes"))
+}
+
+func main() uses /fs:rw, /rand:ro, /io/stdout:wo {
+    let r = save("notes/today.txt")
+    if r.err != 0 {
+        println("error {}", r.err)
+    }
+}
+```
+
+```text
+18 bytes
+buy milk
+call Ada
+still there: false
+```
+
+`EnsureDir` and `RemoveIfExists` also succeed when there is nothing to do. `IsDir`, `IsRegular` and `IsExecutable` give `false` when they cannot look at the path. [The compiler's manual](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#notes-on-single-libraries) says what each function does in detail.
 
 - Types: `DirEntry`, `DirIter`.
 - Values of `EntryKind`: `Unknown`, `File`, `Dir`, `Symlink`, `Other`.
@@ -1025,19 +1212,90 @@ func DirStart(it: &mut DirIter, raw: []u8)
 func DirNext(it: &mut DirIter) -> ?DirEntry
 func CopyFile(src: str, dst: str) -> !u64 uses /fs:rw
 func CopyExecutable(src: str, dst: str) -> !u64 uses /fs:rw
+func IsDir(path: str) -> bool uses /fs:ro
+func IsRegular(path: str) -> bool uses /fs:ro
+func IsExecutable(path: str) -> bool uses /fs:ro
+func FileSize(path: str) -> !u64 uses /fs:ro
+func EnsureDir(path: str) -> !void uses /fs:rw
+func RemoveIfExists(path: str) -> !void uses /fs:rw
+func CopyFilePreserveMode(src: str, dst: str) -> !u64 uses /fs:rw
 func RemoveAll(root: str) -> !void uses /fs:rw
 func CopyTree(src: str, dst: str) -> !void uses /fs:rw
 func Sha256File(path: str, mut hexOut: []mut u8) -> !usize uses /fs:ro
 func ReadFileAll(path: str, mut dst: []mut u8) -> !usize uses /fs:ro
+func ReadTrimmed(path: str, mut dst: []mut u8) -> ![]u8 uses /fs:ro
+func AppendFile(path: str, data: []u8) -> !usize uses /fs:rw
 func WriteFileAtomic(path: str, data: []u8) -> !usize uses /fs:rw, /rand:ro
 func TempDir(prefix: str, mut dst: []mut u8) -> !str uses /fs:rw, /rand:ro
+```
+
+### std.env
+
+Most functions take the name of a variable and the value to use when the variable is missing or cannot be read.
+
+```kuda
+pkg main
+
+import std.env
+
+func main() uses /env:ro, /io/stdout:wo {
+    println("port: {}", env.Uint("APP_PORT", 8080))
+    println("debug: {}", env.Bool("APP_DEBUG", false))
+    println("color: {}", env.GetOr("APP_COLOR", "blue"))
+}
+```
+
+Without these variables the program prints:
+
+```text
+port: 8080
+debug: false
+color: blue
+```
+
+`Bool` knows `1`, `true`, `yes` and `on`, and `0`, `false`, `no` and `off`, in small or capital letters. The functions with `Parse` in the name do the same with a text that you have already, and need no permission. If you build with `--tape`, name the variables with `--tape-env=APP_PORT,APP_DEBUG`, because the compiler cannot see which ones these functions read.
+
+```text
+func ParseBool(s: []u8, fallback: bool) -> bool
+func ParseInt(s: []u8, fallback: i64) -> i64
+func ParseUint(s: []u8, fallback: u64) -> u64
+func Get(name: str) -> str uses /env:ro
+func GetOr(name: str, fallback: str) -> str uses /env:ro
+func Has(name: str) -> bool uses /env:ro
+func Bool(name: str, fallback: bool) -> bool uses /env:ro
+func Int(name: str, fallback: i64) -> i64 uses /env:ro
+func Uint(name: str, fallback: u64) -> u64 uses /env:ro
 ```
 
 ### std.http
 
 [Web servers and pages](/docs/web-and-kdm) builds a server with it.
 
-- Types: `Message`, `ByteSpan`, `Request`, `Response`, `ChunkWriter`, `Listener`, `Deadline`, `Reader`, `FileTransfer`.
+`Do` sends a request over HTTP/1.1 and reads the whole answer into your buffer, for example from a service on the same machine. It does not encrypt: use [std.https](#stdhttps) for that.
+
+```kuda
+pkg main
+
+import std.http
+
+var answer: [65536]u8
+
+func main() uses /net:rw, /io/stdout:wo {
+    match http.Do("127.0.0.1:8080", b"GET", b"/health", b"", b"", answer, 2000) {
+        Result.Ok(r) => println("{} {}", r.status, r.body),
+        http.ReceiveErr.Timeout => println("no answer in 2 seconds"),
+        http.ReceiveErr.TooLarge => println("more than 64 KiB"),
+        http.ReceiveErr.Closed => println("the server closed the connection"),
+        .Errno(code) => println("error {}", code),
+    }
+}
+```
+
+`DoToFile` writes the body of the answer into a file.
+
+A server sends a file of any size with `SendFileStream`. `BeginFile` and `PumpFile` send it in parts, so the program can do other work between two parts, and they also answer a request for one range of bytes. [The compiler's manual](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#notes-on-single-libraries) and [the guide to sending a file](https://github.com/odvcencio/kuda/blob/main/docs/PACKAGES_AND_STDLIB.md#send-a-file-over-http) have the details.
+
+- Types: `Message`, `ByteSpan`, `Request`, `Response`, `ChunkWriter`, `Listener`, `Deadline`, `Reader`, `FileTransfer`, `ClientResp`.
 - Values of `Method`: `Unknown`, `Get`, `Post`, `Put`, `Delete`, `Head`, `Options`, `Patch`.
 - Errors of `RequestErr`: `Malformed`, `Incomplete`.
 - Errors of `ReceiveErr`: `Closed`, `Timeout`, `TooLarge`.
@@ -1057,11 +1315,14 @@ func SafeValue(v: []u8) -> bool
 func StatusText(code: usize) -> []u8
 func EscapeHTML(mut out: []mut u8, pos: usize, src: []u8) -> usize
 func StripQuery(target: []u8) -> []u8
+func QueryString(target: []u8) -> []u8
 func Param1(prefix: []u8, path: []u8) -> ?[]u8
 func Param2First(prefix: []u8, path: []u8) -> ?[]u8
 func Param2Second(prefix: []u8, path: []u8) -> ?[]u8
 func Range(value: []u8, size: usize) -> ByteSpan ! RangeErr
 func Header(src: []u8, headersOff: usize, key: []u8) -> []u8
+func RequestHeader(wire: []u8, hdrEnd: usize, name: []u8) -> ?[]u8
+func BearerToken(wire: []u8, hdrEnd: usize) -> ?[]u8
 func AcceptsEncoding(src: []u8, headersOff: usize, enc: []u8) -> bool
 func Cookie(cookieHeader: []u8, name: []u8) -> ?[]u8
 func QueryValue(target: []u8, key: []u8, mut out: []mut u8) -> []u8 ! FieldErr
@@ -1096,6 +1357,9 @@ func Head(mut out: []mut u8, code: usize, extraSecurity: []u8) -> usize
 func SendBytes(fd: i32, status: usize, mime: []u8, extraHeaders: []u8, body: []u8) -> bool uses /net:rw
 func SendPlain(fd: i32, status: usize, extraHeaders: []u8, body: []u8) -> bool uses /net:rw
 func SendJSON(fd: i32, status: usize, extraHeaders: []u8, body: []u8) -> bool uses /net:rw
+func WriteJSON(fd: i32, status: usize, body: []u8) -> bool uses /net:rw
+func WriteText(fd: i32, status: usize, body: []u8) -> bool uses /net:rw
+func WriteNoContent(fd: i32) -> bool uses /net:rw
 func SendXML(fd: i32, status: usize, extraHeaders: []u8, body: []u8) -> bool uses /net:rw
 func SendRedirect(fd: i32, status: usize, location: []u8) -> bool uses /net:rw
 func SendNotModified(fd: i32, etag: []u8, cacheControl: []u8) -> bool uses /net:rw
@@ -1137,6 +1401,9 @@ func (res: &Response) StartStream(status: usize, mime: []u8, extraHeaders: []u8)
 func (res: &Response) StartHTML(status: usize, extraHeaders: []u8) -> bool uses /net:rw
 func (res: &Response) Writer() -> ChunkWriter
 func (res: &Response) StreamFile(path: str, mime: []u8, extraHeaders: []u8) -> bool uses /net:rw, /fs:ro
+func ResponseHeader(wire: []u8, hdrEnd: usize, name: []u8) -> ?[]u8
+func Do(addr: str, method: []u8, path: []u8, extraHeaders: []u8, reqBody: []u8, mut respBuf: []mut u8, timeoutMs: i32) -> ClientResp ! (ReceiveErr | Errno) uses /net:rw
+func DoToFile(addr: str, method: []u8, path: []u8, extraHeaders: []u8, reqBody: []u8, outPath: str, mut hdrBuf: []mut u8, timeoutMs: i32) -> ClientResp ! (ReceiveErr | Errno) uses /net:rw, /fs:rw
 func Bind(addr: str) -> !Listener uses /net:rw
 func (l: &Listener) AcceptClient(timeoutMs: i32) -> i32 ! (AcceptErr | Errno) uses /net:rw
 func (l: &Listener) LocalPort() -> !u16 uses /net:rw
@@ -1154,8 +1421,10 @@ pkg main
 
 import std.https
 
+// About 80 KB, so it is a package variable.
+var client: https.Client
+
 func main() uses /net:rw, /fs:ro, /clock:ro, /rand:ro, /io/stdout:wo {
-    var client: https.Client
     let status = https.Get(&mut client, b"https://example.com/")
     if status.err != 0 {
         println("{}", https.Reason(status))
@@ -1172,6 +1441,8 @@ func main() uses /net:rw, /fs:ro, /clock:ro, /rand:ro, /io/stdout:wo {
     https.Close(&mut client)
 }
 ```
+
+`Get` fails for every status but 200. `Do` sends another method, headers and a body, and gives you the status, whatever it is. [The compiler's manual](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#fetch-a-file-over-https) lists what the client checks and what it does not support.
 
 - Types: `Client`, `Addresses`, `Request`, `Head`.
 - Values of `Part`: `Closed`, `Length`, `Chunks`, `UntilEnd`, `Done`.
@@ -1229,7 +1500,7 @@ func PercentDecode(src: []u8, mut dst: []mut u8) -> usize ! UrlErr
 
 ### std.tls
 
-`std.https` uses it. It has one key exchange, X25519, and one cipher suite, `TLS_CHACHA20_POLY1305_SHA256`. It has no earlier version, no session resumption, no early data and no client certificate. Nothing turns off the check of the certificate.
+`std.https` uses it. It has two key exchanges: X25519MLKEM768, which is meant to resist quantum computers too, and X25519. `Connect` offers both and prefers the first. `ConnectHybrid` offers only the first, so a server without it is refused. `IsPostQuantum` is `true` when the connection uses the first, and `NegotiatedGroup` gives the number of the method. There is one cipher suite, `TLS_CHACHA20_POLY1305_SHA256`. The module has no earlier version of TLS, no session resumption, no early data and no client certificate. Nothing turns off the check of the certificate.
 
 :::warning
 Nobody outside this project has reviewed this code.
@@ -1238,6 +1509,7 @@ Nobody outside this project has reviewed this code.
 - Types: `Keys`, `Conn`, `Writer`, `Reader`.
 - Values of `Phase`: `Idle`, `Hello`, `Extensions`, `Certificates`, `Proof`, `Finish`, `Open`, `Closed`, `Failed`.
 - Errors of `TlsErr`: `Random`, `Host`, `Truncated`, `Record`, `BadRecord`, `Message`, `Unexpected`, `Version`, `CipherSuite`, `Retry`, `KeyShare`, `Extension`, `Scheme`, `BadSignature`, `BadFinished`, `NoCertificate`, `ClientCertificate`, `TooLarge`, `Alert(u8)`.
+- Constants: `GROUP_X25519` = 29, `GROUP_X25519_MLKEM768` = 4588.
 
 ```text
 func HkdfExtract(salt: []u8, secret: []u8, out: []mut u8) -> bool
@@ -1250,12 +1522,16 @@ func RecordNonce(iv: []u8, sequence: u64, out: []mut u8)
 func Pending(c: &Conn) -> []u8
 func Sent(c: &mut Conn)
 func Start(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []u8, private: []u8) -> void ! TlsErr
+func StartHybrid(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []u8, x25519Sk: []u8, mlkemD: []u8, mlkemZ: []u8, allowFallback: bool) -> void ! TlsErr
 func Clear(c: &mut Conn)
 func Take(c: &mut Conn, record: []u8) -> void ! (TlsErr | x509.CertErr)
 func Data(c: &mut Conn, out: []mut u8) -> usize
 func IsOpen(c: &Conn) -> bool
-func Random(out: []mut u8) -> void ! TlsErr
+func NegotiatedGroup(c: &Conn) -> usize
+func IsPostQuantum(c: &Conn) -> bool
+func Random(out: []mut u8) -> void ! TlsErr uses /rand:ro
 func Connect(c: &mut Conn, fd: i32, host: []u8, roots: []u8, ms: u32) -> void ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /fs:ro, /clock:ro, /rand:ro
+func ConnectHybrid(c: &mut Conn, fd: i32, host: []u8, roots: []u8, ms: u32) -> void ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /fs:ro, /clock:ro, /rand:ro
 func Read(c: &mut Conn, fd: i32, out: []mut u8) -> usize ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /clock:ro
 func Write(c: &mut Conn, fd: i32, data: []u8) -> void ! (TlsErr | Errno) uses /net:rw, /clock:ro
 func Close(c: &mut Conn, fd: i32) uses /net:rw, /clock:ro
@@ -1304,15 +1580,134 @@ func Reason(r: usize ! FlateErr) -> str
 
 ### std.plan9
 
-9P is the file protocol of the operating system Plan 9.
+9P is the file protocol of the operating system Plan 9. This module speaks 9P2000.L, the form that Linux uses. Each message is a frame with its size, its type, a tag and its fields. The answer carries the tag of its request.
 
-- Types: `P9Header`, `P9Qid`.
+```kuda
+pkg main
+
+import std.plan9
+
+func main() -> !void uses /io/stdout:wo {
+    // From file 1 to docs/readme.md. The server is to call the result 2.
+    var space: [128]u8
+    let n = plan9.EncodeTwalk(space, 7, 1, 2, ["docs", "readme.md"])?
+    let frame = space[0..n]
+    let head = plan9.ParseHeader(frame)?
+    let walk = plan9.DecodeTwalk(frame)?
+    println("{} bytes, tag {}, walk: {}", n, head.tag, head.msg_type == plan9.P9_TWALK)
+    for i in 0..walk.nwname {
+        println("{}", plan9.WalkName(frame, &walk, i))
+    }
+}
+```
+
+```text
+34 bytes, tag 7, walk: true
+docs
+readme.md
+```
+
+A name with `T`, such as `EncodeTwalk`, is for a request, and one with `R` is for the answer. `Encode...` gives back the length of the frame. The error is 28 (`P9_ERR_NOSPC`) if your buffer is too short. `Decode...` gives error 22 (`P9_EINVAL`) for a frame of another type or with a wrong length.
+
+A client calls `ClientDial` with `host:port` or `unix:/path`, then `ClientHandshake`. After that, `ClientReadFile` and `ClientWriteFile` move a file. `ClientWriteFile` empties the file first and does not create a new one. All times are in milliseconds. The connection is not encrypted.
+
+A server can keep its open files in a `FidTable`. It has room for 64 files with paths of up to 256 bytes, and `FidInit` prepares it.
+
+`VerifyElfSeal` reads a program that `kuda build --seal` made. If `Valid` is true, the record in the file has the right form, and its checksum fits the program. The other fields then say what the program may do, for example `Network`. Your buffer gets the record as JSON. `SEAL_LIMIT` bytes are always enough. The checksum finds damage. It does not tell you who built the program, because whoever changes a program can write a new checksum. [Seal a program](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#seal-a-program) describes the seal.
+
+The module also declares three capabilities, `ClockTree`, `FsTree` and `NetTree`.
+
+- Types: `P9Header`, `P9Qid`, `VersionMsg`, `AttachReq`, `WalkReq`, `WalkResp`, `LopenReq`, `RlopenResp`, `GetattrReq`, `Attr`, `ReadReq`, `WriteReq`, `ReaddirReq`, `Dirent`, `FidEntry`, `FidTable`, `SealInfo`, `Client`.
 - Values of `OpenMode`: `Read`, `Write`, `RdWr`, `Append`.
 - Constants: `MOUNT_REPL` = 1, `MOUNT_BEFORE` = 2, `MOUNT_AFTER` = 4, `MOUNT_READONLY` = 8, `P9_TVERSION` = 100, `P9_TATTACH` = 104, `P9_TWALK` = 110, `P9_TLOPEN` = 12, `P9_TREAD` = 116, `P9_TWRITE` = 118, `P9_TCLUNK` = 120, `P9_QTFILE` = 0, `P9_QTDIR` = 128.
+- More constants, for the other messages: `P9_RLERROR` = 7, `P9_TSTATFS` = 8, `P9_RSTATFS` = 9, `P9_RLOPEN` = 13, `P9_TGETATTR` = 24, `P9_RGETATTR` = 25, `P9_TREADDIR` = 40, `P9_RREADDIR` = 41, `P9_RVERSION` = 101, `P9_RATTACH` = 105, `P9_TFLUSH` = 108, `P9_RFLUSH` = 109, `P9_RWALK` = 111, `P9_RREAD` = 117, `P9_RWRITE` = 119, `P9_RCLUNK` = 121.
+- More constants, for fields: `P9_PROTO_9P2000L` = `9P2000.L`, `P9_NOTAG` = 65535, `P9_NOFID` = 4294967295, `P9_DOTL_RDONLY` = 0, `P9_DOTL_WRONLY` = 1, `P9_DOTL_RDWR` = 2, `P9_DOTL_CREATE` = 64, `P9_DOTL_TRUNC` = 512, `P9_DOTL_APPEND` = 1024, `P9_GETATTR_BASIC` = 2047, `P9_S_IFDIR` = 16384, `P9_S_IFREG` = 32768, `P9_DT_DIR` = 4, `P9_DT_REG` = 8.
+- More constants, for error numbers: `P9_ENOENT` = 2, `P9_EIO` = 5, `P9_EBADF` = 9, `P9_EACCES` = 13, `P9_EEXIST` = 17, `P9_ENOTDIR` = 20, `P9_EISDIR` = 21, `P9_EINVAL` = 22, `P9_EROFS` = 30, `P9_ENOSYS` = 38, `P9_ERR_NOSPC` = 28, `P9_ERR_MSGSIZE` = 90, `P9_ERR_PROTONOSUPPORT` = 93, `P9_ERR_CONNRESET` = 104, `P9_ERR_TIMEDOUT` = 110.
+- More constants, for sizes: `P9_HDR_SIZE` = 7, `P9_QID_SIZE` = 13, `P9_RGETATTR_PAYLOAD_SIZE` = 153, `P9_MAX_WALK_NAMES` = 16, `P9_FID_SLOTS` = 64, `P9_FID_PATH_MAX` = 256, `P9_DEFAULT_MSIZE` = 65536, `P9_CLIENT_BUF_SIZE` = 4096, `P9_CLIENT_IO_SIZE` = 16384, `SEAL_LIMIT` = 65536, `SEAL_MIN_LOAD_END` = 232, `SEAL_MAX_SCOPES` = 16.
 
 ```text
 func P9IsDir(qid: P9Qid) -> bool
 func P9ModeAllowsWrite(mode: OpenMode) -> bool
+func PutU16(mut dst: []mut u8, off: usize, val: u16) -> !usize
+func PutU32(mut dst: []mut u8, off: usize, val: u32) -> !usize
+func PutU64(mut dst: []mut u8, off: usize, val: u64) -> !usize
+func PutStr(mut dst: []mut u8, off: usize, s: []u8) -> !usize
+func PutQid(mut dst: []mut u8, off: usize, qid: P9Qid) -> !usize
+func GetU16(src: []u8, off: usize, out: &mut usize) -> !u16
+func GetU32(src: []u8, off: usize, out: &mut usize) -> !u32
+func GetU64(src: []u8, off: usize, out: &mut usize) -> !u64
+func GetStr(src: []u8, off: usize, out: &mut usize) -> ![]u8
+func GetQid(src: []u8, off: usize, out: &mut usize) -> !P9Qid
+func FinishFrame(mut dst: []mut u8, total: usize) -> !usize
+func ParseHeader(frame: []u8) -> !P9Header
+func VersionBytes(frame: []u8, msg: &VersionMsg) -> []u8
+func EncodeTversion(mut dst: []mut u8, tag: u16, msize: u32, version: []u8) -> !usize
+func EncodeRversion(mut dst: []mut u8, tag: u16, msize: u32, version: []u8) -> !usize
+func DecodeVersion(frame: []u8) -> !VersionMsg
+func AttachUname(frame: []u8, req: &AttachReq) -> []u8
+func AttachAname(frame: []u8, req: &AttachReq) -> []u8
+func EncodeTattach(mut dst: []mut u8, tag: u16, fid: u32, afid: u32, uname: []u8, aname: []u8, n_uname: u32) -> !usize
+func DecodeTattach(frame: []u8) -> !AttachReq
+func EncodeRattach(mut dst: []mut u8, tag: u16, qid: P9Qid) -> !usize
+func DecodeRattach(frame: []u8) -> !P9Qid
+func WalkName(frame: []u8, req: &WalkReq, idx: usize) -> []u8
+func EncodeTwalk(mut dst: []mut u8, tag: u16, fid: u32, newfid: u32, names: []str) -> !usize
+func DecodeTwalk(frame: []u8) -> !WalkReq
+func EncodeRwalk(mut dst: []mut u8, tag: u16, qids: []P9Qid) -> !usize
+func DecodeRwalk(frame: []u8) -> !WalkResp
+func EncodeTlopen(mut dst: []mut u8, tag: u16, fid: u32, flags: u32) -> !usize
+func DecodeTlopen(frame: []u8) -> !LopenReq
+func EncodeRlopen(mut dst: []mut u8, tag: u16, qid: P9Qid, iounit: u32) -> !usize
+func DecodeRlopen(frame: []u8) -> !RlopenResp
+func EncodeTgetattr(mut dst: []mut u8, tag: u16, fid: u32, request_mask: u64) -> !usize
+func DecodeTgetattr(frame: []u8) -> !GetattrReq
+func EncodeRgetattr(mut dst: []mut u8, tag: u16, attr: &Attr) -> !usize
+func DecodeRgetattr(frame: []u8) -> !Attr
+func EncodeTread(mut dst: []mut u8, tag: u16, fid: u32, offset: u64, count: u32) -> !usize
+func DecodeTread(frame: []u8) -> !ReadReq
+func EncodeRread(mut dst: []mut u8, tag: u16, data: []u8) -> !usize
+func DecodeRread(frame: []u8) -> ![]u8
+func WriteData(frame: []u8, req: &WriteReq) -> []u8
+func EncodeTwrite(mut dst: []mut u8, tag: u16, fid: u32, offset: u64, data: []u8) -> !usize
+func DecodeTwrite(frame: []u8) -> !WriteReq
+func EncodeRwrite(mut dst: []mut u8, tag: u16, count: u32) -> !usize
+func DecodeRwrite(frame: []u8) -> !u32
+func EncodeTreaddir(mut dst: []mut u8, tag: u16, fid: u32, offset: u64, count: u32) -> !usize
+func DecodeTreaddir(frame: []u8) -> !ReaddirReq
+func EncodeRreaddir(mut dst: []mut u8, tag: u16, data: []u8) -> !usize
+func DecodeRreaddir(frame: []u8) -> ![]u8
+func DirentName(buf: []u8, ent: &Dirent) -> []u8
+func AppendDirent(mut dst: []mut u8, off: usize, qid: P9Qid, next_offset: u64, dtype: u8, name: []u8) -> !usize
+func ReadDirent(src: []u8, off: usize, out: &mut usize) -> !Dirent
+func EncodeTclunk(mut dst: []mut u8, tag: u16, fid: u32) -> !usize
+func DecodeTclunk(frame: []u8) -> !u32
+func EncodeRclunk(mut dst: []mut u8, tag: u16) -> !usize
+func EncodeTflush(mut dst: []mut u8, tag: u16, oldtag: u16) -> !usize
+func DecodeTflush(frame: []u8) -> !u16
+func EncodeRflush(mut dst: []mut u8, tag: u16) -> !usize
+func EncodeRlerror(mut dst: []mut u8, tag: u16, ecode: u32) -> !usize
+func DecodeRlerror(frame: []u8) -> !u32
+func FidInit(tbl: &mut FidTable)
+func FidFind(tbl: &FidTable, fid: u32) -> ?usize
+func FidInsert(tbl: &mut FidTable, fid: u32, qid: P9Qid, kind: u8, node_id: u64, path: []u8) -> !usize
+func FidClone(tbl: &mut FidTable, old_fid: u32, new_fid: u32) -> !usize
+func FidRemove(tbl: &mut FidTable, fid: u32) -> bool
+func FidPath(tbl: &FidTable, slot: usize) -> []u8
+func VerifyElfSeal(path: str, mut manifest_out: []mut u8, mut out_len: &mut usize) -> !SealInfo uses /fs:ro
+func ReadFrame(fd: i32, mut buf: []mut u8, timeout_ms: u32) -> !usize uses /net:rw, /clock:ro
+func WriteFrame(fd: i32, frame: []u8, timeout_ms: u32) -> !void uses /net:rw, /clock:ro
+func ClientDial(addr: str, timeout_ms: u32) -> !Client uses /net:rw, /clock:ro
+func ClientClose(c: &mut Client) uses /net:rw, /clock:ro
+func ClientHandshake(c: &mut Client, msize: u32, uname: []u8, aname: []u8, timeout_ms: u32) -> !P9Qid uses /net:rw, /clock:ro
+func ClientWalk(c: &mut Client, start_fid: u32, names: []str, timeout_ms: u32) -> !u32 uses /net:rw, /clock:ro
+func ClientOpen(c: &mut Client, fid: u32, mode: u32, timeout_ms: u32) -> !RlopenResp uses /net:rw, /clock:ro
+func ClientGetattr(c: &mut Client, fid: u32, mask: u64, timeout_ms: u32) -> !Attr uses /net:rw, /clock:ro
+func ClientRead(c: &mut Client, fid: u32, offset: u64, mut out: []mut u8, timeout_ms: u32) -> !usize uses /net:rw, /clock:ro
+func ClientWrite(c: &mut Client, fid: u32, offset: u64, data: []u8, timeout_ms: u32) -> !u32 uses /net:rw, /clock:ro
+func ClientReaddir(c: &mut Client, fid: u32, offset: u64, mut out: []mut u8, timeout_ms: u32) -> !usize uses /net:rw, /clock:ro
+func ClientClunk(c: &mut Client, fid: u32, timeout_ms: u32) -> !void uses /net:rw, /clock:ro
+func ClientReadFile(c: &mut Client, path: str, mut out: []mut u8, timeout_ms: u32) -> !usize uses /net:rw, /clock:ro
+func ClientWriteFile(c: &mut Client, path: str, data: []u8, timeout_ms: u32) -> !usize uses /net:rw, /clock:ro
 ```
 
 ## Security
@@ -1498,6 +1893,39 @@ func Set(m: &mut Modulus, b: []u8) -> bool
 
 Two machines agree on a key with ML-KEM-768 (FIPS 203), a method that is meant to resist quantum computers. One side makes a pair of keys with `MlKem768KeyGen`, the other side calls `MlKem768Encaps` with the public one, and `MlKem768Decaps` gives the first side the same secret. The functions with `X25519MlKem768` in the name add the older X25519 method. The module also has SHA3, SHAKE, choices without a branch, and intervals.
 
+```kuda
+pkg main
+
+import std.pqc
+
+var public: [pqc.MLKEM768_PK_BYTES]u8
+var private: [pqc.MLKEM768_SK_BYTES]u8
+var sealed: [pqc.MLKEM768_CT_BYTES]u8
+
+func main() uses /rand:ro, /io/stdout:wo {
+    var ours: [32]u8
+    var theirs: [32]u8
+    // One side makes the keys and sends `public`.
+    if !pqc.MlKem768KeyGen(public, private) {
+        return
+    }
+    // The other side makes a secret and sends `sealed`.
+    if !pqc.MlKem768Encaps(public, sealed, theirs) {
+        return
+    }
+    if !pqc.MlKem768Decaps(private, sealed, ours) {
+        return
+    }
+    println("{} bytes sent, same secret: {}", sealed.len, ours[..] == theirs[..])
+}
+```
+
+```text
+1088 bytes sent, same secret: true
+```
+
+The functions give `false` for a wrong length or a key that is not valid.
+
 :::warning
 Nobody has measured that these functions take the same time for each secret. Do not rely on them for secret keys.
 :::
@@ -1540,6 +1968,123 @@ func IvF64Add(a: IntervalF64, b: IntervalF64) -> IntervalF64
 func IvF64Sub(a: IntervalF64, b: IntervalF64) -> IntervalF64
 func IvF64Mul(a: IntervalF64, b: IntervalF64) -> IntervalF64
 func IvF64Contains(iv: IntervalF64, x: f64) -> bool
+```
+
+### std.mldsa
+
+Signatures with ML-DSA-65 (FIPS 204), a method that is meant to resist quantum computers. The secret key signs, and everyone with the public key can check. The third argument is a context of at most 255 bytes, so a signature for one purpose does not count for another one.
+
+```kuda
+pkg main
+
+import std.mldsa
+
+var public: [mldsa.MLDSA65_PK_BYTES]u8
+var secret: [mldsa.MLDSA65_SK_BYTES]u8
+var signature: [mldsa.MLDSA65_SIG_BYTES]u8
+
+func main() uses /rand:ro, /io/stdout:wo {
+    if !mldsa.MlDsa65KeyGen(public, secret) {
+        return
+    }
+    if !mldsa.MlDsa65Sign(secret, b"version 1.2", b"releases", signature) {
+        return
+    }
+    println("{}", mldsa.MlDsa65Verify(public, b"version 1.2", b"releases", signature))
+    println("{}", mldsa.MlDsa65Verify(public, b"version 1.3", b"releases", signature))
+}
+```
+
+```text
+true
+false
+```
+
+A public key has 1,952 bytes, a secret key 4,032 and a signature 3,309. `MlDsa65SignDeterministic` takes no random bytes and gives the same signature each time.
+
+:::warning
+Nobody has measured that signing takes the same time for each key. Do not rely on it for secret keys.
+:::
+
+- Constants: `MLDSA65_PK_BYTES` = 1952, `MLDSA65_SK_BYTES` = 4032, `MLDSA65_SIG_BYTES` = 3309, `MLDSA65_SEED_BYTES` = 32, `MLDSA65_RND_BYTES` = 32.
+
+```text
+func Ntt256(mut r: []mut i32)
+func InvNtt256(mut r: []mut i32)
+func MlDsa65KeyGenInternal(xi: []u8, mut pk_out: []mut u8, mut sk_out: []mut u8) -> bool
+func MlDsa65KeyGen(mut pk_out: []mut u8, mut sk_out: []mut u8) -> bool uses /rand:ro
+func MlDsa65SignInternal(sk: []u8, msg: []u8, rnd: []u8, mut sig_out: []mut u8) -> bool
+func MlDsa65SignDeterministic(sk: []u8, msg: []u8, ctx: []u8, mut sig_out: []mut u8) -> bool
+func MlDsa65Sign(sk: []u8, msg: []u8, ctx: []u8, mut sig_out: []mut u8) -> bool uses /rand:ro
+func MlDsa65VerifyInternal(pk: []u8, msg: []u8, sig: []u8) -> bool
+func MlDsa65Verify(pk: []u8, msg: []u8, ctx: []u8, sig: []u8) -> bool
+```
+
+### std.factotum
+
+A vault keeps secret keys in one place, so the rest of a program can use a key and never hold it. A `Vault` has room for 32 keys of at most 256 bytes each. It signs with HMAC-SHA256 and seals with ChaCha20-Poly1305. Its list shows the name, the kind and the SHA-256 of each key, and not the key.
+
+```kuda
+pkg main
+
+import std.factotum
+
+func main() -> !i32 uses /io/stdout:wo {
+    var v: factotum.Vault
+    factotum.VaultInit(&mut v)
+    factotum.VaultPut(&mut v, "webhook", "prod", factotum.KEY_HMAC, b"a secret of the service")?
+    var sig: [64]u8
+    let n = factotum.VaultSignHMAC(&v, "webhook", b"order 42", sig)?
+    println("{} hex digits", n)
+    println("{}", factotum.VaultVerifyHMAC(&v, "webhook", b"order 42", sig[..])?)
+    println("{}", factotum.VaultVerifyHMAC(&v, "webhook", b"order 43", sig[..])?)
+    var list: [512]u8
+    let m = factotum.VaultListKeysJSON(&v, list)?
+    println("{}", list[0..m].as_str())
+    return 0
+}
+```
+
+```text
+64 hex digits
+true
+false
+[{"name":"webhook","namespace":"prod","kind":"hmac","key_sha256":"998ad57e9a8e90c6aacf3c086e3c7acfb0e38d85223e6172549595ff89257556"}]
+```
+
+One program can keep the vault for others. `ServeConn` serves it as files of the 9P2000.L protocol, and `ClientDialUnix` connects to it through a Unix socket. A client needs only `/factotum:ctl` and `/clock:ro`: no files, no network and no environment.
+
+:::note
+Read the [package reference](/api/std.factotum) for the declarations included in this build.
+:::
+
+- Types: `Vault`, `VaultSlot`, `ServerState`, `Client`.
+- Kinds of key: `KEY_HMAC`, `KEY_AEAD`, `KEY_OPAQUE`.
+
+```text
+func VaultInit(v: &mut Vault)
+func VaultPut(v: &mut Vault, name: str, namespace: str, kind: u8, key_bytes: []u8) -> !void
+func VaultDelete(v: &mut Vault, name: str) -> bool
+func VaultWipe(v: &mut Vault)
+func VaultCount(v: &Vault) -> usize
+func VaultListKeysJSON(v: &Vault, mut out: []mut u8) -> !usize
+func VaultSignHMAC(v: &Vault, name: str, msg: []u8, mut hex_out: []mut u8) -> !usize
+func VaultVerifyHMAC(v: &Vault, name: str, msg: []u8, expected_hex: []u8) -> !bool
+func VaultSealAEAD(v: &Vault, name: str, nonce: []u8, aad: []u8, plaintext: []u8, mut out: []mut u8) -> !usize
+func VaultOpenAEAD(v: &Vault, name: str, nonce: []u8, aad: []u8, sealed: []u8, mut out: []mut u8) -> !usize
+func VaultScrub(v: &Vault, mut buf: []mut u8) -> usize
+func VaultScrubInto(v: &Vault, src: []u8, mut out: []mut u8) -> !usize
+func ServerInit(st: &mut ServerState)
+func HandleFrame(v: &mut Vault, st: &mut ServerState, req: []u8, mut resp: []mut u8) -> !usize
+func ServeConn(v: &mut Vault, fd: i32, timeout_ms: u32) -> !void uses /net:rw, /clock:ro
+func ClientDialUnix(sock_path: str, timeout_ms: u32) -> !Client uses /factotum:ctl, /clock:ro
+func ClientDial(addr: str, timeout_ms: u32) -> !Client uses /factotum:ctl, /net:rw, /clock:ro
+func ClientClose(c: &mut Client) uses /factotum:ctl, /clock:ro
+func ClientListKeys(c: &mut Client, mut out: []mut u8, timeout_ms: u32) -> !usize uses /factotum:ctl, /clock:ro
+func ClientSignHMAC(c: &mut Client, name: str, msg: []u8, mut hex_out: []mut u8, timeout_ms: u32) -> !usize uses /factotum:ctl, /clock:ro
+func ClientVerifyHMAC(c: &mut Client, name: str, msg: []u8, expected_hex: []u8, timeout_ms: u32) -> !bool uses /factotum:ctl, /clock:ro
+func ClientSealAEAD(c: &mut Client, name: str, nonce: []u8, aad: []u8, plaintext: []u8, mut out: []mut u8, timeout_ms: u32) -> !usize uses /factotum:ctl, /clock:ro
+func ClientOpenAEAD(c: &mut Client, name: str, nonce: []u8, aad: []u8, sealed: []u8, mut out: []mut u8, timeout_ms: u32) -> !usize uses /factotum:ctl, /clock:ro
 ```
 
 ## Numbers and graphics
@@ -1810,7 +2355,63 @@ func (c: Color<Linear>) Over(d: Color<Linear>) -> Color<Linear>
 
 ### std.keyframes
 
-A list of points with straight lines between them, for animations and controls.
+A list of points with straight lines between them, for animations and controls. `Evaluate` gives the value at one moment. It divides by 100 here, because the values are percent. `cursor` remembers the place in the list, so the next call is quick.
+
+```kuda
+pkg main
+
+import std.keyframes
+
+func main() uses /io/stdout:wo {
+    // Loudness in percent: up in 24 frames, then down until frame 72.
+    let fade: [3]keyframes.Point = [
+        keyframes.Point.{ Frame: 0, Value: 0 },
+        keyframes.Point.{ Frame: 24, Value: 100 },
+        keyframes.Point.{ Frame: 72, Value: 50 },
+    ]
+    var cursor: usize = 0
+    for frame in 0..4 {
+        let at = frame * 24
+        println("frame {}: {:.2}", at, keyframes.Evaluate(fade, at as u64, 1, 100, &mut cursor))
+    }
+}
+```
+
+```text
+frame 0: 0.00
+frame 24: 1.00
+frame 48: 0.75
+frame 72: 0.50
+```
+
+Check a list once with `Valid`: the frames must grow and no value may be above `MaxValue`. `Simplify` leaves out points that hardly matter, and `Overlay` replaces a part of a list with another list.
+
+For a single movement you need no list. `CueProgress` says how much of it is done, from 0 to 1, and an `Ease...` function makes it start or stop softly:
+
+```kuda
+pkg main
+
+import std.keyframes
+
+func main() uses /io/stdout:wo {
+    var ms: i64 = 0
+    while ms <= 1000 {
+        let p = keyframes.CueProgress(ms, 0, 1000)
+        println("{} ms: {:.4}", ms, keyframes.EaseInOutCubic(p))
+        ms += 250
+    }
+}
+```
+
+```text
+0 ms: 0.0000
+250 ms: 0.0625
+500 ms: 0.5000
+750 ms: 0.9375
+1000 ms: 1.0000
+```
+
+`EaseCubicBezier` takes the four numbers of `cubic-bezier` in CSS. `SpringDamped` can swing past 1 before it settles there. `BeatPulse` is 1 on the beat and falls to 0 before the next one. `FrameToMs`, `BeatToMs` and their opposites convert times. Up to version 0.20.0, these functions were in `x.slides`, a module that is gone.
 
 - Types: `Point`.
 - Constants: `MaxValue` = 10000, `MaxRate` = 384000.
@@ -1822,11 +2423,25 @@ func SampleRatio(points: []Point, frame: usize, rate: u32, divisor: u32, cursor:
 func Simplify(points: []Point, tolerance: u32, mut dst: []mut Point) -> ?usize
 func Overlay(base: []Point, pass: []Point, fallback: u32, final: u32, mut dst: []mut Point) -> ?usize
 func OverlayMany(base: []Point, pass: []Point, starts: []usize, fallback: u32, final: u32, mut dst: []mut Point) -> ?usize
+func Clamp01(x: f64) -> f64
+func FrameToMs(frame: i64, fps: i64) -> i64
+func MsToFrame(ms: i64, fps: i64) -> i64
+func BeatToMs(beat: f64, bpm: f64) -> i64
+func MsToBeat(ms: i64, bpm: f64) -> f64
+func CueProgress(elapsed_ms: i64, delay_ms: i64, duration_ms: i64) -> f64
+func EaseLinear(t: f64) -> f64
+func EaseInCubic(t: f64) -> f64
+func EaseOutCubic(t: f64) -> f64
+func EaseInOutCubic(t: f64) -> f64
+func EaseCubicBezier(t: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64
+func EaseSteps(t: f64, steps: i64) -> f64
+func SpringDamped(t: f64, stiffness: f64, damping: f64) -> f64
+func BeatPulse(beat_phase: f64) -> f64
 ```
 
 ### std.scene
 
-[3D scenes](/docs/scene3d) has a sample.
+[Resolve an object from two layers](/docs/scene3d#build-a-scene-from-layers) and trace a value to its source. [`std.scene`](/api/std.scene) also reports which geometry, rendering and physics fields changed between two revisions.
 
 - Types: `Values`, `Weight`, `Edit`, `Layer`, `Origin`, `Result`, `WeightResult`.
 - Constants: `Asset` = 1, `Position` = 2, `Diameter` = 4, `Bore` = 8, `Height` = 16, `Grooves` = 32, `Tolerance` = 64, `Color` = 128, `Metallic` = 256, `Roughness` = 512, `Visible` = 1024, `Density` = 2048, `Collision` = 4096, `Dynamic` = 8192, `Reference` = 16384, `GeometryFields` = 125, `RenderFields` = 1920, `PhysicsFields` = 14336, `Ok` = 0, `InvalidLayer` = 1.
@@ -1845,21 +2460,89 @@ func Changes(before: &Result, after: &Result) -> u32
 
 ### std.selena
 
-Shaders, turned and lofted solids, sculpting, ray queries, curves, volumes and image files.
+[Build an interactive scene](/docs/scene3d#build-parallax), [compile a material](/api/std.selena#CompileShader) or [look up a mesh, lighting or export function](/api/std.selena). For a first image, this program writes four pixels to a PNG buffer.
+
+```kuda
+pkg main
+
+import std.selena
+
+func main() uses /io/stdout:wo {
+    // Four pixels in RGBA: red, green, blue and white.
+    let pixels: [16]u8 = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]
+    let options = selena.FilmOptions.{ depth: 8, alpha: true }
+    println("the file needs {} bytes", selena.PngSize(2, 2, options))
+    var file: [256]u8
+    let n = selena.EncodePngRGBA8(2, 2, pixels, file)
+    println("{} bytes written: {}", n, file[1..4])
+}
+```
+
+```text
+the file needs 159 bytes
+159 bytes written: PNG
+```
+
+| To do this | Begin with | Guide |
+| --- | --- | --- |
+| Compile a shader to WGSL and Metal | `CompileShader` | [3D scenes](/docs/scene3d) |
+| Run a graph of passes on a Mac | `CompileNativeGraph`, `RenderGraph`, `OpenGraph` | [Graphs](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_GRAPHS.md) |
+| Write PNG, animated PNG or OpenEXR | `EncodePng`, `EncodeApngFrameRGBA8`, `EncodeExr` | [Images](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_FILM.md) |
+| Write a 3D model to one file (GLB) | `EncodeGlb` | [Models](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_GLB.md) |
+| Shade metal, cloth and skin | `PBRDirect`, `PBRSheen`, `GGXReflection` | [Materials](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_PBR.md), [GGX](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_GGX.md) |
+| Send rays through a camera or into glass | `CameraRay`, `RefractRay`, `FresnelDielectric` | [Ray frames](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_RAY_FRAMES.md) |
+| Convert colors and map tones | `LinearToSRGB`, `ToneKhronosPBR` | [Color](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_COLOR.md) |
+| Sample lights and directions | `Sample2D`, `UniformDisk`, `UniformCone` | [Sampling](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_SAMPLING.md) |
+| Smooth a cage of quads | `LimitSurface` | [Limit surfaces](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_LIMITS.md) |
+
+`CompileNativeGraph` and `CheckGraphFrame` work on every platform. The functions that draw or open a window need a Mac with Apple Silicon and `/gpu:rw`, and those for windows `/window:rw` too. On other platforms they fail with `GraphUnsupported`. To run a graph in a browser, use [`kuda build --target=webgpu`](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_GRAPHS.md#open-a-graph-in-a-browser).
 
 - Types: `LoftPoint`, `LoftLayout`, `SolidMoments`, `SolidSum`, `TurnPoint`, `TurnLayout`, `TurnCurve`, `BakeView`, `BVHNode`, `BVHBox`, `BVHBin`, `BVHWork`, `BVHRay`, `BVHHit`, `DepthTarget`, `ExrLayout`, `FiberSample`, `Field`, `MicroEdge`, `MicroPatch`, `MicroSample`, `MicroView`, `MicroOptions`, `MicroMesh`, `PatchAxis`, `PatchStencil`, `PatchWeight`, `PatchSample`.
 - More types: `PatchFrame`, `SculptView`, `SurfaceSample`, `Pin`, `PlyCounts`, `Hit`, `Brush`, `Sculptor`, `CurveFrame`, `Strand`, `CurveOffset`, `Ribbon`, `Vec3`, `FreeFlight`, `PhaseSample`, `Volume`, `SimulationAdvance`.
+- Types for shaders and graphs: `ShaderOutput`, `GraphShader`, `GraphOutput`, `NativeGraph`, `GraphFrame`, `GraphBinding`, `GraphPacket`, `GraphSession`, `GraphUpdate`, `DisplayWindow`, `MeshPage`, `MeshPageInfo`, `MeshPages`.
+- Types for images, materials and surfaces: `FilmOptions`, `ApngOptions`, `VoronoiSample`, `DissolveMask`, `GGXSample`, `GlbTangent`, `GlbMesh`, `LimitCorner`, `LimitCrease`, `LimitSurface`, `LimitCoordinate`, `LimitDicer`, `LimitFace`, `PostUV`, `RefractSample`, `HemisphereSample`, `TexelRaster`, `UVSplit`.
 - Constants: `CommandBytes` = 20, `LoftBadCount` = 1, `LoftBadCoordinate` = 2, `LoftBadHeight` = 3, `LoftBadSection` = 4, `LoftFold` = 5, `LoftShortBuffer` = 6, `SolidBadCount` = 1, `SolidBadCoordinate` = 2, `SolidBadIndex` = 3, `SolidDegenerate` = 4, `SolidOpen` = 5, `SolidInverted` = 6, `SolidUnstable` = 7, `TurnBadCount` = 1, `TurnBadCoordinate` = 2, `TurnBadTolerance` = 3.
-- More constants: `TurnDegenerate` = 4, `TurnIntersection` = 5, `TurnBadAxis` = 6, `TurnShortBuffer` = 7, `TurnCurveLimit` = 8.
+- More constants: `TurnDegenerate` = 4, `TurnIntersection` = 5, `TurnBadAxis` = 6, `TurnShortBuffer` = 7, `TurnCurveLimit` = 8, `LimitValence` = 32, `LimitSharp` = 10.0.
+- Error numbers of `DispatchCompute`: `ComputeInvalid` = 1, `ComputeUnsupported` = 2, `ComputeDevice` = 3, `ComputeLibrary` = 4, `ComputePipeline` = 5, `ComputeBuffers` = 6, `ComputeEncode` = 7, `ComputeExecution` = 8. `ComputeMessage` gives the text of one.
+- Error numbers of the graph functions: `GraphInvalid` = 1, `GraphUnsupported` = 2, `GraphDevice` = 3, `GraphLibrary` = 4, `GraphPipeline` = 5, `GraphResources` = 6, `GraphEncode` = 7, `GraphExecution` = 8, `GraphBindings` = 9, `GraphMesh` = 10, `GraphExtent` = 11, `GraphIndirect` = 12, `GraphBusy` = 13, `GraphStale` = 14, `GraphPending` = 15, `GraphWindow` = 16. `GraphMessage` gives the text of one.
+- Ways to open a window: `WindowForeground` = 0, `WindowPassive` = 1, `WindowHidden` = 2, `WindowLockAspect` = 4.
 
 ```text
+func CompileNativeGraph(source: str, shaders: []GraphShader, mut data: []mut u8, native: &mut NativeGraph, out: &mut GraphOutput) -> bool
+func GraphDefaults(program: &NativeGraph, data: []u8, name: str, mut block: []mut u8) -> bool
+func GraphMessage(code: i32) -> str
+func CheckGraphFrame(program: &NativeGraph, data: []u8, frame: &GraphFrame, inputs: []GraphBinding, pixelBytes: usize, feedbackBytes: usize) -> i32
+func RenderGraphWithFeedback(program: &NativeGraph, data: []u8, frame: &GraphFrame, inputs: []GraphBinding, mut pixels: []mut u8, mut feedback: []mut u8) -> !void uses /gpu:rw
+func RenderGraph(program: &NativeGraph, data: []u8, frame: &GraphFrame, inputs: []GraphBinding, mut pixels: []mut u8) -> !void uses /gpu:rw
+func OpenGraph(program: &NativeGraph, data: []u8, frame: &GraphFrame, inputs: []GraphBinding, slots: usize, session: &mut GraphSession) -> i32 uses /gpu:rw
+func OpenWindowGraph(program: &NativeGraph, data: []u8, frame: &GraphFrame, inputs: []GraphBinding, slots: usize, window: usize, session: &mut GraphSession) -> i32 uses /gpu:rw, /window:rw
+func ResizeGraph(session: &GraphSession, width: usize, height: usize) -> i32 uses /gpu:rw
+func SubmitGraph(session: &GraphSession, updates: []GraphBinding) -> !usize uses /gpu:rw
+func PollGraph(session: &GraphSession, ticket: usize) -> i32 uses /gpu:rw
+func CollectGraph(session: &GraphSession, ticket: usize, mut pixels: []mut u8, mut feedback: []mut u8) -> i32 uses /gpu:rw
+func CloseGraph(session: &mut GraphSession) -> i32 uses /gpu:rw
 func LoftPlan(zUm: []i32, rings: []LoftPoint) -> LoftLayout
 func LoftMesh(zUm: []i32, rings: []LoftPoint, mut xyz: []mut f64, mut indices: []mut u32, mut normals: []mut f64) -> LoftLayout
 func SolidProperties(xyz: []f64, indices: []u32) -> SolidMoments
+func PackMeshPages(meshes: []MeshPage, slots: usize, baseVertices: usize, baseIndices: usize, mut dst: []mut u8) -> usize
+func MeshPageDirectoryBytes(header: []u8) -> usize
+func ReadMeshPages(directory: []u8, fileBytes: usize, out: &mut MeshPages) -> bool
+func CheckMeshPage(info: MeshPageInfo, payload: []u8) -> bool
+func CheckMeshPageChunk(info: MeshPageInfo, offset: usize, bytes: []u8, hash: &mut u32) -> bool
+func RebaseMeshPage(mut payload: []mut u8, vertices: usize, indices: usize, base: u32, hash: u32) -> bool
 func CompileShader(source: str, material: str, result: &mut ShaderOutput) -> bool
+func GraphSources(source: str, mut list: []mut GraphShader, result: &mut GraphOutput) -> usize
+func CompileGraph(source: str, shaders: []GraphShader, result: &mut GraphOutput) -> bool
+func ComputeMessage(code: i32) -> str
+func DispatchCompute(program: &ShaderOutput, inputs: [][]u8, mut output: []mut u8, items: usize, repeats: usize) -> !void uses /gpu:rw
 func TurnBezier(control: []TurnPoint, fitUm: u32, mut dst: []mut TurnPoint) -> TurnCurve
 func TurnPlan(profile: []TurnPoint, toleranceUm: u32) -> TurnLayout
 func TurnMesh(profile: []TurnPoint, toleranceUm: u32, mut xyz: []mut f64, mut indices: []mut u32, mut normals: []mut f64) -> TurnLayout
+func OpenGraphWindow(title: str, width: usize, height: usize) -> !DisplayWindow uses /window:rw, /gpu:rw
+func OpenGraphWindowMode(title: str, width: usize, height: usize, mode: usize) -> !DisplayWindow uses /window:rw, /gpu:rw
+func PollGraphWindow(w: &mut DisplayWindow) -> !void uses /window:rw
+func ResizeGraphWindow(w: &mut DisplayWindow, width: usize, height: usize) -> !void uses /window:rw
+func CloseGraphWindow(w: &mut DisplayWindow) -> !void uses /window:rw
 func BakeMap(side: usize, origin: Vec3, right: Vec3, up: Vec3, span: f64, rest: []Vec3, edited: []Vec3, normals: []Vec3, indices: []u32, mut data: []mut f32) -> bool
 func BuildBVH(points: []Vec3, indices: []u32, mut nodes: []mut BVHNode, mut order: []mut u32) -> usize
 func RefitBVH(points: []Vec3, indices: []u32, mut nodes: []mut BVHNode, order: []u32) -> bool
@@ -1867,6 +2550,15 @@ func PackBVHNodes(nodes: []BVHNode, mut dst: []mut u8) -> bool
 func PackBVHTriangles(points: []Vec3, indices: []u32, order: []u32, mut dst: []mut u8) -> bool
 func ClosestBVH(points: []Vec3, indices: []u32, nodes: []BVHNode, order: []u32, ray: BVHRay) -> BVHHit
 func AnyBVH(points: []Vec3, indices: []u32, nodes: []BVHNode, order: []u32, ray: BVHRay) -> bool
+func LinearToSRGB(rgb: Vec3) -> Vec3
+func SRGBToLinear(rgb: Vec3) -> Vec3
+func ToneACES(linearRgb: Vec3) -> Vec3
+func ToneReinhard(linearRgb: Vec3) -> Vec3
+func RGBToOklab(linearRgb: Vec3) -> Vec3
+func OklabToRGB(lab: Vec3) -> Vec3
+func ToneKhronosPBR(linearRgb: Vec3) -> Vec3
+func RGBToHSV(rgb: Vec3) -> Vec3
+func HSVToRGB(hsv: Vec3) -> Vec3
 func FitDepth(view: SculptView, targets: []DepthTarget, mut points: []mut Vec3, mut normals: []mut Vec3, indices: []u32, mask: []f64, tolerance: f64, mut scratch: []mut Vec3) -> bool
 func ExrSize(width: usize, height: usize, names: []str) -> usize
 func EncodeExr(width: usize, height: usize, names: []str, interleaved: []f32, mut dst: []mut u8) -> usize
@@ -1880,9 +2572,35 @@ func FieldSphere(q: Vec3, r: f64) -> Field
 func FieldCapsule(q: Vec3, a: Vec3, b: Vec3, r: f64) -> Field
 func FieldUnion(a: Field, b: Field, k: f64) -> Field
 func DeformNormal(n: Vec3, dx: Vec3, dy: Vec3, dz: Vec3) -> Vec3
+func PngSize(width: usize, height: usize, options: FilmOptions) -> usize
+func EncodePng(width: usize, height: usize, options: FilmOptions, interleaved: []f32, mut dst: []mut u8) -> usize
+func EncodePngRGBA8(width: usize, height: usize, rgba: []u8, mut dst: []mut u8) -> usize
+func ApngFrameSize(width: usize, height: usize, options: ApngOptions, frame: usize) -> usize
+func EncodeApngFrameRGBA8(width: usize, height: usize, options: ApngOptions, frame: usize, rgba: []u8, mut dst: []mut u8) -> usize
+func BumpNormal(normal: Vec3, gradient: Vec3) -> Vec3
 func FieldNoise(p: Vec3, seed: u32) -> Field
 func FieldFractal(p: Vec3, seed: u32, octaves: u32, lacunarity: f64, gain: f64, footprint: f64) -> Field
 func FieldRidged(p: Vec3, seed: u32, octaves: u32, lacunarity: f64, gain: f64, footprint: f64) -> Field
+func FieldCurl(p: Vec3, seed: u32, octaves: u32, lacunarity: f64, gain: f64, footprint: f64) -> Vec3
+func FieldWarp(p: Vec3, seed: u32, octaves: u32, lacunarity: f64, gain: f64, warpAmp: f64, footprint: f64) -> Field
+func FieldVoronoi(p: Vec3, seed: u32, jitter: f64) -> VoronoiSample
+func FieldDissolveMask(fieldVal: f64, threshold: f64, edgeWidth: f64) -> DissolveMask
+func GGXVisible(v: Vec3, alpha: [2]f64, xi: [2]f64) -> Vec3
+func GGXPDF(v: Vec3, l: Vec3, alpha: [2]f64) -> f64
+func GGXReflection(v: Vec3, alpha: [2]f64, xi: [2]f64) -> GGXSample
+func GGXBRDF(v: Vec3, l: Vec3, alpha: [2]f64, f0: Vec3) -> Vec3
+func GGXConductorFresnel(cosTheta: f64, eta: Vec3, k: Vec3) -> Vec3
+func GGXEnergyCompensation(nv: f64, roughness: f64, f0: Vec3) -> Vec3
+func GlbSize(mesh: &GlbMesh) -> usize
+func EncodeGlb(mesh: &GlbMesh, mut dst: []mut u8) -> usize
+func (s: &mut LimitSurface) Build(creases: []LimitCrease, mut table: []mut u32) -> bool
+func (s: &LimitSurface) Coordinate(m: &MicroMesh, triangle: usize, corner: usize) -> LimitCoordinate
+func (d: &mut LimitDicer) Seed(s: &LimitSurface, m: &mut MicroMesh, options: MicroOptions) -> bool
+func (d: &mut LimitDicer) Submit(s: &LimitSurface, m: &mut MicroMesh, point: Vec3) -> bool
+func (s: &LimitSurface) Dice(m: &mut MicroMesh, options: MicroOptions, mut owners: []mut u32) -> bool
+func (s: &LimitSurface) Prepare(index: usize, out: &mut LimitFace) -> bool
+func (f: &LimitFace) Sample(u: f64, v: f64) -> PatchSample
+func (s: &LimitSurface) Evaluate(index: usize, u: f64, v: f64) -> PatchSample
 func (m: &MicroMesh) Normals(mut normals: []mut Vec3) -> bool
 func (m: &mut MicroMesh) Begin(n: usize, f: usize, o: MicroOptions) -> bool
 func (m: &mut MicroMesh) Place(point: Vec3) -> bool
@@ -1893,6 +2611,15 @@ func EvaluatePatch(control: []Vec3, weights: &PatchStencil) -> PatchSample
 func SamplePatch(control: []Vec3, u: f64, v: f64) -> PatchSample
 func OffsetPatch(p: &PatchSample, height: f64, hu: f64, hv: f64) -> PatchFrame
 func GridPatch(src: []Vec3, width: usize, rows: usize, x: usize, y: usize, wrapU: bool, wrapV: bool, mut control: []mut Vec3) -> bool
+func PBRDirect(n: Vec3, v: Vec3, l: Vec3, albedo: Vec3, metallic: f64, roughness: f64) -> Vec3
+func PBRClearcoat(n: Vec3, v: Vec3, l: Vec3, coatWeight: f64, coatRoughness: f64) -> f64
+func PBRFresnelRim(n: Vec3, v: Vec3, color: Vec3, power: f64, roughness: f64) -> Vec3
+func ToneAgX(linearRgb: Vec3) -> Vec3
+func PBRSubsurfaceWrap(n: Vec3, v: Vec3, l: Vec3, scatterColor: Vec3, wrap: f64, thickness: f64) -> Vec3
+func PBRSheen(n: Vec3, v: Vec3, l: Vec3, sheenColor: Vec3, sheenRoughness: f64) -> Vec3
+func PBRAnisotropic(n: Vec3, t: Vec3, v: Vec3, l: Vec3, f0: Vec3, roughness: f64, anisotropy: f64) -> Vec3
+func PBREnvBRDFApprox(nv: f64, roughness: f64) -> [2]f64
+func PBRSkyIrradiance(n: Vec3, groundColor: Vec3, horizonColor: Vec3, zenithColor: Vec3) -> Vec3
 func FrontView() -> SculptView
 func PickSurface(view: SculptView, x: f64, y: f64, points: []Vec3, normals: []Vec3, indices: []u32) -> SurfaceSample
 func FitPins(pins: []Pin, mut coefficients: []mut Vec3, mut matrix: []mut f64) -> bool
@@ -1902,7 +2629,31 @@ func PlySize(vertices: usize, triangles: usize) -> usize
 func EncodePly(points: []Vec3, normals: []Vec3, indices: []u32, mut dst: []mut u8) -> usize
 func PlyLayout(data: []u8) -> PlyCounts
 func DecodePly(data: []u8, mut points: []mut Vec3, mut normals: []mut Vec3, mut indices: []mut u32) -> bool
+func LumaRec709(rgb: Vec3) -> f64
+func BloomSoftKnee(rgb: Vec3, threshold: f64, knee: f64) -> Vec3
+func ColorGrade(rgb: Vec3, exposure: f64, contrast: f64, saturation: f64) -> Vec3
+func VignetteMask(uv: PostUV, strength: f64, softness: f64) -> f64
+func ChromaticOffset(uv: PostUV, center: PostUV, strength: f64) -> PostUV
+func DitherIGN(pixelCoord: PostUV) -> f64
+func DitherTriangular(pixelCoord: PostUV, amount: f64) -> f64
+func FXAALumaWeight(lCenter: f64, lN: f64, lS: f64, lE: f64, lW: f64, edgeThresh: f64, edgeMin: f64, subpix: f64) -> PostUV
 func RayTriangle(origin: Vec3, direction: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Hit
+func TrianglePoint(a: Vec3, b: Vec3, c: Vec3, uv: [2]f64) -> Vec3
+func TriangleNormal(a: Vec3, b: Vec3, c: Vec3) -> Vec3
+func TriangleError(a: Vec3, b: Vec3, c: Vec3, uv: [2]f64) -> Vec3
+func RayOrigin(p: Vec3, normal: Vec3, outgoing: Vec3, error: Vec3) -> Vec3
+func LocalToWorld(n: Vec3, d: Vec3) -> Vec3
+func WorldToLocal(n: Vec3, d: Vec3) -> Vec3
+func CameraRay(uv: [2]f64, right: Vec3, up: Vec3, forward: Vec3, tanHalfFov: f64, aspect: f64) -> Vec3
+func RefractRay(incident: Vec3, normal: Vec3, eta: f64) -> RefractSample
+func FresnelDielectric(cosThetaI: f64, etaI: f64, etaT: f64) -> f64
+func Sample1D(pixel: u32, index: u32, dimension: u32) -> f64
+func Sample2D(pixel: u32, index: u32, dimension: u32) -> [2]f64
+func CosineHemisphere(xi: [2]f64) -> HemisphereSample
+func PowerHeuristic(a: f64, b: f64) -> f64
+func UniformDisk(xi: [2]f64) -> [2]f64
+func UniformSphere(xi: [2]f64) -> HemisphereSample
+func UniformCone(cosThetaMax: f64, xi: [2]f64) -> HemisphereSample
 func Sculpt(mut points: []mut Vec3, normals: []Vec3, indices: []u32, mask: []f64, brush: Brush, mut scratch: []mut Vec3) -> bool
 func BeginSculpt(mut points: []mut Vec3, mut normals: []mut Vec3, indices: []u32, mut mask: []mut f64, mut scratch: []mut Vec3, mut log: []mut u8) -> Sculptor
 func (s: &mut Sculptor) Probe(x: f64, y: f64) -> SurfaceSample
@@ -1922,7 +2673,12 @@ func StrandOffset(t: f64, shape: Strand) -> CurveOffset
 func TaperWidth(root: f64, tip: f64, t: f64) -> f64
 func RibbonAt(frame: CurveFrame, offset: CurveOffset, roll: f64, halfWidth: f64) -> Ribbon
 func CatmullClark(src: []Vec3, width: usize, rows: usize, wrap: bool, mut dst: []mut Vec3) -> bool
+func MeshTangents(positions: []Vec3, normals: []Vec3, texcoords: []Vec3, indices: []u32, mut tangents: []mut GlbTangent) -> bool
+func (r: &mut TexelRaster) Begin(a: Vec3, b: Vec3, c: Vec3, width: usize, height: usize) -> bool
+func (r: &mut TexelRaster) Next() -> bool
 func TransportNormals(before: []Vec3, after: []Vec3, mut normals: []mut Vec3, indices: []u32, mut scratch: []mut Vec3) -> bool
+func (s: &mut UVSplit) Split(indices: []u32, corners: []Vec3) -> bool
+func TexelGutter(width: usize, height: usize, radius: usize, mut owner: []mut u32, mut queue: []mut u32) -> bool
 func VolumeExtinction(absorption: Vec3, scattering: Vec3, density: f64) -> Vec3
 func VolumeTransmittance(sigmaT: Vec3, d: f64) -> Vec3
 func VolumeSource(sigmaT: Vec3, source: Vec3, d: f64) -> Vec3
@@ -1931,8 +2687,11 @@ func VolumeStart() -> Volume
 func VolumeStep(volume: &mut Volume, sigmaT: Vec3, source: Vec3, d: f64) -> bool
 func VolumeRatio(sigmaT: Vec3, majorant: f64) -> Vec3
 func SampleFreeFlight(sigmaT: Vec3, limit: f64, xi: [2]f64) -> FreeFlight
+func Equiangular(light: Vec3, direction: Vec3, reach: f64, xi: f64) -> [2]f64
 func PhaseHG(cosTheta: f64, g: f64) -> f64
 func SampleHG(forward: Vec3, g: f64, xi: [2]f64) -> PhaseSample
+func VolumeHeightOpticalDepth(y0: f64, dy: f64, dist: f64, density: f64, falloff: f64) -> f64
+func VolumeGodRay(origin: Vec3, dir: Vec3, lightPos: Vec3, lightColor: Vec3, sigmaS: Vec3, sigmaT: Vec3, g: f64, maxDist: f64, steps: u32) -> Vec3
 func AdvanceSimulation(remainder: u32, elapsedMicros: u32, hz: u32, maxSteps: u32) -> SimulationAdvance
 func Dispatch(mut dst: []mut u8, pos: usize, kernel: u32, x: u32, y: u32, z: u32) -> usize
 func Draw(mut dst: []mut u8, pos: usize, vertices: u32, instances: u32) -> usize

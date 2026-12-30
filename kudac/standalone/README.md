@@ -1,6 +1,6 @@
 # Kuda compiler manual
 
-This manual covers the commands and build options of `kuda`, the Kuda compiler. It is for people who write, build and ship Kuda programs. The compiler is one static Linux program of 8.5 MB and needs no other toolchain.
+This manual covers the commands and build options of `kuda`, the Kuda compiler. It is for people who write, build and ship Kuda programs. The compiler is one static Linux program of about 11 MB and needs no other toolchain.
 
 Save this as `hello.kd`:
 
@@ -22,7 +22,7 @@ Run it, then build it as a program:
 
 Both print `hello`. The program for Linux/amd64 has 746 bytes and needs no library.
 
-`uses /io/stdout:wo` declares a **capability**: a path and a mode that say what the function may touch, here to write to standard output. The compiler refuses a call that needs more. `docs/SPEC.md` describes the language.
+`uses /io/stdout:wo` declares a **capability**: a path and a mode that say what the program may touch, here to write to standard output. The `uses` row of `main` must cover everything that the program reaches, in its own code and in libraries. Otherwise the build stops with `KD4201`, so read that row to know what a program can touch. A row on another function can miss entries, because the compiler does not check all of them. [Section 4.1 of `docs/SPEC.md`](../../docs/SPEC.md#41-paths-and-modes) has the rules, and the rest of that file describes the language.
 
 The commands in this manual run in the folder of an extracted release archive, where the compiler is `bin/kuda`. Check the archive first with `sha256sum -c SHA256SUMS`. If `kuda` is on your `PATH`, write `kuda` instead of `./bin/kuda`. Paths such as `docs/SPEC.md` start at the top of the Kuda repository. The archive holds only some of those files.
 
@@ -31,14 +31,14 @@ The commands in this manual run in the folder of an extracted release archive, w
 | You want to | Read |
 |---|---|
 | Take the first steps | [Get help](#get-help), [Run a program or rebuild from a checkout](#run-a-program-or-rebuild-from-a-checkout), [Build a program again](#build-a-program-again) |
-| Write and check code | [Check a package and inspect a file](#check-a-package-and-inspect-a-file), [Typed errors](#typed-errors), [Tuples](#tuples), [Enums with data and `match`](#enums-with-data-and-match), [Generic types and functions](#generic-types-and-functions), [Function values and closures](#function-values-and-closures), [Print values in a text](#print-values-in-a-text), [Constants and float output](#constants-and-float-output), [Copy elements between two slices](#copy-elements-between-two-slices), [Keep two copies of a package variable](#keep-two-copies-of-a-package-variable), [Serve an editor or an agent](#serve-an-editor-or-an-agent) |
+| Write and check code | [Check a package and inspect a file](#check-a-package-and-inspect-a-file), [Typed errors](#typed-errors), [Tuples](#tuples), [Enums with data and `match`](#enums-with-data-and-match), [Generic types and functions](#generic-types-and-functions), [Function values and closures](#function-values-and-closures), [Print values in a text](#print-values-in-a-text), [Constants and float output](#constants-and-float-output), [Copy elements between two slices](#copy-elements-between-two-slices), [Keep two copies of a package variable](#keep-two-copies-of-a-package-variable), [Markdown pages](#markdown-pages), [Serve an editor or an agent](#serve-an-editor-or-an-agent) |
 | Test | [Run tests](#run-tests) |
-| Build for another platform or target | [Build for Linux on arm64](#build-for-linux-on-arm64), [Build for macOS on Apple Silicon](#build-for-macos-on-apple-silicon), [Build a browser module](#build-a-browser-module), [Build for Windows](#build-for-windows), [Compile a shader graph](#compile-a-shader-graph), [Compile arithmetic for NVIDIA GPUs](#compile-arithmetic-for-nvidia-gpus) |
+| Build for another platform or target | [Build for Linux on arm64](#build-for-linux-on-arm64), [Build for macOS on Apple Silicon](#build-for-macos-on-apple-silicon), [Build a browser module](#build-a-browser-module), [Build for Windows](#build-for-windows), [Compile a shader graph](#compile-a-shader-graph), [Render a Selena graph](#render-a-selena-graph), [Compile arithmetic for NVIDIA GPUs](#compile-arithmetic-for-nvidia-gpus), [Select native source files by target](#select-native-source-files-by-target) |
 | Make a program safer | [Seal a program](#seal-a-program), [Run a sealed program in a sandbox](#run-a-sealed-program-in-a-sandbox), [Verify a realtime function](#verify-a-realtime-function) |
 | See what a program costs, or make it faster | [See what each function costs](#see-what-each-function-costs), [Count calls and loop iterations](#count-calls-and-loop-iterations), [Speed of Linux/amd64 programs](#speed-of-linuxamd64-programs), [Serve many connections with io_uring](#serve-many-connections-with-io_uring) |
 | Record a run and replay it | [Record and replay a program](#record-and-replay-a-program) |
 | Use libraries and modules | [Bundled libraries](#bundled-libraries), [Fetch a module](#fetch-a-module), [Resolve dependencies offline](#resolve-dependencies-offline), [Check a manifest](#check-a-manifest), [Write and check a lockfile](#write-and-check-a-lockfile), [Fetch a file over HTTPS](#fetch-a-file-over-https) |
-| Start other programs, or call the system directly | [Fork a child process](#fork-a-child-process), [Core process, descriptor, Unix socket, and cell primitives](#core-process-descriptor-unix-socket-and-cell-primitives) |
+| Start other programs, or call the system directly | [Fork a child process](#fork-a-child-process), [Start a program in a private namespace](#start-a-program-in-a-private-namespace), [Core process, descriptor, Unix socket, and cell primitives](#core-process-descriptor-unix-socket-and-cell-primitives) |
 | Rebuild, verify or package the compiler | [Verify the bootstrap in isolation](#verify-the-bootstrap-in-isolation), [Package a verified compiler](#package-a-verified-compiler), [Generate a parser table](#generate-a-parser-table), [Build DeltaDB](#build-deltadb) |
 | Know the limits | [Scope and trust](#scope-and-trust), [Size limits](#size-limits), [Runtime limits](#runtime-limits) |
 
@@ -64,39 +64,41 @@ kuda: unknown flag "--arch" for "kuda lint"
 usage: kuda lint [--strict] [--json] <file.kd>
 ```
 
-The last group of the list holds four commands that only the Go-based compiler had: `fix`, `miri`, `mod` and `verify-receipt`. That compiler is retired: its source is at the Git tag `bootstrap-go-archive`, and its last release is v0.15.1. `kuda` refuses these commands with status 2, says how to install the old compiler, and never starts it.
+Use `kuda miri main.kd` to check one execution or `kuda sim main.kd` to repeat a program with controlled seeds. The [tooling guide](../../docs/TOOLING_AND_ENTERPRISE.md#inspect-a-program) covers both commands, `acid`, `fix`, `mod`, `pprof` and `verify-receipt`.
 
 Use `kuda md render -` and `kuda highlight --html -` to render standard input. [Native markup](../../docs/KUDA_MARKUP.md) compiles `.kdm` components in packages.
 
-Eight more commands have no successor. `acid`, `bootstrap`, `emit-c23-parser`, `eval`, `k8s`, `pprof`, `resume` and `task` are unknown commands.
+The retired commands are `bootstrap`, `emit-c23-parser`, `eval`, `k8s`, `resume` and `task`.
 
-`check`, `verify`, `build` and `run` accept `--no-cache` and ignore it, because this compiler has no cache.
+`kuda build` keeps the programs that it makes, and `--no-cache` turns that off. See [The build cache](#the-build-cache). `check`, `verify` and `run` accept the option and ignore it, because they use no cache.
 
-Three options of `kuda build` have no section of their own:
+These options of `kuda build` have no section of their own:
 
 | Option | Effect |
 |---|---|
 | `--embed <name>=<path>` | Puts a file into the program. The source reads it as `@embed_bytes("name")` or `@embed_str("name")` and never sees the path. `check` and `run` take the option too. |
-| `--pprof` | Builds a program that writes a CPU profile in the pprof format when you start it with `--cpuprofile=<path>`. Read the profile with `go tool pprof` |
+| `--pprof` | Builds a program that writes a CPU profile in the pprof format when you start it with `--cpuprofile=<path>`. Read the profile with `kuda pprof top <path>` |
 | `--target=browser` | Writes JavaScript for a file that imports `x.browser`. See [Build a browser module](#build-a-browser-module) |
+| `--target=webgpu` | Writes a web page that draws a Selena graph. See [Open a graph in a browser](../../docs/SELENA_GRAPHS.md#open-a-graph-in-a-browser) |
+| `--target=gopkg` | Writes a Go package that a Go program can import. See `docs/GO_INTEROP.md` |
 
 #### Commands without a section of their own
 
 | Command | Use |
 |---|---|
 | `kuda new app`, `kuda init` | Make a project with `kuda.toml` and `main.kd`, in a new folder or in this one |
-| `kuda fmt file.kd` | Prints the file in the standard format and does not change it. `--check` prints nothing and exits with status 1 if the format differs |
+| `kuda fmt file.kd` | Prints the file in the standard format and does not change it. `--check` prints nothing if the file is in the standard format. If it is not, it exits with status 1 and names the file and the first line that differs on the error stream, as `main.kd:12: the format differs from the output of kuda fmt, first on this line` |
 | `kuda doc file.kd` | Prints the declarations of a file with their comments, as Markdown |
 | `kuda highlight file.kd` | Prints the code as HTML with a `<span class="tk-kw">` around each coloured part, for a page that shows code. `-` reads standard input. See [Print code as HTML](#print-code-as-html) |
-| `kuda explain file.kd` | Prints the capabilities, the layout of each struct, and size and stack of each function |
+| `kuda explain file.kd`, `kuda explain folder` | Prints the capabilities, the layout of each struct, and size and stack of each function: of one file, or of a whole package |
 | `kuda explain-error KD4201` | Prints the cause of an error code and how to fix it. `--all` lists every code |
 | `kuda idioms`, `kuda api syntax` | Print the style guide, and a short reference by topic |
-| `kuda entity list a.kd`, `kuda entity diff a.kd b.kd` | List the declarations of a file, and compare two files by declaration |
-| `kuda merge --base base.kd ours.kd theirs.kd` | Merges two versions of a file by declaration and prints the result. Status 1 means that it contains conflict markers |
+| `kuda entity list a.kd`, `kuda entity diff a.kd b.kd` | List the declarations of a file, and compare two files by declaration. A `capability_widened` line names the entries that a function gains |
+| `kuda merge --base base.kd ours.kd theirs.kd` | Merges two versions of a file by declaration and prints the result. Order, groups and comments stay. `--check` checks the result with the other files of its package. Status 1 means that it contains conflict markers, and status 2 is an error |
 | `kuda merge-driver` | The same for Git, which calls it with the names of three files. It writes the result into the second one |
 | `kuda selena --check fill.sel` | Checks a Selena shader or a graph of shader passes, as `kuda check fill.sel` does. `--wgsl` and `--metal` print a shader for WebGPU and for Metal, and `--plan` prints the plan of a compute shader or a graph as JSON |
 | `kuda font inspect file.ttf` | Reads, checks, cuts down and builds font files. `docs/TYPEFACES_AND_FONTS.md` has the details |
-| `kuda web-build app -o dist` | Makes a web page: `app.wasm`, `boot.js` and `index.html`. A program that imports `std` or `x` does not build this way |
+| `kuda web-build app -o dist` | Makes a web page: `app.wasm`, `boot.js` and `index.html`. It compiles one file, so a call of a function in `std` or `x` does not build this way. [Build a folder for WebAssembly](#build-a-folder-for-webassembly) instead |
 | `kuda mll-dir` | Lists the sections of an MLL model file that it reads from standard input |
 | `kuda doctor` | Prints the version, the module cache, the temporary folder and whether `git` is there |
 
@@ -155,7 +157,7 @@ containing `examples/selena/metal` and choose a new PNG filename. With a
 native Mac compiler, `kuda run examples/selena/metal -- brooch.png --verify`
 builds and runs the same scene. The GPU places eight meshes, draws them into
 a shadow map and an HDR texture, then resolves and tone maps the image.
-The archive includes the full example and `docs/SELENA_GRAPHS.md`.
+An archive made from `main` includes the full example and `docs/SELENA_GRAPHS.md`. The v0.20.0 archive has the document and not `examples/selena/metal`.
 
 ## Compile arithmetic for NVIDIA GPUs
 
@@ -194,7 +196,7 @@ What a function may contain:
 | Expression | Element `i` of any slice, the destination included, with `+`, `-`, `*`, `/` and parentheses. A constant needs the suffix `f32`. |
 | Assignment | `=`. For an `f32` destination also `+=`, `-=`, `*=` and `/=`. |
 | Rounding | Each operator rounds on its own, to nearest, ties to even |
-| Nesting | At most 11 pairs of parentheses inside each other |
+| Nesting | At most 15 pairs of parentheses inside each other, each with an operator |
 
 Anything else fails the build. A failed build leaves the earlier output file as it was.
 
@@ -264,6 +266,78 @@ If you kill a compiler while it writes, it can leave a file such as `.kuda-build
 
 Each folder is one package. The compiler reads its visible `.kd` files in the order of their names, leaves out `_test.kd` files, and links the packages that it imports. The module exports the functions of the first package. This target is for numeric code. A build stops at an operation that it lacks and names it.
 
+A package can use methods, `guard`, optional results inside the module, and numeric functions of the libraries. `@export` gives a function another name in the module:
+
+```kuda
+pkg shop
+
+import std.math
+
+struct Box { w: f64, h: f64 }
+
+func (b: &Box) Area() -> f64 { return b.w * b.h }
+
+@export("price")
+func Price(w: f64, h: f64) -> f64 {
+    let b = Box.{ w: w, h: h }
+    return math.LerpF64(2.0, b.Area(), 0.5)
+}
+```
+
+In JavaScript, `price(2, 3)` returns 4. The module does not export the method `Area`. A library function builds only if everything that it calls builds for this target. [WebAssembly in `docs/WEB_AND_GFX3D.md`](../../docs/WEB_AND_GFX3D.md#compile-a-numeric-function-to-webassembly) shows how to load a module and pass arrays.
+
+### The build cache
+
+`kuda build -o` keeps a copy of each program. The next build with the same input copies the program and does not generate its code again:
+
+```sh
+./bin/kuda build -o ./report ./cmd/report              # generates code
+./bin/kuda build -o ./report ./cmd/report              # copies the program
+./bin/kuda build --no-cache -o ./report ./cmd/report   # generates code
+```
+
+The compiler still reads and checks the sources each time, so you see the same errors. All three programs have the same bytes.
+
+The copies are in the first of these folders whose variable is set. With none of the three there is no cache:
+
+| Variable | Folder |
+|---|---|
+| `KUDA_CACHE_DIR` | The folder that it names. Use one that holds nothing else |
+| `XDG_CACHE_HOME` | `$XDG_CACHE_HOME/kuda/build` |
+| `HOME` | `$HOME/.cache/kuda/build` |
+
+Each program has two files. `<key>.bin` is the program and `<key>.sha` is its SHA-256. If the two do not agree, the compiler deletes both and compiles.
+
+The key is a SHA-256 of everything that decides the bytes of a program. If one byte of this changes, the compiler makes a new program:
+
+- The compiler: each byte of its file, with the libraries inside it.
+- The platform, and each argument except `-o` and its file.
+- The variables `HOME`, `XDG_CACHE_HOME`, `KUDA_MOD_CACHE` and `KUDA_REPLACE`, which decide where imports come from.
+- The folder of `kuda.toml`, and the text of `kuda.toml` and `kuda.lock`.
+- The name and the text of each source, also of imported packages and of bundled libraries, and the files that `--embed` and `@mdpp_file` put into the program.
+
+The dates of files do not count.
+
+To turn the cache off for one build, use `--no-cache`. To turn it off for all, set `KUDA_NO_CACHE` to any text, for example `KUDA_NO_CACHE=1`. To clear it, delete the folder. The next build makes it again:
+
+```sh
+rm -r ~/.cache/kuda/build
+```
+
+These builds always generate code, and the cache keeps nothing of them:
+
+- A build that prints a line `note: ...`. You see the note each time.
+- A build with an option that prints a report or writes another file, such as `--facts`, `--seal`, `--tape`, `--pprof`, `--instrument=counts` or `--mir=count`, and a build with `--pgo`, `--bundle` or `--tables`.
+- The forms that name the output last, the other targets such as `--target=wasm32`, and `kuda run` and `kuda test`.
+
+Limits:
+
+- The folder holds at most 512 programs and 268,435,456 bytes of them. Above that, the compiler deletes programs until three quarters are left. It does not look for the oldest one.
+- **Keep the folder to yourself.** The SHA-256 finds a damaged file, not a forged one. A person who can write to the folder can give you another program.
+- A small program gains little or nothing, because its code takes about as long as the search for the copy. On one Linux machine `examples/hello_cell.kd` took 9.3 ms with a copy and 9.8 ms without. A database server of 308,729 bytes took 66 ms with a copy and 105 ms without.
+- If the cache cannot read or write a file, the build goes on without it and prints nothing.
+- If you kill a compiler while it writes, a file whose name starts with `.tmp-` can stay in the folder. Clear the cache to delete it.
+
 ## Run a program or rebuild from a checkout
 
 `kuda run` compiles a file or a package folder for the machine that it runs on, and starts the program. The first `--` separates the source from the arguments of the program:
@@ -297,7 +371,7 @@ A checkout has no compiler in it. Set `KUDA_BIN` to the absolute path of one tha
 ./dist/kuda version
 ```
 
-The task builds the compiler twice, compares every byte, and installs the second one as `dist/kuda` only if both are the same. `"$KUDA_BIN" run build.kd -- help` lists the other tasks. The task `bootstrap` runs the checks of [Verify the bootstrap in isolation](#verify-the-bootstrap-in-isolation).
+The task builds the compiler twice, compares every byte, and installs the second one as `dist/kuda` only if both are the same. With a compiler of another version, such as the newest release, it builds a third time and compares the last two. `"$KUDA_BIN" run build.kd -- help` lists the other tasks. The task `bootstrap` runs the checks of [Verify the bootstrap in isolation](#verify-the-bootstrap-in-isolation).
 
 ## Run tests
 
@@ -337,7 +411,9 @@ tests=2 passed=1 failed=1
 
 `check` and `build` report only two mistakes inside a test block: a call of an unknown function and a wrong number of arguments. `kuda test` finds the others, such as a wrong type or an undefined variable. `build` and `run` leave `test` and `verify` blocks out of the program.
 
-To test a package, pass its folder. The command then also reads the `*_test.kd` files, which every other command skips. They need the same `pkg` name. No build ships them, so `kuda.lock` and the capability list in `kuda.toml` do not cover them. Tests in imported packages do not run.
+To run the tests of one file of a larger package, pass that file. `kuda test` then reads the other files of the package too: see [Name one file of a package](#name-one-file-of-a-package).
+
+To test a package, pass its folder. The command then also reads the `*_test.kd` files, which `build`, `run` and `check` skip. They need the same `pkg` name. `kuda test` compares them neither with `kuda.lock` nor with the capability list in `kuda.toml`. This holds for `kuda test` only: a `build` or `run` that names a `*_test.kd` file reads it as source and [checks both](#build-a-test-program-in-a-project-with-a-lockfile). Tests in imported packages do not run.
 
 `kuda test --list calc.kd` prints the tests of one file and runs nothing. `kuda test --emit-harness calc.kd` prints the source of a program that runs them.
 
@@ -369,7 +445,7 @@ Both options print a count first, such as `selected=1 skipped=1`.
 ```
 
 ```text
-rules=723 symbols=359 terminals=180 states=1346 items=22791 conflicts=0
+rules=752 symbols=367 terminals=180 states=1407 items=23997 conflicts=0
 {"ok":true,"stage":"sema","errors":0,"decls":2,"codes":[]}
 ```
 
@@ -400,7 +476,85 @@ A build of the compiler with `--bundle` generates the table and parses every bun
 
 `check` reports errors and writes no program. Pass a folder to check a package: the compiler reads its `.kd` files in the order of their names, leaves out `_test.kd` files, and requires one package name. `verify` takes the same arguments and also looks for counterexamples.
 
-Check the folder and not one of its files. A single file that uses names from its neighbors gets `KD2002` for each of them.
+Give `check` the folder and not one of its files. It reads a single file alone, so each name from another file gets `KD2002` or `KD2005`.
+
+### Name one file of a package
+
+`kuda test`, `kuda verify` and `kuda explain` also take one file of a larger package. Save these two files in a folder `shop`:
+
+```kuda
+pkg shop
+
+struct Item {
+    price: i64,
+}
+
+test "free" {
+    assert(Item.{ price: 0 }.price == 0)
+}
+```
+
+```kuda
+pkg shop
+
+func Total(items: []Item) -> i64 {
+    var sum: i64 = 0
+    for item in items {
+        sum += item.price
+    }
+    return sum
+}
+
+test "total" {
+    let items: [2]Item = [Item.{ price: 3 }, Item.{ price: 4 }]
+    assert(Total(items) == 7)
+}
+```
+
+The second file, `cart.kd`, uses `Item` from the first one, `item.kd`:
+
+```text
+$ ./bin/kuda test shop/cart.kd
+PASS total
+tests=1 passed=1 failed=0
+$ ./bin/kuda test shop
+PASS total
+PASS free
+tests=2 passed=2 failed=0
+```
+
+| Command | With a file | With a folder |
+|---|---|---|
+| `kuda test` | Runs the tests of this file | Runs the tests of every file |
+| `kuda verify` | Reports on this file | Reports on every file |
+| `kuda explain` | Shows the types and functions of this file | Shows those of every file |
+
+`--fn` and `--changed` select from the same tests. The other files of the package are the `.kd` files in the same folder with the same `pkg` name. The command reads them only if the file uses one of their names:
+
+- A program or a script that needs no other file is read alone. An error in a file next to it does not matter.
+- Each file with `func main` is a program of its own if the folder has several. It can use the files without `main`.
+- Another `_test.kd` file is read only if the file uses a name from a `_test.kd` file.
+- An error in one of the other files stops the command, and the message names that file.
+- `kuda verify --protocol` compiles every function of the package, because a protocol can name any of them.
+
+What is still refused:
+
+- `check`, `build`, `run`, `facts` and `lint` read a single file alone. So do `kuda test --list` and `--emit-harness`.
+- A name from another package needs an `import`, also when that file is in the same folder. The message names the packages of the folder:
+
+```text
+$ ./bin/kuda test both/app.kd
+both/app.kd:3:13: KD2005 at byte 21: unknown type
+package check failed for app
+note: this folder holds more than one package: app (app.kd), far (far.kd). The files of app do not see the others
+```
+
+- A folder with two packages is refused with `KD5005`:
+
+```text
+$ ./bin/kuda test both
+both/far.kd:1 near 'far': KD5005 different package; this folder holds more than one package: app (app.kd), far (far.kd)
+```
 
 ### What `check` compiles
 
@@ -419,6 +573,8 @@ cmd/main.kd:4 near 'match': KD3201 match does not cover every error case: parse.
 
 The checker reports all errors that it finds. The second part stops at its first error.
 
+If the folder holds `.kdm` files, the command compiles them too and reports an error at its place in the `.kdm` file, with a code from `KD6000` to `KD6010`. [Diagnostics in `docs/KUDA_MARKUP.md`](../../docs/KUDA_MARKUP.md#diagnostics-kd6000kd6010) lists them.
+
 What the command compiles depends on its argument:
 
 | Argument | Compiled |
@@ -427,6 +583,7 @@ What the command compiles depends on its argument:
 | A folder without `func main` | Every function and method with a body, except generic ones that nothing calls |
 | A folder of the package `main` without `func main` | Nothing. The command fails with `KD2002`, as `build` does |
 | A file that declares `func main` | The program in that file with its imports, as `kuda build -o app file.kd` does |
+| With `verify`, a file that uses names of other files, or `@realtime` | Every function of that file, or `main`, and what they reach |
 | Any other file | Nothing. Only the checker reads it |
 
 Differences between `check` and `build` that remain:
@@ -451,8 +608,8 @@ app/main.kd:3:9: KD2415 at byte 38: not supported by the native compiler yet: th
 | Functions | More than 32 parameters, `extern` functions |
 | Loops | `par for` outside a [PTX map](#compile-arithmetic-for-nvidia-gpus), iterator methods such as `xs.iter()`, and names in parentheses after `for`, as in `for (a, b) in pairs` |
 | Types | `i128`, `u128`, a type alias with `@unit` |
-| `match` | A value that is a struct, an array or an optional |
-| Operators | `+` on text or slices, `?` on an optional, `&` of a value that is not in a variable. To join two texts, use [`format`](#build-a-text-in-a-buffer) |
+| `match` | A value that is a struct, a tuple, an array or an optional |
+| Operators | `+` on text or slices, `~` on a float, `?` on an optional, `&` of a number, a sum or a constant. To join two texts, use [`format`](#build-a-text-in-a-buffer) |
 | Built-in functions | `mul_hi`, `money_mul_bps`, checked arithmetic such as `n.checked_add(1)` |
 | Tasks | `return`, `fail`, `?` or another `par` directly inside a `par` branch, an `alt` arm other than `timeout`, a channel of text or structs, a channel size that is computed or outside 1 to 256, and channel methods such as `c.try_send(1)` |
 | Memory | An `arena` with a computed size |
@@ -526,7 +683,7 @@ With `--json`, `check` and `verify` print one object. `codes` lists the errors, 
 
 - `offset` counts bytes from 0. `line` and `column` count from 1. A column is a byte, so a character outside ASCII takes more than one.
 - An error without a place in a source, such as a folder without Kuda files, has no `locations`.
-- `verify` lists counterexamples under `contracts`. For a package, `offsets` counts through all files together, `sources` gives the start of each file, and `locations` gives the place in the file.
+- `verify` lists counterexamples under `contracts`. For a package, `offsets` counts through all files together, `sources` gives the start of each file, and `locations` gives the place in the file. For one file of a package, `offsets` counts in that file and there are no `sources`.
 - `lint --json` has the list `findings`, and each finding has a `location`.
 
 #### Ask for one spelling
@@ -537,7 +694,7 @@ Kuda sometimes accepts several spellings. `lint --strict` asks for one of them. 
 |---|---|
 | `KD7015` | Write `x += y`, not `x = x + y`. It covers `+ - * / % \| & ^`, and `<<` and `>>` with a decimal literal as the count. It skips a target that makes a call, because `a[next()] = a[next()] + 1` calls `next` twice. |
 | `KD7016` | Write `pkg name`, not `module name` |
-| `KD7017` | Only a print call fills in `"{name}"`. The rule reports a string elsewhere if `name` is a parameter or a local in scope. |
+| `KD7017` | Only the text of a print call, `format`, `assert` or `panic` fills in `"{name}"`. The rule reports a string elsewhere if `name` is a parameter or a local in scope. |
 | `KD7018` | A call of a function marked `@deprecated`. `lint` without `--strict` prints it too and exits with status 0. |
 
 ### Calls of deprecated functions
@@ -660,26 +817,24 @@ The search follows every order in which the tasks can take turns. A busy permit 
 
 This shows that the tasks can recover. It does not show that a task gets its turn. For that, put `liveness strong` on the line after `schedule`. The search then requires that each task returns to state 0 on every run that is strongly fair, which means that a task that can move again and again also moves again and again. Several tasks may compete for one permit as often as they like. The rule does not say that a task takes each of its branches. Each task must leave state 0 at least once in the search.
 
-Use `liveness strong ranked` to also require a decreasing rank for each
-scheduled function. The checker removes exits from the active control-flow
-graph, then removes points whose remaining successors are all gone. Each
-round gives one level of the rank. A cycle in a nonzero state fails even
-when the loop can exit or has no observed events. A terminating loop may
-need a separate proof in a helper. The check still runs the schedule search.
-JSON reports distinct `ranked_roles` and `max_active_points`, the largest
-number of active control points in one visit. This counts neither instructions
-inside callees nor time spent waiting.
+Use `liveness strong ranked` to also refuse a loop inside a request. Between
+leaving state 0 and coming back to it, a scheduled function may then not
+pass the same point of its code twice. A loop in a nonzero state fails even
+if it ends or has no event that the check lists. Put such a loop in a
+helper function and check it there. The search of the schedule still runs.
+`--json` reports `ranked_roles`, the number of different scheduled functions,
+and `max_active_points`, the most points of the code that one request passes.
+This counts neither instructions inside called functions nor time spent
+waiting.
 
-This local argument applies to any finite population of the checked roles
-if calls finish, each wait needs one permit, permits are distinct and
-initially available, and scheduling is strongly fair. Each active task can
-make only finitely many steps before returning to zero. If it stops making
-progress, its next permit must eventually stay occupied, or the task would
-be enabled infinitely often. A permanent holder cannot wait forever for
-another permanent holder because acquisition order strictly increases.
-This assumes cooperating roles, no process failure, and successful progress
-of the underlying I/O and scheduler. It says nothing about admission from
-state zero.
+With `ranked`, the result holds for any number of tasks that run these
+functions, not only for the number in `schedule`. Each task makes a limited
+number of steps before it is back in state 0. Two tasks cannot wait for each
+other forever, because all take the permits in the same order. This assumes
+that calls end, that each wait needs one permit, that all permits are
+different and free at the start, that the scheduling is strongly fair, that
+no task crashes, and that input and output make progress. It says nothing
+about when a task leaves state 0.
 
 How the search decides: for each task it leaves out the states where that task is in state 0, and looks for groups of states that can all reach each other in a circle (strongly connected components). If every task that can move in such a group has a move that stays inside it, a fair run can stay there forever, and the check fails. Otherwise the search removes the states in which a task without such a move can move, and looks again. `--json` reports the number of tasks as `strong_fair_tasks` when the check passes.
 
@@ -765,21 +920,20 @@ verify "ordered"(a: u8, b: u8) {
 When a comparison is false or open, the verifier runs the block with up to 256 sets of arguments: zero and the highest value of each parameter, and constants from the block with their neighbors. If one fails, `inputs` lists the values in the order of the parameters. Without the `if` in the example above:
 
 ```text
-bad.kd:7:22: verify block 1 COUNTEREXAMPLE (0 invariants) false_invariant inputs [0,255]
+bad.kd:6:22: verify block 1 COUNTEREXAMPLE (0 invariants) false_invariant inputs [0,255]
 ```
 
 These trials can find a counterexample. They cannot prove an invariant.
 
-Within one branch, known zero or positive operands can establish
-additional order relations. For example, if `take == 0`, no rank can
-be both at least `offset` and below `offset + take`. These facts apply
-only within the branch that established them.
+The verifier also uses that a number is zero or above zero where the
+formula says so. It proves `take != 0 || rank < offset || rank >= offset + take`:
+the only way to make it false needs `take == 0`, and then no `rank` is both
+at least `offset` and below `offset + take`.
 
-For equality and inequality (`==` and `!=`), the verifier can recognize
-identical polynomials built with unsigned addition and multiplication.
-It collects equal monomials and compares their exact coefficients.
-For example, it can prove the following equality for every combination
-of three row counts without enumerating all 64 bits of input.
+For `==` and `!=`, the verifier can multiply out both sides and compare the
+terms that remain. So it proves that two formulas of unsigned sums and
+products are the same without trying the inputs one by one. For example, it
+proves this equality for every combination of three row counts:
 
 ```kuda
 pkg bags
@@ -792,22 +946,19 @@ verify "partition"(a: u32, b: u16, c: u16) {
 }
 ```
 
-Every intermediate operation must already be safe in its original
-width. Each comparison can store 2,048 monomials across all its terms.
-The verifier budgets 4,194,304 steps per unit for this check. A
-different polynomial or an exhausted budget leaves the comparison to
-the other checks. Neither outcome establishes that two values differ.
+No step of the calculation may overflow its type. A comparison can have
+2,048 terms after multiplying out, and all blocks of a file share 4,194,304
+steps for this check. If the terms differ or a limit is reached, the other
+checks go on. That alone does not mean that the two values differ.
 
-When the order search finds a candidate model, the verifier can also check
-every combination of the inputs that affect it. This works for up to
-65,536 combinations, such as two bytes or one 16-bit value. It runs
-only on checked unsigned arithmetic and boolean expressions outside a
-conditional guard. Each verification unit has a separate budget of
-33,554,432 term evaluations. A partial enumeration cannot prove a
-formula. Exhausting the order tables also leaves a formula unproven.
-Arithmetic must already have passed overflow and underflow
-checks. An input that fails goes through the usual replay before the
-verifier reports a counterexample.
+If the search finds a possible counterexample, the verifier can also try
+every combination of the inputs that the formula uses. This works for up to
+65,536 combinations, such as two bytes or one 16-bit value. It needs
+unsigned arithmetic that cannot overflow, and an invariant that is not
+inside an `if`. All blocks of a file share 33,554,432 evaluations of terms
+for this. If they do not suffice, or if the search itself reached a limit,
+the formula stays unproven. An input that fails runs through the block once
+more before the verifier reports it.
 
 What the model covers:
 
@@ -830,7 +981,7 @@ General function calls, arbitrary branches, devices and tasks that run at the sa
 ./bin/kuda build --platform=windows/amd64 -o ./hello.exe examples/hello_cell.kd
 ```
 
-`kuda targets` lists the platforms and what each one leaves out. `kuda run` works for the host platform only. To start a program for another one, move it there or use an emulator.
+`kuda targets` lists the platforms and what each one leaves out. For an iPhone and its simulator, see [iOS apps](../../docs/NATIVE.md#ios-apps). `kuda run` works for the host platform only. To start a program for another one, move it there or use an emulator.
 
 There is a second, smaller native compiler for one file with a numeric kernel. You get it when the output comes last and there is no `-o`:
 
@@ -842,7 +993,7 @@ This manual calls it the single-file driver. It covers other parts of the langua
 
 #### Build for Windows
 
-`--platform=windows/amd64` writes a program for 64-bit Windows directly, with no Windows SDK. It uses the system libraries for Unicode paths and arguments, redirected streams, memory maps, clocks, and TCP and UDP sockets.
+`--platform=windows/amd64` writes a program for 64-bit Windows directly, with no Windows SDK. It uses the system libraries for Unicode paths and arguments, redirected streams, memory maps, clocks, and TCP and UDP sockets. For windows, pens and sound, see [Windows on a screen](../../docs/NATIVE.md#windows-on-a-screen).
 
 - `par`, channels and `alt` work as on Linux. See [Tasks on Windows](#tasks-on-windows).
 - The build refuses the options `--seal`, `--tape`, `--facts`, `--instrument`, `--pprof` and `--io=uring`.
@@ -914,6 +1065,65 @@ These points differ from Linux:
 - `net.poll` can return up to 1 ms late when a descriptor has news that the caller did not ask for.
 - A task takes 1.25 MiB of memory when it starts. A later task uses the same memory again.
 - Use the functions of `window` from `main` only. Windows sends the events of a window to the thread that opened it, and `main` stays on the first thread.
+- The build refuses `net.wss_dial`, `net.wss_send`, `net.wss_close` and `window.caption` with `KD2415`. They wait inside Windows, which would stop the other tasks of the thread.
+
+#### Send binary messages from a Windows window
+
+A program for Windows can open a secure WebSocket (`wss://`) to a server and send binary messages:
+
+```kuda
+pkg main
+
+func main() uses /window:rw, /net:rw, /io/stdout:wo {
+    guard window.open("Sender", 320, 120, true) else {
+        return
+    }
+    defer window.close()
+    window.caption("Connecting")
+    let link = net.wss_dial("example.org", 443, "/controller", "")
+    if link.err != 0 {
+        println("no connection: error {}", link.err)
+        return
+    }
+    defer net.wss_close(link.val)
+    window.caption("Connected")
+    let sent = net.wss_send(link.val, b"hello")
+    if sent.err != 0 {
+        println("not sent: error {}", sent.err)
+    }
+}
+```
+
+| Call | Use | Row of `main` |
+|---|---|---|
+| `net.wss_dial(host, port, path, bearer) -> !i32` | Opens a connection. `host` is a DNS name and `path` starts with `/`. `bearer` goes into the `Authorization` header, and an empty one omits it. The result is the handle of one of 16 connections. | `/net:rw` |
+| `net.wss_send(handle, bytes) -> !usize` | Sends one binary message, which cannot be empty | `/net/tcp:wo` |
+| `net.wss_close(handle)` | Says goodbye to the server and frees the handle. Call it after a send error too. | `/net/tcp:stat` |
+| `window.caption(title) -> bool` | Changes the title of the open window. It is false if no window is open or the title is empty. | `/window:rw` |
+
+The runtime uses WinHTTP over TLS. Windows checks the certificate and the host name, and a program cannot turn that off. A redirect is refused. The handles are not those of TCP sockets, so `net.write` and `net.close` do not take them.
+
+`net.wss_dial` looks up the name of the host, so `/net/tcp:rw` alone does not allow it (`KD4201`).
+
+| Error | Meaning |
+|---|---|
+| 5 | Windows refused to prepare the request |
+| 9 | The handle is not open |
+| 22 | The host, port, path, bearer or message is not valid |
+| 24 | 16 connections are open |
+| 71 | The server did not change to a WebSocket |
+| 104 | The server did not answer, or the connection broke |
+| 111 | The host name is unknown, or the server cannot be reached |
+| 129 | Windows could not make a secure connection: it refused the certificate of the server, or the server does not speak TLS |
+
+These limits hold:
+
+- **Nothing reads the connection.** There is no call to receive. A server that waits for an answer to its pings can drop the program, and one that sends much can get stuck.
+- **A dial can block for up to 13.5 s:** 3 s to look up the name, 4 s to connect, 1.5 s to send the request and 5 s for the answer. The window does not react in that time.
+- `net.wss_close` waits up to 1 s for the goodbye of the server. That gives the server time to read the last message.
+- **Only the failures have run on Windows so far.** On Windows 11 with servers on 127.0.0.1: the input checks pass, a closed port gives 111 after about 2 s, and a self-signed certificate and a server without TLS give 129. A dial that succeeds, a send, the goodbye and `window.caption` have not run on Windows.
+- A program with `par`, `chan` or `alt`, in its own code or in an imported package that is not bundled with the compiler, cannot use the four calls (`KD2415`).
+- `net.wss_dial`, `net.wss_send` and `net.wss_close` build only for `windows/amd64`. On Linux and macOS, `window.caption` returns false.
 
 #### Run the compiler on Windows
 
@@ -931,7 +1141,9 @@ The compiler itself is one of these programs:
 
 `net.try_peek(fd, dst)` copies up to `dst.len` bytes from a TCP connection, leaves them there, and does not wait. It needs `/net/tcp:ro`. Error 11 means that nothing has arrived. A count of 0 means that the other side has finished, or that `dst` is empty.
 
-`x.web` reads an HTTP request with a fixed length in two steps:
+`net.try_read(fd, dst)` does the same and takes the bytes. `net.try_write(fd, src)` sends what fits and returns that count, which can be less than `src.len`. It needs `/net/tcp:wo`, and error 11 means that there is no room now.
+
+`std.web` reads an HTTP request with a fixed length in two steps:
 
 1. Call `web.ReadFixedHead(fd, buf, timeoutMs)`. Check the route, the permissions and the declared length before you go on. State 0 means that the body is not complete.
 2. Pass the same bytes at the start of a large enough buffer to `web.ReadFixedBody(fd, buf, head, timeoutMs)`. Read `buf[msg.body..msg.used]` only in state 1.
@@ -960,7 +1172,7 @@ The rules for unsafe calls go by the names `raw`, `ffi`, `asm` and `mmio`. A loc
 
 `@budget(stack = 4KiB)` before a function limits its stack. The checker estimates the stack from the declared types and stops with `KD8003`. A build then checks the real frames along the longest chain of direct calls. `check` applies both limits for the platform it runs on. A build with other options can have larger frames and still fail.
 
-`@budget(steps = 100)` limits the number of statements, direct calls and loop rounds. `KD8005` means that the limit is exceeded, or that the checker found no bound. It knows the bound of a range with literal ends and of a simple counter with steps of one. For any other loop put `@loop_bound(10)` before the function.
+`@budget(steps = 100)` limits the number of statements, direct calls and loop rounds. `KD8005` means that the limit is exceeded, or that the checker found no bound. It knows the bound of a range with literal ends, and of a `while` whose body only counts, such as `var i: usize = 0` and then `while i < 10 { i += 1 }`. For any other loop put `@loop_bound(10)` before the function.
 
 A recursive function needs `@stack_bound(128B)` for a stack estimate. Its number of steps has no proven bound.
 
@@ -977,11 +1189,12 @@ A recursive function needs `@stack_bound(128B)` for a stack estimate. Its number
 - An index or a slice bound that depends on a secret.
 
 ```text
-keys.kd:6 near 'Pick': KD4401 @constant_time violated in main.Pick: variable-latency div at +0xa (amd64)
+keys.kd:6 near 'Pick': KD4401 @constant_time violated in main.Pick: variable-latency div at +0xe (amd64)
 ```
 
 - `check` and `build` look at the functions that the program uses. For a library without `main`, and for a function that nothing calls, use `kuda verify`, which checks the source only.
 - `--tape` and `--instrument=counts` skip this check, and the build prints a note.
+- The check does not follow a secret that a called function writes through a `&mut` argument or into a slice. A variable that is filled that way counts as public in the caller, so a branch on it passes. Return the value instead, or keep the code that branches out of the function with `@constant_time`.
 - **The check finds known causes. It does not measure time**, and it knows nothing about a certain processor.
 
 ### Rules that reject a silent zero
@@ -1011,7 +1224,7 @@ Each rule here refuses a program that would otherwise read a zero or lose a fail
 
 **KD2402.** An integer converts by itself to a type of the same signedness that is at least as wide, and an unsigned integer also to a wider signed type. `usize` and `isize` count as 64 bits. The rule covers first values, assignments, arguments, record fields and returns when both types are known.
 
-**KD2004.** The type of a literal is its suffix, or else the type that its place expects: the declared type, the parameter, or the other operand. With neither, a whole number is an `i64`. A minus sign directly before the literal reaches the lowest value of a signed type, so `let v: i8 = -128` is accepted.
+**KD2004.** The type of a literal is its suffix, or else the type that its place expects: the declared type, the parameter, or the other operand. With neither, a whole number is an `i64`. A minus sign directly before the literal reaches the lowest value of a signed type, so `let v: i8 = -128` is accepted. A [constant](#constants-and-float-output) without a type follows the same rule: with `const C = 300`, `let w: u8 = C` is refused.
 
 A hexadecimal or binary literal follows the same ranges: `0xff` is not an `i8`. The first value of a package variable follows them too, also when it is a sum: `var v: u16 = 65000 + 536` is refused.
 
@@ -1056,7 +1269,7 @@ func beforeEqual(line: []u8) -> usize {
 
 **KD3007.** The checker follows direct calls to functions in the same package to any depth and reports each variable once. It does not follow methods or calls into other packages, and it does not see a store through a pointer or slice that a branch passes on. A branch that can call a function value stops the build (`KD2415`).
 
-`@guarded` before a `var` states that the program orders the access itself, for example with a channel that holds one token. The checker then accepts access through calls and **does not verify the statement**. It still checks a branch that names the variable directly.
+`@guarded` before a `var` states that the program orders the access itself, for example with a channel that holds one token. The checker then accepts access through calls and **does not verify the statement**. It still refuses two branches that both name the variable themselves.
 
 ```kuda
 struct Session { user: u64 }
@@ -1105,6 +1318,7 @@ A program holds a value for reading only through a `&T`, a `[]T`, a `str`, a `le
 | `xs` for a `[]mut u8`, where `xs` is a `[]u8` | `KD2015 type mismatch: expected []mut u8, found []u8` |
 | `x.Grow()`, where `Grow` has a `&mut` receiver and `x` is a `let` | `KD2015 cannot call &mut method Box.Grow on immutable binding "x"` |
 | `atomic.add_i64(p, 1)`, where `p` is a `&i64` | `KD2015 type mismatch: expected &mut i64, found &i64` |
+| `(&x) as *mut usize`, where `x` is a `let` | `KD3005 cannot cast a read-only reference to mutable` |
 
 `+=` and the other compound stores follow the same rules. To allow a store, declare the name with `var`, write `mut` before the name of the parameter, or give the parameter the type `&mut T` or `[]mut T`:
 
@@ -1122,7 +1336,429 @@ These programs are valid:
 - `p = q` for a parameter of type `&mut T` or `[]mut T`
 - `h.p.n = v`, where `h` is a `let` and its field `p` is a `&mut Box`
 
-Two limits: these rules read the code that a build compiles, so a mistake in a function that `main` does not reach is not reported, and the language server does not report them either. A cast to a raw pointer, such as `(&x) as *mut usize`, still gives write access.
+Two limits: these rules read the code that a build compiles, so a mistake in a function that `main` does not reach is not reported, and the language server does not report them either. An address that became a number loses the rule: a store through `((&x) as *usize) as usize as *mut usize` is not refused.
+
+### Views that outlive their storage
+
+`check` and `build` refuse a program that lets a view leave the function or the
+block that owns its storage (`KD3002`). A view is a `&T`, a `[]T` or a `str`,
+also inside a struct, a tuple, an enum, an optional, a result or an array:
+
+~~~kuda
+struct Held { view: []u8 }
+
+func Make(p: []u8) -> Held { return Held.{ view: p } }
+
+func lost() -> Held {
+    var room: [8]u8
+    let v = room[..]
+    let h = Make(v)
+    return h
+}
+~~~
+
+~~~text
+app/main.kd:11:12: KD3002 at byte 187: escaping or overlapping borrow
+~~~
+
+`room` ends with `lost`, so the caller would read memory that another call uses.
+Let the caller own the array and give a view of it to the function, or return
+the array itself. A view of a parameter can be returned, because the caller owns
+that storage.
+
+| The view leaves | Example |
+|---|---|
+| As a result | `return h`, `return some(v)`, `return (v, 1)` |
+| In an error | `fail Bad.Text(v)`, and `read(v)?` if the error can hold `v` |
+| In a package variable | `kept = v`, `kept.view = v`, `table[0] = v` |
+| Through a parameter | `out.view = v`, `*out = v`, `rows[0] = v`, `list.Push(v)` |
+| In a variable of an outer block | `h = Make(v)` in an `if`, a loop or an `arena` block |
+| Over a channel that a parameter gives | `c <- v` |
+
+The checker reads the body of each function that a program calls, also in
+imported packages and in the bundled library. So a result borrows only from the
+arguments that it can come from. For the result of a function value, a trait
+bound and an `extern` function it goes by the types. "Results that hold a view"
+in `docs/SPEC.md` has the rule.
+
+A table keeps its slots and its contents apart. The slots of this one end with
+`word`, but the texts in it do not, so `word` can return one of them:
+
+~~~kuda
+import std.collections
+
+func word(n: i64, text: str) -> str {
+    var slots: [16]collections.MapSlot<i64, str>
+    var m: collections.Map<i64, str>
+    m.Init(slots[..])
+    let _a = m.Put(1, "one")
+    let _b = m.Put(2, text)
+    return m.Get(n) ?? "many"
+}
+~~~
+
+#### Two arguments of one call
+
+A call may not get two views of the same storage if it can change one of them.
+Fields, constant indexes and ranges that share a bound count apart, so this
+program is right:
+
+~~~kuda
+struct Hash { words: [8]u32, block: [64]u8 }
+
+func load(words: []mut u32, block: []u8) { words[0] = block[0] as u32 }
+
+func step(h: &mut Hash) { load(h.words[..], h.block[..]) }
+~~~
+
+| Arguments, if the first can change | Result |
+|---|---|
+| `b[0..8]` and `b[8..12]`, or `b[..m]` and `b[m..]` | Accepted |
+| `b[0..8]` and `b[4..12]` | `KD3002` |
+| `&mut b[i]` and `&mut b[j]` | `KD3005 mutable reference overlaps another reference in this call` |
+
+#### Still accepted, although wrong
+
+The check does not find the mistakes in this section. The examples use this
+type and this function:
+
+~~~kuda
+struct Held { view: []u8 }
+
+func Put(h: &mut Held, v: []u8) { h.view = v }
+~~~
+
+**A function that keeps its parameter in a package variable.** The call
+`Keep(room[..])` passes, and `kept` then shows memory of `f` after `f` ends:
+
+~~~kuda
+var kept: []u8
+
+func Keep(p: []u8) { kept = p }
+
+func f() {
+    var room: [8]u8
+    Keep(room[..])
+}
+~~~
+
+**A store by a function that the compiler does not know.** That is a method of
+a type with a trait bound, an `extern` function, and a function that is in a
+field of a parameter or that another function puts in a package variable:
+
+~~~kuda
+struct Tool { put: func(&mut Held, []u8) }
+
+trait Sink { func Set(self: &Self, h: &mut Held, v: []u8) }
+
+func run<T: Sink>(s: &T, t: &Tool, h: &mut Held) {
+    var room: [8]u8
+    s.Set(h, room[..])
+    t.put(h, room[..])
+}
+~~~
+
+**A view of a local that such a method gives:**
+
+~~~kuda
+trait Bytes { func View(self: &Self) -> []u8 }
+
+func f<T: Bytes>(t: T) -> []u8 {
+    let own = t
+    return own.View()
+}
+~~~
+
+**An `if`, or a `match` with a block in an arm, that is an argument itself.**
+With `let v = if ...` and `Put(h, v)` the check finds it:
+
+~~~kuda
+func f(h: &mut Held, p: []u8) {
+    var room: [8]u8
+    let own: []u8 = room[..]
+    Put(h, if p.len > 3 { own } else { p })
+}
+~~~
+
+**A view that the condition of a `while` gets from the body of the loop:**
+
+~~~kuda
+func Kept(h: &mut Held, v: []u8) -> bool { h.view = v; return v.len > 3 }
+
+func f(h: &mut Held, p: []u8) {
+    var room: [8]u8
+    var v = p
+    while Kept(h, v) { v = room[..] }
+}
+~~~
+
+**Views that `storage.copy` copies:**
+
+~~~kuda
+func f(rows: []mut []u8) {
+    var room: [8]u8
+    var own: [1][]u8 = [room[..]]
+    let _n = storage.copy(rows, own[..])
+}
+~~~
+
+**A method that changes its receiver while an argument is a view of it:**
+
+~~~kuda
+struct Buf { data: [8]u8, first: u8 }
+
+func (b: &mut Buf) Take(v: []u8) { b.data[0] = 1; b.first = v[0] }
+
+func f() {
+    var s: Buf
+    s.Take(s.data[..])
+}
+~~~
+
+**Two mutable views of one storage that meet by way of names, fields or a
+struct.** Between two arguments the check compares the storage that they name.
+`two(b[0..4], b[2..6])` and `two(a, a)` are refused, but the calls of `two` here
+pass:
+
+~~~kuda
+struct Pair { x: []mut u8, y: []mut u8 }
+
+func two(x: []mut u8, y: []mut u8) { x[2] = 1; y[0] = 2 }
+
+func f() {
+    var b: [8]u8
+    let a = b[0..4]
+    let c = b[2..6]
+    two(a, c)
+    two((a), a)
+    let s = Pair.{ x: b[..], y: b[..] }
+    two(s.x, s.y)
+}
+~~~
+
+**The same in one call, if the function comes from an imported package:**
+
+~~~kuda
+import app.buf
+
+func f() {
+    var b: [8]u8
+    buf.Two(b[0..4], b[2..6])
+}
+~~~
+
+**A reference from a call, next to what it can point to.** The check knows that
+`w` points to some part of `a`, but not to which one:
+
+~~~kuda
+func same(x: &mut i64) -> &mut i64 { return x }
+
+func add(x: &mut i64, y: &mut i64) { *x += 1; *y += 1 }
+
+func f() {
+    var a: i64 = 0
+    let w = same(&mut a)
+    add(w, &mut a)
+}
+~~~
+
+**A closure, next to a reference that it has copied:**
+
+~~~kuda
+func run(step: &func(i64), n: &mut i64) { step(1); *n += 1 }
+
+func f() {
+    var n: i64 = 0
+    let r = &mut n
+    let add = |k: i64| { *r += k }
+    run(add, r)
+}
+~~~
+
+**A bound that another argument of the same call changes:**
+
+~~~kuda
+func low(m: &mut usize) -> i64 { *m = 1; return 0 }
+
+func two(x: []mut u8, n: i64, y: []mut u8) { x[2] = 1; y[1] = 2 }
+
+func f() {
+    var b: [8]u8
+    var m: usize = 4
+    two(b[..m], low(&mut m), b[m..])
+}
+~~~
+
+**An address that became a number:**
+
+~~~kuda
+func f() -> usize {
+    var room: [8]u8
+    return (&room[0]) as usize
+}
+~~~
+
+#### Still refused, although right
+
+The check does not follow every detail, so it also refuses some correct
+programs. It refuses each example here.
+
+**An array counts as a whole.** So do a tuple, an enum and a struct in a field.
+The fields of a struct variable count apart: use those, or two variables.
+
+~~~kuda
+func f(p: []u8) -> []u8 {
+    var room: [8]u8
+    var xs: [2][]u8 = [p, p]
+    xs[0] = room[..]
+    return xs[1]
+}
+~~~
+
+**A field that got a view of a local keeps it.** `return h.b` passes here. An
+assignment to the whole variable, `h = Two.{ a: p, b: p }`, ends the old views:
+
+~~~kuda
+struct Two { a: []u8, b: []u8 }
+
+func f(p: []u8) -> Two {
+    var room: [8]u8
+    var h = Two.{ a: p, b: p }
+    h.a = room[..]
+    h.a = p
+    return h
+}
+~~~
+
+**An argument counts as a whole.** `Next` returns a part of `text` only, but the
+check gives its result all that the views in `r` lead to:
+
+~~~kuda
+struct Reader { text: []u8, room: []mut u8 }
+
+func (r: &Reader) Next() -> []u8 { return r.text[1..] }
+
+func f(p: []u8) -> []u8 {
+    var room: [8]u8
+    let r = Reader.{ text: p, room: room[..] }
+    return r.Next()
+}
+~~~
+
+The same holds for what a function stores. The check assumes here that `Set` can
+store in the memory of `p` too, although bytes can hold no view:
+
+~~~kuda
+struct Cur { at: &mut Held, name: []u8 }
+
+func (c: &mut Cur) Set(v: []u8) { c.at.view = v }
+
+func f(p: []u8) {
+    var room: [8]u8
+    var h = Held.{ view: p }
+    var c = Cur.{ at: &mut h, name: p }
+    c.Set(room[..])
+}
+~~~
+
+**A name in a called function lends all values that it ever had.** Here that is
+`a` too:
+
+~~~kuda
+func last(a: []u8, b: []u8) -> []u8 { var x = a; x = b; return x }
+
+func f(p: []u8) -> []u8 {
+    var room: [8]u8
+    return last(room[..], p)
+}
+~~~
+
+**Views behind views behind views.** The check keeps the storage that a value
+points to apart from what that storage points to, and from what comes after
+that. All that is deeper counts as one, as in a list of lists or in a chain of
+frames:
+
+~~~kuda
+struct Frame { up: ?&Frame, text: str }
+
+func top(f: &Frame) -> str {
+    let up = f.up
+    if up.is_some() { return top(up.val) }
+    return f.text
+}
+
+func f(p: str) -> str {
+    let a = Frame.{ up: none, text: p }
+    let b = Frame.{ up: some(&a), text: "b" }
+    return top(&b)
+}
+~~~
+
+**A `defer` can get each value that a name has in the function.** It also counts
+the values from before the `defer`:
+
+~~~kuda
+func f(h: &mut Held, p: []u8) {
+    var room: [8]u8
+    var v: []u8 = room[..]
+    v = p
+    defer { h.view = v }
+}
+~~~
+
+**Two tests of one condition count apart:**
+
+~~~kuda
+func f(p: []u8, own: bool) -> []u8 {
+    var room: [8]u8
+    var v = p
+    if own { v = room[..] }
+    if own { return p }
+    return v
+}
+~~~
+
+**A name that gets its old value back before the block ends.** The check refuses
+the first assignment, because `v` lives longer than `room`:
+
+~~~kuda
+func f(p: []u8) -> []u8 {
+    var v = p
+    for i in 0..3 {
+        var room: [8]u8
+        v = room[..]
+        v = p
+    }
+    return v
+}
+~~~
+
+**A new value in the `else` block of a `guard`:**
+
+~~~kuda
+func f(p: []u8) -> []u8 {
+    var room: [8]u8
+    var v: []u8 = room[..]
+    guard p.len > 3 else { v = p; return v }
+    return p
+}
+~~~
+
+**A package variable that gets a view of a local for a while.** The check does
+not look at what the package variable gets after that:
+
+~~~kuda
+var now: []u8
+
+func f() {
+    var room: [8]u8
+    now = room[..]
+    now = b""
+}
+~~~
+
+A check of one file of a library cannot follow calls into the packages that the
+file imports, and lets their results pass. Check the folder instead.
 
 ### Comparisons of slices and text
 
@@ -1281,18 +1917,18 @@ Without a pinned key, `verify-receipt` can report the manifest of an unsigned pr
 
 ## Seal a program
 
-`kuda build --seal` makes a Linux/amd64 or Linux/arm64 program that can make only the system calls that it needs. The kernel kills the program if it makes any other call. You write no policy: the compiler emits every system call itself, so it knows the list.
+`kuda build --seal` makes a Linux program that can make only the system calls that it needs. The kernel kills the program if it makes any other call. You write no policy: the compiler emits every system call itself, so it knows the list.
 
 ```sh
-./bin/kuda build --seal -o ./hello examples/hello_cell.kd
-./hello
-cat hello.seal.json
+./bin/kuda build --seal -o ./wc examples/wc_script.kd
+./wc README.md
+cat wc.seal.json
 ```
 
 Before `main` runs, and before any worker thread starts, a sealed program does this:
 
 1. It sets `no_new_privs`, so that it cannot gain rights through a setuid file.
-2. It denies itself every file write with Landlock, if `main` does not declare `/fs:rw` or `/fs:ctl`.
+2. It denies itself every file write with Landlock, if `main` does not declare `/fs:rw` or `/fs:ctl`. If `main` names folders, it keeps itself to those. See [Keep a program to some folders](#keep-a-program-to-some-folders).
 3. It installs a seccomp filter with the numbers of the allowed system calls.
 
 All threads and child processes inherit these limits. A build without `--seal` contains none of this code.
@@ -1301,9 +1937,41 @@ All threads and child processes inherit these limits. A build without `--seal` c
 |---|---|
 | `--seal` | Filters system calls. Denies file writes unless `main` declares `/fs:rw` or `/fs:ctl` |
 | `--seal=seccomp` | Filters system calls only. Use it for kernels without Landlock ABI 3 (Linux 6.2) |
+| `--seal-ro=<path>` | Lets the program only read this path. Needs `--seal`, not `--seal=seccomp` |
+| `--seal-rw=<path>` | Lets the program read and write this path. Needs `--seal`, not `--seal=seccomp` |
 | `--seal-deny=name,...` | Removes calls from the list, for example `--seal-deny=rename,unlink`. Needs `--seal` |
 
 `--seal-deny` takes the Linux names of the calls that this compiler can emit. Another name stops the build with status 2. If the program needs a call that you removed, the kernel kills it at that call.
+
+### Keep a program to some folders
+
+Put a folder into the `uses` row of `main`, and a sealed program can open nothing outside of it. `/fs/usr/share:ro` stands for the folder `/usr/share`:
+
+```kuda
+pkg main
+
+func main() -> i32 uses /fs/usr/share:ro, /io/stdout:wo {
+    println("inside {}", fs.open_ro("/usr/share").err)
+    println("outside {}", fs.open_ro("/etc/passwd").err)
+    return 0
+}
+```
+
+Built with `--seal`, it prints `inside 0` and `outside 13`: the kernel refuses the second file with error 13. **Without `--seal`, or with `--seal=seccomp`, nothing keeps the program to the folder**, and it prints 0 twice.
+
+| `main` declares | The sealed program can |
+|---|---|
+| `/fs:ro` | Read every file, write none |
+| `/fs/srv/in:ro, /fs/srv/out:rw` | Read `/srv/in`, read and write `/srv/out`, and open nothing else |
+| `/fs:ro, /fs/srv/out:rw` | Read every file, write only in `/srv/out` |
+| `/fs:rw, /fs/srv/out:rw` | Read and write only `/srv/out` |
+
+`--seal-ro=<path>` and `--seal-rw=<path>` add folders when you build. With one of them, the program can use only the folders of the flags and of the row, also if `main` declares `/fs:ro` or `/fs:rw`.
+
+- A path starts with `/` and has no `..`. It can name one file. `/` and `/proc` are refused, and a program can have at most 16 paths.
+- Each path must exist when the program starts. If one is missing, the program ends with status 71.
+- Do not declare `/fs:ro` together with a folder that is `:ro` too, such as `/fs/srv/in:ro`. The build accepts it, but the program always ends with status 71. `/fs:ro` alone already covers the folder.
+- Under [`kuda cell-run`](#run-a-sealed-program-in-a-sandbox), also give each folder with `--ro` or `--rw`. A folder that you leave out does not exist in the sandbox.
 
 ### Exit statuses
 
@@ -1312,8 +1980,9 @@ All threads and child processes inherit these limits. A build without `--seal` c
 | A call outside the list | none | killed by `SIGSYS`; a shell reports 159 |
 | The kernel refuses the filter | `seal: cannot install system call filter` | 71 |
 | The kernel cannot deny file writes | `seal: cannot deny file writes: needs Landlock ABI 3 (Linux 6.2); --seal=seccomp omits this` | 71 |
+| The kernel cannot keep the program to its folders, or one is missing | `seal: cannot apply per-path Landlock rules: needs Landlock ABI 3 (Linux 6.2) and existing paths; --seal=seccomp omits this` | 71 |
 
-With status 71, `main` did not run. A file write that Landlock stops fails with error 13 and does not end the program.
+With status 71, `main` did not run. A file that Landlock refuses gives error 13 and does not end the program.
 
 ### The manifest
 
@@ -1340,7 +2009,8 @@ The build also writes `<output>.seal.json`, which says what the program may do. 
 |---|---|
 | `main_uses` | The capabilities of `main`, in the order of the source |
 | `operations` | The operations that need a capability, by group |
-| `file_writes` | `denied` when Landlock is in use, otherwise `not restricted` |
+| `file_writes` | `denied` when Landlock stops every write, `scoped` when the program is kept to some folders, otherwise `not restricted` |
+| `landlock_paths` | Only with `scoped`: each path, with `access` `ro` or `rw` |
 | `system_calls` | The complete list in the filter, by number |
 | `seal_deny` | The calls named with `--seal-deny` |
 | `ring_operations` | Only with `--io=uring`: the operations that the rings of the program accept |
@@ -1359,9 +2029,9 @@ Some calls come from the runtime and not from an operation in your source:
 
 ### What a seal does not do
 
-- The filter checks the numbers of system calls, not their arguments. A program that may call `open` may open any path that its user can read. A program that may call `connect` may connect to any address.
+- The filter checks the numbers of system calls, not their arguments. A program that may call `connect` may connect to any address. A program that may call `open` may open any path that its user can read, unless you [name its folders](#keep-a-program-to-some-folders).
 - The list covers all code that `main` can reach, so it can hold calls that a given run never makes. A function whose name is used as a value counts as reachable.
-- `file_writes` covers creating, opening for writing, truncating, renaming and removing files. It does not cover files that were open at the start, such as standard output, and it does not limit reads.
+- `file_writes` covers creating, opening for writing, truncating, renaming and removing files. It does not cover files that were open at the start, such as standard output. It limits reads only if it is `scoped`.
 - A seal is not a memory limit, a time limit or a namespace. [`kuda cell-run`](#run-a-sealed-program-in-a-sandbox) adds namespaces and rules for files.
 - The kernel enforces the list, but the compiler wrote it. You still have to trust the compiler.
 
@@ -1382,9 +2052,9 @@ The same applies to a sealed compiler. It can `build` and `check` everything, bu
 
 ### Limits of this version
 
-- `--seal` works for package builds on Linux/amd64. For Linux/arm64 the build stops with `--seal supports linux/amd64 only`, and for the others with a line such as `--seal is not supported on darwin/arm64`.
+- `--seal` works for package builds for Linux/amd64 and Linux/arm64. For another platform the build stops with a line such as `--seal is not supported on darwin/arm64`.
 - `kuda run` and the [single-file driver](#choose-a-platform) do not accept `--seal`.
-- A program that uses `clock.sleep_ms` cannot be sealed: the build stops with `system call 35 has no name`. To wait, use `alt { timeout(5ms) => {}, }`.
+- `rfork` needs `/fs:rw` on `main`, or `--seal=seccomp`, because Landlock forbids every mount. See [Start a program in a private namespace](#start-a-program-in-a-private-namespace).
 - If the system-call number in a runtime of your own is not a literal, the build stops and names the function.
 
 ## Run a sealed program in a sandbox
@@ -1401,6 +2071,7 @@ The same applies to a sealed compiler. It can `build` and `check` everything, bu
 | nothing | Its own file, standard output and standard error. No other file, no network, an empty environment and an empty standard input |
 | `/fs:ro` | It can read the folders that you name with `--ro`. Without `--ro` there are none |
 | `/fs:rw` or `/fs:ctl` | It can also change the folders that you name with `--rw` |
+| a folder, such as `/fs/srv/in:ro` | It can use that folder if you also name it with `--ro` or `--rw`. If you do not, it ends with status 71 |
 | `/net` in any form | The network of this host. Without it, the program has an empty network of its own |
 | `/env:ro` | The environment of the command |
 | `/io/stdin:ro` | The standard input of the command |
@@ -1503,17 +2174,17 @@ func main() -> i32 uses /io/stdout:wo {
 ```text
 $ ./bin/kuda facts mean.kd
    code   frame      stack  calls  checks  loops  arena  function  [system calls]
-    340     136        312      2       2      1     no  system.printNumber  [write]
-    246     128        168      2       0      1     no  system.printText  [write]
-    114      96        416      3       0      0     no  mean.main  [write]
+    309      88        248      2       2      1     no  system.printNumber  [write]
+    234     112        152      2       0      1     no  system.printText  [write]
+    121      72        328      3       0      0     no  mean.main  [write]
     114      24         32      0       1      1     no  mean.Mean  []
      58      16         32      0       0      0     no  system.sys  [write]
      36      16         32      0       0      0     no  system.borrow  []
      31      16         32      0       0      0     no  system.readWord  []
-functions=7 code=939 file=1450 data=578904 stack=416
+functions=7 code=903 file=1418 data=578904 stack=328
 ```
 
-`code`, `frame` and `stack` are bytes. The last line gives the totals of the program: functions, code in functions, size of the file, memory for variables and arenas, and the deepest stack of `main`.
+`code`, `frame` and `stack` are bytes. The last line gives the totals of the program: functions, code in functions, size of the file, memory for package variables including those of the runtime, and the deepest stack of `main`.
 
 | Command | Effect |
 |---|---|
@@ -1539,7 +2210,7 @@ All numbers describe the machine code in the program. Nothing is estimated, and 
 | `calls` | Functions that this function calls directly, each counted once |
 | `expanded` | `true` if every call of the function was [expanded](#small-functions-expanded-at-their-calls), so the function has no code of its own. Its byte counts are 0 and its `address` is `null` |
 | `allocates` | Whether the function, or one that it calls, opens an `arena`, takes memory from one, or takes memory from the kernel (`mmap`, `brk`) |
-| `uses_arena` | Whether the function, or one that it calls, opens an `arena` or takes memory from one. Arenas live in memory that the program has from the start |
+| `uses_arena` | Whether the function, or one that it calls, opens an `arena` or takes memory from one. The memory of an arena is part of the frame of the function that opens it |
 | `system_calls` | Linux system calls that the function can reach, directly or through a function that it calls, when no check fails |
 | `failure_calls` | What a failed check adds: `writev` for the message and `exit_group` to stop |
 | `checks` | Checks at run time: `bounds` for an index or a slice, `division` for a zero divisor, `assert` for `assert`, `error_number` for the range of the number in `fail` |
@@ -1571,20 +2242,20 @@ This example shows one entry of each list:
   "platform": "linux/amd64",
   "package": "mean",
   "program": {
-    "file_bytes": 1450,
+    "file_bytes": 1418,
     "functions": 7,
-    "code_bytes": 939,
+    "code_bytes": 903,
     "data_bytes": 578904,
-    "stack_bytes_max": 416,
+    "stack_bytes_max": 328,
     "checks": 3,
     "startup_calls": ["writev", "exit_group"],
     "system_calls": ["write", "writev", "exit_group"]
   },
   "largest": [
-    {"name": "system.printNumber", "code_bytes": 340}
+    {"name": "system.printNumber", "code_bytes": 309}
   ],
   "functions": [
-    {"name": "mean.Mean", "file": "mean.kd", "line": 4, "address": "0x400196", "code_bytes": 114, "frame_bytes": 24, "stack_bytes_max": 32, "calls": [], "allocates": false, "uses_arena": false, "system_calls": [], "failure_calls": ["writev", "exit_group"], "checks": {"bounds": 0, "division": 1, "assert": 0, "error_number": 0}, "loops": 1, "expanded": false, "constant_time": false, "constant_time_reason": "variable-latency div at +0x5c (amd64)"}
+    {"name": "mean.Mean", "file": "mean.kd", "line": 4, "address": "0x40019d", "code_bytes": 114, "frame_bytes": 24, "stack_bytes_max": 32, "calls": [], "allocates": false, "uses_arena": false, "system_calls": [], "failure_calls": ["writev", "exit_group"], "checks": {"bounds": 0, "division": 1, "assert": 0, "error_number": 0}, "loops": 1, "expanded": false, "constant_time": false, "constant_time_reason": "variable-latency div at +0x5c (amd64)"}
   ]
 }
 ```
@@ -1597,7 +2268,7 @@ This example shows one entry of each list:
 | `largest` | Up to ten functions |
 | `functions` | All functions, in the order in which they lie in the program |
 | `file` | The name that the message of a failed check shows |
-| `address` | Where the function starts in memory, or `null` for an expanded function |
+| `address` | Where the function starts in memory, or `null` for an expanded function and for one that is not in the program |
 | `stack_bytes_max` | A number, `"unbounded"`, or [`"unknown"`](#what-the-numbers-mean) |
 
 ### Assert a fact
@@ -1718,10 +2389,12 @@ You can leave out both: `@realtime` verifies every rule except the number of byt
 | A call that can come back to a function on the way, also with `@stack_bound` | `KD8003` `reaches a recursive call, so its stack has no bound: mix -> walk -> walk` |
 | An `arena` block, also one of fixed size | `KD3405` `takes memory from an arena: mix -> system.Region.alloc_zeroed` |
 | A system call that can wait, such as `write` | `KD3405` `can block in the system call write: ...` |
-| A send, a receive, a new channel or an `alt` | `KD3405` `can block in a channel operation: ...` |
+| A send, a receive or a new channel | `KD3405` `can block in a channel operation: ...` |
+| `alt` | `KD3405` `can block in alt: ...` |
 | `par` | `KD3405` `can block in par, which waits for its branches: ...` |
 | `net.*` | `KD3405` `can block in a network operation: ...` |
 | `os.exit` | `KD3405` `can end the program with os.exit: ...` |
+| `rfork` | `KD3405` `opens a namespace with rfork, and the kernel can make a program wait there` |
 | A call of a function value | `KD3405` `calls through a function value, and that function can block: ...` |
 | A function that declares `/fs`, `/net`, `/proc` or `/rand` after `uses`, even if it does not use it | `KD3405` `declares /fs, and that access can block: ...` |
 
@@ -2060,16 +2733,16 @@ A program with `@budget(threads = 1)` runs in a tape build as it does in a norma
 | Program | Platform | Size without | Size with `--tape` |
 |---|---|---|---|
 | One that prints a line | Linux/amd64 | 0.7 KB | 40.3 KB |
-| | Linux/arm64 | 2.9 KB | 40.6 KB |
+| | Linux/arm64 | 3.1 KB | 40.7 KB |
 | | macOS | 33.3 KB | 66.4 KB |
 | The DeltaDB server | Linux/amd64 | 310 KB | 357 KB |
 | | Linux/arm64 | 270 KB | 397 KB |
 | | macOS | 298 KB | 430 KB |
-| This compiler | Linux/amd64 | 8,463 KB | 8,629 KB |
+| This compiler | Linux/amd64 | 10,499 KB | 10,710 KB |
 
 A KB is 1,000 bytes here. To measure your own program, build it with and without `--tape` and compare the files.
 
-About 39 KB are code that every tape build has. The rest is the table of places, which holds each call in the source with its names and locals. The program reads the table only for a stop, a trace or a message. On arm64, 16 bytes of code before each call in the source also ask whether the replay stops there.
+About 40 KB are code that every tape build has. The rest is the table of places, which holds each call in the source with its names and locals. The program reads the table only for a stop, a trace or a message. On arm64, 16 bytes of code before each call in the source also ask whether the replay stops there.
 
 A call takes 40 bytes on the tape plus the bytes that the kernel returned. Bytes that the program writes are not stored, only their digest. A build without `--tape` contains none of this code.
 
@@ -2152,7 +2825,7 @@ Such a program opens its tape before the seal applies, so a program without writ
 
 ### Limits of this version
 
-- `--tape` refuses `proc.exec`, because another program takes over, and `proc.fork` and `proc.try_wait`, because a tape cannot replay a second process. It also refuses `fs.mmap_ro` and `clock.sleep_ms`.
+- `--tape` refuses `proc.exec`, because another program takes over, and `proc.fork` and `proc.try_wait`, because a tape cannot replay a second process. It also refuses `rfork`, `fs.mmap_ro` and `clock.sleep_ms`.
 - `--tape` supports package builds. `kuda run`, `kuda test` and the [single-file driver](#choose-a-platform) do not accept it.
 - A child of `proc.spawn` writes to the terminal itself. Its exit status is on the tape and its output is not. `proc.run` returns the output to the program, so it replays in full.
 - The program always has a stack of 8 MiB, whatever `ulimit -s` says. The tape uses file descriptor 200, so `ulimit -n` must be higher than that.
@@ -2222,7 +2895,7 @@ The server checks a document together with the other files of its package, so a 
 - A folder is one package if all its `.kd` files name the same package and at most one has a `main`. Files that end in `_test.kd` and hidden files do not count. In any other folder, for example a folder of scripts, each document is checked alone. A document that is not a file on this machine is also checked alone.
 - The text of the document is the one in the editor. The other files are read from disk at each check. Save a file to make its new names known to the other documents.
 - The server runs only the checker and does not compile. It does not report a misuse of an imported package, an undefined variable or a [form that the native compiler does not support](#forms-that-the-native-compiler-does-not-support) (`KD2415`). Run `kuda check` on the folder for the complete result.
-- It reads every document as Kuda source, so a `.kdm` file gets `KD1001`.
+- A `.kdm` document gets the errors of the [markup compiler](../../docs/KUDA_MARKUP.md#diagnostics-kd6000kd6010), `KD6000` to `KD6010`. A name in `{...}` that nothing defines is not reported; `kuda check` on the folder finds it.
 
 In four cases the server cannot use the other files: one of them does not parse, one cannot be read, together they are larger than 1,048,576 bytes, or the folder has more entries than fit into a 65,536-byte list. It then checks the document alone and leaves out `KD2002` and `KD2005`, because another file could define the name or the type. A name that nothing defines is then not reported either.
 
@@ -2231,7 +2904,7 @@ In four cases the server cannot use the other files: one of them does not parse,
 A document that the server cannot check completely gets one `KD1000` diagnostic instead of a partial result. The reasons are:
 
 - The text is larger than 262,144 bytes.
-- The source fills a table of the parser or the checker, for example with more than 254 comment lines in a row or more than 11 nested parentheses. See [Size limits](#size-limits).
+- The source fills a table of the parser or the checker, for example with more than 254 comment lines in a row or more than 128 levels of nesting. See [Size limits](#size-limits).
 - 128 other documents are open. `textDocument/didClose` makes room for another one.
 
 If an edit makes a document too large, the server drops its text and repeats `KD1000` on each change. Send the full text or open the document again to bring it back.
@@ -2291,9 +2964,9 @@ The server never guesses. Where it is not sure, definition, hover and `prepareRe
 - A field or a method of a value whose type the server cannot tell
 - References to a name of the package while one of its files does not parse or cannot be read
 - A document that does not parse. Completion alone also works in one with a single unfinished line
-- `.kdm` documents
+- `.kdm` documents. They have no lenses either. Hover works there, and shows the component around the cursor
 
-Hover has one exception: on a keyword, a literal, a comment or a type such as `i64`, it shows the signature of the declaration around the cursor.
+Hover has one exception in a `.kd` document: on a keyword, a literal, a comment or a type such as `i64`, it shows the signature of the declaration around the cursor.
 
 #### When a rename is refused
 
@@ -2328,7 +3001,7 @@ A request about names covers a package of at most 512 files, and the files besid
 
 ```text
 code 114 B · frame 24 B · no calls · no allocation · no system calls
-code 114 B · frame 96 B · 3 calls · no allocation · write
+code 121 B · frame 72 B · 3 calls · no allocation · write
 ```
 
 The numbers are those of [`kuda facts`](#see-what-each-function-costs) for Linux/amd64. A lens is only a title; it has no command.
@@ -2358,7 +3031,7 @@ The numbers are those of [`kuda facts`](#see-what-each-function-costs) for Linux
 | `kuda_symbols` | Declarations with kind, line and byte range |
 | `kuda_font_lint` | Lint report for the text of a `.kdfont` font source |
 | `kuda_font_specimen` | An SVG picture of the font |
-| `kuda_api` | Short help on a `topic`: `sugar`, `idioms`, `fmt`, `font`, `syntax`, `capabilities`, `errors` or `modules` |
+| `kuda_api` | Short help on a `topic`: `sugar`, `idioms`, `fmt`, `font`, `syntax`, `capabilities`, `errors`, `modules` or `kdm` |
 
 `kuda_check` and `kuda_verify` check the given text alone, and do not compile it.
 
@@ -2376,12 +3049,13 @@ To test both servers, run their test suite against a compiler:
 ./bin/kuda build --platform=linux/arm64 -o ./hello-arm examples/hello_cell.kd
 ```
 
-It starts on kernels with pages of 4, 16 or 64 KiB. A failed check prints the same message as on Linux/amd64. `--seal`, `--io=uring` and `--pprof` are not available. [Speed of macOS programs](#speed-of-macos-programs) lists what differs from amd64 in the generated code. The programs were tested in an emulator only, so there are no times for them.
+It starts on kernels with pages of 4, 16 or 64 KiB. A failed check prints the same message as on Linux/amd64. `--io=uring` and `--pprof` are not available. [Speed of macOS programs](#speed-of-macos-programs) lists what differs from amd64 in the generated code. The programs were tested in an emulator only, so there are no times for them.
 
 Results are the same as on Linux/amd64, with these differences:
 
 - An invalid operation on floats, such as `0.0 / 0.0`, gives a NaN with the sign bit clear. On amd64 it is set. `println` prints `nan` for both. Only `math.f64_bits`, `math.f32_bits` and `math.copysign` show the sign.
 - Frames are multiples of 16 bytes, so `@budget(stack = ...)` and an assertion on bytes can need another number.
+- `--seal` builds, and the manifest names the platform `linux/arm64`. A sealed program for this platform has not run on an Arm kernel yet. In `qemu-aarch64` it ends at once with status 71 and `seal: cannot install system call filter`, because the emulator does not take the filter.
 
 ### Test these programs without an Arm machine
 
@@ -2398,8 +3072,8 @@ These suites in `scripts` read the same variable:
 
 | Suite | With an emulator |
 |---|---|
-| `test_kudac_codegen.kd`, `test_kudac_vector.kd`, `test_kudac_darwin.kd`, `test_kudac_format.kd`, `test_kudac_collections.kd`, `test_kudac_const.kd` | Runs its programs on Linux/arm64 too, except one that starts itself, and prints how many ran |
-| `test_kudac_mir.kd` | Runs the programs that it builds with and without [`--mir`](#compile-through-the-intermediate-form) |
+| `test_kudac_codegen.kd`, `test_kudac_vector.kd`, `test_kudac_darwin.kd`, `test_kudac_format.kd`, `test_kudac_collections.kd`, `test_kudac_const.kd`, `test_kudac_borrow.kd`, `test_kudac_enum.kd`, `test_kudac_funcval.kd`, `test_kudac_generic.kd`, `test_kudac_mdpp.kd`, `test_kudac_tuple.kd` | Runs its programs on Linux/arm64 too, except one that starts itself, and prints how many ran |
+| `test_kudac_mir.kd` | Runs the programs that it builds with and without [the intermediate form](#compile-through-the-intermediate-form) |
 | `test_kudac_tape.kd`, `test_kudac_where.kd` | Runs each case a second time for Linux/arm64 |
 | `test_kudac_tape_cross.kd` | Replays each tape on the platform that did not record it |
 
@@ -2503,7 +3177,7 @@ The first suite runs none of the programs for macOS. It does this:
 - It builds programs for macOS, reads their headers and load commands, and compares each page hash of the signature with the SHA-256 of the page.
 - It reads the names of the functions that a program imports. It fails for a name that is not in its list `allowed`, and for an instruction that enters the kernel. A new function of macOS in the runtime needs an entry in that list.
 - It checks the size of the code, the frames and the number of checks of a few functions with `@assert_fact`.
-- It builds the fourteen programs of the next section for the machine that it runs on and compares their output. With an [emulator](#test-these-programs-without-an-arm-machine) it also runs thirteen of them for Linux/arm64, which uses the same code generator. The last one starts itself, and the kernel of an x86-64 machine cannot start an arm64 program.
+- It builds fourteen of the fifteen programs of the next section for the machine that it runs on and compares their output. It builds the other one, `mir-globals`, for macOS only. With an [emulator](#test-these-programs-without-an-arm-machine) it also runs thirteen of them for Linux/arm64, which uses the same code generator. The last one starts itself, and the kernel of an x86-64 machine cannot start an arm64 program.
 
 The second suite has the programs with tasks and the network. On Linux it builds each one for both systems, runs the one for Linux and checks its output, and reads the names that the one for macOS imports.
 
@@ -2511,7 +3185,7 @@ The second suite has the programs with tasks and the network. On Linux it builds
 
 Four suites run on the Mac. For each one, you build the suite for macOS on Linux, copy it to the Mac together with `kuda-mac` and a folder, and start it there. A suite starts only the compiler and the programs that it built.
 
-**Programs.** Each of the fourteen programs gives another output or status if the compiler loses a register, a frame, a check or an argument. The last two call macOS for files, folders, child processes, pipes and clocks.
+**Programs.** Each of the fifteen programs gives another output or status if the compiler loses a register, a frame, a check or an argument. Two of them, `files` and `children`, call macOS for files, folders, child processes, pipes and clocks.
 
 1. On Linux, build the suite:
 
@@ -2520,7 +3194,7 @@ Four suites run on the Mac. For each one, you build the suite for macOS on Linux
    ```
 
 2. Copy `suite-mac` and `kuda-mac` to the Mac and make an empty folder `programs` next to them.
-3. On the Mac, run the suite with the compiler and the folder. It prints fourteen `PASS` lines and exits with status 0:
+3. On the Mac, run the suite with the compiler and the folder. It prints fifteen `PASS` lines and exits with status 0:
 
    ```sh
    ./suite-mac ./kuda-mac ./programs
@@ -2528,7 +3202,7 @@ Four suites run on the Mac. For each one, you build the suite for macOS on Linux
 
 `programs` then holds the sources and binaries, and you can delete it.
 
-**[Loops with vector code](#loops-that-handle-16-bytes-per-step).** The cases cover every length from 0 to 70 at every start offset from 0 to 17, overlapping slices, ranges that end outside a slice, and slices that end where the memory of the program ends. The suite on Linux writes the output and the status of each program to `results.txt` in the folder, and the Mac must give the same.
+**[Loops with vector code](#loops-that-handle-16-bytes-per-step).** The cases cover every length from 0 to 70 at every start offset from 0 to 17, overlapping slices, ranges that end outside a slice, and slices that end where the memory of the program ends. Each case runs twice: with the default options and with `--direct`. The suite on Linux writes the output and the status of each program to `results.txt` in the folder, and the Mac must give the same.
 
 1. On Linux, build the suite, and run it with a new folder as the second argument:
 
@@ -2564,7 +3238,7 @@ Four suites run on the Mac. For each one, you build the suite for macOS on Linux
 
 The programs listen on 127.0.0.1 only, on ports from 20000 to 29999. The suite starts `/bin/sh` for the program that has 1,000 connections at the same time, because that one needs more than 256 descriptors.
 
-**Tapes from Linux.** The suite on Linux records fourteen programs with `--tape`, for Linux/amd64 and for Linux/arm64, and leaves the tapes and what each program printed in a folder. The Mac must print the same.
+**Tapes from Linux.** The suite on Linux records sixteen programs with `--tape`, for Linux/amd64 and for Linux/arm64, and leaves the tapes and what each program printed in a folder. The Mac must print the same.
 
 1. On Linux, build the suite, and run it with a new folder as the second argument. Without `KUDA_ARM64_RUNNER` it records on Linux/amd64 only:
 
@@ -2657,10 +3331,17 @@ func main() {
 | `browser.New(class, arguments...)` | `new class(arguments...)` |
 | `browser.Type(value)` | `typeof value` |
 | `\| e: browser.Value \| { ... }` | A function |
+| `browser.Await(promise)` | `await promise`. The function around it returns a promise |
+| `browser.Invoke(item, "close", ...)` | A call of a method that may be missing |
+| `browser.Try(run, recover)`, `browser.TryAsync(run, recover)`, `browser.Throw(error)` | `try`, `catch` and `throw` |
+
+[The language of the browser target](../../docs/WEB_AND_GFX3D.md#the-language-of-the-browser-target) lists the functions, and says how `defer`, `@embed_str` and exported constants work.
 
 The output runs in strict mode and calls `main` when present. Use `import "./view.js" as view` for a local ES module and `@export("render")` on a function to publish it. A library with exports can omit `main`. Load an ES module with `<script type="module">`. See [the two-file example](../../docs/WEB_AND_GFX3D.md#import-and-export-es-modules).
 
 The target refuses what it cannot translate and gives the position. For example, a variable without an initial value gives `browser bindings require an initializer`. A failed build writes no file. `docs/WEB_AND_GFX3D.md` has more about programs for a web page.
+
+`kuda build --target=browser --compact` writes a shorter module, with short names and no line breaks. Exported names stay. The module of the program above has 212 bytes with the flag and 379 without it.
 
 ## Speed of Linux/amd64 programs
 
@@ -2670,11 +3351,13 @@ The compiler does five things to make programs faster. They need no flag, and th
 - It passes scalar arguments and results in registers and gives a function only the stack frame that it needs.
 - It leaves out an index or division check when a stated rule proves that the check cannot fail.
 - It expands a very small function at its calls.
-- It handles 16 bytes per step in a loop that fills, copies or compares an array or slice.
+- It handles 16 bytes per step in a loop that fills, copies or compares an array or slice, or adds up its elements.
+
+Most functions go through [an intermediate form](#compile-through-the-intermediate-form), which chooses registers and frames by rules of its own. The two sections about [locals](#locals-in-registers) and [calls](#calls-and-stack-frames) describe the functions that do not, and every function of a build with `--mir=off`.
 
 The checks that remain, their messages, the exit statuses and integer wrapping do not change. The same input produces the same bytes.
 
-The table shows the best of 15 runs, or of nine for the last line, on one Intel Core Ultra 9 285 host. Other work ran on the host at the same time. The first column was measured earlier on the same host. The last column also used `-fno-tree-vectorize`. The last line compiles one fixed version of the compiler's source.
+The table shows the best of 15 runs, or of nine for the last line, on one Intel Core Ultra 9 285 host. Other work ran on the host at the same time. All times are from before the intermediate form became the default. The first column was measured earlier on the same host. The last column also used `-fno-tree-vectorize`. The last line compiles one fixed version of the compiler's source.
 
 | Program | Locals on the stack | Locals in registers | Now | `gcc -O0` | `gcc -O2` |
 | --- | --- | --- | --- | --- | --- |
@@ -2763,8 +3446,8 @@ For the compiler itself:
 
 ```text
 $ ./bin/kuda build --proof-opt=count -o ./rebuilt kudac/standalone
-proof-opt: removed 1410 of 19602 index checks and 28 of 69 division checks
-proof-opt: loops with vector code: 93
+proof-opt: removed 2099 of 26613 index checks and 44 of 103 division checks
+proof-opt: loops with vector code: 145
 ```
 
 The numbers count places in the emitted code, so a function that is expanded twice counts twice. A division by a literal other than 0 has no check and is not counted.
@@ -2790,7 +3473,9 @@ func equal(xs: []u8, ys: []u8, n: usize) -> bool {
 
 The program behaves as if each loop took one element at a time. That includes slices that overlap and an index check that fails.
 
-The compiler looks for these shapes and no others:
+This section describes the direct path of the compiler, which writes the code of a function in one pass. A default build also uses [an intermediate form](#compile-through-the-intermediate-form), which has vector code for more loops, such as a sum. [Which loops get vector code](#which-loops-get-vector-code) compares the two.
+
+The direct path looks for these shapes and no others:
 
 | Shape | The whole body of the `for` loop | Elements |
 | --- | --- | --- |
@@ -2803,7 +3488,7 @@ The compiler looks for these shapes and no others:
 - `xs` and `ys` are arrays or slices, given by a name or by struct fields as in `self.data[i]`. A reference to an array works too.
 - `c` is a value that the loop does not change. It can use arithmetic and casts, but no call, no element of an array, `/` or `%`.
 
-A loop that differs in any point runs one element at a time. So does a loop in a `par` branch or a `defer` body, a fill or copy over a constant range of fewer than 32 elements, and a compare of fewer than 64 bytes.
+On the direct path, a loop that differs in any point runs one element at a time. So does a loop in a `par` branch or a `defer` body, a fill or copy over a constant range of fewer than 32 elements, and a compare of fewer than 64 bytes.
 
 The compiler emits the usual loop and puts a faster one in front of it. When the program reaches the loop, the faster one does this:
 
@@ -2835,7 +3520,7 @@ A call has a cost even when the function does little. The compiler puts the body
 - The function is not generic and has no `@budget`, `@stack_bound`, `@assert_fact` or disk limit. A function with `@realtime` can be expanded.
 - The call is not in a `par` branch or a `defer` body.
 
-Expansions go at most five deep and add at most 2,400 tokens to a function, so a function that calls itself can grow a lot. `kuda facts` shows this function with 3,474 bytes of code, and with 76 bytes when an `@assert_fact` keeps it from being expanded:
+Expansions go at most five deep and add at most 2,400 tokens to a function, so a function that calls itself can grow a lot. `kuda facts` shows this function with 2,672 bytes of code, and with 76 bytes when an `@assert_fact` keeps it from being expanded:
 
 ```kuda
 func fib(n: i32) -> i32 { if n < 2 { return n } return fib(n - 1) + fib(n - 2) }
@@ -2859,7 +3544,7 @@ This example is made to show the largest effect. Expect less from ordinary progr
 
 A profile changes which locals get registers and which functions are expanded. A simple function of up to 120 tokens is expanded if it was called at least 1,000 times. A function that never ran is not expanded.
 
-An entry counts when the package, function, line and loop number all match, so make a new report after you edit the source. Functions without a matching entry, and functions that never ran, use loop depth. When nothing matches, the compiler prints a note and continues. It skips the program's own lines in the file, and you can append reports from several runs.
+An entry counts when the package, function, line and loop number all match, so make a new report after you edit the source. A build with `--pgo` does not use [the intermediate form](#compile-through-the-intermediate-form), so compare its speed with a normal build before you ship it. Functions without a matching entry, and functions that never ran, use loop depth. When nothing matches, the compiler prints a note and continues. It skips the program's own lines in the file, and you can append reports from several runs.
 
 - The build stops with `KD3402` and writes no output when the file is missing, has no `kuda-count` line, or has a damaged one.
 - For a macOS program, make the counts with a Linux/amd64 build, because `--instrument=counts` does not build for macOS.
@@ -2867,26 +3552,29 @@ An entry counts when the package, function, line and loop number all match, so m
 
 ### Compile through the intermediate form
 
-The compiler reads a function and writes its machine code in one pass. `--mir` puts an intermediate form between the two, called MIR. It is a first version, for people who work on the compiler and for programs with hot loops over numbers. It is off by default.
+The compiler has two ways to write the machine code of a function. The direct path reads the function and writes its code in one pass. The other way puts an intermediate form between the two, called MIR, and improves the function there. A default build uses MIR for each function that it can express, and the direct path for the others. `--direct` turns MIR off. In v0.20.0 and before, you had to ask for MIR with `--mir`.
 
-`--mir=count` prints how much of the program used it. For the compiler itself:
+`--mir=count` prints how much of the program went through MIR. For the compiler itself:
 
 ```text
 $ ./bin/kuda build --mir=count -o ./rebuilt kudac/standalone
-mir: 3984 of 3993 functions (99.7 percent) went through MIR, 9 fell back
-mir: 8 fell back: the statement arena
-mir: 1 fell back: os.resources
+mir: 5226 of 5289 functions (98.8 percent) went through MIR, 63 fell back
+mir: 61 fell back: a loop with vector code
+mir: 2 fell back: a function value
 ```
 
-A function that MIR cannot express is compiled as without the flag, so a program that builds without `--mir` also builds with it. The program prints the same text, stops at the same checks with the same messages and ends with the same status.
+The numbers belong to this one program. They count each function that gets code, so a function that is [expanded at all its calls](#small-functions-expanded-at-their-calls) does not count. `100.0 percent` means that no function of the program fell back. It does not mean that MIR knows the whole language, and the next program can have another share.
+
+A function that falls back is compiled as with `--direct`, so a program that builds with `--direct` also builds without it. Both programs print the same text, stop at the same checks with the same messages and end with the same status.
 
 | Flag | Effect |
 | --- | --- |
-| `--mir` | Uses MIR for each function that it can express |
+| `--mir` | Uses MIR for each function that it can express. This is the default |
+| `--direct`, `--mir=off` | Uses the direct path for all functions |
 | `--mir=count` | The same, and prints the counts and the first reason of each function that fell back |
-| `--mir=print` | The same, and writes the MIR of each function to standard output |
+| `--mir=print` | The same, and writes the MIR of each function that did not fall back to standard output |
 | `--mir=verify` | The same, and checks the MIR after it is built and after each pass. A broken rule stops the build |
-| `--mir=check:FILE` | Reads MIR in the form of `--mir=print` from `FILE` and checks it against the functions of the program. This writes no program. The status is 1 if a function breaks a rule |
+| `--mir=check:FILE` | Reads what `--mir=print` wrote from `FILE` and checks it against the functions of the program. This writes no program. The status is 1 if a function breaks a rule |
 
 You can give the flag more than once, for example `--mir=count --mir=verify`.
 
@@ -2924,38 +3612,68 @@ b3:
 }
 ```
 
-MIR covers numbers, text, slices, arrays, structs, references, optionals, results with `?` and `??`, `match` on numbers, text and enums without data, `if`, `while`, `for`, `break`, `continue`, `defer`, `return`, `fail`, calls and `print`. A function falls back when it uses one of these:
+MIR covers these statements: `let`, `var`, assignments, `if`, `guard`, `while`, `for`, `match`, `break`, `continue`, `defer`, `errdefer`, `return`, `fail`, `arena` and calls. It covers numbers, text, slices, arrays, structs, tuples, references, optionals, results with `?` and `??`, enums without data, the `atomic` functions, `os.resources` and `print`. A function falls back when it has one of these:
 
-- `par`, `alt`, channels, `arena` or network calls.
+- A loop with vector code that only the direct path has. See [the next section](#which-loops-get-vector-code).
+- `par`, `alt`, channels or network calls.
 - Vector values, matrices, or one of the `math` functions `sqrt`, `sin`, `cos`, `tan`, `exp`, `atan2` and `copysign`.
 - A [`@banked` variable](#keep-two-copies-of-a-package-variable), or `proc.fork` in a program with tasks.
 - `@assert_fact` or a budget for disk writes.
+- An entry in the report that you give with [`--pgo`](#use-measured-counts).
 - An enum with data, or a `match` with a condition, a name for the value or a block that gives a value.
 - A [function value or a closure](#function-values-and-closures).
 - More than 32,768 instructions, 2,048 blocks or 512 variables.
 
-The passes compute constants, remove copies, repeated and unused work, and move work that does not change out of a loop. In a loop that calls nothing and has one exit, an index check that would run in each step runs once before the loop, for the last index.
+The passes compute constants, remove copies, repeated and unused work, and move work that does not change out of a loop. They turn `/` and `%` of an unsigned number by a power of two into a shift or a mask, and leave out a store that a later store covers. In a loop that calls nothing and has one exit, an index check that would run in each step runs once before the loop, for the last index.
 
-Measure your program before you decide. This is the best of seven runs on the host of the first table, with other work running:
+This is the median of 15 runs on a host with the same processor as the first table, with other work running:
 
-| Program | Without `--mir` | With `--mir` | `gcc -O2` |
-| --- | --- | --- | --- |
-| Prime sieve | 133 ms | 134 ms | 109 ms |
-| Recursive Fibonacci | 34 ms | 38 ms | 23 ms |
-| FNV hash over 1 MiB, 200 rounds | 162 ms | 161 ms | 162 ms |
-| Matrix multiplication | 17 ms | 12 ms | 13 ms |
+| Program | `--direct` | Default |
+| --- | --- | --- |
+| Prime sieve | 167 ms | 167 ms |
+| Recursive Fibonacci | 51 ms | 59 ms |
+| FNV hash over 1 MiB, 200 rounds | 231 ms | 227 ms |
+| Matrix multiplication | 24 ms | 16 ms |
+| Comparison of 1 MiB of `u8`, 2,000 rounds | 73 ms | 77 ms |
 
-What to know before you use it:
+The default is slower for Fibonacci. Measure your program with both.
 
-- It works for Linux/amd64, Linux/arm64 and macOS. The Linux/arm64 programs were tested in an emulator only.
-- `--tape`, `--instrument=counts` and a build of a library without `main` do not use MIR. `--pgo` has no effect on a function that goes through MIR.
-- MIR has vector code for a fill, a copy and a sum of elements, but not for a comparison. A loop that compares large data is much slower than without the flag. A loop that adds up the elements of a slice is faster.
-- Frames have other sizes with `--mir`. When a stack limit or an `@assert_fact` does not hold because of that, the whole program is compiled without MIR. A limit that holds only with the smaller frames of MIR passes a build with `--mir` and stops one without it.
-- `kuda build --facts` describes the code of that build. `kuda facts` has no `--mir`.
+What to know:
+
+- MIR works for Linux/amd64, Linux/arm64 and macOS. Programs for Windows and iOS take the direct path. The Linux/arm64 programs were tested in an emulator only.
+- `--tape`, `--instrument=counts`, `--pprof`, `kuda test` and a build of a library without `main` do not use MIR.
+- The two paths give a function frames of other sizes. When a stack limit or an `@assert_fact` does not hold because of MIR, the whole program takes the direct path. A limit that holds only with the smaller frames of MIR passes a default build and stops one with `--direct`.
+- `kuda build --facts` describes the code of that build. `kuda facts` has no flag for the path.
+
+### Which loops get vector code
+
+A loop with vector code handles 16 bytes per step instead of one element. Each path knows some loops that the other does not:
+
+| Loop | Direct path | MIR |
+| --- | --- | --- |
+| Fill, `xs[i] = c`, or copy, `xs[i] = ys[i]` | `bool` and integers | Any number, also in a `while` loop. The index is `i`, and no index check stays in the loop |
+| Fill or copy with an offset, `xs[at + i] = ys[i]` | `bool` and integers | No, unless all index checks are proven or run before the loop |
+| Compare, `if xs[i] != ys[i] { ... }` | `bool` and integers | No |
+| Sum, `total += xs[i] as u64` | No | `u8`. On amd64 also `u32`, `u64` and `i64` |
+| `xs[i] = ys[i] + zs[i]`, or with `-` or `*` | No | `i32`, `u32`, `f32` and `f64` |
+
+A default build never loses vector code that the direct path has. When the direct path has vector code for a loop and MIR does not, the whole function takes the direct path. So this function has vector code for the comparison and adds one element at a time:
+
+```kuda
+func check(xs: []u8, ys: []u8) -> u64 {
+    guard xs.len == ys.len else { return 0 }
+    var total: u64 = 0
+    for i in 0..xs.len { total += xs[i] as u64 }
+    for i in 0..xs.len { if xs[i] != ys[i] { return 0 } }
+    return total
+}
+```
+
+Put the two loops in two functions, and both have vector code. `--proof-opt=count` prints how many loops got it. `--simd=scalar` and `--proof-opt=off` leave out all of it, on both paths.
 
 ### Speed of macOS programs
 
-Programs for macOS on Apple Silicon use all five methods. The first table shows the effect of the first four. It has the best of seven runs, or of five for the last line, on one Apple Silicon Mac with macOS 27.3.1 and Apple clang 21.0.0. The last column also used `-fno-vectorize -fno-slp-vectorize`. The last line compiles one version of the compiler's source on the Mac.
+Programs for macOS on Apple Silicon use all five methods. The times in this section are from v0.20.0 or before, when a build did not use [the intermediate form](#compile-through-the-intermediate-form) by itself. The first table shows the effect of the first four methods. It has the best of seven runs, or of five for the last line, on one Apple Silicon Mac with macOS 27.3.1 and Apple clang 21.0.0. The last column also used `-fno-vectorize -fno-slp-vectorize`. The last line compiles one version of the compiler's source on the Mac.
 
 | Program | Locals on the stack | First four | `cc -O0` | `cc -O2` | `cc -O2`, no vectors |
 | --- | --- | --- | --- | --- | --- |
@@ -3099,7 +3817,7 @@ The names of dependency and package must match. The compiler rejects conflicting
 | `KD5002` | There is no bundled library with this name |
 | `KD5003` | The import is missing, relative, or names a module that the manifest does not declare |
 | `KD5004` | The import is an `internal` package of another parent folder |
-| `KD5005` | The files of a folder name different packages |
+| `KD5005` | The files of a folder name different packages. The message lists each package with one of its files, and `check --json` has them under `packages` |
 | `KD5011` | A file imports two packages whose names end in the same word |
 | `KD5014` | The version is not in the cache, or the manifest in the cache has another name or version |
 
@@ -3146,7 +3864,12 @@ The compiler does not enforce every policy that a workspace can declare.
 
 ### Write and check a lockfile
 
-`kuda lock` writes `kuda.lock` beside the manifest. The file has the version, the digests and the capabilities of your package and of each dependency, also of a dependency with a path. `[package.sources]` records every non-test `.kd` file belonging to the package by normalized relative path (relative to `src/` when that directory exists, otherwise relative to the package root), excluding nested sub-packages with their own `kuda.toml` and ignored build/cache directories (`.git`, `.kuda`, `.k8d`, `.cache`, `dist`):
+`kuda lock` writes `kuda.lock` beside the manifest. The file has the version, the digests and the capabilities of your package and of each dependency, also of a dependency with a path. For each package it lists the SHA-256 digests of the files:
+
+- `[package.sources]` has each `.kd` and `.kdm` file, without the tests. A path starts at `src/` if the package has that folder, and otherwise at the folder of the package.
+- `[package.tests]` has each `*_test.kd` file, also one outside `src/`. A path starts at the folder of the package. A package without such a file has no such table.
+
+Both leave out a folder with a `kuda.toml` of its own and the folders `.git`, `.kuda`, `.k8d`, `.cache`, `.eusocia` and `dist`.
 
 ```text
 $ ./bin/kuda lock app
@@ -3155,7 +3878,7 @@ $ ./bin/kuda lock --verify app
 kuda lock: ok (2 package(s) verified)
 ```
 
-The same sources give the same file. After a source of the dependency changed, the checks fail:
+The same files give the same lock. After a source of the dependency changed, the checks fail:
 
 ```text
 $ ./bin/kuda lock --verify app
@@ -3165,13 +3888,32 @@ kuda lock: KD5010 [app] kuda.lock drift at line 22
 | Command | What it does |
 |---|---|
 | `kuda lock` | Writes the file |
-| `kuda lock --verify` | Compares the file with the sources and writes nothing |
+| `kuda lock --verify` | Compares the file with the sources and the tests and writes nothing |
 | `kuda audit` | The same comparison. It also reports a dependency that needs more than the manifest allows (`KD4202`, `KD4305`, `KD4306`), and a version that is neither a version tag nor a commit, because its content can change (`KD5015`) |
 | `check`, `build` | Refuse a package whose sources do not match an existing file |
 
 `--json` works with `lock` and `audit`. All of them end with status 1 when something does not match, except `build`, which ends with status 2.
 
 `kuda lock` writes version 1 of the format. The compiler also reads version 2, which records capabilities, the four budgets of the package, the exported `@no_panic` functions and the exported `@shareable` types.
+
+### Build a test program in a project with a lockfile
+
+A `*_test.kd` file can be a program of its own, with `pkg main` and a `main`:
+
+```sh
+./bin/kuda lock
+./bin/kuda build -o ./e2e tests/e2e_test.kd
+```
+
+- `build`, `run` and `check` compare the file that you name with `[package.tests]`. They stop with `KD5010` if it changed or is not in the table. Run `kuda lock` again after a change that you want.
+- A changed test that you do not name stops no build. `kuda lock --verify` and `kuda audit` report it.
+- `uses` in the lock leaves out the capabilities of the tests. The program itself can use only what `[capabilities]` in `kuda.toml` allows (`KD4202`).
+
+Some commands do not read the lock, for tests or for any other source: `check` of one file without a `main`, and a build of one file with `--target=wasm32`, `--target=browser` or `--target=gopkg`.
+
+A lock without `[package.tests]`, for example one from v0.20.0, stays valid, but a build that names a `*_test.kd` file stops with `KD5010` until you run `kuda lock`. The other way round does not work: if the lock has the table, `build`, `run`, `check` and `test` of v0.20.0 stop with `KD5010`.
+
+A lock has at most 8,192 files in the tables of all packages together, and at most 1 MiB. `kuda lock` leaves out a test with `"`, `\`, `=` or a control character in its path, so a build that names that file stops with `KD5010`.
 
 ## Build DeltaDB
 
@@ -3226,7 +3968,7 @@ It does these steps, and stops at the first one that fails:
 1. It runs the [verifier](#verify-the-bootstrap-in-isolation). Its first three builds use the grammar and the runtime sources of the checkout, the fourth uses the copy inside the rebuilt compiler. Builds two to four must be the same, byte for byte.
 2. It copies the sources, this manual, the Git revision and the compiler into a folder.
 3. It rebuilds the compiler from that folder and compares the bytes.
-4. It runs the test suites from that folder.
+4. It runs the test suites from that folder with `scripts/run_suites.kd`, several at the same time. Their output is in the folder `suites` of the output folder.
 5. It writes the archive and its SHA-256.
 
 With `qemu-aarch64` on the `PATH`, the tests also run arm64 programs. Without it, they only check the headers of the arm64 files.
@@ -3235,7 +3977,7 @@ With `qemu-aarch64` on the `PATH`, the tests also run arm64 programs. Without it
 
 ## Scope and trust
 
-The compiler runs on Linux/amd64 and Linux/arm64. You can also [build it for macOS](#build-for-macos-on-apple-silicon) on Apple Silicon; there is no release archive for macOS.
+The compiler runs on Linux/amd64 and Linux/arm64. You can also build it for [macOS on Apple Silicon](#build-for-macos-on-apple-silicon) and for [Windows](#run-the-compiler-on-windows). There is no release archive for these two.
 
 **Where the compiler comes from.** The first compiler of this kind was built with the Go-based compiler. To rebuild the compiler from the sources in the archive, you need only the compiler in the archive. If the rebuild gives the same bytes, the build is reproducible. That does not show that the compiler you started with is honest, so check where your copy came from before you trust it.
 
@@ -3275,13 +4017,13 @@ func main() uses /io/stdout:wo, /io/stderr:wo {
 | Purpose | Modules |
 |---|---|
 | Text and data in memory | `std.text`, `std.collections`, `std.sort`, `std.core` |
-| Formats | `std.base64`, `std.cbor`, `std.csv`, `std.decimal`, `std.hex`, `std.json`, `std.time`, `std.toml`, `std.uuid`, `std.wire`, `std.xml` |
+| Formats | `std.base64`, `std.cbor`, `std.csv`, `std.decimal`, `std.hex`, `std.json`, `std.time`, `std.toml`, `std.uuid`, `std.wire`, `std.xml`, [`std.mdpp`](#markdown-pages) |
 | Files and archives | `std.env`, `std.flate`, `std.fs`, `std.path`, `std.tar` |
-| Network | `std.http`, `std.https`, `std.url`, `std.tls`, `std.x509`, `std.plan9`, `x.web`, `x.netplay` |
-| Cryptography | `std.crypto`, `std.aead`, `std.bigmod`, `std.ec`, `std.pqc`, `std.rsa`, `std.sha512`, `std.x25519` |
-| Mathematics | `std.math`, `std.math3d`, `std.sci`, `std.space`, `x.turboquant` |
+| Network | `std.http`, `std.https`, `std.url`, `std.tls`, `std.x509`, `std.mesh`, `std.plan9`, `std.web` |
+| Cryptography | `std.crypto`, `std.aead`, `std.bigmod`, `std.ec`, `std.factotum`, `std.mldsa`, `std.pqc`, `std.rsa`, `std.sha512`, `std.x25519` |
+| Mathematics | `std.math`, `std.math3d`, `std.sci`, `std.space` |
 | Tasks | `std.task` |
-| Graphics, sound and text | `std.keyframes`, `std.scene`, `std.selena`, `x.font`, `x.media`, `x.scene3d`, `x.slides`, `x.textlayout` |
+| Graphics, sound and text | `std.keyframes`, `std.media`, `std.scene`, `std.scene3d`, `std.selena`, `std.textlayout` |
 
 `kuda doc` prints the declarations of a library with their comments, for example `./bin/kuda doc stdlib/json.kd`. `stdlib/README.md` in a checkout describes the libraries.
 
@@ -3308,9 +4050,9 @@ To try them:
 
 `Decode` needs a length that is a multiple of 4. Both decoders refuse a `=` in the wrong place and bits at the end that are not zero. The errors are `Base64Err.BadLength`, `Base64Err.BadByte(i)` with the position of the byte, and `Base64Err.Short` for a buffer that is too small.
 
-**`std.hex`** encodes, decodes and validates hexadecimal text with no allocation. `EncodedLen(n)` returns `n * 2` and `DecodedLen(n)` returns `n / 2`. `Encode` writes lowercase digits, `EncodeUpper` writes uppercase digits, `Decode` accepts either case, and `IsValid` reports whether the slice has even length and contains only ASCII hex digits. The errors are `HexErr.OddLength`, `HexErr.InvalidByte` and `HexErr.BufferTooSmall`.
+**`std.hex`** writes bytes as hexadecimal text and reads them back. It takes no memory of its own. `EncodedLen(n)` is `n * 2` and `DecodedLen(n)` is `n / 2`. `Encode` writes `a` to `f` and `EncodeUpper` writes `A` to `F`. `Decode` accepts both. `IsValid` tells whether a text has an even length and only hexadecimal digits. The errors are `HexErr.OddLength`, `HexErr.InvalidByte` and `HexErr.BufferTooSmall`.
 
-**`std.uuid`** generates, formats, parses and validates RFC 4122 UUID v4 values with no allocation. `V4()` fills 16 bytes via `os.random` (needs `/rand:ro`) and sets the version 4 and variant 1 bits. `Format` writes 36 canonical lowercase bytes, `Parse` strictly parses 36-byte lower or upper hex UUID strings, `IsValid` checks canonical syntax, and `Equal` compares two values byte-for-byte. The errors are `UuidErr.InvalidLength`, `UuidErr.InvalidHex`, `UuidErr.InvalidDash` and `UuidErr.BufferTooSmall`.
+**`std.uuid`** makes, writes and reads random UUIDs, which are identifiers of 16 bytes (RFC 4122, version 4). It takes no memory of its own. `V4()` makes one from random bytes of the system and needs `/rand:ro`. `Format` writes the 36 characters in small letters, and `Parse` reads 36 characters in small or capital letters. `IsValid` tells whether `Parse` accepts a text, and `Equal` compares two values. The errors are `UuidErr.InvalidLength`, `UuidErr.InvalidHex`, `UuidErr.InvalidDash` and `UuidErr.BufferTooSmall`.
 
 **`std.collections`** has maps, sets, vectors, rings, heaps and lists over memory that the caller provides. A key is an integer, a `str` or an enum with an `impl` of `collections.TableKey`. A struct cannot be a key, because the map compares keys with `==`. Another type stops the build at the first call of a map function:
 
@@ -3320,7 +4062,7 @@ app.kd:11 near '(': KD2802 type bool does not satisfy trait bound TableKey (in s
 
 **`std.crypto`** compares two secrets with `ConstantTimeEq(a, b)`, which looks at every byte and carries [`@constant_time`](#check-code-that-handles-secrets). `ConstTimeEq` is the same function. `HmacSha256Hex(key, msg, out)` writes an HMAC-SHA256 (RFC 2104) as 64 lower-case hexadecimal digits, and fails with `ENOSPC` (28) if `out` is shorter. `HmacSha256` and `HmacSha256Into` give the 32 bytes.
 
-**`std.env`** reads and parses environment variables with no allocation. `Get`, `GetOr`, `Has`, `Bool`, `Int` and `Uint` wrap `os.env` and declare `/env:ro`. Pure helpers `ParseBool`, `ParseInt` and `ParseUint` trim ASCII whitespace, accept case-insensitive `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off` for booleans, and perform overflow-safe base-10 signed/unsigned 64-bit integer parsing.
+**`std.env`** reads environment variables and takes no memory of its own. `Get`, `GetOr`, `Has`, `Bool`, `Int` and `Uint` read a variable by its name and need `/env:ro`. `ParseBool`, `ParseInt` and `ParseUint` do the same with a text that you give and need no capability. They ignore blanks at both ends. True is `1`, `true`, `yes` or `on`, and false is `0`, `false`, `no` or `off`, in small or capital letters. A number is decimal and has at most 64 bits. For any other text you get the `fallback` that you pass.
 
 **`std.flate` and `std.tar`** unpack and do not pack. `std.flate` reads gzip files and DEFLATE data, and checks the CRC-32 and the length of a gzip file. `std.tar` reads ustar, pax and GNU long names. Both work on pieces and take no memory of their own, so a program can unpack a file of any size while it arrives. This function unpacks a small file that is in memory:
 
@@ -3344,16 +4086,16 @@ The comments at the top of `stdlib/flate.kd` and `stdlib/tar.kd` have the loops 
 |---|---|
 | `DirStart`, `DirNext` | Go through the entries that `fs.list` returned, without `.` and `..` |
 | `CopyFile`, `CopyExecutable`, `CopyFilePreserveMode` | Copy one file. The second gives the copy mode 755; the third copies `fs.mode(src) & 0o7777` |
-| `IsDir`, `IsRegular`, `IsExecutable` | Check the file type and execute bits via `fs.mode`, returning `false` on error |
-| `FileSize(path)` | Opens `path` read-only and returns its byte size via `fs.fsize` |
-| `EnsureDir(path)` | Returns ok if `path` is already a directory, fails with `EEXIST` (17) if a non-directory exists at `path`, otherwise creates it with `fs.mkdir_all` |
-| `RemoveIfExists(path)` | Unlinks `path`, succeeding when `path` does not exist (`ENOENT`, 2) and propagating other errors |
+| `IsDir`, `IsRegular`, `IsExecutable` | Tell whether a path is a folder, a file, or a file that can be started. After an error the answer is `false` |
+| `FileSize(path)` | The size of a file in bytes |
+| `EnsureDir(path)` | Makes a folder with its parents if it is not there. It fails with `EEXIST` (17) if the path is something else than a folder |
+| `RemoveIfExists(path)` | Deletes a file. A file that does not exist is no error |
 | `CopyTree` | Copies a folder of up to 16 levels and keeps symbolic links. It fails with `ENOSPC` if one folder has more than 16 KiB of entries |
 | `RemoveAll` | Deletes a folder and what is in it |
 | `Sha256File` | Digest of a file |
 | `ReadFileAll(path, dst)` | Reads a whole file. It fails with `ENOSPC` (28) if `dst` is smaller than the file |
-| `ReadTrimmed(path, dst)` | Reads a file via `ReadFileAll` and returns the slice trimmed of leading and trailing ASCII whitespace (` `, `\t`, `\r`, `\n`) |
-| `AppendFile(path, data)` | Appends `data` to `path`, creating the file if it does not exist |
+| `ReadTrimmed(path, dst)` | As `ReadFileAll`, and returns the text without blanks, tabs and line ends at both ends |
+| `AppendFile(path, data)` | Writes `data` at the end of a file, and makes the file if it does not exist |
 | `WriteFileAtomic(path, data)` | Writes a file `<path>.tmp.` with 16 random hexadecimal digits, flushes it with `fs.fsync` and renames it to `path`. A reader sees the old content or the new one. After an error it deletes the new file. The result has mode 600 |
 | `TempDir(prefix, dst)` | Makes the folder `/tmp/<prefix>` with 16 random hexadecimal digits at the end, and returns its path in `dst`. It refuses a prefix with `/` or `..` |
 
@@ -3368,15 +4110,16 @@ The import takes the name `fs`. If you also call the built-in functions, write `
 | `SendFileStream(fd, status, mime, extraHeaders, filePath)` | Sends a file of any size in parts of 8 KiB. It never holds the whole file in memory. It gives up when the other side takes nothing for 500 ms, and then returns `false` |
 | `ReceiveLimit(fd, buf, timeoutMs, maxBytes)` | Reads one request of at most `maxBytes` or `buf.len` bytes, whichever is smaller. The limit counts the headers and the marks between chunks. The request line and the headers together also have a limit of 16 KiB |
 | `ReceiveUntil(fd, buf, http.After(ms))` | Reads one request of at most 16 KiB, with one time limit for all of it. In the other functions, each read has its own time limit |
-| `RequestHeader(wire, hdrEnd, name)` | Case-insensitive lookup of a trimmed header value inside raw HTTP/1.1 request headers up to `hdrEnd`, returning `?[]u8` |
-| `ResponseHeader(wire, hdrEnd, name)` | Case-insensitive lookup of a trimmed header value inside raw HTTP/1.1 response headers up to `hdrEnd` (skipping the status line), returning `?[]u8` |
-| `Do(addr, method, path, extraHeaders, reqBody, respBuf, timeoutMs)` | Sends a plain HTTP/1.1 request over TCP and reads the full response into `respBuf`, returning `ClientResp ! (ReceiveErr \| Errno)` |
-| `DoToFile(addr, method, path, extraHeaders, reqBody, outPath, hdrBuf, timeoutMs)` | Sends a plain HTTP/1.1 request over TCP, reads headers into `hdrBuf`, and streams the response body directly to `outPath` in 32 KiB chunks |
-| `BearerToken(wire, hdrEnd)` | Extracts the trimmed token from a case-insensitive `Authorization: Bearer ` header inside raw HTTP/1.1 headers up to `hdrEnd`, returning `?[]u8` |
-| `QueryString(target)` | Returns the query slice after `?` and before any `#`, or `b""` when absent |
-| `StatusText(code)` | Returns the canonical HTTP/1.1 reason phrase for `code`, or `"Status"` if unknown |
-| `WriteJSON(fd, status, body)`, `WriteText(fd, status, body)` | Write HTTP/1.1 responses with `Content-Type`, `Content-Length`, and `Connection: close` |
-| `WriteNoContent(fd)` | Writes an `HTTP/1.1 204 No Content` response with `Content-Length: 0` and `Connection: close` |
+| `BeginFile`, `PumpFile`, `FileDone` | Send a file in parts, so that the program can do other work in between. They also answer a request for one range of bytes. See [Send a file over HTTP](../../docs/PACKAGES_AND_STDLIB.md#send-a-file-over-http) |
+| `RequestHeader(wire, hdrEnd, name)` | The value of a header of a request as `?[]u8`, without blanks at both ends. Upper and lower case of the name do not matter. `hdrEnd` is the place in `wire` where the headers end |
+| `ResponseHeader(wire, hdrEnd, name)` | The same for an answer |
+| `Do(addr, method, path, extraHeaders, reqBody, respBuf, timeoutMs)` | Sends a request without encryption and reads the whole answer into `respBuf`. The result is `ClientResp ! (ReceiveErr \| Errno)` |
+| `DoToFile(addr, method, path, extraHeaders, reqBody, outPath, hdrBuf, timeoutMs)` | The same, but the body of the answer goes to the file `outPath` in parts of 32 KiB, and only the headers go into `hdrBuf` |
+| `BearerToken(wire, hdrEnd)` | The token of the header `Authorization: Bearer ...` as `?[]u8` |
+| `QueryString(target)` | The part of an address after `?` and before `#`, or `b""` |
+| `StatusText(code)` | The usual text for a status, such as `Not Found` for 404, or `Status` for a code that it does not know |
+| `WriteJSON(fd, status, body)`, `WriteText(fd, status, body)` | Write a whole answer with `Content-Type`, `Content-Length` and `Connection: close` |
+| `WriteNoContent(fd)` | Writes the answer 204, which has no body, with `Connection: close` |
 
 **`std.pqc`** has key exchange that is meant to resist quantum computers, and the hash functions that it needs:
 
@@ -3389,6 +4132,65 @@ The import takes the name `fs`. If you also call the built-in functions, write `
 The functions return `false` for a wrong length or a key that is not valid. Those that make a key or a ciphertext take random bytes from the system and declare `/rand:ro`. A program that calls them needs `/rand:ro` in the row of `main`; without it the build stops with `KD4201`. The constants `MLKEM768_PK_BYTES`, `MLKEM768_SK_BYTES`, `MLKEM768_CT_BYTES` and `MLKEM768_SS_BYTES` give the sizes of the buffers.
 
 The inner functions that work on secrets carry [`@constant_time`](#check-code-that-handles-secrets), so `check` and `build` refuse a known cause of a timing leak in their machine code. The functions in the table do not carry it, because they check the lengths and the public key first. No command measures that the code takes the same time for each secret. **Do not rely on it for secret keys.**
+
+**`std.mldsa`** makes and checks signatures with ML-DSA-65 (FIPS 204), which are meant to resist quantum computers:
+
+```kuda
+pkg main
+
+import std.mldsa
+
+var pk: [mldsa.MLDSA65_PK_BYTES]u8
+
+var sk: [mldsa.MLDSA65_SK_BYTES]u8
+
+var sig: [mldsa.MLDSA65_SIG_BYTES]u8
+
+func main() -> i32 uses /rand:ro, /io/stdout:wo {
+    if !mldsa.MlDsa65KeyGen(pk, sk) || !mldsa.MlDsa65Sign(sk, b"a message", b"my app", sig) {
+        return 1
+    }
+    println("{}", mldsa.MlDsa65Verify(pk, b"a message", b"my app", sig))
+    println("{}", mldsa.MlDsa65Verify(pk, b"another one", b"my app", sig))
+    return 0
+}
+```
+
+It prints `true` and `false`. The third argument is a context of up to 255 bytes, and the check needs the same one. The functions return `false` for a buffer of the wrong length. What the last paragraph says about secret keys holds here too.
+
+**`std.factotum`** keeps secret keys in one place, so the rest of a program can use a key and never hold it. A `Vault` has room for 32 keys of at most 256 bytes. It signs with HMAC-SHA256 and seals with ChaCha20-Poly1305, and its list shows the name, the kind and the SHA-256 of each key, not the key:
+
+```kuda
+pkg main
+
+import std.factotum
+
+func main() -> !i32 uses /io/stdout:wo {
+    var v: factotum.Vault
+    factotum.VaultInit(&mut v)
+    factotum.VaultPut(&mut v, "webhook", "prod", factotum.KEY_HMAC, b"a secret of the service")?
+    var sig: [64]u8
+    let n = factotum.VaultSignHMAC(&v, "webhook", b"order 42", sig)?
+    println("{} hex digits", n)
+    println("{}", factotum.VaultVerifyHMAC(&v, "webhook", b"order 42", sig[..])?)
+    println("{}", factotum.VaultVerifyHMAC(&v, "webhook", b"order 43", sig[..])?)
+    var list: [512]u8
+    let m = factotum.VaultListKeysJSON(&v, list)?
+    println("{}", list[0..m].as_str())
+    return 0
+}
+```
+
+It prints:
+
+```text
+64 hex digits
+true
+false
+[{"name":"webhook","namespace":"prod","kind":"hmac","key_sha256":"998ad57e9a8e90c6aacf3c086e3c7acfb0e38d85223e6172549595ff89257556"}]
+```
+
+One program can keep the vault for others. `HandleFrame` and `ServeConn` serve it as files of the 9P2000.L protocol, and `ClientDialUnix` connects to it through a Unix socket. A client needs only `/factotum:ctl` and `/clock:ro`: no files, no network and no environment. The module rests on four runtime calls, `factotum.dial_unix`, `factotum.read`, `factotum.write` and `factotum.close`, which need `/factotum:rw`. The message for `factotum.dial_unix` asks for `ctl`, and the compiler also accepts `rw`. `scripts/test_std_factotum.kd` runs a server and a sealed client on Linux for amd64. A call builds for Linux on arm64, macOS and Windows too; no test runs one there.
 
 **`std.space`** gives positions, directions, transforms and colors a type that names their space, so a call that mixes two spaces does not build.
 
@@ -3408,7 +4210,7 @@ The inner functions that work on secrets carry [`@constant_time`](#check-code-th
 
 The first suite covers the typed functions of the eleven modules above. The second one runs a program for each type of `std.collections` and compares the output with stored results.
 
-`kuda test stdlib/json.kd` runs the test blocks of one library. It refuses the source files of `std.text`, `std.crypto`, `std.sort` and `x.turboquant` with `cannot extend bundled package`, because every build loads these four. The first suite runs a copy of `stdlib/text.kd` under another package name.
+`kuda test stdlib/json.kd` runs the test blocks of one library. It refuses the source files of `std.text`, `std.crypto`, `std.sort` and `std.sci` with `cannot extend bundled package`, because every build loads these four. The first suite runs a copy of `stdlib/text.kd` under another package name.
 
 ## Fetch a file over HTTPS
 
@@ -3486,7 +4288,7 @@ No flag, environment variable or build option turns a check off. To use a trust 
 | Part | Supported | Everything else |
 | --- | --- | --- |
 | Version | TLS 1.3 | refused |
-| Key exchange | X25519 | refused |
+| Key exchange | X25519MLKEM768, which joins X25519 and ML-KEM-768 from [`std.pqc`](#notes-on-single-libraries), or X25519 alone. The client offers both and the server chooses | refused |
 | Cipher suite | `TLS_CHACHA20_POLY1305_SHA256` | refused |
 | Signatures | ECDSA P-256 with SHA-256, ECDSA P-384 with SHA-384, RSA of 2048 to 4096 bits with SHA-256 or SHA-384 | refused |
 | HTTP | HTTP/1.1, a body with a length, in chunks or up to the end, one redirect to an `https` address | refused |
@@ -3496,11 +4298,11 @@ These parts are missing:
 
 - The client does not ask whether a certificate was revoked (CRL, OCSP).
 - It refuses an issuer with name constraints, because it does not check them.
-- On macOS there is no trust store that it can read. `https.Get` returns an error there before it connects.
+- On macOS and Windows there is no trust store that it can read. `https.Get` returns an error there before it connects.
 - It does not use a proxy.
 - A server with TLS 1.2 only, or with AES only, cannot be reached.
 
-X25519 and ChaCha20-Poly1305 have no branch and no array index that depends on a secret. `kuda verify` checks that in their source, and `check` and `build` check the functions with [`@constant_time`](#check-code-that-handles-secrets) also in the machine code. The packages `std.bigmod`, `std.ec` and `std.rsa` are for public keys and signatures only. Their time depends on their input.
+X25519 and ChaCha20-Poly1305 have no branch and no array index that depends on a secret. `kuda verify` checks that in their source, and `check` and `build` check the functions with [`@constant_time`](#check-code-that-handles-secrets) also in the machine code. The inner functions of `std.pqc` that work on secrets carry `@constant_time` too. So do `SignDeterministic` of `std.ec` and the functions below `PublicKey` for P-256, which work on a private key. The time of `std.bigmod`, of `std.rsa` and of the rest of `std.ec` depends on the input: use them for public keys and for checking signatures only.
 
 ### Verify with the TLS suite
 
@@ -3668,7 +4470,7 @@ func Total<T: Area>(items: []T) -> i64 {
 | Message | Cause |
 |---|---|
 | `KD2801` | The `impl` block lacks a method of the trait that has no default |
-| `KD2802 type P does not satisfy trait bound Area` | A type argument without an `impl`. The message shows the first call that needs it |
+| `KD2802` | A type argument without an `impl`. The text is `type does not implement the required trait` or `type P does not satisfy trait bound Area`, and the place is the first call that needs the `impl` |
 | `KD2803` | Two `impl` blocks of one trait for one type, a name that a type has twice, or a call that can mean the method of two traits |
 | `KD2805` | A method whose parameters or result differ from the trait |
 
@@ -3971,7 +4773,7 @@ collections.TableEach(&stock, |name: str, count: i64| { *sum += count })
 
 The copies are in the frame of the function that holds the closure. So a closure that names a local cannot outlive this function: it cannot be returned, and no field, array element, tuple, enum, channel or package variable can hold it (`KD3302`, `KD2015`). A closure cannot capture a linear value, a tuple or an enum that holds one, or a channel (`KD3303`), and cannot return a reference to its own copies (`KD3002`).
 
-If a call through a value returns a reference or a slice, the checker takes it for a part of each argument that is one, and of what the closure borrows. It cannot leave the function that owns that storage (`KD3002`). A linear or an optional result has the rules of a call by name (`KD3101`, `KD2017`).
+If the result of a call through a value can hold a reference or a slice, the checker takes it for a part of each argument that is or holds one, and of what the closure borrows. It cannot leave the function that owns that storage (`KD3002`). See "Views that outlive their storage". A linear or an optional result has the rules of a call by name (`KD3101`, `KD2017`).
 
 A closure costs no memory from an arena, and passing it down costs one register.
 
@@ -3987,7 +4789,7 @@ The compiler does not know which function such a call reaches. A check that depe
 | `@assert_fact` | A fact that is `unknown` does not hold (`KD3403`). |
 | `@constant_time` | The function cannot call a function value, or reach a function that calls one (`KD4401`). |
 | `--seal` | The list also holds the calls of each function whose name is used as a value, and of no function that the program does not use. |
-| `--mir` | A function that uses function values or closures is compiled without it. |
+| `--mir` | A function that uses function values or closures does not go through [the intermediate form](#compile-through-the-intermediate-form). |
 
 ### What does not work yet
 
@@ -4042,7 +4844,7 @@ An enum without data prints its number, and bytes print as text. A struct cannot
 
 The compiler treats a field like an argument:
 
-- The checker applies the same rules to it. An unknown name is `KD2002`, a missing `uses` is `KD4201`, and `{r.val}` needs a presence test (`KD2017`).
+- The checker applies the same rules to it. An unknown name is `KD2002`, a call that the `uses` row of `main` does not cover is `KD4201`, and `{r.val}` needs a presence test (`KD2017`).
 - Fields run from left to right, each one after the text before it is printed.
 - An index out of range or a division by zero stops the program with the line of the field.
 - `?` in a field ends the function.
@@ -4236,6 +5038,20 @@ A declaration without a type takes its type from the value:
 
 A constant below zero needs a type: `const Low: i64 = -3`. Without a type, `const Low = -3` is refused with `KD2004`, because it would be the `u64` with the same bits, 18446744073709551613.
 
+A constant without a type that is a whole number stands for that number. Where a function names it, it has the whole-number type that the place asks for, as a literal has, or `i64`, or `u64` for a value above the range of `i64`. With `const B = 3` and `const C = 300`:
+
+| In a function | Result |
+|---|---|
+| `let y: i64 = -B / 2` | -1 |
+| `let z = -B` | The `i64` -3 |
+| `let f: f32 = -B` | -3.0 |
+| `-B < 0` | `true` |
+| `let w: u8 = C` | `KD2004`: `the constant C is 300, which overflows type u8` |
+| `let w: u8 = -B` | `KD2004`: `the constant B is 3, and -3 underflows unsigned type u8` |
+| `let w: u8 = C as u8` | 44, because the cast says what becomes of the number |
+
+Where a float is wanted, the constant stays a whole number and the result converts, as in a constant: with `const N = 7`, `let r: f64 = N / 2` is 3.0. The literal takes the float type there: `let r: f64 = 7 / 2` is 3.5. A constant with a written type keeps that type in a function.
+
 | Declaration | Values that it accepts |
 |---|---|
 | Integer or `bool` constant | Literals, other constants and the operators between them, such as `4 * 2 + N`, `1 << 5` or `(A \| 3) % 7`. A signed value compares and shifts as a signed number |
@@ -4272,10 +5088,9 @@ For a value that fits, a constant has the value that the same expression has in 
 
 Limits:
 
-- A constant without a type that is a whole number or a sum is a `u64`, and a suffix such as `10i32` does not change that. Write the type.
+- A constant without a type that is a whole number or a sum is a `u64` where another constant uses it, and a suffix such as `10i32` does not change that. Write the type.
 - A constant with a whole-number type fits itself to the type that a use asks for, without a range check: with `const E: i64 = -1`, `let d: u64 = E` is 18446744073709551615.
 - `%` on floats works in a function body and not in a constant.
-- In a function body a constant without a type is a `u64`, so `-B / 2` there is 9223372036854775806 for `const B = 3`. Give the constant a type, or write the expression as a constant.
 - A function body does not refuse a shift by the width of the type or more: `let x: u32 = 1 << 32` builds, and its value depends on the processor.
 
 One suite computes 121 expressions as a constant and in a function body and compares the two:
@@ -4420,32 +5235,64 @@ The HTML follows Markdown++ 0.6.3 (`m31labs.dev/mdpp`):
 | Fences `kuda` and `kd` | `<pre class="code-block">` with colours: `<span class="tk-kw">` and others |
 | Fences `sh`, `bash`, `shell`, `toml` | colours with `hl-` classes |
 | Other fences | the code without colours |
+| Mathematics, `$a + b$` in a line and `$$...$$` as a block | MathML: `<math>` with `<mi>`, `<mfrac>` and others |
+| Footnotes: `text[^1]`, and `[^1]: The note.` in a line of its own | a link with a small number, and the notes in `<section class="footnotes">` at the end |
+| Components, `<Card tone="a"/>` or `<Card>...</Card>` | `<div class="mdpp-component" data-component="Card" data-prop-tone="a">` |
 | Raw HTML | the text of the tags, such as `&lt;br&gt;` |
+
+The compiler does not run a component. It writes the element, and a script or a
+style sheet of the page can use it.
 
 A form that the renderer does not know stops the build with `KD2415`, the page
 and the line:
 
 ~~~text
-site/docs.kd:4 near 'page.md': KD2415 not supported by the native compiler yet: @mdpp_file with a footnote at site/page.md:12
+site/docs.kd:4 near 'page.md': KD2415 not supported by the native compiler yet: @mdpp_file with a definition list at site/page.md:13
 ~~~
 
-These forms stop it: mathematics (`$x$`), emoji names (`:rocket:`), footnotes,
-definition lists, `[[embed:...]]`, components (`<Card/>`), diagrams as code
-fences, `{name}` in a heading, a `:::` block that does not start in the first
-column, a named character other than the common ones (write the character
-itself), and a link with the scheme `javascript`, `vbscript`, `file` or `data`.
-A `\` before `$`, `:`, `{` or `[` makes it a plain character.
+These forms stop it: emoji names (`:rocket:`), definition lists,
+`[[embed:...]]`, diagrams as code fences, `{name}` in a heading, a `:::` block
+that does not start in the first column, a named character other than the common
+ones (write the character itself), and a link with the scheme `javascript`,
+`vbscript`, `file` or `data`. So do a footnote that the page does not define, a
+TeX command that the renderer does not know, and a component with an attribute
+such as `onclick`. A `\` before `$`, `:`, `{` or `[` makes it a plain character.
 
 `\|` in a table is a `|` in its cell, in each page. Markdown++ 0.6.3 cut the row
 there in a page of 2,048 bytes or more with at least three headings, and 33 rows
 of the manuals lost their layout. The constant `MdSplitEscapedPipes` in
-`kudac/standalone/markdown.kd` brings that HTML back, to compare a page with
+`stdlib/mdpp/blocks.kd` brings that HTML back, to compare a page with
 Markdown++ 0.6.3. A row with fewer cells than the heading gets no empty cells.
 
 Limits: 1,048,576 bytes and 65,534 blocks in one page, 65,536 bytes of text in
 one paragraph, 64 nested blocks, 256 columns in a table, and 1,024 pages with
-16,777,216 bytes of HTML in one build. A code block of more than 65,536 bytes has
-no colours.
+16,777,216 bytes of HTML in one build. A page has at most 256 footnotes. A code
+block of more than 65,536 bytes has no colours.
+
+A program can also render Markdown while it runs, with the same renderer.
+`import std.mdpp` puts it into the program:
+
+```kuda
+pkg main
+
+import std.mdpp
+
+var html: [65536]u8
+
+func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    let page = mdpp.Render(b"# Hello\n\nIt is **live**.\n", html[..])
+    if page.reason != "" {
+        eprintln("line {}: {}", page.line, page.reason)
+        return 1
+    }
+    print("{}", html[..page.size].as_str())
+    return 0
+}
+```
+
+`Render` takes no memory from a heap. It works in package variables, so let only
+one task call it at a time. After an error `reason` is not empty, and the buffer
+can hold a part of the page, so do not publish it.
 
 One suite covers the forms, the paths and the limits:
 
@@ -4530,11 +5377,101 @@ func main() -> i32 uses /proc/fork:ctl, /io/stdout:wo {
 This prints `the child ended with 7`.
 
 - **Capability.** Both calls need `/proc/fork:ctl`. `/proc:ctl` grants it, and `/proc:exec` does not.
-- **Tasks.** In a program with `par`, `chan`, `alt` or `net`, `main` must have `@budget(threads = 1)`, and a call from inside a task fails with error 16. With `--mir`, a function that calls `proc.fork` in such a program is built by the direct path.
+- **Tasks.** In a program with `par`, `chan`, `alt` or `net`, `main` must have `@budget(threads = 1)`, and a call from inside a task fails with error 16.
 - **Tapes.** `--tape` refuses both calls, because a tape cannot replay a second process.
 - **Platforms.** The calls work on Linux and macOS. In a Windows program, `proc.fork` fails at run time.
 
 To start another program, use [`proc.start`](#child-processes).
+
+## Start a program in a private namespace
+
+On Linux, `rfork(1) { ... }` gives the programs that a block starts a view of the files of their own. In the block, `bind(from, to)` puts the folder or file `from` at the path `to`. Save this as `private.kd`:
+
+```kuda
+pkg main
+
+import std.plan9
+
+func main() -> !i32 uses /fs:rw, /proc:exec, /proc/ns:ctl {
+    fs.mkdir_all("work/tmp")?
+    let args: [2]str = ["-c", "echo one > /tmp/note; /bin/cat /tmp/note"]
+    rfork(plan9.RFNAMEG) {
+        bind("work/tmp", "/tmp")
+        return proc.spawn("/bin/sh", args[..])?
+    }
+}
+```
+
+`./bin/kuda run private.kd` prints `one`. The file is `work/tmp/note`, and the real `/tmp` has no `note`. So two programs that both write `/tmp/note` can run at the same time. `scripts/run_suites.kd` starts the test suites of the compiler this way.
+
+#### What the block does
+
+- **Which programs.** A binding counts from its statement to the end of the block, for each program that `proc.run`, `proc.spawn`, `proc.start` or `proc.start_pipes` starts. A function that the block calls can start the program. Everything that this program starts sees the same files.
+- **Your own program** keeps its view, and so does every other program.
+- **The end.** Every way out of the block removes its bindings: its end, `return`, `break`, `continue`, `?` and `fail`. A program that still runs keeps its view.
+- **Order.** The bindings are made in the order of the source, and `from` is read with the bindings before it. A block in a block adds its bindings to those of the outer one.
+- **Capability.** `rfork` needs `/proc/ns:ctl`, and the calls that start programs need `/proc:exec`. `/proc:ctl` grants both.
+
+| Statement | Flags |
+|---|---|
+| `rfork(1)` | 1 is a new namespace, `plan9.RFNAMEG`. The other flags of Plan 9 are refused |
+| `bind(from, to)`, `bind(from, to, 0)` | Read and write. 1, `plan9.MOUNT_REPL`, means the same |
+| `bind(from, to, 8)` | Read only, `plan9.MOUNT_READONLY`, also for the mounts below `from`. A write fails with error 30 |
+
+#### What the started program can do
+
+The program runs in a new user and mount namespace. It has the same user and group, and it reads and writes the same files as without the block, apart from the bindings.
+
+- It has no rights in the new namespace, so it cannot undo a binding.
+- `sudo` and other programs that change the user get no more rights.
+- Files of other users belong to `nobody` there.
+
+#### When a program does not start
+
+The kernel makes the bindings when a program starts. If one of them fails, the call fails with the error number, and the program does not run. It never runs without its bindings.
+
+| Error | Cause |
+|---|---|
+| 1 | The kernel gives this user no namespaces, for example in a changed root folder |
+| 2 | `from` or `to` does not exist. A binding makes no folder and no file |
+| 2, for the folder | The current folder is not there in the new view. Pass an absolute `cwd` to `proc.start`, or change the bindings |
+| 7 | More than 64 bindings in the open blocks, or more than 65,536 bytes of paths |
+| 20 | One of the two paths is a folder and the other one is a file |
+| 22 | A path is empty, has more than 4,095 bytes or holds a zero byte, or `to` is the root folder |
+| 28 | The limit in `/proc/sys/user/max_user_namespaces` is reached |
+| 38 | A read-only binding on a kernel before Linux 5.12 |
+| 95 | `proc.exec` in a function that the block calls. The new program would not see the bindings |
+
+#### Which view a path uses
+
+| Path | View |
+|---|---|
+| The program, and `cwd` of `proc.start` and `proc.start_pipes` | The new one |
+| The files for input, output and errors of `proc.start` | The one of your program |
+| `from` and `to` | The new one, with the bindings before this one. A relative path starts at the current folder of your program |
+| A path in a function that the block calls, such as `fs.open_ro(path)` | The one of your program. The compiler refuses this only in the block itself |
+| `net.listen("unix:/path")` | The one of your program |
+
+#### What the compiler refuses
+
+| Refused | Message |
+|---|---|
+| An `fs` call with a path in the block | `fs.open_ro in an rfork block: the bindings are only for the programs that the block starts, not for its own file calls. Do the file work before the block, or in the started program` |
+| `proc.exec` in the block | `proc.exec in an rfork block: the program that replaces this one does not see the bindings. Use proc.spawn or proc.start` |
+| `bind` without a block around it | `bind outside an rfork block: ...` |
+| `bind` in a closure | `bind in a closure: write it in the rfork block itself` |
+| Another flag, or one that is not a constant | `rfork with these flags: this compiler builds only rfork(1), a new namespace. ...` |
+| A program with `par`, `chan` or `alt` | `rfork in a program with tasks: another task could start a program while the block is open. par is at main.kd:5` |
+| `@realtime` code | `KD3405 tick is @realtime but opens a namespace with rfork, and the kernel can make a program wait there` |
+| `--tape` | `--tape cannot replay a program with rfork: a tape does not hold what the started programs see` |
+| `--seal` with rules for files | `--seal cannot build rfork with file rules: Landlock forbids every mount. Declare /fs:rw on main, or use --seal=seccomp` |
+| macOS, Windows, iOS and WebAssembly | `rfork on darwin/arm64: a private namespace needs Linux` |
+
+- Calls with an open file, such as `fs.read_fd`, `fs.write_fd` and `fs.close`, work in the block.
+- In a sealed program, the started program [inherits the seal](#programs-that-start-other-programs). It needs a list that covers its own calls.
+- `kuda verify` runs a `verify` block with `rfork` in [its own model](#check-a-verification-block), on every platform.
+- `mount` is not built.
+- The bindings were tested on Linux/amd64. `qemu-aarch64` cannot make a user namespace, so a call that starts a program fails there with error 22. Test a Linux/arm64 program with `rfork` on its own system.
 
 ## Size limits
 
@@ -4556,16 +5493,16 @@ With `--json` the report has an empty `codes` array and the members `full`, `lim
 
 | In one | Limit |
 |---|---|
-| package | 32,768 declarations, 65,536 attributes, 131,072 calls of functions declared in the package |
+| package | 32,768 declarations, 65,536 attributes, 131,072 calls of functions declared in the package, 1,572,864 nodes in the syntax tree |
 | struct | 256 fields |
 | enum | 1,024 variants |
-| array literal | 1,024 elements in a function. A [table](#tables) can have more: about 130,000 |
+| array literal | About 130,000 elements, in a function and in a [table](#tables) |
 | function | 32 parameters, 2,048 locals |
 | `match` | 1,024 patterns, without `_` |
 | block | About 131,000 statements |
-| nested blocks | 32 levels of `if` or `while`. Each `else if` of a chain counts as one |
-| expression | About 124 operators or nested calls, 11 nested parentheses |
-| comment | 254 comment lines in a row |
+| nested blocks | 62 levels of `if` or `while`, one inside the other. An `else if` chain can have 124 arms |
+| expression | About 124 operators, nested calls or nested parentheses. In an argument and in the value of a `let`, 11 nested parentheses |
+| comment | About 250 comment lines in a row |
 
 #### Limits of a whole program
 
@@ -4573,16 +5510,17 @@ The compiler counts the program with all imported packages. The message starts w
 
 | What | Limit |
 |---|---|
-| Source | 6,291,456 bytes |
-| Tokens | 1,048,576 |
-| Functions | 32,768 |
-| Declarations | 32,768 |
+| Source | 12,582,912 bytes |
+| Tokens | 2,097,152 |
+| Functions | 32,767 |
+| Declarations | 32,767 |
 | Machine code and data | 16,777,216 bytes |
+| `rfork` blocks | 512 |
 | Calls in a program with `@realtime` | 131,071. A call inside an expanded function counts at each place where it is expanded |
 
 #### Memory
 
-The tables have a fixed size, so the compiler reserves 687 MB of address space at each start. It uses only the part that a package fills: 19 MB for a check of a small file and 151 MB for a check of `kudac/standalone`.
+The tables have a fixed size, so the compiler reserves 1,004 MB of address space at each start. It uses only the part that a package fills: 18 MB for a check of a file with one function and 212 MB for a check of `kudac/standalone`.
 
 The largest package of this repository is the checker library, the files with `kudac=` in `kudac/standalone/native.libs`. A build of the compiler embeds them without a check. This suite checks them as one package and tests the limits:
 
@@ -4648,7 +5586,7 @@ These uses stop the build:
 | `t == u`, `-t`, `t as i64`, printing a tuple | `KD2015` |
 | `t.f0` | `KD2030` |
 | `(a, b) = (b, a)` | `KD2415` |
-| `for (a, b) in pairs { ... }`: write `for p in pairs { let (a, b) = p ... }` | `KD2415` |
+| `for (a, b) in pairs { ... }`: write `for p in pairs { let (a, b) = p ... }` | `KD2415`, or `KD2002` at the first use of `a` or `b` |
 | a tuple in a `@wire` struct, a channel of tuples, more than 64 elements | `KD2415` |
 | a tuple in a struct with `@derive(Json)`, `@derive(Xml)` or `@derive(Wire)` | `KD2605` |
 
@@ -4849,7 +5787,7 @@ Each of these stops the build with `KD2415`, except where the list gives another
 - An enum with data in a field of a `@wire` struct (`KD2201`).
 - A channel of an enum with data, as of a struct.
 
-`build --mir` compiles a function that uses an enum with data, a condition, a name as a pattern or a block with a value without the intermediate form. The rest of the program goes through it.
+A function that uses an enum with data, a condition, a name as a pattern or a block with a value does not go through [the intermediate form](#compile-through-the-intermediate-form). The rest of the program does.
 
 ## Typed errors
 
@@ -4907,7 +5845,7 @@ The program prints `0` and exits with status 109.
 
 `r.err == 22` is false for every enum error, which is why it stops the build. To test for a number, write `match r { .Errno(n) => n == 22, _ => false, }`. The compiler looks at the expression itself, so it does not find the same mistake in a copy such as `let e = r.err`.
 
-A `test` block can use `?` on any result. `kuda test` prints the code of a typed error as a number: `test returned error 1111490561`.
+A `test` block can use `?` on any result. `kuda test` prints the code of a typed error as a number: `test returned error 1114832897`.
 
 The standard library uses the same form. This function passes on what `text.ParseUint` reports and adds a limit of its own:
 
@@ -4941,7 +5879,7 @@ Numbers from `fail 22` and from the system keep their value. A number from 0x400
 
 Each of these stops the build with `KD2415`, except where the list gives another code:
 
-- `ErrorTrace` and `.context("...")`. The [single-file driver](#choose-a-platform) compiles them.
+- `ErrorTrace` and `.context("...")`, which can also give `KD2005` or `KD3207`. The [single-file driver](#choose-a-platform) compiles them.
 - An arm for all errors (`Result.Err(e)`) and an arm for a whole enum. Write one arm for each variant, `_`, or a name for the whole result.
 - A struct or a generic enum as an error type, an error enum in which two variants have the same number, and a variant number above 65535.
 - `fail` with an enum in an untyped `!T` function (`KD3210`). The number of the first variant is 0, which means success. `fail e as i32` passes the number on.
@@ -5053,6 +5991,7 @@ The language server and the agent server read standard input and have no tasks, 
 | Buffer of a channel | 1 to 256 items. The items are scalars |
 | `alt` | One arm, and it is a timeout: `alt { timeout(5ms) => {}, }` |
 | Descriptors of one `net.poll` | 256 |
+| Bindings in the open [`rfork` blocks](#start-a-program-in-a-private-namespace) | 64, with 65,536 bytes of paths |
 
 Tasks that wait to send to a channel take turns in the order of their arrival. Tasks that wait to receive have a queue of their own. A task that comes later cannot take the next item or the next free place from a task in the queue. This is no time limit: a waiting task goes on only when a thread runs it, and when another task sends an item or frees a place. With `--io=uring` the [order can differ](#what-else-differs-from-a-build-without-the-flag).
 
@@ -5074,7 +6013,7 @@ These functions need no import. `docs/SPEC.md` describes the language around the
 | `fs.readlink(path: str, mut buf: []mut u8) -> !usize` | `/fs:ro` | Reads the target of a symbolic link |
 | `clock.sleep_ms(ms: u32)` | `/clock:ro` | Waits. In a program with tasks use `alt { timeout(5ms) => {}, }`, which lets other tasks run |
 
-A read, a write or a `clock.sleep_ms` that a signal interrupts goes on. `--seal` and `--tape` refuse `clock.sleep_ms`.
+A read, a write or a `clock.sleep_ms` that a signal interrupts goes on. `--tape` refuses `clock.sleep_ms`.
 
 #### Child processes
 
@@ -5117,11 +6056,11 @@ func main() -> !i32 uses /proc:exec, /fs:rw, /clock:ro, /io/stdout:wo {
 
 #### Kernel sandbox
 
-`proc.cell_landlock()` returns the version of Landlock in the kernel, or 0 if there is none. `proc.cell_limit(resource, ceiling)` clamps the soft and hard limits for a Linux rlimit resource (such as `RLIMIT_CORE = 4`, `RLIMIT_NOFILE = 7`, or `RLIMIT_AS = 9`) to at most `ceiling` without raising an existing hard limit. The other `proc.cell_*` functions are the steps of [`kuda cell-run`](#run-a-sealed-program-in-a-sandbox). They change the running process for good, and their order matters: read `kudac/standalone/cell.kd` before you call one. They need `/proc:exec`. They work on Linux on amd64 and arm64. On macOS they fail with error 38, and `proc.cell_landlock()` returns 0.
+`proc.cell_landlock()` returns the version of Landlock in the kernel, or 0 if there is none. `proc.cell_limit(resource, ceiling)` lowers a resource limit of Linux, the soft and the hard one, to at most `ceiling`. `resource` is the number of the limit in Linux, such as 4 for `RLIMIT_CORE`, 7 for `RLIMIT_NOFILE` and 9 for `RLIMIT_AS`. It never raises a hard limit. The other `proc.cell_*` functions are the steps of [`kuda cell-run`](#run-a-sealed-program-in-a-sandbox). They change the running process for good, and their order matters: read `kudac/standalone/cell.kd` before you call one. They need `/proc:exec`. They work on Linux on amd64 and arm64. On macOS they fail with error 38, and `proc.cell_landlock()` returns 0.
 
 #### On Windows
 
-[`proc.run`, `proc.spawn` and `proc.exec`](#build-for-windows) work on Windows. The runtime there has none of the process functions of this section, and no `fs.chmod`, `fs.rmdir`, `fs.symlink` and `fs.readlink`. The program builds, and such a call fails with error 38. `clock.sleep_ms` waits in a program [with tasks](#tasks-on-windows), and returns at once in one without.
+[`proc.run`, `proc.spawn` and `proc.exec`](#build-for-windows) work on Windows. The runtime there has none of the process functions of this section, and no `fs.chmod`, `fs.mode`, `fs.rmdir`, `fs.symlink` and `fs.readlink`. The program builds, and such a call fails with error 38. `clock.sleep_ms` waits in a program [with tasks](#tasks-on-windows), and returns at once in one without.
 
 ## Select native source files by target
 

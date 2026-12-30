@@ -4,9 +4,11 @@ This page is for people who want to know how far they can trust a Kuda program t
 
 | Command | What a success means |
 | --- | --- |
-| `kuda check .` | The program compiles. Types, capabilities, error cases and the promises in the table below hold. |
+| `kuda check .` | The program compiles. Types, error cases, the `uses` row of `main` and the promises in the table below hold. |
 | `kuda verify .` | The same, and every `verify` block is proved for all inputs. |
 | `kuda test .` | The `test` blocks passed for the values that they use. |
+
+The dot is the package in this folder. `kuda verify cart.kd` and `kuda test cart.kd` report on one file of it.
 
 A program that passes all three can still fail for a reason that you did not state. Indexes, divisions and `assert` are therefore also checked while the program runs. A failed check prints the file and line and ends the program with status 70.
 
@@ -63,16 +65,18 @@ What it can decide:
 
 - Comparisons of unsigned numbers and Boolean values, joined with `!`, `&&` and `||`.
 - Sums, differences and products that cannot overflow.
+- Whether two such sums of products are equal, as in `r * (a + b) == r * a + r * b`.
+- Other arithmetic on inputs with at most 65,536 combinations, such as two bytes. It tries all of them.
 - Calls of functions in the same file with one `return` of a Boolean value and up to eight parameters.
-- State machines declared with `@fsm`, and a model of file writes that can be cut off by a crash. `examples/verify_wal.kd` shows both a log and a lease.
+- State machines declared with `@fsm`, and a model of file writes that can be cut off by a crash. It can compare the bytes that survive. `examples/verify_wal.kd` shows both a log and a lease.
 
-Loops, general function calls and tasks are outside this. If a rule comes back `UNPROVEN`, move the decision into a function with a single `return`.
+Loops, general function calls and tasks are outside this. If a rule comes back `UNPROVEN`, move the decision into a function with a single `return`. The compiler manual has [the full model and its limits](../kudac/standalone/README.md#check-a-verification-block).
 
 A proof covers the block, not the code around it. The function `Accepts` is proved, and whether your program calls it at the right time is not.
 
 ## Find a missing check
 
-`kuda verify` also looks at each function alone, for all values of its parameters. This one passes `kuda check`:
+`kuda verify` also tries each function alone, with zero for each number and an empty slice for each slice. This one passes `kuda check`:
 
 ```kuda
 pkg main
@@ -102,6 +106,8 @@ func Average(total: u64, count: u64) -> u64 {
 
 `xs[0]` on a slice that may be empty is reported in the same way, as `slice_bounds`.
 
+**This search finds mistakes with zero and with empty slices, and no others.** `total / (count - 5)` passes, and so does `xs[2]` after a check that `xs` is not empty. Both can stop the program. Only a `verify` block is proved for all inputs.
+
 ## Promises that the compiler enforces
 
 Write one of these before a function or a type. If it is false, the command stops.
@@ -125,6 +131,8 @@ Write one of these before a function or a type. If it is false, the command stop
 `check` and `build` look for `@constant_time` at the functions that the program uses, also in their machine code. `verify` reads the source of every function in the package. **No command measures that the code takes the same time for each secret.**
 
 `@budget(steps)` counts statements. A loop with bounds that the compiler cannot see needs `@loop_bound(n)`, which it takes on trust.
+
+On a method in an `impl` block or a trait, the build refuses `@no_panic`, `@budget(steps)` and `@deterministic` (`KD2415`), because it cannot check them there yet.
 
 ## Promises that nothing enforces
 
@@ -186,7 +194,7 @@ verified 1 protocols, 3 transitions, 6 reachable states
 verify passed
 ```
 
-Swap the two lines in `publish`, and it answers `forbidden transition` with the line. The [compiler manual](../kudac/standalone/README.md) describes the format, also for tasks that share a lock.
+Swap the two lines in `publish`, and it answers `forbidden transition` with the line. A protocol can also tell two calls of one function apart by their arguments, follow the two sides of a condition, and check [several tasks that share a lock](../kudac/standalone/README.md#check-tasks-that-share-permits). With `liveness strong` it shows that each of these tasks gets back to its start, if every task that can go on again and again also gets its turns. The compiler manual describes [the format](../kudac/standalone/README.md#check-handler-protocols).
 
 ## Test with values
 

@@ -52,12 +52,46 @@ func checkDirectory(path: str, cmd: str, json: bool) -> i32 uses /fs:rw, /io/std
 }
 
 // One file is a program if it declares main. Any other file is a part of a
-// package, and its siblings can declare what it uses, so only the checker
-// reads it.
+// package, and its siblings can declare what it uses. `verify` loads them when
+// the file needs one. Otherwise only the checker reads the file, and `check`
+// never looks beside it.
 func checkFile(path: str, cmd: str, json: bool) -> i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     if fs.exists(path) {
         readSource(path)
     }
+    if cmd == "verify" {
+        let part = !declaresMain(storage[0..filled])
+        choosePart(path, part && (protocolCount != 0 || str.contains(storage[0..filled].as_str(), "@realtime")))
+        if partTotal != 0 {
+            return verifyPart(path, json)
+        }
+    }
+    let status = checkAlone(path, cmd, json)
+    if status != 0 && !json {
+        mixedNote()
+    }
+    return status
+}
+
+// Verify one file of a package. The checker and the native compiler read the
+// whole package, and the report leaves the other files out.
+func verifyPart(path: str, json: bool) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    filled = 0
+    var status = startCheck(path, json)
+    if status != 0 {
+        return status
+    }
+    checkingPackage = true
+    loadFiles(partFiles[0..partTotal])
+    checkingPackage = false
+    status = checkSources("verify", false, json)
+    if status != 0 && !json {
+        mixedNote()
+    }
+    return status
+}
+
+func checkAlone(path: str, cmd: str, json: bool) -> i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     if !declaresMain(storage[0..filled]) {
         if protocolCount != 0 {
             invalidProtocol("pass a package directory or a program with main")
@@ -174,6 +208,7 @@ func checkSources(cmd: str, single: bool, json: bool) -> i32 uses /fs:rw, /io/st
         start = ends[i]
     }
     ownWords = around
+    findPart()
     resolve()
     status = inputsAllowed()
     if status != 0 {
@@ -193,6 +228,11 @@ func checkSources(cmd: str, single: bool, json: bool) -> i32 uses /fs:rw, /io/st
     if single {
         status = kudac.CheckFile(cmd, raw[0..raw.len - 1], files[0], json, scratch)
     } else {
+        for i in 0..n {
+            if partTotal != 0 && files[i] == partPath {
+                kudac.VerifyOnly(i)
+            }
+        }
         status = kudac.CheckPackageIn(pass, raw, files[0..n], ends[0..n], json, scratch)
     }
     if status != 0 {
@@ -205,6 +245,10 @@ func checkSources(cmd: str, single: bool, json: bool) -> i32 uses /fs:rw, /io/st
     }
     // The package main is a program, so a missing function main is an error.
     wholeLibrary = !kudac.HasMain(src) && tokens[packages[root]].word != "main"
+    // A file without main is a part of the program or the library around it.
+    if partUnit != 0 && !declaresMain(storage[inputStart[partUnit]..inputEnd[partUnit]]) {
+        wholeLibrary = true
+    }
     rootDecls = kudac.HeldDecls()
     emitAssets()
     // Only a library check instantiates every root export. An executable
@@ -223,8 +267,11 @@ func checkSources(cmd: str, single: bool, json: bool) -> i32 uses /fs:rw, /io/st
         }
         return 0
     }
+    if mergeChecking {
+        return 0
+    }
     var units = n
-    if single {
+    if single || partUnit != 0 {
         units = 0
     }
     status = kudac.ReleaseReport(cmd, json, rootDecls, files[0..units], ends[0..units])
@@ -235,10 +282,11 @@ func checkSources(cmd: str, single: bool, json: bool) -> i32 uses /fs:rw, /io/st
 }
 
 // The entry points of a library: every function and method with a body. A
-// generic one is compiled only where another function gives it types.
+// generic one is compiled only where another function gives it types. For one
+// file these are its own functions. A protocol can name any function.
 func libraryFunctions() {
     for d in 1..ndecl + 1 {
-        if decls[d].ns != root || decls[d].kind != Function || decls[d].body == 0 || isGeneric(d) {
+        if decls[d].ns != root || decls[d].kind != Function || decls[d].body == 0 || isGeneric(d) || (besidePart(d) && protocolCount == 0) {
             continue
         }
         pos = decls[d].name
