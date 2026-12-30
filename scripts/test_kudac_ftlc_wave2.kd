@@ -8,7 +8,8 @@
 //   - Float sum reduction & FMA dot products (f32/f64) under --fast-math
 //   - Self-tail-call optimization (2M-deep recursion + --facts "tco")
 //   - --pgo + --pgo-train running WITH MIR enabled (--facts "mir": true)
-//   - gtsv3raw cache hit + -O0 fast-compile mode
+//   - -O0 fast-compile mode & --mir=print / --mir=verify round-trip
+//   - Note: grammar/kuda.gtsv3raw cache is exercised during --bundle builds.
 // Optional compiler path as first argument (default: "kuda").
 var pool: [1048576]u8
 
@@ -291,6 +292,10 @@ func main() uses /io/stdout:wo {
     var bG: [6]str = ["build", "--cpu=generic", "--no-cache", "-o", binG, src]
     var bN: [6]str = ["build", "--cpu=native", "--no-cache", "-o", binN, src]
     verdict("build simd generic & native", runKuda(bG) == 0 && runKuda(bN) == 0)
+    var bV: [7]str = ["build", "--cpu=native", "--mir=verify", "--no-cache", "-o", path("simd_v"), src]
+    verdict("build simd --mir=verify", runKuda(bV) == 0)
+    var bP: [7]str = ["build", "--cpu=generic", "--mir=print", "--no-cache", "-o", path("simd_p"), src]
+    verdict("build simd --mir=print emits .vec tags", runKuda(bP) == 0 && hasSub(text(), ".vec10") && hasSub(text(), ".vec17"))
     var rG: [1]str = [binG]
     let okG = run("/usr/bin/env", rG) == 0
     var gTextBuf: [1024]u8
@@ -388,19 +393,32 @@ func gcd(a: u64, b: u64) -> u64 {
     }
     return gcd(b, a % b)
 }
+func stepPair(n: u64, acc: u64, pick: bool) -> u64 {
+    if n == 0 {
+        return acc
+    }
+    var res: u64 = 0
+    if pick {
+        res = stepPair(n - 1, acc + 1, false)
+    } else {
+        res = stepPair(n - 1, acc + 2, true)
+    }
+    return res
+}
 func main() uses /io/stdout:wo {
     let s = sumDown(2000000, 0)
     let g = gcd(1071 * 997, 462 * 997)
-    println("tco={} {}", s, g)
+    let p = stepPair(1000000, 0, true)
+    println("tco={} {} {}", s, g, p)
 }
 """
     verdict("write tco.kd", save(src, code))
-    var bld: [6]str = ["build", "--facts", "--no-cache", "-o", bin, src]
-    verdict("build tco --facts", runKuda(bld) == 0)
+    var bld: [7]str = ["build", "--mir=verify", "--facts", "--no-cache", "-o", bin, src]
+    verdict("build tco --mir=verify --facts", runKuda(bld) == 0)
     let f = loadFacts(cat(bin, ".facts.json"))
     verdict("tco facts tco > 0", maxJsonField(f, "\"tco\":") > 0)
     var rCmd: [1]str = [bin]
-    verdict("run 2M-deep self-TCO without stack overflow", run("/usr/bin/env", rCmd) == 0 && hasSub(text(), "tco=2000001000000 20937"))
+    verdict("run 2M-deep self-TCO + shared-return TCO without stack overflow", run("/usr/bin/env", rCmd) == 0 && hasSub(text(), "tco=2000001000000 20937 1500000"))
 
     // Small N differential check vs --direct
     let srcSmall = path("tco_small.kd")
@@ -421,6 +439,58 @@ func main() uses /io/stdout:wo {
     save(srcSmall, smallCode)
     var dCmd: [3]str = ["build", "--diff-opt", srcSmall]
     verdict("self-TCO --diff-opt", runKuda(dCmd) == 0)
+}
+
+func testSignedDivExhaustiveI8() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let src = path("sdiv_i8_exh.kd")
+    let bin = path("sdiv_i8_exh")
+    let code = """
+pkg main
+func refDiv(a: i8, b: i8) -> i8 { return a / b }
+func refRem(a: i8, b: i8) -> i8 { return a % b }
+func main() uses /io/stdout:wo {
+    var bad: usize = 0
+    var x: i32 = -128i32
+    while x <= 127i32 {
+        let a = x as i8
+        if a / 3i8 != refDiv(a, 3i8) || a % 3i8 != refRem(a, 3i8) { bad += 1 }
+        if a / -3i8 != refDiv(a, -3i8) || a % -3i8 != refRem(a, -3i8) { bad += 1 }
+        if a / 7i8 != refDiv(a, 7i8) || a % 7i8 != refRem(a, 7i8) { bad += 1 }
+        if a / -7i8 != refDiv(a, -7i8) || a % -7i8 != refRem(a, -7i8) { bad += 1 }
+        if a / 10i8 != refDiv(a, 10i8) || a % 10i8 != refRem(a, 10i8) { bad += 1 }
+        if a / -10i8 != refDiv(a, -10i8) || a % -10i8 != refRem(a, -10i8) { bad += 1 }
+        if a / -2i8 != refDiv(a, -2i8) || a % -2i8 != refRem(a, -2i8) { bad += 1 }
+        if a / -4i8 != refDiv(a, -4i8) || a % -4i8 != refRem(a, -4i8) { bad += 1 }
+        if a / -127i8 != refDiv(a, -127i8) || a % -127i8 != refRem(a, -127i8) { bad += 1 }
+        x += 1i32
+    }
+    println("bad={}", bad)
+}
+"""
+    verdict("write sdiv_i8_exh.kd", save(src, code))
+    var bld: [6]str = ["build", "--mir=verify", "--no-cache", "-o", bin, src]
+    verdict("build sdiv_i8_exh --mir=verify", runKuda(bld) == 0)
+    var rCmd: [1]str = [bin]
+    verdict("exhaustive i8 signed div/mod exact match", run("/usr/bin/env", rCmd) == 0 && hasSub(text(), "bad=0"))
+}
+
+func u64Dec(v: u64, mut buf: []mut u8) -> str {
+    if v == 0 {
+        buf[0] = 48
+        return buf[0..1].as_str()
+    }
+    var n = v
+    var i: usize = 0
+    var rev: [24]u8
+    while n > 0 {
+        rev[i] = (48 + (n % 10)) as u8
+        n /= 10
+        i += 1
+    }
+    for j in 0..i {
+        buf[j] = rev[i - 1 - j]
+    }
+    return buf[0..i].as_str()
 }
 
 func testPgoMirAndFastFlag() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
@@ -454,14 +524,15 @@ func main() uses /io/stdout:wo {
     verdict("run -O0 binary", run("/usr/bin/env", rFast) == 0 && hasSub(text(), "hot=1498500"))
 }
 
-func main() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+func main() uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     compiler = "kuda"
     if os.argc() >= 2 {
         compiler = os.argv(1)
     }
-    folder = "/tmp/kuda-wave2-test"
-    var rm1: [3]str = ["rm", "-rf", folder]
-    run("/usr/bin/env", rm1)
+    let tmpBase = os.env("TMPDIR") ?? "/tmp"
+    var pidBuf: [24]u8
+    var nsBuf: [24]u8
+    folder = cat(tmpBase, cat("/kuda-wave2-", cat(u64Dec(os.pid() as u64, pidBuf[..]), cat("-", u64Dec(clock.mono_ns(), nsBuf[..])))))
     var mk: [3]str = ["mkdir", "-p", folder]
     assert(run("/usr/bin/env", mk) == 0)
     defer {
@@ -469,6 +540,7 @@ func main() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
         run("/usr/bin/env", rm2)
     }
     testSignedDivAndLea()
+    testSignedDivExhaustiveI8()
     testSimdVecAndDot()
     testFloatSumAndFmaDot()
     testSelfTco()

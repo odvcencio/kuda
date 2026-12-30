@@ -427,7 +427,7 @@ func packBytes(b: []u8) {
     libSize += b.len
 }
 
-func packList(file: str) uses /fs:rw, /env:ro, /io/stderr:wo {
+func packList(file: str) uses /fs:rw, /clock:ro, /env:ro, /io/stderr:wo {
     libPacked = true
     bundleIndexed = false
     bundleCount = 0
@@ -1714,7 +1714,7 @@ func resolveCpuOption(mode: str) uses /fs:ro {
     }
 }
 
-func pgoSplitArgs(text: str, mut out: []mut str) -> usize {
+func pgoSplitArgs(text: str, mut out: []mut str, outCount: &mut usize) -> bool uses /io/stderr:wo {
     var count: usize = 0
     var i: usize = 0
     while i < text.len {
@@ -1729,12 +1729,14 @@ func pgoSplitArgs(text: str, mut out: []mut str) -> usize {
             i += 1
         }
         if count == out.len {
-            problem("too many --pgo-train arguments")
+            eprintln("kuda: --pgo-train accepts at most {} arguments", out.len)
+            return false
         }
         out[count] = str.slice(text, start, i)
         count += 1
     }
-    return count
+    *outCount = count
+    return true
 }
 
 func pgoPushArg(mut dst: []mut str, count: &mut usize, val: str) {
@@ -1763,15 +1765,44 @@ func pgoCollectFlags(argc: usize, mut dst: []mut str, count: &mut usize, include
         }
         if s.starts_with("--cpu=") || s == "--fast-math" || s.starts_with("--simd=") || s.starts_with("--proof-opt=") || s.starts_with("--platform=") || s.starts_with("--io=") {
             pgoPushArg(dst, count, s)
-        } else if includeFinalOnly && (s == "--facts" || s == "--no-cache" || s == "--pprof" || s == "--time" || s.starts_with("--seal") || s.starts_with("--tape")) {
+        } else if includeFinalOnly && (s == "--facts" || s == "--no-cache" || s == "--pprof" || s == "--time" || s.starts_with("--seal") || s.starts_with("--sign-key=") || s.starts_with("--tape") || s == "--mir" || s.starts_with("--mir=") || s == "-O2") {
             pgoPushArg(dst, count, s)
         }
         i += 1
     }
 }
 
+func pgoReapChild(pid: i32, exitCode: &mut i32) uses /proc:exec, /clock:ro {
+    let deadline = clock.mono_ns() + 2000000000u64
+    while clock.mono_ns() < deadline {
+        let w = proc.wait_nb(pid, exitCode)
+        if w.err != 0 || w.val {
+            return
+        }
+        clock.sleep_ms(1)
+    }
+}
+
 func runPgoTrain(sources: []str, trainArgsStr: str, outPath: str, argc: usize) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
     if !optionReady("--instrument=counts") {
+        return 2
+    }
+    if !pprofReady() || !sealReady() || !ringReady() || !tapeReady() || !factsReady() {
+        return 2
+    }
+    // Reject incompatible flags before creating temp files or building.
+    var fi: usize = 2
+    while fi < argc {
+        let fs_arg = os.argv(fi)
+        if fs_arg.starts_with("--pgo=") || fs_arg.starts_with("--instrument=") || fs_arg == "--direct" || fs_arg == "-O0" || fs_arg == "--fast" || fs_arg == "--mir=off" {
+            eprintln("KD3402 --pgo-train cannot be combined with {}", fs_arg)
+            return 2
+        }
+        fi += 1
+    }
+    var runArgs: [256]str
+    var runArgCount: usize = 0
+    if !pgoSplitArgs(trainArgsStr, runArgs[..], &mut runArgCount) {
         return 2
     }
     var exeBuf: [4096]u8
@@ -1811,8 +1842,6 @@ func runPgoTrain(sources: []str, trainArgsStr: str, outPath: str, argc: usize) -
         return 1
     }
 
-    var runArgs: [256]str
-    let runArgCount = pgoSplitArgs(trainArgsStr, runArgs[..])
     var exitCode: i32 = 0
     var emptyEnv: [0]str
     let spawned = proc.start(tmpBin, runArgs[0..runArgCount], emptyEnv[..], "", "", tmpOut, tmpCounts)
@@ -1825,6 +1854,8 @@ func runPgoTrain(sources: []str, trainArgsStr: str, outPath: str, argc: usize) -
     while !done {
         let w = proc.wait_nb(spawned.val, &mut exitCode)
         if w.err != 0 {
+            let _k = proc.kill(spawned.val, 9)
+            pgoReapChild(spawned.val, &mut exitCode)
             eprintln("pgo-train: wait failed for {} (err={})", tmpBin, w.err)
             return 1
         }
@@ -1833,6 +1864,7 @@ func runPgoTrain(sources: []str, trainArgsStr: str, outPath: str, argc: usize) -
         } else {
             if clock.mono_ns() >= deadline {
                 let _k = proc.kill(spawned.val, 9)
+                pgoReapChild(spawned.val, &mut exitCode)
                 eprintln("pgo-train: timed out running {}", tmpBin)
                 return 1
             }
@@ -1847,7 +1879,6 @@ func runPgoTrain(sources: []str, trainArgsStr: str, outPath: str, argc: usize) -
     var finalArgs: [560]str
     var fa: usize = 0
     pgoPushArg(finalArgs[..], &mut fa, "build")
-    pgoPushArg(finalArgs[..], &mut fa, "--mir")
     pgoPushArg(finalArgs[..], &mut fa, join("--pgo=", tmpCounts, ""))
     pgoCollectFlags(argc, finalArgs[..], &mut fa, true)
     pgoPushArg(finalArgs[..], &mut fa, "-o")

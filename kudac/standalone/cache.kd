@@ -562,7 +562,9 @@ func cacheWriteTemp(ext: str, data: []u8, mode: usize) -> usize uses /fs:rw {
     return cacheWriteTempHex(cacheKeyHex[0..CacheKeyHexLen].as_str(), ext, data, mode)
 }
 
-func cacheGtsBuildPath(rules: []u8) -> bool uses /env:ro {
+const CacheGtsHeaderLen: usize = 72
+
+func cacheGtsBuildPath(rules: []u8) -> bool uses /fs:ro, /env:ro {
     cacheGtsPathLen = 0
     if noCache || (os.env("KUDA_NO_CACHE") ?? "") != "" {
         return false
@@ -570,9 +572,17 @@ func cacheGtsBuildPath(rules: []u8) -> bool uses /env:ro {
     if !cacheResolveDir() {
         return false
     }
-    if !cacheHashData(rules, cacheGtsHex[..]) {
+    kudac.pkg_sha256_init()
+    cacheMixBytes("gtsv3raw-v1\x00".bytes())
+    cachePutU64(rules.len as u64)
+    cacheMixBytes(rules)
+    if !cacheHashCompiler() {
         return false
     }
+    if !kudac.pkg_sha256_final() {
+        return false
+    }
+    cacheFormatSha(cacheGtsHex[..])
     let dir = cacheDirBuf[0..cacheDirLen].as_str()
     let hex = cacheGtsHex[0..CacheKeyHexLen].as_str()
     var n = cacheAppend(cacheGtsPathBuf[..], 0, dir)
@@ -602,30 +612,95 @@ func cacheGtsLookup(rules: []u8, mut dst: []mut u8, maxLen: usize) -> usize uses
         limit = dst.len
     }
     let szRes = fs.fsize(fd)
-    if szRes.err != 0 || szRes.val == 0u64 || szRes.val > (limit as u64) {
+    if szRes.err != 0 || szRes.val <= (CacheGtsHeaderLen as u64) {
         return 0
     }
-    let size = szRes.val as usize
-    if !cacheReadSpan(fd, 0u64, dst[0..size]) {
+    var hdr: [CacheGtsHeaderLen]u8
+    if !cacheReadSpan(fd, 0u64, hdr[..]) {
         return 0
+    }
+    var expectedLen: u64 = 0
+    for i in 0..8 {
+        expectedLen |= (hdr[i] as u64) << ((i * 8) as u64)
+    }
+    if expectedLen == 0u64 || expectedLen > (limit as u64) || szRes.val != (CacheGtsHeaderLen as u64) + expectedLen {
+        return 0
+    }
+    let size = expectedLen as usize
+    if !cacheReadSpan(fd, CacheGtsHeaderLen as u64, dst[0..size]) {
+        return 0
+    }
+    var actualHex: [CacheKeyHexLen]u8
+    if !cacheHashData(dst[0..size], actualHex[..]) {
+        return 0
+    }
+    for i in 0..CacheKeyHexLen {
+        if actualHex[i] != hdr[8 + i] {
+            return 0
+        }
     }
     return size
 }
 
-func cacheGtsStore(data: []u8) uses /fs:rw {
+func cacheGtsStore(data: []u8) uses /fs:rw, /clock:ro {
     if cacheGtsPathLen == 0 || data.len == 0 {
         return
+    }
+    var dataHex: [CacheKeyHexLen]u8
+    if !cacheHashData(data, dataHex[..]) {
+        return
+    }
+    var hdr: [CacheGtsHeaderLen]u8
+    var rem = data.len as u64
+    for i in 0..8 {
+        hdr[i] = (rem & 255u64) as u8
+        rem >>= 8
+    }
+    for i in 0..CacheKeyHexLen {
+        hdr[8 + i] = dataHex[i]
     }
     let dir = cacheDirBuf[0..cacheDirLen].as_str()
     let mk = fs.mkdir_all(dir)
     if mk.err != 0 {
         return
     }
-    let tmpLen = cacheWriteTempHex(cacheGtsHex[0..CacheKeyHexLen].as_str(), ".gtsv3raw", data, PaperMode)
-    if tmpLen == 0 {
+    var pidBuf: [24]u8
+    var nsBuf: [24]u8
+    let keyHex = cacheGtsHex[0..CacheKeyHexLen].as_str()
+    var n = cacheAppend(cacheTmpBuf[..], 0, dir)
+    n = cacheAppend(cacheTmpBuf[..], n, "/.")
+    n = cacheAppend(cacheTmpBuf[..], n, keyHex)
+    n = cacheAppend(cacheTmpBuf[..], n, "-")
+    n = cacheAppend(cacheTmpBuf[..], n, diffU64Text(os.pid() as u64, pidBuf[..]))
+    n = cacheAppend(cacheTmpBuf[..], n, "-")
+    n = cacheAppend(cacheTmpBuf[..], n, diffU64Text(clock.mono_ns(), nsBuf[..]))
+    n = cacheAppend(cacheTmpBuf[..], n, ".gtsv3raw")
+    if n > CachePathLimit {
         return
     }
-    let tmpPath = cacheTmpBuf[0..tmpLen].as_str()
+    let tmpPath = cacheTmpBuf[0..n].as_str()
+    let opened = fs.open_excl(tmpPath, PaperMode)
+    if opened.err != 0 {
+        return
+    }
+    let fd = opened.val
+    let wh = fs.pwrite(fd, 0u64, hdr[..])
+    var ok = wh.err == 0 && wh.val == CacheGtsHeaderLen
+    var at: usize = 0
+    while ok && at < data.len {
+        let take = min(data.len - at, CacheChunk)
+        let wp = fs.pwrite(fd, (CacheGtsHeaderLen + at) as u64, data[at..at + take])
+        if wp.err != 0 || wp.val != take {
+            ok = false
+            break
+        }
+        at += take
+    }
+    fs.close(fd)
+    if !ok {
+        fs.unlink(tmpPath)
+        return
+    }
     let dstPath = cacheGtsPathBuf[0..cacheGtsPathLen].as_str()
     let mv = fs.rename(tmpPath, dstPath)
     if mv.err != 0 {
