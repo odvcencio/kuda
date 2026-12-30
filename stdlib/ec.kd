@@ -6,6 +6,11 @@
 // on a value computed from them. They have their own arithmetic below, and
 // @constant_time checks it. That check reads the code. It does not measure time.
 //
+// Before they return, both functions write zeros over the stack that they used. No
+// copy of the key, of the nonce or of a value that gives one of them stays there.
+// They do not clear the key in the memory of the caller, the registers of the
+// processor or the stack of another thread.
+//
 // Everything else is built on std.bigmod, and its time depends on its input:
 // Verify and ValidKey, which take public values only. PublicKey refuses P-384,
 // because this file has no P-384 code whose time is independent of the key.
@@ -534,6 +539,7 @@ func mulOrder(a: &[8]u32, b: &[8]u32) -> [8]u32 {
 @constant_time
 func invertField(a: &[8]u32) -> [8]u32 {
     var x = P256_FIELD_ONE
+    defer wipeU32(x[..])
     for step in 0..256 {
         let i = 255 - step
         x = mulField(&x, &x)
@@ -547,6 +553,7 @@ func invertField(a: &[8]u32) -> [8]u32 {
 @constant_time
 func invertOrder(a: &[8]u32) -> [8]u32 {
     var x = P256_ORDER_ONE
+    defer wipeU32(x[..])
     for step in 0..256 {
         let i = 255 - step
         x = mulOrder(&x, &x)
@@ -637,6 +644,9 @@ func combPoint(digit: u32) -> P256Point {
 @constant_time
 func mulBase(k: &[8]u32) -> P256Point {
     var sum = combPoint(0)
+    var point: P256Point
+    defer wipePoint(&mut sum)
+    defer wipePoint(&mut point)
     for step in 0..64 {
         let i = 63 - step
         let at = i >> 5
@@ -646,7 +656,7 @@ func mulBase(k: &[8]u32) -> P256Point {
         digit |= ((k[at + 4] >> shift) & 1) << 2
         digit |= ((k[at + 6] >> shift) & 1) << 3
         sum = addPoints(&sum, &sum)
-        let point = combPoint(digit)
+        point = combPoint(digit)
         sum = addPoints(&sum, &point)
     }
     return sum
@@ -665,6 +675,7 @@ func divideField(x: &[8]u32, inverse: &[8]u32) -> [8]u32 {
 func wordsOf(b: []u8) -> [8]u32 {
     assert(b.len == 32)
     var o: [8]u32
+    defer wipeU32(o[..])
     for i in 0..8 {
         let at = 28 - 4 * i
         o[i] = ((b[at] as u32) << 24) | ((b[at + 1] as u32) << 16) | ((b[at + 2] as u32) << 8) | (b[at + 3] as u32)
@@ -675,6 +686,7 @@ func wordsOf(b: []u8) -> [8]u32 {
 @constant_time
 func bytesOf(a: &[8]u32) -> [32]u8 {
     var o: [32]u8
+    defer wipeU8(o[..])
     for i in 0..32 {
         o[31 - i] = (a[i >> 2] >> (((i & 3) * 8) as u32)) as u8
     }
@@ -717,6 +729,22 @@ func wipePoint(a: &mut P256Point) {
     wipeU32(a.z[..])
 }
 
+// Write zeros over the 8 KiB of stack below the caller, where the calls before
+// this one worked. The functions of this file wipe their own long-lived
+// variables, but a wipe in the source does not reach the copies that the compiler
+// makes, such as the result of a call, and the functions for one sum or product
+// do not wipe, because they run thousands of times.
+//
+// The caller must hold no secret itself, because its own frame is not cleared.
+// So SignDeterministic and PublicKey do the work in signP256 and publicP256. Of
+// the two, signP256 goes deeper: 1,960 bytes in a default build for linux/amd64
+// and 3,600 with --direct, from `kuda facts` and `kuda build --facts`.
+@constant_time
+func clearStack() {
+    var b: [8192]u8
+    wipeU8(b[..])
+}
+
 // SHA-256 of a block that holds the key and `pad`, and then of the message.
 @constant_time
 func hashAfterKey(key: &[32]u8, pad: u8, msg: []u8) -> [32]u8 {
@@ -747,10 +775,12 @@ func hashAfterKey(key: &[32]u8, pad: u8, msg: []u8) -> [32]u8 {
         crypto.sha256_compress(&mut st)
     }
     var o: [32]u8
+    defer wipeU8(o[..])
     for i in 0..32 {
         o[i] = (st.h[i >> 2] >> ((24 - (i & 3) * 8) as u32)) as u8
     }
     wipeU8(text[..])
+    wipeU32(st.h[..])
     wipeU8(st.buf[..])
     wipeU32(st.w[..])
     return o
@@ -760,7 +790,8 @@ func hashAfterKey(key: &[32]u8, pad: u8, msg: []u8) -> [32]u8 {
 // the result of crypto.HmacSha256, in a form that @constant_time can check.
 @constant_time
 func hmac(key: &[32]u8, msg: []u8) -> [32]u8 {
-    let inner = hashAfterKey(key, 0x36, msg)
+    var inner = hashAfterKey(key, 0x36, msg)
+    defer wipeU8(inner[..])
     return hashAfterKey(key, 0x5c, inner[..])
 }
 
@@ -791,6 +822,7 @@ func nonceOf(d: &[8]u32, hash: &[8]u32) -> [8]u32 {
     }
     msg[32] = 0
     var k: [8]u32
+    defer wipeU32(k[..])
     // All ones until a candidate is good.
     var missing: u32 = 0xffffffff
     for round in 0..P256_NONCES {
@@ -844,20 +876,18 @@ func PublicKey(c: Curve, priv: []u8, mut pub_out: []mut u8) -> bool {
     if priv.len != 32 || pub_out.len < 65 {
         return false
     }
-    return publicP256(~maskOf(c as u32), priv, pub_out)
+    let ok = publicP256(~maskOf(c as u32), priv, pub_out)
+    clearStack()
+    return ok
 }
 
-// SignDeterministic signs a 32-byte digest with a P-256 private scalar using
-// RFC 6979 HMAC-SHA256 deterministic nonce generation. Returns false when a
-// length is wrong, the curve is not P-256, or `priv` is zero or >= curve order.
-// Then it leaves `r_out` and `s_out` as they are.
+// SignDeterministic for P-256. The caller has checked the lengths. `allowed` is
+// all ones if the call may write a signature.
 @constant_time
-func SignDeterministic(c: Curve, priv: []u8, hash: []u8, mut r_out: []mut u8, mut s_out: []mut u8) -> bool {
-    if priv.len != 32 || hash.len != 32 || r_out.len < 32 || s_out.len < 32 {
-        return false
-    }
+func signP256(allowed: u32, priv: []u8, hash: []u8, r_out: []mut u8, s_out: []mut u8) -> bool {
+    assert(priv.len == 32 && hash.len == 32 && r_out.len >= 32 && s_out.len >= 32)
     var d = wordsOf(priv)
-    var good = isScalar(&d) & ~maskOf(c as u32)
+    var good = isScalar(&d) & allowed
     // The order is above 2^255, so one subtraction brings the hash below it. The
     // same holds for the x of a point: the prime is less than twice the order.
     let digest = wordsOf(hash)
@@ -890,6 +920,20 @@ func SignDeterministic(c: Curve, priv: []u8, hash: []u8, mut r_out: []mut u8, mu
     wipeU32(kinv[..])
     wipePoint(&mut point)
     return good != 0
+}
+
+// SignDeterministic signs a 32-byte digest with a P-256 private scalar using
+// RFC 6979 HMAC-SHA256 deterministic nonce generation. Returns false when a
+// length is wrong, the curve is not P-256, or `priv` is zero or >= curve order.
+// Then it leaves `r_out` and `s_out` as they are.
+@constant_time
+func SignDeterministic(c: Curve, priv: []u8, hash: []u8, mut r_out: []mut u8, mut s_out: []mut u8) -> bool {
+    if priv.len != 32 || hash.len != 32 || r_out.len < 32 || s_out.len < 32 {
+        return false
+    }
+    let ok = signP256(~maskOf(c as u32), priv, hash, r_out, s_out)
+    clearStack()
+    return ok
 }
 
 func trimIntBytes(b: []u8) -> []u8 {

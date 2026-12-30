@@ -43,6 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `SignDeterministic` and `PublicKey` of `std.ec` leave no copy of the private key, of the nonce or of a value that gives one of them on the stack. Before, the inverse of the nonce stayed there after each signature, and with the signature and the hash it gives the private key. In a program built with `--direct` the key and the nonce stayed there too. Reading them took another fault, one that shows old stack memory.
+  - Both functions now write zeros over the 8 KiB of stack below them before they return, so they need about 8.4 KB of stack. `SignDeterministic` needed 1,952 bytes in a default build. A program that limits the stack of a caller to less, for example with `@realtime(max_stack = 4KiB)`, stops with `KD8003`.
+  - They do not clear the key in the memory of the caller, the registers of the processor or the stacks of other threads.
+  - `scripts/test_std_ec.kd` reads the stack after a signature and after a public key, and looks for five secret values.
 - `@constant_time` checks the statement that follows a `var` or `let` without a first value. The check skipped the first token of the next line, so `var x: u64` followed by `if secret != 0 { ... }` built without `KD4401`.
 - `kuda lock` now leaves `commit = ""` for the root package (`source = "root"`) so committing `kuda.lock` does not cause `KD5010` drift when root `HEAD` advances. Dependency git commits remain pinned as before.
 - `kuda lock` now ignores `.eusocia` directories (`lk_is_ignored_dir` in `kudac/standalone/lock.kd`).
