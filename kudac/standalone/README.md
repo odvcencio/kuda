@@ -1183,6 +1183,407 @@ These programs are valid:
 
 Two limits: these rules read the code that a build compiles, so a mistake in a function that `main` does not reach is not reported, and the language server does not report them either. A cast to a raw pointer, such as `(&x) as *mut usize`, still gives write access.
 
+### Views that outlive their storage
+
+`check` and `build` refuse a program that lets a view leave the function or the
+block that owns its storage (`KD3002`). A view is a `&T`, a `[]T` or a `str`,
+also inside a struct, a tuple, an enum, an optional, a result or an array:
+
+~~~kuda
+struct Held { view: []u8 }
+
+func Make(p: []u8) -> Held { return Held.{ view: p } }
+
+func lost() -> Held {
+    var room: [8]u8
+    let v = room[..]
+    let h = Make(v)
+    return h
+}
+~~~
+
+~~~text
+app/main.kd:11:12: KD3002 at byte 187: escaping or overlapping borrow
+~~~
+
+`room` ends with `lost`, so the caller would read memory that another call uses.
+Let the caller own the array and give a view of it to the function, or return
+the array itself. A view of a parameter can be returned, because the caller owns
+that storage.
+
+| The view leaves | Example |
+|---|---|
+| As a result | `return h`, `return some(v)`, `return (v, 1)` |
+| In an error | `fail Bad.Text(v)`, and `read(v)?` if the error can hold `v` |
+| In a package variable | `kept = v`, `kept.view = v`, `table[0] = v` |
+| Through a parameter | `out.view = v`, `*out = v`, `rows[0] = v`, `list.Push(v)` |
+| In a variable of an outer block | `h = Make(v)` in an `if`, a loop or an `arena` block |
+| Over a channel that a parameter gives | `c <- v` |
+
+The checker reads the body of each function that a program calls, also in
+imported packages and in the bundled library. So a result borrows only from the
+arguments that it can come from. For the result of a function value, a trait
+bound and an `extern` function it goes by the types. "Results that hold a view"
+in `docs/SPEC.md` has the rule.
+
+A table keeps its slots and its contents apart. The slots of this one end with
+`word`, but the texts in it do not, so `word` can return one of them:
+
+~~~kuda
+import std.collections
+
+func word(n: i64, text: str) -> str {
+    var slots: [16]collections.MapSlot<i64, str>
+    var m: collections.Map<i64, str>
+    m.Init(slots[..])
+    let _a = m.Put(1, "one")
+    let _b = m.Put(2, text)
+    return m.Get(n) ?? "many"
+}
+~~~
+
+#### Still accepted, although wrong
+
+The check does not find the mistakes in this section. The examples use this
+type and this function:
+
+~~~kuda
+struct Held { view: []u8 }
+
+func Put(h: &mut Held, v: []u8) { h.view = v }
+~~~
+
+**A function that keeps its parameter in a package variable.** The call
+`Keep(room[..])` passes, and `kept` then shows memory of `f` after `f` ends:
+
+~~~kuda
+var kept: []u8
+
+func Keep(p: []u8) { kept = p }
+
+func f() {
+    var room: [8]u8
+    Keep(room[..])
+}
+~~~
+
+**A store by a function that the compiler does not know.** That is a method of
+a type with a trait bound, an `extern` function, and a function that is in a
+field of a parameter or that another function puts in a package variable:
+
+~~~kuda
+struct Tool { put: func(&mut Held, []u8) }
+
+trait Sink { func Set(self: &Self, h: &mut Held, v: []u8) }
+
+func run<T: Sink>(s: &T, t: &Tool, h: &mut Held) {
+    var room: [8]u8
+    s.Set(h, room[..])
+    t.put(h, room[..])
+}
+~~~
+
+**A view of a local that such a method gives:**
+
+~~~kuda
+trait Bytes { func View(self: &Self) -> []u8 }
+
+func f<T: Bytes>(t: T) -> []u8 {
+    let own = t
+    return own.View()
+}
+~~~
+
+**An `if` or a `match` that is an argument itself.** With `let v = if ...` and
+`Put(h, v)` the check finds it:
+
+~~~kuda
+func f(h: &mut Held, p: []u8) {
+    var room: [8]u8
+    Put(h, if p.len > 3 { room[..] } else { p })
+}
+~~~
+
+**A view that the condition of a `while` gets from the body of the loop:**
+
+~~~kuda
+func Kept(h: &mut Held, v: []u8) -> bool { h.view = v; return v.len > 3 }
+
+func f(h: &mut Held, p: []u8) {
+    var room: [8]u8
+    var v = p
+    while Kept(h, v) { v = room[..] }
+}
+~~~
+
+**Views that `storage.copy` copies:**
+
+~~~kuda
+func f(rows: []mut []u8) {
+    var room: [8]u8
+    var own: [1][]u8 = [room[..]]
+    let _n = storage.copy(rows, own[..])
+}
+~~~
+
+**A method that changes its receiver while an argument is a view of it:**
+
+~~~kuda
+struct Buf { data: [8]u8, first: u8 }
+
+func (b: &mut Buf) Take(v: []u8) { b.data[0] = 1; b.first = v[0] }
+
+func f() {
+    var s: Buf
+    s.Take(s.data[..])
+}
+~~~
+
+**Two mutable views of one storage that meet by way of names, fields or a
+struct.** Between two arguments the check compares the storage that they name.
+`two(b[0..4], b[2..6])` and `two(a, a)` are refused, but the calls of `two` here
+pass:
+
+~~~kuda
+struct Pair { x: []mut u8, y: []mut u8 }
+
+func two(x: []mut u8, y: []mut u8) { x[2] = 1; y[0] = 2 }
+
+func f() {
+    var b: [8]u8
+    let a = b[0..4]
+    let c = b[2..6]
+    two(a, c)
+    two((a), a)
+    let s = Pair.{ x: b[..], y: b[..] }
+    two(s.x, s.y)
+}
+~~~
+
+**The same in one call, if the function comes from an imported package:**
+
+~~~kuda
+import app.buf
+
+func f() {
+    var b: [8]u8
+    buf.Two(b[0..4], b[2..6])
+}
+~~~
+
+**A reference from a call, next to what it can point to.** The check knows that
+`w` points to some part of `a`, but not to which one:
+
+~~~kuda
+func same(x: &mut i64) -> &mut i64 { return x }
+
+func add(x: &mut i64, y: &mut i64) { *x += 1; *y += 1 }
+
+func f() {
+    var a: i64 = 0
+    let w = same(&mut a)
+    add(w, &mut a)
+}
+~~~
+
+**A closure, next to a reference that it has copied:**
+
+~~~kuda
+func run(step: &func(i64), n: &mut i64) { step(1); *n += 1 }
+
+func f() {
+    var n: i64 = 0
+    let r = &mut n
+    let add = |k: i64| { *r += k }
+    run(add, r)
+}
+~~~
+
+**A bound that another argument of the same call changes:**
+
+~~~kuda
+func low(m: &mut usize) -> i64 { *m = 1; return 0 }
+
+func two(x: []mut u8, n: i64, y: []mut u8) { x[2] = 1; y[1] = 2 }
+
+func f() {
+    var b: [8]u8
+    var m: usize = 4
+    two(b[..m], low(&mut m), b[m..])
+}
+~~~
+
+**An address that became a number:**
+
+~~~kuda
+func f() -> usize {
+    var room: [8]u8
+    return room[..].ptr as usize
+}
+~~~
+
+#### Still refused, although right
+
+The check does not follow every detail, so it also refuses some correct
+programs. It refuses each example here.
+
+**An array counts as a whole.** So do a tuple, an enum and a struct in a field.
+The fields of a struct variable count apart: use those, or two variables.
+
+~~~kuda
+func f(p: []u8) -> []u8 {
+    var room: [8]u8
+    var xs: [2][]u8 = [p, p]
+    xs[0] = room[..]
+    return xs[1]
+}
+~~~
+
+**A field that got a view of a local keeps it.** `return h.b` passes here. An
+assignment to the whole variable, `h = Two.{ a: p, b: p }`, ends the old views:
+
+~~~kuda
+struct Two { a: []u8, b: []u8 }
+
+func f(p: []u8) -> Two {
+    var room: [8]u8
+    var h = Two.{ a: p, b: p }
+    h.a = room[..]
+    h.a = p
+    return h
+}
+~~~
+
+**An argument counts as a whole.** `Next` returns a part of `text` only, but the
+check gives its result all that the views in `r` lead to:
+
+~~~kuda
+struct Reader { text: []u8, room: []mut u8 }
+
+func (r: &Reader) Next() -> []u8 { return r.text[1..] }
+
+func f(p: []u8) -> []u8 {
+    var room: [8]u8
+    let r = Reader.{ text: p, room: room[..] }
+    return r.Next()
+}
+~~~
+
+The same holds for what a function stores. The check assumes here that `Set` can
+store in the memory of `p` too, although bytes can hold no view:
+
+~~~kuda
+struct Cur { at: &mut Held, name: []u8 }
+
+func (c: &mut Cur) Set(v: []u8) { c.at.view = v }
+
+func f(p: []u8) {
+    var room: [8]u8
+    var h = Held.{ view: p }
+    var c = Cur.{ at: &mut h, name: p }
+    c.Set(room[..])
+}
+~~~
+
+**A name in a called function lends all values that it ever had.** Here that is
+`a` too:
+
+~~~kuda
+func last(a: []u8, b: []u8) -> []u8 { var x = a; x = b; return x }
+
+func f(p: []u8) -> []u8 {
+    var room: [8]u8
+    return last(room[..], p)
+}
+~~~
+
+**Views behind views behind views.** The check keeps the storage that a value
+points to apart from what that storage points to, and from what comes after
+that. All that is deeper counts as one, as in a list of lists or in a chain of
+frames:
+
+~~~kuda
+struct Frame { up: ?&Frame, text: str }
+
+func top(f: &Frame) -> str {
+    let up = f.up
+    if up.is_some() { return top(up.val) }
+    return f.text
+}
+
+func f(p: str) -> str {
+    let a = Frame.{ up: none, text: p }
+    let b = Frame.{ up: some(&a), text: "b" }
+    return top(&b)
+}
+~~~
+
+**A `defer` can get each value that a name has in the function.** It also counts
+the values from before the `defer`:
+
+~~~kuda
+func f(h: &mut Held, p: []u8) {
+    var room: [8]u8
+    var v: []u8 = room[..]
+    v = p
+    defer { h.view = v }
+}
+~~~
+
+**Two tests of one condition count apart:**
+
+~~~kuda
+func f(p: []u8, own: bool) -> []u8 {
+    var room: [8]u8
+    var v = p
+    if own { v = room[..] }
+    if own { return p }
+    return v
+}
+~~~
+
+**A name that gets its old value back before the block ends.** The check refuses
+the first assignment, because `v` lives longer than `room`:
+
+~~~kuda
+func f(p: []u8) -> []u8 {
+    var v = p
+    for i in 0..3 {
+        var room: [8]u8
+        v = room[..]
+        v = p
+    }
+    return v
+}
+~~~
+
+**A new value in the `else` block of a `guard`:**
+
+~~~kuda
+func f(p: []u8) -> []u8 {
+    var room: [8]u8
+    var v: []u8 = room[..]
+    guard p.len > 3 else { v = p; return v }
+    return p
+}
+~~~
+
+**A package variable that gets a view of a local for a while.** The check does
+not look at what the package variable gets after that:
+
+~~~kuda
+var now: []u8
+
+func f() {
+    var room: [8]u8
+    now = room[..]
+    now = b""
+}
+~~~
+
+A check of one file of a library cannot follow calls into the packages that the
+file imports, and lets their results pass. Check the folder instead.
+
 ### Comparisons of slices and text
 
 `==` and `!=` work on two slices. `<`, `<=`, `>` and `>=` work on two texts.
@@ -4016,7 +4417,7 @@ collections.TableEach(&stock, |name: str, count: i64| { *sum += count })
 
 The copies are in the frame of the function that holds the closure. So a closure that names a local cannot outlive this function: it cannot be returned, and no field, array element, tuple, enum, channel or package variable can hold it (`KD3302`, `KD2015`). A closure cannot capture a linear value, a tuple or an enum that holds one, or a channel (`KD3303`), and cannot return a reference to its own copies (`KD3002`).
 
-If a call through a value returns a reference or a slice, the checker takes it for a part of each argument that is one, and of what the closure borrows. It cannot leave the function that owns that storage (`KD3002`). A linear or an optional result has the rules of a call by name (`KD3101`, `KD2017`).
+If the result of a call through a value can hold a reference or a slice, the checker takes it for a part of each argument that is or holds one, and of what the closure borrows. It cannot leave the function that owns that storage (`KD3002`). See "Views that outlive their storage". A linear or an optional result has the rules of a call by name (`KD3101`, `KD2017`).
 
 A closure costs no memory from an arena, and passing it down costs one register.
 
@@ -4640,7 +5041,7 @@ The compiler counts the program with all imported packages. The message starts w
 
 #### Memory
 
-The tables have a fixed size, so the compiler reserves 687 MB of address space at each start. It uses only the part that a package fills: 19 MB for a check of a small file and 151 MB for a check of `kudac/standalone`.
+The tables have a fixed size, so the compiler reserves 898 MB of address space at each start. It uses only the part that a package fills: 20 MB for a check of a small file and 188 MB for a check of `kudac/standalone`.
 
 The largest package of this repository is the checker library, the files with `kudac=` in `kudac/standalone/native.libs`. A build of the compiler embeds them without a check. This suite checks them as one package and tests the limits:
 

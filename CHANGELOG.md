@@ -50,6 +50,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Selena compiler no longer keeps text of a parser that has ended, and `kuda test kudac/standalone/selena` passes again. The check for views that outlive their storage refused three places there, and it was right: the parser of a shader keeps views of the text that it makes for BVH declarations, so nothing it holds can outlive it.
+  - The Metal pass of a compute stage gave its message and its token to the parser of the caller, which lives longer. They are copied now. If the 24 KiB text of that parser has no room for the message, the message is `compute stage that translates to Metal`.
+  - A native graph kept the blend and depth words of the parser of each shader. Those are fixed texts now (`opaque`, `alpha`, `premultiplied`, `additive`; `off`, `test`, `write`), with the same spelling as before.
+  - `scripts/test_kudac_stdlib.kd` runs the tests of `kudac/standalone/selena` and `stdlib/selena/geometry`. No suite ran them, so the refusal reached `main` unseen.
 - A constant is computed exactly, and it has to be a value of its type. Before, each of these built and gave another number without a message. **Breaking** for a program that relied on one of them:
   - With `const B = 3`, `const Half: i64 = -B / 2` was 9223372036854775806 and is -1. `-B < 0` was false and is true.
   - With `const Ones: u8 = ~0`, `const Wide: u32 = Ones` was 4294967295 and is 255. `const N: u8 = ~0 >> 4` was 255 and is 15.
@@ -64,6 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `let z = -B` was the `u64` 18446744073709551613 and is the `i64` -3. `let n = B` is an `i64` and was a `u64`.
   - With `const C = 300`, `let w: u8 = C` was 44. It gets `KD2004`: `the constant C is 300, which overflows type u8`. `C as u8` is still 44.
   - `let w: u8 = -B` was 253. It gets `KD2004`, as `let w: u8 = -3` does.
+- A call can change one field of a struct and read another one: `load(&mut s.words, s.block[..])`. The self-hosted compiler refused it with `KD3002`, because it compared only the names of the structs. It now compares the fields at every depth, elements with different constant indexes, and ranges that share a split index. `stdlib/flate.kd` passes `check` now. Two borrows of one field, of a struct and its own field, or of `xs[i]` and `xs[j]` stay refused if one of them can change it. A method that changes both of two slices no longer accepts slices of one array that overlap, as in `s.Two(b[0..8], b[4..12])`.
 
 ### Security
 
@@ -74,6 +79,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `KD6000`: a `<!--` without `-->`, a `}` in text, one more than a limit of the file (these were left out without a message), more than 64 levels of markup or 32 levels of blocks, and forms that gave Kuda code that does not build. An `@island` with `/dom` only in a comment gives `KD6006`, a line break in an import path `KD6009`, and text for a number `KD6010`.
   - Content that does not fit a buffer no longer gives a cut page, in which a value could become an attribute. The render function returns a result larger than the buffer, or the stream ends as failed.
   - These now give code that builds: a `f32` or `f64` value, a number in a URL attribute, text for a `?str` prop, a `;` in a string in `@let`, an enum case in `@match` on a prop, the length or an element of a prop, as in `{names.len}` and `{prices[0]}`, and an import with quotes.
+- A program can no longer give a view of its own storage to its caller by way of a name or of a call. The checker looked only at the expression that leaves the function. It accepted `let v = room[..]`, `let w = v`, `return w`, and `return Make(room[..])` where `Make` puts the slice in a struct. The caller then read memory that later calls use. The self-hosted compiler now refuses such programs with `KD3002`, so a program that built before can stop here. Let the caller own the array, or return the array itself.
+  - The rule follows a view through any number of names, through `if`, `match` and loops, and through structs, tuples, enums, optionals, results, arrays, generic types, methods, trait methods, function values and closures. It covers what a function returns, gives with `fail` or `?`, stores in a package variable or through a parameter, also in a `defer`, and sends over a channel.
+  - A reference that gets another target in a branch, in a loop or in a call counts with all targets that it can have. This also holds for two arguments of one call: `let r = &mut a`, `if k { r = &mut b }`, `f(r, &mut b)` is refused.
+  - The fields of a struct variable count apart. If `w.parts` is a view of a local, the function can still return `w.problem`.
+  - The checker reads what a called function returns and stores, also in imported packages and in the bundled library. A function that returns only its second argument borrows only from that one, and a result that cannot hold a view borrows nothing.
+  - The check does not change the code of a program that it accepts.
+  - The check still misses some mistakes, such as a function that keeps a view of its parameter in a package variable, and it refuses some correct programs, such as one that returns `xs[1]` after `xs[0] = room[..]`. "Views that outlive their storage" in `kudac/standalone/README.md` lists both, each with an example.
 
 ## [0.20.0] - 2026-12-29
 

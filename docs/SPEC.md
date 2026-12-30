@@ -658,6 +658,21 @@ func render(buf: []mut u8, mid: usize) {
 
 `[0..513]` with `[512..1024]`, the same buffer twice, and ranges with unrelated bounds are refused (`KD3002`). Two views that only read can overlap. The methods `split_at_mut_left` and `split_at_mut_right` are not built yet.
 
+#### Fields and elements
+
+Two different fields of one struct are disjoint, at any depth. A call can change one and read the other:
+
+```kuda
+pkg hash
+struct State { block: [64]u8, words: [16]u32, count: usize }
+func load(words: &mut [16]u32, block: []u8) {}
+func (s: &mut State) Mix() {
+    load(&mut s.words, s.block[..])
+}
+```
+
+The same holds for two elements with different constant indexes, such as `xs[0]` and `xs[1]`, for ranges of one array that are disjoint by the rules above, and for two different fields of elements, such as `xs[i].a` and `xs[j].b`. A struct and one of its fields overlap. So do `xs[i].a` and `xs[j].a`, because `i` and `j` can be equal. A name such as `let w = &mut s.words` stands for the place that it was made from. If the program changes the index or the bound between two borrows, as in `let w = &mut rows[i]`, `i += 1` and `rows[..i]`, the two values are not known to be equal, and the borrows overlap.
+
 #### Grouping borrowed views
 
 A struct can hold views. Copying the struct copies the views, and the elements stay where they are:
@@ -680,6 +695,52 @@ func Hit(state: State, tables: Tables) {
 ```
 
 Such a struct lives only as long as the shortest view in it. Returning a struct with a view of a local array, or putting it into a package variable, is refused (`KD3002`).
+
+#### Results that hold a view
+
+The result of a call can hold a view that came in as an argument: as the view itself, or in a struct, tuple, enum, optional, result, array or generic type, at any depth. Such a result lives only as long as the storage of that argument. It makes no difference how many names or branches are between the view and the place where it leaves:
+
+```kuda
+pkg frame
+struct Frame { data: []u8, size: usize }
+func Make(data: []u8) -> Frame { return Frame.{ data: data, size: data.len } }
+
+// The caller owns the bytes.
+func first(p: []u8) -> Frame { return Make(p[..4]) }
+
+// The bytes end with the function. `return f` would be KD3002.
+func size() -> usize {
+    var room: [16]u8
+    let v = room[..]
+    let f = Make(v)
+    return f.size
+}
+```
+
+Which arguments count:
+
+- If the compiler can read the body of the called function, also in another package, the result borrows from the arguments that the body can lead to the result. An error that the function gives with `fail` borrows on its own account, and `?` passes this on.
+- If it cannot, as for a function value, a method of a trait bound or an `extern` function, the result borrows from each argument that is or holds a view, unless the types show that the result cannot hold a view of that storage.
+- A result whose type can hold no view borrows nothing.
+- The fields of a struct variable count apart. If one field is a view of a local, another field can still leave the function. An argument, the result of a call, an array and a struct in a field count as a whole.
+- The storage that a value points to counts apart from what that storage points to in turn. With `var parts: [2][]u8 = [p, p]` and `let list = parts[..]` you can return `list[1]`, a view of `p`, but not `list`.
+
+The same holds for what a function stores through a `&mut` or a `[]mut` parameter, and for a value that it sends over a channel. What a function value stores counts too, if the compiler can see which function it is: a closure or a named function that is an argument or in a local variable, also in an array, a tuple or a field of it, and also if the variable has a written function type or gets another function later:
+
+```kuda
+struct Held { view: []u8 }
+func put(h: &mut Held, v: []u8) { h.view = v }
+func f(h: &mut Held) {
+    var room: [16]u8
+    let g: func(&mut Held, []u8) = put
+    // `g(h, room[..])` would be KD3002.
+    println("{}", room.len)
+}
+```
+
+A reference can get a new target, as in `r = &other`. After an assignment in a branch or in a loop it can have the old target or the new one, and the check counts both. A closure that captured a reference sees what the reference leads to when the closure runs, not when it was made.
+
+"Views that outlive their storage" in `kudac/standalone/README.md` lists the mistakes that the check does not find and the correct programs that it refuses, each with an example.
 
 ### 5.1 Generics, traits and `@derive`
 
