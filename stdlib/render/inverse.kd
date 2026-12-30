@@ -1,0 +1,548 @@
+// Differentiable OpenPBR-aligned Inverse Renderer & pure-Kuda Adam optimizer.
+//
+// Models a smooth curved studio shader-ball patch lit by multiple directional
+// lights (one key light controlled by `lightPower`, fixed fill/rim lights) plus
+// an environment irradiance term to break the albedo/lightPower scale ambiguity.
+// Provides exact reverse-mode adjoint gradients `dLoss/dParam` for L2 image loss
+// over all 8 parameters of `InverseParamVec`.
+pkg std.render
+
+import std.math as smath
+
+const (
+    invPi: f64 = 3.141592653589793
+    invInvPi: f64 = 0.3183098861837907
+    invParamCount: usize = 8
+    invMaxLights: usize = 4
+    invDielF0: f64 = 0.04
+    invCoatF0: f64 = 0.04
+    invEnvMetalScale: f64 = 0.55
+    invAlbedoLo: f64 = 0.01
+    invAlbedoHi: f64 = 0.99
+    invRoughLo: f64 = 0.05
+    invRoughHi: f64 = 0.98
+    invCoatRoughLo: f64 = 0.04
+    invCoatRoughHi: f64 = 0.95
+    invLightLo: f64 = 0.1
+    invLightHi: f64 = 8.0
+)
+
+struct InverseParamVec {
+    albedo: [3]f64,
+    roughness: f64,
+    metallic: f64,
+    coatWeight: f64,
+    coatRoughness: f64,
+    lightPower: f64,
+}
+
+struct DiffLight {
+    dir: [3]f64,
+    color: [3]f64,
+    usePower: bool,
+}
+
+struct DiffRig {
+    viewDir: [3]f64,
+    envColor: [3]f64,
+    lights: [4]DiffLight,
+    lightCount: usize,
+    domeScale: f64,
+}
+
+enum InverseErr : u8 {
+    Ok,
+    InvalidDimensions,
+    TargetTooSmall,
+    NonFiniteTarget,
+    InvalidParams,
+    NonFiniteGrad,
+    NotConverged,
+}
+
+struct InverseFitResult {
+    params: InverseParamVec,
+    initialLoss: f64,
+    finalLoss: f64,
+    itersRun: usize,
+    converged: bool,
+    err: InverseErr,
+    errMsg: str,
+}
+
+func invNan() -> f64 {
+    return math.f64_from_bits(0x7ff8000000000000)
+}
+
+func invCheckedRgbLen(width: usize, height: usize) -> (bool, usize) {
+    if width == 0 || height == 0 {
+        return (false, 0)
+    }
+    let maxPixels: usize = 6148914691236517205
+    if width > maxPixels / height {
+        return (false, 0)
+    }
+    return (true, width * height * 3)
+}
+
+func invValidateTarget(targetRgb: []f32, width: usize, height: usize) -> (InverseErr, usize) {
+    let (dimOk, nVals) = invCheckedRgbLen(width, height)
+    if !dimOk {
+        return (InverseErr.InvalidDimensions, 0)
+    }
+    if targetRgb.len < nVals {
+        return (InverseErr.TargetTooSmall, 0)
+    }
+    for i in 0..nVals {
+        if !smath.IsFiniteF64(targetRgb[i] as f64) {
+            return (InverseErr.NonFiniteTarget, 0)
+        }
+    }
+    return (InverseErr.Ok, nVals)
+}
+
+func invParamsFinite(p: &InverseParamVec) -> bool {
+    return smath.IsFiniteF64(p.albedo[0]) && smath.IsFiniteF64(p.albedo[1]) && smath.IsFiniteF64(p.albedo[2]) && smath.IsFiniteF64(p.roughness) && smath.IsFiniteF64(p.metallic) && smath.IsFiniteF64(p.coatWeight) && smath.IsFiniteF64(p.coatRoughness) && smath.IsFiniteF64(p.lightPower)
+}
+
+func invClamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if !smath.IsFiniteF64(x) {
+        if x > hi {
+            return hi
+        }
+        return lo
+    }
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func invNorm3(v: [3]f64) -> [3]f64 {
+    let l2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+    if l2 <= 1.0e-24 {
+        return [0.0, 0.0, 1.0]
+    }
+    let inv = 1.0 / math.sqrt(l2)
+    return [v[0] * inv, v[1] * inv, v[2] * inv]
+}
+
+func invDot3(a: [3]f64, b: [3]f64) -> f64 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+func invPow5(x: f64) -> f64 {
+    let x2 = x * x
+    return x2 * x2 * x
+}
+
+func ClampInverseParams(p: InverseParamVec) -> InverseParamVec {
+    return InverseParamVec.{ albedo: [invClamp(p.albedo[0], invAlbedoLo, invAlbedoHi), invClamp(p.albedo[1], invAlbedoLo, invAlbedoHi), invClamp(p.albedo[2], invAlbedoLo, invAlbedoHi)], roughness: invClamp(p.roughness, invRoughLo, invRoughHi), metallic: invClamp(p.metallic, 0.0, 1.0), coatWeight: invClamp(p.coatWeight, 0.0, 1.0), coatRoughness: invClamp(p.coatRoughness, invCoatRoughLo, invCoatRoughHi), lightPower: invClamp(p.lightPower, invLightLo, invLightHi) }
+}
+
+func invParamsToArray(p: &InverseParamVec) -> [8]f64 {
+    return [p.albedo[0], p.albedo[1], p.albedo[2], p.roughness, p.metallic, p.coatWeight, p.coatRoughness, p.lightPower]
+}
+
+func invArrayToParams(a: &[8]f64) -> InverseParamVec {
+    return InverseParamVec.{ albedo: [a[0], a[1], a[2]], roughness: a[3], metallic: a[4], coatWeight: a[5], coatRoughness: a[6], lightPower: a[7] }
+}
+
+// Well-conditioned multi-light studio rig covering diffuse, GGX specular,
+// conductor Fresnel, clearcoat, and key-light power.
+func DefaultDiffRig() -> DiffRig {
+    var rig: DiffRig
+    rig.viewDir = invNorm3([0.0, 0.0, 1.0])
+    rig.envColor = [0.22, 0.23, 0.25]
+    rig.domeScale = 0.68
+    rig.lightCount = 3
+    rig.lights[0] = DiffLight.{ dir: invNorm3([0.45, 0.52, 0.72]), color: [1.0, 0.96, 0.90], usePower: true }
+    rig.lights[1] = DiffLight.{ dir: invNorm3([-0.68, -0.22, 0.70]), color: [0.42, 0.50, 0.62], usePower: false }
+    rig.lights[2] = DiffLight.{ dir: invNorm3([-0.12, 0.74, 0.66]), color: [0.55, 0.53, 0.58], usePower: false }
+    return rig
+}
+
+func invPatchNormal(x: usize, y: usize, width: usize, height: usize, domeScale: f64) -> [3]f64 {
+    let wf = width as f64
+    let hf = height as f64
+    let u = (((x as f64) + 0.5) / wf) * 2.0 - 1.0
+    let v = 1.0 - (((y as f64) + 0.5) / hf) * 2.0
+    let nx = u * domeScale
+    let ny = v * domeScale
+    let nz2 = math.max(0.02, 1.0 - nx * nx - ny * ny)
+    return invNorm3([nx, ny, math.sqrt(nz2)])
+}
+
+// Separable GGX D(nh) * Vis(nl, nv) and its exact derivative wrt alpha^2.
+// Written without `1 / a2` so zero/tiny roughness can never produce Inf/NaN.
+func invGgxDVAndDeriv(nh2: f64, nl: f64, nv: f64, a2: f64) -> (f64, f64) {
+    let safeA2 = math.max(a2, 1.0e-12)
+    let den = math.max(1.0e-12, nh2 * (safeA2 - 1.0) + 1.0)
+    let den2 = den * den
+    let d = safeA2 / (invPi * den2)
+    let ddDa2 = (den - 2.0 * safeA2 * nh2) / (invPi * den2 * den)
+    let sl2 = math.max(1.0e-12, safeA2 + (1.0 - safeA2) * nl * nl)
+    let sv2 = math.max(1.0e-12, safeA2 + (1.0 - safeA2) * nv * nv)
+    let sl = math.sqrt(sl2)
+    let sv = math.sqrt(sv2)
+    let gl = nl + sl
+    let gv = nv + sv
+    let vis = 1.0 / (gl * gv)
+    let dglDa2 = (1.0 - nl * nl) / (2.0 * sl)
+    let dgvDa2 = (1.0 - nv * nv) / (2.0 * sv)
+    let dVisDa2 = -vis * (dglDa2 / gl + dgvDa2 / gv)
+    let dv = d * vis
+    let dDvDa2 = ddDa2 * vis + d * dVisDa2
+    return (dv, dDvDa2)
+}
+
+func invShadePixel(rig: &DiffRig, p: &InverseParamVec, n: [3]f64) -> [3]f64 {
+    let v = rig.viewDir
+    let nv = math.max(0.02, invDot3(n, v))
+    let r = invClamp(p.roughness, invRoughLo, invRoughHi)
+    let alpha = r * r
+    let a2 = alpha * alpha
+    let cr = invClamp(p.coatRoughness, invCoatRoughLo, invCoatRoughHi)
+    let cAlpha = cr * cr
+    let ca2 = cAlpha * cAlpha
+    let m = invClamp(p.metallic, 0.0, 1.0)
+    let cw = invClamp(p.coatWeight, 0.0, 1.0)
+    let lp = p.lightPower
+    let a = p.albedo
+    var out: [3]f64 = [0.0, 0.0, 0.0]
+    let lc = min(rig.lightCount, invMaxLights)
+    for li in 0..lc {
+        let light = rig.lights[li]
+        let l = light.dir
+        let nl = invDot3(n, l)
+        if nl <= 0.0 {
+            continue
+        }
+        let h = invNorm3([l[0] + v[0], l[1] + v[1], l[2] + v[2]])
+        let nh = math.max(0.0, invDot3(n, h))
+        let vh = math.max(0.0, invDot3(v, h))
+        let nh2 = nh * nh
+        let sv = invPow5(1.0 - vh)
+        let (dvBase, _dBase) = invGgxDVAndDeriv(nh2, nl, nv, a2)
+        var dvCoat: f64 = 0.0
+        var fc: f64 = 0.0
+        var coat: f64 = 0.0
+        if cw > 0.0 {
+            let (dvC, _dCoat) = invGgxDVAndDeriv(nh2, nl, nv, ca2)
+            dvCoat = dvC
+            let fCoat = invCoatF0 + (1.0 - invCoatF0) * sv
+            fc = cw * fCoat
+            coat = cw * dvCoat * fCoat
+        }
+        let fd = invDielF0 + (1.0 - invDielF0) * sv
+        let att = 1.0 - fc
+        let pScale = if light.usePower {
+            lp
+        } else {
+            1.0
+        }
+        for c in 0..3usize {
+            let rad = light.color[c] * pScale
+            let f0 = (1.0 - m) * invDielF0 + m * a[c]
+            let fres = f0 + (1.0 - f0) * sv
+            let diff = (1.0 - m) * (1.0 - fd) * a[c] * invInvPi
+            let spec = dvBase * fres
+            let brdf = att * (diff + spec) + coat
+            out[c] += rad * nl * brdf
+        }
+    }
+    // Environment term (breaks albedo * lightPower scale ambiguity).
+    let snv = invPow5(1.0 - nv)
+    let fcEnv = cw * (invCoatF0 + (1.0 - invCoatF0) * snv)
+    let attEnv = 1.0 - fcEnv
+    for c in 0..3usize {
+        let f0e = (1.0 - m) * invDielF0 + m * a[c]
+        let fe = f0e + (1.0 - f0e) * snv
+        let envBase = (1.0 - m) * a[c] + m * fe * invEnvMetalScale
+        out[c] += rig.envColor[c] * attEnv * envBase
+    }
+    return out
+}
+
+// Renders the differentiable studio patch to linear f32 RGB (`width * height * 3`).
+func DiffRenderPatch(rig: &DiffRig, params: &InverseParamVec, width: usize, height: usize, mut outRgb: []mut f32) {
+    let (dimOk, needed) = invCheckedRgbLen(width, height)
+    if !dimOk || outRgb.len < needed || !invParamsFinite(params) {
+        return
+    }
+    let clamped = ClampInverseParams(*params)
+    for y in 0..height {
+        for x in 0..width {
+            let n = invPatchNormal(x, y, width, height, rig.domeScale)
+            let rgb = invShadePixel(rig, &clamped, n)
+            let idx = (y * width + x) * 3
+            outRgb[idx] = rgb[0] as f32
+            outRgb[idx + 1] = rgb[1] as f32
+            outRgb[idx + 2] = rgb[2] as f32
+        }
+    }
+}
+
+// Evaluates L2 image loss and writes exact reverse-mode adjoint gradients for
+// all 8 parameters of `InverseParamVec` into `gradOut`.
+// Invalid dimensions, undersized/non-finite targets, or non-finite parameters
+// return NaN loss and zeroed gradients.
+func DiffLossAndGrad(rig: &DiffRig, params: &InverseParamVec, targetRgb: []f32, width: usize, height: usize, gradOut: &mut InverseParamVec) -> f64 {
+    let (tErr, nVals) = invValidateTarget(targetRgb, width, height)
+    if tErr != InverseErr.Ok || !invParamsFinite(params) {
+        *gradOut = InverseParamVec.{  }
+        return invNan()
+    }
+    let invN = 1.0 / (nVals as f64)
+    let v = rig.viewDir
+    // M12: Clamp roughness safely to public domain so zero roughness never produces NaN.
+    let r = invClamp(params.roughness, invRoughLo, invRoughHi)
+    let alpha = r * r
+    let a2 = alpha * alpha
+    let da2Dr = 4.0 * r * r * r
+    let cr = invClamp(params.coatRoughness, invCoatRoughLo, invCoatRoughHi)
+    let cAlpha = cr * cr
+    let ca2 = cAlpha * cAlpha
+    let dca2Dcr = 4.0 * cr * cr * cr
+    let m = invClamp(params.metallic, 0.0, 1.0)
+    let cw = invClamp(params.coatWeight, 0.0, 1.0)
+    let coatActive = cw > 0.0
+    let lp = params.lightPower
+    let a = params.albedo
+    let lc = min(rig.lightCount, invMaxLights)
+    var lossSum: f64 = 0.0
+    var gA: [3]f64 = [0.0, 0.0, 0.0]
+    var gR: f64 = 0.0
+    var gM: f64 = 0.0
+    var gCw: f64 = 0.0
+    var gCr: f64 = 0.0
+    var gLp: f64 = 0.0
+    for y in 0..height {
+        for x in 0..width {
+            let n = invPatchNormal(x, y, width, height, rig.domeScale)
+            let nv = math.max(0.02, invDot3(n, v))
+            var out: [3]f64 = [0.0, 0.0, 0.0]
+            // Forward pass to compute pixel radiance.
+            for li in 0..lc {
+                let light = rig.lights[li]
+                let l = light.dir
+                let nl = invDot3(n, l)
+                if nl <= 0.0 {
+                    continue
+                }
+                let h = invNorm3([l[0] + v[0], l[1] + v[1], l[2] + v[2]])
+                let nh = math.max(0.0, invDot3(n, h))
+                let vh = math.max(0.0, invDot3(v, h))
+                let nh2 = nh * nh
+                let sv = invPow5(1.0 - vh)
+                let (dvBase, _dB) = invGgxDVAndDeriv(nh2, nl, nv, a2)
+                var dvCoat: f64 = 0.0
+                if coatActive {
+                    let (dvC, _dC) = invGgxDVAndDeriv(nh2, nl, nv, ca2)
+                    dvCoat = dvC
+                }
+                let fd = invDielF0 + (1.0 - invDielF0) * sv
+                let fCoat = invCoatF0 + (1.0 - invCoatF0) * sv
+                let att = 1.0 - cw * fCoat
+                let coat = cw * dvCoat * fCoat
+                let pScale = if light.usePower {
+                    lp
+                } else {
+                    1.0
+                }
+                for c in 0..3usize {
+                    let rad = light.color[c] * pScale
+                    let f0 = (1.0 - m) * invDielF0 + m * a[c]
+                    let fres = f0 + (1.0 - f0) * sv
+                    let diff = (1.0 - m) * (1.0 - fd) * a[c] * invInvPi
+                    let spec = dvBase * fres
+                    out[c] += rad * nl * (att * (diff + spec) + coat)
+                }
+            }
+            let snv = invPow5(1.0 - nv)
+            let fCoatEnv = invCoatF0 + (1.0 - invCoatF0) * snv
+            let attEnv = 1.0 - cw * fCoatEnv
+            for c in 0..3usize {
+                let f0e = (1.0 - m) * invDielF0 + m * a[c]
+                let fe = f0e + (1.0 - f0e) * snv
+                let envBase = (1.0 - m) * a[c] + m * fe * invEnvMetalScale
+                out[c] += rig.envColor[c] * attEnv * envBase
+            }
+            // Loss and initial adjoint dLoss / dOut.
+            let idx = (y * width + x) * 3
+            var gOut: [3]f64 = [0.0, 0.0, 0.0]
+            for c in 0..3usize {
+                let d = out[c] - (targetRgb[idx + c] as f64)
+                lossSum += d * d
+                gOut[c] = 2.0 * invN * d
+            }
+            // Reverse adjoints for directional lights.
+            for li in 0..lc {
+                let light = rig.lights[li]
+                let l = light.dir
+                let nl = invDot3(n, l)
+                if nl <= 0.0 {
+                    continue
+                }
+                let h = invNorm3([l[0] + v[0], l[1] + v[1], l[2] + v[2]])
+                let nh = math.max(0.0, invDot3(n, h))
+                let vh = math.max(0.0, invDot3(v, h))
+                let nh2 = nh * nh
+                let sv = invPow5(1.0 - vh)
+                let (dvBase, dDvBaseDa2) = invGgxDVAndDeriv(nh2, nl, nv, a2)
+                let (dvCoat, dDvCoatDa2) = invGgxDVAndDeriv(nh2, nl, nv, ca2)
+                let fd = invDielF0 + (1.0 - invDielF0) * sv
+                let fCoat = invCoatF0 + (1.0 - invCoatF0) * sv
+                let att = 1.0 - cw * fCoat
+                let coat = cw * dvCoat * fCoat
+                let pScale = if light.usePower {
+                    lp
+                } else {
+                    1.0
+                }
+                var gDvBase: f64 = 0.0
+                var gDvCoat: f64 = 0.0
+                for c in 0..3usize {
+                    let rad = light.color[c] * pScale
+                    let f0 = (1.0 - m) * invDielF0 + m * a[c]
+                    let fres = f0 + (1.0 - f0) * sv
+                    let diff = (1.0 - m) * (1.0 - fd) * a[c] * invInvPi
+                    let spec = dvBase * fres
+                    let base = diff + spec
+                    let brdf = att * base + coat
+                    if light.usePower {
+                        gLp += gOut[c] * light.color[c] * nl * brdf
+                    }
+                    let gBrdf = gOut[c] * rad * nl
+                    let gAtt = gBrdf * base
+                    let gBase = gBrdf * att
+                    gCw += gAtt * (-fCoat) + gBrdf * dvCoat * fCoat
+                    if coatActive {
+                        gDvCoat += gBrdf * cw * fCoat
+                    }
+                    // Diffuse adjoint.
+                    gA[c] += gBase * (1.0 - m) * (1.0 - fd) * invInvPi
+                    gM += gBase * (-(1.0 - fd) * a[c] * invInvPi)
+                    // Specular adjoint.
+                    gDvBase += gBase * fres
+                    let gF0 = gBase * dvBase * (1.0 - sv)
+                    gA[c] += gF0 * m
+                    gM += gF0 * (a[c] - invDielF0)
+                }
+                gR += gDvBase * dDvBaseDa2 * da2Dr
+                if coatActive {
+                    gCr += gDvCoat * dDvCoatDa2 * dca2Dcr
+                }
+            }
+            // Reverse adjoints for environment term.
+            for c in 0..3usize {
+                let f0e = (1.0 - m) * invDielF0 + m * a[c]
+                let fe = f0e + (1.0 - f0e) * snv
+                let envBase = (1.0 - m) * a[c] + m * fe * invEnvMetalScale
+                let gE = gOut[c] * rig.envColor[c]
+                gCw += gE * (-fCoatEnv) * envBase
+                let gEnvBase = gE * attEnv
+                gA[c] += gEnvBase * ((1.0 - m) + m * invEnvMetalScale * (1.0 - snv) * m)
+                gM += gEnvBase * (-a[c] + invEnvMetalScale * fe + m * invEnvMetalScale * (1.0 - snv) * (a[c] - invDielF0))
+            }
+        }
+    }
+    * gradOut = InverseParamVec.{ albedo: [gA[0], gA[1], gA[2]], roughness: gR, metallic: gM, coatWeight: gCw, coatRoughness: gCr, lightPower: gLp }
+    return lossSum * invN
+}
+
+// Pure-Kuda Adam optimizer with cosine learning-rate decay and projected box bounds.
+func FitMaterialAndLight(rig: &DiffRig, initParams: InverseParamVec, targetRgb: []f32, width: usize, height: usize, iters: usize, lr: f64) -> InverseFitResult {
+    // M11: Reject empty, undersized, overflowing, or non-finite target images explicitly.
+    let (tErr, _nVals) = invValidateTarget(targetRgb, width, height)
+    if tErr != InverseErr.Ok {
+        let msg = match tErr {
+            .InvalidDimensions => "invalid or overflowing target image dimensions",
+            .TargetTooSmall => "target image buffer is smaller than width * height * 3",
+            .NonFiniteTarget => "target image contains NaN or Inf values",
+            _ => "invalid target image",
+        }
+        return InverseFitResult.{ params: initParams, initialLoss: invNan(), finalLoss: invNan(), itersRun: 0, converged: false, err: tErr, errMsg: msg }
+    }
+    if !invParamsFinite(&initParams) || !smath.IsFiniteF64(lr) || lr <= 0.0 {
+        return InverseFitResult.{ params: initParams, initialLoss: invNan(), finalLoss: invNan(), itersRun: 0, converged: false, err: InverseErr.InvalidParams, errMsg: "initial parameters or learning rate are invalid/non-finite" }
+    }
+    var x = ClampInverseParams(initParams)
+    var bestX = x
+    var grad: InverseParamVec
+    let initLoss = DiffLossAndGrad(rig, &x, targetRgb, width, height, &mut grad)
+    if !smath.IsFiniteF64(initLoss) || !invParamsFinite(&grad) {
+        return InverseFitResult.{ params: bestX, initialLoss: initLoss, finalLoss: initLoss, itersRun: 0, converged: false, err: InverseErr.NonFiniteGrad, errMsg: "non-finite initial loss or gradient" }
+    }
+    var bestLoss = initLoss
+    let beta1: f64 = 0.9
+    let beta2: f64 = 0.999
+    let eps: f64 = 1.0e-8
+    var mVec: [8]f64 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    var vVec: [8]f64 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    var b1t: f64 = 1.0
+    var b2t: f64 = 1.0
+    // Per-parameter step scale matches lightPower range to [0, 1] material params.
+    let stepScale: [8]f64 = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 3.0]
+    var itersRun: usize = 0
+    for t in 0..iters {
+        let loss = DiffLossAndGrad(rig, &x, targetRgb, width, height, &mut grad)
+        // M12: Reject non-finite loss or gradients before updating Adam state.
+        if !smath.IsFiniteF64(loss) || !invParamsFinite(&grad) {
+            return InverseFitResult.{ params: bestX, initialLoss: initLoss, finalLoss: bestLoss, itersRun: itersRun, converged: false, err: InverseErr.NonFiniteGrad, errMsg: "non-finite loss or gradient during optimization" }
+        }
+        if loss < bestLoss {
+            bestLoss = loss
+            bestX = x
+        }
+        itersRun = t + 1
+        if loss < 1.0e-12 {
+            break
+        }
+        let frac = if iters > 1 {
+            (t as f64) / ((iters - 1) as f64)
+        } else {
+            0.0
+        }
+        let cosMul = 0.5 * (1.0 + smath.CosF64(invPi * frac))
+        let curLr = lr * (0.05 + 0.95 * cosMul)
+        b1t *= beta1
+        b2t *= beta2
+        let inv1mb1 = 1.0 / (1.0 - b1t)
+        let inv1mb2 = 1.0 / (1.0 - b2t)
+        var xArr = invParamsToArray(&x)
+        let gArr = invParamsToArray(&grad)
+        for k in 0..invParamCount {
+            let gk = gArr[k]
+            mVec[k] = beta1 * mVec[k] + (1.0 - beta1) * gk
+            vVec[k] = beta2 * vVec[k] + (1.0 - beta2) * gk * gk
+            let mHat = mVec[k] * inv1mb1
+            let vHat = vVec[k] * inv1mb2
+            xArr[k] -= curLr * stepScale[k] * mHat / (math.sqrt(vHat) + eps)
+        }
+        x = ClampInverseParams(invArrayToParams(&xArr))
+    }
+    let finalLoss = DiffLossAndGrad(rig, &x, targetRgb, width, height, &mut grad)
+    if !smath.IsFiniteF64(finalLoss) || !invParamsFinite(&grad) {
+        return InverseFitResult.{ params: bestX, initialLoss: initLoss, finalLoss: bestLoss, itersRun: itersRun, converged: false, err: InverseErr.NonFiniteGrad, errMsg: "non-finite final loss or gradient" }
+    }
+    if finalLoss < bestLoss {
+        bestLoss = finalLoss
+        bestX = x
+    }
+    let converged = smath.IsFiniteF64(bestLoss) && bestLoss < 1.0e-6
+    let status = if converged {
+        InverseErr.Ok
+    } else {
+        InverseErr.NotConverged
+    }
+    let statusMsg = if converged {
+        ""
+    } else {
+        "optimizer did not reach convergence loss threshold"
+    }
+    return InverseFitResult.{ params: bestX, initialLoss: initLoss, finalLoss: bestLoss, itersRun: itersRun, converged: converged, err: status, errMsg: statusMsg }
+}
