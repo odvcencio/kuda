@@ -99,7 +99,13 @@ func attachment(s: browser.Value, item: browser.Value) -> browser.Value {
     let w = item.width || s.canvas.width
     let h = item.height || s.canvas.height
     let spec = browser.Object.{ label: item.name, size: browser.Array(w, h), format: item.format, usage: usage.RENDER_ATTACHMENT + usage.TEXTURE_BINDING }
+    if s.photo && s.photo.target == item.name {
+        spec.usage += usage.COPY_SRC
+    }
     let tex = s.device.createTexture(spec)
+    if s.photo && s.photo.target == item.name {
+        s.photo.texture = tex
+    }
     return browser.Object.{ texture: tex, view: tex.createView(), fixed: !!item.width }
 }
 
@@ -661,6 +667,88 @@ func stop(s: browser.Value, message: str) {
     }
 }
 
+// Copy just the selected scene-linear target, on demand. The submitted
+// copy owns its pixels before any subsequent camera edits can reach the GPU.
+// Keep a separate wasm instance for this transfer so sampling never waits
+// for it and the large workspace is collectible after download.
+func readExposure(s: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let tex = s.photo.texture
+    let width = tex.width
+    let height = tex.height
+    let stride = 256 * env.Math.ceil(width * 8 / 256)
+    let sourceSize = stride * height
+    let resultSize = 313 + height * (16 + 6 * width)
+    if width > 8192 || height > 8192 || sourceSize > s.device.limits.maxBufferSize {
+        return null
+    }
+    let flags = env.GPUBufferUsage
+    let stage = s.device.createBuffer(browser.Object.{ label: "Linear exposure", size: sourceSize, usage: flags.COPY_DST + flags.MAP_READ })
+    defer stage.destroy()
+    let encoder = s.device.createCommandEncoder()
+    let src = browser.Object.{ texture: tex }
+    let dst = browser.Object.{ buffer: stage, bytesPerRow: stride }
+    encoder.copyTextureToBuffer(src, dst, browser.Array(width, height))
+    s.device.queue.submit(browser.Array(encoder.finish()))
+    let waits = browser.Array(stage.mapAsync(env.GPUMapMode.READ), env.WebAssembly.instantiate(unpack("exr-kernel")))
+    let values = browser.Await(env.Promise.all(waits))
+    let kernel = values[1].instance.exports
+    let pages = env.Math.ceil((sourceSize + resultSize) / 65536)
+    let firstByte = kernel.memory.grow(pages) * 65536
+    let input = browser.New(env.Uint8Array, kernel.memory.buffer, firstByte, sourceSize)
+    input.set(browser.New(env.Uint8Array, stage.getMappedRange()))
+    stage.unmap()
+    let out = firstByte + sourceSize
+    let size = kernel.ResolveExr(width, height, stride, firstByte, sourceSize, out, resultSize)
+    if size != resultSize {
+        return null
+    }
+    let bytes = browser.New(env.Uint8Array, kernel.memory.buffer, out, size)
+    return browser.New(env.Blob, browser.Array(bytes), browser.Object.{ type: "image/x-exr" })
+}
+
+func saveStatus(s: browser.Value, state: str) {
+    let button = element("save-exr")
+    let data = s.canvas.dataset
+    data.exportState = state
+    button.hidden = !s.photo.active
+    button.disabled = state == "writing" || data.exposure != "ready"
+    button.textContent = "Save EXR"
+    if state == "writing" {
+        button.textContent = "Saving…"
+    } else if state == "error" {
+        button.textContent = "Retry EXR"
+    }
+}
+
+func saveExposure(s: browser.Value) {
+    let env = browser.Global()
+    let data = s.canvas.dataset
+    if s.closed || data.exposure != "ready" || data.exportState == "writing" {
+        return
+    }
+    data.exportBytes = 0
+    saveStatus(s, "writing")
+    readExposure(s).then(|blob: browser.Value| {
+        if !blob || s.closed {
+            saveStatus(s, "error")
+            return
+        }
+        let link = env.document.createElement("a")
+        let url = env.URL.createObjectURL(blob)
+        link.href = url
+        link.download = "selena.exr"
+        link.click()
+        env.setTimeout(|unused: browser.Value| {
+            env.URL.revokeObjectURL(url)
+        }, 30000)
+        data.exportBytes = blob.size
+        saveStatus(s, "saved")
+    }, |err: browser.Value| {
+        saveStatus(s, "error")
+    })
+}
+
 // The opt-in motion kernel owns the mapping from these physical controls
 // to its uniforms. A stopped clock prevents motion during accumulation.
 func photoNumber(query: browser.Value, name: str, low: f64, high: f64, fallback: f64) -> f64 {
@@ -679,6 +767,8 @@ func setupExposure(s: browser.Value, query: browser.Value) {
     let fNumber = photoNumber(query, "fstop", 0.81, 64, 1.2)
     let limit = env.Math.floor(photoNumber(query, "samples", 2, 64, 32))
     s.photo = browser.Object.{ passName: passName, focus: focus, fNumber: fNumber, limit: limit, active: query.has("photo"), count: 0, epoch: 0 }
+    let writer = s.plan.passes.find(|pass: browser.Value| pass.name == passName)
+    s.photo.target = writer.colors[0]
     if s.photo.active {
         s.play = false
     }
@@ -699,7 +789,8 @@ func exposureReady(s: browser.Value, ticket: f64) {
         return
     }
     s.canvas.dataset.exposure = "ready"
-    element("progress").textContent = "Ready"
+    element("progress").textContent = p.limit + " ready"
+    saveStatus(s, s.canvas.dataset.exportState)
 }
 
 func restartExposure(s: browser.Value) {
@@ -716,6 +807,7 @@ func restartExposure(s: browser.Value) {
     data.focus = p.focus
     data.fNumber = p.fNumber
     data.exposure = "off"
+    saveStatus(s, data.exportState || "idle")
     if p.active {
         data.exposure = "sampling"
     }
@@ -750,6 +842,9 @@ func lensControls(s: browser.Value) {
     let p = s.photo
     let button = element("lens-toggle")
     button.hidden = false
+    element("save-exr").onclick = |e: browser.Value| {
+        saveExposure(s)
+    }
     button.onclick = |e: browser.Value| {
         toggleExposure(s)
     }
