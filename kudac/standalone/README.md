@@ -5461,7 +5461,7 @@ With `--json` the report has an empty `codes` array and the members `full`, `lim
 | function | 32 parameters, 2,048 locals |
 | `match` | 1,024 patterns, without `_` |
 | block | About 131,000 statements |
-| nested blocks | 32 levels of `if` or `while`. Each `else if` of a chain counts as one |
+| nested blocks | 62 levels of `if` or `while`, one inside the other. An `else if` chain can have 124 arms |
 | expression | About 124 operators, nested calls or nested parentheses. In an argument and in the value of a `let`, 11 nested parentheses |
 | comment | About 250 comment lines in a row |
 
