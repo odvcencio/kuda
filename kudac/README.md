@@ -80,7 +80,8 @@ For Linux and macOS, a default build then sends each function that it can expres
 |---|---|
 | `fmt.kd` | `kuda fmt` |
 | `doc.kd` | `kuda doc` |
-| `entity.kd` | `kuda entity`, `kuda merge` and `kuda merge-driver` |
+| `entity.kd` | `kuda entity`: the names, digests and capabilities of declarations |
+| `merge.kd` | `kuda merge` and `kuda merge-driver` |
 | `test_runner.kd` | Finds `test` and `verify` blocks |
 | `lsp.kd` | Replies of the language server |
 | `lsp_names.kd` | Its replies about names: definition, references, rename, completion and hover |
@@ -121,6 +122,7 @@ For Linux and macOS, a default build then sends each function that it can expres
 | `standalone/commands.kd` | List of commands, their usage and their flags |
 | `standalone/tools.kd` | `get`, `api`, `idioms`, `init`, `new`, `explain`, `explain-error`, `doctor` and `web-build` |
 | `standalone/check.kd` | `check` and `verify` on a package: the checker, then the native compiler in memory |
+| `standalone/merge.kd` | `kuda merge --check` on the package of the merged file |
 | `standalone/lock.kd` | `kuda lock` and `kuda audit` |
 | `standalone/report.kd` | Error messages of the loader and the native compiler |
 | `standalone/deprecated.kd` | Deprecated functions of imported packages |

@@ -1,0 +1,197 @@
+pkg webgpu_check
+
+import (
+    std.json
+    std.text
+    x.web
+)
+
+// Observe requests from this checker's own tab. We need only the byte
+// ranges for one same-origin bank, never response bodies or request IDs.
+struct ByteRange {
+    first: u64,
+    last: u64,
+    size: u64,
+}
+
+struct RangeProof {
+    bank: [384]u8,
+    origin: usize,
+    length: usize,
+    requests: usize,
+    responses: usize,
+    ranges: [8]ByteRange,
+    distinct: usize,
+    invalid: bool,
+}
+
+var delivery: RangeProof
+
+func watchBank(proof: &mut RangeProof, address: str) -> bool {
+    var end = web.Find(address.bytes(), 7, 47)
+    if end < address.len && address[end..].starts_with("/selena/") {
+        end += 7
+    }
+    if end >= address.len || end >= proof.bank.len {
+        return false
+    }
+    proof.origin = text.Put(proof.bank[..], 0, address[..end + 1].bytes())
+    return true
+}
+
+test "the site's geometry must be a sibling of its player" {
+    var trace: RangeProof
+    assert(watchBank(&mut trace, "http://127.0.0.1:8080/selena/index.html?paused"))
+    noteRange(&mut trace, b"{\"method\":\"Network.requestWillBeSent\",\"params\":{\"request\":{\"url\":\"http://127.0.0.1:8080/selena/geometry.bin\",\"headers\":{\"Range\":\"bytes=0-31\"}}}}")
+    assert(!trace.invalid && trace.requests == 1)
+    noteRange(&mut trace, b"{\"method\":\"Network.requestWillBeSent\",\"params\":{\"request\":{\"url\":\"http://127.0.0.1:8080/geometry.bin\",\"headers\":{\"Range\":\"bytes=0-31\"}}}}")
+    assert(trace.invalid && trace.requests == 1)
+}
+
+func headerValue(obj: []u8, name: str) -> str {
+    let fields = json.NewObjIter(obj)
+    if fields.err == 0 {
+        var it = fields.val
+        while true {
+            let pair = it.Next()
+            if pair.err != 0 || pair.val.key.len == 0 {
+                break
+            }
+            if text.EqIgnoreAsciiCase(plain(pair.val.key).bytes(), name.bytes()) {
+                return plain(pair.val.value)
+            }
+        }
+    }
+    return ""
+}
+
+func byteRange(raw: str, response: bool) -> ?ByteRange {
+    let prefix = if response {
+        "bytes "
+    } else {
+        "bytes="
+    }
+    if !raw.starts_with(prefix) {
+        return none
+    }
+    let limit = 9007199254740991u64
+    let first = text.ScanU64(raw.bytes()[prefix.len..], limit)
+    let dash = prefix.len + first.consumed
+    if !first.ok || dash >= raw.len || raw[dash] != 45 {
+        return none
+    }
+    let last = text.ScanU64(raw.bytes()[dash + 1..], limit)
+    let slash = dash + 1 + last.consumed
+    if !last.ok || first.val > last.val {
+        return none
+    }
+    var size: u64
+    if response {
+        if slash >= raw.len || raw[slash] != 47 {
+            return none
+        }
+        size = text.ParseUint(raw.bytes()[slash + 1..]) ?? 0
+        if size <= last.val || size > limit {
+            return none
+        }
+    } else if slash != raw.len {
+        return none
+    }
+    return some(ByteRange.{ first: first.val, last: last.val, size: size })
+}
+
+// Stale requests can be canceled. Repeated or cached 206 responses count
+// towards throughput but cannot fill the independent distinct-range check.
+func noteRange(proof: &mut RangeProof, reply: []u8) {
+    let method = plain(field(reply, "method"))
+    let response = method == "Network.responseReceived"
+    if !response && method != "Network.requestWillBeSent" {
+        return
+    }
+    let key = if response {
+        "response"
+    } else {
+        "request"
+    }
+    let item = field(field(reply, "params"), key)
+    let url = plain(field(item, "url"))
+    if !url.ends_with(".bin") {
+        return
+    }
+    if url.len > proof.bank.len || !url.starts_with(proof.bank[..proof.origin].as_str()) || !simpleName(url[proof.origin..url.len - 4]) {
+        proof.invalid = true
+        return
+    }
+    if proof.length == 0 {
+        proof.length = text.Put(proof.bank[..], 0, url.bytes())
+    } else if proof.bank[..proof.length].as_str() != url {
+        proof.invalid = true
+        return
+    }
+    let name = if response {
+        "Content-Range"
+    } else {
+        "Range"
+    }
+    let span = byteRange(headerValue(field(item, "headers"), name), response)
+    if !span.has_val || (response && number(field(item, "status")) != 206) {
+        proof.invalid = true
+        return
+    }
+    if !response {
+        proof.requests += 1
+        return
+    }
+    proof.responses += 1
+    for i in 0..proof.distinct {
+        let prior = proof.ranges[i]
+        if prior.size != span.val.size {
+            proof.invalid = true
+            return
+        }
+        if prior.first == span.val.first && prior.last == span.val.last {
+            return
+        }
+        if prior.first <= span.val.last && span.val.first <= prior.last {
+            proof.invalid = true
+            return
+        }
+    }
+    if proof.distinct < proof.ranges.len {
+        proof.ranges[proof.distinct] = span.val
+        proof.distinct += 1
+    }
+}
+
+func checkDelivery(slots: u64) -> bool uses /io/stdout:wo, /io/stderr:wo {
+    if delivery.origin == 0 {
+        return true
+    }
+    if delivery.invalid || delivery.distinct as u64 < slots || delivery.requests < delivery.responses {
+        eprintln("Invalid geometry delivery. {} range requests, {} partial responses, {} distinct intervals for {} slots.", delivery.requests, delivery.responses, delivery.distinct, slots)
+        return false
+    }
+    println("{} HTTP range requests returned {} partial responses covering at least {} distinct geometry pages.", delivery.requests, delivery.responses, delivery.distinct)
+    return true
+}
+
+test "stream requests use closed intervals and bounded partial responses" {
+    assert(byteRange("bytes=0-63", false).has_val && byteRange("bytes 64-127/128", true).has_val)
+    assert(!byteRange("bytes=0-", false).has_val && !byteRange("bytes=0-2,8-10", false).has_val)
+    assert(!byteRange("bytes 64-63/128", true).has_val && !byteRange("bytes 64-128/128", true).has_val)
+    assert(!byteRange("bytes 64-127/*", true).has_val && !byteRange("bytes 0-3/4/8", true).has_val)
+}
+
+test "network evidence ignores repeated intervals and refuses whole banks" {
+    var trace: RangeProof
+    assert(watchBank(&mut trace, "http://127.0.0.1:5555/scene.html"))
+    let req = b"{\"method\":\"Network.requestWillBeSent\",\"params\":{\"request\":{\"url\":\"http://127.0.0.1:5555/g.bin\",\"headers\":{\"Range\":\"bytes=16-31\"}}}}"
+    let part = b"{\"method\":\"Network.responseReceived\",\"params\":{\"response\":{\"url\":\"http://127.0.0.1:5555/g.bin\",\"status\":206,\"headers\":{\"content-range\":\"bytes 16-31/64\"}}}}"
+    noteRange(&mut trace, req)
+    noteRange(&mut trace, part)
+    noteRange(&mut trace, req)
+    noteRange(&mut trace, part)
+    assert(trace.requests == 2 && trace.responses == 2 && trace.distinct == 1 && !trace.invalid)
+    noteRange(&mut trace, b"{\"method\":\"Network.responseReceived\",\"params\":{\"response\":{\"url\":\"http://127.0.0.1:5555/g.bin\",\"status\":200,\"headers\":{\"Content-Range\":\"bytes 16-31/64\"}}}}")
+    assert(trace.invalid)
+}

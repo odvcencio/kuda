@@ -1,10 +1,10 @@
-# Specification
+# Kuda quick reference
 
 [[toc]]
 
-This page collects the rules of the language: words, operators, types, statements and attributes. To learn Kuda, begin with the [language tour](/docs/tour). The [reference in the repository](https://github.com/odvcencio/kuda/blob/main/docs/SPEC.md) has more detail.
+Look up a form here, check the [grammar](/docs/grammar) for its alternatives, or read the [language specification](/docs/spec) for the full rule. The [language tour](/docs/tour) introduces the pieces one at a time.
 
-One program with most kinds of declarations:
+This small program combines a constant, an enum, a struct and a method.
 
 ```kuda
 pkg main
@@ -48,7 +48,7 @@ func main() uses /io/stdout:wo {
 
 ## Files and names
 
-- A file ends in `.kd` and begins with `pkg` and the name of its package. All files in one folder form one package.
+- A source file ends in `.kd`. Start a package file with `pkg` and the package name. A standalone Kuda script can omit the package declaration.
 - A line end finishes a statement, unless a bracket is open, the line ends with an operator, or the next line begins with `.` or an operator. Use `;` to put two statements on one line.
 - `//` begins a comment that ends with the line. `/*` begins one that ends at the next `*/`.
 - A name has ASCII letters, digits and `_`, and does not begin with a digit.
@@ -59,18 +59,18 @@ func main() uses /io/stdout:wo {
 
 ## Words
 
-You cannot use these words as names:
+Avoid these names. Some words are reserved everywhere, and others have a special meaning only in certain positions.
 
 | Group | Words |
 | --- | --- |
-| Declarations | `pkg`, `module`, `import`, `as`, `const`, `type`, `func`, `extern`, `struct`, `enum`, `trait`, `impl`, `cap`, `test`, `verify` |
+| Declarations | `pkg`, `module`, `import`, `as`, `const`, `type`, `func`, `extern`, `struct`, `enum`, `trait`, `impl`, `cap`, `test`, `verify`, `return` |
 | Variables | `let`, `var`, `mut`, `linear` |
-| Choices and loops | `if`, `else`, `guard`, `match`, `while`, `for`, `in` |
+| Choices and loops | `if`, `else`, `guard`, `match`, `while`, `for`, `in`, `break`, `continue` |
 | Errors and cleaning up | `fail`, `defer`, `errdefer` |
 | Memory, tasks and rights | `arena`, `par`, `alt`, `chan`, `rfork`, `uses` |
 | Values | `true`, `false`, `none` |
 
-Other words have a meaning in their place only: `return`, `break`, `continue`, `capability`, `at`, `file`, `dir`, `mount`, `bind`, `timeout`, and the modes `ro`, `wo`, `rw`, `stat`, `ctl` and `exec`. The compiler accepts them as names, but they make a program hard to read.
+Words such as `capability`, `bind`, `timeout` and the capability modes also carry specific meanings in context. See [lexical elements](/docs/spec#21-lexical-elements).
 
 ## Numbers and text
 
@@ -85,11 +85,11 @@ Other words have a meaning in their place only: `return`, `break`, `continue`, `
 | `""" ... """` | A text with several lines. The spaces before the closing quotes are removed from each line |
 | `"{name} {1 + 2} {n:04}"` | In `print`, `println`, `eprint`, `eprintln` and `format`, the values in the braces. A format such as `:04` can follow a value |
 
-A number without a type takes the type that its place needs. The same holds for a constant: `const Limit = 300` fits an `i64` and a `u16`, and gives `KD2004` where a `u8` is needed. A constant below zero needs a type, as in `const Low: i64 = -3`. [Types and wire layout](/docs/types-and-wire) says how to choose one, and what happens when a result does not fit.
+The surrounding code gives an untyped number or constant its type. For example, `const Limit = 300` fits an `i64` and a `u16`, and gives `KD2004` where a `u8` is needed. A constant below zero needs a type, as in `const Low: i64 = -3`. [Types and wire layout](/docs/types-and-wire) explains how to choose a type and what happens when a result does not fit.
 
 ## Operators
 
-The first row binds the tightest. Operators in one row group from left to right.
+The first row binds the tightest. Binary operators of equal precedence group from left to right, except `??`, which groups from right to left.
 
 | Operators | What they are |
 | --- | --- |
@@ -110,19 +110,19 @@ The first row binds the tightest. Operators in one row group from left to right.
 
 `a & 3 == 2` therefore means `a & (3 == 2)`. The compiler refuses it and proposes `(a & 3) == 2`. And `find() ?? 1 + 2` means `find() ?? (1 + 2)`.
 
-Assignments are statements: `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=` and `>>=`. There is no `++`.
+An assignment statement uses `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=` or `>>=`. Use `i += 1` to increment a counter.
 
 ## Types
 
 | Type | What it is |
 | --- | --- |
-| `bool`, `i64`, `u8`, `f64`, ... | The built-in types: [Types and wire layout](/docs/types-and-wire) lists them with their sizes |
+| `bool`, `i64`, `u8`, `f64`, ... | [Types and wire layout](/docs/types-and-wire) lists the built-in types and their sizes |
 | `[4]T` | An array. A copy is a copy of every element |
 | `[]T`, `[]mut T` | A slice, which borrows memory. With `mut` you can write to it |
 | `str` | Bytes in UTF-8, borrowed and fixed |
 | `&T`, `&mut T` | A reference to one value |
 | `?T` | A value or `none` |
-| `(A, B)` | A tuple: `let (a, b) = pair` takes it apart |
+| `(A, B)` | Use `let (a, b) = pair` to unpack a tuple |
 | `func(T) -> R` | A [function](/docs/closures-and-iterators) as a value |
 | `T ! E` | A result or an error of the enum `E` |
 | `!T` | A result or an error number of the system |
@@ -131,7 +131,7 @@ Assignments are statements: `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`,
 | `Box<T>` | A type of your own [with a parameter](/docs/generics-and-traits) |
 | `*T` | A raw pointer, only with `uses /unsafe/raw` |
 
-`type Id = u64` gives a type a second name. A variant of an enum can hold values, as in `enum Shape { Dot, Circle(i64) }`: [the language tour](/docs/tour) shows how to read them with `match`.
+`type Id = u64` gives a type a second name. In `enum Shape { Dot, Circle(i64) }`, the `Circle` variant carries an integer. The [language tour](/docs/tour) shows how to read it with `match`.
 
 ## Statements
 
@@ -139,7 +139,7 @@ Assignments are statements: `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`,
 | --- | --- |
 | `let x = 1` | Names a value that stays the same |
 | `var x: i64` | Makes a variable. Without a value it begins as zero, if its type has a zero |
-| `if c { } else if d { } else { }` | Chooses. It can also give a value: `let y = if c { 1 } else { 2 }` |
+| `if c { } else if d { } else { }` | Chooses a branch. The expression `let y = if c { 1 } else { 2 }` binds the chosen value to `y` |
 | `guard c else { return }` | Leaves when `c` is false |
 | `match v { A => ..., n if n > 9 => ..., _ => ... }` | Chooses by value or variant, also with a condition, and must cover every case |
 | `while c { }` | Repeats while `c` is true |
@@ -155,22 +155,22 @@ A function with a result must end with `return` or `fail` on every path. The val
 
 ## Attributes
 
-An attribute stands before a declaration. The compiler checks these:
+An attribute stands before a declaration. The [attribute table](/docs/spec#53-attributes-contracts-and-units) lists the checks for each one.
 
 | Attribute | What it is for |
 | --- | --- |
-| `@wire(size = N, align = A)`, `@repr(c)` | The layout of a struct: [Types and wire layout](/docs/types-and-wire) |
-| `@derive(Json)` | Functions that the compiler writes for a struct: [Generics and traits](/docs/generics-and-traits) |
+| `@wire(size = N, align = A)`, `@repr(c)` | Control the [layout of a struct](/docs/types-and-wire) |
+| `@derive(Json)` | Ask the compiler to [generate JSON functions](/docs/generics-and-traits) for a struct |
 | `@json("name")` | The name of a field in JSON, before the field |
 | `@specialize` | Marks an `impl` for one type. `kuda check` allows one for each type (`KD2804`), and a build stops at it with `KD2415` for now |
-| `@unit("m")`, `@fsm`, `@transition`, `@typestate` | Units of constants, and state machines: [Verification](/docs/verification) |
-| `@requires`, `@ensures` | Conditions for the parameters and the result |
+| `@unit("m")`, `@fsm`, `@transition`, `@typestate` | Declare [units and state machines](/docs/verification) |
+| `@requires`, `@ensures` | State preconditions for verification and result conditions. The compiler checks only names and types in `@ensures`. |
 | `@assert_fact(frame_bytes <= 256)` | Facts about the machine code |
-| `@realtime`, `@budget`, `@loop_bound(N)` | Limits for memory, stack and steps |
+| `@realtime`, `@budget`, `@loop_bound(N)` | Limits on calls, stack and steps. The compiler relies on the loop bound you supply. |
 | `@no_panic`, `@prove_elided`, `@prove_fused` | No stop, no range check, one loop |
-| `@constant_time` | The time does not depend on a secret |
+| `@constant_time` | Checks branches, indexing and hardware division that depend on arguments |
 | `@deterministic`, `@fastmath` | How to compute with [floating-point numbers](/docs/simd-and-math) |
-| `@grad` | The function must be a plain computation with a floating-point result |
+| `@grad` | Accepted on a function. The compiler does not yet generate the derivative function. |
 | `@deprecated("use fresh")` | A warning for everybody who calls the function |
 | `@export("name")` | The name of a function in a [WebAssembly or JavaScript module](/docs/targets) |
 | `@banked` | [Two copies](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#keep-two-copies-of-a-package-variable) of a package variable, one of them in use |
@@ -181,7 +181,7 @@ The compiler ignores an attribute that it does not know. A spelling mistake in `
 
 ## Limits
 
-A program that goes past one of these gets a message, not a wrong result:
+The [checker manual](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#limits-of-the-checker) lists limits for individual declarations. A program with many packages can also reach [whole-program limits](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#limits-of-a-whole-program).
 
 | What | At most |
 | --- | --- |
@@ -189,4 +189,4 @@ A program that goes past one of these gets a message, not a wrong result:
 | Fields of a struct | 256 |
 | Variants of an enum | 1,024 |
 | Local names in a function | 2,048 |
-| `if` blocks inside each other | 32 |
+| Nested `if` blocks around a `return` | 62 |

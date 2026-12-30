@@ -1419,7 +1419,7 @@ struct CliSpan {
     size: u32,
 }
 
-var cli_text: [524288]u8
+var cli_text: [1048576]u8
 
 var cli_used: usize
 
@@ -1481,11 +1481,11 @@ var cli_package_error: u32
 
 var cli_track_lock: bool
 
-var cli_locked_paths: [2048]CliSpan
+var cli_locked_paths: [8192]CliSpan
 
-var cli_locked_hash: [16384]u32
+var cli_locked_hash: [65536]u32
 
-var cli_locked_seen: [2048]bool
+var cli_locked_seen: [8192]bool
 
 var cli_locked_count: usize
 
@@ -1953,7 +1953,8 @@ func cli_recheck_file(id: u32, path: str, present: bool) -> !u32 uses /fs:ro {
     guard present else {
         return PKG_OK
     }
-    arena manifest(262144) {
+    // As large as the lock can be.
+    arena manifest(1048576) {
         let raw = fs.read_file(manifest, path)?
         pkg_sha256_compute(raw)
         for j in 0..8 {
@@ -2304,17 +2305,35 @@ func cli_source_name(path: str) -> str {
 }
 
 func cli_track_source(path: str, data: []u8) -> bool {
-    if cli_locked_count == cli_locked_paths.len {
-        return false
-    }
-    let span = cli_store(cli_source_name(path), "", "")
-    if span.size == 0 {
-        return false
-    }
-    let slot = cli_locked_count
-    cli_locked_count = slot + 1
-    cli_locked_paths[slot] = span
     pkg_sha256_compute(data)
+    return cli_track_digest(cli_store(cli_source_name(path), "", ""))
+}
+
+// The lock pins a _test.kd file, but a build reads it only if the command
+// names it. Keep the digest of the lock and do not read the file here, so a
+// changed test stops no other build.
+func cli_track_test(path: CliSpan, hex: str) -> u32 {
+    for i in 0..hex.len {
+        let digit = cli_hex(hex[i])
+        if digit > 15u8 {
+            return PKG_ERR_TAMPER
+        }
+        g_pkg_sha_h[i / 8] = (g_pkg_sha_h[i / 8] << 4u32) | (digit as u32)
+    }
+    if !cli_track_digest(path) {
+        return PKG_ERR_OVERFLOW
+    }
+    return PKG_OK
+}
+
+// Keep the current SHA-256 words as the digest of the file at path.
+func cli_track_digest(path: CliSpan) -> bool {
+    let slot = cli_locked_count
+    if slot == cli_locked_paths.len || path.size == 0 {
+        return false
+    }
+    cli_locked_count = slot + 1
+    cli_locked_paths[slot] = path
     for i in 0..8 {
         cli_locked_hash[slot * 8 + i] = pkg_sha_word(i as u32)
     }
@@ -2781,6 +2800,8 @@ func IncludeSource(id: u32, path: str, data: []u8) {
 // Canonical locks start each [[package]] with its name and keep the
 // manifest digest and policy fields before [package.sources].
 // Each source entry pins the digest of a package-local relative path.
+// [package.tests] can follow with the _test.kd files. Its paths start at the
+// folder of the package, also when the sources start at src/.
 func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     cli_policy_reset()
     var header = true
@@ -2788,6 +2809,7 @@ func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:
     var active: bool = false
     var checked: bool = false
     var sources: bool = false
+    var tests: bool = false
     var files: u32 = 0
     var pos: u32 = 0
     let n: u32 = lock.len as u32
@@ -2810,6 +2832,7 @@ func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:
             named = false
             active = false
             sources = false
+            tests = false
             continue
         }
         if pkg_span_eq(lock, key, end, "[package.sources]") {
@@ -2817,6 +2840,13 @@ func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:
                 return PKG_ERR_TAMPER
             }
             sources = true
+            continue
+        }
+        if pkg_span_eq(lock, key, end, "[package.tests]") {
+            if !sources || tests {
+                return PKG_ERR_TAMPER
+            }
+            tests = true
             continue
         }
         var eq: u32 = key
@@ -2883,7 +2913,12 @@ func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:
             if !cli_valid_locked_source(file) {
                 return PKG_ERR_TAMPER
             }
-            let rc: u32 = cli_read_source(id, dir, file, value, lock)?
+            var rc = PKG_ERR_TAMPER
+            if !tests {
+                rc = cli_read_source(id, dir, file, value, lock)?
+            } else if file.ends_with("_test.kd") {
+                rc = cli_track_test(cli_store(cli_string(cli_dirs[id]), file, ""), value)
+            }
             if rc != PKG_OK {
                 return rc
             }
@@ -3004,7 +3039,8 @@ func cli_load_packages(path: str, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo
                 if status != PKG_OK {
                     return status
                 }
-                if !cli_seen[id] && (id > 0 || limited) {
+                // A root with test programs only has a lock without sources.
+                if !cli_seen[id] && (id > 0 || (limited && lock.len == 0)) {
                     eprintln("{}: no source found for {}, provide a kuda.lock with source digests", cli_program(), cli_string(cli_names[id]))
                     return PKG_ERR_PARSE
                 }
@@ -3163,6 +3199,59 @@ func mll_directory_error(data: []u8) -> str {
     return ""
 }
 
+// `kuda merge --check` checks the package of the file, which this library
+// cannot load. HoldMerge keeps a clean result back until FinishMerge.
+var cli_merge_hold: bool
+
+var cli_merge_held: bool
+
+var cli_merge_json: bool
+
+// The arguments that name ours, theirs, the base and the output, or 0.
+var cli_merge_paths: [4]usize
+
+func HoldMerge() {
+    cli_merge_hold = true
+}
+
+func MergeHeld() -> bool {
+    return cli_merge_held
+}
+
+func MergedText() -> []u8 {
+    return ent_merged()
+}
+
+func MergePath(i: usize) -> str {
+    if cli_merge_paths[i] == 0 {
+        return ""
+    }
+    return cli_arg(cli_merge_paths[i])
+}
+
+// Write the result of `kuda entity` or `kuda merge`.
+func FinishMerge() -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let path = MergePath(3)
+    if path != "" {
+        let wrote = ent_write(path, ent_merged())
+        if wrote.err != 0 || wrote.val != ent_merged().len {
+            eprintln("{}: cannot write {} (error {})", cli_program(), path, wrote.err)
+            return 2
+        }
+    }
+    if path == "" || cli_merge_json {
+        print(str.from_bytes(ent_output()))
+    }
+    return 0
+}
+
+func cli_entity_error(path: str, driver: bool) uses /io/stderr:wo {
+    eprintln("{}: {}: {}", cli_program(), path, ent_error())
+    if driver {
+        eprintln("{}: nothing is merged, and the file holds ours only. Merge it by hand", cli_program())
+    }
+}
+
 func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     let argc: usize = cli_argc()
     if argc < 2 {
@@ -3301,7 +3390,11 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
                 eprintln("{}: invalid grammar {}", cli_program(), table)
                 return 2
             }
-            ent_reset()
+            if merge {
+                mrg_reset()
+            } else {
+                ent_reset()
+            }
             var count: u32 = 1
             if merge || diff {
                 count = 2
@@ -3322,37 +3415,40 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
                     eprintln("{}: missing input {}", cli_program(), path)
                     return 2
                 }
-                arena file(262144) {
-                    let raw = fs.read_file(file, path)?
-                    if !ent_load(blob, raw, side) {
-                        eprintln("{}: {} in {}", cli_program(), ent_error(), path)
-                        return 2
-                    }
+                let raw = ent_read(path)
+                if g_ent_error != 0 || (merge && !mrg_load(blob, raw, side)) || (!merge && !ent_load(blob, raw, side)) {
+                    cli_entity_error(path, driver)
+                    return 2
                 }
             }
             var status: i32 = 0
             if merge {
-                status = ent_merge(blob, base != 0, allow, check, json)
+                status = ent_merge(blob, base != 0, allow, check && !cli_merge_hold, json)
             } else {
                 ent_report(diff, json)
             }
             if g_ent_error != 0 {
-                eprintln("{}: {}", cli_program(), ent_error())
+                cli_entity_error(cli_arg(pos), driver)
                 return 2
+            }
+            if merge {
+                for i in 0u32..ent_conflicts() {
+                    eprintln("{}: {}", cli_program(), ent_conflict_line(i, base != 0))
+                }
             }
             if dest != 0 {
                 if !driver && (cli_arg(dest) == cli_arg(pos) || cli_arg(dest) == cli_arg(pos + 1) || (base != 0 && cli_arg(dest) == cli_arg(base)) || cli_arg(dest) == table) {
                     return cli_usage()
                 }
-                let source = ent_merged()
-                let wrote = fs.write_file(cli_arg(dest), source)?
-                if wrote != source.len {
-                    eprintln("{}: incomplete merge write", cli_program())
-                    return 2
-                }
             }
-            if dest == 0 || json {
-                print(str.from_bytes(ent_output()))
+            cli_merge_paths = [pos, pos + 1, base, dest]
+            cli_merge_json = json
+            if check && cli_merge_hold && status == 0 {
+                cli_merge_held = true
+                return 0
+            }
+            if FinishMerge() != 0 {
+                return 2
             }
             return status
         }

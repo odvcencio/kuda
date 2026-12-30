@@ -305,7 +305,7 @@ Text and data
 Files and archives
    std.fs  std.tar  std.flate  std.env
 Network
-   std.http  std.https  std.url  std.tls  std.x509  x.web
+   std.http  std.https  std.url  std.tls  std.x509  std.mesh  x.web
 Cryptography
    std.crypto  std.sha512  std.aead  std.x25519  std.ec  std.rsa  std.bigmod  std.pqc
    std.mldsa  std.factotum
@@ -496,11 +496,21 @@ Run a graph in a browser with WebGPU
 Stream virtual geometry from GPU feedback
    kuda run examples/selena/stream -- reef
    kuda build --target=webgpu --assets reef --pages reef/geometry.bin --motion examples/selena/stream/motion.kd -o parallax.html examples/selena/stream/scene.sel
+   Add --accumulate water for a WebGPU lens. Press F for a still, then
+   use [ and ] to change focus. The motion file must also export Expose.
+   Add --focus-depth z to tap a surface and focus with FocusDistance.
+   Select Save EXR after the last sample to download a linear HALF frame.
    Open parallax.html for a standalone scene. Replace --pages with
    --stream-pages and use -o reef/live.html for byte-range delivery.
    Run kuda run scripts/selena_serve -- reef/live.html reef/geometry.bin 8080
    and open the printed address. Drag to change which pages are resident.
    See docs/SELENA_GRAPHS.md for PackMeshPages, slot selection and retry.
+   On Apple Silicon, kuda run examples/selena/stream -- --exr flight.exr 24 8
+   saves frame 24 with eight shutter samples before grading. Use --exr-wide
+   for the million-instance scene. Supply a new filename.
+   kuda run examples/selena/stream -- --png focused.png 0 32 --lens 2.78 1.2
+   takes a 16-bit proof focused at 2.78 meters and f/1.2 on Apple Silicon.
+   See docs/SELENA_FILM.md for SampleLens and FocusedCameraRay.
 
 Shaders on the command line:
    kuda check paint.sel                 check a shader

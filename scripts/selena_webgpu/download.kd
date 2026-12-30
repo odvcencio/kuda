@@ -1,0 +1,132 @@
+pkg webgpu_check
+
+import (
+    std.fs as files
+    std.json
+    std.path
+    std.text
+)
+
+func downloadPath(dir: str) -> bool {
+    var clean: [4032]u8
+    let normalized = path.Normalize(dir.bytes(), clean[..]) ?? b""
+    return dir.starts_with("/") && dir.len > 1 && normalized.as_str() == dir
+}
+
+func emptyDirectory(dir: str) -> bool uses /fs:ro {
+    var entries: [4096]u8
+    let count = fs.list(dir, entries)
+    if count.err != 0 {
+        return false
+    }
+    var it: files.DirIter
+    files.DirStart(&mut it, entries[..count.val])
+    return !files.DirNext(&mut it).has_val
+}
+
+// Never change download settings for the runner's default context.
+// disposeOnDetach is a second cleanup path if the CDP connection is lost.
+func downloadContext(dir: str, mut dst: []mut u8) -> str uses /net:rw, /rand:ro, /fs:ro, /io/stderr:wo {
+    if !downloadPath(dir) || !emptyDirectory(dir) {
+        return ""
+    }
+    let reply = command("Target.createBrowserContext", "{\"disposeOnDetach\":true}")
+    let id = plain(field(reply, "browserContextId"))
+    if !identifier(id) || id.len > dst.len {
+        return ""
+    }
+    text.Put(dst, 0, id.bytes())
+    return dst[..id.len].as_str()
+}
+
+func closeDownloadContext(id: str) uses /net:rw, /rand:ro, /io/stderr:wo {
+    if id != "" {
+        var dst: [128]u8
+        var b = text.NewStringBuilder(dst[..])
+        if b.Append("{\"browserContextId\":\"") && b.Append(id) && b.Append("\"}") {
+            command("Target.disposeBrowserContext", b.String())
+        }
+    }
+}
+
+func blankTarget(id: str, mut dst: []mut u8) -> str {
+    if id == "" {
+        return "{\"url\":\"about:blank\"}"
+    }
+    var b = text.NewStringBuilder(dst)
+    if !identifier(id) || !b.Append("{\"url\":\"about:blank\",\"browserContextId\":\"") || !b.Append(id) || !b.Append("\"}") {
+        return ""
+    }
+    return b.String()
+}
+
+func downloadParams(id: str, dir: str, mut dst: []mut u8) -> str {
+    if !identifier(id) || !downloadPath(dir) {
+        return ""
+    }
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"browserContextId")
+    json.StrVal(&mut w, dst, id.bytes())
+    json.Key(&mut w, dst, b"behavior")
+    json.StrVal(&mut w, dst, b"allow")
+    json.Key(&mut w, dst, b"downloadPath")
+    json.StrVal(&mut w, dst, dir.bytes())
+    json.ObjEnd(&mut w, dst)
+    return (json.JsonText(&w, dst) ?? b"").as_str()
+}
+
+func setDownloadPath(id: str, dir: str) -> bool uses /net:rw, /rand:ro, /io/stderr:wo {
+    var dst: [6144]u8
+    let params = downloadParams(id, dir, dst[..])
+    return params != "" && command("Browser.setDownloadBehavior", params).len != 0
+}
+
+func downloadTarget(context: str, dir: str, target: str) -> bool uses /net:rw, /rand:ro, /io/stderr:wo {
+    let info = field(command("Target.getTargetInfo", target), "targetInfo")
+    return plain(field(info, "browserContextId")) == context && setDownloadPath(context, dir)
+}
+
+// The saved event means that the browser accepted the blob. Wait for the
+// completed file and verify that exporting did not cause any new rendering.
+func saveExposure(page: &Page, dir: str, frame: usize) -> bool uses /net:rw, /rand:ro, /clock:ro, /fs:ro, /io/stderr:wo {
+    var buf: [4096]u8
+    let pathBytes = path.JoinInto(dir.bytes(), b"selena.exr", buf[..]) ?? b""
+    let file = pathBytes.as_str()
+    let button = find(page.root, "button#save-exr:enabled:not([hidden])")
+    if file == "" || fs.exists(file) || button == 0 || !gesture(button, 0) {
+        eprintln("Expected a new selena.exr and an enabled Save EXR button.")
+        return false
+    }
+    let start = clock.mono_ns()
+    while clock.mono_ns() - start < 20000000000u64 {
+        clock.sleep_ms(50)
+        let attrs = field(node("DOM.getAttributes", page.canvas, ""), "attributes")
+        let state = attribute(attrs, "data-export-state")
+        if state == "error" || !exposureState(attrs, frame, true).has_val {
+            eprintln("The exposure changed or export failed. {}", attrs.as_str())
+            return false
+        }
+        if state == "saved" && fs.exists(file) {
+            let bytes = counter(attrs, "data-export-bytes")
+            let size = files.FileSize(file) ?? 0
+            if bytes != exrBytes || size != exrBytes as u64 {
+                eprintln("Expected a {} byte EXR. The canvas reported {} and the file has {}.", exrBytes, bytes, size)
+                return false
+            }
+            return true
+        }
+    }
+    eprintln("Timed out waiting for {}.", file)
+    return false
+}
+
+func saveFarExposure(page: &Page, dir: str, context: str, frame: usize) -> bool uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
+    var buf: [4096]u8
+    let pathBytes = path.JoinInto(dir.bytes(), b"far", buf[..]) ?? b""
+    let far = pathBytes.as_str()
+    if far == "" || fs.exists(far) || fs.mkdir_all(far).err != 0 || !emptyDirectory(far) || !setDownloadPath(context, far) {
+        return false
+    }
+    return saveExposure(page, far, frame) && verifyExposures(dir, far)
+}
