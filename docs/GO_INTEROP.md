@@ -101,4 +101,32 @@ The compiler stops at the first of them. In most cases it prints the place and t
 - **You want the same functions in a web page.** `--target=wasm32` accepts the same kind of code. See [Web pages and 3D graphics](WEB_AND_GFX3D.md).
 - **You want Go's race detector to see the code.** It does: the file is ordinary Go.
 
-The Go-based compiler, now retired, also wrote assembly files with vector instructions. This compiler does not, so do not expect the speeds in the old table in [Benchmarks](../BENCHMARKS.md).
+## Dual-mode Go + Plan 9 `NOSPLIT` assembly (`-o <dir>`)
+
+Pass `-pkg <name>` and `-o <dir>` to emit a dual-mode Go package with pure-Go twins (`PureGo*`) and native Plan 9 `amd64`/`arm64` `NOSPLIT` assembly (no cgo, no C compiler):
+
+```sh
+kuda build --target=gopkg -pkg fastscan -o internal/fastscan fastscan.kd
+```
+
+This writes:
+
+- `<pkg>_types.go` — shared enums, structs, and constant tables
+- `<pkg>_mir_purego.go` — clean pure-Go MIR implementations and exported `PureGo*` twins
+- `<pkg>_generic.go` — `//go:build purego || (!amd64 && !arm64)` wrappers forwarding to `PureGo*`
+- `<pkg>_amd64.go` / `<pkg>_amd64.s` — `//go:build amd64 && !purego` Plan 9 `NOSPLIT` kernels (runtime `CPUID`+`XGETBV` probe for `AVX2`/`POPCNT`, safe `SSE2`/SWAR baseline)
+- `<pkg>_arm64.go` / `<pkg>_arm64.s` — `//go:build arm64 && !purego` Plan 9 `NOSPLIT` baseline `NEON` kernels
+
+Mark exported kernels with `@export("snake_name")`; Kuda emits PascalCase wrappers (`SnakeName`) alongside `PureGoSnakeName`.
+
+### Specialized SIMD kernels and general MIR `amd64` backend
+
+Six byte-scanning and lexer signatures emit dedicated `AVX2`/`SSE2` (`amd64`) and `NEON` (`arm64`) kernels: `scan_newlines`, `scan_until_any4`, `scan_spaces_ascii`, `scan_ident_ascii`, `scan_ascii_line`, and `lr_burst` (`amd64` `.s`; `arm64` forwards `lr_burst` to `PureGoLrBurst`).
+
+Any other `@export` leaf function using integer scalars (`u8`..`i64`, `usize`, `isize`, `bool`), flat slices (`[]T` / `[]mut T` passed as `(unsafe.SliceData, uintptr(len))`), control flow (`if`, `while`, `break`, `continue`, `return`), and integer arithmetic/bitwise/shift/short-circuit ops compiles directly from `kudac/ir.kd` into `NOSPLIT` Plan 9 `amd64` `.s`:
+
+- Uses caller-saved GPRs (`BX`, `R8`–`R13`, `R15`, `SI`, `DI`) with `AX`/`CX`/`DX` scratch; never touches `R14`, `BP`, or `SP`.
+- Static stack frame strictly `<= 256` bytes; functions exceeding `256` bytes or using unsupported IR (floats, structs, calls, globals) fail closed cleanly to `PureGo*`.
+- Preserves exact signed/unsigned shift (`SARQ`/`SHRQ`), comparison, and `IDIV`/`DIV` semantics, with outlined cold OOB stubs that write zero to `ret+off(FP)` before `RET`.
+
+Build with `-tags purego` to disable all assembly and execute the `PureGo*` implementations everywhere.
