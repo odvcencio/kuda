@@ -413,7 +413,7 @@ tests=2 passed=1 failed=1
 
 To run the tests of one file of a larger package, pass that file. `kuda test` then reads the other files of the package too: see [Name one file of a package](#name-one-file-of-a-package).
 
-To test a package, pass its folder. The command then also reads the `*_test.kd` files, which `build`, `run` and `check` skip. They need the same `pkg` name. No build ships them, so `kuda.lock` and the capability list in `kuda.toml` do not cover them. Tests in imported packages do not run.
+To test a package, pass its folder. The command then also reads the `*_test.kd` files, which `build`, `run` and `check` skip. They need the same `pkg` name. No build ships them, so `kuda.lock` and the capability list in `kuda.toml` do not cover them. This holds for `kuda test` only: a `build` or `run` that names a `*_test.kd` file reads it as source, and in a project with a `kuda.lock` it stops with `KD5010`, because the lock does not list the file. Tests in imported packages do not run.
 
 `kuda test --list calc.kd` prints the tests of one file and runs nothing. `kuda test --emit-harness calc.kd` prints the source of a program that runs them.
 
