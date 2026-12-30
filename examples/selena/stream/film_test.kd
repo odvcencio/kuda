@@ -31,10 +31,37 @@ test "EXR frames cover one 60-second cycle with a bounded shutter" {
     }
 }
 
+test "a lens requires a frame, 2 to 64 samples, finite focus and a physical aperture" {
+    let args = ["image.exr", "1439", "64", "--lens", "1", "0.81"]
+    let shot = exposure(args[..])
+    assert(shot.samples == 64 && shot.frame == 1439 && shot.focus == 1.0)
+    assert(math.abs(shot.radius - 0.03204 / 1.62) < 1.0e-12 && shot.radius < 0.02)
+    let far = ["out", "0", "2", "--lens", "120", "64"]
+    assert(exposure(far[..]).samples == 2 && exposure(far[..]).focus == 120.0)
+    assert(exposure(args[..4]).samples == 0 && exposure(args[..5]).samples == 0)
+    let wrong = ["out", "1", "4", "--lenses", "2.8", "2.8"]
+    let extra = ["out", "1", "4", "--lens", "2.8", "2.8", "1"]
+    assert(exposure(wrong[..]).samples == 0 && exposure(extra[..]).samples == 0)
+    let badCounts = ["0", "1", "65", "-1", "18446744073709551616"]
+    for n in badCounts {
+        let values = ["out", "0", n, "--lens", "2.78", "2.8"]
+        assert(exposure(values[..]).samples == 0)
+    }
+    let badNumbers = ["", "-1", "0", "NaN", "Inf", "1e999", "2x", "0.8", "121"]
+    for value in badNumbers {
+        let focus = ["out", "0", "8", "--lens", value, "1.4"]
+        let aperture = ["out", "0", "8", "--lens", "3.13", value]
+        assert(exposure(focus[..]).samples == 0 && exposure(aperture[..]).samples == 0)
+    }
+    let near = ["out", "0", "2", "--lens", "0.999", "2.8"]
+    let small = ["out", "0", "2", "--lens", "2.78", "64.01"]
+    assert(exposure(near[..]).samples == 0 && exposure(small[..]).samples == 0)
+}
+
 test "the centered shutter wraps frame zero and single samples are sharp" {
     var shot = Exposure.{ frame: 97, samples: 1 }
     assert(shutterTime(&shot, 0) == 97.0 / 24.0)
-    for n in 1..shutterLimit + 1 {
+    for n in 1..lensLimit + 1 {
         shot.samples = n
         let center = 97.0 / 24.0
         var previous = center - 1.0 / 96.0
@@ -50,6 +77,63 @@ test "the centered shutter wraps frame zero and single samples are sharp" {
     shot.samples = 2
     assert(math.abs(shutterTime(&shot, 0) - (60.0 - 1.0 / 192.0)) < 1.0e-12)
     assert(math.abs(shutterTime(&shot, 1) - 1.0 / 192.0) < 1.0e-12)
+}
+
+test "every shutter balances its pupil and pixel samples on the focus plane" {
+    let args = ["image.exr", "0", "64", "--lens", "2.78", "1.4"]
+    var shot = exposure(args[..])
+    var view: [viewBytes]u8
+    var other: [viewBytes]u8
+    let half = (filmSide as f64) * 0.5
+    let slope = filmFocal * shot.radius / shot.focus + 1.0 / (filmSide as f64)
+    for n in 2..lensLimit + 1 {
+        shot.samples = n
+        var sum: [4]f64
+        var disk: f64
+        var pixel: f64
+        for i in 0..n {
+            assert(filmView(&shot, i, view[..]))
+            assert(filmView(&shot, i, other[..]))
+            for j in 144..viewBytes {
+                assert(view[j] == other[j])
+            }
+            var r = wire.NewByteReader(view[144..])
+            var optics: [4]f64
+            for j in 0..4 {
+                optics[j] = wire.ReadF32LE(&mut r) as f64
+                sum[j] += optics[j]
+                if n % 2 == 1 && i == n / 2 {
+                    assert(optics[j] == 0.0)
+                }
+            }
+            assert(wire.ReadF32LE(&mut r) == shot.radius as f32)
+            assert(wire.ReadF32LE(&mut r) == slope as f32)
+            assert(wire.ReadF32LE(&mut r) == 0.0 && wire.ReadF32LE(&mut r) == 0.0)
+            // Reproject a point on the optical axis at the focus depth.
+            // Only subpixel jitter may remain after the pupil shift.
+            let dx = half * (filmFocal * optics[0] / shot.focus - optics[2])
+            let dy = half * (optics[3] - filmFocal * optics[1] / shot.focus)
+            let r2 = (optics[0] * optics[0] + optics[1] * optics[1]) / (shot.radius * shot.radius)
+            assert(r2 <= 1.000001 && math.abs(dx) <= 0.500001 && math.abs(dy) <= 0.500001)
+            assert(math.abs(optics[2]) <= slope && math.abs(optics[3]) <= slope)
+            disk += r2
+            pixel += dx * dx + dy * dy
+        }
+        for value in sum {
+            assert(math.abs(value) < 1.0e-12)
+        }
+        if n == lensLimit {
+            // The unit disk and unit pixel have mean square radii 1/2 and 1/6.
+            assert(math.abs(disk / (n as f64) - 0.5) < 0.06)
+            assert(math.abs(pixel / (n as f64) - 1.0 / 6.0) < 0.02)
+        }
+    }
+    assert(!filmView(&shot, shot.samples, view[..]) && !filmView(&shot, 0, view[..144]))
+    let pinhole = exposure(args[..1])
+    assert(filmView(&pinhole, 0, view[..]))
+    for j in 144..viewBytes {
+        assert(view[j] == 0)
+    }
 }
 
 test "integrate averages HDR half samples in linear BGR before EXR encoding" {

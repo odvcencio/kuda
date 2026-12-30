@@ -1,6 +1,7 @@
 pkg parallax
 
 import (
+    std.math as numeric
     std.selena
     std.text
     std.wire
@@ -12,16 +13,21 @@ const (
     filmRate: usize = 24
     filmFrames: usize = 60 * filmRate
     shutterLimit: usize = 16
+    lensLimit: usize = 64
+    filmFocal: f64 = 1.78
 )
 
 struct Exposure {
     path: str,
     frame: usize,
     samples: usize,
+    focus: f64,
+    radius: f64,
 }
 
 func exposure(args: []str) -> Exposure {
-    if args.len < 1 || args.len > 3 || args[0].len == 0 || args[0].starts_with("-") {
+    let lens = args.len == 6
+    if args.len < 1 || (args.len > 3 && !lens) || args[0].len == 0 || args[0].starts_with("-") {
         return Exposure.{  }
     }
     var shot = Exposure.{ path: args[0], samples: 1 }
@@ -32,12 +38,28 @@ func exposure(args: []str) -> Exposure {
         }
         shot.frame = frame.val as usize
     }
-    if args.len == 3 {
+    if args.len >= 3 {
         let samples = text.ParseUint(args[2].bytes())
-        if samples.err != 0 || samples.val == 0 || samples.val > shutterLimit as u64 {
+        if samples.err != 0 || samples.val == 0 || samples.val > lensLimit as u64 {
             return Exposure.{  }
         }
         shot.samples = samples.val as usize
+    }
+    if lens {
+        guard args[3] == "--lens" && shot.samples >= 2 else {
+            return Exposure.{  }
+        }
+        let focus = text.ParseFloat(args[4].bytes())
+        let aperture = text.ParseFloat(args[5].bytes())
+        guard focus.err == 0 && aperture.err == 0 && numeric.IsFiniteF64(focus.val) && numeric.IsFiniteF64(aperture.val) && focus.val >= 1.0 && focus.val <= 120.0 && aperture.val >= 0.81 && aperture.val <= 64.0 else {
+            return Exposure.{  }
+        }
+        // A 36 mm square sensor at unit zoom gives a 32.04 mm focal
+        // length. Store pupil radius and focus depth in scene meters.
+        shot.focus = focus.val
+        shot.radius = filmFocal * 0.036 / (4.0 * aperture.val)
+    } else if shot.samples > shutterLimit {
+        return Exposure.{  }
     }
     return shot
 }
@@ -52,6 +74,52 @@ func shutterTime(shot: &Exposure, sample: usize) -> f64 {
         time += 60.0
     }
     return time
+}
+
+// Pair neighboring shutter times to reduce correlation with motion. Each
+// scrambled half-square and its reflection cover a full pixel or pupil.
+// Keep the pattern fixed across frames so a static scene stays still.
+func filmView(shot: &Exposure, sample: usize, mut view: []mut u8) -> bool {
+    if sample >= shot.samples || !Animate(shutterTime(shot, sample), 0.0, 0.0, 1.0, view) {
+        return false
+    }
+    for i in 144..viewBytes {
+        view[i] = 0
+    }
+    if shot.radius == 0.0 {
+        return true
+    }
+    let pixel = 1.0 / (filmSide as f64)
+    // Every sample, including an odd center, uses the same culling cone.
+    putFloat(view, 160, shot.radius)
+    putFloat(view, 164, filmFocal * shot.radius / shot.focus + pixel)
+    var index = sample
+    if shot.samples % 2 == 1 {
+        if sample == shot.samples / 2 {
+            return true
+        }
+        if sample > shot.samples / 2 {
+            index -= 1
+        }
+    }
+    let pair = (index / 2) as u32
+    let lens = selena.Sample2D(0, pair, 0)
+    let jitter = selena.Sample2D(0, pair, 2)
+    let order = selena.Sample2D(pair, 0, 4)
+    let optics = selena.SampleLens(shot.focus, shot.radius, [0.5 * lens[0], lens[1]])
+    if !optics.valid {
+        return false
+    }
+    let first = index % 2 == 0
+    let pupilSign = if first == (order[0] < 0.5) { 1.0 } else { -1.0 }
+    let pixelSign = if first == (order[1] < 0.5) { 1.0 } else { -1.0 }
+    let dx = pixelSign * (jitter[0] - 0.5)
+    let dy = pixelSign * (0.5 * jitter[1] - 0.5)
+    putFloat(view, 144, pupilSign * optics.pupil[0])
+    putFloat(view, 148, pupilSign * optics.pupil[1])
+    putFloat(view, 152, pupilSign * filmFocal * optics.slope[0] - 2.0 * dx * pixel)
+    putFloat(view, 156, pupilSign * filmFocal * optics.slope[1] + 2.0 * dy * pixel)
+    return true
 }
 
 // A single half-float readback fits in the scratch space used for the
@@ -155,13 +223,13 @@ func capture(proxy: selena.MeshPage, length: usize, wide: bool, shot: &Exposure)
     }
     var directory: selena.MeshPages
     var out: selena.GraphOutput
-    var view: [144]u8
+    var view: [viewBytes]u8
     if !pin(proxy, length, &mut directory) || !compileScene(&mut out, wide) || !selena.GraphDefaults(&program, data[..], "view", view[..]) {
         eprintln("Cannot prepare the EXR shot. Run from the Kuda root. {}", out.message[..out.messageBytes].as_str())
         return false
     }
     for i in 0..shot.samples {
-        if !Animate(shutterTime(shot, i), 0.0, 0.0, 1.0, view[..]) || !filmSample(&directory, population, view[..]) || !integrate(filmScratch[..filmPixels * 8], filmSum[..], i == 0) {
+        if !filmView(shot, i, view[..]) || !filmSample(&directory, population, view[..]) || !integrate(filmScratch[..filmPixels * 8], filmSum[..], i == 0) {
             eprintln("Expected a finite HDR frame and a settled page table at sample {}.", i + 1)
             return false
         }
