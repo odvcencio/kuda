@@ -126,6 +126,7 @@ It prints `hello` and exits with 9, because `revoke` also ends every handle that
 | `window.poll(input: []mut i32) -> bool` | read the input since the last call |
 | `window.present(pixels: []u32) -> bool` | show an image of the size of the window, one `0xRRGGBB` value for each pixel, from the top |
 | `window.wait(ms)` | sleep between frames, for at most 100 ms |
+| `window.caption(title: str) -> bool` | change the title of the open window |
 | `window.paste_text(out: []mut u8) -> usize` | copy the text of the clipboard |
 | `window.close()` | close the window |
 
@@ -139,6 +140,8 @@ It prints `hello` and exits with 9, because `revoke` also ends every handle that
 | 261 to 268 | a game controller: connected, buttons, two triggers, two sticks |
 | 269 | pressure of the pen, from 0 to 1024; a pen without a sensor reports 1024 |
 | 270 | 2 while a pen touches |
+
+`window.caption` returns false if no window is open, or if the title is empty, longer than 4,095 bytes or not valid UTF-8. A Windows program with `par`, `chan` or `alt` cannot use it (`KD2415`).
 
 Call `window.paste_text` only after the user asked to paste. It works while the window has the focus. It returns the number of bytes in UTF-8, or 0 when there is no text or `out` is too short for all of it.
 

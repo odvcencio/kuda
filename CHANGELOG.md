@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `clock.sleep_ms` in a program with tasks waits and lets the other tasks run. In a Windows program without tasks it still returns at once.
   - A Windows program that uses the network through a library, such as `x.web` or `std.https`, now builds. Before, the build stopped with `unsupported Linux system call on Windows`.
   - A program that has no tasks has the same bytes as before.
+- Programs for `windows/amd64` can send binary messages over a secure WebSocket with `net.wss_dial`, `net.wss_send` and `net.wss_close`, and change the title of their window with `window.caption`. See "Send binary messages from a Windows window" in `kudac/standalone/README.md`.
+  - `net.wss_dial` needs `/net:rw`, because it looks up the name of the host. A certificate that Windows refuses gives error 129.
+  - There is no call to receive, and a dial can block for up to 13.5 s.
+  - A program with `par`, `chan` or `alt` cannot use these four calls. The build says so with `KD2415`.
 - `kuda lsp` answers `textDocument/definition`, `references`, `prepareRename`, `rename` and `completion` for `.kd` documents. It knows functions, methods, structs, enums, variants, fields, constants, package variables, parameters and locals, in all files of the package. See "Names" in `kudac/standalone/README.md`.
   - Where the server is not sure what a name means, it answers `null` or an empty list.
   - A rename changes every use in the package or nothing. The server checks the result before it answers. Otherwise it gives the error `-32602` with the reason, for example `the package already declares Sum`.

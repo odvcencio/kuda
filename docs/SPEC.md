@@ -966,6 +966,9 @@ These calls need no import. The table names the weakest row of `main` that allow
 | `net.udp_send_to(i32, str, []u8) -> !usize` | `/net/udp:wo` |
 | `net.udp_recv_from(i32, []mut u8, []mut u8, ms) -> !usize` | `/net/udp:ro` |
 | `net.poll([]i32, []u16, []mut u16, ms) -> !usize` | `/net:stat` |
+| `net.wss_dial(str, u16, str, str) -> !i32` | `/net:rw` |
+| `net.wss_send(i32, []u8) -> !usize` | `/net/tcp:wo` |
+| `net.wss_close(i32)` | `/net/tcp:stat` |
 | `proc.run(str, []str, []u8, []mut u8, &mut usize, ms) -> !i32` | `/proc:exec` |
 | `proc.exec(str, []str) -> !void`, `proc.spawn(str, []str) -> !i32`, `proc.kill(pid, signal) -> !void` | `/proc:exec` |
 | `proc.start(str, []str, []str, str, str, str, str) -> !i32`, `proc.wait_nb(i32, &mut i32) -> !bool` | `/proc:exec` |
@@ -993,6 +996,7 @@ Notes:
 - `proc.fork` returns 0 in the child and the process number of the child in the parent. `/proc:exec` does not allow it. The compiler manual has [its rules](../kudac/standalone/README.md#fork-a-child-process).
 - `storage.copy` copies the shorter of the two lengths and returns it. The slices can overlap. `storage.select_bank` chooses the copy of the [`@banked` variables](../kudac/standalone/README.md#keep-two-copies-of-a-package-variable).
 - `net.poll` takes up to 256 descriptors with one event mask for each: 1 for readable, 4 for writable.
+- `net.wss_dial`, `net.wss_send` and `net.wss_close` send binary messages over a secure WebSocket. They build only for `windows/amd64`, and not in a program with `par`, `chan` or `alt` (`KD2415`). `net.wss_dial` looks up a host name, so `/net/tcp:rw` does not allow it. The compiler manual has [their errors and limits](../kudac/standalone/README.md#send-binary-messages-from-a-windows-window).
 
 `log.debug` to `log.error`, `rand.fill`, `os.cpu_count` and `mem.rss_bytes` are not part of the native build. Use `eprintln` and `os.random`. [`NATIVE.md`](NATIVE.md) has the `window` calls and `os.local_ipv4`.
 
