@@ -227,6 +227,73 @@ func banks(bin: str, root: []u8, graph: str, kernel: str, html: str, vertices: [
     save(graph, scene.bytes())
 }
 
+func exposureGraph(graph: str, setup: str, finish: str) uses /fs:rw {
+    let open = "graph Exposure(size: uvec2) { uniform view: paint resource hdr: texture2d(rgba16float, size) resource sum: texture2d(rgba16float, size)"
+    var buf: [2048]u8
+    let close = "}"
+    let src = format(buf[..], "{open} {setup} {finish} {close}") ?? ""
+    assert(src.len > 0)
+    save(graph, src.bytes())
+}
+
+func exposures(bin: str, root: []u8, graph: str, kernel: str, html: str) uses /fs:rw, /proc:exec, /io/stderr:wo {
+    var paths: [2][4096]u8
+    let tone = fixture(root, "tone.sel", paths[0][..])
+    let grade = fixture(root, "grade.sel", paths[1][..])
+    let post = b"material Tone kind post { surface(screen) -> color { return sceneColor(screen.uv).rgb } }"
+    save(tone, post)
+    save(grade, post)
+    let setup = "pass light = render paint(view) -> color(hdr) pass water = post tone(view, selScene: hdr) -> color(sum)"
+    let finish = "pass show = post grade(view, selScene: sum) -> color(swapchain)"
+    exposureGraph(graph, setup, finish)
+    let args = ["build", "--target=webgpu", "--motion", kernel, "--accumulate", "water", "-o", html, graph]
+    let twice = ["build", "--target=webgpu", "--motion", kernel, "--accumulate", "water", "--accumulate", "water", "-o", html, graph]
+    let missing = ["build", "--target=webgpu", "--accumulate", "water", "-o", html, graph]
+    let native = ["build", "--accumulate", "water", "-o", html, graph]
+    rejectBank(bin, twice, html, 2, "usage: kuda build")
+    rejectBank(bin, missing, html, 2, "--accumulate needs --target=webgpu and --motion")
+    rejectBank(bin, native, html, 2, "--accumulate needs --target=webgpu and --motion")
+    save(kernel, motion.bytes())
+    rejectBank(bin, args, html, 1, "must export func Expose")
+    // These exports have the same Wasm ABI as the accepted function.
+    let signatures = ["view: []u8) -> bool", "mut view: []mut u32) -> bool", "mut view: []mut u8) -> bool"]
+    for i in 0..signatures.len {
+        let last = signatures[i]
+        var buf: [2048]u8
+        let open = "{"
+        let close = "}"
+        let src = format(buf[..], "{motion}\nfunc Expose(i: f64, n: f64, z: f64, f: f64, {last} {open} return view.len > 0 && n > i && z > f {close}\n") ?? ""
+        assert(src.len > 0)
+        save(kernel, src.bytes())
+        if i < 2 {
+            rejectBank(bin, args, html, 1, "must export func Expose")
+        }
+    }
+    expect(bin, args, 0, "")
+    let page = fs.mmap_ro(html)
+    assert(page.err == 0)
+    var decoded: [65536]u8
+    assert(block(page.val, "exposure", decoded[..]) == b"water")
+    assert(block(page.val, "motion", decoded[..]).as_str().contains("Expose"))
+    fs.munmap(page.val)
+    fs.unlink(html)
+    let wrong = ["light", "show", "sum"]
+    for pass in wrong {
+        let invalid = ["build", "--target=webgpu", "--motion", kernel, "--accumulate", pass, "-o", html, graph]
+        rejectBank(bin, invalid, html, 1, "--accumulate")
+    }
+    exposureGraph(graph, "pass light = once render paint(view) -> color(hdr) pass water = once post tone(view, selScene: hdr) -> color(sum)", finish)
+    rejectBank(bin, args, html, 1, "per-frame post pass")
+    exposureGraph(graph, setup, "pass layer = render paint(view) -> load(sum) pass show = post grade(view, selScene: sum) -> color(swapchain)")
+    rejectBank(bin, args, html, 1, "share its texture slot with pass layer")
+    // hdr dies at mid. The allocator then reuses its physical slot for
+    // sum, which a following frame's light pass would overwrite.
+    exposureGraph(graph, "resource tmp: texture2d(rgba16float, size) pass light = render paint(view) -> color(hdr) pass mid = post tone(view, selScene: hdr) -> color(tmp) pass water = post tone(view, selScene: tmp) -> color(sum)", finish)
+    rejectBank(bin, args, html, 1, "share its texture slot with pass light")
+    fs.unlink(tone)
+    fs.unlink(grade)
+}
+
 func main() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     assert(os.argc() == 2)
     let bin = os.argv(1)
@@ -257,6 +324,7 @@ func main() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     expect(bin, plain, 0, "")
     page(html, false)
     fs.unlink(html)
+    exposures(bin, root, graph, kernel, html)
     // Reuse the same output path after each rejected mesh or upload.
     save(graph, scene.bytes())
     save(shader, paint.bytes())
@@ -302,5 +370,5 @@ func main() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     }
     let remove = [root.as_str()]
     expect("/bin/rmdir", remove, 0, "")
-    println("PASS WebGPU export, animated indirect mesh, embedded and streamed pages, asset checks and output protection")
+    println("PASS WebGPU export, progressive exposure, animated indirect mesh, embedded and streamed pages, asset checks and output protection")
 }

@@ -76,6 +76,30 @@ moved and animated frames and saves a snapshot. The native example feeds
 pages from memory between renders. The browser example loads them over the
 network.
 
+### Focus a still in WebGPU
+
+Use the `reef` assets above. Both the embedded and HTTP page modes support
+progressive exposure. This example names the pass that writes the linear
+water composite before the display grade.
+
+```sh
+kuda build --target=webgpu --assets reef --pages reef/geometry.bin --motion examples/selena/stream/motion.kd --accumulate water -o lens.html examples/selena/stream/scene.sel
+```
+
+Open `lens.html`, select **Lens** or focus the canvas and press **F**.
+Time stops. Try 2.78 m at f/1.2, then press **]** three times to bring
+the distant water into focus. **[** halves the distance. Drag to turn,
+scroll to zoom or press Home to reset the camera. The image refines over
+2 to 64 samples. Changing the camera or replacing a mesh starts a fresh
+exposure. The page stops submitting frames when the image settles.
+Press **F** again to inspect the pinhole image or Space to play.
+
+To open directly on a still, append
+`?photo&focus=2.78&fstop=1.2&samples=32`. The three numbers are the
+defaults. The browser holds time fixed across pupil and subpixel samples.
+For a time interval that includes motion blur, use the native shutter
+controls below.
+
 ### Export an ungraded frame
 
 On an Apple Silicon Mac, choose a new filename and run the example from
@@ -364,6 +388,28 @@ on an invalid block. Drag to turn, scroll to zoom and use Reset to return
 to time zero. With focus on the picture, use Space, the arrow keys,
 plus, minus and Home. The page starts paused for reduced motion.
 
+For [progressive stills](#focus-a-still-in-webgpu), pass
+`--accumulate PASS` and provide a second export in the motion file.
+
+```kd
+func Expose(sample: f64, samples: f64, focus: f64, fNumber: f64, mut view: []mut u8) -> bool
+```
+
+Kuda first calls `Animate` at a fixed time, then `Expose` with a zero-based
+index, the total sample count, the focus distance in meters and the
+f-number. Use the mutable view for one sample's projection and culling
+bounds. The player restores the unjittered block after queueing each draw.
+See [motion.kd](../examples/selena/stream/motion.kd) for a balanced
+disk sampler that also covers each subpixel stratum.
+
+Choose an opaque post pass that clears one internal `rgba16float` output
+on every frame. A later pass must sample the result. Kuda rejects a depth
+attachment, a conditional writer, a layer or a physical slot another pass
+can overwrite. The first sample replaces the old image. Each later sample
+contributes a weight of `1 / (sample + 1)` through WebGPU blending in
+the same half-float target. This trades precision for a fixed footprint.
+The display grade runs after the blend.
+
 Append `?paused&size=1024` to inspect the first frame at a fixed resolution.
 Otherwise, the square canvas follows the display scale up to the graph's
 `maxSide`. Use `?count=8` for a graph with conditional passes. The default
@@ -492,6 +538,7 @@ also inspects the partial responses observed by Chrome.
 ```sh
 kuda run scripts/selena_webgpu -- --frames 600 --stream "$PWD/parallax.html" local-frames
 kuda run scripts/selena_webgpu -- --frames 600 --stream http://127.0.0.1:8080/index.html served-frames
+kuda run scripts/selena_webgpu -- --exposure "$PWD/lens.html" focused-frames
 ```
 
 For the next test start the preview server with `--delay-ms 1500`. The

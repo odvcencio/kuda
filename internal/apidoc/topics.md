@@ -496,6 +496,8 @@ Run a graph in a browser with WebGPU
 Stream virtual geometry from GPU feedback
    kuda run examples/selena/stream -- reef
    kuda build --target=webgpu --assets reef --pages reef/geometry.bin --motion examples/selena/stream/motion.kd -o parallax.html examples/selena/stream/scene.sel
+   Add --accumulate water for a WebGPU lens. Press F for a still, then
+   use [ and ] to change focus. The motion file must also export Expose.
    Open parallax.html for a standalone scene. Replace --pages with
    --stream-pages and use -o reef/live.html for byte-range delivery.
    Run kuda run scripts/selena_serve -- reef/live.html reef/geometry.bin 8080

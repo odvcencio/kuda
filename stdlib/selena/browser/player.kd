@@ -57,6 +57,9 @@ func resources(s: browser.Value) {
             let ptr = s.motion.memory.grow(env.Math.ceil(data.length / 65536)) * 65536
             s.view = browser.New(env.Uint8Array, s.motion.memory.buffer, ptr, data.length)
             s.view.set(data)
+            if s.photo {
+                s.photo.base = s.view.slice()
+            }
         }
     })
     s.plan.buffers.forEach(|item: browser.Value| {
@@ -274,7 +277,14 @@ func compile(s: browser.Value, step: browser.Value) -> browser.Value {
         if name == "swapchain" {
             format = s.format
         }
-        colors.push(colorTarget(format, stage.blend))
+        let color = colorTarget(format, stage.blend)
+        if step.accumulate {
+            // A linear mean in the existing floating-point attachment.
+            // Keep the original alpha for shaders that also read coverage.
+            let mix = browser.Object.{ srcFactor: "constant", dstFactor: "one-minus-constant" }
+            color.blend = browser.Object.{ color: mix, alpha: mix }
+        }
+        colors.push(color)
         formats.push(format)
     })
     step.draw = browser.Object.{ label: p.name, colorFormats: formats }
@@ -380,7 +390,11 @@ func bindPass(s: browser.Value, step: browser.Value) {
         let target = s.plan.textures.find(|item: browser.Value| item.name == output)
         step.sized = !target.width
     }
-    step.bundles = browser.Array(record(s, step, groups))
+    if step.accumulate {
+        step.group = groups[0]
+    } else {
+        step.bundles = browser.Array(record(s, step, groups))
+    }
     var load = "clear"
     if p.load {
         load = "load"
@@ -426,9 +440,12 @@ func pipelines(s: browser.Value) -> browser.Value {
         if p.conditional && s.count == 0 {
             return
         }
-        let step = browser.Object.{ spec: p }
+        let step = browser.Object.{ spec: p, accumulate: s.photo && p.name == s.photo.passName }
         let shared = byId.get(p.pipeline)
-        if shared {
+        if step.accumulate {
+            // The graph may use this material in an ordinary post pass too.
+            step.job = compile(s, step)
+        } else if shared {
             step.layout = shared.layout
             step.draw = shared.draw
             step.job = shared.job
@@ -477,8 +494,26 @@ func encode(s: browser.Value) -> browser.Value {
                 if step.surface {
                     step.surface.view = surface
                 }
+                var weight = 1
+                if step.accumulate {
+                    let color = step.target.colorAttachments[0]
+                    color.loadOp = "clear"
+                    if s.photo.active && s.photo.count > 0 {
+                        color.loadOp = "load"
+                        weight = 1 / (s.photo.count + 1)
+                    }
+                }
                 let render = encoder.beginRenderPass(step.target)
-                render.executeBundles(step.bundles)
+                if step.accumulate {
+                    // A bundle cannot encode setBlendConstant. Only this
+                    // full-screen triangle needs a direct draw.
+                    render.setPipeline(step.pipeline)
+                    render.setBindGroup(0, step.group)
+                    render.setBlendConstant(browser.Array(weight, weight, weight, weight))
+                    render.draw(3)
+                } else {
+                    render.executeBundles(step.bundles)
+                }
                 render.end()
             }
         }
@@ -499,7 +534,10 @@ func encode(s: browser.Value) -> browser.Value {
 func finishFrame(s: browser.Value, buffer: browser.Value, ticket: f64) {
     let env = browser.Global()
     if !buffer {
-        s.device.queue.onSubmittedWorkDone().then(s.completed, s.failed)
+        s.device.queue.onSubmittedWorkDone().then(|result: browser.Value| {
+            s.completed(result)
+            exposureReady(s, ticket)
+        }, s.failed)
         return
     }
     let waits = browser.Array(buffer.mapAsync(env.GPUMapMode.READ), s.device.queue.onSubmittedWorkDone())
@@ -521,6 +559,7 @@ func finishFrame(s: browser.Value, buffer: browser.Value, ticket: f64) {
             let sample = browser.Object.{ frame: ticket, words: words }
             s.canvas.dispatchEvent(browser.New(env.CustomEvent, "selena-feedback", browser.Object.{ detail: sample }))
         }
+        exposureReady(s, ticket)
     }, s.failed)
 }
 
@@ -542,6 +581,7 @@ func tick(s: browser.Value, now: f64) {
     }
     s.dirty = false
     if s.resize {
+        restartExposure(s)
         if targets(s) {
             s.repopulate = true
             s.steps.forEach(|step: browser.Value| {
@@ -555,20 +595,42 @@ func tick(s: browser.Value, now: f64) {
     }
     s.last = now
     let queue = s.device.queue
+    let exposing = s.photo && s.photo.active
+    if exposing && s.photo.count >= s.photo.limit {
+        return
+    }
     if s.motion {
         if !s.motion.Animate(s.seconds, s.yaw, s.pitch, s.zoom, s.view.byteOffset, s.view.length) {
             stop(s, "The motion kernel rejected the view block.")
             return
         }
+        if exposing {
+            let photo = s.photo
+            photo.base.set(s.view)
+            if !s.motion.Expose(photo.count, photo.limit, photo.focus, photo.fNumber, s.view.byteOffset, s.view.length) {
+                stop(s, "The motion kernel rejected the exposure sample.")
+                return
+            }
+        }
         queue.writeBuffer(s.buffers.get("view"), 0, s.view)
+        if exposing {
+            // writeBuffer copies the bytes before returning. Do not leak
+            // jitter into the next Animate call or back into playback.
+            s.view.set(s.photo.base)
+        }
     }
     let reading = encode(s)
     s.submitted += 1
     s.pending += 1
     s.canvas.dataset.submitted = s.submitted
     s.canvas.dataset.pending = s.pending
+    if exposing {
+        s.photo.count += 1
+        s.photo.ticket = s.submitted
+        exposureStatus(s)
+    }
     finishFrame(s, reading, s.submitted)
-    if s.play {
+    if s.play || (exposing && s.photo.count < s.photo.limit) {
         request(s)
     }
 }
@@ -599,9 +661,121 @@ func stop(s: browser.Value, message: str) {
     }
 }
 
+// The opt-in motion kernel owns the mapping from these physical controls
+// to its uniforms. A stopped clock prevents motion during accumulation.
+func photoNumber(query: browser.Value, name: str, low: f64, high: f64, fallback: f64) -> f64 {
+    let env = browser.Global()
+    let value = env.Number(query.get(name))
+    if env.Number.isFinite(value) && value >= low && value <= high {
+        return value
+    }
+    return fallback
+}
+
+func setupExposure(s: browser.Value, query: browser.Value) {
+    let env = browser.Global()
+    let passName = browser.New(env.TextDecoder).decode(unpack("exposure"))
+    let focus = photoNumber(query, "focus", 1, 120, 2.78)
+    let fNumber = photoNumber(query, "fstop", 0.81, 64, 1.2)
+    let limit = env.Math.floor(photoNumber(query, "samples", 2, 64, 32))
+    s.photo = browser.Object.{ passName: passName, focus: focus, fNumber: fNumber, limit: limit, active: query.has("photo"), count: 0, epoch: 0 }
+    if s.photo.active {
+        s.play = false
+    }
+}
+
+func exposureStatus(s: browser.Value) {
+    let p = s.photo
+    let data = s.canvas.dataset
+    data.samples = p.count
+    element("progress").textContent = p.count + " / " + p.limit
+}
+
+// Only the last submission of the current exposure can mark it ready.
+// Geometry delivery may have invalidated it while the buffer was mapped.
+func exposureReady(s: browser.Value, ticket: f64) {
+    let p = s.photo
+    if s.closed || !p || !p.active || p.ticket != ticket || p.count != p.limit || (s.pages && s.pages.pending) {
+        return
+    }
+    s.canvas.dataset.exposure = "ready"
+    element("progress").textContent = "Ready"
+}
+
+func restartExposure(s: browser.Value) {
+    let p = s.photo
+    if !p {
+        return
+    }
+    p.count = 0
+    p.ticket = 0
+    p.epoch += 1
+    let data = s.canvas.dataset
+    data.exposureEpoch = p.epoch
+    data.sampleLimit = p.limit
+    data.focus = p.focus
+    data.fNumber = p.fNumber
+    data.exposure = "off"
+    if p.active {
+        data.exposure = "sampling"
+    }
+    element("optics").hidden = !p.active
+    element("hint").hidden = p.active
+    element("lens-toggle").setAttribute("aria-pressed", p.active)
+    exposureStatus(s)
+}
+
+func updateLens(s: browser.Value) {
+    let env = browser.Global()
+    let p = s.photo
+    element("focus-distance").value = env.Math.log(p.focus)
+    element("f-number").value = env.Math.log(p.fNumber)
+    element("read-focus").textContent = p.focus.toFixed(2) + " m"
+    element("read-iris").textContent = "f/" + p.fNumber.toFixed(2)
+    element("sample-limit").value = p.limit
+    restartExposure(s)
+    request(s)
+}
+
+func toggleExposure(s: browser.Value) {
+    s.play = false
+    s.photo.active = !s.photo.active
+    updateLens(s)
+    playback(s)
+    s.canvas.focus()
+}
+
+func lensControls(s: browser.Value) {
+    let env = browser.Global()
+    let p = s.photo
+    let button = element("lens-toggle")
+    button.hidden = false
+    button.onclick = |e: browser.Value| {
+        toggleExposure(s)
+    }
+    s.canvas.setAttribute("aria-description", "F toggles the lens. Left and right brackets change focus distance.")
+    element("focus-distance").oninput = |e: browser.Value| {
+        p.focus = env.Math.min(120, env.Math.exp(env.Number(e.target.value)))
+        updateLens(s)
+    }
+    element("f-number").oninput = |e: browser.Value| {
+        p.fNumber = env.Math.max(0.81, env.Math.min(64, env.Math.exp(env.Number(e.target.value))))
+        updateLens(s)
+    }
+    element("sample-limit").oninput = |e: browser.Value| {
+        p.limit = env.Math.round(env.Number(e.target.value))
+        updateLens(s)
+    }
+    updateLens(s)
+}
+
 func playback(s: browser.Value) {
     let button = element("play")
     s.last = 0
+    if s.play && s.photo && s.photo.active {
+        s.photo.active = false
+        restartExposure(s)
+    }
     if s.play {
         button.title = "Pause"
         s.canvas.dataset.state = "playing"
@@ -620,6 +794,7 @@ func resetView(s: browser.Value) {
     s.zoom = 1
     s.seconds = 0
     s.last = 0
+    restartExposure(s)
     request(s)
 }
 
@@ -628,12 +803,16 @@ func orbit(s: browser.Value, x: f64, y: f64, scale: f64) {
     s.yaw += x
     s.pitch = math.max(-0.6, math.min(0.6, s.pitch + y))
     s.zoom = math.max(0.45, math.min(1.2, s.zoom * scale))
+    restartExposure(s)
     request(s)
 }
 
 func controls(s: browser.Value) {
     let env = browser.Global()
     let canvas = s.canvas
+    if s.photo {
+        lensControls(s)
+    }
     element("play").onclick = |e: browser.Value| {
         s.play = !s.play
         playback(s)
@@ -647,7 +826,18 @@ func controls(s: browser.Value) {
         if e.metaKey || e.ctrlKey || e.altKey {
             return
         }
-        if e.key == " " {
+        if s.photo && (e.key == "f" || e.key == "F") {
+            if !e.repeat {
+                toggleExposure(s)
+            }
+        } else if s.photo && s.photo.active && (e.key == "[" || e.key == "]") {
+            var factor = 2
+            if e.key == "[" {
+                factor = 0.5
+            }
+            s.photo.focus = env.Math.max(1, env.Math.min(120, s.photo.focus * factor))
+            updateLens(s)
+        } else if e.key == " " {
             if !e.repeat {
                 s.play = !s.play
                 playback(s)
@@ -674,7 +864,7 @@ func controls(s: browser.Value) {
         e.preventDefault()
     }
     element("reset").hidden = !s.motion
-    element("hint").hidden = !s.motion
+    element("hint").hidden = !s.motion || (s.photo && s.photo.active)
     if !s.motion {
         return
     }
@@ -740,10 +930,12 @@ func ready(s: browser.Value) {
     })
     env.document.addEventListener("visibilitychange", |e: browser.Value| {
         s.last = 0
+        restartExposure(s)
         request(s)
     })
     env.addEventListener("pageshow", |e: browser.Value| {
         s.last = 0
+        restartExposure(s)
         request(s)
     })
     controls(s)
@@ -786,6 +978,9 @@ func main() {
     let query = browser.New(env.URLSearchParams, env.location.search)
     let s = browser.Object.{ canvas: element("frame"), plan: descriptor("graph"), steps: browser.Array(), slots: browser.Array(), shaders: browser.New(env.Map), buffers: browser.New(env.Map), samplers: browser.New(env.Map), views: browser.New(env.Map), submitted: 0, pending: 0, finished: 0, play: !query.has("paused") && !env.matchMedia("(prefers-reduced-motion: reduce)").matches }
     s.capture = query.has("feedback")
+    if element("exposure") {
+        setupExposure(s, query)
+    }
     s.latest = 0
     let size = env.Number(query.get("size"))
     if env.Number.isInteger(size) && size > 0 {
@@ -830,6 +1025,7 @@ func main() {
         s.pages = s.canvas.selenaPages(s, unpack("mesh-directory"), unpack("page-source"))
         s.pages.decode = |id: f64| unpack("mesh-page-" + id)
         s.pages.redraw = |unused: browser.Value| {
+            restartExposure(s)
             request(s)
         }
         tasks.push(env.WebAssembly.instantiate(unpack("page-kernel")).then(|loaded: browser.Value| {
