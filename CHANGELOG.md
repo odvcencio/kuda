@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `@constant_time` checks the statement that follows a `var` or `let` without a first value. The check skipped the first token of the next line, so `var x: u64` followed by `if secret != 0 { ... }` built without `KD4401`.
 - `kuda lock` now leaves `commit = ""` for the root package (`source = "root"`) so committing `kuda.lock` does not cause `KD5010` drift when root `HEAD` advances. Dependency git commits remain pinned as before.
 - `kuda lock` now ignores `.eusocia` directories (`lk_is_ignored_dir` in `kudac/standalone/lock.kd`).
 - A program can have 2,097,152 tokens and 12,582,912 bytes of source. The limits were 1,048,576 tokens and 6,291,456 bytes. The compiler's own source had reached 1,013,270 tokens for Linux and 1,041,617 for macOS, and 5,551,688 bytes: 6,955 more tokens would have stopped the macOS build of the compiler with `compiler capacity: more than 1048576 tokens`. The compiler now reserves 1,004 MB of address space at each start, 82 MB more. A check of a file with one function uses 18 MB instead of 16 MB, and a build of the compiler itself 223 MB as before.
