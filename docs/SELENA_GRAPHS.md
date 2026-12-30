@@ -449,6 +449,15 @@ From a same-origin Kuda browser module, find `frame` in the iframe's
 fires `selena-ready`. Check the property first in case the event already
 fired. It clears on device loss. No cross-origin message channel is needed.
 
+Use `?embed&transparent` to draw a model over HTML or another scene.
+The player clears the page background and configures the WebGPU surface
+with premultiplied alpha. Clear uncovered pixels to transparent black.
+If a post pass resolves partial coverage, multiply the final display RGB
+by that coverage and write the coverage to alpha. An opaque sky or a post
+pass that writes alpha 1 everywhere will still hide the page underneath.
+Check `canvas.selena.transparent` before hiding a fallback illustration.
+Standalone pages and embeds without `transparent` keep an opaque surface.
+
 | Call on `canvas.selena` | Result |
 | --- | --- |
 | `setPlaying(false)` | Pause at the current time. Use `true` to leave exposure mode and play. |
