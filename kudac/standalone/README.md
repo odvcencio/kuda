@@ -963,13 +963,14 @@ The runtime uses WinHTTP over TLS. Windows checks the certificate and the host n
 | 71 | The server did not change to a WebSocket |
 | 104 | The server did not answer, or the connection broke |
 | 111 | The host name is unknown, or the server cannot be reached |
-| 129 | Windows refused the certificate of the server |
+| 129 | Windows could not make a secure connection: it refused the certificate of the server, or the server does not speak TLS |
 
 These limits hold:
 
 - **Nothing reads the connection.** There is no call to receive. A server that waits for an answer to its pings can drop the program, and one that sends much can get stuck.
 - **A dial can block for up to 13.5 s:** 3 s to look up the name, 4 s to connect, 1.5 s to send the request and 5 s for the answer. The window does not react in that time.
 - `net.wss_close` waits up to 1 s for the goodbye of the server. That gives the server time to read the last message.
+- **Only the failures have run on Windows so far.** On Windows 11 with servers on 127.0.0.1: the input checks pass, a closed port gives 111 after about 2 s, and a self-signed certificate and a server without TLS give 129. A dial that succeeds, a send, the goodbye and `window.caption` have not run on Windows.
 - A program with `par`, `chan` or `alt`, in its own code or in an imported package that is not bundled with the compiler, cannot use the four calls (`KD2415`).
 - `net.wss_dial`, `net.wss_send` and `net.wss_close` build only for `windows/amd64`. On Linux and macOS, `window.caption` returns false.
 
