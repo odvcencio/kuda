@@ -305,7 +305,7 @@ Text and data
 Files and archives
    std.fs  std.tar  std.flate  std.env
 Network
-   std.http  std.https  std.url  std.tls  std.x509  x.web
+   std.http  std.https  std.url  std.tls  std.x509  std.mesh  x.web
 Cryptography
    std.crypto  std.sha512  std.aead  std.x25519  std.ec  std.rsa  std.bigmod  std.pqc
    std.mldsa  std.factotum

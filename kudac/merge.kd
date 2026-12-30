@@ -1,0 +1,1687 @@
+pkg kudac
+
+// `kuda merge` and `kuda merge-driver`.
+//
+// Each version of the file is cut into items: the package clause, imports,
+// declarations, the members of groups, structs, traits and impl blocks, and
+// the comments that belong to none of them. An item keeps its text in the
+// file, with the white space before it and the comment on its last line, so
+// the items of a version in their order are its bytes.
+//
+// The items of the three versions are matched, by name where they have one.
+// Then the result takes each item once: its place from the version that moved
+// it, and each part of its text from the version that changed that part.
+const (
+    MRG_TEXT: u32 = 18
+    MRG_GROUP: u32 = 19
+    MRG_FILE: u32 = 20
+    // An impl block without a trait.
+    MRG_BLOCK: u32 = 21
+    // The items of three versions and of the result.
+    MRG_MAX_NODES: u32 = 131072
+    // Added to the arity of an item for each one before it with its name.
+    MRG_AGAIN: u32 = 65536
+)
+
+// Offsets into g_ent_pool. The parts of an item follow each other:
+//   start  white space
+//   doc    the comment right above it
+//   attrs  its attributes
+//   word   `const`, `var` or `import`, if it stands outside a group
+//   head   the declaration up to its body
+//   body   the body, or up to inner the bracket that opens a list of members
+//   close  the end of that list
+//   end    the comma after a field
+//   tail   a comment on the same line, up to stop
+struct EntNode {
+    name: u32,
+    kind: u32,
+    key: u32,
+    up: u32,
+    kids: u32,
+    last: u32,
+    prev: u32,
+    next: u32,
+    // The place in the list of its parent.
+    ord: u32,
+    start: u32,
+    doc: u32,
+    attrs: u32,
+    word: u32,
+    head: u32,
+    body: u32,
+    inner: u32,
+    close: u32,
+    end: u32,
+    tail: u32,
+    stop: u32,
+}
+
+var g_mrg_nodes: [MRG_MAX_NODES]EntNode
+
+var g_mrg_count: u32
+
+// The nodes of each version: from g_mrg_from up to g_mrg_to.
+var g_mrg_from: [3]u32
+
+var g_mrg_to: [3]u32
+
+// The node of each key in each version, or 0.
+var g_mrg_at: [98304]u32
+
+func mrg_node(key: u32, side: u32) -> u32 {
+    return g_mrg_at[key * 3 + side]
+}
+
+func mrg_bind(n: u32, key: u32, side: u32) {
+    g_mrg_nodes[n].key = key
+    g_mrg_at[key * 3 + side] = n
+}
+
+func mrg_reset() {
+    ent_reset()
+    g_ent_package = 0
+    g_mrg_count = 1
+    g_mrg_nodes[0] = EntNode.{ name: 0 }
+    g_ent_merged = 0
+    g_ent_nconflicts = 0
+    for side in 0u32..3u32 {
+        g_mrg_from[side] = 1
+        g_mrg_to[side] = 1
+    }
+}
+
+// --- Text ---
+func mrg_view(a: u32, b: u32) -> str {
+    return str.from_bytes(g_ent_pool[(a as usize)..(b as usize)])
+}
+
+func mrg_skip_blank(from: u32, to: u32) -> u32 {
+    var p = from
+    while p < to && doc_is_ws(g_ent_pool[p]) {
+        p += 1
+    }
+    return p
+}
+
+func mrg_lines(from: u32, to: u32) -> u32 {
+    var n: u32 = 0
+    for p in from..to {
+        if g_ent_pool[p] == ASCII_NL {
+            n += 1
+        }
+    }
+    return n
+}
+
+func mrg_is_comment(p: u32, to: u32) -> bool {
+    return p + 1 < to && g_ent_pool[p] == ASCII_SLASH && (g_ent_pool[p + 1] == ASCII_SLASH || g_ent_pool[p + 1] == 42u8)
+}
+
+// The end of the comment at p, without the white space at the end of a line.
+func mrg_comment_end(p: u32, to: u32) -> u32 {
+    var e = p + 2
+    if g_ent_pool[p + 1] == 42u8 {
+        while e + 1 < to && !(g_ent_pool[e] == 42u8 && g_ent_pool[e + 1] == ASCII_SLASH) {
+            e += 1
+        }
+        if e + 2 > to {
+            return to
+        }
+        return e + 2
+    }
+    while e < to && g_ent_pool[e] != ASCII_NL {
+        e += 1
+    }
+    while e > p + 2 && doc_is_ws(g_ent_pool[e - 1]) {
+        e -= 1
+    }
+    return e
+}
+
+// Whether the text from a to b ends in a line comment. The next text needs a
+// new line then.
+func mrg_ends_open(a: u32, b: u32) -> bool {
+    var p = a
+    while p < b {
+        let line = mrg_is_comment(p, b) && g_ent_pool[p + 1] == ASCII_SLASH
+        p = mrg_word_end(p, b)
+        if line && p >= b {
+            return true
+        }
+    }
+    return false
+}
+
+func mrg_joins(c: u8) -> bool {
+    return c == 33u8 || c == 37u8 || c == 38u8 || c == 42u8 || c == 43u8 || c == 45u8 || c == 46u8 || c == 47u8 || (c >= 60u8 && c <= 63u8) || c == 94u8 || c == 124u8
+}
+
+// White space at p: 0 for none, 1 for some and 2 with a line break.
+func mrg_blank_kind(p: u32, q: u32) -> u32 {
+    if p == q {
+        return 0
+    }
+    if mrg_lines(p, q) == 0 {
+        return 1
+    }
+    return 2
+}
+
+// The end of the string, character or comment at p. The text inside counts
+// byte by byte. Another place is one byte.
+func mrg_word_end(p: u32, to: u32) -> u32 {
+    let c = g_ent_pool[p]
+    if mrg_is_comment(p, to) {
+        return mrg_comment_end(p, to)
+    }
+    if c != ASCII_QUOTE && c != 39u8 {
+        return p + 1
+    }
+    var e = p + 1
+    if c == ASCII_QUOTE && p + 3 < to && g_ent_pool[p + 1] == c && g_ent_pool[p + 2] == c && doc_is_ws(g_ent_pool[p + 3]) {
+        e = p + 3
+        while e + 3 <= to {
+            if g_ent_pool[e] == ASCII_BSLASH {
+                e += 2
+                continue
+            }
+            if g_ent_pool[e] == c && g_ent_pool[e + 1] == c && g_ent_pool[e + 2] == c {
+                return e + 3
+            }
+            e += 1
+        }
+        return to
+    }
+    while e < to && g_ent_pool[e] != c {
+        if g_ent_pool[e] == ASCII_BSLASH {
+            e += 1
+        }
+        e += 1
+    }
+    if e + 1 > to {
+        return to
+    }
+    return e + 1
+}
+
+// Whether two texts differ at most in indentation, in spaces that no token
+// needs and in the number of empty lines.
+func mrg_same(a: EntSpan, b: EntSpan) -> bool {
+    if mrg_equal(a, b) {
+        return true
+    }
+    var i = mrg_skip_blank(a.start, a.end)
+    var j = mrg_skip_blank(b.start, b.end)
+    while i < a.end && j < b.end {
+        let e = mrg_word_end(i, a.end)
+        if e - i > b.end - j {
+            return false
+        }
+        for k in 0..e - i {
+            if g_ent_pool[i + k] != g_ent_pool[j + k] {
+                return false
+            }
+        }
+        if mrg_word_end(j, b.end) - j != e - i {
+            return false
+        }
+        j += e - i
+        i = e
+        let p = mrg_skip_blank(i, a.end)
+        let q = mrg_skip_blank(j, b.end)
+        if p < a.end && q < b.end {
+            let x = mrg_blank_kind(i, p)
+            let y = mrg_blank_kind(j, q)
+            if x != y {
+                if x == 2 || y == 2 {
+                    return false
+                }
+                let left = g_ent_pool[i - 1]
+                let right = g_ent_pool[p]
+                if (doc_is_id_part(left) && doc_is_id_part(right)) || (mrg_joins(left) && mrg_joins(right)) {
+                    return false
+                }
+            }
+        }
+        i = p
+        j = q
+    }
+    return i >= a.end && j >= b.end
+}
+
+func mrg_equal(a: EntSpan, b: EntSpan) -> bool {
+    return a.end - a.start == b.end - b.start && mrg_view(a.start, a.end) == mrg_view(b.start, b.end)
+}
+
+func mrg_span(a: u32, b: u32) -> EntSpan {
+    return EntSpan.{ start: a, end: b }
+}
+
+// --- Items of one version ---
+// The white space and the comment before the next item.
+var g_mrg_lead: u32
+
+var g_mrg_doc: u32
+
+func mrg_new(up: u32, kind: u32, name: u32, start: u32) -> u32 {
+    if g_mrg_count >= MRG_MAX_NODES {
+        ent_full(ENT_OF_KEYS, MRG_MAX_NODES, MRG_MAX_NODES + 1)
+        return 0
+    }
+    let n = g_mrg_count
+    g_mrg_count += 1
+    let prev = g_mrg_nodes[up].last
+    g_mrg_nodes[n] = EntNode.{ name: name, kind: kind, up: up, prev: prev, start: start }
+    if up != 0 {
+        if prev == 0 {
+            g_mrg_nodes[up].kids = n
+        } else {
+            g_mrg_nodes[prev].next = n
+            g_mrg_nodes[n].ord = g_mrg_nodes[prev].ord + 1
+        }
+        g_mrg_nodes[up].last = n
+    }
+    return n
+}
+
+func mrg_parts(n: u32, doc: u32, attrs: u32, word: u32, head: u32, body: u32, end: u32) {
+    g_mrg_nodes[n].doc = doc
+    g_mrg_nodes[n].attrs = attrs
+    g_mrg_nodes[n].word = word
+    g_mrg_nodes[n].head = head
+    g_mrg_nodes[n].body = body
+    g_mrg_nodes[n].inner = end
+    g_mrg_nodes[n].close = end
+    g_mrg_nodes[n].end = end
+    g_mrg_nodes[n].tail = end
+    g_mrg_nodes[n].stop = end
+}
+
+// The end of the comments on the rest of the line at p. A comment with
+// another item after it on the line belongs to that item.
+func mrg_line_rest(from: u32, to: u32, closing: bool) -> u32 {
+    var p = from
+    var kept = from
+    while true {
+        while p < to && (g_ent_pool[p] == ASCII_SP || g_ent_pool[p] == ASCII_TAB) {
+            p += 1
+        }
+        if !mrg_is_comment(p, to) {
+            if (p == to && !closing) || (p < to && !doc_is_ws(g_ent_pool[p])) {
+                return from
+            }
+            return kept
+        }
+        p = mrg_comment_end(p, to)
+        kept = p
+    }
+}
+
+// Read the text between the last item of a list and position to. It ends the
+// last item, makes an item of each separate comment, and leaves the comment
+// right above the next item. closing: no item follows.
+func mrg_gap(up: u32, to: u32, closing: bool) {
+    let last = g_mrg_nodes[up].last
+    var p = g_mrg_nodes[up].inner
+    if last != 0 {
+        p = g_mrg_nodes[last].end
+        // Only a comma can stand between two items.
+        var q = mrg_skip_blank(p, to)
+        while mrg_is_comment(q, to) {
+            q = mrg_skip_blank(mrg_comment_end(q, to), to)
+        }
+        if q < to && g_ent_pool[q] == ASCII_COMMA {
+            p = q + 1
+        } else if q < to {
+            g_ent_error = ENT_FORM
+            return
+        }
+        g_mrg_nodes[last].tail = p
+        p = mrg_line_rest(p, to, closing)
+        g_mrg_nodes[last].stop = p
+    } else if g_mrg_nodes[up].kind != MRG_FILE {
+        p = mrg_line_rest(p, to, closing)
+        g_mrg_nodes[up].inner = p
+    }
+    while true {
+        let at = mrg_skip_blank(p, to)
+        g_mrg_lead = p
+        g_mrg_doc = at
+        if at == to {
+            return
+        }
+        let shebang = p == g_ent_source && at == p && at + 1 < to && g_ent_pool[at] == 35u8 && g_ent_pool[at + 1] == 33u8
+        if !shebang && !mrg_is_comment(at, to) {
+            g_ent_error = ENT_FORM
+            return
+        }
+        var end = at
+        if shebang {
+            while end < to && g_ent_pool[end] != ASCII_NL {
+                end += 1
+            }
+        } else {
+            end = mrg_comment_end(at, to)
+            var q = mrg_skip_blank(end, to)
+            while mrg_is_comment(q, to) && mrg_lines(end, q) <= 1 {
+                end = mrg_comment_end(q, to)
+                q = mrg_skip_blank(end, to)
+            }
+            if q == to && !closing && mrg_lines(end, q) <= 1 {
+                return
+            }
+        }
+        let mark = g_ent_len
+        ent_emit(g_ent_package)
+        ent_put("::comment")
+        let text = mrg_new(up, MRG_TEXT, ent_capture(mark), p)
+        mrg_parts(text, at, end, end, end, end, end)
+        p = end
+        if g_ent_error != 0 {
+            return
+        }
+    }
+}
+
+// The key of a name that this version has not used yet. Several blocks
+// without a trait, imports and tests can share a name. Their order tells them
+// apart.
+func mrg_key(owner: u32, kind: u32, name: u32, arity: u32) -> u32 {
+    var again = arity
+    var key = ent_lookup(owner, kind, name, again)
+    while g_ent_error == 0 && mrg_node(key, g_ent_side) != 0 {
+        again += MRG_AGAIN
+        key = ent_lookup(owner, kind, name, again)
+    }
+    return key
+}
+
+func mrg_holds_items(kind: u32) -> bool {
+    return kind == AST_DECL_STRUCT || kind == AST_DECL_IMPL || kind == AST_DECL_TRAIT || kind == MRG_GROUP || kind == MRG_BLOCK || kind == MRG_FILE
+}
+
+func mrg_close(n: u32, bracket: u8, end: u32) {
+    var p = end
+    while p > g_mrg_nodes[n].inner && g_ent_pool[p - 1] != bracket {
+        p -= 1
+    }
+    if p == g_mrg_nodes[n].inner {
+        g_ent_error = ENT_FORM
+        return
+    }
+    mrg_gap(n, p - 1, true)
+    g_mrg_nodes[n].close = g_mrg_lead
+}
+
+// `const`, `var` and `import`: one item, or a group of them.
+func mrg_specs(src: []u8, di: u32, file: u32, attrs: u32, end: u32) {
+    let kind = ast_kind[di]
+    let limit = ast_end[di]
+    let first = doc_sig_start(src, di)
+    let open = asi_skip_ws_comments(src, ent_id_end(src, first, limit))
+    let group = open < limit && src[open] == ASCII_LPAREN
+    let word = ent_offset(first)
+    var up = file
+    if group {
+        let mark = g_ent_len
+        ent_emit(g_ent_package)
+        ent_put("::")
+        ent_put(ent_kind(kind))
+        up = mrg_new(file, MRG_GROUP, ent_capture(mark), g_mrg_lead)
+        mrg_parts(up, g_mrg_doc, attrs, word, word, ent_offset(open), end)
+        g_mrg_nodes[up].inner = ent_offset(open) + 1
+    }
+    walk_begin(ast_cst_node[di], sema_compute_cst_decl_start(di))
+    while walk_next() && g_ent_error == 0 {
+        if walk_leaving {
+            continue
+        }
+        let node = walk_node()
+        let sym = cst_sym[node] as u32
+        if sym != g_ent_import_spec && sym != g_ent_const_spec && sym != g_ent_var_spec {
+            continue
+        }
+        let start = walk_start()
+        let stop = start + cst_size[node]
+        var cut = stop
+        if src[stop - 1] == ASCII_SEMI {
+            cut = stop - 1
+        }
+        let head = ent_offset(start)
+        var name: u32 = 0
+        var p = cut
+        if kind == AST_DECL_IMPORT {
+            name = ent_source(start, cut)
+        } else {
+            name = ent_id(src, di, start, cut, ent_source(start, ent_id_end(src, start, cut)))
+            p = start
+            while p < cut && src[p] != ASCII_EQ {
+                p += 1
+            }
+        }
+        let key = mrg_key(0, kind, name, 0)
+        if group {
+            mrg_gap(up, head, false)
+        }
+        let n = mrg_new(up, kind, name, g_mrg_lead)
+        if group {
+            mrg_parts(n, g_mrg_doc, head, head, head, ent_offset(p), ent_offset(stop))
+        } else {
+            mrg_parts(n, g_mrg_doc, attrs, word, head, ent_offset(p), end)
+        }
+        if g_ent_error != 0 {
+            return
+        }
+        mrg_bind(n, key, g_ent_side)
+        g_ent_values[key * 3 + g_ent_side] = EntValue.{ full: 1, attrs: ent_source(ast_start[di], first) }
+    }
+    if walk_overflow {
+        g_ent_error = ENT_PARSER
+    }
+    if group && g_ent_error == 0 {
+        mrg_close(up, ASCII_RPAREN, end)
+    }
+}
+
+// A function, type or test, with its members.
+func mrg_declaration(src: []u8, di: u32, file: u32) {
+    let kind = ast_kind[di]
+    let attrs = ent_offset(ast_start[di])
+    let end = ent_offset(ast_end[di])
+    mrg_gap(file, attrs, false)
+    if g_ent_error != 0 {
+        return
+    }
+    if kind == AST_DECL_IMPORT || kind == AST_DECL_CONST || kind == AST_DECL_GLOBAL {
+        mrg_specs(src, di, file, attrs, end)
+        return
+    }
+    let first = doc_sig_start(src, di)
+    let cut = doc_sig_end(src, first, ast_end[di])
+    let id = ent_id(src, di, first, cut, ent_source(ast_name_start[di], ast_name_end[di]))
+    var arity: u32 = 0
+    if kind == AST_DECL_STRUCT {
+        arity = sema_decl_arity(di)
+        if g_sema_overflow {
+            g_ent_error = ENT_PARSER
+            return
+        }
+    }
+    let head = ent_offset(first)
+    let body = ent_offset(doc_skip_ws(src, cut, ast_end[di]))
+    // The methods of a type have one name space, whichever block holds them.
+    // A block without a trait has no name of its own.
+    let own = kind == AST_DECL_IMPL && ent_own_block(id)
+    var k = kind
+    if own {
+        k = MRG_BLOCK
+    }
+    let n = mrg_new(file, k, id, g_mrg_lead)
+    mrg_parts(n, g_mrg_doc, attrs, head, head, body, end)
+    var key: u32 = 0
+    if own {
+        key = ent_lookup(0, kind, id, 0)
+    } else {
+        if kind != AST_DECL_STRUCT {
+            arity = ent_type_sum(src, di, first, cut)
+        }
+        key = mrg_key(0, kind, id, arity)
+    }
+    if g_ent_error != 0 {
+        return
+    }
+    let list = ent_attributes(src, di)
+    let derives = ent_args()
+    let caps = g_ent_ncaps
+    let holds = mrg_holds_items(kind) && end > body && g_ent_pool[body] == 123u8
+    if holds {
+        g_mrg_nodes[n].inner = body + 1
+    }
+    mrg_members(src, di, n, key)
+    if holds && g_ent_error == 0 {
+        mrg_close(n, 125u8, end)
+    }
+    if own || g_ent_error != 0 {
+        return
+    }
+    mrg_bind(n, key, g_ent_side)
+    g_ent_values[key * 3 + g_ent_side] = EntValue.{ full: 1, attrs: list, derives: derives, cap_start: caps, cap_end: g_ent_ncaps, wire: (ast_flags[di] & AST_FLAG_WIRE) != 0 }
+}
+
+// The permissions of a declaration, and an item for each field or method.
+func mrg_members(src: []u8, di: u32, n: u32, owner: u32) {
+    let kind = ast_kind[di]
+    var member: u32 = 0
+    walk_begin(ast_cst_node[di], sema_compute_cst_decl_start(di))
+    while walk_next() && g_ent_error == 0 {
+        let node = walk_node()
+        let sym = cst_sym[node] as u32
+        let field = kind == AST_DECL_STRUCT && sym == g_sym_field_decl
+        let method = sym == g_ent_impl_method || sym == g_ent_trait_method
+        if walk_leaving {
+            if field || method {
+                g_ent_values[member * 3 + g_ent_side].cap_end = g_ent_ncaps
+                member = 0
+            }
+            continue
+        }
+        if sym == g_ssym_uses_entry {
+            ent_cap(src, member)
+        }
+        if !field && !method {
+            continue
+        }
+        let start = walk_start()
+        let end = start + cst_size[node]
+        // The attributes come before the name of a field and before the
+        // function of a method.
+        var first = start
+        var i: u32 = 0
+        while true {
+            let child = walk_child(i)
+            if child.sym == AST_SYM_NONE {
+                break
+            }
+            if (field && child.sym == g_sym_identifier) || (method && child.sym == g_sym_fn_decl) {
+                first = child.st
+                break
+            }
+            i += 1
+        }
+        var k = ENT_FIELD
+        var body = end
+        if method {
+            k = ENT_METHOD
+            body = doc_skip_ws(src, doc_sig_end(src, first, end), end)
+        }
+        let name = ent_member_name(sym)
+        if g_ent_error != 0 {
+            return
+        }
+        member = mrg_key(owner, k, name, 0)
+        mrg_gap(n, ent_offset(start), false)
+        let c = mrg_new(n, k, name, g_mrg_lead)
+        mrg_parts(c, g_mrg_doc, ent_offset(start), ent_offset(first), ent_offset(first), ent_offset(body), ent_offset(end))
+        if g_ent_error != 0 {
+            return
+        }
+        mrg_bind(c, member, g_ent_side)
+        g_ent_values[member * 3 + g_ent_side] = EntValue.{ full: 1, cap_start: g_ent_ncaps, cap_end: g_ent_ncaps }
+    }
+    if walk_overflow {
+        g_ent_error = ENT_PARSER
+    }
+}
+
+// Read one version of the file.
+func mrg_load(blob: []u8, raw: []u8, side: u32) -> bool {
+    g_ent_side = side
+    let input = ent_normalize(raw)
+    if g_ent_error != 0 {
+        return false
+    }
+    let tree = ent_parse(blob, raw, input)
+    if g_ent_error != 0 {
+        return false
+    }
+    let decls = ent_build(blob, tree.root, raw, input)
+    if g_ent_error != 0 {
+        return false
+    }
+    let clause = ent_clause(input, tree.root, decls)
+    // A new name of the package changes no declaration, so all versions use
+    // the first one.
+    if g_ent_package == 0 {
+        g_ent_package = ent_save(str.as_bytes("main"))
+        if clause != 0 {
+            var end = clause
+            if input[end - 1] == ASCII_SEMI {
+                end -= 1
+            }
+            g_ent_package = ent_source(ent_id_end(input, g_ent_clause, clause), end)
+        }
+    }
+    let first = g_ent_source
+    let limit = first + (raw.len as u32)
+    g_mrg_from[side] = g_mrg_count
+    let file = mrg_new(0, MRG_FILE, g_ent_package, first)
+    mrg_parts(file, first, first, first, first, first, limit)
+    g_mrg_nodes[file].inner = first
+    if clause != 0 {
+        let at = ent_offset(g_ent_clause)
+        mrg_gap(file, at, false)
+        let n = mrg_new(file, AST_DECL_PKG, g_ent_package, g_mrg_lead)
+        mrg_parts(n, g_mrg_doc, at, at, at, ent_offset(clause), ent_offset(clause))
+        mrg_bind(n, ent_key(0, AST_DECL_PKG, 0), side)
+    }
+    for i in 0u32..decls {
+        if g_ent_error == 0 {
+            mrg_declaration(input, i, file)
+        }
+    }
+    if g_ent_error == 0 {
+        mrg_gap(file, limit, true)
+        g_mrg_nodes[file].close = g_mrg_lead
+    }
+    g_mrg_to[side] = g_mrg_count
+    return g_ent_error == 0
+}
+
+// --- Matching ---
+// A group, a block without a trait and a comment have no name. They get a key
+// of their own, or the key of the item in another version that they match.
+func mrg_fresh(n: u32, side: u32) {
+    if g_ent_nkeys >= ENT_MAX_KEYS {
+        ent_full(ENT_OF_KEYS, ENT_MAX_KEYS, ENT_MAX_KEYS + 1)
+        return
+    }
+    let key = g_ent_nkeys
+    g_ent_nkeys += 1
+    g_ent_keys[key] = EntKey.{ name: g_mrg_nodes[n].name, kind: g_mrg_nodes[n].kind }
+    for j in 0u32..3u32 {
+        g_ent_values[key * 3 + j] = EntValue.{ full: 0 }
+        g_mrg_at[key * 3 + j] = 0
+    }
+    mrg_bind(n, key, side)
+}
+
+func mrg_text_of(n: u32) -> EntSpan {
+    return mrg_span(g_mrg_nodes[n].doc, g_mrg_nodes[n].stop)
+}
+
+func mrg_loose(kind: u32) -> bool {
+    return kind == MRG_GROUP || kind == MRG_BLOCK
+}
+
+// Match groups and blocks that share a member.
+func mrg_match_lists(side: u32, other: u32) {
+    for n in g_mrg_from[side]..g_mrg_to[side] {
+        if g_mrg_nodes[n].key != 0 || !mrg_loose(g_mrg_nodes[n].kind) {
+            continue
+        }
+        var c = g_mrg_nodes[n].kids
+        while c != 0 && g_mrg_nodes[n].key == 0 {
+            let key = g_mrg_nodes[c].key
+            if key != 0 && mrg_node(key, other) != 0 {
+                let p = g_mrg_nodes[mrg_node(key, other)].up
+                if g_mrg_nodes[p].kind == g_mrg_nodes[n].kind && ent_eq(g_mrg_nodes[p].name, g_mrg_nodes[n].name) && mrg_node(g_mrg_nodes[p].key, side) == 0 {
+                    mrg_bind(n, g_mrg_nodes[p].key, side)
+                }
+            }
+            c = g_mrg_nodes[c].next
+        }
+    }
+}
+
+// Whether n and c, items of two versions, have a matching neighbour.
+func mrg_beside(n: u32, c: u32) -> bool {
+    let p = g_mrg_nodes[n].prev
+    let q = g_mrg_nodes[c].prev
+    if p == 0 || q == 0 {
+        if p == q {
+            return true
+        }
+    } else if g_mrg_nodes[p].key != 0 && g_mrg_nodes[p].key == g_mrg_nodes[q].key {
+        return true
+    }
+    let x = g_mrg_nodes[n].next
+    let y = g_mrg_nodes[c].next
+    if x == 0 || y == 0 {
+        return x == y
+    }
+    return g_mrg_nodes[x].key != 0 && g_mrg_nodes[x].key == g_mrg_nodes[y].key
+}
+
+// Match separate comments: first the ones with the same text in the same
+// place, then the same text anywhere in the list, then a changed text in the
+// same place. Two versions that both add a comment share it only if the text
+// and the place are the same.
+func mrg_match_texts(side: u32, other: u32, added: bool) {
+    for pass in 0u32..3u32 {
+        if added && pass > 0 {
+            break
+        }
+        for n in g_mrg_from[side]..g_mrg_to[side] {
+            if g_mrg_nodes[n].key != 0 || g_mrg_nodes[n].kind != MRG_TEXT {
+                continue
+            }
+            let list = mrg_node(g_mrg_nodes[g_mrg_nodes[n].up].key, other)
+            if list == 0 {
+                continue
+            }
+            var c = g_mrg_nodes[list].kids
+            while c != 0 {
+                if g_mrg_nodes[c].kind == MRG_TEXT && mrg_node(g_mrg_nodes[c].key, side) == 0 && (pass == 1 || mrg_beside(n, c)) && (pass == 2 || mrg_same(mrg_text_of(n), mrg_text_of(c))) {
+                    mrg_bind(n, g_mrg_nodes[c].key, side)
+                    break
+                }
+                c = g_mrg_nodes[c].next
+            }
+        }
+    }
+}
+
+func mrg_fresh_all(side: u32, lists: bool) {
+    for n in g_mrg_from[side]..g_mrg_to[side] {
+        if g_mrg_nodes[n].key == 0 && (!lists || g_mrg_nodes[n].kind != MRG_TEXT) && g_ent_error == 0 {
+            mrg_fresh(n, side)
+        }
+    }
+}
+
+func mrg_match(three: bool) {
+    // Key 0 stands for no item, so the whole file has a key too.
+    var order: [3]u32 = [ENT_BASE, ENT_OURS, ENT_THEIRS]
+    var file: u32 = 0
+    for side in order {
+        if side == ENT_BASE && !three {
+            continue
+        }
+        let n = g_mrg_from[side]
+        if file == 0 {
+            mrg_fresh(n, side)
+            file = g_mrg_nodes[n].key
+            g_mrg_file = file
+        } else {
+            mrg_bind(n, file, side)
+        }
+    }
+    if three {
+        mrg_fresh_all(ENT_BASE, false)
+        mrg_match_lists(ENT_OURS, ENT_BASE)
+        mrg_match_lists(ENT_THEIRS, ENT_BASE)
+    }
+    mrg_fresh_all(ENT_OURS, true)
+    mrg_match_lists(ENT_THEIRS, ENT_OURS)
+    mrg_fresh_all(ENT_THEIRS, true)
+    if three {
+        mrg_match_texts(ENT_OURS, ENT_BASE, false)
+        mrg_match_texts(ENT_THEIRS, ENT_BASE, false)
+    }
+    mrg_fresh_all(ENT_OURS, false)
+    mrg_match_texts(ENT_THEIRS, ENT_OURS, three)
+    mrg_fresh_all(ENT_THEIRS, false)
+}
+
+var g_mrg_file: u32
+
+// --- Order ---
+// 1 if ours moved the item and 2 if theirs did, compared with the base.
+var g_mrg_moved: [ENT_MAX_KEYS]u32
+
+// 1 more than the version that gives the item its place, or 0 if the item is
+// not in the result.
+var g_mrg_place: [ENT_MAX_KEYS]u32
+
+// The items of the result: the first and the last of each list, and the next
+// one after each item.
+var g_mrg_first: [ENT_MAX_KEYS]u32
+
+var g_mrg_final: [ENT_MAX_KEYS]u32
+
+var g_mrg_after: [ENT_MAX_KEYS]u32
+
+var g_mrg_tails: [ENT_MAX_KEYS]u32
+
+var g_mrg_back: [MRG_MAX_NODES]u32
+
+// An item has moved if another list holds it now, or if it is outside the
+// longest run of items that kept their order.
+func mrg_moves(list: u32, side: u32) {
+    let old = mrg_node(g_mrg_nodes[list].key, ENT_BASE)
+    var count: u32 = 0
+    var n = g_mrg_nodes[list].kids
+    while n != 0 {
+        let key = g_mrg_nodes[n].key
+        let m = mrg_node(key, ENT_BASE)
+        if m != 0 {
+            g_mrg_moved[key] |= side + 1
+            if g_mrg_nodes[m].up == old {
+                var lo: u32 = 0
+                var hi = count
+                while lo < hi {
+                    let mid = (lo + hi) / 2
+                    let t = mrg_node(g_mrg_nodes[g_mrg_tails[mid]].key, ENT_BASE)
+                    if g_mrg_nodes[t].ord < g_mrg_nodes[m].ord {
+                        lo = mid + 1
+                    } else {
+                        hi = mid
+                    }
+                }
+                g_mrg_back[n] = 0
+                if lo > 0 {
+                    g_mrg_back[n] = g_mrg_tails[lo - 1]
+                }
+                g_mrg_tails[lo] = n
+                if lo == count {
+                    count += 1
+                }
+            }
+        }
+        n = g_mrg_nodes[n].next
+    }
+    if count == 0 {
+        return
+    }
+    n = g_mrg_tails[count - 1]
+    while n != 0 {
+        g_mrg_moved[g_mrg_nodes[n].key] -= side + 1
+        n = g_mrg_back[n]
+    }
+}
+
+// Whether the version that kept an item has changed it. The other version
+// has deleted it.
+func mrg_kept_changed(key: u32) -> bool {
+    var n = mrg_node(key, ENT_OURS)
+    if n == 0 {
+        n = mrg_node(key, ENT_THEIRS)
+    }
+    return n != 0 && !mrg_same(mrg_text_of(n), mrg_text_of(mrg_node(key, ENT_BASE)))
+}
+
+// The version that gives the item its place.
+func mrg_chooses(key: u32) -> u32 {
+    let a = mrg_node(key, ENT_OURS)
+    let b = mrg_node(key, ENT_THEIRS)
+    if a == 0 && b == 0 {
+        return 0
+    }
+    if mrg_node(key, ENT_BASE) != 0 && (a == 0 || b == 0) && !mrg_loose_key(key) && !mrg_kept_changed(key) {
+        return 0
+    }
+    if a == 0 || (b != 0 && g_mrg_moved[key] == ENT_THEIRS + 1) {
+        return ENT_THEIRS + 1
+    }
+    return ENT_OURS + 1
+}
+
+// A group and a block without a trait stay as long as they hold an item.
+func mrg_loose_key(key: u32) -> bool {
+    return mrg_loose(g_ent_keys[key].kind)
+}
+
+// The list that holds the item in the result.
+func mrg_list_of(key: u32) -> u32 {
+    let n = mrg_node(key, g_mrg_place[key] - 1)
+    return g_mrg_nodes[g_mrg_nodes[n].up].key
+}
+
+func mrg_insert(key: u32, list: u32, after: u32) {
+    if after == 0 {
+        g_mrg_after[key] = g_mrg_first[list]
+        g_mrg_first[list] = key
+    } else {
+        g_mrg_after[key] = g_mrg_after[after]
+        g_mrg_after[after] = key
+    }
+    if g_mrg_final[list] == after {
+        g_mrg_final[list] = key
+    }
+}
+
+func mrg_is_shebang(key: u32) -> bool {
+    let n = mrg_node(key, g_mrg_place[key] - 1)
+    return g_mrg_nodes[n].kind == MRG_TEXT && g_ent_pool[g_mrg_nodes[n].doc] == 35u8
+}
+
+func mrg_is_import(key: u32) -> bool {
+    let kind = g_ent_keys[key].kind
+    return kind == AST_DECL_IMPORT || (kind == MRG_GROUP && ent_text(g_ent_keys[key].name).ends_with("::import"))
+}
+
+// Whether item key of theirs, which belongs right before the item next, goes
+// after it. What only ours has comes first, and the package clause and the
+// imports come before the rest.
+func mrg_passes(key: u32, next: u32, front: bool) -> bool {
+    let kind = g_ent_keys[key].kind
+    if front && (mrg_is_shebang(next) || (g_ent_keys[next].kind == AST_DECL_PKG && kind != MRG_TEXT)) {
+        return true
+    }
+    if kind == AST_DECL_PKG || mrg_node(next, ENT_THEIRS) != 0 || mrg_node(next, ENT_BASE) != 0 {
+        return false
+    }
+    return !mrg_is_import(key) || mrg_is_import(next)
+}
+
+// Keep the order of ours, and put what theirs moved or added after the item
+// that it follows in theirs. An item that theirs moved does not go along with
+// one that ours moved.
+func mrg_arrange() {
+    for key in 1..g_ent_nkeys {
+        g_mrg_place[key] = mrg_chooses(key)
+        g_mrg_first[key] = 0
+        g_mrg_final[key] = 0
+        g_mrg_after[key] = 0
+    }
+    for n in g_mrg_from[ENT_OURS] + 1..g_mrg_to[ENT_OURS] {
+        let key = g_mrg_nodes[n].key
+        if g_mrg_place[key] == ENT_OURS + 1 {
+            let list = g_mrg_nodes[g_mrg_nodes[n].up].key
+            mrg_insert(key, list, g_mrg_final[list])
+        }
+    }
+    for n in g_mrg_from[ENT_THEIRS] + 1..g_mrg_to[ENT_THEIRS] {
+        let key = g_mrg_nodes[n].key
+        if g_mrg_place[key] != ENT_THEIRS + 1 {
+            continue
+        }
+        let list = g_mrg_nodes[g_mrg_nodes[n].up].key
+        var p = g_mrg_nodes[n].prev
+        let old = mrg_node(key, ENT_BASE) != 0
+        while p != 0 && (g_mrg_place[g_mrg_nodes[p].key] == 0 || mrg_list_of(g_mrg_nodes[p].key) != list || (old && (g_mrg_moved[g_mrg_nodes[p].key] & (ENT_OURS + 1)) != 0)) {
+            p = g_mrg_nodes[p].prev
+        }
+        var after: u32 = 0
+        var next = g_mrg_first[list]
+        if p != 0 {
+            after = g_mrg_nodes[p].key
+            next = g_mrg_after[after]
+        }
+        while next != 0 && mrg_passes(key, next, p == 0) {
+            after = next
+            next = g_mrg_after[next]
+        }
+        mrg_insert(key, list, after)
+    }
+}
+
+// --- Result ---
+const (
+    MRG_CLASH: u32 = 3
+    MRG_PARTS: u32 = 8
+    MRG_DOC: u32 = 0
+    MRG_ATTRS: u32 = 1
+    MRG_WORD: u32 = 2
+    MRG_HEAD: u32 = 3
+    MRG_BODY: u32 = 4
+    MRG_CLOSE: u32 = 5
+    MRG_COMMA: u32 = 6
+    MRG_TAIL: u32 = 7
+)
+
+func mrg_part(n: u32, i: u32) -> EntSpan {
+    let x = g_mrg_nodes[n]
+    if n == 0 {
+        return mrg_span(0, 0)
+    }
+    if i == MRG_DOC {
+        return mrg_span(x.doc, x.attrs)
+    }
+    if i == MRG_ATTRS {
+        return mrg_span(x.attrs, x.word)
+    }
+    if i == MRG_WORD {
+        return mrg_span(x.word, x.head)
+    }
+    if i == MRG_HEAD {
+        return mrg_span(x.head, x.body)
+    }
+    if i == MRG_BODY {
+        return mrg_span(x.body, x.inner)
+    }
+    if i == MRG_CLOSE {
+        return mrg_span(x.close, x.end)
+    }
+    if i == MRG_COMMA {
+        return mrg_span(x.end, x.tail)
+    }
+    return mrg_span(x.tail, x.stop)
+}
+
+// The version whose text the result takes: the one that changed it. Two
+// versions with other white space are the same, and the one that changed the
+// white space gives the text.
+func mrg_pick(a: EntSpan, b: EntSpan, base: EntSpan) -> u32 {
+    if mrg_same(a, b) {
+        if mrg_equal(a, base) {
+            return ENT_THEIRS
+        }
+        return ENT_OURS
+    }
+    if mrg_same(a, base) {
+        return ENT_THEIRS
+    }
+    if mrg_same(b, base) {
+        return ENT_OURS
+    }
+    return MRG_CLASH
+}
+
+// What the last text needs before the next one: 1 for a line break, because
+// it ends in a line comment, and 2 for a line break also at the end of file.
+var g_mrg_break: u32
+
+func mrg_put(a: u32, b: u32) {
+    if a >= b {
+        return
+    }
+    if g_mrg_break != 0 {
+        var p = a
+        while p < b && g_ent_pool[p] != ASCII_NL && doc_is_ws(g_ent_pool[p]) {
+            p += 1
+        }
+        if p == b || g_ent_pool[p] != ASCII_NL {
+            ent_put("\n")
+        }
+        g_mrg_break = 0
+    }
+    ent_put(mrg_view(a, b))
+    if mrg_ends_open(a, b) {
+        g_mrg_break = 1
+    }
+}
+
+func mrg_put_part(s: EntSpan) {
+    mrg_put(s.start, s.end)
+}
+
+// The white space before an item, and the text that replaces it at a place
+// where it does not separate the item from the one before.
+var g_mrg_space: EntSpan
+
+var g_mrg_fix: u32
+
+func mrg_prev_key(n: u32) -> u32 {
+    return g_mrg_nodes[g_mrg_nodes[n].prev].key
+}
+
+func mrg_line_item(kind: u32) -> bool {
+    return kind == AST_DECL_IMPORT || kind == AST_DECL_CONST || kind == AST_DECL_GLOBAL || kind == AST_DECL_ALIAS
+}
+
+func mrg_space(key: u32, prev: u32, list: u32) {
+    let a = mrg_node(key, ENT_OURS)
+    let b = mrg_node(key, ENT_THEIRS)
+    let base = mrg_node(key, ENT_BASE)
+    var n = mrg_node(key, g_mrg_place[key] - 1)
+    var other = a + b - n
+    if a != 0 && b != 0 && base != 0 {
+        let old = mrg_span(g_mrg_nodes[base].start, g_mrg_nodes[base].doc)
+        if mrg_equal(mrg_span(g_mrg_nodes[a].start, g_mrg_nodes[a].doc), old) {
+            n = b
+            other = a
+        } else if mrg_equal(mrg_span(g_mrg_nodes[b].start, g_mrg_nodes[b].doc), old) {
+            n = a
+            other = b
+        }
+    }
+    g_mrg_space = mrg_span(g_mrg_nodes[n].start, g_mrg_nodes[n].doc)
+    g_mrg_fix = 0
+    if mrg_prev_key(n) == prev || (other != 0 && mrg_prev_key(other) == prev && mrg_equal(mrg_span(g_mrg_nodes[other].start, g_mrg_nodes[other].doc), g_mrg_space)) {
+        return
+    }
+    let lines = mrg_lines(g_mrg_space.start, g_mrg_space.end)
+    if list == g_mrg_file {
+        let k = g_mrg_nodes[n].kind
+        if prev == 0 {
+            g_mrg_fix = 1
+        } else if k == g_ent_keys[prev].kind && mrg_line_item(k) {
+            if lines == 0 {
+                g_mrg_fix = 2
+            }
+        } else if lines < 2 {
+            g_mrg_fix = 3
+        }
+    } else if lines == 0 && g_mrg_nodes[n].kind != ENT_FIELD {
+        g_mrg_fix = 4
+    } else if lines == 0 && prev != 0 && g_mrg_break == 0 && g_mrg_space.start == g_mrg_space.end {
+        g_mrg_fix = 5
+    }
+}
+
+func mrg_put_space() {
+    if g_mrg_fix == 0 {
+        mrg_put_part(g_mrg_space)
+        return
+    }
+    g_mrg_break = 0
+    let texts: [5]str = ["", "\n", "\n\n", "\n    ", " "]
+    ent_put(texts[g_mrg_fix - 1])
+}
+
+const (
+    ENT_EDIT: u32 = 1
+    ENT_DELETE: u32 = 2
+    ENT_LAYOUT: u32 = 3
+    ENT_WIDEN: u32 = 4
+    ENT_MAX_CONFLICTS: u32 = 16384
+)
+
+struct EntConflict {
+    key: u32,
+    reason: u32,
+}
+
+var g_ent_conflicts: [ENT_MAX_CONFLICTS]EntConflict
+
+var g_ent_nconflicts: u32
+
+func ent_reason(reason: u32) -> str {
+    if reason == ENT_DELETE {
+        return "delete_modify"
+    }
+    if reason == ENT_LAYOUT {
+        return "wire_layout"
+    }
+    if reason == ENT_WIDEN {
+        return "capability_widening"
+    }
+    return "concurrent_edit"
+}
+
+func mrg_put_version(n: u32, indent: EntSpan) {
+    if n == 0 {
+        return
+    }
+    ent_put(mrg_view(indent.start, indent.end))
+    ent_put(mrg_view(g_mrg_nodes[n].doc, g_mrg_nodes[n].stop))
+    ent_put("\n")
+}
+
+// Print both versions of an item between marks, as Git does.
+func mrg_conflict(key: u32, reason: u32) {
+    if g_ent_nconflicts >= ENT_MAX_CONFLICTS {
+        ent_full(ENT_OF_KEYS, ENT_MAX_CONFLICTS, ENT_MAX_CONFLICTS + 1)
+        return
+    }
+    g_ent_conflicts[g_ent_nconflicts] = EntConflict.{ key: key, reason: reason }
+    g_ent_nconflicts += 1
+    // The marks stand at the start of a line, so the indentation goes inside.
+    var line = g_mrg_space.end
+    while line > g_mrg_space.start && g_ent_pool[line - 1] != ASCII_NL {
+        line -= 1
+    }
+    let indent = mrg_span(line, g_mrg_space.end)
+    g_mrg_space.end = line
+    if g_mrg_fix == 4 || g_mrg_fix == 5 {
+        g_mrg_fix = 2
+    }
+    mrg_put_space()
+    g_mrg_break = 0
+    if g_ent_len > 0 && g_ent_out[g_ent_len - 1] != ASCII_NL {
+        ent_put("\n")
+    }
+    ent_put("<<<<<<< ours\n")
+    mrg_put_version(mrg_node(key, ENT_OURS), indent)
+    ent_put("=======\n")
+    mrg_put_version(mrg_node(key, ENT_THEIRS), indent)
+    ent_put(">>>>>>> theirs")
+    g_mrg_break = 2
+}
+
+// Whether a version gives the item a permission that it did not have. Without
+// a base each version is compared with the other one. A new item had none.
+func mrg_gained(key: u32, side: u32, three: bool) -> bool {
+    let value = g_ent_values[key * 3 + side]
+    return mrg_node(key, side) != 0 && ent_wider(g_ent_values[key * 3 + mrg_before(side, three)], value)
+}
+
+func mrg_before(side: u32, three: bool) -> u32 {
+    if three {
+        return ENT_BASE
+    }
+    return 1 - side
+}
+
+func mrg_put_gains(key: u32, side: u32, three: bool, json: bool) {
+    var known: u32 = 0
+    if g_ent_keys[key].kind == ENT_METHOD {
+        known = key
+    }
+    ent_put_gains(g_ent_values[key * 3 + mrg_before(side, three)], g_ent_values[key * 3 + side], known, json)
+}
+
+// The derive list of the result: what one version added is in it, and what
+// one version removed is not.
+func mrg_derives(a: u32, b: u32, base: u32) -> u32 {
+    g_ent_nargs = 0
+    ent_add_args(a)
+    ent_add_args(b)
+    var kept: u32 = 0
+    for i in 0..g_ent_nargs {
+        let arg = g_ent_args[i]
+        if !mrg_names(base, arg) || (mrg_names(a, arg) && mrg_names(b, arg)) {
+            g_ent_args[kept] = arg
+            kept += 1
+        }
+    }
+    g_ent_nargs = kept
+    return ent_args()
+}
+
+func mrg_names(list: u32, arg: u32) -> bool {
+    var i = g_ent_spans[list].start
+    let end = g_ent_spans[list].end
+    while i < end {
+        let start = i
+        while i < end && doc_is_id_part(g_ent_pool[i]) {
+            i += 1
+        }
+        if i > start && mrg_view(start, i) == ent_text(arg) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Both versions changed the attributes. Join them if only the derive lists
+// differ. The result is a new text, or nothing if that does not work.
+func mrg_join_attributes(key: u32, ours: u32) -> EntSpan {
+    let a = g_ent_values[key * 3 + ENT_OURS]
+    let b = g_ent_values[key * 3 + ENT_THEIRS]
+    let base = g_ent_values[key * 3 + ENT_BASE]
+    for side in 0u32..2u32 {
+        let s = mrg_part(mrg_node(key, side), MRG_ATTRS)
+        for p in s.start..s.end {
+            if mrg_is_comment(p, s.end) {
+                return mrg_span(0, 0)
+            }
+        }
+    }
+    var attrs = a.attrs
+    if !ent_eq(a.attrs, b.attrs) {
+        if ent_eq(a.attrs, base.attrs) {
+            attrs = b.attrs
+        } else if !ent_eq(b.attrs, base.attrs) {
+            return mrg_span(0, 0)
+        }
+    }
+    let derives = mrg_derives(a.derives, b.derives, base.derives)
+    let mark = g_ent_len
+    ent_prefix(0, attrs, derives)
+    let joined = ent_capture(mark)
+    if joined == 0 {
+        // Nothing is left, so the declaration starts here.
+        return mrg_span(g_mrg_nodes[ours].word, g_mrg_nodes[ours].word)
+    }
+    return g_ent_spans[joined]
+}
+
+// The head without its uses row.
+func mrg_without_row(s: EntSpan) -> str {
+    let src = str.as_bytes(mrg_view(s.start, s.end))
+    let end = src.len as u32
+    var p = doc_find_uses_start(src, 0, end)
+    if p < end {
+        while p > 0 && doc_is_ws(src[p - 1]) {
+            p -= 1
+        }
+        p -= 4
+    }
+    while p > 0 && doc_is_ws(src[p - 1]) {
+        p -= 1
+    }
+    return src[0..p as usize].as_str()
+}
+
+// Without a base, two heads that differ only in the row give the wider one.
+func mrg_wider_head(key: u32) -> u32 {
+    let x = mrg_part(mrg_node(key, ENT_OURS), MRG_HEAD)
+    let y = mrg_part(mrg_node(key, ENT_THEIRS), MRG_HEAD)
+    if mrg_without_row(x) != mrg_without_row(y) {
+        return MRG_CLASH
+    }
+    let a = g_ent_values[key * 3 + ENT_OURS]
+    let b = g_ent_values[key * 3 + ENT_THEIRS]
+    if !ent_wider(a, b) {
+        return ENT_OURS
+    }
+    if !ent_wider(b, a) {
+        return ENT_THEIRS
+    }
+    return MRG_CLASH
+}
+
+// Whether a field follows in the list of the result.
+func mrg_field_follows(key: u32) -> bool {
+    var next = g_mrg_after[key]
+    while next != 0 {
+        if g_ent_keys[next].kind == ENT_FIELD {
+            return true
+        }
+        next = g_mrg_after[next]
+    }
+    return false
+}
+
+func mrg_was_last_field(n: u32) -> bool {
+    var next = g_mrg_nodes[n].next
+    while next != 0 {
+        if g_mrg_nodes[next].kind == ENT_FIELD {
+            return false
+        }
+        next = g_mrg_nodes[next].next
+    }
+    return true
+}
+
+func mrg_item(key: u32, prev: u32, list: u32, three: bool, allow: bool) {
+    let a = mrg_node(key, ENT_OURS)
+    let b = mrg_node(key, ENT_THEIRS)
+    let base = mrg_node(key, ENT_BASE)
+    let placed = mrg_node(key, g_mrg_place[key] - 1)
+    let kind = g_mrg_nodes[placed].kind
+    let holds = mrg_holds_items(kind)
+    mrg_space(key, prev, list)
+    if base != 0 && (a == 0 || b == 0) && !mrg_loose_key(key) {
+        mrg_conflict(key, ENT_DELETE)
+        return
+    }
+    // The members of a block have their own rows.
+    if !allow && !holds && (mrg_gained(key, ENT_OURS, three) || mrg_gained(key, ENT_THEIRS, three)) {
+        mrg_conflict(key, ENT_WIDEN)
+        return
+    }
+    var take: [MRG_PARTS]EntSpan
+    var field = placed
+    for i in 0..MRG_PARTS {
+        take[i] = mrg_part(placed, i)
+    }
+    if a != 0 && b != 0 {
+        let x = mrg_text_of(a)
+        let y = mrg_text_of(b)
+        let z = mrg_text_of(base)
+        if (g_ent_values[key * 3].wire || g_ent_values[key * 3 + 1].wire || g_ent_values[key * 3 + 2].wire) && mrg_pick(x, y, z) == MRG_CLASH {
+            mrg_conflict(key, ENT_LAYOUT)
+            return
+        }
+        for i in 0..MRG_PARTS {
+            if i == MRG_WORD {
+                continue
+            }
+            let p = mrg_part(a, i)
+            let q = mrg_part(b, i)
+            var side = mrg_pick(p, q, mrg_part(base, i))
+            if side == MRG_CLASH && i == MRG_HEAD && !three {
+                side = mrg_wider_head(key)
+            }
+            if side == MRG_CLASH && (i == MRG_CLOSE || (i == MRG_COMMA && p.end - p.start <= 1 && q.end - q.start <= 1)) {
+                side = ENT_OURS
+            }
+            if side == MRG_CLASH && i == MRG_ATTRS {
+                let joined = mrg_join_attributes(key, a)
+                if joined.end != 0 {
+                    take[i] = joined
+                    continue
+                }
+            }
+            if side == MRG_CLASH {
+                mrg_conflict(key, ENT_EDIT)
+                return
+            }
+            if side == ENT_OURS {
+                take[i] = p
+            } else {
+                take[i] = q
+            }
+            if i == MRG_COMMA {
+                field = mrg_node(key, side)
+            }
+        }
+    }
+    mrg_put_space()
+    for i in 0..MRG_PARTS {
+        if i == MRG_CLOSE && holds {
+            mrg_list(key, three, allow)
+        }
+        if i == MRG_COMMA && kind == ENT_FIELD && take[i].start == take[i].end && mrg_field_follows(key) && mrg_was_last_field(field) {
+            ent_put(",")
+        }
+        mrg_put_part(take[i])
+    }
+}
+
+// Whether only one version has a group or block, and its members are all
+// gone or in another place.
+func mrg_emptied(key: u32) -> bool {
+    if !mrg_loose_key(key) || g_mrg_first[key] != 0 {
+        return false
+    }
+    let a = mrg_node(key, ENT_OURS)
+    let b = mrg_node(key, ENT_THEIRS)
+    return (a == 0 || b == 0) && g_mrg_nodes[a + b].kids != 0
+}
+
+// Whether that version has written a comment above it.
+func mrg_empty_comment(key: u32) -> bool {
+    let n = mrg_node(key, ENT_OURS) + mrg_node(key, ENT_THEIRS)
+    let doc = mrg_part(n, MRG_DOC)
+    return doc.start != doc.end && !mrg_same(doc, mrg_part(mrg_node(key, ENT_BASE), MRG_DOC))
+}
+
+func mrg_list(list: u32, three: bool, allow: bool) {
+    var prev: u32 = 0
+    var key = g_mrg_first[list]
+    while key != 0 && g_ent_error == 0 {
+        if !mrg_emptied(key) {
+            mrg_item(key, prev, list, three, allow)
+            prev = key
+        } else if mrg_empty_comment(key) {
+            mrg_space(key, prev, list)
+            mrg_conflict(key, ENT_DELETE)
+            prev = key
+        }
+        key = g_mrg_after[key]
+    }
+}
+
+var g_ent_merged: u32
+
+func ent_merged() -> []u8 {
+    return str.as_bytes(ent_text(g_ent_merged))
+}
+
+// Read the result again. It has to parse and to hold each item of the merge
+// once, and nothing else.
+func mrg_proved(blob: []u8) -> bool {
+    for key in 0..g_ent_nkeys {
+        g_mrg_at[key * 3 + ENT_BASE] = 0
+    }
+    let known = g_ent_nkeys
+    if !mrg_load(blob, ent_merged(), ENT_BASE) || g_ent_nkeys != known {
+        if g_ent_error != ENT_FULL {
+            g_ent_error = ENT_LOST
+        }
+        return false
+    }
+    for key in 1..known {
+        let kind = g_ent_keys[key].kind
+        if g_mrg_place[key] == 0 && mrg_node(key, ENT_BASE) == 0 {
+            continue
+        }
+        if kind == MRG_TEXT || kind == MRG_FILE || mrg_loose_key(key) {
+            continue
+        }
+        if g_mrg_place[key] == 0 || mrg_node(key, ENT_BASE) == 0 {
+            // The members of a deleted declaration are gone with it.
+            if g_mrg_place[key] != 0 && g_mrg_place[mrg_list_of(key)] == 0 {
+                continue
+            }
+            g_ent_error = ENT_LOST
+            return false
+        }
+    }
+    return true
+}
+
+func ent_valid(blob: []u8) -> bool {
+    let src = ent_normalize(ent_merged())
+    if g_ent_error != 0 {
+        return false
+    }
+    let pr = gtsv3_parse(blob, src)
+    if !pr.ok || pr.error_count > 0 {
+        return false
+    }
+    let ar = ast_build(blob, pr.root, src)
+    guard ar.ok else {
+        return false
+    }
+    let sr = sema_check(blob, src)
+    return sr.ok && !g_sema_overflow
+}
+
+// The name of a declaration, or of a member with its declaration.
+func mrg_conflict_owner(key: u32) -> u32 {
+    let kind = g_ent_keys[key].kind
+    if kind != ENT_FIELD && kind != ENT_METHOD {
+        return 0
+    }
+    return g_mrg_nodes[g_mrg_nodes[mrg_node(key, g_mrg_place[key] - 1)].up].name
+}
+
+func ent_merge_json(three: bool) {
+    ent_put("{\"clean\":")
+    if g_ent_nconflicts == 0 {
+        ent_put("true")
+    } else {
+        ent_put("false")
+    }
+    ent_put(",\"merged\":")
+    ent_json(ent_text(g_ent_merged))
+    ent_put(",\"conflicts\":[")
+    for i in 0u32..g_ent_nconflicts {
+        if i > 0 {
+            ent_put(",")
+        }
+        let conflict = g_ent_conflicts[i]
+        let owner = mrg_conflict_owner(conflict.key)
+        let name = g_ent_keys[conflict.key].name
+        ent_put("{\"id\":")
+        if owner != 0 {
+            ent_json(ent_text(owner))
+        } else {
+            ent_json(ent_text(name))
+        }
+        ent_put(",\"kind\":")
+        ent_json(ent_reason(conflict.reason))
+        if owner != 0 {
+            ent_put(",\"member\":")
+            ent_json(ent_text(name))
+        }
+        if conflict.reason == ENT_WIDEN {
+            let sides: [2]str = [",\"gained_by_ours\":[", ",\"gained_by_theirs\":["]
+            for side in 0u32..2u32 {
+                ent_put(sides[side])
+                if mrg_gained(conflict.key, side, three) {
+                    mrg_put_gains(conflict.key, side, three, true)
+                }
+                ent_put("]")
+            }
+        }
+        ent_put("}")
+    }
+    ent_put("]}\n")
+}
+
+func ent_conflicts() -> u32 {
+    return g_ent_nconflicts
+}
+
+// One line for conflict i, for example
+// "main::fn::Load gains /net:ro in theirs". It is valid until the next call.
+func ent_conflict_line(i: u32, three: bool) -> str {
+    let conflict = g_ent_conflicts[i]
+    let key = conflict.key
+    let owner = mrg_conflict_owner(key)
+    let mark = g_ent_len
+    if owner != 0 {
+        ent_emit(owner)
+        ent_put(".")
+    }
+    ent_emit(g_ent_keys[key].name)
+    if conflict.reason == ENT_WIDEN {
+        let sides: [2]str = [" in ours", " in theirs"]
+        var word = " gains "
+        for side in 0u32..2u32 {
+            if mrg_gained(key, side, three) {
+                ent_put(word)
+                mrg_put_gains(key, side, three, false)
+                ent_put(sides[side])
+                word = " and "
+            }
+        }
+    } else if conflict.reason == ENT_DELETE {
+        if mrg_node(key, ENT_OURS) == 0 {
+            ent_put(" is deleted in ours and changed in theirs")
+        } else {
+            ent_put(" is changed in ours and deleted in theirs")
+        }
+    } else if conflict.reason == ENT_LAYOUT {
+        ent_put(" has a @wire layout that both sides changed")
+    } else {
+        ent_put(" is changed on both sides")
+    }
+    let line = ent_capture(mark)
+    return ent_text(line)
+}
+
+func ent_merge(blob: []u8, three: bool, allow: bool, check: bool, json: bool) -> i32 {
+    g_ent_len = 0
+    g_ent_nconflicts = 0
+    g_mrg_break = 0
+    for key in 0..g_ent_nkeys {
+        g_mrg_moved[key] = 0
+    }
+    mrg_match(three)
+    if three {
+        for side in 0u32..2u32 {
+            for key in 0..g_ent_nkeys {
+                let n = mrg_node(key, side)
+                if n != 0 && mrg_holds_items(g_mrg_nodes[n].kind) {
+                    mrg_moves(n, side)
+                }
+            }
+        }
+    }
+    if g_ent_error == 0 {
+        mrg_arrange()
+        mrg_list(g_mrg_file, three, allow)
+    }
+    if g_mrg_break == 1 {
+        g_mrg_break = 0
+    }
+    let ends = mrg_pick(mrg_file_end(ENT_OURS), mrg_file_end(ENT_THEIRS), mrg_file_end(ENT_BASE))
+    if ends == ENT_THEIRS {
+        mrg_put_part(mrg_file_end(ENT_THEIRS))
+    } else {
+        mrg_put_part(mrg_file_end(ENT_OURS))
+    }
+    if g_mrg_break != 0 {
+        ent_put("\n")
+    }
+    if g_ent_error != 0 {
+        return 2
+    }
+    g_ent_merged = ent_capture(0)
+    if g_ent_nconflicts == 0 && !mrg_proved(blob) {
+        return 2
+    }
+    if check && g_ent_nconflicts == 0 && !ent_valid(blob) {
+        if g_ent_error == 0 {
+            g_ent_error = ENT_CHECK
+        }
+        return 2
+    }
+    g_ent_len = 0
+    if json {
+        ent_merge_json(three)
+    } else {
+        ent_emit(g_ent_merged)
+    }
+    if g_ent_nconflicts > 0 {
+        return 1
+    }
+    return 0
+}
+
+func mrg_file_end(side: u32) -> EntSpan {
+    let n = mrg_node(g_mrg_file, side)
+    if n == 0 {
+        return mrg_span(0, 0)
+    }
+    return mrg_span(g_mrg_nodes[n].close, g_mrg_nodes[n].end)
+}

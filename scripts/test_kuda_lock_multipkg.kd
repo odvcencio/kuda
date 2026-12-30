@@ -131,7 +131,8 @@ func testMultiPkgAndLimits() uses /fs:rw, /proc:exec, /io/stdout:wo {
     report("kuda.lock records subpkg/a.kd", str.contains(lockTxt, "\"subpkg/a.kd\" = \""), lockTxt)
     report("kuda.lock records target/emit.kd", str.contains(lockTxt, "\"target/emit.kd\" = \""), lockTxt)
     report("kuda.lock records cmd/app/main.kd", str.contains(lockTxt, "\"cmd/app/main.kd\" = \""), lockTxt)
-    report("kuda.lock excludes subpkg/a_test.kd", !str.contains(lockTxt, "a_test.kd"), lockTxt)
+    let tests = str.index_of(lockTxt, "\n[package.tests]\n\"subpkg/a_test.kd\" = \"")
+    report("kuda.lock records subpkg/a_test.kd in [package.tests] only", tests > 0 && !str.contains(str.slice(lockTxt, 0, tests as usize), "a_test.kd"), lockTxt)
     report("kuda.lock excludes nested sub-package", !str.contains(lockTxt, "nestedpkg/inner.kd"), lockTxt)
     report("kuda.lock excludes .k8d/.cache/dist", !str.contains(lockTxt, ".k8d/state.kd") && !str.contains(lockTxt, ".cache/cached.kd") && !str.contains(lockTxt, "dist/out.kd"), lockTxt)
     let verifyArgs: [2]str = ["lock", "--verify"]
@@ -154,13 +155,19 @@ func testMultiPkgAndLimits() uses /fs:rw, /proc:exec, /io/stdout:wo {
     let tcRc = kudaIn(app, chkArgs)
     let tcOut = text()
     report("tampered subpkg/a.kd fails check ./cmd/app with KD5010", tcRc != 0 && str.contains(tcOut, "KD5010"), tcOut)
-    // Reject unsafe relative paths in [package.sources].
+    // Reject unsafe relative paths in [package.sources] and [package.tests].
     save(pjoin(app, "subpkg/a.kd"), "pkg subpkg\nfunc Val() -> i32 {\n    return 20\n}\n")
     let badHash = "0000000000000000000000000000000000000000000000000000000000000000"
-    let badEntries: [3]str = ["../escape.kd", "/abs.kd", "sub//a.kd"]
-    for bi in 0..badEntries.len {
-        let entry = badEntries[bi]
-        save(lockPath, cat(lockTxt, cat("\"", cat(entry, cat("\" = \"", cat(badHash, "\"\n"))))))
+    let badEntries: [6]str = ["../escape.kd", "/abs.kd", "sub//a.kd", "../escape_test.kd", "/abs_test.kd", "sub//a_test.kd"]
+    assert(tests > 0)
+    let sourcesEnd = tests as usize
+    for entry in badEntries {
+        let row = cat("\"", cat(entry, cat("\" = \"", cat(badHash, "\"\n"))))
+        if entry.ends_with("_test.kd") {
+            save(lockPath, cat(lockTxt, row))
+        } else {
+            save(lockPath, cat(str.slice(lockTxt, 0, sourcesEnd), cat(row, str.slice(lockTxt, sourcesEnd, lockTxt.len))))
+        }
         let bRc = kudaIn(app, chkArgs)
         let bOut = text()
         report(cat("rejects unsafe source path ", entry), bRc != 0 && str.contains(bOut, "KD5010"), bOut)
@@ -188,6 +195,32 @@ func testSrcSubdirCompat() uses /fs:rw, /proc:exec, /io/stdout:wo {
     report("src/ package kuda check exits 0", cRc == 0, cOut)
 }
 
+// A lock over 256 KiB. The rows of the tests must not stop a build that names
+// none of them.
+func testManyTests() uses /fs:rw, /proc:exec, /io/stdout:wo {
+    let app = pjoin(folder, "many")
+    assert(fs.mkdir_all(app).err == 0)
+    save(pjoin(app, "kuda.toml"), "[package]\nname = \"many\"\nversion = \"0.1.0\"\nedition = \"2026\"\n")
+    save(pjoin(app, "main.kd"), "pkg main\nfunc main() -> i32 {\n    return 0\n}\n")
+    let setupRc = shell("i=0; while [ $i -lt 3000 ]; do d=\"many/tests/folder$((i/100))\"; [ $((i%100)) -ne 0 ] || mkdir -p \"$d\"; printf 'pkg main\\nfunc main() -> i32 {\\n    return 0\\n}\\n' > \"$d/case$((10000+i))_test.kd\"; i=$((i+1)); done")
+    assert(setupRc == 0)
+    let lockArgs: [1]str = ["lock"]
+    let lRc = kudaIn(app, lockArgs)
+    report("kuda lock writes 3000 tests", lRc == 0, text())
+    let lockTxt = readAll(pjoin(app, "kuda.lock"))
+    report("the lock is larger than 256 KiB", lockTxt.len > 262144, "")
+    let chkArgs: [2]str = ["check", "main.kd"]
+    let cRc = kudaIn(app, chkArgs)
+    report("a check of main.kd reads the lock with 3000 tests", cRc == 0, text())
+    let testArgs: [2]str = ["check", "tests/folder29/case12999_test.kd"]
+    let tRc = kudaIn(app, testArgs)
+    report("a check of the last test finds it in the lock", tRc == 0, text())
+    save(pjoin(app, "tests/folder29/case12999_test.kd"), "pkg main\nfunc main() -> i32 {\n    return 1\n}\n")
+    let dRc = kudaIn(app, testArgs)
+    let dOut = text()
+    report("a check of the last test stops with KD5010 after a change", dRc != 0 && str.contains(dOut, "KD5010"), dOut)
+}
+
 func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo {
     guard os.argc() == 2 else {
         println("usage: test_kuda_lock_multipkg <path-to-kuda>")
@@ -201,6 +234,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo {
     defer shell(cat("rm -rf -- ", folder))
     testMultiPkgAndLimits()
     testSrcSubdirCompat()
+    testManyTests()
     println("lock-multipkg: {} passed, {} failed", cases - failed, failed)
     if failed > 0 {
         return 1
