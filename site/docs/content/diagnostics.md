@@ -275,8 +275,6 @@ A grant is a value that gives a function access to one entry of a `cap` block. [
 | `KD5014` | The module is not in the cache, or its `kuda.toml` gives another name or version | Run `kuda get`. For a copy on your disk, correct its `kuda.toml`. |
 | `KD5015` | `kuda audit`: a version is neither a version tag nor a commit, so its content can change | Name a tag or a commit. |
 
-`kuda explain-error` does not know `KD2603`, `KD2604`, `KD2605` and `KD5015`.
-
 ## Kuda Markup
 
 [Web servers and pages](/docs/web-and-kdm) shows a `.kdm` file. The compiler reports these codes at the line of that file.

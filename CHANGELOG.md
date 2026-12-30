@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `kuda explain-error` knows `KD2603`, `KD2604` and `KD2605` (`@derive`) and `KD5015` (`kuda audit`: a version that is neither a tag nor a commit). The compiler printed these four codes, and `explain-error` answered `unknown diagnostic code`. The advice for `KD1000` named a Go test of the retired compiler; it now says to install the compiler again.
 - `kuda fmt --check` names the file and the first line that differs, as `main.kd:12: the format differs from the output of kuda fmt, first on this line`, on the error stream. It printed nothing and only exited with status 1, for `.kd` and `.kdm` files, so the place had to be found with a `diff` against the output of `kuda fmt`. The exit status is unchanged.
 
 ## [0.21.0] - 2026-12-30
