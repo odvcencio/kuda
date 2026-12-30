@@ -1143,7 +1143,7 @@ The compiler itself is one of these programs:
 
 `net.try_read(fd, dst)` does the same and takes the bytes. `net.try_write(fd, src)` sends what fits and returns that count, which can be less than `src.len`. It needs `/net/tcp:wo`, and error 11 means that there is no room now.
 
-`x.web` reads an HTTP request with a fixed length in two steps:
+`std.web` reads an HTTP request with a fixed length in two steps:
 
 1. Call `web.ReadFixedHead(fd, buf, timeoutMs)`. Check the route, the permissions and the declared length before you go on. State 0 means that the body is not complete.
 2. Pass the same bytes at the start of a large enough buffer to `web.ReadFixedBody(fd, buf, head, timeoutMs)`. Read `buf[msg.body..msg.used]` only in state 1.
@@ -3978,13 +3978,13 @@ func main() uses /io/stdout:wo, /io/stderr:wo {
 | Purpose | Modules |
 |---|---|
 | Text and data in memory | `std.text`, `std.collections`, `std.sort`, `std.core` |
-| Formats | `std.base64`, `std.cbor`, `std.csv`, `std.decimal`, `std.hex`, `std.json`, `std.time`, `std.toml`, `std.uuid`, `std.wire`, `std.xml`, [`x.mdpp`](#markdown-pages) |
+| Formats | `std.base64`, `std.cbor`, `std.csv`, `std.decimal`, `std.hex`, `std.json`, `std.time`, `std.toml`, `std.uuid`, `std.wire`, `std.xml`, [`std.mdpp`](#markdown-pages) |
 | Files and archives | `std.env`, `std.flate`, `std.fs`, `std.path`, `std.tar` |
-| Network | `std.http`, `std.https`, `std.url`, `std.tls`, `std.x509`, `std.mesh`, `std.plan9`, `x.web`, `x.netplay` |
+| Network | `std.http`, `std.https`, `std.url`, `std.tls`, `std.x509`, `std.mesh`, `std.plan9`, `std.web` |
 | Cryptography | `std.crypto`, `std.aead`, `std.bigmod`, `std.ec`, `std.factotum`, `std.mldsa`, `std.pqc`, `std.rsa`, `std.sha512`, `std.x25519` |
-| Mathematics | `std.math`, `std.math3d`, `std.sci`, `std.space`, `x.turboquant` |
+| Mathematics | `std.math`, `std.math3d`, `std.sci`, `std.space` |
 | Tasks | `std.task` |
-| Graphics, sound and text | `std.keyframes`, `std.scene`, `std.selena`, `x.font`, `x.media`, `x.scene3d`, `x.textlayout` |
+| Graphics, sound and text | `std.keyframes`, `std.media`, `std.scene`, `std.scene3d`, `std.selena`, `std.textlayout` |
 
 `kuda doc` prints the declarations of a library with their comments, for example `./bin/kuda doc stdlib/json.kd`. `stdlib/README.md` in a checkout describes the libraries.
 
@@ -4171,7 +4171,7 @@ One program can keep the vault for others. `HandleFrame` and `ServeConn` serve i
 
 The first suite covers the typed functions of the eleven modules above. The second one runs a program for each type of `std.collections` and compares the output with stored results.
 
-`kuda test stdlib/json.kd` runs the test blocks of one library. It refuses the source files of `std.text`, `std.crypto`, `std.sort` and `x.turboquant` with `cannot extend bundled package`, because every build loads these four. The first suite runs a copy of `stdlib/text.kd` under another package name.
+`kuda test stdlib/json.kd` runs the test blocks of one library. It refuses the source files of `std.text`, `std.crypto`, `std.sort` and `std.sci` with `cannot extend bundled package`, because every build loads these four. The first suite runs a copy of `stdlib/text.kd` under another package name.
 
 ## Fetch a file over HTTPS
 
@@ -5222,7 +5222,7 @@ such as `onclick`. A `\` before `$`, `:`, `{` or `[` makes it a plain character.
 `\|` in a table is a `|` in its cell, in each page. Markdown++ 0.6.3 cut the row
 there in a page of 2,048 bytes or more with at least three headings, and 33 rows
 of the manuals lost their layout. The constant `MdSplitEscapedPipes` in
-`x/mdpp/blocks.kd` brings that HTML back, to compare a page with
+`stdlib/mdpp/blocks.kd` brings that HTML back, to compare a page with
 Markdown++ 0.6.3. A row with fewer cells than the heading gets no empty cells.
 
 Limits: 1,048,576 bytes and 65,534 blocks in one page, 65,536 bytes of text in
@@ -5231,12 +5231,12 @@ one paragraph, 64 nested blocks, 256 columns in a table, and 1,024 pages with
 block of more than 65,536 bytes has no colours.
 
 A program can also render Markdown while it runs, with the same renderer.
-`import x.mdpp` puts it into the program:
+`import std.mdpp` puts it into the program:
 
 ```kuda
 pkg main
 
-import x.mdpp
+import std.mdpp
 
 var html: [65536]u8
 

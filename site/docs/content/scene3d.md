@@ -2,7 +2,7 @@
 
 [[toc]]
 
-`x.scene3d` describes a scene as a small packet of bytes. Your program sends a full packet first and then only what moved. The same module turns the packets into drawing commands that a page plays with WebGPU.
+`std.scene3d` describes a scene as a small packet of bytes. Your program sends a full packet first and then only what moved. The same module turns the packets into drawing commands that a page plays with WebGPU.
 
 This program places two copies of a shape, moves one, and prints how much there is to send:
 
@@ -10,8 +10,8 @@ This program places two copies of a shape, moves one, and prints how much there 
 pkg main
 
 import (
+    std.scene3d
     std.wire
-    x.scene3d
 )
 
 // place writes a matrix that scales by s and moves by x and y.
@@ -111,7 +111,7 @@ The packets above draw a built-in triangle. For your own shapes, start with `Sce
 | `ScenePutMesh` | The points and the triangles of one object |
 | `ScenePutMeshDrawCount` | How many of its copies to draw |
 
-Read such packets with `SceneEncodeMeshFrameV2`. A material is opaque or lets light through: `scene3d.MeshOpaque` or `scene3d.MeshAlpha`. The file [`x/testdata/scene3d_mesh/main.kd`](https://github.com/odvcencio/kuda/blob/main/x/testdata/scene3d_mesh/main.kd) builds a complete packet with three shapes.
+Read such packets with `SceneEncodeMeshFrameV2`. A material is opaque or lets light through: `scene3d.MeshOpaque` or `scene3d.MeshAlpha`. The file [`stdlib/testdata/scene3d_mesh/main.kd`](https://github.com/odvcencio/kuda/blob/main/stdlib/testdata/scene3d_mesh/main.kd) builds a complete packet with three shapes.
 
 ## Draw it in a page
 
@@ -134,7 +134,7 @@ await player.replay(new Uint8Array(await answer.arrayBuffer()));
 Wait for `replay` before you send the next frame. The page needs a browser with WebGPU.
 
 :::note
-`x.scene3d` works in programs for Linux, macOS and Windows. The targets `wasm32` and `browser` cannot import it yet, so make the commands on the server. `kuda web-build --scene3d` writes a page that asks for WebGPU and calls your function `scene_frame` for each picture. That page draws nothing by itself.
+`std.scene3d` works in programs for Linux, macOS and Windows. The targets `wasm32` and `browser` cannot import it yet, so make the commands on the server. `kuda web-build --scene3d` writes a page that asks for WebGPU and calls your function `scene_frame` for each picture. That page draws nothing by itself.
 :::
 
 [Shimu](https://github.com/odvcencio/shimu), the web framework, has a 3D renderer of its own. It uses another format and does not read these packets.
@@ -222,4 +222,4 @@ func main() uses /io/stdout:wo {
 25000 micrometers, from the layer library
 ```
 
-[Extended modules](/docs/x-modules) lists all of `x.scene3d`, and [Standard library](/docs/stdlib) lists `std.scene`, `std.selena`, `std.math3d` and `std.keyframes`.
+[Standard library](/docs/stdlib) lists `std.scene3d`, `std.scene`, `std.selena`, `std.math3d` and `std.keyframes`.

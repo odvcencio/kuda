@@ -140,12 +140,12 @@ kuda highlight shapes.kd
 Some forms of Markdown stop the build with `KD2415` and the line of the page: emoji names such as `:rocket:`, definition lists, diagrams, and a name in braces in a heading. A footnote needs a text of two words or more: a single word, as in `[^1]: Yes.`, stops the build with `undefined footnote reference`. The targets `wasm32` and `gopkg` refuse both expressions. [The compiler's manual](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#markdown-pages) has the full list.
 :::
 
-The module `x.mdpp` is the same renderer for text that your program gets while it runs:
+The module `std.mdpp` is the same renderer for text that your program gets while it runs:
 
 ```kuda
 pkg main
 
-import x.mdpp
+import std.mdpp
 
 var html: [65536]u8
 

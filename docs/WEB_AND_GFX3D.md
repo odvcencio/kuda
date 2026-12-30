@@ -4,7 +4,7 @@ This page shows how to serve a web page, run Kuda code in a browser and draw a 3
 
 - **The compiler**, with the targets `wasm32`, `browser` and `webgpu`.
 - **The library `std`**, with the HTTP server `std.http`.
-- **The modules in [`x/`](../x)**, among them `x.web` (sessions, WebSocket, safe HTML), `x.scene3d` (3D frames), `x.font` and `x.textlayout`. [PACKAGES_AND_STDLIB.md](PACKAGES_AND_STDLIB.md) lists all of them.
+- **The library `std`**, with the HTTP server `std.http`, plus `std.web` (sessions, WebSocket, safe HTML), `std.scene3d` (3D frames), and `std.textlayout` (fonts and text layout). [PACKAGES_AND_STDLIB.md](PACKAGES_AND_STDLIB.md) lists all of them.
 - **The Kuda website in [`site/`](../site)**, a complete server in Kuda, with the WebGPU player `gpu.js`.
 
 The web framework and the larger 3D engine are in a separate project, [Shimu](#build-a-larger-app-with-shimu).
@@ -15,7 +15,7 @@ The web framework and the larger 3D engine are in a separate project, [Shimu](#b
 | Run a numeric function in the browser | [`--target=wasm32`](#compile-a-numeric-function-to-webassembly) |
 | Get a page that loads a WebAssembly module | [`kuda web-build`](#create-a-page-with-kuda-web-build) |
 | Handle clicks and change the page | [`--target=browser`](#write-browser-code-in-kuda) |
-| Draw triangles and meshes | [`x.scene3d`](#draw-a-3d-scene) |
+| Draw triangles and meshes | [`std.scene3d`](#draw-a-3d-scene) |
 | Present a live GPU graph | [WebGPU with Selena](SELENA_GRAPHS.md#open-a-graph-in-a-browser) |
 | Write shaders | [Selena](#write-shaders) |
 | Write pages as HTML components | [Kuda Markup](KUDA_MARKUP.md) |
@@ -87,9 +87,9 @@ func main() -> void ! (http.AcceptErr | Errno) uses /net:rw, /io/stdout:wo {
 
 This server handles one request at a time over HTTP/1.1. Kuda has no TLS server: `std.tls` and `std.https` are clients. Put a proxy that ends TLS in front of a public server.
 
-In a checkout of this repository, `kuda doc stdlib/http.kd` lists the calls of `std.http`. [Send a file over HTTP](PACKAGES_AND_STDLIB.md#send-a-file-over-http) shows how to answer with a file. The library `x.web` ([source](../x/web.kd)) has parts that a larger server needs:
+In a checkout of this repository, `kuda doc stdlib/http.kd` lists the calls of `std.http`. [Send a file over HTTP](PACKAGES_AND_STDLIB.md#send-a-file-over-http) shows how to answer with a file. The library `std.web` ([source](../stdlib/web.kd)) has parts that a larger server needs:
 
-| Need | Calls in `x.web` |
+| Need | Calls in `std.web` |
 |---|---|
 | WebSocket | `WsAcceptKey`, `WsEncode`, `WsDecode` |
 | Server-sent events | `SseEncode`, `SseNext`, `LastEventID` |
@@ -167,7 +167,7 @@ Free functions use their source names by default. Use `@export("name")` to give 
 | Loops, calls, `guard`, `defer`, integer division | `par`, `arena`, `assert`, `panic`, `println` and other calls to the system, `%` on `f32` and `f64` |
 | `math.sqrt`, `abs`, `floor`, `ceil`, `round`, `trunc`, `min`, `max`, `copysign`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan2`, `exp`, `f32_bits` | `math.atan`, `log`, `pow`, `hypot`, `fma`, `exp2`, `log2`, `tanh` |
 | `test` blocks, which the build leaves out | Most packages of `std` and `x` |
-| In a folder: `std.math`, and the parts of `std.text` and `x.web` that work on bytes, such as `text.Put` and `web.Escaped` | |
+| In a folder: `std.math`, and the parts of `std.text` and `std.web` that work on bytes, such as `text.Put` and `web.Escaped` | |
 
 When a file uses something from the right column, the build stops. In most cases it names the first place and the function, as in `wave.kd:5:12: lowering failed in Fill (1 errors)`. For a `str` value it prints only `wasm32 requires a numeric kernel without host operations`, and for a package that it cannot use `wasm32 cannot link trusted package import` and the name. `kuda check` can pass on the same file, because it checks for the native target.
 
@@ -207,7 +207,7 @@ Serve the folder with any static web server, because browsers do not load a modu
 - For a folder, the command compiles only `main.kd`. If the program has more files, run `kuda web-build` once and then `kuda build --target=wasm32 <folder> dist/app.wasm`.
 - `boot.js` and `index.html` can be read only by you (mode 600). Run `chmod 644 dist/*` if the web server runs as another user.
 
-With `--scene3d` the page also gets an 800 by 600 canvas and a WebGPU device, and calls the export `scene_frame()` on each frame, with no arguments. The page does not draw. It has no code that reads what the module writes, so your own script must do that. For a scene that draws, use [`x.scene3d`](#draw-a-3d-scene). Without WebGPU, the page calls `main` instead.
+With `--scene3d` the page also gets an 800 by 600 canvas and a WebGPU device, and calls the export `scene_frame()` on each frame, with no arguments. The page does not draw. It has no code that reads what the module writes, so your own script must do that. For a scene that draws, use [`std.scene3d`](#draw-a-3d-scene). Without WebGPU, the page calls `main` instead.
 
 ## Write browser code in Kuda
 
@@ -380,10 +380,10 @@ Use this target for events and page changes. Put the numeric work in a `wasm32` 
 
 A 3D scene has two parts:
 
-1. A native Kuda program describes the scene with `x.scene3d` and encodes frames. A **frame** is a block of bytes in the format KGPU version 2: a list of WebGPU commands and their data.
+1. A native Kuda program describes the scene with `std.scene3d` and encodes frames. A **frame** is a block of bytes in the format KGPU version 2: a list of WebGPU commands and their data.
 2. The browser draws each frame with [`gpu.js`](../site/public/gpu.js), a player of 10,989 bytes with no other files.
 
-`x.scene3d` does not build for `wasm32` yet: the build stops with `wasm32 cannot link trusted package import scene3d`. Encode frames on the server, and send them to the page as a file or over a WebSocket.
+`std.scene3d` does not build for `wasm32` yet: the build stops with `wasm32 cannot link trusted package import scene3d`. Encode frames on the server, and send them to the page as a file or over a WebSocket.
 
 ### Draw one triangle
 
@@ -392,7 +392,7 @@ This program writes one frame to standard output.
 ```kuda
 pkg main
 
-import x.scene3d
+import std.scene3d
 
 func main() -> i32 uses /io/stdout:wo {
     // A 4 x 4 identity matrix: 1.0 as a little-endian f32 on the diagonal.
@@ -460,7 +460,7 @@ kuda build -o dist/server examples/scene3d_wasm
 A **packet** describes the scene, or a change to it, in the format KSCN. The encoder keeps the last scene in `state` and turns a packet into a frame. This function moves object 1 and leaves the rest as it was:
 
 ```kuda
-import x.scene3d
+import std.scene3d
 
 func Move(state: []mut u8, id: u64, model: []u8, frame: []mut u8) -> u32 {
     var packet: [256]u8
@@ -485,7 +485,7 @@ The rules for packets:
 
 ### Know the packet layout
 
-You need this table only if you read or write packets without `x.scene3d`. All words are little-endian. Floating-point values are IEEE 754 binary32. Matrices are column-major.
+You need this table only if you read or write packets without `std.scene3d`. All words are little-endian. Floating-point values are IEEE 754 binary32. Matrices are column-major.
 
 | Record | Bytes | Contents |
 |---|---:|---|
@@ -519,14 +519,14 @@ Later packets leave out the surface and the meshes. New geometry, a new texture 
 - For light, call `SceneEncodeMeshFrameWithShaderV2` with `scene3d.SceneMeshLitShader()` as its last argument, or with your own WGSL that has the same bindings and entry points.
 - The canvas format must be `bgra8unorm`, which is the default of the player.
 
-[`x/testdata/scene3d_mesh/main.kd`](../x/testdata/scene3d_mesh/main.kd) shows a complete snapshot with three meshes, blending and a texture.
+[`stdlib/testdata/scene3d_mesh/main.kd`](../stdlib/testdata/scene3d_mesh/main.kd) shows a complete snapshot with three meshes, blending and a texture.
 
 ### Change how many instances draw
 
 A mesh draws all its rows at the start of an epoch. `ScenePutMeshDrawCount(packet, p, object, count)` draws only the first `count` rows. Zero hides the mesh. The count stays until the next count or the next epoch.
 
 ```kuda
-import x.scene3d
+import std.scene3d
 
 // Set the number of visible rows of one object in a scene of three objects.
 func DrawCount(mut b: []mut u8, id: u64, epoch: u32, object: u32, count: u32) -> usize {
@@ -630,6 +630,6 @@ Files in Kuda Markup (`.kdm`) build again, but only to functions that write HTML
 ## See also
 
 - [SPEC.md](SPEC.md): the language, its types and its targets.
-- [PACKAGES_AND_STDLIB.md](PACKAGES_AND_STDLIB.md): the libraries, among them `std.http` and `x.web`.
+- [PACKAGES_AND_STDLIB.md](PACKAGES_AND_STDLIB.md): the libraries, among them `std.http` and `std.web`.
 - [TYPEFACES_AND_FONTS.md](TYPEFACES_AND_FONTS.md): fonts for pages and scenes.
 - [MULTIPLATFORM_AND_CONCURRENCY.md](MULTIPLATFORM_AND_CONCURRENCY.md): build a server for another platform.

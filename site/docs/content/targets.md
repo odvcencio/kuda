@@ -127,12 +127,12 @@ console.log(Sum(1024, 4));
 
 In a page, read the file with `fetch` and use the same three lines. Functions can use numbers, lists, structs with methods, constants and variables of the package, and functions of `std.math` such as `math.sqrt` and `math.sin`. The build refuses a few of these, such as `math.log`, `math.pow` and `math.tanh`. They cannot use values of the type `str`, tuples, closures, vectors such as `Vec<f32, 4>`, or anything that needs a capability.
 
-A folder with several files builds in the same way. A folder can also use functions of `std.text` and `x.web` that only compute. Save this as `page/escape.kd`:
+A folder with several files builds in the same way. A folder can also use functions of `std.text` and `std.web` that only compute. Save this as `page/escape.kd`:
 
 ```kuda
 pkg page
 
-import x.web
+import std.web
 
 @export("escape")
 func Escape(out: []mut u8, text: []u8) -> usize {
