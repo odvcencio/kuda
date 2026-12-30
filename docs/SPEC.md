@@ -410,7 +410,7 @@ Not built yet: `i128`, `u128`, `Fid`, `Idx<T>` and `Arena` as the type of a para
 
 **Conversions.** An integer widens on its own when every value fits. An `f32` becomes an `f64`, and an integer becomes a float, on its own too; a large integer is then rounded. Every other conversion needs `as` (`KD2402`). A cast to a smaller integer keeps the low bits. A cast from a float drops the fraction and stops at the limits of the target type, and a NaN becomes 0.
 
-**Arithmetic.** Integers wrap around on overflow. A division by zero stops the program with status 70. Integer division drops the fraction, so `-7 / 2` is `-3`. A shift uses its count modulo the width of the type. `==` compares text and bytes by content.
+**Arithmetic.** Integers wrap around on overflow. A division of integers by zero stops the program with status 70, also with `%`. A division of floats by zero gives an infinity or a NaN, and the program goes on. Integer division drops the fraction, so `-7 / 2` is `-3`. A shift uses its count modulo the width of the type. `==` compares text and bytes by content.
 
 #### Typed numeric expressions
 
@@ -1095,7 +1095,7 @@ An attribute stands before a declaration. The compiler ignores a name that it do
 | `@banked` | two copies of a package variable, see [the manual](../kudac/standalone/README.md#keep-two-copies-of-a-package-variable) | nothing |
 | `@export("name")` | the name of a function in a WebAssembly or browser module; in a Go file, `double_it` names the wrapper `DoubleIt` | nothing |
 
-**Contracts.** A condition can be quoted, which allows `&&` and `||`: `@requires("lo <= hi && x >= 0")`. `kuda verify` reports a division whose divisor can be zero with `COUNTEREXAMPLE`; `@requires(d != 0)` settles it. The program does not test a contract when it runs, and `kuda verify` does not prove `@ensures`. Use `guard` or `assert` where a wrong value must stop the work.
+**Contracts.** A condition can be quoted, which allows `&&` and `||`: `@requires("lo <= hi && x >= 0")`. `kuda verify` reports a division of integers whose divisor can be zero with `COUNTEREXAMPLE`; `@requires(d != 0)` settles it. It reports a division of floats when the divisor is known to be zero at that point, including `x / 0.0` and `x / d` inside `if d == 0.0`. If it does not know the type, as for a type parameter `T`, it reports `UNPROVEN`. The program does not test a contract when it runs, and `kuda verify` does not prove `@ensures`. Use `guard` or `assert` where a wrong value must stop the work.
 
 **Automatic derivatives.** `@grad` is accepted on a function. The function `name_grad` that it should add is not built yet.
 
