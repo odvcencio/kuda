@@ -13,15 +13,29 @@ The scene has 16,384 moving boxes and 256 rigs with 64 bones each. Each frame re
 
 Each tree node has two four-float rows. The first three lanes hold the bounds and the fourth carries the leaf ID or count. Initialization sets those fixed leaf values. Each frame updates all bounds, including those of rejected boxes, and refits the tree from the leaves to the root.
 
-Culling prepares the six camera planes once per frame. It computes motion and camera depth for four boxes at a time, then checks each box against three pairs of opposite planes. A box touching a plane remains visible. Only visible boxes write poses for the draw pass.
+Culling prepares the six camera planes once per frame. It computes motion and camera depth for eight boxes at a time, then checks each box against three pairs of opposite planes. A box touching a plane remains visible. Only visible boxes write poses for the draw pass.
 
-Skinning processes the same bone in four rigs at once. Each lane normalizes its quaternion and composes the bone with its parent, which has already been processed. The normal matrix uses the three cofactor columns and a shared reciprocal determinant for each lane. The timed pass writes both matrix buffers in the original rig order.
+Skinning processes the same bone in eight rigs at once. Each lane normalizes its quaternion and composes the bone with its parent, which has already been processed. Composition reuses each parent row across two columns. The normal matrix uses the three cofactor columns and a shared reciprocal determinant for each lane. The timed pass writes both matrix buffers in the original rig order.
 
 Material IDs already order draws by pass and pipeline. Initialization stores the fixed key fields for each instance. Each frame adds the current depth, reversing its order for transparent materials, and counts all three radix digits in one scan.
 
 The stable sort processes 11 bits, then 9, then 9. After the first pass the remaining 18 sort bits and the 14-bit instance ID fit in a 32-bit word. Culling emits IDs in ascending order, so tied draws keep that order throughout the sort.
 
 The JSON report gives frame times in nanoseconds for 500 frames after 30 warm-up frames. A separate 200-frame run measures the median time of each of the three kernels. The `@realtime` check on `Step` covers allocation and stack use. Frame times are measurements on the machine that ran the benchmark.
+
+## Run with AVX2
+
+On Linux amd64, select the host CPU to use eight lanes when AVX2 is available. Keep the generic build for distribution. It runs these batches as two four-lane groups.
+
+```sh
+dist/kuda build -O2 --cpu=native --seal=strict --facts -o dist/scene3d-native bench/scene3d/frame
+dist/kuda verify-receipt --require-facts --require-rt dist/scene3d-native
+dist/scene3d-native --check
+dist/scene3d-native
+dist/scene3d-native --snapshot all | sha256sum
+```
+
+Use the same CPU and alternate run order when comparing the two executables. Their snapshot hashes should match.
 
 ## Compare frames
 
