@@ -11,7 +11,9 @@ The [runner](run_scene_bench.kd) uses `dist/kuda` by default. Set `KUDA_BIN` to 
 
 The scene has 16,384 moving boxes and 256 rigs with 64 bones each. Each frame refits the bounding volume hierarchy, culls boxes outside the camera view, computes joint and normal matrices, sorts visible draws and packs 128 bytes of uniforms per draw. The benchmark measures CPU work through the last packed command. It issues no GPU calls.
 
-Two shortcuts depend on this scene. The bind poses contain only translations, so skinning can reuse the first three columns of each joint's world matrix. Material IDs already order draws by pass and pipeline, and culling emits instance IDs in ascending order. Four stable radix passes over material, depth and mesh preserve the instance ID as the tie-breaker.
+The tree topology stays fixed, so initialization records each node's first leaf ID and count. Each frame updates all bounding boxes and computes camera depth before culling. Joint transforms are affine, and the bind poses contain only translations. Skinning computes three rows per transform and reuses the basis columns for the normal matrix.
+
+Material IDs already order draws by pass and pipeline, and culling emits instance IDs in ascending order. Three stable 10-bit radix passes sort the 29 bits for material, depth and mesh while preserving the instance ID as the tie-breaker.
 
 The JSON report gives frame times in nanoseconds for 500 frames after 30 warm-up frames. A separate 200-frame run measures the median time of each of the three kernels. The `@realtime` check on `Step` covers allocation and stack use. Frame times are measurements on the machine that ran the benchmark.
 
