@@ -501,6 +501,9 @@ Stream virtual geometry from GPU feedback
    Run kuda run scripts/selena_serve -- reef/live.html reef/geometry.bin 8080
    and open the printed address. Drag to change which pages are resident.
    See docs/SELENA_GRAPHS.md for PackMeshPages, slot selection and retry.
+   On Apple Silicon, kuda run examples/selena/stream -- --exr flight.exr 24 8
+   saves frame 24 with eight shutter samples before grading. Use --exr-wide
+   for the million-instance scene. Supply a new filename.
 
 Shaders on the command line:
    kuda check paint.sel                 check a shader
