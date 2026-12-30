@@ -1836,20 +1836,44 @@ func newCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     return 0
 }
 
-// --- kuda explain <file.kd|directory> ---
-func tl_decl_uses_str(d: usize) -> str {
+// --- kuda explain [--caps] [--json] <file.kd|directory> ---
+var tl_cg_names: [64]str
+
+var tl_cg_name_count: usize
+
+var tl_cg_direct: [32768]u64
+
+var tl_cg_trans: [32768]u64
+
+var tl_cg_buf: [4096]u8
+
+func tl_decl_uses_start(d: usize) -> usize {
     let end = decls[d].body
     if end == 0 {
-        return ""
+        return 0
     }
     var i = decls[d].start
-    while i < end && tokens[i].word != "uses" {
+    var depth: usize = 0
+    while i < end {
+        let w = tokens[i].word
+        if w == "(" || w == "[" || w == "{" {
+            depth += 1
+        } else if (w == ")" || w == "]" || w == "}") && depth > 0 {
+            depth -= 1
+        } else if depth == 0 && w == "uses" && i + 1 < end && tokens[i + 1].word == "/" {
+            return i + 1
+        }
         i += 1
     }
-    if i >= end {
-        return ""
+    return 0
+}
+
+func tl_decl_uses_into(d: usize, mut dst: []mut u8) -> usize {
+    let end = decls[d].body
+    var i = tl_decl_uses_start(d)
+    if i == 0 {
+        return 0
     }
-    i += 1
     var n: usize = 0
     while i < end {
         let w = tokens[i].word
@@ -1857,21 +1881,568 @@ func tl_decl_uses_str(d: usize) -> str {
             break
         }
         if w == "," {
-            n = tl_put(tl_buf, n, ", ")
+            n = tl_put(dst, n, ", ")
         } else {
-            n = tl_put(tl_buf, n, w)
+            n = tl_put(dst, n, w)
         }
         i += 1
     }
+    return n
+}
+
+func tl_decl_uses_str(d: usize) -> str {
+    let n = tl_decl_uses_into(d, tl_buf)
     return tl_buf[0..n].as_str()
 }
 
-func explainCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    if os.argc() != 3 {
-        return usageOf(cmd)
+func tl_cg_intern(capName: str) -> usize {
+    for i in 0..tl_cg_name_count {
+        if tl_cg_names[i] == capName {
+            return i
+        }
     }
-    let path = os.argv(2)
-    if path == "" || path.starts_with("-") {
+    if tl_cg_name_count >= 64 {
+        problem("too many distinct uses entries for the capability graph")
+        return 64
+    }
+    let idx = tl_cg_name_count
+    tl_cg_names[idx] = capName
+    tl_cg_name_count += 1
+    return idx
+}
+
+func tl_intern_str_slice(s: str) -> str {
+    let start = written
+    appendText(s)
+    return spellings[start..written].as_str()
+}
+
+func tl_decl_uses_bits(d: usize) -> u64 {
+    let end = decls[d].body
+    var i = tl_decl_uses_start(d)
+    if i == 0 {
+        return 0u64
+    }
+    var bits: u64 = 0u64
+    while i < end {
+        if tokens[i].word == "{" || tokens[i].word == ";" {
+            break
+        }
+        var n: usize = 0
+        while i < end && tokens[i].word != "," && tokens[i].word != "{" && tokens[i].word != ";" {
+            n = tl_put(tl_cg_buf, n, tokens[i].word)
+            i += 1
+        }
+        if n > 0 {
+            let capName = tl_cg_buf[0..n].as_str()
+            var idx: usize = 64
+            for k in 0..tl_cg_name_count {
+                if tl_cg_names[k] == capName {
+                    idx = k
+                    break
+                }
+            }
+            if idx == 64 {
+                idx = tl_cg_intern(tl_intern_str_slice(capName))
+            }
+            if idx < 64 {
+                bits |= 1u64 << (idx as u64)
+            }
+        }
+        if i < end && tokens[i].word == "," {
+            i += 1
+        }
+    }
+    return bits
+}
+
+func tl_build_cap_graph() {
+    tl_cg_name_count = 0
+    for f in 1..nfunc + 1 {
+        let d = funcs[f].decl
+        let b = tl_decl_uses_bits(d)
+        tl_cg_direct[f] = b
+        tl_cg_trans[f] = b
+        // The source row can omit effects inherited from an unannotated
+        // helper. Include the actual built-ins seen by the native checker.
+        if decls[d].ns == root {
+            for i in 0..rightCount {
+                if rights[i].operation && inSet(needed, f, i) {
+                    let bit = tl_cg_intern(rightText(i))
+                    tl_cg_trans[f] |= 1u64 << (bit as u64)
+                }
+            }
+        }
+    }
+    if rightsLost {
+        problem("too many distinct rights for the capability graph")
+    }
+    var changed = true
+    while changed {
+        changed = false
+        var f = nfunc
+        while f >= 1 {
+            var next = tl_cg_trans[f]
+            for j in stackStart[f]..stackEnd[f] {
+                let target = linkTo[j]
+                if target >= 1 && target <= nfunc {
+                    next |= tl_cg_trans[target]
+                }
+            }
+            if next != tl_cg_trans[f] {
+                tl_cg_trans[f] = next
+                changed = true
+            }
+            f -= 1
+        }
+    }
+}
+
+func tl_func_name_str(f: usize) -> str {
+    factSize = 0
+    putName(f)
+    return factText[0..factSize].as_str()
+}
+
+func tl_print_bits_text(bits: u64) uses /io/stdout:wo {
+    var first = true
+    for i in 0..tl_cg_name_count {
+        if (bits & (1u64 << (i as u64))) == 0u64 {
+            continue
+        }
+        if !first {
+            print(", ")
+        }
+        first = false
+        print("{}", tl_cg_names[i])
+    }
+    if first {
+        print("(none)")
+    }
+}
+
+func tl_print_bits_json(bits: u64) uses /io/stdout:wo {
+    print("[")
+    var first = true
+    for i in 0..tl_cg_name_count {
+        if (bits & (1u64 << (i as u64))) == 0u64 {
+            continue
+        }
+        if !first {
+            print(",")
+        }
+        first = false
+        tl_print_json_str(tl_cg_names[i])
+    }
+    print("]")
+}
+
+func tl_print_syscalls_json(set: usize) uses /io/stdout:wo {
+    print("[")
+    var first = true
+    if darwin {
+        for i in 0..importCount {
+            if i >= 61 || (set & (1 << i)) == 0 {
+                continue
+            }
+            if !first {
+                print(",")
+            }
+            first = false
+            tl_print_json_str(importName[i])
+        }
+    } else {
+        for i in 0..CallLimit {
+            if (set & callBits[i]) == 0 {
+                continue
+            }
+            if !first {
+                print(",")
+            }
+            first = false
+            tl_print_json_str(callName(i))
+        }
+    }
+    print("]")
+}
+
+func tl_print_cap_schemas_text() uses /io/stdout:wo {
+    println("cap schemas:")
+    var found: usize = 0
+    for u in 1..unitCount + 1 {
+        if trusted[u] || module[u] != root {
+            continue
+        }
+        var depth: usize = 0
+        var i = first[u]
+        while i <= last[u] {
+            let w = tokens[i].word
+            if tokens[i].kind < 3 && w == "{" {
+                depth += 1
+            } else if tokens[i].kind < 3 && w == "}" {
+                if depth > 0 {
+                    depth -= 1
+                }
+            } else if depth == 0 && tokens[i].kind == 1 && w == "cap" && i + 4 <= last[u] {
+                let sname = tokens[i + 1].word
+                if tokens[i + 2].word == "at" && tokens[i + 3].kind == 3 && tokens[i + 4].word == "{" {
+                    let mount = tokens[i + 3].word
+                    let close = tokens[i + 4].mate
+                    if close > i + 4 && close <= last[u] {
+                        println("  cap {} at \"{}\":", sname, mount)
+                        var p = i + 5
+                        while p < close {
+                            let ek = tokens[p].word
+                            if (ek == "file" || ek == "dir") && p + 4 < close && tokens[p + 1].kind == 3 && tokens[p + 2].word == ":" {
+                                let epath = tokens[p + 1].word
+                                let emode = tokens[p + 3].word
+                                p += 4
+                                var tn: usize = 0
+                                while p < close && tokens[p].word != "," && tokens[p].word != ";" {
+                                    if tn > 0 && tokens[p].word != "[" && tokens[p].word != "]" && tl_cg_buf[tn - 1] != 93u8 && tl_cg_buf[tn - 1] != 32u8 {
+                                        tn = tl_put(tl_cg_buf, tn, " ")
+                                    }
+                                    tn = tl_put(tl_cg_buf, tn, tokens[p].word)
+                                    if tokens[p].word == "mut" {
+                                        tn = tl_put(tl_cg_buf, tn, " ")
+                                    }
+                                    p += 1
+                                }
+                                println("    {} \"{}\": {} {}", ek, epath, emode, tl_cg_buf[0..tn].as_str())
+                                if p < close && (tokens[p].word == "," || tokens[p].word == ";") {
+                                    p += 1
+                                }
+                            } else {
+                                p += 1
+                            }
+                        }
+                        found += 1
+                        i = close + 1
+                        continue
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    if found == 0 {
+        println("  (none declared)")
+    }
+}
+
+func tl_print_cap_schemas_json() uses /io/stdout:wo {
+    print("[")
+    var firstSchema = true
+    for u in 1..unitCount + 1 {
+        if trusted[u] || module[u] != root {
+            continue
+        }
+        var depth: usize = 0
+        var i = first[u]
+        while i <= last[u] {
+            let w = tokens[i].word
+            if tokens[i].kind < 3 && w == "{" {
+                depth += 1
+            } else if tokens[i].kind < 3 && w == "}" {
+                if depth > 0 {
+                    depth -= 1
+                }
+            } else if depth == 0 && tokens[i].kind == 1 && w == "cap" && i + 4 <= last[u] {
+                let sname = tokens[i + 1].word
+                if tokens[i + 2].word == "at" && tokens[i + 3].kind == 3 && tokens[i + 4].word == "{" {
+                    let mount = tokens[i + 3].word
+                    let close = tokens[i + 4].mate
+                    if close > i + 4 && close <= last[u] {
+                        if !firstSchema {
+                            print(",")
+                        }
+                        firstSchema = false
+                        print("{\"name\":")
+                        tl_print_json_str(sname)
+                        print(",\"mount\":")
+                        tl_print_json_str(mount)
+                        print(",\"entries\":[")
+                        var firstEntry = true
+                        var p = i + 5
+                        while p < close {
+                            let ek = tokens[p].word
+                            if (ek == "file" || ek == "dir") && p + 4 < close && tokens[p + 1].kind == 3 && tokens[p + 2].word == ":" {
+                                let epath = tokens[p + 1].word
+                                let emode = tokens[p + 3].word
+                                p += 4
+                                var tn: usize = 0
+                                while p < close && tokens[p].word != "," && tokens[p].word != ";" {
+                                    if tn > 0 && tokens[p].word != "[" && tokens[p].word != "]" && tl_cg_buf[tn - 1] != 93u8 && tl_cg_buf[tn - 1] != 32u8 {
+                                        tn = tl_put(tl_cg_buf, tn, " ")
+                                    }
+                                    tn = tl_put(tl_cg_buf, tn, tokens[p].word)
+                                    if tokens[p].word == "mut" {
+                                        tn = tl_put(tl_cg_buf, tn, " ")
+                                    }
+                                    p += 1
+                                }
+                                if !firstEntry {
+                                    print(",")
+                                }
+                                firstEntry = false
+                                print("{\"kind\":")
+                                tl_print_json_str(ek)
+                                print(",\"path\":")
+                                tl_print_json_str(epath)
+                                print(",\"mode\":")
+                                tl_print_json_str(emode)
+                                print(",\"type\":")
+                                tl_print_json_str(tl_cg_buf[0..tn].as_str())
+                                print("}")
+                                if p < close && (tokens[p].word == "," || tokens[p].word == ";") {
+                                    p += 1
+                                }
+                            } else {
+                                p += 1
+                            }
+                        }
+                        print("]}")
+                        i = close + 1
+                        continue
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    print("]")
+}
+
+func tl_print_explain_caps_text(path: str) uses /io/stdout:wo {
+    tl_build_cap_graph()
+    println("package: {} ({})", tokens[packages[root]].word, path)
+    println("")
+    println("capabilities:")
+    var capCount: usize = 0
+    for d in 1..ndecl + 1 {
+        if decls[d].ns != root || decls[d].kind != Function {
+            continue
+        }
+        let u = tl_decl_uses_str(d)
+        if u != "" {
+            println("  func {}: uses {}", tokens[decls[d].name].word, u)
+            capCount += 1
+        }
+    }
+    if capCount == 0 {
+        println("  (none declared)")
+    }
+    println("")
+    tl_print_cap_schemas_text()
+    println("")
+    println("call graph:")
+    var fnCount: usize = 0
+    for f in 1..nfunc + 1 {
+        let d = funcs[f].decl
+        if decls[d].ns != root || decls[d].kind != Function {
+            continue
+        }
+        let name = tl_func_name_str(f)
+        print("  {}: direct=", name)
+        tl_print_bits_text(tl_cg_direct[f])
+        print(" transitive=")
+        tl_print_bits_text(tl_cg_trans[f])
+        print(" calls=[")
+        var firstCallee = true
+        for j in stackStart[f]..stackEnd[f] {
+            let target = linkTo[j]
+            if target < 1 || target > nfunc {
+                continue
+            }
+            var dup = false
+            for k in stackStart[f]..j {
+                if linkTo[k] == target {
+                    dup = true
+                    break
+                }
+            }
+            if dup {
+                continue
+            }
+            let td = funcs[target].decl
+            if decls[td].ns != root && tl_cg_trans[target] == 0u64 {
+                continue
+            }
+            if !firstCallee {
+                print(", ")
+            }
+            firstCallee = false
+            print("{}", tl_func_name_str(target))
+        }
+        print("] syscalls=[")
+        factSize = 0
+        putCalls(normalCalls(f), 64, false)
+        print("{}", factText[0..factSize].as_str())
+        println("]")
+        fnCount += 1
+    }
+    if fnCount == 0 {
+        println("  (no compiled functions)")
+    }
+}
+
+func tl_print_explain_json(path: str, showCaps: bool) uses /io/stdout:wo {
+    tl_build_cap_graph()
+    print("{\"package\":")
+    tl_print_json_str(tokens[packages[root]].word)
+    print(",\"path\":")
+    tl_print_json_str(path)
+    print(",\"capabilities\":[")
+    var firstCap = true
+    for d in 1..ndecl + 1 {
+        if decls[d].ns != root || decls[d].kind != Function {
+            continue
+        }
+        let bits = tl_decl_uses_bits(d)
+        if bits == 0u64 {
+            continue
+        }
+        if !firstCap {
+            print(",")
+        }
+        firstCap = false
+        print("{\"function\":")
+        tl_print_json_str(tokens[decls[d].name].word)
+        print(",\"uses\":")
+        tl_print_bits_json(bits)
+        print("}")
+    }
+    print("],\"cap_schemas\":")
+    tl_print_cap_schemas_json()
+    print(",\"call_graph\":[")
+    var firstFn = true
+    for f in 1..nfunc + 1 {
+        let d = funcs[f].decl
+        if decls[d].ns != root || decls[d].kind != Function {
+            continue
+        }
+        if !firstFn {
+            print(",")
+        }
+        firstFn = false
+        print("{\"function\":")
+        tl_print_json_str(tl_func_name_str(f))
+        print(",\"declared_uses\":")
+        tl_print_bits_json(tl_cg_direct[f])
+        print(",\"transitive_uses\":")
+        tl_print_bits_json(tl_cg_trans[f])
+        print(",\"callees\":[")
+        var firstCallee = true
+        for j in stackStart[f]..stackEnd[f] {
+            let target = linkTo[j]
+            if target < 1 || target > nfunc {
+                continue
+            }
+            var dup = false
+            for k in stackStart[f]..j {
+                if linkTo[k] == target {
+                    dup = true
+                    break
+                }
+            }
+            if dup {
+                continue
+            }
+            let td = funcs[target].decl
+            if decls[td].ns != root && tl_cg_trans[target] == 0u64 {
+                continue
+            }
+            if !firstCallee {
+                print(",")
+            }
+            firstCallee = false
+            tl_print_json_str(tl_func_name_str(target))
+        }
+        print("],\"syscalls\":")
+        tl_print_syscalls_json(normalCalls(f))
+        print("}")
+    }
+    print("]")
+    if !showCaps {
+        print(",\"layouts\":[")
+        var firstLayout = true
+        for d in 1..ndecl + 1 {
+            if decls[d].ns != root || decls[d].kind != Record || decls[d].start != 0 {
+                continue
+            }
+            let t = decls[d].ty
+            if types[t].alignment == 0 {
+                layout(d, t)
+            }
+            if !firstLayout {
+                print(",")
+            }
+            firstLayout = false
+            print("{\"name\":")
+            tl_print_json_str(tokens[decls[d].name].word)
+            print(",\"size\":{},\"align\":{},\"fields\":[", types[t].size, types[t].alignment)
+            var firstField = true
+            for m in types[t].first..types[t].first + types[t].fields {
+                let ft = members[m].ty
+                if !firstField {
+                    print(",")
+                }
+                firstField = false
+                print("{\"offset\":{},\"name\":", members[m].offset)
+                tl_print_json_str(tokens[members[m].name].word)
+                print(",\"type\":")
+                tl_print_json_str(typeName(ft))
+                print(",\"size\":{}}", types[ft].size)
+            }
+            print("]}")
+        }
+        print("],\"functions\":[")
+        let n = rankFunctions("")
+        for i in 0..n {
+            if i > 0 {
+                print(",")
+            }
+            let f = ranked[i]
+            print("{\"name\":")
+            tl_print_json_str(tl_func_name_str(f))
+            print(",\"code\":{},\"frame\":{},\"stack\":", facts[f].code, ownBytes(f))
+            if facts[f].stack != Unbounded {
+                print("{}", facts[f].stack)
+            } else {
+                print("\"unbounded\"")
+            }
+            print(",\"callees\":{},\"checks\":{},\"loops\":{},\"arena\":", facts[f].callees, checkCount(f), facts[f].loops)
+            if (facts[f].reach & ArenaBit) != 0 {
+                print("true")
+            } else {
+                print("false")
+            }
+            print(",\"syscalls\":")
+            tl_print_syscalls_json(normalCalls(f))
+            print("}")
+        }
+        print("]")
+    }
+    println("}")
+}
+
+func explainCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var showCaps = false
+    var showJson = false
+    var path = ""
+    for i in 2..os.argc() {
+        let a = os.argv(i)
+        if a == "--caps" {
+            showCaps = true
+        } else if a == "--json" {
+            showJson = true
+        } else if a == "" || a.starts_with("-") || path != "" {
+            return usageOf(cmd)
+        } else {
+            path = a
+        }
+    }
+    if path == "" {
         return usageOf(cmd)
     }
     if !fs.exists(path) {
@@ -1881,6 +2452,7 @@ func explainCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo
     facting = true
     factsOnly = true
     dryBuild = true
+    ctNoExpand = true
     choosePart(commandPath(path), false)
     if !loadProgram(path) {
         mixedNote()
@@ -1890,6 +2462,14 @@ func explainCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo
     compile()
     if programLast == 0 {
         compileRest(0)
+    }
+    if showJson {
+        tl_print_explain_json(path, showCaps)
+        return 0
+    }
+    if showCaps {
+        tl_print_explain_caps_text(path)
+        return 0
     }
     println("package: {} ({})", tokens[packages[root]].word, path)
     println("")
@@ -1932,16 +2512,576 @@ func explainCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo
     println("")
     println("functions:")
     let n = rankFunctions("")
+    for i in 0..n {
+        let f = ranked[i]
+        factSize = 0
+        putName(f)
+        print("  {}: code={} B, frame={} B, stack=", factText[0..factSize].as_str(), facts[f].code, ownBytes(f))
+        if facts[f].stack != Unbounded {
+            print("{} B", facts[f].stack)
+        } else {
+            print("unbounded")
+        }
+        print(", callees={}, checks={}, loops={}", facts[f].callees, checkCount(f), facts[f].loops)
+        if (facts[f].reach & ArenaBit) != 0 {
+            print(", arena")
+        }
+        factSize = 0
+        putCalls(normalCalls(f), 64, false)
+        let sc = factText[0..factSize].as_str()
+        if sc != "" {
+            print(", syscalls={}", sc)
+        }
+        println("")
+    }
     if n == 0 {
         println("  (no compiled functions)")
-    } else {
-        factSize = 0
-        factsTable(n)
-        if programLast != 0 {
-            factsSummary()
-        }
-        print("{}", factText[0..factSize].as_str())
     }
+    return 0
+}
+
+// --- kuda acid [--json] <file.kd>:<line> ---
+func tl_acid_strip_dot_slash(s: str) -> str {
+    if s.len >= 2 && s[0] == 46u8 && s[1] == ByteSlash {
+        return str.slice(s, 2, s.len)
+    }
+    return s
+}
+
+func tl_acid_basename(s: str) -> str {
+    var i = s.len
+    while i > 0 {
+        i -= 1
+        if s[i] == ByteSlash {
+            return str.slice(s, i + 1, s.len)
+        }
+    }
+    return s
+}
+
+func tl_acid_parse_spec(spec: str, outPath: &mut str, outLine: &mut usize) -> bool {
+    var colon: usize = spec.len
+    var i = spec.len
+    while i > 0 {
+        i -= 1
+        if spec[i] == ByteColon {
+            colon = i
+            break
+        }
+    }
+    if colon == 0 || colon >= spec.len - 1 {
+        return false
+    }
+    let filePart = str.slice(spec, 0, colon)
+    let linePart = str.slice(spec, colon + 1, spec.len)
+    var lineNum: usize = 0
+    for k in 0..linePart.len {
+        let ch = linePart[k]
+        if ch < 48u8 || ch > 57u8 {
+            return false
+        }
+        let d = (ch - 48u8) as usize
+        if lineNum > (10000000 - d) / 10 {
+            return false
+        }
+        lineNum = lineNum * 10 + d
+    }
+    if lineNum == 0 {
+        return false
+    }
+    * outPath = filePart
+    * outLine = lineNum
+    return true
+}
+
+func tl_acid_pkg_of_bytes(data: []u8) -> str {
+    var i: usize = 0
+    while i < data.len {
+        while i < data.len && (data[i] == 32u8 || data[i] == 9u8 || data[i] == 13u8 || data[i] == 10u8) {
+            i += 1
+        }
+        if i + 1 < data.len && data[i] == ByteSlash && data[i + 1] == ByteSlash {
+            while i < data.len && data[i] != 10u8 {
+                i += 1
+            }
+            continue
+        }
+        if i + 1 < data.len && data[i] == 35u8 && data[i + 1] == 33u8 {
+            while i < data.len && data[i] != 10u8 {
+                i += 1
+            }
+            continue
+        }
+        if i + 4 <= data.len && data[i] == 112u8 && data[i + 1] == 107u8 && data[i + 2] == 103u8 && (data[i + 3] == 32u8 || data[i + 3] == 9u8) {
+            var p = i + 3
+            while p < data.len && (data[p] == 32u8 || data[p] == 9u8) {
+                p += 1
+            }
+            let st = p
+            while p < data.len && data[p] > 32u8 && data[p] != 59u8 {
+                p += 1
+            }
+            return data[st..p].as_str()
+        }
+        return ""
+    }
+    return ""
+}
+
+func tl_acid_has_main_chunk(data: []u8, atStart: bool) -> bool {
+    var i: usize = 0
+    while i + 10 <= data.len {
+        if (atStart && i == 0) || (i > 0 && data[i - 1] == 10u8) {
+            if data[i] == 102u8 && data[i + 1] == 117u8 && data[i + 2] == 110u8 && data[i + 3] == 99u8 && data[i + 4] == 32u8 && data[i + 5] == 109u8 && data[i + 6] == 97u8 && data[i + 7] == 105u8 && data[i + 8] == 110u8 && (data[i + 9] == 40u8 || data[i + 9] == 32u8) {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+func tl_acid_load_target(filePath: str) -> str uses /fs:rw {
+    var dir = parent(filePath)
+    if dir == "" {
+        dir = "."
+    }
+    if dir == filePath {
+        return filePath
+    }
+    var listBuf: [65536]u8
+    let listed = fs.list(dir, listBuf)
+    if listed.err != 0 {
+        return filePath
+    }
+    var kdCount: usize = 0
+    var mainCount: usize = 0
+    var firstPkg: [128]u8
+    var firstPkgLen: usize = 0
+    var samePkg = true
+    var p: usize = 0
+    while p < listed.val {
+        if listed.val - p < 20 {
+            break
+        }
+        let width = (listBuf[p + 16] as usize) + (listBuf[p + 17] as usize) * 256
+        if width < 20 || width > listed.val - p {
+            break
+        }
+        let st = p + 19
+        var en = st
+        while en < p + width && listBuf[en] != 0 {
+            en += 1
+        }
+        let name = listBuf[st..en].as_str()
+        if listBuf[p + 18] == 8 && listBuf[st] != ByteDot && suffix(name, ".kd") && !suffix(name, "_test.kd") {
+            kdCount += 1
+            let fullPath = join(dir, "/", name)
+            let fd = fs.open_ro(fullPath)
+            if fd.err == 0 {
+                var fileBuf: [16384]u8
+                var off: usize = 0
+                var carry: usize = 0
+                var sawPkg = false
+                var foundMain = false
+                while true {
+                    let r = fs.pread(fd.val, off, fileBuf[carry..fileBuf.len])
+                    if r.err != 0 {
+                        samePkg = false
+                        break
+                    }
+                    if r.val == 0 {
+                        break
+                    }
+                    let total = carry + r.val
+                    if !sawPkg {
+                        sawPkg = true
+                        let pkgName = tl_acid_pkg_of_bytes(fileBuf[0..total])
+                        if pkgName == "" {
+                            samePkg = false
+                        } else if firstPkgLen == 0 {
+                            var copyLen = pkgName.len
+                            if copyLen > firstPkg.len {
+                                copyLen = firstPkg.len
+                            }
+                            for k in 0..copyLen {
+                                firstPkg[k] = pkgName[k]
+                            }
+                            firstPkgLen = copyLen
+                        } else if firstPkg[0..firstPkgLen].as_str() != pkgName {
+                            samePkg = false
+                        }
+                    }
+                    if !foundMain && tl_acid_has_main_chunk(fileBuf[0..total], off == 0) {
+                        foundMain = true
+                    }
+                    if foundMain && sawPkg {
+                        break
+                    }
+                    off += r.val
+                    if total >= 11 {
+                        carry = 11
+                        for k in 0..11 {
+                            fileBuf[k] = fileBuf[total - 11 + k]
+                        }
+                    } else {
+                        carry = total
+                    }
+                }
+                if foundMain {
+                    mainCount += 1
+                }
+                fs.close(fd.val)
+            } else {
+                samePkg = false
+            }
+        }
+        p += width
+    }
+    if kdCount > 1 && samePkg && mainCount <= 1 {
+        return dir
+    }
+    return filePath
+}
+
+func tl_acid_find_unit(filePath: str) -> usize {
+    let want = tl_acid_strip_dot_slash(filePath)
+    for u in 1..unitCount + 1 {
+        if trusted[u] || module[u] != root {
+            continue
+        }
+        if tl_acid_strip_dot_slash(unitName[u]) == want {
+            return u
+        }
+    }
+    let base = tl_acid_basename(want)
+    var matchUnit: usize = 0
+    var matchCount: usize = 0
+    for u in 1..unitCount + 1 {
+        if trusted[u] || module[u] != root {
+            continue
+        }
+        if tl_acid_basename(unitName[u]) == base {
+            matchUnit = u
+            matchCount += 1
+        }
+    }
+    if matchCount == 1 {
+        return matchUnit
+    }
+    return 0
+}
+
+func tl_acid_find_decl(targetUnit: usize, lineNum: usize, outStart: &mut usize, outEnd: &mut usize) -> usize {
+    var bestDecl: usize = 0
+    var bestSpan: usize = 100000000
+    for d in 1..ndecl + 1 {
+        if decls[d].ns != root || decls[d].kind != Function {
+            continue
+        }
+        let u = tokens[decls[d].name].unit
+        if targetUnit != 0 && u != targetUnit {
+            continue
+        }
+        var stTok = decls[d].start
+        if stTok == 0 {
+            stTok = decls[d].name
+        }
+        let stLine = tokens[stTok].line
+        var enLine = stLine
+        if decls[d].body != 0 && tokens[decls[d].body].mate > decls[d].body {
+            enLine = tokens[tokens[decls[d].body].mate].line
+        }
+        if stLine <= lineNum && lineNum <= enLine {
+            let span = enLine - stLine
+            if span < bestSpan {
+                bestSpan = span
+                bestDecl = d
+                * outStart = stLine
+                * outEnd = enLine
+            }
+        }
+    }
+    return bestDecl
+}
+
+func tl_acid_find_func(d: usize) -> usize {
+    if d == 0 {
+        return 0
+    }
+    for f in 1..nfunc + 1 {
+        if funcs[f].decl == d {
+            return f
+        }
+    }
+    return 0
+}
+
+func tl_acid_print_rfork_scopes(d: usize, asJson: bool) uses /io/stdout:wo {
+    if asJson {
+        print("[")
+    } else {
+        println("rfork scopes:")
+    }
+    var found: usize = 0
+    if d != 0 && decls[d].body != 0 && tokens[decls[d].body].mate > decls[d].body {
+        let close = tokens[decls[d].body].mate
+        var i = decls[d].body
+        while i < close {
+            if tokens[i].kind == 1 && tokens[i].word == "rfork" && i + 1 < close && tokens[i + 1].word == "(" {
+                let mClose = tokens[i + 1].mate
+                if mClose > i + 1 && mClose <= close {
+                    var n: usize = 0
+                    var p = i + 2
+                    while p < mClose {
+                        let w = tokens[p].word
+                        if w == "|" || w == "&" || w == "^" {
+                            n = tl_put(tl_cg_buf, n, " ")
+                            n = tl_put(tl_cg_buf, n, w)
+                            n = tl_put(tl_cg_buf, n, " ")
+                        } else {
+                            n = tl_put(tl_cg_buf, n, w)
+                        }
+                        p += 1
+                    }
+                    let maskStr = tl_cg_buf[0..n].as_str()
+                    let ln = tokens[i].line
+                    if asJson {
+                        if found > 0 {
+                            print(",")
+                        }
+                        print("{\"line\":{},\"mask\":", ln)
+                        tl_print_json_str(maskStr)
+                        print("}")
+                    } else {
+                        println("  line {}: rfork({})", ln, maskStr)
+                    }
+                    found += 1
+                    i = mClose + 1
+                    continue
+                }
+            }
+            i += 1
+        }
+    }
+    if asJson {
+        print("]")
+    } else if found == 0 {
+        println("  (none)")
+    }
+}
+
+func tl_acid_print_callers(fnIdx: usize, asJson: bool) uses /io/stdout:wo {
+    if asJson {
+        print("[")
+    } else {
+        print("callers: ")
+    }
+    var firstCaller = true
+    if fnIdx != 0 {
+        for c in 1..nfunc + 1 {
+            let cd = funcs[c].decl
+            if decls[cd].ns != root || decls[cd].kind != Function {
+                continue
+            }
+            var calls = false
+            for j in stackStart[c]..stackEnd[c] {
+                if linkTo[j] == fnIdx {
+                    calls = true
+                    break
+                }
+            }
+            if !calls {
+                continue
+            }
+            if !firstCaller {
+                if asJson {
+                    print(",")
+                } else {
+                    print(", ")
+                }
+            }
+            firstCaller = false
+            if asJson {
+                tl_print_json_str(tl_func_name_str(c))
+            } else {
+                print("{}", tl_func_name_str(c))
+            }
+        }
+    }
+    if asJson {
+        print("]")
+    } else if firstCaller {
+        println("(none)")
+    } else {
+        println("")
+    }
+}
+
+func tl_acid_print_callees(fnIdx: usize, asJson: bool) uses /io/stdout:wo {
+    if asJson {
+        print("[")
+    } else {
+        print("callees: ")
+    }
+    var firstCallee = true
+    if fnIdx != 0 {
+        for j in stackStart[fnIdx]..stackEnd[fnIdx] {
+            let target = linkTo[j]
+            if target < 1 || target > nfunc {
+                continue
+            }
+            var dup = false
+            for k in stackStart[fnIdx]..j {
+                if linkTo[k] == target {
+                    dup = true
+                    break
+                }
+            }
+            if dup {
+                continue
+            }
+            let td = funcs[target].decl
+            if decls[td].ns != root && tl_cg_trans[target] == 0u64 {
+                continue
+            }
+            if !firstCallee {
+                if asJson {
+                    print(",")
+                } else {
+                    print(", ")
+                }
+            }
+            firstCallee = false
+            if asJson {
+                tl_print_json_str(tl_func_name_str(target))
+            } else {
+                print("{}", tl_func_name_str(target))
+            }
+        }
+    }
+    if asJson {
+        print("]")
+    } else if firstCallee {
+        println("(none)")
+    } else {
+        println("")
+    }
+}
+
+func acidCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var showJson = false
+    var spec = ""
+    for i in 2..os.argc() {
+        let a = os.argv(i)
+        if a == "--json" {
+            showJson = true
+        } else if a == "" || a.starts_with("-") || spec != "" {
+            return usageOf(cmd)
+        } else {
+            spec = a
+        }
+    }
+    if spec == "" {
+        return usageOf(cmd)
+    }
+    var filePath = ""
+    var lineNum: usize = 0
+    if !tl_acid_parse_spec(spec, &mut filePath, &mut lineNum) {
+        eprintln("kuda acid: expected <file.kd>:<line>, got \"{}\"", spec)
+        return 2
+    }
+    if !fs.exists(filePath) {
+        eprintln("kuda acid: {} does not exist", filePath)
+        return 2
+    }
+    let loadTarget = tl_acid_load_target(filePath)
+    facting = true
+    factsOnly = true
+    dryBuild = true
+    ctNoExpand = true
+    if !loadProgram(loadTarget) {
+        return 2
+    }
+    compile()
+    if programLast == 0 {
+        compileRest(0)
+    }
+    tl_build_cap_graph()
+    let targetUnit = tl_acid_find_unit(filePath)
+    var startLine: usize = 0
+    var endLine: usize = 0
+    let declIdx = tl_acid_find_decl(targetUnit, lineNum, &mut startLine, &mut endLine)
+    let fnIdx = tl_acid_find_func(declIdx)
+    var fnName = ""
+    var declUsesBits: u64 = 0u64
+    var transUsesBits: u64 = 0u64
+    if declIdx != 0 {
+        if fnIdx != 0 {
+            fnName = tl_func_name_str(fnIdx)
+            declUsesBits = tl_cg_direct[fnIdx]
+            transUsesBits = tl_cg_trans[fnIdx]
+        } else {
+            fnName = tokens[decls[declIdx].name].word
+            declUsesBits = tl_decl_uses_bits(declIdx)
+            transUsesBits = declUsesBits
+        }
+    }
+    if showJson {
+        print("{\"file\":")
+        tl_print_json_str(filePath)
+        print(",\"line\":{},\"package\":", lineNum)
+        tl_print_json_str(tokens[packages[root]].word)
+        print(",\"function\":")
+        tl_print_json_str(fnName)
+        print(",\"start_line\":{},\"end_line\":{},\"declared_uses\":", startLine, endLine)
+        tl_print_bits_json(declUsesBits)
+        print(",\"transitive_uses\":")
+        tl_print_bits_json(transUsesBits)
+        print(",\"callers\":")
+        tl_acid_print_callers(fnIdx, true)
+        print(",\"callees\":")
+        tl_acid_print_callees(fnIdx, true)
+        print(",\"syscalls\":")
+        if fnIdx != 0 {
+            tl_print_syscalls_json(normalCalls(fnIdx))
+        } else {
+            print("[]")
+        }
+        print(",\"rfork_scopes\":")
+        tl_acid_print_rfork_scopes(declIdx, true)
+        print(",\"cap_schemas\":")
+        tl_print_cap_schemas_json()
+        println("}")
+        return 0
+    }
+    println("location: {}:{} (package {})", filePath, lineNum, tokens[packages[root]].word)
+    if declIdx == 0 {
+        println("function: (none enclosing line)")
+    } else {
+        println("function: {} (lines {}-{})", fnName, startLine, endLine)
+    }
+    print("declared uses: ")
+    tl_print_bits_text(declUsesBits)
+    println("")
+    print("transitive uses: ")
+    tl_print_bits_text(transUsesBits)
+    println("")
+    tl_acid_print_callers(fnIdx, false)
+    tl_acid_print_callees(fnIdx, false)
+    if fnIdx != 0 {
+        print("syscalls: ")
+        factSize = 0
+        putCalls(normalCalls(fnIdx), 64, false)
+        let sc = factText[0..factSize].as_str()
+        if sc == "" {
+            println("(none)")
+        } else {
+            println("{}", sc)
+        }
+    }
+    tl_acid_print_rfork_scopes(declIdx, false)
+    tl_print_cap_schemas_text()
     return 0
 }
 
@@ -2450,6 +3590,12 @@ func tl_scan_diags(query: str, all: bool, json: bool) -> usize uses /io/stdout:w
     if !tl_diag_emit(query, all, json, &mut found, "KD8006", "error", "opt_cert", "Optimizer equivalence certificate mismatch", "Disable the offending optimization pass with --no-mir-opt and file a minimal reproducer for the optimizer divergence.") {
         return found
     }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8007", "error", "miri", "Interpreter feature or limit exceeded", "Select a supported zero-argument function or run the program natively.") {
+        return found
+    }
+    if !tl_diag_emit(query, all, json, &mut found, "KD8008", "error", "miri", "Interpreted program exited with nonzero status", "Check the result of main and the fail or exit path.") {
+        return found
+    }
     if !tl_diag_emit(query, all, json, &mut found, "KD8101", "error", "durability", "Durable replay divergence", "Restore the recorded step keys and order or start a new run.") {
         return found
     }
@@ -2887,5 +4033,392 @@ func webBuildCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /
         fs.close(fd.val)
     }
     println("built {} ({} bytes), {}/boot.js, {}/index.html", wasmPath, wasmSize, outDir, outDir)
+    return 0
+}
+
+// --- kuda verify-receipt [--json] <binary> ---
+func sealExtractObject(text: str, key: str) -> str {
+    let n = key.len
+    if text.len < n {
+        return ""
+    }
+    let lim = text.len - n + 1
+    var found = text.len
+    for i in 0..lim {
+        var ok = true
+        for j in 0..n {
+            if text[i + j] != key[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            found = i + n
+            break
+        }
+    }
+    if found >= text.len || text[found] != 123u8 {
+        return ""
+    }
+    var depth: usize = 0
+    var inStr = false
+    var i = found
+    while i < text.len {
+        let c = text[i]
+        if inStr {
+            if c == ByteBackslash {
+                i += 1
+            } else if c == ByteQuote {
+                inStr = false
+            }
+        } else {
+            if c == ByteQuote {
+                inStr = true
+            } else if c == 123u8 {
+                depth += 1
+            } else if c == 125u8 {
+                if depth > 0 {
+                    depth -= 1
+                }
+                if depth == 0 {
+                    return str.slice(text, found, i + 1)
+                }
+            }
+        }
+        i += 1
+    }
+    return ""
+}
+
+func sealHasUse(mainUses: str, want: str) -> bool {
+    return str.contains(mainUses, want)
+}
+
+func sealReceiptError(name: str, asJson: bool, msg: str) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    if asJson {
+        print("{\"valid\":false,\"binary\":")
+        tl_print_json_str(name)
+        print(",\"error\":")
+        tl_print_json_str(msg)
+        println("}")
+    } else {
+        eprintln("kuda verify-receipt: {}: {}", name, msg)
+    }
+    return 2
+}
+
+// `kuda verify-receipt [--json] <binary>`: offline verification of .kuda.seal
+// ELF receipts for both linux/amd64 and linux/arm64 binaries.
+func verifyReceiptCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var asJson = false
+    var name = ""
+    for i in 2..os.argc() {
+        let a = os.argv(i)
+        if a == "--json" {
+            asJson = true
+        } else if a == "" || a.starts_with("-") || name != "" {
+            return usageOf(cmd)
+        } else {
+            name = a
+        }
+    }
+    if name == "" {
+        return usageOf(cmd)
+    }
+    allowed = Allowed.{ read: false, write: false, scopedRead: false, scopedWrite: false, network: false, environment: false, input: false }
+    let opened = fs.open_ro(name)
+    if opened.err != 0 {
+        return sealReceiptError(name, asJson, join("cannot read file (error ", numberText(opened.err as usize), ")"))
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    let held = join("/proc/self/fd/", numberText(fd as usize), "")
+    var id: [2]usize
+    if fs.identity(held, id) != Regular {
+        return sealReceiptError(name, asJson, "not a regular file")
+    }
+    let record = sealOf(fd)
+    if record == "" {
+        return sealReceiptError(name, asJson, "unsigned or missing valid .kuda.seal receipt")
+    }
+    if !readRows(record) {
+        return sealReceiptError(name, asJson, "malformed .kuda.seal manifest header")
+    }
+    var expectedHash: [8]u32
+    if !readSealHash(record, expectedHash) {
+        return sealReceiptError(name, asJson, "missing or malformed seal_sha256 digest")
+    }
+    let bodyLen = record.len - (SealHashPrefix.len + 64 + SealHashSuffix.len)
+    if !verifySealDigest(fd, sealLoadEnd, str.slice(record, 0, bodyLen).bytes(), expectedHash) {
+        return sealReceiptError(name, asJson, "tampered binary or receipt digest mismatch")
+    }
+    var platform = "linux/amd64"
+    var headLen = SealHead.len
+    if record.starts_with(SealHeadArm64) {
+        platform = "linux/arm64"
+        headLen = SealHeadArm64.len
+    }
+    var usesEnd = headLen
+    while usesEnd < record.len && record[usesEnd] != ByteRBracket {
+        usesEnd += 1
+    }
+    if usesEnd >= record.len {
+        return sealReceiptError(name, asJson, "malformed main_uses array in .kuda.seal receipt")
+    }
+    let mainUsesJson = str.slice(record, headLen - 1, usesEnd + 1)
+    var mode = "seccomp"
+    if str.contains(record, "\"mode\": \"strict\"") {
+        mode = "strict"
+    }
+    var fileWrites = "not restricted"
+    if str.contains(record, "\"file_writes\": \"denied\"") {
+        fileWrites = "denied"
+    }
+    let hexAt = bodyLen + SealHashPrefix.len
+    let shaHex = str.slice(record, hexAt, hexAt + 64)
+    let rawCaps = sealExtractObject(record, "\"capabilities\": ")
+    let hasProc = sealHasUse(mainUsesJson, "\"/proc:exec\"") || sealHasUse(mainUsesJson, "\"/proc:ctl\"")
+    let hasClock = sealHasUse(mainUsesJson, "\"/clock:ro\"") || sealHasUse(mainUsesJson, "\"/clock:rw\"") || sealHasUse(mainUsesJson, "\"/clock:ctl\"")
+    let hasStdout = sealHasUse(mainUsesJson, "\"/io/stdout:wo\"") || sealHasUse(mainUsesJson, "\"/io/stdout:rw\"") || sealHasUse(mainUsesJson, "\"/io/stdout:ctl\"")
+    let hasStderr = sealHasUse(mainUsesJson, "\"/io/stderr:wo\"") || sealHasUse(mainUsesJson, "\"/io/stderr:rw\"") || sealHasUse(mainUsesJson, "\"/io/stderr:ctl\"")
+    if asJson {
+        print("{\"valid\":true,\"binary\":")
+        tl_print_json_str(name)
+        print(",\"format\":\"kuda-seal-1\",\"platform\":")
+        tl_print_json_str(platform)
+        print(",\"mode\":")
+        tl_print_json_str(mode)
+        print(",\"file_writes\":")
+        tl_print_json_str(fileWrites)
+        print(",\"main_uses\":{}", mainUsesJson)
+        print(",\"capabilities\":")
+        if rawCaps != "" {
+            print("{}", rawCaps)
+        } else {
+            print("{\"fs_read\":{},\"fs_write\":{},\"net\":{},\"proc_exec\":{},\"env\":{},\"clock\":{},\"io_stdin\":{},\"io_stdout\":{},\"io_stderr\":{},\"auto_denied\":[]}", allowed.read, allowed.write, allowed.network, hasProc, allowed.environment, hasClock, allowed.input, hasStdout, hasStderr)
+        }
+        print(",\"seal_sha256\":")
+        tl_print_json_str(shaHex)
+        println("}")
+        return 0
+    }
+    println("valid: true")
+    println("binary: {}", name)
+    println("format: kuda-seal-1")
+    println("platform: {}", platform)
+    println("mode: {}", mode)
+    println("file_writes: {}", fileWrites)
+    println("main_uses: {}", mainUsesJson)
+    if rawCaps != "" {
+        println("capabilities: {}", rawCaps)
+    } else {
+        println("capabilities: fs_read={} fs_write={} net={} proc_exec={} env={} clock={} io_stdin={} io_stdout={} io_stderr={}", allowed.read, allowed.write, allowed.network, hasProc, allowed.environment, hasClock, allowed.input, hasStdout, hasStderr)
+    }
+    println("seal_sha256: {}", shaHex)
+    return 0
+}
+
+// --- kuda fix [--write] [--json] <file.kd> ---
+// Collect the operations the native checker rejects at the entry point.
+// Never infer permissions from names in source text.
+var fx_collect: bool
+
+var fx_rights: [64]usize
+
+var fx_count: usize
+
+func fx_missing(resource: str, access: str) {
+    let op = rightNumber(resource, access, true)
+    let entry = entryFor(op)
+    if rightsLost {
+        problem("kuda fix: too many different rights")
+    }
+    var i: usize = 0
+    while i < fx_count {
+        if rightCovers(fx_rights[i], op) {
+            return
+        }
+        if rightCovers(entry, fx_rights[i]) {
+            fx_count -= 1
+            fx_rights[i] = fx_rights[fx_count]
+        } else {
+            i += 1
+        }
+    }
+    if fx_count >= fx_rights.len {
+        problem("kuda fix: too many missing capabilities")
+    }
+    fx_rights[fx_count] = entry
+    fx_count += 1
+}
+
+// Check the exact replacement as a standalone file before publishing it.
+// The staging file is in the source directory so relative imports still work.
+func fx_validate(path: str, src: []u8) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    var exeBuf: [4096]u8
+    let exe = os.self_exe(exeBuf[..])
+    let tmp = join(parent(path), "/.kuda-fix-", join(numberText(os.pid()), ".kd", ""))
+    let made = fs.create_new(tmp, src, 0o600)
+    if made.err != 0 {
+        return false
+    }
+    defer fs.unlink(tmp)
+    if made.val != src.len || exe == "" {
+        return false
+    }
+    let argv = ["check", "--no-cache", tmp]
+    var log: [8192]u8
+    var n: usize = 0
+    let result = proc.run(exe, argv[..], b"", log[..], &mut n, 60000)
+    if result.err != 0 || result.val != 0 {
+        eprintln("kuda fix: check failed for {}: {}", path, log[0..n].as_str())
+        return false
+    }
+    return true
+}
+
+func fixCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var writeMode = false
+    var json = false
+    var path = ""
+    for i in 2..os.argc() {
+        let a = os.argv(i)
+        if a == "--write" {
+            writeMode = true
+        } else if a == "--json" {
+            json = true
+        } else if a == "" || a.starts_with("-") || path != "" {
+            return usageOf(cmd)
+        } else {
+            path = a
+        }
+    }
+    guard path.ends_with(".kd") else {
+        return usageOf(cmd)
+    }
+    let mode = fs.mode(path)
+    var link: [4096]u8
+    if mode.err != 0 || (mode.val & 0o170000) != 0o100000 || (writeMode && fs.readlink(path, link[..]).err != 22) {
+        eprintln("kuda fix: expected a regular .kd file, got {}", path)
+        return 2
+    }
+    dryBuild = true
+    facting = true
+    factsOnly = true
+    choosePart(commandPath(path), false)
+    if !loadProgram(path) {
+        return 2
+    }
+    fx_collect = true
+    compile()
+    fx_collect = false
+    let d = lookup(root, "main")
+    if d == 0 || decls[d].kind != Function || decls[d].body == 0 || tokens[decls[d].name].unit != tl_acid_find_unit(path) {
+        eprintln("kuda fix: name the .kd file containing main")
+        return 2
+    }
+    let row = rowOfDecl(d)
+    let first = tl_decl_uses_start(d)
+    for i in 0..fx_count {
+        let want = rights[fx_rights[i]].path
+        for j in 0..rows[row].count {
+            let have = rights[rowRight[rows[row].first + j]].path
+            if pathCovers(have, want) || pathCovers(want, have) {
+                eprintln("kuda fix: {} needs {}. Refusing to widen {} automatically.", path, rightText(fx_rights[i]), have)
+                return 1
+            }
+        }
+    }
+    let prev = decls[d].body - 1
+    let line = tokens[prev].line
+    let unit = tokens[prev].unit
+    let end = tokens[prev].to - inputStart[unit]
+    let rd = tl_read_file_into(path, tl_buf)
+    if rd.err != 0 || end > rd.val {
+        eprintln("kuda fix: cannot read {} or file is too large", path)
+        return 2
+    }
+    let src = tl_buf[0..rd.val]
+    if src.as_str() != storage[inputStart[unit]..inputEnd[unit]].as_str() {
+        eprintln("kuda fix: source changed while checking {}", path)
+        return 2
+    }
+    var size: usize = 0
+    var added: usize = 0
+    var lo = end
+    var hi = end
+    if fx_count != 0 {
+        size = tl_put_bytes(tl_out, 0, src[0..end])
+        for i in 0..fx_count {
+            let sep = if first == 0 && i == 0 {
+                " uses "
+            } else {
+                ", "
+            }
+            let text = rightText(fx_rights[i])
+            if rd.val + added + sep.len + text.len > tl_out.len {
+                eprintln("kuda fix: patched file exceeds capacity")
+                return 2
+            }
+            size = tl_put(tl_out, size, sep)
+            size = tl_put(tl_out, size, text)
+            added += sep.len + text.len
+        }
+        size = tl_put_bytes(tl_out, size, src[end..])
+        while lo > 0 && src[lo - 1] != 10u8 {
+            lo -= 1
+        }
+        while hi < src.len && src[hi] != 10u8 {
+            hi += 1
+        }
+        if !fx_validate(path, tl_out[0..size]) {
+            eprintln("kuda fix: cannot confirm a complete repair for {}", path)
+            return 1
+        }
+        if writeMode {
+            let bits = mode.val & 0o777
+            if !stageFile(path, tl_out[0..size], bits) {
+                return 1
+            }
+            if fs.chmod(staged[stagedCount - 1], bits).err != 0 || fs.readlink(path, link[..]).err != 22 {
+                dropStaged()
+                return 1
+            }
+            if !publish() {
+                return 1
+            }
+        }
+    }
+    if json {
+        print("{\"file\":")
+        tl_print_json_str(path)
+        print(",\"ok\":true,\"applied\":{},\"fixes\":[", writeMode && fx_count != 0)
+        if fx_count != 0 {
+            print("{\"function\":\"main\",\"line\":{},\"missing\":[", line)
+            for i in 0..fx_count {
+                if i != 0 {
+                    print(",")
+                }
+                tl_print_json_str(rightText(fx_rights[i]))
+            }
+            print("],\"old_line\":")
+            tl_print_json_str(src[lo..hi].as_str())
+            print(",\"new_line\":")
+            tl_print_json_str(tl_out[lo..hi + added].as_str())
+            print("}")
+        }
+        println("]}")
+    } else if fx_count == 0 {
+        println("kuda fix: no missing capabilities in {}", path)
+    } else {
+        println("--- a/{}", path)
+        println("+++ b/{}", path)
+        println("@@ -{},1 +{},1 @@", line, line)
+        println("-{}", src[lo..hi].as_str())
+        println("+{}", tl_out[lo..hi + added].as_str())
+        if writeMode {
+            println("kuda fix: applied 1 fix to {}", path)
+        }
+    }
     return 0
 }

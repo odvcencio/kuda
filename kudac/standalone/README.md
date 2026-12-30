@@ -64,11 +64,11 @@ kuda: unknown flag "--arch" for "kuda lint"
 usage: kuda lint [--strict] [--json] <file.kd>
 ```
 
-The last group of the list holds four commands that only the Go-based compiler had: `fix`, `miri`, `mod` and `verify-receipt`. That compiler is retired: its source is at the Git tag `bootstrap-go-archive`, and its last release is v0.15.1. `kuda` refuses these commands with status 2, says how to install the old compiler, and never starts it.
+Use `kuda miri main.kd` to check one execution or `kuda sim main.kd` to repeat a program with controlled seeds. The [tooling guide](../../docs/TOOLING_AND_ENTERPRISE.md#inspect-a-program) covers both commands, `acid`, `fix`, `mod`, `pprof` and `verify-receipt`.
 
 Use `kuda md render -` and `kuda highlight --html -` to render standard input. [Native markup](../../docs/KUDA_MARKUP.md) compiles `.kdm` components in packages.
 
-Eight more commands have no successor. `acid`, `bootstrap`, `emit-c23-parser`, `eval`, `k8s`, `pprof`, `resume` and `task` are unknown commands.
+The retired commands are `bootstrap`, `emit-c23-parser`, `eval`, `k8s`, `resume` and `task`.
 
 `kuda build` keeps the programs that it makes, and `--no-cache` turns that off. See [The build cache](#the-build-cache). `check`, `verify` and `run` accept the option and ignore it, because they use no cache.
 
@@ -77,7 +77,7 @@ These options of `kuda build` have no section of their own:
 | Option | Effect |
 |---|---|
 | `--embed <name>=<path>` | Puts a file into the program. The source reads it as `@embed_bytes("name")` or `@embed_str("name")` and never sees the path. `check` and `run` take the option too. |
-| `--pprof` | Builds a program that writes a CPU profile in the pprof format when you start it with `--cpuprofile=<path>`. Read the profile with `go tool pprof` |
+| `--pprof` | Builds a program that writes a CPU profile in the pprof format when you start it with `--cpuprofile=<path>`. Read the profile with `kuda pprof top <path>` |
 | `--target=browser` | Writes JavaScript for a file that imports `x.browser`. See [Build a browser module](#build-a-browser-module) |
 | `--target=webgpu` | Writes a web page that draws a Selena graph. See [Open a graph in a browser](../../docs/SELENA_GRAPHS.md#open-a-graph-in-a-browser) |
 | `--target=gopkg` | Writes a Go package that a Go program can import. See `docs/GO_INTEROP.md` |
