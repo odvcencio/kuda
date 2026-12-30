@@ -1,0 +1,123 @@
+pkg parallax
+
+import std.wire
+
+test "Expose rejects invalid samples, lenses and camera blocks before writing" {
+    var view: [viewBytes]u8
+    assert(!Expose(0.0, 2.0, 2.78, 1.2, view[..]))
+    assert(Animate(1.0, 0.0, 0.0, 1.0, view[..]))
+    assert(Expose(0.0, 2.0, 2.78, 1.2, view[..]))
+    let previous = view
+    let nan = math.f64_from_bits(0x7ff8000000000000)
+    let inf = math.f64_from_bits(0x7ff0000000000000)
+    let invalid = [-1.0, nan, inf]
+    for value in invalid {
+        assert(!Expose(value, 2.0, 1.0, 1.0, view[..]))
+        assert(!Expose(0.0, value, 1.0, 1.0, view[..]))
+        assert(!Expose(0.0, 2.0, value, 1.0, view[..]))
+        assert(!Expose(0.0, 2.0, 1.0, value, view[..]))
+    }
+    assert(!Expose(0.0, 2.0, 1.0, 1.0, view[..viewBytes - 1]))
+    assert(!Expose(2.0, 2.0, 1.0, 1.0, view[..]))
+    assert(!Expose(0.5, 2.0, 1.0, 1.0, view[..]))
+    assert(!Expose(0.0, 1.0, 1.0, 1.0, view[..]))
+    assert(!Expose(0.0, 2.5, 1.0, 1.0, view[..]))
+    assert(!Expose(0.0, 65.0, 1.0, 1.0, view[..]))
+    assert(!Expose(0.0, 2.0, 0.99, 1.0, view[..]))
+    assert(!Expose(0.0, 2.0, 120.01, 1.0, view[..]))
+    assert(!Expose(0.0, 2.0, 1.0, 0.8, view[..]))
+    assert(!Expose(0.0, 2.0, 1.0, 64.01, view[..]))
+    assert(view[..] == previous[..])
+    putFloat(view[..], 120, nan)
+    assert(!Expose(0.0, 2.0, 1.0, 1.0, view[..]))
+    assert(view[144..] == previous[144..])
+}
+
+test "progressive exposures hold the pose and cancel shifts after every pair" {
+    var view: [viewBytes]u8
+    assert(Animate(3.7, -0.1, 0.2, 1.2, view[..]))
+    let pinhole = view
+    var reference: [64][viewBytes]u8
+    for i in 0..64 {
+        assert(Expose(i as f64, 64.0, 3.13, 1.0, view[..]))
+        reference[i] = view
+    }
+    for n in 2..65 {
+        var sum: [4]f64
+        for i in 0..n {
+            assert(Expose(i as f64, n as f64, 3.13, 1.0, view[..]))
+            assert(view[..144] == pinhole[..144] && view[160..] == reference[0][160..])
+            if i + 1 == n && n % 2 == 1 {
+                assert(view[144..160] == pinhole[144..160])
+            } else {
+                assert(view[..] == reference[i][..])
+            }
+            var reader = wire.NewByteReader(view[144..])
+            for j in 0..4 {
+                sum[j] += wire.ReadF32LE(&mut reader) as f64
+                if i % 2 == 1 || i + 1 == n {
+                    assert(sum[j] == 0.0)
+                }
+            }
+        }
+    }
+    // Restore the original bytes as the browser does when playback resumes.
+    view = pinhole
+    assert(Animate(3.7, -0.1, 0.2, 1.2, view[..]))
+    assert(view[..] == pinhole[..])
+}
+
+test "zoom scales the aperture while rays cover the same subpixel grid at the focus plane" {
+    let zooms = [0.1, 1.0, 1.2, 3.0]
+    let apertures = [0.81, 1.2, 64.0]
+    let focuses = [1.0, 2.78, 120.0]
+    var view: [viewBytes]u8
+    for zoom in zooms {
+        assert(Animate(0.0, 0.0, 0.0, zoom, view[..]))
+        var camera = wire.NewByteReader(view[120..124])
+        let f = wire.ReadF32LE(&mut camera) as f64
+        for aperture in apertures {
+            let radius = 0.009 * f / aperture
+            for focus in focuses {
+                var cells: [64]bool
+                var area: f64
+                var pixel: f64
+                for i in 0..64 {
+                    assert(Expose(i as f64, 64.0, focus, aperture, view[..]))
+                    var reader = wire.NewByteReader(view[144..])
+                    let x = wire.ReadF32LE(&mut reader) as f64
+                    let y = wire.ReadF32LE(&mut reader) as f64
+                    let sx = wire.ReadF32LE(&mut reader) as f64
+                    let sy = wire.ReadF32LE(&mut reader) as f64
+                    let bound = wire.ReadF32LE(&mut reader) as f64
+                    let spread = wire.ReadF32LE(&mut reader) as f64
+                    assert(bound >= radius && bound <= radius * 1.000001)
+                    assert(spread >= f * radius / focus + 1.0 / 1536.0)
+                    assert(math.abs(sx) <= spread && math.abs(sy) <= spread)
+                    let r2 = (x * x + y * y) / (radius * radius)
+                    assert(r2 > 0.0 && r2 <= 1.0)
+                    area += r2
+                    // Remove the off-axis projection at the focus distance.
+                    let dx = 768.0 * (f * x / focus - sx)
+                    let dy = 768.0 * (sy - f * y / focus)
+                    assert(math.abs(dx) < 0.5 && math.abs(dy) < 0.5)
+                    let cell = ((dx + 0.5) * 8.0) as usize + 8 * (((dy + 0.5) * 8.0) as usize)
+                    assert(!cells[cell])
+                    cells[cell] = true
+                    pixel += dx * dx + dy * dy
+                }
+                assert(math.abs(area / 64.0 - 0.5) < 0.005)
+                assert(math.abs(pixel / 64.0 - 1.0 / 6.0) < 0.001)
+            }
+        }
+    }
+    // Even at the largest pupil, the wide graph may discard the far
+    // antipodal cluster. Use the smallest focal scale for this bound.
+    let f = 0.979
+    let r = 0.38
+    let radius = 0.046
+    assert(4.094 * 0.009 / 0.81 < radius)
+    let transverse = math.sqrt((1.0 - r * r) / 2.0)
+    let expansion = f * radius / 3.04 + 2.0 * r * (f * radius + 1.0 / 1536.0)
+    assert(f * transverse > r * math.sqrt(1.0 + f * f) + expansion)
+}
