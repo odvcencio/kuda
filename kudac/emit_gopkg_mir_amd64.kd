@@ -163,6 +163,8 @@ var kgp_m_lp_widen: [256]u64
 
 var kgp_m_lp_depth: usize = 0
 
+var kgp_m_lp_aborted: bool = false
+
 var kgp_m_scope_depth: usize = 0
 
 var kgp_m_arg_bytes: u32 = 0
@@ -593,6 +595,7 @@ func kgp_m_prepare(fi: u32) -> bool {
         wi_z += 1
     }
     kgp_m_lp_depth = 0
+    kgp_m_lp_aborted = false
     kgp_m_scope_depth = 0
     let ret = mir_fn_ret_ty(fi)
     if ret != IR_TY_VOID && !kgp_m_is_scalar_ty(ret) {
@@ -1202,7 +1205,9 @@ func kgp_m_fire_imps_for_loc(idx: usize) {
 }
 
 // Extract an unsigned upper bound `(loc_idx, max_val)` implied by `e` having truth value `polarity_true`.
-func kgp_m_extract_loc_ub(e: u32, polarity_true: bool, loc_out: &mut i32, max_out: &mut u64) -> bool {
+// When `for_antecedent` is true, require `loc_max[loc_idx] <= max_val` to be *sufficient* for `e`
+// (reject `IR_OP_EQ` unless `r` is literal `0`, and reject `slice.len / d` bounds).
+func kgp_m_extract_loc_ub(e: u32, polarity_true: bool, for_antecedent: bool, loc_out: &mut i32, max_out: &mut u64) -> bool {
     if e >= mir_ex_count() || mir_ex_kind(e) != IR_EXPR_BINOP {
         return false
     }
@@ -1224,7 +1229,10 @@ func kgp_m_extract_loc_ub(e: u32, polarity_true: bool, loc_out: &mut i32, max_ou
             if op == IR_OP_LT && v > 0u64 {
                 ub = v - 1u64
                 found = true
-            } else if op == IR_OP_LE || op == IR_OP_EQ {
+            } else if op == IR_OP_LE {
+                ub = v
+                found = true
+            } else if op == IR_OP_EQ && (!for_antecedent || v == 0u64) {
                 ub = v
                 found = true
             }
@@ -1237,7 +1245,7 @@ func kgp_m_extract_loc_ub(e: u32, polarity_true: bool, loc_out: &mut i32, max_ou
                 found = true
             }
         }
-    } else if mir_ex_kind(r) == IR_EXPR_BINOP && mir_ex_op(r) == IR_OP_DIV && !kgp_m_is_signed(mir_ex_ty(r)) && mir_ex_kind(mir_ex_lhs(r)) == IR_EXPR_LEN && mir_ex_kind(mir_ex_rhs(r)) == IR_EXPR_INT && mir_ex_ival(mir_ex_rhs(r)) > 0i64 {
+    } else if !for_antecedent && mir_ex_kind(r) == IR_EXPR_BINOP && mir_ex_op(r) == IR_OP_DIV && !kgp_m_is_signed(mir_ex_ty(r)) && mir_ex_kind(mir_ex_lhs(r)) == IR_EXPR_LEN && mir_ex_kind(mir_ex_rhs(r)) == IR_EXPR_INT && mir_ex_ival(mir_ex_rhs(r)) > 0i64 {
         let d = mir_ex_ival(mir_ex_rhs(r)) as u64
         let qmax = KGP_M_MAX_U64 / d
         if polarity_true {
@@ -1295,14 +1303,14 @@ func kgp_m_record_cond_fact(e: u32, polarity_true: bool) {
             var am: u64 = KGP_M_MAX_U64
             var bl: i32 = -1
             var bm: u64 = KGP_M_MAX_U64
-            let has_a = kgp_m_extract_loc_ub(l, true, &mut al, &mut am)
-            let has_b = kgp_m_extract_loc_ub(r, true, &mut bl, &mut bm)
+            let has_a = kgp_m_extract_loc_ub(l, true, true, &mut al, &mut am)
+            let has_b = kgp_m_extract_loc_ub(r, true, true, &mut bl, &mut bm)
             var nal: i32 = -1
             var nam: u64 = KGP_M_MAX_U64
             var nbl: i32 = -1
             var nbm: u64 = KGP_M_MAX_U64
-            let has_na = kgp_m_extract_loc_ub(l, false, &mut nal, &mut nam)
-            let has_nb = kgp_m_extract_loc_ub(r, false, &mut nbl, &mut nbm)
+            let has_na = kgp_m_extract_loc_ub(l, false, false, &mut nal, &mut nam)
+            let has_nb = kgp_m_extract_loc_ub(r, false, false, &mut nbl, &mut nbm)
             if has_a && has_nb {
                 kgp_m_add_imp(al, am, nbl, nbm)
             }
@@ -1374,7 +1382,7 @@ func kgp_m_record_cond_fact(e: u32, polarity_true: bool) {
         if mir_ex_kind(l) == IR_EXPR_LOCAL && !kgp_m_is_signed(mir_ex_ty(l)) && mir_ex_kind(r) == IR_EXPR_BINOP && mir_ex_op(r) == IR_OP_DIV && !kgp_m_is_signed(mir_ex_ty(r)) && mir_ex_kind(mir_ex_lhs(r)) == IR_EXPR_LEN && mir_ex_kind(mir_ex_rhs(r)) == IR_EXPR_INT && mir_ex_ival(mir_ex_rhs(r)) > 0i64 {
             var ux: i32 = -1
             var uub: u64 = KGP_M_MAX_U64
-            if kgp_m_extract_loc_ub(e, polarity_true, &mut ux, &mut uub) {
+            if kgp_m_extract_loc_ub(e, polarity_true, false, &mut ux, &mut uub) {
                 if uub < kgp_m_lp_widen[ux as usize] {
                     kgp_m_lp_widen[ux as usize] = uub
                 }
@@ -1712,12 +1720,16 @@ func kgp_m_collect_assign_max(head: u32, sdepth: u32) {
 // Preserves provably bounded unsigned locals (e.g. headNode/newId/walkId <= MAX_U64/12 - 1)
 // across loop backedges while failing closed to ty_max on any non-converging variable.
 func kgp_m_lp_walk(head: u32, sdepth: u32) {
-    if sdepth >= 24u32 {
+    if sdepth >= 24u32 || kgp_m_lp_aborted {
+        kgp_m_lp_aborted = true
         return
     }
     var s = head
     var steps: u32 = 0u32
     while s < mir_st_count() && steps < IR_MAX_STMTS {
+        if kgp_m_lp_aborted {
+            return
+        }
         steps += 1u32
         let k = mir_st_kind(s)
         let e = mir_st_expr(s)
@@ -1801,14 +1813,12 @@ func kgp_m_lp_walk(head: u32, sdepth: u32) {
                 }
                 kgp_m_lp_depth = d
             } else {
-                kgp_m_collect_assign_max(mir_st_then(s), sdepth + 1u32)
-                if has_else {
-                    kgp_m_collect_assign_max(mir_st_else(s), sdepth + 1u32)
-                }
+                kgp_m_lp_aborted = true
                 kgp_m_clear_modified_in_block(mir_st_then(s), 0u32)
                 if has_else {
                     kgp_m_clear_modified_in_block(mir_st_else(s), 0u32)
                 }
+                return
             }
         } else if k == IR_STMT_WHILE {
             if kgp_m_lp_depth < 8 && kgp_m_scope_depth < 30 {
@@ -1829,6 +1839,10 @@ func kgp_m_lp_walk(head: u32, sdepth: u32) {
                     kgp_m_record_cond_fact(e, true)
                     kgp_m_lp_walk(mir_st_then(s), sdepth + 1u32)
                     kgp_m_restore_facts(true)
+                    if kgp_m_lp_aborted {
+                        kgp_m_lp_depth = d
+                        return
+                    }
                     qi = 0
                     while qi < kgp_m_loc_count {
                         if kgp_m_lp_next_max[qi] > kgp_m_loc_max[qi] {
@@ -1885,10 +1899,15 @@ func kgp_m_lp_walk(head: u32, sdepth: u32) {
                 }
                 kgp_m_lp_depth = d
             } else {
+                kgp_m_lp_aborted = true
                 kgp_m_clear_modified_in_block(mir_st_then(s), 0u32)
+                return
             }
         }
         s = mir_st_next(s)
+    }
+    if s < mir_st_count() {
+        kgp_m_lp_aborted = true
     }
 }
 
@@ -1898,6 +1917,7 @@ func kgp_m_clear_modified_keep_bounds(head: u32) {
         kgp_m_clear_modified_in_block(head, 0u32)
         return
     }
+    kgp_m_lp_aborted = false
     var qi: usize = 0
     while qi < kgp_m_loc_count {
         kgp_m_inv_max[qi] = kgp_m_loc_max[qi]
@@ -1921,6 +1941,10 @@ func kgp_m_clear_modified_keep_bounds(head: u32) {
         }
         kgp_m_lp_walk(head, 0u32)
         kgp_m_restore_facts(true)
+        if kgp_m_lp_aborted {
+            kgp_m_clear_modified_in_block(head, 0u32)
+            return
+        }
         qi = 0
         while qi < kgp_m_loc_count {
             if !kgp_m_is_signed(kgp_m_loc_ty[qi]) && kgp_m_lp_next_max[qi] > kgp_m_inv_max[qi] {
@@ -1943,6 +1967,10 @@ func kgp_m_clear_modified_keep_bounds(head: u32) {
         }
         kgp_m_lp_walk(head, 0u32)
         kgp_m_restore_facts(true)
+        if kgp_m_lp_aborted {
+            kgp_m_clear_modified_in_block(head, 0u32)
+            return
+        }
         qi = 0
         while qi < kgp_m_loc_count {
             if !kgp_m_is_signed(kgp_m_loc_ty[qi]) && kgp_m_lp_next_max[qi] > kgp_m_inv_max[qi] {
