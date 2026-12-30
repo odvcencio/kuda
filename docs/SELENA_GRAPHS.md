@@ -83,7 +83,7 @@ progressive exposure. This example names the pass that writes the linear
 water composite before the display grade.
 
 ```sh
-kuda build --target=webgpu --assets reef --pages reef/geometry.bin --motion examples/selena/stream/motion.kd --accumulate water -o lens.html examples/selena/stream/scene.sel
+kuda build --target=webgpu --assets reef --pages reef/geometry.bin --motion examples/selena/stream/motion.kd --accumulate water --focus-depth z -o lens.html examples/selena/stream/scene.sel
 ```
 
 Open `lens.html`, select **Lens** or focus the canvas and press **F**.
@@ -92,6 +92,10 @@ the distant water into focus. **[** halves the distance. Drag to turn,
 scroll to zoom or press Home to reset the camera. The image refines over
 2 to 64 samples. Changing the camera or replacing a mesh starts a fresh
 exposure. The page stops submitting frames when the image settles.
+When **Tap to focus** appears, tap the manta to focus on it. Tap clear
+water to focus at the far end of the lens. A drag still turns the camera.
+Select **Save EXR** to download the [linear frame](SELENA_FILM.md#save-a-webgpu-still)
+before grading. You can save with or without `--focus-depth`.
 Press **F** again to inspect the pinhole image or Space to play.
 
 To open directly on a still, append
@@ -410,6 +414,22 @@ contributes a weight of `1 / (sample + 1)` through WebGPU blending in
 the same half-float target. This trades precision for a fixed footprint.
 The display grade runs after the blend.
 
+To focus on a visible surface, also pass `--focus-depth TEXTURE`. Name
+an internal `depth32float` attachment with a private slot and a single
+unconditional writer on every frame. Add this export to the motion file.
+
+```kd
+func FocusDistance(depth: f64, view: []u8) -> f64
+```
+
+The player dispatches a Selena compute kernel for one pixel of the last
+sample and reads back four bytes. The kernel sees the depth of that
+sample, which can vary at a silhouette. Convert the normalized depth
+to an axial distance in meters using the restored view. Return 1 through
+120 to set focus or zero to decline the tap. Parallax inverts its own
+projection and maps clear depth to the far plane. The player drops the
+result if the view or resident geometry changes during the readback.
+
 Append `?paused&size=1024` to inspect the first frame at a fixed resolution.
 Otherwise, the square canvas follows the display scale up to the graph's
 `maxSide`. Use `?count=8` for a graph with conditional passes. The default
@@ -539,7 +559,13 @@ also inspects the partial responses observed by Chrome.
 kuda run scripts/selena_webgpu -- --frames 600 --stream "$PWD/parallax.html" local-frames
 kuda run scripts/selena_webgpu -- --frames 600 --stream http://127.0.0.1:8080/index.html served-frames
 kuda run scripts/selena_webgpu -- --exposure "$PWD/lens.html" focused-frames
+kuda run scripts/selena_webgpu -- --exposure --pick --exr "$PWD/lens.html" "$PWD/lens-exports"
 ```
+
+`--pick` clicks the background and the manta and checks the change in
+focus and eye detail. `--exr` uses a separate browser context and needs
+an absolute path to a new directory the browser can write. It compares
+two downloaded files, including dimensions, channel order and highlights.
 
 For the next test start the preview server with `--delay-ms 1500`. The
 check turns the camera with requests pending, verifies that stale pages

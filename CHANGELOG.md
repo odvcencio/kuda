@@ -80,6 +80,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The [Parallax example](docs/SELENA_GRAPHS.md#export-an-ungraded-frame) separates the underwater lighting from the display grade. On Apple Silicon it saves linear OpenEXR and 16-bit sRGB PNG frames with up to 16 shutter samples or 64 samples with `--lens`.
 - [`std.selena.SampleLens` and `FocusedCameraRay`](docs/SELENA_FILM.md#focus-a-ray-and-a-raster-camera) let ray tracing and rasterization share a pupil sample and focus plane.
 - [`kuda build --target=webgpu --accumulate PASS`](docs/SELENA_GRAPHS.md#focus-a-still-in-webgpu) lets a Kuda motion file sample a lens over a paused frame. WebGPU averages the samples in the existing HDR target and restarts after camera or geometry changes.
+- [WebGPU stills](docs/SELENA_FILM.md#save-a-webgpu-still) can now save a linear HALF OpenEXR before grading. Add `--focus-depth TEXTURE` and a Kuda `FocusDistance` export to set focus by tapping the scene.
 - A program that is built with `--pprof` also writes its profile to the file in `KUDA_CPUPROFILE` when you start it without `--cpuprofile=`. See [the profiling guide](docs/PROFILING.md).
 - `kuda build --target=webgpu` writes one HTML page that runs a Selena pass graph with WebGPU. See [pass graphs](docs/SELENA_GRAPHS.md).
 - `--seal` builds for Linux/arm64. A test checks the file. No test starts a sealed program on an Arm machine.

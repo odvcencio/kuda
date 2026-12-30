@@ -5,6 +5,20 @@ OpenEXR as your linear master. Use
 `std.selena.EncodePng` for an sRGB proof, a transparent layer or a
 16-bit image for editing. Both encoders can read the same pixel buffer.
 
+## Save a WebGPU still
+
+Build the [WebGPU lens example](SELENA_GRAPHS.md#focus-a-still-in-webgpu),
+select **Lens** and wait for the sample count to say **ready**. Select
+**Save EXR** to download `selena.exr`. The player copies the completed
+linear target once. Saving does not render another frame.
+
+The file stores uncompressed B, G and R scanlines as 16-bit floating-point
+samples (HALF). Values above 1 survive. The file omits alpha, row padding
+and the display grade. Its dimensions come from the accumulated texture.
+Parallax exports 1536 × 1536 even when the canvas is smaller. The Kuda
+encoder rejects nonfinite components. The readback must fit the device's
+buffer limit and each side must fit 8192 pixels.
+
 ## Capture a linear HDR pass on Metal
 
 For a working example, run
