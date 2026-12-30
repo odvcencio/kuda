@@ -430,6 +430,34 @@ kuda run scripts/selena_webgpu -- --pixel "$PWD/sky.html" 31 115 184
 kuda run scripts/selena_webgpu -- --feedback "$PWD/pulse.html" 10
 ```
 
+To exercise Parallax, pass the embedded page or its loopback HTTP URL.
+Each check needs a new output directory for screenshots. The HTTP check
+also inspects the partial responses observed by Chrome.
+
+```sh
+kuda run scripts/selena_webgpu -- --frames 600 --stream "$PWD/parallax.html" local-frames
+kuda run scripts/selena_webgpu -- --frames 600 --stream http://127.0.0.1:8080/index.html served-frames
+```
+
+For the next test start the preview server with `--delay-ms 1500`. The
+check turns the camera with requests pending, verifies that stale pages
+never reach the heap and compares the same paused view before and after
+promotion. It also interrupts replacements with the heap full and checks
+that **Retry detail** recovers the missing meshes without resetting the
+camera. The last command deliberately opens a page that needs HTTP as a
+local file. The fallback should stay visible without repeated downloads.
+
+```sh
+kuda run scripts/selena_webgpu -- --stream --churn http://127.0.0.1:8080/index.html interrupted-frames
+kuda run scripts/selena_webgpu -- --stream --missing "$PWD/reef/live.html" fallback-frames
+```
+
+The streaming check expects the example's first eight feedback words in
+order. They count frames, total population, visible instances, culled
+instances, full meshes, fallback meshes, nearby instances and distinct
+pages requested by nearby instances. Other graphs can use their own
+meaning for these eight words.
+
 The first command checks input, motion, pause, reset, the number of
 pending frames and a narrow viewport. It saves desktop, mobile and
 canvas images. The second checks the sky at its center. Supply two RGB
