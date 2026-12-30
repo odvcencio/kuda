@@ -42,7 +42,7 @@ The second test is wrong on purpose. The message names the line and repeats the 
 - In the same file as the code, as above.
 - In a file that ends in `_test.kd`, in the same folder. It starts with the same `pkg` line and can use the private names of the package.
 
-`kuda test .` runs the tests of the package in the current folder.
+`kuda test .` runs the tests of the package in the current folder. `kuda test cart.kd` runs only the tests in that file. The file can use names from the other files of its package, because the command reads those too.
 
 ## Write a good test
 
@@ -81,7 +81,7 @@ Kuda has words for test suites, tables, properties and benchmarks: `unit`, `tabl
 
 | Command | What it runs |
 | --- | --- |
-| `kuda test fold.kd` | All tests of a file |
+| `kuda test fold.kd` | All tests of this file, also when it is one file of a larger package |
 | `kuda test .` | All tests of the package in this folder |
 | `kuda test --fn fold .` | The tests that reach the function `fold`, also through other functions |
 | `kuda test --changed .` | The tests whose code changed since they last passed |

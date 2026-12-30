@@ -38,7 +38,7 @@ The commands in this manual run in the folder of an extracted release archive, w
 | See what a program costs, or make it faster | [See what each function costs](#see-what-each-function-costs), [Count calls and loop iterations](#count-calls-and-loop-iterations), [Speed of Linux/amd64 programs](#speed-of-linuxamd64-programs), [Serve many connections with io_uring](#serve-many-connections-with-io_uring) |
 | Record a run and replay it | [Record and replay a program](#record-and-replay-a-program) |
 | Use libraries and modules | [Bundled libraries](#bundled-libraries), [Fetch a module](#fetch-a-module), [Resolve dependencies offline](#resolve-dependencies-offline), [Check a manifest](#check-a-manifest), [Write and check a lockfile](#write-and-check-a-lockfile), [Fetch a file over HTTPS](#fetch-a-file-over-https) |
-| Start other programs, or call the system directly | [Fork a child process](#fork-a-child-process), [Core process, descriptor, Unix socket, and cell primitives](#core-process-descriptor-unix-socket-and-cell-primitives) |
+| Start other programs, or call the system directly | [Fork a child process](#fork-a-child-process), [Start a program in a private namespace](#start-a-program-in-a-private-namespace), [Core process, descriptor, Unix socket, and cell primitives](#core-process-descriptor-unix-socket-and-cell-primitives) |
 | Rebuild, verify or package the compiler | [Verify the bootstrap in isolation](#verify-the-bootstrap-in-isolation), [Package a verified compiler](#package-a-verified-compiler), [Generate a parser table](#generate-a-parser-table), [Build DeltaDB](#build-deltadb) |
 | Know the limits | [Scope and trust](#scope-and-trust), [Size limits](#size-limits), [Runtime limits](#runtime-limits) |
 
@@ -70,7 +70,7 @@ Use `kuda md render -` and `kuda highlight --html -` to render standard input. [
 
 Eight more commands have no successor. `acid`, `bootstrap`, `emit-c23-parser`, `eval`, `k8s`, `pprof`, `resume` and `task` are unknown commands.
 
-`check`, `verify`, `build` and `run` accept `--no-cache` and ignore it, because this compiler has no cache.
+`kuda build` keeps the programs that it makes, and `--no-cache` turns that off. See [The build cache](#the-build-cache). `check`, `verify` and `run` accept the option and ignore it, because they use no cache.
 
 Three options of `kuda build` have no section of their own:
 
@@ -88,7 +88,7 @@ Three options of `kuda build` have no section of their own:
 | `kuda fmt file.kd` | Prints the file in the standard format and does not change it. `--check` prints nothing and exits with status 1 if the format differs |
 | `kuda doc file.kd` | Prints the declarations of a file with their comments, as Markdown |
 | `kuda highlight file.kd` | Prints the code as HTML with a `<span class="tk-kw">` around each coloured part, for a page that shows code. `-` reads standard input. See [Print code as HTML](#print-code-as-html) |
-| `kuda explain file.kd` | Prints the capabilities, the layout of each struct, and size and stack of each function |
+| `kuda explain file.kd`, `kuda explain folder` | Prints the capabilities, the layout of each struct, and size and stack of each function: of one file, or of a whole package |
 | `kuda explain-error KD4201` | Prints the cause of an error code and how to fix it. `--all` lists every code |
 | `kuda idioms`, `kuda api syntax` | Print the style guide, and a short reference by topic |
 | `kuda entity list a.kd`, `kuda entity diff a.kd b.kd` | List the declarations of a file, and compare two files by declaration |
@@ -264,6 +264,58 @@ If you kill a compiler while it writes, it can leave a file such as `.kuda-build
 
 Each folder is one package. The compiler reads its visible `.kd` files in the order of their names, leaves out `_test.kd` files, and links the packages that it imports. The module exports the functions of the first package. This target is for numeric code. A build stops at an operation that it lacks and names it.
 
+### The build cache
+
+`kuda build -o` keeps a copy of each program. The next build with the same input copies the program and does not generate its code again:
+
+```sh
+./bin/kuda build -o ./report ./cmd/report              # generates code
+./bin/kuda build -o ./report ./cmd/report              # copies the program
+./bin/kuda build --no-cache -o ./report ./cmd/report   # generates code
+```
+
+The compiler still reads and checks the sources each time, so you see the same errors. All three programs have the same bytes.
+
+The copies are in the first of these folders whose variable is set. With none of the three there is no cache:
+
+| Variable | Folder |
+|---|---|
+| `KUDA_CACHE_DIR` | The folder that it names. Use one that holds nothing else |
+| `XDG_CACHE_HOME` | `$XDG_CACHE_HOME/kuda/build` |
+| `HOME` | `$HOME/.cache/kuda/build` |
+
+Each program has two files. `<key>.bin` is the program and `<key>.sha` is its SHA-256. If the two do not agree, the compiler deletes both and compiles.
+
+The key is a SHA-256 of everything that decides the bytes of a program. If one byte of this changes, the compiler makes a new program:
+
+- The compiler: each byte of its file, with the libraries inside it.
+- The platform, and each argument except `-o` and its file.
+- The variables `HOME`, `XDG_CACHE_HOME`, `KUDA_MOD_CACHE` and `KUDA_REPLACE`, which decide where imports come from.
+- The folder of `kuda.toml`, and the text of `kuda.toml` and `kuda.lock`.
+- The name and the text of each source, also of imported packages and of bundled libraries, and the files that `--embed` and `@mdpp_file` put into the program.
+
+The dates of files do not count.
+
+To turn the cache off for one build, use `--no-cache`. To turn it off for all, set `KUDA_NO_CACHE` to any text, for example `KUDA_NO_CACHE=1`. To clear it, delete the folder. The next build makes it again:
+
+```sh
+rm -r ~/.cache/kuda/build
+```
+
+These builds always generate code, and the cache keeps nothing of them:
+
+- A build that prints a line `note: ...`. You see the note each time.
+- A build with an option that prints a report or writes another file, such as `--facts`, `--seal`, `--tape`, `--pprof`, `--instrument=counts` or `--mir=count`, and a build with `--pgo`, `--bundle` or `--tables`.
+- The forms that name the output last, the other targets such as `--target=wasm32`, and `kuda run` and `kuda test`.
+
+Limits:
+
+- The folder holds at most 512 programs and 268,435,456 bytes of them. Above that, the compiler deletes programs until three quarters are left. It does not look for the oldest one.
+- **Keep the folder to yourself.** The SHA-256 finds a damaged file, not a forged one. A person who can write to the folder can give you another program.
+- A small program gains little or nothing, because its code takes about as long as the search for the copy. On one Linux machine `examples/hello_cell.kd` took 9.3 ms with a copy and 9.8 ms without. A database server of 308,729 bytes took 66 ms with a copy and 105 ms without.
+- If the cache cannot read or write a file, the build goes on without it and prints nothing.
+- If you kill a compiler while it writes, a file whose name starts with `.tmp-` can stay in the folder. Clear the cache to delete it.
+
 ## Run a program or rebuild from a checkout
 
 `kuda run` compiles a file or a package folder for the machine that it runs on, and starts the program. The first `--` separates the source from the arguments of the program:
@@ -337,7 +389,9 @@ tests=2 passed=1 failed=1
 
 `check` and `build` report only two mistakes inside a test block: a call of an unknown function and a wrong number of arguments. `kuda test` finds the others, such as a wrong type or an undefined variable. `build` and `run` leave `test` and `verify` blocks out of the program.
 
-To test a package, pass its folder. The command then also reads the `*_test.kd` files, which every other command skips. They need the same `pkg` name. No build ships them, so `kuda.lock` and the capability list in `kuda.toml` do not cover them. Tests in imported packages do not run.
+To run the tests of one file of a larger package, pass that file. `kuda test` then reads the other files of the package too: see [Name one file of a package](#name-one-file-of-a-package).
+
+To test a package, pass its folder. The command then also reads the `*_test.kd` files, which `build`, `run` and `check` skip. They need the same `pkg` name. No build ships them, so `kuda.lock` and the capability list in `kuda.toml` do not cover them. Tests in imported packages do not run.
 
 `kuda test --list calc.kd` prints the tests of one file and runs nothing. `kuda test --emit-harness calc.kd` prints the source of a program that runs them.
 
@@ -400,7 +454,85 @@ A build of the compiler with `--bundle` generates the table and parses every bun
 
 `check` reports errors and writes no program. Pass a folder to check a package: the compiler reads its `.kd` files in the order of their names, leaves out `_test.kd` files, and requires one package name. `verify` takes the same arguments and also looks for counterexamples.
 
-Check the folder and not one of its files. A single file that uses names from its neighbors gets `KD2002` for each of them.
+Give `check` the folder and not one of its files. It reads a single file alone, so each name from another file gets `KD2002` or `KD2005`.
+
+### Name one file of a package
+
+`kuda test`, `kuda verify` and `kuda explain` also take one file of a larger package. Save these two files in a folder `shop`:
+
+```kuda
+pkg shop
+
+struct Item {
+    price: i64,
+}
+
+test "free" {
+    assert(Item.{ price: 0 }.price == 0)
+}
+```
+
+```kuda
+pkg shop
+
+func Total(items: []Item) -> i64 {
+    var sum: i64 = 0
+    for item in items {
+        sum += item.price
+    }
+    return sum
+}
+
+test "total" {
+    let items: [2]Item = [Item.{ price: 3 }, Item.{ price: 4 }]
+    assert(Total(items) == 7)
+}
+```
+
+The second file, `cart.kd`, uses `Item` from the first one, `item.kd`:
+
+```text
+$ ./bin/kuda test shop/cart.kd
+PASS total
+tests=1 passed=1 failed=0
+$ ./bin/kuda test shop
+PASS total
+PASS free
+tests=2 passed=2 failed=0
+```
+
+| Command | With a file | With a folder |
+|---|---|---|
+| `kuda test` | Runs the tests of this file | Runs the tests of every file |
+| `kuda verify` | Reports on this file | Reports on every file |
+| `kuda explain` | Shows the types and functions of this file | Shows those of every file |
+
+`--fn` and `--changed` select from the same tests. The other files of the package are the `.kd` files in the same folder with the same `pkg` name. The command reads them only if the file uses one of their names:
+
+- A program or a script that needs no other file is read alone. An error in a file next to it does not matter.
+- Each file with `func main` is a program of its own if the folder has several. It can use the files without `main`.
+- Another `_test.kd` file is read only if the file uses a name from a `_test.kd` file.
+- An error in one of the other files stops the command, and the message names that file.
+- `kuda verify --protocol` compiles every function of the package, because a protocol can name any of them.
+
+What is still refused:
+
+- `check`, `build`, `run`, `facts` and `lint` read a single file alone. So do `kuda test --list` and `--emit-harness`.
+- A name from another package needs an `import`, also when that file is in the same folder. The message names the packages of the folder:
+
+```text
+$ ./bin/kuda test both/app.kd
+both/app.kd:3:13: KD2005 at byte 21: unknown type
+package check failed for app
+note: this folder holds more than one package: app (app.kd), far (far.kd). The files of app do not see the others
+```
+
+- A folder with two packages is refused with `KD5005`:
+
+```text
+$ ./bin/kuda test both
+both/far.kd:1 near 'far': KD5005 different package; this folder holds more than one package: app (app.kd), far (far.kd)
+```
 
 ### What `check` compiles
 
@@ -427,6 +559,7 @@ What the command compiles depends on its argument:
 | A folder without `func main` | Every function and method with a body, except generic ones that nothing calls |
 | A folder of the package `main` without `func main` | Nothing. The command fails with `KD2002`, as `build` does |
 | A file that declares `func main` | The program in that file with its imports, as `kuda build -o app file.kd` does |
+| With `verify`, a file that uses names of other files, or `@realtime` | Every function of that file, or `main`, and what they reach |
 | Any other file | Nothing. Only the checker reads it |
 
 Differences between `check` and `build` that remain:
@@ -526,7 +659,7 @@ With `--json`, `check` and `verify` print one object. `codes` lists the errors, 
 
 - `offset` counts bytes from 0. `line` and `column` count from 1. A column is a byte, so a character outside ASCII takes more than one.
 - An error without a place in a source, such as a folder without Kuda files, has no `locations`.
-- `verify` lists counterexamples under `contracts`. For a package, `offsets` counts through all files together, `sources` gives the start of each file, and `locations` gives the place in the file.
+- `verify` lists counterexamples under `contracts`. For a package, `offsets` counts through all files together, `sources` gives the start of each file, and `locations` gives the place in the file. For one file of a package, `offsets` counts in that file and there are no `sources`.
 - `lint --json` has the list `findings`, and each finding has a `location`.
 
 #### Ask for one spelling
@@ -1831,6 +1964,7 @@ The same applies to a sealed compiler. It can `build` and `check` everything, bu
 - `--seal` works for package builds on Linux/amd64. For Linux/arm64 the build stops with `--seal supports linux/amd64 only`, and for the others with a line such as `--seal is not supported on darwin/arm64`.
 - `kuda run` and the [single-file driver](#choose-a-platform) do not accept `--seal`.
 - A program that uses `clock.sleep_ms` cannot be sealed: the build stops with `system call 35 has no name`. To wait, use `alt { timeout(5ms) => {}, }`.
+- `rfork` needs `/fs:rw` on `main`, or `--seal=seccomp`, because Landlock forbids every mount. See [Start a program in a private namespace](#start-a-program-in-a-private-namespace).
 - If the system-call number in a runtime of your own is not a literal, the build stops and names the function.
 
 ## Run a sealed program in a sandbox
@@ -2168,6 +2302,7 @@ You can leave out both: `@realtime` verifies every rule except the number of byt
 | `par` | `KD3405` `can block in par, which waits for its branches: ...` |
 | `net.*` | `KD3405` `can block in a network operation: ...` |
 | `os.exit` | `KD3405` `can end the program with os.exit: ...` |
+| `rfork` | `KD3405` `opens a namespace with rfork, and the kernel can make a program wait there` |
 | A call of a function value | `KD3405` `calls through a function value, and that function can block: ...` |
 | A function that declares `/fs`, `/net`, `/proc` or `/rand` after `uses`, even if it does not use it | `KD3405` `declares /fs, and that access can block: ...` |
 
@@ -2598,7 +2733,7 @@ Such a program opens its tape before the seal applies, so a program without writ
 
 ### Limits of this version
 
-- `--tape` refuses `proc.exec`, because another program takes over, and `proc.fork` and `proc.try_wait`, because a tape cannot replay a second process. It also refuses `fs.mmap_ro` and `clock.sleep_ms`.
+- `--tape` refuses `proc.exec`, because another program takes over, and `proc.fork` and `proc.try_wait`, because a tape cannot replay a second process. It also refuses `rfork`, `fs.mmap_ro` and `clock.sleep_ms`.
 - `--tape` supports package builds. `kuda run`, `kuda test` and the [single-file driver](#choose-a-platform) do not accept it.
 - A child of `proc.spawn` writes to the terminal itself. Its exit status is on the tape and its output is not. `proc.run` returns the output to the program, so it replays in full.
 - The program always has a stack of 8 MiB, whatever `ulimit -s` says. The tape uses file descriptor 200, so `ulimit -n` must be higher than that.
@@ -2974,7 +3109,7 @@ Four suites run on the Mac. For each one, you build the suite for macOS on Linux
 
 `programs` then holds the sources and binaries, and you can delete it.
 
-**[Loops with vector code](#loops-that-handle-16-bytes-per-step).** The cases cover every length from 0 to 70 at every start offset from 0 to 17, overlapping slices, ranges that end outside a slice, and slices that end where the memory of the program ends. The suite on Linux writes the output and the status of each program to `results.txt` in the folder, and the Mac must give the same.
+**[Loops with vector code](#loops-that-handle-16-bytes-per-step).** The cases cover every length from 0 to 70 at every start offset from 0 to 17, overlapping slices, ranges that end outside a slice, and slices that end where the memory of the program ends. Each case runs twice: with the default options and with `--direct`. The suite on Linux writes the output and the status of each program to `results.txt` in the folder, and the Mac must give the same.
 
 1. On Linux, build the suite, and run it with a new folder as the second argument:
 
@@ -3209,8 +3344,8 @@ For the compiler itself:
 
 ```text
 $ ./bin/kuda build --proof-opt=count -o ./rebuilt kudac/standalone
-proof-opt: removed 1410 of 19602 index checks and 28 of 69 division checks
-proof-opt: loops with vector code: 93
+proof-opt: removed 1970 of 26069 index checks and 44 of 103 division checks
+proof-opt: loops with vector code: 142
 ```
 
 The numbers count places in the emitted code, so a function that is expanded twice counts twice. A division by a literal other than 0 has no check and is not counted.
@@ -3236,7 +3371,9 @@ func equal(xs: []u8, ys: []u8, n: usize) -> bool {
 
 The program behaves as if each loop took one element at a time. That includes slices that overlap and an index check that fails.
 
-The compiler looks for these shapes and no others:
+This section describes the direct path of the compiler, which writes the code of a function in one pass. A default build also uses [an intermediate form](#compile-through-the-intermediate-form), which has vector code for more loops, such as a sum. [Which loops get vector code](#which-loops-get-vector-code) compares the two.
+
+The direct path looks for these shapes and no others:
 
 | Shape | The whole body of the `for` loop | Elements |
 | --- | --- | --- |
@@ -3249,7 +3386,7 @@ The compiler looks for these shapes and no others:
 - `xs` and `ys` are arrays or slices, given by a name or by struct fields as in `self.data[i]`. A reference to an array works too.
 - `c` is a value that the loop does not change. It can use arithmetic and casts, but no call, no element of an array, `/` or `%`.
 
-A loop that differs in any point runs one element at a time. So does a loop in a `par` branch or a `defer` body, a fill or copy over a constant range of fewer than 32 elements, and a compare of fewer than 64 bytes.
+On the direct path, a loop that differs in any point runs one element at a time. So does a loop in a `par` branch or a `defer` body, a fill or copy over a constant range of fewer than 32 elements, and a compare of fewer than 64 bytes.
 
 The compiler emits the usual loop and puts a faster one in front of it. When the program reaches the loop, the faster one does this:
 
@@ -3313,26 +3450,29 @@ An entry counts when the package, function, line and loop number all match, so m
 
 ### Compile through the intermediate form
 
-The compiler reads a function and writes its machine code in one pass. `--mir` puts an intermediate form between the two, called MIR. It is a first version, for people who work on the compiler and for programs with hot loops over numbers. It is off by default.
+The compiler has two ways to write the machine code of a function. The direct path reads the function and writes its code in one pass. The other way puts an intermediate form between the two, called MIR, and improves the function there. A default build uses MIR for each function that it can express, and the direct path for the others. `--direct` turns MIR off.
 
-`--mir=count` prints how much of the program used it. For the compiler itself:
+`--mir=count` prints how much of the program went through MIR. For the compiler itself:
 
 ```text
 $ ./bin/kuda build --mir=count -o ./rebuilt kudac/standalone
-mir: 3984 of 3993 functions (99.7 percent) went through MIR, 9 fell back
-mir: 8 fell back: the statement arena
-mir: 1 fell back: os.resources
+mir: 5226 of 5289 functions (98.8 percent) went through MIR, 63 fell back
+mir: 61 fell back: a loop with vector code
+mir: 2 fell back: a function value
 ```
 
-A function that MIR cannot express is compiled as without the flag, so a program that builds without `--mir` also builds with it. The program prints the same text, stops at the same checks with the same messages and ends with the same status.
+The numbers belong to this one program. They count each function that gets code, so a function that is [expanded at all its calls](#small-functions-expanded-at-their-calls) does not count. `100.0 percent` means that no function of the program fell back. It does not mean that MIR knows the whole language, and the next program can have another share.
+
+A function that falls back is compiled as with `--direct`, so a program that builds with `--direct` also builds without it. Both programs print the same text, stop at the same checks with the same messages and end with the same status.
 
 | Flag | Effect |
 | --- | --- |
-| `--mir` | Uses MIR for each function that it can express |
+| `--mir` | Uses MIR for each function that it can express. This is the default |
+| `--direct`, `--mir=off` | Uses the direct path for all functions |
 | `--mir=count` | The same, and prints the counts and the first reason of each function that fell back |
-| `--mir=print` | The same, and writes the MIR of each function to standard output |
+| `--mir=print` | The same, and writes the MIR of each function that did not fall back to standard output |
 | `--mir=verify` | The same, and checks the MIR after it is built and after each pass. A broken rule stops the build |
-| `--mir=check:FILE` | Reads MIR in the form of `--mir=print` from `FILE` and checks it against the functions of the program. This writes no program. The status is 1 if a function breaks a rule |
+| `--mir=check:FILE` | Reads what `--mir=print` wrote from `FILE` and checks it against the functions of the program. This writes no program. The status is 1 if a function breaks a rule |
 
 You can give the flag more than once, for example `--mir=count --mir=verify`.
 
@@ -3370,34 +3510,64 @@ b3:
 }
 ```
 
-MIR covers numbers, text, slices, arrays, structs, references, optionals, results with `?` and `??`, `match` on numbers, text and enums without data, `if`, `while`, `for`, `break`, `continue`, `defer`, `return`, `fail`, calls and `print`. A function falls back when it uses one of these:
+MIR covers these statements: `let`, `var`, assignments, `if`, `guard`, `while`, `for`, `match`, `break`, `continue`, `defer`, `errdefer`, `return`, `fail`, `arena` and calls. It covers numbers, text, slices, arrays, structs, tuples, references, optionals, results with `?` and `??`, enums without data, the `atomic` functions, `os.resources` and `print`. A function falls back when it has one of these:
 
-- `par`, `alt`, channels, `arena` or network calls.
+- A loop with vector code that only the direct path has. See [the next section](#which-loops-get-vector-code).
+- `par`, `alt`, channels or network calls.
 - Vector values, matrices, or one of the `math` functions `sqrt`, `sin`, `cos`, `tan`, `exp`, `atan2` and `copysign`.
 - A [`@banked` variable](#keep-two-copies-of-a-package-variable), or `proc.fork` in a program with tasks.
 - `@assert_fact` or a budget for disk writes.
+- An entry in the report that you give with [`--pgo`](#use-measured-counts).
 - An enum with data, or a `match` with a condition, a name for the value or a block that gives a value.
 - A [function value or a closure](#function-values-and-closures).
 - More than 32,768 instructions, 2,048 blocks or 512 variables.
 
-The passes compute constants, remove copies, repeated and unused work, and move work that does not change out of a loop. In a loop that calls nothing and has one exit, an index check that would run in each step runs once before the loop, for the last index.
+The passes compute constants, remove copies, repeated and unused work, and move work that does not change out of a loop. They turn `/` and `%` of an unsigned number by a power of two into a shift or a mask, and leave out a store that a later store covers. In a loop that calls nothing and has one exit, an index check that would run in each step runs once before the loop, for the last index.
 
-Measure your program before you decide. This is the best of seven runs on the host of the first table, with other work running:
+This is the median of 15 runs on a host with the same processor as the first table, with other work running:
 
-| Program | Without `--mir` | With `--mir` | `gcc -O2` |
-| --- | --- | --- | --- |
-| Prime sieve | 133 ms | 134 ms | 109 ms |
-| Recursive Fibonacci | 34 ms | 38 ms | 23 ms |
-| FNV hash over 1 MiB, 200 rounds | 162 ms | 161 ms | 162 ms |
-| Matrix multiplication | 17 ms | 12 ms | 13 ms |
+| Program | `--direct` | Default |
+| --- | --- | --- |
+| Prime sieve | 167 ms | 167 ms |
+| Recursive Fibonacci | 51 ms | 59 ms |
+| FNV hash over 1 MiB, 200 rounds | 231 ms | 227 ms |
+| Matrix multiplication | 24 ms | 16 ms |
+| Comparison of 1 MiB of `u8`, 2,000 rounds | 73 ms | 77 ms |
 
-What to know before you use it:
+The default is slower for Fibonacci. Measure your program with both.
 
-- It works for Linux/amd64, Linux/arm64 and macOS. The Linux/arm64 programs were tested in an emulator only.
-- `--tape`, `--instrument=counts` and a build of a library without `main` do not use MIR. `--pgo` has no effect on a function that goes through MIR.
-- MIR has vector code for a fill, a copy and a sum of elements, but not for a comparison. A loop that compares large data is much slower than without the flag. A loop that adds up the elements of a slice is faster.
-- Frames have other sizes with `--mir`. When a stack limit or an `@assert_fact` does not hold because of that, the whole program is compiled without MIR. A limit that holds only with the smaller frames of MIR passes a build with `--mir` and stops one without it.
-- `kuda build --facts` describes the code of that build. `kuda facts` has no `--mir`.
+What to know:
+
+- MIR works for Linux/amd64, Linux/arm64 and macOS. Programs for Windows and iOS take the direct path. The Linux/arm64 programs were tested in an emulator only.
+- `--tape`, `--instrument=counts`, `--pprof`, `kuda test` and a build of a library without `main` do not use MIR.
+- The two paths give a function frames of other sizes. When a stack limit or an `@assert_fact` does not hold because of MIR, the whole program takes the direct path. A limit that holds only with the smaller frames of MIR passes a default build and stops one with `--direct`.
+- `kuda build --facts` describes the code of that build. `kuda facts` has no flag for the path.
+
+### Which loops get vector code
+
+A loop with vector code handles 16 bytes per step instead of one element. Each path knows some loops that the other does not:
+
+| Loop | Direct path | MIR |
+| --- | --- | --- |
+| Fill, `xs[i] = c`, or copy, `xs[i] = ys[i]` | `bool` and integers | Any number, also in a `while` loop. The index is `i`, and no index check stays in the loop |
+| Fill or copy with an offset, `xs[at + i] = ys[i]` | `bool` and integers | No, unless all index checks are proven or run before the loop |
+| Compare, `if xs[i] != ys[i] { ... }` | `bool` and integers | No |
+| Sum, `total += xs[i] as u64` | No | `u8`. On amd64 also `u32`, `u64` and `i64` |
+| `xs[i] = ys[i] + zs[i]`, or with `-` or `*` | No | `i32`, `u32`, `f32` and `f64` |
+
+A default build never loses vector code that the direct path has. When the direct path has vector code for a loop and MIR does not, the whole function takes the direct path. So this function has vector code for the comparison and adds one element at a time:
+
+```kuda
+func check(xs: []u8, ys: []u8) -> u64 {
+    guard xs.len == ys.len else { return 0 }
+    var total: u64 = 0
+    for i in 0..xs.len { total += xs[i] as u64 }
+    for i in 0..xs.len { if xs[i] != ys[i] { return 0 } }
+    return total
+}
+```
+
+Put the two loops in two functions, and both have vector code. `--proof-opt=count` prints how many loops got it. `--simd=scalar` and `--proof-opt=off` leave out all of it, on both paths.
 
 ### Speed of macOS programs
 
@@ -3545,7 +3715,7 @@ The names of dependency and package must match. The compiler rejects conflicting
 | `KD5002` | There is no bundled library with this name |
 | `KD5003` | The import is missing, relative, or names a module that the manifest does not declare |
 | `KD5004` | The import is an `internal` package of another parent folder |
-| `KD5005` | The files of a folder name different packages |
+| `KD5005` | The files of a folder name different packages. The message lists each package with one of its files, and `check --json` has them under `packages` |
 | `KD5011` | A file imports two packages whose names end in the same word |
 | `KD5014` | The version is not in the cache, or the manifest in the cache has another name or version |
 
@@ -3672,7 +3842,7 @@ It does these steps, and stops at the first one that fails:
 1. It runs the [verifier](#verify-the-bootstrap-in-isolation). Its first three builds use the grammar and the runtime sources of the checkout, the fourth uses the copy inside the rebuilt compiler. Builds two to four must be the same, byte for byte.
 2. It copies the sources, this manual, the Git revision and the compiler into a folder.
 3. It rebuilds the compiler from that folder and compares the bytes.
-4. It runs the test suites from that folder.
+4. It runs the test suites from that folder with `scripts/run_suites.kd`, several at the same time. Their output is in the folder `suites` of the output folder.
 5. It writes the archive and its SHA-256.
 
 With `qemu-aarch64` on the `PATH`, the tests also run arm64 programs. Without it, they only check the headers of the arm64 files.
@@ -4995,6 +5165,96 @@ This prints `the child ended with 7`.
 
 To start another program, use [`proc.start`](#child-processes).
 
+## Start a program in a private namespace
+
+On Linux, `rfork(1) { ... }` gives the programs that a block starts a view of the files of their own. In the block, `bind(from, to)` puts the folder or file `from` at the path `to`. Save this as `private.kd`:
+
+```kuda
+pkg main
+
+import std.plan9
+
+func main() -> !i32 uses /fs:rw, /proc:exec, /proc/ns:ctl {
+    fs.mkdir_all("work/tmp")?
+    let args: [2]str = ["-c", "echo one > /tmp/note; /bin/cat /tmp/note"]
+    rfork(plan9.RFNAMEG) {
+        bind("work/tmp", "/tmp")
+        return proc.spawn("/bin/sh", args[..])?
+    }
+}
+```
+
+`./bin/kuda run private.kd` prints `one`. The file is `work/tmp/note`, and the real `/tmp` has no `note`. So two programs that both write `/tmp/note` can run at the same time. `scripts/run_suites.kd` starts the test suites of the compiler this way.
+
+#### What the block does
+
+- **Which programs.** A binding counts from its statement to the end of the block, for each program that `proc.run`, `proc.spawn`, `proc.start` or `proc.start_pipes` starts. A function that the block calls can start the program. Everything that this program starts sees the same files.
+- **Your own program** keeps its view, and so does every other program.
+- **The end.** Every way out of the block removes its bindings: its end, `return`, `break`, `continue`, `?` and `fail`. A program that still runs keeps its view.
+- **Order.** The bindings are made in the order of the source, and `from` is read with the bindings before it. A block in a block adds its bindings to those of the outer one.
+- **Capability.** `rfork` needs `/proc/ns:ctl`, and the calls that start programs need `/proc:exec`. `/proc:ctl` grants both.
+
+| Statement | Flags |
+|---|---|
+| `rfork(1)` | 1 is a new namespace, `plan9.RFNAMEG`. The other flags of Plan 9 are refused |
+| `bind(from, to)`, `bind(from, to, 0)` | Read and write. 1, `plan9.MOUNT_REPL`, means the same |
+| `bind(from, to, 8)` | Read only, `plan9.MOUNT_READONLY`, also for the mounts below `from`. A write fails with error 30 |
+
+#### What the started program can do
+
+The program runs in a new user and mount namespace. It has the same user and group, and it reads and writes the same files as without the block, apart from the bindings.
+
+- It has no rights in the new namespace, so it cannot undo a binding.
+- `sudo` and other programs that change the user get no more rights.
+- Files of other users belong to `nobody` there.
+
+#### When a program does not start
+
+The kernel makes the bindings when a program starts. If one of them fails, the call fails with the error number, and the program does not run. It never runs without its bindings.
+
+| Error | Cause |
+|---|---|
+| 1 | The kernel gives this user no namespaces, for example in a changed root folder |
+| 2 | `from` or `to` does not exist. A binding makes no folder and no file |
+| 2, for the folder | The current folder is not there in the new view. Pass an absolute `cwd` to `proc.start`, or change the bindings |
+| 7 | More than 64 bindings in the open blocks, or more than 65,536 bytes of paths |
+| 20 | One of the two paths is a folder and the other one is a file |
+| 22 | A path is empty, has more than 4,095 bytes or holds a zero byte, or `to` is the root folder |
+| 28 | The limit in `/proc/sys/user/max_user_namespaces` is reached |
+| 38 | A read-only binding on a kernel before Linux 5.12 |
+| 95 | `proc.exec` in a function that the block calls. The new program would not see the bindings |
+
+#### Which view a path uses
+
+| Path | View |
+|---|---|
+| The program, and `cwd` of `proc.start` and `proc.start_pipes` | The new one |
+| The files for input, output and errors of `proc.start` | The one of your program |
+| `from` and `to` | The new one, with the bindings before this one. A relative path starts at the current folder of your program |
+| A path in a function that the block calls, such as `fs.open_ro(path)` | The one of your program. The compiler refuses this only in the block itself |
+| `net.listen("unix:/path")` | The one of your program |
+
+#### What the compiler refuses
+
+| Refused | Message |
+|---|---|
+| An `fs` call with a path in the block | `fs.open_ro in an rfork block: the bindings are only for the programs that the block starts, not for its own file calls. Do the file work before the block, or in the started program` |
+| `proc.exec` in the block | `proc.exec in an rfork block: the program that replaces this one does not see the bindings. Use proc.spawn or proc.start` |
+| `bind` without a block around it | `bind outside an rfork block: ...` |
+| `bind` in a closure | `bind in a closure: write it in the rfork block itself` |
+| Another flag, or one that is not a constant | `rfork with these flags: this compiler builds only rfork(1), a new namespace. ...` |
+| A program with `par`, `chan` or `alt` | `rfork in a program with tasks: another task could start a program while the block is open. par is at main.kd:5` |
+| `@realtime` code | `KD3405 tick is @realtime but opens a namespace with rfork, and the kernel can make a program wait there` |
+| `--tape` | `--tape cannot replay a program with rfork: a tape does not hold what the started programs see` |
+| `--seal` with rules for files | `--seal cannot build rfork with file rules: Landlock forbids every mount. Declare /fs:rw on main, or use --seal=seccomp` |
+| macOS, Windows, iOS and WebAssembly | `rfork on darwin/arm64: a private namespace needs Linux` |
+
+- Calls with an open file, such as `fs.read_fd`, `fs.write_fd` and `fs.close`, work in the block.
+- In a sealed program, the started program [inherits the seal](#programs-that-start-other-programs). It needs a list that covers its own calls.
+- `kuda verify` runs a `verify` block with `rfork` in [its own model](#check-a-verification-block), on every platform.
+- `mount` is not built.
+- The bindings were tested on Linux/amd64. `qemu-aarch64` cannot make a user namespace, so a call that starts a program fails there with error 22. Test a Linux/arm64 program with `rfork` on its own system.
+
 ## Size limits
 
 A package can hold up to 5,767,168 bytes of source. `check` and `build` count its files together, without the test files, and refuse a larger package without checking any of it:
@@ -5037,11 +5297,12 @@ The compiler counts the program with all imported packages. The message starts w
 | Functions | 32,768 |
 | Declarations | 32,768 |
 | Machine code and data | 16,777,216 bytes |
+| `rfork` blocks | 512 |
 | Calls in a program with `@realtime` | 131,071. A call inside an expanded function counts at each place where it is expanded |
 
 #### Memory
 
-The tables have a fixed size, so the compiler reserves 898 MB of address space at each start. It uses only the part that a package fills: 20 MB for a check of a small file and 188 MB for a check of `kudac/standalone`.
+The tables have a fixed size, so the compiler reserves 920 MB of address space at each start. It uses only the part that a package fills: 21 MB for a check of a small file and 205 MB for a check of `kudac/standalone`.
 
 The largest package of this repository is the checker library, the files with `kudac=` in `kudac/standalone/native.libs`. A build of the compiler embeds them without a check. This suite checks them as one package and tests the limits:
 
@@ -5512,6 +5773,7 @@ The language server and the agent server read standard input and have no tasks, 
 | Buffer of a channel | 1 to 256 items. The items are scalars |
 | `alt` | One arm, and it is a timeout: `alt { timeout(5ms) => {}, }` |
 | Descriptors of one `net.poll` | 256 |
+| Bindings in the open [`rfork` blocks](#start-a-program-in-a-private-namespace) | 64, with 65,536 bytes of paths |
 
 Tasks that wait to send to a channel take turns in the order of their arrival. Tasks that wait to receive have a queue of their own. A task that comes later cannot take the next item or the next free place from a task in the queue. This is no time limit: a waiting task goes on only when a thread runs it, and when another task sends an item or frees a place. With `--io=uring` the [order can differ](#what-else-differs-from-a-build-without-the-flag).
 

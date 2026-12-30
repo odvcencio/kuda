@@ -267,7 +267,7 @@ A grant is a value that gives a function access to one entry of a `cap` block. [
 | `KD5002` | The import does not exist here | Check the spelling. `x.browser` needs `--target=browser`. |
 | `KD5003` | The compiler does not find the package, or the path starts with `./`. Also a page of `@mdpp_file` that is missing or outside the folder of its `.kd` file | Write the path from the name of the module, such as `app.storage`. Put the page into the folder of the `.kd` file or below it. |
 | `KD5004` | The package is inside an `internal` folder of somebody else | Use the public part of the module. |
-| `KD5005` | Files in one folder have different `pkg` names | Give them the same name. |
+| `KD5005` | Files in one folder have different `pkg` names. The message lists them | Give them the same name, or move one package to a folder of its own. |
 | `KD5010` | A file differs from the lock file | Undo the change, or write the lock again. |
 | `KD5011` | Two packages or two imports have the same name | Rename one with `as`. |
 | `KD5012` | A project has more packages or settings than the compiler can hold | Split it. |

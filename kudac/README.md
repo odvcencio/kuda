@@ -47,7 +47,7 @@ A compiler that builds itself must reach a **fixed point**: the second and the t
 5. The writer of the platform puts code, texts and tables into one file.
 6. `standalone/output.kd` replaces the output file at the end, so a build that fails changes nothing.
 
-`build --mir` sends each function that it can express through a second path between steps 4 and 5: the typed intermediate form MIR and its passes.
+A default build then sends each function that it can express through a second path between steps 4 and 5: the typed intermediate form MIR and its passes. `build --direct` leaves this out. [Compile through the intermediate form](standalone/README.md#compile-through-the-intermediate-form) says which functions keep the code of step 4.
 
 ## The checker library
 
@@ -122,11 +122,13 @@ A compiler that builds itself must reach a **fixed point**: the second and the t
 | `standalone/serve.kd` | Input and output of `lsp` and `mcp` |
 | `standalone/serve_names.kd` | Reads the files of a package for the requests about names |
 | `standalone/testing.kd` | `kuda test` |
+| `standalone/part.kd` | One file of a package as the argument of `test`, `verify` or `explain`: whether it needs the other files, and which ones |
 | `standalone/embed.kd` | `--embed`, and reading the pages of `@mdpp_file` |
 | `standalone/mdpp.kd` | `@mdpp` and `@mdpp_file`: the path rules, and the HTML as a value of the program |
 | `standalone/markdown.kd`, `standalone/markdown_text.kd`, `standalone/markdown_code.kd` | Markdown to HTML: the blocks of a page, the text in a block, and the colours of code |
 | `standalone/host.kd` | Embedded library, and reading source files |
 | `standalone/output.kd` | Replaces output files after a complete build |
+| `standalone/cache.kd` | The build cache: its key and its files |
 | `standalone/get.kd` | Starts the program that downloads modules |
 | `standalone/get/main.kd` | That program. It is separate because the compiler has no right to use the network |
 | `standalone/fetch.kd` | A trial command for `std.https` that `kuda help` does not list |
@@ -211,7 +213,7 @@ A compiler that builds itself must reach a **fixed point**: the second and the t
 | `standalone/windows.kd` | Calls into Windows, and the Windows program file |
 | `standalone/windows_parallel.kd` | Tasks on Windows |
 
-### The intermediate form of `build --mir`
+### The intermediate form MIR
 
 | File | What it does |
 |---|---|
@@ -331,7 +333,7 @@ Four more files are part of the compiler only:
 | `standalone/runtime/modules.kd` | Finds modules for the loader and reads manifests |
 | `standalone/runtime/grammar.kd` | Loads the parser table, and runs the checker and the linter on a package |
 | `standalone/runtime/serve.kd` | Calls the language and agent servers |
-| `standalone/runtime/output.kd` | File operations of `standalone/output.kd` |
+| `standalone/runtime/output.kd` | Operations that only the compiler needs: files of a build, its own image, large memory pages |
 
 `standalone/runtime/get.kd` belongs to the program of `kuda get`.
 
@@ -344,7 +346,7 @@ Each suite is a program in `scripts/`. Its first comment says what it tests and 
 | Checker, or what `check` and `build` accept | `test_kudac_verdict.kd`, `test_kudac_wave5_lang.kd`, `test_kudac_errors.kd`, `test_kudac_derive.kd` |
 | Borrows: overlapping views, and views that outlive their storage | `test_kudac_borrow.kd` |
 | Enums and `match`, tuples, function values, generic code and methods, formats, constants | `test_kudac_enum.kd`, `test_kudac_tuple.kd`, `test_kudac_funcval.kd`, `test_kudac_generic.kd`, `test_kudac_format.kd`, `test_kudac_const.kd` |
-| Command line | `test_kudac_cli.kd`, `test_kudac_tools.kd`, `test_kudac_capacity.kd`, `test_kudac_lock.kd` |
+| Command line | `test_kudac_cli.kd`, `test_kudac_cache.kd`, `test_kudac_tools.kd`, `test_kudac_capacity.kd`, `test_kudac_lock.kd` |
 | Formatter | `test_kudac_fmt.kd` |
 | Markdown pages (`@mdpp`, `@mdpp_file`) | `test_kudac_mdpp.kd` |
 | Editor and agent servers | `test_kudac_native_serve.kd` |
@@ -352,11 +354,14 @@ Each suite is a program in `scripts/`. Its first comment says what it tests and 
 | Code for arm64 | `test_kudac_arm64.kd` |
 | macOS, Windows | `test_kudac_darwin.kd`, `test_kudac_darwin_tasks.kd`, `test_kudac_windows.kd` |
 | Browser target | `test_kudac_browser.kd` |
-| MIR | `test_kudac_mir.kd` |
+| MIR | `test_kudac_mir.kd`, `test_kudac_mir_opt.kd` |
 | Facts, `@realtime`, `@constant_time`, profiles | `test_kudac_facts.kd`, `test_kudac_realtime.kd`, `test_kudac_constant_time.kd`, `test_kudac_pprof.kd` |
 | Seal and sandbox | `test_kudac_seal.kd`, `test_kudac_cell.kd` |
+| Private namespaces (`rfork`, `bind`) | `test_kudac_namespace.kd` |
 | Tape | `test_kudac_tape.kd`, `test_kudac_where.kd`, `test_kudac_tape_cross.kd` |
 | Scheduler and network | `test_kudac_net_wakeup.kd`, `test_kudac_uring.kd` |
 | Libraries | `test_kudac_stdlib.kd`, `test_kudac_collections.kd`, `test_kudac_space.kd`, `test_kudac_tls.kd`, `test_kudac_archive.kd`, `test_kudac_font.kd`, `test_kudac_math3d.kd`, `test_kudac_pqc.kd`, `test_stdlib_ergonomics.kd`, `test_stdlib_url_http_mode.kd` |
+
+`kuda run scripts/run_suites.kd -- <path-to-kuda>` runs the suites of a release at the same time. The list is in that script. Name one or more suites after the compiler to run only those.
 
 `kuda run scripts/check_policy.kd` checks that a branch adds no Go file, no Makefile and no shell script. It needs a Git checkout with `origin/main`.

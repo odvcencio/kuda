@@ -64,6 +64,7 @@ Good to know:
 - It writes the file when `main` returns. A program that ends with `os.exit` writes none.
 - Only you can read the file (mode 600).
 - `os.argv` still contains the `--cpuprofile` argument.
+- Without the argument, a program built with `--pprof` writes to the path in the variable `KUDA_CPUPROFILE`: `KUDA_CPUPROFILE=cpu.pb.gz ./work`. This is for a program that another one starts. The programs that it starts get the variable too, so two of them can write the same file. A program built without `--pprof` does not read it.
 - `--pprof` does not go together with `--instrument=counts` or `--tape`.
 
 ## Count calls and loops

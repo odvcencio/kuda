@@ -115,7 +115,7 @@ The cache is `$KUDA_MOD_CACHE`, or `$XDG_CACHE_HOME/kuda/mod`, or `$HOME/.cache/
 | `KD5002` | no such `std.` or `x.` module |
 | `KD5003` | the package is not found or not declared |
 | `KD5004` | an `internal` package is used from outside its parent folder |
-| `KD5005` | one folder has two `pkg` names |
+| `KD5005` | one folder has two `pkg` names; the message lists them with a file of each |
 | `KD5010` | a source does not match `kuda.lock` |
 | `KD5014` | the module is not in the cache, or has another name or version |
 | `KD5015` | `kuda audit`: a version is neither a version tag nor a commit |

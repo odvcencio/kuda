@@ -74,16 +74,77 @@ func LintFiles(paths: []str, json: bool, group: bool, table: str, strict: bool) 
     }
 }
 
-func package_mismatch(unit: []u8, src: []u8, off: usize, json: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+// The packages of a folder that holds more than one, each with its first file.
+var folder_names: [512]CliSpan
+
+var folder_files: [512]CliSpan
+
+var folder_count: usize
+
+func ForgetPackages() {
+    folder_count = 0
+}
+
+func NotePackage(raw: []u8, file: str) {
+    let name = package_name(raw, "main")
+    for i in 0..folder_count {
+        if cli_string(folder_names[i]) == name {
+            return
+        }
+    }
+    if folder_count == folder_names.len {
+        return
+    }
+    var start = file.len
+    while start > 0 && file[start - 1] != 47 {
+        start -= 1
+    }
+    folder_names[folder_count] = cli_store(name, "", "")
+    folder_files[folder_count] = cli_store(str.slice(file, start, file.len), "", "")
+    folder_count += 1
+}
+
+// A clause for a message, or nothing if there are not two packages.
+func FolderPackages() -> str {
+    if folder_count < 2 {
+        return ""
+    }
+    var s = "this folder holds more than one package: "
+    for i in 0..folder_count {
+        if i == 12 {
+            return cli_join(s, ", and others", "")
+        }
+        if i > 0 {
+            s = cli_join(s, ", ", "")
+        }
+        s = cli_join(s, cli_string(folder_names[i]), cli_join(" (", cli_string(folder_files[i]), ")"))
+    }
+    return s
+}
+
+func package_mismatch(unit: []u8, src: []u8, off: usize, json: bool, raw: []u8, names: []str, ends: []usize) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    ForgetPackages()
+    var start: usize = 0
+    for i in 0..names.len {
+        NotePackage(raw[start..ends[i]], names[i])
+        start = ends[i]
+    }
     cli_reset_position()
     let p = cli_position(unit, cli_offset(unit, src, off as u32))
     if json {
         print("{\"ok\":false,\"stage\":\"package\",\"errors\":1,\"decls\":0,\"codes\":[\"KD5005\"],\"locations\":[")
         cli_position_json(p)
+        print("],\"packages\":[")
+        for i in 0..folder_count {
+            if i > 0 {
+                print(",")
+            }
+            print("\"{}\"", cli_string(folder_names[i]))
+        }
         println("]}")
     } else {
         eprintln("kudac: package failed (1 errors)")
-        eprintln("{}:{}:{}: KD5005 at byte {}: different package", p.file, p.line, p.column, p.offset)
+        eprintln("{}:{}:{}: KD5005 at byte {}: different package; {}", p.file, p.line, p.column, p.offset, FolderPackages())
     }
     return 1
 }
@@ -112,9 +173,16 @@ func HasMain(src: []u8) -> bool {
     return false
 }
 
-// The declared package name, for a message printed before any parse.
+// The declared package name, for a message printed before any parse. A script
+// can have one below its first line.
 func package_name(raw: []u8, fallback: str) -> str {
-    let p = asi_skip_ws_comments(raw, 0)
+    var top: u32 = 0
+    if raw.len > 1 && raw[0] == 35 && raw[1] == 33 {
+        while top < raw.len as u32 && raw[top] != 10 {
+            top += 1
+        }
+    }
+    let p = asi_skip_ws_comments(raw, top)
     if p + 3 >= raw.len || !ast_src_eq(raw, p, p + 3, "pkg") {
         return fallback
     }
@@ -177,7 +245,10 @@ func CheckPackageIn(cmd: str, raw: []u8, names: []str, ends: []usize, json: bool
         if asi_overflow() {
             return cli_full(unit, src, json, "asi", 0)
         }
+        let prev_skip: bool = g_skip_cst_stats
+        g_skip_cst_stats = true
         let pr = gtsv3_parse(blob, src)
+        restore_skip_cst_stats(prev_skip)
         // An error at the end of the file is not on the added line.
         if !pr.ok || pr.error_count != 0 {
             return cli_syntax(blob, unit[0..unit.len - 1], src, json, 1)
@@ -220,7 +291,7 @@ func CheckPackageIn(cmd: str, raw: []u8, names: []str, ends: []usize, json: bool
                 if i == 0 {
                     expected[n] = bytes[j]
                 } else if n >= size || expected[n] != bytes[j] {
-                    return package_mismatch(unit, src, name, json)
+                    return package_mismatch(unit, src, name, json, raw, names, ends)
                 }
                 n += 1
             }
@@ -232,7 +303,7 @@ func CheckPackageIn(cmd: str, raw: []u8, names: []str, ends: []usize, json: bool
             return cli_full(unit, src, json, "package", 0)
         }
         if found == 1 && n > 0 && n != size {
-            return package_mismatch(unit, src, name, json)
+            return package_mismatch(unit, src, name, json, raw, names, ends)
         }
         if found != 1 || n == 0 || n != size {
             eprintln("expected one matching package in {}", names[i])
@@ -291,6 +362,46 @@ func ReadPackage(raw: []u8, names: []str, ends: []usize, scratch: []mut u8) -> b
     return read.ok
 }
 
+// What the checker says about one file without the other files of its package:
+// 0 if it accepts the file, 2002 or 2005 if a name is missing, or else the code
+// of another problem. It prints nothing. A syntax error counts as 0, because no
+// other file can help.
+func CodeAlone(raw: []u8, scratch: []mut u8) -> u32 {
+    let blob = cli_builtin_grammar()
+    if gtsv3_load(blob) != 0 {
+        return 0
+    }
+    ast_init_syms(blob)
+    let src = scratch[0..asi_check_into(raw, scratch)]
+    if asi_overflow() {
+        return 0
+    }
+    let pr = gtsv3_parse(blob, src)
+    if !pr.ok || pr.error_count > 0 {
+        return 0
+    }
+    let ar = ast_build(blob, pr.root, src)
+    if g_full != 0 || !ar.ok {
+        return 0
+    }
+    if fl_test_blocks {
+        tr_block_bodies(blob)
+    }
+    let _sum = sema_check(blob, src)
+    var found = 0u32
+    for i in 0..sema_diag_count() {
+        let code = sema_diag_code_at(i)
+        if code == 2002 || code == 2005 {
+            return code
+        }
+        // These two are findings of verify.
+        if code != 3204 && code != 4301 {
+            found = code
+        }
+    }
+    return found
+}
+
 // Check one file after its "headers" pass. The report of verify lists the
 // sources of a directory, and not the name of a single file.
 func CheckFile(cmd: str, raw: []u8, name: str, json: bool, scratch: []mut u8) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
@@ -334,7 +445,10 @@ func CheckBundleSource(blob: []u8, raw: []u8, name: str) -> bool uses /io/stdout
     if asi_overflow() {
         return cli_full(raw, src, false, "asi", 0) == 0
     }
+    let prev_skip: bool = g_skip_cst_stats
+    g_skip_cst_stats = true
     let pr = gtsv3_parse(blob, src)
+    restore_skip_cst_stats(prev_skip)
     if g_full != 0 {
         return cli_full(raw, src, false, "parse", 0) == 0
     }

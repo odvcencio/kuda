@@ -30,6 +30,9 @@ later sample positions unchanged.
 | `sample1D(pixel,index,d)` | One scalar strictly between zero and one. All three arguments are `u32`. |
 | `sample2D(pixel,index,d)` | A `vec2` containing the scalar coordinates for `d` and `d+1u`. Start at an even dimension for 2D stratification. |
 | `cosineHemisphere(xi)` | A local +Z unit direction in `xyz` and its solid-angle density in `w`. |
+| `uniformDisk(xi)` | Concentric area-preserving unit disk point `(x, y)` in `vec2`. |
+| `uniformSphere(xi)` | Uniform unit sphere direction in `xyz` and constant PDF `1/(4*pi)` in `w`. |
+| `uniformCone(cosThetaMax,xi)` | Uniform local +Z cone direction in `xyz` and solid-angle PDF in `w` (`0.0` at `cosThetaMax == 1.0`). |
 | `powerHeuristic(a,b)` | The multiple importance sampling weight for the first strategy. |
 
 You can organize a six-bounce tracer with the following allocation.
@@ -48,6 +51,27 @@ At each bounce compute `d = 4u+8u*bounce`, starting with bounce zero.
 Reserve extra pairs when you need additional decisions. For example,
 a [fiber bounce](SELENA_FIBERS.md) takes four variates. Never reuse the
 same pair for both choosing a light and sampling a direction.
+
+## Sample the sun or another narrow cone
+
+`uniformCone` takes the cosine of the half angle. The half angle of the sun is
+about 0.27 degrees or 0.0047 radians, and its cosine is `0.99998896`:
+
+```selena
+material SunRays kind screen {
+    surface(screen) -> color {
+        let xi = sample2D(u32(screen.uv.x*256.0),u32(screen.uv.y*256.0),4u)
+        let ray = uniformCone(0.99998896,xi)
+        return vec3(ray.xy*100.0+vec2(0.5),ray.z)
+    }
+}
+```
+
+The function works with `1 - cos` inside, so the directions fill the cone
+evenly. Only the argument is rounded: next to one, a 32-bit float has steps of
+`6e-8`, so the solid angle of the sun is right to about 0.3%. The cosine of a
+half angle below 0.014 degrees rounds to one, and the result is then the axis
+with the PDF `0.0`.
 
 ## Use the PDF in a path weight
 
@@ -90,9 +114,12 @@ so both endpoints are excluded and every value fits exactly in binary32.
 ## Verify the CPU and GPU
 
 With `import std.selena`, call `selena.Sample1D`, `selena.Sample2D`,
-`selena.CosineHemisphere` and `selena.PowerHeuristic`. The Kuda reference
-uses `f64` and `[2]f64` for scalar and paired results. The hemisphere
-sample has `direction` and `pdf` fields.
+`selena.CosineHemisphere`, `selena.UniformDisk`, `selena.UniformSphere`,
+`selena.UniformCone` and `selena.PowerHeuristic`. The Kuda reference
+uses `f64` and `[2]f64` for scalar and paired results. The hemisphere,
+sphere and cone samples share `HemisphereSample` (`direction` and `pdf`).
+
+See also [`examples/selena/sampling/area_lights.sel`](../examples/selena/sampling/area_lights.sel).
 
 ```sh
 kuda test stdlib/selena/geometry

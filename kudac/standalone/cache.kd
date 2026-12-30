@@ -1,0 +1,669 @@
+pkg main
+
+import kudac
+
+// The build cache. `kuda build` keeps the programs that it made, and a build
+// with the same input copies the program instead of compiling it again.
+//
+// A wrong program from here would be worse than a slow build, so the key holds
+// everything that the code generator reads: the compiler itself, the options,
+// the environment, the project and each source. What prints a note or a report,
+// or writes a second file, is not stored. An error of the cache is silent and
+// only means that the program is compiled.
+const (
+    CacheKeyHexLen: usize = 64
+    CacheChunk: usize = 65536
+    CachePathLimit: usize = 4096
+    // More than this and cacheTrim deletes programs, down to three quarters.
+    CacheMostBytes: u64 = 268435456
+    CacheMostPrograms: usize = 512
+    CacheDomain: str = "kuda-build-cache-v2"
+)
+
+var noCache: bool
+
+// The key is known, and the program can be stored.
+var cacheReady: bool
+
+// This build printed a note that a copied program could not print again.
+var cacheNoted: bool
+
+var cacheDirLen: usize
+
+var cacheDirBuf: [CachePathLimit]u8
+
+var cacheBinBuf: [CachePathLimit]u8
+
+var cacheShaBuf: [CachePathLimit]u8
+
+var cacheTmpBuf: [CachePathLimit]u8
+
+var cacheSelfBuf: [CachePathLimit]u8
+
+var cacheChunkBuf: [CacheChunk]u8
+
+var cacheMix: [4]u64
+
+var cacheList: [262144]u8
+
+var cacheKeyHex: [CacheKeyHexLen]u8
+
+var cacheShaHex: [CacheKeyHexLen]u8
+
+var cacheReadSha: [CacheKeyHexLen]u8
+
+var cacheBinLen: usize
+
+var cacheShaLen: usize
+
+func cacheHexDigit(n: u32) -> u8 {
+    let d = n & 15u32
+    if d < 10u32 {
+        return (48u32 + d) as u8
+    }
+    return (87u32 + d) as u8
+}
+
+func cacheFormatSha(mut dst: []mut u8) {
+    for i in 0..8 {
+        let w = kudac.pkg_sha_word(i as u32)
+        dst[i * 8] = cacheHexDigit(w >> 28u32)
+        dst[i * 8 + 1] = cacheHexDigit(w >> 24u32)
+        dst[i * 8 + 2] = cacheHexDigit(w >> 20u32)
+        dst[i * 8 + 3] = cacheHexDigit(w >> 16u32)
+        dst[i * 8 + 4] = cacheHexDigit(w >> 12u32)
+        dst[i * 8 + 5] = cacheHexDigit(w >> 8u32)
+        dst[i * 8 + 6] = cacheHexDigit(w >> 4u32)
+        dst[i * 8 + 7] = cacheHexDigit(w)
+    }
+}
+
+func cacheIsLowerHex(b: u8) -> bool {
+    return (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+func cachePutU64(v: u64) {
+    var buf: [8]u8
+    buf[0] = (v & 255u64) as u8
+    buf[1] = ((v >> 8u64) & 255u64) as u8
+    buf[2] = ((v >> 16u64) & 255u64) as u8
+    buf[3] = ((v >> 24u64) & 255u64) as u8
+    buf[4] = ((v >> 32u64) & 255u64) as u8
+    buf[5] = ((v >> 40u64) & 255u64) as u8
+    buf[6] = ((v >> 48u64) & 255u64) as u8
+    buf[7] = ((v >> 56u64) & 255u64) as u8
+    kudac.pkg_sha256_update(buf[..])
+}
+
+func cachePutBool(v: bool) {
+    var buf: [1]u8
+    if v {
+        buf[0] = 1u8
+    } else {
+        buf[0] = 0u8
+    }
+    kudac.pkg_sha256_update(buf[..])
+}
+
+func cachePutBytes(data: []u8) {
+    cachePutU64(data.len as u64)
+    if data.len > 0 {
+        kudac.pkg_sha256_update(data)
+    }
+}
+
+func cachePutStr(s: str) {
+    cachePutBytes(s.bytes())
+}
+
+// Mix the bytes of the compiler and of its library into four numbers. This
+// reads every byte in a small part of the time of SHA-256. It does not stop a
+// person who makes a compiler to fit the numbers, but that person needs no
+// cache to give you a wrong program. All other text gets SHA-256.
+func cacheMixBytes(data: []u8) {
+    var last: [32]u8
+    let whole = os.mix(data, cacheMix[..])
+    for i in whole..data.len {
+        last[i - whole] = data[i]
+    }
+    os.mix(last[..], cacheMix[..])
+    cachePutU64(data.len as u64)
+}
+
+func cacheAppend(mut dst: []mut u8, at: usize, s: str) -> usize {
+    if at > dst.len || s.len > dst.len - at {
+        return dst.len + 1
+    }
+    let b = s.bytes()
+    for i in 0..b.len {
+        dst[at + i] = b[i]
+    }
+    return at + b.len
+}
+
+func cacheTrimSlash(s: str) -> str {
+    var end = s.len
+    while end > 1 && s[end - 1] == ByteSlash {
+        end -= 1
+    }
+    return str.slice(s, 0, end)
+}
+
+func cacheResolveDir() -> bool uses /env:ro {
+    cacheDirLen = 0
+    var n: usize = 0
+    let custom = os.env("KUDA_CACHE_DIR") ?? ""
+    if custom != "" {
+        n = cacheAppend(cacheDirBuf[..], 0, cacheTrimSlash(custom))
+    } else {
+        let xdg = os.env("XDG_CACHE_HOME") ?? ""
+        if xdg != "" {
+            n = cacheAppend(cacheDirBuf[..], 0, cacheTrimSlash(xdg))
+            n = cacheAppend(cacheDirBuf[..], n, "/kuda/build")
+        } else {
+            let home = os.env("HOME") ?? ""
+            if home == "" {
+                return false
+            }
+            n = cacheAppend(cacheDirBuf[..], 0, cacheTrimSlash(home))
+            n = cacheAppend(cacheDirBuf[..], n, "/.cache/kuda/build")
+        }
+    }
+    if n == 0 || n + CacheKeyHexLen + 64 >= CachePathLimit {
+        return false
+    }
+    cacheDirLen = n
+    return true
+}
+
+// The options that only choose the bytes of the program. Any other one, such as
+// one that prints a report, compiles the program. A new option therefore starts
+// without the cache.
+func cacheKnows(s: str) -> bool {
+    if s == "--embed" || s == "--target=native" || s == "--instrument=none" {
+        return true
+    }
+    if s == "--mir" || s == "--mir=off" || s == "--direct" || s == "--proof-opt=on" || s == "--proof-opt=off" {
+        return true
+    }
+    return s.starts_with("--platform=") || s.starts_with("--simd=") || s.starts_with("--io=")
+}
+
+func cacheKnowsArguments() -> bool {
+    var i: usize = 2
+    while i < os.argc() {
+        let s = os.argv(i)
+        if s == "-o" {
+            i += 1
+        } else if s.starts_with("-") && !cacheKnows(s) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+func cacheBypass() -> bool uses /env:ro {
+    if noCache {
+        return true
+    }
+    if (os.env("KUDA_NO_CACHE") ?? "") != "" {
+        return true
+    }
+    if !cacheKnowsArguments() {
+        return true
+    }
+    return taping || pprofing || counting || facting || sealing || bundle || tablePath != "" || profilePath != "" || mirNote || mirShow || mirVerified || mirPath != "" || dryBuild || proofReport
+}
+
+func cacheReadSpan(fd: i32, off: u64, mut dst: []mut u8) -> bool uses /fs:ro {
+    var got: usize = 0
+    while got < dst.len {
+        let r = fs.pread(fd, off + (got as u64), dst[got..dst.len])
+        if r.err != 0 || r.val == 0 {
+            return false
+        }
+        got += r.val
+    }
+    return true
+}
+
+// The compiler that runs, every byte of it. Linux has its file in memory.
+// Elsewhere only the path is known, and another compiler can have taken it
+// since the start. The sum over the memory of this process then makes a key
+// that belongs to neither of the two.
+func cacheHashCompiler() -> bool uses /fs:ro {
+    let own = os.image()
+    if own.len != 0 {
+        cacheMixBytes(own.bytes())
+        return true
+    }
+    let path = os.self_exe(cacheSelfBuf[..])
+    if path == "" {
+        return false
+    }
+    cachePutU64(os.image_sum())
+    let opened = fs.open_ro(path)
+    if opened.err != 0 {
+        return false
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    let size = fs.fsize(fd)
+    if size.err != 0 || size.val == 0 {
+        return false
+    }
+    var at: u64 = 0
+    while at < size.val {
+        let n = min(size.val - at, CacheChunk as u64)
+        if !cacheReadSpan(fd, at, cacheChunkBuf[0..n as usize]) {
+            return false
+        }
+        cacheMixBytes(cacheChunkBuf[0..n as usize])
+        at += n
+    }
+    return true
+}
+
+// The text of a file of the project, or that there is none.
+func cachePutFile(path: str) -> bool uses /fs:ro {
+    let opened = fs.open_ro(path)
+    cachePutBool(opened.err == 0)
+    if opened.err != 0 {
+        return true
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    let size = fs.fsize(fd)
+    if size.err != 0 {
+        return false
+    }
+    cachePutU64(size.val)
+    var at: u64 = 0
+    while at < size.val {
+        let n = min(size.val - at, CacheChunk as u64)
+        if !cacheReadSpan(fd, at, cacheChunkBuf[0..n as usize]) {
+            return false
+        }
+        cachePutBytes(cacheChunkBuf[0..n as usize])
+        at += n
+    }
+    return true
+}
+
+// Each argument but the name of the output.
+func cachePutArguments() {
+    cachePutU64(os.argc() as u64)
+    var i: usize = 2
+    while i < os.argc() {
+        if os.argv(i) == "-o" {
+            i += 1
+        } else {
+            cachePutStr(os.argv(i))
+        }
+        i += 1
+    }
+}
+
+// The variables that main gives to the search for modules. The text that the
+// search found is in the key too.
+func cachePutEnvironment() uses /env:ro {
+    cachePutStr(os.env("KUDA_MOD_CACHE") ?? "")
+    cachePutStr(os.env("XDG_CACHE_HOME") ?? "")
+    cachePutStr(os.env("HOME") ?? "")
+    cachePutStr(os.env("KUDA_REPLACE") ?? "")
+}
+
+// The folder of the manifest is in the messages of a program, and an import
+// can lead to another package while each source stays the same.
+func cachePutProject() -> bool uses /fs:ro {
+    cachePutBool(useManifest)
+    cachePutStr(baseDir)
+    if useManifest && (!cachePutFile(join(baseDir, "/", "kuda.toml")) || !cachePutFile(join(baseDir, "/", "kuda.lock"))) {
+        return false
+    }
+    cachePutU64(npkg as u64)
+    for i in 1..npkg + 1 {
+        cachePutStr(packagePath[i])
+    }
+    for u in 1..unitCount + 1 {
+        var edge = importHead[u]
+        while edge != 0 {
+            cachePutU64(u as u64)
+            cachePutStr(imported[edge].name)
+            cachePutU64(imported[edge].target as u64)
+            edge = imported[edge].next
+        }
+    }
+    cachePutU64(0)
+    return true
+}
+
+func cacheBuildPaths() -> bool {
+    let dir = cacheDirBuf[0..cacheDirLen].as_str()
+    let key = cacheKeyHex[0..CacheKeyHexLen].as_str()
+    var n = cacheAppend(cacheBinBuf[..], 0, dir)
+    n = cacheAppend(cacheBinBuf[..], n, "/")
+    n = cacheAppend(cacheBinBuf[..], n, key)
+    n = cacheAppend(cacheBinBuf[..], n, ".bin")
+    if n > CachePathLimit {
+        return false
+    }
+    cacheBinLen = n
+    n = cacheAppend(cacheShaBuf[..], 0, dir)
+    n = cacheAppend(cacheShaBuf[..], n, "/")
+    n = cacheAppend(cacheShaBuf[..], n, key)
+    n = cacheAppend(cacheShaBuf[..], n, ".sha")
+    if n > CachePathLimit {
+        return false
+    }
+    cacheShaLen = n
+    return true
+}
+
+func cacheComputeKey() -> bool uses /fs:ro, /env:ro {
+    kudac.pkg_sha256_init()
+    cachePutStr(CacheDomain)
+    for i in 0..cacheMix.len {
+        cacheMix[i] = (i + 1) as u64
+    }
+    if !cacheHashCompiler() {
+        return false
+    }
+    cachePutArguments()
+    cachePutEnvironment()
+    if !cachePutProject() {
+        return false
+    }
+    cachePutStr(platformName())
+    cachePutBool(!mirOff)
+    cachePutBool(vectors)
+    cachePutBool(proofs)
+    cachePutBool(sealing)
+    cachePutBool(ringing)
+    cachePutBool(testing)
+    cachePutU64(unitCount as u64)
+    for u in 1..unitCount + 1 {
+        cachePutBool(trusted[u])
+        cachePutU64(module[u] as u64)
+        cachePutStr(unitName[u])
+        let begin = inputStart[u]
+        let end = inputEnd[u]
+        if end < begin || end > storage.len {
+            return false
+        }
+        if trusted[u] {
+            cacheMixBytes(storage[begin..end])
+        } else {
+            cachePutBytes(storage[begin..end])
+        }
+    }
+    cachePutU64(publicCount as u64)
+    for i in 0..publicCount {
+        cachePutStr(publicAssets[i].name)
+        cachePutBytes(publicAssets[i].data)
+    }
+    cachePutU64(pageCount as u64)
+    for i in 0..pageCount {
+        cachePutStr(pages[i].path)
+        cachePutBytes(pageBytes[pages[i].start..pages[i].end])
+    }
+    for i in 0..cacheMix.len {
+        cachePutU64(cacheMix[i])
+    }
+    if !kudac.pkg_sha256_final() {
+        return false
+    }
+    cacheFormatSha(cacheKeyHex[..])
+    return cacheBuildPaths()
+}
+
+func cacheReadExpectedSha() -> bool uses /fs:ro {
+    let opened = fs.open_ro(cacheShaBuf[0..cacheShaLen].as_str())
+    if opened.err != 0 {
+        return false
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    let szRes = fs.fsize(fd)
+    if szRes.err != 0 || szRes.val != (CacheKeyHexLen as u64) {
+        return false
+    }
+    if !cacheReadSpan(fd, 0u64, cacheReadSha[0..CacheKeyHexLen]) {
+        return false
+    }
+    for i in 0..CacheKeyHexLen {
+        if !cacheIsLowerHex(cacheReadSha[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func cacheHashData(data: []u8, mut outHex: []mut u8) -> bool {
+    kudac.pkg_sha256_init()
+    kudac.pkg_sha256_update(data)
+    if !kudac.pkg_sha256_final() {
+        return false
+    }
+    cacheFormatSha(outHex)
+    return true
+}
+
+func cacheZeroImage(n: usize) {
+    for i in 0..n {
+        image[i] = 0u8
+    }
+}
+
+// Find the program of this build. The result is its size, with the bytes in
+// image, or 0 if there is none, if it is damaged or if the cache is off.
+func cacheLookup() -> usize uses /fs:rw, /env:ro {
+    cacheReady = false
+    if cacheBypass() {
+        return 0
+    }
+    if !cacheResolveDir() {
+        return 0
+    }
+    if !cacheComputeKey() {
+        return 0
+    }
+    cacheReady = true
+    if !cacheReadExpectedSha() {
+        return 0
+    }
+    let binPath = cacheBinBuf[0..cacheBinLen].as_str()
+    let opened = fs.open_ro(binPath)
+    if opened.err != 0 {
+        return 0
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    let szRes = fs.fsize(fd)
+    if szRes.err != 0 || szRes.val == 0u64 || szRes.val > (image.len as u64) {
+        return 0
+    }
+    let size = szRes.val as usize
+    var off: usize = 0
+    while off < size {
+        var end = off + CacheChunk
+        if end > size {
+            end = size
+        }
+        let r = fs.pread(fd, off as u64, image[off..end])
+        if r.err != 0 || r.val == 0 {
+            cacheZeroImage(off)
+            return 0
+        }
+        off += r.val
+    }
+    if !cacheHashData(image[0..size], cacheShaHex[..]) {
+        cacheZeroImage(size)
+        return 0
+    }
+    var diff: u8 = 0u8
+    for i in 0..CacheKeyHexLen {
+        diff |= (cacheShaHex[i] ^ cacheReadSha[i])
+    }
+    if diff != 0u8 {
+        cacheZeroImage(size)
+        fs.unlink(cacheShaBuf[0..cacheShaLen].as_str())
+        fs.unlink(binPath)
+        return 0
+    }
+    return size
+}
+
+func cacheWriteTemp(ext: str, data: []u8, mode: usize) -> usize uses /fs:rw {
+    let dir = cacheDirBuf[0..cacheDirLen].as_str()
+    let key = cacheKeyHex[0..CacheKeyHexLen].as_str()
+    let pidText = numberText(os.pid())
+    var attempt: usize = 0
+    while attempt < 100 {
+        var n = cacheAppend(cacheTmpBuf[..], 0, dir)
+        n = cacheAppend(cacheTmpBuf[..], n, "/.tmp-")
+        n = cacheAppend(cacheTmpBuf[..], n, pidText)
+        n = cacheAppend(cacheTmpBuf[..], n, "-")
+        n = cacheAppend(cacheTmpBuf[..], n, numberText(attempt))
+        n = cacheAppend(cacheTmpBuf[..], n, "-")
+        n = cacheAppend(cacheTmpBuf[..], n, key)
+        n = cacheAppend(cacheTmpBuf[..], n, ext)
+        if n > CachePathLimit {
+            return 0
+        }
+        let tmpPath = cacheTmpBuf[0..n].as_str()
+        let out = fs.create_new(tmpPath, data, mode)
+        if out.err == 17 {
+            attempt += 1
+            continue
+        }
+        if out.err != 0 || out.val != data.len {
+            fs.unlink(tmpPath)
+            return 0
+        }
+        return n
+    }
+    return 0
+}
+
+// Keep a program and its SHA-256. Both get their names by a rename, so another
+// build sees a whole file or none.
+func cacheStore(data: []u8) uses /fs:rw {
+    if !cacheReady || cacheNoted || data.len == 0 {
+        return
+    }
+    let dir = cacheDirBuf[0..cacheDirLen].as_str()
+    let mk = fs.mkdir_all(dir)
+    if mk.err != 0 {
+        return
+    }
+    if !cacheHashData(data, cacheShaHex[..]) {
+        return
+    }
+    let tmpBinLen = cacheWriteTemp(".bin", data, ProgramMode)
+    if tmpBinLen == 0 {
+        return
+    }
+    let tmpBin = cacheTmpBuf[0..tmpBinLen].as_str()
+    let binPath = cacheBinBuf[0..cacheBinLen].as_str()
+    let mvBin = fs.rename(tmpBin, binPath)
+    if mvBin.err != 0 {
+        fs.unlink(tmpBin)
+        return
+    }
+    let tmpShaLen = cacheWriteTemp(".sha", cacheShaHex[0..CacheKeyHexLen], PaperMode)
+    if tmpShaLen == 0 {
+        return
+    }
+    let tmpSha = cacheTmpBuf[0..tmpShaLen].as_str()
+    let shaPath = cacheShaBuf[0..cacheShaLen].as_str()
+    let mvSha = fs.rename(tmpSha, shaPath)
+    if mvSha.err != 0 {
+        fs.unlink(tmpSha)
+    }
+    cacheTrim()
+}
+
+// Whether name is a program of the cache. No other file is ever deleted.
+func cacheIsProgram(name: str) -> bool {
+    if name.len != CacheKeyHexLen + 4 || !name.ends_with(".bin") {
+        return false
+    }
+    for i in 0..CacheKeyHexLen {
+        if !cacheIsLowerHex(name[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func cacheEntryPath(name: str, ext: str) -> str {
+    var n = cacheAppend(cacheTmpBuf[..], 0, cacheDirBuf[0..cacheDirLen].as_str())
+    n = cacheAppend(cacheTmpBuf[..], n, "/")
+    n = cacheAppend(cacheTmpBuf[..], n, str.slice(name, 0, CacheKeyHexLen))
+    n = cacheAppend(cacheTmpBuf[..], n, ext)
+    return cacheTmpBuf[0..n].as_str()
+}
+
+func cacheEntrySize(name: str) -> u64 uses /fs:ro {
+    let opened = fs.open_ro(cacheEntryPath(name, ".bin"))
+    if opened.err != 0 {
+        return 0
+    }
+    defer fs.close(opened.val)
+    let size = fs.fsize(opened.val)
+    if size.err != 0 {
+        return 0
+    }
+    return size.val
+}
+
+// Keep the folder below its limits. The first pass counts, the second deletes in
+// the order of the folder, which is no order of time: a lost program
+// costs one build. The program of this build stays.
+func cacheTrim() uses /fs:rw {
+    let listed = fs.list(cacheDirBuf[0..cacheDirLen].as_str(), cacheList[..])
+    if listed.err != 0 {
+        return
+    }
+    var count: usize = 0
+    var bytes: u64 = 0
+    for pass in 0..2 {
+        var p: usize = 0
+        while p + 19 < listed.val {
+            let width = (cacheList[p + 16] as usize) + (cacheList[p + 17] as usize) * 256
+            if width < 20 || width > listed.val - p {
+                return
+            }
+            var end = p + 19
+            while end < p + width && cacheList[end] != 0 {
+                end += 1
+            }
+            let name = cacheList[p + 19..end].as_str()
+            p += width
+            if !cacheIsProgram(name) {
+                continue
+            }
+            let size = cacheEntrySize(name)
+            if pass == 0 {
+                count += 1
+                bytes += size
+                continue
+            }
+            if count <= CacheMostPrograms / 4 * 3 && bytes <= CacheMostBytes / 4 * 3 {
+                return
+            }
+            if str.slice(name, 0, CacheKeyHexLen) == cacheKeyHex[..].as_str() {
+                continue
+            }
+            fs.unlink(cacheEntryPath(name, ".sha"))
+            fs.unlink(cacheEntryPath(name, ".bin"))
+            count -= 1
+            bytes -= min(bytes, size)
+        }
+        if count <= CacheMostPrograms && bytes <= CacheMostBytes {
+            return
+        }
+    }
+}
