@@ -1,0 +1,111 @@
+pkg kernels
+
+var keys: [Instances]u64
+
+var scratch: [Instances]u64
+
+var uniforms: [UniformFloats]f32
+
+var commands: [CommandWords]u32
+
+var pipelines: u32
+
+var materialChanges: u32
+
+// Opaque draws go front to back. Alpha and additive draws go back to
+// front. The low 14 bits break ties by instance ID.
+func drawKey(id: u32) -> u64 {
+    let obj = instances[id]
+    let mat = obj.material
+    let pass = materials[mat].pass
+    let d = math.min(511.0f32, math.max(0.0f32, poses[id].depth))
+    var depth = (d * 64.0f32) as u32
+    if pass != 0 {
+        depth = 0xffffff - depth
+    }
+    return ((pass as u64) << 62) | (((mat >> 3) as u64) << 58) | ((mat as u64) << 50) | ((depth as u64) << 26) | ((obj.mesh as u64) << 14) | (id as u64)
+}
+
+func radix(src: []u64, mut dst: []mut u64, shift: usize) {
+    var offsets: [256]usize
+    for i in 0..count {
+        let bucket = ((src[i] >> shift) & 255) as usize
+        offsets[bucket] += 1
+    }
+    var total: usize
+    for i in 0..256 {
+        let n = offsets[i]
+        offsets[i] = total
+        total += n
+    }
+    for i in 0..count {
+        let key = src[i]
+        let bucket = ((key >> shift) & 255) as usize
+        dst[offsets[bucket]] = key
+        offsets[bucket] += 1
+    }
+}
+
+// The zero entries of the transform and normal matrices stay zero for
+// every draw, including when the visible set changes.
+func pack(k: usize, id: u32) {
+    let pose = poses[id]
+    let obj = instances[id]
+    let mat = materials[obj.material]
+    let u = pose.wave * 0.5f32
+    let inv = 1.0f32 / (1.0f32 + u * u)
+    let c = (1.0f32 - u * u) * inv
+    let s = (2.0f32 * u) * inv
+    let p = k * 32
+    uniforms[p] = c * obj.half.x
+    uniforms[p + 2] = -s * obj.half.x
+    uniforms[p + 5] = obj.half.y
+    uniforms[p + 8] = s * obj.half.z
+    uniforms[p + 10] = c * obj.half.z
+    uniforms[p + 12] = pose.center.x
+    uniforms[p + 13] = pose.center.y
+    uniforms[p + 14] = pose.center.z
+    uniforms[p + 15] = 1.0
+    uniforms[p + 16] = c * obj.inverse.x
+    uniforms[p + 18] = -s * obj.inverse.x
+    uniforms[p + 19] = obj.half.x * obj.half.y * obj.half.z
+    uniforms[p + 21] = obj.inverse.y
+    uniforms[p + 24] = s * obj.inverse.z
+    uniforms[p + 26] = c * obj.inverse.z
+    uniforms[p + 28] = mat.roughness
+    uniforms[p + 29] = mat.metalness
+    uniforms[p + 30] = mat.opacity
+    uniforms[p + 31] = pose.depth
+    let d = k * 4
+    commands[d] = id
+    commands[d + 1] = (k * 128) as u32
+    commands[d + 2] = ((obj.material >> 3) << 16) | obj.material
+    commands[d + 3] = mat.pass
+}
+
+@export("kernel3_draw_sort_pack")
+func Draw(frame: u32) -> u32 {
+    for i in 0..count {
+        keys[i] = drawKey(visible[i])
+    }
+    for pair in 0..4 {
+        radix(keys, scratch, pair * 16)
+        radix(scratch, keys, pair * 16 + 8)
+    }
+    pipelines = 0
+    materialChanges = 0
+    var previous: u32 = 0xffffffff
+    for i in 0..count {
+        let id = (keys[i] & 0x3fff) as u32
+        let mat = instances[id].material
+        if (previous >> 3) != (mat >> 3) {
+            pipelines += 1
+        }
+        if mat != previous {
+            materialChanges += 1
+            previous = mat
+        }
+        pack(i, id)
+    }
+    return count as u32
+}

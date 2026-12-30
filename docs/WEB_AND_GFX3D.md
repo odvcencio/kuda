@@ -173,6 +173,8 @@ When a file uses something from the right column, the build stops. In most cases
 
 A folder builds as one package, without its `_test.kd` files. A folder can import other packages of the same project if `kuda.toml` names the project. A single file cannot import.
 
+WebAssembly allows up to 16 MiB for global storage, including padding to eight-byte boundaries. The compiler reserves only the pages the module needs. Zero-filled arrays take space in linear memory without adding their contents to the module file. The [scene benchmark](../bench/scene3d/RESULTS.md) builds the same kernels for WebAssembly and native code and shows how to check a frame.
+
 ## Create a page with `kuda web-build`
 
 `kuda web-build` compiles a module and writes a page that loads it.

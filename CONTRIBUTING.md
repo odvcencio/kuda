@@ -97,7 +97,7 @@ The script needs user namespaces of the Linux kernel. If the kernel refuses them
 
 ## Rules for every change
 
-1. **Kuda only.** Add no `.go` file, no Makefile and no shell script. Automation goes into `build.kd` and `scripts/*.kd`. `check_policy.kd` enforces this.
+1. **Kuda only.** Write implementations and benchmarks in Kuda. The policy check rejects new Go, C, header and assembly files (`.go`, `.c`, `.h`, `.s`, `.S`, `.asm`), Makefiles and shell scripts. Automation goes into `build.kd` and `scripts/*.kd`.
 2. **No host paths.** Commit no home folder, temporary path or machine name. Find tools through environment variables or `PATH`.
 3. **Document each error code.** A new `KDxxxx` code needs an entry in the catalogue in `kudac/standalone/tools.kd`, so that `kuda explain-error` can describe it.
 4. **No build output.** Keep programs, images, shaders, `.kuda/` and `node_modules` out of Git.

@@ -1,6 +1,6 @@
 # Parser corpus
 
-This folder holds small source files for testing parsers: 12 files each of C, CSV, DOT, GraphQL, INI, JSON and JSON5, in `corpus/testdata/`. All of them are valid in their language.
+This folder holds 12 parser inputs each for CSV, DOT, GraphQL, INI, JSON and JSON5 in `corpus/testdata/`. The [12 C samples](https://github.com/odvcencio/kuda/tree/bootstrap-go-archive/corpus/testdata/c) are available at the Git tag `bootstrap-go-archive` with the original comparison test.
 
 **No test in this repository reads these files today.** They were the input of a test that compared the parser written in Kuda, `kudac/gtsv3.kd`, with the Go library gotreesitter. That test was written in Go. It left the repository with the Go-based compiler and is at the Git tag `bootstrap-go-archive`.
 
@@ -29,5 +29,5 @@ A second run used Go's race detector, which slows only the Go side. The Kuda par
 
 ## Limits that the corpus showed
 
-- The Kuda parser follows one path and never splits its stack. Where a table entry allows several actions, it picks one: 2 entries in JSON5, 42 in GraphQL and 491 in C. The 12 C files here parse correctly with those picks. Other C files may not.
+- The Kuda parser follows one path and never splits its stack. Across these tables it had to choose between actions in 2 entries for JSON5, 42 for GraphQL and 491 for C. The 12 archived C files parsed correctly with those choices. Other C files may not.
 - None of these grammars needs an external scanner. Languages that need one, such as TOML and SQL, are not in the corpus.
