@@ -85,7 +85,8 @@ cap WalStore at "/fs/wal" {
 | `KD7015` | `x = x + y`, where `x += y` is shorter | with `--strict` |
 | `KD7016` | `module` in place of `pkg` | with `--strict` |
 | `KD7017` | `{name}` in a text that is not printed, so it stays as it is | with `--strict` |
-| `KD7018` | A call of a function marked `@deprecated` | always, but it fails only with `--strict` |
+| `KD7018` | A call of a function marked `@deprecated` | always (skipped in same-package `test` blocks), fails with `--strict` |
+| `KD7019` | `var x: T = 0`, `= 0.0`, or `= false` on an explicit scalar type | with `--strict` |
 
 A finding ends the command with status 1. An import that nothing uses is an error of `kuda check` (`KD2050`), not a lint finding.
 
