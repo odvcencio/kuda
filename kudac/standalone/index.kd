@@ -43,6 +43,12 @@ var instHead: [32768]u16
 
 var instNext: [32768]u16
 
+// Token index of the parameter named by @trace(param) on a function decl, or 0.
+var traceParam: [32768]usize
+
+// @inline hint: 0 = default, 1 = always, 2 = never.
+var inlineHint: [32768]u8
+
 func budget(d: usize, start: usize, end: usize) {
     for i in start..end {
         if spelling(i) == "stack_bound" && spelling(i + 1) == "(" && tokens[i + 2].kind == 2 {
@@ -54,6 +60,9 @@ func budget(d: usize, start: usize, end: usize) {
         if spelling(i) == "stack" {
             decls[d].hasStack = true
             decls[d].stackLimit = number(spelling(i + 2))
+        }
+        if tokens[i].word == "threads" {
+            decls[d].threadLimit = number(tokens[i + 2].word)
         }
         if tokens[i].word == "threads" && namespace == root && tokens[end].word == "main" {
             threads = number(tokens[i + 2].word)
@@ -174,7 +183,15 @@ func constAtom(want: usize) -> usize {
     }
     if tokens[pos].kind == 1 {
         let at = pos
-        let other = qualified(namespace, ident())
+        let name = ident()
+        if !isSym(SymDot) {
+            let cm = capConstValue(name)
+            if capConstFound {
+                constType = U64
+                return cm as usize
+            }
+        }
+        let other = qualified(namespace, name)
         if other == constSelf {
             errorAt(at, "KD2902 constant refers to itself")
         }
@@ -635,6 +652,8 @@ func scanDecl() {
     var promised: usize = 0
     var bank: usize = 0
     var ctAttr: usize = 0
+    var traceTok: usize = 0
+    var hint: u8 = 0
     while takeSym(SymAt) {
         if is("banked") {
             if bank != 0 || tokens[pos + 1].word == "(" {
@@ -663,7 +682,26 @@ func scanDecl() {
             ctAttr = pos - 1
             noteConstantTime()
         }
-        ident()
+        let attrName = ident()
+        if attrName == "trace" {
+            if isSym(SymLParen) && tokens[pos + 1].kind == 1 && tokenSym[pos + 2] == SymRParen {
+                traceTok = pos + 1
+            } else {
+                errorAt(pos, "KD3207 @trace requires a single parameter name")
+            }
+        }
+        if attrName == "inline" {
+            if isSym(SymLParen) {
+                let mode = tokens[pos + 1].word
+                if mode == "never" {
+                    hint = 2
+                } else {
+                    hint = 1
+                }
+            } else {
+                hint = 1
+            }
+        }
         if isSym(SymLParen) {
             skipGroup()
         }
@@ -680,44 +718,26 @@ func scanDecl() {
     if ctAttr != 0 && !isSym(SymFunc) && !isSym(SymExtern) {
         errorAt(ctAttr, "KD4401 @constant_time applies only to functions")
     }
-    if isSym(SymTest) || isSym(SymVerify) {
+    if isSym(SymTest) || isSym(SymVerify) || is("bench") || is("unit") {
         testDecl()
         return
     }
-    if take("cap") {
-        ident()
-        need("at")
-        if tokens[pos].kind != 3 {
-            syntax()
-        }
-        pos += 1
-        need("{")
-        while !take("}") {
-            if !take("dir") {
-                need("file")
-            }
-            if tokens[pos].kind != 3 {
-                syntax()
-            }
-            pos += 1
-            need(":")
-            ident()
-            if take("[") {
-                need("]")
-                take("mut")
-            }
-            ident()
-            if !take(",") {
-                take(";")
-            }
-        }
+    if isSym(SymCapKw) {
+        capDeclSchema()
+        return
+    }
+    if is("capability") && tokens[pos + 1].kind == 1 && tokenSym[pos + 2] == SymLBrace {
+        capDeclIface()
         return
     }
     let owned = takeSym(SymLinear)
     let ext = takeSym(SymExtern)
+    var extC = false
     if ext {
         let unit = tokens[pos].unit
-        if word() == "windows" || word() == "winsock" {
+        if tokens[pos].kind == 3 && (word() == "c" || word() == "C") {
+            extC = true
+        } else if word() == "windows" || word() == "winsock" {
             if !trusted[unit] || !windowsRuntimeUnit(unit) {
                 problem("a foreign call outside Windows runtime")
             }
@@ -741,7 +761,10 @@ func scanDecl() {
         } else {
             d = declare(Function, name, recv)
         }
+        decls[d].isExternC = extC
         decls[d].attr = attrStart
+        inlineHint[d] = hint
+        traceParam[d] = traceTok
         budget(d, attrStart, name)
         decls[d].start = pos
         if takeSym(SymLT) {
@@ -789,6 +812,10 @@ func scanDecl() {
         return
     }
     if isSym(SymImpl) {
+        if isCapImpl(attrStart) {
+            capImplDecl(attrStart)
+            return
+        }
         implDecl()
         return
     }
@@ -864,7 +891,7 @@ func scanDecl() {
             decls[d].initial = pos
             if pageAt(pos) {
                 pos += PageTokens
-            } else if k == Constant {
+            } else {
                 if !isSym(SymMinus) && (tokens[pos].kind == 3 || tokens[pos].kind == 4) {
                     pos += 1
                 } else {
@@ -872,12 +899,12 @@ func scanDecl() {
                     while true {
                         let tk = tokens[pos].kind
                         let w = word()
-                        if tk == 0 && (w == "(" || w == "[") {
+                        if tk == 0 && (w == "(" || w == "[" || w == "{") {
                             depth += 1
                             pos += 1
                             continue
                         }
-                        if tk == 0 && (w == ")" || w == "]") {
+                        if tk == 0 && (w == ")" || w == "]" || w == "}") {
                             if depth == 0 {
                                 break
                             }
@@ -887,46 +914,22 @@ func scanDecl() {
                         }
                         // An intrinsic such as @sizeof(T) is an operand. In any
                         // other place `@` starts the next declaration.
-                        if depth == 0 && tk == 0 && w == "@" && (pos == decls[d].initial || (tokens[pos - 1].kind == 0 && tokens[pos - 1].word != ")" && tokens[pos - 1].word != "]")) {
+                        if depth == 0 && tk == 0 && w == "@" && (pos == decls[d].initial || (tokens[pos - 1].kind == 0 && tokens[pos - 1].word != ")" && tokens[pos - 1].word != "]" && tokens[pos - 1].word != "}")) {
                             pos += 2
                             continue
                         }
-                        if depth == 0 && (w == "" || (tk == 0 && (w == ";" || w == "," || w == "@" || w == "}"))) {
+                        if depth == 0 && (w == "" || (tk == 0 && (w == ";" || w == "," || w == "@"))) {
                             break
                         }
                         if depth == 0 && tk != 0 && pos > decls[d].initial && tokens[pos].line != tokens[pos - 1].line {
                             let pw = tokens[pos - 1].word
                             let pk = tokens[pos - 1].kind
-                            if pk != 0 || pw == ")" || pw == "]" {
+                            if pk != 0 || pw == ")" || pw == "]" || pw == "}" {
                                 break
                             }
                         }
                         pos += 1
                     }
-                }
-            } else {
-                let sign = takeSym(SymMinus)
-                if tokens[pos].kind == 3 || tokens[pos].kind == 4 {
-                    pos += 1
-                } else if !sign && is("[") {
-                    skipGroup()
-                } else {
-                    while true {
-                        if tokens[pos].kind == 2 {
-                            pos += 1
-                        } else {
-                            ident()
-                            if takeSym(SymDot) {
-                                ident()
-                            }
-                        }
-                        if !takeSym(SymPlus) && !takeSym(SymMinus) {
-                            break
-                        }
-                    }
-                }
-                if isSym(SymAs) || (tokens[pos].kind == 0 && word() != "" && !isSym(SymSemi) && !isSym(SymComma) && !isSym(SymRParen) && !isSym(SymAt)) {
-                    problem(Computed)
                 }
             }
             if k == Constant && pos == decls[d].initial {
@@ -1026,13 +1029,23 @@ func initializer(d: usize) -> usize {
         return 0
     }
     var v: usize = 0
-    if is("[") {
-        // declarations() reads the elements.
-        tableType(d, t)
+    let initKind = tokens[decls[d].initial].kind
+    if tokenSym[decls[d].initial] == SymLBracket || ((types[t].kind == Record || types[t].kind == Union) && initKind != 2 && initKind != 3 && initKind != 4) {
+        if types[t].kind != Array && types[t].kind != Record && types[t].kind != Union {
+            problem(Computed)
+        }
+        if byteTable(t) {
+            // declarations() reads the elements with storeTable (exact arithmetic).
+            tableType(d, t)
+        }
         decls[d].ty = t
-    } else {
-        v = firstValue(d, pos, decls[d].body, t)
+        decls[d].address = 0
+        initializerState[d] = 2
+        pos = saved
+        namespace = ns
+        return 0
     }
+    v = firstValue(d, pos, decls[d].body, t)
     decls[d].address = v
     initializerState[d] = 2
     pos = saved
@@ -1047,7 +1060,7 @@ func firstValue(d: usize, from: usize, end: usize, want: usize) -> usize {
     var t = want
     var v: usize = 0
     pos = from
-    if (decls[d].kind == Constant || inTable) && tokens[from].kind != 3 && tokens[from].kind != 4 {
+    if (decls[d].kind == Constant || decls[d].kind == Global || inTable) && tokens[from].kind != 3 && tokens[from].kind != 4 {
         // An operator other than + and -, or a cast, goes to constExpr. That
         // one computes floats and whole numbers as a function body does.
         var complex = inTable
@@ -1251,6 +1264,294 @@ func compiled(t: usize) -> bool {
     return view(t)
 }
 
+func emitGlobalAddr(loc: usize) {
+    if arm64 {
+        armSymbol(7, loc)
+    } else {
+        loadAddress(7, imagePlace(loc))
+    }
+}
+
+func emitGlobalScalar(at: usize, loc: usize, t: usize, val: usize) {
+    if types[t].kind == Enum && !floating(t) {
+        if types[t].size < 8 {
+            let limit = literalLimit(t, false)
+            if !(val <= limit || (signed(t) && val >= 0 - (limit + 1))) {
+                errorAt(at, join("KD2004 value overflows type ", typeName(t), ""))
+            }
+        }
+    }
+    imm(val)
+    emitGlobalAddr(loc)
+    storeValue(t)
+}
+
+func constGlobalKind() -> usize {
+    if tokens[pos].kind == 3 {
+        return String
+    }
+    if tokens[pos].kind == 4 {
+        return sliceType(Byte, false)
+    }
+    if isSym(SymTrue) || isSym(SymFalse) {
+        return Bool
+    }
+    if tokens[pos].kind == 2 || isSym(SymMinus) || isSym(SymPlus) {
+        return I64
+    }
+    let _v = constExpr(1, 0)
+    return constType
+}
+
+var constGlobalDepth: usize
+
+func emitGlobalValue(loc: usize, t: usize) {
+    let k = types[t].kind
+    if k == Array {
+        let open = pos
+        if !isSym(SymLBracket) {
+            typeError(open, typeName(t), constGlobalKind())
+        }
+        needSym(SymLBracket)
+        let elem = types[t].elem
+        let stride = types[elem].size
+        var idx: usize = 0
+        while !takeSym(SymRBracket) {
+            if idx >= types[t].length {
+                errorAt(open, join("KD2015 expected ", numberText(types[t].length), " elements in array literal"))
+            }
+            emitGlobalValue(loc + idx * stride, elem)
+            idx += 1
+            if !takeSym(SymComma) && !isSym(SymRBracket) {
+                syntax()
+            }
+        }
+        if idx != types[t].length {
+            errorAt(open, join("KD2015 expected ", numberText(types[t].length), join(" elements in array literal, found ", numberText(idx), "")))
+        }
+        return
+    }
+    if k == Record {
+        if tokens[pos].kind == 1 && tokenSym[pos + 1] == SymDot && tokenSym[pos + 2] == SymLBrace {
+            let at = pos
+            let named = qualified(namespace, ident())
+            if named == 0 || behind(named) != types[t].decl {
+                errorAt(at, join("KD2015 type mismatch: expected ", typeName(t), ""))
+            }
+        } else if !isSym(SymDot) {
+            typeError(pos, typeName(t), constGlobalKind())
+        }
+        needSym(SymDot)
+        needSym(SymLBrace)
+        var given: [256]bool
+        let first = types[t].first
+        let nfields = types[t].fields
+        while !takeSym(SymRBrace) {
+            let fname = ident()
+            needSym(SymColon)
+            let f = field(t, fname)
+            given[f - first] = true
+            emitGlobalValue(loc + members[f].offset, members[f].ty)
+            if !takeSym(SymComma) && !isSym(SymRBrace) {
+                syntax()
+            }
+        }
+        for i in 0..nfields {
+            let def = defaults[first + i]
+            if !given[i] && def != 0 {
+                let saved = pos
+                let savedNS = namespace
+                pos = def
+                namespace = decls[types[t].decl].ns
+                emitGlobalValue(loc + members[first + i].offset, members[first + i].ty)
+                pos = saved
+                namespace = savedNS
+            }
+        }
+        return
+    }
+    if view(t) {
+        if tokens[pos].kind == 1 {
+            let at = pos
+            let other = qualified(namespace, ident())
+            if other != 0 && decls[other].kind == Constant && decls[other].ty == t && decls[other].initial != 0 {
+                if constGlobalDepth >= 16 {
+                    errorAt(at, "KD2902 cyclic constant initializer")
+                }
+                constGlobalDepth += 1
+                let savedPos = pos
+                let savedNS = namespace
+                pos = decls[other].initial
+                namespace = decls[other].ns
+                emitGlobalValue(loc, t)
+                pos = savedPos
+                namespace = savedNS
+                constGlobalDepth -= 1
+                return
+            }
+            pos = at
+        }
+        if tokens[pos].kind != 3 && tokens[pos].kind != 4 {
+            errorAt(pos, "this initializer (a package variable needs a single literal)")
+        }
+        literal(str.as_bytes(word()))
+        pos += 1
+        emitGlobalAddr(loc)
+        storeValue(t)
+        return
+    }
+    if k == Union {
+        completeType(t)
+        if tokens[pos].kind == 1 && tokenSym[pos + 1] != SymDot {
+            let at = pos
+            let other = qualified(namespace, ident())
+            if other != 0 && decls[other].kind == Constant && decls[other].ty == t && decls[other].initial != 0 {
+                if constGlobalDepth >= 16 {
+                    errorAt(at, "KD2902 cyclic constant initializer")
+                }
+                constGlobalDepth += 1
+                let savedPos = pos
+                let savedNS = namespace
+                pos = decls[other].initial
+                namespace = decls[other].ns
+                emitGlobalValue(loc, t)
+                pos = savedPos
+                namespace = savedNS
+                constGlobalDepth -= 1
+                return
+            }
+            pos = at
+        }
+        if tokens[pos].kind == 1 && (tokenSym[pos + 1] == SymDot || tokenSym[pos + 1] == SymLT) {
+            let at = pos
+            let named = qualified(namespace, ident())
+            if named == 0 || behind(named) != types[t].decl {
+                errorAt(at, join("KD2015 type mismatch: expected ", typeName(t), ""))
+            }
+            if isSym(SymLT) {
+                let got = recordType(behind(named))
+                if got != t {
+                    typeError(at, typeName(t), got)
+                }
+            }
+        } else if !isSym(SymDot) {
+            typeError(pos, typeName(t), constGlobalKind())
+        }
+        needSym(SymDot)
+        let label = pos
+        let c = caseNamed(t, ident(), label)
+        let open = cases[c].data
+        let record = isSym(SymDot) && mark(pos + 1) == "{"
+        if (open == 0 && (record || isSym(SymLParen))) || (open != 0 && mark(open) == "(" && !isSym(SymLParen)) || (open != 0 && mark(open) == "{" && !record) {
+            wrongData(t, c, label)
+        }
+        if open != 0 {
+            if record {
+                pos += 1
+            }
+            pos += 1
+            var given: [PartLimit]bool
+            var n: usize = 0
+            while !takeSym(SymRParen) && !takeSym(SymRBrace) {
+                if n == cases[c].count {
+                    wrongData(t, c, label)
+                }
+                var i = n
+                if record {
+                    i = partNamed(t, c)
+                    needSym(SymColon)
+                    if given[i] {
+                        wrongData(t, c, label)
+                    }
+                }
+                given[i] = true
+                n += 1
+                let part = members[cases[c].first + i]
+                emitGlobalValue(loc + part.offset, part.ty)
+                if !takeSym(SymComma) && !isSym(SymRParen) && !isSym(SymRBrace) {
+                    syntax()
+                }
+            }
+            if n != cases[c].count {
+                wrongData(t, c, label)
+            }
+        }
+        if cases[c].number != 0 {
+            emitGlobalScalar(label, loc, types[t].elem, cases[c].number)
+        }
+        return
+    }
+    if k == Enum {
+        if tokens[pos].kind == 1 && tokenSym[pos + 1] == SymDot {
+            let at = pos
+            let named = qualified(namespace, ident())
+            if named != 0 && behind(named) == types[t].decl {
+                needSym(SymDot)
+                let vname = ident()
+                let ord = variant(types[t].decl, vname, at)
+                emitGlobalScalar(at, loc, t, ord)
+                return
+            }
+            pos = at
+        }
+        let at = pos
+        let val = constExpr(1, t)
+        fitKind(at, t, constType)
+        if floating(constType) {
+            errorAt(at, "KD2402 an enum value cannot be a floating-point number")
+        }
+        emitGlobalScalar(at, loc, t, val)
+        return
+    }
+    if floating(t) {
+        let at = pos
+        let neg = takeSym(SymMinus)
+        if !neg {
+            takeSym(SymPlus)
+        }
+        var bits: usize = 0
+        if tokens[pos].kind == 2 {
+            bits = numberAs(word(), t)
+            bits = floatInitializer(bits, literalType, t)
+            pos += 1
+        } else {
+            errorAt(at, Computed)
+        }
+        if neg {
+            if t == F32 {
+                bits ^= 0x80000000
+            } else {
+                bits ^= 0x8000000000000000
+            }
+        }
+        emitGlobalScalar(at, loc, t, bits)
+        return
+    }
+    let at = pos
+    let val = constExpr(1, t)
+    fitKind(at, t, constType)
+    if floating(constType) {
+        errorAt(at, join("KD2402 a floating-point value cannot initialize ", typeName(t), ""))
+    }
+    if integer(t) && t != Bool {
+        fitElement(at, pos, t, val, constType, "field initializer")
+    }
+    emitGlobalScalar(at, loc, t, val)
+}
+
+func emitGlobalInit(d: usize, loc: usize, t: usize) {
+    let saved = pos
+    let ns = namespace
+    pos = decls[d].initial
+    namespace = decls[d].ns
+    emitGlobalValue(loc, t)
+    if pos != decls[d].body {
+        errorAt(pos, Computed)
+    }
+    pos = saved
+    namespace = ns
+}
+
 func constantValue(d: usize) -> usize {
     let t = decls[d].ty
     let resume = pos
@@ -1273,6 +1574,7 @@ func declarations() {
             scanDecl()
         }
     }
+    validateSelects()
     if testing && !parallel && !windows && !darwin {
         testWorkers()
     }
@@ -1311,13 +1613,23 @@ func declarations() {
                 }
                 continue
             }
-            if k == Global || tabled(d) {
+            if packageStorage(d) {
                 let init = decls[d].initial
                 let val = decls[d].address
+                // Keep the compiler's initial value before the address replaces it.
+                if miriRunning {
+                    miriInitial[d] = if byteTable(t) {
+                        tableUsed
+                    } else {
+                        val
+                    }
+                }
                 let loc = reserve(globalBytes(d, t))
                 decls[d].address = loc
-                if init != 0 && types[t].kind == Array {
+                if init != 0 && byteTable(t) {
                     storeTable(d, t, loc)
+                } else if init != 0 && (types[t].kind == Array || types[t].kind == Record || types[t].kind == Union) {
+                    emitGlobalInit(d, loc, t)
                 } else if init != 0 && (compiled(t) || callable(t)) {
                     // The entry code has no frame yet, so the value must need no stack slot.
                     let before = requests
@@ -1351,6 +1663,7 @@ func declarations() {
             completeType(t)
         }
     }
+    resolveCapBindings()
     readImpls()
 }
 

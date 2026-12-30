@@ -7,7 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- A native function with a `uses` row must declare the runtime operations in its body. For example, add `/env:ro` to a function that calls `os.env`, even when `main` already lists it. Separate `/fs:ro` and `/fs:wo` entries do not cover an operation that requires `/fs:rw`.
+
+### Added
+
+- Native programs can use signed `par for` ranges, nested `par`, channel selection with `alt`, computed arena and channel sizes, and fused iterator pipelines. [The language reference](docs/SPEC.md) describes the checks and runtime limits.
+
+- Native packages support selective imports, generic traits, record and enum initializers, and optional propagation. `kuda test --list` includes `unit` and `bench` blocks. A `bench` block runs once without timing.
+
+- Native capability masks limit the operations available inside `rfork(CAP_…)` blocks. Linux programs can run a block or function in a child process with `CAP_ISOLATE` or `os.isolate`. See the [language reference](docs/SPEC.md#capability-scopes).
+- Linux builds support `--seal=strict` and optional signed receipts. Use [`kuda verify-receipt`](kudac/standalone/README.md#sign-and-verify-a-sealed-program) with a trusted public key to check a release.
+
+- Run `kuda miri` to interpret a program and `kuda sim` to compare repeated executions on Linux. The standalone compiler also provides `acid`, `fix`, `mod`, `pprof top`, `explain --caps` and `verify-receipt`. See the [tooling guide](docs/TOOLING_AND_ENTERPRISE.md#inspect-a-program).
+
 ### Fixed
+
+- `kuda verify` now distinguishes a float divisor that might be zero from one known to be zero at the division. It still reports `div_non_zero COUNTEREXAMPLE` for zero literals and branches such as `if d == 0.0 { return 1.0 / d }`. Integer checks are unchanged. A divisor with an unknown type reports `UNPROVEN` and exits with status 1.
 
 - `kuda explain-error` knows `KD2603`, `KD2604` and `KD2605` (`@derive`) and `KD5015` (`kuda audit`: a version that is neither a tag nor a commit). The compiler printed these four codes, and `explain-error` answered `unknown diagnostic code`. The advice for `KD1000` named a Go test of the retired compiler; it now says to install the compiler again.
 - `kuda fmt --check` names the file and the first line that differs, as `main.kd:12: the format differs from the output of kuda fmt, first on this line`, on the error stream. It printed nothing and only exited with status 1, for `.kd` and `.kdm` files, so the place had to be found with a `diff` against the output of `kuda fmt`. The exit status is unchanged.

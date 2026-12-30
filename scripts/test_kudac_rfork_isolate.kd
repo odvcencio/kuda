@@ -1,0 +1,466 @@
+#!/usr/bin/env -S kuda run
+
+// End-to-end OS-enforced kernel isolation suite for:
+//   - rfork(CAP_ISOLATE | mask) { body }
+//   - os.isolate(mask, fn) -> i32
+// Usage: <kuda> run scripts/test_kudac_rfork_isolate.kd -- <kuda>
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+var passed: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 120000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return cat(output[0..outputSize].as_str(), "")
+}
+
+func save(file: str, data: str) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func passCase(name: str) uses /io/stdout:wo {
+    passed += 1
+    println("PASS {}", name)
+}
+
+func failCase(name: str, msg: str, detail: str) uses /io/stdout:wo, /io/stderr:wo {
+    failed += 1
+    println("FAIL {}: {}", name, msg)
+    if detail.len > 0 {
+        eprintln("{}", detail)
+    }
+}
+
+func checkMirOutput(name: str, got: str) -> bool uses /io/stdout:wo, /io/stderr:wo {
+    if !str.contains(got, "0 fell back") {
+        failCase(name, "expected 0 fell back in --mir=count", got)
+        return false
+    }
+    return true
+}
+
+func okRunMode(name: str, mode: str, srcText: str, wantCode: i32, wantOut: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let src = path("case.kd")
+    let bin = path("case.bin")
+    if !save(src, srcText) {
+        failCase(name, "failed to save source", src)
+        used = mark
+        return
+    }
+    fs.unlink(bin)
+    var brc: i32 = 0
+    if mode == "mir" {
+        let bargs: [9]str = ["-i", "PATH=", compiler, "build", "--mir=count", "--mir=verify", "-o", bin, src]
+        brc = run("/usr/bin/env", bargs)
+        let bgot = text()
+        if brc != 0 {
+            failCase(name, "mir build failed", bgot)
+            used = mark
+            return
+        }
+        if !checkMirOutput(name, bgot) {
+            used = mark
+            return
+        }
+    } else if mode.starts_with("--seal") {
+        let bargs: [8]str = ["-i", "PATH=", compiler, "build", mode, "-o", bin, src]
+        if run("/usr/bin/env", bargs) != 0 {
+            failCase(name, "sealed build failed", text())
+            used = mark
+            return
+        }
+    } else if mode == "default" {
+        let bargs: [8]str = ["-i", "PATH=", compiler, "build", "--mir=verify", "-o", bin, src]
+        brc = run("/usr/bin/env", bargs)
+        let bgot = text()
+        if brc != 0 {
+            failCase(name, "default build failed", bgot)
+            used = mark
+            return
+        }
+    } else {
+        let bargs: [8]str = ["-i", "PATH=", compiler, "build", "--direct", "-o", bin, src]
+        brc = run("/usr/bin/env", bargs)
+        let bgot = text()
+        if brc != 0 {
+            failCase(name, "direct build failed", bgot)
+            used = mark
+            return
+        }
+    }
+    let rargs: [3]str = ["-i", "PATH=", bin]
+    let rrc = run("/usr/bin/env", rargs)
+    let rgot = text()
+    if rrc != wantCode {
+        failCase(name, "unexpected exit code", cat(rgot, ""))
+        used = mark
+        return
+    }
+    if wantOut.len > 0 && rgot != wantOut {
+        failCase(name, cat("unexpected output; want=", wantOut), rgot)
+        used = mark
+        return
+    }
+    passCase(name)
+    used = mark
+}
+
+func okRunBoth(name: str, srcText: str, wantCode: i32, wantOut: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    okRunMode(cat(name, " [mir]"), "mir", srcText, wantCode, wantOut)
+    okRunMode(cat(name, " [direct]"), "direct", srcText, wantCode, wantOut)
+}
+
+func reject(name: str, srcText: str, wantDiag: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let src = path("neg.kd")
+    let bin = path("neg.bin")
+    if !save(src, srcText) {
+        failCase(name, "failed to save source", src)
+        used = mark
+        return
+    }
+    fs.unlink(bin)
+    let bargs: [7]str = ["-i", "PATH=", compiler, "build", "-o", bin, src]
+    let rc = run("/usr/bin/env", bargs)
+    let got = text()
+    if rc == 0 {
+        failCase(name, "expected compile failure", got)
+    } else if !str.contains(got, wantDiag) {
+        failCase(name, cat("missing diagnostic ", wantDiag), got)
+    } else {
+        passCase(name)
+    }
+    used = mark
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("usage: test_kudac_rfork_isolate.kd -- <kuda>")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-rfork.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    let probeFile = path("probe.txt")
+    if !save(probeFile, "ok-data") {
+        eprintln("failed to create probe file")
+        return 2
+    }
+    // 1. rfork(CAP_ISOLATE | CAP_IO_STDOUT) succeeds under MIR and --direct.
+    okRunBoth("rfork(CAP_ISOLATE | CAP_IO_STDOUT) prints isolated-ok", """
+pkg main
+func main() -> i32 uses /proc/fork:ctl, /io/stdout:wo {
+    rfork(CAP_ISOLATE | CAP_IO_STDOUT) {
+        println("isolated-ok")
+    }
+    return 0
+}
+""", 0, "isolated-ok\n")
+    // 2. Local const mask expression for rfork(CAP_ISOLATE | ...).
+    okRunBoth("rfork(local mask with CAP_ISOLATE)", """
+pkg main
+func main() -> i32 uses /proc/fork:ctl, /io/stdout:wo {
+    let m = CAP_ISOLATE | CAP_IO_STDOUT
+    rfork(m) {
+        println("local-isolated")
+    }
+    return 0
+}
+""", 0, "local-isolated\n")
+    // 3. Static KD4201 rejection when escalating beyond main uses.
+    reject("rfork(CAP_ISOLATE | CAP_NET_RW) without /net fails KD4201", """
+pkg main
+func main() -> i32 uses /proc/fork:ctl, /io/stdout:wo {
+    rfork(CAP_ISOLATE | CAP_NET_RW) {
+        println("nope")
+    }
+    return 0
+}
+""", "KD4201")
+    reject("os.isolate(CAP_NET_RW, ...) without /net fails KD4201", """
+pkg main
+func compute42() -> i32 {
+    return 42
+}
+func main() -> i32 uses /proc/fork:ctl, /io/stdout:wo {
+    let _r = os.isolate(CAP_NET_RW, compute42)
+    return 0
+}
+""", "KD4201")
+    // 4. os.isolate(0, compute42) returns 42 cleanly.
+    okRunBoth("os.isolate(0, compute42) returns 42", """
+pkg main
+func compute42() -> i32 {
+    return 42
+}
+func main() -> i32 uses /proc/fork:ctl, /io/stdout:wo {
+    let r = os.isolate(0, compute42)
+    println("{}", r)
+    return 0
+}
+""", 0, "42\n")
+    // 5. os.isolate with negative return value passes through cleanly.
+    okRunBoth("os.isolate(0, neg) returns -7", """
+pkg main
+func neg() -> i32 {
+    return -7
+}
+func main() -> i32 uses /proc/fork:ctl, /io/stdout:wo {
+    let r = os.isolate(0, neg)
+    println("{}", r)
+    return 0
+}
+""", 0, "-7\n")
+    reject("os.isolate requires fork permission", """
+pkg main
+func compute() -> i32 { return 0 }
+func main() { let n = os.isolate(CAP_NONE, compute) }
+""", "KD4201")
+    reject("a forked child cannot access ungranted files", """
+pkg main
+func touch() -> i32 uses /fs:ro {
+    let r = fs.open_ro("probe")
+    return 0
+}
+func main() uses /proc/fork:ctl, /fs:ro {
+    let n = os.isolate(CAP_NONE, touch)
+}
+""", "KD4201")
+    reject("a forked child cannot access ungranted sockets", """
+pkg main
+func send() -> i32 uses /net/udp:rw {
+    let r = net.udp_bind("127.0.0.1:0")
+    return 0
+}
+@budget(threads = 1)
+func main() uses /proc/fork:ctl, /net/udp:rw {
+    let n = os.isolate(CAP_NONE, send)
+}
+""", "KD4201")
+    reject("a narrow network permission cannot grant all sockets", """
+pkg main
+func compute() -> i32 { return 0 }
+@budget(threads = 1)
+func main() uses /proc/fork:ctl, /net:rw {
+    let n = os.isolate(CAP_NET_POLL, compute)
+}
+""", "KD4201")
+    reject("a write-only mask cannot grant read access", """
+pkg main
+func compute() -> i32 { return 0 }
+func main() uses /proc/fork:ctl, /fs:rw {
+    let n = os.isolate(CAP_FS_WO, compute)
+}
+""", "KD4201")
+    reject("read-only isolation refuses a write before forking", """
+pkg main
+func touch() -> i32 uses /fs:rw {
+    fs.unlink("probe")
+    return 0
+}
+func main() uses /proc/fork:ctl, /fs:rw {
+    let n = os.isolate(CAP_FS_RO, touch)
+}
+""", "KD4201")
+    reject("a private helper inherits the child mask", """
+pkg main
+func side() { println("no") }
+func compute() -> i32 { side()
+    return 0 }
+func main() uses /proc/fork:ctl, /io/stdout:wo {
+    let n = os.isolate(CAP_NONE, compute)
+}
+""", "KD4201")
+    reject("isolation needs one thread with the scheduler", """
+pkg main
+func compute() -> i32 { return 1 }
+func main() uses /proc/fork:ctl {
+    par {
+        { let a = 1 }
+        { let b = 2 }
+    }
+    let n = os.isolate(0, compute)
+}
+""", "@budget(threads = 1)")
+    reject("a child cannot leave with return", """
+pkg main
+func main() -> i32 uses /proc/fork:ctl {
+    rfork(CAP_ISOLATE) { return 1 }
+    return 0
+}
+""", "KD4201")
+    reject("a child cannot leave with break", """
+pkg main
+func main() uses /proc/fork:ctl {
+    for i in 0..2 {
+        rfork(CAP_ISOLATE) { break }
+    }
+}
+""", "KD4201")
+    reject("a child cannot leave with continue", """
+pkg main
+func main() uses /proc/fork:ctl {
+    for i in 0..2 {
+        rfork(CAP_ISOLATE) { continue }
+    }
+}
+""", "KD4201")
+    reject("a child cannot leave with fail", """
+pkg main
+enum Problem { Empty }
+func attempt() -> i32 ! Problem uses /proc/fork:ctl {
+    rfork(CAP_ISOLATE) { fail Problem.Empty }
+    return 0
+}
+func main() -> i32 uses /proc/fork:ctl { return attempt() ?? 1 }
+""", "KD4201")
+    reject("a child cannot propagate an error", """
+pkg main
+enum Problem { Empty }
+func read() -> i32 ! Problem { fail Problem.Empty }
+func attempt() -> i32 ! Problem uses /proc/fork:ctl {
+    rfork(CAP_ISOLATE) { let n = read()? }
+    return 0
+}
+func main() -> i32 uses /proc/fork:ctl { return attempt() ?? 1 }
+""", "KD4201")
+    reject("no constant-time isolation", """
+pkg main
+func compute() -> i32 { return 1 }
+@constant_time
+func sensitive() -> i32 uses /proc/fork:ctl { return os.isolate(0, compute) }
+func main() -> i32 uses /proc/fork:ctl { return sensitive() }
+""", "KD4401")
+    // The kernel may lack Landlock ABI 3. In that case setup must fail
+    // before control reaches the child, with status -(128 + 71).
+    let probeSrc = path("landlock.kd")
+    let probeBin = path("landlock")
+    let probeBuild = ["build", "--seal", "-o", probeBin, probeSrc]
+    var expected = "7"
+    let empty: [0]str = []
+    if !save(probeSrc, "pkg main\nfunc main() {}\n") || run(compiler, probeBuild) != 0 {
+        failCase("probe standalone Landlock", "build failed", text())
+    } else {
+        let status = run(probeBin, empty[..])
+        if status == 71 && str.contains(text(), "seal: cannot deny file writes") {
+            expected = "-199"
+        } else if status != 0 {
+            failCase("probe standalone Landlock", "probe failed", text())
+        }
+    }
+    let quotedProbe = cat("\"", cat(probeFile, "\""))
+    let read = cat("pkg main\nfunc reader() -> i32 uses /fs:ro {\n    let f = fs.open_ro(", quotedProbe)
+    let fsRoPrefix = cat(read, ")\n    if f.err != 0 { return 1 }\n    fs.close(f.val)\n    return 7\n}\nfunc main() -> i32 uses /proc/fork:ctl, /fs:ro {\n    let n = os.isolate(CAP_FS_RO, reader)\n    if n == ")
+    let fsRoSrc = cat(fsRoPrefix, cat(expected, " { return 0 }\n    return 1\n}\n"))
+    okRunBoth("read-only isolation reads or refuses setup", fsRoSrc, 0, "")
+    okRunMode("the seal supports isolation", "--seal=seccomp", """
+pkg main
+func compute() -> i32 { return 42 }
+func main() -> i32 uses /proc/fork:ctl { return os.isolate(CAP_NONE, compute) }
+""", 42, "")
+    // 9b. rfork(CAP_ISOLATE) also rejects static capability escalation with KD4201.
+    reject("rfork(CAP_ISOLATE) statically denies fs.open_ro with KD4201", """
+pkg main
+func main() -> i32 uses /proc/fork:ctl, /fs:ro {
+    rfork(CAP_ISOLATE) {
+        let _r = fs.open_ro("/etc/hosts")
+    }
+    return 0
+}
+""", "KD4201")
+    // 10. Dynamic function value in os.isolate under --direct.
+    okRunMode("os.isolate(0, fnVal) [direct]", "direct", """
+pkg main
+func compute42() -> i32 {
+    return 42
+}
+func main() -> i32 uses /proc/fork:ctl, /io/stdout:wo {
+    let f: func() -> i32 = compute42
+    let r = os.isolate(0, f)
+    println("{}", r)
+    return 0
+}
+""", 0, "42\n")
+    // 11. kuda check accepts os.isolate.
+    let chkSrc = path("chk.kd")
+    let _sv = save(chkSrc, """
+pkg main
+func compute42() -> i32 {
+    return 42
+}
+func main() -> i32 uses /proc/fork:ctl, /io/stdout:wo {
+    let r = os.isolate(0, compute42)
+    println("{}", r)
+    return 0
+}
+""")
+    let cargs: [5]str = ["-i", "PATH=", compiler, "check", chkSrc]
+    let crc = run("/usr/bin/env", cargs)
+    if crc == 0 {
+        passCase("kuda check accepts os.isolate")
+    } else {
+        failCase("kuda check accepts os.isolate", "check failed", text())
+    }
+    // 12. linux/arm64 cross-compilation succeeds with 100% MIR (0 fell back).
+    let armBin = path("iso-arm64")
+    fs.unlink(armBin)
+    let aargs: [10]str = ["-i", "PATH=", compiler, "build", "--platform=linux/arm64", "--mir=count", "--mir=verify", "-o", armBin, chkSrc]
+    let arc = run("/usr/bin/env", aargs)
+    let agot = text()
+    if arc == 0 && str.contains(agot, "0 fell back") {
+        passCase("linux/arm64 cross-compile isolated program (0 fell back)")
+    } else {
+        failCase("linux/arm64 cross-compile isolated program", "cross-compile failed", agot)
+    }
+    // Clean up probe file & temp dir.
+    fs.unlink(probeFile)
+    let cleanup: [3]str = ["-rf", "--", folder]
+    let _ = run("/bin/rm", cleanup)
+    println("rfork-isolate: {} passed, {} failed", passed, failed)
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}

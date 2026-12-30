@@ -20,6 +20,12 @@ var exitCount: usize
 
 var insideBranch: bool
 
+var dynArenaDepth: usize
+
+var dynArenaSP: [16]usize
+
+var dynArenaLoop: [16]usize
+
 var assetsLink: usize
 
 func cleanup(depth: usize) {
@@ -82,7 +88,27 @@ var resultAt: usize
 func propagate(t: usize) -> usize {
     let ret = funcs[currentFn].result
     if types[t].kind == Optional {
-        errorAt(pos - 1, "? on an optional value")
+        if insideBranch {
+            errorAt(pos - 1, "? inside a parallel branch")
+        }
+        if types[ret].kind != Optional {
+            errorAt(pos - 1, "KD3202 ? on an optional needs a function that returns an optional")
+        }
+        let whole = addressed(0)
+        compareNumber(whole, 0, 8)
+        let ok = jump(5)
+        blockAddress()
+        zero(inMemory(7, 0), types[ret].size)
+        let before = holdFacts()
+        cleanup(0)
+        leave()
+        returnFacts(before)
+        releaseFacts(before)
+        here(ok)
+        pend = whole
+        addOff(8)
+        place = true
+        return types[t].elem
     }
     if types[t].kind != Result {
         errorAt(pos - 1, join("KD2015 ? needs a result, found ", typeName(t), ""))
@@ -257,6 +283,13 @@ func localDecl() {
         protocolStore(name, name + 1, from, true)
     }
     bindHome(name, t, off, c)
+    noteGrantLocal(locals, t)
+    if tokens[name - 1].word == "let" && from != 0 && (t == U64 || t == I64) {
+        recordCapLocalMask(locals, from, pos)
+    } else {
+        capLocalMaskOk[locals] = false
+        capLocalMaskVal[locals] = 0
+    }
     if counted(t) {
         describe(locals, x)
     } else if view(t) {
@@ -283,6 +316,17 @@ func body() {
         if takeSym(SymVar) || takeSym(SymLet) {
             if namesTuple() {
                 tupleDecl()
+            } else if takeSym(SymLParen) {
+                while !takeSym(SymRParen) {
+                    if takeSym(SymSemi) || takeSym(SymComma) {
+                        continue
+                    }
+                    if namesTuple() {
+                        tupleDecl()
+                    } else {
+                        localDecl()
+                    }
+                }
             } else {
                 localDecl()
             }
@@ -459,6 +503,17 @@ func statement() {
     }
     let nextWord = tokens[pos + 1].word
     let guardAssign = nextWord == "=" || nextWord == "+=" || nextWord == "-=" || nextWord == "*=" || nextWord == "/=" || nextWord == "%=" || nextWord == "&=" || nextWord == "|=" || nextWord == "^=" || nextWord == "<<=" || nextWord == ">>="
+    if testing && isTest[funcs[currentFn].decl] && is("expect") && !guardAssign && nextWord != ";" && nextWord != "." && nextWord != "[" && localIDTok(pos) == 0 && lookup(namespace, "expect") == 0 {
+        let at = pos
+        pos += 1
+        let condType = value(Bool)
+        if condType != Bool {
+            errorAt(at, "KD2020 expect condition must be a bool")
+        }
+        test()
+        trapIf(4, AssertFault, at)
+        return
+    }
     if isSym(SymGuard) && !guardAssign {
         pos += 1
         let from = pos
@@ -513,6 +568,19 @@ func statement() {
             problem("KD1001 break or continue outside a loop")
         }
         cleanup(loopClean[loopDepth - 1])
+        if dynArenaDepth > 0 && dynArenaLoop[dynArenaDepth - 1] >= loopDepth {
+            var k = dynArenaDepth
+            while k > 0 && dynArenaLoop[k - 1] >= loopDepth {
+                k -= 1
+            }
+            drop()
+            loadWord(0, inFrame(dynArenaSP[k]))
+            if arm64 {
+                arm(0x9100001f) // mov sp, x0
+            } else {
+                raw(b"\x48\x89\xc4") // mov rsp, rax
+            }
+        }
         if exitCount == exits.len {
             full(pos, exitCount, "open break and continue statements")
         }
@@ -546,28 +614,103 @@ func statement() {
         let name = pos
         ident()
         needSym(SymLParen)
-        if tokens[pos].kind != 2 {
-            problem("an arena with a computed size")
+        if tokens[pos].kind == 2 && tokenSym[pos + 1] == SymRParen {
+            let size = number(word())
+            if size > LiteralArenaLimit {
+                errorAt(pos, "KD8003 literal arena exceeds 6 MiB stack limit")
+            }
+            pos += 1
+            needSym(SymRParen)
+            let memory = slot(size)
+            let desc = slot(16)
+            addr(memory)
+            save(desc)
+            imm(size)
+            save(desc - 8)
+            addr(desc)
+            let ty = decls[lookup(systemNS, "Region")].ty
+            // An arena hands out memory, so its name is a `&mut Region`.
+            bindLocal(name, refType(ty, true), spill())
+            body()
+            locals -= 1
+            return
         }
-        let size = number(word())
-        pos += 1
+        // Dynamic stack arena: runtime size expression, zero syscalls, zero .bss, --tape-safe.
+        parentFrame = true
+        let sizeAt = pos
+        let sizeTy = value(U64)
+        if !integer(sizeTy) {
+            typeError(sizeAt, "an integer", sizeTy)
+        }
+        coerce(sizeTy, U64)
         needSym(SymRParen)
-        let memory = slot(size)
+        let sizeSlot = slot(8)
+        save(sizeSlot)
+        // A runtime arena must fit on the native stack. Charge each live
+        // reservation at its maximum to the enclosing stack proof.
+        let bound = (dynArenaDepth + 1) * DynamicArenaLimit
+        if bound > dynamicStack[currentFn] {
+            dynamicStack[currentFn] = bound
+        }
+        compareNumber(inFrame(sizeSlot), DynamicArenaLimit, 8)
+        trapIf(7, IndexFault, sizeAt)
+        let savedSP = slot(8)
+        drop()
+        if arm64 {
+            arm(0x910003e0) // mov x0, sp
+        } else {
+            raw(b"\x48\x89\xe0") // mov rax, rsp
+        }
+        save(savedSP)
+        loadWord(0, inFrame(sizeSlot))
+        if arm64 {
+            arm(0x91003c00) // add x0, x0, #15
+            arm(0x927cec00) // and x0, x0, #~15
+            arm(0xcb2063ff) // sub sp, sp, x0
+            arm(0x910003e0) // mov x0, sp
+        } else {
+            arith(0, 0, constant(15), true)
+            arith(4, 0, constant(0 - 16), true)
+            raw(b"\x48\x29\xc4") // sub rsp, rax
+            raw(b"\x48\x89\xe0") // mov rax, rsp
+        }
         let desc = slot(16)
-        addr(memory)
         save(desc)
-        imm(size)
+        if parallel {
+            compareLimit()
+            branch(2, overflowPC)
+        }
+        loadWord(0, inFrame(sizeSlot))
         save(desc - 8)
         addr(desc)
         let ty = decls[lookup(systemNS, "Region")].ty
-        // An arena hands out memory, so its name is a `&mut Region`.
         bindLocal(name, refType(ty, true), spill())
+        if dynArenaDepth == dynArenaSP.len {
+            full(pos, dynArenaDepth, "nested dynamic arenas")
+        }
+        dynArenaSP[dynArenaDepth] = savedSP
+        dynArenaLoop[dynArenaDepth] = loopDepth
+        dynArenaDepth += 1
         body()
+        dynArenaDepth -= 1
         locals -= 1
+        if reached() {
+            drop()
+            loadWord(0, inFrame(savedSP))
+            if arm64 {
+                arm(0x9100001f) // mov sp, x0
+            } else {
+                raw(b"\x48\x89\xc4") // mov rsp, rax
+            }
+        }
         return
     }
     if is("rfork") && mark(pos + 1) == "(" {
-        namespaceBlock()
+        if namespaceRfork(pos) {
+            namespaceBlock()
+        } else {
+            rforkStmt()
+        }
         return
     }
     if readsBind() {
@@ -579,7 +722,11 @@ func statement() {
         if tracingProtocol != 0 {
             invalidProtocol("check the individual tasks in a parallel group")
         }
-        parallelBlock()
+        if takeSym(SymFor) {
+            parallelFor()
+        } else {
+            parallelBlock()
+        }
         return
     }
     if takeSym(SymAlt) {
@@ -720,6 +867,7 @@ func emitFunction(f: usize) {
     expandedTokens = 0
     pointerUsed = false
     parentFrame = false
+    dynArenaDepth = 0
     heat = functionHeat()
     entryHeat = heat
     fixedCount = 0
@@ -778,7 +926,9 @@ func emitFunction(f: usize) {
     }
     countEvent(0, 0, decls[d].name)
     if pos == 0 {
-        runtimeFunction(f)
+        if !decls[d].isExternC {
+            runtimeFunction(f)
+        }
     } else if closureOf[f] != 0 {
         closureBody(f)
     } else {
@@ -806,7 +956,7 @@ func emitFunction(f: usize) {
         }
         return
     }
-    stackFrame[f] = align(peak, 16) + 16
+    stackFrame[f] = align(peak, 16) + 16 + dynamicStack[f]
     ownFrame[f] = align(peak, 16)
     if windows && windowsImport(f) {
         let extra = windowsHome(f) + 16
@@ -939,7 +1089,7 @@ func compile() {
     if !budgetsHeld {
         checkStacks()
     }
-    if facting || asserting || realtimed {
+    if sealing || facting || asserting || realtimed {
         measureFacts(1)
     }
     if !factsOnly {

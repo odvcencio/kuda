@@ -239,6 +239,10 @@ let t = cancel.token()        cancel.trigger(t) and cancel.is_cancelled(t)
 
 Tasks work in native programs for Linux, macOS and Windows. A program has 128 fibers,
 or 4,096 when it is built with --io=uring.
+rfork(CAP_IO_STDOUT) { println("ok") }  limit the operations in a block
+os.isolate(CAP_NONE, f)                 run f() -> i32 in a child on Linux
+rfork(CAP_ISOLATE | CAP_IO_STDOUT) { println("ok") }  run a block in a child
+Both child forms need /proc/fork:ctl. Use @budget(threads = 1) with par.
 Not built yet (KD2415): par for, alt with receive arms, channels of structs.
 `par for` builds with --target=ptx. It then describes a CUDA kernel.
 
@@ -344,6 +348,9 @@ kuda lsp, kuda mcp                     serve an editor, serve an agent
 Common flags of build:
    --platform=<os/arch>   the system of the program; `kuda targets` lists them
    --seal                 let the Linux kernel refuse other system calls
+   --seal=strict          also deny undeclared network and process calls
+   --sign-key=<file>      sign the sealed program with a mod keygen key
+kuda verify-receipt --require-signed --pubkey <trusted-hex> <program>
    --pprof                sample CPU use
    --embed <name>=<path>  put a file into the program
 

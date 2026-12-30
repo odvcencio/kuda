@@ -1,0 +1,531 @@
+#!/usr/bin/env -S kuda run
+
+// End-to-end Wave 11B tests for dynamic chan<T>(n), dynamic arena a(n),
+// nested par { par { ... } ... }, and capability-gated extern "c".
+// Usage:
+//   <kuda> run scripts/test_kudac_dyn_concur_ffi.kd -- <kuda>
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+var passed: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 120000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return cat(output[0..outputSize].as_str(), "")
+}
+
+func save(file: str, data: str) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func has(hay: str, needle: str) -> bool {
+    return str.contains(hay, needle)
+}
+
+func buildMode(out: str, src: str, direct: bool) -> i32 uses /proc:exec, /fs:rw {
+    fs.unlink(out)
+    if direct {
+        let args: [5]str = ["build", "--direct", "-o", out, src]
+        return run(compiler, args)
+    }
+    let args: [4]str = ["build", "-o", out, src]
+    return run(compiler, args)
+}
+
+func buildTarget(out: str, src: str, platform: str) -> i32 uses /proc:exec, /fs:rw {
+    fs.unlink(out)
+    let flag = cat("--platform=", platform)
+    let args: [6]str = ["build", "--target=native", flag, "-o", out, src]
+    return run(compiler, args)
+}
+
+func buildSealStrict(out: str, src: str) -> i32 uses /proc:exec, /fs:rw {
+    fs.unlink(out)
+    let args: [5]str = ["build", "--seal=strict", "-o", out, src]
+    return run(compiler, args)
+}
+
+func checkSrc(src: str) -> i32 uses /proc:exec {
+    let args: [2]str = ["check", src]
+    return run(compiler, args)
+}
+
+func passCase(name: str) uses /io/stdout:wo {
+    passed += 1
+    println("  ok   {}", name)
+}
+
+func failCase(name: str, detail: str) uses /io/stdout:wo {
+    failed += 1
+    println("  FAIL {}: {}", name, detail)
+}
+
+func runExpect(name: str, src: str, wantExit: i32, direct: bool) uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let f = path(cat("t_", cat(name, ".kd")))
+    let o = path(cat("b_", name))
+    assert(save(f, src))
+    let bc = buildMode(o, f, direct)
+    if bc != 0 {
+        failCase(name, cat("build failed: ", text()))
+        return
+    }
+    let args: [0]str = []
+    let rc = run(o, args)
+    if rc == wantExit {
+        passCase(name)
+    } else {
+        failCase(name, cat("unexpected exit code, output=", text()))
+    }
+}
+
+func runExpectFault(name: str, src: str, direct: bool) uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let f = path(cat("t_", cat(name, ".kd")))
+    let o = path(cat("b_", name))
+    assert(save(f, src))
+    let bc = buildMode(o, f, direct)
+    if bc != 0 {
+        failCase(name, cat("build failed: ", text()))
+        return
+    }
+    let args: [0]str = []
+    let rc = run(o, args)
+    let out = text()
+    if rc != 0 && has(out, "index out of range") {
+        passCase(name)
+    } else {
+        failCase(name, cat("expected index out of range fault, got: ", out))
+    }
+}
+
+func expectBuildError(name: str, src: str, needle: str, direct: bool) uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let f = path(cat("t_", cat(name, ".kd")))
+    let o = path(cat("b_", name))
+    assert(save(f, src))
+    let bc = buildMode(o, f, direct)
+    let out = text()
+    if bc != 0 && has(out, needle) {
+        passCase(name)
+    } else {
+        failCase(name, cat(cat("expected build error containing ", needle), cat(", got: ", out)))
+    }
+}
+
+func testDynamicChan() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    println("== dynamic chan<T>(n) ==")
+    let basic = """
+        pkg main
+        func makeSum(n: usize) -> i32 {
+            let c = chan<i32>(n)
+            var i: usize = 0
+            while i < n {
+                c <- (i as i32 + 1)
+                i += 1
+            }
+            var total: i32 = 0
+            i = 0
+            while i < n {
+                total += <-c
+                i += 1
+            }
+            return total
+        }
+        func main() -> i32 {
+            let n: usize = 1 + os.argc() * 3
+            let s = makeSum(n)
+            let b1 = makeSum(1)
+            let b256 = makeSum(256)
+            assert(s == 10)
+            assert(b1 == 1)
+            assert(b256 == 32896)
+            return s
+        }
+        """
+    runExpect("chan_dyn_mir", basic, 10, false)
+    runExpect("chan_dyn_direct", basic, 10, true)
+    let parChan = """
+        pkg main
+        func main() -> i32 {
+            let cap: usize = os.argc() + 3
+            let c = chan<i32>(cap)
+            par {
+                {
+                    c <- 10
+                    c <- 20
+                    c <- 30
+                }
+                {
+                    c <- 5
+                }
+            }
+            let sum = (<-c) + (<-c) + (<-c) + (<-c)
+            return sum
+        }
+        """
+    runExpect("chan_dyn_par_mir", parChan, 65, false)
+    runExpect("chan_dyn_par_direct", parChan, 65, true)
+    let oobZero = "pkg main\nfunc main() -> i32 {\n    let n: usize = os.argc() - 1\n    let c = chan<i32>(n)\n    return 0\n}\n"
+    let oobHigh = "pkg main\nfunc main() -> i32 {\n    let n: usize = os.argc() + 256\n    let c = chan<i32>(n)\n    return 0\n}\n"
+    let oobNeg = "pkg main\nfunc main() -> i32 {\n    let n: i32 = 0 - os.argc() as i32\n    let c = chan<i32>(n)\n    return 0\n}\n"
+    runExpectFault("chan_oob_zero_mir", oobZero, false)
+    runExpectFault("chan_oob_zero_direct", oobZero, true)
+    runExpectFault("chan_oob_high_mir", oobHigh, false)
+    runExpectFault("chan_oob_high_direct", oobHigh, true)
+    runExpectFault("chan_oob_neg_mir", oobNeg, false)
+    runExpectFault("chan_oob_neg_direct", oobNeg, true)
+    expectBuildError("chan_const_too_large", "pkg main\nfunc main() -> i32 { let c = chan<i32>(300)\nreturn 0 }\n", "KD2415", false)
+    let armSrc = path("t_chan_dyn_mir.kd")
+    let armOut = path("b_chan_arm64")
+    if buildTarget(armOut, armSrc, "linux/arm64") == 0 {
+        passCase("chan_dyn_arm64_build")
+    } else {
+        failCase("chan_dyn_arm64_build", text())
+    }
+}
+
+func testDynamicArena() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    println("== dynamic arena a(n) ==")
+    let basic = """
+        pkg main
+        func writeAndSum(n: usize) -> i32 {
+            var res: i32 = 0
+            arena a(n) {
+                let buf = a.alloc_zeroed(n)
+                var i: usize = 0
+                while i < buf.len {
+                    buf[i] = ((i % 7) + 1) as u8
+                    i += 1
+                }
+                i = 0
+                while i < buf.len {
+                    res += buf[i] as i32
+                    i += 1
+                }
+            }
+            return res
+        }
+        func main() -> i32 {
+            let n: usize = 36 + os.argc()
+            return writeAndSum(n) % 256
+        }
+        """
+    // 37 bytes: 5 full cycles of (1+2+3+4+5+6+7=28) = 140, plus 1+2 = 3 -> 143.
+    runExpect("arena_dyn_mir", basic, 143, false)
+    runExpect("arena_dyn_direct", basic, 143, true)
+    let loopRestore = """
+        pkg main
+        func main() -> i32 {
+            let n: usize = 8192 * os.argc()
+            var acc: i32 = 0
+            var it: usize = 0
+            while it < 1200 {
+                arena a(n) {
+                    let p = a.alloc_zeroed(n)
+                    p[0] = 1u8
+                    p[n - 1] = 2u8
+                    if it == 100 {
+                        acc += 10
+                        it += 1
+                        continue
+                    }
+                    acc += (p[0] as i32) + (p[n - 1] as i32)
+                    if it == 1199 {
+                        break
+                    }
+                }
+                it += 1
+            }
+            assert(acc == 1200 * 3 - 3 + 10)
+            return 42
+        }
+        """
+    runExpect("arena_loop_restore_mir", loopRestore, 42, false)
+    runExpect("arena_loop_restore_direct", loopRestore, 42, true)
+    let deferRet = """
+        pkg main
+        var sawDefer: i32
+        func f(n: usize) -> i32 {
+            arena a(n) {
+                let p = a.alloc_zeroed(n)
+                p[0] = 7u8
+                defer {
+                    sawDefer = p[0] as i32
+                }
+                return p[0] as i32 + 5
+            }
+        }
+        func main() -> i32 {
+            let r = f(64 * os.argc())
+            assert(sawDefer == 7)
+            return r + sawDefer
+        }
+        """
+    runExpect("arena_defer_return_mir", deferRet, 19, false)
+    runExpect("arena_defer_return_direct", deferRet, 19, true)
+    let oobBig = "pkg main\nfunc main() -> i32 {\n    let n: usize = 16777216 + os.argc()\n    arena a(n) { }\n    return 0\n}\n"
+    let oobNeg = "pkg main\nfunc main() -> i32 {\n    let n: i32 = 0 - os.argc() as i32\n    arena a(n) { }\n    return 0\n}\n"
+    runExpectFault("arena_oob_big_mir", oobBig, false)
+    runExpectFault("arena_oob_big_direct", oobBig, true)
+    runExpectFault("arena_oob_neg_mir", oobNeg, false)
+    runExpectFault("arena_oob_neg_direct", oobNeg, true)
+    let armSrc = path("t_arena_dyn_mir.kd")
+    let armOut = path("b_arena_arm64")
+    if buildTarget(armOut, armSrc, "linux/arm64") == 0 {
+        passCase("arena_dyn_linux_arm64_build")
+    } else {
+        failCase("arena_dyn_linux_arm64_build", text())
+    }
+    let darOut = path("b_arena_darwin_arm64")
+    if buildTarget(darOut, armSrc, "darwin/arm64") == 0 {
+        passCase("arena_dyn_darwin_arm64_build")
+    } else {
+        failCase("arena_dyn_darwin_arm64_build", text())
+    }
+}
+
+func testNestedPar() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    println("== nested par ==")
+    let twoAndThree = """
+        pkg main
+        var counter: i64
+        func bump(k: i64) {
+            let _ = atomic.add_i64(&mut counter, k)
+        }
+        func main() -> i32 {
+            par {
+                par {
+                    par { bump(1); bump(2) }
+                    par { bump(3); bump(4) }
+                }
+                par {
+                    bump(5)
+                    par for i in 0..5 {
+                        bump(1)
+                    }
+                }
+            }
+            return counter as i32
+        }
+        """
+    // 1+2+3+4+5+5 = 20
+    runExpect("nested_par_3lvl_mir", twoAndThree, 20, false)
+    runExpect("nested_par_3lvl_direct", twoAndThree, 20, true)
+    let stress = """
+        pkg main
+        var total: i64
+        func inc() {
+            let _ = atomic.add_i64(&mut total, 1)
+        }
+        func main() -> i32 {
+            par {
+                for a in 0..40 {
+                    par {
+                        par { inc(); inc() }
+                        par { inc(); inc() }
+                    }
+                }
+                for b in 0..40 {
+                    par { inc(); inc() }
+                }
+            }
+            // 40*4 + 40*2 = 240
+            assert(total == 240)
+            return total as i32
+        }
+        """
+    runExpect("nested_par_stress_mir", stress, 240, false)
+    runExpect("nested_par_stress_direct", stress, 240, true)
+    // Queue enough siblings to exhaust the 128 task slots when group
+    // spawns its receiver. Retiring ready siblings lets its sender start.
+    var saturated = "pkg main\nfunc receive(c: chan<i32>) { let x = <-c\nassert(x == 7) }\nfunc group(c: chan<i32>) { par { receive(c); { c <- 7 } } }\nfunc nothing() {}\nfunc main() { let c = chan<i32>(1)\npar { group(c)\n"
+    for i in 0..125 {
+        saturated = cat(saturated, "nothing()\n")
+    }
+    saturated = cat(saturated, "} }\n")
+    runExpect("nested_par_saturated", saturated, 0, false)
+    runExpect("nested_par_saturated_direct", saturated, 0, true)
+    let race = """
+        pkg main
+        func main() -> i32 {
+            var x: i32 = 0
+            par {
+                par {
+                    { x = 1 }
+                    { x = 2 }
+                }
+                { let _ = x }
+            }
+            return x
+        }
+        """
+    expectBuildError("nested_par_race_kd3007", race, "KD3007", false)
+    let retInPar = """
+        pkg main
+        func main() -> i32 {
+            par {
+                par {
+                    { return 1 }
+                    { let _ = 2 }
+                }
+                { let _ = 3 }
+            }
+            return 0
+        }
+        """
+    expectBuildError("nested_par_return_kd2415", retInPar, "KD2415", false)
+    let armSrc = path("t_nested_par_3lvl_mir.kd")
+    let armOut = path("b_nested_par_arm64")
+    if buildTarget(armOut, armSrc, "linux/arm64") == 0 {
+        passCase("nested_par_arm64_build")
+    } else {
+        failCase("nested_par_arm64_build", text())
+    }
+}
+
+func testExternC() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    println("== extern \"c\" /unsafe/ffi:ctl ==")
+    let unused = """
+        pkg main
+        extern "c" func puts(s: str) -> i32 uses /unsafe/ffi:ctl;
+        extern "C" func c_abs(x: i32) -> i32 uses /unsafe/ffi:ctl;
+        func main() -> i32 {
+            return 7
+        }
+        """
+    runExpect("extern_c_unused_mir", unused, 7, false)
+    runExpect("extern_c_unused_direct", unused, 7, true)
+    let unusedSeal = path("t_extern_c_unused_seal.kd")
+    let unusedSealOut = path("b_extern_c_unused_seal")
+    assert(save(unusedSeal, unused))
+    if buildSealStrict(unusedSealOut, unusedSeal) == 0 {
+        passCase("extern_c_unused_seal_strict_ok")
+    } else {
+        failCase("extern_c_unused_seal_strict_ok", text())
+    }
+    let missingCap = """
+        pkg main
+        extern "c" func c_puts(s: str) -> i32 uses /unsafe/ffi:ctl;
+        func main() -> i32 {
+            return c_puts("hi")
+        }
+        """
+    expectBuildError("extern_c_nocap_build_mir", missingCap, "KD4302", false)
+    expectBuildError("extern_c_nocap_build_direct", missingCap, "KD4302", true)
+    let missingCapFile = path("t_extern_c_nocap_build_mir.kd")
+    let cc = checkSrc(missingCapFile)
+    if cc != 0 && has(text(), "KD4302") {
+        passCase("extern_c_nocap_check_kd4302")
+    } else {
+        failCase("extern_c_nocap_check_kd4302", text())
+    }
+    let helperCapMainNo = """
+        pkg main
+        extern "c" func c_puts(s: str) -> i32 uses /unsafe/ffi:ctl;
+        func wrap() -> i32 uses /unsafe/ffi:ctl {
+            return c_puts("hi")
+        }
+        func main() -> i32 {
+            return wrap()
+        }
+        """
+    expectBuildError("extern_c_main_nocap_kd4302", helperCapMainNo, "KD4302", false)
+    let withCap = """
+        pkg main
+        extern "c" func c_puts(s: str) -> i32 uses /unsafe/ffi:ctl;
+        func main() -> i32 uses /unsafe/ffi:ctl {
+            return c_puts("hi")
+        }
+        """
+    let withCapFile = path("t_extern_c_with_cap.kd")
+    let withCapOut = path("b_extern_c_with_cap")
+    assert(save(withCapFile, withCap))
+    if checkSrc(withCapFile) != 0 && has(text(), "static native ELF cannot link") {
+        passCase("extern_c_static_elf_check")
+    } else {
+        failCase("extern_c_static_elf_check", text())
+    }
+    let sb = buildSealStrict(withCapOut, withCapFile)
+    if sb != 0 && has(text(), "--seal=strict") {
+        passCase("extern_c_seal_strict_refused")
+    } else {
+        failCase("extern_c_seal_strict_refused", text())
+    }
+    expectBuildError("extern_c_static_elf_diag", withCap, "static native ELF cannot link dynamic extern \"c\"", false)
+    let bareExtern = "pkg main\nextern func puts(s: str) -> i32;\nfunc main() -> i32 { return 0 }\n"
+    expectBuildError("extern_bare_kd2415", bareExtern, "KD2415", false)
+    let explainArgs: [3]str = ["explain", "--caps", withCapFile]
+    if run(compiler, explainArgs) == 0 && has(text(), "/unsafe/ffi:ctl") {
+        passCase("extern_c_explain_caps")
+    } else {
+        failCase("extern_c_explain_caps", text())
+    }
+    let fixArgs: [3]str = ["fix", "--json", missingCapFile]
+    let _ = run(compiler, fixArgs)
+    if has(text(), "/unsafe/ffi:ctl") {
+        passCase("extern_c_fix_suggests_ffi")
+    } else {
+        failCase("extern_c_fix_suggests_ffi", text())
+    }
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("usage: test_kudac_dyn_concur_ffi.kd -- <kuda>")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk = ["-d", "-t", "kudac-concurrent.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10 {
+        return 2
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    testDynamicChan()
+    testDynamicArena()
+    testNestedPar()
+    testExternC()
+    let cleanup = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 {
+        return 2
+    }
+    println("RESULT: {} passed, {} failed", passed, failed)
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}

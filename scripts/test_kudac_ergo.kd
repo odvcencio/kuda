@@ -1,0 +1,466 @@
+#!/usr/bin/env -S kuda run
+
+// End-to-end PR7 ergonomics suite (pure Kuda).
+// Verifies every ported PR7 feature under BOTH direct and SSA --mir
+// (including --mir=count --mir=verify with 0 fell back where supported).
+//
+// Usage:
+//   <kuda> run scripts/test_kudac_ergo.kd -- <kuda>
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+var passed: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func contains(hay: str, needle: str) -> bool {
+    if needle.len == 0 {
+        return true
+    }
+    if hay.len < needle.len {
+        return false
+    }
+    let hb = hay.bytes()
+    let nb = needle.bytes()
+    for i in 0..hb.len - nb.len + 1 {
+        var ok = true
+        for j in 0..nb.len {
+            if hb[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    return false
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 120000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return cat(output[0..outputSize].as_str(), "")
+}
+
+func save(file: str, data: str) uses /fs:rw {
+    let r = fs.write_file(file, data.bytes())
+    assert(r.err == 0)
+}
+
+func ok(name: str) uses /io/stdout:wo {
+    passed += 1
+    println("ok {}", name)
+}
+
+func bad(name: str, detail: str) uses /io/stdout:wo {
+    failed += 1
+    println("FAIL {}: {}", name, detail)
+}
+
+func both(name: str, src: str, wantCode: i32, wantOut: str, expectZeroFallback: bool) uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let mark = used
+    let file = path("prog.kd")
+    let binD = path("prog_d")
+    let binM = path("prog_m")
+    save(file, src)
+    // Direct build + run.
+    let cArgs: [5]str = ["build", "--direct", "-o", binD, file]
+    let crc = run(compiler, cArgs[..])
+    if crc != 0 {
+        bad(cat(name, " (direct build)"), text())
+        used = mark
+        return
+    }
+    let noArgs: [0]str = []
+    let drc = run(binD, noArgs[..])
+    let dout = text()
+    if drc != wantCode || dout != wantOut {
+        bad(cat(name, " (direct run)"), cat("got rc/out mismatch: ", dout))
+        used = mark
+        return
+    }
+    // SSA MIR build + verify + run.
+    // Vectorized runtime loops deliberately use direct code generation.
+    // Keep the zero-fallback assertion on the scalar MIR path.
+    let mArgs: [7]str = ["build", "--mir=count", "--mir=verify", "--simd=scalar", "-o", binM, file]
+    let mrc = run(compiler, mArgs[..])
+    let mout = text()
+    if mrc != 0 {
+        bad(cat(name, " (mir build)"), mout)
+        used = mark
+        return
+    }
+    if expectZeroFallback && !contains(mout, "0 fell back") {
+        bad(cat(name, " (mir fallback)"), mout)
+        used = mark
+        return
+    }
+    let rrc = run(binM, noArgs[..])
+    let rout = text()
+    if rrc != wantCode || rout != wantOut {
+        bad(cat(name, " (mir run)"), cat("got rc/out mismatch: ", rout))
+        used = mark
+        return
+    }
+    ok(name)
+    used = mark
+}
+
+func reject(name: str, src: str, code: str) uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let mark = used
+    let file = path("bad.kd")
+    save(file, src)
+    let args: [2]str = ["check", file]
+    let rc = run(compiler, args[..])
+    let out = text()
+    if rc == 0 || !contains(out, code) {
+        bad(name, cat("expected ", cat(code, cat(", got: ", out))))
+    } else {
+        ok(name)
+    }
+    used = mark
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("usage: test_kudac_ergo path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk = ["-d", "-t", "kudac-ergo.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10 {
+        return 2
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    // 1. Error match arms: Result.Err(e), whole-enum Parse => ..., bound-alt Bad.A(x) | Bad.B(x)
+    both("error match arms", """
+pkg main
+enum Parse { Empty, NotDigit(u8) }
+enum Bad { A(u8), B(u8), Other(u16) }
+
+func digit(n: i32) -> i32 ! Parse {
+    if n == 0 {
+        fail Parse.Empty
+    }
+    if n == 1 {
+        fail Parse.NotDigit(65u8)
+    }
+    return n
+}
+
+func badFn(n: i32) -> i32 ! Bad {
+    if n == 0 {
+        fail Bad.A(7u8)
+    }
+    if n == 1 {
+        fail Bad.B(9u8)
+    }
+    if n == 2 {
+        fail Bad.Other(33u16)
+    }
+    return 42
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    let r1 = match digit(0) {
+        Result.Ok(v) => v,
+        Result.Err(e) => 10,
+    }
+    let r2 = match digit(1) {
+        Result.Ok(v) => v,
+        Parse => 20,
+    }
+    let r3 = match badFn(0) {
+        Result.Ok(v) => v,
+        Bad.A(x) | Bad.B(x) => x as i32,
+        Bad.Other(w) => w as i32,
+    }
+    let r4 = match badFn(1) {
+        Result.Ok(v) => v,
+        Bad.A(x) | Bad.B(x) => x as i32,
+        Bad.Other(w) => w as i32,
+    }
+    println("{} {} {} {}", r1, r2, r3, r4)
+    return 0
+}
+""", 0, "10 20 7 9\n", true)
+    both("a whole enum arm leaves the other enum reachable", """
+pkg main
+enum A { First }
+enum B { Second }
+func choose(n: i32) -> i32 ! (A | B) {
+    if n == 1 { fail A.First }
+    fail B.Second
+}
+func value(n: i32) -> i32 {
+    return match choose(n) { Result.Ok(v) => v, A => 55, B => 7, }
+}
+func main() -> i32 uses /io/stdout:wo {
+    println("{} {}", value(1), value(2))
+    return 0
+}
+""", 0, "55 7\n", true)
+    reject("error alt mismatched names", """
+pkg main
+enum Bad { A(u8), B(u8) }
+func f() -> i32 ! Bad { fail Bad.A(1) }
+func main() -> i32 {
+    return match f() {
+        Result.Ok(v) => v,
+        Bad.A(x) | Bad.B(y) => x as i32,
+    }
+}
+""", "KD2302")
+    // 2. ErrorTrace / @trace(t) / .context("...")
+    both("ErrorTrace and .context()", """
+pkg main
+enum Bad { End }
+
+func failInner() -> i32 ! Bad {
+    fail Bad.End
+}
+
+func okInner() -> i32 ! Bad {
+    return 12
+}
+
+@trace(t)
+func step1(t: &mut ErrorTrace) -> i32 ! Bad {
+    return failInner().context("inner")?
+}
+
+@trace(t)
+func step2(t: &mut ErrorTrace) -> i32 ! Bad {
+    return step1(t).context("outer")?
+}
+
+@trace(t)
+func okStep(t: &mut ErrorTrace) -> i32 ! Bad {
+    return okInner().context("never")?
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    var buf: [64]u8
+    var log = ErrorTrace.{ bytes: buf[..], used: 0, truncated: false }
+    let r = step2(&mut log) ?? -1
+    let s = log.bytes[0..log.used as usize].as_str()
+    var tiny: [4]u8
+    var log2 = ErrorTrace.{ bytes: tiny[..], used: 0, truncated: false }
+    let _ = step1(&mut log2) ?? -1
+    var buf3: [32]u8
+    var log3 = ErrorTrace.{ bytes: buf3[..], used: 0, truncated: false }
+    let okv = okStep(&mut log3) ?? -1
+    println("{}|{}|{}|{}|{}", r, log.used, log.truncated, log2.truncated, okv)
+    println("{}", s)
+    return 0
+}
+""", 0, "-1|11|false|true|12\ninner\nouter\n", true)
+    reject("context missing @trace", """
+pkg main
+enum Bad { End }
+func f() -> i32 ! Bad { fail Bad.End }
+func g() -> i32 ! Bad { return f().context("x")? }
+func main() -> i32 { return g() ?? 0 }
+""", "KD3207")
+    reject("context immutable &ErrorTrace", """
+pkg main
+enum Bad { End }
+func f() -> i32 ! Bad { fail Bad.End }
+@trace(t)
+func g(t: &ErrorTrace) -> i32 ! Bad { return f().context("x")? }
+func main() -> i32 { var log: ErrorTrace; return g(&log) ?? 0 }
+""", "KD3207")
+    // 3. Top-level const/var arrays, records, computed var, computed struct defaults
+    both("top-level inits and computed defaults", """
+pkg main
+struct P {
+    a: i32 = 1 + 2,
+    b: i32 = 3 * 4,
+}
+const A: [3]i32 = [10, 20, 30]
+var a: [2]i32 = [1, 2]
+var x: i32 = 4 * 2 + 1
+var p: P = P.{ a: 7 }
+const Q: P = P.{ b: 9 }
+
+func main() -> i32 uses /io/stdout:wo {
+    a[0] = 5
+    x = x + 1
+    let d = P.{}
+    println("{} {} {} {} {} {} {}", A[0] + A[2], a[0] + a[1], x, p.a, p.b, Q.a + Q.b, d.a + d.b)
+    return 0
+}
+""", 0, "40 7 10 7 12 12 15\n", true)
+    // 4. &5 rvalue address-of literal (&i64 and &i32), @bytes, \u{XXXX}, grouped let/var
+    both("rvalue ref, @bytes, unicode escapes, grouped let/var", """
+pkg main
+func readI64(p: &i64) -> i64 { return *p }
+func readI32(p: &i32) -> i32 { return *p }
+
+func main() -> i32 uses /io/stdout:wo {
+    let b = @bytes("ab")
+    let u1 = "\\u{41}"
+    let u2 = "\\u{03B1}".bytes()
+    let u3 = "\\u{1F600}".bytes()
+    let (
+        la = 10
+        lb = 20
+    )
+    var (
+        va = 1
+        vb = 2
+    )
+    va = va + lb
+    vb = vb + la
+    println("{} {} {} {} {} {} {} {}", readI64(&5), readI32(&9), b.len, b[0], u1, u2[0], u3.len, va + vb)
+    return 0
+}
+""", 0, "5 9 2 97 A 206 4 33\n", true)
+    reject("grouped let immutability", """
+pkg main
+func main() -> i32 {
+    let (
+        a = 1
+        b = 2
+    )
+    a = 3
+    return a + b
+}
+""", "KD")
+    reject("unicode overflow \\u{110000}", """
+pkg main
+func main() -> i32 { let s = "\\u{110000}"\nreturn s.len as i32 }
+""", "KD1001")
+    reject("unknown escape \\q", """
+pkg main
+func main() -> i32 { let s = "\\q"\nreturn s.len as i32 }
+""", "KD2415")
+    // 5. str.parse_i64 / str.parse_u64 / str.parse_f64
+    both("str.parse_i64/u64/f64", """
+pkg main
+func main() -> i32 uses /io/stdout:wo {
+    let pi = str.parse_i64("-42").unwrap_or(0)
+    let piBad = str.parse_i64("nope").unwrap_or(99)
+    let pu = str.parse_u64("42").unwrap_or(0)
+    let puBad = str.parse_u64("-1").unwrap_or(99)
+    let pf = str.parse_f64("3.5").unwrap_or(0.0)
+    let pe = str.parse_f64("2.5e1").unwrap_or(0.0)
+    let pfBad = str.parse_f64("xyz").unwrap_or(9.0)
+    println("{} {} {} {} {} {} {}", pi, piBad, pu, puBad, pf, pe, pfBad)
+    return 0
+}
+""", 0, "-42 99 42 99 3.500000 25.000000 9.000000\n", true)
+    // 6. ? on ?T inside ?U (and KD3202 inside !T)
+    both("? on optional", """
+pkg main
+func opt(x: i32) -> ?i32 {
+    if x > 0 {
+        return some(x)
+    }
+    return none
+}
+
+func inc(x: i32) -> ?i32 {
+    return some(opt(x)? + 1)
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    println("{} {}", inc(4).unwrap_or(-1), inc(0).unwrap_or(-1))
+    return 0
+}
+""", 0, "5 -1\n", true)
+    reject("? on optional in !T", """
+pkg main
+func f() -> ?i32 { return some(1) }
+func g() -> !i32 { return f()? }
+func main() -> i32 { return g() ?? 1 }
+""", "KD3202")
+    // 7. fmt.append, copy (incl str), fill (scalars + >8B struct), @inline, mixed float
+    both("fmt.append, copy, fill, @inline, mixed float", """
+pkg main
+struct Pair { a: i64, b: i64 }
+
+@inline(always)
+func dbl(x: i32) -> i32 { return x * 2 }
+
+@inline(never)
+func inc(x: i32) -> i32 { return x + 1 }
+
+func main() -> i32 uses /io/stdout:wo {
+    var buf: [16]u8
+    var pos: usize = 0
+    let n1 = fmt.append(buf[..], &mut pos, "x={}", dbl(3))
+    let n2 = fmt.append(buf[..], &mut pos, " y={}", inc(4))
+    var dst: [8]u8
+    let cn = copy(dst[..], "hello")
+    var nums: [4]i32
+    fill(nums[..], 7)
+    var pairs: [3]Pair
+    fill(pairs[..], Pair.{ a: 11, b: 22 })
+    let a32: f32 = 1.5
+    let b64: f64 = 2.0
+    let m1 = a32 + b64
+    let m2 = b64 + a32
+    println("{}|{}|{}|{}|{}|{}|{}|{}|{}", buf[0..pos].as_str(), n1, n2, cn, dst[0..cn].as_str(), nums[3], pairs[2].a + pairs[2].b, m1, m2)
+    return 0
+}
+""", 0, "x=6 y=5|3|4|5|hello|7|33|3.500000|3.500000\n", true)
+    // 8. bench "b" { ... } and unit "b" { expect ...; }
+    both("bench and unit skipped in build", """
+pkg main
+bench "b" { let _ = 1 }
+unit "u" { expect 1 + 1 == 2; }
+func main() -> i32 uses /io/stdout:wo {
+    println("ok")
+    return 0
+}
+""", 0, "ok\n", true)
+    let listing = path("list.kd")
+    save(listing, "pkg main\nunit \"first\" {}\nbench \"second\" {}\ntest \"third\" {}\n")
+    if run(compiler, ["test", "--list", listing]) == 0 && contains(text(), "tests=3") && contains(text(), "first") && contains(text(), "second") && contains(text(), "third") {
+        ok("test --list includes unit and bench")
+    } else {
+        bad("test --list", text())
+    }
+    let rm: [2]str = ["-rf", folder]
+    let _ = run("/bin/rm", rm[..])
+    println("test_kudac_ergo: {} passed, {} failed", passed, failed)
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}

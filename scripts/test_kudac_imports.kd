@@ -1,0 +1,634 @@
+#!/usr/bin/env -S kuda run
+
+// Selective imports (`import pkg.{A, B}` and trailing commas).
+// Supply the standalone compiler binary as the first argument.
+//
+// Each runnable case builds under BOTH default SSA MIR (`--mir=count
+// --mir=verify`, asserting `0 fell back`) and `--direct`, and passes
+// `kuda check`. Rejection cases assert the exact diagnostic code from `build`.
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var rootDir: str
+
+var cases: usize
+
+var passed: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func contains(s: str, part: str) -> bool {
+    var i: usize = 0
+    while i + part.len <= s.len {
+        if s[i..i + part.len] == part {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func save(file: str, data: str) uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    assert(res.err == 0 && res.val == data.len)
+}
+
+func mkdirp(dir: str) uses /proc:exec {
+    let args: [3]str = ["-p", dir, dir]
+    run("/bin/mkdir", args[0..2])
+}
+
+func rmrf(dir: str) uses /proc:exec {
+    let args: [2]str = ["-rf", dir]
+    run("/bin/rm", args)
+}
+
+func failCase(name: str, detail: str) uses /io/stderr:wo {
+    failed += 1
+    eprintln("FAIL {}: {}", name, detail)
+}
+
+func okCase(name: str) uses /io/stdout:wo {
+    passed += 1
+    println("PASS {}", name)
+}
+
+func checkTarget(target: str) -> i32 uses /proc:exec {
+    let args: [5]str = ["-i", "PATH=", compiler, "check", target]
+    return run("/usr/bin/env", args)
+}
+
+func buildMir(target: str, out: str) -> i32 uses /proc:exec {
+    let args: [9]str = ["-i", "PATH=", compiler, "build", "--mir=count", "--mir=verify", "-o", out, target]
+    return run("/usr/bin/env", args)
+}
+
+func buildDirect(target: str, out: str) -> i32 uses /proc:exec {
+    let args: [8]str = ["-i", "PATH=", compiler, "build", "--direct", "-o", out, target]
+    return run("/usr/bin/env", args)
+}
+
+func buildPlain(target: str) -> i32 uses /proc:exec {
+    let out = cat(target, ".bin")
+    let args: [7]str = ["-i", "PATH=", compiler, "build", "-o", out, target]
+    return run("/usr/bin/env", args)
+}
+
+func fmtFile(file: str) -> i32 uses /proc:exec {
+    let args: [5]str = ["-i", "PATH=", compiler, "fmt", file]
+    return run("/usr/bin/env", args)
+}
+
+func fmtCheck(file: str) -> i32 uses /proc:exec {
+    let args: [6]str = ["-i", "PATH=", compiler, "fmt", "--check", file]
+    return run("/usr/bin/env", args)
+}
+
+func runBoth(name: str, target: str, wantRC: i32) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    cases += 1
+    let rcCheck = checkTarget(target)
+    if rcCheck != 0 {
+        failCase(name, cat("check failed: ", text()))
+        return
+    }
+    let mirBin = cat(rootDir, cat("/", cat(name, ".mir")))
+    let rcMirBuild = buildMir(target, mirBin)
+    if rcMirBuild != 0 {
+        failCase(name, cat("mir build failed: ", text()))
+        return
+    }
+    let mirOut = cat(text(), "")
+    if !contains(mirOut, "0 fell back") {
+        failCase(name, cat("mir fell back: ", mirOut))
+        return
+    }
+    let dirBin = cat(rootDir, cat("/", cat(name, ".direct")))
+    let rcDirBuild = buildDirect(target, dirBin)
+    if rcDirBuild != 0 {
+        failCase(name, cat("direct build failed: ", text()))
+        return
+    }
+    let empty: [0]str
+    let rcMir = run(mirBin, empty)
+    if rcMir != wantRC {
+        failCase(name, cat("mir exit mismatch: ", text()))
+        return
+    }
+    let rcDir = run(dirBin, empty)
+    if rcDir != wantRC {
+        failCase(name, cat("direct exit mismatch: ", text()))
+        return
+    }
+    fs.unlink(mirBin)
+    fs.unlink(dirBin)
+    okCase(name)
+}
+
+func expectReject(name: str, target: str, code: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    cases += 1
+    let rc = buildPlain(target)
+    let out = cat(text(), "")
+    if rc == 0 {
+        failCase(name, cat("expected rejection ", code))
+        return
+    }
+    if !contains(out, code) {
+        failCase(name, cat("missing code ", cat(code, cat(" in: ", out))))
+        return
+    }
+    okCase(name)
+}
+
+func makeDir(rel: str) -> str uses /proc:exec {
+    let p = cat(rootDir, cat("/", rel))
+    mkdirp(p)
+    return p
+}
+
+func writeLib(dir: str) uses /fs:rw, /proc:exec {
+    mkdirp(cat(dir, "/lib"))
+    save(cat(dir, "/lib/lib.kd"), """
+pkg lib
+
+const Limit: usize = 4
+
+var Counter: i32 = 10
+
+type Num = i32
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+func (p: Point) Sum() -> i32 {
+    return p.x + p.y
+}
+
+struct Box<T> {
+    val: T,
+}
+
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+trait Scaler {
+    func Scale(self: &Self, k: i32) -> i32
+}
+
+impl Scaler for Point {
+    func Scale(self: &Point, k: i32) -> i32 {
+        return (self.x + self.y) * k
+    }
+}
+
+func Add(a: i32, b: i32) -> i32 {
+    return a + b
+}
+
+func Sub(a: i32, b: i32) -> i32 {
+    return a - b
+}
+
+func Id<T>(x: T) -> T {
+    return x
+}
+
+func hidden(x: i32) -> i32 {
+    return x * 2
+}
+
+const secret: i32 = 99
+""")
+}
+
+func writeNestedLib(dir: str) uses /fs:rw, /proc:exec {
+    mkdirp(cat(dir, "/app"))
+    mkdirp(cat(dir, "/app/math"))
+    save(cat(dir, "/app/math/math.kd"), """
+pkg math
+
+const Base: i32 = 20
+
+func Double(x: i32) -> i32 {
+    return x * 2
+}
+""")
+}
+
+func main() -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("usage: test_kudac_imports.kd <compiler>")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk = ["-d", "-t", "kudac-imports.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10 {
+        return 2
+    }
+    rootDir = cat(output[0..outputSize - 1].as_str(), "")
+    // 1. Single stdlib selective import.
+    let s1 = cat(rootDir, "/std_single.kd")
+    save(s1, """
+pkg main
+
+import std.text.{ParseU64}
+
+func main() -> i32 {
+    let p = ParseU64(b"42")
+    if p != none {
+        return p.val.val as i32
+    }
+    return 1
+}
+""")
+    runBoth("std_single", s1, 42)
+    cases += 1
+    let old = makeDir("selected_deprecated")
+    mkdirp(cat(old, "/lib"))
+    save(cat(old, "/kuda.toml"), "[package]\nname = \"demo\"\n")
+    save(cat(old, "/lib/old.kd"), "pkg lib\n@deprecated(\"use Fresh\")\nfunc Old() {}\n")
+    save(cat(old, "/main.kd"), "pkg main\nimport demo.lib.{Old}\nfunc main() { Old() }\n")
+    if checkTarget(old) == 0 && contains(text(), "KD7018") && contains(text(), "use Fresh") {
+        okCase("selected_deprecated")
+    } else {
+        failCase("selected_deprecated", text())
+    }
+    // 2. Multi-item stdlib selective import with trailing comma + fmt check.
+    let s2 = cat(rootDir, "/std_multi.kd")
+    save(s2, """
+pkg main
+
+import std.text.{ParseU64,SplitNext,Parsed,}
+
+func main() -> i32 {
+    let p: ?Parsed<u64> = ParseU64(b"40")
+    let s = SplitNext(b"a,b", 0, 44)
+    if p != none && s != none {
+        return (p.val.val as i32) + ((s.val.end - s.val.start) as i32)
+    }
+    return 1
+}
+""")
+    runBoth("std_multi", s2, 41)
+    cases += 1
+    if fmtCheck(s2) == 0 || fmtFile(s2) != 0 {
+        failCase("fmt_trailing_comma", text())
+    } else {
+        let formatted = cat(text(), "")
+        if !contains(formatted, "import std.text.{ParseU64, SplitNext, Parsed}") {
+            failCase("fmt_trailing_comma", cat("unexpected formatted output: ", formatted))
+        } else {
+            save(s2, formatted)
+            if fmtCheck(s2) != 0 {
+                failCase("fmt_trailing_comma", cat("fmt --check failed: ", text()))
+            } else {
+                okCase("fmt_trailing_comma")
+            }
+        }
+    }
+    // 3. Struct, method, enum, const, global, alias, generic struct, generic func.
+    let p3 = makeDir("all_kinds")
+    save(cat(p3, "/kuda.toml"), "[package]\nname = \"demo\"\n")
+    writeLib(p3)
+    save(cat(p3, "/main.kd"), """
+pkg main
+
+import demo.lib.{Add, Box, Color, Counter, Id, Limit, Num, Point}
+
+const PlusOne: usize = Limit + 1
+
+func useArr() -> usize {
+    var a: [Limit]i32
+    return a.len
+}
+
+func main() -> i32 {
+    let p = Point.{ x: 3, y: 4 }
+    let b: Box<i32> = Box.{ val: 5 }
+    let c = Color.Green
+    var tag: i32 = 0
+    match c {
+        Color.Red => { tag = 1 }
+        Color.Green => { tag = 2 }
+        Color.Blue => { tag = 3 }
+    }
+    let n: Num = 6
+    Counter = Counter + 1
+    let g = Id(1)
+    return Add(p.Sum(), b.val) + tag + n + Counter + g + (PlusOne as i32) + (useArr() as i32)
+}
+""")
+    // 7 + 5 + 2 + 6 + 11 + 1 + 5 + 4 = 41
+    runBoth("all_kinds", p3, 41)
+    // 4. Trait bound via selective import + trait method call.
+    let p4 = makeDir("trait_item")
+    save(cat(p4, "/kuda.toml"), "[package]\nname = \"demo\"\n")
+    writeLib(p4)
+    save(cat(p4, "/main.kd"), """
+pkg main
+
+import demo.lib.{Point, Scaler}
+
+func runScale<T: Scaler>(x: &T, k: i32) -> i32 {
+    return x.Scale(k)
+}
+
+func main() -> i32 {
+    let p = Point.{ x: 2, y: 3 }
+    return runScale(&p, 4)
+}
+""")
+    runBoth("trait_item", p4, 20)
+    // 5. Dotted nested package path + combined package import + selective import.
+    let p5 = makeDir("nested_and_combined")
+    save(cat(p5, "/kuda.toml"), "[package]\nname = \"demo\"\n")
+    writeLib(p5)
+    writeNestedLib(p5)
+    save(cat(p5, "/main.kd"), """
+pkg main
+
+import demo.lib
+import demo.lib.{Add}
+import demo.app.math.{Base, Double}
+
+func main() -> i32 {
+    return Add(lib.Sub(10, 3), Double(Base))
+}
+""")
+    // (10 - 3) + 40 = 47
+    runBoth("nested_and_combined", p5, 47)
+    // 6. Selective import of a constant used in match and const-generic arg.
+    let p6 = makeDir("const_match")
+    save(cat(p6, "/kuda.toml"), "[package]\nname = \"demo\"\n")
+    writeLib(p6)
+    save(cat(p6, "/main.kd"), """
+pkg main
+
+import demo.lib.{Limit}
+
+struct Holder<T, const N: usize> {
+    items: [N]T,
+}
+
+func classify(x: usize) -> i32 {
+    match x {
+        Limit => { return 17 }
+        _ => { return 1 }
+    }
+}
+
+func main() -> i32 {
+    var h: Holder<i32, Limit>
+    return classify(h.items.len)
+}
+""")
+    runBoth("const_match", p6, 17)
+    // 7. Local variable shadowing selectively imported name (MIR + direct),
+    // and function value (direct).
+    let p7 = makeDir("shadow")
+    save(cat(p7, "/kuda.toml"), "[package]\nname = \"demo\"\n")
+    writeLib(p7)
+    save(cat(p7, "/main.kd"), """
+pkg main
+
+import demo.lib.{Add}
+
+func shadow() -> i32 {
+    let Add: i32 = 12
+    return Add
+}
+
+func main() -> i32 {
+    return Add(10, 5) + shadow()
+}
+""")
+    runBoth("shadow", p7, 27)
+    let p7b = makeDir("fnval")
+    save(cat(p7b, "/kuda.toml"), "[package]\nname = \"demo\"\n")
+    writeLib(p7b)
+    save(cat(p7b, "/main.kd"), """
+pkg main
+
+import demo.lib.{Add}
+
+func main() -> i32 {
+    let fn = Add
+    return fn(10, 17)
+}
+""")
+    cases += 1
+    let fnBin = cat(rootDir, "/fnval.direct")
+    if checkTarget(p7b) != 0 {
+        failCase("fnval", cat("check failed: ", text()))
+    } else if buildDirect(p7b, fnBin) != 0 {
+        failCase("fnval", cat("direct build failed: ", text()))
+    } else {
+        let empty: [0]str
+        if run(fnBin, empty) != 27 {
+            failCase("fnval", "direct exit mismatch")
+        } else {
+            fs.unlink(fnBin)
+            okCase("fnval")
+        }
+    }
+    // 8. Same selective import in two sibling files of one package is allowed.
+    let p8 = makeDir("two_units_ok")
+    save(cat(p8, "/kuda.toml"), "[package]\nname = \"demo\"\n")
+    writeLib(p8)
+    save(cat(p8, "/a.kd"), """
+pkg main
+
+import demo.lib.{Add}
+
+func main() -> i32 {
+    return Add(helper(), 3)
+}
+""")
+    save(cat(p8, "/b.kd"), """
+pkg main
+
+import demo.lib.{Add}
+
+func helper() -> i32 {
+    return Add(4, 5)
+}
+""")
+    runBoth("two_units_ok", p8, 12)
+    // 9. Unit scoping isolation: sibling file cannot use selective import from a.kd.
+    let p9 = makeDir("unit_isolation")
+    save(cat(p9, "/kuda.toml"), "[package]\nname = \"demo\"\n")
+    writeLib(p9)
+    save(cat(p9, "/a.kd"), """
+pkg main
+
+import demo.lib.{Add}
+
+func main() -> i32 {
+    return Add(helper(), 1)
+}
+""")
+    save(cat(p9, "/b.kd"), """
+pkg main
+
+func helper() -> i32 {
+    return Add(2, 3)
+}
+""")
+    expectReject("unit_isolation", p9, "KD2002")
+    // 10. Package name is NOT bound when only selective items are imported.
+    let p10 = makeDir("pkg_unbound")
+    save(cat(p10, "/kuda.toml"), "[package]\nname = \"demo\"\n")
+    writeLib(p10)
+    save(cat(p10, "/main.kd"), """
+pkg main
+
+import demo.lib.{Add}
+
+func main() -> i32 {
+    return Add(1, lib.Sub(5, 2))
+}
+""")
+    expectReject("pkg_unbound", p10, "KD2002")
+    // 11. Missing item.
+    let p11 = makeDir("missing_item")
+    save(cat(p11, "/kuda.toml"), "[package]\nname = \"demo\"\n")
+    writeLib(p11)
+    save(cat(p11, "/main.kd"), """
+pkg main
+
+import demo.lib.{NoSuchItem}
+
+func main() -> i32 {
+    return NoSuchItem(1)
+}
+""")
+    expectReject("missing_item", p11, "KD2002")
+    // 12. Unexported function item.
+    let p12 = makeDir("unexported_fn")
+    save(cat(p12, "/kuda.toml"), "[package]\nname = \"demo\"\n")
+    writeLib(p12)
+    save(cat(p12, "/main.kd"), """
+pkg main
+
+import demo.lib.{hidden}
+
+func main() -> i32 {
+    return hidden(2)
+}
+""")
+    expectReject("unexported_fn", p12, "KD5003")
+    // 13. Unexported const item.
+    let p13 = makeDir("unexported_const")
+    save(cat(p13, "/kuda.toml"), "[package]\nname = \"demo\"\n")
+    writeLib(p13)
+    save(cat(p13, "/main.kd"), """
+pkg main
+
+import demo.lib.{secret}
+
+func main() -> i32 {
+    return secret
+}
+""")
+    expectReject("unexported_const", p13, "KD5003")
+    // 14. Duplicate item within one selective import list.
+    let p14 = makeDir("dup_same_list")
+    save(cat(p14, "/kuda.toml"), "[package]\nname = \"demo\"\n")
+    writeLib(p14)
+    save(cat(p14, "/main.kd"), """
+pkg main
+
+import demo.lib.{Add, Add}
+
+func main() -> i32 {
+    return Add(1, 2)
+}
+""")
+    expectReject("dup_same_list", p14, "KD5011")
+    // 15. Duplicate item across two selective imports.
+    let p15 = makeDir("dup_two_lists")
+    save(cat(p15, "/kuda.toml"), "[package]\nname = \"demo\"\n")
+    writeLib(p15)
+    mkdirp(cat(p15, "/other"))
+    save(cat(p15, "/other/other.kd"), "pkg other\nfunc Add(a: i32, b: i32) -> i32 { return a + b }\n")
+    save(cat(p15, "/main.kd"), """
+pkg main
+
+import demo.lib.{Add}
+import demo.other.{Add}
+
+func main() -> i32 {
+    return Add(1, 2)
+}
+""")
+    expectReject("dup_two_lists", p15, "KD5011")
+    // 16. Duplicate between package binding and selective import.
+    let p16 = makeDir("dup_pkg_and_sel")
+    save(cat(p16, "/kuda.toml"), "[package]\nname = \"demo\"\n")
+    writeLib(p16)
+    mkdirp(cat(p16, "/wrap"))
+    save(cat(p16, "/wrap/wrap.kd"), "pkg wrap\nfunc lib() -> i32 { return 1 }\n")
+    save(cat(p16, "/main.kd"), """
+pkg main
+
+import demo.lib
+import demo.wrap.{lib}
+
+func main() -> i32 {
+    return lib.Add(1, 2)
+}
+""")
+    expectReject("dup_pkg_and_sel", p16, "KD5011")
+    // 17. Circular selective imports.
+    let p17 = makeDir("cycle")
+    save(cat(p17, "/kuda.toml"), "[package]\nname = \"demo\"\n")
+    mkdirp(cat(p17, "/a"))
+    mkdirp(cat(p17, "/b"))
+    save(cat(p17, "/a/a.kd"), "pkg a\nimport demo.b.{B}\nfunc A() -> i32 { return B() }\n")
+    save(cat(p17, "/b/b.kd"), "pkg b\nimport demo.a.{A}\nfunc B() -> i32 { return A() }\n")
+    save(cat(p17, "/main.kd"), "pkg main\nimport demo.a.{A}\nfunc main() -> i32 { return A() }\n")
+    expectReject("cycle", p17, "KD5001")
+    rmrf(rootDir)
+    println("imports: {} passed, {} failed (of {})", passed, failed, cases)
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}

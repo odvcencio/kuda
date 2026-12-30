@@ -97,19 +97,12 @@ func testHelpGroups() uses /proc:exec, /io/stdout:wo {
     let rc = kudaIn(folder, a)
     let help = text()
     let marker = "commands that need the Go-based compiler"
-    var goSection = ""
-    var p: usize = 0
-    while p + marker.len <= help.len {
-        if str.slice(help, p, p + marker.len) == marker {
-            goSection = str.slice(help, p, help.len)
-            break
-        }
-        p += 1
-    }
-    report("help exits 0 and has Go section", rc == 0 && goSection.len > 0, help)
+    let hasThreeGroups = str.contains(help, "\nbuild and run\n") && str.contains(help, "\ncheck and test\n") && str.contains(help, "\ntools\n")
+    let hasGoSection = str.contains(help, marker)
+    report("help exits 0 with 3 groups and no Go section", rc == 0 && hasThreeGroups && !hasGoSection, help)
     let names: [9]str = ["  get ", "  api ", "  idioms ", "  init ", "  new ", "  explain ", "  explain-error ", "  doctor ", "  web-build "]
     for n in names {
-        report(cat("not in GoGroup:", n), !str.contains(goSection, n), goSection)
+        report(cat("listed without GoGroup:", n), str.contains(help, n) && !hasGoSection, help)
     }
 }
 
@@ -267,6 +260,53 @@ func testInitAndNew() uses /proc:exec, /fs:rw, /io/stdout:wo {
     // Verify kuda.toml contains edition = "2026"
     let rcCat = shell("grep -c 'edition = \"2026\"' new_proj/kuda.toml")
     report("new kuda.toml edition 2026", rcCat == 0 && text() == "1\n", text())
+}
+
+func testNativeTools() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let file = pjoin(folder, "repair.kd")
+    let apply = ["fix", "--write", "--json", "repair.kd"]
+    save(file, "pkg main\nfunc say<T>(x: T) { println(\"hi\") }\nfunc main() { say(1) }\n")
+    assert(fs.chmod(file, 0o755).err == 0)
+    let changed = kudaIn(folder, apply[..])
+    let fixed = text()
+    report("fix uses the checked generic call and preserves executable mode", changed == 0 && str.contains(fixed, "\"applied\":true") && str.contains(fixed, "/io/stdout:wo") && ((fs.mode(file) ?? 0) & 0o777) == 0o755, fixed)
+    let again = kudaIn(folder, apply[..])
+    report("fix is idempotent", again == 0 && str.contains(text(), "\"fixes\":[]"), text())
+    save(file, "pkg main\nfunc main() uses /fs/data:ro { fs.unlink(\"unused\") }\n")
+    let refused = kudaIn(folder, apply[..])
+    report("fix preserves the scope of existing permissions", refused != 0 && str.contains(text(), "/fs/data"), text())
+    save(file, "pkg main\nstruct Bag { n: i32 }\nfunc (b: Bag) value() -> i32 { return b.n }\nfunc main() { let raw = Bag.{ n: 1 }; let x = raw.value() }\n")
+    let clean = kudaIn(folder, apply[..])
+    report("fix does not infer unsafe rights from a receiver name", clean == 0 && str.contains(text(), "\"fixes\":[]"), text())
+    save(file, "pkg main\nfunc main() { println(\"hi\") }\n")
+    let link = ["-s", "repair.kd", pjoin(folder, "link.kd")]
+    let linked = run("/bin/ln", link[..])
+    let viaLink = ["fix", "--write", "link.kd"]
+    var buf: [64]u8
+    report("fix leaves a symbolic link intact", linked == 0 && kudaIn(folder, viaLink[..]) != 0 && fs.readlink(link[2], buf[..]).err == 0, text())
+    save(file, "pkg main\nfunc inner(p: str) { fs.unlink(p) }\nfunc outer() { inner(\"unused\") }\nfunc main() uses /fs:rw { outer() }\n")
+    let acid = ["acid", "repair.kd:2"]
+    let rc = kudaIn(folder, acid[..])
+    let graph = text()
+    report("acid names the caller and implicit effect before inlining", rc == 0 && str.contains(graph, "callers: main.outer") && str.contains(graph, "transitive uses: /fs:rw"), graph)
+    let caps = ["explain", "--caps", "repair.kd"]
+    report("explain follows implicit effects through a helper", kudaIn(folder, caps[..]) == 0 && str.contains(text(), "main.outer: direct=(none) transitive=/fs:rw"), text())
+    let seal = ["build", "--seal", "-o", "sealed", "repair.kd"]
+    let receipt = ["verify-receipt", "--json", "sealed"]
+    let built = kudaIn(folder, seal[..])
+    report("verify-receipt reads the compiler's own seal", built == 0 && kudaIn(folder, receipt[..]) == 0 && str.contains(text(), "\"valid\":true"), text())
+    save(pjoin(folder, "sealed"), "not a sealed program")
+    report("verify-receipt refuses a file without a receipt", kudaIn(folder, receipt[..]) != 0, text())
+    // One sample at a location with two inlined functions, leaf first.
+    let profile = pjoin(folder, "tiny.prof")
+    let bytes = b"\x32\x00\x32\x04leaf\x32\x05outer\x2a\x04\x08\x01\x10\x01\x2a\x04\x08\x02\x10\x02\x22\x0a\x08\x01\x22\x02\x08\x01\x22\x02\x08\x02\x12\x04\x08\x01\x10\x05"
+    assert(fs.write_file(profile, bytes).err == 0)
+    let top = ["pprof", "top", "--json", "tiny.prof"]
+    let status = kudaIn(folder, top[..])
+    let table = text()
+    report("pprof attributes the leaf once and includes inline parents", status == 0 && str.contains(table, "\"function\":\"leaf\"") && str.contains(table, "\"function\":\"outer\"") && str.contains(table, "\"flat\":0") && str.contains(table, "\"total\":5"), table)
+    assert(fs.write_file(profile, b"\x12\x0b\x10\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01").err == 0)
+    report("pprof refuses negative time instead of reporting zero", kudaIn(folder, top[..]) != 0, text())
 }
 
 func testExplain() uses /proc:exec, /fs:rw, /io/stdout:wo {
@@ -491,6 +531,7 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     testApi()
     testIdioms()
     testInitAndNew()
+    testNativeTools()
     testExplain()
     testExplainPackage()
     testExplainError()

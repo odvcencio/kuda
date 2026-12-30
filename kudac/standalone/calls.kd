@@ -31,6 +31,13 @@ func bindLocal(name: usize, ty: usize, off: usize) {
     if locals == temporary.len {
         full(name, locals - 1, "locals in one function")
     }
+    // Parameter, pattern, MIR and source bindings all reuse local numbers.
+    capLocalMaskOk[locals] = false
+    capLocalMaskVal[locals] = 0
+    capGrantLife[locals] = CapLifeUnknown
+    capGrantBind[locals] = 0
+    capGrantDepth[locals] = 0
+    capGrantParent[locals] = 0
     temporary[locals].name = name
     temporary[locals].ty = ty
     temporary[locals].offset = off
@@ -224,6 +231,12 @@ func invoke(called: usize, receiver: usize) -> usize {
     let name = pos - 1
     expected = 0
     let owner = takeOwner()
+    if decls[d].isExternC {
+        requireExternCFfi(name)
+        if checking || !dryBuild {
+            errorAt(name, join("KD2415 static native ELF cannot link dynamic extern \"c\" symbol ", tokens[decls[d].name].word, ""))
+        }
+    }
     if taping {
         d = tapeTarget(d)
     } else if darwin || windows {
@@ -641,6 +654,9 @@ func builtin(group: str, name: str, want: usize) -> usize {
     if group == "atomic" {
         return atomicCall(name)
     }
+    if group == "fmt" && name == "append" {
+        return fmtAppendCall(pos - 1)
+    }
     if group == "str" && (name == "as_bytes" || name == "from_bytes") {
         needSym(SymLParen)
         let t = value(0)
@@ -697,6 +713,9 @@ func builtin(group: str, name: str, want: usize) -> usize {
         }
         return Void
     }
+    if group == "os" && name == "isolate" {
+        return emitOsIsolate()
+    }
     var d = lookup(systemNS, join(group, "_", name))
     if d == 0 {
         unknownBuiltin(group, name)
@@ -727,4 +746,183 @@ func unknownBuiltin(group: str, name: str) {
         errorAt(pos - 1, join("the built-in function ", group, join(".", name, "")))
     }
     errorAt(pos - 1, join("KD2002 undefined name: ", group, join(".", name, "")))
+}
+
+func requireCopyable(at: usize, elem: usize) {
+    if holdsLinear(elem) {
+        errorAt(at, join("KD3101 cannot duplicate linear values of type ", typeName(elem), ""))
+    }
+}
+
+func copyCall() -> usize {
+    let at = pos - 1
+    needSym(SymLParen)
+    let dstAt = pos
+    let dt = value(0)
+    var elem: usize = 0
+    if types[dt].kind == Array {
+        if readOnly() {
+            errorAt(dstAt, join("KD3005 cannot copy into immutable ", typeName(dt), ""))
+        }
+        elem = types[dt].elem
+    } else if types[dt].kind == View {
+        if types[dt].length == 0 {
+            errorAt(dstAt, join("KD3005 cannot copy into immutable ", typeName(dt), ""))
+        }
+        elem = types[dt].elem
+    } else {
+        errorAt(dstAt, join("KD2015 copy expects []mut T or [N]T destination, found ", typeName(dt), ""))
+    }
+    requireCopyable(dstAt, elem)
+    let mutSlice = sliceType(elem, true)
+    if types[dt].kind == Array {
+        coerce(dt, mutSlice)
+    }
+    let dstBuf = slot(16)
+    storeAt(dstBuf, mutSlice)
+    needSym(SymComma)
+    let srcAt = pos
+    let st = value(0)
+    let srcSlice = sliceType(elem, false)
+    if types[st].kind == Array && types[st].elem == elem {
+        coerce(st, srcSlice)
+    } else if elem == Byte && st == String {
+        // str shares the (ptr, len) layout of []u8.
+    } else if view(st) && types[st].elem == elem {
+        // []T or []mut T already matches.
+    } else {
+        errorAt(srcAt, join("KD2015 copy source type mismatch: expected []", typeName(elem), join(", found ", typeName(st), "")))
+    }
+    let srcBuf = slot(16)
+    storeAt(srcBuf, srcSlice)
+    takeSym(SymComma)
+    needSym(SymRParen)
+    let nSlot = slot(8)
+    loadWord(0, inFrame(dstBuf - 8))
+    loadWord(1, inFrame(srcBuf - 8))
+    if arm64 {
+        arm(0xeb01001f)
+    } else {
+        raw(b"\x48\x39\xc8")
+    }
+    let dstSmaller = jump(6)
+    loadWord(0, inFrame(srcBuf - 8))
+    storeWord(0, inFrame(nSlot))
+    let haveN = jump(0)
+    here(dstSmaller)
+    loadWord(0, inFrame(dstBuf - 8))
+    storeWord(0, inFrame(nSlot))
+    here(haveN)
+    let stride = types[elem].size
+    if stride != 0 {
+        let cp = routine(systemNS, "memCopy")
+        let p = slot(funcs[cp].size)
+        loadWord(0, inFrame(dstBuf))
+        storeWord(0, inFrame(p - formal[funcs[cp].firstArg].offset))
+        loadWord(0, inFrame(srcBuf))
+        storeWord(0, inFrame(p - formal[funcs[cp].firstArg + 1].offset))
+        loadWord(0, inFrame(nSlot))
+        if stride != 1 {
+            imm(stride)
+            settle()
+            loadWord(1, inFrame(nSlot))
+            if arm64 {
+                arm(0x9b017c00)
+            } else {
+                raw(b"\x48\x0f\xaf\xc1")
+            }
+        }
+        storeWord(0, inFrame(p - formal[funcs[cp].firstArg + 2].offset))
+        callToken = at
+        rawCall(cp, p)
+        callToken = 0
+    }
+    reload(nSlot)
+    place = false
+    held = 0
+    return U64
+}
+
+func fillCall() -> usize {
+    let at = pos - 1
+    needSym(SymLParen)
+    let dstAt = pos
+    let dt = value(0)
+    var elem: usize = 0
+    if types[dt].kind == Array {
+        if readOnly() {
+            errorAt(dstAt, join("KD3005 cannot fill immutable ", typeName(dt), ""))
+        }
+        elem = types[dt].elem
+    } else if types[dt].kind == View {
+        if types[dt].length == 0 {
+            errorAt(dstAt, join("KD3005 cannot fill immutable ", typeName(dt), ""))
+        }
+        elem = types[dt].elem
+    } else {
+        errorAt(dstAt, join("KD2015 fill expects []mut T or [N]T destination, found ", typeName(dt), ""))
+    }
+    requireCopyable(dstAt, elem)
+    let mutSlice = sliceType(elem, true)
+    if types[dt].kind == Array {
+        coerce(dt, mutSlice)
+    }
+    let dstBuf = slot(16)
+    storeAt(dstBuf, mutSlice)
+    needSym(SymComma)
+    let vt = value(elem)
+    coerce(vt, elem)
+    let stride = types[elem].size
+    if stride == 0 {
+        takeSym(SymComma)
+        needSym(SymRParen)
+        place = false
+        held = 0
+        return Void
+    }
+    let valSlot = slot(align(stride, 8))
+    storeAt(valSlot, elem)
+    takeSym(SymComma)
+    needSym(SymRParen)
+    var helper = ""
+    if stride == 1 {
+        helper = "memFill1"
+    } else if stride == 2 {
+        helper = "memFill2"
+    } else if stride == 4 {
+        helper = "memFill4"
+    } else if stride == 8 {
+        helper = "memFill8"
+    }
+    if helper != "" {
+        let f = routine(systemNS, helper)
+        let p = slot(funcs[f].size)
+        loadWord(0, inFrame(dstBuf))
+        storeWord(0, inFrame(p - formal[funcs[f].firstArg].offset))
+        loadWord(0, inFrame(dstBuf - 8))
+        storeWord(0, inFrame(p - formal[funcs[f].firstArg + 1].offset))
+        loadWord(0, inFrame(valSlot))
+        storeWord(0, inFrame(p - formal[funcs[f].firstArg + 2].offset))
+        callToken = at
+        rawCall(f, p)
+        callToken = 0
+    } else {
+        let f = routine(systemNS, "memFillBlock")
+        let p = slot(funcs[f].size)
+        loadWord(0, inFrame(dstBuf))
+        storeWord(0, inFrame(p - formal[funcs[f].firstArg].offset))
+        addr(valSlot)
+        place = false
+        save(p - formal[funcs[f].firstArg + 1].offset)
+        imm(stride)
+        save(p - formal[funcs[f].firstArg + 2].offset)
+        loadWord(0, inFrame(dstBuf - 8))
+        storeWord(0, inFrame(p - formal[funcs[f].firstArg + 3].offset))
+        callToken = at
+        rawCall(f, p)
+        callToken = 0
+    }
+    place = false
+    held = 0
+    return Void
 }

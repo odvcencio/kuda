@@ -1,0 +1,368 @@
+pkg main
+
+// Native `kuda sim`: deterministic simulation testing built on `--tape`.
+// Compiles the target once with `--tape`, runs a range of seeds with
+// controlled KUDA_SIM_SEED / KUDA_SIM_TIME / KUDA_SIM_FAULT_RATE, and
+// checks exit-code + stdout determinism.
+const SimMaxOut: usize = 262144
+
+const SimDefaultTime: u64 = 1700000000000000000
+
+var simSelfBuf: [4096]u8
+
+var simBuildOut: [65536]u8
+
+var simRunOutA: [SimMaxOut]u8
+
+var simRunOutB: [SimMaxOut]u8
+
+func simParseU64(s: str, out: &mut u64) -> bool {
+    if s.len == 0 {
+        return false
+    }
+    var v: u64 = 0
+    for i in 0..s.len {
+        let c = s[i]
+        if c < 48 || c > 57 {
+            return false
+        }
+        let d = (c - 48) as u64
+        if v > (0xffffffffffffffff - d) / 10 {
+            return false
+        }
+        v = v * 10 + d
+    }
+    * out = v
+    return true
+}
+
+func simFmtU64(v: u64, mut buf: []mut u8) -> str {
+    var i = buf.len
+    var x = v
+    while true {
+        i -= 1
+        buf[i] = (48 + x % 10) as u8
+        x /= 10
+        if x == 0 {
+            break
+        }
+    }
+    return buf[i..buf.len].as_str()
+}
+
+func simEnvPair(key: str, val: str, mut buf: []mut u8) -> str {
+    if key.len + val.len > buf.len {
+        return ""
+    }
+    for i in 0..key.len {
+        buf[i] = key[i]
+    }
+    for i in 0..val.len {
+        buf[key.len + i] = val[i]
+    }
+    return buf[0..key.len + val.len].as_str()
+}
+
+func simBytesEq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func simPrintJsonStr(s: str) uses /io/stdout:wo {
+    print("\"")
+    for i in 0..s.len {
+        let c = s[i]
+        if c == 34 {
+            print("\\\"")
+        } else if c == 92 {
+            print("\\\\")
+        } else if c == 10 {
+            print("\\n")
+        } else if c == 13 {
+            print("\\r")
+        } else if c == 9 {
+            print("\\t")
+        } else if c < 32 {
+            var h: [4]u8
+            let hex = "0123456789abcdef"
+            h[0] = hex[(c >> 4) as usize]
+            h[1] = hex[(c & 15) as usize]
+            print("\\u00{}", h[0..2].as_str())
+        } else {
+            print("{}", s[i..i + 1].as_str())
+        }
+    }
+    print("\"")
+}
+
+func simEmitJson(ok: bool, file: str, seed: u64, runs: u64, passed: u64, failed: u64, failingSeed: u64, deterministic: bool, faultRate: u64, status: i32) uses /io/stdout:wo {
+    var b1: [24]u8
+    var b2: [24]u8
+    var b3: [24]u8
+    var b4: [24]u8
+    var b5: [24]u8
+    var b6: [24]u8
+    print("{{\"ok\":{},\"file\":", ok)
+    simPrintJsonStr(file)
+    print(",\"timed_out\":{},\"status\":{}", status == -2, status)
+    println(",\"seed\":{},\"runs\":{},\"passed\":{},\"failed\":{},\"failing_seed\":{},\"deterministic\":{},\"fault_rate\":{}}}", simFmtU64(seed, b1[..]), simFmtU64(runs, b2[..]), simFmtU64(passed, b3[..]), simFmtU64(failed, b4[..]), simFmtU64(failingSeed, b5[..]), deterministic, simFmtU64(faultRate, b6[..]))
+}
+
+func simRunOnce(bin: str, seed: u64, startTime: u64, faultRate: u64, timeout: u64, mut out: []mut u8, outLen: &mut usize) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /env:ro {
+    *outLen = 0
+    var seedNum: [24]u8
+    var timeNum: [24]u8
+    var faultNum: [24]u8
+    var envSeedBuf: [64]u8
+    var envTimeBuf: [64]u8
+    var envFaultBuf: [64]u8
+    var envPathBuf: [4128]u8
+    var envHomeBuf: [4128]u8
+    var envTmpBuf: [4128]u8
+    var envItems: [6]str
+    var envN: usize = 0
+    envItems[envN] = simEnvPair("KUDA_SIM_SEED=", simFmtU64(seed, seedNum[..]), envSeedBuf[..])
+    envN += 1
+    envItems[envN] = simEnvPair("KUDA_SIM_TIME=", simFmtU64(startTime, timeNum[..]), envTimeBuf[..])
+    envN += 1
+    envItems[envN] = simEnvPair("KUDA_SIM_FAULT_RATE=", simFmtU64(faultRate, faultNum[..]), envFaultBuf[..])
+    envN += 1
+    let pVal = os.env("PATH") ?? ""
+    if pVal != "" {
+        let pair = simEnvPair("PATH=", pVal, envPathBuf[..])
+        if pair != "" {
+            envItems[envN] = pair
+            envN += 1
+        }
+    }
+    let hVal = os.env("HOME") ?? ""
+    if hVal != "" {
+        let pair = simEnvPair("HOME=", hVal, envHomeBuf[..])
+        if pair != "" {
+            envItems[envN] = pair
+            envN += 1
+        }
+    }
+    let tVal = os.env("TMPDIR") ?? ""
+    if tVal != "" {
+        let pair = simEnvPair("TMPDIR=", tVal, envTmpBuf[..])
+        if pair != "" {
+            envItems[envN] = pair
+            envN += 1
+        }
+    }
+    // A pipe read can block before the parent's deadline is checked.
+    // Keep stdout in a private file and check its size while polling the child.
+    var emptyArgs: [1]str
+    let output = join(bin, ".out", "")
+    let fd = fs.open_excl(output, 384)
+    if fd.err != 0 {
+        return -1
+    }
+    defer fs.unlink(output)
+    defer fs.close(fd.val)
+    let pid = proc.start(bin, emptyArgs[0..0], envItems[0..envN], "", "/dev/null", output, "")
+    if pid.err != 0 {
+        return -1
+    }
+    let start = clock.mono_ns()
+    var code: i32 = 0
+    while true {
+        let done = proc.wait_nb(pid.val, &mut code)
+        if done.err != 0 {
+            return -1
+        }
+        if done.val {
+            break
+        }
+        let expired = timeout > 0 && (clock.mono_ns() - start) / 1000000 >= timeout
+        let size = fs.fsize(fd.val)
+        if expired || size.err != 0 || size.val > (out.len as u64) {
+            proc.kill(pid.val, 9)
+            while true {
+                let reaped = proc.wait_nb(pid.val, &mut code)
+                if reaped.err != 0 || reaped.val {
+                    break
+                }
+                clock.sleep_ms(1)
+            }
+            return if expired {
+                -2
+            } else {
+                -3
+            }
+        }
+        clock.sleep_ms(1)
+    }
+    let read = lk_read_small_file(output, out)
+    if read.err != 0 {
+        return -3
+    }
+    * outLen = read.val
+    return code
+}
+
+func simTempBin() -> str uses /env:ro, /clock:ro {
+    var pidBuf: [24]u8
+    var tickBuf: [24]u8
+    let head = join(temporaryFolder(), "/kuda-sim-", simFmtU64(os.pid() as u64, pidBuf[..]))
+    return join(head, "-", simFmtU64(clock.mono_ns(), tickBuf[..]))
+}
+
+func simCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    if darwin || windows {
+        eprintln("kuda sim: simulation requires Linux")
+        return 2
+    }
+    var timeout: u64 = 30000
+    var seed: u64 = 1
+    var runs: u64 = 10
+    var faultRate: u64 = 0
+    var startTime: u64 = SimDefaultTime
+    var checkDet = true
+    var asJson = false
+    var target = ""
+    let argc = os.argc()
+    var i: usize = 2
+    while i < argc {
+        let arg = os.argv(i)
+        i += 1
+        if arg == "--json" {
+            asJson = true
+        } else if arg == "--no-determinism" {
+            checkDet = false
+        } else if arg.starts_with("--seed=") {
+            if !simParseU64(str.slice(arg, 7, arg.len), &mut seed) {
+                eprintln("kuda sim: invalid --seed value")
+                return 2
+            }
+        } else if arg.starts_with("--runs=") {
+            if !simParseU64(str.slice(arg, 7, arg.len), &mut runs) || runs == 0 {
+                eprintln("kuda sim: --runs must be >= 1")
+                return 2
+            }
+        } else if arg.starts_with("--fault-rate=") {
+            if !simParseU64(str.slice(arg, 13, arg.len), &mut faultRate) || faultRate > 1000 {
+                eprintln("kuda sim: --fault-rate must be between 0 and 1000")
+                return 2
+            }
+        } else if arg.starts_with("--timeout=") {
+            if !simParseU64(str.slice(arg, 10, arg.len), &mut timeout) {
+                eprintln("kuda sim: --timeout takes milliseconds")
+                return 2
+            }
+        } else if arg.starts_with("--time=") {
+            if !simParseU64(str.slice(arg, 7, arg.len), &mut startTime) {
+                eprintln("kuda sim: invalid --time value")
+                return 2
+            }
+        } else if arg == "" || arg.starts_with("-") || target != "" {
+            return usageOf(cmd)
+        } else {
+            target = commandPath(arg)
+        }
+    }
+    if target == "" {
+        return usageOf(cmd)
+    }
+    if runs - 1 > 0xffffffffffffffff - seed {
+        eprintln("kuda sim: seed + runs overflows u64")
+        return 2
+    }
+    if !fs.exists(target) {
+        eprintln("kuda sim: {} does not exist", target)
+        return 2
+    }
+    let selfExe = os.self_exe(simSelfBuf[..])
+    if selfExe == "" {
+        eprintln("kuda sim: cannot locate compiler executable")
+        return 1
+    }
+    let tmpBin = simTempBin()
+    var buildArgs: [5]str = ["build", "--tape", "-o", tmpBin, target]
+    var buildLen: usize = 0
+    let built = proc.run(selfExe, buildArgs[..], b"", simBuildOut[..], &mut buildLen, 120000)
+    if built.err != 0 || built.val != 0 {
+        fs.unlink(tmpBin)
+        if asJson {
+            simEmitJson(false, target, seed, runs, 0, runs, 0, false, faultRate, -1)
+        } else if buildLen > 0 {
+            eprintln("{}", simBuildOut[0..buildLen].as_str())
+        } else {
+            eprintln("kuda sim: failed to build {} with --tape", target)
+        }
+        return 1
+    }
+    var passed: u64 = 0
+    var failed: u64 = 0
+    var failingSeed: u64 = 0
+    var failingStatus: i32 = 0
+    var deterministic = checkDet
+    var nonDet = false
+    var idx: u64 = 0
+    while idx < runs {
+        let cur = seed + idx
+        var lenA: usize = 0
+        let statusA = simRunOnce(tmpBin, cur, startTime, faultRate, timeout, simRunOutA[..], &mut lenA)
+        if statusA != 0 {
+            deterministic = false
+            failed += 1
+            failingSeed = cur
+            failingStatus = statusA
+            break
+        }
+        if checkDet {
+            var lenB: usize = 0
+            let statusB = simRunOnce(tmpBin, cur, startTime, faultRate, timeout, simRunOutB[..], &mut lenB)
+            if statusB != statusA || !simBytesEq(simRunOutA[0..lenA], simRunOutB[0..lenB]) {
+                deterministic = false
+                nonDet = statusB >= 0
+                failed += 1
+                failingSeed = cur
+                failingStatus = statusB
+                break
+            }
+        }
+        passed += 1
+        idx += 1
+    }
+    fs.unlink(tmpBin)
+    let ok = failed == 0
+    if !asJson && failingStatus == -2 {
+        eprintln("kuda sim: run timed out after {} ms", timeout)
+    } else if !asJson && failingStatus == -3 {
+        eprintln("kuda sim: run output exceeded {} bytes or could not be read", SimMaxOut)
+    }
+    if asJson {
+        simEmitJson(ok, target, seed, runs, passed, failed, failingSeed, deterministic, faultRate, failingStatus)
+    } else if ok {
+        var b1: [24]u8
+        var b2: [24]u8
+        var b3: [24]u8
+        var b4: [24]u8
+        println("sim {}: PASS runs={} seed={}..{} deterministic={} fault_rate={}", target, simFmtU64(runs, b1[..]), simFmtU64(seed, b2[..]), simFmtU64(seed + runs - 1, b3[..]), deterministic, simFmtU64(faultRate, b4[..]))
+    } else {
+        var b1: [24]u8
+        var b2: [24]u8
+        var b3: [24]u8
+        let fsText = simFmtU64(failingSeed, b1[..])
+        let tmText = simFmtU64(startTime, b2[..])
+        let frText = simFmtU64(faultRate, b3[..])
+        if nonDet {
+            println("sim {}: FAIL seed={} status={} non-deterministic output repro: KUDA_SIM_SEED={} KUDA_SIM_TIME={} KUDA_SIM_FAULT_RATE={}", target, fsText, failingStatus, fsText, tmText, frText)
+        } else {
+            println("sim {}: FAIL seed={} status={} repro: KUDA_SIM_SEED={} KUDA_SIM_TIME={} KUDA_SIM_FAULT_RATE={}", target, fsText, failingStatus, fsText, tmText, frText)
+        }
+    }
+    if ok {
+        return 0
+    }
+    return 1
+}
