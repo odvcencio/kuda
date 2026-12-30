@@ -1,0 +1,287 @@
+pkg main
+
+// Extended NEON elementwise vector, float-sum, and dot-product emitters for
+// Linux/arm64. Only scratch registers x0..x3, x16, x17 and v0..v2 are touched;
+// allocated FP registers v3..v7 and v16..v23 are never clobbered.
+
+// Elementwise vector loop via 128-bit NEON on ARM64, with runtime aliasing
+// guard and scalar tail. Tags:
+// 1..3 = i32/u32 (+, -, *), 4..6 = f32 (+, -, *), 7..9 = f64 (+, -, *),
+// 10..12 = i32/u32 (&, |, ^), 13..17 = i64/u64 (+, -, &, |, ^).
+func mirArmSimdVecOut(i: usize) {
+    let tag = insts[i].s
+    let bytes = insts[i].n
+    mirMoves = 0
+    mirAddMove(mirWhere(insts[i].a), 0) // x0 = dst
+    mirAddMove(mirWhere(insts[i].b), 1) // x1 = srcA
+    mirAddMove(mirWhere(insts[i].c), 2) // x2 = count
+    mirShuffle()
+    arm(0x9e660043) // fmov x3, d2 (srcB)
+    let done0 = armPendingJump(0xb4000002) // cbz x2, done
+    armShift(2, 2, power(bytes), true, false, false) // x2 = totalBytes
+    // Aliasing guard: if (dst > srcA && dst - srcA < totalBytes) -> scalar
+    arm(0xeb01001f) // cmp x0, x1
+    let okA = jump(6) // b.ls okA
+    arm(0xcb010010) // sub x16, x0, x1
+    arm(0xeb02021f) // cmp x16, x2
+    let scalarA = jump(2) // b.lo scalar
+    here(okA)
+    // Aliasing guard: if (dst > srcB && dst - srcB < totalBytes) -> scalar
+    arm(0xeb03001f) // cmp x0, x3
+    let okB = jump(6) // b.ls okB
+    arm(0xcb030010) // sub x16, x0, x3
+    arm(0xeb02021f) // cmp x16, x2
+    let scalarB = jump(2) // b.lo scalar
+    here(okB)
+    arm(0xf1004042) // subs x2, x2, #16
+    let tail = jump(2) // b.lo tail
+    let loop16 = label()
+    arm(0x3cc10420) // ldr q0, [x1], #16
+    arm(0x3cc10461) // ldr q1, [x3], #16
+    if tag == 1 {
+        arm(0x4ea18400) // add v0.4s, v0.4s, v1.4s
+    } else if tag == 2 {
+        arm(0x6ea18400) // sub v0.4s, v0.4s, v1.4s
+    } else if tag == 3 {
+        arm(0x4ea19c00) // mul v0.4s, v0.4s, v1.4s
+    } else if tag == 4 {
+        arm(0x4e21d400) // fadd v0.4s, v0.4s, v1.4s
+    } else if tag == 5 {
+        arm(0x4ea1d400) // fsub v0.4s, v0.4s, v1.4s
+    } else if tag == 6 {
+        arm(0x6e21dc00) // fmul v0.4s, v0.4s, v1.4s
+    } else if tag == 7 {
+        arm(0x4e61d400) // fadd v0.2d, v0.2d, v1.2d
+    } else if tag == 8 {
+        arm(0x4ee1d400) // fsub v0.2d, v0.2d, v1.2d
+    } else if tag == 9 {
+        arm(0x6e61dc00) // fmul v0.2d, v0.2d, v1.2d
+    } else if tag == 10 || tag == 15 {
+        arm(0x4e211c00) // and v0.16b, v0.16b, v1.16b
+    } else if tag == 11 || tag == 16 {
+        arm(0x4ea11c00) // orr v0.16b, v0.16b, v1.16b
+    } else if tag == 12 || tag == 17 {
+        arm(0x6e211c00) // eor v0.16b, v0.16b, v1.16b
+    } else if tag == 13 {
+        arm(0x4ee18400) // add v0.2d, v0.2d, v1.2d
+    } else {
+        arm(0x6ee18400) // sub v0.2d, v0.2d, v1.2d
+    }
+    arm(0x3c810400) // str q0, [x0], #16
+    arm(0xf1004042) // subs x2, x2, #16
+    branch(3, loop16) // b.hs loop16
+    here(tail)
+    arm(0xb1004042) // adds x2, x2, #16
+    let done1 = jump(4) // b.eq done
+    here(scalarA)
+    here(scalarB)
+    let sc = label()
+    if tag <= 3 || (tag >= 10 && tag <= 12) {
+        arm(0xb8404430) // ldr w16, [x1], #4
+        arm(0xb8404471) // ldr w17, [x3], #4
+        if tag == 1 {
+            arm(0x0b110210) // add w16, w16, w17
+        } else if tag == 2 {
+            arm(0x4b110210) // sub w16, w16, w17
+        } else if tag == 3 {
+            arm(0x1b117e10) // mul w16, w16, w17
+        } else if tag == 10 {
+            arm(0x0a110210) // and w16, w16, w17
+        } else if tag == 11 {
+            arm(0x2a110210) // orr w16, w16, w17
+        } else {
+            arm(0x4a110210) // eor w16, w16, w17
+        }
+        arm(0xb8004410) // str w16, [x0], #4
+    } else if tag <= 6 {
+        arm(0xbc404420) // ldr s0, [x1], #4
+        arm(0xbc404461) // ldr s1, [x3], #4
+        if tag == 4 {
+            arm(0x1e212800) // fadd s0, s0, s1
+        } else if tag == 5 {
+            arm(0x1e213800) // fsub s0, s0, s1
+        } else {
+            arm(0x1e210800) // fmul s0, s0, s1
+        }
+        arm(0xbc004400) // str s0, [x0], #4
+    } else if tag <= 9 {
+        arm(0xfc408420) // ldr d0, [x1], #8
+        arm(0xfc408461) // ldr d1, [x3], #8
+        if tag == 7 {
+            arm(0x1e612800) // fadd d0, d0, d1
+        } else if tag == 8 {
+            arm(0x1e613800) // fsub d0, d0, d1
+        } else {
+            arm(0x1e610800) // fmul d0, d0, d1
+        }
+        arm(0xfc008400) // str d0, [x0], #8
+    } else {
+        arm(0xf8408430) // ldr x16, [x1], #8
+        arm(0xf8408471) // ldr x17, [x3], #8
+        if tag == 13 {
+            arm(0x8b110210) // add x16, x16, x17
+        } else if tag == 14 {
+            arm(0xcb110210) // sub x16, x16, x17
+        } else if tag == 15 {
+            arm(0x8a110210) // and x16, x16, x17
+        } else if tag == 16 {
+            arm(0xaa110210) // orr x16, x16, x17
+        } else {
+            arm(0xca110210) // eor x16, x16, x17
+        }
+        arm(0xf8008410) // str x16, [x0], #8
+    }
+    arm(0xf1000042 | (bytes << 10)) // subs x2, x2, #bytes
+    branch(5, sc) // b.ne sc
+    fix(done0, pc)
+    here(done1)
+}
+
+// Vectorized float sums and dot products on Linux/arm64 (NEON):
+//   s == 1:  f32 sum       (fastMath) -> mirFpDone(i, 0)
+//   s == 2:  f64 sum       (fastMath) -> mirFpDone(i, 0)
+//   s == 10: i32/u32 dot   (exact)    -> mirDone1(i, 0)
+//   s == 11: i64/u64 dot   (exact)    -> mirDone1(i, 0)
+//   s == 12: f32 dot       (fastMath) -> mirFpDone(i, 0)
+//   s == 13: f64 dot       (fastMath) -> mirFpDone(i, 0)
+// For s >= 10, the preceding MFill stashed srcB in scratch v2; fetch x1/x2
+// first (neither touches v2) and read d2 into x3 before touching v2.
+func mirArmSimdSumOut(i: usize) {
+    let s = insts[i].s
+    let t = mirPlainType(insts[i].ty)
+    mirFetch(1, insts[i].a) // x1 = srcA
+    mirFetch(2, insts[i].b) // x2 = count
+    if s == 1 {
+        arm(0x6f00e400) // movi v0.2d, #0
+        arm(0xf1001042) // subs x2, x2, #4
+        let tail4 = jump(2) // b.lo tail4
+        let loop4 = label()
+        arm(0x3cc10421) // ldr q1, [x1], #16
+        arm(0x4e21d400) // fadd v0.4s, v0.4s, v1.4s
+        arm(0xf1001042) // subs x2, x2, #4
+        branch(3, loop4) // b.hs loop4
+        here(tail4)
+        arm(0xb1001042) // adds x2, x2, #4
+        arm(0x6e20d400) // faddp v0.4s, v0.4s, v0.4s
+        arm(0x6e20d400) // faddp v0.4s, v0.4s, v0.4s
+        let done = jump(4) // b.eq done
+        let tail1 = label()
+        arm(0xbc404421) // ldr s1, [x1], #4
+        arm(0x1e212800) // fadd s0, s0, s1
+        arm(0xf1000442) // subs x2, x2, #1
+        branch(5, tail1) // b.ne tail1
+        here(done)
+        mirFpDone(i, 0)
+        return
+    }
+    if s == 2 {
+        arm(0x6f00e400) // movi v0.2d, #0
+        arm(0xf1000842) // subs x2, x2, #2
+        let tail2 = jump(2) // b.lo tail2
+        let loop2 = label()
+        arm(0x3cc10421) // ldr q1, [x1], #16
+        arm(0x4e61d400) // fadd v0.2d, v0.2d, v1.2d
+        arm(0xf1000842) // subs x2, x2, #2
+        branch(3, loop2) // b.hs loop2
+        here(tail2)
+        arm(0xb1000842) // adds x2, x2, #2
+        arm(0x7e70d800) // faddp d0, v0.2d
+        let done = jump(4) // b.eq done
+        let tail1 = label()
+        arm(0xfc408421) // ldr d1, [x1], #8
+        arm(0x1e612800) // fadd d0, d0, d1
+        arm(0xf1000442) // subs x2, x2, #1
+        branch(5, tail1) // b.ne tail1
+        here(done)
+        mirFpDone(i, 0)
+        return
+    }
+    // Dot products: read srcB from scratch d2 into x3 FIRST.
+    arm(0x9e660043) // fmov x3, d2 (srcB)
+    if s == 10 {
+        arm(0x6f00e400) // movi v0.2d, #0
+        arm(0xf1001042) // subs x2, x2, #4
+        let tail4 = jump(2) // b.lo tail4
+        let loop4 = label()
+        arm(0x3cc10421) // ldr q1, [x1], #16
+        arm(0x3cc10462) // ldr q2, [x3], #16
+        arm(0x4ea29420) // mla v0.4s, v1.4s, v2.4s
+        arm(0xf1001042) // subs x2, x2, #4
+        branch(3, loop4) // b.hs loop4
+        here(tail4)
+        arm(0xb1001042) // adds x2, x2, #4
+        arm(0x4eb1b800) // addv s0, v0.4s
+        arm(0x1e260000) // fmov w0, s0
+        let done = jump(4) // b.eq done
+        let tail1 = label()
+        arm(0xb8404430) // ldr w16, [x1], #4
+        arm(0xb8404471) // ldr w17, [x3], #4
+        arm(0x1b110200) // madd w0, w16, w17, w0
+        arm(0xf1000442) // subs x2, x2, #1
+        branch(5, tail1) // b.ne tail1
+        here(done)
+        move(0, 0, t)
+        mirDone1(i, 0)
+        return
+    }
+    if s == 11 {
+        arm(0xd2800000) // mov x0, #0
+        let done = armPendingJump(0xb4000002) // cbz x2, done
+        let loop1 = label()
+        arm(0xf8408430) // ldr x16, [x1], #8
+        arm(0xf8408471) // ldr x17, [x3], #8
+        arm(0x9b110200) // madd x0, x16, x17, x0
+        arm(0xf1000442) // subs x2, x2, #1
+        branch(5, loop1) // b.ne loop1
+        fix(done, pc)
+        mirDone1(i, 0)
+        return
+    }
+    if s == 12 {
+        arm(0x6f00e400) // movi v0.2d, #0
+        arm(0xf1001042) // subs x2, x2, #4
+        let tail4 = jump(2) // b.lo tail4
+        let loop4 = label()
+        arm(0x3cc10421) // ldr q1, [x1], #16
+        arm(0x3cc10462) // ldr q2, [x3], #16
+        arm(0x4e22cc20) // fmla v0.4s, v1.4s, v2.4s
+        arm(0xf1001042) // subs x2, x2, #4
+        branch(3, loop4) // b.hs loop4
+        here(tail4)
+        arm(0xb1001042) // adds x2, x2, #4
+        arm(0x6e20d400) // faddp v0.4s, v0.4s, v0.4s
+        arm(0x6e20d400) // faddp v0.4s, v0.4s, v0.4s
+        let done = jump(4) // b.eq done
+        let tail1 = label()
+        arm(0xbc404421) // ldr s1, [x1], #4
+        arm(0xbc404462) // ldr s2, [x3], #4
+        arm(0x1f020020) // fmadd s0, s1, s2, s0
+        arm(0xf1000442) // subs x2, x2, #1
+        branch(5, tail1) // b.ne tail1
+        here(done)
+        mirFpDone(i, 0)
+        return
+    }
+    // s == 13: f64 dot product
+    arm(0x6f00e400) // movi v0.2d, #0
+    arm(0xf1000842) // subs x2, x2, #2
+    let tail2 = jump(2) // b.lo tail2
+    let loop2 = label()
+    arm(0x3cc10421) // ldr q1, [x1], #16
+    arm(0x3cc10462) // ldr q2, [x3], #16
+    arm(0x4e62cc20) // fmla v0.2d, v1.2d, v2.2d
+    arm(0xf1000842) // subs x2, x2, #2
+    branch(3, loop2) // b.hs loop2
+    here(tail2)
+    arm(0xb1000842) // adds x2, x2, #2
+    arm(0x7e70d800) // faddp d0, v0.2d
+    let done = jump(4) // b.eq done
+    let tail1 = label()
+    arm(0xfc408421) // ldr d1, [x1], #8
+    arm(0xfc408462) // ldr d2, [x3], #8
+    arm(0x1f420020) // fmadd d0, d1, d2, d0
+    arm(0xf1000442) // subs x2, x2, #1
+    branch(5, tail1) // b.ne tail1
+    here(done)
+    mirFpDone(i, 0)
+}

@@ -53,6 +53,14 @@ var baseDir: str
 
 var useManifest: bool
 
+var cpuAvx2: bool = false
+
+var cpuFma: bool = false
+
+var fastMath: bool = false
+
+var pgoTrainCmd: str = ""
+
 var outputPath: str
 
 var trusted: [512]bool
@@ -413,7 +421,7 @@ func packBytes(b: []u8) {
     libSize += b.len
 }
 
-func packList(file: str) uses /fs:rw, /io/stderr:wo {
+func packList(file: str) uses /fs:rw, /env:ro, /io/stderr:wo {
     libPacked = true
     bundleIndexed = false
     bundleCount = 0
@@ -444,14 +452,28 @@ func packList(file: str) uses /fs:rw, /io/stderr:wo {
                 if rules.len == 0 {
                     problem("missing native grammar source")
                 }
-                generator.grGenerate(rules)
-                if tablePath != "" {
-                    readSource(tablePath)
-                    if storage[off..filled].as_str() != generator.grOutput[0..generator.grSize].as_str() {
-                        problem("supplied parser table differs from generated grammar")
+                let gtsCachedLen = cacheGtsLookup(rules, storage[off..storage.len], generator.grOutput.len)
+                if gtsCachedLen > 0 {
+                    filled = off + gtsCachedLen
+                    if tablePath != "" {
+                        readSource(tablePath)
+                        if storage[off + gtsCachedLen..filled].as_str() != storage[off..off + gtsCachedLen].as_str() {
+                            problem("supplied parser table differs from generated grammar")
+                        }
                     }
+                    packBytes(storage[off..off + gtsCachedLen])
+                } else {
+                    generator.grGenerate(rules)
+                    let gtsData = generator.grOutput[0..generator.grSize]
+                    cacheGtsStore(gtsData)
+                    if tablePath != "" {
+                        readSource(tablePath)
+                        if storage[off..filled].as_str() != gtsData.as_str() {
+                            problem("supplied parser table differs from generated grammar")
+                        }
+                    }
+                    packBytes(gtsData)
                 }
-                packBytes(generator.grOutput[0..generator.grSize])
             } else {
                 readSource(path)
                 packBytes(storage[off..filled])
@@ -1508,6 +1530,230 @@ func runDiffOpt(sources: []str, args: []str) -> i32 uses /fs:rw, /proc:exec, /cl
     return 1
 }
 
+func cpuLineHasFlag(line: str, flag: str) -> bool {
+    var start: usize = 0
+    for i in 0..line.len + 1 {
+        if i == line.len || line[i] == 32 || line[i] == 9 {
+            if i > start && str.slice(line, start, i) == flag {
+                return true
+            }
+            start = i + 1
+        }
+    }
+    return false
+}
+
+func detectNativeCpu() uses /fs:ro {
+    cpuAvx2 = false
+    cpuFma = false
+    if arm64 || darwin || windows {
+        return
+    }
+    let opened = fs.open_ro("/proc/cpuinfo")
+    if opened.err != 0 {
+        return
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    var buf: [16384]u8
+    var got: usize = 0
+    while got < buf.len {
+        let r = fs.pread(fd, got as u64, buf[got..buf.len])
+        if r.err != 0 || r.val == 0 {
+            break
+        }
+        got += r.val
+    }
+    var lineStart: usize = 0
+    for i in 0..got + 1 {
+        if i < got && buf[i] != 10 {
+            continue
+        }
+        let line = buf[lineStart..i].as_str()
+        if line.starts_with("flags") {
+            var p: usize = 5
+            while p < line.len && (line[p] == 32 || line[p] == 9) {
+                p += 1
+            }
+            if p < line.len && line[p] == 58 {
+                let flags = str.slice(line, p + 1, line.len)
+                cpuAvx2 = cpuLineHasFlag(flags, "avx2")
+                cpuFma = cpuLineHasFlag(flags, "fma")
+                return
+            }
+        }
+        lineStart = i + 1
+    }
+}
+
+func resolveCpuOption(mode: str) uses /fs:ro {
+    cpuAvx2 = false
+    cpuFma = false
+    if mode == "" || mode == "generic" {
+        return
+    }
+    if mode == "haswell" {
+        if !arm64 {
+            cpuAvx2 = true
+            cpuFma = true
+        }
+        return
+    }
+    if mode == "native" {
+        detectNativeCpu()
+    }
+}
+
+func pgoSplitArgs(text: str, mut out: []mut str) -> usize {
+    var count: usize = 0
+    var i: usize = 0
+    while i < text.len {
+        while i < text.len && (text[i] == 32 || text[i] == 9 || text[i] == 10 || text[i] == 13) {
+            i += 1
+        }
+        if i >= text.len {
+            break
+        }
+        let start = i
+        while i < text.len && text[i] != 32 && text[i] != 9 && text[i] != 10 && text[i] != 13 {
+            i += 1
+        }
+        if count == out.len {
+            problem("too many --pgo-train arguments")
+        }
+        out[count] = str.slice(text, start, i)
+        count += 1
+    }
+    return count
+}
+
+func pgoPushArg(mut dst: []mut str, count: &mut usize, val: str) {
+    if *count >= dst.len {
+        problem("too many build arguments for --pgo-train")
+    }
+    dst[*count] = val
+    *count += 1
+}
+
+func pgoCollectFlags(argc: usize, mut dst: []mut str, count: &mut usize, includeFinalOnly: bool) {
+    var i: usize = 2
+    while i < argc {
+        let s = os.argv(i)
+        if s == "-o" {
+            i += 2
+            continue
+        }
+        if s == "--embed" || s == "--bundle" || s == "--tables" {
+            if i + 1 < argc {
+                pgoPushArg(dst, count, s)
+                pgoPushArg(dst, count, os.argv(i + 1))
+                i += 2
+                continue
+            }
+        }
+        if s.starts_with("--cpu=") || s == "--fast-math" || s.starts_with("--simd=") || s.starts_with("--proof-opt=") || s.starts_with("--platform=") || s.starts_with("--io=") {
+            pgoPushArg(dst, count, s)
+        } else if includeFinalOnly && (s == "--facts" || s == "--no-cache" || s == "--pprof" || s == "--time" || s.starts_with("--seal") || s.starts_with("--tape")) {
+            pgoPushArg(dst, count, s)
+        }
+        i += 1
+    }
+}
+
+func runPgoTrain(sources: []str, trainArgsStr: str, outPath: str, argc: usize) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    if !optionReady("--instrument=counts") {
+        return 2
+    }
+    var exeBuf: [4096]u8
+    var selfExe = os.self_exe(exeBuf[..])
+    if selfExe == "" {
+        selfExe = os.argv(0)
+    }
+    var tmpDir = "/tmp"
+    if os.windows() {
+        tmpDir = os.env("TEMP") ?? "."
+    }
+    var pidBuf: [24]u8
+    var nsBuf: [24]u8
+    let prefix = join(join(tmpDir, "/kuda-pgo-", diffU64Text(os.pid() as u64, pidBuf[..])), "-", diffU64Text(clock.mono_ns(), nsBuf[..]))
+    let tmpBin = join(prefix, "-train", "")
+    let tmpOut = join(prefix, "-train.out", "")
+    let tmpCounts = join(prefix, "-counts.txt", "")
+    defer fs.unlink(tmpBin)
+    defer fs.unlink(tmpOut)
+    defer fs.unlink(tmpCounts)
+
+    var trainBuildArgs: [560]str
+    var ta: usize = 0
+    pgoPushArg(trainBuildArgs[..], &mut ta, "build")
+    pgoPushArg(trainBuildArgs[..], &mut ta, "--instrument=counts")
+    pgoPushArg(trainBuildArgs[..], &mut ta, "--no-cache")
+    pgoCollectFlags(argc, trainBuildArgs[..], &mut ta, false)
+    pgoPushArg(trainBuildArgs[..], &mut ta, "-o")
+    pgoPushArg(trainBuildArgs[..], &mut ta, tmpBin)
+    for i in 0..sources.len {
+        pgoPushArg(trainBuildArgs[..], &mut ta, sources[i])
+    }
+    var buildLen: usize = 0
+    let tb = proc.run(selfExe, trainBuildArgs[0..ta], b"", diffBuildOut[..], &mut buildLen, 120000)
+    if tb.err != 0 || tb.val != 0 {
+        eprintln("pgo-train: instrumented build failed (exit={}, err={}):\n{}", tb.val, tb.err, diffBuildOut[0..buildLen].as_str())
+        return 1
+    }
+
+    var runArgs: [256]str
+    let runArgCount = pgoSplitArgs(trainArgsStr, runArgs[..])
+    var exitCode: i32 = 0
+    var emptyEnv: [0]str
+    let spawned = proc.start(tmpBin, runArgs[0..runArgCount], emptyEnv[..], "", "", tmpOut, tmpCounts)
+    if spawned.err != 0 {
+        eprintln("pgo-train: failed to run {} (err={})", tmpBin, spawned.err)
+        return 1
+    }
+    var done = false
+    let deadline = clock.mono_ns() + 60000000000u64
+    while !done {
+        let w = proc.wait_nb(spawned.val, &mut exitCode)
+        if w.err != 0 {
+            eprintln("pgo-train: wait failed for {} (err={})", tmpBin, w.err)
+            return 1
+        }
+        if w.val {
+            done = true
+        } else {
+            if clock.mono_ns() >= deadline {
+                let _k = proc.kill(spawned.val, 9)
+                eprintln("pgo-train: timed out running {}", tmpBin)
+                return 1
+            }
+            clock.sleep_ms(1)
+        }
+    }
+    if exitCode != 0 {
+        eprintln("pgo-train: training run exited with status {}", exitCode)
+        return 1
+    }
+
+    var finalArgs: [560]str
+    var fa: usize = 0
+    pgoPushArg(finalArgs[..], &mut fa, "build")
+    pgoPushArg(finalArgs[..], &mut fa, "--mir")
+    pgoPushArg(finalArgs[..], &mut fa, join("--pgo=", tmpCounts, ""))
+    pgoCollectFlags(argc, finalArgs[..], &mut fa, true)
+    pgoPushArg(finalArgs[..], &mut fa, "-o")
+    pgoPushArg(finalArgs[..], &mut fa, outPath)
+    for i in 0..sources.len {
+        pgoPushArg(finalArgs[..], &mut fa, sources[i])
+    }
+    buildLen = 0
+    let fb = proc.run(selfExe, finalArgs[0..fa], b"", diffBuildOut[..], &mut buildLen, 120000)
+    if fb.err != 0 || fb.val != 0 {
+        eprintln("pgo-train: PGO rebuild failed (exit={}, err={}):\n{}", fb.val, fb.err, diffBuildOut[0..buildLen].as_str())
+        return 1
+    }
+    return 0
+}
+
 func main() -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro {
     choosePlatform(os.arm64(), os.darwin(), os.windows())
     adviseCompilerTables()
@@ -1774,6 +2020,8 @@ func main() -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:
     var diffOpt = false
     var diffArgs: [256]str
     var diffArgCount: usize = 0
+    var cpuMode: str = ""
+    var pgoTrainSet = false
     ringAsked()
     while arg < argc {
         let s = os.argv(arg)
@@ -1867,6 +2115,26 @@ func main() -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:
             if !readProfile(str.slice(s, 6, s.len)) {
                 return 2
             }
+        } else if s.starts_with("--pgo-train=") {
+            pgoTrainCmd = str.slice(s, 12, s.len)
+            pgoTrainSet = true
+        } else if s.starts_with("--cpu=") {
+            let mode = str.slice(s, 6, s.len)
+            if mode != "generic" && mode != "haswell" && mode != "native" {
+                eprintln("kuda: unsupported {} (expected --cpu=generic, --cpu=haswell or --cpu=native)", s)
+                return 2
+            }
+            cpuMode = mode
+        } else if s == "--fast-math" {
+            fastMath = true
+        } else if s == "-O0" || s == "--fast" {
+            if !mirOption("--mir=off") {
+                return 2
+            }
+        } else if s == "-O2" {
+            if !mirOption("--mir") {
+                return 2
+            }
         } else if s.starts_with("--platform=") {
             if !setPlatform(str.slice(s, 11, s.len)) {
                 eprintln("unsupported {} for a package build (expected linux/amd64, linux/arm64, darwin/arm64, ios/arm64, ios-simulator/arm64 or windows/amd64)", s)
@@ -1893,6 +2161,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:
         }
         arg += 1
     }
+    resolveCpuOption(cpuMode)
     if diffOpt {
         if n == 0 {
             eprintln("kuda: --diff-opt needs a source file or a directory")
@@ -1907,6 +2176,9 @@ func main() -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:
     if n == 0 {
         eprintln("kuda: a build needs a source file or a directory")
         return usageOf(cmd)
+    }
+    if pgoTrainSet {
+        return runPgoTrain(source[0..n], pgoTrainCmd, outputPath, argc)
     }
     if counting && !optionReady("--instrument=counts") {
         return 2

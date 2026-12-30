@@ -1,0 +1,645 @@
+pkg main
+
+// AVX2/FMA/SSE2 bulk fill, copy, elementwise vector, float-sum, and dot-product
+// emitters for Linux/amd64. Only rax, rcx, rdx, rsi, rdi and xmm0..xmm2/ymm0..ymm2
+// are touched; callee-saved GPRs and allocated FP registers xmm3..xmm15 are never
+// clobbered. Every path that touches a ymm register exits through vzeroupper.
+
+// Store a repeated value using 32-byte AVX2 stores when cpuAvx2 is set, falling
+// through to 16-byte SSE2 and scalar tails.
+func mirSimdFillOut(i: usize) {
+    let n = insts[i].n
+    let c = insts[i].c
+    mirFetch(6, insts[i].a) // rsi = dst
+    mirFetch(7, insts[i].b) // rdi = count
+    var ones: usize = 1
+    for k in 1..8 / n {
+        ones |= 1 << ((k * n * 8) as u64)
+    }
+    if insts[c].op == MConst {
+        var x = insts[c].n
+        if n < 8 {
+            x &= (1 << ((n * 8) as u64)) - 1
+        }
+        fetch(0, constant(x * ones))
+    } else {
+        mirFetch(0, c)
+        if n < 8 {
+            mirExtend(0, 0, match n {
+                1 => Byte,
+                2 => U16,
+                _ => U32,
+            })
+            fetch(1, constant(ones))
+            registers(0x0faf, 0, 1, true)
+        }
+    }
+    if n > 1 {
+        shift(4, 7, power(n), true) // rdi = totalBytes
+    }
+    var doneAvx: usize = 0
+    if cpuAvx2 {
+        // vmovq xmm0, rax; vpbroadcastq ymm0, xmm0
+        raw(b"\xc4\xe1\xf9\x6e\xc0\xc4\xe2\x7d\x59\xc0")
+        // sub rdi, 32; jb tail32
+        raw(b"\x48\x83\xef\x20")
+        let tail32 = jump(2)
+        let loop32 = pc
+        // vmovdqu [rsi], ymm0; add rsi, 32; sub rdi, 32; jae loop32
+        raw(b"\xc5\xfe\x7f\x06\x48\x83\xc6\x20\x48\x83\xef\x20")
+        fix(jump(3), loop32)
+        here(tail32)
+        // vzeroupper; add rdi, 32; je doneAvx
+        raw(b"\xc5\xf8\x77\x48\x83\xc7\x20")
+        doneAvx = jump(4)
+    } else {
+        // movq xmm0, rax; punpcklqdq xmm0, xmm0
+        raw(b"\x66\x48\x0f\x6e\xc0\x66\x0f\x6c\xc0")
+    }
+    // sub rdi, 16; jb few
+    raw(b"\x48\x83\xef\x10")
+    let few = jump(2)
+    let blocks16 = pc
+    // movups [rsi], xmm0; add rsi, 16; sub rdi, 16; jae blocks16
+    raw(b"\x0f\x11\x06\x48\x83\xc6\x10\x48\x83\xef\x10")
+    fix(jump(3), blocks16)
+    here(few)
+    // add rdi, 16; je done
+    raw(b"\x48\x83\xc7\x10")
+    let done = jump(4)
+    let one = pc
+    if n == 1 {
+        raw(b"\x88\x06")
+    } else if n == 2 {
+        raw(b"\x66\x89\x06")
+    } else if n == 4 {
+        raw(b"\x89\x06")
+    } else {
+        raw(b"\x48\x89\x06")
+    }
+    arith(0, 6, constant(n), true)
+    arith(5, 7, constant(n), true)
+    fix(jump(5), one)
+    if doneAvx != 0 {
+        here(doneAvx)
+    }
+    here(done)
+}
+
+// Overlap-safe bulk copy matching forward loop order: 32-byte AVX2 when
+// cpuAvx2 is set, falling through to 16-byte SSE2, 8-byte, and 1-byte tails.
+func mirSimdMoveOut(i: usize) {
+    let n = insts[i].n
+    mirFetch(7, insts[i].a) // rdi = dst
+    mirFetch(6, insts[i].b) // rsi = src
+    mirFetch(2, insts[i].c) // rdx = count
+    if n > 1 {
+        shift(4, 2, power(n), true) // rdx = bytes
+    }
+    // test rdx, rdx; je done
+    raw(b"\x48\x85\xd2")
+    let done0 = jump(4)
+    // cmp rdi, rsi; je done
+    raw(b"\x48\x39\xf7")
+    let done1 = jump(4)
+    // mov rax, rdi; sub rax, rsi; cmp rax, rdx; jae fast
+    raw(b"\x48\x89\xf8\x48\x29\xf0\x48\x39\xd0")
+    let fast = jump(3)
+    // Scalar forward copy preserving overlap order.
+    let sc = pc
+    if n == 1 {
+        raw(b"\x8a\x06\x88\x07\x48\xff\xc6\x48\xff\xc7\x48\xff\xca")
+    } else if n == 2 {
+        raw(b"\x66\x8b\x06\x66\x89\x07\x48\x83\xc6\x02\x48\x83\xc7\x02\x48\x83\xea\x02")
+    } else if n == 4 {
+        raw(b"\x8b\x06\x89\x07\x48\x83\xc6\x04\x48\x83\xc7\x04\x48\x83\xea\x04")
+    } else {
+        raw(b"\x48\x8b\x06\x48\x89\x07\x48\x83\xc6\x08\x48\x83\xc7\x08\x48\x83\xea\x08")
+    }
+    fix(jump(5), sc)
+    let done2 = jump(0)
+    here(fast)
+    var doneAvx: usize = 0
+    if cpuAvx2 {
+        // sub rdx, 32; jb tail32
+        raw(b"\x48\x83\xea\x20")
+        let tail32 = jump(2)
+        let loop32 = pc
+        // vmovdqu ymm0, [rsi]; vmovdqu [rdi], ymm0; add rsi, 32; add rdi, 32; sub rdx, 32; jae loop32
+        raw(b"\xc5\xfe\x6f\x06\xc5\xfe\x7f\x07\x48\x83\xc6\x20\x48\x83\xc7\x20\x48\x83\xea\x20")
+        fix(jump(3), loop32)
+        here(tail32)
+        // vzeroupper; add rdx, 32; je doneAvx
+        raw(b"\xc5\xf8\x77\x48\x83\xc2\x20")
+        doneAvx = jump(4)
+    }
+    raw(b"\x48\x83\xea\x10")
+    let tail16 = jump(2)
+    let loop16 = pc
+    raw(b"\xf3\x0f\x6f\x06\xf3\x0f\x7f\x07\x48\x83\xc6\x10\x48\x83\xc7\x10\x48\x83\xea\x10")
+    fix(jump(3), loop16)
+    here(tail16)
+    raw(b"\x48\x83\xc2\x10")
+    let done3 = jump(4)
+    raw(b"\x48\x83\xea\x08")
+    let tail8 = jump(2)
+    raw(b"\x48\x8b\x06\x48\x89\x07\x48\x83\xc6\x08\x48\x83\xc7\x08\x48\x85\xd2")
+    let done4 = jump(4)
+    let toTail1 = jump(0)
+    here(tail8)
+    raw(b"\x48\x83\xc2\x08")
+    here(toTail1)
+    let tail1 = pc
+    raw(b"\x8a\x06\x88\x07\x48\xff\xc6\x48\xff\xc7\x48\xff\xca")
+    fix(jump(5), tail1)
+    here(done0)
+    here(done1)
+    here(done2)
+    if doneAvx != 0 {
+        here(doneAvx)
+    }
+    here(done3)
+    here(done4)
+}
+
+// Elementwise vector loop via 256-bit AVX2 (when cpuAvx2) + 128-bit SSE2 +
+// scalar tail, with runtime aliasing guard. Tags:
+// 1..3 = i32/u32 (+, -, *), 4..6 = f32 (+, -, *), 7..9 = f64 (+, -, *),
+// 10..12 = i32/u32 (&, |, ^), 13..17 = i64/u64 (+, -, &, |, ^).
+func mirSimdVecOut(i: usize) {
+    let tag = insts[i].s
+    let bytes = insts[i].n
+    mirMoves = 0
+    mirAddMove(mirWhere(insts[i].a), 7) // rdi = dst
+    mirAddMove(mirWhere(insts[i].b), 6) // rsi = srcA
+    mirAddMove(mirWhere(insts[i].c), 2) // rdx = count
+    mirShuffle()
+    // movq rax, xmm2 (srcB)
+    raw(b"\x66\x48\x0f\x7e\xd0")
+    // test rdx, rdx; je done
+    raw(b"\x48\x85\xd2")
+    let done0 = jump(4)
+    // rdx = totalBytes = count << log
+    shift(4, 2, power(bytes), true)
+    // Aliasing guard: if (dst > srcA && dst - srcA < totalBytes) -> scalar
+    raw(b"\x48\x39\xf7")
+    let okA = jump(6)
+    raw(b"\x48\x89\xf9\x48\x29\xf1\x48\x39\xd1")
+    let scalarA = jump(2)
+    here(okA)
+    // Aliasing guard: if (dst > srcB && dst - srcB < totalBytes) -> scalar
+    raw(b"\x48\x39\xc7")
+    let okB = jump(6)
+    raw(b"\x48\x89\xf9\x48\x29\xc1\x48\x39\xd1")
+    let scalarB = jump(2)
+    here(okB)
+    let isFloat = tag >= 4 && tag <= 9
+    var doneAvx: usize = 0
+    if cpuAvx2 {
+        // sub rdx, 32; jb tail32
+        raw(b"\x48\x83\xea\x20")
+        let tail32 = jump(2)
+        let loop32 = pc
+        if isFloat {
+            // vmovups ymm0, [rsi]; vmovups ymm1, [rax]
+            raw(b"\xc5\xfc\x10\x06\xc5\xfc\x10\x08")
+        } else {
+            // vmovdqu ymm0, [rsi]; vmovdqu ymm1, [rax]
+            raw(b"\xc5\xfe\x6f\x06\xc5\xfe\x6f\x08")
+        }
+        if tag == 1 {
+            raw(b"\xc5\xfd\xfe\xc1") // vpaddd ymm0, ymm0, ymm1
+        } else if tag == 2 {
+            raw(b"\xc5\xfd\xfa\xc1") // vpsubd ymm0, ymm0, ymm1
+        } else if tag == 3 {
+            raw(b"\xc4\xe2\x7d\x40\xc1") // vpmulld ymm0, ymm0, ymm1
+        } else if tag == 4 {
+            raw(b"\xc5\xfc\x58\xc1") // vaddps ymm0, ymm0, ymm1
+        } else if tag == 5 {
+            raw(b"\xc5\xfc\x5c\xc1") // vsubps ymm0, ymm0, ymm1
+        } else if tag == 6 {
+            raw(b"\xc5\xfc\x59\xc1") // vmulps ymm0, ymm0, ymm1
+        } else if tag == 7 {
+            raw(b"\xc5\xfd\x58\xc1") // vaddpd ymm0, ymm0, ymm1
+        } else if tag == 8 {
+            raw(b"\xc5\xfd\x5c\xc1") // vsubpd ymm0, ymm0, ymm1
+        } else if tag == 9 {
+            raw(b"\xc5\xfd\x59\xc1") // vmulpd ymm0, ymm0, ymm1
+        } else if tag == 10 || tag == 15 {
+            raw(b"\xc5\xfd\xdb\xc1") // vpand ymm0, ymm0, ymm1
+        } else if tag == 11 || tag == 16 {
+            raw(b"\xc5\xfd\xeb\xc1") // vpor ymm0, ymm0, ymm1
+        } else if tag == 12 || tag == 17 {
+            raw(b"\xc5\xfd\xef\xc1") // vpxor ymm0, ymm0, ymm1
+        } else if tag == 13 {
+            raw(b"\xc5\xfd\xd4\xc1") // vpaddq ymm0, ymm0, ymm1
+        } else {
+            raw(b"\xc5\xfd\xfb\xc1") // vpsubq ymm0, ymm0, ymm1
+        }
+        if isFloat {
+            raw(b"\xc5\xfc\x11\x07") // vmovups [rdi], ymm0
+        } else {
+            raw(b"\xc5\xfe\x7f\x07") // vmovdqu [rdi], ymm0
+        }
+        // add rsi, 32; add rax, 32; add rdi, 32; sub rdx, 32; jae loop32
+        raw(b"\x48\x83\xc6\x20\x48\x83\xc0\x20\x48\x83\xc7\x20\x48\x83\xea\x20")
+        fix(jump(3), loop32)
+        here(tail32)
+        // vzeroupper; add rdx, 32; je doneAvx
+        raw(b"\xc5\xf8\x77\x48\x83\xc2\x20")
+        doneAvx = jump(4)
+    }
+    // 16-byte SSE2 loop
+    raw(b"\x48\x83\xea\x10")
+    let tail16 = jump(2)
+    let loop16 = pc
+    // movdqu xmm0, [rsi]; movdqu xmm1, [rax]
+    raw(b"\xf3\x0f\x6f\x06\xf3\x0f\x6f\x08")
+    if tag == 1 {
+        raw(b"\x66\x0f\xfe\xc1") // paddd xmm0, xmm1
+    } else if tag == 2 {
+        raw(b"\x66\x0f\xfa\xc1") // psubd xmm0, xmm1
+    } else if tag == 3 {
+        // Pure SSE2 4x32-bit multiply (low 32 bits of each lane).
+        raw(b"\x66\x0f\x6f\xd0") // movdqa xmm2, xmm0
+        raw(b"\x66\x0f\xf4\xc1") // pmuludq xmm0, xmm1
+        raw(b"\x66\x0f\x70\xd2\xf5") // pshufd xmm2, xmm2, 0xf5
+        raw(b"\x66\x0f\x70\xc9\xf5") // pshufd xmm1, xmm1, 0xf5
+        raw(b"\x66\x0f\xf4\xd1") // pmuludq xmm2, xmm1
+        raw(b"\x66\x0f\x70\xc0\x08") // pshufd xmm0, xmm0, 0x08
+        raw(b"\x66\x0f\x70\xd2\x08") // pshufd xmm2, xmm2, 0x08
+        raw(b"\x66\x0f\x62\xc2") // punpckldq xmm0, xmm2
+    } else if tag == 4 {
+        raw(b"\x0f\x58\xc1") // addps xmm0, xmm1
+    } else if tag == 5 {
+        raw(b"\x0f\x5c\xc1") // subps xmm0, xmm1
+    } else if tag == 6 {
+        raw(b"\x0f\x59\xc1") // mulps xmm0, xmm1
+    } else if tag == 7 {
+        raw(b"\x66\x0f\x58\xc1") // addpd xmm0, xmm1
+    } else if tag == 8 {
+        raw(b"\x66\x0f\x5c\xc1") // subpd xmm0, xmm1
+    } else if tag == 9 {
+        raw(b"\x66\x0f\x59\xc1") // mulpd xmm0, xmm1
+    } else if tag == 10 || tag == 15 {
+        raw(b"\x66\x0f\xdb\xc1") // pand xmm0, xmm1
+    } else if tag == 11 || tag == 16 {
+        raw(b"\x66\x0f\xeb\xc1") // por xmm0, xmm1
+    } else if tag == 12 || tag == 17 {
+        raw(b"\x66\x0f\xef\xc1") // pxor xmm0, xmm1
+    } else if tag == 13 {
+        raw(b"\x66\x0f\xd4\xc1") // paddq xmm0, xmm1
+    } else {
+        raw(b"\x66\x0f\xfb\xc1") // psubq xmm0, xmm1
+    }
+    // movdqu [rdi], xmm0; add rsi, 16; add rax, 16; add rdi, 16; sub rdx, 16; jae loop16
+    raw(b"\xf3\x0f\x7f\x07\x48\x83\xc6\x10\x48\x83\xc0\x10\x48\x83\xc7\x10\x48\x83\xea\x10")
+    fix(jump(3), loop16)
+    here(tail16)
+    raw(b"\x48\x83\xc2\x10")
+    let done1 = jump(4)
+    here(scalarA)
+    here(scalarB)
+    let sc = pc
+    if tag <= 3 || (tag >= 10 && tag <= 12) {
+        raw(b"\x8b\x0e") // mov ecx, [rsi]
+        if tag == 1 {
+            raw(b"\x03\x08") // add ecx, [rax]
+        } else if tag == 2 {
+            raw(b"\x2b\x08") // sub ecx, [rax]
+        } else if tag == 3 {
+            raw(b"\x0f\xaf\x08") // imul ecx, [rax]
+        } else if tag == 10 {
+            raw(b"\x23\x08") // and ecx, [rax]
+        } else if tag == 11 {
+            raw(b"\x0b\x08") // or ecx, [rax]
+        } else {
+            raw(b"\x33\x08") // xor ecx, [rax]
+        }
+        raw(b"\x89\x0f") // mov [rdi], ecx
+    } else if tag <= 6 {
+        raw(b"\xf3\x0f\x10\x06") // movss xmm0, [rsi]
+        if tag == 4 {
+            raw(b"\xf3\x0f\x58\x00") // addss xmm0, [rax]
+        } else if tag == 5 {
+            raw(b"\xf3\x0f\x5c\x00") // subss xmm0, [rax]
+        } else {
+            raw(b"\xf3\x0f\x59\x00") // mulss xmm0, [rax]
+        }
+        raw(b"\xf3\x0f\x11\x07") // movss [rdi], xmm0
+    } else if tag <= 9 {
+        raw(b"\xf2\x0f\x10\x06") // movsd xmm0, [rsi]
+        if tag == 7 {
+            raw(b"\xf2\x0f\x58\x00") // addsd xmm0, [rax]
+        } else if tag == 8 {
+            raw(b"\xf2\x0f\x5c\x00") // subsd xmm0, [rax]
+        } else {
+            raw(b"\xf2\x0f\x59\x00") // mulsd xmm0, [rax]
+        }
+        raw(b"\xf2\x0f\x11\x07") // movsd [rdi], xmm0
+    } else {
+        raw(b"\x48\x8b\x0e") // mov rcx, [rsi]
+        if tag == 13 {
+            raw(b"\x48\x03\x08") // add rcx, [rax]
+        } else if tag == 14 {
+            raw(b"\x48\x2b\x08") // sub rcx, [rax]
+        } else if tag == 15 {
+            raw(b"\x48\x23\x08") // and rcx, [rax]
+        } else if tag == 16 {
+            raw(b"\x48\x0b\x08") // or rcx, [rax]
+        } else {
+            raw(b"\x48\x33\x08") // xor rcx, [rax]
+        }
+        raw(b"\x48\x89\x0f") // mov [rdi], rcx
+    }
+    arith(0, 6, constant(bytes), true)
+    arith(0, 0, constant(bytes), true)
+    arith(0, 7, constant(bytes), true)
+    arith(5, 2, constant(bytes), true)
+    fix(jump(5), sc)
+    here(done0)
+    if doneAvx != 0 {
+        here(doneAvx)
+    }
+    here(done1)
+}
+
+// Vectorized float sums and dot products on Linux/amd64:
+//   s == 1:  f32 sum       (fastMath) -> mirFpDone(i, 0)
+//   s == 2:  f64 sum       (fastMath) -> mirFpDone(i, 0)
+//   s == 10: i32/u32 dot   (exact)    -> mirDone1(i, 0)
+//   s == 11: i64/u64 dot   (exact)    -> mirDone1(i, 0 or 1)
+//   s == 12: f32 dot       (fastMath) -> mirFpDone(i, 0)
+//   s == 13: f64 dot       (fastMath) -> mirFpDone(i, 0)
+// For s >= 10, the preceding MFill stashed srcB in scratch xmm2; fetch rsi/rdi
+// first (neither touches xmm2) and read xmm2 into rax before touching xmm2/ymm2.
+func mirSimdSumOut(i: usize) {
+    let s = insts[i].s
+    let t = mirPlainType(insts[i].ty)
+    mirFetch(6, insts[i].a) // rsi = srcA
+    mirFetch(7, insts[i].b) // rdi = count
+    if s == 1 {
+        if cpuAvx2 {
+            // vxorps ymm0, ymm0, ymm0
+            raw(b"\xc5\xfc\x57\xc0")
+            // sub rdi, 8; jb tail8
+            raw(b"\x48\x83\xef\x08")
+            let tail8 = jump(2)
+            let loop8 = pc
+            // vaddps ymm0, ymm0, [rsi]; add rsi, 32; sub rdi, 8; jae loop8
+            raw(b"\xc5\xfc\x58\x06\x48\x83\xc6\x20\x48\x83\xef\x08")
+            fix(jump(3), loop8)
+            here(tail8)
+            // vextractf128 xmm1, ymm0, 1; vzeroupper; addps xmm0, xmm1
+            raw(b"\xc4\xe3\x7d\x19\xc1\x01\xc5\xf8\x77\x0f\x58\xc1")
+            // add rdi, 8
+            raw(b"\x48\x83\xc7\x08")
+        } else {
+            // xorps xmm0, xmm0
+            raw(b"\x0f\x57\xc0")
+            // sub rdi, 4; jb tail4
+            raw(b"\x48\x83\xef\x04")
+            let tail4 = jump(2)
+            let loop4 = pc
+            // movups xmm1, [rsi]; addps xmm0, xmm1; add rsi, 16; sub rdi, 4; jae loop4
+            raw(b"\x0f\x10\x0e\x0f\x58\xc1\x48\x83\xc6\x10\x48\x83\xef\x04")
+            fix(jump(3), loop4)
+            here(tail4)
+            // add rdi, 4
+            raw(b"\x48\x83\xc7\x04")
+        }
+        // Horizontal sum of 4 x f32 lanes in xmm0 -> s0.
+        // movhlps xmm1, xmm0; addps xmm0, xmm1; pshufd xmm1, xmm0, 1; addss xmm0, xmm1
+        raw(b"\x0f\x12\xc8\x0f\x58\xc1\x66\x0f\x70\xc8\x01\xf3\x0f\x58\xc1")
+        // test rdi, rdi; je done
+        raw(b"\x48\x85\xff")
+        let done = jump(4)
+        let tail1 = pc
+        // addss xmm0, [rsi]; add rsi, 4; dec rdi; jne tail1
+        raw(b"\xf3\x0f\x58\x06\x48\x83\xc6\x04\x48\xff\xcf")
+        fix(jump(5), tail1)
+        here(done)
+        mirFpDone(i, 0)
+        return
+    }
+    if s == 2 {
+        if cpuAvx2 {
+            // vxorpd ymm0, ymm0, ymm0
+            raw(b"\xc5\xfd\x57\xc0")
+            // sub rdi, 4; jb tail4
+            raw(b"\x48\x83\xef\x04")
+            let tail4 = jump(2)
+            let loop4 = pc
+            // vaddpd ymm0, ymm0, [rsi]; add rsi, 32; sub rdi, 4; jae loop4
+            raw(b"\xc5\xfd\x58\x06\x48\x83\xc6\x20\x48\x83\xef\x04")
+            fix(jump(3), loop4)
+            here(tail4)
+            // vextractf128 xmm1, ymm0, 1; vzeroupper; addpd xmm0, xmm1
+            raw(b"\xc4\xe3\x7d\x19\xc1\x01\xc5\xf8\x77\x66\x0f\x58\xc1")
+            // add rdi, 4
+            raw(b"\x48\x83\xc7\x04")
+        } else {
+            // xorpd xmm0, xmm0
+            raw(b"\x66\x0f\x57\xc0")
+            // sub rdi, 2; jb tail2
+            raw(b"\x48\x83\xef\x02")
+            let tail2 = jump(2)
+            let loop2 = pc
+            // movupd xmm1, [rsi]; addpd xmm0, xmm1; add rsi, 16; sub rdi, 2; jae loop2
+            raw(b"\x66\x0f\x10\x0e\x66\x0f\x58\xc1\x48\x83\xc6\x10\x48\x83\xef\x02")
+            fix(jump(3), loop2)
+            here(tail2)
+            // add rdi, 2
+            raw(b"\x48\x83\xc7\x02")
+        }
+        // Horizontal sum of 2 x f64 lanes in xmm0 -> d0.
+        // pshufd xmm1, xmm0, 0xee; addsd xmm0, xmm1
+        raw(b"\x66\x0f\x70\xc8\xee\xf2\x0f\x58\xc1")
+        // test rdi, rdi; je done
+        raw(b"\x48\x85\xff")
+        let done = jump(4)
+        let tail1 = pc
+        // addsd xmm0, [rsi]; add rsi, 8; dec rdi; jne tail1
+        raw(b"\xf2\x0f\x58\x06\x48\x83\xc6\x08\x48\xff\xcf")
+        fix(jump(5), tail1)
+        here(done)
+        mirFpDone(i, 0)
+        return
+    }
+    // Dot products: read srcB from scratch xmm2 into rax FIRST.
+    raw(b"\x66\x48\x0f\x7e\xd0") // movq rax, xmm2
+    if s == 10 {
+        if cpuAvx2 {
+            // vpxor ymm0, ymm0, ymm0
+            raw(b"\xc5\xfd\xef\xc0")
+            // sub rdi, 8; jb tail8
+            raw(b"\x48\x83\xef\x08")
+            let tail8 = jump(2)
+            let loop8 = pc
+            // vmovdqu ymm1, [rsi]; vpmulld ymm1, ymm1, [rax]; vpaddd ymm0, ymm0, ymm1
+            raw(b"\xc5\xfe\x6f\x0e\xc4\xe2\x75\x40\x08\xc5\xfd\xfe\xc1")
+            // add rsi, 32; add rax, 32; sub rdi, 8; jae loop8
+            raw(b"\x48\x83\xc6\x20\x48\x83\xc0\x20\x48\x83\xef\x08")
+            fix(jump(3), loop8)
+            here(tail8)
+            // vextracti128 xmm1, ymm0, 1; vzeroupper; paddd xmm0, xmm1
+            raw(b"\xc4\xe3\x7d\x39\xc1\x01\xc5\xf8\x77\x66\x0f\xfe\xc1")
+            // pshufd xmm1, xmm0, 0xee; paddd xmm0, xmm1; pshufd xmm1, xmm0, 0x55; paddd xmm0, xmm1
+            raw(b"\x66\x0f\x70\xc8\xee\x66\x0f\xfe\xc1\x66\x0f\x70\xc8\x55\x66\x0f\xfe\xc1")
+            // add rdi, 8
+            raw(b"\x48\x83\xc7\x08")
+        } else {
+            // pxor xmm0, xmm0
+            raw(b"\x66\x0f\xef\xc0")
+            // sub rdi, 4; jb tail4
+            raw(b"\x48\x83\xef\x04")
+            let tail4 = jump(2)
+            let loop4 = pc
+            // Accumulate even and odd lanes as 64-bit products via pmuludq + paddq;
+            // low 32 bits match signed and unsigned 32-bit dot product exactly.
+            // movdqu xmm1, [rsi]; movdqu xmm2, [rax]; pmuludq xmm1, xmm2; paddq xmm0, xmm1
+            raw(b"\xf3\x0f\x6f\x0e\xf3\x0f\x6f\x10\x66\x0f\xf4\xca\x66\x0f\xd4\xc1")
+            // movdqu xmm1, [rsi]; psrldq xmm1, 4; psrldq xmm2, 4; pmuludq xmm1, xmm2; paddq xmm0, xmm1
+            raw(b"\xf3\x0f\x6f\x0e\x66\x0f\x73\xd9\x04\x66\x0f\x73\xda\x04\x66\x0f\xf4\xca\x66\x0f\xd4\xc1")
+            // add rsi, 16; add rax, 16; sub rdi, 4; jae loop4
+            raw(b"\x48\x83\xc6\x10\x48\x83\xc0\x10\x48\x83\xef\x04")
+            fix(jump(3), loop4)
+            here(tail4)
+            // pshufd xmm1, xmm0, 0xee; paddq xmm0, xmm1
+            raw(b"\x66\x0f\x70\xc8\xee\x66\x0f\xd4\xc1")
+            // add rdi, 4
+            raw(b"\x48\x83\xc7\x04")
+        }
+        // movd edx, xmm0 (keeps srcB in rax)
+        raw(b"\x66\x0f\x7e\xc2")
+        // test rdi, rdi; je done
+        raw(b"\x48\x85\xff")
+        let done = jump(4)
+        let tail1 = pc
+        // mov ecx, [rsi]; imul ecx, [rax]; add edx, ecx; add rsi, 4; add rax, 4; dec rdi; jne tail1
+        raw(b"\x8b\x0e\x0f\xaf\x08\x01\xca\x48\x83\xc6\x04\x48\x83\xc0\x04\x48\xff\xcf")
+        fix(jump(5), tail1)
+        here(done)
+        mirExtend(0, 2, t)
+        mirDone1(i, 0)
+        return
+    }
+    if s == 11 {
+        // i64/u64 dot product strictly in rax/rcx/rdx/rsi/rdi (no stack touch).
+        // Low 64 bits of imul are identical for signed and unsigned operands.
+        // xor ecx, ecx
+        raw(b"\x31\xc9")
+        // sub rdi, 2; jb tail2
+        raw(b"\x48\x83\xef\x02")
+        let tail2 = jump(2)
+        let loop2 = pc
+        // mov rdx, [rsi]; imul rdx, [rax]; add rcx, rdx
+        raw(b"\x48\x8b\x16\x48\x0f\xaf\x10\x48\x01\xd1")
+        // mov rdx, [rsi + 8]; imul rdx, [rax + 8]; add rcx, rdx
+        raw(b"\x48\x8b\x56\x08\x48\x0f\xaf\x50\x08\x48\x01\xd1")
+        // add rsi, 16; add rax, 16; sub rdi, 2; jae loop2
+        raw(b"\x48\x83\xc6\x10\x48\x83\xc0\x10\x48\x83\xef\x02")
+        fix(jump(3), loop2)
+        here(tail2)
+        // add rdi, 2; je done
+        raw(b"\x48\x83\xc7\x02")
+        let done = jump(4)
+        // mov rdx, [rsi]; imul rdx, [rax]; add rcx, rdx
+        raw(b"\x48\x8b\x16\x48\x0f\xaf\x10\x48\x01\xd1")
+        here(done)
+        mirDone1(i, 1)
+        return
+    }
+    if s == 12 {
+        if cpuAvx2 && cpuFma {
+            // vxorps ymm0, ymm0, ymm0
+            raw(b"\xc5\xfc\x57\xc0")
+            // sub rdi, 8; jb tail8
+            raw(b"\x48\x83\xef\x08")
+            let tail8 = jump(2)
+            let loop8 = pc
+            // vmovups ymm1, [rsi]; vfmadd231ps ymm0, ymm1, [rax]
+            raw(b"\xc5\xfc\x10\x0e\xc4\xe2\x75\xb8\x00")
+            // add rsi, 32; add rax, 32; sub rdi, 8; jae loop8
+            raw(b"\x48\x83\xc6\x20\x48\x83\xc0\x20\x48\x83\xef\x08")
+            fix(jump(3), loop8)
+            here(tail8)
+            // vextractf128 xmm1, ymm0, 1; vzeroupper; addps xmm0, xmm1
+            raw(b"\xc4\xe3\x7d\x19\xc1\x01\xc5\xf8\x77\x0f\x58\xc1")
+            // add rdi, 8
+            raw(b"\x48\x83\xc7\x08")
+        } else {
+            // xorps xmm0, xmm0
+            raw(b"\x0f\x57\xc0")
+            // sub rdi, 4; jb tail4
+            raw(b"\x48\x83\xef\x04")
+            let tail4 = jump(2)
+            let loop4 = pc
+            // movups xmm1, [rsi]; movups xmm2, [rax]; mulps xmm1, xmm2; addps xmm0, xmm1
+            raw(b"\x0f\x10\x0e\x0f\x10\x10\x0f\x59\xca\x0f\x58\xc1")
+            // add rsi, 16; add rax, 16; sub rdi, 4; jae loop4
+            raw(b"\x48\x83\xc6\x10\x48\x83\xc0\x10\x48\x83\xef\x04")
+            fix(jump(3), loop4)
+            here(tail4)
+            // add rdi, 4
+            raw(b"\x48\x83\xc7\x04")
+        }
+        // Horizontal sum of 4 x f32 lanes in xmm0 -> s0.
+        raw(b"\x0f\x12\xc8\x0f\x58\xc1\x66\x0f\x70\xc8\x01\xf3\x0f\x58\xc1")
+        // test rdi, rdi; je done
+        raw(b"\x48\x85\xff")
+        let done = jump(4)
+        let tail1 = pc
+        // movss xmm1, [rsi]; mulss xmm1, [rax]; addss xmm0, xmm1; add rsi, 4; add rax, 4; dec rdi; jne tail1
+        raw(b"\xf3\x0f\x10\x0e\xf3\x0f\x59\x08\xf3\x0f\x58\xc1\x48\x83\xc6\x04\x48\x83\xc0\x04\x48\xff\xcf")
+        fix(jump(5), tail1)
+        here(done)
+        mirFpDone(i, 0)
+        return
+    }
+    // s == 13: f64 dot product
+    if cpuAvx2 && cpuFma {
+        // vxorpd ymm0, ymm0, ymm0
+        raw(b"\xc5\xfd\x57\xc0")
+        // sub rdi, 4; jb tail4
+        raw(b"\x48\x83\xef\x04")
+        let tail4 = jump(2)
+        let loop4 = pc
+        // vmovups ymm1, [rsi]; vfmadd231pd ymm0, ymm1, [rax]
+        raw(b"\xc5\xfc\x10\x0e\xc4\xe2\xf5\xb8\x00")
+        // add rsi, 32; add rax, 32; sub rdi, 4; jae loop4
+        raw(b"\x48\x83\xc6\x20\x48\x83\xc0\x20\x48\x83\xef\x04")
+        fix(jump(3), loop4)
+        here(tail4)
+        // vextractf128 xmm1, ymm0, 1; vzeroupper; addpd xmm0, xmm1
+        raw(b"\xc4\xe3\x7d\x19\xc1\x01\xc5\xf8\x77\x66\x0f\x58\xc1")
+        // add rdi, 4
+        raw(b"\x48\x83\xc7\x04")
+    } else {
+        // xorpd xmm0, xmm0
+        raw(b"\x66\x0f\x57\xc0")
+        // sub rdi, 2; jb tail2
+        raw(b"\x48\x83\xef\x02")
+        let tail2 = jump(2)
+        let loop2 = pc
+        // movupd xmm1, [rsi]; movupd xmm2, [rax]; mulpd xmm1, xmm2; addpd xmm0, xmm1
+        raw(b"\x66\x0f\x10\x0e\x66\x0f\x10\x10\x66\x0f\x59\xca\x66\x0f\x58\xc1")
+        // add rsi, 16; add rax, 16; sub rdi, 2; jae loop2
+        raw(b"\x48\x83\xc6\x10\x48\x83\xc0\x10\x48\x83\xef\x02")
+        fix(jump(3), loop2)
+        here(tail2)
+        // add rdi, 2
+        raw(b"\x48\x83\xc7\x02")
+    }
+    // Horizontal sum of 2 x f64 lanes in xmm0 -> d0.
+    raw(b"\x66\x0f\x70\xc8\xee\xf2\x0f\x58\xc1")
+    // test rdi, rdi; je done
+    raw(b"\x48\x85\xff")
+    let done = jump(4)
+    let tail1 = pc
+    // movsd xmm1, [rsi]; mulsd xmm1, [rax]; addsd xmm0, xmm1; add rsi, 8; add rax, 8; dec rdi; jne tail1
+    raw(b"\xf2\x0f\x10\x0e\xf2\x0f\x59\x08\xf2\x0f\x58\xc1\x48\x83\xc6\x08\x48\x83\xc0\x08\x48\xff\xcf")
+    fix(jump(5), tail1)
+    here(done)
+    mirFpDone(i, 0)
+}

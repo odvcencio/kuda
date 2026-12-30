@@ -211,7 +211,7 @@ func mirLoops() {
                 if mirFillLoop(h, mirLoopEntry[h]) || mirCopyLoop(h, mirLoopEntry[h]) {
                     mirWide[mirWides] = blocks[h].body
                     mirWides += 1
-                } else if !mirSumLoop(h, mirLoopEntry[h]) {
+                } else if !mirSumLoop(h, mirLoopEntry[h]) && !mirDotLoop(h, mirLoopEntry[h]) {
                     mirVecLoop(h, mirLoopEntry[h])
                 }
             }
@@ -759,11 +759,23 @@ func mirSumLoop(h: usize, before: usize) -> bool {
     let lty = insts[load].ty
     let bytes = mirBytes(lty)
     let accTy = insts[accPhi].ty
-    if floating(accTy) || floating(lty) || (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8) {
-        return false
-    }
-    if bytes < 8 && signed(mirPlainType(lty)) {
-        return false
+    var sumTag: usize = 0
+    if floating(accTy) || floating(lty) {
+        if !fastMath || accTy != lty || (lty != F32 && lty != F64) {
+            return false
+        }
+        if lty == F32 {
+            sumTag = 1
+        } else {
+            sumTag = 2
+        }
+    } else {
+        if bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8 {
+            return false
+        }
+        if bytes < 8 && signed(mirPlainType(lty)) {
+            return false
+        }
     }
     let sumA = insts[add].a
     let sumB = insts[add].b
@@ -802,7 +814,7 @@ func mirSumLoop(h: usize, before: usize) -> bool {
     insts[load].ty = accTy
     insts[load].a = from
     insts[load].b = count
-    insts[load].s = 0
+    insts[load].s = sumTag
     insts[load].n = bytes
     insts[add].op = MAdd
     insts[add].ty = accTy
@@ -821,27 +833,175 @@ func mirSumLoop(h: usize, before: usize) -> bool {
     return true
 }
 
-// Elementwise vector tag encoded in MFill/MMove.s:
-// 1..3 = i32/u32 (+, -, *), 4..6 = f32 (+, -, *), 7..9 = f64 (+, -, *).
-func mirVecTag(op: usize, ty: usize) -> usize {
-    var delta: usize = 0
-    if op == MAdd {
-        delta = 1
-    } else if op == MSub {
-        delta = 2
-    } else if op == MMul {
-        delta = 3
-    } else {
-        return 0
+// Single-block loop: acc += a[i] * b[i] -> paired MFill (stash srcB) + MSum.
+// Tags: 10 = i32/u32, 11 = i64/u64, 12 = f32 (fastMath), 13 = f64 (fastMath).
+func mirDotLoop(h: usize, before: usize) -> bool {
+    let phi0 = blocks[h].first
+    let phi1 = insts[phi0].next
+    let end = blocks[h].last
+    if mirTarget(h * 2) != h || insts[end].op != MBranch || mirTarget(h * 2 + 1) == h {
+        return false
     }
+    if insts[phi0].op != MPhi || insts[phi1].op != MPhi || insts[phi0].b != 2 || insts[phi1].b != 2 {
+        return false
+    }
+    let load0 = insts[phi1].next
+    let load1 = insts[load0].next
+    let mul = insts[load1].next
+    let add = insts[mul].next
+    let next = insts[add].next
+    let test = insts[next].next
+    if insts[load0].op != MLoad || insts[load1].op != MLoad || insts[mul].op != MMul || insts[add].op != MAdd || insts[next].op != MAdd || insts[test].op != MCmp || insts[test].next != end {
+        return false
+    }
+    // Accept either phi ordering: (idx, acc) or (acc, idx).
+    var idxPhi = phi0
+    var accPhi = phi1
+    if insts[next].a == phi1 {
+        idxPhi = phi1
+        accPhi = phi0
+    }
+    let ty = insts[accPhi].ty
+    var tag: usize = 0
     if ty == I32 || ty == U32 {
-        return delta
+        tag = 10
+    } else if ty == I64 || ty == U64 {
+        tag = 11
+    } else if ty == F32 && fastMath {
+        tag = 12
+    } else if ty == F64 && fastMath {
+        tag = 13
+    } else {
+        return false
+    }
+    var loadA = load0
+    var loadB = load1
+    if insts[mul].a == load1 && insts[mul].b == load0 {
+        loadA = load1
+        loadB = load0
+    } else if insts[mul].a != load0 || insts[mul].b != load1 {
+        return false
+    }
+    let validSum = insts[add].a == accPhi && insts[add].b == mul || insts[add].a == mul && insts[add].b == accPhi
+    let bytes = mirBytes(ty)
+    if !validSum || insts[loadA].ty != ty || insts[loadB].ty != ty || insts[mul].ty != ty {
+        return false
+    }
+    if insts[loadA].b != idxPhi || insts[loadB].b != idxPhi || (1 << insts[loadA].s) != bytes || (1 << insts[loadB].s) != bytes {
+        return false
+    }
+    if !mirSteady(insts[loadA].a, h) || !mirSteady(insts[loadB].a, h) {
+        return false
+    }
+    let limit = insts[test].b
+    if insts[next].a != idxPhi || !mirIs(insts[next].b, 1) || mirBytes(insts[idxPhi].ty) != 8 || insts[test].a != next || insts[test].s != 2 || !mirSteady(limit, h) || insts[end].a != test {
+        return false
+    }
+    if mirUseCount[idxPhi] != 3 || mirUseCount[loadA] != 1 || mirUseCount[loadB] != 1 || mirUseCount[mul] != 1 || mirUseCount[accPhi] != 1 || mirUseCount[next] != 2 || mirUseCount[test] != 1 {
+        return false
+    }
+    if mirIncoming(accPhi, h * 2) != add || mirIncoming(idxPhi, h * 2) != next {
+        return false
+    }
+    let start = mirIncoming(idxPhi, before * 2)
+    let init = mirIncoming(accPhi, before * 2)
+    if insts[start].op == MConst && insts[limit].op == MConst {
+        if insts[start].n >= insts[limit].n {
+            return false
+        }
+    } else if !mirEntered(start, limit, before) {
+        return false
+    }
+    let aBase = insts[loadA].a
+    let aS = insts[loadA].s
+    let aN = insts[loadA].n
+    let bBase = insts[loadB].a
+    let bS = insts[loadB].s
+    let bN = insts[loadB].n
+    let count = mirAtEnd(before, MSub, U64, limit, start)
+    let srcA = mirAtEnd(before, MAddr, MirPtr, aBase, start)
+    let srcB = mirAtEnd(before, MAddr, MirPtr, bBase, start)
+    if mirHalted {
+        return false
+    }
+    insts[srcA].s = aS
+    insts[srcA].n = aN
+    insts[srcB].s = bS
+    insts[srcB].n = bN
+    // Rewrite load1 -> MFill (immediately before mul -> MSum) so srcB is
+    // stashed in scratch xmm2/v2 right before the reduction executes.
+    insts[load1].op = MFill
+    insts[load1].ty = Void
+    insts[load1].a = srcA
+    insts[load1].b = srcB
+    insts[load1].c = count
+    insts[load1].s = tag
+    insts[load1].n = bytes
+    insts[mul].op = MSum
+    insts[mul].ty = ty
+    insts[mul].a = srcA
+    insts[mul].b = count
+    insts[mul].c = 0
+    insts[mul].s = tag
+    insts[mul].n = bytes
+    insts[add].op = MAdd
+    insts[add].ty = ty
+    insts[add].a = init
+    insts[add].b = mul
+    mirRename(mirTarget(h * 2 + 1), h * 2 + 1, h * 2)
+    insts[end].op = MJump
+    insts[end].n = insts[end].s
+    insts[end].s = 0
+    insts[end].a = 0
+    mirRemove(phi0)
+    mirRemove(phi1)
+    mirRemove(load0)
+    mirRemove(next)
+    mirRemove(test)
+    mirEdges()
+    return true
+}
+
+// Elementwise vector tag encoded in MFill/MMove.s:
+// 1..3 = i32/u32 (+, -, *), 4..6 = f32 (+, -, *), 7..9 = f64 (+, -, *),
+// 10..12 = i32/u32 (&, |, ^), 13..17 = i64/u64 (+, -, &, |, ^).
+func mirVecTag(op: usize, ty: usize) -> usize {
+    if ty == I32 || ty == U32 {
+        return match op {
+            MAdd => 1,
+            MSub => 2,
+            MMul => 3,
+            MAnd => 10,
+            MOr => 11,
+            MXor => 12,
+            _ => 0,
+        }
     }
     if ty == F32 {
-        return 3 + delta
+        return match op {
+            MAdd => 4,
+            MSub => 5,
+            MMul => 6,
+            _ => 0,
+        }
     }
     if ty == F64 {
-        return 6 + delta
+        return match op {
+            MAdd => 7,
+            MSub => 8,
+            MMul => 9,
+            _ => 0,
+        }
+    }
+    if ty == I64 || ty == U64 {
+        return match op {
+            MAdd => 13,
+            MSub => 14,
+            MAnd => 15,
+            MOr => 16,
+            MXor => 17,
+            _ => 0,
+        }
     }
     return 0
 }

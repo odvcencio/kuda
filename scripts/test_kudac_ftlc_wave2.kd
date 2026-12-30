@@ -1,0 +1,467 @@
+#!/usr/bin/env -S kuda run
+
+// Tests for Wave 2 FTLC + Native MIR overdrive optimizations:
+//   - Signed non-pow2 & negative-pow2 magic division/modulo (i8/i16/i32/i64)
+//   - Single-cycle LEA multiply (* 3, * 5, * 9)
+//   - i32/u32 bitwise & i64/u64 elementwise SIMD (--cpu=generic & --cpu=native)
+//   - Integer dot products (i32/u32/i64/u64) (--cpu=generic & --cpu=native)
+//   - Float sum reduction & FMA dot products (f32/f64) under --fast-math
+//   - Self-tail-call optimization (2M-deep recursion + --facts "tco")
+//   - --pgo + --pgo-train running WITH MIR enabled (--facts "mir": true)
+//   - gtsv3raw cache hit + -O0 fast-compile mode
+// Optional compiler path as first argument (default: "kuda").
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [262144]u8
+
+var outputSize: usize
+
+var factsBuf: [262144]u8
+
+var factsLen: usize
+
+var compiler: str
+
+var folder: str
+
+var passed: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func runKuda(args: []str) -> i32 uses /proc:exec {
+    var cmd: [24]str
+    assert(args.len + 1 <= cmd.len)
+    cmd[0] = compiler
+    for i in 0..args.len {
+        cmd[i + 1] = args[i]
+    }
+    return run("/usr/bin/env", cmd[0..args.len + 1])
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func save(name: str, data: str) -> bool uses /fs:rw {
+    fs.unlink(name)
+    let res = fs.write_file(name, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func loadFacts(name: str) -> str uses /fs:ro {
+    factsLen = 0
+    let fd = fs.open_ro(name) ?? -1
+    if fd < 0 {
+        return ""
+    }
+    while factsLen < factsBuf.len {
+        let n = fs.read_fd(fd, factsBuf[factsLen..factsBuf.len]) ?? 0
+        if n == 0 {
+            break
+        }
+        factsLen += n
+    }
+    fs.close(fd)
+    return factsBuf[0..factsLen].as_str()
+}
+
+func verdict(what: str, ok: bool) uses /io/stdout:wo, /io/stderr:wo {
+    if ok {
+        passed += 1
+        println("PASS {}", what)
+        return
+    }
+    failed += 1
+    eprintln("FAIL {}, last output [{}]", what, text())
+}
+
+func hasSub(hay: str, needle: str) -> bool {
+    if needle.len == 0 || hay.len < needle.len {
+        return false
+    }
+    var i: usize = 0
+    while i + needle.len <= hay.len {
+        var same = true
+        for j in 0..needle.len {
+            if hay[i + j] != needle[j] {
+                same = false
+                break
+            }
+        }
+        if same {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func maxJsonField(json: str, key: str) -> u64 {
+    if key.len == 0 || json.len < key.len {
+        return 0
+    }
+    var best: u64 = 0
+    var i: usize = 0
+    while i + key.len <= json.len {
+        var same = true
+        for j in 0..key.len {
+            if json[i + j] != key[j] {
+                same = false
+                break
+            }
+        }
+        if same {
+            var p = i + key.len
+            while p < json.len && (json[p] == 32 || json[p] == 9) {
+                p += 1
+            }
+            var val: u64 = 0
+            while p < json.len && json[p] >= 48 && json[p] <= 57 {
+                val = val * 10 + ((json[p] - 48) as u64)
+                p += 1
+            }
+            if val > best {
+                best = val
+            }
+            i = p
+        } else {
+            i += 1
+        }
+    }
+    return best
+}
+
+func testSignedDivAndLea() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let src = path("sdiv_lea.kd")
+    let bin = path("sdiv_lea")
+    let code = """
+pkg main
+func sdiv64(x: i64) -> i64 {
+    var acc = x
+    acc = (acc / 3) + (acc % 3) + (acc / 7) + (acc % 7) + (acc / 10) + (acc % 10)
+    acc += (x / -3) + (x % -3) + (x / -7) + (x % -7) + (x / -10) + (x % -10)
+    acc += (x / 100) + (x % 100) + (x / -2) + (x % -2) + (x / -4) + (x % -4) + (x / -1) + (x % -1)
+    return acc
+}
+func sdiv32(x: i32) -> i32 {
+    var acc = x / 3 + x % 3 + x / 7 + x % 7 + x / 10 + x % 10
+    acc += x / -3 + x % -3 + x / -7 + x % -7 + x / -10 + x % -10
+    acc += x / -4 + x % -4 + x / -1 + x % -1
+    return acc
+}
+func sdiv16(x: i16) -> i16 {
+    return (x / 3) + (x % 3) + (x / -5) + (x % -5) + (x / -4) + (x % -4)
+}
+func sdiv8(x: i8) -> i8 {
+    return (x / 3) + (x % 3) + (x / -7) + (x % -7) + (x / -2) + (x % -2)
+}
+func leaMul(x: i64) -> i64 {
+    return x * 3 + x * 5 + x * 9
+}
+func leaMul32(x: u32) -> u32 {
+    return x * 3u32 + x * 5u32 + x * 9u32
+}
+func main() uses /io/stdout:wo {
+    var xs: [10]i64 = [0, 1, -1, 17, -17, 1000, -1000, 9223372036854775807, -9223372036854775807, -9223372036854775807 - 1]
+    var sum64: i64 = 0
+    for x in xs {
+        sum64 += sdiv64(x) ^ leaMul(x)
+    }
+    var y32: [7]i32 = [0i32, 1i32, -1i32, 12345i32, -12345i32, 2147483647i32, -2147483647i32 - 1i32]
+    var sum32: i32 = 0i32
+    for v in y32 {
+        sum32 += sdiv32(v) + (leaMul32(v as u32) as i32)
+    }
+    var sum16: i32 = 0i32
+    var i: i32 = -100i32
+    while i <= 100i32 {
+        sum16 += sdiv16(i as i16) as i32
+        i += 7i32
+    }
+    var sum8: i32 = 0i32
+    var j: i32 = -128i32
+    while j <= 127i32 {
+        sum8 += sdiv8(j as i8) as i32
+        j += 13i32
+    }
+    // Check explicit zero-compare branches (TEST reg, reg peephole)
+    var nz: i64 = 0
+    for x in xs {
+        if x == 0 { nz += 1 }
+        if x != 0 { nz += 2 }
+        if x < 0 { nz += 4 }
+        if x <= 0 { nz += 8 }
+        if x > 0 { nz += 16 }
+        if x >= 0 { nz += 32 }
+    }
+    println("sdiv={} {} {} {} {}", sum64, sum32, sum16, sum8, nz)
+}
+"""
+    verdict("write sdiv_lea.kd", save(src, code))
+    var diffCmd: [3]str = ["build", "--diff-opt", src]
+    verdict("signed magic div/mod + LEA mul + test-zero --diff-opt", runKuda(diffCmd) == 0)
+    var bldCmd: [6]str = ["build", "--facts", "--no-cache", "-o", bin, src]
+    verdict("build sdiv_lea --facts", runKuda(bldCmd) == 0)
+    let f = loadFacts(cat(bin, ".facts.json"))
+    verdict("sdiv_lea facts div_magic > 0", maxJsonField(f, "\"div_magic\":") > 0)
+    var runCmd: [1]str = [bin]
+    verdict("run sdiv_lea", run("/usr/bin/env", runCmd) == 0 && hasSub(text(), "sdiv="))
+}
+
+func testSimdVecAndDot() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let src = path("simd_vec_dot.kd")
+    let code = """
+pkg main
+const N: usize = 73
+func main() uses /io/stdout:wo {
+    var a32: [N]i32
+    var b32: [N]i32
+    var o32: [N]i32
+    var a64: [N]i64
+    var b64: [N]i64
+    var o64: [N]i64
+    for i in 0..N {
+        a32[i] = ((i * 7 + 3) as i32) - 50i32
+        b32[i] = ((i * 11 + 5) as i32) - 80i32
+        a64[i] = ((i as i64) * 13 - 200)
+        b64[i] = ((i as i64) * 17 - 150)
+    }
+    var h32: i32 = 0i32
+    for i in 0..N { o32[i] = a32[i] & b32[i] }
+    for i in 0..N { h32 ^= o32[i] }
+    for i in 0..N { o32[i] = a32[i] | b32[i] }
+    for i in 0..N { h32 ^= o32[i] }
+    for i in 0..N { o32[i] = a32[i] ^ b32[i] }
+    for i in 0..N { h32 ^= o32[i] }
+
+    var h64: i64 = 0
+    for i in 0..N { o64[i] = a64[i] + b64[i] }
+    for i in 0..N { h64 ^= o64[i] }
+    for i in 0..N { o64[i] = a64[i] - b64[i] }
+    for i in 0..N { h64 ^= o64[i] }
+    for i in 0..N { o64[i] = a64[i] & b64[i] }
+    for i in 0..N { h64 ^= o64[i] }
+    for i in 0..N { o64[i] = a64[i] | b64[i] }
+    for i in 0..N { h64 ^= o64[i] }
+    for i in 0..N { o64[i] = a64[i] ^ b64[i] }
+    for i in 0..N { h64 ^= o64[i] }
+
+    var d32: i32 = 0i32
+    for i in 0..N { d32 += a32[i] * b32[i] }
+    var d64: i64 = 0
+    for i in 0..N { d64 += a64[i] * b64[i] }
+    println("vec={} {} {} {}", h32, h64, d32, d64)
+}
+"""
+    verdict("write simd_vec_dot.kd", save(src, code))
+    var diffG: [4]str = ["build", "--cpu=generic", "--diff-opt", src]
+    verdict("SIMD i32-bit/i64/dot --cpu=generic --diff-opt", runKuda(diffG) == 0)
+    var diffN: [4]str = ["build", "--cpu=native", "--diff-opt", src]
+    verdict("SIMD i32-bit/i64/dot --cpu=native --diff-opt", runKuda(diffN) == 0)
+    let binG = path("simd_g")
+    let binN = path("simd_n")
+    var bG: [6]str = ["build", "--cpu=generic", "--no-cache", "-o", binG, src]
+    var bN: [6]str = ["build", "--cpu=native", "--no-cache", "-o", binN, src]
+    verdict("build simd generic & native", runKuda(bG) == 0 && runKuda(bN) == 0)
+    var rG: [1]str = [binG]
+    let okG = run("/usr/bin/env", rG) == 0
+    var gTextBuf: [1024]u8
+    var gLen = outputSize
+    if gLen > gTextBuf.len { gLen = gTextBuf.len }
+    for i in 0..gLen { gTextBuf[i] = output[i] }
+    var rN: [1]str = [binN]
+    let okN = run("/usr/bin/env", rN) == 0
+    verdict("SIMD generic == native output", okG && okN && gTextBuf[0..gLen].as_str() == text())
+}
+
+func testFloatSumAndFmaDot() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let src = path("fdot.kd")
+    let code = """
+pkg main
+const N: usize = 75
+func main() uses /io/stdout:wo {
+    var af: [N]f32
+    var bf: [N]f32
+    var ad: [N]f64
+    var bd: [N]f64
+    for i in 0..N {
+        af[i] = ((i as f32) * 0.25f32) - 5.0f32
+        bf[i] = ((i as f32) * 0.5f32) - 3.0f32
+        ad[i] = ((i as f64) * 0.125) - 2.0
+        bd[i] = ((i as f64) * 0.375) - 4.0
+    }
+    var sf: f32 = 0.0f32
+    for i in 0..N { sf += af[i] }
+    var sd: f64 = 0.0
+    for i in 0..N { sd += ad[i] }
+    var df: f32 = 0.0f32
+    for i in 0..N { df += af[i] * bf[i] }
+    var dd: f64 = 0.0
+    for i in 0..N { dd += ad[i] * bd[i] }
+    println("fsum={} {}", sf as i64, sd as i64)
+    println("fdot={} {}", df as i64, dd as i64)
+}
+"""
+    verdict("write fdot.kd", save(src, code))
+    // Default (without --fast-math) stays bit-exact under --diff-opt.
+    var diffExact: [3]str = ["build", "--diff-opt", src]
+    verdict("float sum/dot default bit-exact --diff-opt", runKuda(diffExact) == 0)
+
+    let binD = path("fdot_direct")
+    let binF = path("fdot_fast")
+    let binN = path("fdot_native")
+    var bD: [6]str = ["build", "--direct", "--no-cache", "-o", binD, src]
+    var bF: [6]str = ["build", "--fast-math", "--no-cache", "-o", binF, src]
+    var bN: [7]str = ["build", "--cpu=native", "--fast-math", "--no-cache", "-o", binN, src]
+    verdict("build fdot direct/fast/native", runKuda(bD) == 0 && runKuda(bF) == 0 && runKuda(bN) == 0)
+    var rD: [1]str = [binD]
+    let okD = run("/usr/bin/env", rD) == 0
+    var refBuf: [1024]u8
+    var refLen = outputSize
+    if refLen > refBuf.len { refLen = refBuf.len }
+    for i in 0..refLen { refBuf[i] = output[i] }
+    var rF: [1]str = [binF]
+    let okF = run("/usr/bin/env", rF) == 0
+    let sameF = okD && okF && refBuf[0..refLen].as_str() == text()
+    var rN: [1]str = [binN]
+    let okN = run("/usr/bin/env", rN) == 0
+    let sameN = okD && okN && refBuf[0..refLen].as_str() == text()
+    verdict("float sum/dot --fast-math matches direct", sameF)
+    verdict("float sum/dot --cpu=native --fast-math matches direct", sameN)
+}
+
+func testSelfTco() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let src = path("tco.kd")
+    let bin = path("tco")
+    let code = """
+pkg main
+func sumDown(n: u64, acc: u64) -> u64 {
+    if n == 0 {
+        return acc
+    }
+    return sumDown(n - 1, acc + n)
+}
+func gcd(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        return a
+    }
+    return gcd(b, a % b)
+}
+func main() uses /io/stdout:wo {
+    let s = sumDown(2000000, 0)
+    let g = gcd(1071 * 997, 462 * 997)
+    println("tco={} {}", s, g)
+}
+"""
+    verdict("write tco.kd", save(src, code))
+    var bld: [6]str = ["build", "--facts", "--no-cache", "-o", bin, src]
+    verdict("build tco --facts", runKuda(bld) == 0)
+    let f = loadFacts(cat(bin, ".facts.json"))
+    verdict("tco facts tco > 0", maxJsonField(f, "\"tco\":") > 0)
+    var rCmd: [1]str = [bin]
+    verdict("run 2M-deep self-TCO without stack overflow", run("/usr/bin/env", rCmd) == 0 && hasSub(text(), "tco=2000001000000 20937"))
+
+    // Small N differential check vs --direct
+    let srcSmall = path("tco_small.kd")
+    let smallCode = """
+pkg main
+func sumDown(n: u64, acc: u64) -> u64 {
+    if n == 0 { return acc }
+    return sumDown(n - 1, acc + n)
+}
+func gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { return a }
+    return gcd(b, a % b)
+}
+func main() uses /io/stdout:wo {
+    println("{} {}", sumDown(500, 0), gcd(1071, 462))
+}
+"""
+    save(srcSmall, smallCode)
+    var dCmd: [3]str = ["build", "--diff-opt", srcSmall]
+    verdict("self-TCO --diff-opt", runKuda(dCmd) == 0)
+}
+
+func testPgoMirAndFastFlag() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let src = path("pgo_mir.kd")
+    let bin = path("pgo_mir")
+    let fastBin = path("pgo_fast")
+    let code = """
+pkg main
+func hot(n: u64) -> u64 {
+    var acc: u64 = 0
+    for i in 0..n {
+        acc += i * 3
+    }
+    return acc
+}
+func main() uses /io/stdout:wo {
+    println("hot={}", hot(1000))
+}
+"""
+    verdict("write pgo_mir.kd", save(src, code))
+    var trainCmd: [7]str = ["build", "--pgo-train=", "--facts", "--no-cache", "-o", bin, src]
+    verdict("--pgo-train= with --facts builds", runKuda(trainCmd) == 0)
+    let f = loadFacts(cat(bin, ".facts.json"))
+    verdict("--pgo-train keeps MIR enabled (\"mir\":true)", hasSub(f, "\"mir\":true") || hasSub(f, "\"mir\": true"))
+    var rBin: [1]str = [bin]
+    verdict("run --pgo-train binary", run("/usr/bin/env", rBin) == 0 && hasSub(text(), "hot=1498500"))
+
+    var o0Cmd: [6]str = ["build", "-O0", "--no-cache", "-o", fastBin, src]
+    verdict("build -O0 fast mode", runKuda(o0Cmd) == 0)
+    var rFast: [1]str = [fastBin]
+    verdict("run -O0 binary", run("/usr/bin/env", rFast) == 0 && hasSub(text(), "hot=1498500"))
+}
+
+func main() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    compiler = "kuda"
+    if os.argc() >= 2 {
+        compiler = os.argv(1)
+    }
+    folder = "/tmp/kuda-wave2-test"
+    var rm1: [3]str = ["rm", "-rf", folder]
+    run("/usr/bin/env", rm1)
+    var mk: [3]str = ["mkdir", "-p", folder]
+    assert(run("/usr/bin/env", mk) == 0)
+    defer {
+        var rm2: [3]str = ["rm", "-rf", folder]
+        run("/usr/bin/env", rm2)
+    }
+    testSignedDivAndLea()
+    testSimdVecAndDot()
+    testFloatSumAndFmaDot()
+    testSelfTco()
+    testPgoMirAndFastFlag()
+    println("test_kudac_ftlc_wave2: {} passed, {} failed", passed, failed)
+    if failed != 0 {
+        os.exit(1)
+    }
+}
