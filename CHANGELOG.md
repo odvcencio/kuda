@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `std.plan9` now provides the complete 9P2000.L message/flag/errno constant set, a pure zero-allocation wire codec (`VersionMsg`, `AttachReq`, `WalkReq`/`WalkResp`, `LopenReq`/`RlopenResp`, `GetattrReq`/`Attr` with exact 153-byte `v9fs`-compatible payload, `ReadReq`/`Rread`, `WriteReq`/`Rwrite`, `ReaddirReq`/`Rreaddir` with `AppendDirent`/`ReadDirent`, `Tclunk`/`Rclunk`, `Tflush`/`Rflush`, `Rlerror`), a 64-slot fixed-slab `FidTable`, a fail-closed ELF64 `.kuda.seal` verifier (`VerifyElfSeal`) matching `kudac/standalone/cell.kd`, and a thin TCP/`AF_UNIX` framing transport and client (`ReadFrame`, `WriteFrame`, `ClientDial`, `ClientHandshake`, `ClientWalk`, `ClientOpen`, `ClientGetattr`, `ClientRead`, `ClientWrite`, `ClientReaddir`, `ClientClunk`, `ClientReadFile`, `ClientWriteFile`). All previous exports remain compatible.
 
+- `rfork(1) { ... }` and `bind(from, to)` build for Linux. A program that the block starts with `proc.run`, `proc.spawn`, `proc.start` or `proc.start_pipes` sees the folder or file `from` at the path `to`, and so does everything that it starts. No other program sees the change. See "Start a program in a private namespace" in `kudac/standalone/README.md`.
+  - `bind(from, to, plan9.MOUNT_READONLY)` makes the binding read only. `std.plan9` has the new name `RFNAMEG` for the flag 1 of `rfork`.
+  - `main` needs the new capability `/proc/ns:ctl`. `/proc:ctl` grants it too.
+  - If the kernel refuses, the call that starts the program fails. The program never runs without its bindings.
+  - The compiler refuses an `fs` call with a path in the block, `rfork` in a program with `par`, `chan` or `alt`, in `@realtime` code, with `--tape`, with `--seal` when it sets rules for files, and for every platform but Linux.
+- `scripts/run_suites.kd` runs the test suites of the compiler at the same time, each with a private `/tmp`: `kuda run scripts/run_suites.kd -- <compiler> [--jobs=N] [--out=<folder>] [suite ...]`. `scripts/package_selfhost_native.kd` runs the suites with it.
+- New suite `scripts/test_kudac_namespace.kd`.
+
 - `scripts/ptx_rows.kd` prints shaders for Apple GPUs in Metal Shading Language. The new module `metal-glimmer` holds the kernels of the Glimmer model: paired normalization, packed projections, attention over a ring or over pages, matrix tiles, attention for a prompt, cache writes and the choice of the next token. The attention of the `metal-decoder` module now guards against scores of negative infinity. See [the native reference](docs/NATIVE.md#shaders-for-apple-gpus).
 
 - The browser target supports asynchronous functions and callbacks with `browser.Await`, `browser.TryAsync`, optional method calls with `browser.Invoke`, and block-scoped `defer` for cleanup on success and failure.

@@ -66,7 +66,9 @@ For compiler/runtime changes, run the 3- or 4-stage self-host fixed-point gate (
 KUDA_BIN=/abs/path/to/kuda kuda run scripts/package_selfhost_native.kd -- "$KUDA_BIN" /tmp/kuda-out --both
 ```
 
-Run targeted native suites as applicable (`scripts/test_kudac_{verdict,cli,tools,errors,codegen,darwin,fmt,seal,cell,facts,pprof,net_wakeup,tls,uring,realtime,vector,collections,native_io,native_serve,tape,where,capacity}.kd`).
+Run all suites of a release at the same time with `kuda run scripts/run_suites.kd -- /abs/path/to/kuda`. A new suite needs a line in the list of that script and an entry in the file list of `package_selfhost_native.kd`.
+
+Run targeted native suites as applicable (`scripts/test_kudac_{verdict,cli,tools,errors,codegen,darwin,fmt,seal,cell,namespace,facts,pprof,net_wakeup,tls,uring,realtime,vector,collections,native_io,native_serve,tape,where,capacity}.kd`).
 
 ## 5. Pull Request Expectations
 

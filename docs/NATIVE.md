@@ -23,13 +23,14 @@ kuda build --platform=windows/amd64 -o wc.exe examples/wc_script.kd
 |---|---|---|
 | `linux/amd64` | static ELF file | - |
 | `linux/arm64` | static ELF file | `--seal`, `--io=uring` |
-| `darwin/arm64` | Mach-O file for macOS with an ad hoc signature | `--seal`, `--instrument`; `--tape` only replays |
-| `windows/amd64` | console program (PE32+) | `--seal`, `--tape`, `--facts`, `--instrument` |
-| `ios/arm64`, `ios-simulator/arm64` | executable for the bundle of a UIKit app, see [iOS apps](#ios-apps) | `par`, `chan`, `alt`, TCP, `--seal`, `--tape`, `--facts`, `--instrument` |
+| `darwin/arm64` | Mach-O file for macOS with an ad hoc signature | `rfork`, `--seal`, `--instrument`; `--tape` only replays |
+| `windows/amd64` | console program (PE32+) | `rfork`, `--seal`, `--tape`, `--facts`, `--instrument` |
+| `ios/arm64`, `ios-simulator/arm64` | executable for the bundle of a UIKit app, see [iOS apps](#ios-apps) | `par`, `chan`, `alt`, `rfork`, TCP, `--seal`, `--tape`, `--facts`, `--instrument` |
 
 - Without `--platform`, the build is for the machine that runs it. `kuda targets` prints this list.
 - An ad hoc signature lets a program run on a Mac. An app store asks for more.
 - Test a program on its own system before you ship it. The manual shows how to run arm64 programs with an emulator.
+- `rfork` and `bind` start a program with [a private view of the files](../kudac/standalone/README.md#start-a-program-in-a-private-namespace). They use mount namespaces, which only Linux has. For another platform the build stops with a line such as `rfork on darwin/arm64: a private namespace needs Linux`.
 - On Windows, a program can have 1,024 files open, and one read returns at most 1 GiB.
 - `--platform` takes one platform. Run the command once for each one.
 

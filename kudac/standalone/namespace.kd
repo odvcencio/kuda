@@ -1,0 +1,278 @@
+pkg main
+
+// `rfork(1) { ... }` and `bind(from, to)` on Linux. A block opens a list of
+// bindings. Every program that proc.run, proc.spawn, proc.start or
+// proc.start_pipes starts while the block runs gets a mount namespace of its
+// own with these bindings. runtime/namespace.kd keeps the list and makes the
+// system calls. The compiler loads that file only for a program with `rfork`,
+// and sends the calls of proc there, so no other program changes.
+//
+// A block ends like a defer statement: cleanup in statement.kd calls
+// leaveNamespace on every way out.
+const NamespaceBlocks: usize = 512
+
+// The tokens of each `rfork` and of the brace that closes its block, in the
+// order of the source.
+var rforkFrom: [NamespaceBlocks]usize
+
+var rforkTo: [NamespaceBlocks]usize
+
+// Where the frame keeps the length of the list before each block.
+var rforkMark: [NamespaceBlocks]usize
+
+var rforkCount: usize
+
+// The blocks around the current statement, in the function being compiled. A
+// closure starts at 0: it can run after the block around it has ended.
+var rforksOpen: usize
+
+const (
+    NewNamespace: usize = 1
+    // MOUNT_REPL and MOUNT_READONLY of std.plan9.
+    BindReplace: usize = 1
+    BindReadOnly: usize = 8
+)
+
+// Called for each file after its imports. A verify block has a model of its
+// own for rfork, so it is not part of the program.
+func findNamespaces(u: usize) {
+    let saved = pos
+    let before = rforkCount
+    var i = first[u]
+    while i + 1 < last[u] {
+        if tokens[i].kind != 1 {
+            i += 1
+            continue
+        }
+        if tokens[i].word == "verify" {
+            i = passVerify(i, last[u])
+            continue
+        }
+        if tokens[i].word == "rfork" && mark(i + 1) == "(" && mark(tokens[i + 1].mate + 1) == "{" {
+            if rforkCount == NamespaceBlocks {
+                full(i, rforkCount, "rfork blocks in a program")
+            }
+            rforkFrom[rforkCount] = i
+            rforkTo[rforkCount] = tokens[tokens[i + 1].mate + 1].mate
+            rforkCount += 1
+        }
+        i += 1
+    }
+    pos = saved
+    if before == 0 && rforkCount != 0 && !darwin && !windows {
+        unpack("--namespace")
+    }
+}
+
+// The token after a declaration `verify "name"(x: i32) { ... }` at i, or the
+// next token if verify is another name here.
+func passVerify(i: usize, end: usize) -> usize {
+    if tokens[i + 1].kind != 3 && tokens[i + 1].kind != 1 {
+        return i + 1
+    }
+    var j = i + 2
+    if mark(j) == "(" {
+        j = tokens[j].mate + 1
+    }
+    if j < end && mark(j) == "{" {
+        return tokens[j].mate + 1
+    }
+    return i + 1
+}
+
+// The number of the innermost block around token `at`, plus one, or 0.
+func namespaceAt(at: usize) -> usize {
+    var found: usize = 0
+    for i in 0..rforkCount {
+        if rforkFrom[i] < at && at < rforkTo[i] {
+            found = i + 1
+        }
+    }
+    return found
+}
+
+func readsBind() -> bool {
+    return is("bind") && mark(pos + 1) == "(" && (namespaceAt(pos) != 0 || (lookup(namespace, "bind") == 0 && localID("bind") == 0))
+}
+
+// The runtime function for proc.<name>. In a program with rfork that is the
+// one that reads the bindings, also in the functions that a block calls.
+func namespacedCall(d: usize, name: str) -> usize {
+    if rforkCount == 0 || darwin || windows {
+        return d
+    }
+    let boundName = match name {
+        "run" => "boundRun",
+        "spawn" => "boundSpawn",
+        "start" => "boundStart",
+        "start_pipes" => "boundStartPipes",
+        "exec" => "boundExec",
+        _ => "",
+    }
+    if boundName == "" {
+        return d
+    }
+    return lookup(systemNS, boundName)
+}
+
+// The block does not change what a path means for the program itself. A call
+// that opens a path there would read another file than its reader expects.
+func checkInNamespace(group: str, name: str) {
+    if rforkCount == 0 || (group != "fs" && group != "proc") || namespaceAt(pos - 1) == 0 {
+        return
+    }
+    if group == "proc" {
+        if name == "exec" {
+            errorAt(pos - 1, "proc.exec in an rfork block: the program that replaces this one does not see the bindings. Use proc.spawn or proc.start")
+        }
+        return
+    }
+    let open: [10]str = ["pread", "pwrite", "read_fd", "write_fd", "append", "close", "fsize", "fsync", "truncate", "munmap"]
+    for s in open {
+        if s == name {
+            return
+        }
+    }
+    errorAt(pos - 1, join("fs.", name, " in an rfork block: the bindings are only for the programs that the block starts, not for its own file calls. Do the file work before the block, or in the started program"))
+}
+
+// The first par, chan or alt of the program, or 0.
+func firstTask() -> usize {
+    for u in 1..unitCount + 1 {
+        if module[u] == systemNS || module[u] == netNS {
+            continue
+        }
+        for i in first[u]..last[u] {
+            if tokens[i].kind != 1 {
+                continue
+            }
+            let s = tokens[i].word
+            if (s == "par" && (mark(i + 1) == "{" || mark(i + 1) == "for")) || (s == "alt" && mark(i + 1) == "{") || (s == "chan" && mark(i + 1) == "<") {
+                return i
+            }
+        }
+    }
+    return 0
+}
+
+func namespaceReady(at: usize) {
+    if darwin || windows {
+        errorAt(at, join("rfork on ", platformName(), ": a private namespace needs Linux"))
+    }
+    if taping {
+        errorAt(at, "--tape cannot replay a program with rfork: a tape does not hold what the started programs see")
+    }
+    if parallel {
+        let task = firstTask()
+        if task != 0 {
+            let p = position(task)
+            errorAt(at, join("rfork in a program with tasks: another task could start a program while the block is open. ", tokens[task].word, join(" is at ", p.file, join(":", numberText(p.line), ""))))
+        }
+    }
+    if sealing && sealUsesLandlock {
+        errorAt(at, "--seal cannot build rfork with file rules: Landlock forbids every mount. Declare /fs:rw on main, or use --seal=seccomp")
+    }
+}
+
+// The number of a flag. The compiler must know it, so that a flag that it
+// does not build stops the build and not the program.
+func flagValue(form: str) -> usize {
+    var i = pos
+    while mark(i) != ")" && mark(i) != "," {
+        if tokens[i].kind == 1 && (localID(tokens[i].word) != 0 || mark(i + 1) == "(") {
+            errorAt(i, join(form, " with a flag that is only known when the program runs: write a number or the name of a constant", ""))
+        }
+        i += 1
+    }
+    let from = pos
+    let flags = constExpr(1, U64)
+    if !integer(constType) || constType == Bool {
+        errorAt(from, join("KD2015 type mismatch: expected a whole number, found ", typeName(constType), ""))
+    }
+    return flags
+}
+
+func namespaceBlock() {
+    let at = pos
+    pos += 1
+    need("(")
+    let from = pos
+    if flagValue("rfork") != NewNamespace {
+        errorAt(from, "rfork with these flags: this compiler builds only rfork(1), a new namespace. std.plan9 has the name plan9.RFNAMEG for 1")
+    }
+    need(")")
+    namespaceReady(at)
+    requireUse("proc", "ns")
+    noteOperation("proc", "rfork")
+    noteWait(NamespaceWait)
+    let block = namespaceAt(at + 1)
+    var empty: [1]Argument
+    emitCall(routine(systemNS, "openNamespace"), empty[0..0], 0)
+    loadValue(U64)
+    rforkMark[block - 1] = spill()
+    if ndef == defers.len {
+        full(at, ndef, "active defer statements")
+    }
+    let depth = ndef
+    defers[ndef] = at + 1
+    ndef += 1
+    rforksOpen += 1
+    body()
+    rforksOpen -= 1
+    if reached() {
+        cleanup(depth)
+    }
+    ndef = depth
+}
+
+// Called by cleanup. The token at pos - 1 is the rfork of the block.
+func leaveNamespace() {
+    let f = routine(systemNS, "closeNamespace")
+    var args: [1]Argument
+    reload(rforkMark[namespaceAt(pos) - 1])
+    args[0] = keepArgument(f, 0, U64, 0, pos)
+    emitCall(f, args[..], 0)
+    drop()
+}
+
+func bindStatement() {
+    let at = pos
+    if namespaceAt(at) == 0 {
+        errorAt(at, "bind outside an rfork block: write rfork(1) { bind(from, to) ... } around it and around the calls that start programs")
+    }
+    if rforksOpen == 0 {
+        errorAt(at, "bind in a closure: write it in the rfork block itself")
+    }
+    if lookup(namespace, "bind") != 0 || localID("bind") != 0 {
+        errorAt(at, "bind where the program has a bind of its own: rename that one, or this statement has two meanings")
+    }
+    pos += 1
+    let close = tokens[pos].mate
+    let f = routine(systemNS, "bindPath")
+    var args: [3]Argument
+    need("(")
+    for i in 0..2 {
+        let from = pos
+        let t = value(String)
+        requireType(t, String, from)
+        args[i] = keepArgument(f, i, t, 0, close)
+        if i == 0 {
+            need(",")
+        }
+    }
+    var flags: usize = 0
+    if take(",") {
+        let from = pos
+        flags = flagValue("bind")
+        if (flags & ~(BindReplace | BindReadOnly)) != 0 {
+            errorAt(from, "bind with these flags: this compiler builds only 0 (read and write) and 8 (read only). std.plan9 has the name plan9.MOUNT_READONLY for 8")
+        }
+    }
+    need(")")
+    drop()
+    pend = constant(flags & BindReadOnly)
+    place = false
+    args[2] = keepArgument(f, 2, U64, 0, close)
+    emitCall(f, args[..], 0)
+    drop()
+}

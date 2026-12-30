@@ -38,7 +38,7 @@ The commands in this manual run in the folder of an extracted release archive, w
 | See what a program costs, or make it faster | [See what each function costs](#see-what-each-function-costs), [Count calls and loop iterations](#count-calls-and-loop-iterations), [Speed of Linux/amd64 programs](#speed-of-linuxamd64-programs), [Serve many connections with io_uring](#serve-many-connections-with-io_uring) |
 | Record a run and replay it | [Record and replay a program](#record-and-replay-a-program) |
 | Use libraries and modules | [Bundled libraries](#bundled-libraries), [Fetch a module](#fetch-a-module), [Resolve dependencies offline](#resolve-dependencies-offline), [Check a manifest](#check-a-manifest), [Write and check a lockfile](#write-and-check-a-lockfile), [Fetch a file over HTTPS](#fetch-a-file-over-https) |
-| Start other programs, or call the system directly | [Fork a child process](#fork-a-child-process), [Core process, descriptor, Unix socket, and cell primitives](#core-process-descriptor-unix-socket-and-cell-primitives) |
+| Start other programs, or call the system directly | [Fork a child process](#fork-a-child-process), [Start a program in a private namespace](#start-a-program-in-a-private-namespace), [Core process, descriptor, Unix socket, and cell primitives](#core-process-descriptor-unix-socket-and-cell-primitives) |
 | Rebuild, verify or package the compiler | [Verify the bootstrap in isolation](#verify-the-bootstrap-in-isolation), [Package a verified compiler](#package-a-verified-compiler), [Generate a parser table](#generate-a-parser-table), [Build DeltaDB](#build-deltadb) |
 | Know the limits | [Scope and trust](#scope-and-trust), [Size limits](#size-limits), [Runtime limits](#runtime-limits) |
 
@@ -1831,6 +1831,7 @@ The same applies to a sealed compiler. It can `build` and `check` everything, bu
 - `--seal` works for package builds on Linux/amd64. For Linux/arm64 the build stops with `--seal supports linux/amd64 only`, and for the others with a line such as `--seal is not supported on darwin/arm64`.
 - `kuda run` and the [single-file driver](#choose-a-platform) do not accept `--seal`.
 - A program that uses `clock.sleep_ms` cannot be sealed: the build stops with `system call 35 has no name`. To wait, use `alt { timeout(5ms) => {}, }`.
+- `rfork` needs `/fs:rw` on `main`, or `--seal=seccomp`, because Landlock forbids every mount. See [Start a program in a private namespace](#start-a-program-in-a-private-namespace).
 - If the system-call number in a runtime of your own is not a literal, the build stops and names the function.
 
 ## Run a sealed program in a sandbox
@@ -2168,6 +2169,7 @@ You can leave out both: `@realtime` verifies every rule except the number of byt
 | `par` | `KD3405` `can block in par, which waits for its branches: ...` |
 | `net.*` | `KD3405` `can block in a network operation: ...` |
 | `os.exit` | `KD3405` `can end the program with os.exit: ...` |
+| `rfork` | `KD3405` `opens a namespace with rfork, and the kernel can make a program wait there` |
 | A call of a function value | `KD3405` `calls through a function value, and that function can block: ...` |
 | A function that declares `/fs`, `/net`, `/proc` or `/rand` after `uses`, even if it does not use it | `KD3405` `declares /fs, and that access can block: ...` |
 
@@ -2598,7 +2600,7 @@ Such a program opens its tape before the seal applies, so a program without writ
 
 ### Limits of this version
 
-- `--tape` refuses `proc.exec`, because another program takes over, and `proc.fork` and `proc.try_wait`, because a tape cannot replay a second process. It also refuses `fs.mmap_ro` and `clock.sleep_ms`.
+- `--tape` refuses `proc.exec`, because another program takes over, and `proc.fork` and `proc.try_wait`, because a tape cannot replay a second process. It also refuses `rfork`, `fs.mmap_ro` and `clock.sleep_ms`.
 - `--tape` supports package builds. `kuda run`, `kuda test` and the [single-file driver](#choose-a-platform) do not accept it.
 - A child of `proc.spawn` writes to the terminal itself. Its exit status is on the tape and its output is not. `proc.run` returns the output to the program, so it replays in full.
 - The program always has a stack of 8 MiB, whatever `ulimit -s` says. The tape uses file descriptor 200, so `ulimit -n` must be higher than that.
@@ -3672,7 +3674,7 @@ It does these steps, and stops at the first one that fails:
 1. It runs the [verifier](#verify-the-bootstrap-in-isolation). Its first three builds use the grammar and the runtime sources of the checkout, the fourth uses the copy inside the rebuilt compiler. Builds two to four must be the same, byte for byte.
 2. It copies the sources, this manual, the Git revision and the compiler into a folder.
 3. It rebuilds the compiler from that folder and compares the bytes.
-4. It runs the test suites from that folder.
+4. It runs the test suites from that folder with `scripts/run_suites.kd`, several at the same time. Their output is in the folder `suites` of the output folder.
 5. It writes the archive and its SHA-256.
 
 With `qemu-aarch64` on the `PATH`, the tests also run arm64 programs. Without it, they only check the headers of the arm64 files.
@@ -4995,6 +4997,96 @@ This prints `the child ended with 7`.
 
 To start another program, use [`proc.start`](#child-processes).
 
+## Start a program in a private namespace
+
+On Linux, `rfork(1) { ... }` gives the programs that a block starts a view of the files of their own. In the block, `bind(from, to)` puts the folder or file `from` at the path `to`. Save this as `private.kd`:
+
+```kuda
+pkg main
+
+import std.plan9
+
+func main() -> !i32 uses /fs:rw, /proc:exec, /proc/ns:ctl {
+    fs.mkdir_all("work/tmp")?
+    let args: [2]str = ["-c", "echo one > /tmp/note; /bin/cat /tmp/note"]
+    rfork(plan9.RFNAMEG) {
+        bind("work/tmp", "/tmp")
+        return proc.spawn("/bin/sh", args[..])?
+    }
+}
+```
+
+`./bin/kuda run private.kd` prints `one`. The file is `work/tmp/note`, and the real `/tmp` has no `note`. So two programs that both write `/tmp/note` can run at the same time. `scripts/run_suites.kd` starts the test suites of the compiler this way.
+
+#### What the block does
+
+- **Which programs.** A binding counts from its statement to the end of the block, for each program that `proc.run`, `proc.spawn`, `proc.start` or `proc.start_pipes` starts. A function that the block calls can start the program. Everything that this program starts sees the same files.
+- **Your own program** keeps its view, and so does every other program.
+- **The end.** Every way out of the block removes its bindings: its end, `return`, `break`, `continue`, `?` and `fail`. A program that still runs keeps its view.
+- **Order.** The bindings are made in the order of the source, and `from` is read with the bindings before it. A block in a block adds its bindings to those of the outer one.
+- **Capability.** `rfork` needs `/proc/ns:ctl`, and the calls that start programs need `/proc:exec`. `/proc:ctl` grants both.
+
+| Statement | Flags |
+|---|---|
+| `rfork(1)` | 1 is a new namespace, `plan9.RFNAMEG`. The other flags of Plan 9 are refused |
+| `bind(from, to)`, `bind(from, to, 0)` | Read and write. 1, `plan9.MOUNT_REPL`, means the same |
+| `bind(from, to, 8)` | Read only, `plan9.MOUNT_READONLY`, also for the mounts below `from`. A write fails with error 30 |
+
+#### What the started program can do
+
+The program runs in a new user and mount namespace. It has the same user and group, and it reads and writes the same files as without the block, apart from the bindings.
+
+- It has no rights in the new namespace, so it cannot undo a binding.
+- `sudo` and other programs that change the user get no more rights.
+- Files of other users belong to `nobody` there.
+
+#### When a program does not start
+
+The kernel makes the bindings when a program starts. If one of them fails, the call fails with the error number, and the program does not run. It never runs without its bindings.
+
+| Error | Cause |
+|---|---|
+| 1 | The kernel gives this user no namespaces, for example in a changed root folder |
+| 2 | `from` or `to` does not exist. A binding makes no folder and no file |
+| 2, for the folder | The current folder is not there in the new view. Pass an absolute `cwd` to `proc.start`, or change the bindings |
+| 7 | More than 64 bindings in the open blocks, or more than 65,536 bytes of paths |
+| 20 | One of the two paths is a folder and the other one is a file |
+| 22 | A path is empty, has more than 4,095 bytes or holds a zero byte, or `to` is the root folder |
+| 28 | The limit in `/proc/sys/user/max_user_namespaces` is reached |
+| 38 | A read-only binding on a kernel before Linux 5.12 |
+| 95 | `proc.exec` in a function that the block calls. The new program would not see the bindings |
+
+#### Which view a path uses
+
+| Path | View |
+|---|---|
+| The program, and `cwd` of `proc.start` and `proc.start_pipes` | The new one |
+| The files for input, output and errors of `proc.start` | The one of your program |
+| `from` and `to` | The new one, with the bindings before this one. A relative path starts at the current folder of your program |
+| A path in a function that the block calls, such as `fs.open_ro(path)` | The one of your program. The compiler refuses this only in the block itself |
+| `net.listen("unix:/path")` | The one of your program |
+
+#### What the compiler refuses
+
+| Refused | Message |
+|---|---|
+| An `fs` call with a path in the block | `fs.open_ro in an rfork block: the bindings are only for the programs that the block starts, not for its own file calls. Do the file work before the block, or in the started program` |
+| `proc.exec` in the block | `proc.exec in an rfork block: the program that replaces this one does not see the bindings. Use proc.spawn or proc.start` |
+| `bind` without a block around it | `bind outside an rfork block: ...` |
+| `bind` in a closure | `bind in a closure: write it in the rfork block itself` |
+| Another flag, or one that is not a constant | `rfork with these flags: this compiler builds only rfork(1), a new namespace. ...` |
+| A program with `par`, `chan` or `alt` | `rfork in a program with tasks: another task could start a program while the block is open. par is at main.kd:5` |
+| `@realtime` code | `KD3405 tick is @realtime but opens a namespace with rfork, and the kernel can make a program wait there` |
+| `--tape` | `--tape cannot replay a program with rfork: a tape does not hold what the started programs see` |
+| `--seal` with rules for files | `--seal cannot build rfork with file rules: Landlock forbids every mount. Declare /fs:rw on main, or use --seal=seccomp` |
+| macOS, Windows, iOS and WebAssembly | `rfork on darwin/arm64: a private namespace needs Linux` |
+
+- Calls with an open file, such as `fs.read_fd`, `fs.write_fd` and `fs.close`, work in the block.
+- In a sealed program, the started program [inherits the seal](#programs-that-start-other-programs). It needs a list that covers its own calls.
+- `kuda verify` runs a `verify` block with `rfork` in [its own model](#check-a-verification-block), on every platform.
+- `mount` is not built.
+- The bindings were tested on Linux/amd64. `qemu-aarch64` cannot make a user namespace, so a call that starts a program fails there with error 22. Test a Linux/arm64 program with `rfork` on its own system.
+
 ## Size limits
 
 A package can hold up to 5,767,168 bytes of source. `check` and `build` count its files together, without the test files, and refuse a larger package without checking any of it:
@@ -5037,6 +5129,7 @@ The compiler counts the program with all imported packages. The message starts w
 | Functions | 32,768 |
 | Declarations | 32,768 |
 | Machine code and data | 16,777,216 bytes |
+| `rfork` blocks | 512 |
 | Calls in a program with `@realtime` | 131,071. A call inside an expanded function counts at each place where it is expanded |
 
 #### Memory
@@ -5512,6 +5605,7 @@ The language server and the agent server read standard input and have no tasks, 
 | Buffer of a channel | 1 to 256 items. The items are scalars |
 | `alt` | One arm, and it is a timeout: `alt { timeout(5ms) => {}, }` |
 | Descriptors of one `net.poll` | 256 |
+| Bindings in the open [`rfork` blocks](#start-a-program-in-a-private-namespace) | 64, with 65,536 bytes of paths |
 
 Tasks that wait to send to a channel take turns in the order of their arrival. Tasks that wait to receive have a queue of their own. A task that comes later cannot take the next item or the next free place from a task in the queue. This is no time limit: a waiting task goes on only when a thread runs it, and when another task sends an item or frees a place. With `--io=uring` the [order can differ](#what-else-differs-from-a-build-without-the-flag).
 

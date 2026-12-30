@@ -36,6 +36,7 @@ wrote 5 bytes
 | `/net`, `/net/tcp`, `/net/udp` | Connections and servers: `net.*` |
 | `/proc` | Other programs: `proc.*` |
 | `/proc/fork` | A copy of your own program: `proc.fork` and `proc.try_wait` |
+| `/proc/ns` | A private view of the files for the programs that you start: `rfork` |
 | `/io/stdin`, `/io/stdout`, `/io/stderr` | The three standard streams, each on its own |
 | `/clock` | The time and waiting: `clock.*` |
 | `/env` | Environment variables: `os.env` |
@@ -58,7 +59,7 @@ wrote 5 bytes
 | `stat` | Looking at names and sizes | |
 | `none` | Nothing | |
 
-`/proc:rw` does not allow starting a program: only `exec` and `ctl` do. `proc.fork` needs `ctl`, as `/proc/fork:ctl` or `/proc:ctl`. A word that is not a mode, such as `/fs:read`, is the error `KD4200`.
+`/proc:rw` does not allow starting a program: only `exec` and `ctl` do. `proc.fork` needs `ctl`, as `/proc/fork:ctl` or `/proc:ctl`, and `rfork` needs `/proc/ns:ctl` or `/proc:ctl`. A word that is not a mode, such as `/fs:read`, is the error `KD4200`.
 
 The functions of `fs` ask for `ro` when they only read and for `rw` when they change something. To test whether a file exists already needs `/fs:ro`.
 

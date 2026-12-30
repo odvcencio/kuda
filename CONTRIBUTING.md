@@ -38,6 +38,12 @@ Run these from the top folder of a checkout. `KUDA_BIN` must be an absolute path
    dist/kuda run scripts/test_kudac_cli.kd -- "$PWD/dist/kuda"
    ```
 
+   To run all suites of a release, start them together. Each one gets a private `/tmp`, so they do not disturb each other:
+
+   ```sh
+   dist/kuda run scripts/run_suites.kd -- "$PWD/dist/kuda" --out="$PWD/dist/suites"
+   ```
+
 5. Check the repository rules against the branch that you will merge into. The last line must start with `check_policy: PASS`.
 
    ```sh
@@ -52,6 +58,23 @@ KUDA_BIN="$PWD/dist/kuda" dist/kuda run build.kd -- bootstrap
 
 `kuda run build.kd -- help` lists the other tasks. [How the compiler builds itself](docs/SELF_HOSTING.md) explains the rebuild.
 
+### Run the suites together
+
+`scripts/run_suites.kd` prints one line for each suite, the first five `FAIL` lines of a suite that has some, and a last line with the total time. The status is 1 if a suite failed.
+
+```text
+suite test_kudac_cell: rc=0 pass=66 fail=0 in 2 s
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `<compiler>` | The compiler to test. It must have `rfork`, so it is newer than v0.20.0 |
+| `--jobs=N` | How many suites run at once. Without it: one for each processor, at most 8 |
+| `--out=<folder>` | A new folder for the output of each suite, `<folder>/<suite>.out`, and for its `/tmp`, `<folder>/tmp/<suite>`. Without it: a folder in `TMPDIR` or `/tmp`, which stays there |
+| names, such as `test_kudac_cli` | Run only these suites |
+
+The script needs user namespaces of the Linux kernel. If the kernel refuses them, the script says so and runs one suite after another. The list of the suites is in the script, and `scripts/package_selfhost_native.kd` uses the same list. When you add a suite, add its name there, and its file to the list in the packager.
+
 ### Which suite covers what
 
 | You changed | Start with |
@@ -62,7 +85,7 @@ KUDA_BIN="$PWD/dist/kuda" dist/kuda run build.kd -- bootstrap
 | The formatter | `test_kudac_fmt.kd` |
 | The editor and agent servers | `test_kudac_native_serve.kd` |
 | `std` modules | `test_kudac_stdlib.kd`, `test_kudac_collections.kd`, `test_kudac_tls.kd` |
-| Seals and the sandbox | `test_kudac_seal.kd`, `test_kudac_cell.kd` |
+| Seals, the sandbox and private namespaces | `test_kudac_seal.kd`, `test_kudac_cell.kd`, `test_kudac_namespace.kd` |
 | Tasks, channels and the network | `test_kudac_net_wakeup.kd`, `test_kudac_uring.kd` |
 | Another platform | `test_kudac_arm64.kd`, `test_kudac_darwin.kd`, `test_kudac_windows.kd` |
 
