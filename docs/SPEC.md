@@ -151,6 +151,7 @@ statement    = "let" var_spec | "var" var_spec | "return" [ expr ] | "fail" expr
              | "guard" expr "else" block | "defer" ( block | expr ) | "errdefer" ( block | expr )
              | "while" expr block | "for" [ name "," ] name "in" expr block
              | "break" | "continue" | "arena" name "(" expr ")" block
+             | "rfork" "(" expr ")" block | "bind" "(" expr "," expr [ "," expr ] ")"
              | "alt" "{" { alt_arm } "}" | expr "<-" expr
              | expr assign_op expr | expr | block ;
 expr         = "if" expr block "else" ( block | expr ) | "match" expr "{" { arm } "}"
@@ -163,7 +164,7 @@ func_param   = [ name ":" ] [ "mut" ] type ;
 tuple_type   = "(" type "," type { "," type } ")" ;
 ```
 
-The grammar also has forms that are not built yet: `module` as another word for `pkg`, `a.{x, y}` in an import path, `let ( ... )` groups inside a function, `for (a, b) in ...`, `extern "C"`, `rfork`, `mount` and `bind`.
+The grammar also has forms that are not built yet: `module` as another word for `pkg`, `a.{x, y}` in an import path, `let ( ... )` groups inside a function, `for (a, b) in ...`, `extern "C"` and `mount`. `rfork` and `bind` need Linux; see [section 4.2](#42-namespaces).
 
 **Functions.** Parameters cannot be assigned to, except when they are marked `mut` (`KD3005`). A function has at most 32 parameters. The program starts in `func main()`. Its result is the exit status:
 
@@ -578,9 +579,35 @@ The compiler does not find every missing entry in these rows. It checks `net` ca
 
 ### 4.2 Namespaces
 
-`rfork(flags) { ... }`, `mount(server, "/path", flags)` and `bind(from, to, flags)` change what a path means for one block. `cap Name at "/path" { file "data": rw u64, }` describes the files of a server, and `capability Name { ... }` its methods.
+`rfork(1) { ... }` gives the programs that a block starts a view of the files of their own. In the block, `bind(from, to)` puts the folder or file `from` at the path `to`:
 
-The native build has none of these yet. A `cap` declaration compiles, but the functions that open its files do not exist. Only the build of a single file for Linux has them; see [`NATIVE.md`](NATIVE.md). `kuda verify` runs a `verify` block with `rfork`, `mount` and simulated files and clocks; the [compiler manual](../kudac/standalone/README.md) describes that model.
+```kuda
+pkg main
+
+import std.plan9
+
+func main() -> !i32 uses /fs:rw, /proc:exec, /proc/ns:ctl {
+    fs.mkdir_all("work/tmp")?
+    let args: [2]str = ["-c", "echo one > /tmp/note"]
+    rfork(plan9.RFNAMEG) {
+        bind("work/tmp", "/tmp")
+        return proc.spawn("/bin/sh", args[..])?
+    }
+}
+```
+
+The shell writes the file `work/tmp/note`. The real `/tmp` does not change, and no other program sees the binding.
+
+- **Which programs.** A binding counts from its statement to the end of the block, for each program that `proc.run`, `proc.spawn`, `proc.start` or `proc.start_pipes` starts, also in a function that the block calls. Everything that such a program starts sees the same files. The binding does not change the view of the program with the block.
+- **The end.** Every way out of a block removes its bindings: its end, `return`, `break`, `continue`, `?` and `fail`. A block in a block adds to the bindings of the outer one.
+- **Flags.** `rfork` takes 1, which `std.plan9` calls `RFNAMEG`. `bind` takes 0 for read and write, which is the default, or 8 for read only, which is `plan9.MOUNT_READONLY`.
+- **Errors.** The kernel makes the bindings when a program starts. If it refuses, the call fails with the error of the kernel, and the program does not start.
+- **Capability.** `rfork` needs `/proc/ns:ctl`, and a call that starts a program needs `/proc:exec`.
+- **Refused.** The compiler refuses an `fs` call with a path in the block, because that call does not see the bindings. It refuses `rfork` in a program with `par`, `chan` or `alt`, in `@realtime` code, with `--tape`, and for every platform but Linux. The [compiler manual](../kudac/standalone/README.md#start-a-program-in-a-private-namespace) lists the limits.
+
+`mount(server, "/path", flags)` puts a server at a path. `cap Name at "/path" { file "data": rw u64, }` describes the files of a server, and `capability Name { ... }` its methods.
+
+The native build has none of these three yet. A `cap` declaration compiles, but the functions that open its files do not exist. Only the build of a single file for Linux has them; see [`NATIVE.md`](NATIVE.md). `kuda verify` runs a `verify` block with `rfork`, `mount` and simulated files and clocks; the [compiler manual](../kudac/standalone/README.md) describes that model.
 
 To limit a finished program, build it with `--seal` and start it with `kuda cell-run`. `--seal` writes the list of allowed system calls into the program, and the Linux kernel stops any other call. The manual describes both, with their limits.
 
@@ -1034,6 +1061,7 @@ These calls need no import. The table names the weakest row of `main` that allow
 | `proc.exec(str, []str) -> !void`, `proc.spawn(str, []str) -> !i32`, `proc.kill(pid, signal) -> !void` | `/proc:exec` |
 | `proc.start(str, []str, []str, str, str, str, str) -> !i32`, `proc.wait_nb(i32, &mut i32) -> !bool` | `/proc:exec` |
 | `proc.fork() -> !i32`, `proc.try_wait(i32) -> !i32` | `/proc/fork:ctl` |
+| the statement `rfork(1) { ... }` with its `bind(str, str, flags)` | `/proc/ns:ctl` |
 | `disk.set_write_budget(u64)`, `disk.bytes_written() -> u64` | none |
 | `storage.copy([]mut T, []T) -> usize`, `storage.select_bank(bool)` | none |
 

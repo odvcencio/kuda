@@ -355,8 +355,11 @@ Each suite is a program in `scripts/`. Its first comment says what it tests and 
 | MIR | `test_kudac_mir.kd` |
 | Facts, `@realtime`, `@constant_time`, profiles | `test_kudac_facts.kd`, `test_kudac_realtime.kd`, `test_kudac_constant_time.kd`, `test_kudac_pprof.kd` |
 | Seal and sandbox | `test_kudac_seal.kd`, `test_kudac_cell.kd` |
+| Private namespaces (`rfork`, `bind`) | `test_kudac_namespace.kd` |
 | Tape | `test_kudac_tape.kd`, `test_kudac_where.kd`, `test_kudac_tape_cross.kd` |
 | Scheduler and network | `test_kudac_net_wakeup.kd`, `test_kudac_uring.kd` |
 | Libraries | `test_kudac_stdlib.kd`, `test_kudac_collections.kd`, `test_kudac_space.kd`, `test_kudac_tls.kd`, `test_kudac_archive.kd`, `test_kudac_font.kd`, `test_kudac_math3d.kd`, `test_kudac_pqc.kd`, `test_stdlib_ergonomics.kd`, `test_stdlib_url_http_mode.kd` |
+
+`kuda run scripts/run_suites.kd -- <path-to-kuda>` runs the suites of a release at the same time. The list is in that script. Name one or more suites after the compiler to run only those.
 
 `kuda run scripts/check_policy.kd` checks that a branch adds no Go file, no Makefile and no shell script. It needs a Git checkout with `origin/main`.
