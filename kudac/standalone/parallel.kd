@@ -362,9 +362,7 @@ func networkFunction(f: usize, name: str) {
 }
 
 func parallelBlock() {
-    if insideBranch {
-        errorAt(pos - 1, "a parallel group inside a parallel branch (put it in a separate function)")
-    }
+    let outerBranch = insideBranch
     noteWait(ParallelWait)
     // A branch reaches the locals of this function through rbp.
     parentFrame = true
@@ -375,13 +373,13 @@ func parallelBlock() {
         if takeSym(SymSemi) {
             continue
         }
-        let p = slot(24)
+        let p = slot(40)
         if arm64 {
             arm(0xaa1d03e0)
         } else {
             raw(b"\x48\x89\xe8")
         }
-        save(p)
+        save(p - 8)
         if !arm64 && !windows {
             byte(184)
         }
@@ -394,14 +392,45 @@ func parallelBlock() {
         } else {
             int32(0)
         }
-        save(p - 8)
-        loadLimit()
         save(p - 16)
+        loadLimit()
+        save(p - 24)
+        imm(0)
+        save(p - 32)
         // The first call of the branch itself can stop a replay at its line.
         callToken = pos + PlaceSilent
         rawCall(routine(netNS, "Spawn"), p)
         callToken = 0
-        let skip = jump(0)
+        loadValue(Bool)
+        test()
+        let spawned = jump(5)
+        // All fiber slots are busy: run this branch inline without holding the lock.
+        scheduler("release")
+        if !arm64 && !windows {
+            byte(184)
+        }
+        var retAt = pc
+        if arm64 {
+            arm(0)
+            arm(0)
+        } else if windows {
+            retAt = windowsBranch()
+        } else {
+            int32(0)
+        }
+        save(p - 32)
+        let toBranch = jump(0)
+        let inlineAfter = pc
+        if arm64 {
+            branchAddress(retAt)
+        } else if windows {
+            patch(retAt, inlineAfter - retAt - 4, 4)
+        } else {
+            patch(retAt, Base + inlineAfter, 4)
+        }
+        scheduler("acquire")
+        let afterInline = jump(0)
+        fix(toBranch, pc)
         if arm64 {
             branchAddress(at)
         } else if windows {
@@ -421,31 +450,686 @@ func parallelBlock() {
         if before > peak {
             peak = before
         }
-        insideBranch = false
+        insideBranch = outerBranch
+        drop()
+        loadWord(0, inFrame(p - 32))
+        test()
+        let doDone = jump(4)
+        if arm64 {
+            arm(0xd61f0000) // br x0
+        } else {
+            raw(b"\xff\xe0") // jmp rax
+        }
+        here(doDone)
         callToken = pos - 1 + PlaceSilent
         scheduler("Done")
         callToken = 0
         branch(0, trapPC)
-        here(skip)
+        here(spawned)
+        here(afterInline)
     }
+    insideBranch = outerBranch
     scheduler("Join")
 }
 
-func timeoutBlock() {
-    noteWait(TimeoutWait)
-    needSym(SymLBrace)
-    if !is("timeout") {
-        problem("an alt arm other than timeout")
+func parLoadCmp(aSlot: usize, bSlot: usize) {
+    drop()
+    loadWord(0, inFrame(aSlot))
+    arith(7, 0, loaded(inFrame(bSlot), U64), true)
+}
+
+func parLoadCmpImm(aSlot: usize, n: usize) {
+    drop()
+    compareNumber(inFrame(aSlot), n, 8)
+}
+
+func parAddSlot(dstSlot: usize, aSlot: usize, bSlot: usize) {
+    drop()
+    loadWord(0, inFrame(aSlot))
+    arith(0, 0, loaded(inFrame(bSlot), U64), true)
+    save(dstSlot)
+}
+
+func parSubSlot(dstSlot: usize, aSlot: usize, bSlot: usize) {
+    drop()
+    loadWord(0, inFrame(aSlot))
+    arith(5, 0, loaded(inFrame(bSlot), U64), true)
+    save(dstSlot)
+}
+
+func parAddImm(dstSlot: usize, aSlot: usize, n: usize) {
+    drop()
+    loadWord(0, inFrame(aSlot))
+    arith(0, 0, constant(n), true)
+    save(dstSlot)
+}
+
+func parSubImm(dstSlot: usize, aSlot: usize, n: usize) {
+    drop()
+    loadWord(0, inFrame(aSlot))
+    arith(5, 0, constant(n), true)
+    save(dstSlot)
+}
+
+func parDivMod(spanSlot: usize, divisor: usize, qSlot: usize, rSlot: usize) {
+    drop()
+    if arm64 {
+        loadWord(0, inFrame(spanSlot))
+        immediate(1, divisor)
+        arm(0x9ac10802) // udiv x2, x0, x1
+        arm(0xaa0203e0) // mov x0, x2
+        save(qSlot)
+        loadWord(0, inFrame(spanSlot))
+        loadWord(2, inFrame(qSlot))
+        immediate(1, divisor)
+        arm(0x9b018040) // msub x0, x2, x1, x0
+        save(rSlot)
+    } else {
+        loadWord(0, inFrame(spanSlot))
+        raw(b"\x31\xd2") // xor edx, edx
+        immediate(1, divisor)
+        raw(b"\x48\xf7\xf1") // div rcx
+        save(qSlot)
+        raw(b"\x48\x89\xd0") // mov rax, rdx
+        save(rSlot)
     }
-    need("timeout")
-    needSym(SymLParen)
-    plainValue(U64)
-    needSym(SymRParen)
-    rawCall(routine(netNS, "Pause"), spill())
-    needSym(SymFatArrow)
+}
+
+func emitParLoopCounted(varTok: usize, indexType: usize, bodyTok: usize, startSlot: usize, lenSlot: usize) {
+    let iSlot = slot(7)
+    let remSlot = slot(7)
+    drop()
+    loadWord(0, inFrame(startSlot))
+    save(iSlot)
+    loadWord(0, inFrame(lenSlot))
+    save(remSlot)
+    let savedLocals = locals
+    bindHome(varTok, indexType, iSlot, 0)
+    let savedLoopBase = exitCount
+    loopClean[loopDepth] = ndef
+    loopSource[loopDepth] = 0
+    loopDepth += 1
+    let loopTop = label()
+    pos = bodyTok
+    let led = openStatement()
     body()
-    takeSym(SymComma)
-    needSym(SymRBrace)
+    closeStatement(led)
+    let stepPC = label()
+    var j = savedLoopBase
+    while j < exitCount {
+        if continueAt[j] {
+            fix(exits[j], stepPC)
+        }
+        j += 1
+    }
+    parSubImm(remSlot, remSlot, 1)
+    parLoadCmpImm(remSlot, 0)
+    let exitZero = jump(4)
+    parAddImm(iSlot, iSlot, 1)
+    branch(0, loopTop)
+    here(exitZero)
+    j = savedLoopBase
+    while j < exitCount {
+        if !continueAt[j] {
+            errorAt(varTok, "KD3007 break cannot exit a parallel loop")
+        }
+        j += 1
+    }
+    exitCount = savedLoopBase
+    loopDepth -= 1
+    forget(savedLocals)
+}
+
+func emitParLoopInclusive(varTok: usize, indexType: usize, bodyTok: usize, loSlot: usize, hiSlot: usize) {
+    let iSlot = slot(7)
+    drop()
+    loadWord(0, inFrame(loSlot))
+    save(iSlot)
+    let savedLocals = locals
+    bindHome(varTok, indexType, iSlot, 0)
+    let savedLoopBase = exitCount
+    loopClean[loopDepth] = ndef
+    loopSource[loopDepth] = 0
+    loopDepth += 1
+    let loopTop = label()
+    pos = bodyTok
+    let led = openStatement()
+    body()
+    closeStatement(led)
+    let stepPC = label()
+    var j = savedLoopBase
+    while j < exitCount {
+        if continueAt[j] {
+            fix(exits[j], stepPC)
+        }
+        j += 1
+    }
+    parLoadCmp(iSlot, hiSlot)
+    let atEnd = jump(4)
+    parAddImm(iSlot, iSlot, 1)
+    branch(0, loopTop)
+    here(atEnd)
+    j = savedLoopBase
+    while j < exitCount {
+        if !continueAt[j] {
+            errorAt(varTok, "KD3007 break cannot exit a parallel loop")
+        }
+        j += 1
+    }
+    exitCount = savedLoopBase
+    loopDepth -= 1
+    forget(savedLocals)
+}
+
+func parallelFor() {
+    let outerBranch = insideBranch
+    noteWait(ParallelWait)
+    parentFrame = true
+    let varTok = pos
+    ident()
+    needSym(SymIn)
+    let loAt = pos
+    let loType = value(if isSym(SymMinus) {
+        I64
+    } else {
+        U64
+    })
+    if !integer(loType) || loType == Bool {
+        typeError(loAt, "an integer range bound", loType)
+    }
+    let zeroStart = pos == loAt + 1 && tokens[loAt].word == "0"
+    coerce(loType, if signed(loType) {
+        I64
+    } else {
+        U64
+    })
+    let loSlot = slot(7)
+    save(loSlot)
+    let inclusive = takeSym(SymDotDotEq)
+    if !inclusive {
+        needSym(SymDotDot)
+    }
+    let hiAt = pos
+    let hiType = value(if isSym(SymMinus) {
+        I64
+    } else {
+        loType
+    })
+    if !integer(hiType) || hiType == Bool {
+        typeError(hiAt, "an integer range bound", hiType)
+    }
+    let useSigned = signed(loType) || (zeroStart && signed(hiType))
+    if useSigned != signed(hiType) {
+        errorAt(hiAt, "KD2402 parallel range bounds must agree on signedness")
+    }
+    let indexType = if useSigned {
+        I64
+    } else {
+        U64
+    }
+    coerce(hiType, indexType)
+    let hiSlot = slot(7)
+    save(hiSlot)
+    if !isSym(SymLBrace) {
+        syntax()
+    }
+    let bodyTok = pos
+    let bodyEnd = tokens[bodyTok].mate
+    dropAssigned(bodyTok, bodyEnd)
+    // Compare endpoints in their signed domain. The remaining distance
+    // and each chunk length are unsigned, even across zero.
+    let emptyCond = condition(if inclusive {
+        ">"
+    } else {
+        ">="
+    }, useSigned)
+    parLoadCmp(loSlot, hiSlot)
+    let emptyJump = jump(emptyCond)
+    var workers = threads
+    if workers > 64 {
+        workers = 64
+    }
+    let limit = decls[funcs[currentFn].decl].threadLimit
+    if limit != 0 && workers > limit {
+        errorAt(varTok, "KD3006 parallel loop exceeds @budget(threads)")
+    }
+    if taping || workers <= 1 {
+        let beforeFacts = holdFacts()
+        insideBranch = true
+        if inclusive {
+            emitParLoopInclusive(varTok, indexType, bodyTok, loSlot, hiSlot)
+        } else {
+            let lenSlot = slot(7)
+            parSubSlot(lenSlot, hiSlot, loSlot)
+            emitParLoopCounted(varTok, indexType, bodyTok, loSlot, lenSlot)
+        }
+        insideBranch = outerBranch
+        returnFacts(beforeFacts)
+        releaseFacts(beforeFacts)
+        here(emptyJump)
+        pos = bodyEnd + 1
+        return
+    }
+    let spanSlot = slot(7)
+    let qSlot = slot(7)
+    let rSlot = slot(7)
+    parSubSlot(spanSlot, hiSlot, loSlot)
+    parDivMod(spanSlot, workers, qSlot, rSlot)
+    if inclusive {
+        parAddImm(rSlot, rSlot, 1)
+        parLoadCmpImm(rSlot, workers)
+        let noCarry = jump(5)
+        parAddImm(qSlot, qSlot, 1)
+        imm(0)
+        save(rSlot)
+        here(noCarry)
+    }
+    parLoadCmpImm(qSlot, 0)
+    let multi1 = jump(5)
+    parLoadCmpImm(rSlot, 1)
+    let multi2 = jump(5)
+    let singleFacts = holdFacts()
+    let oneSlot = slot(7)
+    imm(1)
+    save(oneSlot)
+    insideBranch = true
+    emitParLoopCounted(varTok, indexType, bodyTok, loSlot, oneSlot)
+    insideBranch = outerBranch
+    returnFacts(singleFacts)
+    releaseFacts(singleFacts)
+    let afterOne = jump(0)
+    here(multi1)
+    here(multi2)
+    let curSlot = slot(7)
+    drop()
+    loadWord(0, inFrame(loSlot))
+    save(curSlot)
+    var startSlots: [64]usize
+    var lenSlots: [64]usize
+    for w in 0..workers {
+        startSlots[w] = slot(7)
+        lenSlots[w] = slot(7)
+        drop()
+        loadWord(0, inFrame(curSlot))
+        save(startSlots[w])
+        parLoadCmpImm(rSlot, w)
+        let noExtra = jump(6)
+        parAddImm(lenSlots[w], qSlot, 1)
+        let lenDone = jump(0)
+        here(noExtra)
+        drop()
+        loadWord(0, inFrame(qSlot))
+        save(lenSlots[w])
+        here(lenDone)
+        parAddSlot(curSlot, curSlot, lenSlots[w])
+    }
+    scheduler("acquire")
+    let beforeFacts = holdFacts()
+    for w in 0..workers {
+        returnFacts(beforeFacts)
+        parLoadCmpImm(lenSlots[w], 0)
+        let skipEmpty = jump(4)
+        let p = slot(40)
+        if arm64 {
+            arm(0xaa1d03e0)
+        } else {
+            raw(b"\x48\x89\xe8")
+        }
+        save(p - 8)
+        if !arm64 && !windows {
+            byte(184)
+        }
+        var at = pc
+        if arm64 {
+            arm(0)
+            arm(0)
+        } else if windows {
+            at = windowsBranch()
+        } else {
+            int32(0)
+        }
+        save(p - 16)
+        loadLimit()
+        save(p - 24)
+        imm(0)
+        save(p - 32)
+        callToken = bodyTok + PlaceSilent
+        rawCall(routine(netNS, "Spawn"), p)
+        callToken = 0
+        loadValue(Bool)
+        test()
+        let spawned = jump(5)
+        // All fiber slots are busy: run this chunk inline without holding the lock.
+        scheduler("release")
+        if !arm64 && !windows {
+            byte(184)
+        }
+        var retAt = pc
+        if arm64 {
+            arm(0)
+            arm(0)
+        } else if windows {
+            retAt = windowsBranch()
+        } else {
+            int32(0)
+        }
+        save(p - 32)
+        let toBranch = jump(0)
+        let inlineAfter = pc
+        if arm64 {
+            branchAddress(retAt)
+        } else if windows {
+            patch(retAt, inlineAfter - retAt - 4, 4)
+        } else {
+            patch(retAt, Base + inlineAfter, 4)
+        }
+        scheduler("acquire")
+        let afterInline = jump(0)
+        fix(toBranch, pc)
+        if arm64 {
+            branchAddress(at)
+        } else if windows {
+            patch(at, pc - at - 4, 4)
+        } else {
+            patch(at, Base + pc, 4)
+        }
+        insideBranch = true
+        let beforePeak = peak
+        peak = frame
+        emitParLoopCounted(varTok, indexType, bodyTok, startSlots[w], lenSlots[w])
+        frame = peak
+        if beforePeak > peak {
+            peak = beforePeak
+        }
+        insideBranch = outerBranch
+        drop()
+        loadWord(0, inFrame(p - 32))
+        test()
+        let doDone = jump(4)
+        if arm64 {
+            arm(0xd61f0000) // br x0
+        } else {
+            raw(b"\xff\xe0") // jmp rax
+        }
+        here(doDone)
+        callToken = bodyEnd + PlaceSilent
+        scheduler("Done")
+        callToken = 0
+        branch(0, trapPC)
+        here(spawned)
+        here(afterInline)
+        here(skipEmpty)
+    }
+    insideBranch = outerBranch
+    returnFacts(beforeFacts)
+    releaseFacts(beforeFacts)
+    scheduler("Join")
+    here(afterOne)
+    here(emptyJump)
+    pos = bodyEnd + 1
+}
+
+func packChanVal(t: usize) {
+    if !block(t) {
+        return
+    }
+    let sz = types[t].size
+    if sz == 0 {
+        imm(0)
+        return
+    }
+    let src = spill()
+    let buf = slot(7)
+    clear(buf, 8)
+    reload(src)
+    store(inFrame(buf), t)
+    loadWord(0, inFrame(buf))
+    place = false
+}
+
+func timeoutBlock() {
+    needSym(SymLBrace)
+    if is("timeout") && tokenSym[pos + 1] == SymLParen {
+        let closeParen = tokens[pos + 1].mate
+        if tokenSym[closeParen + 1] == SymFatArrow && tokenSym[closeParen + 2] == SymLBrace {
+            let closeBrace = tokens[closeParen + 2].mate
+            var after = closeBrace + 1
+            if tokenSym[after] == SymComma || tokenSym[after] == SymSemi {
+                after += 1
+            }
+            if tokenSym[after] == SymRBrace {
+                noteWait(TimeoutWait)
+                need("timeout")
+                needSym(SymLParen)
+                plainValue(U64)
+                needSym(SymRParen)
+                rawCall(routine(netNS, "Pause"), spill())
+                needSym(SymFatArrow)
+                body()
+                takeSym(SymComma)
+                takeSym(SymSemi)
+                needSym(SymRBrace)
+                return
+            }
+        }
+    }
+    let opsSlot = slot(16 * 24)
+    var armBind: [16]usize
+    var armElem: [16]usize
+    var armBody: [16]usize
+    var nChan: usize = 0
+    var hasTimeout = false
+    var timeoutSlot: usize = 0
+    var timeoutBody: usize = 0
+    var hasDefault = false
+    var defaultBody: usize = 0
+    while !takeSym(SymRBrace) {
+        if takeSym(SymSemi) || takeSym(SymComma) {
+            continue
+        }
+        if takeSym(SymUnderscore) {
+            if hasDefault {
+                errorAt(pos - 1, "duplicate default arm in alt")
+            }
+            hasDefault = true
+            needSym(SymFatArrow)
+            if !isSym(SymLBrace) {
+                syntax()
+            }
+            defaultBody = pos
+            skipGroup()
+            takeSym(SymComma)
+            continue
+        }
+        if is("timeout") && tokenSym[pos + 1] == SymLParen {
+            if hasTimeout {
+                errorAt(pos, "duplicate timeout arm in alt")
+            }
+            hasTimeout = true
+            need("timeout")
+            needSym(SymLParen)
+            let dt = plainValue(U64)
+            coerce(dt, U64)
+            timeoutSlot = slot(7)
+            save(timeoutSlot)
+            needSym(SymRParen)
+            needSym(SymFatArrow)
+            if !isSym(SymLBrace) {
+                syntax()
+            }
+            timeoutBody = pos
+            skipGroup()
+            takeSym(SymComma)
+            continue
+        }
+        if nChan >= 16 {
+            errorAt(pos, "alt with more than 16 channel arms")
+        }
+        let opBase = opsSlot - nChan * 24
+        if (tokens[pos].kind == 1 || tokenSym[pos] == SymUnderscore) && tokenSym[pos + 1] == SymColon && tokenSym[pos + 2] == SymEq && tokenSym[pos + 3] == SymLArrow {
+            var bindTok: usize = pos
+            if tokenSym[pos] == SymUnderscore {
+                bindTok = 0
+            }
+            armBind[nChan] = bindTok
+            pos += 4
+            let ct = expr(0, 13)
+            if types[ct].kind != Channel {
+                typeError(pos - 1, "a channel", ct)
+            }
+            armElem[nChan] = types[ct].elem
+            loadValue(ct)
+            save(opBase - 8)
+            imm(0)
+            save(opBase)
+            imm(0)
+            save(opBase - 16)
+        } else if takeSym(SymLArrow) {
+            armBind[nChan] = 0
+            let ct = expr(0, 13)
+            if types[ct].kind != Channel {
+                typeError(pos - 1, "a channel", ct)
+            }
+            armElem[nChan] = types[ct].elem
+            loadValue(ct)
+            save(opBase - 8)
+            imm(0)
+            save(opBase)
+            imm(0)
+            save(opBase - 16)
+        } else {
+            armBind[nChan] = 0
+            let ct = expr(0, 1)
+            if types[ct].kind != Channel {
+                typeError(pos - 1, "a channel", ct)
+            }
+            loadValue(ct)
+            save(opBase - 8)
+            needSym(SymLArrow)
+            let elem = types[ct].elem
+            armElem[nChan] = elem
+            let actual = value(elem)
+            coerce(actual, elem)
+            packChanVal(elem)
+            save(opBase - 16)
+            imm(1)
+            save(opBase)
+        }
+        needSym(SymFatArrow)
+        if !isSym(SymLBrace) {
+            syntax()
+        }
+        armBody[nChan] = pos
+        skipGroup()
+        takeSym(SymComma)
+        nChan += 1
+    }
+    let afterAlt = pos
+    if nChan == 0 && !hasTimeout && !hasDefault {
+        errorAt(pos - 1, "empty alt block")
+    }
+    if nChan > 0 {
+        noteWait(ChannelWait)
+    }
+    if hasTimeout {
+        noteWait(TimeoutWait)
+    }
+    if nChan == 0 && !hasTimeout && hasDefault {
+        pos = defaultBody
+        body()
+        pos = afterAlt
+        return
+    }
+    let hasDefSlot = slot(7)
+    if hasDefault {
+        imm(1)
+    } else {
+        imm(0)
+    }
+    save(hasDefSlot)
+    let deadlineSlot = slot(7)
+    imm(0)
+    save(deadlineSlot)
+    if hasTimeout && !hasDefault {
+        parLoadCmpImm(timeoutSlot, 0)
+        let zeroWait = jump(4)
+        let tp = slot(8)
+        rawCall(routine(netNS, "ticks"), tp)
+        loadValue(U64)
+        let nowSlot = slot(7)
+        save(nowSlot)
+        parAddSlot(deadlineSlot, nowSlot, timeoutSlot)
+        parLoadCmp(deadlineSlot, nowSlot)
+        let noWrap = jump(3)
+        imm(0xffffffffffffffff)
+        save(deadlineSlot)
+        here(noWrap)
+        let timeoutReady = jump(0)
+        here(zeroWait)
+        imm(1)
+        save(hasDefSlot)
+        here(timeoutReady)
+    }
+    let cp = slot(40)
+    addr(opsSlot)
+    save(cp - 8)
+    imm(nChan)
+    save(cp - 16)
+    drop()
+    loadWord(0, inFrame(hasDefSlot))
+    save(cp - 24)
+    drop()
+    loadWord(0, inFrame(deadlineSlot))
+    save(cp - 32)
+    rawCall(routine(netNS, "AltWait"), cp)
+    loadValue(U64)
+    let winnerSlot = slot(7)
+    save(winnerSlot)
+    let beforeFacts = holdFacts()
+    var done: usize = 0
+    for k in 0..nChan {
+        parLoadCmpImm(winnerSlot, k)
+        let skip = jump(5)
+        let scope = locals
+        returnFacts(beforeFacts)
+        if armBind[k] != 0 {
+            let elem = armElem[k]
+            if block(elem) {
+                addr(opsSlot - k * 24 - 16)
+                place = false
+                let off = home(armBind[k], elem)
+                store(placeOf(off, elem, 0), elem)
+                bindHome(armBind[k], elem, off, lastHome)
+            } else {
+                pend = inFrame(opsSlot - k * 24 - 16)
+                place = true
+                loadValue(elem)
+                let off = home(armBind[k], elem)
+                store(placeOf(off, elem, 0), elem)
+                bindHome(armBind[k], elem, off, lastHome)
+            }
+        }
+        pos = armBody[k]
+        body()
+        forget(scope)
+        if reached() {
+            done = joined(done, jump(0))
+        }
+        here(skip)
+    }
+    if hasDefault {
+        returnFacts(beforeFacts)
+        pos = defaultBody
+        body()
+    } else if hasTimeout {
+        returnFacts(beforeFacts)
+        pos = timeoutBody
+        body()
+    }
+    here(done)
+    returnFacts(beforeFacts)
+    releaseFacts(beforeFacts)
+    pos = afterAlt
 }
 
 func channelRead() -> usize {
@@ -465,31 +1149,69 @@ func channelRead() -> usize {
     if tracingProtocol != 0 {
         protocolChannel(input, true)
     }
-    return types[t].elem
+    let elem = types[t].elem
+    if block(elem) {
+        place = false
+    }
+    return elem
 }
 
 func channelMake() -> usize {
     noteWait(ChannelWait)
     needSym(SymLT)
     let t = readType()
-    if block(t) || t == Void {
+    requireCopyable(pos - 1, t)
+    if types[t].size > 8 || t == Void {
         errorAt(pos - 1, join("a channel of ", typeName(t), " values"))
     }
     needSym(SymGT)
     needSym(SymLParen)
-    if tokens[pos].kind != 2 {
-        problem("a channel with a computed size")
+    if tokens[pos].kind == 2 && tokenSym[pos + 1] == SymRParen {
+        let n = number(word())
+        if n < 1 || n > 256 {
+            problem("a channel size outside 1..256")
+        }
+        pos += 1
+        needSym(SymRParen)
+        let p = slot(24 + 8 * 256)
+        clear(p, 24)
+        imm(n)
+        save(p)
+        addr(p)
+        place = false
+        return compound(Channel, t, 0)
     }
-    let n = number(word())
-    if n < 1 || n > 256 {
-        problem("a channel size outside 1..256")
+    let at = pos
+    let capTy = value(U64)
+    if !integer(capTy) {
+        typeError(at, "an integer", capTy)
     }
-    pos += 1
     needSym(SymRParen)
+    if pend.kind == Number {
+        let n = pend.index
+        if n < 1 || n > 256 {
+            problem("a channel size outside 1..256")
+        }
+        drop()
+        let p = slot(24 + 8 * 256)
+        clear(p, 24)
+        imm(n)
+        save(p)
+        addr(p)
+        place = false
+        return compound(Channel, t, 0)
+    }
+    coerce(capTy, U64)
+    let capReg = spill()
     let p = slot(24 + 8 * 256)
     clear(p, 24)
-    imm(n)
+    reload(capReg)
     save(p)
+    // Reject n < 1 or n > 256 (unsigned compare catches negative signed values too).
+    compareNumber(inFrame(p), 1, 8)
+    trapIf(2, IndexFault, at)
+    compareNumber(inFrame(p), 256, 8)
+    trapIf(7, IndexFault, at)
     addr(p)
     place = false
     return compound(Channel, t, 0)
@@ -506,6 +1228,7 @@ func channelWrite(t: usize) {
     let elem = types[t].elem
     let actual = value(elem)
     coerce(actual, elem)
+    packChanVal(elem)
     save(p - 8)
     rawCall(routine(netNS, "Send"), p)
 }

@@ -1,0 +1,351 @@
+#!/usr/bin/env -S kuda run
+
+// Rich enum payload patterns and OR-alternatives with bound names in the
+// standalone compiler, tested under both default SSA MIR (0 fell back) and
+// --direct, plus --mir=verify.
+//
+// Note: unary `-` literals inside patterns (e.g. `.Circle(-1)`) and
+// `field: pat` inside struct variant patterns (e.g. `.Rect { w: 4, h }`)
+// require grammar productions not yet in the frozen `grammar/kuda.rules`;
+// negative values are covered here via `const Neg: i64 = -1`.
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func contains(s: str, part: str) -> bool {
+    var i: usize = 0
+    while i + part.len <= s.len {
+        if s[i..i + part.len] == part {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func save(file: str, data: str) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func check(source: str) -> i32 uses /proc:exec {
+    let args: [5]str = ["-i", "PATH=", compiler, "check", source]
+    return run("/usr/bin/env", args)
+}
+
+func buildWith(flag: str, out: str, source: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    fs.unlink(out)
+    if flag == "" {
+        let args: [7]str = ["-i", "PATH=", compiler, "build", "-o", out, source]
+        if run("/usr/bin/env", args) == 0 && fs.exists(out) {
+            return true
+        }
+    } else {
+        let args: [8]str = ["-i", "PATH=", compiler, "build", flag, "-o", out, source]
+        if run("/usr/bin/env", args) == 0 && fs.exists(out) {
+            return true
+        }
+    }
+    eprintln("FAIL building with [{}]: [{}]", flag, text())
+    return false
+}
+
+func prints(name: str, source: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let src = path("program.kd")
+    if !save(src, source) {
+        return false
+    }
+    if check(src) != 0 {
+        eprintln("FAIL checking {}: [{}]", name, text())
+        return false
+    }
+    let out = path("program")
+    let empty: [0]str = []
+    // Default SSA MIR with count check (must have 0 fell back).
+    if !buildWith("--mir=count", out, src) {
+        return false
+    }
+    if !contains(text(), "0 fell back") {
+        eprintln("FAIL {} MIR fallback detected: [{}]", name, text())
+        return false
+    }
+    let rcMir = run(out, empty[..])
+    if rcMir != 0 || text() != want {
+        eprintln("FAIL {} (MIR): status {}, out [{}], want [{}]", name, rcMir, text(), want)
+        return false
+    }
+    // Verify SSA MIR invariants.
+    if !buildWith("--mir=verify", out, src) {
+        return false
+    }
+    // Direct backend parity.
+    if !buildWith("--direct", out, src) {
+        return false
+    }
+    let rcDir = run(out, empty[..])
+    if rcDir != 0 || text() != want {
+        eprintln("FAIL {} (--direct): status {}, out [{}], want [{}]", name, rcDir, text(), want)
+        return false
+    }
+    println("PASS {}", name)
+    return true
+}
+
+func refused(name: str, source: str, code: str, reason: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let src = path("program.kd")
+    if !save(src, source) {
+        return false
+    }
+    let cr = check(src)
+    if cr != 1 || !contains(text(), code) || !contains(text(), reason) {
+        eprintln("FAIL {} (check): rc={}, expected [{}] [{}], got [{}]", name, cr, code, reason, text())
+        return false
+    }
+    let out = path("program")
+    fs.unlink(out)
+    let args: [7]str = ["-i", "PATH=", compiler, "build", "-o", out, src]
+    let br = run("/usr/bin/env", args)
+    if br <= 0 || !contains(text(), code) || !contains(text(), reason) || fs.exists(out) {
+        eprintln("FAIL {} (build): rc={}, expected [{}] [{}], got [{}]", name, br, code, reason, text())
+        return false
+    }
+    println("PASS refused {}", name)
+    return true
+}
+
+func valuePatterns() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("int, negative const, bool, str, bytes, const, enum-tag, float, and nested payload patterns", """
+        pkg main
+
+        const Target: i64 = 42
+
+        const NegOne: i64 = -1
+
+        enum Color { Red, Green, Blue }
+
+        enum Inner { Empty, Val(i64), Pair(i64, i64) }
+
+        enum Outer { None, Wrap(Inner), Direct(i64) }
+
+        enum Item {
+            Num(i64),
+            Flag(bool),
+            Text(str),
+            Raw([]u8),
+            Tone(Color),
+            Ratio(f64),
+            Both(i64, i64),
+        }
+
+        func classify(it: Item) -> i64 {
+            return match it {
+                Item.Num(4) => 10,
+                Item.Num(NegOne) => 11,
+                Item.Num(Target) => 12,
+                Item.Num(n) => 100 + n,
+                Item.Flag(true) => 20,
+                Item.Flag(false) => 21,
+                Item.Flag(_) => 22,
+                Item.Text("hi") => 30,
+                Item.Text("bye") => 31,
+                Item.Text(s) => 300 + s.len as i64,
+                Item.Raw(b"ok") => 35,
+                Item.Raw(b) => 350 + b.len as i64,
+                Item.Tone(Color.Red) => 40,
+                Item.Tone(.Green) => 41,
+                Item.Tone(_) => 42,
+                Item.Ratio(1.5) => 50,
+                Item.Ratio(_) => 52,
+                Item.Both(1, x) => 60 + x,
+                Item.Both(x, 2) => 70 + x,
+                Item.Both(a, b) => a * 10 + b,
+            }
+        }
+
+        func deep(o: Outer) -> i64 {
+            return match o {
+                Outer.None => 0,
+                Outer.Wrap(Inner.Val(4)) => 1,
+                Outer.Wrap(.Val(NegOne)) => 2,
+                Outer.Wrap(Inner.Val(x)) => 10 + x,
+                Outer.Wrap(Inner.Pair(1, y)) => 20 + y,
+                Outer.Wrap(Inner.Empty) => 3,
+                Outer.Wrap(_) => 4,
+                Outer.Direct(Target) => 99,
+                Outer.Direct(x) => 100 + x,
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {} {}", classify(.Num(4)), classify(.Num(-1)), classify(.Num(42)), classify(.Num(7)))
+            println("{} {}", classify(.Flag(true)), classify(.Flag(false)))
+            println("{} {} {}", classify(.Text("hi")), classify(.Text("bye")), classify(.Text("abcd")))
+            println("{} {}", classify(.Raw(b"ok")), classify(.Raw(b"xyz")))
+            println("{} {} {}", classify(.Tone(.Red)), classify(.Tone(.Green)), classify(.Tone(.Blue)))
+            println("{} {}", classify(.Ratio(1.5)), classify(.Ratio(3.0)))
+            println("{} {} {}", classify(.Both(1, 5)), classify(.Both(3, 2)), classify(.Both(5, 6)))
+            println("{} {} {} {} {} {} {} {} {}", deep(.None), deep(.Wrap(.Val(4))), deep(.Wrap(.Val(-1))), deep(.Wrap(.Val(8))), deep(.Wrap(.Pair(1, 6))), deep(.Wrap(.Pair(2, 6))), deep(.Wrap(.Empty)), deep(.Direct(42)), deep(.Direct(5)))
+            return 0
+        }
+        """, "10 11 12 107\n20 21\n30 31 304\n35 353\n40 41 42\n50 52\n65 73 56\n0 1 2 18 26 4 3 99 105\n")
+}
+
+func orAlternatives() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("OR-alternatives with 1 and 2 bound names, swapped order, mixed literal+binding, nested, and guards", """
+        pkg main
+
+        enum Shape {
+            Dot,
+            Circle(i64),
+            Ball(i64),
+            Rect { w: i64, h: i64 },
+        }
+
+        enum Msg {
+            A(i64, i64),
+            B(i64, i64),
+            Pair(i64, i64),
+            Swap(i64, i64),
+            Named(str),
+            Tag(str),
+        }
+
+        enum Inner { Val(i64), Other }
+
+        enum Outer { Wrap(Inner), Direct(i64), Empty }
+
+        func radius(s: Shape) -> i64 {
+            return match s {
+                Shape.Circle(r) | Shape.Ball(r) if r > 2 => r * 10,
+                Shape.Circle(r) | Shape.Ball(r) => r,
+                Shape.Rect { w, h } => w * h,
+                Shape.Dot => 0,
+            }
+        }
+
+        func msgVal(m: Msg) -> i64 {
+            return match m {
+                .A(x, 1) | .B(x, 2) => x + 1000,
+                .A(x, y) | .B(x, y) => x + y,
+                .Pair(a, b) | .Swap(b, a) => a - b,
+                .Named(s) | .Tag(s) => s.len as i64,
+            }
+        }
+
+        func outerVal(o: Outer) -> i64 {
+            return match o {
+                Outer.Wrap(Inner.Val(x)) | Outer.Direct(x) if x > 2 => x * 2,
+                Outer.Wrap(Inner.Val(x)) | Outer.Direct(x) => x,
+                Outer.Wrap(Inner.Other) | Outer.Empty => -1,
+                Outer.Wrap(_) => -2,
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {} {} {} {}", radius(.Circle(4)), radius(.Ball(3)), radius(.Circle(2)), radius(.Ball(1)), radius(Shape.Rect.{ w: 7, h: 2 }), radius(.Dot))
+            println("{} {} {} {} {} {}", msgVal(.A(5, 1)), msgVal(.B(9, 2)), msgVal(.A(3, 4)), msgVal(.Pair(10, 3)), msgVal(.Swap(3, 10)), msgVal(.Tag("hello")))
+            println("{} {} {} {} {}", outerVal(.Wrap(.Val(5))), outerVal(.Direct(3)), outerVal(.Wrap(.Val(1))), outerVal(.Wrap(.Other)), outerVal(.Empty))
+            return 0
+        }
+        """, "40 30 2 1 14 0\n1005 1009 7 7 7 5\n10 6 1 -1 -1\n")
+}
+
+func nestedStructBlock() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("OR-alternatives binding struct and str payloads with block arms and mutation isolation", """
+        pkg main
+
+        struct Pt { x: i64, y: i64 }
+
+        enum E {
+            One(Pt),
+            Two(Pt),
+            Empty,
+        }
+
+        func sum(e: E) -> i64 {
+            var cur = e
+            return match cur {
+                .One(p) | .Two(p) => {
+                    cur = .Empty
+                    let t = p.x + p.y
+                    t
+                }
+                .Empty => 0,
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {}", sum(.One(Pt.{ x: 3, y: 4 })), sum(.Two(Pt.{ x: 10, y: 20 })), sum(.Empty))
+            return 0
+        }
+        """, "7 30 0\n")
+}
+
+func diagnostics() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let shape = "pkg main\nenum Shape { Dot, Circle(i64), Ball(i64), Rect { w: i64, h: i64 } }\n"
+    let outer = "pkg main\nenum Inner { Empty, Val(i64) }\nenum Outer { None, Wrap(Inner) }\n"
+    let mismatch = "pkg main\nenum M { A(i64), B(i32), C(i64, i64), D(i64, str), E }\n"
+    return refused("refutable int payload leaves variant uncovered", cat(shape, "func f(s: Shape) -> i64 { return match s { .Dot => 0, .Circle(4) => 1, .Ball(_) => 2, .Rect { w } => 3, } }\nfunc main() -> i32 { return f(.Dot) as i32 }\n"), "KD2301", "no arm for Circle") && refused("refutable const payload leaves variant uncovered", cat(shape, "const Target: i64 = 4\nfunc f(s: Shape) -> i64 { return match s { .Dot => 0, .Circle(Target) => 1, .Ball(_) => 2, .Rect { w } => 3, } }\nfunc main() -> i32 { return f(.Dot) as i32 }\n"), "KD2301", "no arm for Circle") && refused("nested variant leaves outer variant uncovered", cat(outer, "func f(o: Outer) -> i64 { return match o { .None => 0, .Wrap(.Val(4)) => 1, } }\nfunc main() -> i32 { return f(.None) as i32 }\n"), "KD2301", "no arm for Wrap") && refused("OR-alternatives with different names", cat(shape, "func f(s: Shape) -> i64 { return match s { .Circle(r) | .Ball(x) => r, _ => 0, } }\nfunc main() -> i32 { return f(.Dot) as i32 }\n"), "KD2302", "identical names and types") && refused("OR-alternatives with missing binding", cat(shape, "func f(s: Shape) -> i64 { return match s { .Circle(r) | .Dot => r, _ => 0, } }\nfunc main() -> i32 { return f(.Dot) as i32 }\n"), "KD2302", "identical names and types") && refused("OR-alternatives with extra binding", cat(mismatch, "func f(m: M) -> i64 { return match m { .A(x) | .C(x, y) => x, _ => 0, } }\nfunc main() -> i32 { return f(.E) as i32 }\n"), "KD2302", "identical names and types") && refused("OR-alternatives with mismatched type", cat(mismatch, "func f(m: M) -> i64 { return match m { .A(x) | .B(x) => x, _ => 0, } }\nfunc main() -> i32 { return f(.E) as i32 }\n"), "KD2302", "identical names and types") && refused("OR-alternatives with mismatched str vs i64 type", cat(mismatch, "func f(m: M) -> i64 { return match m { .C(x, y) | .D(x, y) => x, _ => 0, } }\nfunc main() -> i32 { return f(.E) as i32 }\n"), "KD2302", "identical names and types") && refused("duplicate binding in same pattern", cat(mismatch, "func f(m: M) -> i64 { return match m { .C(x, x) => x, _ => 0, } }\nfunc main() -> i32 { return f(.E) as i32 }\n"), "KD2302", "duplicate binding")
+}
+
+func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return valuePatterns() && orAlternatives() && nestedStructBlock() && diagnostics()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_patterns path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-patterns.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    let ok = suite()
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || !ok {
+        return 1
+    }
+    return 0
+}

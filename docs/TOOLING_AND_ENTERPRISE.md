@@ -195,7 +195,7 @@ The interpreter runs the compiler's intermediate instructions. It checks memory 
 | 1 | A runtime check failed (`KD8001`) or the program exited unsuccessfully (`KD8008`) |
 | 2 | Invalid arguments, an unsupported operation or an interpreter limit (`KD8007`) |
 
-Some system calls, callable initializers, arrays of text and aggregate results require a native run.
+The interpreter reads the same initial bytes as native code for numeric arrays, including nested arrays. A package record or payload enum with an initializer needs native startup code. Reading one in the interpreter reports `KD8007`. Some system calls, callable initializers, arrays of text and aggregate results also require a native run.
 
 ## Repeat a simulation on Linux
 

@@ -63,3 +63,87 @@ func Pause(duration: u64) {
     Block(1, ticks() + duration)
     release()
 }
+
+struct AltOp {
+    kind: u64,
+    ch: u64,
+    item: u64,
+}
+
+// Preserve v0.20.0 FIFO ticket ordering: non-blocking alt/try ops must never
+// jump ahead of a blocked reader or sender holding a ticket.
+func tryReceiveLocked(c: &mut Ring, out: &mut u64) -> bool {
+    if c.length == 0 || c.readIn != c.readOut {
+        return false
+    }
+    * out = c.items[c.head]
+    c.head = (c.head + 1) % c.capacity
+    c.length -= 1
+    Wake(c as u64)
+    return true
+}
+
+func trySendLocked(c: &mut Ring, item: u64) -> bool {
+    if c.length == c.capacity || c.writeIn != c.writeOut {
+        return false
+    }
+    c.items[(c.head + c.length) % c.capacity] = item
+    c.length += 1
+    Wake(c as u64)
+    return true
+}
+
+func TryReceive(c: &mut Ring, out: &mut u64) -> bool {
+    acquire()
+    let ok = tryReceiveLocked(c, out)
+    release()
+    return ok
+}
+
+func TrySend(c: &mut Ring, item: u64) -> bool {
+    acquire()
+    let ok = trySendLocked(c, item)
+    release()
+    return ok
+}
+
+// Advance under the scheduler lock, so a permanently ready first arm does
+// not starve the others. Channel selection and parking are one operation.
+var altCursor: usize
+
+func AltWait(ops: &mut [16]AltOp, count: usize, hasDefault: bool, deadlineNs: u64) -> usize {
+    if count == 0 {
+        if !hasDefault && deadlineNs != 0 {
+            let now = ticks()
+            if deadlineNs > now {
+                Pause(deadlineNs - now)
+            }
+        }
+        return 0
+    }
+    acquire()
+    let start = altCursor % count
+    while true {
+        for step in 0..count {
+            let k = (start + step) % count
+            let c = ops[k].ch as *mut Ring
+            var readyArm = false
+            if ops[k].kind == 0 {
+                readyArm = tryReceiveLocked(c, &mut ops[k].item)
+            } else {
+                readyArm = trySendLocked(c, ops[k].item)
+            }
+            if readyArm {
+                altCursor = k + 1
+                release()
+                return k
+            }
+        }
+        if hasDefault || (deadlineNs != 0 && ticks() >= deadlineNs) {
+            release()
+            return count
+        }
+        Block(0, deadlineNs)
+    }
+    return count
+}

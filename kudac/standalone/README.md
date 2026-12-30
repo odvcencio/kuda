@@ -595,6 +595,18 @@ Differences between `check` and `build` that remain:
 - `check` of a package without `func main` verifies `@realtime` but not `@assert_fact`. `kuda facts` does that.
 - A false `@assert_fact` is reported in the form of `build`. With `--json` that line goes to standard error and the JSON object to standard output.
 
+### Use native iterator pipelines and format buffers
+
+```kuda
+func oddSquares(xs: &[5]i32) -> i32 {
+    return xs.iter().filter(|x: i32| x % 2 == 1).map(|x: i32| x * x).sum()
+}
+```
+
+A pipeline over an array or slice can contain up to 16 `map` and `filter` stages. Finish it with `sum`, `count`, `fold`, `any` or `all`. A parameter annotation must match the type at that stage. These stages run in one loop.
+
+`fmt.append(buf[..], &mut pos, "x={}", x)` advances the cursor by the number of bytes written and returns that count. If the complete result does not fit, the call returns zero, leaves the cursor unchanged and preserves the prefix before it. Only read up to the cursor. `str.parse_f64(s)` uses `std.text.ParseFloat` and reports error 22 for invalid syntax and 34 for a range error.
+
 ### Forms that the native compiler does not support
 
 The checker accepts more of the language than the native compiler can build. For such a form, `check`, `build` and `run` report `KD2415` and name it. The code means that the compiler lacks the form, not that the program is wrong:
@@ -605,17 +617,16 @@ app/main.kd:3:9: KD2415 at byte 38: not supported by the native compiler yet: th
 
 | Area | Forms that stop with `KD2415` |
 |---|---|
-| Functions | More than 32 parameters, `extern` functions |
-| Loops | `par for` outside a [PTX map](#compile-arithmetic-for-nvidia-gpus), iterator methods such as `xs.iter()`, and names in parentheses after `for`, as in `for (a, b) in pairs` |
+| Functions | More than 32 parameters or a call to a dynamic `extern "c"` symbol from a static native executable |
+| Loops | Names in parentheses after `for`, as in `for (a, b) in pairs`, and iterator pipelines with more than 16 stages |
 | Types | `i128`, `u128`, a type alias with `@unit` |
 | `match` | A value that is a struct, a tuple, an array or an optional |
-| Operators | `+` on text or slices, `~` on a float, `?` on an optional, `&` of a number, a sum or a constant. To join two texts, use [`format`](#build-a-text-in-a-buffer) |
+| Operators | `+` on text or slices, `~` on a float. To join two texts, use [`format`](#build-a-text-in-a-buffer) |
 | Built-in functions | `mul_hi`, `money_mul_bps`, checked arithmetic such as `n.checked_add(1)` |
-| Tasks | `return`, `fail`, `?` or another `par` directly inside a `par` branch, an `alt` arm other than `timeout`, a channel of text or structs, a channel size that is computed or outside 1 to 256, and channel methods such as `c.try_send(1)` |
-| Memory | An `arena` with a computed size |
-| Initial values | A computed first value for a package variable or a field, a struct as the first value of a package variable or constant, a [table](#tables) with structs, tuples, optionals or enums with data in it, an element of a table in the value of a constant, and `%` on floats or `@offsetof` in a constant |
+| Tasks | `return`, `fail` or `?` directly inside a `par` branch, a channel item larger than eight bytes, and channel methods such as `c.try_send(1)` |
+| Initial values | A package [table](#tables) of structs, an element of a table in the value of a constant, and `%` on floats or `@offsetof` in a constant |
 | `main` | Parameters, and a result other than nothing, `i32` or a result that can fail |
-| Text | The escape `\u{41}`, and a text with fields inside a field of another text |
+| Text | Text with fields inside a field of another text |
 | Other | The clause `module name` in place of `pkg name`, and a value as the last expression of a function in place of `return` |
 
 Three more forms are missing and give another code:
@@ -4801,7 +4812,7 @@ The compiler does not know which function such a call reaches. A check that depe
 - A closure cannot stand directly in an arm of `if` or `match`. Bind it with `let` first.
 - A `const` and the default of a field cannot be a function value. A package variable can start with the name of a function, not with a closure.
 - A cast to a function type, `==` and `println` of a function value are errors.
-- Iterator chains such as `xs.iter().map(...)` stop the build with `KD2415`.
+- Inline iterator closures are supported. See [Native iterator pipelines](#use-native-iterator-pipelines-and-format-buffers).
 - Function values exist on each platform of a package build: Linux, macOS, iOS and Windows. The targets `wasm32`, `gopkg`, `ptx` and `browser` have no function types. Neither has the single-file driver `--target=native`. This driver and `browser` have closures of their own.
 
 Run the suite with the compiler to test:
@@ -5061,12 +5072,12 @@ Where a float is wanted, the constant stays a whole number and the result conver
 | Cast | `as` between number types, such as `(N + 1) as u8` or `N as f64`. A float cast to a whole-number type drops the fraction and stops at the ends of the type, as in a function body |
 | Size of a type | `@sizeof(T)` is the size in bytes: `const N: usize = @sizeof(u64)` is 8. Each other intrinsic, such as `@offsetof`, gets `KD2415` |
 | Text or bytes constant | A literal or another constant |
-| Package variable | A literal or a constant, each with an optional minus sign |
+| Package variable | A constant expression, a record literal or a value of an enum with data |
 | Constant or package variable with a type such as `[4]u32` | An array literal. See [Tables](#tables) |
 
 The value must have the kind of the declared type: text for `str` and `[]u8`, `true` or `false` for `bool`, and a number for a number type or an enum. Another kind gets `KD2015`, as it does in a `let`: `const X: i32 = "abc"`, `const Big: bool = 2 * 3`, `const N: i32 = true`, and `var s: S = 1` for a struct `S`. A cast converts where the language has one: `const N: i32 = true as i32`. Text as a term of a sum of numbers is an incompatible operation, also with `KD2015`: `const X: i32 = 5 + "abc"`.
 
-A constant can use one that is declared later. A constant that needs itself gets `KD2902`. A package variable with a function call, a product or `@sizeof` as its value gets `KD2415`. Set such a variable at the start of `main`.
+A constant can use one declared later. A constant that needs itself gets `KD2902`. The compiler checks the kind and range of each field in a record or enum initializer. Package constants are read-only, including through a method receiver.
 
 A whole-number constant is computed exactly. Each operator gives the number that it gives in arithmetic, without a limit of 8, 16 or 32 bits, and a step whose result 64 bits cannot hold gets `KD2004`. The result then has to be a value of the type of the constant:
 
@@ -5780,14 +5791,11 @@ The program prints `birch`. `Found.Value(5)` in a `let` without a type stops the
 Each of these stops the build with `KD2415`, except where the list gives another code.
 
 - A `match` on a struct, an array or an optional.
-- An enum with data as a `const` or as the first value of a package variable. A package variable without a value works. So does an assignment in a function.
-- A value as a pattern for data, such as `.Circle(5)`. Write `.Circle(r) if r == 5`.
-- A name for the data in one of several alternatives, such as `.Circle(r) | .Square(r)`.
 - A generic enum as an error type.
 - A default value or an attribute on the data of a variant, and more than 256 parts in one variant.
 - A comparison of two values with `==` (`KD2015`). `@derive(Eq)` does not change that, as for a struct. `@derive(Json)`, `@derive(Xml)` and `@derive(Wire)` on an enum with data stop with `KD2603`.
 - An enum with data in a field of a `@wire` struct (`KD2201`).
-- A channel of an enum with data, as of a struct.
+- A channel of any item larger than eight bytes, including a large payload enum.
 
 A function that uses an enum with data, a condition, a name as a pattern or a block with a value does not go through [the intermediate form](#compile-through-the-intermediate-form). The rest of the program does.
 
@@ -5831,7 +5839,7 @@ The program prints `0` and exits with status 109.
 | `Errno` in a set | Lets the numbers of an untyped `!T` result into the set |
 | `fail E.Variant`, `fail e`, `fail 22` | Fails with a variant, with a variable of the enum type and its data, or with a number if the set has `Errno` |
 | `r?`, `return r` | Passes a result on. Every error type of `r` must be in the set of the function |
-| `match r { ... }` | Takes `Result.Ok(v)`, `E.Variant`, `A.X \| A.Y`, `.Errno(code)`, `_` and a name for the whole result. An arm can have a condition and a block, see [Enums with data and `match`](#enums-with-data-and-match). It also works on an untyped result |
+| `match r { ... }` | Takes `Result.Ok(v)`, `E.Variant`, a whole error enum `E`, `A.X \| A.Y`, `.Errno(code)`, `_` and a name for the whole result. An arm can have a condition and a block, see [Enums with data and `match`](#enums-with-data-and-match). It also works on an untyped result |
 | `r ?? value`, `r.val` | Work as they do on an untyped result |
 | `r.err` | 0 for success. A number is that number. An enum error is a code that names the variant |
 
@@ -5990,8 +5998,9 @@ The language server and the agent server read standard input and have no tasks, 
 | What | Limit |
 |---|---|
 | Tasks at the same time, with `main` | 128, or 4,096 with [`--io=uring`](#serve-many-connections-with-io_uring) |
-| Buffer of a channel | 1 to 256 items. The items are scalars |
-| `alt` | One arm, and it is a timeout: `alt { timeout(5ms) => {}, }` |
+| Buffer of a channel | 1 to 256 items. Each item must be copyable and fit in eight bytes. |
+| `alt` | Up to 16 channel arms plus a default or a timeout. See [parallel loops and channels](../../docs/SPEC.md#52-structured-concurrency). |
+| Stack arena | 1 MiB per computed reservation, 6 MiB per literal. The available stack still limits nested calls. |
 | Descriptors of one `net.poll` | 256 |
 | Bindings in the open [`rfork` blocks](#start-a-program-in-a-private-namespace) | 64, with 65,536 bytes of paths |
 

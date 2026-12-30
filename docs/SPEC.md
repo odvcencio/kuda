@@ -68,7 +68,7 @@ A line that starts with `*name =` is a new statement, because it stores through 
 | `Bytes` | bytes | `B`, then `KiB` `MiB` `GiB` (steps of 1024) and `KB` `MB` `GB` (steps of 1000) |
 | `Money` | micro-dollars | `$2.00`, with up to six digits after the point |
 
-**Text.** `"..."` is a `str` in UTF-8. `"""` starts a text over several lines. Its indentation is that of the closing quotes, and the compiler removes it. The line break before the closing quotes is not part of the text:
+**Text.** `"..."` is a `str` in UTF-8. An escape like `\u{41}` writes a Unicode scalar, including in a format string. `"""` starts a text over several lines. Its indentation is that of the closing quotes, and the compiler removes it. The line break before the closing quotes is not part of the text:
 
 ```kuda
 func banner() -> str {
@@ -81,7 +81,7 @@ func banner() -> str {
 
 The result is `kuda\n  status="ready"`. Leave an empty line before the closing quotes to end the text with a line break.
 
-**Bytes.** `b"KUDA\x01"` is a `[]u8`. There is no character literal; write the number or a named constant. `@bytes("...")` is not built yet.
+**Bytes.** `b"KUDA\x01"` and `@bytes("ab")` produce a `[]u8`. Use a number or a named constant for a single byte.
 
 **Values in text.** `print`, `println`, `eprint` and `eprintln` take a text with fields. The compiler reads the text during the build. `{expr}` prints a value, and `{}` takes the next argument. `{{` and `}}` print braces.
 
@@ -119,11 +119,11 @@ This is a summary. `grammar/kuda.rules` is the complete grammar. `[ ]` marks an 
 file         = { pkg | import | { attribute } item } ;
 pkg          = "pkg" path ;
 import       = "import" ( spec | "(" { spec } ")" ) ;
-spec         = ( path | string ) [ "as" name ] ;
+spec         = ( path | string ) [ "as" name | "." "{" name { "," name } [ "," ] "}" ] ;
 attribute    = "@" name [ "(" argument { "," argument } ")" ] ;
 
 item         = function | struct | enum | trait | impl | const | global | alias
-             | extern | cap | capability | test | verify | bench ;
+             | extern | cap | capability | test | unit | verify | bench ;
 
 function     = "func" [ "(" parameter ")" ] name [ type_params ]
                "(" [ parameter { "," parameter } ] ")"
@@ -167,7 +167,11 @@ func_param   = [ name ":" ] [ "mut" ] type ;
 tuple_type   = "(" type "," type { "," type } ")" ;
 ```
 
-The grammar also has forms that are not built yet: `module` as another word for `pkg`, `a.{x, y}` in an import path, `let ( ... )` and `var ( ... )` groups inside a function, `for (a, b) in ...`, `extern` functions, `mount`, and the test forms `unit`, `integration`, `e2e`, `table` and `property`. `rfork(1)` and `bind` need Linux. See [section 4.2](#42-namespaces).
+`import std.text.{ParseU64, SplitNext}` brings those exported names into this file. Normal package visibility and capability checks still apply. A selective import cannot also have an `as` alias.
+
+A native package can declare `extern "c"` functions. Calling one requires `/unsafe/ffi:ctl`. The static native linker cannot resolve dynamic C symbols. Both `check` and `build` report `KD2415` for such calls, while `explain --caps` can inspect their requirements.
+
+The compiler still rejects `module` in place of `pkg` and `for (a, b) in ...`. Other unsupported forms include `mount`, `integration`, `e2e`, `table` and `property`. `rfork(1)` and `bind` need Linux. See [section 4.2](#42-namespaces).
 
 **Functions.** Parameters cannot be assigned to, except when they are marked `mut` (`KD3005`). A function has at most 32 parameters. The program starts in `func main()`. Its result is the exit status:
 
@@ -197,7 +201,7 @@ const Order: [2]Color = [.Blue, .Red]
 
 Write the type with the number of elements, and give that many elements (`KD2015`). Each element is a constant expression of the element type: a number, a `bool`, a text, or a value of an enum without data. A `const` array is read-only (`KD3005`). A `var` array has these values at each start of the program.
 
-Not built yet as the value of a package constant or variable: a struct literal, a tuple, the result of a call, an array with structs, tuples, optionals or enums with data in it, and an element of another package array. `%` on floats and `@offsetof` are not built yet in a constant.
+A package can also initialize individual records and payload enums, for example `const Origin: Point = Point.{ x: 0, y: 0 }` and `var gain: Level = .Gain(7)`. Each field must fit its declared type. A `const` value cannot be assigned, borrowed mutably or passed to a mutable method. Package arrays of records remain unsupported (`KD2415`). A tuple or the result of a call cannot initialize a package variable. Constant expressions also exclude `%` on floats and `@offsetof`.
 
 **Control flow.**
 
@@ -257,8 +261,8 @@ func Port(name: str) -> u16 {
 }
 ```
 
-- Patterns are enum cases, numbers, `true` and `false`, text, bytes, names of constants and `_`. `|` joins alternatives.
-- A new name as a pattern takes every value that is left, and holds a copy of it. The name of a local or a parameter is refused (`KD2302`): write `x if x == limit => ...`.
+- Patterns are enum cases, numbers, `true` and `false`, text, bytes, names of constants and `_`. `|` joins alternatives. Alternatives that bind a name must bind the same names with matching types. In a result match, a bare error enum covers all its variants without covering the other error types.
+- A new name as a pattern takes every value that is left, and holds a copy of it. The name of a local or a parameter is refused (`KD2302`). Write `x if x == limit => ...`.
 - A number below zero cannot stand in a pattern. Give it a name with `const Low: i64 = -1`, or use a condition.
 - `pattern if condition` takes a value only when the condition is true. If not, the next arm is tried.
 - A `match` covers every case (`KD2301`). For an enum and a `bool` that means an arm for each case, a `_` arm or an arm that is a name. For numbers and text it means one of the last two. An arm with a condition does not count.
@@ -348,7 +352,7 @@ It prints `error 2`. An error that the set does not name is refused after `fail`
 
 **Stop on a wrong state.** `assert(cond)` ends the program with status 70 when the condition is false. It writes the file, the line and the condition to the standard error output. `assert(cond, "{n} of 4 rows")` writes your text in place of the condition, and `panic("no route to {name}")` always ends the program. [Section 5.4](#54-runtime-calls-and-their-capabilities) has the exact form.
 
-**Tests.** `test "name" { ... }` holds a test that `kuda test` runs. `verify` blocks are for `kuda verify`. `bench` blocks are not built yet.
+**Tests.** `kuda test` and `kuda test --list` recognize `test`, `unit` and `bench` blocks. A `bench` block runs once like a test and reports no timings. `verify` blocks belong to `kuda verify`.
 
 ### 2.3 Operator precedence
 
@@ -561,7 +565,7 @@ A program must not get a zero where it did not write one, and must not lose a fa
 3. **A declaration without an initializer needs a zero value.** A reference has none. Neither has a struct that holds a reference without a default, nor a tuple with such an element, nor an enum whose stated numbers all differ from zero or whose first case holds data without a zero value (`KD2018`).
 4. **A `match` takes every value** (`KD2301`). On literals it has a last arm that is `_` or a name. On an enum or a `bool` it can have an arm for each case instead. An arm with a condition does not count.
 5. **A conversion on its own keeps each value.** An integer widens within its signedness, and an unsigned integer widens to a larger signed type. Every other integer conversion, `f64` to `f32`, and a float to an integer need `as` (`KD2402`).
-6. **An optional is tested before it is read.** `x.val` needs a test of `x.has_val`, `x.is_some()` or `x.is_none()` that still holds (`KD2017`). `x ?? other` and `x.unwrap_or(other)` need no test.
+6. **An optional is tested before it is read.** `x.val` needs a test of `x.has_val`, `x.is_some()` or `x.is_none()` that still holds (`KD2017`). `x ?? other` and `x.unwrap_or(other)` need no test. In a function with an optional return type, `x?` returns `none` early when `x` is absent.
 7. **A name in a text exists.** `println("{name}")` is an error when nothing in scope has that name (`KD2002`).
 8. **Two `par` branches do not share a package variable.** If one branch stores it and another reads or stores it, the program is refused, also when a called function does the access (`KD3007`). Atomic operations are exempt. `@guarded` on the variable says that the program orders the accesses itself.
 9. **A truth value and a number do not meet in one operator** (`KD2015`). `&`, `|`, `^`, `==` and `!=` take a `bool` on both sides; no other arithmetic, shift or comparison operator takes one. Mix them with a cast, as in `(f as u8) ^ 0x5a`.
@@ -731,7 +735,7 @@ func main() uses /io/stdout:wo {
 - `alloc_zeroed(n)` returns `n` zero bytes as a `[]mut u8`. The program stops with status 70 when the arena is full.
 - Memory of an arena cannot leave its block (`KD3002`).
 - `fs.read_file` and `io.read_stdin` put their data into an arena that you pass.
-- The size is a literal. A computed size is not built yet. The variables and arenas of one function can use up to 16 MiB.
+- A literal size can request up to 6 MiB. For a computed size such as `arena scratch(n)`, the runtime checks a 1 MiB limit before reserving stack space. A larger request ends the program with status 70. Each active computed arena adds 1 MiB to `@budget(stack)` checks. Keep the combined stack use of callers and callees within the platform limit.
 
 **Slices.** `a[lo..hi]` is a view from `lo` up to, but not including, `hi`. `a[lo..]`, `a[..hi]` and `a[..]` leave out an end. An index or a range outside the array stops the program with status 70 and the message `index out of range` or `slice bounds out of range`. The compiler leaves the check out where it can prove it is not needed; `kuda build --proof-opt=count` prints how often.
 
@@ -1045,15 +1049,27 @@ It prints 25. A branch cannot write a variable that another branch reads or writ
 
 To give each branch its own part of an array, take the parts before the `par` (`let left = buf[0..mid]`). Share other values through a channel or with `atomic.add_i64(&mut n, 1)` and the other `atomic` calls. The check does not see that two names point to the same memory.
 
-**Channels.** `chan<T>(n)` holds up to `n` values, with `n` from 1 to 256. `c <- v` waits for room, and `<-c` waits for a value. `T` is a number, a `bool`, an enum without data or a reference.
+**Parallel loops.** In `par for i in lo..hi { dst[i] = src[i] }` each iteration owns its index. A signed range can cross zero. The inclusive form `lo..=hi` includes the last index. The checker rejects overlapping writes, reads of a different element of the same output and writes through a shared mutable argument (`KD3007`). Use the loop index directly. `a[i % 4]` cannot prove disjoint storage. `break` cannot leave a parallel loop. `continue` skips one iteration.
 
-**`alt`** waits for one of several events. The compiler builds it with a single `timeout` arm: `alt { timeout(10ms) => { ... }, }`.
+**Channels.** `chan<T>(n)` holds 1 to 256 items. A computed capacity outside that range ends the program with status 70. `c <- v` waits for room and `<-c` waits for a value. A channel accepts a copyable value of at most eight bytes, including a small struct. Channels, `copy` and `fill` reject linear element types (`KD3101`).
+
+**Channel selection.** `alt` can choose among up to 16 channel arms. `x := <-c` receives a value and `c <- value` sends one. An optional `_` arm runs immediately if none is ready. Without a default, the task waits for a channel operation or a `timeout`. The scheduler rotates the first channel it checks after a successful selection.
+
+```kuda
+func next(c: chan<i32>) -> i32 {
+    alt {
+        x := <-c => { return x }
+        timeout(10ms) => { return -1 }
+    }
+    return -1
+}
+```
 
 **Cancellation.** `cancel.token()` makes a token, `cancel.trigger(t)` sets it, and `cancel.is_cancelled(t)` reads it.
 
-**Limits.** `par`, channels and `alt` work in native programs for Linux, macOS and Windows; [Tasks on Windows](../kudac/standalone/README.md#tasks-on-windows) lists the differences. A program has 128 fibers, or 4,096 when it is built with `--io=uring`. `@budget(threads = 2)` on a function refuses a `par` with more than two branches in it (`KD3006`).
+**Limits.** `par`, channels and `alt` work in native programs for Linux, macOS and Windows. [Tasks on Windows](../kudac/standalone/README.md#tasks-on-windows) lists the differences. A program has 128 task slots, or 4,096 with `--io=uring`. `@budget(threads = 2)` limits the branches of a `par` group and the workers of a `par for` loop (`KD3006`). Nested groups can run a branch inline when all task slots are busy. Keep blocking groups within the task limit because such a branch can wait for a sibling that has yet to start. With no possible progress the runtime exits with status 35.
 
-Not built yet: channels of structs, text and slices, `chan<T>()` without a size, the methods `send`, `recv`, `try_send` and `close`, `alt` with receive, send or `_` arms, and `par for` in a native program.
+**Native code generation.** The compiler uses the direct backend for functions with `par`, `alt`, channels or computed arenas when the intermediate representation cannot encode them. `kuda build --mir=count` reports these fallbacks. `kuda verify` rejects computed sizes in `@no_panic` functions. Inside `@constant_time` functions, avoid iterator pipelines, optional propagation and `fmt.append` (`KD4401`).
 
 #### CUDA kernels from `par for`
 

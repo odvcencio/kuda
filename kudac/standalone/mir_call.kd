@@ -106,6 +106,12 @@ func mirReceiver(from: Node, receiver: usize, wanted: usize) -> !Node {
 // the type that the caller expects.
 func mirInvoke(d: usize, from: Node, receiver: usize, goal: usize) -> !Node {
     var callee = d
+    if decls[callee].isExternC {
+        requireExternCFfi(pos - 1)
+        if checking || !dryBuild {
+            errorAt(pos - 1, join("KD2415 static native ELF cannot link dynamic extern \"c\" symbol ", tokens[decls[callee].name].word, ""))
+        }
+    }
     if darwin {
         callee = platformTarget(callee)
     }
@@ -289,36 +295,69 @@ func mirMatchResult(x: Node, want: usize, at: usize) -> !Node {
     var wild = false
     needSym(SymLBrace)
     while !takeSym(SymRBrace) {
-        if namesValue() {
+        if !hasMember(set, lookupVisible(namespace, tokens[pos].unit, word())) && namesValue() {
             fail mirNo("an arm that names the value")
         }
         let scope = locals
         let mark = mirSlots
         var hits: usize = 0
         var miss: usize = 0
-        var named = false
+        var altBindActive = false
+        var nAltBind: usize = 0
+        var altBindNames: [32]usize
+        var altBindTypes: [32]usize
+        var altBindHomes: [32]usize
+        var altCount: usize = 0
         if takeSym(SymUnderscore) {
             wild = true
             hits = mirEnd(MJump, 0)
         } else {
             while true {
                 let p = resultPattern(set)
-                let c = mirCase(p.code, code, set)
-                hits = mirJoined(c.a, hits)
+                let c = mirCaseOf(p, code, set)
+                let altHits = c.a
                 miss = c.b
                 if isSym(SymLParen) || isSym(SymLBrace) {
-                    named = true
-                    mirOpen(hits)
-                    mirNames(p, x, code)?
+                    if p.code == ErrAllCase {
+                        mirOpen(altHits)
+                        mirBindErrAll(set, x, code)?
+                        hits = mirJoined(mirEnd(MJump, 0), hits)
+                    } else if p.whole {
+                        mirOpen(altHits)
+                        mirBindWholeEnum(p.owner, x, code)?
+                        hits = mirJoined(mirEnd(MJump, 0), hits)
+                    } else if altCount == 0 && tokenSym[tokens[pos].mate + 1] != SymPipe {
+                        mirOpen(altHits)
+                        mirNames(p, x, code)?
+                        hits = mirJoined(mirEnd(MJump, 0), hits)
+                    } else if p.owner == 0 {
+                        fail mirNo("an arm with alternatives that names data")
+                    } else {
+                        altBindActive = true
+                        mirOpen(altHits)
+                        nAltBind = mirBindAltParts(p, x, altCount == 0, altBindNames[..], altBindTypes[..], altBindHomes[..], nAltBind)?
+                        hits = mirJoined(mirEnd(MJump, 0), hits)
+                    }
+                } else {
+                    if altBindActive {
+                        errorAt(pos, "KD2302 alternative error patterns must bind identical names and types")
+                    }
+                    hits = mirJoined(altHits, hits)
                 }
                 if !takeSym(SymPipe) {
                     break
                 }
+                altCount += 1
                 mirOpen(miss)
             }
         }
-        if !named {
-            mirOpen(hits)
+        mirOpen(hits)
+        if altBindActive {
+            for k in 0..nAltBind {
+                if tokens[altBindNames[k]].word != "_" {
+                    mirDeclare(altBindNames[k], altBindTypes[k], mirKept(altBindHomes[k], altBindTypes[k]))
+                }
+            }
         }
         if isSym(SymIf) {
             fail mirNo("a condition on an arm")
@@ -363,6 +402,149 @@ func mirMatchResult(x: Node, want: usize, at: usize) -> !Node {
     let y = mirKept(home, out)
     mirVarCount = used
     return y
+}
+
+func mirCaseOf(p: ErrorCase, code: usize, set: usize) -> Node {
+    if p.code == ErrAllCase {
+        return mirTest(mirPlain(mirCompare(5, code, mirNumberOf(0)), Bool))
+    }
+    if p.whole {
+        let lo = errorCode(p.owner, 0)
+        let hi = errorCode(p.owner, enumMaxVariant(p.owner))
+        let off = mirMake(MSub, U32, code, mirNumberOf(lo))
+        return mirTest(mirPlain(mirCompare(6, off, mirNumberOf(hi - lo)), Bool))
+    }
+    return mirCase(p.code, code, set)
+}
+
+func mirBindErrEnum(name: usize, d: usize, x: Node, code: usize) -> !void {
+    if tokens[name].word == "_" {
+        return
+    }
+    let et = decls[d].ty
+    let dataSize = errorData(d)
+    if dataSize == 0 {
+        let tag = mirMake(MSub, U32, code, mirNumberOf(errorCode(d, 0)))
+        let y = mirPlain(mirConvert(tag, U32, mirPlainType(mirType(et))), et)
+        mirDeclare(name, et, y)
+        return
+    }
+    layout(d, et)
+    let evSlot = mirSlot(types[et].size)
+    let evPtr = mirLeaf(MFrame, MirPtr, evSlot)
+    mirClear(evPtr, 0, types[et].size)
+    let tagType = types[et].elem
+    var payloadOff = align(types[tagType].size, types[et].alignment)
+    for ci in firstCase[et]..firstCase[et] + caseCount[et] {
+        if cases[ci].count != 0 {
+            payloadOff = members[cases[ci].first].offset
+            break
+        }
+    }
+    let tag = mirMake(MSub, U32, code, mirNumberOf(errorCode(d, 0)))
+    mirStoreTo(evPtr, 0, tagType, mirConvert(tag, U32, mirPlainType(mirType(tagType))))
+    mirMove(mirMemory(evPtr, payloadOff, Void), mirPart(x, 8, Void), dataSize)
+    bindLocal(name, et, evSlot)
+}
+
+func mirBindErrAll(set: usize, x: Node, code: usize) -> !void {
+    needSym(SymLParen)
+    let name = pos
+    if tokens[pos].kind != 1 {
+        problem("a value in the pattern of an error (write a name)")
+    }
+    pos += 1
+    takeSym(SymComma)
+    needSym(SymRParen)
+    if tokens[name].word == "_" {
+        return
+    }
+    if errorSets[set].count == 1 && !hasErrno(set) {
+        mirBindErrEnum(name, errorMembers[errorSets[set].first], x, code)?
+        return
+    }
+    mirDeclare(name, I32, mirPlain(mirConvert(code, U32, I32), I32))
+}
+
+func mirBindWholeEnum(d: usize, x: Node, code: usize) -> !void {
+    needSym(SymLParen)
+    let name = pos
+    if tokens[pos].kind != 1 {
+        problem("a value in the pattern of an error (write a name)")
+    }
+    pos += 1
+    takeSym(SymComma)
+    needSym(SymRParen)
+    mirBindErrEnum(name, d, x, code)?
+}
+
+func mirBindAltParts(p: ErrorCase, x: Node, firstAlt: bool, names: []mut usize, tys: []mut usize, homes: []mut usize, prevCount: usize) -> !usize {
+    let f = variantFields(p.owner, p.data)
+    let byName = takeSym(SymLBrace)
+    if !byName {
+        needSym(SymLParen)
+    }
+    var n: usize = 0
+    var seen: [32]bool
+    while !takeSym(SymRBrace) && !takeSym(SymRParen) {
+        let name = pos
+        if tokens[pos].kind != 1 {
+            problem("a value in the pattern of an error (write a name)")
+        }
+        pos += 1
+        var i = n
+        if byName {
+            i = 0
+            while i < f.count && (f.name[i] == 0 || tokens[f.name[i]].word != tokens[name].word) {
+                i += 1
+            }
+            if i == f.count {
+                errorAt(name, "KD2030 unknown field")
+            }
+        }
+        if i >= f.count {
+            errorAt(name, "KD2302 too many names in the pattern")
+        }
+        let fieldTy = f.ty[i]
+        var y = mirPart(x, 8 + f.offset[i], fieldTy)
+        y.fresh = false
+        if tokens[name].word != "_" {
+            if firstAlt {
+                if n >= names.len {
+                    problem("too many bindings in alternative error pattern")
+                }
+                let h = mirHomeOf(fieldTy)
+                mirKeep(h, y, fieldTy)?
+                names[n] = name
+                tys[n] = fieldTy
+                homes[n] = h
+                seen[n] = true
+            } else {
+                var k: usize = 0
+                while k < prevCount && tokens[names[k]].word != tokens[name].word {
+                    k += 1
+                }
+                if k == prevCount || tys[k] != fieldTy {
+                    errorAt(name, "KD2302 alternative error patterns must bind identical names and types")
+                }
+                seen[k] = true
+                mirKeep(homes[k], y, fieldTy)?
+            }
+        }
+        n += 1
+        if !takeSym(SymComma) && !isSym(SymRBrace) && !isSym(SymRParen) {
+            syntax()
+        }
+    }
+    if firstAlt {
+        return n
+    }
+    for k in 0..prevCount {
+        if tokens[names[k]].word != "_" && !seen[k] {
+            errorAt(pos - 1, "KD2302 alternative error patterns must bind identical names and types")
+        }
+    }
+    return prevCount
 }
 
 // Compare the code of a result with the case that an arm names.

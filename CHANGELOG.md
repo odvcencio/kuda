@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Native programs can use signed `par for` ranges, nested `par`, channel selection with `alt`, computed arena and channel sizes, and fused iterator pipelines. [The language reference](docs/SPEC.md) describes the checks and runtime limits.
+
+- Native packages support selective imports, generic traits, record and enum initializers, and optional propagation. `kuda test --list` includes `unit` and `bench` blocks. A `bench` block runs once without timing.
+
 - Native capability masks limit the operations available inside `rfork(CAP_…)` blocks. Linux programs can run a block or function in a child process with `CAP_ISOLATE` or `os.isolate`. See the [language reference](docs/SPEC.md#capability-scopes).
 - Linux builds support `--seal=strict` and optional signed receipts. Use [`kuda verify-receipt`](kudac/standalone/README.md#sign-and-verify-a-sealed-program) with a trusted public key to check a release.
 

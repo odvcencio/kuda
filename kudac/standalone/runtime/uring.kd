@@ -58,6 +58,8 @@ const (
     Blocked: u8 = 7
     // Waits until another worker has ended its operations on a descriptor.
     Closing: u8 = 8
+    // A timed channel selection may wake on either a message or a timer.
+    Selecting: u8 = 9
     // Results of the kernel.
     EINTR: i64 = -4
     EBADF: i64 = -9
@@ -818,12 +820,25 @@ func runnable(i: usize) {
     ring(w)
 }
 
-func Spawn(frame: u64, pc: u64, limit: u64) {
+func Spawn(frame: u64, pc: u64, limit: u64) -> bool {
     var id = lowest
     while id < capacity && slots[id].state != 0 {
         id += 1
     }
-    assert(id < capacity)
+    if id >= capacity {
+        // Give earlier children a chance to release their slots before
+        // running a branch inline, where it could wait for a later sibling.
+        ready(current)
+        park()
+        acquire()
+        id = lowest
+        while id < capacity && slots[id].state != 0 {
+            id += 1
+        }
+        if id >= capacity {
+            return false
+        }
+    }
     lowest = id + 1
     if id > highest {
         highest = id
@@ -859,6 +874,7 @@ func Spawn(frame: u64, pc: u64, limit: u64) {
     }
     freshTail[target] = id as u32
     ring(target)
+    return true
 }
 
 func Join() {
@@ -877,7 +893,7 @@ func Done() {
     acquire()
     let p = slots[current].parent as usize
     slots[p].children -= 1
-    if slots[p].children == 0 {
+    if slots[p].children == 0 && slots[p].state == Joining {
         runnable(p)
     }
     slots[current].state = 0
@@ -960,6 +976,7 @@ func await(channel: u64, sending: bool, since: u64) {
 // so would let the tasks of one worker keep a channel for themselves.
 func Send(c: &mut Ring, item: u64) {
     acquire()
+    wakeAlternatives()
     let to = firstOf(c as u64, false)
     if to != End {
         let s = &mut slots[to as usize]
@@ -1000,6 +1017,7 @@ func Receive(c: &mut Ring) -> u64 {
         acquire()
     }
     let item = c.items[c.head]
+    wakeAlternatives()
     c.head = (c.head + 1) % c.capacity
     let from = firstOf(c as u64, true)
     if from == End {
@@ -1020,6 +1038,141 @@ func Pause(duration: u64) {
     s.state = Sleeping
     mine.open = true
     park()
+}
+
+struct AltOp {
+    kind: u64,
+    ch: u64,
+    item: u64,
+}
+
+func tryReceiveLocked(c: &mut Ring, out: &mut u64) -> bool {
+    if c.length == 0 {
+        return false
+    }
+    * out = c.items[c.head]
+    c.head = (c.head + 1) % c.capacity
+    let from = firstOf(c as u64, true)
+    if from == End {
+        c.length -= 1
+    } else {
+        c.items[(c.head + c.length - 1) % c.capacity] = slots[from as usize].item
+        runnable(from as usize)
+    }
+    return true
+}
+
+func trySendLocked(c: &mut Ring, item: u64) -> bool {
+    let to = firstOf(c as u64, false)
+    if to != End {
+        let s = &mut slots[to as usize]
+        s.fired = true
+        s.item = item
+        if c.length > 0 {
+            s.item = c.items[c.head]
+            c.head = (c.head + 1) % c.capacity
+            c.items[(c.head + c.length - 1) % c.capacity] = item
+        }
+        runnable(to as usize)
+        return true
+    }
+    if c.length == c.capacity {
+        return false
+    }
+    c.items[(c.head + c.length) % c.capacity] = item
+    c.length += 1
+    return true
+}
+
+func TryReceive(c: &mut Ring, out: &mut u64) -> bool {
+    acquire()
+    let ok = tryReceiveLocked(c, out)
+    if ok {
+        wakeAlternatives()
+    }
+    release()
+    return ok
+}
+
+func TrySend(c: &mut Ring, item: u64) -> bool {
+    acquire()
+    let ok = trySendLocked(c, item)
+    if ok {
+        wakeAlternatives()
+    }
+    release()
+    return ok
+}
+
+// Advance under the scheduler lock, so a permanently ready first arm does
+// not starve the others. Channel selection and parking are one operation.
+var altCursor: usize
+
+var altWaiters: usize
+
+// No channel pointer outlives the parked task. A change to any channel
+// wakes receivers and senders to retry their own alternatives under lock.
+func wakeAlternatives() {
+    if altWaiters == 0 {
+        return
+    }
+    for i in 0..highest + 1 {
+        let s = &mut slots[i]
+        if s.state == Selecting || (s.state == Blocked && s.channel == 0) {
+            altWaiters -= 1
+            runnable(i)
+        }
+    }
+}
+
+func AltWait(ops: &mut [16]AltOp, count: usize, hasDefault: bool, deadlineNs: u64) -> usize {
+    if count == 0 {
+        if !hasDefault && deadlineNs != 0 {
+            let now = ticks()
+            if deadlineNs > now {
+                Pause(deadlineNs - now)
+            }
+        }
+        return 0
+    }
+    acquire()
+    let start = altCursor % count
+    while true {
+        for step in 0..count {
+            let k = (start + step) % count
+            let c = ops[k].ch as *mut Ring
+            var readyArm = false
+            if ops[k].kind == 0 {
+                readyArm = tryReceiveLocked(c, &mut ops[k].item)
+            } else {
+                readyArm = trySendLocked(c, ops[k].item)
+            }
+            if readyArm {
+                altCursor = k + 1
+                wakeAlternatives()
+                release()
+                return k
+            }
+        }
+        if hasDefault || (deadlineNs != 0 && ticks() >= deadlineNs) {
+            release()
+            return count
+        }
+        let s = &mut slots[current]
+        s.channel = 0
+        s.deadline = deadlineNs
+        altWaiters += 1
+        if deadlineNs != 0 {
+            s.state = Selecting
+            endsAt(deadlineNs)
+        } else {
+            s.state = Blocked
+            blocked += 1
+        }
+        park()
+        acquire()
+    }
+    return count
 }
 
 // The time limit of the current task starts when its worker next reads the
@@ -1144,6 +1297,19 @@ func expire(w: usize, now: u64) {
     var listed = false
     for i in 0..highest + 1 {
         let s = &mut slots[i]
+        if s.state == Selecting && (s.owner as usize) == w {
+            acquire()
+            if s.state == Selecting {
+                if s.deadline <= now {
+                    altWaiters -= 1
+                    ready(i)
+                } else if soon == 0 || s.deadline < soon {
+                    soon = s.deadline
+                }
+            }
+            release()
+            continue
+        }
         if s.deadline == 0 || (s.owner as usize) != w || s.state < Moving || s.state > Polling || s.expired {
             continue
         }

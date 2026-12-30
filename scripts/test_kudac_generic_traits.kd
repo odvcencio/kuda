@@ -1,0 +1,603 @@
+#!/usr/bin/env -S kuda run
+
+// Generic traits (`trait Named<T>`, concrete and parametric `impl Trait<T> for Type`,
+// default trait methods using `T`, multi-param generic traits, distinct trait
+// instantiations on one type, witness/arity/signature errors) and const payload
+// enums (`const Unit: Shape = .Circle(1)` / `Shape.Circle(1)`).
+//
+// Each runnable test is checked, formatted, built under default SSA MIR (with
+// --mir=count --mir=verify), built under --direct, and run; both paths must agree.
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+var runner: str
+
+var emulated: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func contains(s: str, part: str) -> bool {
+    var i: usize = 0
+    while i + part.len <= s.len {
+        if s[i..i + part.len] == part {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func save(file: str, data: str) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func check(source: str) -> i32 uses /proc:exec {
+    let args: [5]str = ["-i", "PATH=", compiler, "check", source]
+    return run("/usr/bin/env", args)
+}
+
+func buildWith(flag: str, out: str, source: str) -> i32 uses /proc:exec, /fs:rw {
+    fs.unlink(out)
+    let args: [8]str = ["-i", "PATH=", compiler, "build", flag, "-o", out, source]
+    return run("/usr/bin/env", args)
+}
+
+func buildMirCount(out: str, source: str) -> i32 uses /proc:exec, /fs:rw {
+    fs.unlink(out)
+    let args: [9]str = ["-i", "PATH=", compiler, "build", "--mir=count", "--mir=verify", "-o", out, source]
+    return run("/usr/bin/env", args)
+}
+
+func expects(name: str, source: str, wantStatus: i32, wantOut: str, requireZeroFallback: bool) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let src = path("src/program.kd")
+    if !save(src, source) {
+        used = mark
+        return false
+    }
+    let fmtArgs: [6]str = ["-i", "PATH=", compiler, "fmt", "--check", src]
+    if run("/usr/bin/env", fmtArgs) != 0 {
+        let doFmt: [5]str = ["-i", "PATH=", compiler, "fmt", src]
+        if run("/usr/bin/env", doFmt) != 0 || !save(src, text()) {
+            eprintln("FAIL formatting {}: [{}]", name, text())
+            used = mark
+            return false
+        }
+    }
+    if check(src) != 0 {
+        eprintln("FAIL checking {}: [{}]", name, text())
+        used = mark
+        return false
+    }
+    let mirBin = path("program_mir")
+    if buildMirCount(mirBin, src) != 0 {
+        eprintln("FAIL building {} (MIR): [{}]", name, text())
+        used = mark
+        return false
+    }
+    let mirReport = cat(text(), "")
+    if requireZeroFallback && !contains(mirReport, "0 fell back") {
+        eprintln("FAIL {}: expected 0 fell back in MIR, got [{}]", name, mirReport)
+        used = mark
+        return false
+    }
+    let empty: [0]str = []
+    var rc = run(mirBin, empty[..])
+    if rc != wantStatus || text().trim() != wantOut.trim() {
+        eprintln("FAIL {} (MIR): status {}, want {}; output [{}], want [{}]", name, rc, wantStatus, text(), wantOut)
+        used = mark
+        return false
+    }
+    let dirBin = path("program_direct")
+    if buildWith("--direct", dirBin, src) != 0 {
+        eprintln("FAIL building {} (--direct): [{}]", name, text())
+        used = mark
+        return false
+    }
+    rc = run(dirBin, empty[..])
+    if rc != wantStatus || text().trim() != wantOut.trim() {
+        eprintln("FAIL {} (--direct): status {}, want {}; output [{}], want [{}]", name, rc, wantStatus, text(), wantOut)
+        used = mark
+        return false
+    }
+    if runner != "" {
+        let armBin = path("program_arm64")
+        if buildWith("--platform=linux/arm64", armBin, src) != 0 {
+            eprintln("FAIL building {} (linux/arm64): [{}]", name, text())
+            used = mark
+            return false
+        }
+        let rArgs: [1]str = [armBin]
+        rc = run(runner, rArgs[..])
+        emulated += 1
+        if rc != wantStatus || text().trim() != wantOut.trim() {
+            eprintln("FAIL {} (linux/arm64): status {}, want {}; output [{}], want [{}]", name, rc, wantStatus, text(), wantOut)
+            used = mark
+            return false
+        }
+    }
+    println("PASS {}", name)
+    used = mark
+    return true
+}
+
+func refused(name: str, code: str, reason: str, source: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let src = path("src/program.kd")
+    if !save(src, source) {
+        used = mark
+        return false
+    }
+    if check(src) != 1 || !contains(text(), code) || (reason != "" && !contains(text(), reason)) {
+        eprintln("FAIL {}: check expected {} [{}], got [{}]", name, code, reason, text())
+        used = mark
+        return false
+    }
+    let out = path("program_bad")
+    let rc = buildWith("--simd=auto", out, src)
+    if rc <= 0 || !contains(text(), code) || (reason != "" && !contains(text(), reason)) || fs.exists(out) {
+        eprintln("FAIL {}: build expected {} [{}], got rc={} [{}]", name, code, reason, rc, text())
+        used = mark
+        return false
+    }
+    println("PASS {} ({})", name, code)
+    used = mark
+    return true
+}
+
+func genericTraits() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !expects("concrete and parametric impls of generic trait", """
+        pkg main
+
+        trait Named<T> {
+            func get(self: &Self) -> T
+        }
+
+        struct Num {
+            v: i32,
+        }
+
+        struct Box<A> {
+            inner: A,
+        }
+
+        impl Named<i32> for Num {
+            func get(self: &Num) -> i32 {
+                return self.v
+            }
+        }
+
+        impl<A> Named<A> for Box<A> {
+            func get(self: &Box<A>) -> A {
+                return self.inner
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let n = Num.{ v: 7 }
+            let bi: Box<i32> = Box.{ inner: 11 }
+            let bs: Box<str> = Box.{ inner: "hi" }
+            println("{} {} {}", n.get(), bi.get(), bs.get())
+            return 0
+        }
+        """, 0, "7 11 hi", true) {
+        return false
+    }
+    if !expects("default trait methods using trait type parameter T", """
+        pkg main
+
+        trait Valued<T> {
+            func value(self: &Self) -> T
+            func echo(self: &Self, v: T) -> T {
+                return v
+            }
+            func copyValue(self: &Self) -> T {
+                let x: T = self.value()
+                return x
+            }
+        }
+
+        struct Cell {
+            n: i32,
+        }
+
+        struct Wrap<A> {
+            item: A,
+        }
+
+        impl Valued<i32> for Cell {
+            func value(self: &Cell) -> i32 {
+                return self.n
+            }
+        }
+
+        impl<A> Valued<A> for Wrap<A> {
+            func value(self: &Wrap<A>) -> A {
+                return self.item
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let c = Cell.{ n: 5 }
+            let w: Wrap<i32> = Wrap.{ item: 9 }
+            println("{} {} {} {}", c.copyValue(), c.echo(4), w.copyValue(), w.echo(12))
+            return 0
+        }
+        """, 0, "5 4 9 12", true) {
+        return false
+    }
+    if !expects("multi-param generic trait with swapped type arguments", """
+        pkg main
+
+        trait Pair<A, B> {
+            func first(self: &Self) -> A
+            func second(self: &Self) -> B
+        }
+
+        trait WrapGet<T> {
+            func unwrap(self: &Self) -> T
+        }
+
+        struct Box<T> {
+            v: T,
+        }
+
+        struct Holder {
+            b: Box<i32>,
+        }
+
+        struct Flip<X, Y> {
+            x: X,
+            y: Y,
+        }
+
+        impl<X, Y> Pair<Y, X> for Flip<X, Y> {
+            func first(self: &Flip<X, Y>) -> Y {
+                return self.y
+            }
+            func second(self: &Flip<X, Y>) -> X {
+                return self.x
+            }
+        }
+
+        impl WrapGet<Box<i32>> for Holder {
+            func unwrap(self: &Holder) -> Box<i32> {
+                return self.b
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let f: Flip<i32, i64> = Flip.{ x: 3, y: 40 }
+            let h = Holder.{ b: Box.{ v: 99 } }
+            println("{} {} {}", f.first(), f.second(), h.unwrap().v)
+            return 0
+        }
+        """, 0, "40 3 99", true) {
+        return false
+    }
+    if !expects("distinct generic trait instantiations on same type", """
+        pkg main
+
+        trait Tag<T> {
+            func tag(self: &Self) -> T
+        }
+
+        struct Dual {
+            n: i32,
+        }
+
+        impl Tag<i32> for Dual {
+            func tag(self: &Dual) -> i32 {
+                return self.n
+            }
+        }
+
+        impl Tag<str> for Dual {
+            func tag(self: &Dual) -> str {
+                return "dual"
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let d = Dual.{ n: 8 }
+            println("{}", d.n)
+            return 0
+        }
+        """, 0, "8", true) {
+        return false
+    }
+    if !expects("parametric impl with bound on type parameter", """
+        pkg main
+
+        trait Named<T> {
+            func get(self: &Self) -> T
+        }
+
+        struct Box<A> {
+            v: A,
+        }
+
+        impl<A: Eq> Named<A> for Box<A> {
+            func get(self: &Box<A>) -> A {
+                return self.v
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let b: Box<i32> = Box.{ v: 21 }
+            println("{}", b.get())
+            return 0
+        }
+        """, 0, "21", true) {
+        return false
+    }
+    return true
+}
+
+func traitErrors() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !refused("missing method in generic trait impl", "KD2801", "", "pkg main\ntrait Named<T> { func get(self: &Self) -> T }\nstruct S { n: i32 }\nimpl Named<i32> for S {}\nfunc main() -> i32 { return 0 }\n") {
+        return false
+    }
+    if !refused("wrong return type in concrete generic trait impl", "KD2805", "", "pkg main\ntrait Named<T> { func get(self: &Self) -> T }\nstruct S { n: i32 }\nimpl Named<i32> for S { func get(self: &S) -> str { return \"x\" } }\nfunc main() -> i32 { return 0 }\n") {
+        return false
+    }
+    if !refused("wrong return type in parametric generic trait impl", "KD2805", "", "pkg main\ntrait Named<T> { func get(self: &Self) -> T }\nstruct Box<A> { v: A }\nimpl<A> Named<A> for Box<A> { func get(self: &Box<A>) -> i32 { return 0 } }\nfunc main() -> i32 { return 0 }\n") {
+        return false
+    }
+    if !refused("wrong param type in generic trait impl", "KD2805", "", "pkg main\ntrait Sink<T> { func put(self: &Self, v: T) }\nstruct S { n: i32 }\nimpl Sink<i32> for S { func put(self: &S, v: str) {} }\nfunc main() -> i32 { return 0 }\n") {
+        return false
+    }
+    if !refused("duplicate concrete generic trait impl", "KD2803", "", "pkg main\ntrait Named<T> { func get(self: &Self) -> T }\nstruct S { n: i32 }\nimpl Named<i32> for S { func get(self: &S) -> i32 { return 1 } }\nimpl Named<i32> for S { func get(self: &S) -> i32 { return 2 } }\nfunc main() -> i32 { return 0 }\n") {
+        return false
+    }
+    if !refused("overlapping parametric and concrete generic trait impl", "KD2803", "Named", "pkg main\ntrait Named<T> { func get(self: &Self) -> T }\nstruct Box<A> { v: A }\nimpl Named<i32> for Box<i32> { func get(self: &Box<i32>) -> i32 { return 1 } }\nimpl<A> Named<A> for Box<A> { func get(self: &Box<A>) -> A { return self.v } }\nfunc main() -> i32 { return 0 }\n") {
+        return false
+    }
+    if !refused("missing trait type args on impl", "KD2503", "", "pkg main\ntrait Named<T> { func get(self: &Self) -> T }\nstruct S { n: i32 }\nimpl Named for S { func get(self: &S) -> i32 { return 1 } }\nfunc main() -> i32 { return 0 }\n") {
+        return false
+    }
+    if !refused("missing trait type args on bound", "KD2503", "Named", "pkg main\ntrait Named<T> { func get(self: &Self) -> T }\nstruct S { n: i32 }\nimpl Named<i32> for S { func get(self: &S) -> i32 { return 1 } }\nfunc f<T: Named>(x: &T) -> i32 { return 0 }\nfunc main() -> i32 { let s = S.{ n: 1 }\nreturn f(&s) }\n") {
+        return false
+    }
+    if !refused("wrong trait type arg count on impl", "KD2501", "", "pkg main\ntrait Named<T> { func get(self: &Self) -> T }\nstruct S { n: i32 }\nimpl Named<i32, u64> for S { func get(self: &S) -> i32 { return 1 } }\nfunc main() -> i32 { return 0 }\n") {
+        return false
+    }
+    if !refused("type arg passed to non-generic trait", "KD2501", "", "pkg main\ntrait Plain { func get(self: &Self) -> i32 }\nstruct S { n: i32 }\nimpl Plain<i32> for S { func get(self: &S) -> i32 { return 1 } }\nfunc main() -> i32 { return 0 }\n") {
+        return false
+    }
+    if !refused("parametric impl bound unsatisfied", "KD2802", "Eq", "pkg main\ntrait Named<T> { func get(self: &Self) -> T }\nstruct NoEq { x: i32 }\nstruct Box<A> { v: A }\nimpl<A: Eq> Named<A> for Box<A> { func get(self: &Box<A>) -> A { return self.v } }\nfunc main() -> i32 { let b: Box<NoEq> = Box.{ v: NoEq.{ x: 1 } }\nreturn b.get().x }\n") {
+        return false
+    }
+    if !refused("17 type parameters on trait", "KD2415", "more than 16 type parameters", "pkg main\ntrait Many<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16> { func f(self: &Self) -> T0 }\nfunc main() -> i32 { return 0 }\n") {
+        return false
+    }
+    return true
+}
+
+func constPayloadEnums() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !expects("const payload enum passes through SSA MIR with 0 fell back", """
+        pkg main
+
+        enum Shape {
+            Dot,
+            Circle(i32),
+            Rect { w: i32, h: i32 },
+            Label(str),
+        }
+
+        const R: i32 = 6
+
+        const Unit: Shape = .Circle(1)
+
+        const Full: Shape = Shape.Circle(7)
+
+        const Neg: Shape = .Circle(-5)
+
+        const Zero: Shape = .Dot
+
+        const Box1: Shape = Shape.Rect.{ w: 3, h: 4 }
+
+        const Box2: Shape = .Rect.{ h: 6, w: 5 }
+
+        const Alias: Shape = Full
+
+        const Expr: Shape = .Circle(R + 2)
+
+        const Msg: Shape = .Label("ok")
+
+        const Arr: [2]Shape = [.Dot, .Circle(9)]
+
+        func passShape(s: Shape) -> Shape {
+            return s
+        }
+
+        func getUnit() -> Shape {
+            return passShape(Unit)
+        }
+
+        func getFull() -> Shape {
+            return passShape(Full)
+        }
+
+        func getBox() -> Shape {
+            return passShape(Box1)
+        }
+
+        func getMsg() -> Shape {
+            return passShape(Msg)
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let _a = getUnit()
+            let _b = getFull()
+            let _c = getBox()
+            let _d = getMsg()
+            let _e = Neg
+            let _f = Zero
+            let _g = Box2
+            let _h = Alias
+            let _i = Expr
+            let _j = Arr[1]
+            println("{} {}", @sizeof(Shape) > 0, Arr.len)
+            return 0
+        }
+        """, 0, "true 2", true) {
+        return false
+    }
+    if !expects("const payload enum runtime values match expected variants", """
+        pkg main
+
+        enum Shape {
+            Dot,
+            Circle(i32),
+            Rect { w: i32, h: i32 },
+            Label(str),
+        }
+
+        enum Wrap {
+            Empty,
+            Inner(Shape),
+        }
+
+        enum Opt<T> {
+            None,
+            Some(T),
+        }
+
+        const R: i32 = 6
+
+        const Unit: Shape = .Circle(1)
+
+        const Full: Shape = Shape.Circle(7)
+
+        const Neg: Shape = .Circle(-5)
+
+        const Zero: Shape = .Dot
+
+        const Box1: Shape = Shape.Rect.{ w: 3, h: 4 }
+
+        const Box2: Shape = .Rect.{ h: 6, w: 5 }
+
+        const Alias: Shape = Full
+
+        const Expr: Shape = .Circle(R + 2)
+
+        const Msg: Shape = .Label("hi")
+
+        const Nested: Wrap = .Inner(.Circle(9))
+
+        const OptSome: Opt<i32> = .Some(42)
+
+        const OptNone: Opt<i32> = Opt<i32>.None
+
+        const Arr: [2]Shape = [.Dot, .Circle(11)]
+
+        func eval(s: Shape) -> i32 {
+            return match s {
+                Shape.Dot => 0,
+                Shape.Circle(r) => r,
+                Shape.Rect { w, h } => w * h,
+                Shape.Label(t) => t.len as i32,
+            }
+        }
+
+        func evalWrap(w: Wrap) -> i32 {
+            return match w {
+                .Empty => -1,
+                .Inner(s) => eval(s),
+            }
+        }
+
+        func evalOpt(o: Opt<i32>) -> i32 {
+            return match o {
+                .None => -1,
+                .Some(n) => n,
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {} {} {} {} {} {} {}", eval(Unit), eval(Full), eval(Neg), eval(Zero), eval(Box1), eval(Box2), eval(Alias), eval(Expr), eval(Msg))
+            println("{} {} {} {} {}", evalWrap(Nested), evalOpt(OptSome), evalOpt(OptNone), eval(Arr[0]), eval(Arr[1]))
+            return 0
+        }
+        """, 0, "1 7 -5 0 12 30 7 8 2\n9 42 -1 0 11", false) {
+        return false
+    }
+    if !refused("const payload enum unknown variant", "KD2302", "NoSuch", "pkg main\nenum Shape { Dot, Circle(i32) }\nconst Bad: Shape = .NoSuch(1)\nfunc main() -> i32 { return 0 }\n") {
+        return false
+    }
+    if !refused("const payload enum wrong arity", "KD2040", "Circle", "pkg main\nenum Shape { Dot, Circle(i32) }\nconst Bad: Shape = .Circle(1, 2)\nfunc main() -> i32 { return 0 }\n") {
+        return false
+    }
+    if !refused("const payload enum missing data", "KD2040", "Circle", "pkg main\nenum Shape { Dot, Circle(i32) }\nconst Bad: Shape = Shape.Circle\nfunc main() -> i32 { return 0 }\n") {
+        return false
+    }
+    return true
+}
+
+func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return genericTraits() && traitErrors() && constPayloadEnums()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_generic_traits path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    runner = os.env("KUDA_ARM64_RUNNER") ?? ""
+    let mk: [3]str = ["-d", "-t", "kudac-generic-traits.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    let make: [1]str = [path("src")]
+    let ok = run("/bin/mkdir", make) == 0 && suite()
+    if runner != "" {
+        println("{} programs for linux/arm64 ran", emulated)
+    }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || !ok {
+        return 1
+    }
+    return 0
+}
