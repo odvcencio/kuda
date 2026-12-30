@@ -97,7 +97,7 @@ export KUDA_BIN="$(command -v kuda)"
 "$KUDA_BIN" run build.kd -- install
 ```
 
-`install` compiles the compiler with your `kuda`, compiles it again with the result, and checks that both results are the same. If your `kuda` is another version, such as the newest release, it compiles a third time and compares the last two. Then it writes `dist/kuda` and copies it to `~/.local/bin`; set `PREFIX` for another place. `build` in place of `install` stops after `dist/kuda`.
+`install` compiles the compiler with your `kuda`, compiles it again with the result, and checks that both results are the same. If your `kuda` is another version, such as the newest release, it compiles a third time and compares the last two; if it cannot load the full `native.libs` bundle directly (such as `v0.20.0`'s 8 MiB limit), `build.kd` automatically bootstraps a slim stage-0 compiler from `kudac/standalone/bootstrap.libs` first. Then it writes `dist/kuda` and copies it to `~/.local/bin`; set `PREFIX` for another place. `build` in place of `install` stops after `dist/kuda`.
 
 ## First steps
 

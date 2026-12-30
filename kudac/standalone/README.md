@@ -360,7 +360,7 @@ cmp rebuilt next
 
 The first build uses the library sources inside `bin/kuda`. The build with `--bundle` reads them from the disk and makes the parser tables again from `grammar/kuda.rules`. Use that form after you edit the grammar, the runtime or the standard library.
 
-`native.libs` lists the modules of the compiler, the runtime and the libraries. Its paths start at the working directory. **Use only a list that you trust**, because it defines the runtime of every program and the system calls in it.
+`native.libs` lists the modules of the compiler, the runtime and the libraries. Its paths start at the working directory. **Use only a list that you trust**, because it defines the runtime of every program and the system calls in it. For older seeds whose bundle limit cannot load `native.libs` directly (such as `v0.20.0`'s 8 MiB cap), `kudac/standalone/bootstrap.libs` (122 entries, ~4.55 MiB framed at `c83d12eb`) is used automatically by `build.kd` as a slim stage-0 bundle.
 
 #### Rebuild the compiler from a checkout
 
@@ -1207,6 +1207,7 @@ keys.kd:6 near 'Pick': KD4401 @constant_time violated in main.Pick: variable-lat
 
 - `check` and `build` look at the functions that the program uses. For a library without `main`, and for a function that nothing calls, use `kuda verify`, which checks the source only.
 - `--tape` and `--instrument=counts` skip this check, and the build prints a note.
+- `check`, `build`, `verify`, and `facts --json` also audit callees of single `return g(x)` tail-call wrappers and inlined callees.
 - The check does not follow a secret that a called function writes through a `&mut` argument or into a slice. A variable that is filled that way counts as public in the caller, so a branch on it passes. Return the value instead, or keep the code that branches out of the function with `@constant_time`.
 - **The check finds known causes. It does not measure time**, and it knows nothing about a certain processor.
 
@@ -1315,6 +1316,8 @@ A parameter of type `&T` or `&mut T` takes a reference to a `T`. `check` and `bu
 | `&mut n` | `&usize` | Accepted |
 
 A function can pass its `&mut T` parameter on as `&T` or `&mut T`, and its `&T` parameter only as `&T`. A method call takes the reference to its receiver for you. The name of an arena is a `&mut` reference. In the same way a `[]mut T` can stand for a `[]T`, and not the other way.
+
+Unary and binary arithmetic, ordering, bitwise, and logical operators reject `&T`, `&mut T`, and `chan<T>` with `KD2015` (dereference references explicitly with `*p`). Only `==` and `!=` between matching reference or channel types, and `??`, are accepted; reference equality preserves array lengths and handles inferred locals.
 
 ### Stores through something held for reading only
 
@@ -2838,7 +2841,7 @@ Such a program opens its tape before the seal applies, so a program without writ
 
 ### Limits of this version
 
-- `--tape` refuses `proc.exec`, because another program takes over, and `proc.fork` and `proc.try_wait`, because a tape cannot replay a second process. It also refuses `rfork`, `fs.mmap_ro` and `clock.sleep_ms`.
+- `--tape` refuses `proc.exec`, because another program takes over, and `proc.fork` and `proc.try_wait`, because a tape cannot replay a second process. It also refuses `rfork` and `fs.mmap_ro`. `clock.sleep_ms` (`nanosleep`, syscall `35`) is recorded and replayed, including restoring the 16-byte `rem` timespec on `EINTR` (`-4`).
 - `--tape` supports package builds. `kuda run`, `kuda test` and the [single-file driver](#choose-a-platform) do not accept it.
 - A child of `proc.spawn` writes to the terminal itself. Its exit status is on the tape and its output is not. `proc.run` returns the output to the program, so it replays in full.
 - The program always has a stack of 8 MiB, whatever `ulimit -s` says. The tape uses file descriptor 200, so `ulimit -n` must be higher than that.
@@ -3521,6 +3524,8 @@ The table shows the best of 15 runs with 1 MiB of `u8`, 400 rounds, on the Linux
 
 GCC calls `memset` and `memcpy` for the first two.
 
+For MIR loops, `--cpu=generic` keeps the SSE2 or NEON baseline. On Linux amd64, `--cpu=native` enables features found on the build machine. `--cpu=haswell` selects AVX2 and FMA for an amd64 target without checking the machine that will run the binary. Use `--fast-math` to permit regrouping floating-point reductions and using fused multiply-add in dot products. The result can round differently. Integer dot products on 64-bit elements still use scalar multiplication.
+
 The code uses SSE2, which every x86-64 processor has, or NEON, which every arm64 processor has. It adds up to about 150 bytes for each loop. `--simd=scalar` leaves it out and keeps the proofs. `--proof-opt=off` leaves out both. A program built with `--tape` or `--instrument=counts` also handles one element at a time, because a replay and a count refer to single iterations.
 
 ### Small functions expanded at their calls
@@ -3557,7 +3562,15 @@ This example is made to show the largest effect. Expect less from ordinary progr
 
 A profile changes which locals get registers and which functions are expanded. A simple function of up to 120 tokens is expanded if it was called at least 1,000 times. A function that never ran is not expanded.
 
-An entry counts when the package, function, line and loop number all match, so make a new report after you edit the source. A build with `--pgo` does not use [the intermediate form](#compile-through-the-intermediate-form), so compare its speed with a normal build before you ship it. Functions without a matching entry, and functions that never ran, use loop depth. When nothing matches, the compiler prints a note and continues. It skips the program's own lines in the file, and you can append reports from several runs.
+An entry counts when the package, function, line and loop number all match. Make a new report when you edit the source. The [intermediate form](#compile-through-the-intermediate-form) uses loop counts relative to calls of the enclosing function to prioritize values in frequently executed blocks when assigning registers. Without useful counts, the compiler estimates the frequency from the loop depth. When nothing matches, the compiler prints a note and continues. It skips the program's own lines in the file, and you can append reports from several runs.
+
+On Linux, when the host and target architectures match, you can do all three steps in one build.
+
+```sh
+./bin/kuda build --pgo-train="README.md" -o ./tuned examples/wc_script.kd
+```
+
+The compiler runs the instrumented program with a 60-second time limit. The program can have side effects. It must exit successfully. Its standard output goes to `/dev/null` and its standard error supplies the counts. Reports such as `--time` and `--mir=count` describe the final build. Use `--pgo-train=` for no arguments. The compiler splits the value at whitespace without invoking a shell. For arguments that contain spaces, longer runs, or counts from several inputs, use the separate commands above.
 
 - The build stops with `KD3402` and writes no output when the file is missing, has no `kuda-count` line, or has a damaged one.
 - For a macOS program, make the counts with a Linux/amd64 build, because `--instrument=counts` does not build for macOS.
@@ -3582,8 +3595,8 @@ A function that falls back is compiled as with `--direct`, so a program that bui
 
 | Flag | Effect |
 | --- | --- |
-| `--mir` | Uses MIR for each function that it can express. This is the default |
-| `--direct`, `--mir=off` | Uses the direct path for all functions |
+| `--mir`, `-O2` | Uses MIR for each function that it can express. This is the default |
+| `--direct`, `--mir=off`, `--fast`, `-O0` | Uses the direct path for all functions |
 | `--mir=count` | The same, and prints the counts and the first reason of each function that fell back |
 | `--mir=print` | The same, and writes the MIR of each function that did not fall back to standard output |
 | `--mir=verify` | The same, and checks the MIR after it is built and after each pass. A broken rule stops the build |
@@ -3632,7 +3645,6 @@ MIR covers these statements: `let`, `var`, assignments, `if`, `guard`, `while`, 
 - Vector values, matrices, or one of the `math` functions `sqrt`, `sin`, `cos`, `tan`, `exp`, `atan2` and `copysign`.
 - A [`@banked` variable](#keep-two-copies-of-a-package-variable), or `proc.fork` in a program with tasks.
 - `@assert_fact` or a budget for disk writes.
-- An entry in the report that you give with [`--pgo`](#use-measured-counts).
 - An enum with data, or a `match` with a condition, a name for the value or a block that gives a value.
 - A [function value or a closure](#function-values-and-closures).
 - More than 32,768 instructions, 2,048 blocks or 512 variables.
@@ -6024,7 +6036,7 @@ These functions need no import. `docs/SPEC.md` describes the language around the
 | `fs.readlink(path: str, mut buf: []mut u8) -> !usize` | `/fs:ro` | Reads the target of a symbolic link |
 | `clock.sleep_ms(ms: u32)` | `/clock:ro` | Waits. In a program with tasks use `alt { timeout(5ms) => {}, }`, which lets other tasks run |
 
-A read, a write or a `clock.sleep_ms` that a signal interrupts goes on. `--tape` refuses `clock.sleep_ms`.
+A read, a write or a `clock.sleep_ms` that a signal interrupts goes on. Under `--tape`, `nanosleep` (syscall `35`) is recorded and replayed, restoring the 16-byte `rem` timespec on `EINTR` (`-4`).
 
 #### Child processes
 

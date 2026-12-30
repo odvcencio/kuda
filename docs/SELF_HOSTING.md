@@ -18,7 +18,7 @@ Installed byte-identical rebuild in dist/kuda
 
 The seed builds a first compiler, and the first compiler builds a second. When the two are the same, byte for byte, the task writes `dist/kuda`.
 
-A seed of another version, such as the newest release, writes a first compiler with other bytes. The task then builds a third compiler with the second, prints a third `==>` line, and writes `dist/kuda` only if the second and the third are the same. Otherwise it prints `compiler rebuild mismatch` and stops.
+A seed of another version, such as the newest release, writes a first compiler with other bytes. The task then builds a third compiler with the second, prints a third `==>` line, and writes `dist/kuda` only if the second and the third are the same. Otherwise it prints `compiler rebuild mismatch` and stops. If an older seed cannot load `kudac/standalone/native.libs` directly (for example `v0.20.0`'s 8 MiB bundle cap, since `native.libs` has 284 entries and is ~8.13 MiB framed at `c83d12eb`), `build.kd` automatically builds a slim stage-0 compiler from `kudac/standalone/bootstrap.libs` (122 entries, ~4.55 MiB framed) first and uses it to compile the full bundle.
 
 ## Rebuild it by hand
 
@@ -67,6 +67,7 @@ The first seed was built with the Go-based compiler, which is retired. Its sourc
 | `kudac/standalone/` | The compiler program: commands, machine code, output files |
 | `kudac/` | The parser, the checker and other parts that the compiler and its tools share |
 | `kudac/standalone/native.libs` | The list of files that go into the compiler |
+| `kudac/standalone/bootstrap.libs` | Slim file list for two-stage stage-0 bootstrap from seeds with an 8 MiB bundle cap (such as `v0.20.0`) |
 | `scripts/selfhost_native.kd` | The check in isolation |
 | `scripts/package_selfhost_native.kd` | The check, then a release archive |
 | `scripts/run_suites.kd` | The test suites, several at the same time |

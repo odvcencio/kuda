@@ -13,7 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Native builds support [CPU selection, optional floating-point reductions and one-command profile training](docs/NATIVE.md#choose-a-cpu-and-measure-a-build). The optimizer can turn simple tail recursion into a loop and use measured loop counts to assign registers.
+
 - Selective imports accept aliases and quoted paths. A trait bound can take type arguments. `match` accepts negative numbers, nested enum fields and empty variant braces. See the [language reference](docs/SPEC.md).
+
+- `std.tls`: added RFC 7301 ALPN negotiation (`OfferAlpn`, `NegotiatedAlpn`) (`#502`). `OfferAlpn` accepts comma-separated printable ASCII protocol names (up to 32 bytes each, 64 bytes total) only when the connection is in `Phase.Idle`, `Phase.Closed`, or `Phase.Failed`. The server selects the first protocol in its own offer present in the client's list, sends fatal alert `120` (`no_application_protocol`) encrypted under handshake keys and returns `TlsErr.Alert(120)` when both sides offer ALPN with no overlap, and preserves configured offers across server and mTLS handshakes via `clearKeepAlpn` (and `saveAlpnOffer`/`restoreAlpnOffer` in client starts).
 
 - Native programs can use signed `par for` ranges, nested `par`, channel selection with `alt`, computed arena and channel sizes, and fused iterator pipelines. [The language reference](docs/SPEC.md) describes the checks and runtime limits.
 
@@ -26,7 +30,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Rebuilding the compiler after an equal-length edit to the grammar now regenerates the parser table. The slim bootstrap includes the dependencies needed by the module tools.
+
 - A source limit error identifies the file that exceeds the limit, including in `check --json`.
+
+- `@constant_time` now audits callees of single `return g(x)` tail-call wrappers and inlined callees across `check`, `build`, `verify`, and `facts --json` (`#502`; `scripts/test_kudac_constant_time.kd` 59/59).
+- Unary and binary arithmetic, ordering, bitwise, and logical operators on `&T`, `&mut T`, and `chan<T>` are rejected with `KD2015` (dereference references explicitly with `*p`), while allowing `==`/`!=` between matching reference or channel types and `??`, and preserving array lengths and inferred locals in reference equality (`#502`).
+- `std.plan9`: `ExportDirHandleFrame` refuses symbolic links with `P9_ELOOP` (`40`) on `root_dir` leaf and every relative path component, and filters symbolic links out of `TREADDIR` responses (`#502`).
+- `--tape`: adds the `nanosleep` (syscall `35`) recording rule in `kudac/standalone/tape.kd`, restores the 16-byte `rem` timespec on `EINTR` (`-4`) in `kudac/standalone/runtime/tape.kd`, and simulates `nanosleep` against `simClockNs` on replay (`#502`).
+- Two-stage slim bootstrap for older seeds (`#502`): added `kudac/standalone/bootstrap.libs` (122 entries, `4,769,542` bytes / `4.55 MiB` framed at `c83d12eb`, `3.45 MiB` headroom under `v0.20.0`'s `8 MiB` bundle cap; `native.libs` is 284 entries, `8,523,541` bytes / `8.13 MiB`) with automatic stage-0 fallback in `build.kd` when a seed cannot load `native.libs` directly.
 
 - Float patterns now compare both signs of zero equally in direct and optimized builds. The compiler rejects out-of-range integer patterns before conversion on native, WebAssembly and Go package targets. Aliases keep deprecation warnings attached to the imported function.
 
