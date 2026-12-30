@@ -9,7 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- First-class `/factotum` capability (`SEMA_USE_FACTOTUM`, path bit `2048u64`, `Allowed.factotum` in `cell-run`, `SealInfo.Factotum` in `std.plan9.VerifyElfSeal`), `AF_UNIX`-only runtime bridge (`factotum.dial_unix`/`read`/`write`/`close` on Linux amd64/arm64, macOS arm64 libSystem, and Windows stubs), and the new `std.factotum` stdlib module (`Vault` with HMAC-SHA256, ChaCha20-Poly1305 AEAD, metadata-only JSON, byte-zeroing wipe, and secret scrubbing; pure 9P2000.L `HandleFrame` server and `ServeConn`; and zero-ambient-secret `ClientDialUnix` client requiring only `/factotum:ctl, /clock:ro` with zero `/net`, `/env`, or `/fs`).
+- `std.plan9` now also exports `Tstatfs`/`Rstatfs` (`8`/`9`), `Tlcreate`/`Rlcreate` (`14`/`15`), `Tmkdir`/`Rmkdir` (`72`/`73`), `Tunlinkat`/`Runlinkat` (`76`/`77`) wire codecs and the reusable zero-GC `ExportDir` host-directory 9P2000.L handler (`ExportDirState`, `ExportDirInit`, `ExportDirHandleFrame`) with strict path-traversal rejection and read-only gating.
 - `std.plan9` now provides the complete 9P2000.L message/flag/errno constant set, a pure zero-allocation wire codec (`VersionMsg`, `AttachReq`, `WalkReq`/`WalkResp`, `LopenReq`/`RlopenResp`, `GetattrReq`/`Attr` with exact 153-byte `v9fs`-compatible payload, `ReadReq`/`Rread`, `WriteReq`/`Rwrite`, `ReaddirReq`/`Rreaddir` with `AppendDirent`/`ReadDirent`, `Tclunk`/`Rclunk`, `Tflush`/`Rflush`, `Rlerror`), a 64-slot fixed-slab `FidTable`, a fail-closed ELF64 `.kuda.seal` verifier (`VerifyElfSeal`) matching `kudac/standalone/cell.kd`, and a thin TCP/`AF_UNIX` framing transport and client (`ReadFrame`, `WriteFrame`, `ClientDial`, `ClientHandshake`, `ClientWalk`, `ClientOpen`, `ClientGetattr`, `ClientRead`, `ClientWrite`, `ClientReaddir`, `ClientClunk`, `ClientReadFile`, `ClientWriteFile`). All previous exports remain compatible.
+
+### Fixed
+
+- `kuda lock` / `.kdm` markup scanner now parses valid dotted package names (e.g. `package shimu.web.html`), eliminating spurious `KD5000` errors on transitive `.kdm` files in dependencies.
 
 - `scripts/ptx_rows.kd` prints shaders for Apple GPUs in Metal Shading Language. The new module `metal-glimmer` holds the kernels of the Glimmer model: paired normalization, packed projections, attention over a ring or over pages, matrix tiles, attention for a prompt, cache writes and the choice of the next token. The attention of the `metal-decoder` module now guards against scores of negative infinity. See [the native reference](docs/NATIVE.md#shaders-for-apple-gpus).
 

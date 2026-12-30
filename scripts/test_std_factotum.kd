@@ -1,0 +1,375 @@
+// End-to-end verification suite for std.factotum:
+// - Pure Vault (HMAC sign/verify, AEAD seal/open + tamper reject, metadata-only JSON, wipe, scrub)
+// - Pure 9P2000.L HandleFrame server round-trips (/keys, /ctl, /sign, /verify, /seal, /open)
+// - Live AF_UNIX Factotum server <-> ClientDialUnix (zero /net, zero /env, zero /fs!)
+// - Live --seal proof binary declaring ONLY uses /factotum:ctl, /clock:ro, /io/stdout:wo
+// - Negative KD4201 compiler check when /factotum:ctl is missing
+pkg main
+
+import (
+    std.factotum as ft
+    std.plan9 as p9
+)
+
+var g_srv_ready: i64
+
+var g_srv_done: i64
+
+var g_seal_ready: i64
+
+var g_seal_done: i64
+
+func bytesEq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func appendBytes(mut dst: []mut u8, off: usize, src: []u8) -> usize {
+    for i in 0..src.len {
+        dst[off + i] = src[i]
+    }
+    return off + src.len
+}
+
+func appendUint(mut dst: []mut u8, off: usize, val: usize) -> usize {
+    var tmp: [24]u8
+    var p: usize = 24
+    var x = val
+    while true {
+        p -= 1
+        tmp[p] = (48 + (x % 10)) as u8
+        x /= 10
+        if x == 0 {
+            break
+        }
+    }
+    return appendBytes(dst, off, tmp[p..24])
+}
+
+func testPureVault() -> !void uses /io/stdout:wo {
+    var v: ft.Vault
+    ft.VaultInit(&mut v)
+    assert(ft.VaultCount(&v) == 0)
+    let hmac_secret = b"super-secret-hmac-key-material-42"
+    let aead_secret = b"aead-passphrase-key"
+    let opaque_secret = b"tok_live_9876543210"
+    ft.VaultPut(&mut v, "webhook", "prod", ft.KEY_HMAC, hmac_secret)?
+    ft.VaultPut(&mut v, "box", "prod", ft.KEY_AEAD, aead_secret)?
+    ft.VaultPut(&mut v, "api", "ci", ft.KEY_OPAQUE, opaque_secret)?
+    assert(ft.VaultCount(&v) == 3)
+    // Metadata-only JSON must NEVER contain raw key bytes.
+    var jbuf: [2048]u8
+    let jlen = ft.VaultListKeysJSON(&v, jbuf)?
+    let jstr = jbuf[0..jlen].as_str()
+    assert(str.contains(jstr, "\"name\":\"webhook\""))
+    assert(str.contains(jstr, "\"namespace\":\"prod\""))
+    assert(str.contains(jstr, "\"kind\":\"hmac\""))
+    assert(str.contains(jstr, "\"key_sha256\":\""))
+    assert(!str.contains(jstr, "super-secret-hmac-key-material-42"))
+    assert(!str.contains(jstr, "aead-passphrase-key"))
+    assert(!str.contains(jstr, "tok_live_9876543210"))
+    // HMAC sign + constant-time verify.
+    var sig: [64]u8
+    let slen = ft.VaultSignHMAC(&v, "webhook", b"hello-factotum", sig)?
+    assert(slen == 64)
+    assert(ft.VaultVerifyHMAC(&v, "webhook", b"hello-factotum", sig[..])?)
+    assert(!ft.VaultVerifyHMAC(&v, "webhook", b"tampered-msg", sig[..])?)
+    var bad_sig: [64]u8
+    for i in 0..64 {
+        bad_sig[i] = sig[i]
+    }
+    if bad_sig[0] == 97u8 {
+        bad_sig[0] = 98u8
+    } else {
+        bad_sig[0] = 97u8
+    }
+    assert(!ft.VaultVerifyHMAC(&v, "webhook", b"hello-factotum", bad_sig[..])?)
+    // Wrong key kind rejected.
+    assert(ft.VaultSignHMAC(&v, "box", b"x", sig).err == ft.FT_EACCES)
+    // AEAD seal + open + tamper reject.
+    let nonce = b"123456789012"
+    let aad = b"hdr:v1"
+    let pt = b"confidential payload"
+    var sealed: [128]u8
+    let clen = ft.VaultSealAEAD(&v, "box", nonce, aad, pt, sealed)?
+    assert(clen == pt.len + ft.AEAD_TAG_LEN)
+    var opened: [128]u8
+    let olen = ft.VaultOpenAEAD(&v, "box", nonce, aad, sealed[0..clen], opened)?
+    assert(olen == pt.len && bytesEq(opened[0..olen], pt))
+    // Tampered ciphertext rejected.
+    sealed[0] ^= 0x01u8
+    assert(ft.VaultOpenAEAD(&v, "box", nonce, aad, sealed[0..clen], opened).err == ft.FT_EACCES)
+    sealed[0] ^= 0x01u8
+    // Tampered AAD rejected.
+    assert(ft.VaultOpenAEAD(&v, "box", nonce, b"hdr:v2", sealed[0..clen], opened).err == ft.FT_EACCES)
+    // Scrub in-place and ScrubInto with exact [REDACTED].
+    var log_buf: [128]u8
+    let raw_log = b"err leaking tok_live_9876543210 in trace"
+    for i in 0..raw_log.len {
+        log_buf[i] = raw_log[i]
+    }
+    let scrubbed = ft.VaultScrub(&v, log_buf[0..raw_log.len])
+    assert(scrubbed == 1)
+    assert(!str.contains(log_buf[0..raw_log.len].as_str(), "tok_live_9876543210"))
+    assert(str.contains(log_buf[0..raw_log.len].as_str(), "[REDACTED]"))
+    var exact_buf: [128]u8
+    let elen = ft.VaultScrubInto(&v, raw_log, exact_buf)?
+    assert(exact_buf[0..elen].as_str() == "err leaking [REDACTED] in trace")
+    // Delete zeroes slot; Wipe clears all.
+    assert(ft.VaultDelete(&mut v, "api"))
+    assert(!ft.VaultDelete(&mut v, "api"))
+    assert(ft.VaultCount(&v) == 2)
+    ft.VaultWipe(&mut v)
+    assert(ft.VaultCount(&v) == 0)
+    assert(v.Slots[0].Key[0] == 0u8 && v.Slots[1].Key[0] == 0u8)
+    println("PASS pure Vault (HMAC, AEAD+tamper, metadata-only JSON, scrub, wipe)")
+}
+
+func seedVault(v: &mut ft.Vault) -> !void {
+    ft.VaultInit(v)
+    ft.VaultPut(v, "webhook", "prod", ft.KEY_HMAC, b"live-hmac-secret-9999")?
+    ft.VaultPut(v, "box", "prod", ft.KEY_AEAD, b"0123456789abcdef0123456789abcdef")?
+}
+
+func testPureHandleFrame() -> !void uses /io/stdout:wo {
+    var v: ft.Vault
+    seedVault(&mut v)?
+    var st: ft.ServerState
+    ft.ServerInit(&mut st)
+    var req: [2048]u8
+    var resp: [2048]u8
+    // Tversion
+    let tv = p9.EncodeTversion(req, p9.P9_NOTAG, 8192, p9.P9_PROTO_9P2000L.bytes())?
+    let rtv = ft.HandleFrame(&mut v, &mut st, req[0..tv], resp)?
+    assert(p9.DecodeVersion(resp[0..rtv])?.msize == 8192)
+    // Tattach
+    let ta = p9.EncodeTattach(req, 1, 1, p9.P9_NOFID, b"test", b"", 0)?
+    let rta = ft.HandleFrame(&mut v, &mut st, req[0..ta], resp)?
+    assert(p9.P9IsDir(p9.DecodeRattach(resp[0..rta])?))
+    // Walk + read /keys
+    let kn: [1]str = ["keys"]
+    let tw = p9.EncodeTwalk(req, 2, 1, 2, kn[..])?
+    let rtw = ft.HandleFrame(&mut v, &mut st, req[0..tw], resp)?
+    assert(p9.DecodeRwalk(resp[0..rtw])?.nwqid == 1)
+    let to = p9.EncodeTlopen(req, 3, 2, p9.P9_DOTL_RDONLY)?
+    let _rto = ft.HandleFrame(&mut v, &mut st, req[0..to], resp)?
+    let tr = p9.EncodeTread(req, 4, 2, 0, 1024)?
+    let rtr = ft.HandleFrame(&mut v, &mut st, req[0..tr], resp)?
+    let json = p9.DecodeRread(resp[0..rtr])?.as_str()
+    assert(str.contains(json, "webhook") && !str.contains(json, "live-hmac-secret-9999"))
+    // Reject write on /keys
+    let twbad = p9.EncodeTwrite(req, 5, 2, 0, b"nope")?
+    let rtwbad = ft.HandleFrame(&mut v, &mut st, req[0..twbad], resp)?
+    assert(p9.DecodeRlerror(resp[0..rtwbad])? == p9.P9_EROFS)
+    // /ctl put + read count + del
+    let cn: [1]str = ["ctl"]
+    let twc = p9.EncodeTwalk(req, 6, 1, 3, cn[..])?
+    let _rtwc = ft.HandleFrame(&mut v, &mut st, req[0..twc], resp)?
+    let ctl_put = p9.EncodeTwrite(req, 7, 3, 0, b"put hmac temp ci deadbeef\n")?
+    let _rctl = ft.HandleFrame(&mut v, &mut st, req[0..ctl_put], resp)?
+    assert(ft.VaultCount(&v) == 3)
+    let ctl_rd = p9.EncodeTread(req, 8, 3, 0, 64)?
+    let rctl_rd = ft.HandleFrame(&mut v, &mut st, req[0..ctl_rd], resp)?
+    assert(p9.DecodeRread(resp[0..rctl_rd])?.as_str() == "keys=3\n")
+    let ctl_del = p9.EncodeTwrite(req, 9, 3, 0, b"del temp\n")?
+    let _rctld = ft.HandleFrame(&mut v, &mut st, req[0..ctl_del], resp)?
+    assert(ft.VaultCount(&v) == 2)
+    println("PASS pure HandleFrame (/keys, /ctl, EROFS guard)")
+}
+
+func makeSockPath(mut buf: []mut u8, suffix: []u8) -> usize {
+    let pid = os.pid()
+    var n = appendBytes(buf, 0, b"/tmp/kuda-factotum-")
+    n = appendUint(buf, n, pid)
+    n = appendBytes(buf, n, suffix)
+    return n
+}
+
+func runDirectUnixServer() uses /net:rw, /clock:ro, /fs:rw {
+    var sbuf: [128]u8
+    var ep_buf: [160]u8
+    let slen = makeSockPath(sbuf, b"-direct.sock")
+    let sock_path = sbuf[0..slen].as_str()
+    var m = appendBytes(ep_buf, 0, b"unix:")
+    m = appendBytes(ep_buf, m, sock_path.bytes())
+    let endpoint = ep_buf[0..m].as_str()
+    fs.unlink(sock_path)
+    let ln = net.listen(endpoint)
+    assert(ln.err == 0)
+    defer {
+        net.close(ln.val)
+        fs.unlink(sock_path)
+    }
+    var v: ft.Vault
+    let sr = seedVault(&mut v)
+    assert(sr.err == 0)
+    atomic.store_i64(&mut g_srv_ready, 1)
+    let conn = net.accept_timeout(ln.val, 15000)
+    assert(conn.err == 0)
+    let _ig = ft.ServeConn(&mut v, conn.val, 15000)
+    net.close(conn.val)
+    ft.VaultWipe(&mut v)
+    atomic.store_i64(&mut g_srv_done, 1)
+}
+
+func runSealUnixServer() uses /net:rw, /clock:ro, /fs:rw {
+    var sbuf: [128]u8
+    var ep_buf: [160]u8
+    let slen = makeSockPath(sbuf, b"-seal.sock")
+    let sock_path = sbuf[0..slen].as_str()
+    var m = appendBytes(ep_buf, 0, b"unix:")
+    m = appendBytes(ep_buf, m, sock_path.bytes())
+    let endpoint = ep_buf[0..m].as_str()
+    fs.unlink(sock_path)
+    let ln = net.listen(endpoint)
+    assert(ln.err == 0)
+    defer {
+        net.close(ln.val)
+        fs.unlink(sock_path)
+    }
+    var v: ft.Vault
+    let sr = seedVault(&mut v)
+    assert(sr.err == 0)
+    atomic.store_i64(&mut g_seal_ready, 1)
+    let conn = net.accept_timeout(ln.val, 15000)
+    assert(conn.err == 0)
+    let _ig = ft.ServeConn(&mut v, conn.val, 15000)
+    net.close(conn.val)
+    ft.VaultWipe(&mut v)
+    atomic.store_i64(&mut g_seal_done, 1)
+}
+
+func runDirectClient() uses /factotum:ctl, /clock:ro, /io/stdout:wo {
+    while atomic.load_i64(&g_srv_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    var sbuf: [128]u8
+    let slen = makeSockPath(sbuf, b"-direct.sock")
+    let sock_path = sbuf[0..slen].as_str()
+    var c = ft.ClientDialUnix(sock_path, 5000)
+    assert(c.err == 0)
+    var client = c.val
+    defer ft.ClientClose(&mut client)
+    var kbuf: [1024]u8
+    let klen = ft.ClientListKeys(&mut client, kbuf, 5000)
+    assert(klen.err == 0)
+    let kjson = kbuf[0..klen.val].as_str()
+    assert(str.contains(kjson, "webhook") && str.contains(kjson, "box"))
+    assert(!str.contains(kjson, "live-hmac-secret-9999"))
+    var sig: [64]u8
+    let slen_sig = ft.ClientSignHMAC(&mut client, "webhook", b"k8d-attest", sig, 5000)
+    assert(slen_sig.err == 0 && slen_sig.val == 64)
+    let vok = ft.ClientVerifyHMAC(&mut client, "webhook", b"k8d-attest", sig[..], 5000)
+    assert(vok.err == 0 && vok.val)
+    let vbad = ft.ClientVerifyHMAC(&mut client, "webhook", b"tampered", sig[..], 5000)
+    assert(vbad.err == 0 && !vbad.val)
+    var sealed: [128]u8
+    let clen = ft.ClientSealAEAD(&mut client, "box", b"abcdefghijkl", b"ns:1", b"secret-msg", sealed, 5000)
+    assert(clen.err == 0 && clen.val == 26)
+    var opened: [128]u8
+    let olen = ft.ClientOpenAEAD(&mut client, "box", b"abcdefghijkl", b"ns:1", sealed[0..clen.val], opened, 5000)
+    assert(olen.err == 0 && opened[0..olen.val].as_str() == "secret-msg")
+    // Tampered tag rejected.
+    sealed[clen.val - 1] ^= 0xffu8
+    let bad = ft.ClientOpenAEAD(&mut client, "box", b"abcdefghijkl", b"ns:1", sealed[0..clen.val], opened, 5000)
+    assert(bad.err == ft.FT_EACCES)
+    println("PASS live AF_UNIX Factotum <-> ClientDialUnix")
+}
+
+func runSealedBinaryClient(bin_path: str) uses /proc:exec, /clock:ro, /io/stdout:wo {
+    while atomic.load_i64(&g_seal_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    var sbuf: [128]u8
+    let slen = makeSockPath(sbuf, b"-seal.sock")
+    let sock_path = sbuf[0..slen].as_str()
+    var out_buf: [4096]u8
+    var out_len: usize = 0
+    var args: [1]str = [sock_path]
+    let res = proc.run(bin_path, args[..], b"", out_buf, &mut out_len, 15000)
+    assert(res.err == 0 && res.val == 0)
+    let out_str = out_buf[0..out_len].as_str()
+    assert(str.contains(out_str, "SEALED_FACTOTUM_OK"))
+    println("PASS live --seal execution (zero /net, zero /env, zero /fs)")
+}
+
+func testLiveUnixAndSealProof(kuda_bin: str) -> !void uses /net:rw, /factotum:ctl, /clock:ro, /fs:rw, /proc:exec, /io/stdout:wo {
+    // 1. Live in-process AF_UNIX Factotum <-> ClientDialUnix.
+    atomic.store_i64(&mut g_srv_ready, 0)
+    atomic.store_i64(&mut g_srv_done, 0)
+    par {
+        runDirectUnixServer()
+        runDirectClient()
+    }
+    // 2. Build & verify live --seal binary declaring ONLY /factotum:ctl, /clock:ro, /io/stdout:wo.
+    var dir_buf: [128]u8
+    var src_buf: [160]u8
+    var bin_buf: [160]u8
+    var neg_buf: [160]u8
+    var dn = appendBytes(dir_buf, 0, b"/tmp/kuda-factotum-seal-")
+    dn = appendUint(dir_buf, dn, os.pid())
+    let dir = dir_buf[0..dn].as_str()
+    fs.mkdir_all(dir)?
+    let sn = appendBytes(src_buf, 0, dir.bytes())
+    let src_path = src_buf[0..appendBytes(src_buf, sn, b"/sealed_client.kd")].as_str()
+    let bn = appendBytes(bin_buf, 0, dir.bytes())
+    let bin_path = bin_buf[0..appendBytes(bin_buf, bn, b"/sealed_client")].as_str()
+    let nn = appendBytes(neg_buf, 0, dir.bytes())
+    let neg_path = neg_buf[0..appendBytes(neg_buf, nn, b"/neg_missing_cap.kd")].as_str()
+    defer {
+        fs.unlink(src_path)
+        fs.unlink(bin_path)
+        fs.unlink(neg_path)
+        let _r = fs.rmdir(dir)
+    }
+    let sealed_src = "pkg main\nimport std.factotum as ft\nfunc main() -> !i32 uses /factotum:ctl, /clock:ro, /io/stdout:wo {\n    var c = ft.ClientDialUnix(os.argv(1), 5000)?\n    defer ft.ClientClose(&mut c)\n    var sig: [64]u8\n    let sn = ft.ClientSignHMAC(&mut c, \"webhook\", b\"sealed-msg\", sig, 5000)?\n    assert(sn == 64)\n    assert(ft.ClientVerifyHMAC(&mut c, \"webhook\", b\"sealed-msg\", sig[..], 5000)?)\n    var sealed: [128]u8\n    let cl = ft.ClientSealAEAD(&mut c, \"box\", b\"999999999999\", b\"seal\", b\"zero-ambient\", sealed, 5000)?\n    var opened: [128]u8\n    let ol = ft.ClientOpenAEAD(&mut c, \"box\", b\"999999999999\", b\"seal\", sealed[0..cl], opened, 5000)?\n    assert(opened[0..ol].as_str() == \"zero-ambient\")\n    println(\"SEALED_FACTOTUM_OK\")\n    return 0\n}\n"
+    let _sw = fs.write_file(src_path, sealed_src.bytes())?
+    var out_buf: [65536]u8
+    var out_len: usize = 0
+    var build_args: [5]str = ["build", "--seal", "-o", bin_path, src_path]
+    let br = proc.run(kuda_bin, build_args[..], b"", out_buf, &mut out_len, 60000)
+    assert(br.err == 0 && br.val == 0)
+    var manifest: [65536]u8
+    var mlen: usize = 0
+    let info = p9.VerifyElfSeal(bin_path, manifest, &mut mlen)?
+    assert(info.Valid && info.ShaVerified)
+    assert(info.Factotum)
+    assert(!info.Network && !info.EnvRead && !info.FsRead && !info.FsWrite && !info.ProcExec)
+    println("PASS VerifyElfSeal (Factotum=true, Network=false, EnvRead=false, FsRead=false, FsWrite=false)")
+    // Execute the sealed binary live against our AF_UNIX Factotum server.
+    atomic.store_i64(&mut g_seal_ready, 0)
+    atomic.store_i64(&mut g_seal_done, 0)
+    par {
+        runSealUnixServer()
+        runSealedBinaryClient(bin_path)
+    }
+    // 3. Negative KD4201 compiler check: missing /factotum:ctl must fail.
+    let neg_src = "pkg main\nimport std.factotum as ft\nfunc main() -> !i32 uses /net:rw, /clock:ro {\n    var c = ft.ClientDialUnix(\"/tmp/x.sock\", 1000)?\n    ft.ClientClose(&mut c)\n    return 0\n}\n"
+    let _nw = fs.write_file(neg_path, neg_src.bytes())?
+    var check_args: [2]str = ["check", neg_path]
+    out_len = 0
+    let cr = proc.run(kuda_bin, check_args[..], b"", out_buf, &mut out_len, 60000)
+    assert(cr.err == 0 && cr.val != 0)
+    assert(str.contains(out_buf[0..out_len].as_str(), "KD4201"))
+    println("PASS negative KD4201 check (missing /factotum:ctl rejected)")
+}
+
+func main() -> !i32 uses /io/stdout:wo, /net:rw, /factotum:ctl, /clock:ro, /fs:rw, /proc:exec {
+    if os.argc() < 2 {
+        println("usage: test_std_factotum.kd <path-to-kuda>")
+        return 2
+    }
+    let kuda_bin = os.argv(1)
+    testPureVault()?
+    testPureHandleFrame()?
+    testLiveUnixAndSealProof(kuda_bin)?
+    println("ALL std.factotum TESTS PASS")
+    return 0
+}

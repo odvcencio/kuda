@@ -249,7 +249,37 @@ func testWireCodec() -> !void uses /io/stdout:wo {
     assert(plan9.ParseHeader(buf[0..3]).err != 0)
     assert(plan9.DecodeRgetattr(buf[0..rga_len - 1]).err != 0)
     assert(plan9.DecodeTread(buf[0..rle_len]).err != 0)
-    println("PASS 9P2000.L wire codec round-trips (Attr=153B payload / 160B frame)")
+    // Tstatfs / Rstatfs (8 / 9, exact 60-byte payload = 67-byte frame).
+    assert(plan9.P9_TLCREATE == 14 && plan9.P9_RLCREATE == 15)
+    assert(plan9.P9_TMKDIR == 72 && plan9.P9_RMKDIR == 73)
+    assert(plan9.P9_TUNLINKAT == 76 && plan9.P9_RUNLINKAT == 77)
+    let tsf_len = plan9.EncodeTstatfs(buf, 11, 10)?
+    assert(plan9.DecodeTstatfs(buf[0..tsf_len])? == 10)
+    let sf = plan9.StatfsResp.{ ftype: 0x01021997u32, bsize: 4096u32, blocks: 1000u64, bfree: 500u64, bavail: 400u64, files: 100u64, ffree: 50u64, fsid: 7u64, namelen: 255u32 }
+    let rsf_len = plan9.EncodeRstatfs(buf, 11, &sf)?
+    assert(rsf_len == plan9.P9_HDR_SIZE + 60)
+    let rsf = plan9.DecodeRstatfs(buf[0..rsf_len])?
+    assert(rsf.ftype == sf.ftype && rsf.bsize == 4096 && rsf.blocks == 1000 && rsf.bfree == 500 && rsf.bavail == 400 && rsf.files == 100 && rsf.ffree == 50 && rsf.fsid == 7 && rsf.namelen == 255)
+    // Tlcreate / Rlcreate (14 / 15).
+    let tlc_len = plan9.EncodeTlcreate(buf, 12, 10, b"new.txt", plan9.P9_DOTL_RDWR, 0o644, 1000)?
+    let tlc = plan9.DecodeTlcreate(buf[0..tlc_len])?
+    assert(tlc.fid == 10 && plan9.LcreateName(buf[0..tlc_len], &tlc).as_str() == "new.txt" && tlc.flags == plan9.P9_DOTL_RDWR && tlc.mode == 0o644 && tlc.gid == 1000)
+    let rlc_len = plan9.EncodeRlcreate(buf, 12, qids2[1], 8192)?
+    let rlc = plan9.DecodeRlcreate(buf[0..rlc_len])?
+    assert(qidEq(rlc.qid, qids2[1]) && rlc.iounit == 8192)
+    // Tmkdir / Rmkdir (72 / 73).
+    let tmk_len = plan9.EncodeTmkdir(buf, 13, 10, b"sub", 0o755, 1000)?
+    let tmk = plan9.DecodeTmkdir(buf[0..tmk_len])?
+    assert(tmk.dfid == 10 && plan9.MkdirName(buf[0..tmk_len], &tmk).as_str() == "sub" && tmk.mode == 0o755 && tmk.gid == 1000)
+    let rmk_len = plan9.EncodeRmkdir(buf, 13, q0)?
+    assert(qidEq(plan9.DecodeRmkdir(buf[0..rmk_len])?, q0))
+    // Tunlinkat / Runlinkat (76 / 77).
+    let tul_len = plan9.EncodeTunlinkat(buf, 14, 10, b"sub", plan9.P9_AT_REMOVEDIR)?
+    let tul = plan9.DecodeTunlinkat(buf[0..tul_len])?
+    assert(tul.dirfd == 10 && plan9.UnlinkatName(buf[0..tul_len], &tul).as_str() == "sub" && tul.flags == plan9.P9_AT_REMOVEDIR)
+    let rul_len = plan9.EncodeRunlinkat(buf, 14)?
+    plan9.DecodeRunlinkat(buf[0..rul_len])?
+    println("PASS 9P2000.L wire codec round-trips (Attr=153B, Statfs=60B, Tlcreate, Tmkdir, Tunlinkat)")
 }
 
 func testFidTable() -> !void uses /io/stdout:wo {
@@ -686,6 +716,100 @@ func testVerifyElfSeal(kuda_bin: str) -> !void uses /proc:exec, /fs:rw, /io/stdo
     println("PASS VerifyElfSeal (valid seal + code tamper + manifest tamper + unsealed reject)")
 }
 
+func testExportDir() -> !void uses /fs:rw, /io/stdout:wo {
+    var dir_buf: [128]u8
+    var f_buf: [160]u8
+    var n = appendBytes(dir_buf, 0, b"/tmp/kuda-plan9-export-")
+    n = appendUint(dir_buf, n, os.pid())
+    let root = dir_buf[0..n].as_str()
+    fs.mkdir_all(root)?
+    let fn = appendBytes(f_buf, 0, root.bytes())
+    let seed_file = f_buf[0..appendBytes(f_buf, fn, b"/seed.txt")].as_str()
+    let _sw = fs.write_file(seed_file, b"hello-export")?
+    defer {
+        fs.unlink(seed_file)
+        let _r = fs.rmdir(root)
+    }
+    var st: plan9.ExportDirState
+    plan9.ExportDirInit(&mut st)
+    var req: [4096]u8
+    var resp: [4096]u8
+    // Read-only mode: attach, statfs, walk, read, reject traversal & writes.
+    let tv = plan9.EncodeTversion(req, plan9.P9_NOTAG, 8192, plan9.P9_PROTO_9P2000L.bytes())?
+    let rtv = plan9.ExportDirHandleFrame(root, true, &mut st, req[0..tv], resp)?
+    assert(plan9.DecodeVersion(resp[0..rtv])?.msize == 8192)
+    let ta = plan9.EncodeTattach(req, 1, 1, plan9.P9_NOFID, b"kuda", b"", 0)?
+    let rta = plan9.ExportDirHandleFrame(root, true, &mut st, req[0..ta], resp)?
+    assert(plan9.P9IsDir(plan9.DecodeRattach(resp[0..rta])?))
+    let tsf = plan9.EncodeTstatfs(req, 2, 1)?
+    let rtsf = plan9.ExportDirHandleFrame(root, true, &mut st, req[0..tsf], resp)?
+    assert(plan9.DecodeRstatfs(resp[0..rtsf])?.bsize == 4096)
+    // Reject path traversal.
+    let bad_walk: [1]str = [".."]
+    let tbw = plan9.EncodeTwalk(req, 3, 1, 2, bad_walk[..])?
+    let rtbw = plan9.ExportDirHandleFrame(root, true, &mut st, req[0..tbw], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtbw])? == plan9.P9_EINVAL)
+    // Walk + read seed.txt.
+    let sw: [1]str = ["seed.txt"]
+    let tsw = plan9.EncodeTwalk(req, 4, 1, 2, sw[..])?
+    let _rtsw = plan9.ExportDirHandleFrame(root, true, &mut st, req[0..tsw], resp)?
+    let tr = plan9.EncodeTread(req, 5, 2, 0, 64)?
+    let rtr = plan9.ExportDirHandleFrame(root, true, &mut st, req[0..tr], resp)?
+    assert(plan9.DecodeRread(resp[0..rtr])?.as_str() == "hello-export")
+    // RO rejects Tlcreate, Tmkdir, Tunlinkat, Twrite.
+    let tlc = plan9.EncodeTlcreate(req, 6, 1, b"nope.txt", plan9.P9_DOTL_RDWR, 0o644, 0)?
+    let rtlc = plan9.ExportDirHandleFrame(root, true, &mut st, req[0..tlc], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtlc])? == plan9.P9_EROFS)
+    let tmk = plan9.EncodeTmkdir(req, 7, 1, b"nopedir", 0o755, 0)?
+    let rtmk = plan9.ExportDirHandleFrame(root, true, &mut st, req[0..tmk], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtmk])? == plan9.P9_EROFS)
+    let tul = plan9.EncodeTunlinkat(req, 8, 1, b"seed.txt", 0)?
+    let rtul = plan9.ExportDirHandleFrame(root, true, &mut st, req[0..tul], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtul])? == plan9.P9_EROFS)
+    let twr = plan9.EncodeTwrite(req, 9, 2, 0, b"x")?
+    let rtwr = plan9.ExportDirHandleFrame(root, true, &mut st, req[0..twr], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtwr])? == plan9.P9_EROFS)
+    // RW mode: mkdir, lcreate, write, read, readdir, unlinkat (file + dir).
+    let tmk2 = plan9.EncodeTmkdir(req, 10, 1, b"sub", 0o755, 0)?
+    let rtmk2 = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tmk2], resp)?
+    assert(plan9.P9IsDir(plan9.DecodeRmkdir(resp[0..rtmk2])?))
+    let sub_segs: [1]str = ["sub"]
+    let twsub = plan9.EncodeTwalk(req, 11, 1, 3, sub_segs[..])?
+    let _rtwsub = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..twsub], resp)?
+    let tlc2 = plan9.EncodeTlcreate(req, 12, 3, b"note.txt", plan9.P9_DOTL_RDWR, 0o644, 0)?
+    let _rtlc2 = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tlc2], resp)?
+    let twr2 = plan9.EncodeTwrite(req, 13, 3, 0, b"exported-rw")?
+    let rtwr2 = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..twr2], resp)?
+    assert(plan9.DecodeRwrite(resp[0..rtwr2])? == 11)
+    let tr2 = plan9.EncodeTread(req, 14, 3, 0, 64)?
+    let rtr2 = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tr2], resp)?
+    assert(plan9.DecodeRread(resp[0..rtr2])?.as_str() == "exported-rw")
+    // Readdir on root returns seed.txt and sub (pagination offset=0 then offset=1).
+    let trd0 = plan9.EncodeTreaddir(req, 15, 1, 0, 512)?
+    let rtrd0 = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..trd0], resp)?
+    let d0 = plan9.DecodeRreaddir(resp[0..rtrd0])?
+    var dpos: usize = 0
+    let e0 = plan9.ReadDirent(d0, dpos, &mut dpos)?
+    let e1 = plan9.ReadDirent(d0, dpos, &mut dpos)?
+    assert(dpos == d0.len && e0.offset == 1 && e1.offset == 2)
+    let trd1 = plan9.EncodeTreaddir(req, 16, 1, 1, 512)?
+    let rtrd1 = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..trd1], resp)?
+    let d1 = plan9.DecodeRreaddir(resp[0..rtrd1])?
+    var dpos1: usize = 0
+    let e1b = plan9.ReadDirent(d1, dpos1, &mut dpos1)?
+    assert(dpos1 == d1.len && e1b.offset == 2)
+    // Cleanup via Tunlinkat file + dir.
+    let twsub2 = plan9.EncodeTwalk(req, 17, 1, 4, sub_segs[..])?
+    let _rtwsub2 = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..twsub2], resp)?
+    let tul_f = plan9.EncodeTunlinkat(req, 18, 4, b"note.txt", 0)?
+    let rtul_f = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tul_f], resp)?
+    plan9.DecodeRunlinkat(resp[0..rtul_f])?
+    let tul_d = plan9.EncodeTunlinkat(req, 19, 1, b"sub", plan9.P9_AT_REMOVEDIR)?
+    let rtul_d = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tul_d], resp)?
+    plan9.DecodeRunlinkat(resp[0..rtul_d])?
+    println("PASS ExportDir (RO+EROFS, traversal reject, statfs, mkdir, lcreate, read/write, readdir, unlinkat)")
+}
+
 func main() -> !i32 uses /io/stdout:wo, /net:rw, /clock:ro, /fs:rw, /proc:exec {
     if os.argc() < 2 {
         println("usage: test_std_plan9.kd <path-to-kuda>")
@@ -695,6 +819,7 @@ func main() -> !i32 uses /io/stdout:wo, /net:rw, /clock:ro, /fs:rw, /proc:exec {
     testLegacyAndConstants()
     testWireCodec()?
     testFidTable()?
+    testExportDir()?
     testLiveTransports()?
     testVerifyElfSeal(kuda_bin)?
     println("ALL std.plan9 TESTS PASS")

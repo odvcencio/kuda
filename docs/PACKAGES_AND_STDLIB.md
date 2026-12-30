@@ -187,7 +187,8 @@ The [compiler manual](../kudac/standalone/README.md) describes `kuda get --archi
 | `std.wire` | read and write binary fields; CRC-32 (IEEE) | `EncodeUvarint(v: u64, mut dst: []mut u8) -> ?[]u8` |
 | `std.flate` | unpack gzip files and DEFLATE data | `Unpack(z: &mut Reader, data: []u8, out: []mut u8) -> usize ! FlateErr` |
 | `std.tar` | read tar archives | `CheckPath(path: []u8) -> void ! TarErr` |
-| `std.plan9` | 9P2000.L constants, pure wire codec, fixed-slab `FidTable`, ELF `.kuda.seal` verifier, and thin TCP/`AF_UNIX` client | `VerifyElfSeal(path: str, mut manifest_out: []mut u8, mut out_len: &mut usize) -> !SealInfo uses /fs:ro` |
+| `std.plan9` | 9P2000.L constants, pure wire codec (incl. `Tstatfs`, `Tlcreate`, `Tmkdir`, `Tunlinkat`), fixed-slab `FidTable`, reusable `ExportDir` host-directory 9P2000.L handler, ELF `.kuda.seal` verifier (incl. `Factotum`), and thin TCP/`AF_UNIX` client | `VerifyElfSeal(path: str, mut manifest_out: []mut u8, mut out_len: &mut usize) -> !SealInfo uses /fs:ro`, `ExportDirHandleFrame(root_dir: str, read_only: bool, st: &mut ExportDirState, req: []u8, mut resp: []mut u8) -> !usize uses /fs:rw` |
+| `std.factotum` | Zero-GC 32-slot `Vault` (HMAC-SHA256, ChaCha20-Poly1305 AEAD, metadata-only JSON, scrub, wipe), pure 9P2000.L Factotum server (`HandleFrame`, `ServeConn`), and zero-ambient-secret `AF_UNIX` client (`ClientDialUnix` using only `/factotum:ctl, /clock:ro`) | `ClientDialUnix(sock_path: str, timeout_ms: u32) -> !Client uses /factotum:ctl, /clock:ro`, `HandleFrame(v: &mut Vault, st: &mut ServerState, req: []u8, mut resp: []mut u8) -> !usize` |
 | `std.task` | check KDT1 and KDJ1 frames; add up numbers in a fixed tree order | `Crc32c(data: []u8) -> u32` |
 
 ### Network
