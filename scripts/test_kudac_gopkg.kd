@@ -624,6 +624,72 @@ func strength_mul_check(x: u32, y: u64) -> u64 {
     return (a as u64) ^ b
 }
 
+@export("if_join_max_check")
+func if_join_max_check(buf: []u8, cond: u32, sel: u32) -> u64 {
+    if buf.len < 64 {
+        return 0u64
+    }
+    var x: u64 = 10u64
+    if cond != 0u32 {
+        x = (sel & 15u32) as u64
+    }
+    var y: u64 = 0u64
+    if cond == 1u32 {
+        y = 20u64
+    } else {
+        y = 30u64
+    }
+    return (buf[x] as u64) + (buf[y] as u64)
+}
+
+@export("if_join_oob_neg")
+func if_join_oob_neg(buf: []u8, cond: u32) -> u8 {
+    if buf.len < 64 {
+        return 0u8
+    }
+    var x: u64 = 1u64
+    if cond != 0u32 {
+        x = 500u64
+    }
+    return buf[x]
+}
+
+@export("cx_safe_binop_check")
+func cx_safe_binop_check(src: []u8, tbl: []u16, lex: u64, i: u64, a: u64, b: u64, c: u64) -> u64 {
+    if src.len < 16 || tbl.len < 1024 || i >= 16u64 || lex >= 8u64 {
+        return 0u64
+    }
+    let h = ((a & 255u64) << 16u64) | ((b & 255u64) << 24u64) | ((c & 255u64) << 32u64) | ((lex & 7u64) << 40u64) | 1u64
+    let ch = src[i] as u64
+    let slot = (lex << 7u64) + ch
+    if slot >= tbl.len {
+        return h
+    }
+    return h ^ (tbl[slot] as u64)
+}
+
+@export("hot_uncond_vs_cold_else")
+func hot_uncond_vs_cold_else(hot: []u8, cold: []u32, flag: u32, n: u32) -> u64 {
+    if hot.len < 64 || cold.len < 64 {
+        return 0u64
+    }
+    var acc: u64 = 0u64
+    var k: u32 = 0u32
+    while k < n {
+        let idx = (k & 63u32) as usize
+        acc = acc + (hot[idx] as u64)
+        if flag == 99u32 {
+            if (k & 3u32) == 1u32 {
+                acc = acc ^ (cold[idx] as u64)
+            } else {
+                acc = acc + (cold[idx] as u64)
+            }
+        }
+        k = k + 1u32
+    }
+    return acc
+}
+
 @export("iter0_oob_guard")
 func iter0_oob_guard(buf: []u8, n: u32) -> u8 {
     if buf.len < 6 {
@@ -735,6 +801,10 @@ func disjoint_gpr_loops(buf: []u8, n: u32) -> u64 {
     assert(contains_bytes(asm_src, b"kudaAsmConstDispRmwCheck"))
     assert(contains_bytes(asm_src, b"kudaAsmStrengthMulCheck"))
     assert(contains_bytes(asm_src, b"kudaAsmIter0OobGuard"))
+    assert(contains_bytes(asm_src, b"kudaAsmIfJoinMaxCheck"))
+    assert(contains_bytes(asm_src, b"kudaAsmIfJoinOobNeg"))
+    assert(contains_bytes(asm_src, b"kudaAsmCxSafeBinopCheck"))
+    assert(contains_bytes(asm_src, b"kudaAsmHotUncondVsColdElse"))
     assert(contains_bytes(asm_src, b"kudaAsmDisjointGprLoops"))
     assert(contains_bytes(asm_src, b"ADDQ $1,"))
     assert(contains_bytes(asm_src, b"ORQ $4,"))
@@ -1254,6 +1324,42 @@ func TestOOBStubReturnsZero(t *testing.T) {
 	// Iteration-0 x=1000 must NOT be overwritten by in-loop x=5!
 	if g := Iter0OobGuard(buf2, 3); g != 0 {
 		t.Fatalf("Iter0OobGuard(buf2, 3) = %d, want 0", g)
+	}
+	// Non-exiting if setting x=500 must keep bounds check and return 0.
+	b64 := make([]byte, 64)
+	for i := range b64 {
+		b64[i] = byte(i + 1)
+	}
+	if g := IfJoinOobNeg(b64, 1); g != 0 {
+		t.Fatalf("IfJoinOobNeg(b64, 1) = %d, want 0", g)
+	}
+	if g := IfJoinOobNeg(b64, 0); g != 2 {
+		t.Fatalf("IfJoinOobNeg(b64, 0) = %d, want 2", g)
+	}
+	for _, c := range []uint32{0, 1, 2} {
+		for _, sel := range []uint32{0, 7, 15, 200} {
+			if g, w := IfJoinMaxCheck(b64, c, sel), PureGoIfJoinMaxCheck(b64, c, sel); g != w {
+				t.Fatalf("IfJoinMaxCheck(c=%d sel=%d): got %d want %d", c, sel, g, w)
+			}
+		}
+	}
+	tbl := make([]uint16, 1024)
+	for i := range tbl {
+		tbl[i] = uint16(i * 3 + 1)
+	}
+	for i := uint64(0); i < 16; i++ {
+		if g, w := CxSafeBinopCheck(b64[:16], tbl, i%8, i, i+1, i+2, i+3), PureGoCxSafeBinopCheck(b64[:16], tbl, i%8, i, i+1, i+2, i+3); g != w {
+			t.Fatalf("CxSafeBinopCheck(i=%d): got %x want %x", i, g, w)
+		}
+	}
+	cold := make([]uint32, 64)
+	for i := range cold {
+		cold[i] = uint32(i*11 + 5)
+	}
+	for _, fl := range []uint32{0, 99} {
+		if g, w := HotUncondVsColdElse(b64, cold, fl, 120), PureGoHotUncondVsColdElse(b64, cold, fl, 120); g != w {
+			t.Fatalf("HotUncondVsColdElse(flag=%d): got %x want %x", fl, g, w)
+		}
 	}
 }
 """
