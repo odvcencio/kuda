@@ -290,7 +290,7 @@ Cryptography
 Numbers and space
    std.math  std.math3d  std.sci  std.space  std.keyframes  x.turboquant
 Graphics, fonts and media
-   std.scene  std.selena  x.scene3d  x.font  x.textlayout  x.media  x.slides
+   std.scene  std.selena  x.scene3d  x.font  x.textlayout  x.media
 Protocols
    std.plan9  std.task  x.netplay
 

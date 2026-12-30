@@ -1,0 +1,1443 @@
+// Inline Markdown++ scanner and renderer inside x.mdpp.
+// Handles emphasis, strong, del, sub, sup, code spans, autolinks, links,
+// images, character entities, inline/display TeX math ($...$/$$...$$),
+// footnote references ([^id]), and PascalCase component tags (<Name/> and
+// <Name>...</Name>) with strict HTML escaping and fail-closed safety.
+pkg x.mdpp
+
+const (
+    MdPlain: u8 = 0
+    MdLiteral: u8 = 1
+    MdSkipped: u8 = 2
+    MdBreak: u8 = 3
+    MdCode: u8 = 4
+    MdTag: u8 = 5
+    MdAuto: u8 = 6
+    MdReference: u8 = 7
+    MdLow: u8 = 8
+    MdEmOpen: u8 = 9
+    MdEmClose: u8 = 10
+    MdStrongOpen: u8 = 11
+    MdStrongClose: u8 = 12
+    MdDelOpen: u8 = 13
+    MdDelClose: u8 = 14
+    MdLinkOpen: u8 = 15
+    MdLinkClose: u8 = 16
+    MdImage: u8 = 17
+    MdBracketed: u8 = 18
+    MdMathInline: u8 = 19
+    MdMathDisplay: u8 = 20
+    MdFootnoteRef: u8 = 21
+    MdComponentSelf: u8 = 22
+    MdComponentOpen: u8 = 23
+    MdComponentClose: u8 = 24
+    MdComponentEsc: u8 = 25
+)
+
+struct MdLink {
+    ok: bool,
+    titled: bool,
+    href: usize,
+    hrefEnd: usize,
+    hrefStop: usize,
+    title: usize,
+    titleEnd: usize,
+    end: usize,
+}
+
+struct MdRun {
+    from: usize,
+    to: usize,
+    size: usize,
+    mark: u8,
+    opens: bool,
+    closes: bool,
+}
+
+struct MdBracket {
+    at: usize,
+    run: usize,
+    image: bool,
+    dead: bool,
+}
+
+struct MdReferred {
+    end: usize,
+    value: u32,
+}
+
+var mdBase: usize
+
+var mdLast: usize
+
+var mdBaseLine: usize
+
+var mdMark: [InlineLimit]u8
+
+var mdJump: [InlineLimit]usize
+
+var mdRuns: [RunLimit]MdRun
+
+var mdRunCount: usize
+
+var mdBrackets: [BracketLimit]MdBracket
+
+var mdBracketCount: usize
+
+var mdQuoteHeading: bool
+
+var mdForContents: bool
+
+var mdIdCoded: bool
+
+var mdIdGap: bool
+
+var mdIdStart: usize
+
+func mdInline(b: usize) -> !void {
+    mdWriteText(mdBlock[b].from, mdBlock[b].to, mdBlock[b].line)?
+}
+
+func mdWriteText(from: usize, to: usize, line: usize) -> !void {
+    var end = to
+    while end > from && mdSpace(mdText[end - 1]) {
+        end -= 1
+    }
+    var start = from
+    while start < end && mdSpace(mdText[start]) {
+        start += 1
+    }
+    mdRead(start, end, line)?
+    mdWriteRange(start, end)?
+}
+
+func mdRead(from: usize, to: usize, line: usize) -> !void {
+    if to - from > InlineLimit {
+        fail mdStop(line, "more than 65536 bytes of text in one paragraph")
+    }
+    mdBase = from
+    mdLast = to
+    mdBaseLine = line
+    for i in 0..to - from {
+        mdMark[i] = MdPlain
+    }
+    mdRunCount = 0
+    mdBracketCount = 0
+    mdScan(from, to)?
+    mdQuoteHeading = false
+}
+
+func mdStopAt(at: usize, reason: str) -> i32 {
+    var line = mdBaseLine
+    for i in mdBase..at {
+        if mdText[i] == ByteNewline {
+            line += 1
+        }
+    }
+    return mdStop(line, reason)
+}
+
+func mdLineAt(at: usize) -> usize {
+    var line = mdBaseLine
+    for i in mdBase..at {
+        if mdText[i] == ByteNewline {
+            line += 1
+        }
+    }
+    return line
+}
+
+func mdNote(at: usize, mark: u8, jump: usize) {
+    mdMark[at - mdBase] = mark
+    mdJump[at - mdBase] = jump
+}
+
+func mdScan(from: usize, to: usize) -> !void {
+    let runs = mdRunCount
+    let brackets = mdBracketCount
+    var i = from
+    while i < to {
+        i = mdScanNext(i, to, brackets)?
+    }
+    mdPair(runs)
+    mdRunCount = runs
+    mdBracketCount = brackets
+}
+
+func mdScanNext(i: usize, to: usize, brackets: usize) -> !usize {
+    let c = mdText[i]
+    let next = i + 1
+    if c == ByteBackslash && next < to {
+        if mdText[next] == ByteNewline {
+            mdNote(i, MdBreak, next + 1)
+            return next + 1
+        }
+        if mdPunctuation(mdText[next]) {
+            mdNote(i, MdSkipped, next)
+            mdNote(next, MdLiteral, next + 1)
+            return next + 1
+        }
+    } else if c == ByteNewline {
+        var start = i
+        while start > mdBase && mdText[start - 1] == ByteSpace {
+            start -= 1
+        }
+        if i - start > 1 {
+            mdNote(start, MdBreak, next)
+        }
+    } else if c == ByteBacktick {
+        let n = mdTextRun(i, to)
+        let end = mdCodeEnd(i, n, to)
+        if end == 0 {
+            return i + n
+        }
+        mdNote(i, MdCode, end)
+        return end
+    } else if c == ByteDollar && mdOpts.math {
+        let end = mdScanMath(i, to)
+        if end != 0 {
+            return end
+        }
+    } else if c == ByteAmp {
+        let end = mdRefer(i, to)?.end
+        if end != 0 {
+            mdNote(i, MdReference, end)
+            return end
+        }
+    } else if c == ByteLT {
+        return mdScanTag(i, to)?
+    } else if c == ByteStar || c == ByteUnderscore {
+        return mdScanRun(i, to)?
+    } else if c == ByteTilde {
+        return mdScanTilde(i, to)?
+    } else if c == ByteLBracket || (c == ByteBang && next < to && mdText[next] == ByteLBracket) {
+        if mdBracketCount == mdBrackets.len {
+            fail mdStopAt(i, "more than 1024 open brackets")
+        }
+        let image = c == ByteBang
+        mdBrackets[mdBracketCount] = MdBracket.{ at: i, run: mdRunCount, image: image }
+        mdBracketCount += 1
+        if image {
+            return next + 1
+        }
+    } else if c == ByteRBracket && mdBracketCount > brackets {
+        return mdScanBracket(i, to, brackets)?
+    }
+    return next
+}
+
+// Scan inline `$...$` or inline `$$...$$` math. Returns end offset or 0.
+func mdScanMath(i: usize, to: usize) -> usize {
+    if i + 1 < to && mdText[i + 1] == ByteDollar {
+        var k = i + 2
+        while k + 1 < to {
+            if mdText[k] == ByteBackslash && k + 1 < to {
+                k += 2
+                continue
+            }
+            if mdText[k] == ByteDollar && mdText[k + 1] == ByteDollar {
+                if k > i + 2 {
+                    mdNote(i, MdMathDisplay, k + 2)
+                    return k + 2
+                }
+                return 0
+            }
+            k += 1
+        }
+        return 0
+    }
+    let start = i + 1
+    if start >= to || mdSpace(mdText[start]) || mdText[start] == ByteNewline || mdText[start] == ByteDollar {
+        return 0
+    }
+    var k = start
+    while k < to {
+        if mdText[k] == ByteBackslash && k + 1 < to {
+            k += 2
+            continue
+        }
+        if mdText[k] == ByteDollar {
+            let prevOk = k > start && !mdSpace(mdText[k - 1]) && mdText[k - 1] != ByteNewline
+            let nextOk = k + 1 >= to || !mdDigit(mdText[k + 1])
+            if prevOk && nextOk {
+                mdNote(i, MdMathInline, k + 1)
+                return k + 1
+            }
+            return 0
+        }
+        if mdText[k] == ByteNewline && k + 1 < to && mdText[k + 1] == ByteNewline {
+            return 0
+        }
+        k += 1
+    }
+    return 0
+}
+
+func mdTextRun(at: usize, to: usize) -> usize {
+    var i = at
+    while i < to && mdText[i] == mdText[at] {
+        i += 1
+    }
+    return i - at
+}
+
+func mdCodeEnd(at: usize, n: usize, to: usize) -> usize {
+    var i = at + n
+    while i < to {
+        if mdText[i] != ByteBacktick {
+            i += 1
+            continue
+        }
+        let m = mdTextRun(i, to)
+        i += m
+        if m == n {
+            return i
+        }
+    }
+    return 0
+}
+
+// --- <...> ---
+func mdScanTag(i: usize, to: usize) -> !usize {
+    let auto = mdAutoEnd(i, to)
+    if auto != 0 {
+        mdNote(i, MdAuto, auto)
+        return auto
+    }
+    // Check PascalCase component tags using structured parser (zero regex hacks).
+    if i + 1 < to && mdUpper(mdText[i + 1]) {
+        let comp = ParseComponentTag(mdText[0..to], i, mdLineAt(i))
+        if comp.tagEnd > comp.tagStart && comp.rawEnd <= to {
+            if mdOpts.components == ComponentReject {
+                if comp.selfClosing {
+                    fail mdStopAt(i, "a component (<Name/>) inside Markdown")
+                }
+                fail mdStopAt(i, "a component (<Name>...</Name>) inside Markdown")
+            }
+            if mdOpts.components == ComponentEscape {
+                mdNote(i, MdComponentEsc, comp.rawEnd)
+                return comp.rawEnd
+            }
+            if !comp.safe {
+                fail mdStopAt(i, comp.reason)
+            }
+            if comp.selfClosing {
+                mdNote(i, MdComponentSelf, comp.rawEnd)
+                return comp.rawEnd
+            }
+            mdNote(i, MdComponentOpen, comp.bodyStart)
+            mdScan(comp.bodyStart, comp.bodyEnd)?
+            mdNote(comp.bodyEnd, MdComponentClose, comp.rawEnd)
+            return comp.rawEnd
+        }
+    }
+    let end = mdHtmlEnd(i, to)
+    if end == 0 {
+        return i + 1
+    }
+    mdNote(i, MdTag, end)
+    return end
+}
+
+func mdAutoEnd(at: usize, to: usize) -> usize {
+    var end = at + 1
+    var mail = 0
+    while end < to && mdText[end] != ByteGT {
+        let c = mdText[end]
+        if c <= ByteSpace || c == ByteLT || c == 127 {
+            return 0
+        }
+        if c == ByteAt && mail == 0 {
+            mail = end
+        }
+        end += 1
+    }
+    if end == to {
+        return 0
+    }
+    var i = at + 1
+    while i < end && (mdLetter(mdText[i]) || (i > at + 1 && (mdDigit(mdText[i]) || mdText[i] == BytePlus || mdText[i] == ByteDot || mdText[i] == ByteDash))) {
+        i += 1
+    }
+    if i - at > 2 && i - at < 34 && i < end && mdText[i] == ByteColon {
+        return end + 1
+    }
+    if mail < at + 2 {
+        return 0
+    }
+    for k in at + 1..mail {
+        let c = mdText[k]
+        if !mdLetter(c) && !mdDigit(c) && !str.contains(".!#$%&'*+/=?^_`{|}~-", mdText[k..k + 1].as_str()) {
+            return 0
+        }
+    }
+    var part = mail + 1
+    for k in mail + 1..end + 1 {
+        let c = mdText[k]
+        if c == ByteDot || k == end {
+            if k == part || k - part > 63 || mdText[part] == ByteDash || mdText[k - 1] == ByteDash {
+                return 0
+            }
+            part = k + 1
+        } else if !mdLetter(c) && !mdDigit(c) && c != ByteDash {
+            return 0
+        }
+    }
+    return end + 1
+}
+
+func mdHtmlEnd(i: usize, to: usize) -> usize {
+    let text = mdText[i..to]
+    let end = mdTagEnd(text, 0)
+    if end != 0 {
+        return i + end
+    }
+    if mdStarts(text, b"<!-->") {
+        return i + 5
+    }
+    if mdStarts(text, b"<!--->") {
+        return i + 6
+    }
+    if mdStarts(text, b"<!--") {
+        return mdAfter(i, 4, to, b"-->")
+    }
+    if mdStarts(text, b"<?") {
+        return mdAfter(i, 2, to, b"?>")
+    }
+    if mdStarts(text, b"<![cdata[") {
+        return mdAfter(i, 9, to, b"]]>")
+    }
+    if mdStarts(text, b"<!") && text.len > 2 && mdLetter(text[2]) {
+        return mdAfter(i, 2, to, b">")
+    }
+    return 0
+}
+
+func mdAfter(at: usize, skip: usize, to: usize, low: []u8) -> usize {
+    for i in at + skip..to {
+        if mdStarts(mdText[i..to], low) {
+            return i + low.len
+        }
+    }
+    return 0
+}
+
+func mdTagEnd(text: []u8, at: usize) -> usize {
+    var i = at + 1
+    let closing = i < text.len && text[i] == ByteSlash
+    if closing {
+        i += 1
+    }
+    if i >= text.len || !mdLetter(text[i]) {
+        return 0
+    }
+    while i < text.len && (mdLetter(text[i]) || mdDigit(text[i]) || text[i] == ByteDash) {
+        i += 1
+    }
+    while true {
+        let gap = i
+        i = mdGap(text, i)
+        if i >= text.len {
+            return 0
+        }
+        if text[i] == ByteGT {
+            return i + 1
+        }
+        if closing {
+            return 0
+        }
+        if text[i] == ByteSlash {
+            if i + 1 < text.len && text[i + 1] == ByteGT {
+                return i + 2
+            }
+            return 0
+        }
+        if i == gap || (!mdLetter(text[i]) && text[i] != ByteUnderscore && text[i] != ByteColon) {
+            return 0
+        }
+        while i < text.len && (mdLetter(text[i]) || mdDigit(text[i]) || text[i] == ByteUnderscore || text[i] == ByteColon || text[i] == ByteDot || text[i] == ByteDash) {
+            i += 1
+        }
+        var value = mdGap(text, i)
+        if value >= text.len || text[value] != ByteEqual {
+            continue
+        }
+        value = mdGap(text, value + 1)
+        if value >= text.len {
+            return 0
+        }
+        let quote = text[value]
+        i = value
+        if quote == ByteQuote || quote == ByteApostrophe {
+            i += 1
+            while i < text.len && text[i] != quote {
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        while i < text.len && text[i] > ByteSpace && !str.contains("\"'=<>`", text[i..i + 1].as_str()) {
+            i += 1
+        }
+        if i == value {
+            return 0
+        }
+    }
+    return 0
+}
+
+func mdGap(text: []u8, at: usize) -> usize {
+    var i = at
+    while i < text.len && (mdSpace(text[i]) || text[i] == ByteNewline) {
+        i += 1
+    }
+    return i
+}
+
+// --- Emphasis ---
+func mdScanRun(i: usize, to: usize) -> !usize {
+    let c = mdText[i]
+    let end = i + mdTextRun(i, to)
+    if mdRunCount == mdRuns.len {
+        fail mdStopAt(i, "more than 8192 runs of * and _ in one paragraph")
+    }
+    var before: usize = 1
+    if i > mdBase {
+        var at = i - 1
+        while at > mdBase && (mdText[at] & 0xc0) == 0x80 {
+            at -= 1
+        }
+        before = mdKindOf(mdCharacter(at))
+    }
+    var after: usize = 1
+    if end < mdLast {
+        after = mdKindOf(mdCharacter(end))
+    }
+    if before == 0 || after == 0 {
+        fail mdStopAt(i, "a * or _ beside a character that is not in its tables")
+    }
+    let left = after != 1 && (after != 2 || before < 3)
+    let right = before != 1 && (before != 2 || after < 3)
+    var opens = left
+    var closes = right
+    if c == ByteUnderscore {
+        opens = left && (!right || before == 2)
+        closes = right && (!left || after == 2)
+    }
+    mdRuns[mdRunCount] = MdRun.{ from: i, to: end, size: end - i, mark: c, opens: opens, closes: closes }
+    mdRunCount += 1
+    return end
+}
+
+func mdPair(first: usize) {
+    var closer = first
+    while closer < mdRunCount {
+        let c = mdRuns[closer]
+        if !c.closes || c.from == c.to {
+            closer += 1
+            continue
+        }
+        var opener = closer
+        var found = false
+        while opener > first && !found {
+            opener -= 1
+            let o = mdRuns[opener]
+            let odd = (o.closes || c.opens) && (o.size + c.size) % 3 == 0 && (o.size % 3 != 0 || c.size % 3 != 0)
+            found = o.mark == c.mark && o.opens && o.from < o.to && !odd
+        }
+        if !found {
+            closer += 1
+            continue
+        }
+        var n: usize = 1
+        var strong: u8 = 0
+        if mdRuns[opener].to - mdRuns[opener].from > 1 && c.to - c.from > 1 {
+            n = 2
+            strong = MdStrongOpen - MdEmOpen
+        }
+        mdRuns[opener].to -= n
+        mdRuns[closer].from += n
+        let start = mdRuns[opener].to
+        if n == 2 {
+            mdNote(start + 1, MdSkipped, 0)
+            mdNote(c.from + 1, MdSkipped, 0)
+        }
+        mdNote(start, MdEmOpen + strong, 0)
+        mdNote(c.from, MdEmClose + strong, 0)
+        for i in opener + 1..closer {
+            mdRuns[i].to = mdRuns[i].from
+        }
+    }
+}
+
+func mdScanTilde(i: usize, to: usize) -> !usize {
+    var n: usize = 1
+    if i + 1 < to && mdText[i + 1] == ByteTilde {
+        n = 2
+    }
+    var end = i + n
+    while end + n <= to && (mdText[end] != ByteTilde || mdText[end + n - 1] != ByteTilde) {
+        if mdText[end] == ByteBacktick && n == 2 {
+            let size = mdTextRun(end, to)
+            let code = mdCodeEnd(end, size, to)
+            end += size
+            if code != 0 {
+                end = code
+            }
+            continue
+        }
+        if mdText[end] == ByteBackslash {
+            end += 1
+        }
+        end += 1
+    }
+    if end + n > to {
+        return i + 1
+    }
+    if end == i + n {
+        return end + n
+    }
+    if n == 1 {
+        mdNote(i, MdLow, end + 1)
+        return end + 1
+    }
+    mdNote(i, MdDelOpen, 0)
+    mdNote(i + 1, MdSkipped, 0)
+    mdScan(i + 2, end)?
+    mdNote(end, MdDelClose, 0)
+    mdNote(end + 1, MdSkipped, 0)
+    return end + 2
+}
+
+// --- Links ---
+func mdScanBracket(i: usize, to: usize, first: usize) -> !usize {
+    mdBracketCount -= 1
+    let b = mdBrackets[mdBracketCount]
+    if b.dead {
+        return i + 1
+    }
+    var start = b.at + 1
+    if b.image {
+        start += 1
+    }
+    if !b.image && start < i && mdText[start] == ByteCaret && mdNoteName(start + 1, i) {
+        if !mdOpts.footnotes {
+            fail mdStopAt(b.at, "a footnote")
+        }
+        mdNote(b.at, MdFootnoteRef, i + 1)
+        mdRunCount = b.run
+        return i + 1
+    }
+    var end: usize = 0
+    if i + 1 < to && mdText[i + 1] == ByteLParen {
+        end = mdTargetEnd(i, to)
+    }
+    if end == 0 && i + 1 < to && mdText[i + 1] == ByteLBracket {
+        let close = mdLabelEnd(i + 2, to)
+        if close > i + 2 {
+            if !mdFindTarget(i + 2, close).ok {
+                return i + 1
+            }
+            end = close + 1
+        } else if close != 0 && mdFindTarget(start, i).ok {
+            end = close + 1
+        }
+    }
+    if end == 0 && mdFindTarget(start, i).ok {
+        end = i + 1
+    }
+    if end == 0 && i + 1 < to && mdText[i + 1] == ByteLParen && start < i {
+        fail mdStopAt(b.at, "a link with a target that it cannot read (write \\[ for a bracket of the text)")
+    }
+    if end == 0 {
+        if b.image || mdTrim(mdText[start..i]).len == 0 || mdCrosses(b.run) {
+            return i + 1
+        }
+        if mdQuoteHeading && b.at == mdBase && mdText[start] != ByteBang {
+            mdNote(b.at, MdStrongOpen, 0)
+            mdNote(i, MdStrongClose, 0)
+            mdPair(b.run)
+            mdRunCount = b.run
+            return i + 1
+        }
+        mdRunCount = b.run
+        for k in b.at - mdBase..i + 1 - mdBase {
+            if mdMark[k] != MdSkipped && mdMark[k] != MdLiteral && mdMark[k] != MdReference && mdMark[k] != MdBreak {
+                mdMark[k] = MdBracketed
+            }
+        }
+        return i + 1
+    }
+    if b.image {
+        mdNote(b.at, MdImage, i)
+    } else {
+        mdNote(b.at, MdLinkOpen, i)
+        for k in first..mdBracketCount {
+            if !mdBrackets[k].image {
+                mdBrackets[k].dead = true
+            }
+        }
+    }
+    mdNote(i, MdLinkClose, end)
+    mdPair(b.run)
+    mdRunCount = b.run
+    return end
+}
+
+func mdCrosses(first: usize) -> bool {
+    for closer in first..mdRunCount {
+        if !mdRuns[closer].closes {
+            continue
+        }
+        var opener = closer
+        while opener > 0 {
+            opener -= 1
+            if mdRuns[opener].opens && mdRuns[opener].mark == mdRuns[closer].mark {
+                break
+            }
+            if opener == 0 {
+                opener = first
+                break
+            }
+        }
+        if opener < first {
+            return true
+        }
+    }
+    return false
+}
+
+func mdNoteName(from: usize, to: usize) -> bool {
+    for i in from..to {
+        let c = mdText[i]
+        if !mdLetter(c) && !mdDigit(c) && c != ByteUnderscore && c != ByteDash {
+            return false
+        }
+    }
+    return from < to
+}
+
+func mdLabelEnd(from: usize, to: usize) -> usize {
+    var i = from
+    while i < to && mdText[i] != ByteRBracket {
+        if mdText[i] == ByteLBracket {
+            return 0
+        }
+        if mdText[i] == ByteBackslash {
+            i += 1
+        }
+        i += 1
+    }
+    if i >= to {
+        return 0
+    }
+    return i
+}
+
+func mdTargetEnd(i: usize, to: usize) -> usize {
+    let link = mdReadTarget(i + 2, to)
+    let end = link.end + mdGap(mdText[link.end..to], 0)
+    if !link.ok || end >= to || mdText[end] != ByteRParen {
+        return 0
+    }
+    return end + 1
+}
+
+func mdReadTarget(from: usize, to: usize) -> MdLink {
+    var i = from + mdGap(mdText[from..to], 0)
+    var link = MdLink.{ href: i, end: i }
+    if i < to && mdText[i] == ByteLT {
+        i += 1
+        link.href = i
+        while i < to && mdText[i] != ByteGT {
+            if mdText[i] == ByteNewline || mdText[i] == ByteLT {
+                return link
+            }
+            if mdText[i] == ByteBackslash {
+                i += 1
+            }
+            i += 1
+        }
+        if i >= to {
+            return link
+        }
+        link.hrefEnd = i
+        i += 1
+    } else {
+        var depth: usize = 0
+        while i < to && mdText[i] > ByteSpace {
+            let c = mdText[i]
+            if c == ByteBackslash && i + 1 < to && mdPunctuation(mdText[i + 1]) {
+                i += 1
+            } else if c == ByteLParen {
+                depth += 1
+            } else if c == ByteRParen {
+                if depth == 0 {
+                    break
+                }
+                depth -= 1
+            }
+            i += 1
+        }
+        if depth != 0 {
+            return link
+        }
+        link.hrefEnd = i
+    }
+    link.ok = true
+    link.hrefStop = i
+    link.end = i
+    let open = i + mdGap(mdText[i..to], 0)
+    if open == i || open >= to {
+        return link
+    }
+    var close = mdText[open]
+    if close == ByteLParen {
+        close = ByteRParen
+    } else if close != ByteQuote && close != ByteApostrophe {
+        return link
+    }
+    i = open + 1
+    while i < to && mdText[i] != close {
+        if mdText[i] == ByteBackslash {
+            i += 1
+        }
+        i += 1
+    }
+    if i < to {
+        link.titled = true
+        link.title = open + 1
+        link.titleEnd = i
+        link.end = i + 1
+    }
+    return link
+}
+
+func mdFindTarget(from: usize, to: usize) -> MdLink {
+    for i in 0..mdTargetCount {
+        if mdSameLabel(from, to, mdTarget[i].label, mdTarget[i].labelEnd) {
+            return mdTarget[i].link
+        }
+    }
+    return MdLink.{  }
+}
+
+func mdSameLabel(from: usize, to: usize, other: usize, otherEnd: usize) -> bool {
+    var i = from + mdGap(mdText[from..to], 0)
+    var k = other + mdGap(mdText[other..otherEnd], 0)
+    while i < to && k < otherEnd {
+        if mdSmall(mdCharacter(i)) != mdSmall(mdCharacter(k)) {
+            return false
+        }
+        i += mdWidth(mdText[i..to], 0)
+        k += mdWidth(mdText[k..otherEnd], 0)
+        let gap = i + mdGap(mdText[i..to], 0)
+        let otherGap = k + mdGap(mdText[k..otherEnd], 0)
+        if (gap == i) != (otherGap == k) && gap != to && otherGap != otherEnd {
+            return false
+        }
+        i = gap
+        k = otherGap
+    }
+    return i == to && k == otherEnd && from != to
+}
+
+func mdLinkAt(start: usize, i: usize) -> MdLink {
+    let end = mdJump[i - mdBase]
+    if end > i + 1 && mdText[i + 1] == ByteLParen {
+        return mdReadTarget(i + 2, mdLast)
+    }
+    if end > i + 3 {
+        return mdFindTarget(i + 2, end - 1)
+    }
+    return mdFindTarget(start, i)
+}
+
+func mdCharacter(i: usize) -> u32 {
+    let c = mdText[i] as u32
+    let n = mdWidth(mdText[i..mdTextSize], 0)
+    if n < 2 {
+        return c
+    }
+    var value = c & (0x7f >> n)
+    for k in i + 1..i + n {
+        value = value << 6 | (mdText[k] & 0x3f) as u32
+    }
+    return value
+}
+
+func mdRefer(i: usize, to: usize) -> !MdReferred {
+    var end = i + 1
+    if end < to && mdText[end] == ByteHash {
+        var value: u32 = 0
+        end += 1
+        let hex = end < to && (mdText[end] | 32) == ByteLowerX
+        var limit: usize = 7
+        if hex {
+            end += 1
+            limit = 6
+        }
+        let start = end
+        while end < to && end - start < limit {
+            let c = mdText[end]
+            let low = c | 32
+            if mdDigit(c) {
+                value = value * 10 + (c - ByteZero) as u32
+                if hex {
+                    value = value - (value - (c - ByteZero) as u32) / 10 * 10 + (value - (c - ByteZero) as u32) / 10 * 16
+                }
+            } else if hex && low >= ByteLowerA && low <= ByteLowerF {
+                value = value * 16 + (low - ByteLowerA) as u32 + 10
+            } else {
+                break
+            }
+            end += 1
+        }
+        if end == start || end == to || mdText[end] != ByteSemi {
+            return MdReferred.{  }
+        }
+        if value == 0 || value > 0x10ffff || (value >= 0xd800 && value < 0xe000) {
+            value = 0xfffd
+        }
+        return MdReferred.{ end: end + 1, value: value }
+    }
+    while end < to && (mdLetter(mdText[end]) || mdDigit(mdText[end])) {
+        end += 1
+    }
+    if end == i + 1 || end == to || mdText[end] != ByteSemi {
+        return MdReferred.{  }
+    }
+    let value: u32 = match mdText[i + 1..end].as_str() {
+        "amp" => 38,
+        "lt" => 60,
+        "gt" => 62,
+        "quot" => 34,
+        "apos" => 39,
+        "nbsp" => 0xa0,
+        "copy" => 0xa9,
+        "reg" => 0xae,
+        "deg" => 0xb0,
+        "middot" => 0xb7,
+        "times" => 0xd7,
+        "ndash" => 0x2013,
+        "mdash" => 0x2014,
+        "lsquo" => 0x2018,
+        "rsquo" => 0x2019,
+        "ldquo" => 0x201c,
+        "rdquo" => 0x201d,
+        "bull" => 0x2022,
+        "hellip" => 0x2026,
+        "euro" => 0x20ac,
+        "trade" => 0x2122,
+        "larr" => 0x2190,
+        "uarr" => 0x2191,
+        "rarr" => 0x2192,
+        "darr" => 0x2193,
+        "ne" => 0x2260,
+        "le" => 0x2264,
+        "ge" => 0x2265,
+        _ => 0,
+    }
+    if value == 0 {
+        fail mdStopAt(i, "a character name such as &alpha; (write the character itself, or its number)")
+    }
+    return MdReferred.{ end: end + 1, value: value }
+}
+
+// --- Writing ---
+func mdWriteRange(from: usize, to: usize) -> !void {
+    var i = from
+    while i < to {
+        i = mdWriteNext(i, to)?
+    }
+}
+
+func mdWriteComponentOpen(tag: ComponentTag, src: []u8) -> !void {
+    mdPut(b"<div class=\"mdpp-component\" data-component=\"")
+    mdEscape(src[tag.tagStart..tag.tagEnd])
+    mdByte(ByteQuote)
+    if tag.selfClosing {
+        mdPut(b" data-self-closing=\"true\"")
+    }
+    var attrs: [ComponentAttrLimit]ComponentAttr
+    let n = ParseComponentAttrs(src[tag.attrsStart..tag.attrsEnd], attrs[..])
+    for k in 0..n {
+        let a = attrs[k]
+        mdPut(b" data-prop-")
+        for j in a.keyStart..a.keyEnd {
+            mdEscapeByte(mdLower(src[tag.attrsStart + j]))
+        }
+        mdPut(b"=\"")
+        if a.valEnd > a.valStart {
+            mdEscape(src[tag.attrsStart + a.valStart..tag.attrsStart + a.valEnd])
+        } else {
+            mdPut(b"true")
+        }
+        mdByte(ByteQuote)
+    }
+    mdByte(ByteGT)
+}
+
+func mdWriteNext(i: usize, to: usize) -> !usize {
+    let mark = mdMark[i - mdBase]
+    let jump = mdJump[i - mdBase]
+    if mark == MdPlain {
+        return mdWritePlain(i, to)?
+    }
+    if mark == MdLiteral || mark == MdBracketed {
+        mdEscape(mdText[i..i + 1])
+        return i + 1
+    }
+    if mark == MdBreak {
+        mdPut(b"<br />\n")
+        return jump
+    }
+    if mark == MdCode {
+        mdPut(b"<code>")
+        mdWriteSpan(i, jump)
+        mdPut(b"</code>")
+        return jump
+    }
+    if mark == MdTag || mark == MdComponentEsc {
+        mdEscape(mdText[i..jump])
+        return jump
+    }
+    if mark == MdMathInline {
+        mdRenderMathInto(mdText[i + 1..jump - 1], false, mdLineAt(i))?
+        return jump
+    }
+    if mark == MdMathDisplay {
+        mdPut(b"<div class=\"mdpp-math-block\">")
+        mdRenderMathInto(mdText[i + 2..jump - 2], true, mdLineAt(i))?
+        mdPut(b"</div>")
+        return jump
+    }
+    if mark == MdFootnoteRef {
+        let id = mdText[i + 2..jump - 1]
+        let num = mdUseFootnote(id, mdLineAt(i))?
+        mdPut(b"<sup class=\"footnote-ref\"><a id=\"fnref-")
+        mdEscape(id)
+        mdPut(b"\" href=\"#fn-")
+        mdEscape(id)
+        mdPut(b"\">")
+        mdNumber(num)
+        mdPut(b"</a></sup>")
+        return jump
+    }
+    if mark == MdComponentSelf {
+        let comp = ParseComponentTag(mdText[0..jump], i, mdLineAt(i))
+        mdWriteComponentOpen(comp, mdText[0..jump])?
+        mdPut(b"</div>")
+        return jump
+    }
+    if mark == MdComponentOpen {
+        let comp = ParseComponentTag(mdText[0..mdLast], i, mdLineAt(i))
+        mdWriteComponentOpen(comp, mdText[0..mdLast])?
+        return jump
+    }
+    if mark == MdComponentClose {
+        mdPut(b"</div>")
+        return jump
+    }
+    if mark == MdAuto {
+        mdWriteAuto(i + 1, jump - 1)?
+        return jump
+    }
+    if mark == MdReference {
+        mdPutCharacter(mdRefer(i, jump)?.value)
+        return jump
+    }
+    if mark == MdLow {
+        mdPut(b"<sub>")
+        mdEscape(mdText[i + 1..jump - 1])
+        mdPut(b"</sub>")
+        return jump
+    }
+    if mark == MdLinkOpen {
+        let link = mdLinkAt(i + 1, jump)
+        mdPut(b"<a href=\"")
+        mdWriteHref(i, link, false)?
+        mdByte(ByteQuote)
+        if link.titled {
+            mdPut(b" title=\"")
+            mdWriteDecoded(link.title, link.titleEnd)?
+            mdByte(ByteQuote)
+        }
+        mdByte(ByteGT)
+        return i + 1
+    }
+    if mark == MdLinkClose {
+        mdPut(b"</a>")
+        return jump
+    }
+    if mark == MdImage {
+        mdWriteImage(i, jump)?
+        return mdJump[jump - mdBase]
+    }
+    if mark == MdEmOpen {
+        mdPut(b"<em>")
+    } else if mark == MdEmClose {
+        mdPut(b"</em>")
+    } else if mark == MdStrongOpen {
+        mdPut(b"<strong>")
+    } else if mark == MdStrongClose {
+        mdPut(b"</strong>")
+    } else if mark == MdDelOpen {
+        mdPut(b"<del>")
+    } else if mark == MdDelClose {
+        mdPut(b"</del>")
+    }
+    return i + 1
+}
+
+func mdWritePlain(i: usize, to: usize) -> !usize {
+    let c = mdText[i]
+    if c == ByteDollar && !mdOpts.math && mdPlainEnd(i, to, c) > i + 1 {
+        fail mdStopAt(i, "mathematics ($...$; write \\$ for the character)")
+    }
+    if c == ByteCaret {
+        let end = mdHighEnd(i, to)
+        if end != 0 {
+            mdPut(b"<sup>")
+            mdWriteWords(i + 1, end)?
+            mdPut(b"</sup>")
+            return end + 1
+        }
+    }
+    if c == ByteColon && mdEmoji(i, to) {
+        fail mdStopAt(i, "an emoji name (:name:; write the character, or \\: for the text)")
+    }
+    if c == ByteLBrace {
+        let end = mdExpressionEnd(i, to)
+        if end != 0 {
+            mdPut(b"<gosx-expr>")
+            mdWriteWords(i + 1, end)?
+            mdPut(b"</gosx-expr>")
+            return end + 1
+        }
+    }
+    mdEscape(mdText[i..i + 1])
+    return i + 1
+}
+
+func mdPlainEnd(i: usize, to: usize, c: u8) -> usize {
+    var k = i + 1
+    while k < to && mdText[k] != ByteNewline {
+        let mark = mdMark[k - mdBase]
+        if mark == MdPlain && mdText[k] == c {
+            return k
+        }
+        if mark == MdSkipped || mark == MdReference {
+            k = mdJump[k - mdBase]
+        } else if mark == MdPlain || mark == MdLiteral {
+            k += 1
+        } else {
+            return 0
+        }
+    }
+    return 0
+}
+
+func mdHighEnd(i: usize, to: usize) -> usize {
+    let end = mdPlainEnd(i, to, ByteCaret)
+    for k in i + 1..end {
+        if mdSpace(mdText[k]) {
+            return 0
+        }
+    }
+    if end == i + 1 {
+        return 0
+    }
+    return end
+}
+
+func mdExpressionEnd(i: usize, to: usize) -> usize {
+    let end = mdPlainEnd(i, to, ByteRBrace)
+    for k in i + 1..end {
+        if mdText[k] == ByteLBrace {
+            return 0
+        }
+    }
+    if end == i + 1 {
+        return 0
+    }
+    return end
+}
+
+func mdEmoji(i: usize, to: usize) -> bool {
+    let end = mdPlainEnd(i, to, ByteColon)
+    if end < i + 2 {
+        return false
+    }
+    var digits = true
+    for k in i + 1..end {
+        let c = mdText[k]
+        if !mdDigit(c) {
+            digits = false
+        }
+        if !mdDigit(c) && (c < ByteLowerA || c > ByteLowerZ) && c != ByteUnderscore && c != BytePlus && c != ByteDash {
+            return false
+        }
+    }
+    let name = mdText[i + 1..end].as_str()
+    return !digits || name == "100" || name == "1234"
+}
+
+func mdWriteSpan(from: usize, to: usize) {
+    let n = mdTextRun(from, to)
+    var start = from + n
+    var end = to - n
+    if end - start > 1 && mdGap(mdText[start..end], 0) < end - start && mdText[start] <= ByteSpace && mdText[end - 1] <= ByteSpace && mdText[start] != ByteTab && mdText[end - 1] != ByteTab {
+        start += 1
+        end -= 1
+    }
+    for i in start..end {
+        if mdText[i] == ByteNewline {
+            mdByte(ByteSpace)
+        } else {
+            mdEscape(mdText[i..i + 1])
+        }
+    }
+}
+
+func mdWriteAuto(from: usize, to: usize) -> !void {
+    var mail = true
+    for i in from..to {
+        if mdText[i] == ByteColon {
+            mail = false
+        }
+    }
+    mdPut(b"<a href=\"")
+    if mail {
+        mdPut(b"mailto:")
+    }
+    let start = mdTextSize
+    for i in from..to {
+        mdPutText(mdText[i])?
+    }
+    mdWriteUrl(from, start, false)?
+    mdPut(b"\">")
+    mdEscape(mdText[from..to])
+    mdPut(b"</a>")
+}
+
+func mdWriteImage(i: usize, close: usize) -> !void {
+    let link = mdLinkAt(i + 2, close)
+    if link.titled {
+        mdPut(b"<figure>")
+    }
+    mdPut(b"<img src=\"")
+    mdWriteHref(i, link, true)?
+    mdPut(b"\" alt=\"")
+    mdWriteWords(i + 2, close)?
+    mdPut(b"\" />")
+    if link.titled {
+        mdPut(b"<figcaption>")
+        mdWriteDecoded(link.title, link.titleEnd)?
+        mdPut(b"</figcaption></figure>")
+    }
+}
+
+func mdWriteWords(from: usize, to: usize) -> !void {
+    var i = from
+    while i < to {
+        let mark = mdMark[i - mdBase]
+        let jump = mdJump[i - mdBase]
+        if mdForContents {
+            let end = mdLeftOut(i, to)
+            if end != 0 {
+                i = end
+                continue
+            }
+        }
+        if mark == MdPlain || mark == MdLiteral || mark == MdBracketed {
+            mdEscape(mdText[i..i + 1])
+        } else if mark == MdReference {
+            mdPutCharacter(mdRefer(i, jump)?.value)
+        } else if mark == MdCode {
+            mdWriteSpan(i, jump)
+        } else if mark == MdBreak {
+            mdByte(ByteNewline)
+        } else if mark == MdLow || mark == MdAuto {
+            mdEscape(mdText[i + 1..jump - 1])
+        }
+        if mark == MdReference || mark == MdCode || mark == MdBreak || mark == MdLow || mark == MdAuto || mark == MdTag || mark == MdLinkClose || mark == MdMathInline || mark == MdMathDisplay || mark == MdFootnoteRef || mark == MdComponentSelf || mark == MdComponentEsc {
+            i = jump
+        } else if mark == MdImage {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+}
+
+func mdWriteDecoded(from: usize, to: usize) -> !void {
+    var i = from
+    while i < to {
+        if mdText[i] == ByteAmp {
+            let r = mdRefer(i, to)?
+            if r.end != 0 {
+                mdPutCharacter(r.value)
+                i = r.end
+                continue
+            }
+        }
+        if mdText[i] == ByteBackslash && i + 1 < to && mdPunctuation(mdText[i + 1]) {
+            i += 1
+        }
+        mdEscape(mdText[i..i + 1])
+        i += 1
+    }
+}
+
+func mdWriteHref(at: usize, link: MdLink, image: bool) -> !void {
+    let start = mdTextSize
+    var i = link.href
+    while i < link.hrefEnd {
+        if mdText[i] == ByteAmp {
+            let r = mdRefer(i, link.hrefEnd)?
+            if r.end != 0 {
+                let size = mdSize
+                mdPutCharacter(r.value)
+                if r.value < 0x80 {
+                    mdPutText(r.value as u8)?
+                } else {
+                    for k in size..mdSize {
+                        mdPutText(mdOut[k])?
+                    }
+                }
+                mdSize = size
+                i = r.end
+                continue
+            }
+        }
+        if mdText[i] == ByteBackslash && i + 1 < link.hrefEnd && mdPunctuation(mdText[i + 1]) {
+            i += 1
+        }
+        mdPutText(mdText[i])?
+        i += 1
+    }
+    mdWriteUrl(at, start, image)?
+}
+
+func mdWriteUrl(at: usize, start: usize, image: bool) -> !void {
+    let url = mdText[start..mdTextSize]
+    mdTextSize = start
+    if mdStarts(url, b"javascript:") || mdStarts(url, b"vbscript:") || mdStarts(url, b"file:") || (mdStarts(url, b"data:") && !(image && mdPicture(url[5..]))) {
+        fail mdStopAt(at, "a link with the scheme javascript, vbscript, file or data")
+    }
+    for i in 0..url.len {
+        if url[i] > ByteSpace && url[i] < 127 && !str.contains("`\\\"<>[]", url[i..i + 1].as_str()) {
+            mdEscape(url[i..i + 1])
+        } else {
+            mdPercent(url[i])
+        }
+    }
+}
+
+func mdPicture(kind: []u8) -> bool {
+    let names: [5]str = ["image/png", "image/gif", "image/jpeg", "image/webp", "image/avif"]
+    for name in names {
+        if mdStarts(kind, name.bytes()) && kind.len > name.len && (kind[name.len] == ByteSemi || kind[name.len] == ByteComma) {
+            return true
+        }
+    }
+    return false
+}
+
+func mdPercent(c: u8) {
+    let digits = "0123456789ABCDEF".bytes()
+    mdByte(BytePercent)
+    mdByte(digits[(c >> 4) as usize])
+    mdByte(digits[(c & 15) as usize])
+}
+
+func mdHeadingId(b: usize, coded: bool) -> !void {
+    mdRead(mdBlock[b].from, mdBlock[b].to, mdBlock[b].line)?
+    mdIdCoded = coded
+    mdIdGap = false
+    mdIdStart = mdSize
+    var i = mdBase
+    while i < mdLast {
+        let out = mdLeftOut(i, mdLast)
+        if out != 0 {
+            i = out
+            continue
+        }
+        let mark = mdMark[i - mdBase]
+        let jump = mdJump[i - mdBase]
+        if mark == MdPlain && mdText[i] == ByteLBrace && mdExpressionEnd(i, mdLast) != 0 {
+            fail mdStopAt(i, "an expression ({...}; write \\{ for the character) in a heading")
+        }
+        if mark == MdPlain || mark == MdLiteral || mark == MdBracketed {
+            if (mdText[i] & 0xc0) != 0x80 {
+                mdIdPut(i, mdCharacter(i))?
+            }
+        } else if mark == MdReference {
+            mdIdPut(i, mdRefer(i, jump)?.value)?
+        } else if mark == MdCode || mark == MdAuto {
+            for k in i..jump {
+                if (mdText[k] & 0xc0) != 0x80 && mdText[k] != ByteBacktick {
+                    mdIdPut(k, mdCharacter(k))?
+                }
+            }
+        }
+        if mark == MdReference || mark == MdCode || mark == MdBreak || mark == MdAuto || mark == MdTag || mark == MdLinkClose || mark == MdMathInline || mark == MdMathDisplay || mark == MdFootnoteRef || mark == MdComponentSelf || mark == MdComponentEsc {
+            i = jump
+        } else {
+            i += 1
+        }
+    }
+}
+
+func mdLeftOut(i: usize, to: usize) -> usize {
+    let mark = mdMark[i - mdBase]
+    if mark == MdImage {
+        return mdJump[mdJump[i - mdBase] - mdBase]
+    }
+    if mark == MdLow {
+        return mdJump[i - mdBase]
+    }
+    if mark == MdPlain && mdText[i] == ByteCaret && mdHighEnd(i, to) != 0 {
+        return mdHighEnd(i, to) + 1
+    }
+    return 0
+}
+
+func mdIdPut(at: usize, c: u32) -> !void {
+    if c == 32 || c == 45 || c == 95 {
+        mdIdGap = mdSize > mdIdStart
+        return
+    }
+    let kind = mdKindOf(c)
+    if kind == 0 {
+        fail mdStopAt(at, "a heading with a character that is not in its tables")
+    }
+    if kind != 3 {
+        return
+    }
+    if mdIdGap {
+        mdByte(ByteDash)
+        mdIdGap = false
+    }
+    let start = mdSize
+    mdPutCharacter(mdSmall(c))
+    if mdIdCoded && c > 127 {
+        var bytes: [4]u8
+        let n = mdSize - start
+        for i in 0..n {
+            bytes[i] = mdOut[start + i]
+        }
+        mdSize = start
+        for i in 0..n {
+            mdPercent(bytes[i])
+        }
+    }
+}
+
+func mdHeadingText(b: usize) -> !void {
+    mdRead(mdBlock[b].from, mdBlock[b].to, mdBlock[b].line)?
+    mdForContents = true
+    mdWriteWords(mdBase, mdLast)?
+    mdForContents = false
+}
