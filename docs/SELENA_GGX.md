@@ -54,6 +54,8 @@ sampling distribution and brighten rough surfaces.
 | `ggxReflection(v,alpha,xi)` | Unit reflected direction in `xyz` and its probability density per steradian in `w`. Rejected draws return four zeros. |
 | `ggxPDF(v,l,alpha)` | Density per steradian for reflected direction `l`. Use it when another strategy chose `l`. |
 | `ggxBRDF(v,l,alpha,f0)` | RGB reflection per steradian. Multiply by the incident cosine `l.z` once. |
+| `ggxConductorFresnel(cosTheta,eta,k)` | Unpolarized complex-IOR conductor Fresnel reflectance for incident air (`eta` refractive index, `k` extinction). |
+| `ggxEnergyCompensation(nv,roughness,f0)` | Multi-scattering GGX energy-loss compensation factor (`>= 1.0`) from the analytic directional albedo fit. |
 
 Views on or below the horizon produce zero. A light below the horizon
 also has zero BRDF and PDF. The density over the upper hemisphere
