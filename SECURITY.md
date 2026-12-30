@@ -66,7 +66,7 @@ A recording can hold secrets. A program built with `--tape` writes what it reads
 
 - The compiler has no third-party dependencies: no Go modules, no C library and no npm packages.
 - `kuda get` fetches a module with `git` when `git` is installed. Without it, it uses its own HTTPS client: that checks the certificate of the server, treats the archive as hostile while it unpacks it, and prints the SHA-256 of the archive. In both cases `kuda get` does not know the right digest of a module, so the connection is what protects you from a changed one.
-- With a `kuda.lock` in the project, a build stops with `KD5010` when a source file changed or is not listed. `kuda audit` makes the same comparison, and reports a dependency that needs more than your `kuda.toml` allows or whose version can move.
+- With a `kuda.lock` in the project, a build stops with `KD5010` when a source file changed or is not listed. This includes a `*_test.kd` file that you name in the build. Some commands do not make this comparison: `kuda test` for the `*_test.kd` files, a build of one file for `wasm32`, `browser` or `gopkg`, and a `check` of one file without `main`. `kuda lock --verify` and `kuda audit` compare all files, and `kuda audit` also reports a dependency that needs more than your `kuda.toml` allows or whose version can move.
 - `std.tls` speaks TLS 1.3 and checks certificates. No flag turns a check off. It does not ask whether a certificate was revoked. **Nobody outside this project has reviewed it.** `kuda get` uses it only without `git` or with `--https`; `git` uses the client of your system.
 
 ### The compiler itself

@@ -1,0 +1,163 @@
+pkg webgpu_check
+
+import (
+    std.path
+    std.wire
+)
+
+const (
+    exrSide: usize = 1536
+    exrHeaderBytes: usize = 313
+    exrBytes: usize = exrHeaderBytes + exrSide * (16 + 6 * exrSide)
+)
+
+func exrField(r: &mut wire.ByteReader, tag: []u8, size: u32) -> bool {
+    if r.pos > r.data.len || tag.len > r.data.len - r.pos || r.data[r.pos..r.pos + tag.len] != tag {
+        return false
+    }
+    r.pos += tag.len
+    return wire.ReadU32LE(r) == size
+}
+
+func exrWindow(r: &mut wire.ByteReader, tag: []u8, side: u32) -> bool {
+    return exrField(r, tag, 16) && wire.ReadU64LE(r) == 0 && wire.ReadU32LE(r) == side - 1 && wire.ReadU32LE(r) == side - 1
+}
+
+// Check the exact single-part layout emitted by the browser encoder.
+// Reject a preview converted to 8-bit, FLOAT channels or a stale extent.
+func exrHeader(data: []u8, side: u32) -> bool {
+    var r = wire.NewByteReader(data)
+    if wire.ReadU32LE(&mut r) != 20000630 || wire.ReadU32LE(&mut r) != 2 || !exrField(&mut r, b"channels\x00chlist\x00", 55) {
+        return false
+    }
+    for name in b"BGR" {
+        if wire.ReadU16LE(&mut r) != name as u16 || wire.ReadU32LE(&mut r) != 1 || wire.ReadU32LE(&mut r) != 0 || wire.ReadU32LE(&mut r) != 1 || wire.ReadU32LE(&mut r) != 1 {
+            return false
+        }
+    }
+    if !exrField(&mut r, b"\x00compression\x00compression\x00", 1) || wire.ReadU8(&mut r) != 0 || !exrWindow(&mut r, b"dataWindow\x00box2i\x00", side) || !exrWindow(&mut r, b"displayWindow\x00box2i\x00", side) {
+        return false
+    }
+    if !exrField(&mut r, b"lineOrder\x00lineOrder\x00", 1) || wire.ReadU8(&mut r) != 0 || !exrField(&mut r, b"pixelAspectRatio\x00float\x00", 4) || wire.ReadF32LE(&mut r) != 1.0f32 {
+        return false
+    }
+    if !exrField(&mut r, b"screenWindowCenter\x00v2f\x00", 8) || wire.ReadU64LE(&mut r) != 0 || !exrField(&mut r, b"screenWindowWidth\x00float\x00", 4) || wire.ReadF32LE(&mut r) != 1.0f32 {
+        return false
+    }
+    return wire.ReadU8(&mut r) == 0 && r.Check().err == 0 && r.pos == exrHeaderBytes
+}
+
+struct ExrProof {
+    nearPeak: u32,
+    farPeak: u32,
+    changed: usize,
+}
+
+func exrIndex(data: []u8, side: usize) -> bool {
+    if side == 0 || side > exrSide || data.len != exrHeaderBytes + 8 * side || !exrHeader(data, side as u32) {
+        return false
+    }
+    var table = wire.NewByteReader(data[exrHeaderBytes..])
+    for y in 0..side {
+        if wire.ReadU64LE(&mut table) != (data.len + y * (8 + 6 * side)) as u64 {
+            return false
+        }
+    }
+    return true
+}
+
+func exrScanline(row: []u8, y: usize) -> bool {
+    var r = wire.NewByteReader(row)
+    return row.len > 8 && wire.ReadU32LE(&mut r) == y as u32 && wire.ReadU32LE(&mut r) == (row.len - 8) as u32
+}
+
+// HALF orders nonnegative finite values by bit pattern. Widen just the
+// peaks, which must be normal because they must exceed diffuse white.
+func exrPeak(word: u32) -> f32 {
+    if word <= 0x3c00 || word >= 0x7c00 {
+        return 0.0f32
+    }
+    return math.f32_from_bits((word + (112u32 << 10)) << 13)
+}
+
+func exrCompare(near: []u8, far: []u8, y: usize, proof: &mut ExrProof) -> bool {
+    if near.len != far.len || !exrScanline(near, y) || !exrScanline(far, y) || (near.len - 8) % 6 != 0 {
+        return false
+    }
+    for i in 0..((near.len - 8) / 2) {
+        let at = 8 + 2 * i
+        let a = (near[at] as u32) | ((near[at + 1] as u32) << 8)
+        let b = (far[at] as u32) | ((far[at + 1] as u32) << 8)
+        if (a & 0x7c00) == 0x7c00 || (b & 0x7c00) == 0x7c00 {
+            return false
+        }
+        if a < 0x8000 && a > proof.nearPeak {
+            proof.nearPeak = a
+        }
+        if b < 0x8000 && b > proof.farPeak {
+            proof.farPeak = b
+        }
+        if a != b {
+            proof.changed += 1
+        }
+    }
+    return true
+}
+
+func readExr(fd: i32, start: usize, mut dst: []mut u8) -> bool uses /fs:ro {
+    var off: usize
+    while off < dst.len {
+        let part = fs.pread(fd, (start + off) as u64, dst[off..])
+        if part.err != 0 || part.val == 0 {
+            return false
+        }
+        off += part.val
+    }
+    return true
+}
+
+func validExr(fd: i32) -> bool uses /fs:ro {
+    var index: [exrHeaderBytes + 8 * exrSide]u8
+    let size = fs.fsize(fd) ?? 0
+    return size == exrBytes as u64 && readExr(fd, 0, index[..]) && exrIndex(index[..], exrSide)
+}
+
+// Stream both downloads a row at a time. Proof memory stays proportional
+// to the image width even when validating every channel at every pixel.
+func verifyExposures(near: str, far: str) -> bool uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    var buf: [4096]u8
+    let first = path.JoinInto(near.bytes(), b"selena.exr", buf[..]) ?? b""
+    let a = fs.open_ro(first.as_str())
+    if a.err != 0 {
+        return false
+    }
+    defer fs.close(a.val)
+    let second = path.JoinInto(far.bytes(), b"selena.exr", buf[..]) ?? b""
+    let b = fs.open_ro(second.as_str())
+    if b.err != 0 {
+        return false
+    }
+    defer fs.close(b.val)
+    if !validExr(a.val) || !validExr(b.val) {
+        eprintln("Expected two uncompressed 1536 x 1536 BGR HALF files with valid scanline offsets.")
+        return false
+    }
+    var left: [8 + 6 * exrSide]u8
+    var right: [8 + 6 * exrSide]u8
+    var proof: ExrProof
+    for y in 0..exrSide {
+        let start = exrHeaderBytes + 8 * exrSide + y * left.len
+        if !readExr(a.val, start, left[..]) || !readExr(b.val, start, right[..]) || !exrCompare(left[..], right[..], y, &mut proof) {
+            eprintln("Invalid EXR scanline {} or nonfinite sample.", y)
+            return false
+        }
+    }
+    let direct = exrPeak(proof.nearPeak)
+    let distant = exrPeak(proof.farPeak)
+    if direct == 0.0f32 || distant == 0.0f32 || proof.changed < 1000 {
+        eprintln("Expected unclipped highlights and different focus.")
+        return false
+    }
+    println("Verified two {} byte BGR HALF downloads. Peaks {:.4} and {:.4}. Refocus changed {} linear channel samples.", exrBytes, direct, distant, proof.changed)
+    return true
+}

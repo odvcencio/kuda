@@ -1,0 +1,100 @@
+pkg main
+
+import (
+    kudac
+    selena_compiler as shader
+)
+
+// Only one chosen pixel crosses back to the host. The input is a
+// texture coordinate in the depth attachment, not a canvas coordinate.
+const focusSource = """
+    compute {
+        struct Pixel { x: u32; y: u32; padX: u32; padY: u32; }
+        @group(0) @binding(0) uniform coords: Pixel;
+        @group(0) @binding(1) textureDepth2d source;
+        @group(0) @binding(2) storage read_write answer: [1]u32;
+
+        @workgroup(1) kernel focusDepth(gid: global_invocation_id) {
+            answer[0u] = floatBits(load(source, coords.x, coords.y));
+        }
+    }
+    """
+
+// The player reads depth after the graph. Its slot must still belong
+// to this attachment, including on frames that skip cached passes.
+func webFocusValid(g: &shader.Graph, name: str) -> bool uses /io/stderr:wo {
+    for id in 1..g.resourceCount {
+        let target = &g.resources[id]
+        if target.id != name {
+            continue
+        }
+        if target.external || target.format != "depth32float" {
+            eprintln("--focus-depth {} needs an internal depth32float texture", name)
+            return false
+        }
+        var written = false
+        for i in 0..g.passCount {
+            let pass = &g.passes[i]
+            if pass.depth == 0 {
+                continue
+            }
+            if pass.depth != id {
+                if g.resources[pass.depth].physical == target.physical {
+                    eprintln("--focus-depth {} cannot share its texture slot with pass {}", name, pass.id)
+                    return false
+                }
+                continue
+            }
+            if written || pass.once || pass.conditional {
+                eprintln("--focus-depth {} needs one unconditional per-frame depth writer", name)
+                return false
+            }
+            written = true
+        }
+        if written {
+            return true
+        }
+        break
+    }
+    eprintln("--focus-depth needs a graph depth attachment, got {}", name)
+    return false
+}
+
+// Validate the motion module before another compile replaces its IR.
+// Wasm signatures alone cannot distinguish []u8 from []mut u32.
+func webFocusMotionValid() -> bool {
+    let size = kudac.wasm_len()
+    if size == 0 || size as usize != kudac.Built().len || !kudac.kw_memory {
+        return false
+    }
+    for f in 0..kudac.mir_fn_count() {
+        if !kudac.kw_exported(f) {
+            continue
+        }
+        let off = kudac.kw_name_off(f)
+        let n = kudac.kw_name_len(f)
+        if off > kudac.mir_name_len() || n > kudac.mir_name_len() - off {
+            return false
+        }
+        if kudac.ir_name_pool[off..off + n].as_str() != "FocusDistance" {
+            continue
+        }
+        if kudac.mir_fn_param_count(f) != 2 || kudac.mir_fn_ret_ty(f) != kudac.IR_TY_F64 || kudac.ir_fn_fallible[f] != 0 {
+            return false
+        }
+        let depth = kudac.mir_fn_param(f, 0)
+        let view = kudac.mir_fn_param(f, 1)
+        let ty = kudac.mir_loc_ty(view)
+        return kudac.mir_loc_ty(depth) == kudac.IR_TY_F64 && kudac.mir_ty_kind(ty) == kudac.IR_TY_SLICE && kudac.mir_ty_elem(ty) == kudac.IR_TY_U8 && !kudac.lw_mutable[view]
+    }
+    return false
+}
+
+func webFocusData(page: &mut WebPage, name: str) -> bool uses /fs:rw, /io/stderr:wo {
+    var stage: shader.ShaderOutput
+    if !shader.Compile(focusSource, "", &mut stage) {
+        eprintln("cannot compile depth probe at line {}: {}", stage.line, stage.message[..stage.messageBytes].as_str())
+        return false
+    }
+    return pageData(page, "focus-depth", "", name.bytes()) && pageData(page, "focus-kernel", "", stage.computeWGSL[..stage.computeBytes])
+}

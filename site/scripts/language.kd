@@ -1,0 +1,200 @@
+#!/usr/bin/env -S kuda run
+
+// From site/, render the repository's language references for --embed.
+// @mdpp_file intentionally cannot leave the source file's directory.
+pkg language
+
+import (
+    std.fs as files
+    std.text
+    x.mdpp
+)
+
+const (
+    Root = "https://github.com/odvcencio/kuda/blob/main/"
+    Newline: u8 = 10
+)
+
+var source: [262144]u8
+
+var rules: [131072]u8
+
+var markdown: [524288]u8
+
+var html: [2097152]u8
+
+var page: [2097152]u8
+
+// Redirect the links between the two local references. Keep links to files
+// that are outside the site anchored at their original repository paths.
+func rewriteLinks(src: []u8, mut out: []mut u8) -> usize {
+    let prefix = b"href=\""
+    var start: usize = 0
+    var n: usize = 0
+    while start < src.len {
+        let next = text.Find(src[start..], prefix)
+        if next.is_none() {
+            break
+        }
+        let from = start + next.val + prefix.len
+        let quote = text.Find(src[from..], b"\"")
+        guard quote.is_some() else {
+            return 0
+        }
+        let end = from + quote.val
+        let value = src[from..end].as_str()
+        n = text.Put(out, n, src[start..from])
+        if value == "SPEC.md" || value.starts_with("SPEC.md#") {
+            n = text.Put(out, n, b"/docs/spec")
+            n = text.Put(out, n, src[from + "SPEC.md".len..end])
+        } else if value == "IDIOMATIC_KUDA.md" {
+            n = text.Put(out, n, b"/docs/idioms")
+        } else if value.starts_with("../") {
+            n = text.Put(out, n, Root.bytes())
+            n = text.Put(out, n, src[from + 3..end])
+        } else {
+            if !value.starts_with("#") && !value.starts_with("/") && !value.contains(":") {
+                n = text.Put(out, n, Root.bytes())
+                n = text.Put(out, n, b"docs/")
+            }
+            n = text.Put(out, n, src[from..end])
+        }
+        start = end
+    }
+    return text.Put(out, n, src[start..])
+}
+
+func publish(path: str, length: usize) -> bool uses /fs:rw, /rand:ro, /io/stdout:wo {
+    guard length > 0 && length <= markdown.len else {
+        println("Cannot assemble {}", path)
+        return false
+    }
+    let rendered = mdpp.Render(markdown[..length], html[..])
+    guard rendered.reason == "" else {
+        println("{} line {} failed to render. {}", path, rendered.line, rendered.reason)
+        return false
+    }
+    let n = rewriteLinks(html[..rendered.size], page[..])
+    guard n > 0 && n <= page.len else {
+        println("Cannot prepare links for {}", path)
+        return false
+    }
+    let saved = files.WriteFileAtomic(path, page[..n])
+    guard saved.err == 0 && saved.val == n else {
+        println("Cannot write {}", path)
+        return false
+    }
+    println("Built {} ({} bytes)", path, n)
+    return true
+}
+
+func reference(src: []u8, note: []u8) -> usize {
+    let title = text.Find(src, b"\n")
+    guard title.is_some() && src.as_str().starts_with("# ") else {
+        return 0
+    }
+    var n = text.Put(markdown[..], 0, src[..title.val])
+    n = text.Put(markdown[..], n, b"\n\n[[toc]]\n\n")
+    n = text.Put(markdown[..], n, note)
+    return text.Put(markdown[..], n, src[title.val..])
+}
+
+// Keep every production, in source order. Section markers must still be
+// present after a grammar edit or the site build asks for a new grouping.
+func grammar(src: []u8, introduction: usize, productions: []u8) -> usize {
+    let fence = b"```ebnf\n"
+    let open = text.Find(src, fence)
+    guard open.is_some() else {
+        return 0
+    }
+    let body = open.val + fence.len
+    let close = text.Find(src[body..], b"\n```")
+    guard close.is_some() else {
+        return 0
+    }
+    var n = text.Put(markdown[..], introduction, src[open.val..body + close.val + 4])
+    n = text.Put(markdown[..], n, b"\n\n## Parser rules\n\n")
+    n = text.Put(markdown[..], n, b"These are the full contents of [grammar/kuda.rules](../grammar/kuda.rules) from this build, in file order. Each line gives the name, precedence and symbols of one production. Repeated names give alternatives.\n\n")
+    n = text.Put(markdown[..], n, b"Read `binary_expr 1R` as precedence 1 with right grouping. So `a ?? b ?? c` groups as `a ?? (b ?? c)`. Compare the [operator table](/docs/spec#23-operator-precedence). A dash leaves precedence unspecified.\n\n")
+    n = text.Put(markdown[..], n, b"From the repository root, `kuda grammar grammar/kuda.rules out.raw` generates parser tables and reports any conflicts.\n")
+    let starts = ["", "_attr_list", "const_decl", "struct_decl", "_params", "verify_decl", "_type", "block", "if_expr", "_expr", "binary_expr", "_path"]
+    let labels = ["Files and imports", "Attributes and type parameters", "Constants, variables and capabilities", "Structures, enums and traits", "Function declarations", "Verification and tests", "Types and dimensions", "Blocks and statements", "Branches and patterns", "Expressions and closures", "Operators and literals", "Paths and names"]
+    var start: usize = 0
+    for i in 0..starts.len {
+        var end = productions.len
+        if i + 1 < starts.len {
+            var buf: [64]u8
+            let marker = format(buf[..], "\n{} ", starts[i + 1]) ?? ""
+            let found = text.Find(productions[start..], marker.bytes())
+            guard marker.len > 0 && found.is_some() else {
+                println("Missing grammar section {}", starts[i + 1])
+                return 0
+            }
+            end = start + found.val + 1
+        }
+        n = text.Put(markdown[..], n, b"\n### ")
+        n = text.Put(markdown[..], n, labels[i].bytes())
+        n = text.Put(markdown[..], n, b"\n\n```text\n")
+        n = text.Put(markdown[..], n, productions[start..end])
+        if productions[end - 1] != Newline {
+            n = text.Byte(markdown[..], n, Newline)
+        }
+        n = text.Put(markdown[..], n, b"```\n")
+        start = end
+    }
+    return n
+}
+
+func main() -> i32 uses /fs:rw, /rand:ro, /io/stdout:wo {
+    let spec = files.ReadFileAll("../docs/SPEC.md", source[..]) ?? 0
+    let bytes = files.ReadFileAll("../grammar/kuda.rules", rules[..]) ?? 0
+    let intro = files.ReadFileAll("docs/content/grammar.md", markdown[..]) ?? 0
+    guard spec > 0 && bytes > 0 && intro > 0 && fs.mkdir_all("dist").err == 0 else {
+        println("Run from site/ with the repository specification and grammar present.")
+        return 1
+    }
+    if !publish("dist/grammar.html", grammar(source[..spec], intro, rules[..bytes])) {
+        return 1
+    }
+    let specNote = b"Read the [quick reference](/docs/quick-reference), explore the [grammar](/docs/grammar) or work through [semantics](/docs/semantics). This page embeds [docs/SPEC.md](https://github.com/odvcencio/kuda/blob/main/docs/SPEC.md) from the site build.\n"
+    if !publish("dist/spec.html", reference(source[..spec], specNote)) {
+        return 1
+    }
+    let guide = files.ReadFileAll("../docs/IDIOMATIC_KUDA.md", source[..]) ?? 0
+    let tip = b"Read [a worked example](/docs/reading-kuda) alongside this guide. The same guide ships in `kuda api idioms`.\n"
+    if !publish("dist/idioms.html", reference(source[..guide], tip)) {
+        return 1
+    }
+    return 0
+}
+
+test "bookmarks stay local and repository links keep their fragments" {
+    let src = b"<a href=\"SPEC.md#41-paths-and-modes\">Read</a><a href=\"#here\">Go</a><a href=\"../README.md#install\">Install</a><a href=\"IDIOMATIC_KUDA.md\">Style</a>"
+    var out: [512]u8
+    let n = rewriteLinks(src, out[..])
+    assert(out[..n].as_str() == "<a href=\"/docs/spec#41-paths-and-modes\">Read</a><a href=\"#here\">Go</a><a href=\"https://github.com/odvcencio/kuda/blob/main/README.md#install\">Install</a><a href=\"/docs/idioms\">Style</a>")
+    assert(rewriteLinks(src, out[..20]) > 20)
+}
+
+test "the grammar page carries the exact EBNF and each production in source order" uses /fs:ro {
+    let spec = files.ReadFileAll("../docs/SPEC.md", source[..])?
+    let bytes = files.ReadFileAll("../grammar/kuda.rules", rules[..])?
+    let n = grammar(source[..spec], 0, rules[..bytes])
+    assert(n > 0 && n <= markdown.len)
+    let ebnf = text.Find(source[..spec], b"```ebnf\n") ?? spec
+    assert(ebnf < spec)
+    let close = text.Find(source[ebnf..spec], b"\n```") ?? spec
+    assert(close < spec && text.Equal(markdown[..close + 4], source[ebnf..ebnf + close + 4]))
+    var at = close + 4
+    var first: usize = 0
+    while first < bytes {
+        let width = text.Find(rules[first..bytes], b"\n") ?? (bytes - first)
+        if width > 0 {
+            let found = text.Find(markdown[at..n], rules[first..first + width])
+            assert(found.is_some())
+            at += found.val + width
+        }
+        first += width + 1
+    }
+    assert(grammar(b"missing summary", 0, rules[..bytes]) == 0)
+}

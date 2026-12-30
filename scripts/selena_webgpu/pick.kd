@@ -1,0 +1,94 @@
+pkg webgpu_check
+
+// The settled focus must come from a fresh accumulation at the same aperture.
+// A successful readback alone would miss a stale image or a stuck lens.
+func pickedLens(attrs: []u8, completed: usize, before: &ExposureProof, sky: bool) -> ?ExposureProof {
+    let next = exposureState(attrs, completed, true)
+    if !next.has_val || attribute(attrs, "data-pick-state") != "ready" {
+        return none
+    }
+    let view = next.val
+    if view.epoch <= before.epoch || view.aperture != before.aperture || view.limit != before.limit {
+        return none
+    }
+    if (sky && view.focus <= 70.0) || (!sky && view.focus > 5.0) {
+        return none
+    }
+    return next
+}
+
+func pickTap(page: &Page, s: &mut StreamSample, lens: &mut ExposureProof, sky: bool) -> bool uses /net:rw, /rand:ro, /clock:ro, /io/stderr:wo {
+    // canvasBox checks the 1024 CSS pixel extent before the exposure run.
+    // Click clear water above the rays, then the body of the foreground ray.
+    let p = center(page.canvas)
+    if p.x < 512 || p.y < 512 {
+        return false
+    }
+    var x = p.x - 512 + 502
+    var y = p.y - 512 + 502
+    if sky {
+        x = p.x - 512 + 31
+        y = p.y - 512 + 10
+    }
+    if !pointer("mousePressed", x, y, 1) || !pointer("mouseReleased", x, y, 0) || node("DOM.focus", page.play, "").len == 0 {
+        return false
+    }
+    // A fast probe can be ready before the first CDP round trip. Wait for
+    // the new frame count instead of requiring the transient reading state.
+    let progress = attribute(field(node("DOM.getAttributes", page.canvas, ""), "attributes"), "data-pick-state")
+    if progress != "reading" && progress != "ready" {
+        eprintln("Expected a GPU depth read at ({}, {}), found '{}'.", x, y, progress)
+        return false
+    }
+    if !streamWait(page, s, StreamCheck.Exposure, s.completed + lens.limit) {
+        return false
+    }
+    let attrs = field(node("DOM.getAttributes", page.canvas, ""), "attributes")
+    let next = pickedLens(attrs, s.completed, lens, sky)
+    if !next.has_val {
+        eprintln("Expected a fresh depth pick after epoch {} at ({}, {}). {}", lens.epoch, x, y, attrs.as_str())
+        return false
+    }
+    * lens = next.val
+    return true
+}
+
+func pickFrozen(page: &Page, completed: usize, lens: &ExposureProof) -> bool uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stderr:wo {
+    clock.sleep_ms(250)
+    if canvasChange("", "", 0) != 0 {
+        return false
+    }
+    let attrs = field(node("DOM.getAttributes", page.canvas, ""), "attributes")
+    let still = exposureState(attrs, completed, true)
+    return still.has_val && attribute(attrs, "data-pick-state") == "ready" && still.val.epoch == lens.epoch && still.val.focus == lens.focus && still.val.aperture == lens.aperture && still.val.limit == lens.limit
+}
+
+func checkPicks(page: &Page, dir: str, s: &mut StreamSample, lens: &mut ExposureProof) -> bool uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !exposureStep(page, s, lens, "on") {
+        return false
+    }
+    let attrs = field(node("DOM.getAttributes", page.canvas, ""), "attributes")
+    if attribute(attrs, "data-pick-state") != "idle" {
+        eprintln("Expected an idle focus picker. Check the depth target and probe.")
+        return false
+    }
+    if !pickTap(page, s, lens, true) {
+        return false
+    }
+    let water = lens.focus
+    let sky = focusImage("", "", true)
+    if sky.changed < 0 || !pickFrozen(page, s.completed, lens) {
+        eprintln("The background pick did not settle.")
+        return false
+    }
+    if !pickTap(page, s, lens, false) {
+        return false
+    }
+    let ray = focusImage(dir, "picked.png", true)
+    println("Depth picks moved focus from {:.3} m to {:.3} m. {} pixels changed. Eye edge energy {} to {}.", water, lens.focus, ray.changed, sky.eyes, ray.eyes)
+    if ray.changed < 1000 || ray.eyes <= sky.eyes || !pickFrozen(page, s.completed, lens) {
+        eprintln("Expected a stable foreground pick with sharper eyes.")
+        return false
+    }
+    return true
+}
