@@ -863,6 +863,8 @@ probe.kd:2:44: slice_bounds COUNTEREXAMPLE at byte 53
 probe.kd:3:44: div_non_zero COUNTEREXAMPLE at byte 104
 ```
 
+A division of floats by zero gives an infinity or a NaN and does not stop the program. It is reported only if the divisor is zero for every input: a literal such as `0.0` or `-0.0`, a constant of the same package that is zero, or a `let` or `var` that has no other value at that place. If the verifier does not know the type of a division, as in `func f<T>(a: T, b: T) -> T { return a / b }`, the line has `UNPROVEN` in place of `COUNTEREXAMPLE`, and the exit status is 1 too. With `--json` it is an entry of its own in `contracts`, with that `status`. The verifier does not look at `/=` and `%=`, and it does not follow a divisor through a cast or a reference.
+
 An `assert` that stops such an argument is not an error. `--json` counts it in `assertion_exits`. **An empty list of counterexamples does not prove that a function is safe for every input.**
 
 #### Prove a rule used by the program

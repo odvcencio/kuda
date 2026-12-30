@@ -5527,6 +5527,7 @@ struct FlowValue {
     truth: bool, // the result of a comparison, of && or ||, or of !
     bare: bool, // the result of a comparison of what can be two numbers
     lent: bool, // a closure that names locals of the function around it
+    number: u8, // a NUM_ mark if the shape does not tell the type, or 0
     function: u32, // the node of the function whose name this is, or 0
     gives: u32, // the place in fl_parts of what a call of this closure gives, or 0
     named: u32,
@@ -7596,6 +7597,7 @@ func sema_flow(blob: []u8, src: []u8) {
     fl_parts_used = 0
     for i in 0..g_node_count {
         fl_guarded[i] = false
+        num_kind[i] = 0
         fl_part_slot[i] = 0
         cost_target[i] = AST_SYM_NONE
         cost_receiver[i] = 0
@@ -8455,6 +8457,7 @@ func fl_call(src: []u8, n: u32) -> FlowValue {
             if p != 0 && callee != AST_SYM_NONE {
                 let target = lw_last[p]
                 fl_type_check(src, target, v.shape, ch)
+                num_place(src, ch, num_type(src, target))
                 if fl_child(ast_cst_node[callee], g_ssym_type_params) != 0 {
                     fl_bound_check(src, ast_cst_node[callee], target, v.shape, ch)
                 }
@@ -8618,6 +8621,7 @@ func fl_branches(src: []u8, n: u32, take: bool) -> FlowValue {
     let outer = fl_racing
     let direct = fl_stmt == n
     let kept = mt_keeps(n, direct)
+    var counted: u8 = 0
     var tested: u32 = 0
     var arm = fl_child(n, g_sym_block)
     if loop {
@@ -8627,7 +8631,9 @@ func fl_branches(src: []u8, n: u32, take: bool) -> FlowValue {
     var priorScan = false
     if sym == fl_for {
         let input = fl_after(src, n, "in")
-        sequence = ty_strip(fl_visit(src, input, false).named, "[]")
+        let items = fl_visit(src, input, false)
+        sequence = ty_strip(items.named, "[]")
+        counted = num_items(src, input, items)
         scan = fl_find(src, input)
         if scan < fl_count {
             priorScan = fl_iteration[scan]
@@ -8716,6 +8722,13 @@ func fl_branches(src: []u8, n: u32, take: bool) -> FlowValue {
                 var item: FlowValue
                 if fl_text(src, lw_next[binding]) == "in" {
                     item.named = sequence
+                    item.number = counted
+                    let start = lw_next[lw_next[binding]]
+                    let end = lw_next[lw_next[start]]
+                    if fl_sym(start) == fl_int && fl_sym(end) == fl_int && safety_amount(src, ChildSpan.{ sym: fl_int, st: lw_start[start], en: lw_start[start] + cst_size[start] }) == 0 {
+                        // The verifier follows a loop from zero to a literal.
+                        num_kind[binding] = NUM_LOCAL
+                    }
                 }
                 if fl_sym(binding) == g_sym_identifier {
                     fl_bind(binding, item, false)
@@ -8848,6 +8861,7 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
     }
     if sym == fl_cast {
         let _arg = fl_visit(src, first, false)
+        num_place(src, first, NUM_WHOLE)
         return fl_value(src, lw_last[n])
     }
     if sym == safety_unary_sym && fl_text(src, first) == "&" && fl_text(src, lw_next[first]) == "mut" {
@@ -8880,6 +8894,7 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
         return out
     }
     if sym == g_sym_identifier {
+        num_kind[n] = num_name(src, n)
         return fl_read(src, n, take)
     }
     if sym == g_sym_block {
@@ -8928,6 +8943,10 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
         }
         if ty == 0 {
             ty_settled(x)
+            v.number = num_settled(num_value(src, x, v))
+            num_place(src, x, NUM_WHOLE)
+        } else {
+            num_place(src, x, num_type(src, ty))
         }
         if ty == 0 && fl_sym(x) == g_ssym_struct_literal {
             let di = fl_lookup_type(src, x)
@@ -8948,6 +8967,7 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
         if v.result != 0 && ty != 0 {
             v = fl_widened(src, ty, v, x)
         }
+        num_kind[first] = NUM_LOCAL
         fl_bind(first, v, false)
         fl_forget(src, first)
         if fl_sym(x) == g_ssym_call_expr && fl_text(src, lw_first[x]) == "some" {
@@ -8977,6 +8997,13 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
         let want = ty_target(src, to, base)
         ty_expect(value, want)
         let v = fl_visit(src, value, true)
+        if to == base {
+            var old: FlowValue
+            if i < fl_count {
+                old = fl_vars[i].value
+            }
+            num_place(src, value, num_value(src, to, old))
+        }
         let shift = fl_text(src, op) == "<<=" || fl_text(src, op) == ">>="
         let plain = fl_text(src, op) == "="
         if to == base && i < fl_count && !shift && (plain || fl_meet(src, op, to, fl_vars[i].value, value, v)) {
@@ -8993,6 +9020,7 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
                 fl_lhs = to
             }
             let read = fl_visit(src, to, false)
+            num_place(src, value, num_value(src, to, read))
             if plain {
                 ty_check(read.named, ty_value(src, v), value)
             } else if !fl_meet(src, op, to, read, value, v) {
@@ -9117,6 +9145,9 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
             fl_ref_field[n] = true
         }
         out.shape = ty
+        if fl_text(src, lw_last[n]) == "len" && num_counted(src, holder) {
+            out.number = NUM_WHOLE
+        }
         out.named = ty_field(src, decl, ty, base.named)
         if out.named == 0 && fl_text(src, lw_last[n]) == "val" {
             out.named = ty_strip(base.named, "!")
@@ -9137,6 +9168,7 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
                 ty_expect(lw_last[ch], want)
                 let v = fl_visit(src, lw_last[ch], true)
                 fl_type_check(src, fieldType, v.shape, ch)
+                num_place(src, lw_last[ch], num_type(src, fieldType))
                 ty_check(want, ty_value(src, v), lw_last[ch])
             }
             ch = lw_next[ch]
@@ -9213,6 +9245,7 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
         }
         if sym == sema_return_sym && !fl_inside {
             fl_type_check(src, fl_result, out.shape, x)
+            num_place(src, x, num_type(src, num_success(fl_result)))
             ty_check(ty_success(ty_of(src, fl_result)), ty_success(ty_value(src, out)), x)
             if out.result != 0 {
                 fl_propagate(src, x, out.result)
@@ -10110,8 +10143,263 @@ func fl_bin(src: []u8, n: u32) -> FlowValue {
         if x == "" || (y != "" && fl_lossy(x, y)) {
             out.shape = b.shape
         }
+        let kind = num_value(src, lw_first[n], a)
+        out.number = num_meet(kind, num_value(src, lw_last[n], b))
+        num_kind[n] = out.number
+        if kind != NUM_LITERAL {
+            num_place(src, lw_last[n], kind)
+        }
+    } else if fl_compares(op) {
+        num_place(src, lw_first[n], NUM_WHOLE)
+        num_place(src, lw_last[n], num_settled(num_value(src, lw_first[n], a)))
+    } else if op == "<<" || op == ">>" {
+        out.number = num_value(src, lw_first[n], a)
     }
     return out
+}
+
+// The NUM_ mark of a type, or of a literal that gave a value its type.
+func num_type(src: []u8, ty: u32) -> u8 {
+    if ty == 0 {
+        return NUM_OPEN
+    }
+    let t = fl_unaliased(src, ty)
+    if t != ty {
+        // A type parameter hides an alias with the same name.
+        for di in 0..g_ast_decl_count {
+            if fl_is_type_param(src, di as u32, ty) {
+                return NUM_OPEN
+            }
+        }
+    }
+    var name = fl_scalar(src, t)
+    if fl_vec(src, t) {
+        name = fl_vec_elem(src, t)
+    }
+    name = ty_primitive(name)
+    if name == "f64" || name == "f32" || name == "float" || name == "vec4f" {
+        return NUM_FLOAT
+    }
+    if sema_integer(name) || name == "vec4i" || name == "vec16u8" {
+        return NUM_WHOLE
+    }
+    return NUM_OPEN
+}
+
+// The NUM_ mark of a name where it is read, or 0 for a parameter, a pattern or
+// the name of a loop.
+func num_name(src: []u8, n: u32) -> u8 {
+    let i = fl_find(src, n)
+    if i == fl_count {
+        return NUM_PACKAGE
+    }
+    if num_kind[fl_vars[i].name] == NUM_LOCAL {
+        return NUM_LOCAL
+    }
+    return 0
+}
+
+// The NUM_ mark of the value v of node n.
+func num_value(src: []u8, n: u32, v: FlowValue) -> u8 {
+    var at = num_inner(src, n)
+    let sym = fl_sym(at)
+    if v.truth {
+        return NUM_OPEN
+    }
+    if sym == fl_binary && v.number != 0 {
+        return v.number
+    }
+    if sym == fl_int && fl_scalar(src, at) == "integer" {
+        return NUM_LITERAL
+    }
+    if sym == g_sym_identifier && v.number == 0 && v.shape == 0 && fl_find(src, at) == fl_count {
+        return num_package(src, at)
+    }
+    var kind = v.number
+    if kind == 0 {
+        kind = num_type(src, v.shape)
+    }
+    // A value of the last branch can still widen to a float of the first.
+    if kind == NUM_LITERAL || (kind == NUM_WHOLE && (sym == fl_if || sym == fl_match || sym == fl_alt || sym == g_sym_block)) {
+        return NUM_OPEN
+    }
+    return kind
+}
+
+// The place of expression n states the type of its literals. A place without a
+// type makes them whole numbers. The left operand gets the type of the place,
+// and the right one that of the left.
+func num_place(src: []u8, n: u32, kind: u8) {
+    if kind != NUM_WHOLE && kind != NUM_FLOAT {
+        return
+    }
+    var at = num_inner(src, n)
+    while fl_sym(at) == fl_binary && num_kind[at] != 0 {
+        let left = num_inner(src, lw_first[at])
+        if num_kind[at] == NUM_LITERAL {
+            num_kind[at] = kind
+        }
+        if num_kind[left] == NUM_LITERAL || (fl_sym(left) == fl_int && fl_scalar(src, left) == "integer") {
+            num_place(src, lw_last[at], kind)
+        }
+        at = left
+    }
+}
+
+// The type of the value in a result or an optional.
+func num_success(ty: u32) -> u32 {
+    var at = ty
+    while true {
+        let sym = fl_sym(at)
+        if sym == fl_error || sym == fl_opt {
+            at = lw_last[at]
+        } else if sym == g_sym_err_union {
+            at = lw_first[at]
+        } else {
+            break
+        }
+    }
+    return at
+}
+
+// The expression inside parentheses and minus signs.
+func num_inner(src: []u8, n: u32) -> u32 {
+    var at = n
+    while true {
+        if fl_sym(at) == fl_paren {
+            at = lw_next[lw_first[at]]
+        } else if fl_sym(at) == safety_unary_sym && fl_text(src, lw_first[at]) == "-" {
+            at = lw_last[at]
+        } else {
+            break
+        }
+    }
+    return at
+}
+
+// The NUM_ mark of a package variable or constant by its stated type, or by
+// its first value. A constant without a type stays a whole number, also where
+// a literal would become a float.
+func num_package(src: []u8, name: u32) -> u8 {
+    var at = name
+    for _ in 0..32 {
+        if fl_sym(at) != g_sym_identifier {
+            break
+        }
+        let i = fl_package_name(src, lw_start[at], lw_start[at] + cst_size[at])
+        if i == fl_globals {
+            return NUM_OPEN
+        }
+        let op = lw_next[fl_global[i]]
+        if fl_text(src, op) == ":" {
+            return num_type(src, lw_next[op])
+        }
+        at = num_inner(src, lw_next[op])
+    }
+    if fl_sym(at) == fl_binary && num_kind[at] != 0 {
+        return num_settled(num_kind[at])
+    }
+    if fl_sym(at) == fl_int && fl_scalar(src, at) == "integer" {
+        return NUM_WHOLE
+    }
+    if fl_sym(at) == fl_int || fl_sym(at) == fl_float {
+        return num_type(src, at)
+    }
+    return NUM_OPEN
+}
+
+// The NUM_ mark of what a loop over the value v of node n gives. A range has
+// the type of its two ends.
+func num_items(src: []u8, n: u32, v: FlowValue) -> u8 {
+    let op = lw_next[n]
+    if fl_text(src, op) == ".." || fl_text(src, op) == "..=" {
+        let end = num_glance(src, lw_next[op], 0)
+        num_place(src, lw_next[op], NUM_WHOLE)
+        return num_settled(num_meet(num_value(src, n, v), end))
+    }
+    var holder = v.shape
+    if fl_sym(holder) == fl_ref {
+        holder = lw_last[holder]
+    }
+    if fl_sym(holder) == fl_array_type || fl_sym(holder) == fl_slice_type {
+        return num_type(src, lw_last[holder])
+    }
+    return NUM_OPEN
+}
+
+// Mark the operators of an expression that the checker does not visit, the end
+// of a range. This reports nothing.
+func num_glance(src: []u8, n: u32, depth: usize) -> u8 {
+    let at = num_inner(src, n)
+    let sym = fl_sym(at)
+    var v: FlowValue
+    if depth == 32 {
+        return NUM_OPEN
+    }
+    if sym == fl_binary {
+        let left = num_glance(src, lw_first[at], depth + 1)
+        let right = num_glance(src, lw_last[at], depth + 1)
+        let op = fl_text(src, lw_next[lw_first[at]])
+        if op != "+" && op != "-" && op != "*" && op != "/" && op != "%" {
+            return NUM_OPEN
+        }
+        num_kind[at] = num_meet(left, right)
+        if left != NUM_LITERAL {
+            num_place(src, lw_last[at], left)
+        }
+        return num_kind[at]
+    }
+    if sym == fl_cast {
+        let _inner = num_glance(src, lw_first[at], depth + 1)
+        num_place(src, lw_first[at], NUM_WHOLE)
+        v.shape = lw_last[at]
+    } else if sym == g_sym_identifier && fl_find(src, at) < fl_count {
+        num_kind[at] = num_name(src, at)
+        v = fl_vars[fl_find(src, at)].value
+    } else if sym == g_ssym_field_expr && fl_sym(lw_first[at]) == g_sym_identifier && fl_find(src, lw_first[at]) < fl_count {
+        if fl_text(src, lw_last[at]) == "len" && num_counted(src, fl_vars[fl_find(src, lw_first[at])].value.shape) {
+            return NUM_WHOLE
+        }
+    } else if sym == fl_float || sym == fl_int {
+        v.shape = at
+    } else if sym == g_ssym_call_expr || sym == fl_index || sym == fl_try {
+        // Not a closure or a block, which can hide a name.
+        var part = lw_first[at]
+        while part != 0 {
+            let _part = num_glance(src, part, depth + 1)
+            part = lw_next[part]
+        }
+    }
+    return num_value(src, at, v)
+}
+
+// Whether a value of type ty has a length.
+func num_counted(src: []u8, ty: u32) -> bool {
+    var at = ty
+    if fl_sym(at) == fl_ref {
+        at = lw_last[at]
+    }
+    return fl_sym(at) == fl_slice_type || fl_sym(at) == fl_array_type || fl_scalar(src, at) == "str"
+}
+
+// An operator with a float on one side computes with floats. In `7 / n` with a
+// whole n, the place still decides about the literal.
+func num_meet(a: u8, b: u8) -> u8 {
+    if a == NUM_FLOAT || b == NUM_FLOAT {
+        return NUM_FLOAT
+    }
+    if a == NUM_OPEN || b == NUM_OPEN {
+        return NUM_OPEN
+    }
+    return a
+}
+
+// A name without a stated type gives a plain whole number the type i64.
+func num_settled(kind: u8) -> u8 {
+    if kind == NUM_LITERAL {
+        return NUM_WHOLE
+    }
+    return kind
 }
 
 // A truth value and a number do not meet in one operator. The package compiler

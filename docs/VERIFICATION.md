@@ -106,6 +106,52 @@ func Average(total: u64, count: u64) -> u64 {
 
 `xs[0]` on a slice that may be empty is reported in the same way, as `slice_bounds`.
 
+This holds for whole numbers, with `/` and with `%`. A division of floats by zero gives an infinity or a NaN and does not stop the program, so a float divisor that can be zero is not reported. This function passes:
+
+```kuda
+pkg main
+
+func Ratio(part: f64, whole: f64) -> f64 {
+    return part / whole
+}
+```
+
+A float divisor that is zero for every input is a mistake, and it is reported:
+
+```kuda
+pkg main
+
+const Rate: f64 = 0.0
+
+func Hours(work: f64) -> f64 {
+    return work / Rate
+}
+```
+
+```text
+$ kuda verify hours.kd
+hours.kd:6:17: div_non_zero COUNTEREXAMPLE at byte 80
+```
+
+The verifier knows that these are zero: a literal such as `0.0`, `0.0f64` or `-0.0`, a constant of the same package that is zero, and a `let` or `var` that has no other value at that place. A `var` that an `if`, a loop or a `&mut` can change counts as a divisor that can be zero.
+
+Sometimes the verifier does not know the type of the numbers. It then says `UNPROVEN`, and the command still ends with status 1. This happens in a function with a type parameter, because a call can choose `i64` or `f64`:
+
+```kuda
+pkg main
+
+func Share<T>(part: T, whole: T) -> T {
+    return part / whole
+}
+```
+
+```text
+$ kuda verify share.kd
+share.kd:4:17: div_non_zero UNPROVEN at byte 66: the divisor can be zero, and the type of the division is unknown
+```
+
+It does not look at `x /= y`, and it does not follow a divisor through a cast or a reference, such as `n / (xs.len as u64)`. Such a division by zero is not reported.
+
 **This search finds mistakes with zero and with empty slices, and no others.** `total / (count - 5)` passes, and so does `xs[2]` after a check that `xs` is not empty. Both can stop the program. Only a `verify` block is proved for all inputs.
 
 ## Promises that the compiler enforces

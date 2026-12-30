@@ -1126,6 +1126,19 @@ var vf_bounds_site: [512]u32
 
 var vf_div_site: [512]u32
 
+// Divisions whose divisor can be zero, where the verifier cannot tell whether
+// they are divisions of whole numbers.
+var vf_undecided: u32
+
+var vf_undecided_site: [512]u32
+
+// The probe follows one input. A name can also be zero for every input: here
+// is the depth of the block that made it so, or 0 if other values are possible.
+// After `&mut` the name can change at any place, which VF_LENT records.
+var vf_nil: [256]u32
+
+const VF_LENT: u32 = 4294967295
+
 // Report a confirmed division failure once as a contract violation. The
 // native CLI reports unproven divisors as KD3204.
 func vf_div_reported(off: u32) -> bool {
@@ -1158,6 +1171,7 @@ func vf_bind(name: ChildSpan, value: u8) -> void {
     vf_value[vf_bindings] = value
     vf_binding_node[vf_bindings] = walk_node() as u32
     vf_immutable[vf_bindings] = false
+    vf_nil[vf_bindings] = 0
     vf_bindings += 1
 }
 
@@ -1165,20 +1179,164 @@ func vf_zero(v: u8) -> bool {
     return v == VF_ZERO || v == VF_PARAM || v == VF_DIFFERENCE
 }
 
-func vf_binary(src: []u8, lhs: u8, rhs: u8, active: bool, probe: bool) -> u8 {
+func vf_float_zero(src: []u8, st: u32, en: u32) -> bool {
+    // Round as in lowering.
+    var stop = en
+    var wide = true
+    if en >= st + 3 && src[en - 3] == 102u8 {
+        wide = ast_src_eq(src, en - 3, en, "f64")
+        stop = en - 3
+    }
+    return DecimalBits(src[st..stop], wide) == 0u64
+}
+
+// Whether expression n is zero for every input.
+func vf_always_zero(src: []u8, n: u32, depth: u32) -> bool {
+    let at = num_inner(src, n)
+    let sym = fl_sym(at)
+    let st = lw_start[at]
+    let en = st + cst_size[at]
+    if at == 0 || depth >= 64 {
+        return false
+    }
+    if sym == g_vs_float_lit {
+        return vf_float_zero(src, st, en)
+    }
+    if sym == g_vs_int_lit {
+        return vf_span_is_zero(src, ChildSpan.{ sym: sym, st: st, en: en })
+    }
+    if sym == g_vs_binary_expr {
+        let left = lw_first[at]
+        let right = lw_last[at]
+        let op = fl_text(src, lw_next[left])
+        if op == "+" || op == "-" {
+            return vf_always_zero(src, left, depth + 1) && vf_always_zero(src, right, depth + 1)
+        }
+        // The other factor can be infinite, unless it is a literal.
+        return op == "*" && ((vf_always_zero(src, left, depth + 1) && vf_number(src, right)) || (vf_number(src, left) && vf_always_zero(src, right, depth + 1)))
+    }
+    if sym != g_sym_identifier {
+        return false
+    }
+    if num_kind[at] == NUM_LOCAL {
+        let i = vf_binding(src, at)
+        return i < vf_bindings && vf_nil[i] != 0 && vf_nil[i] != VF_LENT
+    }
+    let slot = fl_constant_slot(src, at)
+    if num_kind[at] != NUM_PACKAGE || slot == fl_constant_count {
+        return false
+    }
+    var part = fl_const_names[slot]
+    while part != 0 && fl_text(src, part) != "=" {
+        part = lw_next[part]
+    }
+    return vf_always_zero(src, lw_next[part], depth + 1)
+}
+
+func vf_number(src: []u8, n: u32) -> bool {
+    let sym = fl_sym(num_inner(src, n))
+    return sym == g_vs_int_lit || sym == g_vs_float_lit
+}
+
+// Record that target is zero from here to the end of the block at that depth,
+// or 0 if it can have another value.
+func vf_set_nil(src: []u8, target: u32, depth: u32) {
+    let i = vf_binding(src, fl_base(src, target))
+    if i < vf_bindings && vf_nil[i] != VF_LENT && (vf_nil[i] == 0 || depth == 0 || depth == VF_LENT) {
+        vf_nil[i] = depth
+    }
+}
+
+// A loop body runs again and a deferred block runs late. Forget what a store
+// below node n can change. A method can take its receiver as `&mut`.
+func vf_forget(src: []u8, n: u32, depth: u32) {
+    if depth >= 128 {
+        g_vf_overflow = true
+        return
+    }
+    let sym = fl_sym(n)
+    if sym == g_vs_assign_stmt || sym == g_vs_field_expr {
+        vf_set_nil(src, lw_first[n], 0)
+    } else if vf_lends(src, n) {
+        vf_set_nil(src, lw_last[n], VF_LENT)
+    }
+    var ch = lw_first[n]
+    while ch != 0 {
+        vf_forget(src, ch, depth + 1)
+        ch = lw_next[ch]
+    }
+}
+
+func vf_lends(src: []u8, n: u32) -> bool {
+    return fl_sym(n) == g_vs_unary_expr && fl_text(src, lw_first[n]) == "&" && fl_text(src, lw_next[lw_first[n]]) == "mut"
+}
+
+// The depth of the block around a node that is d deep.
+func vf_block(d: usize) -> u32 {
+    var at = d
+    while at > 0 && fl_sym(g_ast_stk_nd[at]) != g_sym_block {
+        at -= 1
+    }
+    return at as u32
+}
+
+// Keep the record of names that are zero for every input. The walk is at node
+// n of function f, and d deep.
+func vf_track(src: []u8, f: u32, n: u32, d: usize) {
+    let sym = fl_sym(n)
+    if !walk_leaving {
+        if sym == g_vs_for_stmt || sym == g_vs_while_stmt || sym == fl_par_for {
+            vf_forget(src, n, 0)
+        } else if sym == sema_defer_sym || sym == fl_ctx {
+            vf_forget(src, f, 0)
+        }
+        return
+    }
+    if sym == g_vs_field_expr {
+        vf_set_nil(src, lw_first[n], 0)
+    } else if vf_lends(src, n) {
+        vf_set_nil(src, lw_last[n], VF_LENT)
+    } else if sym == g_vs_assign_stmt {
+        let op = lw_next[lw_first[n]]
+        var block: u32 = 0
+        if fl_text(src, op) == "=" && vf_always_zero(src, lw_next[op], 0) {
+            block = vf_block(d)
+        }
+        vf_set_nil(src, lw_first[n], block)
+    }
+}
+
+// Record a division by zero at byte st. A float division gives an infinity or
+// NaN and does not stop the program. It is a mistake only if the divisor is
+// zero for every input.
+func vf_zero_divisor(kind: u8, st: u32) {
+    if vf_divzero >= VF_MAX_FINDINGS || vf_undecided >= VF_MAX_FINDINGS {
+        g_vf_overflow = true
+        return
+    }
+    if kind == NUM_WHOLE || kind == NUM_FLOAT {
+        vf_div_site[vf_divzero] = st
+        vf_divzero += 1
+    } else {
+        vf_undecided_site[vf_undecided] = st
+        vf_undecided += 1
+    }
+}
+
+func vf_binary(src: []u8, lhs: u8, rhs: u8, active: bool, probe: bool, reached: bool) -> u8 {
     let op: ChildSpan = walk_child(1)
     let st: u32 = op.st
     let en: u32 = op.en
     if ast_src_eq(src, st, en, "/") || ast_src_eq(src, st, en, "%") {
         // The oracle also tests parameter expressions against the input
         // environment before executing the body (including equal endpoints).
-        if probe && vf_zero(rhs) && (active || rhs == VF_DIFFERENCE) {
-            if vf_divzero >= VF_MAX_FINDINGS {
-                g_vf_overflow = true
-                return VF_UNKNOWN
-            }
-            vf_div_site[vf_divzero as usize] = st
-            vf_divzero += 1
+        let kind = num_kind[walk_node()]
+        var failed = vf_zero(rhs) && (active || rhs == VF_DIFFERENCE)
+        if kind == NUM_FLOAT {
+            failed = reached && vf_always_zero(src, lw_last[walk_node()], 0)
+        }
+        if probe && failed {
+            vf_zero_divisor(kind, st)
         }
         return VF_UNKNOWN
     }
@@ -1774,6 +1932,9 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool, constrained: bool) -
         }
         let st: u32 = walk_start()
         let en: u32 = st + cst_size[walk_node()]
+        if probe {
+            vf_track(src, nd, walk_node() as u32, d)
+        }
         if !walk_leaving {
             vf_left[d] = VF_UNKNOWN
             vf_right[d] = VF_UNKNOWN
@@ -1823,6 +1984,8 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool, constrained: bool) -
                             } else {
                                 g_vf_overflow = true
                             }
+                        } else if probe {
+                            vf_set_nil(src, lw_next[lw_first[g_ast_stk_nd[d - 1]]], d as u32)
                         }
                     } else if incl && same_lit {
                         var bind_val = VF_POS
@@ -1896,6 +2059,11 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool, constrained: bool) -
                 }
             }
             vf_bindings = vf_scope[d] as usize
+            for i in 0..vf_bindings {
+                if vf_nil[i] >= d && vf_nil[i] != VF_LENT {
+                    vf_nil[i] = 0
+                }
+            }
             if skip_dead == d {
                 skip_dead = 0
             }
@@ -1931,7 +2099,12 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool, constrained: bool) -
         }
         if sym == g_vs_var_spec {
             value = rhs
+            let first = fl_after(src, walk_node() as u32, "=")
+            let nil = probe && (first == 0 || vf_always_zero(src, first, 0))
             vf_bind(walk_child(0), value)
+            if nil {
+                vf_set_nil(src, lw_first[walk_node()], vf_block(d))
+            }
             if vf_bindings > 0 && vf_bindings <= 256 && vf_contracts {
                 var depth = d
                 while depth > 0 {
@@ -1995,22 +2168,17 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool, constrained: bool) -
             }
         } else if sym == g_vs_float_lit {
             // Consume the operand even when its value is zero. Otherwise the
-            // preceding operand becomes the divisor. Round as in lowering.
-            var stop = en
-            var wide = true
-            if en >= st + 3 && src[en - 3] == 102u8 {
-                wide = ast_src_eq(src, en - 3, en, "f64")
-                stop = en - 3
-            }
-            value = VF_ZERO
-            if DecimalBits(src[st..stop], wide) != 0u64 {
-                value = VF_POS
+            // preceding operand becomes the divisor.
+            value = VF_POS
+            if vf_float_zero(src, st, en) {
+                value = VF_ZERO
             }
         } else if sym == g_vs_unary_expr && rhs == VF_ZERO && ast_src_eq(src, st, st + 1, "-") {
             value = VF_ZERO
         } else if sym == g_vs_binary_expr {
             let check_div = skip_dead == 0 && ((active && skip == 0) || (constrained && skip_unknown_depth > 0 && rhs == VF_ZERO))
-            value = vf_binary(src, lhs, rhs, check_div, probe && !skipped && skip_dead == 0)
+            let reached = (active && skip == 0) || (constrained && skip_unknown_depth > 0)
+            value = vf_binary(src, lhs, rhs, check_div, probe && !skipped && skip_dead == 0, reached)
         } else if sym == g_vs_field_expr {
             if vf_contracts && fl_ref_field[walk_node()] {
                 value = VF_REF
@@ -2204,6 +2372,7 @@ func vf_run(blob: []u8, src: []u8, contracts: bool) -> bool {
     vf_contracts = contracts
     vf_bounds = 0
     vf_divzero = 0
+    vf_undecided = 0
     vf_assertion_exits = 0
     vb_reset(blob)
     if contracts {
@@ -2226,7 +2395,7 @@ func vf_run(blob: []u8, src: []u8, contracts: bool) -> bool {
             vb_block(src, nd)
         }
     }
-    return g_vf_count == 0 && !g_vf_overflow && vf_bounds == 0 && vf_divzero == 0 && vb_failed == 0 && vb_incomplete == 0
+    return g_vf_count == 0 && !g_vf_overflow && vf_bounds == 0 && vf_divzero == 0 && vf_undecided == 0 && vb_failed == 0 && vb_incomplete == 0
 }
 
 func verify_count() -> u32 {

@@ -30,6 +30,8 @@ main.kd:4:12: slice_bounds COUNTEREXAMPLE at byte 59
 main.kd:8:14: div_non_zero COUNTEREXAMPLE at byte 117
 ```
 
+A division of floats by zero gives an infinity or a NaN and does not stop the program, so `kuda verify` reports it only if the divisor is zero for every input, as in `x / 0.0`.
+
 Handle the bad case first, and `kuda verify` prints `verify passed`. The program itself still prints `3 3`:
 
 ```kuda
