@@ -148,6 +148,20 @@ var kgp_m_used_div0: bool = false
 
 var kgp_m_last_ax_loc: i32 = -1
 
+var kgp_m_cmp_valid: bool = false
+
+var kgp_m_cmp_lkind: u32 = 0
+
+var kgp_m_cmp_lval: u64 = 0
+
+var kgp_m_cmp_rkind: u32 = 0
+
+var kgp_m_cmp_rval: u64 = 0
+
+var kgp_m_cmp_signed: bool = false
+
+var kgp_m_cmp_is_test: bool = false
+
 var kgp_m_loop_cont: [32]u32
 
 var kgp_m_loop_end: [32]u32
@@ -410,6 +424,7 @@ func kgp_m_scan_block(head: u32, depth: u32, if_depth: u32, sdepth: u32) -> bool
             }
             kgp_m_touch_loc(idx, true)
         } else if k == IR_STMT_INDEX_SET {
+            kgp_m_cmp_valid = false
             let dst = mir_st_target(s)
             if dst >= mir_ex_count() || mir_ex_kind(dst) != IR_EXPR_INDEX {
                 return false
@@ -494,6 +509,7 @@ func kgp_m_prepare(fi: u32) -> bool {
     kgp_m_used_oob = false
     kgp_m_used_div0 = false
     kgp_m_last_ax_loc = -1
+    kgp_m_cmp_valid = false
     kgp_m_scan_pos = 0u32
     kgp_m_w_count = 0
     kgp_m_reuse_disabled = false
@@ -2145,6 +2161,7 @@ func kgp_m_emit_alu_op(op: u32, t: u32) {
 
 // Emit expression e directly into dst (normalized to mir_ex_ty(e)). May clobber CX, DX (and AX if dst != AX).
 func kgp_m_emit_expr_to(e: u32, dst: str, d: u32) {
+    kgp_m_cmp_valid = false
     let k = mir_ex_kind(e)
     let t = mir_ex_ty(e)
     let l = mir_ex_lhs(e)
@@ -2766,6 +2783,7 @@ func kgp_m_emit_branch(e: u32, jump_if_true: bool, lbl: u32) {
         kgp_m_lbl(l_fall)
         kgp_str(":\n")
         kgp_m_last_ax_loc = -1
+        kgp_m_cmp_valid = false
         return
     }
     if k == IR_EXPR_BINOP && jump_if_true && op == IR_OP_LAND {
@@ -2775,6 +2793,7 @@ func kgp_m_emit_branch(e: u32, jump_if_true: bool, lbl: u32) {
         kgp_m_lbl(l_fall)
         kgp_str(":\n")
         kgp_m_last_ax_loc = -1
+        kgp_m_cmp_valid = false
         return
     }
     if k == IR_EXPR_BINOP && op >= IR_OP_EQ && op <= IR_OP_GE {
@@ -2782,17 +2801,59 @@ func kgp_m_emit_branch(e: u32, jump_if_true: bool, lbl: u32) {
         let r = mir_ex_rhs(e)
         let common = mir_ex_ty(l)
         let signed = kgp_m_is_signed(common)
+        let l_kind = mir_ex_kind(l)
         let r_kind = mir_ex_kind(r)
-        // Direct LHS operand when GPR-resident local (zero move into AX!).
-        var lhs_op: str = "AX"
-        let l_loc = if mir_ex_kind(l) == IR_EXPR_LOCAL {
+        // Compute canonical comparison key for ultra-conservative EFLAGS reuse.
+        var lkind: u32 = 0u32
+        var lval: u64 = 0u64
+        var rkind: u32 = 0u32
+        var rval: u64 = 0u64
+        let l_loc = if l_kind == IR_EXPR_LOCAL {
             kgp_m_find_loc(mir_ex_lhs(l))
         } else {
             -1
         }
+        if l_loc >= 0 {
+            lkind = 1u32
+            lval = l_loc as u64
+        } else if l_kind == IR_EXPR_LEN {
+            let ls = kgp_m_find_loc(mir_ex_lhs(mir_ex_lhs(l)))
+            if ls >= 0 {
+                lkind = 2u32
+                lval = kgp_m_loc_param_idx[ls as usize] as u64
+            }
+        }
+        if r_kind == IR_EXPR_INT || r_kind == IR_EXPR_BOOL {
+            var rv_k = mir_ex_ival(r)
+            if r_kind == IR_EXPR_INT && mir_ty_repr(mir_ex_ty(r)) != IR_TY_U64 {
+                rv_k = ir_narrow(mir_ex_ty(r), rv_k)
+            }
+            if kgp_m_fits_i32(rv_k) {
+                rkind = 1u32
+                rval = rv_k as u64
+            }
+        } else if r_kind == IR_EXPR_LOCAL {
+            let r_loc_k = kgp_m_find_loc(mir_ex_lhs(r))
+            if r_loc_k >= 0 && mir_ex_ty(r) == common {
+                rkind = 2u32
+                rval = r_loc_k as u64
+            }
+        } else if r_kind == IR_EXPR_LEN {
+            let rs = kgp_m_find_loc(mir_ex_lhs(mir_ex_lhs(r)))
+            if rs >= 0 {
+                rkind = 3u32
+                rval = kgp_m_loc_param_idx[rs as usize] as u64
+            }
+        }
+        if kgp_m_cmp_valid && lkind != 0u32 && rkind != 0u32 && lkind == kgp_m_cmp_lkind && lval == kgp_m_cmp_lval && rkind == kgp_m_cmp_rkind && rval == kgp_m_cmp_rval && signed == kgp_m_cmp_signed && (!kgp_m_cmp_is_test || op == IR_OP_EQ || op == IR_OP_NE) {
+            kgp_m_emit_jcc(op, signed, jump_if_true, lbl)
+            return
+        }
+        // Direct LHS operand when GPR-resident local (zero move into AX!).
+        var lhs_op: str = "AX"
         if l_loc >= 0 && kgp_m_loc_reg[l_loc as usize] >= 0 {
             lhs_op = kgp_m_reg_name(kgp_m_loc_reg[l_loc as usize])
-        } else if mir_ex_kind(l) == IR_EXPR_LEN {
+        } else if l_kind == IR_EXPR_LEN {
             let sidx = kgp_m_find_loc(mir_ex_lhs(mir_ex_lhs(l))) as usize
             let pi = kgp_m_loc_param_idx[sidx] as usize
             if (r_kind == IR_EXPR_INT || r_kind == IR_EXPR_BOOL) && kgp_m_fits_i32(mir_ex_ival(r)) {
@@ -2801,6 +2862,13 @@ func kgp_m_emit_branch(e: u32, jump_if_true: bool, lbl: u32) {
                 kgp_str(", $")
                 kgp_signed(mir_ex_ival(r))
                 kgp_b(ASCII_NL)
+                kgp_m_cmp_valid = lkind != 0u32 && rkind != 0u32
+                kgp_m_cmp_lkind = lkind
+                kgp_m_cmp_lval = lval
+                kgp_m_cmp_rkind = rkind
+                kgp_m_cmp_rval = rval
+                kgp_m_cmp_signed = signed
+                kgp_m_cmp_is_test = false
                 kgp_m_emit_jcc(op, signed, jump_if_true, lbl)
                 return
             }
@@ -2814,12 +2882,14 @@ func kgp_m_emit_branch(e: u32, jump_if_true: bool, lbl: u32) {
                 rv = ir_narrow(mir_ex_ty(r), rv)
             }
             if kgp_m_fits_i32(rv) {
+                var used_test = false
                 if rv == 0i64 && (op == IR_OP_EQ || op == IR_OP_NE) {
                     kgp_str("\tTESTQ ")
                     kgp_str(lhs_op)
                     kgp_str(", ")
                     kgp_str(lhs_op)
                     kgp_b(ASCII_NL)
+                    used_test = true
                 } else {
                     kgp_str("\tCMPQ ")
                     kgp_str(lhs_op)
@@ -2827,6 +2897,13 @@ func kgp_m_emit_branch(e: u32, jump_if_true: bool, lbl: u32) {
                     kgp_signed(rv)
                     kgp_b(ASCII_NL)
                 }
+                kgp_m_cmp_valid = lkind != 0u32 && rkind != 0u32
+                kgp_m_cmp_lkind = lkind
+                kgp_m_cmp_lval = lval
+                kgp_m_cmp_rkind = rkind
+                kgp_m_cmp_rval = rval
+                kgp_m_cmp_signed = signed
+                kgp_m_cmp_is_test = used_test
                 kgp_m_emit_jcc(op, signed, jump_if_true, lbl)
                 return
             }
@@ -2834,6 +2911,13 @@ func kgp_m_emit_branch(e: u32, jump_if_true: bool, lbl: u32) {
             let sidx = kgp_m_find_loc(mir_ex_lhs(mir_ex_lhs(r))) as usize
             let pi = kgp_m_loc_param_idx[sidx] as usize
             kgp_m_cmp_slice_len(lhs_op, pi)
+            kgp_m_cmp_valid = lkind != 0u32 && rkind != 0u32
+            kgp_m_cmp_lkind = lkind
+            kgp_m_cmp_lval = lval
+            kgp_m_cmp_rkind = rkind
+            kgp_m_cmp_rval = rval
+            kgp_m_cmp_signed = signed
+            kgp_m_cmp_is_test = false
             kgp_m_emit_jcc(op, signed, jump_if_true, lbl)
             return
         } else if r_kind == IR_EXPR_LOCAL {
@@ -2844,6 +2928,13 @@ func kgp_m_emit_branch(e: u32, jump_if_true: bool, lbl: u32) {
                 kgp_str(", ")
                 kgp_m_emit_loc_op(ridx)
                 kgp_b(ASCII_NL)
+                kgp_m_cmp_valid = lkind != 0u32 && rkind != 0u32
+                kgp_m_cmp_lkind = lkind
+                kgp_m_cmp_lval = lval
+                kgp_m_cmp_rkind = rkind
+                kgp_m_cmp_rval = rval
+                kgp_m_cmp_signed = signed
+                kgp_m_cmp_is_test = false
                 kgp_m_emit_jcc(op, signed, jump_if_true, lbl)
                 return
             }
@@ -2861,11 +2952,13 @@ func kgp_m_emit_branch(e: u32, jump_if_true: bool, lbl: u32) {
         kgp_str("\tCMPQ ")
         kgp_str(lhs_op)
         kgp_str(", CX\n")
+        kgp_m_cmp_valid = false
         kgp_m_emit_jcc(op, signed, jump_if_true, lbl)
         return
     }
     kgp_m_emit_expr_to(e, "AX", 0u32)
     kgp_str("\tTESTQ AX, AX\n")
+    kgp_m_cmp_valid = false
     if jump_if_true {
         kgp_str("\tJNZ ")
     } else {
@@ -2875,7 +2968,24 @@ func kgp_m_emit_branch(e: u32, jump_if_true: bool, lbl: u32) {
     kgp_b(ASCII_NL)
 }
 
+func kgp_m_is_last_non_nop(s: u32) -> bool {
+    var cur = s
+    var steps: u32 = 0u32
+    while cur < mir_st_count() && steps < IR_MAX_STMTS {
+        if mir_st_kind(cur) != IR_STMT_NOP {
+            return false
+        }
+        cur = mir_st_next(cur)
+        steps += 1u32
+    }
+    return true
+}
+
 func kgp_m_emit_block(head: u32) {
+    kgp_m_emit_block_to(head, -1)
+}
+
+func kgp_m_emit_block_to(head: u32, fall_target: i32) {
     var s = head
     var steps: u32 = 0u32
     while s < mir_st_count() && steps < IR_MAX_STMTS {
@@ -2889,12 +2999,15 @@ func kgp_m_emit_block(head: u32) {
             kgp_m_lbl(kgp_m_loop_end[kgp_m_loop_depth - 1])
             kgp_b(ASCII_NL)
             kgp_m_last_ax_loc = -1
+            kgp_m_cmp_valid = false
         } else if k == IR_STMT_CONTINUE {
             kgp_str("\tJMP ")
             kgp_m_lbl(kgp_m_loop_cont[kgp_m_loop_depth - 1])
             kgp_b(ASCII_NL)
             kgp_m_last_ax_loc = -1
+            kgp_m_cmp_valid = false
         } else if k == IR_STMT_LET || k == IR_STMT_SET {
+            kgp_m_cmp_valid = false
             let tid = mir_st_target(s)
             let idx = kgp_m_find_loc(tid) as usize
             let dst_t = kgp_m_loc_ty[idx]
@@ -2983,16 +3096,80 @@ func kgp_m_emit_block(head: u32) {
                 if dst_t != mir_ex_ty(e) {
                     kgp_m_norm(rn, dst_t)
                 }
-            } else {
-                kgp_m_emit_expr_to(e, "AX", 0u32)
-                if dst_t == IR_TY_BOOL && mir_ex_ty(e) != IR_TY_BOOL {
-                    kgp_str("\tTESTQ AX, AX\n\tSETNE AL\n\tMOVBLZX AL, AX\n")
-                } else if dst_t != mir_ex_ty(e) {
-                    kgp_m_norm("AX", dst_t)
+                kgp_m_invalidate_loc_facts(idx)
+            } else if dst_reg < 0 && (ek == IR_EXPR_INT || ek == IR_EXPR_BOOL || ek == IR_EXPR_ZERO) {
+                var imm_s: i64 = 0i64
+                if ek == IR_EXPR_INT {
+                    imm_s = mir_ex_ival(e)
+                    if mir_ty_repr(mir_ex_ty(e)) != IR_TY_U64 {
+                        imm_s = ir_narrow(mir_ex_ty(e), imm_s)
+                    }
+                } else if ek == IR_EXPR_BOOL {
+                    imm_s = mir_ex_ival(e)
                 }
-                kgp_m_store_loc("AX", idx)
+                if dst_t == IR_TY_BOOL {
+                    imm_s = if imm_s != 0i64 {
+                        1i64
+                    } else {
+                        0i64
+                    }
+                } else if dst_t != mir_ex_ty(e) && mir_ty_repr(dst_t) != IR_TY_U64 {
+                    imm_s = ir_narrow(dst_t, imm_s)
+                }
+                let imm_ok = kgp_m_fits_i32(imm_s) && (imm_s >= 0i64 || kgp_m_is_signed(dst_t) || mir_ty_kind(dst_t) == IR_TY_U64)
+                if imm_ok {
+                    kgp_str("\tMOVQ $")
+                    kgp_signed(imm_s)
+                    kgp_str(", ")
+                    kgp_num(kgp_m_loc_spill[idx] as u64)
+                    kgp_str("(SP)\n")
+                    kgp_m_invalidate_loc_facts(idx)
+                } else {
+                    kgp_m_emit_expr_to(e, "AX", 0u32)
+                    if dst_t == IR_TY_BOOL && mir_ex_ty(e) != IR_TY_BOOL {
+                        kgp_str("\tTESTQ AX, AX\n\tSETNE AL\n\tMOVBLZX AL, AX\n")
+                    } else if dst_t != mir_ex_ty(e) {
+                        kgp_m_norm("AX", dst_t)
+                    }
+                    kgp_m_invalidate_loc_facts(idx)
+                    kgp_m_store_loc("AX", idx)
+                }
+            } else {
+                var did_direct_gpr = false
+                if dst_reg < 0 && dst_t != IR_TY_BOOL {
+                    var s_loc: i32 = -1
+                    if ek == IR_EXPR_LOCAL {
+                        s_loc = kgp_m_find_loc(mir_ex_lhs(e))
+                    } else if ek == IR_EXPR_CAST && mir_ex_kind(mir_ex_lhs(e)) == IR_EXPR_LOCAL {
+                        let slk = mir_ty_kind(mir_ex_ty(mir_ex_lhs(e)))
+                        let dtk = mir_ty_kind(dst_t)
+                        let wide_ok = (slk == IR_TY_U8 && (dtk == IR_TY_U16 || dtk == IR_TY_I16 || dtk == IR_TY_U32 || dtk == IR_TY_I32 || dtk == IR_TY_U64 || dtk == IR_TY_I64)) || (slk == IR_TY_U16 && (dtk == IR_TY_U32 || dtk == IR_TY_I32 || dtk == IR_TY_U64 || dtk == IR_TY_I64)) || (slk == IR_TY_U32 && dtk == IR_TY_U64) || (slk == IR_TY_I32 && (dtk == IR_TY_I64 || dtk == IR_TY_U64)) || (slk == IR_TY_U64 && dtk == IR_TY_I64) || (slk == IR_TY_I64 && dtk == IR_TY_U64) || slk == IR_TY_BOOL
+                        if wide_ok {
+                            s_loc = kgp_m_find_loc(mir_ex_lhs(mir_ex_lhs(e)))
+                        }
+                    }
+                    if s_loc >= 0 && kgp_m_loc_reg[s_loc as usize] >= 0 && (mir_ex_ty(e) == dst_t || ek == IR_EXPR_CAST) {
+                        kgp_str("\tMOVQ ")
+                        kgp_str(kgp_m_reg_name(kgp_m_loc_reg[s_loc as usize]))
+                        kgp_str(", ")
+                        kgp_num(kgp_m_loc_spill[idx] as u64)
+                        kgp_str("(SP)\n")
+                        kgp_m_invalidate_loc_facts(idx)
+                        did_direct_gpr = true
+                    }
+                }
+                if !did_direct_gpr {
+                    kgp_m_emit_expr_to(e, "AX", 0u32)
+                    if dst_t == IR_TY_BOOL && mir_ex_ty(e) != IR_TY_BOOL {
+                        kgp_str("\tTESTQ AX, AX\n\tSETNE AL\n\tMOVBLZX AL, AX\n")
+                    } else if dst_t != mir_ex_ty(e) {
+                        kgp_m_norm("AX", dst_t)
+                    }
+                    // Invalidate BEFORE store_loc so last_ax_loc = idx stays live!
+                    kgp_m_invalidate_loc_facts(idx)
+                    kgp_m_store_loc("AX", idx)
+                }
             }
-            kgp_m_invalidate_loc_facts(idx)
             if next_max < kgp_m_loc_max[idx] {
                 kgp_m_loc_max[idx] = next_max
             }
@@ -3018,6 +3195,7 @@ func kgp_m_emit_block(head: u32) {
                 }
             }
         } else if k == IR_STMT_INDEX_SET {
+            kgp_m_cmp_valid = false
             let dst = mir_st_target(s)
             let base = mir_ex_lhs(dst)
             let idx_ex = mir_ex_rhs(dst)
@@ -3158,14 +3336,25 @@ func kgp_m_emit_block(head: u32) {
             let breg = kgp_m_slice_ptr_reg(pi, "CX")
             kgp_m_store_elem("AX", breg, "DX", elem_ty, elem_sz)
         } else if k == IR_STMT_IF {
-            let l_else = kgp_m_next_lbl()
             let has_else = mir_st_else(s) < mir_st_count()
             let then_exits = kgp_m_block_ends_exit(mir_st_then(s), 0u32)
+            let is_last = kgp_m_is_last_non_nop(mir_st_next(s))
+            let thread_end = is_last && fall_target >= 0
+            let l_else = if !has_else && thread_end {
+                fall_target as u32
+            } else {
+                kgp_m_next_lbl()
+            }
             let if_sd = kgp_m_scope_depth
             kgp_m_save_facts()
             kgp_m_emit_branch(e, false, l_else)
             kgp_m_record_cond_fact(e, true)
-            kgp_m_emit_block(mir_st_then(s))
+            let inner_fall = if thread_end {
+                fall_target
+            } else {
+                -1
+            }
+            kgp_m_emit_block_to(mir_st_then(s), inner_fall)
             if has_else {
                 let else_exits = kgp_m_block_ends_exit(mir_st_else(s), 0u32)
                 if if_sd < 32 {
@@ -3175,16 +3364,28 @@ func kgp_m_emit_block(head: u32) {
                         q_t += 1
                     }
                 }
-                let l_end = kgp_m_next_lbl()
-                kgp_str("\tJMP ")
-                kgp_m_lbl(l_end)
-                kgp_b(ASCII_NL)
+                var l_end: u32 = 0u32
+                if thread_end {
+                    if !then_exits {
+                        kgp_str("\tJMP ")
+                        kgp_m_lbl(fall_target as u32)
+                        kgp_b(ASCII_NL)
+                    }
+                } else {
+                    l_end = kgp_m_next_lbl()
+                    if !then_exits {
+                        kgp_str("\tJMP ")
+                        kgp_m_lbl(l_end)
+                        kgp_b(ASCII_NL)
+                    }
+                }
                 kgp_m_lbl(l_else)
                 kgp_str(":\n")
                 kgp_m_last_ax_loc = -1
+                kgp_m_cmp_valid = false
                 kgp_m_restore_facts(false)
                 kgp_m_record_cond_fact(e, false)
-                kgp_m_emit_block(mir_st_else(s))
+                kgp_m_emit_block_to(mir_st_else(s), inner_fall)
                 if if_sd < 32 {
                     var q_e: usize = 0
                     while q_e < kgp_m_loc_count {
@@ -3192,9 +3393,12 @@ func kgp_m_emit_block(head: u32) {
                         q_e += 1
                     }
                 }
-                kgp_m_lbl(l_end)
-                kgp_str(":\n")
+                if !thread_end {
+                    kgp_m_lbl(l_end)
+                    kgp_str(":\n")
+                }
                 kgp_m_last_ax_loc = -1
+                kgp_m_cmp_valid = false
                 kgp_m_restore_facts(true)
                 kgp_m_clear_modified_in_block(mir_st_then(s), 0u32)
                 kgp_m_clear_modified_in_block(mir_st_else(s), 0u32)
@@ -3231,9 +3435,12 @@ func kgp_m_emit_block(head: u32) {
                         q_t2 += 1
                     }
                 }
-                kgp_m_lbl(l_else)
-                kgp_str(":\n")
+                if !thread_end {
+                    kgp_m_lbl(l_else)
+                    kgp_str(":\n")
+                }
                 kgp_m_last_ax_loc = -1
+                kgp_m_cmp_valid = false
                 kgp_m_restore_facts(true)
                 if then_exits {
                     // Guard early-return/break/continue: negated condition holds on fallthrough!
@@ -3265,6 +3472,7 @@ func kgp_m_emit_block(head: u32) {
                 }
             }
         } else if k == IR_STMT_WHILE {
+            kgp_m_cmp_valid = false
             let l_cont = kgp_m_next_lbl()
             let l_end = kgp_m_next_lbl()
             kgp_m_save_facts()
@@ -3276,19 +3484,22 @@ func kgp_m_emit_block(head: u32) {
             kgp_m_lbl(l_cont)
             kgp_str(":\n")
             kgp_m_last_ax_loc = -1
+            kgp_m_cmp_valid = false
             kgp_m_emit_branch(e, false, l_end)
             kgp_m_record_cond_fact(e, true)
-            kgp_m_emit_block(mir_st_then(s))
+            kgp_m_emit_block_to(mir_st_then(s), l_cont as i32)
             kgp_str("\tJMP ")
             kgp_m_lbl(l_cont)
             kgp_b(ASCII_NL)
             kgp_m_lbl(l_end)
             kgp_str(":\n")
             kgp_m_last_ax_loc = -1
+            kgp_m_cmp_valid = false
             kgp_m_loop_depth -= 1
             kgp_m_restore_facts(true)
             kgp_m_clear_modified_keep_bounds(mir_st_then(s))
         } else if k == IR_STMT_RETURN {
+            kgp_m_cmp_valid = false
             if kgp_m_ret_ty != IR_TY_VOID {
                 let r_loc = if mir_ex_kind(e) == IR_EXPR_LOCAL {
                     kgp_m_find_loc(mir_ex_lhs(e))
