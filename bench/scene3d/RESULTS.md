@@ -17,7 +17,9 @@ Culling prepares the six camera planes once per frame. It computes motion and ca
 
 Skinning processes the same bone in four rigs at once. Each lane normalizes its quaternion and composes the bone with its parent, which has already been processed. The normal matrix uses the three cofactor columns and a shared reciprocal determinant for each lane. The timed pass writes both matrix buffers in the original rig order.
 
-Material IDs already order draws by pass and pipeline, and culling emits instance IDs in ascending order. Three stable 10-bit radix passes sort the 29 bits for material, depth and mesh while preserving the instance ID as the tie-breaker.
+Material IDs already order draws by pass and pipeline. Initialization stores the fixed key fields for each instance. Each frame adds the current depth, reversing its order for transparent materials, and counts all three radix digits in one scan.
+
+The stable sort processes 11 bits, then 9, then 9. After the first pass the remaining 18 sort bits and the 14-bit instance ID fit in a 32-bit word. Culling emits IDs in ascending order, so tied draws keep that order throughout the sort.
 
 The JSON report gives frame times in nanoseconds for 500 frames after 30 warm-up frames. A separate 200-frame run measures the median time of each of the three kernels. The `@realtime` check on `Step` covers allocation and stack use. Frame times are measurements on the machine that ran the benchmark.
 

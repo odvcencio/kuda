@@ -2,7 +2,9 @@ pkg kernels
 
 var keys: [Instances]u64
 
-var scratch: [Instances]u64
+var compact: [Instances]u32
+
+var partial: [Instances]u32
 
 var uniforms: [Instances][32]f32
 
@@ -12,49 +14,43 @@ var pipelines: u32
 
 var materialChanges: u32
 
-// Pass and pipeline are nondecreasing functions of material in this scene.
-// Sorting by material already orders both. The 43 significant bits are
-// material (6), depth (15), mesh (8), then the unique instance ID (14).
-func drawKey(id: u32) -> u64 {
-    let mat = instances[id].material
-    let pass = materials[mat].pass
-    var d = poses[id].depth
-    if d < 0.0f32 {
-        d = 0.0f32
-    } else if d > 511.0f32 {
-        d = 511.0f32
+// The low 29 bits sort by material (6), depth (15) and mesh (8).
+// Material order also orders pass and pipeline. The high 14 bits carry
+// the instance ID through the sort. Cull already orders IDs on ties.
+func staticDrawKey(id: u32, mat: u32, mesh: u32) -> u64 {
+    var key = ((id as u64) << 29) | ((mat as u64) << 23) | (mesh as u64)
+    if materials[mat].pass != 0 {
+        // XOR with all 15 depth bits set reverses transparent depth.
+        key |= 0x7fffu64 << 8
     }
-    var depth = (d * 64.0f32) as u32
-    if pass != 0 {
-        depth = 0x7fff - depth
-    }
-    return ((mat as u64) << 37) | ((depth as u64) << 22) | ((instances[id].mesh as u64) << 14) | (id as u64)
+    return key
 }
 
-func radix(src: []u64, mut dst: []mut u64, shift: usize) {
-    var offsets: [1024]usize
-    for i in 0..count {
-        let bucket = ((src[i] >> shift) & 1023) as usize
-        offsets[bucket] += 1
+@inline(always)
+func drawKey(id: u32) -> u64 {
+    // Clamp before conversion so negative depths never trap on WebAssembly.
+    let d = poses[id].depth
+    var depth: u32
+    if d >= 511.0f32 {
+        depth = 511 * 64
+    } else if d > 0.0f32 {
+        depth = (d * 64.0f32) as u32
     }
-    var total: usize
-    for i in 0..1024 {
-        let n = offsets[i]
-        offsets[i] = total
+    return instances[id].sortBase ^ ((depth as u64) << 8)
+}
+
+func bucketStarts(mut buckets: []mut u32) {
+    var total: u32
+    for i in 0..buckets.len {
+        let n = buckets[i]
+        buckets[i] = total
         total += n
-    }
-    for i in 0..count {
-        let key = src[i]
-        let bucket = ((key >> shift) & 1023) as usize
-        dst[offsets[bucket]] = key
-        offsets[bucket] += 1
     }
 }
 
 // The zero entries of the transform and normal matrices stay zero for
 // every draw, including when the visible set changes.
-func pack(k: usize, id: u32) {
-    let mat = instances[id].material
+func pack(k: usize, id: u32, mat: u32) {
     let u = poses[id].wave * 0.5f32
     let inv = 1.0f32 / (1.0f32 + u * u)
     let c = (1.0f32 - u * u) * inv
@@ -86,20 +82,47 @@ func pack(k: usize, id: u32) {
 
 @export("kernel3_draw_sort_pack")
 func Draw(frame: u32) -> u32 {
+    // Count all three digits together. The stable scatters below only
+    // change the order of keys, so their bucket sizes stay the same.
+    var low: [2048]u32
+    var mid: [512]u32
+    var high: [512]u32
     for i in 0..count {
-        keys[i] = drawKey(visible[i])
+        let key = drawKey(visible[i])
+        keys[i] = key
+        low[key & 2047] += 1
+        mid[(key >> 11) & 511] += 1
+        high[(key >> 20) & 511] += 1
     }
-    // Cull compacts IDs in ascending order. Stable passes preserve that
-    // tie-break, so only the upper 29 bits need sorting.
-    radix(keys, scratch, 14)
-    radix(scratch, keys, 24)
-    radix(keys, scratch, 34)
+    // Once the first 11 bits are sorted, the ID and both remaining
+    // nine-bit digits fit in 32 bits. Keep that layout through packing.
+    bucketStarts(low)
+    for i in 0..count {
+        let key = keys[i]
+        let bucket = key & 2047
+        compact[low[bucket]] = (key >> 11) as u32
+        low[bucket] += 1
+    }
+    bucketStarts(mid)
+    for i in 0..count {
+        let key = compact[i]
+        let bucket = key & 511
+        partial[mid[bucket]] = key
+        mid[bucket] += 1
+    }
+    bucketStarts(high)
+    for i in 0..count {
+        let key = partial[i]
+        let bucket = (key >> 9) & 511
+        compact[high[bucket]] = key
+        high[bucket] += 1
+    }
     pipelines = 0
     materialChanges = 0
     var previous: u32 = 0xffffffff
     for i in 0..count {
-        let id = (scratch[i] & 0x3fff) as u32
-        let mat = (scratch[i] >> 37) as u32
+        let id = compact[i] >> 18
+        let mat = (compact[i] >> 12) & 63
         if (previous >> 3) != (mat >> 3) {
             pipelines += 1
         }
@@ -107,7 +130,7 @@ func Draw(frame: u32) -> u32 {
             materialChanges += 1
             previous = mat
         }
-        pack(i, id)
+        pack(i, id, mat)
     }
     return count as u32
 }
@@ -123,16 +146,53 @@ test "draws keep instance order on ties and reverse depth for transparency" {
     for i in 0..count {
         let id = ids[i]
         visible[i] = id
-        instances[id].material = mats[i]
-        instances[id].mesh = 255
+        instances[id].sortBase = staticDrawKey(id, mats[i], 255)
         poses[id].depth = depths[i]
     }
-    instances[4].mesh = 0
-    assert(((drawKey(3) >> 22) & 0x7fff) == 63)
-    assert(((drawKey(16383) >> 22) & 0x7fff) == 0)
+    instances[4].sortBase = staticDrawKey(4, 0, 0)
+    assert(((drawKey(3) >> 8) & 0x7fff) == 63)
+    assert(((drawKey(16383) >> 8) & 0x7fff) == 0)
     assert(Draw(0) == 6)
     let expected: [6]u32 = [4, 2, 16383, 1, 3, 0]
     for i in 0..count {
         assert(commands[i][0] == expected[i])
     }
+}
+
+test "all draw IDs survive the compact sort across bucket boundaries" {
+    Init(0)
+    // Cross the low and middle digit boundaries, including reversed depth.
+    let steps: [8]u32 = [4096, 7, 8, 4095, 32704, 0, 4097, 32703]
+    count = Instances
+    for i in 0..count {
+        let id = i as u32
+        visible[i] = id
+        let mat = (id * 13) & 63
+        let mesh = (id >> 2) & 255
+        instances[i].sortBase = staticDrawKey(id, mat, mesh)
+        poses[i].depth = (steps[(i >> 6) & 7] as f32) / 64.0f32
+    }
+    assert(Draw(0) == Instances as u32)
+    assert(materialChanges == 64 && pipelines == 8)
+    // Reconstruct the original tuple independently of the compact format.
+    // Strictly increasing IDs on ties also rule out dropped or repeated IDs.
+    var previous: u64
+    for i in 0..count {
+        let id = commands[i][0]
+        assert(id < Instances as u32)
+        let mat = (id * 13) & 63
+        let mesh = (id >> 2) & 255
+        var depth = steps[(id >> 6) & 7]
+        if materials[mat].pass != 0 {
+            depth = 32767 - depth
+        }
+        let order = ((mat as u64) << 37) | ((depth as u64) << 22) | ((mesh as u64) << 14) | (id as u64)
+        assert(i == 0 || order > previous)
+        assert(commands[i][2] == (((mat >> 3) << 16) | mat))
+        assert(commands[i][3] == materials[mat].pass)
+        previous = order
+    }
+    count = 0
+    assert(Draw(1) == 0)
+    assert(materialChanges == 0 && pipelines == 0)
 }
