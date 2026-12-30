@@ -308,6 +308,8 @@ kuda build --target=browser view.kd view.js
 
 Serve both files together. Load the entry with `<script type="module" src="./view.js"></script>`. Local module paths start with `./`, `../` or a single `/`. The browser resolves them relative to the emitted file or the site root. It checks exports when loading the modules. The compiler does not bundle dependencies. Import aliases are read only.
 
+Pass `--compact` to `kuda build --target=browser` to emit compact ES modules without indentation or line breaks, using tight operator spacing and short local/internal binding names while preserving all `@export("...")` public names and strict JavaScript semantics.
+
 ### The language of the browser target
 
 To ship text such as WGSL with the module, write `@export("SHADER")` above `const Shader: str = @embed_str("paint")`. Run `kuda build --target=browser --embed paint=paint.wgsl paint.kd paint.mjs`. Pass the same `--embed` arguments to `check`. The compiler quotes the UTF-8 content and preserves line breaks. Embedded files together can occupy up to 1 MiB and the emitted module must also fit in 1 MiB.
