@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `std.tls`: added `PeerIssuerCommonName` (cleared on `Clear`) and `std.x509`: added `IssuerCN` (factored with `SubjectCN` via `extractCN`) exposing the verified leaf client certificate's issuer CN on mutual-TLS server connections for confused-deputy-proof multi-CA RBAC across federated clusters.
 - `std.tls`: added `PeerCertSha256` and `PeerCertNotAfter` (cleared on `Clear`) exposing the verified leaf client certificate's SHA-256 DER digest and `notAfter` Unix timestamp on mutual-TLS server connections for exact certificate revocation (CRL) checks.
 - `std.x509`: added `OID_CLIENT` (`id-kp-clientAuth`), `SubjectCN`, `VerifyClient`, and keyless-capable Cluster CA leaf builders (`BuildLeafTbsP256`, `AssembleSignedCertP256`, `SignLeafCertP256`).
 - `std.tls`: added full RFC 8446 mutual TLS 1.3 (client & server, local & keyless Factotum P-256 signing, hybrid PQ `X25519MLKEM768`) with `ConnectMtls`, `ConnectHybridMtls`, `ConnectMtlsBegin`, `ConnectMtlsComplete`, `ServerStartHandshakeMtls`, `ServerTakeClientFlight`, `AcceptMtls`, `AcceptMtlsBegin`, `AcceptMtlsComplete`, `PeerCommonName`, and `IsMutualTls`.
