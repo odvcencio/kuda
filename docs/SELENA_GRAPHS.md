@@ -435,6 +435,32 @@ Otherwise, the square canvas follows the display scale up to the graph's
 `maxSide`. Use `?count=8` for a graph with conditional passes. The default
 of zero skips those passes and uses their fallback buffers.
 
+### Embed a graph in a page
+
+Load the compiled HTML in a square iframe with `?embed&paused`. The canvas
+fills the frame and keeps drag, keyboard and tap-to-focus controls. Wheel
+and vertical touch scrolling stay with the page. Embedded playback stops
+submitting work out of view and resumes without advancing the scene clock
+by the time spent offscreen. Leave off `paused` for autoplay that respects
+the reader's reduced-motion preference.
+
+From a same-origin Kuda browser module, find `frame` in the iframe's
+`contentDocument`. Its `selena` property becomes available when the canvas
+fires `selena-ready`. Check the property first in case the event already
+fired. It clears on device loss. No cross-origin message channel is needed.
+
+| Call on `canvas.selena` | Result |
+| --- | --- |
+| `setPlaying(false)` | Pause at the current time. Use `true` to leave exposure mode and play. |
+| `reset()` | Restore the first frame and camera without changing playback. |
+| `expose(2.78, 1.4, 16)` | Freeze the scene and accumulate 16 samples at 2.78 m and f/1.4. Only present with `--accumulate`. |
+
+`expose` returns false without changing the camera if the focus is outside
+1–120 m, aperture outside f/0.81–64 or sample count outside 2–64 whole
+samples. Read `canvas.dataset.exposure` for `off`, `sampling` or `ready`.
+
+### Frame scheduling
+
 The player compiles pipelines asynchronously and records reusable WebGPU
 render bundles. It keeps the mesh, pipelines, buffers and fixed targets
 across frames and rebuilds size-dependent views on resize. A `once`
