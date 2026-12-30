@@ -58,6 +58,22 @@ var cacheGtsPathBuf: [CachePathLimit]u8
 
 var cacheGtsPathLen: usize
 
+var cacheSelfShaHex: [CacheKeyHexLen]u8
+
+var cacheSelfReady: bool
+
+var cacheSelfMix: [4]u64
+
+var cacheAuxEnabled: bool
+
+var cacheAuxHex: [CacheKeyHexLen]u8
+
+var cacheAuxPathBuf: [CachePathLimit]u8
+
+var cacheAuxPathLen: usize
+
+var cachePkgDepsMix: [4]u64
+
 var cacheBinLen: usize
 
 var cacheShaLen: usize
@@ -192,7 +208,7 @@ func cacheKnows(s: str) -> bool {
     if s == "--mir" || s == "--mir=off" || s == "--direct" || s == "--proof-opt=on" || s == "--proof-opt=off" {
         return true
     }
-    if s == "--fast-math" || s == "-O0" || s == "--fast" || s == "-O2" {
+    if s == "--fast-math" || s == "-O0" || s == "--fast" || s == "-O2" || s == "--time" {
         return true
     }
     return s.starts_with("--platform=") || s.starts_with("--simd=") || s.starts_with("--io=") || s.starts_with("--cpu=")
@@ -376,7 +392,11 @@ func cacheComputeKey() -> bool uses /fs:ro, /env:ro {
     for i in 0..cacheMix.len {
         cacheMix[i] = (i + 1) as u64
     }
-    if !cacheHashCompiler() {
+    if cacheSelfReady {
+        for i in 0..cacheMix.len {
+            cacheMix[i] = cacheSelfMix[i]
+        }
+    } else if !cacheHashCompiler() {
         return false
     }
     cachePutArguments()
@@ -428,6 +448,167 @@ func cacheComputeKey() -> bool uses /fs:ro, /env:ro {
     }
     cacheFormatSha(cacheKeyHex[..])
     return cacheBuildPaths()
+}
+
+func cachePrepareAux() uses /fs:ro, /env:ro {
+    cacheAuxEnabled = false
+    cacheSelfReady = false
+    for i in 0..cachePkgDepsMix.len {
+        cachePkgDepsMix[i] = (i + 1) as u64
+    }
+    if noCache || (os.env("KUDA_NO_CACHE") ?? "") != "" {
+        return
+    }
+    if !cacheResolveDir() {
+        return
+    }
+    kudac.pkg_sha256_init()
+    for i in 0..cacheMix.len {
+        cacheMix[i] = (i + 1) as u64
+    }
+    if !cacheHashCompiler() {
+        return
+    }
+    for i in 0..cacheMix.len {
+        cacheSelfMix[i] = cacheMix[i]
+        cachePutU64(cacheMix[i])
+    }
+    if !kudac.pkg_sha256_final() {
+        return
+    }
+    cacheFormatSha(cacheSelfShaHex[..])
+    cacheSelfReady = true
+    cacheAuxEnabled = true
+}
+
+func cacheBuildAuxPath(prefix: str, hex: str) -> bool {
+    cacheAuxPathLen = 0
+    if cacheDirLen == 0 {
+        return false
+    }
+    let dir = cacheDirBuf[0..cacheDirLen].as_str()
+    var n = cacheAppend(cacheAuxPathBuf[..], 0, dir)
+    n = cacheAppend(cacheAuxPathBuf[..], n, "/")
+    n = cacheAppend(cacheAuxPathBuf[..], n, prefix)
+    n = cacheAppend(cacheAuxPathBuf[..], n, "-")
+    n = cacheAppend(cacheAuxPathBuf[..], n, hex)
+    n = cacheAppend(cacheAuxPathBuf[..], n, ".ok")
+    if n > CachePathLimit {
+        return false
+    }
+    cacheAuxPathLen = n
+    return true
+}
+
+func cacheAuxStampHit() -> bool uses /fs:ro {
+    if cacheAuxPathLen == 0 {
+        return false
+    }
+    let path = cacheAuxPathBuf[0..cacheAuxPathLen].as_str()
+    let opened = fs.open_ro(path)
+    if opened.err != 0 {
+        return false
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)
+    if sz.err != 0 || sz.val != 1u64 {
+        return false
+    }
+    var mark: [1]u8
+    return cacheReadSpan(fd, 0u64, mark[..]) && mark[0] == 49u8
+}
+
+func cacheAuxStampStore() uses /fs:rw {
+    if cacheAuxPathLen == 0 || cacheDirLen == 0 {
+        return
+    }
+    let dir = cacheDirBuf[0..cacheDirLen].as_str()
+    let mk = fs.mkdir_all(dir)
+    if mk.err != 0 {
+        return
+    }
+    let dst = cacheAuxPathBuf[0..cacheAuxPathLen].as_str()
+    var pidBuf: [24]u8
+    let pidText = diffU64Text(os.pid() as u64, pidBuf[..])
+    var n = cacheAppend(cacheTmpBuf[..], 0, dst)
+    n = cacheAppend(cacheTmpBuf[..], n, ".")
+    n = cacheAppend(cacheTmpBuf[..], n, pidText)
+    if n > CachePathLimit {
+        return
+    }
+    let tmp = cacheTmpBuf[0..n].as_str()
+    let mark: [1]u8 = [49u8]
+    let wr = fs.write_file(tmp, mark[..])
+    if wr.err != 0 || wr.val != 1 {
+        fs.unlink(tmp)
+        return
+    }
+    let rn = fs.rename(tmp, dst)
+    if rn.err != 0 {
+        fs.unlink(tmp)
+    }
+}
+
+func cacheBundleCheckHit(table: []u8, data: []u8) -> bool uses /fs:ro {
+    cacheAuxPathLen = 0
+    if !cacheAuxEnabled || !cacheSelfReady {
+        return false
+    }
+    kudac.pkg_sha256_init()
+    cachePutStr("kuda-bundle-check-v1")
+    cachePutBytes(cacheSelfShaHex[..])
+    cachePutBytes(table)
+    cachePutBytes(data)
+    if !kudac.pkg_sha256_final() {
+        return false
+    }
+    cacheFormatSha(cacheAuxHex[..])
+    if !cacheBuildAuxPath("bundle", cacheAuxHex[0..CacheKeyHexLen].as_str()) {
+        return false
+    }
+    return cacheAuxStampHit()
+}
+
+func cachePkgCheckHit(pkgName: str, isRootTests: bool, snap: []u8, files: []str, ends: []usize) -> bool uses /fs:ro {
+    cacheAuxPathLen = 0
+    if !cacheAuxEnabled || !cacheSelfReady {
+        return false
+    }
+    kudac.pkg_sha256_init()
+    cachePutStr("kuda-pkg-check-v1")
+    cachePutBytes(cacheSelfShaHex[..])
+    cachePutStr(pkgName)
+    cachePutBool(isRootTests)
+    for i in 0..cachePkgDepsMix.len {
+        cachePutU64(cachePkgDepsMix[i])
+    }
+    cachePutU64(files.len as u64)
+    for i in 0..files.len {
+        cachePutStr(files[i])
+        cachePutU64(ends[i] as u64)
+    }
+    cachePutBytes(snap)
+    if !kudac.pkg_sha256_final() {
+        return false
+    }
+    cacheFormatSha(cacheAuxHex[..])
+    if !cacheBuildAuxPath("chk", cacheAuxHex[0..CacheKeyHexLen].as_str()) {
+        return false
+    }
+    return cacheAuxStampHit()
+}
+
+func cachePkgAdvanceDeps() {
+    if cacheAuxPathLen == 0 {
+        return
+    }
+    var lane: usize
+    for i in 0..CacheKeyHexLen {
+        let b = cacheAuxHex[i] as u64
+        cachePkgDepsMix[lane] = (cachePkgDepsMix[lane] ^ b) * 1099511628211u64
+        lane = (lane + 1) & 3
+    }
 }
 
 func cacheReadExpectedSha() -> bool uses /fs:ro {
@@ -580,7 +761,11 @@ func cacheGtsBuildPath(rules: []u8) -> bool uses /fs:ro, /env:ro {
     for i in 0..cacheMix.len {
         cacheMix[i] = (i + 1) as u64
     }
-    if !cacheHashCompiler() {
+    if cacheSelfReady {
+        for i in 0..cacheMix.len {
+            cacheMix[i] = cacheSelfMix[i]
+        }
+    } else if !cacheHashCompiler() {
         return false
     }
     for i in 0..cacheMix.len {
