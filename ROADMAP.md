@@ -24,6 +24,7 @@ Each line names what that version added and the repository still has.
 
 | Version | Main additions |
 | --- | --- |
+| `v0.22.0` | Wave 2 FTLC + MIR overdrive (signed magic div, AVX2+FMA dot/SIMD, self-TCO, `gtsv3raw` cache, PGO-in-MIR), whole-codebase idiomatic Kuda pass (280 `.kd` files, `mir_loops.kd` refactor), flat `lw_match`, zero `kuda lint` overflows, `--strict` `KD7019`, hardened `IDIOMATIC_KUDA.md`, doubled `.bss` capacity tables (`image`/`library` 32 MiB, `tokens` 4M, `decls`/`funcs` 65k), early/bundle/per-package check caches |
 | `v0.21.0` | FTLC MIR overdrive (`--time`/`--diff-opt`/`--facts`, `proc.cell_seccomp`, `proc.cell_overlay`), `mem.map_rw`/`mem.unmap`, 16 MiB bundled sources, first-class `/factotum` + Vault Shamir/Transit, RFC 8446 hybrid PQ mTLS 1.3 (`X25519MLKEM768`) + `std.mesh`, `--target=webgpu` Selena graphs, promoted `x.*` stdlib, RFC 9110 HTTP status texts |
 | `v0.20.0` | Programs for Windows, iPhone and iPad, `--target=browser`, tuples, enums with data, function values and closures, number formats and `format`, `impl` blocks, post-quantum key exchange in `std.tls`, `kuda lock` and `kuda audit` |
 | `v0.19.0` | Selena shaders in the compiler (`kuda selena`) with tools for ray tracing, `x.font` (now in `std.textlayout`) and `kuda font` with variable fonts and WOFF 2.0, `std.base64` and `std.url`, processes with pipes, Unix sockets |

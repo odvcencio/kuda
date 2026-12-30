@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-30
+
+### Added
+
+- **Wave 2 FTLC + Native MIR Overdrive (`#504`)**: signed magic division (`i64`/`i32` constant divisors → branchless multiply/shift), `AVX2`+`FMA` / `SSE2` / `NEON` dot-product & elementwise vector lowering (`.vec1..17`), direct self-TCO accumulator loops (`frame_bytes: 0`), `gtsv3raw` parser-table cache, and PGO-in-MIR register/code ordering.
+- **Compiler Polish, Lint & Hardened Idioms (`#507`)**:
+  - Flattened `lw_match` (`kudac/lower.kd`) to sequential `if !matched` dispatch with constant nesting depth `<= 2` regardless of arm count (preserving guards and enclosing-loop `break`/`continue`), covered by `wideMatch24` (`scripts/test_kudac_patterns.kd`).
+  - Added `--strict` `KD7019` flagging redundant `var x: T = 0` / `= 0.0` / `= false` on explicit scalar types (allows untyped `var x = 0`).
+  - Hardened `docs/IDIOMATIC_KUDA.md` (selective imports/aliases, flat rich `match`, explicit `*p` deref, `@constant_time` discipline, zero-alloc/MIR perf idioms, `KD7015`–`KD7019`), `docs/SELF_HOSTING.md` (`v0.21.0+` minimum seed), and `kudac/mcp.kd`.
+- **Tier 2 Compile Speed & Capacity Hardening (`#508`)**:
+  - Doubled core demand-paged `.bss` tables (`image`/`library` `16 → 32 MiB`, `linkAt`/`linkTo` `65k → 131k`, `tokens`/`tokenSym` `2M → 4M`, `SymCap` `512k → 1M`, `SymSlots` `1M → 2M`, `storage` `12 → 24 MiB`, `spellings` `2 → 4 MiB`, `declarationSlots`/`FunctionSlots` `32k → 65k` with `u32` `instHead`/`instNext`, `UnitLimit` `512 → 1,024`, `NativePackageLimit` `5.5 → 11 MiB`) and added `tokenSym`/`symSlotID` to `adviseCompilerTables()` (`MADV_HUGEPAGE`).
+  - Early whole-program cache hit before `checkInputs()` (`5.6×` faster warm rebuilds on `kudac/standalone`: `1,865 → 331 ms`, `--time` allowed in `cacheKnows()`), incremental `cacheBundleCheckHit` (`bundle`: `249 → 61 ms`), `cachePkgCheckHit` (`check`: `830 → 523 ms`), and `cacheSelfMix` compiler-hash reuse.
+
+### Changed
+
+- **Whole-Codebase Idiomatic Kuda Pass (`#506`)**: refactored 280 `.kd` files across `kudac/standalone/`, `kudac/`, `stdlib/`, `examples/`, and `site/` with zero behavioral changes — removed 4,109 redundant scalar zero-inits (`4,119 → 10`), converted 45 compound assignments (`54 → 9`), grew `guard` (`2,044 → 2,334`) and `match` (`867 → 939`), and extracted shared `Cmp*`/`Sum*`/`Dot*`/`Vec*` constants and 13 helpers in `mir_loops.kd` + MIR backends.
+
+### Fixed
+
+- Eliminated `kuda lint` overflows on large compiler files (`kudac/borrow.kd`, `kudac/sema.kd`) by raising `LINT_MAX_GPU_FNS` (`256 → 2,048`), `LINT_MAX_FINDINGS` (`1,024 → 4,096`), `LINT_MAX_STK` (`2,048 → 8,192`), `LINT_MAX_POLL_STK` (`512 → 2,048`), `LINT_MAX_OLD` (`512 → 2,048`), and `LINT_MAX_IMPL` (`256 → 1,024`) (`#507`).
+- Skipped same-package `test`-block `KD7018` warnings (`kuda lint stdlib`: `files=162 failed=0`) and cleaned remaining `KD7010` unused locals across `kudac/`, `stdlib/`, and `examples/` (`#507`).
+- Fixed missing `/io/stdout:wo` declarations in `scripts/test_kudac_studio_render.kd` (`#504`).
+
 ### Breaking
 
 - A native function with a `uses` row must declare the runtime operations in its body. For example, add `/env:ro` to a function that calls `os.env`, even when `main` already lists it. Separate `/fs:ro` and `/fs:wo` entries do not cover an operation that requires `/fs:rw`.
