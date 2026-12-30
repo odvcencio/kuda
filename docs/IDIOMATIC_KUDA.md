@@ -24,7 +24,7 @@ const (
 )
 
 func slashes(path: str) -> usize {
-    var count: usize = 0
+    var count: usize
     for b in path {
         if b == ByteSlash {
             count += 1
@@ -34,14 +34,18 @@ func slashes(path: str) -> usize {
 }
 ```
 
-Write sizes and durations with a unit, and give the constant its unit type.
+Write sizes and durations with a unit, and give the constant its unit type. Write a fixed table as an array constant, not as a function that fills an array.
 
 ```kuda
 const (
     BlockSize: Bytes = 4KiB
     RetryDelay: Duration = 10ms
 )
+
+const DaysInMonth: [12]u8 = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
 ```
+
+A constant below zero needs a type: `const Low: i64 = -3` (`KD2004`).
 
 ## 2. `guard` first, then the work
 
@@ -95,7 +99,7 @@ func parsePort(text: str) -> u16 ! PortErr {
     guard text.len > 0 else {
         fail PortErr.Empty
     }
-    var port: u32 = 0
+    var port: u32
     for b in text {
         guard b >= 48 && b <= 57 else {
             fail PortErr.NotDigit
@@ -133,7 +137,7 @@ Use `for x in xs` for elements, `for i, x in xs` when you also need the index, a
 
 ```kuda
 func energy(xs: []f32) -> f32 {
-    var total: f32 = 0
+    var total: f32
     for x in xs {
         total += x * x
     }
@@ -143,6 +147,23 @@ func energy(xs: []f32) -> f32 {
 
 Keep `while` for loops whose step is irregular, such as a stride that doubles.
 
+When only one step of a loop differs from call to call, take that step as a function. The caller writes it as a closure:
+
+```kuda
+import std.sort
+
+struct Entry {
+    name: str,
+    size: u64,
+}
+
+func largestFirst(mut entries: []mut Entry) {
+    sort.SortWith(entries, |a: &Entry, b: &Entry| a.size > b.size)
+}
+```
+
+Give such a parameter the type `&func(...)`, not `func(...)`. Then the closure can use the variables around it.
+
 ## 5. Types and literals
 
 - Leave the suffix off a literal when the context gives the type: `var total: u64 = 0`, not `0u64`.
@@ -151,9 +172,30 @@ Keep `while` for loops whose step is irregular, such as a stride that doubles.
 - Use `let` for a value that never changes, and `var` only when you assign to it again.
 - `let x: T` and `var x: T` start at zero. Do not write `= 0` for them.
 
+Return two values that belong together as a tuple. Use a struct when there are more, or when a reader could mix them up.
+
+```kuda
+func extremes(xs: []i64) -> ?(i64, i64) {
+    guard xs.len > 0 else {
+        return none
+    }
+    var low = xs[0]
+    var high = xs[0]
+    for x in xs {
+        low = min(low, x)
+        high = max(high, x)
+    }
+    return some((low, high))
+}
+```
+
+The caller takes it apart: `let (low, high) = extremes(xs) ?? (0, 0)`.
+
 ## 6. Ask for the smallest capability
 
 A capability is a path and a mode after `uses`. Give each function the weakest mode that works: `/fs:ro` to read files, `/io/stderr:wo` to print errors. Functions that only compute need no `uses` clause; most of `stdlib/` and `x/` has none.
+
+The compiler checks the row of `main` completely, and stops with `KD4201` when an entry is missing. In the row of another function it finds only some missing entries, so write that row with care. [`SPEC.md`](SPEC.md#41-paths-and-modes) has the rule.
 
 Keep the `allow` list in `kuda.toml` as short. The compiler compares it only with the packages that your program imports, so you do not need to widen it for a package that sits next to them (`KD4202`).
 
@@ -185,12 +227,22 @@ func upper(text: []u8, mut out: []mut u8) -> []u8 {
 }
 ```
 
+Build a text the same way. `format` writes into the caller's buffer and gives `none` when the text does not fit:
+
+```kuda
+func logName(mut out: []mut u8, host: str, day: u32) -> ?str {
+    return format(out, "{host}-{day:03}.log")
+}
+```
+
+Do not return a slice of a local array. The compiler refuses it (`KD3002`), also when the slice goes through another name, a struct or a call.
+
 When the size is known only at run time, use an `arena name(size) { ... }` block. Everything in it is released at the end of the block.
 
 Mark code with a deadline `@realtime`. The compiler then refuses, in that function and everything it calls:
 
 - recursion, and a stack frame larger than `max_stack` (`KD8003`);
-- arenas, channels, `par`, `alt`, `os.exit`, prints and file calls (`KD3405`);
+- arenas, channels, `par`, `alt`, `os.exit`, prints, file calls and calls through a function value (`KD3405`);
 - `--pprof` and `--instrument` builds (`KD3402`).
 
 ## 8. Fail loudly
@@ -229,6 +281,7 @@ kuda run scripts/check_policy.kd -- origin/main
 | Preconditions | `if file.err == 0 { if size.err == 0 { ... } }` | `guard file.err == 0 else { ... }` |
 | Bounds | `start + size <= limit` | `start <= limit && size <= limit - start` |
 | Failure | `return -1` | `fail PortErr.Empty` in a function that returns `T ! PortErr` |
+| Two results | an out-parameter, or a struct that one function uses | a tuple: `-> (i64, i64)` |
 | Cases | `_ => false` over an enum | one arm per case: `.Read => false` |
 | Counting | `var i: usize = 0; while i < n { ...; i = i + 1 }` | `for i in 0..n { ... }` |
 | Literals | `var total: u64 = 0u64` | `var total: u64` |
@@ -242,4 +295,4 @@ kuda run scripts/check_policy.kd -- origin/main
 
 Files that show these patterns: `kudac/standalone/embed.kd` (guards and bounds), `stdlib/path.kd` (named errors and output slices), `stdlib/plan9.kd` (`match`), `stdlib/collections.kd` (loops, and `TableEach` with a function as an argument), `stdlib/sort.kd` (`SortWith`), `stdlib/https.kd` and `stdlib/http.kd` (`format`), `scripts/check_policy.kd` (a script). The [compiler manual](../kudac/standalone/README.md#function-values-and-closures) has a table of handlers.
 
-Do not use functions as arguments inside `kudac/` yet, because the last release must be able to build the compiler.
+In `kudac/`, and in the library files that the compiler uses, write only forms that the newest release can build, because that release builds the next compiler ([CONTRIBUTING.md](../CONTRIBUTING.md)). v0.20.0 builds every form in this guide.

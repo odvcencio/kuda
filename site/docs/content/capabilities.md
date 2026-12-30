@@ -2,7 +2,7 @@
 
 [[toc]]
 
-A function in Kuda can compute, and nothing else, unless its signature says more. The words after `uses` are its capabilities: a path that names a resource, and a mode that says how the function may use it.
+The words after `uses` say what a function may touch. They are its capabilities: a path that names a resource, and a mode that says how the function may use it. The row of `main` is the one to rely on, because it names everything that the program can touch.
 
 ```kuda
 pkg main
@@ -26,7 +26,15 @@ area 13.500000
 wrote 5 bytes
 ```
 
-`area` has no `uses`, so you know without reading it that it writes no file. A caller must declare everything that its callees need. Leave `/fs:rw` out of `main`, and the build stops with `KD4201`. So the line of `main` tells you what the whole program may do.
+The row of `main` must cover everything that the program reaches, in your own functions and in the libraries. Leave `/fs:rw` out of it, and the build stops with `KD4201`. So the line of `main` tells you what the whole program may do.
+
+The rows of other functions tell you less:
+
+- A private function may leave out its row, and its needs then pass on to its callers. `area` has no row, and it touches nothing. But it could also print here, because `main` allows that.
+- A function with a row, and every function whose name starts with a capital letter, must cover the rows of the functions that it calls in its package.
+- The compiler does not find every missing entry in such a row. It checks the calls of `net` and some calls of `fs` and `proc`. It accepts a `println` or a `clock.mono_ns()` that the row does not name.
+
+`kuda facts` shows the system calls that each function can reach, whatever its row says. The [specification](https://github.com/odvcencio/kuda/blob/main/docs/SPEC.md#41-paths-and-modes) has the full rule.
 
 ## The resources
 
@@ -41,11 +49,13 @@ wrote 5 bytes
 | `/clock` | The time and waiting: `clock.*` |
 | `/env` | Environment variables: `os.env` |
 | `/rand` | Random bytes from the system: `os.random` |
+| `/factotum` | A program that keeps secret keys for others: `factotum.*`, which `std.factotum` uses |
+| `/window`, `/audio`, `/gpu` | A window, sound and the graphics processor: `window.*`, `audio.*`, `gpu.*` |
 | `/unsafe/raw` | To follow a raw pointer |
 
-`print` and `println` need `/io/stdout:wo`. `eprint` and `eprintln` need `/io/stderr:wo`. There is no print that works without a permission.
+`print` and `println` need `/io/stdout:wo`. `eprint` and `eprintln` need `/io/stderr:wo`. Only the last message of a program that stops by itself needs no permission, for example after a false `assert`, a `panic` or an index out of range.
 
-`os.random` needs `/rand:ro`. The standard library functions that draw random bytes declare it too: `tls.Connect`, the requests of `std.https`, the key functions of `std.pqc`, and `WriteFileAtomic` and `TempDir` of `std.fs`. A program that reaches one of them without `/rand:ro` in `main` stops with `KD4201`.
+`os.random` needs `/rand:ro`. The standard library functions that draw random bytes declare it too: `tls.Connect`, the requests of `std.https`, the key functions of `std.pqc` and `std.mldsa`, `uuid.V4`, and `WriteFileAtomic` and `TempDir` of `std.fs`. A program that reaches one of them without `/rand:ro` in `main` does not build (`KD4201`).
 
 ## The modes
 
@@ -65,10 +75,33 @@ The functions of `fs` ask for `ro` when they only read and for `rw` when they ch
 
 ### Paths below a path
 
-You can be more exact: `uses /fs/data:ro`. A caller with `/fs:ro` may call that function, because `/fs` includes everything below it. `/fsx` is a different path.
+You can be more exact: `uses /fs/etc:ro` stands for the folder `/etc`. A caller with `/fs:ro` may call that function, because `/fs` includes everything below it. `/fsx` is a different path.
+
+A path on `main` becomes a real limit when you build with `--seal`. The kernel then refuses every file outside the folder:
+
+```kuda
+pkg main
+
+func main() uses /fs/etc:ro, /io/stdout:wo {
+    println("hosts: error {}", fs.open_ro("/etc/hosts").err)
+    println("version: error {}", fs.open_ro("/proc/version").err)
+}
+```
+
+```sh
+kuda build --seal -o look look.kd
+./look
+```
+
+```text
+hosts: error 0
+version: error 13
+```
+
+Error 13 means "permission denied". The folder must exist when the program starts, or the program ends with status 71.
 
 :::warning
-The part after `/fs` is a promise between functions. The compiler compares it from caller to callee, but it does not compare it with the file that `fs.open_ro` opens. A `main` that calls `fs.*` needs plain `/fs:ro` or `/fs:rw`. To limit a program to some folders, use the sandbox below.
+Without `--seal`, the part after `/fs` is only a promise between functions. The compiler compares it from caller to callee, but it does not compare it with the file that `fs.open_ro` opens. Run the program above with `kuda run`, and both errors are 0.
 :::
 
 ## A limit for the whole project
@@ -77,10 +110,12 @@ The part after `/fs` is a promise between functions. The compiler compares it fr
 
 ```toml
 [capabilities]
-allow = ["/fs/data:ro", "/clock:ro", "/proc:exec"]
+allow = ["/fs:ro", "/clock:ro", "/proc:exec"]
 ```
 
-A function outside this list is refused with `KD4202`. An empty list allows nothing. That makes a new permission visible in a review: it changes `kuda.toml`.
+A function outside this list is refused with `KD4202`. An empty list allows nothing, and a project without the list has no limit. That makes a new permission visible in a review: it changes `kuda.toml`.
+
+The list does not know all paths yet. In a project with a list, a function with a path below `/fs`, such as `/fs/etc:ro`, or with `/window`, `/audio` or `/gpu` is refused, also when the list names that path.
 
 ## Start another program
 
@@ -126,7 +161,7 @@ kuda build --seal -o hello hello.kd
 ./hello
 ```
 
-The build writes the list to `hello.seal.json`. Unless `main` declares `/fs:rw` or `/fs:ctl`, the program cannot write files either.
+The build writes the list to `hello.seal.json`. Unless `main` declares `/fs` or a path below it with `rw` or `ctl`, the program cannot write files either.
 
 `kuda cell-run` starts a sealed program in a sandbox of its own. The program sees only the folders that you name, and no network unless `main` declares `/net`:
 
@@ -135,10 +170,10 @@ kuda cell-run --ro ./data ./report
 ```
 
 :::warning
-A seal checks which calls a program makes, not their arguments. A program that may open files may open every file that its user can read. `cell-run` limits the folders.
+A seal checks which calls a program makes, not their arguments. A program with plain `/fs:ro` may open every file that its user can read. Name a folder on `main`, or use `cell-run`, to limit the folders.
 :::
 
-[Compilation targets](/docs/targets) has more on both.
+[Compilation targets](/docs/targets) has more on both, and the manual has [every detail](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#seal-a-program).
 
 ## Pointers and other unsafe code
 
@@ -171,12 +206,17 @@ func greet() -> !usize uses /io/stdout:wo {
     clunk(parent)
     return n
 }
+
+func main() -> i32 uses /io/stdout:wo {
+    let r = greet()
+    return r.err
+}
 ```
 
 - `delegate(&parent)?` makes a handle with the same rights or fewer. To add a right is refused.
 - `revoke(&handle)` makes a handle and all handles made from it useless.
 - `clunk(handle)` gives a handle back. Each handle must be given back once.
-- A handle that is no longer valid fails with error 13, "permission denied".
+- A handle that is no longer valid fails with error 9, "bad file descriptor".
 
 :::note
 Grants build with the single-file form of the compiler, `kuda build --target=native --platform=linux/amd64 file.kd out`. Every other build refuses them with `KD2415`. A `cap` block on its own builds everywhere.

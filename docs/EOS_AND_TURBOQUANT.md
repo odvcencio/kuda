@@ -1,6 +1,6 @@
 # Model inference: TurboQuant and GPU kernels
 
-This page is for people who run machine learning models. Kuda has two things for them: `x.turboquant`, a small library that packs vectors into few bits, and scripts that write kernels for NVIDIA GPUs.
+This page is for people who run machine learning models. Kuda has two things for them: `x.turboquant`, a small library that packs vectors into few bits, and scripts that write kernels for NVIDIA and Apple GPUs. The command `kuda eos` is gone: v0.11.0 is the last release that has it, and [the end of this page](#what-was-here-before) says what went with it.
 
 ## Pack vectors with x.turboquant
 
@@ -58,6 +58,14 @@ kuda run scripts/ptx_turboquant.kd > turboquant.ptx
 | `ptx_turboquant.kd` | A key and value cache in TurboQuant format |
 | `ptx_readout.kd` | Experts, routing and the last layer |
 | `ptx_paging.kd` | Loading of experts in turns |
+
+For Apple GPUs, `ptx_rows.kd` prints Metal Shading Language when you give it `metal`, `metal-decoder` or `metal-glimmer`:
+
+```sh
+kuda run scripts/ptx_rows.kd -- metal-decoder > decoder.metal
+```
+
+[Shaders for Apple GPUs](NATIVE.md#shaders-for-apple-gpus) lists what each one prints. This repository does not compile or run these shaders.
 
 [Native code](NATIVE.md) describes the entry points, their arguments and the tests, which need `ptxas` from NVIDIA.
 

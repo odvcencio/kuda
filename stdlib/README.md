@@ -53,7 +53,7 @@ To look something up:
 | `std.url` | Takes `http`, `https` and `unix` addresses apart, and has percent-encoding |
 | `std.tls` | A TLS 1.3 client. Nobody outside this project has reviewed it. |
 | `std.x509` | Reads certificates and checks a chain |
-| `std.plan9` | Message headers of the 9P2000.L protocol |
+| `std.plan9` | The messages of the 9P2000.L protocol, a small client for TCP and Unix sockets, a server for one folder, and a check of the seal in a program file |
 
 ### Cryptography
 
@@ -67,6 +67,8 @@ To look something up:
 | `std.rsa` | Checks RSA signatures |
 | `std.bigmod` | Arithmetic modulo a large public number |
 | `std.pqc` | Key exchange with ML-KEM-768, alone or together with X25519, and SHA3 and SHAKE |
+| `std.mldsa` | Digital signatures with ML-DSA-65 |
+| `std.factotum` | A vault of up to 32 secret keys that signs and seals for other programs and does not give a key out |
 
 `std.ec`, `std.rsa` and `std.bigmod` take time that depends on their input. Use them with public values only, never with a private key.
 
@@ -77,7 +79,7 @@ To look something up:
 | `std.scene` | Describes a 3D scene in layers and resolves them |
 | `std.selena` | Compiles shaders, builds solids and meshes, and runs [compute, draw and post passes on Metal](../docs/SELENA_GRAPHS.md#run-a-graph-on-metal). |
 | `std.space` | Positions and directions whose type names their space, so two spaces cannot be mixed |
-| `std.keyframes` | Values that change in straight lines between points in time |
+| `std.keyframes` | Values that change over time: straight lines between points, easing curves, springs, and conversions between milliseconds, frames and beats |
 | `std.task` | Checks the frames of task journals, and adds up slices as a tree |
 
 ## How a library function reports failure
@@ -126,8 +128,8 @@ To replace a function, add the new one, mark the old one `@deprecated("use Port"
 
 ## When you change a module
 
-1. Put a `test` block for each error variant into the module and run it with `kuda test stdlib/json.kd`. The files of `std.text`, `std.crypto`, `std.sort` and `x.turboquant` cannot be tested this way, because every program contains them.
+1. Put a `test` block for each error variant into the module and run it with `kuda test stdlib/json.kd`. The files of `std.text`, `std.crypto`, `std.sort` and `x.turboquant` cannot be tested this way, because every program contains them. `std.bigmod`, `std.ec` and `std.tls` cannot either: a check of these files alone stops with `KD3002`. `scripts/test_kudac_tls.kd` tests them as imports.
 2. Add one program for the module to `scripts/test_kudac_stdlib.kd`. For `std.collections`, call each new public function in `scripts/test_kudac_collections.kd`.
 3. In `std.collections`, `u64` and `usize` are one type. Two `impl` blocks for them must have the same methods.
 4. Use the bounds `T: Eq` and `T: Ord` instead of one function for each element type. The compiler answers them without an `impl`. `Contains(items, want)` and `Max(items)` in `std.collections` show how.
-5. `TableEach` and `sort.SortWith` take a function as an argument. Only the current compiler builds a call of them.
+5. `TableEach` and `sort.SortWith` take a function as an argument. A program that calls them needs v0.20.0 or later.

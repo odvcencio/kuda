@@ -74,16 +74,16 @@ The `go:generate` line lets `go generate` write the file again after you change 
 | `usize` | `uint64` |
 | `[]f32`, `[]mut f32` | `[]float32`. The Go slice is used directly, without a copy. |
 | `[4]f32` | `[4]float32` |
-| `struct Box` with number fields | `type Box struct` with the same field names |
-| `enum Kind` | `type Kind int32` and constants such as `Kind_Small` |
+| `struct Box` with number fields | `type Box struct` with the same field names. Go hides a field with a small first letter from other packages. |
+| `enum Kind` | `type Kind int32` and constants such as `Kind_Small`. In a `match`, write `Kind.Small`; the short form `.Small` does not build for this target. |
 
 Values that `const` declares go into the code as numbers. Go cannot see their names. A constant array becomes an unexported array variable such as `g0`. The file imports at most Go's `math` package.
 
-An index outside a slice panics in Go, as in any Go code.
+An index outside a slice panics in Go, as in any Go code. **A package with [assembly](#dual-mode-go--plan-9-nosplit-assembly--o-dir) does not panic on amd64**: read that section before you use it.
 
 ## What it accepts
 
-A function for this target computes with numbers and touches nothing else. These work: `if`, `for`, `guard`, `match`, fixed arrays, calls between functions of the file, and `math.sqrt`, `abs`, `min`, `max`, `floor`, `ceil` and `copysign`.
+A function for this target computes with numbers and touches nothing else. These work: `if`, `for`, `guard`, `match`, fixed arrays, calls between functions of the file, and `math.sqrt`, `math.abs`, `math.min`, `math.max`, `math.floor`, `math.ceil`, `math.round`, `math.trunc` and `math.copysign` on floats. A function that stores into a slice takes a `[]mut f32`; a `[]f32` is read-only.
 
 These do not:
 
@@ -91,42 +91,44 @@ These do not:
 - functions from the library, printing, files and anything else that needs a capability
 - `math.sin`, `cos`, `tan`, `exp`, `log`, `pow`, `hypot` and `fma`
 - references and pointers to single values, such as `&mut f64`. Use a slice, or return a struct.
-- `u32le` and the other types with a fixed byte order, generic functions, methods and `par`
+- `u32le` and the other types with a fixed byte order, tuples, enums with data, generic functions, methods and `par`
 
-The compiler stops at the first of them. In most cases it prints the place and the function, as in `vec.kd:5:12: lowering failed in Dot (1 errors)`, but not the reason. For a text it prints only `gopkg requires a numeric kernel without host operations`. Run `kuda check vec.kd` first to find ordinary mistakes.
+The compiler stops at the first of them. In most cases it prints the place and the function, as in `vec.kd:5:12: lowering failed in Dot (1 errors)`, and seldom the reason. For a text it prints only `gopkg requires a numeric kernel without host operations`. Run `kuda check vec.kd` first to find ordinary mistakes.
 
 ## Other ways to combine them
 
 - **You need files, the network or tasks in Kuda.** Build a normal program and start it from Go with `os/exec`.
-- **You want the same functions in a web page.** `--target=wasm32` accepts the same kind of code. See [Web pages and 3D graphics](WEB_AND_GFX3D.md).
+- **You want the same functions in a web page.** `--target=wasm32` accepts the same kind of code, and also methods and optional results inside the module. See [Web pages and 3D graphics](WEB_AND_GFX3D.md).
 - **You want Go's race detector to see the code.** It does: the file is ordinary Go.
 
 ## Dual-mode Go + Plan 9 `NOSPLIT` assembly (`-o <dir>`)
 
-Pass `-pkg <name>` and `-o <dir>` to emit a dual-mode Go package with pure-Go twins (`PureGo*`) and native Plan 9 `amd64`/`arm64` `NOSPLIT` assembly (no cgo, no C compiler):
+With `-pkg <name>` and `-o <dir>`, the compiler writes a Go package that holds each function twice: in Go, and in the assembly language of the Go toolchain ("Plan 9" assembly). `NOSPLIT` marks assembly that never grows its stack. The package needs no cgo and no C compiler.
 
 ```sh
 kuda build --target=gopkg -pkg fastscan -o internal/fastscan fastscan.kd
 ```
 
+**On amd64, the assembly has no panics.** An index outside a slice ends the function, and it returns 0. An integer division by zero ends the whole program with `SIGILL`, and `recover` does not catch it. The Go version of the same function panics in both cases. So check indexes and divisors in the Kuda source, and run your tests with `-tags purego` too.
+
 This writes:
 
-- `<pkg>_types.go` — shared enums, structs, and constant tables
-- `<pkg>_mir_purego.go` — clean pure-Go MIR implementations and exported `PureGo*` twins
-- `<pkg>_generic.go` — `//go:build purego || (!amd64 && !arm64)` wrappers forwarding to `PureGo*`
-- `<pkg>_amd64.go` / `<pkg>_amd64.s` — `//go:build amd64 && !purego` Plan 9 `NOSPLIT` kernels (runtime `CPUID`+`XGETBV` probe for `AVX2`/`POPCNT`, safe `SSE2`/SWAR baseline)
-- `<pkg>_arm64.go` / `<pkg>_arm64.s` — `//go:build arm64 && !purego` Plan 9 `NOSPLIT` baseline `NEON` kernels
+- `<pkg>_types.go` — enums, structs and constant tables
+- `<pkg>_mir_purego.go` — the functions in Go, exported with the prefix `PureGo`
+- `<pkg>_generic.go` — calls the `PureGo*` functions, for other processors and with the build tag `purego`
+- `<pkg>_amd64.go` / `<pkg>_amd64.s` — assembly for amd64. At its start the program asks the processor for `AVX2` and `POPCNT`, and uses `SSE2` or plain registers without them.
+- `<pkg>_arm64.go` / `<pkg>_arm64.s` — assembly for arm64 with `NEON`, for five of the functions below. The others call `PureGo*`.
 
-Mark exported kernels with `@export("snake_name")`; Kuda emits PascalCase wrappers (`SnakeName`) alongside `PureGoSnakeName`.
+Put `@export("snake_name")` before each function that Go shall call. In Go its name is `SnakeName`, and `PureGoSnakeName` is always the version in Go.
 
 ### Specialized SIMD kernels and general MIR `amd64` backend
 
-Six byte-scanning and lexer signatures emit dedicated `AVX2`/`SSE2` (`amd64`) and `NEON` (`arm64`) kernels: `scan_newlines`, `scan_until_any4`, `scan_spaces_ascii`, `scan_ident_ascii`, `scan_ascii_line`, and `lr_burst` (`amd64` `.s`; `arm64` forwards `lr_burst` to `PureGoLrBurst`).
+For six exported names, which scan bytes or drive a parser, the compiler has vector code of its own: `scan_newlines`, `scan_until_any4`, `scan_spaces_ascii`, `scan_ident_ascii`, `scan_ascii_line` and `lr_burst`. On arm64, `lr_burst` calls `PureGoLrBurst`.
 
-Any other `@export` leaf function using integer scalars (`u8`..`i64`, `usize`, `isize`, `bool`), flat slices (`[]T` / `[]mut T` passed as `(unsafe.SliceData, uintptr(len))`), control flow (`if`, `while`, `break`, `continue`, `return`), and integer arithmetic/bitwise/shift/short-circuit ops compiles directly from `kudac/ir.kd` into `NOSPLIT` Plan 9 `amd64` `.s`:
+Any other `@export` function becomes amd64 assembly if it calls no other function and uses only integers, `bool`, slices of them, `if`, `while`, `for i in 0..n`, `break`, `continue`, `return` and the integer operators:
 
-- Uses caller-saved GPRs (`BX`, `R8`–`R13`, `R15`, `SI`, `DI`) with `AX`/`CX`/`DX` scratch; never touches `R14`, `BP`, or `SP`.
-- Static stack frame strictly `<= 256` bytes; functions exceeding `256` bytes or using unsupported IR (floats, structs, calls, globals) fail closed cleanly to `PureGo*`.
-- Preserves exact signed/unsigned shift (`SARQ`/`SHRQ`), comparison, and `IDIV`/`DIV` semantics, with outlined cold OOB stubs that write zero to `ret+off(FP)` before `RET`.
+- It uses the registers `AX`, `BX`, `CX`, `DX`, `SI`, `DI`, `R8`–`R13` and `R15`, and never `R14`, `BP` or `SP`.
+- Its stack frame has at most 256 bytes. A function that needs more, or that uses floats, structs, calls, package variables or a loop such as `for x in xs`, calls its `PureGo*` version instead.
+- Shifts, comparisons and divisions of signed and unsigned numbers give the same results as in Go.
 
-Build with `-tags purego` to disable all assembly and execute the `PureGo*` implementations everywhere.
+Build with `-tags purego` to leave out all assembly and use the Go version of every function.

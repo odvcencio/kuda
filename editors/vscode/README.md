@@ -1,6 +1,6 @@
 # Kuda for VS Code
 
-This extension colours `.kd` files and connects VS Code to `kuda lsp`, the editor server inside the compiler. It has no build step and no npm packages.
+This extension colours `.kd` and `.kdm` files and connects VS Code to `kuda lsp`, the editor server inside the compiler. It has no build step and no npm packages.
 
 ## Install
 
@@ -36,7 +36,8 @@ func percent(value: i64) -> i64 {
 - **Completion**: the fields and methods after `value.`, the variants after `Type.`, and the names in scope.
 - **Outline** of the file.
 - **Format Document**, with the same result as `kuda fmt`.
-- **Costs above each function**, for example `code 107 B · frame 64 B · 3 calls · no allocation · write`. The numbers belong to the last saved version of the package.
+- **Costs above each function**, for example `code 34 B · frame 8 B · 1 call · no allocation · no system calls` for the function above. The numbers belong to the last saved version of the package.
+- **Kuda Markup**: in a `.kdm` file you get errors (`KD6000` to `KD6010`), hover, the outline and formatting. Definition, references, rename and completion give nothing there.
 
 A misuse of an imported package can still pass here, and lint findings are not shown. Run `kuda check .` in the folder for the full result, and `kuda lint` on a file.
 
@@ -46,7 +47,6 @@ The extension was written for an earlier server, part of the retired Go-based co
 
 - These commands in the palette fail: **Kuda: Probe Language Server**, **Kuda: Inspect Declaration**, **Kuda: Run Test**, **Kuda: Run Simulation**, **Kuda: Verify**, **Kuda: Run Benchmark** and **Kuda: Profile Benchmark CPU**.
 - The settings under `kuda.inlayHints` and `kuda.workspace.trusted` have no effect.
-- A `.kdm` file is coloured, but the server reads it as Kuda source and reports `KD1001`.
 
 ## Settings
 
