@@ -1,42 +1,76 @@
-// Formal verification of std.mesh's 64-packet sliding ReplayWindow invariants.
+// Proofs about the rules of std.mesh: which packet number is fresh, when a
+// session takes keys, and when it may send.
 // Run with: kuda verify scripts/verify_mesh.kd
+//
+// The verifier reads functions of the same file only. So the four functions
+// below are copies from stdlib/mesh.kd, where the library calls them.
+// scripts/test_std_mesh.kd fails if a copy differs. The proofs cover these
+// decisions, not the code around them: how the bitmap of the window moves, and
+// that the state changes after a decision, is tested there.
 pkg verify_mesh
 
-// Pure boolean decision mirroring std.mesh.ReplayCheck:
-// - seq == 0 is always rejected
-// - first packet (max_seq == 0) is accepted
-// - strictly newer packet (seq > max_seq) is accepted
-// - packet inside 64-slot window (seq + 64 > max_seq) is accepted iff unseen
-func ReplayAcceptDecision(max_seq: u64, seq: u64, seen: bool) -> bool {
-    return seq != 0u64 && (max_seq == 0u64 || seq > max_seq || (seq + 64u64 > max_seq && !seen))
+func freshSeq(max_seq: u64, seq: u64, age: u64, seen: bool) -> bool {
+    return seq != 0 && (seq > max_seq || (age < 64 && !seen))
 }
 
-verify "replay_zero_rejected"(max_seq: u64, seen: bool) {
-    verify.invariant(!ReplayAcceptDecision(max_seq, 0u64, seen), "seq == 0 must always be rejected")
+func mayRespond(established: bool, pending: bool) -> bool {
+    return !established && !pending
 }
 
-verify "replay_stale_rejected"(max_in: u32, seq_in: u32, seen: bool) {
-    let max_seq = max_in as u64
+func mayComplete(sent: bool, established: bool, pending: bool) -> bool {
+    return sent && mayRespond(established, pending)
+}
+
+func maySend(established: bool, seq: u64, next: u64) -> bool {
+    return established && next > seq
+}
+
+// Replay window. `age` is how far a number is below the highest one.
+verify "replay_zero_rejected"(max_seq: u64, age: u64, seen: bool) {
+    verify.invariant(!freshSeq(max_seq, 0, age, seen), "seq == 0 must always be rejected")
+}
+
+verify "replay_stale_rejected"(seq_in: u32, age_in: u32, seen: bool) {
     let seq = seq_in as u64
-    verify.invariant(seq + 64u64 > max_seq || !ReplayAcceptDecision(max_seq, seq, seen), "seq + 64 <= MaxSeq must be rejected")
+    let age = age_in as u64
+    let max_seq = seq + age
+    verify.invariant(age < 64 || !freshSeq(max_seq, seq, age, seen), "seq + 64 <= MaxSeq must be rejected")
 }
 
-verify "replay_duplicate_rejected"(max_in: u32, seq_in: u32) {
-    let max_seq = max_in as u64
-    let seq = seq_in as u64
-    verify.invariant(max_seq == 0u64 || seq > max_seq || !ReplayAcceptDecision(max_seq, seq, true), "duplicate seq already marked in bitmap must be rejected")
+verify "replay_duplicate_rejected"(max_seq: u64, seq: u64, age: u64) {
+    verify.invariant(seq > max_seq || !freshSeq(max_seq, seq, age, true), "duplicate seq already marked in bitmap must be rejected")
 }
 
-verify "replay_fresh_in_window_accepted"(max_in: u32, seq_in: u32) {
-    let max_seq = max_in as u64
-    let seq = seq_in as u64
-    verify.invariant(seq == 0u64 || seq <= max_seq || ReplayAcceptDecision(max_seq, seq, true), "seq > MaxSeq must always be accepted")
-    verify.invariant(seq == 0u64 || seq > max_seq || seq + 64u64 <= max_seq || ReplayAcceptDecision(max_seq, seq, false), "unseen seq within 64 packets of MaxSeq must be accepted")
+verify "replay_fresh_accepted"(max_seq: u64, seq: u64, age: u64, seen: bool) {
+    verify.invariant(seq == 0 || seq <= max_seq || freshSeq(max_seq, seq, age, seen), "seq > MaxSeq must always be accepted")
+    verify.invariant(seq == 0 || age >= 64 || freshSeq(max_seq, seq, age, false), "unseen seq within 64 packets of MaxSeq must be accepted")
 }
 
-verify "replay_advance_sets_max_and_bit0"(max_in: u32, seq_in: u32) {
-    let max_seq = max_in as u64
-    let seq = seq_in as u64
-    verify.invariant(seq <= max_seq || (ReplayAcceptDecision(max_seq, seq, false) && seq >= max_seq), "accepting seq > MaxSeq is allowed and advances MaxSeq monotonically")
-    verify.invariant(seq <= max_seq || seq >= 1u64, "advancing seq > MaxSeq guarantees new MaxSeq >= 1")
+// Handshake. A completion wipes the handshake (`sent` becomes false) and marks
+// the session as established. An answer marks the session as pending.
+verify "handshake_completes_once"(sent: bool, established: bool, pending: bool) {
+    verify.invariant(!mayComplete(false, established, pending), "a completed handshake must not complete again")
+    verify.invariant(!mayComplete(sent, true, pending), "an established session must not take the keys of a handshake")
+    verify.invariant(!mayComplete(sent, established, true), "a pending session must not take the keys of a handshake")
+}
+
+verify "session_responds_once"(established: bool, pending: bool) {
+    verify.invariant(!mayRespond(true, pending), "an established session must not answer a first packet")
+    verify.invariant(!mayRespond(established, true), "a pending session must not answer a first packet")
+}
+
+verify "new_session_takes_keys"(sent: bool) {
+    verify.invariant(mayRespond(false, false), "a new session must be able to answer")
+    verify.invariant(!sent || mayComplete(sent, false, false), "a started handshake must be able to complete")
+}
+
+// Send counter. `next` is any number here, also one that wrapped to 0.
+verify "send_counter_only_grows"(established: bool, seq: u64, next: u64) {
+    verify.invariant(!maySend(established, seq, next) || next > seq, "a packet must have a higher number than the one before")
+    verify.invariant(!maySend(established, seq, 0), "a counter that wrapped must not send")
+    verify.invariant(!maySend(false, seq, next), "a session that is not established must not send")
+}
+
+verify "send_numbers_differ"(established: bool, first: u64, second: u64, third: u64) {
+    verify.invariant(!maySend(established, first, second) || !maySend(established, second, third) || third > first, "no later packet may have an earlier number")
 }

@@ -3980,7 +3980,7 @@ func main() uses /io/stdout:wo, /io/stderr:wo {
 | Text and data in memory | `std.text`, `std.collections`, `std.sort`, `std.core` |
 | Formats | `std.base64`, `std.cbor`, `std.csv`, `std.decimal`, `std.hex`, `std.json`, `std.time`, `std.toml`, `std.uuid`, `std.wire`, `std.xml`, [`x.mdpp`](#markdown-pages) |
 | Files and archives | `std.env`, `std.flate`, `std.fs`, `std.path`, `std.tar` |
-| Network | `std.http`, `std.https`, `std.url`, `std.tls`, `std.x509`, `std.plan9`, `x.web`, `x.netplay` |
+| Network | `std.http`, `std.https`, `std.url`, `std.tls`, `std.x509`, `std.mesh`, `std.plan9`, `x.web`, `x.netplay` |
 | Cryptography | `std.crypto`, `std.aead`, `std.bigmod`, `std.ec`, `std.factotum`, `std.mldsa`, `std.pqc`, `std.rsa`, `std.sha512`, `std.x25519` |
 | Mathematics | `std.math`, `std.math3d`, `std.sci`, `std.space`, `x.turboquant` |
 | Tasks | `std.task` |
