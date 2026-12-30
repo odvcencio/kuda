@@ -504,6 +504,9 @@ Stream virtual geometry from GPU feedback
    On Apple Silicon, kuda run examples/selena/stream -- --exr flight.exr 24 8
    saves frame 24 with eight shutter samples before grading. Use --exr-wide
    for the million-instance scene. Supply a new filename.
+   kuda run examples/selena/stream -- --png focused.png 0 32 --lens 2.78 1.2
+   takes a 16-bit proof focused at 2.78 meters and f/1.2 on Apple Silicon.
+   See docs/SELENA_FILM.md for SampleLens and FocusedCameraRay.
 
 Shaders on the command line:
    kuda check paint.sel                 check a shader
