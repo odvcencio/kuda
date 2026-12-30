@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `std.x509`: added `OID_CLIENT` (`id-kp-clientAuth`), `SubjectCN`, `VerifyClient`, and keyless-capable Cluster CA leaf builders (`BuildLeafTbsP256`, `AssembleSignedCertP256`, `SignLeafCertP256`).
+- `std.tls`: added full RFC 8446 mutual TLS 1.3 (client & server, local & keyless Factotum P-256 signing, hybrid PQ `X25519MLKEM768`) with `ConnectMtls`, `ConnectHybridMtls`, `ConnectMtlsBegin`, `ConnectMtlsComplete`, `ServerStartHandshakeMtls`, `ServerTakeClientFlight`, `AcceptMtls`, `AcceptMtlsBegin`, `AcceptMtlsComplete`, `PeerCommonName`, and `IsMutualTls`.
 - `std.ec`: added `PublicKey`, RFC 6979 deterministic P-256 signing `SignDeterministic`, and canonical ASN.1 DER encoder `EncodeDerSig`.
 - `std.x509`: added `MakeSelfSignedP256` (X.509 v3 DER certificate with CN + SAN `dNSName`, critical `BasicConstraints CA:TRUE`, and critical `KeyUsage digitalSignature|keyCertSign`) and 64-char-wrapped `DerToPem`.
 - `std.factotum`: added keyless P-256 signing (`KEY_P256 = 4`, `VaultSignP256`, 9P path `/sign-p256/<name>` checked under `PolicyScope.AllowSign`, and `ClientSignP256`).
@@ -24,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `kuda lock` now leaves `commit = ""` for the root package (`source = "root"`) so committing `kuda.lock` does not cause `KD5010` drift when root `HEAD` advances. Dependency git commits remain pinned as before.
 - `kuda lock` now ignores `.eusocia` directories (`lk_is_ignored_dir` in `kudac/standalone/lock.kd`). A `build` or `run` that names a `*_test.kd` file in a project with a `kuda.lock` stops with `KD5010`, as in 0.20.0: the lock lists no such file. Only `kuda test` reads a `*_test.kd` file without the lock.
 - A program can have 2,097,152 tokens and 12,582,912 bytes of source. The limits were 1,048,576 tokens and 6,291,456 bytes. The compiler's own source had reached 1,013,270 tokens for Linux and 1,041,617 for macOS, and 5,551,688 bytes: 6,955 more tokens would have stopped the macOS build of the compiler with `compiler capacity: more than 1048576 tokens`. The compiler now reserves 1,004 MB of address space at each start, 82 MB more. A check of a file with one function uses 18 MB instead of 16 MB, and a build of the compiler itself 223 MB as before.
   - A build that is refused for the size of its source names the limit before the file: `compiler capacity: more than 12582912 bytes of source in all packages`. `kuda check` did; `kuda build` printed only `source size limit`.
