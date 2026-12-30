@@ -61,14 +61,23 @@ The playground works without scripts too, and loads WebAssembly only to color th
 
 Choose **Knight** to bring the model into the foreground. Drag to turn it,
 select Obsidian, Moonstone or Emerald, and move the key light around the
-carving. The inspection view uses the same WebGPU canvas. It pauses a
+carving. Switch from **Cartoon** to **Studio** to see the carving under
+the same light and camera. **Reset** restores the cartoon and Obsidian.
+The inspection view uses the same WebGPU canvas. It pauses a
 playing ocean until you close it. Escape returns to the page.
 
-The [generator](scene/knight/main.kd) shapes the head, fluted mane and
-turned base. At build time, it traces 32 cosine-weighted rays per vertex
-against the indexed triangles with `std.selena`. The ambient visibility
-travels in the vertex buffer. The [material](scene/knight/gem.sel)
-evaluates the stone, gold and reflections under the current lights.
+The [generator](scene/knight/main.kd) builds two meshes in one buffer.
+The [faceted piece](scene/knight/facets.kd) uses the distance to each
+triangle edge for its fine bevels. The carved piece has a fluted mane,
+eye sockets and a turned base. Try **Studio** with Moonstone and move
+the light behind an ear to see the thinner stone transmit light.
+
+At build time, `std.selena` traces 32 cosine-weighted rays per vertex
+against each mesh separately. The vertex data stores visibility, the
+average direction of nearby surfaces and the fraction of hits on gold.
+The [material](scene/knight/gem.sel) uses these values and the current
+lamp direction to estimate one bounce as the piece turns. An inward
+ray measures thickness for backlighting on Moonstone and Emerald.
 The second pass converts HDR to display color and preserves coverage
 for the transparent frame. Open `/selena/knight.html` for the standalone
 player. Run `kuda test scene/knight` from this directory for the geometry,
