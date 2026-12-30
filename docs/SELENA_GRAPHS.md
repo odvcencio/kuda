@@ -458,6 +458,27 @@ pass that writes alpha 1 everywhere will still hide the page underneath.
 Check `canvas.selena.transparent` before hiding a fallback illustration.
 Standalone pages and embeds without `transparent` keep an opaque surface.
 
+An ordinary `surface(screen) -> color` writes alpha 1. To preserve a
+transparent silhouette through a post pass, declare a `vec4` output and
+return a `Fragment`. This example unpremultiplies filtered light before
+tone mapping so a partially covered edge keeps its color.
+
+```sel
+material Film kind post {
+    output rgba: vec4
+    surface(screen) -> Fragment {
+        let pixel = sceneColor(screen.uv)
+        let light = pixel.rgb / max(pixel.a, 0.0001)
+        let rgb = linearToSRGB(toneAgX(light))
+        return Fragment(vec4(rgb * pixel.a, pixel.a))
+    }
+}
+```
+
+Each post color output needs a matching graph attachment. As with mesh
+passes, declare graph outputs as `vec4` in consecutive location order.
+Post shaders still cannot declare depth outputs or render state.
+
 | Call on `canvas.selena` | Result |
 | --- | --- |
 | `setPlaying(false)` | Pause at the current time. Use `true` to leave exposure mode and play. |

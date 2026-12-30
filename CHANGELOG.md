@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Selena post shaders can return explicit color outputs through `Fragment`. This lets a tone-mapping pass preserve alpha at the silhouette.
+
 - Use [`?embed&transparent`](docs/SELENA_GRAPHS.md#embed-a-graph-in-a-page) on a Selena WebGPU graph to composite its premultiplied output over another scene or the page.
 
 - Open a compiled Selena WebGPU page [with `?embed`](docs/SELENA_GRAPHS.md#embed-a-graph-in-a-page) to control playback, reset the camera and sample a lens exposure from a Kuda browser module. The graph pauses work outside the viewport. A motion kernel can export `Control` to edit its own uniforms without reloading the graph.
