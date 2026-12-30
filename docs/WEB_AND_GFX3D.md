@@ -378,6 +378,18 @@ Use this target for events and page changes. Put the numeric work in a `wasm32` 
 
 ## Draw a 3D scene
 
+For a full WebGPU example, [build the language site](../site/README.md#build)
+and open `/scene3d`. The Shimu server streams the mesh pages requested by
+the [Selena graph](SELENA_GRAPHS.md#focus-a-still-in-webgpu). Its motion
+file runs in WebAssembly. Only its HTML player pages opt into same-origin
+framing with `std.http.BeginEmbeddedHTMLFile`.
+
+The four examples at `/scene3d/classic` use a dedicated
+[Kuda frame writer](../site/scene/classic/client.kd) and a
+[browser host](../site/scene/host.kd) that plays KGPU v2 commands.
+For an application that creates KGPU frames on the server, use the
+following modules.
+
 A 3D scene has two parts:
 
 1. A native Kuda program describes the scene with `x.scene3d` and encodes frames. A **frame** is a block of bytes in the format KGPU version 2: a list of WebGPU commands and their data.

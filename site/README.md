@@ -29,8 +29,10 @@ These rules keep the samples correct:
 | `pages/views.kdm`, `pages/render.kd` | The text and the HTML of the landing page, the playground and the 3D page |
 | `docs/docs.kd`, `docs/content/` | The documentation |
 | `presets/presets.kd` | The sample programs of the playground |
-| `scene/client.kd`, `scene/highlight.kd` | WebAssembly for the 3D demo and for colors in the playground's editor |
-| `public/` | The style sheet and the JavaScript for the 3D demo |
+| `../examples/selena/stream/`, `server/selena.kd` | The Parallax WebGPU graph, geometry generator, camera and HTTP range handler |
+| `scene/classic/client.kd`, `scene/host.kd` | WebAssembly frame writer and Kuda browser host for the four classic KGPU scenes |
+| `scene/highlight.kd` | WebAssembly syntax highlighter for the playground |
+| `public/` | The style sheet and the KGPU v2 player |
 | `../assets/brand/` | The logos. The site has no copy of its own |
 | `scripts/deploy.kd`, `Dockerfile`, `k8s/` | Deployment |
 
@@ -42,27 +44,32 @@ The text does not name the current version of Kuda, so a release does not change
 
 ## Build
 
-The server and its pages build with the current compiler. From this folder:
+Build the compiler from this checkout first with `kuda run build.kd -- build`
+at the repository root. Then run these commands from `site/` on Linux.
 
 ```sh
-kuda get
-kuda check --embed shimu-mark.svg=pages/shimu-mark.svg .
-kuda build --embed shimu-mark.svg=pages/shimu-mark.svg -o dist/kuda-site .
+export KUDA_BIN="$PWD/../dist/kuda"
+"$KUDA_BIN" get
+"$KUDA_BIN" run scripts/deploy.kd -- --build-only
 KUDA_SITE_ADDR=127.0.0.1:8080 ./dist/kuda-site
 ```
 
-`kuda get` loads the modules that the site needs into your module cache. Without it, the other commands stop with `KD5014`. `--embed` names the file that `pages/render.kd` reads with `@embed_bytes("shimu-mark.svg")`.
+`kuda get` loads the pinned Shimu revision. The build embeds the site
+mark, compiles the server and generates the browser modules and scenes.
+`--build-only` stops before container staging and deployment.
 
 Without `KUDA_SITE_ADDR` the server listens on `0.0.0.0:8080`. `GET /healthz` and `GET /readyz` answer `ok`.
 
-Two parts do not build or work yet:
+Open `/scene3d` to orbit Parallax. The regular and million-instance
+players at `/selena/index.html` and `/selena/wide.html` share one geometry
+bank. The renderer requests the byte ranges it needs. Keep the HTML and
+`geometry.bin` files together. Select **Lens**, let the exposure settle
+and tap the image to focus. **Save EXR** downloads the linear frame.
 
-| Part | What happens |
-| --- | --- |
-| `scene/client.kd` | `kuda build --target=wasm32 scene/client.kd dist/client.wasm` stops with `lowering failed in matTransform`. The page `/scene3d` loads, but its scenes need this file |
-| `boot.js` in `scripts/deploy.kd` | The flags `--target=js` and `--browser-runtime` no longer exist |
-
-So `scripts/deploy.kd` stops at its third step. `kuda build --target=wasm32 scene/highlight.kd dist/highlight.wasm` builds.
+Open `/scene3d/classic` for the four original WebAssembly demos. Run
+`kuda test scene/classic` and `kuda test server` for the frame and file
+transfer tests. See the [graph guide](../docs/SELENA_GRAPHS.md) for
+the WebGPU browser checks.
 
 ## Settings
 
@@ -73,7 +80,7 @@ So `scripts/deploy.kd` stops at its third step. `kuda build --target=wasm32 scen
 | `KUDA_SITE_ADDR` | The address to listen on, for example `127.0.0.1:8080`. Without it, `0.0.0.0:8080` |
 | `KUDA_BIN` | The compiler for the playground. Without it, the server uses `/app/bin/kuda`, and then `/usr/local/bin/kuda` |
 
-`scripts/deploy.kd` reads `KUDA_BIN`, `FTLC`, `KUDA_SITE_IMAGE`, `KUDA_SITE_NS` and `KUDA_SITE_HEALTHZ`. With `--dry-run` it only prints its steps.
+`scripts/deploy.kd` reads `KUDA_BIN`, `KUDA_SITE_IMAGE`, `KUDA_SITE_NS` and `KUDA_SITE_HEALTHZ`. With `--dry-run` it only prints its steps.
 
 ## The playground
 

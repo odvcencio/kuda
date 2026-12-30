@@ -113,6 +113,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [`std.selena.SampleLens` and `FocusedCameraRay`](docs/SELENA_FILM.md#focus-a-ray-and-a-raster-camera) let ray tracing and rasterization share a pupil sample and focus plane.
 - [`kuda build --target=webgpu --accumulate PASS`](docs/SELENA_GRAPHS.md#focus-a-still-in-webgpu) lets a Kuda motion file sample a lens over a paused frame. WebGPU averages the samples in the existing HDR target and restarts after camera or geometry changes.
 - [WebGPU stills](docs/SELENA_FILM.md#save-a-webgpu-still) can now save a linear HALF OpenEXR before grading. Add `--focus-depth TEXTURE` and a Kuda `FocusDistance` export to set focus by tapping the scene.
+- [The Kuda site](site/README.md#build) serves the two Parallax players through Shimu and builds the classic scenes with Kuda's browser and WebAssembly targets. `std.http.BeginEmbeddedHTMLFile` opts a streamed HTML file into same-origin framing.
 - A program that is built with `--pprof` also writes its profile to the file in `KUDA_CPUPROFILE` when you start it without `--cpuprofile=`. See [the profiling guide](docs/PROFILING.md).
 - `kuda build --target=webgpu` writes one HTML page that runs a Selena pass graph with WebGPU. See [pass graphs](docs/SELENA_GRAPHS.md).
 - `--seal` builds for Linux/arm64. A test checks the file. No test starts a sealed program on an Arm machine.
