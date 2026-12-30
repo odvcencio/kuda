@@ -300,6 +300,8 @@ A server must save before it answers. You can write such an order in a small fil
 
 ## Use it in a script
 
+`kuda verify .` reports on every file of the package in this folder. `kuda verify cart.kd` reports on that file only, and reads the other files of the package if it uses their names.
+
 `kuda verify` ends with status 0 when it found nothing and 1 when it found something. `--json` prints the same as data:
 
 ```sh

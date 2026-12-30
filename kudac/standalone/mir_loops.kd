@@ -139,6 +139,12 @@ var mirLoopEnd: [MirBlocks]usize // the last block of a loop, by its head
 
 var mirHoisted: usize
 
+// The bodies of the `for` loops that became one fill or copy. mirKeepsVectors
+// compares them with the loops that the direct path gave vector code.
+var mirWide: [MirBlocks]usize
+
+var mirWides: usize
+
 const MirHoists: usize = 6 // values that a loop may keep in registers for it
 
 func mirLoops() {
@@ -202,10 +208,11 @@ func mirLoops() {
             mirSteps(h, mirLoopEntry[h], mirLoopEnd[h])
             mirResolveAll()
             if vectors && proofs {
-                if !mirFillLoop(h, mirLoopEntry[h]) {
-                    if !mirCopyLoop(h, mirLoopEntry[h]) {
-                        mirSumLoop(h, mirLoopEntry[h])
-                    }
+                if mirFillLoop(h, mirLoopEntry[h]) || mirCopyLoop(h, mirLoopEntry[h]) {
+                    mirWide[mirWides] = blocks[h].body
+                    mirWides += 1
+                } else if !mirSumLoop(h, mirLoopEntry[h]) {
+                    mirVecLoop(h, mirLoopEntry[h])
                 }
             }
         }
@@ -808,6 +815,140 @@ func mirSumLoop(h: usize, before: usize) -> bool {
     insts[end].a = 0
     mirRemove(phi0)
     mirRemove(phi1)
+    mirRemove(next)
+    mirRemove(test)
+    mirEdges()
+    return true
+}
+
+// Elementwise vector tag encoded in MFill/MMove.s:
+// 1..3 = i32/u32 (+, -, *), 4..6 = f32 (+, -, *), 7..9 = f64 (+, -, *).
+func mirVecTag(op: usize, ty: usize) -> usize {
+    var delta: usize = 0
+    if op == MAdd {
+        delta = 1
+    } else if op == MSub {
+        delta = 2
+    } else if op == MMul {
+        delta = 3
+    } else {
+        return 0
+    }
+    if ty == I32 || ty == U32 {
+        return delta
+    }
+    if ty == F32 {
+        return 3 + delta
+    }
+    if ty == F64 {
+        return 6 + delta
+    }
+    return 0
+}
+
+// Single-block loop: dst[i] = a[i] op b[i] (+, -, *) on i32/u32/f32/f64.
+// Encoded as a paired MFill (setup srcB into scratch v2/xmm2) + MMove
+// (execute 128-bit SSE2/NEON loop with runtime aliasing check and scalar tail).
+func mirVecLoop(h: usize, before: usize) -> bool {
+    let phi = blocks[h].first
+    let end = blocks[h].last
+    if mirTarget(h * 2) != h || insts[end].op != MBranch || mirTarget(h * 2 + 1) == h {
+        return false
+    }
+    let load0 = insts[phi].next
+    let load1 = insts[load0].next
+    let arith = insts[load1].next
+    let store = insts[arith].next
+    let next = insts[store].next
+    let test = insts[next].next
+    if insts[phi].op != MPhi || insts[load0].op != MLoad || insts[load1].op != MLoad || insts[store].op != MStore || insts[next].op != MAdd || insts[test].op != MCmp || insts[test].next != end {
+        return false
+    }
+    let ty = insts[store].ty
+    let tag = mirVecTag(insts[arith].op, ty)
+    if tag == 0 {
+        return false
+    }
+    var loadA = load0
+    var loadB = load1
+    if insts[arith].a == load1 && insts[arith].b == load0 {
+        loadA = load1
+        loadB = load0
+    } else if insts[arith].a != load0 || insts[arith].b != load1 {
+        return false
+    }
+    let bytes = mirBytes(ty)
+    if insts[loadA].ty != ty || insts[loadB].ty != ty || insts[arith].ty != ty {
+        return false
+    }
+    if insts[store].c != arith || insts[loadA].b != phi || insts[loadB].b != phi || insts[store].b != phi {
+        return false
+    }
+    if (1 << insts[loadA].s) != bytes || (1 << insts[loadB].s) != bytes || (1 << insts[store].s) != bytes {
+        return false
+    }
+    if !mirSteady(insts[loadA].a, h) || !mirSteady(insts[loadB].a, h) || !mirSteady(insts[store].a, h) {
+        return false
+    }
+    let limit = insts[test].b
+    if insts[next].a != phi || !mirIs(insts[next].b, 1) || mirBytes(insts[phi].ty) != 8 || insts[test].a != next || insts[test].s != 2 || !mirSteady(limit, h) || insts[end].a != test {
+        return false
+    }
+    if mirUseCount[phi] != 4 || mirUseCount[loadA] != 1 || mirUseCount[loadB] != 1 || mirUseCount[arith] != 1 || mirUseCount[next] != 2 || mirUseCount[test] != 1 || insts[phi].b != 2 {
+        return false
+    }
+    let start = mirIncoming(phi, before * 2)
+    if insts[start].op == MConst && insts[limit].op == MConst {
+        if insts[start].n >= insts[limit].n || (insts[limit].n - insts[start].n) * bytes < 16 {
+            return false
+        }
+    } else if !mirEntered(start, limit, before) {
+        return false
+    }
+    let dstBase = insts[store].a
+    let dstS = insts[store].s
+    let dstN = insts[store].n
+    let aBase = insts[loadA].a
+    let aS = insts[loadA].s
+    let aN = insts[loadA].n
+    let bBase = insts[loadB].a
+    let bS = insts[loadB].s
+    let bN = insts[loadB].n
+    let count = mirAtEnd(before, MSub, U64, limit, start)
+    let dst = mirAtEnd(before, MAddr, MirPtr, dstBase, start)
+    let srcA = mirAtEnd(before, MAddr, MirPtr, aBase, start)
+    let srcB = mirAtEnd(before, MAddr, MirPtr, bBase, start)
+    if mirHalted {
+        return false
+    }
+    insts[dst].s = dstS
+    insts[dst].n = dstN
+    insts[srcA].s = aS
+    insts[srcA].n = aN
+    insts[srcB].s = bS
+    insts[srcB].n = bN
+    insts[arith].op = MFill
+    insts[arith].ty = Void
+    insts[arith].a = dst
+    insts[arith].b = srcB
+    insts[arith].c = count
+    insts[arith].s = tag
+    insts[arith].n = bytes
+    insts[store].op = MMove
+    insts[store].ty = Void
+    insts[store].a = dst
+    insts[store].b = srcA
+    insts[store].c = count
+    insts[store].s = tag
+    insts[store].n = bytes
+    mirRename(mirTarget(h * 2 + 1), h * 2 + 1, h * 2)
+    insts[end].op = MJump
+    insts[end].n = insts[end].s
+    insts[end].s = 0
+    insts[end].a = 0
+    mirRemove(phi)
+    mirRemove(load0)
+    mirRemove(load1)
     mirRemove(next)
     mirRemove(test)
     mirEdges()

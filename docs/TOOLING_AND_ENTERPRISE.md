@@ -31,6 +31,7 @@ kuda build --facts -o app .
 
 To run fewer tests while you work:
 
+- `kuda test cart.kd` runs the tests in one file of the package.
 - `kuda test --fn Add .` runs the tests that reach the function `Add`.
 - `kuda test --changed .` runs the tests whose code changed since they last passed. It keeps its record in `.kuda/`; do not commit that folder.
 
@@ -77,7 +78,7 @@ Most agents take a command to start. Use `kuda` with the argument `mcp`. The ser
 | How to write idiomatic code | `kuda idioms` |
 | What the reference says about a word | `kuda api arena` |
 | What a file offers to others | `kuda doc main.kd` |
-| How structs lie in memory, and which permissions a file declares | `kuda explain main.kd` |
+| How structs lie in memory, and which permissions a file or a package declares | `kuda explain main.kd`, `kuda explain .` |
 | What each function costs | `kuda facts main.kd` |
 | Which version, cache and Git this machine has | `kuda doctor` |
 

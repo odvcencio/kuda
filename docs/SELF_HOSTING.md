@@ -67,6 +67,7 @@ The first seed was built with the Go-based compiler, which is retired. Its sourc
 | `kudac/standalone/native.libs` | The list of files that go into the compiler |
 | `scripts/selfhost_native.kd` | The check in isolation |
 | `scripts/package_selfhost_native.kd` | The check, then a release archive |
+| `scripts/run_suites.kd` | The test suites, several at the same time |
 
 ## The first compiler in Kuda
 

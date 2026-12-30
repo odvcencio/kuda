@@ -201,6 +201,7 @@ What the calls of the runtime need:
    os.env                             /env:ro
    proc.*                             /proc:exec
    proc.fork, proc.try_wait           /proc/fork:ctl
+   rfork(1) { ... }                   /proc/ns:ctl
    net.* on TCP and UDP               /net:rw, or /net/tcp and /net/udp with a mode
    os.argc, os.argv, os.pid           nothing
    format, panic, assert              nothing
@@ -227,7 +228,7 @@ let t = cancel.token()        cancel.trigger(t) and cancel.is_cancelled(t)
 @budget(threads = 2)          at most 2 branches in each par of the function (KD3006)
 
 A program has 128 fibers, or 4,096 when it is built with --io=uring.
-Not built yet (KD2415): par for, alt with receive arms, rfork, channels of structs.
+Not built yet (KD2415): par for, alt with receive arms, channels of structs.
 `par for` builds with --target=ptx. It then describes a CUDA kernel.
 
 <!-- topic: simd | Vectors: Vec<T, N>, Mask<N> and the simd calls. -->
@@ -290,7 +291,7 @@ Cryptography
 Numbers and space
    std.math  std.math3d  std.sci  std.space  std.keyframes  x.turboquant
 Graphics, fonts and media
-   std.scene  std.selena  x.scene3d  x.font  x.textlayout  x.media  x.slides
+   std.scene  std.selena  x.scene3d  x.font  x.textlayout  x.media
 Protocols
    std.plan9  std.task  x.netplay
 
@@ -345,6 +346,8 @@ Input       io.read_stdin io.read_stdin_some
 Clock       clock.wall_ns clock.mono_ns clock.sleep_ms
 Processes   proc.run proc.exec proc.spawn proc.start proc.start_pipes proc.wait_nb proc.kill
             proc.fork proc.try_wait
+Namespace   rfork(1) { bind("work", "/tmp") ... } on Linux: a program that the block
+            starts sees the folder work at /tmp. bind(from, to, 8) is read only.
 Memory      storage.copy(dst, src) storage.select_bank
 Network     net.listen net.accept net.dial net.read net.write net.close net.shutdown
             net.try_read net.try_peek net.try_write, which do not wait

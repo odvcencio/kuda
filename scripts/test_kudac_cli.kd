@@ -1090,6 +1090,180 @@ func noCache() uses /proc:exec, /fs:rw, /io/stdout:wo {
     report("check --no-cache finds the error", kuda("check --no-cache wrong.kd") == 1 && str.contains(text(), "KD2002"), text())
 }
 
+// One file of a package: kuda test and kuda verify read the other files of the
+// package too, and report on this file only.
+func oneFile() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let _made = shell("mkdir shop tools both")
+    save("shop/bad.kd", """
+        pkg shop
+
+        func Third(i: Item) -> i32 {
+            return i.price / 0
+        }
+        """)
+    save("shop/cart.kd", """
+        pkg shop
+
+        struct Cart {
+            total: i32,
+        }
+
+        func Add(c: Cart, i: Item) -> i32 {
+            return c.total + i.price
+        }
+
+        test "adds" {
+            assert(Add(Cart.{ total: 1 }, Item.{ price: 2 }) == 3)
+        }
+
+        test "empty" {
+            assert(Cart.{ total: 0 }.total == 0)
+        }
+        """)
+    save("shop/full.kd", """
+        pkg shop
+
+        func Full(n: i32) -> bool {
+            return n >= Most
+        }
+
+        test "full" {
+            assert(Full(3))
+        }
+        """)
+    save("shop/full_test.kd", """
+        pkg shop
+
+        func three() -> i32 {
+            return 3
+        }
+
+        test "two is less" {
+            assert(!Full(2) && Full(three()))
+        }
+        """)
+    save("shop/more_test.kd", """
+        pkg shop
+
+        test "a helper of another test file" {
+            assert(Full(three()))
+        }
+        """)
+    save("shop/types.kd", """
+        pkg shop
+
+        const Most: i32 = 3
+
+        struct Item {
+            price: i32,
+        }
+
+        test "types" {
+            assert(Most == 3)
+        }
+        """)
+    let two = "PASS adds\nPASS empty\ntests=2 passed=2 failed=0\n"
+    expect("kuda test of one file", kuda("test shop/cart.kd"), 0, two)
+    expect("kuda test of one file from its folder", shell("cd shop && \"$0\" test cart.kd"), 0, two)
+    expect("kuda test of a file that uses a constant", kuda("test shop/full.kd"), 0, "PASS full\ntests=1 passed=1 failed=0\n")
+    expect("kuda test of a _test.kd file", kuda("test shop/full_test.kd"), 0, "PASS two is less\ntests=1 passed=1 failed=0\n")
+    expect("kuda test of a file that uses a _test.kd file", kuda("test shop/more_test.kd"), 0, "PASS a helper of another test file\ntests=1 passed=1 failed=0\n")
+    expect("kuda test of the folder", kuda("test shop"), 0, "PASS adds\nPASS empty\nPASS full\nPASS two is less\nPASS a helper of another test file\nPASS types\ntests=6 passed=6 failed=0\n")
+    expect("--fn in one file", kuda("test --fn Add shop/cart.kd"), 0, "selected=1 skipped=1\nPASS adds\ntests=1 passed=1 failed=0\n")
+    expect("--fn with a function of another file", kuda("test --fn Full shop/more_test.kd"), 0, "selected=1 skipped=0\nPASS a helper of another test file\ntests=1 passed=1 failed=0\n")
+    expect("--changed in one file", kuda("test --changed shop/cart.kd"), 0, "selected=2 skipped=0\nPASS adds\nPASS empty\ncreated shop/.kuda/test-digests\ntests=2 passed=2 failed=0\n")
+    expect("--changed in one file, again", kuda("test --changed shop/cart.kd"), 0, "selected=0 skipped=2\ntests=0 passed=0 failed=0\n")
+    let whole = kuda("test --changed shop")
+    report("--changed in the folder after one file", whole == 0 && text().starts_with("selected=4 skipped=2\nPASS full\n"), text())
+    expect("kuda verify of one file", kuda("verify shop/cart.kd"), 0, "verify passed\n")
+    report("kuda verify --json of one file", kuda("verify --json shop/cart.kd") == 0 && text().starts_with("{\"ok\":true,") && text().ends_with("\"codes\":[],\"contracts\":[]}\n"), text())
+    let zero = "shop/bad.kd:4:20: div_non_zero COUNTEREXAMPLE at byte 58\n"
+    expect("kuda verify of the file with the error", kuda("verify shop/bad.kd"), 1, zero)
+    expect("kuda verify of the folder", kuda("verify shop"), 1, zero)
+    report("kuda verify --json of the file with the error", kuda("verify --json shop/bad.kd") == 1 && str.contains(text(), "\"offsets\":[58],\"locations\":[{\"file\":\"shop/bad.kd\",\"offset\":58,\"line\":4,\"column\":20}]"), text())
+    // A protocol can name any function, so this compiles all of them.
+    save("order", "check shop.keep\nargs shop.store n\n0 call.shop.store 1\n1 return 1\n")
+    save("shop/keep.kd", "pkg shop\nfunc keep(n: i64) { store(n) }\n")
+    save("shop/store.kd", "pkg shop\nvar kept: i64\n@noinline\nfunc store(n: i64) { kept = n }\n")
+    expect("--protocol with one file of a package", kuda("verify --protocol order shop/keep.kd"), 0, "verified 1 protocols, 2 transitions, 2 reachable states\nverify passed\n")
+    // @realtime needs the machine code, and that needs the whole package.
+    save("shop/mix.kd", "pkg shop\n@realtime\nfunc Mix(a: f32) -> f32 { return a * Gain }\n")
+    save("shop/gain.kd", "pkg shop\nconst Gain: f32 = 0.5\n@realtime\nfunc Loud(a: f32) -> f32 { return a + Gain }\n")
+    expect("kuda verify of a file with @realtime", kuda("verify shop/mix.kd"), 0, "verify passed\n")
+    save("shop/mix.kd", "pkg shop\n@realtime\nfunc Mix(a: f32) -> f32 uses /io/stdout:wo {\n    println(\"{}\", a * Gain)\n    return a\n}\n")
+    report("kuda verify of a file that breaks @realtime", kuda("verify shop/mix.kd") == 1 && text().starts_with("kuda: build failed (1 errors)\nshop/mix.kd:"), text())
+    // Each file with main is a program of its own, and they share the others.
+    save("tools/one.kd", """
+        pkg main
+
+        func main() -> i32 {
+            return Zero()
+        }
+
+        test "one" {
+            assert(Zero() == 0)
+        }
+        """)
+    save("tools/two.kd", """
+        pkg main
+
+        func main() -> i32 {
+            let zero = 0
+            return zero
+        }
+
+        test "two" {
+            assert(main() == 0)
+        }
+        """)
+    save("tools/shared.kd", """
+        pkg main
+
+        func Zero() -> i32 {
+            return 0
+        }
+        """)
+    save("tools/script.kd", """
+        #!/usr/bin/env -S kuda run
+
+        func Zero() -> i32 {
+            return 9
+        }
+
+        func main() -> i32 {
+            return Zero() - 9
+        }
+
+        test "script" {
+            assert(Zero() == 9)
+        }
+        """)
+    expect("kuda test of a program with a shared file", kuda("test tools/one.kd"), 0, "PASS one\ntests=1 passed=1 failed=0\n")
+    expect("kuda verify of a program with a shared file", kuda("verify tools/one.kd"), 0, "verify passed\n")
+    // A local name is not a use of a sibling, so its error does not count.
+    save("tools/shared.kd", "pkg main\nfunc Zero() -> i32 { return 0 }\nfunc zero() -> i32 { return missing }\n")
+    expect("kuda test of a whole program", kuda("test tools/two.kd"), 0, "PASS two\ntests=1 passed=1 failed=0\n")
+    expect("kuda verify of a whole program", kuda("verify tools/two.kd"), 0, "verify passed\n")
+    expect("kuda test of a script", kuda("test tools/script.kd"), 0, "PASS script\ntests=1 passed=1 failed=0\n")
+    expect("kuda verify of a script", kuda("verify tools/script.kd"), 0, "verify passed\n")
+    // A folder with two packages.
+    save("both/app.kd", "pkg app\nfunc Get(f: Far) -> i32 { return f.x }\n")
+    save("both/far.kd", "pkg far\nstruct Far { x: i32 }\ntest \"far\" { assert(Far.{ x: 1 }.x == 1) }\n")
+    let names = "this folder holds more than one package: app (both/app.kd), far (both/far.kd)"
+    let note = "note: this folder holds more than one package: app (app.kd), far (far.kd). The files of app do not see the others\n"
+    report("a folder with two packages", kuda("test both") == 2 && str.contains(text(), "KD5005 different package; this folder holds more than one package: app (app.kd), far (far.kd)\n") && !str.contains(text(), names), text())
+    report("a name from the other package", kuda("test both/app.kd") == 2 && str.contains(text(), "KD2005") && text().ends_with(note), text())
+    report("kuda verify with a name from the other package", kuda("verify both/app.kd") == 1 && str.contains(text(), "KD2005") && text().ends_with(note), text())
+    report("kuda check --json names both packages", kuda("check --json both") == 1 && str.contains(text(), "\"packages\":["), text())
+    expect("a file of the other package", kuda("test both/far.kd"), 0, "PASS far\ntests=1 passed=1 failed=0\n")
+    let commands: [3]str = ["test", "verify", "explain"]
+    for name in commands {
+        let status = kuda(cat("help ", name))
+        let got = text()
+        report(cat("what a file and a folder mean for kuda ", name), status == 0 && str.contains(got, "\n  <file.kd>    ") && str.contains(got, "\n  <directory>  ") && str.contains(got, "same directory with the same pkg name"), got)
+    }
+}
+
 // The program is kuda. kudac is the name of the library inside it.
 func ownName() uses /proc:exec, /fs:rw, /io/stdout:wo {
     save("syntax.kd", "pkg main\nfunc main( {\n")
@@ -1413,6 +1587,7 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     flags()
     highlighted()
     noCache()
+    oneFile()
     ownName()
     capabilityImports()
     commitHashAndReplace()

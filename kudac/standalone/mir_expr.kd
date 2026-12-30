@@ -64,7 +64,7 @@ func mirExpr(want: usize, minPrec: usize) -> !Node {
         if mirHalted {
             fail 1
         }
-        if take(".") {
+        if takeSym(SymDot) {
             let call = tokens[pos + 1].word == "(" && tokens[pos + 1].line == tokens[pos].line
             x = mirMember(x)?
             if call {
@@ -72,7 +72,7 @@ func mirExpr(want: usize, minPrec: usize) -> !Node {
             }
             continue
         }
-        if take("[") {
+        if takeSym(SymLBracket) {
             let base = mirIndirect(x)
             if lanes(base.ty) {
                 fail mirNo("a vector")
@@ -86,15 +86,15 @@ func mirExpr(want: usize, minPrec: usize) -> !Node {
             }
             continue
         }
-        if take("?") {
+        if takeSym(SymQuestion) {
             x = mirPropagate(x)?
             continue
         }
-        if minPrec <= 12 && take("as") {
+        if minPrec <= 12 && takeSym(SymAs) {
             x = mirCast(x)?
             continue
         }
-        if minPrec == 1 && take("??") {
+        if minPrec == 1 && takeSym(SymCoalesce) {
             x = mirOtherwise(x)?
             held = 0
             continue
@@ -108,7 +108,7 @@ func mirExpr(want: usize, minPrec: usize) -> !Node {
         pos += 1
         x = mirLoad(x)
         let t = x.ty
-        if types[t].kind == Optional && (op == "==" || op == "!=") && take("none") {
+        if types[t].kind == Optional && (op == "==" || op == "!=") && takeSym(SymNone) {
             x = mirPresent(x, op == "!=")?
             held = 0
             continue
@@ -139,7 +139,7 @@ func mirExpr(want: usize, minPrec: usize) -> !Node {
 }
 
 func mirCast(from: Node) -> !Node {
-    let pointer = is("*")
+    let pointer = isSym(SymStar)
     let dest = readType()
     var x = mirLoad(from)
     let t = x.ty
@@ -340,16 +340,16 @@ func mirSubscript(x: Node) -> !Node {
         limit = mirNumberOf(types[t].length)
     }
     var i = mirNumberOf(0)
-    if !is("..") {
+    if !isSym(SymDotDot) {
         i = mirScalar(mirValue(U64)?)
     }
-    if take("..") {
+    if takeSym(SymDotDot) {
         var top = limit
-        if !is("]") {
+        if !isSym(SymRBracket) {
             top = mirScalar(mirValue(U64)?)
             mirWithin(SliceFault, top, limit, at)
         }
-        need("]")
+        needSym(SymRBracket)
         if !mirIs(i, 0) {
             mirWithin(SliceFault, i, top, at)
         }
@@ -358,7 +358,7 @@ func mirSubscript(x: Node) -> !Node {
         held = by
         return Node.{ kind: NPair, ty: sliceType(item, !readOnly()), a: start, b: size }
     }
-    need("]")
+    needSym(SymRBracket)
     if !mirProven(at) && !(insts[i].op == MConst && insts[limit].op == MConst && insts[i].n < insts[limit].n) {
         mirCheckThat(IndexFault, i, limit, at)
     }
@@ -494,8 +494,356 @@ func mirKept(home: usize, t: usize) -> Node {
 }
 
 // --- Members ---
+func mirIterBodyValue(want: usize) -> !Node {
+    if takeSym(SymLBrace) {
+        let open = pos - 1
+        let close = tokens[open].mate
+        while takeSym(SymSemi) {}
+        let x = mirValue(want)?
+        takeSym(SymSemi)
+        if pos != close {
+            needSym(SymRBrace)
+        } else {
+            pos += 1
+        }
+        return x
+    }
+    return mirValue(want)?
+}
+
+// Inline fused iterator pipeline lowering in SSA MIR for slice/array/ref sources:
+//   xs.iter()[.map(|x| ...) | .filter(|x| ...)]*.(sum|count|fold|any|all)(...)
+// Matches expression.kd:iterPipeline with zero heap allocation and zero .bss growth.
+func mirIterPipeline(base: Node) -> !Node {
+    let at = pos - 1
+    let baseTy = base.ty
+    let elemTy = types[baseTy].elem
+    var ptr: usize = 0
+    var len: usize = 0
+    if view(baseTy) {
+        let pair = mirPairOf(base)
+        ptr = pair.a
+        len = pair.b
+    } else {
+        if base.kind != NPlace {
+            fail mirNo("an array that is not in memory")
+        }
+        ptr = mirAddress(base)
+        len = mirNumberOf(types[baseTy].length)
+    }
+    needSym(SymLParen)
+    needSym(SymRParen)
+    var stageKind: [16]usize
+    var stageParam: [16]usize
+    var stageBody: [16]usize
+    var stageCount: usize = 0
+    var term: usize = 0
+    var foldInitStart: usize = 0
+    var foldAccTok: usize = 0
+    var foldElemTok: usize = 0
+    var termBody: usize = 0
+    var afterPos: usize = 0
+    while takeSym(SymDot) {
+        let mname = ident()
+        if !isSym(SymLParen) {
+            fail mirNo(join("expected iterator call after .", mname, ""))
+        }
+        let open = pos
+        let close = tokens[open].mate
+        if mname == "map" || mname == "filter" {
+            if stageCount >= 16 {
+                fail mirNo("iterator pipeline has more than 16 stages")
+            }
+            pos = open + 1
+            needSym(SymPipe)
+            let pTok = pos
+            let _pn = ident()
+            if takeSym(SymColon) {
+                let _pt = readType()
+            }
+            needSym(SymPipe)
+            if mname == "map" {
+                stageKind[stageCount] = 1
+            } else {
+                stageKind[stageCount] = 2
+            }
+            stageParam[stageCount] = pTok
+            stageBody[stageCount] = pos
+            stageCount += 1
+            pos = close + 1
+            continue
+        }
+        if mname == "sum" {
+            term = 1
+            afterPos = close + 1
+            break
+        }
+        if mname == "count" {
+            term = 2
+            afterPos = close + 1
+            break
+        }
+        if mname == "fold" {
+            term = 3
+            pos = open + 1
+            foldInitStart = pos
+            var i = pos
+            while i < close {
+                let s = tokenSym[i]
+                if s == SymComma {
+                    break
+                }
+                if s == SymLParen || s == SymLBracket || s == SymLBrace {
+                    i = tokens[i].mate + 1
+                } else {
+                    i += 1
+                }
+            }
+            if i >= close {
+                fail mirNo("fold requires (init, |acc, x| body)")
+            }
+            pos = i + 1
+            needSym(SymPipe)
+            foldAccTok = pos
+            let _an = ident()
+            if takeSym(SymColon) {
+                let _at = readType()
+            }
+            needSym(SymComma)
+            foldElemTok = pos
+            let _en = ident()
+            if takeSym(SymColon) {
+                let _et = readType()
+            }
+            needSym(SymPipe)
+            termBody = pos
+            afterPos = close + 1
+            break
+        }
+        if mname == "any" || mname == "all" {
+            if mname == "any" {
+                term = 4
+            } else {
+                term = 5
+            }
+            pos = open + 1
+            needSym(SymPipe)
+            foldElemTok = pos
+            let _en = ident()
+            if takeSym(SymColon) {
+                let _et = readType()
+            }
+            needSym(SymPipe)
+            termBody = pos
+            afterPos = close + 1
+            break
+        }
+        fail mirNo(join("unsupported iterator method: ", mname, ""))
+    }
+    if term == 0 {
+        fail mirNo("iterator pipeline requires a terminal")
+    }
+    let baseVars = mirVarCount
+    let baseLocals = locals
+    var accTy: usize = U64
+    var accVar: usize = 0
+    var accHome: usize = 0
+    var accSlot: usize = 0
+    var accIsBlock = false
+    var accSet = false
+    if term == 1 && stageCount == 0 {
+        if block(elemTy) || (!integer(elemTy) && !floating(elemTy)) {
+            fail mirNo("sum requires numeric elements")
+        }
+        accTy = elemTy
+        accVar = mirVariable(mirType(accTy))
+        mirWrite(accVar, mirNothing(mirType(accTy)))
+        accSet = true
+    } else if term == 2 {
+        accTy = U64
+        accVar = mirVariable(U64)
+        mirWrite(accVar, mirNumberOf(0))
+        accSet = true
+    } else if term == 3 {
+        let savedPos = pos
+        pos = foldInitStart
+        let initVal = mirValue(0)?
+        pos = savedPos
+        accTy = unspanned(initVal.ty)
+        if block(accTy) && !view(accTy) {
+            accIsBlock = true
+            accSlot = mirSlot(types[accTy].size)
+            mirPut(mirInSlot(accSlot, accTy), initVal, accTy)
+        } else {
+            accHome = mirHome(accTy, false)
+            mirPut(mirAt(accHome, accTy), initVal, accTy)
+        }
+        accSet = true
+    } else if term == 4 {
+        accTy = Bool
+        accVar = mirVariable(Bool)
+        mirWrite(accVar, mirNumberOf(0))
+        accSet = true
+    } else if term == 5 {
+        accTy = Bool
+        accVar = mirVariable(Bool)
+        mirWrite(accVar, mirNumberOf(1))
+        accSet = true
+    }
+    let index = mirVariable(U64)
+    mirWrite(index, mirNumberOf(0))
+    let preheader = mirHere
+    let before = mirTest(mirPlain(mirCompare(condition("<", false), mirNumberOf(0), len), Bool))
+    let baseSlots = mirSlots
+    mirDepth += 1
+    let top = mirBlockHere()
+    mirBind(before.a, top)
+    mirStart(top)
+    var cur = mirMemory(mirElement(ptr, mirRead(index), types[elemTy].size), 0, elemTy)
+    var curTy = elemTy
+    var skipList: usize = 0
+    var shortExit: usize = 0
+    for si in 0..stageCount {
+        pos = stageBody[si]
+        mirDeclare(stageParam[si], curTy, cur)
+        if stageKind[si] == 1 {
+            let nt = mirIterBodyValue(0)?
+            if mirHalted {
+                fail 1
+            }
+            curTy = unspanned(nt.ty)
+            if view(curTy) {
+                cur = mirPairOf(nt)
+            } else if block(curTy) {
+                if nt.kind != NPlace {
+                    fail mirNo("a block that is not in memory")
+                }
+                let s = mirInSlot(mirSlot(types[curTy].size), curTy)
+                mirPut(s, nt, curTy)
+                cur = s
+            } else if types[curTy].size == 0 {
+                cur = Node.{ ty: curTy }
+            } else {
+                cur = mirPlain(mirScalar(nt), curTy)
+            }
+        } else {
+            let pt = mirIterBodyValue(Bool)?
+            if mirHalted {
+                fail 1
+            }
+            if pt.ty != Bool {
+                fail mirNo("filter predicate must return bool")
+            }
+            let c = mirTest(pt)
+            skipList = mirJoined(c.b, skipList)
+            mirOpen(c.a)
+        }
+        locals = baseLocals
+    }
+    if term == 1 {
+        if block(curTy) || (!integer(curTy) && !floating(curTy)) {
+            fail mirNo("sum requires numeric elements")
+        }
+        accTy = curTy
+        if !accSet {
+            accVar = mirVariable(mirType(accTy))
+            if mirHalted {
+                fail 1
+            }
+            for b in preheader..blockCount + 1 {
+                mirDef[b * MirVars + accVar] = 0
+            }
+            mirDef[preheader * MirVars + accVar] = mirNothing(mirType(accTy)) as u16
+            accSet = true
+        }
+        let curAcc = mirRead(accVar)
+        let nextAcc = mirOperated(accTy, "+", at, mirPlain(curAcc, accTy), cur)?
+        mirWrite(accVar, mirScalar(nextAcc))
+    } else if term == 2 {
+        let nextCnt = mirMake(MAdd, U64, mirRead(accVar), mirNumberOf(1))
+        mirWrite(accVar, nextCnt)
+    } else if term == 3 {
+        pos = termBody
+        if accIsBlock {
+            mirDeclare(foldAccTok, accTy, mirInSlot(accSlot, accTy))
+        } else {
+            mirDeclare(foldAccTok, accTy, mirLoad(mirAt(accHome, accTy)))
+        }
+        mirDeclare(foldElemTok, curTy, cur)
+        let bt = mirCoerce(mirIterBodyValue(accTy)?, accTy)?
+        if mirHalted {
+            fail 1
+        }
+        if accIsBlock {
+            mirPut(mirInSlot(accSlot, accTy), bt, accTy)
+        } else {
+            mirPut(mirAt(accHome, accTy), bt, accTy)
+        }
+        locals = baseLocals
+    } else if term == 4 {
+        pos = termBody
+        mirDeclare(foldElemTok, curTy, cur)
+        let pt = mirIterBodyValue(Bool)?
+        if mirHalted {
+            fail 1
+        }
+        if pt.ty != Bool {
+            fail mirNo("any predicate must return bool")
+        }
+        let c = mirTest(pt)
+        mirOpen(c.a)
+        mirWrite(accVar, mirNumberOf(1))
+        shortExit = mirJoined(mirEnd(MJump, 0), shortExit)
+        mirOpen(c.b)
+        locals = baseLocals
+    } else {
+        pos = termBody
+        mirDeclare(foldElemTok, curTy, cur)
+        let pt = mirIterBodyValue(Bool)?
+        if mirHalted {
+            fail 1
+        }
+        if pt.ty != Bool {
+            fail mirNo("all predicate must return bool")
+        }
+        let c = mirTest(pt)
+        mirOpen(c.b)
+        mirWrite(accVar, mirNumberOf(0))
+        shortExit = mirJoined(mirEnd(MJump, 0), shortExit)
+        mirOpen(c.a)
+        locals = baseLocals
+    }
+    if skipList != 0 {
+        mirMeet(skipList)
+    }
+    let next = mirMake(MAdd, U64, mirRead(index), mirNumberOf(1))
+    mirWrite(index, next)
+    let more = mirTest(mirPlain(mirCompare(condition("<", false), next, len), Bool))
+    mirBind(more.a, top)
+    let out = mirJoined(before.b, mirJoined(more.b, shortExit))
+    mirSeal(top)
+    mirDepth -= 1
+    mirOpen(out)
+    var result: Node
+    if term == 3 {
+        if accIsBlock {
+            result = mirInSlot(accSlot, accTy)
+        } else {
+            result = mirLoad(mirAt(accHome, accTy))
+        }
+    } else {
+        result = mirPlain(mirRead(accVar), accTy)
+    }
+    pos = afterPos
+    locals = baseLocals
+    mirSlots = baseSlots
+    mirVarCount = baseVars
+    held = 0
+    return result
+}
+
 func mirMember(from: Node) -> !Node {
-    if types[from.ty].kind == Enum && is("{") {
+    if types[from.ty].kind == Enum && isSym(SymLBrace) {
         fail mirNo("an enum value with data")
     }
     let name = ident()
@@ -504,20 +852,26 @@ func mirMember(from: Node) -> !Node {
     }
     let t = from.ty
     let k = types[t].kind
+    if name == "iter" && tokenSym[pos + 1] == SymRParen && tokenSym[pos + 2] == SymDot {
+        let iterBase = mirIndirect(from)
+        if view(iterBase.ty) || types[iterBase.ty].kind == Array {
+            return mirIterPipeline(iterBase)?
+        }
+    }
     if t == U64 && name == "as_u64" || t == I64 && name == "as_i64" {
-        need("(")
-        need(")")
+        needSym(SymLParen)
+        needSym(SymRParen)
         return mirLoad(from)
     }
     if k == Optional && (name == "is_some" || name == "is_none") {
-        need("(")
-        need(")")
+        needSym(SymLParen)
+        needSym(SymRParen)
         return mirPresent(from, name == "is_some")?
     }
     if (k == Optional || k == Result) && name == "unwrap_or" {
-        need("(")
+        needSym(SymLParen)
         let x = mirOtherwise(from)?
-        need(")")
+        needSym(SymRParen)
         return x
     }
     if t == String && name == "trim" {
@@ -527,8 +881,8 @@ func mirMember(from: Node) -> !Node {
         return mirInvoke(lookup(systemNS, join("str", "_", name)), from, String, 0)?
     }
     if (name == "bytes" || name == "as_str" || name == "as_bytes") && view(t) {
-        need("(")
-        need(")")
+        needSym(SymLParen)
+        needSym(SymRParen)
         var x = mirLoad(from)
         x.ty = compound(View, Byte, 0)
         if name == "as_str" {
@@ -590,7 +944,7 @@ func mirProperty(from: Node, name: str) -> !Node {
 // --- Operands ---
 func mirPrimary(want: usize) -> !Node {
     let k = tokens[pos].kind
-    if take("@") {
+    if takeSym(SymAt) {
         return mirIntrinsic()?
     }
     if k == 2 {
@@ -607,39 +961,39 @@ func mirPrimary(want: usize) -> !Node {
         }
         return x
     }
-    if take("[") {
+    if takeSym(SymLBracket) {
         return mirList(want)?
     }
-    if take(".") {
+    if takeSym(SymDot) {
         let at = pos
         if types[want].kind == Union {
             fail mirNo("an enum value with data")
         }
         return mirPlain(mirNumberOf(variant(types[want].decl, ident(), at)), want)
     }
-    if take("true") {
+    if takeSym(SymTrue) {
         return mirPlain(mirNumberOf(1), Bool)
     }
-    if take("false") {
+    if takeSym(SymFalse) {
         return mirPlain(mirNumberOf(0), Bool)
     }
-    if take("(") {
+    if takeSym(SymLParen) {
         if tupleCount(pos - 1) > 1 {
             return mirTuple(want)?
         }
         let x = mirExpr(groupedHint(want, pos - 1), 1)?
-        need(")")
+        needSym(SymRParen)
         return x
     }
-    if take("none") {
+    if takeSym(SymNone) {
         let x = mirInSlot(mirSlot(types[want].size), want)
         mirClear(x.a, 0, types[want].size)
         return x
     }
-    if is("some") && tokens[pos + 1].word == "(" {
+    if isSym(SymSome) && tokens[pos + 1].word == "(" {
         pos += 2
         let inner = mirValue(types[want].elem)?
-        need(")")
+        needSym(SymRParen)
         var t = want
         if types[t].kind != Optional {
             t = compound(Optional, inner.ty, 0)
@@ -651,29 +1005,29 @@ func mirPrimary(want: usize) -> !Node {
         mirStoreTo(x.a, 0, U64, mirNumberOf(1))
         return x
     }
-    if take("if") {
+    if takeSym(SymIf) {
         return mirIfValue(want)?
     }
-    if take("match") {
+    if takeSym(SymMatch) {
         return mirMatch(want)?
     }
-    if take("&") {
-        let writes = take("mut")
+    if takeSym(SymAmp) {
+        let writes = takeSym(SymMut)
         let x = mirExpr(0, 13)?
         let p = mirReference(x)?
         return mirPlain(p, refType(x.ty, writes))
     }
-    if take("*") {
+    if takeSym(SymStar) {
         let x = mirExpr(0, 13)?
         return mirIndirect(x)
     }
-    if is("|") {
+    if isSym(SymPipe) {
         fail mirNo("a closure")
     }
-    if is("<-") || is("chan") {
+    if isSym(SymLArrow) || isSym(SymChan) {
         fail mirNo("a channel")
     }
-    if is("-") || is("!") || is("~") || is("+") {
+    if isSym(SymMinus) || isSym(SymBang) || isSym(SymTilde) || isSym(SymPlus) {
         return mirUnary(want)?
     }
     return mirNamed(want)?
@@ -757,7 +1111,7 @@ func mirNumeral(want: usize) -> Node {
         } else {
             t = I64
         }
-        if integer(t) && is("as") && !literalFits(n, t, negated) {
+        if integer(t) && isSym(SymAs) && !literalFits(n, t, negated) {
             t = I64
             if !literalFits(n, t, negated) {
                 t = U64
@@ -779,25 +1133,25 @@ func mirNumeral(want: usize) -> Node {
 func mirIntrinsic() -> !Node {
     let op = ident()
     if op == "sizeof" {
-        need("(")
+        needSym(SymLParen)
         let t = readType()
-        need(")")
+        needSym(SymRParen)
         return mirPlain(mirNumberOf(types[t].size), U64)
     }
     if op == "offsetof" {
-        need("(")
+        needSym(SymLParen)
         let t = readType()
-        need(",")
+        needSym(SymComma)
         let m = field(t, ident())
-        need(")")
+        needSym(SymRParen)
         return mirPlain(mirNumberOf(members[m].offset), U64)
     }
     if op == "at" {
-        need("(")
+        needSym(SymLParen)
         let to = readType()
-        need(",")
+        needSym(SymComma)
         let x = mirExpr(0, 1)?
-        need(")")
+        needSym(SymRParen)
         if x.kind != NPlace {
             fail mirNo("@at on a value that is not in memory")
         }
@@ -806,16 +1160,16 @@ func mirIntrinsic() -> !Node {
     if op == "mdpp" || op == "mdpp_file" {
         return mirLiteral(page(), compound(View, Byte, 0))
     }
-    need("(")
+    needSym(SymLParen)
     let path = word()
     pos += 1
-    need(")")
+    needSym(SymRParen)
     var t = compound(View, Byte, 0)
     if op == "embed_str" {
         t = String
     }
     if trusted[tokens[pos - 1].unit] {
-        return mirLiteral(resource(library[0..libSize], path), t)
+        return mirLiteral(resource(libBytes(), path), t)
     }
     return mirLiteral(publicAsset(path), t)
 }
@@ -853,7 +1207,7 @@ func mirList(want: usize) -> !Node {
     let base = mirLeaf(MFrame, MirPtr, mirSlot(n * size))
     for j in 0..n {
         if j != 0 {
-            need(",")
+            needSym(SymComma)
         }
         var x = first
         if j != 0 || x.kind == NVoid {
@@ -861,8 +1215,8 @@ func mirList(want: usize) -> !Node {
         }
         mirPut(mirMemory(base, j * size, element), x, element)
     }
-    take(",")
-    need("]")
+    takeSym(SymComma)
+    needSym(SymRBracket)
     var t = want
     if types[want].kind != Array {
         t = compound(Array, element, n)
@@ -891,14 +1245,14 @@ func mirConstruct(t: usize) -> !Node {
         }
     }
     pos = saved
-    need("{")
-    while !take("}") {
+    needSym(SymLBrace)
+    while !takeSym(SymRBrace) {
         let m = field(t, ident())
-        need(":")
+        needSym(SymColon)
         let wanted = members[m].ty
         let y = mirCoerce(mirValue(wanted)?, wanted)?
         mirPut(mirMemory(x.a, members[m].offset, wanted), y, wanted)
-        take(",")
+        takeSym(SymComma)
     }
     return x
 }
@@ -906,19 +1260,19 @@ func mirConstruct(t: usize) -> !Node {
 func mirNamed(want: usize) -> !Node {
     let at = pos
     let name = ident()
-    if name == "simd" && is(".") || (is("(") || is(".")) && laneName(name) != 0 {
+    if name == "simd" && isSym(SymDot) || (isSym(SymLParen) || isSym(SymDot)) && laneName(name) != 0 {
         fail mirNo("a vector")
     }
-    if name == "assert" && is("(") {
-        need("(")
+    if name == "assert" && isSym(SymLParen) {
+        needSym(SymLParen)
         let c = mirTest(mirValue(Bool)?)
-        if take(",") {
+        if takeSym(SymComma) {
             mirOpen(c.b)
             mirStopWith(TextFault, at)?
             mirOpen(c.a)
             return Node.{ ty: Void }
         }
-        need(")")
+        needSym(SymRParen)
         mirOpen(c.b)
         let i = mirMake(MTrap, Void, 0, 0)
         insts[i].s = AssertFault
@@ -926,13 +1280,13 @@ func mirNamed(want: usize) -> !Node {
         mirOpen(c.a)
         return Node.{ ty: Void }
     }
-    if name == "print" && is("(") {
+    if name == "print" && isSym(SymLParen) {
         return mirConsole(1, false)?
     }
-    if name == "println" && is("(") {
+    if name == "println" && isSym(SymLParen) {
         return mirConsole(1, true)?
     }
-    if name == "eprintln" && is("(") {
+    if name == "eprintln" && isSym(SymLParen) {
         return mirConsole(2, true)?
     }
     let local = localID(name)
@@ -947,7 +1301,7 @@ func mirNamed(want: usize) -> !Node {
     if number != 0 && !callFollows() {
         return mirPlain(mirNumberOf(types[binding[number - 1]].length), countOf[number - 1])
     }
-    if is(".") {
+    if isSym(SymDot) {
         let t = openType(name)
         if t != 0 {
             return mirOnType(t, at, want)?
@@ -962,7 +1316,7 @@ func mirNamed(want: usize) -> !Node {
         fail mirNo("an enum value with data")
     }
     if decls[named].kind == Alias && types[aliased(named)].kind == Record {
-        need(".")
+        needSym(SymDot)
         return mirConstruct(aliased(named))?
     }
     let d = behind(named)
@@ -971,23 +1325,23 @@ func mirNamed(want: usize) -> !Node {
         if number != 0 {
             return mirInvoke(number, Node.{  }, 0, want)?
         }
-        if name == "math" && pos == at + 3 && is("(") {
+        if name == "math" && pos == at + 3 && isSym(SymLParen) {
             return mirBuiltin(name, tokens[pos - 1].word)?
         }
-        if take(".") {
+        if takeSym(SymDot) {
             return mirBuiltin(name, ident())?
         }
-        if is("(") && (name == "min" || name == "max" || name == "abs" || name == "sqrt") {
+        if isSym(SymLParen) && (name == "min" || name == "max" || name == "abs" || name == "sqrt") {
             return mirMath(name)?
         }
-        if is("(") && name == "eprint" {
+        if isSym(SymLParen) && name == "eprint" {
             return mirConsole(2, false)?
         }
-        if is("(") && name == "format" {
+        if isSym(SymLParen) && name == "format" {
             return mirFormatCall()?
         }
-        if is("(") && name == "panic" {
-            need("(")
+        if isSym(SymLParen) && name == "panic" {
+            needSym(SymLParen)
             mirStopWith(PanicFault, at)?
             mirLost()
             return Node.{ ty: Void }
@@ -1005,20 +1359,20 @@ func mirNamed(want: usize) -> !Node {
         if decls[d].start != 0 {
             if decls[named].kind == Alias {
                 t = aliasLiteral(named, want, at)
-            } else if is("<") {
+            } else if isSym(SymLT) {
                 t = recordType(d)
             } else {
                 t = want
             }
         }
-        need(".")
+        needSym(SymDot)
         return mirConstruct(t)?
     }
     if decls[d].kind == Enum {
         if types[decls[d].ty].kind == Union {
             fail mirNo("an enum value with data")
         }
-        need(".")
+        needSym(SymDot)
         return mirPlain(mirNumberOf(variant(d, ident(), at)), decls[d].ty)
     }
     return mirGlobal(d, want, at)?
@@ -1033,8 +1387,8 @@ func mirOnType(t: usize, at: usize, want: usize) -> !Node {
         pos += 1
         return mirInvoke(functionOn(t, types[t].decl), Node.{  }, 0, want)?
     }
-    need(".")
-    if is("{") {
+    needSym(SymDot)
+    if isSym(SymLBrace) {
         return mirConstruct(t)?
     }
     return mirPlain(mirNumberOf(variant(types[t].decl, ident(), at)), t)
@@ -1080,14 +1434,14 @@ func mirGlobal(d: usize, want: usize, at: usize) -> !Node {
 }
 
 func mirIfArm(want: usize) -> !Node {
-    need("{")
+    needSym(SymLBrace)
     let x = mirValue(want)?
     var target = want
     if target == 0 {
         target = unspanned(x.ty)
     }
     let y = mirCoerce(x, target)?
-    need("}")
+    needSym(SymRBrace)
     return y
 }
 
@@ -1095,7 +1449,7 @@ func mirIfArm(want: usize) -> !Node {
 func mirIfValue(want: usize) -> !Node {
     let c = mirTest(mirValue(Bool)?)
     var armWant = want
-    if want == Bool && is("{") && dropsBoolHint(ifExprEnd(pos)) {
+    if want == Bool && isSym(SymLBrace) && dropsBoolHint(ifExprEnd(pos)) {
         armWant = 0
     }
     let used = mirVarCount
@@ -1104,11 +1458,11 @@ func mirIfValue(want: usize) -> !Node {
     let t = unspanned(first.ty)
     let home = mirHomeOf(t)
     mirKeep(home, first, t)?
-    need("else")
+    needSym(SymElse)
     let done = mirEnd(MJump, 0)
     mirOpen(c.b)
     var second: Node
-    if take("if") {
+    if takeSym(SymIf) {
         second = mirIfValue(t)?
     } else {
         second = mirIfArm(t)?
@@ -1138,7 +1492,7 @@ func mirMatch(want: usize) -> !Node {
     if !view(t) {
         x = mirPlain(mirScalar(source), t)
     }
-    need("{")
+    needSym(SymLBrace)
     let unused = unusedMatch == at
     let used = mirVarCount
     var out = want
@@ -1152,13 +1506,13 @@ func mirMatch(want: usize) -> !Node {
     }
     var done: usize = 0
     var fallback = false
-    while !take("}") {
+    while !takeSym(SymRBrace) {
         if namesValue() {
             fail mirNo("an arm that names the value")
         }
         let scope = locals
         var hits: usize = 0
-        if take("_") {
+        if takeSym(SymUnderscore) {
             fallback = true
             hits = mirEnd(MJump, 0)
         } else {
@@ -1166,9 +1520,9 @@ func mirMatch(want: usize) -> !Node {
                 var y: Node
                 if types[t].kind == Enum {
                     let start = pos
-                    if !take(".") {
+                    if !takeSym(SymDot) {
                         qualified(namespace, ident())
-                        need(".")
+                        needSym(SymDot)
                     }
                     y = mirPlain(mirNumberOf(variant(types[t].decl, ident(), start)), t)
                 } else {
@@ -1182,7 +1536,7 @@ func mirMatch(want: usize) -> !Node {
                 }
                 hits = mirJoined(c.a, hits)
                 mirOpen(c.b)
-                if !take("|") {
+                if !takeSym(SymPipe) {
                     break
                 }
             }
@@ -1192,12 +1546,12 @@ func mirMatch(want: usize) -> !Node {
         if !fallback {
             miss = mirEnd(MJump, 0)
         }
-        if is("if") {
+        if isSym(SymIf) {
             fail mirNo("a condition on an arm")
         }
-        need("=>")
+        needSym(SymFatArrow)
         mirOpen(hits)
-        if is("{") {
+        if isSym(SymLBrace) {
             if !unused && !leaves(pos) {
                 fail mirNo("a block arm with a value")
             }
@@ -1221,7 +1575,7 @@ func mirMatch(want: usize) -> !Node {
         done = mirJoined(mirEnd(MJump, 0), done)
         mirOpen(miss)
         locals = scope
-        take(",")
+        takeSym(SymComma)
     }
     if !fallback {
         mirMake(MTrap, Void, 0, 0)
@@ -1269,14 +1623,14 @@ func mirPrint(fd: usize, from: Node) -> !void {
 }
 
 func mirConsole(fd: usize, newline: bool) -> !Node {
-    need("(")
+    needSym(SymLParen)
     if tokens[pos].kind != 3 || (!seam(pos + 1) && mark(pos + 1) != "," && mark(pos + 1) != ")") {
         mirPrint(fd, mirValue(0)?)?
     } else {
         mirTextFields(0, fd)?
     }
-    take(",")
-    need(")")
+    takeSym(SymComma)
+    needSym(SymRParen)
     if newline {
         mirPrint(fd, mirLiteral(b"\n", String))?
     }
@@ -1287,13 +1641,13 @@ func mirBuiltin(group: str, name: str) -> !Node {
     if group == "math" && (name == "bf16_bits" || name == "bf16_from_bits") {
         let f = routine(systemNS, join("math_", name, ""))
         let input = formal[funcs[f].firstArg].ty
-        need("(")
+        needSym(SymLParen)
         let arg = mirValue(input)?
         if arg.ty != input {
             fail mirNo("BF16 argument width")
         }
-        take(",")
-        need(")")
+        takeSym(SymComma)
+        needSym(SymRParen)
         let args: [1]Node = [arg]
         return mirCalled(f, args)?
     }
@@ -1301,9 +1655,9 @@ func mirBuiltin(group: str, name: str) -> !Node {
         return mirMath(name)?
     }
     if group == "str" && (name == "as_bytes" || name == "from_bytes") {
-        need("(")
+        needSym(SymLParen)
         var x = mirValue(0)?
-        need(")")
+        needSym(SymRParen)
         x.ty = String
         if name == "as_bytes" {
             x.ty = compound(View, Byte, 0)
@@ -1311,22 +1665,27 @@ func mirBuiltin(group: str, name: str) -> !Node {
         return x
     }
     if group == "str" && name == "eq" {
-        need("(")
+        needSym(SymLParen)
         let x = mirLoad(mirValue(String)?)
-        need(",")
+        needSym(SymComma)
         let y = mirLoad(mirValue(String)?)
-        need(")")
+        needSym(SymRParen)
         return mirSameText(mirPairOf(x), mirPairOf(y), 0)
     }
     if group == "os" && name == "exit" {
-        need("(")
+        needSym(SymLParen)
         let x = mirScalar(mirValue(I32)?)
-        need(")")
+        needSym(SymRParen)
         mirMake(MTrap, Void, x, 0)
         mirLost()
         return Node.{ ty: Void }
     }
-    if group == "net" || group == "verify" || group == "os" && name == "resources" {
+    if group == "os" && name == "resources" {
+        need("(")
+        need(")")
+        return mirMemory(mirMake(MResources, MirPtr, 0, 0), 0, compound(View, Byte, 0))
+    }
+    if group == "net" || group == "verify" {
         fail mirNo(join(group, ".", name))
     }
     if group == "atomic" {
@@ -1337,9 +1696,12 @@ func mirBuiltin(group: str, name: str) -> !Node {
     if group == "proc" && name == "fork" && parallel {
         fail mirNo("proc.fork in a program with tasks")
     }
-    let d = lookup(systemNS, join(group, "_", name))
+    var d = lookup(systemNS, join(group, "_", name))
     if d == 0 {
         fail mirNo(join(group, ".", name))
+    }
+    if group == "proc" {
+        d = namespacedCall(d, name)
     }
     return mirInvoke(d, Node.{  }, 0, 0)?
 }
@@ -1368,19 +1730,19 @@ func mirAtomic(name: str) -> !Node {
     } else {
         fail mirNo(join("atomic", ".", name))
     }
-    need("(")
+    needSym(SymLParen)
     let p = mirScalar(mirValue(0)?)
     var v: usize = 0
     var w: usize = 0
     if kind != 0 {
-        need(",")
+        needSym(SymComma)
         v = mirScalar(mirValue(I64)?)
     }
     if kind == 5 {
-        need(",")
+        needSym(SymComma)
         w = mirScalar(mirValue(I64)?)
     }
-    need(")")
+    needSym(SymRParen)
     let i = mirMake(MAtomic, res, p, v)
     insts[i].c = w
     insts[i].s = kind
@@ -1438,7 +1800,7 @@ func mirBound(a: usize, b: usize, t: usize, isMin: bool) -> Node {
 
 func mirMath(name: str) -> !Node {
     if name == "f32_bits" || name == "f64_bits" || name == "f32_from_bits" || name == "f64_from_bits" {
-        need("(")
+        needSym(SymLParen)
         var from = F64
         var to = U64
         if name == "f32_bits" {
@@ -1454,16 +1816,16 @@ func mirMath(name: str) -> !Node {
             to = F64
         }
         let x = mirScalar(mirValue(from)?)
-        need(")")
+        needSym(SymRParen)
         return mirPlain(mirMake(MBits, to, x, 0), to)
     }
     if name == "min" || name == "max" {
-        need("(")
+        needSym(SymLParen)
         let x = mirValue(0)?
-        need(",")
+        needSym(SymComma)
         let y = mirValue(x.ty)?
-        take(",")
-        need(")")
+        takeSym(SymComma)
+        needSym(SymRParen)
         var t = x.ty
         var a = mirScalar(x)
         var b = mirScalar(y)
@@ -1478,10 +1840,10 @@ func mirMath(name: str) -> !Node {
         return mirBound(a, b, t, name == "min")
     }
     if name == "abs" {
-        need("(")
+        needSym(SymLParen)
         let x = mirValue(0)?
-        take(",")
-        need(")")
+        takeSym(SymComma)
+        needSym(SymRParen)
         let t = x.ty
         let a = mirScalar(x)
         if t == F32 {
@@ -1506,10 +1868,10 @@ func mirMath(name: str) -> !Node {
         fail mirNo("math.abs")
     }
     if name == "ceil" || name == "floor" || name == "trunc" || name == "round" || name == "round_even" {
-        need("(")
+        needSym(SymLParen)
         let x = mirValue(0)?
-        take(",")
-        need(")")
+        takeSym(SymComma)
+        needSym(SymRParen)
         let t = x.ty
         if t != F32 && t != F64 {
             fail mirNo(join("math", ".", name))

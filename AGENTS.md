@@ -23,13 +23,13 @@ This guide is for human contributors and coding agents modifying `github.com/odv
 | `build.kd` & `scripts/` | Pure-KudaScript task runner, policy gate (`check_policy.kd`), 4-stage self-host packager (`package_selfhost_native.kd`), PTX generators, and native verification suites |
 | `grammar/` | Canonical `GLR=0` `.kd` grammar (`kuda.rules`, `kuda.gtsv3raw`, `kuda.bin`, tree-sitter queries) |
 | `stdlib/` | Embedded core Kuda modules imported as `std.*` |
-| `x/` | Embedded application modules imported as `x.*` (`media`, `netplay`, `scene3d`, `slides`, `textlayout`, `turboquant`, `web`) |
+| `x/` | Embedded application modules imported as `x.*` (`font`, `mdpp`, `media`, `netplay`, `scene3d`, `textlayout`, `turboquant`, `web`) |
 | `emit/` | Pure-Kuda native Linux runtime helper (`emit/native/linux.kd`) |
 | `docs/` | Canonical language & contributor docs (`SPEC.md`, `IDIOMATIC_KUDA.md`, `NATIVE.md`, `PACKAGES_AND_STDLIB.md`, `ARCHITECTURE_INVARIANTS.md`, etc.) |
 | `site/` | Pure-Kuda + Shimu site & playground (`kuda.m31labs.dev`) |
 | `selfhost/` | Historical Stage-1/Stage-3 archives (`compiler.kd`) plus pure-Kuda `run_bootstrap.kd` wrapper |
 | `corpus/`, `bench/`, `examples/` | Multi-language CST corpus, benchmarks, and runnable `.kd`/`.kdm` examples |
-| `kdm/`, `mcp/`, `editors/`, `slides/` | Markup assets, MCP metadata, editor integrations, and slides |
+| `kdm/`, `mcp/`, `editors/` | Markup assets, MCP metadata, and editor integrations |
 
 ## 2. Four Architectural Watch-Outs
 
@@ -66,7 +66,9 @@ For compiler/runtime changes, run the 3- or 4-stage self-host fixed-point gate (
 KUDA_BIN=/abs/path/to/kuda kuda run scripts/package_selfhost_native.kd -- "$KUDA_BIN" /tmp/kuda-out --both
 ```
 
-Run targeted native suites as applicable (`scripts/test_kudac_{verdict,cli,tools,errors,codegen,darwin,fmt,seal,cell,facts,pprof,net_wakeup,tls,uring,realtime,vector,collections,native_io,native_serve,tape,where,capacity}.kd`).
+Run all suites of a release at the same time with `kuda run scripts/run_suites.kd -- /abs/path/to/kuda`. A new suite needs a line in the list of that script and an entry in the file list of `package_selfhost_native.kd`.
+
+Run targeted native suites as applicable (`scripts/test_kudac_{verdict,cli,tools,errors,codegen,darwin,fmt,seal,cell,namespace,facts,pprof,net_wakeup,tls,uring,realtime,vector,collections,native_io,native_serve,tape,where,capacity}.kd`).
 
 ## 5. Pull Request Expectations
 

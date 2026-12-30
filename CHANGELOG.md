@@ -9,8 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `std.plan9` now provides the complete 9P2000.L message/flag/errno constant set, a pure zero-allocation wire codec (`VersionMsg`, `AttachReq`, `WalkReq`/`WalkResp`, `LopenReq`/`RlopenResp`, `GetattrReq`/`Attr` with exact 153-byte `v9fs`-compatible payload, `ReadReq`/`Rread`, `WriteReq`/`Rwrite`, `ReaddirReq`/`Rreaddir` with `AppendDirent`/`ReadDirent`, `Tclunk`/`Rclunk`, `Tflush`/`Rflush`, `Rlerror`), a 64-slot fixed-slab `FidTable`, a fail-closed ELF64 `.kuda.seal` verifier (`VerifyElfSeal`) matching `kudac/standalone/cell.kd`, and a thin TCP/`AF_UNIX` framing transport and client (`ReadFrame`, `WriteFrame`, `ClientDial`, `ClientHandshake`, `ClientWalk`, `ClientOpen`, `ClientGetattr`, `ClientRead`, `ClientWrite`, `ClientReaddir`, `ClientClunk`, `ClientReadFile`, `ClientWriteFile`). All previous exports remain compatible.
+
+- `rfork(1) { ... }` and `bind(from, to)` build for Linux. A program that the block starts with `proc.run`, `proc.spawn`, `proc.start` or `proc.start_pipes` sees the folder or file `from` at the path `to`, and so does everything that it starts. No other program sees the change. See "Start a program in a private namespace" in `kudac/standalone/README.md`.
+  - `bind(from, to, plan9.MOUNT_READONLY)` makes the binding read only. `std.plan9` has the new name `RFNAMEG` for the flag 1 of `rfork`.
+  - `main` needs the new capability `/proc/ns:ctl`. `/proc:ctl` grants it too.
+  - If the kernel refuses, the call that starts the program fails. The program never runs without its bindings.
+  - The compiler refuses an `fs` call with a path in the block, `rfork` in a program with `par`, `chan` or `alt`, in `@realtime` code, with `--tape`, with `--seal` when it sets rules for files, and for every platform but Linux.
+- `scripts/run_suites.kd` runs the test suites of the compiler at the same time, each with a private `/tmp`: `kuda run scripts/run_suites.kd -- <compiler> [--jobs=N] [--out=<folder>] [suite ...]`. `scripts/package_selfhost_native.kd` runs the suites with it.
+- New suite `scripts/test_kudac_namespace.kd`.
+
 - `scripts/ptx_rows.kd` prints shaders for Apple GPUs in Metal Shading Language. The new module `metal-glimmer` holds the kernels of the Glimmer model: paired normalization, packed projections, attention over a ring or over pages, matrix tiles, attention for a prompt, cache writes and the choice of the next token. The attention of the `metal-decoder` module now guards against scores of negative infinity. See [the native reference](docs/NATIVE.md#shaders-for-apple-gpus).
 
+- `kuda test`, `kuda verify` and `kuda explain` work on one file of a larger package. If the file uses a name from another file of its package, the command reads the package too and tests, verifies or shows only the file that you named. Before, such a file got `KD2002` or `KD2005` for each of these names. See "Name one file of a package" in `kudac/standalone/README.md`.
+  - `kuda test shop/cart.kd` runs the tests of `cart.kd`. `--fn` and `--changed` work with it.
+  - If a folder holds several files with `func main`, each of them is a program that can use the files without `main`.
+  - The usage of `kuda explain` names a folder too. The command took one before and did not say so.
+  - `kuda help test`, `kuda help verify` and `kuda help explain` say what a file and a folder mean.
+  - `kuda check`, `build`, `run`, `facts` and `lint` still read a single file alone.
+- A folder with files of more than one package gets a `KD5005` that names them: `this folder holds more than one package: app (app.kd), far (far.kd)`. `kuda check --json` lists them under `packages`. A file that uses a name from the other package gets the same list as a note.
 - The browser target supports asynchronous functions and callbacks with `browser.Await`, `browser.TryAsync`, optional method calls with `browser.Invoke`, and block-scoped `defer` for cleanup on success and failure.
 
 - Browser modules can embed text with `@embed_str`, export constants, iterate host collections, choose values with `if`, read optional properties and handle 32-bit flags. See [the browser reference](docs/WEB_AND_GFX3D.md).
@@ -43,9 +60,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Selena has a pinhole camera and glass: `cameraRay`, `refractRay` and `fresnelDielectric`. `cameraRay` puts `uv = (0, 0)` at the top left, as `screen.uv` does. `refractRay` takes the same normal and index ratio for a ray that enters and a ray that leaves. See [ray frames](docs/SELENA_RAY_FRAMES.md#generate-camera-rays-and-dielectric-refraction) (`#384`).
 - Selena lights a surface from its surroundings: `pbrEnvBRDFApprox` for the reflection and `pbrSkyIrradiance` for a sky of three colors. See [materials](docs/SELENA_PBR.md#light-a-surface-with-the-three-color-sky) (`#385`).
 - Selena has the tone mapper Khronos PBR Neutral, `toneKhronosPBR`, and converts colors with `rgbToHsv` and `hsvToRgb`. See [color spaces](docs/SELENA_COLOR.md) (`#389`).
+- `kuda build -o` keeps a copy of each program in a build cache, and the next build with the same input copies it. The program has the same bytes as without the cache. See [The build cache](kudac/standalone/README.md#the-build-cache).
+  - The key covers the whole compiler, every argument except the output name, the platform, `kuda.toml`, `kuda.lock`, the variables that decide where imports come from, and the text of every source.
+  - The copies are in `$KUDA_CACHE_DIR`, `$XDG_CACHE_HOME/kuda/build` or `$HOME/.cache/kuda/build`, at most 512 programs and 268,435,456 bytes. Delete the folder to clear it.
+  - `--no-cache` builds without it, and `KUDA_NO_CACHE=1` does so for every build. A build that prints a `note:` line or writes a report never uses the cache.
+- `kuda build --direct` generates code without the MIR optimizer, as `--mir=off` does.
+- A program that is built with `--pprof` also writes its profile to the file in `KUDA_CPUPROFILE` when you start it without `--cpuprofile=`. See [the profiling guide](docs/PROFILING.md).
 
 ### Changed
 
+- `kuda verify` on one file with `@realtime` reads the package of the file and checks the machine code of its functions. Before, it printed `@realtime is not verified in one file of a package` and passed. A file that breaks the rule, or whose imports are not in the module cache, fails now. `kuda check` on one file still prints that note.
+- `kuda verify --protocol` takes a file without `func main` and reads its package. Before, it stopped with `pass a package directory or a program with main`.
+- `kuda build` is faster. The programs keep their bytes, except with `--pprof`, which has the new variable. These are medians on one Linux x86-64 machine with other work on it. The runs of the old and the new compiler took turns.
+
+  | Build | Before | Now, without the cache | Now, copied from the cache |
+  |---|---|---|---|
+  | The compiler itself, 9 runs each | 2,884 ms | 1,304 ms | not cached |
+  | `deltadbd`, a database server of 308,729 bytes, 10 runs each | 211 ms | 105 ms | 66 ms |
+  | `examples/hello_cell.kd`, 40 runs each | 12.8 ms | 9.8 ms | 9.3 ms |
+
+  The first build that fills the cache takes some milliseconds more: 107 ms for `deltadbd` and 11.9 ms for `hello_cell.kd`.
+- A default build sends more functions through the intermediate form MIR. For the compiler's own source it is 5,226 of 5,289 functions (98.8 percent), and it was 97.4 percent. `kuda build --mir=count` prints the share of your program. Programs print the same as before. See "Compile through the intermediate form" in `kudac/standalone/README.md`.
+  - `arena` blocks, `os.resources()` and most loops that fill or copy no longer keep a function out of MIR.
+  - `xs[i] = ys[i] + zs[i]`, and the same with `-` and `*`, handles 16 bytes per step for `i32`, `u32`, `f32` and `f64`.
+  - MIR computes an equal value once across branches, uses a shift or a mask for `/` and `%` of an unsigned number by a power of two, and leaves out a store that a later store covers.
+  - A loop keeps the vector code that `--direct` gives it. If MIR has none for the loop, such as `if xs[i] != ys[i] { ... }`, the whole function is compiled as with `--direct`. "Which loops get vector code" in the same file lists both.
+  - `--mir=print` leaves out the functions that fall back, and `--mir=check:FILE` reads everything that `--mir=print` writes.
+  - `scripts/test_kudac_vector.kd` runs each case twice, with the default options and with `--direct`. The new suite `scripts/test_kudac_mir_opt.kd` tests the passes of MIR.
 - Hover in `kuda lsp` shows the name under the cursor: `next: Point` for a local or a parameter, `Point.x: i64` for a field, and for a declaration its signature and the comment above it. Before, it showed the signature of the function around the cursor for all of them. It still does that on a keyword, a literal and in a comment. On a name that the server does not know, such as `println`, hover is now empty.
 
 ### Fixed

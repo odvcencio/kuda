@@ -1,20 +1,106 @@
-// std.plan9 — Plan 9 9P2000.L wire envelopes, OpenMode/MountFlag constants, and typed capability schemas.
+// std.plan9 — Plan 9 9P2000.L constants, pure wire codec, fixed-slab FidTable,
+// ELF .kuda.seal verifier, typed capability schemas, and thin transport client.
 pkg std.plan9
 
+import std.crypto
+
 const (
+    // The flag of rfork: a new namespace.
+    RFNAMEG: u32 = 1
     MOUNT_REPL: u32 = 1
     MOUNT_BEFORE: u32 = 2
     MOUNT_AFTER: u32 = 4
     MOUNT_READONLY: u32 = 8
-    P9_TVERSION: u8 = 100
-    P9_TATTACH: u8 = 104
-    P9_TWALK: u8 = 110
+    // 9P2000.L message types.
+    P9_RLERROR: u8 = 7
+    P9_TSTATFS: u8 = 8
+    P9_RSTATFS: u8 = 9
     P9_TLOPEN: u8 = 12
+    P9_RLOPEN: u8 = 13
+    P9_TGETATTR: u8 = 24
+    P9_RGETATTR: u8 = 25
+    P9_TREADDIR: u8 = 40
+    P9_RREADDIR: u8 = 41
+    P9_TVERSION: u8 = 100
+    P9_RVERSION: u8 = 101
+    P9_TATTACH: u8 = 104
+    P9_RATTACH: u8 = 105
+    P9_TFLUSH: u8 = 108
+    P9_RFLUSH: u8 = 109
+    P9_TWALK: u8 = 110
+    P9_RWALK: u8 = 111
     P9_TREAD: u8 = 116
+    P9_RREAD: u8 = 117
     P9_TWRITE: u8 = 118
+    P9_RWRITE: u8 = 119
     P9_TCLUNK: u8 = 120
+    P9_RCLUNK: u8 = 121
+    // Qid types.
     P9_QTFILE: u8 = 0
     P9_QTDIR: u8 = 128
+    // Protocol sizes, sentinels, and flags.
+    P9_HDR_SIZE: usize = 7
+    P9_QID_SIZE: usize = 13
+    // Rgetattr body: valid[8]+qid[13]+mode[4]+uid[4]+gid[4]+15*u64 = 153 bytes.
+    P9_RGETATTR_PAYLOAD_SIZE: usize = 153
+    P9_NOTAG: u16 = 0xffff
+    P9_NOFID: u32 = 0xffffffff
+    P9_PROTO_9P2000L: str = "9P2000.L"
+    P9_DOTL_RDONLY: u32 = 0
+    P9_DOTL_WRONLY: u32 = 1
+    P9_DOTL_RDWR: u32 = 2
+    P9_DOTL_CREATE: u32 = 64
+    P9_DOTL_TRUNC: u32 = 512
+    P9_DOTL_APPEND: u32 = 1024
+    P9_GETATTR_BASIC: u64 = 0x7ff
+    P9_S_IFDIR: u32 = 0o040000
+    P9_S_IFREG: u32 = 0o100000
+    P9_DT_DIR: u8 = 4
+    P9_DT_REG: u8 = 8
+    // POSIX errno values carried in Rlerror.
+    P9_ENOENT: u32 = 2
+    P9_EIO: u32 = 5
+    P9_EBADF: u32 = 9
+    P9_EACCES: u32 = 13
+    P9_EEXIST: u32 = 17
+    P9_ENOTDIR: u32 = 20
+    P9_EISDIR: u32 = 21
+    P9_EINVAL: u32 = 22
+    P9_EROFS: u32 = 30
+    P9_ENOSYS: u32 = 38
+    // Transport and slab limits.
+    P9_MAX_WALK_NAMES: usize = 16
+    P9_FID_SLOTS: usize = 64
+    P9_FID_PATH_MAX: usize = 256
+    P9_DEFAULT_MSIZE: u32 = 65536
+    P9_CLIENT_BUF_SIZE: usize = 4096
+    P9_CLIENT_IO_SIZE: usize = 16384
+    P9_ERR_NOSPC: i32 = 28
+    P9_ERR_MSGSIZE: i32 = 90
+    P9_ERR_CONNRESET: i32 = 104
+    P9_ERR_TIMEDOUT: i32 = 110
+    P9_ERR_PROTONOSUPPORT: i32 = 93
+    // ELF .kuda.seal constants matching kudac/standalone/cell.kd.
+    SEAL_NAMES: str = "\0.kuda.seal\0.shstrtab\0"
+    SEAL_HEAD_AMD64: str = "{\n  \"format\": \"kuda-seal-1\",\n  \"platform\": \"linux/amd64\",\n  \"main_uses\": ["
+    SEAL_HEAD_ARM64: str = "{\n  \"format\": \"kuda-seal-1\",\n  \"platform\": \"linux/arm64\",\n  \"main_uses\": ["
+    SEAL_HASH_KEY: str = "\"seal_sha256\""
+    SEAL_HASH_PREFIX: str = ",\n  \"seal_sha256\": \""
+    SEAL_HASH_SUFFIX: str = "\"\n}\n"
+    SEAL_LIMIT: usize = 65536
+    SEAL_MIN_LOAD_END: usize = 232
+    SEAL_MAX_SCOPES: usize = 16
+    // ASCII byte constants.
+    BYTE_QUOTE: u8 = 34
+    BYTE_COMMA: u8 = 44
+    BYTE_SLASH: u8 = 47
+    BYTE_ZERO: u8 = 48
+    BYTE_NINE: u8 = 57
+    BYTE_COLON: u8 = 58
+    BYTE_BACKSLASH: u8 = 92
+    BYTE_RBRACKET: u8 = 93
+    BYTE_LOWER_A: u8 = 97
+    BYTE_LOWER_F: u8 = 102
 )
 
 @repr(u8)
@@ -67,4 +153,1557 @@ func P9ModeAllowsWrite(mode: OpenMode) -> bool {
         OpenMode.Read => false,
         OpenMode.Write | OpenMode.RdWr | OpenMode.Append => true,
     }
+}
+
+// ── Pure 9P2000.L Wire Codec (zero uses, zero heap) ──────────────────────────
+func PutU16(mut dst: []mut u8, off: usize, val: u16) -> !usize {
+    guard off <= dst.len && dst.len - off >= 2 else {
+        fail P9_ERR_NOSPC
+    }
+    dst[off] = (val & 0xff) as u8
+    dst[off + 1] = ((val >> 8) & 0xff) as u8
+    return off + 2
+}
+
+func PutU32(mut dst: []mut u8, off: usize, val: u32) -> !usize {
+    guard off <= dst.len && dst.len - off >= 4 else {
+        fail P9_ERR_NOSPC
+    }
+    dst[off] = (val & 0xff) as u8
+    dst[off + 1] = ((val >> 8) & 0xff) as u8
+    dst[off + 2] = ((val >> 16) & 0xff) as u8
+    dst[off + 3] = ((val >> 24) & 0xff) as u8
+    return off + 4
+}
+
+func PutU64(mut dst: []mut u8, off: usize, val: u64) -> !usize {
+    guard off <= dst.len && dst.len - off >= 8 else {
+        fail P9_ERR_NOSPC
+    }
+    var x = val
+    for i in 0..8 {
+        dst[off + i] = (x & 0xff) as u8
+        x >>= 8
+    }
+    return off + 8
+}
+
+func PutStr(mut dst: []mut u8, off: usize, s: []u8) -> !usize {
+    guard s.len <= 65535 else {
+        fail P9_EINVAL as i32
+    }
+    var pos = PutU16(dst, off, s.len as u16)?
+    guard pos <= dst.len && dst.len - pos >= s.len else {
+        fail P9_ERR_NOSPC
+    }
+    for i in 0..s.len {
+        dst[pos + i] = s[i]
+    }
+    return pos + s.len
+}
+
+func PutQid(mut dst: []mut u8, off: usize, qid: P9Qid) -> !usize {
+    guard off <= dst.len && dst.len - off >= P9_QID_SIZE else {
+        fail P9_ERR_NOSPC
+    }
+    dst[off] = qid.qtype
+    var pos = PutU32(dst, off + 1, qid.version as u32)?
+    pos = PutU64(dst, pos, qid.path as u64)?
+    return pos
+}
+
+func GetU16(src: []u8, off: usize, out: &mut usize) -> !u16 {
+    guard off <= src.len && src.len - off >= 2 else {
+        fail P9_EINVAL as i32
+    }
+    let val = (src[off] as u16) | ((src[off + 1] as u16) << 8)
+    * out = off + 2
+    return val
+}
+
+func GetU32(src: []u8, off: usize, out: &mut usize) -> !u32 {
+    guard off <= src.len && src.len - off >= 4 else {
+        fail P9_EINVAL as i32
+    }
+    let val = (src[off] as u32) | ((src[off + 1] as u32) << 8) | ((src[off + 2] as u32) << 16) | ((src[off + 3] as u32) << 24)
+    * out = off + 4
+    return val
+}
+
+func GetU64(src: []u8, off: usize, out: &mut usize) -> !u64 {
+    guard off <= src.len && src.len - off >= 8 else {
+        fail P9_EINVAL as i32
+    }
+    var val: u64 = 0
+    for i in 0..8 {
+        val |= (src[off + i] as u64) << ((i * 8) as u64)
+    }
+    * out = off + 8
+    return val
+}
+
+func GetStr(src: []u8, off: usize, out: &mut usize) -> ![]u8 {
+    var pos = off
+    let n = GetU16(src, pos, &mut pos)? as usize
+    guard pos <= src.len && src.len - pos >= n else {
+        fail P9_EINVAL as i32
+    }
+    * out = pos + n
+    return src[pos..pos + n]
+}
+
+func GetQid(src: []u8, off: usize, out: &mut usize) -> !P9Qid {
+    guard off <= src.len && src.len - off >= P9_QID_SIZE else {
+        fail P9_EINVAL as i32
+    }
+    let qtype = src[off]
+    var pos = off + 1
+    let version = GetU32(src, pos, &mut pos)?
+    let path = GetU64(src, pos, &mut pos)?
+    * out = pos
+    return P9Qid.{ qtype: qtype, version: version, path: path }
+}
+
+func beginFrame(mut dst: []mut u8, msg_type: u8, tag: u16) -> !usize {
+    guard dst.len >= P9_HDR_SIZE else {
+        fail P9_ERR_NOSPC
+    }
+    let _p0 = PutU32(dst, 0, 0)?
+    dst[4] = msg_type
+    return PutU16(dst, 5, tag)?
+}
+
+func FinishFrame(mut dst: []mut u8, total: usize) -> !usize {
+    guard total >= P9_HDR_SIZE && total <= dst.len && total <= 0xffffffff else {
+        fail P9_EINVAL as i32
+    }
+    let _p = PutU32(dst, 0, total as u32)?
+    return total
+}
+
+func ParseHeader(frame: []u8) -> !P9Header {
+    guard frame.len >= P9_HDR_SIZE else {
+        fail P9_EINVAL as i32
+    }
+    var pos: usize = 0
+    let size = GetU32(frame, pos, &mut pos)?
+    guard (size as usize) >= P9_HDR_SIZE && (size as usize) <= frame.len else {
+        fail P9_EINVAL as i32
+    }
+    let msg_type = frame[4]
+    pos = 5
+    let tag = GetU16(frame, pos, &mut pos)?
+    return P9Header.{ size: size, msg_type: msg_type, tag: tag }
+}
+
+func expectHeader(frame: []u8, want_type: u8) -> !P9Header {
+    let hdr = ParseHeader(frame)?
+    guard hdr.msg_type == want_type else {
+        fail P9_EINVAL as i32
+    }
+    return hdr
+}
+
+// ── 9P2000.L Message Structs & Encoders/Decoders ─────────────────────────────
+struct VersionMsg {
+    msize: u32,
+    version_start: usize,
+    version_len: usize,
+}
+
+func VersionBytes(frame: []u8, msg: &VersionMsg) -> []u8 {
+    return frame[msg.version_start..msg.version_start + msg.version_len]
+}
+
+func encodeVersion(mut dst: []mut u8, msg_type: u8, tag: u16, msize: u32, version: []u8) -> !usize {
+    var pos = beginFrame(dst, msg_type, tag)?
+    pos = PutU32(dst, pos, msize)?
+    pos = PutStr(dst, pos, version)?
+    return FinishFrame(dst, pos)?
+}
+
+func EncodeTversion(mut dst: []mut u8, tag: u16, msize: u32, version: []u8) -> !usize {
+    return encodeVersion(dst, P9_TVERSION, tag, msize, version)?
+}
+
+func EncodeRversion(mut dst: []mut u8, tag: u16, msize: u32, version: []u8) -> !usize {
+    return encodeVersion(dst, P9_RVERSION, tag, msize, version)?
+}
+
+func DecodeVersion(frame: []u8) -> !VersionMsg {
+    let hdr = ParseHeader(frame)?
+    guard hdr.msg_type == P9_TVERSION || hdr.msg_type == P9_RVERSION else {
+        fail P9_EINVAL as i32
+    }
+    let body = frame[0..hdr.size as usize]
+    var pos = P9_HDR_SIZE
+    let msize = GetU32(body, pos, &mut pos)?
+    let vlen = GetU16(body, pos, &mut pos)? as usize
+    let vstart = pos
+    guard vstart <= body.len && body.len - vstart == vlen else {
+        fail P9_EINVAL as i32
+    }
+    return VersionMsg.{ msize: msize, version_start: vstart, version_len: vlen }
+}
+
+struct AttachReq {
+    fid: u32,
+    afid: u32,
+    uname_start: usize,
+    uname_len: usize,
+    aname_start: usize,
+    aname_len: usize,
+    n_uname: u32,
+}
+
+func AttachUname(frame: []u8, req: &AttachReq) -> []u8 {
+    return frame[req.uname_start..req.uname_start + req.uname_len]
+}
+
+func AttachAname(frame: []u8, req: &AttachReq) -> []u8 {
+    return frame[req.aname_start..req.aname_start + req.aname_len]
+}
+
+func EncodeTattach(mut dst: []mut u8, tag: u16, fid: u32, afid: u32, uname: []u8, aname: []u8, n_uname: u32) -> !usize {
+    var pos = beginFrame(dst, P9_TATTACH, tag)?
+    pos = PutU32(dst, pos, fid)?
+    pos = PutU32(dst, pos, afid)?
+    pos = PutStr(dst, pos, uname)?
+    pos = PutStr(dst, pos, aname)?
+    pos = PutU32(dst, pos, n_uname)?
+    return FinishFrame(dst, pos)?
+}
+
+func DecodeTattach(frame: []u8) -> !AttachReq {
+    let hdr = expectHeader(frame, P9_TATTACH)?
+    let body = frame[0..hdr.size as usize]
+    var pos = P9_HDR_SIZE
+    let fid = GetU32(body, pos, &mut pos)?
+    let afid = GetU32(body, pos, &mut pos)?
+    let ulen = GetU16(body, pos, &mut pos)? as usize
+    let ustart = pos
+    guard ustart <= body.len && body.len - ustart >= ulen else {
+        fail P9_EINVAL as i32
+    }
+    pos += ulen
+    let alen = GetU16(body, pos, &mut pos)? as usize
+    let astart = pos
+    guard astart <= body.len && body.len - astart >= alen else {
+        fail P9_EINVAL as i32
+    }
+    pos += alen
+    let n_uname = GetU32(body, pos, &mut pos)?
+    guard pos == body.len else {
+        fail P9_EINVAL as i32
+    }
+    return AttachReq.{ fid: fid, afid: afid, uname_start: ustart, uname_len: ulen, aname_start: astart, aname_len: alen, n_uname: n_uname }
+}
+
+func EncodeRattach(mut dst: []mut u8, tag: u16, qid: P9Qid) -> !usize {
+    var pos = beginFrame(dst, P9_RATTACH, tag)?
+    pos = PutQid(dst, pos, qid)?
+    return FinishFrame(dst, pos)?
+}
+
+func DecodeRattach(frame: []u8) -> !P9Qid {
+    let hdr = expectHeader(frame, P9_RATTACH)?
+    let body = frame[0..hdr.size as usize]
+    var pos = P9_HDR_SIZE
+    let qid = GetQid(body, pos, &mut pos)?
+    guard pos == body.len else {
+        fail P9_EINVAL as i32
+    }
+    return qid
+}
+
+struct WalkReq {
+    fid: u32,
+    newfid: u32,
+    nwname: usize,
+    name_start: [16]usize,
+    name_len: [16]usize,
+}
+
+func WalkName(frame: []u8, req: &WalkReq, idx: usize) -> []u8 {
+    let start = req.name_start[idx]
+    return frame[start..start + req.name_len[idx]]
+}
+
+func EncodeTwalk(mut dst: []mut u8, tag: u16, fid: u32, newfid: u32, names: []str) -> !usize {
+    guard names.len <= P9_MAX_WALK_NAMES else {
+        fail P9_EINVAL as i32
+    }
+    var pos = beginFrame(dst, P9_TWALK, tag)?
+    pos = PutU32(dst, pos, fid)?
+    pos = PutU32(dst, pos, newfid)?
+    pos = PutU16(dst, pos, names.len as u16)?
+    for i in 0..names.len {
+        pos = PutStr(dst, pos, names[i].bytes())?
+    }
+    return FinishFrame(dst, pos)?
+}
+
+func DecodeTwalk(frame: []u8) -> !WalkReq {
+    let hdr = expectHeader(frame, P9_TWALK)?
+    let body = frame[0..hdr.size as usize]
+    var pos = P9_HDR_SIZE
+    let fid = GetU32(body, pos, &mut pos)?
+    let newfid = GetU32(body, pos, &mut pos)?
+    let nwname = GetU16(body, pos, &mut pos)? as usize
+    guard nwname <= P9_MAX_WALK_NAMES else {
+        fail P9_EINVAL as i32
+    }
+    var req = WalkReq.{ fid: fid, newfid: newfid, nwname: nwname }
+    for i in 0..nwname {
+        let nlen = GetU16(body, pos, &mut pos)? as usize
+        guard pos <= body.len && body.len - pos >= nlen else {
+            fail P9_EINVAL as i32
+        }
+        req.name_start[i] = pos
+        req.name_len[i] = nlen
+        pos += nlen
+    }
+    guard pos == body.len else {
+        fail P9_EINVAL as i32
+    }
+    return req
+}
+
+struct WalkResp {
+    nwqid: usize,
+    qids: [16]P9Qid,
+}
+
+func EncodeRwalk(mut dst: []mut u8, tag: u16, qids: []P9Qid) -> !usize {
+    guard qids.len <= P9_MAX_WALK_NAMES else {
+        fail P9_EINVAL as i32
+    }
+    var pos = beginFrame(dst, P9_RWALK, tag)?
+    pos = PutU16(dst, pos, qids.len as u16)?
+    for i in 0..qids.len {
+        pos = PutQid(dst, pos, qids[i])?
+    }
+    return FinishFrame(dst, pos)?
+}
+
+func DecodeRwalk(frame: []u8) -> !WalkResp {
+    let hdr = expectHeader(frame, P9_RWALK)?
+    let body = frame[0..hdr.size as usize]
+    var pos = P9_HDR_SIZE
+    let nwqid = GetU16(body, pos, &mut pos)? as usize
+    guard nwqid <= P9_MAX_WALK_NAMES else {
+        fail P9_EINVAL as i32
+    }
+    var resp = WalkResp.{ nwqid: nwqid }
+    for i in 0..nwqid {
+        resp.qids[i] = GetQid(body, pos, &mut pos)?
+    }
+    guard pos == body.len else {
+        fail P9_EINVAL as i32
+    }
+    return resp
+}
+
+struct LopenReq {
+    fid: u32,
+    flags: u32,
+}
+
+func EncodeTlopen(mut dst: []mut u8, tag: u16, fid: u32, flags: u32) -> !usize {
+    var pos = beginFrame(dst, P9_TLOPEN, tag)?
+    pos = PutU32(dst, pos, fid)?
+    pos = PutU32(dst, pos, flags)?
+    return FinishFrame(dst, pos)?
+}
+
+func DecodeTlopen(frame: []u8) -> !LopenReq {
+    let hdr = expectHeader(frame, P9_TLOPEN)?
+    let body = frame[0..hdr.size as usize]
+    var pos = P9_HDR_SIZE
+    let fid = GetU32(body, pos, &mut pos)?
+    let flags = GetU32(body, pos, &mut pos)?
+    guard pos == body.len else {
+        fail P9_EINVAL as i32
+    }
+    return LopenReq.{ fid: fid, flags: flags }
+}
+
+struct RlopenResp {
+    qid: P9Qid,
+    iounit: u32,
+}
+
+func EncodeRlopen(mut dst: []mut u8, tag: u16, qid: P9Qid, iounit: u32) -> !usize {
+    var pos = beginFrame(dst, P9_RLOPEN, tag)?
+    pos = PutQid(dst, pos, qid)?
+    pos = PutU32(dst, pos, iounit)?
+    return FinishFrame(dst, pos)?
+}
+
+func DecodeRlopen(frame: []u8) -> !RlopenResp {
+    let hdr = expectHeader(frame, P9_RLOPEN)?
+    let body = frame[0..hdr.size as usize]
+    var pos = P9_HDR_SIZE
+    let qid = GetQid(body, pos, &mut pos)?
+    let iounit = GetU32(body, pos, &mut pos)?
+    guard pos == body.len else {
+        fail P9_EINVAL as i32
+    }
+    return RlopenResp.{ qid: qid, iounit: iounit }
+}
+
+struct GetattrReq {
+    fid: u32,
+    request_mask: u64,
+}
+
+func EncodeTgetattr(mut dst: []mut u8, tag: u16, fid: u32, request_mask: u64) -> !usize {
+    var pos = beginFrame(dst, P9_TGETATTR, tag)?
+    pos = PutU32(dst, pos, fid)?
+    pos = PutU64(dst, pos, request_mask)?
+    return FinishFrame(dst, pos)?
+}
+
+func DecodeTgetattr(frame: []u8) -> !GetattrReq {
+    let hdr = expectHeader(frame, P9_TGETATTR)?
+    let body = frame[0..hdr.size as usize]
+    var pos = P9_HDR_SIZE
+    let fid = GetU32(body, pos, &mut pos)?
+    let request_mask = GetU64(body, pos, &mut pos)?
+    guard pos == body.len else {
+        fail P9_EINVAL as i32
+    }
+    return GetattrReq.{ fid: fid, request_mask: request_mask }
+}
+
+// Exact 9P2000.L Rgetattr payload (153 bytes after the 7-byte header, compatible with Linux v9fs).
+struct Attr {
+    valid: u64,
+    qid: P9Qid,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    nlink: u64,
+    rdev: u64,
+    size: u64,
+    blksize: u64,
+    blocks: u64,
+    atime_sec: u64,
+    atime_nsec: u64,
+    mtime_sec: u64,
+    mtime_nsec: u64,
+    ctime_sec: u64,
+    ctime_nsec: u64,
+    btime_sec: u64,
+    btime_nsec: u64,
+    gen: u64,
+    data_version: u64,
+}
+
+func EncodeRgetattr(mut dst: []mut u8, tag: u16, attr: &Attr) -> !usize {
+    var pos = beginFrame(dst, P9_RGETATTR, tag)?
+    pos = PutU64(dst, pos, attr.valid)?
+    pos = PutQid(dst, pos, attr.qid)?
+    pos = PutU32(dst, pos, attr.mode)?
+    pos = PutU32(dst, pos, attr.uid)?
+    pos = PutU32(dst, pos, attr.gid)?
+    pos = PutU64(dst, pos, attr.nlink)?
+    pos = PutU64(dst, pos, attr.rdev)?
+    pos = PutU64(dst, pos, attr.size)?
+    pos = PutU64(dst, pos, attr.blksize)?
+    pos = PutU64(dst, pos, attr.blocks)?
+    pos = PutU64(dst, pos, attr.atime_sec)?
+    pos = PutU64(dst, pos, attr.atime_nsec)?
+    pos = PutU64(dst, pos, attr.mtime_sec)?
+    pos = PutU64(dst, pos, attr.mtime_nsec)?
+    pos = PutU64(dst, pos, attr.ctime_sec)?
+    pos = PutU64(dst, pos, attr.ctime_nsec)?
+    pos = PutU64(dst, pos, attr.btime_sec)?
+    pos = PutU64(dst, pos, attr.btime_nsec)?
+    pos = PutU64(dst, pos, attr.gen)?
+    pos = PutU64(dst, pos, attr.data_version)?
+    return FinishFrame(dst, pos)?
+}
+
+func DecodeRgetattr(frame: []u8) -> !Attr {
+    let hdr = expectHeader(frame, P9_RGETATTR)?
+    let body = frame[0..hdr.size as usize]
+    guard body.len == P9_HDR_SIZE + P9_RGETATTR_PAYLOAD_SIZE else {
+        fail P9_EINVAL as i32
+    }
+    var pos = P9_HDR_SIZE
+    let valid = GetU64(body, pos, &mut pos)?
+    let qid = GetQid(body, pos, &mut pos)?
+    let mode = GetU32(body, pos, &mut pos)?
+    let uid = GetU32(body, pos, &mut pos)?
+    let gid = GetU32(body, pos, &mut pos)?
+    let nlink = GetU64(body, pos, &mut pos)?
+    let rdev = GetU64(body, pos, &mut pos)?
+    let size = GetU64(body, pos, &mut pos)?
+    let blksize = GetU64(body, pos, &mut pos)?
+    let blocks = GetU64(body, pos, &mut pos)?
+    let atime_sec = GetU64(body, pos, &mut pos)?
+    let atime_nsec = GetU64(body, pos, &mut pos)?
+    let mtime_sec = GetU64(body, pos, &mut pos)?
+    let mtime_nsec = GetU64(body, pos, &mut pos)?
+    let ctime_sec = GetU64(body, pos, &mut pos)?
+    let ctime_nsec = GetU64(body, pos, &mut pos)?
+    let btime_sec = GetU64(body, pos, &mut pos)?
+    let btime_nsec = GetU64(body, pos, &mut pos)?
+    let gen = GetU64(body, pos, &mut pos)?
+    let data_version = GetU64(body, pos, &mut pos)?
+    return Attr.{ valid: valid, qid: qid, mode: mode, uid: uid, gid: gid, nlink: nlink, rdev: rdev, size: size, blksize: blksize, blocks: blocks, atime_sec: atime_sec, atime_nsec: atime_nsec, mtime_sec: mtime_sec, mtime_nsec: mtime_nsec, ctime_sec: ctime_sec, ctime_nsec: ctime_nsec, btime_sec: btime_sec, btime_nsec: btime_nsec, gen: gen, data_version: data_version }
+}
+
+struct ReadReq {
+    fid: u32,
+    offset: u64,
+    count: u32,
+}
+
+func EncodeTread(mut dst: []mut u8, tag: u16, fid: u32, offset: u64, count: u32) -> !usize {
+    var pos = beginFrame(dst, P9_TREAD, tag)?
+    pos = PutU32(dst, pos, fid)?
+    pos = PutU64(dst, pos, offset)?
+    pos = PutU32(dst, pos, count)?
+    return FinishFrame(dst, pos)?
+}
+
+func DecodeTread(frame: []u8) -> !ReadReq {
+    let hdr = expectHeader(frame, P9_TREAD)?
+    let body = frame[0..hdr.size as usize]
+    var pos = P9_HDR_SIZE
+    let fid = GetU32(body, pos, &mut pos)?
+    let offset = GetU64(body, pos, &mut pos)?
+    let count = GetU32(body, pos, &mut pos)?
+    guard pos == body.len else {
+        fail P9_EINVAL as i32
+    }
+    return ReadReq.{ fid: fid, offset: offset, count: count }
+}
+
+func EncodeRread(mut dst: []mut u8, tag: u16, data: []u8) -> !usize {
+    guard data.len <= 0xffffffff else {
+        fail P9_EINVAL as i32
+    }
+    var pos = beginFrame(dst, P9_RREAD, tag)?
+    pos = PutU32(dst, pos, data.len as u32)?
+    guard pos <= dst.len && dst.len - pos >= data.len else {
+        fail P9_ERR_NOSPC
+    }
+    for i in 0..data.len {
+        dst[pos + i] = data[i]
+    }
+    return FinishFrame(dst, pos + data.len)?
+}
+
+func DecodeRread(frame: []u8) -> ![]u8 {
+    let hdr = expectHeader(frame, P9_RREAD)?
+    let body = frame[0..hdr.size as usize]
+    var pos = P9_HDR_SIZE
+    let count = GetU32(body, pos, &mut pos)? as usize
+    guard pos <= body.len && body.len - pos == count else {
+        fail P9_EINVAL as i32
+    }
+    return body[pos..pos + count]
+}
+
+struct WriteReq {
+    fid: u32,
+    offset: u64,
+    data_start: usize,
+    data_len: usize,
+}
+
+func WriteData(frame: []u8, req: &WriteReq) -> []u8 {
+    return frame[req.data_start..req.data_start + req.data_len]
+}
+
+func EncodeTwrite(mut dst: []mut u8, tag: u16, fid: u32, offset: u64, data: []u8) -> !usize {
+    guard data.len <= 0xffffffff else {
+        fail P9_EINVAL as i32
+    }
+    var pos = beginFrame(dst, P9_TWRITE, tag)?
+    pos = PutU32(dst, pos, fid)?
+    pos = PutU64(dst, pos, offset)?
+    pos = PutU32(dst, pos, data.len as u32)?
+    guard pos <= dst.len && dst.len - pos >= data.len else {
+        fail P9_ERR_NOSPC
+    }
+    for i in 0..data.len {
+        dst[pos + i] = data[i]
+    }
+    return FinishFrame(dst, pos + data.len)?
+}
+
+func DecodeTwrite(frame: []u8) -> !WriteReq {
+    let hdr = expectHeader(frame, P9_TWRITE)?
+    let body = frame[0..hdr.size as usize]
+    var pos = P9_HDR_SIZE
+    let fid = GetU32(body, pos, &mut pos)?
+    let offset = GetU64(body, pos, &mut pos)?
+    let count = GetU32(body, pos, &mut pos)? as usize
+    guard pos <= body.len && body.len - pos == count else {
+        fail P9_EINVAL as i32
+    }
+    return WriteReq.{ fid: fid, offset: offset, data_start: pos, data_len: count }
+}
+
+func EncodeRwrite(mut dst: []mut u8, tag: u16, count: u32) -> !usize {
+    var pos = beginFrame(dst, P9_RWRITE, tag)?
+    pos = PutU32(dst, pos, count)?
+    return FinishFrame(dst, pos)?
+}
+
+func DecodeRwrite(frame: []u8) -> !u32 {
+    let hdr = expectHeader(frame, P9_RWRITE)?
+    let body = frame[0..hdr.size as usize]
+    var pos = P9_HDR_SIZE
+    let count = GetU32(body, pos, &mut pos)?
+    guard pos == body.len else {
+        fail P9_EINVAL as i32
+    }
+    return count
+}
+
+struct ReaddirReq {
+    fid: u32,
+    offset: u64,
+    count: u32,
+}
+
+func EncodeTreaddir(mut dst: []mut u8, tag: u16, fid: u32, offset: u64, count: u32) -> !usize {
+    var pos = beginFrame(dst, P9_TREADDIR, tag)?
+    pos = PutU32(dst, pos, fid)?
+    pos = PutU64(dst, pos, offset)?
+    pos = PutU32(dst, pos, count)?
+    return FinishFrame(dst, pos)?
+}
+
+func DecodeTreaddir(frame: []u8) -> !ReaddirReq {
+    let hdr = expectHeader(frame, P9_TREADDIR)?
+    let body = frame[0..hdr.size as usize]
+    var pos = P9_HDR_SIZE
+    let fid = GetU32(body, pos, &mut pos)?
+    let offset = GetU64(body, pos, &mut pos)?
+    let count = GetU32(body, pos, &mut pos)?
+    guard pos == body.len else {
+        fail P9_EINVAL as i32
+    }
+    return ReaddirReq.{ fid: fid, offset: offset, count: count }
+}
+
+func EncodeRreaddir(mut dst: []mut u8, tag: u16, data: []u8) -> !usize {
+    guard data.len <= 0xffffffff else {
+        fail P9_EINVAL as i32
+    }
+    var pos = beginFrame(dst, P9_RREADDIR, tag)?
+    pos = PutU32(dst, pos, data.len as u32)?
+    guard pos <= dst.len && dst.len - pos >= data.len else {
+        fail P9_ERR_NOSPC
+    }
+    for i in 0..data.len {
+        dst[pos + i] = data[i]
+    }
+    return FinishFrame(dst, pos + data.len)?
+}
+
+func DecodeRreaddir(frame: []u8) -> ![]u8 {
+    let hdr = expectHeader(frame, P9_RREADDIR)?
+    let body = frame[0..hdr.size as usize]
+    var pos = P9_HDR_SIZE
+    let count = GetU32(body, pos, &mut pos)? as usize
+    guard pos <= body.len && body.len - pos == count else {
+        fail P9_EINVAL as i32
+    }
+    return body[pos..pos + count]
+}
+
+struct Dirent {
+    qid: P9Qid,
+    offset: u64,
+    dtype: u8,
+    name_start: usize,
+    name_len: usize,
+}
+
+func DirentName(buf: []u8, ent: &Dirent) -> []u8 {
+    return buf[ent.name_start..ent.name_start + ent.name_len]
+}
+
+// 9P2000.L directory entry: qid[13] + offset[8] + type[1] + name[s].
+func AppendDirent(mut dst: []mut u8, off: usize, qid: P9Qid, next_offset: u64, dtype: u8, name: []u8) -> !usize {
+    var pos = PutQid(dst, off, qid)?
+    pos = PutU64(dst, pos, next_offset)?
+    guard pos < dst.len else {
+        fail P9_ERR_NOSPC
+    }
+    dst[pos] = dtype
+    pos += 1
+    return PutStr(dst, pos, name)?
+}
+
+func ReadDirent(src: []u8, off: usize, out: &mut usize) -> !Dirent {
+    var pos = off
+    let qid = GetQid(src, pos, &mut pos)?
+    let next_offset = GetU64(src, pos, &mut pos)?
+    guard pos < src.len else {
+        fail P9_EINVAL as i32
+    }
+    let dtype = src[pos]
+    pos += 1
+    let nlen = GetU16(src, pos, &mut pos)? as usize
+    let nstart = pos
+    guard nstart <= src.len && src.len - nstart >= nlen else {
+        fail P9_EINVAL as i32
+    }
+    * out = nstart + nlen
+    return Dirent.{ qid: qid, offset: next_offset, dtype: dtype, name_start: nstart, name_len: nlen }
+}
+
+func EncodeTclunk(mut dst: []mut u8, tag: u16, fid: u32) -> !usize {
+    var pos = beginFrame(dst, P9_TCLUNK, tag)?
+    pos = PutU32(dst, pos, fid)?
+    return FinishFrame(dst, pos)?
+}
+
+func DecodeTclunk(frame: []u8) -> !u32 {
+    let hdr = expectHeader(frame, P9_TCLUNK)?
+    let body = frame[0..hdr.size as usize]
+    var pos = P9_HDR_SIZE
+    let fid = GetU32(body, pos, &mut pos)?
+    guard pos == body.len else {
+        fail P9_EINVAL as i32
+    }
+    return fid
+}
+
+func EncodeRclunk(mut dst: []mut u8, tag: u16) -> !usize {
+    let pos = beginFrame(dst, P9_RCLUNK, tag)?
+    return FinishFrame(dst, pos)?
+}
+
+func EncodeTflush(mut dst: []mut u8, tag: u16, oldtag: u16) -> !usize {
+    var pos = beginFrame(dst, P9_TFLUSH, tag)?
+    pos = PutU16(dst, pos, oldtag)?
+    return FinishFrame(dst, pos)?
+}
+
+func DecodeTflush(frame: []u8) -> !u16 {
+    let hdr = expectHeader(frame, P9_TFLUSH)?
+    let body = frame[0..hdr.size as usize]
+    var pos = P9_HDR_SIZE
+    let oldtag = GetU16(body, pos, &mut pos)?
+    guard pos == body.len else {
+        fail P9_EINVAL as i32
+    }
+    return oldtag
+}
+
+func EncodeRflush(mut dst: []mut u8, tag: u16) -> !usize {
+    let pos = beginFrame(dst, P9_RFLUSH, tag)?
+    return FinishFrame(dst, pos)?
+}
+
+func EncodeRlerror(mut dst: []mut u8, tag: u16, ecode: u32) -> !usize {
+    var pos = beginFrame(dst, P9_RLERROR, tag)?
+    pos = PutU32(dst, pos, ecode)?
+    return FinishFrame(dst, pos)?
+}
+
+func DecodeRlerror(frame: []u8) -> !u32 {
+    let hdr = expectHeader(frame, P9_RLERROR)?
+    let body = frame[0..hdr.size as usize]
+    var pos = P9_HDR_SIZE
+    let ecode = GetU32(body, pos, &mut pos)?
+    guard pos == body.len else {
+        fail P9_EINVAL as i32
+    }
+    return ecode
+}
+
+// ── Fixed-Slab FidTable (64 slots, zero GC, zero heap) ───────────────────────
+struct FidEntry {
+    InUse: bool,
+    Fid: u32,
+    Qid: P9Qid,
+    Kind: u8,
+    NodeId: u64,
+    Mode: u32,
+    Open: bool,
+    Path: [256]u8,
+    PathLen: usize,
+}
+
+struct FidTable {
+    Slots: [64]FidEntry,
+}
+
+func FidInit(tbl: &mut FidTable) {
+    for i in 0..P9_FID_SLOTS {
+        tbl.Slots[i].InUse = false
+        tbl.Slots[i].Fid = 0
+        tbl.Slots[i].Qid = P9Qid.{ qtype: 0, version: 0, path: 0 }
+        tbl.Slots[i].Kind = 0
+        tbl.Slots[i].NodeId = 0
+        tbl.Slots[i].Mode = 0
+        tbl.Slots[i].Open = false
+        tbl.Slots[i].PathLen = 0
+    }
+}
+
+func FidFind(tbl: &FidTable, fid: u32) -> ?usize {
+    for i in 0..P9_FID_SLOTS {
+        if tbl.Slots[i].InUse && tbl.Slots[i].Fid == fid {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func FidInsert(tbl: &mut FidTable, fid: u32, qid: P9Qid, kind: u8, node_id: u64, path: []u8) -> !usize {
+    guard fid != P9_NOFID && path.len <= P9_FID_PATH_MAX else {
+        fail P9_EINVAL as i32
+    }
+    if FidFind(tbl, fid).is_some() {
+        fail P9_EEXIST as i32
+    }
+    for i in 0..P9_FID_SLOTS {
+        if !tbl.Slots[i].InUse {
+            tbl.Slots[i].InUse = true
+            tbl.Slots[i].Fid = fid
+            tbl.Slots[i].Qid = qid
+            tbl.Slots[i].Kind = kind
+            tbl.Slots[i].NodeId = node_id
+            tbl.Slots[i].Mode = 0
+            tbl.Slots[i].Open = false
+            for j in 0..path.len {
+                tbl.Slots[i].Path[j] = path[j]
+            }
+            tbl.Slots[i].PathLen = path.len
+            return i
+        }
+    }
+    fail P9_ERR_NOSPC
+}
+
+func FidClone(tbl: &mut FidTable, old_fid: u32, new_fid: u32) -> !usize {
+    let src = FidFind(tbl, old_fid) ?? P9_FID_SLOTS
+    guard src < P9_FID_SLOTS else {
+        fail P9_EBADF as i32
+    }
+    guard new_fid != P9_NOFID else {
+        fail P9_EINVAL as i32
+    }
+    if FidFind(tbl, new_fid).is_some() {
+        fail P9_EEXIST as i32
+    }
+    for i in 0..P9_FID_SLOTS {
+        if !tbl.Slots[i].InUse {
+            tbl.Slots[i] = tbl.Slots[src]
+            tbl.Slots[i].Fid = new_fid
+            tbl.Slots[i].Open = false
+            tbl.Slots[i].Mode = 0
+            return i
+        }
+    }
+    fail P9_ERR_NOSPC
+}
+
+func FidRemove(tbl: &mut FidTable, fid: u32) -> bool {
+    let slot = FidFind(tbl, fid) ?? P9_FID_SLOTS
+    guard slot < P9_FID_SLOTS else {
+        return false
+    }
+    tbl.Slots[slot].InUse = false
+    tbl.Slots[slot].Open = false
+    tbl.Slots[slot].Mode = 0
+    tbl.Slots[slot].PathLen = 0
+    return true
+}
+
+func FidPath(tbl: &FidTable, slot: usize) -> []u8 {
+    return tbl.Slots[slot].Path[0..tbl.Slots[slot].PathLen]
+}
+
+// ── ELF .kuda.seal Verifier (matching kudac/standalone/cell.kd) ──────────────
+struct SealInfo {
+    Valid: bool,
+    ShaVerified: bool,
+    LoadEnd: usize,
+    FsRead: bool,
+    FsWrite: bool,
+    Network: bool,
+    ProcExec: bool,
+    EnvRead: bool,
+    StdinRead: bool,
+}
+
+func sealReadAll(fd: i32, from: usize, mut into: []mut u8) -> bool uses /fs:ro {
+    var n: usize = 0
+    while n < into.len {
+        let part = fs.pread(fd, (from + n) as u64, into[n..into.len])
+        if part.err != 0 || part.val == 0 {
+            return false
+        }
+        n += part.val
+    }
+    return true
+}
+
+func sealLE(data: []u8, pos: usize, width: usize) -> usize {
+    var x: usize = 0
+    for i in 0..width {
+        x = x * 256 + (data[pos + width - 1 - i] as usize)
+    }
+    return x
+}
+
+func sealValidSection(table: []u8, base: usize, name_kind: usize, from: usize, size: usize) -> bool {
+    return sealLE(table, base, 8) == name_kind && sealLE(table, base + 8, 8) == 0 && sealLE(table, base + 16, 8) == 0 && sealLE(table, base + 24, 8) == from && sealLE(table, base + 32, 8) == size && sealLE(table, base + 40, 8) == 0 && sealLE(table, base + 48, 8) == 1 && sealLE(table, base + 56, 8) == 0
+}
+
+func sealHexNibble(b: u8) -> i32 {
+    if b >= BYTE_ZERO && b <= BYTE_NINE {
+        return (b - BYTE_ZERO) as i32
+    }
+    if b >= BYTE_LOWER_A && b <= BYTE_LOWER_F {
+        return (b - BYTE_LOWER_A + 10u8) as i32
+    }
+    return -1
+}
+
+func sealPutLeU64(mut out: []mut u8, val: usize) {
+    var x = val as u64
+    for i in 0..8 {
+        out[i] = (x & 0xffu64) as u8
+        x = x >> 8u64
+    }
+}
+
+func sealValidPath(path: str) -> bool {
+    if path.len < 2 || path[0] != BYTE_SLASH || path[path.len - 1] == BYTE_SLASH {
+        return false
+    }
+    if path == "/proc" || str.starts_with(path, "/proc/") {
+        return false
+    }
+    var seg_start: usize = 1
+    for i in 1..path.len + 1 {
+        if i < path.len {
+            let b = path[i]
+            if b < 32 || b == 127 || b == BYTE_BACKSLASH {
+                return false
+            }
+            if b != BYTE_SLASH {
+                continue
+            }
+        }
+        let seg = str.slice(path, seg_start, i)
+        if seg == "" || seg == "." || seg == ".." {
+            return false
+        }
+        seg_start = i + 1
+    }
+    return true
+}
+
+func sealGrantRow(row: str, info: &mut SealInfo, scopes_seen: &mut usize) -> bool {
+    if row == "/fs:ro" {
+        info.FsRead = true
+    } else if row == "/fs:rw" || row == "/fs:ctl" {
+        info.FsRead = true
+        info.FsWrite = true
+    } else if str.starts_with(row, "/fs/") {
+        var colon = row.len
+        for k in 0..row.len {
+            if row[k] == BYTE_COLON {
+                colon = k
+                break
+            }
+        }
+        if colon == row.len {
+            return false
+        }
+        let sub = str.slice(row, 3, colon)
+        let mode = str.slice(row, colon + 1, row.len)
+        if !sealValidPath(sub) {
+            return false
+        }
+        if mode == "rw" || mode == "ctl" {
+            info.FsRead = true
+            info.FsWrite = true
+        } else if mode == "ro" {
+            info.FsRead = true
+        } else {
+            return false
+        }
+        if *scopes_seen >= SEAL_MAX_SCOPES {
+            return false
+        }
+        * scopes_seen += 1
+    } else if str.starts_with(row, "/net:") || str.starts_with(row, "/net/") {
+        info.Network = true
+    } else if row == "/proc:exec" || str.starts_with(row, "/proc:") || str.starts_with(row, "/proc/") {
+        info.ProcExec = true
+    } else if row == "/env:ro" || row == "/env:rw" || row == "/env:ctl" {
+        info.EnvRead = true
+    } else if row == "/io/stdin:ro" || row == "/io/stdin:rw" || row == "/io/stdin:ctl" {
+        info.StdinRead = true
+    }
+    return true
+}
+
+func sealReadRows(text: str, info: &mut SealInfo) -> bool {
+    var head_len: usize = 0
+    if str.starts_with(text, SEAL_HEAD_AMD64) {
+        head_len = SEAL_HEAD_AMD64.len
+    } else if str.starts_with(text, SEAL_HEAD_ARM64) {
+        head_len = SEAL_HEAD_ARM64.len
+    } else {
+        return false
+    }
+    var scopes_seen: usize = 0
+    var p = head_len
+    while p < text.len && text[p] == BYTE_QUOTE {
+        let start = p + 1
+        p = start
+        while p < text.len && text[p] != BYTE_QUOTE {
+            if text[p] == BYTE_BACKSLASH {
+                return false
+            }
+            p += 1
+        }
+        if p + 2 >= text.len {
+            return false
+        }
+        if !sealGrantRow(str.slice(text, start, p), info, &mut scopes_seen) {
+            return false
+        }
+        p += 1
+        if text[p] == BYTE_COMMA {
+            p += 2
+        }
+    }
+    return p < text.len && text[p] == BYTE_RBRACKET
+}
+
+func sealReadHash(text: str, mut expected: []mut u32) -> bool {
+    let suffix_len = SEAL_HASH_PREFIX.len + 64 + SEAL_HASH_SUFFIX.len
+    if text.len < suffix_len || !str.ends_with(text, SEAL_HASH_SUFFIX) {
+        return false
+    }
+    let prefix_pos = text.len - suffix_len
+    if str.slice(text, prefix_pos, prefix_pos + SEAL_HASH_PREFIX.len) != SEAL_HASH_PREFIX {
+        return false
+    }
+    let earlier = str.slice(text, 0, prefix_pos)
+    for i in 0..earlier.len {
+        if earlier[i] == BYTE_BACKSLASH {
+            return false
+        }
+    }
+    if str.contains(earlier, SEAL_HASH_KEY) {
+        return false
+    }
+    let hex_pos = prefix_pos + SEAL_HASH_PREFIX.len
+    for i in 0..8 {
+        var word: u32 = 0u32
+        for j in 0..8 {
+            let d = sealHexNibble(text[hex_pos + i * 8 + j])
+            if d < 0 {
+                return false
+            }
+            word = (word << 4u32) | (d as u32)
+        }
+        expected[i] = word
+    }
+    return true
+}
+
+func sealVerifyDigest(fd: i32, load_end: usize, manifest_body: []u8, expected: []u32) -> bool uses /fs:ro {
+    guard load_end >= SEAL_MIN_LOAD_END else {
+        return false
+    }
+    var st = crypto.Sha256State.{  }
+    crypto.Sha256Init(&mut st)
+    var len_bytes: [8]u8
+    sealPutLeU64(len_bytes, manifest_body.len)
+    crypto.Sha256Update(&mut st, len_bytes)
+    crypto.Sha256Update(&mut st, manifest_body)
+    var buf: [4096]u8
+    var off: usize = 0
+    while off < load_end {
+        var take = load_end - off
+        if take > buf.len {
+            take = buf.len
+        }
+        if !sealReadAll(fd, off, buf[0..take]) {
+            return false
+        }
+        if off == 0 {
+            for i in 40..48 {
+                buf[i] = 0u8
+            }
+            for i in 58..64 {
+                buf[i] = 0u8
+            }
+        }
+        crypto.Sha256Update(&mut st, buf[0..take])
+        off += take
+    }
+    var dig = crypto.Sha256Digest.{  }
+    crypto.Sha256Final(&mut st, &mut dig)
+    var diff: u32 = 0u32
+    for i in 0..8 {
+        let o = i * 4
+        let word = ((dig.bytes[o] as u32) << 24) | ((dig.bytes[o + 1] as u32) << 16) | ((dig.bytes[o + 2] as u32) << 8) | (dig.bytes[o + 3] as u32)
+        diff |= word ^ expected[i]
+    }
+    return diff == 0u32
+}
+
+// Verify an ELF64 executable built with `kuda build --seal`.
+// Copies the raw .kuda.seal JSON manifest into manifest_out and sets *out_len.
+// Fails closed: any layout, JSON, or SHA-256 mismatch returns Valid=false, ShaVerified=false.
+func VerifyElfSeal(path: str, mut manifest_out: []mut u8, mut out_len: &mut usize) -> !SealInfo uses /fs:ro {
+    *out_len = 0
+    let invalid = SealInfo.{  }
+    let fd = fs.open_ro(path)?
+    defer fs.close(fd)
+    let file_size = fs.fsize(fd)? as usize
+    var head: [64]u8
+    var phdrs: [168]u8
+    var table: [192]u8
+    var names: [22]u8
+    var pad: [8]u8
+    if file_size < SEAL_MIN_LOAD_END || !sealReadAll(fd, 0, head) {
+        return invalid
+    }
+    let shoff = sealLE(head, 40, 8)
+    let arch = sealLE(head, 18, 2)
+    // ELF64 little-endian, x86-64 (62) or aarch64 (183), exact header & section table layout.
+    if sealLE(head, 0, 6) != 0x0102464c457f || (arch != 62 && arch != 183) || sealLE(head, 32, 8) != 64 || sealLE(head, 52, 6) != 0x000300380040 || sealLE(head, 58, 6) != 0x200030040 {
+        return invalid
+    }
+    if !sealReadAll(fd, 64, phdrs) {
+        return invalid
+    }
+    let load_end = sealLE(phdrs, 32, 8)
+    if sealLE(phdrs, 0, 4) != 1 || sealLE(phdrs, 8, 8) != 0 || load_end < SEAL_MIN_LOAD_END {
+        return invalid
+    }
+    if sealLE(phdrs, 56, 4) != 1 || sealLE(phdrs, 56 + 32, 8) != 0 || sealLE(phdrs, 112, 4) != 0x6474e551 || sealLE(phdrs, 112 + 32, 8) != 0 {
+        return invalid
+    }
+    if shoff % 8 != 0 || shoff > file_size || file_size - shoff != table.len || !sealReadAll(fd, shoff, table) {
+        return invalid
+    }
+    for i in 0..64 {
+        if table[i] != 0u8 {
+            return invalid
+        }
+    }
+    let from = sealLE(table, 88, 8)
+    let length = sealLE(table, 96, 8)
+    let strings = sealLE(table, 152, 8)
+    if from != load_end || length == 0 || length > SEAL_LIMIT || from > shoff || length > shoff - from {
+        return invalid
+    }
+    if !sealValidSection(table, 64, 0x100000001, from, length) || !sealValidSection(table, 128, 0x30000000c, strings, names.len) {
+        return invalid
+    }
+    if strings != from + length || strings > shoff || names.len > shoff - strings {
+        return invalid
+    }
+    let pad_len = shoff - (strings + names.len)
+    if pad_len >= 8 {
+        return invalid
+    }
+    if pad_len > 0 {
+        if !sealReadAll(fd, strings + names.len, pad[0..pad_len]) {
+            return invalid
+        }
+        for i in 0..pad_len {
+            if pad[i] != 0u8 {
+                return invalid
+            }
+        }
+    }
+    if !sealReadAll(fd, strings, names) || names[0..names.len].as_str() != SEAL_NAMES {
+        return invalid
+    }
+    if length > manifest_out.len {
+        fail P9_ERR_NOSPC
+    }
+    if !sealReadAll(fd, from, manifest_out[0..length]) {
+        return invalid
+    }
+    let record = manifest_out[0..length].as_str()
+    var info = SealInfo.{ LoadEnd: load_end }
+    if !sealReadRows(record, &mut info) {
+        return SealInfo.{ LoadEnd: load_end }
+    }
+    var expected_hash: [8]u32
+    if !sealReadHash(record, expected_hash) {
+        return SealInfo.{ LoadEnd: load_end }
+    }
+    let body_len = record.len - (SEAL_HASH_PREFIX.len + 64 + SEAL_HASH_SUFFIX.len)
+    if !sealVerifyDigest(fd, load_end, manifest_out[0..body_len], expected_hash) {
+        return SealInfo.{ LoadEnd: load_end }
+    }
+    * out_len = length
+    info.Valid = true
+    info.ShaVerified = true
+    return info
+}
+
+// ── Thin 9P2000.L Transport & Client ─────────────────────────────────────────
+func remainingMs(deadline_ns: u64) -> !u32 uses /clock:ro {
+    if deadline_ns == 0 {
+        return 0
+    }
+    let now = clock.mono_ns()
+    if now >= deadline_ns {
+        fail P9_ERR_TIMEDOUT
+    }
+    let rem_ns = deadline_ns - now
+    var ms = rem_ns / 1000000u64
+    if rem_ns % 1000000u64 != 0 {
+        ms += 1
+    }
+    if ms > 0xffffffffu64 {
+        return 0xffffffff
+    }
+    return ms as u32
+}
+
+func makeDeadline(timeout_ms: u32) -> u64 uses /clock:ro {
+    if timeout_ms == 0 {
+        return 0
+    }
+    return clock.mono_ns() + (timeout_ms as u64) * 1000000u64
+}
+
+func ReadFrame(fd: i32, mut buf: []mut u8, timeout_ms: u32) -> !usize uses /net:rw, /clock:ro {
+    guard buf.len >= P9_HDR_SIZE else {
+        fail P9_ERR_NOSPC
+    }
+    let deadline_ns = makeDeadline(timeout_ms)
+    var got: usize = 0
+    while got < 4 {
+        let wait_ms = remainingMs(deadline_ns)?
+        let n = net.read_timeout(fd, buf[got..4], wait_ms)?
+        if n == 0 {
+            fail P9_ERR_CONNRESET
+        }
+        got += n
+    }
+    var pos: usize = 0
+    let total = GetU32(buf, 0, &mut pos)? as usize
+    guard total >= P9_HDR_SIZE else {
+        fail P9_EINVAL as i32
+    }
+    guard total <= buf.len else {
+        fail P9_ERR_MSGSIZE
+    }
+    while got < total {
+        let wait_ms = remainingMs(deadline_ns)?
+        let n = net.read_timeout(fd, buf[got..total], wait_ms)?
+        if n == 0 {
+            fail P9_ERR_CONNRESET
+        }
+        got += n
+    }
+    return total
+}
+
+func WriteFrame(fd: i32, frame: []u8, timeout_ms: u32) -> !void uses /net:rw, /clock:ro {
+    let hdr = ParseHeader(frame)?
+    guard (hdr.size as usize) == frame.len else {
+        fail P9_EINVAL as i32
+    }
+    let deadline_ns = makeDeadline(timeout_ms)
+    var sent: usize = 0
+    while sent < frame.len {
+        let wait_ms = remainingMs(deadline_ns)?
+        let n = net.write_timeout(fd, frame[sent..frame.len], wait_ms)?
+        if n == 0 {
+            fail P9_ERR_CONNRESET
+        }
+        sent += n
+    }
+}
+
+struct Client {
+    fd: i32,
+    msize: u32,
+    next_tag: u16,
+    next_fid: u32,
+    root_fid: u32,
+}
+
+func clientNextTag(c: &mut Client) -> u16 {
+    let tag = c.next_tag
+    c.next_tag += 1
+    if c.next_tag == P9_NOTAG {
+        c.next_tag = 1
+    }
+    return tag
+}
+
+func clientNextFid(c: &mut Client) -> u32 {
+    let fid = c.next_fid
+    c.next_fid += 1
+    if c.next_fid == P9_NOFID {
+        c.next_fid = 1
+    }
+    return fid
+}
+
+func clientExchange(c: &mut Client, req: []u8, want_type: u8, mut resp_buf: []mut u8, timeout_ms: u32) -> !usize uses /net:rw, /clock:ro {
+    let req_hdr = ParseHeader(req)?
+    WriteFrame(c.fd, req, timeout_ms)?
+    let n = ReadFrame(c.fd, resp_buf, timeout_ms)?
+    let resp_hdr = ParseHeader(resp_buf[0..n])?
+    if resp_hdr.msg_type == P9_RLERROR {
+        let ecode = DecodeRlerror(resp_buf[0..n])?
+        if ecode == 0 {
+            fail P9_EIO as i32
+        }
+        fail ecode as i32
+    }
+    guard resp_hdr.msg_type == want_type && resp_hdr.tag == req_hdr.tag else {
+        fail P9_EINVAL as i32
+    }
+    return n
+}
+
+func ClientDial(addr: str, timeout_ms: u32) -> !Client uses /net:rw, /clock:ro {
+    var wait_ms = timeout_ms
+    if wait_ms == 0 {
+        wait_ms = 5000
+    }
+    let fd = net.dial_timeout(addr, wait_ms)?
+    return Client.{ fd: fd, msize: P9_DEFAULT_MSIZE, next_tag: 1, next_fid: 1, root_fid: P9_NOFID }
+}
+
+func ClientClose(c: &mut Client) uses /net:rw, /clock:ro {
+    if c.fd >= 0 {
+        net.close(c.fd)
+        c.fd = -1
+    }
+}
+
+func ClientHandshake(c: &mut Client, msize: u32, uname: []u8, aname: []u8, timeout_ms: u32) -> !P9Qid uses /net:rw, /clock:ro {
+    var req_buf: [P9_CLIENT_BUF_SIZE]u8
+    var resp_buf: [P9_CLIENT_BUF_SIZE]u8
+    let req_len = EncodeTversion(req_buf, P9_NOTAG, msize, P9_PROTO_9P2000L.bytes())?
+    let resp_len = clientExchange(c, req_buf[0..req_len], P9_RVERSION, resp_buf, timeout_ms)?
+    let ver = DecodeVersion(resp_buf[0..resp_len])?
+    let proto = VersionBytes(resp_buf[0..resp_len], &ver)
+    guard proto.as_str() == P9_PROTO_9P2000L && ver.msize >= 256 && ver.msize <= msize else {
+        fail P9_ERR_PROTONOSUPPORT
+    }
+    c.msize = ver.msize
+    let root_fid = clientNextFid(c)
+    let tag = clientNextTag(c)
+    let att_len = EncodeTattach(req_buf, tag, root_fid, P9_NOFID, uname, aname, 0)?
+    let att_resp_len = clientExchange(c, req_buf[0..att_len], P9_RATTACH, resp_buf, timeout_ms)?
+    let qid = DecodeRattach(resp_buf[0..att_resp_len])?
+    c.root_fid = root_fid
+    return qid
+}
+
+func ClientWalk(c: &mut Client, start_fid: u32, names: []str, timeout_ms: u32) -> !u32 uses /net:rw, /clock:ro {
+    guard names.len <= P9_MAX_WALK_NAMES else {
+        fail P9_EINVAL as i32
+    }
+    var req_buf: [P9_CLIENT_BUF_SIZE]u8
+    var resp_buf: [P9_CLIENT_BUF_SIZE]u8
+    let new_fid = clientNextFid(c)
+    let tag = clientNextTag(c)
+    let req_len = EncodeTwalk(req_buf, tag, start_fid, new_fid, names)?
+    let resp_len = clientExchange(c, req_buf[0..req_len], P9_RWALK, resp_buf, timeout_ms)?
+    let walk = DecodeRwalk(resp_buf[0..resp_len])?
+    guard walk.nwqid == names.len else {
+        fail P9_ENOENT as i32
+    }
+    return new_fid
+}
+
+func ClientOpen(c: &mut Client, fid: u32, mode: u32, timeout_ms: u32) -> !RlopenResp uses /net:rw, /clock:ro {
+    var req_buf: [64]u8
+    var resp_buf: [64]u8
+    let tag = clientNextTag(c)
+    let req_len = EncodeTlopen(req_buf, tag, fid, mode)?
+    let resp_len = clientExchange(c, req_buf[0..req_len], P9_RLOPEN, resp_buf, timeout_ms)?
+    return DecodeRlopen(resp_buf[0..resp_len])?
+}
+
+func ClientGetattr(c: &mut Client, fid: u32, mask: u64, timeout_ms: u32) -> !Attr uses /net:rw, /clock:ro {
+    var req_buf: [64]u8
+    var resp_buf: [256]u8
+    let tag = clientNextTag(c)
+    let req_len = EncodeTgetattr(req_buf, tag, fid, mask)?
+    let resp_len = clientExchange(c, req_buf[0..req_len], P9_RGETATTR, resp_buf, timeout_ms)?
+    return DecodeRgetattr(resp_buf[0..resp_len])?
+}
+
+func ClientRead(c: &mut Client, fid: u32, offset: u64, mut out: []mut u8, timeout_ms: u32) -> !usize uses /net:rw, /clock:ro {
+    if out.len == 0 {
+        return 0
+    }
+    var req_buf: [64]u8
+    var resp_buf: [P9_CLIENT_IO_SIZE]u8
+    var max_data = resp_buf.len - 11
+    if (c.msize as usize) > 11 && (c.msize as usize) - 11 < max_data {
+        max_data = (c.msize as usize) - 11
+    }
+    var want = out.len
+    if want > max_data {
+        want = max_data
+    }
+    let tag = clientNextTag(c)
+    let req_len = EncodeTread(req_buf, tag, fid, offset, want as u32)?
+    let resp_len = clientExchange(c, req_buf[0..req_len], P9_RREAD, resp_buf, timeout_ms)?
+    let data = DecodeRread(resp_buf[0..resp_len])?
+    guard data.len <= out.len else {
+        fail P9_ERR_MSGSIZE
+    }
+    for i in 0..data.len {
+        out[i] = data[i]
+    }
+    return data.len
+}
+
+func ClientWrite(c: &mut Client, fid: u32, offset: u64, data: []u8, timeout_ms: u32) -> !u32 uses /net:rw, /clock:ro {
+    var req_buf: [P9_CLIENT_IO_SIZE]u8
+    var resp_buf: [64]u8
+    var max_data = req_buf.len - 23
+    if (c.msize as usize) > 23 && (c.msize as usize) - 23 < max_data {
+        max_data = (c.msize as usize) - 23
+    }
+    var send_len = data.len
+    if send_len > max_data {
+        send_len = max_data
+    }
+    let tag = clientNextTag(c)
+    let req_len = EncodeTwrite(req_buf, tag, fid, offset, data[0..send_len])?
+    let resp_len = clientExchange(c, req_buf[0..req_len], P9_RWRITE, resp_buf, timeout_ms)?
+    return DecodeRwrite(resp_buf[0..resp_len])?
+}
+
+func ClientReaddir(c: &mut Client, fid: u32, offset: u64, mut out: []mut u8, timeout_ms: u32) -> !usize uses /net:rw, /clock:ro {
+    if out.len == 0 {
+        return 0
+    }
+    var req_buf: [64]u8
+    var resp_buf: [P9_CLIENT_IO_SIZE]u8
+    var max_data = resp_buf.len - 11
+    if (c.msize as usize) > 11 && (c.msize as usize) - 11 < max_data {
+        max_data = (c.msize as usize) - 11
+    }
+    var want = out.len
+    if want > max_data {
+        want = max_data
+    }
+    let tag = clientNextTag(c)
+    let req_len = EncodeTreaddir(req_buf, tag, fid, offset, want as u32)?
+    let resp_len = clientExchange(c, req_buf[0..req_len], P9_RREADDIR, resp_buf, timeout_ms)?
+    let data = DecodeRreaddir(resp_buf[0..resp_len])?
+    guard data.len <= out.len else {
+        fail P9_ERR_MSGSIZE
+    }
+    for i in 0..data.len {
+        out[i] = data[i]
+    }
+    return data.len
+}
+
+func ClientClunk(c: &mut Client, fid: u32, timeout_ms: u32) -> !void uses /net:rw, /clock:ro {
+    var req_buf: [32]u8
+    var resp_buf: [32]u8
+    let tag = clientNextTag(c)
+    let req_len = EncodeTclunk(req_buf, tag, fid)?
+    let _resp_len = clientExchange(c, req_buf[0..req_len], P9_RCLUNK, resp_buf, timeout_ms)?
+}
+
+func clientWalkPath(c: &mut Client, path: str, timeout_ms: u32) -> !u32 uses /net:rw, /clock:ro {
+    var cur = c.root_fid
+    var owned = false
+    var batch: [16]str
+    var batch_len: usize = 0
+    var i: usize = 0
+    while i <= path.len {
+        var seg_start = i
+        while i < path.len && path[i] != BYTE_SLASH {
+            i += 1
+        }
+        if i > seg_start {
+            let seg = str.slice(path, seg_start, i)
+            if seg != "." {
+                guard seg != ".." else {
+                    if owned {
+                        let _ig = ClientClunk(c, cur, timeout_ms)
+                    }
+                    fail P9_EINVAL as i32
+                }
+                batch[batch_len] = seg
+                batch_len += 1
+                if batch_len == P9_MAX_WALK_NAMES {
+                    let next_fid = ClientWalk(c, cur, batch[0..batch_len], timeout_ms)
+                    if owned {
+                        let _ig = ClientClunk(c, cur, timeout_ms)
+                    }
+                    cur = next_fid?
+                    owned = true
+                    batch_len = 0
+                }
+            }
+        }
+        i += 1
+    }
+    if batch_len > 0 || !owned {
+        let next_fid = ClientWalk(c, cur, batch[0..batch_len], timeout_ms)
+        if owned {
+            let _ig = ClientClunk(c, cur, timeout_ms)
+        }
+        cur = next_fid?
+    }
+    return cur
+}
+
+func ClientReadFile(c: &mut Client, path: str, mut out: []mut u8, timeout_ms: u32) -> !usize uses /net:rw, /clock:ro {
+    let fid = clientWalkPath(c, path, timeout_ms)?
+    defer {
+        let _ig = ClientClunk(c, fid, timeout_ms)
+    }
+    let _opened = ClientOpen(c, fid, P9_DOTL_RDONLY, timeout_ms)?
+    var total: usize = 0
+    while total < out.len {
+        let n = ClientRead(c, fid, total as u64, out[total..out.len], timeout_ms)?
+        if n == 0 {
+            break
+        }
+        total += n
+    }
+    return total
+}
+
+func ClientWriteFile(c: &mut Client, path: str, data: []u8, timeout_ms: u32) -> !usize uses /net:rw, /clock:ro {
+    let fid = clientWalkPath(c, path, timeout_ms)?
+    defer {
+        let _ig = ClientClunk(c, fid, timeout_ms)
+    }
+    let _opened = ClientOpen(c, fid, P9_DOTL_WRONLY | P9_DOTL_TRUNC, timeout_ms)?
+    var total: usize = 0
+    while total < data.len {
+        let wrote = ClientWrite(c, fid, total as u64, data[total..data.len], timeout_ms)? as usize
+        if wrote == 0 {
+            fail P9_EIO as i32
+        }
+        total += wrote
+    }
+    return total
 }

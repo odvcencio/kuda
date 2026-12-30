@@ -1,0 +1,1325 @@
+// Pure-Kuda TeX -> native HTML5 MathML compiler inside x.mdpp.
+//
+// Zero JS, zero Goja, zero heap allocation. Every emitted text node is
+// strictly HTML-escaped, output/recursion/steps are strictly bounded, and
+// unknown commands, unknown environments, unmatched delimiters, or unsafe
+// constructs fail closed with a clear error reason and line number.
+pkg x.mdpp
+
+var texSrc: []u8
+
+var texPos: usize
+
+var texEnd: usize
+
+var texLine: usize
+
+var texDepth: usize
+
+var texSteps: usize
+
+var texDisplay: bool
+
+// Last parsed atom metadata for script attachment (^, _, \limits, \nolimits).
+var texLastBigOp: bool
+
+var texLastLimitsDefault: bool
+
+var texVariant: u8
+
+const (
+    VarNone: u8 = 0
+    VarNormal: u8 = 1
+    VarBold: u8 = 2
+    VarItalic: u8 = 3
+    VarSans: u8 = 4
+    VarMono: u8 = 5
+    VarScript: u8 = 6
+    VarFraktur: u8 = 7
+    VarDoubleStruck: u8 = 8
+)
+
+// Render TeX math source into native HTML5 MathML written to out.
+// On error, Result.reason is non-empty and Result.size is 0 (fail-closed).
+func RenderMath(tex: []u8, display: bool, out: []mut u8) -> Result {
+    mdOut = out
+    mdSize = 0
+    mdReason = ""
+    mdReasonLine = 0
+    let r = mdRenderMathInto(tex, display, 1)
+    if r.err != 0 || mdReason != "" {
+        return Result.{ size: 0, reason: mdReason, line: mdReasonLine }
+    }
+    return Result.{ size: mdSize, reason: "", line: 0 }
+}
+
+func mdRenderMathInto(tex: []u8, display: bool, line: usize) -> !void {
+    let trimmed = mdTrim(tex)
+    if trimmed.len > MathInputLimit {
+        fail mdStop(line, "TeX expression exceeds 16384 bytes")
+    }
+    texSrc = trimmed
+    texPos = 0
+    texEnd = trimmed.len
+    texLine = line
+    texDepth = 0
+    texSteps = 0
+    texDisplay = display
+    texVariant = VarNone
+    if display {
+        mdPut(b"<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"block\">")
+    } else {
+        mdPut(b"<math xmlns=\"http://www.w3.org/1998/Math/MathML\">")
+    }
+    let _count = texParseSeq(0)?
+    if texPos < texEnd {
+        fail mdStop(texLine, "unexpected closing delimiter in TeX expression")
+    }
+    mdPut(b"</math>")
+    if mdReason != "" {
+        fail 1
+    }
+}
+
+func texStep() -> !void {
+    texSteps += 1
+    if texSteps > MathStepsLimit {
+        fail mdStop(texLine, "TeX expression exceeds step limit")
+    }
+}
+
+func texEnter() -> !void {
+    texDepth += 1
+    if texDepth > MathDepthLimit {
+        fail mdStop(texLine, "TeX nesting deeper than 32")
+    }
+}
+
+func texLeave() {
+    if texDepth > 0 {
+        texDepth -= 1
+    }
+}
+
+func texSkipSpace() {
+    while texPos < texEnd {
+        let c = texSrc[texPos]
+        if c == ByteSpace || c == ByteTab || c == ByteCR {
+            texPos += 1
+        } else if c == ByteNewline {
+            texLine += 1
+            texPos += 1
+        } else if c == BytePercent {
+            while texPos < texEnd && texSrc[texPos] != ByteNewline {
+                texPos += 1
+            }
+        } else {
+            break
+        }
+    }
+}
+
+// Check if remaining output buffer can fit n more bytes.
+func texNeedRoom(n: usize) -> !void {
+    if n > mdOut.len || mdSize > mdOut.len - n {
+        fail mdStop(texLine, "more MathML than there is room for")
+    }
+}
+
+// Reverse bytes in mdOut[from..to] in place.
+func texReverse(from: usize, to: usize) {
+    if to <= from + 1 {
+        return
+    }
+    var l = from
+    var r = to - 1
+    while l < r {
+        let tmp = mdOut[l]
+        mdOut[l] = mdOut[r]
+        mdOut[r] = tmp
+        l += 1
+        r -= 1
+    }
+}
+
+// Rotate mdOut[from..to] so mdOut[mid..to] moves before mdOut[from..mid].
+func texRotate(from: usize, mid: usize, to: usize) {
+    if mid <= from || mid >= to {
+        return
+    }
+    texReverse(from, mid)
+    texReverse(mid, to)
+    texReverse(from, to)
+}
+
+// Shift mdOut[from..end] right by delta bytes (caller ensures room).
+func texShiftRight(from: usize, end: usize, delta: usize) {
+    if delta == 0 || end <= from {
+        return
+    }
+    var i = end
+    while i > from {
+        i -= 1
+        mdOut[i + delta] = mdOut[i]
+    }
+}
+
+func texWriteVariantAttr(v: u8) {
+    if v == VarNormal {
+        mdPut(b" mathvariant=\"normal\"")
+    } else if v == VarBold {
+        mdPut(b" mathvariant=\"bold\"")
+    } else if v == VarItalic {
+        mdPut(b" mathvariant=\"italic\"")
+    } else if v == VarSans {
+        mdPut(b" mathvariant=\"sans-serif\"")
+    } else if v == VarMono {
+        mdPut(b" mathvariant=\"monospace\"")
+    } else if v == VarScript {
+        mdPut(b" mathvariant=\"script\"")
+    } else if v == VarFraktur {
+        mdPut(b" mathvariant=\"fraktur\"")
+    } else if v == VarDoubleStruck {
+        mdPut(b" mathvariant=\"double-struck\"")
+    }
+}
+
+// Stop modes for texParseSeq:
+// 0 = end of input
+// 1 = '}'
+// 2 = '\right'
+// 3 = '&', '\\', or '\end' (environment cell)
+// 4 = ']' (optional bracket arg)
+func texAtStop(stopMode: usize) -> bool {
+    if texPos >= texEnd {
+        return true
+    }
+    let c = texSrc[texPos]
+    if stopMode == 1 && c == ByteRBrace {
+        return true
+    }
+    if stopMode == 4 && c == ByteRBracket {
+        return true
+    }
+    if stopMode == 3 && (c == ByteAmp || c == ByteRBrace) {
+        return true
+    }
+    if c == ByteBackslash {
+        if stopMode == 2 && texMatchCmd("right") {
+            return true
+        }
+        if stopMode == 3 && (texMatchCmd("end") || (texPos + 1 < texEnd && texSrc[texPos + 1] == ByteBackslash)) {
+            return true
+        }
+    }
+    return false
+}
+
+// Return true if texSrc[texPos..] starts with \name not followed by an ASCII letter.
+func texMatchCmd(name: str) -> bool {
+    if texPos >= texEnd || texSrc[texPos] != ByteBackslash {
+        return false
+    }
+    let start = texPos + 1
+    if start + name.len > texEnd {
+        return false
+    }
+    for i in 0..name.len {
+        if texSrc[start + i] != name[i] {
+            return false
+        }
+    }
+    let after = start + name.len
+    if after < texEnd && mdLetter(texSrc[after]) {
+        return false
+    }
+    return true
+}
+
+// Parse a sequence of atoms, wrapping multiple atoms in <mrow>...</mrow>.
+func texParseSeq(stopMode: usize) -> !usize {
+    texEnter()?
+    defer texLeave()
+    let seqStart = mdSize
+    var atoms: usize = 0
+    while true {
+        texStep()?
+        texSkipSpace()
+        if texAtStop(stopMode) {
+            break
+        }
+        if texPos < texEnd && texSrc[texPos] == ByteRBrace {
+            break
+        }
+        texParseAtomWithScripts()?
+        atoms += 1
+    }
+    if atoms > 1 && stopMode != 0 {
+        let openTag = b"<mrow>"
+        let closeTag = b"</mrow>"
+        texNeedRoom(openTag.len + closeTag.len)?
+        let cur = mdSize
+        texShiftRight(seqStart, cur, openTag.len)
+        for i in 0..openTag.len {
+            mdOut[seqStart + i] = openTag[i]
+        }
+        mdSize = cur + openTag.len
+        mdPut(closeTag)
+    }
+    return atoms
+}
+
+// Parse a single required argument (either {group} or a single atom).
+func texParseArg() -> !void {
+    texSkipSpace()
+    if texPos >= texEnd {
+        fail mdStop(texLine, "missing argument in TeX command")
+    }
+    if texSrc[texPos] == ByteLBrace {
+        texPos += 1
+        let start = mdSize
+        let n = texParseSeq(1)?
+        texSkipSpace()
+        if texPos >= texEnd || texSrc[texPos] != ByteRBrace {
+            fail mdStop(texLine, "unclosed '{' in TeX expression")
+        }
+        texPos += 1
+        if n == 0 && mdSize == start {
+            mdPut(b"<mrow></mrow>")
+        }
+        return
+    }
+    let _atoms = texParseAtom()?
+}
+
+// Read raw characters inside { ... } (for \text, \begin{env}, \end{env}, \operatorname).
+func texReadRawBraceGroup() -> ![]u8 {
+    texSkipSpace()
+    if texPos >= texEnd || texSrc[texPos] != ByteLBrace {
+        fail mdStop(texLine, "expected '{' in TeX command")
+    }
+    texPos += 1
+    let start = texPos
+    var depth: usize = 1
+    while texPos < texEnd && depth > 0 {
+        texStep()?
+        let c = texSrc[texPos]
+        if c == ByteBackslash && texPos + 1 < texEnd {
+            texPos += 2
+            continue
+        }
+        if c == ByteLBrace {
+            depth += 1
+        } else if c == ByteRBrace {
+            depth -= 1
+            if depth == 0 {
+                let slice = texSrc[start..texPos]
+                texPos += 1
+                return slice
+            }
+        } else if c == ByteNewline {
+            texLine += 1
+        }
+        texPos += 1
+    }
+    fail mdStop(texLine, "unclosed '{' in TeX command")
+    return b""
+}
+
+// Parse one atom plus optional attached _sub, ^sup, ', \limits, \nolimits.
+func texParseAtomWithScripts() -> !void {
+    texLastBigOp = false
+    texLastLimitsDefault = false
+    let baseStart = mdSize
+    let ok = texParseAtom()?
+    if !ok {
+        return
+    }
+    let isBig = texLastBigOp
+    let limDefault = texLastLimitsDefault
+    let baseEnd = mdSize
+    var hasSub = false
+    var hasSup = false
+    var subFirst = false
+    var subStart: usize = 0
+    var subEnd: usize = 0
+    var supStart: usize = 0
+    var supEnd: usize = 0
+    // 0 = auto, 1 = force \limits, 2 = force \nolimits
+    var limitsMode: u8 = 0
+    while true {
+        texStep()?
+        texSkipSpace()
+        if texPos >= texEnd {
+            break
+        }
+        let c = texSrc[texPos]
+        if c == ByteBackslash {
+            if texMatchCmd("limits") {
+                texPos += 7
+                limitsMode = 1
+                continue
+            }
+            if texMatchCmd("nolimits") {
+                texPos += 9
+                limitsMode = 2
+                continue
+            }
+            break
+        }
+        if c == ByteApostrophe {
+            if hasSup {
+                fail mdStop(texLine, "duplicate superscript in TeX expression")
+            }
+            var primes: usize = 0
+            while texPos < texEnd && texSrc[texPos] == ByteApostrophe {
+                primes += 1
+                texPos += 1
+            }
+            hasSup = true
+            supStart = mdSize
+            mdPut(b"<mo>")
+            if primes == 1 {
+                mdPut(b"&#x2032;")
+            } else if primes == 2 {
+                mdPut(b"&#x2033;")
+            } else {
+                for _p in 0..primes {
+                    mdPut(b"&#x2032;")
+                }
+            }
+            mdPut(b"</mo>")
+            supEnd = mdSize
+            continue
+        }
+        if c == ByteUnderscore {
+            if hasSub {
+                fail mdStop(texLine, "duplicate subscript in TeX expression")
+            }
+            texPos += 1
+            if !hasSup {
+                subFirst = true
+            }
+            hasSub = true
+            subStart = mdSize
+            texParseArg()?
+            subEnd = mdSize
+            continue
+        }
+        if c == ByteCaret {
+            if hasSup {
+                fail mdStop(texLine, "duplicate superscript in TeX expression")
+            }
+            texPos += 1
+            hasSup = true
+            supStart = mdSize
+            texParseArg()?
+            supEnd = mdSize
+            continue
+        }
+        break
+    }
+    if !hasSub && !hasSup {
+        return
+    }
+    // In MathML, <msubsup>/<msub>/<msup> always order children as base, sub, sup.
+    if hasSub && hasSup && !subFirst {
+        texRotate(supStart, subStart, subEnd)
+    }
+    let useUnderOver = isBig && (limitsMode == 1 || (limitsMode == 0 && limDefault && texDisplay))
+    var openTag: []u8 = b"<msup>"
+    var closeTag: []u8 = b"</msup>"
+    if hasSub && hasSup {
+        if useUnderOver {
+            openTag = b"<munderover>"
+            closeTag = b"</munderover>"
+        } else {
+            openTag = b"<msubsup>"
+            closeTag = b"</msubsup>"
+        }
+    } else if hasSub {
+        if useUnderOver {
+            openTag = b"<munder>"
+            closeTag = b"</munder>"
+        } else {
+            openTag = b"<msub>"
+            closeTag = b"</msub>"
+        }
+    } else if useUnderOver {
+        openTag = b"<mover>"
+        closeTag = b"</mover>"
+    }
+    texNeedRoom(openTag.len + closeTag.len)?
+    let cur = mdSize
+    texShiftRight(baseStart, cur, openTag.len)
+    for i in 0..openTag.len {
+        mdOut[baseStart + i] = openTag[i]
+    }
+    mdSize = cur + openTag.len
+    mdPut(closeTag)
+    let _unused = baseEnd
+}
+
+// Parse a single base atom. Returns false if nothing was emitted (e.g. \relax).
+func texParseAtom() -> !bool {
+    texStep()?
+    texSkipSpace()
+    if texPos >= texEnd {
+        return false
+    }
+    let c = texSrc[texPos]
+    if c == ByteLBrace {
+        texPos += 1
+        let start = mdSize
+        let n = texParseSeq(1)?
+        texSkipSpace()
+        if texPos >= texEnd || texSrc[texPos] != ByteRBrace {
+            fail mdStop(texLine, "unclosed '{' in TeX expression")
+        }
+        texPos += 1
+        if n == 0 && mdSize == start {
+            mdPut(b"<mrow></mrow>")
+        }
+        return true
+    }
+    if c == ByteBackslash {
+        return texParseCommand()?
+    }
+    if c == ByteRBrace || c == ByteAmp {
+        fail mdStop(texLine, "unexpected delimiter in TeX expression")
+    }
+    if c == ByteCaret || c == ByteUnderscore {
+        fail mdStop(texLine, "missing base for TeX subscript or superscript")
+    }
+    if mdDigit(c) {
+        let start = texPos
+        while texPos < texEnd && mdDigit(texSrc[texPos]) {
+            texPos += 1
+        }
+        if texPos + 1 < texEnd && texSrc[texPos] == ByteDot && mdDigit(texSrc[texPos + 1]) {
+            texPos += 1
+            while texPos < texEnd && mdDigit(texSrc[texPos]) {
+                texPos += 1
+            }
+        }
+        mdPut(b"<mn")
+        texWriteVariantAttr(texVariant)
+        mdByte(ByteGT)
+        mdEscape(texSrc[start..texPos])
+        mdPut(b"</mn>")
+        return true
+    }
+    if mdLetter(c) {
+        texPos += 1
+        mdPut(b"<mi")
+        texWriteVariantAttr(texVariant)
+        mdByte(ByteGT)
+        mdByte(c)
+        mdPut(b"</mi>")
+        return true
+    }
+    // Non-ASCII UTF-8 character passed through safely.
+    if c >= 0x80 {
+        let w = mdWidth(texSrc, texPos)
+        if w == 0 {
+            fail mdStop(texLine, "invalid UTF-8 byte in TeX expression")
+        }
+        mdPut(b"<mi")
+        texWriteVariantAttr(texVariant)
+        mdByte(ByteGT)
+        mdPut(texSrc[texPos..texPos + w])
+        mdPut(b"</mi>")
+        texPos += w
+        return true
+    }
+    // Single ASCII operator or punctuation.
+    texPos += 1
+    mdPut(b"<mo>")
+    if c == ByteDash {
+        mdPut(b"&#x2212;")
+    } else if c == ByteApostrophe {
+        mdPut(b"&#x2032;")
+    } else {
+        mdEscapeByte(c)
+    }
+    mdPut(b"</mo>")
+    return true
+}
+
+func texParseCommand() -> !bool {
+    texPos += 1
+    if texPos >= texEnd {
+        fail mdStop(texLine, "trailing backslash in TeX expression")
+    }
+    let c = texSrc[texPos]
+    // Single-character escaped symbols and spacing commands.
+    if !mdLetter(c) {
+        texPos += 1
+        if c == ByteComma {
+            mdPut(b"<mspace width=\"0.17em\"/>")
+        } else if c == ByteColon {
+            mdPut(b"<mspace width=\"0.22em\"/>")
+        } else if c == ByteSemi {
+            mdPut(b"<mspace width=\"0.28em\"/>")
+        } else if c == ByteBang {
+            mdPut(b"<mspace width=\"-0.17em\"/>")
+        } else if c == ByteSpace {
+            mdPut(b"<mspace width=\"0.33em\"/>")
+        } else if c == ByteLBrace {
+            mdPut(b"<mo>{</mo>")
+        } else if c == ByteRBrace {
+            mdPut(b"<mo>}</mo>")
+        } else if c == BytePipe {
+            mdPut(b"<mo>&#x2016;</mo>")
+        } else if c == BytePercent {
+            mdPut(b"<mo>%</mo>")
+        } else if c == ByteDollar {
+            mdPut(b"<mo>$</mo>")
+        } else if c == ByteAmp {
+            mdPut(b"<mo>&amp;</mo>")
+        } else if c == ByteUnderscore {
+            mdPut(b"<mo>_</mo>")
+        } else if c == ByteHash {
+            mdPut(b"<mo>#</mo>")
+        } else if c == ByteBackslash {
+            mdPut(b"<mspace linebreak=\"newline\"/>")
+        } else {
+            fail mdStop(texLine, "unknown TeX symbol command")
+        }
+        return true
+    }
+    let start = texPos
+    while texPos < texEnd && mdLetter(texSrc[texPos]) {
+        texPos += 1
+    }
+    let cmd = texSrc[start..texPos].as_str()
+    return texDispatchCmd(cmd)?
+}
+
+func texEmitVariantGroup(v: u8) -> !bool {
+    let prev = texVariant
+    texVariant = v
+    defer {
+        texVariant = prev
+    }
+    texParseArg()?
+    return true
+}
+
+func texEmitAccent(glyph: []u8, under: bool) -> !bool {
+    if under {
+        mdPut(b"<munder accentunder=\"true\">")
+    } else {
+        mdPut(b"<mover accent=\"true\">")
+    }
+    texParseArg()?
+    mdPut(b"<mo>")
+    mdPut(glyph)
+    mdPut(b"</mo>")
+    if under {
+        mdPut(b"</munder>")
+    } else {
+        mdPut(b"</mover>")
+    }
+    return true
+}
+
+func texReadDelim() -> ![]u8 {
+    texSkipSpace()
+    if texPos >= texEnd {
+        fail mdStop(texLine, "missing delimiter in TeX \\left or \\right")
+    }
+    let c = texSrc[texPos]
+    if c == ByteBackslash {
+        texPos += 1
+        if texPos >= texEnd {
+            fail mdStop(texLine, "incomplete delimiter command in TeX")
+        }
+        let d = texSrc[texPos]
+        if d == ByteLBrace {
+            texPos += 1
+            return b"{"
+        }
+        if d == ByteRBrace {
+            texPos += 1
+            return b"}"
+        }
+        if d == BytePipe {
+            texPos += 1
+            return b"&#x2016;"
+        }
+        let start = texPos
+        while texPos < texEnd && mdLetter(texSrc[texPos]) {
+            texPos += 1
+        }
+        let name = texSrc[start..texPos].as_str()
+        let res: []u8 = match name {
+            "langle" => b"&#x27E8;",
+            "rangle" => b"&#x27E9;",
+            "lfloor" => b"&#x230A;",
+            "rfloor" => b"&#x230B;",
+            "lceil" => b"&#x2308;",
+            "rceil" => b"&#x2309;",
+            "vert" => b"|",
+            "Vert" | "lVert" | "rVert" => b"&#x2016;",
+            "lbrace" => b"{",
+            "rbrace" => b"}",
+            "lbrack" => b"[",
+            "rbrack" => b"]",
+            "backslash" => b"\\",
+            "uparrow" => b"&#x2191;",
+            "downarrow" => b"&#x2193;",
+            _ => b"?",
+        }
+        if res.len == 1 && res[0] == ByteQuestion {
+            fail mdStop(texLine, "unsupported TeX delimiter")
+        }
+        return res
+    }
+    texPos += 1
+    if c == ByteLParen {
+        return b"("
+    }
+    if c == ByteRParen {
+        return b")"
+    }
+    if c == ByteLBracket {
+        return b"["
+    }
+    if c == ByteRBracket {
+        return b"]"
+    }
+    if c == BytePipe {
+        return b"|"
+    }
+    if c == ByteSlash {
+        return b"/"
+    }
+    if c == ByteDot {
+        return b""
+    }
+    fail mdStop(texLine, "unsupported TeX delimiter")
+    return b""
+}
+
+func texEmitText(raw: []u8, tag: []u8) {
+    mdPut(b"<")
+    mdPut(tag)
+    mdPut(b">")
+    var i: usize = 0
+    while i < raw.len {
+        if raw[i] == ByteBackslash && i + 1 < raw.len {
+            let next = raw[i + 1]
+            if next == ByteSpace || next == ByteLBrace || next == ByteRBrace || next == BytePercent || next == ByteDollar || next == ByteAmp || next == ByteUnderscore || next == ByteHash || next == ByteBackslash {
+                mdEscapeByte(next)
+                i += 2
+                continue
+            }
+        }
+        mdEscapeByte(raw[i])
+        i += 1
+    }
+    mdPut(b"</")
+    mdPut(tag)
+    mdPut(b">")
+}
+
+func texParseEnv() -> !bool {
+    texEnter()?
+    defer texLeave()
+    let envRaw = texReadRawBraceGroup()?
+    let env = mdTrim(envRaw).as_str()
+    var openDelim: []u8 = b""
+    var closeDelim: []u8 = b""
+    var colAlign: []u8 = b""
+    if env == "matrix" {
+        openDelim = b""
+    } else if env == "pmatrix" {
+        openDelim = b"("
+        closeDelim = b")"
+    } else if env == "bmatrix" {
+        openDelim = b"["
+        closeDelim = b"]"
+    } else if env == "Bmatrix" {
+        openDelim = b"{"
+        closeDelim = b"}"
+    } else if env == "vmatrix" {
+        openDelim = b"|"
+        closeDelim = b"|"
+    } else if env == "Vmatrix" {
+        openDelim = b"&#x2016;"
+        closeDelim = b"&#x2016;"
+    } else if env == "cases" {
+        openDelim = b"{"
+        closeDelim = b""
+        colAlign = b" columnalign=\"left\""
+    } else if env == "aligned" || env == "align" || env == "align*" {
+        colAlign = b" columnalign=\"right left\""
+    } else if env == "gathered" || env == "gather" || env == "gather*" {
+        colAlign = b""
+    } else if env == "array" {
+        // Consume column spec group e.g. {lcc}, validate strictly.
+        let spec = texReadRawBraceGroup()?
+        for ch in spec {
+            if ch != 108 && ch != 99 && ch != 114 && ch != BytePipe && !mdSpace(ch) {
+                fail mdStop(texLine, "unsupported column specifier in TeX array")
+            }
+        }
+    } else {
+        fail mdStop(texLine, "unsupported TeX environment")
+    }
+    if openDelim.len > 0 || closeDelim.len > 0 {
+        mdPut(b"<mrow>")
+    }
+    if openDelim.len > 0 {
+        mdPut(b"<mo stretchy=\"true\">")
+        mdPut(openDelim)
+        mdPut(b"</mo>")
+    }
+    mdPut(b"<mtable")
+    mdPut(colAlign)
+    mdPut(b">")
+    while true {
+        texStep()?
+        texSkipSpace()
+        if texPos >= texEnd {
+            fail mdStop(texLine, "unclosed TeX environment (missing \\end)")
+        }
+        if texMatchCmd("end") {
+            break
+        }
+        mdPut(b"<mtr>")
+        while true {
+            texStep()?
+            mdPut(b"<mtd>")
+            let _n = texParseSeq(3)?
+            mdPut(b"</mtd>")
+            texSkipSpace()
+            if texPos < texEnd && texSrc[texPos] == ByteAmp {
+                texPos += 1
+                continue
+            }
+            break
+        }
+        mdPut(b"</mtr>")
+        texSkipSpace()
+        if texPos + 1 < texEnd && texSrc[texPos] == ByteBackslash && texSrc[texPos + 1] == ByteBackslash {
+            texPos += 2
+            // Optional row spacing [len] ignored safely if simple numeric.
+            texSkipSpace()
+            if texPos < texEnd && texSrc[texPos] == ByteLBracket {
+                var k = texPos + 1
+                while k < texEnd && texSrc[k] != ByteRBracket && texSrc[k] != ByteNewline {
+                    k += 1
+                }
+                if k < texEnd && texSrc[k] == ByteRBracket {
+                    texPos = k + 1
+                }
+            }
+            continue
+        }
+        if texMatchCmd("end") {
+            break
+        }
+        fail mdStop(texLine, "expected '\\\\' or \\end in TeX environment")
+    }
+    // Consume \end{env} and verify matching name.
+    texPos += 4
+    let endRaw = texReadRawBraceGroup()?
+    if mdTrim(endRaw).as_str() != env {
+        fail mdStop(texLine, "mismatched \\end environment in TeX")
+    }
+    mdPut(b"</mtable>")
+    if closeDelim.len > 0 {
+        mdPut(b"<mo stretchy=\"true\">")
+        mdPut(closeDelim)
+        mdPut(b"</mo>")
+    }
+    if openDelim.len > 0 || closeDelim.len > 0 {
+        mdPut(b"</mrow>")
+    }
+    return true
+}
+
+func texDispatchCmd(cmd: str) -> !bool {
+    // Structural commands
+    if cmd == "frac" || cmd == "dfrac" || cmd == "tfrac" {
+        if cmd == "dfrac" {
+            mdPut(b"<mstyle displaystyle=\"true\">")
+        } else if cmd == "tfrac" {
+            mdPut(b"<mstyle displaystyle=\"false\">")
+        }
+        mdPut(b"<mfrac>")
+        texParseArg()?
+        texParseArg()?
+        mdPut(b"</mfrac>")
+        if cmd == "dfrac" || cmd == "tfrac" {
+            mdPut(b"</mstyle>")
+        }
+        return true
+    }
+    if cmd == "binom" {
+        mdPut(b"<mrow><mo>(</mo><mfrac linethickness=\"0\">")
+        texParseArg()?
+        texParseArg()?
+        mdPut(b"</mfrac><mo>)</mo></mrow>")
+        return true
+    }
+    if cmd == "sqrt" {
+        texSkipSpace()
+        if texPos < texEnd && texSrc[texPos] == ByteLBracket {
+            texPos += 1
+            // MathML <mroot> takes base first, index second.
+            let idxStart = mdSize
+            let _idxN = texParseSeq(4)?
+            texSkipSpace()
+            if texPos >= texEnd || texSrc[texPos] != ByteRBracket {
+                fail mdStop(texLine, "unclosed '[' in TeX \\sqrt")
+            }
+            texPos += 1
+            let idxEnd = mdSize
+            let baseStart = idxEnd
+            texParseArg()?
+            let baseEnd = mdSize
+            texRotate(idxStart, baseStart, baseEnd)
+            texNeedRoom(b"<mroot></mroot>".len)?
+            let cur = mdSize
+            texShiftRight(idxStart, cur, 7)
+            let open = b"<mroot>"
+            for i in 0..7 {
+                mdOut[idxStart + i] = open[i]
+            }
+            mdSize = cur + 7
+            mdPut(b"</mroot>")
+            return true
+        }
+        mdPut(b"<msqrt>")
+        texParseArg()?
+        mdPut(b"</msqrt>")
+        return true
+    }
+    if cmd == "left" {
+        let open = texReadDelim()?
+        mdPut(b"<mrow>")
+        if open.len > 0 {
+            mdPut(b"<mo stretchy=\"true\">")
+            mdPut(open)
+            mdPut(b"</mo>")
+        }
+        let _n = texParseSeq(2)?
+        if !texMatchCmd("right") {
+            fail mdStop(texLine, "missing \\right for TeX \\left")
+        }
+        texPos += 6
+        let close = texReadDelim()?
+        if close.len > 0 {
+            mdPut(b"<mo stretchy=\"true\">")
+            mdPut(close)
+            mdPut(b"</mo>")
+        }
+        mdPut(b"</mrow>")
+        return true
+    }
+    if cmd == "right" {
+        fail mdStop(texLine, "unexpected \\right without matching \\left")
+    }
+    if cmd == "begin" {
+        return texParseEnv()?
+    }
+    if cmd == "end" {
+        fail mdStop(texLine, "unexpected \\end without matching \\begin")
+    }
+    if cmd == "text" || cmd == "textrm" || cmd == "textup" || cmd == "mbox" {
+        let raw = texReadRawBraceGroup()?
+        texEmitText(raw, b"mtext")
+        return true
+    }
+    if cmd == "operatorname" {
+        let raw = texReadRawBraceGroup()?
+        mdPut(b"<mi mathvariant=\"normal\">")
+        mdEscape(mdTrim(raw))
+        mdPut(b"</mi>")
+        return true
+    }
+    if cmd == "cancel" {
+        mdPut(b"<menclose notation=\"updiagonalstrike\">")
+        texParseArg()?
+        mdPut(b"</menclose>")
+        return true
+    }
+    // Font styles
+    if cmd == "mathrm" {
+        return texEmitVariantGroup(VarNormal)?
+    }
+    if cmd == "mathbf" || cmd == "boldsymbol" || cmd == "bm" {
+        return texEmitVariantGroup(VarBold)?
+    }
+    if cmd == "mathit" {
+        return texEmitVariantGroup(VarItalic)?
+    }
+    if cmd == "mathsf" {
+        return texEmitVariantGroup(VarSans)?
+    }
+    if cmd == "mathtt" {
+        return texEmitVariantGroup(VarMono)?
+    }
+    if cmd == "mathcal" {
+        return texEmitVariantGroup(VarScript)?
+    }
+    if cmd == "mathfrak" {
+        return texEmitVariantGroup(VarFraktur)?
+    }
+    if cmd == "mathbb" {
+        return texEmitVariantGroup(VarDoubleStruck)?
+    }
+    // Accents
+    if cmd == "hat" || cmd == "widehat" {
+        return texEmitAccent(b"&#x02C6;", false)?
+    }
+    if cmd == "bar" || cmd == "overline" {
+        return texEmitAccent(b"&#x203E;", false)?
+    }
+    if cmd == "underline" {
+        return texEmitAccent(b"_", true)?
+    }
+    if cmd == "vec" {
+        return texEmitAccent(b"&#x2192;", false)?
+    }
+    if cmd == "tilde" || cmd == "widetilde" {
+        return texEmitAccent(b"&#x02DC;", false)?
+    }
+    if cmd == "dot" {
+        return texEmitAccent(b"&#x02D9;", false)?
+    }
+    if cmd == "ddot" {
+        return texEmitAccent(b"&#x00A8;", false)?
+    }
+    if cmd == "dddot" {
+        return texEmitAccent(b"&#x20DB;", false)?
+    }
+    if cmd == "quad" {
+        mdPut(b"<mspace width=\"1em\"/>")
+        return true
+    }
+    if cmd == "qquad" {
+        mdPut(b"<mspace width=\"2em\"/>")
+        return true
+    }
+    if cmd == "displaystyle" || cmd == "textstyle" || cmd == "scriptstyle" || cmd == "relax" {
+        return false
+    }
+    // Big operators (default under/over in display mode)
+    let bigOp = texBigOpGlyph(cmd)
+    if bigOp.len > 0 {
+        texLastBigOp = true
+        texLastLimitsDefault = true
+        mdPut(b"<mo>")
+        mdPut(bigOp)
+        mdPut(b"</mo>")
+        return true
+    }
+    // Integrals (side scripts by default; \limits switches to under/over)
+    let intOp = texIntegralGlyph(cmd)
+    if intOp.len > 0 {
+        texLastBigOp = true
+        texLastLimitsDefault = false
+        mdPut(b"<mo>")
+        mdPut(intOp)
+        mdPut(b"</mo>")
+        return true
+    }
+    // Limit-like named operators
+    let limName = texLimitOpName(cmd)
+    if limName.len > 0 {
+        texLastBigOp = true
+        texLastLimitsDefault = true
+        mdPut(b"<mo>")
+        mdPut(limName)
+        mdPut(b"</mo>")
+        return true
+    }
+    // Named math functions
+    let fnName = texNamedFunc(cmd)
+    if fnName.len > 0 {
+        mdPut(b"<mi mathvariant=\"normal\">")
+        mdPut(fnName)
+        mdPut(b"</mi>")
+        return true
+    }
+    // Greek letters & math identifiers
+    let ident = texGreekOrIdent(cmd)
+    if ident.len > 0 {
+        mdPut(b"<mi")
+        texWriteVariantAttr(texVariant)
+        mdByte(ByteGT)
+        mdPut(ident)
+        mdPut(b"</mi>")
+        return true
+    }
+    // Relations, arrows, operators, symbols
+    let sym = texSymbolGlyph(cmd)
+    if sym.len > 0 {
+        mdPut(b"<mo>")
+        mdPut(sym)
+        mdPut(b"</mo>")
+        return true
+    }
+    fail mdStop(texLine, "unknown TeX command")
+    return false
+}
+
+func texBigOpGlyph(cmd: str) -> []u8 {
+    return match cmd {
+        "sum" => b"&#x2211;",
+        "prod" => b"&#x220F;",
+        "coprod" => b"&#x2210;",
+        "bigcup" => b"&#x22C3;",
+        "bigcap" => b"&#x22C2;",
+        "bigoplus" => b"&#x2A01;",
+        "bigotimes" => b"&#x2A02;",
+        "bigvee" => b"&#x22C1;",
+        "bigwedge" => b"&#x22C0;",
+        _ => b"",
+    }
+}
+
+func texIntegralGlyph(cmd: str) -> []u8 {
+    return match cmd {
+        "int" => b"&#x222B;",
+        "iint" => b"&#x222C;",
+        "iiint" => b"&#x222D;",
+        "oint" => b"&#x222E;",
+        _ => b"",
+    }
+}
+
+func texLimitOpName(cmd: str) -> []u8 {
+    return match cmd {
+        "lim" => b"lim",
+        "limsup" => b"lim sup",
+        "liminf" => b"lim inf",
+        "sup" => b"sup",
+        "inf" => b"inf",
+        "max" => b"max",
+        "min" => b"min",
+        "arg" => b"arg",
+        "argmax" => b"arg max",
+        "argmin" => b"arg min",
+        "det" => b"det",
+        _ => b"",
+    }
+}
+
+func texNamedFunc(cmd: str) -> []u8 {
+    return match cmd {
+        "sin" => b"sin",
+        "cos" => b"cos",
+        "tan" => b"tan",
+        "cot" => b"cot",
+        "sec" => b"sec",
+        "csc" => b"csc",
+        "arcsin" => b"arcsin",
+        "arccos" => b"arccos",
+        "arctan" => b"arctan",
+        "sinh" => b"sinh",
+        "cosh" => b"cosh",
+        "tanh" => b"tanh",
+        "log" => b"log",
+        "ln" => b"ln",
+        "lg" => b"lg",
+        "exp" => b"exp",
+        "dim" => b"dim",
+        "ker" => b"ker",
+        "deg" => b"deg",
+        "gcd" => b"gcd",
+        "lcm" => b"lcm",
+        "Pr" => b"Pr",
+        "mod" | "bmod" => b"mod",
+        "rank" => b"rank",
+        "tr" => b"tr",
+        "diag" => b"diag",
+        "sign" | "sgn" => b"sgn",
+        "Re" => b"&#x211C;",
+        "Im" => b"&#x2111;",
+        _ => b"",
+    }
+}
+
+func texGreekOrIdent(cmd: str) -> []u8 {
+    return match cmd {
+        "alpha" => b"&#x03B1;",
+        "beta" => b"&#x03B2;",
+        "gamma" => b"&#x03B3;",
+        "delta" => b"&#x03B4;",
+        "epsilon" => b"&#x03F5;",
+        "varepsilon" => b"&#x03B5;",
+        "zeta" => b"&#x03B6;",
+        "eta" => b"&#x03B7;",
+        "theta" => b"&#x03B8;",
+        "vartheta" => b"&#x03D1;",
+        "iota" => b"&#x03B9;",
+        "kappa" => b"&#x03BA;",
+        "lambda" => b"&#x03BB;",
+        "mu" => b"&#x03BC;",
+        "nu" => b"&#x03BD;",
+        "xi" => b"&#x03BE;",
+        "omicron" => b"&#x03BF;",
+        "pi" => b"&#x03C0;",
+        "varpi" => b"&#x03D6;",
+        "rho" => b"&#x03C1;",
+        "varrho" => b"&#x03F1;",
+        "sigma" => b"&#x03C3;",
+        "varsigma" => b"&#x03C2;",
+        "tau" => b"&#x03C4;",
+        "upsilon" => b"&#x03C5;",
+        "phi" => b"&#x03D5;",
+        "varphi" => b"&#x03C6;",
+        "chi" => b"&#x03C7;",
+        "psi" => b"&#x03C8;",
+        "omega" => b"&#x03C9;",
+        "Alpha" => b"&#x0391;",
+        "Beta" => b"&#x0392;",
+        "Gamma" => b"&#x0393;",
+        "Delta" => b"&#x0394;",
+        "Epsilon" => b"&#x0395;",
+        "Zeta" => b"&#x0396;",
+        "Eta" => b"&#x0397;",
+        "Theta" => b"&#x0398;",
+        "Iota" => b"&#x0399;",
+        "Kappa" => b"&#x039A;",
+        "Lambda" => b"&#x039B;",
+        "Mu" => b"&#x039C;",
+        "Nu" => b"&#x039D;",
+        "Xi" => b"&#x039E;",
+        "Omicron" => b"&#x039F;",
+        "Pi" => b"&#x03A0;",
+        "Rho" => b"&#x03A1;",
+        "Sigma" => b"&#x03A3;",
+        "Tau" => b"&#x03A4;",
+        "Upsilon" => b"&#x03A5;",
+        "Phi" => b"&#x03A6;",
+        "Chi" => b"&#x03A7;",
+        "Psi" => b"&#x03A8;",
+        "Omega" => b"&#x03A9;",
+        "infty" => b"&#x221E;",
+        "emptyset" | "varnothing" => b"&#x2205;",
+        "hbar" => b"&#x210F;",
+        "ell" => b"&#x2113;",
+        "wp" => b"&#x2118;",
+        "aleph" => b"&#x2135;",
+        _ => b"",
+    }
+}
+
+func texSymbolGlyph(cmd: str) -> []u8 {
+    return match cmd {
+        "le" | "leq" => b"&#x2264;",
+        "ge" | "geq" => b"&#x2265;",
+        "ne" | "neq" => b"&#x2260;",
+        "approx" => b"&#x2248;",
+        "equiv" => b"&#x2261;",
+        "sim" => b"&#x223C;",
+        "simeq" => b"&#x2243;",
+        "cong" => b"&#x2245;",
+        "propto" => b"&#x221D;",
+        "ll" => b"&#x226A;",
+        "gg" => b"&#x226B;",
+        "prec" => b"&#x227A;",
+        "succ" => b"&#x227B;",
+        "preceq" => b"&#x2AAF;",
+        "succeq" => b"&#x2AB0;",
+        "perp" | "bot" => b"&#x22A5;",
+        "top" => b"&#x22A4;",
+        "parallel" => b"&#x2225;",
+        "mid" => b"&#x2223;",
+        "nmid" => b"&#x2224;",
+        "in" => b"&#x2208;",
+        "notin" => b"&#x2209;",
+        "ni" => b"&#x220B;",
+        "subset" => b"&#x2282;",
+        "supset" => b"&#x2283;",
+        "subseteq" => b"&#x2286;",
+        "supseteq" => b"&#x2287;",
+        "nsubseteq" => b"&#x2288;",
+        "subsetneq" => b"&#x228A;",
+        "triangleq" => b"&#x225C;",
+        "doteq" => b"&#x2250;",
+        "models" => b"&#x22A8;",
+        "vdash" => b"&#x22A2;",
+        "dashv" => b"&#x22A3;",
+        "to" | "rightarrow" => b"&#x2192;",
+        "leftarrow" | "gets" => b"&#x2190;",
+        "leftrightarrow" => b"&#x2194;",
+        "Rightarrow" | "implies" => b"&#x21D2;",
+        "Leftarrow" => b"&#x21D0;",
+        "Leftrightarrow" | "iff" => b"&#x21D4;",
+        "mapsto" => b"&#x21A6;",
+        "longmapsto" => b"&#x27FC;",
+        "longrightarrow" => b"&#x27F6;",
+        "longleftarrow" => b"&#x27F5;",
+        "Longrightarrow" => b"&#x27F9;",
+        "Longleftarrow" => b"&#x27F8;",
+        "Longleftrightarrow" => b"&#x27FA;",
+        "uparrow" => b"&#x2191;",
+        "downarrow" => b"&#x2193;",
+        "updownarrow" => b"&#x2195;",
+        "Uparrow" => b"&#x21D1;",
+        "Downarrow" => b"&#x21D3;",
+        "nearrow" => b"&#x2197;",
+        "searrow" => b"&#x2198;",
+        "swarrow" => b"&#x2199;",
+        "nwarrow" => b"&#x2196;",
+        "hookrightarrow" => b"&#x21AA;",
+        "hookleftarrow" => b"&#x21A9;",
+        "times" => b"&#x00D7;",
+        "div" => b"&#x00F7;",
+        "cdot" => b"&#x22C5;",
+        "cdots" => b"&#x22EF;",
+        "ldots" | "dots" => b"&#x2026;",
+        "vdots" => b"&#x22EE;",
+        "ddots" => b"&#x22F1;",
+        "pm" => b"&#x00B1;",
+        "mp" => b"&#x2213;",
+        "oplus" => b"&#x2295;",
+        "ominus" => b"&#x2296;",
+        "otimes" => b"&#x2297;",
+        "odot" => b"&#x2299;",
+        "cup" => b"&#x222A;",
+        "cap" => b"&#x2229;",
+        "setminus" => b"&#x2216;",
+        "land" | "wedge" => b"&#x2227;",
+        "lor" | "vee" => b"&#x2228;",
+        "neg" | "lnot" => b"&#x00AC;",
+        "forall" => b"&#x2200;",
+        "exists" => b"&#x2203;",
+        "nexists" => b"&#x2204;",
+        "partial" => b"&#x2202;",
+        "nabla" => b"&#x2207;",
+        "circ" | "degree" => b"&#x2218;",
+        "bullet" => b"&#x2022;",
+        "star" => b"&#x22C6;",
+        "ast" => b"&#x2217;",
+        "dagger" => b"&#x2020;",
+        "ddagger" => b"&#x2021;",
+        "angle" => b"&#x2220;",
+        "triangle" => b"&#x25B3;",
+        "square" => b"&#x25A1;",
+        "diamond" => b"&#x22C4;",
+        "prime" => b"&#x2032;",
+        "surd" => b"&#x221A;",
+        "colon" => b":",
+        "therefore" => b"&#x2234;",
+        "because" => b"&#x2235;",
+        "lfloor" => b"&#x230A;",
+        "rfloor" => b"&#x230B;",
+        "lceil" => b"&#x2308;",
+        "rceil" => b"&#x2309;",
+        "langle" => b"&#x27E8;",
+        "rangle" => b"&#x27E9;",
+        "lVert" | "rVert" | "Vert" => b"&#x2016;",
+        "vert" => b"|",
+        "lbrace" => b"{",
+        "rbrace" => b"}",
+        _ => b"",
+    }
+}

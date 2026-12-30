@@ -223,7 +223,7 @@ Internals:
 | `docs/` | The documents listed above |
 | `examples/` | Sample programs. Start with `hello_cell.kd`, `wc_script.kd` and `kdgrep/`. |
 | `editors/` | Support for VS Code, Neovim, Zed and Helix |
-| `site/`, `slides/` | The documentation site and a slide renderer, both written in Kuda |
+| `site/` | The documentation site, written in Kuda |
 | `bench/`, `selfhost/`, `corpus/` | A 3D scene benchmark, the bootstrap record and test inputs for parsers |
 | `internal/` | The text behind `kuda api` |
 | `cmd/`, `mcp/`, `kdm/` | Files left from the earlier compiler, which was written in Go |
