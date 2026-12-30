@@ -1982,12 +1982,16 @@ func put24(mut dst: []mut u8, pos: usize, x: usize) {
     dst[pos + 2] = x as u8
 }
 
-func serverStartHandshakeCore(c: &mut Conn, client_hello_rec: []u8, server_random: []u8, x25519_sk: []u8, kem_entropy32: []u8, cert_der: []u8, require_mtls: bool, client_roots: []u8, now: i64, mut cv_digest32_out: []mut u8) -> void ! TlsErr {
+func clearKeepAlpn(c: &mut Conn) {
     var alpnSaved: [64]u8
     let alpnSavedLen = saveAlpnOffer(c, alpnSaved[..])
     Clear(c)
     restoreAlpnOffer(c, alpnSaved[..], alpnSavedLen)
     wipe(alpnSaved[..])
+}
+
+func serverStartHandshakeCore(c: &mut Conn, client_hello_rec: []u8, server_random: []u8, x25519_sk: []u8, kem_entropy32: []u8, cert_der: []u8, require_mtls: bool, client_roots: []u8, now: i64, mut cv_digest32_out: []mut u8) -> void ! TlsErr {
+    clearKeepAlpn(c)
     c.phase = Phase.Failed
     if server_random.len != 32 || x25519_sk.len != 32 || kem_entropy32.len != 32 {
         fail TlsErr.Random
@@ -2179,6 +2183,17 @@ func serverStartHandshakeCore(c: &mut Conn, client_hello_rec: []u8, server_rando
     // Select highest-priority server ALPN protocol matching client's list.
     if has_alpn && c.alpnOfferLen > 0 {
         selectServerAlpn(c, client_alpn_list)
+        if c.alpnSelectedLen == 0 {
+            // RFC 7301 Section 3.2: no common protocol -> fatal no_application_protocol (120).
+            let qr = queue(c, ALERT, b"\x02\x78")
+            clearKeys(&mut c.writing)
+            clearKeys(&mut c.reading)
+            wipe(c.handshake[..])
+            wipe(c.client[..])
+            wipe(c.server[..])
+            qr?
+            fail TlsErr.Alert(120)
+        }
     }
     // EncryptedExtensions (optionally carrying selected ALPN 0x0010).
     if c.alpnSelectedLen > 0 {
@@ -2600,7 +2615,7 @@ func readFullRecord(fd: i32, mut buf: []mut u8, until: u64) -> usize ! (TlsErr |
 // signing into `cv_digest32_out`.
 func AcceptBegin(c: &mut Conn, fd: i32, cert_der: []u8, mut cv_digest32_out: []mut u8, ms: u32) -> void ! (TlsErr | Errno) uses /net:rw, /clock:ro, /rand:ro {
     // Forget the last peer before anything can fail.
-    Clear(c)
+    clearKeepAlpn(c)
     c.phase = Phase.Failed
     c.timeout = ms
     let until = clock.mono_ns() + (ms as u64) * 1000000
@@ -2611,6 +2626,13 @@ func AcceptBegin(c: &mut Conn, fd: i32, cert_der: []u8, mut cv_digest32_out: []m
     let res = ServerStartHandshake(c, rec_buf[0..rec_len], seed[0..32], seed[32..64], seed[64..96], cert_der, cv_digest32_out)
     wipe(seed[..])
     if res.err != 0 {
+        let send_no_alpn = match res {
+            TlsErr.Alert(code) => code == 120,
+            _ => false,
+        }
+        if send_no_alpn && c.queued != 0 {
+            let _ = flush(c, fd, clock.mono_ns() + 1000000000)
+        }
         Clear(c)
         c.phase = Phase.Failed
         res?
@@ -2684,7 +2706,7 @@ func Accept(c: &mut Conn, fd: i32, cert_der: []u8, priv_p256: []u8, ms: u32) -> 
 // digest into `cv_digest32_out` for local or keyless signing.
 func AcceptMtlsBegin(c: &mut Conn, fd: i32, cert_der: []u8, client_roots: []u8, mut cv_digest32_out: []mut u8, ms: u32) -> void ! (TlsErr | Errno) uses /net:rw, /clock:ro, /rand:ro {
     // Forget the last peer before anything can fail.
-    Clear(c)
+    clearKeepAlpn(c)
     c.phase = Phase.Failed
     c.timeout = ms
     let until = clock.mono_ns() + (ms as u64) * 1000000
@@ -2696,6 +2718,13 @@ func AcceptMtlsBegin(c: &mut Conn, fd: i32, cert_der: []u8, client_roots: []u8, 
     let res = ServerStartHandshakeMtls(c, rec_buf[0..rec_len], seed[0..32], seed[32..64], seed[64..96], cert_der, client_roots, now, cv_digest32_out)
     wipe(seed[..])
     if res.err != 0 {
+        let send_no_alpn = match res {
+            TlsErr.Alert(code) => code == 120,
+            _ => false,
+        }
+        if send_no_alpn && c.queued != 0 {
+            let _ = flush(c, fd, clock.mono_ns() + 1000000000)
+        }
         Clear(c)
         c.phase = Phase.Failed
         res?
