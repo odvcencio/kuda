@@ -23,6 +23,16 @@ var br_exports: usize
 
 var br_export_names: [BrBindings]str
 
+var br_export_nodes: [BrBindings]u32
+
+var br_export_is_fn: [BrBindings]bool
+
+var br_compact: bool
+
+var br_global_count: usize
+
+var br_global_alias: bool
+
 var br_count: usize
 
 var br_symbols: [BrBindings]u32
@@ -161,11 +171,220 @@ func br_identifier(src: []u8, n: u32) -> str {
     return name
 }
 
+const BrAlpha: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+const BrDigits: str = "0123456789"
+
+func br_put_short(slot: usize) {
+    if slot < 52 {
+        br_put(str.slice(BrAlpha, slot, slot + 1))
+        return
+    }
+    var idx = slot - 52
+    let first = idx % 52
+    idx /= 52
+    if idx < 10 {
+        br_put(str.slice(BrAlpha, first, first + 1))
+        br_put(str.slice(BrDigits, idx, idx + 1))
+        return
+    }
+    br_put(str.slice(BrAlpha, first, first + 1))
+    br_put("_")
+    var buf: [24]u8
+    var n = buf.len
+    var v = idx - 10
+    while true {
+        n -= 1
+        buf[n] = (48 + (v % 10)) as u8
+        v /= 10
+        if v == 0 {
+            break
+        }
+    }
+    br_put(buf[n..buf.len].as_str())
+}
+
+func br_exported_fn_name(src: []u8, slot: usize) -> str {
+    if !br_compact || slot >= br_count || !br_function[slot] {
+        return ""
+    }
+    let sym_node = br_symbols[slot]
+    if sym_node == 0 {
+        return ""
+    }
+    let name = fl_text(src, sym_node)
+    for i in 0..br_exports {
+        if br_export_is_fn[i] && fl_text(src, br_export_nodes[i]) == name {
+            return br_export_names[i]
+        }
+    }
+    return ""
+}
+
+func br_put_slot(src: []u8, slot: usize) {
+    if br_compact {
+        let exp = br_exported_fn_name(src, slot)
+        if exp != "" {
+            br_put(exp)
+            return
+        }
+        br_put_short(slot)
+        return
+    }
+    br_put("kd_")
+    br_put(br_identifier(src, br_symbols[slot]))
+}
+
+func br_drop_semi() {
+    if br_compact && br_used > 0 && ir_out_buf[br_used - 1] == 59u8 {
+        br_used -= 1
+    }
+}
+
+func br_eol() {
+    if br_compact {
+        br_put(";")
+    } else {
+        br_put(";\n")
+    }
+}
+
+func br_is_js_ident(s: str) -> bool {
+    if s.len == 0 {
+        return false
+    }
+    for i in 0..s.len {
+        let c = s[i]
+        let ok = c == 95 || c == 36 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (i != 0 && c >= 48 && c <= 57)
+        if !ok {
+            return false
+        }
+    }
+    return true
+}
+
+func br_unquote_ident(src: []u8, n: u32) -> str {
+    if fl_sym(n) != lw_s_string_literal {
+        return ""
+    }
+    let s = fl_text(src, n)
+    if s.len < 3 || s[0] != 34 || s[s.len - 1] != 34 {
+        return ""
+    }
+    let inner = str.slice(s, 1, s.len - 1)
+    if br_is_js_ident(inner) {
+        return inner
+    }
+    return ""
+}
+
+func br_bin_prec(op: str) -> i32 {
+    if op == "||" || op == "??" {
+        return 1
+    }
+    if op == "&&" {
+        return 2
+    }
+    if op == "|" {
+        return 3
+    }
+    if op == "^" {
+        return 4
+    }
+    if op == "&" {
+        return 5
+    }
+    if op == "==" || op == "!=" {
+        return 6
+    }
+    if op == "<" || op == ">" || op == "<=" || op == ">=" {
+        return 7
+    }
+    if op == "<<" || op == ">>" {
+        return 8
+    }
+    if op == "+" || op == "-" {
+        return 9
+    }
+    if op == "*" || op == "/" || op == "%" {
+        return 10
+    }
+    return 0
+}
+
+func br_starts_no_kw_space(src: []u8, n: u32) -> bool {
+    let sym = fl_sym(n)
+    if sym == lw_s_string_literal || sym == br_embed_sym || sym == lw_s_bool_literal || sym == lw_s_array_literal || sym == lw_s_struct_literal || sym == lw_s_paren_expr {
+        return true
+    }
+    if sym == lw_s_unary_expr {
+        return true
+    }
+    if sym == lw_s_lambda {
+        let last = lw_last[n]
+        var count = 0usize
+        var p = lw_first[n]
+        while p != last && p != 0 {
+            if fl_sym(p) == g_sym_param || fl_sym(p) == lw_s_lambda_param {
+                count += 1
+            }
+            p = lw_next[p]
+        }
+        return count != 1 && !br_awaits(src, last, 0)
+    }
+    return false
+}
+
+func br_is_std_global(name: str) -> bool {
+    return name == "document" || name == "window" || name == "navigator" || name == "location" || name == "history" || name == "performance" || name == "console" || name == "Math" || name == "Number" || name == "String" || name == "Boolean" || name == "Array" || name == "Object" || name == "Map" || name == "Set" || name == "WeakMap" || name == "WeakSet" || name == "Date" || name == "RegExp" || name == "JSON" || name == "Symbol" || name == "Promise" || name == "Error" || name == "RangeError" || name == "TypeError" || name == "ArrayBuffer" || name == "DataView" || name == "Uint8Array" || name == "Uint16Array" || name == "Uint32Array" || name == "Int8Array" || name == "Int16Array" || name == "Int32Array" || name == "Float32Array" || name == "Float64Array" || name == "TextDecoder" || name == "TextEncoder" || name == "Event" || name == "CustomEvent" || name == "EventTarget" || name == "AbortController" || name == "Headers" || name == "URL" || name == "Blob" || name == "WebAssembly" || name == "AudioWorkletProcessor" || name == "setTimeout" || name == "clearTimeout" || name == "fetch"
+}
+
+func br_is_browser_global_call(src: []u8, n: u32) -> bool {
+    if fl_sym(n) != lw_s_call_expr {
+        return false
+    }
+    let callee = lw_first[n]
+    return fl_sym(callee) == lw_s_field_expr && lw_eq(src, lw_first[callee], "browser") && lw_eq(src, lw_last[callee], "Global") && lw_arg_node(n) == lw_last[n]
+}
+
+func br_count_globals(src: []u8, n: u32, depth: u32) {
+    if n == 0 || depth > 128 {
+        return
+    }
+    if br_is_browser_global_call(src, n) {
+        br_global_count += 1
+        return
+    }
+    var child = lw_first[n]
+    while child != 0 {
+        br_count_globals(src, child, depth + 1)
+        child = lw_next[child]
+    }
+}
+
+func br_count_nonstd_globals(src: []u8, n: u32, depth: u32) {
+    if n == 0 || depth > 128 {
+        return
+    }
+    if fl_sym(n) == lw_s_field_expr && br_is_browser_global_call(src, lw_first[n]) && br_is_std_global(fl_text(src, lw_last[n])) {
+        return
+    }
+    if br_is_browser_global_call(src, n) {
+        br_global_count += 1
+        return
+    }
+    var child = lw_first[n]
+    while child != 0 {
+        br_count_nonstd_globals(src, child, depth + 1)
+        child = lw_next[child]
+    }
+}
+
 func br_find(src: []u8, name: str) -> usize {
     var i = br_count
     while i > 0 {
         i -= 1
-        if name == fl_text(src, br_symbols[i]) {
+        if br_symbols[i] != 0 && name == fl_text(src, br_symbols[i]) {
             return i
         }
     }
@@ -290,12 +509,18 @@ func br_next_arg(src: []u8, n: u32) -> u32 {
     return lw_next[comma]
 }
 
-func br_record(src: []u8, n: u32, depth: u32) {
+func br_record(src: []u8, n: u32, depth: u32, min_prec: i32) {
     if !br_host || !lw_eq(src, lw_first[n], "browser.Object") {
         br_fail(n, "expected a browser.Object literal")
         return
     }
-    br_put("({")
+    let wrap = !br_compact || min_prec < 0
+    if wrap {
+        br_put("({")
+    } else {
+        br_put("{")
+    }
+    var first_field = true
     var field = lw_next[lw_first[n]]
     while field != 0 && field != lw_last[n] && br_error == "" {
         if fl_sym(field) == lw_s_field_init {
@@ -303,16 +528,41 @@ func br_record(src: []u8, n: u32, depth: u32) {
             if name == "__proto__" {
                 br_fail(field, "invalid browser record key")
             }
-            br_put(name)
-            br_put(":")
-            br_expr(src, lw_last[field], depth + 1)
-            br_put(",")
+            if br_compact && !first_field {
+                br_put(",")
+            }
+            first_field = false
+            let val = lw_last[field]
+            var shorthand = false
+            if br_compact && lw_is_ident_sym(fl_sym(val)) {
+                let id_name = fl_text(src, val)
+                if id_name == name {
+                    let slot = br_find(src, id_name)
+                    if slot < 52 && name.len == 1 && name[0] == BrAlpha[slot] {
+                        shorthand = true
+                    }
+                }
+            }
+            if shorthand {
+                br_put(name)
+            } else {
+                br_put(name)
+                br_put(":")
+                br_expr_p(src, val, depth + 1, 0)
+            }
+            if !br_compact {
+                br_put(",")
+            }
         } else if !lw_eq(src, field, ".{") && !lw_eq(src, field, ",") {
             br_fail(field, "expected a named record field")
         }
         field = lw_next[field]
     }
-    br_put("})")
+    if wrap {
+        br_put("})")
+    } else {
+        br_put("}")
+    }
 }
 
 // A Web API can require a subclass rather than a callback. Derive both
@@ -338,14 +588,17 @@ func br_method(src: []u8, n: u32, constructor: bool) {
     } else {
         br_put("return ")
     }
-    br_put("kd_")
-    br_put(fl_text(src, n))
+    br_put_slot(src, id)
     br_put("(this")
     for i in 1..br_arity[id] {
         br_put(",")
         br_put(str.slice(names, i - 1, i))
     }
-    br_put(");}")
+    if br_compact {
+        br_put(")}")
+    } else {
+        br_put(");}")
+    }
 }
 
 func br_extend(src: []u8, base: u32, depth: u32) {
@@ -356,15 +609,25 @@ func br_extend(src: []u8, base: u32, depth: u32) {
         br_fail(base, "Extend needs a base, initializer, method name and callback")
         return
     }
-    br_put("(class extends (")
-    br_expr(src, base, depth + 1)
-    br_put("){constructor")
+    if br_compact {
+        br_put("class extends ")
+        br_expr_p(src, base, depth + 1, 12)
+        br_put("{constructor")
+    } else {
+        br_put("(class extends (")
+        br_expr(src, base, depth + 1)
+        br_put("){constructor")
+    }
     br_method(src, init, true)
     br_put("[")
     br_string(src, key)
     br_put("]")
     br_method(src, method, false)
-    br_put("})")
+    if br_compact {
+        br_put("}")
+    } else {
+        br_put("})")
+    }
 }
 
 // An await belongs to the nearest function. An asynchronous event handler
@@ -386,7 +649,7 @@ func br_awaits(src: []u8, n: u32, depth: u32) -> bool {
     return false
 }
 
-func br_call(src: []u8, n: u32, depth: u32) {
+func br_call(src: []u8, n: u32, depth: u32, min_prec: i32) {
     let callee = lw_first[n]
     let arg = lw_arg_node(n)
     let end = lw_last[n]
@@ -397,15 +660,80 @@ func br_call(src: []u8, n: u32, depth: u32) {
         }
         let name = fl_text(src, lw_last[callee])
         if name == "Global" && arg == end {
-            br_put("globalThis")
+            if br_global_alias {
+                br_put("$")
+            } else {
+                br_put("globalThis")
+            }
             return
         }
         if name == "New" && arg != end {
-            br_put("new (")
-            br_expr(src, arg, depth + 1)
-            br_put(")(")
-            let _count = br_args(src, br_next_arg(src, arg), end, depth)
+            let next_arg = br_next_arg(src, arg)
+            if br_compact && next_arg == 0 && fl_sym(arg) == lw_s_field_expr && br_is_browser_global_call(src, lw_first[arg]) && lw_eq(src, lw_last[arg], "RegExp") {
+                // Only when a pattern arg exists; here next_arg == 0 so fall through.
+            }
+            if br_compact && next_arg != 0 && br_next_arg(src, next_arg) == 0 && fl_sym(next_arg) == lw_s_string_literal && fl_sym(arg) == lw_s_field_expr && br_is_browser_global_call(src, lw_first[arg]) && lw_eq(src, lw_last[arg], "RegExp") {
+                let raw_pat = fl_text(src, next_arg)
+                if raw_pat.len > 2 {
+                    var ok_re = true
+                    var re_buf: [512]u8
+                    var re_len: usize = 0
+                    var ri: usize = 1
+                    while ri < raw_pat.len - 1 && ok_re {
+                        var ch = raw_pat[ri]
+                        if ch == 92u8 && ri + 1 < raw_pat.len - 1 {
+                            ri += 1
+                            let esc = raw_pat[ri]
+                            if esc == 92u8 || esc == 34u8 {
+                                ch = esc
+                            } else {
+                                ok_re = false
+                            }
+                        } else if ch == 47u8 || ch == 10u8 || ch == 13u8 || ch == 60u8 {
+                            ok_re = false
+                        }
+                        if re_len >= re_buf.len {
+                            ok_re = false
+                        } else {
+                            re_buf[re_len] = ch
+                            re_len += 1
+                        }
+                        ri += 1
+                    }
+                    if ok_re && re_len > 0 {
+                        br_put("/")
+                        br_put(re_buf[..re_len].as_str())
+                        br_put("/")
+                        return
+                    }
+                }
+            }
+            let wrap_ctor = !br_compact || fl_sym(arg) == lw_s_call_expr || fl_sym(arg) == lw_s_binary_expr || fl_sym(arg) == lw_s_unary_expr || fl_sym(arg) == lw_s_if_expr || fl_sym(arg) == lw_s_lambda
+            let wrap_outer = br_compact && min_prec > 12
+            if wrap_outer {
+                br_put("(")
+            }
+            if wrap_ctor {
+                br_put("new (")
+            } else {
+                br_put("new ")
+            }
+            br_expr_p(src, arg, depth + 1, 12)
+            if wrap_ctor {
+                br_put(")")
+            }
+            if br_compact && next_arg == 0 && min_prec <= 11 {
+                if wrap_outer {
+                    br_put(")")
+                }
+                return
+            }
+            br_put("(")
+            let _count = br_args(src, next_arg, end, depth)
             br_put(")")
+            if wrap_outer {
+                br_put(")")
+            }
             return
         }
         if name == "Array" {
@@ -419,9 +747,19 @@ func br_call(src: []u8, n: u32, depth: u32) {
                 br_fail(n, "browser.Await requires a function or callback")
                 return
             }
-            br_put("(await ")
-            br_expr(src, arg, depth + 1)
-            br_put(")")
+            let wrap = !br_compact || min_prec > 11
+            if wrap {
+                br_put("(")
+            }
+            if br_compact && br_starts_no_kw_space(src, arg) {
+                br_put("await")
+            } else {
+                br_put("await ")
+            }
+            br_expr_p(src, arg, depth + 1, 11)
+            if wrap {
+                br_put(")")
+            }
             return
         }
         if name == "Invoke" && arg != end {
@@ -430,31 +768,77 @@ func br_call(src: []u8, n: u32, depth: u32) {
                 br_fail(n, "browser.Invoke requires a receiver and a method name")
                 return
             }
-            br_put("(")
-            br_expr(src, arg, depth + 1)
-            br_put("?.[")
-            br_expr(src, key, depth + 1)
-            br_put("]?.(")
+            let wrap = !br_compact || min_prec > 12
+            if wrap {
+                br_put("(")
+            }
+            br_expr_p(src, arg, depth + 1, 12)
+            if br_compact {
+                let ident = br_unquote_ident(src, key)
+                if ident != "" {
+                    br_put("?.")
+                    br_put(ident)
+                } else {
+                    br_put("?.[")
+                    br_expr_p(src, key, depth + 1, 0)
+                    br_put("]")
+                }
+            } else {
+                br_put("?.[")
+                br_expr(src, key, depth + 1)
+                br_put("]")
+            }
+            br_put("?.(")
             let _count = br_args(src, br_next_arg(src, key), end, depth)
-            br_put("))")
+            br_put(")")
+            if wrap {
+                br_put(")")
+            }
             return
         }
         if name == "Undefined" && arg == end {
-            br_put("(void 0)")
+            if br_compact && min_prec <= 11 {
+                br_put("void 0")
+            } else {
+                br_put("(void 0)")
+            }
             return
         }
         if arg != end && br_next_arg(src, arg) == 0 && (name == "Type" || name == "U32" || name == "I32") {
-            br_put("(")
             if name == "Type" {
-                br_put("typeof ")
+                let wrap = !br_compact || min_prec > 11
+                if wrap {
+                    br_put("(")
+                }
+                if br_compact && br_starts_no_kw_space(src, arg) {
+                    br_put("typeof")
+                } else {
+                    br_put("typeof ")
+                }
+                br_expr_p(src, arg, depth + 1, 11)
+                if wrap {
+                    br_put(")")
+                }
+                return
             }
-            br_expr(src, arg, depth + 1)
+            let prec = if name == "U32" {
+                8
+            } else {
+                3
+            }
+            let wrap = !br_compact || min_prec > prec
+            if wrap {
+                br_put("(")
+            }
+            br_expr_p(src, arg, depth + 1, prec)
             if name == "U32" {
                 br_put(">>>0")
-            } else if name == "I32" {
+            } else {
                 br_put("|0")
             }
-            br_put(")")
+            if wrap {
+                br_put(")")
+            }
             return
         }
         if arg != end && (name == "Get" || name == "IsInstance") {
@@ -463,28 +847,62 @@ func br_call(src: []u8, n: u32, depth: u32) {
                 br_fail(n, "expected two browser arguments")
                 return
             }
-            br_put("(")
-            br_expr(src, arg, depth + 1)
+            let prec = if name == "Get" {
+                12
+            } else {
+                7
+            }
+            let wrap = !br_compact || min_prec > prec
+            if wrap {
+                br_put("(")
+            }
+            br_expr_p(src, arg, depth + 1, prec)
             if name == "Get" {
-                br_put("?.[")
-                br_expr(src, other, depth + 1)
-                br_put("]")
+                if br_compact {
+                    let ident = br_unquote_ident(src, other)
+                    if ident != "" {
+                        br_put("?.")
+                        br_put(ident)
+                    } else {
+                        br_put("?.[")
+                        br_expr_p(src, other, depth + 1, 0)
+                        br_put("]")
+                    }
+                } else {
+                    br_put("?.[")
+                    br_expr(src, other, depth + 1)
+                    br_put("]")
+                }
             } else {
                 br_put(" instanceof ")
-                br_expr(src, other, depth + 1)
+                br_expr_p(src, other, depth + 1, 8)
             }
-            br_put(")")
+            if wrap {
+                br_put(")")
+            }
             return
         }
         // Evaluate each argument exactly once, before entering the handler.
         // Only exceptions from the protected callback are caught.
         if name == "Try" || name == "TryAsync" || name == "Throw" {
             if name == "TryAsync" {
-                br_put("(async(run,fail)=>{try{return await run()}catch(e){return fail(e)}})(")
+                if br_compact {
+                    br_put("(async(a,b)=>{try{return await a()}catch(e){return b(e)}})(")
+                } else {
+                    br_put("(async(run,fail)=>{try{return await run()}catch(e){return fail(e)}})(")
+                }
             } else if name == "Try" {
-                br_put("((run,fail)=>{try{return run()}catch(e){return fail(e)}})(")
+                if br_compact {
+                    br_put("((a,b)=>{try{return a()}catch(e){return b(e)}})(")
+                } else {
+                    br_put("((run,fail)=>{try{return run()}catch(e){return fail(e)}})(")
+                }
             } else {
-                br_put("((e)=>{throw e})(")
+                if br_compact {
+                    br_put("(e=>{throw e})(")
+                } else {
+                    br_put("((e)=>{throw e})(")
+                }
             }
             let count = br_args(src, arg, end, depth)
             if (name != "Throw" && count != 2) || (name == "Throw" && count != 1) {
@@ -501,7 +919,7 @@ func br_call(src: []u8, n: u32, depth: u32) {
         return
     }
     let slot = br_find(src, fl_text(src, callee))
-    br_expr(src, callee, depth + 1)
+    br_expr_p(src, callee, depth + 1, 12)
     br_put("(")
     let count = br_args(src, arg, end, depth)
     br_put(")")
@@ -510,8 +928,19 @@ func br_call(src: []u8, n: u32, depth: u32) {
     }
 }
 
-func br_parameters(src: []u8, params: u32, stop: u32) {
-    br_put("(")
+func br_parameters(src: []u8, params: u32, stop: u32, is_lambda: bool) {
+    var count = 0usize
+    var scan = lw_first[params]
+    while scan != stop && scan != 0 {
+        if fl_sym(scan) == g_sym_param || fl_sym(scan) == lw_s_lambda_param {
+            count += 1
+        }
+        scan = lw_next[scan]
+    }
+    let parens = !br_compact || !is_lambda || br_async || count != 1
+    if parens {
+        br_put("(")
+    }
     var first = true
     var p = lw_first[params]
     while p != stop && p != 0 && br_error == "" {
@@ -522,17 +951,19 @@ func br_parameters(src: []u8, params: u32, stop: u32) {
                 return
             }
             br_type(src, lw_last[p])
+            let slot = br_count
             br_bind(src, name, false, false, 0)
             if !first {
                 br_put(",")
             }
             first = false
-            br_put("kd_")
-            br_put(fl_text(src, name))
+            br_put_slot(src, slot)
         }
         p = lw_next[p]
     }
-    br_put(")")
+    if parens {
+        br_put(")")
+    }
 }
 
 func br_value_block(src: []u8, n: u32, depth: u32) {
@@ -541,10 +972,14 @@ func br_value_block(src: []u8, n: u32, depth: u32) {
         br_fail(n, "expected one expression in a browser value branch")
         return
     }
-    br_expr(src, value, depth + 1)
+    br_expr_p(src, value, depth + 1, 0)
 }
 
 func br_expr(src: []u8, n: u32, depth: u32) {
+    br_expr_p(src, n, depth, 0)
+}
+
+func br_expr_p(src: []u8, n: u32, depth: u32, min_prec: i32) {
     if !br_enter(n, depth) {
         return
     }
@@ -553,19 +988,30 @@ func br_expr(src: []u8, n: u32, depth: u32) {
     let last = lw_last[n]
     if lw_is_ident_sym(sym) {
         let name = br_identifier(src, n)
-        if br_find(src, name) == br_count {
+        let slot = br_find(src, name)
+        if slot == br_count {
             br_fail(n, "unknown browser binding")
             return
         }
-        br_put("kd_")
-        br_put(name)
+        br_put_slot(src, slot)
     } else if sym == br_embed_sym {
         br_embed(src, n)
     } else if sym == lw_s_string_literal {
         br_string(src, n)
     } else if sym == lw_s_int_literal || sym == lw_s_float_literal {
         br_number(src, n)
-    } else if sym == lw_s_bool_literal || sym == lw_s_null_literal {
+    } else if sym == lw_s_bool_literal {
+        let txt = fl_text(src, n)
+        if br_compact {
+            if txt == "true" {
+                br_put("!0")
+            } else {
+                br_put("!1")
+            }
+        } else {
+            br_put(txt)
+        }
+    } else if sym == lw_s_null_literal {
         br_put(fl_text(src, n))
     } else if sym == lw_s_if_expr {
         let test = lw_next[first]
@@ -574,21 +1020,57 @@ func br_expr(src: []u8, n: u32, depth: u32) {
             br_fail(n, "a browser if value requires an else branch")
             return
         }
-        br_put("(")
-        br_expr(src, test, depth + 1)
+        let wrap = !br_compact || min_prec > 0
+        if wrap {
+            br_put("(")
+        }
+        br_expr_p(src, test, depth + 1, 1)
         br_put("?")
         br_value_block(src, body, depth)
         br_put(":")
         if fl_sym(last) == lw_s_if_expr {
-            br_expr(src, last, depth + 1)
+            br_expr_p(src, last, depth + 1, 0)
         } else {
             br_value_block(src, last, depth)
         }
-        br_put(")")
+        if wrap {
+            br_put(")")
+        }
     } else if sym == lw_s_binary_expr {
         let op = fl_text(src, lw_next[first])
-        br_put("(")
-        br_expr(src, first, depth + 1)
+        let prec = br_bin_prec(op)
+        let wrap = !br_compact || prec < min_prec
+        if wrap {
+            br_put("(")
+        }
+        var lprec = prec
+        var rprec = prec + 1
+        if br_compact && op == "??" {
+            let lsym = fl_sym(first)
+            if lsym == lw_s_binary_expr {
+                let lop = fl_text(src, lw_next[lw_first[first]])
+                if lop == "&&" || lop == "||" {
+                    lprec = 3
+                }
+            }
+            let rsym = fl_sym(last)
+            if rsym == lw_s_binary_expr {
+                let rop = fl_text(src, lw_next[lw_first[last]])
+                if rop == "&&" || rop == "||" {
+                    rprec = 3
+                }
+            }
+        } else if br_compact && (op == "&&" || op == "||") {
+            let lsym = fl_sym(first)
+            if lsym == lw_s_binary_expr && fl_text(src, lw_next[lw_first[first]]) == "??" {
+                lprec = 3
+            }
+            let rsym = fl_sym(last)
+            if rsym == lw_s_binary_expr && fl_text(src, lw_next[lw_first[last]]) == "??" {
+                rprec = 3
+            }
+        }
+        br_expr_p(src, first, depth + 1, lprec)
         if op == "==" {
             br_put("===")
         } else if op == "!=" {
@@ -598,56 +1080,82 @@ func br_expr(src: []u8, n: u32, depth: u32) {
         } else {
             br_fail(n, "unsupported browser operator")
         }
-        br_expr(src, last, depth + 1)
-        br_put(")")
-    } else if sym == lw_s_unary_expr || sym == lw_s_paren_expr {
-        br_put("(")
-        if sym == lw_s_unary_expr {
-            let op = fl_text(src, first)
-            if op != "-" && op != "!" && op != "~" {
-                br_fail(n, "unsupported browser prefix operator")
-            }
-            br_put(op)
+        br_expr_p(src, last, depth + 1, rprec)
+        if wrap {
+            br_put(")")
         }
-        br_expr(src, lw_next[first], depth + 1)
-        br_put(")")
+    } else if sym == lw_s_unary_expr {
+        let op = fl_text(src, first)
+        if op != "-" && op != "!" && op != "~" {
+            br_fail(n, "unsupported browser prefix operator")
+        }
+        let wrap = !br_compact || min_prec > 11
+        if wrap {
+            br_put("(")
+        }
+        br_put(op)
+        br_expr_p(src, lw_next[first], depth + 1, 11)
+        if wrap {
+            br_put(")")
+        }
+    } else if sym == lw_s_paren_expr {
+        if br_compact {
+            br_expr_p(src, lw_next[first], depth + 1, min_prec)
+        } else {
+            br_put("(")
+            br_expr(src, lw_next[first], depth + 1)
+            br_put(")")
+        }
     } else if sym == lw_s_field_expr {
-        br_expr(src, first, depth + 1)
+        if br_compact && br_is_browser_global_call(src, first) && br_is_std_global(fl_text(src, last)) {
+            br_put(br_identifier(src, last))
+            return
+        }
+        br_expr_p(src, first, depth + 1, 12)
         br_put(".")
         br_put(br_identifier(src, last))
     } else if sym == lw_s_index_expr {
-        br_expr(src, first, depth + 1)
+        br_expr_p(src, first, depth + 1, 12)
         br_put("[")
-        br_expr(src, lw_next[lw_next[first]], depth + 1)
+        br_expr_p(src, lw_next[lw_next[first]], depth + 1, 0)
         br_put("]")
     } else if sym == lw_s_call_expr {
-        br_call(src, n, depth)
+        br_call(src, n, depth, min_prec)
     } else if sym == lw_s_struct_literal {
-        br_record(src, n, depth)
+        br_record(src, n, depth, min_prec)
     } else if sym == lw_s_array_literal {
         br_put("[")
         let _count = br_args(src, lw_next[first], last, depth)
         br_put("]")
     } else if sym == lw_s_lambda {
         let saved = br_count
-        br_put("(")
+        let wrap = !br_compact || min_prec > 0
+        if wrap {
+            br_put("(")
+        }
         let previous = br_async
         let deferred = br_deferred
         br_deferred = false
         br_async = br_awaits(src, last, 0)
         if br_async {
-            br_put("async")
+            if br_compact {
+                br_put("async ")
+            } else {
+                br_put("async")
+            }
         }
         let loops = br_loops
         br_loops = 0
-        br_parameters(src, n, last)
+        br_parameters(src, n, last, true)
         br_put("=>")
         if fl_sym(last) == g_sym_block {
             br_stmt(src, last, depth + 1)
         } else {
-            br_expr(src, last, depth + 1)
+            br_expr_p(src, last, depth + 1, -1)
         }
-        br_put(")")
+        if wrap {
+            br_put(")")
+        }
         br_count = saved
         br_loops = loops
         br_async = previous
@@ -660,6 +1168,150 @@ func br_expr(src: []u8, n: u32, depth: u32) {
 // Snapshot both bounds before binding the index. The generated limit
 // cannot collide with a source name, and each iteration gets its own index
 // so event handlers capture the value they were registered with.
+func br_is_simple_stmt(sym: u32) -> bool {
+    return sym == lw_s_return_stmt || sym == lw_s_break_stmt || sym == lw_s_continue_stmt || sym == lw_s_assign_stmt || sym == lw_s_expr_stmt
+}
+
+func br_can_expr_stmt(src: []u8, n: u32, depth: u32) -> bool {
+    if n == 0 || depth > 32 {
+        return false
+    }
+    let sym = fl_sym(n)
+    if sym == lw_s_expr_stmt && fl_sym(lw_first[n]) == lw_s_call_expr {
+        return true
+    }
+    if sym == lw_s_assign_stmt {
+        return true
+    }
+    if sym == g_sym_block {
+        var stmt = lw_next[lw_first[n]]
+        if stmt == 0 || stmt == lw_last[n] {
+            return false
+        }
+        while stmt != 0 && stmt != lw_last[n] {
+            if !br_can_expr_stmt(src, stmt, depth + 1) {
+                return false
+            }
+            stmt = lw_next[stmt]
+        }
+        return true
+    }
+    if sym == lw_s_if_expr {
+        let test = lw_next[lw_first[n]]
+        let body = lw_next[test]
+        if !br_can_expr_stmt(src, body, depth + 1) {
+            return false
+        }
+        if body != lw_last[n] {
+            return br_can_expr_stmt(src, lw_last[n], depth + 1)
+        }
+        return true
+    }
+    return false
+}
+
+func br_emit_assign(src: []u8, n: u32, depth: u32) {
+    let first = lw_first[n]
+    let op = lw_next[first]
+    let text = fl_text(src, op)
+    let rhs = lw_next[op]
+    if lw_is_ident_sym(fl_sym(first)) {
+        let slot = br_find(src, fl_text(src, first))
+        if slot == br_count || !br_mutable[slot] {
+            br_fail(first, "assignment requires a mutable browser binding")
+            return
+        }
+    } else if fl_sym(first) != lw_s_field_expr && fl_sym(first) != lw_s_index_expr {
+        br_fail(n, "invalid browser assignment target")
+        return
+    }
+    if fl_sym(first) == lw_s_field_expr || fl_sym(first) == lw_s_index_expr {
+        let slot = br_find(src, fl_text(src, lw_first[first]))
+        if slot < br_count && br_namespace[slot] {
+            br_fail(first, "browser module bindings are read only")
+            return
+        }
+    }
+    if text != "=" && text != "+=" && text != "-=" && text != "*=" && text != "/=" && text != "%=" && text != "&=" && text != "|=" && text != "^=" {
+        br_fail(op, "unsupported browser assignment")
+        return
+    }
+    if br_compact && lw_is_ident_sym(fl_sym(first)) && (text == "+=" || text == "-=") && lw_eq(src, rhs, "1") {
+        br_expr(src, first, depth + 1)
+        if text == "+=" {
+            br_put("++")
+        } else {
+            br_put("--")
+        }
+        return
+    }
+    br_expr(src, first, depth + 1)
+    br_put(text)
+    br_expr(src, rhs, depth + 1)
+}
+
+func br_emit_expr_stmt(src: []u8, n: u32, depth: u32, wrap_assign: bool) {
+    let sym = fl_sym(n)
+    if sym == lw_s_expr_stmt {
+        br_expr_p(src, lw_first[n], depth + 1, 0)
+    } else if sym == lw_s_assign_stmt {
+        if wrap_assign {
+            br_put("(")
+        }
+        br_emit_assign(src, n, depth)
+        if wrap_assign {
+            br_put(")")
+        }
+    } else if sym == g_sym_block {
+        let first_s = lw_next[lw_first[n]]
+        let multi = lw_next[first_s] != lw_last[n]
+        if multi {
+            br_put("(")
+        }
+        var stmt = first_s
+        var idx = 0usize
+        while stmt != 0 && stmt != lw_last[n] {
+            if idx > 0 {
+                br_put(",")
+            }
+            br_emit_expr_stmt(src, stmt, depth + 1, !multi && wrap_assign)
+            idx += 1
+            stmt = lw_next[stmt]
+        }
+        if multi {
+            br_put(")")
+        }
+    } else if sym == lw_s_if_expr {
+        let test = lw_next[lw_first[n]]
+        let body = lw_next[test]
+        if body != lw_last[n] {
+            br_expr_p(src, test, depth + 1, 1)
+            br_put("?")
+            br_emit_expr_stmt(src, body, depth + 1, false)
+            br_put(":")
+            br_emit_expr_stmt(src, lw_last[n], depth + 1, false)
+        } else {
+            br_expr_p(src, test, depth + 1, 2)
+            br_put("&&")
+            br_emit_expr_stmt(src, body, depth + 1, true)
+        }
+    }
+}
+
+func br_body_stmt(src: []u8, n: u32, depth: u32, need_kw_space: bool) {
+    if br_compact && fl_sym(n) == g_sym_block {
+        let first_stmt = lw_next[lw_first[n]]
+        if first_stmt != 0 && first_stmt != lw_last[n] && lw_next[first_stmt] == lw_last[n] && br_is_simple_stmt(fl_sym(first_stmt)) {
+            if need_kw_space {
+                br_put(" ")
+            }
+            br_stmt(src, first_stmt, depth + 1)
+            return
+        }
+    }
+    br_stmt(src, n, depth + 1)
+}
+
 func br_for(src: []u8, n: u32, depth: u32) {
     let item = lw_next[lw_first[n]]
     let in_token = lw_next[item]
@@ -673,18 +1325,69 @@ func br_for(src: []u8, n: u32, depth: u32) {
     }
     if op == body {
         let saved = br_count
-        br_put("for(const kd_")
-        br_put(br_identifier(src, item))
+        let slot = br_count
+        if br_compact {
+            br_put("for(let ")
+        } else {
+            br_put("for(const ")
+        }
+        br_bind(src, item, false, false, 0)
+        br_put_slot(src, slot)
         br_put(" of ")
         br_expr(src, low, depth + 1)
         br_put(")")
-        br_bind(src, item, false, false, 0)
-        br_stmt(src, body, depth + 1)
+        br_body_stmt(src, body, depth, false)
         br_count = saved
         return
     }
     guard (lw_eq(src, op, "..") || lw_eq(src, op, "..=")) && lw_next[high] == body else {
         br_fail(n, "expected a browser range such as for i in 0..count")
+        return
+    }
+    if br_compact {
+        let saved = br_count
+        if saved + 3 > br_symbols.len {
+            br_fail(n, "too many browser bindings")
+            return
+        }
+        let s_slot = saved
+        let e_slot = saved + 1
+        br_put("{const ")
+        br_put_short(s_slot)
+        br_put("=")
+        br_expr(src, low, depth + 1)
+        br_put(",")
+        br_put_short(e_slot)
+        br_put("=")
+        br_expr(src, high, depth + 1)
+        br_put(";if(!Number.isSafeInteger(")
+        br_put_short(s_slot)
+        br_put(")||!Number.isSafeInteger(")
+        br_put_short(e_slot)
+        br_put("))throw new RangeError('Invalid range bounds');for(let ")
+        br_symbols[s_slot] = 0
+        br_symbols[e_slot] = 0
+        br_count = saved + 2
+        let i_slot = br_count
+        br_bind(src, item, false, false, 0)
+        br_put_short(i_slot)
+        br_put("=")
+        br_put_short(s_slot)
+        br_put(";")
+        br_put_short(i_slot)
+        if lw_eq(src, op, "..=") {
+            br_put("<=")
+        } else {
+            br_put("<")
+        }
+        br_put_short(e_slot)
+        br_put(";")
+        br_put_short(i_slot)
+        br_put("++)")
+        br_body_stmt(src, body, depth, false)
+        br_drop_semi()
+        br_put("}")
+        br_count = saved
         return
     }
     let name = br_identifier(src, item)
@@ -717,16 +1420,23 @@ func br_for(src: []u8, n: u32, depth: u32) {
 // Nesting the protected regions runs cleanups in reverse registration order.
 func br_tail(src: []u8, first: u32, end: u32, depth: u32) {
     var item = first
+    var last_decl: u32 = 0
     while item != 0 && item != end && br_error == "" {
-        if fl_sym(item) == lw_s_defer_stmt {
+        let sym = fl_sym(item)
+        if sym == lw_s_defer_stmt {
             if br_deferred || !br_enter(item, depth) {
                 br_fail(item, "cannot nest a browser defer inside a cleanup")
                 return
             }
             let saved = br_count
-            br_put("try{\n")
+            if br_compact {
+                br_put("try{")
+            } else {
+                br_put("try{\n")
+            }
             br_tail(src, lw_next[item], end, depth + 1)
             br_count = saved
+            br_drop_semi()
             br_put("}finally")
             let action = lw_next[lw_first[item]]
             br_deferred = true
@@ -735,16 +1445,67 @@ func br_tail(src: []u8, first: u32, end: u32, depth: u32) {
             } else if fl_sym(action) == lw_s_call_expr {
                 br_put("{")
                 br_expr(src, action, depth + 1)
-                br_put(";}\n")
+                if br_compact {
+                    br_put("}")
+                } else {
+                    br_put(";}\n")
+                }
             } else {
                 br_fail(item, "browser defer requires a call or block")
             }
             br_deferred = false
             return
         }
-        br_stmt(src, item, depth + 1)
+        if br_compact && (sym == lw_s_let_stmt || sym == lw_s_var_stmt) {
+            let cont = last_decl != 0
+            br_stmt_decl(src, item, depth + 1, cont)
+            last_decl = sym
+        } else {
+            last_decl = 0
+            br_stmt(src, item, depth + 1)
+        }
         item = lw_next[item]
     }
+}
+
+func br_stmt_decl(src: []u8, n: u32, depth: u32, cont: bool) {
+    let sym = fl_sym(n)
+    let first = lw_first[n]
+    let last = lw_last[n]
+    let spec = lw_next[first]
+    if spec != last || fl_sym(spec) != lw_s_var_spec {
+        br_fail(n, "expected a single browser binding")
+        return
+    }
+    let name = lw_first[spec]
+    let rhs = fl_after(src, spec, "=")
+    if rhs == 0 {
+        br_fail(n, "browser bindings require an initializer")
+        return
+    }
+    if lw_eq(src, lw_next[name], ":") {
+        br_type(src, lw_next[lw_next[name]])
+    }
+    if cont {
+        br_drop_semi()
+        br_put(",")
+    } else if sym == lw_s_var_stmt || br_compact {
+        br_put("let ")
+    } else {
+        br_put("const ")
+    }
+    let slot = br_count
+    let _ident = br_identifier(src, name)
+    if br_compact {
+        br_put_short(slot)
+    } else {
+        br_put("kd_")
+        br_put(_ident)
+    }
+    br_put("=")
+    br_expr(src, rhs, depth + 1)
+    br_eol()
+    br_bind(src, name, sym == lw_s_var_stmt, false, 0)
 }
 
 func br_stmt(src: []u8, n: u32, depth: u32) {
@@ -756,36 +1517,21 @@ func br_stmt(src: []u8, n: u32, depth: u32) {
     let last = lw_last[n]
     if sym == g_sym_block {
         let saved = br_count
-        br_put("{\n")
+        if br_compact {
+            br_put("{")
+        } else {
+            br_put("{\n")
+        }
         br_tail(src, lw_next[first], last, depth + 1)
-        br_put("}\n")
+        br_drop_semi()
+        if br_compact {
+            br_put("}")
+        } else {
+            br_put("}\n")
+        }
         br_count = saved
     } else if sym == lw_s_let_stmt || sym == lw_s_var_stmt {
-        let spec = lw_next[first]
-        if spec != last || fl_sym(spec) != lw_s_var_spec {
-            br_fail(n, "expected a single browser binding")
-            return
-        }
-        let name = lw_first[spec]
-        let rhs = fl_after(src, spec, "=")
-        if rhs == 0 {
-            br_fail(n, "browser bindings require an initializer")
-            return
-        }
-        if lw_eq(src, lw_next[name], ":") {
-            br_type(src, lw_next[lw_next[name]])
-        }
-        if sym == lw_s_var_stmt {
-            br_put("let ")
-        } else {
-            br_put("const ")
-        }
-        br_put("kd_")
-        br_put(br_identifier(src, name))
-        br_put("=")
-        br_expr(src, rhs, depth + 1)
-        br_put(";\n")
-        br_bind(src, name, sym == lw_s_var_stmt, false, 0)
+        br_stmt_decl(src, n, depth, false)
     } else if sym == lw_s_for_stmt {
         br_loops += 1
         br_for(src, n, depth)
@@ -796,83 +1542,118 @@ func br_stmt(src: []u8, n: u32, depth: u32) {
             return
         }
         if sym == lw_s_break_stmt {
-            br_put("break;\n")
+            br_put("break")
         } else {
-            br_put("continue;\n")
+            br_put("continue")
         }
+        br_eol()
     } else if sym == lw_s_guard_stmt {
-        br_put("if(!(")
-        br_expr(src, lw_next[first], depth + 1)
-        br_put("))")
-        br_stmt(src, last, depth + 1)
+        br_put("if(!")
+        if br_compact {
+            br_expr_p(src, lw_next[first], depth + 1, 11)
+        } else {
+            br_put("(")
+            br_expr(src, lw_next[first], depth + 1)
+            br_put(")")
+        }
+        br_put(")")
+        br_body_stmt(src, last, depth, false)
     } else if sym == lw_s_if_expr || sym == lw_s_while_stmt {
         let test = lw_next[first]
         let body = lw_next[test]
+        if br_compact && sym == lw_s_if_expr && br_can_expr_stmt(src, n, 0) {
+            br_emit_expr_stmt(src, n, depth, false)
+            br_eol()
+            return
+        }
         if sym == lw_s_if_expr {
             br_put("if(")
+            br_expr(src, test, depth + 1)
+            br_put(")")
         } else {
             br_loops += 1
+            if br_compact && fl_sym(test) == lw_s_binary_expr && lw_eq(src, lw_next[lw_first[test]], ">") && lw_eq(src, lw_last[test], "0") && lw_is_ident_sym(fl_sym(lw_first[test])) && fl_sym(body) == g_sym_block {
+                let first_s = lw_next[lw_first[body]]
+                let loop_var = fl_text(src, lw_first[test])
+                if first_s != 0 && first_s != lw_last[body] && fl_sym(first_s) == lw_s_assign_stmt && lw_is_ident_sym(fl_sym(lw_first[first_s])) && lw_eq(src, lw_first[first_s], loop_var) && lw_eq(src, lw_next[lw_first[first_s]], "-=") && lw_eq(src, lw_next[lw_next[lw_first[first_s]]], "1") {
+                    let slot = br_find(src, loop_var)
+                    if slot < br_count && br_mutable[slot] {
+                        let saved = br_count
+                        br_put("for(;")
+                        br_put_slot(src, slot)
+                        br_put("--;){")
+                        br_tail(src, lw_next[first_s], lw_last[body], depth + 1)
+                        br_drop_semi()
+                        br_put("}")
+                        br_count = saved
+                        br_loops -= 1
+                        return
+                    }
+                }
+            }
             br_put("while(")
+            br_expr(src, test, depth + 1)
+            br_put(")")
         }
-        br_expr(src, test, depth + 1)
-        br_put(")")
-        br_stmt(src, body, depth + 1)
+        br_body_stmt(src, body, depth, false)
         if sym == lw_s_while_stmt {
             br_loops -= 1
         }
         if body != last {
-            br_put("else ")
-            br_stmt(src, last, depth + 1)
+            if br_compact {
+                br_drop_semi()
+                let has_semi_before = ir_out_buf[br_used - 1] != 125u8
+                if has_semi_before {
+                    br_put(";")
+                }
+                if fl_sym(last) == lw_s_if_expr {
+                    br_put("else ")
+                } else {
+                    br_put("else")
+                }
+                br_body_stmt(src, last, depth, fl_sym(last) != lw_s_if_expr)
+            } else {
+                br_put("else ")
+                br_stmt(src, last, depth + 1)
+            }
         }
     } else if sym == lw_s_return_stmt {
         if br_deferred {
             br_fail(n, "cannot return from a deferred browser block")
             return
         }
-        br_put("return ")
         if lw_next[first] != last {
-            br_expr(src, lw_next[first], depth + 1)
+            let ret_val = lw_next[first]
+            if br_compact && br_starts_no_kw_space(src, ret_val) {
+                br_put("return")
+            } else {
+                br_put("return ")
+            }
+            br_expr(src, ret_val, depth + 1)
+        } else if br_compact {
+            br_put("return")
+        } else {
+            br_put("return ")
         }
-        br_put(";\n")
+        br_eol()
     } else if sym == lw_s_assign_stmt {
-        if lw_is_ident_sym(fl_sym(first)) {
-            let slot = br_find(src, fl_text(src, first))
-            if slot == br_count || !br_mutable[slot] {
-                br_fail(first, "assignment requires a mutable browser binding")
-                return
-            }
-        } else if fl_sym(first) != lw_s_field_expr && fl_sym(first) != lw_s_index_expr {
-            br_fail(n, "invalid browser assignment target")
-            return
-        }
-        if fl_sym(first) == lw_s_field_expr || fl_sym(first) == lw_s_index_expr {
-            let slot = br_find(src, fl_text(src, lw_first[first]))
-            if slot < br_count && br_namespace[slot] {
-                br_fail(first, "browser module bindings are read only")
-                return
-            }
-        }
-        let op = lw_next[first]
-        let text = fl_text(src, op)
-        if text != "=" && text != "+=" && text != "-=" && text != "*=" && text != "/=" && text != "%=" && text != "&=" && text != "|=" && text != "^=" {
-            br_fail(op, "unsupported browser assignment")
-            return
-        }
-        br_expr(src, first, depth + 1)
-        br_put(text)
-        br_expr(src, lw_next[op], depth + 1)
-        br_put(";\n")
+        br_emit_assign(src, n, depth)
+        br_eol()
     } else if sym == lw_s_expr_stmt && fl_sym(first) == lw_s_call_expr {
         br_expr(src, first, depth + 1)
-        br_put(";\n")
+        br_eol()
     } else {
         // A block can end with a value expression without an expr_stmt
         // wrapper. Only the grammar permits this position, after all statements.
         if !br_deferred {
-            br_put("return ")
+            if br_compact && br_starts_no_kw_space(src, n) {
+                br_put("return")
+            } else {
+                br_put("return ")
+            }
         }
         br_expr(src, n, depth + 1)
-        br_put(";\n")
+        br_eol()
     }
 }
 
@@ -937,11 +1718,17 @@ func br_import(src: []u8, spec: u32) {
         return
     }
     br_namespace[slot] = true
-    br_put("import * as kd_")
-    br_put(br_identifier(src, alias))
-    br_put(" from ")
+    if br_compact {
+        br_put("import*as ")
+        br_put_short(slot)
+        br_put(" from")
+    } else {
+        br_put("import * as kd_")
+        br_put(br_identifier(src, alias))
+        br_put(" from ")
+    }
     br_string(src, path)
-    br_put(";\n")
+    br_eol()
 }
 
 func br_export(src: []u8, decl: u32, node: u32, binding: u32) {
@@ -966,22 +1753,27 @@ func br_export(src: []u8, decl: u32, node: u32, binding: u32) {
         return
     }
     br_export_names[br_exports] = name
+    br_export_nodes[br_exports] = binding
+    br_export_is_fn[br_exports] = ast_kind[decl] == AST_DECL_FN
     br_exports += 1
-    br_put("export {kd_")
-    br_put(br_identifier(src, binding))
-    br_put(" as ")
-    br_put(name)
-    br_put("};\n")
+    if !br_compact {
+        br_put("export {kd_")
+        br_put(br_identifier(src, binding))
+        br_put(" as ")
+        br_put(name)
+        br_put("};\n")
+    }
 }
 
 // A browser.Value constant binds a host value once at module initialization.
 // Bind after emitting its initializer so it cannot reference itself.
-func br_constants(src: []u8, node: u32) {
+func br_constants(src: []u8, node: u32, cont: bool) -> bool {
     var spec = fl_child(node, lw_s_const_spec)
     guard spec != 0 else {
         br_fail(node, "expected a browser constant")
-        return
+        return cont
     }
+    var has_const = cont
     while spec != 0 && br_error == "" {
         if fl_sym(spec) == lw_s_const_spec {
             let name = lw_first[spec]
@@ -996,21 +1788,37 @@ func br_constants(src: []u8, node: u32) {
                 ty = "bool"
             } else if kind != lw_s_int_literal && kind != lw_s_float_literal {
                 br_fail(spec, "expected a string, boolean or decimal browser constant")
-                return
+                return has_const
             }
             if lw_eq(src, name, "main") || (lw_eq(src, lw_next[name], ":") && !lw_eq(src, lw_next[lw_next[name]], ty)) {
                 br_fail(spec, "invalid browser constant name or type")
-                return
+                return has_const
             }
-            br_put("const kd_")
-            br_put(br_identifier(src, name))
+            if br_compact && has_const {
+                br_drop_semi()
+                br_put(",")
+            } else if br_compact {
+                br_put("let ")
+            } else {
+                br_put("const ")
+            }
+            let slot = br_count
+            let _ident = br_identifier(src, name)
+            if br_compact {
+                br_put_short(slot)
+            } else {
+                br_put("kd_")
+                br_put(_ident)
+            }
             br_put("=")
             br_expr(src, value, 0)
             br_bind(src, name, false, false, 0)
-            br_put(";\n")
+            br_eol()
+            has_const = true
         }
         spec = lw_next[spec]
     }
+    return has_const
 }
 
 func browser_emit(blob: []u8, src: []u8) -> bool {
@@ -1023,6 +1831,8 @@ func browser_emit(blob: []u8, src: []u8) -> bool {
     br_exports = 0
     br_loops = 0
     br_host = false
+    br_global_count = 0
+    br_global_alias = false
     lw_init_syms(blob)
     br_embed_sym = ast_find_sym(blob, "embed_str_expr")
     let spec = ast_find_sym(blob, "import_spec")
@@ -1064,20 +1874,38 @@ func browser_emit(blob: []u8, src: []u8) -> bool {
             return false
         }
     }
-    let entry = br_find(src, "main") != br_count
-    guard (br_host || br_used > 0) && (entry || br_exports > 0) else {
+    let entry_slot = br_find(src, "main")
+    let entry = entry_slot != br_count
+    guard (br_host || br_used > 0 || br_exports > 0) && (entry || br_exports > 0) else {
         br_error = "expected a browser entry point or an export"
         return false
     }
     // A plain script still runs with a private scope. A real ES module
     // already has strict mode and its own scope.
-    let module = br_used != 0
+    let module = br_used != 0 || br_exports != 0
     if !module {
-        br_put("\"use strict\";\n(()=>{\n")
+        if br_compact {
+            br_put("\"use strict\";(()=>{")
+        } else {
+            br_put("\"use strict\";\n(()=>{\n")
+        }
+    }
+    var has_const = false
+    if br_compact && br_host {
+        for i in 0..g_ast_decl_count {
+            if ast_kind[i] == AST_DECL_CONST || ast_kind[i] == AST_DECL_FN {
+                br_count_nonstd_globals(src, ast_cst_node[i], 0)
+            }
+        }
+        if br_global_count >= 3 {
+            br_global_alias = true
+            br_put("let $=globalThis;")
+            has_const = true
+        }
     }
     for i in 0..g_ast_decl_count {
         if ast_kind[i] == AST_DECL_CONST {
-            br_constants(src, ast_cst_node[i])
+            has_const = br_constants(src, ast_cst_node[i], has_const)
         }
     }
     for i in 0..g_ast_decl_count {
@@ -1087,13 +1915,18 @@ func browser_emit(blob: []u8, src: []u8) -> bool {
         let node = ast_cst_node[i]
         let name = lw_next[lw_first[node]]
         let saved = br_count
+        let fn_slot = br_find(src, br_identifier(src, name))
+        let exp_name = br_exported_fn_name(src, fn_slot)
+        if br_compact && exp_name != "" {
+            br_put("export ")
+        }
         br_async = br_awaits(src, lw_last[node], 0)
         if br_async {
             br_put("async ")
         }
-        br_put("function kd_")
-        br_put(br_identifier(src, name))
-        br_parameters(src, lw_next[name], 0)
+        br_put("function ")
+        br_put_slot(src, fn_slot)
+        br_parameters(src, lw_next[name], 0, false)
         br_stmt(src, lw_last[node], 0)
         br_count = saved
         if br_error != "" {
@@ -1101,10 +1934,42 @@ func browser_emit(blob: []u8, src: []u8) -> bool {
         }
     }
     if entry {
-        br_put("kd_main();\n")
+        br_put_slot(src, entry_slot)
+        br_put("()")
+        br_eol()
+    }
+    if br_compact && br_exports > 0 {
+        var emitted_any = false
+        for i in 0..br_exports {
+            if br_export_is_fn[i] {
+                continue
+            }
+            if !emitted_any {
+                br_put("export{")
+                emitted_any = true
+            } else {
+                br_put(",")
+            }
+            let bind_name = br_identifier(src, br_export_nodes[i])
+            let slot = br_find(src, bind_name)
+            br_put_slot(src, slot)
+            if br_export_names[i] != "" {
+                br_put(" as ")
+                br_put(br_export_names[i])
+            }
+        }
+        if emitted_any {
+            br_put("}")
+        }
+    } else {
+        br_drop_semi()
     }
     if !module {
-        br_put("})();\n")
+        if br_compact {
+            br_put("})()")
+        } else {
+            br_put("})();\n")
+        }
     }
     return br_error == ""
 }
