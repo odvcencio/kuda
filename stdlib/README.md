@@ -51,8 +51,8 @@ To look something up:
 | `std.http` | HTTP/1.1 requests and responses, and a TCP listener |
 | `std.https` | Fetches a file over HTTPS |
 | `std.url` | Takes `http`, `https` and `unix` addresses apart, and has percent-encoding |
-| `std.tls` | A TLS 1.3 client. Nobody outside this project has reviewed it. |
-| `std.x509` | Reads certificates and checks a chain |
+| `std.tls` | TLS 1.3, client and server, with or without a client certificate. Nobody outside this project has reviewed it. |
+| `std.x509` | Reads certificates, checks the chain of a server or a client, and makes P-256 certificates |
 | `std.mesh` | Encrypted packets between two nodes over UDP, with keys that are meant to resist quantum computers. Nobody outside this project has reviewed it. |
 | `std.plan9` | The messages of the 9P2000.L protocol, a small client for TCP and Unix sockets, a server for one folder, and a check of the seal in a program file |
 

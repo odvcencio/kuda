@@ -230,6 +230,16 @@ The [compiler manual](../kudac/standalone/README.md#fetch-a-module) describes `k
 
 Nobody outside this project has reviewed `std.tls` and `std.mesh`. `std.x509` does not ask whether a certificate was revoked.
 
+For mutual TLS with `std.tls`:
+
+- `AcceptMtls` refuses a client that has no certificate, a certificate that does not lead to `client_roots`, or a certificate without its key. In TLS 1.3 the client is done first: its `ConnectMtls` returns without an error, and its next `Read` gives `TlsErr.Alert(code)`. The code is 50 for no certificate, 48 for an unknown authority, 45 for a certificate outside its dates, 42 or 43 for another fault of the certificate, and 51 for the wrong key.
+- Take the two steps from one pair: `AcceptBegin` with `AcceptComplete`, or `AcceptMtlsBegin` with `AcceptMtlsComplete`. A mix fails with `TlsErr.Unexpected`.
+- After an error of a connect or an accept, the `Conn` is closed and names no peer, also if it held an open connection before.
+- `PeerCommonName` is empty if no client was authenticated, and also if the certificate has no common name that can be read. `IsMutualTls` tells the two apart. Two certificates can have the same common name. `PeerCertSha256` is the digest of the whole certificate.
+- `PeerIssuerCommonName` is the common name in the issuer field of the client's certificate. That is the authority that signed the client's certificate: an intermediate authority if the chain has one, and not the root above it. A certificate whose issuer name is longer than 256 bytes ends the handshake with `x509.CertErr.TooLong`.
+- `x509.VerifyClient` fails with `CertErr.TooLong` if the name does not fit the buffer that you pass. `AcceptMtls` takes names of up to 256 bytes.
+- `ConnectMtls` signs with ECDSA, P-256 and SHA-256 only. If the server does not take that, it fails with `TlsErr.Scheme` and does not send the certificate.
+
 ### Cryptography
 
 | Module | Use it to | One call |
