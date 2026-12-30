@@ -18,7 +18,24 @@ Attributes and message formats are not the same as in GoSX. Shimu uses names suc
 
 ## Interactive parts
 
-Write the part as a Kuda file that imports `x.browser`, and build it for the page:
+Write the part as a Kuda file that imports `x.browser`. This one, `counter.kd`, counts clicks on a button:
+
+```kuda-browser
+pkg counter
+
+import x.browser
+
+func main() {
+    let more = browser.Global().document.getElementById("more")
+    var count = 0
+    more.addEventListener("click", |event: browser.Value| {
+        count += 1
+        more.textContent = count
+    })
+}
+```
+
+Build it for the page:
 
 ```sh
 kuda build --target=browser counter.kd counter.js
@@ -31,7 +48,7 @@ Then load the file at the end of the page. It needs no other script and no packa
 <script src="counter.js"></script>
 ```
 
-In the source, `browser.Global().document` is the page. You read and set its properties and give it functions for events, as in JavaScript. `kuda check --target=browser counter.kd` checks the file. [Web pages and 3D graphics](WEB_AND_GFX3D.md) shows how to write one.
+In the source, `browser.Global().document` is the page. You read and set its properties and give it functions for events, as in JavaScript. `kuda check --target=browser counter.kd` checks the file. [Web pages and 3D graphics](WEB_AND_GFX3D.md#write-browser-code-in-kuda) shows more, such as callbacks that wait for a promise, and [ES modules](WEB_AND_GFX3D.md#import-and-export-es-modules).
 
 ## A message header
 

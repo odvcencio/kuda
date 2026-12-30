@@ -1,6 +1,7 @@
 # Export a textured GLB from Kuda
 
-Generate a small, self-contained model. Run the command at the repository
+A GLB file holds a 3D model with its textures in one file, in the binary form
+of glTF. This command generates a small one. Run it at the repository
 root and choose a new output file.
 
 ```text

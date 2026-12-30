@@ -1,5 +1,8 @@
 # Sample brushed and polished reflection
 
+`ggxBRDF` computes how much light a rough or brushed surface reflects from
+one direction to another. Such a function is called a BRDF, and GGX is the
+model of roughness behind it.
 Use `ggxBRDF` for a direct light. This screen material sweeps the light
 direction across a copper-colored surface. Swap the two components of
 `alpha` to turn the elongated highlight by 90 degrees.
@@ -58,7 +61,7 @@ sampling distribution and brighten rough surfaces.
 | `ggxEnergyCompensation(nv,roughness,f0)` | RGB factor, at least 1, that gives back the light a rough surface loses in `ggxBRDF`. `nv` is the cosine of the view angle, `v.z` in the local frame. |
 
 Views on or below the horizon produce zero. A light below the horizon
-also has zero BRDF and PDF. The density over the upper hemisphere
+also has zero BRDF and probability density (PDF). The density over the upper hemisphere
 integrates to the probability of accepting a draw. For unit slope
 widths and a head-on view the density is `1/(4π)`, so half the draws
 are rejected.
@@ -106,7 +109,7 @@ material CastMetal kind screen {
 - The fit is for two equal widths. For a brushed metal pass
   `sqrt(sqrt(alpha.x*alpha.y))`. The light that comes back then also
   depends on the direction of the brush: one width 1.45 times the other
-  gave an error of up to about 8%, and twice the other up to about 15%.
+  gave an error of up to about 8%, and twice the other up to about 17%.
 - The factor belongs to `ggxBRDF`. Do not apply it to
   [`pbrEnvBRDFApprox`](SELENA_PBR.md), which has a different error.
 

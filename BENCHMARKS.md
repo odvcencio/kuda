@@ -4,7 +4,7 @@ This page has two parts: sizes that you can measure yourself in a minute, and a 
 
 ## Sizes you can measure now
 
-Measured on 29 December 2026 with `kuda 0.19.0`. A build gives the same bytes every time, so you should get the same numbers from the same version. Run these in a checkout of this repository:
+Measured on 29 December 2026 with `kuda 0.19.0`. A build gives the same bytes every time, so you should get the same numbers from the same version. For the three programs in `examples/` on `linux/amd64`, v0.20.0 gives these numbers too. A compiler built from `main` gives other numbers in some rows, because its builds use the [intermediate form](kudac/standalone/README.md#compile-through-the-intermediate-form) unless you add `--mir=off`. Run these in a checkout of this repository:
 
 ```sh
 kuda build -o app examples/hello_cell.kd

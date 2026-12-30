@@ -38,7 +38,7 @@ The landing page and the documentation send no JavaScript. The playground works 
 
 ## Version numbers
 
-The text names no version of Kuda. `kuda.toml` is the one place with numbers: `version` for the site, and the version of Shimu under `[dependencies]`.
+The text does not name the current version of Kuda, so a release does not change it. `kuda.toml` is the one place with numbers: `version` for the site, and the version of Shimu under `[dependencies]`.
 
 ## Build
 
