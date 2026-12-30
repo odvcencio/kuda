@@ -360,7 +360,7 @@ cmp rebuilt next
 
 The first build uses the library sources inside `bin/kuda`. The build with `--bundle` reads them from the disk and makes the parser tables again from `grammar/kuda.rules`. Use that form after you edit the grammar, the runtime or the standard library.
 
-`native.libs` lists the modules of the compiler, the runtime and the libraries. Its paths start at the working directory. **Use only a list that you trust**, because it defines the runtime of every program and the system calls in it.
+`native.libs` lists the modules of the compiler, the runtime and the libraries. Its paths start at the working directory. **Use only a list that you trust**, because it defines the runtime of every program and the system calls in it. For older seeds whose bundle limit cannot load `native.libs` directly (such as `v0.20.0`'s 8 MiB cap), `kudac/standalone/bootstrap.libs` (122 entries, ~4.55 MiB framed at `c83d12eb`) is used automatically by `build.kd` as a slim stage-0 bundle.
 
 #### Rebuild the compiler from a checkout
 
@@ -1207,6 +1207,7 @@ keys.kd:6 near 'Pick': KD4401 @constant_time violated in main.Pick: variable-lat
 
 - `check` and `build` look at the functions that the program uses. For a library without `main`, and for a function that nothing calls, use `kuda verify`, which checks the source only.
 - `--tape` and `--instrument=counts` skip this check, and the build prints a note.
+- `check`, `build`, `verify`, and `facts --json` also audit callees of single `return g(x)` tail-call wrappers and inlined callees.
 - The check does not follow a secret that a called function writes through a `&mut` argument or into a slice. A variable that is filled that way counts as public in the caller, so a branch on it passes. Return the value instead, or keep the code that branches out of the function with `@constant_time`.
 - **The check finds known causes. It does not measure time**, and it knows nothing about a certain processor.
 
@@ -1315,6 +1316,8 @@ A parameter of type `&T` or `&mut T` takes a reference to a `T`. `check` and `bu
 | `&mut n` | `&usize` | Accepted |
 
 A function can pass its `&mut T` parameter on as `&T` or `&mut T`, and its `&T` parameter only as `&T`. A method call takes the reference to its receiver for you. The name of an arena is a `&mut` reference. In the same way a `[]mut T` can stand for a `[]T`, and not the other way.
+
+Unary and binary arithmetic, ordering, bitwise, and logical operators reject `&T`, `&mut T`, and `chan<T>` with `KD2015` (dereference references explicitly with `*p`). Only `==` and `!=` between matching reference or channel types, and `??`, are accepted; reference equality preserves array lengths and handles inferred locals.
 
 ### Stores through something held for reading only
 
@@ -2838,7 +2841,7 @@ Such a program opens its tape before the seal applies, so a program without writ
 
 ### Limits of this version
 
-- `--tape` refuses `proc.exec`, because another program takes over, and `proc.fork` and `proc.try_wait`, because a tape cannot replay a second process. It also refuses `rfork`, `fs.mmap_ro` and `clock.sleep_ms`.
+- `--tape` refuses `proc.exec`, because another program takes over, and `proc.fork` and `proc.try_wait`, because a tape cannot replay a second process. It also refuses `rfork` and `fs.mmap_ro`. `clock.sleep_ms` (`nanosleep`, syscall `35`) is recorded and replayed, including restoring the 16-byte `rem` timespec on `EINTR` (`-4`).
 - `--tape` supports package builds. `kuda run`, `kuda test` and the [single-file driver](#choose-a-platform) do not accept it.
 - A child of `proc.spawn` writes to the terminal itself. Its exit status is on the tape and its output is not. `proc.run` returns the output to the program, so it replays in full.
 - The program always has a stack of 8 MiB, whatever `ulimit -s` says. The tape uses file descriptor 200, so `ulimit -n` must be higher than that.
@@ -6024,7 +6027,7 @@ These functions need no import. `docs/SPEC.md` describes the language around the
 | `fs.readlink(path: str, mut buf: []mut u8) -> !usize` | `/fs:ro` | Reads the target of a symbolic link |
 | `clock.sleep_ms(ms: u32)` | `/clock:ro` | Waits. In a program with tasks use `alt { timeout(5ms) => {}, }`, which lets other tasks run |
 
-A read, a write or a `clock.sleep_ms` that a signal interrupts goes on. `--tape` refuses `clock.sleep_ms`.
+A read, a write or a `clock.sleep_ms` that a signal interrupts goes on. Under `--tape`, `nanosleep` (syscall `35`) is recorded and replayed, restoring the 16-byte `rem` timespec on `EINTR` (`-4`).
 
 #### Child processes
 

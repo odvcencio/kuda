@@ -387,6 +387,8 @@ From weakest to strongest binding:
 
 `+= -= *= /= %= |= &= ^= <<= >>=` assign and compute in one statement. They have no value.
 
+Arithmetic, ordering, bitwise, and logical operators (unary and binary) reject `&T`, `&mut T`, and `chan<T>` (`KD2015`; dereference references explicitly with `*p`). Only `==` and `!=` between matching reference or channel types, and `??`, are accepted.
+
 `<`, `<=`, `>` and `>=` on two texts compare byte by byte, as unsigned numbers. A text that is the start of the other one is the smaller one. A `str` and a `[]u8` can stand on either side.
 
 `%` on two floats is the exact remainder with the sign of the left side, as the C function `fmod` gives it. `x % 0.0` is a NaN.
