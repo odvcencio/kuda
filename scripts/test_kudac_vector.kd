@@ -857,6 +857,131 @@ func builds() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     used = mark
 }
 
+func vectorFacts(source: str, option: str, want: usize) -> bool uses /proc:exec, /fs:rw {
+    let file = path("program.facts.json")
+    fs.unlink(file)
+    guard build(source, "--facts", option) == 0 else {
+        return false
+    }
+    let fd = fs.open_ro(file)
+    guard fd.err == 0 else {
+        return false
+    }
+    defer fs.close(fd.val)
+    let data = fs.pread(fd.val, 0 as u64, output[..])
+    guard data.err == 0 else {
+        return false
+    }
+    let expected = cat("\"vectors\": ", digits(want))
+    var start: usize
+    for i in 0..data.val {
+        if output[i] != 10u8 {
+            continue
+        }
+        let line = output[start..i].as_str()
+        start = i + 1
+        if str.contains(line, "\"name\": \"t.work\"") && str.contains(line, expected) {
+            return true
+        }
+    }
+    return false
+}
+
+// Four independent f32 lanes can share an XMM register. Check the
+// scalar switch separately from the proof switch used by check().
+func fourLanes() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let arithmetic = """
+        pkg t
+        var values: [16]f32
+        @inline(never)
+        func work(scale: f32) {
+            for i in 0..4 {
+                let x = values[i]
+                let y = values[i + 4]
+                values[i + 8] = x * scale + y
+                values[i + 12] = y - x * scale
+            }
+        }
+        func main() uses /io/stdout:wo {
+            for i in 0..8 { values[i] = (i + 1) as f32 }
+            work(2.0)
+            for i in 8..16 { println("{}", values[i] as i32) }
+        }
+        """
+    slowOnArm = mirOnly(1)
+    check("four f32 lanes with a scalar factor", arithmetic, mirOnly(1), 0, "7\n10\n13\n16\n3\n2\n1\n0\n")
+    verdict("four f32 lanes respect --simd=scalar", counted("four f32 lanes", arithmetic, "--simd=scalar", 0))
+    if !mac {
+        verdict("four f32 lanes report vector code in facts", vectorFacts(arithmetic, "--simd=auto", mirOnly(1)) && vectorFacts(arithmetic, "--simd=scalar", 0))
+    }
+    check("four ordered picks keep ties and unordered operands", """
+        pkg t
+        var values: [16]f32
+        @inline(never)
+        func work() {
+            for i in 0..4 {
+                let x = values[i]
+                let y = values[i + 4]
+                var low = y
+                var high = y
+                if x < y { low = x }
+                if x > y { high = x }
+                values[i + 8] = low
+                values[i + 12] = high
+            }
+        }
+        func main() uses /io/stdout:wo {
+            values[0] = 0.0
+            values[4] = math.f32_from_bits(0x80000000u32)
+            values[1] = math.f32_from_bits(0x7fc00001u32)
+            values[5] = 1.0
+            values[2] = 2.0
+            values[6] = math.f32_from_bits(0x7fc00002u32)
+            values[3] = 2.0
+            values[7] = 1.0
+            work()
+            for i in 8..16 { println("{}", math.f32_bits(values[i])) }
+        }
+        """, mirOnly(1), 0, "2147483648\n1065353216\n2143289346\n1065353216\n2147483648\n1065353216\n2143289346\n1073741824\n")
+    slowOnArm = 0
+    check("four lanes with a shifted dependency stay scalar", """
+        pkg t
+        var a: [8]f32
+        func main() uses /io/stdout:wo {
+            a[0] = 1.0
+            for i in 0..4 { a[i + 1] = a[i] * 2.0f32 + 1.0f32 }
+            println("{}", a[4] as i32)
+        }
+        """, 0, 0, "31\n")
+    check("a value used after the loop stays scalar", """
+        pkg t
+        var a: [4]f32
+        @inline(never)
+        func last() -> f32 {
+            var result: f32
+            for i in 0..4 {
+                result = a[i] * 2.0f32
+                a[i] = result + 1.0f32
+            }
+            return result
+        }
+        func main() uses /io/stdout:wo {
+            a[3] = 4.0
+            let result = last()
+            println("{} {}", result as i32, a[3] as i32)
+        }
+        """, 0, 0, "8 9\n")
+    check("a changing factor cannot be broadcast", """
+        pkg t
+        var a: [4]f32
+        func main() uses /io/stdout:wo {
+            a[0] = 2.0
+            for i in 0..4 { a[i] = a[0] * 2.0f32 + 1.0f32 }
+            println("{}", a[3] as i32)
+        }
+        """, 0, 0, "11\n")
+}
+
 // Every case, with the default options and with --direct.
 func both() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let ways: [2]bool = [false, true]
@@ -864,6 +989,7 @@ func both() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         let mark = used
         direct = way
         types()
+        fourLanes()
         forms()
         ends()
         edges()

@@ -611,3 +611,193 @@ func mirSimdSumOut(i: usize) {
     here(done)
     mirFpDone(i, 0)
 }
+
+// A four-lane loop can use the scalar allocator's XMM assignments if all
+// its intermediate values stay in registers and none leave the loop.
+// Frame and global addresses belong to separate regions. Within a region,
+// every indexed access starts at the same residue modulo 16. Two such
+// accesses are either disjoint or refer to the same lane in each iteration.
+func mirFourRegion(i: usize) -> usize {
+    var base = insts[i].a
+    var offset = insts[i].n
+    if insts[base].op == MAddr {
+        let index = insts[base].b
+        if index != 0 {
+            guard insts[index].op == MShl && insts[insts[index].b].op == MConst && (insts[insts[index].b].n & 63) >= 4 else {
+                return 0
+            }
+        }
+        offset += insts[base].n
+        base = insts[base].a
+    }
+    let op = insts[base].op
+    guard op == MGlobal || op == MFrame else {
+        return 0
+    }
+    if insts[i].b != 0 && ((insts[base].n + offset) & 15) != 0 {
+        return 0
+    }
+    if op == MGlobal {
+        return 1
+    }
+    return 2
+}
+
+func mirFourLocal(i: usize, h: usize) -> bool {
+    var u = mirFirstUse[i]
+    while u != 0 {
+        if mirUseList[u].edge != 0 || insts[mirUseList[u].inst].block != h {
+            return false
+        }
+        u = mirUseList[u].next
+    }
+    return true
+}
+
+// Recognize "if a < b { result = a }" with b as the default (and
+// similarly for >). MINPS and MAXPS keep the second operand on ties
+// and unordered comparisons. Reversing either input would change that.
+func mirFourPick(i: usize) -> bool {
+    let c = insts[i].prev
+    return insts[i].op == MPick && insts[i].c == c && insts[c].op == MFcmp && mirUseCount[c] == 1 && (insts[c].s == CmpUlt || insts[c].s == CmpUgt) && insts[c].a == insts[i].a && insts[c].b == insts[i].b
+}
+
+func mirFourBody(h: usize, phi: usize, step: usize) -> bool {
+    var writes: usize
+    var broadcasts: usize
+    var i = insts[phi].next
+    while i != step {
+        let op = insts[i].op
+        if op == MFcmp && mirFourPick(insts[i].next) {
+            i = insts[i].next
+            continue
+        }
+        guard insts[i].ty == F32 else {
+            return false
+        }
+        if op != MStore && (mirFpReg[i] == 0 || !mirFourLocal(i, h)) {
+            return false
+        }
+        if op == MLoad || op == MStore {
+            let region = mirFourRegion(i)
+            guard region != 0 && insts[insts[i].a].block != h else {
+                return false
+            }
+            if op == MLoad && insts[i].b == 0 {
+                broadcasts |= region
+            } else if insts[i].b != phi || insts[i].s != 2 {
+                return false
+            } else if op == MStore {
+                writes |= region
+            }
+        } else if op != MAdd && op != MSub && op != MMul && !mirFourPick(i) {
+            return false
+        }
+        i = insts[i].next
+    }
+    return writes != 0 && (writes & broadcasts) == 0
+}
+
+func mirFourSplat(r: usize) {
+    mirXmmReg(0, 0x0f, 0xc6, r, r) // shufps r, r, 0
+    byte(0)
+}
+
+func mirFourInput(x: usize, h: usize, scratch: usize) -> usize {
+    if insts[x].block == h {
+        return mirFpGoal(x)
+    }
+    mirFpFetch(scratch, x)
+    mirFourSplat(scratch)
+    return scratch
+}
+
+func mirFourInstruction(i: usize, h: usize) {
+    let op = insts[i].op
+    if op == MFcmp {
+        return
+    }
+    if op == MStore {
+        let src = mirFourInput(insts[i].c, h, 1)
+        memory(0x0f11, src, false, mirBaseOf(insts[i].a, insts[i].n, 0))
+        return
+    }
+    let dst = mirFpGoal(i)
+    if op == MLoad {
+        let addr = mirBaseOf(insts[i].a, insts[i].n, 0)
+        if insts[i].b == 0 {
+            mirFpLoadMem(dst, addr, F32)
+            mirFourSplat(dst)
+        } else {
+            memory(0x0f10, dst, false, addr) // movups
+        }
+        return
+    }
+    let lhs = mirFourInput(insts[i].a, h, 0)
+    let rhs = mirFourInput(insts[i].b, h, 1)
+    var out = dst
+    if dst == rhs {
+        out = 2
+    }
+    var opcode: usize = 0x58 // addps
+    if op == MSub {
+        opcode = 0x5c
+    } else if op == MMul {
+        opcode = 0x59
+    } else if op == MPick {
+        opcode = 0x5d
+        if insts[insts[i].c].s == CmpUgt {
+            opcode = 0x5f
+        }
+    }
+    mirFpCopy(out, lhs, F32)
+    mirXmmReg(0, 0x0f, opcode, out, rhs)
+    mirFpCopy(dst, out, F32)
+}
+
+// mirSplit places an empty jump block on the back edge to the sole phi.
+// Only replace an exact 0..4 loop. Any remaining check, side exit, spill
+// or unproved memory dependence leaves the original scalar loop intact.
+func mirFourLoop(h: usize, next: usize) -> bool {
+    let phi = blocks[h].first
+    let end = blocks[h].last
+    guard insts[phi].op == MPhi && insts[phi].b == 2 && insts[phi].ty == U64 && insts[end].op == MBranch else {
+        return false
+    }
+    let back = insts[end].n
+    let jumpBack = blocks[back].first
+    guard jumpBack == blocks[back].last && insts[jumpBack].op == MJump && insts[jumpBack].n == h && insts[end].s != back else {
+        return false
+    }
+    let test = insts[end].prev
+    let step = insts[test].prev
+    guard insts[end].a == test && insts[test].op == MCmp && insts[test].s == CmpUlt && insts[test].a == step && mirIs(insts[test].b, 4) && mirUseCount[test] == 1 else {
+        return false
+    }
+    guard insts[step].op == MAdd && insts[step].ty == U64 && insts[step].a == phi && mirIs(insts[step].b, 1) && mirUseCount[step] == 2 && mirFourLocal(phi, h) else {
+        return false
+    }
+    let edge = mirTrueEdge(back)
+    guard mirIncoming(phi, edge) == step else {
+        return false
+    }
+    for j in insts[phi].a..insts[phi].a + 2 {
+        if mirFrom[j] != edge && !mirIs(mirArgs[j], 0) {
+            return false
+        }
+    }
+    guard mirFourBody(h, phi, step) else {
+        return false
+    }
+    checkTally.loops += 1
+    var i = insts[phi].next
+    while i != step {
+        mirFourInstruction(i, h)
+        i = insts[i].next
+    }
+    let exit = mirLanding(insts[end].s)
+    if exit != next {
+        mirLeap(0, exit)
+    }
+    return true
+}

@@ -11,7 +11,7 @@ The [runner](run_scene_bench.kd) uses `dist/kuda` by default. Set `KUDA_BIN` to 
 
 The scene has 16,384 moving boxes and 256 rigs with 64 bones each. Each frame refits the bounding volume hierarchy, culls boxes outside the camera view, computes joint and normal matrices, sorts visible draws and packs 128 bytes of uniforms per draw. The benchmark measures CPU work through the last packed command. It issues no GPU calls.
 
-The tree topology stays fixed, so initialization records each node's first leaf ID and count. Each frame updates all bounding boxes and computes camera depth before culling. Joint transforms are affine, and the bind poses contain only translations. Skinning computes three rows per transform and reuses the basis columns for the normal matrix.
+Each tree node has two four-float rows. The first three lanes hold the bounds and the fourth carries the leaf ID or count. Culling moves four boxes together and tests them against each of the six camera planes. It computes depth only for visible boxes. Skinning composes all four rows of a joint transform together and reuses the basis columns for the normal matrix.
 
 Material IDs already order draws by pass and pipeline, and culling emits instance IDs in ascending order. Three stable 10-bit radix passes sort the 29 bits for material, depth and mesh while preserving the instance ID as the tie-breaker.
 
@@ -26,7 +26,17 @@ dist/scene3d-bench --snapshot 0 | sha256sum
 dist/scene3d-bench --snapshot 499 | sha256sum
 ```
 
-These hashes come from the [v0.22.0 reference](https://github.com/odvcencio/kuda/tree/v0.22.0/bench/scene3d/c23) built with Clang at `-O2 -ffp-contract=off`. The [snapshot](frame/kernels/snapshot.kd) contains the header, bounds, all tree nodes, visibility mask and IDs, skin and normal matrices, uniforms and draw commands in little-endian order.
+To compare all 500 frames on amd64, stream the snapshots into a checksum. Each command reads 2,281,914,160 bytes. Run the first command after building the benchmark with the runner above.
+
+```sh
+dist/scene3d-bench --snapshot all | sha256sum
+dist/kuda build -O2 --simd=scalar --seal=strict --facts -o dist/scene3d-scalar bench/scene3d/frame
+dist/scene3d-scalar --snapshot all | sha256sum
+```
+
+Both streams should have SHA-256 `306836146392e29a9c6fbaba3e1914ca5319e7d58e90edf5245eeed974edc6e3`. Run `dist/scene3d-scalar` without arguments to time the same source with vectorization disabled.
+
+The individual frame hashes below come from the [v0.22.0 reference](https://github.com/odvcencio/kuda/tree/v0.22.0/bench/scene3d/c23) built with Clang at `-O2 -ffp-contract=off`. The [snapshot](frame/kernels/snapshot.kd) contains the header, bounds, all tree nodes, visibility mask and IDs, skin and normal matrices, uniforms and draw commands in little-endian order.
 
 | Frame | Visible draws | Bytes | SHA-256 |
 | --- | ---: | ---: | --- |

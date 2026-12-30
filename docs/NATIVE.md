@@ -24,6 +24,8 @@ Use `--cpu=generic` (the default) for distribution. It targets SSE2 on amd64 and
 
 `--fast` and `-O0` select the direct compiler. `-O2` selects the default optimizing compiler. Use `--simd=scalar` to compare a loop with its scalar version. `--fast-math` separately allows the optimizer to regroup floating-point sums and fuse multiply-add operations in dot products. This can change the result. Leave it off when the order of rounding matters.
 
+On amd64, `-O2` can pack a `for i in 0..4` loop into four `f32` lanes. This works for independent loads and stores, addition, subtraction, multiplication and ordered comparisons that select the smaller or larger input. Products and sums round separately. The compiler keeps the scalar loop when it cannot rule out dependencies between lanes, when a bounds check remains in the loop or when a packed value would spill. Use `--proof-opt=count` for the total number of loops with vector code or inspect `vectors` in the `--facts` output for each function.
+
 The second command **runs your program** once on Linux with `README.md` as its argument, then rebuilds it using the measured counts. Choose a representative input that is safe to run. The training program can write files or perform other operations just as it would when run by hand. See [how to use measured counts](../kudac/standalone/README.md#use-measured-counts).
 
 ## Build for another platform
