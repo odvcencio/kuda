@@ -93,8 +93,8 @@ These options of `kuda build` have no section of their own:
 | `kuda explain file.kd`, `kuda explain folder` | Prints the capabilities, the layout of each struct, and size and stack of each function: of one file, or of a whole package |
 | `kuda explain-error KD4201` | Prints the cause of an error code and how to fix it. `--all` lists every code |
 | `kuda idioms`, `kuda api syntax` | Print the style guide, and a short reference by topic |
-| `kuda entity list a.kd`, `kuda entity diff a.kd b.kd` | List the declarations of a file, and compare two files by declaration |
-| `kuda merge --base base.kd ours.kd theirs.kd` | Merges two versions of a file by declaration and prints the result. Status 1 means that it contains conflict markers |
+| `kuda entity list a.kd`, `kuda entity diff a.kd b.kd` | List the declarations of a file, and compare two files by declaration. A `capability_widened` line names the entries that a function gains |
+| `kuda merge --base base.kd ours.kd theirs.kd` | Merges two versions of a file by declaration and prints the result. Order, groups and comments stay. `--check` checks the result with the other files of its package. Status 1 means that it contains conflict markers, and status 2 is an error |
 | `kuda merge-driver` | The same for Git, which calls it with the names of three files. It writes the result into the second one |
 | `kuda selena --check fill.sel` | Checks a Selena shader or a graph of shader passes, as `kuda check fill.sel` does. `--wgsl` and `--metal` print a shader for WebGPU and for Metal, and `--plan` prints the plan of a compute shader or a graph as JSON |
 | `kuda font inspect file.ttf` | Reads, checks, cuts down and builds font files. `docs/TYPEFACES_AND_FONTS.md` has the details |
