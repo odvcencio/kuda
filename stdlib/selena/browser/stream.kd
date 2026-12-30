@@ -26,8 +26,13 @@ func report(p: browser.Value) {
 
 // A host may ignore Range and return the whole bank. Refuse it before
 // reading the body. Bound the received bytes even with chunked responses.
-func receive(reader: browser.Value, bytes: browser.Value, offset: f64) -> browser.Value {
-    return reader.read().then(|part: browser.Value| {
+func receive(reader: browser.Value, bytes: browser.Value) -> browser.Value {
+    // Keep one bounded destination, even if the server fragments the
+    // page into many small chunks. Release the reader on abort as well.
+    defer reader.releaseLock()
+    var offset = 0
+    while true {
+        let part = browser.Await(reader.read())
         if part.done {
             if offset == bytes.length {
                 return bytes
@@ -35,12 +40,12 @@ func receive(reader: browser.Value, bytes: browser.Value, offset: f64) -> browse
             return null
         }
         if part.value.length > bytes.length - offset {
-            reader.cancel()
+            browser.Await(reader.cancel())
             return null
         }
         bytes.set(part.value, offset)
-        return receive(reader, bytes, offset + part.value.length)
-    })
+        offset += part.value.length
+    }
 }
 
 func loadPage(p: browser.Value, job: browser.Value) -> browser.Value {
@@ -52,17 +57,16 @@ func loadPage(p: browser.Value, job: browser.Value) -> browser.Value {
     let span = entry.offset + "-" + (entry.offset + entry.bytes - 1)
     let headers = browser.Object.{ Range: "bytes=" + span }
     let options = browser.Object.{ headers: headers, mode: "same-origin", redirect: "error", signal: job.controller.signal }
-    return env.fetch(p.url, options).then(|response: browser.Value| {
-        let length = response.headers.get("Content-Length")
-        let range = response.headers.get("Content-Range")
-        if response.status != 206 || range != "bytes " + span + "/" + p.size || (length && env.Number(length) != entry.bytes) || !response.body {
-            if response.body {
-                response.body.cancel()
-            }
-            return null
+    let response = browser.Await(env.fetch(p.url, options))
+    let length = response.headers.get("Content-Length")
+    let range = response.headers.get("Content-Range")
+    if response.status != 206 || range != "bytes " + span + "/" + p.size || (length && env.Number(length) != entry.bytes) || !response.body {
+        if response.body {
+            browser.Await(response.body.cancel())
         }
-        return receive(response.body.getReader(), browser.New(env.Uint8Array, entry.bytes), 0)
-    })
+        return null
+    }
+    return receive(response.body.getReader(), browser.New(env.Uint8Array, entry.bytes))
 }
 
 // Reuse a single Wasm workspace across all slots. The Kuda validator

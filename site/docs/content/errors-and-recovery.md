@@ -118,7 +118,7 @@ closed
 bad byte 120
 ```
 
-The order in `(ReadError | ParseError)` does not matter. An error that is not in the list is refused with `KD3202`.
+The order in `(ReadError | ParseError)` does not matter. An error that is not in the list is refused: with `KD3202` when `?` passes it on, and with `KD3210` when `fail` names it.
 
 ## Error numbers
 
@@ -282,7 +282,7 @@ Some mistakes have no error value. The program prints the file and the line, and
 
 - An index or a slice out of range
 - A division by zero
-- An `assert` that is false, and every `panic("text")`
+- An `assert` that is false, and every `panic("text")`. Both can print values: `assert(n > 0, "n is {n}")` and `panic("{n} is odd")`.
 - An arena that is full. Here the message names a line of the runtime, not one of yours.
 
 [Verification](/docs/verification) shows how to find these before you run the program.
@@ -297,7 +297,11 @@ Some mistakes have no error value. The program prints the file and the line, and
 | `KD3205` | `errdefer` in a function that cannot fail |
 | `KD3206` | A `match` has the same error twice |
 | `KD3207` | `.context()` without a buffer for the trace |
+| `KD3210` | `fail` with an error that is not in the signature, or with the wrong data |
+| `KD3211` | A comparison of the `.err` of a named error with a number other than 0 |
 
 :::note
-`.context()`, which adds a note to an error on its way up, does not build with this compiler. Put the information into a variant of your error instead, as `NotADigit(u8)` does.
+`.context()`, which adds a note to an error on its way up, does not build in a program made with `kuda build -o` or `kuda run`. Put the information into a variant of your error instead, as `NotADigit(u8)` does.
 :::
+
+The manual has [the full rules for named errors](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#typed-errors).

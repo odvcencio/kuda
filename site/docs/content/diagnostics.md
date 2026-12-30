@@ -56,10 +56,11 @@ The `KD7` codes come from `kuda lint` and are advice. Only `KD7004` also stops a
 
 | Code | What it means | What to do |
 | --- | --- | --- |
+| `KD1000` | Only in an editor: the file is too large for `kuda lsp` | Run `kuda check`, or split the file. |
 | `KD1001` | The text at this place is not Kuda | Look at the line and the one before it. Often a bracket is missing. |
 | `KD2001` | Two things have the same name | Rename one of them. |
 | `KD2002` | This name is not known, or a type after `@repr` is not a whole number | Check the spelling, declare it or import its package. |
-| `KD2004` | A struct has two fields, or an enum two variants, with the same name | Rename one of them. |
+| `KD2004` | A struct has two fields, or an enum two variants, with the same name. Or a whole number does not fit its type, as in `let x: u8 = 300` | Rename one of them. Use a larger type or a smaller number. |
 | `KD2005` | This type is not known | Check the spelling, declare it or import its package. |
 | `KD2010` | `@target` names a target that does not exist | Use `native`, `gopkg`, `wasm32`, `ptx` or `all`. |
 | `KD2050` | Nothing uses this import | Remove it. |
@@ -68,7 +69,7 @@ The `KD7` codes come from `kuda lint` and are advice. Only `KD7004` also stops a
 
 | Code | What it means | What to do |
 | --- | --- | --- |
-| `KD2003` | The value of an enum variant is not a constant whole number | Write a number. |
+| `KD2003` | The value of an enum variant is not a constant whole number, or it does not fit the type of the enum | Write a number that fits. |
 | `KD2006`, `KD2040` | The call has too many or too few arguments, or the data does not fit the variant of an enum | Compare it with the declaration of the function or the enum. |
 | `KD2015` | A value has a different type from the one that is needed here | Change the value or the type, or convert with `as`. |
 | `KD2016` | A function with a result can end without giving one | Add a `return` or a `fail` on every path. |
@@ -78,7 +79,7 @@ The `KD7` codes come from `kuda lint` and are advice. Only `KD7004` also stops a
 | `KD2030` | The struct has no field with this name | Check the spelling. |
 | `KD2301` | A `match` does not cover every case. An arm with a condition does not count | Add the missing arms, or `_ => ...`. |
 | `KD2302` | A pattern names a variant that does not exist, or one of another enum. Or an arm is never taken, or its new name is taken already | Check the spelling and the type. Remove the arm, or choose another name. |
-| `KD2401` | A number does not fit into its type | Use a larger type or a smaller number. |
+| `KD2401` | A floating-point number is too large or too small for its type, or a whole number needs more than 64 bits | Use a larger type or another number. |
 | `KD2402` | A conversion could lose part of the value | Write it out with `as`. |
 | `KD2902` | A constant expression overflows or divides by zero | Correct the expression. |
 | `KD2415` | The program uses a part of the language that this compiler does not build yet | The message names the part. The program can be correct. Write it in another way. |
@@ -101,7 +102,7 @@ The `KD7` codes come from `kuda lint` and are advice. Only `KD7004` also stops a
 | --- | --- | --- |
 | `KD2201` | The fields do not add up to the size in `@wire` | Correct the size, or add a field for the space between. |
 | `KD2202` | A size in `@wire` is not a whole number | Write a number. |
-| `KD2203` | The compiler cannot work out the size of an enum | Check that each type in it exists and that it does not contain itself. |
+| `KD2203` | An enum holds a type that does not exist | Check the spelling, declare the type or import its package. |
 | `KD2603` | `@derive` has an unknown or repeated name | Use each name once: [Generics and traits](/docs/generics-and-traits) lists them. |
 | `KD2604` | Two fields get the same name in JSON or XML, or an attribute of a field is wrong | Correct the attribute. |
 | `KD2605` | `@derive` cannot handle the type of a field | Use another type. A struct inside needs the same `@derive`. |
@@ -147,7 +148,7 @@ The `KD7` codes come from `kuda lint` and are advice. Only `KD7004` also stops a
 | --- | --- | --- |
 | `KD3001` | An enum holds a reference | Store the value itself or an index. |
 | `KD3002` | A slice or a reference lives longer than its memory, or two that can write overlap | Let the caller give the memory, or use parts that do not overlap. |
-| `KD3003` | A handle that you must close is not closed on every path | Close it with `defer`. |
+| `KD3003` | A grant, or a file from `plan9.open`, is not closed on every path. The compiler does not look for files from `fs.open_ro` | Close it with `defer`. |
 | `KD3004` | The program uses a handle after it was closed or given away | Close it once, at the end. |
 | `KD3005` | One call gets two references to the same variable, and one can write, or the program writes to a fixed value | Pass different variables, or use `var`. |
 | `KD3006` | `@budget` is wrong, or the function needs more than it allows | Use less, or raise the limit. |
@@ -229,18 +230,18 @@ These codes say that a function does not keep what its attribute promises. [Veri
 
 ## Capabilities
 
-[Capabilities](/docs/capabilities) explains `uses`.
+[Capabilities](/docs/capabilities) explains `uses`. The line of `main` must name everything that the program touches, also in its libraries, and the compiler checks all of it. In the line of another function, a missing entry can stay without a message.
 
 | Code | What it means | What to do |
 | --- | --- | --- |
 | `KD4200` | This word is not a mode | Use `ro`, `wo`, `rw`, `stat`, `ctl`, `exec` or `none`. |
-| `KD4201` | The function does something that its `uses` line does not name | Add the path and mode, or remove the call. |
+| `KD4201` | The `uses` line of `main` does not name everything that the program does. Or another function with a `uses` line does more than the line says | Add the path and mode, or remove the call. |
 | `KD4202` | The program needs a capability that `kuda.toml` does not allow | Add it to `allow` after a look at the code that needs it. |
 | `KD4301` | A raw pointer needs `/unsafe/raw` | Use a slice or a reference, or declare it. |
 | `KD4302` | A call of a C function needs `/unsafe/ffi:ctl` | Declare it in one small function. |
 | `KD4303` | Direct access to a device needs `/unsafe/mmio` | Declare it in one small function. |
 | `KD4304` | Assembly needs `/unsafe/asm:ctl` | Declare it in one small function. |
-| `KD4305` | A module asks for more than the lock file recorded | Read what changed before you accept it. |
+| `KD4305` | A module asks for more than the lock file recorded, or more than its `caps` in `kuda.toml` allow | Read what changed before you accept it. |
 | `KD4306` | A module asks for an unsafe capability that nobody allowed | Read its code before you accept it. |
 
 ## Grants
@@ -271,10 +272,26 @@ A grant is a value that gives a function access to one entry of a `cap` block. [
 | `KD5010` | A file differs from the lock file | Undo the change, or write the lock again. |
 | `KD5011` | Two packages or two imports have the same name | Rename one with `as`. |
 | `KD5012` | A project has more packages or settings than the compiler can hold | Split it. |
-| `KD5014` | The module is not in the cache, or in another version | Run `kuda get`. |
+| `KD5014` | The module is not in the cache, or its `kuda.toml` gives another name or version | Run `kuda get`. For a copy on your disk, correct its `kuda.toml`. |
 | `KD5015` | `kuda audit`: a version is neither a version tag nor a commit, so its content can change | Name a tag or a commit. |
 
 `kuda explain-error` does not know `KD2603`, `KD2604`, `KD2605` and `KD5015`.
+
+## Kuda Markup
+
+[Web servers and pages](/docs/web-and-kdm) shows a `.kdm` file. The compiler reports these codes at the line of that file.
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `KD6000` | The markup is not complete, such as a tag without its end, or two components have the same name | Close the tag, or rename one component. |
+| `KD6001` | An attribute such as `onclick="..."` holds JavaScript | Write `@click={name}` in a component with `@island`. |
+| `KD6002` | A tag such as `<script>` can run foreign code | Remove it. |
+| `KD6003` | A link begins with `javascript:` or another scheme that is not safe | Use `https:`, `mailto:` or a path. |
+| `KD6005` | A `<style>` block or a `style` attribute has `@import` or another part that is not safe, or its CSS is not complete | Remove that part, or close the bracket or the text. |
+| `KD6006` | A component handles events without `@island`, or an `@island` does not name the part of the page that it changes | Add `@island` and a line such as `uses /dom/counter:rw`. |
+| `KD6007` | Values with `derived` need each other in a circle | Break the circle. |
+| `KD6009` | An `import` in the file cannot be used | Check the path and the name of the function. |
+| `KD6010` | A component gets a value that it does not know, lacks one that it needs, or gets text in place of a number | Compare it with the line that declares the component. |
 
 ## Lint warnings
 
@@ -286,8 +303,8 @@ A grant is a value that gives a function access to one entry of a `cap` block. [
 
 | Code | About |
 | --- | --- |
-| `KD1000`, `KD1002`, `KD1003` | Grammar, missing word, unknown unit. Mistakes of this kind are `KD1001`. |
-| `KD6000` to `KD6010` | Kuda Markup, the language of `.kdm` files. The compiler does not build them yet. |
+| `KD1002`, `KD1003` | Missing word, unknown unit. Mistakes of this kind are `KD1001`. |
+| `KD6004`, `KD6008` | Kuda Markup: advice on access for all readers, and proofs about a component |
 | `KD7002`, `KD7012` to `KD7014` | Lint rules. An import that nothing uses is the error `KD2050`. |
 | `KD8001`, `KD8002` | Undefined behavior and pointer rules, from an interpreter that is gone |
 | `KD8004`, `KD8101` to `KD8108` | Simulated runs and tasks that can continue after a crash |

@@ -31,7 +31,7 @@ func main() uses /io/stdout:wo {
 6 + 15 = 21
 ```
 
-Each inner block is a branch. No branch outlives the `par` block, so the branches can use the variables of the function safely. There are no tasks in the background.
+Each inner block is a branch. No branch outlives the `par` block, so the branches can use the variables of the function. There are no tasks in the background.
 
 ## The compiler refuses a data race
 
@@ -54,7 +54,11 @@ There are three ways out:
 - Send the results through a channel.
 - Use an atomic operation in every branch.
 
-A branch cannot use `?`. Handle the error inside the branch, or store it in a variable for after the block.
+A branch cannot use `?` or `return`, and it cannot call a function that a variable or a parameter holds (`KD2415`). Handle the error inside the branch, or store it in a variable for after the block.
+
+:::warning
+The check compares names. It does not see that two slices with different names point into one array: after `let a = xs[..]` and `let b = xs[..]`, one branch can write `a[0]` and the other `b[0]`. When two branches get slices, cut them so that they cannot overlap, as `xs[0..3]` and `xs[3..6]` above.
+:::
 
 ## Channels
 

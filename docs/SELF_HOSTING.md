@@ -16,7 +16,9 @@ KUDA_BIN="$(command -v kuda)" kuda run build.kd -- build
 Installed byte-identical rebuild in dist/kuda
 ```
 
-The seed builds a first compiler, and the first compiler builds a second. The task writes `dist/kuda` only if the two are the same, byte for byte. Otherwise it prints `compiler rebuild mismatch` and stops.
+The seed builds a first compiler, and the first compiler builds a second. When the two are the same, byte for byte, the task writes `dist/kuda`.
+
+A seed of another version, such as the newest release, writes a first compiler with other bytes. The task then builds a third compiler with the second, prints a third `==>` line, and writes `dist/kuda` only if the second and the third are the same. Otherwise it prints `compiler rebuild mismatch` and stops.
 
 ## Rebuild it by hand
 
@@ -40,7 +42,7 @@ A compiler that builds an exact copy of itself has reached a **fixed point**.
 
 `--bundle` puts the files that `native.libs` lists into the compiler: the library, the grammar and the parts that go into each program. That is why `kuda` works as one file with no folder beside it.
 
-To build the compiler for Linux on arm64, add `--platform=linux/arm64` to a step.
+To build the compiler for another system, repeat the last `kuda build` with `--platform=linux/arm64`, `--platform=darwin/arm64` (macOS on Apple silicon) or `--platform=windows/amd64`, and another output name. Release archives exist only for Linux.
 
 ## Check it in isolation
 
@@ -48,9 +50,9 @@ To build the compiler for Linux on arm64, add `--platform=linux/arm64` to a step
 KUDA_BIN="$(command -v kuda)" kuda run build.kd -- bootstrap
 ```
 
-This task needs [Bubblewrap](https://github.com/containers/bubblewrap), a tool that starts a program in a sandbox. Each step sees one compiler, the source files as read-only, an empty environment and no network. It runs four steps. The last uses only the sources inside the third compiler, and compilers two, three and four must be equal. Then it runs tests on the result.
+This task needs `readelf` and [Bubblewrap](https://github.com/containers/bubblewrap), a tool that starts a program in a sandbox. Each step sees one compiler, the source files as read-only, an empty environment and no network. It runs four steps. The last uses only the sources inside the third compiler, and compilers two, three and four must be equal. Then it runs tests on the result.
 
-The [compiler manual](../kudac/standalone/README.md) describes this check and the release archives in full.
+The compiler manual describes [this check](../kudac/standalone/README.md#verify-the-bootstrap-in-isolation) and [the release archives](../kudac/standalone/README.md#package-a-verified-compiler) in full.
 
 ## What a fixed point tells you
 

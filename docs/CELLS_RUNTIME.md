@@ -84,6 +84,14 @@ A program built with `--seal` protects itself also when you start it directly. T
 
 The seal looks at the number of a system call, not at its arguments. A sealed program that may open files can open any file that you can read. The sandbox closes that gap.
 
+If the program always works in the same folders, you can also name them in the build. This is newer than v0.20.0. `--seal-ro` names a folder or file that it may read, `--seal-rw` one that it may also change, and you can repeat both. Each path must be absolute:
+
+```sh
+kuda build --seal --seal-ro="$PWD/in" --seal-rw="$PWD/out" -o copy copy.kd
+```
+
+Now `./copy /etc/passwd "$PWD/out/x"` prints `cannot copy: error 13`, also without the sandbox.
+
 ## Exit statuses
 
 | Status | Meaning |
@@ -101,7 +109,7 @@ The seal looks at the number of a system call, not at its arguments. A sealed pr
 - **The seal is not a signature.** Who can write the program file can also change what it says. Run only programs that you or someone you trust built.
 - A program with `/proc:exec` cannot start another program in the sandbox.
 
-The sandbox needs user namespaces and Landlock ABI 3, which means Linux 6.2 or later. If one is missing, the command stops with status 71. `--allow-weaker` starts the program anyway and prints what is missing.
+The sandbox needs user namespaces and version 3 of Landlock, the part of Linux that limits which files a program can open. That means Linux 6.2 or later. If one is missing, the command stops with status 71. `--allow-weaker` starts the program anyway and prints what is missing.
 
 ## The earlier `cell-run`
 

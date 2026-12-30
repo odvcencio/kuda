@@ -1,6 +1,7 @@
 # Resolve a linear film to PNG
 
-Keep the floating-point OpenEXR as your linear master. Use
+`std.selena` turns rendered pixels into image files. Keep the floating-point
+OpenEXR as your linear master. Use
 `std.selena.EncodePng` for an sRGB proof, a transparent layer or a
 16-bit image for editing. Both encoders can read the same pixel buffer.
 
@@ -53,8 +54,8 @@ executable example with different texture and viewport sizes.
 
 ## Resolve one frame twice
 
-This example keeps highlights above 1 in the EXR. The PNG uses a smooth
-highlight shoulder and 16 bits per channel. The second pixel has 50%
+This example keeps highlights above 1 in the EXR. The PNG compresses the
+highlights smoothly and has 16 bits per channel. The second pixel has 50%
 coverage.
 
 ```kd
@@ -76,6 +77,10 @@ func main() -> i32 uses /io/stdout:wo {
     println("EXR {} bytes, PNG {} bytes", a, b)
     return 0
 }
+```
+
+```text
+EXR 379 bytes, PNG 158 bytes
 ```
 
 Save `master[..a]` and `proof[..b]` to separate files. For larger frames,
@@ -157,7 +162,8 @@ primaries and a D65 white point. Convert other primaries before export.
 | true | true | A B G R | RGBA |
 
 Use `reverse: true` for the alphabetically ordered channel names in the
-example. Supply straight alpha. Unpremultiply any associated RGB first.
+example. Supply straight alpha: if your RGB values are already multiplied
+by alpha, divide them by alpha first.
 The resolver clamps alpha to [0, 1] and preserves color at zero coverage.
 
 ## Store material maps

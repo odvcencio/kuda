@@ -137,7 +137,7 @@ Wait for `replay` before you send the next frame. The page needs a browser with 
 `x.scene3d` works in programs for Linux, macOS and Windows. The targets `wasm32` and `browser` cannot import it yet, so make the commands on the server. `kuda web-build --scene3d` writes a page that asks for WebGPU and calls your function `scene_frame` for each picture. That page draws nothing by itself.
 :::
 
-[Shimu](https://github.com/odvcencio/shimu) has cameras, meshes, light and particles on top of these packets.
+[Shimu](https://github.com/odvcencio/shimu), the web framework, has a 3D renderer of its own. It uses another format and does not read these packets.
 
 ## Write a shader
 
@@ -160,6 +160,32 @@ kuda selena --wgsl sunset.sel
 ```
 
 The second command creates the folder `sunset` with `render.wgsl`, `render.metal`, `plan.json` with the bindings, and `defaults.bin` with the values of the parameters. The third prints the WGSL. A program can do the same at run time with `selena.CompileShader` from `std.selena`.
+
+Selena has functions for the usual parts of a picture. This material is brighter than a screen can show, and `toneKhronosPBR` brings its colors back into range:
+
+```text
+material Warm {
+    param light: vec3 = vec3(4.0, 1.6, 0.4)
+    surface(geo) -> color {
+        return toneKhronosPBR(light * geo.uv.y)
+    }
+}
+```
+
+| For | Read |
+| --- | --- |
+| Metal, coated and glossy surfaces, light from the sky | [SELENA_PBR.md](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_PBR.md), [SELENA_GGX.md](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_GGX.md) |
+| Lamps with a size, and the sun | [SELENA_SAMPLING.md](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_SAMPLING.md) |
+| Glass, and rays from a camera | [SELENA_RAY_FRAMES.md](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_RAY_FRAMES.md) |
+| Colors and tone mapping | [SELENA_COLOR.md](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_COLOR.md) |
+
+A **graph** joins several shaders, so that one draws what the next one needs. The compiler can write a graph as one HTML page that draws with WebGPU. Try it in the top folder of the Kuda repository:
+
+```sh
+kuda build --target=webgpu -o pulse.html examples/selena/feedback/scene.sel
+```
+
+Open `pulse.html` in a browser with WebGPU. [The page on graphs](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_GRAPHS.md) explains how to write one, how to add a mesh and how to run it on a Mac.
 
 ## Build a scene from layers
 

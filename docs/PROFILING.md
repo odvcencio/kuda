@@ -24,7 +24,7 @@ func Mix(seed: u64) -> u64 {
 func main() uses /io/stdout:wo {
     var total: u64 = 0
     for i in 0..200000 {
-        total = total ^ Mix(i as u64)
+        total ^= Mix(i as u64)
     }
     println("{total}")
 }
@@ -48,8 +48,8 @@ func main() uses /io/stdout:wo {
 
    ```text
          flat  flat%   sum%        cum   cum%
-        650ms   100%   100%      650ms   100%  main.Mix
-            0     0%   100%      650ms   100%  main.main
+        700ms   100%   100%      700ms   100%  main.Mix
+            0     0%   100%      700ms   100%  main.main
    ```
 
 `flat` is time in the function itself, `cum` is time in the function and everything it calls. `-list` shows the time for each source line, so start it in the folder of the source. `go tool pprof -http=localhost:8080 cpu.pb.gz` shows the profile in a browser; its graphs can need Graphviz. `go tool pprof -top -diff_base before.pb.gz after.pb.gz` compares two profiles.
@@ -65,7 +65,7 @@ Good to know:
 - Only you can read the file (mode 600).
 - `os.argv` still contains the `--cpuprofile` argument.
 - Without the argument, a program built with `--pprof` writes to the path in the variable `KUDA_CPUPROFILE`: `KUDA_CPUPROFILE=cpu.pb.gz ./work`. This is for a program that another one starts. The programs that it starts get the variable too, so two of them can write the same file. A program built without `--pprof` does not read it.
-- `--pprof` does not go together with `--instrument=counts` or `--tape`.
+- `--pprof` does not go together with `--tape` (`KD3402`) or `--instrument=counts`. If `--instrument=counts` comes second, the build does not say so: you get a program that counts and writes no profile.
 
 ## Count calls and loops
 
@@ -103,10 +103,10 @@ kuda facts --fn Mix work.kd
 
 ```text
    code   frame      stack  calls  checks  loops  arena  function  [system calls]
-     49       8         16      0       0      1     no  main.Mix  []
+     34       0          8      0       0      1     no  main.Mix  []
 ```
 
-`code`, `frame` and `stack` are in bytes, and `stack` includes the functions it calls. `checks` counts the tests that stay in the program, for example for an index. `arena` says whether the function uses an arena. Without `--fn` you get every function and the size of the file.
+`code`, `frame` and `stack` are in bytes, and `stack` includes the functions it calls. `checks` counts the tests that stay in the program, for example for an index. `arena` says whether the function uses an arena. `unknown` means that the cost depends on a function that is called through a variable. Without `--fn` you get every function and the size of the file.
 
 `--json` prints the same as JSON, and `kuda build --facts` writes it beside the program. `--platform` gives the numbers for `linux/arm64` or `darwin/arm64`.
 
