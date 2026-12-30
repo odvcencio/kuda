@@ -4,146 +4,225 @@ pkg kernels
 // legs. Each parent precedes its children. The pelvis uses the rig root.
 const Parent: [64]usize = [0, 0, 1, 2, 3, 4, 5, 6, 7, 7, 7, 7, 5, 12, 13, 14, 15, 16, 17, 15, 19, 20, 15, 22, 23, 15, 25, 26, 15, 28, 29, 13, 14, 4, 5, 34, 35, 36, 37, 38, 39, 37, 41, 42, 37, 44, 45, 37, 47, 48, 37, 50, 51, 35, 36, 33, 0, 56, 57, 58, 0, 60, 61, 62]
 
-struct Joint {
-    rest: Point,
-    inverseBind: Point,
-    sinA: f32,
-    cosA: f32,
-    cosB: f32,
-    sinB: f32,
+// One lane per rig. Matching bones have the same parent index, so the
+// four lanes stay independent all the way through the hierarchy.
+const (
+    RigGroups: usize = Rigs / 4
+    Batches: usize = RigGroups * Bones
+)
+
+struct Points {
+    x: [4]f32,
+    y: [4]f32,
+    z: [4]f32,
 }
 
-var joints: [Joints]Joint
+struct Joint {
+    rest: Points,
+    inverseBind: Points,
+    sinA: [4]f32,
+    cosA: [4]f32,
+    cosB: [4]f32,
+    sinB: [4]f32,
+}
 
-var roots: [Rigs]Point
+// Column-major affine transform with an implicit last row (0, 0, 0, 1).
+struct Affine {
+    x: Points,
+    y: Points,
+    z: Points,
+    t: Points,
+}
 
-// All four rows run together. The last row stays (0, 0, 0, 1).
-var local: [16]f32
+var joints: [Batches]Joint
 
-var world: [Bones][16]f32
+var roots: [RigGroups]Points
+
+var local: Affine
+
+var world: [Bones]Affine
 
 var skinMatrices: [Joints][16]f32
 
 var normals: [Joints][12]f32
 
 func initRigs() {
-    local[15] = 1.0
     var rest: [Bones]Point
     for r in 0..Rigs {
         let x = (((r & 15) as f32) - 7.5f32) * 4.0f32
         let z = (((r >> 4) as f32) - 7.5f32) * 4.0f32
-        roots[r] = Point.{ x: x, z: z }
+        let group = r / 4
+        let i = r & 3
+        roots[group].x[i] = x
+        roots[group].z[i] = z
         for b in 0..Bones {
-            let j = r * Bones + b
+            let j = group * Bones + b
             let tx = (sample() - 0.5f32) * 0.3f32
             let ty = 0.12f32 + sample() * 0.22f32
             let tz = (sample() - 0.5f32) * 0.2f32
-            joints[j].rest = Point.{ x: tx, y: ty, z: tz }
+            joints[j].rest.x[i] = tx
+            joints[j].rest.y[i] = ty
+            joints[j].rest.z[i] = tz
             let freq = 0.8f32 + sample() * 2.4f32
             let phase = sample() * Tau
-            joints[j].sinA = 0.28f32 * freq
-            joints[j].cosA = 0.06f32 * phase - 0.18f32
-            joints[j].cosB = 0.22f32 * freq
-            joints[j].sinB = 0.05f32 * phase - 0.15f32
+            joints[j].sinA[i] = 0.28f32 * freq
+            joints[j].cosA[i] = 0.06f32 * phase - 0.18f32
+            joints[j].cosB[i] = 0.22f32 * freq
+            joints[j].sinB[i] = 0.05f32 * phase - 0.15f32
             var p = Point.{ x: x, z: z }
             if b != 0 {
                 p = rest[Parent[b]]
             }
             rest[b] = Point.{ x: p.x + tx, y: p.y + ty, z: p.z + tz }
-            joints[j].inverseBind = Point.{ x: -rest[b].x, y: -rest[b].y, z: -rest[b].z }
+            joints[j].inverseBind.x[i] = -rest[b].x
+            joints[j].inverseBind.y[i] = -rest[b].y
+            joints[j].inverseBind.z[i] = -rest[b].z
+            // The last row is constant for every frame.
+            skinMatrices[r * Bones + b][15] = 1.0
         }
     }
 }
 
-// Keep the square root separate so the native optimizer can handle
-// the rest of the quaternion and scale calculation.
-@inline(never)
-func squareRoot(value: f32) -> f32 {
-    return math.sqrt(value)
-}
-
+// Normalize (x, y, z, 1) using separate square root and division.
 func animate(j: usize, s: f32, c: f32) {
-    let a = s * joints[j].sinA + c * joints[j].cosA
-    let b = c * joints[j].cosB - s * joints[j].sinB
-    let h = (a - b) * 0.5f32
-    var x = a * 0.35f32
-    var y = b * 0.4f32
-    var z = h * 0.3f32
-    let w = 1.0f32 / squareRoot(x * x + y * y + z * z + 1.0f32)
-    x *= w
-    y *= w
-    z *= w
-    let sx = 1.0f32 + a * 0.05f32
-    let sy = 1.0f32 + b * 0.05f32
-    let sz = 1.0f32 - h * 0.05f32
-    let xx = x * (x + x)
-    let xy = x * (y + y)
-    let xz = x * (z + z)
-    let yy = y * (y + y)
-    let yz = y * (z + z)
-    let zz = z * (z + z)
-    let wx = w * (x + x)
-    let wy = w * (y + y)
-    let wz = w * (z + z)
-    local[0] = (1.0f32 - (yy + zz)) * sx
-    local[1] = (xy + wz) * sx
-    local[2] = (xz - wy) * sx
-    local[4] = (xy - wz) * sy
-    local[5] = (1.0f32 - (xx + zz)) * sy
-    local[6] = (yz + wx) * sy
-    local[8] = (xz + wy) * sz
-    local[9] = (yz - wx) * sz
-    local[10] = (1.0f32 - (xx + yy)) * sz
-    local[12] = joints[j].rest.x + a * 0.015f32
-    local[13] = joints[j].rest.y + b * 0.01f32
-    local[14] = joints[j].rest.z + h * 0.015f32
-}
-
-// All bind poses in this scene are translations. Right multiplication
-// leaves the three basis columns unchanged. Use them directly for the
-// normal matrix and keep the original pairwise rounding of the last column.
-func packJoint(j: usize, b: usize) {
-    let m = world[b]
-    let t = joints[j].inverseBind
-    for row in 0..4 {
-        let x = m[row]
-        let y = m[row + 4]
-        let z = m[row + 8]
-        skinMatrices[j][row] = x
-        skinMatrices[j][row + 4] = y
-        skinMatrices[j][row + 8] = z
-        skinMatrices[j][row + 12] = (t.x * x + t.y * y) + (t.z * z + m[row + 12])
+    for i in 0..4 {
+        let a = s * joints[j].sinA[i] + c * joints[j].cosA[i]
+        let b = c * joints[j].cosB[i] - s * joints[j].sinB[i]
+        let h = (a - b) * 0.5f32
+        let x = a * 0.35f32
+        let y = b * 0.4f32
+        let z = h * 0.3f32
+        let w = 1.0f32 / math.sqrt(x * x + y * y + z * z + 1.0f32)
+        let qx = x * w
+        let qy = y * w
+        let qz = z * w
+        local.t.x[i] = joints[j].rest.x[i] + a * 0.015f32
+        local.t.y[i] = joints[j].rest.y[i] + b * 0.01f32
+        local.t.z[i] = joints[j].rest.z[i] + h * 0.015f32
+        let sx = 1.0f32 + a * 0.05f32
+        let sy = 1.0f32 + b * 0.05f32
+        let sz = 1.0f32 - h * 0.05f32
+        let xx = qx * (qx + qx)
+        let xy = qx * (qy + qy)
+        let xz = qx * (qz + qz)
+        let yy = qy * (qy + qy)
+        let yz = qy * (qz + qz)
+        let zz = qz * (qz + qz)
+        let wx = w * (qx + qx)
+        let wy = w * (qy + qy)
+        let wz = w * (qz + qz)
+        local.x.x[i] = (1.0f32 - (yy + zz)) * sx
+        local.x.y[i] = (xy + wz) * sx
+        local.x.z[i] = (xz - wy) * sx
+        local.y.x[i] = (xy - wz) * sy
+        local.y.y[i] = (1.0f32 - (xx + zz)) * sy
+        local.y.z[i] = (yz + wx) * sy
+        local.z.x[i] = (xz + wy) * sz
+        local.z.y[i] = (yz - wx) * sz
+        local.z.z[i] = (1.0f32 - (xx + yy)) * sz
     }
-    let ax = m[5] * m[10] - m[6] * m[9]
-    let ay = m[6] * m[8] - m[4] * m[10]
-    let az = m[4] * m[9] - m[5] * m[8]
-    let det = m[0] * ax + m[1] * ay + m[2] * az
-    let scale = 1.0f32 / det
-    normals[j][0] = ax * scale
-    normals[j][1] = ay * scale
-    normals[j][2] = az * scale
-    normals[j][3] = det
-    normals[j][4] = (m[9] * m[2] - m[10] * m[1]) * scale
-    normals[j][5] = (m[10] * m[0] - m[8] * m[2]) * scale
-    normals[j][6] = (m[8] * m[1] - m[9] * m[0]) * scale
-    normals[j][8] = (m[1] * m[6] - m[2] * m[5]) * scale
-    normals[j][9] = (m[2] * m[4] - m[0] * m[6]) * scale
-    normals[j][10] = (m[0] * m[5] - m[1] * m[4]) * scale
 }
 
-// Each parent precedes its children. Keep the same pairwise sums
-// as the general matrix multiply used by the camera.
+// Each loop composes one column for four rigs. Keep the original
+// pairwise sums for the translation column.
 func compose(b: usize, parent: usize) {
-    let m = local
-    for row in 0..4 {
-        let x = world[parent][row]
-        let y = world[parent][row + 4]
-        let z = world[parent][row + 8]
-        let t = world[parent][row + 12]
-        world[b][row] = (m[0] * x + m[1] * y) + m[2] * z
-        world[b][row + 4] = (m[4] * x + m[5] * y) + m[6] * z
-        world[b][row + 8] = (m[8] * x + m[9] * y) + m[10] * z
-        world[b][row + 12] = (m[12] * x + m[13] * y) + (m[14] * z + t)
+    for i in 0..4 {
+        let x = local.x.x[i]
+        let y = local.x.y[i]
+        let z = local.x.z[i]
+        world[b].x.x[i] = (world[parent].x.x[i] * x + world[parent].y.x[i] * y) + world[parent].z.x[i] * z
+        world[b].x.y[i] = (world[parent].x.y[i] * x + world[parent].y.y[i] * y) + world[parent].z.y[i] * z
+        world[b].x.z[i] = (world[parent].x.z[i] * x + world[parent].y.z[i] * y) + world[parent].z.z[i] * z
+    }
+    for i in 0..4 {
+        let x = local.y.x[i]
+        let y = local.y.y[i]
+        let z = local.y.z[i]
+        world[b].y.x[i] = (world[parent].x.x[i] * x + world[parent].y.x[i] * y) + world[parent].z.x[i] * z
+        world[b].y.y[i] = (world[parent].x.y[i] * x + world[parent].y.y[i] * y) + world[parent].z.y[i] * z
+        world[b].y.z[i] = (world[parent].x.z[i] * x + world[parent].y.z[i] * y) + world[parent].z.z[i] * z
+    }
+    for i in 0..4 {
+        let x = local.z.x[i]
+        let y = local.z.y[i]
+        let z = local.z.z[i]
+        world[b].z.x[i] = (world[parent].x.x[i] * x + world[parent].y.x[i] * y) + world[parent].z.x[i] * z
+        world[b].z.y[i] = (world[parent].x.y[i] * x + world[parent].y.y[i] * y) + world[parent].z.y[i] * z
+        world[b].z.z[i] = (world[parent].x.z[i] * x + world[parent].y.z[i] * y) + world[parent].z.z[i] * z
+    }
+    for i in 0..4 {
+        let x = local.t.x[i]
+        let y = local.t.y[i]
+        let z = local.t.z[i]
+        world[b].t.x[i] = (world[parent].x.x[i] * x + world[parent].y.x[i] * y) + (world[parent].z.x[i] * z + world[parent].t.x[i])
+        world[b].t.y[i] = (world[parent].x.y[i] * x + world[parent].y.y[i] * y) + (world[parent].z.y[i] * z + world[parent].t.y[i])
+        world[b].t.z[i] = (world[parent].x.z[i] * x + world[parent].y.z[i] * y) + (world[parent].z.z[i] * z + world[parent].t.z[i])
+    }
+}
+
+var normal: [12][4]f32
+
+func packJoint(j: usize, b: usize) {
+    // The inverse bind pose is a translation, so the basis is unchanged.
+    var translation: Points
+    for i in 0..4 {
+        let x = joints[j].inverseBind.x[i]
+        let y = joints[j].inverseBind.y[i]
+        let z = joints[j].inverseBind.z[i]
+        translation.x[i] = (world[b].x.x[i] * x + world[b].y.x[i] * y) + (world[b].z.x[i] * z + world[b].t.x[i])
+        translation.y[i] = (world[b].x.y[i] * x + world[b].y.y[i] * y) + (world[b].z.y[i] * z + world[b].t.y[i])
+        translation.z[i] = (world[b].x.z[i] * x + world[b].y.z[i] * y) + (world[b].z.z[i] * z + world[b].t.z[i])
+    }
+    // Inverse transpose of the basis. Its three cofactor columns share
+    // the same reciprocal determinant. Preserve det in the padding lane.
+    var reciprocal: [4]f32
+    for i in 0..4 {
+        let ax = world[b].y.y[i] * world[b].z.z[i] - world[b].y.z[i] * world[b].z.y[i]
+        let ay = world[b].y.z[i] * world[b].z.x[i] - world[b].y.x[i] * world[b].z.z[i]
+        let az = world[b].y.x[i] * world[b].z.y[i] - world[b].y.y[i] * world[b].z.x[i]
+        let det = world[b].x.x[i] * ax + world[b].x.y[i] * ay + world[b].x.z[i] * az
+        let scale = 1.0f32 / det
+        normal[0][i] = ax * scale
+        normal[1][i] = ay * scale
+        normal[2][i] = az * scale
+        normal[3][i] = det
+        reciprocal[i] = scale
+    }
+    for i in 0..4 {
+        let scale = reciprocal[i]
+        normal[4][i] = (world[b].z.y[i] * world[b].x.z[i] - world[b].z.z[i] * world[b].x.y[i]) * scale
+        normal[5][i] = (world[b].z.z[i] * world[b].x.x[i] - world[b].z.x[i] * world[b].x.z[i]) * scale
+        normal[6][i] = (world[b].z.x[i] * world[b].x.y[i] - world[b].z.y[i] * world[b].x.x[i]) * scale
+        normal[8][i] = (world[b].x.y[i] * world[b].y.z[i] - world[b].x.z[i] * world[b].y.y[i]) * scale
+        normal[9][i] = (world[b].x.z[i] * world[b].y.x[i] - world[b].x.x[i] * world[b].y.z[i]) * scale
+        normal[10][i] = (world[b].x.x[i] * world[b].y.y[i] - world[b].x.y[i] * world[b].y.x[i]) * scale
+    }
+    // Scatter into the renderer's rig-major order before timing ends.
+    let first = (j - b) * 4 + b
+    for i in 0..4 {
+        let id = first + i * Bones
+        skinMatrices[id][0] = world[b].x.x[i]
+        skinMatrices[id][1] = world[b].x.y[i]
+        skinMatrices[id][2] = world[b].x.z[i]
+        skinMatrices[id][4] = world[b].y.x[i]
+        skinMatrices[id][5] = world[b].y.y[i]
+        skinMatrices[id][6] = world[b].y.z[i]
+        skinMatrices[id][8] = world[b].z.x[i]
+        skinMatrices[id][9] = world[b].z.y[i]
+        skinMatrices[id][10] = world[b].z.z[i]
+        skinMatrices[id][12] = translation.x[i]
+        skinMatrices[id][13] = translation.y[i]
+        skinMatrices[id][14] = translation.z[i]
+        normals[id][0] = normal[0][i]
+        normals[id][1] = normal[1][i]
+        normals[id][2] = normal[2][i]
+        normals[id][3] = normal[3][i]
+        normals[id][4] = normal[4][i]
+        normals[id][5] = normal[5][i]
+        normals[id][6] = normal[6][i]
+        normals[id][8] = normal[8][i]
+        normals[id][9] = normal[9][i]
+        normals[id][10] = normal[10][i]
     }
 }
 
@@ -152,14 +231,16 @@ func Skin(frame: u32) {
     let t = (frame as f32) * Tick * 2.1f32
     let s = sine(t)
     let c = cosine(t)
-    for r in 0..Rigs {
+    for group in 0..RigGroups {
         for b in 0..Bones {
-            let j = r * Bones + b
+            let j = group * Bones + b
             animate(j, s, c)
             if b == 0 {
                 world[0] = local
-                world[0][12] += roots[r].x
-                world[0][14] += roots[r].z
+                for i in 0..4 {
+                    world[0].t.x[i] += roots[group].x[i]
+                    world[0].t.z[i] += roots[group].z[i]
+                }
             } else {
                 compose(b, Parent[b])
             }

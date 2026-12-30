@@ -3649,7 +3649,7 @@ MIR covers these statements: `let`, `var`, assignments, `if`, `guard`, `while`, 
 
 - A loop with vector code that only the direct path has. See [the next section](#which-loops-get-vector-code).
 - `par`, `alt`, channels or network calls.
-- Vector values, matrices, or one of the `math` functions `sqrt`, `sin`, `cos`, `tan`, `exp`, `atan2` and `copysign`.
+- Vector values, matrices, or one of the `math` functions `sin`, `cos`, `tan`, `exp`, `atan2` and `copysign`.
 - A [`@banked` variable](#keep-two-copies-of-a-package-variable), or `proc.fork` in a program with tasks.
 - `@assert_fact` or a budget for disk writes.
 - An enum with data, or a `match` with a condition, a name for the value or a block that gives a value.
@@ -3688,6 +3688,8 @@ A loop with vector code handles 16 bytes per step instead of one element. Each p
 | Compare, `if xs[i] != ys[i] { ... }` | `bool` and integers | No |
 | Sum, `total += xs[i] as u64` | No | `u8`. On amd64 also `u32`, `u64` and `i64` |
 | `xs[i] = ys[i] + zs[i]`, or with `-` or `*` | No | `i32`, `u32`, `f32` and `f64` |
+
+On amd64, MIR also packs independent `f32` operations in an exact `for i in 0..4` loop. These can include division, `math.sqrt` and ordered minimum and maximum selections. For example, `out[i] = 1.0f32 / math.sqrt(lengths[i])` can use packed square root followed by packed division. The scalar and packed paths round at both steps. The optimizer supports scalar `sqrt` on both amd64 and arm64 for `f32` and `f64`.
 
 A default build never loses vector code that the direct path has. When the direct path has vector code for a loop and MIR does not, the whole function takes the direct path. So this function has vector code for the comparison and adds one element at a time:
 
