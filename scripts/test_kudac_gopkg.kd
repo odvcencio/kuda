@@ -934,6 +934,109 @@ func disjoint_gpr_loops(buf: []u8, n: u32) -> u64 {
     }
     return total + c0 + c1 + c2 + c3 + c4 + c5
 }
+
+@export("fwd_invalidation_check")
+func fwd_invalidation_check(buf: []mut u64, flag: u32, idx: u64) -> u64 {
+    if buf.len < 8 || idx >= 8u64 {
+        return 0u64
+    }
+    var s0: u64 = buf[0] + 1u64
+    var s1: u64 = buf[1] + 2u64
+    var s2: u64 = buf[2] + 3u64
+    var s3: u64 = buf[3] + 4u64
+    var s4: u64 = buf[4] + 5u64
+    var s5: u64 = buf[5] + 6u64
+    var s6: u64 = buf[6] + 7u64
+    var s7: u64 = buf[7] + 8u64
+    var s8: u64 = s0 ^ s1
+    var s9: u64 = s2 ^ s3
+    var s10: u64 = s4 ^ s5
+    var s11: u64 = s6 ^ s7
+    // Label + branch clobber of spilled slots (forwarding MUST reset at merge label).
+    if flag != 0u32 {
+        s8 = s8 + 100u64
+        s9 = s9 ^ 255u64
+        s10 = s10 + idx
+        s11 = s11 + s0
+        buf[idx] = buf[idx] + (s8 ^ s9)
+    } else {
+        s8 = s8 + 7u64
+        s10 = s10 + 13u64
+        buf[idx] = buf[idx] ^ (s10 + s11)
+    }
+    // Reload after label merge and across DIV/MOD (clobbers AX, DX).
+    var denom: u64 = 3u64
+    if flag != 0u32 {
+        denom = 5u64
+    }
+    let q = (s8 + s9 + s10 + s11) / denom
+    let r = (s8 ^ s10) + (s9 ^ s11) + buf[idx]
+    return q + r + s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7
+}
+
+@export("add_wrap_oob_guard")
+func add_wrap_oob_guard(buf: []u8, idx: u64) -> u8 {
+    // Deliberately wraps when idx >= ^u64(0) - 3; BCE must NOT elide buf[idx+k].
+    if idx + 4u64 > buf.len {
+        return 0u8
+    }
+    return buf[idx] + buf[idx + 3u64]
+}
+
+@export("mul_wrap_oob_guard")
+func mul_wrap_oob_guard(nodes: []u32, x: u64) -> u32 {
+    // Deliberately overflows u64 when x > ^u64(0) / 12; BCE must NOT elide nodes[b+k].
+    let b = x * 12u64
+    if b + 12u64 > nodes.len {
+        return 0u32
+    }
+    return nodes[b] + nodes[b + 11u64]
+}
+
+@export("div_bound_loop_bce")
+func div_bound_loop_bce(nodes: []mut u32, free: []i32, ctrl: []u64) -> u32 {
+    if ctrl.len < 20 {
+        return 6u32
+    }
+    var headNode = (ctrl[0] as u32) as usize
+    var freeLen = (ctrl[7] as u32) as usize
+    var nodesLen = (ctrl[19] as u32) as usize
+    if nodesLen > nodes.len / 12 || headNode >= nodesLen {
+        return 6u32
+    }
+    var acc: u32 = 0u32
+    var steps: u32 = 0u32
+    while steps < 4u32 {
+        steps = steps + 1u32
+        let hTop = headNode * 12
+        if hTop + 12 > nodes.len {
+            break
+        }
+        acc = acc + nodes[hTop + 11] + nodes[hTop + 7]
+        while true {
+            if freeLen == 0 && nodesLen >= nodes.len / 12 {
+                break
+            }
+            var newId: usize = 0
+            if freeLen > 0 {
+                freeLen = freeLen - 1
+                newId = (free[freeLen] as u32) as usize
+            } else {
+                newId = nodesLen
+                nodesLen = nodesLen + 1
+            }
+            let nb = newId * 12
+            if nb + 12 > nodes.len {
+                break
+            }
+            nodes[nb + 3] = acc
+            nodes[nb + 11] = (steps << 1) | 1u32
+            headNode = newId
+            break
+        }
+    }
+    return acc
+}
 """
     assert(fs.write_file("/tmp/kuda_gopkg_test/kernels.kd", kd_src.bytes()).err == 0)
     let gen_args: [9]str = ["build", "--target=gopkg", "-pkg", "gopkgtest", "-march=x86-64", "--no-cache", "-o", out_dir, "/tmp/kuda_gopkg_test/kernels.kd"]
@@ -988,6 +1091,10 @@ func disjoint_gpr_loops(buf: []u8, n: u32) -> u64 {
     assert(contains_bytes(asm_src, b"kudaAsmU32VarShiftZeroext"))
     assert(contains_bytes(asm_src, b"kudaAsmU32ZeroextCheck"))
     assert(contains_bytes(asm_src, b"kudaAsmDisjointGprLoops"))
+    assert(contains_bytes(asm_src, b"kudaAsmFwdInvalidationCheck"))
+    assert(contains_bytes(asm_src, b"kudaAsmAddWrapOobGuard"))
+    assert(contains_bytes(asm_src, b"kudaAsmMulWrapOobGuard"))
+    assert(contains_bytes(asm_src, b"kudaAsmDivBoundLoopBce"))
     assert(contains_bytes(asm_src, b"ADDQ $1,"))
     assert(contains_bytes(asm_src, b"ORQ $4,"))
     assert(contains_bytes(asm_src, b"MOVQ $42,"))
@@ -1621,6 +1728,91 @@ func TestOOBStubReturnsZero(t *testing.T) {
 		if g, w := U32VarShiftZeroext(0xDEADBEEF12345678, s), PureGoU32VarShiftZeroext(0xDEADBEEF12345678, s); g != w {
 			t.Fatalf("U32VarShiftZeroext(s=%d): got %x want %x", s, g, w)
 		}
+	}
+	// Adversarial: store-load forwarding invalidation across labels/branches/DIV.
+	for _, flag := range []uint32{0, 1} {
+		for _, idx := range []uint64{0, 3, 7} {
+			ga := []uint64{10, 20, 30, 40, 50, 60, 70, 80}
+			gb := []uint64{10, 20, 30, 40, 50, 60, 70, 80}
+			g := FwdInvalidationCheck(ga, flag, idx)
+			w := PureGoFwdInvalidationCheck(gb, flag, idx)
+			if g != w {
+				t.Fatalf("FwdInvalidationCheck(flag=%d idx=%d): got %x want %x", flag, idx, g, w)
+			}
+			for i := range ga {
+				if ga[i] != gb[i] {
+					t.Fatalf("FwdInvalidationCheck buf[%d] mismatch: got %x want %x", i, ga[i], gb[i])
+				}
+			}
+		}
+	}
+	// Adversarial: idx + C > buf.len wraparound must fail closed and return 0.
+	wrapBuf := []byte{11, 22, 33, 44, 55, 66, 77, 88}
+	for _, idx := range []uint64{0xFFFFFFFFFFFFFFFC, 0xFFFFFFFFFFFFFFFD, 0xFFFFFFFFFFFFFFFE, 0xFFFFFFFFFFFFFFFF, 5, 8} {
+		if got := AddWrapOobGuard(wrapBuf, idx); got != 0 {
+			t.Fatalf("AddWrapOobGuard(idx=%x): got %d want 0", idx, got)
+		}
+	}
+	if g, w := AddWrapOobGuard(wrapBuf, 4), PureGoAddWrapOobGuard(wrapBuf, 4); g != w {
+		t.Fatalf("AddWrapOobGuard(4): got %d want %d", g, w)
+	}
+	// Adversarial: x*K + k multiplication overflow must fail closed and return 0.
+	mulNodes := make([]uint32, 36)
+	for i := range mulNodes {
+		mulNodes[i] = uint32(i + 1)
+	}
+	// Adversarial: b = x*12 wraps b+12 past nodes.len when x == ^u64(0)/12 or ^u64(0).
+	// BCE must NOT elide nodes[b] or nodes[b+11]; asm must fail closed and return 0.
+	for _, x := range []uint64{^uint64(0) / 12, ^uint64(0)} {
+		if got := MulWrapOobGuard(mulNodes, x); got != 0 {
+			t.Fatalf("MulWrapOobGuard(x=%x): got %d want 0", x, got)
+		}
+	}
+	// Wrapping x*12 into an in-bounds b must match PureGo exactly.
+	for _, x := range []uint64{(^uint64(0) / 12) + 1, 0x5555555555555556, 2, 3} {
+		if g, w := MulWrapOobGuard(mulNodes, x), PureGoMulWrapOobGuard(mulNodes, x); g != w {
+			t.Fatalf("MulWrapOobGuard(x=%x): got %d want %d", x, g, w)
+		}
+	}
+	// Div-bound loop BCE parity (both freeLen==0 growth and freeLen>0 pop paths).
+	for _, freeLen := range []uint64{0, 2} {
+		na := make([]uint32, 60)
+		nb := make([]uint32, 60)
+		for i := range na {
+			na[i] = uint32(i*3 + 1)
+			nb[i] = na[i]
+		}
+		free := []int32{2, 3}
+		ctrl := make([]uint64, 20)
+		ctrl[0] = 0
+		ctrl[7] = freeLen
+		ctrl[19] = 1
+		g := DivBoundLoopBce(na, free, ctrl)
+		w := PureGoDivBoundLoopBce(nb, free, ctrl)
+		if g != w {
+			t.Fatalf("DivBoundLoopBce(freeLen=%d): got %d want %d", freeLen, g, w)
+		}
+		for i := range na {
+			if na[i] != nb[i] {
+				t.Fatalf("DivBoundLoopBce(freeLen=%d) nodes[%d]: got %d want %d", freeLen, i, na[i], nb[i])
+			}
+		}
+	}
+	// Div-bound loop BCE handles invalid free entry identically to PureGo without panicking.
+	naBad := make([]uint32, 24)
+	nbBad := make([]uint32, 24)
+	ctrlBad := make([]uint64, 20)
+	ctrlBad[0] = 0
+	ctrlBad[7] = 1
+	ctrlBad[19] = 1
+	if g, w := DivBoundLoopBce(naBad, []int32{999}, ctrlBad), PureGoDivBoundLoopBce(nbBad, []int32{999}, ctrlBad); g != w {
+		t.Fatalf("DivBoundLoopBce(bad free): got %d want %d", g, w)
+	}
+	// Div-bound loop BCE with idx=0xFFFFFFFF (max u32) also matches PureGo cleanly.
+	naMax := make([]uint32, 24)
+	nbMax := make([]uint32, 24)
+	if g, w := DivBoundLoopBce(naMax, []int32{-1}, ctrlBad), PureGoDivBoundLoopBce(nbMax, []int32{-1}, ctrlBad); g != w {
+		t.Fatalf("DivBoundLoopBce(max u32 free): got %d want %d", g, w)
 	}
 }
 """
