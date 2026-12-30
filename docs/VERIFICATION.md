@@ -268,6 +268,12 @@ tests=1 passed=1 failed=0
 
 When a test fails, you see the line and the condition, and the command ends with status 1. To repeat a failure that depends on input or time, record the program with `--tape`; [Tools around the compiler](TOOLING_AND_ENTERPRISE.md) shows how.
 
+## Check a proof from another program
+
+The [LRAT example](../examples/lrat/README.md) checks a certificate from a SAT solver. The caller supplies the formula and streams the proof through standard input. A successful run means the checker derived a contradiction for that formula. A rejected proof leaves the question open.
+
+Build with `--seal=strict --facts` and use `kuda verify-receipt --require-facts` to check that the published measurements belong to this executable. The receipt and the proof answer different questions. The receipt identifies the build and its checks. The proof concerns the input formula.
+
 ## What is gone
 
 The Go-based compiler could also export proofs to TLA+ and Lean 4, simulate faults with `kuda test --sim`, interpret a program step by step, and write proof receipts. Today's compiler does none of this. The source of the old one is at the Git tag `bootstrap-go-archive`.

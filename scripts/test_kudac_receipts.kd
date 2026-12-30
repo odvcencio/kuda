@@ -3,7 +3,7 @@
 // Unified post-quantum signed verification receipts:
 //   - build --seal / --seal=strict embeds "verification" proof metadata
 //   - build --seal --sign-key=<keyfile> signs with ML-DSA-65 (kuda-seal-v1)
-//   - verify-receipt [--pubkey <hex>] [--require-signed] [--require-ct] [--require-rt] [--json]
+//   - verify-receipt [--pubkey <hex>] [--require-signed] [--require-facts] [--require-ct] [--require-rt] [--json]
 //   - cell-run compatibility with ML-DSA-65 signed binaries
 //   - linux/arm64 --seal --sign-key=<keyfile> cross-compiled signed EM_AARCH64 ELF
 var pool: [1048576]u8
@@ -66,7 +66,7 @@ func readAll(file: str) -> []u8 uses /fs:ro {
     if fd.err != 0 {
         return binBuf[0..0]
     }
-    var n: usize = 0
+    var n: usize
     while n < binBuf.len {
         let part = fs.pread(fd.val, n as u64, binBuf[n..binBuf.len])
         if part.err != 0 || part.val == 0 {
@@ -134,7 +134,7 @@ func copyWithFlips(src: str, dst: str, marker: str, delta: usize, nonHex: bool) 
 }
 
 func extractPubkey(keyText: str) -> str {
-    var start: usize = 0
+    var start: usize
     for i in 0..keyText.len + 1 {
         if i < keyText.len && keyText[i] != 10u8 {
             continue
@@ -149,7 +149,7 @@ func extractPubkey(keyText: str) -> str {
 }
 
 func extractSeed(keyText: str) -> str {
-    var start: usize = 0
+    var start: usize
     for i in 0..keyText.len + 1 {
         if i < keyText.len && keyText[i] != 10u8 {
             continue
@@ -165,6 +165,42 @@ func extractSeed(keyText: str) -> str {
 
 func leU16(data: []u8, at: usize) -> usize {
     return (data[at] as usize) | ((data[at + 1] as usize) << 8)
+}
+
+func factsSizeMatches(bin: str) -> bool uses /fs:ro {
+    let actual = readAll(bin).len
+    let data = readAll(cat(bin, ".facts.json"))
+    let key = b"\"file_bytes\": "
+    var i = findBytes(data, key) + key.len
+    var n: usize
+    while i < data.len && data[i] >= 48u8 && data[i] <= 57u8 {
+        n = n * 10 + ((data[i] - 48u8) as usize)
+        i += 1
+    }
+    return actual > 0 && n == actual
+}
+
+func factsChecks(plainSrc: str, unsignedBin: str, signedBin: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let missing = ["verify-receipt", "--require-facts", "--json", unsignedBin]
+    check("require-facts refuses a seal without a digest", run(compiler, missing) == 1 && str.contains(text(), "facts_sha256"), text())
+    let bin = path("with_facts")
+    let build = ["build", "--facts", sealFlag(), "-o", bin, plainSrc]
+    let verify = ["verify-receipt", "--require-facts", "--json", bin]
+    let ok = run(compiler, build) == 0 && run(compiler, verify) == 0
+    check("unsigned facts match the embedded receipt", ok && str.contains(text(), "\"facts_verified\":true") && factsSizeMatches(bin), text())
+    check("signed facts include the signature in file_bytes", factsSizeMatches(signedBin), text())
+    let report = cat(bin, ".facts.json")
+    let other = readAll(cat(signedBin, ".facts.json"))
+    let replaced = other.len > 0 && save(report, other)
+    check("facts from another program fail", replaced && run(compiler, verify) == 1 && str.contains(text(), "\"valid\":false"), text())
+    let signedReport = cat(signedBin, ".facts.json")
+    let strict = ["verify-receipt", "--require-facts", signedBin]
+    let changed = other.len > 1 && save(signedReport, other[..other.len - 1])
+    check("a signed program rejects truncated facts", changed && run(compiler, strict) == 1 && str.contains(text(), ".facts.json"), text())
+    fs.unlink(report)
+    check("missing facts fail when required", !fs.exists(report) && run(compiler, verify) == 1 && str.contains(text(), ".facts.json"), text())
+    let inspect = ["verify-receipt", "--json", bin]
+    check("offline verification alone reports unchecked facts", run(compiler, inspect) == 0 && str.contains(text(), "\"facts_verified\":false"), text())
 }
 
 func suite() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
@@ -286,7 +322,7 @@ func main() -> i32 {
 """
     let largeArgs: [5]str = ["build", sealFlag(), "-o", largeBin, largeSrc]
     let largeOk = save(largeSrc, large.bytes()) && run(compiler, largeArgs) == 0
-    var bound: usize = 0
+    var bound: usize
     if largeOk {
         let manifest = readAll(cat(largeBin, ".seal.json"))
         let marker = b"\"max_stack_bytes\": "
@@ -299,7 +335,7 @@ func main() -> i32 {
     check("a 64 KiB local appears in the ordinary sealed stack bound", largeOk && bound >= 65536, text())
     // 4. Signed --seal=strict binary with @constant_time + @realtime.
     let signedBin = path("verified_signed")
-    let sb: [9]str = ["-i", "PATH=", compiler, "build", "--seal=strict", cat("--sign-key=", keyPath), "-o", signedBin, verifiedSrc]
+    let sb: [10]str = ["-i", "PATH=", compiler, "build", "--seal=strict", "--facts", cat("--sign-key=", keyPath), "-o", signedBin, verifiedSrc]
     let sbRc = run("/usr/bin/env", sb)
     check("build --seal=strict --sign-key= verified.kd", sbRc == 0, text())
     if sbRc != 0 {
@@ -312,9 +348,10 @@ func main() -> i32 {
     let untrusted: [3]str = ["verify-receipt", "--require-signed", signedBin]
     let refused = run(compiler, untrusted)
     check("a trusted public key is required for signer identity", refused == 1 && str.contains(text(), "--pubkey"), text())
-    let sv: [8]str = ["verify-receipt", "--pubkey", pubkey, "--require-signed", "--require-ct", "--require-rt", "--json", signedBin]
+    let sv: [9]str = ["verify-receipt", "--pubkey", pubkey, "--require-signed", "--require-facts", "--require-ct", "--require-rt", "--json", signedBin]
     let svRc = run(compiler, sv)
     let svOut = cat(text(), "")
+    check("signed verification checks the facts digest", svRc == 0 && str.contains(svOut, "\"facts_sha256\":\"") && str.contains(svOut, "\"facts_verified\":true"), svOut)
     check("signed verify-receipt --require-signed --require-ct --require-rt --json", svRc == 0 && str.contains(svOut, "\"valid\":true") && str.contains(svOut, "\"signed\":true") && str.contains(svOut, "\"sig_valid\":true") && str.contains(svOut, "\"signature_alg\":\"ML-DSA-65\"") && str.contains(svOut, "\"constant_time_funcs\": 1") && str.contains(svOut, "\"realtime_funcs\": 1") && str.contains(svOut, "\"mir_coverage\": \""), svOut)
     // Verify human output.
     let sh: [6]str = ["verify-receipt", "--pubkey", pubkey, "--require-signed", "--require-ct", signedBin]
@@ -391,16 +428,17 @@ func main() -> i32 {
     check("tampered signed binary refused by kuda cell-run", run(compiler, crTamp) == 2, text())
     // 10. Cross-compiled linux/arm64 --seal --sign-key= produces signed EM_AARCH64 ELF.
     let armBin = path("verified_arm64_signed")
-    let ab: [10]str = ["-i", "PATH=", compiler, "build", "--platform=linux/arm64", "--seal=strict", cat("--sign-key=", keyPath), "-o", armBin, verifiedSrc]
+    let ab: [11]str = ["-i", "PATH=", compiler, "build", "--platform=linux/arm64", "--seal=strict", "--facts", cat("--sign-key=", keyPath), "-o", armBin, verifiedSrc]
     let abRc = run("/usr/bin/env", ab)
     check("build linux/arm64 --seal=strict --sign-key=", abRc == 0, text())
     if abRc == 0 {
         let armBytes = readAll(armBin)
         let isAarch64 = armBytes.len >= 20 && armBytes[0] == 0x7f && armBytes[1] == 69 && armBytes[2] == 76 && armBytes[3] == 70 && leU16(armBytes, 18) == 183
-        let av: [7]str = ["verify-receipt", "--pubkey", pubkey, "--require-signed", "--require-ct", "--require-rt", armBin]
+        let av: [8]str = ["verify-receipt", "--pubkey", pubkey, "--require-signed", "--require-facts", "--require-ct", "--require-rt", armBin]
         let avRc = run(compiler, av)
         check("linux/arm64 signed EM_AARCH64 passes verify-receipt --require-signed --require-ct --require-rt", isAarch64 && avRc == 0, text())
     }
+    factsChecks(plainSrc, unsignedBin, signedBin)
 }
 
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {

@@ -4039,7 +4039,7 @@ func webBuildCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /
     return 0
 }
 
-// --- kuda verify-receipt [--pubkey <hex>] [--require-signed] [--require-ct] [--require-rt] [--json] <binary> ---
+// --- kuda verify-receipt ---
 func sealExtractObject(text: str, key: str) -> str {
     let n = key.len
     if text.len < n {
@@ -4153,13 +4153,54 @@ func sealReceiptError(name: str, asJson: bool, msg: str) -> i32 uses /io/stdout:
     return sealReceiptFail(name, asJson, msg, 2)
 }
 
-// `kuda verify-receipt [--pubkey <hex>] [--require-signed] [--require-ct]
-// [--require-rt] [--json] <binary>`: offline verification of .kuda.seal ELF
-// receipts (digest, optional ML-DSA-65 signature, and verification proofs) for
-// both linux/amd64 and linux/arm64 binaries.
+// The optional facts digest is the last field covered by the seal. Accept
+// only the compiler's exact spelling and a single lowercase SHA-256 value.
+func sealFactsHash(body: str) -> str {
+    let width = SealFactsPrefix.len + 64 + 1
+    guard body.len >= width && body[body.len - 1] == ByteQuote else {
+        return ""
+    }
+    let start = body.len - width
+    guard str.slice(body, start, start + SealFactsPrefix.len) == SealFactsPrefix && !str.contains(str.slice(body, 0, start), "\"facts_sha256\"") else {
+        return ""
+    }
+    let hex = str.slice(body, start + SealFactsPrefix.len, body.len - 1)
+    guard tl_is_lower_hex(hex, 64, 64) else {
+        return ""
+    }
+    return hex
+}
+
+func checkFactsFile(path: str, expected: str) -> bool uses /fs:rw {
+    let kind = fs.lkind(path)
+    guard kind.err == 0 && kind.val == Regular else {
+        return false
+    }
+    let opened = fs.open_ro(path)
+    guard opened.err == 0 else {
+        return false
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    let size = fs.fsize(fd)
+    guard size.err == 0 && size.val > 0 && size.val <= factText.len else {
+        return false
+    }
+    let n = size.val as usize
+    guard readAt(fd, 0, factText[..n]) else {
+        return false
+    }
+    var extra: [1]u8
+    let end = fs.pread(fd, size.val, extra)
+    var hex: [64]u8
+    return end.err == 0 && end.val == 0 && hashDataHex(factText[..n], hex) && hex[..].as_str() == expected
+}
+
+// Verify the embedded receipt before reading any external facts.
 func verifyReceiptCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var asJson = false
     var requireSigned = false
+    var requireFacts = false
     var requireCt = false
     var requireRt = false
     var pubkeyArg = ""
@@ -4171,6 +4212,8 @@ func verifyReceiptCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/std
             asJson = true
         } else if a == "--require-signed" {
             requireSigned = true
+        } else if a == "--require-facts" {
+            requireFacts = true
         } else if a == "--require-ct" {
             requireCt = true
         } else if a == "--require-rt" {
@@ -4248,6 +4291,15 @@ func verifyReceiptCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/std
             return sealReceiptFail(name, asJson, "receipt is not signed (--pubkey)", 1)
         }
     }
+    let factsHash = sealFactsHash(str.slice(record, 0, bodyLen))
+    if requireFacts {
+        guard factsHash != "" else {
+            return sealReceiptFail(name, asJson, "receipt has no valid facts_sha256 digest (--require-facts)", 1)
+        }
+        guard checkFactsFile(join(name, ".facts.json", ""), factsHash) else {
+            return sealReceiptFail(name, asJson, "missing, unreadable or mismatched .facts.json (--require-facts)", 1)
+        }
+    }
     let rawVerif = sealExtractObject(record, "\"verification\": ")
     var ctFuncs: usize
     var ctVerified = false
@@ -4316,6 +4368,9 @@ func verifyReceiptCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/std
             print("{\"fs_read\":{},\"fs_write\":{},\"net\":{},\"proc_exec\":{},\"env\":{},\"clock\":{},\"io_stdin\":{},\"io_stdout\":{},\"io_stderr\":{},\"auto_denied\":[]}", allowed.read, allowed.write, allowed.network, hasProc, allowed.environment, hasClock, allowed.input, hasStdout, hasStderr)
         }
         print(",\"verification\":{}", verifJson)
+        if factsHash != "" {
+            print(",\"facts_sha256\":\"{}\",\"facts_verified\":{}", factsHash, requireFacts)
+        }
         print(",\"signed\":{},\"sig_valid\":{},\"signature_alg\":", isSigned, sigValid)
         tl_print_json_str(sigAlg)
         print(",\"signer_pubkey\":")
@@ -4338,6 +4393,10 @@ func verifyReceiptCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/std
         println("capabilities: fs_read={} fs_write={} net={} proc_exec={} env={} clock={} io_stdin={} io_stdout={} io_stderr={}", allowed.read, allowed.write, allowed.network, hasProc, allowed.environment, hasClock, allowed.input, hasStdout, hasStderr)
     }
     println("verification: {}", verifJson)
+    if factsHash != "" {
+        println("facts_sha256: {}", factsHash)
+        println("facts_verified: {}", requireFacts)
+    }
     println("signed: {}", isSigned)
     println("sig_valid: {}", sigValid)
     println("signature_alg: {}", sigAlg)

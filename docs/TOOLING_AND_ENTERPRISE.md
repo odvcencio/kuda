@@ -175,6 +175,7 @@ Run these commands with the standalone compiler. Each accepts `--json`.
 | `kuda fix main.kd` | A proposed `uses` row for the entry point of one standalone file |
 | `kuda pprof top -n 10 app.prof` | The ten largest samples in a CPU profile. Add `--cum` to count time in callees |
 | `kuda verify-receipt app` | Whether a Linux ELF binary and its embedded `.kuda.seal` receipt agree |
+| `kuda verify-receipt --require-facts app` | Whether `app.facts.json` also matches the digest in a build with `--seal --facts`. To verify the publisher, [pin a trusted key](../kudac/standalone/README.md#sign-and-verify-a-sealed-program). |
 
 Read the change from `kuda fix` before applying it with `kuda fix --write main.kd`. The tool checks built-in operations reachable from `main` and runs `kuda check` on the proposed edit. It refuses to broaden an existing path grant. It replaces a regular file atomically, retains its basic permissions and refuses symbolic links.
 
