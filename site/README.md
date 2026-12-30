@@ -49,7 +49,24 @@ These rules keep the samples correct:
 | `../assets/brand/` | The logos. The site has no copy of its own |
 | `scripts/deploy.kd`, `Dockerfile`, `k8s/` | Deployment |
 
-The landing page and the documentation send no JavaScript. The playground works without it too, and loads WebAssembly only to color the source text.
+The documentation and API search send no scripts. The landing page renders
+the knight and a packet layout on the server. Kuda compiles
+[`scene/prism.kd`](scene/prism.kd) to a browser module that makes the packet
+editable and connects the controls to the [Selena player](../docs/SELENA_GRAPHS.md#embed-a-graph-in-a-page).
+Without WebGPU the page shows `public/parallax.webp`, a 1280 × 1280 capture
+of `/selena/index.html?embed&paused&size=1280` after the four mesh slots fill.
+The playground works without scripts too, and loads WebAssembly only to color the source text.
+
+On the home page, drag to turn the camera or use the arrow keys. Move either
+lens slider to freeze the action for eight samples. When the image settles,
+tap a ray to focus on it. Press Play to leave the lens. The two scene sizes
+simulate 16,384 or 1,048,576 instances. The counts below the image come from
+GPU culling and the geometry stream. Changing the scene size starts a new
+graph and resets the camera. Reduced motion starts the scene paused.
+
+In the packet inspector, change `version` to 513. The two bytes at offset
+four become `01 02`. The compiler calculates each field offset with
+`@offsetof`. Check the layout with `kuda test pages/packet.kd`.
 
 ## Version numbers
 
