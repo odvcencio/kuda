@@ -1,10 +1,23 @@
 # The Kuda website
 
-This folder holds the site of the Kuda language, <https://kuda.m31labs.dev>: the landing page, the documentation, a 3D demo and a playground. The site itself is a Kuda program on top of `std.http` and [Shimu](https://github.com/odvcencio/shimu).
+The [Kuda site](https://kuda.m31labs.dev) runs on `std.http` and [Shimu](https://github.com/odvcencio/shimu). Open `/docs` to read a program line by line, try it in the playground or look up a language rule. Use `/api?q=TrimAscii` to jump from a search result to a declaration in `std.text`.
+
+## Where the reference comes from
+
+| Route | Build input |
+| --- | --- |
+| `/docs/spec` | The language specification in [docs/SPEC.md](../docs/SPEC.md) |
+| `/docs/grammar` | The EBNF summary from the specification and the parser productions in [grammar/kuda.rules](../grammar/kuda.rules) |
+| `/docs/idioms` | The same [guide](../docs/IDIOMATIC_KUDA.md) as `kuda api idioms` |
+| `/api`, `/api/std.selena` | `kuda doc --json` on the standard and extension libraries bundled by [native.libs](../kudac/standalone/native.libs) |
+
+Run `kuda run scripts/language.kd` in this directory to regenerate the three embedded references. Rebuild the server to pick up their contents. To refresh library declarations, run `kuda run scripts/reference.kd` and restart the server. Both commands run as part of the full build below.
+
+The API generator writes `dist/api.catalog`. Keep this file next to the other files in `dist/` when packaging the site. Shimu reads it once at startup. Search and navigation work without browser scripts. Package descriptions live in `scripts/reference.kd`. Edit the comments on declarations in their source files to update the API prose.
 
 ## Change the text
 
-The documentation is Markdown, one file per chapter in `docs/content/`.
+The tutorials and explainers use one Markdown file per chapter in `docs/content/`.
 
 1. Edit the chapter, for example `docs/content/tour.md`.
 2. Run each sample that you changed, and paste its real output into the page:
@@ -27,7 +40,7 @@ These rules keep the samples correct:
 | `main.kd`, `server/server.kd` | The program and its pages |
 | `server/exec.kd` | The playground: which command it runs, and what it refuses |
 | `pages/views.kdm`, `pages/render.kd` | The text and the HTML of the landing page, the playground and the 3D page |
-| `docs/docs.kd`, `docs/content/` | The documentation |
+| `docs/docs.kd`, `docs/content/`, `pages/reference.kd` | The guide registry, articles, search and package views |
 | `presets/presets.kd` | The sample programs of the playground |
 | `../examples/selena/stream/`, `server/selena.kd` | The Parallax WebGPU graph, geometry generator, camera and HTTP range handler |
 | `scene/classic/client.kd`, `scene/host.kd` | WebAssembly frame writer and Kuda browser host for the four classic KGPU scenes |
@@ -54,11 +67,13 @@ export KUDA_BIN="$PWD/../dist/kuda"
 KUDA_SITE_ADDR=127.0.0.1:8080 ./dist/kuda-site
 ```
 
-`kuda get` loads the pinned Shimu revision. The build embeds the site
+`kuda get` uses Git to load the pinned Shimu revision. The build embeds the site
 mark, compiles the server and generates the browser modules and scenes.
 `--build-only` stops before container staging and deployment.
 
 Without `KUDA_SITE_ADDR` the server listens on `0.0.0.0:8080`. `GET /healthz` and `GET /readyz` answer `ok`.
+
+Run `kuda test docs` and `kuda test scripts/language.kd` to check the chapter registry and generated references.
 
 Open `/scene3d` to orbit Parallax. The regular and million-instance
 players at `/selena/index.html` and `/selena/wide.html` share one geometry

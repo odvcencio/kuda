@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The [Kuda site](site/README.md) now builds the specification, EBNF summary, parser rules and idioms guide from the same sources as the compiler documentation. Open `/docs` for walkthroughs or search `/api` for library declarations.
+
 - The native kits include the Parallax streaming scene and the local geometry server. The WebGPU checker exercises full-heap replacement, cancellation and recovery. The player now releases the response reader when delivery fails or the camera cancels a request.
 - `std.tls`: added `PeerIssuerCommonName` (cleared on `Clear`) and `std.x509`: added `IssuerCN` (factored with `SubjectCN` via `extractCN`) exposing the verified leaf client certificate's issuer CN on mutual-TLS server connections for confused-deputy-proof multi-CA RBAC across federated clusters.
 - `std.tls`: added `PeerCertSha256` and `PeerCertNotAfter` (cleared on `Clear`) exposing the verified leaf client certificate's SHA-256 DER digest and `notAfter` Unix timestamp on mutual-TLS server connections for exact certificate revocation (CRL) checks.
