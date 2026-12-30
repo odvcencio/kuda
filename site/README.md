@@ -68,16 +68,28 @@ playing ocean until you close it. Escape returns to the page.
 
 The [generator](scene/knight/main.kd) builds two meshes in one buffer.
 The [faceted piece](scene/knight/facets.kd) uses the distance to each
-triangle edge for its fine bevels. The carved piece has a fluted mane,
-eye sockets and a turned base. Try **Studio** with Moonstone and move
-the light behind an ear to see the thinner stone transmit light.
+triangle edge for its fine bevels. The carving has a contoured cheek
+and throat, recessed nostrils, sculpted eyelids and 68 mane sweeps.
+Try **Studio** with Moonstone. Pause, zoom into a lock of the mane and
+set **Bounces** to 0. Increase it to 3 to see light reflected back into
+the grooves. The lighter stone returns more light than Obsidian.
 
 At build time, `std.selena` traces 32 cosine-weighted rays per vertex
-against each mesh separately. The vertex data stores visibility, the
-average direction of nearby surfaces and the fraction of hits on gold.
-The [material](scene/knight/gem.sel) uses these values and the current
-lamp direction to estimate one bounce as the piece turns. An inward
-ray measures thickness for backlighting on Moonstone and Emerald.
+against each mesh separately. Cartoon retains its local reflections.
+For Studio the [bake](scene/knight/occlusion.kd) follows each ray across
+the whole carving. A hit links the receiver to the three corners of
+the triangle it saw. Kuda passes light along these links three times,
+storing the strength, average direction and proportion of gold hits
+for each order. The [material](scene/knight/gem.sel) evaluates those
+values with the live lamp and stone, including light from the hidden
+side of the mane. The paths assume a rigid piece. An inward ray
+measures thickness for backlighting on Moonstone and Emerald.
+
+The 144-byte motion block keeps the style at offset 128. Control channel
+3 accepts a bounce count from 0 to 3 and stores the number to omit at
+offset 132. A zero-filled block therefore starts with all three available
+when you switch to Studio.
+
 The second pass converts HDR to display color and preserves coverage
 for the transparent frame. Open `/selena/knight.html` for the standalone
 player. Run `kuda test scene/knight` from this directory for the geometry,
