@@ -1,0 +1,189 @@
+pkg main
+
+import kudac
+
+// `kuda merge --check` checks the package that the merged file belongs to,
+// before anything is written. The merged text takes the place of the file.
+// True from the start of that check to its end.
+var mergeChecking: bool
+
+// The file that gets the merged text, and the folder of its package.
+var mergeTarget: str
+
+var mergeFolder: str
+
+var mergeText: []u8
+
+var mergeFiles: [512]str
+
+var mergeCount: usize
+
+// Why the check reads no other file, or "" if it reads the package.
+var mergeAlone: str
+
+func mergeCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+    kudac.HoldMerge()
+    let status = libraryCommand(cmd)
+    if status != 0 || !kudac.MergeHeld() {
+        return status
+    }
+    mergeText = kudac.MergedText()
+    // The package is the one around the output. A result that is written
+    // outside of it belongs to the package around ours.
+    mergeTarget = commandPath(kudac.MergePath(3))
+    if mergeTarget == "" || !mergePackage() {
+        let output = mergeTarget
+        mergeTarget = commandPath(kudac.MergePath(0))
+        if !mergePackage() && output != "" {
+            mergeTarget = output
+        }
+    }
+    mergeChecking = true
+    if mergeCheck() != 0 {
+        mergeRefused()
+        return 2
+    }
+    mergeChecking = false
+    return kudac.FinishMerge()
+}
+
+// Find the other files of the package around mergeTarget. False if there is
+// none, and mergeAlone says why.
+func mergePackage() -> bool uses /fs:rw, /io/stderr:wo {
+    var buf: [65536]u8
+    mergeCount = 0
+    mergeFolder = parent(mergeTarget)
+    mergeAlone = join("no other file of its package is in ", mergeFolder, "")
+    let result = fs.list(mergeFolder, buf)
+    if result.err != 0 {
+        mergeAlone = join("cannot list the folder ", mergeFolder, "")
+        return false
+    }
+    let name = kudac.package_name(mergeText, "main")
+    var programs: usize = 0
+    if declaresMain(mergeText) {
+        programs = 1
+    }
+    var p: usize = 0
+    while p + 20 <= result.val {
+        let start = p + 19
+        let regular = buf[p + 18] == 8
+        p += (buf[p + 16] as usize) + (buf[p + 17] as usize) * 256
+        var end = start
+        while end < p && buf[end] != 0 {
+            end += 1
+        }
+        let entry = buf[start..end].as_str()
+        if !regular || buf[start] == ByteDot || !targetSource(entry) || suffix(entry, "_test.kd") {
+            continue
+        }
+        let file = join(mergeFolder, "/", entry)
+        if mergeInput(file) {
+            continue
+        }
+        // Read the file only to see its package.
+        filled = 0
+        readSource(file)
+        if suffix(entry, ".kd") && kudac.package_name(storage[0..filled], "main") != name {
+            continue
+        }
+        if suffix(entry, ".kd") && declaresMain(storage[0..filled]) {
+            programs += 1
+        }
+        if mergeCount == mergeFiles.len {
+            mergeAlone = "the folder has more than 512 files"
+            mergeCount = 0
+            filled = 0
+            return false
+        }
+        var i = mergeCount
+        while i > 0 && afterName(mergeFiles[i - 1], file) {
+            mergeFiles[i] = mergeFiles[i - 1]
+            i -= 1
+        }
+        mergeFiles[i] = file
+        mergeCount += 1
+    }
+    filled = 0
+    if programs > 1 {
+        mergeAlone = join("the folder ", mergeFolder, " holds more than one program")
+        mergeCount = 0
+    }
+    return mergeCount != 0
+}
+
+// The versions that go into the merge are not a part of the package.
+func mergeInput(file: str) -> bool uses /fs:rw {
+    if sameFile(file, mergeTarget) {
+        return true
+    }
+    for i in 0..4 {
+        let path = kudac.MergePath(i)
+        if path != "" && sameFile(file, commandPath(path)) {
+            return true
+        }
+    }
+    return false
+}
+
+func mergeCheck() -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let status = startCheck(mergeTarget, false)
+    if status != 0 {
+        return status
+    }
+    checkingPackage = true
+    let around = ownWords
+    var written = false
+    for i in 0..mergeCount + 1 {
+        if !written && (i == mergeCount || afterName(mergeFiles[i], mergeTarget)) {
+            mergeUnit()
+            written = true
+        }
+        if i < mergeCount {
+            let start = filled
+            readSource(mergeFiles[i])
+            includeSource(mergeFiles[i], start)
+            scriptHeader(start)
+            endSource(mergeFiles[i])
+        }
+    }
+    ownWords = around
+    checkingPackage = false
+    return checkSources("check", mergeCount == 0 && declaresMain(mergeText), false)
+}
+
+// The lock cannot know the merged text, so this file is not compared with it.
+func mergeUnit() uses /io/stderr:wo {
+    let start = filled
+    if mergeText.len > storage.len - filled {
+        full(pos, storage.len, "bytes of source in all packages")
+    }
+    for i in 0..mergeText.len {
+        storage[start + i] = mergeText[i]
+    }
+    filled = start + mergeText.len
+    if useManifest {
+        kudac.IncludeSource(loadingOwner, mergeTarget, storage[start..filled])
+    }
+    scriptHeader(start)
+    endSource(mergeTarget)
+}
+
+func mergeRefused() {
+    if mergeCount == 0 {
+        eprintln("kuda: the merged text of {} has errors, and nothing is written. The lines above are lines of the merged text", mergeTarget)
+        eprintln("kuda: this file was checked alone: {}", mergeAlone)
+        return
+    }
+    // The error can be in a file that the merge did not change.
+    eprintln("kuda: the package with the merged text of {} has errors, and nothing is written. A line of that file is a line of the merged text", mergeTarget)
+    var names = mergeFiles[0]
+    for i in 1..mergeCount {
+        if i == 8 {
+            names = join(names, " and more, ", join(numberText(mergeCount), " in all", ""))
+            break
+        }
+        names = join(names, ", ", mergeFiles[i])
+    }
+    eprintln("kuda: it was checked with the other files of its package: {}", names)
+}

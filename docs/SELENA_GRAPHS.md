@@ -323,7 +323,7 @@ On failure, read `line` and `message[..messageBytes]`. A nonzero
 shader slice. A graph can contain up to 64 passes, 63 textures, 64 buffers
 and 64 uniform blocks. One pass can have 1 through 128 indirect draws. The
 graph source is limited to 128 KiB, and the CLI reads the graph and its
-shaders into a shared 6 MiB source buffer.
+shaders into a shared 12 MiB source buffer.
 
 ## Open a graph in a browser
 

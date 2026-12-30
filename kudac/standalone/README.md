@@ -93,8 +93,8 @@ These options of `kuda build` have no section of their own:
 | `kuda explain file.kd`, `kuda explain folder` | Prints the capabilities, the layout of each struct, and size and stack of each function: of one file, or of a whole package |
 | `kuda explain-error KD4201` | Prints the cause of an error code and how to fix it. `--all` lists every code |
 | `kuda idioms`, `kuda api syntax` | Print the style guide, and a short reference by topic |
-| `kuda entity list a.kd`, `kuda entity diff a.kd b.kd` | List the declarations of a file, and compare two files by declaration |
-| `kuda merge --base base.kd ours.kd theirs.kd` | Merges two versions of a file by declaration and prints the result. Status 1 means that it contains conflict markers |
+| `kuda entity list a.kd`, `kuda entity diff a.kd b.kd` | List the declarations of a file, and compare two files by declaration. A `capability_widened` line names the entries that a function gains |
+| `kuda merge --base base.kd ours.kd theirs.kd` | Merges two versions of a file by declaration and prints the result. Order, groups and comments stay. `--check` checks the result with the other files of its package. Status 1 means that it contains conflict markers, and status 2 is an error |
 | `kuda merge-driver` | The same for Git, which calls it with the names of three files. It writes the result into the second one |
 | `kuda selena --check fill.sel` | Checks a Selena shader or a graph of shader passes, as `kuda check fill.sel` does. `--wgsl` and `--metal` print a shader for WebGPU and for Metal, and `--plan` prints the plan of a compute shader or a graph as JSON |
 | `kuda font inspect file.ttf` | Reads, checks, cuts down and builds font files. `docs/TYPEFACES_AND_FONTS.md` has the details |
@@ -413,7 +413,7 @@ tests=2 passed=1 failed=1
 
 To run the tests of one file of a larger package, pass that file. `kuda test` then reads the other files of the package too: see [Name one file of a package](#name-one-file-of-a-package).
 
-To test a package, pass its folder. The command then also reads the `*_test.kd` files, which `build`, `run` and `check` skip. They need the same `pkg` name. No build ships them, so `kuda.lock` and the capability list in `kuda.toml` do not cover them. Tests in imported packages do not run.
+To test a package, pass its folder. The command then also reads the `*_test.kd` files, which `build`, `run` and `check` skip. They need the same `pkg` name. `kuda test` compares them neither with `kuda.lock` nor with the capability list in `kuda.toml`. This holds for `kuda test` only: a `build` or `run` that names a `*_test.kd` file reads it as source and [checks both](#build-a-test-program-in-a-project-with-a-lockfile). Tests in imported packages do not run.
 
 `kuda test --list calc.kd` prints the tests of one file and runs nothing. `kuda test --emit-harness calc.kd` prints the source of a program that runs them.
 
@@ -1194,6 +1194,7 @@ keys.kd:6 near 'Pick': KD4401 @constant_time violated in main.Pick: variable-lat
 
 - `check` and `build` look at the functions that the program uses. For a library without `main`, and for a function that nothing calls, use `kuda verify`, which checks the source only.
 - `--tape` and `--instrument=counts` skip this check, and the build prints a note.
+- The check does not follow a secret that a called function writes through a `&mut` argument or into a slice. A variable that is filled that way counts as public in the caller, so a branch on it passes. Return the value instead, or keep the code that branches out of the function with `@constant_time`.
 - **The check finds known causes. It does not measure time**, and it knows nothing about a certain processor.
 
 ### Rules that reject a silent zero
@@ -3849,7 +3850,12 @@ The compiler does not enforce every policy that a workspace can declare.
 
 ### Write and check a lockfile
 
-`kuda lock` writes `kuda.lock` beside the manifest. The file has the version, the digests and the capabilities of your package and of each dependency, also of a dependency with a path. `[package.sources]` lists each `.kd` and `.kdm` file of the package, without the tests. A path starts at `src/` if the package has that folder, and otherwise at the folder of the package. The list leaves out a folder with a `kuda.toml` of its own and the folders `.git`, `.kuda`, `.k8d`, `.cache` and `dist`:
+`kuda lock` writes `kuda.lock` beside the manifest. The file has the version, the digests and the capabilities of your package and of each dependency, also of a dependency with a path. For each package it lists the SHA-256 digests of the files:
+
+- `[package.sources]` has each `.kd` and `.kdm` file, without the tests. A path starts at `src/` if the package has that folder, and otherwise at the folder of the package.
+- `[package.tests]` has each `*_test.kd` file, also one outside `src/`. A path starts at the folder of the package. A package without such a file has no such table.
+
+Both leave out a folder with a `kuda.toml` of its own and the folders `.git`, `.kuda`, `.k8d`, `.cache`, `.eusocia` and `dist`.
 
 ```text
 $ ./bin/kuda lock app
@@ -3858,7 +3864,7 @@ $ ./bin/kuda lock --verify app
 kuda lock: ok (2 package(s) verified)
 ```
 
-The same sources give the same file. After a source of the dependency changed, the checks fail:
+The same files give the same lock. After a source of the dependency changed, the checks fail:
 
 ```text
 $ ./bin/kuda lock --verify app
@@ -3868,13 +3874,32 @@ kuda lock: KD5010 [app] kuda.lock drift at line 22
 | Command | What it does |
 |---|---|
 | `kuda lock` | Writes the file |
-| `kuda lock --verify` | Compares the file with the sources and writes nothing |
+| `kuda lock --verify` | Compares the file with the sources and the tests and writes nothing |
 | `kuda audit` | The same comparison. It also reports a dependency that needs more than the manifest allows (`KD4202`, `KD4305`, `KD4306`), and a version that is neither a version tag nor a commit, because its content can change (`KD5015`) |
 | `check`, `build` | Refuse a package whose sources do not match an existing file |
 
 `--json` works with `lock` and `audit`. All of them end with status 1 when something does not match, except `build`, which ends with status 2.
 
 `kuda lock` writes version 1 of the format. The compiler also reads version 2, which records capabilities, the four budgets of the package, the exported `@no_panic` functions and the exported `@shareable` types.
+
+### Build a test program in a project with a lockfile
+
+A `*_test.kd` file can be a program of its own, with `pkg main` and a `main`:
+
+```sh
+./bin/kuda lock
+./bin/kuda build -o ./e2e tests/e2e_test.kd
+```
+
+- `build`, `run` and `check` compare the file that you name with `[package.tests]`. They stop with `KD5010` if it changed or is not in the table. Run `kuda lock` again after a change that you want.
+- A changed test that you do not name stops no build. `kuda lock --verify` and `kuda audit` report it.
+- `uses` in the lock leaves out the capabilities of the tests. The program itself can use only what `[capabilities]` in `kuda.toml` allows (`KD4202`).
+
+Some commands do not read the lock, for tests or for any other source: `check` of one file without a `main`, and a build of one file with `--target=wasm32`, `--target=browser` or `--target=gopkg`.
+
+A lock without `[package.tests]`, for example one from v0.20.0, stays valid, but a build that names a `*_test.kd` file stops with `KD5010` until you run `kuda lock`. The other way round does not work: if the lock has the table, `build`, `run`, `check` and `test` of v0.20.0 stop with `KD5010`.
+
+A lock has at most 8,192 files in the tables of all packages together, and at most 1 MiB. `kuda lock` leaves out a test with `"`, `\`, `=` or a control character in its path, so a build that names that file stops with `KD5010`.
 
 ## Build DeltaDB
 
@@ -3980,7 +4005,7 @@ func main() uses /io/stdout:wo, /io/stderr:wo {
 | Text and data in memory | `std.text`, `std.collections`, `std.sort`, `std.core` |
 | Formats | `std.base64`, `std.cbor`, `std.csv`, `std.decimal`, `std.hex`, `std.json`, `std.time`, `std.toml`, `std.uuid`, `std.wire`, `std.xml`, [`x.mdpp`](#markdown-pages) |
 | Files and archives | `std.env`, `std.flate`, `std.fs`, `std.path`, `std.tar` |
-| Network | `std.http`, `std.https`, `std.url`, `std.tls`, `std.x509`, `std.plan9`, `x.web`, `x.netplay` |
+| Network | `std.http`, `std.https`, `std.url`, `std.tls`, `std.x509`, `std.mesh`, `std.plan9`, `x.web`, `x.netplay` |
 | Cryptography | `std.crypto`, `std.aead`, `std.bigmod`, `std.ec`, `std.factotum`, `std.mldsa`, `std.pqc`, `std.rsa`, `std.sha512`, `std.x25519` |
 | Mathematics | `std.math`, `std.math3d`, `std.sci`, `std.space`, `x.turboquant` |
 | Tasks | `std.task` |
@@ -4263,7 +4288,7 @@ These parts are missing:
 - It does not use a proxy.
 - A server with TLS 1.2 only, or with AES only, cannot be reached.
 
-X25519 and ChaCha20-Poly1305 have no branch and no array index that depends on a secret. `kuda verify` checks that in their source, and `check` and `build` check the functions with [`@constant_time`](#check-code-that-handles-secrets) also in the machine code. The inner functions of `std.pqc` that work on secrets carry `@constant_time` too. The packages `std.bigmod`, `std.ec` and `std.rsa` are for public keys and signatures only. Their time depends on their input.
+X25519 and ChaCha20-Poly1305 have no branch and no array index that depends on a secret. `kuda verify` checks that in their source, and `check` and `build` check the functions with [`@constant_time`](#check-code-that-handles-secrets) also in the machine code. The inner functions of `std.pqc` that work on secrets carry `@constant_time` too. So do `SignDeterministic` of `std.ec` and the functions below `PublicKey` for P-256, which work on a private key. The time of `std.bigmod`, of `std.rsa` and of the rest of `std.ec` depends on the input: use them for public keys and for checking signatures only.
 
 ### Verify with the TLS suite
 
@@ -5471,8 +5496,8 @@ The compiler counts the program with all imported packages. The message starts w
 
 | What | Limit |
 |---|---|
-| Source | 6,291,456 bytes |
-| Tokens | 1,048,576 |
+| Source | 12,582,912 bytes |
+| Tokens | 2,097,152 |
 | Functions | 32,767 |
 | Declarations | 32,767 |
 | Machine code and data | 16,777,216 bytes |
@@ -5481,7 +5506,7 @@ The compiler counts the program with all imported packages. The message starts w
 
 #### Memory
 
-The tables have a fixed size, so the compiler reserves 922 MB of address space at each start. It uses only the part that a package fills: 17 MB for a check of a file with one function and 212 MB for a check of `kudac/standalone`.
+The tables have a fixed size, so the compiler reserves 1,004 MB of address space at each start. It uses only the part that a package fills: 18 MB for a check of a file with one function and 212 MB for a check of `kudac/standalone`.
 
 The largest package of this repository is the checker library, the files with `kudac=` in `kudac/standalone/native.libs`. A build of the compiler embeds them without a check. This suite checks them as one package and tests the limits:
 
