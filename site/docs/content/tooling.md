@@ -197,9 +197,15 @@ body_changed main::fn::length
 kuda merge --base base.kd ours.kd theirs.kd
 ```
 
-It prints the result, or writes it with `-o`. When both sides changed the same declaration, it marks the place as Git does and ends with status 1. The order of the declarations can change.
+It prints the result, or writes it with `-o`. The order of the declarations, groups such as `const (...)`, comments and empty lines stay as they are. When both sides changed the same part of a declaration, it marks the place as Git does, names the declaration and ends with status 1. Status 2 is an error, and then no result is written.
 
-A change that gives a function more permissions is also a conflict, so that a person looks at it. `--allow-cap-widening` turns that off.
+A change that gives a function more permissions is also a conflict, so that a person looks at it. The message says what the function gains:
+
+```text
+kuda: main::fn::load gains /fs:rw in theirs
+```
+
+`--allow-cap-widening` turns that off. `--check` checks the merged text together with the other files of its package before it is written.
 
 To let Git use it for all `.kd` files:
 

@@ -93,8 +93,8 @@ These options of `kuda build` have no section of their own:
 | `kuda explain file.kd`, `kuda explain folder` | Prints the capabilities, the layout of each struct, and size and stack of each function: of one file, or of a whole package |
 | `kuda explain-error KD4201` | Prints the cause of an error code and how to fix it. `--all` lists every code |
 | `kuda idioms`, `kuda api syntax` | Print the style guide, and a short reference by topic |
-| `kuda entity list a.kd`, `kuda entity diff a.kd b.kd` | List the declarations of a file, and compare two files by declaration |
-| `kuda merge --base base.kd ours.kd theirs.kd` | Merges two versions of a file by declaration and prints the result. Status 1 means that it contains conflict markers |
+| `kuda entity list a.kd`, `kuda entity diff a.kd b.kd` | List the declarations of a file, and compare two files by declaration. A `capability_widened` line names the entries that a function gains |
+| `kuda merge --base base.kd ours.kd theirs.kd` | Merges two versions of a file by declaration and prints the result. Order, groups and comments stay. `--check` checks the result with the other files of its package. Status 1 means that it contains conflict markers, and status 2 is an error |
 | `kuda merge-driver` | The same for Git, which calls it with the names of three files. It writes the result into the second one |
 | `kuda selena --check fill.sel` | Checks a Selena shader or a graph of shader passes, as `kuda check fill.sel` does. `--wgsl` and `--metal` print a shader for WebGPU and for Metal, and `--plan` prints the plan of a compute shader or a graph as JSON |
 | `kuda font inspect file.ttf` | Reads, checks, cuts down and builds font files. `docs/TYPEFACES_AND_FONTS.md` has the details |
@@ -5461,7 +5461,7 @@ With `--json` the report has an empty `codes` array and the members `full`, `lim
 | function | 32 parameters, 2,048 locals |
 | `match` | 1,024 patterns, without `_` |
 | block | About 131,000 statements |
-| nested blocks | 32 levels of `if` or `while`. Each `else if` of a chain counts as one |
+| nested blocks | 62 levels of `if` or `while`, one inside the other. An `else if` chain can have 124 arms |
 | expression | About 124 operators, nested calls or nested parentheses. In an argument and in the value of a `let`, 11 nested parentheses |
 | comment | About 250 comment lines in a row |
 
@@ -5471,8 +5471,8 @@ The compiler counts the program with all imported packages. The message starts w
 
 | What | Limit |
 |---|---|
-| Source | 6,291,456 bytes |
-| Tokens | 1,048,576 |
+| Source | 12,582,912 bytes |
+| Tokens | 2,097,152 |
 | Functions | 32,767 |
 | Declarations | 32,767 |
 | Machine code and data | 16,777,216 bytes |
@@ -5481,7 +5481,7 @@ The compiler counts the program with all imported packages. The message starts w
 
 #### Memory
 
-The tables have a fixed size, so the compiler reserves 922 MB of address space at each start. It uses only the part that a package fills: 17 MB for a check of a file with one function and 212 MB for a check of `kudac/standalone`.
+The tables have a fixed size, so the compiler reserves 1,004 MB of address space at each start. It uses only the part that a package fills: 18 MB for a check of a file with one function and 212 MB for a check of `kudac/standalone`.
 
 The largest package of this repository is the checker library, the files with `kudac=` in `kudac/standalone/native.libs`. A build of the compiler embeds them without a check. This suite checks them as one package and tests the limits:
 

@@ -106,16 +106,43 @@ You can also merge three files by hand. Here one side changed `Name` and the oth
 kuda merge --base base.kd --check -o result.kd ours.kd theirs.kd
 ```
 
-`--check` checks the merged text before it is written. The status is 0 for a clean merge, 1 for a conflict and 2 for an error. A conflict is marked in the text with `<<<<<<<` and `>>>>>>>`, as Git does it.
+The merge keeps the text of the file. Declarations stay in their order, a group such as `const (...)` stays a group, and every comment and empty line stays at its place. If only one side changed the file, the result is that side, byte for byte.
 
-**A merge never widens a `uses` row in silence.** If the other side adds or widens one, you get a conflict. `kuda merge --allow-cap-widening` accepts the change; the Git driver has no such option.
+| Status | What it means |
+| --- | --- |
+| 0 | The merge is clean |
+| 1 | There is a conflict. The text marks it with `<<<<<<<` and `>>>>>>>`, as Git does it, and there is one line about each conflict on standard error |
+| 2 | An error: a file that cannot be read, a syntax error, a limit, or a merged text that `--check` refuses. The result is not written |
+
+These changes are conflicts:
+
+- Both sides changed the same part of one declaration: its comment, its attributes, its header or its body. The merge does not join two changes inside one function body, also when they are on different lines.
+- One side deleted a declaration and the other changed it.
+- Both sides changed the fields of one `@wire struct`.
+- A side gives a function more permissions than it had.
+
+**A merge never gives a function more permissions in silence.** If a side adds or widens a `uses` row, or adds a function with one, you get a conflict. The message names the function, what it gains and the side:
+
+```text
+kuda: demo::fn::Load gains /fs:rw, /net:ctl in theirs
+```
+
+`kuda merge --allow-cap-widening` accepts the change; the Git driver has no such option. `--json` prints the same as `gained_by_ours` and `gained_by_theirs`.
+
+`--check` checks the merged text before it is written, together with the other files of its package. That is the package around the file of `-o`, or around `ours.kd` if there is no `-o` or no other file of the package beside it. If the check fails, nothing is written, and the message names the files that were read. An error in one of these other files also stops the merge, as it stops `kuda check` on the folder. A file is checked alone if its folder has no other file of the package or holds more than one program; the message says so.
+
+A new result file gets the mode that your umask allows. A file that is there already keeps its mode.
+
+A file can have 1,048,576 bytes. A larger one is refused with its size and the limit. For `kuda entity`, the file in the standard format can have 524,288 bytes.
 
 `kuda entity diff old.kd new.kd` shows what changed between two versions by declaration, also when the file was reordered:
 
 ```text
-signature_changed demo::fn::Name
-capability_widened demo::fn::Name
+signature_changed demo::fn::Load
+capability_widened demo::fn::Load /fs:rw, /net:ctl
 ```
+
+A `capability_widened` line names the entries that the declaration gains, and an `added` line the entries of the new declaration. For a method of an `impl` block or a trait it adds the method, as in `/proc:exec in Save`. With `--json` they are the list `gained`.
 
 `kuda entity list` prints each declaration with a SHA-256 of its signature and one of its body. Both take `--json`.
 
