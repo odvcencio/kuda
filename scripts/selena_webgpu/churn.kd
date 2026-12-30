@@ -1,0 +1,147 @@
+pkg webgpu_check
+
+// The ranker preserves slots for pages that remain in view. Count retired
+// IDs, rejecting a reshuffle of the same pages as evidence of new demand.
+func retiredPages(first: &StreamSample, turn: &StreamSample) -> u64 {
+    if first.slots != turn.slots || first.pending != first.slots || first.requests != first.slots || first.discarded != 0 || first.uploads != 0 || first.full != 0 {
+        return 0
+    }
+    if turn.completed <= first.completed || turn.pending != turn.slots || turn.full != 0 || turn.uploads != 0 || turn.residents != 0 || turn.visible == 0 {
+        return 0
+    }
+    var count: u64
+    for i in 0..first.slots as usize {
+        let old = first.demand[i]
+        if old == 0 || turn.demand[i] == 0 {
+            return 0
+        }
+        if old != turn.demand[i] {
+            for id in turn.demand {
+                if id == old {
+                    return 0
+                }
+            }
+            count += 1
+        }
+    }
+    return count
+}
+
+// Exactly one pointer move. No stale page may be uploaded and then evicted
+// to hide the mistake. Every discarded request must match a retired ID.
+func recovered(turn: &StreamSample, final: &StreamSample, retired: u64) -> bool {
+    if retired == 0 || final.discarded != retired || final.uploads != turn.slots || final.evictions != 0 || !streamReady(final) {
+        return false
+    }
+    if final.completed <= turn.completed || final.visible != turn.visible || final.near != turn.near || final.wanted != turn.wanted || final.full == 0 {
+        return false
+    }
+    for i in 0..turn.slots as usize {
+        if turn.demand[i] != final.demand[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func checkChurn(page: &Page, dir: str) -> bool uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var sample: StreamSample
+    if !streamWait(page, &mut sample, StreamCheck.Churn, 1) {
+        return false
+    }
+    let first = sample
+    if !gesture(page.canvas, 300) || !streamWait(page, &mut sample, StreamCheck.Churn, first.completed + 1) {
+        return false
+    }
+    let turn = sample
+    let retired = retiredPages(&first, &turn)
+    if retired == 0 {
+        eprintln("Expected a camera turn to retire at least one of {} outstanding geometry pages.", first.pending)
+        return false
+    }
+    // Capture both LODs at the same camera and animation time. CDP sees
+    // response headers before the player can upload any page body.
+    if canvasChange(dir, "proxies.png", 8) < 10000 || delivery.responses != 0 {
+        eprintln("Expected a visible proxy-only frame before the first 206 response. Increase --delay-ms if needed.")
+        return false
+    }
+    if !streamWait(page, &mut sample, StreamCheck.Steady, turn.completed + 1) || !backing(page, 1024) {
+        return false
+    }
+    let warm = sample
+    if !recovered(&turn, &warm, retired) || delivery.requests as u64 < warm.requests {
+        eprintln("Turn retired {} pages. Saw {} requests, {} discarded, {} uploads, {} evictions and {} full meshes.", retired, warm.requests, warm.discarded, warm.uploads, warm.evictions, warm.full)
+        return false
+    }
+    let changed = canvasChange(dir, "canvas.png", 12)
+    clock.sleep_ms(250)
+    let drift = canvasChange("", "", 0)
+    if changed < 1000 || drift != 0 || !streamWait(page, &mut sample, StreamCheck.Steady, warm.completed) || sample.completed != warm.completed || sample.requests != warm.requests {
+        eprintln("Promotion changed {} pixels. Expected a stable recovered view, saw {} pixels drift.", changed, drift)
+        return false
+    }
+    if !checkDelivery(first.slots) {
+        return false
+    }
+    println("Turned with {} requests pending. Discarded {} stale pages, uploaded {} with no evictions. {} resident bytes of {}.", first.pending, warm.discarded, warm.uploads, warm.bytes, warm.capacity)
+    println("At the same paused view {} of {} visible proxies became full meshes, changing {} pixels. No drift.", warm.full, warm.visible, changed)
+    return checkRetry(page, dir, &warm)
+}
+
+// When an already warm scene loses its source, replacing the current
+// pages must be all-or-nothing per slot. Restore the source and retry
+// without changing the camera, recreating the device or touching good slots.
+func checkRetry(page: &Page, dir: str, warm: &StreamSample) -> bool uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var sample = *warm
+    if command("Network.setBlockedURLs", "{\"urls\":[\"*.bin\"]}").len == 0 || !gesture(page.reset, 0) {
+        return false
+    }
+    let failed = streamWait(page, &mut sample, StreamCheck.Interrupted, warm.completed + 1)
+    if command("Network.setBlockedURLs", "{\"urls\":[]}").len == 0 || !failed {
+        return false
+    }
+    let before = sample
+    if before.bytes != warm.bytes || before.residents != warm.residents || before.evictions != warm.evictions || before.uploads != warm.uploads || before.requests != warm.requests + before.failed {
+        eprintln("Unavailable replacement pages changed the resident heap.")
+        return false
+    }
+    let replies = delivery.responses
+    if canvasChange(dir, "fallback.png", 8) < 1000 || page.retry == 0 || !gesture(page.retry, 0) || !streamWait(page, &mut sample, StreamCheck.Retry, before.completed + 1) {
+        return false
+    }
+    let changed = canvasChange(dir, "recovered.png", 12)
+    let retries = sample.requests - before.requests
+    if retries != before.failed || sample.failed != before.failed || sample.uploads != before.uploads + retries || sample.evictions != before.evictions + retries || (delivery.responses - replies) as u64 != retries || delivery.invalid {
+        eprintln("Expected {} retries, got {} with {} uploads and {} evictions.", before.failed, retries, sample.uploads, sample.evictions)
+        return false
+    }
+    if sample.visible != before.visible || sample.near != before.near || sample.full <= before.full || changed < 1000 {
+        eprintln("Retry did not restore the requested detail at the same pose.")
+        return false
+    }
+    println("Held {} resident bytes during failure. Retried {} pages and restored {} full meshes at the same camera.", before.bytes, retries, sample.full - before.full)
+    return true
+}
+
+test "a paused turn must retire actual pages and recover without stale admissions" {
+    var first = StreamSample.{ submitted: 1, completed: 1 }
+    var turn = StreamSample.{ submitted: 2, completed: 2 }
+    var warm = StreamSample.{ submitted: 3, completed: 3 }
+    assert(streamWords("1,100,60,40,0,60,22,5,3,1,12,2,0,0,0,0", "12,4,400,0,0,0,0,4,4,0,0,0,4", &mut first))
+    assert(streamWords("2,100,65,35,0,65,32,6,7,1,8,11,0,0,0,0", "12,4,400,0,0,0,0,4,7,3,0,0,4", &mut turn))
+    assert(streamWords("3,100,65,35,25,40,32,6,7,1,8,11,0,0,0,0", "12,4,400,4,320,4,0,0,7,3,0,3,4", &mut warm))
+    let retired = retiredPages(&first, &turn)
+    assert(retired == 3 && recovered(&turn, &warm, retired))
+    turn.demand[0] = 12
+    assert(retiredPages(&first, &turn) == 0 && !recovered(&turn, &warm, retired))
+    turn.demand[0] = 7
+    first.pending -= 1
+    assert(retiredPages(&first, &turn) == 0)
+    warm.uploads += 1
+    warm.evictions += 1
+    warm.discarded -= 1
+    assert(streamReady(&warm) && !recovered(&turn, &warm, retired))
+    warm.discarded += 1
+    warm.requests += 1
+    assert(streamReady(&warm) && !recovered(&turn, &warm, retired))
+}

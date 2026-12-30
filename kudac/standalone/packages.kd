@@ -11,7 +11,7 @@ var last: [512]usize
 
 var module: [512]usize
 
-var library: [8388608]u8
+var library: [16777216]u8
 
 var tablePath: str
 
@@ -181,7 +181,9 @@ func markupForScan(path: str, source: []u8) -> []u8 {
 
 func includeSource(path: str, start: usize) {
     if useManifest && !kudac.CheckSourceBytes(path, storage[start..filled]) {
-        problem("KD5010 unlisted or modified locked source")
+        // Token 0 stands for no position: the file is at fault as a whole, and
+        // the parser may still be in another one.
+        errorAt(0, join("KD5010 unlisted or modified locked source: ", path, ""))
     }
     if suffix(path, ".kdm") {
         markupSource(path, start)
@@ -199,15 +201,20 @@ func loadSource(path: str) uses /fs:rw {
         pos = 0
     }
     readSource(path)
-    // A _test.kd file ships in no build, so the lock and the manifest's
-    // capability list do not cover it.
-    if testing && useManifest && suffix(path, "_test.kd") {
+    includePart(path, start)
+    scriptHeader(start)
+    registerUnit(path, start, filled, false)
+}
+
+// `kuda test` reads a _test.kd file without the lock and the capability list
+// of the manifest. A build, run or check that names such a file reads it as
+// source, so includeSource compares it with [package.tests] of the lock.
+func includePart(path: str, start: usize) {
+    if (testing || partTotal != 0) && useManifest && suffix(path, "_test.kd") {
         kudac.IncludeTest(loadingOwner)
     } else {
         includeSource(path, start)
     }
-    scriptHeader(start)
-    registerUnit(path, start, filled, false)
 }
 
 var packageOrder: [256]usize
@@ -219,7 +226,7 @@ func codecImports(ns: usize, raw: []u8) {
     var n: usize = 0
     var file: usize = 0
     for u in 1..unitCount + 1 {
-        if trusted[u] || module[u] != ns {
+        if module[u] != ns {
             continue
         }
         var edge = importHead[u]
@@ -236,6 +243,33 @@ func codecImports(ns: usize, raw: []u8) {
     kudac.BindCodecs(raw, codecBindings[..n])
 }
 
+// The bundled packages that a package of the program imports, itself or through
+// another one.
+var bundledImport: [256]bool
+
+func findBundledImports() {
+    for i in 0..bundledImport.len {
+        bundledImport[i] = false
+    }
+    // A package comes after its imports in this order.
+    var step = npkg
+    while step > 0 {
+        step -= 1
+        let ns = packageOrder[step]
+        for u in 1..unitCount + 1 {
+            if module[u] != ns || (trusted[u] && !bundledImport[ns]) {
+                continue
+            }
+            var edge = importHead[u]
+            while edge != 0 {
+                let target = imported[edge].target
+                bundledImport[target] = trusted[tokens[packages[target]].unit]
+                edge = imported[edge].next
+            }
+        }
+    }
+}
+
 // The semantic pass must see sibling declarations, including forward
 // references in imports. Check the exact loaded bytes once per package.
 func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
@@ -245,6 +279,7 @@ func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let split = image.len / 2
     let snapshot = image[pc..split]
     let scratch = image[split..image.len]
+    findBundledImports()
     for step in 0..npkg {
         let ns = packageOrder[step]
         if checking && ns == root {
@@ -253,7 +288,10 @@ func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
         // Only checked library exports have a complete set of reachable
         // declarations. Keep the runtime and host packages out of wasm.
         let bundled = trusted[tokens[packages[ns]].unit]
-        if bundled && !wasmLibrary(ns) {
+        // The release has checked a bundled package. The borrow check of its
+        // importers needs to know what its functions return, so read it.
+        let facts = bundled && bundledImport[ns] && !wasmLinkPass
+        if bundled && !facts && !wasmLibrary(ns) {
             continue
         }
         if wasmLinkPass {
@@ -319,6 +357,7 @@ func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
             }
         }
         if wasmLinkPass {
+            codecImports(ns, snapshot[..end])
             if n > 0 && kudac.CheckPackageIn("wasm32", snapshot[0..end], checkFiles[0..n], checkEnds[0..n], false, scratch) != 0 {
                 eprintln("kuda: wasm32 package check failed for {}", tokens[packages[ns]].word)
                 return false
@@ -329,6 +368,13 @@ func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
             continue
         }
         codecImports(ns, snapshot[..end])
+        if facts {
+            if !kudac.ReadPackage(snapshot[0..end], checkFiles[0..n], checkEnds[0..n], scratch) || !kudac.KeepFacts(ns, scratch[..kudac.ASILength()]) {
+                eprintln("kuda: cannot read the bundled package {}", tokens[packages[ns]].word)
+                return false
+            }
+            continue
+        }
         if checking {
             // Report the first package with a problem, in the form of the checker.
             if kudac.CheckPackageIn("check", snapshot[0..end], checkFiles[0..n], checkEnds[0..n], checkJson, scratch) != 0 {
@@ -344,6 +390,9 @@ func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
         }
         if ns != root && !kudac.ExportCodecs(ns, scratch[..kudac.ASILength()]) {
             full(packages[ns], decls.len, "imported codec signatures")
+        }
+        if ns != root && !kudac.KeepFacts(ns, scratch[..kudac.ASILength()]) {
+            full(packages[ns], decls.len, "names of imported packages")
         }
     }
     accepted = valid
@@ -692,7 +741,9 @@ func loadProgram(input: str) -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if !beginProject(file) {
         return false
     }
-    if suffix(file, ".kd") {
+    if partTotal != 0 {
+        loadPart()
+    } else if suffix(file, ".kd") {
         loadSource(file)
     } else {
         directory(file)
@@ -1098,7 +1149,7 @@ var wasmNames: [32768]str
 // A bundled package may import another package for unrelated functions.
 // Only bind those names. Unavailable bodies cannot resolve to host calls.
 func wasmLibrary(ns: usize) -> bool {
-    return wasmLinkPass && wasmCollect && (packagePath[ns] == "std.text" || packagePath[ns] == "std.math" || packagePath[ns] == "x.web")
+    return wasmLinkPass && wasmCollect && (packagePath[ns] == "std.text" || packagePath[ns] == "std.math" || packagePath[ns] == "std.web")
 }
 
 // Reuse the checked instances, including transitive calls. Record lookup
@@ -1174,6 +1225,7 @@ func resolve() uses /fs:rw {
         }
         first[u] = pos
         loadDeriveCodecs(u)
+        findNamespaces(u)
         u += 1
     }
     // Last, so that no declaration of a program moves.
@@ -1189,6 +1241,7 @@ func beginProject(path: str) -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
 
 func finishProject() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     resolve()
+    vulkanUnits()
     if useManifest && kudac.FinishProject(true) != 0 {
         return false
     }
@@ -1303,8 +1356,271 @@ func lintCommand(cmd: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io
     return kudac.LintFiles(lintFiles[..lintCount], json, group || lintCount != 1, table, strict)
 }
 
-func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro, /rand:ro {
+var diffOutA: [65536]u8
+
+var diffErrA: [65536]u8
+
+var diffOutB: [65536]u8
+
+var diffErrB: [65536]u8
+
+var diffBuildOut: [65536]u8
+
+func diffU64Text(n: u64, mut buf: []mut u8) -> str {
+    var tmp: [24]u8
+    var k: usize = 0
+    var v = n
+    if v == 0 {
+        buf[0] = 48
+        return buf[0..1].as_str()
+    }
+    while v > 0 && k < tmp.len {
+        tmp[k] = (48 + (v % 10)) as u8
+        v /= 10
+        k += 1
+    }
+    for i in 0..k {
+        buf[i] = tmp[k - 1 - i]
+    }
+    return buf[0..k].as_str()
+}
+
+func diffReadFile(path: str, mut buf: []mut u8, got: &mut usize) -> usize uses /fs:rw {
+    *got = 0
+    let f = fs.open_ro(path)
+    if f.err != 0 {
+        return 0
+    }
+    defer fs.close(f.val)
+    let sz = fs.fsize(f.val)
+    if sz.err != 0 {
+        return 0
+    }
+    var want = sz.val
+    if want > buf.len {
+        want = buf.len
+    }
+    var at: usize = 0
+    while at < want {
+        let r = fs.pread(f.val, at, buf[at..want])
+        if r.err != 0 || r.val == 0 {
+            break
+        }
+        at += r.val
+    }
+    * got = at
+    return sz.val
+}
+
+func diffPreview(data: []u8, at: usize, mut buf: []mut u8) -> str {
+    var start = at
+    if start > 8 {
+        start -= 8
+    } else {
+        start = 0
+    }
+    var end = at + 24
+    if end > data.len {
+        end = data.len
+    }
+    if end < start {
+        end = start
+    }
+    var n: usize = 0
+    for i in start..end {
+        if n >= buf.len {
+            break
+        }
+        let c = data[i]
+        if c >= 32 && c <= 126 {
+            buf[n] = c
+        } else {
+            buf[n] = 46
+        }
+        n += 1
+    }
+    return buf[0..n].as_str()
+}
+
+func diffReportStream(label: str, a: []u8, totalA: usize, b: []u8, totalB: usize) uses /io/stderr:wo {
+    var limit = a.len
+    if b.len < limit {
+        limit = b.len
+    }
+    var first: usize = limit
+    for i in 0..limit {
+        if a[i] != b[i] {
+            first = i
+            break
+        }
+    }
+    var pA: [64]u8
+    var pB: [64]u8
+    if first < limit {
+        eprintln("diff-opt: {} differs at byte {} (direct={}B, mir={}B)", label, first, totalA, totalB)
+        eprintln("  direct: \"{}\"", diffPreview(a, first, pA[..]))
+        eprintln("  mir:    \"{}\"", diffPreview(b, first, pB[..]))
+    } else {
+        eprintln("diff-opt: {} length differs (direct={}B, mir={}B)", label, totalA, totalB)
+        if a.len > limit {
+            eprintln("  direct tail: \"{}\"", diffPreview(a, limit, pA[..]))
+        }
+        if b.len > limit {
+            eprintln("  mir tail:    \"{}\"", diffPreview(b, limit, pB[..]))
+        }
+    }
+}
+
+func diffRunOne(bin: str, args: []str, outPath: str, errPath: str, exitCode: &mut i32) -> bool uses /fs:rw, /proc:exec, /clock:ro, /io/stderr:wo {
+    var emptyEnv: [0]str
+    let spawned = proc.start(bin, args, emptyEnv[..], "", "", outPath, errPath)
+    if spawned.err != 0 {
+        eprintln("diff-opt: failed to run {} (err={})", bin, spawned.err)
+        return false
+    }
+    var done = false
+    let deadline = clock.mono_ns() + 60000000000u64
+    while !done {
+        let w = proc.wait_nb(spawned.val, exitCode)
+        if w.err != 0 {
+            eprintln("diff-opt: wait failed for {} (err={})", bin, w.err)
+            return false
+        }
+        if w.val {
+            done = true
+        } else {
+            if clock.mono_ns() >= deadline {
+                let _k = proc.kill(spawned.val, 9)
+                eprintln("diff-opt: timed out running {}", bin)
+                return false
+            }
+            clock.sleep_ms(1)
+        }
+    }
+    return true
+}
+
+func runDiffOpt(sources: []str, args: []str) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var exeBuf: [4096]u8
+    var selfExe = os.self_exe(exeBuf[..])
+    if selfExe == "" {
+        selfExe = os.argv(0)
+    }
+    var tmpDir = "/tmp"
+    if os.windows() {
+        tmpDir = os.env("TEMP") ?? "."
+    }
+    var pidBuf: [24]u8
+    var nsBuf: [24]u8
+    let prefix = join(join(tmpDir, "/kuda-diffopt-", diffU64Text(os.pid() as u64, pidBuf[..])), "-", diffU64Text(clock.mono_ns(), nsBuf[..]))
+    let directBin = join(prefix, "-direct", "")
+    let mirBin = join(prefix, "-mir", "")
+    let outA = join(prefix, "-a.out", "")
+    let errA = join(prefix, "-a.err", "")
+    let outB = join(prefix, "-b.out", "")
+    let errB = join(prefix, "-b.err", "")
+    defer fs.unlink(directBin)
+    defer fs.unlink(mirBin)
+    defer fs.unlink(outA)
+    defer fs.unlink(errA)
+    defer fs.unlink(outB)
+    defer fs.unlink(errB)
+    var directArgs: [520]str
+    var da: usize = 0
+    directArgs[da] = "build"
+    da += 1
+    directArgs[da] = "--direct"
+    da += 1
+    directArgs[da] = "--no-cache"
+    da += 1
+    directArgs[da] = "-o"
+    da += 1
+    directArgs[da] = directBin
+    da += 1
+    for i in 0..sources.len {
+        directArgs[da] = sources[i]
+        da += 1
+    }
+    var buildLen: usize = 0
+    let db = proc.run(selfExe, directArgs[0..da], b"", diffBuildOut[..], &mut buildLen, 120000)
+    if db.err != 0 || db.val != 0 {
+        eprintln("diff-opt: --direct build failed (exit={}, err={}):\n{}", db.val, db.err, diffBuildOut[0..buildLen].as_str())
+        return 1
+    }
+    var mirArgs: [520]str
+    var ma: usize = 0
+    mirArgs[ma] = "build"
+    ma += 1
+    mirArgs[ma] = "--no-cache"
+    ma += 1
+    mirArgs[ma] = "-o"
+    ma += 1
+    mirArgs[ma] = mirBin
+    ma += 1
+    for i in 0..sources.len {
+        mirArgs[ma] = sources[i]
+        ma += 1
+    }
+    buildLen = 0
+    let mb = proc.run(selfExe, mirArgs[0..ma], b"", diffBuildOut[..], &mut buildLen, 120000)
+    if mb.err != 0 || mb.val != 0 {
+        eprintln("diff-opt: MIR build failed (exit={}, err={}):\n{}", mb.val, mb.err, diffBuildOut[0..buildLen].as_str())
+        return 1
+    }
+    var exitA: i32 = 0
+    var exitB: i32 = 0
+    if !diffRunOne(directBin, args, outA, errA, &mut exitA) {
+        return 1
+    }
+    if !diffRunOne(mirBin, args, outB, errB, &mut exitB) {
+        return 1
+    }
+    var gotOutA: usize = 0
+    var gotErrA: usize = 0
+    var gotOutB: usize = 0
+    var gotErrB: usize = 0
+    let totalOutA = diffReadFile(outA, diffOutA[..], &mut gotOutA)
+    let totalErrA = diffReadFile(errA, diffErrA[..], &mut gotErrA)
+    let totalOutB = diffReadFile(outB, diffOutB[..], &mut gotOutB)
+    let totalErrB = diffReadFile(errB, diffErrB[..], &mut gotErrB)
+    var sameOut = totalOutA == totalOutB && gotOutA == gotOutB
+    if sameOut {
+        for i in 0..gotOutA {
+            if diffOutA[i] != diffOutB[i] {
+                sameOut = false
+                break
+            }
+        }
+    }
+    var sameErr = totalErrA == totalErrB && gotErrA == gotErrB
+    if sameErr {
+        for i in 0..gotErrA {
+            if diffErrA[i] != diffErrB[i] {
+                sameErr = false
+                break
+            }
+        }
+    }
+    if exitA == exitB && sameOut && sameErr {
+        println("diff-opt: PASS (exit={}, stdout={}B, stderr={}B)", exitA, totalOutA, totalErrA)
+        return 0
+    }
+    eprintln("diff-opt: FAIL")
+    if exitA != exitB {
+        eprintln("diff-opt: exit code differs (direct={}, mir={})", exitA, exitB)
+    }
+    if !sameOut {
+        diffReportStream("stdout", diffOutA[0..gotOutA], totalOutA, diffOutB[0..gotOutB], totalOutB)
+    }
+    if !sameErr {
+        diffReportStream("stderr", diffErrA[0..gotErrA], totalErrA, diffErrB[0..gotErrB], totalErrB)
+    }
+    return 1
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro, /rand:ro {
     choosePlatform(os.arm64(), os.darwin(), os.windows())
+    adviseCompilerTables()
     if os.windows() {
         forwardSlashes()
     }
@@ -1434,17 +1750,17 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
         println("webgpu")
         println("platforms of native package builds:")
         println("linux/amd64")
-        println("windows/amd64 (without --seal, --tape, --facts and --instrument)")
-        println("linux/arm64 (without --seal and --io=uring)")
-        println("ios/arm64 and ios-simulator/arm64 (UIKit and IPv4 datagrams)")
-        println("darwin/arm64 (without --seal and --instrument, and --tape only replays)")
+        println("windows/amd64 (without --seal, --tape, --facts, --instrument, --pprof and --io=uring)")
+        println("linux/arm64 (without --pprof and --io=uring)")
+        println("ios/arm64 and ios-simulator/arm64 (UIKit and IPv4 datagrams; without --seal, --tape, --facts, --instrument, --pprof and --io=uring)")
+        println("darwin/arm64 (without --seal, --instrument, --pprof and --io=uring, and --tape only replays)")
         return 0
     }
     if name == "version" {
         if argc != 2 {
             return usageOf(cmd)
         }
-        println("kuda 0.20.0 (pure-Kuda native compiler, {})", platformName())
+        println("kuda 0.21.0 (pure-Kuda native compiler, {})", platformName())
         return 0
     }
     // The checker library checks one file for the browser.
@@ -1544,11 +1860,18 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
     if name == "web-build" {
         return webBuildCommand(cmd)
     }
+    if name == "merge" {
+        return mergeCommand(cmd)
+    }
     if name != "build" {
         return libraryCommand(cmd)
     }
     // The browser backend accepts both positional paths and -o for one source.
     if argc >= 3 && os.argv(2) == "--target=browser" {
+        return libraryCommand(cmd)
+    }
+    // The wasm-to-MIR lifter routes straight into libraryCommand.
+    if argc >= 3 && os.argv(2) == "--from-wasm" {
         return libraryCommand(cmd)
     }
     // The gopkg backend accepts -pkg, -march, --no-cache, and -o <dir> directly.
@@ -1578,9 +1901,24 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
     var outputAt: usize = 0
     var source: [512]str
     var n: usize = 0
+    var timing = false
+    var diffOpt = false
+    var diffArgs: [256]str
+    var diffArgCount: usize = 0
     ringAsked()
     while arg < argc {
         let s = os.argv(arg)
+        if s == "--" && diffOpt {
+            let firstArg = arg + 1
+            if argc - firstArg > diffArgs.len {
+                problem("too many arguments")
+            }
+            for j in firstArg..argc {
+                diffArgs[diffArgCount] = os.argv(j)
+                diffArgCount += 1
+            }
+            break
+        }
         if s == "-o" {
             arg += 1
             if arg == argc {
@@ -1644,6 +1982,10 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
             if !mirOption("--mir=off") {
                 return 2
             }
+        } else if s == "--time" {
+            timing = true
+        } else if s == "--diff-opt" {
+            diffOpt = true
         } else if s.starts_with("--mir") {
             if !mirOption(s) {
                 return 2
@@ -1686,6 +2028,13 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
         }
         arg += 1
     }
+    if diffOpt {
+        if n == 0 {
+            eprintln("kuda: --diff-opt needs a source file or a directory")
+            return usageOf(cmd)
+        }
+        return runDiffOpt(source[0..n], diffArgs[0..diffArgCount])
+    }
     if outputPath == "" {
         eprintln("kuda: a build needs -o <output>")
         return usageOf(cmd)
@@ -1708,6 +2057,14 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
     if !staleSidesReady(outputPath, sealing, facting) {
         return 1
     }
+    var tStart: u64 = 0
+    var tBundle: u64 = 0
+    var tLoad: u64 = 0
+    var tCheck: u64 = 0
+    var tCodegen: u64 = 0
+    if timing {
+        tStart = clock.mono_ns()
+    }
     if !bundle {
         embeddedLibrary()
     } else {
@@ -1716,6 +2073,9 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
     unpackRuntime()
     if taping {
         unpack("--tape")
+    }
+    if timing {
+        tBundle = clock.mono_ns()
     }
     if !beginProject(source[0]) {
         return 2
@@ -1728,12 +2088,18 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
             directory(path)
         }
     }
+    if timing {
+        tLoad = clock.mono_ns()
+    }
     if !finishProject() {
         return 2
     }
     emitAssets()
     if !outputApart(outputPath, outputAt) {
         return 1
+    }
+    if timing {
+        tCheck = clock.mono_ns()
     }
     let cachedSize = cacheLookup()
     if cachedSize != 0 {
@@ -1743,7 +2109,10 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
         if !removeStaleSides(outputPath, sealing, facting) {
             return 1
         }
-        ringNote()
+        if timing {
+            let tEnd = clock.mono_ns()
+            eprintln("kuda time: bundle={}ms load={}ms check={}ms codegen=0ms emit={}ms total={}ms", (tBundle - tStart) / 1000000, (tLoad - tBundle) / 1000000, (tCheck - tLoad) / 1000000, (tEnd - tCheck) / 1000000, (tEnd - tStart) / 1000000)
+        }
         return 0
     }
     compile()
@@ -1762,6 +2131,9 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
     if facting {
         factsJson("")
     }
+    if timing {
+        tCodegen = clock.mono_ns()
+    }
     if !stageFile(outputPath, image[0..pc], ProgramMode) {
         return 1
     }
@@ -1774,7 +2146,6 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
     if !publish() {
         return 1
     }
-    cacheStore(image[0..pc])
     if !removeStaleSides(outputPath, sealing, facting) {
         return 1
     }
@@ -1782,5 +2153,10 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
         sealNote(outputPath)
     }
     ringNote()
+    cacheStore(image[0..pc])
+    if timing {
+        let tEnd = clock.mono_ns()
+        eprintln("kuda time: bundle={}ms load={}ms check={}ms codegen={}ms emit={}ms total={}ms", (tBundle - tStart) / 1000000, (tLoad - tBundle) / 1000000, (tCheck - tLoad) / 1000000, (tCodegen - tCheck) / 1000000, (tEnd - tCodegen) / 1000000, (tEnd - tStart) / 1000000)
+    }
     return 0
 }

@@ -83,17 +83,184 @@ func mirArmShift(i: usize, to: usize) {
     }
 }
 
+struct MirArmMagU {
+    m: usize,
+    s: usize,
+    add: bool,
+}
+
+func mirArmCtz(n: usize) -> usize {
+    var k: usize = 0
+    var x = n
+    while k < 64 && (x & 1) == 0 {
+        x >>= 1
+        k += 1
+    }
+    return k
+}
+
+// Granlund-Montgomery / Hacker's Delight Fig. 10-2 unsigned magic numbers
+// for 1 < d <= 2^bits - 1 (d not a power of 2), pure unsigned 64-bit math.
+func mirArmMagicU(d: usize, bits: usize) -> MirArmMagU {
+    var mask: usize = 0xffffffff
+    var high: usize = 0x80000000
+    if bits == 64 {
+        mask = 0xffffffffffffffff
+        high = 0x8000000000000000
+    }
+    var add = false
+    let nc = mask - (((mask - d + 1) & mask) % d)
+    var p = bits - 1
+    var q1 = high / nc
+    var r1 = high - q1 * nc
+    var q2 = (high - 1) / d
+    var r2 = (high - 1) - q2 * d
+    while true {
+        p += 1
+        if r1 >= nc - r1 {
+            q1 = ((q1 << 1) + 1) & mask
+            r1 = ((r1 << 1) - nc) & mask
+        } else {
+            q1 = (q1 << 1) & mask
+            r1 = (r1 << 1) & mask
+        }
+        if r2 + 1 >= d - r2 {
+            if q2 >= high - 1 {
+                add = true
+            }
+            q2 = ((q2 << 1) + 1) & mask
+            r2 = ((r2 << 1) + 1 - d) & mask
+        } else {
+            if q2 >= high {
+                add = true
+            }
+            q2 = (q2 << 1) & mask
+            r2 = ((r2 << 1) + 1) & mask
+        }
+        let delta = d - 1 - r2
+        if p >= bits * 2 || (q1 >= delta && (q1 != delta || r1 != 0)) {
+            break
+        }
+    }
+    var s = p - bits
+    if add {
+        s -= 1
+    }
+    return MirArmMagU.{ m: (q2 + 1) & mask, s: s, add: add }
+}
+
 // The smallest number divided by -1 is itself here, with rest 0.
 func mirArmDivide(i: usize, to: usize) {
     let t = mirPlainType(insts[i].ty)
+    let sz = types[t].size
+    let isRem = insts[i].op == MRem
     let b = insts[i].b
+    let n = insts[b].n
+    let number = insts[b].op == MConst
     let x = mirRegister(insts[i].a, 0)
+    if number && mirGives(b, insts[i].ty) && n != 0 {
+        if n == 1 {
+            if isRem {
+                armNumber(to, 0)
+            } else {
+                move(to, x, U64)
+            }
+            mirDivMagic += 1
+            return
+        }
+        if !signed(t) {
+            var mask: usize = 0xffffffffffffffff
+            if sz == 1 {
+                mask = 0xff
+            } else if sz == 2 {
+                mask = 0xffff
+            } else if sz == 4 {
+                mask = 0xffffffff
+            }
+            let d = n & mask
+            if d > 1 && (d & (d - 1)) == 0 {
+                let k = mirArmCtz(d)
+                if isRem {
+                    armArith(4, to, x, constant(d - 1), true)
+                } else {
+                    armShift(to, x, k, false, false, false)
+                }
+                mirDivMagic += 1
+                return
+            }
+            if d > 1 {
+                let is64 = sz == 8
+                var bits: usize = 32
+                if is64 {
+                    bits = 64
+                }
+                let mg = mirArmMagicU(d, bits)
+                var qdst = to
+                if isRem {
+                    qdst = 2
+                }
+                armNumber(1, mg.m)
+                if is64 {
+                    arm(0x9bc07c00 | (1 << 16) | (x << 5) | 1) // umulh x1, x, x1
+                    if mg.add {
+                        arm(0xcb010002 | (x << 5)) // sub x2, x, x1
+                        arm(0x8b420422) // add x2, x1, x2, lsr #1
+                        armShift(qdst, 2, mg.s, false, false, false)
+                    } else {
+                        armShift(qdst, 1, mg.s, false, false, false)
+                    }
+                } else {
+                    arm(0x9ba07c00 | (1 << 16) | (x << 5) | 1) // umull x1, w_x, w1
+                    if mg.add {
+                        armShift(1, 1, 32, false, false, false) // lsr x1, x1, #32
+                        arm(0x4b010002 | (x << 5)) // sub w2, w_x, w1
+                        arm(0x0b420422) // add w2, w1, w2, lsr #1
+                        armShift(qdst, 2, mg.s, false, false, false)
+                    } else {
+                        armShift(qdst, 1, 32 + mg.s, false, false, false)
+                    }
+                }
+                if isRem {
+                    armNumber(1, d)
+                    arm(0x9b008000 | (1 << 16) | (x << 10) | (2 << 5) | to) // msub to, x2, x1, x
+                }
+                mirDivMagic += 1
+                return
+            }
+        } else {
+            var signBit: usize = 0x8000000000000000
+            if sz == 1 {
+                signBit = 0x80
+            } else if sz == 2 {
+                signBit = 0x8000
+            } else if sz == 4 {
+                signBit = 0x80000000
+            }
+            if n > 1 && n < signBit && (n & (n - 1)) == 0 {
+                let k = mirArmCtz(n)
+                if k == 1 {
+                    arm(0x8b40fc02 | (x << 16) | (x << 5)) // add x2, x, x, lsr #63
+                } else {
+                    armShift(2, x, 63, false, true, false) // asr x2, x, #63
+                    arm(0x8b420002 | ((64 - k) << 10) | (x << 5)) // add x2, x, x2, lsr #(64 - k)
+                }
+                if isRem {
+                    armShift(2, 2, k, false, true, false) // asr x2, x2, #k
+                    arm(0xcb020000 | (k << 10) | (x << 5) | to) // sub to, x, x2, lsl #k
+                } else {
+                    armShift(to, 2, k, false, true, false) // asr to, x2, #k
+                }
+                mirDivMagic += 1
+                return
+            }
+        }
+    }
     let y = mirRegister(b, 1)
     var op: usize = 0x9ac00800 // udiv
     if signed(t) {
         op = 0x9ac00c00 // sdiv
     }
-    if insts[i].op == MDiv {
+    if !isRem {
         mirArmThree(op, to, x, y)
     } else {
         mirArmThree(op, ArmQuotient, x, y)

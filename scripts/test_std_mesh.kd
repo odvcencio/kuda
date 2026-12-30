@@ -1,0 +1,586 @@
+// End-to-end verification suite for std.mesh:
+// - ML-DSA-65 identity generation & SHA-256 hex fingerprint
+// - ReplayWindow sliding-window unit tests (seq=0, dup, stale, advance, out-of-order)
+// - ReplayWindow against a model that remembers every number
+// - Live loopback UDP PQ Mesh handshake (X25519 + ML-KEM-768 + ML-DSA-65)
+// - Bidirectional ChaCha20-Poly1305 encrypted UDP datagrams
+// - Replay attack rejection, ciphertext tamper rejection, rogue ML-DSA-65 peer rejection
+// - A second responder, written here, that must arrive at the same keys
+// - Attacks on the handshake: a packet that arrives twice, a peer that signs the
+//   packet of another node, a packet for another responder, a signature of the
+//   wrong role, rubbish for a live session
+// - The rules proved in scripts/verify_mesh.kd are the ones in stdlib/mesh.kd
+//
+// The attacks build packets with the format written down here, not with the
+// functions of std.mesh, so they also check that format.
+pkg main
+
+import (
+    std.crypto
+    std.mesh as mesh
+    std.mldsa
+    std.pqc
+    std.text
+    std.x25519
+)
+
+const (
+    InitHeader: usize = 1253
+    InitSize: usize = 4562
+    RespHeader: usize = 1129
+    RespSize: usize = 4438
+    Initiator: u8 = 1
+    Responder: u8 = 2
+    LastNumber: u64 = 0xffffffffffffffff
+)
+
+// Three nodes that trust each other, and a fourth one.
+var id_a: mesh.Identity
+
+var id_b: mesh.Identity
+
+var id_c: mesh.Identity
+
+var id_m: mesh.Identity
+
+func bytesEq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func formatAddr(port: u16, mut out: []mut u8) -> str {
+    let prefix = b"127.0.0.1:"
+    for i in 0..prefix.len {
+        out[i] = prefix[i]
+    }
+    var digits: [8]u8
+    var k: usize = 8
+    var x = port as usize
+    while true {
+        k -= 1
+        digits[k] = (48 + (x % 10)) as u8
+        x /= 10
+        if x == 0 {
+            break
+        }
+    }
+    var p = prefix.len
+    for i in k..8 {
+        out[p] = digits[i]
+        p += 1
+    }
+    return out[0..p].as_str()
+}
+
+func testReplayWindow() uses /io/stdout:wo {
+    var w: mesh.ReplayWindow
+    mesh.ReplayInit(&mut w)
+    assert(!mesh.ReplayCheck(&w, 0u64))
+    assert(!mesh.ReplayAccept(&mut w, 0u64))
+    assert(mesh.ReplayAccept(&mut w, 1u64))
+    assert(w.MaxSeq == 1u64 && (w.Bitmap & 1u64) == 1u64)
+    assert(!mesh.ReplayAccept(&mut w, 1u64))
+    assert(mesh.ReplayAccept(&mut w, 5u64))
+    assert(w.MaxSeq == 5u64 && (w.Bitmap & 1u64) == 1u64)
+    assert(mesh.ReplayAccept(&mut w, 3u64))
+    assert(!mesh.ReplayAccept(&mut w, 3u64))
+    assert(!mesh.ReplayAccept(&mut w, 1u64))
+    assert(mesh.ReplayAccept(&mut w, 70u64))
+    assert(w.MaxSeq == 70u64 && (w.Bitmap & 1u64) == 1u64)
+    assert(!mesh.ReplayCheck(&w, 6u64))
+    assert(!mesh.ReplayAccept(&mut w, 6u64))
+    assert(mesh.ReplayAccept(&mut w, 7u64))
+    assert(mesh.ReplayAccept(&mut w, 200u64))
+    assert(w.MaxSeq == 200u64 && w.Bitmap == 1u64)
+    println("PASS replay_window")
+}
+
+// Compare the window with a table of all numbers seen, for 20,000 random
+// numbers near a moving top, and again just below the last number.
+func testReplayModel() -> !void uses /rand:ro, /io/stdout:wo {
+    var seen: [40000]bool
+    var bytes: [2]u8
+    var refused: usize
+    for round in 0..2 {
+        let base = if round == 0 {
+            0u64
+        } else {
+            LastNumber - 40000
+        }
+        var w: mesh.ReplayWindow
+        mesh.ReplayInit(&mut w)
+        for i in 0..40000 {
+            seen[i] = false
+        }
+        var top: u64
+        for i in 0..10000 {
+            os.random(bytes[..])?
+            let back = (bytes[0] as u64) % 100
+            let reach = top + 1 + (bytes[1] as u64) % 4
+            guard reach > back && reach < 40000 else {
+                continue
+            }
+            let n = reach - back
+            let old = n + 64 <= top || seen[n as usize]
+            assert(mesh.ReplayCheck(&w, base + n) == !old, "{n} below {top}")
+            assert(mesh.ReplayAccept(&mut w, base + n) == !old)
+            seen[n as usize] = true
+            top = max(top, n)
+            if old {
+                refused += 1
+            }
+        }
+    }
+    assert(refused > 1000)
+    println("PASS replay_window_model")
+}
+
+func copy(mut dst: []mut u8, src: []u8) {
+    for i, b in src {
+        dst[i] = b
+    }
+}
+
+// What one side signs: its role, the SHA-256 of both public keys, and the
+// SHA-256 of a label and the packets so far.
+func signedBytes(role: u8, initiator_pk: []u8, responder_pk: []u8, first: []u8, second: []u8, mut out: []mut u8) {
+    out[0] = role
+    assert(crypto.Sha256Into(initiator_pk, out[1..33]))
+    assert(crypto.Sha256Into(responder_pk, out[33..65]))
+    let label = b"kuda-mesh-transcript-v2"
+    var all: [2048]u8
+    copy(all[..], label)
+    copy(all[label.len..], first)
+    copy(all[label.len + first.len..], second)
+    assert(crypto.Sha256Into(all[0..label.len + first.len + second.len], out[65..97]))
+}
+
+// Name `responder_pk` in a first packet and sign it with the key of `signer`.
+func signFirst(signer: &mesh.Identity, responder_pk: []u8, mut pkt: []mut u8, role: u8, ctx: []u8) {
+    var signed: [97]u8
+    assert(crypto.Sha256Into(responder_pk, pkt[5..37]))
+    signedBytes(role, signer.Pk[..], responder_pk, pkt[0..InitHeader], b"", signed[..])
+    assert(mldsa.MlDsa65SignDeterministic(signer.Sk[..], signed[..], ctx, pkt[InitHeader..InitSize]))
+}
+
+// Sign an answer to `first` with the key of `signer`.
+func signAnswer(signer: &mesh.Identity, initiator_pk: []u8, responder_pk: []u8, first: []u8, mut pkt: []mut u8, role: u8, ctx: []u8) {
+    var signed: [97]u8
+    var hash: [32]u8
+    assert(crypto.Sha256Into(first, hash[..]))
+    signedBytes(role, initiator_pk, responder_pk, hash[..], pkt[0..RespHeader], signed[..])
+    assert(mldsa.MlDsa65SignDeterministic(signer.Sk[..], signed[..], ctx, pkt[RespHeader..RespSize]))
+}
+
+func isZero(b: []u8) -> bool {
+    var any: u8
+    for x in b {
+        any |= x
+    }
+    return any == 0
+}
+
+func sameSession(a: &mesh.Session, b: &mesh.Session) -> bool {
+    return a.Established == b.Established && a.Pending == b.Pending && a.SessionId == b.SessionId && bytesEq(a.SendKey[..], b.SendKey[..]) && bytesEq(a.RecvKey[..], b.RecvKey[..]) && a.SendSeq == b.SendSeq && a.RecvWin.MaxSeq == b.RecvWin.MaxSeq && a.RecvWin.Bitmap == b.RecvWin.Bitmap && bytesEq(a.PeerFp[..], b.PeerFp[..])
+}
+
+func testLiveUdpMesh() -> !void uses /net:rw, /rand:ro, /io/stdout:wo {
+    var fp_a: [64]u8
+    var fp_b: [64]u8
+    assert(mesh.IdentityFingerprint(id_a.Pk[..], fp_a[..]) == 64)
+    assert(mesh.IdentityFingerprint(id_b.Pk[..], fp_b[..]) == 64)
+    assert(!bytesEq(fp_a[..], fp_b[..]))
+    // Bind two live UDP loopback sockets.
+    let fd_a = mesh.UdpBind("127.0.0.1:0")?
+    let fd_b = mesh.UdpBind("127.0.0.1:0")?
+    let port_a = net.local_port(fd_a)?
+    let port_b = net.local_port(fd_b)?
+    var addr_a_buf: [32]u8
+    var addr_b_buf: [32]u8
+    let addr_a = formatAddr(port_a, addr_a_buf[..])
+    let addr_b = formatAddr(port_b, addr_b_buf[..])
+    // Build & send Init over UDP.
+    var hs: mesh.Handshake
+    var init_pkt: [InitSize]u8
+    let init_len = mesh.BuildHandshakeInit(&id_a, id_b.Pk[..], 0x11223344u32, &mut hs, init_pkt[..])?
+    assert(init_len == InitSize && mesh.MESH_INIT_LEN == InitSize)
+    let _s1 = mesh.UdpSendPacket(fd_a, addr_b, init_pkt[0..init_len])?
+    var recv_buf: [8192]u8
+    var peer_buf: [64]u8
+    let r1 = mesh.UdpRecvPacket(fd_b, recv_buf[..], peer_buf[..], 5000u32)?
+    assert(r1 == mesh.MESH_INIT_LEN)
+    // Rogue ML-DSA-65 peer check must fail closed.
+    var sess_b: mesh.Session
+    var resp_pkt: [RespSize]u8
+    let rogue_res = mesh.RespondHandshake(&id_b, id_m.Pk[..], recv_buf[0..r1], 0x55667788u32, &mut sess_b, resp_pkt[..])
+    assert(rogue_res.err == mesh.MESH_EACCES && !sess_b.Established && !sess_b.Pending)
+    // Genuine responder verifies initiator & sends Resp over UDP.
+    let resp_len = mesh.RespondHandshake(&id_b, id_a.Pk[..], recv_buf[0..r1], 0x55667788u32, &mut sess_b, resp_pkt[..])?
+    assert(resp_len == RespSize && mesh.MESH_RESP_LEN == RespSize)
+    // The responder does not send before the initiator showed that it has the keys.
+    assert(sess_b.Pending && !sess_b.Established)
+    assert(mesh.SealPacket(&mut sess_b, b"too early", recv_buf[..]).err == mesh.MESH_EACCES)
+    let _s2 = mesh.UdpSendPacket(fd_b, addr_a, resp_pkt[0..resp_len])?
+    let r2 = mesh.UdpRecvPacket(fd_a, recv_buf[..], peer_buf[..], 5000u32)?
+    assert(r2 == mesh.MESH_RESP_LEN)
+    // An answer signed by another node is refused, and the handshake goes on.
+    var sess_a: mesh.Session
+    var forged: [RespSize]u8
+    copy(forged[..], recv_buf[0..r2])
+    signAnswer(&id_m, id_a.Pk[..], id_b.Pk[..], init_pkt[..], forged[..], Responder, mesh.RESP_SIG_CTX)
+    let rogue_resp = mesh.CompleteHandshake(&mut hs, forged[..], &mut sess_a)
+    assert(rogue_resp.err == mesh.MESH_EACCES && !sess_a.Established)
+    // Initiator completes handshake with genuine responder.
+    mesh.CompleteHandshake(&mut hs, recv_buf[0..r2], &mut sess_a)?
+    assert(sess_a.Established && sess_a.SessionId == sess_b.SessionId)
+    assert(bytesEq(sess_a.PeerFp[..], fp_b[..]))
+    assert(bytesEq(sess_a.SendKey[..], sess_b.RecvKey[..]))
+    assert(bytesEq(sess_b.SendKey[..], sess_a.RecvKey[..]))
+    // Bidirectional ChaCha20-Poly1305 encrypted UDP datagrams.
+    var wire_ab: [256]u8
+    let wab_len = mesh.SealPacket(&mut sess_a, b"ping-pq-mesh", wire_ab[..])?
+    assert(wire_ab[0] == mesh.PKT_DATA)
+    let _sab = mesh.UdpSendPacket(fd_a, addr_b, wire_ab[0..wab_len])?
+    let rab = mesh.UdpRecvPacket(fd_b, recv_buf[..], peer_buf[..], 5000u32)?
+    var pt: [256]u8
+    let pt_len = mesh.OpenPacket(&mut sess_b, recv_buf[0..rab], pt[..])?
+    assert(pt[0..pt_len].as_str() == "ping-pq-mesh")
+    assert(sess_b.Established && !sess_b.Pending && bytesEq(sess_b.PeerFp[..], fp_a[..]))
+    // Replay attack must fail closed.
+    let replay_r = mesh.OpenPacket(&mut sess_b, recv_buf[0..rab], pt[..])
+    assert(replay_r.err == mesh.MESH_EREPLAY)
+    // Reply B -> A.
+    var wire_ba: [256]u8
+    let wba_len = mesh.SealPacket(&mut sess_b, b"pong-zero-trust", wire_ba[..])?
+    let _sba = mesh.UdpSendPacket(fd_b, addr_a, wire_ba[0..wba_len])?
+    let rba = mesh.UdpRecvPacket(fd_a, recv_buf[..], peer_buf[..], 5000u32)?
+    let pt2_len = mesh.OpenPacket(&mut sess_a, recv_buf[0..rba], pt[..])?
+    assert(pt[0..pt2_len].as_str() == "pong-zero-trust")
+    // Ciphertext tamper must fail closed.
+    var wire_tamper: [256]u8
+    let wt_len = mesh.SealPacket(&mut sess_a, b"authentic-frame", wire_tamper[..])?
+    wire_tamper[wt_len - 1] ^= 0x01u8
+    let tamper_r = mesh.OpenPacket(&mut sess_b, wire_tamper[0..wt_len], pt[..])
+    assert(tamper_r.err == mesh.MESH_EACCES)
+    // Original untampered copy of same seq must still succeed (tamper did not advance ReplayWindow).
+    wire_tamper[wt_len - 1] ^= 0x01u8
+    let ok_len = mesh.OpenPacket(&mut sess_b, wire_tamper[0..wt_len], pt[..])?
+    assert(pt[0..ok_len].as_str() == "authentic-frame")
+    println("PASS live_udp_pq_mesh")
+}
+
+// The answer arrives twice. A second completion would start the send counter
+// again under the same key.
+func testAnswerTwice() -> !void uses /rand:ro, /io/stdout:wo {
+    var hs: mesh.Handshake
+    var a: mesh.Session
+    var b: mesh.Session
+    var first: [InitSize]u8
+    var answer: [RespSize]u8
+    var pt: [64]u8
+    mesh.BuildHandshakeInit(&id_a, id_b.Pk[..], 1, &mut hs, first[..])?
+    assert(!isZero(hs.XSk[..]) && !isZero(hs.KemDk[..]))
+    mesh.RespondHandshake(&id_b, id_a.Pk[..], first[..], 2, &mut b, answer[..])?
+    mesh.CompleteHandshake(&mut hs, answer[..], &mut a)?
+    assert(isZero(hs.XSk[..]) && isZero(hs.KemDk[..]), "the secrets of the handshake are wiped")
+    var one: [64]u8
+    var two: [64]u8
+    var back: [64]u8
+    let n1 = mesh.SealPacket(&mut a, b"first message", one[..])?
+    mesh.OpenPacket(&mut b, one[0..n1], pt[..])?
+    let nb = mesh.SealPacket(&mut b, b"answer", back[..])?
+    mesh.OpenPacket(&mut a, back[0..nb], pt[..])?
+    assert(mesh.OpenPacket(&mut a, back[0..nb], pt[..]).err == mesh.MESH_EREPLAY)
+    let before = a
+    assert(mesh.CompleteHandshake(&mut hs, answer[..], &mut a).err == mesh.MESH_EALREADY)
+    assert(sameSession(&before, &a), "a refused answer changes nothing")
+    // Nor does the handshake give its keys to another session.
+    var other: mesh.Session
+    assert(mesh.CompleteHandshake(&mut hs, answer[..], &mut other).err == mesh.MESH_EALREADY)
+    assert(!other.Established && isZero(other.SendKey[..]))
+    let n2 = mesh.SealPacket(&mut a, b"other message", two[..])?
+    assert(!bytesEq(one[0..13], two[0..13]), "two packets have two numbers")
+    mesh.OpenPacket(&mut b, two[0..n2], pt[..])?
+    assert(mesh.OpenPacket(&mut a, back[0..nb], pt[..]).err == mesh.MESH_EREPLAY, "a replayed packet stays refused")
+    // A handshake that did not complete does not replace a live session either.
+    mesh.BuildHandshakeInit(&id_a, id_b.Pk[..], 1, &mut hs, first[..])?
+    var fresh: mesh.Session
+    mesh.RespondHandshake(&id_b, id_a.Pk[..], first[..], 2, &mut fresh, answer[..])?
+    let live = a
+    assert(mesh.CompleteHandshake(&mut hs, answer[..], &mut a).err == mesh.MESH_EALREADY)
+    assert(sameSession(&live, &a))
+    mesh.CloseSession(&mut a)
+    assert(isZero(a.SendKey[..]) && isZero(a.RecvKey[..]))
+    mesh.CompleteHandshake(&mut hs, answer[..], &mut a)?
+    assert(!bytesEq(live.SendKey[..], a.SendKey[..]), "each handshake has its own keys")
+    println("PASS answer_twice")
+}
+
+// The first packet arrives twice.
+func testFirstTwice() -> !void uses /rand:ro, /io/stdout:wo {
+    var hs: mesh.Handshake
+    var a: mesh.Session
+    var b: mesh.Session
+    var first: [InitSize]u8
+    var answer: [RespSize]u8
+    var again: [RespSize]u8
+    var pt: [64]u8
+    var wire: [64]u8
+    mesh.BuildHandshakeInit(&id_a, id_b.Pk[..], 1, &mut hs, first[..])?
+    mesh.RespondHandshake(&id_b, id_a.Pk[..], first[..], 2, &mut b, answer[..])?
+    // Before the initiator has answered
+    let waiting = b
+    assert(mesh.RespondHandshake(&id_b, id_a.Pk[..], first[..], 2, &mut b, again[..]).err == mesh.MESH_EALREADY)
+    assert(sameSession(&waiting, &b) && isZero(again[..]))
+    mesh.CompleteHandshake(&mut hs, answer[..], &mut a)?
+    let n = mesh.SealPacket(&mut a, b"hello", wire[..])?
+    mesh.OpenPacket(&mut b, wire[0..n], pt[..])?
+    mesh.SealPacket(&mut b, b"hello", pt[..])?
+    // And in the live session
+    let live = b
+    assert(mesh.RespondHandshake(&id_b, id_a.Pk[..], first[..], 2, &mut b, again[..]).err == mesh.MESH_EALREADY)
+    assert(sameSession(&live, &b) && b.SendSeq == 1 && isZero(again[..]))
+    assert(mesh.OpenPacket(&mut b, wire[0..n], pt[..]).err == mesh.MESH_EREPLAY)
+    // With a second session the same packet gives other keys. Nobody has them,
+    // so this session never opens a packet and never sends one.
+    var c: mesh.Session
+    mesh.RespondHandshake(&id_b, id_a.Pk[..], first[..], 2, &mut c, again[..])?
+    assert(!bytesEq(c.SendKey[..], b.SendKey[..]) && !bytesEq(c.RecvKey[..], b.RecvKey[..]))
+    assert(mesh.OpenPacket(&mut c, wire[0..n], pt[..]).err == mesh.MESH_EACCES)
+    assert(c.Pending && !c.Established)
+    assert(mesh.SealPacket(&mut c, b"x", pt[..]).err == mesh.MESH_EACCES)
+    println("PASS first_packet_twice")
+}
+
+func sessionKey(prk: []u8, label: []u8, mut out: []mut u8) {
+    var info: [128]u8
+    copy(info[..], label)
+    assert(crypto.Sha256Into(id_a.Pk[..], info[label.len..label.len + 32]))
+    assert(crypto.Sha256Into(id_b.Pk[..], info[label.len + 32..label.len + 64]))
+    info[label.len + 64] = 1
+    assert(crypto.HmacSha256Into(prk, info[0..label.len + 65], out))
+}
+
+// A responder written in this file, from the description of the format alone.
+// The library must accept its answer and arrive at the same two keys.
+func testKeyDerivation() -> !void uses /rand:ro, /io/stdout:wo {
+    var hs: mesh.Handshake
+    var a: mesh.Session
+    var first: [InitSize]u8
+    var answer: [RespSize]u8
+    mesh.BuildHandshakeInit(&id_a, id_b.Pk[..], 0x01020304, &mut hs, first[..])?
+    var private: [32]u8
+    var shared: [64]u8
+    os.random(private[..])?
+    answer[0] = 3
+    copy(answer[1..5], first[1..5])
+    answer[5] = 9
+    assert(x25519.Public(answer[9..41], private[..]) && x25519.Shared(shared[0..32], private[..], first[37..69]))
+    assert(pqc.MlKem768Encaps(first[69..InitHeader], answer[41..RespHeader], shared[32..64]))
+    signAnswer(&id_b, id_a.Pk[..], id_b.Pk[..], first[..], answer[..], Responder, b"kuda-mesh-resp-v2")
+    mesh.CompleteHandshake(&mut hs, answer[..], &mut a)?
+    // HKDF: the salt is the transcript hash, the last part of what B signed.
+    var hash: [32]u8
+    var signed: [97]u8
+    var prk: [32]u8
+    var key: [32]u8
+    assert(crypto.Sha256Into(first[..], hash[..]))
+    signedBytes(Responder, id_a.Pk[..], id_b.Pk[..], hash[..], answer[0..RespHeader], signed[..])
+    assert(crypto.HmacSha256Into(signed[65..97], shared[..], prk[..]))
+    sessionKey(prk[..], b"kuda-mesh-i2r-v2", key[..])
+    assert(bytesEq(a.SendKey[..], key[..]), "the key from initiator to responder")
+    sessionKey(prk[..], b"kuda-mesh-r2i-v2", key[..])
+    assert(bytesEq(a.RecvKey[..], key[..]), "the key from responder to initiator")
+    println("PASS key_derivation")
+}
+
+// B accepts A and M as peers. M tries to make B take the data of A for its own.
+func testIdentities() -> !void uses /rand:ro, /io/stdout:wo {
+    var hs: mesh.Handshake
+    var a: mesh.Session
+    var b: mesh.Session
+    var first: [InitSize]u8
+    var answer: [RespSize]u8
+    var pt: [64]u8
+    var wire: [64]u8
+    // M signs the first packet of A with its own key.
+    mesh.BuildHandshakeInit(&id_a, id_b.Pk[..], 1, &mut hs, first[..])?
+    signFirst(&id_m, id_b.Pk[..], first[..], Initiator, mesh.INIT_SIG_CTX)
+    mesh.RespondHandshake(&id_b, id_m.Pk[..], first[..], 2, &mut b, answer[..])?
+    assert(b.Pending && !b.Established)
+    assert(mesh.CompleteHandshake(&mut hs, answer[..], &mut a).err == mesh.MESH_EACCES, "A refuses an answer to M")
+    assert(!a.Established)
+    // M cannot repair the signature of B. Its own one is not from B.
+    signAnswer(&id_m, id_a.Pk[..], id_b.Pk[..], first[..], answer[..], Responder, mesh.RESP_SIG_CTX)
+    assert(mesh.CompleteHandshake(&mut hs, answer[..], &mut a).err == mesh.MESH_EACCES && !a.Established)
+    // The packet that A really sent does not pass as one of M.
+    var c: mesh.Session
+    mesh.BuildHandshakeInit(&id_a, id_b.Pk[..], 1, &mut hs, first[..])?
+    assert(mesh.RespondHandshake(&id_b, id_m.Pk[..], first[..], 2, &mut c, answer[..]).err == mesh.MESH_EACCES)
+    assert(!c.Pending && !c.Established)
+    // A wants to talk to M, and M puts the keys of A and B together. Both
+    // signatures are right, and still A and B have no key in common.
+    mesh.CloseSession(&mut b)
+    mesh.BuildHandshakeInit(&id_a, id_m.Pk[..], 1, &mut hs, first[..])?
+    var passed: [InitSize]u8
+    copy(passed[..], first[..])
+    signFirst(&id_m, id_b.Pk[..], passed[..], Initiator, mesh.INIT_SIG_CTX)
+    mesh.RespondHandshake(&id_b, id_m.Pk[..], passed[..], 2, &mut b, answer[..])?
+    signAnswer(&id_m, id_a.Pk[..], id_m.Pk[..], first[..], answer[..], Responder, mesh.RESP_SIG_CTX)
+    mesh.CompleteHandshake(&mut hs, answer[..], &mut a)?
+    assert(a.SessionId == b.SessionId && !bytesEq(a.SendKey[..], b.RecvKey[..]) && !bytesEq(a.RecvKey[..], b.SendKey[..]))
+    let n = mesh.SealPacket(&mut a, b"for M only", wire[..])?
+    assert(mesh.OpenPacket(&mut b, wire[0..n], pt[..]).err == mesh.MESH_EACCES)
+    assert(b.Pending && !b.Established, "B never takes M for its peer")
+    println("PASS identity_misbinding")
+}
+
+// A first packet for B reaches C, which trusts A too.
+func testOtherResponder() -> !void uses /rand:ro, /io/stdout:wo {
+    var hs: mesh.Handshake
+    var c: mesh.Session
+    var first: [InitSize]u8
+    var answer: [RespSize]u8
+    mesh.BuildHandshakeInit(&id_a, id_b.Pk[..], 1, &mut hs, first[..])?
+    assert(mesh.RespondHandshake(&id_c, id_a.Pk[..], first[..], 2, &mut c, answer[..]).err == mesh.MESH_EACCES)
+    assert(!c.Pending && !c.Established && isZero(answer[..]))
+    // With the name changed to C the signature of A does not hold.
+    assert(crypto.Sha256Into(id_c.Pk[..], first[5..37]))
+    assert(mesh.RespondHandshake(&id_c, id_a.Pk[..], first[..], 2, &mut c, answer[..]).err == mesh.MESH_EACCES)
+    assert(!c.Pending && !c.Established && isZero(answer[..]))
+    // Nor does a packet that names C and is signed for B, at either of them.
+    var signed: [97]u8
+    signedBytes(Initiator, id_a.Pk[..], id_b.Pk[..], first[0..InitHeader], b"", signed[..])
+    assert(mldsa.MlDsa65SignDeterministic(id_a.Sk[..], signed[..], mesh.INIT_SIG_CTX, first[InitHeader..]))
+    assert(mesh.RespondHandshake(&id_c, id_a.Pk[..], first[..], 2, &mut c, answer[..]).err == mesh.MESH_EACCES)
+    assert(mesh.RespondHandshake(&id_b, id_a.Pk[..], first[..], 2, &mut c, answer[..]).err == mesh.MESH_EACCES)
+    assert(!c.Pending && !c.Established && isZero(answer[..]))
+    println("PASS other_responder")
+}
+
+// A signature of one role does not count in the other. The last call of each
+// half shows that the packet is right apart from that.
+func testRoles() -> !void uses /rand:ro, /io/stdout:wo {
+    var hs: mesh.Handshake
+    var a: mesh.Session
+    var b: mesh.Session
+    var first: [InitSize]u8
+    var answer: [RespSize]u8
+    mesh.BuildHandshakeInit(&id_a, id_b.Pk[..], 1, &mut hs, first[..])?
+    signFirst(&id_a, id_b.Pk[..], first[..], Responder, mesh.RESP_SIG_CTX)
+    assert(mesh.RespondHandshake(&id_b, id_a.Pk[..], first[..], 2, &mut b, answer[..]).err == mesh.MESH_EACCES)
+    signFirst(&id_a, id_b.Pk[..], first[..], Responder, mesh.INIT_SIG_CTX)
+    assert(mesh.RespondHandshake(&id_b, id_a.Pk[..], first[..], 2, &mut b, answer[..]).err == mesh.MESH_EACCES)
+    signFirst(&id_a, id_b.Pk[..], first[..], Initiator, mesh.RESP_SIG_CTX)
+    assert(mesh.RespondHandshake(&id_b, id_a.Pk[..], first[..], 2, &mut b, answer[..]).err == mesh.MESH_EACCES)
+    signFirst(&id_a, id_b.Pk[..], first[..], Initiator, mesh.INIT_SIG_CTX)
+    mesh.RespondHandshake(&id_b, id_a.Pk[..], first[..], 2, &mut b, answer[..])?
+    signAnswer(&id_b, id_a.Pk[..], id_b.Pk[..], first[..], answer[..], Initiator, mesh.INIT_SIG_CTX)
+    assert(mesh.CompleteHandshake(&mut hs, answer[..], &mut a).err == mesh.MESH_EACCES)
+    signAnswer(&id_b, id_a.Pk[..], id_b.Pk[..], first[..], answer[..], Initiator, mesh.RESP_SIG_CTX)
+    assert(mesh.CompleteHandshake(&mut hs, answer[..], &mut a).err == mesh.MESH_EACCES)
+    signAnswer(&id_b, id_a.Pk[..], id_b.Pk[..], first[..], answer[..], Responder, mesh.INIT_SIG_CTX)
+    assert(mesh.CompleteHandshake(&mut hs, answer[..], &mut a).err == mesh.MESH_EACCES && !a.Established)
+    signAnswer(&id_b, id_a.Pk[..], id_b.Pk[..], first[..], answer[..], Responder, mesh.RESP_SIG_CTX)
+    mesh.CompleteHandshake(&mut hs, answer[..], &mut a)?
+    println("PASS signature_roles")
+}
+
+// Rubbish changes neither a live session nor an open handshake, and the send
+// counter stops at the last number.
+func testRefusals() -> !void uses /rand:ro, /io/stdout:wo {
+    var hs: mesh.Handshake
+    var a: mesh.Session
+    var b: mesh.Session
+    var first: [InitSize]u8
+    var answer: [RespSize]u8
+    var wire: [64]u8
+    var pt: [64]u8
+    assert(mesh.CompleteHandshake(&mut hs, answer[..], &mut a).err == mesh.MESH_EINVAL, "no handshake was started")
+    assert(mesh.BuildHandshakeInit(&id_a, id_b.Pk[0..1951], 1, &mut hs, first[..]).err == mesh.MESH_EINVAL)
+    mesh.BuildHandshakeInit(&id_a, id_b.Pk[..], 1, &mut hs, first[..])?
+    // One wrong bit in each part of the first packet
+    let inFirst: [8]usize = [1, 5, 36, 37, 69, 1252, 1253, 4561]
+    for at in inFirst {
+        first[at] ^= 1
+        assert(mesh.RespondHandshake(&id_b, id_a.Pk[..], first[..], 2, &mut b, answer[..]).err == mesh.MESH_EACCES, "byte {at}")
+        first[at] ^= 1
+    }
+    assert(!b.Pending && !b.Established)
+    mesh.RespondHandshake(&id_b, id_a.Pk[..], first[..], 2, &mut b, answer[..])?
+    assert(mesh.CompleteHandshake(&mut hs, first[0..1], &mut a).err == mesh.MESH_EBADMSG)
+    // And in each part of the answer
+    let inAnswer: [6]usize = [5, 9, 41, 1128, 1129, 4437]
+    for at in inAnswer {
+        answer[at] ^= 1
+        assert(mesh.CompleteHandshake(&mut hs, answer[..], &mut a).err == mesh.MESH_EACCES, "byte {at}")
+        answer[at] ^= 1
+    }
+    mesh.CompleteHandshake(&mut hs, answer[..], &mut a)?
+    let n = mesh.SealPacket(&mut a, b"", wire[..])?
+    assert(mesh.OpenPacket(&mut b, wire[0..n], pt[..])? == 0 && b.Established)
+    let live = a
+    let liveB = b
+    assert(mesh.CompleteHandshake(&mut hs, first[0..1], &mut a).err == mesh.MESH_EALREADY)
+    assert(mesh.RespondHandshake(&id_b, id_a.Pk[..], first[0..1], 2, &mut b, answer[..]).err == mesh.MESH_EALREADY)
+    assert(sameSession(&live, &a) && sameSession(&liveB, &b))
+    a.SendSeq = LastNumber - 1
+    let last = mesh.SealPacket(&mut a, b"last", wire[..])?
+    assert(mesh.OpenPacket(&mut b, wire[0..last], pt[..])? == 4)
+    for _ in 0..2 {
+        assert(mesh.SealPacket(&mut a, b"one more", wire[..]).err == mesh.MESH_EINVAL)
+        assert(a.SendSeq == LastNumber)
+    }
+    mesh.BuildHandshakeInit(&id_a, id_b.Pk[..], 1, &mut hs, first[..])?
+    mesh.WipeHandshake(&mut hs)
+    assert(isZero(hs.XSk[..]) && isZero(hs.KemDk[..]) && hs.Phase == mesh.HandshakePhase.Empty)
+    println("PASS refusals")
+}
+
+func functionText(source: []u8, name: str) -> []u8 {
+    let start = text.Find(source, name.as_bytes()) ?? source.len
+    let size = text.Find(source[start..], b"\n}\n") ?? 0
+    return source[start..start + size]
+}
+
+// `kuda verify` reads the functions of one file only, so verify_mesh.kd has a
+// copy of the rules. The copy must not differ from what the library runs.
+func testProvedRules() -> !void uses /fs:ro, /io/stdout:wo {
+    arena files(256KiB) {
+        let library = fs.read_file(files, "stdlib/mesh.kd")?
+        let proofs = fs.read_file(files, "scripts/verify_mesh.kd")?
+        let rules: [4]str = ["func freshSeq(", "func mayRespond(", "func mayComplete(", "func maySend("]
+        for name in rules {
+            let rule = functionText(library, name)
+            assert(rule.len > 0 && bytesEq(rule, functionText(proofs, name)), "{name} differs in scripts/verify_mesh.kd")
+        }
+    }
+    println("PASS proved_rules_are_the_library")
+}
+
+func main() -> !i32 uses /net:rw, /rand:ro, /fs:ro, /io/stdout:wo {
+    assert(mesh.GenerateIdentity(&mut id_a))
+    assert(mesh.GenerateIdentity(&mut id_b))
+    assert(mesh.GenerateIdentity(&mut id_c))
+    assert(mesh.GenerateIdentity(&mut id_m))
+    testReplayWindow()
+    testReplayModel()?
+    testLiveUdpMesh()?
+    testKeyDerivation()?
+    testAnswerTwice()?
+    testFirstTwice()?
+    testIdentities()?
+    testOtherResponder()?
+    testRoles()?
+    testRefusals()?
+    testProvedRules()?
+    println("ALL std.mesh TESTS PASS")
+    return 0
+}

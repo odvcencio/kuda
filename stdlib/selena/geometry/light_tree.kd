@@ -1,0 +1,646 @@
+// Surface-Area-Orientation Heuristic (SAOH) Light Tree for importance sampling
+// many lights (Conty & Kulla 2018). Uses caller-owned scratch buffers with
+// zero heap allocation and produces exact normalized discrete PDFs matching
+// SampleLightTree to machine precision.
+pkg std.selena
+
+import std.math as numeric
+
+const (
+    ltPi: f64 = 3.141592653589793
+    ltTwoPi: f64 = 6.283185307179586
+    ltHalfPi: f64 = 1.5707963267948966
+    ltMaxLeaf: usize = 4
+    ltMaxDepth: usize = 48
+    ltBinCount: usize = 12
+    ltBinTotal: usize = 36
+)
+
+enum LightKind : u8 {
+    AreaQuad,
+    Point,
+}
+
+// Bounding cone of light emission directions (axis unit length, thetaO bounds
+// the spread of member normals, thetaE bounds emission angle from each normal).
+struct LightCone {
+    axis: Vec3,
+    thetaO: f64,
+    thetaE: f64,
+}
+
+struct LightPrim {
+    kind: LightKind,
+    pos: Vec3,
+    edgeU: Vec3,
+    edgeV: Vec3,
+    normal: Vec3,
+    bbox: BVHBox,
+    flux: f64,
+    cone: LightCone,
+    radiance: Vec3,
+    lightGroup: u8,
+    twoSided: bool,
+}
+
+struct LightTreeNode {
+    bbox: BVHBox,
+    totalFlux: f64,
+    cone: LightCone,
+    left: u32,
+    right: u32,
+    first: u32,
+    count: u32,
+}
+
+struct LightPick {
+    valid: bool,
+    lightIdx: usize,
+    pdf: f64,
+    importance: f64,
+}
+
+struct LightSurfaceSample {
+    pos: Vec3,
+    normal: Vec3,
+    areaPdf: f64,
+    valid: bool,
+}
+
+struct ltWork {
+    nodeIdx: usize,
+    first: usize,
+    end: usize,
+    depth: usize,
+}
+
+struct ltBin {
+    box: BVHBox,
+    cone: LightCone,
+    flux: f64,
+    count: usize,
+}
+
+@assert_fact(allocates == none)
+func ltAcos(c: f64) -> f64 {
+    let x = numeric.ClampF64(c, -1.0, 1.0)
+    return numeric.Atan2F64(math.sqrt(math.max(0.0, 1.0 - x * x)), x)
+}
+
+@assert_fact(allocates == none)
+func ltLum(c: Vec3) -> f64 {
+    return math.max(0.0, 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z)
+}
+
+@assert_fact(allocates == none)
+func ltBoxCenter(b: BVHBox) -> Vec3 {
+    return Vec3.{ x: 0.5 * (b.lo.x + b.hi.x), y: 0.5 * (b.lo.y + b.hi.y), z: 0.5 * (b.lo.z + b.hi.z) }
+}
+
+@assert_fact(allocates == none)
+func ltBoxArea(b: BVHBox) -> f64 {
+    let dx = math.max(0.0, b.hi.x - b.lo.x)
+    let dy = math.max(0.0, b.hi.y - b.lo.y)
+    let dz = math.max(0.0, b.hi.z - b.lo.z)
+    return 2.0 * (dx * dy + dy * dz + dz * dx)
+}
+
+@assert_fact(allocates == none)
+func ltBoxUnion(a: BVHBox, b: BVHBox) -> BVHBox {
+    return BVHBox.{ lo: bvhMin(a.lo, b.lo), hi: bvhMax(a.hi, b.hi) }
+}
+
+// Compute the orientation measure M_Omega for a bounding cone (Conty & Kulla 2018).
+@assert_fact(allocates == none)
+func ltConeMeasure(c: LightCone) -> f64 {
+    let to = numeric.ClampF64(c.thetaO, 0.0, ltPi)
+    let te = numeric.ClampF64(c.thetaE, 0.0, ltPi)
+    let tw = math.min(to + te, ltPi)
+    let sc = numeric.SinCosF64(to)
+    let cosDiff = numeric.CosF64(to - 2.0 * tw)
+    let m = ltTwoPi * (1.0 - sc.cos) + ltHalfPi * (2.0 * tw * sc.sin - cosDiff - 2.0 * to * sc.sin + sc.cos)
+    return math.max(1.0e-4, m)
+}
+
+// Exact union of two direction cones (Conty & Kulla 2018 Eq. 1).
+@assert_fact(allocates == none)
+func ltConeUnion(a: LightCone, b: LightCone) -> LightCone {
+    if vecLength2(a.axis) < 1.0e-18 {
+        return b
+    }
+    if vecLength2(b.axis) < 1.0e-18 {
+        return a
+    }
+    var c1 = a
+    var c2 = b
+    if c2.thetaO > c1.thetaO {
+        c1 = b
+        c2 = a
+    }
+    let ax1 = vecUnit(c1.axis)
+    let ax2 = vecUnit(c2.axis)
+    let thetaD = ltAcos(fieldDot(ax1, ax2))
+    let thetaE = math.max(c1.thetaE, c2.thetaE)
+    if math.min(thetaD + c2.thetaO, ltPi) <= c1.thetaO {
+        return LightCone.{ axis: ax1, thetaO: c1.thetaO, thetaE: thetaE }
+    }
+    let thetaO = math.min(ltPi, 0.5 * (c1.thetaO + thetaD + c2.thetaO))
+    if thetaO >= ltPi {
+        return LightCone.{ axis: ax1, thetaO: ltPi, thetaE: thetaE }
+    }
+    let rot = thetaO - c1.thetaO
+    // Spherical linear interpolation of ax1 toward ax2 by angle rot.
+    // For antiparallel axes (sinD ~ 0 and dot < 0), pick a stable
+    // perpendicular rotation axis so the union axis bisects both cones.
+    let dot12 = fieldDot(ax1, ax2)
+    let sinD = numeric.SinF64(thetaD)
+    var axis = ax1
+    if sinD > 1.0e-7 {
+        let t = numeric.ClampF64(rot / thetaD, 0.0, 1.0)
+        let w1 = numeric.SinF64((1.0 - t) * thetaD) / sinD
+        let w2 = numeric.SinF64(t * thetaD) / sinD
+        axis = vecUnit(vecAdd(Vec3.{ x: ax1.x * w1, y: ax1.y * w1, z: ax1.z * w1 }, ax2, w2))
+    } else if dot12 < 0.0 {
+        let refVec = if math.abs(ax1.x) < 0.9 {
+            Vec3.{ x: 1.0 }
+        } else {
+            Vec3.{ y: 1.0 }
+        }
+        let perp = vecUnit(vecCross(ax1, refVec))
+        let sc = numeric.SinCosF64(rot)
+        axis = vecUnit(vecAdd(Vec3.{ x: ax1.x * sc.cos, y: ax1.y * sc.cos, z: ax1.z * sc.cos }, perp, sc.sin))
+    }
+    if vecLength2(axis) < 1.0e-18 {
+        axis = ax1
+    }
+    // Verify both child cones are contained; widen conservatively if needed.
+    let need1 = ltAcos(fieldDot(axis, ax1)) + c1.thetaO
+    let need2 = ltAcos(fieldDot(axis, ax2)) + c2.thetaO
+    let finalThetaO = math.min(ltPi, math.max(thetaO, math.max(need1, need2)))
+    return LightCone.{ axis: axis, thetaO: finalThetaO, thetaE: thetaE }
+}
+
+@assert_fact(allocates == none)
+func ltBinInclude(bin: &mut ltBin, box: BVHBox, cone: LightCone, flux: f64) {
+    if bin.count == 0 {
+        bin.box = box
+        bin.cone = cone
+    } else {
+        bin.box = ltBoxUnion(bin.box, box)
+        bin.cone = ltConeUnion(bin.cone, cone)
+    }
+    bin.flux += flux
+    bin.count += 1
+}
+
+@assert_fact(allocates == none)
+func ltSaohCost(bin: &ltBin, totalArea: f64) -> f64 {
+    if bin.count == 0 {
+        return 0.0
+    }
+    let area = math.max(ltBoxArea(bin.box), 1.0e-9)
+    let ratio = area / math.max(totalArea, 1.0e-9)
+    return bin.flux * ltConeMeasure(bin.cone) * ratio
+}
+
+// Construct an area quad light with tight bounds, exact radiant flux, and
+// cosine emission cone (full sphere if twoSided).
+@assert_fact(allocates == none)
+func MakeAreaQuadLight(p0: Vec3, edgeU: Vec3, edgeV: Vec3, radiance: Vec3, lightGroup: u8, twoSided: bool) -> LightPrim {
+    let cross = vecCross(edgeU, edgeV)
+    let area = math.sqrt(vecLength2(cross))
+    let normal = if area > 1.0e-18 {
+        Vec3.{ x: cross.x / area, y: cross.y / area, z: cross.z / area }
+    } else {
+        Vec3.{ y: 1.0 }
+    }
+    let p1 = vecAdd(p0, edgeU, 1.0)
+    let p2 = vecAdd(p0, edgeV, 1.0)
+    let p3 = vecAdd(p1, edgeV, 1.0)
+    let lo = bvhMin(bvhMin(p0, p1), bvhMin(p2, p3))
+    let hi = bvhMax(bvhMax(p0, p1), bvhMax(p2, p3))
+    let sides = if twoSided {
+        2.0
+    } else {
+        1.0
+    }
+    let flux = area * ltPi * ltLum(radiance) * sides
+    let thetaO = if twoSided {
+        ltPi
+    } else {
+        0.0
+    }
+    let cone = LightCone.{ axis: normal, thetaO: thetaO, thetaE: ltHalfPi }
+    return LightPrim.{ kind: LightKind.AreaQuad, pos: p0, edgeU: edgeU, edgeV: edgeV, normal: normal, bbox: BVHBox.{ lo: lo, hi: hi }, flux: flux, cone: cone, radiance: radiance, lightGroup: lightGroup, twoSided: twoSided }
+}
+
+// Construct an isotropic point light with radiant intensity I (W/sr).
+@assert_fact(allocates == none)
+func MakePointLight(pos: Vec3, intensity: Vec3, lightGroup: u8) -> LightPrim {
+    let flux = 4.0 * ltPi * ltLum(intensity)
+    let cone = LightCone.{ axis: Vec3.{ y: 1.0 }, thetaO: ltPi, thetaE: ltHalfPi }
+    return LightPrim.{ kind: LightKind.Point, pos: pos, normal: Vec3.{ y: 1.0 }, bbox: BVHBox.{ lo: pos, hi: pos }, flux: flux, cone: cone, radiance: intensity, lightGroup: lightGroup, twoSided: true }
+}
+
+// Uniformly sample a point on a light primitive. For AreaQuad, areaPdf = 1 / area.
+// For Point, areaPdf = 1.0 (delta measure in position).
+@assert_fact(allocates == none)
+func SampleLightSurface(light: &LightPrim, xi: [2]f64) -> LightSurfaceSample {
+    if light.kind == LightKind.Point {
+        return LightSurfaceSample.{ pos: light.pos, normal: Vec3.{ y: 1.0 }, areaPdf: 1.0, valid: true }
+    }
+    let cross = vecCross(light.edgeU, light.edgeV)
+    let area = math.sqrt(vecLength2(cross))
+    guard area > 1.0e-18 else {
+        return LightSurfaceSample.{  }
+    }
+    let u = numeric.SaturateF64(xi[0])
+    let v = numeric.SaturateF64(xi[1])
+    let pos = vecAdd(vecAdd(light.pos, light.edgeU, u), light.edgeV, v)
+    return LightSurfaceSample.{ pos: pos, normal: light.normal, areaPdf: 1.0 / area, valid: true }
+}
+
+// Partition order[first..end] using 12-bin SAOH heuristic across all 3 axes.
+@assert_fact(allocates == none)
+func ltSplit(lights: []LightPrim, mut order: []mut u32, centers: BVHBox, parentArea: f64) -> usize {
+    let size = vecAdd(centers.hi, centers.lo, -1.0)
+    var bins: [ltBinTotal]ltBin
+    for i in 0..order.len {
+        let lp = &lights[order[i] as usize]
+        let c = ltBoxCenter(lp.bbox)
+        let bx = bvhBucket(c.x, centers.lo.x, size.x)
+        let by = bvhBucket(c.y, centers.lo.y, size.y)
+        let bz = bvhBucket(c.z, centers.lo.z, size.z)
+        ltBinInclude(&mut bins[bx], lp.bbox, lp.cone, lp.flux)
+        ltBinInclude(&mut bins[ltBinCount + by], lp.bbox, lp.cone, lp.flux)
+        ltBinInclude(&mut bins[2 * ltBinCount + bz], lp.bbox, lp.cone, lp.flux)
+    }
+    var bestCost = 1.0e300
+    var bestAxis: usize = 3
+    var bestCut: usize = 0
+    for d in 0..3 {
+        let span = bvhAxis(size, d)
+        if span <= 0.0 {
+            continue
+        }
+        let maxExtent = math.max(size.x, math.max(size.y, size.z))
+        let kr = if span > 1.0e-9 {
+            maxExtent / span
+        } else {
+            1.0
+        }
+        var right: ltBin
+        var suffix: [11]f64
+        for j in 0..11 {
+            let b = bins[d * ltBinCount + (ltBinCount - 1 - j)]
+            if b.count > 0 {
+                if right.count == 0 {
+                    right = b
+                } else {
+                    right.box = ltBoxUnion(right.box, b.box)
+                    right.cone = ltConeUnion(right.cone, b.cone)
+                    right.flux += b.flux
+                    right.count += b.count
+                }
+            }
+            suffix[10 - j] = ltSaohCost(&right, parentArea)
+        }
+        var left: ltBin
+        for j in 0..11 {
+            let b = bins[d * ltBinCount + j]
+            if b.count > 0 {
+                if left.count == 0 {
+                    left = b
+                } else {
+                    left.box = ltBoxUnion(left.box, b.box)
+                    left.cone = ltConeUnion(left.cone, b.cone)
+                    left.flux += b.flux
+                    left.count += b.count
+                }
+            }
+            if left.count == 0 || left.count == order.len {
+                continue
+            }
+            let cost = kr * (ltSaohCost(&left, parentArea) + suffix[j])
+            if cost < bestCost {
+                bestCost = cost
+                bestAxis = d
+                bestCut = j
+            }
+        }
+    }
+    if bestAxis == 3 {
+        return order.len / 2
+    }
+    let low = bvhAxis(centers.lo, bestAxis)
+    let width = bvhAxis(size, bestAxis)
+    var at: usize = 0
+    for i in 0..order.len {
+        let lp = &lights[order[i] as usize]
+        let c = ltBoxCenter(lp.bbox)
+        if bvhBucket(bvhAxis(c, bestAxis), low, width) <= bestCut {
+            let tmp = order[at]
+            order[at] = order[i]
+            order[i] = tmp
+            at += 1
+        }
+    }
+    if at == 0 || at == order.len {
+        return order.len / 2
+    }
+    return at
+}
+
+// Build an SAOH Light Tree over `lights`. Reserve at least 2*N-1 nodes and N
+// order entries. Returns the number of live nodes written (0 on invalid input).
+@assert_fact(allocates == none)
+func BuildLightTree(lights: []LightPrim, mut nodes: []mut LightTreeNode, mut order: []mut u32) -> usize {
+    let n = lights.len
+    if n == 0 || order.len < n || nodes.len < 2 * n - 1 {
+        return 0
+    }
+    for i in 0..n {
+        order[i] = i as u32
+    }
+    var stack: [64]ltWork
+    stack[0] = ltWork.{ nodeIdx: 0, first: 0, end: n, depth: 0 }
+    var top: usize = 1
+    var used: usize = 1
+    while top > 0 {
+        top -= 1
+        let task = stack[top]
+        let count = task.end - task.first
+        let firstLp = &lights[order[task.first] as usize]
+        var bounds = firstLp.bbox
+        var cone = firstLp.cone
+        var totalFlux = math.max(0.0, firstLp.flux)
+        let c0 = ltBoxCenter(firstLp.bbox)
+        var centers = BVHBox.{ lo: c0, hi: c0 }
+        for j in 1..count {
+            let lp = &lights[order[task.first + j] as usize]
+            bounds = ltBoxUnion(bounds, lp.bbox)
+            cone = ltConeUnion(cone, lp.cone)
+            totalFlux += math.max(0.0, lp.flux)
+            let c = ltBoxCenter(lp.bbox)
+            centers.lo = bvhMin(centers.lo, c)
+            centers.hi = bvhMax(centers.hi, c)
+        }
+        var node = LightTreeNode.{ bbox: bounds, totalFlux: totalFlux, cone: cone }
+        if count <= ltMaxLeaf || used + 2 > nodes.len || top + 2 > 64 {
+            node.first = task.first as u32
+            node.count = count as u32
+            nodes[task.nodeIdx] = node
+            continue
+        }
+        // Force balanced median splits once half the depth budget is consumed
+        // so leaves always obey count <= ltMaxLeaf without exhausting ltMaxDepth.
+        let parentArea = ltBoxArea(bounds)
+        var leftCount = if task.depth >= ltMaxDepth / 2 {
+            count / 2
+        } else {
+            ltSplit(lights, order[task.first..task.end], centers, parentArea)
+        }
+        if leftCount == 0 || leftCount >= count {
+            leftCount = count / 2
+        }
+        let mid = task.first + leftCount
+        let leftIdx = used
+        let rightIdx = used + 1
+        used += 2
+        node.left = leftIdx as u32
+        node.right = rightIdx as u32
+        node.count = 0
+        nodes[task.nodeIdx] = node
+        stack[top] = ltWork.{ nodeIdx: rightIdx, first: mid, end: task.end, depth: task.depth + 1 }
+        stack[top + 1] = ltWork.{ nodeIdx: leftIdx, first: task.first, end: mid, depth: task.depth + 1 }
+        top += 2
+    }
+    return used
+}
+
+// Importance metric: flux * orientationCone * max(dist^-2) with receiver cosine.
+@assert_fact(allocates == none)
+func ltRegionImportance(bbox: BVHBox, cone: LightCone, flux: f64, p: Vec3, n: Vec3) -> f64 {
+    if flux <= 0.0 {
+        return 0.0
+    }
+    let center = ltBoxCenter(bbox)
+    let diag = vecAdd(bbox.hi, bbox.lo, -1.0)
+    let radius = 0.5 * math.sqrt(vecLength2(diag))
+    let toP = vecAdd(p, center, -1.0)
+    let dist2 = vecLength2(toP)
+    let dist = math.sqrt(dist2)
+    // Upper bound on inverse distance squared over the bounding sphere.
+    let minDist2 = math.max(1.0e-4, dist2)
+    var invDist2 = 1.0 / minDist2
+    if radius > 0.0 {
+        let clampedD = math.max(0.01, dist - radius)
+        invDist2 = math.max(invDist2, 1.0 / (clampedD * clampedD))
+    }
+    // Orientation uncertainty angle subtended by bbox from shading point p.
+    var thetaU = 0.0
+    if dist > 1.0e-7 && radius > 0.0 {
+        if dist <= radius {
+            thetaU = ltHalfPi
+        } else {
+            let sinU = numeric.ClampF64(radius / dist, 0.0, 1.0)
+            thetaU = ltAcos(math.sqrt(math.max(0.0, 1.0 - sinU * sinU)))
+        }
+    }
+    // Emitter orientation cone factor.
+    var emitFactor = 1.0
+    if cone.thetaO < ltPi && dist > 1.0e-7 {
+        let dirToP = Vec3.{ x: toP.x / dist, y: toP.y / dist, z: toP.z / dist }
+        let theta = ltAcos(fieldDot(vecUnit(cone.axis), dirToP))
+        let thetaPrime = math.max(0.0, theta - cone.thetaO - thetaU)
+        if thetaPrime >= cone.thetaE {
+            emitFactor = 0.0
+        } else {
+            emitFactor = math.max(0.0, numeric.CosF64(thetaPrime))
+        }
+    }
+    // Receiver orientation cosine factor (relaxed conservatively by thetaU).
+    var recvFactor = 1.0
+    if vecLength2(n) > 1.0e-12 && dist > 1.0e-7 {
+        let toLight = Vec3.{ x: -toP.x / dist, y: -toP.y / dist, z: -toP.z / dist }
+        let thetaN = ltAcos(fieldDot(vecUnit(n), toLight))
+        let thetaNPrime = math.max(0.0, thetaN - thetaU)
+        recvFactor = math.max(0.0, numeric.CosF64(thetaNPrime))
+    }
+    let w = flux * emitFactor * recvFactor * invDist2
+    if w > 0.0 && numeric.IsFiniteF64(w) {
+        return w
+    }
+    return 0.0
+}
+
+// Robust two-branch probability ensuring non-zero mass even when both geometric
+// estimates vanish (falls back to flux, then uniform 0.5).
+@assert_fact(allocates == none)
+func ltLeftProb(wL: f64, wR: f64, fL: f64, fR: f64) -> f64 {
+    let wSum = wL + wR
+    if wSum > 0.0 && numeric.IsFiniteF64(wSum) {
+        return wL / wSum
+    }
+    let fSum = fL + fR
+    if fSum > 0.0 && numeric.IsFiniteF64(fSum) {
+        return fL / fSum
+    }
+    return 0.5
+}
+
+@assert_fact(allocates == none)
+func ltLeafWeights(lights: []LightPrim, order: []u32, first: usize, count: usize, p: Vec3, n: Vec3, mut weights: &mut [ltMaxLeaf]f64) -> f64 {
+    var sum = 0.0
+    for k in 0..count {
+        let lp = &lights[order[first + k] as usize]
+        let w = ltRegionImportance(lp.bbox, lp.cone, lp.flux, p, n)
+        weights[k] = w
+        sum += w
+    }
+    if sum > 0.0 && numeric.IsFiniteF64(sum) {
+        return sum
+    }
+    sum = 0.0
+    for k in 0..count {
+        let f = math.max(0.0, lights[order[first + k] as usize].flux)
+        weights[k] = f
+        sum += f
+    }
+    if sum > 0.0 && numeric.IsFiniteF64(sum) {
+        return sum
+    }
+    for k in 0..count {
+        weights[k] = 1.0
+    }
+    return count as f64
+}
+
+// Traverse the Light Tree to importance-sample one light using xi in [0, 1).
+// Returns the exact normalized discrete PDF matching PdfLightTree.
+@assert_fact(allocates == none)
+func SampleLightTree(nodes: []LightTreeNode, order: []u32, lights: []LightPrim, p: Vec3, n: Vec3, xi: f64) -> LightPick {
+    if nodes.len == 0 || lights.len == 0 || order.len < lights.len {
+        return LightPick.{  }
+    }
+    var u = numeric.ClampF64(xi, 0.0, 0.9999999999999999)
+    var pdf = 1.0
+    var idx: usize = 0
+    for _step in 0..64 {
+        if idx >= nodes.len {
+            return LightPick.{  }
+        }
+        let node = &nodes[idx]
+        if node.count > 0 {
+            let first = node.first as usize
+            let count = node.count as usize
+            if count > ltMaxLeaf || first + count > order.len {
+                return LightPick.{  }
+            }
+            var weights: [ltMaxLeaf]f64
+            let sum = ltLeafWeights(lights, order, first, count, p, n, &mut weights)
+            var cdf = 0.0
+            var chosen: usize = count - 1
+            for k in 0..count {
+                cdf += weights[k] / sum
+                if u < cdf || k + 1 == count {
+                    chosen = k
+                    break
+                }
+            }
+            let lightIdx = order[first + chosen] as usize
+            let leafProb = weights[chosen] / sum
+            let finalPdf = pdf * leafProb
+            let lp = &lights[lightIdx]
+            let imp = ltRegionImportance(lp.bbox, lp.cone, lp.flux, p, n)
+            return LightPick.{ valid: true, lightIdx: lightIdx, pdf: finalPdf, importance: imp }
+        }
+        let lIdx = node.left as usize
+        let rIdx = node.right as usize
+        if lIdx >= nodes.len || rIdx >= nodes.len {
+            return LightPick.{  }
+        }
+        let left = &nodes[lIdx]
+        let right = &nodes[rIdx]
+        let wL = ltRegionImportance(left.bbox, left.cone, left.totalFlux, p, n)
+        let wR = ltRegionImportance(right.bbox, right.cone, right.totalFlux, p, n)
+        let pL = ltLeftProb(wL, wR, left.totalFlux, right.totalFlux)
+        if u < pL && pL > 0.0 {
+            u = numeric.ClampF64(u / pL, 0.0, 0.9999999999999999)
+            pdf *= pL
+            idx = lIdx
+        } else {
+            let pR = 1.0 - pL
+            if pR <= 0.0 {
+                u = 0.0
+                pdf *= pL
+                idx = lIdx
+            } else {
+                u = numeric.ClampF64((u - pL) / pR, 0.0, 0.9999999999999999)
+                pdf *= pR
+                idx = rIdx
+            }
+        }
+    }
+    return LightPick.{  }
+}
+
+struct ltPdfFrame {
+    nodeIdx: usize,
+    pdf: f64,
+}
+
+// Compute the exact normalized discrete selection probability for `lightIdx`
+// matching SampleLightTree. Satisfies sum_i PdfLightTree(..., i) == 1.0.
+@assert_fact(allocates == none)
+func PdfLightTree(nodes: []LightTreeNode, order: []u32, lights: []LightPrim, p: Vec3, n: Vec3, lightIdx: usize) -> f64 {
+    if nodes.len == 0 || lightIdx >= lights.len || order.len < lights.len {
+        return 0.0
+    }
+    var stack: [64]ltPdfFrame
+    stack[0] = ltPdfFrame.{ nodeIdx: 0, pdf: 1.0 }
+    var top: usize = 1
+    while top > 0 {
+        top -= 1
+        let frame = stack[top]
+        if frame.nodeIdx >= nodes.len {
+            return 0.0
+        }
+        let node = &nodes[frame.nodeIdx]
+        if node.count > 0 {
+            let first = node.first as usize
+            let count = node.count as usize
+            if count > ltMaxLeaf || first + count > order.len {
+                return 0.0
+            }
+            for k in 0..count {
+                if (order[first + k] as usize) == lightIdx {
+                    var weights: [ltMaxLeaf]f64
+                    let sum = ltLeafWeights(lights, order, first, count, p, n, &mut weights)
+                    return frame.pdf * (weights[k] / sum)
+                }
+            }
+            continue
+        }
+        let lIdx = node.left as usize
+        let rIdx = node.right as usize
+        if lIdx >= nodes.len || rIdx >= nodes.len {
+            return 0.0
+        }
+        let left = &nodes[lIdx]
+        let right = &nodes[rIdx]
+        let wL = ltRegionImportance(left.bbox, left.cone, left.totalFlux, p, n)
+        let wR = ltRegionImportance(right.bbox, right.cone, right.totalFlux, p, n)
+        let pL = ltLeftProb(wL, wR, left.totalFlux, right.totalFlux)
+        let pR = 1.0 - pL
+        if pR > 0.0 && top + 1 < 64 {
+            stack[top] = ltPdfFrame.{ nodeIdx: rIdx, pdf: frame.pdf * pR }
+            top += 1
+        }
+        if pL > 0.0 && top < 64 {
+            stack[top] = ltPdfFrame.{ nodeIdx: lIdx, pdf: frame.pdf * pL }
+            top += 1
+        }
+    }
+    return 0.0
+}

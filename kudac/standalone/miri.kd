@@ -1,12 +1,14 @@
 pkg main
 
+import std.text
+
 // Pure-Kuda SSA MIR interpreter (`kuda miri`).
 //
 // Loads and checks a target file or directory with the standalone frontend,
 // lowers reachable functions on demand with mirBuild/mirValid into a bounded
 // snapshot cache, and executes SSA MIR instructions with strict checking for
-// bounds, uninitialized stack reads, division/remainder faults, shift widths,
-// traps, and step budgets.
+// bounds, uninitialized stack reads, division/remainder faults, traps, and
+// step budgets. Shifts use the count modulo the width of the value.
 const (
     MiriMaxFns: usize = 128
     MiriMaxInsts: usize = 16384
@@ -88,6 +90,10 @@ var miriGlobs: [MiriMaxGlobs]MiriGlob
 var miriGlobCount: usize
 
 var miriGlobTop: usize
+
+var miriRunning: bool
+
+var miriInitial: [declarationSlots]usize
 
 var miriSteps: usize
 
@@ -279,7 +285,7 @@ func miriGlobFind(addr: usize, size: usize) -> usize {
     }
     // Lazily map globals on first touch so unused runtime buffers cost 0 bytes.
     for d in 1..ndecl + 1 {
-        if decls[d].kind != Global || banked[d] || decls[d].ns == netNS {
+        if !packageStorage(d) || banked[d] || decls[d].ns == netNS {
             continue
         }
         let gsz = types[decls[d].ty].size
@@ -288,7 +294,7 @@ func miriGlobFind(addr: usize, size: usize) -> usize {
         }
         if addr >= decls[d].address && addr + size <= decls[d].address + gsz {
             if miriGlobCount >= MiriMaxGlobs || miriGlobTop + gsz > MiriMaxGlobMem {
-                miriFail("KD8001", "global memory limit exceeded", 0)
+                miriFail("KD8007", "global memory limit exceeded", 0)
                 return 0
             }
             let off = miriGlobTop
@@ -307,63 +313,63 @@ func miriGlobFind(addr: usize, size: usize) -> usize {
     return 0
 }
 
+func miriInitialWord(off: usize, size: usize, value: usize) {
+    for i in 0..size {
+        miriGlobMem[off + i] = (value >> ((i * 8) as u64)) as u8
+    }
+}
+
+// Use the value computed by declarations(), including the exact table bytes
+// that the native startup code copies. A string needs an interpreter address.
 func miriInitGlobal(d: usize, off: usize) {
     let t = decls[d].ty
-    if compiled(t) || callable(t) {
+    let size = types[t].size
+    let initial = miriInitial[d]
+    if types[t].kind == Record || types[t].kind == Union || (types[t].kind == Array && !byteTable(t)) {
+        miriFail("KD8007", "unsupported aggregate initializer", decls[d].initial)
         return
     }
-    let saved = pos
-    let savedNs = namespace
-    pos = decls[d].initial
-    namespace = decls[d].ns
-    var neg = false
-    if takeSym(SymMinus) {
-        neg = true
-    } else {
-        takeSym(SymPlus)
-    }
-    var val: usize = 0
-    var ok = false
-    if pos < decls[d].body {
-        let tk = tokens[pos]
-        if tk.kind == 2 {
-            val = numberAs(tk.word, t)
-            if floating(t) && neg {
-                if t == F32 {
-                    val ^= 0x80000000
-                } else {
-                    val ^= 0x8000000000000000
-                }
-                neg = false
-            }
-            ok = true
-        } else if tk.word == "true" {
-            val = 1
-            ok = true
-        } else if tk.word == "false" {
-            val = 0
-            ok = true
-        } else if tk.kind == 1 {
-            let cd = lookup(namespace, tk.word)
-            if cd != 0 && decls[cd].kind == Constant {
-                val = decls[cd].address
-                ok = true
-            }
+    if types[t].kind == Array {
+        var elem = types[t].elem
+        while types[elem].kind == Array {
+            elem = types[elem].elem
         }
-    }
-    pos = saved
-    namespace = savedNs
-    if !ok {
+        if view(elem) || initial > tableUsed || size > tableUsed - initial {
+            miriFail("KD8007", "unsupported table initializer", decls[d].initial)
+            return
+        }
+        for i in 0..size {
+            miriGlobMem[off + i] = tableBytes[initial + i]
+        }
         return
     }
-    if neg {
-        val = 0 - val
+    if view(t) {
+        var id = d
+        for depth in 0..64 {
+            let tok = decls[id].initial
+            if tok == 0 || tok + 1 != decls[id].body {
+                break
+            }
+            if tokens[tok].kind == 3 || tokens[tok].kind == 4 {
+                let data = tokens[tok].word.bytes()
+                miriInitialWord(off, 8, MiriTextBase + (intern(data) << 32))
+                miriInitialWord(off + 8, 8, data.len)
+                return
+            }
+            let next = lookup(decls[id].ns, tokens[tok].word)
+            if next == 0 || decls[next].kind != Constant {
+                break
+            }
+            id = next
+        }
+        miriFail("KD8007", "unsupported text initializer", decls[d].initial)
+        return
     }
-    val = miriExtend(val, mirPlainType(mirType(t)))
-    let sz = mirBytes(mirType(t))
-    for k in 0..sz {
-        miriGlobMem[off + k] = ((val >> ((k * 8) as u64)) & 0xff) as u8
+    if callable(t) || block(t) || size > 8 {
+        miriFail("KD8007", "unsupported package initializer", decls[d].initial)
+        return
     }
+    miriInitialWord(off, size, initial)
 }
 
 func miriReadByte(addr: usize, at: usize, outInit: &mut bool) -> u8 {
@@ -373,7 +379,7 @@ func miriReadByte(addr: usize, at: usize, outInit: &mut bool) -> u8 {
             miriFail("KD8001", "out-of-bounds stack read", at)
             return 0
         }
-        *outInit = miriInit[idx]
+        * outInit = miriInit[idx]
         return miriMem[idx]
     }
     if addr >= Data && addr < Data + bss {
@@ -382,7 +388,7 @@ func miriReadByte(addr: usize, at: usize, outInit: &mut bool) -> u8 {
             miriFail("KD8001", "out-of-bounds global read", at)
             return 0
         }
-        *outInit = true
+        * outInit = true
         return miriGlobMem[hit - 1]
     }
     if addr >= MiriTextBase && addr < MiriTextBase + 0x1000000000000 {
@@ -392,7 +398,7 @@ func miriReadByte(addr: usize, at: usize, outInit: &mut bool) -> u8 {
             miriFail("KD8001", "out-of-bounds literal read", at)
             return 0
         }
-        *outInit = true
+        * outInit = true
         return texts[id].data[off]
     }
     if addr >= MiriResBase && addr < MiriResBase + 0x10000000 {
@@ -402,7 +408,7 @@ func miriReadByte(addr: usize, at: usize, outInit: &mut bool) -> u8 {
             miriFail("KD8001", "out-of-bounds resource read", at)
             return 0
         }
-        *outInit = true
+        * outInit = true
         return data[off]
     }
     if addr == 0 {
@@ -515,31 +521,31 @@ func miriLoadFn(f: usize) -> usize {
         }
     }
     if f == 0 || f > nfunc || decls[funcs[f].decl].body == 0 {
-        miriFail("KD8001", "cannot interpret function without body", 0)
+        miriFail("KD8007", "cannot interpret function without body", 0)
         return 0
     }
     let bar = mirRefuses(f)
     if bar != "" {
-        miriFail("KD8001", join("unsupported by miri: ", bar, ""), 0)
+        miriFail("KD8007", join("unsupported by miri: ", bar, ""), 0)
         return 0
     }
     if miriFnCount >= MiriMaxFns {
-        miriFail("KD8001", "miri function cache limit exceeded", 0)
+        miriFail("KD8007", "miri function cache limit exceeded", 0)
         return 0
     }
     mirReset(f)
     mirBuild(f)
     if mirHalted {
-        miriFail("KD8001", join("MIR lowering refused: ", mirReason, ""), 0)
+        miriFail("KD8007", join("MIR lowering refused: ", mirReason, ""), 0)
         return 0
     }
     mirResolveAll()
     if !mirValid() {
-        miriFail("KD8001", join("invalid MIR: ", mirWrong, ""), 0)
+        miriFail("KD8007", join("invalid MIR: ", mirWrong, ""), 0)
         return 0
     }
     if miriInstCount + instCount + 1 > MiriMaxInsts || miriBlockCount + blockCount + 1 > MiriMaxBlocks || miriArgCount + argCount > MiriMaxLists {
-        miriFail("KD8001", "miri snapshot buffer limit exceeded", 0)
+        miriFail("KD8007", "miri snapshot buffer limit exceeded", 0)
         return 0
     }
     let idx = miriFnCount
@@ -595,6 +601,12 @@ func miriPrintBuiltin(f: usize, argVals: []usize, at: usize) -> bool uses /io/st
             if !isInit {
                 miriFail("KD8001", "print of uninitialized bytes", at)
                 return true
+            }
+            if miriBufLen == miriBuf.len {
+                if !miriJson {
+                    miriBufFlush(fd)
+                }
+                miriBufReset()
             }
             miriBufByte(b)
         }
@@ -706,10 +718,18 @@ func miriConvert(a: usize, from: usize, to: usize) -> usize {
         } else {
             fv = math.f64_from_bits(a as u64)
         }
-        if signed(t) {
-            return miriExtend((fv as i64) as usize, t)
+        // Cast directly to each destination so saturation happens at that
+        // width, before promotion to MIR's word representation.
+        return match t {
+            I8 => ((fv as i8) as i64) as usize,
+            I16 => ((fv as i16) as i64) as usize,
+            I32 => ((fv as i32) as i64) as usize,
+            I64 => (fv as i64) as usize,
+            Byte => (fv as u8) as usize,
+            U16 => (fv as u16) as usize,
+            U32 => (fv as u32) as usize,
+            _ => (fv as u64) as usize,
         }
-        return miriExtend((fv as u64) as usize, t)
     }
     return miriExtend(a, t)
 }
@@ -720,7 +740,7 @@ func miriExecCall(f: usize, argVals: []usize, outAddr: usize, at: usize) -> usiz
         return 0
     }
     if miriDepth >= 256 {
-        miriFail("KD8001", "call stack depth limit exceeded", at)
+        miriFail("KD8007", "call stack depth limit exceeded", at)
         return 0
     }
     let slot = miriLoadFn(f)
@@ -730,7 +750,7 @@ func miriExecCall(f: usize, argVals: []usize, outAddr: usize, at: usize) -> usiz
     let fn = miriFns[slot - 1]
     let frameSize = align(fn.peak, 16)
     if miriSp + frameSize > MiriMaxMem || miriValTop + fn.instCount + 1 > MiriMaxVals {
-        miriFail("KD8001", "miri stack or value table overflow", at)
+        miriFail("KD8007", "miri stack or value table overflow", at)
         return 0
     }
     let sp = miriSp
@@ -802,7 +822,7 @@ func miriExecCall(f: usize, argVals: []usize, outAddr: usize, at: usize) -> usiz
             if op != MConst {
                 miriSteps += 1
                 if miriSteps > miriMaxSteps {
-                    miriFail("KD8001", "step limit exceeded", atTok)
+                    miriFail("KD8007", "step limit exceeded", atTok)
                     break
                 }
             }
@@ -832,7 +852,7 @@ func miriExecCall(f: usize, argVals: []usize, outAddr: usize, at: usize) -> usiz
                     }
                 }
                 if !found {
-                    miriFail("KD8001", "phi node missing incoming edge", atTok)
+                    miriFail("KD8007", "phi node missing incoming edge", atTok)
                     break
                 }
                 miriVals[valBase + i] = picked
@@ -854,15 +874,15 @@ func miriExecCall(f: usize, argVals: []usize, outAddr: usize, at: usize) -> usiz
                         break
                     }
                     if signed(pt) {
-                        let width = mirBytes(pt) * 8
-                        let minVal: usize = 1 << ((width - 1) as u64)
                         let vaExt = miriExtend(va, pt)
                         let vbExt = miriExtend(vb, pt)
-                        if (width == 64 && vaExt == minVal && (vbExt as i64) == -1) || (pt == I32 && vaExt == 0xffffffff80000000 && (vbExt as i64) == -1) {
-                            miriFail("KD8001", "signed division overflow", atTok)
-                            break
-                        }
-                        if op == MDiv {
+                        if vaExt == 0x8000000000000000 && (vbExt as i64) == -1 {
+                            miriVals[valBase + i] = if op == MDiv {
+                                vaExt
+                            } else {
+                                0
+                            }
+                        } else if op == MDiv {
                             miriVals[valBase + i] = miriExtend(((vaExt as i64) / (vbExt as i64)) as usize, pt)
                         } else {
                             miriVals[valBase + i] = miriExtend(((vaExt as i64) % (vbExt as i64)) as usize, pt)
@@ -880,20 +900,13 @@ func miriExecCall(f: usize, argVals: []usize, outAddr: usize, at: usize) -> usiz
                     continue
                 }
                 if op == MShl || op == MShr {
-                    var limit: usize = 32
-                    if mirBytes(pt) == 8 {
-                        limit = 64
-                    }
-                    if vb >= limit {
-                        miriFail("KD8001", "shift amount out of range", atTok)
-                        break
-                    }
+                    let shift = (vb % (mirBytes(pt) * 8)) as u64
                     if op == MShl {
-                        miriVals[valBase + i] = miriExtend(va << (vb as u64), pt)
+                        miriVals[valBase + i] = miriExtend(va << shift, pt)
                     } else if signed(pt) {
-                        miriVals[valBase + i] = miriExtend(((va as i64) >> (vb as u64)) as usize, pt)
+                        miriVals[valBase + i] = miriExtend(((va as i64) >> shift) as usize, pt)
                     } else {
-                        miriVals[valBase + i] = miriExtend(va >> (vb as u64), pt)
+                        miriVals[valBase + i] = miriExtend(va >> shift, pt)
                     }
                     i = nextI
                     continue
@@ -1075,7 +1088,7 @@ func miriExecCall(f: usize, argVals: []usize, outAddr: usize, at: usize) -> usiz
                     miriVals[valBase + i] = MiriResBase
                 } else if op == MFuncAddr {
                     if ins.s != 0 {
-                        miriFail("KD8001", "lambda function pointers not supported by miri", atTok)
+                        miriFail("KD8007", "lambda function pointers not supported by miri", atTok)
                         break
                     }
                     miriVals[valBase + i] = MiriFnBase + ins.n
@@ -1157,7 +1170,7 @@ func miriExecCall(f: usize, argVals: []usize, outAddr: usize, at: usize) -> usiz
                 }
                 break
             }
-            miriFail("KD8001", "unsupported MIR opcode", atTok)
+            miriFail("KD8007", "unsupported MIR opcode", atTok)
             break
         }
     }
@@ -1227,11 +1240,19 @@ func miriFormatResult(ret: usize, raw: usize, outAddr: usize, json: bool) {
         return
     }
     if floating(ret) {
-        if json && !mirFloatBitsFinite(ret, raw) {
-            miriBufStr("0")
-            return
+        var number = math.f64_from_bits(raw as u64)
+        if ret == F32 {
+            number = math.f32_from_bits(raw as u32) as f64
         }
-        miriBufU64(raw, false)
+        var buf: [48]u8
+        let rendered = text.FormatF64(number, 16, true, 0, 32, buf[..])
+        if rendered.is_some() {
+            miriBufStr(rendered.val.as_str())
+        } else if json {
+            miriBufStr("null")
+        } else {
+            miriBufStr("nonfinite")
+        }
         return
     }
     if block(ret) {
@@ -1259,7 +1280,7 @@ func miriEmitOutcome(path: str, fnName: str, ok: bool, ret: usize, raw: usize, o
         miriBufStr(",\"result\":")
         if ok && !miriHasExit {
             miriFormatResult(ret, raw, outAddr, true)
-        } else if ok && miriHasExit {
+        } else if miriHasExit {
             miriBufU64(miriExitCode as usize, true)
         } else {
             miriBufStr("0")
@@ -1368,10 +1389,11 @@ func miriCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     miriGlobCount = 0
     miriGlobTop = 0
     miriDepth = 0
+    miriRunning = true
     dryBuild = true
     factsOnly = true
     if !loadProgram(path) {
-        miriFail("KD8001", "failed to load or check program", 0)
+        miriFail("KD8007", "failed to load or check program", 0)
         miriEmitOutcome(path, wanted, false, Void, 0, 0)
         return 1
     }
@@ -1384,12 +1406,22 @@ func miriCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
         if wanted != "" {
             label = wanted
         }
-        miriFail("KD8001", join("function not found: ", label, ""), 0)
+        miriFail("KD8007", join("function not found: ", label, ""), 0)
         miriEmitOutcome(path, label, false, Void, 0, 0)
-        return 1
+        return 2
     }
     let fnName = tokens[decls[funcs[entry].decl].name].word
+    if funcs[entry].args != 0 {
+        miriFail("KD8007", "select a function without parameters", 0)
+        miriEmitOutcome(path, fnName, false, Void, 0, 0)
+        return 2
+    }
     let outSize = align(funcs[entry].size, 16)
+    if outSize > MiriMaxMem {
+        miriFail("KD8007", "function result exceeds stack space", 0)
+        miriEmitOutcome(path, fnName, false, Void, 0, 0)
+        return 2
+    }
     let outAddr = MiriStackBase + miriSp
     miriSp += outSize
     for k in 0..outSize {
@@ -1403,14 +1435,37 @@ func miriCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
         let rt = mirType(ret)
         raw = miriLoad(outAddr, mirBytes(rt), rt, 0)
     }
+    if !miriFaulted && !miriHasExit {
+        if types[ret].kind == Result {
+            let code = miriLoad(outAddr, 4, U32, 0)
+            if code != 0 {
+                miriHasExit = true
+                miriExitCode = code as i32
+            } else if fnName == "main" && types[ret].elem == I32 {
+                miriHasExit = true
+                miriExitCode = miriLoad(outAddr + 8, 4, I32, 0) as i32
+            } else if block(types[ret].elem) || view(types[ret].elem) {
+                miriFail("KD8007", "unsupported aggregate result", 0)
+            }
+        } else if fnName == "main" && ret == I32 {
+            miriHasExit = true
+            miriExitCode = raw as i32
+        } else if block(ret) || view(ret) {
+            miriFail("KD8007", "unsupported aggregate result", 0)
+        }
+    }
     if miriFaulted {
         miriEmitOutcome(path, fnName, false, ret, 0, outAddr)
-        return 1
+        return if miriFaultCode == "KD8007" {
+            2
+        } else {
+            1
+        }
     }
     let ok = !miriHasExit || miriExitCode == 0
     if !ok {
-        miriFaultCode = "KD8001"
-        miriFaultMsg = "program exited with non-zero status"
+        miriFaultCode = "KD8008"
+        miriFaultMsg = join("program exited with non-zero status ", numberText((miriExitCode as u32) as usize), "")
     }
     miriEmitOutcome(path, fnName, ok, ret, raw, outAddr)
     if ok {

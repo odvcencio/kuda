@@ -1,0 +1,814 @@
+#!/usr/bin/env -S kuda run
+
+// Self-contained pure-Kuda test for the WebAssembly 1.0 -> kudac/ir.kd lifter
+// (`kuda build --from-wasm --target=gopkg`). Exercises:
+//  1) Real Kuda `--target=wasm32` binary (scalar loop, linear memory byte xor,
+//     FNV-1a hash, ASCII newline counter, i64 bitwise/shift mix, signed ops)
+//  2) Wasm 1.0 MVP binary fixture covering i32/i64 loads/stores (8/16/32/64,
+//     signed/unsigned, non-zero offsets), memory.size, CRC32 byte scanner
+//     (select/local.tee/drop/nested loops), multi-level br 3 into block(result),
+//     div/rem/shift/rotl/rotr/wrap/extend, negative LEB128, and dead code
+//  3) 1,500+ randomized Go parity trials across Plan 9 amd64 .s, PureGo*, and
+//     reference Go oracles, plus OOB linear-memory safety checks under go test,
+//     -race, -tags purego, and GOARCH=arm64 go vet
+//  4) Fail-closed CLI negative tests (bad magic/version, no exports, f32, call,
+//     global.get, memory.grow, multi-value, import section, data section)
+//
+// All temporary files live strictly inside /tmp/kuda_wasm_lift_test and are deleted.
+var out_buf: [262144]u8
+
+var out_len: usize
+
+var bin_buf: [8192]u8
+
+func hex_nibble(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        return b - 48u8
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return b - 87u8
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return b - 55u8
+    }
+    assert(false)
+    return 0u8
+}
+
+func hex_decode(hex: str) -> usize {
+    assert(hex.len % 2 == 0)
+    let n = hex.len / 2
+    assert(n <= bin_buf.len)
+    var i: usize = 0
+    while i < n {
+        let hi = hex_nibble(hex[i * 2])
+        let lo = hex_nibble(hex[i * 2 + 1])
+        bin_buf[i] = (hi << 4u8) | lo
+        i += 1
+    }
+    return n
+}
+
+func contains_bytes(hay: []u8, needle: []u8) -> bool {
+    if needle.len == 0 {
+        return true
+    }
+    if needle.len > hay.len {
+        return false
+    }
+    var i: usize = 0
+    let lim = hay.len - needle.len + 1
+    while i < lim {
+        var ok = true
+        var j: usize = 0
+        while j < needle.len {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func run_env(args: []str, label: str) {
+    out_len = 0
+    let rc = proc.run("/usr/bin/env", args, b"", out_buf, &mut out_len, 120000).val
+    if rc != 0 {
+        println("FAIL: {} (rc={})", label, rc)
+        println("{}", out_buf[0..out_len].as_str())
+        assert(false)
+    }
+}
+
+func expect_reject(kuda_bin: str, path: str, hex: str, out_dir: str, label: str) uses /fs:rw, /proc:exec, /io/stdout:wo {
+    let n = hex_decode(hex)
+    assert(fs.write_file(path, bin_buf[0..n]).val == n)
+    var cmd: [9]str = [kuda_bin, "build", "--from-wasm", "--target=gopkg", "-pkg", "badpkg", "-o", out_dir, path]
+    out_len = 0
+    let rc = proc.run("/usr/bin/env", cmd, b"", out_buf, &mut out_len, 60000).val
+    if rc == 0 {
+        println("FAIL: expected rejection for {}", label)
+        assert(false)
+    }
+    if !contains_bytes(out_buf[0..out_len], str.as_bytes("wasm lift failed")) {
+        println("FAIL: missing lift error message for {}: {}", label, out_buf[0..out_len].as_str())
+        assert(false)
+    }
+}
+
+func main() uses /fs:rw, /proc:exec, /io/stdout:wo {
+    var kuda_bin: str = "./bin/kuda"
+    if os.argc() >= 2 {
+        kuda_bin = os.argv(1)
+    }
+    // The Go toolchain tests the package that this suite generates.
+    let go_version: [2]str = ["go", "version"]
+    if proc.run("/usr/bin/env", go_version, b"", out_buf, &mut out_len, 30000).val != 0 {
+        println("SKIP: no go on PATH")
+        return
+    }
+    let root = "/tmp/kuda_wasm_lift_test"
+    let kd_dir = "/tmp/kuda_wasm_lift_test/kd_out"
+    let mvp_dir = "/tmp/kuda_wasm_lift_test/mvp_out"
+    let zig_dir = "/tmp/kuda_wasm_lift_test/zig_out"
+    let mf_dir = "/tmp/kuda_wasm_lift_test/mf_out"
+    let brt_dir = "/tmp/kuda_wasm_lift_test/brt_out"
+    let cobol_dir = "/tmp/kuda_wasm_lift_test/cobol_out"
+    let neg_dir = "/tmp/kuda_wasm_lift_test/neg_out"
+    let rm_init: [3]str = ["rm", "-rf", root]
+    let _ = proc.run("/usr/bin/env", rm_init, b"", out_buf, &mut out_len, 30000)
+    assert(fs.mkdir_all(kd_dir).err == 0)
+    assert(fs.mkdir_all(mvp_dir).err == 0)
+    assert(fs.mkdir_all(zig_dir).err == 0)
+    assert(fs.mkdir_all(mf_dir).err == 0)
+    assert(fs.mkdir_all(brt_dir).err == 0)
+    assert(fs.mkdir_all(cobol_dir).err == 0)
+    assert(fs.mkdir_all(neg_dir).err == 0)
+    // ── 1) Real Kuda --target=wasm32 -> --from-wasm --target=gopkg ────────────
+    let kd_src = """
+pkg wlsample
+
+@export("sum_range")
+func sum_range(n: i32) -> i32 {
+    var s: i32 = 0
+    var i: i32 = 0
+    while i < n {
+        s = s + i
+        i = i + 1
+    }
+    return s
+}
+
+@export("byte_xor")
+func byte_xor(data: []u8, key: u8) -> u32 {
+    var acc: u32 = 0
+    var i: usize = 0
+    while i < data.len {
+        acc = acc ^ ((data[i] ^ key) as u32)
+        i = i + 1
+    }
+    return acc
+}
+
+@export("fnv1a_bytes")
+func fnv1a_bytes(data: []u8) -> u32 {
+    var h: u32 = 2166136261u32
+    var i: usize = 0
+    while i < data.len {
+        h = (h ^ (data[i] as u32)) * 16777619u32
+        i = i + 1
+    }
+    return h
+}
+
+@export("count_newlines")
+func count_newlines(data: []u8) -> i32 {
+    var c: i32 = 0
+    var i: usize = 0
+    while i < data.len {
+        if data[i] == 10u8 {
+            c = c + 1
+        }
+        i = i + 1
+    }
+    return c
+}
+
+@export("i64_mix")
+func i64_mix(a: i64, b: i64) -> i64 {
+    return ((a << 7) ^ (b >> 3)) + (a & b)
+}
+"""
+    let kd_path = "/tmp/kuda_wasm_lift_test/sample.kd"
+    let kd_wasm = "/tmp/kuda_wasm_lift_test/sample.wasm"
+    assert(fs.write_file(kd_path, str.as_bytes(kd_src)).val == kd_src.len)
+    var mk_wasm: [5]str = [kuda_bin, "build", "--target=wasm32", kd_path, kd_wasm]
+    run_env(mk_wasm, "kuda build --target=wasm32")
+    var lift_kd: [9]str = [kuda_bin, "build", "--from-wasm", "--target=gopkg", "-pkg", "wlkd", "-o", kd_dir, kd_wasm]
+    run_env(lift_kd, "kuda build --from-wasm (kuda wasm32)")
+    var read_kd_s: [2]str = ["cat", "/tmp/kuda_wasm_lift_test/kd_out/wlkd_amd64.s"]
+    run_env(read_kd_s, "cat wlkd_amd64.s")
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmSumRange(SB), NOSPLIT")))
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmByteXor(SB), NOSPLIT")))
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmFnv1aBytes(SB), NOSPLIT")))
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmCountNewlines(SB), NOSPLIT")))
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmI64Mix(SB), NOSPLIT")))
+    // ── 2) Wasm 1.0 MVP binary fixture (memory, CRC32, multi_br, scalar_ops) ──
+    let mvp_hex = "0061736d01000000011e0560037f7f7e017e6000017f60027f7f017f60017f017f60037f7f7e017e030605000102030405030100010740050d6d656d5f726f756e64747269700000096d656d5f70616765730001086372635f7363616e0002086d756c74695f627200030a7363616c61725f6f707300040ae00205460020002001360200200020013a0004200020013b01062000200237030820002903082000280200ad8520002c0004ac8520002f0106ad8520002d0004ad8520002e0106ac850b04003f000b6501037f417f21024100210302400340200320014f0d01200020036a2d000020027321024100210402400340200441084e0d0141a086e2ed7e410020024101711b2002410176732102200441016a21040c000b0b200341016a22031a0c000b0b2002417f730b4301027f027f410021014100210203400240200120004e044020020c030b200220016a2102200241144a0440200241e4006a0c030b0b200141016a21010c000b41000b0b6800200145047f42807f0f410020006a05200020016d200020016e73200020016f732000200170732000200174732000200175732000200176732000200177732000200178732002a7730bac20024105ad868520024107ad888520024103ad87852002410bad89850b"
+    let mvp_len = hex_decode(mvp_hex)
+    let mvp_wasm = "/tmp/kuda_wasm_lift_test/mvp.wasm"
+    assert(fs.write_file(mvp_wasm, bin_buf[0..mvp_len]).val == mvp_len)
+    var lift_mvp: [9]str = [kuda_bin, "build", "--from-wasm", "--target=gopkg", "-pkg", "wlmvp", "-o", mvp_dir, mvp_wasm]
+    run_env(lift_mvp, "kuda build --from-wasm (mvp)")
+    var read_mvp_s: [2]str = ["cat", "/tmp/kuda_wasm_lift_test/mvp_out/wlmvp_amd64.s"]
+    run_env(read_mvp_s, "cat wlmvp_amd64.s")
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmMemRoundtrip(SB), NOSPLIT")))
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmMemPages(SB), NOSPLIT")))
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmCrcScan(SB), NOSPLIT")))
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmMultiBr(SB), NOSPLIT")))
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmScalarOps(SB), NOSPLIT")))
+    // ── 2e) br_table switch dispatch + i32/i64 sign-extension ops (0xc0..0xc4) ─
+    let brt_hex = "0061736d01000000010c0260017f017f60027f7e017e0303020001071802097377697463685f6272000008736578745f616c6c00010a41022800027f024002400240024020000e0400010203030b410a0c030b41140c020b411e0c010b41280b0b16002000c02000c173ac2001c2852001c3852001c4850b"
+    let brt_len = hex_decode(brt_hex)
+    let brt_wasm = "/tmp/kuda_wasm_lift_test/brt_sext.wasm"
+    assert(fs.write_file(brt_wasm, bin_buf[0..brt_len]).val == brt_len)
+    var lift_brt: [9]str = [kuda_bin, "build", "--from-wasm", "--target=gopkg", "-pkg", "wlbrt", "-o", brt_dir, brt_wasm]
+    run_env(lift_brt, "kuda build --from-wasm (br_table+sext)")
+    var read_brt_s: [2]str = ["cat", "/tmp/kuda_wasm_lift_test/brt_out/wlbrt_amd64.s"]
+    run_env(read_brt_s, "cat wlbrt_amd64.s")
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmSwitchBr(SB), NOSPLIT")))
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmSextAll(SB), NOSPLIT")))
+    let brt_test = """
+package wlbrt
+
+import (
+	"math/rand"
+	"testing"
+)
+
+func TestBrTableAndSextParity(t *testing.T) {
+	wantTab := func(x int32) int32 {
+		switch x {
+		case 0:
+			return 10
+		case 1:
+			return 20
+		case 2:
+			return 30
+		default:
+			return 40
+		}
+	}
+	for x := int32(-3); x <= 8; x++ {
+		w := wantTab(x)
+		if got := SwitchBr(x); got != w {
+			t.Fatalf("SwitchBr(%d) = %d, want %d", x, got, w)
+		}
+		if got := PureGoSwitchBr(x); got != w {
+			t.Fatalf("PureGoSwitchBr(%d) = %d, want %d", x, got, w)
+		}
+	}
+	rng := rand.New(rand.NewSource(31))
+	for i := 0; i < 400; i++ {
+		a := int32(rng.Uint32())
+		x := int64(rng.Uint64())
+		w := int64(int32(int8(a))^int32(int16(a))) ^ int64(int8(x)) ^ int64(int16(x)) ^ int64(int32(x))
+		if got := SextAll(a, x); got != w {
+			t.Fatalf("SextAll(%d,%d) = %x, want %x", a, x, uint64(got), uint64(w))
+		}
+		if got := PureGoSextAll(a, x); got != w {
+			t.Fatalf("PureGoSextAll(%d,%d) = %x, want %x", a, x, uint64(got), uint64(w))
+		}
+	}
+}
+"""
+    assert(fs.write_file("/tmp/kuda_wasm_lift_test/brt_out/wlbrt_test.go", str.as_bytes(brt_test)).val == brt_test.len)
+    // ── 2f) Real upstream tree-sitter COBOL scanner.c (zig cc wasm32 -O2) ────
+    let cobol_hex = "0061736d0100000001170360037f7f7f017f60027f7f0060067f7f7f7f7f7f017f03040300010205030100110609017f01418080c0000b071702066d656d6f727902000a636f626f6c5f7363616e00020a9525039b22011e7f4100210302400240024020012802002204450d00024020022d00004101470d000240200441776a0e33000000000001010101010101010101010101010101010100010101010101010101010100010101010101010101010101010100010b024003400240200441776a0e33000000000002020202020202020202020202020202020200020202020202020202020200020202020202020202020202020200020b0240024020012802102204200128020c2205490d00200421020c010b2001200441016a2202360210410021030240200128020820046a2d0000410a460d00200128021c41016a21030b2001200336021c20042001280214470d0020012802240d00200120023602140b410021040240200220054f0d00200128020820026a2d000021040b200120043602000c000b0b200141003b010420014101360224200120012802103602182001200128021c36022041010f0b024020022d00014101470d00200128021c220541054b0d0020012802102104200128020c210303400240200420034f0d002001200441016a220236021020014100200541016a200128020820046a2d0000410a461b220536021c024020042001280214470d0020012802240d00200120023602140b200221040b410021020240200420034f0d00200128020820046a2d000021020b2001200236020020054106490d000b200141013602242001200536022020012004360218200141013b010441010f0b024020022d00034101470d00200128021c4106470d0002400240200441566a0e06000101010100010b4106210302400340024020040e0b0200000000000000000002000b0240024020012802102204200128020c2205490d00200421020c010b2001200441016a220236021020014100200341016a200128020820046a2d0000410a461b220336021c20042001280214470d0020012802240d00200120023602140b410021040240200220054f0d00200128020820026a2d000021040b200120043602000c000b0b200141033b010420014101360224200120033602202001200128021036021841010f0b410621050240024020012802102202200128020c2203490d00200221040c010b2001200241016a2204360210200141004107200128020820026a2d0000410a461b220536021c20022001280214470d0020012802240d00200120043602140b410021020240200420034f0d00200128020820046a2d000021020b2001410136022420012005360220200120043602182001200236020041000f0b024020022d00024101470d00200128021c220641c800490d0002400340024020040e0b0200000000000000000002000b0240024020012802102204200128020c2205490d00200421020c010b2001200441016a220236021020014100200641016a200128020820046a2d0000410a461b220636021c20042001280214470d0020012802240d00200120023602140b410021040240200220054f0d00200128020820026a2d000021040b200120043602000c000b0b200141023b010420014101360224200120063602202001200128021036021841010f0b024020022d00044101470d0002400340024020044120460d0020044109470d020b0240024020012802102204200128020c2205490d00200421020c010b2001200441016a2202360210410021030240200128020820046a2d0000410a460d00200128021c41016a21030b2001200336021c20042001280214470d0020012802240d00200120023602140b410021040240200220054f0d00200128020820026a2d000021040b200120043602000c000b0b0240200128021c220241c7004d0d00200221030c040b410028029081c080002107410028029481c080002108410028029881c080002109410028029c81c08000210a41002802a081c08000210b41002802a481c08000210c41002802a881c08000210d41002802ac81c08000210e41002802b081c08000210f410121104101211141012112410121134101211441012115410121064101211641012105034020022103024020040e0b0500000000000000000005000b0240024002402010201172201272201372201472201572200672201672200572410171450d004100210320072c00002217452005710d0520082c00002218452016710d0520092c00002219452006710d05200a2c0000221a452015710d05200b2c0000221b452014710d05200c2c0000221c452013710d05200d2c0000221d452012710d05200e2c0000221e452011710d05200f2c0000221f452010710d05200541017121202004c02104410021034100210502402020450d00410121052004201741606a20172017419f7f6a411a491b460d002004201741206a2017201741bf7f6a411a491b4621050b02402016410171450d00410121032004201841606a20182018419f7f6a411a491b460d002004201841206a2018201841bf7f6a411a491b4621030b20064101712117410021164100210602402017450d00410121062004201941606a20192019419f7f6a411a491b460d002004201941206a2019201941bf7f6a411a491b4621060b02402015410171450d00410121162004201a41606a201a201a419f7f6a411a491b460d002004201a41206a201a201a41bf7f6a411a491b4621160b20144101712117410021154100211402402017450d00410121142004201b41606a201b201b419f7f6a411a491b460d002004201b41206a201b201b41bf7f6a411a491b4621140b02402013410171450d00410121152004201c41606a201c201c419f7f6a411a491b460d002004201c41206a201c201c41bf7f6a411a491b4621150b20124101712117410021134100211202402017450d00410121122004201d41606a201d201d419f7f6a411a491b460d002004201d41206a201d201d41bf7f6a411a491b4621120b02402011410171450d00410121132004201e41606a201e201e419f7f6a411a491b460d002004201e41206a201e201e41bf7f6a411a491b4621130b20104101710d01410021100c020b41c7002103200241c6004b0d06200221030340024020040e0b0800000000000000000008000b0240024020012802102204200128020c2205490d00200421020c010b2001200441016a220236021020014100200341016a200128020820046a2d0000410a461b220336021c20042001280214470d0020012802240d00200120023602140b410021040240200220054f0d00200128020820026a2d000021040b20012004360200200341c700490d000c070b0b02402004201f41606a201f201f419f7f6a411a491b470d00410121100c010b2004201f41206a201f201f41bf7f6a411a491b4621100b0240024020012802102204200128020c2217490d00200421110c010b2001200441016a221136021020014100200241016a200128020820046a2d0000410a461b220236021c20042001280214470d0020012802240d00200120113602140b410021040240201120174f0d00200128020820116a2d000021040b200741016a2107200841016a2108200941016a2109200a41016a210a200b41016a210b200c41016a210c200d41016a210d200e41016a210e200f41016a210f200120043602002013211120152113201621152003211620022103200241c800490d000c040b0b20044122470d0020022d0005410171450d0020012802102102200128020c210503400240024020022005490d00200221040c010b2001200241016a2204360210410021030240200128020820026a2d0000410a460d00200128021c41016a21030b2001200336021c0b4100210202400240200420054f0d00410021030c010b410121030b03400240024020030e020001010b200128020820046a2d00002102410121030c010b20012002360200024002402002450d000240200241224622030d000240200128021c220641c7004b0d000240024020042005490d00200421030c010b2001200441016a220336021020014100200641016a200128020820046a2d0000410a461b36021c0b0240200320054f0d00200321040c040b4100210220014100360200200321040c020b2003450d010b200141053b01042001410010818080800020014101360224200120012802103602182001200128021c36022041010f0b024002400340024020020e0b0300000000000000000002000b0240200420054f0d002001200441016a2203360210410021020240200128020820046a2d0000410a460d00200128021c41016a21020b2001200236021c024020042001280214470d0020012802240d00200120033602140b200321040b410021020240200420054f0d00200128020820046a2d000021020b200120023602000c000b0b0240024020042005490d00200421020c010b2001200441016a2202360210410021030240200128020820046a2d0000410a460d00200128021c41016a21030b2001200336021c20042001280214470d0020012802240d00200120023602140b200220054f0d052001200128020820026a2d0000220436020041002103024020040e0b0500000000000000000005000b2001200241016a2204360210410021030240200128020820026a2d0000410a460d00200128021c41016a21030b2001200336021c024020022001280214470d0020012802240d00200120043602140b200420054f0d052001200128020820046a2d0000220636020041002103024020060e0b0500000000000000000005000b2001200241026a2206360210410021030240200128020820046a2d0000410a460d00200128021c41016a21030b2001200336021c024020042001280214470d0020012802240d00200120063602140b200620054f0d052001200128020820066a2d0000220436020041002103024020040e0b0500000000000000000005000b2001200241036a2204360210410021030240200128020820066a2d0000410a460d00200128021c41016a21030b2001200336021c024020062001280214470d0020012802240d00200120043602140b200420054f0d052001200128020820046a2d0000220636020041002103024020060e0b0500000000000000000005000b2001200241046a2206360210410021030240200128020820046a2d0000410a460d00200128021c41016a21030b2001200336021c024020042001280214470d0020012802240d00200120063602140b200620054f0d052001200128020820066a2d0000220436020041002103024020040e0b0500000000000000000005000b2001200241056a2204360210410021030240200128020820066a2d0000410a460d00200128021c41016a21030b2001200336021c024020062001280214470d0020012802240d00200120043602140b200420054f0d052001200128020820046a2d0000220636020041002103024020060e0b0500000000000000000005000b2001200241066a2203360210410021060240200128020820046a2d0000410a460d00200128021c41016a21060b2001200636021c024020042001280214470d0020012802240d00200120033602140b200320054f0d052001200128020820036a2d000022043602002004412d470d002001200241076a2202360210410021040240200128020820036a2d0000410a460d00200128021c41016a21040b2001200436021c024020032001280214470d0020012802240d00200120023602140b200220054f0d052001200128020820026a2d00002204360200024020044120470d00200128021c21030340200341c7004b0d020240200220054f0d002001200241016a220436021020014100200341016a200128020820026a2d0000410a461b220336021c024020022001280214470d0020012802240d00200120043602140b200421020b200220054f0d072001200128020820026a2d0000220436020020044120460d000b0b4100210320044122460d030c040b410021030c030b410021030c000b0b0b20030f0b2001410036020041000f0b2001410136022420012003360220200141043b01042001200128021036021841010b940101047f0240024020002802102202200028020c2203490d00200221040c010b2000200241016a2204360210410021050240200028020820026a2d0000410a460d00200028021c41016a21050b2000200536021c2001450d0020022000280214470d0020002802240d00200020043602140b410021020240200420034f0d00200028020820046a2d000021020b200020023602000bdf0101027f23808080800041306b2206248080808000410021070240200220014f0d00200020026a2d000021070b2006410036022c2006200336022820062003360224200620023602202006200236021c2006200236021820062001360214200620003602102006410036020c20062007360208417f210202402006200641086a2004108080808000450d00200641086a41184110200628022c22011b6a280200210202402005450d002005200641086a4120411c20011b6a2802003602000b20062f010c411074200241ffff03717221020b200641306a24808080800020020b0bbd010200418080c0000b8701736563757269747900617574686f7200696e7374616c6c6c6174696f6e00656e7669726f6e6d656e74206469766973696f6e006964656e74696669636174696f6e206469766973696f6e0070726f636564757265206469766973696f6e0064617461206469766973696f6e00646174652d7772697474656e00646174652d636f6d70696c65640000419081c0000b2409001000100010006c0010007900100000001000330010001e0010005e0010004b001000"
+    let cobol_len = hex_decode(cobol_hex)
+    let cobol_wasm = "/tmp/kuda_wasm_lift_test/cobol.wasm"
+    assert(fs.write_file(cobol_wasm, bin_buf[0..cobol_len]).val == cobol_len)
+    var lift_cobol: [9]str = [kuda_bin, "build", "--from-wasm", "--target=gopkg", "-pkg", "cobolscan", "-o", cobol_dir, cobol_wasm]
+    run_env(lift_cobol, "kuda build --from-wasm (cobol scanner.c)")
+    var head_cobol: [4]str = ["head", "-n", "60", "/tmp/kuda_wasm_lift_test/cobol_out/cobolscan_amd64.s"]
+    run_env(head_cobol, "head cobolscan_amd64.s")
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmCobolScan(SB), NOSPLIT")))
+    let cobol_test = """
+package cobolscan
+
+import "testing"
+
+func runCobolCase(t *testing.T, name string, src string, pos, col int, valid [6]bool, wantOk bool, wantSym int, wantEnd int, wantEndCol int) {
+	t.Helper()
+	memAsm := make([]byte, 1048576+4096)
+	memPure := make([]byte, 1048576+4096)
+	if !InitData(memAsm) || !InitData(memPure) {
+		t.Fatal("InitData failed")
+	}
+	srcPtr, validPtr, outColPtr := 256, 128, 144
+	copy(memAsm[srcPtr:], src)
+	copy(memPure[srcPtr:], src)
+	for i := 0; i < 6; i++ {
+		if valid[i] {
+			memAsm[validPtr+i] = 1
+			memPure[validPtr+i] = 1
+		}
+	}
+	gotA := CobolScan(int32(srcPtr), int32(len(src)), int32(pos), int32(col), int32(validPtr), int32(outColPtr), memAsm)
+	gotP := PureGoCobolScan(int32(srcPtr), int32(len(src)), int32(pos), int32(col), int32(validPtr), int32(outColPtr), memPure)
+	if gotA != gotP {
+		t.Fatalf("%s: asm=%d pure=%d mismatch", name, gotA, gotP)
+	}
+	colA := uint32(memAsm[outColPtr]) | uint32(memAsm[outColPtr+1])<<8 | uint32(memAsm[outColPtr+2])<<16 | uint32(memAsm[outColPtr+3])<<24
+	colP := uint32(memPure[outColPtr]) | uint32(memPure[outColPtr+1])<<8 | uint32(memPure[outColPtr+2])<<16 | uint32(memPure[outColPtr+3])<<24
+	if colA != colP {
+		t.Fatalf("%s: col asm=%d pure=%d mismatch", name, colA, colP)
+	}
+	if !wantOk {
+		if gotA != -1 {
+			t.Fatalf("%s: got %#x, want -1", name, uint32(gotA))
+		}
+		return
+	}
+	gotSym := int(uint32(gotA) >> 16)
+	gotEnd := int(uint32(gotA) & 0xffff)
+	if gotA < 0 || gotSym != wantSym || gotEnd != wantEnd || int(colA) != wantEndCol {
+		t.Fatalf("%s: got (sym=%d,end=%d,col=%d), want (sym=%d,end=%d,col=%d)",
+			name, gotSym, gotEnd, colA, wantSym, wantEnd, wantEndCol)
+	}
+}
+
+func TestCobolExternalScannerAllTokens(t *testing.T) {
+	runCobolCase(t, "ws", "  ,\\t;FOO", 0, 0, [6]bool{true}, true, 0, 5, 5)
+	runCobolCase(t, "prefix", "000100 IDENTIFICATION DIVISION.", 0, 0, [6]bool{false, true}, true, 1, 6, 6)
+	runCobolCase(t, "comment_star", "      * HELLO COBOL\\nNEXT", 6, 6, [6]bool{false, false, false, true}, true, 3, 19, 19)
+	runCobolCase(t, "comment_slash", "      / PAGE BREAK\\nNEXT", 6, 6, [6]bool{false, false, false, true}, true, 3, 18, 18)
+	runCobolCase(t, "comment_non_star", "      A CODE", 6, 6, [6]bool{false, false, false, true}, false, 0, 0, 0)
+	runCobolCase(t, "suffix", "SUFFIX-AREA\\n", 0, 72, [6]bool{false, false, true}, true, 2, 11, 83)
+	runCobolCase(t, "ce_free", "   This is a comment entry line.\\n", 0, 7, [6]bool{false, false, false, false, true}, true, 4, 32, 39)
+	runCobolCase(t, "ce_kw_author", "   AUTHOR. DRACO\\n", 0, 7, [6]bool{false, false, false, false, true}, false, 0, 0, 0)
+	runCobolCase(t, "ce_kw_proc", "   Procedure Division.\\n", 0, 7, [6]bool{false, false, false, false, true}, false, 0, 0, 0)
+	runCobolCase(t, "ce_kw_date", "   DATE-WRITTEN. 2026\\n", 0, 7, [6]bool{false, false, false, false, true}, false, 0, 0, 0)
+	runCobolCase(t, "ce_kw_sec", "   Security. Internal\\n", 0, 7, [6]bool{false, false, false, false, true}, false, 0, 0, 0)
+	runCobolCase(t, "str_simple", "\\"HELLO WORLD\\"", 0, 12, [6]bool{false, false, false, false, false, true}, true, 5, 13, 25)
+	cont := "\\"ABCDEFGHIJ\\n      -    \\"KLMN\\""
+	runCobolCase(t, "str_cont", cont, 0, 62, [6]bool{false, false, false, false, false, true}, true, 5, len(cont), 17)
+	runCobolCase(t, "eof", "", 0, 0, [6]bool{true, true, true, true, true, true}, false, 0, 0, 0)
+}
+"""
+    assert(fs.write_file("/tmp/kuda_wasm_lift_test/cobol_out/cobolscan_test.go", str.as_bytes(cobol_test)).val == cobol_test.len)
+    // ── 3) Go verification tests (1,500+ randomized trials + OOB safety) ─────
+    let go_mod = "module wasmlifttest\n\ngo 1.22\n"
+    assert(fs.write_file("/tmp/kuda_wasm_lift_test/go.mod", str.as_bytes(go_mod)).val == go_mod.len)
+    let kd_test = """
+package wlkd
+
+import (
+	"math/rand"
+	"testing"
+)
+
+func refSumRange(n int32) int32 {
+	var s int32
+	for i := int32(0); i < n; i++ {
+		s += i
+	}
+	return s
+}
+
+func refByteXor(data []byte, key byte) int32 {
+	var acc uint32
+	for _, b := range data {
+		acc ^= uint32(b ^ key)
+	}
+	return int32(acc)
+}
+
+func refFNV1a(data []byte) int32 {
+	h := uint32(2166136261)
+	for _, b := range data {
+		h = (h ^ uint32(b)) * 16777619
+	}
+	return int32(h)
+}
+
+func refCountNL(data []byte) int32 {
+	var c int32
+	for _, b := range data {
+		if b == 10 {
+			c++
+		}
+	}
+	return c
+}
+
+func TestWasmLiftKudaParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(42))
+	mem := make([]byte, 65536)
+	for trial := 0; trial < 400; trial++ {
+		n := int32(rng.Intn(200) - 20)
+		wantSum := refSumRange(n)
+		if got := SumRange(n); got != wantSum {
+			t.Fatalf("SumRange(%d) = %d, want %d", n, got, wantSum)
+		}
+		if got := PureGoSumRange(n); got != wantSum {
+			t.Fatalf("PureGoSumRange(%d) = %d, want %d", n, got, wantSum)
+		}
+
+		ln := rng.Intn(128)
+		off := rng.Intn(len(mem) - ln)
+		for i := 0; i < ln; i++ {
+			v := byte(rng.Intn(256))
+			if rng.Intn(6) == 0 {
+				v = 10
+			}
+			mem[off+i] = v
+		}
+		key := byte(rng.Intn(256))
+		sub := mem[off : off+ln]
+		wantXor := refByteXor(sub, key)
+		if got := ByteXor(int32(off), int32(ln), int32(key), mem); got != wantXor {
+			t.Fatalf("ByteXor trial %d: got %d want %d", trial, got, wantXor)
+		}
+		if got := PureGoByteXor(int32(off), int32(ln), int32(key), mem); got != wantXor {
+			t.Fatalf("PureGoByteXor trial %d: got %d want %d", trial, got, wantXor)
+		}
+
+		wantFNV := refFNV1a(sub)
+		if got := Fnv1aBytes(int32(off), int32(ln), mem); got != wantFNV {
+			t.Fatalf("Fnv1aBytes trial %d: got %d want %d", trial, got, wantFNV)
+		}
+		if got := PureGoFnv1aBytes(int32(off), int32(ln), mem); got != wantFNV {
+			t.Fatalf("PureGoFnv1aBytes trial %d: got %d want %d", trial, got, wantFNV)
+		}
+
+		wantNL := refCountNL(sub)
+		if got := CountNewlines(int32(off), int32(ln), mem); got != wantNL {
+			t.Fatalf("CountNewlines trial %d: got %d want %d", trial, got, wantNL)
+		}
+		if got := PureGoCountNewlines(int32(off), int32(ln), mem); got != wantNL {
+			t.Fatalf("PureGoCountNewlines trial %d: got %d want %d", trial, got, wantNL)
+		}
+
+		a := int64(rng.Uint64())
+		b := int64(rng.Uint64())
+		wantMix := ((a << 7) ^ (b >> 3)) + (a & b)
+		if got := I64Mix(a, b); got != wantMix {
+			t.Fatalf("I64Mix trial %d: got %d want %d", trial, got, wantMix)
+		}
+		if got := PureGoI64Mix(a, b); got != wantMix {
+			t.Fatalf("PureGoI64Mix trial %d: got %d want %d", trial, got, wantMix)
+		}
+	}
+}
+"""
+    assert(fs.write_file("/tmp/kuda_wasm_lift_test/kd_out/wlkd_test.go", str.as_bytes(kd_test)).val == kd_test.len)
+    let mvp_test = """
+package wlmvp
+
+import (
+	"hash/crc32"
+	"math/bits"
+	"math/rand"
+	"testing"
+)
+
+func refMultiBr(n int32) int32 {
+	var acc int32
+	for i := int32(0); ; i++ {
+		if i >= n {
+			return acc
+		}
+		acc += i
+		if acc > 20 {
+			return acc + 100
+		}
+	}
+}
+
+func refScalarOps(a, b int32, x int64) int64 {
+	if b == 0 {
+		return -128
+	}
+	v := (a / b) ^
+		int32(uint32(a)/uint32(b)) ^
+		(a % b) ^
+		int32(uint32(a)%uint32(b)) ^
+		(a << (uint32(b) & 31)) ^
+		(a >> (uint32(b) & 31)) ^
+		int32(uint32(a)>>(uint32(b)&31)) ^
+		int32(bits.RotateLeft32(uint32(a), int(uint32(b)&31))) ^
+		int32(bits.RotateLeft32(uint32(a), -int(uint32(b)&31))) ^
+		int32(x)
+	r := int64(v)
+	r ^= x << 5
+	r ^= int64(uint64(x) >> 7)
+	r ^= x >> 3
+	r ^= int64(bits.RotateLeft64(uint64(x), 11))
+	return r
+}
+
+func TestWasmLiftMVPParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(99))
+	memAsm := make([]byte, 65536*2)
+	memPure := make([]byte, 65536*2)
+
+	if got := MemPages(memAsm); got != 2 {
+		t.Fatalf("MemPages = %d, want 2", got)
+	}
+	if got := PureGoMemPages(memPure); got != 2 {
+		t.Fatalf("PureGoMemPages = %d, want 2", got)
+	}
+
+	for n := int32(-5); n < 30; n++ {
+		want := refMultiBr(n)
+		if got := MultiBr(n); got != want {
+			t.Fatalf("MultiBr(%d) = %d want %d", n, got, want)
+		}
+		if got := PureGoMultiBr(n); got != want {
+			t.Fatalf("PureGoMultiBr(%d) = %d want %d", n, got, want)
+		}
+	}
+
+	for trial := 0; trial < 500; trial++ {
+		addr := int32(rng.Intn(len(memAsm) - 32))
+		v32 := int32(rng.Uint32())
+		v64 := int64(rng.Uint64())
+		gotA := MemRoundtrip(addr, v32, v64, memAsm)
+		gotP := PureGoMemRoundtrip(addr, v32, v64, memPure)
+		if gotA != gotP {
+			t.Fatalf("MemRoundtrip trial %d: asm=%x pure=%x", trial, gotA, gotP)
+		}
+		for k := 0; k < 16; k++ {
+			if memAsm[int(addr)+k] != memPure[int(addr)+k] {
+				t.Fatalf("mem mismatch trial %d byte %d", trial, k)
+			}
+		}
+
+		ln := rng.Intn(160)
+		off := rng.Intn(len(memAsm) - ln)
+		for i := 0; i < ln; i++ {
+			b := byte(rng.Intn(256))
+			memAsm[off+i] = b
+			memPure[off+i] = b
+		}
+		wantCRC := int32(crc32.ChecksumIEEE(memAsm[off : off+ln]))
+		if got := CrcScan(int32(off), int32(ln), memAsm); got != wantCRC {
+			t.Fatalf("CrcScan trial %d: got %08x want %08x", trial, uint32(got), uint32(wantCRC))
+		}
+		if got := PureGoCrcScan(int32(off), int32(ln), memPure); got != wantCRC {
+			t.Fatalf("PureGoCrcScan trial %d: got %08x want %08x", trial, uint32(got), uint32(wantCRC))
+		}
+
+		a := int32(rng.Uint32())
+		b := int32(rng.Uint32())
+		if trial%25 == 0 {
+			b = 0
+		}
+		x := int64(rng.Uint64())
+		// Avoid signed INT32_MIN / -1 trap
+		if a == -2147483648 && b == -1 {
+			b = 1
+		}
+		wantS := refScalarOps(a, b, x)
+		if got := ScalarOps(a, b, x); got != wantS {
+			t.Fatalf("ScalarOps(%d,%d,%d): asm=%x want=%x", a, b, x, uint64(got), uint64(wantS))
+		}
+		if got := PureGoScalarOps(a, b, x); got != wantS {
+			t.Fatalf("PureGoScalarOps(%d,%d,%d): pure=%x want=%x", a, b, x, uint64(got), uint64(wantS))
+		}
+	}
+}
+
+func TestWasmLiftOOBSafety(t *testing.T) {
+	small := make([]byte, 12)
+	// PureGo panics safely via Go slice bounds checking.
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		_ = PureGoMemRoundtrip(10, 1, 2, small)
+	}()
+	if !panicked {
+		t.Fatal("expected PureGoMemRoundtrip OOB panic")
+	}
+	panicked = false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		_ = PureGoCrcScan(-1, 4, small)
+	}()
+	if !panicked {
+		t.Fatal("expected PureGoCrcScan negative addr OOB panic")
+	}
+}
+"""
+    assert(fs.write_file("/tmp/kuda_wasm_lift_test/mvp_out/wlmvp_test.go", str.as_bytes(mvp_test)).val == mvp_test.len)
+    let mvp_asm_oob = """
+//go:build amd64 && !purego
+
+package wlmvp
+
+import "testing"
+
+func TestWasmLiftAsmOOBSafety(t *testing.T) {
+	small := make([]byte, 12)
+	// Plan 9 amd64 assembly fails closed cleanly returning 0 on OOB reads/writes.
+	if got := MemRoundtrip(10, 0x11223344, 0x55667788, small); got != 0 {
+		t.Fatalf("OOB MemRoundtrip(10) = %x, want 0", got)
+	}
+	if got := MemRoundtrip(-1, 0x11223344, 0x55667788, small); got != 0 {
+		t.Fatalf("OOB MemRoundtrip(-1) = %x, want 0", got)
+	}
+	if got := CrcScan(8, 16, small); got != 0 {
+		t.Fatalf("OOB CrcScan(8,16) = %x, want 0", got)
+	}
+}
+"""
+    assert(fs.write_file("/tmp/kuda_wasm_lift_test/mvp_out/wlmvp_asm_oob_test.go", str.as_bytes(mvp_asm_oob)).val == mvp_asm_oob.len)
+    // ── 2b) Real zig C->wasm32 (helper call + active Data LUT at 0x100000) ───
+    let zig_hex = "0061736d01000000010c0260027f7f017f60017f017f030302000105030100110609017f01418080c0000b071902066d656d6f727902000c706f70636f756e745f62756600000a5b023701017f41002102024020014101480d00034020002d000010818080800020026a2102200041016a21002001417f6a22010d000b0b20020b21002000410476418080c080006a2d00002000410f71418080c080006a2d00006a0b0b190100418080c0000b1000010102010202030102020302030304"
+    let zig_len = hex_decode(zig_hex)
+    let zig_wasm = "/tmp/kuda_wasm_lift_test/zig_pop.wasm"
+    assert(fs.write_file(zig_wasm, bin_buf[0..zig_len]).val == zig_len)
+    var lift_zig: [9]str = [kuda_bin, "build", "--from-wasm", "--target=gopkg", "-pkg", "wlzig", "-o", zig_dir, zig_wasm]
+    run_env(lift_zig, "kuda build --from-wasm (zig C->wasm32)")
+    var read_zig_s: [2]str = ["cat", "/tmp/kuda_wasm_lift_test/zig_out/wlzig_amd64.s"]
+    run_env(read_zig_s, "cat wlzig_amd64.s")
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmPopcountBuf(SB), NOSPLIT")))
+    let zig_test = """
+package wlzig
+
+import (
+	"math/bits"
+	"math/rand"
+	"testing"
+)
+
+func TestZigPopcountLiftParity(t *testing.T) {
+	if InitData(make([]byte, 16)) {
+		t.Fatal("expected InitData to reject undersized mem")
+	}
+	memAsm := make([]byte, 1048576+4096)
+	memPure := make([]byte, 1048576+4096)
+	if !InitData(memAsm) || !InitData(memPure) {
+		t.Fatal("InitData failed on valid mem")
+	}
+	rng := rand.New(rand.NewSource(7))
+	for trial := 0; trial < 300; trial++ {
+		ln := rng.Intn(256)
+		off := rng.Intn(4096)
+		want := 0
+		for i := 0; i < ln; i++ {
+			b := byte(rng.Intn(256))
+			memAsm[off+i] = b
+			memPure[off+i] = b
+			want += bits.OnesCount8(b)
+		}
+		if got := PopcountBuf(int32(off), int32(ln), memAsm); got != int32(want) {
+			t.Fatalf("PopcountBuf trial %d: got %d want %d", trial, got, want)
+		}
+		if got := PureGoPopcountBuf(int32(off), int32(ln), memPure); got != int32(want) {
+			t.Fatalf("PureGoPopcountBuf trial %d: got %d want %d", trial, got, want)
+		}
+	}
+}
+"""
+    assert(fs.write_file("/tmp/kuda_wasm_lift_test/zig_out/wlzig_test.go", str.as_bytes(zig_test)).val == zig_test.len)
+    // ── 2c) Multi-fn 2-level inline + mutable global + immutable global + active Data + select(bool)
+    let mf_hex = "0061736d01000000010c0260017f017f60027f7f017f030504000101010503010001060c027f014180200b7f00410d0b071f020d737461636b5f6c75745f73756d00020b73656c6563745f626f6f6c00030a8d01043b01027f20004100480440417f0f0b230041046b2202240020022000410f712d004020016a360200200228020023016a2101200241046a240020010b09002000200110006a0b3501027f410021024100210302400340200320014e0d012002200020036a2c000010012102200341016a21030c000b0b200223006a0b0f0020002001484109200020014a1b0b0b17010041c0000b1003010401050902060503050809070903"
+    let mf_len = hex_decode(mf_hex)
+    let mf_wasm = "/tmp/kuda_wasm_lift_test/multifn.wasm"
+    assert(fs.write_file(mf_wasm, bin_buf[0..mf_len]).val == mf_len)
+    var lift_mf: [9]str = [kuda_bin, "build", "--from-wasm", "--target=gopkg", "-pkg", "wlmf", "-o", mf_dir, mf_wasm]
+    run_env(lift_mf, "kuda build --from-wasm (multifn+globals+data)")
+    var read_mf_s: [2]str = ["cat", "/tmp/kuda_wasm_lift_test/mf_out/wlmf_amd64.s"]
+    run_env(read_mf_s, "cat wlmf_amd64.s")
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmStackLutSum(SB), NOSPLIT")))
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmSelectBool(SB), NOSPLIT")))
+    let mf_test = """
+package wlmf
+
+import (
+	"math/rand"
+	"testing"
+)
+
+var refLUT = [16]int32{3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3}
+
+func refStackLutSum(data []byte) int32 {
+	acc := int32(0)
+	for _, raw := range data {
+		b := int32(int8(raw))
+		if b < 0 {
+			acc += -1
+		} else {
+			acc += refLUT[b&15] + 13
+		}
+	}
+	return acc + 4096
+}
+
+func TestMultiFnGlobalsDataParity(t *testing.T) {
+	if InitData(make([]byte, 64)) {
+		t.Fatal("expected InitData to reject undersized mem")
+	}
+	memAsm := make([]byte, 65536)
+	memPure := make([]byte, 65536)
+	if !InitData(memAsm) || !InitData(memPure) {
+		t.Fatal("InitData failed")
+	}
+	rng := rand.New(rand.NewSource(123))
+	for trial := 0; trial < 300; trial++ {
+		ln := rng.Intn(64)
+		off := 128 + rng.Intn(1024)
+		for i := 0; i < ln; i++ {
+			b := byte(rng.Intn(256))
+			memAsm[off+i] = b
+			memPure[off+i] = b
+		}
+		want := refStackLutSum(memAsm[off : off+ln])
+		if got := StackLutSum(int32(off), int32(ln), memAsm); got != want {
+			t.Fatalf("StackLutSum trial %d: got %d want %d", trial, got, want)
+		}
+		if got := PureGoStackLutSum(int32(off), int32(ln), memPure); got != want {
+			t.Fatalf("PureGoStackLutSum trial %d: got %d want %d", trial, got, want)
+		}
+		a := int32(rng.Intn(20) - 10)
+		b := int32(rng.Intn(20) - 10)
+		wantSel := int32(9)
+		if a > b {
+			wantSel = 0
+		}
+		if got := SelectBool(a, b); got != wantSel {
+			t.Fatalf("SelectBool(%d,%d) = %d want %d", a, b, got, wantSel)
+		}
+		if got := PureGoSelectBool(a, b); got != wantSel {
+			t.Fatalf("PureGoSelectBool(%d,%d) = %d want %d", a, b, got, wantSel)
+		}
+	}
+}
+"""
+    assert(fs.write_file("/tmp/kuda_wasm_lift_test/mf_out/wlmf_test.go", str.as_bytes(mf_test)).val == mf_test.len)
+    // ── 2d) Inlined callee unwind across unwrapped outer block + wrapped loop ─
+    let unw_dir = "/tmp/kuda_wasm_lift_test/unw_out"
+    assert(fs.mkdir_all(unw_dir).err == 0)
+    let unw_hex = "0061736d0100000001060160017f017f030504000000000724020f746573745f756e77696e645f72657400020e746573745f756e77696e645f627200030a6a042801017f02404100210103402001200046044041070f0b200141016a22014105480d000b0b41e3000b2901017f024041002101034020012000460440412a0c030b200141016a22014105480d000b0b41d8000b0a002000100041e4006a0b0a002000100141c8016a0b"
+    let unw_len = hex_decode(unw_hex)
+    let unw_wasm = "/tmp/kuda_wasm_lift_test/unwind.wasm"
+    assert(fs.write_file(unw_wasm, bin_buf[0..unw_len]).val == unw_len)
+    var lift_unw: [9]str = [kuda_bin, "build", "--from-wasm", "--target=gopkg", "-pkg", "wlunw", "-o", unw_dir, unw_wasm]
+    run_env(lift_unw, "kuda build --from-wasm (inline unwind)")
+    var read_unw_s: [2]str = ["cat", "/tmp/kuda_wasm_lift_test/unw_out/wlunw_amd64.s"]
+    run_env(read_unw_s, "cat wlunw_amd64.s")
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmTestUnwindRet(SB), NOSPLIT")))
+    assert(contains_bytes(out_buf[0..out_len], str.as_bytes("TEXT ·kudaAsmTestUnwindBr(SB), NOSPLIT")))
+    let unw_test = """
+package wlunw
+
+import "testing"
+
+func TestInlineCalleeUnwindParity(t *testing.T) {
+	for n := int32(-2); n <= 8; n++ {
+		wantRet := int32(199)
+		wantBr := int32(288)
+		if n >= 0 && n < 5 {
+			wantRet = 107
+			wantBr = 242
+		}
+		if got := TestUnwindRet(n); got != wantRet {
+			t.Fatalf("TestUnwindRet(%d) = %d, want %d", n, got, wantRet)
+		}
+		if got := PureGoTestUnwindRet(n); got != wantRet {
+			t.Fatalf("PureGoTestUnwindRet(%d) = %d, want %d", n, got, wantRet)
+		}
+		if got := TestUnwindBr(n); got != wantBr {
+			t.Fatalf("TestUnwindBr(%d) = %d, want %d", n, got, wantBr)
+		}
+		if got := PureGoTestUnwindBr(n); got != wantBr {
+			t.Fatalf("PureGoTestUnwindBr(%d) = %d, want %d", n, got, wantBr)
+		}
+	}
+}
+"""
+    assert(fs.write_file("/tmp/kuda_wasm_lift_test/unw_out/wlunw_test.go", str.as_bytes(unw_test)).val == unw_test.len)
+    var t1: [8]str = ["env", "-C", root, "CGO_ENABLED=0", "go", "test", "-v", "./..."]
+    run_env(t1, "go test -v amd64 .s")
+    var t2: [9]str = ["env", "-C", root, "CGO_ENABLED=0", "go", "test", "-tags", "purego", "./..."]
+    run_env(t2, "go test -tags purego")
+    var t3: [7]str = ["env", "-C", root, "go", "test", "-race", "./..."]
+    run_env(t3, "go test -race")
+    var t4: [7]str = ["env", "-C", root, "GOARCH=arm64", "go", "vet", "./..."]
+    run_env(t4, "GOARCH=arm64 go vet")
+    // ── 4) Fail-closed negative CLI tests ─────────────────────────────────────
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_magic.wasm", "4e4f504501000000", neg_dir, "bad magic")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_ver.wasm", "0061736d02000000", neg_dir, "bad version")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_noexp.wasm", "0061736d010000000105016000017f030201000a0601040041000b", neg_dir, "no exports")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_f32.wasm", "0061736d010000000105016000017f03020100070501016600000a0c010a0043000000001a41000b", neg_dir, "f32 opcode")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_call.wasm", "0061736d010000000105016000017f03020100070501016600000a0601040010000b", neg_dir, "recursive call")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_glob_oob.wasm", "0061736d010000000105016000017f03020100070501016600000a0601040023000b", neg_dir, "global index out of range")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_grow.wasm", "0061736d010000000105016000017f030201000503010001070501016600000a08010600410140000b", neg_dir, "memory.grow opcode")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_mval.wasm", "0061736d010000000106016000027f7f03020100070501016600000a08010600410041010b", neg_dir, "multi-value result")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_imp.wasm", "0061736d01000000010401600000020701016501660000", neg_dir, "import section")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_pdata.wasm", "0061736d010000000105016000017f030201000503010001070501016600000a0601040041000b0b0401010141", neg_dir, "passive data segment")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_expg.wasm", "0061736d010000000105016000017f030201000606017f0141000b07090201660000016703000a0601040023000b", neg_dir, "exported mutable global")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_setimmg.wasm", "0061736d010000000105016000017f030201000606017f0041000b070501016600000a0a0108004101240041000b", neg_dir, "set immutable global")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_sleb32.wasm", "0061736d010000000105016000017f03020100070501016600000a0a0108004180808080700b", neg_dir, "non-canonical sleb32")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_sleb64.wasm", "0061736d010000000105016000017e03020100070501016600000a0f010d0042808080808080808080010b", neg_dir, "non-canonical sleb64")
+    expect_reject(kuda_bin, "/tmp/kuda_wasm_lift_test/neg_brt65.wasm", "0061736d0100000001040160000003020100070501016600000a0801060041000e41000b", neg_dir, "br_table target cap")
+    let rm_end: [3]str = ["rm", "-rf", root]
+    let _ = proc.run("/usr/bin/env", rm_end, b"", out_buf, &mut out_len, 30000)
+    println("ALL WASM LIFT TESTS PASSED")
+}

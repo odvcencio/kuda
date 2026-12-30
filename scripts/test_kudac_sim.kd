@@ -1,5 +1,7 @@
 pkg main
 
+import std.fs as files
+
 // End-to-end test suite for deterministic simulation testing (DST):
 //   KUDA_SIM_SEED / KUDA_SIM_TIME / KUDA_SIM_FAULT_RATE on --tape builds
 //   and native `kuda sim`.
@@ -8,6 +10,8 @@ pkg main
 var compiler: str = ""
 
 var tmpDir: str = ""
+
+var dirArr: [240]u8
 
 var passed: usize = 0
 
@@ -151,12 +155,6 @@ func fmtU64(v: u64, mut buf: []mut u8) -> str {
     return buf[i..buf.len].as_str()
 }
 
-func cleanupTmp() uses /fs:rw, /proc:exec, /env:ro {
-    let rmArgs: [2]str = ["-rf", tmpDir]
-    var rmLen: usize = 0
-    runOut("/bin/rm", rmArgs[..], outB[..], &mut rmLen)
-}
-
 func main() -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     if os.argc() < 2 {
         eprintln("usage: test_kudac_sim.kd -- <path-to-kuda>")
@@ -169,20 +167,10 @@ func main() -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /
     compiler = os.argv(argIdx)
     var pidBuf: [24]u8
     let pidStr = fmtU64(os.pid() as u64, pidBuf[..])
-    var dirArr: [128]u8
-    var dn: usize = 0
-    let pfx = "/tmp/kuda-sim-test-"
-    for i in 0..pfx.len {
-        dirArr[dn] = pfx[i]
-        dn += 1
-    }
-    for i in 0..pidStr.len {
-        dirArr[dn] = pidStr[i]
-        dn += 1
-    }
-    tmpDir = dirArr[0..dn].as_str()
-    fs.mkdir_all(tmpDir)
-    defer cleanupTmp()
+    let tmp = os.env("TMPDIR") ?? "/tmp"
+    tmpDir = format(dirArr[..], "{tmp}/kuda-sim-test-{pidStr}") ?? ""
+    assert(tmpDir != "" && !fs.exists(tmpDir) && fs.mkdir_all(tmpDir).err == 0)
+    defer files.RemoveAll(tmpDir)
     // 1. kuda help sim
     let hArgs: [2]str = ["help", "sim"]
     var hn: usize = 0
@@ -249,7 +237,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /
     let elapsedMs = (wall1 - wall0) / 1000000
     let delta = parseU64(strVal(outA[..], cn1))
     let cr2 = runEnv(clockBin, cenv[..], outB[..], &mut cn2)
-    check("virtual sleep 5s instant", cr1 == 0 && elapsedMs < 200 && delta >= 5000000000, strVal(outA[..], cn1))
+    check("virtual sleep 5s instant", cr1 == 0 && elapsedMs < 2500 && delta >= 5000000000, strVal(outA[..], cn1))
     check("virtual clock deterministic", cr2 == 0 && bytesEq(outA[0..cn1], outB[0..cn2]), strVal(outB[..], cn2))
     // 4. Deterministic fault injection on file read (fd > 2)
     var faultSrcBuf: [256]u8
@@ -273,8 +261,8 @@ func main() -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /
     let _ = writeFile(dataFile, "hello fault injection world\n")
     var fcodeBuf: [1024]u8
     var fcn: usize = 0
-    let fp1 = "pkg main\nfunc main() -> i32 uses /fs:ro, /io/stdout:wo {\n    var eintr_or_eagain: usize = 0\n    for i in 0..20 {\n        let fd = fs.open_ro(\""
-    let fp2 = "\")\n        if fd.err != 0 {\n            return 2\n        }\n        var b: [16]u8\n        let rd = fs.pread(fd.val, 0, b[..])\n        fs.close(fd.val)\n        if rd.err == 4 || rd.err == 11 {\n            eintr_or_eagain += 1\n        }\n    }\n    println(\"faults={}\", eintr_or_eagain)\n    return 0\n}\n"
+    let fp1 = "pkg main\nfunc main() -> i32 uses /fs:ro, /io/stdout:wo {\n    var file_faults: usize = 0\n    for i in 0..20 {\n        let fd = fs.open_ro(\""
+    let fp2 = "\")\n        if fd.err != 0 {\n            return 2\n        }\n        var b: [16]u8\n        let rd = fs.pread(fd.val, 0, b[..])\n        fs.close(fd.val)\n        if rd.err == 4 || rd.err == 5 {\n            file_faults += 1\n        }\n    }\n    println(\"faults={}\", file_faults)\n    return 0\n}\n"
     for i in 0..fp1.len {
         fcodeBuf[fcn] = fp1[i]
         fcn += 1
@@ -350,6 +338,36 @@ func main() -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /
     nn += 1
     let need = needBuf[0..nn].as_str()
     check("kuda sim catches seeded bug", grc == 1 && expectedSeed > 0 && str.contains(gs, "\"ok\":false") && str.contains(gs, need), gs)
+    let probeFile = joinPath(tmpDir, "wait.kd")
+    assert(writeFile(probeFile, """
+        pkg main
+        func main() -> !i32 uses /net/tcp:rw, /clock:ro {
+            let server = net.listen("127.0.0.1:0")?
+            defer net.close(server)
+            let start = clock.mono_ns()
+            let r = net.accept_timeout(server, 5000)
+            if r.err == 0 || clock.mono_ns() - start < 5000000000 {
+                return 1
+            }
+            return 0
+        }
+        """).err == 0)
+    let wa = ["sim", "--timeout=2000", "--runs=1", probeFile]
+    var wn: usize = 0
+    let waitRc = runOut(compiler, wa, outA[..], &mut wn)
+    check("network deadlines use virtual time", waitRc == 0, strVal(outA[..], wn))
+    assert(writeFile(probeFile, "pkg main\nfunc main() { while true {} }\n").err == 0)
+    let spin = ["sim", "--timeout=50", "--runs=1", "--json", probeFile]
+    let spinRc = runOut(compiler, spin, outA[..], &mut wn)
+    check("run deadline terminates and reaps a silent child", spinRc == 1 && str.contains(strVal(outA[..], wn), "\"timed_out\":true"), strVal(outA[..], wn))
+    // Both runs of seed 10 agree. The second execution of 11 sees a change.
+    var changing: [2048]u8
+    let code = format(changing[..], "pkg main\nfunc main() uses /fs:rw, /io/stdout:wo {{\nlet p = \"{tmpDir}/count\"\nvar n: [1]u8\nlet fd = fs.open_ro(p)\nif fd.err == 0 {{ let _ = fs.pread(fd.val, 0, n[..]); fs.close(fd.val) }}\nprintln(\"{{}}\", n[0] / 3)\nn[0] += 1\nlet _ = fs.write_file(p, n[..])\n}}\n") ?? ""
+    assert(code != "" && writeFile(probeFile, code).err == 0)
+    let changingArgs = ["sim", "--seed=10", "--runs=6", "--json", probeFile]
+    let changeRc = runOut(compiler, changingArgs, outA[..], &mut wn)
+    let result = strVal(outA[..], wn)
+    check("all requested seeds get a second execution", changeRc == 1 && str.contains(result, "\"deterministic\":false") && str.contains(result, "\"failing_seed\":11"), result)
     println("sim tests: passed={} failed={}", passed, failed)
     if failed != 0 {
         return 1

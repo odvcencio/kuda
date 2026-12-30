@@ -12,7 +12,9 @@ const (
     IsoCapFsRo: u64 = 2
     IsoCapFsWo: u64 = 4
     IsoCapNetAll: u64 = 0xfff0
-    IsoCapProcExec: u64 = 65536
+    IsoCapStdin: u64 = 1048576
+    IsoCapClockRo: u64 = 262144
+    IsoCapRandRo: u64 = 8388608
     IsoPrSetNoNewPrivs: usize = 38
     IsoSeccompSetModeFilter: usize = 1
     IsoAuditArchX86_64: u32 = 0xc000003e
@@ -37,173 +39,171 @@ func isoBpfJump(code: u16, k: u32, jt: u8, jf: u8) -> u64 {
     return (code as u64) | ((jt as u64) << 16) | ((jf as u64) << 24) | ((k as u64) << 32)
 }
 
-func isoPush(mut list: []mut u32, count: usize, nr: u32) -> usize {
-    if count < list.len {
-        list[count] = nr
-        return count + 1
+// Every number below belongs to the native ABI. The architecture check
+// and exact allowlist both precede the default denial.
+func isoAllow(mut calls: []mut u32, n: usize, amd: u32, arm: u32) -> usize {
+    calls[n] = if os_arm64() {
+        arm
+    } else {
+        amd
     }
-    return count
+    return n + 1
 }
 
-func isoApplyLandlockReadOnly() {
-    let abi = sys(444, 0, 0, IsoLandlockVersionFlag, 0, 0, 0)
-    if abi < 1 {
-        return
-    }
-    var fsMask: u64 = IsoLandlockAbi1WriteMask
-    if abi >= 2 {
-        fsMask |= IsoLandlockAccessRefer
-    }
-    if abi >= 3 {
-        fsMask |= IsoLandlockAccessTruncate
-    }
-    var attr: [1]u64 = [fsMask]
-    let rs = sys(444, (&attr[0]) as usize, 8, 0, 0, 0, 0)
-    if rs < 0 {
-        return
-    }
-    sys(446, rs as usize, 0, 0, 0, 0, 0)
-    sys(3, rs as usize, 0, 0, 0, 0, 0)
-}
-
-func isoInstallFilter(mask: u64) -> bool {
-    if sys(157, IsoPrSetNoNewPrivs, 1, 0, 0, 0, 0) < 0 {
+func isoApplyLandlockReadOnly() -> bool {
+    if sys(444, 0, 0, IsoLandlockVersionFlag, 0, 0, 0) < 3 {
         return false
     }
-    let hasNet = (mask & IsoCapNetAll) != 0
-    let hasExec = (mask & IsoCapProcExec) != 0
-    let hasFsRead = (mask & IsoCapFsRo) != 0
-    let hasFsWrite = (mask & IsoCapFsWo) != 0
-    let hasFsAny = hasFsRead || hasFsWrite
-    if hasFsAny && !hasFsWrite {
-        isoApplyLandlockReadOnly()
+    var attr: [1]u64 = [IsoLandlockAbi1WriteMask | IsoLandlockAccessRefer | IsoLandlockAccessTruncate]
+    let rs = sys(444, (&attr[0]) as usize, 8, 0, 0, 0, 0)
+    if rs < 0 {
+        return false
     }
-    var blocked: [48]u32
+    let rc = sys(446, rs as usize, 0, 0, 0, 0, 0)
+    return sys(3, rs as usize, 0, 0, 0, 0, 0) == 0 && rc == 0
+}
+
+// Preserve only explicitly granted standard streams and the private result
+// pipe. A pre-opened descriptor must not confer any extra file permissions.
+func isoCloseInherited(mask: u64, result: i32) -> bool {
+    for fd in 0..3 {
+        if fd as i32 != result && (mask & (IsoCapStdin << fd)) == 0 {
+            let rc = sys(3, fd, 0, 0, 0, 0, 0)
+            if rc < 0 && rc != -9 {
+                return false
+            }
+        }
+    }
+    var first: usize = 3
+    if result >= 3 {
+        if result > 3 && sys(436, first, result as usize - 1, 0, 0, 0, 0) < 0 {
+            return false
+        }
+        first = result as usize + 1
+    }
+    return sys(436, first, 0xffffffff, 0, 0, 0, 0) == 0
+}
+
+func isoInstallFilter(mask: u64, result: i32) -> bool {
+    if sys(157, IsoPrSetNoNewPrivs, 1, 0, 0, 0, 0) < 0 || !isoCloseInherited(mask, result) {
+        return false
+    }
+    let netAll = (mask & IsoCapNetAll) == IsoCapNetAll
+    let readFiles = (mask & IsoCapFsRo) != 0
+    let writeFiles = (mask & IsoCapFsWo) != 0
+    if readFiles && !writeFiles && !isoApplyLandlockReadOnly() {
+        return false
+    }
+    var calls: [64]u32
     var n: usize = 0
-    var arch: u32 = IsoAuditArchX86_64
-    if os_arm64() {
-        arch = IsoAuditArchAarch64
-        // Always block dangerous admin syscalls (aarch64).
-        n = isoPush(blocked, n, 117) // ptrace
-        n = isoPush(blocked, n, 40) // mount
-        n = isoPush(blocked, n, 39) // umount2
-        n = isoPush(blocked, n, 280) // bpf
-        n = isoPush(blocked, n, 105) // init_module
-        n = isoPush(blocked, n, 104) // kexec_load
-        n = isoPush(blocked, n, 142) // reboot
-        n = isoPush(blocked, n, 146) // setuid
-        n = isoPush(blocked, n, 144) // setgid
-        if !hasNet {
-            n = isoPush(blocked, n, 198) // socket
-            n = isoPush(blocked, n, 203) // connect
-            n = isoPush(blocked, n, 200) // bind
-            n = isoPush(blocked, n, 201) // listen
-            n = isoPush(blocked, n, 202) // accept
-            n = isoPush(blocked, n, 242) // accept4
-            n = isoPush(blocked, n, 206) // sendto
-            n = isoPush(blocked, n, 207) // recvfrom
-            n = isoPush(blocked, n, 199) // socketpair
-        }
-        if !hasExec {
-            n = isoPush(blocked, n, 221) // execve
-            n = isoPush(blocked, n, 281) // execveat
-            n = isoPush(blocked, n, 220) // clone
-            n = isoPush(blocked, n, 435) // clone3
-        }
-        if !hasFsAny {
-            n = isoPush(blocked, n, 56) // openat
-            n = isoPush(blocked, n, 437) // openat2
-        }
-        if !hasFsWrite {
-            n = isoPush(blocked, n, 35) // unlinkat
-            n = isoPush(blocked, n, 38) // renameat
-            n = isoPush(blocked, n, 276) // renameat2
-            n = isoPush(blocked, n, 34) // mkdirat
-            n = isoPush(blocked, n, 53) // fchmodat
-            n = isoPush(blocked, n, 54) // fchownat
-            n = isoPush(blocked, n, 37) // linkat
-            n = isoPush(blocked, n, 36) // symlinkat
-        }
-    } else {
-        // Always block dangerous admin syscalls (x86_64).
-        n = isoPush(blocked, n, 101) // ptrace
-        n = isoPush(blocked, n, 165) // mount
-        n = isoPush(blocked, n, 166) // umount2
-        n = isoPush(blocked, n, 321) // bpf
-        n = isoPush(blocked, n, 175) // init_module
-        n = isoPush(blocked, n, 246) // kexec_load
-        n = isoPush(blocked, n, 169) // reboot
-        n = isoPush(blocked, n, 105) // setuid
-        n = isoPush(blocked, n, 106) // setgid
-        if !hasNet {
-            n = isoPush(blocked, n, 41) // socket
-            n = isoPush(blocked, n, 42) // connect
-            n = isoPush(blocked, n, 49) // bind
-            n = isoPush(blocked, n, 50) // listen
-            n = isoPush(blocked, n, 43) // accept
-            n = isoPush(blocked, n, 288) // accept4
-            n = isoPush(blocked, n, 44) // sendto
-            n = isoPush(blocked, n, 45) // recvfrom
-            n = isoPush(blocked, n, 53) // socketpair
-        }
-        if !hasExec {
-            n = isoPush(blocked, n, 59) // execve
-            n = isoPush(blocked, n, 322) // execveat
-            n = isoPush(blocked, n, 57) // fork
-            n = isoPush(blocked, n, 58) // vfork
-            n = isoPush(blocked, n, 56) // clone
-            n = isoPush(blocked, n, 435) // clone3
-        }
-        if !hasFsAny {
-            n = isoPush(blocked, n, 2) // open
-            n = isoPush(blocked, n, 257) // openat
-            n = isoPush(blocked, n, 437) // openat2
-        }
-        if !hasFsWrite {
-            n = isoPush(blocked, n, 85) // creat
-            n = isoPush(blocked, n, 87) // unlink
-            n = isoPush(blocked, n, 263) // unlinkat
-            n = isoPush(blocked, n, 82) // rename
-            n = isoPush(blocked, n, 264) // renameat
-            n = isoPush(blocked, n, 316) // renameat2
-            n = isoPush(blocked, n, 83) // mkdir
-            n = isoPush(blocked, n, 258) // mkdirat
-            n = isoPush(blocked, n, 84) // rmdir
-            n = isoPush(blocked, n, 90) // chmod
-            n = isoPush(blocked, n, 268) // fchmodat
-            n = isoPush(blocked, n, 92) // chown
-            n = isoPush(blocked, n, 260) // fchownat
-            n = isoPush(blocked, n, 86) // link
-            n = isoPush(blocked, n, 265) // linkat
-            n = isoPush(blocked, n, 88) // symlink
-            n = isoPush(blocked, n, 266) // symlinkat
-        }
+    n = isoAllow(calls, n, 231, 94) // exit_group
+    n = isoAllow(calls, n, 60, 93) // exit
+    n = isoAllow(calls, n, 3, 57) // close
+    if readFiles || netAll || (mask & IsoCapStdin) != 0 {
+        n = isoAllow(calls, n, 0, 63) // read
     }
-    var filter: [64]u64
-    var flen: usize = 0
-    // Verify syscall architecture matches the binary's ABI.
-    filter[flen] = isoBpfStmt(IsoBpfLdWAbs, 4) // offsetof(seccomp_data, arch)
-    flen += 1
-    filter[flen] = isoBpfJump(IsoBpfJmpJeqK, arch, 1, 0)
-    flen += 1
-    filter[flen] = isoBpfStmt(IsoBpfRetK, IsoSeccompRetKillProcess)
-    flen += 1
-    filter[flen] = isoBpfStmt(IsoBpfLdWAbs, 0) // offsetof(seccomp_data, nr)
-    flen += 1
-    for i in 0..n {
-        let jt = (n - i) as u8
-        filter[flen] = isoBpfJump(IsoBpfJmpJeqK, blocked[i], jt, 0)
+    if (mask & IsoCapClockRo) != 0 {
+        n = isoAllow(calls, n, 228, 113) // clock_gettime
+        n = isoAllow(calls, n, 35, 101) // nanosleep
+        n = isoAllow(calls, n, 230, 115) // clock_nanosleep
+    }
+    if (mask & IsoCapRandRo) != 0 {
+        n = isoAllow(calls, n, 318, 278) // getrandom
+    }
+    if readFiles {
+        n = isoAllow(calls, n, 2, 56) // open or openat
+        n = isoAllow(calls, n, 5, 80) // fstat
+        n = isoAllow(calls, n, 8, 62) // lseek
+        n = isoAllow(calls, n, 9, 222) // mmap
+        n = isoAllow(calls, n, 11, 215) // munmap
+        n = isoAllow(calls, n, 17, 67) // pread64
+        n = isoAllow(calls, n, 21, 48) // access or faccessat
+        n = isoAllow(calls, n, 28, 233) // madvise
+        n = isoAllow(calls, n, 89, 78) // readlink or readlinkat
+        n = isoAllow(calls, n, 217, 61) // getdents64
+    }
+    if writeFiles {
+        n = isoAllow(calls, n, 18, 68) // pwrite64
+        n = isoAllow(calls, n, 74, 82) // fsync
+        n = isoAllow(calls, n, 77, 46) // ftruncate
+        n = isoAllow(calls, n, 82, 38) // rename
+        n = isoAllow(calls, n, 83, 34) // mkdir
+        n = isoAllow(calls, n, 84, 35) // rmdir
+        n = isoAllow(calls, n, 87, 35) // unlink
+        n = isoAllow(calls, n, 88, 36) // symlink
+        n = isoAllow(calls, n, 90, 53) // chmod
+    }
+    if netAll {
+        n = isoAllow(calls, n, 7, 73) // poll
+        n = isoAllow(calls, n, 41, 198) // socket
+        n = isoAllow(calls, n, 42, 203) // connect
+        n = isoAllow(calls, n, 44, 206) // sendto
+        n = isoAllow(calls, n, 45, 207) // recvfrom
+        n = isoAllow(calls, n, 48, 210) // shutdown
+        n = isoAllow(calls, n, 49, 200) // bind
+        n = isoAllow(calls, n, 50, 201) // listen
+        n = isoAllow(calls, n, 51, 204) // getsockname
+        n = isoAllow(calls, n, 52, 205) // getpeername
+        n = isoAllow(calls, n, 54, 208) // setsockopt
+        n = isoAllow(calls, n, 55, 209) // getsockopt
+        n = isoAllow(calls, n, 288, 242) // accept4
+    }
+    let arch = if os_arm64() {
+        IsoAuditArchAarch64
+    } else {
+        IsoAuditArchX86_64
+    }
+    var filter: [96]u64
+    filter[0] = isoBpfStmt(IsoBpfLdWAbs, 4)
+    filter[1] = isoBpfJump(IsoBpfJmpJeqK, arch, 1, 0)
+    filter[2] = isoBpfStmt(IsoBpfRetK, IsoSeccompRetKillProcess)
+    filter[3] = isoBpfStmt(IsoBpfLdWAbs, 0)
+    var flen: usize = 4
+    // Only the result pipe and granted outputs can receive writes unless
+    // the child may open its own writable files or sockets.
+    if netAll || writeFiles {
+        n = isoAllow(calls, n, 1, 64)
+    } else {
+        let writeNr: u32 = if os_arm64() {
+            64u32
+        } else {
+            1u32
+        }
+        let start = flen
+        flen += 1
+        filter[flen] = isoBpfStmt(IsoBpfLdWAbs, 16)
+        flen += 1
+        for fd in 1..3 {
+            if (mask & (IsoCapStdin << fd)) != 0 {
+                filter[flen] = isoBpfJump(IsoBpfJmpJeqK, fd as u32, 0, 1)
+                filter[flen + 1] = isoBpfStmt(IsoBpfRetK, IsoSeccompRetAllow)
+                flen += 2
+            }
+        }
+        if result >= 0 {
+            filter[flen] = isoBpfJump(IsoBpfJmpJeqK, result as u32, 0, 1)
+            filter[flen + 1] = isoBpfStmt(IsoBpfRetK, IsoSeccompRetAllow)
+            flen += 2
+        }
+        filter[flen] = isoBpfStmt(IsoBpfRetK, IsoSeccompRetKillProcess)
+        filter[start] = isoBpfJump(IsoBpfJmpJeqK, writeNr, 0, (flen - start) as u8)
         flen += 1
     }
-    filter[flen] = isoBpfStmt(IsoBpfRetK, IsoSeccompRetAllow)
-    flen += 1
+    for i in 0..n {
+        filter[flen] = isoBpfJump(IsoBpfJmpJeqK, calls[i], (n - i) as u8, 0)
+        flen += 1
+    }
     filter[flen] = isoBpfStmt(IsoBpfRetK, IsoSeccompRetKillProcess)
-    flen += 1
-    var prog: [2]u64 = [flen as u64, (&filter[0]) as u64]
+    filter[flen + 1] = isoBpfStmt(IsoBpfRetK, IsoSeccompRetAllow)
+    var prog: [2]u64 = [(flen + 2) as u64, (&filter[0]) as u64]
     return sys(317, IsoSeccompSetModeFilter, 0, (&prog[0]) as usize, 0, 0, 0) == 0
 }
 
 func isolateEnter(mask: u64) -> i64 {
+    return isolateEnterPipe(mask, -1)
+}
+
+func isolateEnterPipe(mask: u64, result: i32) -> i64 {
     if os_darwin() || os_windows() {
         return -38
     }
@@ -211,7 +211,7 @@ func isolateEnter(mask: u64) -> i64 {
     if pid != 0 {
         return pid
     }
-    if !isoInstallFilter(mask) {
+    if !isoInstallFilter(mask, result) {
         isolateFinish(71)
     }
     return 0

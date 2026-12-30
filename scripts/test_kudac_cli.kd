@@ -335,7 +335,7 @@ func beside() uses /proc:exec, /fs:rw, /io/stdout:wo {
     report("wasm32 refuses empty aliases", kuda("build --target=wasm32 alias.kd refused.wasm") != 0, text())
     save("badrecv.kd", "pkg badrecv\nstruct Cell { x: u32, }\nfunc (c: &mut Cell) Set() { c.x = 1u32 }\nfunc Write(c: &Cell) { c.Set() }\n")
     report("wasm32 refuses mutable method on readonly record", kuda("build --target=wasm32 badrecv.kd refused.wasm") != 0, text())
-    save("linktwo/value.kd", "pkg linktwo\nimport std.text\nimport x.web\nimport std.math\nfunc Cos() -> f64 { return math.CosF64(0.0) }\nstruct Entry { used: bool, }\nstruct Table { entries: [2]Entry, }\nfunc (t: &Table) Used(i: usize) -> bool { return t.entries[i].used }\nfunc New() -> Table { var t: Table; t.entries[1].used = true; return t }\nfunc Write(mut out: []mut u8) -> usize { return text.Put(out, 0, b\"Hello\") }\nfunc End(s: []u8) -> usize { return web.Find(s, 0, 33u8) }\n")
+    save("linktwo/value.kd", "pkg linktwo\nimport std.text\nimport std.web\nimport std.math\nfunc Cos() -> f64 { return math.CosF64(0.0) }\nstruct Entry { used: bool, }\nstruct Table { entries: [2]Entry, }\nfunc (t: &Table) Used(i: usize) -> bool { return t.entries[i].used }\nfunc New() -> Table { var t: Table; t.entries[1].used = true; return t }\nfunc Write(mut out: []mut u8) -> usize { return text.Put(out, 0, b\"Hello\") }\nfunc End(s: []u8) -> usize { return web.Find(s, 0, 33u8) }\n")
     save("linkroot/left.kd", "pkg linkroot\nimport linktwo as t\nfunc Check() -> bool { let x = t.New(); var buf: [5]u8; return t.Cos() == 1.0 && x.Used(1) && !x.Used(0) && t.Write(buf[..]) == 5 && buf[0] == 72u8 && t.End(b\"hi!\") == 2 }\n")
     report("wasm32 links imported methods and pure byte helpers", kuda("build --target=wasm32 linkroot helpers.wasm") == 0, text())
     expect("wasm32 runs imported helpers without a host", shell("node -e 'const m=new WebAssembly.Module(require(\"fs\").readFileSync(\"helpers.wasm\"));if(WebAssembly.Module.imports(m).length||new WebAssembly.Instance(m,{}).exports.Check()!==1)process.exit(1)'"), 0, "")
@@ -1089,6 +1089,180 @@ func noCache() uses /proc:exec, /fs:rw, /io/stdout:wo {
     report("check --no-cache finds the error", kuda("check --no-cache wrong.kd") == 1 && str.contains(text(), "KD2002"), text())
 }
 
+// One file of a package: kuda test and kuda verify read the other files of the
+// package too, and report on this file only.
+func oneFile() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let _made = shell("mkdir shop tools both")
+    save("shop/bad.kd", """
+        pkg shop
+
+        func Third(i: Item) -> i32 {
+            return i.price / 0
+        }
+        """)
+    save("shop/cart.kd", """
+        pkg shop
+
+        struct Cart {
+            total: i32,
+        }
+
+        func Add(c: Cart, i: Item) -> i32 {
+            return c.total + i.price
+        }
+
+        test "adds" {
+            assert(Add(Cart.{ total: 1 }, Item.{ price: 2 }) == 3)
+        }
+
+        test "empty" {
+            assert(Cart.{ total: 0 }.total == 0)
+        }
+        """)
+    save("shop/full.kd", """
+        pkg shop
+
+        func Full(n: i32) -> bool {
+            return n >= Most
+        }
+
+        test "full" {
+            assert(Full(3))
+        }
+        """)
+    save("shop/full_test.kd", """
+        pkg shop
+
+        func three() -> i32 {
+            return 3
+        }
+
+        test "two is less" {
+            assert(!Full(2) && Full(three()))
+        }
+        """)
+    save("shop/more_test.kd", """
+        pkg shop
+
+        test "a helper of another test file" {
+            assert(Full(three()))
+        }
+        """)
+    save("shop/types.kd", """
+        pkg shop
+
+        const Most: i32 = 3
+
+        struct Item {
+            price: i32,
+        }
+
+        test "types" {
+            assert(Most == 3)
+        }
+        """)
+    let two = "PASS adds\nPASS empty\ntests=2 passed=2 failed=0\n"
+    expect("kuda test of one file", kuda("test shop/cart.kd"), 0, two)
+    expect("kuda test of one file from its folder", shell("cd shop && \"$0\" test cart.kd"), 0, two)
+    expect("kuda test of a file that uses a constant", kuda("test shop/full.kd"), 0, "PASS full\ntests=1 passed=1 failed=0\n")
+    expect("kuda test of a _test.kd file", kuda("test shop/full_test.kd"), 0, "PASS two is less\ntests=1 passed=1 failed=0\n")
+    expect("kuda test of a file that uses a _test.kd file", kuda("test shop/more_test.kd"), 0, "PASS a helper of another test file\ntests=1 passed=1 failed=0\n")
+    expect("kuda test of the folder", kuda("test shop"), 0, "PASS adds\nPASS empty\nPASS full\nPASS two is less\nPASS a helper of another test file\nPASS types\ntests=6 passed=6 failed=0\n")
+    expect("--fn in one file", kuda("test --fn Add shop/cart.kd"), 0, "selected=1 skipped=1\nPASS adds\ntests=1 passed=1 failed=0\n")
+    expect("--fn with a function of another file", kuda("test --fn Full shop/more_test.kd"), 0, "selected=1 skipped=0\nPASS a helper of another test file\ntests=1 passed=1 failed=0\n")
+    expect("--changed in one file", kuda("test --changed shop/cart.kd"), 0, "selected=2 skipped=0\nPASS adds\nPASS empty\ncreated shop/.kuda/test-digests\ntests=2 passed=2 failed=0\n")
+    expect("--changed in one file, again", kuda("test --changed shop/cart.kd"), 0, "selected=0 skipped=2\ntests=0 passed=0 failed=0\n")
+    let whole = kuda("test --changed shop")
+    report("--changed in the folder after one file", whole == 0 && text().starts_with("selected=4 skipped=2\nPASS full\n"), text())
+    expect("kuda verify of one file", kuda("verify shop/cart.kd"), 0, "verify passed\n")
+    report("kuda verify --json of one file", kuda("verify --json shop/cart.kd") == 0 && text().starts_with("{\"ok\":true,") && text().ends_with("\"codes\":[],\"contracts\":[]}\n"), text())
+    let zero = "shop/bad.kd:4:20: div_non_zero COUNTEREXAMPLE at byte 58\n"
+    expect("kuda verify of the file with the error", kuda("verify shop/bad.kd"), 1, zero)
+    expect("kuda verify of the folder", kuda("verify shop"), 1, zero)
+    report("kuda verify --json of the file with the error", kuda("verify --json shop/bad.kd") == 1 && str.contains(text(), "\"offsets\":[58],\"locations\":[{\"file\":\"shop/bad.kd\",\"offset\":58,\"line\":4,\"column\":20}]"), text())
+    // A protocol can name any function, so this compiles all of them.
+    save("order", "check shop.keep\nargs shop.store n\n0 call.shop.store 1\n1 return 1\n")
+    save("shop/keep.kd", "pkg shop\nfunc keep(n: i64) { store(n) }\n")
+    save("shop/store.kd", "pkg shop\nvar kept: i64\n@noinline\nfunc store(n: i64) { kept = n }\n")
+    expect("--protocol with one file of a package", kuda("verify --protocol order shop/keep.kd"), 0, "verified 1 protocols, 2 transitions, 2 reachable states\nverify passed\n")
+    // @realtime needs the machine code, and that needs the whole package.
+    save("shop/mix.kd", "pkg shop\n@realtime\nfunc Mix(a: f32) -> f32 { return a * Gain }\n")
+    save("shop/gain.kd", "pkg shop\nconst Gain: f32 = 0.5\n@realtime\nfunc Loud(a: f32) -> f32 { return a + Gain }\n")
+    expect("kuda verify of a file with @realtime", kuda("verify shop/mix.kd"), 0, "verify passed\n")
+    save("shop/mix.kd", "pkg shop\n@realtime\nfunc Mix(a: f32) -> f32 uses /io/stdout:wo {\n    println(\"{}\", a * Gain)\n    return a\n}\n")
+    report("kuda verify of a file that breaks @realtime", kuda("verify shop/mix.kd") == 1 && text().starts_with("kuda: build failed (1 errors)\nshop/mix.kd:"), text())
+    // Each file with main is a program of its own, and they share the others.
+    save("tools/one.kd", """
+        pkg main
+
+        func main() -> i32 {
+            return Zero()
+        }
+
+        test "one" {
+            assert(Zero() == 0)
+        }
+        """)
+    save("tools/two.kd", """
+        pkg main
+
+        func main() -> i32 {
+            let zero = 0
+            return zero
+        }
+
+        test "two" {
+            assert(main() == 0)
+        }
+        """)
+    save("tools/shared.kd", """
+        pkg main
+
+        func Zero() -> i32 {
+            return 0
+        }
+        """)
+    save("tools/script.kd", """
+        #!/usr/bin/env -S kuda run
+
+        func Zero() -> i32 {
+            return 9
+        }
+
+        func main() -> i32 {
+            return Zero() - 9
+        }
+
+        test "script" {
+            assert(Zero() == 9)
+        }
+        """)
+    expect("kuda test of a program with a shared file", kuda("test tools/one.kd"), 0, "PASS one\ntests=1 passed=1 failed=0\n")
+    expect("kuda verify of a program with a shared file", kuda("verify tools/one.kd"), 0, "verify passed\n")
+    // A local name is not a use of a sibling, so its error does not count.
+    save("tools/shared.kd", "pkg main\nfunc Zero() -> i32 { return 0 }\nfunc zero() -> i32 { return missing }\n")
+    expect("kuda test of a whole program", kuda("test tools/two.kd"), 0, "PASS two\ntests=1 passed=1 failed=0\n")
+    expect("kuda verify of a whole program", kuda("verify tools/two.kd"), 0, "verify passed\n")
+    expect("kuda test of a script", kuda("test tools/script.kd"), 0, "PASS script\ntests=1 passed=1 failed=0\n")
+    expect("kuda verify of a script", kuda("verify tools/script.kd"), 0, "verify passed\n")
+    // A folder with two packages.
+    save("both/app.kd", "pkg app\nfunc Get(f: Far) -> i32 { return f.x }\n")
+    save("both/far.kd", "pkg far\nstruct Far { x: i32 }\ntest \"far\" { assert(Far.{ x: 1 }.x == 1) }\n")
+    let names = "this folder holds more than one package: app (both/app.kd), far (both/far.kd)"
+    let note = "note: this folder holds more than one package: app (app.kd), far (far.kd). The files of app do not see the others\n"
+    report("a folder with two packages", kuda("test both") == 2 && str.contains(text(), "KD5005 different package; this folder holds more than one package: app (app.kd), far (far.kd)\n") && !str.contains(text(), names), text())
+    report("a name from the other package", kuda("test both/app.kd") == 2 && str.contains(text(), "KD2005") && text().ends_with(note), text())
+    report("kuda verify with a name from the other package", kuda("verify both/app.kd") == 1 && str.contains(text(), "KD2005") && text().ends_with(note), text())
+    report("kuda check --json names both packages", kuda("check --json both") == 1 && str.contains(text(), "\"packages\":["), text())
+    expect("a file of the other package", kuda("test both/far.kd"), 0, "PASS far\ntests=1 passed=1 failed=0\n")
+    let commands: [3]str = ["test", "verify", "explain"]
+    for name in commands {
+        let status = kuda(cat("help ", name))
+        let got = text()
+        report(cat("what a file and a folder mean for kuda ", name), status == 0 && str.contains(got, "\n  <file.kd>    ") && str.contains(got, "\n  <directory>  ") && str.contains(got, "same directory with the same pkg name"), got)
+    }
+}
+
 // The program is kuda. kudac is the name of the library inside it.
 func ownName() uses /proc:exec, /fs:rw, /io/stdout:wo {
     save("syntax.kd", "pkg main\nfunc main( {\n")
@@ -1100,6 +1274,144 @@ func ownName() uses /proc:exec, /fs:rw, /io/stdout:wo {
         report(cat("own name in kuda ", line), status != 0 && got != "" && !str.contains(got, "kudac"), got)
     }
     expect("the first line of a refusal", kuda("check wrong.kd"), 1, "kuda: sema failed (1 errors)\nwrong.kd:2:26: KD2002 at byte 34: undefined name, or @repr type is not an integer\n")
+}
+
+// `kuda merge` keeps the text of a file: its order, its groups, its comments
+// and its empty lines. A side that did not change gives the other side.
+func merging() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let _dirs = shell("mkdir -p merge/app")
+    let base = """
+        #!/usr/bin/env -S kuda run
+
+        // A comment that belongs to no declaration.
+
+        pkg shop
+
+        // The sizes.
+        const (
+            Small = 1 // one
+            // The next is not used.
+            Large = 9
+
+            Other: u8 = 3
+        )
+
+        func Zebra() -> i32 {
+            // Inside.
+            return Small
+        }
+
+
+        // --- Reading ---
+
+        func Apple() uses /fs:ro {}
+
+        struct Box {
+            w: i32,
+        }
+
+        impl Box {
+            func Width(self: &Box) -> i32 {
+                return self.w
+            }
+
+            // Saves the box.
+            func Save(self: &Box) {}
+        }
+
+        // The end.
+
+        """
+    let ours = swapped(swapped(base, "Large = 9", "Large = 9\n    Huge = 99 // new"), "    return Small", "    return Small + 1")
+    let theirs = swapped(swapped(base, "Other: u8 = 3", "Other: u8 = 4"), "// --- Reading ---", "// --- Reading and writing ---\n\nfunc Middle() {}")
+    let both = swapped(swapped(ours, "Other: u8 = 3", "Other: u8 = 4"), "// --- Reading ---", "// --- Reading and writing ---\n\nfunc Middle() {}")
+    save("merge/base.kd", base)
+    save("merge/ours.kd", ours)
+    save("merge/theirs.kd", theirs)
+    save("merge/both.kd", both)
+    expect("merge of three equal files", shell("\"$0\" merge --base merge/base.kd merge/base.kd merge/base.kd | cmp - merge/base.kd"), 0, "")
+    expect("merge of two equal files", shell("\"$0\" merge merge/base.kd merge/base.kd | cmp - merge/base.kd"), 0, "")
+    expect("merge when only theirs changed", shell("\"$0\" merge --base merge/base.kd merge/base.kd merge/theirs.kd | cmp - merge/theirs.kd"), 0, "")
+    expect("merge when only ours changed", shell("\"$0\" merge --base merge/base.kd merge/ours.kd merge/base.kd | cmp - merge/ours.kd"), 0, "")
+    expect("merge keeps order, groups and comments", kuda("merge --base merge/base.kd merge/ours.kd merge/theirs.kd"), 0, both)
+    save("merge/again.kd", swapped(base, "    return Small", "    return Small + 2"))
+    let twice = kuda("merge --base merge/base.kd merge/ours.kd merge/again.kd")
+    report("merge marks a declaration that both changed", twice == 1 && str.contains(text(), "kuda: shop::fn::Zebra is changed on both sides\n") && str.contains(text(), "<<<<<<< ours\nfunc Zebra() -> i32 {\n    // Inside.\n    return Small + 1\n}\n=======\nfunc Zebra() -> i32 {\n    // Inside.\n    return Small + 2\n}\n>>>>>>> theirs\n"), text())
+    // Two instances of a type can have methods of one name.
+    let sizes = "pkg sizes\n\nstruct Box<T> {\n    v: T,\n}\n\nfunc (self: &Box<i32>) Bytes() -> i32 {\n    return 4\n}\n\nfunc (self: &Box<i64>) Bytes() -> i32 {\n    return 8\n}\n"
+    save("merge/sizes.kd", sizes)
+    save("merge/sizes4.kd", swapped(sizes, "return 4", "return 5"))
+    save("merge/sizes8.kd", swapped(sizes, "return 8", "return 9"))
+    expect("merge of methods of two instances", kuda("merge --base merge/sizes.kd merge/sizes4.kd merge/sizes8.kd"), 0, swapped(swapped(sizes, "return 4", "return 5"), "return 8", "return 9"))
+    expect("entity diff of methods of two instances", kuda("entity diff merge/sizes.kd merge/sizes8.kd"), 0, "body_changed sizes::fn::Box.Bytes\n")
+    mergingCapabilities(base)
+    mergingPackage()
+    // The file of the result, and files that are too large.
+    expect("mode of a merged file", shell("umask 022; \"$0\" merge --base merge/base.kd -o merge/m1.kd merge/ours.kd merge/base.kd && stat -c %a merge/m1.kd"), 0, "644\n")
+    expect("mode of a merged file under another umask", shell("umask 077; \"$0\" merge --base merge/base.kd -o merge/m2.kd merge/ours.kd merge/base.kd && stat -c %a merge/m2.kd"), 0, "600\n")
+    expect("mode of a file that a merge replaces", shell("umask 022; cp merge/base.kd merge/m3.kd; chmod 755 merge/m3.kd; \"$0\" merge-driver merge/base.kd merge/m3.kd merge/theirs.kd merge/m3.kd && cmp merge/m3.kd merge/theirs.kd && stat -c %a merge/m3.kd"), 0, "755\n")
+    let _large = shell("{ echo 'pkg large'; yes 'const (A = 1)' | head -n 6000 | awk '{ print \"// The number \" NR \" of a long list of numbers, with a comment.\"; print \"const Number\" NR \" = \" NR }'; } > merge/large.kd")
+    expect("merge of a large file", shell("\"$0\" merge --base merge/large.kd merge/large.kd merge/large.kd | cmp - merge/large.kd"), 0, "")
+    report("entity list of a large file", shell("\"$0\" entity list merge/large.kd | wc -l") == 0 && text() == "6000\n", text())
+    let _huge = shell("{ echo 'pkg huge'; yes '// A comment.' | head -c 1048568; } > merge/huge.kd")
+    expect("merge names the limit of a file", kuda("merge merge/huge.kd merge/huge.kd"), 2, "kuda: merge/huge.kd: found 1048577 bytes, and the limit is 1048576\n")
+    expect("merge names the line of a syntax error", kuda("merge merge/base.kd syntax.kd"), 2, "kuda: syntax.kd: KD1001 syntax error at line 2\n")
+    expect("the driver keeps ours after an error", shell("cp merge/base.kd merge/m4.kd; \"$0\" merge-driver merge/base.kd merge/m4.kd syntax.kd x.kd; echo $?; cmp merge/m4.kd merge/base.kd"), 0, "kuda: syntax.kd: KD1001 syntax error at line 2\nkuda: nothing is merged, and the file holds ours only. Merge it by hand\n2\n")
+}
+
+// A function that gains a capability is a conflict, and the message names what
+// it gains.
+func mergingCapabilities(base: str) uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let wider = swapped(swapped(base, "Apple() uses /fs:ro", "Apple() uses /fs:rw, /net:ctl"), "func Save(self: &Box) {}", "func Save(self: &Box) uses /proc:exec {}")
+    save("merge/wider.kd", wider)
+    save("merge/narrow.kd", swapped(base, "Apple() uses /fs:ro", "Apple()"))
+    let line = "\"$0\" merge --base merge/base.kd merge/base.kd merge/wider.kd 2>&1 >merge/marked.kd; echo $?; grep -c '^[<>]' merge/marked.kd"
+    expect("merge names the capabilities gained", shell(line), 0, "kuda: shop::fn::Apple gains /fs:rw, /net:ctl in theirs\nkuda: shop::impl::Box.Save gains /proc:exec in theirs\n1\n4\n")
+    expect("merge names the side that gains", shell("\"$0\" merge --base merge/base.kd merge/wider.kd merge/base.kd 2>&1 >merge/marked.kd | head -n 1"), 0, "kuda: shop::fn::Apple gains /fs:rw, /net:ctl in ours\n")
+    let json = kuda("merge --json --base merge/base.kd merge/base.kd merge/wider.kd")
+    report("merge --json names the capabilities gained", json == 1 && str.contains(text(), "{\"id\":\"shop::fn::Apple\",\"kind\":\"capability_widening\",\"gained_by_ours\":[],\"gained_by_theirs\":[{\"path\":\"/fs\",\"mode\":\"rw\"},{\"path\":\"/net\",\"mode\":\"ctl\"}]}"), text())
+    expect("merge --allow-cap-widening", shell("\"$0\" merge --allow-cap-widening --base merge/base.kd merge/base.kd merge/wider.kd | cmp - merge/wider.kd"), 0, "")
+    expect("merge takes a side with fewer capabilities", shell("\"$0\" merge --base merge/base.kd merge/base.kd merge/narrow.kd | cmp - merge/narrow.kd"), 0, "")
+    expect("entity diff names the capabilities gained", kuda("entity diff merge/base.kd merge/wider.kd"), 0, """
+        signature_changed shop::fn::Apple
+        capability_widened shop::fn::Apple /fs:rw, /net:ctl
+        signature_changed shop::impl::Box
+        capability_widened shop::impl::Box /proc:exec in Save
+
+        """)
+    expect("entity diff --json names the capabilities gained", kuda("entity diff --json merge/narrow.kd merge/base.kd"), 0, """
+        {"changes":[{"id":"shop::fn::Apple","kind":"signature_changed"},{"id":"shop::fn::Apple","kind":"capability_widened","gained":[{"path":"/fs","mode":"ro"}]}]}
+
+        """)
+}
+
+// `--check` reads the other files of the package.
+func mergingPackage() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let part = "pkg main\n\nfunc main() -> i32 {\n    return helper()\n}\n"
+    save("merge/app/main.kd", part)
+    save("merge/app/helper.kd", "pkg main\n\nfunc helper() -> i32 {\n    return 0\n}\n")
+    save("merge/part.kd", part)
+    save("merge/good.kd", swapped(part, "func main", "// Starts.\nfunc main"))
+    save("merge/wrong.kd", swapped(part, "helper()", "missing()"))
+    expect("merge --check of one file of a package", shell("\"$0\" merge --check --base merge/part.kd -o merge/app/main.kd merge/part.kd merge/good.kd && cmp merge/app/main.kd merge/good.kd"), 0, "")
+    save("merge/app/main.kd", part)
+    let refused = shell("\"$0\" merge --check --base merge/part.kd -o merge/app/main.kd merge/part.kd merge/wrong.kd")
+    report("merge --check names the error and the files", refused == 2 && str.contains(text(), "merge/app/main.kd:4:12: KD2002") && str.contains(text(), "kuda: the package with the merged text of merge/app/main.kd has errors, and nothing is written.") && str.contains(text(), "kuda: it was checked with the other files of its package: merge/app/helper.kd\n"), text())
+    expect("a refused merge writes nothing", shell("cmp merge/app/main.kd merge/part.kd"), 0, "")
+    let _alone = shell("mkdir -p merge/alone; cp merge/part.kd merge/alone/main.kd")
+    let alone = kuda("merge --check merge/alone/main.kd merge/alone/main.kd")
+    report("merge --check says why it reads one file", alone == 2 && str.contains(text(), "KD2002") && str.contains(text(), "kuda: this file was checked alone: no other file of its package is in merge/alone\n"), text())
+}
+
+// The text with the first use of from replaced.
+func swapped(source: str, from: str, to: str) -> str {
+    for i in 0..source.len - from.len + 1 {
+        if str.slice(source, i, i + from.len) == from {
+            return cat(str.slice(source, 0, i), cat(to, str.slice(source, i + from.len, source.len)))
+        }
+    }
+    assert(false)
+    return source
 }
 
 // Manifest capability allowlist (KD4202) checks only transitively imported
@@ -1412,7 +1724,9 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     flags()
     highlighted()
     noCache()
+    oneFile()
     ownName()
+    merging()
     capabilityImports()
     commitHashAndReplace()
     gnuStack()

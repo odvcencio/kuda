@@ -100,6 +100,13 @@ func okRunMode(name: str, mode: str, srcText: str, wantCode: i32, wantOut: str) 
             used = mark
             return
         }
+    } else if mode.starts_with("--seal") {
+        let bargs: [8]str = ["-i", "PATH=", compiler, "build", mode, "-o", bin, src]
+        if run("/usr/bin/env", bargs) != 0 {
+            failCase(name, "sealed build failed", text())
+            used = mark
+            return
+        }
     } else if mode == "default" {
         let bargs: [8]str = ["-i", "PATH=", compiler, "build", "--mir=verify", "-o", bin, src]
         brc = run("/usr/bin/env", bargs)
@@ -170,9 +177,12 @@ func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:w
         return 2
     }
     compiler = os.argv(1)
-    let tmp = os.env("TMPDIR") ?? "/tmp"
-    folder = cat(tmp, "/kudac-rfork-isolate-test")
-    let _mk = fs.mkdir_all(folder)
+    let mk: [3]str = ["-d", "-t", "kudac-rfork.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
     let probeFile = path("probe.txt")
     if !save(probeFile, "ok-data") {
         eprintln("failed to create probe file")
@@ -181,7 +191,7 @@ func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:w
     // 1. rfork(CAP_ISOLATE | CAP_IO_STDOUT) succeeds under MIR and --direct.
     okRunBoth("rfork(CAP_ISOLATE | CAP_IO_STDOUT) prints isolated-ok", """
 pkg main
-func main() -> i32 uses /io/stdout:wo {
+func main() -> i32 uses /proc/fork:ctl, /io/stdout:wo {
     rfork(CAP_ISOLATE | CAP_IO_STDOUT) {
         println("isolated-ok")
     }
@@ -191,7 +201,7 @@ func main() -> i32 uses /io/stdout:wo {
     // 2. Local const mask expression for rfork(CAP_ISOLATE | ...).
     okRunBoth("rfork(local mask with CAP_ISOLATE)", """
 pkg main
-func main() -> i32 uses /io/stdout:wo {
+func main() -> i32 uses /proc/fork:ctl, /io/stdout:wo {
     let m = CAP_ISOLATE | CAP_IO_STDOUT
     rfork(m) {
         println("local-isolated")
@@ -202,7 +212,7 @@ func main() -> i32 uses /io/stdout:wo {
     // 3. Static KD4201 rejection when escalating beyond main uses.
     reject("rfork(CAP_ISOLATE | CAP_NET_RW) without /net fails KD4201", """
 pkg main
-func main() -> i32 uses /io/stdout:wo {
+func main() -> i32 uses /proc/fork:ctl, /io/stdout:wo {
     rfork(CAP_ISOLATE | CAP_NET_RW) {
         println("nope")
     }
@@ -214,7 +224,7 @@ pkg main
 func compute42() -> i32 {
     return 42
 }
-func main() -> i32 uses /io/stdout:wo {
+func main() -> i32 uses /proc/fork:ctl, /io/stdout:wo {
     let _r = os.isolate(CAP_NET_RW, compute42)
     return 0
 }
@@ -225,7 +235,7 @@ pkg main
 func compute42() -> i32 {
     return 42
 }
-func main() -> i32 uses /io/stdout:wo {
+func main() -> i32 uses /proc/fork:ctl, /io/stdout:wo {
     let r = os.isolate(0, compute42)
     println("{}", r)
     return 0
@@ -237,64 +247,163 @@ pkg main
 func neg() -> i32 {
     return -7
 }
-func main() -> i32 uses /io/stdout:wo {
+func main() -> i32 uses /proc/fork:ctl, /io/stdout:wo {
     let r = os.isolate(0, neg)
     println("{}", r)
     return 0
 }
 """, 0, "-7\n")
-    // 6. Live kernel seccomp proof: open blocked with -31 (-SIGSYS).
-    okRunBoth("os.isolate(0, try_open_file) returns -31 (SIGSYS)", """
+    reject("os.isolate requires fork permission", """
 pkg main
-func try_open_file() -> i32 uses /fs:ro {
-    let _r = fs.open_ro("/etc/hosts")
-    return 0
-}
-func main() -> i32 uses /fs:ro, /io/stdout:wo {
-    let r = os.isolate(0, try_open_file)
-    println("{}", r)
-    return 0
-}
-""", 0, "-31\n")
-    // 7. Live kernel seccomp proof: net socket blocked with -31 (-SIGSYS).
-    // Note: net.* itself runs via direct codegen in mir_expr.kd, so verify SIGSYS under both default and --direct.
-    let netSrc = """
+func compute() -> i32 { return 0 }
+func main() { let n = os.isolate(CAP_NONE, compute) }
+""", "KD4201")
+    reject("a forked child cannot access ungranted files", """
 pkg main
-func try_net() -> i32 uses /net/udp:rw {
-    let _r = net.udp_bind("127.0.0.1:0")
+func touch() -> i32 uses /fs:ro {
+    let r = fs.open_ro("probe")
     return 0
 }
-func main() -> i32 uses /net/udp:rw, /io/stdout:wo {
-    let r = os.isolate(0, try_net)
-    println("{}", r)
-    return 0
+func main() uses /proc/fork:ctl, /fs:ro {
+    let n = os.isolate(CAP_NONE, touch)
 }
-"""
-    okRunMode("os.isolate(0, try_net) returns -31 (SIGSYS) [default]", "default", netSrc, 0, "-31\n")
-    okRunMode("os.isolate(0, try_net) returns -31 (SIGSYS) [direct]", "direct", netSrc, 0, "-31\n")
-    // 8. Live kernel seccomp proof: CAP_FS_RO kills unlink with -31 while allowing read.
-    let quotedProbe = cat("\"", cat(probeFile, "\""))
-    let fsRoP1 = cat("pkg main\nfunc try_unlink() -> i32 uses /fs:rw {\n    let _r = fs.unlink_checked(", quotedProbe)
-    let fsRoP2 = cat(")\n    return 0\n}\nfunc try_read_ok() -> i32 uses /fs:ro {\n    let fd = fs.open_ro(", quotedProbe)
-    let fsRoSrc = cat(cat(fsRoP1, fsRoP2), ")\n    if fd.err != 0 {\n        return -1\n    }\n    fs.close(fd.val)\n    return 7\n}\nfunc main() -> i32 uses /fs:rw, /io/stdout:wo {\n    let u = os.isolate(CAP_FS_RO, try_unlink)\n    let r = os.isolate(CAP_FS_RO, try_read_ok)\n    println(\"{} {}\", u, r)\n    return 0\n}\n")
-    okRunBoth("os.isolate(CAP_FS_RO): unlink=-31, read=7", fsRoSrc, 0, "-31 7\n")
-    // 9. rfork(CAP_ISOLATE) where child triggers blocked syscall (fork via nested os.isolate) exits parent fail-closed with 71.
-    okRunBoth("rfork(CAP_ISOLATE) blocked syscall exits fail-closed 71", """
+""", "KD4201")
+    reject("a forked child cannot access ungranted sockets", """
 pkg main
-func inner() -> i32 {
-    return 1
+func send() -> i32 uses /net/udp:rw {
+    let r = net.udp_bind("127.0.0.1:0")
+    return 0
 }
-func main() -> i32 {
-    rfork(CAP_ISOLATE) {
-        let _r = os.isolate(0, inner)
+@budget(threads = 1)
+func main() uses /proc/fork:ctl, /net/udp:rw {
+    let n = os.isolate(CAP_NONE, send)
+}
+""", "KD4201")
+    reject("a narrow network permission cannot grant all sockets", """
+pkg main
+func compute() -> i32 { return 0 }
+@budget(threads = 1)
+func main() uses /proc/fork:ctl, /net:rw {
+    let n = os.isolate(CAP_NET_POLL, compute)
+}
+""", "KD4201")
+    reject("a write-only mask cannot grant read access", """
+pkg main
+func compute() -> i32 { return 0 }
+func main() uses /proc/fork:ctl, /fs:rw {
+    let n = os.isolate(CAP_FS_WO, compute)
+}
+""", "KD4201")
+    reject("read-only isolation refuses a write before forking", """
+pkg main
+func touch() -> i32 uses /fs:rw {
+    fs.unlink("probe")
+    return 0
+}
+func main() uses /proc/fork:ctl, /fs:rw {
+    let n = os.isolate(CAP_FS_RO, touch)
+}
+""", "KD4201")
+    reject("a private helper inherits the child mask", """
+pkg main
+func side() { println("no") }
+func compute() -> i32 { side()
+    return 0 }
+func main() uses /proc/fork:ctl, /io/stdout:wo {
+    let n = os.isolate(CAP_NONE, compute)
+}
+""", "KD4201")
+    reject("isolation needs one thread with the scheduler", """
+pkg main
+func compute() -> i32 { return 1 }
+func main() uses /proc/fork:ctl {
+    par {
+        { let a = 1 }
+        { let b = 2 }
     }
+    let n = os.isolate(0, compute)
+}
+""", "@budget(threads = 1)")
+    reject("a child cannot leave with return", """
+pkg main
+func main() -> i32 uses /proc/fork:ctl {
+    rfork(CAP_ISOLATE) { return 1 }
     return 0
 }
-""", 71, "")
+""", "KD4201")
+    reject("a child cannot leave with break", """
+pkg main
+func main() uses /proc/fork:ctl {
+    for i in 0..2 {
+        rfork(CAP_ISOLATE) { break }
+    }
+}
+""", "KD4201")
+    reject("a child cannot leave with continue", """
+pkg main
+func main() uses /proc/fork:ctl {
+    for i in 0..2 {
+        rfork(CAP_ISOLATE) { continue }
+    }
+}
+""", "KD4201")
+    reject("a child cannot leave with fail", """
+pkg main
+enum Problem { Empty }
+func attempt() -> i32 ! Problem uses /proc/fork:ctl {
+    rfork(CAP_ISOLATE) { fail Problem.Empty }
+    return 0
+}
+func main() -> i32 uses /proc/fork:ctl { return attempt() ?? 1 }
+""", "KD4201")
+    reject("a child cannot propagate an error", """
+pkg main
+enum Problem { Empty }
+func read() -> i32 ! Problem { fail Problem.Empty }
+func attempt() -> i32 ! Problem uses /proc/fork:ctl {
+    rfork(CAP_ISOLATE) { let n = read()? }
+    return 0
+}
+func main() -> i32 uses /proc/fork:ctl { return attempt() ?? 1 }
+""", "KD4201")
+    reject("no constant-time isolation", """
+pkg main
+func compute() -> i32 { return 1 }
+@constant_time
+func sensitive() -> i32 uses /proc/fork:ctl { return os.isolate(0, compute) }
+func main() -> i32 uses /proc/fork:ctl { return sensitive() }
+""", "KD4401")
+    // The kernel may lack Landlock ABI 3. In that case setup must fail
+    // before control reaches the child, with status -(128 + 71).
+    let probeSrc = path("landlock.kd")
+    let probeBin = path("landlock")
+    let probeBuild = ["build", "--seal", "-o", probeBin, probeSrc]
+    var expected = "7"
+    let empty: [0]str = []
+    if !save(probeSrc, "pkg main\nfunc main() {}\n") || run(compiler, probeBuild) != 0 {
+        failCase("probe standalone Landlock", "build failed", text())
+    } else {
+        let status = run(probeBin, empty[..])
+        if status == 71 && str.contains(text(), "seal: cannot deny file writes") {
+            expected = "-199"
+        } else if status != 0 {
+            failCase("probe standalone Landlock", "probe failed", text())
+        }
+    }
+    let quotedProbe = cat("\"", cat(probeFile, "\""))
+    let read = cat("pkg main\nfunc reader() -> i32 uses /fs:ro {\n    let f = fs.open_ro(", quotedProbe)
+    let fsRoPrefix = cat(read, ")\n    if f.err != 0 { return 1 }\n    fs.close(f.val)\n    return 7\n}\nfunc main() -> i32 uses /proc/fork:ctl, /fs:ro {\n    let n = os.isolate(CAP_FS_RO, reader)\n    if n == ")
+    let fsRoSrc = cat(fsRoPrefix, cat(expected, " { return 0 }\n    return 1\n}\n"))
+    okRunBoth("read-only isolation reads or refuses setup", fsRoSrc, 0, "")
+    okRunMode("the seal supports isolation", "--seal=seccomp", """
+pkg main
+func compute() -> i32 { return 42 }
+func main() -> i32 uses /proc/fork:ctl { return os.isolate(CAP_NONE, compute) }
+""", 42, "")
     // 9b. rfork(CAP_ISOLATE) also rejects static capability escalation with KD4201.
     reject("rfork(CAP_ISOLATE) statically denies fs.open_ro with KD4201", """
 pkg main
-func main() -> i32 uses /fs:ro {
+func main() -> i32 uses /proc/fork:ctl, /fs:ro {
     rfork(CAP_ISOLATE) {
         let _r = fs.open_ro("/etc/hosts")
     }
@@ -307,7 +416,7 @@ pkg main
 func compute42() -> i32 {
     return 42
 }
-func main() -> i32 uses /io/stdout:wo {
+func main() -> i32 uses /proc/fork:ctl, /io/stdout:wo {
     let f: func() -> i32 = compute42
     let r = os.isolate(0, f)
     println("{}", r)
@@ -321,7 +430,7 @@ pkg main
 func compute42() -> i32 {
     return 42
 }
-func main() -> i32 uses /io/stdout:wo {
+func main() -> i32 uses /proc/fork:ctl, /io/stdout:wo {
     let r = os.isolate(0, compute42)
     println("{}", r)
     return 0
@@ -347,7 +456,8 @@ func main() -> i32 uses /io/stdout:wo {
     }
     // Clean up probe file & temp dir.
     fs.unlink(probeFile)
-    let _rd = fs.rmdir(folder)
+    let cleanup: [3]str = ["-rf", "--", folder]
+    let _ = run("/bin/rm", cleanup)
     println("rfork-isolate: {} passed, {} failed", passed, failed)
     if failed != 0 {
         return 1

@@ -1022,9 +1022,13 @@ var ppdFnHash: [8192]u32
 
 var ppdLocID: [16384]u64
 
-var ppdLocFnID: [16384]u64
+var ppdLocStart: [16384]u32
 
-var ppdLocLine: [16384]u32
+var ppdLocEnd: [16384]u32
+
+var ppdFrameFn: [65536]u64
+
+var ppdFrameCount: usize
 
 var ppdLocCount: usize
 
@@ -1078,6 +1082,7 @@ func ppdReset() {
     ppdStrCount = 0
     ppdFnCount = 0
     ppdLocCount = 0
+    ppdFrameCount = 0
     ppdSampleLocCount = 0
     ppdSampleCount = 0
     ppdType0 = 0
@@ -1395,7 +1400,7 @@ func ppdParseLocation(data: []u8, start: usize, end: usize) -> bool {
     var id: u64 = 0
     var fnID: u64 = 0
     var lineNum: u64 = 0
-    var hasLine = false
+    let firstFrame = ppdFrameCount
     while p < end {
         var tag: u64 = 0
         if !ppdReadVarint(data, &mut p, end, &mut tag) {
@@ -1413,12 +1418,15 @@ func ppdParseLocation(data: []u8, start: usize, end: usize) -> bool {
                 return false
             }
             let subEnd = p + (n as usize)
-            if !hasLine {
-                if !ppdParseLine(data, p, subEnd, &mut fnID, &mut lineNum) {
-                    return false
-                }
-                hasLine = true
+            if ppdFrameCount == ppdFrameFn.len {
+                return false
             }
+            fnID = 0
+            if !ppdParseLine(data, p, subEnd, &mut fnID, &mut lineNum) {
+                return false
+            }
+            ppdFrameFn[ppdFrameCount] = fnID
+            ppdFrameCount += 1
             p = subEnd
         } else if !ppdSkipField(data, &mut p, end, wire) {
             return false
@@ -1428,8 +1436,8 @@ func ppdParseLocation(data: []u8, start: usize, end: usize) -> bool {
         if ppdLocCount < PpdMaxLoc {
             let idx = ppdLocCount
             ppdLocID[idx] = id
-            ppdLocFnID[idx] = fnID
-            ppdLocLine[idx] = lineNum as u32
+            ppdLocStart[idx] = firstFrame as u32
+            ppdLocEnd[idx] = ppdFrameCount as u32
             ppdLocInsert(id, idx)
             ppdLocCount += 1
         } else {
@@ -1687,11 +1695,34 @@ func ppdFmtValue(mut buf: []mut u8, val: i64, isNanos: bool) -> str {
     return buf[0..w.len + 2].as_str()
 }
 
+// Rounded num * 10000 / den without overflowing on long profiles.
+// Each remainder is below den, and den is at most the largest signed i64.
+func ppdBasisPoints(num: u64, den: u64) -> u64 {
+    var q = num / den
+    var rem = num % den
+    for i in 0..4 {
+        let digit = rem
+        rem = 0
+        q *= 10u64
+        for j in 0..10 {
+            rem += digit
+            if rem >= den {
+                rem -= den
+                q += 1u64
+            }
+        }
+    }
+    if rem >= den - rem {
+        q += 1u64
+    }
+    return q
+}
+
 func ppdFmtPct(mut buf: []mut u8, num: i64, den: i64) -> str {
     if den <= 0 || num <= 0 {
         return "0.00%"
     }
-    let bp = ((num as u64) * 10000u64 + (den as u64) / 2u64) / (den as u64)
+    let bp = ppdBasisPoints(num as u64, den as u64)
     return ppdFmtDec2(buf, bp / 100u64, bp % 100u64, "%")
 }
 
@@ -1700,7 +1731,7 @@ func ppdPrintPctJson(num: i64, den: i64) uses /io/stdout:wo {
         print("0.00")
         return
     }
-    let bp = ((num as u64) * 10000u64 + (den as u64) / 2u64) / (den as u64)
+    let bp = ppdBasisPoints(num as u64, den as u64)
     let whole = bp / 100u64
     let frac = bp % 100u64
     if frac < 10u64 {
@@ -1863,6 +1894,10 @@ func pprofCommand(cmd: usize) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
         if useVal1 && ppdSampleHas1[s] {
             val = ppdSampleVal1[s]
         }
+        if samp < 0 || val < 0 || samp > 9223372036854775807 - totalSamples || val > 9223372036854775807 - totalVal {
+            eprintln("kuda pprof: negative sample or total outside the signed 64-bit range")
+            return 2
+        }
         totalSamples += samp
         totalVal += val
         gen += 1
@@ -1875,19 +1910,23 @@ func pprofCommand(cmd: usize) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
             if lidx == PpdMaxLoc {
                 continue
             }
-            let fidx = ppdFnLookup(ppdLocFnID[lidx])
-            if fidx == PpdMaxFn {
-                continue
-            }
-            if !leafDone {
-                ppdFlatVal[fidx] += val
-                ppdFlatSamp[fidx] += samp
-                leafDone = true
-            }
-            if ppdSeenGen[fidx] != gen {
-                ppdSeenGen[fidx] = gen
-                ppdCumVal[fidx] += val
-                ppdCumSamp[fidx] += samp
+            // A location lists the innermost inline frame first. Charge flat time
+            // once, cumulative time once per distinct function in the sample.
+            for frame in (ppdLocStart[lidx] as usize)..(ppdLocEnd[lidx] as usize) {
+                let fidx = ppdFnLookup(ppdFrameFn[frame])
+                if fidx == PpdMaxFn {
+                    continue
+                }
+                if !leafDone {
+                    ppdFlatVal[fidx] += val
+                    ppdFlatSamp[fidx] += samp
+                    leafDone = true
+                }
+                if ppdSeenGen[fidx] != gen {
+                    ppdSeenGen[fidx] = gen
+                    ppdCumVal[fidx] += val
+                    ppdCumSamp[fidx] += samp
+                }
             }
         }
     }

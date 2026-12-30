@@ -1,0 +1,250 @@
+#!/usr/bin/env -S kuda run
+
+// Verifies KD7001 coarse /gpu boundary lint checks and Selena modelMatrix worldPos transform.
+var outBuf: [262144]u8
+
+var outLen: usize = 0
+
+var passed: usize = 0
+
+var failed: usize = 0
+
+func report(name: str, ok: bool, detail: str) uses /io/stdout:wo, /io/stderr:wo {
+    if ok {
+        passed += 1
+        println("PASS {}", name)
+    } else {
+        failed += 1
+        eprintln("FAIL {}: {}", name, detail)
+    }
+}
+
+func run(bin: str, args: []str, input: []u8) -> i32 uses /proc:exec {
+    outLen = 0
+    let r = proc.run(bin, args, input, outBuf, &mut outLen, 20000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return outBuf[0..outLen].as_str()
+}
+
+func writeFile(path: str, data: str) -> bool uses /fs:rw {
+    let w = fs.write_file(path, data.bytes())
+    return w.err == 0 && w.val == data.len
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var bin = "/tmp/kuda-w1-s2"
+    if os.argc() >= 2 {
+        bin = os.argv(1)
+    }
+    let tmpDir = "/tmp/b4_kd7001_lint_test"
+    fs.mkdir_all(tmpDir)
+    // 1. gpu.dispatch(...) inside a loop -> KD7001
+    let badDispatch = "/tmp/b4_kd7001_lint_test/bad_dispatch.kd"
+    let _w1 = writeFile(badDispatch, "pkg main\nfunc run(n: usize) uses /gpu:rw {\n    for i in 0..n {\n        gpu.dispatch(i)\n    }\n}\n")
+    let a1: [2]str = ["lint", badDispatch]
+    let rc1 = run(bin, a1, b"")
+    report("gpu.dispatch inside loop emits KD7001", rc1 == 1 && str.contains(text(), "KD7001"), text())
+    // 2. selena.SubmitGraph(...) inside a loop -> KD7001
+    let badSubmit = "/tmp/b4_kd7001_lint_test/bad_submit.kd"
+    let _w2 = writeFile(badSubmit, "pkg main\nfunc run(n: usize) uses /gpu:rw {\n    for i in 0..n {\n        selena.SubmitGraph(i)\n    }\n}\n")
+    let a2: [2]str = ["lint", badSubmit]
+    let rc2 = run(bin, a2, b"")
+    report("selena.SubmitGraph inside loop emits KD7001", rc2 == 1 && str.contains(text(), "KD7001"), text())
+    // 3. Local helper carrying uses /gpu:rw called inside a loop -> KD7001
+    let badHelper = "/tmp/b4_kd7001_lint_test/bad_helper.kd"
+    let _w3 = writeFile(badHelper, "pkg main\nfunc submitOne(x: usize) uses /gpu:rw {\n    let _ = x\n}\nfunc run(n: usize) {\n    for i in 0..n {\n        submitOne(i)\n    }\n}\n")
+    let a3: [2]str = ["lint", badHelper]
+    let rc3 = run(bin, a3, b"")
+    report("local uses /gpu:rw helper inside loop emits KD7001", rc3 == 1 && str.contains(text(), "KD7001"), text())
+    // 4. Single coarse selena.SubmitGraph(...) outside a loop -> zero KD7001
+    let goodCoarse = "/tmp/b4_kd7001_lint_test/good_coarse.kd"
+    let _w4 = writeFile(goodCoarse, "pkg main\nfunc run(x: usize) uses /gpu:rw {\n    selena.SubmitGraph(x)\n}\n")
+    let a4: [2]str = ["lint", goodCoarse]
+    let rc4 = run(bin, a4, b"")
+    report("coarse selena.SubmitGraph outside loop has zero KD7001", rc4 == 0 && !str.contains(text(), "KD7001"), text())
+    // 5. Real repository examples: live.kd & dispatch/main.kd -> zero KD7001
+    let a5: [2]str = ["lint", "examples/selena/metal/live.kd"]
+    let rc5 = run(bin, a5, b"")
+    report("examples/selena/metal/live.kd has zero KD7001", rc5 == 0 && !str.contains(text(), "KD7001"), text())
+    let a6: [2]str = ["lint", "examples/selena/dispatch/main.kd"]
+    let rc6 = run(bin, a6, b"")
+    report("examples/selena/dispatch/main.kd has zero KD7001", rc6 == 0 && !str.contains(text(), "KD7001"), text())
+    // 6. Existing p9.* regression check inside /gpu-only loop -> KD7001
+    let badP9 = "/tmp/b4_kd7001_lint_test/bad_p9.kd"
+    let _w7 = writeFile(badP9, "pkg main\nfunc run(n: usize) uses /gpu:rw {\n    for i in 0..n {\n        p9.write(i)\n    }\n}\n")
+    let a7: [2]str = ["lint", badP9]
+    let rc7 = run(bin, a7, b"")
+    report("p9.write inside /gpu-only loop still emits KD7001", rc7 == 1 && str.contains(text(), "KD7001"), text())
+    // 7. M26: nested selena.SubmitGraph inside PollGraphWindow frame loop -> KD7001
+    let nestedSubmit = "/tmp/b4_kd7001_lint_test/nested_submit.kd"
+    let _wn1 = writeFile(nestedSubmit, "pkg main\nfunc run(d: usize, s: usize, n: usize) uses /gpu:rw, /window:rw {\n    while true {\n        let _ = selena.PollGraphWindow(d)\n        for i in 0..n {\n            selena.SubmitGraph(s)\n        }\n    }\n}\n")
+    let an1: [2]str = ["lint", nestedSubmit]
+    let rcn1 = run(bin, an1, b"")
+    report("nested SubmitGraph inside PollGraphWindow loop emits KD7001", rcn1 == 1 && str.contains(text(), "KD7001"), text())
+    // 8. M26: unrelated SubmitGraph loop in same fn as PollGraphWindow loop -> KD7001
+    let siblingSubmit = "/tmp/b4_kd7001_lint_test/sibling_submit.kd"
+    let _wn2 = writeFile(siblingSubmit, "pkg main\nfunc run(d: usize, s: usize, n: usize) uses /gpu:rw, /window:rw {\n    while true {\n        let _ = selena.PollGraphWindow(d)\n        break\n    }\n    for i in 0..n {\n        selena.SubmitGraph(s)\n    }\n}\n")
+    let an2: [2]str = ["lint", siblingSubmit]
+    let rcn2 = run(bin, an2, b"")
+    report("unrelated SubmitGraph loop beside PollGraphWindow loop emits KD7001", rcn2 == 1 && str.contains(text(), "KD7001"), text())
+    // 9. M26: unrelated identifier named perFrame does NOT exempt loop submit -> KD7001
+    let perFrameId = "/tmp/b4_kd7001_lint_test/per_frame.kd"
+    let _wn3 = writeFile(perFrameId, "pkg main\nfunc run(s: usize, n: usize) uses /gpu:rw {\n    let perFrame = 1\n    for i in 0..n {\n        let _ = perFrame\n        selena.SubmitGraph(s)\n    }\n}\n")
+    let an3: [2]str = ["lint", perFrameId]
+    let rcn3 = run(bin, an3, b"")
+    report("perFrame identifier does not exempt SubmitGraph loop", rcn3 == 1 && str.contains(text(), "KD7001"), text())
+    // 10. M26: gpu.dispatch inside PollGraphWindow frame loop -> KD7001
+    let dispatchInPoll = "/tmp/b4_kd7001_lint_test/dispatch_in_poll.kd"
+    let _wn4 = writeFile(dispatchInPoll, "pkg main\nfunc run(d: usize) uses /gpu:rw, /window:rw {\n    while true {\n        let _ = selena.PollGraphWindow(d)\n        gpu.dispatch(d)\n    }\n}\n")
+    let an4: [2]str = ["lint", dispatchInPoll]
+    let rcn4 = run(bin, an4, b"")
+    report("gpu.dispatch inside PollGraphWindow loop emits KD7001", rcn4 == 1 && str.contains(text(), "KD7001"), text())
+    // 11. M26: outer PollGraphWindow + direct SubmitGraph (no nested submit) -> zero KD7001
+    let goodFrame = "/tmp/b4_kd7001_lint_test/good_frame.kd"
+    let _wn5 = writeFile(goodFrame, "pkg main\nfunc run(d: usize, s: usize) uses /gpu:rw, /window:rw {\n    while true {\n        let _ = selena.PollGraphWindow(d)\n        selena.SubmitGraph(s)\n    }\n}\n")
+    let an5: [2]str = ["lint", goodFrame]
+    let rcn5 = run(bin, an5, b"")
+    report("outer PollGraphWindow + SubmitGraph loop has zero KD7001", rcn5 == 0 && !str.contains(text(), "KD7001"), text())
+    // 12. M27: gpu.graphStats inside loop MUST NOT emit KD7001
+    let graphStats = "/tmp/b4_kd7001_lint_test/graph_stats.kd"
+    let _wn6 = writeFile(graphStats, "pkg main\nfunc run(n: usize) uses /gpu:rw {\n    for i in 0..n {\n        let _ = gpu.graphStats(i)\n    }\n}\n")
+    let an6: [2]str = ["lint", graphStats]
+    let rcn6 = run(bin, an6, b"")
+    report("gpu.graphStats inside loop has zero KD7001", rcn6 == 0 && !str.contains(text(), "KD7001"), text())
+    // 13. M27: p9.read on non-/gpu handle inside /gpu loop MUST NOT emit KD7001
+    let p9NonGpu = "/tmp/b4_kd7001_lint_test/p9_nongpu.kd"
+    let _wn7 = writeFile(p9NonGpu, "pkg main\nfunc run(n: usize) uses /gpu:rw {\n    let fd = p9.open(\"/fs/data\")\n    for i in 0..n {\n        let _ = p9.read(fd, i)\n    }\n}\n")
+    let an7: [2]str = ["lint", p9NonGpu]
+    let rcn7 = run(bin, an7, b"")
+    report("p9.read on /fs handle inside /gpu loop has zero KD7001", rcn7 == 0 && !str.contains(text(), "KD7001"), text())
+    // 14. M27: p9.read on unbound handle with multiple caps MUST NOT emit KD7001
+    let p9MultiCap = "/tmp/b4_kd7001_lint_test/p9_multicap.kd"
+    let _wn8 = writeFile(p9MultiCap, "pkg main\nfunc run(fd: i32, n: usize) uses /gpu:rw, /fs:rw {\n    for i in 0..n {\n        let _ = p9.read(fd, i)\n    }\n}\n")
+    let an8: [2]str = ["lint", p9MultiCap]
+    let rcn8 = run(bin, an8, b"")
+    report("p9.read on unbound handle with /gpu+/fs has zero KD7001", rcn8 == 0 && !str.contains(text(), "KD7001"), text())
+    // 15. M27: p9.write on /gpu-opened handle with multiple caps -> KD7001
+    let p9GpuHandle = "/tmp/b4_kd7001_lint_test/p9_gpu_handle.kd"
+    let _wn9 = writeFile(p9GpuHandle, "pkg main\nfunc run(n: usize) uses /gpu:rw, /fs:rw {\n    let fd = p9.open(\"/gpu/cmd\")\n    for i in 0..n {\n        p9.write(fd, i)\n    }\n}\n")
+    let an9: [2]str = ["lint", p9GpuHandle]
+    let rcn9 = run(bin, an9, b"")
+    report("p9.write on /gpu handle with /gpu+/fs emits KD7001", rcn9 == 1 && str.contains(text(), "KD7001"), text())
+    // 16. M27: 2-hop helper wrapping a submitter called in a loop -> KD7001
+    let twoHop = "/tmp/b4_kd7001_lint_test/two_hop.kd"
+    let _wn10 = writeFile(twoHop, "pkg main\nfunc leafSubmit(x: usize) {\n    selena.RenderGraph(x)\n}\nfunc midWrap(x: usize) {\n    leafSubmit(x)\n}\nfunc topWrap(x: usize) {\n    midWrap(x)\n}\nfunc run(n: usize) {\n    for i in 0..n {\n        topWrap(i)\n    }\n}\n")
+    let an10: [2]str = ["lint", twoHop]
+    let rcn10 = run(bin, an10, b"")
+    report("multi-hop helper wrapping submitter in loop emits KD7001", rcn10 == 1 && str.contains(text(), "KD7001"), text())
+    // 17. M27: import aliases (sel.SubmitGraph flagged, g.graphStats clean)
+    let aliasBad = "/tmp/b4_kd7001_lint_test/alias_bad.kd"
+    let _wn11 = writeFile(aliasBad, "pkg main\nimport std.selena as sel\nfunc run(s: usize, n: usize) uses /gpu:rw {\n    for i in 0..n {\n        sel.SubmitGraph(s)\n    }\n}\n")
+    let an11: [2]str = ["lint", aliasBad]
+    let rcn11 = run(bin, an11, b"")
+    report("import alias sel.SubmitGraph in loop emits KD7001", rcn11 == 1 && str.contains(text(), "KD7001"), text())
+    let aliasGood = "/tmp/b4_kd7001_lint_test/alias_good.kd"
+    let _wn12 = writeFile(aliasGood, "pkg main\nimport std.gpu as g\nfunc run(n: usize) uses /gpu:rw {\n    for i in 0..n {\n        let _ = g.graphStats(i)\n    }\n}\n")
+    let an12: [2]str = ["lint", aliasGood]
+    let rcn12 = run(bin, an12, b"")
+    report("import alias g.graphStats in loop has zero KD7001", rcn12 == 0 && !str.contains(text(), "KD7001"), text())
+    // 18. M27: import alias shadowing gpu with non-GPU package -> zero KD7001
+    let aliasShadow = "/tmp/b4_kd7001_lint_test/alias_shadow.kd"
+    let _wn13 = writeFile(aliasShadow, "pkg main\nimport other.fake as gpu\nfunc run(n: usize) {\n    for i in 0..n {\n        gpu.dispatch(i)\n    }\n}\n")
+    let an13: [2]str = ["lint", aliasShadow]
+    let rcn13 = run(bin, an13, b"")
+    report("shadowed non-GPU import alias gpu.dispatch has zero KD7001", rcn13 == 0 && !str.contains(text(), "KD7001"), text())
+    // 19. M27: same-file impl method wrapping submitter called in loop -> KD7001
+    let implSubmit = "/tmp/b4_kd7001_lint_test/impl_submit.kd"
+    let _wn14 = writeFile(implSubmit, "pkg main\nstruct Renderer {}\nimpl Renderer {\n    func submit(x: usize) {\n        gpu.dispatch(x)\n    }\n}\nfunc run(n: usize) {\n    for i in 0..n {\n        Renderer.submit(i)\n    }\n}\n")
+    let an14: [2]str = ["lint", implSubmit]
+    let rcn14 = run(bin, an14, b"")
+    report("impl method GPU submitter called in loop emits KD7001", rcn14 == 1 && str.contains(text(), "KD7001"), text())
+    // 20. M26+M27: aliased PollGraphWindow + SubmitGraph outer loop clean, nested SubmitGraph flagged
+    let aliasPollNested = "/tmp/b4_kd7001_lint_test/alias_poll_nested.kd"
+    let _wn15 = writeFile(aliasPollNested, "pkg main\nimport std.selena as sel\nfunc run(d: usize, s: usize, n: usize) uses /gpu:rw, /window:rw {\n    while true {\n        let _ = sel.PollGraphWindow(d)\n        for i in 0..n {\n            sel.SubmitGraph(s)\n        }\n    }\n}\n")
+    let an15: [2]str = ["lint", aliasPollNested]
+    let rcn15 = run(bin, an15, b"")
+    report("aliased nested SubmitGraph inside PollGraphWindow loop emits KD7001", rcn15 == 1 && str.contains(text(), "KD7001"), text())
+    // 21. Selena mesh shader WITH param modelMatrix: mat4 transforms worldPos in WGSL and MSL + reflection
+    let withModel = "/tmp/b4_kd7001_lint_test/with_model.sel"
+    let _w8 = writeFile(withModel, "material WithModel kind mesh {\n    param modelMatrix: mat4;\n    surface(geo) -> color {\n        return geo.worldPos;\n    }\n}\n")
+    let sw1: [3]str = ["selena", "--wgsl", withModel]
+    let rsw1 = run(bin, sw1, b"")
+    report("selena WGSL with modelMatrix transforms worldPos", rsw1 == 0 && str.contains(text(), "out.worldPos = (u.modelMatrix * vec4f(input.position, 1.0)).xyz;") && !str.contains(text(), "out.worldPos = input.position;"), text())
+    let sm1: [3]str = ["selena", "--metal", withModel]
+    let rsm1 = run(bin, sm1, b"")
+    report("selena MSL with modelMatrix transforms worldPos", rsm1 == 0 && str.contains(text(), "out.worldPos = (u.modelMatrix * float4(input.position, 1.0f)).xyz;") && !str.contains(text(), "out.worldPos = input.position;"), text())
+    let sp1: [3]str = ["selena", "--plan", withModel]
+    let rsp1 = run(bin, sp1, b"")
+    report("selena plan with modelMatrix reflects 176-byte block and offset 112", rsp1 == 0 && str.contains(text(), "\"uniformBlock\":{\"size\":176,") && str.contains(text(), "\"name\":\"mvp\",\"type\":\"mat4\",\"offset\":0,\"size\":64") && str.contains(text(), "\"name\":\"normalMatrix\",\"type\":\"mat3\",\"offset\":64,\"size\":48") && str.contains(text(), "\"name\":\"modelMatrix\",\"type\":\"mat4\",\"offset\":112,\"size\":64"), text())
+    // 22. Selena incompatible modelMatrix declarations rejected explicitly
+    let badModelVec4 = "/tmp/b4_kd7001_lint_test/bad_model_vec4.sel"
+    let _wm1 = writeFile(badModelVec4, "material BadModel kind mesh {\n    param modelMatrix: vec4;\n    surface(geo) -> color {\n        return geo.worldPos;\n    }\n}\n")
+    let smBad1: [3]str = ["selena", "--wgsl", badModelVec4]
+    let rsmBad1 = run(bin, smBad1, b"")
+    report("selena rejects param modelMatrix: vec4", rsmBad1 != 0 && str.contains(text(), "modelMatrix"), text())
+    let badModelArr = "/tmp/b4_kd7001_lint_test/bad_model_arr.sel"
+    let _wm2 = writeFile(badModelArr, "material BadModelArr kind mesh {\n    param modelMatrix: array<vec4, 2>;\n    surface(geo) -> color {\n        return geo.worldPos;\n    }\n}\n")
+    let smBad2: [3]str = ["selena", "--wgsl", badModelArr]
+    let rsmBad2 = run(bin, smBad2, b"")
+    report("selena rejects array modelMatrix", rsmBad2 != 0 && str.contains(text(), "modelMatrix"), text())
+    let badModelTex = "/tmp/b4_kd7001_lint_test/bad_model_tex.sel"
+    let _wm3 = writeFile(badModelTex, "material BadModelTex kind mesh {\n    param modelMatrix: texture2d;\n    surface(geo) -> color {\n        return geo.worldPos;\n    }\n}\n")
+    let smBad3: [3]str = ["selena", "--wgsl", badModelTex]
+    let rsmBad3 = run(bin, smBad3, b"")
+    report("selena rejects texture2d modelMatrix", rsmBad3 != 0 && str.contains(text(), "modelMatrix"), text())
+    let badModelVar = "/tmp/b4_kd7001_lint_test/bad_model_var.sel"
+    let _wm4 = writeFile(badModelVar, "material BadModelVar kind mesh {\n    vertex(geo) -> vec4 {\n        modelMatrix = vec3(0.0);\n        return u.mvp * vec4(geo.position, 1.0);\n    }\n    varying modelMatrix: vec3;\n    surface(geo) -> color {\n        return geo.modelMatrix;\n    }\n}\n")
+    let smBad4: [3]str = ["selena", "--wgsl", badModelVar]
+    let rsmBad4 = run(bin, smBad4, b"")
+    report("selena rejects varying modelMatrix", rsmBad4 != 0 && str.contains(text(), "modelMatrix"), text())
+    // 23. Selena mesh shader WITHOUT modelMatrix keeps unchanged 112-byte transform block
+    let noModel = "/tmp/b4_kd7001_lint_test/no_model.sel"
+    let _w9 = writeFile(noModel, "material NoModel kind mesh {\n    surface(geo) -> color {\n        return geo.worldPos;\n    }\n}\n")
+    let sw2: [3]str = ["selena", "--wgsl", noModel]
+    let rsw2 = run(bin, sw2, b"")
+    report("selena WGSL without modelMatrix keeps identity default", rsw2 == 0 && str.contains(text(), "out.worldPos = input.position;"), text())
+    let sm2: [3]str = ["selena", "--metal", noModel]
+    let rsm2 = run(bin, sm2, b"")
+    report("selena MSL without modelMatrix keeps identity default", rsm2 == 0 && str.contains(text(), "out.worldPos = input.position;"), text())
+    let sp2: [3]str = ["selena", "--plan", noModel]
+    let rsp2 = run(bin, sp2, b"")
+    report("selena plan without modelMatrix preserves 112-byte transform block", rsp2 == 0 && str.contains(text(), "\"uniformBlock\":{\"size\":112,") && str.contains(text(), "\"name\":\"mvp\",\"type\":\"mat4\",\"offset\":0,\"size\":64") && str.contains(text(), "\"name\":\"normalMatrix\",\"type\":\"mat3\",\"offset\":64,\"size\":48"), text())
+    fs.unlink(badDispatch)
+    fs.unlink(badSubmit)
+    fs.unlink(badHelper)
+    fs.unlink(goodCoarse)
+    fs.unlink(badP9)
+    fs.unlink(nestedSubmit)
+    fs.unlink(siblingSubmit)
+    fs.unlink(perFrameId)
+    fs.unlink(dispatchInPoll)
+    fs.unlink(goodFrame)
+    fs.unlink(graphStats)
+    fs.unlink(p9NonGpu)
+    fs.unlink(p9MultiCap)
+    fs.unlink(p9GpuHandle)
+    fs.unlink(twoHop)
+    fs.unlink(aliasBad)
+    fs.unlink(aliasGood)
+    fs.unlink(aliasShadow)
+    fs.unlink(implSubmit)
+    fs.unlink(aliasPollNested)
+    fs.unlink(withModel)
+    fs.unlink(badModelVec4)
+    fs.unlink(badModelArr)
+    fs.unlink(badModelTex)
+    fs.unlink(badModelVar)
+    fs.unlink(noModel)
+    fs.rmdir(tmpDir)
+    println("kd7001 lint tests: passed={} failed={}", passed, failed)
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}

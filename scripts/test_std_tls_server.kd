@@ -1,0 +1,780 @@
+// End-to-end verification suite for Wave 4 (Proving Ground 1):
+// - ec.PublicKey + ec.SignDeterministic + ec.EncodeDerSig + ec.Verify
+// - x509.MakeSelfSignedP256 + x509.DerToPem verified by x509.Parse & x509.CheckSignature & x509.Verify
+// - Live loopback Hybrid PQ X25519MLKEM768 (0x11EC) TLS 1.3 between tls.ConnectHybrid and tls.Accept
+// - Live loopback Keyless Factotum Hybrid PQ TLS 1.3:
+//   AcceptBegin -> factotum.ClientSignP256 over AF_UNIX -> AcceptComplete
+//   (TLS server never holds the P-256 private key!)
+pkg main
+
+import (
+    std.aead
+    std.crypto
+    std.ec
+    std.factotum as ft
+    std.tls
+    std.x25519
+    std.x509
+)
+
+var g_priv_p256: [32]u8
+
+var g_cert_der: [2048]u8
+
+var g_cert_der_len: usize
+
+var g_cert_pem: [4096]u8
+
+var g_cert_pem_len: usize
+
+var g_srv_conn: tls.Conn
+
+var g_cli_conn: tls.Conn
+
+var g_srv_port: i64
+
+var g_srv_ready: i64
+
+var g_ft_ready: i64
+
+var g_ft_done: i64
+
+// The time of this run, in seconds since 1970. The handshake compares the
+// certificates with the real clock, so their dates must follow it.
+var g_now: i64
+
+var g_alpn_srv_offer: [64]u8
+
+var g_alpn_srv_offer_len: usize
+
+var g_alpn_cli_offer: [64]u8
+
+var g_alpn_cli_offer_len: usize
+
+var g_alpn_expected: [32]u8
+
+var g_alpn_expected_len: usize
+
+func appendBytes(mut dst: []mut u8, off: usize, src: []u8) -> usize {
+    for i in 0..src.len {
+        dst[off + i] = src[i]
+    }
+    return off + src.len
+}
+
+func appendUint(mut dst: []mut u8, off: usize, val: usize) -> usize {
+    var tmp: [24]u8
+    var p: usize = 24
+    var x = val
+    while true {
+        p -= 1
+        tmp[p] = (48 + (x % 10)) as u8
+        x /= 10
+        if x == 0 {
+            break
+        }
+    }
+    return appendBytes(dst, off, tmp[p..24])
+}
+
+func formatLocalAddr(port: u16, mut out: []mut u8) -> str {
+    var n = appendBytes(out, 0, b"127.0.0.1:")
+    n = appendUint(out, n, port as usize)
+    return out[0..n].as_str()
+}
+
+func makeSockPath(mut buf: []mut u8) -> str {
+    var n = appendBytes(buf, 0, b"/tmp/kuda-tls-ft-")
+    n = appendUint(buf, n, os.pid())
+    n = appendBytes(buf, n, b".sock")
+    return buf[0..n].as_str()
+}
+
+func testEcAndX509() -> void ! x509.CertErr uses /io/stdout:wo {
+    // Non-zero valid P-256 private scalar.
+    for i in 0..32 {
+        g_priv_p256[i] = (i + 0x11) as u8
+    }
+    // Reject zero and out-of-range scalars.
+    var zero_sk: [32]u8
+    var pub65: [65]u8
+    assert(!ec.PublicKey(ec.Curve.P256, zero_sk[..], pub65[..]))
+    assert(!ec.PublicKey(ec.Curve.P256, ec.P256_N, pub65[..]))
+    // Valid key derivation & curve check.
+    assert(ec.PublicKey(ec.Curve.P256, g_priv_p256[..], pub65[..]))
+    assert(pub65[0] == 4u8 && ec.ValidKey(ec.Curve.P256, pub65[..]))
+    // Deterministic RFC 6979 sign + verify round-trip.
+    var hash: [32]u8
+    assert(crypto.Sha256Into(b"kuda-wave4-ecdsa-p256-test", hash[..]))
+    var r1: [32]u8
+    var s1: [32]u8
+    var r2: [32]u8
+    var s2: [32]u8
+    assert(ec.SignDeterministic(ec.Curve.P256, g_priv_p256[..], hash[..], r1[..], s1[..]))
+    assert(ec.SignDeterministic(ec.Curve.P256, g_priv_p256[..], hash[..], r2[..], s2[..]))
+    assert(r1[..] == r2[..] && s1[..] == s2[..])
+    assert(ec.Verify(ec.Curve.P256, pub65[..], hash[..], r1[..], s1[..]))
+    // Flip a byte in hash -> must fail.
+    hash[0] ^= 0x01u8
+    assert(!ec.Verify(ec.Curve.P256, pub65[..], hash[..], r1[..], s1[..]))
+    hash[0] ^= 0x01u8
+    // EncodeDerSig canonical DER check.
+    var der_sig: [80]u8
+    let der_sig_len = ec.EncodeDerSig(r1[..], s1[..], der_sig[..])
+    assert(der_sig_len >= 68 && der_sig_len <= 72 && der_sig[0] == 0x30u8)
+    println("PASS ec_p256_sign_and_der")
+    // Self-signed X.509 v3 certificate generation & full verification.
+    let not_before = g_now - 86400
+    let not_after = g_now + 86400 * 365
+    g_cert_der_len = x509.MakeSelfSignedP256(g_priv_p256[..], b"localhost", not_before, not_after, g_cert_der[..])?
+    let cert_der = g_cert_der[0..g_cert_der_len]
+    let parsed = x509.Parse(cert_der)?
+    assert(parsed.version == 3 && parsed.authority && parsed.signsData && parsed.signsCertificates)
+    assert(parsed.notBefore == not_before && parsed.notAfter == not_after)
+    assert(parsed.key.kind == x509.KeyKind.P256 && parsed.key.point == pub65[..])
+    x509.CheckSignature(&parsed.key, parsed.algorithm, parsed.signed, parsed.signature)?
+    // PEM round-trip via DerToPem -> NextPem -> x509.Verify.
+    g_cert_pem_len = x509.DerToPem(cert_der, g_cert_pem[..])?
+    let cert_pem = g_cert_pem[0..g_cert_pem_len]
+    var pem_at: usize = 0
+    var pem_der_buf: [2048]u8
+    let pem_n = x509.NextPem(cert_pem, &mut pem_at, pem_der_buf[..])
+    assert(pem_n.has_val && pem_n.val == g_cert_der_len)
+    assert(pem_der_buf[0..pem_n.val] == cert_der)
+    var chain: [1][]u8 = [cert_der]
+    let verified_key = x509.Verify(chain[..], b"localhost", cert_pem, g_now)?
+    assert(verified_key.kind == x509.KeyKind.P256)
+    println("PASS x509_self_signed_p256_and_pem")
+}
+
+func runLocalTlsServer() uses /net:rw, /clock:ro, /rand:ro, /io/stdout:wo {
+    let ln = net.listen("127.0.0.1:0")
+    assert(ln.err == 0)
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    assert(port.err == 0)
+    atomic.store_i64(&mut g_srv_port, port.val as i64)
+    atomic.store_i64(&mut g_srv_ready, 1)
+    let fd = net.accept_timeout(ln.val, 15000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let ar = tls.Accept(&mut g_srv_conn, fd.val, g_cert_der[0..g_cert_der_len], g_priv_p256[..], 15000)
+    assert(ar.err == 0)
+    assert(tls.IsOpen(&g_srv_conn))
+    assert(tls.NegotiatedGroup(&g_srv_conn) == 0x11ec)
+    assert(tls.IsPostQuantum(&g_srv_conn))
+    var buf: [256]u8
+    let rn = tls.Read(&mut g_srv_conn, fd.val, buf[..])
+    assert(rn.err == 0 && buf[0..rn.val].as_str() == "hello-pq-tls-1.3")
+    let wr = tls.Write(&mut g_srv_conn, fd.val, b"reply-from-kuda-tls-server")
+    assert(wr.err == 0)
+    tls.Close(&mut g_srv_conn, fd.val)
+    println("PASS tls_server_hybrid_pq_0x11ec")
+}
+
+func runLocalTlsClient() uses /net:rw, /fs:ro, /clock:ro, /rand:ro, /io/stdout:wo {
+    while atomic.load_i64(&g_srv_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    var abuf: [32]u8
+    let addr = formatLocalAddr(atomic.load_i64(&g_srv_port) as u16, abuf[..])
+    let fd = net.dial_timeout(addr, 10000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let cr = tls.ConnectHybrid(&mut g_cli_conn, fd.val, b"localhost", g_cert_pem[0..g_cert_pem_len], 15000)
+    assert(cr.err == 0)
+    assert(tls.IsOpen(&g_cli_conn))
+    assert(tls.NegotiatedGroup(&g_cli_conn) == 0x11ec)
+    assert(tls.IsPostQuantum(&g_cli_conn))
+    let wr = tls.Write(&mut g_cli_conn, fd.val, b"hello-pq-tls-1.3")
+    assert(wr.err == 0)
+    var buf: [256]u8
+    let rn = tls.Read(&mut g_cli_conn, fd.val, buf[..])
+    assert(rn.err == 0 && buf[0..rn.val].as_str() == "reply-from-kuda-tls-server")
+    tls.Close(&mut g_cli_conn, fd.val)
+    println("PASS tls_client_hybrid_pq_0x11ec")
+}
+
+func runFactotumP256Server() uses /net:rw, /clock:ro, /fs:rw {
+    var sbuf: [128]u8
+    let sock_path = makeSockPath(sbuf[..])
+    var epbuf: [160]u8
+    var m = appendBytes(epbuf, 0, b"unix:")
+    m = appendBytes(epbuf, m, sock_path.bytes())
+    let endpoint = epbuf[0..m].as_str()
+    fs.unlink(sock_path)
+    let ln = net.listen(endpoint)
+    assert(ln.err == 0)
+    defer {
+        net.close(ln.val)
+        fs.unlink(sock_path)
+    }
+    var v: ft.Vault
+    ft.VaultInit(&mut v)
+    let pr = ft.VaultPut(&mut v, "tls-leaf", "prod", ft.KEY_P256, g_priv_p256[..])
+    assert(pr.err == 0)
+    atomic.store_i64(&mut g_ft_ready, 1)
+    let conn = net.accept_timeout(ln.val, 15000)
+    assert(conn.err == 0)
+    let _ig = ft.ServeConn(&mut v, conn.val, 15000)
+    net.close(conn.val)
+    ft.VaultWipe(&mut v)
+    atomic.store_i64(&mut g_ft_done, 1)
+}
+
+func runKeylessTlsServer() uses /net:rw, /factotum:ctl, /clock:ro, /rand:ro, /io/stdout:wo {
+    while atomic.load_i64(&g_ft_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    let ln = net.listen("127.0.0.1:0")
+    assert(ln.err == 0)
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    assert(port.err == 0)
+    atomic.store_i64(&mut g_srv_port, port.val as i64)
+    atomic.store_i64(&mut g_srv_ready, 1)
+    let fd = net.accept_timeout(ln.val, 15000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    // Begin handshake WITHOUT the private key.
+    var cv_digest: [32]u8
+    let br = tls.AcceptBegin(&mut g_srv_conn, fd.val, g_cert_der[0..g_cert_der_len], cv_digest[..], 15000)
+    assert(br.err == 0)
+    assert(tls.NegotiatedGroup(&g_srv_conn) == 0x11ec)
+    // Sign CertificateVerify digest remotely over AF_UNIX via std.factotum.
+    var sbuf: [128]u8
+    let sock_path = makeSockPath(sbuf[..])
+    var ftc = ft.ClientDialUnix(sock_path, 5000)
+    assert(ftc.err == 0)
+    var client = ftc.val
+    var der_sig: [80]u8
+    let slen = ft.ClientSignP256(&mut client, "tls-leaf", cv_digest[..], der_sig[..], 5000)
+    ft.ClientClose(&mut client)
+    assert(slen.err == 0 && slen.val >= 68 && slen.val <= 72)
+    // Complete TLS 1.3 handshake with the remote DER signature.
+    let cr = tls.AcceptComplete(&mut g_srv_conn, fd.val, der_sig[0..slen.val], 15000)
+    assert(cr.err == 0 && tls.IsOpen(&g_srv_conn) && tls.IsPostQuantum(&g_srv_conn))
+    var buf: [256]u8
+    let rn = tls.Read(&mut g_srv_conn, fd.val, buf[..])
+    assert(rn.err == 0 && buf[0..rn.val].as_str() == "keyless-request")
+    let wr = tls.Write(&mut g_srv_conn, fd.val, b"keyless-factotum-ok")
+    assert(wr.err == 0)
+    tls.Close(&mut g_srv_conn, fd.val)
+    println("PASS keyless_factotum_tls_server")
+}
+
+func runKeylessTlsClient() uses /net:rw, /fs:ro, /clock:ro, /rand:ro, /io/stdout:wo {
+    while atomic.load_i64(&g_srv_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    var abuf: [32]u8
+    let addr = formatLocalAddr(atomic.load_i64(&g_srv_port) as u16, abuf[..])
+    let fd = net.dial_timeout(addr, 10000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let cr = tls.ConnectHybrid(&mut g_cli_conn, fd.val, b"localhost", g_cert_pem[0..g_cert_pem_len], 15000)
+    assert(cr.err == 0 && tls.IsOpen(&g_cli_conn) && tls.NegotiatedGroup(&g_cli_conn) == 0x11ec)
+    let wr = tls.Write(&mut g_cli_conn, fd.val, b"keyless-request")
+    assert(wr.err == 0)
+    var buf: [256]u8
+    let rn = tls.Read(&mut g_cli_conn, fd.val, buf[..])
+    assert(rn.err == 0 && buf[0..rn.val].as_str() == "keyless-factotum-ok")
+    tls.Close(&mut g_cli_conn, fd.val)
+    println("PASS keyless_factotum_tls_client")
+}
+
+func setAlpnTestCase(srvOffer: []u8, cliOffer: []u8, expected: []u8) {
+    for i in 0..srvOffer.len {
+        g_alpn_srv_offer[i] = srvOffer[i]
+    }
+    g_alpn_srv_offer_len = srvOffer.len
+    for i in 0..cliOffer.len {
+        g_alpn_cli_offer[i] = cliOffer[i]
+    }
+    g_alpn_cli_offer_len = cliOffer.len
+    for i in 0..expected.len {
+        g_alpn_expected[i] = expected[i]
+    }
+    g_alpn_expected_len = expected.len
+}
+
+func runAlpnTlsServer() uses /net:rw, /clock:ro, /rand:ro {
+    let ln = net.listen("127.0.0.1:0")
+    assert(ln.err == 0)
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    assert(port.err == 0)
+    atomic.store_i64(&mut g_srv_port, port.val as i64)
+    atomic.store_i64(&mut g_srv_ready, 1)
+    let fd = net.accept_timeout(ln.val, 15000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    tls.Clear(&mut g_srv_conn)
+    if g_alpn_srv_offer_len > 0 {
+        assert(tls.OfferAlpn(&mut g_srv_conn, g_alpn_srv_offer[0..g_alpn_srv_offer_len]))
+    }
+    let ar = tls.Accept(&mut g_srv_conn, fd.val, g_cert_der[0..g_cert_der_len], g_priv_p256[..], 15000)
+    assert(ar.err == 0)
+    assert(tls.IsOpen(&g_srv_conn))
+    assert(tls.NegotiatedAlpn(&g_srv_conn) == g_alpn_expected[0..g_alpn_expected_len])
+    var buf: [256]u8
+    let rn = tls.Read(&mut g_srv_conn, fd.val, buf[..])
+    assert(rn.err == 0 && buf[0..rn.val].as_str() == "alpn-ping")
+    let wr = tls.Write(&mut g_srv_conn, fd.val, b"alpn-pong")
+    assert(wr.err == 0)
+    tls.Close(&mut g_srv_conn, fd.val)
+    assert(tls.NegotiatedAlpn(&g_srv_conn) == b"")
+}
+
+func runAlpnTlsClient() uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    while atomic.load_i64(&g_srv_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    var abuf: [32]u8
+    let addr = formatLocalAddr(atomic.load_i64(&g_srv_port) as u16, abuf[..])
+    let fd = net.dial_timeout(addr, 10000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    tls.Clear(&mut g_cli_conn)
+    if g_alpn_cli_offer_len > 0 {
+        assert(tls.OfferAlpn(&mut g_cli_conn, g_alpn_cli_offer[0..g_alpn_cli_offer_len]))
+    }
+    let cr = tls.ConnectHybrid(&mut g_cli_conn, fd.val, b"localhost", g_cert_pem[0..g_cert_pem_len], 15000)
+    assert(cr.err == 0)
+    assert(tls.IsOpen(&g_cli_conn))
+    assert(tls.NegotiatedAlpn(&g_cli_conn) == g_alpn_expected[0..g_alpn_expected_len])
+    let wr = tls.Write(&mut g_cli_conn, fd.val, b"alpn-ping")
+    assert(wr.err == 0)
+    var buf: [256]u8
+    let rn = tls.Read(&mut g_cli_conn, fd.val, buf[..])
+    assert(rn.err == 0 && buf[0..rn.val].as_str() == "alpn-pong")
+    tls.Close(&mut g_cli_conn, fd.val)
+    assert(tls.NegotiatedAlpn(&g_cli_conn) == b"")
+}
+
+func runAlpnNoOverlapServer() uses /net:rw, /clock:ro, /rand:ro {
+    let ln = net.listen("127.0.0.1:0")
+    assert(ln.err == 0)
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    assert(port.err == 0)
+    atomic.store_i64(&mut g_srv_port, port.val as i64)
+    atomic.store_i64(&mut g_srv_ready, 1)
+    let fd = net.accept_timeout(ln.val, 15000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    tls.Clear(&mut g_srv_conn)
+    assert(tls.OfferAlpn(&mut g_srv_conn, g_alpn_srv_offer[0..g_alpn_srv_offer_len]))
+    let ar = tls.Accept(&mut g_srv_conn, fd.val, g_cert_der[0..g_cert_der_len], g_priv_p256[..], 15000)
+    assert(ar.err != 0)
+    let isAlert120 = match ar {
+        tls.TlsErr.Alert(code) => code == 120,
+        _ => false,
+    }
+    assert(isAlert120)
+    assert(!tls.IsOpen(&g_srv_conn))
+    assert(tls.NegotiatedAlpn(&g_srv_conn) == b"")
+}
+
+func runAlpnNoOverlapClient() uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    while atomic.load_i64(&g_srv_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    var abuf: [32]u8
+    let addr = formatLocalAddr(atomic.load_i64(&g_srv_port) as u16, abuf[..])
+    let fd = net.dial_timeout(addr, 10000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    tls.Clear(&mut g_cli_conn)
+    assert(tls.OfferAlpn(&mut g_cli_conn, g_alpn_cli_offer[0..g_alpn_cli_offer_len]))
+    let cr = tls.ConnectHybrid(&mut g_cli_conn, fd.val, b"localhost", g_cert_pem[0..g_cert_pem_len], 15000)
+    assert(cr.err != 0)
+    let isAlert120 = match cr {
+        tls.TlsErr.Alert(code) => code == 120,
+        _ => false,
+    }
+    assert(isAlert120)
+    assert(!tls.IsOpen(&g_cli_conn))
+    assert(tls.NegotiatedAlpn(&g_cli_conn) == b"")
+}
+
+func testAlpnOfferValidation() uses /io/stdout:wo {
+    tls.Clear(&mut g_cli_conn)
+    assert(!tls.OfferAlpn(&mut g_cli_conn, b""))
+    assert(!tls.OfferAlpn(&mut g_cli_conn, b",h2"))
+    assert(!tls.OfferAlpn(&mut g_cli_conn, b"h2,"))
+    assert(!tls.OfferAlpn(&mut g_cli_conn, b"h2,,http/1.1"))
+    assert(!tls.OfferAlpn(&mut g_cli_conn, b"h2, http/1.1"))
+    assert(!tls.OfferAlpn(&mut g_cli_conn, b" h2"))
+    assert(!tls.OfferAlpn(&mut g_cli_conn, b"h2\n"))
+    assert(!tls.OfferAlpn(&mut g_cli_conn, b"h2\x00"))
+    assert(!tls.OfferAlpn(&mut g_cli_conn, b"h2\x7f"))
+    assert(!tls.OfferAlpn(&mut g_cli_conn, b"h2\x80"))
+    // Entry > 32 bytes rejected; exactly 32 bytes accepted.
+    assert(!tls.OfferAlpn(&mut g_cli_conn, b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    assert(tls.OfferAlpn(&mut g_cli_conn, b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    // Total > 64 bytes rejected; exactly 64 bytes (31 + ',' + 32) accepted.
+    assert(!tls.OfferAlpn(&mut g_cli_conn, b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+    assert(tls.OfferAlpn(&mut g_cli_conn, b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+    assert(tls.OfferAlpn(&mut g_cli_conn, b"h2,http/1.1"))
+    assert(tls.NegotiatedAlpn(&g_cli_conn) == b"")
+    // Clear wipes both alpnOffer and alpnSelected.
+    tls.Clear(&mut g_cli_conn)
+    assert(tls.NegotiatedAlpn(&g_cli_conn) == b"")
+    println("PASS alpn_offer_validation")
+}
+
+func appendU16(mut dst: []mut u8, off: usize, v: usize) -> usize {
+    dst[off] = (v >> 8) as u8
+    dst[off + 1] = v as u8
+    return off + 2
+}
+
+func buildClientHelloWithAlpnExts(mut out: []mut u8, alpnExts: []u8) -> usize {
+    // Minimal TLS 1.3 ClientHello record carrying X25519 key share + custom ALPN extensions.
+    var body: [512]u8
+    var n: usize = 0
+    n = appendU16(body[..], n, 0x0303)
+    for i in 0..32 {
+        body[n + i] = (0x21 + i) as u8
+    }
+    n += 32
+    body[n] = 0
+    n += 1
+    // cipher_suites: TLS_CHACHA20_POLY1305_SHA256 (0x1303)
+    n = appendU16(body[..], n, 2)
+    n = appendU16(body[..], n, 0x1303)
+    // compression_methods: null
+    body[n] = 1
+    body[n + 1] = 0
+    n += 2
+    // extensions
+    let extLenPos = n
+    n = appendU16(body[..], n, 0)
+    // supported_versions: TLS 1.3 (0x0304)
+    n = appendBytes(body[..], n, b"\x00\x2b\x00\x03\x02\x03\x04")
+    // key_share: X25519
+    var sk: [32]u8
+    var pk: [32]u8
+    for i in 0..32 {
+        sk[i] = (0x51 + i) as u8
+    }
+    assert(x25519.Public(pk[..], sk[..]))
+    n = appendBytes(body[..], n, b"\x00\x33\x00\x26\x00\x24\x00\x1d\x00\x20")
+    n = appendBytes(body[..], n, pk[..])
+    // custom ALPN extension bytes
+    n = appendBytes(body[..], n, alpnExts)
+    let extLen = n - extLenPos - 2
+    body[extLenPos] = (extLen >> 8) as u8
+    body[extLenPos + 1] = extLen as u8
+    // Wrap in handshake msg + TLS record header.
+    let hsTotal = 4 + n
+    out[0] = 22
+    out[1] = 3
+    out[2] = 3
+    out[3] = (hsTotal >> 8) as u8
+    out[4] = hsTotal as u8
+    out[5] = 1
+    out[6] = (n >> 16) as u8
+    out[7] = (n >> 8) as u8
+    out[8] = n as u8
+    let _ = appendBytes(out, 9, body[0..n])
+    return 5 + hsTotal
+}
+
+func testAlpnServerRejections() uses /io/stdout:wo {
+    var srvRand: [32]u8
+    var srvSk: [32]u8
+    var kemEnt: [32]u8
+    var cv: [32]u8
+    for i in 0..32 {
+        srvRand[i] = (0x10 + i) as u8
+        srvSk[i] = (0x30 + i) as u8
+        kemEnt[i] = (0x70 + i) as u8
+    }
+    var rec: [768]u8
+    // 1. Duplicate 0x0010 extension in ClientHello -> TlsErr.Extension.
+    let dupExts = b"\x00\x10\x00\x05\x00\x03\x02h2\x00\x10\x00\x05\x00\x03\x02h2"
+    let dupLen = buildClientHelloWithAlpnExts(rec[..], dupExts)
+    tls.Clear(&mut g_srv_conn)
+    assert(tls.OfferAlpn(&mut g_srv_conn, b"h2,http/1.1"))
+    let rDup = tls.ServerStartHandshake(&mut g_srv_conn, rec[0..dupLen], srvRand[..], srvSk[..], kemEnt[..], g_cert_der[0..g_cert_der_len], cv[..])
+    assert(rDup.err != 0)
+    let isDupExt = match rDup {
+        tls.TlsErr.Extension => true,
+        _ => false,
+    }
+    assert(isDupExt)
+    // 2. Empty ALPN ProtocolNameList -> TlsErr.Message.
+    let emptyList = b"\x00\x10\x00\x02\x00\x00"
+    let emptyLen = buildClientHelloWithAlpnExts(rec[..], emptyList)
+    tls.Clear(&mut g_srv_conn)
+    assert(tls.OfferAlpn(&mut g_srv_conn, b"h2"))
+    let rEmpty = tls.ServerStartHandshake(&mut g_srv_conn, rec[0..emptyLen], srvRand[..], srvSk[..], kemEnt[..], g_cert_der[0..g_cert_der_len], cv[..])
+    let isEmptyMsg = match rEmpty {
+        tls.TlsErr.Message => true,
+        _ => false,
+    }
+    assert(isEmptyMsg)
+    // 3. Empty ProtocolName inside ALPN list -> TlsErr.Message.
+    let emptyEntry = b"\x00\x10\x00\x03\x00\x01\x00"
+    let emptyEntryLen = buildClientHelloWithAlpnExts(rec[..], emptyEntry)
+    tls.Clear(&mut g_srv_conn)
+    assert(tls.OfferAlpn(&mut g_srv_conn, b"h2"))
+    let rEntry = tls.ServerStartHandshake(&mut g_srv_conn, rec[0..emptyEntryLen], srvRand[..], srvSk[..], kemEnt[..], g_cert_der[0..g_cert_der_len], cv[..])
+    let isEntryMsg = match rEntry {
+        tls.TlsErr.Message => true,
+        _ => false,
+    }
+    assert(isEntryMsg)
+    // 4. Truncated ProtocolName length inside ALPN list -> TlsErr.Message.
+    let truncEntry = b"\x00\x10\x00\x05\x00\x03\x05h2"
+    let truncLen = buildClientHelloWithAlpnExts(rec[..], truncEntry)
+    tls.Clear(&mut g_srv_conn)
+    assert(tls.OfferAlpn(&mut g_srv_conn, b"h2"))
+    let rTrunc = tls.ServerStartHandshake(&mut g_srv_conn, rec[0..truncLen], srvRand[..], srvSk[..], kemEnt[..], g_cert_der[0..g_cert_der_len], cv[..])
+    let isTruncMsg = match rTrunc {
+        tls.TlsErr.Message => true,
+        _ => false,
+    }
+    assert(isTruncMsg)
+    // 5. Disjoint client/server ALPN -> fatal no_application_protocol (120) alert queued encrypted.
+    let disjointCh = b"\x00\x10\x00\x0b\x00\x09\x08http/1.1"
+    let disjointLen = buildClientHelloWithAlpnExts(rec[..], disjointCh)
+    tls.Clear(&mut g_srv_conn)
+    assert(tls.OfferAlpn(&mut g_srv_conn, b"h2"))
+    let rDisjoint = tls.ServerStartHandshake(&mut g_srv_conn, rec[0..disjointLen], srvRand[..], srvSk[..], kemEnt[..], g_cert_der[0..g_cert_der_len], cv[..])
+    let isDisjoint120 = match rDisjoint {
+        tls.TlsErr.Alert(code) => code == 120,
+        _ => false,
+    }
+    assert(isDisjoint120)
+    let pendingAlert = tls.Pending(&g_srv_conn)
+    assert(pendingAlert.len >= 5)
+    let shEnd = 5 + (pendingAlert[3] as usize) * 256 + (pendingAlert[4] as usize)
+    assert(shEnd + 6 <= pendingAlert.len)
+    // Skip CCS record (6 bytes), verify trailing record is encrypted application_data (23) holding [2, 120, 21].
+    let ccsLen = 5 + (pendingAlert[shEnd + 3] as usize) * 256 + (pendingAlert[shEnd + 4] as usize)
+    let alertOff = shEnd + ccsLen
+    assert(alertOff + 5 <= pendingAlert.len)
+    let alertRecLen = (pendingAlert[alertOff + 3] as usize) * 256 + (pendingAlert[alertOff + 4] as usize)
+    assert(pendingAlert[alertOff] == 23 && alertOff + 5 + alertRecLen == pendingAlert.len && alertRecLen == 19)
+    var cliSk: [32]u8
+    var srvPub: [32]u8
+    var shared: [32]u8
+    for i in 0..32 {
+        cliSk[i] = (0x51 + i) as u8
+    }
+    assert(x25519.Public(srvPub[..], srvSk[..]))
+    assert(x25519.Shared(shared[..], cliSk[..], srvPub[..]))
+    var tr: crypto.Sha256State
+    crypto.Sha256Init(&mut tr)
+    crypto.Sha256Update(&mut tr, rec[5..disjointLen])
+    crypto.Sha256Update(&mut tr, pendingAlert[5..shEnd])
+    var th: crypto.Sha256Digest
+    crypto.Sha256Final(&mut tr, &mut th)
+    var hsSecret: [32]u8
+    var sHsTraffic: [32]u8
+    var sKey: [32]u8
+    var sIv: [12]u8
+    var nonce: [12]u8
+    assert(tls.HandshakeSecret(shared[..], hsSecret[..]))
+    assert(tls.ExpandLabel(hsSecret[..], b"s hs traffic", th.bytes[..], sHsTraffic[..]))
+    assert(tls.ExpandLabel(sHsTraffic[..], b"key", b"", sKey[..]))
+    assert(tls.ExpandLabel(sHsTraffic[..], b"iv", b"", sIv[..]))
+    tls.RecordNonce(sIv[..], 0, nonce[..])
+    var alertPlain: [32]u8
+    for i in 0..alertRecLen {
+        alertPlain[i] = pendingAlert[alertOff + 5 + i]
+    }
+    assert(aead.Open(sKey[..], nonce[..], pendingAlert[alertOff..alertOff + 5], alertPlain[0..alertRecLen]))
+    assert(alertPlain[0] == 2 && alertPlain[1] == 120 && alertPlain[2] == 21)
+    // 6. ServerStartHandshakeMtls preserves alpnOffer and selects h2.
+    let validCh = b"\x00\x10\x00\x05\x00\x03\x02h2"
+    let validLen = buildClientHelloWithAlpnExts(rec[..], validCh)
+    tls.Clear(&mut g_srv_conn)
+    assert(tls.OfferAlpn(&mut g_srv_conn, b"h2,http/1.1"))
+    let rMtls = tls.ServerStartHandshakeMtls(&mut g_srv_conn, rec[0..validLen], srvRand[..], srvSk[..], kemEnt[..], g_cert_der[0..g_cert_der_len], g_cert_pem[0..g_cert_pem_len], g_now, cv[..])
+    assert(rMtls.err == 0)
+    assert(tls.NegotiatedAlpn(&g_srv_conn) == b"h2")
+    // OfferAlpn must reject changes during an active handshake and preserve selection.
+    assert(!tls.OfferAlpn(&mut g_srv_conn, b"http/1.1"))
+    assert(tls.NegotiatedAlpn(&g_srv_conn) == b"h2")
+    tls.Clear(&mut g_srv_conn)
+    println("PASS alpn_server_rejections_and_mtls")
+}
+
+func runClientRejectsBadAlpnEe(cliOffer: []u8, eeExts: []u8) -> bool {
+    var cliRand: [32]u8
+    var cliSk: [32]u8
+    var srvRand: [32]u8
+    var srvSk: [32]u8
+    var kemEnt: [32]u8
+    for i in 0..32 {
+        cliRand[i] = (0x01 + i) as u8
+        cliSk[i] = (0x41 + i) as u8
+        srvRand[i] = (0x81 + i) as u8
+        srvSk[i] = (0xc1 + i) as u8
+        kemEnt[i] = (0x61 + i) as u8
+    }
+    tls.Clear(&mut g_cli_conn)
+    if cliOffer.len > 0 {
+        assert(tls.OfferAlpn(&mut g_cli_conn, cliOffer))
+    }
+    let st = tls.Start(&mut g_cli_conn, b"localhost", g_cert_pem[0..g_cert_pem_len], g_now, cliRand[..], cliSk[..])
+    assert(st.err == 0)
+    let chRec = tls.Pending(&g_cli_conn)
+    var chCopy: [1024]u8
+    assert(chRec.len <= chCopy.len)
+    for i in 0..chRec.len {
+        chCopy[i] = chRec[i]
+    }
+    let chLen = chRec.len
+    tls.Sent(&mut g_cli_conn)
+    // Run server to obtain ServerHello record bytes.
+    var cv: [32]u8
+    tls.Clear(&mut g_srv_conn)
+    let sres = tls.ServerStartHandshake(&mut g_srv_conn, chCopy[0..chLen], srvRand[..], srvSk[..], kemEnt[..], g_cert_der[0..g_cert_der_len], cv[..])
+    assert(sres.err == 0)
+    let srvOut = tls.Pending(&g_srv_conn)
+    assert(srvOut.len >= 5)
+    let shLen = 5 + (srvOut[3] as usize) * 256 + (srvOut[4] as usize)
+    assert(shLen <= srvOut.len)
+    var shRec: [512]u8
+    assert(shLen <= shRec.len)
+    for i in 0..shLen {
+        shRec[i] = srvOut[i]
+    }
+    tls.Sent(&mut g_srv_conn)
+    // Feed real ServerHello to client (transitions client to Phase.Extensions).
+    let tkSh = tls.Take(&mut g_cli_conn, shRec[0..shLen])
+    assert(tkSh.err == 0)
+    // Derive s_hs_traffic key/iv matching the exact CH+SH transcript.
+    var srvPub: [32]u8
+    var shared: [32]u8
+    assert(x25519.Public(srvPub[..], srvSk[..]))
+    assert(x25519.Shared(shared[..], cliSk[..], srvPub[..]))
+    var tr: crypto.Sha256State
+    crypto.Sha256Init(&mut tr)
+    crypto.Sha256Update(&mut tr, chCopy[5..chLen])
+    crypto.Sha256Update(&mut tr, shRec[5..shLen])
+    var th: crypto.Sha256Digest
+    crypto.Sha256Final(&mut tr, &mut th)
+    var hsSecret: [32]u8
+    var sHsTraffic: [32]u8
+    var sKey: [32]u8
+    var sIv: [12]u8
+    var nonce: [12]u8
+    assert(tls.HandshakeSecret(shared[..], hsSecret[..]))
+    assert(tls.ExpandLabel(hsSecret[..], b"s hs traffic", th.bytes[..], sHsTraffic[..]))
+    assert(tls.ExpandLabel(sHsTraffic[..], b"key", b"", sKey[..]))
+    assert(tls.ExpandLabel(sHsTraffic[..], b"iv", b"", sIv[..]))
+    tls.RecordNonce(sIv[..], 0, nonce[..])
+    // Construct EncryptedExtensions handshake message with forged ALPN payload.
+    var eePlain: [256]u8
+    let bodyLen = 2 + eeExts.len
+    eePlain[0] = 8
+    eePlain[1] = (bodyLen >> 16) as u8
+    eePlain[2] = (bodyLen >> 8) as u8
+    eePlain[3] = bodyLen as u8
+    eePlain[4] = (eeExts.len >> 8) as u8
+    eePlain[5] = eeExts.len as u8
+    let eePlainLen = appendBytes(eePlain[..], 6, eeExts)
+    // Inner content type HANDSHAKE (22) + 16-byte AEAD tag.
+    eePlain[eePlainLen] = 22
+    let ctLen = eePlainLen + 1 + 16
+    var eeRec: [300]u8
+    eeRec[0] = 23
+    eeRec[1] = 3
+    eeRec[2] = 3
+    eeRec[3] = (ctLen >> 8) as u8
+    eeRec[4] = ctLen as u8
+    for i in 0..(eePlainLen + 1) {
+        eeRec[5 + i] = eePlain[i]
+    }
+    assert(aead.Seal(sKey[..], nonce[..], eeRec[0..5], eeRec[5..5 + ctLen]))
+    let tkEe = tls.Take(&mut g_cli_conn, eeRec[0..5 + ctLen])
+    return match tkEe {
+        tls.TlsErr.Extension => true,
+        _ => false,
+    }
+}
+
+func testAlpnClientRejections() uses /io/stdout:wo {
+    // 1. Unoffered protocol ("h3" when client offered "h2,http/1.1").
+    assert(runClientRejectsBadAlpnEe(b"h2,http/1.1", b"\x00\x10\x00\x05\x00\x03\x02h3"))
+    // 2. Prefix/substring mismatch ("http" when client offered "http/1.1").
+    assert(runClientRejectsBadAlpnEe(b"http/1.1", b"\x00\x10\x00\x07\x00\x05\x04http"))
+    // 3. Unsolicited ALPN when client did NOT offer ALPN.
+    assert(runClientRejectsBadAlpnEe(b"", b"\x00\x10\x00\x05\x00\x03\x02h2"))
+    // 4. Duplicate ALPN extension in EncryptedExtensions.
+    assert(runClientRejectsBadAlpnEe(b"h2,http/1.1", b"\x00\x10\x00\x05\x00\x03\x02h2\x00\x10\x00\x05\x00\x03\x02h2"))
+    // 5. Empty ALPN ProtocolNameList.
+    assert(runClientRejectsBadAlpnEe(b"h2", b"\x00\x10\x00\x02\x00\x00"))
+    // 6. Empty ProtocolName.
+    assert(runClientRejectsBadAlpnEe(b"h2", b"\x00\x10\x00\x03\x00\x01\x00"))
+    // 7. Multiple ProtocolNames in EncryptedExtensions.
+    assert(runClientRejectsBadAlpnEe(b"h2,http/1.1", b"\x00\x10\x00\x0e\x00\x0c\x02h2\x08http/1.1"))
+    println("PASS alpn_client_rejections")
+}
+
+func main() -> i32 ! x509.CertErr uses /net:rw, /factotum:ctl, /fs:rw, /clock:ro, /rand:ro, /io/stdout:wo {
+    g_now = (clock.wall_ns() / 1000000000) as i64
+    testEcAndX509()?
+    // 1. Live loopback Hybrid PQ X25519MLKEM768 (0x11EC) TLS 1.3.
+    atomic.store_i64(&mut g_srv_ready, 0)
+    par {
+        runLocalTlsServer()
+        runLocalTlsClient()
+    }
+    // 2. Live loopback Keyless Factotum Hybrid PQ TLS 1.3.
+    atomic.store_i64(&mut g_srv_ready, 0)
+    atomic.store_i64(&mut g_ft_ready, 0)
+    atomic.store_i64(&mut g_ft_done, 0)
+    par {
+        runFactotumP256Server()
+        runKeylessTlsServer()
+        runKeylessTlsClient()
+    }
+    // 3. RFC 7301 ALPN validation, negotiation, fallback, no-overlap, and rejections.
+    testAlpnOfferValidation()
+    setAlpnTestCase(b"h2,http/1.1", b"http/1.1,h2", b"h2")
+    atomic.store_i64(&mut g_srv_ready, 0)
+    par {
+        runAlpnTlsServer()
+        runAlpnTlsClient()
+    }
+    println("PASS alpn_negotiate_h2")
+    setAlpnTestCase(b"h2,http/1.1", b"http/1.1", b"http/1.1")
+    atomic.store_i64(&mut g_srv_ready, 0)
+    par {
+        runAlpnTlsServer()
+        runAlpnTlsClient()
+    }
+    println("PASS alpn_fallback_http11")
+    setAlpnTestCase(b"h2", b"http/1.1", b"")
+    atomic.store_i64(&mut g_srv_ready, 0)
+    par {
+        runAlpnNoOverlapServer()
+        runAlpnNoOverlapClient()
+    }
+    println("PASS alpn_no_overlap_alert_120")
+    setAlpnTestCase(b"h2,http/1.1", b"", b"")
+    atomic.store_i64(&mut g_srv_ready, 0)
+    par {
+        runAlpnTlsServer()
+        runAlpnTlsClient()
+    }
+    println("PASS alpn_client_omitted_empty")
+    setAlpnTestCase(b"", b"h2,http/1.1", b"")
+    atomic.store_i64(&mut g_srv_ready, 0)
+    par {
+        runAlpnTlsServer()
+        runAlpnTlsClient()
+    }
+    println("PASS alpn_server_unconfigured_empty")
+    testAlpnServerRejections()
+    testAlpnClientRejections()
+    println("ALL std.tls SERVER TESTS PASS")
+    return 0
+}

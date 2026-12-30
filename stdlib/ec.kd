@@ -1,9 +1,25 @@
-// std.ec — ECDSA signature checks on the curves P-256 and P-384 (FIPS 186-4).
+// std.ec — ECDSA signature verification and deterministic P-256 signing
+// (FIPS 186-4, RFC 6979).
 //
-// It only verifies. All inputs are public, so the time depends on them.
+// For P-256, SignDeterministic and PublicKey have no branch, no array index, no
+// loop count and no division that depends on the private key, on the nonce or
+// on a value computed from them. They have their own arithmetic below, and
+// @constant_time checks it. That check reads the code. It does not measure time.
+//
+// Before they return, both functions write zeros over the stack that they used. No
+// copy of the key, of the nonce or of a value that gives one of them stays there.
+// They do not clear the key in the memory of the caller, the registers of the
+// processor or the stack of another thread.
+//
+// Everything else is built on std.bigmod, and its time depends on its input:
+// Verify and ValidKey, which take public values only. PublicKey refuses P-384,
+// because this file has no P-384 code whose time is independent of the key.
 pkg std.ec
 
-import std.bigmod
+import (
+    std.bigmod
+    std.crypto
+)
 
 enum Curve {
     P256,
@@ -310,4 +326,676 @@ func Verify(c: Curve, key: []u8, hash: []u8, r: []u8, s: []u8) -> bool {
         let _ = bigmod.take(z[0..n], order)
     }
     return bigmod.Same(z[0..n], rw[0..n])
+}
+
+// ── P-256 with a private key ─────────────────────────────────────────────────
+//
+// The functions from here to SignDeterministic work on the private key and on
+// the nonce. They have no branch, no index, no loop count and no division that
+// depends on a secret, and they do not use std.bigmod. A choice is made with a
+// mask: all ones for yes, 0 for no.
+//
+// A number is 8 words of 32 bits with the lowest word first. A coordinate x is
+// kept in Montgomery form, as x * 2^256 modulo the field prime.
+const P256_FIELD: [8]u32 = [0xffffffff, 0xffffffff, 0xffffffff, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0xffffffff]
+
+const P256_ORDER: [8]u32 = [0xfc632551, 0xf3b9cac2, 0xa7179e84, 0xbce6faad, 0xffffffff, 0xffffffff, 0x00000000, 0xffffffff]
+
+// The exponents that invert a number: the prime less 2 and the order less 2.
+const P256_FIELD_EXP: [8]u32 = [0xfffffffd, 0xffffffff, 0xffffffff, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0xffffffff]
+
+const P256_ORDER_EXP: [8]u32 = [0xfc63254f, 0xf3b9cac2, 0xa7179e84, 0xbce6faad, 0xffffffff, 0xffffffff, 0x00000000, 0xffffffff]
+
+// 1 modulo the prime and modulo the order, in Montgomery form.
+const P256_FIELD_ONE: [8]u32 = [0x00000001, 0x00000000, 0x00000000, 0xffffffff, 0xffffffff, 0xffffffff, 0xfffffffe, 0x00000000]
+
+const P256_ORDER_ONE: [8]u32 = [0x039cdaaf, 0x0c46353d, 0x58e8617b, 0x43190552, 0x00000000, 0x00000000, 0xffffffff, 0x00000000]
+
+// 2^512 modulo the order.
+const P256_ORDER_SQUARE: [8]u32 = [0xbe79eea2, 0x83244c95, 0x49bd6fa6, 0x4699799c, 0x2b6bec59, 0x2845b239, 0xf3d95620, 0x66e12d94]
+
+// The b of the curve equation, in Montgomery form.
+const P256_CURVE_B: [8]u32 = [0x29c4bddf, 0xd89cdf62, 0x78843090, 0xacf005cd, 0xf7212ed6, 0xe5a220ab, 0x04874834, 0xdc30061d]
+
+// x and y of the sums of G, 2^64 G, 2^128 G and 2^192 G, in Montgomery form. Bit
+// i of j + 1 says whether 2^(64 i) G is in the sum of row j.
+const P256_COMB: [15][16]u32 = [
+// G
+[0x18a9143c, 0x79e730d4, 0x5fedb601, 0x75ba95fc, 0x77622510, 0x79fb732b, 0xa53755c6, 0x18905f76, 0xce95560a, 0xddf25357, 0xba19e45c, 0x8b4ab8e4, 0xdd21f325, 0xd2e88688, 0x25885d85, 0x8571ff18],
+// 2^64 G
+[0x16a0d2bb, 0x4f922fc5, 0x1a623499, 0x0d5cc16c, 0x57c62c8b, 0x9241cf3a, 0xfd1b667f, 0x2f5e6961, 0xf5a01797, 0x5c15c70b, 0x60956192, 0x3d20b44d, 0x071fdb52, 0x04911b37, 0x8d6f0f7b, 0xf648f916],
+// G + 2^64 G
+[0xe137bbbc, 0x9e566847, 0x8a6a0bec, 0xe434469e, 0x79d73463, 0xb1c42761, 0x133d0015, 0x5abe0285, 0xc04c7dab, 0x92aa837c, 0x43260c07, 0x573d9f4c, 0x78e6cc37, 0x0c931562, 0x6b6f7383, 0x94bb725b],
+// 2^128 G
+[0xbfe20925, 0x62a8c244, 0x8fdce867, 0x91c19ac3, 0xdd387063, 0x5a96a5d5, 0x21d324f6, 0x61d587d4, 0xa37173ea, 0xe87673a2, 0x53778b65, 0x23848008, 0x05bab43e, 0x10f8441e, 0x4621efbe, 0xfa11fe12],
+// G + 2^128 G
+[0x2cb19ffd, 0x1c891f2b, 0xb1923c23, 0x01ba8d5b, 0x8ac5ca8e, 0xb6d03d67, 0x1f13bedc, 0x586eb04c, 0x27e8ed09, 0x0c35c6e5, 0x1819ede2, 0x1e81a33c, 0x56c652fa, 0x278fd6c0, 0x70864f11, 0x19d5ac08],
+// 2^64 G + 2^128 G
+[0xd2b533d5, 0x62577734, 0xa1bdddc0, 0x673b8af6, 0xa79ec293, 0x577e7c9a, 0xc3b266b1, 0xbb6de651, 0xb65259b3, 0xe7e9303a, 0xd03a7480, 0xd6a0afd3, 0x9b3cfc27, 0xc5ac83d1, 0x5d18b99b, 0x60b4619a],
+// G + 2^64 G + 2^128 G
+[0x1ae5aa1c, 0xbd6a38e1, 0x49e73658, 0xb8b7652b, 0xee5f87ed, 0x0b130014, 0xaeebffcd, 0x9d0f27b2, 0x7a730a55, 0xca924631, 0xddbbc83a, 0x9c955b2f, 0xac019a71, 0x07c1dfe0, 0x356ec48d, 0x244a566d],
+// 2^192 G
+[0xf4f8b16a, 0x56f8410e, 0xc47b266a, 0x97241afe, 0x6d9c87c1, 0x0a406b8e, 0xcd42ab1b, 0x803f3e02, 0x04dbec69, 0x7f0309a8, 0x3bbad05f, 0xa83b85f7, 0xad8e197f, 0xc6097273, 0x5067adc1, 0xc097440e],
+// G + 2^192 G
+[0xc379ab34, 0x846a56f2, 0x841df8d1, 0xa8ee068b, 0x176c68ef, 0x20314459, 0x915f1f30, 0xf1af32d5, 0x5d75bd50, 0x99c37531, 0xf72f67bc, 0x837cffba, 0x48d7723f, 0x0613a418, 0xe2d41c8b, 0x23d0f130],
+// 2^64 G + 2^192 G
+[0xd5be5a2b, 0xed93e225, 0x5934f3c6, 0x6fe79983, 0x22626ffc, 0x43140926, 0x7990216a, 0x50bbb4d9, 0xe57ec63e, 0x378191c6, 0x181dcdb2, 0x65422c40, 0x0236e0f6, 0x41a8099b, 0x01fe49c3, 0x2b100118],
+// G + 2^64 G + 2^192 G
+[0x9b391593, 0xfc68b5c5, 0x598270fc, 0xc385f5a2, 0xd19adcbb, 0x7144f3aa, 0x83fbae0c, 0xdd558999, 0x74b82ff4, 0x93b88b8e, 0x71e734c9, 0xd2e03c40, 0x43c0322a, 0x9a7a9eaf, 0x149d6041, 0xe6e4c551],
+// 2^128 G + 2^192 G
+[0x80ec21fe, 0x5fe14bfe, 0xc255be82, 0xf6ce116a, 0x2f4a5d67, 0x98bc5a07, 0xdb7e63af, 0xfad27148, 0x29ab05b3, 0x90c0b6ac, 0x4e251ae6, 0x37a9a83c, 0xc2aade7d, 0x0a7dc875, 0x9f0e1a84, 0x77387de3],
+// G + 2^128 G + 2^192 G
+[0xa56c0dd7, 0x1e9ecc49, 0x46086c74, 0xa5cffcd8, 0xf505aece, 0x8f7a1408, 0xbef0c47e, 0xb37b85c0, 0xcc0e6a8f, 0x3596b6e4, 0x6b388f23, 0xfd6d4bbf, 0xc39cef4e, 0xaba453fa, 0xf9f628d5, 0x9c135ac8],
+// 2^64 G + 2^128 G + 2^192 G
+[0x95c8f8be, 0x0a1c7294, 0x3bf362bf, 0x2961c480, 0xdf63d4ac, 0x9e418403, 0x91ece900, 0xc109f9cb, 0x58945705, 0xc2d095d0, 0xddeb85c0, 0xb9083d96, 0x7a40449b, 0x84692b8d, 0x2eee1ee1, 0x9bc3344f],
+// G + 2^64 G + 2^128 G + 2^192 G
+[0x42913074, 0x0d5ae356, 0x48a542b1, 0x55491b27, 0xb310732a, 0x469ca665, 0x5f1a4cc1, 0x29591d52, 0xb84f983f, 0xe76f5b6b, 0x9f5f84e1, 0xbe7eef41, 0x80baa189, 0x1200d496, 0x18ef332c, 0x6376551f]]
+
+const (
+    // -1 divided by the prime and by the order, modulo 2^32.
+    P256_FIELD_INVERSE: u32 = 1
+    P256_ORDER_INVERSE: u32 = 0xee00bc4f
+    // The candidates for the nonce that each signature computes.
+    P256_NONCES: usize = 4
+)
+
+// (x : y : z) stands for the point (x/z, y/z). (0 : 1 : 0) is infinity.
+struct P256Point {
+    x: [8]u32,
+    y: [8]u32,
+    z: [8]u32,
+}
+
+// All ones if x is not 0.
+@constant_time
+func maskOf(x: u32) -> u32 {
+    return 0 - ((x | (0 - x)) >> 31)
+}
+
+@constant_time
+func anyBit(a: &[8]u32) -> u32 {
+    var any: u32
+    for i in 0..8 {
+        any |= a[i]
+    }
+    return maskOf(any)
+}
+
+// a if the mask is all ones, b if it is 0.
+@constant_time
+func pick(mask: u32, a: &[8]u32, b: &[8]u32) -> [8]u32 {
+    var o: [8]u32
+    for i in 0..8 {
+        o[i] = b[i] ^ (mask & (a[i] ^ b[i]))
+    }
+    return o
+}
+
+// a modulo m, for a below 2m. `top` is word 8 of a.
+@constant_time
+func reduce(a: &[8]u32, top: u32, m: &[8]u32) -> [8]u32 {
+    var less: [8]u32
+    var borrow: u64
+    for i in 0..8 {
+        let x = (a[i] as u64) - (m[i] as u64) - borrow
+        less[i] = x as u32
+        borrow = x >> 63
+    }
+    // The mask is all ones if a - m is negative.
+    return pick(top - (borrow as u32), a, &less)
+}
+
+// All ones if a is a private key or a nonce: above 0 and below the order.
+@constant_time
+func isScalar(a: &[8]u32) -> u32 {
+    var borrow: u64
+    for i in 0..8 {
+        let x = (a[i] as u64) - (P256_ORDER[i] as u64) - borrow
+        borrow = x >> 63
+    }
+    return anyBit(a) & (0 - (borrow as u32))
+}
+
+@constant_time
+func addMod(a: &[8]u32, b: &[8]u32, m: &[8]u32) -> [8]u32 {
+    var t: [8]u32
+    var c: u64
+    for i in 0..8 {
+        c += (a[i] as u64) + (b[i] as u64)
+        t[i] = c as u32
+        c >>= 32
+    }
+    return reduce(&t, c as u32, m)
+}
+
+@constant_time
+func subField(a: &[8]u32, b: &[8]u32) -> [8]u32 {
+    var t: [8]u32
+    var borrow: u64
+    for i in 0..8 {
+        let x = (a[i] as u64) - (b[i] as u64) - borrow
+        t[i] = x as u32
+        borrow = x >> 63
+    }
+    // Add the prime if the result is negative.
+    let mask = 0 - (borrow as u32)
+    var c: u64
+    for i in 0..8 {
+        c += (t[i] as u64) + ((P256_FIELD[i] & mask) as u64)
+        t[i] = c as u32
+        c >>= 32
+    }
+    return t
+}
+
+// a * b / 2^256 modulo m, below m. One of a and b must be below m. `inverse` is
+// -1/m modulo 2^32.
+@constant_time
+func mulMod(a: &[8]u32, b: &[8]u32, m: &[8]u32, inverse: u32) -> [8]u32 {
+    var t: [9]u32
+    for i in 0..8 {
+        let y = b[i] as u64
+        var c: u64
+        for j in 0..8 {
+            c += (t[j] as u64) + (a[j] as u64) * y
+            t[j] = c as u32
+            c >>= 32
+        }
+        let high = c + (t[8] as u64)
+        let q = (t[0] * inverse) as u64
+        c = ((t[0] as u64) + (m[0] as u64) * q) >> 32
+        for j in 1..8 {
+            c += (t[j] as u64) + (m[j] as u64) * q
+            t[j - 1] = c as u32
+            c >>= 32
+        }
+        c += high
+        t[7] = c as u32
+        t[8] = (c >> 32) as u32
+    }
+    var low: [8]u32
+    for i in 0..8 {
+        low[i] = t[i]
+    }
+    return reduce(&low, t[8], m)
+}
+
+@constant_time
+func addField(a: &[8]u32, b: &[8]u32) -> [8]u32 {
+    return addMod(a, b, &P256_FIELD)
+}
+
+@constant_time
+func mulField(a: &[8]u32, b: &[8]u32) -> [8]u32 {
+    return mulMod(a, b, &P256_FIELD, P256_FIELD_INVERSE)
+}
+
+@constant_time
+func mulOrder(a: &[8]u32, b: &[8]u32) -> [8]u32 {
+    return mulMod(a, b, &P256_ORDER, P256_ORDER_INVERSE)
+}
+
+// 1/a, and 0 for 0. The bits of the exponent are public.
+@constant_time
+func invertField(a: &[8]u32) -> [8]u32 {
+    var x = P256_FIELD_ONE
+    defer wipeU32(x[..])
+    for step in 0..256 {
+        let i = 255 - step
+        x = mulField(&x, &x)
+        if ((P256_FIELD_EXP[i >> 5] >> ((i & 31) as u32)) & 1) != 0 {
+            x = mulField(&x, a)
+        }
+    }
+    return x
+}
+
+@constant_time
+func invertOrder(a: &[8]u32) -> [8]u32 {
+    var x = P256_ORDER_ONE
+    defer wipeU32(x[..])
+    for step in 0..256 {
+        let i = 255 - step
+        x = mulOrder(&x, &x)
+        if ((P256_ORDER_EXP[i >> 5] >> ((i & 31) as u32)) & 1) != 0 {
+            x = mulOrder(&x, a)
+        }
+    }
+    return x
+}
+
+// a + b for any two points, also for equal points, opposite points and
+// infinity: algorithm 4 of Renes, Costello and Batina, "Complete addition
+// formulas for prime order elliptic curves" (2016).
+@constant_time
+func addPoints(a: &P256Point, b: &P256Point) -> P256Point {
+    let xx = mulField(&a.x, &b.x)
+    let yy = mulField(&a.y, &b.y)
+    let zz = mulField(&a.z, &b.z)
+    // xy = a.x b.y + a.y b.x, and yz and xz in the same way.
+    var s = addField(&a.x, &a.y)
+    var t = addField(&b.x, &b.y)
+    var xy = mulField(&s, &t)
+    t = addField(&xx, &yy)
+    xy = subField(&xy, &t)
+    s = addField(&a.y, &a.z)
+    t = addField(&b.y, &b.z)
+    var yz = mulField(&s, &t)
+    t = addField(&yy, &zz)
+    yz = subField(&yz, &t)
+    s = addField(&a.x, &a.z)
+    t = addField(&b.x, &b.z)
+    var xz = mulField(&s, &t)
+    t = addField(&xx, &zz)
+    xz = subField(&xz, &t)
+    // u = 3 (xz - b zz), then low = yy - u and high = yy + u.
+    t = mulField(&P256_CURVE_B, &zz)
+    s = subField(&xz, &t)
+    t = addField(&s, &s)
+    let u = addField(&s, &t)
+    let low = subField(&yy, &u)
+    let high = addField(&yy, &u)
+    // v = 3 (b xz - 3 zz - xx) and w = 3 (xx - zz).
+    t = addField(&zz, &zz)
+    let zz3 = addField(&t, &zz)
+    t = mulField(&P256_CURVE_B, &xz)
+    t = subField(&t, &zz3)
+    s = subField(&t, &xx)
+    t = addField(&s, &s)
+    let v = addField(&s, &t)
+    t = addField(&xx, &xx)
+    t = addField(&t, &xx)
+    let w = subField(&t, &zz3)
+    var o: P256Point
+    s = mulField(&xy, &high)
+    t = mulField(&yz, &v)
+    o.x = subField(&s, &t)
+    s = mulField(&high, &low)
+    t = mulField(&w, &v)
+    o.y = addField(&s, &t)
+    s = mulField(&yz, &low)
+    t = mulField(&xy, &w)
+    o.z = addField(&s, &t)
+    return o
+}
+
+// The point of P256_COMB for a digit from 1 to 15, and infinity for 0. It reads
+// the whole table.
+@constant_time
+func combPoint(digit: u32) -> P256Point {
+    var o: P256Point
+    for j in 0..15 {
+        let mask = ~maskOf(digit ^ ((j + 1) as u32))
+        for i in 0..8 {
+            o.x[i] |= mask & P256_COMB[j][i]
+            o.y[i] |= mask & P256_COMB[j][i + 8]
+        }
+    }
+    let mask = maskOf(digit)
+    for i in 0..8 {
+        o.y[i] |= ~mask & P256_FIELD_ONE[i]
+        o.z[i] = mask & P256_FIELD_ONE[i]
+    }
+    return o
+}
+
+// k times the base point, for any k. Each of the 64 steps doubles the sum and
+// adds one point for 4 bits of k that are 64 places apart.
+@constant_time
+func mulBase(k: &[8]u32) -> P256Point {
+    var sum = combPoint(0)
+    var point: P256Point
+    defer wipePoint(&mut sum)
+    defer wipePoint(&mut point)
+    for step in 0..64 {
+        let i = 63 - step
+        let at = i >> 5
+        let shift = (i & 31) as u32
+        var digit = (k[at] >> shift) & 1
+        digit |= ((k[at + 2] >> shift) & 1) << 1
+        digit |= ((k[at + 4] >> shift) & 1) << 2
+        digit |= ((k[at + 6] >> shift) & 1) << 3
+        sum = addPoints(&sum, &sum)
+        point = combPoint(digit)
+        sum = addPoints(&sum, &point)
+    }
+    return sum
+}
+
+// x/z out of Montgomery form.
+@constant_time
+func divideField(x: &[8]u32, inverse: &[8]u32) -> [8]u32 {
+    let t = mulField(x, inverse)
+    let one: [8]u32 = [1, 0, 0, 0, 0, 0, 0, 0]
+    return mulField(&t, &one)
+}
+
+// Read 32 bytes, the highest first.
+@constant_time
+func wordsOf(b: []u8) -> [8]u32 {
+    assert(b.len == 32)
+    var o: [8]u32
+    defer wipeU32(o[..])
+    for i in 0..8 {
+        let at = 28 - 4 * i
+        o[i] = ((b[at] as u32) << 24) | ((b[at + 1] as u32) << 16) | ((b[at + 2] as u32) << 8) | (b[at + 3] as u32)
+    }
+    return o
+}
+
+@constant_time
+func bytesOf(a: &[8]u32) -> [32]u8 {
+    var o: [32]u8
+    defer wipeU8(o[..])
+    for i in 0..32 {
+        o[31 - i] = (a[i >> 2] >> (((i & 3) * 8) as u32)) as u8
+    }
+    return o
+}
+
+// Write a to `out` if the mask is all ones. Else leave `out` as it is.
+@constant_time
+func putIf(mask: u32, a: &[8]u32, out: []mut u8) {
+    assert(out.len == 32)
+    let b = bytesOf(a)
+    let m = mask as u8
+    for i in 0..32 {
+        out[i] ^= m & (out[i] ^ b[i])
+    }
+}
+
+var wipeFence: i64
+
+@constant_time
+func wipeU8(b: []mut u8) {
+    for i in 0..b.len {
+        b[i] = 0
+    }
+    atomic.store_i64(&mut wipeFence, 0)
+}
+
+@constant_time
+func wipeU32(b: []mut u32) {
+    for i in 0..b.len {
+        b[i] = 0
+    }
+    atomic.store_i64(&mut wipeFence, 0)
+}
+
+@constant_time
+func wipePoint(a: &mut P256Point) {
+    wipeU32(a.x[..])
+    wipeU32(a.y[..])
+    wipeU32(a.z[..])
+}
+
+// Write zeros over the 8 KiB of stack below the caller, where the calls before
+// this one worked. The functions of this file wipe their own long-lived
+// variables, but a wipe in the source does not reach the copies that the compiler
+// makes, such as the result of a call, and the functions for one sum or product
+// do not wipe, because they run thousands of times.
+//
+// The caller must hold no secret itself, because its own frame is not cleared.
+// So SignDeterministic and PublicKey do the work in signP256 and publicP256. Of
+// the two, signP256 goes deeper: 1,960 bytes in a default build for linux/amd64
+// and 3,600 with --direct, from `kuda facts` and `kuda build --facts`.
+@constant_time
+func clearStack() {
+    var b: [8192]u8
+    wipeU8(b[..])
+}
+
+// SHA-256 of a block that holds the key and `pad`, and then of the message.
+@constant_time
+func hashAfterKey(key: &[32]u8, pad: u8, msg: []u8) -> [32]u8 {
+    assert(msg.len <= 97)
+    var text: [128]u8
+    for i in 0..msg.len {
+        text[i] = msg[i]
+    }
+    // FIPS 180-4, section 5.1.1: a one bit, zeros, and the length in bits.
+    let size = ((msg.len + 72) >> 6) << 6
+    let bits = (64 + msg.len) * 8
+    text[msg.len] = 0x80
+    text[size - 2] = (bits >> 8) as u8
+    text[size - 1] = bits as u8
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    for i in 0..64 {
+        st.buf[i] = pad
+    }
+    for i in 0..32 {
+        st.buf[i] ^= key[i]
+    }
+    crypto.sha256_compress(&mut st)
+    for block in 0..size >> 6 {
+        for i in 0..64 {
+            st.buf[i] = text[block * 64 + i]
+        }
+        crypto.sha256_compress(&mut st)
+    }
+    var o: [32]u8
+    defer wipeU8(o[..])
+    for i in 0..32 {
+        o[i] = (st.h[i >> 2] >> ((24 - (i & 3) * 8) as u32)) as u8
+    }
+    wipeU8(text[..])
+    wipeU32(st.h[..])
+    wipeU8(st.buf[..])
+    wipeU32(st.w[..])
+    return o
+}
+
+// HMAC-SHA256 with a key of 32 bytes and a message of at most 97 bytes. It gives
+// the result of crypto.HmacSha256, in a form that @constant_time can check.
+@constant_time
+func hmac(key: &[32]u8, msg: []u8) -> [32]u8 {
+    var inner = hashAfterKey(key, 0x36, msg)
+    defer wipeU8(inner[..])
+    return hashAfterKey(key, 0x5c, inner[..])
+}
+
+// The nonce of RFC 6979, section 3.2, for the private key d and a hash below the
+// order. The RFC takes the first candidate that is above 0 and below the order,
+// and about one candidate in 2^32 is not. This function always computes
+// P256_NONCES candidates, so its time does not tell which one it took. It returns
+// 0 if it refused all of them, which has a probability of about 2^-128.
+@constant_time
+func nonceOf(d: &[8]u32, hash: &[8]u32) -> [8]u32 {
+    var x = bytesOf(d)
+    let h = bytesOf(hash)
+    var v: [32]u8
+    var key: [32]u8
+    var msg: [97]u8
+    for i in 0..32 {
+        v[i] = 1
+        msg[33 + i] = x[i]
+        msg[65 + i] = h[i]
+    }
+    for round in 0..2 {
+        for i in 0..32 {
+            msg[i] = v[i]
+        }
+        msg[32] = round as u8
+        key = hmac(&key, msg[..])
+        v = hmac(&key, v[..])
+    }
+    msg[32] = 0
+    var k: [8]u32
+    defer wipeU32(k[..])
+    // All ones until a candidate is good.
+    var missing: u32 = 0xffffffff
+    for round in 0..P256_NONCES {
+        if round != 0 {
+            for i in 0..32 {
+                msg[i] = v[i]
+            }
+            key = hmac(&key, msg[0..33])
+            v = hmac(&key, v[..])
+        }
+        v = hmac(&key, v[..])
+        var candidate = wordsOf(v[..])
+        let good = isScalar(&candidate)
+        k = pick(missing & good, &candidate, &k)
+        missing &= ~good
+        wipeU32(candidate[..])
+    }
+    wipeU8(x[..])
+    wipeU8(v[..])
+    wipeU8(key[..])
+    wipeU8(msg[..])
+    return k
+}
+
+// PublicKey for P-256. The caller has checked the two lengths. `allowed` is all
+// ones if the call may write a key.
+@constant_time
+func publicP256(allowed: u32, priv: []u8, pub_out: []mut u8) -> bool {
+    assert(priv.len == 32 && pub_out.len >= 65)
+    var d = wordsOf(priv)
+    let good = isScalar(&d) & allowed
+    var point = mulBase(&d)
+    var inverse = invertField(&point.z)
+    let x = divideField(&point.x, &inverse)
+    let y = divideField(&point.y, &inverse)
+    pub_out[0] ^= (good as u8) & (pub_out[0] ^ 4)
+    putIf(good, &x, pub_out[1..33])
+    putIf(good, &y, pub_out[33..65])
+    wipeU32(d[..])
+    wipeU32(inverse[..])
+    wipePoint(&mut point)
+    return good != 0
+}
+
+// PublicKey computes the uncompressed public key (0x04 || X || Y) for a P-256
+// private key. Returns false when the curve is not P-256, when `priv` is
+// wrong-sized, zero or >= curve order, or when `pub_out` is too small. Then it
+// leaves `pub_out` as it is.
+@constant_time
+func PublicKey(c: Curve, priv: []u8, mut pub_out: []mut u8) -> bool {
+    if priv.len != 32 || pub_out.len < 65 {
+        return false
+    }
+    let ok = publicP256(~maskOf(c as u32), priv, pub_out)
+    clearStack()
+    return ok
+}
+
+// SignDeterministic for P-256. The caller has checked the lengths. `allowed` is
+// all ones if the call may write a signature.
+@constant_time
+func signP256(allowed: u32, priv: []u8, hash: []u8, r_out: []mut u8, s_out: []mut u8) -> bool {
+    assert(priv.len == 32 && hash.len == 32 && r_out.len >= 32 && s_out.len >= 32)
+    var d = wordsOf(priv)
+    var good = isScalar(&d) & allowed
+    // The order is above 2^255, so one subtraction brings the hash below it. The
+    // same holds for the x of a point: the prime is less than twice the order.
+    let digest = wordsOf(hash)
+    let e = reduce(&digest, 0, &P256_ORDER)
+    var k = nonceOf(&d, &e)
+    var point = mulBase(&k)
+    var inverse = invertField(&point.z)
+    let x = divideField(&point.x, &inverse)
+    let r = reduce(&x, 0, &P256_ORDER)
+    // s = (e + r d) / k. One factor of each product is in Montgomery form, so the
+    // product is not.
+    var dm = mulOrder(&d, &P256_ORDER_SQUARE)
+    var rd = mulOrder(&r, &dm)
+    var sum = addMod(&e, &rd, &P256_ORDER)
+    var km = mulOrder(&k, &P256_ORDER_SQUARE)
+    var kinv = invertOrder(&km)
+    let s = mulOrder(&sum, &kinv)
+    // r = 0 and s = 0 have a probability of about 2^-256 each. The RFC then takes
+    // the next nonce. Here the call fails.
+    good &= anyBit(&r) & anyBit(&s)
+    putIf(good, &r, r_out[0..32])
+    putIf(good, &s, s_out[0..32])
+    wipeU32(d[..])
+    wipeU32(k[..])
+    wipeU32(inverse[..])
+    wipeU32(dm[..])
+    wipeU32(rd[..])
+    wipeU32(sum[..])
+    wipeU32(km[..])
+    wipeU32(kinv[..])
+    wipePoint(&mut point)
+    return good != 0
+}
+
+// SignDeterministic signs a 32-byte digest with a P-256 private scalar using
+// RFC 6979 HMAC-SHA256 deterministic nonce generation. Returns false when a
+// length is wrong, the curve is not P-256, or `priv` is zero or >= curve order.
+// Then it leaves `r_out` and `s_out` as they are.
+@constant_time
+func SignDeterministic(c: Curve, priv: []u8, hash: []u8, mut r_out: []mut u8, mut s_out: []mut u8) -> bool {
+    if priv.len != 32 || hash.len != 32 || r_out.len < 32 || s_out.len < 32 {
+        return false
+    }
+    let ok = signP256(~maskOf(c as u32), priv, hash, r_out, s_out)
+    clearStack()
+    return ok
+}
+
+func trimIntBytes(b: []u8) -> []u8 {
+    var i: usize = 0
+    while i + 1 < b.len && b[i] == 0u8 {
+        i += 1
+    }
+    return b[i..b.len]
+}
+
+// EncodeDerSig encodes ECDSA (r, s) integers as canonical ASN.1 DER
+// SEQUENCE { INTEGER r, INTEGER s }. Returns the written byte length, or 0
+// when inputs are empty or `der_out` is too small.
+func EncodeDerSig(r: []u8, s: []u8, mut der_out: []mut u8) -> usize {
+    if r.len == 0 || s.len == 0 {
+        return 0
+    }
+    let rt = trimIntBytes(r)
+    let st = trimIntBytes(s)
+    var r_pad: usize = 0
+    if rt[0] >= 0x80u8 {
+        r_pad = 1
+    }
+    var s_pad: usize = 0
+    if st[0] >= 0x80u8 {
+        s_pad = 1
+    }
+    let r_len = r_pad + rt.len
+    let s_len = s_pad + st.len
+    let body_len = (2 + r_len) + (2 + s_len)
+    if r_len > 127 || s_len > 127 || body_len > 127 {
+        return 0
+    }
+    let total = 2 + body_len
+    if der_out.len < total {
+        return 0
+    }
+    var p: usize = 0
+    der_out[p] = 0x30u8
+    der_out[p + 1] = body_len as u8
+    p += 2
+    der_out[p] = 0x02u8
+    der_out[p + 1] = r_len as u8
+    p += 2
+    if r_pad != 0 {
+        der_out[p] = 0u8
+        p += 1
+    }
+    for i in 0..rt.len {
+        der_out[p + i] = rt[i]
+    }
+    p += rt.len
+    der_out[p] = 0x02u8
+    der_out[p + 1] = s_len as u8
+    p += 2
+    if s_pad != 0 {
+        der_out[p] = 0u8
+        p += 1
+    }
+    for i in 0..st.len {
+        der_out[p + i] = st[i]
+    }
+    p += st.len
+    return p
 }

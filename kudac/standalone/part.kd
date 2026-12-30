@@ -1,0 +1,817 @@
+pkg main
+
+import kudac
+
+// The path that `kuda test`, `kuda verify` or `kuda explain` got, when it names
+// one file of a package. The file can use what the other files of its folder
+// declare, so these commands load the files with the same package name and
+// report on this one. A program or a script that is whole by itself is read
+// alone, because its folder can hold other programs. To tell the two apart,
+// this file compares the names that the source uses with the names that its
+// siblings declare. It is empty for a folder and for a file that is read alone.
+var partPath: str
+
+// Its unit, or 0 when the command reports on everything that it loads.
+var partUnit: usize
+
+// The files to load, in the order of a folder build. partPath is one of them.
+var partFiles: [512]str
+
+var partTotal: usize
+
+// A note about its folder, if that holds more than one package.
+var partMixed: str
+
+// How a sibling is needed. PartMaybe is a name that the file uses and also
+// gives to a local variable, so the use can mean either.
+const (
+    PartUnused: usize = 0
+    PartMaybe: usize = 1
+    PartNeeded: usize = 2
+)
+
+// The names in the file of the command: a hash of each, and how it occurs.
+var nameHashes: [16384]u64
+
+var nameMarks: [16384]u8
+
+var namesFull: bool
+
+const (
+    NameUsed: u8 = 1
+    // After a dot and before the arguments of a call.
+    NameCalled: u8 = 2
+    // By a declaration of the package or an import of the file.
+    NameDeclared: u8 = 4
+    NameType: u8 = 8
+    // By a parameter, a local variable, a field, a variant or a pattern.
+    NameLocal: u8 = 16
+)
+
+func hashOf(s: []u8) -> u64 {
+    var h: u64 = 14695981039346656037
+    for c in s {
+        h = (h ^ (c as u64)) * 1099511628211
+    }
+    if h == 0 {
+        return 1
+    }
+    return h
+}
+
+// The place of a hash in the table, or a free place, or the length.
+func nameSlot(h: u64) -> usize {
+    var i = (h & 16383) as usize
+    for n in 0..nameHashes.len {
+        if nameHashes[i] == h || nameHashes[i] == 0 {
+            return i
+        }
+        i = (i + 1) & 16383
+    }
+    return nameHashes.len
+}
+
+func noteName(h: u64, mark: u8) {
+    let i = nameSlot(h)
+    if i == nameHashes.len {
+        namesFull = true
+        return
+    }
+    nameHashes[i] = h
+    nameMarks[i] |= mark
+}
+
+func marksOf(h: u64) -> u8 {
+    let i = nameSlot(h)
+    if i == nameHashes.len || nameHashes[i] == 0 {
+        return 0
+    }
+    return nameMarks[i]
+}
+
+// Reads the words, the marks and the declarations of a source without the
+// tables of lex. A sibling can hold any text, so nothing here reports an error.
+struct SourceReader {
+    src: []u8,
+    at: usize,
+    // The number of quotes that end the text around `at`, or 0 in code.
+    quotes: usize,
+    // `at` is in the braces of a text, which hold an expression.
+    field: bool,
+    // The last word, and whether a line break stands before it.
+    from: usize,
+    to: usize,
+    line: bool,
+    // This word or mark, and the one before it.
+    mark: u8,
+    before: u8,
+    // What the next word declares, at the depth of a declaration. That is 1 in
+    // an impl block and in a group of constants, and 0 in other places.
+    expect: usize,
+    depth: usize,
+    base: usize,
+    group: bool,
+    // The depth of the variants of an enum, or 0. opens is true before them.
+    variants: usize,
+    opens: bool,
+    // The type of a receiver or an impl block comes from outside the package.
+    angle: usize,
+    foreign: bool,
+}
+
+const (
+    ReadEnd: u8 = 0
+    ReadWord: u8 = 1
+    // A number or the start of a text.
+    ReadValue: u8 = 2
+)
+
+const (
+    AtDeclaration: usize = 0
+    AtName: usize = 1
+    AtType: usize = 2
+    AtTrait: usize = 3
+    AtFunction: usize = 4
+    AtReceiver: usize = 5
+    AtMethod: usize = 6
+    AtSignature: usize = 7
+    AtHeader: usize = 8
+)
+
+// What nextDecl found. HeadWord is a word of a receiver or of an impl line,
+// and ForeignMethod is the name of a method for a type of another package.
+const (
+    SourceEnd: usize = 0
+    PlainWord: usize = 1
+    DeclaredName: usize = 2
+    DeclaredType: usize = 3
+    DeclaredTrait: usize = 4
+    HeadWord: usize = 5
+    ForeignMethod: usize = 6
+)
+
+func readerOf(src: []u8) -> SourceReader {
+    return SourceReader.{ src: src, at: 0, quotes: 0, field: false, from: 0, to: 0, line: false, mark: ByteNewline, before: ByteNewline, expect: AtDeclaration, depth: 0, base: 0, group: false, variants: 0, opens: false, angle: 0, foreign: false }
+}
+
+func byteAt(src: []u8, at: usize) -> u8 {
+    if at < src.len {
+        return src[at]
+    }
+    return 0
+}
+
+func quotesAt(src: []u8, at: usize) -> usize {
+    if byteAt(src, at + 1) == ByteQuote && byteAt(src, at + 2) == ByteQuote {
+        return 3
+    }
+    return 1
+}
+
+// The first byte after the last word that is not a blank.
+func byteAfter(r: &mut SourceReader) -> u8 {
+    var i = r.to
+    while byteAt(r.src, i) == ByteSpace {
+        i += 1
+    }
+    return byteAt(r.src, i)
+}
+
+// The next word, value or mark. A mark is its own byte.
+func nextWord(r: &mut SourceReader) -> u8 {
+    r.line = false
+    while r.at < r.src.len {
+        let c = r.src[r.at]
+        if r.quotes != 0 && c == ByteQuote && (r.quotes == 1 || quotesAt(r.src, r.at) == 3) {
+            r.at += r.quotes
+            r.quotes = 0
+            r.field = false
+            r.before = ReadValue
+            continue
+        }
+        if r.quotes != 0 && c == ByteBackslash {
+            r.at += 2
+            continue
+        }
+        if r.quotes != 0 && !r.field {
+            r.field = c == ByteLBrace
+            r.at += 1
+            continue
+        }
+        if alpha(c) || digit(c) < 10 {
+            r.from = r.at
+            while alpha(byteAt(r.src, r.at)) || digit(byteAt(r.src, r.at)) < 10 {
+                r.at += 1
+            }
+            r.to = r.at
+            if alpha(c) {
+                return ReadWord
+            }
+            return ReadValue
+        }
+        if r.quotes != 0 {
+            r.field = c != ByteRBrace
+            r.at += 1
+            if c > ByteSpace {
+                return c
+            }
+            continue
+        }
+        if c == ByteQuote {
+            r.quotes = quotesAt(r.src, r.at)
+            r.at += r.quotes
+            return ReadValue
+        }
+        if c == ByteSlash && byteAt(r.src, r.at + 1) == ByteSlash {
+            while r.at < r.src.len && r.src[r.at] != ByteNewline {
+                r.at += 1
+            }
+            continue
+        }
+        if c == ByteSlash && byteAt(r.src, r.at + 1) == ByteStar {
+            r.at += 2
+            while r.at < r.src.len && !(r.src[r.at] == ByteStar && byteAt(r.src, r.at + 1) == ByteSlash) {
+                r.at += 1
+            }
+            r.at += 2
+            continue
+        }
+        r.at += 1
+        if c == ByteNewline {
+            r.line = true
+        }
+        if c <= ByteSpace {
+            continue
+        }
+        // The dots of a range do not start a member.
+        if c == ByteDot && byteAt(r.src, r.at) == ByteDot {
+            r.at += 1
+            return ByteSpace
+        }
+        return c
+    }
+    return ReadEnd
+}
+
+func opensGroup(c: u8) -> bool {
+    return c == ByteLParen || c == ByteLBracket || c == ByteLBrace
+}
+
+func closesGroup(c: u8) -> bool {
+    return c == ByteRParen || c == ByteRBracket || c == ByteRBrace
+}
+
+const ByteLess: u8 = 60
+
+func nextDecl(r: &mut SourceReader) -> usize {
+    r.before = r.mark
+    let c = nextWord(r)
+    r.mark = c
+    if c == ReadEnd {
+        return SourceEnd
+    }
+    if r.quotes != 0 {
+        return PlainWord
+    }
+    if c != ReadWord {
+        let top = r.depth == r.base
+        if opensGroup(c) {
+            r.depth += 1
+            if r.expect == AtName && c == ByteLParen && top {
+                r.group = true
+                r.base = r.depth
+            } else if r.expect == AtFunction && c == ByteLParen {
+                r.expect = AtReceiver
+                r.angle = 0
+                r.foreign = false
+            } else if r.expect == AtHeader && c == ByteLBrace {
+                r.expect = AtDeclaration
+                r.base = r.depth
+            } else if c == ByteLBrace && top {
+                if r.opens {
+                    r.variants = r.depth
+                    r.opens = false
+                }
+                r.expect = AtDeclaration
+            }
+        } else if closesGroup(c) && r.depth > 0 {
+            r.depth -= 1
+            if r.depth < r.variants {
+                r.variants = 0
+            }
+            if r.depth < r.base {
+                r.base = r.depth
+                r.group = false
+                r.expect = AtDeclaration
+            } else if r.expect == AtReceiver && r.depth == r.base {
+                r.expect = AtMethod
+            }
+        } else if c == ByteSemi && top {
+            r.expect = AtDeclaration
+            if r.group {
+                r.expect = AtName
+            }
+        } else if c == ByteLess {
+            r.angle += 1
+        } else if c == ByteGT && r.angle > 0 {
+            r.angle -= 1
+        }
+        return PlainWord
+    }
+    let name = r.src[r.from..r.to].as_str()
+    if r.expect == AtReceiver || r.expect == AtHeader {
+        // The name of the receiver stands before a colon.
+        if byteAfter(r) == ByteColon || name == "mut" || name == "for" {
+            return PlainWord
+        }
+        if r.angle == 0 {
+            r.foreign = r.before == ByteDot || builtinType(name)
+        }
+        return HeadWord
+    }
+    if r.depth != r.base {
+        return PlainWord
+    }
+    let ends = r.before == ReadWord || r.before == ReadValue || closesGroup(r.before)
+    if r.group && r.line && ends {
+        r.expect = AtName
+    }
+    let expect = r.expect
+    r.expect = AtDeclaration
+    if expect == AtName {
+        return DeclaredName
+    }
+    if expect == AtType {
+        return DeclaredType
+    }
+    if expect == AtTrait {
+        return DeclaredTrait
+    }
+    if expect == AtMethod || expect == AtFunction {
+        r.expect = AtSignature
+        if expect == AtFunction && r.base == 0 {
+            return DeclaredName
+        }
+        if r.foreign {
+            return ForeignMethod
+        }
+        return PlainWord
+    }
+    if r.group {
+        return PlainWord
+    }
+    // The word func can also stand in a type, after a mark such as : or =.
+    if !r.line && (expect == AtSignature || !(ends || r.before == ByteNewline || r.before == ByteSemi)) {
+        r.expect = expect
+        return PlainWord
+    }
+    if name == "func" {
+        r.expect = AtFunction
+    } else if name == "impl" {
+        r.expect = AtHeader
+        r.angle = 0
+        r.foreign = false
+    } else if name == "trait" {
+        r.expect = AtTrait
+    } else if name == "const" || name == "var" {
+        r.expect = AtName
+    } else if name == "struct" || name == "enum" || name == "type" || name == "cap" || name == "capability" {
+        r.expect = AtType
+        r.opens = name == "enum"
+    } else {
+        r.expect = expect
+    }
+    return PlainWord
+}
+
+// A type that every package has, such as i64, u32be, str or vec4f.
+func builtinType(name: str) -> bool {
+    if name.len > 1 && digit(name[1]) < 10 {
+        return true
+    }
+    return name == "str" || name == "bool" || name == "usize" || name == "isize" || name.starts_with("vec") || name.starts_with("mat") || name == "quat" || name == "Vec" || name == "Mask"
+}
+
+// Fill the table from the file of the command.
+func noteNames(src: []u8) {
+    var r = readerOf(src)
+    // Until the end of a let, a var or the head of a for.
+    var binding = false
+    var once = false
+    var lambda = false
+    // An import binds the last word of its path, or the word after `as`.
+    var importing = false
+    var several = false
+    var alias: u64 = 0
+    // The words since the start of a match arm. A => binds them.
+    var arm: [64]u64
+    var n: usize = 0
+    var nested: usize = 0
+    while true {
+        let found = nextDecl(&mut r)
+        let c = r.mark
+        if importing && (found == SourceEnd || c == ByteSemi || c == ByteRParen || (c == ReadWord && r.line)) {
+            if alias != 0 {
+                noteName(alias, NameDeclared)
+            }
+            alias = 0
+            importing = several && c != ByteRParen
+        }
+        if found == SourceEnd {
+            return
+        }
+        if importing && c == ByteLParen {
+            several = true
+        }
+        if importing && c == ReadValue && r.quotes != 0 {
+            alias = hashOf(lastPart(src, r.at))
+        }
+        if c != ReadWord {
+            if r.quotes != 0 {
+                continue
+            }
+            if c == ByteEqual || c == ByteColon || c == ByteSemi {
+                binding = false
+            }
+            if c == BytePipe {
+                lambda = !lambda && (r.before == ByteLParen || r.before == ByteComma || r.before == ByteEqual)
+            }
+            if c == ByteGT && r.before == ByteEqual {
+                for i in 0..n {
+                    noteName(arm[i], NameLocal)
+                }
+                n = 0
+            }
+            if c == ByteLBrace || c == ByteRBrace || c == ByteSemi || (c == ByteComma && nested == 0) {
+                n = 0
+                nested = 0
+            } else if opensGroup(c) {
+                nested += 1
+            } else if closesGroup(c) && nested > 0 {
+                nested -= 1
+            }
+            continue
+        }
+        let name = src[r.from..r.to]
+        let h = hashOf(name)
+        let word = name.as_str()
+        if importing {
+            if word != "as" {
+                alias = h
+            }
+            continue
+        }
+        if found == DeclaredType {
+            noteName(h, NameDeclared | NameType)
+            continue
+        }
+        if found == DeclaredName || found == DeclaredTrait {
+            noteName(h, NameDeclared)
+            continue
+        }
+        let next = byteAfter(&mut r)
+        if r.before == ByteDot {
+            if next == ByteLParen || next == ByteLess {
+                noteName(h, NameCalled)
+            }
+            continue
+        }
+        if r.quotes != 0 {
+            noteName(h, NameUsed)
+            continue
+        }
+        if r.before == ByteAt {
+            continue
+        }
+        if r.line {
+            n = 0
+            nested = 0
+        }
+        if next == ByteColon {
+            noteName(h, NameLocal)
+            continue
+        }
+        // The name of the package itself is not a use of a name.
+        if word == "pkg" && r.depth == 0 {
+            let _package = nextDecl(&mut r)
+            continue
+        }
+        if word == "import" && r.depth == 0 && !binding {
+            importing = true
+            several = false
+            continue
+        }
+        if word == "let" || word == "var" || word == "const" || word == "for" {
+            binding = true
+            continue
+        }
+        if word == "in" || word == "arena" {
+            binding = false
+            once = word == "arena"
+            continue
+        }
+        if word == "if" {
+            // The condition of an arm binds nothing.
+            nested = 0
+            for i in 0..n {
+                noteName(arm[i], NameLocal)
+            }
+            n = arm.len
+            continue
+        }
+        if binding || once || lambda {
+            once = false
+            noteName(h, NameLocal)
+            continue
+        }
+        if r.variants != 0 && r.depth == r.variants {
+            noteName(h, NameLocal)
+        }
+        noteName(h, NameUsed)
+        if n < arm.len && next != ByteDot {
+            arm[n] = h
+            n += 1
+        }
+    }
+}
+
+// The word at the end of a quoted import path, which starts at from.
+func lastPart(src: []u8, from: usize) -> []u8 {
+    var end = from
+    while end < src.len && src[end] != ByteQuote {
+        end += 1
+    }
+    var start = end
+    while start > from && (alpha(src[start - 1]) || digit(src[start - 1]) < 10) {
+        start -= 1
+    }
+    return src[start..end]
+}
+
+// How much the file of the command needs this source.
+func needOf(src: []u8) -> usize {
+    var r = readerOf(src)
+    var need = PartUnused
+    while true {
+        let found = nextDecl(&mut r)
+        if found == SourceEnd {
+            return need
+        }
+        if found == PlainWord {
+            continue
+        }
+        let marks = marksOf(hashOf(src[r.from..r.to]))
+        var here = PartUnused
+        if found == HeadWord {
+            // The sibling gives a method or a trait to a type of the file.
+            if (marks & NameType) != 0 {
+                here = PartNeeded
+            }
+        } else if found == ForeignMethod {
+            if (marks & NameCalled) != 0 {
+                here = PartNeeded
+            }
+        } else if (marks & NameUsed) != 0 && (marks & NameDeclared) == 0 {
+            here = PartNeeded
+            if (marks & NameLocal) != 0 && found != DeclaredTrait {
+                here = PartMaybe
+            }
+        }
+        need = larger(need, here)
+    }
+}
+
+// The bytes of a file for a short look, in the free end of storage. Nothing
+// is reported, and an unreadable file has no bytes.
+func glance(path: str) -> []u8 uses /fs:ro {
+    let f = fs.open_ro(path)
+    if f.err != 0 {
+        return b""
+    }
+    defer fs.close(f.val)
+    let size = fs.fsize(f.val)
+    if size.err != 0 || size.val > storage.len - filled {
+        return b""
+    }
+    var n: usize = 0
+    while n < size.val {
+        let got = fs.pread(f.val, n, storage[filled + n..filled + size.val])
+        if got.err != 0 || got.val == 0 {
+            return b""
+        }
+        n += got.val
+    }
+    return storage[filled..filled + n]
+}
+
+// The source that the compiler reads for a file. Markup becomes Kuda first.
+func glanceSource(path: str) -> []u8 uses /fs:ro {
+    let text = glance(path)
+    if suffix(path, ".kdm") {
+        return markupForScan(path, text)
+    }
+    return text
+}
+
+// The packages of these files, for the message about a folder with several.
+func listPackages(files: []str) -> str uses /fs:ro {
+    kudac.ForgetPackages()
+    for file in files {
+        let text = glanceSource(file)
+        if text.len != 0 {
+            kudac.NotePackage(text, file)
+        }
+    }
+    return kudac.FolderPackages()
+}
+
+// Decide what to load for the file at path. partTotal stays 0 for a file that
+// is read alone. With whole, a file that needs no sibling is a package of one
+// file, so that the native compiler reads it too.
+func choosePart(path: str, whole: bool) uses /fs:rw {
+    // A file for another platform does not belong to the package of this one.
+    if !suffix(path, ".kd") || !targetSource(sourceTail(path)) {
+        return
+    }
+    let text = glance(path)
+    if text.len < 2 || text[..2].as_str() == "#!" {
+        return
+    }
+    let group = join(kudac.package_name(text, ""), "", "")
+    if group == "" {
+        return
+    }
+    // The bytes of the file stay in storage behind the look at each sibling.
+    filled += text.len
+    chooseFiles(path, text, group)
+    filled -= text.len
+    if partTotal <= 1 {
+        partFiles[0] = path
+        partTotal = 0
+        if whole {
+            partTotal = 1
+        }
+    }
+    if partTotal != 0 {
+        partPath = path
+    }
+}
+
+func chooseFiles(path: str, text: []u8, group: str) uses /fs:rw {
+    var files: [512]str
+    let n = besideFile(path, files[..])
+    var member: [512]bool
+    var starts: [512]bool
+    var needs: [512]usize
+    // A name that only a file of another package declares.
+    var far = PartUnused
+    let program = declaresMain(text)
+    var programs: usize = 0
+    if program {
+        programs = 1
+    }
+    noteNames(text)
+    kudac.ForgetPackages()
+    kudac.NotePackage(text, path)
+    for i in 0..n {
+        if files[i] == path {
+            continue
+        }
+        let source = glanceSource(files[i])
+        // Loading a file that has no bytes here says what is wrong with it.
+        member[i] = true
+        if source.len == 0 {
+            continue
+        }
+        kudac.NotePackage(source, files[i])
+        if kudac.package_name(source, "main") != group {
+            member[i] = false
+            far = larger(far, needOf(source))
+            continue
+        }
+        starts[i] = declaresMain(source)
+        if starts[i] {
+            programs += 1
+        }
+        needs[i] = needOf(source)
+    }
+    // Several files with main are several programs. Each of them can use the
+    // files without main, and no other file can use a program.
+    var need = PartUnused
+    var testNeed = PartUnused
+    for i in 0..n {
+        if files[i] == path || (starts[i] && programs > 1) {
+            member[i] = files[i] == path
+        } else if !member[i] {
+            continue
+        } else if suffix(files[i], "_test.kd") {
+            testNeed = larger(testNeed, needs[i])
+        } else {
+            need = larger(need, needs[i])
+        }
+    }
+    let most = larger(need, testNeed)
+    if most == PartUnused && far == PartUnused && !namesFull {
+        return
+    }
+    // The same buffer as for the package check, which comes later.
+    kudac.CheckTests(testing)
+    let code = kudac.CodeAlone(text, image[image.len / 2..image.len])
+    if far != PartUnused && (code == 2002 || code == 2005) {
+        partMixed = join(join("note: ", kudac.FolderPackages(), ". The files of "), group, " do not see the others")
+    }
+    // The folder of a program can hold files that have nothing to do with it, so
+    // a program that the checker accepts keeps its local names.
+    if !namesFull && (most == PartUnused || (most == PartMaybe && program && code == 0)) {
+        return
+    }
+    // The tests of other files are left out, as in a folder build, unless this
+    // file uses a name from one of them.
+    for i in 0..n {
+        if member[i] && (files[i] == path || testNeed != PartUnused || !suffix(files[i], "_test.kd")) {
+            partFiles[partTotal] = files[i]
+            partTotal += 1
+        }
+    }
+}
+
+func larger(a: usize, b: usize) -> usize {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+// The files that a folder build reads, and the _test.kd files, in the order
+// of their names. path is always one of them.
+func besideFile(path: str, files: []mut str) -> usize uses /fs:ro {
+    if files.len == 0 {
+        return 0
+    }
+    let own = sourceTail(path)
+    let dir = str.slice(path, 0, path.len - own.len)
+    var list: [65536]u8
+    files[0] = path
+    var n: usize = 1
+    let got = fs.list(parent(path), list)
+    if got.err != 0 {
+        return n
+    }
+    var p: usize = 0
+    while p + 20 <= got.val {
+        let width = (list[p + 16] as usize) + (list[p + 17] as usize) * 256
+        if width < 20 || width > got.val - p {
+            break
+        }
+        var end = p + 19
+        while end < p + width && list[end] != 0 {
+            end += 1
+        }
+        let name = list[p + 19..end].as_str()
+        let plain = list[p + 18] == 8 && list[p + 19] != ByteDot && targetSource(name) && name != own
+        p += width
+        if !plain {
+            continue
+        }
+        if n == files.len {
+            // No package has this many files, so the file is not a part of one.
+            files[0] = path
+            return 1
+        }
+        let file = join(dir, name, "")
+        var j = n
+        while j > 0 && afterName(files[j - 1], file) {
+            files[j] = files[j - 1]
+            j -= 1
+        }
+        files[j] = file
+        n += 1
+    }
+    return n
+}
+
+func loadPart() uses /fs:rw {
+    loadFiles(partFiles[0..partTotal])
+    findPart()
+}
+
+func findPart() {
+    for u in 1..unitCount + 1 {
+        if partPath != "" && !trusted[u] && unitName[u] == partPath {
+            partUnit = u
+        }
+    }
+}
+
+// Whether a declaration belongs to another file of the package.
+func besidePart(d: usize) -> bool {
+    let unit = tokens[decls[d].name].unit
+    return partUnit != 0 && unit != partUnit && module[unit] == root
+}
+
+// After an error: a name can stand in the folder, but in another package.
+func mixedNote() uses /io/stderr:wo {
+    if partMixed != "" {
+        eprintln("{}", partMixed)
+    }
+}

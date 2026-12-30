@@ -7,12 +7,129 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- A native function with a `uses` row must declare the runtime operations in its body. For example, add `/env:ro` to a function that calls `os.env`, even when `main` already lists it. Separate `/fs:ro` and `/fs:wo` entries do not cover an operation that requires `/fs:rw`.
+
 ### Added
 
 - Native programs can use signed `par for` ranges, nested `par`, channel selection with `alt`, computed arena and channel sizes, and fused iterator pipelines. [The language reference](docs/SPEC.md) describes the checks and runtime limits.
 
 - Native packages support selective imports, generic traits, record and enum initializers, and optional propagation. `kuda test --list` includes `unit` and `bench` blocks. A `bench` block runs once without timing.
 
+- Native capability masks limit the operations available inside `rfork(CAP_…)` blocks. Linux programs can run a block or function in a child process with `CAP_ISOLATE` or `os.isolate`. See the [language reference](docs/SPEC.md#capability-scopes).
+- Linux builds support `--seal=strict` and optional signed receipts. Use [`kuda verify-receipt`](kudac/standalone/README.md#sign-and-verify-a-sealed-program) with a trusted public key to check a release.
+
+- Run `kuda miri` to interpret a program and `kuda sim` to compare repeated executions on Linux. The standalone compiler also provides `acid`, `fix`, `mod`, `pprof top`, `explain --caps` and `verify-receipt`. See the [tooling guide](docs/TOOLING_AND_ENTERPRISE.md#inspect-a-program).
+
+### Fixed
+
+- `kuda verify` now distinguishes a float divisor that might be zero from one known to be zero at the division. It still reports `div_non_zero COUNTEREXAMPLE` for zero literals and branches such as `if d == 0.0 { return 1.0 / d }`. Integer checks are unchanged. A divisor with an unknown type reports `UNPROVEN` and exits with status 1.
+
+- `kuda explain-error` knows `KD2603`, `KD2604` and `KD2605` (`@derive`) and `KD5015` (`kuda audit`: a version that is neither a tag nor a commit). The compiler printed these four codes, and `explain-error` answered `unknown diagnostic code`. The advice for `KD1000` named a Go test of the retired compiler; it now says to install the compiler again.
+- `kuda fmt --check` names the file and the first line that differs, as `main.kd:12: the format differs from the output of kuda fmt, first on this line`, on the error stream. It printed nothing and only exited with status 1, for `.kd` and `.kdm` files, so the place had to be found with a `diff` against the output of `kuda fmt`. The exit status is unchanged.
+
+## [0.21.0] - 2026-12-30
+
+### Added
+
+- **FTLC MIR overdrive & runtime primitives (`#497`, `#500`):** `--time`, `--diff-opt`, hugepages, `--facts`, magic div/mod, InstCombine, cold outlining, `proc.cell_seccomp` + `proc.cell_overlay`, and anonymous mmap builtins `mem.map_rw` / `mem.unmap`.
+- **16 MiB bundled source capacity & 2M token limit:** raised compiler `library` bundle buffer to 16 MiB (`packages.kd`), token limit to 2,097,152, and source size limit to 12,582,912 bytes; promoted `x.*` stdlib packages (`#484`).
+- **RFC 9110 HTTP status texts (`#490`):** added reason phrases for `202 Accepted`, `307 Temporary Redirect`, `402 Payment Required`, `422 Unprocessable Content`, `426 Upgrade Required`, `502 Bad Gateway`, and `504 Gateway Timeout` in `std.http`.
+- **Selena & Studio stacks (`#470`, `#474`, `#487`):** `--target=webgpu`, `?embed` / `?embed&transparent`, Parallax streaming scene, RGBA transparency preservation through post shaders, and the unified Kuda documentation site.
+- **Factotum, Vault, PQ mTLS & `std.mesh`:** first-class `/factotum` capability (`std.factotum` with Shamir GF(256), ChaCha20-Poly1305 AEAD, 4-version Transit rotation, scoped leases, keyless P-256 signing), RFC 8446 TLS 1.3 server + mutual TLS (`X25519MLKEM768` hybrid PQ, `PeerCommonName`, `PeerIssuerCommonName`, `PeerCertSha256`, `PeerCertNotAfter`), `std.ec` constant-time deterministic P-256 signing, `std.x509` CA/leaf builders, and `std.mesh` zero-trust PQ UDP mesh.
+- **`kuda lock` test tracking:** `[package.tests]` SHA-256 table, 8,192-file / 1 MiB lock limits, empty root `commit = ""`, and `.eusocia` directory ignore.
+
+### Fixed
+
+- ASI member edge-case handling (`#492`), `emit_gopkg_mir_amd64` antecedent/div implications (`#491`), TLS missing-leaf race (`#488`), constant-time validation after uninitialized `var`/`let` (`#486`), seccomp arm64 syscall map for `--facts`/`--seal` (`#497`), `kuda lsp`/`kuda mcp` version reporting, and `kuda targets`/`kuda help build` accuracy.
+
+### Previous Unreleased Notes (Included in 0.21.0)
+
+### Added
+
+- Selena post shaders can return explicit color outputs through `Fragment`. This lets a tone-mapping pass preserve alpha at the silhouette.
+
+- Use [`?embed&transparent`](docs/SELENA_GRAPHS.md#embed-a-graph-in-a-page) on a Selena WebGPU graph to composite its premultiplied output over another scene or the page.
+
+- Open a compiled Selena WebGPU page [with `?embed`](docs/SELENA_GRAPHS.md#embed-a-graph-in-a-page) to control playback, reset the camera and sample a lens exposure from a Kuda browser module. The graph pauses work outside the viewport. A motion kernel can export `Control` to edit its own uniforms without reloading the graph.
+- The [Kuda site](site/README.md) now builds the specification, EBNF summary, parser rules and idioms guide from the same sources as the compiler documentation. Open `/docs` for walkthroughs or search `/api` for library declarations.
+
+- The native kits include the Parallax streaming scene and the local geometry server. The WebGPU checker exercises full-heap replacement, cancellation and recovery. The player now releases the response reader when delivery fails or the camera cancels a request.
+- `std.tls`: added `PeerIssuerCommonName` (cleared on `Clear`) and `std.x509`: added `IssuerCN` (factored with `SubjectCN` via `extractCN`) exposing the verified leaf client certificate's issuer CN on mutual-TLS server connections for confused-deputy-proof multi-CA RBAC across federated clusters.
+- `std.tls`: added `PeerCertSha256` and `PeerCertNotAfter` (cleared on `Clear`) exposing the verified leaf client certificate's SHA-256 DER digest and `notAfter` Unix timestamp on mutual-TLS server connections for exact certificate revocation (CRL) checks.
+- `std.x509`: added `OID_CLIENT` (`id-kp-clientAuth`), `SubjectCN`, `VerifyClient`, and keyless-capable Cluster CA leaf builders (`BuildLeafTbsP256`, `AssembleSignedCertP256`, `SignLeafCertP256`).
+- `std.tls`: added full RFC 8446 mutual TLS 1.3 (client & server, local & keyless Factotum P-256 signing, hybrid PQ `X25519MLKEM768`) with `ConnectMtls`, `ConnectHybridMtls`, `ConnectMtlsBegin`, `ConnectMtlsComplete`, `ServerStartHandshakeMtls`, `ServerTakeClientFlight`, `AcceptMtls`, `AcceptMtlsBegin`, `AcceptMtlsComplete`, `PeerCommonName`, and `IsMutualTls`.
+- `std.ec`: added `PublicKey`, RFC 6979 deterministic P-256 signing `SignDeterministic`, and canonical ASN.1 DER encoder `EncodeDerSig`.
+  - For P-256, no branch, index, loop count or division in `SignDeterministic` and `PublicKey` depends on the private key or on the nonce. `SignDeterministic` carries `@constant_time`, and so does every function of `std.ec` that it calls. `PublicKey` carries it too. `PublicKey` refuses P-384, because the library has no P-384 code whose time is independent of the key.
+  - `scripts/test_std_ec.kd` has the P-256 vectors of RFC 6979 with SHA-256, a hash whose first candidate for the nonce is refused, edge keys, and 256 random pairs. `scripts/test_kudac_constant_time.kd` checks the functions on three platforms.
+- `std.x509`: added `MakeSelfSignedP256` (X.509 v3 DER certificate with CN + SAN `dNSName`, critical `BasicConstraints CA:TRUE`, and critical `KeyUsage digitalSignature|keyCertSign`) and 64-char-wrapped `DerToPem`.
+- `std.factotum`: added keyless P-256 signing (`KEY_P256 = 4`, `VaultSignP256`, 9P path `/sign-p256/<name>` checked under `PolicyScope.AllowSign`, and `ClientSignP256`).
+- `std.tls`: added RFC 8446 TLS 1.3 *server* mode with hybrid post-quantum `X25519MLKEM768` (`0x11EC`) and classical `X25519` (`0x001D`) fallback (`ServerStartHandshake`, `ServerFinishHandshake`, `ServerTakeClientFinished`, `Accept`, `AcceptBegin`, `AcceptComplete`), decoupled from `std.factotum` for keyless remote signing handshakes.
+- `std.mesh`: new post-quantum zero-trust UDP mesh module (`X25519 + ML-KEM-768 + ML-DSA-65 + ChaCha20-Poly1305`) with `Identity`, `GenerateIdentity`, `IdentityFingerprint`, 64-packet sliding `ReplayWindow` (`ReplayInit`, `ReplayCheck`, `ReplayAccept`), `Handshake`, `Session`, `BuildHandshakeInit`, `RespondHandshake`, `CompleteHandshake`, `WipeHandshake`, `CloseSession`, `SealPacket`, `OpenPacket`, and `UdpBind`/`UdpSendPacket`/`UdpRecvPacket`. Nobody outside this project has reviewed it.
+  - The first packet names the responder, and another node refuses it. Both signatures and the two session keys depend on the ML-DSA-65 keys of both nodes, so a peer cannot pass the packet of another node on as its own.
+  - The library draws the ephemeral secrets, completes a handshake once and wipes them then. A handshake packet that arrives twice, or a wrong one, does not change a session that is in use (error 114). A send counter does not wrap.
+  - The session of the responder is `Pending` until it opens the first packet of the initiator. Until then it cannot send.
+  - `scripts/verify_mesh.kd` proves the rules that decide whether a packet number is fresh, whether a session takes keys, and whether it may send. The movement of the replay bitmap is tested against a model in `scripts/test_std_mesh.kd`, not proved.
+- `std.factotum` Vault primitives: Shamir Secret Sharing over GF(256) (`0x11b` polynomial: `ShamirSplit`, `ShamirSplitRand`, `ShamirCombine`, `ShareToHex`, `ShareFromHex`), ChaCha20-Poly1305 MEK wrapping and encrypted-at-rest secret storage (`WrapKey`, `UnwrapKey`, `EncryptSecretAtRest`, `DecryptSecretAtRest`), 4-version Transit encryption, rotation, and rewrap (`VaultPutVersion`, `VaultRotate`, `VaultLatestVersion`, `VaultTransitEncrypt`, `VaultTransitDecrypt`, `VaultTransitRewrap`), and scoped lease/TTL policy filtering (`PolicyScope`, `PolicyInit`, `PolicyAllowName`, `PolicyAllows`, `HandleFrameScoped`).
+- `kuda.toml` capability ceiling and lockfile support for `/factotum:ro`, `/factotum:rw`, and `/factotum:ctl` (`PKG_CAP_FACTOTUM_*` in `kudac/pkg.kd` and `kudac/standalone/lock.kd`), fixing `KD4202` rejections when declaring `allow = ["/factotum:ctl", ...]`.
+- `std.plan9.P9_DOTL_CREAT` alias (`64`, matching `P9_DOTL_CREATE`).
+- `kuda lock` also writes the SHA-256 of each `*_test.kd` file, in a table `[package.tests]` after `[package.sources]`. In a project with a `kuda.lock`, a `build`, `run` or `check` of a test program such as `tests/e2e_test.kd` works if the file matches the table, and stops with `KD5010` if it changed or is not listed. Before, it always stopped.
+  - The table has the tests of the whole package, also those outside `src/`. A package without tests gets the same lock as before.
+  - `kuda test` still reads the tests without the lock, and a changed test that a build does not name does not stop it. The capabilities of the tests are not in `uses` of the lock. A program that is built from one obeys `[capabilities]` in `kuda.toml`.
+  - A lock without the table stays valid. v0.20.0 refuses a lock with the table: its `build`, `run`, `check` and `test` stop with `KD5010`.
+  - The compiler reads up to 8,192 files from a lock and a lock of up to 1,048,576 bytes. The limits were 2,048 files and 262,144 bytes.
+
+### Fixed
+
+- `SignDeterministic` and `PublicKey` of `std.ec` leave no copy of the private key, of the nonce or of a value that gives one of them on the stack. Before, the inverse of the nonce stayed there after each signature, and with the signature and the hash it gives the private key. In a program built with `--direct` the key and the nonce stayed there too. Reading them took another fault, one that shows old stack memory.
+  - Both functions now write zeros over the 8 KiB of stack below them before they return, so they need about 8.4 KB of stack. `SignDeterministic` needed 1,952 bytes in a default build. A program that limits the stack of a caller to less, for example with `@realtime(max_stack = 4KiB)`, stops with `KD8003`.
+  - They do not clear the key in the memory of the caller, the registers of the processor or the stacks of other threads.
+  - `scripts/test_std_ec.kd` reads the stack after a signature and after a public key, and looks for five secret values.
+- `@constant_time` checks the statement that follows a `var` or `let` without a first value. The check skipped the first token of the next line, so `var x: u64` followed by `if secret != 0 { ... }` built without `KD4401`.
+- Mutual TLS on the server side of `std.tls`:
+  - A client that the server refuses can read why. `AcceptMtls` and `AcceptMtlsComplete` sent the alert under the handshake key, when the client already expected the application key, so every client reported a record that does not decrypt. For a certificate of an unknown authority, `openssl s_client` now reports `tlsv1 alert unknown ca`, and the `Read` of a Kuda client gives `TlsErr.Alert(48)`. A client that writes before it reads can still miss the alert when the server closes the socket at once; `docs/PACKAGES_AND_STDLIB.md` says how a server avoids that.
+  - `AcceptMtlsComplete` after `AcceptBegin` fails with `TlsErr.Unexpected`. It returned success for a client that nobody had asked for a certificate. `ServerTakeClientFlight` refuses a handshake without a request too, and `ServerTakeClientFinished` one with a request.
+  - An accept or a connect that fails leaves no trace of the last peer in the `Conn`. Before, a new client that closed at once left the old connection there: `IsMutualTls` was `true` and `PeerCommonName` gave the name of the last client.
+  - If the client ends the handshake with an alert, the server returns `TlsErr.Alert(code)`. It was `TlsErr.Record` or `TlsErr.Unexpected`.
+- `std.tls`: `ConnectMtls` and the other functions with a client certificate fail with `TlsErr.Scheme` if the server does not take ECDSA with P-256 and SHA-256, the one scheme that the client can sign with. Before, they sent the certificate and a signature that the server had not asked for, and returned success.
+- `std.x509`: `VerifyClient` fails with `CertErr.TooLong` if the common name of the client is longer than the buffer. It cut the name, so two clients could get the same one. Through `std.tls` the limit is 256 bytes, and the same limit holds for the issuer name that `PeerIssuerCommonName` returns, which was cut too.
+- `std.x509`: `BuildLeafTbsP256` and `SignLeafCertP256` give certificates that differ in a date, a purpose, the issuer or the DNS name different serial numbers. Before, only the key and the subject counted, so a renewed certificate had the number of the old one, and revoking one revoked both.
+- `scripts/test_std_tls_mtls.kd` and `scripts/test_std_tls_server.kd` take the dates of their certificates from the clock. The dates were fixed, and both suites would have failed from 1 January 2027 on.
+- `kuda lock` now leaves `commit = ""` for the root package (`source = "root"`) so committing `kuda.lock` does not cause `KD5010` drift when root `HEAD` advances. Dependency git commits remain pinned as before. After the upgrade, run `kuda lock` once in a project that is in a Git repository: `kuda lock --verify` and `kuda audit` report `KD5010` for a lock that the earlier compiler wrote.
+- `kuda lock` now ignores `.eusocia` directories (`lk_is_ignored_dir` in `kudac/standalone/lock.kd`).
+- A program can have 2,097,152 tokens and 12,582,912 bytes of source. The limits were 1,048,576 tokens and 6,291,456 bytes. The compiler's own source had reached 1,013,270 tokens for Linux and 1,041,617 for macOS, and 5,551,688 bytes: 6,955 more tokens would have stopped the macOS build of the compiler with `compiler capacity: more than 1048576 tokens`. The compiler now reserves 1,004 MB of address space at each start, 82 MB more. A check of a file with one function uses 18 MB instead of 16 MB, and a build of the compiler itself 223 MB as before.
+  - A build that is refused for the size of its source names the limit before the file: `compiler capacity: more than 12582912 bytes of source in all packages`. `kuda check` did; `kuda build` printed only `source size limit`.
+  - `scripts/test_kudac_capacity.kd` builds and runs a program above each former limit, and expects the refusal above each new one.
+- `kuda targets` and `kuda help build` say what each platform has today. `kuda targets` said that Linux/arm64 has no `--seal`, which it has, and it did not name `--pprof` and `--io=uring`, which only Linux/amd64 has. `kuda help build` named three of the six platforms; it points to `kuda targets` now.
+- `kuda lsp` and `kuda mcp` report the version of `kuda version` in their greeting. They said `0.9.0-dev`. `scripts/test_kudac_tools.kd` compares the four places, so a release cannot miss one again.
+- `scripts/run_suites.kd` and the release package run 23 more test scripts, 72 suites in all. No list named them, so nothing ran them, and three had gone wrong unseen:
+  - `scripts/test_kudac_wasm_methods.kd` called the functions of a WebAssembly module by their Kuda names. It failed since `@export("name")` gives the name in the module.
+  - `scripts/test_kudac_gopkg.kd` and `scripts/test_kudac_wasm_lift.kd` held the path of a compiler on one machine as their default. The default is `./bin/kuda`, and both print `SKIP` if there is no `go` on `PATH`.
+  - One case of `scripts/test_kudac_tape.kd` expected two lines of four tasks next to each other. On a busy machine another line comes between them, and the case failed.
+- `scripts/selfhost_native.kd` now isolates `diagnostic()` test fixtures under `<output>/diag` and unlinks each fixture after checking so sibling files sharing a package name cannot interfere during `kuda verify`.
+
+- First-class `/factotum` capability (`SEMA_USE_FACTOTUM`, path bit `2048u64`, `Allowed.factotum` in `cell-run`, `SealInfo.Factotum` in `std.plan9.VerifyElfSeal`), `AF_UNIX`-only runtime bridge (`factotum.dial_unix`/`read`/`write`/`close` on Linux amd64/arm64, macOS arm64 libSystem, and Windows stubs), and the new `std.factotum` stdlib module (`Vault` with HMAC-SHA256, ChaCha20-Poly1305 AEAD, metadata-only JSON, byte-zeroing wipe, and secret scrubbing; pure 9P2000.L `HandleFrame` server and `ServeConn`; and zero-ambient-secret `ClientDialUnix` client requiring only `/factotum:ctl, /clock:ro` with zero `/net`, `/env`, or `/fs`).
+- `std.plan9` now also exports `Tstatfs`/`Rstatfs` (`8`/`9`), `Tlcreate`/`Rlcreate` (`14`/`15`), `Tmkdir`/`Rmkdir` (`72`/`73`), `Tunlinkat`/`Runlinkat` (`76`/`77`) wire codecs and the reusable zero-GC `ExportDir` host-directory 9P2000.L handler (`ExportDirState`, `ExportDirInit`, `ExportDirHandleFrame`) with strict path-traversal rejection and read-only gating.
+- `std.plan9` now provides the complete 9P2000.L message/flag/errno constant set, a pure zero-allocation wire codec (`VersionMsg`, `AttachReq`, `WalkReq`/`WalkResp`, `LopenReq`/`RlopenResp`, `GetattrReq`/`Attr` with exact 153-byte `v9fs`-compatible payload, `ReadReq`/`Rread`, `WriteReq`/`Rwrite`, `ReaddirReq`/`Rreaddir` with `AppendDirent`/`ReadDirent`, `Tclunk`/`Rclunk`, `Tflush`/`Rflush`, `Rlerror`), a 64-slot fixed-slab `FidTable`, a fail-closed ELF64 `.kuda.seal` verifier (`VerifyElfSeal`) matching `kudac/standalone/cell.kd`, and a thin TCP/`AF_UNIX` framing transport and client (`ReadFrame`, `WriteFrame`, `ClientDial`, `ClientHandshake`, `ClientWalk`, `ClientOpen`, `ClientGetattr`, `ClientRead`, `ClientWrite`, `ClientReaddir`, `ClientClunk`, `ClientReadFile`, `ClientWriteFile`). All previous exports remain compatible.
+
+- `rfork(1) { ... }` and `bind(from, to)` build for Linux. A program that the block starts with `proc.run`, `proc.spawn`, `proc.start` or `proc.start_pipes` sees the folder or file `from` at the path `to`, and so does everything that it starts. No other program sees the change. See "Start a program in a private namespace" in `kudac/standalone/README.md`.
+  - `bind(from, to, plan9.MOUNT_READONLY)` makes the binding read only. `std.plan9` has the new name `RFNAMEG` for the flag 1 of `rfork`.
+  - `main` needs the new capability `/proc/ns:ctl`. `/proc:ctl` grants it too.
+  - If the kernel refuses, the call that starts the program fails. The program never runs without its bindings.
+  - The compiler refuses an `fs` call with a path in the block, `rfork` in a program with `par`, `chan` or `alt`, in `@realtime` code, with `--tape`, with `--seal` when it sets rules for files, and for every platform but Linux.
+- `scripts/run_suites.kd` runs the test suites of the compiler at the same time, each with a private `/tmp`: `kuda run scripts/run_suites.kd -- <compiler> [--jobs=N] [--out=<folder>] [suite ...]`. `scripts/package_selfhost_native.kd` runs the suites with it.
+- New suite `scripts/test_kudac_namespace.kd`.
+
+- `scripts/ptx_rows.kd` prints shaders for Apple GPUs in Metal Shading Language. The new module `metal-glimmer` holds the kernels of the Glimmer model: paired normalization, packed projections, attention over a ring or over pages, matrix tiles, attention for a prompt, cache writes and the choice of the next token. The attention of the `metal-decoder` module now guards against scores of negative infinity. See [the native reference](docs/NATIVE.md#shaders-for-apple-gpus).
+
+- `kuda test`, `kuda verify` and `kuda explain` work on one file of a larger package. If the file uses a name from another file of its package, the command reads the package too and tests, verifies or shows only the file that you named. Before, such a file got `KD2002` or `KD2005` for each of these names. See "Name one file of a package" in `kudac/standalone/README.md`.
+  - `kuda test shop/cart.kd` runs the tests of `cart.kd`. `--fn` and `--changed` work with it.
+  - If a folder holds several files with `func main`, each of them is a program that can use the files without `main`.
+  - The usage of `kuda explain` names a folder too. The command took one before and did not say so.
+  - `kuda help test`, `kuda help verify` and `kuda help explain` say what a file and a folder mean.
+  - `kuda check`, `build`, `run`, `facts` and `lint` still read a single file alone.
+- A folder with files of more than one package gets a `KD5005` that names them: `this folder holds more than one package: app (app.kd), far (far.kd)`. `kuda check --json` lists them under `packages`. A file that uses a name from the other package gets the same list as a note.
 - The browser target supports asynchronous functions and callbacks with `browser.Await`, `browser.TryAsync`, optional method calls with `browser.Invoke`, and block-scoped `defer` for cleanup on success and failure.
 
 - Browser modules can embed text with `@embed_str`, export constants, iterate host collections, choose values with `if`, read optional properties and handle 32-bit flags. See [the browser reference](docs/WEB_AND_GFX3D.md).
@@ -30,19 +147,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `clock.sleep_ms` in a program with tasks waits and lets the other tasks run. In a Windows program without tasks it still returns at once.
   - A Windows program that uses the network through a library, such as `x.web` or `std.https`, now builds. Before, the build stopped with `unsupported Linux system call on Windows`.
   - A program that has no tasks has the same bytes as before.
+- Programs for `windows/amd64` can send binary messages over a secure WebSocket with `net.wss_dial`, `net.wss_send` and `net.wss_close`, and change the title of their window with `window.caption`. See "Send binary messages from a Windows window" in `kudac/standalone/README.md`.
+  - `net.wss_dial` needs `/net:rw`, because it looks up the name of the host. A certificate that Windows refuses gives error 129, and so does a server without TLS.
+  - There is no call to receive, and a dial can block for up to 13.5 s.
+  - A program with `par`, `chan` or `alt` cannot use these four calls. The build says so with `KD2415`.
 - `kuda lsp` answers `textDocument/definition`, `references`, `prepareRename`, `rename` and `completion` for `.kd` documents. It knows functions, methods, structs, enums, variants, fields, constants, package variables, parameters and locals, in all files of the package. See "Names" in `kudac/standalone/README.md`.
   - Where the server is not sure what a name means, it answers `null` or an empty list.
   - A rename changes every use in the package or nothing. The server checks the result before it answers. Otherwise it gives the error `-32602` with the reason, for example `the package already declares Sum`.
   - Definition also finds a declaration in an imported package of the same module, if its folder is on disk.
   - Completion lists at most 200 names, each with its type or signature. It works in a line that is not finished yet, such as `let a = point.`.
 - `kuda mcp` takes up to 262,144 bytes of source per call. The limit was 49,152 bytes. A message and a reply can have 1,048,576 bytes.
+- Selena samples area lights: `uniformDisk`, `uniformSphere` and `uniformCone` give a point or a direction with its density. A cone as narrow as the sun keeps its shape in 32-bit floats. See [sampling](docs/SELENA_SAMPLING.md) (`#379`).
+- Selena shades metals from measured indices: `ggxConductorFresnel` takes the index of refraction and the extinction, and `ggxEnergyCompensation` gives back the light that `ggxBRDF` loses on a rough metal, for each view angle. See [GGX](docs/SELENA_GGX.md#correct-a-rough-metal) (`#380`).
+- Selena has a pinhole camera and glass: `cameraRay`, `refractRay` and `fresnelDielectric`. `cameraRay` puts `uv = (0, 0)` at the top left, as `screen.uv` does. `refractRay` takes the same normal and index ratio for a ray that enters and a ray that leaves. See [ray frames](docs/SELENA_RAY_FRAMES.md#generate-camera-rays-and-dielectric-refraction) (`#384`).
+- Selena lights a surface from its surroundings: `pbrEnvBRDFApprox` for the reflection and `pbrSkyIrradiance` for a sky of three colors. See [materials](docs/SELENA_PBR.md#light-a-surface-with-the-three-color-sky) (`#385`).
+- Selena has the tone mapper Khronos PBR Neutral, `toneKhronosPBR`, and converts colors with `rgbToHsv` and `hsvToRgb`. See [color spaces](docs/SELENA_COLOR.md) (`#389`).
+- `kuda build -o` keeps a copy of each program in a build cache, and the next build with the same input copies it. The program has the same bytes as without the cache. See [The build cache](kudac/standalone/README.md#the-build-cache).
+  - The key covers the whole compiler, every argument except the output name, the platform, `kuda.toml`, `kuda.lock`, the variables that decide where imports come from, and the text of every source.
+  - The copies are in `$KUDA_CACHE_DIR`, `$XDG_CACHE_HOME/kuda/build` or `$HOME/.cache/kuda/build`, at most 512 programs and 268,435,456 bytes. Delete the folder to clear it.
+  - `--no-cache` builds without it, and `KUDA_NO_CACHE=1` does so for every build. A build that prints a `note:` line or writes a report never uses the cache.
+- `kuda build --direct` generates code without the MIR optimizer, as `--mir=off` does.
+- `std.selena.RenderGraphTexture` reads one surviving `rgba16float` attachment on Metal, optionally with GPU feedback. `UnpackRGBA16Float` converts the samples to RGB, BGR, RGBA or ABGR for OpenEXR and PNG output.
+- The [Parallax example](docs/SELENA_GRAPHS.md#export-an-ungraded-frame) separates the underwater lighting from the display grade. On Apple Silicon it saves linear OpenEXR and 16-bit sRGB PNG frames with up to 16 shutter samples or 64 samples with `--lens`.
+- [`std.selena.SampleLens` and `FocusedCameraRay`](docs/SELENA_FILM.md#focus-a-ray-and-a-raster-camera) let ray tracing and rasterization share a pupil sample and focus plane.
+- [`kuda build --target=webgpu --accumulate PASS`](docs/SELENA_GRAPHS.md#focus-a-still-in-webgpu) lets a Kuda motion file sample a lens over a paused frame. WebGPU averages the samples in the existing HDR target and restarts after camera or geometry changes.
+- [WebGPU stills](docs/SELENA_FILM.md#save-a-webgpu-still) can now save a linear HALF OpenEXR before grading. Add `--focus-depth TEXTURE` and a Kuda `FocusDistance` export to set focus by tapping the scene.
+- [The Kuda site](site/README.md#build) serves the two Parallax players through Shimu and builds the classic scenes with Kuda's browser and WebAssembly targets. `std.http.BeginEmbeddedHTMLFile` opts a streamed HTML file into same-origin framing.
+- A program that is built with `--pprof` also writes its profile to the file in `KUDA_CPUPROFILE` when you start it without `--cpuprofile=`. See [the profiling guide](docs/PROFILING.md).
+- `kuda build --target=webgpu` writes one HTML page that runs a Selena pass graph with WebGPU. See [pass graphs](docs/SELENA_GRAPHS.md).
+- `--seal` builds for Linux/arm64. A test checks the file. No test starts a sealed program on an Arm machine.
+- A sealed program can be kept to folders. A row of `main` such as `/fs/srv/in:ro` or `/fs/srv/out:rw` names them, and so do the build flags `--seal-ro=<path>` and `--seal-rw=<path>`. See [Keep a program to some folders](kudac/standalone/README.md#keep-a-program-to-some-folders).
+- `std.mldsa` signs with ML-DSA-65 and verifies the signature. Do not rely on it for secret keys: no command measures its timing.
+- `x.mdpp` turns Markdown into HTML while the program runs, with formulas and footnotes: `mdpp.Render(src, out)`. `@mdpp` and `@mdpp_file` use it, so a page with formulas or footnotes builds.
+- `std.env` reads an environment variable as text, a number or a `bool`, with a default. `std.uuid` makes random UUIDs (version 4), and reads and writes them.
+- `kuda build --target=browser --compact` writes a shorter module, with short names and no line breaks. Exported names stay.
+- `std.tls` and `std.https` offer the key exchange X25519MLKEM768 beside X25519, and the server chooses. v0.20.0 offered X25519 only.
 
 ### Changed
 
+- **Promoted `x.*` modules into `std.*` and moved `x.netplay` out of repo.** **Breaking** for programs importing the old `x.*` names:
+  - `x.web` -> `std.web`
+  - `x.mdpp` -> `std.mdpp`
+  - `x.media` -> `std.media`
+  - `x.scene3d` -> `std.scene3d`
+  - `x.font` + `x.textlayout` -> `std.textlayout` (plus full i18n/BiDi/Arabic shaping, grapheme/line breaking, paragraph presentation, vertical writing modes, and hit-testing/caret geometry)
+  - `x.turboquant` -> folded into `std.sci`
+  - `x.netplay` -> moved to `shimu.netplay`
+  - `x/` is now strictly an experimental incubator (currently hosting `x.browser` for `--target=browser`).
+
+- `kuda build` uses the intermediate form MIR by default for Linux and macOS. In v0.20.0 you had to pass `--mir`. `--direct` or `--mir=off` turns it off.
+- A row of `main` for a folder, such as `/fs/data:ro`, covers file calls. v0.20.0 refused it with `KD4201`. The compiler does not compare the folder with the paths that the program opens: only `--seal` keeps the program to it.
+- A sealed program may call `clock.sleep_ms`. In v0.20.0 the build stopped with `system call 35 has no name`.
+- `x.slides` is gone: `import x.slides` stops with `KD5002`. **Breaking** for a program that imports it. Its timing and easing functions, from `Clamp01` to `BeatPulse`, are in `std.keyframes`, and `MixPcm16Clamped` is in `x.media`. `TransitionWeight`, the four `Kinetic` functions, `SynthAudioCueSample` and `FillAudioCueBuf` left this repository, and so did the program in `slides/`.
+- `kuda verify` on one file with `@realtime` reads the package of the file and checks the machine code of its functions. Before, it printed `@realtime is not verified in one file of a package` and passed. A file that breaks the rule, or whose imports are not in the module cache, fails now. `kuda check` on one file still prints that note.
+- `kuda verify --protocol` takes a file without `func main` and reads its package. Before, it stopped with `pass a package directory or a program with main`.
+- `kuda build` is faster. The programs keep their bytes, except with `--pprof`, which has the new variable. These are medians on one Linux x86-64 machine with other work on it. The runs of the old and the new compiler took turns.
+
+  | Build | Before | Now, without the cache | Now, copied from the cache |
+  |---|---|---|---|
+  | The compiler itself, 9 runs each | 2,884 ms | 1,304 ms | not cached |
+  | `deltadbd`, a database server of 308,729 bytes, 10 runs each | 211 ms | 105 ms | 66 ms |
+  | `examples/hello_cell.kd`, 40 runs each | 12.8 ms | 9.8 ms | 9.3 ms |
+
+  The first build that fills the cache takes some milliseconds more: 107 ms for `deltadbd` and 11.9 ms for `hello_cell.kd`.
+- A default build sends more functions through the intermediate form MIR. For the compiler's own source it is 5,226 of 5,289 functions (98.8 percent), and it was 97.4 percent. `kuda build --mir=count` prints the share of your program. Programs print the same as before. See "Compile through the intermediate form" in `kudac/standalone/README.md`.
+  - `arena` blocks, `os.resources()` and most loops that fill or copy no longer keep a function out of MIR.
+  - `xs[i] = ys[i] + zs[i]`, and the same with `-` and `*`, handles 16 bytes per step for `i32`, `u32`, `f32` and `f64`.
+  - MIR computes an equal value once across branches, uses a shift or a mask for `/` and `%` of an unsigned number by a power of two, and leaves out a store that a later store covers.
+  - A loop keeps the vector code that `--direct` gives it. If MIR has none for the loop, such as `if xs[i] != ys[i] { ... }`, the whole function is compiled as with `--direct`. "Which loops get vector code" in the same file lists both.
+  - `--mir=print` leaves out the functions that fall back, and `--mir=check:FILE` reads everything that `--mir=print` writes.
+  - `scripts/test_kudac_vector.kd` runs each case twice, with the default options and with `--direct`. The new suite `scripts/test_kudac_mir_opt.kd` tests the passes of MIR.
+- `kuda merge` and `kuda merge-driver` print one line on standard error for each conflict. For a change that gives a function more permissions, the line names the function and what it gains: `kuda: demo::fn::Load gains /fs:rw, /net:ctl in theirs`. `--json` has them as `gained_by_ours` and `gained_by_theirs`. Before, such a merge ended with status 1 and no message. The statuses are 0, 1 for a conflict and 2 for an error. See "Merge by declaration" in `docs/TOOLING_AND_ENTERPRISE.md`.
+- `kuda entity diff` names the entries of the `uses` row that a declaration gains, in the lines `capability_widened` and `added`, and with `--json` in the list `gained`.
+- `kuda merge --check` checks the merged text together with the other files of its package. Before, it checked the file alone, so each file that uses a name of another one was refused with only `merged source failed check`. It prints the errors now.
 - Hover in `kuda lsp` shows the name under the cursor: `next: Point` for a local or a parameter, `Point.x: i64` for a field, and for a declaration its signature and the comment above it. Before, it showed the signature of the function around the cursor for all of them. It still does that on a keyword, a literal and in a comment. On a name that the server does not know, such as `println`, hover is now empty.
 
 ### Fixed
 
+- `kuda check kudac` passes again. It stopped at `kudac/wasm_lift.kd` with `checker capacity: more than 32 nested syntax levels`, because each arm of an `else if` chain is one level for the checker, and the chains of one function there, one inside another, need more than 32. The checker now follows 128 levels: an `else if` chain can have 124 arms, and `if` or `while` blocks can be 62 deep, one inside the other. Both limits were 32. Kuda Markup keeps its limit of 32 nested blocks.
+- `kuda run build.kd -- build` and `-- install` work when `KUDA_BIN` is another version of the compiler, such as the newest release. They stopped with `compiler rebuild mismatch`. The task now compares the second and the third build in that case.
+- `kuda lock` / `.kdm` markup scanner now parses valid dotted package names (e.g. `package shimu.web.html`), eliminating spurious `KD5000` errors on transitive `.kdm` files in dependencies.
+- The Selena compiler no longer keeps text of a parser that has ended, and `kuda test kudac/standalone/selena` passes again. The check for views that outlive their storage refused three places there, and it was right: the parser of a shader keeps views of the text that it makes for BVH declarations, so nothing it holds can outlive it.
+  - The Metal pass of a compute stage gave its message and its token to the parser of the caller, which lives longer. They are copied now. If the 24 KiB text of that parser has no room for the message, the message is `compute stage that translates to Metal`.
+  - A native graph kept the blend and depth words of the parser of each shader. Those are fixed texts now (`opaque`, `alpha`, `premultiplied`, `additive`; `off`, `test`, `write`), with the same spelling as before.
+  - `scripts/test_kudac_stdlib.kd` runs the tests of `kudac/standalone/selena` and `stdlib/selena/geometry`. No suite ran them, so the refusal reached `main` unseen.
 - A constant is computed exactly, and it has to be a value of its type. Before, each of these built and gave another number without a message. **Breaking** for a program that relied on one of them:
   - With `const B = 3`, `const Half: i64 = -B / 2` was 9223372036854775806 and is -1. `-B < 0` was false and is true.
   - With `const Ones: u8 = ~0`, `const Wide: u32 = Ones` was 4294967295 and is 255. `const N: u8 = ~0 >> 4` was 255 and is 15.
@@ -51,7 +239,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - An array length that names a constant of text, `bool` or a float was 0, 1 or the bits of the float. It gets `KD2015`.
   - A tag with an operator in an enum without a signed type took only its first number: `enum E { A = 3 * 2, B }` had `A` = 3 and `B` = 6. The tag is computed now (6 and 7), and a tag outside the type of the enum gets `KD2003`.
   - A `bool` element of a table that negates a constant without a type, as in `[-B < 0]`, was refused with `KD2015`. It builds.
+- `kuda merge` keeps the text of a file. A merge of three equal files gives that file byte for byte, and when one side changed, the result is that side. Before, it wrote the declarations in another order, took groups such as `const (...)` apart, dropped comments between declarations and changed the format.
+- `kuda merge`, `kuda merge-driver` and `kuda entity` take files of up to 1,048,576 bytes. The limit was 262,144 bytes, and a smaller file with many declarations could also be refused, with `entity capacity exceeded`. A message about a limit names it, the count and the file now. For `kuda entity`, the file in the standard format can have 524,288 bytes.
+- `kuda entity` and `kuda merge` take a file in which two instances of a type have methods of one name, such as `impl Size for Box<i32>` and `impl Size for Box<i64>`. Before, they stopped with `duplicate entity ID`, and `kuda test --changed` ran every test of such a package.
+- `kuda merge -o` gives a new file the mode that the umask allows. Before, it was always 0600.
 - `kuda lsp` stopped with status 70 when the files of a package had more than 262,144 lines together.
+- A whole-number constant without a type is the number that it stands for where a function names it. It has the whole-number type that is wanted there, as a literal has, or `i64`, and a value that this type cannot hold gets `KD2004`. Before, such a constant was a `u64` in a function body, and a place with a narrower type took its low bits without a message. **Breaking** for a program that relied on one of these:
+  - With `const B = 3`: `let y: i64 = -B / 2` was 9223372036854775806 and is -1. `-B < 0` was false and is true. `let f: f32 = -B` was 18446744073709551616.0 and is -3.0. `B / -2` was refused with `KD2004` and is -1.
+  - `let z = -B` was the `u64` 18446744073709551613 and is the `i64` -3. `let n = B` is an `i64` and was a `u64`.
+  - With `const C = 300`, `let w: u8 = C` was 44. It gets `KD2004`: `the constant C is 300, which overflows type u8`. `C as u8` is still 44.
+  - `let w: u8 = -B` was 253. It gets `KD2004`, as `let w: u8 = -3` does.
+- A call can change one field of a struct and read another one: `load(&mut s.words, s.block[..])`. The self-hosted compiler refused it with `KD3002`, because it compared only the names of the structs. It now compares the fields at every depth, elements with different constant indexes, and ranges that share a split index. `stdlib/flate.kd` passes `check` now. Two borrows of one field, of a struct and its own field, or of `xs[i]` and `xs[j]` stay refused if one of them can change it. A method that changes both of two slices no longer accepts slices of one array that overlap, as in `s.Two(b[0..8], b[4..12])`.
 
 ### Security
 
@@ -62,6 +260,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `KD6000`: a `<!--` without `-->`, a `}` in text, one more than a limit of the file (these were left out without a message), more than 64 levels of markup or 32 levels of blocks, and forms that gave Kuda code that does not build. An `@island` with `/dom` only in a comment gives `KD6006`, a line break in an import path `KD6009`, and text for a number `KD6010`.
   - Content that does not fit a buffer no longer gives a cut page, in which a value could become an attribute. The render function returns a result larger than the buffer, or the stream ends as failed.
   - These now give code that builds: a `f32` or `f64` value, a number in a URL attribute, text for a `?str` prop, a `;` in a string in `@let`, an enum case in `@match` on a prop, the length or an element of a prop, as in `{names.len}` and `{prices[0]}`, and an import with quotes.
+- A program can no longer give a view of its own storage to its caller by way of a name or of a call. The checker looked only at the expression that leaves the function. It accepted `let v = room[..]`, `let w = v`, `return w`, and `return Make(room[..])` where `Make` puts the slice in a struct. The caller then read memory that later calls use. The self-hosted compiler now refuses such programs with `KD3002`, so a program that built before can stop here. Let the caller own the array, or return the array itself.
+  - The rule follows a view through any number of names, through `if`, `match` and loops, and through structs, tuples, enums, optionals, results, arrays, generic types, methods, trait methods, function values and closures. It covers what a function returns, gives with `fail` or `?`, stores in a package variable or through a parameter, also in a `defer`, and sends over a channel.
+  - A reference that gets another target in a branch, in a loop or in a call counts with all targets that it can have. This also holds for two arguments of one call: `let r = &mut a`, `if k { r = &mut b }`, `f(r, &mut b)` is refused.
+  - The fields of a struct variable count apart. If `w.parts` is a view of a local, the function can still return `w.problem`.
+  - The checker reads what a called function returns and stores, also in imported packages and in the bundled library. A function that returns only its second argument borrows only from that one, and a result that cannot hold a view borrows nothing.
+  - The check does not change the code of a program that it accepts.
+  - The check still misses some mistakes, such as a function that keeps a view of its parameter in a package variable, and it refuses some correct programs, such as one that returns `xs[1]` after `xs[0] = room[..]`. "Views that outlive their storage" in `kudac/standalone/README.md` lists both, each with an example.
 
 ## [0.20.0] - 2026-12-29
 

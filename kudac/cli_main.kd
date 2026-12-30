@@ -78,7 +78,7 @@ func cli_usage() -> i32 uses /io/stderr:wo {
     eprintln("       kudac fmt [--check] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac test [--list|--emit-harness] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac build [--target=bin|wasm32|gopkg|ptx|native] [--platform=os/arch] <in.kd> <output> [blob.gtsv3raw]")
-    eprintln("       kudac build --target=browser [--embed name=path] (<in.kd> <out.js>|-o <out.js> <in.kd>) [blob.gtsv3raw]")
+    eprintln("       kudac build --target=browser [--compact] [--embed name=path] (<in.kd> <out.js>|-o <out.js> <in.kd>) [blob.gtsv3raw]")
     eprintln("       kudac check --target=browser [--json] [--embed name=path] <in.kd> [blob.gtsv3raw]")
     eprintln("       kudac entity list [--json] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac entity diff [--json] <old.kd> <new.kd> [blob.gtsv3raw]")
@@ -183,6 +183,75 @@ func cli_offset(raw: []u8, src: []u8, off: u32) -> usize {
     cli_normalized_cursor = i
     cli_raw_cursor = j
     return j
+}
+
+// `kuda verify <file>` checks the whole package of the file and reports only
+// on that file. This is the number of its unit plus one, or 0 for all units.
+var cli_only: usize
+
+func VerifyOnly(unit: usize) {
+    cli_only = unit + 1
+}
+
+// Where that unit starts in the raw source.
+func cli_only_start() -> usize {
+    if cli_only < 2 {
+        return 0
+    }
+    return cli_unit_ends[cli_only - 2]
+}
+
+// Give the verifier the range of that unit in the normalized source.
+func cli_only_range(raw: []u8, src: []u8) {
+    vf_from = 0
+    vf_until = 0
+    if cli_only == 0 {
+        return
+    }
+    let start = cli_only_start()
+    let end = cli_unit_ends[cli_only - 1]
+    var j: usize = 0
+    for i in 0..src.len {
+        if j == start && vf_from == 0 {
+            vf_from = i as u32
+        }
+        if j == end {
+            vf_until = i as u32
+            return
+        }
+        if src[i] != ASCII_SEMI || raw[j] == ASCII_SEMI {
+            j += 1
+        }
+    }
+    vf_until = src.len as u32
+}
+
+// Drop the problems of the other files, unless there are no others. A problem
+// beside the file still stops the check, so it must be told.
+func cli_only_diags(raw: []u8, src: []u8) -> u32 {
+    cli_only_range(raw, src)
+    var n: u32 = 0
+    for i in 0..g_sema_diag_count {
+        if !vf_outside(sema_diag_byte[i]) {
+            n += 1
+        }
+    }
+    if n == 0 {
+        return g_sema_diag_count
+    }
+    var kept: u32 = 0
+    for i in 0..g_sema_diag_count {
+        if vf_outside(sema_diag_byte[i]) {
+            continue
+        }
+        sema_diag_code[kept] = sema_diag_code[i]
+        sema_diag_byte[kept] = sema_diag_byte[i]
+        sema_diag_decl[kept] = sema_diag_decl[i]
+        sema_diag_note_text[kept] = sema_diag_note_text[i]
+        kept += 1
+    }
+    g_sema_diag_count = kept
+    return kept
 }
 
 var cli_lint_path: str
@@ -349,7 +418,7 @@ func cli_error_site(code: u32, p: CliPosition, note: str) uses /io/stderr:wo {
 }
 
 func cli_source_map() uses /io/stdout:wo {
-    if cli_unit_count == 0 {
+    if cli_unit_count == 0 || cli_only != 0 {
         return
     }
     print("\"sources\":[")
@@ -367,9 +436,9 @@ func cli_source_map() uses /io/stdout:wo {
     print("],")
 }
 
-func cli_contract(kind: str, sites: []u32, n: u32, raw: []u8, src: []u8, json: bool) uses /io/stdout:wo {
+func cli_contract(kind: str, status: str, note: str, sites: []u32, n: u32, raw: []u8, src: []u8, json: bool) uses /io/stdout:wo {
     if json {
-        print("{\"kind\":\"{}\",\"status\":\"COUNTEREXAMPLE\",\"count\":{},\"offsets\":[", kind, n)
+        print("{\"kind\":\"{}\",\"status\":\"{}\",\"count\":{},\"offsets\":[", kind, status, n)
     }
     for i in 0..n {
         let off = cli_offset(raw, src, sites[i as usize])
@@ -377,10 +446,10 @@ func cli_contract(kind: str, sites: []u32, n: u32, raw: []u8, src: []u8, json: b
             if i > 0 {
                 print(",")
             }
-            print("{}", off)
+            print("{}", off - cli_only_start())
         } else {
             let p = cli_position(raw, off)
-            println("{}:{}:{}: {} COUNTEREXAMPLE at byte {}", p.file, p.line, p.column, kind, p.offset)
+            println("{}:{}:{}: {} {} at byte {}{}", p.file, p.line, p.column, kind, status, p.offset, note)
         }
     }
     if json {
@@ -398,6 +467,7 @@ func cli_contract(kind: str, sites: []u32, n: u32, raw: []u8, src: []u8, json: b
 var cli_block_sites: [512]CliPosition
 
 func cli_verify(blob: []u8, src: []u8, raw: []u8, json: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    cli_only_range(raw, src)
     var ok: bool = vf_run(blob, src, true)
     for i in 0..vb_count {
         cli_block_sites[i] = cli_position(raw, cli_offset(raw, src, vb_results[i].site))
@@ -405,7 +475,7 @@ func cli_verify(blob: []u8, src: []u8, raw: []u8, json: bool) -> i32 uses /io/st
     for i in 0..sema_diag_count() {
         let code = sema_diag_code_at(i)
         let off = sema_diag_byte_at(i)
-        if code != 3204 && code != 4301 {
+        if (code != 3204 && code != 4301) || vf_outside(off) {
             continue
         }
         ok = false
@@ -555,13 +625,19 @@ func cli_verdict(ok: bool, src: []u8, raw: []u8, json: bool) -> i32 uses /io/std
         print(",\"contracts\":[")
     }
     if vf_bounds > 0 {
-        cli_contract("slice_bounds", vf_bounds_site, vf_bounds, raw, src, json)
+        cli_contract("slice_bounds", "COUNTEREXAMPLE", "", vf_bounds_site, vf_bounds, raw, src, json)
     }
     if vf_divzero > 0 {
         if json && vf_bounds > 0 {
             print(",")
         }
-        cli_contract("div_non_zero", vf_div_site, vf_divzero, raw, src, json)
+        cli_contract("div_non_zero", "COUNTEREXAMPLE", "", vf_div_site, vf_divzero, raw, src, json)
+    }
+    if vf_undecided > 0 {
+        if json && (vf_bounds > 0 || vf_divzero > 0) {
+            print(",")
+        }
+        cli_contract("div_non_zero", "UNPROVEN", ": the divisor can be zero, and the type of the division is unknown", vf_undecided_site, vf_undecided, raw, src, json)
     }
     if json {
         println("]}")
@@ -648,6 +724,21 @@ func cli_test(blob: []u8, root: u32, src: []u8, raw: []u8, emit_harness: bool) -
     return 0
 }
 
+// `fmt --check` on a file that is not in the standard format: names the file
+// and the line of the first byte, `at`, that the formatter writes differently.
+func cli_fmt_differs(raw: []u8, at: usize) -> i32 uses /io/stderr:wo {
+    var line: usize = 1
+    var i: usize = 0
+    while i < at && i < raw.len {
+        if raw[i] == ASCII_NL {
+            line += 1
+        }
+        i += 1
+    }
+    eprintln("{}:{}: the format differs from the output of kuda fmt, first on this line", cli_input_name(), line)
+    return 1
+}
+
 func cli_fmt(blob: []u8, root: u32, src: []u8, raw: []u8, check: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo {
     let n: u32 = fmt_render(blob, root, src, true)
     if fmt_overflow() {
@@ -672,21 +763,20 @@ func cli_fmt(blob: []u8, root: u32, src: []u8, raw: []u8, check: bool) -> i32 us
                 extra += 1
             }
         }
-        if raw.len != extra + (n as usize) {
-            return 1
-        }
         if has_shebang {
-            if raw[shebang_end] != ASCII_NL {
-                return 1
+            if shebang_end >= raw.len || raw[shebang_end] != ASCII_NL {
+                return cli_fmt_differs(raw, shebang_end)
             }
-            if n > 0u32 && raw[shebang_end + 1] != ASCII_NL {
-                return 1
+            if n > 0u32 && (shebang_end + 1 >= raw.len || raw[shebang_end + 1] != ASCII_NL) {
+                return cli_fmt_differs(raw, shebang_end + 1)
             }
         }
-        for i in 0..n {
-            if fmt_byte(i) != raw[extra + (i as usize)] {
-                return 1
-            }
+        var same: u32 = 0
+        while same < n && extra + (same as usize) < raw.len && fmt_byte(same) == raw[extra + (same as usize)] {
+            same += 1
+        }
+        if same < n || raw.len != extra + (n as usize) {
+            return cli_fmt_differs(raw, extra + (same as usize))
         }
     } else {
         if has_shebang {
@@ -829,7 +919,20 @@ func cli_write_gopkg_dir(dir: str) -> !i32 uses /fs:rw, /io/stderr:wo {
     return rc
 }
 
+func cli_build_from_wasm(in_path: str, out_dir: str) -> !i32 uses /fs:rw, /io/stderr:wo {
+    arena wasm_in(4194304) {
+        let data = fs.read_file(wasm_in, in_path)?
+        if !wasm_lift_module(data) {
+            eprintln("{}: wasm lift failed for {}: {}", cli_program(), in_path, wasm_lift_error())
+            return 1
+        }
+    }
+    let _opt: IrOptStats = mir_optimize()
+    return cli_write_gopkg_dir(out_dir)
+}
+
 func cli_build(backend: str, blob: []u8, raw: []u8, src: []u8, path: str) -> !i32 uses /fs:rw, /io/stderr:wo {
+    wl_data_emit_ready = false
     if backend == "ptx" {
         let size = ptx_emit_module(blob, src)
         if size == 0 {
@@ -837,6 +940,11 @@ func cli_build(backend: str, blob: []u8, raw: []u8, src: []u8, path: str) -> !i3
             return 1
         }
         return cli_write_kernel(backend, path, size)
+    }
+    if lw_borrowed {
+        // The kernel before this one linked its math helpers. See lw_link_angles.
+        lw_linking = false
+        lw_borrowed = false
     }
     lw_native = backend == "native" && kn_os == KN_LINUX
     lw_wasm_records = backend == "wasm32"
@@ -1256,6 +1364,9 @@ func cli_normalized(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, o
             return cli_verify(blob, src, raw, json)
         }
     }
+    if !sr.ok && cli_only != 0 && cmd == "verify" {
+        sr.error_count = cli_only_diags(raw, src)
+    }
     if !sr.ok || (cmd == "check" && backend != "browser") {
         return cli_report_at(json, "sema", sr.error_count, ar.decl_count, raw, src)
     }
@@ -1328,7 +1439,7 @@ struct CliSpan {
     size: u32,
 }
 
-var cli_text: [524288]u8
+var cli_text: [1048576]u8
 
 var cli_used: usize
 
@@ -1390,11 +1501,11 @@ var cli_package_error: u32
 
 var cli_track_lock: bool
 
-var cli_locked_paths: [2048]CliSpan
+var cli_locked_paths: [8192]CliSpan
 
-var cli_locked_hash: [16384]u32
+var cli_locked_hash: [65536]u32
 
-var cli_locked_seen: [2048]bool
+var cli_locked_seen: [8192]bool
 
 var cli_locked_count: usize
 
@@ -1862,7 +1973,8 @@ func cli_recheck_file(id: u32, path: str, present: bool) -> !u32 uses /fs:ro {
     guard present else {
         return PKG_OK
     }
-    arena manifest(262144) {
+    // As large as the lock can be.
+    arena manifest(1048576) {
         let raw = fs.read_file(manifest, path)?
         pkg_sha256_compute(raw)
         for j in 0..8 {
@@ -2213,17 +2325,35 @@ func cli_source_name(path: str) -> str {
 }
 
 func cli_track_source(path: str, data: []u8) -> bool {
-    if cli_locked_count == cli_locked_paths.len {
-        return false
-    }
-    let span = cli_store(cli_source_name(path), "", "")
-    if span.size == 0 {
-        return false
-    }
-    let slot = cli_locked_count
-    cli_locked_count = slot + 1
-    cli_locked_paths[slot] = span
     pkg_sha256_compute(data)
+    return cli_track_digest(cli_store(cli_source_name(path), "", ""))
+}
+
+// The lock pins a _test.kd file, but a build reads it only if the command
+// names it. Keep the digest of the lock and do not read the file here, so a
+// changed test stops no other build.
+func cli_track_test(path: CliSpan, hex: str) -> u32 {
+    for i in 0..hex.len {
+        let digit = cli_hex(hex[i])
+        if digit > 15u8 {
+            return PKG_ERR_TAMPER
+        }
+        g_pkg_sha_h[i / 8] = (g_pkg_sha_h[i / 8] << 4u32) | (digit as u32)
+    }
+    if !cli_track_digest(path) {
+        return PKG_ERR_OVERFLOW
+    }
+    return PKG_OK
+}
+
+// Keep the current SHA-256 words as the digest of the file at path.
+func cli_track_digest(path: CliSpan) -> bool {
+    let slot = cli_locked_count
+    if slot == cli_locked_paths.len || path.size == 0 {
+        return false
+    }
+    cli_locked_count = slot + 1
+    cli_locked_paths[slot] = path
     for i in 0..8 {
         cli_locked_hash[slot * 8 + i] = pkg_sha_word(i as u32)
     }
@@ -2690,6 +2820,8 @@ func IncludeSource(id: u32, path: str, data: []u8) {
 // Canonical locks start each [[package]] with its name and keep the
 // manifest digest and policy fields before [package.sources].
 // Each source entry pins the digest of a package-local relative path.
+// [package.tests] can follow with the _test.kd files. Its paths start at the
+// folder of the package, also when the sources start at src/.
 func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     cli_policy_reset()
     var header = true
@@ -2697,6 +2829,7 @@ func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:
     var active: bool = false
     var checked: bool = false
     var sources: bool = false
+    var tests: bool = false
     var files: u32 = 0
     var pos: u32 = 0
     let n: u32 = lock.len as u32
@@ -2719,6 +2852,7 @@ func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:
             named = false
             active = false
             sources = false
+            tests = false
             continue
         }
         if pkg_span_eq(lock, key, end, "[package.sources]") {
@@ -2726,6 +2860,13 @@ func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:
                 return PKG_ERR_TAMPER
             }
             sources = true
+            continue
+        }
+        if pkg_span_eq(lock, key, end, "[package.tests]") {
+            if !sources || tests {
+                return PKG_ERR_TAMPER
+            }
+            tests = true
             continue
         }
         var eq: u32 = key
@@ -2792,7 +2933,12 @@ func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:
             if !cli_valid_locked_source(file) {
                 return PKG_ERR_TAMPER
             }
-            let rc: u32 = cli_read_source(id, dir, file, value, lock)?
+            var rc = PKG_ERR_TAMPER
+            if !tests {
+                rc = cli_read_source(id, dir, file, value, lock)?
+            } else if file.ends_with("_test.kd") {
+                rc = cli_track_test(cli_store(cli_string(cli_dirs[id]), file, ""), value)
+            }
             if rc != PKG_OK {
                 return rc
             }
@@ -2913,7 +3059,8 @@ func cli_load_packages(path: str, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo
                 if status != PKG_OK {
                     return status
                 }
-                if !cli_seen[id] && (id > 0 || limited) {
+                // A root with test programs only has a lock without sources.
+                if !cli_seen[id] && (id > 0 || (limited && lock.len == 0)) {
                     eprintln("{}: no source found for {}, provide a kuda.lock with source digests", cli_program(), cli_string(cli_names[id]))
                     return PKG_ERR_PARSE
                 }
@@ -3072,6 +3219,59 @@ func mll_directory_error(data: []u8) -> str {
     return ""
 }
 
+// `kuda merge --check` checks the package of the file, which this library
+// cannot load. HoldMerge keeps a clean result back until FinishMerge.
+var cli_merge_hold: bool
+
+var cli_merge_held: bool
+
+var cli_merge_json: bool
+
+// The arguments that name ours, theirs, the base and the output, or 0.
+var cli_merge_paths: [4]usize
+
+func HoldMerge() {
+    cli_merge_hold = true
+}
+
+func MergeHeld() -> bool {
+    return cli_merge_held
+}
+
+func MergedText() -> []u8 {
+    return ent_merged()
+}
+
+func MergePath(i: usize) -> str {
+    if cli_merge_paths[i] == 0 {
+        return ""
+    }
+    return cli_arg(cli_merge_paths[i])
+}
+
+// Write the result of `kuda entity` or `kuda merge`.
+func FinishMerge() -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let path = MergePath(3)
+    if path != "" {
+        let wrote = ent_write(path, ent_merged())
+        if wrote.err != 0 || wrote.val != ent_merged().len {
+            eprintln("{}: cannot write {} (error {})", cli_program(), path, wrote.err)
+            return 2
+        }
+    }
+    if path == "" || cli_merge_json {
+        print(str.from_bytes(ent_output()))
+    }
+    return 0
+}
+
+func cli_entity_error(path: str, driver: bool) uses /io/stderr:wo {
+    eprintln("{}: {}: {}", cli_program(), path, ent_error())
+    if driver {
+        eprintln("{}: nothing is merged, and the file holds ours only. Merge it by hand", cli_program())
+    }
+}
+
 func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     let argc: usize = cli_argc()
     if argc < 2 {
@@ -3118,7 +3318,7 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
         }
     }
     if cmd == "version" && argc == 2 {
-        println("kudac 0.10.0 (pure-Kuda native toolchain)")
+        println("kudac 0.21.0 (pure-Kuda native toolchain)")
         return 0
     }
     if cmd == "targets" && argc == 2 {
@@ -3210,7 +3410,11 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
                 eprintln("{}: invalid grammar {}", cli_program(), table)
                 return 2
             }
-            ent_reset()
+            if merge {
+                mrg_reset()
+            } else {
+                ent_reset()
+            }
             var count: u32 = 1
             if merge || diff {
                 count = 2
@@ -3231,37 +3435,40 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
                     eprintln("{}: missing input {}", cli_program(), path)
                     return 2
                 }
-                arena file(262144) {
-                    let raw = fs.read_file(file, path)?
-                    if !ent_load(blob, raw, side) {
-                        eprintln("{}: {} in {}", cli_program(), ent_error(), path)
-                        return 2
-                    }
+                let raw = ent_read(path)
+                if g_ent_error != 0 || (merge && !mrg_load(blob, raw, side)) || (!merge && !ent_load(blob, raw, side)) {
+                    cli_entity_error(path, driver)
+                    return 2
                 }
             }
             var status: i32 = 0
             if merge {
-                status = ent_merge(blob, base != 0, allow, check, json)
+                status = ent_merge(blob, base != 0, allow, check && !cli_merge_hold, json)
             } else {
                 ent_report(diff, json)
             }
             if g_ent_error != 0 {
-                eprintln("{}: {}", cli_program(), ent_error())
+                cli_entity_error(cli_arg(pos), driver)
                 return 2
+            }
+            if merge {
+                for i in 0u32..ent_conflicts() {
+                    eprintln("{}: {}", cli_program(), ent_conflict_line(i, base != 0))
+                }
             }
             if dest != 0 {
                 if !driver && (cli_arg(dest) == cli_arg(pos) || cli_arg(dest) == cli_arg(pos + 1) || (base != 0 && cli_arg(dest) == cli_arg(base)) || cli_arg(dest) == table) {
                     return cli_usage()
                 }
-                let source = ent_merged()
-                let wrote = fs.write_file(cli_arg(dest), source)?
-                if wrote != source.len {
-                    eprintln("{}: incomplete merge write", cli_program())
-                    return 2
-                }
             }
-            if dest == 0 || json {
-                print(str.from_bytes(ent_output()))
+            cli_merge_paths = [pos, pos + 1, base, dest]
+            cli_merge_json = json
+            if check && cli_merge_hold && status == 0 {
+                cli_merge_held = true
+                return 0
+            }
+            if FinishMerge() != 0 {
+                return 2
             }
             return status
         }
@@ -3298,6 +3505,59 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
             first += 1
         }
     }
+    if cmd == "build" && arg == "--from-wasm" {
+        var wasm_target: str = ""
+        var wasm_in: str = ""
+        var wasm_out: str = ""
+        var wp: usize = first + 1
+        gopkg_set_pkg("")
+        gopkg_set_march("")
+        while wp < argc {
+            let s = cli_arg(wp)
+            if s.starts_with("--target=") {
+                wasm_target = str.slice(s, 9, s.len)
+            } else if s == "-pkg" {
+                wp += 1
+                if wp >= argc {
+                    return cli_usage()
+                }
+                gopkg_set_pkg(cli_arg(wp))
+            } else if s.starts_with("--pkg=") {
+                gopkg_set_pkg(str.slice(s, 6, s.len))
+            } else if s.starts_with("-pkg=") {
+                gopkg_set_pkg(str.slice(s, 5, s.len))
+            } else if s == "-march" {
+                wp += 1
+                if wp >= argc {
+                    return cli_usage()
+                }
+                gopkg_set_march(cli_arg(wp))
+            } else if s.starts_with("--march=") {
+                gopkg_set_march(str.slice(s, 8, s.len))
+            } else if s.starts_with("-march=") {
+                gopkg_set_march(str.slice(s, 7, s.len))
+            } else if s == "--no-cache" {
+                // accepted no-op for reproducibility parity
+            } else if s == "-o" {
+                wp += 1
+                if wp >= argc {
+                    return cli_usage()
+                }
+                wasm_out = cli_arg(wp)
+            } else if s.len > 0 && s[0] == 45u8 {
+                return cli_usage()
+            } else if wasm_in.len == 0 {
+                wasm_in = s
+            } else {
+                return cli_usage()
+            }
+            wp += 1
+        }
+        if wasm_target != "gopkg" || wasm_in.len == 0 || wasm_out.len == 0 {
+            return cli_usage()
+        }
+        return cli_build_from_wasm(wasm_in, wasm_out)
+    }
     if cmd == "build" && arg.starts_with("--target=") {
         backend = str.slice(arg, 9, arg.len)
         if backend != "bin" && backend != "wasm32" && backend != "gopkg" && backend != "ptx" && backend != "native" && backend != "browser" {
@@ -3318,13 +3578,22 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
         first += 1
     }
     br_asset_count = 0
-    while backend == "browser" && first < argc && cli_arg(first) == "--embed" {
-        first += 1
-        if first == argc || !br_add_asset(first) {
-            eprintln("{}: expected a unique --embed name=path with a readable file (1 MiB total)", cli_program())
-            return 2
+    br_compact = false
+    while backend == "browser" && first < argc {
+        let opt = cli_arg(first)
+        if opt == "--embed" {
+            first += 1
+            if first == argc || !br_add_asset(first) {
+                eprintln("{}: expected a unique --embed name=path with a readable file (1 MiB total)", cli_program())
+                return 2
+            }
+            first += 1
+        } else if opt == "--compact" && cmd == "build" {
+            br_compact = true
+            first += 1
+        } else {
+            break
         }
-        first += 1
     }
     var input_index = first
     var output_index = first + 1

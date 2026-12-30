@@ -6,7 +6,6 @@ WORKDIR /app
 
 COPY --chmod=0755 kuda-site /app/kuda-site
 COPY --chmod=0755 bin/kuda /app/bin/kuda
-COPY --chmod=0755 bin/ftlc /app/bin/ftlc
 COPY dist /app/dist
 COPY public /app/public
 COPY assets /app/assets

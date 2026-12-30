@@ -59,10 +59,10 @@ gradient -1.800215 1.316774 -2.075997
 | `fieldRidged(p, seed, octaves, lacunarity, gain, footprint)` | `selena.FieldRidged(...)` | Rounded ridges from 0 to 1. They are highest where a layer crosses zero. |
 | `fieldCurl(p, seed, octaves, lacunarity, gain, footprint)` | `selena.FieldCurl(...)` | A velocity in 3D without divergence, as a `vec3` or `selena.Vec3` |
 | `fieldWarp(p, seed, octaves, lacunarity, gain, warpAmp, footprint)` | `selena.FieldWarp(...)` | A `fieldFractal` sample at a position that other noise has moved |
-| `fieldVoronoi(p, seed, jitter)` | `selena.FieldVoronoi(p, seed, jitter)` | 3x3x3 cellular Voronoi: nearest feature offset in XYZ and border distance `F2 - F1` in W (`edge`) |
-| `fieldDissolveMask(fieldVal, threshold, edgeWidth)` | `selena.FieldDissolveMask(fieldVal, threshold, edgeWidth)` | Dissolve coverage alpha in X (`alpha`) and glowing edge band in Y (`edge`), clamped to `[0, 1]` |
+| `fieldVoronoi(p, seed, jitter)` | `selena.FieldVoronoi(p, seed, jitter)` | The offset to the nearest of a set of scattered points, and a number that is zero on the border between two of them |
+| `fieldDissolveMask(fieldVal, threshold, edgeWidth)` | `selena.FieldDissolveMask(fieldVal, threshold, edgeWidth)` | How much of a surface remains, and a band at its edge, each from 0 to 1 |
 
-Except for `fieldCurl`, Selena returns a `vec4` with the gradient in XYZ and the value in W, and Kuda returns `Field.{ gradient, value }`. The gradient is the change of the value per input cell, for a fixed footprint.
+`fieldNoise`, `fieldFractal`, `fieldRidged` and `fieldWarp` return a `vec4` with the gradient in XYZ and the value in W. In Kuda they return `Field.{ gradient, value }`. The gradient is the change of the value per input cell, for a fixed footprint. [Cellular cracks and dissolve masks](#cellular-cracks-and-dissolve-masks) gives the results of the last two functions.
 
 `p` is a `vec3` in Selena and a `selena.Vec3` in Kuda. The seed and the octave count are `u32`. The other parameters are `float` in Selena and `f64` in Kuda.
 
@@ -106,11 +106,19 @@ The [studio shader](../examples/selena/transport/path.sel) uses a height of 0.03
 
 ## Cellular cracks and dissolve masks
 
-`fieldVoronoi(p, seed, jitter)` searches the 3x3x3 integer neighborhood around `p` with the same 65,536-cell unsigned wrap as `fieldNoise`. `jitter` is clamped to `[0, 1]`; zero places every feature at its cell center, and one allows full jitter inside the cell. It returns `(nearestFeatureOffset.xyz, F2 - F1)` as a `vec4` (`VoronoiSample.{ offset, edge }` in `std.selena`).
+`fieldVoronoi(p, seed, jitter)` puts one point in each cell and looks for the nearest one in the cell of `p` and its 26 neighbors. `jitter` runs from 0 to 1: zero puts every point at the center of its cell, and one lets it lie anywhere in the cell. The result is a `vec4`. XYZ is the offset from `p` to the nearest point. W is the distance to the second nearest point minus the distance to the nearest, so it is zero on the border between two points. In Kuda the result is `VoronoiSample.{ offset, edge }`. The pattern repeats every 65,536 cells, as `fieldNoise` does.
 
-`fieldDissolveMask(fieldVal, threshold, edgeWidth)` returns `(coverageAlpha, moltenEdgeBand)` clamped to `[0, 1]` (`DissolveMask.{ alpha, edge }` in `std.selena`). At `threshold - edgeWidth` both are zero; at `threshold` both reach one; at `threshold + edgeWidth` alpha stays one and the edge band fades back to zero. An `edgeWidth` at or below `0.000001` falls back to a hard step with zero edge band.
+`fieldDissolveMask(fieldVal, threshold, edgeWidth)` returns a `vec2`, or `DissolveMask.{ alpha, edge }` in Kuda. The first number, `alpha`, is how much of the surface remains. The second, `edge`, is a band around the threshold, for example for a glow.
 
-[molten_dissolve.sel](../examples/selena/fields/molten_dissolve.sel) combines both to draw cracked basalt with glowing lava seams.
+| `fieldVal` | `alpha` | `edge` |
+|---|---|---|
+| `threshold - edgeWidth` or less | 0 | 0 |
+| `threshold` | 1 | 1 |
+| `threshold + edgeWidth` or more | 1 | 0 |
+
+Between these values both numbers change smoothly. With an `edgeWidth` of 0.000001 or less, `alpha` jumps from 0 to 1 at the threshold and `edge` is always zero.
+
+[molten_dissolve.sel](../examples/selena/fields/molten_dissolve.sel) uses both.
 
 ## How the field stays smooth
 
