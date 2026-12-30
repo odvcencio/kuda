@@ -1,0 +1,682 @@
+// Spatiotemporal Variance-Guided Filtering (Schied et al. 2017) interactive
+// denoiser for 1-spp Studio Path Tracer renders.
+//
+// Pipeline: demodulate -> temporal accumulate (motion-vector reprojection +
+// depth/normal/objectId disocclusion) -> variance estimate (3x3 spatial
+// fallback when historyLen < 4, temporal m2 - m1^2 otherwise, 3x3 Gaussian
+// prefilter) -> 5-level B3-spline à-trous wavelet cascade -> remodulate.
+//
+// All pixel kernels are caller-owned, zero-allocation, and statically checked
+// with @assert_fact(allocates == none).
+pkg x.studio
+
+import std.math as smath
+
+const (
+    svgfAlbedoEps: f64 = 1.0e-4
+    svgfVarEps: f64 = 1.0e-6
+    svgfDepthGradEps: f64 = 1.0e-3
+    svgfDepthRelThresh: f64 = 0.1
+    svgfDepthAbsThresh: f64 = 0.05
+    svgfNormalDotThresh: f64 = 0.9
+    svgfMaxHistoryLen: u32 = 256
+    svgfDefaultLevels: usize = 5
+    svgfLumaR: f64 = 0.2126
+    svgfLumaG: f64 = 0.7152
+    svgfLumaB: f64 = 0.0722
+)
+
+// Separable 5-tap B3-spline à-trous kernel: [1/16, 1/4, 3/8, 1/4, 1/16].
+const svgfB3: [5]f64 = [0.0625, 0.25, 0.375, 0.25, 0.0625]
+
+// Separable 3-tap Gaussian kernel: [1/4, 1/2, 1/4].
+const svgfGauss3: [3]f64 = [0.25, 0.5, 0.25]
+
+struct SvgfParams {
+    alphaColor: f64,
+    alphaMoments: f64,
+    phiColor: f64,
+    phiNormal: f64,
+    phiDepth: f64,
+    levels: usize,
+}
+
+// Caller-owned flat buffers for SVGF denoising.
+// RGB buffers hold width * height * 3 entries.
+// Pair buffers (motion, moments, prevMoments) hold width * height * 2 entries.
+// Scalar buffers (depth, objectId, historyLen, variance) hold width * height entries.
+struct SvgfBuffers {
+    width: usize,
+    height: usize,
+    noisyRgb: []mut f32,
+    albedo: []mut f32,
+    normal: []mut f32,
+    depth: []mut f32,
+    motion: []mut f32,
+    objectId: []mut u32,
+    prevNormal: []mut f32,
+    prevDepth: []mut f32,
+    prevObjectId: []mut u32,
+    historyRgb: []mut f32,
+    prevHistoryRgb: []mut f32,
+    moments: []mut f32,
+    prevMoments: []mut f32,
+    historyLen: []mut u32,
+    prevHistoryLen: []mut u32,
+    variance: []mut f32,
+    varianceTmp: []mut f32,
+    pingRgb: []mut f32,
+    pongRgb: []mut f32,
+    denoisedRgb: []mut f32,
+}
+
+@assert_fact(allocates == none)
+func DefaultSvgfParams() -> SvgfParams {
+    return SvgfParams.{ alphaColor: 0.2, alphaMoments: 0.2, phiColor: 4.0, phiNormal: 128.0, phiDepth: 1.0, levels: svgfDefaultLevels }
+}
+
+@assert_fact(allocates == none)
+func svgfSanitize(v: f64) -> f64 {
+    if !smath.IsFiniteF64(v) {
+        return 0.0
+    }
+    return v
+}
+
+@assert_fact(allocates == none)
+func svgfSanitizeNonNeg(v: f64) -> f64 {
+    if !smath.IsFiniteF64(v) || v < 0.0 {
+        return 0.0
+    }
+    return v
+}
+
+@assert_fact(allocates == none)
+func svgfLuma(r: f64, g: f64, b: f64) -> f64 {
+    return svgfLumaR * r + svgfLumaG * g + svgfLumaB * b
+}
+
+@assert_fact(allocates == none)
+func svgfNormalDot(a: []f32, ia: usize, b: []f32, ib: usize) -> f64 {
+    let d = (a[ia] as f64) * (b[ib] as f64) + (a[ia + 1] as f64) * (b[ib + 1] as f64) + (a[ia + 2] as f64) * (b[ib + 2] as f64)
+    return svgfSanitize(d)
+}
+
+@assert_fact(allocates == none)
+func svgfPowNormal(dotVal: f64, phiNormal: f64) -> f64 {
+    if dotVal <= 0.0 || !smath.IsFiniteF64(dotVal) {
+        return 0.0
+    }
+    if dotVal >= 1.0 {
+        return 1.0
+    }
+    // Fast exact path for Schied et al. default exponent 128.
+    if phiNormal == 128.0 {
+        let p2 = dotVal * dotVal
+        let p4 = p2 * p2
+        let p8 = p4 * p4
+        let p16 = p8 * p8
+        let p32 = p16 * p16
+        let p64 = p32 * p32
+        return p64 * p64
+    }
+    if phiNormal <= 0.0 {
+        return 1.0
+    }
+    return smath.ExpF64(phiNormal * smath.LogF64(dotVal))
+}
+
+// Minimum of one-sided depth finite differences so interior slope is estimated
+// without firing across sharp silhouette cliffs.
+@assert_fact(allocates == none)
+func svgfDepthGrad(depth: []f32, x: usize, y: usize, width: usize, height: usize) -> (f64, f64) {
+    let zc = depth[y * width + x] as f64
+    var gx = 0.0
+    if x > 0 && x + 1 < width {
+        let dl = math.abs(zc - (depth[y * width + x - 1] as f64))
+        let dr = math.abs((depth[y * width + x + 1] as f64) - zc)
+        gx = math.min(dl, dr)
+    } else if x > 0 {
+        gx = math.abs(zc - (depth[y * width + x - 1] as f64))
+    } else if x + 1 < width {
+        gx = math.abs((depth[y * width + x + 1] as f64) - zc)
+    }
+    var gy = 0.0
+    if y > 0 && y + 1 < height {
+        let du = math.abs(zc - (depth[(y - 1) * width + x] as f64))
+        let dd = math.abs((depth[(y + 1) * width + x] as f64) - zc)
+        gy = math.min(du, dd)
+    } else if y > 0 {
+        gy = math.abs(zc - (depth[(y - 1) * width + x] as f64))
+    } else if y + 1 < height {
+        gy = math.abs((depth[(y + 1) * width + x] as f64) - zc)
+    }
+    return (svgfSanitizeNonNeg(gx), svgfSanitizeNonNeg(gy))
+}
+
+@assert_fact(allocates == none)
+func svgfWeightDepth(zp: f64, zq: f64, gx: f64, gy: f64, dxAbs: f64, dyAbs: f64, phiDepth: f64) -> f64 {
+    if phiDepth <= 0.0 {
+        return 1.0
+    }
+    let dz = math.abs(zp - zq)
+    if dz == 0.0 {
+        return 1.0
+    }
+    let denom = phiDepth * math.max(gx * dxAbs + gy * dyAbs, svgfDepthGradEps) + svgfVarEps
+    let arg = dz / denom
+    if arg > 60.0 {
+        return 0.0
+    }
+    return smath.ExpF64(-arg)
+}
+
+@assert_fact(allocates == none)
+func svgfGaussVarAt(variance: []f32, x: usize, y: usize, width: usize, height: usize) -> f64 {
+    var sum = 0.0
+    var wSum = 0.0
+    let xi = x as i64
+    let yi = y as i64
+    let wi = width as i64
+    let hi = height as i64
+    for ky in 0..3 {
+        let sy = yi + (ky as i64) - 1
+        if sy < 0 || sy >= hi {
+            continue
+        }
+        let wy = svgfGauss3[ky]
+        for kx in 0..3 {
+            let sx = xi + (kx as i64) - 1
+            if sx < 0 || sx >= wi {
+                continue
+            }
+            let w = wy * svgfGauss3[kx]
+            let idx = (sy as usize) * width + (sx as usize)
+            sum += w * svgfSanitizeNonNeg(variance[idx] as f64)
+            wSum += w
+        }
+    }
+    if wSum <= 0.0 {
+        return 0.0
+    }
+    return sum / wSum
+}
+
+@assert_fact(allocates == none)
+func svgfValidDims(width: usize, height: usize) -> bool {
+    return width > 0 && height > 0
+}
+
+@assert_fact(allocates == none)
+func svgfValidRgbTriplet(a: usize, b: usize, c: usize, pixels: usize) -> bool {
+    let need = pixels * 3
+    return a >= need && b >= need && c >= need
+}
+
+// Divide linear RGB by albedo with safe epsilon floor (1e-4) so dark/black
+// surfaces never explode while high-frequency textures factor cleanly out of
+// irradiance filtering.
+@assert_fact(allocates == none)
+func SvgfDemodulate(rgb: []f32, albedo: []f32, mut outIrradiance: []mut f32, width: usize, height: usize) {
+    guard svgfValidDims(width, height) else {
+        return
+    }
+    let pixels = width * height
+    guard svgfValidRgbTriplet(rgb.len, albedo.len, outIrradiance.len, pixels) else {
+        return
+    }
+    let need = pixels * 3
+    for i in 0..need {
+        let c = svgfSanitizeNonNeg(rgb[i] as f64)
+        let a = math.max(svgfAlbedoEps, svgfSanitizeNonNeg(albedo[i] as f64))
+        outIrradiance[i] = svgfSanitizeNonNeg(c / a) as f32
+    }
+}
+
+// Multiply denoised irradiance by raw clamped albedo so textured surfaces
+// retain razor-sharp high-frequency detail and black surfaces stay zero.
+@assert_fact(allocates == none)
+func SvgfRemodulate(irradiance: []f32, albedo: []f32, mut outRgb: []mut f32, width: usize, height: usize) {
+    guard svgfValidDims(width, height) else {
+        return
+    }
+    let pixels = width * height
+    guard svgfValidRgbTriplet(irradiance.len, albedo.len, outRgb.len, pixels) else {
+        return
+    }
+    let need = pixels * 3
+    for i in 0..need {
+        let irr = svgfSanitizeNonNeg(irradiance[i] as f64)
+        let a = svgfSanitizeNonNeg(albedo[i] as f64)
+        outRgb[i] = svgfSanitizeNonNeg(irr * a) as f32
+    }
+}
+
+// Motion-vector temporal reprojection with objectId, depth, and normal
+// disocclusion checks. Disoccluded pixels cleanly reset historyLen to 1.
+@assert_fact(allocates == none)
+func SvgfTemporalAccumulate(curIrr: []f32, curNormal: []f32, curDepth: []f32, motion: []f32, curObjectId: []u32, prevIrr: []f32, prevMoments: []f32, prevHistoryLen: []u32, prevNormal: []f32, prevDepth: []f32, prevObjectId: []u32, width: usize, height: usize, params: &SvgfParams, mut outIrr: []mut f32, mut outMoments: []mut f32, mut outHistoryLen: []mut u32) {
+    guard svgfValidDims(width, height) else {
+        return
+    }
+    let pixels = width * height
+    let rgbNeed = pixels * 3
+    let pairNeed = pixels * 2
+    guard curIrr.len >= rgbNeed && curNormal.len >= rgbNeed && prevIrr.len >= rgbNeed && prevNormal.len >= rgbNeed && outIrr.len >= rgbNeed else {
+        return
+    }
+    guard motion.len >= pairNeed && prevMoments.len >= pairNeed && outMoments.len >= pairNeed else {
+        return
+    }
+    guard curDepth.len >= pixels && curObjectId.len >= pixels && prevHistoryLen.len >= pixels && prevDepth.len >= pixels && prevObjectId.len >= pixels && outHistoryLen.len >= pixels else {
+        return
+    }
+    let maxX = (width - 1) as f64
+    let maxY = (height - 1) as f64
+    for y in 0..height {
+        for x in 0..width {
+            let p = y * width + x
+            let p2 = p * 2
+            let p3 = p * 3
+            let cr = svgfSanitizeNonNeg(curIrr[p3] as f64)
+            let cg = svgfSanitizeNonNeg(curIrr[p3 + 1] as f64)
+            let cb = svgfSanitizeNonNeg(curIrr[p3 + 2] as f64)
+            let lum = svgfLuma(cr, cg, cb)
+            let curZ = svgfSanitizeNonNeg(curDepth[p] as f64)
+            let curId = curObjectId[p]
+            let mx = svgfSanitize(motion[p2] as f64)
+            let my = svgfSanitize(motion[p2 + 1] as f64)
+            let px = (x as f64) + mx
+            let py = (y as f64) + my
+            var valid = px >= 0.0 && py >= 0.0 && px <= maxX && py <= maxY
+            var sumW = 0.0
+            var histR = 0.0
+            var histG = 0.0
+            var histB = 0.0
+            var histM1 = 0.0
+            var histM2 = 0.0
+            var histLenAcc = 0.0
+            if valid {
+                let x0f = math.floor(px)
+                let y0f = math.floor(py)
+                let fx = px - x0f
+                let fy = py - y0f
+                let x0 = x0f as usize
+                let y0 = y0f as usize
+                let depthTol = math.max(svgfDepthRelThresh * curZ, svgfDepthAbsThresh)
+                let wx: [2]f64 = [1.0 - fx, fx]
+                let wy: [2]f64 = [1.0 - fy, fy]
+                for dy in 0..2 {
+                    let sy = y0 + dy
+                    if sy >= height {
+                        continue
+                    }
+                    for dx in 0..2 {
+                        let sx = x0 + dx
+                        if sx >= width {
+                            continue
+                        }
+                        let w = wx[dx] * wy[dy]
+                        if w <= 0.0 {
+                            continue
+                        }
+                        let q = sy * width + sx
+                        let qLen = prevHistoryLen[q]
+                        if qLen == 0 {
+                            continue
+                        }
+                        if prevObjectId[q] != curId {
+                            continue
+                        }
+                        let prevZ = svgfSanitizeNonNeg(prevDepth[q] as f64)
+                        if math.abs(prevZ - curZ) > depthTol {
+                            continue
+                        }
+                        let q3 = q * 3
+                        if svgfNormalDot(curNormal, p3, prevNormal, q3) < svgfNormalDotThresh {
+                            continue
+                        }
+                        let q2 = q * 2
+                        sumW += w
+                        histR += w * svgfSanitizeNonNeg(prevIrr[q3] as f64)
+                        histG += w * svgfSanitizeNonNeg(prevIrr[q3 + 1] as f64)
+                        histB += w * svgfSanitizeNonNeg(prevIrr[q3 + 2] as f64)
+                        histM1 += w * svgfSanitizeNonNeg(prevMoments[q2] as f64)
+                        histM2 += w * svgfSanitizeNonNeg(prevMoments[q2 + 1] as f64)
+                        histLenAcc += w * (qLen as f64)
+                    }
+                }
+            }
+            if sumW <= svgfVarEps {
+                outIrr[p3] = cr as f32
+                outIrr[p3 + 1] = cg as f32
+                outIrr[p3 + 2] = cb as f32
+                outMoments[p2] = lum as f32
+                outMoments[p2 + 1] = (lum * lum) as f32
+                outHistoryLen[p] = 1
+                continue
+            }
+            let invW = 1.0 / sumW
+            let hR = histR * invW
+            let hG = histG * invW
+            let hB = histB * invW
+            let hM1 = histM1 * invW
+            let hM2 = histM2 * invW
+            var prevLen = math.floor(histLenAcc * invW + 0.5) as u32
+            if prevLen < 1 {
+                prevLen = 1
+            }
+            var newLen = prevLen + 1
+            if newLen > svgfMaxHistoryLen {
+                newLen = svgfMaxHistoryLen
+            }
+            let minAlpha = 1.0 / (newLen as f64)
+            let alphaC = math.max(smath.SaturateF64(params.alphaColor), minAlpha)
+            let alphaM = math.max(smath.SaturateF64(params.alphaMoments), minAlpha)
+            outIrr[p3] = smath.LerpF64(hR, cr, alphaC) as f32
+            outIrr[p3 + 1] = smath.LerpF64(hG, cg, alphaC) as f32
+            outIrr[p3 + 2] = smath.LerpF64(hB, cb, alphaC) as f32
+            outMoments[p2] = smath.LerpF64(hM1, lum, alphaM) as f32
+            outMoments[p2 + 1] = smath.LerpF64(hM2, lum * lum, alphaM) as f32
+            outHistoryLen[p] = newLen
+        }
+    }
+}
+
+// Variance estimation: edge-aware 3x3 spatial variance fallback when
+// historyLen < 4, temporal max(0, m2 - m1^2) otherwise, followed by an
+// edge-aware 3x3 Gaussian variance prefilter.
+@assert_fact(allocates == none)
+func SvgfEstimateVariance(irr: []f32, moments: []f32, historyLen: []u32, normal: []f32, depth: []f32, width: usize, height: usize, params: &SvgfParams, mut varianceTmp: []mut f32, mut outVariance: []mut f32) {
+    guard svgfValidDims(width, height) else {
+        return
+    }
+    let pixels = width * height
+    let rgbNeed = pixels * 3
+    let pairNeed = pixels * 2
+    guard irr.len >= rgbNeed && normal.len >= rgbNeed && moments.len >= pairNeed && historyLen.len >= pixels && depth.len >= pixels && varianceTmp.len >= pixels && outVariance.len >= pixels else {
+        return
+    }
+    let wi = width as i64
+    let hi = height as i64
+    for y in 0..height {
+        for x in 0..width {
+            let p = y * width + x
+            let hLen = historyLen[p]
+            if hLen >= 4 {
+                let p2 = p * 2
+                let m1 = svgfSanitizeNonNeg(moments[p2] as f64)
+                let m2 = svgfSanitizeNonNeg(moments[p2 + 1] as f64)
+                varianceTmp[p] = math.max(0.0, m2 - m1 * m1) as f32
+                continue
+            }
+            let p3 = p * 3
+            let zp = svgfSanitizeNonNeg(depth[p] as f64)
+            let (gx, gy) = svgfDepthGrad(depth, x, y, width, height)
+            var sumW = 0.0
+            var sumM1 = 0.0
+            var sumM2 = 0.0
+            let xi = x as i64
+            let yi = y as i64
+            for ky in 0..3 {
+                let dy = (ky as i64) - 1
+                let sy = yi + dy
+                if sy < 0 || sy >= hi {
+                    continue
+                }
+                for kx in 0..3 {
+                    let dx = (kx as i64) - 1
+                    let sx = xi + dx
+                    if sx < 0 || sx >= wi {
+                        continue
+                    }
+                    let q = (sy as usize) * width + (sx as usize)
+                    let q3 = q * 3
+                    let zq = svgfSanitizeNonNeg(depth[q] as f64)
+                    let wz = svgfWeightDepth(zp, zq, gx, gy, math.abs(dx as f64), math.abs(dy as f64), params.phiDepth)
+                    let wn = svgfPowNormal(svgfNormalDot(normal, p3, normal, q3), params.phiNormal)
+                    let w = wz * wn
+                    if w <= 0.0 {
+                        continue
+                    }
+                    let ql = svgfLuma(svgfSanitizeNonNeg(irr[q3] as f64), svgfSanitizeNonNeg(irr[q3 + 1] as f64), svgfSanitizeNonNeg(irr[q3 + 2] as f64))
+                    sumW += w
+                    sumM1 += w * ql
+                    sumM2 += w * ql * ql
+                }
+            }
+            var v = 0.0
+            if sumW > svgfVarEps {
+                let invW = 1.0 / sumW
+                let m1 = sumM1 * invW
+                let m2 = sumM2 * invW
+                v = math.max(0.0, m2 - m1 * m1)
+            }
+            let hDen = if hLen > 0 {
+                hLen as f64
+            } else {
+                1.0
+            }
+            v *= 4.0 / hDen
+            varianceTmp[p] = svgfSanitizeNonNeg(v) as f32
+        }
+    }
+    // Edge-aware 3x3 Gaussian variance prefilter so variance does not smear
+    // across silhouette edges.
+    for y in 0..height {
+        for x in 0..width {
+            let p = y * width + x
+            let p3 = p * 3
+            let zp = svgfSanitizeNonNeg(depth[p] as f64)
+            let (gx, gy) = svgfDepthGrad(depth, x, y, width, height)
+            var sumW = 0.0
+            var sumV = 0.0
+            let xi = x as i64
+            let yi = y as i64
+            for ky in 0..3 {
+                let dy = (ky as i64) - 1
+                let sy = yi + dy
+                if sy < 0 || sy >= hi {
+                    continue
+                }
+                let wy = svgfGauss3[ky]
+                for kx in 0..3 {
+                    let dx = (kx as i64) - 1
+                    let sx = xi + dx
+                    if sx < 0 || sx >= wi {
+                        continue
+                    }
+                    let q = (sy as usize) * width + (sx as usize)
+                    let q3 = q * 3
+                    let zq = svgfSanitizeNonNeg(depth[q] as f64)
+                    let wz = svgfWeightDepth(zp, zq, gx, gy, math.abs(dx as f64), math.abs(dy as f64), params.phiDepth)
+                    let wn = svgfPowNormal(svgfNormalDot(normal, p3, normal, q3), params.phiNormal)
+                    let w = wy * svgfGauss3[kx] * wz * wn
+                    if w <= 0.0 {
+                        continue
+                    }
+                    sumW += w
+                    sumV += w * svgfSanitizeNonNeg(varianceTmp[q] as f64)
+                }
+            }
+            if sumW > svgfVarEps {
+                outVariance[p] = (sumV / sumW) as f32
+            } else {
+                outVariance[p] = varianceTmp[p]
+            }
+        }
+    }
+}
+
+// One 5x5 B3-spline à-trous wavelet step with Schied et al. edge-stopping
+// weights: w_z (depth gradient-aware), w_n (normal^phiNormal), and w_l
+// (luminance variance-guided). Updates both irradiance and variance.
+@assert_fact(allocates == none)
+func SvgfAtrousStep(inIrr: []f32, inVar: []f32, normal: []f32, depth: []f32, width: usize, height: usize, stepSize: usize, params: &SvgfParams, mut outIrr: []mut f32, mut outVar: []mut f32) {
+    guard svgfValidDims(width, height) && stepSize > 0 else {
+        return
+    }
+    let pixels = width * height
+    let rgbNeed = pixels * 3
+    guard inIrr.len >= rgbNeed && normal.len >= rgbNeed && outIrr.len >= rgbNeed && inVar.len >= pixels && depth.len >= pixels && outVar.len >= pixels else {
+        return
+    }
+    let wi = width as i64
+    let hi = height as i64
+    let step = stepSize as i64
+    for y in 0..height {
+        for x in 0..width {
+            let p = y * width + x
+            let p3 = p * 3
+            let cr = svgfSanitizeNonNeg(inIrr[p3] as f64)
+            let cg = svgfSanitizeNonNeg(inIrr[p3 + 1] as f64)
+            let cb = svgfSanitizeNonNeg(inIrr[p3 + 2] as f64)
+            let lp = svgfLuma(cr, cg, cb)
+            let zp = svgfSanitizeNonNeg(depth[p] as f64)
+            let (gx, gy) = svgfDepthGrad(depth, x, y, width, height)
+            let gVar = svgfGaussVarAt(inVar, x, y, width, height)
+            let stdL = math.sqrt(math.max(0.0, gVar))
+            let denomL = math.max(0.0, params.phiColor) * stdL + svgfVarEps
+            var sumW = 0.0
+            var sumW2 = 0.0
+            var sumR = 0.0
+            var sumG = 0.0
+            var sumB = 0.0
+            var sumV = 0.0
+            let xi = x as i64
+            let yi = y as i64
+            for ky in 0..5 {
+                let dy = ((ky as i64) - 2) * step
+                let sy = yi + dy
+                if sy < 0 || sy >= hi {
+                    continue
+                }
+                let wy = svgfB3[ky]
+                for kx in 0..5 {
+                    let dx = ((kx as i64) - 2) * step
+                    let sx = xi + dx
+                    if sx < 0 || sx >= wi {
+                        continue
+                    }
+                    let wk = wy * svgfB3[kx]
+                    let q = (sy as usize) * width + (sx as usize)
+                    let q3 = q * 3
+                    let qr = svgfSanitizeNonNeg(inIrr[q3] as f64)
+                    let qg = svgfSanitizeNonNeg(inIrr[q3 + 1] as f64)
+                    let qb = svgfSanitizeNonNeg(inIrr[q3 + 2] as f64)
+                    var w = wk
+                    if q != p {
+                        let zq = svgfSanitizeNonNeg(depth[q] as f64)
+                        let wz = svgfWeightDepth(zp, zq, gx, gy, math.abs(dx as f64), math.abs(dy as f64), params.phiDepth)
+                        if wz <= 0.0 {
+                            continue
+                        }
+                        let wn = svgfPowNormal(svgfNormalDot(normal, p3, normal, q3), params.phiNormal)
+                        if wn <= 0.0 {
+                            continue
+                        }
+                        let lq = svgfLuma(qr, qg, qb)
+                        let argL = math.abs(lp - lq) / denomL
+                        let wl = if argL > 60.0 {
+                            0.0
+                        } else {
+                            smath.ExpF64(-argL)
+                        }
+                        w = wk * wz * wn * wl
+                        if w <= 0.0 {
+                            continue
+                        }
+                    }
+                    sumW += w
+                    sumW2 += w * w
+                    sumR += w * qr
+                    sumG += w * qg
+                    sumB += w * qb
+                    sumV += w * w * svgfSanitizeNonNeg(inVar[q] as f64)
+                }
+            }
+            if sumW > svgfVarEps {
+                let invW = 1.0 / sumW
+                outIrr[p3] = (sumR * invW) as f32
+                outIrr[p3 + 1] = (sumG * invW) as f32
+                outIrr[p3 + 2] = (sumB * invW) as f32
+                outVar[p] = (sumV * invW * invW) as f32
+            } else {
+                outIrr[p3] = cr as f32
+                outIrr[p3 + 1] = cg as f32
+                outIrr[p3 + 2] = cb as f32
+                outVar[p] = svgfSanitizeNonNeg(inVar[p] as f64) as f32
+            }
+        }
+    }
+}
+
+// Copy current frame's temporal state and G-buffer into prev* buffers so the
+// next SvgfDenoiseFrame call reprojects against this frame.
+@assert_fact(allocates == none)
+func SvgfAdvanceHistory(mut buf: &mut SvgfBuffers) {
+    guard svgfValidDims(buf.width, buf.height) else {
+        return
+    }
+    let pixels = buf.width * buf.height
+    let rgbNeed = pixels * 3
+    let pairNeed = pixels * 2
+    guard buf.historyRgb.len >= rgbNeed && buf.prevHistoryRgb.len >= rgbNeed && buf.normal.len >= rgbNeed && buf.prevNormal.len >= rgbNeed && buf.moments.len >= pairNeed && buf.prevMoments.len >= pairNeed && buf.historyLen.len >= pixels && buf.prevHistoryLen.len >= pixels && buf.depth.len >= pixels && buf.prevDepth.len >= pixels && buf.objectId.len >= pixels && buf.prevObjectId.len >= pixels else {
+        return
+    }
+    for i in 0..rgbNeed {
+        buf.prevHistoryRgb[i] = buf.historyRgb[i]
+        buf.prevNormal[i] = buf.normal[i]
+    }
+    for i in 0..pairNeed {
+        buf.prevMoments[i] = buf.moments[i]
+    }
+    for i in 0..pixels {
+        buf.prevHistoryLen[i] = buf.historyLen[i]
+        buf.prevDepth[i] = buf.depth[i]
+        buf.prevObjectId[i] = buf.objectId[i]
+    }
+}
+
+// Execute a full SVGF denoising frame: demodulate -> temporal accumulate ->
+// variance estimate -> à-trous wavelet cascade (step = 1, 2, 4, 8, 16) ->
+// remodulate -> advance temporal history.
+@assert_fact(allocates == none)
+func SvgfDenoiseFrame(mut buf: &mut SvgfBuffers, params: &SvgfParams) {
+    guard svgfValidDims(buf.width, buf.height) else {
+        return
+    }
+    let w = buf.width
+    let h = buf.height
+    // 1. Demodulate current frame noisy RGB by albedo into pingRgb.
+    SvgfDemodulate(buf.noisyRgb, buf.albedo, buf.pingRgb, w, h)
+    // 2. Temporal accumulation + disocclusion reset.
+    SvgfTemporalAccumulate(buf.pingRgb, buf.normal, buf.depth, buf.motion, buf.objectId, buf.prevHistoryRgb, buf.prevMoments, buf.prevHistoryLen, buf.prevNormal, buf.prevDepth, buf.prevObjectId, w, h, params, buf.historyRgb, buf.moments, buf.historyLen)
+    // 3. Variance estimation + 3x3 edge-aware Gaussian prefilter.
+    SvgfEstimateVariance(buf.historyRgb, buf.moments, buf.historyLen, buf.normal, buf.depth, w, h, params, buf.varianceTmp, buf.variance)
+    // 4. À-Trous wavelet cascade (default 5 levels: step = 1, 2, 4, 8, 16).
+    let levels = params.levels
+    if levels == 0 {
+        SvgfRemodulate(buf.historyRgb, buf.albedo, buf.denoisedRgb, w, h)
+        SvgfAdvanceHistory(buf)
+        return
+    }
+    for lvl in 0..levels {
+        let step = 1usize << lvl
+        if lvl == 0 {
+            SvgfAtrousStep(buf.historyRgb, buf.variance, buf.normal, buf.depth, w, h, step, params, buf.pongRgb, buf.varianceTmp)
+        } else if (lvl & 1) == 1 {
+            SvgfAtrousStep(buf.pongRgb, buf.varianceTmp, buf.normal, buf.depth, w, h, step, params, buf.pingRgb, buf.variance)
+        } else {
+            SvgfAtrousStep(buf.pingRgb, buf.variance, buf.normal, buf.depth, w, h, step, params, buf.pongRgb, buf.varianceTmp)
+        }
+    }
+    // 5. Remodulate final filtered irradiance back with raw albedo.
+    if (levels & 1) == 1 {
+        SvgfRemodulate(buf.pongRgb, buf.albedo, buf.denoisedRgb, w, h)
+    } else {
+        SvgfRemodulate(buf.pingRgb, buf.albedo, buf.denoisedRgb, w, h)
+    }
+    // 6. Snapshot current frame into prev* for the next frame.
+    SvgfAdvanceHistory(buf)
+}

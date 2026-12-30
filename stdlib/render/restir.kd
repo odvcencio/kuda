@@ -1,0 +1,447 @@
+// Zero-allocation ReSTIR DI (Bitterli et al. 2020) and ReSTIR GI
+// (Ouyang et al. 2021) reservoir resampling with pairwise defensive MIS
+// (Lin et al. / Talbott et al. 2022), motion-vector disocclusion rejection,
+// and exact Jacobian shift determinants for indirect path reuse.
+pkg x.studio
+
+import (
+    std.math as smath
+    std.selena
+)
+
+const (
+    rsPi: f64 = 3.141592653589793
+    rsInvPi: f64 = 0.3183098861837907
+    rsDistEps2: f64 = 1.0e-12
+    rsCosEps: f64 = 1.0e-6
+    rsDepthRelThresh: f64 = 0.1
+    rsNormalCosThresh: f64 = 0.9063077870366499 // cos(25 deg)
+    rsMaxJacobian: f64 = 1.0e6
+    rsInvU32: f64 = 2.3283064365386963e-10 // 1 / 2^32
+)
+
+struct Reservoir {
+    sampleId: u32,
+    pos: selena.Vec3,
+    normal: selena.Vec3,
+    radiance: selena.Vec3,
+    wSum: f64,
+    m: u32,
+    weight: f64,
+    targetPdf: f64,
+}
+
+struct RestirSurface {
+    pos: selena.Vec3,
+    normal: selena.Vec3,
+    albedo: selena.Vec3,
+    roughness: f64,
+    depth: f64,
+    objectId: u32,
+}
+
+struct RestirLight {
+    pos: selena.Vec3,
+    normal: selena.Vec3,
+    radiance: selena.Vec3,
+    area: f64,
+}
+
+@assert_fact(allocates == none)
+func rsVecSub(a: selena.Vec3, b: selena.Vec3) -> selena.Vec3 {
+    return selena.Vec3.{ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+@assert_fact(allocates == none)
+func rsVecScale(a: selena.Vec3, s: f64) -> selena.Vec3 {
+    return selena.Vec3.{ x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+@assert_fact(allocates == none)
+func rsVecMul(a: selena.Vec3, b: selena.Vec3) -> selena.Vec3 {
+    return selena.Vec3.{ x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+@assert_fact(allocates == none)
+func rsVecDot(a: selena.Vec3, b: selena.Vec3) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@assert_fact(allocates == none)
+func rsVecLen2(a: selena.Vec3) -> f64 {
+    return a.x * a.x + a.y * a.y + a.z * a.z
+}
+
+@assert_fact(allocates == none)
+func rsLum(c: selena.Vec3) -> f64 {
+    let l = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+    if smath.IsFiniteF64(l) && l > 0.0 {
+        return l
+    }
+    return 0.0
+}
+
+@assert_fact(allocates == none)
+func rsHash32(x: u32) -> u32 {
+    var h = x
+    h ^= h >> 16
+    h *= 0x7feb352du32
+    h ^= h >> 15
+    h *= 0x846ca68bu32
+    h ^= h >> 16
+    return h
+}
+
+@assert_fact(allocates == none)
+func rsRand01(seed: u32, step: u32) -> f64 {
+    return (rsHash32(seed ^ (step * 0x9e3779b9u32)) as f64) * rsInvU32
+}
+
+@assert_fact(allocates == none)
+func rsSurfacesCompatible(curr: &RestirSurface, other: &RestirSurface) -> bool {
+    if curr.objectId != other.objectId {
+        return false
+    }
+    let maxD = math.max(1.0e-3, math.max(curr.depth, other.depth))
+    if math.abs(curr.depth - other.depth) > rsDepthRelThresh * maxD {
+        return false
+    }
+    let nDot = rsVecDot(curr.normal, other.normal)
+    if !smath.IsFiniteF64(nDot) || nDot < rsNormalCosThresh {
+        return false
+    }
+    return true
+}
+
+// Initialize an empty zero-weight reservoir.
+@assert_fact(allocates == none)
+func ResInit() -> Reservoir {
+    return Reservoir.{  }
+}
+
+// Weighted reservoir sampling (WRS) update. Always increments m so zero-weight
+// and occluded candidates remain properly accounted for in unbiased estimators.
+@assert_fact(allocates == none)
+func ResUpdate(r: &mut Reservoir, sampleId: u32, pos: selena.Vec3, normal: selena.Vec3, radiance: selena.Vec3, w: f64, pHat: f64, u: f64) -> bool {
+    r.m += 1
+    if !smath.IsFiniteF64(w) || w <= 0.0 {
+        return false
+    }
+    r.wSum += w
+    if u * r.wSum < w {
+        r.sampleId = sampleId
+        r.pos = pos
+        r.normal = normal
+        r.radiance = radiance
+        r.targetPdf = if smath.IsFiniteF64(pHat) && pHat > 0.0 {
+            pHat
+        } else {
+            0.0
+        }
+        return true
+    }
+    return false
+}
+
+// Finalize a reservoir after initial WRS candidate updates:
+//   W = wSum / (m * targetPdf)
+@assert_fact(allocates == none)
+func ResFinalize(r: &mut Reservoir) {
+    if r.m == 0 || r.targetPdf <= 0.0 || r.wSum <= 0.0 || !smath.IsFiniteF64(r.wSum) || !smath.IsFiniteF64(r.targetPdf) {
+        r.weight = 0.0
+        return
+    }
+    let w = r.wSum / ((r.m as f64) * r.targetPdf)
+    r.weight = if smath.IsFiniteF64(w) && w > 0.0 {
+        w
+    } else {
+        0.0
+    }
+}
+
+// Unshadowed Lambertian area-measure target PDF pHat(y) = lum(f_r * L * G).
+// Matches RestirEvalRadiance so f_r * L * G * W is unbiased for arbitrary scenes.
+@assert_fact(allocates == none)
+func RestirTargetPdf(surf: &RestirSurface, pos: selena.Vec3, normal: selena.Vec3, radiance: selena.Vec3) -> f64 {
+    let toS = rsVecSub(pos, surf.pos)
+    let dist2 = rsVecLen2(toS)
+    if !smath.IsFiniteF64(dist2) || dist2 <= rsDistEps2 {
+        return 0.0
+    }
+    let invDist = 1.0 / math.sqrt(dist2)
+    let wi = rsVecScale(toS, invDist)
+    let cosSurf = rsVecDot(surf.normal, wi)
+    if !smath.IsFiniteF64(cosSurf) || cosSurf <= 0.0 {
+        return 0.0
+    }
+    var cosLight = 1.0
+    if rsVecLen2(normal) > rsDistEps2 {
+        let negWi = rsVecScale(wi, -1.0)
+        cosLight = rsVecDot(normal, negWi)
+        if !smath.IsFiniteF64(cosLight) || cosLight <= 0.0 {
+            return 0.0
+        }
+    }
+    let g = (cosSurf * cosLight) / dist2
+    let contrib = rsVecScale(rsVecMul(surf.albedo, radiance), rsInvPi * g)
+    return rsLum(contrib)
+}
+
+// Evaluate RGB direct/indirect radiance contribution from a finalized reservoir:
+//   L_hat = (albedo / pi) * radiance * G(surf, r) * r.weight
+@assert_fact(allocates == none)
+func RestirEvalRadiance(surf: &RestirSurface, r: &Reservoir) -> selena.Vec3 {
+    if r.m == 0 || r.weight <= 0.0 || !smath.IsFiniteF64(r.weight) {
+        return selena.Vec3.{  }
+    }
+    let toS = rsVecSub(r.pos, surf.pos)
+    let dist2 = rsVecLen2(toS)
+    if !smath.IsFiniteF64(dist2) || dist2 <= rsDistEps2 {
+        return selena.Vec3.{  }
+    }
+    let invDist = 1.0 / math.sqrt(dist2)
+    let wi = rsVecScale(toS, invDist)
+    let cosSurf = rsVecDot(surf.normal, wi)
+    if !smath.IsFiniteF64(cosSurf) || cosSurf <= 0.0 {
+        return selena.Vec3.{  }
+    }
+    var cosLight = 1.0
+    if rsVecLen2(r.normal) > rsDistEps2 {
+        cosLight = rsVecDot(r.normal, rsVecScale(wi, -1.0))
+        if !smath.IsFiniteF64(cosLight) || cosLight <= 0.0 {
+            return selena.Vec3.{  }
+        }
+    }
+    let g = (cosSurf * cosLight) / dist2
+    return rsVecScale(rsVecMul(surf.albedo, r.radiance), rsInvPi * g * r.weight)
+}
+
+// ReSTIR GI Jacobian shift determinant |J_{src -> dst}| transforming a sample
+// generated at srcPos (hit at samplePos, normal sampleNormal) to dstPos:
+//   |J| = (cos(phi_dst) / cos(phi_src)) * (|src - x_s|^2 / |dst - x_s|^2)
+@assert_fact(allocates == none)
+func RestirJacobian(srcPos: selena.Vec3, dstPos: selena.Vec3, samplePos: selena.Vec3, sampleNormal: selena.Vec3) -> f64 {
+    let vSrc = rsVecSub(srcPos, samplePos)
+    let vDst = rsVecSub(dstPos, samplePos)
+    let dSrc2 = rsVecLen2(vSrc)
+    let dDst2 = rsVecLen2(vDst)
+    if !smath.IsFiniteF64(dSrc2) || !smath.IsFiniteF64(dDst2) || dSrc2 <= rsDistEps2 || dDst2 <= rsDistEps2 {
+        return 0.0
+    }
+    let invSrc = 1.0 / math.sqrt(dSrc2)
+    let invDst = 1.0 / math.sqrt(dDst2)
+    let cosSrc = rsVecDot(sampleNormal, rsVecScale(vSrc, invSrc))
+    let cosDst = rsVecDot(sampleNormal, rsVecScale(vDst, invDst))
+    if !smath.IsFiniteF64(cosSrc) || !smath.IsFiniteF64(cosDst) || cosSrc <= rsCosEps || cosDst <= 0.0 {
+        return 0.0
+    }
+    let j = (cosDst * dSrc2) / (cosSrc * dDst2)
+    if !smath.IsFiniteF64(j) || j <= 0.0 {
+        return 0.0
+    }
+    return if j > rsMaxJacobian {
+        rsMaxJacobian
+    } else {
+        j
+    }
+}
+
+// Merge `src` (defined at `srcSurf`) into `dst` (defined at `dstSurf`) using
+// normalized MIS weight `misWeight` (where sum_i misWeight_i == 1 across all
+// reservoirs merged into `dst`, e.g., pairwise defensive MIS weights m_i or
+// M_i / totalM). Re-evaluates targetPdf at `dstSurf`, applies the Jacobian
+// shift determinant when `isGi` is true, and updates `dst.weight` directly
+// (`dst.wSum / dst.targetPdf`). Do not re-divide by `dst.m` via ResFinalize.
+@assert_fact(allocates == none)
+func ResMerge(dst: &mut Reservoir, src: &Reservoir, dstSurf: &RestirSurface, srcSurf: &RestirSurface, misWeight: f64, isGi: bool, u: f64) -> bool {
+    if src.m == 0 {
+        return false
+    }
+    dst.m += src.m
+    if !smath.IsFiniteF64(misWeight) || misWeight <= 0.0 || !smath.IsFiniteF64(src.weight) || src.weight <= 0.0 {
+        return false
+    }
+    let pHatDst = RestirTargetPdf(dstSurf, src.pos, src.normal, src.radiance)
+    if pHatDst <= 0.0 {
+        return false
+    }
+    let jac = if isGi {
+        RestirJacobian(srcSurf.pos, dstSurf.pos, src.pos, src.normal)
+    } else {
+        1.0
+    }
+    if jac <= 0.0 {
+        return false
+    }
+    let w = misWeight * pHatDst * src.weight * jac
+    if !smath.IsFiniteF64(w) || w <= 0.0 {
+        return false
+    }
+    dst.wSum += w
+    var selected = false
+    if u * dst.wSum < w {
+        dst.sampleId = src.sampleId
+        dst.pos = src.pos
+        dst.normal = src.normal
+        dst.radiance = src.radiance
+        dst.targetPdf = pHatDst
+        selected = true
+    }
+    if dst.targetPdf > 0.0 && smath.IsFiniteF64(dst.wSum) {
+        dst.weight = dst.wSum / dst.targetPdf
+    } else {
+        dst.weight = 0.0
+    }
+    return selected
+}
+
+// Initial M-candidate RIS pass over a multi-light scene. Uniformly selects
+// candidate lights (source PDF = 1 / (N * area_i)) and weights each by pHat / pdf.
+@assert_fact(allocates == none)
+func RestirInitialPass(surf: &RestirSurface, lights: []RestirLight, candidates: u32, seed: u32) -> Reservoir {
+    var r = ResInit()
+    guard lights.len > 0 && candidates > 0 else {
+        return r
+    }
+    let nLights = lights.len as f64
+    for c in 0..candidates {
+        let stepBase = c * 3
+        let uPick = rsRand01(seed, stepBase)
+        let uSel = rsRand01(seed, stepBase + 1)
+        var li = (uPick * nLights) as usize
+        if li >= lights.len {
+            li = lights.len - 1
+        }
+        let l = &lights[li]
+        let pHat = RestirTargetPdf(surf, l.pos, l.normal, l.radiance)
+        let area = if smath.IsFiniteF64(l.area) && l.area > 0.0 {
+            l.area
+        } else {
+            1.0
+        }
+        let w = pHat * area * nLights
+        let _ok = ResUpdate(&mut r, li as u32, l.pos, l.normal, l.radiance, w, pHat, uSel)
+    }
+    ResFinalize(&mut r)
+    return r
+}
+
+// Temporal reuse pass with motion-vector reprojection disocclusion rejection
+// (objectId, relative depth jump > 10%, normal angle > 25 deg) and history
+// confidence clamping (`maxM`). Combines `curr` and `prev` using exact
+// two-reservoir pairwise MIS weights so the output remains unbiased.
+@assert_fact(allocates == none)
+func RestirTemporalPass(curr: &Reservoir, prev: &Reservoir, currSurf: &RestirSurface, prevSurf: &RestirSurface, maxM: u32, seed: u32) -> Reservoir {
+    if prev.m == 0 || !rsSurfacesCompatible(currSurf, prevSurf) {
+        return *curr
+    }
+    var prevClamped = *prev
+    if maxM > 0 && prevClamped.m > maxM {
+        prevClamped.m = maxM
+    }
+    let mC = curr.m as f64
+    let mP = prevClamped.m as f64
+    let pCurrAtCurr = curr.targetPdf
+    let pCurrAtPrev = RestirTargetPdf(prevSurf, curr.pos, curr.normal, curr.radiance)
+    let denomCurr = mC * pCurrAtCurr + mP * pCurrAtPrev
+    let misCurr = if denomCurr > 0.0 {
+        (mC * pCurrAtCurr) / denomCurr
+    } else {
+        1.0
+    }
+    let pPrevAtCurr = RestirTargetPdf(currSurf, prevClamped.pos, prevClamped.normal, prevClamped.radiance)
+    let pPrevAtPrev = prevClamped.targetPdf
+    let denomPrev = mC * pPrevAtCurr + mP * pPrevAtPrev
+    let misPrev = if denomPrev > 0.0 {
+        (mP * pPrevAtPrev) / denomPrev
+    } else {
+        0.0
+    }
+    var out = ResInit()
+    let _sc = ResMerge(&mut out, curr, currSurf, currSurf, misCurr, false, rsRand01(seed, 1))
+    let _sp = ResMerge(&mut out, &prevClamped, currSurf, prevSurf, misPrev, false, rsRand01(seed, 2))
+    if maxM > 0 && out.m > maxM + curr.m {
+        out.m = maxM + curr.m
+    }
+    return out
+}
+
+// k-neighbor spatial reuse pass with geometric similarity filtering and O(k)
+// unbiased pairwise defensive MIS weights (Lin et al. / Talbott et al. 2022).
+// When `isGi` is true, applies exact Jacobian shift determinants in both the
+// pairwise MIS denominators and the merged contribution weights.
+@assert_fact(allocates == none)
+func RestirSpatialPass(center: &Reservoir, centerSurf: &RestirSurface, neighbors: []Reservoir, neighborSurfs: []RestirSurface, isGi: bool, seed: u32) -> Reservoir {
+    let pairCount = if neighbors.len < neighborSurfs.len {
+        neighbors.len
+    } else {
+        neighborSurfs.len
+    }
+    if pairCount == 0 {
+        return *center
+    }
+    var validCount: usize = 0
+    for i in 0..pairCount {
+        if neighbors[i].m > 0 && rsSurfacesCompatible(centerSurf, &neighborSurfs[i]) {
+            validCount += 1
+        }
+    }
+    if validCount == 0 {
+        return *center
+    }
+    let kF = validCount as f64
+    let invK = 1.0 / kF
+    let mC = center.m as f64
+    let pCenterAtCenter = center.targetPdf
+    // Canonical pairwise defensive MIS weight for center sample y_c.
+    var misCenter = 0.0
+    if mC > 0.0 && pCenterAtCenter > 0.0 {
+        var sumC = 0.0
+        for i in 0..pairCount {
+            if neighbors[i].m == 0 || !rsSurfacesCompatible(centerSurf, &neighborSurfs[i]) {
+                continue
+            }
+            let mI = neighbors[i].m as f64
+            let pAtI = RestirTargetPdf(&neighborSurfs[i], center.pos, center.normal, center.radiance)
+            let jCI = if isGi {
+                RestirJacobian(centerSurf.pos, neighborSurfs[i].pos, center.pos, center.normal)
+            } else {
+                1.0
+            }
+            let num = mC * pCenterAtCenter
+            let denom = num + kF * mI * pAtI * jCI
+            if denom > 0.0 {
+                sumC += num / denom
+            } else {
+                sumC += 1.0
+            }
+        }
+        misCenter = invK * sumC
+    }
+    var out = ResInit()
+    let _sc = ResMerge(&mut out, center, centerSurf, centerSurf, misCenter, false, rsRand01(seed, 0))
+    for i in 0..pairCount {
+        if neighbors[i].m == 0 || !rsSurfacesCompatible(centerSurf, &neighborSurfs[i]) {
+            continue
+        }
+        let nb = &neighbors[i]
+        let nbSurf = &neighborSurfs[i]
+        let mI = nb.m as f64
+        let pIAtI = nb.targetPdf
+        let pIAtC = RestirTargetPdf(centerSurf, nb.pos, nb.normal, nb.radiance)
+        let jIC = if isGi {
+            RestirJacobian(nbSurf.pos, centerSurf.pos, nb.pos, nb.normal)
+        } else {
+            1.0
+        }
+        let num = kF * mI * pIAtI
+        let denom = num + mC * pIAtC * jIC
+        let misI = if denom > 0.0 && pIAtI > 0.0 {
+            invK * (num / denom)
+        } else {
+            0.0
+        }
+        let _sn = ResMerge(&mut out, nb, centerSurf, nbSurf, misI, isGi, rsRand01(seed, (i + 1) as u32))
+    }
+    return out
+}

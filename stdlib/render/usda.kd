@@ -1,0 +1,1732 @@
+// OpenUSD ASCII (#usda 1.0) subset <-> std.stage interchange.
+// Zero heap allocation: UsdaImportLayer populates caller-owned UsdaLayerBuf
+// and strBuf storage so slices remain valid without heap allocation or KD3002.
+pkg x.studio
+
+import (
+    std.math as umath
+    std.stage
+    std.text
+)
+
+const (
+    usdaByteTab: u8 = 9
+    usdaByteLF: u8 = 10
+    usdaByteCR: u8 = 13
+    usdaByteSpace: u8 = 32
+    usdaByteQuote: u8 = 34
+    usdaByteHash: u8 = 35
+    usdaByteLParen: u8 = 40
+    usdaByteRParen: u8 = 41
+    usdaByteComma: u8 = 44
+    usdaByteDash: u8 = 45
+    usdaByteDot: u8 = 46
+    usdaByteSlash: u8 = 47
+    usdaByteZero: u8 = 48
+    usdaByteNine: u8 = 57
+    usdaByteColon: u8 = 58
+    usdaByteSemi: u8 = 59
+    usdaByteLt: u8 = 60
+    usdaByteEq: u8 = 61
+    usdaByteGt: u8 = 62
+    usdaByteAt: u8 = 64
+    usdaByteUpperA: u8 = 65
+    usdaByteUpperZ: u8 = 90
+    usdaByteLBracket: u8 = 91
+    usdaByteBackslash: u8 = 92
+    usdaByteRBracket: u8 = 93
+    usdaByteUnderscore: u8 = 95
+    usdaByteLowerA: u8 = 97
+    usdaByteLowerE: u8 = 101
+    usdaByteLowerN: u8 = 110
+    usdaByteLowerR: u8 = 114
+    usdaByteLowerT: u8 = 116
+    usdaByteLowerZ: u8 = 122
+    usdaByteLBrace: u8 = 123
+    usdaByteRBrace: u8 = 125
+    usdaByteUpperE: u8 = 69
+    MaxUsdaPrims: usize = 128
+    MaxUsdaSublayers: usize = 16
+    MaxUsdaOpinions: usize = 128
+    MaxUsdaRefs: usize = 32
+    MaxUsdaVariants: usize = 32
+    MaxUsdaInstances: usize = 32
+    MaxUsdaSamples: usize = 256
+    MaxUsdaDepth: usize = 16
+    usdaHeader: str = "#usda 1.0"
+)
+
+enum UsdaErr {
+    ShortBuffer,
+    BadHeader,
+    Syntax,
+    BadType,
+    BadValue,
+    Overflow,
+}
+
+struct UsdaMeta {
+    defaultPrim: str,
+    metersPerUnit: f64,
+    upAxis: str,
+    framesPerSecond: f64,
+}
+
+// Caller-owned storage backing imported StageLayer slices and time-sample tracks.
+struct UsdaLayerBuf {
+    opinions: [MaxUsdaOpinions]stage.AttrOpinion,
+    opinionCount: usize,
+    references: [MaxUsdaRefs]stage.ReferenceArc,
+    refCount: usize,
+    variants: [MaxUsdaVariants]stage.VariantSelect,
+    variantCount: usize,
+    instances: [MaxUsdaInstances]stage.InstanceBinding,
+    instanceCount: usize,
+    floatSamples: [MaxUsdaSamples]stage.FloatSample,
+    floatSampleCount: usize,
+    vec3Samples: [MaxUsdaSamples]stage.Vec3Sample,
+    vec3SampleCount: usize,
+    quatSamples: [MaxUsdaSamples]stage.QuatSample,
+    quatSampleCount: usize,
+    subLayers: [MaxUsdaSublayers]str,
+    subLayerCount: usize,
+}
+
+// ── Writer helpers ────────────────────────────────────────────────────────────
+struct usdaWriter {
+    out: []mut u8,
+    pos: usize,
+}
+
+func usdaPutBytes(w: &mut usdaWriter, data: []u8) -> void ! UsdaErr {
+    guard w.pos <= w.out.len && data.len <= w.out.len - w.pos else {
+        fail UsdaErr.ShortBuffer
+    }
+    for i in 0..data.len {
+        w.out[w.pos + i] = data[i]
+    }
+    w.pos += data.len
+}
+
+func usdaPutByte(w: &mut usdaWriter, b: u8) -> void ! UsdaErr {
+    guard w.pos < w.out.len else {
+        fail UsdaErr.ShortBuffer
+    }
+    w.out[w.pos] = b
+    w.pos += 1
+}
+
+func usdaPutStr(w: &mut usdaWriter, s: str) -> void ! UsdaErr {
+    usdaPutBytes(w, s.bytes())?
+}
+
+func usdaIndent(w: &mut usdaWriter, depth: usize) -> void ! UsdaErr {
+    for _ in 0..depth {
+        usdaPutBytes(w, b"    ")?
+    }
+}
+
+func usdaPutQuoted(w: &mut usdaWriter, s: str) -> void ! UsdaErr {
+    usdaPutByte(w, usdaByteQuote)?
+    for i in 0..s.len {
+        let c = s[i]
+        if c == usdaByteQuote {
+            usdaPutBytes(w, b"\\\"")?
+        } else if c == usdaByteBackslash {
+            usdaPutBytes(w, b"\\\\")?
+        } else if c == usdaByteLF {
+            usdaPutBytes(w, b"\\n")?
+        } else if c == usdaByteCR {
+            usdaPutBytes(w, b"\\r")?
+        } else if c == usdaByteTab {
+            usdaPutBytes(w, b"\\t")?
+        } else {
+            usdaPutByte(w, c)?
+        }
+    }
+    usdaPutByte(w, usdaByteQuote)?
+}
+
+func usdaPutAsset(w: &mut usdaWriter, s: str) -> void ! UsdaErr {
+    usdaPutByte(w, usdaByteAt)?
+    for i in 0..s.len {
+        guard s[i] != usdaByteAt else {
+            fail UsdaErr.BadValue
+        }
+        usdaPutByte(w, s[i])?
+    }
+    usdaPutByte(w, usdaByteAt)?
+}
+
+func usdaTrimFracZeros(buf: []u8) -> []u8 {
+    var dotIdx = buf.len
+    for i in 0..buf.len {
+        let c = buf[i]
+        if c == usdaByteLowerE || c == usdaByteUpperE {
+            return buf
+        }
+        if c == usdaByteDot {
+            dotIdx = i
+        }
+    }
+    if dotIdx == buf.len {
+        return buf
+    }
+    var end = buf.len
+    while end > dotIdx + 2 && buf[end - 1] == usdaByteZero {
+        end -= 1
+    }
+    return buf[0..end]
+}
+
+func usdaPutF64(w: &mut usdaWriter, v: f64) -> void ! UsdaErr {
+    guard umath.IsFiniteF64(v) else {
+        fail UsdaErr.BadValue
+    }
+    let clean = if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+    let av = math.abs(clean)
+    let useSci = av > 0.0 && (av < 1.0e-6 || av >= 1.0e9)
+    let prec: usize = if useSci {
+        12
+    } else {
+        9
+    }
+    var buf: [64]u8
+    let res = text.FormatF64(clean, prec, useSci, 0, 32, buf[..])
+    guard res.has_val else {
+        fail UsdaErr.ShortBuffer
+    }
+    let s = if useSci {
+        res.val
+    } else {
+        usdaTrimFracZeros(res.val)
+    }
+    usdaPutBytes(w, s)?
+}
+
+func usdaPutI64(w: &mut usdaWriter, v: i64) -> void ! UsdaErr {
+    var buf: [32]u8
+    let res = text.FormatI64(v, buf[..])
+    guard res.has_val else {
+        fail UsdaErr.ShortBuffer
+    }
+    usdaPutBytes(w, res.val)?
+}
+
+func usdaPutVec2(w: &mut usdaWriter, v: [2]f64) -> void ! UsdaErr {
+    usdaPutByte(w, usdaByteLParen)?
+    usdaPutF64(w, v[0])?
+    usdaPutBytes(w, b", ")?
+    usdaPutF64(w, v[1])?
+    usdaPutByte(w, usdaByteRParen)?
+}
+
+func usdaPutVec3(w: &mut usdaWriter, v: [3]f64) -> void ! UsdaErr {
+    usdaPutByte(w, usdaByteLParen)?
+    usdaPutF64(w, v[0])?
+    usdaPutBytes(w, b", ")?
+    usdaPutF64(w, v[1])?
+    usdaPutBytes(w, b", ")?
+    usdaPutF64(w, v[2])?
+    usdaPutByte(w, usdaByteRParen)?
+}
+
+func usdaPutVec4(w: &mut usdaWriter, v: [4]f64) -> void ! UsdaErr {
+    usdaPutByte(w, usdaByteLParen)?
+    usdaPutF64(w, v[0])?
+    usdaPutBytes(w, b", ")?
+    usdaPutF64(w, v[1])?
+    usdaPutBytes(w, b", ")?
+    usdaPutF64(w, v[2])?
+    usdaPutBytes(w, b", ")?
+    usdaPutF64(w, v[3])?
+    usdaPutByte(w, usdaByteRParen)?
+}
+
+func usdaTypeName(kind: stage.AttrKind) -> str ! UsdaErr {
+    match kind {
+        .Bool => {
+            return "bool"
+        },
+        .Int => {
+            return "int"
+        },
+        .Float => {
+            return "float"
+        },
+        .Vec2 => {
+            return "float2"
+        },
+        .Vec3 => {
+            return "float3"
+        },
+        .Vec4 => {
+            return "float4"
+        },
+        .Color3 => {
+            return "color3f"
+        },
+        .String => {
+            return "string"
+        },
+        .AssetPath => {
+            return "asset"
+        },
+        .ValueBlock => {
+            return "float"
+        },
+        .None | .Mat4 => {
+            fail UsdaErr.BadType
+        },
+    }
+    fail UsdaErr.BadType
+}
+
+func usdaDomainName(d: stage.ParamDomain) -> str {
+    return match d {
+        .Geo => "geo",
+        .Sim => "sim",
+        .Look => "look",
+        .Camera => "camera",
+        .Post => "post",
+        .Audio => "audio",
+        .All => "all",
+    }
+}
+
+func usdaParseDomain(s: str) -> stage.ParamDomain ! UsdaErr {
+    if s == "geo" {
+        return stage.ParamDomain.Geo
+    }
+    if s == "sim" {
+        return stage.ParamDomain.Sim
+    }
+    if s == "look" {
+        return stage.ParamDomain.Look
+    }
+    if s == "camera" {
+        return stage.ParamDomain.Camera
+    }
+    if s == "post" {
+        return stage.ParamDomain.Post
+    }
+    if s == "audio" {
+        return stage.ParamDomain.Audio
+    }
+    if s == "all" {
+        return stage.ParamDomain.All
+    }
+    fail UsdaErr.BadValue
+}
+
+func usdaPutValue(w: &mut usdaWriter, v: &stage.AttrValue) -> void ! UsdaErr {
+    match v.kind {
+        .Bool => {
+            if v.b {
+                usdaPutStr(w, "true")?
+            } else {
+                usdaPutStr(w, "false")?
+            }
+        },
+        .Int => usdaPutI64(w, v.i)?,
+        .Float => usdaPutF64(w, v.f)?,
+        .Vec2 => usdaPutVec2(w, v.v2)?,
+        .Vec3 | .Color3 => usdaPutVec3(w, v.v3)?,
+        .Vec4 => usdaPutVec4(w, v.v4)?,
+        .String => usdaPutQuoted(w, v.s)?,
+        .AssetPath => usdaPutAsset(w, v.s)?,
+        .ValueBlock => usdaPutStr(w, "None")?,
+        .None | .Mat4 => {
+            fail UsdaErr.BadType
+        },
+    }
+}
+
+func usdaPutDomainMeta(w: &mut usdaWriter, d: stage.ParamDomain) -> void ! UsdaErr {
+    if d != stage.ParamDomain.Geo {
+        usdaPutStr(w, " (customData = { string domain = ")?
+        usdaPutQuoted(w, usdaDomainName(d))?
+        usdaPutStr(w, " })")?
+    }
+}
+
+func usdaPutAttrOpinion(w: &mut usdaWriter, op: &stage.AttrOpinion, fps: f64, depth: usize) -> void ! UsdaErr {
+    let effFps = if fps > 0.0 && umath.IsFiniteF64(fps) {
+        fps
+    } else {
+        24.0
+    }
+    if op.value.kind == stage.AttrKind.ValueBlock {
+        usdaIndent(w, depth)?
+        usdaPutStr(w, "float ")?
+        usdaPutStr(w, op.name)?
+        usdaPutStr(w, " = None")?
+        usdaPutDomainMeta(w, op.value.domain)?
+        usdaPutByte(w, usdaByteLF)?
+        return
+    }
+    if op.hasDefault {
+        let tn = usdaTypeName(op.value.kind)?
+        usdaIndent(w, depth)?
+        usdaPutStr(w, tn)?
+        usdaPutByte(w, usdaByteSpace)?
+        usdaPutStr(w, op.name)?
+        usdaPutStr(w, " = ")?
+        usdaPutValue(w, &op.value)?
+        usdaPutDomainMeta(w, op.value.domain)?
+        usdaPutByte(w, usdaByteLF)?
+    }
+    if op.hasSamples {
+        let isColor = op.value.kind == stage.AttrKind.Color3
+        let tn = if isColor {
+            "color3f"
+        } else {
+            usdaTypeName(op.sampleKind)?
+        }
+        usdaIndent(w, depth)?
+        usdaPutStr(w, tn)?
+        usdaPutByte(w, usdaByteSpace)?
+        usdaPutStr(w, op.name)?
+        usdaPutStr(w, ".timeSamples = {\n")?
+        if op.sampleKind == stage.AttrKind.Float {
+            for i in 0..op.floatSamples.len {
+                let s = &op.floatSamples[i]
+                let frame = stage.ToSeconds(s.time) * effFps
+                usdaIndent(w, depth + 1)?
+                usdaPutF64(w, frame)?
+                usdaPutStr(w, ": ")?
+                usdaPutF64(w, s.value)?
+                usdaPutStr(w, ",\n")?
+            }
+        } else if op.sampleKind == stage.AttrKind.Vec3 || op.sampleKind == stage.AttrKind.Color3 {
+            for i in 0..op.vec3Samples.len {
+                let s = &op.vec3Samples[i]
+                let frame = stage.ToSeconds(s.time) * effFps
+                usdaIndent(w, depth + 1)?
+                usdaPutF64(w, frame)?
+                usdaPutStr(w, ": ")?
+                usdaPutVec3(w, [s.value.x, s.value.y, s.value.z])?
+                usdaPutStr(w, ",\n")?
+            }
+        } else if op.sampleKind == stage.AttrKind.Vec4 {
+            for i in 0..op.quatSamples.len {
+                let s = &op.quatSamples[i]
+                let frame = stage.ToSeconds(s.time) * effFps
+                usdaIndent(w, depth + 1)?
+                usdaPutF64(w, frame)?
+                usdaPutStr(w, ": ")?
+                usdaPutVec4(w, [s.value.x, s.value.y, s.value.z, s.value.w])?
+                usdaPutStr(w, ",\n")?
+            }
+        } else {
+            fail UsdaErr.BadType
+        }
+        usdaIndent(w, depth)?
+        usdaPutByte(w, usdaByteRBrace)?
+        if !op.hasDefault {
+            usdaPutDomainMeta(w, op.value.domain)?
+        }
+        usdaPutByte(w, usdaByteLF)?
+    }
+}
+
+func usdaParentPath(path: str) -> str {
+    var last: usize
+    for i in 0..path.len {
+        if path[i] == usdaByteSlash {
+            last = i
+        }
+    }
+    if last == 0 {
+        return ""
+    }
+    return path[0..last]
+}
+
+func usdaLeafName(path: str) -> str {
+    var last: usize
+    for i in 0..path.len {
+        if path[i] == usdaByteSlash {
+            last = i
+        }
+    }
+    if last + 1 >= path.len {
+        return path
+    }
+    return path[last + 1..path.len]
+}
+
+struct usdaExportCtx {
+    prims: [MaxUsdaPrims]str,
+    primCount: usize,
+    subLayers: [MaxUsdaSublayers]str,
+    subLayerCount: usize,
+    fps: f64,
+}
+
+func usdaAddPrimWithAncestors(ctx: &mut usdaExportCtx, path: str) -> void ! UsdaErr {
+    guard stage.ValidPrimPath(path) else {
+        fail UsdaErr.BadValue
+    }
+    var cur = path
+    while cur.len > 0 {
+        var found = false
+        for i in 0..ctx.primCount {
+            if ctx.prims[i] == cur {
+                found = true
+                break
+            }
+        }
+        if !found {
+            guard ctx.primCount < MaxUsdaPrims else {
+                fail UsdaErr.Overflow
+            }
+            ctx.prims[ctx.primCount] = cur
+            ctx.primCount += 1
+        }
+        cur = usdaParentPath(cur)
+    }
+}
+
+func usdaAddSublayer(ctx: &mut usdaExportCtx, target: str) -> void ! UsdaErr {
+    if target.len == 0 {
+        return
+    }
+    for i in 0..ctx.subLayerCount {
+        if ctx.subLayers[i] == target {
+            return
+        }
+    }
+    guard ctx.subLayerCount < MaxUsdaSublayers else {
+        fail UsdaErr.Overflow
+    }
+    ctx.subLayers[ctx.subLayerCount] = target
+    ctx.subLayerCount += 1
+}
+
+func usdaPutRefTarget(w: &mut usdaWriter, r: &stage.ReferenceArc) -> void ! UsdaErr {
+    if r.targetLayer.len > 0 {
+        usdaPutAsset(w, r.targetLayer)?
+    }
+    usdaPutByte(w, usdaByteLt)?
+    usdaPutStr(w, r.targetPrim)?
+    usdaPutByte(w, usdaByteGt)?
+}
+
+func usdaEmitPrimNode(w: &mut usdaWriter, ctx: &usdaExportCtx, layer: &stage.StageLayer, primPath: str, depth: usize) -> void ! UsdaErr {
+    guard depth < MaxUsdaDepth else {
+        fail UsdaErr.Overflow
+    }
+    let leaf = usdaLeafName(primPath)
+    // Count refs, variant selections, instance bindings, and variant sets for this prim.
+    var refCount: usize
+    for i in 0..layer.references.len {
+        if layer.references[i].prim == primPath {
+            refCount += 1
+        }
+    }
+    var varSelCount: usize
+    for i in 0..layer.variants.len {
+        if layer.variants[i].prim == primPath {
+            varSelCount += 1
+        }
+    }
+    var instProto = ""
+    for i in 0..layer.instances.len {
+        if layer.instances[i].instancePath == primPath {
+            instProto = layer.instances[i].prototypePath
+            break
+        }
+    }
+    var varSets: [MaxUsdaVariants]str
+    var varSetCount: usize
+    for i in 0..layer.opinions.len {
+        let op = &layer.opinions[i]
+        if op.prim == primPath && op.variantSet.len > 0 {
+            var seen = false
+            for k in 0..varSetCount {
+                if varSets[k] == op.variantSet {
+                    seen = true
+                    break
+                }
+            }
+            if !seen && varSetCount < MaxUsdaVariants {
+                varSets[varSetCount] = op.variantSet
+                varSetCount += 1
+            }
+        }
+    }
+    let kw = if layer.isOverride {
+        "over"
+    } else {
+        "def"
+    }
+    usdaIndent(w, depth)?
+    usdaPutStr(w, kw)?
+    usdaPutByte(w, usdaByteSpace)?
+    usdaPutQuoted(w, leaf)?
+    let hasMeta = refCount > 0 || varSelCount > 0 || varSetCount > 0 || instProto.len > 0
+    if hasMeta {
+        usdaPutStr(w, " (\n")?
+        if instProto.len > 0 {
+            usdaIndent(w, depth + 1)?
+            usdaPutStr(w, "instanceable = true\n")?
+            usdaIndent(w, depth + 1)?
+            usdaPutStr(w, "customData = { string prototype = ")?
+            usdaPutQuoted(w, instProto)?
+            usdaPutStr(w, " }\n")?
+        }
+        if refCount == 1 {
+            for i in 0..layer.references.len {
+                if layer.references[i].prim == primPath {
+                    usdaIndent(w, depth + 1)?
+                    usdaPutStr(w, "references = ")?
+                    usdaPutRefTarget(w, &layer.references[i])?
+                    usdaPutByte(w, usdaByteLF)?
+                    break
+                }
+            }
+        } else if refCount > 1 {
+            usdaIndent(w, depth + 1)?
+            usdaPutStr(w, "references = [\n")?
+            for i in 0..layer.references.len {
+                if layer.references[i].prim == primPath {
+                    usdaIndent(w, depth + 2)?
+                    usdaPutRefTarget(w, &layer.references[i])?
+                    usdaPutStr(w, ",\n")?
+                }
+            }
+            usdaIndent(w, depth + 1)?
+            usdaPutStr(w, "]\n")?
+        }
+        if varSelCount > 0 {
+            usdaIndent(w, depth + 1)?
+            usdaPutStr(w, "variants = {\n")?
+            for i in 0..layer.variants.len {
+                let vs = &layer.variants[i]
+                if vs.prim == primPath {
+                    usdaIndent(w, depth + 2)?
+                    usdaPutStr(w, "string ")?
+                    usdaPutStr(w, vs.set)?
+                    usdaPutStr(w, " = ")?
+                    usdaPutQuoted(w, vs.selected)?
+                    usdaPutByte(w, usdaByteLF)?
+                }
+            }
+            usdaIndent(w, depth + 1)?
+            usdaPutStr(w, "}\n")?
+        }
+        if varSetCount > 0 {
+            if varSetCount == 1 {
+                usdaIndent(w, depth + 1)?
+                usdaPutStr(w, "append variantSets = ")?
+                usdaPutQuoted(w, varSets[0])?
+                usdaPutByte(w, usdaByteLF)?
+            } else {
+                usdaIndent(w, depth + 1)?
+                usdaPutStr(w, "append variantSets = [")?
+                for i in 0..varSetCount {
+                    if i > 0 {
+                        usdaPutStr(w, ", ")?
+                    }
+                    usdaPutQuoted(w, varSets[i])?
+                }
+                usdaPutStr(w, "]\n")?
+            }
+        }
+        usdaIndent(w, depth)?
+        usdaPutStr(w, ")\n")?
+    } else {
+        usdaPutByte(w, usdaByteLF)?
+    }
+    usdaIndent(w, depth)?
+    usdaPutStr(w, "{\n")?
+    // Direct (non-variant) opinions.
+    for i in 0..layer.opinions.len {
+        let op = &layer.opinions[i]
+        if op.prim == primPath && op.variantSet.len == 0 {
+            usdaPutAttrOpinion(w, op, ctx.fps, depth + 1)?
+        }
+    }
+    // Variant sets.
+    for si in 0..varSetCount {
+        let vSet = varSets[si]
+        usdaIndent(w, depth + 1)?
+        usdaPutStr(w, "variantSet ")?
+        usdaPutQuoted(w, vSet)?
+        usdaPutStr(w, " = {\n")?
+        var names: [MaxUsdaVariants]str
+        var nameCount: usize
+        for i in 0..layer.opinions.len {
+            let op = &layer.opinions[i]
+            if op.prim == primPath && op.variantSet == vSet {
+                var seen = false
+                for k in 0..nameCount {
+                    if names[k] == op.variant {
+                        seen = true
+                        break
+                    }
+                }
+                if !seen && nameCount < MaxUsdaVariants {
+                    names[nameCount] = op.variant
+                    nameCount += 1
+                }
+            }
+        }
+        for ni in 0..nameCount {
+            let vName = names[ni]
+            usdaIndent(w, depth + 2)?
+            usdaPutQuoted(w, vName)?
+            usdaPutStr(w, " {\n")?
+            for i in 0..layer.opinions.len {
+                let op = &layer.opinions[i]
+                if op.prim == primPath && op.variantSet == vSet && op.variant == vName {
+                    usdaPutAttrOpinion(w, op, ctx.fps, depth + 3)?
+                }
+            }
+            usdaIndent(w, depth + 2)?
+            usdaPutStr(w, "}\n")?
+        }
+        usdaIndent(w, depth + 1)?
+        usdaPutStr(w, "}\n")?
+    }
+    // Direct child prims.
+    for i in 0..ctx.primCount {
+        if usdaParentPath(ctx.prims[i]) == primPath {
+            usdaEmitPrimNode(w, ctx, layer, ctx.prims[i], depth + 1)?
+        }
+    }
+    usdaIndent(w, depth)?
+    usdaPutStr(w, "}\n")?
+}
+
+// Export a std.stage StageLayer and metadata as OpenUSD ASCII (#usda 1.0).
+func UsdaExportLayer(meta: &UsdaMeta, layer: &stage.StageLayer, mut out: []mut u8) -> usize ! UsdaErr {
+    var ctx = usdaExportCtx.{ fps: meta.framesPerSecond }
+    if ctx.fps <= 0.0 || !umath.IsFiniteF64(ctx.fps) {
+        ctx.fps = 24.0
+    }
+    for i in 0..layer.opinions.len {
+        usdaAddPrimWithAncestors(&mut ctx, layer.opinions[i].prim)?
+    }
+    for i in 0..layer.references.len {
+        let r = &layer.references[i]
+        usdaAddPrimWithAncestors(&mut ctx, r.prim)?
+        usdaAddSublayer(&mut ctx, r.targetLayer)?
+    }
+    for i in 0..layer.variants.len {
+        usdaAddPrimWithAncestors(&mut ctx, layer.variants[i].prim)?
+    }
+    for i in 0..layer.instances.len {
+        usdaAddPrimWithAncestors(&mut ctx, layer.instances[i].instancePath)?
+    }
+    var w = usdaWriter.{ out: out }
+    usdaPutStr(&mut w, usdaHeader)?
+    usdaPutByte(&mut w, usdaByteLF)?
+    usdaPutStr(&mut w, "(\n")?
+    if meta.defaultPrim.len > 0 {
+        usdaPutStr(&mut w, "    defaultPrim = ")?
+        usdaPutQuoted(&mut w, meta.defaultPrim)?
+        usdaPutByte(&mut w, usdaByteLF)?
+    }
+    if layer.name.len > 0 {
+        usdaPutStr(&mut w, "    doc = ")?
+        usdaPutQuoted(&mut w, layer.name)?
+        usdaPutByte(&mut w, usdaByteLF)?
+    }
+    if meta.framesPerSecond > 0.0 && umath.IsFiniteF64(meta.framesPerSecond) {
+        usdaPutStr(&mut w, "    framesPerSecond = ")?
+        usdaPutF64(&mut w, meta.framesPerSecond)?
+        usdaPutByte(&mut w, usdaByteLF)?
+    }
+    if meta.metersPerUnit > 0.0 && umath.IsFiniteF64(meta.metersPerUnit) {
+        usdaPutStr(&mut w, "    metersPerUnit = ")?
+        usdaPutF64(&mut w, meta.metersPerUnit)?
+        usdaPutByte(&mut w, usdaByteLF)?
+    }
+    if meta.upAxis.len > 0 {
+        usdaPutStr(&mut w, "    upAxis = ")?
+        usdaPutQuoted(&mut w, meta.upAxis)?
+        usdaPutByte(&mut w, usdaByteLF)?
+    }
+    if ctx.subLayerCount > 0 {
+        usdaPutStr(&mut w, "    subLayers = [\n")?
+        for i in 0..ctx.subLayerCount {
+            usdaPutStr(&mut w, "        ")?
+            usdaPutAsset(&mut w, ctx.subLayers[i])?
+            usdaPutStr(&mut w, ",\n")?
+        }
+        usdaPutStr(&mut w, "    ]\n")?
+    }
+    if layer.isOverride {
+        usdaPutStr(&mut w, "    customLayerData = {\n")?
+        usdaPutStr(&mut w, "        bool isOverride = true\n")?
+        usdaPutStr(&mut w, "    }\n")?
+    }
+    usdaPutStr(&mut w, ")\n")?
+    for i in 0..ctx.primCount {
+        if usdaParentPath(ctx.prims[i]).len == 0 {
+            usdaPutByte(&mut w, usdaByteLF)?
+            usdaEmitPrimNode(&mut w, &ctx, layer, ctx.prims[i], 0)?
+        }
+    }
+    return w.pos
+}
+
+// ── Parser helpers ────────────────────────────────────────────────────────────
+struct usdaParser {
+    src: []u8,
+    pos: usize,
+    strBuf: []mut u8,
+    strPos: usize,
+    fps: f64,
+    layerName: str,
+    isOverride: bool,
+    sawDef: bool,
+    sawOver: bool,
+    sawOverrideFlag: bool,
+}
+
+func usdaIsWs(b: u8) -> bool {
+    return b == usdaByteSpace || b == usdaByteTab || b == usdaByteLF || b == usdaByteCR
+}
+
+func usdaSkipWs(p: &mut usdaParser) {
+    while p.pos < p.src.len {
+        let c = p.src[p.pos]
+        if usdaIsWs(c) || c == usdaByteSemi {
+            p.pos += 1
+        } else if c == usdaByteHash {
+            while p.pos < p.src.len && p.src[p.pos] != usdaByteLF {
+                p.pos += 1
+            }
+        } else {
+            break
+        }
+    }
+}
+
+func usdaIsIdentStart(c: u8) -> bool {
+    return (c >= usdaByteUpperA && c <= usdaByteUpperZ) || (c >= usdaByteLowerA && c <= usdaByteLowerZ) || c == usdaByteUnderscore
+}
+
+func usdaIsIdentCont(c: u8) -> bool {
+    return usdaIsIdentStart(c) || (c >= usdaByteZero && c <= usdaByteNine)
+}
+
+func usdaIsAttrChar(c: u8) -> bool {
+    return usdaIsIdentCont(c) || c == usdaByteColon
+}
+
+func usdaAllocBytes(p: &mut usdaParser, data: []u8) -> str ! UsdaErr {
+    guard p.strPos <= p.strBuf.len && data.len <= p.strBuf.len - p.strPos else {
+        fail UsdaErr.ShortBuffer
+    }
+    let start = p.strPos
+    for i in 0..data.len {
+        p.strBuf[start + i] = data[i]
+    }
+    p.strPos = start + data.len
+    return p.strBuf[start..p.strPos].as_str()
+}
+
+func usdaJoinPrimPath(p: &mut usdaParser, parent: str, leaf: str) -> str ! UsdaErr {
+    let need = parent.len + 1 + leaf.len
+    guard p.strPos <= p.strBuf.len && need <= p.strBuf.len - p.strPos else {
+        fail UsdaErr.ShortBuffer
+    }
+    let start = p.strPos
+    var k = start
+    for i in 0..parent.len {
+        p.strBuf[k] = parent[i]
+        k += 1
+    }
+    p.strBuf[k] = usdaByteSlash
+    k += 1
+    for i in 0..leaf.len {
+        p.strBuf[k] = leaf[i]
+        k += 1
+    }
+    p.strPos = k
+    return p.strBuf[start..k].as_str()
+}
+
+func usdaExpectByte(p: &mut usdaParser, expected: u8) -> void ! UsdaErr {
+    usdaSkipWs(p)
+    guard p.pos < p.src.len && p.src[p.pos] == expected else {
+        fail UsdaErr.Syntax
+    }
+    p.pos += 1
+}
+
+func usdaReadWord(p: &mut usdaParser, allowColon: bool) -> []u8 ! UsdaErr {
+    usdaSkipWs(p)
+    guard p.pos < p.src.len && usdaIsIdentStart(p.src[p.pos]) else {
+        fail UsdaErr.Syntax
+    }
+    let start = p.pos
+    p.pos += 1
+    while p.pos < p.src.len {
+        let c = p.src[p.pos]
+        if usdaIsIdentCont(c) || (allowColon && c == usdaByteColon) {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+    return p.src[start..p.pos]
+}
+
+func usdaReadQuoted(p: &mut usdaParser) -> str ! UsdaErr {
+    usdaSkipWs(p)
+    guard p.pos < p.src.len && p.src[p.pos] == usdaByteQuote else {
+        fail UsdaErr.Syntax
+    }
+    p.pos += 1
+    let start = p.strPos
+    while p.pos < p.src.len {
+        let c = p.src[p.pos]
+        p.pos += 1
+        if c == usdaByteQuote {
+            return p.strBuf[start..p.strPos].as_str()
+        }
+        var outB = c
+        if c == usdaByteBackslash {
+            guard p.pos < p.src.len else {
+                fail UsdaErr.Syntax
+            }
+            let esc = p.src[p.pos]
+            p.pos += 1
+            if esc == usdaByteQuote {
+                outB = usdaByteQuote
+            } else if esc == usdaByteBackslash {
+                outB = usdaByteBackslash
+            } else if esc == usdaByteLowerN {
+                outB = usdaByteLF
+            } else if esc == usdaByteLowerR {
+                outB = usdaByteCR
+            } else if esc == usdaByteLowerT {
+                outB = usdaByteTab
+            } else {
+                fail UsdaErr.Syntax
+            }
+        }
+        guard p.strPos < p.strBuf.len else {
+            fail UsdaErr.ShortBuffer
+        }
+        p.strBuf[p.strPos] = outB
+        p.strPos += 1
+    }
+    fail UsdaErr.Syntax
+}
+
+func usdaReadAsset(p: &mut usdaParser) -> str ! UsdaErr {
+    usdaSkipWs(p)
+    guard p.pos < p.src.len && p.src[p.pos] == usdaByteAt else {
+        fail UsdaErr.Syntax
+    }
+    p.pos += 1
+    let start = p.pos
+    while p.pos < p.src.len && p.src[p.pos] != usdaByteAt {
+        p.pos += 1
+    }
+    guard p.pos < p.src.len else {
+        fail UsdaErr.Syntax
+    }
+    let src = p.src
+    let end = p.pos
+    p.pos += 1
+    return usdaAllocBytes(p, src[start..end])
+}
+
+func usdaReadPrimRefPath(p: &mut usdaParser) -> str ! UsdaErr {
+    usdaSkipWs(p)
+    guard p.pos < p.src.len && p.src[p.pos] == usdaByteLt else {
+        fail UsdaErr.Syntax
+    }
+    p.pos += 1
+    let start = p.pos
+    while p.pos < p.src.len && p.src[p.pos] != usdaByteGt {
+        p.pos += 1
+    }
+    guard p.pos < p.src.len else {
+        fail UsdaErr.Syntax
+    }
+    let src = p.src
+    let end = p.pos
+    p.pos += 1
+    let s = usdaAllocBytes(p, src[start..end])?
+    guard stage.ValidPrimPath(s) else {
+        fail UsdaErr.BadValue
+    }
+    return s
+}
+
+func usdaReadNumToken(p: &mut usdaParser) -> []u8 ! UsdaErr {
+    usdaSkipWs(p)
+    let start = p.pos
+    while p.pos < p.src.len {
+        let c = p.src[p.pos]
+        let ok = (c >= usdaByteZero && c <= usdaByteNine) || c == usdaByteDot || c == usdaByteDash || c == 43 || c == usdaByteLowerE || c == usdaByteUpperE
+        if !ok {
+            break
+        }
+        p.pos += 1
+    }
+    guard p.pos > start else {
+        fail UsdaErr.BadValue
+    }
+    return p.src[start..p.pos]
+}
+
+func usdaReadF64(p: &mut usdaParser) -> f64 ! UsdaErr {
+    let tok = usdaReadNumToken(p)?
+    var v: f64
+    match text.ParseFloat(tok) {
+        Result.Ok(x) => {
+            v = x
+        },
+        _ => {
+            fail UsdaErr.BadValue
+        },
+    }
+    guard umath.IsFiniteF64(v) else {
+        fail UsdaErr.BadValue
+    }
+    return v
+}
+
+func usdaReadI64(p: &mut usdaParser) -> i64 ! UsdaErr {
+    let tok = usdaReadNumToken(p)?
+    match text.ParseInt(tok) {
+        Result.Ok(x) => {
+            return x
+        },
+        _ => {
+            fail UsdaErr.BadValue
+        },
+    }
+    fail UsdaErr.BadValue
+}
+
+func usdaReadBool(p: &mut usdaParser) -> bool ! UsdaErr {
+    let w = usdaReadWord(p, false)?
+    if w == b"true" {
+        return true
+    }
+    if w == b"false" {
+        return false
+    }
+    fail UsdaErr.BadValue
+}
+
+func usdaReadTuple2(p: &mut usdaParser) -> [2]f64 ! UsdaErr {
+    usdaExpectByte(p, usdaByteLParen)?
+    let a = usdaReadF64(p)?
+    usdaExpectByte(p, usdaByteComma)?
+    let b = usdaReadF64(p)?
+    usdaExpectByte(p, usdaByteRParen)?
+    return [a, b]
+}
+
+func usdaReadTuple3(p: &mut usdaParser) -> [3]f64 ! UsdaErr {
+    usdaExpectByte(p, usdaByteLParen)?
+    let a = usdaReadF64(p)?
+    usdaExpectByte(p, usdaByteComma)?
+    let b = usdaReadF64(p)?
+    usdaExpectByte(p, usdaByteComma)?
+    let c = usdaReadF64(p)?
+    usdaExpectByte(p, usdaByteRParen)?
+    return [a, b, c]
+}
+
+func usdaReadTuple4(p: &mut usdaParser) -> [4]f64 ! UsdaErr {
+    usdaExpectByte(p, usdaByteLParen)?
+    let a = usdaReadF64(p)?
+    usdaExpectByte(p, usdaByteComma)?
+    let b = usdaReadF64(p)?
+    usdaExpectByte(p, usdaByteComma)?
+    let c = usdaReadF64(p)?
+    usdaExpectByte(p, usdaByteComma)?
+    let d = usdaReadF64(p)?
+    usdaExpectByte(p, usdaByteRParen)?
+    return [a, b, c, d]
+}
+
+func usdaParseType(word: []u8) -> stage.AttrKind ! UsdaErr {
+    let s = word.as_str()
+    if s == "bool" {
+        return stage.AttrKind.Bool
+    }
+    if s == "int" {
+        return stage.AttrKind.Int
+    }
+    if s == "float" {
+        return stage.AttrKind.Float
+    }
+    if s == "float2" {
+        return stage.AttrKind.Vec2
+    }
+    if s == "float3" {
+        return stage.AttrKind.Vec3
+    }
+    if s == "float4" || s == "quatf" {
+        return stage.AttrKind.Vec4
+    }
+    if s == "color3f" {
+        return stage.AttrKind.Color3
+    }
+    if s == "string" {
+        return stage.AttrKind.String
+    }
+    if s == "asset" {
+        return stage.AttrKind.AssetPath
+    }
+    fail UsdaErr.BadType
+}
+
+func usdaRoundI64(x: f64) -> i64 {
+    if x >= 0.0 {
+        return (x + 0.5) as i64
+    }
+    return (x - 0.5) as i64
+}
+
+func usdaFrameToTimeCode(frame: f64, fps: f64) -> stage.TimeCode ! UsdaErr {
+    let effFps = if fps > 0.0 && umath.IsFiniteF64(fps) {
+        fps
+    } else {
+        24.0
+    }
+    let fpsRound = usdaRoundI64(effFps)
+    if fpsRound > 0 && math.abs(effFps - (fpsRound as f64)) < 1.0e-7 {
+        let fRound = usdaRoundI64(frame)
+        if math.abs(frame - (fRound as f64)) < 1.0e-7 {
+            return stage.FromFrames(fRound, fpsRound as u32, 1)
+        }
+        let whole = umath.FloorF64(frame)
+        return stage.Subframe(whole as i64, frame - whole, fpsRound as u32, 1)
+    }
+    let sec = frame / effFps
+    let ticks = usdaRoundI64(sec * 60000.0)
+    return stage.TimeCodeNorm(stage.TimeCode.{ num: ticks, den: 60000 })
+}
+
+func usdaPeekWordEq(p: &usdaParser, word: []u8) -> bool {
+    var i = p.pos
+    while i < p.src.len && (usdaIsWs(p.src[i]) || p.src[i] == usdaByteSemi) {
+        i += 1
+    }
+    guard word.len <= p.src.len - i else {
+        return false
+    }
+    if p.src[i..i + word.len] != word {
+        return false
+    }
+    let after = i + word.len
+    if after < p.src.len && usdaIsIdentCont(p.src[after]) {
+        return false
+    }
+    return true
+}
+
+func usdaFindOrAddOpinion(buf: &mut UsdaLayerBuf, prim: str, name: str, vSet: str, vName: str) -> usize ! UsdaErr {
+    for i in 0..buf.opinionCount {
+        let op = &buf.opinions[i]
+        if op.prim == prim && op.name == name && op.variantSet == vSet && op.variant == vName {
+            return i
+        }
+    }
+    guard buf.opinionCount < MaxUsdaOpinions else {
+        fail UsdaErr.Overflow
+    }
+    let idx = buf.opinionCount
+    buf.opinions[idx] = stage.AttrOpinion.{ prim: prim, name: name, variantSet: vSet, variant: vName }
+    buf.opinionCount += 1
+    return idx
+}
+
+func usdaParseInlineMeta(p: &mut usdaParser) -> (bool, stage.ParamDomain, str) ! UsdaErr {
+    var hasDomain = false
+    var domain = stage.ParamDomain.Geo
+    var proto = ""
+    usdaSkipWs(p)
+    if p.pos >= p.src.len || p.src[p.pos] != usdaByteLParen {
+        return (hasDomain, domain, proto)
+    }
+    p.pos += 1
+    while true {
+        usdaSkipWs(p)
+        guard p.pos < p.src.len else {
+            fail UsdaErr.Syntax
+        }
+        if p.src[p.pos] == usdaByteRParen {
+            p.pos += 1
+            return (hasDomain, domain, proto)
+        }
+        let key = usdaReadWord(p, false)?
+        usdaExpectByte(p, usdaByteEq)?
+        if key == b"customData" {
+            usdaExpectByte(p, usdaByteLBrace)?
+            while true {
+                usdaSkipWs(p)
+                guard p.pos < p.src.len else {
+                    fail UsdaErr.Syntax
+                }
+                if p.src[p.pos] == usdaByteRBrace {
+                    p.pos += 1
+                    break
+                }
+                let _t = usdaReadWord(p, false)?
+                let ck = usdaReadWord(p, false)?
+                usdaExpectByte(p, usdaByteEq)?
+                let cv = usdaReadQuoted(p)?
+                if ck == b"domain" {
+                    domain = usdaParseDomain(cv)?
+                    hasDomain = true
+                } else if ck == b"prototype" {
+                    proto = cv
+                }
+            }
+        } else {
+            fail UsdaErr.Syntax
+        }
+    }
+    return (hasDomain, domain, proto)
+}
+
+func usdaParseLayerMeta(p: &mut usdaParser, mut outMeta: &mut UsdaMeta, mut buf: &mut UsdaLayerBuf) -> void ! UsdaErr {
+    usdaSkipWs(p)
+    if p.pos >= p.src.len || p.src[p.pos] != usdaByteLParen {
+        return
+    }
+    p.pos += 1
+    while true {
+        usdaSkipWs(p)
+        guard p.pos < p.src.len else {
+            fail UsdaErr.Syntax
+        }
+        if p.src[p.pos] == usdaByteRParen {
+            p.pos += 1
+            return
+        }
+        let key = usdaReadWord(p, false)?
+        usdaExpectByte(p, usdaByteEq)?
+        if key == b"defaultPrim" {
+            outMeta.defaultPrim = usdaReadQuoted(p)?
+        } else if key == b"doc" {
+            p.layerName = usdaReadQuoted(p)?
+        } else if key == b"upAxis" {
+            outMeta.upAxis = usdaReadQuoted(p)?
+        } else if key == b"metersPerUnit" {
+            outMeta.metersPerUnit = usdaReadF64(p)?
+        } else if key == b"framesPerSecond" {
+            let fps = usdaReadF64(p)?
+            guard fps > 0.0 else {
+                fail UsdaErr.BadValue
+            }
+            outMeta.framesPerSecond = fps
+            p.fps = fps
+        } else if key == b"subLayers" {
+            usdaExpectByte(p, usdaByteLBracket)?
+            while true {
+                usdaSkipWs(p)
+                guard p.pos < p.src.len else {
+                    fail UsdaErr.Syntax
+                }
+                if p.src[p.pos] == usdaByteRBracket {
+                    p.pos += 1
+                    break
+                }
+                let asset = usdaReadAsset(p)?
+                guard buf.subLayerCount < MaxUsdaSublayers else {
+                    fail UsdaErr.Overflow
+                }
+                buf.subLayers[buf.subLayerCount] = asset
+                buf.subLayerCount += 1
+                usdaSkipWs(p)
+                if p.pos < p.src.len && p.src[p.pos] == usdaByteComma {
+                    p.pos += 1
+                }
+            }
+        } else if key == b"customLayerData" {
+            usdaExpectByte(p, usdaByteLBrace)?
+            while true {
+                usdaSkipWs(p)
+                guard p.pos < p.src.len else {
+                    fail UsdaErr.Syntax
+                }
+                if p.src[p.pos] == usdaByteRBrace {
+                    p.pos += 1
+                    break
+                }
+                let typ = usdaReadWord(p, false)?
+                let ck = usdaReadWord(p, false)?
+                usdaExpectByte(p, usdaByteEq)?
+                if typ == b"bool" {
+                    let bv = usdaReadBool(p)?
+                    if ck == b"isOverride" {
+                        p.isOverride = bv
+                        p.sawOverrideFlag = true
+                    }
+                } else if typ == b"string" {
+                    let _sv = usdaReadQuoted(p)?
+                } else {
+                    fail UsdaErr.BadType
+                }
+            }
+        } else {
+            fail UsdaErr.Syntax
+        }
+    }
+}
+
+func usdaParseRefItem(p: &mut usdaParser, primPath: str, mut buf: &mut UsdaLayerBuf) -> void ! UsdaErr {
+    usdaSkipWs(p)
+    guard p.pos < p.src.len else {
+        fail UsdaErr.Syntax
+    }
+    var targetLayer = ""
+    if p.src[p.pos] == usdaByteAt {
+        targetLayer = usdaReadAsset(p)?
+    }
+    let targetPrim = usdaReadPrimRefPath(p)?
+    guard buf.refCount < MaxUsdaRefs else {
+        fail UsdaErr.Overflow
+    }
+    buf.references[buf.refCount] = stage.ReferenceArc.{ prim: primPath, targetPrim: targetPrim, targetLayer: targetLayer }
+    buf.refCount += 1
+}
+
+func usdaParsePrimMeta(p: &mut usdaParser, primPath: str, mut buf: &mut UsdaLayerBuf) -> void ! UsdaErr {
+    usdaSkipWs(p)
+    if p.pos >= p.src.len || p.src[p.pos] != usdaByteLParen {
+        return
+    }
+    p.pos += 1
+    while true {
+        usdaSkipWs(p)
+        guard p.pos < p.src.len else {
+            fail UsdaErr.Syntax
+        }
+        if p.src[p.pos] == usdaByteRParen {
+            p.pos += 1
+            return
+        }
+        let first = usdaReadWord(p, false)?
+        var key = first
+        if first == b"append" || first == b"prepend" {
+            key = usdaReadWord(p, false)?
+        }
+        usdaExpectByte(p, usdaByteEq)?
+        if key == b"references" {
+            usdaSkipWs(p)
+            if p.pos < p.src.len && p.src[p.pos] == usdaByteLBracket {
+                p.pos += 1
+                while true {
+                    usdaSkipWs(p)
+                    guard p.pos < p.src.len else {
+                        fail UsdaErr.Syntax
+                    }
+                    if p.src[p.pos] == usdaByteRBracket {
+                        p.pos += 1
+                        break
+                    }
+                    usdaParseRefItem(p, primPath, buf)?
+                    usdaSkipWs(p)
+                    if p.pos < p.src.len && p.src[p.pos] == usdaByteComma {
+                        p.pos += 1
+                    }
+                }
+            } else {
+                usdaParseRefItem(p, primPath, buf)?
+            }
+        } else if key == b"variants" {
+            usdaExpectByte(p, usdaByteLBrace)?
+            while true {
+                usdaSkipWs(p)
+                guard p.pos < p.src.len else {
+                    fail UsdaErr.Syntax
+                }
+                if p.src[p.pos] == usdaByteRBrace {
+                    p.pos += 1
+                    break
+                }
+                let typ = usdaReadWord(p, false)?
+                guard typ == b"string" else {
+                    fail UsdaErr.BadType
+                }
+                let vSetWord = usdaReadWord(p, false)?
+                let vSet = usdaAllocBytes(p, vSetWord)?
+                usdaExpectByte(p, usdaByteEq)?
+                let vSel = usdaReadQuoted(p)?
+                guard buf.variantCount < MaxUsdaVariants else {
+                    fail UsdaErr.Overflow
+                }
+                buf.variants[buf.variantCount] = stage.VariantSelect.{ prim: primPath, set: vSet, selected: vSel }
+                buf.variantCount += 1
+            }
+        } else if key == b"variantSets" {
+            usdaSkipWs(p)
+            if p.pos < p.src.len && p.src[p.pos] == usdaByteLBracket {
+                p.pos += 1
+                while true {
+                    usdaSkipWs(p)
+                    guard p.pos < p.src.len else {
+                        fail UsdaErr.Syntax
+                    }
+                    if p.src[p.pos] == usdaByteRBracket {
+                        p.pos += 1
+                        break
+                    }
+                    let _vs = usdaReadQuoted(p)?
+                    usdaSkipWs(p)
+                    if p.pos < p.src.len && p.src[p.pos] == usdaByteComma {
+                        p.pos += 1
+                    }
+                }
+            } else {
+                let _vs = usdaReadQuoted(p)?
+            }
+        } else if key == b"instanceable" {
+            let _inst = usdaReadBool(p)?
+        } else if key == b"customData" {
+            usdaExpectByte(p, usdaByteLBrace)?
+            while true {
+                usdaSkipWs(p)
+                guard p.pos < p.src.len else {
+                    fail UsdaErr.Syntax
+                }
+                if p.src[p.pos] == usdaByteRBrace {
+                    p.pos += 1
+                    break
+                }
+                let _t = usdaReadWord(p, false)?
+                let ck = usdaReadWord(p, false)?
+                usdaExpectByte(p, usdaByteEq)?
+                let cv = usdaReadQuoted(p)?
+                if ck == b"prototype" {
+                    guard stage.ValidPrimPath(cv) else {
+                        fail UsdaErr.BadValue
+                    }
+                    guard buf.instanceCount < MaxUsdaInstances else {
+                        fail UsdaErr.Overflow
+                    }
+                    buf.instances[buf.instanceCount] = stage.InstanceBinding.{ instancePath: primPath, prototypePath: cv }
+                    buf.instanceCount += 1
+                }
+            }
+        } else {
+            fail UsdaErr.Syntax
+        }
+    }
+}
+
+func usdaParseAttrStmt(p: &mut usdaParser, primPath: str, vSet: str, vName: str, mut buf: &mut UsdaLayerBuf) -> void ! UsdaErr {
+    var typeWord = usdaReadWord(p, false)?
+    if typeWord == b"custom" || typeWord == b"uniform" {
+        typeWord = usdaReadWord(p, false)?
+    }
+    let kind = usdaParseType(typeWord)?
+    let nameWord = usdaReadWord(p, true)?
+    let attrName = usdaAllocBytes(p, nameWord)?
+    guard stage.ValidAttrName(attrName) else {
+        fail UsdaErr.BadValue
+    }
+    // Check for .timeSamples suffix.
+    var isSamples = false
+    if p.pos < p.src.len && p.src[p.pos] == usdaByteDot {
+        p.pos += 1
+        let suf = usdaReadWord(p, false)?
+        guard suf == b"timeSamples" else {
+            fail UsdaErr.Syntax
+        }
+        isSamples = true
+    }
+    usdaExpectByte(p, usdaByteEq)?
+    let idx = usdaFindOrAddOpinion(buf, primPath, attrName, vSet, vName)?
+    if isSamples {
+        usdaExpectByte(p, usdaByteLBrace)?
+        if kind == stage.AttrKind.Float {
+            let start = buf.floatSampleCount
+            while true {
+                usdaSkipWs(p)
+                guard p.pos < p.src.len else {
+                    fail UsdaErr.Syntax
+                }
+                if p.src[p.pos] == usdaByteRBrace {
+                    p.pos += 1
+                    break
+                }
+                let frame = usdaReadF64(p)?
+                usdaExpectByte(p, usdaByteColon)?
+                let val = usdaReadF64(p)?
+                guard buf.floatSampleCount < MaxUsdaSamples else {
+                    fail UsdaErr.Overflow
+                }
+                let tc = usdaFrameToTimeCode(frame, p.fps)?
+                buf.floatSamples[buf.floatSampleCount] = stage.FloatSample.{ time: tc, value: val, mode: stage.InterpMode.Linear }
+                buf.floatSampleCount += 1
+                usdaSkipWs(p)
+                if p.pos < p.src.len && p.src[p.pos] == usdaByteComma {
+                    p.pos += 1
+                }
+            }
+            let (hasDom, dom, _proto) = usdaParseInlineMeta(p)?
+            buf.opinions[idx].hasSamples = true
+            buf.opinions[idx].sampleKind = stage.AttrKind.Float
+            buf.opinions[idx].floatSamples = buf.floatSamples[start..buf.floatSampleCount]
+            if !buf.opinions[idx].hasDefault {
+                buf.opinions[idx].value.kind = stage.AttrKind.Float
+            }
+            if hasDom {
+                buf.opinions[idx].value.domain = dom
+            }
+        } else if kind == stage.AttrKind.Vec3 || kind == stage.AttrKind.Color3 {
+            let start = buf.vec3SampleCount
+            while true {
+                usdaSkipWs(p)
+                guard p.pos < p.src.len else {
+                    fail UsdaErr.Syntax
+                }
+                if p.src[p.pos] == usdaByteRBrace {
+                    p.pos += 1
+                    break
+                }
+                let frame = usdaReadF64(p)?
+                usdaExpectByte(p, usdaByteColon)?
+                let v = usdaReadTuple3(p)?
+                guard buf.vec3SampleCount < MaxUsdaSamples else {
+                    fail UsdaErr.Overflow
+                }
+                let tc = usdaFrameToTimeCode(frame, p.fps)?
+                buf.vec3Samples[buf.vec3SampleCount] = stage.Vec3Sample.{ time: tc, value: stage.Vec3.{ x: v[0], y: v[1], z: v[2] }, mode: stage.InterpMode.Linear }
+                buf.vec3SampleCount += 1
+                usdaSkipWs(p)
+                if p.pos < p.src.len && p.src[p.pos] == usdaByteComma {
+                    p.pos += 1
+                }
+            }
+            let (hasDom, dom, _proto) = usdaParseInlineMeta(p)?
+            buf.opinions[idx].hasSamples = true
+            buf.opinions[idx].sampleKind = stage.AttrKind.Vec3
+            buf.opinions[idx].vec3Samples = buf.vec3Samples[start..buf.vec3SampleCount]
+            if kind == stage.AttrKind.Color3 || !buf.opinions[idx].hasDefault {
+                buf.opinions[idx].value.kind = kind
+            }
+            if hasDom {
+                buf.opinions[idx].value.domain = dom
+            }
+        } else if kind == stage.AttrKind.Vec4 {
+            let start = buf.quatSampleCount
+            while true {
+                usdaSkipWs(p)
+                guard p.pos < p.src.len else {
+                    fail UsdaErr.Syntax
+                }
+                if p.src[p.pos] == usdaByteRBrace {
+                    p.pos += 1
+                    break
+                }
+                let frame = usdaReadF64(p)?
+                usdaExpectByte(p, usdaByteColon)?
+                let v = usdaReadTuple4(p)?
+                guard buf.quatSampleCount < MaxUsdaSamples else {
+                    fail UsdaErr.Overflow
+                }
+                let tc = usdaFrameToTimeCode(frame, p.fps)?
+                buf.quatSamples[buf.quatSampleCount] = stage.QuatSample.{ time: tc, value: stage.Quat.{ x: v[0], y: v[1], z: v[2], w: v[3] }, mode: stage.InterpMode.Slerp }
+                buf.quatSampleCount += 1
+                usdaSkipWs(p)
+                if p.pos < p.src.len && p.src[p.pos] == usdaByteComma {
+                    p.pos += 1
+                }
+            }
+            let (hasDom, dom, _proto) = usdaParseInlineMeta(p)?
+            buf.opinions[idx].hasSamples = true
+            buf.opinions[idx].sampleKind = stage.AttrKind.Vec4
+            buf.opinions[idx].quatSamples = buf.quatSamples[start..buf.quatSampleCount]
+            if !buf.opinions[idx].hasDefault {
+                buf.opinions[idx].value.kind = stage.AttrKind.Vec4
+            }
+            if hasDom {
+                buf.opinions[idx].value.domain = dom
+            }
+        } else {
+            fail UsdaErr.BadType
+        }
+        return
+    }
+    // Check for ValueBlock ("None").
+    if usdaPeekWordEq(p, b"None") {
+        let _none = usdaReadWord(p, false)?
+        let (hasDom, dom, _proto) = usdaParseInlineMeta(p)?
+        buf.opinions[idx].value = stage.AttrValueBlock(if hasDom {
+            dom
+        } else {
+            buf.opinions[idx].value.domain
+        })
+        buf.opinions[idx].hasDefault = true
+        return
+    }
+    var val = stage.AttrValue.{ kind: kind, domain: buf.opinions[idx].value.domain }
+    match kind {
+        .Bool => {
+            val.b = usdaReadBool(p)?
+        },
+        .Int => {
+            val.i = usdaReadI64(p)?
+        },
+        .Float => {
+            val.f = usdaReadF64(p)?
+        },
+        .Vec2 => {
+            val.v2 = usdaReadTuple2(p)?
+        },
+        .Vec3 | .Color3 => {
+            val.v3 = usdaReadTuple3(p)?
+        },
+        .Vec4 => {
+            val.v4 = usdaReadTuple4(p)?
+        },
+        .String => {
+            val.s = usdaReadQuoted(p)?
+        },
+        .AssetPath => {
+            val.s = usdaReadAsset(p)?
+        },
+        .None | .Mat4 | .ValueBlock => {
+            fail UsdaErr.BadType
+        },
+    }
+    let (hasDom, dom, _proto) = usdaParseInlineMeta(p)?
+    if hasDom {
+        val.domain = dom
+    }
+    buf.opinions[idx].value = val
+    buf.opinions[idx].hasDefault = true
+}
+
+func usdaParseVariantSet(p: &mut usdaParser, primPath: str, mut buf: &mut UsdaLayerBuf) -> void ! UsdaErr {
+    let _kw = usdaReadWord(p, false)? // "variantSet"
+    let vSet = usdaReadQuoted(p)?
+    usdaExpectByte(p, usdaByteEq)?
+    usdaExpectByte(p, usdaByteLBrace)?
+    while true {
+        usdaSkipWs(p)
+        guard p.pos < p.src.len else {
+            fail UsdaErr.Syntax
+        }
+        if p.src[p.pos] == usdaByteRBrace {
+            p.pos += 1
+            return
+        }
+        let vName = usdaReadQuoted(p)?
+        usdaExpectByte(p, usdaByteLBrace)?
+        while true {
+            usdaSkipWs(p)
+            guard p.pos < p.src.len else {
+                fail UsdaErr.Syntax
+            }
+            if p.src[p.pos] == usdaByteRBrace {
+                p.pos += 1
+                break
+            }
+            usdaParseAttrStmt(p, primPath, vSet, vName, buf)?
+        }
+    }
+}
+
+func usdaParsePrim(p: &mut usdaParser, parentPath: str, depth: usize, mut buf: &mut UsdaLayerBuf) -> void ! UsdaErr {
+    guard depth < MaxUsdaDepth else {
+        fail UsdaErr.Overflow
+    }
+    let kw = usdaReadWord(p, false)?
+    if kw == b"def" {
+        p.sawDef = true
+    } else if kw == b"over" {
+        p.sawOver = true
+    } else {
+        fail UsdaErr.Syntax
+    }
+    // Optional schema type name before quoted prim name (e.g., def Xform "Hero").
+    usdaSkipWs(p)
+    guard p.pos < p.src.len else {
+        fail UsdaErr.Syntax
+    }
+    if p.src[p.pos] != usdaByteQuote {
+        let _schema = usdaReadWord(p, false)?
+    }
+    let leaf = usdaReadQuoted(p)?
+    let primPath = usdaJoinPrimPath(p, parentPath, leaf)?
+    guard stage.ValidPrimPath(primPath) else {
+        fail UsdaErr.BadValue
+    }
+    usdaParsePrimMeta(p, primPath, buf)?
+    usdaExpectByte(p, usdaByteLBrace)?
+    while true {
+        usdaSkipWs(p)
+        guard p.pos < p.src.len else {
+            fail UsdaErr.Syntax
+        }
+        if p.src[p.pos] == usdaByteRBrace {
+            p.pos += 1
+            return
+        }
+        if usdaPeekWordEq(p, b"def") || usdaPeekWordEq(p, b"over") {
+            usdaParsePrim(p, primPath, depth + 1, buf)?
+        } else if usdaPeekWordEq(p, b"variantSet") {
+            usdaParseVariantSet(p, primPath, buf)?
+        } else {
+            usdaParseAttrStmt(p, primPath, "", "", buf)?
+        }
+    }
+}
+
+// Parse an OpenUSD ASCII (#usda 1.0) layer into caller-owned UsdaMeta,
+// StageLayer, UsdaLayerBuf, and strBuf storage (zero heap allocation).
+func UsdaImportLayer(src: []u8, mut outMeta: &mut UsdaMeta, mut outLayer: &mut stage.StageLayer, mut buf: &mut UsdaLayerBuf, mut strBuf: []mut u8) -> void ! UsdaErr {
+    // Reset caller-owned counters.
+    buf.opinionCount = 0
+    buf.refCount = 0
+    buf.variantCount = 0
+    buf.instanceCount = 0
+    buf.floatSampleCount = 0
+    buf.vec3SampleCount = 0
+    buf.quatSampleCount = 0
+    buf.subLayerCount = 0
+    var meta = UsdaMeta.{ metersPerUnit: 1.0, upAxis: "Y", framesPerSecond: 24.0 }
+    var p = usdaParser.{ src: src, strBuf: strBuf, fps: 24.0 }
+    // Strict "#usda 1.0" header on the very first line (allow optional leading whitespace? No, require exact magic).
+    let hdr = usdaHeader.bytes()
+    guard src.len >= hdr.len && src[0..hdr.len] == hdr else {
+        fail UsdaErr.BadHeader
+    }
+    p.pos = hdr.len
+    if p.pos < src.len {
+        let next = src[p.pos]
+        guard next == usdaByteLF || next == usdaByteCR || next == usdaByteSpace || next == usdaByteTab else {
+            fail UsdaErr.BadHeader
+        }
+    }
+    usdaParseLayerMeta(&mut p, &mut meta, buf)?
+    while true {
+        usdaSkipWs(&mut p)
+        if p.pos >= p.src.len {
+            break
+        }
+        usdaParsePrim(&mut p, "", 0, buf)?
+    }
+    if !p.sawOverrideFlag && p.sawOver && !p.sawDef {
+        p.isOverride = true
+    }
+    if p.layerName.len == 0 {
+        p.layerName = "usda"
+    }
+    * outMeta = meta
+    * outLayer = stage.StageLayer.{ name: p.layerName, isOverride: p.isOverride, opinions: buf.opinions[0..buf.opinionCount], references: buf.references[0..buf.refCount], variants: buf.variants[0..buf.variantCount], instances: buf.instances[0..buf.instanceCount] }
+}

@@ -1,0 +1,739 @@
+// JSON-RPC 2.0 MCP Studio Server Handler exposing 6 agentic look-dev tools
+// backed by a live StudioSession (x/studio/cli.kd):
+//   1. studio_list_params
+//   2. studio_set_param
+//   3. studio_pick_pixel
+//   4. studio_render_preview
+//   5. studio_compare_renders
+//   6. studio_save_take
+pkg x.studio
+
+import std.json
+
+const (
+    McpErrParse: i64 = -32700
+    McpErrMethodNotFound: i64 = -32601
+    McpErrInvalidParams: i64 = -32602
+    McpPayloadCap: usize = 32768
+    McpStrCap: usize = 512
+    McpSetBufCap: usize = 2048
+    McpByteQuote: u8 = 34
+    McpByteMinus: u8 = 45
+    McpByteDigit0: u8 = 48
+    McpByteDigit9: u8 = 57
+    McpByteEq: u8 = 61
+    McpByteLowerN: u8 = 110
+    McpByteLBrace: u8 = 123
+)
+
+func stMcpWriteId(w: &mut json.JsonBuf, mut out: []mut u8, idRaw: []u8) {
+    if idRaw.len == 0 {
+        json.NullVal(w, out)
+        return
+    }
+    let first = idRaw[0]
+    if first == McpByteQuote {
+        var dec: [McpStrCap]u8
+        let s = json.UnescapeString(idRaw, dec[..])
+        if s.err == 0 {
+            json.StrVal(w, out, s.val)
+        } else {
+            json.NullVal(w, out)
+        }
+        return
+    }
+    if first == McpByteLowerN {
+        json.NullVal(w, out)
+        return
+    }
+    if first == McpByteMinus || (first >= McpByteDigit0 && first <= McpByteDigit9) {
+        let iv = json.ReadI64(idRaw, 0)
+        if iv.err == 0 && json.SkipWs(idRaw, iv.val.end) == idRaw.len {
+            json.I64Val(w, out, iv.val.val)
+            return
+        }
+        let fv = json.ReadF64(idRaw)
+        if fv.err == 0 {
+            json.F64Val(w, out, fv.val)
+            return
+        }
+    }
+    json.NullVal(w, out)
+}
+
+func stMcpValidId(idRaw: []u8) -> bool {
+    if idRaw.len == 0 {
+        return true
+    }
+    let first = idRaw[0]
+    if first == McpByteQuote {
+        let s = json.ReadString(idRaw, 0)
+        return s.err == 0 && json.SkipWs(idRaw, s.val.end) == idRaw.len
+    }
+    if first == McpByteLowerN {
+        return idRaw.len == 4 && idRaw.as_str() == "null"
+    }
+    if first == McpByteMinus || (first >= McpByteDigit0 && first <= McpByteDigit9) {
+        let fv = json.ReadF64(idRaw)
+        return fv.err == 0
+    }
+    return false
+}
+
+func stMcpWriteError(mut respBuf: []mut u8, idRaw: []u8, code: i64, message: str) -> usize {
+    var w = json.JsonInit(respBuf.len)
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"jsonrpc")
+    json.StrVal(&mut w, respBuf, b"2.0")
+    json.Key(&mut w, respBuf, b"id")
+    stMcpWriteId(&mut w, respBuf, idRaw)
+    json.Key(&mut w, respBuf, b"error")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"code")
+    json.I64Val(&mut w, respBuf, code)
+    json.Key(&mut w, respBuf, b"message")
+    json.StrVal(&mut w, respBuf, message.bytes())
+    json.ObjEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    let res = json.JsonText(&w, respBuf)
+    if res.err != 0 {
+        return 0
+    }
+    return res.val.len
+}
+
+func stMcpWriteResultStart(w: &mut json.JsonBuf, mut respBuf: []mut u8, idRaw: []u8) {
+    json.ObjBegin(w, respBuf)
+    json.Key(w, respBuf, b"jsonrpc")
+    json.StrVal(w, respBuf, b"2.0")
+    json.Key(w, respBuf, b"id")
+    stMcpWriteId(w, respBuf, idRaw)
+    json.Key(w, respBuf, b"result")
+}
+
+func stMcpWriteToolText(mut respBuf: []mut u8, idRaw: []u8, payload: []u8, isError: bool) -> usize {
+    var w = json.JsonInit(respBuf.len)
+    stMcpWriteResultStart(&mut w, respBuf, idRaw)
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"content")
+    json.ArrBegin(&mut w, respBuf)
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"text")
+    json.Key(&mut w, respBuf, b"text")
+    json.StrVal(&mut w, respBuf, payload)
+    json.ObjEnd(&mut w, respBuf)
+    json.ArrEnd(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"isError")
+    json.BoolVal(&mut w, respBuf, isError)
+    json.ObjEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    let res = json.JsonText(&w, respBuf)
+    if res.err != 0 {
+        return 0
+    }
+    return res.val.len
+}
+
+func stMcpWriteToolsList(mut respBuf: []mut u8, idRaw: []u8) -> usize {
+    var w = json.JsonInit(respBuf.len)
+    stMcpWriteResultStart(&mut w, respBuf, idRaw)
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"tools")
+    json.ArrBegin(&mut w, respBuf)
+    // 1. studio_list_params
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"name")
+    json.StrVal(&mut w, respBuf, b"studio_list_params")
+    json.Key(&mut w, respBuf, b"description")
+    json.StrVal(&mut w, respBuf, b"List controllable studio parameters with domain, unit, range, current value, and winning layer provenance.")
+    json.Key(&mut w, respBuf, b"inputSchema")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"object")
+    json.Key(&mut w, respBuf, b"properties")
+    json.ObjBegin(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    // 2. studio_set_param
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"name")
+    json.StrVal(&mut w, respBuf, b"studio_set_param")
+    json.Key(&mut w, respBuf, b"description")
+    json.StrVal(&mut w, respBuf, b"Apply validated non-destructive session layer override(s) and return exact dirty domain bitmask.")
+    json.Key(&mut w, respBuf, b"inputSchema")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"object")
+    json.Key(&mut w, respBuf, b"properties")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"param")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"string")
+    json.ObjEnd(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"value")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"string")
+    json.ObjEnd(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"set")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"string")
+    json.ObjEnd(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"overrides")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"array")
+    json.ObjEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    // 3. studio_pick_pixel
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"name")
+    json.StrVal(&mut w, respBuf, b"studio_pick_pixel")
+    json.Key(&mut w, respBuf, b"description")
+    json.StrVal(&mut w, respBuf, b"Ray-pick a pixel and return prim path, material slug, winning layer/arc provenance, and radiance.")
+    json.Key(&mut w, respBuf, b"inputSchema")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"object")
+    json.Key(&mut w, respBuf, b"properties")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"x")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"integer")
+    json.ObjEnd(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"y")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"integer")
+    json.ObjEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"required")
+    json.ArrBegin(&mut w, respBuf)
+    json.StrVal(&mut w, respBuf, b"x")
+    json.StrVal(&mut w, respBuf, b"y")
+    json.ArrEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    // 4. studio_render_preview
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"name")
+    json.StrVal(&mut w, respBuf, b"studio_render_preview")
+    json.Key(&mut w, respBuf, b"description")
+    json.StrVal(&mut w, respBuf, b"Render a preview frame via the studio path tracer, shift prevFilm/lastFilm, and optionally emit EXR.")
+    json.Key(&mut w, respBuf, b"inputSchema")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"object")
+    json.Key(&mut w, respBuf, b"properties")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"width")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"integer")
+    json.ObjEnd(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"height")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"integer")
+    json.ObjEnd(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"samples")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"integer")
+    json.ObjEnd(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"spectral")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"boolean")
+    json.ObjEnd(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"output")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"string")
+    json.ObjEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    // 5. studio_compare_renders
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"name")
+    json.StrVal(&mut w, respBuf, b"studio_compare_renders")
+    json.Key(&mut w, respBuf, b"description")
+    json.StrVal(&mut w, respBuf, b"Compare prevFilm vs lastFilm using SSIM, CIEDE2000, and high-pass ratio.")
+    json.Key(&mut w, respBuf, b"inputSchema")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"object")
+    json.Key(&mut w, respBuf, b"properties")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"min_ssim")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"number")
+    json.ObjEnd(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"max_de00_p95")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"number")
+    json.ObjEnd(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"max_de00_mean")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"number")
+    json.ObjEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    // 6. studio_save_take
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"name")
+    json.StrVal(&mut w, respBuf, b"studio_save_take")
+    json.Key(&mut w, respBuf, b"description")
+    json.StrVal(&mut w, respBuf, b"Serialize active session overrides and render configuration to deterministic JSON.")
+    json.Key(&mut w, respBuf, b"inputSchema")
+    json.ObjBegin(&mut w, respBuf)
+    json.Key(&mut w, respBuf, b"type")
+    json.StrVal(&mut w, respBuf, b"object")
+    json.Key(&mut w, respBuf, b"properties")
+    json.ObjBegin(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    json.ArrEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    json.ObjEnd(&mut w, respBuf)
+    let res = json.JsonText(&w, respBuf)
+    if res.err != 0 {
+        return 0
+    }
+    return res.val.len
+}
+
+func stMcpFormatArgValue(raw: []u8, mut out: []mut u8) -> ?str {
+    guard raw.len > 0 else {
+        return none
+    }
+    if raw[0] == McpByteQuote {
+        let dec = json.UnescapeString(raw, out)
+        if dec.err != 0 {
+            return none
+        }
+        return some(dec.val.as_str())
+    }
+    guard raw.len <= out.len else {
+        return none
+    }
+    for i in 0..raw.len {
+        out[i] = raw[i]
+    }
+    return some(out[0..raw.len].as_str())
+}
+
+func stMcpAppendSetPair(dst: &mut [McpSetBufCap]u8, used: &mut usize, param: str, val: str) -> ?str {
+    let need = param.len + 1 + val.len
+    guard need <= dst.len - *used else {
+        return none
+    }
+    let start = *used
+    for i in 0..param.len {
+        dst[*used] = param[i]
+        * used += 1
+    }
+    dst[*used] = McpByteEq
+    * used += 1
+    for i in 0..val.len {
+        dst[*used] = val[i]
+        * used += 1
+    }
+    return some(dst[start..* used].as_str())
+}
+
+func stMcpAppendRaw(dst: &mut [McpSetBufCap]u8, used: &mut usize, src: []u8) -> ?str {
+    guard src.len <= dst.len - *used else {
+        return none
+    }
+    let start = *used
+    for i in 0..src.len {
+        dst[*used] = src[i]
+        * used += 1
+    }
+    return some(dst[start..* used].as_str())
+}
+
+func stMcpHandleToolCall(sess: &mut StudioSession, idRaw: []u8, paramsRaw: []u8, mut respBuf: []mut u8) -> usize uses /fs:rw {
+    let nameSpan = json.Field(paramsRaw, b"name")
+    if nameSpan.err != 0 {
+        return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "missing tool name")
+    }
+    var nameBuf: [128]u8
+    let nameRes = json.UnescapeString(paramsRaw[nameSpan.val.start..nameSpan.val.end], nameBuf[..])
+    if nameRes.err != 0 {
+        return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "invalid tool name")
+    }
+    let toolName = nameRes.val.as_str()
+    var argsRaw: []u8 = b"{}"
+    let argsSpan = json.Field(paramsRaw, b"arguments")
+    if argsSpan.err == 0 {
+        argsRaw = paramsRaw[argsSpan.val.start..argsSpan.val.end]
+        let trimmed = json.SkipWs(argsRaw, 0)
+        if trimmed >= argsRaw.len || argsRaw[trimmed] != McpByteLBrace {
+            return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "arguments must be a JSON object")
+        }
+    }
+    var payload: [McpPayloadCap]u8
+    if toolName == "studio_list_params" {
+        let cmd: [3]str = ["inspect", "--params", "--json"]
+        let r = StudioExecCommand(sess, cmd[..], payload[..])
+        return stMcpWriteToolText(respBuf, idRaw, payload[0..r.outLen], !r.ok)
+    }
+    if toolName == "studio_save_take" {
+        let cmd: [1]str = ["save-take"]
+        let r = StudioExecCommand(sess, cmd[..], payload[..])
+        return stMcpWriteToolText(respBuf, idRaw, payload[0..r.outLen], !r.ok)
+    }
+    if toolName == "studio_set_param" {
+        var setBuf: [McpSetBufCap]u8
+        var setUsed: usize = 0
+        var cmdArgs: [33]str
+        cmdArgs[0] = "set"
+        var cmdLen: usize = 1
+        let setSpan = json.Field(argsRaw, b"set")
+        if setSpan.err == 0 {
+            var tmp: [McpStrCap]u8
+            let dec = json.UnescapeString(argsRaw[setSpan.val.start..setSpan.val.end], tmp[..])
+            if dec.err != 0 {
+                return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "invalid set string")
+            }
+            let copied = stMcpAppendRaw(&mut setBuf, &mut setUsed, dec.val)
+            guard copied.has_val else {
+                return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "set buffer overflow")
+            }
+            cmdArgs[cmdLen] = copied.val
+            cmdLen += 1
+        }
+        let ovSpan = json.Field(argsRaw, b"overrides")
+        if ovSpan.err == 0 {
+            var itRes = json.NewArrIter(argsRaw[ovSpan.val.start..ovSpan.val.end])
+            if itRes.err != 0 {
+                return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "overrides must be an array")
+            }
+            var it = itRes.val
+            while true {
+                let elem = it.Next()
+                if elem.err != 0 {
+                    return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "invalid overrides array entry")
+                }
+                if elem.val.len == 0 {
+                    break
+                }
+                guard cmdLen < 33 else {
+                    return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "too many overrides")
+                }
+                var tmp: [McpStrCap]u8
+                let dec = json.UnescapeString(elem.val, tmp[..])
+                if dec.err != 0 {
+                    return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "override entries must be strings")
+                }
+                let copied = stMcpAppendRaw(&mut setBuf, &mut setUsed, dec.val)
+                guard copied.has_val else {
+                    return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "set buffer overflow")
+                }
+                cmdArgs[cmdLen] = copied.val
+                cmdLen += 1
+            }
+        }
+        let paramSpan = json.Field(argsRaw, b"param")
+        let valSpan = json.Field(argsRaw, b"value")
+        if paramSpan.err == 0 || valSpan.err == 0 {
+            if paramSpan.err != 0 || valSpan.err != 0 {
+                return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "param and value must both be provided")
+            }
+            var pTmp: [McpStrCap]u8
+            var vTmp: [McpStrCap]u8
+            let pDec = json.UnescapeString(argsRaw[paramSpan.val.start..paramSpan.val.end], pTmp[..])
+            if pDec.err != 0 {
+                return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "param must be a string")
+            }
+            let vStr = stMcpFormatArgValue(argsRaw[valSpan.val.start..valSpan.val.end], vTmp[..])
+            guard vStr.has_val else {
+                return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "invalid value argument")
+            }
+            let pair = stMcpAppendSetPair(&mut setBuf, &mut setUsed, pDec.val.as_str(), vStr.val)
+            guard pair.has_val else {
+                return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "set buffer overflow")
+            }
+            cmdArgs[cmdLen] = pair.val
+            cmdLen += 1
+        }
+        if cmdLen < 2 {
+            return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "studio_set_param requires param+value, set, or overrides")
+        }
+        let r = StudioExecCommand(sess, cmdArgs[0..cmdLen], payload[..])
+        return stMcpWriteToolText(respBuf, idRaw, payload[0..r.outLen], !r.ok)
+    }
+    if toolName == "studio_pick_pixel" {
+        let xSpan = json.Field(argsRaw, b"x")
+        let ySpan = json.Field(argsRaw, b"y")
+        if xSpan.err != 0 || ySpan.err != 0 {
+            return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "studio_pick_pixel requires integer x and y")
+        }
+        let xv = json.ReadI64(argsRaw[xSpan.val.start..xSpan.val.end], 0)
+        let yv = json.ReadI64(argsRaw[ySpan.val.start..ySpan.val.end], 0)
+        if xv.err != 0 || yv.err != 0 || xv.val.val < 0 || yv.val.val < 0 {
+            return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "x and y must be non-negative integers")
+        }
+        var pixBuf: [64]u8
+        let pixStr = format(pixBuf[..], "{xv.val.val},{yv.val.val}")
+        guard pixStr.has_val else {
+            return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "pixel format error")
+        }
+        let cmd: [4]str = ["pick", "--pixel", pixStr.val, "--json"]
+        let r = StudioExecCommand(sess, cmd[..], payload[..])
+        return stMcpWriteToolText(respBuf, idRaw, payload[0..r.outLen], !r.ok)
+    }
+    if toolName == "studio_render_preview" {
+        stCliEnsureInit(sess)
+        var rw = sess.width
+        var rh = sess.height
+        var spp = sess.samples
+        var spectral = sess.useSpectral
+        let wSpan = json.Field(argsRaw, b"width")
+        if wSpan.err == 0 {
+            let wu = json.ReadU64(argsRaw[wSpan.val.start..wSpan.val.end])
+            if wu.err != 0 || wu.val == 0 {
+                return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "width must be positive integer")
+            }
+            rw = wu.val as usize
+        }
+        let hSpan = json.Field(argsRaw, b"height")
+        if hSpan.err == 0 {
+            let hu = json.ReadU64(argsRaw[hSpan.val.start..hSpan.val.end])
+            if hu.err != 0 || hu.val == 0 {
+                return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "height must be positive integer")
+            }
+            rh = hu.val as usize
+        }
+        let sSpan = json.Field(argsRaw, b"samples")
+        if sSpan.err == 0 {
+            let su = json.ReadU64(argsRaw[sSpan.val.start..sSpan.val.end])
+            if su.err != 0 || su.val == 0 {
+                return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "samples must be positive integer")
+            }
+            spp = su.val as u32
+        }
+        let spSpan = json.Field(argsRaw, b"spectral")
+        if spSpan.err == 0 {
+            let sb = json.ReadBool(argsRaw[spSpan.val.start..spSpan.val.end], 0)
+            if sb.err != 0 {
+                return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "spectral must be boolean")
+            }
+            spectral = sb.val.val
+        }
+        var outPathBuf: [McpStrCap]u8
+        var outPath = ""
+        let oSpan = json.Field(argsRaw, b"output")
+        if oSpan.err == 0 {
+            let od = json.UnescapeString(argsRaw[oSpan.val.start..oSpan.val.end], outPathBuf[..])
+            if od.err != 0 {
+                return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "output must be a string")
+            }
+            outPath = od.val.as_str()
+        }
+        var szBuf: [64]u8
+        var sppBuf: [32]u8
+        let szStr = format(szBuf[..], "{rw}x{rh}")
+        let sppStr = format(sppBuf[..], "{spp}")
+        guard szStr.has_val && sppStr.has_val else {
+            return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "render arg format error")
+        }
+        var cmdArgs: [8]str
+        var cmdLen: usize = 0
+        cmdArgs[cmdLen] = "render"
+        cmdLen += 1
+        cmdArgs[cmdLen] = "--size"
+        cmdLen += 1
+        cmdArgs[cmdLen] = szStr.val
+        cmdLen += 1
+        cmdArgs[cmdLen] = "--samples"
+        cmdLen += 1
+        cmdArgs[cmdLen] = sppStr.val
+        cmdLen += 1
+        if spectral {
+            cmdArgs[cmdLen] = "--spectral"
+        } else {
+            cmdArgs[cmdLen] = "--rgb"
+        }
+        cmdLen += 1
+        if outPath.len > 0 {
+            cmdArgs[cmdLen] = "--output"
+            cmdLen += 1
+            cmdArgs[cmdLen] = outPath
+            cmdLen += 1
+        }
+        let r = StudioExecCommand(sess, cmdArgs[0..cmdLen], payload[..])
+        return stMcpWriteToolText(respBuf, idRaw, payload[0..r.outLen], !r.ok)
+    }
+    if toolName == "studio_compare_renders" {
+        var cmdArgs: [8]str
+        var cmdLen: usize = 0
+        cmdArgs[cmdLen] = "compare"
+        cmdLen += 1
+        var ssimBuf: [64]u8
+        var p95Buf: [64]u8
+        var meanBuf: [64]u8
+        let minSsimSpan = json.Field(argsRaw, b"min_ssim")
+        if minSsimSpan.err == 0 {
+            let fv = json.ReadF64(argsRaw[minSsimSpan.val.start..minSsimSpan.val.end])
+            if fv.err != 0 {
+                return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "min_ssim must be a number")
+            }
+            let s = format(ssimBuf[..], "{fv.val}")
+            guard s.has_val else {
+                return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "min_ssim format error")
+            }
+            cmdArgs[cmdLen] = "--min-ssim"
+            cmdLen += 1
+            cmdArgs[cmdLen] = s.val
+            cmdLen += 1
+        }
+        let p95Span = json.Field(argsRaw, b"max_de00_p95")
+        if p95Span.err == 0 {
+            let fv = json.ReadF64(argsRaw[p95Span.val.start..p95Span.val.end])
+            if fv.err != 0 {
+                return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "max_de00_p95 must be a number")
+            }
+            let s = format(p95Buf[..], "{fv.val}")
+            guard s.has_val else {
+                return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "max_de00_p95 format error")
+            }
+            cmdArgs[cmdLen] = "--max-de00-p95"
+            cmdLen += 1
+            cmdArgs[cmdLen] = s.val
+            cmdLen += 1
+        }
+        let meanSpan = json.Field(argsRaw, b"max_de00_mean")
+        if meanSpan.err == 0 {
+            let fv = json.ReadF64(argsRaw[meanSpan.val.start..meanSpan.val.end])
+            if fv.err != 0 {
+                return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "max_de00_mean must be a number")
+            }
+            let s = format(meanBuf[..], "{fv.val}")
+            guard s.has_val else {
+                return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "max_de00_mean format error")
+            }
+            cmdArgs[cmdLen] = "--max-de00-mean"
+            cmdLen += 1
+            cmdArgs[cmdLen] = s.val
+            cmdLen += 1
+        }
+        cmdArgs[cmdLen] = "--json"
+        cmdLen += 1
+        let r = StudioExecCommand(sess, cmdArgs[0..cmdLen], payload[..])
+        return stMcpWriteToolText(respBuf, idRaw, payload[0..r.outLen], !r.ok)
+    }
+    return stMcpWriteError(respBuf, idRaw, McpErrMethodNotFound, "unknown studio tool")
+}
+
+// Handle a single JSON-RPC 2.0 MCP request against a live StudioSession.
+// Returns the number of bytes written into respBuf (0 for notifications or
+// if respBuf is too small).
+func StudioMcpHandle(sess: &mut StudioSession, reqJson: []u8, mut respBuf: []mut u8) -> usize uses /fs:rw {
+    stCliEnsureInit(sess)
+    let docSpan = json.ReadValue(reqJson, 0)
+    if docSpan.err != 0 || json.SkipWs(reqJson, docSpan.val.end) != reqJson.len {
+        return stMcpWriteError(respBuf, b"", McpErrParse, "Parse error")
+    }
+    let start = json.SkipWs(reqJson, 0)
+    if start >= reqJson.len || reqJson[start] != McpByteLBrace {
+        return stMcpWriteError(respBuf, b"", McpErrParse, "Parse error")
+    }
+    var idRaw: []u8 = b""
+    let idSpan = json.Field(reqJson, b"id")
+    if idSpan.err == 0 {
+        idRaw = reqJson[idSpan.val.start..idSpan.val.end]
+        if !stMcpValidId(idRaw) {
+            return stMcpWriteError(respBuf, b"", McpErrInvalidParams, "Invalid id")
+        }
+    }
+    let verSpan = json.Field(reqJson, b"jsonrpc")
+    if verSpan.err != 0 {
+        return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "Missing jsonrpc version")
+    }
+    var verBuf: [16]u8
+    let verDec = json.UnescapeString(reqJson[verSpan.val.start..verSpan.val.end], verBuf[..])
+    if verDec.err != 0 || verDec.val.as_str() != "2.0" {
+        return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "jsonrpc must be 2.0")
+    }
+    let methodSpan = json.Field(reqJson, b"method")
+    if methodSpan.err != 0 {
+        return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "Missing method")
+    }
+    var methodBuf: [128]u8
+    let methodDec = json.UnescapeString(reqJson[methodSpan.val.start..methodSpan.val.end], methodBuf[..])
+    if methodDec.err != 0 {
+        return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "Invalid method")
+    }
+    let method = methodDec.val.as_str()
+    if method == "notifications/initialized" {
+        return 0
+    }
+    if method == "initialize" {
+        var w = json.JsonInit(respBuf.len)
+        stMcpWriteResultStart(&mut w, respBuf, idRaw)
+        json.ObjBegin(&mut w, respBuf)
+        json.Key(&mut w, respBuf, b"protocolVersion")
+        json.StrVal(&mut w, respBuf, b"2024-11-05")
+        json.Key(&mut w, respBuf, b"capabilities")
+        json.ObjBegin(&mut w, respBuf)
+        json.Key(&mut w, respBuf, b"tools")
+        json.ObjBegin(&mut w, respBuf)
+        json.ObjEnd(&mut w, respBuf)
+        json.ObjEnd(&mut w, respBuf)
+        json.Key(&mut w, respBuf, b"serverInfo")
+        json.ObjBegin(&mut w, respBuf)
+        json.Key(&mut w, respBuf, b"name")
+        json.StrVal(&mut w, respBuf, b"kuda-studio-mcp")
+        json.Key(&mut w, respBuf, b"version")
+        json.StrVal(&mut w, respBuf, b"0.1.0")
+        json.ObjEnd(&mut w, respBuf)
+        json.Key(&mut w, respBuf, b"instructions")
+        json.StrVal(&mut w, respBuf, b"Use studio_list_params, studio_set_param, studio_pick_pixel, studio_render_preview, studio_compare_renders, and studio_save_take for agentic look-dev.")
+        json.ObjEnd(&mut w, respBuf)
+        json.ObjEnd(&mut w, respBuf)
+        let res = json.JsonText(&w, respBuf)
+        if res.err != 0 {
+            return 0
+        }
+        return res.val.len
+    }
+    if method == "ping" {
+        var w = json.JsonInit(respBuf.len)
+        stMcpWriteResultStart(&mut w, respBuf, idRaw)
+        json.ObjBegin(&mut w, respBuf)
+        json.ObjEnd(&mut w, respBuf)
+        json.ObjEnd(&mut w, respBuf)
+        let res = json.JsonText(&w, respBuf)
+        if res.err != 0 {
+            return 0
+        }
+        return res.val.len
+    }
+    if method == "tools/list" {
+        return stMcpWriteToolsList(respBuf, idRaw)
+    }
+    if method == "tools/call" {
+        let paramsSpan = json.Field(reqJson, b"params")
+        if paramsSpan.err != 0 {
+            return stMcpWriteError(respBuf, idRaw, McpErrInvalidParams, "Missing params")
+        }
+        return stMcpHandleToolCall(sess, idRaw, reqJson[paramsSpan.val.start..paramsSpan.val.end], respBuf)
+    }
+    return stMcpWriteError(respBuf, idRaw, McpErrMethodNotFound, "Method not found")
+}

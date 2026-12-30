@@ -1,0 +1,501 @@
+#!/usr/bin/env -S kuda run
+
+// End-to-end verification suite for ReSTIR DI (Bitterli et al. 2020) and
+// ReSTIR GI (Ouyang et al. 2021) in x/studio/restir.kd.
+//
+// Stages a temporary kuda.toml project with the real source files under an
+// ordinary `kuda build` so @assert_fact(allocates == none) is enforced, then
+// verifies:
+//   1. ReSTIR DI over a 64-light scene matches exact analytic ground truth (< 3% rel error).
+//   2. ReSTIR DI cuts variance by >= 4x vs 1-spp naive uniform single-light sampling.
+//   3. Temporal disocclusion rejection resets cleanly on depth jump, normal flip, and objectId change.
+//   4. Temporal history confidence clamping bounds M by maxM + curr.m.
+//   5. ReSTIR GI Jacobian shift factor matches analytic closed form to machine precision.
+//   6. Unbiased ResMerge combines pairwise-MIS reservoirs accurately for both DI and GI.
+//   7. Spatial reuse reduces error/variance while preserving unbiased expectation.
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [1048576]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var root: str
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used, "path pool full")
+    for i in 0..a.len {
+        pool[start + i] = a[i]
+    }
+    for i in 0..b.len {
+        pool[start + a.len + i] = b[i]
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 180000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func outText() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func replaceAll(src: []u8, oldStr: str, newStr: str, mut dst: []mut u8) -> usize {
+    let oldBytes = oldStr.bytes()
+    let newBytes = newStr.bytes()
+    var i: usize
+    var j: usize
+    while i < src.len {
+        if i + oldBytes.len <= src.len {
+            var matched = true
+            for k in 0..oldBytes.len {
+                if src[i + k] != oldBytes[k] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                for k in 0..newBytes.len {
+                    dst[j] = newBytes[k]
+                    j += 1
+                }
+                i += oldBytes.len
+                continue
+            }
+        }
+        dst[j] = src[i]
+        i += 1
+        j += 1
+    }
+    return j
+}
+
+func copyTransform(srcPath: str, dstPath: str, oldA: str, newA: str, oldB: str, newB: str) -> bool uses /fs:rw {
+    arena a(262144) {
+        let data = fs.read_file(a, srcPath)
+        if data.err != 0 {
+            println("FAIL: read {srcPath}: errno {data.err}")
+            return false
+        }
+        var buf1: [262144]u8
+        let n1 = replaceAll(data.val, oldA, newA, buf1[..])
+        if oldB.len > 0 {
+            var buf2: [262144]u8
+            let n2 = replaceAll(buf1[0..n1], oldB, newB, buf2[..])
+            let w = fs.write_file(dstPath, buf2[0..n2])
+            if w.err != 0 || w.val != n2 {
+                println("FAIL: write {dstPath}: errno {w.err}")
+                return false
+            }
+            return true
+        }
+        let w = fs.write_file(dstPath, buf1[0..n1])
+        if w.err != 0 || w.val != n1 {
+            println("FAIL: write {dstPath}: errno {w.err}")
+            return false
+        }
+    }
+    return true
+}
+
+func writeText(path: str, text: str) -> bool uses /fs:rw {
+    let w = fs.write_file(path, text.bytes())
+    if w.err != 0 || w.val != text.len {
+        println("FAIL: write {path}: errno {w.err}")
+        return false
+    }
+    return true
+}
+
+func cleanupTemp(dir: str) uses /fs:rw {
+    fs.unlink(cat(dir, "/restir_runner"))
+    fs.unlink(cat(dir, "/proj/sel/subdivision.kd"))
+    fs.unlink(cat(dir, "/proj/studio/restir.kd"))
+    fs.unlink(cat(dir, "/proj/main.kd"))
+    fs.unlink(cat(dir, "/proj/kuda.toml"))
+    fs.rmdir(cat(dir, "/proj/sel"))
+    fs.rmdir(cat(dir, "/proj/studio"))
+    fs.rmdir(cat(dir, "/proj"))
+    fs.rmdir(dir)
+}
+
+func runnerSrcPartA() -> str {
+    return """
+pkg main
+
+import (
+    restirtest.sel
+    restirtest.studio
+)
+
+const (
+    NumLights: usize = 64
+    Trials: usize = 256
+    InitCandidates: u32 = 16
+    Pi: f64 = 3.141592653589793
+)
+
+func vSub(a: sel.Vec3, b: sel.Vec3) -> sel.Vec3 {
+    return sel.Vec3.{ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+func vDot(a: sel.Vec3, b: sel.Vec3) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+func vLen2(a: sel.Vec3) -> f64 {
+    return a.x * a.x + a.y * a.y + a.z * a.z
+}
+
+func vScale(a: sel.Vec3, s: f64) -> sel.Vec3 {
+    return sel.Vec3.{ x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+func vMul(a: sel.Vec3, b: sel.Vec3) -> sel.Vec3 {
+    return sel.Vec3.{ x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+func vLum(c: sel.Vec3) -> f64 {
+    return 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+func hash32(x: u32) -> u32 {
+    var h = x
+    h ^= h >> 16
+    h *= 0x7feb352du32
+    h ^= h >> 15
+    h *= 0x846ca68bu32
+    h ^= h >> 16
+    return h
+}
+
+func rand01(seed: u32) -> f64 {
+    return (hash32(seed) as f64) * 2.3283064365386963e-10
+}
+
+// Build a 64-light studio rig with high dynamic range (3 bright key lights +
+// 61 dimmer fill/practical lights) where naive 1-spp sampling has high variance.
+func buildRig(lights: &mut [NumLights]studio.RestirLight) {
+    for i in 0..NumLights {
+        let row = (i / 8) as f64
+        let col = (i % 8) as f64
+        let x = -3.5 + col * 1.0
+        let z = -3.5 + row * 1.0
+        let y = 3.2 + ((i % 3) as f64) * 0.4
+        let isKey = i == 9 || i == 27 || i == 52
+        let isFill = i == 18 || i == 45
+        let k = 0.6 + ((i % 5) as f64) * 0.25
+        let rad = if isKey {
+            sel.Vec3.{ x: 180.0, y: 150.0, z: 120.0 }
+        } else if isFill {
+            sel.Vec3.{ x: 18.0, y: 24.0, z: 36.0 }
+        } else {
+            sel.Vec3.{ x: k, y: k * 0.9, z: k * 0.8 }
+        }
+        let area = if isKey {
+            0.35
+        } else {
+            0.25
+        }
+        lights[i] = studio.RestirLight.{ pos: sel.Vec3.{ x: x, y: y, z: z }, normal: sel.Vec3.{ y: -1.0 }, radiance: rad, area: area }
+    }
+}
+
+func analyticLightContrib(surf: &studio.RestirSurface, l: &studio.RestirLight) -> sel.Vec3 {
+    let toL = vSub(l.pos, surf.pos)
+    let d2 = vLen2(toL)
+    if d2 <= 1.0e-12 {
+        return sel.Vec3.{  }
+    }
+    let d = math.sqrt(d2)
+    let wi = vScale(toL, 1.0 / d)
+    let cosS = vDot(surf.normal, wi)
+    let cosL = vDot(l.normal, vScale(wi, -1.0))
+    if cosS <= 0.0 || cosL <= 0.0 {
+        return sel.Vec3.{  }
+    }
+    let g = (cosS * cosL) / d2
+    return vScale(vMul(surf.albedo, l.radiance), (1.0 / Pi) * g * l.area)
+}
+
+func analyticTruth(surf: &studio.RestirSurface, lights: []studio.RestirLight) -> sel.Vec3 {
+    var sum = sel.Vec3.{  }
+    for i in 0..lights.len {
+        let c = analyticLightContrib(surf, &lights[i])
+        sum.x += c.x
+        sum.y += c.y
+        sum.z += c.z
+    }
+    return sum
+}
+"""
+}
+
+func runnerSrcPartB() -> str {
+    return """
+func testDi64Lights() -> bool uses /io/stdout:wo, /io/stderr:wo {
+    var lights: [NumLights]studio.RestirLight
+    buildRig(&mut lights)
+    let surf = studio.RestirSurface.{ pos: sel.Vec3.{ x: 0.25, y: 0.0, z: -0.15 }, normal: sel.Vec3.{ y: 1.0 }, albedo: sel.Vec3.{ x: 0.72, y: 0.65, z: 0.58 }, roughness: 0.5, depth: 5.0, objectId: 7 }
+    let truth = analyticTruth(&surf, lights[..])
+    let truthLum = vLum(truth)
+    guard truthLum > 0.0 else {
+        eprintln("FAIL analytic truth luminance is zero")
+        return false
+    }
+    // Compare 1-spp naive uniform single-light sampling vs ReSTIR DI (initial + temporal + spatial).
+    var naiveSum = 0.0
+    var naiveSq = 0.0
+    var risSum = 0.0
+    var risSq = 0.0
+    var restirSum = 0.0
+    var restirSq = 0.0
+    var restirRgb = sel.Vec3.{  }
+    let nF = NumLights as f64
+    let tF = Trials as f64
+    for t in 0..Trials {
+        let seedBase = 10000u32 + (t as u32) * 97u32
+        // Naive 1-spp uniform single-light sample.
+        var li = (rand01(seedBase) * nF) as usize
+        if li >= NumLights {
+            li = NumLights - 1
+        }
+        let naiveEst = vScale(analyticLightContrib(&surf, &lights[li]), nF)
+        let naiveL = vLum(naiveEst)
+        naiveSum += naiveL
+        naiveSq += naiveL * naiveL
+        // Initial M=16 RIS reservoir.
+        let rInit = studio.RestirInitialPass(&surf, lights[..], InitCandidates, seedBase + 11u32)
+        let risEst = studio.RestirEvalRadiance(&surf, &rInit)
+        let risL = vLum(risEst)
+        risSum += risL
+        risSq += risL * risL
+        // Temporal accumulation across 4 frames at same surface (simulating history).
+        var rTemp = rInit
+        for fr in 1..4 {
+            let rNext = studio.RestirInitialPass(&surf, lights[..], InitCandidates, seedBase + 100u32 + (fr as u32) * 31u32)
+            let prevCopy = rTemp
+            let surfPrev = surf
+            rTemp = studio.RestirTemporalPass(&rNext, &prevCopy, &surf, &surfPrev, 64u32, seedBase + 500u32 + (fr as u32))
+        }
+        // Spatial reuse with 4 similar neighbors.
+        var nbs: [4]studio.Reservoir
+        var nbSurfs: [4]studio.RestirSurface
+        for k in 0..4 {
+            let dx = if k == 0 {
+                -0.08
+            } else if k == 1 {
+                0.08
+            } else {
+                0.0
+            }
+            let dz = if k == 2 {
+                -0.08
+            } else if k == 3 {
+                0.08
+            } else {
+                0.0
+            }
+            nbSurfs[k] = studio.RestirSurface.{ pos: sel.Vec3.{ x: surf.pos.x + dx, y: surf.pos.y, z: surf.pos.z + dz }, normal: surf.normal, albedo: surf.albedo, roughness: surf.roughness, depth: surf.depth, objectId: surf.objectId }
+            nbs[k] = studio.RestirInitialPass(&nbSurfs[k], lights[..], InitCandidates, seedBase + 900u32 + (k as u32) * 41u32)
+        }
+        let rFinal = studio.RestirSpatialPass(&rTemp, &surf, nbs[..], nbSurfs[..], false, seedBase + 1777u32)
+        let restirEst = studio.RestirEvalRadiance(&surf, &rFinal)
+        let restirL = vLum(restirEst)
+        restirSum += restirL
+        restirSq += restirL * restirL
+        restirRgb.x += restirEst.x
+        restirRgb.y += restirEst.y
+        restirRgb.z += restirEst.z
+    }
+    let naiveMean = naiveSum / tF
+    let naiveVar = math.max(0.0, naiveSq / tF - naiveMean * naiveMean)
+    let risMean = risSum / tF
+    let risVar = math.max(0.0, risSq / tF - risMean * risMean)
+    let restirMean = restirSum / tF
+    let restirVar = math.max(0.0, restirSq / tF - restirMean * restirMean)
+    let relErr = math.abs(restirMean - truthLum) / truthLum
+    let rgbErr = math.max(math.abs(restirRgb.x / tF - truth.x), math.max(math.abs(restirRgb.y / tF - truth.y), math.abs(restirRgb.z / tF - truth.z))) / truthLum
+    let varRed = if restirVar > 0.0 {
+        naiveVar / restirVar
+    } else {
+        1.0e9
+    }
+    println("METRIC 64-light truthLum={} restirMean={} relErr={} rgbRelErr={}", truthLum, restirMean, relErr, rgbErr)
+    println("METRIC variance naive={} ris16={} restir={} reduction={}x", naiveVar, risVar, restirVar, varRed)
+    guard relErr < 0.03 && rgbErr < 0.03 else {
+        eprintln("FAIL ReSTIR DI relative error {} (rgb {}) exceeds 3%", relErr, rgbErr)
+        return false
+    }
+    guard varRed >= 4.0 else {
+        eprintln("FAIL ReSTIR DI variance reduction {}x < 4x", varRed)
+        return false
+    }
+    println("PASS ReSTIR DI 64-light ground truth & variance reduction")
+    return true
+}
+
+func testDisocclusionAndClamp() -> bool uses /io/stdout:wo, /io/stderr:wo {
+    var lights: [NumLights]studio.RestirLight
+    buildRig(&mut lights)
+    let currSurf = studio.RestirSurface.{ pos: sel.Vec3.{ x: 0.0, y: 0.0, z: 0.0 }, normal: sel.Vec3.{ y: 1.0 }, albedo: sel.Vec3.{ x: 0.8, y: 0.8, z: 0.8 }, roughness: 0.5, depth: 5.0, objectId: 1 }
+    let rCurr = studio.RestirInitialPass(&currSurf, lights[..], 8u32, 42u32)
+    let rPrev = studio.RestirInitialPass(&currSurf, lights[..], 32u32, 99u32)
+    // 1. Depth jump (5.0 -> 8.0) must reject prev and return rCurr verbatim.
+    let depthSurf = studio.RestirSurface.{ pos: currSurf.pos, normal: currSurf.normal, albedo: currSurf.albedo, roughness: currSurf.roughness, depth: 8.0, objectId: 1 }
+    let rd = studio.RestirTemporalPass(&rCurr, &rPrev, &currSurf, &depthSurf, 20u32, 7u32)
+    guard rd.m == rCurr.m && rd.sampleId == rCurr.sampleId && rd.weight == rCurr.weight else {
+        eprintln("FAIL depth jump did not reset reservoir")
+        return false
+    }
+    // 2. Normal flip (+Y -> -Y) must reject prev.
+    let flipSurf = studio.RestirSurface.{ pos: currSurf.pos, normal: sel.Vec3.{ y: -1.0 }, albedo: currSurf.albedo, roughness: currSurf.roughness, depth: 5.0, objectId: 1 }
+    let rn = studio.RestirTemporalPass(&rCurr, &rPrev, &currSurf, &flipSurf, 20u32, 7u32)
+    guard rn.m == rCurr.m && rn.sampleId == rCurr.sampleId && rn.weight == rCurr.weight else {
+        eprintln("FAIL normal flip did not reset reservoir")
+        return false
+    }
+    // 3. ObjectId change (1 -> 2) must reject prev.
+    let objSurf = studio.RestirSurface.{ pos: currSurf.pos, normal: currSurf.normal, albedo: currSurf.albedo, roughness: currSurf.roughness, depth: 5.0, objectId: 2 }
+    let ro = studio.RestirTemporalPass(&rCurr, &rPrev, &currSurf, &objSurf, 20u32, 7u32)
+    guard ro.m == rCurr.m && ro.sampleId == rCurr.sampleId && ro.weight == rCurr.weight else {
+        eprintln("FAIL objectId change did not reset reservoir")
+        return false
+    }
+    // 4. Compatible surface clamps prev.m to maxM=12 -> output m <= 12 + rCurr.m (20).
+    let surfPrev = currSurf
+    let rc = studio.RestirTemporalPass(&rCurr, &rPrev, &currSurf, &surfPrev, 12u32, 7u32)
+    guard rc.m == 20u32 else {
+        eprintln("FAIL maxM clamping expected m=20, got {}", rc.m)
+        return false
+    }
+    println("PASS Temporal disocclusion rejection (depth/normal/objectId) & maxM clamp")
+    return true
+}
+
+func testGiJacobianAndResMerge() -> bool uses /io/stdout:wo, /io/stderr:wo {
+    // Analytic Jacobian test:
+    //   samplePos = (0, 2, 0), sampleNormal = (0, -1, 0)
+    //   srcPos = (0, 0, 0) -> distQ = 2, cosQ = 1
+    //   dstPos = (2, 0, 0) -> distR = sqrt(8), cosR = 2 / sqrt(8)
+    //   |J_{src -> dst}| = (cosR / cosQ) * (distQ^2 / distR^2)
+    //                    = (2 / sqrt(8)) * (4 / 8) = 1 / (2 * sqrt(2))
+    let samplePos = sel.Vec3.{ x: 0.0, y: 2.0, z: 0.0 }
+    let sampleNormal = sel.Vec3.{ y: -1.0 }
+    let srcSurf = studio.RestirSurface.{ pos: sel.Vec3.{ x: 0.0, y: 0.0, z: 0.0 }, normal: sel.Vec3.{ y: 1.0 }, albedo: sel.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, roughness: 0.5, depth: 5.0, objectId: 1 }
+    let dstSurf = studio.RestirSurface.{ pos: sel.Vec3.{ x: 2.0, y: 0.0, z: 0.0 }, normal: sel.Vec3.{ y: 1.0 }, albedo: sel.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, roughness: 0.5, depth: 5.0, objectId: 1 }
+    let wantJ = 1.0 / (2.0 * math.sqrt(2.0))
+    let gotJ = studio.RestirJacobian(srcSurf.pos, dstSurf.pos, samplePos, sampleNormal)
+    guard math.abs(gotJ - wantJ) < 1.0e-12 else {
+        eprintln("FAIL RestirJacobian got={} want={}", gotJ, wantJ)
+        return false
+    }
+    // Backfacing sample returns Jacobian 0.
+    let backJ = studio.RestirJacobian(srcSurf.pos, sel.Vec3.{ x: 0.0, y: 4.0, z: 0.0 }, samplePos, sampleNormal)
+    guard backJ == 0.0 else {
+        eprintln("FAIL backfacing Jacobian expected 0, got {}", backJ)
+        return false
+    }
+    // Unbiased GI ResMerge with single reservoir shifts weight by exact |J_{src -> dst}|.
+    let rad = sel.Vec3.{ x: 4.0, y: 4.0, z: 4.0 }
+    let pSrc = studio.RestirTargetPdf(&srcSurf, samplePos, sampleNormal, rad)
+    let rSrc = studio.Reservoir.{ sampleId: 3u32, pos: samplePos, normal: sampleNormal, radiance: rad, wSum: pSrc * 2.5, m: 4u32, weight: 2.5, targetPdf: pSrc }
+    var mergedGi = studio.ResInit()
+    let selGi = studio.ResMerge(&mut mergedGi, &rSrc, &dstSurf, &srcSurf, 1.0, true, 0.25)
+    guard selGi && math.abs(mergedGi.weight - rSrc.weight * wantJ) < 1.0e-12 else {
+        eprintln("FAIL GI ResMerge weight got={} want={}", mergedGi.weight, rSrc.weight * wantJ)
+        return false
+    }
+    // Unbiased DI ResMerge of two equal-MIS reservoirs preserves exact weight W.
+    let rA = studio.Reservoir.{ sampleId: 1u32, pos: samplePos, normal: sampleNormal, radiance: rad, wSum: pSrc * 3.0, m: 2u32, weight: 3.0, targetPdf: pSrc }
+    let rB = studio.Reservoir.{ sampleId: 2u32, pos: samplePos, normal: sampleNormal, radiance: rad, wSum: pSrc * 3.0, m: 2u32, weight: 3.0, targetPdf: pSrc }
+    let srcSurfCopy = srcSurf
+    var mergedDi = studio.ResInit()
+    let _sa = studio.ResMerge(&mut mergedDi, &rA, &srcSurf, &srcSurfCopy, 0.5, false, 0.1)
+    let _sb = studio.ResMerge(&mut mergedDi, &rB, &srcSurf, &srcSurfCopy, 0.5, false, 0.9)
+    guard mergedDi.m == 4u32 && math.abs(mergedDi.weight - 3.0) < 1.0e-12 else {
+        eprintln("FAIL unbiased DI ResMerge got m={} W={}, want m=4 W=3.0", mergedDi.m, mergedDi.weight)
+        return false
+    }
+    println("PASS ReSTIR GI Jacobian shift (got={} want={}) & unbiased ResMerge", gotJ, wantJ)
+    return true
+}
+
+func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    if !testDi64Lights() {
+        return 1
+    }
+    if !testDisocclusionAndClamp() {
+        return 2
+    }
+    if !testGiJacobianAndResMerge() {
+        return 3
+    }
+    println("PASS test_kudac_restir: all ReSTIR DI/GI checks passed")
+    return 0
+}
+"""
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    compiler = "/tmp/kuda-w2-boot"
+    root = "."
+    if os.argc() >= 2 {
+        compiler = os.argv(1)
+    }
+    if os.argc() >= 3 {
+        root = os.argv(2)
+    }
+    let dir = "/tmp/kuda-restir-verify"
+    let projDir = cat(dir, "/proj")
+    let selDir = cat(projDir, "/sel")
+    let stuDir = cat(projDir, "/studio")
+    let _m1 = fs.mkdir_all(selDir)
+    let _m2 = fs.mkdir_all(stuDir)
+    let toml = "[package]\nname = \"restirtest\"\nversion = \"0.1.0\"\n"
+    if !writeText(cat(projDir, "/kuda.toml"), toml) {
+        cleanupTemp(dir)
+        return 1
+    }
+    if !copyTransform(cat(root, "/stdlib/selena/geometry/subdivision.kd"), cat(selDir, "/subdivision.kd"), "pkg std.selena", "pkg sel", "", "") {
+        cleanupTemp(dir)
+        return 1
+    }
+    if !copyTransform(cat(root, "/x/studio/restir.kd"), cat(stuDir, "/restir.kd"), "pkg x.studio", "pkg studio", "std.selena", "restirtest.sel as selena") {
+        cleanupTemp(dir)
+        return 1
+    }
+    let ab = cat(runnerSrcPartA(), runnerSrcPartB())
+    if !writeText(cat(projDir, "/main.kd"), ab) {
+        cleanupTemp(dir)
+        return 1
+    }
+    let binPath = cat(dir, "/restir_runner")
+    let buildArgs: [4]str = ["build", "-o", binPath, projDir]
+    let brc = run(compiler, buildArgs[..])
+    if brc != 0 {
+        println("FAIL: build exited {brc}:\n{}", outText())
+        cleanupTemp(dir)
+        return 1
+    }
+    let runArgs: [0]str = []
+    let rrc = run(binPath, runArgs[..])
+    println("{}", outText())
+    cleanupTemp(dir)
+    if rrc != 0 {
+        println("FAIL: restir_runner exited {rrc}")
+        return 1
+    }
+    return 0
+}

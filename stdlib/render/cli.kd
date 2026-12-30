@@ -1,0 +1,1505 @@
+// Unified programmable Studio CLI Session & Command Dispatcher.
+// Wraps a calibrated multi-material hero shot (celadon_glaze vase,
+// brass_brushed pedestal, glass_bk7 sphere, silk_satin_ivory drape,
+// plaster_lime floor, 2 area quad lights), non-destructive std.stage
+// base/look/session layers, last-two rendered films for live A/B QA
+// comparison, and deterministic JSON take persistence.
+pkg x.studio
+
+import (
+    std.color
+    std.imageqa
+    std.json
+    std.math as smath
+    std.selena
+    std.stage
+)
+
+const (
+    SessionMaxW: usize = 64
+    SessionMaxH: usize = 64
+    SessionMaxPixels: usize = 4096
+    SessionMaxRgb: usize = 12288
+    SessionMaxOverrides: usize = 32
+    SessionMaxParams: usize = 12
+    SessionStrPoolCap: usize = 4096
+    SessionBoxVerts: usize = 24
+    SessionBoxIdx: usize = 36
+    SessionBoxNodes: usize = 23
+    SessionBoxTris: usize = 12
+    SessionQuadVerts: usize = 4
+    SessionQuadIdx: usize = 6
+    SessionQuadNodes: usize = 3
+    SessionQuadTris: usize = 2
+    SessionPrimCount: usize = 5
+    SessionMatCount: usize = 5
+    SessionLightCount: usize = 2
+    SessionTlasNodes: usize = 9
+    SessionLightNodes: usize = 3
+    SessionExrBeautyCap: usize = 24576
+    SessionExrCryptoCap: usize = 65536
+    SessionExrOutCap: usize = 131072
+    SessionExrScratchCap: usize = 131072
+    SessionTakeVersion: i64 = 1
+    stCliByteX: u8 = 120
+    stCliByteUpperX: u8 = 88
+    stCliByteComma: u8 = 44
+    stCliByteZero: u8 = 48
+    stCliByteNine: u8 = 57
+    stCliByteEq: u8 = 61
+    stCliDefaultW: usize = 32
+    stCliDefaultH: usize = 24
+    stCliDefaultSpp: u32 = 4
+    stCliDefaultBounces: u32 = 3
+    stCliDefaultSeed: u32 = 2026
+    stCliDefaultFrame: u32 = 1
+    stCliDefaultTile: u32 = 8
+    stCliHalfPi: f64 = 1.5707963267948966
+    stCliMaxAovTol: f64 = 1.0e-4
+)
+
+const stModeChoices: [2]str = ["rgb", "spectral"]
+
+const stNoChoices: [0]str = []
+
+struct StudioCmdResult {
+    ok: bool,
+    exitCode: i32,
+    outLen: usize,
+    dirtyDomain: u32,
+}
+
+struct SessionFilm {
+    width: usize,
+    height: usize,
+    samples: u32,
+    spectral: bool,
+    valid: bool,
+    beauty: [SessionMaxRgb]f32,
+    cryptoId: [SessionMaxPixels]f32,
+    cryptoCov: [SessionMaxPixels]f32,
+}
+
+struct SessionAovWork {
+    beauty: [SessionMaxRgb]f32,
+    emission: [SessionMaxRgb]f32,
+    directDiffuse: [SessionMaxRgb]f32,
+    indirectDiffuse: [SessionMaxRgb]f32,
+    directGlossy: [SessionMaxRgb]f32,
+    indirectGlossy: [SessionMaxRgb]f32,
+    transmission: [SessionMaxRgb]f32,
+    albedo: [SessionMaxRgb]f32,
+    normal: [SessionMaxRgb]f32,
+    depth: [SessionMaxPixels]f32,
+    cryptoId: [SessionMaxPixels]f32,
+    cryptoCov: [SessionMaxPixels]f32,
+}
+
+// Pure-value override record storing string byte ranges in StudioSession.strPool
+// so StudioSession carries zero self-referential or caller-borrowed slices.
+struct SessionOverrideEntry {
+    path0: usize,
+    path1: usize,
+    prim0: usize,
+    prim1: usize,
+    attr0: usize,
+    attr1: usize,
+    valStr0: usize,
+    valStr1: usize,
+    kind: stage.AttrKind,
+    domain: stage.ParamDomain,
+    b: bool,
+    i: i64,
+    f: f64,
+    v2: [2]f64,
+    v3: [3]f64,
+    v4: [4]f64,
+}
+
+struct StudioSession {
+    initialized: bool,
+    // Active camera and render configuration.
+    camPos: selena.Vec3,
+    camTarget: selena.Vec3,
+    camUp: selena.Vec3,
+    camFovYDeg: f64,
+    width: usize,
+    height: usize,
+    samples: u32,
+    maxBounces: u32,
+    seed: u32,
+    frame: u32,
+    useSpectral: bool,
+    vaseHeight: f64,
+    // Shared unit geometry + BVHs.
+    boxPts: [SessionBoxVerts]selena.Vec3,
+    boxNms: [SessionBoxVerts]selena.Vec3,
+    boxIdx: [SessionBoxIdx]u32,
+    boxNodes: [SessionBoxNodes]selena.BVHNode,
+    boxOrder: [SessionBoxTris]u32,
+    boxNodeCount: usize,
+    quadPts: [SessionQuadVerts]selena.Vec3,
+    quadNms: [SessionQuadVerts]selena.Vec3,
+    quadIdx: [SessionQuadIdx]u32,
+    quadNodes: [SessionQuadNodes]selena.BVHNode,
+    quadOrder: [SessionQuadTris]u32,
+    quadNodeCount: usize,
+    // TLAS instances and material/light tables.
+    instances: [SessionPrimCount]selena.TlasInstance,
+    tlasNodes: [SessionTlasNodes]selena.BVHNode,
+    tlasOrder: [SessionPrimCount]u32,
+    tlasNodeCount: usize,
+    materials: [SessionMatCount]StudioMaterial,
+    lights: [SessionLightCount]selena.LightPrim,
+    lightNodes: [SessionLightNodes]selena.LightTreeNode,
+    lightOrder: [SessionLightCount]u32,
+    lightNodeCount: usize,
+    envColor: selena.Vec3,
+    envSpec: color.SpectrumCoeffs,
+    // Non-destructive session override table (pure indices + values).
+    overrides: [SessionMaxOverrides]SessionOverrideEntry,
+    overrideCount: usize,
+    strPool: [SessionStrPoolCap]u8,
+    strUsed: usize,
+    lastDirtyDomain: u32,
+    // Last two rendered films for live A/B comparison and EXR staging buffers.
+    prevFilm: SessionFilm,
+    lastFilm: SessionFilm,
+    workAov: SessionAovWork,
+    exrBeauty: [SessionExrBeautyCap]u8,
+    exrCrypto: [SessionExrCryptoCap]u8,
+    exrOut: [SessionExrOutCap]u8,
+    exrScratch: [SessionExrScratchCap]u8,
+}
+
+func stCliCopyRange(pool: &mut [SessionStrPoolCap]u8, used: &mut usize, s: str) -> ?(usize, usize) {
+    guard s.len <= pool.len - *used else {
+        return none
+    }
+    let start = *used
+    for i in 0..s.len {
+        pool[start + i] = s[i]
+    }
+    * used = start + s.len
+    return some((start, *used))
+}
+
+func stCliFillUnitBox(pts: &mut [SessionBoxVerts]selena.Vec3, nms: &mut [SessionBoxVerts]selena.Vec3, idx: &mut [SessionBoxIdx]u32) {
+    let h = 0.5
+    // Front +Z
+    pts[0] = selena.Vec3.{ x: -h, y: -h, z: h }
+    pts[1] = selena.Vec3.{ x: h, y: -h, z: h }
+    pts[2] = selena.Vec3.{ x: h, y: h, z: h }
+    pts[3] = selena.Vec3.{ x: -h, y: h, z: h }
+    for k in 0..4 {
+        nms[k] = selena.Vec3.{ z: 1.0 }
+    }
+    // Back -Z
+    pts[4] = selena.Vec3.{ x: h, y: -h, z: -h }
+    pts[5] = selena.Vec3.{ x: -h, y: -h, z: -h }
+    pts[6] = selena.Vec3.{ x: -h, y: h, z: -h }
+    pts[7] = selena.Vec3.{ x: h, y: h, z: -h }
+    for k in 4..8 {
+        nms[k] = selena.Vec3.{ z: -1.0 }
+    }
+    // Right +X
+    pts[8] = selena.Vec3.{ x: h, y: -h, z: h }
+    pts[9] = selena.Vec3.{ x: h, y: -h, z: -h }
+    pts[10] = selena.Vec3.{ x: h, y: h, z: -h }
+    pts[11] = selena.Vec3.{ x: h, y: h, z: h }
+    for k in 8..12 {
+        nms[k] = selena.Vec3.{ x: 1.0 }
+    }
+    // Left -X
+    pts[12] = selena.Vec3.{ x: -h, y: -h, z: -h }
+    pts[13] = selena.Vec3.{ x: -h, y: -h, z: h }
+    pts[14] = selena.Vec3.{ x: -h, y: h, z: h }
+    pts[15] = selena.Vec3.{ x: -h, y: h, z: -h }
+    for k in 12..16 {
+        nms[k] = selena.Vec3.{ x: -1.0 }
+    }
+    // Top +Y
+    pts[16] = selena.Vec3.{ x: -h, y: h, z: h }
+    pts[17] = selena.Vec3.{ x: h, y: h, z: h }
+    pts[18] = selena.Vec3.{ x: h, y: h, z: -h }
+    pts[19] = selena.Vec3.{ x: -h, y: h, z: -h }
+    for k in 16..20 {
+        nms[k] = selena.Vec3.{ y: 1.0 }
+    }
+    // Bottom -Y
+    pts[20] = selena.Vec3.{ x: -h, y: -h, z: -h }
+    pts[21] = selena.Vec3.{ x: h, y: -h, z: -h }
+    pts[22] = selena.Vec3.{ x: h, y: -h, z: h }
+    pts[23] = selena.Vec3.{ x: -h, y: -h, z: h }
+    for k in 20..24 {
+        nms[k] = selena.Vec3.{ y: -1.0 }
+    }
+    var ii: usize = 0
+    for f in 0..6 {
+        let b = (f * 4) as u32
+        idx[ii] = b
+        idx[ii + 1] = b + 1
+        idx[ii + 2] = b + 2
+        idx[ii + 3] = b
+        idx[ii + 4] = b + 2
+        idx[ii + 5] = b + 3
+        ii += 6
+    }
+}
+
+func stCliFillQuad(pts: &mut [SessionQuadVerts]selena.Vec3, nms: &mut [SessionQuadVerts]selena.Vec3, idx: &mut [SessionQuadIdx]u32) {
+    pts[0] = selena.Vec3.{ x: -0.5, y: 0.0, z: 0.5 }
+    pts[1] = selena.Vec3.{ x: 0.5, y: 0.0, z: 0.5 }
+    pts[2] = selena.Vec3.{ x: 0.5, y: 0.0, z: -0.5 }
+    pts[3] = selena.Vec3.{ x: -0.5, y: 0.0, z: -0.5 }
+    for i in 0..4 {
+        nms[i] = selena.Vec3.{ y: 1.0 }
+    }
+    idx[0] = 0
+    idx[1] = 1
+    idx[2] = 2
+    idx[3] = 0
+    idx[4] = 2
+    idx[5] = 3
+}
+
+func stCliBuildParamSpecs(out: &mut [SessionMaxParams]stage.ParamSpec) {
+    out[0] = stage.ParamSpec.{ path: "/Set/Hero/Vase.coat_roughness", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Look, unit: "", hasRange: true, minVal: 0.0, maxVal: 1.0, choices: stNoChoices[..], help: "Hero celadon glaze clearcoat roughness" }
+    out[1] = stage.ParamSpec.{ path: "/Set/Hero/Vase.specular_roughness", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Look, unit: "", hasRange: true, minVal: 0.0, maxVal: 1.0, choices: stNoChoices[..], help: "Hero celadon glaze base specular roughness" }
+    out[2] = stage.ParamSpec.{ path: "/Set/Hero/Vase.coat_weight", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Look, unit: "", hasRange: true, minVal: 0.0, maxVal: 1.0, choices: stNoChoices[..], help: "Hero celadon glaze clearcoat weight" }
+    out[3] = stage.ParamSpec.{ path: "/Set/Hero/Vase.base_color", kind: stage.AttrKind.Color3, domain: stage.ParamDomain.Look, unit: "", hasRange: true, minVal: 0.0, maxVal: 1.0, choices: stNoChoices[..], help: "Hero celadon glaze base RGB color" }
+    out[4] = stage.ParamSpec.{ path: "/Set/Props/Brass.specular_roughness", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Look, unit: "", hasRange: true, minVal: 0.0, maxVal: 1.0, choices: stNoChoices[..], help: "Brushed brass pedestal roughness" }
+    out[5] = stage.ParamSpec.{ path: "/Set/Props/Glass.specular_ior", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Look, unit: "", hasRange: true, minVal: 1.0, maxVal: 2.5, choices: stNoChoices[..], help: "BK7 glass sphere index of refraction" }
+    out[6] = stage.ParamSpec.{ path: "/Set/Set/Silk.fuzz_weight", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Look, unit: "", hasRange: true, minVal: 0.0, maxVal: 1.0, choices: stNoChoices[..], help: "Ivory silk drape grazing fuzz weight" }
+    out[7] = stage.ParamSpec.{ path: "/Lights/Key.intensity", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Look, unit: "", hasRange: true, minVal: 0.0, maxVal: 100.0, choices: stNoChoices[..], help: "Warm key area light intensity multiplier" }
+    out[8] = stage.ParamSpec.{ path: "/Lights/Fill.intensity", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Look, unit: "", hasRange: true, minVal: 0.0, maxVal: 100.0, choices: stNoChoices[..], help: "Cool fill area light intensity multiplier" }
+    out[9] = stage.ParamSpec.{ path: "/Camera/Main.fov", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Camera, unit: "deg", hasRange: true, minVal: 15.0, maxVal: 120.0, choices: stNoChoices[..], help: "Main camera vertical field of view" }
+    out[10] = stage.ParamSpec.{ path: "/Render/Settings.mode", kind: stage.AttrKind.String, domain: stage.ParamDomain.Post, unit: "", hasRange: false, minVal: 0.0, maxVal: 0.0, choices: stModeChoices[..], help: "Transport mode: rgb or spectral" }
+    out[11] = stage.ParamSpec.{ path: "/Set/Hero/Vase.height", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Geo, unit: "m", hasRange: true, minVal: 0.2, maxVal: 3.0, choices: stNoChoices[..], help: "Hero vase height in meters (dirties Geo)" }
+}
+
+func stCliFillStageOps(overrides: []SessionOverrideEntry, strPool: []u8, noF: []stage.FloatSample, noV: []stage.Vec3Sample, noQ: []stage.QuatSample, baseOps: &mut [16]stage.AttrOpinion, lookOps: &mut [1]stage.AttrOpinion, sessOps: &mut [SessionMaxOverrides]stage.AttrOpinion) {
+    let celadonDef = selena.FindRecipe("celadon_glaze").val.params
+    let brassDef = selena.FindRecipe("brass_brushed").val.params
+    let glassDef = selena.FindRecipe("glass_bk7").val.params
+    let silkDef = selena.FindRecipe("silk_satin_ivory").val.params
+    baseOps[0] = stage.AttrOpinion.{ prim: "/Set/Hero/Vase", name: "coat_roughness", value: stage.AttrFloat(celadonDef.coatRoughness, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
+    baseOps[1] = stage.AttrOpinion.{ prim: "/Set/Hero/Vase", name: "coat_weight", value: stage.AttrFloat(celadonDef.coatWeight, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
+    baseOps[2] = stage.AttrOpinion.{ prim: "/Set/Hero/Vase", name: "base_color", value: stage.AttrColor3(celadonDef.baseColor.x, celadonDef.baseColor.y, celadonDef.baseColor.z, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
+    baseOps[3] = stage.AttrOpinion.{ prim: "/Set/Hero/Vase", name: "height", value: stage.AttrFloat(1.3, stage.ParamDomain.Geo), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
+    baseOps[4] = stage.AttrOpinion.{ prim: "/Set/Room/Floor", name: "material", value: stage.AttrString("plaster_lime", stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
+    baseOps[5] = stage.AttrOpinion.{ prim: "/Set/Props/Brass", name: "material", value: stage.AttrString("brass_brushed", stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
+    baseOps[6] = stage.AttrOpinion.{ prim: "/Set/Props/Brass", name: "specular_roughness", value: stage.AttrFloat(brassDef.specularRoughness, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
+    baseOps[7] = stage.AttrOpinion.{ prim: "/Set/Props/Glass", name: "material", value: stage.AttrString("glass_bk7", stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
+    baseOps[8] = stage.AttrOpinion.{ prim: "/Set/Props/Glass", name: "specular_ior", value: stage.AttrFloat(glassDef.specularIor, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
+    baseOps[9] = stage.AttrOpinion.{ prim: "/Set/Set/Silk", name: "material", value: stage.AttrString("silk_satin_ivory", stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
+    baseOps[10] = stage.AttrOpinion.{ prim: "/Set/Set/Silk", name: "fuzz_weight", value: stage.AttrFloat(silkDef.fuzzWeight, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
+    baseOps[11] = stage.AttrOpinion.{ prim: "/Lights/Key", name: "intensity", value: stage.AttrFloat(1.0, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
+    baseOps[12] = stage.AttrOpinion.{ prim: "/Lights/Fill", name: "intensity", value: stage.AttrFloat(1.0, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
+    baseOps[13] = stage.AttrOpinion.{ prim: "/Camera/Main", name: "fov", value: stage.AttrFloat(38.0, stage.ParamDomain.Camera), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
+    baseOps[14] = stage.AttrOpinion.{ prim: "/Render/Settings", name: "mode", value: stage.AttrString("rgb", stage.ParamDomain.Post), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
+    baseOps[15] = stage.AttrOpinion.{ prim: "/Set/Hero/Vase", name: "material", value: stage.AttrString("celadon_glaze", stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Local }
+    lookOps[0] = stage.AttrOpinion.{ prim: "/Set/Hero/Vase", name: "specular_roughness", value: stage.AttrFloat(0.18, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Sublayer }
+    let count = overrides.len
+    for i in 0..count {
+        let e = &overrides[i]
+        var vs = ""
+        if e.valStr1 > e.valStr0 {
+            vs = strPool[e.valStr0..e.valStr1].as_str()
+        }
+        let val = stage.AttrValue.{ kind: e.kind, domain: e.domain, b: e.b, i: e.i, f: e.f, v2: e.v2, v3: e.v3, v4: e.v4, s: vs }
+        sessOps[i] = stage.AttrOpinion.{ prim: strPool[e.prim0..e.prim1].as_str(), name: strPool[e.attr0..e.attr1].as_str(), value: val, hasDefault: true, floatSamples: noF, vec3Samples: noV, quatSamples: noQ, arc: stage.ArcKind.Override }
+    }
+}
+
+func stCliFlattenWith(overrides: []SessionOverrideEntry, strPool: []u8, noF: []stage.FloatSample, noV: []stage.Vec3Sample, noQ: []stage.QuatSample, noRefs: []stage.ReferenceArc, noVars: []stage.VariantSelect, noInsts: []stage.InstanceBinding, baseOps: &mut [16]stage.AttrOpinion, lookOps: &mut [1]stage.AttrOpinion, sessOps: &mut [SessionMaxOverrides]stage.AttrOpinion, outFlat: &mut stage.FlatStage) -> stage.StageStatus {
+    stCliFillStageOps(overrides, strPool, noF, noV, noQ, baseOps, lookOps, sessOps)
+    let count = overrides.len
+    let layers: [3]stage.StageLayer = [stage.StageLayer.{ name: "base", isOverride: false, opinions: baseOps[..], references: noRefs, variants: noVars, instances: noInsts }, stage.StageLayer.{ name: "look", isOverride: false, opinions: lookOps[..], references: noRefs, variants: noVars, instances: noInsts }, stage.StageLayer.{ name: "session", isOverride: true, opinions: sessOps[0..count], references: noRefs, variants: noVars, instances: noInsts }]
+    var scratch: stage.StageScratch
+    return stage.Flatten(layers[..], stage.TimeCode.{ num: 0, den: 24 }, &mut scratch, outFlat)
+}
+
+func stCliRebuildTlasAndLights(sess: &mut StudioSession) {
+    var emptyUv: [0]selena.Vec3
+    let blasList: [2]selena.BlasMesh = [selena.MakeBlasMesh(sess.boxPts[..], sess.boxNms[..], emptyUv[..], sess.boxIdx[..], sess.boxNodes[0..sess.boxNodeCount], sess.boxOrder[..]), selena.MakeBlasMesh(sess.quadPts[..], sess.quadNms[..], emptyUv[..], sess.quadIdx[..], sess.quadNodes[0..sess.quadNodeCount], sess.quadOrder[..])]
+    let vaseY = 0.5 * sess.vaseHeight
+    let xFloor = selena.TlasScale(selena.Vec3.{ x: 10.0, y: 1.0, z: 10.0 })
+    let xSilk = selena.TlasMul(selena.TlasTranslate(selena.Vec3.{ x: 0.0, y: 2.0, z: -2.2 }), selena.TlasMul(selena.TlasRotateX(stCliHalfPi), selena.TlasScale(selena.Vec3.{ x: 8.0, y: 1.0, z: 4.0 })))
+    let xHero = selena.TlasMul(selena.TlasTranslate(selena.Vec3.{ x: 0.0, y: vaseY, z: 0.0 }), selena.TlasMul(selena.TlasRotateY(0.35), selena.TlasScale(selena.Vec3.{ x: 0.9, y: sess.vaseHeight, z: 0.9 })))
+    let xBrass = selena.TlasMul(selena.TlasTranslate(selena.Vec3.{ x: -1.35, y: 0.55, z: -0.25 }), selena.TlasMul(selena.TlasRotateY(-0.5), selena.TlasScale(selena.Vec3.{ x: 0.75, y: 1.1, z: 0.75 })))
+    let xGlass = selena.TlasMul(selena.TlasTranslate(selena.Vec3.{ x: 1.3, y: 0.45, z: 0.2 }), selena.TlasMul(selena.TlasRotateY(0.25), selena.TlasScale(selena.Vec3.{ x: 0.75, y: 0.9, z: 0.75 })))
+    sess.instances[0] = selena.MakeTlasInstance(1, blasList[1].localBox, xFloor, xFloor, 4, 1, "/Set/Room/Floor").val
+    sess.instances[1] = selena.MakeTlasInstance(1, blasList[1].localBox, xSilk, xSilk, 3, 2, "/Set/Set/Silk").val
+    sess.instances[2] = selena.MakeTlasInstance(0, blasList[0].localBox, xHero, xHero, 0, 3, "/Set/Hero/Vase").val
+    sess.instances[3] = selena.MakeTlasInstance(0, blasList[0].localBox, xBrass, xBrass, 1, 4, "/Set/Props/Brass").val
+    sess.instances[4] = selena.MakeTlasInstance(0, blasList[0].localBox, xGlass, xGlass, 2, 5, "/Set/Props/Glass").val
+    sess.tlasNodeCount = selena.BuildTlas(sess.instances[..], sess.tlasNodes[..], sess.tlasOrder[..])
+    sess.lightNodeCount = selena.BuildLightTree(sess.lights[..], sess.lightNodes[..], sess.lightOrder[..])
+}
+
+func stCliApplyFlatToScene(sess: &mut StudioSession, flat: &stage.FlatStage, dirty: u32) {
+    var celadon = selena.FindRecipe("celadon_glaze").val.params
+    var brass = selena.FindRecipe("brass_brushed").val.params
+    var glass = selena.FindRecipe("glass_bk7").val.params
+    var silk = selena.FindRecipe("silk_satin_ivory").val.params
+    let plaster = selena.FindRecipe("plaster_lime").val.params
+    let aCoatR = stage.GetAttr(flat, "/Set/Hero/Vase", "coat_roughness")
+    if aCoatR.has_val {
+        celadon.coatRoughness = aCoatR.val.value.f
+    }
+    let aSpecR = stage.GetAttr(flat, "/Set/Hero/Vase", "specular_roughness")
+    if aSpecR.has_val {
+        celadon.specularRoughness = aSpecR.val.value.f
+    }
+    let aCoatW = stage.GetAttr(flat, "/Set/Hero/Vase", "coat_weight")
+    if aCoatW.has_val {
+        celadon.coatWeight = aCoatW.val.value.f
+    }
+    let aBaseC = stage.GetAttr(flat, "/Set/Hero/Vase", "base_color")
+    if aBaseC.has_val {
+        let c = aBaseC.val.value.v3
+        celadon.baseColor = selena.Vec3.{ x: c[0], y: c[1], z: c[2] }
+    }
+    let aBrassR = stage.GetAttr(flat, "/Set/Props/Brass", "specular_roughness")
+    if aBrassR.has_val {
+        brass.specularRoughness = aBrassR.val.value.f
+    }
+    let aGlassIor = stage.GetAttr(flat, "/Set/Props/Glass", "specular_ior")
+    if aGlassIor.has_val {
+        glass.specularIor = aGlassIor.val.value.f
+    }
+    let aSilkFuzz = stage.GetAttr(flat, "/Set/Set/Silk", "fuzz_weight")
+    if aSilkFuzz.has_val {
+        silk.fuzzWeight = aSilkFuzz.val.value.f
+    }
+    sess.materials[0] = MakeStudioMaterial("celadon_glaze", celadon)
+    sess.materials[1] = MakeStudioMaterial("brass_brushed", brass)
+    sess.materials[2] = MakeStudioMaterial("glass_bk7", glass)
+    sess.materials[3] = MakeStudioMaterial("silk_satin_ivory", silk)
+    sess.materials[4] = MakeStudioMaterial("plaster_lime", plaster)
+    var keyMul = 1.0
+    let aKey = stage.GetAttr(flat, "/Lights/Key", "intensity")
+    if aKey.has_val {
+        keyMul = aKey.val.value.f
+    }
+    var fillMul = 1.0
+    let aFill = stage.GetAttr(flat, "/Lights/Fill", "intensity")
+    if aFill.has_val {
+        fillMul = aFill.val.value.f
+    }
+    sess.lights[0] = selena.MakeAreaQuadLight(selena.Vec3.{ x: -2.6, y: 3.4, z: 0.8 }, selena.Vec3.{ x: 2.0, y: 0.0, z: 0.0 }, selena.Vec3.{ x: 0.0, y: 0.0, z: -2.0 }, selena.Vec3.{ x: 18.0 * keyMul, y: 15.5 * keyMul, z: 12.0 * keyMul }, 0, false)
+    sess.lights[1] = selena.MakeAreaQuadLight(selena.Vec3.{ x: 2.4, y: 2.4, z: 1.8 }, selena.Vec3.{ x: -1.6, y: 0.0, z: 0.0 }, selena.Vec3.{ x: 0.0, y: 0.0, z: -1.6 }, selena.Vec3.{ x: 5.0 * fillMul, y: 7.0 * fillMul, z: 11.0 * fillMul }, 1, false)
+    sess.lightNodeCount = selena.BuildLightTree(sess.lights[..], sess.lightNodes[..], sess.lightOrder[..])
+    let aFov = stage.GetAttr(flat, "/Camera/Main", "fov")
+    if aFov.has_val {
+        sess.camFovYDeg = aFov.val.value.f
+    }
+    let aMode = stage.GetAttr(flat, "/Render/Settings", "mode")
+    if aMode.has_val {
+        sess.useSpectral = aMode.val.value.s == "spectral"
+    }
+    let aHeight = stage.GetAttr(flat, "/Set/Hero/Vase", "height")
+    if aHeight.has_val {
+        sess.vaseHeight = aHeight.val.value.f
+    }
+    if (dirty & stage.DomainGeo) != 0 || sess.tlasNodeCount == 0 {
+        stCliRebuildTlasAndLights(sess)
+    }
+}
+
+// Initialize a StudioSession with the calibrated hero studio shot and default
+// std.stage base/look/session layers.
+func StudioSessionInit(sess: &mut StudioSession) {
+    sess.initialized = true
+    sess.camPos = selena.Vec3.{ x: 0.0, y: 1.45, z: 4.1 }
+    sess.camTarget = selena.Vec3.{ x: 0.0, y: 0.65, z: 0.0 }
+    sess.camUp = selena.Vec3.{ y: 1.0 }
+    sess.camFovYDeg = 38.0
+    sess.width = stCliDefaultW
+    sess.height = stCliDefaultH
+    sess.samples = stCliDefaultSpp
+    sess.maxBounces = stCliDefaultBounces
+    sess.seed = stCliDefaultSeed
+    sess.frame = stCliDefaultFrame
+    sess.useSpectral = false
+    sess.vaseHeight = 1.3
+    sess.envColor = selena.Vec3.{ x: 0.14, y: 0.17, z: 0.22 }
+    sess.envSpec = color.FitRgbToSpectrum([0.14, 0.17, 0.22])
+    sess.overrideCount = 0
+    sess.strUsed = 0
+    sess.lastDirtyDomain = 0
+    sess.prevFilm.valid = false
+    sess.lastFilm.valid = false
+    sess.tlasNodeCount = 0
+    stCliFillUnitBox(&mut sess.boxPts, &mut sess.boxNms, &mut sess.boxIdx)
+    sess.boxNodeCount = selena.BuildBVH(sess.boxPts[..], sess.boxIdx[..], sess.boxNodes[..], sess.boxOrder[..])
+    stCliFillQuad(&mut sess.quadPts, &mut sess.quadNms, &mut sess.quadIdx)
+    sess.quadNodeCount = selena.BuildBVH(sess.quadPts[..], sess.quadIdx[..], sess.quadNodes[..], sess.quadOrder[..])
+    var noF: [0]stage.FloatSample
+    var noV: [0]stage.Vec3Sample
+    var noQ: [0]stage.QuatSample
+    var noRefs: [0]stage.ReferenceArc
+    var noVars: [0]stage.VariantSelect
+    var noInsts: [0]stage.InstanceBinding
+    var baseOps: [16]stage.AttrOpinion
+    var lookOps: [1]stage.AttrOpinion
+    var sessOps: [SessionMaxOverrides]stage.AttrOpinion
+    var flat: stage.FlatStage
+    let _st = stCliFlattenWith(sess.overrides[0..0], sess.strPool[..], noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps, &mut lookOps, &mut sessOps, &mut flat)
+    stCliApplyFlatToScene(sess, &flat, stage.DomainAll)
+}
+
+func stCliEnsureInit(sess: &mut StudioSession) {
+    if !sess.initialized {
+        StudioSessionInit(sess)
+    }
+}
+
+func stCliClearOverrides(sess: &mut StudioSession) -> u32 {
+    var noF: [0]stage.FloatSample
+    var noV: [0]stage.Vec3Sample
+    var noQ: [0]stage.QuatSample
+    var noRefs: [0]stage.ReferenceArc
+    var noVars: [0]stage.VariantSelect
+    var noInsts: [0]stage.InstanceBinding
+    var baseOps0: [16]stage.AttrOpinion
+    var lookOps0: [1]stage.AttrOpinion
+    var sessOps0: [SessionMaxOverrides]stage.AttrOpinion
+    var before: stage.FlatStage
+    let _s0 = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps0, &mut lookOps0, &mut sessOps0, &mut before)
+    sess.overrideCount = 0
+    sess.strUsed = 0
+    var baseOps1: [16]stage.AttrOpinion
+    var lookOps1: [1]stage.AttrOpinion
+    var sessOps1: [SessionMaxOverrides]stage.AttrOpinion
+    var after: stage.FlatStage
+    let _s1 = stCliFlattenWith(sess.overrides[0..0], sess.strPool[..], noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps1, &mut lookOps1, &mut sessOps1, &mut after)
+    let dirty = stage.ComputeChanges(&before, &after)
+    sess.lastDirtyDomain = dirty
+    stCliApplyFlatToScene(sess, &after, dirty)
+    return dirty
+}
+
+func stCliOverrideErrName(e: stage.OverrideErr) -> str {
+    return match e {
+        .None => "none",
+        .Syntax => "syntax",
+        .UnknownParam => "unknown_param",
+        .InvalidUnit => "invalid_unit",
+        .UnitMismatch => "unit_mismatch",
+        .InvalidValue => "invalid_value",
+        .OutOfRange => "out_of_range",
+        .InvalidChoice => "invalid_choice",
+        .BufferTooShort => "buffer_too_short",
+    }
+}
+
+func stCliDomainName(d: stage.ParamDomain) -> str {
+    return match d {
+        .Geo => "geo",
+        .Sim => "sim",
+        .Look => "look",
+        .Camera => "camera",
+        .Post => "post",
+        .Audio => "audio",
+        .All => "all",
+    }
+}
+
+func stCliKindName(k: stage.AttrKind) -> str {
+    return match k {
+        .None => "none",
+        .Bool => "bool",
+        .Int => "int",
+        .Float => "float",
+        .Vec2 => "vec2",
+        .Vec3 => "vec3",
+        .Vec4 => "vec4",
+        .Mat4 => "mat4",
+        .Color3 => "color3",
+        .String => "string",
+        .AssetPath => "asset_path",
+        .ValueBlock => "value_block",
+    }
+}
+
+func stCliWriteAttrJsonVal(w: &mut json.JsonBuf, mut out: []mut u8, val: &stage.AttrValue) {
+    match val.kind {
+        .Bool => {
+            json.BoolVal(w, out, val.b)
+        },
+        .Int => {
+            json.I64Val(w, out, val.i)
+        },
+        .Float => {
+            json.F64Val(w, out, val.f)
+        },
+        .Vec2 => {
+            json.ArrBegin(w, out)
+            json.F64Val(w, out, val.v2[0])
+            json.F64Val(w, out, val.v2[1])
+            json.ArrEnd(w, out)
+        },
+        .Vec3 | .Color3 => {
+            json.ArrBegin(w, out)
+            json.F64Val(w, out, val.v3[0])
+            json.F64Val(w, out, val.v3[1])
+            json.F64Val(w, out, val.v3[2])
+            json.ArrEnd(w, out)
+        },
+        .Vec4 => {
+            json.ArrBegin(w, out)
+            json.F64Val(w, out, val.v4[0])
+            json.F64Val(w, out, val.v4[1])
+            json.F64Val(w, out, val.v4[2])
+            json.F64Val(w, out, val.v4[3])
+            json.ArrEnd(w, out)
+        },
+        .String | .AssetPath => {
+            json.StrVal(w, out, val.s.bytes())
+        },
+        .None | .Mat4 | .ValueBlock => {
+            json.NullVal(w, out)
+        },
+    }
+}
+
+func stCliFormatEntryValue(e: &SessionOverrideEntry, pool: []u8, mut dst: []mut u8) -> ?str {
+    return match e.kind {
+        .Bool => some(if e.b {
+            "true"
+        } else {
+            "false"
+        }),
+        .Int => format(dst, "{e.i}"),
+        .Float => format(dst, "{e.f}"),
+        .Vec2 => format(dst, "{e.v2[0]},{e.v2[1]}"),
+        .Vec3 | .Color3 => format(dst, "{e.v3[0]},{e.v3[1]},{e.v3[2]}"),
+        .Vec4 => format(dst, "{e.v4[0]},{e.v4[1]},{e.v4[2]},{e.v4[3]}"),
+        .String | .AssetPath => some(pool[e.valStr0..e.valStr1].as_str()),
+        .None | .Mat4 | .ValueBlock => none,
+    }
+}
+
+func stCliFinishJson(w: &json.JsonBuf, out: []u8, ok: bool, exitCode: i32, dirty: u32) -> StudioCmdResult {
+    let res = json.JsonText(w, out)
+    if res.err != 0 {
+        return StudioCmdResult.{ ok: false, exitCode: 2, outLen: 0, dirtyDomain: dirty }
+    }
+    return StudioCmdResult.{ ok: ok, exitCode: exitCode, outLen: res.val.len, dirtyDomain: dirty }
+}
+
+func stCliWriteError(mut outBuf: []mut u8, code: str, msg: str, arg: str, exitCode: i32) -> StudioCmdResult {
+    var w = json.JsonInit(outBuf.len)
+    json.ObjBegin(&mut w, outBuf)
+    json.Key(&mut w, outBuf, b"ok")
+    json.BoolVal(&mut w, outBuf, false)
+    json.Key(&mut w, outBuf, b"code")
+    json.StrVal(&mut w, outBuf, code.bytes())
+    json.Key(&mut w, outBuf, b"error")
+    json.StrVal(&mut w, outBuf, msg.bytes())
+    if arg.len > 0 {
+        json.Key(&mut w, outBuf, b"arg")
+        json.StrVal(&mut w, outBuf, arg.bytes())
+    }
+    json.ObjEnd(&mut w, outBuf)
+    return stCliFinishJson(&w, outBuf, false, exitCode, 0)
+}
+
+func stCliWriteDirtyDomainsArr(w: &mut json.JsonBuf, mut out: []mut u8, dirty: u32) {
+    json.ArrBegin(w, out)
+    if (dirty & stage.DomainGeo) != 0 {
+        json.StrVal(w, out, b"geo")
+    }
+    if (dirty & stage.DomainSim) != 0 {
+        json.StrVal(w, out, b"sim")
+    }
+    if (dirty & stage.DomainLook) != 0 {
+        json.StrVal(w, out, b"look")
+    }
+    if (dirty & stage.DomainCamera) != 0 {
+        json.StrVal(w, out, b"camera")
+    }
+    if (dirty & stage.DomainPost) != 0 {
+        json.StrVal(w, out, b"post")
+    }
+    if (dirty & stage.DomainAudio) != 0 {
+        json.StrVal(w, out, b"audio")
+    }
+    json.ArrEnd(w, out)
+}
+
+func stCliApplyOverrides(sess: &mut StudioSession, items: []str, mut outErrBuf: []mut u8) -> StudioCmdResult {
+    var specs: [SessionMaxParams]stage.ParamSpec
+    stCliBuildParamSpecs(&mut specs)
+    var parsed: [SessionMaxOverrides]stage.ParsedOverride
+    guard items.len > 0 && items.len <= SessionMaxOverrides else {
+        return stCliWriteError(outErrBuf, "syntax", "expected 1..32 override arguments", "", 1)
+    }
+    // Validate ALL overrides before mutating the session layer (fail-closed).
+    for i in 0..items.len {
+        let err = stage.ParseSetOverride(items[i], specs[..], &mut parsed[i])
+        if err != stage.OverrideErr.None {
+            return stCliWriteError(outErrBuf, stCliOverrideErrName(err), "invalid override", items[i], 1)
+        }
+    }
+    var noF: [0]stage.FloatSample
+    var noV: [0]stage.Vec3Sample
+    var noQ: [0]stage.QuatSample
+    var noRefs: [0]stage.ReferenceArc
+    var noVars: [0]stage.VariantSelect
+    var noInsts: [0]stage.InstanceBinding
+    var baseOps0: [16]stage.AttrOpinion
+    var lookOps0: [1]stage.AttrOpinion
+    var sessOps0: [SessionMaxOverrides]stage.AttrOpinion
+    var before: stage.FlatStage
+    let _b = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps0, &mut lookOps0, &mut sessOps0, &mut before)
+    // Apply validated overrides into persistent pure-index session storage.
+    for i in 0..items.len {
+        let p = &parsed[i]
+        var vs0: usize = 0
+        var vs1: usize = 0
+        if p.value.kind == stage.AttrKind.String || p.value.kind == stage.AttrKind.AssetPath {
+            let rng = stCliCopyRange(&mut sess.strPool, &mut sess.strUsed, p.value.s)
+            guard rng.has_val else {
+                return stCliWriteError(outErrBuf, "buffer_too_short", "session string pool full", items[i], 1)
+            }
+            let (s0, s1) = rng.val
+            vs0 = s0
+            vs1 = s1
+        }
+        var foundIdx = sess.overrideCount
+        for k in 0..sess.overrideCount {
+            let existing = &sess.overrides[k]
+            if sess.strPool[existing.prim0..existing.prim1].as_str() == p.prim && sess.strPool[existing.attr0..existing.attr1].as_str() == p.attr {
+                foundIdx = k
+                break
+            }
+        }
+        if foundIdx == sess.overrideCount {
+            guard sess.overrideCount < SessionMaxOverrides else {
+                return stCliWriteError(outErrBuf, "overflow", "too many session overrides", items[i], 1)
+            }
+            let rPath = stCliCopyRange(&mut sess.strPool, &mut sess.strUsed, p.path)
+            let rPrim = stCliCopyRange(&mut sess.strPool, &mut sess.strUsed, p.prim)
+            let rAttr = stCliCopyRange(&mut sess.strPool, &mut sess.strUsed, p.attr)
+            guard rPath.has_val && rPrim.has_val && rAttr.has_val else {
+                return stCliWriteError(outErrBuf, "buffer_too_short", "session string pool full", items[i], 1)
+            }
+            let (p0, p1) = rPath.val
+            let (pr0, pr1) = rPrim.val
+            let (a0, a1) = rAttr.val
+            sess.overrides[foundIdx] = SessionOverrideEntry.{ path0: p0, path1: p1, prim0: pr0, prim1: pr1, attr0: a0, attr1: a1, valStr0: vs0, valStr1: vs1, kind: p.value.kind, domain: p.value.domain, b: p.value.b, i: p.value.i, f: p.value.f, v2: p.value.v2, v3: p.value.v3, v4: p.value.v4 }
+            sess.overrideCount += 1
+        } else {
+            let keep = sess.overrides[foundIdx]
+            sess.overrides[foundIdx] = SessionOverrideEntry.{ path0: keep.path0, path1: keep.path1, prim0: keep.prim0, prim1: keep.prim1, attr0: keep.attr0, attr1: keep.attr1, valStr0: vs0, valStr1: vs1, kind: p.value.kind, domain: p.value.domain, b: p.value.b, i: p.value.i, f: p.value.f, v2: p.value.v2, v3: p.value.v3, v4: p.value.v4 }
+        }
+    }
+    var baseOps1: [16]stage.AttrOpinion
+    var lookOps1: [1]stage.AttrOpinion
+    var sessOps1: [SessionMaxOverrides]stage.AttrOpinion
+    var after: stage.FlatStage
+    let st = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps1, &mut lookOps1, &mut sessOps1, &mut after)
+    guard st == stage.StageStatus.Ok else {
+        return stCliWriteError(outErrBuf, "stage_error", "stage flatten failed", "", 1)
+    }
+    let dirty = stage.ComputeChanges(&before, &after)
+    sess.lastDirtyDomain = dirty
+    stCliApplyFlatToScene(sess, &after, dirty)
+    var w = json.JsonInit(outErrBuf.len)
+    json.ObjBegin(&mut w, outErrBuf)
+    json.Key(&mut w, outErrBuf, b"ok")
+    json.BoolVal(&mut w, outErrBuf, true)
+    json.Key(&mut w, outErrBuf, b"applied")
+    json.U64Val(&mut w, outErrBuf, items.len as u64)
+    json.Key(&mut w, outErrBuf, b"dirtyDomain")
+    json.U64Val(&mut w, outErrBuf, dirty as u64)
+    json.Key(&mut w, outErrBuf, b"dirtyDomains")
+    stCliWriteDirtyDomainsArr(&mut w, outErrBuf, dirty)
+    json.Key(&mut w, outErrBuf, b"overrides")
+    json.ArrBegin(&mut w, outErrBuf)
+    for i in 0..items.len {
+        let p = &parsed[i]
+        let origin = stage.GetOrigin(&after, p.prim, p.attr)
+        json.ObjBegin(&mut w, outErrBuf)
+        json.Key(&mut w, outErrBuf, b"path")
+        json.StrVal(&mut w, outErrBuf, p.path.bytes())
+        json.Key(&mut w, outErrBuf, b"value")
+        stCliWriteAttrJsonVal(&mut w, outErrBuf, &p.value)
+        json.Key(&mut w, outErrBuf, b"layer")
+        if origin.has_val {
+            json.StrVal(&mut w, outErrBuf, origin.val.layer.bytes())
+        } else {
+            json.StrVal(&mut w, outErrBuf, b"session")
+        }
+        json.Key(&mut w, outErrBuf, b"arc")
+        if origin.has_val {
+            json.StrVal(&mut w, outErrBuf, stArcName(origin.val.arc).bytes())
+        } else {
+            json.StrVal(&mut w, outErrBuf, b"override")
+        }
+        json.ObjEnd(&mut w, outErrBuf)
+    }
+    json.ArrEnd(&mut w, outErrBuf)
+    json.ObjEnd(&mut w, outErrBuf)
+    return stCliFinishJson(&w, outErrBuf, true, 0, dirty)
+}
+
+func stCliInspectParams(sess: &StudioSession, mut outBuf: []mut u8) -> StudioCmdResult {
+    var specs: [SessionMaxParams]stage.ParamSpec
+    stCliBuildParamSpecs(&mut specs)
+    var noF: [0]stage.FloatSample
+    var noV: [0]stage.Vec3Sample
+    var noQ: [0]stage.QuatSample
+    var noRefs: [0]stage.ReferenceArc
+    var noVars: [0]stage.VariantSelect
+    var noInsts: [0]stage.InstanceBinding
+    var baseOps: [16]stage.AttrOpinion
+    var lookOps: [1]stage.AttrOpinion
+    var sessOps: [SessionMaxOverrides]stage.AttrOpinion
+    var flat: stage.FlatStage
+    let _st = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps, &mut lookOps, &mut sessOps, &mut flat)
+    var w = json.JsonInit(outBuf.len)
+    json.ObjBegin(&mut w, outBuf)
+    json.Key(&mut w, outBuf, b"params")
+    json.ArrBegin(&mut w, outBuf)
+    for i in 0..SessionMaxParams {
+        let sp = &specs[i]
+        let split = stage.SplitPrimAttr(sp.path)
+        json.ObjBegin(&mut w, outBuf)
+        json.Key(&mut w, outBuf, b"name")
+        json.StrVal(&mut w, outBuf, sp.path.bytes())
+        json.Key(&mut w, outBuf, b"path")
+        json.StrVal(&mut w, outBuf, sp.path.bytes())
+        json.Key(&mut w, outBuf, b"type")
+        json.StrVal(&mut w, outBuf, stCliKindName(sp.kind).bytes())
+        json.Key(&mut w, outBuf, b"domain")
+        json.StrVal(&mut w, outBuf, stCliDomainName(sp.domain).bytes())
+        json.Key(&mut w, outBuf, b"unit")
+        json.StrVal(&mut w, outBuf, sp.unit.bytes())
+        if sp.hasRange {
+            json.Key(&mut w, outBuf, b"min")
+            json.F64Val(&mut w, outBuf, sp.minVal)
+            json.Key(&mut w, outBuf, b"max")
+            json.F64Val(&mut w, outBuf, sp.maxVal)
+        }
+        if sp.choices.len > 0 {
+            json.Key(&mut w, outBuf, b"choices")
+            json.ArrBegin(&mut w, outBuf)
+            for ci in 0..sp.choices.len {
+                json.StrVal(&mut w, outBuf, sp.choices[ci].bytes())
+            }
+            json.ArrEnd(&mut w, outBuf)
+        }
+        if split.has_val {
+            let (prim, attr) = split.val
+            let fa = stage.GetAttr(&flat, prim, attr)
+            if fa.has_val {
+                json.Key(&mut w, outBuf, b"value")
+                stCliWriteAttrJsonVal(&mut w, outBuf, &fa.val.value)
+                json.Key(&mut w, outBuf, b"layer")
+                json.StrVal(&mut w, outBuf, fa.val.origin.layer.bytes())
+                json.Key(&mut w, outBuf, b"arc")
+                json.StrVal(&mut w, outBuf, stArcName(fa.val.origin.arc).bytes())
+            }
+        }
+        json.Key(&mut w, outBuf, b"help")
+        json.StrVal(&mut w, outBuf, sp.help.bytes())
+        json.ObjEnd(&mut w, outBuf)
+    }
+    json.ArrEnd(&mut w, outBuf)
+    json.ObjEnd(&mut w, outBuf)
+    return stCliFinishJson(&w, outBuf, true, 0, 0)
+}
+
+func stCliParseUsize(s: str) -> ?usize {
+    guard s.len > 0 else {
+        return none
+    }
+    var acc: u64 = 0
+    for i in 0..s.len {
+        let c = s[i]
+        guard c >= stCliByteZero && c <= stCliByteNine else {
+            return none
+        }
+        let d = (c - stCliByteZero) as u64
+        guard acc <= (0x7fffffffffffffffu64 - d) / 10 else {
+            return none
+        }
+        acc = acc * 10 + d
+    }
+    return some(acc as usize)
+}
+
+func stCliParseSize(s: str) -> ?(usize, usize) {
+    var sep = s.len
+    for i in 0..s.len {
+        if s[i] == stCliByteX || s[i] == stCliByteUpperX {
+            sep = i
+            break
+        }
+    }
+    guard sep > 0 && sep + 1 < s.len else {
+        return none
+    }
+    let wOpt = stCliParseUsize(s[0..sep])
+    let hOpt = stCliParseUsize(s[sep + 1..s.len])
+    guard wOpt.has_val && hOpt.has_val else {
+        return none
+    }
+    return some((wOpt.val, hOpt.val))
+}
+
+func stCliParsePixel(s: str) -> ?(usize, usize) {
+    var sep = s.len
+    for i in 0..s.len {
+        if s[i] == stCliByteComma {
+            sep = i
+            break
+        }
+    }
+    guard sep > 0 && sep + 1 < s.len else {
+        return none
+    }
+    let xOpt = stCliParseUsize(s[0..sep])
+    let yOpt = stCliParseUsize(s[sep + 1..s.len])
+    guard xOpt.has_val && yOpt.has_val else {
+        return none
+    }
+    return some((xOpt.val, yOpt.val))
+}
+
+func stCliParseF64(s: str) -> ?f64 {
+    let res = json.ReadF64(s.bytes())
+    if res.err != 0 {
+        return none
+    }
+    return some(res.val)
+}
+
+func stCliPick(sess: &StudioSession, px: usize, py: usize, mut outBuf: []mut u8) -> StudioCmdResult {
+    var noF: [0]stage.FloatSample
+    var noV: [0]stage.Vec3Sample
+    var noQ: [0]stage.QuatSample
+    var noRefs: [0]stage.ReferenceArc
+    var noVars: [0]stage.VariantSelect
+    var noInsts: [0]stage.InstanceBinding
+    var baseOps: [16]stage.AttrOpinion
+    var lookOps: [1]stage.AttrOpinion
+    var sessOps: [SessionMaxOverrides]stage.AttrOpinion
+    var flat: stage.FlatStage
+    let _st = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps, &mut lookOps, &mut sessOps, &mut flat)
+    var emptyUv: [0]selena.Vec3
+    let blasList: [2]selena.BlasMesh = [selena.MakeBlasMesh(sess.boxPts[..], sess.boxNms[..], emptyUv[..], sess.boxIdx[..], sess.boxNodes[0..sess.boxNodeCount], sess.boxOrder[..]), selena.MakeBlasMesh(sess.quadPts[..], sess.quadNms[..], emptyUv[..], sess.quadIdx[..], sess.quadNodes[0..sess.quadNodeCount], sess.quadOrder[..])]
+    let scene = StudioScene.{ tlasNodes: sess.tlasNodes[0..sess.tlasNodeCount], tlasOrder: sess.tlasOrder[..], instances: sess.instances[..], blasList: blasList[..], materials: sess.materials[..], lights: sess.lights[..], lightNodes: sess.lightNodes[0..sess.lightNodeCount], lightOrder: sess.lightOrder[..], envColor: sess.envColor, envSpec: sess.envSpec }
+    let cam = StudioCamera.{ pos: sess.camPos, target: sess.camTarget, up: sess.camUp, fovYDeg: sess.camFovYDeg, aperture: 0.0, focusDist: 4.1, shutterOpen: 0.0, shutterClose: 1.0, width: sess.width, height: sess.height }
+    guard px < sess.width && py < sess.height else {
+        return stCliWriteError(outBuf, "out_of_range", "pixel coordinates out of bounds", "", 1)
+    }
+    let pick = PickPixel(&scene, &cam, &flat, px, py)
+    let jsonLen = FormatPickJson(&pick, outBuf)
+    guard jsonLen.has_val else {
+        return stCliWriteError(outBuf, "buffer_too_short", "output buffer too small for pick JSON", "", 2)
+    }
+    return StudioCmdResult.{ ok: true, exitCode: 0, outLen: jsonLen.val, dirtyDomain: 0 }
+}
+
+func stCliShiftFilm(dst: &mut SessionFilm, src: &SessionFilm) {
+    dst.width = src.width
+    dst.height = src.height
+    dst.samples = src.samples
+    dst.spectral = src.spectral
+    dst.valid = src.valid
+    if !src.valid {
+        return
+    }
+    let pixels = src.width * src.height
+    let rgbLen = pixels * 3
+    for i in 0..rgbLen {
+        dst.beauty[i] = src.beauty[i]
+    }
+    for i in 0..pixels {
+        dst.cryptoId[i] = src.cryptoId[i]
+        dst.cryptoCov[i] = src.cryptoCov[i]
+    }
+}
+
+func stCliEncodeExr(sess: &mut StudioSession, width: usize, height: usize, path: str) -> (usize, bool) uses /fs:rw {
+    let pixels = width * height
+    let beautyLen = pixels * 3 * 2
+    let cryptoLen = pixels * 4 * 4
+    guard beautyLen <= SessionExrBeautyCap && cryptoLen <= SessionExrCryptoCap else {
+        return (0, false)
+    }
+    var bPos: usize = 0
+    for y in 0..height {
+        for ch in 0..3 {
+            let srcCh = 2 - ch
+            for x in 0..width {
+                let val = sess.workAov.beauty[(y * width + x) * 3 + srcCh]
+                let h = selena.F32ToHalf(val)
+                sess.exrBeauty[bPos] = (h & 0xff) as u8
+                sess.exrBeauty[bPos + 1] = ((h >> 8) & 0xff) as u8
+                bPos += 2
+            }
+        }
+    }
+    var cPos: usize = 0
+    for y in 0..height {
+        for ch in 0..4 {
+            for x in 0..width {
+                let pix = y * width + x
+                var fv = 0.0f32
+                if ch == 0 {
+                    fv = sess.workAov.cryptoCov[pix]
+                }
+                if ch == 3 {
+                    fv = sess.workAov.cryptoId[pix]
+                }
+                let bits = math.f32_bits(fv)
+                sess.exrCrypto[cPos] = (bits & 0xff) as u8
+                sess.exrCrypto[cPos + 1] = ((bits >> 8) & 0xff) as u8
+                sess.exrCrypto[cPos + 2] = ((bits >> 16) & 0xff) as u8
+                sess.exrCrypto[cPos + 3] = ((bits >> 24) & 0xff) as u8
+                cPos += 4
+            }
+        }
+    }
+    let bCh: [3]selena.ExrChannelSpec = [selena.ExrChannelSpec.{ name: "B", pixelType: selena.EXR_HALF, pLinear: 1, xSampling: 1, ySampling: 1 }, selena.ExrChannelSpec.{ name: "G", pixelType: selena.EXR_HALF, pLinear: 1, xSampling: 1, ySampling: 1 }, selena.ExrChannelSpec.{ name: "R", pixelType: selena.EXR_HALF, pLinear: 1, xSampling: 1, ySampling: 1 }]
+    let cCh: [4]selena.ExrChannelSpec = [selena.ExrChannelSpec.{ name: "crypto_object00.A", pixelType: selena.EXR_FLOAT, pLinear: 1, xSampling: 1, ySampling: 1 }, selena.ExrChannelSpec.{ name: "crypto_object00.B", pixelType: selena.EXR_FLOAT, pLinear: 1, xSampling: 1, ySampling: 1 }, selena.ExrChannelSpec.{ name: "crypto_object00.G", pixelType: selena.EXR_FLOAT, pLinear: 1, xSampling: 1, ySampling: 1 }, selena.ExrChannelSpec.{ name: "crypto_object00.R", pixelType: selena.EXR_FLOAT, pLinear: 1, xSampling: 1, ySampling: 1 }]
+    let primNames: [5]str = ["/Set/Room/Floor", "/Set/Set/Silk", "/Set/Hero/Vase", "/Set/Props/Brass", "/Set/Props/Glass"]
+    var keyBuf: [512]u8
+    var manBuf: [1024]u8
+    var cryptoAttrs: [4]selena.ExrStringAttr
+    let attrRes = selena.CryptoFormatHeaders("crypto_object", primNames[..], keyBuf[..], manBuf[..], cryptoAttrs[..])
+    if attrRes.err != 0 {
+        return (0, false)
+    }
+    var noAttrs: [0]selena.ExrStringAttr
+    let parts: [2]selena.ExrPartSpec = [selena.ExrPartSpec.{ name: "beauty", kind: "scanlineimage", width: width, height: height, compression: selena.EXR_COMPRESSION_ZIP, channels: bCh[..], attrs: noAttrs[..] }, selena.ExrPartSpec.{ name: "crypto_object", kind: "scanlineimage", width: width, height: height, compression: selena.EXR_COMPRESSION_ZIP, channels: cCh[..], attrs: cryptoAttrs[..] }]
+    var emptyCounts: [0]u32
+    var emptyBytes: [0]u8
+    let payloads: [2]selena.ExrPartPayload = [selena.ExrPartPayload.{ isDeep: false, pixels: sess.exrBeauty[0..beautyLen], deepCounts: emptyCounts[..], deepSamples: emptyBytes[..] }, selena.ExrPartPayload.{ isDeep: false, pixels: sess.exrCrypto[0..cryptoLen], deepCounts: emptyCounts[..], deepSamples: emptyBytes[..] }]
+    let encRes = selena.ExrEncodeMultiPart(parts[..], payloads[..], sess.exrOut[..], sess.exrScratch[..])
+    if encRes.err != 0 {
+        return (0, false)
+    }
+    let wr = fs.write_file(path, sess.exrOut[0..encRes.val])
+    if wr.err != 0 || wr.val != encRes.val {
+        return (0, false)
+    }
+    return (encRes.val, true)
+}
+
+func stCliRender(sess: &mut StudioSession, width: usize, height: usize, samples: u32, spectral: bool, outputPath: str, dirty: u32, mut outBuf: []mut u8) -> StudioCmdResult uses /fs:rw {
+    guard width > 0 && height > 0 && width <= SessionMaxW && height <= SessionMaxH && width * height <= SessionMaxPixels && samples > 0 else {
+        return stCliWriteError(outBuf, "out_of_range", "render size/samples out of range", "", 1)
+    }
+    sess.width = width
+    sess.height = height
+    sess.samples = samples
+    sess.useSpectral = spectral
+    let pixels = width * height
+    let rgbLen = pixels * 3
+    for i in 0..rgbLen {
+        sess.workAov.beauty[i] = 0.0f32
+        sess.workAov.emission[i] = 0.0f32
+        sess.workAov.directDiffuse[i] = 0.0f32
+        sess.workAov.indirectDiffuse[i] = 0.0f32
+        sess.workAov.directGlossy[i] = 0.0f32
+        sess.workAov.indirectGlossy[i] = 0.0f32
+        sess.workAov.transmission[i] = 0.0f32
+        sess.workAov.albedo[i] = 0.0f32
+        sess.workAov.normal[i] = 0.0f32
+    }
+    for i in 0..pixels {
+        sess.workAov.depth[i] = 0.0f32
+        sess.workAov.cryptoId[i] = 0.0f32
+        sess.workAov.cryptoCov[i] = 0.0f32
+    }
+    var emptyUv: [0]selena.Vec3
+    let blasList: [2]selena.BlasMesh = [selena.MakeBlasMesh(sess.boxPts[..], sess.boxNms[..], emptyUv[..], sess.boxIdx[..], sess.boxNodes[0..sess.boxNodeCount], sess.boxOrder[..]), selena.MakeBlasMesh(sess.quadPts[..], sess.quadNms[..], emptyUv[..], sess.quadIdx[..], sess.quadNodes[0..sess.quadNodeCount], sess.quadOrder[..])]
+    let scene = StudioScene.{ tlasNodes: sess.tlasNodes[0..sess.tlasNodeCount], tlasOrder: sess.tlasOrder[..], instances: sess.instances[..], blasList: blasList[..], materials: sess.materials[..], lights: sess.lights[..], lightNodes: sess.lightNodes[0..sess.lightNodeCount], lightOrder: sess.lightOrder[..], envColor: sess.envColor, envSpec: sess.envSpec }
+    let cam = StudioCamera.{ pos: sess.camPos, target: sess.camTarget, up: sess.camUp, fovYDeg: sess.camFovYDeg, aperture: 0.0, focusDist: 4.1, shutterOpen: 0.0, shutterClose: 1.0, width: width, height: height }
+    let cfg = RenderConfig.{ width: width, height: height, samplesPerPixel: samples, maxBounces: sess.maxBounces, seed: sess.seed, frame: sess.frame, tileSize: stCliDefaultTile, useSpectral: spectral }
+    var aovs = FilmAovs.{ beauty: sess.workAov.beauty[0..rgbLen], emission: sess.workAov.emission[0..rgbLen], directDiffuse: sess.workAov.directDiffuse[0..rgbLen], indirectDiffuse: sess.workAov.indirectDiffuse[0..rgbLen], directGlossy: sess.workAov.directGlossy[0..rgbLen], indirectGlossy: sess.workAov.indirectGlossy[0..rgbLen], transmission: sess.workAov.transmission[0..rgbLen], albedo: sess.workAov.albedo[0..rgbLen], normal: sess.workAov.normal[0..rgbLen], depth: sess.workAov.depth[0..pixels], cryptoId: sess.workAov.cryptoId[0..pixels], cryptoCov: sess.workAov.cryptoCov[0..pixels] }
+    RenderFrame(&scene, &cam, &cfg, &mut aovs)
+    var meanLum = 0.0
+    var maxAovErr = 0.0
+    for p in 0..pixels {
+        let i = p * 3
+        for c in 0..3 {
+            let b = sess.workAov.beauty[i + c] as f64
+            let em = sess.workAov.emission[i + c] as f64
+            let dd = sess.workAov.directDiffuse[i + c] as f64
+            let id = sess.workAov.indirectDiffuse[i + c] as f64
+            let dg = sess.workAov.directGlossy[i + c] as f64
+            let ig = sess.workAov.indirectGlossy[i + c] as f64
+            let tr = sess.workAov.transmission[i + c] as f64
+            let err = math.abs(b - (em + dd + id + dg + ig + tr))
+            if err > maxAovErr {
+                maxAovErr = err
+            }
+        }
+        meanLum += 0.2126 * (sess.workAov.beauty[i] as f64) + 0.7152 * (sess.workAov.beauty[i + 1] as f64) + 0.0722 * (sess.workAov.beauty[i + 2] as f64)
+    }
+    meanLum /= (pixels as f64)
+    // Shift previous lastFilm -> prevFilm, store new render into lastFilm.
+    stCliShiftFilm(&mut sess.prevFilm, &sess.lastFilm)
+    sess.lastFilm.width = width
+    sess.lastFilm.height = height
+    sess.lastFilm.samples = samples
+    sess.lastFilm.spectral = spectral
+    sess.lastFilm.valid = true
+    for i in 0..rgbLen {
+        sess.lastFilm.beauty[i] = sess.workAov.beauty[i]
+    }
+    for i in 0..pixels {
+        sess.lastFilm.cryptoId[i] = sess.workAov.cryptoId[i]
+        sess.lastFilm.cryptoCov[i] = sess.workAov.cryptoCov[i]
+    }
+    var exrBytes: usize = 0
+    if outputPath.len > 0 {
+        let (nb, exrOk) = stCliEncodeExr(sess, width, height, outputPath)
+        guard exrOk else {
+            return stCliWriteError(outBuf, "io_error", "failed to encode or write EXR", outputPath, 1)
+        }
+        exrBytes = nb
+    }
+    var w = json.JsonInit(outBuf.len)
+    json.ObjBegin(&mut w, outBuf)
+    json.Key(&mut w, outBuf, b"ok")
+    json.BoolVal(&mut w, outBuf, maxAovErr < stCliMaxAovTol)
+    json.Key(&mut w, outBuf, b"width")
+    json.U64Val(&mut w, outBuf, width as u64)
+    json.Key(&mut w, outBuf, b"height")
+    json.U64Val(&mut w, outBuf, height as u64)
+    json.Key(&mut w, outBuf, b"samples")
+    json.U64Val(&mut w, outBuf, samples as u64)
+    json.Key(&mut w, outBuf, b"spectral")
+    json.BoolVal(&mut w, outBuf, spectral)
+    json.Key(&mut w, outBuf, b"meanLum")
+    json.F64Val(&mut w, outBuf, meanLum)
+    json.Key(&mut w, outBuf, b"maxAovErr")
+    json.F64Val(&mut w, outBuf, maxAovErr)
+    json.Key(&mut w, outBuf, b"encodedExrBytes")
+    json.U64Val(&mut w, outBuf, exrBytes as u64)
+    json.Key(&mut w, outBuf, b"dirtyDomain")
+    json.U64Val(&mut w, outBuf, dirty as u64)
+    if outputPath.len > 0 {
+        json.Key(&mut w, outBuf, b"output")
+        json.StrVal(&mut w, outBuf, outputPath.bytes())
+    }
+    json.ObjEnd(&mut w, outBuf)
+    let ok = maxAovErr < stCliMaxAovTol
+    return stCliFinishJson(&w, outBuf, ok, if ok {
+        0
+    } else {
+        1
+    }, dirty)
+}
+
+func stCliCompare(sess: &StudioSession, thresh: imageqa.QaThresholds, mut outBuf: []mut u8) -> StudioCmdResult {
+    guard sess.prevFilm.valid && sess.lastFilm.valid else {
+        return stCliWriteError(outBuf, "missing_film", "two rendered frames are required for comparison", "", 1)
+    }
+    guard sess.prevFilm.width == sess.lastFilm.width && sess.prevFilm.height == sess.lastFilm.height else {
+        return stCliWriteError(outBuf, "size_mismatch", "prevFilm and lastFilm dimensions differ", "", 1)
+    }
+    let width = sess.lastFilm.width
+    let height = sess.lastFilm.height
+    let rgbLen = width * height * 3
+    let qa = imageqa.CompareImages(sess.prevFilm.beauty[0..rgbLen], sess.lastFilm.beauty[0..rgbLen], width, height, thresh)
+    var w = json.JsonInit(outBuf.len)
+    json.ObjBegin(&mut w, outBuf)
+    json.Key(&mut w, outBuf, b"ok")
+    json.BoolVal(&mut w, outBuf, true)
+    json.Key(&mut w, outBuf, b"width")
+    json.U64Val(&mut w, outBuf, width as u64)
+    json.Key(&mut w, outBuf, b"height")
+    json.U64Val(&mut w, outBuf, height as u64)
+    json.Key(&mut w, outBuf, b"ssim")
+    json.F64Val(&mut w, outBuf, qa.ssim)
+    json.Key(&mut w, outBuf, b"de00Mean")
+    json.F64Val(&mut w, outBuf, qa.de00Mean)
+    json.Key(&mut w, outBuf, b"de00P95")
+    json.F64Val(&mut w, outBuf, qa.de00P95)
+    json.Key(&mut w, outBuf, b"de00Max")
+    json.F64Val(&mut w, outBuf, qa.de00Max)
+    json.Key(&mut w, outBuf, b"hpRatio")
+    json.F64Val(&mut w, outBuf, qa.hpRatio)
+    json.Key(&mut w, outBuf, b"mse")
+    json.F64Val(&mut w, outBuf, qa.mse)
+    json.Key(&mut w, outBuf, b"psnrDb")
+    json.F64Val(&mut w, outBuf, qa.psnrDb)
+    json.Key(&mut w, outBuf, b"passed")
+    json.BoolVal(&mut w, outBuf, qa.passed)
+    json.ObjEnd(&mut w, outBuf)
+    return stCliFinishJson(&w, outBuf, true, 0, 0)
+}
+
+// Query whether an attribute has a winning layer in the live flattened stage.
+func StudioHasOverride(sess: &StudioSession, prim: str, attr: str) -> bool {
+    var noF: [0]stage.FloatSample
+    var noV: [0]stage.Vec3Sample
+    var noQ: [0]stage.QuatSample
+    var noRefs: [0]stage.ReferenceArc
+    var noVars: [0]stage.VariantSelect
+    var noInsts: [0]stage.InstanceBinding
+    var baseOps: [16]stage.AttrOpinion
+    var lookOps: [1]stage.AttrOpinion
+    var sessOps: [SessionMaxOverrides]stage.AttrOpinion
+    var flat: stage.FlatStage
+    let _st = stCliFlattenWith(sess.overrides[0..sess.overrideCount], sess.strPool[..], noF[..], noV[..], noQ[..], noRefs[..], noVars[..], noInsts[..], &mut baseOps, &mut lookOps, &mut sessOps, &mut flat)
+    let orig = stage.GetOrigin(&flat, prim, attr)
+    return orig.has_val && orig.val.layer == "session" && orig.val.arc == stage.ArcKind.Override
+}
+
+// Serialize current session overrides and render configuration to deterministic JSON.
+func StudioSaveTakeJson(sess: &StudioSession, mut outBuf: []mut u8) -> ?usize {
+    var w = json.JsonInit(outBuf.len)
+    json.ObjBegin(&mut w, outBuf)
+    json.Key(&mut w, outBuf, b"version")
+    json.I64Val(&mut w, outBuf, SessionTakeVersion)
+    json.Key(&mut w, outBuf, b"width")
+    json.U64Val(&mut w, outBuf, sess.width as u64)
+    json.Key(&mut w, outBuf, b"height")
+    json.U64Val(&mut w, outBuf, sess.height as u64)
+    json.Key(&mut w, outBuf, b"samples")
+    json.U64Val(&mut w, outBuf, sess.samples as u64)
+    json.Key(&mut w, outBuf, b"spectral")
+    json.BoolVal(&mut w, outBuf, sess.useSpectral)
+    json.Key(&mut w, outBuf, b"overrides")
+    json.ArrBegin(&mut w, outBuf)
+    var valBuf: [128]u8
+    for i in 0..sess.overrideCount {
+        let e = &sess.overrides[i]
+        let valStr = stCliFormatEntryValue(e, sess.strPool[..], valBuf[..])
+        guard valStr.has_val else {
+            return none
+        }
+        json.ObjBegin(&mut w, outBuf)
+        json.Key(&mut w, outBuf, b"path")
+        json.StrVal(&mut w, outBuf, sess.strPool[e.path0..e.path1])
+        json.Key(&mut w, outBuf, b"value")
+        json.StrVal(&mut w, outBuf, valStr.val.bytes())
+        json.ObjEnd(&mut w, outBuf)
+    }
+    json.ArrEnd(&mut w, outBuf)
+    json.ObjEnd(&mut w, outBuf)
+    let res = json.JsonText(&w, outBuf)
+    if res.err != 0 {
+        return none
+    }
+    return some(res.val.len)
+}
+
+// Deserialize a take JSON payload produced by StudioSaveTakeJson and restore
+// exact session overrides and render configuration.
+func StudioLoadTakeJson(sess: &mut StudioSession, takeJson: []u8, mut outBuf: []mut u8) -> StudioCmdResult {
+    stCliEnsureInit(sess)
+    let docSpan = json.ReadValue(takeJson, 0)
+    if docSpan.err != 0 || json.SkipWs(takeJson, docSpan.val.end) != takeJson.len {
+        return stCliWriteError(outBuf, "parse_error", "malformed take JSON", "", 1)
+    }
+    let verSpan = json.Field(takeJson, b"version")
+    if verSpan.err != 0 {
+        return stCliWriteError(outBuf, "invalid_take", "missing version field", "", 1)
+    }
+    let verVal = json.ReadI64(takeJson[verSpan.val.start..verSpan.val.end], 0)
+    if verVal.err != 0 || verVal.val.val != SessionTakeVersion {
+        return stCliWriteError(outBuf, "invalid_take", "unsupported take version", "", 1)
+    }
+    var newW = sess.width
+    var newH = sess.height
+    var newSpp = sess.samples
+    var newSpec = sess.useSpectral
+    let wSpan = json.Field(takeJson, b"width")
+    if wSpan.err == 0 {
+        let wu = json.ReadU64(takeJson[wSpan.val.start..wSpan.val.end])
+        if wu.err != 0 || wu.val == 0 || (wu.val as usize) > SessionMaxW {
+            return stCliWriteError(outBuf, "invalid_take", "invalid take width", "", 1)
+        }
+        newW = wu.val as usize
+    }
+    let hSpan = json.Field(takeJson, b"height")
+    if hSpan.err == 0 {
+        let hu = json.ReadU64(takeJson[hSpan.val.start..hSpan.val.end])
+        if hu.err != 0 || hu.val == 0 || (hu.val as usize) > SessionMaxH {
+            return stCliWriteError(outBuf, "invalid_take", "invalid take height", "", 1)
+        }
+        newH = hu.val as usize
+    }
+    let sSpan = json.Field(takeJson, b"samples")
+    if sSpan.err == 0 {
+        let su = json.ReadU64(takeJson[sSpan.val.start..sSpan.val.end])
+        if su.err != 0 || su.val == 0 {
+            return stCliWriteError(outBuf, "invalid_take", "invalid take samples", "", 1)
+        }
+        newSpp = su.val as u32
+    }
+    let spSpan = json.Field(takeJson, b"spectral")
+    if spSpan.err == 0 {
+        let sb = json.ReadBool(takeJson[spSpan.val.start..spSpan.val.end], 0)
+        if sb.err != 0 {
+            return stCliWriteError(outBuf, "invalid_take", "invalid take spectral flag", "", 1)
+        }
+        newSpec = sb.val.val
+    }
+    let ovSpan = json.Field(takeJson, b"overrides")
+    if ovSpan.err != 0 {
+        return stCliWriteError(outBuf, "invalid_take", "missing overrides array", "", 1)
+    }
+    var arrRes = json.NewArrIter(takeJson[ovSpan.val.start..ovSpan.val.end])
+    if arrRes.err != 0 {
+        return stCliWriteError(outBuf, "invalid_take", "overrides must be an array", "", 1)
+    }
+    var iter = arrRes.val
+    var tmpBuf: [4096]u8
+    var tmpUsed: usize = 0
+    var setItems: [SessionMaxOverrides]str
+    var setCount: usize = 0
+    while true {
+        let elem = iter.Next()
+        if elem.err != 0 {
+            return stCliWriteError(outBuf, "invalid_take", "malformed override entry", "", 1)
+        }
+        if elem.val.len == 0 {
+            break
+        }
+        guard setCount < SessionMaxOverrides else {
+            return stCliWriteError(outBuf, "overflow", "too many overrides in take", "", 1)
+        }
+        let pSpan = json.Field(elem.val, b"path")
+        let vSpan = json.Field(elem.val, b"value")
+        if pSpan.err != 0 || vSpan.err != 0 {
+            return stCliWriteError(outBuf, "invalid_take", "override entry requires path and value", "", 1)
+        }
+        var pDec: [256]u8
+        var vDec: [256]u8
+        let pStr = json.UnescapeString(elem.val[pSpan.val.start..pSpan.val.end], pDec[..])
+        let vStr = json.UnescapeString(elem.val[vSpan.val.start..vSpan.val.end], vDec[..])
+        if pStr.err != 0 || vStr.err != 0 {
+            return stCliWriteError(outBuf, "invalid_take", "invalid override string", "", 1)
+        }
+        let need = pStr.val.len + 1 + vStr.val.len
+        guard need <= tmpBuf.len - tmpUsed else {
+            return stCliWriteError(outBuf, "buffer_too_short", "take scratch buffer full", "", 1)
+        }
+        let start = tmpUsed
+        for i in 0..pStr.val.len {
+            tmpBuf[tmpUsed] = pStr.val[i]
+            tmpUsed += 1
+        }
+        tmpBuf[tmpUsed] = stCliByteEq
+        tmpUsed += 1
+        for i in 0..vStr.val.len {
+            tmpBuf[tmpUsed] = vStr.val[i]
+            tmpUsed += 1
+        }
+        setItems[setCount] = tmpBuf[start..tmpUsed].as_str()
+        setCount += 1
+    }
+    // Validate all parsed overrides before mutating session state.
+    var specs: [SessionMaxParams]stage.ParamSpec
+    stCliBuildParamSpecs(&mut specs)
+    var checkOv: stage.ParsedOverride
+    for i in 0..setCount {
+        let err = stage.ParseSetOverride(setItems[i], specs[..], &mut checkOv)
+        if err != stage.OverrideErr.None {
+            return stCliWriteError(outBuf, stCliOverrideErrName(err), "invalid override in take", setItems[i], 1)
+        }
+    }
+    let _cleared = stCliClearOverrides(sess)
+    sess.width = newW
+    sess.height = newH
+    sess.samples = newSpp
+    sess.useSpectral = newSpec
+    if setCount == 0 {
+        var w = json.JsonInit(outBuf.len)
+        json.ObjBegin(&mut w, outBuf)
+        json.Key(&mut w, outBuf, b"ok")
+        json.BoolVal(&mut w, outBuf, true)
+        json.Key(&mut w, outBuf, b"loaded")
+        json.U64Val(&mut w, outBuf, 0)
+        json.Key(&mut w, outBuf, b"dirtyDomain")
+        json.U64Val(&mut w, outBuf, sess.lastDirtyDomain as u64)
+        json.ObjEnd(&mut w, outBuf)
+        return stCliFinishJson(&w, outBuf, true, 0, sess.lastDirtyDomain)
+    }
+    return stCliApplyOverrides(sess, setItems[0..setCount], outBuf)
+}
+
+// Execute a unified Studio CLI command against a live StudioSession.
+// Supported subcommands:
+//   inspect --params --json
+//   set <path=val> [...]
+//   pick --pixel X,Y --json
+//   render [--size WxH] [--samples S] [--spectral] [--set k=v ...] [--output <exr>]
+//   compare [--min-ssim X] [--max-de00-p95 Y] [--max-de00-mean Z] --json
+//   reset
+//   save-take
+//   load-take <json>
+func StudioExecCommand(sess: &mut StudioSession, args: []str, mut outBuf: []mut u8) -> StudioCmdResult uses /fs:rw {
+    stCliEnsureInit(sess)
+    guard args.len > 0 else {
+        return stCliWriteError(outBuf, "missing_command", "expected subcommand", "", 1)
+    }
+    let cmd = args[0]
+    if cmd == "inspect" {
+        return stCliInspectParams(sess, outBuf)
+    }
+    if cmd == "set" {
+        guard args.len >= 2 else {
+            return stCliWriteError(outBuf, "missing_args", "set requires at least one path=value argument", "", 1)
+        }
+        return stCliApplyOverrides(sess, args[1..args.len], outBuf)
+    }
+    if cmd == "reset" {
+        let dirty = stCliClearOverrides(sess)
+        var w = json.JsonInit(outBuf.len)
+        json.ObjBegin(&mut w, outBuf)
+        json.Key(&mut w, outBuf, b"ok")
+        json.BoolVal(&mut w, outBuf, true)
+        json.Key(&mut w, outBuf, b"dirtyDomain")
+        json.U64Val(&mut w, outBuf, dirty as u64)
+        json.ObjEnd(&mut w, outBuf)
+        return stCliFinishJson(&w, outBuf, true, 0, dirty)
+    }
+    if cmd == "pick" {
+        var hasPixel = false
+        var px: usize = 0
+        var py: usize = 0
+        var i: usize = 1
+        while i < args.len {
+            if args[i] == "--pixel" && i + 1 < args.len {
+                let parsed = stCliParsePixel(args[i + 1])
+                guard parsed.has_val else {
+                    return stCliWriteError(outBuf, "syntax", "invalid --pixel X,Y value", args[i + 1], 1)
+                }
+                let (x, y) = parsed.val
+                px = x
+                py = y
+                hasPixel = true
+                i += 2
+            } else if args[i] == "--json" {
+                i += 1
+            } else {
+                return stCliWriteError(outBuf, "unknown_flag", "unexpected argument for pick", args[i], 1)
+            }
+        }
+        guard hasPixel else {
+            return stCliWriteError(outBuf, "missing_args", "pick requires --pixel X,Y", "", 1)
+        }
+        return stCliPick(sess, px, py, outBuf)
+    }
+    if cmd == "render" {
+        var width = sess.width
+        var height = sess.height
+        var samples = sess.samples
+        var spectral = sess.useSpectral
+        var outputPath = ""
+        var inlineSets: [SessionMaxOverrides]str
+        var inlineCount: usize = 0
+        var i: usize = 1
+        while i < args.len {
+            let a = args[i]
+            if a == "--size" && i + 1 < args.len {
+                let sz = stCliParseSize(args[i + 1])
+                guard sz.has_val else {
+                    return stCliWriteError(outBuf, "syntax", "invalid --size WxH value", args[i + 1], 1)
+                }
+                let (rw, rh) = sz.val
+                width = rw
+                height = rh
+                i += 2
+            } else if a == "--samples" && i + 1 < args.len {
+                let spp = stCliParseUsize(args[i + 1])
+                guard spp.has_val && spp.val > 0 else {
+                    return stCliWriteError(outBuf, "syntax", "invalid --samples value", args[i + 1], 1)
+                }
+                samples = spp.val as u32
+                i += 2
+            } else if a == "--spectral" {
+                spectral = true
+                i += 1
+            } else if a == "--rgb" {
+                spectral = false
+                i += 1
+            } else if a == "--set" && i + 1 < args.len {
+                guard inlineCount < SessionMaxOverrides else {
+                    return stCliWriteError(outBuf, "overflow", "too many inline --set overrides", args[i + 1], 1)
+                }
+                inlineSets[inlineCount] = args[i + 1]
+                inlineCount += 1
+                i += 2
+            } else if a == "--output" && i + 1 < args.len {
+                outputPath = args[i + 1]
+                i += 2
+            } else if a == "--json" {
+                i += 1
+            } else {
+                return stCliWriteError(outBuf, "unknown_flag", "unexpected argument for render", a, 1)
+            }
+        }
+        var dirty: u32 = 0
+        if inlineCount > 0 {
+            let setRes = stCliApplyOverrides(sess, inlineSets[0..inlineCount], outBuf)
+            if !setRes.ok {
+                return setRes
+            }
+            dirty = setRes.dirtyDomain
+        }
+        return stCliRender(sess, width, height, samples, spectral, outputPath, dirty, outBuf)
+    }
+    if cmd == "compare" {
+        var thresh = imageqa.DefaultQaThresholds()
+        var i: usize = 1
+        while i < args.len {
+            let a = args[i]
+            if a == "--min-ssim" && i + 1 < args.len {
+                let v = stCliParseF64(args[i + 1])
+                guard v.has_val else {
+                    return stCliWriteError(outBuf, "syntax", "invalid --min-ssim value", args[i + 1], 1)
+                }
+                thresh.minSsim = v.val
+                i += 2
+            } else if a == "--max-de00-p95" && i + 1 < args.len {
+                let v = stCliParseF64(args[i + 1])
+                guard v.has_val else {
+                    return stCliWriteError(outBuf, "syntax", "invalid --max-de00-p95 value", args[i + 1], 1)
+                }
+                thresh.maxDe00P95 = v.val
+                i += 2
+            } else if a == "--max-de00-mean" && i + 1 < args.len {
+                let v = stCliParseF64(args[i + 1])
+                guard v.has_val else {
+                    return stCliWriteError(outBuf, "syntax", "invalid --max-de00-mean value", args[i + 1], 1)
+                }
+                thresh.maxDe00Mean = v.val
+                i += 2
+            } else if a == "--json" {
+                i += 1
+            } else {
+                return stCliWriteError(outBuf, "unknown_flag", "unexpected argument for compare", a, 1)
+            }
+        }
+        return stCliCompare(sess, thresh, outBuf)
+    }
+    if cmd == "save-take" {
+        let lenOpt = StudioSaveTakeJson(sess, outBuf)
+        guard lenOpt.has_val else {
+            return stCliWriteError(outBuf, "buffer_too_short", "output buffer too small for take JSON", "", 2)
+        }
+        return StudioCmdResult.{ ok: true, exitCode: 0, outLen: lenOpt.val, dirtyDomain: 0 }
+    }
+    if cmd == "load-take" {
+        guard args.len >= 2 else {
+            return stCliWriteError(outBuf, "missing_args", "load-take requires JSON argument", "", 1)
+        }
+        return StudioLoadTakeJson(sess, args[1].bytes(), outBuf)
+    }
+    return stCliWriteError(outBuf, "unknown_command", "unknown studio command", cmd, 1)
+}

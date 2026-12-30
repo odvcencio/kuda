@@ -1,0 +1,365 @@
+// GPU Vulkan compute path-tracer runner and exact CPU reference tracer.
+//
+// Scene buffer layout (std430, packed as flat []vec4 with 16-byte stride):
+//   [0]  camPos.xyz, tanHalfFovY
+//   [1]  camForward.xyz, aspect
+//   [2]  camRight.xyz, width
+//   [3]  camUp.xyz, height
+//   [4]  groundY, groundRoughness, groundMetallic, samples
+//   [5]  groundAlbedoA.xyz, sphereCount
+//   [6]  groundAlbedoB.xyz, lightRadius
+//   [7]  lightPos.xyz, lightIntensity
+//   [8]  lightColor.xyz, 0.0
+//   [9]  skyTop.xyz, 0.0
+//   [10] skyBottom.xyz, 0.0
+//   Per sphere i at base = 11 + i * 3:
+//   [base + 0] center.xyz, radius
+//   [base + 1] albedo.xyz, metallic
+//   [base + 2] emission.xyz, roughness
+//
+// GpuTraceDispatch performs a single coarse /gpu submission per batch (KD7001).
+pkg x.studio
+
+import std.math as smath
+
+const (
+    GpuSceneHeaderVec4s: usize = 11
+    GpuSceneSphereVec4s: usize = 3
+    GpuSceneVec4Bytes: usize = 16
+    GpuTracePi: f32 = 3.14159265f32
+    GpuTraceFar: f32 = 10000.0f32
+    GpuTraceEps: f32 = 0.001f32
+    GpuTraceBias: f32 = 0.003f32
+)
+
+struct GpuSphere {
+    center: [3]f32,
+    radius: f32,
+    albedo: [3]f32,
+    metallic: f32,
+    roughness: f32,
+    emission: [3]f32,
+}
+
+struct GpuSceneDesc {
+    camPos: [3]f32,
+    camForward: [3]f32,
+    camRight: [3]f32,
+    camUp: [3]f32,
+    fovYDeg: f32,
+    width: u32,
+    height: u32,
+    samples: u32,
+    groundY: f32,
+    groundAlbedoA: [3]f32,
+    groundAlbedoB: [3]f32,
+    groundMetallic: f32,
+    groundRoughness: f32,
+    lightPos: [3]f32,
+    lightRadius: f32,
+    lightColor: [3]f32,
+    lightIntensity: f32,
+    skyTop: [3]f32,
+    skyBottom: [3]f32,
+    spheres: []GpuSphere,
+}
+
+@assert_fact(allocates == none)
+func gtPutF32Le(mut dst: []mut u8, off: usize, v: f32) {
+    let bits = math.f32_bits(v)
+    dst[off] = (bits & 0xffu32) as u8
+    dst[off + 1] = ((bits >> 8u32) & 0xffu32) as u8
+    dst[off + 2] = ((bits >> 16u32) & 0xffu32) as u8
+    dst[off + 3] = ((bits >> 24u32) & 0xffu32) as u8
+}
+
+@assert_fact(allocates == none)
+func gtPutVec4Le(mut dst: []mut u8, slot: usize, x: f32, y: f32, z: f32, w: f32) {
+    let off = slot * GpuSceneVec4Bytes
+    gtPutF32Le(dst, off, x)
+    gtPutF32Le(dst, off + 4, y)
+    gtPutF32Le(dst, off + 8, z)
+    gtPutF32Le(dst, off + 12, w)
+}
+
+@assert_fact(allocates == none)
+func gtTanHalfFov(fovYDeg: f32) -> f32 {
+    let halfRad = (fovYDeg as f64) * 0.5 * (3.141592653589793 / 180.0)
+    return (smath.SinF64(halfRad) / smath.CosF64(halfRad)) as f32
+}
+
+// Pack GpuSceneDesc into a std430-aligned []vec4 buffer.
+// Returns total bytes written, or 0 if out is too small or scene dims are invalid.
+@assert_fact(allocates == none)
+func PackGpuSceneBuf(scene: &GpuSceneDesc, mut out: []mut u8) -> usize {
+    guard scene.width > 0 && scene.height > 0 else {
+        return 0
+    }
+    let slots = GpuSceneHeaderVec4s + scene.spheres.len * GpuSceneSphereVec4s
+    let totalBytes = slots * GpuSceneVec4Bytes
+    guard out.len >= totalBytes else {
+        return 0
+    }
+    let tanHalf = gtTanHalfFov(scene.fovYDeg)
+    let wF = scene.width as f32
+    let hF = scene.height as f32
+    let aspect = wF / hF
+    let sCount = scene.spheres.len as f32
+    let samplesF = if scene.samples > 0 {
+        scene.samples as f32
+    } else {
+        1.0f32
+    }
+    gtPutVec4Le(out, 0, scene.camPos[0], scene.camPos[1], scene.camPos[2], tanHalf)
+    gtPutVec4Le(out, 1, scene.camForward[0], scene.camForward[1], scene.camForward[2], aspect)
+    gtPutVec4Le(out, 2, scene.camRight[0], scene.camRight[1], scene.camRight[2], wF)
+    gtPutVec4Le(out, 3, scene.camUp[0], scene.camUp[1], scene.camUp[2], hF)
+    gtPutVec4Le(out, 4, scene.groundY, scene.groundRoughness, scene.groundMetallic, samplesF)
+    gtPutVec4Le(out, 5, scene.groundAlbedoA[0], scene.groundAlbedoA[1], scene.groundAlbedoA[2], sCount)
+    gtPutVec4Le(out, 6, scene.groundAlbedoB[0], scene.groundAlbedoB[1], scene.groundAlbedoB[2], scene.lightRadius)
+    gtPutVec4Le(out, 7, scene.lightPos[0], scene.lightPos[1], scene.lightPos[2], scene.lightIntensity)
+    gtPutVec4Le(out, 8, scene.lightColor[0], scene.lightColor[1], scene.lightColor[2], 0.0f32)
+    gtPutVec4Le(out, 9, scene.skyTop[0], scene.skyTop[1], scene.skyTop[2], 0.0f32)
+    gtPutVec4Le(out, 10, scene.skyBottom[0], scene.skyBottom[1], scene.skyBottom[2], 0.0f32)
+    for i in 0..scene.spheres.len {
+        let sp = scene.spheres[i]
+        let base = GpuSceneHeaderVec4s + i * GpuSceneSphereVec4s
+        gtPutVec4Le(out, base, sp.center[0], sp.center[1], sp.center[2], sp.radius)
+        gtPutVec4Le(out, base + 1, sp.albedo[0], sp.albedo[1], sp.albedo[2], sp.metallic)
+        gtPutVec4Le(out, base + 2, sp.emission[0], sp.emission[1], sp.emission[2], sp.roughness)
+    }
+    return totalBytes
+}
+
+// Single coarse Vulkan compute submission writing RGBA32F pixels (16 bytes/pixel).
+func GpuTraceDispatch(spv: []u8, sceneBuf: []u8, width: usize, height: usize, groups: usize, workgroupSize: usize, repeats: usize, mut filmRgba32f: []mut u8) -> i32 uses /gpu:rw {
+    guard width > 0 && height > 0 else {
+        return 1
+    }
+    let filmBytes = width * height * GpuSceneVec4Bytes
+    guard filmRgba32f.len >= filmBytes else {
+        return 1
+    }
+    guard sceneBuf.len >= GpuSceneHeaderVec4s * GpuSceneVec4Bytes else {
+        return 1
+    }
+    let inputs: [1][]u8 = [sceneBuf]
+    let strides: [2]usize = [GpuSceneVec4Bytes, GpuSceneVec4Bytes]
+    return gpu.dispatch_spirv(spv, "traceMain", inputs[..], filmRgba32f[0..filmBytes], strides[..], groups, workgroupSize, repeats)
+}
+
+@assert_fact(allocates == none)
+func gtV3Add(a: [3]f32, b: [3]f32) -> [3]f32 {
+    return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+@assert_fact(allocates == none)
+func gtV3Sub(a: [3]f32, b: [3]f32) -> [3]f32 {
+    return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+@assert_fact(allocates == none)
+func gtV3Mul(a: [3]f32, b: [3]f32) -> [3]f32 {
+    return [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
+}
+
+@assert_fact(allocates == none)
+func gtV3Scale(a: [3]f32, s: f32) -> [3]f32 {
+    return [a[0] * s, a[1] * s, a[2] * s]
+}
+
+@assert_fact(allocates == none)
+func gtV3Dot(a: [3]f32, b: [3]f32) -> f32 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+@assert_fact(allocates == none)
+func gtV3Norm(a: [3]f32) -> [3]f32 {
+    let l = math.sqrt(gtV3Dot(a, a) as f64) as f32
+    if l <= 0.0f32 {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    return [a[0] / l, a[1] / l, a[2] / l]
+}
+
+@assert_fact(allocates == none)
+func gtClampF32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+@assert_fact(allocates == none)
+func gtV3Mix(a: [3]f32, b: [3]f32, t: f32) -> [3]f32 {
+    let inv = 1.0f32 - t
+    return [a[0] * inv + b[0] * t, a[1] * inv + b[1] * t, a[2] * inv + b[2] * t]
+}
+
+@assert_fact(allocates == none)
+func gtSkyColor(skyBottom: [3]f32, skyTop: [3]f32, dir: [3]f32) -> [3]f32 {
+    let t = gtClampF32(dir[1] * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
+    return gtV3Mix(skyBottom, skyTop, t)
+}
+
+@assert_fact(allocates == none)
+func gtCheckerAlbedo(scene: &GpuSceneDesc, p: [3]f32) -> [3]f32 {
+    let fx = math.floor(p[0] as f64) as f32
+    let fz = math.floor(p[2] as f64) as f32
+    let sum = fx + fz
+    let parity = sum - 2.0f32 * (math.floor((sum * 0.5f32) as f64) as f32)
+    if parity < 0.5f32 {
+        return scene.groundAlbedoA
+    }
+    return scene.groundAlbedoB
+}
+
+@assert_fact(allocates == none)
+func gtIntersectScene(scene: &GpuSceneDesc, ro: [3]f32, rd: [3]f32) -> (f32, u32, usize) {
+    var bestT = GpuTraceFar
+    var hitKind: u32 = 0
+    var hitIdx: usize = 0
+    if (math.abs(rd[1] as f64) as f32) > 0.0001f32 {
+        let tg = (scene.groundY - ro[1]) / rd[1]
+        if tg > GpuTraceEps && tg < bestT {
+            bestT = tg
+            hitKind = 1
+        }
+    }
+    for si in 0..scene.spheres.len {
+        let sp = scene.spheres[si]
+        let oc = gtV3Sub(ro, sp.center)
+        let b = gtV3Dot(oc, rd)
+        let cc = gtV3Dot(oc, oc) - sp.radius * sp.radius
+        let disc = b * b - cc
+        if disc > 0.0f32 {
+            let t = -b - (math.sqrt(disc as f64) as f32)
+            if t > GpuTraceEps && t < bestT {
+                bestT = t
+                hitKind = 2
+                hitIdx = si
+            }
+        }
+    }
+    return (bestT, hitKind, hitIdx)
+}
+
+@assert_fact(allocates == none)
+func gtShadowFactor(scene: &GpuSceneDesc, sRo: [3]f32, lDir: [3]f32, lDist: f32) -> f32 {
+    var vis = 1.0f32
+    for si in 0..scene.spheres.len {
+        let sp = scene.spheres[si]
+        let oc = gtV3Sub(sRo, sp.center)
+        let b = gtV3Dot(oc, lDir)
+        let cc = gtV3Dot(oc, oc) - sp.radius * sp.radius
+        let disc = b * b - cc
+        if disc > 0.0f32 {
+            let t = -b - (math.sqrt(disc as f64) as f32)
+            if t > GpuTraceEps && t < lDist {
+                vis = 0.0f32
+            }
+        }
+    }
+    return vis
+}
+
+@assert_fact(allocates == none)
+func gtShadeDirect(scene: &GpuSceneDesc, hp: [3]f32, hn: [3]f32, v: [3]f32, albedo: [3]f32, metal: f32, rough: f32, emit: [3]f32) -> [3]f32 {
+    let lVec = gtV3Sub(scene.lightPos, hp)
+    let lDist2 = gtV3Dot(lVec, lVec)
+    let lDist = math.sqrt(lDist2 as f64) as f32
+    let lDir = gtV3Scale(lVec, 1.0f32 / lDist)
+    let sRo = gtV3Add(hp, gtV3Scale(hn, GpuTraceBias))
+    let vis = gtShadowFactor(scene, sRo, lDir, lDist)
+    let ndl = gtClampF32(gtV3Dot(hn, lDir), 0.0f32, 1.0f32)
+    let ndv = gtClampF32(gtV3Dot(hn, v), 0.001f32, 1.0f32)
+    let hVec = gtV3Norm(gtV3Add(lDir, v))
+    let ndh = gtClampF32(gtV3Dot(hn, hVec), 0.0f32, 1.0f32)
+    let vdh = gtClampF32(gtV3Dot(v, hVec), 0.0f32, 1.0f32)
+    let r = gtClampF32(rough, 0.05f32, 1.0f32)
+    let a = r * r
+    let a2 = a * a
+    let dDen = ndh * ndh * (a2 - 1.0f32) + 1.0f32
+    let ndf = a2 / (GpuTracePi * dDen * dDen + 0.0001f32)
+    let om = 1.0f32 - vdh
+    let om2 = om * om
+    let om5 = om2 * om2 * om
+    let f0 = gtV3Mix([0.04f32, 0.04f32, 0.04f32], albedo, metal)
+    let fres = gtV3Add(f0, gtV3Mul(gtV3Sub([1.0f32, 1.0f32, 1.0f32], f0), [om5, om5, om5]))
+    let specDen = 4.0f32 * ndv * ndl + 0.05f32
+    let spec = gtV3Scale(fres, ndf / specDen)
+    let diff = gtV3Scale(albedo, (1.0f32 - metal) / GpuTracePi)
+    let rad = gtV3Scale(scene.lightColor, scene.lightIntensity / (lDist2 + 1.0f32) * vis * ndl)
+    let direct = gtV3Mul(gtV3Add(diff, spec), rad)
+    let amb = gtV3Mul(albedo, gtV3Scale(scene.skyTop, 0.2f32))
+    return gtV3Add(gtV3Add(direct, amb), emit)
+}
+
+// Exact CPU reference matching the Selena SPIR-V traceMain compute shader:
+// 2-bounce ray-sphere + checkerboard ground plane + shadow ray + GGX/diffuse + emission.
+@assert_fact(allocates == none)
+func CpuReferenceTrace(scene: &GpuSceneDesc, width: usize, height: usize, mut filmRgba32f: []mut u8) {
+    guard width > 0 && height > 0 && filmRgba32f.len >= width * height * GpuSceneVec4Bytes else {
+        return
+    }
+    let tanHalf = gtTanHalfFov(scene.fovYDeg)
+    let wF = width as f32
+    let hF = height as f32
+    let aspect = wF / hF
+    for py in 0..height {
+        for px in 0..width {
+            let u = ((px as f32) + 0.5f32) / wF * 2.0f32 - 1.0f32
+            let v = 1.0f32 - ((py as f32) + 0.5f32) / hF * 2.0f32
+            let rx = gtV3Scale(scene.camRight, u * aspect * tanHalf)
+            let ry = gtV3Scale(scene.camUp, v * tanHalf)
+            var ro = scene.camPos
+            var rd = gtV3Norm(gtV3Add(gtV3Add(scene.camForward, rx), ry))
+            var accum: [3]f32 = [0.0f32, 0.0f32, 0.0f32]
+            var thru: [3]f32 = [1.0f32, 1.0f32, 1.0f32]
+            var alive: u32 = 1
+            for _bounce in 0..2 {
+                if alive != 0 {
+                    let (bestT, hitKind, hitIdx) = gtIntersectScene(scene, ro, rd)
+                    if hitKind == 0 {
+                        let sky = gtSkyColor(scene.skyBottom, scene.skyTop, rd)
+                        accum = gtV3Add(accum, gtV3Mul(thru, sky))
+                        alive = 0
+                    } else {
+                        let hp = gtV3Add(ro, gtV3Scale(rd, bestT))
+                        var hn: [3]f32 = [0.0f32, 1.0f32, 0.0f32]
+                        var albedo = gtCheckerAlbedo(scene, hp)
+                        var metal = scene.groundMetallic
+                        var rough = scene.groundRoughness
+                        var emit: [3]f32 = [0.0f32, 0.0f32, 0.0f32]
+                        if hitKind == 2 {
+                            let sp = scene.spheres[hitIdx]
+                            hn = gtV3Norm(gtV3Sub(hp, sp.center))
+                            albedo = sp.albedo
+                            metal = sp.metallic
+                            rough = sp.roughness
+                            emit = sp.emission
+                        }
+                        let viewDir = gtV3Scale(rd, -1.0f32)
+                        let col = gtShadeDirect(scene, hp, hn, viewDir, albedo, metal, rough, emit)
+                        accum = gtV3Add(accum, gtV3Mul(thru, col))
+                        let ndvR = gtClampF32(gtV3Dot(hn, viewDir), 0.0f32, 1.0f32)
+                        let omR = 1.0f32 - ndvR
+                        let omR2 = omR * omR
+                        let omR5 = omR2 * omR2 * omR
+                        let f0R = gtV3Mix([0.04f32, 0.04f32, 0.04f32], albedo, metal)
+                        let fresR = gtV3Add(f0R, gtV3Mul(gtV3Sub([1.0f32, 1.0f32, 1.0f32], f0R), [omR5, omR5, omR5]))
+                        let reflWeight = gtV3Scale(fresR, 1.0f32 - rough * 0.65f32)
+                        thru = gtV3Mul(thru, reflWeight)
+                        ro = gtV3Add(hp, gtV3Scale(hn, GpuTraceBias))
+                        rd = gtV3Norm(gtV3Sub(rd, gtV3Scale(hn, 2.0f32 * gtV3Dot(rd, hn))))
+                    }
+                }
+            }
+            let slot = py * width + px
+            gtPutVec4Le(filmRgba32f, slot, accum[0], accum[1], accum[2], 1.0f32)
+        }
+    }
+}

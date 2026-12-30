@@ -1,0 +1,223 @@
+#!/usr/bin/env -S kuda run
+
+// End-to-end verification suite for Wave 3-4 interchange:
+//   - x/studio/mtlx.kd : MaterialX 1.39 XML <-> OpenPBR 1.1.1 (all 24 recipes)
+//   - x/studio/usda.kd : OpenUSD ASCII (#usda 1.0) <-> std.stage + Flatten
+//
+// Stages a temporary project with the real source files under an ordinary
+// `kuda build` so @assert_fact(allocates == none) and borrow checking are
+// enforced, executes the compiled binary, and cleans up all temporary files.
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [1048576]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var root: str
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used, "path pool full")
+    for i in 0..a.len {
+        pool[start + i] = a[i]
+    }
+    for i in 0..b.len {
+        pool[start + a.len + i] = b[i]
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 180000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func outText() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func replaceAll(src: []u8, oldStr: str, newStr: str, mut dst: []mut u8) -> usize {
+    let oldBytes = oldStr.bytes()
+    let newBytes = newStr.bytes()
+    var i: usize
+    var j: usize
+    while i < src.len {
+        if i + oldBytes.len <= src.len {
+            var matched = true
+            for k in 0..oldBytes.len {
+                if src[i + k] != oldBytes[k] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                for k in 0..newBytes.len {
+                    dst[j] = newBytes[k]
+                    j += 1
+                }
+                i += oldBytes.len
+                continue
+            }
+        }
+        dst[j] = src[i]
+        i += 1
+        j += 1
+    }
+    return j
+}
+
+func copyTransform(srcPath: str, dstPath: str, oldA: str, newA: str, oldB: str, newB: str, oldC: str, newC: str) -> bool uses /fs:rw {
+    arena a(524288) {
+        let data = fs.read_file(a, srcPath)
+        if data.err != 0 {
+            println("FAIL: read {srcPath}: errno {data.err}")
+            return false
+        }
+        var buf1: [262144]u8
+        var buf2: [262144]u8
+        let n1 = replaceAll(data.val, oldA, newA, buf1[..])
+        var cur = buf1[0..n1]
+        if oldB.len > 0 {
+            let n2 = replaceAll(cur, oldB, newB, buf2[..])
+            cur = buf2[0..n2]
+        }
+        if oldC.len > 0 {
+            var buf3: [262144]u8
+            let n3 = replaceAll(cur, oldC, newC, buf3[..])
+            let w = fs.write_file(dstPath, buf3[0..n3])
+            if w.err != 0 || w.val != n3 {
+                println("FAIL: write {dstPath}: errno {w.err}")
+                return false
+            }
+            return true
+        }
+        let w = fs.write_file(dstPath, cur)
+        if w.err != 0 || w.val != cur.len {
+            println("FAIL: write {dstPath}: errno {w.err}")
+            return false
+        }
+    }
+    return true
+}
+
+func writeText(path: str, text: str) -> bool uses /fs:rw {
+    let w = fs.write_file(path, text.bytes())
+    if w.err != 0 || w.val != text.len {
+        println("FAIL: write {path}: errno {w.err}")
+        return false
+    }
+    return true
+}
+
+func cleanupTemp(dir: str) uses /fs:rw {
+    let selNames: [10]str = ["/proj/sel/strand.kd", "/proj/sel/subdivision.kd", "/proj/sel/fields.kd", "/proj/sel/ray.kd", "/proj/sel/bvh.kd", "/proj/sel/bvh_query.kd", "/proj/sel/ggx.kd", "/proj/sel/fiber.kd", "/proj/sel/sampling.kd", "/proj/sel/openpbr.kd"]
+    for i in 0..10 {
+        fs.unlink(cat(dir, selNames[i]))
+    }
+    fs.unlink(cat(dir, "/interchange_runner"))
+    fs.unlink(cat(dir, "/proj/studio/mtlx.kd"))
+    fs.unlink(cat(dir, "/proj/studio/usda.kd"))
+    fs.unlink(cat(dir, "/proj/stage/stage_time.kd"))
+    fs.unlink(cat(dir, "/proj/stage/stage.kd"))
+    fs.unlink(cat(dir, "/proj/main.kd"))
+    fs.unlink(cat(dir, "/proj/kuda.toml"))
+    fs.rmdir(cat(dir, "/proj/sel"))
+    fs.rmdir(cat(dir, "/proj/studio"))
+    fs.rmdir(cat(dir, "/proj/stage"))
+    fs.rmdir(cat(dir, "/proj"))
+    fs.rmdir(dir)
+}
+
+func runnerPartA() -> str {
+    return "pkg main\n\nimport (\n    interchangetest.sel\n    interchangetest.stage\n    interchangetest.studio\n)\n\nfunc trackErr(maxErr: &mut f64, a: f64, b: f64) {\n    let e = math.abs(a - b)\n    if e > *maxErr {\n        *maxErr = e\n    }\n}\n\nfunc trackVecErr(maxErr: &mut f64, a: sel.Vec3, b: sel.Vec3) {\n    trackErr(maxErr, a.x, b.x)\n    trackErr(maxErr, a.y, b.y)\n    trackErr(maxErr, a.z, b.z)\n}\n\nfunc compareOpenPBR(a: &sel.OpenPBRParams, b: &sel.OpenPBRParams) -> (f64, bool) {\n    var maxErr = 0.0\n    trackErr(&mut maxErr, a.baseWeight, b.baseWeight)\n    trackVecErr(&mut maxErr, a.baseColor, b.baseColor)\n    trackErr(&mut maxErr, a.baseDiffuseRoughness, b.baseDiffuseRoughness)\n    trackErr(&mut maxErr, a.baseMetalness, b.baseMetalness)\n    trackErr(&mut maxErr, a.specularWeight, b.specularWeight)\n    trackVecErr(&mut maxErr, a.specularColor, b.specularColor)\n    trackErr(&mut maxErr, a.specularRoughness, b.specularRoughness)\n    trackErr(&mut maxErr, a.specularRoughnessAnisotropy, b.specularRoughnessAnisotropy)\n    trackErr(&mut maxErr, a.specularIor, b.specularIor)\n    trackVecErr(&mut maxErr, a.specularEdgeTint, b.specularEdgeTint)\n    trackErr(&mut maxErr, a.transmissionWeight, b.transmissionWeight)\n    trackVecErr(&mut maxErr, a.transmissionColor, b.transmissionColor)\n    trackErr(&mut maxErr, a.transmissionDepth, b.transmissionDepth)\n    trackVecErr(&mut maxErr, a.transmissionScatter, b.transmissionScatter)\n    trackErr(&mut maxErr, a.transmissionScatterAnisotropy, b.transmissionScatterAnisotropy)\n    trackErr(&mut maxErr, a.transmissionDispersionScale, b.transmissionDispersionScale)\n    trackErr(&mut maxErr, a.transmissionDispersionAbbeNumber, b.transmissionDispersionAbbeNumber)\n    trackErr(&mut maxErr, a.subsurfaceWeight, b.subsurfaceWeight)\n    trackVecErr(&mut maxErr, a.subsurfaceColor, b.subsurfaceColor)\n    trackErr(&mut maxErr, a.subsurfaceRadius, b.subsurfaceRadius)\n    trackVecErr(&mut maxErr, a.subsurfaceRadiusScale, b.subsurfaceRadiusScale)\n    trackErr(&mut maxErr, a.subsurfaceScatterAnisotropy, b.subsurfaceScatterAnisotropy)\n    trackErr(&mut maxErr, a.coatWeight, b.coatWeight)\n    trackVecErr(&mut maxErr, a.coatColor, b.coatColor)\n    trackErr(&mut maxErr, a.coatRoughness, b.coatRoughness)\n    trackErr(&mut maxErr, a.coatRoughnessAnisotropy, b.coatRoughnessAnisotropy)\n    trackErr(&mut maxErr, a.coatIor, b.coatIor)\n    trackErr(&mut maxErr, a.coatDarkening, b.coatDarkening)\n    trackErr(&mut maxErr, a.fuzzWeight, b.fuzzWeight)\n    trackVecErr(&mut maxErr, a.fuzzColor, b.fuzzColor)\n    trackErr(&mut maxErr, a.fuzzRoughness, b.fuzzRoughness)\n    trackErr(&mut maxErr, a.thinFilmWeight, b.thinFilmWeight)\n    trackErr(&mut maxErr, a.thinFilmThickness, b.thinFilmThickness)\n    trackErr(&mut maxErr, a.thinFilmIor, b.thinFilmIor)\n    trackErr(&mut maxErr, a.emissionLuminance, b.emissionLuminance)\n    trackVecErr(&mut maxErr, a.emissionColor, b.emissionColor)\n    trackErr(&mut maxErr, a.geometryOpacity, b.geometryOpacity)\n    return (maxErr, a.geometryThinWalled == b.geometryThinWalled)\n}\n\n"
+}
+
+func runnerPartB() -> str {
+    return "func testMtlxRecipes() -> bool uses /io/stdout:wo {\n    let count = sel.RecipeCount()\n    guard count == 24 else {\n        println(\"FAIL expected 24 recipes, got {}\", count)\n        return false\n    }\n    var xmlBuf: [16384]u8\n    var nameBuf: [256]u8\n    var nameLen: usize\n    var globalMax = 0.0\n    var totalBytes: usize\n    for i in 0..count {\n        let rec = sel.RecipeAt(i)\n        let expRes = studio.MtlxExportOpenPBR(rec.slug, &rec.params, xmlBuf[..])\n        match expRes {\n            Result.Ok(n) => {\n                totalBytes += n\n                var imported: sel.OpenPBRParams\n                let impRes = studio.MtlxImportOpenPBR(xmlBuf[0..n], nameBuf[..], &mut nameLen, &mut imported)\n                match impRes {\n                    Result.Ok => {\n                        let gotName = nameBuf[0..nameLen].as_str()\n                        guard gotName == rec.slug else {\n                            println(\"FAIL recipe {} name mismatch: got '{}' want '{}'\", i, gotName, rec.slug)\n                            return false\n                        }\n                        let (err, boolOk) = compareOpenPBR(&rec.params, &imported)\n                        if err > globalMax {\n                            globalMax = err\n                        }\n                        guard boolOk && err < 1.0e-5 else {\n                            println(\"FAIL recipe {} ({}): maxErr={} boolOk={}\", i, rec.slug, err, boolOk)\n                            return false\n                        }\n                    },\n                    _ => {\n                        println(\"FAIL recipe {} ({}) import err\", i, rec.slug)\n                        return false\n                    },\n                }\n            },\n            _ => {\n                println(\"FAIL recipe {} ({}) export err\", i, rec.slug)\n                return false\n            },\n        }\n    }\n    println(\"PASS MaterialX 1.39 round-trip: {}/24 OpenPBR recipes (38 fields each), totalXml={}B maxErr={}\", count, totalBytes, globalMax)\n    // Extra round-trip: XML escaping in name + thin-walled + emission + dispersion + anisotropy.\n    var custom = sel.DefaultOpenPBR()\n    custom.baseColor = sel.Vec3.{ x: 0.1234567, y: 0.6543219, z: 0.9991112 }\n    custom.specularRoughnessAnisotropy = -0.73\n    custom.transmissionWeight = 0.85\n    custom.transmissionScatter = sel.Vec3.{ x: 0.2, y: 0.4, z: 0.6 }\n    custom.transmissionScatterAnisotropy = 0.35\n    custom.transmissionDispersionScale = 0.8\n    custom.transmissionDispersionAbbeNumber = 42.5\n    custom.subsurfaceRadiusScale = sel.Vec3.{ x: 1.0, y: 0.45, z: 0.15 }\n    custom.subsurfaceScatterAnisotropy = -0.25\n    custom.coatRoughnessAnisotropy = 0.4\n    custom.emissionLuminance = 12.5\n    custom.emissionColor = sel.Vec3.{ x: 1.0, y: 0.82, z: 0.61 }\n    custom.geometryOpacity = 0.77\n    custom.geometryThinWalled = true\n    let trickyName = \"coat&film<1>\\\"test'\"\n    let expCustom = studio.MtlxExportOpenPBR(trickyName, &custom, xmlBuf[..])\n    var cLen: usize\n    match expCustom {\n        Result.Ok(n) => { cLen = n },\n        _ => {\n            println(\"FAIL custom MtlxExportOpenPBR\")\n            return false\n        },\n    }\n    var customOut: sel.OpenPBRParams\n    let impCustom = studio.MtlxImportOpenPBR(xmlBuf[0..cLen], nameBuf[..], &mut nameLen, &mut customOut)\n    var impCustomOk = false\n    match impCustom {\n        Result.Ok => { impCustomOk = true },\n        _ => {},\n    }\n    guard impCustomOk else {\n        println(\"FAIL custom MtlxImportOpenPBR\")\n        return false\n    }\n    let (cErr, cBool) = compareOpenPBR(&custom, &customOut)\n    guard nameBuf[0..nameLen].as_str() == trickyName && cBool && cErr < 1.0e-5 else {\n        println(\"FAIL custom escaped MaterialX round-trip: name='{}' err={} bool={}\", nameBuf[0..nameLen].as_str(), cErr, cBool)\n        return false\n    }\n    // Hand-written MaterialX 1.39 with reordered attrs, single quotes, comments & entity ref.\n    let handXml = \"<?xml version='1.0' encoding='UTF-8'?>\\n<!-- comment -->\\n<materialx version='1.39' colorspace='lin_rec709'>\\n  <surfacematerial type='material' name='HandMat'>\\n    <input nodename='SR_HandMat' type='surfaceshader' name='surfaceshader'/>\\n  </surfacematerial>\\n  <open_pbr_surface type='surfaceshader' name='SR_HandMat'>\\n    <input value='0.2&#x2c; 0.4, 0.6' type='color3' name='base_color'/>\\n    <input type='boolean' value='true' name='geometry_thin_walled'></input>\\n  </open_pbr_surface>\\n</materialx>\\n\"\n    var handOut: sel.OpenPBRParams\n    let handRes = studio.MtlxImportOpenPBR(handXml.bytes(), nameBuf[..], &mut nameLen, &mut handOut)\n    var handOk = false\n    match handRes {\n        Result.Ok => { handOk = true },\n        _ => {},\n    }\n    guard handOk else {\n        println(\"FAIL hand-written MaterialX import\")\n        return false\n    }\n    guard nameBuf[0..nameLen].as_str() == \"HandMat\" && handOut.geometryThinWalled && math.abs(handOut.baseColor.x - 0.2) < 1.0e-6 && math.abs(handOut.baseColor.y - 0.4) < 1.0e-6 && math.abs(handOut.baseColor.z - 0.6) < 1.0e-6 else {\n        println(\"FAIL hand-written MaterialX values mismatch\")\n        return false\n    }\n    println(\"PASS MaterialX 1.39 XML escaping, thin-walled, reordered attrs, comments & entity refs\")\n    return true\n}\n\n"
+}
+
+func runnerPartC() -> str {
+    return "func mtlxErrIs(r: void ! studio.MtlxErr, want: studio.MtlxErr) -> bool {\n    return match r {\n        Result.Ok => false,\n        studio.MtlxErr.ShortBuffer => want == studio.MtlxErr.ShortBuffer,\n        studio.MtlxErr.MalformedXml => want == studio.MtlxErr.MalformedXml,\n        studio.MtlxErr.BadVersion => want == studio.MtlxErr.BadVersion,\n        studio.MtlxErr.MissingNode => want == studio.MtlxErr.MissingNode,\n        studio.MtlxErr.BadValue => want == studio.MtlxErr.BadValue,\n        studio.MtlxErr.UnknownInput => want == studio.MtlxErr.UnknownInput,\n    }\n}\n\nfunc usdaErrIs(r: void ! studio.UsdaErr, want: studio.UsdaErr) -> bool {\n    return match r {\n        Result.Ok => false,\n        studio.UsdaErr.ShortBuffer => want == studio.UsdaErr.ShortBuffer,\n        studio.UsdaErr.BadHeader => want == studio.UsdaErr.BadHeader,\n        studio.UsdaErr.Syntax => want == studio.UsdaErr.Syntax,\n        studio.UsdaErr.BadType => want == studio.UsdaErr.BadType,\n        studio.UsdaErr.BadValue => want == studio.UsdaErr.BadValue,\n        studio.UsdaErr.Overflow => want == studio.UsdaErr.Overflow,\n    }\n}\n\nfunc testNegativeCases() -> bool uses /io/stdout:wo {\n    var nameBuf: [256]u8\n    var nameLen: usize\n    var p: sel.OpenPBRParams\n    // MaterialX negative cases\n    guard mtlxErrIs(studio.MtlxImportOpenPBR(b\"<materialx version=\\\"1.39\\\"><open_pbr_surface name=\\\"SR_X\\\" type=\\\"surfaceshader\\\"></materialx>\", nameBuf[..], &mut nameLen, &mut p), studio.MtlxErr.MalformedXml) else {\n        println(\"FAIL expected MalformedXml\")\n        return false\n    }\n    guard mtlxErrIs(studio.MtlxImportOpenPBR(b\"<materialx version=\\\"1.38\\\"><open_pbr_surface name=\\\"SR_X\\\" type=\\\"surfaceshader\\\"/></materialx>\", nameBuf[..], &mut nameLen, &mut p), studio.MtlxErr.BadVersion) else {\n        println(\"FAIL expected BadVersion\")\n        return false\n    }\n    guard mtlxErrIs(studio.MtlxImportOpenPBR(b\"<materialx version=\\\"1.39\\\"><standard_surface name=\\\"SR_X\\\" type=\\\"surfaceshader\\\"/></materialx>\", nameBuf[..], &mut nameLen, &mut p), studio.MtlxErr.MissingNode) else {\n        println(\"FAIL expected MissingNode\")\n        return false\n    }\n    guard mtlxErrIs(studio.MtlxImportOpenPBR(b\"<materialx version=\\\"1.39\\\"><open_pbr_surface name=\\\"SR_X\\\" type=\\\"surfaceshader\\\"><input name=\\\"base_weight\\\" type=\\\"float\\\" value=\\\"not_a_float\\\"/></open_pbr_surface></materialx>\", nameBuf[..], &mut nameLen, &mut p), studio.MtlxErr.BadValue) else {\n        println(\"FAIL expected BadValue for float\")\n        return false\n    }\n    guard mtlxErrIs(studio.MtlxImportOpenPBR(b\"<materialx version=\\\"1.39\\\"><open_pbr_surface name=\\\"SR_X\\\" type=\\\"surfaceshader\\\"><input name=\\\"base_color\\\" type=\\\"color3\\\" value=\\\"1.0, 2.0\\\"/></open_pbr_surface></materialx>\", nameBuf[..], &mut nameLen, &mut p), studio.MtlxErr.BadValue) else {\n        println(\"FAIL expected BadValue for color3\")\n        return false\n    }\n    guard mtlxErrIs(studio.MtlxImportOpenPBR(b\"<materialx version=\\\"1.39\\\"><open_pbr_surface name=\\\"SR_X\\\" type=\\\"surfaceshader\\\"><input name=\\\"bogus_input\\\" type=\\\"float\\\" value=\\\"1.0\\\"/></open_pbr_surface></materialx>\", nameBuf[..], &mut nameLen, &mut p), studio.MtlxErr.UnknownInput) else {\n        println(\"FAIL expected UnknownInput\")\n        return false\n    }\n    var tiny: [16]u8\n    let defP = sel.DefaultOpenPBR()\n    var mtlxShortOk = false\n    match studio.MtlxExportOpenPBR(\"x\", &defP, tiny[..]) {\n        Result.Ok(_) => {},\n        studio.MtlxErr.ShortBuffer => { mtlxShortOk = true },\n        _ => {},\n    }\n    guard mtlxShortOk else {\n        println(\"FAIL expected MtlxErr.ShortBuffer\")\n        return false\n    }\n    // USDA negative cases\n    var meta: studio.UsdaMeta\n    var layer: stage.StageLayer\n    var buf: studio.UsdaLayerBuf\n    var strBuf: [4096]u8\n    guard usdaErrIs(studio.UsdaImportLayer(b\"#usda 2.0\\ndef \\\"A\\\" {}\\n\", &mut meta, &mut layer, &mut buf, strBuf[..]), studio.UsdaErr.BadHeader) else {\n        println(\"FAIL expected BadHeader\")\n        return false\n    }\n    guard usdaErrIs(studio.UsdaImportLayer(b\"#usda 1.0\\ndef \\\"A\\\" {\\n    float x = 1.0\\n\", &mut meta, &mut layer, &mut buf, strBuf[..]), studio.UsdaErr.Syntax) else {\n        println(\"FAIL expected Syntax for unbalanced braces\")\n        return false\n    }\n    guard usdaErrIs(studio.UsdaImportLayer(b\"#usda 1.0\\ndef \\\"A\\\" {\\n    bogus3f x = 1.0\\n}\\n\", &mut meta, &mut layer, &mut buf, strBuf[..]), studio.UsdaErr.BadType) else {\n        println(\"FAIL expected BadType\")\n        return false\n    }\n    guard usdaErrIs(studio.UsdaImportLayer(b\"#usda 1.0\\ndef \\\"A\\\" {\\n    float x = notnum\\n}\\n\", &mut meta, &mut layer, &mut buf, strBuf[..]), studio.UsdaErr.BadValue) else {\n        println(\"FAIL expected BadValue in USDA\")\n        return false\n    }\n    var noOps: [0]stage.AttrOpinion\n    var noRefs: [0]stage.ReferenceArc\n    var noVars: [0]stage.VariantSelect\n    var noInsts: [0]stage.InstanceBinding\n    let emptyLayer = stage.StageLayer.{ name: \"base\", isOverride: false, opinions: noOps[..], references: noRefs[..], variants: noVars[..], instances: noInsts[..] }\n    let emptyMeta = studio.UsdaMeta.{ defaultPrim: \"Set\", metersPerUnit: 1.0, upAxis: \"Y\", framesPerSecond: 24.0 }\n    var usdaShortOk = false\n    match studio.UsdaExportLayer(&emptyMeta, &emptyLayer, tiny[..]) {\n        Result.Ok(_) => {},\n        studio.UsdaErr.ShortBuffer => { usdaShortOk = true },\n        _ => {},\n    }\n    guard usdaShortOk else {\n        println(\"FAIL expected UsdaErr.ShortBuffer\")\n        return false\n    }\n    println(\"PASS fail-closed negative cases: 7 MaterialX + 5 USDA rejected with exact error enums\")\n    return true\n}\n\n"
+}
+
+func runnerPartD() -> str {
+    return "func approxAttrVal(a: &stage.AttrValue, b: &stage.AttrValue, tol: f64) -> bool {\n    if a.kind != b.kind || a.domain != b.domain {\n        return false\n    }\n    return match a.kind {\n        .None | .ValueBlock => true,\n        .Bool => a.b == b.b,\n        .Int => a.i == b.i,\n        .Float => math.abs(a.f - b.f) <= tol,\n        .Vec2 => math.abs(a.v2[0] - b.v2[0]) <= tol && math.abs(a.v2[1] - b.v2[1]) <= tol,\n        .Vec3 | .Color3 => math.abs(a.v3[0] - b.v3[0]) <= tol && math.abs(a.v3[1] - b.v3[1]) <= tol && math.abs(a.v3[2] - b.v3[2]) <= tol,\n        .Vec4 => math.abs(a.v4[0] - b.v4[0]) <= tol && math.abs(a.v4[1] - b.v4[1]) <= tol && math.abs(a.v4[2] - b.v4[2]) <= tol && math.abs(a.v4[3] - b.v4[3]) <= tol,\n        .Mat4 => false,\n        .String | .AssetPath => a.s == b.s,\n    }\n}\n\nfunc originsEqual(a: &stage.Origin, b: &stage.Origin) -> bool {\n    return a.layer == b.layer && a.prim == b.prim && a.arc == b.arc && a.variantSet == b.variantSet && a.variant == b.variant\n}\n\nfunc testUsdaRoundTrip() -> bool uses /io/stdout:wo {\n    var noF: [0]stage.FloatSample\n    var noV: [0]stage.Vec3Sample\n    var noQ: [0]stage.QuatSample\n    var noVars: [0]stage.VariantSelect\n    var noInsts: [0]stage.InstanceBinding\n    var noRefs: [0]stage.ReferenceArc\n    // Base asset layer referenced via external subLayer reference.\n    let assetOps: [3]stage.AttrOpinion = [\n        stage.AttrOpinion.{ prim: \"/Asset/Vase\", name: \"roughness\", value: stage.AttrFloat(0.25, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF[..], vec3Samples: noV[..], quatSamples: noQ[..], arc: stage.ArcKind.Local },\n        stage.AttrOpinion.{ prim: \"/Asset/Vase\", name: \"deprecated_tag\", value: stage.AttrString(\"legacy\", stage.ParamDomain.Geo), hasDefault: true, floatSamples: noF[..], vec3Samples: noV[..], quatSamples: noQ[..], arc: stage.ArcKind.Local },\n        stage.AttrOpinion.{ prim: \"/Asset/Vase\", name: \"asset_ref\", value: stage.AttrAssetPath(\"textures/vase_albedo.exr\", stage.ParamDomain.Look), hasDefault: true, floatSamples: noF[..], vec3Samples: noV[..], quatSamples: noQ[..], arc: stage.ArcKind.Local },\n    ]\n    let assetLayer = stage.StageLayer.{ name: \"assets.usda\", isOverride: false, opinions: assetOps[..], references: noRefs[..], variants: noVars[..], instances: noInsts[..] }\n    // Main shot layer exercising all required USDA constructs.\n    let radiusSamples: [3]stage.FloatSample = [\n        stage.FloatSample.{ time: stage.FromFrames(0, 24, 1), value: 0.5, mode: stage.InterpMode.Linear },\n        stage.FloatSample.{ time: stage.FromFrames(12, 24, 1), value: 0.75, mode: stage.InterpMode.Linear },\n        stage.FloatSample.{ time: stage.FromFrames(24, 24, 1), value: 1.0, mode: stage.InterpMode.Linear },\n    ]\n    let colorSamples: [2]stage.Vec3Sample = [\n        stage.Vec3Sample.{ time: stage.FromFrames(0, 24, 1), value: stage.Vec3.{ x: 1.0, y: 0.2, z: 0.1 }, mode: stage.InterpMode.Linear },\n        stage.Vec3Sample.{ time: stage.FromFrames(24, 24, 1), value: stage.Vec3.{ x: 0.2, y: 0.6, z: 0.9 }, mode: stage.InterpMode.Linear },\n    ]\n    let shotOps: [12]stage.AttrOpinion = [\n        stage.AttrOpinion.{ prim: \"/Set/Hero/Vase\", name: \"visible\", value: stage.AttrBool(true, stage.ParamDomain.Geo), hasDefault: true, floatSamples: noF[..], vec3Samples: noV[..], quatSamples: noQ[..], arc: stage.ArcKind.Local },\n        stage.AttrOpinion.{ prim: \"/Set/Hero/Vase\", name: \"subdiv_level\", value: stage.AttrInt(3, stage.ParamDomain.Geo), hasDefault: true, floatSamples: noF[..], vec3Samples: noV[..], quatSamples: noQ[..], arc: stage.ArcKind.Local },\n        stage.AttrOpinion.{ prim: \"/Set/Hero/Vase\", name: \"ior\", value: stage.AttrFloat(1.5168, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF[..], vec3Samples: noV[..], quatSamples: noQ[..], arc: stage.ArcKind.Local },\n        stage.AttrOpinion.{ prim: \"/Set/Hero/Vase\", name: \"uv_scale\", value: stage.AttrVec2(2.0, 3.5, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF[..], vec3Samples: noV[..], quatSamples: noQ[..], arc: stage.ArcKind.Local },\n        stage.AttrOpinion.{ prim: \"/Set/Hero/Vase\", name: \"translate\", value: stage.AttrVec3(1.25, 0.5, -2.75, stage.ParamDomain.Geo), hasDefault: true, floatSamples: noF[..], vec3Samples: noV[..], quatSamples: noQ[..], arc: stage.ArcKind.Local },\n        stage.AttrOpinion.{ prim: \"/Set/Hero/Vase\", name: \"label\", value: stage.AttrString(\"Hero \\\"Celadon\\\"\\nVase\\\\1\", stage.ParamDomain.Geo), hasDefault: true, floatSamples: noF[..], vec3Samples: noV[..], quatSamples: noQ[..], arc: stage.ArcKind.Local },\n        stage.AttrOpinion.{ prim: \"/Set/Hero/Vase\", name: \"deprecated_tag\", value: stage.AttrValueBlock(stage.ParamDomain.Geo), hasDefault: true, floatSamples: noF[..], vec3Samples: noV[..], quatSamples: noQ[..], arc: stage.ArcKind.Local },\n        stage.AttrOpinion.{ prim: \"/Set/Hero/Vase\", name: \"coat_roughness\", value: stage.AttrFloat(0.07, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF[..], vec3Samples: noV[..], quatSamples: noQ[..], arc: stage.ArcKind.Variant, variantSet: \"finish\", variant: \"celadon\" },\n        stage.AttrOpinion.{ prim: \"/Set/Hero/Vase\", name: \"coat_roughness\", value: stage.AttrFloat(0.45, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF[..], vec3Samples: noV[..], quatSamples: noQ[..], arc: stage.ArcKind.Variant, variantSet: \"finish\", variant: \"matte\" },\n        stage.AttrOpinion.{ prim: \"/Set/Room/Floor\", name: \"material_file\", value: stage.AttrAssetPath(\"mats/plaster.mtlx\", stage.ParamDomain.Look), hasDefault: true, floatSamples: noF[..], vec3Samples: noV[..], quatSamples: noQ[..], arc: stage.ArcKind.Local },\n        stage.AttrOpinion.{ prim: \"/Set/Hero/Vase\", name: \"radius\", value: stage.AttrFloat(0.5, stage.ParamDomain.Geo), hasDefault: true, floatSamples: radiusSamples[..], vec3Samples: noV[..], quatSamples: noQ[..], hasSamples: true, sampleKind: stage.AttrKind.Float, arc: stage.ArcKind.Local },\n        stage.AttrOpinion.{ prim: \"/Set/Hero/Vase\", name: \"tint\", value: stage.AttrColor3(1.0, 0.2, 0.1, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF[..], vec3Samples: colorSamples[..], quatSamples: noQ[..], hasSamples: true, sampleKind: stage.AttrKind.Vec3, arc: stage.ArcKind.Local },\n    ]\n    let shotRefs: [1]stage.ReferenceArc = [\n        stage.ReferenceArc.{ prim: \"/Set/Hero/Vase\", targetPrim: \"/Asset/Vase\", targetLayer: \"assets.usda\" },\n    ]\n    let shotVars: [1]stage.VariantSelect = [\n        stage.VariantSelect.{ prim: \"/Set/Hero/Vase\", set: \"finish\", selected: \"celadon\" },\n    ]\n    let shotLayer = stage.StageLayer.{ name: \"shot.usda\", isOverride: false, opinions: shotOps[..], references: shotRefs[..], variants: shotVars[..], instances: noInsts[..] }\n    let meta = studio.UsdaMeta.{ defaultPrim: \"Set\", metersPerUnit: 1.0, upAxis: \"Y\", framesPerSecond: 24.0 }\n    // Export both layers to #usda 1.0 and re-import into caller-owned buffers.\n    var assetOut: [8192]u8\n    var shotOut: [16384]u8\n    let aExp = studio.UsdaExportLayer(&meta, &assetLayer, assetOut[..])\n    let sExp = studio.UsdaExportLayer(&meta, &shotLayer, shotOut[..])\n    var aExpLen: usize\n    var sExpLen: usize\n    var expOkA = false\n    var expOkS = false\n    match aExp { Result.Ok(n) => { aExpLen = n; expOkA = true }, _ => {} }\n    match sExp { Result.Ok(n) => { sExpLen = n; expOkS = true }, _ => {} }\n    guard expOkA && expOkS else {\n        println(\"FAIL UsdaExportLayer\")\n        return false\n    }\n    var impAssetMeta: studio.UsdaMeta\n    var impAssetLayer: stage.StageLayer\n    var impAssetBuf: studio.UsdaLayerBuf\n    var impAssetStr: [4096]u8\n    let aImp = studio.UsdaImportLayer(assetOut[0..aExpLen], &mut impAssetMeta, &mut impAssetLayer, &mut impAssetBuf, impAssetStr[..])\n    var aImpOk = false\n    match aImp { Result.Ok => { aImpOk = true }, _ => {} }\n    guard aImpOk else {\n        println(\"FAIL UsdaImportLayer (assets)\")\n        return false\n    }\n    var impShotMeta: studio.UsdaMeta\n    var impShotLayer: stage.StageLayer\n    var impShotBuf: studio.UsdaLayerBuf\n    var impShotStr: [8192]u8\n    let sImp = studio.UsdaImportLayer(shotOut[0..sExpLen], &mut impShotMeta, &mut impShotLayer, &mut impShotBuf, impShotStr[..])\n    var sImpOk = false\n    match sImp { Result.Ok => { sImpOk = true }, _ => {} }\n    guard sImpOk else {\n        println(\"FAIL UsdaImportLayer (shot)\")\n        return false\n    }\n    // Verify metadata and subLayers.\n    guard impShotMeta.defaultPrim == \"Set\" && impShotMeta.upAxis == \"Y\" && math.abs(impShotMeta.metersPerUnit - 1.0) < 1.0e-9 && math.abs(impShotMeta.framesPerSecond - 24.0) < 1.0e-9 else {\n        println(\"FAIL USDA metadata mismatch\")\n        return false\n    }\n    guard impShotBuf.subLayerCount == 1 && impShotBuf.subLayers[0] == \"assets.usda\" else {\n        println(\"FAIL USDA subLayers mismatch: count={}\", impShotBuf.subLayerCount)\n        return false\n    }\n    // Flatten original vs round-tripped at frame 0, frame 12 (midpoint), and frame 24.\n    let origStack: [2]stage.StageLayer = [assetLayer, shotLayer]\n    let rtStack: [2]stage.StageLayer = [impAssetLayer, impShotLayer]\n    let frames: [3]i64 = [0, 12, 24]\n    var scOrig: stage.StageScratch\n    var scRt: stage.StageScratch\n    var flatOrig: stage.FlatStage\n    var flatRt: stage.FlatStage\n    for fi in 0..3 {\n        let tc = stage.FromFrames(frames[fi], 24, 1)\n        guard stage.Flatten(origStack[..], tc, &mut scOrig, &mut flatOrig) == stage.StageStatus.Ok else {\n            println(\"FAIL orig Flatten at frame {}\", frames[fi])\n            return false\n        }\n        guard stage.Flatten(rtStack[..], tc, &mut scRt, &mut flatRt) == stage.StageStatus.Ok else {\n            println(\"FAIL round-trip Flatten at frame {}\", frames[fi])\n            return false\n        }\n        guard flatOrig.attrCount == flatRt.attrCount else {\n            println(\"FAIL attrCount mismatch at frame {}: orig={} rt={}\", frames[fi], flatOrig.attrCount, flatRt.attrCount)\n            return false\n        }\n        for ai in 0..flatOrig.attrCount {\n            let a = &flatOrig.attrs[ai]\n            let bIdx = stage.FindAttr(&flatRt, a.prim, a.name)\n            guard bIdx.has_val else {\n                println(\"FAIL missing attr {}.{} after round-trip\", a.prim, a.name)\n                return false\n            }\n            let b = &flatRt.attrs[bIdx.val]\n            guard a.blocked == b.blocked && a.fromTimeSample == b.fromTimeSample else {\n                println(\"FAIL blocked/sample flag mismatch on {}.{}\", a.prim, a.name)\n                return false\n            }\n            if !a.blocked {\n                guard approxAttrVal(&a.value, &b.value, 1.0e-6) else {\n                    println(\"FAIL value mismatch on {}.{} at frame {}\", a.prim, a.name, frames[fi])\n                    return false\n                }\n            }\n            guard originsEqual(&a.origin, &b.origin) else {\n                println(\"FAIL provenance mismatch on {}.{}: origLayer={} rtLayer={} origPrim={} rtPrim={} origVSet={} rtVSet={}\", a.prim, a.name, a.origin.layer, b.origin.layer, a.origin.prim, b.origin.prim, a.origin.variantSet, b.origin.variantSet)\n                return false\n            }\n        }\n    }\n    // Spot-check midpoint interpolation (frame 12) and ValueBlock.\n    let tcMid = stage.FromFrames(12, 24, 1)\n    let _sMid = stage.Flatten(rtStack[..], tcMid, &mut scRt, &mut flatRt)\n    let radMid = stage.GetAttr(&flatRt, \"/Set/Hero/Vase\", \"radius\").val\n    let tintMid = stage.GetAttr(&flatRt, \"/Set/Hero/Vase\", \"tint\").val\n    let blockedAttr = stage.GetAttr(&flatRt, \"/Set/Hero/Vase\", \"deprecated_tag\")\n    let blockedOrig = stage.GetOrigin(&flatRt, \"/Set/Hero/Vase\", \"deprecated_tag\").val\n    let refAttr = stage.GetAttr(&flatRt, \"/Set/Hero/Vase\", \"roughness\").val\n    let varAttr = stage.GetAttr(&flatRt, \"/Set/Hero/Vase\", \"coat_roughness\").val\n    guard math.abs(radMid.value.f - 0.75) < 1.0e-6 && radMid.fromTimeSample else {\n        println(\"FAIL radius midpoint={}\", radMid.value.f)\n        return false\n    }\n    guard tintMid.value.kind == stage.AttrKind.Color3 && math.abs(tintMid.value.v3[0] - 0.6) < 1.0e-6 && math.abs(tintMid.value.v3[1] - 0.4) < 1.0e-6 && math.abs(tintMid.value.v3[2] - 0.5) < 1.0e-6 else {\n        println(\"FAIL tint midpoint mismatch\")\n        return false\n    }\n    guard !blockedAttr.has_val && blockedOrig.layer == \"shot.usda\" && blockedOrig.arc == stage.ArcKind.Local else {\n        println(\"FAIL ValueBlock check\")\n        return false\n    }\n    guard refAttr.origin.layer == \"assets.usda\" && refAttr.origin.arc == stage.ArcKind.Reference && math.abs(refAttr.value.f - 0.25) < 1.0e-6 else {\n        println(\"FAIL reference provenance check\")\n        return false\n    }\n    guard varAttr.origin.arc == stage.ArcKind.Variant && varAttr.origin.variantSet == \"finish\" && varAttr.origin.variant == \"celadon\" && math.abs(varAttr.value.f - 0.07) < 1.0e-6 else {\n        println(\"FAIL variant provenance check\")\n        return false\n    }\n    println(\"PASS USDA 1.0 round-trip: {}B shot / {}B asset, {} attrs x 3 frames identical values & provenance\", sExpLen, aExpLen, flatRt.attrCount)\n    println(\"  subLayers=[{}] ref=/Asset/Vase(layer=assets.usda) variant=finish:celadon(0.07) ValueBlock=None\", impShotBuf.subLayers[0])\n    println(\"  midpoint@f12: radius={} tint=({}, {}, {})\", radMid.value.f, tintMid.value.v3[0], tintMid.value.v3[1], tintMid.value.v3[2])\n    // Also verify override layer round-trip (over prim + ArcKind.Override).\n    let ovOps: [1]stage.AttrOpinion = [\n        stage.AttrOpinion.{ prim: \"/Set/Hero/Vase\", name: \"ior\", value: stage.AttrFloat(1.62, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF[..], vec3Samples: noV[..], quatSamples: noQ[..], arc: stage.ArcKind.Override },\n    ]\n    let ovLayer = stage.StageLayer.{ name: \"session.usda\", isOverride: true, opinions: ovOps[..], references: noRefs[..], variants: noVars[..], instances: noInsts[..] }\n    var ovOut: [4096]u8\n    let ovExp = studio.UsdaExportLayer(&meta, &ovLayer, ovOut[..])\n    var ovExpLen: usize\n    var ovExpOk = false\n    match ovExp { Result.Ok(n) => { ovExpLen = n; ovExpOk = true }, _ => {} }\n    guard ovExpOk else { return false }\n    var impOvMeta: studio.UsdaMeta\n    var impOvLayer: stage.StageLayer\n    var impOvBuf: studio.UsdaLayerBuf\n    var impOvStr: [2048]u8\n    let ovImp = studio.UsdaImportLayer(ovOut[0..ovExpLen], &mut impOvMeta, &mut impOvLayer, &mut impOvBuf, impOvStr[..])\n    var ovImpOk = false\n    match ovImp { Result.Ok => { ovImpOk = true }, _ => {} }\n    guard ovImpOk && impOvLayer.isOverride else {\n        println(\"FAIL override layer round-trip\")\n        return false\n    }\n    let ovStack: [3]stage.StageLayer = [impAssetLayer, impShotLayer, impOvLayer]\n    guard stage.Flatten(ovStack[..], tcMid, &mut scRt, &mut flatRt) == stage.StageStatus.Ok else { return false }\n    let iorOv = stage.GetAttr(&flatRt, \"/Set/Hero/Vase\", \"ior\").val\n    guard math.abs(iorOv.value.f - 1.62) < 1.0e-6 && iorOv.origin.layer == \"session.usda\" && iorOv.origin.arc == stage.ArcKind.Override else {\n        println(\"FAIL override provenance check\")\n        return false\n    }\n    println(\"PASS USDA 1.0 override layer: ior={} origin={}:override\", iorOv.value.f, iorOv.origin.layer)\n    return true\n}\n\nfunc main() -> i32 uses /io/stdout:wo {\n    if !testMtlxRecipes() { return 1 }\n    if !testUsdaRoundTrip() { return 2 }\n    if !testNegativeCases() { return 3 }\n    println(\"PASS test_kudac_interchange: MaterialX 1.39 + OpenUSD (.usda) interchange verified\")\n    return 0\n}\n"
+}
+
+func appendPart(dst: &mut [65536]u8, pos: &mut usize, s: str) {
+    assert(*pos + s.len <= dst.len, "runner source overflow")
+    for i in 0..s.len {
+        dst[*pos + i] = s[i]
+    }
+    * pos += s.len
+}
+
+func main() -> i32 uses /io/stdout:wo, /fs:rw, /proc:exec {
+    compiler = "kuda"
+    root = "."
+    if os.argc() >= 2 {
+        let a = os.argv(1)
+        if a.len > 0 {
+            compiler = a
+        }
+    }
+    if os.argc() >= 3 {
+        let a = os.argv(2)
+        if a.len > 0 {
+            root = a
+        }
+    }
+    let dir = "/tmp/kuda_test_interchange"
+    cleanupTemp(dir)
+    defer cleanupTemp(dir)
+    let projDir = cat(dir, "/proj")
+    let selDir = cat(projDir, "/sel")
+    let stDir = cat(projDir, "/studio")
+    let stageDir = cat(projDir, "/stage")
+    assert(fs.mkdir_all(selDir).err == 0, "mkdir sel")
+    assert(fs.mkdir_all(stDir).err == 0, "mkdir studio")
+    assert(fs.mkdir_all(stageDir).err == 0, "mkdir stage")
+    assert(writeText(cat(projDir, "/kuda.toml"), "[package]\nname = \"interchangetest\"\nversion = \"0.1.0\"\nedition = \"2026\"\n"), "write kuda.toml")
+    let selFiles: [10]str = ["/stdlib/selena/geometry/strand.kd", "/stdlib/selena/geometry/subdivision.kd", "/stdlib/selena/geometry/fields.kd", "/stdlib/selena/geometry/ray.kd", "/stdlib/selena/geometry/bvh.kd", "/stdlib/selena/geometry/bvh_query.kd", "/stdlib/selena/geometry/ggx.kd", "/stdlib/selena/geometry/fiber.kd", "/stdlib/selena/geometry/sampling.kd", "/stdlib/selena/geometry/openpbr.kd"]
+    let selNames: [10]str = ["/strand.kd", "/subdivision.kd", "/fields.kd", "/ray.kd", "/bvh.kd", "/bvh_query.kd", "/ggx.kd", "/fiber.kd", "/sampling.kd", "/openpbr.kd"]
+    for i in 0..10 {
+        assert(copyTransform(cat(root, selFiles[i]), cat(selDir, selNames[i]), "pkg std.selena", "pkg sel", "", "", "", ""), "copy selena file")
+    }
+    assert(copyTransform(cat(root, "/stdlib/stage_time.kd"), cat(stageDir, "/stage_time.kd"), "pkg std.stage", "pkg stage", "", "", "", ""), "copy stage_time.kd")
+    assert(copyTransform(cat(root, "/stdlib/stage.kd"), cat(stageDir, "/stage.kd"), "pkg std.stage", "pkg stage", "", "", "", ""), "copy stage.kd")
+    assert(copyTransform(cat(root, "/x/studio/mtlx.kd"), cat(stDir, "/mtlx.kd"), "pkg x.studio", "pkg studio", "std.selena", "interchangetest.sel as selena", "", ""), "copy mtlx.kd")
+    assert(copyTransform(cat(root, "/x/studio/usda.kd"), cat(stDir, "/usda.kd"), "pkg x.studio", "pkg studio", "std.stage", "interchangetest.stage", "", ""), "copy usda.kd")
+    var srcBuf: [65536]u8
+    var srcLen: usize = 0
+    appendPart(&mut srcBuf, &mut srcLen, runnerPartA())
+    appendPart(&mut srcBuf, &mut srcLen, runnerPartB())
+    appendPart(&mut srcBuf, &mut srcLen, runnerPartC())
+    appendPart(&mut srcBuf, &mut srcLen, runnerPartD())
+    assert(writeText(cat(projDir, "/main.kd"), srcBuf[0..srcLen].as_str()), "write main.kd")
+    let binPath = cat(dir, "/interchange_runner")
+    let buildArgs: [4]str = ["build", "-o", binPath, projDir]
+    let brc = run(compiler, buildArgs[..])
+    if brc != 0 {
+        println("FAIL: ordinary kuda build failed (exit {brc}):")
+        println("{outText()}")
+        return 1
+    }
+    println("ok: ordinary kuda build (with @assert_fact enforcement)")
+    let emptyArgs: [0]str
+    let rrc = run(binPath, emptyArgs[..])
+    println("{outText()}")
+    if rrc != 0 {
+        println("FAIL: interchange_runner failed (exit {rrc})")
+        return 1
+    }
+    return 0
+}

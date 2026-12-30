@@ -1,0 +1,368 @@
+// Deterministic distributed tile scheduler and KTJ1 worker-journal merger.
+//
+// Partitions an image's (tileY, tileX, sampleStart..sampleStart+sampleCount)
+// work space deterministically across N workers. Merging N independent worker
+// KTJ1 journals validates all four digests, recovers torn trailing records,
+// deduplicates identical retries, detects CRC conflicts, and sorts all valid
+// records into strict canonical (tileY, tileX, sampleStart, sampleCount) order
+// before f32 accumulation — guaranteeing bitwise-identical output regardless of
+// worker count, shuffle order, duplicate retries, or interrupted writes.
+pkg x.studio
+
+import std.selena
+
+const (
+    FarmOk: u32 = 0
+    FarmErrBadArg: u32 = 1
+    FarmErrIo: u32 = 2
+    FarmErrBadJournal: u32 = 3
+    FarmErrDigestMismatch: u32 = 4
+    FarmErrHeaderMismatch: u32 = 5
+    FarmErrConflict: u32 = 6
+    FarmErrOverflow: u32 = 7
+    FarmErrShortBuffer: u32 = 8
+    FarmMaxRecords: usize = 4096
+)
+
+struct FarmConfig {
+    width: u32,
+    height: u32,
+    tileSize: u32,
+    targetSamples: u32,
+    workers: u32,
+    seed: u32,
+    frame: u32,
+}
+
+struct TileTask {
+    tileX: u32,
+    tileY: u32,
+    sampleStart: u32,
+    sampleCount: u32,
+    workerId: u32,
+}
+
+struct FarmMergeResult {
+    tilesMerged: usize,
+    tornTailsRecovered: usize,
+    ok: bool,
+    errCode: u32,
+}
+
+struct fmRecordRef {
+    journalIdx: usize,
+    offset: usize,
+    tileX: u32,
+    tileY: u32,
+    sampleStart: u32,
+    sampleCount: u32,
+    payloadLen: u32,
+    crc32: u32,
+}
+
+@assert_fact(allocates == none)
+func fmReadU32Le(data: []u8, off: usize) -> u32 {
+    return (data[off] as u32) | ((data[off + 1] as u32) << 8u32) | ((data[off + 2] as u32) << 16u32) | ((data[off + 3] as u32) << 24u32)
+}
+
+@assert_fact(allocates == none)
+func fmDigestsEq(a: &[32]u8, b: &[32]u8) -> bool {
+    for i in 0..32 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+@assert_fact(allocates == none)
+func fmRecordBefore(a: &fmRecordRef, b: &fmRecordRef) -> bool {
+    if a.tileY != b.tileY {
+        return a.tileY < b.tileY
+    }
+    if a.tileX != b.tileX {
+        return a.tileX < b.tileX
+    }
+    if a.sampleStart != b.sampleStart {
+        return a.sampleStart < b.sampleStart
+    }
+    return a.sampleCount < b.sampleCount
+}
+
+@assert_fact(allocates == none)
+func fmSortRecords(mut recs: []mut fmRecordRef, count: usize) {
+    var i: usize = 1
+    while i < count {
+        let key = recs[i]
+        var j = i
+        while j > 0 && fmRecordBefore(&key, &recs[j - 1]) {
+            recs[j] = recs[j - 1]
+            j -= 1
+        }
+        recs[j] = key
+        i += 1
+    }
+}
+
+// Deterministic tile x sample-range partition with explicit sampleChunk size.
+// Emits tasks in canonical (tileY, tileX, sampleStart) order and assigns
+// workerId round-robin. Returns total tasks written, or 0 on invalid args/overflow.
+@assert_fact(allocates == none)
+func FarmBuildManifestChunked(cfg: &FarmConfig, sampleChunk: u32, mut tasks: []mut TileTask) -> usize {
+    guard cfg.width > 0 && cfg.height > 0 && cfg.tileSize > 0 && cfg.targetSamples > 0 && cfg.workers > 0 else {
+        return 0
+    }
+    let chunk = if sampleChunk == 0 || sampleChunk > cfg.targetSamples {
+        cfg.targetSamples
+    } else {
+        sampleChunk
+    }
+    let tilesX = 1u32 + (cfg.width - 1u32) / cfg.tileSize
+    let tilesY = 1u32 + (cfg.height - 1u32) / cfg.tileSize
+    var count: usize = 0
+    for ty in 0..tilesY {
+        for tx in 0..tilesX {
+            var sStart: u32 = 0
+            while sStart < cfg.targetSamples {
+                let rem = cfg.targetSamples - sStart
+                let sCount = if rem < chunk {
+                    rem
+                } else {
+                    chunk
+                }
+                guard count < tasks.len else {
+                    return 0
+                }
+                tasks[count] = TileTask.{ tileX: tx, tileY: ty, sampleStart: sStart, sampleCount: sCount, workerId: (count as u32) % cfg.workers }
+                count += 1
+                sStart += sCount
+            }
+        }
+    }
+    return count
+}
+
+// Deterministic tile x sample-range partition with automatic chunking.
+@assert_fact(allocates == none)
+func FarmBuildManifest(cfg: &FarmConfig, mut tasks: []mut TileTask) -> usize {
+    guard cfg.width > 0 && cfg.height > 0 && cfg.tileSize > 0 && cfg.targetSamples > 0 && cfg.workers > 0 else {
+        return 0
+    }
+    let tilesX = 1u32 + (cfg.width - 1u32) / cfg.tileSize
+    let tilesY = 1u32 + (cfg.height - 1u32) / cfg.tileSize
+    let totalTiles = tilesX * tilesY
+    var chunk = cfg.targetSamples
+    if cfg.targetSamples >= 2u32 && (cfg.workers > 1u32 || totalTiles <= 16u32) {
+        let split = cfg.targetSamples / 2u32
+        if split > 0u32 {
+            chunk = split
+        }
+    }
+    return FarmBuildManifestChunked(cfg, chunk, tasks)
+}
+
+// Copy the deterministic subset of tasks assigned to workerId into out.
+@assert_fact(allocates == none)
+func FarmAssignShard(tasks: []TileTask, workerId: u32, mut out: []mut TileTask) -> usize {
+    var written: usize = 0
+    for i in 0..tasks.len {
+        if tasks[i].workerId == workerId {
+            guard written < out.len else {
+                return written
+            }
+            out[written] = tasks[i]
+            written += 1
+        }
+    }
+    return written
+}
+
+func fmFail(code: u32, torn: usize) -> FarmMergeResult {
+    return FarmMergeResult.{ tilesMerged: 0, tornTailsRecovered: torn, ok: false, errCode: code }
+}
+
+// Merge N independent worker KTJ1 journals into filmOut (width * height * channels f32).
+// Validates headers and all four digests across every journal, recovers/truncates
+// torn trailing records, deduplicates identical retries, rejects CRC conflicts,
+// accumulates in canonical (tileY, tileX, sampleStart, sampleCount) order, and
+// normalizes each tile by its accumulated sample count.
+func FarmMergeJournals(journalPaths: []str, sceneDig: [32]u8, shaderDig: [32]u8, samplerDig: [32]u8, profileDig: [32]u8, width: u32, height: u32, tileSize: u32, channels: u32, mut filmOut: []mut f32) -> FarmMergeResult uses /fs:rw {
+    guard journalPaths.len > 0 && width > 0 && height > 0 && tileSize > 0 && channels > 0 && channels <= 16u32 else {
+        return fmFail(FarmErrBadArg, 0)
+    }
+    let filmLen = (width as usize) * (height as usize) * (channels as usize)
+    guard filmOut.len >= filmLen else {
+        return fmFail(FarmErrShortBuffer, 0)
+    }
+    let tilesX = 1u32 + (width - 1u32) / tileSize
+    let tilesY = 1u32 + (height - 1u32) / tileSize
+    let totalTiles = (tilesX as usize) * (tilesY as usize)
+    var expectedTargetSamples: u32 = 0
+    var expectedFlags: u32 = 0
+    var tornRecovered: usize = 0
+    var recs: [FarmMaxRecords]fmRecordRef
+    var recCount: usize = 0
+    arena bufArena(4194304) {
+        var journalBytes: [256][]u8
+        guard journalPaths.len <= 256 else {
+            return fmFail(FarmErrOverflow, 0)
+        }
+        // Phase 1: read, validate headers/digests, scan valid records, recover torn tails.
+        for ji in 0..journalPaths.len {
+            let rd = fs.read_file(bufArena, journalPaths[ji])
+            if rd.err != 0 {
+                return fmFail(FarmErrIo, tornRecovered)
+            }
+            let data = rd.val
+            journalBytes[ji] = data
+            let hdrRes = selena.JournalDecodeHeader(data)
+            let hdr = match hdrRes {
+                Result.Ok(h) => h,
+                _ => {
+                    return fmFail(FarmErrBadJournal, tornRecovered)
+                },
+            }
+            if hdr.width != width || hdr.height != height || hdr.tileSize != tileSize || hdr.channels != channels {
+                return fmFail(FarmErrHeaderMismatch, tornRecovered)
+            }
+            if !fmDigestsEq(&hdr.sceneDigest, &sceneDig) || !fmDigestsEq(&hdr.shaderDigest, &shaderDig) || !fmDigestsEq(&hdr.samplerDigest, &samplerDig) || !fmDigestsEq(&hdr.profileDigest, &profileDig) {
+                return fmFail(FarmErrDigestMismatch, tornRecovered)
+            }
+            if ji == 0 {
+                expectedTargetSamples = hdr.targetSamples
+                expectedFlags = hdr.flags
+            } else if hdr.targetSamples != expectedTargetSamples || hdr.flags != expectedFlags {
+                return fmFail(FarmErrHeaderMismatch, tornRecovered)
+            }
+            var off = selena.JournalHeaderBytes
+            var hadTorn = false
+            while off < data.len {
+                let rem = data.len - off
+                if rem < selena.JournalRecordOverheadBytes {
+                    hadTorn = true
+                    break
+                }
+                let magic = fmReadU32Le(data, off)
+                if magic != selena.JournalRecordMagic {
+                    hadTorn = true
+                    break
+                }
+                let tx = fmReadU32Le(data, off + 4)
+                let ty = fmReadU32Le(data, off + 8)
+                let sStart = fmReadU32Le(data, off + 12)
+                let sCount = fmReadU32Le(data, off + 16)
+                let pLen = fmReadU32Le(data, off + 20) as usize
+                if tx >= tilesX || ty >= tilesY || sCount == 0 || sStart >= hdr.targetSamples || sCount > hdr.targetSamples - sStart {
+                    return fmFail(FarmErrBadJournal, tornRecovered)
+                }
+                let wantLen = selena.JournalTilePayloadBytes(&hdr, tx, ty) as usize
+                if pLen != wantLen {
+                    return fmFail(FarmErrBadJournal, tornRecovered)
+                }
+                if pLen > rem - selena.JournalRecordOverheadBytes {
+                    hadTorn = true
+                    break
+                }
+                let bodyLen = selena.JournalRecordHeaderBytes + pLen
+                let expectedCrc = fmReadU32Le(data, off + bodyLen)
+                let actualCrc = selena.JournalCrc32(data[off..off + bodyLen])
+                if actualCrc != expectedCrc {
+                    return fmFail(FarmErrBadJournal, tornRecovered)
+                }
+                if recCount >= FarmMaxRecords {
+                    return fmFail(FarmErrOverflow, tornRecovered)
+                }
+                recs[recCount] = fmRecordRef.{ journalIdx: ji, offset: off, tileX: tx, tileY: ty, sampleStart: sStart, sampleCount: sCount, payloadLen: pLen as u32, crc32: expectedCrc }
+                recCount += 1
+                off += bodyLen + selena.JournalFloatBytes
+            }
+            if hadTorn {
+                tornRecovered += 1
+                let fdRes = fs.open_rw(journalPaths[ji])
+                if fdRes.err == 0 {
+                    let _tr = fs.truncate(fdRes.val, off as u64)
+                    let _sy = fs.fsync(fdRes.val)
+                    fs.close(fdRes.val)
+                }
+            }
+        }
+        // Phase 2: canonical sort (tileY, tileX, sampleStart, sampleCount).
+        fmSortRecords(recs[..], recCount)
+        // Phase 3: zero film, deduplicate identical retries, accumulate deterministically.
+        for i in 0..filmLen {
+            filmOut[i] = 0.0f32
+        }
+        var covered: [FarmMaxRecords]u32
+        guard totalTiles <= FarmMaxRecords else {
+            return fmFail(FarmErrOverflow, tornRecovered)
+        }
+        for i in 0..totalTiles {
+            covered[i] = 0u32
+        }
+        var mergedCount: usize = 0
+        var i: usize = 0
+        let ch = channels as usize
+        let imgW = width as usize
+        let refHdr = selena.JournalHeader.{ version: selena.JournalVersion, width: width, height: height, tileSize: tileSize, channels: channels, targetSamples: expectedTargetSamples, flags: expectedFlags }
+        while i < recCount {
+            let cur = recs[i]
+            if i > 0 {
+                let prev = recs[i - 1]
+                if cur.tileY == prev.tileY && cur.tileX == prev.tileX && cur.sampleStart == prev.sampleStart && cur.sampleCount == prev.sampleCount {
+                    if cur.crc32 != prev.crc32 {
+                        return fmFail(FarmErrConflict, tornRecovered)
+                    }
+                    i += 1
+                    continue
+                }
+            }
+            let data = journalBytes[cur.journalIdx]
+            let tw = selena.JournalTileWidth(&refHdr, cur.tileX) as usize
+            let th = selena.JournalTileHeight(&refHdr, cur.tileY) as usize
+            let x0 = (cur.tileX * tileSize) as usize
+            let y0 = (cur.tileY * tileSize) as usize
+            let payloadOff = cur.offset + selena.JournalRecordHeaderBytes
+            var localIdx: usize = 0
+            for ly in 0..th {
+                let rowBase = ((y0 + ly) * imgW + x0) * ch
+                for lx in 0..tw {
+                    let pixBase = rowBase + lx * ch
+                    for c in 0..ch {
+                        let bits = fmReadU32Le(data, payloadOff + localIdx * selena.JournalFloatBytes)
+                        filmOut[pixBase + c] += math.f32_from_bits(bits)
+                        localIdx += 1
+                    }
+                }
+            }
+            let ti = (cur.tileY * tilesX + cur.tileX) as usize
+            covered[ti] += cur.sampleCount
+            mergedCount += 1
+            i += 1
+        }
+        // Phase 4: normalize each tile by its total covered sample count.
+        for ty in 0..tilesY {
+            for tx in 0..tilesX {
+                let ti = (ty * tilesX + tx) as usize
+                let sc = covered[ti]
+                if sc == 0u32 {
+                    continue
+                }
+                let inv = 1.0f32 / (sc as f32)
+                let tw = selena.JournalTileWidth(&refHdr, tx) as usize
+                let th = selena.JournalTileHeight(&refHdr, ty) as usize
+                let x0 = (tx * tileSize) as usize
+                let y0 = (ty * tileSize) as usize
+                for ly in 0..th {
+                    let rowBase = ((y0 + ly) * imgW + x0) * ch
+                    for lx in 0..tw {
+                        let pixBase = rowBase + lx * ch
+                        for c in 0..ch {
+                            filmOut[pixBase + c] *= inv
+                        }
+                    }
+                }
+            }
+        }
+        return FarmMergeResult.{ tilesMerged: mergedCount, tornTailsRecovered: tornRecovered, ok: true, errCode: FarmOk }
+    }
+}

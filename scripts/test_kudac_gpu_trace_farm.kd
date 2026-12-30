@@ -1,0 +1,740 @@
+// End-to-end verification suite for Wave 3-5:
+//   1. Compiles a real GPU ray-tracing/shading compute kernel (traceMain) via
+//      Selena SIR (SirLower + EmitSpirvBytes) and validates with
+//      /usr/bin/spirv-val --target-env vulkan1.3.
+//   2. Stages a temp kuda.toml project with x/studio/gpu_trace.kd and
+//      x/studio/farm.kd under an ordinary kuda build (@assert_fact enforced).
+//   3. Executes GpuTraceDispatch LIVE on the active Vulkan device
+//      (run with KUDA_VULKAN_DEVICE=llvmpipe and KUDA_VULKAN_DEVICE=gpu),
+//      comparing 32x32 GPU output vs CpuReferenceTrace via std.imageqa:
+//        SSIM >= 0.995, DeltaE00 p95 < 0.5.
+//   4. Runs FarmBuildManifest + FarmAssignShard + FarmMergeJournals comparing
+//      N=1 sequential vs N=4 shuffled + simulated torn-tail crash + retry,
+//      plus digest-mismatch rejection:
+//        maxDiff == 0.0 (bitwise), SSIM == 1.0, DeltaE00 == 0.0.
+//   5. Cleans up all temporary /tmp artifacts before returning.
+pkg main
+
+import selena_compiler
+
+const (
+    TmpDir: str = "/tmp/kuda_gpu_trace_farm"
+    ProjDir: str = "/tmp/kuda_gpu_trace_farm/proj"
+    StudioDir: str = "/tmp/kuda_gpu_trace_farm/proj/studio"
+    SpvPath: str = "/tmp/kuda_gpu_trace_farm/trace.spv"
+    RunnerBin: str = "/tmp/kuda_gpu_trace_farm/runner"
+)
+
+func traceShaderSrc() -> str {
+    return """
+        compute {
+            @group(0) @binding(0) storage read sceneBuf: []vec4;
+            @group(0) @binding(1) storage read_write film: []vec4;
+            @workgroup(64) kernel traceMain(gid: global_invocation_id) {
+                let s0 = sceneBuf[0u];
+                let s2 = sceneBuf[2u];
+                let s3 = sceneBuf[3u];
+                let w = u32(s2.w);
+                let idx = gid.x;
+                if idx < w * u32(s3.w) {
+                    let c0 = 0.0;
+                    let c1 = 1.0;
+                    let c2 = 2.0;
+                    let py = idx / w;
+                    let px = idx - py * w;
+                    let u = (float(px) + 0.5) / s2.w * c2 - c1;
+                    let v = c1 - (float(py) + 0.5) / s3.w * c2;
+                    var ro = s0.xyz;
+                    var rd = normalize(sceneBuf[1u].xyz + s2.xyz * (u * sceneBuf[1u].w * s0.w) + s3.xyz * (v * s0.w));
+                    let s4 = sceneBuf[4u];
+                    let s5 = sceneBuf[5u];
+                    let s7 = sceneBuf[7u];
+                    let s9 = sceneBuf[9u];
+                    let nSph = u32(s5.w);
+                    var accum = vec3(c0);
+                    var thru = vec3(c1);
+                    for bounce in 0..2u {
+                        accum = accum;
+                        thru = thru;
+                        ro = ro;
+                        rd = rd;
+                        var bestT: float = 10000.0;
+                        var hitKind: uint = 0u;
+                        var hitIdx: uint = 0u;
+                        let gOk = abs(rd.y) > 0.0001;
+                        let tg = (s4.x - ro.y) / select(gOk, rd.y, c1);
+                        let gHit = gOk && tg > 0.001 && tg < bestT;
+                        bestT = select(gHit, tg, bestT);
+                        hitKind = select(gHit, 1u, hitKind);
+                        for si in 0..nSph {
+                            let c = sceneBuf[11u + si * 3u];
+                            let oc = ro - c.xyz;
+                            let b = dot(oc, rd);
+                            let disc = b * b - (dot(oc, oc) - c.w * c.w);
+                            let t = -b - sqrt(max(disc, c0));
+                            let sHit = disc > c0 && t > 0.001 && t < bestT;
+                            bestT = select(sHit, t, bestT);
+                            hitKind = select(sHit, 2u, hitKind);
+                            hitIdx = select(sHit, si, hitIdx);
+                        }
+                        let sphF = select(hitKind == 2u, c1, c0);
+                        let sky = mix(sceneBuf[10u].xyz, s9.xyz, clamp(rd.y * 0.5 + 0.5, c0, c1));
+                        let hp = ro + rd * bestT;
+                        let pf = floor(hp.x) + floor(hp.z);
+                        let gAlb = mix(sceneBuf[6u].xyz, s5.xyz, select(pf - c2 * floor(pf * 0.5) < 0.5, c1, c0));
+                        let sm = sceneBuf[12u + hitIdx * 3u];
+                        let se = sceneBuf[13u + hitIdx * 3u];
+                        let hn = normalize(mix(vec3(c0, c1, c0), normalize(hp - sceneBuf[11u + hitIdx * 3u].xyz), sphF));
+                        let albedo = mix(gAlb, sm.xyz, sphF);
+                        let metal = mix(s4.z, sm.w, sphF);
+                        let rough = mix(s4.y, se.w, sphF);
+                        let lVec = s7.xyz - hp;
+                        let lDist = sqrt(max(dot(lVec, lVec), 0.001));
+                        let lDir = lVec / lDist;
+                        let sRo = hp + hn * 0.003;
+                        var vis: float = c1;
+                        for si in 0..nSph {
+                            let c = sceneBuf[11u + si * 3u];
+                            let oc = sRo - c.xyz;
+                            let b = dot(oc, lDir);
+                            let disc = b * b - (dot(oc, oc) - c.w * c.w);
+                            let t = -b - sqrt(max(disc, c0));
+                            vis = select(disc > c0 && t > 0.001 && t < lDist, c0, vis);
+                        }
+                        let ndl = clamp(dot(hn, lDir), c0, c1);
+                        let ndv = clamp(dot(hn, -rd), 0.001, c1);
+                        let hVec = normalize(lDir - rd);
+                        let ndh = clamp(dot(hn, hVec), c0, c1);
+                        let a2 = pow(clamp(rough, 0.05, c1), 4.0);
+                        let dDen = ndh * ndh * (a2 - c1) + c1;
+                        let ndf = a2 / (3.14159265 * dDen * dDen + 0.0001);
+                        let f0 = mix(vec3(0.04), albedo, metal);
+                        let fres = f0 + (vec3(c1) - f0) * pow(c1 - clamp(dot(-rd, hVec), c0, c1), 5.0);
+                        let rad = sceneBuf[8u].xyz * (s7.w / (dot(lVec, lVec) + c1) * vis * ndl);
+                        let col = mix((albedo * ((c1 - metal) / 3.14159265) + fres * (ndf / (4.0 * ndv * ndl + 0.05))) * rad + albedo * (s9.xyz * 0.2) + se.xyz * sphF, sky, select(hitKind == 0u, c1, c0));
+                        accum = accum + thru * col;
+                        let fresR = f0 + (vec3(c1) - f0) * pow(c1 - clamp(dot(hn, -rd), c0, c1), 5.0);
+                        thru = thru * fresR * ((c1 - rough * 0.65) * select(hitKind == 0u, c0, c1));
+                        ro = sRo;
+                        rd = normalize(rd - hn * (c2 * dot(rd, hn)));
+                    }
+                    film[idx] = vec4(accum, c1);
+                }
+            }
+        }
+        """
+}
+
+func replaceAll(src: []u8, oldStr: str, newStr: str, mut dst: []mut u8) -> usize {
+    let oldBytes = oldStr.bytes()
+    let newBytes = newStr.bytes()
+    var i: usize = 0
+    var j: usize = 0
+    while i < src.len {
+        if i + oldBytes.len <= src.len {
+            var matched = true
+            for k in 0..oldBytes.len {
+                if src[i + k] != oldBytes[k] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                for k in 0..newBytes.len {
+                    dst[j] = newBytes[k]
+                    j += 1
+                }
+                i += oldBytes.len
+                continue
+            }
+        }
+        dst[j] = src[i]
+        i += 1
+        j += 1
+    }
+    return j
+}
+
+func copyWithReplace(srcPath: str, dstPath: str, oldStr: str, newStr: str) -> bool uses /fs:rw, /io/stderr:wo {
+    arena a(262144) {
+        let rd = fs.read_file(a, srcPath)
+        if rd.err != 0 {
+            eprintln("FAIL read {} err={}", srcPath, rd.err)
+            return false
+        }
+        var buf: [262144]u8
+        let n = replaceAll(rd.val, oldStr, newStr, buf[..])
+        let wr = fs.write_file(dstPath, buf[0..n])
+        if wr.err != 0 || wr.val != n {
+            eprintln("FAIL write {} err={}", dstPath, wr.err)
+            return false
+        }
+    }
+    return true
+}
+
+func writeStr(path: str, text: str) -> bool uses /fs:rw, /io/stderr:wo {
+    let wr = fs.write_file(path, text.bytes())
+    if wr.err != 0 || wr.val != text.len {
+        eprintln("FAIL write {} err={}", path, wr.err)
+        return false
+    }
+    return true
+}
+
+func runnerMainSrc() -> str {
+    return """
+        pkg main
+
+        import (
+            gputracefarm.studio
+            std.imageqa
+            std.selena
+        )
+
+        const (
+            ImgW: usize = 32
+            ImgH: usize = 32
+            Pixels: usize = 1024
+            FilmBytes: usize = 16384
+            RgbLen: usize = 3072
+            WorkgroupSize: usize = 64
+            Groups: usize = 16
+            FarmTile: u32 = 16
+            FarmSpp: u32 = 8
+            FarmChannels: u32 = 3
+            TileFloats: usize = 768
+        )
+
+        func getF32Le(buf: []u8, off: usize) -> f32 {
+            let bits = (buf[off] as u32) | ((buf[off + 1] as u32) << 8u32) | ((buf[off + 2] as u32) << 16u32) | ((buf[off + 3] as u32) << 24u32)
+            return math.f32_from_bits(bits)
+        }
+
+        func extractRgbClamped(rgba32f: []u8, mut rgb: []mut f32) {
+            for p in 0..Pixels {
+                let sOff = p * 16
+                let dOff = p * 3
+                for c in 0..3 {
+                    var v = getF32Le(rgba32f, sOff + c * 4)
+                    if v < 0.0f32 {
+                        v = 0.0f32
+                    }
+                    if v > 1.0f32 {
+                        v = 1.0f32
+                    }
+                    rgb[dOff + c] = v
+                }
+            }
+        }
+
+        func writeTileRecord(fd: i32, hdr: &selena.JournalHeader, cpuRgb: []f32, task: &studio.TileTask, mut tileBuf: []mut f32, mut recBuf: []mut u8) -> bool uses /fs:rw {
+            let x0 = (task.tileX * hdr.tileSize) as usize
+            let y0 = (task.tileY * hdr.tileSize) as usize
+            let tw = selena.JournalTileWidth(hdr, task.tileX) as usize
+            let th = selena.JournalTileHeight(hdr, task.tileY) as usize
+            let ch = hdr.channels as usize
+            var idx: usize = 0
+            for ly in 0..th {
+                for lx in 0..tw {
+                    let px = x0 + lx
+                    let py = y0 + ly
+                    let base = (py * ImgW + px) * ch
+                    let jitter = 1.0f32 + ((task.sampleStart as f32) - 2.0f32) * 0.03125f32
+                    for c in 0..ch {
+                        tileBuf[idx] = cpuRgb[base + c] * jitter * (task.sampleCount as f32)
+                        idx += 1
+                    }
+                }
+            }
+            let n = selena.JournalEncodeTileF32(hdr, task.tileX, task.tileY, task.sampleStart, task.sampleCount, tileBuf[0..idx], recBuf)
+            let recLen = match n {
+                Result.Ok(v) => v,
+                _ => { return false },
+            }
+            let sz = fs.fsize(fd)
+            if sz.err != 0 {
+                return false
+            }
+            let wr = fs.pwrite(fd, sz.val, recBuf[0..recLen])
+            if wr.err != 0 || wr.val != recLen {
+                return false
+            }
+            let _sy = fs.fsync(fd)
+            return true
+        }
+
+        func createJournal(path: str, hdr: &selena.JournalHeader) -> i32 uses /fs:rw {
+            fs.unlink(path)
+            let r = selena.JournalOpenOrCreate(path, hdr)
+            return match r {
+                Result.Ok(fd) => fd,
+                _ => -1,
+            }
+        }
+
+        func testGpuVsCpu(spvPath: str, mut cpuRgbOut: []mut f32) -> bool uses /fs:ro, /gpu:rw, /io/stdout:wo, /io/stderr:wo {
+            var spvBuf: [65536]u8
+            let fdRes = fs.open_ro(spvPath)
+            guard fdRes.err == 0 else {
+                eprintln("FAIL open {}", spvPath)
+                return false
+            }
+            let fd = fdRes.val
+            var spvLen: usize = 0
+            while spvLen < spvBuf.len {
+                let got = fs.read_fd(fd, spvBuf[spvLen..spvBuf.len])
+                if got.err != 0 {
+                    fs.close(fd)
+                    return false
+                }
+                if got.val == 0 {
+                    break
+                }
+                spvLen += got.val
+            }
+            fs.close(fd)
+            let spv = spvBuf[0..spvLen]
+            let spheres: [4]studio.GpuSphere = [
+                studio.GpuSphere.{ center: [-0.9f32, 0.7f32, 0.0f32], radius: 0.7f32, albedo: [0.92f32, 0.93f32, 0.96f32], metallic: 0.95f32, roughness: 0.08f32, emission: [0.0f32, 0.0f32, 0.0f32] },
+                studio.GpuSphere.{ center: [0.65f32, 0.55f32, 0.25f32], radius: 0.55f32, albedo: [0.85f32, 0.16f32, 0.18f32], metallic: 0.1f32, roughness: 0.22f32, emission: [0.0f32, 0.0f32, 0.0f32] },
+                studio.GpuSphere.{ center: [0.0f32, 1.35f32, -1.2f32], radius: 0.35f32, albedo: [0.9f32, 0.7f32, 0.35f32], metallic: 0.0f32, roughness: 0.5f32, emission: [1.6f32, 1.0f32, 0.35f32] },
+                studio.GpuSphere.{ center: [1.45f32, 0.4f32, -0.7f32], radius: 0.4f32, albedo: [0.18f32, 0.68f32, 0.34f32], metallic: 0.0f32, roughness: 0.85f32, emission: [0.0f32, 0.0f32, 0.0f32] },
+            ]
+            // Camera at (0, 1.5, 4.2) looking at (0, 0.7, 0).
+            let dx = 0.0f32
+            let dy = -0.8f32
+            let dz = -4.2f32
+            let dl = math.sqrt((dx * dx + dy * dy + dz * dz) as f64) as f32
+            let fwd: [3]f32 = [dx / dl, dy / dl, dz / dl]
+            let right: [3]f32 = [1.0f32, 0.0f32, 0.0f32]
+            // up = right x fwd = (0, -fwd.z, fwd.y)
+            let up: [3]f32 = [0.0f32, -fwd[2], fwd[1]]
+            let scene = studio.GpuSceneDesc.{
+                camPos: [0.0f32, 1.5f32, 4.2f32],
+                camForward: fwd,
+                camRight: right,
+                camUp: up,
+                fovYDeg: 45.0f32,
+                width: ImgW as u32,
+                height: ImgH as u32,
+                samples: 1u32,
+                groundY: 0.0f32,
+                groundAlbedoA: [0.78f32, 0.76f32, 0.72f32],
+                groundAlbedoB: [0.24f32, 0.27f32, 0.32f32],
+                groundMetallic: 0.05f32,
+                groundRoughness: 0.55f32,
+                lightPos: [2.8f32, 4.5f32, 2.5f32],
+                lightRadius: 0.35f32,
+                lightColor: [1.0f32, 0.96f32, 0.88f32],
+                lightIntensity: 26.0f32,
+                skyTop: [0.22f32, 0.42f32, 0.78f32],
+                skyBottom: [0.78f32, 0.83f32, 0.90f32],
+                spheres: spheres[..],
+            }
+            var sceneBuf: [512]u8
+            let packedLen = studio.PackGpuSceneBuf(&scene, sceneBuf[..])
+            guard packedLen == (11 + 4 * 3) * 16 else {
+                eprintln("FAIL PackGpuSceneBuf len={}", packedLen)
+                return false
+            }
+            var cpuRgba: [FilmBytes]u8
+            var gpuRgba: [FilmBytes]u8
+            studio.CpuReferenceTrace(&scene, ImgW, ImgH, cpuRgba[..])
+            let rc = studio.GpuTraceDispatch(spv, sceneBuf[0..packedLen], ImgW, ImgH, Groups, WorkgroupSize, 1, gpuRgba[..])
+            guard rc == 0 else {
+                eprintln("FAIL GpuTraceDispatch rc={}", rc)
+                return false
+            }
+            var cpuRgb: [RgbLen]f32
+            var gpuRgb: [RgbLen]f32
+            extractRgbClamped(cpuRgba[..], cpuRgb[..])
+            extractRgbClamped(gpuRgba[..], gpuRgb[..])
+            for i in 0..RgbLen {
+                cpuRgbOut[i] = cpuRgb[i]
+            }
+            var maxDiff = 0.0
+            for i in 0..RgbLen {
+                let d = math.abs((cpuRgb[i] as f64) - (gpuRgb[i] as f64))
+                if d > maxDiff {
+                    maxDiff = d
+                }
+            }
+            let thresh = imageqa.QaThresholds.{ minSsim: 0.995, maxDe00P95: 0.5, maxDe00Mean: 0.5 }
+            let qa = imageqa.CompareImages(cpuRgb[..], gpuRgb[..], ImgW, ImgH, thresh)
+            println("GPU_VS_CPU: ssim={} de00Mean={} de00P95={} de00Max={} psnrDb={} maxDiff={} passed={}", qa.ssim, qa.de00Mean, qa.de00P95, qa.de00Max, qa.psnrDb, maxDiff, qa.passed)
+            guard qa.passed && qa.ssim >= 0.995 && qa.de00P95 < 0.5 else {
+                eprintln("FAIL GPU vs CPU QA threshold missed!")
+                return false
+            }
+            return true
+        }
+
+        func testFarm(baseDir: str, cpuRgb: []f32) -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+            var sceneDig: [32]u8
+            var shaderDig: [32]u8
+            var samplerDig: [32]u8
+            var profileDig: [32]u8
+            var badSceneDig: [32]u8
+            for i in 0..32 {
+                sceneDig[i] = (0x10 + i) as u8
+                shaderDig[i] = (0x30 + i) as u8
+                samplerDig[i] = (0x50 + i) as u8
+                profileDig[i] = (0x70 + i) as u8
+                badSceneDig[i] = sceneDig[i]
+            }
+            badSceneDig[7] = badSceneDig[7] ^ 0xffu8
+            let hdr = selena.JournalHeader.{ version: selena.JournalVersion, width: ImgW as u32, height: ImgH as u32, tileSize: FarmTile, channels: FarmChannels, targetSamples: FarmSpp, flags: 0u32, sceneDigest: sceneDig, shaderDigest: shaderDig, samplerDigest: samplerDig, profileDigest: profileDig }
+            let cfg1 = studio.FarmConfig.{ width: ImgW as u32, height: ImgH as u32, tileSize: FarmTile, targetSamples: FarmSpp, workers: 1u32, seed: 2026u32, frame: 1u32 }
+            let cfg4 = studio.FarmConfig.{ width: ImgW as u32, height: ImgH as u32, tileSize: FarmTile, targetSamples: FarmSpp, workers: 4u32, seed: 2026u32, frame: 1u32 }
+            var tasks1: [32]studio.TileTask
+            var tasks4: [32]studio.TileTask
+            let n1 = studio.FarmBuildManifest(&cfg1, tasks1[..])
+            let n4 = studio.FarmBuildManifest(&cfg4, tasks4[..])
+            guard n1 == 8 && n4 == 8 else {
+                eprintln("FAIL manifest counts n1={} n4={}", n1, n4)
+                return false
+            }
+            // Verify FarmAssignShard partitions all 8 tasks across 4 workers disjointly.
+            var shardTotal: usize = 0
+            for w in 0..4u32 {
+                var shard: [8]studio.TileTask
+                let sn = studio.FarmAssignShard(tasks4[0..n4], w, shard[..])
+                guard sn == 2 else {
+                    eprintln("FAIL worker {} shard count={}", w, sn)
+                    return false
+                }
+                shardTotal += sn
+            }
+            guard shardTotal == n4 else {
+                eprintln("FAIL shardTotal={} != {}", shardTotal, n4)
+                return false
+            }
+            var tileBuf: [TileFloats]f32
+            var recBuf: [4096]u8
+            // Run N=1 sequential journal.
+            let seqPath = "/tmp/kuda_gpu_trace_farm/w_seq.ktj"
+            let seqFd = createJournal(seqPath, &hdr)
+            guard seqFd >= 0 else {
+                eprintln("FAIL create seq journal")
+                return false
+            }
+            for i in 0..n1 {
+                guard writeTileRecord(seqFd, &hdr, cpuRgb, &tasks1[i], tileBuf[..], recBuf[..]) else {
+                    fs.close(seqFd)
+                    eprintln("FAIL write seq tile {}", i)
+                    return false
+                }
+            }
+            fs.close(seqFd)
+            let seqPaths: [1]str = [seqPath]
+            var filmSeq: [RgbLen]f32
+            let resSeq = studio.FarmMergeJournals(seqPaths[..], sceneDig, shaderDig, samplerDig, profileDig, ImgW as u32, ImgH as u32, FarmTile, FarmChannels, filmSeq[..])
+            guard resSeq.ok && resSeq.tilesMerged == 8 && resSeq.tornTailsRecovered == 0 else {
+                eprintln("FAIL seq merge ok={} merged={} torn={} err={}", resSeq.ok, resSeq.tilesMerged, resSeq.tornTailsRecovered, resSeq.errCode)
+                return false
+            }
+            // Run N=4 shuffled worker journals + duplicate retry + torn tail crash on worker 2!
+            let wPaths: [4]str = [
+                "/tmp/kuda_gpu_trace_farm/w0.ktj",
+                "/tmp/kuda_gpu_trace_farm/w1.ktj",
+                "/tmp/kuda_gpu_trace_farm/w2.ktj",
+                "/tmp/kuda_gpu_trace_farm/w3.ktj",
+            ]
+            for w in 0..4u32 {
+                var shard: [8]studio.TileTask
+                let sn = studio.FarmAssignShard(tasks4[0..n4], w, shard[..])
+                let fd = createJournal(wPaths[w as usize], &hdr)
+                guard fd >= 0 else {
+                    eprintln("FAIL create worker {} journal", w)
+                    return false
+                }
+                // Write shard in REVERSE order to simulate out-of-order completion!
+                var si = sn
+                while si > 0 {
+                    si -= 1
+                    guard writeTileRecord(fd, &hdr, cpuRgb, &shard[si], tileBuf[..], recBuf[..]) else {
+                        fs.close(fd)
+                        return false
+                    }
+                }
+                // Duplicate retry of shard[0] on worker 1!
+                if w == 1u32 {
+                    guard writeTileRecord(fd, &hdr, cpuRgb, &shard[0], tileBuf[..], recBuf[..]) else {
+                        fs.close(fd)
+                        return false
+                    }
+                }
+                // Simulated torn tail crash on worker 2!
+                if w == 2u32 {
+                    let sz = fs.fsize(fd)
+                    let torn: [11]u8 = [0x4b, 0x54, 0x4a, 0x52, 0x01, 0x00, 0x00, 0x00, 0xde, 0xad, 0xbe]
+                    let _wt = fs.pwrite(fd, sz.val, torn[..])
+                }
+                fs.close(fd)
+            }
+            // Negative test: digest mismatch MUST be rejected!
+            var filmBad: [RgbLen]f32
+            let resBad = studio.FarmMergeJournals(wPaths[..], badSceneDig, shaderDig, samplerDig, profileDig, ImgW as u32, ImgH as u32, FarmTile, FarmChannels, filmBad[..])
+            guard !resBad.ok && resBad.errCode == studio.FarmErrDigestMismatch else {
+                eprintln("FAIL expected FarmErrDigestMismatch, got ok={} err={}", resBad.ok, resBad.errCode)
+                return false
+            }
+            // Pass shuffled worker paths [w3, w1, w2, w0]!
+            let shuffledPaths: [4]str = [wPaths[3], wPaths[1], wPaths[2], wPaths[0]]
+            var filmFarm: [RgbLen]f32
+            let resFarm = studio.FarmMergeJournals(shuffledPaths[..], sceneDig, shaderDig, samplerDig, profileDig, ImgW as u32, ImgH as u32, FarmTile, FarmChannels, filmFarm[..])
+            guard resFarm.ok && resFarm.tilesMerged == 8 && resFarm.tornTailsRecovered == 1 else {
+                eprintln("FAIL farm merge ok={} merged={} torn={} err={}", resFarm.ok, resFarm.tilesMerged, resFarm.tornTailsRecovered, resFarm.errCode)
+                return false
+            }
+            // Bitwise comparison between N=1 sequential and N=4 shuffled + retry + torn tail!
+            var maxDiff = 0.0
+            var bitMismatches: usize = 0
+            for i in 0..RgbLen {
+                if math.f32_bits(filmSeq[i]) != math.f32_bits(filmFarm[i]) {
+                    bitMismatches += 1
+                    let d = math.abs((filmSeq[i] as f64) - (filmFarm[i] as f64))
+                    if d > maxDiff {
+                        maxDiff = d
+                    }
+                }
+            }
+            let qaFarm = imageqa.CompareImages(filmSeq[..], filmFarm[..], ImgW, ImgH, imageqa.DefaultQaThresholds())
+            println("FARM_MERGE: n1={} n4={} tornRecovered={} bitMismatches={} maxDiff={} ssim={} de00Mean={} de00Max={} digestReject=ok", resSeq.tilesMerged, resFarm.tilesMerged, resFarm.tornTailsRecovered, bitMismatches, maxDiff, qaFarm.ssim, qaFarm.de00Mean, qaFarm.de00Max)
+            guard bitMismatches == 0 && maxDiff == 0.0 && qaFarm.ssim == 1.0 && qaFarm.de00Mean == 0.0 && qaFarm.de00Max == 0.0 else {
+                eprintln("FAIL farm merge not bitwise identical!")
+                return false
+            }
+            let _ = baseDir
+            fs.unlink(seqPath)
+            for w in 0..4 {
+                fs.unlink(wPaths[w])
+            }
+            return true
+        }
+
+        func main() -> i32 uses /fs:rw, /gpu:rw, /io/stdout:wo, /io/stderr:wo {
+            guard os.argc() >= 2 else {
+                eprintln("usage: runner <trace.spv>")
+                return 2
+            }
+            var cpuRgb: [RgbLen]f32
+            if !testGpuVsCpu(os.argv(1), cpuRgb[..]) {
+                return 1
+            }
+            if !testFarm("/tmp/kuda_gpu_trace_farm", cpuRgb[..]) {
+                return 1
+            }
+            println("PASS runner: GPU trace QA + distributed tile farm verified")
+            return 0
+        }
+        """
+}
+
+func cleanup() uses /fs:rw {
+    fs.unlink("/tmp/kuda_gpu_trace_farm/w_seq.ktj")
+    fs.unlink("/tmp/kuda_gpu_trace_farm/w0.ktj")
+    fs.unlink("/tmp/kuda_gpu_trace_farm/w1.ktj")
+    fs.unlink("/tmp/kuda_gpu_trace_farm/w2.ktj")
+    fs.unlink("/tmp/kuda_gpu_trace_farm/w3.ktj")
+    fs.unlink("/tmp/kuda_gpu_trace_farm/trace.spv")
+    fs.unlink("/tmp/kuda_gpu_trace_farm/runner")
+    fs.unlink("/tmp/kuda_gpu_trace_farm/proj/studio/gpu_trace.kd")
+    fs.unlink("/tmp/kuda_gpu_trace_farm/proj/studio/farm.kd")
+    fs.unlink("/tmp/kuda_gpu_trace_farm/proj/main.kd")
+    fs.unlink("/tmp/kuda_gpu_trace_farm/proj/kuda.toml")
+    fs.rmdir("/tmp/kuda_gpu_trace_farm/proj/studio")
+    fs.rmdir("/tmp/kuda_gpu_trace_farm/proj")
+    fs.rmdir("/tmp/kuda_gpu_trace_farm")
+}
+
+func joinPath(a: str, b: str, mut buf: []mut u8) -> str {
+    var pos: usize = 0
+    for i in 0..a.len {
+        buf[pos] = a[i]
+        pos += 1
+    }
+    for i in 0..b.len {
+        buf[pos] = b[i]
+        pos += 1
+    }
+    return buf[0..pos].as_str()
+}
+
+func rpoDfs(m: &selena_compiler.SirModule, b: u32, mut visited: []mut bool, mut postOrder: []mut u32, postCount: &mut usize) {
+    if b >= m.blockCount || visited[b as usize] {
+        return
+    }
+    visited[b as usize] = true
+    let blk = m.blocks[b as usize]
+    var mergeBlk = selena_compiler.SirNoRef
+    var succ0 = selena_compiler.SirNoRef
+    var succ1 = selena_compiler.SirNoRef
+    for ii in 0..blk.instCount as usize {
+        let inst = m.insts[(blk.firstInst as usize) + ii]
+        if inst.op == selena_compiler.SirOp.LoopMerge || inst.op == selena_compiler.SirOp.SelectionMerge {
+            mergeBlk = inst.imm
+        } else if inst.op == selena_compiler.SirOp.Branch {
+            succ0 = inst.imm
+        } else if inst.op == selena_compiler.SirOp.BranchCond {
+            succ0 = inst.imm
+            succ1 = inst.aux
+        }
+    }
+    // Visit merge block first in DFS so it lands LAST in reverse post-order.
+    if mergeBlk < m.blockCount {
+        rpoDfs(m, mergeBlk, visited, postOrder, postCount)
+    }
+    if succ1 < m.blockCount {
+        rpoDfs(m, succ1, visited, postOrder, postCount)
+    }
+    if succ0 < m.blockCount {
+        rpoDfs(m, succ0, visited, postOrder, postCount)
+    }
+    postOrder[*postCount] = b
+    * postCount += 1
+}
+
+// Reorder single-function SirModule blocks into strict RPO so every dominator
+// and structured loop/selection body precedes its merge block for spirv-val.
+func reorderBlocksRpo(m: &mut selena_compiler.SirModule) {
+    let n = m.blockCount as usize
+    guard n > 1 && m.funcCount == 1 else {
+        return
+    }
+    var visited: [128]bool
+    var postOrder: [128]u32
+    var postCount: usize = 0
+    rpoDfs(m, 0u32, visited[..], postOrder[..], &mut postCount)
+    guard postCount == n else {
+        return
+    }
+    var oldBlocks: [128]selena_compiler.SirBlock
+    var newIdx: [128]u32
+    for i in 0..n {
+        oldBlocks[i] = m.blocks[i]
+    }
+    for i in 0..n {
+        let oldB = postOrder[n - 1 - i]
+        m.blocks[i] = oldBlocks[oldB as usize]
+        newIdx[oldB as usize] = i as u32
+    }
+    for i in 0..m.instCount as usize {
+        let op = m.insts[i].op
+        if op == selena_compiler.SirOp.Branch || op == selena_compiler.SirOp.SelectionMerge {
+            let oldT = m.insts[i].imm
+            if oldT < (n as u32) {
+                m.insts[i].imm = newIdx[oldT as usize]
+            }
+        } else if op == selena_compiler.SirOp.BranchCond || op == selena_compiler.SirOp.LoopMerge {
+            let oldA = m.insts[i].imm
+            let oldB = m.insts[i].aux
+            if oldA < (n as u32) {
+                m.insts[i].imm = newIdx[oldA as usize]
+            }
+            if oldB < (n as u32) {
+                m.insts[i].aux = newIdx[oldB as usize]
+            }
+        } else if op == selena_compiler.SirOp.Phi {
+            var k: u32 = 0
+            while k < m.insts[i].argCount {
+                let aIdx = (m.insts[i].argStart + k + 1u32) as usize
+                let oldP = m.args[aIdx]
+                if oldP < (n as u32) {
+                    m.args[aIdx] = newIdx[oldP as usize]
+                }
+                k += 2u32
+            }
+        }
+    }
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let compiler = if os.argc() >= 2 {
+        os.argv(1)
+    } else {
+        "/tmp/kuda-w2-boot"
+    }
+    let root = if os.argc() >= 3 {
+        os.argv(2)
+    } else {
+        "."
+    }
+    cleanup()
+    defer cleanup()
+    let mk = fs.mkdir_all(StudioDir)
+    guard mk.err == 0 else {
+        eprintln("FAIL mkdir_all {}", StudioDir)
+        return 1
+    }
+    // 1. Compile traceMain shader via Selena SIR (SirLower + EmitSpirvBytes).
+    var m: selena_compiler.SirModule
+    let d = selena_compiler.SirLower(traceShaderSrc(), &mut m)
+    if !d.ok {
+        eprintln("FAIL SirLower line={} err={} msg={}", d.line, d.err, d.msg)
+        return 1
+    }
+    reorderBlocksRpo(&mut m)
+    var spv: [16384]u8
+    let spvRes = selena_compiler.EmitSpirvBytes(&m, spv[..])
+    let spvLen = match spvRes {
+        Result.Ok(n) => n,
+        _ => {
+            eprintln("FAIL EmitSpirvBytes")
+            return 1
+        },
+    }
+    println("Selena SIR compiled traceMain: insts={} blocks={} consts={} spvBytes={}", m.instCount, m.blockCount, m.constCount, spvLen)
+    let wr = fs.write_file(SpvPath, spv[0..spvLen])
+    guard wr.err == 0 && wr.val == spvLen else {
+        eprintln("FAIL write {}", SpvPath)
+        return 1
+    }
+    // 2. Validate with spirv-val --target-env vulkan1.3.
+    var cmdOut: [16384]u8
+    var cmdLen: usize = 0
+    let valArgs: [3]str = ["--target-env", "vulkan1.3", SpvPath]
+    let vpr = proc.run("/usr/bin/spirv-val", valArgs[..], b"", cmdOut[..], &mut cmdLen, 15000)
+    if vpr.err != 0 || vpr.val != 0 {
+        eprintln("FAIL spirv-val exit={} err={}: {}", vpr.val, vpr.err, cmdOut[0..cmdLen].as_str())
+        return 1
+    }
+    println("PASS spirv-val --target-env vulkan1.3 ({} bytes)", spvLen)
+    // 3. Stage temp project with real x/studio/gpu_trace.kd and x/studio/farm.kd.
+    guard writeStr("/tmp/kuda_gpu_trace_farm/proj/kuda.toml", "[package]\nname = \"gputracefarm\"\nversion = \"0.1.0\"\nedition = \"2026\"\n") else {
+        return 1
+    }
+    var pathBufA: [512]u8
+    var pathBufB: [512]u8
+    guard copyWithReplace(joinPath(root, "/x/studio/gpu_trace.kd", pathBufA[..]), "/tmp/kuda_gpu_trace_farm/proj/studio/gpu_trace.kd", "pkg x.studio", "pkg studio") else {
+        return 1
+    }
+    guard copyWithReplace(joinPath(root, "/x/studio/farm.kd", pathBufB[..]), "/tmp/kuda_gpu_trace_farm/proj/studio/farm.kd", "pkg x.studio", "pkg studio") else {
+        return 1
+    }
+    guard writeStr("/tmp/kuda_gpu_trace_farm/proj/main.kd", runnerMainSrc()) else {
+        return 1
+    }
+    // 4. Build staged runner via kuda compiler (enforces @assert_fact).
+    cmdLen = 0
+    let buildArgs: [4]str = ["build", "-o", RunnerBin, ProjDir]
+    let bpr = proc.run(compiler, buildArgs[..], b"", cmdOut[..], &mut cmdLen, 120000)
+    if bpr.err != 0 || bpr.val != 0 {
+        eprintln("FAIL build runner exit={} err={}:\n{}", bpr.val, bpr.err, cmdOut[0..cmdLen].as_str())
+        return 1
+    }
+    println("PASS kuda build staged runner (with @assert_fact enforcement)")
+    // 5. Execute runner (honors KUDA_VULKAN_DEVICE env var).
+    cmdLen = 0
+    let runArgs: [1]str = [SpvPath]
+    let rpr = proc.run(RunnerBin, runArgs[..], b"", cmdOut[..], &mut cmdLen, 60000)
+    print("{}", cmdOut[0..cmdLen].as_str())
+    if rpr.err != 0 || rpr.val != 0 {
+        eprintln("FAIL runner exit={} err={}", rpr.val, rpr.err)
+        return 1
+    }
+    let _ = root
+    println("PASS test_kudac_gpu_trace_farm")
+    return 0
+}

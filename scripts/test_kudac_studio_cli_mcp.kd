@@ -1,0 +1,382 @@
+#!/usr/bin/env -S kuda run
+
+// End-to-end verification suite for the Wave-3 Studio CLI Session
+// (x/studio/cli.kd) and JSON-RPC 2.0 MCP Studio Bridge
+// (x/studio/mcp_bridge.kd).
+//
+// Stages a temporary kuda.toml project with the real source files under an
+// ordinary `kuda build`, runs a full agentic look-dev session exercising both
+// StudioExecCommand and StudioMcpHandle (plus negative cases), prints sample
+// JSON responses, and cleans up.
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [1048576]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var root: str
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used, "path pool full")
+    for i in 0..a.len {
+        pool[start + i] = a[i]
+    }
+    for i in 0..b.len {
+        pool[start + a.len + i] = b[i]
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 180000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func outText() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func replaceAll(src: []u8, oldStr: str, newStr: str, mut dst: []mut u8) -> usize {
+    let oldBytes = oldStr.bytes()
+    let newBytes = newStr.bytes()
+    var i: usize
+    var j: usize
+    while i < src.len {
+        if i + oldBytes.len <= src.len {
+            var matched = true
+            for k in 0..oldBytes.len {
+                if src[i + k] != oldBytes[k] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                for k in 0..newBytes.len {
+                    dst[j] = newBytes[k]
+                    j += 1
+                }
+                i += oldBytes.len
+                continue
+            }
+        }
+        dst[j] = src[i]
+        i += 1
+        j += 1
+    }
+    return j
+}
+
+func copyTransform(srcPath: str, dstPath: str, oldA: str, newA: str, oldB: str, newB: str) -> bool uses /fs:rw {
+    arena a(524288) {
+        let data = fs.read_file(a, srcPath)
+        if data.err != 0 {
+            println("FAIL: read {srcPath}: errno {data.err}")
+            return false
+        }
+        var buf1: [262144]u8
+        let n1 = replaceAll(data.val, oldA, newA, buf1[..])
+        if oldB.len > 0 {
+            var buf2: [262144]u8
+            let n2 = replaceAll(buf1[0..n1], oldB, newB, buf2[..])
+            let w = fs.write_file(dstPath, buf2[0..n2])
+            if w.err != 0 || w.val != n2 {
+                println("FAIL: write {dstPath}: errno {w.err}")
+                return false
+            }
+            return true
+        }
+        let w = fs.write_file(dstPath, buf1[0..n1])
+        if w.err != 0 || w.val != n1 {
+            println("FAIL: write {dstPath}: errno {w.err}")
+            return false
+        }
+    }
+    return true
+}
+
+func writeText(path: str, text: str) -> bool uses /fs:rw {
+    let w = fs.write_file(path, text.bytes())
+    if w.err != 0 || w.val != text.len {
+        println("FAIL: write {path}: errno {w.err}")
+        return false
+    }
+    return true
+}
+
+func cleanupTemp(dir: str) uses /fs:rw {
+    let selNames: [15]str = ["/proj/sel/strand.kd", "/proj/sel/subdivision.kd", "/proj/sel/fields.kd", "/proj/sel/ray.kd", "/proj/sel/bvh.kd", "/proj/sel/bvh_query.kd", "/proj/sel/ggx.kd", "/proj/sel/fiber.kd", "/proj/sel/sampling.kd", "/proj/sel/openpbr.kd", "/proj/sel/exr.kd", "/proj/sel/exr_studio.kd", "/proj/sel/tile_journal.kd", "/proj/sel/light_tree.kd", "/proj/sel/tlas.kd"]
+    for i in 0..15 {
+        fs.unlink(cat(dir, selNames[i]))
+    }
+    fs.unlink(cat(dir, "/preview.exr"))
+    fs.unlink(cat(dir, "/cli_mcp_runner"))
+    fs.unlink(cat(dir, "/proj/studio/pathtrace.kd"))
+    fs.unlink(cat(dir, "/proj/studio/cli.kd"))
+    fs.unlink(cat(dir, "/proj/studio/mcp_bridge.kd"))
+    fs.unlink(cat(dir, "/proj/main.kd"))
+    fs.unlink(cat(dir, "/proj/kuda.toml"))
+    fs.rmdir(cat(dir, "/proj/sel"))
+    fs.rmdir(cat(dir, "/proj/studio"))
+    fs.rmdir(cat(dir, "/proj"))
+    fs.rmdir(dir)
+}
+
+func appendLine(dst: &mut [65536]u8, pos: &mut usize, s: str) {
+    assert(*pos + s.len + 1 <= dst.len, "runner source overflow")
+    for i in 0..s.len {
+        dst[*pos + i] = s[i]
+    }
+    dst[*pos + s.len] = 10
+    * pos += s.len + 1
+}
+
+func buildRunnerPartA(dst: &mut [65536]u8, pos: &mut usize) {
+    appendLine(dst, pos, "pkg main")
+    appendLine(dst, pos, "import (")
+    appendLine(dst, pos, "    studioclimcptest.studio")
+    appendLine(dst, pos, "    std.json")
+    appendLine(dst, pos, "    std.stage")
+    appendLine(dst, pos, ")")
+    appendLine(dst, pos, "var gSess: studio.StudioSession")
+    appendLine(dst, pos, "var gResp: [65536]u8")
+    appendLine(dst, pos, "var gOut: [32768]u8")
+    appendLine(dst, pos, "var gTake: [16384]u8")
+    appendLine(dst, pos, "var gTextBuf: [32768]u8")
+    appendLine(dst, pos, "func containsBytes(hay: []u8, needle: str) -> bool {")
+    appendLine(dst, pos, "    let nb = needle.bytes()")
+    appendLine(dst, pos, "    if nb.len == 0 { return true }")
+    appendLine(dst, pos, "    if nb.len > hay.len { return false }")
+    appendLine(dst, pos, "    let limit = hay.len - nb.len + 1")
+    appendLine(dst, pos, "    for i in 0..limit {")
+    appendLine(dst, pos, "        var matched = true")
+    appendLine(dst, pos, "        for j in 0..nb.len {")
+    appendLine(dst, pos, "            if hay[i + j] != nb[j] { matched = false; break }")
+    appendLine(dst, pos, "        }")
+    appendLine(dst, pos, "        if matched { return true }")
+    appendLine(dst, pos, "    }")
+    appendLine(dst, pos, "    return false")
+    appendLine(dst, pos, "}")
+    appendLine(dst, pos, "func extractToolText(resp: []u8) -> ?[]u8 {")
+    appendLine(dst, pos, "    let resSpan = json.Field(resp, b\"result\")")
+    appendLine(dst, pos, "    guard resSpan.err == 0 else { return none }")
+    appendLine(dst, pos, "    let resRaw = resp[resSpan.val.start..resSpan.val.end]")
+    appendLine(dst, pos, "    let cSpan = json.Field(resRaw, b\"content\")")
+    appendLine(dst, pos, "    guard cSpan.err == 0 else { return none }")
+    appendLine(dst, pos, "    var itRes = json.NewArrIter(resRaw[cSpan.val.start..cSpan.val.end])")
+    appendLine(dst, pos, "    guard itRes.err == 0 else { return none }")
+    appendLine(dst, pos, "    var it = itRes.val")
+    appendLine(dst, pos, "    let first = it.Next()")
+    appendLine(dst, pos, "    guard first.err == 0 && first.val.len > 0 else { return none }")
+    appendLine(dst, pos, "    let tSpan = json.Field(first.val, b\"text\")")
+    appendLine(dst, pos, "    guard tSpan.err == 0 else { return none }")
+    appendLine(dst, pos, "    let dec = json.UnescapeString(first.val[tSpan.val.start..tSpan.val.end], gTextBuf[..])")
+    appendLine(dst, pos, "    guard dec.err == 0 else { return none }")
+    appendLine(dst, pos, "    return some(dec.val)")
+    appendLine(dst, pos, "}")
+    appendLine(dst, pos, "func isToolError(resp: []u8) -> bool {")
+    appendLine(dst, pos, "    let resSpan = json.Field(resp, b\"result\")")
+    appendLine(dst, pos, "    guard resSpan.err == 0 else { return true }")
+    appendLine(dst, pos, "    let resRaw = resp[resSpan.val.start..resSpan.val.end]")
+    appendLine(dst, pos, "    let errFlag = json.Field(resRaw, b\"isError\")")
+    appendLine(dst, pos, "    guard errFlag.err == 0 else { return true }")
+    appendLine(dst, pos, "    let b = json.ReadBool(resRaw[errFlag.val.start..errFlag.val.end], 0)")
+    appendLine(dst, pos, "    guard b.err == 0 else { return true }")
+    appendLine(dst, pos, "    return b.val.val")
+    appendLine(dst, pos, "}")
+    appendLine(dst, pos, "func getRpcErrCode(resp: []u8) -> ?i64 {")
+    appendLine(dst, pos, "    let eSpan = json.Field(resp, b\"error\")")
+    appendLine(dst, pos, "    guard eSpan.err == 0 else { return none }")
+    appendLine(dst, pos, "    let eRaw = resp[eSpan.val.start..eSpan.val.end]")
+    appendLine(dst, pos, "    let cSpan = json.Field(eRaw, b\"code\")")
+    appendLine(dst, pos, "    guard cSpan.err == 0 else { return none }")
+    appendLine(dst, pos, "    let iv = json.ReadI64(eRaw[cSpan.val.start..cSpan.val.end], 0)")
+    appendLine(dst, pos, "    guard iv.err == 0 else { return none }")
+    appendLine(dst, pos, "    return some(iv.val.val)")
+    appendLine(dst, pos, "}")
+}
+
+func buildRunnerPartB(dst: &mut [65536]u8, pos: &mut usize) {
+    appendLine(dst, pos, "func main() -> i32 uses /io/stdout:wo, /fs:rw {")
+    appendLine(dst, pos, "    guard os.argc() >= 2 else { return 10 }")
+    appendLine(dst, pos, "    let exrPath = os.argv(1)")
+    appendLine(dst, pos, "    studio.StudioSessionInit(&mut gSess)")
+    // 1. initialize + tools/list
+    appendLine(dst, pos, "    let initReq = b\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":1,\\\"method\\\":\\\"initialize\\\",\\\"params\\\":{}}\"")
+    appendLine(dst, pos, "    let initLen = studio.StudioMcpHandle(&mut gSess, initReq, gResp[..])")
+    appendLine(dst, pos, "    guard initLen > 0 else { println(\"FAIL initialize empty\"); return 1 }")
+    appendLine(dst, pos, "    let initResp = gResp[0..initLen]")
+    appendLine(dst, pos, "    guard containsBytes(initResp, \"\\\"id\\\":1\") && containsBytes(initResp, \"kuda-studio-mcp\") else { println(\"FAIL init: {}\", initResp.as_str()); return 1 }")
+    appendLine(dst, pos, "    println(\"SAMPLE initialize: {}\", initResp.as_str())")
+    appendLine(dst, pos, "    let listReq = b\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":\\\"list-2\\\",\\\"method\\\":\\\"tools/list\\\",\\\"params\\\":{}}\"")
+    appendLine(dst, pos, "    let listLen = studio.StudioMcpHandle(&mut gSess, listReq, gResp[..])")
+    appendLine(dst, pos, "    guard listLen > 0 else { println(\"FAIL tools/list empty\"); return 2 }")
+    appendLine(dst, pos, "    let listResp = gResp[0..listLen]")
+    appendLine(dst, pos, "    let toolNames: [6]str = [\"studio_list_params\", \"studio_set_param\", \"studio_pick_pixel\", \"studio_render_preview\", \"studio_compare_renders\", \"studio_save_take\"]")
+    appendLine(dst, pos, "    guard containsBytes(listResp, \"\\\"id\\\":\\\"list-2\\\"\") else { println(\"FAIL tools/list id: {}\", listResp.as_str()); return 2 }")
+    appendLine(dst, pos, "    for i in 0..6 { if !containsBytes(listResp, toolNames[i]) { println(\"FAIL missing tool {}\", toolNames[i]); return 2 } }")
+    appendLine(dst, pos, "    println(\"PASS tools/list: all 6 tools advertised\")")
+    // 2. studio_list_params
+    appendLine(dst, pos, "    let lpReq = b\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":3,\\\"method\\\":\\\"tools/call\\\",\\\"params\\\":{\\\"name\\\":\\\"studio_list_params\\\",\\\"arguments\\\":{}}}\"")
+    appendLine(dst, pos, "    let lpLen = studio.StudioMcpHandle(&mut gSess, lpReq, gResp[..])")
+    appendLine(dst, pos, "    let lpResp = gResp[0..lpLen]")
+    appendLine(dst, pos, "    let lpText = extractToolText(lpResp)")
+    appendLine(dst, pos, "    guard !isToolError(lpResp) && lpText.has_val else { println(\"FAIL studio_list_params: {}\", lpResp.as_str()); return 3 }")
+    appendLine(dst, pos, "    let lpJson = lpText.val")
+    appendLine(dst, pos, "    guard containsBytes(lpJson, \"/Set/Hero/Vase.coat_roughness\") && containsBytes(lpJson, \"\\\"domain\\\":\\\"look\\\"\") && containsBytes(lpJson, \"\\\"unit\\\":\\\"deg\\\"\") && containsBytes(lpJson, \"\\\"min\\\":0\") && containsBytes(lpJson, \"\\\"max\\\":1\") && containsBytes(lpJson, \"\\\"layer\\\":\\\"base\\\"\") else { println(\"FAIL schema: {}\", lpJson.as_str()); return 3 }")
+    appendLine(dst, pos, "    println(\"PASS studio_list_params: schema len={}B\", lpJson.len)")
+    // 3. Baseline studio_render_preview + CLI render --output <exr>
+    appendLine(dst, pos, "    let r1Req = b\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":4,\\\"method\\\":\\\"tools/call\\\",\\\"params\\\":{\\\"name\\\":\\\"studio_render_preview\\\",\\\"arguments\\\":{\\\"width\\\":32,\\\"height\\\":24,\\\"samples\\\":4,\\\"spectral\\\":false}}}\"")
+    appendLine(dst, pos, "    let r1Len = studio.StudioMcpHandle(&mut gSess, r1Req, gResp[..])")
+    appendLine(dst, pos, "    let r1Resp = gResp[0..r1Len]")
+    appendLine(dst, pos, "    let r1Text = extractToolText(r1Resp)")
+    appendLine(dst, pos, "    guard !isToolError(r1Resp) && r1Text.has_val else { println(\"FAIL r1: {}\", r1Resp.as_str()); return 4 }")
+    appendLine(dst, pos, "    guard containsBytes(r1Text.val, \"\\\"width\\\":32\") && containsBytes(r1Text.val, \"\\\"height\\\":24\") && containsBytes(r1Text.val, \"\\\"samples\\\":4\") && containsBytes(r1Text.val, \"\\\"maxAovErr\\\"\") else { println(\"FAIL r1 json: {}\", r1Text.val.as_str()); return 4 }")
+    appendLine(dst, pos, "    println(\"SAMPLE studio_render_preview (baseline): {}\", r1Text.val.as_str())")
+    appendLine(dst, pos, "    let exrCmd: [8]str = [\"render\", \"--size\", \"32x24\", \"--samples\", \"4\", \"--output\", exrPath, \"--json\"]")
+    appendLine(dst, pos, "    let exrRes = studio.StudioExecCommand(&mut gSess, exrCmd[..], gOut[..])")
+    appendLine(dst, pos, "    guard exrRes.ok && exrRes.exitCode == 0 && !containsBytes(gOut[0..exrRes.outLen], \"\\\"encodedExrBytes\\\":0\") else { println(\"FAIL exr: {}\", gOut[0..exrRes.outLen].as_str()); return 4 }")
+    appendLine(dst, pos, "    println(\"PASS CLI render --output EXR: {}\", gOut[0..exrRes.outLen].as_str())")
+    // 4. studio_set_param Look-only dirtyDomain check
+    appendLine(dst, pos, "    let setReq = b\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":5,\\\"method\\\":\\\"tools/call\\\",\\\"params\\\":{\\\"name\\\":\\\"studio_set_param\\\",\\\"arguments\\\":{\\\"param\\\":\\\"/Set/Hero/Vase.coat_roughness\\\",\\\"value\\\":\\\"0.12\\\"}}}\"")
+    appendLine(dst, pos, "    let setLen = studio.StudioMcpHandle(&mut gSess, setReq, gResp[..])")
+    appendLine(dst, pos, "    let setResp = gResp[0..setLen]")
+    appendLine(dst, pos, "    let setText = extractToolText(setResp)")
+    appendLine(dst, pos, "    guard !isToolError(setResp) && setText.has_val else { println(\"FAIL set: {}\", setResp.as_str()); return 5 }")
+    appendLine(dst, pos, "    guard containsBytes(setText.val, \"\\\"dirtyDomain\\\":4\") && containsBytes(setText.val, \"\\\"look\\\"\") && !containsBytes(setText.val, \"\\\"geo\\\"\") else { println(\"FAIL dirty: {}\", setText.val.as_str()); return 5 }")
+    appendLine(dst, pos, "    guard gSess.lastDirtyDomain == stage.DomainLook && (gSess.lastDirtyDomain & stage.DomainGeo) == 0 else { println(\"FAIL dirty bit {}\", gSess.lastDirtyDomain); return 5 }")
+    appendLine(dst, pos, "    guard math.abs(gSess.materials[0].params.coatRoughness - 0.12) < 1.0e-12 else { println(\"FAIL coatR {}\", gSess.materials[0].params.coatRoughness); return 5 }")
+    appendLine(dst, pos, "    println(\"SAMPLE studio_set_param: {}\", setText.val.as_str())")
+}
+
+func buildRunnerPartC(dst: &mut [65536]u8, pos: &mut usize) {
+    // 5. studio_pick_pixel
+    appendLine(dst, pos, "    let pickReq = b\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":6,\\\"method\\\":\\\"tools/call\\\",\\\"params\\\":{\\\"name\\\":\\\"studio_pick_pixel\\\",\\\"arguments\\\":{\\\"x\\\":16,\\\"y\\\":12}}}\"")
+    appendLine(dst, pos, "    let pickLen = studio.StudioMcpHandle(&mut gSess, pickReq, gResp[..])")
+    appendLine(dst, pos, "    let pickResp = gResp[0..pickLen]")
+    appendLine(dst, pos, "    let pickText = extractToolText(pickResp)")
+    appendLine(dst, pos, "    guard !isToolError(pickResp) && pickText.has_val else { println(\"FAIL pick: {}\", pickResp.as_str()); return 6 }")
+    appendLine(dst, pos, "    let pk = pickText.val")
+    appendLine(dst, pos, "    guard containsBytes(pk, \"\\\"hit\\\":true\") && containsBytes(pk, \"\\\"primPath\\\":\\\"/Set/Hero/Vase\\\"\") && containsBytes(pk, \"\\\"materialSlug\\\":\\\"celadon_glaze\\\"\") && containsBytes(pk, \"\\\"winningLayer\\\":\\\"session\\\"\") && containsBytes(pk, \"\\\"winningArc\\\":\\\"override\\\"\") && containsBytes(pk, \"\\\"directRadiance\\\"\") && containsBytes(pk, \"\\\"indirectRadiance\\\"\") else { println(\"FAIL pick json: {}\", pk.as_str()); return 6 }")
+    appendLine(dst, pos, "    println(\"SAMPLE studio_pick_pixel: {}\", pk.as_str())")
+    // 6. Post-edit render + compare
+    appendLine(dst, pos, "    let r2Req = b\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":7,\\\"method\\\":\\\"tools/call\\\",\\\"params\\\":{\\\"name\\\":\\\"studio_render_preview\\\",\\\"arguments\\\":{\\\"width\\\":32,\\\"height\\\":24,\\\"samples\\\":4,\\\"spectral\\\":false}}}\"")
+    appendLine(dst, pos, "    let r2Len = studio.StudioMcpHandle(&mut gSess, r2Req, gResp[..])")
+    appendLine(dst, pos, "    let r2Resp = gResp[0..r2Len]")
+    appendLine(dst, pos, "    guard !isToolError(r2Resp) else { println(\"FAIL r2: {}\", r2Resp.as_str()); return 7 }")
+    appendLine(dst, pos, "    let cmpReq = b\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":8,\\\"method\\\":\\\"tools/call\\\",\\\"params\\\":{\\\"name\\\":\\\"studio_compare_renders\\\",\\\"arguments\\\":{\\\"min_ssim\\\":0.0,\\\"max_de00_p95\\\":100.0,\\\"max_de00_mean\\\":100.0}}}\"")
+    appendLine(dst, pos, "    let cmpLen = studio.StudioMcpHandle(&mut gSess, cmpReq, gResp[..])")
+    appendLine(dst, pos, "    let cmpResp = gResp[0..cmpLen]")
+    appendLine(dst, pos, "    let cmpText = extractToolText(cmpResp)")
+    appendLine(dst, pos, "    guard !isToolError(cmpResp) && cmpText.has_val else { println(\"FAIL cmp: {}\", cmpResp.as_str()); return 7 }")
+    appendLine(dst, pos, "    let cm = cmpText.val")
+    appendLine(dst, pos, "    guard containsBytes(cm, \"\\\"ssim\\\"\") && containsBytes(cm, \"\\\"de00Mean\\\"\") && containsBytes(cm, \"\\\"de00P95\\\"\") && containsBytes(cm, \"\\\"hpRatio\\\"\") && containsBytes(cm, \"\\\"passed\\\":true\") else { println(\"FAIL cmp json: {}\", cm.as_str()); return 7 }")
+    appendLine(dst, pos, "    println(\"SAMPLE studio_compare_renders: {}\", cm.as_str())")
+    // 7. Save take -> reset -> load take
+    appendLine(dst, pos, "    let saveReq = b\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":9,\\\"method\\\":\\\"tools/call\\\",\\\"params\\\":{\\\"name\\\":\\\"studio_save_take\\\",\\\"arguments\\\":{}}}\"")
+    appendLine(dst, pos, "    let saveLen = studio.StudioMcpHandle(&mut gSess, saveReq, gResp[..])")
+    appendLine(dst, pos, "    let saveResp = gResp[0..saveLen]")
+    appendLine(dst, pos, "    guard !isToolError(saveResp) else { println(\"FAIL save_take: {}\", saveResp.as_str()); return 8 }")
+    appendLine(dst, pos, "    let takeLenOpt = studio.StudioSaveTakeJson(&gSess, gTake[..])")
+    appendLine(dst, pos, "    guard takeLenOpt.has_val else { println(\"FAIL StudioSaveTakeJson\"); return 8 }")
+    appendLine(dst, pos, "    let takeData = gTake[0..takeLenOpt.val]")
+    appendLine(dst, pos, "    println(\"SAMPLE take JSON: {}\", takeData.as_str())")
+    appendLine(dst, pos, "    let resetCmd: [1]str = [\"reset\"]")
+    appendLine(dst, pos, "    let resetRes = studio.StudioExecCommand(&mut gSess, resetCmd[..], gOut[..])")
+    appendLine(dst, pos, "    guard resetRes.ok && math.abs(gSess.materials[0].params.coatRoughness - 0.12) > 1.0e-3 else { println(\"FAIL reset coatR {}\", gSess.materials[0].params.coatRoughness); return 8 }")
+    appendLine(dst, pos, "    let loadRes = studio.StudioLoadTakeJson(&mut gSess, takeData, gOut[..])")
+    appendLine(dst, pos, "    guard loadRes.ok && math.abs(gSess.materials[0].params.coatRoughness - 0.12) < 1.0e-12 else { println(\"FAIL load coatR={} out={}\", gSess.materials[0].params.coatRoughness, gOut[0..loadRes.outLen].as_str()); return 8 }")
+    appendLine(dst, pos, "    guard studio.StudioHasOverride(&gSess, \"/Set/Hero/Vase\", \"coat_roughness\") else { println(\"FAIL restored origin\"); return 8 }")
+    appendLine(dst, pos, "    println(\"PASS take persistence: save -> reset -> load restored coat_roughness=0.12 (session/override)\")")
+    // 8. Negative tests
+    appendLine(dst, pos, "    let badMethodReq = b\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":10,\\\"method\\\":\\\"studio/nope\\\",\\\"params\\\":{}}\"")
+    appendLine(dst, pos, "    let bmLen = studio.StudioMcpHandle(&mut gSess, badMethodReq, gResp[..])")
+    appendLine(dst, pos, "    let bmCode = getRpcErrCode(gResp[0..bmLen])")
+    appendLine(dst, pos, "    guard bmCode.has_val && bmCode.val == -32601 else { println(\"FAIL bm: {}\", gResp[0..bmLen].as_str()); return 9 }")
+    appendLine(dst, pos, "    let badToolReq = b\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":11,\\\"method\\\":\\\"tools/call\\\",\\\"params\\\":{\\\"name\\\":\\\"studio_bogus\\\",\\\"arguments\\\":{}}}\"")
+    appendLine(dst, pos, "    let btLen = studio.StudioMcpHandle(&mut gSess, badToolReq, gResp[..])")
+    appendLine(dst, pos, "    let btCode = getRpcErrCode(gResp[0..btLen])")
+    appendLine(dst, pos, "    guard btCode.has_val && btCode.val == -32601 else { println(\"FAIL bt: {}\", gResp[0..btLen].as_str()); return 9 }")
+    appendLine(dst, pos, "    let badSetCmd: [2]str = [\"set\", \"/Set/Hero/Vase.coat_roughness=2.5\"]")
+    appendLine(dst, pos, "    let badSetRes = studio.StudioExecCommand(&mut gSess, badSetCmd[..], gOut[..])")
+    appendLine(dst, pos, "    guard !badSetRes.ok && badSetRes.exitCode != 0 && containsBytes(gOut[0..badSetRes.outLen], \"out_of_range\") && math.abs(gSess.materials[0].params.coatRoughness - 0.12) < 1.0e-12 else { println(\"FAIL badSet: {}\", gOut[0..badSetRes.outLen].as_str()); return 9 }")
+    appendLine(dst, pos, "    let badJsonReq = b\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":12,\"")
+    appendLine(dst, pos, "    let bjLen = studio.StudioMcpHandle(&mut gSess, badJsonReq, gResp[..])")
+    appendLine(dst, pos, "    let bjCode = getRpcErrCode(gResp[0..bjLen])")
+    appendLine(dst, pos, "    guard bjCode.has_val && bjCode.val == -32700 else { println(\"FAIL bj: {}\", gResp[0..bjLen].as_str()); return 9 }")
+    appendLine(dst, pos, "    let badPickReq = b\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":13,\\\"method\\\":\\\"tools/call\\\",\\\"params\\\":{\\\"name\\\":\\\"studio_pick_pixel\\\",\\\"arguments\\\":{\\\"x\\\":16}}}\"")
+    appendLine(dst, pos, "    let bpLen = studio.StudioMcpHandle(&mut gSess, badPickReq, gResp[..])")
+    appendLine(dst, pos, "    let bpCode = getRpcErrCode(gResp[0..bpLen])")
+    appendLine(dst, pos, "    guard bpCode.has_val && bpCode.val == -32602 else { println(\"FAIL bp: {}\", gResp[0..bpLen].as_str()); return 9 }")
+    appendLine(dst, pos, "    println(\"PASS negative tests: -32601 method/tool, out_of_range --set, -32700 parse error, -32602 invalid params\")")
+    appendLine(dst, pos, "    println(\"PASS test_kudac_studio_cli_mcp: all CLI session and MCP bridge checks passed\")")
+    appendLine(dst, pos, "    return 0")
+    appendLine(dst, pos, "}")
+}
+
+func main() -> i32 uses /io/stdout:wo, /fs:rw, /proc:exec {
+    compiler = "kuda"
+    root = "."
+    if os.argc() >= 2 {
+        let a = os.argv(1)
+        if a.len > 0 {
+            compiler = a
+        }
+    }
+    if os.argc() >= 3 {
+        let a = os.argv(2)
+        if a.len > 0 {
+            root = a
+        }
+    }
+    let dir = "/tmp/kuda_test_studio_cli_mcp"
+    cleanupTemp(dir)
+    defer cleanupTemp(dir)
+    let projDir = cat(dir, "/proj")
+    let selDir = cat(projDir, "/sel")
+    let stDir = cat(projDir, "/studio")
+    let mk1 = fs.mkdir_all(selDir)
+    let mk2 = fs.mkdir_all(stDir)
+    assert(mk1.err == 0 && mk2.err == 0, "mkdir temp proj")
+    assert(writeText(cat(projDir, "/kuda.toml"), "[package]\nname = \"studioclimcptest\"\nversion = \"0.1.0\"\nedition = \"2026\"\n"), "write kuda.toml")
+    let selFiles: [15]str = ["/stdlib/selena/geometry/strand.kd", "/stdlib/selena/geometry/subdivision.kd", "/stdlib/selena/geometry/fields.kd", "/stdlib/selena/geometry/ray.kd", "/stdlib/selena/geometry/bvh.kd", "/stdlib/selena/geometry/bvh_query.kd", "/stdlib/selena/geometry/ggx.kd", "/stdlib/selena/geometry/fiber.kd", "/stdlib/selena/geometry/sampling.kd", "/stdlib/selena/geometry/openpbr.kd", "/stdlib/selena/geometry/exr.kd", "/stdlib/selena/geometry/exr_studio.kd", "/stdlib/selena/tile_journal.kd", "/stdlib/selena/geometry/light_tree.kd", "/stdlib/selena/geometry/tlas.kd"]
+    let selNames: [15]str = ["/strand.kd", "/subdivision.kd", "/fields.kd", "/ray.kd", "/bvh.kd", "/bvh_query.kd", "/ggx.kd", "/fiber.kd", "/sampling.kd", "/openpbr.kd", "/exr.kd", "/exr_studio.kd", "/tile_journal.kd", "/light_tree.kd", "/tlas.kd"]
+    for i in 0..15 {
+        assert(copyTransform(cat(root, selFiles[i]), cat(selDir, selNames[i]), "pkg std.selena", "pkg sel", "", ""), "copy selena file")
+    }
+    assert(copyTransform(cat(root, "/x/studio/pathtrace.kd"), cat(stDir, "/pathtrace.kd"), "pkg x.studio", "pkg studio", "std.selena", "studioclimcptest.sel as selena"), "copy pathtrace.kd")
+    assert(copyTransform(cat(root, "/x/studio/cli.kd"), cat(stDir, "/cli.kd"), "pkg x.studio", "pkg studio", "std.selena", "studioclimcptest.sel as selena"), "copy cli.kd")
+    assert(copyTransform(cat(root, "/x/studio/mcp_bridge.kd"), cat(stDir, "/mcp_bridge.kd"), "pkg x.studio", "pkg studio", "std.selena", "studioclimcptest.sel as selena"), "copy mcp_bridge.kd")
+    var srcBuf: [65536]u8
+    var srcLen: usize = 0
+    buildRunnerPartA(&mut srcBuf, &mut srcLen)
+    buildRunnerPartB(&mut srcBuf, &mut srcLen)
+    buildRunnerPartC(&mut srcBuf, &mut srcLen)
+    assert(writeText(cat(projDir, "/main.kd"), srcBuf[0..srcLen].as_str()), "write main.kd")
+    let binPath = cat(dir, "/cli_mcp_runner")
+    let buildArgs: [4]str = ["build", "-o", binPath, projDir]
+    let brc = run(compiler, buildArgs[..])
+    if brc != 0 {
+        println("FAIL: ordinary kuda build failed (exit {brc}):")
+        println("{outText()}")
+        return 1
+    }
+    println("ok: ordinary kuda build")
+    let runArgs: [1]str = [cat(dir, "/preview.exr")]
+    let rrc = run(binPath, runArgs[..])
+    println("{outText()}")
+    if rrc != 0 {
+        println("FAIL: cli_mcp_runner failed (exit {rrc})")
+        return 1
+    }
+    return 0
+}
