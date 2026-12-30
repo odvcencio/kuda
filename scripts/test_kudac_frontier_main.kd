@@ -167,8 +167,71 @@ func reject(name: str, source: str, code: str) uses /proc:exec, /fs:rw, /io/stdo
         used = mark
         return
     }
+    if buildFlag("--direct", out, src) == 0 || !contains(text(), code) {
+        failCase(name, cat("expected --direct ", code), text())
+        used = mark
+        return
+    }
     passCase(name)
     used = mark
+}
+
+func testSafety() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    reject("returning a reference to a temporary", "func leak() -> &i32 { return &5 }\nfunc main() { let p = leak() }", "KD3002")
+    reject("record constant field write", "struct P { x: i32 }\nconst A: P = P.{ x: 1 }\nfunc main() { A.x = 5 }", "KD3005")
+    reject("mutable borrow of record constant", "struct P { x: i32 }\nconst A: P = P.{ x: 1 }\nfunc set(p: &mut P) { p.x = 5 }\nfunc main() { set(&mut A) }", "KD3005")
+    reject("mutable method on a constant", "struct P { x: i32 }\nconst A: P = P.{ x: 1 }\nfunc (self: &mut P) inc() { self.x += 1 }\nfunc main() { A.inc() }", "KD2015")
+    reject("package initializer type", "struct P { x: bool }\nvar A: P = P.{ x: 1 }\nfunc main() {}", "KD2015")
+    reject("package field overflow", "struct P { x: u8 }\nvar A: P = P.{ x: 300 }\nfunc main() {}", "KD2004")
+    reject("float in integer field", "struct P { x: i32 }\nvar A: P = P.{ x: 1.5 }\nfunc main() {}", "KD2402")
+    reject("named constant overflow", "struct P { x: i32 }\nconst N = 5000000000\nvar P0: P = P.{x:N}\nfunc main() {}", "KD2004")
+    reject("enum payload overflow", "enum E { One(u8) }\nconst V: E = E.One(257)\nfunc main() {}", "KD2004")
+    reject("ambiguous generic method", "trait Into<T> { func into(self: &Self) -> T }\nstruct A { x: i32 }\nimpl Into<i64> for A { func into(self: &A) -> i64 { return 9000000001 } }\nimpl Into<i32> for A { func into(self: &A) -> i32 { return 32 } }\nfunc main() { let a = A.{ x: 2 }\nlet x: i32 = a.into() }", "KD2803")
+    reject("map parameter does not match element", "func main() { var a: [2]i32\nlet n = a.iter().map(|x: str| x).sum() }", "KD2015")
+    reject("fold parameter does not match element", "func main() { var a: [2]i32\nlet n = a.iter().fold(0i32, |sum: i32, x: i64| sum + x) }", "KD2015")
+    reject("channel duplicates a linear value", "linear struct F { n: i32 }\nfunc main() { let c = chan<F>(1) }", "KD3101")
+    reject("fill duplicates a linear value", "linear struct F { n: i32 }\nfunc main() { var a: [2]F\nfill(a, F.{ n: 3 }) }", "KD3101")
+    reject("copy duplicates a linear value", "linear struct F { n: i32 }\nfunc main() { var a: [2]F\nvar b: [2]F\nlet _ = copy(a, b) }", "KD3101")
+    reject("secret formatting", "@constant_time\nfunc probe(k: i32) -> usize { var buf: [64]u8\nvar pos: usize\nreturn fmt.append(buf[..], &mut pos, \"{}\", k) }\nfunc main() { let _ = probe(7) }", "KD4401")
+    reject("secret iteration", "@constant_time\nfunc foo(k: [6]i32) -> bool { return k.iter().any(|x| x == 5) }\nfunc main() { var a: [6]i32\nlet x = foo(a) }", "KD4401")
+    reject("secret propagation", "@constant_time\nfunc probe(x: ?i32) -> ?i32 { let n = x?\nreturn some(n + 1) }\nfunc main() { let _ = probe(some(3)) }", "KD4401")
+    reject("literal arena exceeds stack limit", "func main() { arena a(12000000) { let _ = a } }", "KD8003")
+    reject("dynamic arena exceeds stack budget", "@budget(stack = 1KiB)\nfunc main() { let n = 60000\narena a(n) {} }", "KD8003")
+    reject("parallel loop exceeds function thread budget", "@budget(threads = 2)\nfunc f() { var a: [8]i32\npar for i in 0..8 { a[i] = 1 } }\nfunc main() { f() }", "KD3006")
+    reject("break would exit just one chunk", "func main() { var a: [8]i32\npar for i in 0..8 { if i == 4 { break }\na[i] += 1 } }", "KD3007")
+    reject("parallel race through call writes shared global", "var total: i64\nfunc add(k: i64) { total += k }\nfunc main() { par for i in 0..100 { add(1) } }", "KD3007")
+    reject("parallel race through mutable slice argument", "func bump(s: []mut i32) { s[0] += 1 }\nfunc main() { var a: [8]i32\npar for i in 0..8 { bump(a[..]) } }", "KD3007")
+    reject("parallel race through package counter", "var total: i64\nfunc main() { par for i in 0..100 { total += 1 } }", "KD3007")
+    reject("parallel race through mutable method receiver", "struct P { x: i32 }\nfunc (self: &mut P) inc() { self.x += 1 }\nfunc main() { var c: P\npar for i in 0..8 { c.inc() } }", "KD3007")
+    reject("parallel race through overlapping modulo index", "func main() { var a: [8]i32\npar for i in 0..8 { a[i%4] += 1 } }", "KD3007")
+    reject("parallel race through iteration-local view", "func main() { var a: [8]i32\npar for i in 0..8 { let s = a[..]\ns[0] += 1 } }", "KD3007")
+    reject("parallel race through dereference", "func main() { var n: i32\nlet p = &mut n\npar for i in 0..8 { (*p) = (*p) + 1 } }", "KD3007")
+    reject("parallel race through shadow leaves scope", "func main() { var n: i32\npar for i in 0..8 { if i == 0 { var n: i32 }\nn += 1 } }", "KD3007")
+    reject("parallel race through read from another iteration", "func main() { var a: [8]i32\npar for i in 1..8 { a[i] += a[i-1] } }", "KD3007")
+    reject("parallel race through shadowed loop index", "func main() { var a: [8]i32\npar for i in 0..8 { let i = 1\na[i] += 1 } }", "KD3007")
+    reject("parallel race through view of neighbor", "func main() { var a: [8]i32\npar for i in 1..8 { let s = a[..]\ns[i] += a[i-1] } }", "KD3007")
+    reject("parallel race through captured view", "func main() { var a: [8]i32\nlet s = a[..]\npar for i in 1..8 { s[i] += a[i-1] } }", "KD3007")
+    reject("parallel race through overlapping views with the same index", "func main() { var a: [8]i32\nlet s = a[1..]\npar for i in 0..7 { s[i] += a[i] } }", "KD3007")
+    okRun("signed range across zero", "func main() uses /io/stdout:wo { let lo: i64 = -5\nlet hi: i64 = 5\nvar total: i64\npar for i in lo..hi { let _ = atomic.add_i64(&mut total, 1) }\nprintln(\"{}\", total) }", 0, "10\n")
+    okRun("empty range ending below zero", "func main() { let hi: i64 = -4\nvar a: [8]i32\npar for i in 0..hi { a[i] = 1 } }", 0, "")
+    okRun("Unicode escapes around a format field", "func main() uses /io/stdout:wo { println(\"\\u{41} {} \\u{1F32F}\", 42) }", 0, "A 42 🌯\n")
+    okRun("same iteration may read and write one element", "func main() { var a: [8]i32\npar for i in 0..8 { let t = a[i]\na[i] = t + 1 } }", 0, "")
+    okRun("non-overlapping captured slice indices", "func main() { var a: [8]i32\nlet s = a[1..]\npar for i in 0..7 { s[i] += i as i32 } }", 0, "")
+    okRun("iterator annotation matches", "func main() { var a: [2]i32\nlet n = a.iter().map(|x: i32| x + 1).sum() }", 0, "")
+    okRun("ready alt arms rotate", "func pick(a: chan<i32>, b: chan<i32>) -> i32 {\n    alt {\n        x := <-a => { return x }\n        y := <-b => { return y }\n    }\n    return 0\n}\nfunc main() -> i32 {\n    let a = chan<i32>(1)\n    let b = chan<i32>(1)\n    a <- 1\n    b <- 2\n    var total: i32 = 0\n    for i in 0..40 {\n        let n = pick(a, b)\n        if n == 1 { a <- n } else { b <- n }\n        total += n\n    }\n    return total\n}", 60, "")
+    okRun("a lone alt reports deadlock", "func main() -> i32 {\n    let a = chan<i32>(1)\n    alt { x := <-a => { return x } }\n    return 1\n}", 35, "")
+    okRun("an alt wakes on a sibling send", "func main() -> i32 {\n    let a = chan<i32>(1)\n    var result: i32\n    par {\n        { alt { x := <-a => { result = x } } }\n        { a <- 37 }\n    }\n    return result\n}", 37, "")
+    let src = path("no_panic.kd")
+    if !save(src, "pkg main\n@no_panic\nfunc main() { let n = 60000\narena a(n) {} }\n") || run(compiler, ["verify", src]) == 0 || !contains(text(), "KD3204") {
+        failCase("@no_panic dynamic arena", "expected KD3204", text())
+    } else {
+        passCase("@no_panic dynamic arena")
+    }
+    if !save(src, "pkg main\n@no_panic\nfunc main() { let n = 0\nlet a = chan<i32>(n) }\n") || run(compiler, ["verify", src]) == 0 || !contains(text(), "KD3204") {
+        failCase("@no_panic dynamic channel", "expected KD3204", text())
+    } else {
+        passCase("@no_panic dynamic channel")
+    }
 }
 
 func testParFor() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
@@ -578,10 +641,13 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         return 2
     }
     compiler = os.argv(1)
-    folder = cat("/tmp/kuda_frontier_main_", "")
-    let _rm = run("/bin/rm", ["-rf", folder][..])
-    let _mk = fs.mkdir_all(folder)
+    let mk = ["-d", "-t", "kudac-frontier.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10 {
+        return 2
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
     testParFor()
+    testSafety()
     testAltAndChan()
     testIterPipelines()
     testCapsAndRand()

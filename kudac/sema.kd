@@ -1727,6 +1727,8 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
         if sym == safety_par_sym {
             // Every callee's receiver is known once flow has visited all bodies.
             fl_par(src, walk_node() as u32, di)
+        } else if sym == fl_par_for {
+            fl_parallel_loop(src, walk_node() as u32, di)
         }
         if sym == g_sym_attribute && ast_kind[di] != AST_DECL_STRUCT {
             let attr = walk_child(1)
@@ -2347,6 +2349,8 @@ const (
     SAFETY_WRITE: u32 = 2
     SAFETY_ATOMIC: u32 = 4
     SAFETY_SCRATCH: u32 = 8
+    SAFETY_ELEMENT: u32 = 16
+    SAFETY_ELEMENT_READ: u32 = 32
 )
 
 func safety_record(src: []u8, di: u32, group: usize, name: ChildSpan, mode: u32) {
@@ -3939,6 +3943,12 @@ func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool,
                 }
             }
             let root = sema_cst_root_ident(src, operand.nd, operand.off)
+            if root.sym != g_sym_identifier {
+                // Taking the address of a value creates a stack temporary.
+                // A reference to it may not outlive its enclosing block.
+                sema_orig_depth = sema_block_depth
+                return SEMA_ORIGIN_STACK
+            }
             if root.sym == g_sym_identifier {
                 let slot = sema_local_index(src, root)
                 if slot < sema_call_local_count {
@@ -4280,6 +4290,9 @@ func sema_borrow_sets_overlap(slot_a: usize, slot_b: usize) -> bool {
 
 func sema_check_local_borrow(src: []u8, di: u32, slot: usize, nd: u32, off: u32, at: u32, is_reassign: bool) {
     let cur = sema_cst_unwrap(nd, off)
+    if sema_local_is_slice[slot] && (fl_sym(cur.nd) == sema_slice_sym || fl_sym(cur.nd) == g_sym_identifier) {
+        sema_slice_source[slot] = cur.nd
+    }
     if sema_has_codecs {
         sema_slice_source[slot] = fl_writer_output(src, cur.nd)
         if sema_slice_source[slot] != 0 {
@@ -7809,11 +7822,99 @@ var fl_eff_stamp: u32
 
 var fl_eff_local: [1024]u32
 
+var fl_eff_view: [1024]bool
+
 var fl_eff_locals: usize
 
 var fl_eff_calls: u32
 
 var fl_eff_atomic: bool
+
+// A parallel iteration may write a captured array only at its own index.
+// Keep reads of different indices visible to the same conflict check.
+var fl_eff_index: u32
+
+// A view created by an iteration can have its own offset. Its subscript
+// alone cannot prove that it names disjoint storage across iterations.
+func fl_iteration_view(src: []u8, name: u32) -> bool {
+    var count = fl_eff_locals
+    while count > 0 {
+        count -= 1
+        if fl_text(src, fl_eff_local[count]) == fl_text(src, name) {
+            return fl_eff_view[count]
+        }
+    }
+    return false
+}
+
+// Resolve outer slices to the captured array. Each step must reach an
+// earlier binding, including when a view shadows an existing name.
+func fl_iteration_root(src: []u8, name: u32) -> u32 {
+    var root = name
+    var bound = sema_call_local_count
+    while fl_sym(root) == g_sym_identifier {
+        let slot = sema_local_index(src, ChildSpan.{ st: lw_start[root], en: lw_start[root] + cst_size[root] })
+        if slot >= bound || sema_slice_source[slot] == 0 {
+            break
+        }
+        bound = slot
+        var init = sema_slice_source[slot]
+        if fl_sym(init) == sema_slice_sym {
+            init = lw_first[init]
+        }
+        if fl_sym(init) != g_sym_identifier {
+            break
+        }
+        root = init
+    }
+    return root
+}
+
+func fl_iteration_element(src: []u8, n: u32) -> bool {
+    var item = n
+    while fl_sym(item) == g_ssym_field_expr {
+        item = lw_first[item]
+    }
+    if fl_sym(item) != fl_index || fl_sym(lw_first[item]) != g_sym_identifier {
+        return false
+    }
+    let index = lw_next[lw_next[lw_first[item]]]
+    if fl_sym(index) != g_sym_identifier || fl_text(src, index) != fl_text(src, fl_eff_index) {
+        return false
+    }
+    // An inner binding with the same spelling is a different index.
+    return !fl_eff_hidden(src, index, 1, false) && !fl_iteration_view(src, lw_first[item])
+}
+
+func fl_parallel_loop(src: []u8, n: u32, di: u32) {
+    let loop = fl_child(n, fl_for)
+    let body = fl_child(loop, g_sym_block)
+    fl_eff_reset()
+    fl_eff_stamp += 1
+    fl_eff_index = fl_child(loop, g_sym_identifier)
+    fl_eff_declare(fl_eff_index)
+    fl_effects(src, body, 1, 0, 0, 0)
+    fl_eff_index = 0
+    // Two iterations have the same effects, except that a[i] in one is
+    // disjoint from a[i] in the other. Calls can see the same package data.
+    for i in 0..fl_eff_count {
+        let mode = fl_eff_mode[i] & ~SAFETY_ELEMENT_READ
+        if mode == SAFETY_ELEMENT {
+            let root = fl_iteration_root(src, fl_eff_name[i])
+            for j in 0..fl_eff_count {
+                if i != j && fl_text(src, root) == fl_text(src, fl_iteration_root(src, fl_eff_name[j])) {
+                    sema_push_diag(3007, SEMA_SEV_ERROR, lw_start[fl_eff_name[i]], di)
+                    return
+                }
+            }
+        }
+        if mode == 0 || mode == SAFETY_READ || fl_eff_mode[i] == SAFETY_ATOMIC || mode == SAFETY_ELEMENT {
+            continue
+        }
+        sema_push_diag(3007, SEMA_SEV_ERROR, lw_start[fl_eff_name[i]], di)
+        return
+    }
+}
 
 func fl_eff_target(src: []u8, call: u32) -> u32 {
     let di = cost_target[call]
@@ -7973,7 +8074,7 @@ func fl_eff_same(src: []u8, i: usize, name: u32, scratch: u32) -> bool {
 
 func fl_eff_add(src: []u8, name: u32, mode: u32, branch: u32, site: u32, scratch: u32) {
     for i in 0..fl_eff_count {
-        if fl_eff_branch[i] == branch && (fl_eff_site[i] != 0) == (site != 0) && fl_eff_same(src, i, name, scratch) {
+        if fl_eff_branch[i] == branch && (fl_eff_index != 0 || (fl_eff_site[i] != 0) == (site != 0)) && fl_eff_same(src, i, name, scratch) {
             fl_eff_mode[i] |= mode
             return
         }
@@ -8007,6 +8108,10 @@ func fl_eff_global(src: []u8, n: u32, frame: usize, direct: bool) -> bool {
     if fl_sym(n) != g_sym_identifier {
         return false
     }
+    if fl_eff_index != 0 && direct {
+        // In a parallel loop, outer locals are shared just like globals.
+        return !fl_eff_hidden(src, n, frame, false) || fl_iteration_view(src, n)
+    }
     let id = fl_package_name(src, lw_start[n], lw_start[n] + cst_size[n])
     return id != fl_globals && !fl_global_fixed[id] && !fl_eff_hidden(src, n, frame, direct)
 }
@@ -8020,6 +8125,7 @@ func fl_eff_declare(name: u32) {
         return
     }
     fl_eff_local[fl_eff_locals] = name
+    fl_eff_view[fl_eff_locals] = false
     fl_eff_locals += 1
 }
 
@@ -8049,6 +8155,15 @@ func fl_effects(src: []u8, n: u32, branch: u32, site: u32, frame: usize, depth: 
     let sym = fl_sym(n)
     let first = lw_first[n]
     let direct = site == 0
+    let perIteration = fl_eff_index != 0 && direct
+    if perIteration && sym == fl_index && fl_iteration_element(src, n) {
+        // Keep the name to catch two views of the same array whose index
+        // expressions match but whose starting offsets can differ.
+        if fl_eff_global(src, first, frame, direct) {
+            fl_eff_add(src, first, SAFETY_ELEMENT_READ, branch, site, 0)
+        }
+        return
+    }
     if sym == g_sym_identifier {
         if fl_eff_global(src, n, frame, direct) {
             fl_eff_add(src, n, SAFETY_READ, branch, site, 0)
@@ -8056,8 +8171,16 @@ func fl_effects(src: []u8, n: u32, branch: u32, site: u32, frame: usize, depth: 
         return
     }
     if sym == safety_var_sym {
+        let init = fl_after(src, n, "=")
+        fl_effects(src, init, branch, site, frame, depth + 1)
+        // A view of captured storage is not fresh iteration-local storage.
+        // Do not hide it just because the binding itself is local.
+        let alias = fl_sym(init) == ty_slice || fl_sym(init) == fl_paren || fl_sym(init) == g_sym_identifier || (fl_sym(init) == safety_unary_sym && fl_text(src, lw_first[init]) == "&")
+        let at = fl_eff_locals
         fl_eff_declare(first)
-        fl_effects(src, fl_after(src, n, "="), branch, site, frame, depth + 1)
+        if at < fl_eff_locals {
+            fl_eff_view[at] = perIteration && alias
+        }
         return
     }
     if sym == fl_let_sym && fl_sym(lw_next[first]) == fl_bind_tuple {
@@ -8073,6 +8196,7 @@ func fl_effects(src: []u8, n: u32, branch: u32, site: u32, frame: usize, depth: 
         fl_effects(src, lw_last[n], branch, site, frame, depth + 1)
         return
     }
+    let scope = fl_eff_locals
     if sym == fl_for || sym == fl_arm || sym == fl_alt_arm || sym == fl_lambda {
         // A loop, pattern or closure binding hides a package variable.
         var part = first
@@ -8091,7 +8215,13 @@ func fl_effects(src: []u8, n: u32, branch: u32, site: u32, frame: usize, depth: 
     if sym == safety_assign_sym {
         let base = fl_base(src, first)
         if fl_eff_global(src, base, frame, direct) {
-            fl_eff_add(src, base, SAFETY_WRITE, branch, site, 0)
+            var mode = SAFETY_WRITE
+            if perIteration && fl_iteration_element(src, first) {
+                mode = SAFETY_ELEMENT
+            }
+            fl_eff_add(src, base, mode, branch, site, 0)
+        } else if perIteration && fl_sym(base) != g_sym_identifier {
+            fl_eff_add(src, first, SAFETY_WRITE, branch, site, 0)
         }
     }
     if sym == safety_unary_sym && fl_text(src, first) == "&" {
@@ -8120,6 +8250,9 @@ func fl_effects(src: []u8, n: u32, branch: u32, site: u32, frame: usize, depth: 
             }
         }
         var writes = signature.mutable
+        if perIteration && (fl_text(src, first) == "fill" || fl_text(src, first) == "copy") {
+            writes |= 1
+        }
         var arg = lw_next[lw_next[first]]
         while arg != 0 && arg != lw_last[n] {
             if fl_sym(arg) != g_ssym_comma {
@@ -8182,10 +8315,17 @@ func fl_effects(src: []u8, n: u32, branch: u32, site: u32, frame: usize, depth: 
         fl_effects(src, ch, branch, site, frame, depth + 1)
         ch = lw_next[ch]
     }
+    if sym == g_sym_block || sym == fl_for || sym == fl_arm || sym == fl_alt_arm || sym == fl_lambda {
+        fl_eff_locals = scope
+    }
 }
 
 func fl_eff_body(src: []u8, di: u32, branch: u32, entry: u32) {
-    if fl_eff_seen[di] == fl_eff_stamp || fl_eff_calls >= 64 {
+    if fl_eff_seen[di] == fl_eff_stamp {
+        return
+    }
+    if fl_eff_calls >= 64 {
+        sema_full(FULL_NEST, 64, lw_start[entry])
         return
     }
     fl_eff_seen[di] = fl_eff_stamp
@@ -8218,6 +8358,7 @@ func fl_eff_block(src: []u8, fn: u32, branch: u32, entry: u32) {
         }
     }
     if fl_eff_calls >= 64 {
+        sema_full(FULL_NEST, 64, lw_start[fn])
         return
     }
     if fl_eff_fn_count == fl_eff_fns.len {
@@ -8879,8 +9020,17 @@ func fl_cover(src: []u8, ty: u32, pat: u32, depth: u32) {
         return
     }
     if fl_sym(pat) == g_sym_identifier {
-        // A name takes every result. The name of a case lacks its dot.
         let word = fl_text(src, pat)
+        // A bare error enum covers only that enum in a typed error set.
+        // An ordinary binding still matches the entire result.
+        let member = fl_member(src, ty, word)
+        if member != 0 {
+            if fl_covered[member] {
+                fl_diag(3206, pat)
+            }
+            fl_covered[member] = true
+            return
+        }
         if word == "Ok" || word == "Err" || word == "Errno" || mt_case(src, ty, word) {
             mt_say(2302, pat, MT_ARM, "the name ", word, " takes every result, write a dot before it")
         }

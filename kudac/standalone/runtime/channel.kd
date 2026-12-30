@@ -76,7 +76,7 @@ func tryReceiveLocked(c: &mut Ring, out: &mut u64) -> bool {
     if c.length == 0 || c.readIn != c.readOut {
         return false
     }
-    *out = c.items[c.head]
+    * out = c.items[c.head]
     c.head = (c.head + 1) % c.capacity
     c.length -= 1
     Wake(c as u64)
@@ -107,73 +107,43 @@ func TrySend(c: &mut Ring, item: u64) -> bool {
     return ok
 }
 
+// Advance under the scheduler lock, so a permanently ready first arm does
+// not starve the others. Channel selection and parking are one operation.
+var altCursor: usize
+
 func AltWait(ops: &mut [16]AltOp, count: usize, hasDefault: bool, deadlineNs: u64) -> usize {
     if count == 0 {
-        if hasDefault {
-            return 0
-        }
-        if deadlineNs != 0 {
-            var now = ticks()
-            while now < deadlineNs {
-                var rem = deadlineNs - now
-                if rem > 250000 {
-                    rem = 250000
-                }
-                Pause(rem)
-                now = ticks()
+        if !hasDefault && deadlineNs != 0 {
+            let now = ticks()
+            if deadlineNs > now {
+                Pause(deadlineNs - now)
             }
         }
         return 0
     }
-    var start = ((ticks() ^ ((ops as u64) >> 4)) % (count as u64)) as usize
-    var backoffNs: u64 = 50000
+    acquire()
+    let start = altCursor % count
     while true {
-        acquire()
         for step in 0..count {
             let k = (start + step) % count
             let c = ops[k].ch as *mut Ring
+            var readyArm = false
             if ops[k].kind == 0 {
-                var val: u64 = 0
-                if tryReceiveLocked(c, &mut val) {
-                    ops[k].item = val
-                    release()
-                    return k
-                }
+                readyArm = tryReceiveLocked(c, &mut ops[k].item)
             } else {
-                if trySendLocked(c, ops[k].item) {
-                    release()
-                    return k
-                }
+                readyArm = trySendLocked(c, ops[k].item)
+            }
+            if readyArm {
+                altCursor = k + 1
+                release()
+                return k
             }
         }
-        if hasDefault {
+        if hasDefault || (deadlineNs != 0 && ticks() >= deadlineNs) {
             release()
             return count
         }
-        var sleepNs: u64 = backoffNs
-        if deadlineNs != 0 {
-            let now = ticks()
-            if now >= deadlineNs {
-                release()
-                return count
-            }
-            let rem = deadlineNs - now
-            if rem < sleepNs {
-                sleepNs = rem
-            }
-        }
-        release()
-        Pause(sleepNs)
-        if backoffNs < 250000 {
-            backoffNs *= 2
-            if backoffNs > 250000 {
-                backoffNs = 250000
-            }
-        }
-        start += 1
-        if start >= count {
-            start = 0
-        }
+        Block(0, deadlineNs)
     }
     return count
 }

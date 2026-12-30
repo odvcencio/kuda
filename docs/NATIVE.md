@@ -48,7 +48,8 @@ kuda build --target=native --platform=freebsd/amd64 examples/native_kernel/main.
 | Imports and generic functions | yes | no |
 | Printing, files and arguments | yes | only on Linux |
 | Tuples and closures | yes, see [the manual](../kudac/standalone/README.md#tuples) | only on Linux |
-| `u128` and `iter()` | no (`KD2415`) | only on Linux |
+| `u128` | no (`KD2415`) | only on Linux |
+| `iter()` on arrays and slices | yes, up to 16 `map` and `filter` stages | only on Linux |
 | Function types and enum values with data | yes | no |
 
 Outside Linux, a single-file program can use numbers, functions, loops, arrays, slices and structs, and returns its result as the exit status. `darwin/amd64` is a known name, but its builds stop with `native emission failed`. An existing output file is replaced.

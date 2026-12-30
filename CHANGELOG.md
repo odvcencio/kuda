@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Native programs can use signed `par for` ranges, nested `par`, channel selection with `alt`, computed arena and channel sizes, and fused iterator pipelines. [The language reference](docs/SPEC.md) describes the checks and runtime limits.
+
+- Native packages support selective imports, generic traits, record and enum initializers, and optional propagation. `kuda test --list` includes `unit` and `bench` blocks. A `bench` block runs once without timing.
+
 - The browser target supports asynchronous functions and callbacks with `browser.Await`, `browser.TryAsync`, optional method calls with `browser.Invoke`, and block-scoped `defer` for cleanup on success and failure.
 
 - Browser modules can embed text with `@embed_str`, export constants, iterate host collections, choose values with `if`, read optional properties and handle 32-bit flags. See [the browser reference](docs/WEB_AND_GFX3D.md).
