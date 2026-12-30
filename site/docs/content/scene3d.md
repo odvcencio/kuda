@@ -2,6 +2,12 @@
 
 [[toc]]
 
+Try [Parallax](/scene3d) in a browser with WebGPU. Shimu streams geometry as you move the camera. Selena shaders draw the rays and the light in the water. Select **Lens**, wait for the image to settle, then tap a ray to focus. **Save EXR** exports the linear image before tone mapping.
+
+You can also open the [standalone player](/selena/index.html), try [1,048,576 instances](/selena/wide.html) or explore the [four KGPU demos](/scene3d/classic).
+
+## Send scene updates
+
 `x.scene3d` describes a scene as a small packet of bytes. Your program sends a full packet first and then only what moved. The same module turns the packets into drawing commands that a page plays with WebGPU.
 
 This program places two copies of a shape, moves one, and prints how much there is to send:
