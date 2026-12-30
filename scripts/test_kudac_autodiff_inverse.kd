@@ -1,0 +1,1649 @@
+// End-to-end verification suite for Selena SIR automatic differentiation
+// (kudac/standalone/selena/sir_autodiff.kd) and the differentiable OpenPBR
+// inverse renderer & Adam optimizer (stdlib/render/inverse.kd).
+//
+// Stages temporary kuda.toml projects with the real source files under an
+// ordinary `kuda build`, validates BOTH forward and reverse differentiated
+// SPIR-V binaries with /usr/bin/spirv-val --target-env vulkan1.3, compiles and
+// executes their EmitKudaF64 outputs against central finite differences
+// (relErr <= 1e-4), checks all 8 InverseParamVec adjoint gradients against
+// central finite differences (relErr <= 1e-3), and verifies the full
+// inverse-rendering recovery gate (paramErr < 0.015, SSIM >= 0.998,
+// DeltaE00 < 0.5 via std.imageqa).
+pkg main
+
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [1048576]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var root: str
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used, "path pool full")
+    for i in 0..a.len {
+        pool[start + i] = a[i]
+    }
+    for i in 0..b.len {
+        pool[start + a.len + i] = b[i]
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 180000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func outText() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func replaceAll(src: []u8, oldStr: str, newStr: str, mut dst: []mut u8) -> usize {
+    let oldBytes = oldStr.bytes()
+    let newBytes = newStr.bytes()
+    var i: usize
+    var j: usize
+    while i < src.len {
+        if i + oldBytes.len <= src.len {
+            var matched = true
+            for k in 0..oldBytes.len {
+                if src[i + k] != oldBytes[k] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                for k in 0..newBytes.len {
+                    dst[j] = newBytes[k]
+                    j += 1
+                }
+                i += oldBytes.len
+                continue
+            }
+        }
+        dst[j] = src[i]
+        i += 1
+        j += 1
+    }
+    return j
+}
+
+func copyTransform(srcPath: str, dstPath: str, oldA: str, newA: str) -> bool uses /fs:rw {
+    arena a(524288) {
+        let data = fs.read_file(a, srcPath)
+        if data.err != 0 {
+            println("FAIL: read {srcPath}: errno {data.err}")
+            return false
+        }
+        if oldA.len == 0 {
+            let w = fs.write_file(dstPath, data.val)
+            if w.err != 0 || w.val != data.val.len {
+                println("FAIL: write {dstPath}: errno {w.err}")
+                return false
+            }
+            return true
+        }
+        var buf: [262144]u8
+        let n = replaceAll(data.val, oldA, newA, buf[..])
+        let w = fs.write_file(dstPath, buf[0..n])
+        if w.err != 0 || w.val != n {
+            println("FAIL: write {dstPath}: errno {w.err}")
+            return false
+        }
+    }
+    return true
+}
+
+func writeText(path: str, text: str) -> bool uses /fs:rw {
+    let w = fs.write_file(path, text.bytes())
+    if w.err != 0 || w.val != text.len {
+        println("FAIL: write {path}: errno {w.err}")
+        return false
+    }
+    return true
+}
+
+func appendStr(dst: &mut [65536]u8, pos: &mut usize, s: str) {
+    assert(*pos + s.len <= dst.len, "source buffer overflow")
+    for i in 0..s.len {
+        dst[*pos + i] = s[i]
+    }
+    * pos += s.len
+}
+
+func cleanupTemp(dir: str) uses /fs:rw {
+    if dir.len == 0 {
+        return
+    }
+    let files: [30]str = ["/sirproj/kuda.toml", "/sirproj/main.kd", "/sirproj/sir/sir_types.kd", "/sirproj/sir/sir_module.kd", "/sirproj/sir/sir_builder.kd", "/sirproj/sir/sir_verify.kd", "/sirproj/sir/sir_autodiff.kd", "/sirproj/sir/emit_spirv.kd", "/sirproj/sir/emit_wgsl.kd", "/sirproj/sir/emit_msl.kd", "/sirproj/sir/emit_kuda.kd", "/sirproj/sir/driver.kd", "/sir_runner", "/fwd_0.spv", "/rev.spv", "/clamp_fwd.spv", "/clamp_rev.spv", "/vec3_fwd.spv", "/div_fwd.spv", "/div_rev.spv", "/kd_primal.kd", "/kd_primal", "/kd_fwd.kd", "/kd_fwd", "/kd_rev.kd", "/kd_rev", "/invproj/kuda.toml", "/invproj/main.kd", "/invproj/studio/inverse.kd", "/inv_runner"]
+    for i in 0..30 {
+        fs.unlink(cat(dir, files[i]))
+    }
+    fs.rmdir(cat(dir, "/sirproj/sir"))
+    fs.rmdir(cat(dir, "/sirproj"))
+    fs.rmdir(cat(dir, "/invproj/studio"))
+    fs.rmdir(cat(dir, "/invproj"))
+    fs.rmdir(dir)
+}
+
+func sirDriverA() -> str {
+    return """
+pkg sir
+
+import std.math as smath
+
+func buildNonlinearKernel(m: &mut SirModule) -> bool ! SirErr {
+    SirReset(m)
+    let voidTy = SirTypeScalar(m, SirScalar.Void)?
+    let boolTy = SirTypeScalar(m, SirScalar.Bool)?
+    let u32Ty = SirTypeScalar(m, SirScalar.U32)?
+    let f32Ty = SirTypeScalar(m, SirScalar.F32)?
+    let v3fTy = SirTypeVec(m, SirScalar.F32, 3)?
+    let rta = SirTypeRuntimeArray(m, f32Ty, 4)?
+    let mems: [1]SirMember = [SirMember.{ name: "data", ty: rta, offset: 0 }]
+    let bufSt = SirTypeStruct(m, mems[..])?
+    let ptrRead = SirTypePtr(m, SirAddrSpace.Storage, bufSt)?
+    let ptrRw = SirTypePtr(m, SirAddrSpace.Storage, bufSt)?
+    let ptrElem = SirTypePtr(m, SirAddrSpace.Storage, f32Ty)?
+    let c0u = SirAddConstU32(m, 0)?
+    let c1u = SirAddConstU32(m, 1)?
+    let c2u = SirAddConstU32(m, 2)?
+    let c3u = SirAddConstU32(m, 3)?
+    let c4u = SirAddConstU32(m, 4)?
+    let c5u = SirAddConstU32(m, 5)?
+    let cf005 = SirAddConstF32(m, 0.05f32)?
+    let cf01 = SirAddConstF32(m, 0.1f32)?
+    let cf02 = SirAddConstF32(m, 0.2f32)?
+    let cf025 = SirAddConstF32(m, 0.25f32)?
+    let cf045 = SirAddConstF32(m, 0.45f32)?
+    let cf06 = SirAddConstF32(m, 0.6f32)?
+    let cf09 = SirAddConstF32(m, 0.9f32)?
+    let cf10 = SirAddConstF32(m, 1.0f32)?
+    let cf12 = SirAddConstF32(m, 1.2f32)?
+    let cf15 = SirAddConstF32(m, 1.5f32)?
+    let cf17 = SirAddConstF32(m, 1.7f32)?
+    let cf03 = SirAddConstF32(m, 0.3f32)?
+    let cf015 = SirAddConstF32(m, 0.15f32)?
+    let pGlob = SirAddBinding(m, "params", ptrRead, 0, 0, SirStorageKind.StorageRead, 1)?
+    let oGlob = SirAddBinding(m, "outBuf", ptrRw, 0, 1, SirStorageKind.StorageReadWrite, 2)?
+    SirBeginFunc(m, "shadeKernel", SirStage.Compute, voidTy, true, 1, 1, 1)?
+    SirAddBlock(m, "entry")?
+    let pg = SirEmitGlobal(m, pGlob)?
+    let og = SirEmitGlobal(m, oGlob)?
+    let z = SirEmitConst(m, c0u)?
+    let i1 = SirEmitConst(m, c1u)?
+    let i2 = SirEmitConst(m, c2u)?
+    let i3 = SirEmitConst(m, c3u)?
+    let i4 = SirEmitConst(m, c4u)?
+    let i5 = SirEmitConst(m, c5u)?
+    let p0 = SirEmitLoad(m, f32Ty, SirEmitAccessChain2(m, ptrElem, pg, z, z)?)?
+    let p1 = SirEmitLoad(m, f32Ty, SirEmitAccessChain2(m, ptrElem, pg, z, i1)?)?
+    let p2 = SirEmitLoad(m, f32Ty, SirEmitAccessChain2(m, ptrElem, pg, z, i2)?)?
+    let p3 = SirEmitLoad(m, f32Ty, SirEmitAccessChain2(m, ptrElem, pg, z, i3)?)?
+    let p4 = SirEmitLoad(m, f32Ty, SirEmitAccessChain2(m, ptrElem, pg, z, i4)?)?
+    let p5 = SirEmitLoad(m, f32Ty, SirEmitAccessChain2(m, ptrElem, pg, z, i5)?)?
+    let aArgs: [3]u32 = [p0, p1, p2]
+    let vA = SirEmit(m, SirOp.Composite, v3fTy, aArgs[..], 0, 0)?
+    let k045 = SirEmitConst(m, cf045)?
+    let k06 = SirEmitConst(m, cf06)?
+    let k025 = SirEmitConst(m, cf025)?
+    let bArgs: [3]u32 = [k045, k06, k025]
+    let vB = SirEmit(m, SirOp.Composite, v3fTy, bArgs[..], 0, 0)?
+    let dRaw = SirEmitBin(m, SirOp.Dot, f32Ty, vA, vB)?
+    let dClp = SirEmitTri(m, SirOp.Clamp, f32Ty, dRaw, SirEmitConst(m, cf005)?, SirEmitConst(m, cf15)?)?
+    let sq = SirEmitUnary(m, SirOp.Sqrt, f32Ty, dClp)?
+    let ex = SirEmitUnary(m, SirOp.Exp, f32Ty, SirEmitBin(m, SirOp.Mul, f32Ty, p3, k06)?)?
+    let sn = SirEmitUnary(m, SirOp.Sin, f32Ty, p4)?
+    let cs = SirEmitUnary(m, SirOp.Cos, f32Ty, p5)?
+    let k01 = SirEmitConst(m, cf01)?
+    let k09 = SirEmitConst(m, cf09)?
+    let tClp = SirEmitTri(m, SirOp.Clamp, f32Ty, p3, k01, k09)?
+    let mx = SirEmitTri(m, SirOp.Mix, f32Ty, sq, ex, tClp)?
+    let fm = SirEmitTri(m, SirOp.Fma, f32Ty, sn, cs, mx)?
+    let pw = SirEmitBin(m, SirOp.Pow, f32Ty, SirEmitBin(m, SirOp.Add, f32Ty, p4, k06)?, SirEmitBin(m, SirOp.Add, f32Ty, p5, k025)?)?
+    let denom = SirEmitBin(m, SirOp.Add, f32Ty, p5, SirEmitConst(m, cf12)?)?
+    let sb = SirEmitBin(m, SirOp.Sub, f32Ty, fm, SirEmitBin(m, SirOp.Div, f32Ty, p0, denom)?)?
+    let lg = SirEmitUnary(m, SirOp.Log, f32Ty, SirEmitBin(m, SirOp.Add, f32Ty, p2, SirEmitConst(m, cf10)?)?)?
+    let ab = SirEmitUnary(m, SirOp.Abs, f32Ty, SirEmitBin(m, SirOp.Sub, f32Ty, p1, SirEmitConst(m, cf02)?)?)?
+    let ng = SirEmitUnary(m, SirOp.Neg, f32Ty, p4)?
+    let sum1 = SirEmitBin(m, SirOp.Add, f32Ty, sb, pw)?
+    let sum2 = SirEmitBin(m, SirOp.Mul, f32Ty, lg, SirEmitConst(m, cf03)?)?
+    let sum3 = SirEmitBin(m, SirOp.Add, f32Ty, ab, SirEmitBin(m, SirOp.Mul, f32Ty, ng, SirEmitConst(m, cf015)?)?)?
+    let y = SirEmitBin(m, SirOp.Add, f32Ty, SirEmitBin(m, SirOp.Add, f32Ty, sum1, sum2)?, sum3)?
+    let cond = SirEmitBin(m, SirOp.Gt, boolTy, p0, k01)?
+    let sel = SirEmitTri(m, SirOp.Select, f32Ty, cond, y, SirEmitBin(m, SirOp.Add, f32Ty, y, p1)?)?
+    let ex0 = SirEmitExtract(m, f32Ty, vA, 0)?
+    let finalY = SirEmitBin(m, SirOp.Add, f32Ty, sel, SirEmitBin(m, SirOp.Mul, f32Ty, ex0, k025)?)?
+    let outPtr = SirEmitAccessChain2(m, ptrElem, og, z, z)?
+    SirEmitStore(m, outPtr, finalY)?
+    SirEmitReturnVoid(m)?
+    let _unusedU = u32Ty
+    return true
+}
+
+func buildUnsupportedLoop(m: &mut SirModule) -> bool ! SirErr {
+    SirReset(m)
+    let voidTy = SirTypeScalar(m, SirScalar.Void)?
+    let u32Ty = SirTypeScalar(m, SirScalar.U32)?
+    let f32Ty = SirTypeScalar(m, SirScalar.F32)?
+    let rta = SirTypeRuntimeArray(m, f32Ty, 4)?
+    let mems: [1]SirMember = [SirMember.{ name: "data", ty: rta, offset: 0 }]
+    let bufSt = SirTypeStruct(m, mems[..])?
+    let ptrRead = SirTypePtr(m, SirAddrSpace.Storage, bufSt)?
+    let ptrElem = SirTypePtr(m, SirAddrSpace.Storage, f32Ty)?
+    let c0u = SirAddConstU32(m, 0)?
+    let pGlob = SirAddBinding(m, "params", ptrRead, 0, 0, SirStorageKind.StorageRead, 1)?
+    let oGlob = SirAddBinding(m, "outBuf", ptrRead, 0, 1, SirStorageKind.StorageReadWrite, 2)?
+    SirBeginFunc(m, "loopKern", SirStage.Compute, voidTy, true, 1, 1, 1)?
+    let b0 = SirAddBlock(m, "entry")?
+    let b1 = SirAddBlock(m, "exit")?
+    SirSetBlock(m, b0)?
+    let _pg = SirEmitGlobal(m, pGlob)?
+    let og = SirEmitGlobal(m, oGlob)?
+    let z = SirEmitConst(m, c0u)?
+    let op = SirEmitAccessChain2(m, ptrElem, og, z, z)?
+    SirEmitStore(m, op, SirEmitConst(m, SirAddConstF32(m, 1.0f32)?)?)?
+    SirEmitBranch(m, b1)?
+    SirSetBlock(m, b1)?
+    SirEmitReturnVoid(m)?
+    let _unusedU = u32Ty
+    return true
+}
+
+func buildUnsupportedOp(m: &mut SirModule) -> bool ! SirErr {
+    SirReset(m)
+    let voidTy = SirTypeScalar(m, SirScalar.Void)?
+    let f32Ty = SirTypeScalar(m, SirScalar.F32)?
+    let v3fTy = SirTypeVec(m, SirScalar.F32, 3)?
+    let rta = SirTypeRuntimeArray(m, f32Ty, 4)?
+    let mems: [1]SirMember = [SirMember.{ name: "data", ty: rta, offset: 0 }]
+    let bufSt = SirTypeStruct(m, mems[..])?
+    let ptrRead = SirTypePtr(m, SirAddrSpace.Storage, bufSt)?
+    let ptrElem = SirTypePtr(m, SirAddrSpace.Storage, f32Ty)?
+    let c0u = SirAddConstU32(m, 0)?
+    let pGlob = SirAddBinding(m, "params", ptrRead, 0, 0, SirStorageKind.StorageRead, 1)?
+    let oGlob = SirAddBinding(m, "outBuf", ptrRead, 0, 1, SirStorageKind.StorageReadWrite, 2)?
+    SirBeginFunc(m, "badOpKern", SirStage.Compute, voidTy, true, 1, 1, 1)?
+    SirAddBlock(m, "entry")?
+    let pg = SirEmitGlobal(m, pGlob)?
+    let og = SirEmitGlobal(m, oGlob)?
+    let z = SirEmitConst(m, c0u)?
+    let p0 = SirEmitLoad(m, f32Ty, SirEmitAccessChain2(m, ptrElem, pg, z, z)?)?
+    let vaArgs: [3]u32 = [p0, p0, p0]
+    let va = SirEmit(m, SirOp.Composite, v3fTy, vaArgs[..], 0, 0)?
+    let cr = SirEmitBin(m, SirOp.Cross, v3fTy, va, va)?
+    let x0 = SirEmitExtract(m, f32Ty, cr, 0)?
+    SirEmitStore(m, SirEmitAccessChain2(m, ptrElem, og, z, z)?, x0)?
+    SirEmitReturnVoid(m)?
+    return true
+}
+
+func buildRawDepKernel(m: &mut SirModule) -> bool ! SirErr {
+    SirReset(m)
+    let voidTy = SirTypeScalar(m, SirScalar.Void)?
+    let f32Ty = SirTypeScalar(m, SirScalar.F32)?
+    let rta = SirTypeRuntimeArray(m, f32Ty, 4)?
+    let mems: [1]SirMember = [SirMember.{ name: "data", ty: rta, offset: 0 }]
+    let bufSt = SirTypeStruct(m, mems[..])?
+    let ptrBuf = SirTypePtr(m, SirAddrSpace.Storage, bufSt)?
+    let ptrElem = SirTypePtr(m, SirAddrSpace.Storage, f32Ty)?
+    let c0u = SirAddConstU32(m, 0)?
+    let c3f = SirAddConstF32(m, 3.0f32)?
+    let pGlob = SirAddBinding(m, "params", ptrBuf, 0, 0, SirStorageKind.StorageRead, 1)?
+    let tGlob = SirAddBinding(m, "tmpBuf", ptrBuf, 0, 1, SirStorageKind.StorageReadWrite, 2)?
+    let oGlob = SirAddBinding(m, "outBuf", ptrBuf, 0, 2, SirStorageKind.StorageReadWrite, 2)?
+    SirBeginFunc(m, "rawKern", SirStage.Compute, voidTy, true, 1, 1, 1)?
+    SirAddBlock(m, "entry")?
+    let pg = SirEmitGlobal(m, pGlob)?
+    let tg = SirEmitGlobal(m, tGlob)?
+    let og = SirEmitGlobal(m, oGlob)?
+    let z = SirEmitConst(m, c0u)?
+    let p0 = SirEmitLoad(m, f32Ty, SirEmitAccessChain2(m, ptrElem, pg, z, z)?)?
+    let sq = SirEmitBin(m, SirOp.Mul, f32Ty, p0, p0)?
+    let tPtr = SirEmitAccessChain2(m, ptrElem, tg, z, z)?
+    SirEmitStore(m, tPtr, sq)?
+    let tv = SirEmitLoad(m, f32Ty, tPtr)?
+    let y = SirEmitBin(m, SirOp.Mul, f32Ty, tv, SirEmitConst(m, c3f)?)?
+    SirEmitStore(m, SirEmitAccessChain2(m, ptrElem, og, z, z)?, y)?
+    SirEmitReturnVoid(m)?
+    return true
+}
+
+func buildDupWriteKernel(m: &mut SirModule) -> bool ! SirErr {
+    SirReset(m)
+    let voidTy = SirTypeScalar(m, SirScalar.Void)?
+    let f32Ty = SirTypeScalar(m, SirScalar.F32)?
+    let rta = SirTypeRuntimeArray(m, f32Ty, 4)?
+    let mems: [1]SirMember = [SirMember.{ name: "data", ty: rta, offset: 0 }]
+    let bufSt = SirTypeStruct(m, mems[..])?
+    let ptrBuf = SirTypePtr(m, SirAddrSpace.Storage, bufSt)?
+    let ptrElem = SirTypePtr(m, SirAddrSpace.Storage, f32Ty)?
+    let c0u = SirAddConstU32(m, 0)?
+    let c1u = SirAddConstU32(m, 1)?
+    let pGlob = SirAddBinding(m, "params", ptrBuf, 0, 0, SirStorageKind.StorageRead, 1)?
+    let oGlob = SirAddBinding(m, "outBuf", ptrBuf, 0, 1, SirStorageKind.StorageReadWrite, 2)?
+    SirBeginFunc(m, "dupKern", SirStage.Compute, voidTy, true, 1, 1, 1)?
+    SirAddBlock(m, "entry")?
+    let pg = SirEmitGlobal(m, pGlob)?
+    let og = SirEmitGlobal(m, oGlob)?
+    let z = SirEmitConst(m, c0u)?
+    let i1 = SirEmitConst(m, c1u)?
+    let p0 = SirEmitLoad(m, f32Ty, SirEmitAccessChain2(m, ptrElem, pg, z, z)?)?
+    let p1 = SirEmitLoad(m, f32Ty, SirEmitAccessChain2(m, ptrElem, pg, z, i1)?)?
+    let oPtr = SirEmitAccessChain2(m, ptrElem, og, z, z)?
+    SirEmitStore(m, oPtr, p0)?
+    SirEmitStore(m, oPtr, p1)?
+    SirEmitReturnVoid(m)?
+    return true
+}
+
+func buildDynIndexKernel(m: &mut SirModule) -> bool ! SirErr {
+    SirReset(m)
+    let voidTy = SirTypeScalar(m, SirScalar.Void)?
+    let u32Ty = SirTypeScalar(m, SirScalar.U32)?
+    let f32Ty = SirTypeScalar(m, SirScalar.F32)?
+    let rta = SirTypeRuntimeArray(m, f32Ty, 4)?
+    let mems: [1]SirMember = [SirMember.{ name: "data", ty: rta, offset: 0 }]
+    let bufSt = SirTypeStruct(m, mems[..])?
+    let ptrBuf = SirTypePtr(m, SirAddrSpace.Storage, bufSt)?
+    let ptrElem = SirTypePtr(m, SirAddrSpace.Storage, f32Ty)?
+    let rtaU = SirTypeRuntimeArray(m, u32Ty, 4)?
+    let memsU: [1]SirMember = [SirMember.{ name: "data", ty: rtaU, offset: 0 }]
+    let bufStU = SirTypeStruct(m, memsU[..])?
+    let ptrBufU = SirTypePtr(m, SirAddrSpace.Storage, bufStU)?
+    let ptrElemU = SirTypePtr(m, SirAddrSpace.Storage, u32Ty)?
+    let c0u = SirAddConstU32(m, 0)?
+    let pGlob = SirAddBinding(m, "params", ptrBuf, 0, 0, SirStorageKind.StorageRead, 1)?
+    let idxGlob = SirAddBinding(m, "idxs", ptrBufU, 0, 1, SirStorageKind.StorageRead, 1)?
+    let oGlob = SirAddBinding(m, "outBuf", ptrBuf, 0, 2, SirStorageKind.StorageReadWrite, 2)?
+    SirBeginFunc(m, "dynKern", SirStage.Compute, voidTy, true, 1, 1, 1)?
+    SirAddBlock(m, "entry")?
+    let pg = SirEmitGlobal(m, pGlob)?
+    let ig = SirEmitGlobal(m, idxGlob)?
+    let og = SirEmitGlobal(m, oGlob)?
+    let z = SirEmitConst(m, c0u)?
+    let dynIdx = SirEmitLoad(m, u32Ty, SirEmitAccessChain2(m, ptrElemU, ig, z, z)?)?
+    let p0 = SirEmitLoad(m, f32Ty, SirEmitAccessChain2(m, ptrElem, pg, z, dynIdx)?)?
+    SirEmitStore(m, SirEmitAccessChain2(m, ptrElem, og, z, z)?, p0)?
+    SirEmitReturnVoid(m)?
+    return true
+}
+
+func buildMultiInvocKernel(m: &mut SirModule) -> bool ! SirErr {
+    SirReset(m)
+    let voidTy = SirTypeScalar(m, SirScalar.Void)?
+    let f32Ty = SirTypeScalar(m, SirScalar.F32)?
+    let rta = SirTypeRuntimeArray(m, f32Ty, 4)?
+    let mems: [1]SirMember = [SirMember.{ name: "data", ty: rta, offset: 0 }]
+    let bufSt = SirTypeStruct(m, mems[..])?
+    let ptrBuf = SirTypePtr(m, SirAddrSpace.Storage, bufSt)?
+    let ptrElem = SirTypePtr(m, SirAddrSpace.Storage, f32Ty)?
+    let c0u = SirAddConstU32(m, 0)?
+    let pGlob = SirAddBinding(m, "params", ptrBuf, 0, 0, SirStorageKind.StorageRead, 1)?
+    let oGlob = SirAddBinding(m, "outBuf", ptrBuf, 0, 1, SirStorageKind.StorageReadWrite, 2)?
+    SirBeginFunc(m, "raceKern", SirStage.Compute, voidTy, true, 64, 1, 1)?
+    SirAddBlock(m, "entry")?
+    let pg = SirEmitGlobal(m, pGlob)?
+    let og = SirEmitGlobal(m, oGlob)?
+    let z = SirEmitConst(m, c0u)?
+    let p0 = SirEmitLoad(m, f32Ty, SirEmitAccessChain2(m, ptrElem, pg, z, z)?)?
+    SirEmitStore(m, SirEmitAccessChain2(m, ptrElem, og, z, z)?, p0)?
+    SirEmitReturnVoid(m)?
+    return true
+}
+
+func buildVec3OutKernel(m: &mut SirModule) -> bool ! SirErr {
+    SirReset(m)
+    let voidTy = SirTypeScalar(m, SirScalar.Void)?
+    let f32Ty = SirTypeScalar(m, SirScalar.F32)?
+    let v3Ty = SirTypeVec(m, SirScalar.F32, 3)?
+    let rtaF = SirTypeRuntimeArray(m, f32Ty, 4)?
+    let memsF: [1]SirMember = [SirMember.{ name: "data", ty: rtaF, offset: 0 }]
+    let bufStF = SirTypeStruct(m, memsF[..])?
+    let ptrBufF = SirTypePtr(m, SirAddrSpace.Storage, bufStF)?
+    let ptrElemF = SirTypePtr(m, SirAddrSpace.Storage, f32Ty)?
+    let rtaV = SirTypeRuntimeArray(m, v3Ty, 16)?
+    let memsV: [1]SirMember = [SirMember.{ name: "data", ty: rtaV, offset: 0 }]
+    let bufStV = SirTypeStruct(m, memsV[..])?
+    let ptrBufV = SirTypePtr(m, SirAddrSpace.Storage, bufStV)?
+    let ptrElemV = SirTypePtr(m, SirAddrSpace.Storage, v3Ty)?
+    let c0u = SirAddConstU32(m, 0)?
+    let c2f = SirAddConstF32(m, 2.0f32)?
+    let pGlob = SirAddBinding(m, "params", ptrBufF, 0, 0, SirStorageKind.StorageRead, 1)?
+    let oGlob = SirAddBinding(m, "outBuf", ptrBufV, 0, 1, SirStorageKind.StorageReadWrite, 2)?
+    SirBeginFunc(m, "vec3Kern", SirStage.Compute, voidTy, true, 1, 1, 1)?
+    SirAddBlock(m, "entry")?
+    let pg = SirEmitGlobal(m, pGlob)?
+    let og = SirEmitGlobal(m, oGlob)?
+    let z = SirEmitConst(m, c0u)?
+    let p0 = SirEmitLoad(m, f32Ty, SirEmitAccessChain2(m, ptrElemF, pg, z, z)?)?
+    let p2 = SirEmitBin(m, SirOp.Mul, f32Ty, p0, SirEmitConst(m, c2f)?)?
+    let comps: [3]u32 = [p0, p2, p0]
+    let v = SirEmit(m, SirOp.Composite, v3Ty, comps[..], 0, 0)?
+    SirEmitStore(m, SirEmitAccessChain2(m, ptrElemV, og, z, z)?, v)?
+    SirEmitReturnVoid(m)?
+    return true
+}
+
+func buildClampAliasKernel(m: &mut SirModule) -> bool ! SirErr {
+    SirReset(m)
+    let voidTy = SirTypeScalar(m, SirScalar.Void)?
+    let f32Ty = SirTypeScalar(m, SirScalar.F32)?
+    let rta = SirTypeRuntimeArray(m, f32Ty, 4)?
+    let mems: [1]SirMember = [SirMember.{ name: "data", ty: rta, offset: 0 }]
+    let bufSt = SirTypeStruct(m, mems[..])?
+    let ptrBuf = SirTypePtr(m, SirAddrSpace.Storage, bufSt)?
+    let ptrElem = SirTypePtr(m, SirAddrSpace.Storage, f32Ty)?
+    let c0u = SirAddConstU32(m, 0)?
+    let pGlob = SirAddBinding(m, "params", ptrBuf, 0, 0, SirStorageKind.StorageRead, 1)?
+    let oGlob = SirAddBinding(m, "outBuf", ptrBuf, 0, 1, SirStorageKind.StorageReadWrite, 2)?
+    SirBeginFunc(m, "clampAliasKern", SirStage.Compute, voidTy, true, 1, 1, 1)?
+    SirAddBlock(m, "entry")?
+    let pg = SirEmitGlobal(m, pGlob)?
+    let og = SirEmitGlobal(m, oGlob)?
+    let z = SirEmitConst(m, c0u)?
+    let x = SirEmitLoad(m, f32Ty, SirEmitAccessChain2(m, ptrElem, pg, z, z)?)?
+    let y = SirEmitTri(m, SirOp.Clamp, f32Ty, x, x, x)?
+    SirEmitStore(m, SirEmitAccessChain2(m, ptrElem, og, z, z)?, y)?
+    SirEmitReturnVoid(m)?
+    return true
+}
+
+func buildPowTinyKernel(m: &mut SirModule) -> bool ! SirErr {
+    SirReset(m)
+    let voidTy = SirTypeScalar(m, SirScalar.Void)?
+    let f32Ty = SirTypeScalar(m, SirScalar.F32)?
+    let rta = SirTypeRuntimeArray(m, f32Ty, 4)?
+    let mems: [1]SirMember = [SirMember.{ name: "data", ty: rta, offset: 0 }]
+    let bufSt = SirTypeStruct(m, mems[..])?
+    let ptrBuf = SirTypePtr(m, SirAddrSpace.Storage, bufSt)?
+    let ptrElem = SirTypePtr(m, SirAddrSpace.Storage, f32Ty)?
+    let c0u = SirAddConstU32(m, 0)?
+    let c1f = SirAddConstF32(m, 1.0f32)?
+    let pGlob = SirAddBinding(m, "params", ptrBuf, 0, 0, SirStorageKind.StorageRead, 1)?
+    let oGlob = SirAddBinding(m, "outBuf", ptrBuf, 0, 1, SirStorageKind.StorageReadWrite, 2)?
+    SirBeginFunc(m, "powTinyKern", SirStage.Compute, voidTy, true, 1, 1, 1)?
+    SirAddBlock(m, "entry")?
+    let pg = SirEmitGlobal(m, pGlob)?
+    let og = SirEmitGlobal(m, oGlob)?
+    let z = SirEmitConst(m, c0u)?
+    let x = SirEmitLoad(m, f32Ty, SirEmitAccessChain2(m, ptrElem, pg, z, z)?)?
+    let y = SirEmitBin(m, SirOp.Pow, f32Ty, x, SirEmitConst(m, c1f)?)?
+    SirEmitStore(m, SirEmitAccessChain2(m, ptrElem, og, z, z)?, y)?
+    SirEmitReturnVoid(m)?
+    return true
+}
+
+func buildLogTinyKernel(m: &mut SirModule) -> bool ! SirErr {
+    SirReset(m)
+    let voidTy = SirTypeScalar(m, SirScalar.Void)?
+    let f32Ty = SirTypeScalar(m, SirScalar.F32)?
+    let rta = SirTypeRuntimeArray(m, f32Ty, 4)?
+    let mems: [1]SirMember = [SirMember.{ name: "data", ty: rta, offset: 0 }]
+    let bufSt = SirTypeStruct(m, mems[..])?
+    let ptrBuf = SirTypePtr(m, SirAddrSpace.Storage, bufSt)?
+    let ptrElem = SirTypePtr(m, SirAddrSpace.Storage, f32Ty)?
+    let c0u = SirAddConstU32(m, 0)?
+    let pGlob = SirAddBinding(m, "params", ptrBuf, 0, 0, SirStorageKind.StorageRead, 1)?
+    let oGlob = SirAddBinding(m, "outBuf", ptrBuf, 0, 1, SirStorageKind.StorageReadWrite, 2)?
+    SirBeginFunc(m, "logTinyKern", SirStage.Compute, voidTy, true, 1, 1, 1)?
+    SirAddBlock(m, "entry")?
+    let pg = SirEmitGlobal(m, pGlob)?
+    let og = SirEmitGlobal(m, oGlob)?
+    let z = SirEmitConst(m, c0u)?
+    let x = SirEmitLoad(m, f32Ty, SirEmitAccessChain2(m, ptrElem, pg, z, z)?)?
+    let y = SirEmitUnary(m, SirOp.Log, f32Ty, x)?
+    SirEmitStore(m, SirEmitAccessChain2(m, ptrElem, og, z, z)?, y)?
+    SirEmitReturnVoid(m)?
+    return true
+}
+
+func buildDivLargeKernel(m: &mut SirModule) -> bool ! SirErr {
+    SirReset(m)
+    let voidTy = SirTypeScalar(m, SirScalar.Void)?
+    let f32Ty = SirTypeScalar(m, SirScalar.F32)?
+    let rta = SirTypeRuntimeArray(m, f32Ty, 4)?
+    let mems: [1]SirMember = [SirMember.{ name: "data", ty: rta, offset: 0 }]
+    let bufSt = SirTypeStruct(m, mems[..])?
+    let ptrBuf = SirTypePtr(m, SirAddrSpace.Storage, bufSt)?
+    let ptrElem = SirTypePtr(m, SirAddrSpace.Storage, f32Ty)?
+    let c0u = SirAddConstU32(m, 0)?
+    let c1u = SirAddConstU32(m, 1)?
+    let pGlob = SirAddBinding(m, "params", ptrBuf, 0, 0, SirStorageKind.StorageRead, 1)?
+    let oGlob = SirAddBinding(m, "outBuf", ptrBuf, 0, 1, SirStorageKind.StorageReadWrite, 2)?
+    SirBeginFunc(m, "divLargeKern", SirStage.Compute, voidTy, true, 1, 1, 1)?
+    SirAddBlock(m, "entry")?
+    let pg = SirEmitGlobal(m, pGlob)?
+    let og = SirEmitGlobal(m, oGlob)?
+    let z = SirEmitConst(m, c0u)?
+    let i1 = SirEmitConst(m, c1u)?
+    let a = SirEmitLoad(m, f32Ty, SirEmitAccessChain2(m, ptrElem, pg, z, z)?)?
+    let b = SirEmitLoad(m, f32Ty, SirEmitAccessChain2(m, ptrElem, pg, z, i1)?)?
+    let y = SirEmitBin(m, SirOp.Div, f32Ty, a, b)?
+    SirEmitStore(m, SirEmitAccessChain2(m, ptrElem, og, z, z)?, y)?
+    SirEmitReturnVoid(m)?
+    return true
+}
+
+func buildBuiltinAndManyLoadsKernel(m: &mut SirModule) -> bool ! SirErr {
+    SirReset(m)
+    let voidTy = SirTypeScalar(m, SirScalar.Void)?
+    let u32Ty = SirTypeScalar(m, SirScalar.U32)?
+    let v3uTy = SirTypeVec(m, SirScalar.U32, 3)?
+    let f32Ty = SirTypeScalar(m, SirScalar.F32)?
+    let rta = SirTypeRuntimeArray(m, f32Ty, 4)?
+    let mems: [1]SirMember = [SirMember.{ name: "data", ty: rta, offset: 0 }]
+    let bufSt = SirTypeStruct(m, mems[..])?
+    let ptrBuf = SirTypePtr(m, SirAddrSpace.Storage, bufSt)?
+    let ptrElem = SirTypePtr(m, SirAddrSpace.Storage, f32Ty)?
+    let ptrGid = SirTypePtr(m, SirAddrSpace.Input, v3uTy)?
+    let c0u = SirAddConstU32(m, 0)?
+    let _gidG = SirAddGlobal(m, "gid", ptrGid, SirAddrSpace.Input, SirStorageKind.Input, SirBuiltin.GlobalInvocationId)?
+    let pGlob = SirAddBinding(m, "params", ptrBuf, 0, 0, SirStorageKind.StorageRead, 1)?
+    let oGlob = SirAddBinding(m, "outBuf", ptrBuf, 0, 1, SirStorageKind.StorageReadWrite, 2)?
+    SirBeginFunc(m, "manyLoadKern", SirStage.Compute, voidTy, true, 1, 1, 1)?
+    SirAddBlock(m, "entry")?
+    let pg = SirEmitGlobal(m, pGlob)?
+    let og = SirEmitGlobal(m, oGlob)?
+    let z = SirEmitConst(m, c0u)?
+    let pPtr = SirEmitAccessChain2(m, ptrElem, pg, z, z)?
+    var acc = SirEmitLoad(m, f32Ty, pPtr)?
+    for _ in 1..70 {
+        let lk = SirEmitLoad(m, f32Ty, pPtr)?
+        acc = SirEmitBin(m, SirOp.Add, f32Ty, acc, lk)?
+    }
+    SirEmitStore(m, SirEmitAccessChain2(m, ptrElem, og, z, z)?, acc)?
+    SirEmitReturnVoid(m)?
+    let _unusedU = u32Ty
+    return true
+}
+
+func buildBadGradBindingKernel(m: &mut SirModule, mode: u8) -> bool ! SirErr {
+    SirReset(m)
+    let voidTy = SirTypeScalar(m, SirScalar.Void)?
+    let f32Ty = SirTypeScalar(m, SirScalar.F32)?
+    let f64Ty = SirTypeScalar(m, SirScalar.F64)?
+    let rta = SirTypeRuntimeArray(m, f32Ty, 4)?
+    let mems: [1]SirMember = [SirMember.{ name: "data", ty: rta, offset: 0 }]
+    let bufSt = SirTypeStruct(m, mems[..])?
+    let ptrBuf = SirTypePtr(m, SirAddrSpace.Storage, bufSt)?
+    let ptrElem = SirTypePtr(m, SirAddrSpace.Storage, f32Ty)?
+    let c0u = SirAddConstU32(m, 0)?
+    let pGlob = SirAddBinding(m, "params", ptrBuf, 0, 0, SirStorageKind.StorageRead, 1)?
+    let oGlob = SirAddBinding(m, "outBuf", ptrBuf, 0, 1, SirStorageKind.StorageReadWrite, 2)?
+    if mode == 0 {
+        // Read-only grad binding.
+        let _g = SirAddBinding(m, "gradBad", ptrBuf, 0, 2, SirStorageKind.StorageRead, 1)?
+    } else if mode == 1 {
+        // Uniform grad binding.
+        let ptrU = SirTypePtr(m, SirAddrSpace.Uniform, bufSt)?
+        let _g = SirAddBinding(m, "gradBad", ptrU, 0, 2, SirStorageKind.Uniform, 1)?
+    } else if mode == 2 {
+        // Mismatched f64 precision grad binding.
+        let rta64 = SirTypeRuntimeArray(m, f64Ty, 8)?
+        let mems64: [1]SirMember = [SirMember.{ name: "data", ty: rta64, offset: 0 }]
+        let bufSt64 = SirTypeStruct(m, mems64[..])?
+        let ptr64 = SirTypePtr(m, SirAddrSpace.Storage, bufSt64)?
+        let _g = SirAddBinding(m, "gradBad", ptr64, 0, 2, SirStorageKind.StorageReadWrite, 2)?
+    }
+    SirBeginFunc(m, "badGradKern", SirStage.Compute, voidTy, true, 1, 1, 1)?
+    SirAddBlock(m, "entry")?
+    let pg = SirEmitGlobal(m, pGlob)?
+    let og = SirEmitGlobal(m, oGlob)?
+    let z = SirEmitConst(m, c0u)?
+    let p0 = SirEmitLoad(m, f32Ty, SirEmitAccessChain2(m, ptrElem, pg, z, z)?)?
+    SirEmitStore(m, SirEmitAccessChain2(m, ptrElem, og, z, z)?, p0)?
+    SirEmitReturnVoid(m)?
+    return true
+}
+"""
+}
+
+func sirDriverB() -> str {
+    return """
+func adPutStr(buf: &mut [65536]u8, pos: &mut usize, s: str) {
+    for i in 0..s.len {
+        buf[*pos + i] = s[i]
+    }
+    *pos += s.len
+}
+
+func adRunTool(bin: str, args: []str, mut outBuf: []mut u8, outLen: &mut usize) -> i32 uses /proc:exec {
+    *outLen = 0
+    let r = proc.run(bin, args, b"", outBuf, outLen, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func adSpirvCheck(name: str, m: &SirModule, path: str) -> bool uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var spv: [16384]u8
+    let r = EmitSpirvBytes(m, spv[..])
+    let n = match r {
+        Result.Ok(v) => v,
+        _ => {
+            eprintln("FAIL {} EmitSpirvBytes failed", name)
+            return false
+        },
+    }
+    let wr = fs.write_file(path, spv[0..n])
+    if wr.err != 0 || wr.val != n {
+        eprintln("FAIL {} write {}", name, path)
+        return false
+    }
+    var out: [8192]u8
+    var outLen: usize = 0
+    let args: [3]str = ["--target-env", "vulkan1.3", path]
+    let rc = adRunTool("/usr/bin/spirv-val", args[..], out[..], &mut outLen)
+    if rc != 0 {
+        eprintln("FAIL {} spirv-val rc={}: {}", name, rc, out[0..outLen].as_str())
+        return false
+    }
+    println("PASS spirv-val vulkan1.3: {} ({} bytes)", name, n)
+    return true
+}
+
+func adParseLinesF64(s: str, out: &mut [16]f64) -> usize {
+    var count: usize = 0
+    var i: usize = 0
+    while i < s.len {
+        while i < s.len && (s[i] == 32 || s[i] == 9 || s[i] == 13 || s[i] == 10) {
+            i += 1
+        }
+        if i >= s.len {
+            break
+        }
+        if count >= 16 {
+            return 0
+        }
+        var neg = false
+        if s[i] == 45 {
+            neg = true
+            i += 1
+        } else if s[i] == 43 {
+            i += 1
+        }
+        var v: f64 = 0.0
+        var div: f64 = 1.0
+        var frac = false
+        var digits: usize = 0
+        while i < s.len {
+            let c = s[i]
+            if c == 46 && !frac {
+                frac = true
+            } else if c >= 48 && c <= 57 {
+                v = v * 10.0 + ((c - 48) as f64)
+                if frac {
+                    div *= 10.0
+                }
+                digits += 1
+            } else {
+                break
+            }
+            i += 1
+        }
+        if digits == 0 {
+            return 0
+        }
+        var val = v / div
+        if i < s.len && (s[i] == 101 || s[i] == 69) {
+            i += 1
+            var eneg = false
+            if i < s.len && s[i] == 45 {
+                eneg = true
+                i += 1
+            } else if i < s.len && s[i] == 43 {
+                i += 1
+            }
+            var exp: i32 = 0
+            var edigits: usize = 0
+            while i < s.len && s[i] >= 48 && s[i] <= 57 {
+                exp = exp * 10 + ((s[i] - 48) as i32)
+                edigits += 1
+                i += 1
+            }
+            if edigits == 0 || exp > 308 {
+                return 0
+            }
+            var sc: f64 = 1.0
+            for _ in 0..exp {
+                sc *= 10.0
+            }
+            if eneg {
+                val /= sc
+            } else {
+                val *= sc
+            }
+        }
+        // Reject trailing non-whitespace characters on the line.
+        while i < s.len && (s[i] == 32 || s[i] == 9 || s[i] == 13) {
+            i += 1
+        }
+        if i < s.len && s[i] != 10 {
+            return 0
+        }
+        if neg {
+            val = -val
+        }
+        if !smath.IsFiniteF64(val) {
+            return 0
+        }
+        out[count] = val
+        count += 1
+    }
+    return count
+}
+
+func adPathJoin(dir: str, suffix: str, out: &mut [256]u8) -> str {
+    var pos: usize = 0
+    for b in dir {
+        out[pos] = b
+        pos += 1
+    }
+    for b in suffix {
+        out[pos] = b
+        pos += 1
+    }
+    return out[0..pos].as_str()
+}
+
+func adCompileRunKuda(compilerBin: str, m: &SirModule, driverSrc: str, kdPath: str, binPath: str, vals: &mut [16]f64) -> usize uses /fs:rw, /proc:exec, /io/stderr:wo {
+    var code: [65536]u8
+    let er = EmitKudaF64(m, code[..])
+    var pos = match er {
+        Result.Ok(n) => n,
+        _ => {
+            eprintln("FAIL EmitKudaF64 failed")
+            return 0
+        },
+    }
+    adPutStr(&mut code, &mut pos, driverSrc)
+    let wr = fs.write_file(kdPath, code[0..pos])
+    if wr.err != 0 || wr.val != pos {
+        eprintln("FAIL write {}", kdPath)
+        return 0
+    }
+    var bOut: [8192]u8
+    var bLen: usize = 0
+    let bArgs: [4]str = ["build", "-o", binPath, kdPath]
+    let brc = adRunTool(compilerBin, bArgs[..], bOut[..], &mut bLen)
+    if brc != 0 {
+        eprintln("FAIL build {} rc={}: {}", kdPath, brc, bOut[0..bLen].as_str())
+        return 0
+    }
+    var rOut: [8192]u8
+    var rLen: usize = 0
+    let rArgs: [0]str = []
+    let rrc = adRunTool(binPath, rArgs[..], rOut[..], &mut rLen)
+    if rrc != 0 {
+        eprintln("FAIL run {} rc={}: {}", binPath, rrc, rOut[0..rLen].as_str())
+        return 0
+    }
+    return adParseLinesF64(rOut[0..rLen].as_str(), vals)
+}
+
+func RunSirAutodiffTests(compilerBin: str, workDir: str) -> bool uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var src: SirModule
+    var bad: SirModule
+    var out: SirModule
+    // 1. Negative error checks: multi-block & unsupported op.
+    guard (buildUnsupportedLoop(&mut bad) ?? false) else {
+        eprintln("FAIL buildUnsupportedLoop")
+        return false
+    }
+    let dl = SirDiffForward(&bad, 0, 0, &mut out)
+    guard !dl.ok && dl.err == SirDiffErr.MultiBlock else {
+        eprintln("FAIL expected MultiBlock got ok={} err={}", dl.ok, dl.err)
+        return false
+    }
+    guard (buildUnsupportedOp(&mut bad) ?? false) else {
+        eprintln("FAIL buildUnsupportedOp")
+        return false
+    }
+    let du = SirDiffReverse(&bad, 0, 2, 1, &mut out)
+    guard !du.ok && du.err == SirDiffErr.UnsupportedOp else {
+        eprintln("FAIL expected UnsupportedOp got ok={} err={}", du.ok, du.err)
+        return false
+    }
+    // C6: RAW memory dependency rejection.
+    guard (buildRawDepKernel(&mut bad) ?? false) else {
+        eprintln("FAIL buildRawDepKernel")
+        return false
+    }
+    let drawF = SirDiffForward(&bad, 0, 0, &mut out)
+    guard !drawF.ok && drawF.err == SirDiffErr.MemoryDependency else {
+        eprintln("FAIL expected MemoryDependency for RAW fwd got ok={} err={}", drawF.ok, drawF.err)
+        return false
+    }
+    let drawR = SirDiffReverse(&bad, 0, 3, 1, &mut out)
+    guard !drawR.ok && drawR.err == SirDiffErr.MemoryDependency else {
+        eprintln("FAIL expected MemoryDependency for RAW rev got ok={} err={}", drawR.ok, drawR.err)
+        return false
+    }
+    // C6: Duplicate output write rejection.
+    guard (buildDupWriteKernel(&mut bad) ?? false) else {
+        eprintln("FAIL buildDupWriteKernel")
+        return false
+    }
+    let ddupF = SirDiffForward(&bad, 0, 0, &mut out)
+    guard !ddupF.ok && ddupF.err == SirDiffErr.MemoryDependency else {
+        eprintln("FAIL expected MemoryDependency for dup write fwd got ok={} err={}", ddupF.ok, ddupF.err)
+        return false
+    }
+    let ddupR = SirDiffReverse(&bad, 0, 2, 2, &mut out)
+    guard !ddupR.ok && ddupR.err == SirDiffErr.MemoryDependency else {
+        eprintln("FAIL expected MemoryDependency for dup write rev got ok={} err={}", ddupR.ok, ddupR.err)
+        return false
+    }
+    // C6: Dynamic index on differentiated parameter slot rejection.
+    guard (buildDynIndexKernel(&mut bad) ?? false) else {
+        eprintln("FAIL buildDynIndexKernel")
+        return false
+    }
+    let ddynF = SirDiffForward(&bad, 0, 0, &mut out)
+    guard !ddynF.ok && ddynF.err == SirDiffErr.MemoryDependency else {
+        eprintln("FAIL expected MemoryDependency for dyn idx fwd got ok={} err={}", ddynF.ok, ddynF.err)
+        return false
+    }
+    let ddynR = SirDiffReverse(&bad, 0, 3, 1, &mut out)
+    guard !ddynR.ok && ddynR.err == SirDiffErr.MemoryDependency else {
+        eprintln("FAIL expected MemoryDependency for dyn idx rev got ok={} err={}", ddynR.ok, ddynR.err)
+        return false
+    }
+    // C7: Multi-invocation workgroup race rejection.
+    guard (buildMultiInvocKernel(&mut bad) ?? false) else {
+        eprintln("FAIL buildMultiInvocKernel")
+        return false
+    }
+    let draceF = SirDiffForward(&bad, 0, 0, &mut out)
+    guard !draceF.ok && draceF.err == SirDiffErr.RaceHazard else {
+        eprintln("FAIL expected RaceHazard fwd got ok={} err={}", draceF.ok, draceF.err)
+        return false
+    }
+    let draceR = SirDiffReverse(&bad, 0, 2, 1, &mut out)
+    guard !draceR.ok && draceR.err == SirDiffErr.RaceHazard else {
+        eprintln("FAIL expected RaceHazard rev got ok={} err={}", draceR.ok, draceR.err)
+        return false
+    }
+    // M25: Bad existing gradient binding rejections.
+    for m in 0..3u8 {
+        guard (buildBadGradBindingKernel(&mut bad, m) ?? false) else {
+            eprintln("FAIL buildBadGradBindingKernel mode={}", m)
+            return false
+        }
+        let dbg = SirDiffReverse(&bad, 0, 2, 1, &mut out)
+        guard !dbg.ok && dbg.err == SirDiffErr.InvalidBinding else {
+            eprintln("FAIL expected InvalidBinding mode={} got ok={} err={}", m, dbg.ok, dbg.err)
+            return false
+        }
+    }
+    // M25: Existing grad binding aliasing paramBinding.
+    guard (buildBadGradBindingKernel(&mut bad, 3) ?? false) else {
+        eprintln("FAIL buildBadGradBindingKernel alias")
+        return false
+    }
+    let dgalias = SirDiffReverse(&bad, 0, 0, 1, &mut out)
+    guard !dgalias.ok && dgalias.err == SirDiffErr.InvalidBinding else {
+        eprintln("FAIL expected InvalidBinding alias got ok={} err={}", dgalias.ok, dgalias.err)
+        return false
+    }
+    println("PASS negative SirDiffErr checks (MultiBlock, UnsupportedOp, RAW, DupWrite, DynIndex, RaceHazard, BadGradBinding)")
+    // M10: vec3<f32> tangent RuntimeArray std430 stride == 16.
+    var v3Src: SirModule
+    var v3Fwd: SirModule
+    guard (buildVec3OutKernel(&mut v3Src) ?? false) else {
+        eprintln("FAIL buildVec3OutKernel")
+        return false
+    }
+    let dv3 = SirDiffForward(&v3Src, 0, 0, &mut v3Fwd)
+    guard dv3.ok else {
+        eprintln("FAIL vec3 SirDiffForward: {}", dv3.msg)
+        return false
+    }
+    var tanStride: u32 = 0
+    for gi in 0..v3Fwd.globalCount as usize {
+        let g = v3Fwd.globals[gi]
+        if g.addr == SirAddrSpace.Storage && g.binding == dv3.auxBinding {
+            let pTy = v3Fwd.types[g.ty as usize]
+            let stTy = v3Fwd.types[pTy.elem as usize]
+            let rtaTy = v3Fwd.types[v3Fwd.members[stTy.memberStart as usize].ty as usize]
+            tanStride = rtaTy.arrayStride
+        }
+    }
+    guard tanStride == 16 else {
+        eprintln("FAIL expected vec3 tangent stride 16 got {}", tanStride)
+        return false
+    }
+    var pBufTmp: [256]u8
+    if !adSpirvCheck("vec3_fwd", &v3Fwd, adPathJoin(workDir, "/vec3_fwd.spv", &mut pBufTmp)) {
+        return false
+    }
+    println("PASS M10 vec3<f32> tangent std430 stride == 16")
+    // 2. Build nonlinear shading kernel & verify primal.
+    guard (buildNonlinearKernel(&mut src) ?? false) else {
+        eprintln("FAIL buildNonlinearKernel")
+        return false
+    }
+    let vd = SirVerify(&src)
+    guard vd.ok else {
+        eprintln("FAIL src verify: {}", vd.msg)
+        return false
+    }
+    // 3. Forward-mode AD (seedIdx = 0) + spirv-val.
+    var fwd: SirModule
+    let fd = SirDiffForward(&src, 0, 0, &mut fwd)
+    guard fd.ok else {
+        eprintln("FAIL SirDiffForward: err={} inst={} msg={}", fd.err, fd.instIdx, fd.msg)
+        return false
+    }
+    // 4. Reverse-mode AD (paramBinding=0, gradBinding=2, paramCount=6) + spirv-val.
+    var rev: SirModule
+    let rd = SirDiffReverse(&src, 0, 2, 6, &mut rev)
+    guard rd.ok else {
+        eprintln("FAIL SirDiffReverse: err={} inst={} msg={}", rd.err, rd.instIdx, rd.msg)
+        return false
+    }
+    println("INFO SIR inst counts: primal={} forward={} reverse={}", src.instCount, fwd.instCount, rev.instCount)
+    var pSpv: [128]u8
+    var pLen: usize = 0
+    for b in workDir {
+        pSpv[pLen] = b
+        pLen += 1
+    }
+    let fwdSpvSuffix = "/fwd_0.spv"
+    for b in fwdSpvSuffix {
+        pSpv[pLen] = b
+        pLen += 1
+    }
+    var rSpv: [128]u8
+    var rLen: usize = 0
+    for b in workDir {
+        rSpv[rLen] = b
+        rLen += 1
+    }
+    let revSpvSuffix = "/rev.spv"
+    for b in revSpvSuffix {
+        rSpv[rLen] = b
+        rLen += 1
+    }
+    if !adSpirvCheck("SirDiffForward", &fwd, pSpv[0..pLen].as_str()) {
+        return false
+    }
+    if !adSpirvCheck("SirDiffReverse", &rev, rSpv[0..rLen].as_str()) {
+        return false
+    }
+    // 5. Compile & run EmitKudaF64 for primal FD check, Forward-AD, and Reverse-AD!
+    let primalDriver = \"\"\"
+
+func main() -> i32 uses /io/stdout:wo {
+    let base: [6]f64 = [0.62, 0.74, 0.51, 0.43, 0.35, 0.82]
+    let eps: f64 = 1.0e-5
+    var p: [6]f64
+    var o: [1]f64
+    for k in 0..6 {
+        for i in 0..6 { p[i] = base[i] }
+        p[k] = base[k] + eps
+        shadeKernel(p[..], o[..])
+        let yp = o[0]
+        p[k] = base[k] - eps
+        shadeKernel(p[..], o[..])
+        let ym = o[0]
+        println("{}", (yp - ym) / (2.0 * eps))
+    }
+    return 0
+}
+\"\"\"
+    let fwdDriver = \"\"\"
+
+func main() -> i32 uses /io/stdout:wo {
+    let p: [6]f64 = [0.62, 0.74, 0.51, 0.43, 0.35, 0.82]
+    var o: [1]f64
+    var t: [1]f64
+    shadeKernel(p[..], o[..], t[..])
+    println("{}", o[0])
+    println("{}", t[0])
+    return 0
+}
+\"\"\"
+    let revDriver = \"\"\"
+
+func main() -> i32 uses /io/stdout:wo {
+    let p: [6]f64 = [0.62, 0.74, 0.51, 0.43, 0.35, 0.82]
+    var o: [1]f64
+    var g: [6]f64
+    shadeKernel(p[..], o[..], g[..])
+    for k in 0..6 {
+        println("{}", g[k])
+    }
+    return 0
+}
+\"\"\"
+    var fdVals: [16]f64
+    var kdPrimalPath: [128]u8
+    var kpLen: usize = 0
+    for b in workDir { kdPrimalPath[kpLen] = b; kpLen += 1 }
+    for b in "/kd_primal.kd" { kdPrimalPath[kpLen] = b; kpLen += 1 }
+    var kdPrimalBin: [128]u8
+    var kpbLen: usize = 0
+    for b in workDir { kdPrimalBin[kpbLen] = b; kpbLen += 1 }
+    for b in "/kd_primal" { kdPrimalBin[kpbLen] = b; kpbLen += 1 }
+    let nFd = adCompileRunKuda(compilerBin, &src, primalDriver, kdPrimalPath[0..kpLen].as_str(), kdPrimalBin[0..kpbLen].as_str(), &mut fdVals)
+    guard nFd == 6 else {
+        eprintln("FAIL primal FD count={}", nFd)
+        return false
+    }
+    var kdFwdPath: [128]u8
+    var kfLen: usize = 0
+    for b in workDir { kdFwdPath[kfLen] = b; kfLen += 1 }
+    for b in "/kd_fwd.kd" { kdFwdPath[kfLen] = b; kfLen += 1 }
+    var kdFwdBin: [128]u8
+    var kfbLen: usize = 0
+    for b in workDir { kdFwdBin[kfbLen] = b; kfbLen += 1 }
+    for b in "/kd_fwd" { kdFwdBin[kfbLen] = b; kfbLen += 1 }
+    var maxFwdRel: f64 = 0.0
+    for s in 0..6u32 {
+        var fwdS: SirModule
+        let fds = SirDiffForward(&src, 0, s, &mut fwdS)
+        guard fds.ok else {
+            eprintln("FAIL SirDiffForward seed={}: {}", s, fds.msg)
+            return false
+        }
+        var fwdVals: [16]f64
+        let nFw = adCompileRunKuda(compilerBin, &fwdS, fwdDriver, kdFwdPath[0..kfLen].as_str(), kdFwdBin[0..kfbLen].as_str(), &mut fwdVals)
+        guard nFw == 2 else {
+            eprintln("FAIL forward seed={} count={}", s, nFw)
+            return false
+        }
+        let got = fwdVals[1]
+        let refV = fdVals[s as usize]
+        if !smath.IsFiniteF64(got) || !smath.IsFiniteF64(refV) {
+            eprintln("FAIL forward seed={} non-finite got={} fd={}", s, got, refV)
+            return false
+        }
+        let denom = max(1.0, math.abs(refV))
+        let rel = math.abs(got - refV) / denom
+        if rel > maxFwdRel {
+            maxFwdRel = rel
+        }
+        if !smath.IsFiniteF64(rel) || rel > 1.0e-4 {
+            eprintln("FAIL forward seed={} got={} fd={} rel={}", s, got, refV, rel)
+            return false
+        }
+    }
+    var kdRevPath: [128]u8
+    var krLen: usize = 0
+    for b in workDir { kdRevPath[krLen] = b; krLen += 1 }
+    for b in "/kd_rev.kd" { kdRevPath[krLen] = b; krLen += 1 }
+    var kdRevBin: [128]u8
+    var krbLen: usize = 0
+    for b in workDir { kdRevBin[krbLen] = b; krbLen += 1 }
+    for b in "/kd_rev" { kdRevBin[krbLen] = b; krbLen += 1 }
+    var revVals: [16]f64
+    let nRv = adCompileRunKuda(compilerBin, &rev, revDriver, kdRevPath[0..krLen].as_str(), kdRevBin[0..krbLen].as_str(), &mut revVals)
+    guard nRv == 6 else {
+        eprintln("FAIL reverse count={}", nRv)
+        return false
+    }
+    var maxRevRel: f64 = 0.0
+    for k in 0..6usize {
+        let got = revVals[k]
+        let refV = fdVals[k]
+        if !smath.IsFiniteF64(got) || !smath.IsFiniteF64(refV) {
+            eprintln("FAIL reverse k={} non-finite got={} fd={}", k, got, refV)
+            return false
+        }
+        let denom = max(1.0, math.abs(refV))
+        let rel = math.abs(got - refV) / denom
+        if rel > maxRevRel {
+            maxRevRel = rel
+        }
+        if !smath.IsFiniteF64(rel) || rel > 1.0e-4 {
+            eprintln("FAIL reverse k={} got={} fd={} rel={}", k, got, refV, rel)
+            return false
+        }
+    }
+    println("PASS SIR autodiff EmitKudaF64 vs central FD (6 params): maxFwdRel={}e-9 maxRevRel={}e-9 (gate <= 1e-4)", maxFwdRel * 1.0e9, maxRevRel * 1.0e9)
+    // 6. M22/M23/M24 numeric regression tests (Forward & Reverse + spirv-val).
+    let drv1Fwd = \"\"\"
+
+func main() -> i32 uses /io/stdout:wo {
+    let p: [1]f64 = [0.5]
+    var o: [1]f64
+    var t: [1]f64
+    clampAliasKern(p[..], o[..], t[..])
+    println("{}", t[0])
+    return 0
+}
+\"\"\"
+    let drv1Rev = \"\"\"
+
+func main() -> i32 uses /io/stdout:wo {
+    let p: [1]f64 = [0.5]
+    var o: [1]f64
+    var g: [1]f64
+    clampAliasKern(p[..], o[..], g[..])
+    println("{}", g[0])
+    return 0
+}
+\"\"\"
+    var kSrc: SirModule
+    var kFwd: SirModule
+    var kRev: SirModule
+    var vals: [16]f64
+    var pSpvBuf: [256]u8
+    // M22: clamp(x, x, x) == 1.0 (not 2.0).
+    guard (buildClampAliasKernel(&mut kSrc) ?? false) else { return false }
+    guard SirDiffForward(&kSrc, 0, 0, &mut kFwd).ok else { return false }
+    guard SirDiffReverse(&kSrc, 0, 2, 1, &mut kRev).ok else { return false }
+    if !adSpirvCheck("clamp_fwd", &kFwd, adPathJoin(workDir, "/clamp_fwd.spv", &mut pSpvBuf)) { return false }
+    if !adSpirvCheck("clamp_rev", &kRev, adPathJoin(workDir, "/clamp_rev.spv", &mut pSpvBuf)) { return false }
+    guard adCompileRunKuda(compilerBin, &kFwd, drv1Fwd, kdFwdPath[0..kfLen].as_str(), kdFwdBin[0..kfbLen].as_str(), &mut vals) == 1 else { return false }
+    guard smath.IsFiniteF64(vals[0]) && math.abs(vals[0] - 1.0) <= 1.0e-6 else {
+        eprintln("FAIL M22 clamp(x,x,x) fwd expected 1.0 got {}", vals[0])
+        return false
+    }
+    guard adCompileRunKuda(compilerBin, &kRev, drv1Rev, kdRevPath[0..krLen].as_str(), kdRevBin[0..krbLen].as_str(), &mut vals) == 1 else { return false }
+    guard smath.IsFiniteF64(vals[0]) && math.abs(vals[0] - 1.0) <= 1.0e-6 else {
+        eprintln("FAIL M22 clamp(x,x,x) rev expected 1.0 got {}", vals[0])
+        return false
+    }
+    println("PASS M22 clamp(x, x, x) deriv == 1.0 (fwd & rev)")
+    // M23: d/dx pow(1e-7, 1.0) == 1.0.
+    let drvPowFwd = \"\"\"
+
+func main() -> i32 uses /io/stdout:wo {
+    let p: [1]f64 = [1.0e-7]
+    var o: [1]f64
+    var t: [1]f64
+    powTinyKern(p[..], o[..], t[..])
+    println("{}", t[0])
+    return 0
+}
+\"\"\"
+    let drvPowRev = \"\"\"
+
+func main() -> i32 uses /io/stdout:wo {
+    let p: [1]f64 = [1.0e-7]
+    var o: [1]f64
+    var g: [1]f64
+    powTinyKern(p[..], o[..], g[..])
+    println("{}", g[0])
+    return 0
+}
+\"\"\"
+    guard (buildPowTinyKernel(&mut kSrc) ?? false) else { return false }
+    guard SirDiffForward(&kSrc, 0, 0, &mut kFwd).ok else { return false }
+    guard SirDiffReverse(&kSrc, 0, 2, 1, &mut kRev).ok else { return false }
+    guard adCompileRunKuda(compilerBin, &kFwd, drvPowFwd, kdFwdPath[0..kfLen].as_str(), kdFwdBin[0..kfbLen].as_str(), &mut vals) == 1 else { return false }
+    guard smath.IsFiniteF64(vals[0]) && math.abs(vals[0] - 1.0) <= 1.0e-5 else {
+        eprintln("FAIL M23 pow(1e-7, 1.0) fwd expected 1.0 got {}", vals[0])
+        return false
+    }
+    guard adCompileRunKuda(compilerBin, &kRev, drvPowRev, kdRevPath[0..krLen].as_str(), kdRevBin[0..krbLen].as_str(), &mut vals) == 1 else { return false }
+    guard smath.IsFiniteF64(vals[0]) && math.abs(vals[0] - 1.0) <= 1.0e-5 else {
+        eprintln("FAIL M23 pow(1e-7, 1.0) rev expected 1.0 got {}", vals[0])
+        return false
+    }
+    println("PASS M23 pow(1e-7, 1.0) deriv == 1.0 (fwd & rev)")
+    // M23: d/dx log(1e-7) == 1e7.
+    let drvLogFwd = \"\"\"
+
+func main() -> i32 uses /io/stdout:wo {
+    let p: [1]f64 = [1.0e-7]
+    var o: [1]f64
+    var t: [1]f64
+    logTinyKern(p[..], o[..], t[..])
+    println("{}", t[0])
+    return 0
+}
+\"\"\"
+    let drvLogRev = \"\"\"
+
+func main() -> i32 uses /io/stdout:wo {
+    let p: [1]f64 = [1.0e-7]
+    var o: [1]f64
+    var g: [1]f64
+    logTinyKern(p[..], o[..], g[..])
+    println("{}", g[0])
+    return 0
+}
+\"\"\"
+    guard (buildLogTinyKernel(&mut kSrc) ?? false) else { return false }
+    guard SirDiffForward(&kSrc, 0, 0, &mut kFwd).ok else { return false }
+    guard SirDiffReverse(&kSrc, 0, 2, 1, &mut kRev).ok else { return false }
+    guard adCompileRunKuda(compilerBin, &kFwd, drvLogFwd, kdFwdPath[0..kfLen].as_str(), kdFwdBin[0..kfbLen].as_str(), &mut vals) == 1 else { return false }
+    guard smath.IsFiniteF64(vals[0]) && math.abs(vals[0] - 1.0e7) / 1.0e7 <= 1.0e-5 else {
+        eprintln("FAIL M23 log(1e-7) fwd expected 1e7 got {}", vals[0])
+        return false
+    }
+    guard adCompileRunKuda(compilerBin, &kRev, drvLogRev, kdRevPath[0..krLen].as_str(), kdRevBin[0..krbLen].as_str(), &mut vals) == 1 else { return false }
+    guard smath.IsFiniteF64(vals[0]) && math.abs(vals[0] - 1.0e7) / 1.0e7 <= 1.0e-5 else {
+        eprintln("FAIL M23 log(1e-7) rev expected 1e7 got {}", vals[0])
+        return false
+    }
+    println("PASS M23 log(1e-7) deriv == 1e7 (fwd & rev)")
+    // M23: large-divisor a/b without b^2 overflow.
+    // Multiply by 1e20 before println because `{}` prints fixed 6 decimal places.
+    let drvDivFwd = \"\"\"
+
+func main() -> i32 uses /io/stdout:wo {
+    let p: [2]f64 = [1.0e20, 1.0e20]
+    var o: [1]f64
+    var t: [1]f64
+    divLargeKern(p[..], o[..], t[..])
+    println("{}", t[0] * 1.0e20)
+    return 0
+}
+\"\"\"
+    let drvDivRev = \"\"\"
+
+func main() -> i32 uses /io/stdout:wo {
+    let p: [2]f64 = [1.0e20, 1.0e20]
+    var o: [1]f64
+    var g: [2]f64
+    divLargeKern(p[..], o[..], g[..])
+    println("{}", g[0] * 1.0e20)
+    println("{}", g[1] * 1.0e20)
+    return 0
+}
+\"\"\"
+    guard (buildDivLargeKernel(&mut kSrc) ?? false) else { return false }
+    guard SirDiffForward(&kSrc, 0, 1, &mut kFwd).ok else { return false }
+    guard SirDiffReverse(&kSrc, 0, 2, 2, &mut kRev).ok else { return false }
+    if !adSpirvCheck("div_fwd", &kFwd, adPathJoin(workDir, "/div_fwd.spv", &mut pSpvBuf)) { return false }
+    if !adSpirvCheck("div_rev", &kRev, adPathJoin(workDir, "/div_rev.spv", &mut pSpvBuf)) { return false }
+    guard adCompileRunKuda(compilerBin, &kFwd, drvDivFwd, kdFwdPath[0..kfLen].as_str(), kdFwdBin[0..kfbLen].as_str(), &mut vals) == 1 else { return false }
+    guard smath.IsFiniteF64(vals[0]) && math.abs(vals[0] - (-1.0)) <= 1.0e-5 else {
+        eprintln("FAIL M23 divLarge fwd seed=1 scaled expected -1.0 got {}", vals[0])
+        return false
+    }
+    guard adCompileRunKuda(compilerBin, &kRev, drvDivRev, kdRevPath[0..krLen].as_str(), kdRevBin[0..krbLen].as_str(), &mut vals) == 2 else { return false }
+    guard smath.IsFiniteF64(vals[0]) && math.abs(vals[0] - 1.0) <= 1.0e-5 else {
+        eprintln("FAIL M23 divLarge rev g[0] scaled expected 1.0 got {}", vals[0])
+        return false
+    }
+    guard smath.IsFiniteF64(vals[1]) && math.abs(vals[1] - (-1.0)) <= 1.0e-5 else {
+        eprintln("FAIL M23 divLarge rev g[1] scaled expected -1.0 got {}", vals[1])
+        return false
+    }
+    println("PASS M23 large-divisor a/b no overflow (fwd & rev + spirv-val)")
+    // M24: Builtin binding 0 does not collide with param binding 0 & >64 loads of same param.
+    let drvManyRev = \"\"\"
+
+func main() -> i32 uses /io/stdout:wo {
+    let p: [1]f64 = [2.0]
+    var o: [1]f64
+    var g: [1]f64
+    manyLoadKern(p[..], o[..], g[..], KdVec3U.{ x: 0, y: 0, z: 0 })
+    println("{}", g[0])
+    return 0
+}
+\"\"\"
+    guard (buildBuiltinAndManyLoadsKernel(&mut kSrc) ?? false) else { return false }
+    guard SirDiffForward(&kSrc, 0, 0, &mut kFwd).ok else {
+        eprintln("FAIL M24 builtin+manyLoads fwd")
+        return false
+    }
+    guard SirDiffReverse(&kSrc, 0, 2, 1, &mut kRev).ok else {
+        eprintln("FAIL M24 builtin+manyLoads rev")
+        return false
+    }
+    guard adCompileRunKuda(compilerBin, &kRev, drvManyRev, kdRevPath[0..krLen].as_str(), kdRevBin[0..krbLen].as_str(), &mut vals) == 1 else { return false }
+    guard smath.IsFiniteF64(vals[0]) && math.abs(vals[0] - 70.0) <= 1.0e-5 else {
+        eprintln("FAIL M24 expected 70.0 got {}", vals[0])
+        return false
+    }
+    println("PASS M24 builtin binding 0 isolation & 70 loads (>64) exact grad == 70.0")
+    return true
+}
+"""
+}
+
+func sirMainSrc() -> str {
+    return """
+pkg main
+
+import sirproj.sir
+
+func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() >= 3 else {
+        return 10
+    }
+    if !sir.RunSirAutodiffTests(os.argv(1), os.argv(2)) {
+        return 1
+    }
+    return 0
+}
+"""
+}
+
+func invMainSrc() -> str {
+    return """
+pkg main
+
+import (
+    invproj.studio
+    std.imageqa
+)
+import std.math as smath
+
+const (
+    PatchW: usize = 32
+    PatchH: usize = 32
+    PatchRgbLen: usize = 3072
+)
+
+func getParam(p: &studio.InverseParamVec, k: usize) -> f64 {
+    return match k {
+        0 => p.albedo[0],
+        1 => p.albedo[1],
+        2 => p.albedo[2],
+        3 => p.roughness,
+        4 => p.metallic,
+        5 => p.coatWeight,
+        6 => p.coatRoughness,
+        _ => p.lightPower,
+    }
+}
+
+func setParam(p: &mut studio.InverseParamVec, k: usize, v: f64) {
+    if k == 0 {
+        p.albedo[0] = v
+    } else if k == 1 {
+        p.albedo[1] = v
+    } else if k == 2 {
+        p.albedo[2] = v
+    } else if k == 3 {
+        p.roughness = v
+    } else if k == 4 {
+        p.metallic = v
+    } else if k == 5 {
+        p.coatWeight = v
+    } else if k == 6 {
+        p.coatRoughness = v
+    } else {
+        p.lightPower = v
+    }
+}
+
+func paramName(k: usize) -> str {
+    return match k {
+        0 => "albedo.r",
+        1 => "albedo.g",
+        2 => "albedo.b",
+        3 => "roughness",
+        4 => "metallic",
+        5 => "coatWeight",
+        6 => "coatRoughness",
+        _ => "lightPower",
+    }
+}
+
+func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    let rig = studio.DefaultDiffRig()
+    let targetParams = studio.InverseParamVec.{
+        albedo: [0.78, 0.28, 0.16],
+        roughness: 0.38,
+        metallic: 0.65,
+        coatWeight: 0.80,
+        coatRoughness: 0.10,
+        lightPower: 2.40,
+    }
+    var targetRgb: [PatchRgbLen]f32
+    studio.DiffRenderPatch(&rig, &targetParams, PatchW, PatchH, targetRgb[..])
+    // 1. Central finite-difference check on ALL 8 InverseParamVec parameters.
+    let probe = studio.InverseParamVec.{
+        albedo: [0.42, 0.58, 0.66],
+        roughness: 0.52,
+        metallic: 0.35,
+        coatWeight: 0.45,
+        coatRoughness: 0.22,
+        lightPower: 1.55,
+    }
+    var grad: studio.InverseParamVec
+    let _loss = studio.DiffLossAndGrad(&rig, &probe, targetRgb[..], PatchW, PatchH, &mut grad)
+    if !smath.IsFiniteF64(_loss) {
+        eprintln("FAIL DiffLossAndGrad non-finite loss")
+        return 1
+    }
+    var dummy: studio.InverseParamVec
+    let eps: f64 = 1.0e-5
+    var maxGradRel: f64 = 0.0
+    for k in 0..8usize {
+        var pp = probe
+        setParam(&mut pp, k, getParam(&probe, k) + eps)
+        let lp = studio.DiffLossAndGrad(&rig, &pp, targetRgb[..], PatchW, PatchH, &mut dummy)
+        var pm = probe
+        setParam(&mut pm, k, getParam(&probe, k) - eps)
+        let lm = studio.DiffLossAndGrad(&rig, &pm, targetRgb[..], PatchW, PatchH, &mut dummy)
+        let fd = (lp - lm) / (2.0 * eps)
+        let got = getParam(&grad, k)
+        if !smath.IsFiniteF64(lp) || !smath.IsFiniteF64(lm) || !smath.IsFiniteF64(fd) || !smath.IsFiniteF64(got) {
+            eprintln("FAIL DiffLossAndGrad {} non-finite got={} fd={}", paramName(k), got, fd)
+            return 1
+        }
+        let denom = max(1.0e-4, math.abs(fd))
+        let rel = math.abs(got - fd) / denom
+        if rel > maxGradRel {
+            maxGradRel = rel
+        }
+        if !smath.IsFiniteF64(rel) || rel > 1.0e-3 {
+            eprintln("FAIL DiffLossAndGrad {} got={} fd={} rel={}", paramName(k), got, fd, rel)
+            return 1
+        }
+    }
+    println("PASS DiffLossAndGrad vs central FD (all 8 params): maxRelErr={}e-9 (gate <= 1e-3)", maxGradRel * 1.0e9)
+    // 1b. M12: Zero coat roughness + inactive coat must produce finite gradients (no NaN).
+    let zeroCoat = studio.InverseParamVec.{
+        albedo: [0.42, 0.58, 0.66],
+        roughness: 0.52,
+        metallic: 0.35,
+        coatWeight: 0.0,
+        coatRoughness: 0.0,
+        lightPower: 1.55,
+    }
+    var zGrad: studio.InverseParamVec
+    let zLoss = studio.DiffLossAndGrad(&rig, &zeroCoat, targetRgb[..], PatchW, PatchH, &mut zGrad)
+    if !smath.IsFiniteF64(zLoss) {
+        eprintln("FAIL M12 zero coat roughness non-finite loss")
+        return 5
+    }
+    for k in 0..8usize {
+        if !smath.IsFiniteF64(getParam(&zGrad, k)) {
+            eprintln("FAIL M12 zero coat roughness non-finite grad {}", paramName(k))
+            return 5
+        }
+    }
+    if zGrad.coatRoughness != 0.0 {
+        eprintln("FAIL M12 inactive coat expected coatRoughness grad 0 got {}", zGrad.coatRoughness)
+        return 5
+    }
+    println("PASS M12 zero coat roughness safe finite gradients")
+    // 1c. M11: Empty, undersized, and non-finite target images must fail cleanly.
+    let emptyFit = studio.FitMaterialAndLight(&rig, probe, targetRgb[0..0], 0, 0, 10, 0.05)
+    if emptyFit.converged || emptyFit.err != studio.InverseErr.InvalidDimensions {
+        eprintln("FAIL M11 empty target converged={} err={}", emptyFit.converged, emptyFit.err)
+        return 6
+    }
+    let shortFit = studio.FitMaterialAndLight(&rig, probe, targetRgb[0..10], PatchW, PatchH, 10, 0.05)
+    if shortFit.converged || shortFit.err != studio.InverseErr.TargetTooSmall {
+        eprintln("FAIL M11 short target converged={} err={}", shortFit.converged, shortFit.err)
+        return 6
+    }
+    var nanTarget: [PatchRgbLen]f32
+    for i in 0..PatchRgbLen {
+        nanTarget[i] = targetRgb[i]
+    }
+    nanTarget[17] = math.f32_from_bits(0x7fc00000)
+    let nanFit = studio.FitMaterialAndLight(&rig, probe, nanTarget[..], PatchW, PatchH, 10, 0.05)
+    if nanFit.converged || nanFit.err != studio.InverseErr.NonFiniteTarget {
+        eprintln("FAIL M11 NaN target converged={} err={}", nanFit.converged, nanFit.err)
+        return 6
+    }
+    println("PASS M11 invalid target rejections (empty, undersized, NaN)")
+    // 2. Inverse-rendering gate: start from far-away wrong guess and recover!
+    let initGuess = studio.InverseParamVec.{
+        albedo: [0.22, 0.72, 0.75],
+        roughness: 0.75,
+        metallic: 0.12,
+        coatWeight: 0.15,
+        coatRoughness: 0.45,
+        lightPower: 0.85,
+    }
+    let fit = studio.FitMaterialAndLight(&rig, initGuess, targetRgb[..], PatchW, PatchH, 1200, 0.05)
+    if !fit.converged || fit.err != studio.InverseErr.Ok {
+        eprintln("FAIL inverse fit did not converge: converged={} err={} msg={}", fit.converged, fit.err, fit.errMsg)
+        return 2
+    }
+    if !smath.IsFiniteF64(fit.initialLoss) || !smath.IsFiniteF64(fit.finalLoss) {
+        eprintln("FAIL inverse fit non-finite loss init={} final={}", fit.initialLoss, fit.finalLoss)
+        return 2
+    }
+    var maxParamErr: f64 = 0.0
+    for k in 0..8usize {
+        let gp = getParam(&fit.params, k)
+        let e = math.abs(gp - getParam(&targetParams, k))
+        if !smath.IsFiniteF64(gp) || !smath.IsFiniteF64(e) {
+            eprintln("FAIL fit {} non-finite param={}", paramName(k), gp)
+            return 2
+        }
+        if e > maxParamErr {
+            maxParamErr = e
+        }
+        println("INFO fit {}: target={} got={} err={}", paramName(k), getParam(&targetParams, k), gp, e)
+    }
+    var reconRgb: [PatchRgbLen]f32
+    studio.DiffRenderPatch(&rig, &fit.params, PatchW, PatchH, reconRgb[..])
+    let qa = imageqa.CompareImages(targetRgb[..], reconRgb[..], PatchW, PatchH, imageqa.QaThresholds.{ minSsim: 0.998, maxDe00P95: 0.5, maxDe00Mean: 0.5 })
+    println("INFO inverse fit: iters={} initLoss={} finalLoss={} maxParamErr={} ssim={} de00Mean={} de00P95={} de00Max={} passed={}", fit.itersRun, fit.initialLoss, fit.finalLoss, maxParamErr, qa.ssim, qa.de00Mean, qa.de00P95, qa.de00Max, qa.passed)
+    if !smath.IsFiniteF64(maxParamErr) || maxParamErr >= 0.015 {
+        eprintln("FAIL inverse recovery maxParamErr={} >= 0.015", maxParamErr)
+        return 2
+    }
+    if !smath.IsFiniteF64(qa.ssim) || qa.ssim < 0.998 {
+        eprintln("FAIL inverse recovery ssim={} < 0.998", qa.ssim)
+        return 3
+    }
+    if !smath.IsFiniteF64(qa.de00Mean) || qa.de00Mean >= 0.5 {
+        eprintln("FAIL inverse recovery de00Mean={} >= 0.5", qa.de00Mean)
+        return 4
+    }
+    if !smath.IsFiniteF64(qa.de00P95) || qa.de00P95 >= 0.5 {
+        eprintln("FAIL inverse recovery de00P95={} >= 0.5", qa.de00P95)
+        return 4
+    }
+    if !smath.IsFiniteF64(qa.de00Max) || !qa.passed {
+        eprintln("FAIL inverse recovery qa.passed={} de00Max={}", qa.passed, qa.de00Max)
+        return 4
+    }
+    println("PASS inverse-rendering gate: maxParamErr={} (<0.015) ssim={} (>=0.998) de00Mean={} (<0.5) de00P95={} (<0.5)", maxParamErr, qa.ssim, qa.de00Mean, qa.de00P95)
+    return 0
+}
+"""
+}
+
+func main() -> i32 uses /io/stdout:wo, /fs:rw, /proc:exec {
+    if os.argc() < 2 || os.argv(1).len == 0 {
+        println("usage: test_kudac_autodiff_inverse <compiler-path> [repo-root]")
+        return 2
+    }
+    compiler = os.argv(1)
+    root = "."
+    if os.argc() >= 3 {
+        let a = os.argv(2)
+        if a.len > 0 {
+            root = a
+        }
+    }
+    let mkArgs: [2]str = ["-d", "/tmp/kuda_test_autodiff_inverse.XXXXXX"]
+    let mkrc = run("/usr/bin/mktemp", mkArgs[..])
+    if mkrc != 0 || outputSize == 0 {
+        println("FAIL: mktemp -d failed (exit {mkrc})")
+        return 1
+    }
+    var dirLen = outputSize
+    while dirLen > 0 && (output[dirLen - 1] == 10 || output[dirLen - 1] == 13 || output[dirLen - 1] == 32) {
+        dirLen -= 1
+    }
+    if dirLen == 0 {
+        println("FAIL: mktemp -d returned empty path")
+        return 1
+    }
+    var dirCopy: [256]u8
+    for i in 0..dirLen {
+        dirCopy[i] = output[i]
+    }
+    let dir = dirCopy[0..dirLen].as_str()
+    defer cleanupTemp(dir)
+    // Stage 1: SIR autodiff test project.
+    let sirProj = cat(dir, "/sirproj")
+    let sirDir = cat(sirProj, "/sir")
+    let mk1 = fs.mkdir_all(sirDir)
+    assert(mk1.err == 0, "mkdir sirproj")
+    assert(writeText(cat(sirProj, "/kuda.toml"), "[package]\nname = \"sirproj\"\nversion = \"0.1.0\"\nedition = \"2026\"\n"), "write sir kuda.toml")
+    let sirNames: [9]str = ["/sir_types.kd", "/sir_module.kd", "/sir_builder.kd", "/sir_verify.kd", "/sir_autodiff.kd", "/emit_spirv.kd", "/emit_wgsl.kd", "/emit_msl.kd", "/emit_kuda.kd"]
+    for i in 0..9 {
+        let srcPath = cat(cat(root, "/kudac/standalone/selena"), sirNames[i])
+        let dstPath = cat(sirDir, sirNames[i])
+        assert(copyTransform(srcPath, dstPath, "pkg selena_compiler", "pkg sir"), "copy selena file")
+    }
+    var drvBuf: [65536]u8
+    var drvLen: usize = 0
+    appendStr(&mut drvBuf, &mut drvLen, sirDriverA())
+    appendStr(&mut drvBuf, &mut drvLen, sirDriverB())
+    assert(writeText(cat(sirDir, "/driver.kd"), drvBuf[0..drvLen].as_str()), "write driver.kd")
+    assert(writeText(cat(sirProj, "/main.kd"), sirMainSrc()), "write sir main.kd")
+    let sirBin = cat(dir, "/sir_runner")
+    let sirBuildArgs: [4]str = ["build", "-o", sirBin, sirProj]
+    let sbrc = run(compiler, sirBuildArgs[..])
+    if sbrc != 0 {
+        println("FAIL: sirproj build failed (exit {sbrc}):")
+        println("{outText()}")
+        return 1
+    }
+    let sirRunArgs: [2]str = [compiler, dir]
+    let srrc = run(sirBin, sirRunArgs[..])
+    println("{outText()}")
+    if srrc != 0 {
+        println("FAIL: sir_runner failed (exit {srrc})")
+        return 1
+    }
+    // Stage 2: Inverse renderer & Adam optimizer test project.
+    let invProj = cat(dir, "/invproj")
+    let invDir = cat(invProj, "/studio")
+    let mk2 = fs.mkdir_all(invDir)
+    assert(mk2.err == 0, "mkdir invproj")
+    assert(writeText(cat(invProj, "/kuda.toml"), "[package]\nname = \"invproj\"\nversion = \"0.1.0\"\nedition = \"2026\"\n"), "write inv kuda.toml")
+    assert(copyTransform(cat(root, "/stdlib/render/inverse.kd"), cat(invDir, "/inverse.kd"), "pkg std.render", "pkg studio"), "copy inverse.kd")
+    assert(writeText(cat(invProj, "/main.kd"), invMainSrc()), "write inv main.kd")
+    let invBin = cat(dir, "/inv_runner")
+    let invBuildArgs: [4]str = ["build", "-o", invBin, invProj]
+    let ibrc = run(compiler, invBuildArgs[..])
+    if ibrc != 0 {
+        println("FAIL: invproj build failed (exit {ibrc}):")
+        println("{outText()}")
+        return 1
+    }
+    let invRunArgs: [0]str = []
+    let irrc = run(invBin, invRunArgs[..])
+    println("{outText()}")
+    if irrc != 0 {
+        println("FAIL: inv_runner failed (exit {irrc})")
+        return 1
+    }
+    println("ALL AUTODIFF & INVERSE RENDERING GATES PASSED")
+    return 0
+}

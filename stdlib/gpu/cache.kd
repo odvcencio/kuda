@@ -1,0 +1,442 @@
+// std.gpu — domain-separated 128-bit cache keys, fixed-capacity lease-aware
+// LRU index (zero implicit destruction), and 48-byte LE CacheHeader framing.
+pkg std.gpu
+
+import std.crypto as cr
+
+const (
+    CacheHeaderSize: usize = 48
+    CacheHeaderMagic: u32 = 0x4350474b
+    CacheHeaderVersion: u32 = 1
+    LruMaxEntries: usize = 64
+    LruMaxPendingFences: usize = 256
+)
+
+struct CacheKey {
+    lo: u64,
+    hi: u64,
+}
+
+func cacheKeyEq(a: CacheKey, b: CacheKey) -> bool {
+    return a.lo == b.lo && a.hi == b.hi
+}
+
+func (self: &CacheKey) Equal(other: CacheKey) -> bool {
+    return cacheKeyEq(*self, other)
+}
+
+func putU32LE(mut dst: []mut u8, off: usize, v: u32) {
+    guard off <= dst.len && dst.len - off >= 4 else {
+        return
+    }
+    dst[off] = (v & 0xff) as u8
+    dst[off + 1] = ((v >> 8) & 0xff) as u8
+    dst[off + 2] = ((v >> 16) & 0xff) as u8
+    dst[off + 3] = ((v >> 24) & 0xff) as u8
+}
+
+func putU64LE(mut dst: []mut u8, off: usize, v: u64) {
+    guard off <= dst.len && dst.len - off >= 8 else {
+        return
+    }
+    dst[off] = (v & 0xff) as u8
+    dst[off + 1] = ((v >> 8) & 0xff) as u8
+    dst[off + 2] = ((v >> 16) & 0xff) as u8
+    dst[off + 3] = ((v >> 24) & 0xff) as u8
+    dst[off + 4] = ((v >> 32) & 0xff) as u8
+    dst[off + 5] = ((v >> 40) & 0xff) as u8
+    dst[off + 6] = ((v >> 48) & 0xff) as u8
+    dst[off + 7] = ((v >> 56) & 0xff) as u8
+}
+
+func getU32LE(src: []u8, off: usize) -> u32 {
+    guard off <= src.len && src.len - off >= 4 else {
+        return 0
+    }
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8) | ((src[off + 2] as u32) << 16) | ((src[off + 3] as u32) << 24)
+}
+
+func getU64LE(src: []u8, off: usize) -> u64 {
+    guard off <= src.len && src.len - off >= 8 else {
+        return 0
+    }
+    return (src[off] as u64) | ((src[off + 1] as u64) << 8) | ((src[off + 2] as u64) << 16) | ((src[off + 3] as u64) << 24) | ((src[off + 4] as u64) << 32) | ((src[off + 5] as u64) << 40) | ((src[off + 6] as u64) << 48) | ((src[off + 7] as u64) << 56)
+}
+
+func digestToCacheKey(digest: &cr.Sha256Digest) -> CacheKey {
+    return CacheKey.{ lo: getU64LE(digest.bytes[..], 0), hi: getU64LE(digest.bytes[..], 8) }
+}
+
+func hashLenPrefixed(st: &mut cr.Sha256State, data: []u8) {
+    var lenBuf: [8]u8
+    putU64LE(lenBuf[..], 0, data.len as u64)
+    cr.Sha256Update(st, lenBuf[..])
+    cr.Sha256Update(st, data)
+}
+
+@assert_fact(allocates == none)
+func CacheKeyFromU64(domain: u64, value: u64) -> CacheKey {
+    var st = cr.Sha256State.{  }
+    cr.Sha256Init(&mut st)
+    cr.Sha256Update(&mut st, b"kuda.gpu.cache.u64\x00")
+    var buf: [16]u8
+    putU64LE(buf[..], 0, domain)
+    putU64LE(buf[..], 8, value)
+    cr.Sha256Update(&mut st, buf[..])
+    var digest = cr.Sha256Digest.{  }
+    cr.Sha256Final(&mut st, &mut digest)
+    return digestToCacheKey(&digest)
+}
+
+@assert_fact(allocates == none)
+func CacheKeyHashBytes(domain: []u8, data: []u8) -> CacheKey {
+    var st = cr.Sha256State.{  }
+    cr.Sha256Init(&mut st)
+    cr.Sha256Update(&mut st, b"kuda.gpu.cache.bytes\x00")
+    hashLenPrefixed(&mut st, domain)
+    hashLenPrefixed(&mut st, data)
+    var digest = cr.Sha256Digest.{  }
+    cr.Sha256Final(&mut st, &mut digest)
+    return digestToCacheKey(&digest)
+}
+
+// CacheKeyHashPair length-prefixes both halves so ("ab", "c") != ("a", "bc").
+@assert_fact(allocates == none)
+func CacheKeyHashPair(domain: []u8, a: []u8, b: []u8) -> CacheKey {
+    var st = cr.Sha256State.{  }
+    cr.Sha256Init(&mut st)
+    cr.Sha256Update(&mut st, b"kuda.gpu.cache.pair\x00")
+    hashLenPrefixed(&mut st, domain)
+    hashLenPrefixed(&mut st, a)
+    hashLenPrefixed(&mut st, b)
+    var digest = cr.Sha256Digest.{  }
+    cr.Sha256Final(&mut st, &mut digest)
+    return digestToCacheKey(&digest)
+}
+
+struct LruEntry {
+    used: u8,
+    pinned: u8,
+    inFlight: u8,
+    key: CacheKey,
+    bytes: u64,
+    tick: u64,
+    fence: Fence,
+}
+
+func emptyLruEntry() -> LruEntry {
+    return LruEntry.{ used: 0, pinned: 0, inFlight: 0, key: CacheKey.{ lo: 0, hi: 0 }, bytes: 0, tick: 0, fence: emptyFence() }
+}
+
+struct lruFenceBinding {
+    used: u8,
+    entryIdx: u16,
+    fence: Fence,
+}
+
+func emptyLruFenceBinding() -> lruFenceBinding {
+    return lruFenceBinding.{ used: 0, entryIdx: 0, fence: emptyFence() }
+}
+
+// LruIndex tracks cached entries against a byte budget with explicit,
+// lease-aware eviction. Insert never evicts or destroys existing entries.
+struct LruIndex {
+    maxBytes: u64,
+    usedBytes: u64,
+    count: usize,
+    clock: u64,
+    entries: [64]LruEntry,
+    bindings: [256]lruFenceBinding,
+}
+
+@assert_fact(allocates == none)
+func (self: &mut LruIndex) Init(maxBytes: u64) {
+    self.maxBytes = maxBytes
+    self.usedBytes = 0
+    self.count = 0
+    self.clock = 0
+    for i in 0..LruMaxEntries {
+        self.entries[i] = emptyLruEntry()
+    }
+    for i in 0..LruMaxPendingFences {
+        self.bindings[i] = emptyLruFenceBinding()
+    }
+}
+
+func (self: &LruIndex) findBinding(entryIdx: usize, fence: Fence) -> i32 {
+    let ei = entryIdx as u16
+    for i in 0..LruMaxPendingFences {
+        if self.bindings[i].used != 0 && self.bindings[i].entryIdx == ei && fenceEq(self.bindings[i].fence, fence) {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+func (self: &LruIndex) findFreeBinding() -> i32 {
+    for i in 0..LruMaxPendingFences {
+        if self.bindings[i].used == 0 {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+func (self: &mut LruIndex) syncEntryFenceState(entryIdx: usize) {
+    let ei = entryIdx as u16
+    for i in 0..LruMaxPendingFences {
+        if self.bindings[i].used != 0 && self.bindings[i].entryIdx == ei {
+            self.entries[entryIdx].inFlight = 1
+            self.entries[entryIdx].fence = self.bindings[i].fence
+            return
+        }
+    }
+    self.entries[entryIdx].inFlight = 0
+    self.entries[entryIdx].fence = emptyFence()
+}
+
+func (self: &LruIndex) findSlot(key: CacheKey) -> i32 {
+    for i in 0..LruMaxEntries {
+        if self.entries[i].used != 0 && cacheKeyEq(self.entries[i].key, key) {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+@assert_fact(allocates == none)
+func (self: &LruIndex) Peek(key: CacheKey) -> ?LruEntry {
+    let idx = self.findSlot(key)
+    guard idx >= 0 else {
+        return none
+    }
+    return some(self.entries[idx as usize])
+}
+
+@assert_fact(allocates == none)
+func (self: &mut LruIndex) Touch(key: CacheKey) -> bool {
+    let idx = self.findSlot(key)
+    guard idx >= 0 else {
+        return false
+    }
+    self.clock += 1
+    self.entries[idx as usize].tick = self.clock
+    return true
+}
+
+@assert_fact(allocates == none)
+func (self: &mut LruIndex) BindFence(key: CacheKey, fence: Fence) -> bool {
+    guard fence.serial != 0 else {
+        return false
+    }
+    let idx = self.findSlot(key)
+    guard idx >= 0 else {
+        return false
+    }
+    let iu = idx as usize
+    if self.findBinding(iu, fence) >= 0 {
+        return true
+    }
+    let bIdx = self.findFreeBinding()
+    guard bIdx >= 0 else {
+        return false
+    }
+    self.bindings[bIdx as usize] = lruFenceBinding.{ used: 1, entryIdx: iu as u16, fence: fence }
+    self.entries[iu].inFlight = 1
+    if self.entries[iu].fence.serial == 0 {
+        self.entries[iu].fence = fence
+    }
+    return true
+}
+
+@assert_fact(allocates == none)
+func (self: &mut LruIndex) ReleaseFence(fence: Fence) -> usize {
+    guard fence.serial != 0 else {
+        return 0
+    }
+    var released: usize = 0
+    for i in 0..LruMaxPendingFences {
+        if self.bindings[i].used != 0 && fenceEq(self.bindings[i].fence, fence) {
+            let entryIdx = self.bindings[i].entryIdx as usize
+            self.bindings[i] = emptyLruFenceBinding()
+            released += 1
+            if entryIdx < LruMaxEntries && self.entries[entryIdx].used != 0 {
+                self.syncEntryFenceState(entryIdx)
+            }
+        }
+    }
+    return released
+}
+
+// NextEvict returns the least-recently-used unpinned entry with no in-flight
+// fence. It does not remove or destroy the entry.
+@assert_fact(allocates == none)
+func (self: &LruIndex) NextEvict() -> ?CacheKey {
+    var found = false
+    var bestTick: u64 = 0
+    var bestKey = CacheKey.{ lo: 0, hi: 0 }
+    for i in 0..LruMaxEntries {
+        let e = self.entries[i]
+        if e.used != 0 && e.pinned == 0 && e.inFlight == 0 {
+            if !found || e.tick < bestTick {
+                found = true
+                bestTick = e.tick
+                bestKey = e.key
+            }
+        }
+    }
+    guard found else {
+        return none
+    }
+    return some(bestKey)
+}
+
+@assert_fact(allocates == none)
+func (self: &mut LruIndex) Insert(key: CacheKey, bytes: u64, pinned: bool, fence: ?Fence) -> bool {
+    guard self.findSlot(key) < 0 else {
+        return false
+    }
+    guard self.count < LruMaxEntries else {
+        return false
+    }
+    guard bytes <= self.maxBytes && self.usedBytes <= self.maxBytes - bytes else {
+        return false
+    }
+    var freeIdx: i32 = -1
+    for i in 0..LruMaxEntries {
+        if self.entries[i].used == 0 {
+            freeIdx = i as i32
+            break
+        }
+    }
+    guard freeIdx >= 0 else {
+        return false
+    }
+    let hasFence: u8 = if fence.is_some() && fence.unwrap_or(emptyFence()).serial != 0 {
+        1
+    } else {
+        0
+    }
+    let f = if hasFence != 0 {
+        fence.unwrap_or(emptyFence())
+    } else {
+        emptyFence()
+    }
+    var bIdx: i32 = -1
+    if hasFence != 0 {
+        bIdx = self.findFreeBinding()
+        guard bIdx >= 0 else {
+            return false
+        }
+    }
+    self.clock += 1
+    let pinByte: u8 = if pinned {
+        1
+    } else {
+        0
+    }
+    let fu = freeIdx as usize
+    self.entries[fu] = LruEntry.{ used: 1, pinned: pinByte, inFlight: hasFence, key: key, bytes: bytes, tick: self.clock, fence: f }
+    if hasFence != 0 {
+        self.bindings[bIdx as usize] = lruFenceBinding.{ used: 1, entryIdx: fu as u16, fence: f }
+    }
+    self.usedBytes += bytes
+    self.count += 1
+    return true
+}
+
+@assert_fact(allocates == none)
+func (self: &mut LruIndex) Remove(key: CacheKey) -> bool {
+    let idx = self.findSlot(key)
+    guard idx >= 0 else {
+        return false
+    }
+    let iu = idx as usize
+    guard self.entries[iu].inFlight == 0 else {
+        return false
+    }
+    self.usedBytes -= self.entries[iu].bytes
+    self.entries[iu] = emptyLruEntry()
+    self.count -= 1
+    return true
+}
+
+@assert_fact(allocates == none)
+func (self: &LruIndex) UsedBytes() -> u64 {
+    return self.usedBytes
+}
+
+@assert_fact(allocates == none)
+func (self: &LruIndex) MaxBytes() -> u64 {
+    return self.maxBytes
+}
+
+@assert_fact(allocates == none)
+func (self: &LruIndex) Count() -> usize {
+    return self.count
+}
+
+enum CacheHeaderErr {
+    Short,
+    BadMagic,
+    BadVersion,
+    BadReserved,
+    BadCrc,
+}
+
+// CacheHeader is a 48-byte little-endian framing header:
+//   [0..4]   magic (u32 LE)
+//   [4..8]   version (u32 LE)
+//   [8..16]  key.lo (u64 LE)
+//   [16..24] key.hi (u64 LE)
+//   [24..32] payloadLen (u64 LE)
+//   [32..36] flags (u32 LE)
+//   [36..44] reserved (u64 LE, must be 0)
+//   [44..48] crc32 (u32 LE, Castagnoli CRC-32C over bytes [0..44])
+struct CacheHeader {
+    key: CacheKey,
+    payloadLen: u64,
+    flags: u32,
+}
+
+@assert_fact(allocates == none)
+func (self: &CacheHeader) Encode(mut dst: []mut u8) -> bool {
+    guard dst.len >= CacheHeaderSize else {
+        return false
+    }
+    putU32LE(dst, 0, CacheHeaderMagic)
+    putU32LE(dst, 4, CacheHeaderVersion)
+    putU64LE(dst, 8, self.key.lo)
+    putU64LE(dst, 16, self.key.hi)
+    putU64LE(dst, 24, self.payloadLen)
+    putU32LE(dst, 32, self.flags)
+    putU64LE(dst, 36, 0)
+    let crc = cr.Crc32cBytes(dst[0..44])
+    putU32LE(dst, 44, crc)
+    return true
+}
+
+@assert_fact(allocates == none)
+func DecodeCacheHeader(src: []u8) -> CacheHeader ! CacheHeaderErr {
+    guard src.len >= CacheHeaderSize else {
+        fail CacheHeaderErr.Short
+    }
+    let magic = getU32LE(src, 0)
+    guard magic == CacheHeaderMagic else {
+        fail CacheHeaderErr.BadMagic
+    }
+    let version = getU32LE(src, 4)
+    guard version == CacheHeaderVersion else {
+        fail CacheHeaderErr.BadVersion
+    }
+    let reserved = getU64LE(src, 36)
+    guard reserved == 0 else {
+        fail CacheHeaderErr.BadReserved
+    }
+    let wantCrc = getU32LE(src, 44)
+    let gotCrc = cr.Crc32cBytes(src[0..44])
+    guard gotCrc == wantCrc else {
+        fail CacheHeaderErr.BadCrc
+    }
+    return CacheHeader.{ key: CacheKey.{ lo: getU64LE(src, 8), hi: getU64LE(src, 16) }, payloadLen: getU64LE(src, 24), flags: getU32LE(src, 32) }
+}

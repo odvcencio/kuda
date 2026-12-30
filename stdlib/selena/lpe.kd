@@ -1,0 +1,774 @@
+// RenderMan/OSL-grade Light Path Expression (LPE) compiler and zero-allocation
+// deterministic runtime matcher. Compiles up to 16 expressions simultaneously
+// into a single combined DFA via Thompson NFA construction and subset
+// construction.
+pkg std.selena
+
+const (
+    LpeMaxExprs: usize = 16
+    LpeMaxGroups: usize = 16
+    LpeMaxGroupName: usize = 32
+    LpeMaxNfaStates: usize = 256
+    LpeMaxStates: usize = 256
+    LpeMaxNesting: usize = 16
+    // Symbol alphabet partition (40 symbols fit inside one u64 bitmask):
+    //   0      : Camera (any lobe)
+    //   1      : Background (any lobe)
+    //   2..8   : Reflect  x LpeLobe(0..6)
+    //   9..15  : Transmit x LpeLobe(0..6)
+    //   16..22 : Volume   x LpeLobe(0..6)
+    //   23     : Light (group 0 / unlisted)
+    //   24..39 : Light (registered group 1..16)
+    LpeSymCamera: usize = 0
+    LpeSymBackground: usize = 1
+    LpeSymReflectBase: usize = 2
+    LpeSymTransmitBase: usize = 9
+    LpeSymVolumeBase: usize = 16
+    LpeSymLightBase: usize = 23
+    LpeSymCount: usize = 40
+    LpeLobeCount: usize = 7
+    LpeTransCap: usize = 10240 // LpeMaxStates * LpeSymCount
+    LpeStartState: u16 = 0
+    LpeDeadState: u16 = 65535
+    lpeNoState: u16 = 65535
+    lpeAllSymsMask: u64 = 0x000000ffffffffffu64
+    // ASCII byte constants used by the LPE parser.
+    lpeByteSpace: u8 = 32
+    lpeByteTab: u8 = 9
+    lpeByteNewline: u8 = 10
+    lpeByteCR: u8 = 13
+    lpeByteQuoteDouble: u8 = 34
+    lpeByteQuoteSingle: u8 = 39
+    lpeByteLParen: u8 = 40
+    lpeByteRParen: u8 = 41
+    lpeByteStar: u8 = 42
+    lpeBytePlus: u8 = 43
+    lpeByteDot: u8 = 46
+    lpeByteLAngle: u8 = 60
+    lpeByteRAngle: u8 = 62
+    lpeByteQuestion: u8 = 63
+    lpeBytePipe: u8 = 124
+    lpeByteB: u8 = 66
+    lpeByteC: u8 = 67
+    lpeByteD: u8 = 68
+    lpeByteF: u8 = 70
+    lpeByteG: u8 = 71
+    lpeByteH: u8 = 72
+    lpeByteL: u8 = 76
+    lpeByteO: u8 = 79
+    lpeByteR: u8 = 82
+    lpeByteS: u8 = 83
+    lpeByteT: u8 = 84
+    lpeByteU: u8 = 85
+    lpeByteV: u8 = 86
+)
+
+enum LpeEvent : u8 {
+    Camera,
+    Light,
+    Reflect,
+    Transmit,
+    Volume,
+    Background,
+}
+
+enum LpeLobe : u8 {
+    Any,
+    Diffuse,
+    Glossy,
+    Specular,
+    Fuzz,
+    Hair,
+    Subsurface,
+}
+
+enum LpeErr {
+    Empty,
+    TooManyExprs,
+    Syntax,
+    NestingTooDeep,
+    GroupOverflow,
+    NfaOverflow,
+    StateOverflow,
+}
+
+// Combined deterministic finite automaton matching up to 16 LPE expressions in
+// one pass. Caller-owned fixed storage; zero heap allocation.
+struct LpeDfa {
+    stateCount: u16,
+    exprCount: u8,
+    groupCount: u8,
+    accept: [256]u64,
+    trans: [10240]u16,
+    groupLens: [16]u8,
+    groupNames: [512]u8, // LpeMaxGroups * LpeMaxGroupName
+}
+
+enum lpeNfaKind : u8 {
+    Epsilon,
+    Symbol,
+    Accept,
+}
+
+struct lpeNfaState {
+    kind: lpeNfaKind,
+    exprIdx: u8,
+    symMask: u64,
+    out1: u16,
+    out2: u16,
+}
+
+struct lpeFrag {
+    start: u16,
+    end: u16,
+}
+
+struct lpeBuilder {
+    src: str,
+    pos: usize,
+    depth: usize,
+    nfaCount: usize,
+    states: [256]lpeNfaState,
+    groupCount: usize,
+    groupLens: [16]u8,
+    groupNames: [512]u8,
+}
+
+struct lpeBitSet {
+    words: [4]u64,
+}
+
+func lpeBsClear(bs: &mut lpeBitSet) {
+    bs.words[0] = 0
+    bs.words[1] = 0
+    bs.words[2] = 0
+    bs.words[3] = 0
+}
+
+func lpeBsSet(bs: &mut lpeBitSet, idx: usize) {
+    bs.words[idx >> 6] |= 1u64 << ((idx & 63) as u64)
+}
+
+func lpeBsHas(bs: &lpeBitSet, idx: usize) -> bool {
+    return (bs.words[idx >> 6] & (1u64 << ((idx & 63) as u64))) != 0
+}
+
+func lpeBsEmpty(bs: &lpeBitSet) -> bool {
+    return bs.words[0] == 0 && bs.words[1] == 0 && bs.words[2] == 0 && bs.words[3] == 0
+}
+
+func lpeBsEq(a: &lpeBitSet, b: &lpeBitSet) -> bool {
+    return a.words[0] == b.words[0] && a.words[1] == b.words[1] && a.words[2] == b.words[2] && a.words[3] == b.words[3]
+}
+
+func lpeMaskBit(sym: usize) -> u64 {
+    return 1u64 << (sym as u64)
+}
+
+func lpeMaskRange(base: usize, count: usize) -> u64 {
+    var m: u64 = 0
+    for i in 0..count {
+        m |= 1u64 << ((base + i) as u64)
+    }
+    return m
+}
+
+func lpeAllLightsMask() -> u64 {
+    return lpeMaskRange(LpeSymLightBase, 1 + LpeMaxGroups)
+}
+
+func lpeIsSpace(b: u8) -> bool {
+    return b == lpeByteSpace || b == lpeByteTab || b == lpeByteNewline || b == lpeByteCR
+}
+
+func lpeSkipWs(b: &mut lpeBuilder) {
+    while b.pos < b.src.len && lpeIsSpace(b.src[b.pos]) {
+        b.pos += 1
+    }
+}
+
+func lpeNewState(b: &mut lpeBuilder, kind: lpeNfaKind, symMask: u64, exprIdx: u8) -> u16 ! LpeErr {
+    guard b.nfaCount < LpeMaxNfaStates else {
+        fail LpeErr.NfaOverflow
+    }
+    let idx = b.nfaCount
+    b.nfaCount += 1
+    b.states[idx] = lpeNfaState.{ kind: kind, exprIdx: exprIdx, symMask: symMask, out1: lpeNoState, out2: lpeNoState }
+    return idx as u16
+}
+
+func lpeInternGroup(b: &mut lpeBuilder, name: str) -> u8 ! LpeErr {
+    guard name.len > 0 && name.len <= LpeMaxGroupName else {
+        fail LpeErr.Syntax
+    }
+    for g in 0..b.groupCount {
+        let gl = b.groupLens[g] as usize
+        if gl == name.len {
+            let base = g * LpeMaxGroupName
+            var same = true
+            for i in 0..gl {
+                if b.groupNames[base + i] != name[i] {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                return (g + 1) as u8
+            }
+        }
+    }
+    guard b.groupCount < LpeMaxGroups else {
+        fail LpeErr.GroupOverflow
+    }
+    let g = b.groupCount
+    let base = g * LpeMaxGroupName
+    b.groupLens[g] = name.len as u8
+    for i in 0..name.len {
+        b.groupNames[base + i] = name[i]
+    }
+    b.groupCount += 1
+    return (g + 1) as u8
+}
+
+func lpeParseOptionalGroup(b: &mut lpeBuilder) -> u8 ! LpeErr {
+    if b.pos >= b.src.len {
+        return 0
+    }
+    let q = b.src[b.pos]
+    if q != lpeByteQuoteSingle && q != lpeByteQuoteDouble {
+        return 0
+    }
+    b.pos += 1
+    let start = b.pos
+    while b.pos < b.src.len && b.src[b.pos] != q {
+        b.pos += 1
+    }
+    guard b.pos < b.src.len else {
+        fail LpeErr.Syntax
+    }
+    let name = b.src[start..b.pos]
+    b.pos += 1
+    return lpeInternGroup(b, name)?
+}
+
+func lpeLobeMask(base: usize, lobeByte: u8) -> u64 ! LpeErr {
+    if lobeByte == lpeByteDot {
+        return lpeMaskRange(base, LpeLobeCount)
+    }
+    if lobeByte == lpeByteD {
+        return lpeMaskBit(base + (LpeLobe.Diffuse as usize))
+    }
+    if lobeByte == lpeByteG {
+        return lpeMaskBit(base + (LpeLobe.Glossy as usize))
+    }
+    if lobeByte == lpeByteS {
+        return lpeMaskBit(base + (LpeLobe.Specular as usize))
+    }
+    if lobeByte == lpeByteF {
+        return lpeMaskBit(base + (LpeLobe.Fuzz as usize))
+    }
+    if lobeByte == lpeByteH {
+        return lpeMaskBit(base + (LpeLobe.Hair as usize))
+    }
+    if lobeByte == lpeByteU {
+        return lpeMaskBit(base + (LpeLobe.Subsurface as usize))
+    }
+    fail LpeErr.Syntax
+}
+
+func lpeEventBaseMask(ev: u8) -> u64 ! LpeErr {
+    if ev == lpeByteC {
+        return lpeMaskBit(LpeSymCamera)
+    }
+    if ev == lpeByteB {
+        return lpeMaskBit(LpeSymBackground)
+    }
+    if ev == lpeByteL || ev == lpeByteO {
+        return lpeAllLightsMask()
+    }
+    if ev == lpeByteR {
+        return lpeMaskRange(LpeSymReflectBase, LpeLobeCount)
+    }
+    if ev == lpeByteT {
+        return lpeMaskRange(LpeSymTransmitBase, LpeLobeCount)
+    }
+    if ev == lpeByteV {
+        return lpeMaskRange(LpeSymVolumeBase, LpeLobeCount)
+    }
+    if ev == lpeByteDot {
+        return lpeAllSymsMask
+    }
+    fail LpeErr.Syntax
+}
+
+func lpeParseBracketAtom(b: &mut lpeBuilder) -> u64 ! LpeErr {
+    // Caller already consumed '<'.
+    lpeSkipWs(b)
+    guard b.pos < b.src.len else {
+        fail LpeErr.Syntax
+    }
+    let ev = b.src[b.pos]
+    b.pos += 1
+    lpeSkipWs(b)
+    var mask: u64 = 0
+    if ev == lpeByteR || ev == lpeByteT || ev == lpeByteV {
+        let base = if ev == lpeByteR {
+            LpeSymReflectBase
+        } else if ev == lpeByteT {
+            LpeSymTransmitBase
+        } else {
+            LpeSymVolumeBase
+        }
+        if b.pos < b.src.len && b.src[b.pos] != lpeByteRAngle {
+            let lobeByte = b.src[b.pos]
+            b.pos += 1
+            mask = lpeLobeMask(base, lobeByte)?
+        } else {
+            mask = lpeMaskRange(base, LpeLobeCount)
+        }
+    } else if ev == lpeByteL || ev == lpeByteO {
+        if b.pos < b.src.len && b.src[b.pos] == lpeByteDot {
+            b.pos += 1
+            lpeSkipWs(b)
+        }
+        let grp = lpeParseOptionalGroup(b)?
+        if grp != 0 {
+            mask = lpeMaskBit(LpeSymLightBase + (grp as usize))
+        } else {
+            mask = lpeAllLightsMask()
+        }
+    } else if ev == lpeByteC || ev == lpeByteB || ev == lpeByteDot {
+        if b.pos < b.src.len && b.src[b.pos] == lpeByteDot {
+            b.pos += 1
+        }
+        mask = lpeEventBaseMask(ev)?
+    } else {
+        fail LpeErr.Syntax
+    }
+    lpeSkipWs(b)
+    guard b.pos < b.src.len && b.src[b.pos] == lpeByteRAngle else {
+        fail LpeErr.Syntax
+    }
+    b.pos += 1
+    return mask
+}
+
+func lpeParseAtom(b: &mut lpeBuilder) -> lpeFrag ! LpeErr {
+    lpeSkipWs(b)
+    guard b.pos < b.src.len else {
+        fail LpeErr.Syntax
+    }
+    let ch = b.src[b.pos]
+    if ch == lpeByteLParen {
+        guard b.depth < LpeMaxNesting else {
+            fail LpeErr.NestingTooDeep
+        }
+        b.pos += 1
+        b.depth += 1
+        let inner = lpeParseAlt(b)?
+        b.depth -= 1
+        lpeSkipWs(b)
+        guard b.pos < b.src.len && b.src[b.pos] == lpeByteRParen else {
+            fail LpeErr.Syntax
+        }
+        b.pos += 1
+        return inner
+    }
+    var mask: u64 = 0
+    if ch == lpeByteLAngle {
+        b.pos += 1
+        mask = lpeParseBracketAtom(b)?
+    } else if ch == lpeByteL || ch == lpeByteO {
+        b.pos += 1
+        let grp = lpeParseOptionalGroup(b)?
+        if grp != 0 {
+            mask = lpeMaskBit(LpeSymLightBase + (grp as usize))
+        } else {
+            mask = lpeAllLightsMask()
+        }
+    } else {
+        b.pos += 1
+        mask = lpeEventBaseMask(ch)?
+        if b.pos < b.src.len && (b.src[b.pos] == lpeByteQuoteSingle || b.src[b.pos] == lpeByteQuoteDouble) {
+            fail LpeErr.Syntax
+        }
+    }
+    let s = lpeNewState(b, lpeNfaKind.Symbol, mask, 0)?
+    let e = lpeNewState(b, lpeNfaKind.Epsilon, 0, 0)?
+    b.states[s as usize].out1 = e
+    return lpeFrag.{ start: s, end: e }
+}
+
+func lpeParseRepeat(b: &mut lpeBuilder) -> lpeFrag ! LpeErr {
+    var frag = lpeParseAtom(b)?
+    while true {
+        lpeSkipWs(b)
+        if b.pos >= b.src.len {
+            break
+        }
+        let q = b.src[b.pos]
+        if q == lpeByteStar {
+            b.pos += 1
+            let s = lpeNewState(b, lpeNfaKind.Epsilon, 0, 0)?
+            let e = lpeNewState(b, lpeNfaKind.Epsilon, 0, 0)?
+            b.states[s as usize].out1 = frag.start
+            b.states[s as usize].out2 = e
+            b.states[frag.end as usize].out1 = frag.start
+            b.states[frag.end as usize].out2 = e
+            frag = lpeFrag.{ start: s, end: e }
+        } else if q == lpeBytePlus {
+            b.pos += 1
+            let s = lpeNewState(b, lpeNfaKind.Epsilon, 0, 0)?
+            let e = lpeNewState(b, lpeNfaKind.Epsilon, 0, 0)?
+            b.states[s as usize].out1 = frag.start
+            b.states[frag.end as usize].out1 = frag.start
+            b.states[frag.end as usize].out2 = e
+            frag = lpeFrag.{ start: s, end: e }
+        } else if q == lpeByteQuestion {
+            b.pos += 1
+            let s = lpeNewState(b, lpeNfaKind.Epsilon, 0, 0)?
+            let e = lpeNewState(b, lpeNfaKind.Epsilon, 0, 0)?
+            b.states[s as usize].out1 = frag.start
+            b.states[s as usize].out2 = e
+            b.states[frag.end as usize].out1 = e
+            frag = lpeFrag.{ start: s, end: e }
+        } else {
+            break
+        }
+    }
+    return frag
+}
+
+func lpeParseConcat(b: &mut lpeBuilder) -> lpeFrag ! LpeErr {
+    lpeSkipWs(b)
+    guard b.pos < b.src.len && b.src[b.pos] != lpeBytePipe && b.src[b.pos] != lpeByteRParen else {
+        fail LpeErr.Syntax
+    }
+    var frag = lpeParseRepeat(b)?
+    while true {
+        lpeSkipWs(b)
+        if b.pos >= b.src.len || b.src[b.pos] == lpeBytePipe || b.src[b.pos] == lpeByteRParen {
+            break
+        }
+        let next = lpeParseRepeat(b)?
+        b.states[frag.end as usize].out1 = next.start
+        frag.end = next.end
+    }
+    return frag
+}
+
+func lpeParseAlt(b: &mut lpeBuilder) -> lpeFrag ! LpeErr {
+    var left = lpeParseConcat(b)?
+    while true {
+        lpeSkipWs(b)
+        if b.pos >= b.src.len || b.src[b.pos] != lpeBytePipe {
+            break
+        }
+        b.pos += 1
+        let right = lpeParseConcat(b)?
+        let s = lpeNewState(b, lpeNfaKind.Epsilon, 0, 0)?
+        let e = lpeNewState(b, lpeNfaKind.Epsilon, 0, 0)?
+        b.states[s as usize].out1 = left.start
+        b.states[s as usize].out2 = right.start
+        b.states[left.end as usize].out1 = e
+        b.states[right.end as usize].out1 = e
+        left = lpeFrag.{ start: s, end: e }
+    }
+    return left
+}
+
+func lpeEpsilonClosure(b: &lpeBuilder, seed: &mut lpeBitSet) {
+    var stack: [256]u16
+    var top: usize = 0
+    for i in 0..b.nfaCount {
+        if lpeBsHas(seed, i) {
+            stack[top] = i as u16
+            top += 1
+        }
+    }
+    while top > 0 {
+        top -= 1
+        let idx = stack[top] as usize
+        let st = b.states[idx]
+        if st.kind == lpeNfaKind.Epsilon {
+            if st.out1 != lpeNoState {
+                let o1 = st.out1 as usize
+                if !lpeBsHas(seed, o1) {
+                    lpeBsSet(seed, o1)
+                    stack[top] = st.out1
+                    top += 1
+                }
+            }
+            if st.out2 != lpeNoState {
+                let o2 = st.out2 as usize
+                if !lpeBsHas(seed, o2) {
+                    lpeBsSet(seed, o2)
+                    stack[top] = st.out2
+                    top += 1
+                }
+            }
+        }
+    }
+}
+
+func lpeClearDfa(dfa: &mut LpeDfa) {
+    dfa.stateCount = 0
+    dfa.exprCount = 0
+    dfa.groupCount = 0
+    for i in 0..LpeMaxStates {
+        dfa.accept[i] = 0
+    }
+    for i in 0..LpeTransCap {
+        dfa.trans[i] = LpeDeadState
+    }
+    for g in 0..LpeMaxGroups {
+        dfa.groupLens[g] = 0
+    }
+}
+
+// Retain only Symbol and Accept frontier states after epsilon closure so
+// equivalent NFA configurations with differing dead epsilon histories share
+// the same canonical DFA state.
+func lpeCanonicalizeFrontier(b: &lpeBuilder, bs: &mut lpeBitSet) {
+    for nIdx in 0..b.nfaCount {
+        if lpeBsHas(bs, nIdx) && b.states[nIdx].kind == lpeNfaKind.Epsilon {
+            let bit = 1u64 << ((nIdx & 63) as u64)
+            bs.words[nIdx >> 6] ^= bit
+        }
+    }
+}
+
+// Compile up to 16 studio Light Path Expressions into one combined DFA.
+// Expression i maps to bit (1u64 << i) in LpeAcceptMask.
+// Publishes atomically into `dfa` only on full success; on error `dfa` is
+// left unchanged.
+func LpeCompile(exprs: []str, dfa: &mut LpeDfa) -> usize ! LpeErr {
+    guard exprs.len > 0 else {
+        fail LpeErr.Empty
+    }
+    guard exprs.len <= LpeMaxExprs else {
+        fail LpeErr.TooManyExprs
+    }
+    var tmp: LpeDfa
+    lpeClearDfa(&mut tmp)
+    var b: lpeBuilder
+    var startSeed: lpeBitSet
+    lpeBsClear(&mut startSeed)
+    for i in 0..exprs.len {
+        let src = exprs[i]
+        guard src.len > 0 else {
+            fail LpeErr.Empty
+        }
+        b.src = src
+        b.pos = 0
+        b.depth = 0
+        let frag = lpeParseAlt(&mut b)?
+        lpeSkipWs(&mut b)
+        guard b.pos == src.len else {
+            fail LpeErr.Syntax
+        }
+        let acc = lpeNewState(&mut b, lpeNfaKind.Accept, 0, i as u8)?
+        b.states[frag.end as usize].out1 = acc
+        lpeBsSet(&mut startSeed, frag.start as usize)
+    }
+    // Copy interned light-group table to staging DFA.
+    tmp.exprCount = exprs.len as u8
+    tmp.groupCount = b.groupCount as u8
+    for g in 0..b.groupCount {
+        tmp.groupLens[g] = b.groupLens[g]
+        let base = g * LpeMaxGroupName
+        let gl = b.groupLens[g] as usize
+        for k in 0..gl {
+            tmp.groupNames[base + k] = b.groupNames[base + k]
+        }
+    }
+    // Subset construction keyed strictly on canonical (Symbol | Accept) frontiers.
+    var dfaSets: [256]lpeBitSet
+    lpeEpsilonClosure(&b, &mut startSeed)
+    lpeCanonicalizeFrontier(&b, &mut startSeed)
+    dfaSets[0] = startSeed
+    var count: usize = 1
+    var cur: usize = 0
+    while cur < count {
+        var accMask: u64 = 0
+        for nIdx in 0..b.nfaCount {
+            if lpeBsHas(&dfaSets[cur], nIdx) {
+                let ns = b.states[nIdx]
+                if ns.kind == lpeNfaKind.Accept {
+                    accMask |= 1u64 << (ns.exprIdx as u64)
+                }
+            }
+        }
+        tmp.accept[cur] = accMask
+        let rowBase = cur * LpeSymCount
+        for sym in 0..LpeSymCount {
+            let symBit = 1u64 << (sym as u64)
+            var nextSet: lpeBitSet
+            lpeBsClear(&mut nextSet)
+            for nIdx in 0..b.nfaCount {
+                if lpeBsHas(&dfaSets[cur], nIdx) {
+                    let ns = b.states[nIdx]
+                    if ns.kind == lpeNfaKind.Symbol && (ns.symMask & symBit) != 0 && ns.out1 != lpeNoState {
+                        lpeBsSet(&mut nextSet, ns.out1 as usize)
+                    }
+                }
+            }
+            if lpeBsEmpty(&nextSet) {
+                tmp.trans[rowBase + sym] = LpeDeadState
+                continue
+            }
+            lpeEpsilonClosure(&b, &mut nextSet)
+            lpeCanonicalizeFrontier(&b, &mut nextSet)
+            var found: usize = count
+            for d in 0..count {
+                if lpeBsEq(&dfaSets[d], &nextSet) {
+                    found = d
+                    break
+                }
+            }
+            if found == count {
+                guard count < LpeMaxStates else {
+                    fail LpeErr.StateOverflow
+                }
+                dfaSets[count] = nextSet
+                count += 1
+            }
+            tmp.trans[rowBase + sym] = found as u16
+        }
+        cur += 1
+    }
+    tmp.stateCount = count as u16
+    * dfa = tmp
+    return exprs.len
+}
+
+// Explicit mapping separating mutually exclusive beauty-partitioning LPEs from
+// overlapping analytical LPEs (e.g. total beauty, direct-only, or light-group
+// filters) so analytical matches never double-count beauty reconstruction.
+struct LpePlaneMap {
+    exprCount: u8,
+    beautyMask: u64,
+    analyticalMask: u64,
+    planeIds: [16]u8,
+}
+
+struct LpeRouteResult {
+    beautyPlaneMask: u64,
+    analyticalExprMask: u64,
+    beautyOverlap: bool,
+}
+
+@assert_fact(allocates == none)
+func LpePlaneMapNew() -> LpePlaneMap {
+    return LpePlaneMap.{  }
+}
+
+@assert_fact(allocates == none)
+func LpeMapBeautyPlane(m: &mut LpePlaneMap, exprIdx: usize, planeId: u8) -> bool {
+    if exprIdx >= LpeMaxExprs || planeId >= 64 {
+        return false
+    }
+    let bit = 1u64 << (exprIdx as u64)
+    m.beautyMask |= bit
+    if (m.analyticalMask & bit) != 0 {
+        m.analyticalMask ^= bit
+    }
+    m.planeIds[exprIdx] = planeId
+    if exprIdx + 1 > (m.exprCount as usize) {
+        m.exprCount = (exprIdx + 1) as u8
+    }
+    return true
+}
+
+@assert_fact(allocates == none)
+func LpeMapAnalytical(m: &mut LpePlaneMap, exprIdx: usize) -> bool {
+    if exprIdx >= LpeMaxExprs {
+        return false
+    }
+    let bit = 1u64 << (exprIdx as u64)
+    m.analyticalMask |= bit
+    if (m.beautyMask & bit) != 0 {
+        m.beautyMask ^= bit
+    }
+    if exprIdx + 1 > (m.exprCount as usize) {
+        m.exprCount = (exprIdx + 1) as u8
+    }
+    return true
+}
+
+@assert_fact(allocates == none)
+func LpeRouteAcceptMask(m: &LpePlaneMap, acceptMask: u64) -> LpeRouteResult {
+    let beautyHits = acceptMask & m.beautyMask
+    var out = LpeRouteResult.{ analyticalExprMask: acceptMask & m.analyticalMask }
+    var hitCount: usize = 0
+    for i in 0..LpeMaxExprs {
+        if (beautyHits & (1u64 << (i as u64))) != 0 {
+            let pid = m.planeIds[i]
+            if pid < 64 {
+                out.beautyPlaneMask |= 1u64 << (pid as u64)
+            }
+            hitCount += 1
+        }
+    }
+    out.beautyOverlap = hitCount > 1
+    return out
+}
+
+// Look up the 1-based light-group ID assigned during LpeCompile (0 if absent).
+@assert_fact(allocates == none)
+func LpeFindLightGroup(dfa: &LpeDfa, name: str) -> u8 {
+    let gc = dfa.groupCount as usize
+    for g in 0..gc {
+        let gl = dfa.groupLens[g] as usize
+        if gl == name.len {
+            let base = g * LpeMaxGroupName
+            var same = true
+            for i in 0..gl {
+                if dfa.groupNames[base + i] != name[i] {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                return (g + 1) as u8
+            }
+        }
+    }
+    return 0
+}
+
+// Advance the combined LPE DFA by one path vertex. Returns LpeDeadState if no
+// compiled expression can match the resulting prefix.
+@assert_fact(allocates == none)
+func LpeStep(dfa: &LpeDfa, state: u16, event: LpeEvent, lobe: LpeLobe, lightGroup: u8) -> u16 {
+    if state == LpeDeadState || (state as usize) >= (dfa.stateCount as usize) {
+        return LpeDeadState
+    }
+    let lightSym = if lightGroup >= 1 && lightGroup <= dfa.groupCount {
+        LpeSymLightBase + (lightGroup as usize)
+    } else {
+        LpeSymLightBase
+    }
+    let sym = match event {
+        .Camera => LpeSymCamera,
+        .Background => LpeSymBackground,
+        .Reflect => LpeSymReflectBase + (lobe as usize),
+        .Transmit => LpeSymTransmitBase + (lobe as usize),
+        .Volume => LpeSymVolumeBase + (lobe as usize),
+        .Light => lightSym,
+    }
+    let idx = (state as usize) * LpeSymCount + sym
+    if idx >= LpeTransCap {
+        return LpeDeadState
+    }
+    return dfa.trans[idx]
+}
+
+// Return the bitmask of compiled AOV expressions accepting at state.
+@assert_fact(allocates == none)
+func LpeAcceptMask(dfa: &LpeDfa, state: u16) -> u64 {
+    if state == LpeDeadState || (state as usize) >= (dfa.stateCount as usize) {
+        return 0
+    }
+    return dfa.accept[state as usize]
+}

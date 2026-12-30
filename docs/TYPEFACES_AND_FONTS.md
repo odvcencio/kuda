@@ -1,6 +1,6 @@
 # Typefaces and fonts
 
-`kuda font` makes, checks, edits and shrinks TrueType fonts, with or without variable axes, and writes them as TTF, WOFF or WOFF 2.0. This page is for people who design a small typeface, change an existing one, or prepare a font for a web page or a 3D scene. The library behind the command is [`x.font`](../x/font.kd).
+`kuda font` makes, checks, edits and shrinks TrueType fonts, with or without variable axes, and writes them as TTF, WOFF or WOFF 2.0. This page is for people who design a small typeface, change an existing one, or prepare a font for a web page or a 3D scene. The library behind the command is [`std.textlayout`](../stdlib/textlayout/font_author.kd).
 
 ## Make a font
 
@@ -63,9 +63,9 @@ Z
 | `kuda font inspect <file>` | One line with the format, the metrics, the number of glyphs and, for a binary font, the number of axes. Reads `.kdfont`, `.ttf`, `.woff` and `.woff2`. |
 | `kuda font lint <file> [out.json]` | The findings as JSON. Reads the same files as `inspect`. The exit code is 0 for no findings, 1 for findings and 2 for a file that it cannot read. |
 | `kuda font specimen <file> <out.svg> [code point]` | A proof sheet: text at several sizes on light and dark, guide lines, kerning pairs, and one glyph enlarged with its points. Reads the same files as `inspect`. The code point is a decimal number and selects that glyph (default 65, the letter A). |
-| `kuda font build <file.kdfont> <out.ttf>` | A TrueType font. An output name that ends in `.woff` gives a WOFF 1.0 file (Web Open Font Format), and `.woff2` gives a WOFF 2.0 file. Any other name gives TrueType. `--format=ttf`, `--format=woff` or `--format=woff2` sets the format without regard to the name. |
+| `kuda font build <file.kdfont> <out.ttf>` | A TrueType font. An output name that ends in `.woff` gives a WOFF 1.0 file (Web Open Font Format), and `.woff2` gives a WOFF 2.0 file. Any other name gives TrueType. `--format=ttf`, `--format=woff` or `--format=woff2` sets the format without regard to the name. Give a WOFF 1.0 file a name that ends in `.woff`, because the other commands know that format only by its name. |
 | `kuda font build <file.kdfont> <out.ttf> --instance wght=700,TRAP=40` | A font without axes, fixed at these values. See [Make a variable font](#make-a-variable-font). |
-| `kuda font subset <in.ttf> <out.ttf> <text>` | A font with only the characters of the text, the glyphs that they are made of, their kerning and the missing-character glyph. It reads and writes TrueType only, whatever the name of the output is, and it drops the axes. |
+| `kuda font subset <in.ttf> <out.ttf> <text>` | A font with only the characters of the text, the glyphs that they are made of, their kerning and the missing-character glyph. It reads and writes TrueType only, whatever the name of the output is, and it drops the axes, ligatures and marks. |
 | `kuda font decompile <in.ttf> <out.kdfont>` | An editable `.kdfont` with the printable ASCII characters of the font. Also reads `.woff` and `.woff2`. |
 
 The commands refuse to write over their input file. A coding agent that speaks the Model Context Protocol (MCP) can use the tools `kuda_font_lint` and `kuda_font_specimen` of `kuda mcp`.
@@ -78,7 +78,7 @@ kuda font lint edit.kdfont
 kuda font build edit.kdfont edit.ttf
 ```
 
-The result names the family `Decompiled`, so change the `family` line. It contains `procedural 0`, which means that Kuda does not draw the ASCII characters again and uses the outlines in the file. Characters outside ASCII, and the axes of a variable font, are left out.
+The result names the family `Decompiled`, so change the `family` line. It contains `procedural 0`, which means that Kuda does not draw the ASCII characters again and uses the outlines in the file. Characters outside ASCII, ligatures, marks and the axes of a variable font are left out.
 
 ## Make a variable font
 
@@ -160,7 +160,9 @@ The format also reads `pen_angle`, `superellipse_n`, `corner_radius` and `ink_tr
 | `Q <x> <y>` | A control point. The next `L` ends the curve. Between two `Q` lines there is a point on the curve halfway. |
 | `Z` | Close the contour |
 | `kern <left> <right> <units>` | Change the space between two code points |
-| `ligature <first> <second> <glyph>` | A ligature rule. It stays in the document and is not written to the font. |
+| `ligature <first> <second> <glyph>` | Draw one glyph in place of two characters, such as `ligature 102 105 64257` for "fi". It becomes a rule of the feature `liga`. |
+
+For components, cubic curves, kerning by class, marks and font information, see [more `.kdfont` lines](#expressive-kdfont-directives-and-os-level-opentype-tables).
 
 Outer contours run clockwise and holes run counterclockwise, with Y upward.
 
@@ -197,18 +199,19 @@ Each finding has the code point, the second code point for `KF008`, and a detail
 
 | Part | Limit |
 |---|---|
-| Any input or output file | 262,144 bytes |
-| One `.kdfont` document | 128 glyphs, 1,024 contours, 4,096 points, 64 kerning pairs, 32 ligatures, 8 axes, 8 masters |
-| One glyph | 16 contours, 128 points |
-| `kuda font subset` | Fonts with at most 256 glyphs. A larger font ends with `failed (err=2)`. |
+| An input file | 2,097,152 bytes |
+| An output file | 1,048,576 bytes |
+| One `.kdfont` document | 384 glyphs, 4,096 contours, 32,768 points, 512 kerning pairs, 64 kerning classes, 128 ligatures, 128 `sub` rules, 512 anchors, 64 components, 8 axes, 8 masters, 16 named instances |
+| One glyph | 16 contours, 256 points |
+| `kuda font subset` | Fonts with at most 384 glyphs. A larger font ends with `failed (err=2)`. |
 | WOFF 1.0 | Uncompressed tables only, in both directions. The commands refuse compressed WOFF, which other tools such as fontTools write. |
 | WOFF 2.0 | The reader has no static dictionary of Brotli and reads only one block type, so it refuses many files of other tools, for example of fontTools. Other tools can read the files that Kuda writes. |
 
-- `kuda font decompile` keeps the first 64 kerning pairs and drops the rest without a message.
+- `kuda font decompile` writes class kerning as single pairs. It keeps the first 512 pairs and drops the rest without a message.
 - CFF and CFF2 outlines are not supported.
-- WOFF 1.0 here saves no space, and WOFF 2.0 does: `face.ttf` has 11,352 bytes, `face.woff` has 11,428 and `face.woff2` has 3,816. The subset `kuda font subset face.ttf hello.ttf Hello` has 1,168 bytes.
+- WOFF 1.0 here saves no space, and WOFF 2.0 does: `face.ttf` has 11,776 bytes, `face.woff` has 11,860 and `face.woff2` has 4,028. The subset `kuda font subset face.ttf hello.ttf Hello` has 1,168 bytes.
 
-A built font has the tables `OS/2`, `cmap` (formats 4 and 12), `glyf`, `head`, `hhea`, `hmtx`, `kern` (format 0), `loca` (long offsets), `maxp` (version 1.0), `name` (Mac Roman and Windows Unicode) and `post` (version 3.0). The same input always gives the same bytes.
+A built font has the tables `OS/2`, `cmap` (formats 4 and 12), `gasp`, `glyf`, `head`, `hhea`, `hmtx`, `kern` (format 0), `loca` (long offsets), `maxp` (version 1.0), `name` (Mac Roman and Windows Unicode) and `post` (version 3.0). Kerning and marks add `GPOS`, ligatures and `sub` rules add `GSUB`, and ligatures, `sub` rules and marks also add `GDEF`. The same input always gives the same bytes.
 
 A variable font also has these tables:
 
@@ -224,29 +227,29 @@ A WOFF 2.0 file has the 48-byte header with the signature `wOF2`, a directory wi
 
 ## Use the library
 
-`x.font` has the same functions for a Kuda program. It has no global state and does not allocate: you pass the document and the buffers.
+`std.textlayout` has the same font authoring functions for a Kuda program. It has no global state and does not allocate: you pass the document and the buffers.
 
 ```kuda
 pkg main
 
-import x.font
+import std.textlayout
 
 // The document and the output are large, so keep them out of the stack.
-var doc: font.FontDoc
+var doc: textlayout.FontDoc
 
 var ttf: [262144]u8
 
 func main() -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    let dna = font.DefaultMonoDNA()
-    font.DocInit(&mut doc, "Example Mono", "Regular", dna)
-    if font.GenerateParametricASCII(&mut doc, dna) != font.KF_OK {
+    let dna = textlayout.DefaultMonoDNA()
+    textlayout.DocInit(&mut doc, "Example Mono", "Regular", dna)
+    if textlayout.GenerateParametricASCII(&mut doc, dna) != textlayout.KF_OK {
         eprintln("invalid design parameters")
         return 1
     }
-    var found: [64]font.LintDiag
-    let lint = font.LintFace(&doc, found)
-    let out = font.EncodeTTF(&doc, ttf)
-    if out.err != font.KF_OK || fs.write_file("mono.ttf", ttf[0..out.len]).err != 0 {
+    var found: [64]textlayout.LintDiag
+    let lint = textlayout.LintFace(&doc, found)
+    let out = textlayout.EncodeTTF(&doc, ttf)
+    if out.err != textlayout.KF_OK || fs.write_file("mono.ttf", ttf[0..out.len]).err != 0 {
         eprintln("cannot write mono.ttf")
         return 1
     }
@@ -256,13 +259,14 @@ func main() -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
 ```
 
 ```text
-mono.ttf: 17200 bytes, 0 findings
+mono.ttf: 17504 bytes, 0 findings
 ```
 
 | Task | Calls |
 |---|---|
 | Start a design | `DefaultSansDNA`, `DefaultMonoDNA`, `DefaultSerifDNA`, `DocInit`, `GenerateParametricASCII` |
 | Edit | `SetGlyphOutline`, `SetKernPair`, `AddLigature`, `TransformFace` (weight, slant, width, spacing) |
+| Add components, kerning by class, `sub` rules, anchors and named instances | `AddComponent`, `SetKernClass`, `SetClassKern`, `AddSubstRule`, `AddAnchor`, `AddVarInstance` |
 | Make a variable font, or fix one at given values | `SetAxisAvar`, `SetMasterDelta`, `InstanceVariableFace(doc, tags, vals, out_doc)` |
 | Read and write `.kdfont` | `ParseKdfont`, `FormatKdfont` |
 | Read and write fonts | `DecompileFont`, `EncodeTTF`, `EncodeWOFF1`, `DecodeWOFF1`, `EncodeWOFF2WithScratch`, `DecodeWOFF2WithScratch`, `SubsetTTF` |
@@ -273,21 +277,61 @@ mono.ttf: 17200 bytes, 0 findings
 
 ### Expressive `.kdfont` directives and OS-level OpenType tables
 
-`ParseKdfont` and `FormatKdfont` support:
+A `.kdfont` file can also hold these lines. This one draws the ligature "fi" from two copies of a square, moves V and W closer to A and À, and names the font:
 
-- **Native cubic Beziers:** `C x1 y1 x2 y2 x y` inside `[glyph ...]` or `[component ...]`, lowered via deterministic De Casteljau split into two quadratics so variable-master topology stays locked.
-- **Reusable components:** `[component <name>]` followed by contour ops, instantiated inside glyphs with `use <name> <dx> <dy>`.
-- **OS metadata (`[meta]`):** `copyright`, `version`, `designer`, `vendor`, `vendor_url`, `license`, `postscript_name`, `panose <10 ints>`, `family_class <u16>`, `underline_pos <i16>`, `underline_thick <i16>`, and `use_typo_metrics <0|1>`.
-- **Class kerning:** `class <@name> <cp1> <cp2> ...` and `kern_class <@left> <@right> <val>`, with exact `kern <l> <r> <val>` overrides taking precedence.
-- **OpenType features:** `[feature <4-char-tag>]` with `sub <cp1> [cp2 [cp3]] -> <target_cp>` (1→1 single substitution and 2–3 glyph ligatures; legacy `ligature` maps into `liga`).
-- **Mark anchors:** `anchor <cp> <group> <x> <y>` and `mark_anchor <cp> <group> <x> <y>`.
-- **Named instances:** `instance <Name> <axis=val> [...]` emitted into `fvar` and `name`.
+```text
+kdfont 1
+family Example Sans
+style Regular
+[meta]
+designer A Person
+version Version 1.002
+[dna]
+units_per_em 1000
+class @A 65 192
+class @V 86 87
+kern_class @A @V -80
+ligature 102 105 64257
+[component dot]
+M 0 0
+L 0 100
+L 100 100
+L 100 0
+Z
+[glyph 64257 500]
+use dot 10 0
+use dot 200 300
+[glyph 192 600]
+M 0 0
+C 0 200 100 300 300 300
+L 300 0
+Z
+```
 
-`EncodeTTF` emits sorted SFNT tables including `GDEF` (Base/Ligature/Mark classes), `GPOS` (`DFLT`/`latn`, `kern` PairPos Format 1 overrides + Format 2 class kerning, plus `mark` MarkBasePos Format 1), `GSUB` (longest-first LigatureSubst and SingleSubst), `gasp` (`GASP_DOGRAY | GASP_SYMMETRIC_SMOOTHING`), `OS/2` (weight/fsSelection/PANOSE/unicode/codepage ranges/win ascent/descent), `name` (Mac + Windows UTF-16BE IDs `0,1,2,3,4,5,6,9,11,13,16,17` + axis/instance names), `post` (underline position/thickness), `head` (modern timestamps), and a legacy `kern` Format 0 fallback (up to 512 highest-magnitude pairs). WOFF 1.0 and WOFF 2.0 encoders pass all tables through.
+- **Cubic curves:** `C x1 y1 x2 y2 x y` in a `[glyph ...]` or `[component ...]`. Each one becomes two quadratic curves, always with the same number of points, so it also works in a variable font.
+- **Components:** `[component <name>]` with the lines of a glyph, then `use <name> <dx> <dy>` in a glyph draws a moved copy. The name must exist, or the file is refused.
+- **Font information (`[meta]`):** `copyright`, `version`, `designer`, `vendor`, `vendor_url`, `license`, `postscript_name`, `panose` and 10 numbers, `family_class`, `underline_pos`, `underline_thick`, and `use_typo_metrics` with 0 or 1.
+- **Kerning by class:** `class <@name> <code point> ...` and `kern_class <@left> <@right> <units>`. A `kern` line for a single pair wins over the class.
+- **OpenType features:** `[feature <tag>]`, then `sub <code point> -> <code point>` for a replacement, or two or three code points before the arrow for a ligature.
+- **Marks:** `anchor <code point> <group> <x> <y>` on a letter and `mark_anchor <code point> <group> <x> <y>` on an accent put the accent at the anchor.
+- **Named instances:** `instance <Name> <axis>=<value> ...` gives a point in the range of a variable font a name, such as `instance Bold wght=700`.
+
+`EncodeTTF` writes them to these tables:
+
+| Table | Contents |
+|---|---|
+| `GPOS` | The feature `kern`, with single pairs before class kerning, and the feature `mark` |
+| `GSUB` | A lookup for each feature. A longer ligature comes before a shorter one |
+| `GDEF` | The class of each glyph: base, ligature or mark |
+| `kern` | The same kerning as single pairs, for programs that do not read `GPOS`. It holds at most 512 pairs: the `kern` lines first, then the classes with the largest values |
+| `OS/2`, `post`, `name`, `head` | The values of `[meta]`, the weight class, the ranges of characters and the names of axes and instances |
+| `gasp` | Smooth drawing at every size |
+
+WOFF 1.0 and WOFF 2.0 files hold all of these tables.
 
 ### Shape and draw text
 
-[`x.textlayout`](../x/textlayout.kd) reads a font and lays out text with it.
+[`std.textlayout`](../stdlib/textlayout/layout.kd) reads a font and lays out text with it (including i18n script segmentation, BiDi reordering, Arabic joining, grapheme clusters, fallback font chains, vertical writing modes, and hit-testing/caret geometry).
 
 | Task | Calls |
 |---|---|

@@ -108,3 +108,161 @@ func WorldToLocal(n: Vec3, d: Vec3) -> Vec3 {
     let y = vecCross(z, x)
     return Vec3.{ x: fieldDot(x, d), y: fieldDot(y, d), z: fieldDot(z, d) }
 }
+
+// Refracted unit ray direction with valid == false on total internal reflection
+// or invalid/zero inputs.
+struct RefractSample {
+    direction: Vec3,
+    valid: bool,
+}
+
+// Construct a unit primary camera ray from viewport UV in [0, 1]^2. The
+// origin of uv is the top left corner, as in screen.uv of a screen material:
+// uv[1] == 0 looks toward up and uv[1] == 1 looks away from it.
+func CameraRay(uv: [2]f64, right: Vec3, up: Vec3, forward: Vec3, tanHalfFov: f64, aspect: f64) -> Vec3 {
+    let f = vecUnit(forward)
+    if vecLength2(f) == 0.0 {
+        return Vec3.{  }
+    }
+    let r = vecUnit(right)
+    let u = vecUnit(up)
+    let nx = uv[0] * 2.0 - 1.0
+    let ny = 1.0 - uv[1] * 2.0
+    let sy = math.max(tanHalfFov, 0.0001)
+    let sx = sy * math.max(aspect, 0.0001)
+    let dir = vecAdd(vecAdd(f, r, nx * sx), u, ny * sy)
+    return vecUnit(dir)
+}
+
+// Pupil is a camera-plane offset in world units. Slope is the same
+// offset divided by axial focus distance, shared by a ray or a raster pass.
+struct LensSample {
+    pupil: [2]f64,
+    slope: [2]f64,
+    valid: bool,
+}
+
+func lensFinite(v: [2]f64) -> bool {
+    return numeric.IsFiniteF64(v[0]) && numeric.IsFiniteF64(v[1])
+}
+
+func lensSquare(v: [2]f64) -> bool {
+    return lensFinite(v) && v[0] >= 0.0 && v[0] <= 1.0 && v[1] >= 0.0 && v[1] <= 1.0
+}
+
+// Sample a uniform circular aperture. Focus and radius use the same
+// units. Zero radius is a pinhole. Both sample coordinates lie in [0, 1].
+func SampleLens(focus: f64, radius: f64, xi: [2]f64) -> LensSample {
+    guard focus > 0.0 && radius >= 0.0 && numeric.IsFiniteF64(focus) && numeric.IsFiniteF64(radius) && lensSquare(xi) else {
+        return LensSample.{  }
+    }
+    let disk = CosineHemisphere(xi).direction
+    let pupil = [radius * disk.x, radius * disk.y]
+    let slope = [pupil[0] / focus, pupil[1] / focus]
+    guard lensFinite(pupil) && lensFinite(slope) else {
+        return LensSample.{  }
+    }
+    return LensSample.{ pupil: pupil, slope: slope, valid: true }
+}
+
+// A valid primary ray has a world-space origin and a unit direction.
+struct CameraRaySample {
+    origin: Vec3,
+    direction: Vec3,
+    valid: bool,
+}
+
+// Use CameraRay's top-left UV convention with mutually perpendicular
+// camera axes and a sample from SampleLens. The focal plane is normal
+// to forward, so all aperture samples agree even at the viewport edges.
+func FocusedCameraRay(eye: Vec3, uv: [2]f64, right: Vec3, up: Vec3, forward: Vec3, tanHalfFov: f64, aspect: f64, lens: LensSample) -> CameraRaySample {
+    guard lens.valid && lensFinite(lens.pupil) && lensFinite(lens.slope) && vecFinite(eye) && lensSquare(uv) else {
+        return CameraRaySample.{  }
+    }
+    guard tanHalfFov > 0.0 && aspect > 0.0 && numeric.IsFiniteF64(tanHalfFov) && numeric.IsFiniteF64(aspect) else {
+        return CameraRaySample.{  }
+    }
+    let r = vecUnit(right)
+    let u = vecUnit(up)
+    let f = vecUnit(forward)
+    guard vecLength2(r) > 0.0 && vecLength2(u) > 0.0 && vecLength2(f) > 0.0 else {
+        return CameraRaySample.{  }
+    }
+    // Allow for rounding of camera axes supplied as single-precision data.
+    guard math.abs(fieldDot(r, u)) <= 1.0e-6 && math.abs(fieldDot(r, f)) <= 1.0e-6 && math.abs(fieldDot(u, f)) <= 1.0e-6 else {
+        return CameraRaySample.{  }
+    }
+    let pin = CameraRay(uv, right, up, forward, tanHalfFov, aspect)
+    let axial = fieldDot(pin, f)
+    guard axial > 0.0 && vecFinite(pin) else {
+        return CameraRaySample.{  }
+    }
+    if lens.pupil[0] == 0.0 && lens.pupil[1] == 0.0 {
+        return CameraRaySample.{ origin: eye, direction: pin, valid: true }
+    }
+    let offset = vecAdd(vecAdd(Vec3.{  }, r, lens.pupil[0]), u, lens.pupil[1])
+    let origin = vecAdd(eye, offset, 1.0)
+    // Scale the pinhole-to-focus vector by axial / focus before
+    // subtracting the offset. This avoids constructing a distant point.
+    let direction = vecUnit(vecAdd(vecAdd(pin, r, -axial * lens.slope[0]), u, -axial * lens.slope[1]))
+    guard vecFinite(origin) && vecFinite(direction) && vecLength2(direction) > 0.0 else {
+        return CameraRaySample.{  }
+    }
+    return CameraRaySample.{ origin: origin, direction: direction, valid: true }
+}
+
+// Refract an incident direction at a surface. eta is the index on the side
+// that the normal points into, divided by the index on the other side. For a
+// ray that travels along the normal the two sides swap, as in
+// FresnelDielectric with a negative cosine: the ray leaves with 1 / eta.
+func RefractRay(incident: Vec3, normal: Vec3, eta: f64) -> RefractSample {
+    let i = vecUnit(incident)
+    var n = vecUnit(normal)
+    guard vecLength2(i) > 0.0 && vecLength2(n) > 0.0 && eta > 0.0 && numeric.IsFiniteF64(eta) else {
+        return RefractSample.{  }
+    }
+    var ratio = eta
+    var cosI = numeric.ClampF64(-fieldDot(n, i), -1.0, 1.0)
+    if cosI < 0.0 {
+        n = vecAdd(Vec3.{  }, n, -1.0)
+        cosI = -cosI
+        ratio = 1.0 / eta
+    }
+    let sin2T = ratio * ratio * (1.0 - cosI * cosI)
+    if sin2T > 1.0 {
+        return RefractSample.{  }
+    }
+    let cosT = math.sqrt(math.max(1.0 - sin2T, 0.0))
+    let raw = vecAdd(vecAdd(Vec3.{  }, i, ratio), n, ratio * cosI - cosT)
+    return RefractSample.{ direction: vecUnit(raw), valid: true }
+}
+
+// Exact unpolarized dielectric Fresnel reflectance. Negative cosThetaI
+// swaps etaI and etaT automatically; total internal reflection returns 1.0.
+// Equal indices are no interface and return 0.0 at every angle. An index that
+// is not positive returns 1.0.
+func FresnelDielectric(cosThetaI: f64, etaI: f64, etaT: f64) -> f64 {
+    guard etaI > 0.0 && etaT > 0.0 && numeric.IsFiniteF64(cosThetaI) && numeric.IsFiniteF64(etaI) && numeric.IsFiniteF64(etaT) else {
+        return 1.0
+    }
+    if etaI == etaT {
+        return 0.0
+    }
+    var ci = numeric.ClampF64(cosThetaI, -1.0, 1.0)
+    var ei = etaI
+    var et = etaT
+    if ci < 0.0 {
+        ei = etaT
+        et = etaI
+        ci = -ci
+    }
+    let sinI = math.sqrt(math.max(1.0 - ci * ci, 0.0))
+    let sinT = (ei / et) * sinI
+    if sinT >= 1.0 {
+        return 1.0
+    }
+    let ct = math.sqrt(math.max(1.0 - sinT * sinT, 0.0))
+    let rPar = (et * ci - ei * ct) / math.max(et * ci + ei * ct, 0.000001)
+    let rPerp = (ei * ci - et * ct) / math.max(ei * ci + et * ct, 0.000001)
+    return numeric.ClampF64(0.5 * (rPar * rPar + rPerp * rPerp), 0.0, 1.0)
+}

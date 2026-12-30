@@ -60,7 +60,7 @@ A comparison of two vectors gives a `Mask<N>`: one `bool` for each number.
 | `simd.make(1.0, 2.0, 3.0, 4.0)` | A vector with these numbers |
 | `simd.load(xs, i)` | `N` numbers of a slice, from index `i` |
 | `simd.store(xs, i, v)` | Writes the vector to a slice, from index `i` |
-| `a + b`, `a - b`, `a * b`, `a > b` | Works on each place |
+| `a + b`, `a - b`, `a * b`, `a / b`, `a > b` | Works on each place |
 | `v[2]` | The number in place 2 |
 | `simd.select(mask, a, b)` | From `a` where the mask is true, else from `b` |
 | `simd.any(mask)`, `simd.all(mask)` | One `bool` |
@@ -92,7 +92,7 @@ sum 12.000000
 
 `simd.reduce_add` adds from the first place to the last, so it gives the same result as a loop.
 
-A load or a store outside the slice stops the program, as an index does. `kuda verify` looks for such calls.
+A load or a store outside the slice stops the program, as an index does. `kuda verify` looks for such calls. The manual has [more calls](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#use-vector-values), for example to load only the places where a mask is true.
 
 ### When the build stops
 
@@ -112,7 +112,7 @@ The compiler uses SSE2 on amd64 and NEON on arm64. To compare with plain instruc
 kuda build --simd=scalar -o kernel kernel.kd
 ```
 
-Vectors build for native programs. The target `wasm32` does not take them yet, so write a plain loop there.
+Vectors build for native programs. The target `wasm32` does not take them, so write a plain loop there.
 
 ## The same result every time
 

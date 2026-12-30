@@ -121,6 +121,12 @@ var capGrantBind: [8192]usize
 
 var capGrantDepth: [8192]u8
 
+// Only local Grant bindings participate in the delegation tree. Their
+// parent always precedes them, even when a nested block reuses slots.
+var capGrantParent: [8192]usize
+
+var lastOpenedParent: usize
+
 var capLocalMaskVal: [8192]u64
 
 var capLocalMaskOk: [8192]bool
@@ -135,6 +141,10 @@ var capMaskEvalOk: bool
 
 // --- CAP_* built-in mask constants matching authority.kd ---
 func capConstValue(name: str) -> u64 {
+    capConstFound = false
+    if !name.starts_with("CAP_") || lookup(namespace, name) != 0 {
+        return 0
+    }
     capConstFound = true
     if name == "CAP_NONE" {
         return 0
@@ -155,7 +165,7 @@ func capConstValue(name: str) -> u64 {
         return CapFsExec
     }
     if name == "CAP_FS_CTL" {
-        return CapFsStat | CapFsRo | CapFsWo | CapFsExec
+        return CapFsStat | CapFsRw | CapFsExec
     }
     if name == "CAP_NET_POLL" {
         return CapNetPoll
@@ -201,6 +211,15 @@ func capConstValue(name: str) -> u64 {
     }
     if name == "CAP_PROC_EXEC" {
         return CapProcExec
+    }
+    if name == "CAP_PROC_NS" {
+        return CapProcNs
+    }
+    if name == "CAP_FACTOTUM_RW" {
+        return CapFactotumRw
+    }
+    if name == "CAP_FACTOTUM_CTL" {
+        return CapFactotumCtl
     }
     if name == "CAP_PROC_FORK" {
         return CapProcFork
@@ -366,7 +385,7 @@ func checkCapAttenuation(mask: u64, maskAt: usize, label: str) {
         if (mask & ~mainMask) != 0 {
             errorAt(maskAt, join("KD4201 ", label, join(" escalation: main lacks ", capMaskText(mask & ~mainMask), " in uses")))
         }
-        if lambdaCapDepth == 0 && currentFn != 0 && !hiddenRoutine(currentFn) {
+        if currentFn != 0 && !hiddenRoutine(currentFn) {
             let curDecl = funcs[currentFn].decl
             if declHasUses(curDecl) {
                 let fnMask = declCapMask(curDecl)
@@ -428,6 +447,33 @@ func emitDirectZeroI32Call(fnSlot: usize) {
     noteCall()
 }
 
+func checkIsolation(mask: u64, at: usize) {
+    if windows || darwin {
+        errorAt(at, "KD4201 process isolation requires Linux")
+    }
+    if currentFn != 0 && constantTimeAt(funcs[currentFn].decl) != 0 {
+        errorAt(at, "KD4401 process isolation in a constant-time function")
+    }
+    checkOperation("proc", "fork")
+    let network = netGrantMask("", "rw")
+    let supported = CapFsRw | CapClockRo | CapRandRo | CapIoStdin | CapIoStdout | CapIoStderr | CapEnvRo | network
+    if (mask & ~supported) != 0 || ((mask & CapFsWo) != 0 && (mask & CapFsRw) != CapFsRw) || ((mask & network) != 0 && (mask & network) != network) {
+        errorAt(at, "KD4201 unsupported isolation mask: use CAP_FS_RO, CAP_FS_RW, CAP_NET_RW or individual clock, random, environment and console rights")
+    }
+}
+
+func checkIsolatedBody(open: usize) {
+    if tokenSym[open] != SymLBrace {
+        errorAt(open, "expected an isolated block")
+    }
+    for i in open + 1..tokens[open].mate {
+        let sym = tokenSym[i]
+        if sym == SymReturn || sym == SymFail || sym == SymBreak || sym == SymContinue || sym == SymQuestion {
+            errorAt(i, "KD4201 an isolated block must finish in the child, without return, break, continue, fail or ?")
+        }
+    }
+}
+
 func emitOsIsolate() -> usize {
     let callAt = pos - 1
     needSym(SymLParen)
@@ -439,6 +485,7 @@ func emitOsIsolate() -> usize {
     }
     let mask = rawMask & ~CapIsolate
     checkCapAttenuation(mask, maskAt, "os.isolate")
+    checkIsolation(mask, maskAt)
     needSym(SymComma)
     let fnAt = pos
     var isDirect = false
@@ -466,6 +513,8 @@ func emitOsIsolate() -> usize {
     }
     let fnSlot = slot(8)
     if isDirect {
+        checkScopedRow(rowOfRoutine(directFn), fnAt, mask)
+        noteScopedCall(directFn, fnAt, mask)
         takeAddress(directFn)
         save(fnSlot)
     } else {
@@ -475,6 +524,7 @@ func emitOsIsolate() -> usize {
         if !callable(ft) || signatures[signatureOf(ft)].count != 0 || signatures[signatureOf(ft)].result != I32 {
             errorAt(fnAt, "KD2015 os.isolate expects a function of type func() -> i32")
         }
+        checkScopedRow(signatures[signatureOf(ft)].row, fnAt, mask)
         save(fnSlot)
         noteValued()
         indirectCall[currentFn] = true
@@ -486,7 +536,7 @@ func emitOsIsolate() -> usize {
     let pipeWriteFn = routine(systemNS, "isolatePipeWriteI32")
     let pipeReadFn = routine(systemNS, "isolatePipeReadI32")
     let closeFn = routine(systemNS, "isolateClose")
-    let enterFn = routine(systemNS, "isolateEnter")
+    let enterFn = routine(systemNS, "isolateEnterPipe")
     let waitFn = routine(systemNS, "isolateWait")
     let finishFn = routine(systemNS, "isolateFinish")
     let fdsSlot = slot(8)
@@ -508,7 +558,7 @@ func emitOsIsolate() -> usize {
     save(resSlot)
     compareNumber(inFrame(resSlot), 0, 4)
     let pipeFail = jump(12)
-    let maskArgs: [1]Argument = [Argument.{ ty: U64, kept: true, op: constant(mask as usize) }]
+    let maskArgs: [2]Argument = [Argument.{ ty: U64, kept: true, op: constant(mask as usize) }, Argument.{ ty: I32, kept: true, op: loaded(inFrame(fdsSlot - 4), I32) }]
     let er = emitCall(enterFn, maskArgs, 0)
     loadValue(er)
     save(pidSlot)
@@ -592,12 +642,16 @@ func rforkStmt() {
     capMaskEvalOk = true
     let rawMask = capEvalOr(true)
     if !capMaskEvalOk || pos != end {
-        errorAt(maskAt, "KD4201 rfork mask must be a constant capability mask expression")
+        errorAt(maskAt, "KD4201 rfork with a flag that is only known when the program runs: use a constant capability mask expression")
     }
     needSym(SymRParen)
     let isolated = (rawMask & CapIsolate) != 0
     let mask = rawMask & ~CapIsolate
     checkCapAttenuation(mask, maskAt, "rfork")
+    if isolated {
+        checkIsolation(mask, maskAt)
+        checkIsolatedBody(pos)
+    }
     pushCapScope(mask)
     if isolated {
         emitRforkIsolate(mask)
@@ -1150,11 +1204,13 @@ func noteGrantLocal(id: usize, t: usize) {
         capGrantLife[id] = CapLifeActive
         capGrantBind[id] = lastOpenedBind
         capGrantDepth[id] = lastOpenedDepth
+        capGrantParent[id] = lastOpenedParent
     } else {
         capGrantLife[id] = CapLifeUnknown
         capGrantBind[id] = 0
         capGrantDepth[id] = 0
     }
+    lastOpenedParent = 0
     lastOpenedBind = 0
     lastOpenedDepth = 0
 }
@@ -1207,6 +1263,7 @@ func emitCapOpen(name: str, at: usize) -> usize {
     save(p - 8)
     addr(p)
     place = false
+    lastOpenedParent = 0
     lastOpenedBind = bindId
     lastOpenedDepth = 0
     return grantType(b.schemaId, b.ifaceId)
@@ -1242,7 +1299,6 @@ func emitCapDelegate(want: usize, at: usize) -> usize {
     if want != 0 && types[want].kind == GrantType {
         dstTy = want
     }
-    let srcSchema = types[srcTy].elem
     let srcIface = types[srcTy].length
     let dstSchema = types[dstTy].elem
     let dstIface = types[dstTy].length
@@ -1251,21 +1307,17 @@ func emitCapDelegate(want: usize, at: usize) -> usize {
     if dstBind == 0 {
         errorAt(at, "KD4211 no capability binding matches target Grant type")
     }
-    if srcBind != 0 {
-        if !capModeCovers(capBinds[srcBind].mode, capBinds[dstBind].mode) {
-            errorAt(at, "KD4212 delegation widens capability mode authority")
-        }
-        if (capIfaces[dstIface].verbs & ~capIfaces[srcIface].verbs) != 0 {
-            errorAt(at, "KD4212 delegation widens capability verb authority")
-        }
-        if !capPathCovers(srcBind, dstBind) {
-            errorAt(at, "KD4212 delegation widens capability path authority")
-        }
-    } else if srcSchema != dstSchema || srcIface != dstIface {
-        let sb = findCapBind(srcSchema, srcIface)
-        if sb == 0 || !capModeCovers(capBinds[sb].mode, capBinds[dstBind].mode) || (capIfaces[dstIface].verbs & ~capIfaces[srcIface].verbs) != 0 || !capPathCovers(sb, dstBind) {
-            errorAt(at, "KD4212 delegation widens path, mode, or verb authority")
-        }
+    if srcBind == 0 {
+        errorAt(at, "KD4212 delegate needs a locally opened or delegated grant")
+    }
+    if !capModeCovers(capBinds[srcBind].mode, capBinds[dstBind].mode) {
+        errorAt(at, "KD4212 delegation widens capability mode authority")
+    }
+    if (capIfaces[dstIface].verbs & ~capIfaces[srcIface].verbs) != 0 {
+        errorAt(at, "KD4212 delegation widens capability verb authority")
+    }
+    if !capPathCovers(srcBind, dstBind) {
+        errorAt(at, "KD4212 delegation widens capability path authority")
     }
     let srcDepth = capGrantDepth[id]
     if srcDepth >= CapGrantMaxDepth {
@@ -1284,6 +1336,7 @@ func emitCapDelegate(want: usize, at: usize) -> usize {
     save(p)
     addr(p)
     place = false
+    lastOpenedParent = id
     lastOpenedBind = dstBind
     lastOpenedDepth = nextDepth
     return dstTy
@@ -1311,6 +1364,19 @@ func emitCapRevoke(at: usize) -> usize {
     }
     emitCapSetFlag(id, CapGrantRevoked)
     capGrantLife[id] = CapLifeRevoked
+    for child in id + 1..locals + 1 {
+        if capGrantLife[child] != CapLifeActive {
+            continue
+        }
+        var ancestor = capGrantParent[child]
+        while ancestor > id {
+            ancestor = capGrantParent[ancestor]
+        }
+        if ancestor == id {
+            emitCapSetFlag(child, CapGrantRevoked)
+            capGrantLife[child] = CapLifeRevoked
+        }
+    }
     return Void
 }
 

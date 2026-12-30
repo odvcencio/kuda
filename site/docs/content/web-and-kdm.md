@@ -2,7 +2,9 @@
 
 [[toc]]
 
-With `std.http` a web server is an ordinary Kuda program: one file to build and one file to copy to the machine. This one answers with a page and greets a visitor by name:
+Use [`std.http`](/api/std.http) for the request and response, [Kuda Markup](#kuda-markup) for reusable HTML, and [Shimu](#shimu-the-web-framework) for routing and sessions.
+
+This server answers at `/` and greets a visitor by name at `/hello`. Save it as `server.kd`.
 
 ```kuda
 pkg main
@@ -26,7 +28,9 @@ func answer(client: i32) uses /net:rw {
     if req.Is(http.Method.Get, b"/hello") {
         var space: [256]u8
         let name = req.QueryValue(b"name", space) ?? b"stranger"
-        res.StartHTML(200, b"")
+        guard res.StartHTML(200, b"") else {
+            return
+        }
         var page = res.Writer()
         page.Write(b"<p>Hello, ")
         page.WriteEsc(name)
@@ -82,7 +86,7 @@ Send everything that came from a visitor with `WriteEsc`. It replaces the charac
 | `res.Redirect(303, b"/")` | A new address |
 | `res.BadRequest(text)`, `res.NotFound(text)`, `res.InternalError(text)` | An error with a short text |
 
-`headers` holds complete lines, each with `\r\n` at its end, such as `b"Cache-Control: no-cache\r\n"`. Use `b""` when you have none. [Standard library](/docs/stdlib) lists the rest of `std.http`.
+`headers` holds complete lines, each with `\r\n` at its end, such as `b"Cache-Control: no-cache\r\n"`. Use `b""` when you have none. For sound and video, `http.BeginFile` and `http.PumpFile` also answer a browser that asks for one part of a file: [the reference has a sample](https://github.com/odvcencio/kuda/blob/main/docs/PACKAGES_AND_STDLIB.md#send-a-file-over-http). See the [full `std.http` reference](/api/std.http) for signatures and source links.
 
 ## Read a form
 
@@ -155,14 +159,14 @@ A task that waits for the network takes no thread. [Concurrency](/docs/concurren
 
 ## Remember a visitor
 
-`x.web` signs a session, so that a visitor cannot change the cookie:
+`std.web` signs a session, so that a visitor cannot change the cookie:
 
 ```kuda
 pkg main
 
 import (
     std.text
-    x.web
+    std.web
 )
 
 func main() uses /io/stdout:wo, /clock:ro {
@@ -191,19 +195,19 @@ in two hours: false
 changed: false
 ```
 
-Read the real key from the environment, and make each session id from random bytes. `web.SignCsrf` and `web.VerifyCsrf` protect a form in the same way. `x.web` also has WebSocket frames, server-sent events and cache tags: [Extended modules](/docs/x-modules) lists them.
+Read the real key from the environment, and make each session id from random bytes. `web.SignCsrf` and `web.VerifyCsrf` protect a form in the same way. `std.web` also has WebSocket frames, server-sent events and cache tags: [Standard library](/docs/stdlib) lists them.
 
 ## Write the page's program in Kuda
 
 The target `browser` turns a Kuda file into JavaScript. The page and its elements are values that you can use directly, and a closure handles an event:
 
 ```kuda no_check
-// To build it, add a last line: func main() { start() }
+// Check and build this with --target=browser.
 pkg page
 
 import x.browser
 
-func start() {
+func main() {
     let page = browser.Global().document
     let button = page.querySelector("#save")
     button.onclick = |event: browser.Value| {
@@ -219,13 +223,33 @@ kuda build --target=browser page.kd page.js
 
 Load the file at the end of the page with `<script src="/page.js"></script>`. A program for the browser cannot open files or sockets, and a program for the server cannot import `x.browser`.
 
+`browser.Await` waits for an answer from the server. The function that calls it goes on when the answer is there, and the page stays usable in the meantime:
+
+```kuda no_check
+// Check and build this with --target=browser.
+pkg greeting
+
+import x.browser
+
+func load(place: browser.Value) {
+    let answer = browser.Await(browser.Global().fetch("/hello?name=Mia"))
+    place.innerHTML = browser.Await(answer.text())
+}
+
+func main() {
+    load(browser.Global().document.querySelector("#greeting"))
+}
+```
+
+The same target can catch errors, import other JavaScript modules and export functions to them. [The reference for web pages](https://github.com/odvcencio/kuda/blob/main/docs/WEB_AND_GFX3D.md#the-language-of-the-browser-target) lists every call and what the target does not support.
+
 To send `page.js` and your HTML from the server, embed them with `--embed`. [Markdown and documentation](/docs/markdown-and-docs) shows how.
 
 For heavy math in the page, build a WebAssembly module instead. [Compilation targets](/docs/targets) has a sample.
 
 ## Shimu, the web framework
 
-[Shimu](https://github.com/odvcencio/shimu) is a web framework in Kuda on top of `std.http`. It adds pages from a folder of files, HTML templates, signed forms, live updates and 3D scenes. Its command creates a project that you can change:
+[Shimu](https://shimu.m31labs.dev) builds on [`std.http`](/api/std.http). It adds file-based routes, HTML components, signed forms, live updates and 3D scenes. Follow the [Shimu setup guide](https://shimu.m31labs.dev/docs/getting-started) to install the `shimu` command. Then create an observing log.
 
 ```sh
 shimu new nightwatch --template dashboard --name nightwatch
@@ -233,8 +257,51 @@ cd nightwatch
 shimu dev
 ```
 
-Its README explains how to build the command and how to add a page.
+Start with [routes and server rendering](https://shimu.m31labs.dev/docs/routing-ssr) or [Kuda Markup components](https://shimu.m31labs.dev/docs/kdm-components). For graphics, follow [Shimu’s Selena walkthrough](https://shimu.m31labs.dev/docs/selena-graph) or open [Parallax](/scene3d) to see Shimu serve a live geometry stream.
+
+The Kuda website uses Shimu too. The [page templates](https://github.com/odvcencio/kuda/blob/main/site/pages/views.kdm) define the navigation and examples. The [reference renderer](https://github.com/odvcencio/kuda/blob/main/site/pages/reference.kd) writes the index, search results and chapter contents to one HTTP response.
 
 ## Kuda Markup
 
-Kuda also has a language for page components, in files that end in `.kdm`. This compiler does not build such files yet: it stops with `KD2415`. Write pages with `std.http` or with Shimu's HTML templates. The [Kuda Markup reference](https://github.com/odvcencio/kuda/blob/main/docs/KUDA_MARKUP.md) describes the language.
+Kuda Markup is a language for the parts of a page. A **component** is a piece of HTML with parameters, in a file that ends in `.kdm`. Save this as `card.kdm`:
+
+```text
+pkg main
+
+component Card(title: str, tags: []str) {
+  <article>
+    <h2>{title}</h2>
+    <ul>
+      @for tag in tags key={tag} {
+        <li>{tag}</li>
+      }
+    </ul>
+  </article>
+}
+```
+
+The compiler turns `Card` into the function `RenderCard`. Save this program as `main.kd` in the same folder:
+
+```kuda no_check
+// This needs card.kdm in the same folder. Run it with: kuda run .
+pkg main
+
+func main() uses /io/stdout:wo {
+    let tags: [2]str = ["fast", "<b>small</b>"]
+    var out: [4096]u8
+    let n = RenderCard(out, b"", b"", "Kuda", tags)
+    if n <= out.len {
+        println("{}", out[0..n].as_str())
+    }
+}
+```
+
+```text
+<article><h2>Kuda</h2><ul><li>fast</li><li>&lt;b&gt;small&lt;/b&gt;</li></ul></article>
+```
+
+Give `kuda run`, `kuda check` and `kuda build` the folder, not one file. A value in braces is escaped, so text from a visitor stays text. The function gives back the length of the HTML, and a number above `out.len` means that the buffer was too small. The two empty values are for HTML inside the component and for more attributes.
+
+To stream a large page directly into an HTTP response, mark the component `@stream`. The compiler generates `WriteCard`, which takes a chunk writer, the slot and your parameters. See [buffer and streaming renders](https://github.com/odvcencio/kuda/blob/main/docs/KUDA_MARKUP.md#dual-rendering-buffer-and-streaming).
+
+The compiler refuses markup that could run foreign code, such as `<script>` or `onclick="..."`: [Diagnostics](/docs/diagnostics) lists the codes. The [Kuda Markup reference](https://github.com/odvcencio/kuda/blob/main/docs/KUDA_MARKUP.md) describes the language.

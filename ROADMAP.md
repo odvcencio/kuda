@@ -24,7 +24,9 @@ Each line names what that version added and the repository still has.
 
 | Version | Main additions |
 | --- | --- |
-| `v0.19.0` | Selena shaders in the compiler (`kuda selena`) with tools for ray tracing, `x.font` and `kuda font` with variable fonts and WOFF 2.0, `std.base64` and `std.url`, processes with pipes, Unix sockets |
+| `v0.21.0` | FTLC MIR overdrive (`--time`/`--diff-opt`/`--facts`, `proc.cell_seccomp`, `proc.cell_overlay`), `mem.map_rw`/`mem.unmap`, 16 MiB bundled sources, first-class `/factotum` + Vault Shamir/Transit, RFC 8446 hybrid PQ mTLS 1.3 (`X25519MLKEM768`) + `std.mesh`, `--target=webgpu` Selena graphs, promoted `x.*` stdlib, RFC 9110 HTTP status texts |
+| `v0.20.0` | Programs for Windows, iPhone and iPad, `--target=browser`, tuples, enums with data, function values and closures, number formats and `format`, `impl` blocks, post-quantum key exchange in `std.tls`, `kuda lock` and `kuda audit` |
+| `v0.19.0` | Selena shaders in the compiler (`kuda selena`) with tools for ray tracing, `x.font` (now in `std.textlayout`) and `kuda font` with variable fonts and WOFF 2.0, `std.base64` and `std.url`, processes with pipes, Unix sockets |
 | `v0.18.0` | Tasks and networking on macOS, `--io=uring`, `--mir`, compiled PTX kernels, `kuda get` without Git, JSON, XML, TOML, CSV and CBOR modules, `@derive` |
 | `v0.17.0` | CPU profiles, `kuda cell-run`, a TLS 1.3 client, module versions by commit, `kuda idioms`, `verify` blocks |
 | `v0.16.0` | The compiler written in Kuda as the only compiler; no Go, Makefiles or shell scripts in the repository |
