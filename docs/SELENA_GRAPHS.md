@@ -450,6 +450,9 @@ fires `selena-ready`. Check the property first in case the event already
 fired. It clears on device loss. No cross-origin message channel is needed.
 
 Use `?embed&transparent` to draw a model over HTML or another scene.
+Set `color-scheme: dark` on the iframe itself to match the player.
+Browsers may paint an opaque backdrop when the frame and document
+disagree about the color scheme, even if the canvas is transparent.
 The player clears the page background and configures the WebGPU surface
 with premultiplied alpha. Clear uncovered pixels to transparent black.
 If a post pass resolves partial coverage, multiply the final display RGB
