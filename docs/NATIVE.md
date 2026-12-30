@@ -13,6 +13,19 @@ It prints the name of the file with its number of lines and bytes. The compiler 
 
 The compiler keeps a copy of the program in `~/.cache/kuda/build`, and the next build with the same input takes it from there. `--no-cache` turns this off. [The build cache](../kudac/standalone/README.md#the-build-cache) says what the copy depends on and how to clear the folder.
 
+## Choose a CPU and measure a build
+
+```sh
+kuda build --cpu=generic -o wc examples/wc_script.kd
+kuda build --cpu=native --pgo-train=README.md -o wc-local examples/wc_script.kd
+```
+
+Use `--cpu=generic` (the default) for distribution. It targets SSE2 on amd64 and NEON on arm64. On Linux amd64, `--cpu=native` looks for AVX2 and FMA on the build machine. Use `--cpu=haswell` only for amd64 machines that support both features. A binary built for those instructions can fail on an older CPU.
+
+`--fast` and `-O0` select the direct compiler. `-O2` selects the default optimizing compiler. Use `--simd=scalar` to compare a loop with its scalar version. `--fast-math` separately allows the optimizer to regroup floating-point sums and fuse multiply-add operations in dot products. This can change the result. Leave it off when the order of rounding matters.
+
+The second command **runs your program** once on Linux with `README.md` as its argument, then rebuilds it using the measured counts. Choose a representative input that is safe to run. The training program can write files or perform other operations just as it would when run by hand. See [how to use measured counts](../kudac/standalone/README.md#use-measured-counts).
+
 ## Build for another platform
 
 ```sh
