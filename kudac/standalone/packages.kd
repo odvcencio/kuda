@@ -1242,8 +1242,275 @@ func lintCommand(cmd: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io
     return kudac.LintFiles(lintFiles[..lintCount], json, group || lintCount != 1, table, strict)
 }
 
-func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro {
+var diffOutA: [65536]u8
+
+var diffErrA: [65536]u8
+
+var diffOutB: [65536]u8
+
+var diffErrB: [65536]u8
+
+var diffBuildOut: [65536]u8
+
+func diffU64Text(n: u64, mut buf: []mut u8) -> str {
+    var tmp: [24]u8
+    var k: usize = 0
+    var v = n
+    if v == 0 {
+        buf[0] = 48
+        return buf[0..1].as_str()
+    }
+    while v > 0 && k < tmp.len {
+        tmp[k] = (48 + (v % 10)) as u8
+        v /= 10
+        k += 1
+    }
+    for i in 0..k {
+        buf[i] = tmp[k - 1 - i]
+    }
+    return buf[0..k].as_str()
+}
+
+func diffReadFile(path: str, mut buf: []mut u8, got: &mut usize) -> usize uses /fs:rw {
+    *got = 0
+    let f = fs.open_ro(path)
+    if f.err != 0 {
+        return 0
+    }
+    defer fs.close(f.val)
+    let sz = fs.fsize(f.val)
+    if sz.err != 0 {
+        return 0
+    }
+    var want = sz.val
+    if want > buf.len {
+        want = buf.len
+    }
+    var at: usize = 0
+    while at < want {
+        let r = fs.pread(f.val, at, buf[at..want])
+        if r.err != 0 || r.val == 0 {
+            break
+        }
+        at += r.val
+    }
+    *got = at
+    return sz.val
+}
+
+func diffPreview(data: []u8, at: usize, mut buf: []mut u8) -> str {
+    var start = at
+    if start > 8 {
+        start -= 8
+    } else {
+        start = 0
+    }
+    var end = at + 24
+    if end > data.len {
+        end = data.len
+    }
+    if end < start {
+        end = start
+    }
+    var n: usize = 0
+    for i in start..end {
+        if n >= buf.len {
+            break
+        }
+        let c = data[i]
+        if c >= 32 && c <= 126 {
+            buf[n] = c
+        } else {
+            buf[n] = 46
+        }
+        n += 1
+    }
+    return buf[0..n].as_str()
+}
+
+func diffReportStream(label: str, a: []u8, totalA: usize, b: []u8, totalB: usize) uses /io/stderr:wo {
+    var limit = a.len
+    if b.len < limit {
+        limit = b.len
+    }
+    var first: usize = limit
+    for i in 0..limit {
+        if a[i] != b[i] {
+            first = i
+            break
+        }
+    }
+    var pA: [64]u8
+    var pB: [64]u8
+    if first < limit {
+        eprintln("diff-opt: {} differs at byte {} (direct={}B, mir={}B)", label, first, totalA, totalB)
+        eprintln("  direct: \"{}\"", diffPreview(a, first, pA[..]))
+        eprintln("  mir:    \"{}\"", diffPreview(b, first, pB[..]))
+    } else {
+        eprintln("diff-opt: {} length differs (direct={}B, mir={}B)", label, totalA, totalB)
+        if a.len > limit {
+            eprintln("  direct tail: \"{}\"", diffPreview(a, limit, pA[..]))
+        }
+        if b.len > limit {
+            eprintln("  mir tail:    \"{}\"", diffPreview(b, limit, pB[..]))
+        }
+    }
+}
+
+func diffRunOne(bin: str, args: []str, outPath: str, errPath: str, exitCode: &mut i32) -> bool uses /fs:rw, /proc:exec, /clock:ro, /io/stderr:wo {
+    var emptyEnv: [0]str
+    let spawned = proc.start(bin, args, emptyEnv[..], "", "", outPath, errPath)
+    if spawned.err != 0 {
+        eprintln("diff-opt: failed to run {} (err={})", bin, spawned.err)
+        return false
+    }
+    var done = false
+    let deadline = clock.mono_ns() + 60000000000u64
+    while !done {
+        let w = proc.wait_nb(spawned.val, exitCode)
+        if w.err != 0 {
+            eprintln("diff-opt: wait failed for {} (err={})", bin, w.err)
+            return false
+        }
+        if w.val {
+            done = true
+        } else {
+            if clock.mono_ns() >= deadline {
+                let _k = proc.kill(spawned.val, 9)
+                eprintln("diff-opt: timed out running {}", bin)
+                return false
+            }
+            clock.sleep_ms(1)
+        }
+    }
+    return true
+}
+
+func runDiffOpt(sources: []str, args: []str) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var exeBuf: [4096]u8
+    var selfExe = os.self_exe(exeBuf[..])
+    if selfExe == "" {
+        selfExe = os.argv(0)
+    }
+    var tmpDir = "/tmp"
+    if os.windows() {
+        tmpDir = os.env("TEMP") ?? "."
+    }
+    var pidBuf: [24]u8
+    var nsBuf: [24]u8
+    let prefix = join(join(tmpDir, "/kuda-diffopt-", diffU64Text(os.pid() as u64, pidBuf[..])), "-", diffU64Text(clock.mono_ns(), nsBuf[..]))
+    let directBin = join(prefix, "-direct", "")
+    let mirBin = join(prefix, "-mir", "")
+    let outA = join(prefix, "-a.out", "")
+    let errA = join(prefix, "-a.err", "")
+    let outB = join(prefix, "-b.out", "")
+    let errB = join(prefix, "-b.err", "")
+    defer fs.unlink(directBin)
+    defer fs.unlink(mirBin)
+    defer fs.unlink(outA)
+    defer fs.unlink(errA)
+    defer fs.unlink(outB)
+    defer fs.unlink(errB)
+
+    var directArgs: [520]str
+    var da: usize = 0
+    directArgs[da] = "build"
+    da += 1
+    directArgs[da] = "--direct"
+    da += 1
+    directArgs[da] = "--no-cache"
+    da += 1
+    directArgs[da] = "-o"
+    da += 1
+    directArgs[da] = directBin
+    da += 1
+    for i in 0..sources.len {
+        directArgs[da] = sources[i]
+        da += 1
+    }
+    var buildLen: usize = 0
+    let db = proc.run(selfExe, directArgs[0..da], b"", diffBuildOut[..], &mut buildLen, 120000)
+    if db.err != 0 || db.val != 0 {
+        eprintln("diff-opt: --direct build failed (exit={}, err={}):\n{}", db.val, db.err, diffBuildOut[0..buildLen].as_str())
+        return 1
+    }
+
+    var mirArgs: [520]str
+    var ma: usize = 0
+    mirArgs[ma] = "build"
+    ma += 1
+    mirArgs[ma] = "--no-cache"
+    ma += 1
+    mirArgs[ma] = "-o"
+    ma += 1
+    mirArgs[ma] = mirBin
+    ma += 1
+    for i in 0..sources.len {
+        mirArgs[ma] = sources[i]
+        ma += 1
+    }
+    buildLen = 0
+    let mb = proc.run(selfExe, mirArgs[0..ma], b"", diffBuildOut[..], &mut buildLen, 120000)
+    if mb.err != 0 || mb.val != 0 {
+        eprintln("diff-opt: MIR build failed (exit={}, err={}):\n{}", mb.val, mb.err, diffBuildOut[0..buildLen].as_str())
+        return 1
+    }
+
+    var exitA: i32 = 0
+    var exitB: i32 = 0
+    if !diffRunOne(directBin, args, outA, errA, &mut exitA) {
+        return 1
+    }
+    if !diffRunOne(mirBin, args, outB, errB, &mut exitB) {
+        return 1
+    }
+    var gotOutA: usize = 0
+    var gotErrA: usize = 0
+    var gotOutB: usize = 0
+    var gotErrB: usize = 0
+    let totalOutA = diffReadFile(outA, diffOutA[..], &mut gotOutA)
+    let totalErrA = diffReadFile(errA, diffErrA[..], &mut gotErrA)
+    let totalOutB = diffReadFile(outB, diffOutB[..], &mut gotOutB)
+    let totalErrB = diffReadFile(errB, diffErrB[..], &mut gotErrB)
+
+    var sameOut = totalOutA == totalOutB && gotOutA == gotOutB
+    if sameOut {
+        for i in 0..gotOutA {
+            if diffOutA[i] != diffOutB[i] {
+                sameOut = false
+                break
+            }
+        }
+    }
+    var sameErr = totalErrA == totalErrB && gotErrA == gotErrB
+    if sameErr {
+        for i in 0..gotErrA {
+            if diffErrA[i] != diffErrB[i] {
+                sameErr = false
+                break
+            }
+        }
+    }
+    if exitA == exitB && sameOut && sameErr {
+        println("diff-opt: PASS (exit={}, stdout={}B, stderr={}B)", exitA, totalOutA, totalErrA)
+        return 0
+    }
+    eprintln("diff-opt: FAIL")
+    if exitA != exitB {
+        eprintln("diff-opt: exit code differs (direct={}, mir={})", exitA, exitB)
+    }
+    if !sameOut {
+        diffReportStream("stdout", diffOutA[0..gotOutA], totalOutA, diffOutB[0..gotOutB], totalOutB)
+    }
+    if !sameErr {
+        diffReportStream("stderr", diffErrA[0..gotErrA], totalErrA, diffErrB[0..gotErrB], totalErrB)
+    }
+    return 1
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro {
     choosePlatform(os.arm64(), os.darwin(), os.windows())
+    adviseCompilerTables()
     if os.windows() {
         forwardSlashes()
     }
@@ -1503,9 +1770,24 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
     var outputAt: usize = 0
     var source: [512]str
     var n: usize = 0
+    var timing = false
+    var diffOpt = false
+    var diffArgs: [256]str
+    var diffArgCount: usize = 0
     ringAsked()
     while arg < argc {
         let s = os.argv(arg)
+        if s == "--" && diffOpt {
+            let firstArg = arg + 1
+            if argc - firstArg > diffArgs.len {
+                problem("too many arguments")
+            }
+            for j in firstArg..argc {
+                diffArgs[diffArgCount] = os.argv(j)
+                diffArgCount += 1
+            }
+            break
+        }
         if s == "-o" {
             arg += 1
             if arg == argc {
@@ -1565,6 +1847,10 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
             if !mirOption("--mir=off") {
                 return 2
             }
+        } else if s == "--time" {
+            timing = true
+        } else if s == "--diff-opt" {
+            diffOpt = true
         } else if s.starts_with("--mir") {
             if !mirOption(s) {
                 return 2
@@ -1607,6 +1893,13 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
         }
         arg += 1
     }
+    if diffOpt {
+        if n == 0 {
+            eprintln("kuda: --diff-opt needs a source file or a directory")
+            return usageOf(cmd)
+        }
+        return runDiffOpt(source[0..n], diffArgs[0..diffArgCount])
+    }
     if outputPath == "" {
         eprintln("kuda: a build needs -o <output>")
         return usageOf(cmd)
@@ -1629,6 +1922,14 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
     if !staleSidesReady(outputPath, sealing, facting) {
         return 1
     }
+    var tStart: u64 = 0
+    var tBundle: u64 = 0
+    var tLoad: u64 = 0
+    var tCheck: u64 = 0
+    var tCodegen: u64 = 0
+    if timing {
+        tStart = clock.mono_ns()
+    }
     if !bundle {
         embeddedLibrary()
     } else {
@@ -1637,6 +1938,9 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
     unpackRuntime()
     if taping {
         unpack("--tape")
+    }
+    if timing {
+        tBundle = clock.mono_ns()
     }
     if !beginProject(source[0]) {
         return 2
@@ -1649,12 +1953,18 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
             directory(path)
         }
     }
+    if timing {
+        tLoad = clock.mono_ns()
+    }
     if !finishProject() {
         return 2
     }
     emitAssets()
     if !outputApart(outputPath, outputAt) {
         return 1
+    }
+    if timing {
+        tCheck = clock.mono_ns()
     }
     let cachedSize = cacheLookup()
     if cachedSize != 0 {
@@ -1663,6 +1973,10 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
         }
         if !removeStaleSides(outputPath, sealing, facting) {
             return 1
+        }
+        if timing {
+            let tEnd = clock.mono_ns()
+            eprintln("kuda time: bundle={}ms load={}ms check={}ms codegen=0ms emit={}ms total={}ms", (tBundle - tStart) / 1000000, (tLoad - tBundle) / 1000000, (tCheck - tLoad) / 1000000, (tEnd - tCheck) / 1000000, (tEnd - tStart) / 1000000)
         }
         return 0
     }
@@ -1678,6 +1992,9 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
     }
     if facting {
         factsJson("")
+    }
+    if timing {
+        tCodegen = clock.mono_ns()
     }
     if !stageFile(outputPath, image[0..pc], ProgramMode) {
         return 1
@@ -1699,5 +2016,9 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
     }
     ringNote()
     cacheStore(image[0..pc])
+    if timing {
+        let tEnd = clock.mono_ns()
+        eprintln("kuda time: bundle={}ms load={}ms check={}ms codegen={}ms emit={}ms total={}ms", (tBundle - tStart) / 1000000, (tLoad - tBundle) / 1000000, (tCheck - tLoad) / 1000000, (tCodegen - tCheck) / 1000000, (tEnd - tCodegen) / 1000000, (tEnd - tStart) / 1000000)
+    }
     return 0
 }
