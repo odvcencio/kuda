@@ -30,6 +30,30 @@ On amd64, `-O2` can pack independent `f32` operations in `for i in 0..4` and `fo
 
 The second command **runs your program** once on Linux with `README.md` as its argument, then rebuilds it using the measured counts. Choose a representative input that is safe to run. The training program can write files or perform other operations just as it would when run by hand. See [how to use measured counts](../kudac/standalone/README.md#use-measured-counts).
 
+### Pack float streams into records
+
+This loop writes three coordinates and a homogeneous coordinate for each point.
+
+```kuda
+var x: [8]f32
+var y: [8]f32
+var z: [8]f32
+var points: [8][4]f32
+
+func pack() {
+    for i in 0..8 {
+        points[i][0] = x[i]
+        points[i][1] = y[i]
+        points[i][2] = z[i]
+        points[i][3] = 1.0
+    }
+}
+```
+
+On amd64, `-O2` can transpose the inputs in registers and write four consecutive fields with one store. For eight iterations with AVX2, it can combine two groups of four fields into a 32-byte store. The compiler looks for 4, 8, 12 or 16 consecutive fields starting at the first field. Each value must come from a matching lane or a literal. The loop stays scalar if the compiler cannot rule out overlap, if a bounds check remains inside it or if the required registers are busy.
+
+AVX2 builds align nonempty global arrays whose byte size is divisible by 32 to a 32-byte boundary. This can add up to 16 bytes of space before an array. Element sizes and record layouts stay the same.
+
 ## Build for another platform
 
 ```sh

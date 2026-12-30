@@ -1,0 +1,282 @@
+pkg main
+
+// Match stores of four consecutive f32 fields per record, from independent
+// streams or literal padding. This pass runs after allocation. It never
+// removes a check, synthesizes a padding word or writes beyond a field.
+struct MirInterleave {
+    base: usize,
+    index: usize,
+    stride: usize,
+    fields: usize,
+    sources: [16]usize,
+}
+
+// Bound a byte offset produced by indexing a fixed array. Require a
+// constant bound checked on every path to the loop. Restrict all spans
+// to the low 2 GiB so no address computation or displacement can wrap.
+const MirSpanLimit: usize = 0x80000000
+
+func mirOffsetLimit(i: usize, h: usize) -> usize {
+    if i == 0 {
+        return 0
+    }
+    let op = insts[i].op
+    let k = insts[i].b
+    guard insts[i].block != h && insts[i].ty == U64 && (op == MShl || op == MMul) && insts[k].op == MConst else {
+        return MirSpanLimit
+    }
+    var scale = insts[k].n
+    if op == MShl {
+        scale = 1 << (scale & 63)
+    }
+    guard scale > 0 && scale < MirSpanLimit else {
+        return MirSpanLimit
+    }
+    let x = insts[i].a
+    var use = mirFirstUse[x]
+    while use != 0 {
+        let c = mirUseList[use].inst
+        let length = insts[c].b
+        if insts[c].op == MCheck && insts[c].s == IndexFault && insts[c].a == x && insts[c].block != h && insts[length].op == MConst && mirOver(insts[c].block, h) {
+            let n = insts[length].n
+            if n > 0 && n < MirSpanLimit {
+                return (n - 1) * scale
+            }
+        }
+        use = mirUseList[use].next
+    }
+    return MirSpanLimit
+}
+
+func mirStreamSpan(ptr: usize, offset: usize, length: usize, h: usize) -> MirMemSpan {
+    var base = ptr
+    var lo = offset
+    var size = length
+    guard lo < MirSpanLimit && size < MirSpanLimit && insts[base].block != h else {
+        return MirMemSpan.{  }
+    }
+    if insts[base].op == MAddr {
+        guard insts[base].s == 0 && insts[base].n < MirSpanLimit else {
+            return MirMemSpan.{  }
+        }
+        lo += insts[base].n
+        size += mirOffsetLimit(insts[base].b, h)
+        base = insts[base].a
+    }
+    guard (insts[base].op == MGlobal || insts[base].op == MFrame) && insts[base].n < MirSpanLimit && insts[base].n + lo + size <= MirSpanLimit else {
+        return MirMemSpan.{  }
+    }
+    return mirSpanOf(base, 0, lo, size)
+}
+
+func mirSeparateStreams(plan: &MirInterleave, h: usize, lanes: usize) -> bool {
+    let size = (lanes - 1) * plan.stride + plan.fields * 4
+    let out = mirStreamSpan(plan.base, 0, size + mirOffsetLimit(plan.index, h), h)
+    guard out.kind != 0 else {
+        return false
+    }
+    for k in 0..plan.fields {
+        let i = plan.sources[k]
+        if insts[i].op == MLoad {
+            let src = mirStreamSpan(insts[i].a, insts[i].n, lanes * 4, h)
+            if src.kind == 0 || (src.kind == out.kind && src.lo < out.hi && out.lo < src.hi) {
+                return false
+            }
+        }
+    }
+    // xmm0..2 are scratch. A pair of tiles uses registers 0..9. Reject
+    // loops with live scalar values in the rest of that range.
+    let entry = mirBlockFrom[h]
+    for i in 1..instCount + 1 {
+        if (mirFpReg[i] >= 4 && mirFpReg[i] <= 10) && mirBirth[i] <= entry && mirDeath[i] > entry {
+            return false
+        }
+    }
+    return true
+}
+
+func mirInterleaveBody(h: usize, phi: usize, step: usize, lanes: usize, plan: &mut MirInterleave) -> bool {
+    var i = insts[phi].next
+    var scaled = blocks[h].first
+    if scaled == phi {
+        // Power-of-two record stride.
+        scaled = i
+        guard insts[i].op == MShl && insts[i].a == phi && insts[i].ty == U64 && insts[insts[i].b].op == MConst && mirPackedLocal(i, h) else {
+            return false
+        }
+        plan.stride = 1 << (insts[insts[i].b].n & 63)
+        i = insts[i].next
+    } else {
+        // Strength reduction produces a second induction variable for
+        // other strides. Its zero start and back edge are checked above.
+        let inc = insts[step].next
+        let amount = insts[inc].b
+        guard insts[amount].op == MConst else {
+            return false
+        }
+        plan.stride = insts[amount].n
+    }
+    guard plan.stride >= 16 && plan.stride < MirSpanLimit / lanes else {
+        return false
+    }
+    var address: usize
+    if insts[i].op == MAddr {
+        guard insts[i].b == scaled && insts[i].s == 0 && insts[i].n == 0 && mirPackedLocal(i, h) else {
+            return false
+        }
+        address = i
+        plan.base = insts[i].a
+        i = insts[i].next
+    }
+    var hasLoad = false
+    while i != step {
+        var src: usize
+        if insts[i].op == MLoad {
+            guard insts[i].ty == F32 && insts[i].b == phi && insts[i].s == 2 && mirUseCount[i] == 1 else {
+                return false
+            }
+            hasLoad = true
+            src = i
+            i = insts[i].next
+        }
+        guard insts[i].op == MStore && insts[i].ty == F32 && insts[i].s == 0 && plan.fields < plan.sources.len && insts[i].n == plan.fields * 4 else {
+            return false
+        }
+        if address == 0 {
+            if plan.fields == 0 {
+                plan.base = insts[i].a
+            }
+            guard insts[i].a == plan.base && insts[i].b == scaled else {
+                return false
+            }
+        } else {
+            if plan.fields == 0 {
+                plan.index = insts[i].b
+            }
+            guard insts[i].a == address && insts[i].b == plan.index else {
+                return false
+            }
+        }
+        if src == 0 {
+            src = insts[i].c
+            guard insts[src].op == MConst && insts[src].ty == F32 else {
+                return false
+            }
+        } else if src != insts[i].c {
+            return false
+        }
+        plan.sources[plan.fields] = src
+        plan.fields += 1
+        i = insts[i].next
+    }
+    return hasLoad && plan.fields % 4 == 0 && plan.fields * 4 <= plan.stride && mirSeparateStreams(plan, h, lanes)
+}
+
+// Pair adjacent columns, then select the low and high pairs from each.
+// The AVX form transposes two independent 4x4 tiles in the same registers.
+func mirTransposePair(wide: bool, dst: usize, lhs: usize, rhs: usize, op: usize) {
+    if wide {
+        mirVexReg(1, 4, op, dst, lhs, rhs)
+    } else {
+        if dst != lhs {
+            mirXmmReg(0, 0x0f, 0x28, dst, lhs) // movaps
+        }
+        mirXmmReg(0, 0x0f, op, dst, rhs)
+    }
+}
+
+func mirTransposeTile(wide: bool, base: usize) {
+    mirTransposePair(wide, base + 4, base, base + 1, 0x14) // unpcklps
+    mirTransposePair(wide, base, base, base + 1, 0x15) // unpckhps
+    mirTransposePair(wide, base + 1, base + 2, base + 3, 0x14)
+    mirTransposePair(wide, base + 2, base + 2, base + 3, 0x15)
+    mirTransposePair(wide, base + 3, base + 4, base + 1, 0xc6) // shufps
+    byte(0x44)
+    mirTransposePair(wide, base + 4, base + 4, base + 1, 0xc6)
+    byte(0xee)
+    mirTransposePair(wide, base + 1, base, base + 2, 0xc6)
+    byte(0x44)
+    mirTransposePair(wide, base, base, base + 2, 0xc6)
+    byte(0xee)
+}
+
+func mirTransposeInput(src: usize, reg: usize, start: usize, wide: bool) {
+    if insts[src].op == MLoad {
+        let m = mirBaseOf(insts[src].a, insts[src].n + start * 4, 0)
+        if wide {
+            mirYmmMemory(0x10, reg, m)
+        } else {
+            memory(0x0f10, reg, false, m)
+        }
+    } else if insts[src].n == 0 {
+        mirTransposePair(wide, reg, reg, reg, 0x57) // xorps
+    } else if wide {
+        mirYmmSplat(src, reg)
+    } else {
+        mirFpFetch(reg, src)
+        mirPackedSplat(reg)
+    }
+}
+
+func mirInterleaveOut(plan: &MirInterleave, lanes: usize, wide: bool) {
+    // rdx holds the first record. Address materialization and broadcast
+    // use rax as scratch, leaving the output pointer intact.
+    mirFetch(2, plan.base)
+    if plan.index != 0 {
+        arith(0, 2, mirIn(plan.index), true)
+    }
+    // The shuffle order in mirTransposeTile leaves rows in these registers.
+    let rows: [4]usize = [3, 4, 1, 0]
+    var start: usize
+    while start < lanes {
+        var col: usize
+        while col < plan.fields / 4 {
+            for r in 0..4 {
+                mirTransposeInput(plan.sources[col * 4 + r], r, start, wide)
+            }
+            mirTransposeTile(wide, 0)
+            if wide && col + 1 < plan.fields / 4 {
+                for r in 0..4 {
+                    mirTransposeInput(plan.sources[col * 4 + 4 + r], 5 + r, 0, true)
+                }
+                mirTransposeTile(true, 5)
+                // Combine corresponding rows from the two tiles. Each
+                // vperm2f128 selects both low halves or both high halves.
+                for r in 0..4 {
+                    let reg = rows[r]
+                    let offset = r * plan.stride + col * 16
+                    mirVexReg(3, 5, 0x06, 2, reg, reg + 5)
+                    byte(0x20)
+                    mirYmmMemory(0x11, 2, inMemory(2, offset))
+                    mirVexReg(3, 5, 0x06, 2, reg, reg + 5)
+                    byte(0x31)
+                    mirYmmMemory(0x11, 2, inMemory(2, offset + 4 * plan.stride))
+                }
+                col += 2
+                continue
+            }
+            // SSE2, or a final unpaired group of four fields.
+            for r in 0..4 {
+                let reg = rows[r]
+                let offset = (start + r) * plan.stride + col * 16
+                let m = inMemory(2, offset)
+                if wide {
+                    mirVex(1, 0, reg, 0, false, false)
+                    byte(0x11) // vmovups m128, xmm
+                    memoryAddress(reg, m)
+                    mirVex(3, 5, reg, 0, false, false)
+                    byte(0x19) // vextractf128 m128, ymm, 1
+                    memoryAddress(reg, inMemory(2, offset + 4 * plan.stride))
+                    byte(1)
+                } else {
+                    memory(0x0f11, reg, false, m)
+                }
+            }
+            col += 1
+        }
+        if wide {
+            return
+        }
+        start += 4
+    }
+}
