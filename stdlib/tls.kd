@@ -167,6 +167,11 @@ struct Conn {
     peerCertSha256: [32]u8,
     peerCertNotAfter: i64,
     peerAuthenticated: bool,
+    // RFC 7301 ALPN (extension 0x0010).
+    alpnOffer: [64]u8,
+    alpnOfferLen: usize,
+    alpnSelected: [32]u8,
+    alpnSelectedLen: usize,
 }
 
 const (
@@ -407,6 +412,138 @@ func put16(w: &mut Writer, x: usize) {
     w.n += 2
 }
 
+// ── RFC 7301 ALPN (extension 0x0010) ─────────────────────────────────────────
+func validAlpnOffer(protocols: []u8) -> bool {
+    if protocols.len == 0 || protocols.len > 64 {
+        return false
+    }
+    var entryLen: usize = 0
+    for b in protocols {
+        if b == 44 {
+            if entryLen == 0 || entryLen > 32 {
+                return false
+            }
+            entryLen = 0
+        } else {
+            if b <= 0x20 || b >= 0x7f {
+                return false
+            }
+            entryLen += 1
+            if entryLen > 32 {
+                return false
+            }
+        }
+    }
+    return entryLen > 0 && entryLen <= 32
+}
+
+func alpnOfferContains(offer: []u8, proto: []u8) -> bool {
+    if proto.len == 0 {
+        return false
+    }
+    var start: usize = 0
+    var i: usize = 0
+    while i <= offer.len {
+        if i == offer.len || offer[i] == 44 {
+            if offer[start..i] == proto {
+                return true
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    return false
+}
+
+func clientAlpnListContains(list: []u8, proto: []u8) -> bool {
+    var at: usize = 0
+    while at < list.len {
+        let n = list[at] as usize
+        at += 1
+        if n == 0 || n > list.len - at {
+            return false
+        }
+        if list[at..at + n] == proto {
+            return true
+        }
+        at += n
+    }
+    return false
+}
+
+func selectServerAlpn(c: &mut Conn, client_list: []u8) {
+    c.alpnSelectedLen = 0
+    if c.alpnOfferLen == 0 || client_list.len == 0 {
+        return
+    }
+    let offer = c.alpnOffer[0..c.alpnOfferLen]
+    var start: usize = 0
+    var i: usize = 0
+    while i <= offer.len {
+        if i == offer.len || offer[i] == 44 {
+            let cand = offer[start..i]
+            if cand.len > 0 && cand.len <= c.alpnSelected.len && clientAlpnListContains(client_list, cand) {
+                for j in 0..cand.len {
+                    c.alpnSelected[j] = cand[j]
+                }
+                c.alpnSelectedLen = cand.len
+                return
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+func appendAlpnExtension(w: &mut Writer, offer: []u8) {
+    put16(w, 16)
+    let extLenPos = w.n
+    put16(w, 0)
+    let listLenPos = w.n
+    put16(w, 0)
+    var start: usize = 0
+    var i: usize = 0
+    while i <= offer.len {
+        if i == offer.len || offer[i] == 44 {
+            let entry = offer[start..i]
+            if entry.len > 0 {
+                w.b[w.n] = entry.len as u8
+                w.n += 1
+                put(w, entry)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    let listLen = w.n - listLenPos - 2
+    let extLen = w.n - extLenPos - 2
+    w.b[listLenPos] = (listLen >> 8) as u8
+    w.b[listLenPos + 1] = listLen as u8
+    w.b[extLenPos] = (extLen >> 8) as u8
+    w.b[extLenPos + 1] = extLen as u8
+}
+
+func saveAlpnOffer(c: &Conn, out: []mut u8) -> usize {
+    let n = c.alpnOfferLen
+    if n == 0 || n > out.len {
+        return 0
+    }
+    for i in 0..n {
+        out[i] = c.alpnOffer[i]
+    }
+    return n
+}
+
+func restoreAlpnOffer(c: &mut Conn, saved: []u8, n: usize) {
+    if n == 0 || n > c.alpnOffer.len {
+        return
+    }
+    for i in 0..n {
+        c.alpnOffer[i] = saved[i]
+    }
+    c.alpnOfferLen = n
+}
+
 func emitClientHello(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []u8, x25519Pk: []u8, hybridPk: []u8, allowFallback: bool) -> void ! TlsErr {
     for i in 0..host.len {
         c.host[i] = host[i]
@@ -467,6 +604,10 @@ func emitClientHello(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []
         put(&mut w, b"\x00\x33\x00\x26\x00\x24\x00\x1d\x00\x20")
         put(&mut w, x25519Pk)
     }
+    // application_layer_protocol_negotiation (RFC 7301, 0x0010)
+    if c.alpnOfferLen > 0 && c.alpnOfferLen <= c.alpnOffer.len {
+        appendAlpnExtension(&mut w, c.alpnOffer[0..c.alpnOfferLen])
+    }
     let n = w.n - extensions - 2
     w.b[extensions] = (n >> 8) as u8
     w.b[extensions + 1] = n as u8
@@ -484,7 +625,11 @@ func emitClientHello(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []
 // `random` and `private` are 32 fresh random bytes each. `now` is in seconds
 // since 1970. Use StartHybrid or Connect for post-quantum X25519MLKEM768.
 func Start(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []u8, private: []u8) -> void ! TlsErr {
+    var alpnSaved: [64]u8
+    let alpnSavedLen = saveAlpnOffer(c, alpnSaved[..])
     Clear(c)
+    restoreAlpnOffer(c, alpnSaved[..], alpnSavedLen)
+    wipe(alpnSaved[..])
     c.phase = Phase.Failed
     if !x509.ValidHost(host) {
         fail TlsErr.Host
@@ -515,7 +660,11 @@ func Start(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []u8, privat
 // fails closed with TlsErr.KeyShare. All four seed slices must be 32 fresh
 // random bytes each.
 func StartHybrid(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []u8, x25519Sk: []u8, mlkemD: []u8, mlkemZ: []u8, allowFallback: bool) -> void ! TlsErr {
+    var alpnSaved: [64]u8
+    let alpnSavedLen = saveAlpnOffer(c, alpnSaved[..])
     Clear(c)
+    restoreAlpnOffer(c, alpnSaved[..], alpnSavedLen)
+    wipe(alpnSaved[..])
     c.phase = Phase.Failed
     if !x509.ValidHost(host) {
         fail TlsErr.Host
@@ -558,6 +707,8 @@ func Clear(c: &mut Conn) {
     wipe(c.peerCn[..])
     wipe(c.peerIssuerCn[..])
     wipe(c.peerCertSha256[..])
+    wipe(c.alpnOffer[..])
+    wipe(c.alpnSelected[..])
     c.phase = Phase.Idle
     c.hybridOffered = false
     c.requireHybrid = false
@@ -581,6 +732,8 @@ func Clear(c: &mut Conn) {
     c.peerIssuerCnLen = 0
     c.peerCertNotAfter = 0
     c.peerAuthenticated = false
+    c.alpnOfferLen = 0
+    c.alpnSelectedLen = 0
     c.keyKind = x509.KeyKind.Other
 }
 
@@ -731,6 +884,7 @@ func encryptedExtensions(c: &mut Conn, body: []u8) -> void ! TlsErr {
     done(&r)?
     var name = false
     var groups = false
+    var alpn = false
     while list.at < list.data.len {
         let kind = number(&mut list, 2)?
         let value = field(&mut list, 2)?
@@ -747,6 +901,26 @@ func encryptedExtensions(c: &mut Conn, body: []u8) -> void ! TlsErr {
             if all.len == 0 || all.len % 2 != 0 {
                 fail TlsErr.Message
             }
+        } else if kind == 16 && !alpn && c.alpnOfferLen > 0 {
+            alpn = true
+            var a = reader(value)
+            let plist = field(&mut a, 2)?
+            done(&a)?
+            if plist.len == 0 {
+                fail TlsErr.Extension
+            }
+            var p = reader(plist)
+            let proto = field(&mut p, 1)?
+            if p.at != p.data.len || proto.len == 0 || proto.len > c.alpnSelected.len {
+                fail TlsErr.Extension
+            }
+            if !alpnOfferContains(c.alpnOffer[0..c.alpnOfferLen], proto) {
+                fail TlsErr.Extension
+            }
+            for i in 0..proto.len {
+                c.alpnSelected[i] = proto[i]
+            }
+            c.alpnSelectedLen = proto.len
         } else {
             fail TlsErr.Extension
         }
@@ -1367,6 +1541,36 @@ func IsMutualTls(c: &Conn) -> bool {
     return c.peerAuthenticated && c.phase == Phase.Open
 }
 
+// OfferAlpn configures RFC 7301 ALPN protocols (comma-separated, e.g.
+// b"h2,http/1.1" or b"h2") for either client or server handshakes.
+// Rejects empty/invalid entries, whitespace, control/non-ASCII bytes,
+// single entries > 32 bytes, or total length > 64 bytes.
+func OfferAlpn(c: &mut Conn, protocols: []u8) -> bool {
+    if c.phase != Phase.Idle && c.phase != Phase.Closed && c.phase != Phase.Failed {
+        return false
+    }
+    if !validAlpnOffer(protocols) {
+        return false
+    }
+    wipe(c.alpnOffer[..])
+    wipe(c.alpnSelected[..])
+    for i in 0..protocols.len {
+        c.alpnOffer[i] = protocols[i]
+    }
+    c.alpnOfferLen = protocols.len
+    c.alpnSelectedLen = 0
+    return true
+}
+
+// NegotiatedAlpn returns the RFC 7301 ALPN protocol selected during the
+// handshake, or b"" when no ALPN protocol was negotiated.
+func NegotiatedAlpn(c: &Conn) -> []u8 {
+    if c.alpnSelectedLen == 0 || c.alpnSelectedLen > c.alpnSelected.len {
+        return b""
+    }
+    return c.alpnSelected[0..c.alpnSelectedLen]
+}
+
 // ── Sockets ──────────────────────────────────────────────────────────────────
 // Fill `out` from the OS CSPRNG (getrandom on Linux, getentropy on macOS).
 func Random(out: []mut u8) -> void ! TlsErr uses /rand:ro {
@@ -1539,7 +1743,7 @@ func ConnectHybrid(c: &mut Conn, fd: i32, host: []u8, roots: []u8, ms: u32) -> v
 
 func shakeMtlsLocal(c: &mut Conn, fd: i32, host: []u8, roots: []u8, client_cert_der: []u8, client_priv_p256: []u8, until: u64, allowFallback: bool) -> void ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /clock:ro, /rand:ro {
     // Forget the last peer before anything can fail.
-    Clear(c)
+    clearKeepAlpn(c)
     c.phase = Phase.Failed
     if client_cert_der.len == 0 || client_cert_der.len > 3800 {
         fail TlsErr.TooLarge
@@ -1569,7 +1773,7 @@ func shakeMtlsLocal(c: &mut Conn, fd: i32, host: []u8, roots: []u8, client_cert_
 func shakeMtlsBegin(c: &mut Conn, fd: i32, host: []u8, roots: []u8, client_cert_der: []u8, mut cv_digest32_out: []mut u8, mut need_sig: &mut bool, until: u64, allowFallback: bool) -> void ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /clock:ro, /rand:ro {
     *need_sig = false
     // Forget the last peer before anything can fail.
-    Clear(c)
+    clearKeepAlpn(c)
     c.phase = Phase.Failed
     if client_cert_der.len == 0 || client_cert_der.len > 3800 {
         fail TlsErr.TooLarge
@@ -1781,8 +1985,16 @@ func put24(mut dst: []mut u8, pos: usize, x: usize) {
     dst[pos + 2] = x as u8
 }
 
-func serverStartHandshakeCore(c: &mut Conn, client_hello_rec: []u8, server_random: []u8, x25519_sk: []u8, kem_entropy32: []u8, cert_der: []u8, require_mtls: bool, client_roots: []u8, now: i64, mut cv_digest32_out: []mut u8) -> void ! TlsErr {
+func clearKeepAlpn(c: &mut Conn) {
+    var alpnSaved: [64]u8
+    let alpnSavedLen = saveAlpnOffer(c, alpnSaved[..])
     Clear(c)
+    restoreAlpnOffer(c, alpnSaved[..], alpnSavedLen)
+    wipe(alpnSaved[..])
+}
+
+func serverStartHandshakeCore(c: &mut Conn, client_hello_rec: []u8, server_random: []u8, x25519_sk: []u8, kem_entropy32: []u8, cert_der: []u8, require_mtls: bool, client_roots: []u8, now: i64, mut cv_digest32_out: []mut u8) -> void ! TlsErr {
+    clearKeepAlpn(c)
     c.phase = Phase.Failed
     if server_random.len != 32 || x25519_sk.len != 32 || kem_entropy32.len != 32 {
         fail TlsErr.Random
@@ -1855,6 +2067,8 @@ func serverStartHandshakeCore(c: &mut Conn, client_hello_rec: []u8, server_rando
     var exts = reader(field(&mut r, 2)?)
     done(&r)?
     var has_tls13 = false
+    var has_alpn = false
+    var client_alpn_list: []u8 = b""
     var hybrid_pk: []u8 = b""
     var x25519_pk: []u8 = b""
     while exts.at < exts.data.len {
@@ -1885,6 +2099,24 @@ func serverStartHandshakeCore(c: &mut Conn, client_hello_rec: []u8, server_rando
                     x25519_pk = share
                 }
             }
+        } else if kind == 16 {
+            if has_alpn {
+                fail TlsErr.Extension
+            }
+            has_alpn = true
+            let plist = field(&mut e, 2)?
+            done(&e)?
+            if plist.len < 2 {
+                fail TlsErr.Message
+            }
+            var ap = reader(plist)
+            while ap.at < ap.data.len {
+                let proto = field(&mut ap, 1)?
+                if proto.len == 0 {
+                    fail TlsErr.Message
+                }
+            }
+            client_alpn_list = plist
         }
     }
     if !has_tls13 {
@@ -1951,10 +2183,51 @@ func serverStartHandshakeCore(c: &mut Conn, client_hello_rec: []u8, server_rando
     }
     setKeys(&mut c.writing, c.server[..])?
     setKeys(&mut c.reading, c.client[..])?
-    // EncryptedExtensions (empty list).
-    let ee_msg = b"\x08\x00\x00\x02\x00\x00"
-    queue(c, HANDSHAKE, ee_msg)?
-    crypto.Sha256Update(&mut c.transcript, ee_msg)
+    // Select highest-priority server ALPN protocol matching client's list.
+    if has_alpn && c.alpnOfferLen > 0 {
+        selectServerAlpn(c, client_alpn_list)
+        if c.alpnSelectedLen == 0 {
+            // RFC 7301 Section 3.2: no common protocol -> fatal no_application_protocol (120).
+            let qr = queue(c, ALERT, b"\x02\x78")
+            clearKeys(&mut c.writing)
+            clearKeys(&mut c.reading)
+            wipe(c.handshake[..])
+            wipe(c.client[..])
+            wipe(c.server[..])
+            qr?
+            fail TlsErr.Alert(120)
+        }
+    }
+    // EncryptedExtensions (optionally carrying selected ALPN 0x0010).
+    if c.alpnSelectedLen > 0 {
+        var ee: [80]u8
+        let proto_len = c.alpnSelectedLen
+        let list_len = 1 + proto_len
+        let ext_val_len = 2 + list_len
+        let exts_len = 4 + ext_val_len
+        let body_len = 2 + exts_len
+        ee[0] = 8
+        put24(ee[..], 1, body_len)
+        ee[4] = (exts_len >> 8) as u8
+        ee[5] = exts_len as u8
+        ee[6] = 0
+        ee[7] = 16
+        ee[8] = (ext_val_len >> 8) as u8
+        ee[9] = ext_val_len as u8
+        ee[10] = (list_len >> 8) as u8
+        ee[11] = list_len as u8
+        ee[12] = proto_len as u8
+        for i in 0..proto_len {
+            ee[13 + i] = c.alpnSelected[i]
+        }
+        let ee_total = 4 + body_len
+        queue(c, HANDSHAKE, ee[0..ee_total])?
+        crypto.Sha256Update(&mut c.transcript, ee[0..ee_total])
+    } else {
+        let ee_msg = b"\x08\x00\x00\x02\x00\x00"
+        queue(c, HANDSHAKE, ee_msg)?
+        crypto.Sha256Update(&mut c.transcript, ee_msg)
+    }
     // Optional RFC 8446 CertificateRequest before server Certificate.
     if require_mtls {
         // type=13, len=15, ctx_len=0, exts_len=12, sig_algs(0x000d) len=8, list_len=6:
@@ -2345,7 +2618,7 @@ func readFullRecord(fd: i32, mut buf: []mut u8, until: u64) -> usize ! (TlsErr |
 // signing into `cv_digest32_out`.
 func AcceptBegin(c: &mut Conn, fd: i32, cert_der: []u8, mut cv_digest32_out: []mut u8, ms: u32) -> void ! (TlsErr | Errno) uses /net:rw, /clock:ro, /rand:ro {
     // Forget the last peer before anything can fail.
-    Clear(c)
+    clearKeepAlpn(c)
     c.phase = Phase.Failed
     c.timeout = ms
     let until = clock.mono_ns() + (ms as u64) * 1000000
@@ -2356,6 +2629,13 @@ func AcceptBegin(c: &mut Conn, fd: i32, cert_der: []u8, mut cv_digest32_out: []m
     let res = ServerStartHandshake(c, rec_buf[0..rec_len], seed[0..32], seed[32..64], seed[64..96], cert_der, cv_digest32_out)
     wipe(seed[..])
     if res.err != 0 {
+        let send_no_alpn = match res {
+            TlsErr.Alert(code) => code == 120,
+            _ => false,
+        }
+        if send_no_alpn && c.queued != 0 {
+            let _ = flush(c, fd, clock.mono_ns() + 1000000000)
+        }
         Clear(c)
         c.phase = Phase.Failed
         res?
@@ -2429,7 +2709,7 @@ func Accept(c: &mut Conn, fd: i32, cert_der: []u8, priv_p256: []u8, ms: u32) -> 
 // digest into `cv_digest32_out` for local or keyless signing.
 func AcceptMtlsBegin(c: &mut Conn, fd: i32, cert_der: []u8, client_roots: []u8, mut cv_digest32_out: []mut u8, ms: u32) -> void ! (TlsErr | Errno) uses /net:rw, /clock:ro, /rand:ro {
     // Forget the last peer before anything can fail.
-    Clear(c)
+    clearKeepAlpn(c)
     c.phase = Phase.Failed
     c.timeout = ms
     let until = clock.mono_ns() + (ms as u64) * 1000000
@@ -2441,6 +2721,13 @@ func AcceptMtlsBegin(c: &mut Conn, fd: i32, cert_der: []u8, client_roots: []u8, 
     let res = ServerStartHandshakeMtls(c, rec_buf[0..rec_len], seed[0..32], seed[32..64], seed[64..96], cert_der, client_roots, now, cv_digest32_out)
     wipe(seed[..])
     if res.err != 0 {
+        let send_no_alpn = match res {
+            TlsErr.Alert(code) => code == 120,
+            _ => false,
+        }
+        if send_no_alpn && c.queued != 0 {
+            let _ = flush(c, fd, clock.mono_ns() + 1000000000)
+        }
         Clear(c)
         c.phase = Phase.Failed
         res?

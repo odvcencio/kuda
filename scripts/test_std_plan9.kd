@@ -128,6 +128,7 @@ func testLegacyAndConstants() uses /io/stdout:wo {
     assert(plan9.P9_EINVAL == 22)
     assert(plan9.P9_EROFS == 30)
     assert(plan9.P9_ENOSYS == 38)
+    assert(plan9.P9_ELOOP == 40)
     assert(!plan9.P9ModeAllowsWrite(plan9.OpenMode.Read))
     assert(plan9.P9ModeAllowsWrite(plan9.OpenMode.Write))
     assert(plan9.P9ModeAllowsWrite(plan9.OpenMode.RdWr))
@@ -810,6 +811,198 @@ func testExportDir() -> !void uses /fs:rw, /io/stdout:wo {
     println("PASS ExportDir (RO+EROFS, traversal reject, statfs, mkdir, lcreate, read/write, readdir, unlinkat)")
 }
 
+func joinPath(mut dst: []mut u8, dir: str, suffix: []u8) -> str {
+    var n = appendBytes(dst, 0, dir.bytes())
+    n = appendBytes(dst, n, suffix)
+    return dst[0..n].as_str()
+}
+
+func testExportDirSymlinks() -> !void uses /fs:rw, /io/stdout:wo {
+    let pid = os.pid()
+    var root_buf: [128]u8
+    var out_buf: [128]u8
+    var rlink_buf: [128]u8
+    var rn = appendBytes(root_buf, 0, b"/tmp/kuda-plan9-symroot-")
+    rn = appendUint(root_buf, rn, pid)
+    let root = root_buf[0..rn].as_str()
+    var on = appendBytes(out_buf, 0, b"/tmp/kuda-plan9-symout-")
+    on = appendUint(out_buf, on, pid)
+    let outside = out_buf[0..on].as_str()
+    var ln = appendBytes(rlink_buf, 0, b"/tmp/kuda-plan9-symdirlink-")
+    ln = appendUint(rlink_buf, ln, pid)
+    let root_link = rlink_buf[0..ln].as_str()
+    var b_secret: [192]u8
+    var b_noexist: [192]u8
+    var b_plain: [192]u8
+    var b_link_file: [192]u8
+    var b_link_dir: [192]u8
+    var b_dangling: [192]u8
+    var b_long_link: [192]u8
+    var b_long_target: [256]u8
+    var b_swap_file: [192]u8
+    var b_swap_dir: [192]u8
+    var b_real_sub: [192]u8
+    var b_nested_sym: [192]u8
+    let secret_file = joinPath(b_secret, outside, b"/secret.txt")
+    let noexist_file = joinPath(b_noexist, outside, b"/must-not-exist.txt")
+    let plain_file = joinPath(b_plain, root, b"/plain.txt")
+    let link_file = joinPath(b_link_file, root, b"/link_file")
+    let link_dir = joinPath(b_link_dir, root, b"/link_dir")
+    let dangling = joinPath(b_dangling, root, b"/dangling")
+    let long_link = joinPath(b_long_link, root, b"/long_target_link")
+    let long_target = joinPath(b_long_target, outside, b"/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/secret.txt")
+    let swap_file = joinPath(b_swap_file, root, b"/swap_me.txt")
+    let swap_dir = joinPath(b_swap_dir, root, b"/swap_dir")
+    let real_sub = joinPath(b_real_sub, root, b"/real_sub")
+    let nested_sym = joinPath(b_nested_sym, root, b"/real_sub/nested_sym")
+    fs.mkdir_all(root)?
+    fs.mkdir_all(outside)?
+    fs.mkdir_all(swap_dir)?
+    fs.mkdir_all(real_sub)?
+    defer {
+        fs.unlink(nested_sym)
+        let _rsub = fs.rmdir(real_sub)
+        fs.unlink(swap_dir)
+        let _rswd = fs.rmdir(swap_dir)
+        fs.unlink(swap_file)
+        fs.unlink(long_link)
+        fs.unlink(dangling)
+        fs.unlink(link_dir)
+        fs.unlink(link_file)
+        fs.unlink(plain_file)
+        fs.unlink(noexist_file)
+        fs.unlink(secret_file)
+        fs.unlink(root_link)
+        let _rout = fs.rmdir(outside)
+        let _rr = fs.rmdir(root)
+    }
+    let _ws = fs.write_file(secret_file, b"TOP-SECRET")?
+    let _wp = fs.write_file(plain_file, b"plain-ok")?
+    let _wsw = fs.write_file(swap_file, b"initial")?
+    fs.symlink(secret_file, link_file)?
+    fs.symlink(outside, link_dir)?
+    fs.symlink(noexist_file, dangling)?
+    assert(long_target.len > 60)
+    fs.symlink(long_target, long_link)?
+    fs.symlink(secret_file, nested_sym)?
+    fs.symlink(root, root_link)?
+    var st: plan9.ExportDirState
+    plan9.ExportDirInit(&mut st)
+    var req: [4096]u8
+    var resp: [4096]u8
+    let tv = plan9.EncodeTversion(req, plan9.P9_NOTAG, 8192, plan9.P9_PROTO_9P2000L.bytes())?
+    let _rtv = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tv], resp)?
+    // Symlinked root_dir leaf rejected on TATTACH with P9_ELOOP.
+    let ta_bad = plan9.EncodeTattach(req, 1, 1, plan9.P9_NOFID, b"kuda", b"", 0)?
+    let rta_bad = plan9.ExportDirHandleFrame(root_link, false, &mut st, req[0..ta_bad], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rta_bad])? == plan9.P9_ELOOP)
+    // Attach real root dir.
+    let ta = plan9.EncodeTattach(req, 2, 1, plan9.P9_NOFID, b"kuda", b"", 0)?
+    let rta = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..ta], resp)?
+    assert(plan9.P9IsDir(plan9.DecodeRattach(resp[0..rta])?))
+    // Symlink to outside secret file: TWALK -> P9_ELOOP.
+    let s_lf: [1]str = ["link_file"]
+    let tw_lf = plan9.EncodeTwalk(req, 3, 1, 2, s_lf[..])?
+    let rtw_lf = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tw_lf], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtw_lf])? == plan9.P9_ELOOP)
+    // Confirm fid 2 was never inserted (cannot TREAD).
+    let tr_lf = plan9.EncodeTread(req, 4, 2, 0, 64)?
+    let rtr_lf = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tr_lf], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtr_lf])? == plan9.P9_EBADF)
+    // Symlink to outside dir: TWALK -> P9_ELOOP (both single and multi-segment).
+    let s_ld: [1]str = ["link_dir"]
+    let tw_ld = plan9.EncodeTwalk(req, 5, 1, 3, s_ld[..])?
+    let rtw_ld = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tw_ld], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtw_ld])? == plan9.P9_ELOOP)
+    let s_ld_sec: [2]str = ["link_dir", "secret.txt"]
+    let tw_lds = plan9.EncodeTwalk(req, 6, 1, 3, s_ld_sec[..])?
+    let rtw_lds = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tw_lds], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtw_lds])? == plan9.P9_ELOOP)
+    // Symlink with long target (> 60 bytes): TWALK -> P9_ELOOP.
+    let s_ll: [1]str = ["long_target_link"]
+    let tw_ll = plan9.EncodeTwalk(req, 7, 1, 4, s_ll[..])?
+    let rtw_ll = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tw_ll], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtw_ll])? == plan9.P9_ELOOP)
+    // Partial walk stops at nested symlink (nwqid == 1 for ["real_sub", "nested_sym"]).
+    let s_part: [2]str = ["real_sub", "nested_sym"]
+    let tw_part = plan9.EncodeTwalk(req, 8, 1, 5, s_part[..])?
+    let rtw_part = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tw_part], resp)?
+    assert(plan9.DecodeRwalk(resp[0..rtw_part])?.nwqid == 1)
+    // Dangling symlink: TWALK -> P9_ELOOP, TLCREATE -> P9_ELOOP, TMKDIR -> P9_ELOOP, outside file NOT created.
+    let s_dg: [1]str = ["dangling"]
+    let tw_dg = plan9.EncodeTwalk(req, 9, 1, 6, s_dg[..])?
+    let rtw_dg = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tw_dg], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtw_dg])? == plan9.P9_ELOOP)
+    let tlc_dg = plan9.EncodeTlcreate(req, 10, 1, b"dangling", plan9.P9_DOTL_RDWR, 0o644, 0)?
+    let rtlc_dg = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tlc_dg], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtlc_dg])? == plan9.P9_ELOOP)
+    assert(!fs.exists(noexist_file))
+    let tmk_dg = plan9.EncodeTmkdir(req, 11, 1, b"dangling", 0o755, 0)?
+    let rtmk_dg = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tmk_dg], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtmk_dg])? == plan9.P9_ELOOP)
+    assert(!fs.exists(noexist_file))
+    // TREADDIR omits all symlinks (link_file, link_dir, dangling, long_target_link).
+    let trd = plan9.EncodeTreaddir(req, 12, 1, 0, 1024)?
+    let rtrd = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..trd], resp)?
+    let ddata = plan9.DecodeRreaddir(resp[0..rtrd])?
+    var dpos: usize = 0
+    var seen_plain = false
+    while dpos < ddata.len {
+        let ent = plan9.ReadDirent(ddata, dpos, &mut dpos)?
+        let nm = plan9.DirentName(ddata, &ent).as_str()
+        assert(nm != "link_file" && nm != "link_dir" && nm != "dangling" && nm != "long_target_link")
+        if nm == "plain.txt" {
+            seen_plain = true
+        }
+    }
+    assert(seen_plain)
+    // Post-walk symlink swap on file: walk valid file first, swap with symlink, then reject TLOPEN/TGETATTR/TREAD/TWRITE.
+    let s_sw: [1]str = ["swap_me.txt"]
+    let tw_sw = plan9.EncodeTwalk(req, 13, 1, 7, s_sw[..])?
+    let rtw_sw = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tw_sw], resp)?
+    assert(plan9.DecodeRwalk(resp[0..rtw_sw])?.nwqid == 1)
+    fs.unlink(swap_file)
+    fs.symlink(secret_file, swap_file)?
+    let tlo_sw = plan9.EncodeTlopen(req, 14, 7, plan9.P9_DOTL_RDONLY)?
+    let rtlo_sw = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tlo_sw], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtlo_sw])? == plan9.P9_ELOOP)
+    let tga_sw = plan9.EncodeTgetattr(req, 15, 7, plan9.P9_GETATTR_BASIC)?
+    let rtga_sw = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tga_sw], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtga_sw])? == plan9.P9_ELOOP)
+    let tr_sw = plan9.EncodeTread(req, 16, 7, 0, 64)?
+    let rtr_sw = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tr_sw], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtr_sw])? == plan9.P9_ELOOP)
+    let twr_sw = plan9.EncodeTwrite(req, 17, 7, 0, b"pwned")?
+    let rtwr_sw = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..twr_sw], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtwr_sw])? == plan9.P9_ELOOP)
+    // Post-walk symlink swap on parent dir: reject TREADDIR, TLCREATE, TMKDIR, TUNLINKAT.
+    let s_sd: [1]str = ["swap_dir"]
+    let tw_sd = plan9.EncodeTwalk(req, 18, 1, 8, s_sd[..])?
+    let rtw_sd = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tw_sd], resp)?
+    assert(plan9.DecodeRwalk(resp[0..rtw_sd])?.nwqid == 1)
+    let _rsd = fs.rmdir(swap_dir)
+    fs.symlink(outside, swap_dir)?
+    let trd_sd = plan9.EncodeTreaddir(req, 19, 8, 0, 512)?
+    let rtrd_sd = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..trd_sd], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtrd_sd])? == plan9.P9_ELOOP)
+    let tlc_sd = plan9.EncodeTlcreate(req, 20, 8, b"must-not-exist.txt", plan9.P9_DOTL_RDWR, 0o644, 0)?
+    let rtlc_sd = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tlc_sd], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtlc_sd])? == plan9.P9_ELOOP)
+    assert(!fs.exists(noexist_file))
+    let tmk_sd = plan9.EncodeTmkdir(req, 21, 8, b"must-not-exist-dir", 0o755, 0)?
+    let rtmk_sd = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tmk_sd], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtmk_sd])? == plan9.P9_ELOOP)
+    let tul_sd = plan9.EncodeTunlinkat(req, 22, 8, b"secret.txt", 0)?
+    let rtul_sd = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tul_sd], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtul_sd])? == plan9.P9_ELOOP)
+    assert(fs.exists(secret_file))
+    // Confirm outside secret.txt was never modified.
+    let sec_data = fs.mmap_ro(secret_file)?
+    defer fs.munmap(sec_data)
+    assert(sec_data.as_str() == "TOP-SECRET")
+    println("PASS ExportDirSymlinks (root leaf, file/dir/dangling/long-target symlinks, partial walk, readdir filter, post-walk swap)")
+}
+
 func main() -> !i32 uses /io/stdout:wo, /net:rw, /clock:ro, /fs:rw, /proc:exec {
     if os.argc() < 2 {
         println("usage: test_std_plan9.kd <path-to-kuda>")
@@ -820,6 +1013,7 @@ func main() -> !i32 uses /io/stdout:wo, /net:rw, /clock:ro, /fs:rw, /proc:exec {
     testWireCodec()?
     testFidTable()?
     testExportDir()?
+    testExportDirSymlinks()?
     testLiveTransports()?
     testVerifyElfSeal(kuda_bin)?
     println("ALL std.plan9 TESTS PASS")
