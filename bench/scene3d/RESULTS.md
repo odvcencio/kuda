@@ -1,12 +1,49 @@
-# GoSX `scene3d` 3-Kernel Suite on Kuda (`bench/scene3d`)
+# Run the 3D scene benchmark
 
-**Reproducible Benchmark & Parity Script**: `kuda run bench/scene3d/run_scene_bench.kd` (native C23, freestanding `wasm32+simd128`, and Kuda checks/facts; the historical Node V8 baseline scripts under `bench/scene3d/js/` were removed to shrink repository JS payload)
-**Go Test & Race Suite**: `GOWORK=off CGO_ENABLED=0 go test ./bench/scene3d -count=1` and `GOWORK=off go test -race ./bench/scene3d -count=1`
+Build the current compiler, then run these commands from the repository root on Linux.
+
+```sh
+dist/kuda run bench/scene3d/run_scene_bench.kd
+dist/kuda verify-receipt --require-facts --require-rt dist/scene3d-bench
+```
+
+The [runner](run_scene_bench.kd) uses `dist/kuda` by default. Set `KUDA_BIN` to use another build. It compiles the [Kuda kernels](frame/kernels) for native execution and WebAssembly. Both native builds (`-O0` and `-O2`) check the complete first and last frames. The runner times only the optimized native program. It builds the WebAssembly module without starting a browser.
+
+The scene has 16,384 moving boxes and 256 rigs with 64 bones each. Each frame refits the bounding volume hierarchy, culls boxes outside the camera view, computes joint and normal matrices, sorts visible draws and packs 128 bytes of uniforms per draw. The benchmark measures CPU work through the last packed command. It issues no GPU calls.
+
+The tree topology stays fixed, so initialization records each node's first leaf ID and count. Each frame updates all bounding boxes and computes camera depth before culling. Joint transforms are affine, and the bind poses contain only translations. Skinning computes three rows per transform and reuses the basis columns for the normal matrix.
+
+Material IDs already order draws by pass and pipeline, and culling emits instance IDs in ascending order. Three stable 10-bit radix passes sort the 29 bits for material, depth and mesh while preserving the instance ID as the tie-breaker.
+
+The JSON report gives frame times in nanoseconds for 500 frames after 30 warm-up frames. A separate 200-frame run measures the median time of each of the three kernels. The `@realtime` check on `Step` covers allocation and stack use. Frame times are measurements on the machine that ran the benchmark.
+
+## Compare frames
+
+```sh
+dist/kuda test bench/scene3d/frame/kernels
+dist/kuda test bench/scene3d/frame
+dist/scene3d-bench --snapshot 0 | sha256sum
+dist/scene3d-bench --snapshot 499 | sha256sum
+```
+
+These hashes come from the [v0.22.0 reference](https://github.com/odvcencio/kuda/tree/v0.22.0/bench/scene3d/c23) built with Clang at `-O2 -ffp-contract=off`. The [snapshot](frame/kernels/snapshot.kd) contains the header, bounds, all tree nodes, visibility mask and IDs, skin and normal matrices, uniforms and draw commands in little-endian order.
+
+| Frame | Visible draws | Bytes | SHA-256 |
+| --- | ---: | ---: | --- |
+| 0 | 11,166 | 4,538,248 | `1de10c9a21ec981ed1d6a1f4a3d2c2c936f5af5d0e4cbddff397bea4132f1783` |
+| 499 | 11,377 | 4,569,476 | `ec4a75a62a9e3acb76f2072cdab2f1febdb9be008536d39153a61b076bddc2ce` |
+
+To compare `dist/scene3d.wasm` in a [WebAssembly host](../../docs/WEB_AND_GFX3D.md#compile-a-numeric-function-to-webassembly), call `scene_init(0)` followed by `scene_step_frame(i)` for frames 0 through 499. The return values add up to 5,669,420 visible draws. After either reference frame, call `scene_snapshot(i, address, capacity)` with a fresh region of linear memory. Reserve 82 pages of 64 KiB each to fit even a fully visible frame. Hash the returned number of bytes. A return of zero means the buffer was too small.
+
+## Historical measurements with the retired toolchain
+
+The tables and test names below describe the earlier Go, C and JavaScript implementations. The current runner uses the Kuda compiler alone.
+
 **Host**: Intel Core Ultra 9 285 (x86-64 Linux, AVX2 + FMA), Go `1.25.1`, Node `v26.12.1` (V8 `14.6.202.34-node.40`), `ftlc 0.4.23 (x64-linux)`, `zig cc 0.15.2` (`wasm32-freestanding + simd128`).
 
 ---
 
-## 1. Unified 3-Kernel GoSX `scene3d` Workload (`scene3d.kd`)
+### 1. Original GoSX workload
 
 `bench/scene3d` models the three dominant per-frame CPU hot loops of GoSX's 137.4k-LOC `client/runtime/scene3d/*.ts` + `client/js/bootstrap-src/{11-scene-math.ts,15-scene-draw-plan.ts}` engine across **500 dynamic frames**:
 
@@ -19,7 +56,7 @@
 
 ---
 
-## 2. Multi-Target Latency, Tail Jitter, GC Churn & Payload Comparison
+### 2. Multi-Target Latency, Tail Jitter, GC Churn & Payload Comparison
 
 | Target / Backend | Frame `p50` (ms) | Frame `p99` (ms) | `p50` Speedup | K1 `BVH+Cull` (ms) | K2 `Skin+Nrm` (ms) | K3 `Sort+UBO` (ms) | Heap Churn / Frame | GC Events (`500f`) | Artifact Size (Raw / Gzip) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -32,7 +69,7 @@
 
 ---
 
-## 3. Verified Correctness, ABI & Optimizer Receipt Gates
+### 3. Historical correctness, ABI and optimizer checks
 
 1. **`GLR=0` Kuda Grammar Gate (`TestKudaGrammarParsesScene3DSource`)**:
    - Embedded `scene3d.kd` parses with **0 CST errors/missing nodes** through `taproot/walk.ParseFromBlob` against `kuda/grammar.Blob()` (`kuda.bin`: `21,119 B`, `GLR=0`).

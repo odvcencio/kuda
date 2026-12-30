@@ -1,0 +1,138 @@
+pkg kernels
+
+var keys: [Instances]u64
+
+var scratch: [Instances]u64
+
+var uniforms: [Instances][32]f32
+
+var commands: [Instances][4]u32
+
+var pipelines: u32
+
+var materialChanges: u32
+
+// Pass and pipeline are nondecreasing functions of material in this scene.
+// Sorting by material already orders both. The 43 significant bits are
+// material (6), depth (15), mesh (8), then the unique instance ID (14).
+func drawKey(id: u32) -> u64 {
+    let mat = instances[id].material
+    let pass = materials[mat].pass
+    var d = poses[id].depth
+    if d < 0.0f32 {
+        d = 0.0f32
+    } else if d > 511.0f32 {
+        d = 511.0f32
+    }
+    var depth = (d * 64.0f32) as u32
+    if pass != 0 {
+        depth = 0x7fff - depth
+    }
+    return ((mat as u64) << 37) | ((depth as u64) << 22) | ((instances[id].mesh as u64) << 14) | (id as u64)
+}
+
+func radix(src: []u64, mut dst: []mut u64, shift: usize) {
+    var offsets: [1024]usize
+    for i in 0..count {
+        let bucket = ((src[i] >> shift) & 1023) as usize
+        offsets[bucket] += 1
+    }
+    var total: usize
+    for i in 0..1024 {
+        let n = offsets[i]
+        offsets[i] = total
+        total += n
+    }
+    for i in 0..count {
+        let key = src[i]
+        let bucket = ((key >> shift) & 1023) as usize
+        dst[offsets[bucket]] = key
+        offsets[bucket] += 1
+    }
+}
+
+// The zero entries of the transform and normal matrices stay zero for
+// every draw, including when the visible set changes.
+func pack(k: usize, id: u32) {
+    let mat = instances[id].material
+    let u = poses[id].wave * 0.5f32
+    let inv = 1.0f32 / (1.0f32 + u * u)
+    let c = (1.0f32 - u * u) * inv
+    let s = (2.0f32 * u) * inv
+    uniforms[k][0] = c * instances[id].half.x
+    uniforms[k][2] = -s * instances[id].half.x
+    uniforms[k][5] = instances[id].half.y
+    uniforms[k][8] = s * instances[id].half.z
+    uniforms[k][10] = c * instances[id].half.z
+    uniforms[k][12] = poses[id].center.x
+    uniforms[k][13] = poses[id].center.y
+    uniforms[k][14] = poses[id].center.z
+    uniforms[k][15] = 1.0
+    uniforms[k][16] = c * instances[id].inverse.x
+    uniforms[k][18] = -s * instances[id].inverse.x
+    uniforms[k][19] = instances[id].half.x * instances[id].half.y * instances[id].half.z
+    uniforms[k][21] = instances[id].inverse.y
+    uniforms[k][24] = s * instances[id].inverse.z
+    uniforms[k][26] = c * instances[id].inverse.z
+    uniforms[k][28] = materials[mat].roughness
+    uniforms[k][29] = materials[mat].metalness
+    uniforms[k][30] = materials[mat].opacity
+    uniforms[k][31] = poses[id].depth
+    commands[k][0] = id
+    commands[k][1] = (k * 128) as u32
+    commands[k][2] = ((mat >> 3) << 16) | mat
+    commands[k][3] = materials[mat].pass
+}
+
+@export("kernel3_draw_sort_pack")
+func Draw(frame: u32) -> u32 {
+    for i in 0..count {
+        keys[i] = drawKey(visible[i])
+    }
+    // Cull compacts IDs in ascending order. Stable passes preserve that
+    // tie-break, so only the upper 29 bits need sorting.
+    radix(keys, scratch, 14)
+    radix(scratch, keys, 24)
+    radix(keys, scratch, 34)
+    pipelines = 0
+    materialChanges = 0
+    var previous: u32 = 0xffffffff
+    for i in 0..count {
+        let id = (scratch[i] & 0x3fff) as u32
+        let mat = (scratch[i] >> 37) as u32
+        if (previous >> 3) != (mat >> 3) {
+            pipelines += 1
+        }
+        if mat != previous {
+            materialChanges += 1
+            previous = mat
+        }
+        pack(i, id)
+    }
+    return count as u32
+}
+
+test "draws keep instance order on ties and reverse depth for transparency" {
+    Init(0)
+    let ids: [6]u32 = [0, 1, 2, 3, 4, 16383]
+    let mats: [6]u32 = [63, 0, 0, 63, 0, 0]
+    // A negative depth clamps to zero, tying IDs 2 and 16383. The
+    // transparent far draw must also stay in range above 511.
+    let depths: [6]f32 = [0.0, 511.0, 0.0, 600.0, 0.0, -1.0]
+    count = ids.len
+    for i in 0..count {
+        let id = ids[i]
+        visible[i] = id
+        instances[id].material = mats[i]
+        instances[id].mesh = 255
+        poses[id].depth = depths[i]
+    }
+    instances[4].mesh = 0
+    assert(((drawKey(3) >> 22) & 0x7fff) == 63)
+    assert(((drawKey(16383) >> 22) & 0x7fff) == 0)
+    assert(Draw(0) == 6)
+    let expected: [6]u32 = [4, 2, 16383, 1, 3, 0]
+    for i in 0..count {
+        assert(commands[i][0] == expected[i])
+    }
+}

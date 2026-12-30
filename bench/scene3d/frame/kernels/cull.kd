@@ -1,0 +1,170 @@
+pkg kernels
+
+struct Plane {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+    extent: Point,
+}
+
+struct Pose {
+    center: Point,
+    wave: f32,
+    depth: f32,
+}
+
+var poses: [Instances]Pose
+
+// Node zero stays empty. Children of an interior node i are 2i and 2i+1.
+// Each node holds two groups of four floats, including the leaf ID and count.
+var nodes: [NodeFloats]f32
+
+var masks: [MaskWords]u32
+
+var visible: [Instances]u32
+
+var count: usize
+
+var planes: [6]Plane
+
+var viewZ: [4]f32
+
+// A parent keeps the minimum leaf ID and maximum leaf count of its
+// children. Neither value changes when the boxes move.
+func initNodes() {
+    for i in 0..Instances {
+        let k = (Instances + i) * 8
+        nodes[k + 3] = i as f32
+        nodes[k + 7] = 1.0
+    }
+    var index = Instances
+    while index > 1 {
+        index -= 1
+        nodes[index * 8 + 3] = nodes[index * 16 + 3]
+        nodes[index * 8 + 7] = 1.0
+    }
+}
+
+func camera(t: f32) {
+    let angle = t * 0.35f32 + 0.4f32
+    let x = 84.0f32 * cosine(angle)
+    let y = 26.0f32 + 10.0f32 * sine(t * 0.5f32)
+    let z = 84.0f32 * sine(angle)
+    let inv = 1.0f32 / math.sqrt(x * x + y * y + z * z)
+    let fx = -x * inv
+    let fy = -y * inv
+    let fz = -z * inv
+    let side = 1.0f32 / math.sqrt(fz * fz + fx * fx)
+    let sx = -fz * side
+    let sz = fx * side
+    let ux = -sz * fy
+    let uy = sz * fx - sx * fz
+    let uz = sx * fy
+    let dx = -(sx * x + sz * z)
+    let dy = -(ux * x + uy * y + uz * z)
+    let dz = fx * x + fy * y + fz * z
+    let view: [16]f32 = [sx, ux, -fx, 0.0, 0.0, uy, -fy, 0.0, sz, uz, -fz, 0.0, dx, dy, dz, 1.0]
+    var proj: [16]f32
+    proj[0] = 1.7320508f32 / 1.7777778f32
+    proj[5] = 1.7320508f32
+    proj[10] = 320.0f32 / -319.0f32
+    proj[11] = -1.0
+    proj[14] = proj[10]
+    var vp: [16]f32
+    multiply(vp, proj, view)
+    var raw: [24]f32
+    for i in 0..4 {
+        let k = i * 4
+        viewZ[i] = view[k + 2]
+        raw[i] = vp[k + 3] + vp[k]
+        raw[i + 4] = vp[k + 3] - vp[k]
+        raw[i + 8] = vp[k + 3] + vp[k + 1]
+        raw[i + 12] = vp[k + 3] - vp[k + 1]
+        // WebGPU clip depth runs from zero to one.
+        raw[i + 16] = vp[k + 2]
+        raw[i + 20] = vp[k + 3] - vp[k + 2]
+    }
+    for i in 0..6 {
+        let k = i * 4
+        let a = raw[k]
+        let b = raw[k + 1]
+        let c = raw[k + 2]
+        let scale = 1.0f32 / math.sqrt(a * a + b * b + c * c)
+        let px = a * scale
+        let py = b * scale
+        let pz = c * scale
+        planes[i] = Plane.{ x: px, y: py, z: pz, w: raw[k + 3] * scale, extent: Point.{ x: math.abs(px), y: math.abs(py), z: math.abs(pz) } }
+    }
+}
+
+func inside(x: f32, y: f32, z: f32, hx: f32, hy: f32, hz: f32) -> bool {
+    for i in 0..6 {
+        let distance = planes[i].x * x + planes[i].y * y + planes[i].z * z + planes[i].w
+        let extent = planes[i].extent.x * hx + planes[i].extent.y * hy + planes[i].extent.z * hz
+        if distance + extent < 0.0f32 {
+            return false
+        }
+    }
+    return true
+}
+
+@export("kernel1_bvh_cull")
+func Cull(frame: u32) -> u32 {
+    let t = (frame as f32) * Tick
+    camera(t)
+    let s1 = sine(t * 1.7f32)
+    let c1 = cosine(t * 1.7f32)
+    let s2 = sine(t * 2.3f32)
+    let c2 = cosine(t * 2.3f32)
+    count = 0
+    for word in 0..masks.len {
+        var mask: u32
+        for bit in 0..32 {
+            let i = word * 32 + bit
+            let phase = instances[i].phase
+            let a = s1 * phase + c1 * (1.0f32 - phase)
+            let b = s2 * (1.0f32 - phase) - c2 * phase
+            let x = instances[i].base.x + a * 2.25f32
+            let y = instances[i].base.y + b * 1.5f32
+            let z = instances[i].base.z + (a - b) * 1.75f32
+            let hx = instances[i].half.x
+            let hy = instances[i].half.y
+            let hz = instances[i].half.z
+            let depth = -(viewZ[0] * x + viewZ[1] * y + viewZ[2] * z + viewZ[3])
+            poses[i] = Pose.{ center: Point.{ x: x, y: y, z: z }, wave: a, depth: depth }
+            let k = (Instances + i) * 8
+            nodes[k] = x - hx
+            nodes[k + 1] = y - hy
+            nodes[k + 2] = z - hz
+            nodes[k + 4] = x + hx
+            nodes[k + 5] = y + hy
+            nodes[k + 6] = z + hz
+            if inside(x, y, z, hx, hy, hz) {
+                mask |= 1u32 << bit
+                visible[count] = i as u32
+                count += 1
+            }
+        }
+        masks[word] = mask
+    }
+    var index = Instances
+    while index > 1 {
+        index -= 1
+        for lane in 0..3 {
+            let l = index * 16 + lane
+            let d = index * 8 + lane
+            var low = nodes[l + 8]
+            var high = nodes[l + 12]
+            if nodes[l] < low {
+                low = nodes[l]
+            }
+            if nodes[l + 4] > high {
+                high = nodes[l + 4]
+            }
+            nodes[d] = low
+            nodes[d + 4] = high
+        }
+    }
+    return count as u32
+}

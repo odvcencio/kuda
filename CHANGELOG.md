@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Linux builds with `--seal --facts` bind the facts file to the executable. Use [`kuda verify-receipt --require-facts`](kudac/standalone/README.md#sign-and-verify-a-sealed-program) to reject missing or mismatched reports.
 - The [LRAT example](examples/lrat/README.md) checks text and binary proof streams and shows how to replay an accepted or rejected submission.
 
+### Changed
+
+- The [scene benchmark](bench/scene3d/RESULTS.md) builds native and WebAssembly kernels from the same Kuda source. The native runs check two complete frames against the former C implementation. WebAssembly now accepts up to 16 MiB of global storage.
+- Removed the remaining C sources, headers and assembly. The [parser corpus](corpus/README.md) links to the archived C samples. The repository check rejects new files in these languages.
+
 ## [0.23.0] - 2026-12-30
 
 ### Added

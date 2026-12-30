@@ -1,113 +1,52 @@
 #!/usr/bin/env -S kuda run
 
-// Pure KudaScript replacement for bench/scene3d/run_scene_bench.sh (zero-alloc).
-// Usage: kuda run bench/scene3d/run_scene_bench.kd
-func j2(dst: []mut u8, a: str, b: str) -> str {
-    var n: usize = 0
-    for i in 0..a.len {
-        guard n < dst.len else {
-            break
-        }
-        dst[n] = a[i]
-        n += 1
+// Run from the repository root. Keep the WebAssembly module, native
+// executable and matching reports in dist for independent inspection.
+const (
+    Source: str = "bench/scene3d/frame"
+    Native: str = "dist/scene3d-bench"
+)
+
+var output: [65536]u8
+
+func run(program: str, args: []str) -> bool uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var size: usize
+    let result = proc.run(program, args, b"", output, &mut size, 120000)
+    guard result.err == 0 && result.val == 0 else {
+        eprintln("{} failed (errno {}, status {}) {}", program, result.err, result.val, output[..size].as_str())
+        return false
     }
-    for i in 0..b.len {
-        guard n < dst.len else {
-            break
-        }
-        dst[n] = b[i]
-        n += 1
+    if program == Native {
+        print("{}", output[..size].as_str())
     }
-    return str.from_bytes(dst[0..n])
+    return true
 }
 
-func runStep(label: str, bin: str, args: []str, timeoutMs: i32) -> i32 uses /proc:exec, /io/stdout:wo {
-    println("==> {}", label)
-    var out: [131072]u8
-    var outLen: usize = 0
-    let res = proc.run(bin, args, b"", out[..], &mut outLen, timeoutMs)
-    if res.err != 0 {
-        println("error launching {} (errno={})", bin, res.err)
-        return res.err
+func main() -> !i32 uses /proc:exec, /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let compiler = os.env("KUDA_BIN") ?? "dist/kuda"
+    fs.mkdir_all("dist")?
+    let check = ["check", Source]
+    let wasm = ["build", "--target=wasm32", "bench/scene3d/frame/kernels", "dist/scene3d.wasm"]
+    guard run(compiler, check) && run(compiler, wasm) else {
+        return 1
     }
-    if outLen > 0 {
-        print("{}", str.from_bytes(out[0..outLen]))
-    }
-    return res.val
-}
-
-func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo {
-    let home = os.env("HOME") ?? ""
-    var ftlc = os.env("FTLC") ?? ""
-    var candBuf: [512]u8
-    if ftlc.len == 0 {
-        let cand = j2(candBuf[..], home, "/.local/bin/ftlc")
-        if fs.exists(cand) {
-            ftlc = cand
-        } else {
-            ftlc = "ftlc"
+    let verify = ["verify-receipt", "--require-facts", "--require-rt", Native]
+    let modes = ["-O0", "-O2"]
+    for mode in modes {
+        let build = ["build", mode, "--seal=strict", "--facts", "-o", Native, Source]
+        guard run(compiler, build) && run(compiler, verify) else {
+            return 1
+        }
+        if mode == "-O0" {
+            let validate = ["--check"]
+            guard run(Native, validate) else {
+                return 1
+            }
         }
     }
-    let zig = os.env("ZIG") ?? "zig"
-    var kuda = os.env("KUDA_BIN") ?? ""
-    if kuda.len == 0 {
-        kuda = "kuda"
-    }
-    let tmp = "/tmp/kuda-scene3d-bench"
-    var rmOld: [2]str = ["-rf", tmp]
-    let _ = runStep("clean temp dir", "/bin/rm", rmOld[..], 30000)
-    var mk: [2]str = ["-p", tmp]
-    if runStep("create temp dir", "/bin/mkdir", mk[..], 30000) != 0 {
+    let measure: [0]str = []
+    guard run(Native, measure) else {
         return 1
     }
-    var b0: [256]u8
-    let kudaBinOut = j2(b0[..], tmp, "/scene3d_kuda")
-    var checkArgs: [3]str = [kuda, "check", "bench/scene3d/scene3d.kd"]
-    if runStep("[1/3] kuda check bench/scene3d/scene3d.kd", "/usr/bin/env", checkArgs[..], 180000) != 0 {
-        return 1
-    }
-    var buildKudaArgs: [5]str = [kuda, "build", "-o", kudaBinOut, "bench/scene3d/scene3d.kd"]
-    if runStep("[1/3] kuda build bench/scene3d/scene3d.kd", "/usr/bin/env", buildKudaArgs[..], 240000) != 0 {
-        return 1
-    }
-    var testKudaArgs: [3]str = [kuda, "test", "bench/scene3d/scene3d.kd"]
-    if runStep("[1/3] kuda test bench/scene3d/scene3d.kd", "/usr/bin/env", testKudaArgs[..], 240000) != 0 {
-        return 1
-    }
-    var b1: [256]u8
-    var b2: [256]u8
-    var b3: [256]u8
-    var b4: [256]u8
-    var b5: [256]u8
-    var b6: [256]u8
-    let wasmOut = j2(b1[..], tmp, "/scene_kernels.wasm")
-    var wasmArgs: [12]str = [zig, "cc", "-std=gnu2x", "--target=wasm32-freestanding", "-nostdlib", "-msimd128", "-O3", "-Wall", "-Wextra", "bench/scene3d/c23/scene_kernels.c", "-o", wasmOut]
-    if runStep("[2/3] build Target B (wasm32+simd128)", "/usr/bin/env", wasmArgs[..], 180000) != 0 {
-        return 1
-    }
-    let nativeOut = j2(b2[..], tmp, "/scene_bench_native")
-    let factsArg = j2(b3[..], "--facts=", j2(b4[..], tmp, "/ftlc_facts.json"))
-    var ftlcArgs: [12]str = [ftlc, "--cache=off", "-std=gnu23", "-O3", "-march=native", "-Wall", "-Wextra", factsArg, "bench/scene3d/c23/scene_kernels.c", "bench/scene3d/c23/native_main.c", "-o", nativeOut]
-    if runStep("[2/3] build Target C (ftlc -O3 --facts)", "/usr/bin/env", ftlcArgs[..], 180000) != 0 {
-        return 1
-    }
-    let snap0 = j2(b4[..], tmp, "/snap0.bin")
-    let snap499 = j2(b5[..], tmp, "/snap499.bin")
-    let nativeJson = j2(b6[..], tmp, "/native_report.json")
-    var natOut: [65536]u8
-    var natLen: usize = 0
-    var natArgs: [2]str = [snap0, snap499]
-    let nres = proc.run(nativeOut, natArgs[..], b"", natOut[..], &mut natLen, 120000)
-    if nres.err != 0 || nres.val != 0 {
-        println("Target C native failed: err={} rc={}", nres.err, nres.val)
-        return 1
-    }
-    let _w = fs.write_file(nativeJson, natOut[0..natLen])
-    var kudaFactsArgs: [4]str = [kuda, "facts", "--json", "bench/scene3d/scene3d.kd"]
-    if runStep("[3/3] kuda facts --json bench/scene3d/scene3d.kd", "/usr/bin/env", kudaFactsArgs[..], 240000) != 0 {
-        return 1
-    }
-    let _clean = runStep("cleanup temp dir", "/bin/rm", rmOld[..], 30000)
-    println("ALL 3 TARGETS VERIFIED & BENCHMARKED CLEANLY.")
     return 0
 }

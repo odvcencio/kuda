@@ -1,0 +1,142 @@
+pkg main
+
+import (
+    std.crypto
+    "github.com/odvcencio/kuda/bench/scene3d/frame/kernels"
+)
+
+const (
+    Frames: usize = 500
+    KernelFrames: usize = 200
+    // Two complete little-endian frames from the v0.22.0 implementation.
+    First: str = "1de10c9a21ec981ed1d6a1f4a3d2c2c936f5af5d0e4cbddff397bea4132f1783"
+    Last: str = "ec4a75a62a9e3acb76f2072cdab2f1febdb9be008536d39153a61b076bddc2ce"
+)
+
+var snapshot: [5310512]u8
+
+func capture(frame: u32) -> usize {
+    kernels.Step(frame)
+    return kernels.Snapshot(frame, snapshot)
+}
+
+func matches(frame: u32, expected: str) -> bool {
+    let n = capture(frame)
+    var hash: [32]u8
+    guard n > 0 && crypto.Sha256Into(snapshot[..n], hash) else {
+        return false
+    }
+    let digits = "0123456789abcdef"
+    for i in 0..32 {
+        if digits[hash[i] >> 4] != expected[i * 2] || digits[hash[i] & 15] != expected[i * 2 + 1] {
+            return false
+        }
+    }
+    return true
+}
+
+test "first and final frames match the reference" {
+    kernels.Init(0)
+    assert(matches(0, First))
+    assert(matches(499, Last))
+}
+
+test "rig and draw buffers survive a new seed and a return to the first frame" {
+    // The alternate snapshot comes from the WebAssembly build at dd542396.
+    let alternate = "3e3fdfdbfa9047dd74b8caecaeba9899b31e3e8c01787c85d416e6d5564c0a82"
+    kernels.Init(17)
+    assert(matches(137, alternate))
+    kernels.Init(0)
+    assert(matches(499, Last))
+    assert(matches(0, First))
+}
+
+// Sort only after the timed loop, then take the nearest sample to each
+// percentile. Durations are integer nanoseconds from the monotonic clock.
+func sort(mut times: []mut u64) {
+    for i in 1..times.len {
+        let sample = times[i]
+        var j = i
+        while j > 0 && times[j - 1] > sample {
+            times[j] = times[j - 1]
+            j -= 1
+        }
+        times[j] = sample
+    }
+}
+
+func percentile(times: []u64, p: usize) -> u64 {
+    return times[((times.len - 1) * p + 50) / 100]
+}
+
+func measure() uses /clock:ro, /io/stdout:wo {
+    kernels.Init(0)
+    for i in 0..30 {
+        kernels.Step(i as u32)
+    }
+    kernels.Init(0)
+    var times: [Frames]u64
+    var sum: u64
+    var visible: u64
+    for i in 0..Frames {
+        let start = clock.mono_ns()
+        let n = kernels.Step(i as u32)
+        let elapsed = clock.mono_ns() - start
+        times[i] = elapsed
+        sum += elapsed
+        visible += n as u64
+    }
+    kernels.Init(0)
+    var cull: [KernelFrames]u64
+    var skin: [KernelFrames]u64
+    var draw: [KernelFrames]u64
+    for i in 0..KernelFrames {
+        let frame = i as u32
+        let a = clock.mono_ns()
+        kernels.Cull(frame)
+        let b = clock.mono_ns()
+        kernels.Skin(frame)
+        let c = clock.mono_ns()
+        kernels.Draw(frame)
+        let d = clock.mono_ns()
+        cull[i] = b - a
+        skin[i] = c - b
+        draw[i] = d - c
+    }
+    sort(times)
+    sort(cull)
+    sort(skin)
+    sort(draw)
+    print("{\"frames\":{},\"total_visible\":{},\"mean_ns\":{},", Frames, visible, sum / (Frames as u64))
+    print("\"min_ns\":{},\"p50_ns\":{},\"p95_ns\":{},", times[0], percentile(times, 50), percentile(times, 95))
+    print("\"p99_ns\":{},\"max_ns\":{},\"kernel_frames\":{},", percentile(times, 99), times[Frames - 1], KernelFrames)
+    println("\"cull_p50_ns\":{},\"skin_p50_ns\":{},\"draw_p50_ns\":{}}", percentile(cull, 50), percentile(skin, 50), percentile(draw, 50))
+}
+
+func main() -> i32 uses /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    kernels.Init(0)
+    if os.argc() == 3 && os.argv(1) == "--snapshot" && (os.argv(2) == "0" || os.argv(2) == "499") {
+        var frame: u32
+        if os.argv(2) == "499" {
+            frame = 499
+        }
+        let n = capture(frame)
+        guard n > 0 else {
+            return 1
+        }
+        print("{}", snapshot[..n].as_str())
+        return 0
+    }
+    guard os.argc() == 1 || (os.argc() == 2 && os.argv(1) == "--check") else {
+        eprintln("usage: scene3d [--check | --snapshot 0|499]")
+        return 2
+    }
+    guard matches(0, First) && matches(499, Last) else {
+        eprintln("scene3d: frame snapshot differs from the reference")
+        return 1
+    }
+    if os.argc() == 1 {
+        measure()
+    }
+    return 0
+}

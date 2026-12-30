@@ -1,0 +1,149 @@
+pkg kernels
+
+// Keep the original scene's seed, order of random draws and f32 rounding.
+// Each frame depends only on this scene and the frame index.
+const (
+    Instances: usize = 16384
+    Rigs: usize = 256
+    Bones: usize = 64
+    Joints: usize = Rigs * Bones
+    NodeFloats: usize = Instances * 16
+    MaskWords: usize = Instances / 32
+    MatrixFloats: usize = Joints * 16
+    NormalFloats: usize = Joints * 12
+    Tau: f32 = 6.28318531
+    HalfPi: f32 = 1.57079633
+    Tick: f32 = 0.016666668
+)
+
+struct Point {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+struct Instance {
+    base: Point,
+    half: Point,
+    inverse: Point,
+    phase: f32,
+    material: u32,
+    mesh: u32,
+}
+
+struct Material {
+    roughness: f32,
+    metalness: f32,
+    opacity: f32,
+    pass: u32,
+}
+
+var instances: [Instances]Instance
+
+var materials: [64]Material
+
+var rng: u32
+
+func next() -> u32 {
+    var x = rng
+    x ^= x << 13
+    x ^= x >> 17
+    x ^= x << 5
+    rng = x
+    return x
+}
+
+func sample() -> f32 {
+    return ((next() >> 8) as f32) * (1.0f32 / 16777216.0f32)
+}
+
+func sine(x: f32) -> f32 {
+    let turns = (x * 0.159154943f32) as i32
+    var r = x - (turns as f32) * Tau
+    let pi = 3.14159265f32
+    if r > pi {
+        r -= Tau
+    }
+    if r < -pi {
+        r += Tau
+    }
+    if r > HalfPi {
+        r = pi - r
+    } else if r < -HalfPi {
+        r = -pi - r
+    }
+    let r2 = r * r
+    return r * (1.0f32 + r2 * (-0.166666567f32 + r2 * (0.008333025f32 - r2 * 0.000198074f32)))
+}
+
+func cosine(x: f32) -> f32 {
+    return sine(x + HalfPi)
+}
+
+@export("scene_init")
+func Init(seed: u32) {
+    rng = seed
+    if seed == 0 {
+        rng = 0x474f5358
+    }
+    for m in 0..64 {
+        let roughness = 0.08f32 + 0.88f32 * sample()
+        let metal = sample()
+        let alpha = sample()
+        var metalness = 0.05f32 * metal
+        if (m & 3) == 0 {
+            metalness = 0.7f32 + 0.3f32 * metal
+        }
+        var opacity = 1.0f32
+        var pass: u32
+        if m >= 52 {
+            opacity = 0.35f32 + 0.55f32 * alpha
+            pass = 1
+        }
+        if m >= 58 {
+            pass = 2
+        }
+        materials[m] = Material.{ roughness: roughness, metalness: metalness, opacity: opacity, pass: pass }
+    }
+    for i in 0..Instances {
+        let x = (((i & 31) as f32) - 15.5f32) * 6.0f32 + (sample() - 0.5f32) * 3.5f32
+        let y = ((((i >> 5) & 15) as f32) - 7.5f32) * 4.0f32 + (sample() - 0.5f32) * 2.5f32
+        let z = (((i >> 9) as f32) - 15.5f32) * 6.0f32 + (sample() - 0.5f32) * 3.5f32
+        let hx = 0.45f32 + sample() * 1.35f32
+        let hy = 0.45f32 + sample() * 1.65f32
+        let hz = 0.45f32 + sample() * 1.35f32
+        instances[i].base = Point.{ x: x, y: y, z: z }
+        instances[i].half = Point.{ x: hx, y: hy, z: hz }
+        instances[i].inverse = Point.{ x: 1.0f32 / hx, y: 1.0f32 / hy, z: 1.0f32 / hz }
+        instances[i].phase = sample()
+        instances[i].material = next() & 63
+        instances[i].mesh = next() & 255
+    }
+    initNodes()
+    initRigs()
+}
+
+// Column-major matrices. Keep the two pairs of products separate so that
+// all targets round the same intermediate sums.
+func multiply(mut dst: []mut f32, a: []f32, b: []f32) {
+    for col in 0..4 {
+        let k = col * 4
+        let x = b[k]
+        let y = b[k + 1]
+        let z = b[k + 2]
+        let w = b[k + 3]
+        dst[k] = (a[0] * x + a[4] * y) + (a[8] * z + a[12] * w)
+        dst[k + 1] = (a[1] * x + a[5] * y) + (a[9] * z + a[13] * w)
+        dst[k + 2] = (a[2] * x + a[6] * y) + (a[10] * z + a[14] * w)
+        dst[k + 3] = (a[3] * x + a[7] * y) + (a[11] * z + a[15] * w)
+    }
+}
+
+@export("scene_step_frame")
+@realtime(max_stack = 64KiB, alloc = 0)
+@assert_fact(system_calls == none, allocates == false)
+func Step(frame: u32) -> u32 {
+    Cull(frame)
+    Skin(frame)
+    return Draw(frame)
+}
