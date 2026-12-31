@@ -148,6 +148,18 @@ const (
     KW_F64: u8 = 124
 )
 
+const (
+    KW_SIMD_PREFIX: u8 = 253 // 0xFD
+    KW_SIMD_V128_LOAD: u32 = 0 // 0x00
+    KW_SIMD_V128_STORE: u32 = 11 // 0x0B
+    KW_SIMD_F32X4_SPLAT: u32 = 19 // 0x13
+    KW_SIMD_F32X4_SQRT: u32 = 227 // 0xE3
+    KW_SIMD_F32X4_ADD: u32 = 228 // 0xE4
+    KW_SIMD_F32X4_SUB: u32 = 229 // 0xE5
+    KW_SIMD_F32X4_MUL: u32 = 230 // 0xE6
+    KW_SIMD_F32X4_DIV: u32 = 231 // 0xE7
+)
+
 var kw_frame: u32
 
 var kw_sret: u32
@@ -1138,6 +1150,361 @@ func kw_restore() {
     }
 }
 
+func kw_simd_op(op: u32) {
+    kw_c(KW_SIMD_PREFIX)
+    kw_uleb_c(op as u64)
+}
+
+func kw_simd_mem(op: u32) {
+    kw_simd_op(op)
+    kw_c(2u8)
+    kw_c(0u8)
+}
+
+func kw_simd_const_u32(ex: u32, ok: &mut bool) -> u32 {
+    var cur = ex
+    var steps: u32
+    while cur < g_ir_ex_count && steps < 4u32 {
+        steps += 1u32
+        let k = ir_ex_kind[cur]
+        if k == IR_EXPR_CAST {
+            let to = ir_ex_ty[cur]
+            guard !mir_ty_float(to) && mir_ty_repr(to) != IR_TY_BOOL && mir_ty_size(to) >= 4u32 else {
+                *ok = false
+                return 0u32
+            }
+            cur = ir_ex_lhs[cur]
+            continue
+        }
+        if k == IR_EXPR_ZERO && !kw_aggregate(ir_ex_ty[cur]) && !mir_ty_float(ir_ex_ty[cur]) {
+            *ok = true
+            return 0u32
+        }
+        if k == IR_EXPR_INT && !mir_ty_float(ir_ex_ty[cur]) {
+            let v = ir_ex_ival[cur]
+            if v >= 0i64 && v <= 536870911i64 {
+                *ok = true
+                return v as u32
+            }
+        }
+        * ok = false
+        return 0u32
+    }
+    * ok = false
+    return 0u32
+}
+
+func kw_simd_is_idx(ex: u32, i_loc: u32) -> bool {
+    var cur = ex
+    var steps: u32
+    while cur < g_ir_ex_count && steps < 4u32 {
+        steps += 1u32
+        let k = ir_ex_kind[cur]
+        if k == IR_EXPR_CAST {
+            let to = ir_ex_ty[cur]
+            guard !mir_ty_float(to) && mir_ty_repr(to) != IR_TY_BOOL && mir_ty_size(to) >= 4u32 else {
+                return false
+            }
+            cur = ir_ex_lhs[cur]
+            continue
+        }
+        return k == IR_EXPR_LOCAL && ir_ex_lhs[cur] == i_loc
+    }
+    return false
+}
+
+func kw_simd_is_f32_arr(ex: u32) -> bool {
+    guard ex < g_ir_ex_count else {
+        return false
+    }
+    let k = ir_ex_kind[ex]
+    guard k == IR_EXPR_LOCAL || k == IR_EXPR_GLOBAL else {
+        return false
+    }
+    let t = ir_ex_ty[ex]
+    return mir_ty_kind(t) == IR_TY_ARRAY && ir_ty_elem[t] == IR_TY_F32
+}
+
+func kw_simd_match_elem(ex: u32, i_loc: u32, n_iters: u32) -> u32 {
+    guard ex < g_ir_ex_count && ir_ex_kind[ex] == IR_EXPR_INDEX && ir_ex_ty[ex] == IR_TY_F32 else {
+        return IR_NONE
+    }
+    let arr = ir_ex_lhs[ex]
+    guard kw_simd_is_f32_arr(arr) && kw_simd_is_idx(ir_ex_rhs[ex], i_loc) else {
+        return IR_NONE
+    }
+    guard n_iters <= ir_ty_len[ir_ex_ty[arr]] else {
+        return IR_NONE
+    }
+    return arr
+}
+
+func kw_simd_same_arr(a: u32, b: u32) -> bool {
+    return ir_ex_kind[a] == ir_ex_kind[b] && ir_ex_lhs[a] == ir_ex_lhs[b]
+}
+
+func kw_simd_is_scalar(ex: u32, i_loc: u32, depth: u32) -> bool {
+    guard depth < 4u32 && ex < g_ir_ex_count else {
+        return false
+    }
+    let k = ir_ex_kind[ex]
+    let t = ir_ex_ty[ex]
+    if k == IR_EXPR_FLOAT || k == IR_EXPR_INT {
+        return true
+    }
+    if k == IR_EXPR_ZERO && !kw_aggregate(t) {
+        return true
+    }
+    if k == IR_EXPR_LOCAL {
+        let loc = ir_ex_lhs[ex]
+        return loc != i_loc && !kw_aggregate(ir_loc_ty[loc]) && mir_ty_kind(ir_loc_ty[loc]) != IR_TY_SLICE && mir_ty_kind(ir_loc_ty[loc]) != IR_TY_REF
+    }
+    if k == IR_EXPR_GLOBAL {
+        let g = ir_ex_lhs[ex]
+        return !kw_aggregate(ir_glob_ty[g]) && mir_ty_kind(ir_glob_ty[g]) != IR_TY_SLICE && mir_ty_kind(ir_glob_ty[g]) != IR_TY_REF
+    }
+    if k == IR_EXPR_UNOP && ir_ex_op[ex] == IR_UOP_NEG {
+        return kw_simd_is_scalar(ir_ex_lhs[ex], i_loc, depth + 1u32)
+    }
+    if k == IR_EXPR_CAST && t != IR_TY_VOID && !kw_aggregate(t) && mir_ty_kind(t) != IR_TY_SLICE && mir_ty_kind(t) != IR_TY_REF {
+        return kw_simd_is_scalar(ir_ex_lhs[ex], i_loc, depth + 1u32)
+    }
+    return false
+}
+
+func kw_simd_emit_addr(arr: u32, i_slot: u32, i_vt: u8) {
+    if ir_ex_kind[arr] == IR_EXPR_LOCAL {
+        kw_ins(32u8, kw_loc_map[ir_ex_lhs[arr]])
+    } else {
+        kw_ins(35u8, ir_ex_lhs[arr])
+    }
+    kw_ins(32u8, i_slot)
+    if i_vt == KW_I64 {
+        kw_c(167u8)
+    }
+    kw_i32(2u32)
+    kw_c(116u8)
+    kw_c(106u8)
+}
+
+func kw_simd_binop_code(op: u32) -> u32 {
+    return match op {
+        IR_OP_ADD => KW_SIMD_F32X4_ADD,
+        IR_OP_SUB => KW_SIMD_F32X4_SUB,
+        IR_OP_MUL => KW_SIMD_F32X4_MUL,
+        IR_OP_DIV => KW_SIMD_F32X4_DIV,
+        _ => IR_NONE,
+    }
+}
+
+func kw_emit_while(cur: u32, depth: u32) {
+    kw_c(2u8)
+    kw_c(KW_VOID)
+    kw_c(3u8)
+    kw_c(KW_VOID)
+    kw_as(ir_st_expr[cur], IR_TY_BOOL, 0u32)
+    kw_c(69u8)
+    kw_ins(13u8, 1u32)
+    kw_emit_block(ir_st_then[cur], depth + 1, 0u32)
+    kw_ins(12u8, 0u32)
+    kw_c(11u8)
+    kw_c(11u8)
+}
+
+func kw_simd_try_emit_while(cur: u32, prev2: u32, prev1: u32, depth: u32) -> bool {
+    guard depth < 32u32 && ir_st_else[cur] >= g_ir_st_count else {
+        return false
+    }
+    let cond = ir_st_expr[cur]
+    guard cond < g_ir_ex_count && ir_ex_kind[cond] == IR_EXPR_BINOP && ir_ex_op[cond] == IR_OP_LT else {
+        return false
+    }
+    let cond_lhs = ir_ex_lhs[cond]
+    guard cond_lhs < g_ir_ex_count && ir_ex_kind[cond_lhs] == IR_EXPR_LOCAL else {
+        return false
+    }
+    let i_loc = ir_ex_lhs[cond_lhs]
+    guard i_loc < g_ir_loc_count && ir_loc_is_param[i_loc] == 0u8 else {
+        return false
+    }
+    let i_ty = ir_loc_ty[i_loc]
+    guard !mir_ty_float(i_ty) && mir_ty_repr(i_ty) != IR_TY_BOOL && mir_ty_size(i_ty) >= 4u32 else {
+        return false
+    }
+    let cond_rhs = ir_ex_rhs[cond]
+    var n_iters: u32
+    var ok_n: bool
+    if cond_rhs < g_ir_ex_count && ir_ex_kind[cond_rhs] == IR_EXPR_LOCAL {
+        let end_loc = ir_ex_lhs[cond_rhs]
+        guard end_loc != i_loc && prev2 < g_ir_st_count && prev1 < g_ir_st_count else {
+            return false
+        }
+        guard (ir_st_kind[prev2] == IR_STMT_LET || ir_st_kind[prev2] == IR_STMT_SET) && ir_st_target[prev2] == i_loc else {
+            return false
+        }
+        var ok_lo: bool
+        let lo = kw_simd_const_u32(ir_st_expr[prev2], &mut ok_lo)
+        guard ok_lo && lo == 0u32 else {
+            return false
+        }
+        guard ir_st_kind[prev1] == IR_STMT_LET && ir_st_target[prev1] == end_loc else {
+            return false
+        }
+        n_iters = kw_simd_const_u32(ir_st_expr[prev1], &mut ok_n)
+    } else {
+        guard prev1 < g_ir_st_count && (ir_st_kind[prev1] == IR_STMT_LET || ir_st_kind[prev1] == IR_STMT_SET) && ir_st_target[prev1] == i_loc else {
+            return false
+        }
+        var ok_lo: bool
+        let lo = kw_simd_const_u32(ir_st_expr[prev1], &mut ok_lo)
+        guard ok_lo && lo == 0u32 else {
+            return false
+        }
+        n_iters = kw_simd_const_u32(cond_rhs, &mut ok_n)
+    }
+    guard ok_n && n_iters >= 4u32 else {
+        return false
+    }
+    let s1 = ir_st_then[cur]
+    guard s1 < g_ir_st_count && ir_st_kind[s1] == IR_STMT_INDEX_SET else {
+        return false
+    }
+    let s2 = ir_st_next[s1]
+    guard s2 < g_ir_st_count && ir_st_kind[s2] == IR_STMT_SET && ir_st_target[s2] == i_loc else {
+        return false
+    }
+    guard ir_st_next[s2] >= g_ir_st_count else {
+        return false
+    }
+    let inc = ir_st_expr[s2]
+    guard inc < g_ir_ex_count && ir_ex_kind[inc] == IR_EXPR_BINOP && ir_ex_op[inc] == IR_OP_ADD else {
+        return false
+    }
+    var ok_step: bool
+    if kw_simd_is_idx(ir_ex_lhs[inc], i_loc) {
+        let step = kw_simd_const_u32(ir_ex_rhs[inc], &mut ok_step)
+        guard ok_step && step == 1u32 else {
+            return false
+        }
+    } else if kw_simd_is_idx(ir_ex_rhs[inc], i_loc) {
+        let step = kw_simd_const_u32(ir_ex_lhs[inc], &mut ok_step)
+        guard ok_step && step == 1u32 else {
+            return false
+        }
+    } else {
+        return false
+    }
+    let dst_arr = kw_simd_match_elem(ir_st_target[s1], i_loc, n_iters)
+    guard dst_arr != IR_NONE else {
+        return false
+    }
+    let rhs = ir_st_expr[s1]
+    guard rhs < g_ir_ex_count && ir_ex_ty[rhs] == IR_TY_F32 else {
+        return false
+    }
+    var a_arr: u32 = IR_NONE
+    var b_arr: u32 = IR_NONE
+    var scalar_ex: u32 = IR_NONE
+    var scalar_lhs: bool
+    var simd_op: u32 = IR_NONE
+    var is_sqrt: bool
+    if ir_ex_kind[rhs] == IR_EXPR_UNOP && ir_ex_op[rhs] == 145u32 {
+        a_arr = kw_simd_match_elem(ir_ex_lhs[rhs], i_loc, n_iters)
+        guard a_arr != IR_NONE else {
+            return false
+        }
+        simd_op = KW_SIMD_F32X4_SQRT
+        is_sqrt = true
+    } else if ir_ex_kind[rhs] == IR_EXPR_BINOP {
+        simd_op = kw_simd_binop_code(ir_ex_op[rhs])
+        guard simd_op != IR_NONE else {
+            return false
+        }
+        let rl = ir_ex_lhs[rhs]
+        let rr = ir_ex_rhs[rhs]
+        let al = kw_simd_match_elem(rl, i_loc, n_iters)
+        let ar = kw_simd_match_elem(rr, i_loc, n_iters)
+        if al != IR_NONE && ar != IR_NONE {
+            guard !kw_simd_same_arr(dst_arr, ar) else {
+                return false
+            }
+            a_arr = al
+            b_arr = ar
+        } else if al != IR_NONE && ir_ex_ty[rr] == IR_TY_F32 && kw_simd_is_scalar(rr, i_loc, 0u32) {
+            a_arr = al
+            scalar_ex = rr
+        } else if ar != IR_NONE && ir_ex_ty[rl] == IR_TY_F32 && kw_simd_is_scalar(rl, i_loc, 0u32) {
+            a_arr = ar
+            scalar_ex = rl
+            scalar_lhs = true
+        } else {
+            return false
+        }
+    } else {
+        return false
+    }
+    let vec_end = (n_iters / 4u32) * 4u32
+    let i_slot = kw_loc_map[i_loc]
+    let i_vt = kw_val_type(i_ty)
+    kw_c(2u8)
+    kw_c(KW_VOID)
+    kw_c(3u8)
+    kw_c(KW_VOID)
+    kw_ins(32u8, i_slot)
+    if i_vt == KW_I64 {
+        kw_c(66u8)
+        kw_sleb_c(vec_end as i64)
+        kw_c(84u8)
+    } else {
+        kw_i32(vec_end)
+        kw_c(73u8)
+    }
+    kw_c(69u8)
+    kw_ins(13u8, 1u32)
+    kw_simd_emit_addr(dst_arr, i_slot, i_vt)
+    if is_sqrt {
+        kw_simd_emit_addr(a_arr, i_slot, i_vt)
+        kw_simd_mem(KW_SIMD_V128_LOAD)
+        kw_simd_op(simd_op)
+    } else if scalar_ex != IR_NONE && scalar_lhs {
+        kw_as(scalar_ex, IR_TY_F32, 0u32)
+        kw_simd_op(KW_SIMD_F32X4_SPLAT)
+        kw_simd_emit_addr(a_arr, i_slot, i_vt)
+        kw_simd_mem(KW_SIMD_V128_LOAD)
+        kw_simd_op(simd_op)
+    } else if scalar_ex != IR_NONE {
+        kw_simd_emit_addr(a_arr, i_slot, i_vt)
+        kw_simd_mem(KW_SIMD_V128_LOAD)
+        kw_as(scalar_ex, IR_TY_F32, 0u32)
+        kw_simd_op(KW_SIMD_F32X4_SPLAT)
+        kw_simd_op(simd_op)
+    } else {
+        kw_simd_emit_addr(a_arr, i_slot, i_vt)
+        kw_simd_mem(KW_SIMD_V128_LOAD)
+        kw_simd_emit_addr(b_arr, i_slot, i_vt)
+        kw_simd_mem(KW_SIMD_V128_LOAD)
+        kw_simd_op(simd_op)
+    }
+    kw_simd_mem(KW_SIMD_V128_STORE)
+    kw_ins(32u8, i_slot)
+    if i_vt == KW_I64 {
+        kw_c(66u8)
+        kw_sleb_c(4i64)
+        kw_c(124u8)
+    } else {
+        kw_i32(4u32)
+        kw_c(106u8)
+    }
+    kw_ins(33u8, i_slot)
+    kw_ins(12u8, 0u32)
+    kw_c(11u8)
+    kw_c(11u8)
+    if vec_end < n_iters {
+        kw_emit_while(cur, depth)
+    }
+    return true
+}
+
 // loop_depth counts intervening if labels, reset at the innermost loop.
 func kw_emit_block(head: u32, depth: u32, loop_depth: u32) {
     if depth >= 32u32 {
@@ -1145,6 +1512,8 @@ func kw_emit_block(head: u32, depth: u32, loop_depth: u32) {
         return
     }
     var cur: u32 = head
+    var prev2: u32 = IR_NONE
+    var prev1: u32 = IR_NONE
     var steps: u32
     while cur < g_ir_st_count && steps < IR_MAX_STMTS && !kw_failed {
         steps += 1
@@ -1219,17 +1588,9 @@ func kw_emit_block(head: u32, depth: u32, loop_depth: u32) {
             }
             kw_c(11u8)
         } else if k == IR_STMT_WHILE {
-            kw_c(2u8)
-            kw_c(KW_VOID)
-            kw_c(3u8)
-            kw_c(KW_VOID)
-            kw_as(ex, IR_TY_BOOL, 0u32)
-            kw_c(69u8)
-            kw_ins(13u8, 1u32)
-            kw_emit_block(ir_st_then[cur], depth + 1, 0u32)
-            kw_ins(12u8, 0u32)
-            kw_c(11u8)
-            kw_c(11u8)
+            if !kw_simd_try_emit_while(cur, prev2, prev1, depth) {
+                kw_emit_while(cur, depth)
+            }
         } else if k == IR_STMT_BREAK {
             kw_ins(12u8, loop_depth + 1)
         } else if k == IR_STMT_CONTINUE {
@@ -1264,6 +1625,10 @@ func kw_emit_block(head: u32, depth: u32, loop_depth: u32) {
         } else if k != IR_STMT_NOP {
             kw_failed = true
             return
+        }
+        if k != IR_STMT_NOP {
+            prev2 = prev1
+            prev1 = cur
         }
         cur = ir_st_next[cur]
     }
