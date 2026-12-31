@@ -459,16 +459,212 @@ func dot(a: browser.Value, b: browser.Value) -> f64 {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+func sunDirection(o: browser.Value) -> browser.Value {
+    let m = browser.Global().Math
+    let dir = vector(o.sun ?? [-0.56, 0.86, 0.43])
+    // Normalize the ratios so even subnormal input retains its direction.
+    let scale = m.max(m.abs(dir[0]), m.abs(dir[1]), m.abs(dir[2]))
+    ensure(scale > 0, "Sun direction cannot be zero")
+    let x = dir[0] / scale
+    let y = dir[1] / scale
+    let z = dir[2] / scale
+    let len = m.hypot(x, y, z)
+    return [x / len, y / len, z / len]
+}
+
+// The same single-scattering model as std.render.EvalPhysicalSky, at
+// sea level. Distances are in km, extinction coefficients in inverse km.
+// radius2 is the scatterer's squared distance from the planet center.
+// along is its position dotted with the direction toward the sun.
+func skyTransmission(s: browser.Value, radius2: f64, along: f64, air: f64, mist: f64, ozone: f64) {
+    let m = browser.Global().Math
+    if along < 0 && along * along > radius2 - s.planet * s.planet {
+        s.trans.fill(0)
+        return
+    }
+    let step = (m.sqrt(along * along + s.top * s.top - radius2) - along) / 6
+    var r = air
+    var a = mist
+    var o = ozone
+    for i in 0..6 {
+        let t = step * (i + 0.5)
+        let h = m.max(0, m.sqrt(radius2 + t * (2 * along + t)) - s.planet)
+        r += step * m.exp(-h / 8)
+        a += step * m.exp(-h / 1.2)
+        o += step * m.max(0, 1 - m.abs(h - 25) / 15)
+    }
+    for c in 0..3 {
+        s.trans[c] = m.exp(-s.ray[c] * r - s.extinction * a - s.ozone[c] * o)
+    }
+}
+
+// View optical depth is constant across a latitude. At each midpoint
+// tabulate the slowly varying source terms in the cosine of the relative
+// azimuth. Evaluate the sharp forward scattering separately at every texel.
+func skyBands(s: browser.Value, y: f64, span: f64) {
+    let m = browser.Global().Math
+    let b = s.planet * y
+    let step = (m.sqrt(b * b + s.top * s.top - s.planet * s.planet) - b) / 12
+    var air = 0.0
+    var mist = 0.0
+    var ozone = 0.0
+    s.table.fill(0)
+    for i in 0..12 {
+        let t = (i + 0.5) * step
+        let r2 = s.planet * s.planet + t * (2 * b + t)
+        let h = m.max(0, m.sqrt(r2) - s.planet)
+        let dr = step * m.exp(-h / 8)
+        let da = step * m.exp(-h / 1.2)
+        let dz = step * m.max(0, 1 - m.abs(h - 25) / 15)
+        for j in 0..s.bins + 1 {
+            let mu = y * s.vertical + span * (2 * j / s.bins - 1)
+            skyTransmission(s, r2, s.planet * s.vertical + t * mu, air + dr * 0.5, mist + da * 0.5, ozone + dz * 0.5)
+            for c in 0..3 {
+                s.table[j * 6 + c] += dr * s.ray[c] * s.trans[c]
+                s.table[j * 6 + 3 + c] += da * s.mie * s.trans[c]
+            }
+        }
+        air += dr
+        mist += da
+        ozone += dz
+    }
+    if s.disc {
+        for c in 0..3 {
+            s.trans[c] = m.exp(-s.ray[c] * air - s.extinction * mist - s.ozone[c] * ozone)
+        }
+    }
+}
+
+// Integrate the solar disc in solid angle. A tiny sun between pixel
+// centers must still contribute, including when it straddles the seam.
+func skyDisc(s: browser.Value, row: f64) {
+    let m = browser.Global().Math
+    let top = m.cos(row * s.step)
+    let bottom = m.cos((row + 1) * s.step)
+    let high = m.min(top, m.sin(m.min(m.PI / 2, s.elevation + s.radius)))
+    let low = m.max(0, bottom, m.sin(s.elevation - s.radius))
+    if high <= low {
+        return
+    }
+    let center = s.azimuth / s.step + s.width / 2
+    let cosSun = m.cos(s.radius)
+    let sinSun = m.sin(s.radius)
+    let dy = (high - low) / 8
+    for i in 0..8 {
+        let y = low + dy * (i + 0.5)
+        let span = s.horizontal * m.sqrt(m.max(0, 1 - y * y))
+        let rim = (cosSun - y * s.vertical) / m.max(0.000000000000001, span)
+        let half = m.acos(m.max(-1, m.min(1, rim))) / s.step
+        let left = center - half
+        let right = center + half
+        for x in m.floor(left)..m.ceil(right) {
+            let start = m.max(left, x)
+            let end = m.min(right, x + 1)
+            let mu = y * s.vertical + span * m.cos(((start + end) * 0.5 - center) * s.step)
+            let limb = 0.4 + 0.6 * m.sqrt(m.max(0, 1 - m.max(0, 1 - mu * mu) / (sinSun * sinSun)))
+            let gain = s.power * 25 * limb * (end - start) * dy / (top - bottom)
+            let k = 3 * (row * s.width + (x + s.width) % s.width)
+            for c in 0..3 {
+                s.pixels[k + c] += gain * s.trans[c]
+            }
+        }
+    }
+}
+
+// Bake once and share the linear RGB panorama between the live scene and
+// a traced still. Keep the disc off when a separate sun lights the scene.
+@export("daylight")
+func daylight(options: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let o = options ?? browser.Object.{  }
+    let width = o.width ?? 512
+    ensure(env.Number.isInteger(width) && width >= 16 && width <= 4096 && width % 2 == 0, "Daylight width must be even and between 16 and 4096")
+    let height = width / 2
+    let sun = sunDirection(o)
+    let ground = linearColor(o.ground ?? [0.25, 0.23, 0.20])
+    let power = 20 * range(o.brightness ?? 1, 0, 64)
+    let mie = 0.001998 * range(o.turbidity ?? 2, 1, 20)
+    let ozone = range(o.ozone ?? 1, 0, 10)
+    let radius = range(o.sunRadius ?? 0.004651, 0.0001, 0.5)
+    let disc = o.disc ?? false
+    ensure(browser.Type(disc) == "boolean", "Daylight disc must be a boolean")
+    let step = m.PI / height
+    let pixels = browser.New(env.Float32Array, 3 * width * height)
+    let image = browser.Object.{ width: width, height: height, pixels: pixels }
+    if power == 0 {
+        return image
+    }
+    let bins = 32
+    let s = browser.Object.{ planet: 6360, top: 6460, ray: [0.005802, 0.013558, 0.0331], mie: mie, extinction: 1.11 * mie, ozone: [0.00065 * ozone, 0.001881 * ozone, 0.000085 * ozone], power: power, vertical: sun[1], horizontal: m.hypot(sun[0], sun[2]), azimuth: m.atan2(sun[2], sun[0]), elevation: m.asin(sun[1]), radius: radius, disc: disc, step: step, width: width, pixels: pixels, trans: browser.New(env.Float64Array, 3), bins: bins, table: browser.New(env.Float64Array, 6 * (bins + 1)) }
+    // Lambertian ground bounce, smoothly joined to the sky at the horizon.
+    skyTransmission(s, s.planet * s.planet, s.planet * sun[1], 0, 0, 0)
+    // Keep the few rows under the disc for the live camera. The rest of
+    // the engine consumes the integrated pixels, including the traced still.
+    if disc && s.elevation + radius > 0 {
+        let from = m.max(0, m.floor((m.PI / 2 - s.elevation - radius) / step))
+        let end = m.min(m.ceil(height / 2), m.ceil((m.PI / 2 - s.elevation + radius) / step))
+        let strip = browser.New(env.Float32Array, (end - from) * 3 * width)
+        let color = [25 * power * s.trans[0], 25 * power * s.trans[1], 25 * power * s.trans[2]]
+        image.solarDisc = browser.Object.{ direction: sun, radius: radius, color: color, start: from, sky: strip }
+    }
+    let ambient = 0.08 * m.min(1, m.max(0, sun[1] + 0.15))
+    let tint = [0.65, 0.85, 1.15]
+    let bounce = browser.New(env.Float32Array, 3 * width)
+    let directions = browser.New(env.Float64Array, width)
+    for x in 0..width {
+        directions[x] = m.cos((x + 0.5) * step - m.PI - s.azimuth)
+        for c in 0..3 {
+            bounce[3 * x + c] = power * ground[c] * (m.max(0, sun[1]) * s.trans[c] + ambient * tint[c]) / m.PI
+        }
+    }
+    let g = 0.76
+    for row in 0..height {
+        let y = m.cos((row + 0.5) * step)
+        let index = row * 3 * width
+        if y <= -0.04 {
+            pixels.set(bounce, index)
+            continue
+        }
+        let t = m.min(1, 1 + y / 0.04)
+        let weight = t * t * (3 - 2 * t)
+        let up = m.max(0, y)
+        let span = s.horizontal * m.sqrt(m.max(0, 1 - up * up))
+        skyBands(s, up, span)
+        for x in 0..width {
+            let mu = up * sun[1] + span * directions[x]
+            let r = 3 * (1 + mu * mu) / (16 * m.PI)
+            let d = 1 + g * g - 2 * g * mu
+            let a = (1 - g * g) / (4 * m.PI * d * m.sqrt(d))
+            let slot = (directions[x] + 1) * bins * 0.5
+            let base = m.min(bins - 1, m.floor(slot))
+            let f = slot - base
+            for c in 0..3 {
+                let k = base * 6 + c
+                let p = (1 - f) * s.table[k] + f * s.table[k + 6]
+                let q = (1 - f) * s.table[k + 3] + f * s.table[k + 9]
+                pixels[index + 3 * x + c] = power * weight * (r * p + a * q) + (1 - weight) * bounce[c]
+            }
+        }
+        if image.solarDisc {
+            let discData = image.solarDisc
+            let offset = (row - discData.start) * 3 * width
+            if offset >= 0 && offset < discData.sky.length {
+                discData.sky.set(pixels.subarray(index, index + 3 * width), offset)
+            }
+            skyDisc(s, row)
+        }
+    }
+    return image
+}
+
 // A right-handed light camera. Put the subject at shadow depth 0.5,
 // with enough room for the surface below it to receive the whole shadow.
 func sunlight(s: browser.Value) {
     let m = browser.Global().Math
     let f = s.frame
     let o = s.options
-    let dir = vector(o.sun ?? [-0.56, 0.86, 0.43])
-    let len = m.hypot(dir[0], dir[1], dir[2])
-    ensure(len > 0, "Sun direction cannot be zero")
-    let z = [dir[0] / len, dir[1] / len, dir[2] / len]
+    let z = sunDirection(o)
     let horizontal = m.hypot(z[0], z[2])
     let x = if horizontal > 0.00001 {
         [z[2] / horizontal, 0, -z[0] / horizontal]

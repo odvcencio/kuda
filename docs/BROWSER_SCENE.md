@@ -109,6 +109,39 @@ triangle.position[2] = 0.4
 
 Add objects, materials and lights before showing the scene. `scene.show(world)` returns a promise for the ready scene or `null` after an error. Assign `world.onError` to handle errors yourself. Otherwise Kuda shows a message on the page. Call `scene.destroy(world)` when removing the scene. It releases GPU resources and event handlers, and preserves a caller-supplied canvas or device.
 
+## Light a scene with a panorama
+
+Use one sky for the backdrop, the light on painted surfaces and the reflections in polished metal. Point the sun in the same direction in both calls. Try the [reflecting pool](../examples/browser_daylight/main.kd) or see how the [brass camera](../examples/browser_studio/main.kd) uses bright studio panels with a plain backdrop.
+
+```kuda
+let sun = [-0.6, 0.4, -1]
+let sky = scene.daylight(browser.Object.{ sun: sun, turbidity: 2.7 })
+let light = browser.Object.{ map: sky, softShadows: true, sunRadius: 0.018 }
+let film = browser.Object.{ contactRadius: 0.18 }
+let world = scene.create(browser.Object.{ sun: sun, environment: light, film: film, studio: false })
+scene.sphere(world, [0, 1, 0], 1, browser.Object.{ color: "#dcc49c", metallic: 1, roughness: 0.16 })
+scene.floor(world, browser.Object.{ color: "#948d81" })
+scene.show(world)
+```
+
+`scene.daylight` bakes a linear RGB sky once. Its even `width` ranges from 16 to 4096 pixels and defaults to 512. The height is half the width. Change the haze with `turbidity` (1–20), scale the sky with `brightness` (0–64), or tint the lower hemisphere with `ground`. The `ozone` scale ranges from 0 to 10. Set `disc: true` to include the solar disc in the map. Its `sunRadius` is an angle in radians, about 0.00465 by default. Leave the disc off when the directional sun already supplies that light.
+
+You can supply your own `environment.map` with `width`, `height` and `pixels`. Use a `Float32Array` of finite, nonnegative RGB triples in row order. Values above 1 carry bright reflections. The top of the panorama points up (+Y), the center faces +X and moving right turns toward +Z. Each dimension can be up to 8192 pixels, subject to the device's storage buffer limit. Keep the pixels unchanged for the lifetime of the scene.
+
+The GPU builds the diffuse and roughness filters when it creates the renderer. The same options work with material maps in `std.scene3d.createScene3D`.
+
+| Setting | Effect |
+| --- | --- |
+| `environment.background: false` | Keep the map for lighting and reflections while showing the scene's background color. |
+| `environment.mapSide` | Set the cube face width to a power of two from 16 to 1024. Automatic sizing stops at 512. Larger faces use more GPU memory. |
+| `environment.softShadows: true` | Search the directional shadow map for blockers. The transition widens with distance from the blocker and with `environment.sunRadius`, the sine of the light's angular radius. The default uses a fixed filter. |
+| `film.contactRadius` | Look for nearby surfaces within this distance in metres. A positive value adds a half-resolution depth pass. `film.occlusion` controls its strength. Hidden surfaces outside the camera view cannot contribute. |
+| `reflection.scale` | Set the width and height of the planar reflection relative to the main view, from 0.125 to 1. The default is one third. |
+
+For nearby reflections, pass a `probe` with a `center` inside its `min` and `max` bounds. Set `dynamic: true` to include objects with animated poses. Call `scene3d.refreshProbe(world.renderer)` before a draw to recapture the scene. With a panorama, uncovered directions show the distant map. The probe filters roughness and diffuse bounce by default with a map. Set `probe.prefilter` explicitly to choose that filter or the cheaper mip chain.
+
+Browser `render.capture` inherits the environment map. Pass `environment` or `sky` to the capture to override it. Traced rays see the map even if the live view hides the backdrop.
+
 ## Give a surface a clear coat
 
 Use `openPBR` on a material for a second set of highlights over the base. Reuse the same material object to share a texture layer across many objects. Try the [three finishes example](../examples/browser_openpbr/main.kd) to compare lacquer, brushed copper and velvet under the same lights.
@@ -121,7 +154,7 @@ scene.sphere(world, [0, 0.8, 0], 0.8, paint)
 
 The browser accepts the [OpenPBR Surface](https://academysoftwarefoundation.github.io/OpenPBR/) input names. Set `base_color` and tint colors as linear RGB triples. `color` multiplies the base and defaults to white for an OpenPBR material. When you omit `base_color`, `specular_roughness` or `base_metalness`, the renderer reads that channel from the material maps. Supply a normal map through the first two channels of `surface`. You can also pass the packed map as `materials`.
 
-The sun and clustered lights evaluate rough diffuse reflection, dielectric and F82 metal reflection, signed anisotropy, clearcoat, fuzz and thin-film interference. Use nanometres for `thin_film_thickness`. Emission uses `emission_color` times `emission_luminance` in the scene's lighting units. Sky and reflection probes approximate the layers with a single specular lobe. The opaque pass requires `geometry_opacity` of 1 and zero `transmission_weight` and `subsurface_weight`. It rejects unsupported active layers before uploading the scene.
+The sun and clustered lights evaluate rough diffuse reflection, dielectric and F82 metal reflection, signed anisotropy, clearcoat, fuzz and thin-film interference. Use nanometres for `thin_film_thickness`. Emission uses `emission_color` times `emission_luminance` in the scene's lighting units. Filtered panoramas and probes sample the coat and base at separate roughnesses. Each indirect highlight is isotropic. The two-color sky alone approximates the layers with one highlight. The opaque pass requires `geometry_opacity` of 1 and zero `transmission_weight` and `subsurface_weight`. It rejects unsupported active layers before uploading the scene.
 
 For `std.scene3d.createScene3D`, pass `openPBR` alongside `pixels` and `materials`. Give it one property object per texture layer, in atlas order. An empty object uses the maps and default finish. Omit the entire array to keep the simpler metallic and roughness shader. The browser module `std.openpbr` also exposes `pack` for validating a property array and `shader` for custom pipelines. Bind the packed buffer as read-only storage at group 0, binding 22. `opMaterial` resolves a layer and its map samples. `opEval` expects unit view and light vectors in the tangent frame with +Z along the normal, plus the squared sine of the light's angular radius. It returns the reflected factor multiplied by π and the incident cosine.
 
