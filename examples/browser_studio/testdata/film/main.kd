@@ -22,6 +22,9 @@ func chart(d: browser.Value, w: f64, h: f64, profile: browser.Value) {
     let depth = d.createTexture(browser.Object.{ size: [w, h], format: "depth32float", usage: use.TEXTURE_BINDING + use.RENDER_ATTACHMENT })
     let owned = [input, depth, out]
     let options = browser.Object.{ grain: 0, vignette: 0, blur: 0, occlusion: 0, bloom: profile[0], diffusion: profile[1], halation: profile[2], streak: profile[3] }
+    if profile.length > 4 {
+        options.lut = profile[4]
+    }
     let cfg = browser.Object.{ device: d, width: w, height: h, options: options, format: "rgba8unorm", owned: owned, color: input.createView(), depth: depth.createView() }
     let film = scene3d.createFilm(cfg)
     demand(!(!film.diffused) == (profile[0] > 0 && (profile[1] > 0 || profile[2] > 0)), "Unexpected scatter path")
@@ -55,6 +58,10 @@ func chart(d: browser.Value, w: f64, h: f64, profile: browser.Value) {
                 data[p] = val
                 data[p + 1] = val
                 data[p + 2] = val
+                if profile.length > 4 && val > 0 {
+                    data[p + 1] = 0x3000
+                    data[p + 2] = 0x2600
+                }
                 data[p + 3] = 0x3c00
             }
         }
@@ -152,12 +159,74 @@ func checkSize(device: browser.Value, w: f64, h: f64) {
     return result
 }
 
+func cubes(d: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    let identity = scene3d.colorLut(17, |r: f64, g: f64, b: f64| [r, g, b])
+    let rotate = scene3d.colorLut(2, |r: f64, g: f64, b: f64| [b, r, g])
+    let split = scene3d.colorLut(9, |r: f64, g: f64, b: f64| [g * b, b * r, r * g])
+    let reference = browser.Await(chart(d, 127, 65, [0, 0, 0, 0, null]))
+    let matchImage = browser.Await(chart(d, 127, 65, [0, 0, 0, 0, identity]))
+    let permuted = browser.Await(chart(d, 127, 65, [0, 0, 0, 0, rotate]))
+    let mapped = browser.Await(chart(d, 127, 65, [0, 0, 0, 0, split]))
+    demand(matchImage.resources == reference.resources + 1, "Expected just the color cube")
+    var identityError = 0
+    for f in 0..6 {
+        for j in 0..(4 * reference.w) {
+            let idx = f * reference.row + j
+            identityError = m.max(identityError, m.abs(reference.data[idx] - matchImage.data[idx]))
+        }
+    }
+    demand(identityError <= 1, "Identity grade changed a channel by more than one code")
+    let plate = []
+    var worst = 0
+    for i in 0..6 {
+        let a = scan(reference, i, 63)
+        let b = scan(matchImage, i, 63)
+        let c = scan(permuted, i, 63)
+        let e = scan(mapped, i, 63)
+        if i == 1 {
+            demand(a[0] > a[1] + 50 && a[1] > a[2] + 35, "Color chart is flat")
+        }
+        for j in 0..3 {
+            let adjacent = a[(j + 1) % 3]
+            let previous = a[(j + 2) % 3]
+            worst = m.max(worst, m.abs(a[j] - b[j]), m.abs(previous - c[j]), m.abs(adjacent * previous / 255 - e[j]))
+        }
+        plate.push([a, b, c, e])
+    }
+    demand(worst <= 2, "Unexpected color cube interpolation")
+    let bad = [false, browser.Object.{ side: 1 }, browser.Object.{ side: 66 }, browser.Object.{ side: 2.5 }, browser.Object.{ side: 3, pixels: rotate.pixels }, browser.Object.{ side: 2, pixels: env.Array.from(rotate.pixels) }]
+    for invalid in [-0.0001, 1.001, env.NaN, env.Infinity] {
+        let row = rotate.pixels.slice()
+        row[23] = invalid
+        bad.push(browser.Object.{ side: 2, pixels: row })
+    }
+    for lut in bad {
+        let rejected = browser.Try(|unused: browser.Value| {
+            scene3d.createFilm(browser.Object.{ device: d, width: 2, height: 1, owned: [], options: browser.Object.{ lut: lut } })
+            return false
+        }, |err: browser.Value| true)
+        demand(rejected, "Invalid color cube")
+    }
+    let invalidInputs = [[1, |r: f64, g: f64, b: f64| [r, g, b]], [65.1, null], [2, null], [2, |r: f64, g: f64, b: f64| [r, g]], [2, |r: f64, g: f64, b: f64| [r, g, 2 * b]]]
+    for arg in invalidInputs {
+        let rejected = browser.Try(|unused: browser.Value| {
+            scene3d.colorLut(arg[0], arg[1])
+            return false
+        }, |err: browser.Value| true)
+        demand(rejected, "Accepted invalid transform")
+    }
+    return browser.Object.{ worst: worst, identityError: identityError, plate: plate, rejected: bad.length + invalidInputs.length }
+}
+
 func run() {
     let env = browser.Global()
     let adapter = browser.Await(env.navigator.gpu.requestAdapter())
     let device = browser.Await(adapter.requestDevice())
     device.pushErrorScope("validation")
     let report = browser.Object.{ data: [], rejected: 0 }
+    report.cubes = browser.Await(cubes(device))
     for a in ["diffusion", "halation"] {
         for v in [-0.0001, 1.0001, "0.5", env.NaN, env.Infinity, true] {
             let opts = browser.Object.{ bloom: 0 }
