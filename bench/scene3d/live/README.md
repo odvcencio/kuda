@@ -10,7 +10,7 @@ cp bench/scene3d/live/index.html site/public/gpu.js dist/field/
 python3 -m http.server 8000 --bind 127.0.0.1 --directory dist/field
 ```
 
-Open [the field](http://127.0.0.1:8000/) in a foreground WebGPU tab. It uses the classic site's lit mesh shader and KGPU player. The camera orbits 9,216 animated prisms, a beacon and a ring. Both the color and depth attachments are 2560 × 1440 regardless of CSS size. The interactive site's smaller presets keep their existing controls.
+Open [the field](http://127.0.0.1:8000/) in a foreground WebGPU tab. It uses the classic site's lit mesh shader and KGPU player. The camera orbits 9,216 animated prisms, a beacon and a ring. The client tests groups of eight prisms and then individual cells against the frustum before animation. It uploads only the populated prefix of a persistent instance buffer. Both the color and depth attachments are 2560 × 1440 regardless of CSS size. The interactive site's smaller presets keep their existing controls.
 
 Each run warms up for 60 frames, then measures the same 600 animation steps with at most three submissions outstanding. Time advances by 1/120 second per step. The clock includes draining the last GPU submissions. Results appear below the canvas and in `window.fieldResult`.
 
