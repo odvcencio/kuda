@@ -224,6 +224,14 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     let fragment = browser.Object.{ module: lit, entryPoint: "shade", targets: [browser.Object.{ format: s.colorFormat }] }
     if s.mirror {
         fragment.constants = browser.Object.{ planeY: s.mirror.height }
+        if s.mirror.water {
+            let b = s.mirror.water.bounds
+            fragment.constants.waterX = b[0]
+            fragment.constants.waterZ = b[1]
+            fragment.constants.waterWidth = b[2]
+            fragment.constants.waterDepth = b[3]
+            fragment.constants.waveStrength = s.mirror.strength
+        }
     }
     // Dense scenes can spend more time shading hidden fragments than
     // projecting the same geometry twice. A depth prepass uses the same
@@ -284,6 +292,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
         s.mirror.depth = texture(s, dims, "depth24plus", t.RENDER_ATTACHMENT).createView()
         let mirrorFilter = d.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear" })
         base.push(entry(10, s.mirror.image), entry(11, mirrorFilter))
+        if s.mirror.water {
+            base.push(entry(18, s.mirror.water.view))
+        }
     }
     if s.pbr {
         base.push(entry(12, s.materials), buf(13, s.environment))
@@ -483,6 +494,17 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
     if config.reflection {
         require(env.Number.isFinite(config.reflection.height) && env.Number.isFinite(env.Math.fround(config.reflection.height)), "expected a finite reflection height")
         s.mirror = browser.Object.{ height: config.reflection.height }
+        let water = config.reflection.water
+        if water {
+            let b = water.bounds
+            require(water.device == device && water.view && b && b.length == 4 && !water.closed && config.materials, "water reflections need a live field on this device, bounds and material maps")
+            for v in b {
+                require(env.Number.isFinite(v) && env.Number.isFinite(env.Math.fround(v)), "invalid water bounds")
+            }
+            require(env.Math.fround(b[2]) > 0 && env.Math.fround(b[3]) > 0, "invalid water span")
+            s.mirror.water = water
+            s.mirror.strength = setting(config.reflection.strength ?? 1, 0, 8)
+        }
     }
     s.hdr = !(!config.film)
     s.pbr = !(!config.materials)
@@ -942,6 +964,9 @@ func lighting(specular: bool, mirror: browser.Value, pbr: bool, hdr: bool, probe
     if pbr {
         code += materialShader() + mappedLights()
     }
+    if mirror && mirror.water {
+        code += waterShader()
+    }
     code += "@group(0) @binding(2) var<storage, read> clusters: array<u32>;\n"
     code += "@group(0) @binding(3) var<storage, read> world: array<Row>;\n"
     code += "@group(0) @binding(4) var atlas: texture_2d_array<f32>;\n"
@@ -979,8 +1004,17 @@ func lighting(specular: bool, mirror: browser.Value, pbr: bool, hdr: bool, probe
     if pbr {
         code += "    let sample = textureSample(materials,repeatUV,v.uv,i32(v.mat.x));\n"
         code += "    let view = unit3(f.eye.xyz-v.pos);\n"
-        code += "    let n = mappedNormal(unit3(v.normal),v.pos,v.uv,(sample.rg*255.0-128.0)/127.0);\n"
+        code += "    let mapped = mappedNormal(unit3(v.normal),v.pos,v.uv,(sample.rg*255.0-128.0)/127.0);\n"
         code += "    let roughness = clamp(sample.b*(1.0-0.48*clamp(v.tint.w,0.0,1.0)),0.055,1.0);\n"
+        if mirror && mirror.water {
+            code += "    var slope = vec2f(0);\n"
+            code += "    if (abs(v.pos.y-planeY)<0.0005 && v.normal.y>0.99) " + open + "\n"
+            code += "        slope = waveSlope(v.pos.xz)*(1.0-smoothstep(0.32,0.69,roughness));\n"
+            code += "    }\n"
+            code += "    let n = unit3(mapped-vec3f(slope.x,0.0,slope.y));\n"
+        } else {
+            code += "    let n = mapped;\n"
+        }
         code += "    let bsdf = makeBrdf(n,view,albedo,roughness,sample.a);\n"
     } else {
         code += "    let n = normalize(v.normal);\n"
@@ -1063,7 +1097,14 @@ func lighting(specular: bool, mirror: browser.Value, pbr: bool, hdr: bool, probe
     if mirror && pbr {
         code += "    if (abs(v.pos.y-planeY)<0.0005 && v.normal.y>0.99) " + open + "\n"
         code += "        let uvw = v.clip.xy*f.size.xy/vec2f(16,9);\n"
-        code += "        let wave = vec2f(n.x*0.012,n.z*0.045)+(texel.a-0.5)*vec2f(0.001,0.008);\n"
+        code += "        var wave = vec2f(mapped.x*0.012,mapped.z*0.045)+(texel.a-0.5)*vec2f(0.001,0.008);\n"
+        if mirror.water {
+            // Project the change in the reflected ray into screen space.
+            // Keep the ripple motion aligned during camera rolls and pans.
+            code += "        let rayDelta = reflect(-view,n)-reflect(-view,mapped);\n"
+            code += "        let shift = (f.projection*f.view*vec4f(rayDelta,0.0)).xy;\n"
+            code += "        wave += clamp(shift*vec2f(0.166,-0.166),vec2f(-0.034),vec2f(0.034));\n"
+        }
         code += "        let blur = vec2f(0.0003,0.013)*roughness;\n"
         code += "        let l = textureSampleLevel(reflection,clampMirror,uvw+wave-blur,0.0);\n"
         code += "        let r = textureSampleLevel(reflection,clampMirror,uvw+wave+blur,0.0);\n"
@@ -1199,6 +1240,25 @@ func refraction() -> str {
     code += "    let b = 1.0+dot(c,vec3f(0.16,0.84,0.35));\n"
     code += "    let crossTerm = dot(c,vec3f(0.36,-0.32,0.35));\n"
     code += "    return 1.0/(0.14+abs(a*b-crossTerm*crossTerm));\n"
+    code += "}\n"
+    return code
+}
+
+// World X and Z map to texture U and V. Taper at the boundary so
+// disturbances blend into the existing surface outside the field.
+func waterShader() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = "@group(0) @binding(18) var waveData: texture_2d<f32>;\n"
+    code += "override waterX: f32 = 0.0;\n"
+    code += "override waterZ: f32 = 0.0;\n"
+    code += "override waterWidth: f32 = 1.0;\n"
+    code += "override waterDepth: f32 = 1.0;\n"
+    code += "override waveStrength: f32 = 1.0;\n"
+    code += "fn waveSlope(p: vec2f) -> vec2f " + open + "\n"
+    code += "    let uv = (p-vec2f(waterX,waterZ))/vec2f(waterWidth,waterDepth);\n"
+    code += "    let r = min(uv,vec2f(1.0)-uv)*vec2f(textureDimensions(waveData));\n"
+    code += "    let fade = smoothstep(0.0,3.0,min(r.x,r.y));\n"
+    code += "    return textureSampleLevel(waveData,clampMirror,uv,0.0).xy*(waveStrength*fade);\n"
     code += "}\n"
     return code
 }

@@ -365,7 +365,7 @@ The linker follows local dotted imports inside the same project, including proje
 
 ### Link a 3D scene or camera
 
-With `--target=browser`, import `std.scene` to assemble a scene, `std.scene3d` for the WebGPU renderer, or `std.camera` for the camera adapter. The compiler bundles these modules. A single file can use them offline without a project manifest. Call the names each module publishes with `@export`, such as `scene.create(null)` and `scene3d.meshLayout()`. The linker omits unused functions in the bundled modules. Only the entry file's own exports appear in the JavaScript API.
+With `--target=browser`, import `std.scene` to assemble a scene, `std.scene3d` for the WebGPU renderer, `std.water` for ripples or `std.camera` for the camera adapter. The compiler bundles these modules. A single file can use them offline without a project manifest. Call the names each module publishes with `@export`, such as `scene.create(null)` and `scene3d.meshLayout()`. The linker omits unused functions in the bundled modules. Only the entry file's own exports appear in the JavaScript API.
 
 Save this as `rig.kd` to create a camera with default settings.
 
@@ -689,6 +689,32 @@ Use Float32Array for floating-point buffers. The pose palette holds one column-m
 Set `config.caustics = true` before creating the renderer to enable animated volumetric caustics. Start with strength 1. Use a symmetric perspective projection, a rigid camera transform and a direction toward the sun with Y at least 0.1. The scene uses Y up. Leave the option off to omit the extra compute pass and 3D texture.
 
 This effect approximates a rippling horizontal refractor with three waves. The GPU integrates single scattering and directional shadow visibility every half world unit along 160 × 90 rays. Each opaque surface samples the accumulated light up to its depth, capped at 16 units. Direct caustic highlights use the same wave field at the surface and fade over distances 20–32. The model assumes a uniform medium throughout the view. It does not trace photons, infer water boundaries or shade empty sky pixels.
+
+### Simulate ripples on a reflecting plane
+
+For an interactive example, [add a water field to a scene](BROWSER_SCENE.md#make-a-tap-disturb-a-reflection). Browser builds include `std.water`. The GPU integrates a damped, linear shallow-water wave equation on a rectangular grid with closed edges. Each impact moves water between cells. This model assumes a fixed mean depth and a single height per point. It cannot represent overhangs, breaking waves or spray.
+
+Call `water.create(device, options)` once. Coordinates, radii and depths use metres.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `width`, `height` | 256, 768 | Cell counts along X and Z. Each must be an integer of at least two. Both grids must fit the device limits. |
+| `x`, `z` | 0, 0 | Minimum corner of the patch. The first cell centre is half a cell inside it. |
+| `cell`, `depth` | 0.028, 0.018 | Cell spacing and mean water depth. |
+| `hz`, `damping` | 120, 1.6 | Fixed steps per second and exponential amplitude decay rate per second. Use zero damping to omit that decay. |
+
+Creation rejects unstable settings. Keep `9.81 * depth / (cell * hz)²` below 0.5. If a smaller cell or greater depth takes you over this limit, raise the tick rate.
+
+Choose one clock for each field.
+
+- With a scene clock, call `water.drop(field, x, z, radius, height)` for each contact, then `water.advance(field, encoder, elapsedSeconds)` once per draw. Use elapsed seconds starting at zero. Repeated draws in a tick keep the queued contacts for the next tick. After a pause, the field advances at most 12 ticks and applies queued contacts on the last one. A full queue makes `drop` return `false`.
+- With a simulation clock, call `water.step(field, encoder, impacts)` once per tick. Supply a `Float32Array` of up to 128 consecutive X, Z, radius and signed height tuples. An empty array advances the waves. Submit the command buffer before the next call because the field reuses its upload buffer.
+
+Both paths resolve small contacts across at least 1.5 cells of radius. Heights are relative to the resting plane. The public height is limited to one depth above or below it.
+
+For `std.scene3d`, set `config.reflection` to `browser.Object.{ height: 0, water: field, strength: 1 }` and supply material maps. The field and renderer must use the same device. Upward-facing smooth surfaces at that height use wave slopes to change lighting and reflections. Strength ranges from 0 to 8. The plane's geometry and the volumetric caustics are independent of the field.
+
+Custom shaders can sample `field.view`, an RGBA16Float texture that stays bound across ticks. Its channels hold the X and Z slopes, height in metres and vertical speed in metres per second. Map world XZ through `field.bounds`, which contains the minimum X, minimum Z and the two spans. Call `water.destroy(field)` when the last renderer using it has stopped.
 
 ## Write shaders
 

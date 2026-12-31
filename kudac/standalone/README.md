@@ -3362,7 +3362,7 @@ func main() {
 
 [The language of the browser target](../../docs/WEB_AND_GFX3D.md#the-language-of-the-browser-target) lists the functions and describes `defer`, `@embed_str` and exported constants.
 
-Browser builds can [link a 3D scene or camera](../../docs/WEB_AND_GFX3D.md#link-a-3d-scene-or-camera) using `import std.scene`, `import std.scene3d` or `import std.camera`. The compiler includes the camera WebAssembly module automatically when the program uses `scene.show` or `camera.createCamera`. You only need to serve the emitted JavaScript module alongside your page.
+Browser builds can [link a 3D scene or camera](../../docs/WEB_AND_GFX3D.md#link-a-3d-scene-or-camera) using `import std.scene`, `import std.scene3d`, `import std.water` or `import std.camera`. The compiler includes the camera WebAssembly module automatically when the program uses `scene.show` or `camera.createCamera`. You only need to serve the emitted JavaScript module alongside your page.
 
 For a package, run `kuda build --target=browser -o view.mjs view`. Kuda reads the visible `.kd` files in `view` in filename order and skips `_test.kd` files. With a project named `app`, `import app.math` links the local `math` package. Only the entry package publishes ES exports. See [Build a browser package](../../docs/WEB_AND_GFX3D.md#build-a-browser-package) for a complete example.
 
