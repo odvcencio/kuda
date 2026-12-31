@@ -52,7 +52,7 @@ Each command produces different evidence:
 
 - `kuda check` checks types, borrows, capabilities, and compiler invariants.
 - `kuda test` compiles and runs each `test` block in a fresh process.
-- `kuda verify` evaluates supported `verify` blocks, contracts, and protocol models statically (see [`VERIFICATION.md`](VERIFICATION.md) for exact limits).
+- `kuda verify` checks the supported subset of `verify` blocks, contracts, and protocol models statically; unsupported forms stay `UNPROVEN` (see [`VERIFICATION.md`](VERIFICATION.md)).
 
 See [`VERIFICATION.md`](VERIFICATION.md) for the exact scope of each check.
 
