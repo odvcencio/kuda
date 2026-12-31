@@ -1,4 +1,4 @@
-# Measure the Harmonic Wave Field at 1440p
+# Measure scene3d at 1440p
 
 Build from the repository root with a standalone Kuda compiler. Serve the output directory on localhost with a static server that serves WebAssembly and JavaScript modules.
 
@@ -6,10 +6,15 @@ Build from the repository root with a standalone Kuda compiler. Serve the output
 mkdir -p dist/field
 dist/kuda build --target=wasm32 site/scene/classic/client.kd dist/field/client.wasm
 dist/kuda build --target=browser stdlib/browser/scene3d.kd dist/field/scene3d.mjs
+dist/kuda build --target=browser bench/scene3d/live/market.kd dist/field/market.mjs
 dist/kuda build --target=browser bench/scene3d/live/main.kd dist/field/field.mjs
 cp bench/scene3d/live/index.html site/public/gpu.js dist/field/
 python3 -m http.server 8000 --bind 127.0.0.1 --directory dist/field
 ```
+
+Open [Lantern Market](http://127.0.0.1:8000/?market&target&long) to time the shared scene3d renderer. The camera travels along a street of textured shops and hanging lanterns. Each frame animates six rigid joints per courier for 48 couriers. The GPU culls instances, assigns 32 point lights to clusters, draws a 2048 × 2048 directional shadow map and shades visible meshes at 2560 × 1440. The triangle count in `market` describes the full scene before culling, counted once. Geometry and seven texture layers are generated at startup. This test excludes asset streaming and uses rigid parts without weighted vertex skinning.
+
+Drop `long` to collect GPU timestamps where available. `computeMs` covers visibility and clustering, `shadowMs` covers shadow casters and `renderMs` covers the color pass. Append `&unshadowed` to skip directional shadows or `&unlit` to remove point lights while retaining the sun.
 
 Open [the field](http://127.0.0.1:8000/) in a foreground WebGPU tab. The default path uses the classic site's lit mesh shader and KGPU player. The camera orbits 9,216 animated prisms, a beacon and a ring. The client tests groups of eight prisms and then individual cells against the frustum before animation. It uploads only the populated prefix of a persistent instance buffer. Both the color and depth attachments are 2560 × 1440 regardless of CSS size. The interactive site's smaller presets keep their existing controls.
 

@@ -4,6 +4,7 @@ import (
     x.browser
     "/gpu.js" as gpu
     "./scene3d.mjs" as renderer
+    "./market.mjs" as market
 )
 
 func check(ok: browser.Value, message: str) {
@@ -26,24 +27,45 @@ func stats(values: browser.Value) -> browser.Value {
 }
 
 // Instrument only this benchmark's device. Read timestamps once, after
-// the timed queue drain. The player emits one render pass per field.
-func timestamps(device: browser.Value, n: browser.Value) -> browser.Value {
+// the timed queue drain. Track separate query sets for shadow and color.
+func timestamps(device: browser.Value, n: browser.Value, scene: browser.Value) -> browser.Value {
     let meter = browser.Object.{ index: 0 }
     if device.features.has("timestamp-query") {
         meter.set = device.createQuerySet(browser.Object.{ type: "timestamp", count: 2 * n })
+        if scene {
+            meter.work = browser.Object.{ index: 0, compute: true, set: device.createQuerySet(browser.Object.{ type: "timestamp", count: 2 * n }) }
+            if scene.info.shadow > 0 {
+                meter.shadow = browser.Object.{ index: 0, depthOnly: true, set: device.createQuerySet(browser.Object.{ type: "timestamp", count: 2 * n }) }
+            }
+        }
         let create = device.createCommandEncoder.bind(device)
         device.createCommandEncoder = |options: browser.Value| {
             let encoder = create(options)
+            if scene {
+                let dispatch = encoder.beginComputePass.bind(encoder)
+                encoder.beginComputePass = |desc: browser.Value| {
+                    mark(meter.work, desc)
+                    return dispatch(desc)
+                }
+            }
             let begin = encoder.beginRenderPass.bind(encoder)
             encoder.beginRenderPass = |desc: browser.Value| {
-                desc.timestampWrites = browser.Object.{ querySet: meter.set, beginningOfPassWriteIndex: meter.index, endOfPassWriteIndex: meter.index + 1 }
-                meter.index += 2
+                if desc.colorAttachments.length == 0 {
+                    mark(meter.shadow, desc)
+                } else {
+                    mark(meter, desc)
+                }
                 return begin(desc)
             }
             return encoder
         }
     }
     return meter
+}
+
+func mark(timer: browser.Value, desc: browser.Value) {
+    desc.timestampWrites = browser.Object.{ querySet: timer.set, beginningOfPassWriteIndex: timer.index, endOfPassWriteIndex: timer.index + 1 }
+    timer.index += 2
 }
 
 func resolveTimes(device: browser.Value, meter: browser.Value, result: browser.Value) {
@@ -64,7 +86,9 @@ func resolveTimes(device: browser.Value, meter: browser.Value, result: browser.V
         check(ns >= 0, "invalid timestamp pair")
         samples.push(ns / 1000000)
     }
-    if meter.compute {
+    if meter.depthOnly {
+        result.shadowMs = stats(samples)
+    } else if meter.compute {
         result.computeMs = stats(samples)
     } else {
         result.renderMs = stats(samples)
@@ -259,18 +283,22 @@ func submit(live: browser.Value, i: browser.Value) {
     let ex = live.ex
     let start = clock.now()
     var n = 0
-    if live.path {
+    if live.market {
+        n = market.prepareMarket(live.market, i)
+    } else if live.path {
         n = ex.scene_field_inputs(i, live.base, 416)
     } else {
         n = ex.scene_field(i)
     }
     let built = clock.now()
     check(n > 0 && n <= live.buffer.length, "invalid frame")
-    if !live.path {
+    if !live.path && !live.market {
         check(ex.scene_copy_frame(live.base, n) == n, "truncated packet")
     }
     let copied = clock.now()
-    if live.path {
+    if live.market {
+        market.drawMarket(live.market)
+    } else if live.path {
         drawIndirect(live.path, live.buffer.subarray(0, n))
     } else {
         check(live.player.replay(live.buffer.subarray(0, n)) == n, "KGPU replay failed")
@@ -332,7 +360,9 @@ func run() {
     let player = gpu.createGPUPlayer(browser.Object.{ gpuDevice: device, gpuContext: context, gpuFormat: "bgra8unorm" })
     let live = browser.Object.{ ex: ex, player: player, base: base, buffer: browser.New(env.Uint8Array, ex.memory.buffer, base), build: browser.Array(), copy: browser.Array(), replay: browser.Array(), cpu: browser.Array(), bytes: 0, measure: false }
     device.pushErrorScope("validation")
-    if params.has("gpu") {
+    if params.has("market") {
+        live.market = market.setupMarket(device, context, canvas, params)
+    } else if params.has("gpu") {
         live.path = indirect(live, device, context, canvas)
     }
     for i in 0..60 {
@@ -341,7 +371,7 @@ func run() {
             browser.Await(device.queue.onSubmittedWorkDone())
         }
     }
-    let meter = timestamps(device, n)
+    let meter = timestamps(device, n, live.market)
     if live.path && meter.set {
         live.path.timer = browser.Object.{ index: 0, compute: true, set: device.createQuerySet(browser.Object.{ type: "timestamp", count: 2 * n }) }
     }
@@ -374,7 +404,7 @@ func run() {
     }
     browser.Await(env.Promise.all(pending))
     let elapsed = env.performance.now() - start
-    let result = browser.Object.{ adapter: adapter.info.architecture, width: canvas.width, height: canvas.height, frames: n, indirect: params.has("gpu"), raf: paced, target: target, completionMs: stats(latency), elapsedMs: elapsed, fps: n * 1000 / elapsed, bytes: live.bytes / n, buildMs: stats(live.build), copyMs: stats(live.copy), replayMs: stats(live.replay), cpuMs: stats(live.cpu) }
+    let result = browser.Object.{ adapter: adapter.info.architecture, width: canvas.width, height: canvas.height, frames: n, indirect: params.has("gpu") || params.has("market"), raf: paced, target: target, completionMs: stats(latency), elapsedMs: elapsed, fps: n * 1000 / elapsed, bytes: live.bytes / n, buildMs: stats(live.build), copyMs: stats(live.copy), replayMs: stats(live.replay), cpuMs: stats(live.cpu) }
     if target {
         result.deadlines = schedule.met
     }
@@ -383,6 +413,15 @@ func run() {
     }
     if meter.set {
         browser.Await(resolveTimes(device, meter, result))
+    }
+    if live.market {
+        result.market = live.market.info
+        if meter.shadow {
+            browser.Await(resolveTimes(device, meter.shadow, result))
+        }
+        if meter.work {
+            browser.Await(resolveTimes(device, meter.work, result))
+        }
     }
     if live.path {
         if live.path.timer {
