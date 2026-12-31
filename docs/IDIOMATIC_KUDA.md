@@ -165,6 +165,18 @@ func largestFirst(mut entries: []mut Entry) {
 
 Give such a parameter the type `&func(...)`, not `func(...)`. Then the closure can use the variables around it.
 
+For a zero-argument callback, write `|| expr`:
+
+```kuda
+func runThunk(cb: &func() -> bool) -> bool {
+    return cb()
+}
+
+func alwaysReady() -> bool {
+    return runThunk(|| true)
+}
+```
+
 ## 5. Types and literals
 
 - Leave the suffix off a literal when the context gives the type: `var limit: u64 = 64`, not `64u64`.
@@ -194,11 +206,13 @@ The caller takes it apart: `let (low, high) = extremes(xs) ?? (0, 0)`.
 
 ## 6. Ask for the smallest capability
 
-A capability is a path and a mode after `uses`. Give each function the weakest mode that works: `/fs:ro` to read files, `/io/stderr:wo` to print errors. Functions that only compute need no `uses` clause; most of `stdlib/` has none.
+A capability is a path and a mode after `uses`. Give each function the weakest mode that works: `/fs:ro` to read files, `/io/stderr:wo` to print errors, `/window:rw` or `/window:ctl` for native windows, and `/gpu:rw` or `/gpu:ctl` for GPU dispatch and control. Functions that only compute need no `uses` clause; most of `stdlib/` has none.
 
 The compiler checks the row of `main` completely, and stops with `KD4201` when an entry is missing. In the row of another function it finds only some missing entries, so write that row with care. [`SPEC.md`](SPEC.md#41-paths-and-modes) has the rule.
 
-Keep the `allow` list in `kuda.toml` as short. The compiler compares it only with the packages that your program imports, so you do not need to widen it for a package that sits next to them (`KD4202`).
+Keep the `allow` list in `kuda.toml` as short as possible. The compiler enforces `KD4202` transitively across the packages your program imports—including manifest-only checks via `kuda check kuda.toml` and `kuda audit`—so you do not need to widen `allow` for an unimported sibling package.
+
+For OS-enforced confinement on Linux, combine `--seal` with `kuda cell-run` (or `std.cell.Spawn` / `VerifySeal`). On macOS arm64 and Windows amd64, use `std.cell.SpawnPinned` with `@embed_bytes` to verify and launch pinned workers inside `sandbox-exec` or AppContainer sandboxes.
 
 To ship a file inside the program, embed it instead of opening it at run time:
 
@@ -298,27 +312,33 @@ func classifyPacket(p: Packet) -> i32 {
 
 - Dereference `&T` and `&mut T` references explicitly with `*p` in arithmetic and comparisons (never rely on implicit auto-deref for operators).
 
-## 10. `@constant_time` crypto discipline
+## 10. `@constant_time` crypto, receipts, and proof discipline
 
 Mark secret-handling routines `@constant_time` and keep both the function and every callee it invokes (including single-return wrapper functions) free of:
 
 - secret-dependent branches (`if`, `match`, early `guard` returns);
 - variable-divisor `/` or `%` (constant compile-time divisors lower to branchless magic multiplies, which stay constant-time);
-- secret-dependent array indexing.
+- secret-dependent array indexing and indirect calls.
 
-When clearing sensitive stack frames after signing or key generation, verify the enlarged frame still fits caller `@budget(stack = ...)` ceilings (`KD8003`).
+Avoid smuggling secret writes through local mutable-memory aliases (`&mut v`, `&mut buf[0]`, `&mut s.x`, slice aliases, or parenthesized deref writes `(*q).x`); the compiler tracks those aliases during `@constant_time` verification and records `ct_scope` in `--facts` output. When clearing sensitive stack frames after signing or key generation, verify the enlarged frame still fits caller `@budget(stack = ...)` ceilings (`KD8003`).
 
-## 11. Zero-alloc proofs and performance idioms
+For release provenance and proof gating:
 
-- Assert zero heap/arena allocation on hot paths with `@assert_fact(allocates == none)` and inspect whole-binary costs with `kuda build --facts`.
-- Write counted loops (`for i in 0..n`) with contiguous slices and upfront `guard` bounds checks so MIR eliminates bounds checks and auto-vectorizes (`AVX2`+`FMA` / `SSE2` / `NEON`).
+- Build with `--seal=strict --facts --sign-key=<keyfile>` to emit an ML-DSA-65 signed `.kuda.seal` receipt bound to `<output>.facts.json`.
+- Verify with `kuda verify-receipt --require-signed --pubkey "$TRUSTED_PK" --require-facts <binary>` (which checks `/proc/self/fd` device/inode identity to prevent swap races).
+- For external SAT proofs, stream certificates through a fail-closed, rollback-on-error checker such as `examples/lrat`.
+
+## 11. Zero-alloc proofs, SIMD, scientific & graphics idioms
+
+- Assert zero heap/arena allocation on hot paths with `@assert_fact(allocates == none)` and inspect whole-binary costs, `vectors`, and `mir_fallback` reasons with `kuda build --facts` (confirming no hot loop silently fell back to direct emission).
+- Write counted loops (`for i in 0..n`) with contiguous slices and upfront `guard` bounds checks so MIR eliminates bounds checks and auto-vectorizes across all three SIMD targets: `amd64` (`SSE2`/`AVX2`+`FMA`), `arm64` (`NEON`), and `wasm32` (`simd128` for elementwise `[M]f32` loops).
 - Write recursive loops in direct tail position (`return f(n - 1, acc + n)`) so MIR rewrites them into zero-frame self-TCO loops (`frame_bytes: 0`).
 - Use fused iterator pipelines (`xs[..].filter(...).map(...).sum()`) for single-pass, zero-allocation transforms (up to 16 stages).
 - Prefer compile-time constant divisors in hot arithmetic so MIR emits shift/magic-multiply sequences instead of `idiv`.
 
 ### MIR-vectorizable loops
 
-Write fixed-trip `for i in 0..2`/`0..4`/`0..8` loops or dynamic strip-mined `for i in 0..n` loops (both amd64 and arm64 NEON support `f32`/`f64`/`i32`/`u32` packed lanes and scalar epilogues; arm64 supports native `mul.4s`, while amd64 integer multiply `vpmulld` requires AVX2) with these rules:
+Write fixed-trip `for i in 0..2`/`0..4`/`0..8` loops or dynamic strip-mined `for i in 0..n` loops (`amd64` SSE2/AVX2 and `arm64` NEON support `f32`/`f64`/`i32`/`u32` packed lanes and scalar epilogues; `arm64` has native `mul.4s`, while `amd64` integer multiply `vpmulld` requires AVX2; `wasm32` lowers elementwise `[M]f32` loops including `+`, `-`, `*`, `/`, scalar broadcasts, `math.sqrt`, and in-place updates to `simd128`) with these rules:
 
 - Put a dominating bound guard (`guard n <= 64 else { return }`) before a dynamic `0..n` loop and keep arrays disjoint (or update the exact same offset in place). Scalar broadcasts must not alias writes.
 - Use `var low = limit; if sum < limit { low = sum }` (ordered pick) when hardware min/max matches your tie and `NaN` semantics (keeping the second operand on ties and `NaN`).
@@ -359,7 +379,7 @@ func fixedClamp4() {
 
 ### Outward-rounded intervals, strided views, and `GradTape64`
 
-Use `std.sci` (`stdlib/sci_interval.kd`) for deterministic IEEE-754 enclosures, checked zero-alloc views, and fixed-capacity reverse-mode AD without mutating CPU rounding modes or allocating on the heap:
+Use `std.sci` (`stdlib/sci_interval.kd`) for deterministic IEEE-754 enclosures, checked zero-alloc views, and fixed-capacity reverse-mode AD without mutating CPU rounding modes or allocating on the heap—works identically on native targets and zero-import `--target=wasm32`:
 
 ```kuda
 import std.sci
@@ -380,6 +400,13 @@ func sciDemo() -> !(sci.Interval64, f64, f64) {
     return (sum, elem, tape.grad[x])
 }
 ```
+
+### Desktop and browser graphics boundaries
+
+- Keep `/gpu` as a coarse command and buffer boundary (`KD7001`): submit packed `std.gpu` (`KFG4`) frame graphs, `std430` scene buffers, or `std.selena` shaders instead of per-pixel or per-tensor calls in loops.
+- For native windows, use `std.window.Open` with `/window:rw` (plus `/gpu:rw` for `gpu.present_spirv`, Linux `--direct-display`, or Metal graphs); always close the window so display/terminal state is restored.
+- For interactive WebGPU browser scenes (`--target=browser`), compose with `std.scene`, `std.water`, `std.camera`, and `openPBR` material finishes—keep `x.browser` confined to the browser entry point and destroy caller-managed scenes/fields cleanly.
+- Use `std.mtlx` to interchange OpenPBR 1.1.1 materials (including texture maps) with MaterialX 1.39.4 XML using caller-owned buffers.
 
 ## 12. Formatting, strict lint, and the policy check
 
@@ -413,6 +440,11 @@ kuda run scripts/check_policy.kd -- origin/main
 | References | `y * p` expecting auto-deref | `y * *p` with explicit dereference |
 | Secrets | early `guard` return or `x / y` in `@constant_time` | branchless masks and constant-time callees |
 | Hot loops | uncounted `while` with heap scratch | `for i in 0..n` + `@assert_fact(allocates == none)` + `--facts` |
+| Zero-arg closures | dummy unused parameter `\|_\| expr` | `\|\| expr` |
+| Capability scope | wide `/fs:rw` or `/gpu:ctl` everywhere | weakest mode (`/fs:ro`, `/window:rw`, `/gpu:rw`) + transitive `KD4202` |
+| Scientific math | raw float rounding or ad-hoc heap tensors | `std.sci` intervals, checked views, and `GradTape64` (native & `wasm32`) |
+| Test files | `func main()` or `verify` in `*_test.kd` | named `test "..."` blocks (`KD7020`) and `verify` in production/`*_verify.kd` (`KD7021`) |
+| Zero defaults | `var total: u64 = 0u64` | `var total: u64` (`KD7019`) |
 | Output | a global buffer | `mut out: []mut u8` from the caller |
 | Capabilities | `/fs:rw` in a function that only reads | `/fs:ro` |
 | Text from parts | one call or loop for each part: a digit writer, a `put` helper, `text.FormatU64` and a copy | `format(line[..], "{host}:{port}")`, then `.has_val` or `??` for a buffer that is too small |
@@ -423,4 +455,4 @@ kuda run scripts/check_policy.kd -- origin/main
 
 Files that show these patterns: `kudac/standalone/embed.kd` (guards and bounds), `stdlib/path.kd` (named errors and output slices), `stdlib/plan9.kd` (`match`), `stdlib/collections.kd` (loops, and `TableEach` with a function as an argument), `stdlib/sort.kd` (`SortWith`), `stdlib/https.kd` and `stdlib/http.kd` (`format`), `scripts/check_policy.kd` (a script). The [compiler manual](../kudac/standalone/README.md#function-values-and-closures) has a table of handlers.
 
-In `kudac/`, and in the library files that the compiler uses, write only forms that the newest release can build, because that release builds the next compiler ([CONTRIBUTING.md](../CONTRIBUTING.md)). `v0.21.0+` builds every form in this guide.
+In `kudac/`, and in the library files that the compiler uses, write only forms that the newest release can build, because that release builds the next compiler ([CONTRIBUTING.md](../CONTRIBUTING.md)). `v0.24.2+` covers every form in this guide (including `|| expr` closures and `std.sci` intervals/views/`GradTape64`).
