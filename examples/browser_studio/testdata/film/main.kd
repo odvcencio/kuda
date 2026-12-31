@@ -1,0 +1,192 @@
+// Build for a WebGPU browser. Compare the actual graded pixels of a
+// moving square against the same frame without lens diffusion.
+pkg main
+
+import (
+    x.browser
+    std.scene3d
+)
+
+func demand(ok: browser.Value, message: str) {
+    if !ok {
+        browser.Throw(browser.New(browser.Global().Error, message))
+    }
+}
+
+func chart(d: browser.Value, w: f64, h: f64, profile: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    let use = env.GPUTextureUsage
+    let input = d.createTexture(browser.Object.{ size: [w, h], format: "rgba16float", usage: use.COPY_DST + use.TEXTURE_BINDING })
+    let out = d.createTexture(browser.Object.{ size: [w, h], format: "rgba8unorm", usage: use.RENDER_ATTACHMENT + use.COPY_SRC })
+    let depth = d.createTexture(browser.Object.{ size: [w, h], format: "depth32float", usage: use.TEXTURE_BINDING + use.RENDER_ATTACHMENT })
+    let owned = [input, depth, out]
+    let options = browser.Object.{ grain: 0, vignette: 0, blur: 0, occlusion: 0, bloom: profile[0], diffusion: profile[1], halation: profile[2], streak: profile[3] }
+    let cfg = browser.Object.{ device: d, width: w, height: h, options: options, format: "rgba8unorm", owned: owned, color: input.createView(), depth: depth.createView() }
+    let film = scene3d.createFilm(cfg)
+    demand(!(!film.diffused) == (profile[0] > 0 && (profile[1] > 0 || profile[2] > 0)), "Unexpected scatter path")
+    let matrices = browser.New(env.Float32Array, 16)
+    matrices[0] = 1
+    matrices[5] = 1
+    matrices[10] = -1
+    matrices[11] = -1
+    matrices[14] = -0.125
+    let row = m.ceil(w / 64) * 256
+    let buffer = d.createBuffer(browser.Object.{ size: row * 6, usage: env.GPUBufferUsage.COPY_DST + env.GPUBufferUsage.MAP_READ })
+    let data = browser.New(env.Uint16Array, w * h * 4)
+    let cx = m.floor(w / 2)
+    let cy = m.floor(h / 2)
+    let image = out.createView()
+    // Three uniform exposures, then a 25-pixel lamp moving one pixel per frame.
+    // Half float 0x3800 is 0.5 and 0x4400 is 4.0 in scene-linear light.
+    for frame in 0..6 {
+        data.fill(0)
+        for j in 0..h {
+            for i in 0..w {
+                let hot = frame >= 3 && m.abs(i - cx - frame + 3) < 13 && m.abs(j - cy) < 13
+                let val = if frame == 1 {
+                    0x3800
+                } else if frame == 2 || hot {
+                    0x4400
+                } else {
+                    0
+                }
+                let p = 4 * (j * w + i)
+                data[p] = val
+                data[p + 1] = val
+                data[p + 2] = val
+                data[p + 3] = 0x3c00
+            }
+        }
+        d.queue.writeTexture(browser.Object.{ texture: input }, data, browser.Object.{ bytesPerRow: w * 8 }, [w, h])
+        let enc = d.createCommandEncoder()
+        let dp = enc.beginRenderPass(browser.Object.{ colorAttachments: [], depthStencilAttachment: browser.Object.{ view: cfg.depth, depthLoadOp: "clear", depthClearValue: 0.5, depthStoreOp: "store" } })
+        dp.end()
+        scene3d.focusFilm(film, 1, 0, -0.35)
+        scene3d.renderFilm(film, enc, image, matrices)
+        enc.copyTextureToBuffer(browser.Object.{ texture: out, origin: [0, cy] }, browser.Object.{ buffer: buffer, offset: row * frame, bytesPerRow: row }, [w, 1])
+        d.queue.submit([enc.finish()])
+    }
+    browser.Await(buffer.mapAsync(env.GPUMapMode.READ))
+    let read = browser.New(env.Uint8Array, buffer.getMappedRange()).slice()
+    buffer.unmap()
+    buffer.destroy()
+    for a in owned {
+        a.destroy()
+    }
+    return browser.Object.{ row: row, w: w, x: cx, data: read, resources: owned.length }
+}
+
+func scan(v: browser.Value, f: f64, i: f64) -> browser.Value {
+    let p = f * v.row + 4 * i
+    return [v.data[p], v.data[p + 1], v.data[p + 2]]
+}
+
+// Without noise or vignetting, a flat field must be uniform and neutral.
+// The warm fringe belongs only in the darker pixels around the lamp.
+func checkFlat(v: browser.Value, base: browser.Value) {
+    let m = browser.Global().Math
+    for f in 0..3 {
+        let expected = scan(base, f, base.x)[0]
+        for i in 0..v.w {
+            for channel in scan(v, f, i) {
+                demand(m.abs(channel - expected) <= 1, "Uneven or tinted flat field")
+            }
+        }
+    }
+    demand(scan(v, 0, v.x)[0] == 0 && scan(v, 2, v.x)[0] > scan(v, 1, v.x)[0], "Wrong black or white level")
+}
+
+func motion(v: browser.Value) -> browser.Value {
+    let m = browser.Global().Math
+    let samples = []
+    var first = 0
+    for f in 3..6 {
+        var mass = 0
+        var moment = 0
+        for i in 0..v.w {
+            let value = scan(v, f, i)[0]
+            mass += value
+            moment += value * (i - v.x)
+        }
+        if f == 3 {
+            first = mass
+        }
+        demand(mass > 0 && m.abs(mass - first) < 0.04 * first, "Lamp brightness flickered")
+        let center = moment / mass
+        demand(m.abs(center - (f - 3)) < 0.75, "Glow lost the moving lamp")
+        samples.push(center)
+    }
+    return samples
+}
+
+func checkSize(device: browser.Value, w: f64, h: f64) {
+    let base = browser.Await(chart(device, w, h, [0.25, 0, 0, 0]))
+    let neutral = browser.Await(chart(device, w, h, [0.25, 0.55, 0, 0]))
+    let warm = browser.Await(chart(device, w, h, [0.25, 0.55, 1, 0]))
+    let streak = browser.Await(chart(device, w, h, [0.25, 0.55, 1, 0.26]))
+    let off = browser.Await(chart(device, w, h, [0, 0.55, 0.44, 0.23]))
+    let edge = browser.Await(chart(device, w, h, [0.25, 0, 1, 0]))
+    let broad = browser.Await(chart(device, w, h, [0.25, 1, 0, 0]))
+    demand(base.resources == off.resources && neutral.resources == base.resources + 2, "Unexpected work textures")
+    for frame in [base, neutral, warm, edge, broad] {
+        checkFlat(frame, base)
+    }
+    // A streak adds light even on a solid field. Compare its neutral channels.
+    checkFlat(streak, streak)
+    checkFlat(off, off)
+    let result = browser.Object.{ width: w, height: h }
+    if w > 128 {
+        let p = base.x + 52
+        let soft = scan(neutral, 3, p)
+        let red = scan(warm, 3, p)
+        demand(scan(base, 3, p)[0] == 0 && soft[0] > 0 && soft[0] == soft[2], "Missing neutral outer glow")
+        demand(scan(off, 3, base.x + 24)[0] == 0, "Bloom disabled but still visible")
+        demand(red[0] > red[1] && red[1] > red[2] && red[0] > soft[0], "Missing warm fringe")
+        demand(scan(edge, 3, p)[0] > 0 && scan(broad, 3, p)[0] > soft[0], "Endpoint controls were ignored")
+        demand(scan(streak, 3, p)[0] > red[0], "Missing horizontal streak")
+        result.centers = motion(warm)
+        result.soft = soft
+        result.warm = red
+    }
+    return result
+}
+
+func run() {
+    let env = browser.Global()
+    let adapter = browser.Await(env.navigator.gpu.requestAdapter())
+    let device = browser.Await(adapter.requestDevice())
+    device.pushErrorScope("validation")
+    let report = browser.Object.{ data: [], rejected: 0 }
+    for a in ["diffusion", "halation"] {
+        for v in [-0.0001, 1.0001, "0.5", env.NaN, env.Infinity, true] {
+            let opts = browser.Object.{ bloom: 0 }
+            opts[a] = v
+            let rejected = browser.Try(|unused: browser.Value| {
+                scene3d.createFilm(browser.Object.{ device: device, width: 1, height: 1, owned: [], options: opts })
+                return false
+            }, |err: browser.Value| env.String(err.message).includes("invalid film"))
+            demand(rejected, "Accepted invalid " + a)
+            report.rejected += 1
+        }
+    }
+    for dim in [[512, 256], [193, 95], [1, 1]] {
+        report.data.push(browser.Await(checkSize(device, dim[0], dim[1])))
+    }
+    let error = browser.Await(device.popErrorScope())
+    if error {
+        browser.Throw(error)
+    }
+    device.destroy()
+    report.passed = true
+    return report
+}
+
+func main() {
+    let env = browser.Global()
+    run().then(|report: browser.Value| {
+        env.fieldResult = report
+    }, |error: browser.Value| {
+        env.fieldResult = browser.Object.{ error: env.String(error.message ?? error) }
+    })
+}
