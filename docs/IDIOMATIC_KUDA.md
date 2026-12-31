@@ -315,6 +315,71 @@ When clearing sensitive stack frames after signing or key generation, verify the
 - Use fused iterator pipelines (`xs[..].filter(...).map(...).sum()`) for single-pass, zero-allocation transforms (up to 16 stages).
 - Prefer compile-time constant divisors in hot arithmetic so MIR emits shift/magic-multiply sequences instead of `idiv`.
 
+### MIR-vectorizable loops
+
+Write fixed-trip `for i in 0..2`/`0..4`/`0..8` loops (amd64 supports `f32`/`f64`/`i32`/`u32`; arm64 NEON currently packs `f32` `0..4`/`0..8`) or dynamic strip-mined `for i in 0..n` loops (amd64) with these rules:
+
+- Put a dominating bound guard (`guard n <= 64 else { return }`) before a dynamic `0..n` loop and keep arrays disjoint (or update the exact same offset in place). Scalar broadcasts must not alias writes.
+- Use `var low = limit; if sum < limit { low = sum }` (ordered pick) when hardware min/max matches your tie and `NaN` semantics (keeping the second operand on ties and `NaN`).
+- Avoid flags that force direct emission (`--instrument`, `--tape`, `--pprof`, or `--fast`), and inspect `vectors` and `mir_fallback` in `kuda build --facts` to confirm no loop fell back.
+
+```kuda
+var srcA: [64]f32
+var srcB: [64]f32
+var dstOut: [64]f32
+
+@inline(never)
+func clampedAdd(n: usize, limit: f32) {
+    guard n <= 64 else {
+        return
+    }
+    for i in 0..n {
+        let sum = srcA[i] + srcB[i]
+        var low = limit
+        if sum < limit {
+            low = sum
+        }
+        dstOut[i] = low
+    }
+}
+
+@inline(never)
+func fixedClamp4() {
+    for i in 0..4 {
+        let sum = srcA[i] + srcB[i]
+        var low = 1.0f32
+        if sum < 1.0f32 {
+            low = sum
+        }
+        dstOut[i] = low
+    }
+}
+```
+
+### Outward-rounded intervals, strided views, and `GradTape64`
+
+Use `std.sci` (`stdlib/sci_interval.kd`) for deterministic IEEE-754 enclosures, checked zero-alloc views, and fixed-capacity reverse-mode AD without mutating CPU rounding modes or allocating on the heap:
+
+```kuda
+import std.sci
+
+func sciDemo() -> !(sci.Interval64, f64, f64) {
+    let a = sci.IvRange(1.0, 2.0)
+    let b = sci.IvPoint(0.1)
+    let sum = sci.IvAdd(a, b)
+    let matData: [4]f64 = [1.0, 2.0, 3.0, 4.0]
+    let rowView = sci.View2DMakeContig(2, 2)
+    let colView = sci.View2DTranspose(rowView)
+    let elem = sci.View2DGet(matData[..], colView, 0, 1)?
+    var tape: sci.GradTape64
+    sci.TapeInit(&mut tape)
+    let x = sci.TapeVar(&mut tape, 3.0)
+    let y = sci.TapeSqr(&mut tape, x)
+    sci.TapeBackward(&mut tape, y)
+    return (sum, elem, tape.grad[x])
+}
+```
+
 ## 12. Formatting, strict lint, and the policy check
 
 Run formatting, strict lint, lock verification, and the policy check before opening a pull request in this repository. `kuda fmt --check` takes one file. When the file is not in canonical form, it exits with status 1 and names the first line that differs.

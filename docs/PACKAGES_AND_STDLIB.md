@@ -193,7 +193,7 @@ The [compiler manual](../kudac/standalone/README.md#fetch-a-module) describes `k
 | `std.math` | sine, exponential and other functions for `f32` and `f64` | `SinF64(x: f64) -> f64` |
 | `std.math3d` | vectors, matrices and fixed-point numbers for 3D | `Vec3Dot(a: Vec3f, b: Vec3f) -> f32` |
 | `std.space` | give positions and transforms a type for their space | `Compose<A, B, C>(first: Xform<A, B>, second: Xform<B, C>) -> Xform<A, C>` |
-| `std.sci` | statistics, Fourier transforms and geometry | `MeanF64(xs: []f64) -> f64` |
+| `std.sci` | statistics, Fourier transforms, geometry, outward-rounded intervals, strided views and reverse-mode AD | `IvAdd(a: Interval64, b: Interval64) -> Interval64` |
 | `std.keyframes` | read a control curve at any sample rate; convert between frames, beats and milliseconds; ease a movement | `Evaluate(points: []Point, clock: u64, rate: u32, divisor: u32, cursor: &mut usize) -> f64` |
 
 ### Files and data formats
@@ -278,7 +278,7 @@ For RFC 7301 ALPN with `std.tls`:
 | `std.scene3d` | write the data of 3D scenes and frames | `SceneEncodeFrameV2(mut state: []mut u8, packet: []u8, mut b: []mut u8) -> u32` |
 | `std.textlayout` | shape text (incl. i18n/BiDi/Arabic), break lines, present paragraphs, draw glyphs, and read/author/subset/encode fonts (`.kdfont`, TTF, WOFF1, WOFF2, Brotli) | `ParseFont(data: []u8) -> FontParseResult`, `EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult` |
 | `std.media` | sound codecs, bit readers, PCM mixing and pixel helpers | `ReadBits(data: []u8, start_bit: usize, n: usize) -> u32` |
-| `std.sci` | tensor indexes, signal processing, statistics, dual numbers, and TurboQuant primitives (2/3/4-bit packing, FWHT, QJL sign dot, ADC LUT) | `Pack4bit(indices: []u8, mut dst: []mut u8) -> usize` |
+| `std.sci` | tensor indexes, signal processing, statistics, dual numbers, outward-rounded intervals, strided views, reverse-mode AD tape, and TurboQuant primitives (2/3/4-bit packing, FWHT, QJL sign dot, ADC LUT) | `Pack4bit(indices: []u8, mut dst: []mut u8) -> usize` |
 
 `x.browser` exists only in a build with `--target=browser`. `browser.Global()` gives such a program the objects of the page. `kuda api web` has an example.
 
@@ -979,3 +979,12 @@ For a period of one turn, `sci.ModF64(1.75, 1.0)` is 0.75. To turn from 0.125 to
 | `RemainderF32`, `RemainderF64` | to the nearest integer, and a tie to the even one |
 
 An infinite second argument returns the first one. A zero second argument, an infinite first one, or a NaN gives NaN. A zero result keeps the sign of the first argument.
+
+### Outward-rounded intervals, strided views, and reverse-mode AD
+
+[`stdlib/sci_interval.kd`](../stdlib/sci_interval.kd) extends `std.sci` with three zero-allocation numerical building blocks that do not mutate CPU rounding-mode state. The entire `std.sci` package (including intervals, strided views, `GradTape64`, `Dual64`, `DotF64`, `HypotF64`, and TurboQuant) also links into zero-import `--target=wasm32` modules (both whole `import std.sci` and selective imports):
+
+- **Bit-exact rounding and EFT (`Eft64`)**: `NextUpF64`, `NextDownF64`, `NextUpF32`, `NextDownF32`, `TwoSum64`, and `TwoProd64`, plus directed-rounding operations `AddDownF64`/`AddUpF64`, `SubDownF64`/`SubUpF64`, `MulDownF64`/`MulUpF64`, `DivDownF64`/`DivUpF64`, `SqrtDownF64`/`SqrtUpF64`, and matching `F32` variants.
+- **Intervals (`Interval64`, `Interval32`)**: `IvEmpty`, `IvEntire`, `IvPoint`, `IvRange`, `IvIsEmpty`, `IvContains`, `IvOverlaps`, `IvIsFinite`, `IvWidth`, `IvMid`, `IvRad`, `IvAdd`, `IvSub`, `IvNeg`, `IvAbs`, `IvMul`, `IvSqr`, `IvDiv`, `IvSqrt`, `IvHull`, and `IvIntersect`, with `Iv32*` equivalents for `f32`.
+- **Strided views (`View2DF64`, `View2DF32`, `View3DF64`)**: `View2DMake`, `View2DMakeContig`, `View2DIndex`, `View2DGet`, `View2DSet`, `View2DTranspose`, `View2DSlice`, and `View2DMatMul` (plus `View2DF32*` and `View3DF64*` helpers). Bounds, shape, and overflow errors return `!T` with `SciErrBounds` (`1`), `SciErrOverflow` (`2`), or `SciErrShape` (`3`).
+- **Reverse-mode AD tape (`GradTape64`, `TapeCap = 1024`)**: `TapeInit`, `TapeConst`, `TapeVar`, `TapeAdd`, `TapeSub`, `TapeMul`, `TapeDiv`, `TapeNeg`, `TapeSqrt`, `TapeSqr`, `TapeRelu`, `TapeDot`, and `TapeBackward`. Exceeding `TapeCap` or passing mismatched slices sets `tape.full = true` instead of panicking or allocating; `TapeBackward` clears `grad` and skips propagation when `tape.full` is set.
