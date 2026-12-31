@@ -352,7 +352,7 @@ Use a panorama or a probe with `prefilter: true` and a positive temporal weight.
 | `distance` | 10 m | Maximum ray length, from 0.001 to 1,000,000 m. Set it to the scale of the nearby objects. |
 | `thickness` | 0.085 m | Depth tolerance at a hit, from 0.001 to 1,000 m. Lower it if objects bleed across edges. |
 
-The effect uses the existing HDR history and adds texture reads on smooth surfaces. It fades out on rough finishes, at the image border and near the ray limit. A moving object can appear one frame late. Hidden objects and objects outside the view can disappear from the reflection. The first frame after a cut uses the environment alone. Planar reflections and traced stills use their own paths.
+The renderer reads the existing HDR history in groups of three depth samples along each reflection ray. It checks the samples in order and stops at the first crossing. The search takes up to 15 steps and then refines a hit five times. It fades out on rough finishes, at the image border and near the ray limit. A moving object can appear one frame late. Hidden objects and objects outside the view can disappear from the reflection. The first frame after a cut uses the environment alone. Planar reflections and traced stills use their own paths.
 
 ## Fade a particle against a solid surface
 
