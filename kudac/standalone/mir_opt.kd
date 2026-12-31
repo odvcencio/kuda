@@ -982,18 +982,41 @@ func mirChosen(i: usize) -> usize {
 func mirSettled(i: usize) -> usize {
     let a = insts[i].a
     let b = insts[i].b
-    if insts[a].op != MConst {
-        return 0
-    }
-    let n = insts[a].n
     let kind = insts[i].s
     var sure = false
-    if kind == DivideFault {
-        sure = n != 0
-    } else if insts[b].op == MConst {
-        sure = n < insts[b].n || kind == SliceFault && n == insts[b].n
-    } else {
-        sure = kind == SliceFault && n == 0
+    if insts[a].op == MConst {
+        let n = insts[a].n
+        if kind == DivideFault {
+            sure = n != 0
+        } else if insts[b].op == MConst {
+            sure = n < insts[b].n || kind == SliceFault && n == insts[b].n
+        } else {
+            sure = kind == SliceFault && n == 0
+        }
+    } else if kind == IndexFault && insts[b].op == MConst {
+        let bound = insts[b].n
+        if insts[a].op == MAnd {
+            if insts[insts[a].b].op == MConst && insts[insts[a].b].n < bound {
+                sure = true
+            } else if insts[insts[a].a].op == MConst && insts[insts[a].a].n < bound {
+                sure = true
+            }
+        } else if insts[a].op == MConv {
+            let fromTy = insts[a].s
+            if integer(fromTy) && !signed(fromTy) {
+                var maxVal: usize = 0 - 1
+                if fromTy == Bool {
+                    maxVal = 1
+                } else if mirBytes(fromTy) == 1 {
+                    maxVal = 255
+                } else if mirBytes(fromTy) == 2 {
+                    maxVal = 65535
+                } else if mirBytes(fromTy) == 4 {
+                    maxVal = 0xffffffff
+                }
+                sure = maxVal < bound
+            }
+        }
     }
     if sure {
         mirRemove(i)
@@ -1401,6 +1424,124 @@ var mirState: [MirInsts]usize // the state of memory that a load read
 
 var mirStateOut: [MirBlocks]usize
 
+var mirFrameStateOut: [MirBlocks]usize
+
+var mirGlobalStateOut: [MirBlocks]usize
+
+var mirMinEscapedFrame: usize
+
+var mirGlobalEscaped: bool
+
+const (
+    MirMemGen: usize = 0
+    MirMemFrame: usize = 1
+    MirMemGlobal: usize = 2
+)
+
+// Compute conservative minimum escaped MFrame offset (any access at or above
+// this offset may alias escaped pointers) and whether any MGlobal address
+// escapes within this function (global writes stay conservative vs mem).
+func mirAnalyzeAlias() {
+    mirMinEscapedFrame = 0 - 1
+    mirGlobalEscaped = false
+    for k in 0..placed {
+        var i = blocks[mirOrder[k]].first
+        while i != 0 {
+            let op = insts[i].op
+            let u = mirUses(op)
+            if (u & UseA) != 0 {
+                let x = insts[i].a
+                if x != 0 {
+                    let xop = insts[x].op
+                    if xop == MFrame {
+                        if !((op == MLoad || op == MStore) && insts[i].b == 0) {
+                            if insts[x].n < mirMinEscapedFrame {
+                                mirMinEscapedFrame = insts[x].n
+                            }
+                        }
+                    } else if xop == MGlobal {
+                        if !((op == MLoad || op == MStore) && insts[i].b == 0) {
+                            mirGlobalEscaped = true
+                        }
+                    }
+                }
+            }
+            if (u & UseB) != 0 {
+                let x = insts[i].b
+                if x != 0 {
+                    if insts[x].op == MFrame && insts[x].n < mirMinEscapedFrame {
+                        mirMinEscapedFrame = insts[x].n
+                    } else if insts[x].op == MGlobal {
+                        mirGlobalEscaped = true
+                    }
+                }
+            }
+            if (u & UseC) != 0 {
+                let x = insts[i].c
+                if x != 0 {
+                    if insts[x].op == MFrame && insts[x].n < mirMinEscapedFrame {
+                        mirMinEscapedFrame = insts[x].n
+                    } else if insts[x].op == MGlobal {
+                        mirGlobalEscaped = true
+                    }
+                }
+            }
+            if (u & UseList) != 0 {
+                for ak in insts[i].a..insts[i].a + insts[i].b {
+                    let x = mirArgs[ak]
+                    if x != 0 {
+                        if insts[x].op == MFrame && insts[x].n < mirMinEscapedFrame {
+                            mirMinEscapedFrame = insts[x].n
+                        } else if insts[x].op == MGlobal {
+                            mirGlobalEscaped = true
+                        }
+                    }
+                }
+            }
+            if op == MCall && insts[i].s != 0 {
+                let sOff = insts[i].s - 1
+                if sOff < mirMinEscapedFrame {
+                    mirMinEscapedFrame = sOff
+                }
+            } else if op == MCallInd && insts[i].n != 0 {
+                mirMinEscapedFrame = 0
+            }
+            if op == MPhi {
+                for ak in insts[i].a..insts[i].a + insts[i].b {
+                    let x = mirArgs[ak]
+                    if x != 0 {
+                        if insts[x].op == MFrame && insts[x].n < mirMinEscapedFrame {
+                            mirMinEscapedFrame = insts[x].n
+                        } else if insts[x].op == MGlobal {
+                            mirGlobalEscaped = true
+                        }
+                    }
+                }
+            }
+            i = insts[i].next
+        }
+    }
+}
+
+func mirMemClass(i: usize) -> usize {
+    let op = insts[i].op
+    if op == MLoad || op == MStore {
+        if insts[i].b == 0 && insts[i].a != 0 {
+            let base = insts[i].a
+            let bop = insts[base].op
+            if bop == MFrame {
+                let lo = insts[base].n + insts[i].n
+                if lo >= insts[base].n && lo < mirMinEscapedFrame {
+                    return MirMemFrame
+                }
+            } else if bop == MGlobal && !mirGlobalEscaped {
+                return MirMemGlobal
+            }
+        }
+    }
+    return MirMemGen
+}
+
 var mirGvnOrder: [MirInsts]u16
 
 var mirGvnTop: usize
@@ -1460,6 +1601,7 @@ func mirGvnPop(mark: usize) {
 // Walks the dominator tree in preorder so mirTable holds only dominating values.
 func mirRepeats() {
     mirDominators()
+    mirAnalyzeAlias()
     mirGvnTop = 0
     // Rebuild dominator-tree child lists from immediate dominators (mirDominators consumes them).
     for k in 0..placed {
@@ -1467,6 +1609,8 @@ func mirRepeats() {
         mirDomChild[b] = 0
         mirDomNext[b] = 0
         mirStateOut[b] = 0
+        mirFrameStateOut[b] = 0
+        mirGlobalStateOut[b] = 0
     }
     var k = placed
     while k > 0 {
@@ -1490,10 +1634,19 @@ func mirRepeats() {
             entering = false
             mirGvnMark[b] = mirGvnTop
             states += 1
-            var now = states
+            var nowMem = states
+            states += 1
+            var nowFrame = states
+            states += 1
+            var nowGlobal = states
             let e = blocks[b].preds
-            if e != 0 && edgeLink[e - 1] == 0 && mirStateOut[(e - 1) / 2] != 0 {
-                now = mirStateOut[(e - 1) / 2]
+            if e != 0 && edgeLink[e - 1] == 0 {
+                let pred = (e - 1) / 2
+                if mirStateOut[pred] != 0 {
+                    nowMem = mirStateOut[pred]
+                    nowFrame = mirFrameStateOut[pred]
+                    nowGlobal = mirGlobalStateOut[pred]
+                }
             }
             var i = blocks[b].first
             while i != 0 {
@@ -1501,13 +1654,56 @@ func mirRepeats() {
                 mirResolve(i)
                 let op = insts[i].op
                 if mirWrites(op) {
-                    states += 1
-                    now = states
                     if op == MStore {
-                        mirRemember(i, now)
+                        let cls = mirMemClass(i)
+                        if cls == MirMemFrame {
+                            states += 1
+                            nowFrame = states
+                            mirRemember(i, nowFrame)
+                        } else if cls == MirMemGlobal {
+                            states += 1
+                            nowGlobal = states
+                            states += 1
+                            nowMem = states
+                            mirRemember(i, nowGlobal)
+                        } else {
+                            states += 1
+                            nowMem = states
+                            states += 1
+                            nowGlobal = states
+                            mirRemember(i, nowMem)
+                        }
+                    } else if op == MCall || op == MCallInd || op == MAtomic {
+                        // Calls and atomics cannot touch non-escaped MFrame slots;
+                        // bump nowFrame too whenever a call writes an sret buffer.
+                        states += 1
+                        nowMem = states
+                        states += 1
+                        nowGlobal = states
+                        if (op == MCall && (insts[i].s != 0 || insts[i].c != 0)) || (op == MCallInd && insts[i].n != 0) {
+                            states += 1
+                            nowFrame = states
+                        }
+                    } else {
+                        // MCopy/MZero/MFill/MMove: invalidate all 3 classes conservatively.
+                        states += 1
+                        nowMem = states
+                        states += 1
+                        nowFrame = states
+                        states += 1
+                        nowGlobal = states
                     }
                 } else if op > MPhi && op != MFrame && (op < MCheck || op == MCheck && proofs) {
-                    let old = mirEarlier(i, now)
+                    var readState = nowMem
+                    if op == MLoad {
+                        let cls = mirMemClass(i)
+                        if cls == MirMemFrame {
+                            readState = nowFrame
+                        } else if cls == MirMemGlobal {
+                            readState = nowGlobal
+                        }
+                    }
+                    let old = mirEarlier(i, readState)
                     if old != 0 {
                         if op != MCheck {
                             mirForward[i] = old
@@ -1518,7 +1714,9 @@ func mirRepeats() {
                 }
                 i = next
             }
-            mirStateOut[b] = now
+            mirStateOut[b] = nowMem
+            mirFrameStateOut[b] = nowFrame
+            mirGlobalStateOut[b] = nowGlobal
         }
         let child = mirNextExit[b]
         if child != 0 {
