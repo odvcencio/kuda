@@ -1105,6 +1105,14 @@ extern "windows" func SetWindowTextW(hwnd: usize, title: usize) -> usize;
 
 extern "windows" func Sleep(ms: usize) -> usize;
 
+// Polling a child must yield between attempts. The shared nanosleep
+// implementation is a Linux system call and returned immediately here.
+func clock_sleep_ms(ms: u32) {
+    if ms != 0 {
+        Sleep(ms as usize)
+    }
+}
+
 extern "windows" func IsWindow(hwnd: usize) -> usize;
 
 extern "windows" func GetForegroundWindow() -> usize;
@@ -2089,16 +2097,244 @@ func shared_winStart(bin: str, args: []str, input: usize, output: usize, errors:
     return child?
 }
 
-func factotum_dial_unix(path: str, ms: u32) -> !i32 {
-    fail 97
+// Route Factotum through the single-threaded Winsock descriptor table.
+extern "linux" func factotum_dial_unix(path: str, ms: u32) -> !i32;
+
+extern "linux" func factotum_read(fd: i32, mut data: []mut u8, ms: u32) -> !usize;
+
+extern "linux" func factotum_write(fd: i32, data: []u8, ms: u32) -> !usize;
+
+extern "linux" func factotum_close(fd: i32);
+
+// Launch a fresh AppContainer per worker. The only inherited handles are
+// its two pipe ends. Assign the one-process job before any user code runs.
+extern "windows" func GetEnvironmentVariableW(key: usize, buf: usize, size: usize) -> usize;
+
+extern "windows" func GetSystemDirectoryW(buf: usize, size: usize) -> usize;
+
+extern "windows" func CreateJobObjectW(sa: usize, name: usize) -> usize;
+
+extern "windows" func SetInformationJobObject(job: usize, kind: usize, info: usize, size: usize) -> usize;
+
+extern "windows" func InitializeProcThreadAttributeList(list: usize, count: usize, flags: usize, size: usize) -> usize;
+
+extern "windows" func UpdateProcThreadAttribute(list: usize, flags: usize, key: usize, value: usize, size: usize, prev: usize, got: usize) -> usize;
+
+extern "windows" func DeleteProcThreadAttributeList(list: usize) -> usize;
+
+extern "windows" func CreateAppContainerProfile(name: usize, display: usize, description: usize, capabilities: usize, count: usize, sid: usize) -> usize;
+
+extern "windows" func DeleteAppContainerProfile(name: usize) -> usize;
+
+extern "windows" func FreeSid(sid: usize) -> usize;
+
+struct WinCell {
+    profile: [48]u16,
+    process: usize,
+    job: usize,
+    pid: i32,
 }
 
-func factotum_read(fd: i32, mut data: []mut u8, ms: u32) -> !usize {
-    fail 97
+var winCells: [64]WinCell
+
+func winCellPipe(file: usize) -> !i32 {
+    for i in 3..winFiles.len {
+        if winFiles[i] == 0 {
+            winFiles[i] = file
+            return i as i32
+        }
+    }
+    CloseHandle(file)
+    fail 24
 }
 
-func factotum_write(fd: i32, data: []u8, ms: u32) -> !usize {
-    fail 97
+func winCellAttr(list: usize, key: usize, value: usize, size: usize) -> !void {
+    if (UpdateProcThreadAttribute(list, 0, key, value, size, 0, 0) as u32) == 0 {
+        fail winError()
+    }
 }
 
-func factotum_close(fd: i32) {}
+func proc_cell_spawn_pipes(path: str, name: str, args: []str, flags: usize, mem_bytes: u64, cpu_secs: u64, nofile: u64, shm_fd: i32, ro_paths: []str, rw_paths: []str, stdin_w: &mut i32, stdout_r: &mut i32) -> !i32 {
+    guard flags <= 1 && args.len == 0 && ro_paths.len == 0 && rw_paths.len == 0 && shm_fd < 0 && mem_bytes == 0 && cpu_secs == 0 && nofile == 0 else {
+        fail 22
+    }
+    var slot: usize
+    while slot < winCells.len && winCells[slot].process != 0 {
+        slot += 1
+    }
+    guard slot < winCells.len else {
+        fail 24
+    }
+    var wide: [4096]u16
+    let units = winPath(path, wide)?
+    guard units > 4 && wide[units - 4] == 46 && (wide[units - 3] | 32) == 101 && (wide[units - 2] | 32) == 120 && (wide[units - 1] | 32) == 101 else {
+        fail 22
+    }
+    var input: [2]usize
+    var output: [2]usize
+    if (CreatePipe((&input[0]) as usize, (&input[1]) as usize, 0, 65536) as u32) == 0 {
+        fail winError()
+    }
+    defer CloseHandle(input[0])
+    let writer = winCellPipe(input[1])?
+    errdefer fs_close(writer)
+    if (CreatePipe((&output[0]) as usize, (&output[1]) as usize, 0, 65536) as u32) == 0 {
+        fail winError()
+    }
+    defer CloseHandle(output[1])
+    let reader = winCellPipe(output[0])?
+    errdefer fs_close(reader)
+    var job = CreateJobObjectW(0, 0)
+    guard job != 0 else {
+        fail winError()
+    }
+    errdefer CloseHandle(job)
+    var limits: [18]usize
+    limits[2] = 0x2008 // KILL_ON_JOB_CLOSE | ACTIVE_PROCESS
+    limits[5] = 1
+    if (SetInformationJobObject(job, 9, (&limits[0]) as usize, 144) as u32) == 0 {
+        fail winError()
+    }
+    var attributes: [128]usize
+    let list = (&attributes[0]) as usize
+    var size: usize = 1024
+    if (InitializeProcThreadAttributeList(list, 3, 0, (&size) as usize) as u32) == 0 {
+        fail winError()
+    }
+    defer DeleteProcThreadAttributeList(list)
+    let inherit = [input[0], output[1]]
+    for h in inherit {
+        if (SetHandleInformation(h, 1, 1) as u32) == 0 {
+            fail winError()
+        }
+    }
+    winCellAttr(list, 0x20002, (&inherit[0]) as usize, 16)?
+    winCellAttr(list, 0x2000d, (&job) as usize, 8)?
+    // An independent AppContainer identity per cell. Only remove profiles
+    // that this launch created, after the process exits.
+    var nonce: [16]u8
+    os_random(nonce[..])?
+    var profile: [48]u16
+    let prefix = b"Kuda.Cell."
+    for i, b in prefix {
+        profile[i] = b as u16
+    }
+    let digits = b"0123456789abcdef"
+    for i, b in nonce {
+        profile[prefix.len + i * 2] = digits[(b >> 4) as usize] as u16
+        profile[prefix.len + i * 2 + 1] = digits[(b & 15) as usize] as u16
+    }
+    let id = (&profile[0]) as usize
+    var sid: usize
+    if (CreateAppContainerProfile(id, id, id, 0, 0, (&sid) as usize) as u32) != 0 {
+        fail 13
+    }
+    errdefer DeleteAppContainerProfile(id)
+    defer FreeSid(sid)
+    // S-1-15-3-1 (internetClient) only for a network cell.
+    let internet = [1u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 15u8, 3u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+    let grant = [(&internet[0]) as usize, 4usize]
+    var caps: [3]usize
+    caps[0] = sid
+    if flags == 1 {
+        caps[1] = (&grant[0]) as usize
+        caps[2] = 1
+    }
+    winCellAttr(list, 0x20009, (&caps[0]) as usize, 24)?
+    var start: [14]usize
+    start[0] = 112
+    start[7] = 0x10000000000
+    start[10] = input[0]
+    start[11] = output[1]
+    start[13] = list
+    // Windows uses these directory paths to provision the profile.
+    // Assemble a new Unicode block, with no ambient credentials or PATH.
+    var env: [16384]u16
+    var used: usize
+    let folders = ["APPDATA", "LOCALAPPDATA", "SystemDrive", "SystemRoot", "USERPROFILE"]
+    for folder in folders {
+        var key: [32]u16
+        for i, ch in folder {
+            key[i] = ch as u16
+            env[used + i] = ch as u16
+        }
+        used += folder.len
+        env[used] = 61
+        used += 1
+        let len = GetEnvironmentVariableW((&key[0]) as usize, (&env[used]) as usize, 2048) & 0xffffffff
+        guard len > 0 && len < 2048 else {
+            fail 22
+        }
+        used += len + 1
+    }
+    var info: [3]usize
+    var cwd: [4096]u16
+    let cwdLen = GetSystemDirectoryW((&cwd[0]) as usize, cwd.len) as u32
+    guard cwdLen > 0 && (cwdLen as usize) < cwd.len else {
+        fail 5
+    }
+    var command: [4099]u16
+    command[0] = 34
+    for i in 0..units {
+        command[i + 1] = wide[i]
+    }
+    command[units + 1] = 34
+    if (CreateProcessW((&wide[0]) as usize, (&command[0]) as usize, 0, 0, 1, 0x8080400, (&env[0]) as usize, (&cwd[0]) as usize, (&start[0]) as usize, (&info[0]) as usize) as u32) == 0 {
+        fail winError()
+    }
+    CloseHandle(info[1])
+    winCells[slot] = WinCell.{ profile: profile, process: info[0], job: job, pid: info[2] as i32 }
+    * stdin_w = writer
+    * stdout_r = reader
+    return winCells[slot].pid
+}
+
+func winCellIndex(pid: i32) -> !usize {
+    if pid > 0 {
+        for i in 0..winCells.len {
+            if winCells[i].pid == pid {
+                return i
+            }
+        }
+    }
+    fail 3
+}
+
+func proc_wait_nb(pid: i32, exit_code: &mut i32) -> !bool {
+    let slot = winCellIndex(pid)?
+    let c = winCells[slot]
+    let rc = WaitForSingleObject(c.process, 0) as u32
+    if rc == 258 {
+        return false
+    }
+    guard rc == 0 else {
+        fail winError()
+    }
+    * exit_code = winStatus(c.process)?
+    CloseHandle(c.process)
+    CloseHandle(c.job)
+    DeleteAppContainerProfile((&c.profile[0]) as usize)
+    winCells[slot] = WinCell.{  }
+    return true
+}
+
+func proc_kill(pid: i32, sig: i32) -> !void {
+    guard sig == 9 else {
+        fail 22
+    }
+    let slot = winCellIndex(pid)?
+    let child = winCells[slot].process
+    if (TerminateProcess(child, 137) as u32) == 0 && (WaitForSingleObject(child, 0) as u32) != 0 {
+        fail winError()
+    }
+}
+
+func proc_cell_kill_wait(pid: i32) -> !void {
+    let slot = winCellIndex(pid)?
+    let c = winCells[slot]
+    CloseHandle(c.job)
+    WaitForSingleObject(c.process, 0xffffffff)
+    CloseHandle(c.process)
+    DeleteAppContainerProfile((&c.profile[0]) as usize)
+    winCells[slot] = WinCell.{  }
+}

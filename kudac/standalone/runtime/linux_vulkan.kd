@@ -271,117 +271,143 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
         return 2
     }
     var procs: VkProcs
-    if !vkLoadGlobalProcs(gipa, &mut procs) {
-        return 2
-    }
-    var appName: [16]u8
-    let appNamePtr = copyPath("kuda", appName[..])
-    if appNamePtr.err != 0 {
-        return 3
-    }
-    var appInfo: [48]u8
-    vkZero(appInfo[..])
-    vkPutU32(appInfo[..], 0, VK_STRUCTURE_TYPE_APPLICATION_INFO)
-    vkPutU64(appInfo[..], 16, appNamePtr.val as u64)
-    vkPutU64(appInfo[..], 32, appNamePtr.val as u64)
-    vkPutU32(appInfo[..], 44, VK_API_VERSION_1_2)
-    var ici: [64]u8
-    vkZero(ici[..])
-    vkPutU32(ici[..], 0, VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO)
-    vkPutU64(ici[..], 24, ((&appInfo[0]) as usize) as u64)
-    var handle: [8]u8
-    vkZero(handle[..])
-    var ext: [2]usize
-    let surfaceName = b"VK_KHR_surface\x00"
-    let xcbName = b"VK_KHR_xcb_surface\x00"
-    if present {
-        ext[0] = (&surfaceName[0]) as usize
-        ext[1] = (&xcbName[0]) as usize
-        vkPutU32(ici[..], 48, 2)
-        vkPutU64(ici[..], 56, ((&ext[0]) as usize) as u64)
-    }
-    let rcInst = vkCall3(procs.createInstance, (&ici[0]) as usize, 0, (&handle[0]) as usize) as i32
-    if rcInst != VK_SUCCESS {
-        return 3
-    }
-    let instance = vkGetU64(handle[..], 0) as usize
-    if instance == 0 {
-        return 3
-    }
-    // Guards teardown: stays true until queueSubmit succeeds; restored to true
-    // only after queueWaitIdle returns VK_SUCCESS or VK_ERROR_DEVICE_LOST.
-    var canDestroy = true
-    defer {
-        if canDestroy && procs.destroyInstance != 0 {
-            vkCall2(procs.destroyInstance, instance, 0)
-        }
-    }
-    if !vkLoadInstanceProcs(instance, &mut procs) {
-        return 3
-    }
-    defer {
-        if canDestroy && display.surface != 0 {
-            vkCall3(display.destroySurface, instance, display.surface, 0)
-        }
-        if canDestroy && display.connection != 0 {
-            vkCall1(vkXcbDisconnectSlot(), display.connection)
-        }
-    }
-    if present && !vkOpenDisplay(&mut display, gipa, instance) {
-        return 9
-    }
-    var countBuf: [4]u8
-    vkZero(countBuf[..])
-    let rcCnt = vkCall3(procs.enumeratePhysicalDevices, instance, (&countBuf[0]) as usize, 0) as i32
-    if rcCnt != VK_SUCCESS {
-        return 3
-    }
-    var devCount = vkGetU32(countBuf[..], 0) as usize
-    if devCount == 0 {
-        return 3
-    }
-    if devCount > 16 {
-        devCount = 16
-    }
-    vkPutU32(countBuf[..], 0, devCount as u32)
-    var devs: [128]u8
-    vkZero(devs[..])
-    let rcEnum = vkCall3(procs.enumeratePhysicalDevices, instance, (&countBuf[0]) as usize, (&devs[0]) as usize) as i32
-    if rcEnum != VK_SUCCESS {
-        return 3
-    }
-    devCount = vkGetU32(countBuf[..], 0) as usize
-    let mode = os_env("KUDA_VULKAN_DEVICE") ?? ""
+    var instance: usize
+    var device: usize
     var chosenPhys: usize
     var chosenQueue: i32 = -1
-    var bestScore: i32 = -1
     var chosenMaxGroupsX: u32
     var chosenMaxStorageBufs: u32
     var chosenMaxStorageRange: u32
-    var props: [1024]u8
-    for i in 0..devCount {
-        let phys = vkGetU64(devs[..], i * 8) as usize
-        if phys == 0 {
-            continue
-        }
-        vkZero(props[..])
-        vkCall2(procs.getPhysicalDeviceProperties, phys, (&props[0]) as usize)
-        let score = vkDeviceScore(props[..], mode)
-        if score <= bestScore {
-            continue
-        }
-        let qf = vkFindQueue(&procs, phys, &display)
-        if qf >= 0 {
-            chosenPhys = phys
-            chosenQueue = qf
-            bestScore = score
-            chosenMaxStorageRange = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_STORAGE_BUFFER_RANGE)
-            chosenMaxStorageBufs = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_PER_STAGE_STORAGE_BUFFERS)
-            chosenMaxGroupsX = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_COMPUTE_WORK_GROUP_COUNT_X)
+    var handle: [8]u8
+    var ext: [2]usize
+    var canDestroy = true
+    var retained: bool
+    defer {
+        if canDestroy && !retained {
+            vkEndSession(instance, device, &display, &procs)
         }
     }
-    if chosenPhys == 0 || chosenQueue < 0 {
-        return 3
+    if present && vkWindow.instance != 0 {
+        procs = vkWindow.procs
+        display = vkWindow.display
+        instance = vkWindow.instance
+        device = vkWindow.device
+        chosenPhys = vkWindow.physical
+        chosenQueue = vkWindow.family
+        chosenMaxGroupsX = vkWindow.groups
+        chosenMaxStorageBufs = vkWindow.descriptors
+        chosenMaxStorageRange = vkWindow.rangeLimit
+        var empty: VkWindowSession
+        vkWindow = empty
+    } else {
+        if !vkLoadGlobalProcs(gipa, &mut procs) {
+            return 2
+        }
+        var appName: [16]u8
+        let appNamePtr = copyPath("kuda", appName[..])
+        if appNamePtr.err != 0 {
+            return 3
+        }
+        var appInfo: [48]u8
+        vkZero(appInfo[..])
+        vkPutU32(appInfo[..], 0, VK_STRUCTURE_TYPE_APPLICATION_INFO)
+        vkPutU64(appInfo[..], 16, appNamePtr.val as u64)
+        vkPutU64(appInfo[..], 32, appNamePtr.val as u64)
+        vkPutU32(appInfo[..], 44, VK_API_VERSION_1_2)
+        var ici: [64]u8
+        vkZero(ici[..])
+        vkPutU32(ici[..], 0, VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO)
+        vkPutU64(ici[..], 24, ((&appInfo[0]) as usize) as u64)
+        vkZero(handle[..])
+        let surfaceName = b"VK_KHR_surface\x00"
+        let platformName = vkPlatformName(display.target)
+        if present {
+            ext[0] = (&surfaceName[0]) as usize
+            ext[1] = (&platformName[0]) as usize
+            vkPutU32(ici[..], 48, 2)
+            vkPutU64(ici[..], 56, ((&ext[0]) as usize) as u64)
+        }
+        let rcInst = vkCall3(procs.createInstance, (&ici[0]) as usize, 0, (&handle[0]) as usize) as i32
+        if rcInst != VK_SUCCESS {
+            return 3
+        }
+        instance = vkGetU64(handle[..], 0) as usize
+        if instance == 0 {
+            return 3
+        }
+        if !vkLoadInstanceProcs(instance, &mut procs) {
+            return 3
+        }
+        if present && !vkOpenDisplay(&mut display, gipa, instance) {
+            return 9
+        }
+        var countBuf: [4]u8
+        vkZero(countBuf[..])
+        let rcCnt = vkCall3(procs.enumeratePhysicalDevices, instance, (&countBuf[0]) as usize, 0) as i32
+        if rcCnt != VK_SUCCESS {
+            return 3
+        }
+        var devCount = vkGetU32(countBuf[..], 0) as usize
+        if devCount == 0 {
+            return 3
+        }
+        if devCount > 16 {
+            devCount = 16
+        }
+        vkPutU32(countBuf[..], 0, devCount as u32)
+        var devs: [128]u8
+        vkZero(devs[..])
+        let rcEnum = vkCall3(procs.enumeratePhysicalDevices, instance, (&countBuf[0]) as usize, (&devs[0]) as usize) as i32
+        if rcEnum != VK_SUCCESS {
+            return 3
+        }
+        devCount = vkGetU32(countBuf[..], 0) as usize
+        let mode = os_env("KUDA_VULKAN_DEVICE") ?? ""
+        var bestScore: i32 = -1
+        var props: [1024]u8
+        for i in 0..devCount {
+            let phys = vkGetU64(devs[..], i * 8) as usize
+            if phys == 0 {
+                continue
+            }
+            vkZero(props[..])
+            vkCall2(procs.getPhysicalDeviceProperties, phys, (&props[0]) as usize)
+            let score = vkDeviceScore(props[..], mode)
+            if score <= bestScore {
+                continue
+            }
+            var candidate = display
+            candidate.connection = 0
+            candidate.surface = 0
+            if present && !vkPlatformOpen(&mut candidate, gipa, instance, phys) {
+                vkPlatformClose(&candidate)
+                continue
+            }
+            let qf = vkFindQueue(&procs, phys, &candidate)
+            if present {
+                if qf < 0 {
+                    vkCall3(candidate.destroySurface, instance, candidate.surface, 0)
+                    vkPlatformClose(&candidate)
+                } else {
+                    if display.surface != 0 {
+                        vkCall3(display.destroySurface, instance, display.surface, 0)
+                    }
+                    vkPlatformClose(&display)
+                    display = candidate
+                }
+            }
+            if qf >= 0 {
+                chosenPhys = phys
+                chosenQueue = qf
+                bestScore = score
+                chosenMaxStorageRange = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_STORAGE_BUFFER_RANGE)
+                chosenMaxStorageBufs = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_PER_STAGE_STORAGE_BUFFERS)
+                chosenMaxGroupsX = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_COMPUTE_WORK_GROUP_COUNT_X)
+            }
+        }
+        if chosenPhys == 0 || chosenQueue < 0 {
+            return 3
+        }
     }
     // Validate dispatch, descriptor count, and buffer sizes against device limits.
     let bindingCount = inputs.len + 1
@@ -399,42 +425,38 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
     var memProps: [1024]u8
     vkZero(memProps[..])
     vkCall2(procs.getPhysicalDeviceMemoryProperties, chosenPhys, (&memProps[0]) as usize)
-    var prio: [4]u8
-    vkPutU32(prio[..], 0, 0x3f800000u32) // 1.0f
-    var qci: [40]u8
-    vkZero(qci[..])
-    vkPutU32(qci[..], 0, VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)
-    vkPutU32(qci[..], 20, chosenQueue as u32)
-    vkPutU32(qci[..], 24, 1)
-    vkPutU64(qci[..], 32, ((&prio[0]) as usize) as u64)
-    var dci: [72]u8
-    vkZero(dci[..])
-    vkPutU32(dci[..], 0, VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)
-    vkPutU32(dci[..], 20, 1)
-    vkPutU64(dci[..], 24, ((&qci[0]) as usize) as u64)
-    vkZero(handle[..])
-    let swapName = b"VK_KHR_swapchain\x00"
-    if present {
-        ext[0] = (&swapName[0]) as usize
-        vkPutU32(dci[..], 48, 1)
-        vkPutU64(dci[..], 56, ((&ext[0]) as usize) as u64)
-    }
-    let rcDev = vkCall4(procs.createDevice, chosenPhys, (&dci[0]) as usize, 0, (&handle[0]) as usize) as i32
-    if rcDev != VK_SUCCESS {
-        return 3
-    }
-    let device = vkGetU64(handle[..], 0) as usize
     if device == 0 {
-        return 3
-    }
-    let devProcsLoaded = vkLoadDeviceProcs(device, &mut procs)
-    defer {
-        if canDestroy && procs.destroyDevice != 0 {
-            vkCall2(procs.destroyDevice, device, 0)
+        var prio: [4]u8
+        vkPutU32(prio[..], 0, 0x3f800000u32) // 1.0f
+        var qci: [40]u8
+        vkZero(qci[..])
+        vkPutU32(qci[..], 0, VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)
+        vkPutU32(qci[..], 20, chosenQueue as u32)
+        vkPutU32(qci[..], 24, 1)
+        vkPutU64(qci[..], 32, ((&prio[0]) as usize) as u64)
+        var dci: [72]u8
+        vkZero(dci[..])
+        vkPutU32(dci[..], 0, VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)
+        vkPutU32(dci[..], 20, 1)
+        vkPutU64(dci[..], 24, ((&qci[0]) as usize) as u64)
+        vkZero(handle[..])
+        let swapName = b"VK_KHR_swapchain\x00"
+        if present {
+            ext[0] = (&swapName[0]) as usize
+            vkPutU32(dci[..], 48, 1)
+            vkPutU64(dci[..], 56, ((&ext[0]) as usize) as u64)
         }
-    }
-    if !devProcsLoaded {
-        return 3
+        let rcDev = vkCall4(procs.createDevice, chosenPhys, (&dci[0]) as usize, 0, (&handle[0]) as usize) as i32
+        if rcDev != VK_SUCCESS {
+            return 3
+        }
+        device = vkGetU64(handle[..], 0) as usize
+        if device == 0 {
+            return 3
+        }
+        if !vkLoadDeviceProcs(device, &mut procs) {
+            return 3
+        }
     }
     vkZero(handle[..])
     vkCall4(procs.getDeviceQueue, device, chosenQueue as usize, 0, (&handle[0]) as usize)
@@ -666,11 +688,6 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
         }
         vkCall4(procs.cmdDispatch, cmdBuf, groups, 1, 1)
     }
-    defer {
-        if canDestroy && present {
-            vkDisplayRelease(&display, device)
-        }
-    }
     if present {
         guard vkDisplayAcquire(&mut display, chosenPhys, device, procs.getDeviceProcAddr) else {
             return 10
@@ -724,6 +741,10 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
         return 11
     }
     if present {
+        if vkKeepDisplay() {
+            vkWindow = VkWindowSession.{ instance: instance, device: device, physical: chosenPhys, family: chosenQueue, groups: chosenMaxGroupsX, descriptors: chosenMaxStorageBufs, rangeLimit: chosenMaxStorageRange, procs: procs, display: display }
+            retained = true
+        }
         return 0
     }
     // Copy output back only after confirmed completion.

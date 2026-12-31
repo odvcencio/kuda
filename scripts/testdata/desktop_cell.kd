@@ -1,0 +1,94 @@
+// Cross-build on Linux. On the target, pass a private readable file path
+// owned by the test user. A worker receives only its path and a loopback
+// endpoint and must be unable to read the file or connect to the listener.
+pkg main
+
+import (
+    std.cell
+    std.text
+)
+
+func worker() -> i32 uses /net:rw, /fs:ro, /io/stdin:ro, /io/stdout:wo {
+    var frame: [4096]u8
+    let first = cell.ReadFrameStdio(frame[..], frame.len)
+    if first.err != 0 {
+        return 11
+    }
+    let file = fs.mmap_ro(frame[..first.val].as_str())
+    if file.err == 0 {
+        fs.munmap(file.val)
+        return 12
+    }
+    if cell.WriteFrameStdio(b"file denied", 64).err != 0 {
+        return 13
+    }
+    let second = cell.ReadFrameStdio(frame[..], frame.len)
+    if second.err != 0 {
+        return 14
+    }
+    let connected = net.dial_timeout(frame[..second.val].as_str(), 500)
+    if connected.err == 0 {
+        net.close(connected.val)
+        return 15
+    }
+    if cell.WriteFrameStdio(b"network denied", 64).err != 0 {
+        return 16
+    }
+    return 0
+}
+
+func roundtrip(h: &cell.CellHandle, request: str, expected: str) -> bool uses /proc:exec {
+    var buf: [64]u8
+    if cell.WriteFrame(h.stdin_w, request.bytes(), 4096).err != 0 {
+        return false
+    }
+    let reply = cell.ReadFrame(h.stdout_r, buf[..], buf.len)
+    return reply.err == 0 && text.Equal(buf[..reply.val], expected.bytes())
+}
+
+func main() -> i32 uses /net:rw, /fs:ro, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo {
+    if os.argc() == 1 {
+        return worker()
+    }
+    var buf: [4096]u8
+    let path = os.self_exe(buf[..])
+    let executable = fs.mmap_ro(path)
+    assert(executable.err == 0)
+    defer fs.munmap(executable.val)
+    let file = fs.mmap_ro(os.argv(1))
+    assert(file.err == 0 && file.val.len > 0)
+    defer fs.munmap(file.val)
+    let listener = net.listen("127.0.0.1:0")
+    assert(listener.err == 0)
+    defer net.close(listener.val)
+    let port = net.local_port(listener.val)
+    var addr: [64]u8
+    let endpoint = format(addr[..], "127.0.0.1:{}", port.val) ?? ""
+    let ok = net.dial_timeout(endpoint, 1000)
+    assert(ok.err == 0)
+    net.close(ok.val)
+    var cfg: cell.CellConfig
+    cfg.binary_path = path
+    cfg.shm_fd = -1
+    assert(cell.SpawnPinned(cfg, b"wrong").err != 0)
+    cfg.keep_env = true
+    assert(cell.SpawnPinned(cfg, executable.val).err != 0)
+    cfg.keep_env = false
+    var h = cell.SpawnPinned(cfg, executable.val)
+    assert(h.err == 0)
+    defer cell.Close(&mut h.val)
+    assert(roundtrip(&h.val, os.argv(1), "file denied"))
+    assert(roundtrip(&h.val, endpoint, "network denied"))
+    var code: i32
+    for i in 0..200 {
+        let waited = cell.Poll(&mut h.val, &mut code)
+        assert(waited.err == 0)
+        if waited.val {
+            assert(code == 0)
+            println("PASS pinned image, denied grants, file and network isolation, IPC and exit")
+            return 0
+        }
+        clock.sleep_ms(10)
+    }
+    return 1
+}

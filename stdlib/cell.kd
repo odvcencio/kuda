@@ -1,5 +1,5 @@
-// std.cell — programmatic sealed-cell supervisor, shared memory (memfd), and
-// length-prefixed IPC framing for Linux (fail-closed on missing/tampered seals).
+// std.cell supervises Linux sealed workers and pinned macOS and Windows
+// workers over framed pipes. Shared memory and ELF seals require Linux.
 pkg std.cell
 
 import (
@@ -673,4 +673,48 @@ func Close(h: &mut CellHandle) uses /proc:exec {
     }
     h.pid = 0
     h.owned = false
+}
+
+// Desktop cells pin a complete native image supplied by a trusted supervisor,
+// usually via @embed_bytes. A PE or Mach-O image has no Linux ELF seal.
+// Only stdio and optional outbound network are supported. Refuse requests
+// for other grants, weaker confinement or unenforceable Linux limits.
+func SpawnPinned(cfg: CellConfig, image: []u8) -> CellHandle ! CellErr uses /fs:ro, /proc:exec {
+    guard os.darwin() || os.windows() else {
+        fail CellErr.Unsupported
+    }
+    guard !cfg.keep_env && !cfg.allow_weaker && cfg.shm_fd < 0 && cfg.args.len == 0 && cfg.ro_paths.len == 0 && cfg.rw_paths.len == 0 && cfg.cpu_secs == 0 && cfg.mem_bytes == 0 && cfg.nofile == 0 else {
+        fail CellErr.CapExceeded
+    }
+    let path = cfg.binary_path
+    guard path.len > 3 && image.len > 0 else {
+        fail CellErr.MissingSeal
+    }
+    if os.windows() {
+        guard (path[1] == 58 && (path[2] == 92 || path[2] == 47)) || (path[0] == 92 && path[1] == 92) else {
+            fail CellErr.BadSeal
+        }
+    } else if path[0] != 47 {
+        fail CellErr.BadSeal
+    }
+    let file = fs.mmap_ro(path)
+    guard file.err == 0 else {
+        fail CellErr.MissingSeal
+    }
+    defer fs.munmap(file.val)
+    guard text.Equal(file.val, image) else {
+        fail CellErr.DigestMismatch
+    }
+    var input: i32 = -1
+    var output: i32 = -1
+    let flags = if cfg.allow_net {
+        CELL_FLAG_NET
+    } else {
+        0usize
+    }
+    let child = proc.cell_spawn_pipes(path, cfg.argv_name, cfg.args, flags, 0, 0, 0, -1, cfg.ro_paths, cfg.rw_paths, &mut input, &mut output)
+    if child.err != 0 {
+        fail CellErr.SpawnFailed(child.err)
+    }
+    return CellHandle.{ pid: child.val, stdin_w: input, stdout_r: output, alive: true, owned: true }
 }
