@@ -109,6 +109,22 @@ triangle.position[2] = 0.4
 
 Add objects, materials and lights before showing the scene. `scene.show(world)` returns a promise for the ready scene or `null` after an error. Assign `world.onError` to handle errors yourself. Otherwise Kuda shows a message on the page. Call `scene.destroy(world)` when removing the scene. It releases GPU resources and event handlers, and preserves a caller-supplied canvas or device.
 
+## Give a surface a clear coat
+
+Use `openPBR` on a material for a second set of highlights over the base. Reuse the same material object to share a texture layer across many objects. Try the [three finishes example](../examples/browser_openpbr/main.kd) to compare lacquer, brushed copper and velvet under the same lights.
+
+```kuda
+let finish = browser.Object.{ coat_weight: 0.93, coat_roughness: 0.11, coat_ior: 1.51, coat_darkening: 0.6 }
+let paint = browser.Object.{ color: "#126771", roughness: 0.32, openPBR: finish }
+scene.sphere(world, [0, 0.8, 0], 0.8, paint)
+```
+
+The browser accepts the [OpenPBR Surface](https://academysoftwarefoundation.github.io/OpenPBR/) input names. Set `base_color` and tint colors as linear RGB triples. `color` multiplies the base and defaults to white for an OpenPBR material. When you omit `base_color`, `specular_roughness` or `base_metalness`, the renderer reads that channel from the material maps. Supply a normal map through the first two channels of `surface`. You can also pass the packed map as `materials`.
+
+The sun and clustered lights evaluate rough diffuse reflection, dielectric and F82 metal reflection, signed anisotropy, clearcoat, fuzz and thin-film interference. Use nanometres for `thin_film_thickness`. Emission uses `emission_color` times `emission_luminance` in the scene's lighting units. Sky and reflection probes approximate the layers with a single specular lobe. The opaque pass requires `geometry_opacity` of 1 and zero `transmission_weight` and `subsurface_weight`. It rejects unsupported active layers before uploading the scene.
+
+For `std.scene3d.createScene3D`, pass `openPBR` alongside `pixels` and `materials`. Give it one property object per texture layer, in atlas order. An empty object uses the maps and default finish. Omit the entire array to keep the simpler metallic and roughness shader. The browser module `std.openpbr` also exposes `pack` for validating a property array and `shader` for custom pipelines. Bind the packed buffer as read-only storage at group 0, binding 22. `opMaterial` resolves a layer and its map samples. `opEval` expects unit view and light vectors in the tangent frame with +Z along the normal, plus the squared sine of the light's angular radius. It returns the reflected factor multiplied by π and the incident cosine.
+
 ## Keep moving edges steady
 
 Enable temporal antialiasing on the HDR film to combine samples across frames. The [kinetic sculpture](../examples/browser_motion/main.kd) uses a short shutter to soften the tips of a spinning wheel. Press Space to jump half a turn and clear the history.
