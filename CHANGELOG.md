@@ -9,8 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- [Sample the aperture across several draws](docs/CAMERA.md#sample-the-aperture-across-several-draws) with `camera.ApertureSample` or the browser's `camera.applyApertureSample`. The camera keeps the focus plane fixed while near and far objects move across it.
-
 - [Export a textured OpenPBR material](docs/PACKAGES_AND_STDLIB.md#export-a-textured-openpbr-material) with `std.mtlx`. The MaterialX graph connects base color, metalness, specular roughness and tangent-space normal images. It can also carry occlusion and height maps.
 
 - Browser scenes can enable [temporal antialiasing and motion blur](docs/BROWSER_SCENE.md#keep-moving-edges-steady) with `film.temporal`. Call `scene3d.resetHistory` before a cut. The [kinetic sculpture](examples/browser_motion/main.kd) demonstrates both.
@@ -44,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [`std.water`](docs/WEB_AND_GFX3D.md#simulate-ripples-on-a-reflecting-plane) simulates shallow waves on the GPU in browser builds. The [interactive example](examples/browser_water/main.kd) uses the new `std.scene` draw hook to turn a tap into ripples in a reflection.
 
 - A Kuda browser project can now link local packages, embed binary assets and import `std.camera`, `std.scene`, `std.scene3d` and `std.render`. Follow [Build an interactive scene](docs/BROWSER_SCENE.md) to frame and light a scene in a single module.
+
+- [Sample the aperture across several draws](docs/CAMERA.md#sample-the-aperture-across-several-draws) with `camera.ApertureSample` or the browser's `camera.applyApertureSample`. The camera keeps the focus plane fixed while near and far objects move across it.
 
 - [`std.camera`](docs/CAMERA.md) frames subjects, moves a rig, projects points and casts picking rays. The packed `std.render` path tracer can now focus a thin lens on the CPU and GPU. A zero aperture or focus distance keeps the pinhole camera.
 
