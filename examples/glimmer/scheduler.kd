@@ -1,0 +1,203 @@
+pkg glimmer
+
+import std.http
+
+// Each live request pins its cache slot. Only the dispatcher touches
+// tokenizer scratch or builds a GPU graph. No cache slot is shared.
+struct Job {
+    fd: i32,
+    total: usize,
+    hit: usize,
+    limit: usize,
+    pos: usize,
+    n: usize,
+    thought: usize,
+    size: usize,
+    next: u32,
+    thinking: bool,
+    switching: bool,
+    stopped: bool,
+    tool: [64]u8,
+    toolLen: usize,
+    required: bool,
+    first: u64,
+    ready: u64,
+    shared: usize,
+    peak: usize,
+    trace: ProgressTrace,
+}
+
+var jobs: [4]Job
+
+var cursor: usize
+
+func release(i: usize) uses /net:rw {
+    net.close(jobs[i].fd)
+    busy[i] = false
+}
+
+func failure(i: usize) uses /net:rw {
+    let _ = http.WriteJSON(jobs[i].fd, 500, b"{\"error\":\"inference failed\"}")
+    release(i)
+}
+
+func finish(i: usize, j: &mut Job) uses /clock:ro, /net:rw, /io/stderr:wo {
+    let done = clock.mono_ns()
+    if j.thinking {
+        j.ready = done
+        j.trace.Mark("reasoning", j.thought, done)
+    } else {
+        j.trace.Mark("answer", j.n - j.thought, done)
+    }
+    let out = completion(j, answers[i], done)
+    if out.len == 0 {
+        failure(i)
+        return
+    }
+    let _ = http.WriteJSON(j.fd, 200, out)
+    release(i)
+}
+
+// Consume one prediction. The next decode graph takes this token as input.
+// The seven framing tokens use a contiguous forward pass on this slot alone.
+func consume(i: usize, j: &mut Job, id: u32) uses /clock:ro, /net:rw, /io/stderr:wo {
+    if id >= 202048 {
+        failure(i)
+        return
+    }
+    if j.thinking {
+        if j.pos + 7 >= tokens.len {
+            finish(i, j)
+            return
+        }
+        if id == 200007 {
+            j.switching = true
+            return
+        }
+        if id >= 200000 {
+            failure(i)
+            return
+        }
+        j.thought += 1
+        if j.trace.enabled && j.thought % 32 == 0 {
+            j.trace.Mark("reasoning", j.thought, clock.mono_ns())
+        }
+    } else {
+        if id >= 200000 {
+            j.stopped = true
+            finish(i, j)
+            return
+        }
+        let part = word(id as usize)
+        if part.len > answers[i].len - j.size {
+            failure(i)
+            return
+        }
+        for b in part {
+            answers[i][j.size] = b
+            j.size += 1
+        }
+    }
+    j.n += 1
+    if j.n >= j.limit {
+        finish(i, j)
+        return
+    }
+    if j.trace.enabled && !j.thinking && (j.n - j.thought) % 32 == 0 {
+        j.trace.Mark("answer", j.n - j.thought, clock.mono_ns())
+    }
+    j.next = id
+}
+
+func nextPrompt() -> usize {
+    for k in 0..jobs.len {
+        let i = (cursor + k) % jobs.len
+        if busy[i] && (jobs[i].first == 0 || jobs[i].switching) {
+            cursor = (i + 1) % jobs.len
+            return i
+        }
+    }
+    return jobs.len
+}
+
+// At most one contiguous tile per tick. The other streams get a decode
+// turn between tiles, even when a long new prompt has just arrived.
+func promptStep() uses /clock:ro, /net:rw, /gpu:rw, /io/stderr:wo {
+    let i = nextPrompt()
+    if i == jobs.len {
+        return
+    }
+    current = i
+    if jobs[i].switching {
+        let transition = [200007u32, 200022, 140680, 328, 41, 1556, 200023]
+        let id = forward(transition, jobs[i].pos, true)
+        jobs[i].pos += transition.len
+        jobs[i].switching = false
+        jobs[i].thinking = false
+        let now = clock.mono_ns()
+        jobs[i].ready = now
+        jobs[i].trace.Mark("reasoning", jobs[i].thought, now)
+        if tokens.len - jobs[i].pos < jobs[i].limit - jobs[i].n {
+            jobs[i].limit = jobs[i].n + tokens.len - jobs[i].pos
+        }
+        consume(i, &mut jobs[i], id)
+        return
+    }
+    let pos = sessions[i].cached
+    var end = jobs[i].total
+    if end - pos > batchTokens {
+        end = pos + batchTokens
+    }
+    let last = end == jobs[i].total
+    let id = forward(sessions[i].ids[pos..end], pos, last)
+    if id >= 202048 {
+        sessions[i].cached = 0
+        failure(i)
+        return
+    }
+    sessions[i].cached = end
+    if last {
+        let now = clock.mono_ns()
+        jobs[i].first = now
+        jobs[i].ready = now
+        jobs[i].trace.Mark("prefill", end - jobs[i].hit, now)
+        consume(i, &mut jobs[i], id)
+    }
+    return
+}
+
+func decodeStep() uses /clock:ro, /net:rw, /gpu:rw, /io/stderr:wo {
+    var ids: [4]u32
+    var indices: [4]usize
+    var count = 0usize
+    for i in 0..jobs.len {
+        if busy[i] && jobs[i].first != 0 && !jobs[i].switching {
+            ids[count] = jobs[i].next
+            indices[count] = i
+            positions[count] = (8192 * i + jobs[i].pos) as u32
+            count += 1
+        }
+    }
+    if count == 0 {
+        return
+    }
+    decodeRows = count
+    let result = forward(ids[..count], 0, true)
+    decodeRows = 0
+    for k in 0..count {
+        let i = indices[k]
+        if result >= 202048 {
+            sessions[i].cached = 0
+            failure(i)
+            continue
+        }
+        if count > 1 {
+            jobs[i].shared += 1
+        }
+        if count > jobs[i].peak {
+            jobs[i].peak = count
+        }
+        jobs[i].pos += 1
+        consume(i, &mut jobs[i], predictions[k])
+    }
+}

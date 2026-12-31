@@ -1,6 +1,133 @@
 # Model inference: TurboQuant and GPU kernels
 
-This page is for people who run machine learning models. Kuda has two things for them: the TurboQuant primitives in `std.sci`, which pack vectors into few bits, and scripts that write kernels for NVIDIA and Apple GPUs. The command `kuda eos` is gone: v0.11.0 is the last release that has it, and [the end of this page](#what-was-here-before) says what went with it.
+Kuda can serve Glimmer on Apple Silicon, pack vectors with `std.sci` and
+generate kernels for NVIDIA and Apple GPUs. The old [`kuda eos` command](#what-was-here-before)
+was removed in v0.12.0.
+
+## Serve Glimmer on Apple Silicon
+
+Build the [Glimmer server](../examples/glimmer) with the standalone compiler
+from this checkout. On Linux, cross-compile the executable and copy it to
+the Mac.
+
+```sh
+dist/kuda build --platform=darwin/arm64 -o kuda-glimmer examples/glimmer
+```
+
+On the Mac, start the executable from the model directory. The server
+expects the Muse Glimmer 1.5 30B NVFP4 tokenizer and five original
+safetensors shards, named `model-00001-of-00005.safetensors` through
+`model-00005-of-00005.safetensors`. The weights stay in Metal buffers.
+No separate inference daemon is needed.
+
+```sh
+cd "$MODEL_DIR"
+"$BIN_DIR/kuda-glimmer" 127.0.0.1:8421
+```
+
+Test it from a second terminal.
+
+```sh
+curl http://127.0.0.1:8421/health
+curl http://127.0.0.1:8421/v1/models
+curl http://127.0.0.1:8421/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"muse-glimmer-1.5-30b-nvfp4","messages":[{"role":"user","content":"What is 31 plus 11?"}],"stream":false}'
+```
+
+The default address is loopback. The server has no authentication. Bind a
+private address only on a trusted network with access controls. Inu can
+use the same server via `inu run --local muse-glimmer-1.5-30b-nvfp4 --peer IP:8421`
+on a tailnet, or set `INU_PORT=8421` and omit `--peer` for loopback.
+
+The server runs up to four non-streaming text requests together with
+greedy decoding. Each request has an independent 8,192-token context
+shared by its prompt, reasoning and answer. Additional requests wait
+for a slot. A slow upload has a 15-second idle timeout. The server
+checks for disconnects between batches and frees the affected slot.
+The optional `max_tokens` limits generated reasoning and answer tokens
+together. A length stop produces `finish_reason` equal to `length`. Discard
+incomplete calls. The byte-level tokenizer uses the model vocabulary and
+approximates Unicode word boundaries.
+
+Direct answers are the default. For a harder task, add
+`"reasoning_effort":"medium"` to the request. The other supported levels
+are `none`, `low`, `high` and `xhigh`. Glimmer signals when it has finished
+reasoning. Only the answer goes into the returned message. The usage
+field `completion_tokens_details.reasoning_tokens` counts reasoning tokens.
+
+To reuse prompts across alternating requests, send a stable
+`prompt_cache_key` string per session, up to 128 encoded bytes. Omitting it
+selects a shared anonymous slot. The server retains four slots and evicts
+the least recently used one. Each slot stores validated prompt chunks and
+its own attention buffers. Reuse stops at the first token mismatch. The
+last prompt token is evaluated again to predict the first answer token.
+The server reports reuse in `usage.prompt_tokens_details.cached_tokens`
+and elapsed milliseconds in `timings.prefill_ms` and `timings.decode_ms`.
+
+For a timeline, set `"glimmer_trace":true` in the chat request. The reply
+includes a `glimmer_trace` array. Each entry gives a `phase`, the number
+of `tokens` processed in that phase, and cumulative `elapsed_ms` since
+prompt evaluation began. The prefill count excludes cached tokens. The
+server samples reasoning and answer generation every 32 tokens and at
+phase boundaries. If a length limit stops reasoning, there is no answer
+phase. These measurements contain no token IDs or reasoning text.
+
+The `timings` object also splits `decode_ms` into `reasoning_ms` and
+`answer_ms`, rounded down independently. Reasoning includes switching to
+the answer. Times exclude network delays and waiting for other requests.
+
+The scheduler alternates one prompt tile with a decode step shared by
+all ready workers. Each worker pins its own attention cache until it
+finishes, even if another request uses the same key. Two, three and four
+workers use specialized Metal kernels that unpack weights once per row
+pair and accumulate each worker's result separately. A lone worker uses
+the single-vector kernel. The server reports the largest decode batch
+in `timings.peak_batch` and the number of steps shared with another
+request in `timings.batched_steps`. Phase times include other work
+scheduled during that phase.
+
+The Metal backend multiplies up to 64 prompt positions in one dispatch per
+projection. Two sets of four SIMD groups share each weight tile. For up
+to 32 positions, only the first set runs. Single-token projections share
+activation loads across four weight rows. Run `dist/kuda test examples/glimmer`
+to check batch dimensions, cache eviction and model input validation
+without loading weights.
+
+A client may offer
+one function in `tools`. Use `tool_choice` set to `required` to request
+a call. Only a complete JSON object can become function arguments. The
+client must validate those arguments and authorize any execution. Images,
+multi-function conversations, sampling and speculative decoding are
+outside this example.
+
+Keep the connection open until the reply arrives. Between batches the
+server checks for a closed client socket so that abandoned requests
+release the GPU. Closing only the request side of the socket also cancels
+a request. The service logs counts for prompt, cached and generated
+tokens without logging the prompt or reply.
+
+### Reuse buffers across dispatches
+
+[The counter example](../examples/selena/batch/main.kd) exercises the
+resident compute API. Build it for the same target as the server. On
+Apple Silicon it checks that the counter survives successive submissions
+and a rejected batch leaves it unchanged.
+
+1. Call `selena.OpenComputeBatch` with trusted Metal source and up to 64
+   kernel names. One session can be open per process.
+2. Call `selena.ResidentBuffers` with the first slot, byte sizes and input
+   slices. Each input is empty for zeroed storage or exactly the slot size.
+   All slots in a range are replaced together. Slot numbers run from 0 to 4095.
+3. Record a `selena.ComputeBatch` with `Dispatch`. Supply the kernel index,
+   X and Y workgroup counts, threads per group, slot numbers in binding
+   order and optional inline words at the next binding. The caller must
+   match the kernel signature and keep device accesses within each buffer.
+4. Call `selena.SubmitComputeBatch` to run in order and copy the requested
+   prefix of one slot back. An invalid dispatch or missing slot rejects
+   the entire batch before commit. Call `Reset` to record a new batch.
+5. Call `selena.CloseComputeBatch` to release all buffers and pipelines.
+   Other platforms return `selena.ComputeUnsupported` on open.
 
 ## Pack vectors with std.sci
 

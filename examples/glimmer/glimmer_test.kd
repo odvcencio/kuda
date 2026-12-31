@@ -1,0 +1,177 @@
+pkg glimmer
+
+test "weight slots follow the tensor layout and exclude vision and unused scales" {
+    assert(tensorSlot(b"model.language_model.layers.0.self_attn.q_proj.weight") == 0)
+    assert(tensorSlot(b"model.language_model.layers.51.mlp.down_proj.weight_scale_2") == 1451)
+    assert(tensorSlot(b"model.language_model.layers.51.post_feedforward_layernorm.weight") == 1455)
+    assert(tensorSlot(b"model.language_model.embed_tokens.weight_scale") == 1457)
+    assert(tensorSlot(b"lm_head.weight") == 1459)
+    assert(tensorSlot(b"model.language_model.norm.weight") == 1462)
+    assert(tensorSlot(b"model.language_model.layers.52.self_attn.q_proj.weight") == loaded.len)
+    assert(tensorSlot(b"model.visual.layers.0.self_attn.q_proj.weight") == loaded.len)
+    assert(tensorSlot(b"lm_head.input_scale") == loaded.len)
+}
+
+test "packed projection lengths and scalar scales are validated before upload" {
+    let q = b"{\"dtype\":\"U8\",\"shape\":[4096,3328]}"
+    assert(validTensor(0, q, 4096 * 3328))
+    assert(!validTensor(0, q, 4096 * 3328 - 1))
+    assert(!validTensor(1, q, 4096 * 3328))
+    assert(!validTensor(3, q, 4096 * 3328))
+    assert(validTensor(2, b"{\"dtype\":\"F32\",\"shape\":[]}", 4))
+    assert(validTensor(2, b"{\"dtype\":\"F32\",\"shape\":[1]}", 4))
+    assert(!validTensor(2, b"{\"dtype\":\"F32\",\"shape\":[2]}", 4))
+}
+
+test "the full prefill graph fits a batch and a bad binding poisons it until reset" {
+    batch.Reset()
+    for j in 0..52 {
+        block(j as u32, 8128, 64)
+    }
+    assert(!batch.failed && batch.used > 0 && batch.used + 128 < batch.words.len)
+    let slots = [4096u32]
+    batch.Dispatch(0, 1, 1, 1, slots, slots[..0])
+    assert(batch.failed)
+    batch.Reset()
+    assert(!batch.failed && batch.used == 0)
+}
+
+test "token boundaries keep whitespace punctuation and numbers distinct" {
+    assert(pieceEnd(b"  file") == 1)
+    assert(pieceEnd(b" value!") == 6)
+    assert(pieceEnd(b"12345") == 3)
+    assert(pieceEnd(b"don't.") == 5)
+    assert(pieceEnd(b"!\nnext") == 2)
+    assert(pieceEnd(b"camelCase") == 5)
+}
+
+test "the four prompt caches reuse matching tokens only and evict the least recent slot" {
+    used = 4
+    tokens[0] = 200000
+    tokens[1] = 200022
+    tokens[2] = 1556
+    tokens[3] = 200023
+    let names = ["birch", "cedar", "maple", "oak"]
+    for key in names {
+        assert(selectCache(key.bytes()) == 0)
+        remember(0, used)
+    }
+    assert(selectCache(b"birch") == 3)
+    assert(selectCache(b"elm") == 0)
+    assert(selectCache(b"cedar") == 0)
+    tokens[2] = 140680
+    assert(selectCache(b"birch") == 2)
+    assert(selectCache(b"birch") == 2)
+    assert(selectCache(b"unknown") == 0)
+}
+
+test "partial prompt tiles pass their row count and singletons use the vector kernel" {
+    batch.Reset()
+    project(0, hidden, queries, 6656, 4096, 1, 0)
+    assert(batch.words[0] == 1 && batch.words[1] == 256)
+    for n in 2..65 {
+        batch.Reset()
+        project(0, hidden, queries, 6656, 4096, n as u32, 0)
+        assert(batch.words[0] == 2 && batch.words[1] == 64)
+        assert((n <= 32 && batch.words[3] == 128) || (n > 32 && batch.words[3] == 256))
+        assert(batch.words[batch.used - 1] == n as u32)
+    }
+}
+
+test "reasoning is opt in and unsupported values fail closed" {
+    assert(strength(b"") == "0")
+    assert(strength(b"\"none\"") == "0")
+    assert(strength(b"\"low\"") == "8")
+    assert(strength(b"\"medium\"") == "32")
+    assert(strength(b"\"high\"") == "256")
+    assert(strength(b"\"xhigh\"") == "512")
+    assert(strength(b"\"unknown\"") == "")
+}
+
+test "phase traces require opt in and merge duplicate boundaries" {
+    var trace = ProgressTrace.{ start: 1000000 }
+    trace.Mark("prefill", 4, 2000000)
+    assert(trace.used == 0)
+    trace.enabled = true
+    trace.Mark("prefill", 4, 2000000)
+    trace.Mark("reasoning", 32, 3000000)
+    trace.Mark("reasoning", 32, 4000000)
+    trace.Mark("answer", 32, 5000000)
+    assert(trace.used == 3)
+    assert(trace.points[1].elapsed == 3 && trace.points[2].count == 32)
+    for j in 0..256 {
+        trace.Mark("answer", j * 32, 6000000)
+    }
+    assert(trace.used == 259)
+}
+
+test "an overlapping key never reuses a live slot" {
+    used = 3
+    for i in 0..busy.len {
+        busy[i] = false
+    }
+    assert(selectCache(b"relay") == 0)
+    let owner = current
+    remember(0, used)
+    busy[owner] = true
+    assert(selectCache(b"relay") == 0)
+    assert(owner != current && sessions[owner].cached == used)
+    for i in 0..busy.len {
+        busy[i] = true
+    }
+    assert(selectCache(b"new") == tokens.len)
+    for i in 0..busy.len {
+        busy[i] = false
+    }
+}
+
+test "new prompt tiles and reasoning transitions take turns" {
+    cursor = 0
+    busy[0] = true
+    busy[1] = true
+    busy[2] = true
+    jobs[0].first = 1
+    jobs[1].first = 1
+    jobs[1].switching = true
+    assert(nextPrompt() == 1)
+    assert(nextPrompt() == 2)
+    assert(nextPrompt() == 1)
+    jobs[1].switching = false
+    jobs[2].first = 1
+    assert(nextPrompt() == jobs.len)
+    for i in 0..busy.len {
+        busy[i] = false
+        jobs[i].first = 0
+    }
+}
+
+test "each decode width uses one shared projection and separate cache offsets" {
+    positions = [17u32, 8193, 16401, 32767]
+    for n in 2..5 {
+        decodeRows = n
+        batch.Reset()
+        project(0, hidden, queries, 6656, 4096, n as u32, 0)
+        assert(batch.words[0] == 6 + n as u32 && batch.words[1] == 512)
+        batch.Reset()
+        for layer in 0..52 {
+            block(layer as u32, 0, n as u32)
+        }
+        assert(!batch.failed && batch.used + 128 < batch.words.len)
+        var offset = 0usize
+        var seen = 0usize
+        while offset < batch.used {
+            let kernel = batch.words[offset]
+            let args = offset + 6 + batch.words[offset + 4] as usize
+            if kernel == 4 || kernel == 5 {
+                assert(batch.words[args] == 1)
+                for i in 0..n {
+                    assert(batch.words[args + 2 + i] == positions[i])
+                }
+                seen += 1
+            }
+            offset = args + batch.words[offset + 5] as usize
+        }
+        assert(seen == 104)
+    }
+    decodeRows = 0
+}

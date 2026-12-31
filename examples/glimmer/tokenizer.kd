@@ -1,0 +1,231 @@
+pkg glimmer
+
+import (
+    std.json
+    std.text
+)
+
+// Keep the decoded byte strings after unmapping tokenizer.json. The model
+// groups all merges for a token in order of its vocabulary ID.
+var spelling: [2097152]u8
+
+var offsets: [200001]usize
+
+var indexTable: [524288]u32
+
+var tokens: [8192]u32
+
+var used: usize
+
+func word(id: usize) -> []u8 {
+    return spelling[offsets[id]..offsets[id + 1]]
+}
+
+func bucket(bytes: []u8) -> usize {
+    var h = 2166136261u32
+    for b in bytes {
+        h = (h ^ b as u32) * 16777619u32
+    }
+    return (h as usize) % indexTable.len
+}
+
+func lookup(bytes: []u8) -> u32 {
+    var p = bucket(bytes)
+    while indexTable[p] != 0 {
+        let id = indexTable[p] - 1
+        if text.Equal(word(id as usize), bytes) {
+            return id
+        }
+        p = (p + 1) % indexTable.len
+    }
+    return 200000
+}
+
+func vocabulary() -> bool uses /fs:ro {
+    let data = fs.mmap_ro("tokenizer.json") ?? b""
+    if data.len == 0 {
+        return false
+    }
+    defer fs.munmap(data)
+    let model = rawField(data, b"model")
+    var it = json.NewObjIter(rawField(model, b"vocab")) ?? json.ObjIter.{  }
+    var inverse: [512]u8
+    var next = 256usize
+    for j in 0..256 {
+        if (j >= 33 && j <= 126) || (j >= 161 && j <= 172) || j >= 174 {
+            inverse[j] = j as u8
+        } else {
+            inverse[next] = j as u8
+            next += 1
+        }
+    }
+    var tmp: [512]u8
+    var count = 0usize
+    var at = 0usize
+    while it.pos < it.data.len {
+        let entry = it.Next() ?? json.JsonEntry.{  }
+        if count >= 200000 || number(entry.value) != count {
+            return false
+        }
+        let raw = json.UnescapeString(entry.key, tmp) ?? b""
+        if raw.len == 0 {
+            return false
+        }
+        var j = 0usize
+        while j < raw.len {
+            let c = text.NextCodepoint(raw, j) ?? text.Codepoint.{  }
+            if c.next <= j || c.value >= next as u32 || at >= spelling.len {
+                return false
+            }
+            spelling[at] = inverse[c.value as usize]
+            at += 1
+            j = c.next
+        }
+        offsets[count + 1] = at
+        var p = bucket(word(count))
+        while indexTable[p] != 0 {
+            p = (p + 1) % indexTable.len
+        }
+        indexTable[p] = (count + 1) as u32
+        count += 1
+    }
+    return count == 200000 && lookup(b"hello") == 25681 && lookup(b" to") == 328
+}
+
+func push(id: u32) -> bool {
+    if used >= tokens.len {
+        return false
+    }
+    tokens[used] = id
+    used += 1
+    return true
+}
+
+func piece(bytes: []u8) -> bool {
+    let direct = lookup(bytes)
+    if direct < 200000 {
+        return push(direct)
+    }
+    var edges: [257]usize
+    var n = bytes.len
+    if n >= edges.len {
+        return false
+    }
+    for j in 0..n + 1 {
+        edges[j] = j
+    }
+    while n > 1 {
+        var best = 200000u32
+        var at = 0usize
+        for j in 0..n - 1 {
+            let candidate = lookup(bytes[edges[j]..edges[j + 2]])
+            if candidate < best {
+                best = candidate
+                at = j + 1
+            }
+        }
+        if best == 200000 {
+            break
+        }
+        for j in at..n {
+            edges[j] = edges[j + 1]
+        }
+        n -= 1
+    }
+    for j in 0..n {
+        let id = lookup(bytes[edges[j]..edges[j + 1]])
+        if id >= 200000 || !push(id) {
+            return false
+        }
+    }
+    return true
+}
+
+func digit(b: u8) -> bool {
+    return b >= 48 && b <= 57
+}
+
+func letter(b: u8) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b >= 128
+}
+
+func linebreak(b: u8) -> bool {
+    return b == 10 || b == 13
+}
+
+func space(b: u8) -> bool {
+    return b == 32 || (b >= 9 && b <= 13)
+}
+
+func pieceEnd(data: []u8) -> usize {
+    let c = data[0]
+    var i = 0usize
+    if digit(c) {
+        while i < data.len && i < 3 && digit(data[i]) {
+            i += 1
+        }
+        return i
+    }
+    if !letter(c) && !linebreak(c) && data.len > 1 && letter(data[1]) {
+        i = 1
+    }
+    if letter(data[i]) {
+        while i < data.len && letter(data[i]) {
+            if i > 0 && data[i] >= 65 && data[i] <= 90 && data[i - 1] >= 97 && data[i - 1] <= 122 {
+                break
+            }
+            i += 1
+        }
+        if i + 1 < data.len && data[i] == 39 {
+            let suffix = ["s", "t", "re", "ve", "m", "ll", "d"]
+            for s in suffix {
+                if i + 1 + s.len <= data.len && data[i + 1..i + 1 + s.len].as_str() == s {
+                    return i + 1 + s.len
+                }
+            }
+        }
+        return i
+    }
+    if c == 32 && data.len > 1 && !space(data[1]) && !digit(data[1]) {
+        i = 1
+    }
+    if space(data[i]) {
+        var last = 0usize
+        while i < data.len && space(data[i]) {
+            if linebreak(data[i]) {
+                last = i + 1
+            }
+            i += 1
+        }
+        if last > 0 {
+            return last
+        }
+        if i > 1 && i < data.len {
+            return i - 1
+        }
+        return i
+    }
+    while i < data.len && !space(data[i]) && !letter(data[i]) && !digit(data[i]) {
+        i += 1
+    }
+    while i < data.len && (linebreak(data[i]) || data[i] == 47) {
+        i += 1
+    }
+    return i
+}
+
+func encode(data: []u8) -> bool {
+    var i = 0usize
+    while i < data.len {
+        var end = i + 256
+        if end > data.len {
+            end = data.len
+        }
+        let n = pieceEnd(data[i..end])
+        if n == 0 || !piece(data[i..i + n]) {
+            return false
+        }
+        i += n
+    }
+    return true
+}

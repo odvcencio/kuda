@@ -1,0 +1,120 @@
+pkg glimmer
+
+import (
+    std.http
+    std.selena
+)
+
+func main() -> i32 uses /clock:ro, /gpu:rw, /fs:ro, /net:rw, /env:ro, /io/stderr:wo {
+    var address = "127.0.0.1:8421"
+    if os.argc() == 2 {
+        address = os.argv(1)
+    }
+    let listener = http.Bind(address) ?? http.Listener.{ fd: -1 }
+    if listener.fd < 0 {
+        eprintln("cannot bind {}", address)
+        return 1
+    }
+    defer listener.Close()
+    if !vocabulary() {
+        eprintln("tokenizer error")
+        return 1
+    }
+    let names = ["embed", "singleRow", "multiRow", "normalizeRow", "rotateKV", "attend", "swiglu", "bestToken", "sharedRows2", "sharedRows3", "sharedRows4"]
+    let rc = selena.OpenComputeBatch(shaders(), names)
+    if rc != 0 {
+        eprintln("Metal: {}", selena.ComputeMessage(rc))
+        return 1
+    }
+    defer selena.CloseComputeBatch()
+    if !loadModel() {
+        return 1
+    }
+    eprintln("ready {} on {}", modelId, address)
+    return serve(&listener)
+}
+
+struct Incoming {
+    open: bool,
+    fd: i32,
+    have: usize,
+    expires: u64,
+    raw: [262144]u8,
+}
+
+var inbox: [8]Incoming
+
+// Never hold up an active generation waiting for a partial request.
+func receive(c: &mut Incoming, full: bool) uses /clock:ro, /net:rw, /io/stderr:wo {
+    let read = net.try_read(c.fd, c.raw[c.have..])
+    if read.err == 0 && read.val > 0 {
+        c.have += read.val
+        c.expires = clock.mono_ns() + 15000000000
+    } else if read.err != 11 && c.have < c.raw.len {
+        net.close(c.fd)
+        c.open = false
+        return
+    }
+    let msg = http.ParseWire(c.raw[..c.have])
+    if msg.state == 1 && msg.body <= 16384 {
+        let req = http.ParseRequest(c.fd, c.raw[..msg.used], msg)
+        if full && req.IsPost() {
+            return
+        }
+        if !admit(c.fd, &req) {
+            net.close(c.fd)
+        }
+    } else if msg.state < 0 || msg.body > 16384 || (msg.body == 0 && c.have >= 16384) || c.have == c.raw.len || clock.mono_ns() >= c.expires {
+        let _ = http.WriteJSON(c.fd, 400, b"{\"error\":\"invalid or incomplete request\"}")
+        net.close(c.fd)
+    } else {
+        return
+    }
+    c.open = false
+}
+
+func serve(listener: &http.Listener) -> i32 uses /clock:ro, /net:rw, /gpu:rw, /io/stderr:wo {
+    var first = 0usize
+    while true {
+        var wait = 60000i32
+        for i in 0..inbox.len {
+            if inbox[i].open {
+                wait = 5
+            }
+        }
+        for i in 0..jobs.len {
+            if busy[i] {
+                wait = 0
+                if disconnected(jobs[i].fd) {
+                    release(i)
+                }
+            }
+        }
+        for i in 0..inbox.len {
+            if !inbox[i].open {
+                let fd = listener.AcceptClient(wait) ?? -1
+                if fd < 0 {
+                    break
+                }
+                wait = 0
+                inbox[i].open = true
+                inbox[i].fd = fd
+                inbox[i].have = 0
+                inbox[i].expires = clock.mono_ns() + 15000000000
+            }
+        }
+        let start = first
+        for k in 0..inbox.len {
+            let i = (start + k) % inbox.len
+            if inbox[i].open {
+                receive(&mut inbox[i], busy[0] && busy[1] && busy[2] && busy[3])
+                if !inbox[i].open {
+                    first = (i + 1) % inbox.len
+                }
+            }
+        }
+        promptStep()
+        decodeStep()
+    }
+    return 0
+}

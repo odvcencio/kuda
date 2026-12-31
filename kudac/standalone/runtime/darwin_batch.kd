@@ -1,0 +1,217 @@
+pkg system
+
+// One persistent queue per process. Calls are serialized, including closing.
+// The host never receives a Metal pointer.
+var batchGuard: i64
+
+var batchDevice: usize
+
+var batchQueue: usize
+
+var batchPipelines: [64]usize
+
+var batchWidths: [64]usize
+
+var batchBuffers: [4096]usize
+
+var batchSizes: [4096]usize
+
+func batchDispose() {
+    let release = metalMethod("release")
+    for i in 0..batchBuffers.len {
+        if batchBuffers[i] != 0 {
+            metalSend(batchBuffers[i], release, 0, 0, 0)
+            batchBuffers[i] = 0
+            batchSizes[i] = 0
+        }
+    }
+    for i in 0..batchPipelines.len {
+        if batchPipelines[i] != 0 {
+            metalSend(batchPipelines[i], release, 0, 0, 0)
+            batchPipelines[i] = 0
+        }
+    }
+    if batchQueue != 0 {
+        metalSend(batchQueue, release, 0, 0, 0)
+        batchQueue = 0
+    }
+    if batchDevice != 0 {
+        metalSend(batchDevice, release, 0, 0, 0)
+        batchDevice = 0
+    }
+}
+
+func gpu_batch_close() -> i32 {
+    if !atomic.cas_i64(&mut batchGuard, 0, 1) {
+        return 13
+    }
+    defer atomic.store_i64(&mut batchGuard, 0)
+    batchDispose()
+    return 0
+}
+
+func gpu_batch_open(source: str, entries: []str) -> i32 {
+    if !atomic.cas_i64(&mut batchGuard, 0, 1) {
+        return 13
+    }
+    defer atomic.store_i64(&mut batchGuard, 0)
+    if batchDevice != 0 || source.len == 0 || entries.len == 0 || entries.len > batchPipelines.len {
+        return 1
+    }
+    let pool = metalGet(metalType("NSAutoreleasePool"), "new", 0, 0, 0)
+    if pool == 0 {
+        return 3
+    }
+    defer metalSend(pool, metalMethod("drain"), 0, 0, 0)
+    let release = metalMethod("release")
+    batchDevice = metalDevice()
+    if batchDevice == 0 {
+        return 3
+    }
+    batchQueue = metalGet(batchDevice, "newCommandQueue", 0, 0, 0)
+    if batchQueue == 0 {
+        batchDispose()
+        return 3
+    }
+    let lib = metalLibrary(batchDevice, source, release)
+    if lib == 0 {
+        batchDispose()
+        return 4
+    }
+    defer metalSend(lib, release, 0, 0, 0)
+    for i in 0..entries.len {
+        let p = metalPipeline(batchDevice, lib, entries[i], release)
+        if p == 0 {
+            batchDispose()
+            return 5
+        }
+        batchPipelines[i] = p
+        batchWidths[i] = metalGet(p, "maxTotalThreadsPerThreadgroup", 0, 0, 0)
+    }
+    return 0
+}
+
+// Stage the full range before replacing any existing slots. A failed
+// allocation leaves the active buffers untouched.
+func gpu_batch_buffers(first: usize, sizes: []usize, inputs: [][]u8) -> i32 {
+    if !atomic.cas_i64(&mut batchGuard, 0, 1) {
+        return 13
+    }
+    defer atomic.store_i64(&mut batchGuard, 0)
+    if batchDevice == 0 || first >= batchBuffers.len || sizes.len == 0 || sizes.len > batchBuffers.len - first || inputs.len != sizes.len {
+        return 1
+    }
+    let pool = metalGet(metalType("NSAutoreleasePool"), "new", 0, 0, 0)
+    if pool == 0 {
+        return 3
+    }
+    defer metalSend(pool, metalMethod("drain"), 0, 0, 0)
+    let limit = metalGet(batchDevice, "maxBufferLength", 0, 0, 0)
+    for i in 0..sizes.len {
+        if sizes[i] == 0 || sizes[i] > limit || (inputs[i].len != 0 && inputs[i].len != sizes[i]) {
+            return 1
+        }
+    }
+    var staged: [4096]usize
+    let release = metalMethod("release")
+    for i in 0..sizes.len {
+        let data = inputs[i]
+        if data.len == 0 {
+            staged[i] = metalGet(batchDevice, "newBufferWithLength:options:", sizes[i], 0, 0)
+        } else {
+            staged[i] = metalGet(batchDevice, "newBufferWithBytes:length:options:", (&data[0]) as usize, sizes[i], 0)
+        }
+        if staged[i] == 0 {
+            for j in 0..i {
+                metalSend(staged[j], release, 0, 0, 0)
+            }
+            return 6
+        }
+    }
+    for i in 0..sizes.len {
+        let slot = first + i
+        if batchBuffers[slot] != 0 {
+            metalSend(batchBuffers[slot], release, 0, 0, 0)
+        }
+        batchBuffers[slot] = staged[i]
+        batchSizes[slot] = sizes[i]
+    }
+    return 0
+}
+
+// Records contain pipeline, x/y group counts, thread width, buffer count,
+// constant word count, buffer slots and inline words at the next index.
+func gpu_batch_run(commands: []u32, slot: usize, mut out: []mut u8) -> i32 {
+    if !atomic.cas_i64(&mut batchGuard, 0, 1) {
+        return 13
+    }
+    defer atomic.store_i64(&mut batchGuard, 0)
+    if batchQueue == 0 || slot >= batchBuffers.len || batchBuffers[slot] == 0 || out.len > batchSizes[slot] || commands.len == 0 {
+        return 1
+    }
+    let pool = metalGet(metalType("NSAutoreleasePool"), "new", 0, 0, 0)
+    if pool == 0 {
+        return 3
+    }
+    defer metalSend(pool, metalMethod("drain"), 0, 0, 0)
+    let cb = metalGet(batchQueue, "commandBuffer", 0, 0, 0)
+    let enc = metalGet(cb, "computeCommandEncoderWithDispatchType:", 0, 0, 0)
+    if enc == 0 {
+        return 7
+    }
+    let pipeline = metalMethod("setComputePipelineState:")
+    let bind = metalMethod("setBuffer:offset:atIndex:")
+    let bytes = metalMethod("setBytes:length:atIndex:")
+    let dispatch = metalMethod("dispatchThreadgroups:threadsPerThreadgroup:")
+    let end = metalMethod("endEncoding")
+    var i = 0usize
+    while i < commands.len {
+        if commands.len - i < 6 {
+            metalSend(enc, end, 0, 0, 0)
+            return 1
+        }
+        let p = commands[i] as usize
+        let x = commands[i + 1] as usize
+        let y = commands[i + 2] as usize
+        let w = commands[i + 3] as usize
+        let n = commands[i + 4] as usize
+        let k = commands[i + 5] as usize
+        i += 6
+        if p >= batchPipelines.len || batchPipelines[p] == 0 || w == 0 || w > batchWidths[p] || x == 0 || y == 0 || n > 30 || k > 1024 || n + k > commands.len - i {
+            metalSend(enc, end, 0, 0, 0)
+            return 1
+        }
+        metalSend(enc, pipeline, batchPipelines[p], 0, 0)
+        for j in 0..n {
+            let id = commands[i + j] as usize
+            if id >= batchBuffers.len || batchBuffers[id] == 0 {
+                metalSend(enc, end, 0, 0, 0)
+                return 1
+            }
+            metalSend(enc, bind, batchBuffers[id], 0, j)
+        }
+        i += n
+        if k > 0 {
+            metalSend(enc, bytes, (&commands[i]) as usize, k * 4, n)
+        }
+        i += k
+        let grid = [x, y, 1]
+        let group = [w, 1, 1]
+        metalSend(enc, dispatch, (&grid[0]) as usize, (&group[0]) as usize, 0)
+    }
+    metalSend(enc, end, 0, 0, 0)
+    metalSend(cb, metalMethod("commit"), 0, 0, 0)
+    metalSend(cb, metalMethod("waitUntilCompleted"), 0, 0, 0)
+    if metalGet(cb, "status", 0, 0, 0) != 4 {
+        return 8
+    }
+    let ptr = metalGet(batchBuffers[slot], "contents", 0, 0, 0)
+    if ptr == 0 {
+        return 8
+    }
+    let readback = borrow(ptr, out.len).bytes()
+    for j in 0..out.len {
+        out[j] = readback[j]
+    }
+    return 0
+}

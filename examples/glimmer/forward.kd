@@ -1,0 +1,136 @@
+pkg glimmer
+
+import std.selena
+
+const batchTokens: usize = 64
+
+var batch: selena.ComputeBatch
+
+// Work slots are shared across layers. The key and value caches persist.
+const residual: u32 = 1610
+
+const hidden: u32 = 1611
+
+const queries: u32 = 1612
+
+const keys: u32 = 1613
+
+const values: u32 = 1614
+
+const gate: u32 = 1615
+
+const attention: u32 = 1616
+
+const projected: u32 = 1617
+
+const up: u32 = 1618
+
+const logits: u32 = 1619
+
+const winner: u32 = 1620
+
+// Packed absolute K/V offsets. An empty list denotes one contiguous prompt.
+var decodeRows: usize
+
+var positions: [4]u32
+
+var predictions: [4]u32
+
+func project(matrix: u32, src: u32, dst: u32, cols: u32, rows: u32, count: u32, skip: u32) {
+    let slots = [matrix, matrix + 1, matrix + 2, src, dst]
+    let dims = [cols / 16, rows, skip, count]
+    if count == 1 {
+        batch.Dispatch(1, rows / 16, 1, 128, slots, dims)
+    } else if decodeRows > 1 {
+        batch.Dispatch(6 + count, rows / 8, 1, 128, slots, dims)
+    } else {
+        var width = 128u32
+        if count > 32 {
+            width = 256
+        }
+        batch.Dispatch(2, rows / 64, 1, width, slots, dims)
+    }
+}
+
+func normalize(src: u32, weights: u32, dst: u32, mode: u32, count: u32) {
+    let slots = [src, weights, dst]
+    let params = [mode]
+    batch.Dispatch(3, 1, count, 32, slots, params)
+}
+
+func block(layer: u32, pos: u32, count: u32) {
+    let base = layer * 28
+    normalize(residual, base + 24, hidden, 1, count)
+    project(base, hidden, queries, 6656, 4096, count, 0)
+    project(base + 3, hidden, keys, 6656, 256, count, 0)
+    project(base + 6, hidden, values, 6656, 256, count, 0)
+    project(base + 9, hidden, gate, 6656, 4096, count, 0)
+    let cache = 1700u32 + layer * 2
+    var sliding = 1u32
+    if layer % 4 == 3 {
+        sliding = 0
+    }
+    var params = [0u32, sliding, (current as u32) * 8192 + pos, 0, 0, 0]
+    if decodeRows > 0 {
+        params[0] = 1
+        for i in 0..decodeRows {
+            params[2 + i] = positions[i]
+        }
+    }
+    let kv = [queries, keys, values, cache, cache + 1]
+    batch.Dispatch(4, 34, count, 32, kv, params)
+    let attn = [queries, cache, cache + 1, gate, attention]
+    batch.Dispatch(5, 32, count, 256, attn, params)
+    project(base + 12, attention, projected, 4096, 6656, count, 0)
+    normalize(projected, base + 25, residual, 2, count)
+    normalize(residual, base + 26, hidden, 1, count)
+    project(base + 15, hidden, gate, 6656, 19968, count, 0)
+    project(base + 18, hidden, up, 6656, 19968, count, 0)
+    let activation = [gate, up]
+    batch.Dispatch(6, 78 * count, 1, 256, activation, params[..0])
+    project(base + 21, gate, projected, 19968, 6656, count, 0)
+    normalize(projected, base + 27, residual, 2, count)
+}
+
+func forward(ids: []u32, pos: usize, predict: bool) -> u32 uses /gpu:rw, /io/stderr:wo {
+    if ids.len == 0 || ids.len > batchTokens || pos > 8192 - ids.len {
+        return 202048
+    }
+    if decodeRows > 0 && (!predict || decodeRows != ids.len || decodeRows > positions.len) {
+        return 202048
+    }
+    for id in ids {
+        if id >= 202048 {
+            return 202048
+        }
+    }
+    batch.Reset()
+    let count = ids.len as u32
+    let embedding = [1456u32, 1457, 1458, hidden]
+    batch.Dispatch(0, 13, count, 128, embedding, ids)
+    normalize(hidden, 1462, residual, 0, count)
+    for i in 0..52 {
+        block(i as u32, pos as u32, count)
+    }
+    var outputs = 1u32
+    if predict {
+        if decodeRows > 0 {
+            outputs = count
+        }
+        normalize(residual, 1462, hidden, 3, count)
+        project(1459, hidden, logits, 6656, 202048, outputs, count - outputs)
+        let output = [logits, winner]
+        batch.Dispatch(7, 1, outputs, 256, output, ids[..0])
+    }
+    var result: [16]u8
+    let rc = selena.SubmitComputeBatch(&batch, winner, result[..(outputs as usize) * 4])
+    if rc != 0 {
+        eprintln("submit {}", rc)
+        return 202048
+    }
+    for i in 0..outputs as usize {
+        let j = i * 4
+        predictions[i] = result[j] as u32 + (result[j + 1] as u32) * 256 + (result[j + 2] as u32) * 65536 + (result[j + 3] as u32) * 16777216
+    }
+    return predictions[0]
+}

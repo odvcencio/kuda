@@ -1,0 +1,182 @@
+pkg glimmer
+
+import (
+    std.json
+    std.selena
+    std.text
+)
+
+var loaded: [1463]bool
+
+var views: [1463][]u8
+
+var sizes: [1463]usize
+
+var maps: [5][]u8
+
+func rawField(data: []u8, key: []u8) -> []u8 {
+    let span = json.Field(data, key) ?? json.JsonSpan.{  }
+    return data[span.start..span.end]
+}
+
+func number(data: []u8) -> usize {
+    return (json.ReadU64(data) ?? 99999999999u64) as usize
+}
+
+// Each block has eight matrix triples followed by four BF16 norms.
+func tensorSlot(name: []u8) -> usize {
+    if name.as_str() == "model.language_model.norm.weight" {
+        return 1462
+    }
+    let suffix = [".weight", ".weight_scale", ".weight_scale_2"]
+    let prefix = b"model.language_model.layers."
+    var layer = 52usize
+    var part = name
+    if name.len > prefix.len && text.Equal(name[..prefix.len], prefix) {
+        let i = text.FindByte(name[prefix.len..], 46) ?? 0usize
+        if i < 1 {
+            return loaded.len
+        }
+        let end = prefix.len + i
+        layer = number(name[prefix.len..end])
+        if layer >= 52 {
+            return loaded.len
+        }
+        part = name[end + 1..]
+        let norms = ["input_layernorm.weight", "post_attention_layernorm.weight", "pre_feedforward_layernorm.weight", "post_feedforward_layernorm.weight"]
+        for j in 0..4 {
+            if part.as_str() == norms[j] {
+                return layer * 28 + 24 + j
+            }
+        }
+    }
+    let matrices = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.gate_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"]
+    let ends = ["model.language_model.embed_tokens", "lm_head"]
+    for s in 0..3 {
+        let stem = text.TrimSuffix(part, suffix[s].bytes())
+        if stem.len == part.len {
+            continue
+        }
+        if layer == 52 {
+            for j in 0..2 {
+                if stem.as_str() == ends[j] {
+                    return 1456 + 3 * j + s
+                }
+            }
+        } else {
+            for j in 0..8 {
+                if stem.as_str() == matrices[j] {
+                    return layer * 28 + j * 3 + s
+                }
+            }
+        }
+    }
+    return loaded.len
+}
+
+func validTensor(id: usize, meta: []u8, size: usize) -> bool {
+    let dtype = rawField(meta, b"dtype").as_str()
+    let kind = id % 28
+    var shape = json.NewArrIter(rawField(meta, b"shape")) ?? json.ArrIter.{  }
+    let rows = number(shape.Next() ?? b"")
+    if kind >= 24 || id == 1462 {
+        return rows == 6656 && size == 13312 && dtype == "\"BF16\"" && shape.pos == shape.data.len
+    }
+    if kind % 3 == 2 {
+        return (rows == 1 || shape.data.as_str() == "[]") && size == 4 && dtype == "\"F32\"" && shape.pos == shape.data.len
+    }
+    let widths = [6656usize, 6656, 6656, 6656, 4096, 6656, 6656, 19968]
+    let heights = [4096usize, 256, 256, 4096, 6656, 19968, 19968, 6656]
+    let cols = number(shape.Next() ?? b"")
+    var want = heights[kind / 3]
+    if id >= 1456 {
+        want = 202048
+    }
+    if rows != want || shape.pos != shape.data.len {
+        return false
+    }
+    let width = widths[kind / 3]
+    if kind % 3 == 0 {
+        return dtype == "\"U8\"" && cols == width / 2 && size == rows * cols
+    }
+    return dtype == "\"F8_E4M3\"" && cols == width / 16 && size == rows * cols
+}
+
+func shard(data: []u8) -> bool uses /io/stderr:wo {
+    if data.len < 8 {
+        return false
+    }
+    var length = 0usize
+    for i in 0..8 {
+        length = length * 256 + data[7 - i] as usize
+    }
+    if length > data.len - 8 {
+        return false
+    }
+    let base = length + 8
+    var it = json.NewObjIter(data[8..base]) ?? json.ObjIter.{  }
+    while it.pos < it.data.len {
+        let entry = it.Next() ?? json.JsonEntry.{  }
+        if entry.key.len < 2 {
+            return false
+        }
+        let name = entry.key[1..entry.key.len - 1]
+        let id = tensorSlot(name)
+        if id >= loaded.len {
+            continue
+        }
+        var offsets = json.NewArrIter(rawField(entry.value, b"data_offsets")) ?? json.ArrIter.{  }
+        let start = number(offsets.Next() ?? b"")
+        let end = number(offsets.Next() ?? b"")
+        if loaded[id] || start >= end || end > data.len - base || !validTensor(id, entry.value, end - start) {
+            eprintln("invalid tensor {} {} {} {}", name.as_str(), id, entry.value.as_str(), end - start)
+            return false
+        }
+        views[id] = data[base + start..base + end]
+        sizes[id] = end - start
+        loaded[id] = true
+    }
+    return true
+}
+
+func unmapAll() uses /fs:ro {
+    for data in maps {
+        if data.len > 0 {
+            fs.munmap(data)
+        }
+    }
+}
+
+func loadModel() -> bool uses /gpu:rw, /fs:ro, /io/stderr:wo {
+    defer unmapAll()
+    let paths = ["model-00001-of-00005.safetensors", "model-00002-of-00005.safetensors", "model-00003-of-00005.safetensors", "model-00004-of-00005.safetensors", "model-00005-of-00005.safetensors"]
+    for j in 0..paths.len {
+        let path = paths[j]
+        maps[j] = fs.mmap_ro(path) ?? b""
+        if !shard(maps[j]) {
+            eprintln("failed {}", path)
+            return false
+        }
+    }
+    for i in 0..loaded.len {
+        if !loaded[i] {
+            eprintln("missing slot {}", i)
+            return false
+        }
+    }
+    var cacheSizes: [104]usize
+    var workSizes: [11]usize
+    var empty: [104][]u8
+    for i in 0..cacheSizes.len {
+        cacheSizes[i] = 4 * 8192 * 256 * 2
+    }
+    for i in 0..workSizes.len {
+        workSizes[i] = batchTokens * 19968 * 4
+    }
+    let rc = selena.ResidentBuffers(0, sizes, views)
+    if rc != 0 {
+        eprintln("weight upload failed {}", rc)
+        return false
+    }
+    return selena.ResidentBuffers(1700, cacheSizes, empty) == 0 && selena.ResidentBuffers(1610, workSizes, empty[..workSizes.len]) == 0
+}

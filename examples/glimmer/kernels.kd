@@ -1,0 +1,264 @@
+pkg glimmer
+
+// Muse Glimmer 1.5, 30B NVFP4. Matrix rows have one E4M3 scale per
+// sixteen E2M1 values and one global float scale per tensor.
+func shaders() -> str {
+    return """
+#include <metal_stdlib>
+using namespace metal;
+inline float blockScale(uchar v) {
+    uint b = v & 127, e = b >> 3;
+    if (b == 127) return 0;
+    float x = e ? as_type<float>(((e+120)<<23)|((b&7)<<20)) : float(b)/512;
+    return (v & 128) ? -x : x;
+}
+inline float4 unpack(uint v) {
+    uint4 n = (uint4(v) >> uint4(0,4,8,12)) & 15;
+    uint4 a = n & 7;
+    float4 f = as_type<float4>(((n & 8)<<28) | (select(a+252, uint4(252), a==1)<<22));
+    return select(f, float4(0), a == 0);
+}
+kernel void embed(device const uint *w, device const uchar *sc, device const float *g,
+                  device float4 *out, constant uint *ids, uint2 t [[thread_position_in_grid]]) {
+    if (t.x >= 1664) return;
+    uint j = ids[t.y]*1664+t.x;
+    out[t.y*1664+t.x] = unpack(w[j/2] >> (16*(j&1))) * (blockScale(sc[j/4])*g[0]);
+}
+// A threadgroup table expands each byte into two exact E2M1 values.
+// Sharing one activation load across four rows cuts decode traffic.
+constant half magnitudes[8] = {0,0.5,1,1.5,2,3,4,6};
+inline half fp4(uint code) {
+    half v=magnitudes[code&7];
+    return (code&8) ? -v : v;
+}
+inline void buildTable(threadgroup half2 *table, uint tid) {
+    table[tid]=half2(fp4(tid),fp4(tid>>4));
+    table[tid+128]=half2(fp4(tid),fp4((tid+128)>>4));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+inline half4 decode4(uint code, threadgroup const half2 *table) {
+    return half4(table[code&255], table[(code>>8)&255]);
+}
+kernel void singleRow(device const uint2 *w, device const uchar *sc, device const float *g,
+                      device const float4 *x, device float *y, constant uint *p,
+                      uint tid [[thread_index_in_threadgroup]], uint i [[thread_position_in_grid]]) {
+    threadgroup half2 table[256];
+    buildTable(table,tid);
+    uint lane=i%32, row=(i/32)*4, blocks=p[0];
+    float4 sums=0;
+    for (uint j=lane;j<blocks;j+=32) {
+        device const float4 *in=x+(p[2]*blocks+j)*4;
+        float4 a=in[0], b=in[1], c=in[2], d=in[3];
+        #pragma unroll
+        for (uint r=0;r<4;r++) {
+            uint idx=(row+r)*blocks+j;
+            uint2 v=w[idx];
+            float s=blockScale(sc[idx]);
+            sums[r]+=s*(dot(a,float4(decode4(v.x,table)))+dot(b,float4(decode4(v.x>>16,table)))+
+                        dot(c,float4(decode4(v.y,table)))+dot(d,float4(decode4(v.y>>16,table))));
+        }
+    }
+    float4 result=simd_sum(sums);
+    if (!lane) for (uint r=0;r<4;r++) y[row+r]=result[r]*g[0];
+}
+// Decode independent streams with one read of each packed weight. Keep
+// separate FP32 sums and the same dot-product order as singleRow.
+template <uint N>
+inline void vectors(device const uint2 *w, device const uchar *sc, device const float *g,
+                    device const float4 *x, device float *y, constant uint *p,
+                    threadgroup half2 *table, uint i) {
+    uint lane=i%32, row=(i/32)*2, blocks=p[0];
+    float2 sums[N];
+    for(uint t=0;t<N;t++) sums[t]=0;
+    for(uint j=lane;j<blocks;j+=32) {
+        // Keep two packed rows in registers. Load each activation only
+        // once per row pair, and delay widening the weights until the dot.
+        uint idx=row*blocks+j;
+        uint2 v=w[idx], u=w[idx+blocks];
+        float sa=blockScale(sc[idx]), sb=blockScale(sc[idx+blocks]);
+        half4 a=decode4(v.x,table), b=decode4(v.x>>16,table);
+        half4 c=decode4(v.y,table), d=decode4(v.y>>16,table);
+        half4 e=decode4(u.x,table), f=decode4(u.x>>16,table);
+        half4 h=decode4(u.y,table), k=decode4(u.y>>16,table);
+        #pragma unroll
+        for(uint t=0;t<N;t++) {
+            device const float4 *in=x+(t*blocks+j)*4;
+            float4 q=in[0], r=in[1], m=in[2], n=in[3];
+            sums[t].x+=sa*(dot(q,float4(a))+dot(r,float4(b))+dot(m,float4(c))+dot(n,float4(d)));
+            sums[t].y+=sb*(dot(q,float4(e))+dot(r,float4(f))+dot(m,float4(h))+dot(n,float4(k)));
+        }
+    }
+    for(uint t=0;t<N;t++) {
+        float2 result=simd_sum(sums[t]);
+        if (!lane) for(uint r=0;r<2;r++) y[t*p[1]+row+r]=result[r]*g[0];
+    }
+}
+kernel void sharedRows2(device const uint2 *w, device const uchar *sc, device const float *g,
+                       device const float4 *x, device float *y, constant uint *p,
+                       uint tid [[thread_index_in_threadgroup]], uint i [[thread_position_in_grid]]) {
+    threadgroup half2 table[256];
+    buildTable(table,tid);
+    vectors<2>(w,sc,g,x,y,p,table,i);
+}
+kernel void sharedRows3(device const uint2 *w, device const uchar *sc, device const float *g,
+                       device const float4 *x, device float *y, constant uint *p,
+                       uint tid [[thread_index_in_threadgroup]], uint i [[thread_position_in_grid]]) {
+    threadgroup half2 table[256];
+    buildTable(table,tid);
+    vectors<3>(w,sc,g,x,y,p,table,i);
+}
+kernel void sharedRows4(device const uint2 *w, device const uchar *sc, device const float *g,
+                       device const float4 *x, device float *y, constant uint *p,
+                       uint tid [[thread_index_in_threadgroup]], uint i [[thread_position_in_grid]]) {
+    threadgroup half2 table[256];
+    buildTable(table,tid);
+    vectors<4>(w,sc,g,x,y,p,table,i);
+}
+// One group multiplies a 64-row weight tile by up to 64 tokens. The
+// upper four SIMD groups share weights with the lower four and handle
+// tokens 32..63. A tail of 32 or fewer only needs the lower groups.
+kernel void multiRow(device const uint2 *w, device const uchar *sc, device const float *g,
+                     device const float4 *x, device float *y, constant uint *p,
+                     uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half2 table[256];
+    threadgroup half4 weights[512], inputs[512];
+    threadgroup float results[1024];
+    table[tid]=half2(fp4(tid),fp4(tid>>4));
+    if (p[3]<=32) table[tid+128]=half2(fp4(tid),fp4((tid+128)>>4));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint offset=(sg/4)*32, stripe=sg%4, width=p[3]>32 ? 256 : 128;
+    uint blocks=p[0], rows=p[1], tokens=p[3], row=group*64+tid/2;
+    simdgroup_float8x8 sums[2][4];
+    for (uint m=0;m<2;m++) for (uint n=0;n<4;n++)
+        sums[m][n]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for (uint k=0;k<blocks;k+=2) {
+        if (tid<128) {
+            uint idx=row*blocks+k+(tid&1);
+            uint2 v=w[idx];
+            half s=half(blockScale(sc[idx]));
+            weights[4*tid]=decode4(v.x,table)*s;
+            weights[4*tid+1]=decode4(v.x>>16,table)*s;
+            weights[4*tid+2]=decode4(v.y,table)*s;
+            weights[4*tid+3]=decode4(v.y>>16,table)*s;
+        }
+        for (uint t=tid;t<2*width;t+=width) {
+            uint token=t/8;
+            inputs[t]=token<tokens ? half4(x[(token*blocks+k)*4+(t&7)]) : half4(0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j=0;j<8;j+=2) {
+            simdgroup_half8x8 a[2], b;
+            for (uint m=0;m<2;m++)
+                simdgroup_load(a[m],reinterpret_cast<threadgroup half*>(weights+stripe*128+m*64+j),32);
+            for (uint n=0;n<4;n++) {
+                simdgroup_load(b,reinterpret_cast<threadgroup half*>(inputs+offset*8+n*64+j),32,0,true);
+                for (uint m=0;m<2;m++)
+                    simdgroup_multiply_accumulate(sums[m][n],a[m],b,sums[m][n]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float *tile=results+sg*128;
+    for (uint n=0;n<4;n++) {
+        simdgroup_store(sums[0][n],tile,8);
+        simdgroup_store(sums[1][n],tile+64,8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j=lane;j<128;j+=32) {
+            uint token=offset+n*8+(j&7);
+            if (token<tokens) y[token*rows+group*64+stripe*16+j/8]=tile[j]*g[0];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+// One SIMD group per token. Modes: plain embedding, pre, residual add, final.
+kernel void normalizeRow(device const float4 *x, device const ushort4 *weights, device float4 *y,
+                         constant uint *mode, uint2 t [[thread_position_in_grid]]) {
+    float total=0;
+    for(uint j=t.x;j<1664;j+=32) {
+        float4 v=x[t.y*1664+j];
+        total+=dot(v,v);
+    }
+    float inv=rsqrt(simd_sum(total)/6656.f+(mode[0]==2 ? 1e-8f : 1e-5f));
+    for(uint j=t.x;j<1664;j+=32) {
+        uint idx=t.y*1664+j;
+        float4 v=x[idx]*inv;
+        if (mode[0]) v*=as_type<float4>(uint4(weights[j])<<16)+(mode[0]==3 ? 0.f : 1.f);
+        if (mode[0]==2) v+=y[idx];
+        y[idx]=v;
+    }
+}
+kernel void rotateKV(device float2 *q, device const float2 *k, device const float2 *v,
+                     device half2 *keys, device half2 *values, constant uint *p,
+                     uint2 t [[thread_position_in_grid]]) {
+    uint h=t.x/32, i=t.x%32, slot=p[0] ? p[2+t.y] : p[2]+t.y, pos=slot%8192;
+    bool query=h<32;
+    uint z=query ? t.y*2048+h*64+i : t.y*128+(h-32)*64+i;
+    float2 a=query ? q[z] : k[z], b=query ? q[z+32] : k[z+32];
+    float s=rsqrt(simd_sum(dot(a,a)+dot(b,b))/128.f+1e-5f);
+    a*=s; b*=s;
+    if(p[1]) {
+        float2 theta=float(pos)*pow(float2(500000.f),-float2(2*i,2*i+1)/64.f);
+        float2 c=cos(theta), d=sin(theta), tmp=a;
+        a=a*c-b*d; b=b*c+tmp*d;
+    }
+    if(query) { q[z]=a*3.87f; q[z+32]=b*3.87f; }
+    else {
+        uint dst=slot*128+(h-32)*64+i;
+        keys[dst]=half2(a); keys[dst+32]=half2(b);
+        values[dst]=half2(v[z]); values[dst+32]=half2(v[z+32]);
+    }
+}
+kernel void attend(device const float4 *q, device const half4 *keys, device const half4 *values,
+                   device const float4 *gate, device float4 *out, constant uint *p,
+                   uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                   uint simd [[simdgroup_index_in_threadgroup]]) {
+    // Each SIMD group scans every eighth key. Combine the eight softmaxes
+    // in the same exponent range before applying the output gate.
+    threadgroup float4 partial[256];
+    threadgroup float2 stats[8];
+    uint h=group.x, idx=group.y*1024+h*32+lane, slot=p[0] ? p[2+group.y] : p[2]+group.y, pos=slot%8192;
+    float4 query=q[idx]*0.088388347648f, sum=0;
+    float m=-1e30f, denom=0;
+    uint first=(p[1] && pos>=2048 ? pos-2047 : 0);
+    for(uint j=first+simd;j<=pos;j+=8) {
+        uint off=(slot-pos+j)*64+(h/16)*32+lane;
+        float score=simd_sum(dot(query,float4(keys[off])));
+        float next=max(m,score), a=exp(m-next), b=exp(score-next);
+        sum=sum*a+b*float4(values[off]);
+        denom=denom*a+b; m=next;
+    }
+    partial[simd*32+lane]=sum;
+    if (!lane) stats[simd]=float2(m,denom);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd) return;
+    for(uint j=1;j<8;j++) m=max(m,stats[j].x);
+    sum=0; denom=0;
+    for(uint j=0;j<8;j++) {
+        float factor=exp(stats[j].x-m);
+        sum+=factor*partial[j*32+lane];
+        denom+=factor*stats[j].y;
+    }
+    out[idx]=sum/(denom*(1.f+exp(-gate[idx])));
+}
+kernel void swiglu(device float *gate, device const float *up, uint i [[thread_position_in_grid]]) {
+    float a=gate[i];
+    gate[i]=a*up[i]/(1.f+exp(-a));
+}
+// Greedy decoding. Both the logit multiplier and soft cap preserve order.
+kernel void bestToken(device const float *logits, device uint *token, uint2 t [[thread_position_in_grid]]) {
+    uint i=t.x;
+    logits+=t.y*202048;
+    threadgroup float scores[256];
+    threadgroup uint ids[256];
+    float best=-1e30f; uint index=0;
+    for(uint j=i;j<202048;j+=256) if(logits[j]>best) { best=logits[j]; index=j; }
+    scores[i]=best; ids[i]=index;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!i) {
+        for(uint j=1;j<256;j++) if(scores[j]>best) { best=scores[j]; index=ids[j]; }
+        token[t.y]=index;
+    }
+}
+"""
+}

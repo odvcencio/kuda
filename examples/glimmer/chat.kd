@@ -1,0 +1,256 @@
+pkg glimmer
+
+import (
+    std.http
+    std.json
+    std.text
+)
+
+const modelId: str = "muse-glimmer-1.5-30b-nvfp4"
+
+var decoded: [262144]u8
+
+var answers: [4][1048576]u8
+
+var response: [2097152]u8
+
+var effort: str
+
+func strength(raw: []u8) -> str {
+    let level = raw.as_str()
+    if raw.len == 0 || level == "\"none\"" || level == "\"off\"" {
+        return "0"
+    }
+    if level == "\"low\"" {
+        return "8"
+    }
+    if level == "\"medium\"" {
+        return "32"
+    }
+    if level == "\"high\"" {
+        return "256"
+    }
+    if level == "\"xhigh\"" {
+        return "512"
+    }
+    return ""
+}
+
+func systemEnd() -> bool {
+    return encode(b"\n\nReasoning strength: ") && encode(effort.bytes()) && encode(b".") && push(200008)
+}
+
+func startRole(role: str) -> bool {
+    return push(200022) && encode(role.bytes()) && push(200023)
+}
+
+func prompt(body: []u8) -> bool {
+    used = 0
+    effort = strength(rawField(body, b"reasoning_effort"))
+    if effort.len == 0 {
+        return false
+    }
+    let key = rawField(body, b"prompt_cache_key")
+    if key.len > 130 || (key.len > 0 && key[0] != 34) {
+        return false
+    }
+    nameSize = 0
+    required = false
+    var messages = json.NewArrIter(rawField(body, b"messages")) ?? json.ArrIter.{  }
+    if messages.pos >= messages.data.len || !push(200000) {
+        return false
+    }
+    var first = true
+    var hasUser = false
+    while messages.pos < messages.data.len {
+        let msg = messages.Next() ?? b""
+        let role = rawField(msg, b"role").as_str()
+        let content = rawField(msg, b"content")
+        if content.len < 2 || content[0] != 34 {
+            return false
+        }
+        let data = json.UnescapeString(content, decoded) ?? b""
+        if data.len == 0 && content.len != 2 {
+            return false
+        }
+        if first && role == "\"user\"" && (rawField(body, b"tools").len > 0 || effort != "0") {
+            if !startRole("system") || !selectTool(body) || !systemEnd() {
+                return false
+            }
+        }
+        if first && (role == "\"system\"" || role == "\"developer\"") {
+            if !startRole("system") || !encode(data) || !selectTool(body) || !systemEnd() {
+                return false
+            }
+        } else if role == "\"user\"" {
+            hasUser = true
+            if !startRole("user") || !encode(data) || !push(200008) {
+                return false
+            }
+        } else if role == "\"assistant\"" {
+            if !startRole("assistant to=user") || !encode(data) || !push(200008) {
+                return false
+            }
+        } else {
+            return false
+        }
+        first = false
+    }
+    if !hasUser || !startRole("assistant to=self") {
+        return false
+    }
+    if effort != "0" {
+        return used + 7 < tokens.len
+    }
+    return push(200007) && startRole("assistant to=user") && used < tokens.len
+}
+
+// A quiet client may wait indefinitely. Stop work only when the peer
+// has closed its write side. A would-block result means it is still waiting.
+func disconnected(fd: i32) -> bool uses /net:rw {
+    var probe: [1]u8
+    let got = net.try_peek(fd, probe) ?? 1usize
+    return got == 0
+}
+
+func completion(j: &Job, answer: []u8, done: u64) -> []u8 uses /io/stderr:wo {
+    let start = j.trace.start
+    let first = j.first
+    let ready = j.ready
+    let hit = j.hit
+    let n = j.n
+    let privateCount = j.thought
+    var size = j.size
+    var reason = b"length"
+    if j.stopped {
+        reason = b"stop"
+    }
+    // A length stop can split the last UTF-8 sequence.
+    var trimmed = 0usize
+    while size > 0 && !text.ValidUTF8(answer[..size]) {
+        if trimmed == 3 {
+            return b""
+        }
+        size -= 1
+        trimmed += 1
+    }
+    eprintln("completion tokens {} stop {} batched {} peak {}", n, reason.as_str(), j.shared, j.peak)
+    var w = json.JsonInit(response.len)
+    json.ObjBegin(&mut w, response)
+    json.Key(&mut w, response, b"object")
+    json.StrVal(&mut w, response, b"chat.completion")
+    json.Key(&mut w, response, b"model")
+    json.StrVal(&mut w, response, modelId.bytes())
+    json.Key(&mut w, response, b"choices")
+    json.ArrBegin(&mut w, response)
+    json.ObjBegin(&mut w, response)
+    json.Key(&mut w, response, b"index")
+    json.U64Val(&mut w, response, 0)
+    json.Key(&mut w, response, b"message")
+    json.ObjBegin(&mut w, response)
+    json.Key(&mut w, response, b"role")
+    json.StrVal(&mut w, response, b"assistant")
+    let data = text.TrimAscii(answer[..size])
+    let span = json.ReadValue(data, 0) ?? json.JsonSpan.{  }
+    if j.toolLen > 0 && reason.as_str() == "stop" && data.len > 0 && data[0] == 123 && span.end == data.len {
+        toolCall(&mut w, data, j.tool[..j.toolLen])
+        reason = b"tool_calls"
+    } else {
+        if j.required && reason.as_str() == "stop" {
+            return b""
+        }
+        json.Key(&mut w, response, b"content")
+        json.StrVal(&mut w, response, answer[..size])
+    }
+    json.ObjEnd(&mut w, response)
+    json.Key(&mut w, response, b"finish_reason")
+    json.StrVal(&mut w, response, reason)
+    json.ObjEnd(&mut w, response)
+    json.ArrEnd(&mut w, response)
+    json.Key(&mut w, response, b"usage")
+    json.ObjBegin(&mut w, response)
+    json.Key(&mut w, response, b"prompt_tokens")
+    json.U64Val(&mut w, response, j.total as u64)
+    json.Key(&mut w, response, b"prompt_tokens_details")
+    json.ObjBegin(&mut w, response)
+    json.Key(&mut w, response, b"cached_tokens")
+    json.U64Val(&mut w, response, hit as u64)
+    json.ObjEnd(&mut w, response)
+    json.Key(&mut w, response, b"completion_tokens")
+    json.U64Val(&mut w, response, n as u64)
+    json.Key(&mut w, response, b"completion_tokens_details")
+    json.ObjBegin(&mut w, response)
+    json.Key(&mut w, response, b"reasoning_tokens")
+    json.U64Val(&mut w, response, privateCount as u64)
+    json.ObjEnd(&mut w, response)
+    json.Key(&mut w, response, b"total_tokens")
+    json.U64Val(&mut w, response, (j.total + n) as u64)
+    json.ObjEnd(&mut w, response)
+    json.Key(&mut w, response, b"timings")
+    json.ObjBegin(&mut w, response)
+    json.Key(&mut w, response, b"prefill_ms")
+    json.U64Val(&mut w, response, (first - start) / 1000000)
+    json.Key(&mut w, response, b"decode_ms")
+    json.U64Val(&mut w, response, (done - first) / 1000000)
+    json.Key(&mut w, response, b"reasoning_ms")
+    json.U64Val(&mut w, response, (ready - first) / 1000000)
+    json.Key(&mut w, response, b"answer_ms")
+    json.U64Val(&mut w, response, (done - ready) / 1000000)
+    json.Key(&mut w, response, b"batched_steps")
+    json.U64Val(&mut w, response, j.shared as u64)
+    json.Key(&mut w, response, b"peak_batch")
+    json.U64Val(&mut w, response, j.peak as u64)
+    json.ObjEnd(&mut w, response)
+    writeTrace(&mut w, &j.trace)
+    json.ObjEnd(&mut w, response)
+    return json.JsonText(&w, response) ?? b""
+}
+
+// True transfers the socket to an active generation.
+func admit(fd: i32, req: &http.Request) -> bool uses /clock:ro, /net:rw, /io/stderr:wo {
+    if req.IsGet() && req.path.as_str() == "/health" {
+        let _ = http.WriteJSON(fd, 200, b"{\"runtime\":\"kuda\",\"backend\":\"selena-metal\",\"context\":8192,\"parallel\":4}")
+        return false
+    }
+    if req.IsGet() && req.path.as_str() == "/v1/models" {
+        let _ = http.WriteJSON(fd, 200, b"{\"object\":\"list\",\"data\":[{\"id\":\"muse-glimmer-1.5-30b-nvfp4\",\"object\":\"model\"}]}")
+        return false
+    }
+    if !req.IsPost() || req.path.as_str() != "/v1/chat/completions" {
+        let _ = http.WriteJSON(fd, 404, b"{\"error\":\"unknown path\"}")
+        return false
+    }
+    let body = req.body
+    let obj = json.ReadValue(body, 0) ?? json.JsonSpan.{  }
+    if obj.end == 0 || json.SkipWs(body, obj.end) != body.len {
+        let _ = http.WriteJSON(fd, 400, b"{\"error\":\"invalid JSON\"}")
+        return false
+    }
+    let cap = rawField(body, b"max_tokens")
+    if rawField(body, b"model").as_str() != "\"muse-glimmer-1.5-30b-nvfp4\"" || rawField(body, b"stream").as_str() == "true" || (cap.len > 0 && (number(cap) == 0 || number(cap) == 99999999999)) || !prompt(body) {
+        let _ = http.WriteJSON(fd, 400, b"{\"error\":\"expected Glimmer non-streaming text messages under 8192 tokens\"}")
+        return false
+    }
+    let hit = selectCache(rawField(body, b"prompt_cache_key"))
+    if hit >= used {
+        let _ = http.WriteJSON(fd, 503, b"{\"error\":\"no available slot\"}")
+        return false
+    }
+    var limit = tokens.len - used
+    if cap.len > 0 && number(cap) < limit {
+        limit = number(cap)
+    }
+    for i in hit..used {
+        sessions[current].ids[i] = tokens[i]
+    }
+    let tracing = rawField(body, b"glimmer_trace").as_str() == "true"
+    jobs[current] = Job.{ fd: fd, total: used, hit: hit, limit: limit, pos: used, thinking: effort != "0", toolLen: nameSize, required: required, peak: 1 }
+    jobs[current].trace.start = clock.mono_ns()
+    jobs[current].trace.enabled = tracing
+    for i in 0..nameSize {
+        jobs[current].tool[i] = functionName[i]
+    }
+    busy[current] = true
+    eprintln("prompt tokens {} cached {} slot {}", used, hit, current)
+    return true
+}
