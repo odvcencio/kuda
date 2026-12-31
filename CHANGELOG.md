@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [Hidden Vulkan capture](docs/SELENA_GRAPHS.md#testing-a-virtual-display) reads the centered image and margins from a direct-display swapchain. Programs can replay Linux mouse packets through the same `std.evdev` decoder as the console.
 - [Direct display](docs/SELENA_GRAPHS.md#direct-vulkan-display-on-linux) accepts an explicit Linux mouse through `KUDA_MOUSE_DEVICE`. Vulkan can require an exact GPU name.
 - Windows programs can host a local Unix stream socket in parallel tasks, including a [Factotum service](docs/CELLS_RUNTIME.md#pinned-desktop-workers).
 
