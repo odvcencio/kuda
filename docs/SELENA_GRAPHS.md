@@ -785,6 +785,16 @@ arrow and zoom key repeats in steps. Right and down are positive.
 Skip minimized frames. The current limits are one window and eight sessions
 per process, and 2,048 pixels per axis, subject to `maxSide`.
 
+Desktop tools can use `selena.PollDesktopWindow(&mut display)` in place of
+`PollGraphWindow`. The result carries absolute pointer coordinates in
+drawable pixels from the top left, the current left button state, and at
+most one key press or button transition per poll. Read wheel deltas from
+`display.scrollY`. A key press includes its macOS key code, modifiers
+and one Unicode scalar when available. Multi-scalar text composition
+requires a separate text input client. Escape and Command-W go to the
+application in this mode. Command-Q still requests a graceful close.
+The original three-word and nine-word poll formats keep their behavior.
+
 When the drawable size changes, stop submitting, collect every ticket
 and call `selena.ResizeGraph(&session, display.width, display.height)`.
 Use the latest values from `PollGraphWindow`. For an offscreen graph,
@@ -970,3 +980,32 @@ and portable tests do not.
 ```sh
 kuda test examples/selena/graph_tests
 ```
+
+## Native graphics outside the Metal graph
+
+On Linux amd64, open a fixed-size window with `std.window.Open` and call
+`gpu.present_spirv(spv, entry, inputs, strides, groups, width)` to present
+one compute dispatch. Declare both `/gpu:rw` and `/window:rw`. The bindings
+follow `gpu.dispatch_spirv`. The final stride must be four. Write every
+output pixel as one top-down XRGB word. Kuda sizes this buffer from its
+own window and copies it to an opaque BGRA Vulkan swapchain on the device.
+The call waits for the queue and releases the swapchain before returning.
+Use it for event-driven updates. It currently creates a new device and
+pipeline per submission. Captures still use `gpu.dispatch_spirv`.
+
+A Linux Vulkan program that also loads the native window runtime links
+`libxcb.so.1` to connect to the same local X11 display. Compute-only
+programs still require only the Vulkan loader. Zero means success.
+Codes 1 through 8 follow the compute API. A surface error returns 9,
+swapchain setup or acquisition returns 10, and presentation returns 11.
+Other targets return 2. Close the window when finished.
+
+On Windows amd64, call `window.accelerate()` on an open window before
+using `window.overlay(vertices, indices)`. Supply six floats per vertex
+in red, green, blue, alpha, x, y order and three unsigned 16-bit indices
+per triangle. Use straight color and alpha in the range 0 to 1 and pixel
+coordinates from the top left. The GPU blends in submission order and
+restores the previous mesh state. Both slices can be reused on return.
+The command needs `/window:rw` and returns false for an invalid batch
+or an unavailable context. Read the back buffer before `window.flip()`
+only when a capture is needed.

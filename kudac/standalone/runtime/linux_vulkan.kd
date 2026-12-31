@@ -100,6 +100,11 @@ func vkDeviceScore(props: []u8, mode: str) -> i32 {
 }
 
 func vkFindComputeQueue(procs: &VkProcs, phys: usize) -> i32 {
+    var offscreen: VkDisplay
+    return vkFindQueue(procs, phys, &offscreen)
+}
+
+func vkFindQueue(procs: &VkProcs, phys: usize, display: &VkDisplay) -> i32 {
     var count: [4]u8
     vkZero(count[..])
     vkCall3(procs.getPhysicalDeviceQueueFamilyProperties, phys, (&count[0]) as usize, 0)
@@ -118,7 +123,7 @@ func vkFindComputeQueue(procs: &VkProcs, phys: usize) -> i32 {
     for i in 0..got {
         let flags = vkGetU32(qprops[..], i * 24)
         let qcount = vkGetU32(qprops[..], i * 24 + 4)
-        if qcount > 0 && (flags & VK_QUEUE_COMPUTE_BIT) != 0 {
+        if qcount > 0 && (flags & VK_QUEUE_COMPUTE_BIT) != 0 && vkDisplaySupports(display, phys, i) {
             return i as i32
         }
     }
@@ -156,12 +161,17 @@ func vkDestroyBuffers(procs: &VkProcs, device: usize, buffers: []usize, memories
     }
 }
 
-func vkCreateStorageBuffer(procs: &VkProcs, device: usize, memProps: []u8, src: []u8, outBuf: &mut usize, outMem: &mut usize, outMap: &mut usize) -> bool {
+func vkCreateStorageBuffer(procs: &VkProcs, device: usize, memProps: []u8, src: []u8, size: usize, present: bool, outBuf: &mut usize, outMem: &mut usize, outMap: &mut usize) -> bool {
     var bci: [56]u8
     vkZero(bci[..])
     vkPutU32(bci[..], 0, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
-    vkPutU64(bci[..], 24, src.len as u64)
-    vkPutU32(bci[..], 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
+    vkPutU64(bci[..], 24, size as u64)
+    vkPutU32(bci[..], 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | (if present {
+        1u32
+    } else {
+        0u32
+    }
+    ))
     vkPutU32(bci[..], 36, VK_SHARING_MODE_EXCLUSIVE)
     var handle: [8]u8
     vkZero(handle[..])
@@ -176,7 +186,12 @@ func vkCreateStorageBuffer(procs: &VkProcs, device: usize, memProps: []u8, src: 
     vkCall3(procs.getBufferMemoryRequirements, device, buf, (&req[0]) as usize)
     let allocSize = vkGetU64(req[..], 0)
     let typeBits = vkGetU32(req[..], 16)
-    let memIdx = vkFindMemoryType(memProps, typeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+    let required = if present {
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+    } else {
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+    }
+    let memIdx = vkFindMemoryType(memProps, typeBits, required)
     if memIdx < 0 {
         return false
     }
@@ -196,6 +211,9 @@ func vkCreateStorageBuffer(procs: &VkProcs, device: usize, memProps: []u8, src: 
     if rcBind != VK_SUCCESS {
         return false
     }
+    if present {
+        return true
+    }
     vkZero(handle[..])
     let rcMap = vkCall6(procs.mapMemory, device, mem, 0, src.len as u64, 0, (&handle[0]) as usize) as i32
     if rcMap != VK_SUCCESS {
@@ -211,13 +229,31 @@ func vkCreateStorageBuffer(procs: &VkProcs, device: usize, memProps: []u8, src: 
 }
 
 func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, strides: []usize, groups: usize, width: usize, repeats: usize) -> i32 {
+    return vkDispatch(spv, entry, inputs, out, strides, groups, width, repeats, false)
+}
+
+func gpu_present_spirv(spv: []u8, entry: str, inputs: [][]u8, strides: []usize, groups: usize, width: usize) -> i32 {
+    var empty: [0]u8
+    return vkDispatch(spv, entry, inputs, empty[..], strides, groups, width, 1, true)
+}
+
+func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, strides: []usize, groups: usize, width: usize, repeats: usize, present: bool) -> i32 {
+    var display: VkDisplay
+    var outputSize = out.len
+    if present {
+        display.target = nativeVkTarget()
+        guard display.target[0] != 0 && display.target[1] > 0 && display.target[2] > 0 && strides.len > 0 && strides[strides.len - 1] == 4 else {
+            return 1
+        }
+        outputSize = (display.target[1] as usize) * (display.target[2] as usize) * 4
+    }
     if !vkIsSpirv(spv) || entry.len == 0 || inputs.len > 7 || strides.len != inputs.len + 1 {
         return 1
     }
     if groups == 0 || groups > 0xffffffff || width == 0 || width > 1024 || repeats == 0 || repeats > 65535 {
         return 1
     }
-    if !vkShapeValid(out.len, strides[inputs.len]) {
+    if !vkShapeValid(outputSize, strides[inputs.len]) {
         return 1
     }
     for i in 0..inputs.len {
@@ -255,6 +291,15 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
     vkPutU64(ici[..], 24, ((&appInfo[0]) as usize) as u64)
     var handle: [8]u8
     vkZero(handle[..])
+    var ext: [2]usize
+    let surfaceName = b"VK_KHR_surface\x00"
+    let xcbName = b"VK_KHR_xcb_surface\x00"
+    if present {
+        ext[0] = (&surfaceName[0]) as usize
+        ext[1] = (&xcbName[0]) as usize
+        vkPutU32(ici[..], 48, 2)
+        vkPutU64(ici[..], 56, ((&ext[0]) as usize) as u64)
+    }
     let rcInst = vkCall3(procs.createInstance, (&ici[0]) as usize, 0, (&handle[0]) as usize) as i32
     if rcInst != VK_SUCCESS {
         return 3
@@ -273,6 +318,17 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
     }
     if !vkLoadInstanceProcs(instance, &mut procs) {
         return 3
+    }
+    defer {
+        if canDestroy && display.surface != 0 {
+            vkCall3(display.destroySurface, instance, display.surface, 0)
+        }
+        if canDestroy && display.connection != 0 {
+            vkCall1(vkXcbDisconnectSlot(), display.connection)
+        }
+    }
+    if present && !vkOpenDisplay(&mut display, gipa, instance) {
+        return 9
     }
     var countBuf: [4]u8
     vkZero(countBuf[..])
@@ -314,7 +370,7 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
         if score <= bestScore {
             continue
         }
-        let qf = vkFindComputeQueue(&procs, phys)
+        let qf = vkFindQueue(&procs, phys, &display)
         if qf >= 0 {
             chosenPhys = phys
             chosenQueue = qf
@@ -332,7 +388,7 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
     if groups > (chosenMaxGroupsX as usize) || bindingCount > (chosenMaxStorageBufs as usize) {
         return 1
     }
-    if out.len > (chosenMaxStorageRange as usize) {
+    if outputSize > (chosenMaxStorageRange as usize) {
         return 1
     }
     for i in 0..inputs.len {
@@ -357,6 +413,12 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
     vkPutU32(dci[..], 20, 1)
     vkPutU64(dci[..], 24, ((&qci[0]) as usize) as u64)
     vkZero(handle[..])
+    let swapName = b"VK_KHR_swapchain\x00"
+    if present {
+        ext[0] = (&swapName[0]) as usize
+        vkPutU32(dci[..], 48, 1)
+        vkPutU64(dci[..], 56, ((&ext[0]) as usize) as u64)
+    }
     let rcDev = vkCall4(procs.createDevice, chosenPhys, (&dci[0]) as usize, 0, (&handle[0]) as usize) as i32
     if rcDev != VK_SUCCESS {
         return 3
@@ -492,8 +554,13 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
         if i < inputs.len {
             bytes = inputs[i]
         }
-        sizes[i] = bytes.len as u64
-        if !vkCreateStorageBuffer(&procs, device, memProps[..], bytes, &mut buffers[i], &mut memories[i], &mut mapped[i]) {
+        let size = if i == inputs.len {
+            outputSize
+        } else {
+            bytes.len
+        }
+        sizes[i] = size as u64
+        if !vkCreateStorageBuffer(&procs, device, memProps[..], bytes, size, present && i == inputs.len, &mut buffers[i], &mut memories[i], &mut mapped[i]) {
             return 6
         }
     }
@@ -599,14 +666,26 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
         }
         vkCall4(procs.cmdDispatch, cmdBuf, groups, 1, 1)
     }
-    // Explicit compute -> host barrier so final shader writes are available and
-    // visible to host readback (required even for coherent memory).
-    var hostBarrier: [24]u8
-    vkZero(hostBarrier[..])
-    vkPutU32(hostBarrier[..], 0, VK_STRUCTURE_TYPE_MEMORY_BARRIER)
-    vkPutU32(hostBarrier[..], 16, VK_ACCESS_SHADER_WRITE_BIT)
-    vkPutU32(hostBarrier[..], 20, VK_LOCAL_ACCESS_HOST_READ_BIT)
-    vkCall10(procs.cmdPipelineBarrier, cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT as usize, VK_LOCAL_PIPELINE_STAGE_HOST_BIT as usize, 0, 1, (&hostBarrier[0]) as usize, 0, 0, 0, 0)
+    defer {
+        if canDestroy && present {
+            vkDisplayRelease(&display, device)
+        }
+    }
+    if present {
+        guard vkDisplayAcquire(&mut display, chosenPhys, device, procs.getDeviceProcAddr) else {
+            return 10
+        }
+        vkDisplayCopy(&display, &procs, cmdBuf, buffers[inputs.len])
+    } else {
+        // Explicit compute -> host barrier so final shader writes are available and
+        // visible to host readback (required even for coherent memory).
+        var hostBarrier: [24]u8
+        vkZero(hostBarrier[..])
+        vkPutU32(hostBarrier[..], 0, VK_STRUCTURE_TYPE_MEMORY_BARRIER)
+        vkPutU32(hostBarrier[..], 16, VK_ACCESS_SHADER_WRITE_BIT)
+        vkPutU32(hostBarrier[..], 20, VK_LOCAL_ACCESS_HOST_READ_BIT)
+        vkCall10(procs.cmdPipelineBarrier, cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT as usize, VK_LOCAL_PIPELINE_STAGE_HOST_BIT as usize, 0, 1, (&hostBarrier[0]) as usize, 0, 0, 0, 0)
+    }
     let rcEnd = vkCall1(procs.endCommandBuffer, cmdBuf) as i32
     if rcEnd != VK_SUCCESS {
         return 7
@@ -618,6 +697,14 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
     vkPutU32(submit[..], 0, VK_STRUCTURE_TYPE_SUBMIT_INFO)
     vkPutU32(submit[..], 40, 1)
     vkPutU64(submit[..], 48, ((&cmdArr[0]) as usize) as u64)
+    let stage: u32 = VkTransferStage
+    if present {
+        vkPutU32(submit[..], 16, 1)
+        vkPutU64(submit[..], 24, ((&display.acquired) as usize) as u64)
+        vkPutU64(submit[..], 32, ((&stage) as usize) as u64)
+        vkPutU32(submit[..], 56, 1)
+        vkPutU64(submit[..], 64, ((&display.ready) as usize) as u64)
+    }
     let rcSub = vkCall4(procs.queueSubmit, queue, 1, (&submit[0]) as usize, 0) as i32
     if rcSub != VK_SUCCESS {
         return 8
@@ -625,12 +712,19 @@ func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8
     // Work is now submitted: do not destroy submitted objects, pools, buffers,
     // device, or instance unless completion or device loss is confirmed.
     canDestroy = false
+    let shown = !present || vkDisplayPresent(&display, queue)
     let rcWait = vkCall1(procs.queueWaitIdle, queue) as i32
     if rcWait == VK_SUCCESS || rcWait == VK_LOCAL_ERROR_DEVICE_LOST {
         canDestroy = true
     }
     if rcWait != VK_SUCCESS {
         return 8
+    }
+    if !shown {
+        return 11
+    }
+    if present {
+        return 0
     }
     // Copy output back only after confirmed completion.
     let outPtr = mapped[inputs.len]

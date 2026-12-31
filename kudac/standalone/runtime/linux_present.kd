@@ -1,0 +1,228 @@
+pkg system
+
+// Window-system integration is optional. These slots are zero in
+// compute-only programs. Keep the XCB connection alive through teardown.
+extern "linux" func vkXcbConnectSlot() -> usize;
+
+extern "linux" func vkXcbDisconnectSlot() -> usize;
+
+const (
+    VkXcbSurfaceInfo: u32 = 1000005000
+    VkSwapchainInfo: u32 = 1000001000
+    VkPresentInfo: u32 = 1000001001
+    VkPresentLayout: u32 = 1000001002
+    VkSuboptimal: i32 = 1000001003
+    VkTransferStage: u32 = 0x1000
+    VkTransferDst: u32 = 7
+    VkTransferRead: u32 = 0x800
+    VkTransferWrite: u32 = 0x1000
+    VkBgra8: u32 = 44
+    VkBgra8Srgb: u32 = 50
+)
+
+struct VkDisplay {
+    connection: usize,
+    target: [4]u32,
+    surface: usize,
+    swapchain: usize,
+    acquired: usize,
+    ready: usize,
+    index: u32,
+    image: usize,
+    destroySurface: usize,
+    support: usize,
+    formats: usize,
+    caps: usize,
+    destroySwapchain: usize,
+    destroySemaphore: usize,
+    copy: usize,
+    present: usize,
+}
+
+func vkOpenDisplay(w: &mut VkDisplay, gipa: usize, instance: usize) -> bool {
+    let connect = vkXcbConnectSlot()
+    let create = vkInstProc(gipa, instance, "vkCreateXcbSurfaceKHR")
+    w.destroySurface = vkInstProc(gipa, instance, "vkDestroySurfaceKHR")
+    w.support = vkInstProc(gipa, instance, "vkGetPhysicalDeviceSurfaceSupportKHR")
+    w.formats = vkInstProc(gipa, instance, "vkGetPhysicalDeviceSurfaceFormatsKHR")
+    w.caps = vkInstProc(gipa, instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
+    guard connect != 0 && vkXcbDisconnectSlot() != 0 && create != 0 && w.destroySurface != 0 && w.support != 0 && w.formats != 0 && w.caps != 0 else {
+        return false
+    }
+    // Match the local Unix display used by std.window. Never let XCB
+    // resolve a host from an environment variable independently.
+    var address: [12]u8
+    let prefix = b"unix:"
+    for i, b in prefix {
+        address[i] = b
+    }
+    let number = w.target[3]
+    guard number <= 999 else {
+        return false
+    }
+    var pos = prefix.len
+    if number >= 100 {
+        address[pos] = 48 + (number / 100) as u8
+        pos += 1
+    }
+    if number >= 10 {
+        address[pos] = 48 + ((number / 10) % 10) as u8
+        pos += 1
+    }
+    address[pos] = 48 + (number % 10) as u8
+    w.connection = vkCall2(connect, (&address[0]) as usize, 0)
+    guard w.connection != 0 else {
+        return false
+    }
+    var info: [40]u8
+    vkPutU32(info[..], 0, VkXcbSurfaceInfo)
+    vkPutU64(info[..], 24, w.connection as u64)
+    vkPutU32(info[..], 32, w.target[0])
+    var surface: usize
+    guard (vkCall4(create, instance, (&info[0]) as usize, 0, (&surface) as usize) as i32) == VK_SUCCESS else {
+        return false
+    }
+    w.surface = surface
+    return surface != 0
+}
+
+func vkDisplaySupports(w: &VkDisplay, phys: usize, family: usize) -> bool {
+    if w.surface == 0 {
+        return true
+    }
+    var supported: u32
+    return (vkCall4(w.support, phys, family, w.surface, (&supported) as usize) as i32) == VK_SUCCESS && supported != 0
+}
+
+func vkDisplayFormat(w: &VkDisplay, phys: usize) -> u32 {
+    var formats: [128]u32
+    var count: u32 = 64
+    guard (vkCall4(w.formats, phys, w.surface, (&count) as usize, (&formats[0]) as usize) as i32) == VK_SUCCESS && count <= 64 else {
+        return 0
+    }
+    for i in 0..(count as usize) {
+        let fmt = formats[i * 2]
+        if formats[i * 2 + 1] == 0 && (fmt == VkBgra8 || fmt == VkBgra8Srgb) {
+            return fmt
+        }
+    }
+    return 0
+}
+
+func vkDisplayAcquire(w: &mut VkDisplay, phys: usize, device: usize, gdpa: usize) -> bool {
+    let create = vkDevProc(gdpa, device, "vkCreateSwapchainKHR")
+    let sem = vkDevProc(gdpa, device, "vkCreateSemaphore")
+    let images = vkDevProc(gdpa, device, "vkGetSwapchainImagesKHR")
+    let acquire = vkDevProc(gdpa, device, "vkAcquireNextImageKHR")
+    w.destroySwapchain = vkDevProc(gdpa, device, "vkDestroySwapchainKHR")
+    w.destroySemaphore = vkDevProc(gdpa, device, "vkDestroySemaphore")
+    w.copy = vkDevProc(gdpa, device, "vkCmdCopyBufferToImage")
+    w.present = vkDevProc(gdpa, device, "vkQueuePresentKHR")
+    guard create != 0 && sem != 0 && images != 0 && acquire != 0 && w.destroySwapchain != 0 && w.destroySemaphore != 0 && w.copy != 0 && w.present != 0 else {
+        return false
+    }
+    let format = vkDisplayFormat(w, phys)
+    var caps: [13]u32
+    guard format != 0 && (vkCall3(w.caps, phys, w.surface, (&caps[0]) as usize) as i32) == VK_SUCCESS else {
+        return false
+    }
+    // Fixed extent, opaque alpha and transfer-destination support.
+    guard caps[2] == w.target[1] && caps[3] == w.target[2] && (caps[11] & 1) != 0 && (caps[12] & 2) != 0 else {
+        return false
+    }
+    var info: [104]u8
+    vkPutU32(info[..], 0, VkSwapchainInfo)
+    vkPutU64(info[..], 24, w.surface as u64)
+    vkPutU32(info[..], 32, caps[0])
+    vkPutU32(info[..], 36, format)
+    vkPutU32(info[..], 44, caps[2])
+    vkPutU32(info[..], 48, caps[3])
+    vkPutU32(info[..], 52, 1)
+    vkPutU32(info[..], 56, 2)
+    vkPutU32(info[..], 80, caps[10])
+    vkPutU32(info[..], 84, 1)
+    vkPutU32(info[..], 88, 2)
+    vkPutU32(info[..], 92, 1)
+    var handle: usize
+    guard (vkCall4(create, device, (&info[0]) as usize, 0, (&handle) as usize) as i32) == VK_SUCCESS else {
+        return false
+    }
+    w.swapchain = handle
+    var list: [16]usize
+    var count: u32 = 16
+    guard (vkCall4(images, device, w.swapchain, (&count) as usize, (&list[0]) as usize) as i32) == VK_SUCCESS && count > 0 && count <= 16 else {
+        return false
+    }
+    var semaphore: [24]u8
+    vkPutU32(semaphore[..], 0, 9)
+    guard (vkCall4(sem, device, (&semaphore[0]) as usize, 0, (&handle) as usize) as i32) == VK_SUCCESS else {
+        return false
+    }
+    w.acquired = handle
+    guard (vkCall4(sem, device, (&semaphore[0]) as usize, 0, (&handle) as usize) as i32) == VK_SUCCESS else {
+        return false
+    }
+    w.ready = handle
+    var index: u32
+    let rc = vkCall6(acquire, device, w.swapchain, 1000000000, w.acquired, 0, (&index) as usize) as i32
+    guard (rc == VK_SUCCESS || rc == VkSuboptimal) && index < count else {
+        return false
+    }
+    w.index = index
+    w.image = list[index as usize]
+    return true
+}
+
+func vkDisplayCopy(w: &VkDisplay, p: &VkProcs, cmd: usize, buffer: usize) {
+    var memory: [24]u8
+    vkPutU32(memory[..], 0, VK_STRUCTURE_TYPE_MEMORY_BARRIER)
+    vkPutU32(memory[..], 16, VK_ACCESS_SHADER_WRITE_BIT)
+    vkPutU32(memory[..], 20, VkTransferRead)
+    var image: [72]u8
+    vkPutU32(image[..], 0, 45)
+    vkPutU32(image[..], 20, VkTransferWrite)
+    vkPutU32(image[..], 28, VkTransferDst)
+    vkPutU32(image[..], 32, 0xffffffff)
+    vkPutU32(image[..], 36, 0xffffffff)
+    vkPutU64(image[..], 40, w.image as u64)
+    vkPutU32(image[..], 48, 1)
+    vkPutU32(image[..], 56, 1)
+    vkPutU32(image[..], 64, 1)
+    vkCall10(p.cmdPipelineBarrier, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT as usize, VkTransferStage as usize, 0, 1, (&memory[0]) as usize, 0, 0, 1, (&image[0]) as usize)
+    var region: [56]u8
+    vkPutU32(region[..], 16, 1)
+    vkPutU32(region[..], 28, 1)
+    vkPutU32(region[..], 44, w.target[1])
+    vkPutU32(region[..], 48, w.target[2])
+    vkPutU32(region[..], 52, 1)
+    vkCall6(w.copy, cmd, buffer, w.image, VkTransferDst as usize, 1, (&region[0]) as usize)
+    vkPutU32(image[..], 16, VkTransferWrite)
+    vkPutU32(image[..], 20, 0)
+    vkPutU32(image[..], 24, VkTransferDst)
+    vkPutU32(image[..], 28, VkPresentLayout)
+    vkCall10(p.cmdPipelineBarrier, cmd, VkTransferStage as usize, 0x2000, 0, 0, 0, 0, 0, 1, (&image[0]) as usize)
+}
+
+func vkDisplayPresent(w: &VkDisplay, queue: usize) -> bool {
+    var info: [64]u8
+    vkPutU32(info[..], 0, VkPresentInfo)
+    vkPutU32(info[..], 16, 1)
+    vkPutU64(info[..], 24, ((&w.ready) as usize) as u64)
+    vkPutU32(info[..], 32, 1)
+    vkPutU64(info[..], 40, ((&w.swapchain) as usize) as u64)
+    vkPutU64(info[..], 48, ((&w.index) as usize) as u64)
+    let rc = vkCall2(w.present, queue, (&info[0]) as usize) as i32
+    return rc == VK_SUCCESS || rc == VkSuboptimal
+}
+
+func vkDisplayRelease(w: &VkDisplay, device: usize) {
+    if w.ready != 0 {
+        vkCall3(w.destroySemaphore, device, w.ready, 0)
+    }
+    if w.acquired != 0 {
+        vkCall3(w.destroySemaphore, device, w.acquired, 0)
+    }
+    if w.swapchain != 0 {
+        vkCall3(w.destroySwapchain, device, w.swapchain, 0)
+    }
+}
