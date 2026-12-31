@@ -25,6 +25,7 @@ const (
     CtFailValue: u8 = 6
     CtAllParams: usize = 0xffffffff
     CtMaxTaint: usize = 256
+    CtMaxAliases: usize = 128
     CtMaxScopes: usize = 8
 )
 
@@ -117,6 +118,13 @@ var ctDirty: bool
 var ctTaintWord: [CtMaxTaint]str
 
 var ctTaintCount: usize
+
+// Local reference/slice alias edges (e.g. `p = &mut v`, `s = buf[..]`, `q = p`).
+var ctAliasFrom: [CtMaxAliases]str
+
+var ctAliasTo: [CtMaxAliases]str
+
+var ctAliasCount: usize
 
 var ctTaintHit: u8
 
@@ -545,6 +553,100 @@ func ctTaintDel(name: str) {
     }
 }
 
+func ctIsAlias(name: str) -> bool {
+    for i in 0..ctAliasCount {
+        if ctAliasFrom[i] == name {
+            return true
+        }
+    }
+    return false
+}
+
+// Propagate taint from name to any local base variables it aliases (e.g. `*p = secret` taints `v`).
+func ctPropagateAliases(name: str) -> bool {
+    var changed = ctTaintAdd(name)
+    var more = true
+    while more {
+        more = false
+        for i in 0..ctAliasCount {
+            if ctTaintHas(ctAliasFrom[i]) && ctTaintAdd(ctAliasTo[i]) {
+                changed = true
+                more = true
+            }
+        }
+    }
+    return changed
+}
+
+func ctRecordAlias(from: str, to: str) -> bool {
+    guard from != "" && from != "_" && to != "" && to != "_" && from != to else {
+        return false
+    }
+    for i in 0..ctAliasCount {
+        if ctAliasFrom[i] == from && ctAliasTo[i] == to {
+            return false
+        }
+    }
+    if ctAliasCount < CtMaxAliases {
+        ctAliasFrom[ctAliasCount] = from
+        ctAliasTo[ctAliasCount] = to
+        ctAliasCount += 1
+        if ctTaintHas(from) {
+            return ctPropagateAliases(from)
+        }
+    }
+    return false
+}
+
+// Extract the root variable of a borrow (`&[mut] x...`), slice (`x[lo..hi]`),
+// or alias-copy (`q = p`) expression. Returns "" for plain scalar copies.
+func ctAliasTarget(start: usize, end: usize) -> str {
+    var s = start
+    var e = end
+    while s < e && tokens[s].kind == 0 && tokens[s].word == "(" && tokens[s].mate == e - 1 {
+        s += 1
+        e -= 1
+    }
+    guard s < e else {
+        return ""
+    }
+    if tokens[s].kind == 0 && tokens[s].word == "&" {
+        var i = s + 1
+        if i < e && tokens[i].kind == 1 && tokens[i].word == "mut" {
+            i += 1
+        }
+        while i < e && tokens[i].kind == 0 && tokens[i].word == "(" {
+            i += 1
+        }
+        if i < e && tokens[i].kind == 1 {
+            return tokens[i].word
+        }
+        return ""
+    }
+    if tokens[s].kind == 1 {
+        let root = tokens[s].word
+        if root == "true" || root == "false" || root == "null" || root == "none" {
+            return ""
+        }
+        let j = s + 1
+        if j < e && tokens[j].kind == 0 && tokens[j].word == "[" && tokens[j].mate < e {
+            let close = tokens[j].mate
+            var k = j + 1
+            while k < close {
+                if tokens[k].kind == 0 && (tokens[k].word == ".." || tokens[k].word == "..=") {
+                    return root
+                }
+                k = ctSkipExprToken(k, close)
+            }
+            return ""
+        }
+        if j == e && ctIsAlias(root) {
+            return root
+        }
+    }
+    return ""
+}
+
 func ctHit(kind: u8, tok: usize) {
     if ctTaintHit == CtPass {
         ctTaintHit = kind
@@ -944,8 +1046,13 @@ func ctFindAssignOp(start: usize, end: usize) -> usize {
 // array/slice index on the LHS (e.g., `table[secret] = val`).
 func ctLhsRootAndCheck(start: usize, eqAt: usize, checkCalls: bool) -> str {
     var i = start
-    while i < eqAt && (tokens[i].word == "*" || tokens[i].word == "&" || tokens[i].word == "mut") {
-        i += 1
+    while i < eqAt {
+        let w = tokens[i].word
+        if w == "*" || w == "&" || w == "mut" || (tokens[i].kind == 0 && w == "(") {
+            i += 1
+            continue
+        }
+        break
     }
     var rootName = ""
     if i < eqAt && tokens[i].kind == 1 {
@@ -1032,10 +1139,12 @@ func ctScanBlock(start: usize, end: usize, checkCalls: bool) -> bool {
                     vn += 1
                 }
                 if vn < eqAt && tokens[vn].kind == 1 {
-                    if rhsTaint {
-                        if ctTaintAdd(tokens[vn].word) {
-                            changed = true
-                        }
+                    let target = ctAliasTarget(eqAt + 1, sEnd)
+                    if target != "" && ctRecordAlias(tokens[vn].word, target) {
+                        changed = true
+                    }
+                    if rhsTaint && ctPropagateAliases(tokens[vn].word) {
+                        changed = true
                     }
                 }
                 i = sEnd
@@ -1197,10 +1306,14 @@ func ctScanBlock(start: usize, end: usize, checkCalls: bool) -> bool {
         if eqAt != 0 {
             let rootName = ctLhsRootAndCheck(i, eqAt, checkCalls)
             let rhsTaint = ctExprTainted(eqAt + 1, sEnd, checkCalls)
-            if rhsTaint && rootName != "" {
-                if ctTaintAdd(rootName) {
+            if rootName != "" && tokens[eqAt].word == "=" && tokens[i].kind == 1 && i + 1 == eqAt {
+                let target = ctAliasTarget(eqAt + 1, sEnd)
+                if target != "" && ctRecordAlias(rootName, target) {
                     changed = true
                 }
+            }
+            if rhsTaint && rootName != "" && ctPropagateAliases(rootName) {
+                changed = true
             }
         } else {
             ctExprTainted(i, sEnd, checkCalls)
@@ -1212,6 +1325,7 @@ func ctScanBlock(start: usize, end: usize, checkCalls: bool) -> bool {
 
 func ctRunTaint(f: usize, paramMask: usize) {
     ctTaintCount = 0
+    ctAliasCount = 0
     ctTaintHit = CtPass
     ctTaintTok = 0
     ctCurFn = f
