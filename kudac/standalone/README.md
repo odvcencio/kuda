@@ -4258,7 +4258,7 @@ The first suite covers the typed functions of the eleven modules above. The seco
 
 ## Fetch a file over HTTPS
 
-`std.https` fetches one file with TLS 1.3 and checks the certificate of the server. It is written in Kuda and starts no other program.
+`std.https` fetches one file with TLS 1.3 and checks the certificate of the server. It is written in Kuda and starts no other program. If a sandbox denies a UDP bind, DNS uses TCP to the same resolver. The resolver must accept TCP on its DNS port.
 
 **Nobody outside this project has reviewed this code.** It passes the published test vectors and the cases below, but that is not an audit. Do not use it where a mistake in TLS would do serious harm.
 

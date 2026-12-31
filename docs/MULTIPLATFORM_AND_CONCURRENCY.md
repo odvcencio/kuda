@@ -26,6 +26,8 @@ Package capability allowlists (`[capabilities] allow` in `kuda.toml`) recognize 
 
 A Windows program can also [open a window and draw in it](NATIVE.md#windows-on-a-screen), and [send messages over a secure WebSocket](../kudac/standalone/README.md#send-binary-messages-from-a-windows-window).
 
+On macOS, an outbound network cell can use the DNS client in `std.https`. When the sandbox denies a UDP bind, the client connects to the same resolver over TCP. The cell needs no permission to serve incoming connections.
+
 On Windows, `proc.start_pipes` lets a supervisor exchange messages with a child through standard input and output. Pass an empty environment list and an empty working directory. The child inherits both. For a sandboxed worker use [pinned desktop cells](CELLS_RUNTIME.md#pinned-desktop-workers).
 
 When a program or an option does not fit the platform, the build stops and names it:

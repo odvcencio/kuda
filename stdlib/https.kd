@@ -620,6 +620,54 @@ func sameIP(a: &[16]u8, b: &[16]u8, six: bool) -> bool {
     return true
 }
 
+// An outbound-only cell can connect to its configured resolver even
+// when policy forbids binding a UDP socket. Keep the same DNS question
+// and answer checks. TCP adds a two-byte length before each message.
+func askStream(peer: str, asked: []u8, list: &mut Addresses) -> bool uses /net:rw {
+    guard asked.len >= 12 && asked.len <= 300 else {
+        return false
+    }
+    let socket = net.dial_timeout(peer, 3000)
+    guard socket.err == 0 else {
+        return false
+    }
+    defer net.close(socket.val)
+    var frame: [4098]u8
+    frame[0] = (asked.len / 256) as u8
+    frame[1] = (asked.len % 256) as u8
+    for i in 0..asked.len {
+        frame[i + 2] = asked[i]
+    }
+    var sent: usize
+    var have: usize
+    var need = 2usize
+    // Bound stalled peers as well as the frame size.
+    for i in 0..12 {
+        if sent < asked.len + 2 {
+            let wrote = net.write_timeout(socket.val, frame[sent..asked.len + 2], 3000)
+            guard wrote.err == 0 && wrote.val > 0 else {
+                return false
+            }
+            sent += wrote.val
+            continue
+        }
+        let part = net.read_timeout(socket.val, frame[have..need], 3000)
+        guard part.err == 0 && part.val > 0 else {
+            return false
+        }
+        have += part.val
+        if have == 2 {
+            need = 2 + pair(frame[..], 0)
+            if need < 2 + asked.len || need > frame.len {
+                return false
+            }
+        } else if have == need {
+            return answers(frame[2..need], asked, list)
+        }
+    }
+    return false
+}
+
 func askPort(server: []u8, port: u32, asked: []u8, list: &mut Addresses) -> bool uses /net:rw {
     var wantIP: [16]u8
     var six = false
@@ -663,6 +711,9 @@ func askPort(server: []u8, port: u32, asked: []u8, list: &mut Addresses) -> bool
         from = "[::]:0"
     }
     let fd = net.udp_bind(from)
+    if fd.err == 1 || fd.err == 13 {
+        return askStream(text[..n].as_str(), asked, list)
+    }
     if fd.err != 0 {
         return false
     }

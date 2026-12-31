@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Outbound-only macOS cells can resolve HTTPS host names over TCP when the sandbox denies a UDP bind.
+
 - Linux supervisors with many open files can [start cells](docs/CELLS_RUNTIME.md) with a smaller file limit. The helper releases unused descriptors before it creates the worker's pipes.
 
 ### Added
