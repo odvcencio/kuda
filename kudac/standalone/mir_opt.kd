@@ -47,6 +47,14 @@ func mirImprove() {
     mirChanged = prevChanged || mirChanged
     mirForwardSret()
     mirVerifyAfter("sret")
+    let copyPrev = mirChanged
+    mirChanged = false
+    mirCombineCopy()
+    if mirChanged {
+        mirDead()
+    }
+    mirChanged = copyPrev || mirChanged
+    mirVerifyAfter("copy_combine")
     mirOutlineCold()
     mirVerifyAfter("outline")
 }
@@ -2975,21 +2983,254 @@ func mirForwardSret() {
     }
 }
 
+// --- Field-by-field load/store coalescing into MCopy ---
+// Collapses strictly adjacent MStore runs that copy contiguous fields from one
+// base/index/scale into one base/index/scale (for example sret-forwarded
+// exprStoreGet: 6 scalar loads + 2 spills + 6 scalar stores -> 16B MCopy).
+func mirCopyRunOk(b: usize, first: usize, maxLen: usize) -> usize {
+    let op0 = insts[first].op
+    if op0 != MStore {
+        return 0
+    }
+    let dstBase = insts[first].a
+    let dstIdx = insts[first].b
+    let dstScale = insts[first].s
+    let v0 = insts[first].c
+    if v0 == 0 || insts[v0].op != MLoad || insts[v0].block != b {
+        return 0
+    }
+    let srcBase = insts[v0].a
+    let srcIdx = insts[v0].b
+    let srcScale = insts[v0].s
+    var dstMin = insts[first].n
+    var srcMin = insts[v0].n
+    var count: usize
+    var st = first
+    while st != 0 && insts[st].op == MStore && count < 16 {
+        if insts[st].a != dstBase || insts[st].b != dstIdx || insts[st].s != dstScale {
+            break
+        }
+        let v = insts[st].c
+        if v == 0 || insts[v].op != MLoad || insts[v].block != b {
+            break
+        }
+        if insts[v].a != srcBase || insts[v].b != srcIdx || insts[v].s != srcScale {
+            break
+        }
+        let w = mirBytes(insts[st].ty)
+        if w == 0 || w > 8 || mirBytes(insts[v].ty) != w {
+            break
+        }
+        if insts[st].n < dstMin {
+            dstMin = insts[st].n
+        }
+        if insts[v].n < srcMin {
+            srcMin = insts[v].n
+        }
+        count += 1
+        st = insts[st].next
+    }
+    if count < 2 {
+        return 0
+    }
+    // Check lockstep contiguous coverage with zero overlap and no gaps.
+    var mask: usize
+    var span: usize
+    var earliest = first
+    var cur = first
+    for idx in 0..count {
+        let v = insts[cur].c
+        let w = mirBytes(insts[cur].ty)
+        let dRel = insts[cur].n - dstMin
+        let sRel = insts[v].n - srcMin
+        if dRel != sRel || dRel + w > maxLen || dRel + w < dRel {
+            return 0
+        }
+        var byteBits: usize = 0 - 1
+        if w < 64 {
+            byteBits = (1 << w) - 1
+        }
+        let bits = byteBits << dRel
+        if (mask & bits) != 0 {
+            return 0
+        }
+        mask |= bits
+        if dRel + w > span {
+            span = dRel + w
+        }
+        if mirBlockPos(b, v) < mirBlockPos(b, earliest) {
+            earliest = v
+        }
+        cur = insts[cur].next
+    }
+    if span != 8 && span != 16 {
+        if !((span == 12 || span == 24 || span == 32) && dstBase != 0 && dstBase != srcBase && (insts[dstBase].op == MOut || insts[dstBase].op == MFrame)) {
+            return 0
+        }
+    }
+    var fullMask: usize = 0 - 1
+    if span < 64 {
+        fullMask = (1 << span) - 1
+    }
+    if mask != fullMask {
+        return 0
+    }
+    // Ensure every MLoad precedes first and no write sits between earliest and first.
+    if mirHasWriteBetween(insts[earliest].next, first) {
+        return 0
+    }
+    // Confirm all loads truly precede first (mirBlockPos strictly less).
+    let firstPos = mirBlockPos(b, first)
+    cur = first
+    for idx in 0..count {
+        if mirBlockPos(b, insts[cur].c) >= firstPos {
+            return 0
+        }
+        cur = insts[cur].next
+    }
+    return count
+}
+
+func mirCombineCopy() {
+    for k in 0..placed {
+        let b = mirOrder[k]
+        var i = blocks[b].first
+        while i != 0 {
+            let count = mirCopyRunOk(b, i, 32)
+            if count == 0 {
+                i = insts[i].next
+                continue
+            }
+            let dstBase = insts[i].a
+            let dstIdx = insts[i].b
+            let dstScale = insts[i].s
+            let v0 = insts[i].c
+            let srcBase = insts[v0].a
+            let srcIdx = insts[v0].b
+            let srcScale = insts[v0].s
+            var dstMin = insts[i].n
+            var srcMin = insts[v0].n
+            var span: usize
+            var cur = i
+            for idx in 0..count {
+                let v = insts[cur].c
+                if insts[cur].n < dstMin {
+                    dstMin = insts[cur].n
+                }
+                if insts[v].n < srcMin {
+                    srcMin = insts[v].n
+                }
+                cur = insts[cur].next
+            }
+            cur = i
+            for idx in 0..count {
+                let endOff = (insts[cur].n - dstMin) + mirBytes(insts[cur].ty)
+                if endOff > span {
+                    span = endOff
+                }
+                cur = insts[cur].next
+            }
+            let prev = insts[i].prev
+            var insAfter = prev
+            var dstAddr = dstBase
+            if dstIdx != 0 || dstScale != 0 || dstMin != 0 {
+                dstAddr = mirNew(MAddr, MirPtr)
+                insts[dstAddr].a = dstBase
+                insts[dstAddr].b = dstIdx
+                insts[dstAddr].s = dstScale
+                insts[dstAddr].n = dstMin
+                insts[dstAddr].at = insts[i].at
+                mirInsert(b, insAfter, dstAddr)
+                insAfter = dstAddr
+            }
+            var srcAddr = srcBase
+            if srcIdx != 0 || srcScale != 0 || srcMin != 0 {
+                srcAddr = mirNew(MAddr, MirPtr)
+                insts[srcAddr].a = srcBase
+                insts[srcAddr].b = srcIdx
+                insts[srcAddr].s = srcScale
+                insts[srcAddr].n = srcMin
+                insts[srcAddr].at = insts[i].at
+                mirInsert(b, insAfter, srcAddr)
+                insAfter = srcAddr
+            }
+            let cp = mirNew(MCopy, Void)
+            insts[cp].a = dstAddr
+            insts[cp].b = srcAddr
+            insts[cp].n = span
+            insts[cp].at = insts[i].at
+            mirInsert(b, insAfter, cp)
+            let after = cur
+            cur = i
+            for idx in 0..count {
+                let nxt = insts[cur].next
+                mirRemove(cur)
+                cur = nxt
+            }
+            mirChanged = true
+            i = after
+        }
+    }
+}
+
 // --- Cold-block outlining ---
-// Stably partition mirOrder so all non-entry trap blocks sit after hot blocks,
+// Stably partition mirOrder so all non-entry cold blocks sit after hot blocks,
 // keeping the entry block first and relative order preserved within each group.
+// Seeds: MTrap terminators and profile-proven zero-entry loops (blocks[b].cold),
+// closed backwards over MJump/MBranch blocks whose successors are all cold.
 func mirOutlineCold() {
     if placed <= 1 {
         mirColdCount = 0
         return
     }
-    var hot: usize
-    var cold: usize
     let entry = mirOrder[0]
     for k in 0..placed {
         let b = mirOrder[k]
+        blocks[b].seen = 0
+        if b == entry {
+            continue
+        }
         let end = blocks[b].last
-        if b != entry && end != 0 && insts[end].op == MTrap {
+        if (end != 0 && insts[end].op == MTrap) || blocks[b].cold {
+            blocks[b].seen = 1
+        }
+    }
+    var changed = true
+    var passes: usize
+    while changed && passes < placed {
+        changed = false
+        passes += 1
+        for k in 0..placed {
+            let b = mirOrder[k]
+            if b == entry || blocks[b].seen != 0 {
+                continue
+            }
+            let end = blocks[b].last
+            if end == 0 {
+                continue
+            }
+            let op = insts[end].op
+            if op == MJump {
+                let t = insts[end].n
+                if t != 0 && t <= blockCount && blocks[t].seen != 0 {
+                    blocks[b].seen = 1
+                    changed = true
+                }
+            } else if op == MBranch {
+                let y = insts[end].n
+                let n = insts[end].s
+                if y != 0 && y <= blockCount && n != 0 && n <= blockCount && blocks[y].seen != 0 && blocks[n].seen != 0 {
+                    blocks[b].seen = 1
+                    changed = true
+                }
+            }
+        }
+    }
+    var hot: usize
+    var cold: usize
+    for k in 0..placed {
+        let b = mirOrder[k]
+        if blocks[b].seen != 0 {
             mirStack[cold] = b
             cold += 1
         } else {
