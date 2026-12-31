@@ -227,6 +227,26 @@ The renderer tracks the camera and each instance transform. It rejects samples w
 
 Budget 24 extra bytes per pixel for two HDR history textures and a motion texture, about 84 MiB at 2560 × 1440, plus a copy of the instance transforms. These resources stay on the GPU.
 
+## Fade a particle against a solid surface
+
+A soft particle can fade as it approaches a wall. A ray through a cloud can stop at the nearest solid object. For either effect, let your `afterOpaque` shader sample the renderer's depth texture.
+
+```kuda
+config.overlayReadsDepth = true
+let r = scene3d.createScene3D(device, context, config)
+let entry = browser.Object.{ binding: 0, resource: r.depth }
+let group = device.createBindGroup(browser.Object.{ layout: pipeline.getBindGroupLayout(0), entries: [entry] })
+r.afterOpaque = |pass: browser.Value| {
+    pass.setPipeline(pipeline)
+    pass.setBindGroup(0, group)
+    pass.draw(3)
+}
+```
+
+Use a pipeline with one color target in `r.colorFormat`, depth format `depth24plus` and `depthWriteEnabled: false`. Bind `r.depth` as a `texture_depth_2d`. Read the current pixel with `textureLoad` at the fragment position. The value is projected depth. Convert both depths to camera space before measuring a gap in scene units. The [lighting check](../examples/browser_daylight/testdata/lighting/main.kd) draws a full-screen triangle and tests both the shader read and the hardware depth test.
+
+The option defaults to false. Enabling it puts the hook in a pass with read-only depth. With temporal filtering on, the hook reuses the existing overlay pass. The renderer keeps the same depth texture and color target in either case. Rebuild the bind group if you recreate the renderer.
+
 ## Smooth edges when the camera stops
 
 Try the [studio camera](../examples/browser_studio/main.kd). Drag to rotate it, then release. Watch the edge of the lens and the thin markings around it.
