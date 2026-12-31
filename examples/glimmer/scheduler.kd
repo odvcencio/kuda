@@ -24,6 +24,9 @@ struct Job {
     ready: u64,
     shared: usize,
     peak: usize,
+    lookup: bool,
+    drafted: usize,
+    accepted: usize,
     trace: ProgressTrace,
 }
 
@@ -87,6 +90,11 @@ func consume(i: usize, j: &mut Job, id: u32) uses /clock:ro, /net:rw, /io/stderr
             j.stopped = true
             finish(i, j)
             return
+        }
+        // Keep only the visible continuation adjacent to this prompt.
+        // The cache hit boundary stays at the end of the prompt.
+        if j.lookup {
+            sessions[i].ids[j.total + j.n - j.thought] = id
         }
         let part = word(id as usize)
         if part.len > answers[i].len - j.size {
@@ -166,6 +174,72 @@ func promptStep() uses /clock:ro, /net:rw, /gpu:rw, /io/stderr:wo {
     return
 }
 
+// Look for the longest recent match to the visible suffix. Never draft
+// across special tokens or beyond the caller's remaining decode budget.
+func draft(history: []u32, visible: usize, mut dst: []mut u32) -> usize {
+    if visible < 4 || history.len < visible || dst.len == 0 {
+        return 0
+    }
+    let end = history.len
+    var best = 3usize
+    var start = end
+    var k = end - 1
+    while k > best {
+        var matched = 0usize
+        while matched < visible && matched < k && matched < 8 && history[k - matched - 1] == history[end - matched - 1] {
+            matched += 1
+        }
+        if matched > best && history[k] < 200000 {
+            best = matched
+            start = k
+            if best == 8 || best == visible {
+                break
+            }
+        }
+        k -= 1
+    }
+    var n = 0usize
+    while n < dst.len && start + n < end && history[start + n] < 200000 {
+        dst[n] = history[start + n]
+        n += 1
+    }
+    return n
+}
+
+// Each row sees only earlier KV entries and itself. The last prediction
+// always advances the stream, even if the first guess was wrong.
+func verified(ids: []u32, actual: []u32) -> usize {
+    var n = 1usize
+    while n < ids.len && ids[n] == actual[n - 1] {
+        n += 1
+    }
+    return n
+}
+
+func propose(i: usize, mut ids: []mut u32) -> usize {
+    let j = &jobs[i]
+    if !j.lookup || j.thinking || j.n >= j.limit {
+        return 1
+    }
+    var width = j.limit - j.n
+    if width > ids.len {
+        width = ids.len
+    }
+    if width > tokens.len - j.pos {
+        width = tokens.len - j.pos
+    }
+    if width <= 1 {
+        return 1
+    }
+    let visible = j.n - j.thought
+    let history = sessions[i].ids[..j.total + visible]
+    let extra = draft(history, visible, ids[1..width])
+    for k in 0..extra {
+        positions[k + 1] = positions[0] + 1 + k as u32
+    }
+    return 1 + extra
+}
+
 func decodeStep() uses /clock:ro, /net:rw, /gpu:rw, /io/stderr:wo {
     var ids: [4]u32
     var indices: [4]usize
@@ -181,9 +255,29 @@ func decodeStep() uses /clock:ro, /net:rw, /gpu:rw, /io/stderr:wo {
     if count == 0 {
         return
     }
-    decodeRows = count
-    let result = forward(ids[..count], 0, true)
+    var width = count
+    if count == 1 {
+        width = propose(indices[0], ids[..])
+    }
+    decodeRows = width
+    let result = forward(ids[..width], 0, true)
     decodeRows = 0
+    if width > count && result < 202048 {
+        let i = indices[0]
+        let advance = verified(ids[..width], predictions[..width])
+        jobs[i].drafted += width - 1
+        jobs[i].accepted += advance - 1
+        // Ignore the rejected suffix. The next graph overwrites it
+        // before causal attention can read any of those positions.
+        for k in 0..advance {
+            jobs[i].pos += 1
+            consume(i, &mut jobs[i], predictions[k])
+            if !busy[i] {
+                break
+            }
+        }
+        return
+    }
     for k in 0..count {
         let i = indices[k]
         if result >= 202048 {

@@ -81,16 +81,26 @@ The scheduler alternates one prompt tile with a decode step shared by
 all ready workers. Each worker pins its own attention cache until it
 finishes, even if another request uses the same key. Two, three and four
 workers use specialized Metal kernels that unpack weights once per row
-pair and accumulate each worker's result separately. A lone worker uses
-the single-vector kernel. The server reports the largest decode batch
+pair and accumulate each worker's result separately. The server reports
+the largest worker batch
 in `timings.peak_batch` and the number of steps shared with another
 request in `timings.batched_steps`. Phase times include other work
 scheduled during that phase.
 
+When only one worker has an answer ready to decode, Glimmer looks for
+a repeated sequence of at least four tokens in the prompt or the answer
+so far. It can check up to three proposed tokens in one pass. It keeps
+only the prefix that matches its own greedy predictions and emits the
+model's prediction at the first mismatch. This can speed up copying and
+repetitive code. It does not apply to reasoning or multiple ready workers.
+Set `"prompt_lookup": false` to disable it. Compare `timings.draft_tokens`
+and `timings.accepted_tokens` to check whether lookup helps your workload.
+Drafts do not count as extra workers or increase the completion limit.
+
 The Metal backend multiplies up to 64 prompt positions in one dispatch per
 projection. Two sets of four SIMD groups share each weight tile. For up
 to 32 positions, only the first set runs. Single-token projections share
-activation loads across four weight rows. Run `dist/kuda test examples/glimmer`
+activation loads across two weight rows. Run `dist/kuda test examples/glimmer`
 to check batch dimensions, cache eviction and model input validation
 without loading weights.
 
