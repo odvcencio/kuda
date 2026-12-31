@@ -17,6 +17,15 @@ func main() uses /io/stdout:wo {
 }
 ```
 
+### Standard library completeness vs. layered dependencies
+
+One self-hosted pure-Kuda binary bundles the compiler, formatter, strict linter, test runner, formal verifier, LSP/MCP servers, and **58 embedded `std.*` modules** (listed in `kudac/standalone/native.libs`), plus compiler-linked `std.text`, `std.sort`, and `std.crypto`. Most CLI tools, network services, cryptographic protocols, data-format parsers, CGI renderers, native windows, and sandboxed workers need **zero external dependencies**.
+
+Pull in an external package only when it adds a substantial architectural layer above `std.*`:
+
+- **[Shimu](https://github.com/odvcencio/shimu)** (`github.com/odvcencio/shimu`): Full-stack web and 3D application framework built on Kuda — `shimu split` 7-artifact SMT-verified reactive `.kdm` components (`@query`, `@derive`, `@action`, `@live`, `@optimistic`), file routing, chunked SSR, CSRF/OAuth actions, KDB v1 binary DOM patches + `optimistic.js` (2,501 B), reactive DAG + DeltaDB CMS/PGWire group-commit, WebGPU CGI viewport chrome (`web/cgi`), W3C HTML-in-3D-Canvas (`web/canvas_html`, 8,126 B), HTTP/2 + ALPN + PQ mesh hub, `shimu verify --app`/`plan`/`release`/`replay`, and shared game systems.
+- **[DeltaDB](https://github.com/odvcencio/deltadb)** (`github.com/odvcencio/deltadb`): Multimodel persistent and distributed state engine (SQL, KV, vector, full-text, and Raft consensus).
+
 ---
 
 ## 1. Projects and `kuda.toml`
@@ -83,14 +92,15 @@ Write each value on one line. A list over several lines stops the build with `KD
 | `/proc` | `exec`, `ctl` |
 | `/proc/fork` | `ctl` |
 | `/gpu` | `rw`, `ctl` |
+| `/window` | `rw`, `ctl` |
 | `/unsafe`, `/unsafe/raw`, `/unsafe/ffi`, `/unsafe/mmio`, `/unsafe/asm` | without a mode, or with the usual one |
 
-- **Any other entry allows nothing, and there is no message.** Examples are `/window:rw`, `/fs:ctl` and `/fs/data:ro`. A program that declares one of these builds only without `allow`.
-- `rw` covers `ro`, and for `/net` also `wo` and `stat`. `/net` covers `/net/tcp` and `/net/udp`. `/proc:ctl` covers `/proc:exec` and `/proc/fork:ctl`. `/gpu:ctl` covers `/gpu:rw`.
+- **Any other entry allows nothing, and there is no message.** Examples are `/fs:ctl` and `/fs/data:ro`. A program that declares one of these builds only without `allow`.
+- `rw` covers `ro`, and for `/net` also `wo` and `stat`. `/net` covers `/net/tcp` and `/net/udp`. `/proc:ctl` covers `/proc:exec` and `/proc/fork:ctl`. `/gpu:ctl` covers `/gpu:rw`. `/window:rw` and `/window:ctl` map to the window capability bit in `kudac/pkg.kd`.
 - Only the manifest of the project that you build counts. The `allow` row of a dependency does not limit that dependency.
 - `caps` on a dependency limits what that dependency declares, and `pure = true` allows it to declare nothing. More than that stops the build with `KD4305`.
 
-These checks compare `uses` rows. The compiler makes sure that the row of `main` is complete, also for what the libraries do, so `allow` holds for the whole program. The row of another function can miss an entry. A dependency with `pure = true` that reads the clock in a function without a row still builds, and only the row of `main` shows `/clock:ro`. [`SPEC.md`](SPEC.md#41-paths-and-modes) has the rules for rows.
+These checks compare `uses` rows across the project and all transitively imported packages. When you run `kuda check kuda.toml` on a project without `kuda.lock`, the CLI also checks its source directory (`src/` or the manifest directory) so transitive `KD4202` errors are caught consistently. The compiler makes sure that the row of `main` is complete, also for what the libraries do, so `allow` holds for the whole program. The row of another function can miss an entry. A dependency with `pure = true` that reads the clock in a function without a row still builds, and only the row of `main` shows `/clock:ro`. [`SPEC.md`](SPEC.md#41-paths-and-modes) has the rules for rows.
 
 To enforce limits on the running program, use [`kuda build --seal`](../kudac/standalone/README.md#seal-a-program) or [`kuda cell-run`](../kudac/standalone/README.md#run-a-sealed-program-in-a-sandbox).
 
@@ -151,7 +161,7 @@ kuda audit             # the same, and check capabilities and versions
 
 Keep the file with your sources. When it is there, `kuda check` and `kuda build` refuse a source that changed (`KD5010`). Run `kuda lock` again after a change that you want.
 
-`kuda test` reads the `*_test.kd` files without the lock, so you can change a test and run it. A `build`, `run` or `check` that names such a file, for example `kuda build -o e2e tests/e2e_test.kd`, compares it with the lock like any other source. v0.20.0 refuses a lock that lists tests, so everyone who builds the project needs a newer compiler. The [compiler manual](../kudac/standalone/README.md#write-and-check-a-lockfile) has the details.
+`kuda test` reads the `*_test.kd` files without the lock, so you can change a test and run it. A `build`, `run` or `check` that names such a file, for example `kuda build -o e2e tests/e2e_test.kd`, compares it with the lock like any other source. Use a current compiler (older pre-v0.21 builds reject locks that list tests). The [compiler manual](../kudac/standalone/README.md#write-and-check-a-lockfile) has the details.
 
 ### Private modules
 
@@ -217,6 +227,8 @@ The [compiler manual](../kudac/standalone/README.md#fetch-a-module) describes `k
 | `std.plan9` | read and write the messages of 9P2000.L, a protocol for files over a network, with `Tstatfs`, `Tlcreate`, `Tmkdir` and `Tunlinkat` (incl. `P9_DOTL_CREAT`); keep a table of open files; serve a folder of the host, read only if you ask (`ExportDirHandleFrame`, which refuses symbolic links with `P9_ELOOP` on the root leaf and every relative component and filters them from `TREADDIR`); talk to a server over TCP or a Unix socket; check the seal of a program file (incl. `Factotum`) | `VerifyElfSeal(path: str, mut manifest_out: []mut u8, mut out_len: &mut usize) -> !SealInfo uses /fs:ro`, `ExportDirHandleFrame(root_dir: str, read_only: bool, st: &mut ExportDirState, req: []u8, mut resp: []mut u8) -> !usize uses /fs:rw` |
 | `std.factotum` | keep up to 32 secret keys in memory (`Vault`) with 4-version Transit rotation/rewrap, HMAC-SHA256, ChaCha20-Poly1305 AEAD, keyless ECDSA P-256 signing (`KEY_P256`, `VaultSignP256`, `/sign-p256/<name>`, `ClientSignP256`), metadata-only JSON, scrub and wipe; Shamir Secret Sharing over GF(256) (`ShamirSplit`, `ShamirSplitRand`, `ShamirCombine`, hex codecs); MEK wrapping and encrypted-at-rest storage (`WrapKey`, `UnwrapKey`, `EncryptSecretAtRest`, `DecryptSecretAtRest`); serve the keys as 9P2000.L files (`HandleFrame`, `HandleFrameScoped` with `PolicyScope`, `ServeConn`); a client that needs only `/factotum:ctl` and `/clock:ro` (`ClientDialUnix`) | `VaultSignP256(v: &Vault, name: str, digest32: []u8, mut der_sig_out: []mut u8) -> !usize`, `ClientSignP256(c: &mut Client, name: str, digest32: []u8, mut der_sig_out: []mut u8, timeout_ms: u32) -> !usize uses /factotum:ctl, /clock:ro`, `ShamirSplit(secret: []u8, total: u8, threshold: u8, entropy: []u8, mut shares_out: []mut u8) -> !usize`, `VaultTransitRewrap(v: &Vault, name: str, new_nonce12: []u8, aad: []u8, old_token: []u8, mut new_token: []mut u8) -> !usize`, `HandleFrameScoped(v: &mut Vault, st: &mut ServerState, scope: &PolicyScope, now_ms: i64, req: []u8, mut resp: []mut u8) -> !usize`, `ClientDialUnix(sock_path: str, timeout_ms: u32) -> !Client uses /factotum:ctl, /clock:ro` |
 | `std.task` | check KDT1 and KDJ1 frames; add up numbers in a fixed tree order | `Crc32c(data: []u8) -> u32` |
+| `std.cell` | supervise Linux sealed ELF workers and pinned macOS/Windows workers over framed pipes; Linux shared memory helpers | `Spawn(cfg: CellConfig) -> CellHandle ! CellErr uses /fs:ro, /proc:exec`, `SpawnPinned(cfg: CellConfig, image: []u8) -> CellHandle ! CellErr uses /fs:ro, /proc:exec`, `VerifySeal`, `Probe`, `ShmCreate`, `ShmAttach` |
+| `std.window` | thin cross-platform native window surface (static X11 wire-protocol runtime on Linux with zero CGo/`dlopen`, Win32 GDI on Windows; XRGB8888 top-down buffers) | `Open(title: str, width: usize, height: usize, visible: bool) -> Window ! WindowErr uses /window:rw`, `PackRgb(r: u8, g: u8, b: u8) -> u32` |
 
 ### Network
 
@@ -275,7 +287,14 @@ For RFC 7301 ALPN with `std.tls`:
 
 | Module | Use it to | One call |
 |---|---|---|
+| `std.color` | CIE 1931 2° colorimetry, color-space matrices, hero-wavelength spectral transport, Abbe-Cauchy dispersion, and ACES 2.0-style output transform with 3D LUT baking | `XyzToACEScg(xyz: [3]f64) -> [3]f64` |
+| `std.gpu` | GPU buffer alignment/layout, fixed-capacity resource lease tracker, N-slot frame ring, cache headers, deterministic host simulator, and coarse KFG4 frame-graph packets | `Kfg4Encode(g: &Kfg4Graph, data: []u8, mut outWords: []mut u32) -> Kfg4EncodeResult` |
+| `std.imageqa` | perceptual rendering QA: exact CIEDE2000, 11×11 Gaussian SSIM, high-pass contrast ratio, worst-tile localization, and luma percentile stats | `ComputeSSIM(refRgb: []f32, candRgb: []f32, width: usize, height: usize) -> f64` |
+| `std.render` | shared-material OpenPBR + 4-hero spectral CPU/GPU path tracer, TLAS+BLAS instancing with motion blur, volumetric tracking, SSS, path guiding, A-Trous denoising, and multi-part OpenEXR 2.0+ export | `DefaultCgiConfig(width: usize, height: usize, spp: u32) -> CgiConfig` |
 | `std.scene` | describe objects once and place them by reference | `Resolve(layers: []Layer, path: str) -> Result` |
+| `std.stage` | layered non-destructive USD-style scene stage, `--set` override engine, rational frame clock, quaternion math, and time-sample tracks | `AttrFloat(v: f64, domain: ParamDomain) -> AttrValue` |
+| `std.studio` | programmable studio look-dev session, A/B render QA comparison, JSON take persistence, and 6-tool JSON-RPC 2.0 MCP bridge | `StudioMcpHandle(sess: &mut StudioSession, reqJson: []u8, mut respBuf: []mut u8) -> i64 uses /fs:rw` |
+| `std.usda` | zero-allocation OpenUSD ASCII (`#usda 1.0`) subset import and export for `std.stage` | `UsdaImportLayer(src: []u8, layerId: str, mut outMeta: &mut UsdaMeta, mut outLayer: &mut stage.StageLayer, mut buf: &mut UsdaLayerBuf, mut strBuf: []mut u8) -> void ! UsdaErr` |
 | `std.selena` | compile shaders to WGSL and Metal; build and measure shapes | `CompileShader(source: str, material: str, result: &mut ShaderOutput) -> bool` |
 | [`std.mtlx`](#export-a-textured-openpbr-material) | read constant OpenPBR parameters and write constant or textured MaterialX surfaces | `MtlxExportOpenPBRTextures(name, label, &surface, &maps, out)` |
 | `std.scene3d` | write the data of 3D scenes and frames | `SceneEncodeFrameV2(mut state: []mut u8, packet: []u8, mut b: []mut u8) -> u32` |
@@ -283,7 +302,7 @@ For RFC 7301 ALPN with `std.tls`:
 | `std.media` | sound codecs, bit readers, PCM mixing and pixel helpers | `ReadBits(data: []u8, start_bit: usize, n: usize) -> u32` |
 | `std.sci` | tensor indexes, signal processing, statistics, dual numbers, outward-rounded intervals, strided views, reverse-mode AD tape, and TurboQuant primitives (2/3/4-bit packing, FWHT, QJL sign dot, ADC LUT) | `Pack4bit(indices: []u8, mut dst: []mut u8) -> usize` |
 
-`x.browser` exists only in a build with `--target=browser`. `browser.Global()` gives such a program the objects of the page. `kuda api web` has an example.
+In `--target=browser` builds, the compiler also bundles browser-specific modules (`std.scene`, `std.scene3d`, `std.camera`, `std.render`, `std.water`, and `std.openpbr`) from `stdlib/browser/`. `x.browser` exists only in `--target=browser` builds; `browser.Global()` gives such a program the objects of the page. `kuda api web` has an example.
 
 ---
 
@@ -954,7 +973,7 @@ func main() -> i32 {
         keyframes.Point.{ Frame: 0, Value: 0 },
         keyframes.Point.{ Frame: 48000, Value: 100 },
     ]
-    var cursor: usize = 0
+    var cursor: usize
     if !keyframes.Valid(points) {
         return 1
     }
