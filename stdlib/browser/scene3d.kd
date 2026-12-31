@@ -198,6 +198,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     if s.probe {
         effect += "\n" + reflectionProbe()
     }
+    if s.temporal {
+        effect += "\n" + velocityShader()
+    }
     let lit = d.createShaderModule(browser.Object.{ code: declarations(s) + lighting(s.specular, s.mirror, s.pbr, s.hdr, s.probe) + effect })
     let lists = s.drawLists
     let ranges = browser.Object.{  }
@@ -222,6 +225,11 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     s.casters = bind(s, s.caster, [buf(0, s.frame), buf(3, s.world)])
     let vertex = browser.Object.{ module: lit, entryPoint: "surface", buffers: streams }
     let fragment = browser.Object.{ module: lit, entryPoint: "shade", targets: [browser.Object.{ format: s.colorFormat }] }
+    if s.temporal {
+        vertex.entryPoint = "track"
+        fragment.entryPoint = "trackedShade"
+        fragment.targets.push(browser.Object.{ format: "rgba16float" })
+    }
     if s.mirror {
         fragment.constants = browser.Object.{ planeY: s.mirror.height }
         if s.mirror.water {
@@ -239,8 +247,13 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     var test = depth
     if s.prepass {
         let blank = browser.Object.{ module: lit, entryPoint: "prime", targets: [browser.Object.{ format: s.colorFormat, writeMask: 0 }] }
+        let bindings = [buf(0, s.frame), buf(3, s.world)]
+        if s.temporal {
+            blank.targets.push(browser.Object.{ format: "rgba16float", writeMask: 0 })
+            temporalInputs(s, bindings)
+        }
         s.prime = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, fragment: blank, depthStencil: depth })
-        s.priming = bind(s, s.prime, [buf(0, s.frame), buf(3, s.world)])
+        s.priming = bind(s, s.prime, bindings)
         test = browser.Object.{ format: "depth24plus", depthCompare: "equal", depthWriteEnabled: false }
     }
     s.pipeline = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, fragment: fragment, depthStencil: test })
@@ -301,6 +314,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     }
     if s.probe {
         probePipelines(s, lit, streams, base, depth)
+    }
+    if s.temporal {
+        temporalInputs(s, base)
     }
     s.group = bind(s, s.pipeline, base)
 }
@@ -412,6 +428,9 @@ func geometry(s: browser.Value, config: browser.Value) {
                 require(env.Number.isInteger(joint) && joint >= 0 && joint < config.jointCount, "invalid pose index")
                 refs[p + 30] = joint
             }
+            if item.motionExtent {
+                refs[p + 31] = 1
+            }
             if captured && item.reflect != false && (s.probe.dynamic || (!item.motionExtent && refs[p + 30] == 0)) {
                 captured[nCapture] = index
                 nCapture += 1
@@ -425,7 +444,12 @@ func geometry(s: browser.Value, config: browser.Value) {
     }
     s.n = n
     s.source = send(s, source, u.STORAGE)
-    s.world = allocate(s, 96 * n, u.STORAGE)
+    let use = if config.film && config.film.temporal {
+        u.STORAGE + u.COPY_SRC
+    } else {
+        u.STORAGE
+    }
+    s.world = allocate(s, 96 * n, use)
     drawBuffers(s, config)
 }
 
@@ -557,11 +581,16 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
         s.caustics = config.caustics ?? false
         s.haze = setting(config.haze ?? 0, 0, 1)
         s.volume = s.caustics || s.haze > 0
+        if s.hdr {
+            s.radiance = texture(s, [s.width, s.height], s.colorFormat, t.RENDER_ATTACHMENT + t.TEXTURE_BINDING).createView()
+            if config.film.temporal {
+                setupTemporal(s, config.film.temporal)
+            }
+        }
         pipelines(s, atlas)
         s.commands = browser.Object.{  }
         if s.hdr {
-            s.radiance = texture(s, [s.width, s.height], s.colorFormat, t.RENDER_ATTACHMENT + t.TEXTURE_BINDING).createView()
-            s.film = createFilm(browser.Object.{ device: device, owned: s.owned, width: s.width, height: s.height, format: s.format, color: s.radiance, depth: s.depth, options: config.film })
+            s.film = createFilm(browser.Object.{ device: device, owned: s.owned, width: s.width, height: s.height, format: s.format, color: s.radiance, depth: s.depth, options: config.film, temporal: s.temporal })
         } else if config.postprocess {
             postSetup(s)
         }
@@ -595,6 +624,9 @@ func project(s: browser.Value, enc: browser.Value, kind: str) {
             surface = s.context.getCurrentTexture().createView()
         }
         targets.push(browser.Object.{ view: surface, loadOp: "clear", storeOp: "store", clearValue: s.sky })
+        if s.temporal {
+            targets.push(browser.Object.{ view: s.temporal.velocity, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 0] })
+        }
     }
     let z = browser.Object.{ view: view, depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 1 }
     let pass = enc.beginRenderPass(browser.Object.{ label: kind, colorAttachments: targets, depthStencilAttachment: z })
@@ -615,6 +647,9 @@ func project(s: browser.Value, enc: browser.Value, kind: str) {
         let colors = []
         if kind == "scene" {
             colors.push(s.colorFormat)
+            if s.temporal {
+                colors.push("rgba16float")
+            }
         } else if kind == "reflection" {
             colors.push(if s.hdr {
                 "rgba16float"
@@ -657,10 +692,19 @@ func project(s: browser.Value, enc: browser.Value, kind: str) {
         s.commands[kind] = [record.finish()]
     }
     pass.executeBundles(s.commands[kind])
-    if kind == "scene" && s.afterOpaque {
+    if kind == "scene" && s.afterOpaque && !s.temporal {
         s.afterOpaque(pass)
     }
     pass.end()
+    // A caller's existing sky and particle pipelines write one target.
+    // Preserve that contract when the opaque pass writes velocities.
+    if kind == "scene" && s.afterOpaque && s.temporal {
+        let dst = browser.Object.{ view: s.radiance, loadOp: "load", storeOp: "store" }
+        z.depthLoadOp = "load"
+        let overlay = enc.beginRenderPass(browser.Object.{ label: "overlay", colorAttachments: [dst], depthStencilAttachment: z })
+        s.afterOpaque(overlay)
+        overlay.end()
+    }
 }
 
 @export("renderScene3D")
@@ -680,6 +724,9 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
         s.sky = [frame[56], frame[57], frame[58], 1]
     }
     let d = s.device
+    if s.temporal {
+        beginTemporal(s, frame)
+    }
     d.queue.writeBuffer(s.frame, 0, frame)
     d.queue.writeBuffer(s.poses, 0, poses)
     if lights.length > 0 {
@@ -716,6 +763,9 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
         project(s, enc, "reflection")
     }
     project(s, enc, "scene")
+    if s.temporal {
+        resolveTemporal(s, enc)
+    }
     if s.hdr {
         renderFilm(s.film, enc, s.context.getCurrentTexture().createView(), frame.subarray(16, 32))
     } else if s.post {
@@ -998,7 +1048,8 @@ func lighting(specular: bool, mirror: browser.Value, pbr: bool, hdr: bool, probe
     code += "}\n"
     code += "@vertex fn surface(v: Vertex) -> Varying " + open + " return transform(v); }\n"
     code += "@fragment fn prime() " + open + " }\n"
-    code += "@fragment fn shade(v: Varying) -> @location(0) vec4f " + open + "\n"
+    code += "@fragment fn shade(v: Varying) -> @location(0) vec4f " + open + " return surfaceLight(v); }\n"
+    code += "fn surfaceLight(v: Varying) -> vec4f " + open + "\n"
     code += "    let texel = textureSample(atlas,repeatUV,v.uv,i32(v.mat.x));\n"
     code += "    let albedo = texel.rgb * v.tint.rgb;\n"
     if pbr {
@@ -1314,6 +1365,232 @@ func postSetup(s: browser.Value) {
     let read = bind(s, downsample, src)
     let join = bind(s, finish, [src[0], src[1], entry(2, glow), entry(3, s.depth), buf(4, s.frame)])
     s.post = browser.Object.{ color: color, glow: glow, first: downsample, last: finish, read: read, join: join }
+}
+
+func temporalInputs(s: browser.Value, entries: browser.Value) {
+    entries.push(buf(19, s.temporal.previous), buf(20, s.temporal.uniform), buf(21, s.source))
+}
+
+// One stable velocity target and two alternating, scene-linear history
+// textures. The alpha channel stores view depth in metres for disocclusion.
+func setupTemporal(s: browser.Value, opts: browser.Value) {
+    let env = browser.Global()
+    let u = env.GPUBufferUsage
+    let t = env.GPUTextureUsage
+    let usage = t.TEXTURE_BINDING + t.RENDER_ATTACHMENT
+    let dims = [s.width, s.height]
+    let weight = setting(opts.weight ?? 0.88, 0, 0.97)
+    let shutter = setting(opts.shutter ?? 0, 0, 1)
+    let spread = setting(opts.spread ?? 1, 0, 1)
+    let h = browser.Object.{ weight: weight, shutter: shutter, phase: 0, valid: false, slot: 0, frames: [], groups: [] }
+    h.previous = allocate(s, s.world.size, u.STORAGE + u.COPY_DST)
+    h.uniform = allocate(s, 160, u.UNIFORM + u.COPY_DST)
+    h.values = browser.New(env.Float32Array, 40)
+    h.values.set([s.width, s.height, 1 / s.width, 1 / s.height], 36)
+    // A centered eight-sample sequence. Each pair of columns covers
+    // the entire pixel with no net offset over a complete cycle.
+    h.jitter = browser.New(env.Float32Array, [-7, 1, 1, -5, 5, 7, -3, -1, 7, -3, -1, 5, -5, -7, 3, 3])
+    for i in 0..16 {
+        h.jitter[i] *= spread / 16
+    }
+    h.velocity = texture(s, dims, "rgba16float", usage).createView()
+    for i in 0..2 {
+        h.frames.push(texture(s, dims, "rgba16float", usage).createView())
+    }
+    let module = s.device.createShaderModule(browser.Object.{ label: "Temporal resolve", code: temporalShader() })
+    let sampler = s.device.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear" })
+    h.resolve = quadPipe(s.device, module, "resolve", "rgba16float")
+    for i in 0..2 {
+        h.groups.push(bind(s, h.resolve, [entry(0, s.radiance), entry(1, h.velocity), entry(2, h.frames[1 - i]), entry(3, sampler), buf(4, h.uniform)]))
+    }
+    s.temporal = h
+}
+
+// Call before a cut, a seek or any discontinuous change to the scene.
+// The next draw does not blend or blur against an unrelated frame.
+@export("resetHistory")
+func resetHistory(s: browser.Value) {
+    if s.temporal {
+        s.temporal.valid = false
+        s.temporal.phase = 0
+    }
+}
+
+func beginTemporal(s: browser.Value, frame: browser.Value) {
+    let h = s.temporal
+    let v = h.values
+    if h.valid {
+        v[32] = h.jitter[2 * h.phase]
+        v[33] = h.jitter[2 * h.phase + 1]
+        v[34] = h.weight
+        v[35] = h.shutter
+        h.phase = (h.phase + 1) % 8
+    } else {
+        // Start each shot with a centered, unblurred sample.
+        v.fill(0, 32, 36)
+    }
+    s.device.queue.writeBuffer(h.uniform, 0, v)
+    v.set(frame.subarray(0, 32))
+}
+
+func resolveTemporal(s: browser.Value, enc: browser.Value) {
+    let h = s.temporal
+    let i = h.slot
+    enc.copyBufferToBuffer(s.world, 0, h.previous, 0, s.world.size)
+    fullscreen(enc, "temporal", h.resolve, h.groups[i], h.frames[i])
+    s.film.read = h.reads[i]
+    s.film.combine = h.combines[i]
+    h.slot = 1 - i
+    h.valid = true
+}
+
+func historyStruct() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "struct History " + open + "\n"
+    code += "    view: mat4x4f, projection: mat4x4f,\n"
+    code += "    // Jitter (in pixels), history weight, blur fraction.\n"
+    code += "    sample: vec4f,\n"
+    code += "    // Target size and its reciprocal.\n"
+    code += "    size: vec4f,\n"
+    code += "}\n"
+    return code
+}
+
+func velocityShader() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = historyStruct()
+    code += "@group(0) @binding(19) var<storage,read> prior: array<Row>;\n"
+    code += "@group(0) @binding(20) var<uniform> history: History;\n"
+    code += "@group(0) @binding(21) var<storage,read> sources: array<u32>;\n"
+    code += "struct Motion " + open + "\n"
+    code += "    @builtin(position) clip: vec4f, @location(0) pos: vec3f,\n"
+    code += "    @location(1) normal: vec3f, @location(2) uv: vec2f,\n"
+    code += "    @location(3) @interpolate(flat) tint: vec4f,\n"
+    code += "    @location(4) @interpolate(flat) mat: vec2f,\n"
+    code += "    @location(5) previous: vec4f,\n"
+    code += "}\n"
+    code += "@vertex fn track(v: Vertex) -> Motion " + open + "\n"
+    code += "    let basic = transform(v);\n"
+    code += "    let old = history.view * prior[v.id].model * vec4f(v.pos,1);\n"
+    code += "    let prev = history.projection * old;\n"
+    code += "    // A changing vertex stream has no previous local position.\n"
+    code += "    let dynamic = sources[32u*v.id+31u] != 0u;\n"
+    code += "    let depth = select(abs(old.z),-1.0,dynamic || prev.w<=1e-6);\n"
+    code += "    let shift = history.sample.xy * history.size.zw * vec2f(2,-2);\n"
+    code += "    let clip = basic.clip + vec4f(shift*basic.clip.w,0,0);\n"
+    code += "    return Motion(clip,basic.pos,basic.normal,basic.uv,basic.tint,basic.mat,vec4f(prev.xy,depth,prev.w));\n"
+    code += "}\n"
+    code += "struct Tracked " + open + "\n"
+    code += "    @location(0) color: vec4f, @location(1) motion: vec4f,\n"
+    code += "}\n"
+    code += "@fragment fn trackedShade(v: Varying, @location(5) old: vec4f) -> Tracked " + open + "\n"
+    code += "    let prev = (old.xy/max(old.w,1e-6)*vec2f(0.5,-0.5)+0.5)*history.size.xy;\n"
+    code += "    // Remove subpixel jitter from the current sample before measuring\n"
+    code += "    // displacement. A static surface then has zero velocity.\n"
+    code += "    let delta = prev - (v.clip.xy - history.sample.xy);\n"
+    code += "    let z = abs((f.view*vec4f(v.pos,1.0)).z);\n"
+    code += "    let flow = clamp(vec4f(delta,old.z,z),vec4f(-65504),vec4f(65504));\n"
+    code += "    return Tracked(surfaceLight(v),flow);\n"
+    code += "}\n"
+    return code
+}
+
+func temporalShader() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = historyStruct()
+    code += "@group(0) @binding(0) var raw: texture_2d<f32>;\n"
+    code += "@group(0) @binding(1) var flow: texture_2d<f32>;\n"
+    code += "@group(0) @binding(2) var last: texture_2d<f32>;\n"
+    code += "@group(0) @binding(3) var linear: sampler;\n"
+    code += "@group(0) @binding(4) var<uniform> history: History;\n"
+    code += "\n"
+    code += "@vertex fn triangle(@builtin(vertex_index) i:u32) -> @builtin(position) vec4f " + open + "\n"
+    code += "    let corner = vec2f(f32(i&1u),f32(i>>1u));\n"
+    code += "    return vec4f(corner*4.0-1.0,0,1);\n"
+    code += "}\n"
+    code += "\n"
+    code += "// Clip color in a bounded luminance/chroma space. One bright texel must\n"
+    code += "// not make the entire box accept an unrelated reflection.\n"
+    code += "fn compact(rgb:vec3f) -> vec3f " + open + "\n"
+    code += "    let c = clamp(rgb,vec3f(0),vec3f(4096));\n"
+    code += "    let y = dot(c,vec3f(0.25,0.5,0.25));\n"
+    code += "    return vec3f(y,0.5*(c.x-c.z),c.y-y)/(1.0+y);\n"
+    code += "}\n"
+    code += "fn expand(t:vec3f) -> vec3f " + open + "\n"
+    code += "    let rgb = vec3f(t.x+t.y-t.z,t.x+t.z,t.x-t.y-t.z);\n"
+    code += "    return max(rgb,vec3f(0))/max(1.0-t.x,1.0/4097.0);\n"
+    code += "}\n"
+    code += "\n"
+    code += "@fragment fn resolve(@builtin(position) p:vec4f) -> @location(0) vec4f " + open + "\n"
+    code += "    let at = vec2i(p.xy);\n"
+    code += "    let signal = textureLoad(raw,at,0).xyz;\n"
+    code += "    let v = textureLoad(flow,at,0);\n"
+    code += "    let current = vec4f(signal,v.w);\n"
+    code += "    let old = p.xy + v.xy;\n"
+    code += "    if (history.sample.z==0.0 || v.z<=0.0 || v.w<=0.0 ||\n"
+    code += "        any(old<vec2f(0.5)) || any(old>history.size.xy-0.5)) " + open + " return current; }\n"
+    code += "    let previous = textureSampleLevel(last,linear,old*history.size.zw,0.0);\n"
+    code += "    let err = abs(previous.a-v.z)/max(v.z,0.2);\n"
+    code += "    if (err>=0.03 || previous.a<=0.0) " + open + " return current; }\n"
+    code += "\n"
+    code += "    let center = compact(signal);\n"
+    code += "    var low = center;\n"
+    code += "    var high = center;\n"
+    code += "    var sum = vec3f(0);\n"
+    code += "    var square = vec3f(0);\n"
+    code += "    let limit = vec2i(history.size.xy)-1;\n"
+    code += "    for (var y=-1; y<=1; y++) " + open + "\n"
+    code += "        for (var x=-1; x<=1; x++) " + open + "\n"
+    code += "            let q = clamp(at+vec2i(x,y),vec2i(0),limit);\n"
+    code += "            let tap = compact(textureLoad(raw,q,0).xyz);\n"
+    code += "            low = min(low,tap);\n"
+    code += "            high = max(high,tap);\n"
+    code += "            sum += tap;\n"
+    code += "            square += tap*tap;\n"
+    code += "        }\n"
+    code += "    }\n"
+    code += "    let mean = sum*(1.0/9.0);\n"
+    code += "    let width = 1.4*sqrt(max(square*(1.0/9.0)-mean*mean,vec3f(0)));\n"
+    code += "    // Keep the current sample in the interval, including isolated highlights.\n"
+    code += "    let a = min(center,max(low,mean-width));\n"
+    code += "    let b = max(center,min(high,mean+width));\n"
+    code += "    let prior = compact(previous.rgb);\n"
+    code += "    let clipped = clamp(prior,a,b);\n"
+    code += "    let change = abs(clipped.x-prior.x);\n"
+    code += "    let occlusion = 1.0-smoothstep(0.004,0.03,err);\n"
+    code += "    let trust = (1.0-0.84*smoothstep(0.015,0.14,change))*occlusion;\n"
+    code += "    let weight = history.sample.z*trust*(1.0-0.48*smoothstep(3.0,40.0,length(v.xy)));\n"
+    code += "    return vec4f(expand(mix(center,clipped,weight)),v.w);\n"
+    code += "}\n"
+    return code
+}
+
+func shutterShader() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = historyStruct()
+    code += "@group(0) @binding(6) var velocity: texture_2d<f32>;\n"
+    code += "@group(0) @binding(7) var<uniform> history: History;\n"
+    code += "// Integrate a centered exposure along motion in screen space. Never\n"
+    code += "// feed exposure blur into the next temporal resolve.\n"
+    code += "fn shutter(p:Cover,still:vec3f,px:vec2f) -> vec3f " + open + "\n"
+    code += "    let v = textureLoad(velocity,vec2i(p.p.xy),0);\n"
+    code += "    let travel = history.sample.w*length(v.xy);\n"
+    code += "    if (travel < 0.75 || v.z<=0.0 || v.w<=0.0) " + open + " return still; }\n"
+    code += "    let line = v.xy*px*history.sample.w*min(1.0,32.0/travel);\n"
+    code += "    var total = still;\n"
+    code += "    var count = 1.0;\n"
+    code += "    for(var i=-3; i<=3; i++)" + open + "\n"
+    code += "        if(i==0) " + open + " continue; }\n"
+    code += "        let q = p.uv+line*(f32(i)/7.0);\n"
+    code += "        let tap = textureSampleLevel(scene,linear,q,0.0);\n"
+    code += "        let keep = 1.0-smoothstep(0.02,0.12,abs(tap.a-v.w)/max(v.w,0.2));\n"
+    code += "        total += keep*tap.rgb;\n"
+    code += "        count += keep;\n"
+    code += "    }\n"
+    code += "    return mix(still,total/count,smoothstep(0.75,2.0,travel));\n"
+    code += "}\n"
+    return code
 }
 
 func fullscreen(enc: browser.Value, name: str, pipeline: browser.Value, group: browser.Value, target: browser.Value) {
@@ -1672,17 +1949,35 @@ func createFilm(config: browser.Value) -> browser.Value {
     let small = [env.Math.ceil(w / 8), env.Math.ceil(h / 8)]
     s.reduced = texture(s, half, "rgba16float", usage).createView()
     s.glow = texture(s, small, "rgba16float", usage).createView()
-    let module = d.createShaderModule(browser.Object.{ code: filmShader() })
+    let history = config.temporal
+    let module = d.createShaderModule(browser.Object.{ code: filmShader(!(!history)) })
     s.reduce = quadPipe(d, module, "reduce", "rgba16float")
     s.bloom = quadPipe(d, module, "highlights", "rgba16float")
     s.compose = quadPipe(d, module, "finish", config.format)
     let linear = d.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear" })
-    let inputs = [entry(0, config.color), entry(1, linear), entry(2, config.depth), buf(3, s.settings)]
-    s.read = bind(s, s.reduce, inputs)
-    inputs.push(entry(4, s.reduced))
-    s.extract = bind(s, s.bloom, [inputs[1], inputs[4]])
-    inputs.push(entry(5, s.glow))
-    s.combine = bind(s, s.compose, inputs)
+    s.extract = bind(s, s.bloom, [entry(1, linear), entry(4, s.reduced)])
+    let colors = if history {
+        history.frames
+    } else {
+        [config.color]
+    }
+    if history {
+        history.reads = []
+        history.combines = []
+    }
+    for color in colors {
+        let inputs = [entry(0, color), entry(1, linear), entry(2, config.depth), buf(3, s.settings)]
+        s.read = bind(s, s.reduce, inputs)
+        inputs.push(entry(4, s.reduced), entry(5, s.glow))
+        if history {
+            inputs.push(entry(6, history.velocity), buf(7, history.uniform))
+        }
+        s.combine = bind(s, s.compose, inputs)
+        if history {
+            history.reads.push(s.read)
+            history.combines.push(s.combine)
+        }
+    }
     return s
 }
 
@@ -1740,7 +2035,7 @@ func displayShader() -> str {
     return code
 }
 
-func filmShader() -> str {
+func filmShader(temporal: bool) -> str {
     let open = browser.Global().String.fromCharCode(123)
     var code = displayShader()
     code += "struct Optics " + open + "\n"
@@ -1877,12 +2172,19 @@ func filmShader() -> str {
     code += "    oc += occluder(p-d,p+d,z,0.088)+occluder(p-e,p+e,z,0.088);\n"
     code += "    return 1.0-clamp(oc*0.092*film.grade.w,0.0,0.6);\n"
     code += "}\n"
+    if temporal {
+        code += shutterShader()
+    }
     code += "@fragment fn finish(p:Cover) -> @location(0) vec4f " + open + "\n"
     code += "    let q = p.uv;\n"
     code += "    let px = 1.0/vec2f(textureDimensions(scene));\n"
     code += "    let z = depthAt(vec2i(p.p.xy));\n"
     code += "    let coc = radius(z);\n"
-    code += "    let sharp = resolve(q,px);\n"
+    if temporal {
+        code += "    let sharp = shutter(p,tap(q),px);\n"
+    } else {
+        code += "    let sharp = resolve(q,px);\n"
+    }
     code += "    let image = focusGather(p,sharp,px,z,coc);\n"
     code += "    let vis = ambientVisibility(vec2i(p.p.xy),z);\n"
     code += "    let c = image*mix(1.0,vis,1.0-smoothstep(1.0,5.0,abs(coc)))+film.grade.y*bloom(q);\n"
