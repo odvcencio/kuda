@@ -216,6 +216,23 @@ let world = scene.create(browser.Object.{ film: film })
 
 `diffusion` and `halation` each range from 0 to 1 and default to zero. When bloom is on, raising either one adds two passes at reduced resolution. The renderer filters the light before applying exposure and the display curve. The glow can spill across silhouettes.
 
+## Grade colors with a 3D lookup table
+
+Give shadows a cooler tint and keep white highlights neutral. Import `std.scene3d` along with `std.scene` and build the table once when you create the scene.
+
+```kuda
+let grade = scene3d.colorLut(17, |r: f64, g: f64, b: f64| {
+    let shadow = (1 - r) * (1 - g) * (1 - b)
+    return [r, g, b + 0.04 * shadow]
+})
+let film = browser.Object.{ lut: grade }
+let world = scene.create(browser.Object.{ canvas: canvas, film: film })
+```
+
+The function samples the transform at every point in an RGB cube. Use an integer from 2 to 65 for the number of samples per side. Input and output channels are display RGB from 0 to 1, including both endpoints. The renderer interpolates between samples after the tone curve and before grain. A traced still from `render.capture` uses the same table.
+
+To supply your own data, set `film.lut` to an object with `side` and `pixels`. Provide a `Float32Array` of `3 * side * side * side` finite channel values in the same range. Pack RGB triples with red changing fastest, then green, then blue. The renderer uploads a single 3D texture when it creates the film. Omit `lut` to skip the upload and the texture lookup.
+
 ## Keep moving edges steady
 
 Enable temporal antialiasing on the HDR film to combine samples across frames. The [kinetic sculpture](../examples/browser_motion/main.kd) uses a short shutter to soften the tips of a spinning wheel. Press Space to jump half a turn and clear the history.

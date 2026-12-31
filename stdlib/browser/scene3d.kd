@@ -2572,6 +2572,84 @@ func setting(value: browser.Value, min: f64, max: f64) -> f64 {
     return value
 }
 
+// Work in display RGB after the tone curve, before grain. Each axis
+// covers [0,1]. Red changes fastest, then green, then blue.
+func lutSide(side: f64) -> f64 {
+    require(browser.Global().Number.isInteger(side) && side >= 2 && side <= 65, "expected a 2 to 65 point color cube")
+    return side
+}
+
+@export("colorLut")
+func colorLut(side: f64, transform: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let n = lutSide(side)
+    require(browser.Type(transform) == "function", "expected a color transform")
+    let rgb = browser.New(env.Float32Array, 3 * n * n * n)
+    var k = 0
+    for b in 0..n {
+        for g in 0..n {
+            for r in 0..n {
+                let point = transform(r / (n - 1), g / (n - 1), b / (n - 1))
+                require(point && point.length == 3, "expected three display channels")
+                for j in 0..3 {
+                    rgb[k] = setting(point[j], 0, 1)
+                    k += 1
+                }
+            }
+        }
+    }
+    return browser.Object.{ side: n, pixels: rgb }
+}
+
+// A display channel is a nonnegative finite number no larger than one.
+// Pack it for a filterable rgba16float texture without requiring the
+// browser's optional Float16Array or WebGPU shader-f16 support.
+func halfChannel(x: f64) -> f64 {
+    let m = browser.Global().Math
+    if x < 0.00006103515625 {
+        return m.round(x * 16777216)
+    }
+    let e = m.floor(m.log2(x))
+    return (e + 14) * 1024 + m.round(x * m.pow(2, 10 - e))
+}
+
+func uploadLut(s: browser.Value, lut: browser.Value) {
+    let env = browser.Global()
+    let n = lutSide(lut.side)
+    let count = n * n * n
+    let rgb = lut.pixels
+    require(rgb && rgb.constructor == env.Float32Array && rgb.length == 3 * count, "expected RGB float color cube samples")
+    let data = browser.New(env.Uint16Array, 4 * count)
+    for i in 0..count {
+        for j in 0..3 {
+            data[4 * i + j] = halfChannel(setting(rgb[3 * i + j], 0, 1))
+        }
+        data[4 * i + 3] = 15360
+    }
+    let t = env.GPUTextureUsage
+    let device = s.device
+    let extent = [n, n, n]
+    let cube = device.createTexture(browser.Object.{ dimension: "3d", size: extent, format: "rgba16float", usage: t.TEXTURE_BINDING + t.COPY_DST })
+    s.owned.push(cube)
+    device.queue.writeTexture(browser.Object.{ texture: cube }, data, browser.Object.{ bytesPerRow: 8 * n, rowsPerImage: n }, extent)
+    s.lut = cube.createView()
+}
+
+// The rasterizer and trace preview sample the same cube. Map the
+// endpoints onto texel centers, keeping pure black and white exact.
+@export("lutShader")
+func lutShader() -> str {
+    var code = ""
+    code += "@group(0) @binding(10) var gradeCube: texture_3d<f32>;\n"
+    code += "@group(0) @binding(11) var gradeSampler: sampler;\n"
+    code += "fn gradeRGB(color:vec3f) -> vec3f \x7b\n"
+    code += "    let n=f32(textureDimensions(gradeCube).x);\n"
+    code += "    let uvw=(color*(n-1.)+.5)/n;\n"
+    code += "    return textureSampleLevel(gradeCube,gradeSampler,uvw,0.).rgb;\n"
+    code += "}\n"
+    return code
+}
+
 // Config takes a device, an owned resource list, input color (rgba16float)
 // and depth texture views, width, height and the output format. Options
 // are optional. Exposure is in stops. Blur radii are in screen pixels.
@@ -2610,6 +2688,9 @@ func createFilm(config: browser.Value) -> browser.Value {
     let diffusion = setting(opts.diffusion ?? 0, 0, 1)
     let halation = setting(opts.halation ?? 0, 0, 1)
     let scatter = f[5] > 0 && (diffusion > 0 || halation > 0)
+    if (opts.lut ?? null) != null {
+        uploadLut(s, opts.lut)
+    }
     s.values = f
     // Generate the aperture samples once. Only the first six vec4s
     // of the uniform need to change during a rack focus.
@@ -2647,12 +2728,15 @@ func createFilm(config: browser.Value) -> browser.Value {
     s.glow = texture(s, small, "rgba16float", usage).createView()
     let history = config.temporal
     let contacts = f[19] > 0 && f[7] > 0
-    let module = d.createShaderModule(browser.Object.{ code: filmShader(!(!history), contacts, scatter) })
+    let module = d.createShaderModule(browser.Object.{ code: filmShader(!(!history), contacts, scatter, !(!s.lut)) })
     s.reduce = quadPipe(d, module, "reduce", "rgba16float")
     s.bloom = quadPipe(d, module, "highlights", "rgba16float")
     s.compose = quadPipe(d, module, "finish", config.format)
-    let linear = d.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear" })
-    s.extract = bind(s, s.bloom, [entry(1, linear), entry(4, s.reduced)])
+    let filmSampler = d.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear" })
+    if s.lut {
+        s.lutSampler = filmSampler
+    }
+    s.extract = bind(s, s.bloom, [entry(1, filmSampler), entry(4, s.reduced)])
     var glare = s.glow
     if scatter {
         // Build both glows and the optional streak at reduced resolution.
@@ -2662,8 +2746,8 @@ func createFilm(config: browser.Value) -> browser.Value {
         s.diffused = texture(s, small, "rgba16float", usage).createView()
         s.spread = quadPipe(d, module, "spread", "rgba16float")
         s.diffuse = quadPipe(d, module, "diffuse", "rgba16float")
-        s.down = bind(s, s.spread, [entry(1, linear), entry(5, s.glow)])
-        s.scatter = bind(s, s.diffuse, [entry(1, linear), buf(3, s.settings), entry(5, s.glow), entry(9, s.tail)])
+        s.down = bind(s, s.spread, [entry(1, filmSampler), entry(5, s.glow)])
+        s.scatter = bind(s, s.diffuse, [entry(1, filmSampler), buf(3, s.settings), entry(5, s.glow), entry(9, s.tail)])
         glare = s.diffused
     }
     if contacts {
@@ -2681,7 +2765,7 @@ func createFilm(config: browser.Value) -> browser.Value {
         history.combines = []
     }
     for color in colors {
-        let inputs = [entry(0, color), entry(1, linear), entry(2, config.depth), buf(3, s.settings)]
+        let inputs = [entry(0, color), entry(1, filmSampler), entry(2, config.depth), buf(3, s.settings)]
         s.read = bind(s, s.reduce, inputs)
         inputs.push(entry(4, s.reduced), entry(5, glare))
         if history {
@@ -2689,6 +2773,9 @@ func createFilm(config: browser.Value) -> browser.Value {
         }
         if contacts {
             inputs.push(entry(8, s.neighborhood))
+        }
+        if s.lut {
+            inputs.push(entry(10, s.lut), entry(11, filmSampler))
         }
         s.combine = bind(s, s.compose, inputs)
         if history {
@@ -2826,9 +2913,12 @@ func diffusionShader() -> str {
     return code
 }
 
-func filmShader(temporal: bool, contacts: bool, scatter: bool) -> str {
+func filmShader(temporal: bool, contacts: bool, scatter: bool, graded: bool) -> str {
     let open = browser.Global().String.fromCharCode(123)
     var code = displayShader()
+    if graded {
+        code += lutShader()
+    }
     code += "struct Optics " + open + "\n"
     code += "    depth: vec4f,\n"
     code += "    grade: vec4f,\n"
@@ -2974,7 +3064,11 @@ func filmShader(temporal: bool, contacts: bool, scatter: bool) -> str {
     code += "    let vignette = 1.0-film.lens.w*smoothstep(0.053,0.67,dot(off,off));\n"
     code += "    let toned = filmCurve(c*film.grade.x*film.balance.rgb*vignette,film.grade.z);\n"
     code += "    let noise = (noisePixel(p.p.xy)-0.5)*film.balance.w;\n"
-    code += "    return vec4f(signal(toned)+noise,1.0);\n"
+    if graded {
+        code += "    return vec4f(gradeRGB(signal(toned))+noise,1.0);\n"
+    } else {
+        code += "    return vec4f(signal(toned)+noise,1.0);\n"
+    }
     code += "}\n"
     return code
 }
