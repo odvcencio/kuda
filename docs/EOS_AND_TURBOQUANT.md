@@ -79,6 +79,20 @@ last prompt token is evaluated again to predict the first answer token.
 The server reports reuse in `usage.prompt_tokens_details.cached_tokens`
 and elapsed milliseconds in `timings.prefill_ms` and `timings.decode_ms`.
 
+To reuse fixed system instructions across different cache keys, add
+`"share_system_prompt": true`. Use this only for public instructions.
+Glimmer compares token IDs and copies matching blocks of 64 system tokens
+into each worker’s own attention buffers. Concurrent workers can wait
+for a matching block to finish. The copy stops before tool definitions,
+user messages and tool output. The cached token count includes these
+blocks.
+
+By default, only the built-in Kuda reference can be reused across keys,
+and only when the caller supplies no system or developer message. Use
+`"share_system_prompt": false` to disable all cross-key reuse. This setting
+leaves ordinary reuse under the same cache key enabled. Give each private
+session its own key.
+
 For a timeline, set `"glimmer_trace":true` in the chat request. The reply
 includes a `glimmer_trace` array. Each entry gives a `phase`, the number
 of `tokens` processed in that phase, and cumulative `elapsed_ms` since

@@ -10,6 +10,7 @@ struct PromptCache {
     ids: [8192]u32,
     cached: usize,
     age: u64,
+    publicEnd: usize,
 }
 
 var sessions: [4]PromptCache
@@ -42,7 +43,14 @@ func selectCache(key: []u8) -> usize {
     }
     current = index
     if !found {
-        sessions[index].cached = 0
+        // An evicted slot can retain only public system tiles.
+        if sessions[index].cached > sessions[index].publicEnd {
+            sessions[index].cached = sessions[index].publicEnd
+        }
+        if sessions[index].cached > systemTiles {
+            sessions[index].cached = systemTiles
+        }
+        sessions[index].cached = sessions[index].cached / batchTokens * batchTokens
         sessions[index].length = key.len
         for i in 0..key.len {
             sessions[index].key[i] = key[i]
@@ -53,6 +61,10 @@ func selectCache(key: []u8) -> usize {
     while pos + 1 < used && pos < sessions[index].cached && sessions[index].ids[pos] == tokens[pos] {
         pos += 1
     }
+    if !found {
+        pos = pos / batchTokens * batchTokens
+    }
+    sessions[index].publicEnd = systemTiles
     sessions[index].cached = pos
     return pos
 }
@@ -62,4 +74,58 @@ func remember(start: usize, end: usize) {
         sessions[current].ids[i] = tokens[i]
     }
     sessions[current].cached = end
+}
+
+// Only completed, identical whole tiles from a public system prefix
+// are eligible. Never use user messages, tool definitions or outputs.
+func commonSystem(to: usize, from: usize) -> usize {
+    var end = sessions[to].publicEnd
+    if sessions[from].publicEnd < end {
+        end = sessions[from].publicEnd
+    }
+    var n = 0usize
+    while n < end && sessions[to].ids[n] == sessions[from].ids[n] {
+        n += 1
+    }
+    return n / batchTokens * batchTokens
+}
+
+struct SystemCopy {
+    source: usize,
+    length: usize,
+    wait: bool,
+}
+
+func planCopy(to: usize) -> SystemCopy {
+    let have = sessions[to].cached
+    var best = SystemCopy.{  }
+    if have >= sessions[to].publicEnd {
+        return best
+    }
+    for i in 0..sessions.len {
+        if i == to || sessions[i].cached <= have {
+            continue
+        }
+        let end = commonSystem(to, i)
+        if end <= have {
+            continue
+        }
+        var ready = sessions[i].cached / batchTokens * batchTokens
+        if ready > end {
+            ready = end
+        }
+        // A cold swarm follows the slot furthest through the common
+        // prompt. Strictly increasing progress prevents cycles. If it
+        // disconnects, the next tick can still use its completed tiles.
+        if ready < end && busy[i] && jobs[i].first == 0 {
+            best.wait = true
+        } else if ready > have && ready > best.length {
+            best.source = i
+            best.length = ready
+        }
+    }
+    if best.length > have {
+        best.wait = false
+    }
+    return best
 }
