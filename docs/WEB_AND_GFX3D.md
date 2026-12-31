@@ -584,6 +584,29 @@ In the packet, bit 31 of the texture width marks an ID in place of the pixels. I
 - The player checks the size, the padding and the CRC32C of a frame before it uses the GPU.
 - `reset(epoch)` drops all GPU resources. `close()` frees them and ends the player.
 
+### Draw opaque scene3d meshes with GPU culling
+
+Build the [browser renderer](../stdlib/browser/scene3d.kd) with `kuda build --target=browser stdlib/browser/scene3d.kd scene3d.mjs`. Import `"./scene3d.mjs" as renderer` from a browser module. The [hardware check](../bench/scene3d/live/check.kd) shows a complete two-instance example.
+
+1. Configure a WebGPU canvas and call `renderer.createScene3D(device, context, config)`. Set `width`, `height`, `format`, `shadowSide`, `jointCount`, `meshes`, `textureSide`, `layers` and `pixels`. Supply tightly packed square RGBA8 sRGB layers. Recreate the renderer after resizing or changing capacity.
+2. Call `renderer.renderScene3D(scene, frame, poses, lights)` once per step. The renderer updates transforms, culls instances, bins point lights, draws a directional shadow map and issues indexed indirect draws. Off-camera objects still cast shadows. Use opaque geometry because GPU compaction can reorder instances.
+3. Call `renderer.destroyScene3D(scene)` when done. The caller owns the canvas and device.
+
+Each mesh takes `vertices` as eight floats per vertex (position, normal, UV), triangle `indices` as Uint16Array or Uint32Array and `rows` as 20 floats per instance (column-major affine matrix and tint). Set `surface` to four numbers for texture layer, U repeat, V repeat and emission. Optional `joints` assign one pose index per instance. Use slot zero for identity. The final basis must have orthogonal columns. A joint can move a rigid body part or an entire object.
+
+For an opaque KGPU v2 mesh setup, use `renderer.sceneMeshes(gpu.decodeKGPU(packet))` to import geometry, transforms and tints. Supply textures and lighting separately. This imports full snapshots with 64- or 80-byte rows. Use the existing KGPU player for deltas, custom shaders or transparency.
+
+Use Float32Array for floating-point buffers. The pose palette holds one column-major world matrix per joint. Each point light uses eight floats for world XYZ, positive radius, linear RGB intensity and padding. Up to 32 lights occupy a 16 × 9 × 16 grid of view-space clusters.
+
+| Frame floats | Meaning |
+| --- | --- |
+| 0–47 | View, perspective projection and orthographic light view-projection matrices. The camera looks down negative Z. Use WebGPU depth 0–1. |
+| 48–51 | Unit vector toward the directional light and intensity |
+| 52–55 | World camera position and padding |
+| 56–59 | Linear fog color and density |
+| 60–63 | Near distance, depth slice width (far minus near divided by 16), reserved light count, shadow enable (0 or 1) |
+| 64–67 | Renderer scratch space |
+
 ## Write shaders
 
 Selena is the shader language of Kuda. `kuda selena` compiles a `.sel` file to WGSL for browsers and to Metal for Apple devices.
