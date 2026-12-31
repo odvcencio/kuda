@@ -81,6 +81,19 @@ Add objects to reflect and call `scene.show(world)`. Set `onEncode` before showi
 
 The last line queues a 14 mm depression at the origin with a radius of 13 cm. The [water reference](WEB_AND_GFX3D.md#simulate-ripples-on-a-reflecting-plane) explains how to set the depth and rate. When removing this scene, call `scene.destroy(world)`, then `water.destroy(field)`. Release your device after its last user is gone.
 
+## Keep caustics inside a pool
+
+Define a world-space box around the water. Light can scatter along the part of the view ray inside the box. A wall beyond the box stays free of the moving pattern.
+
+```kuda
+let pool = browser.Object.{ min: [-3.2, -1, -3.2], max: [3.2, 0, 3.2], feather: 0.15 }
+let world = scene.create(browser.Object.{ caustics: 0.8, causticBounds: pool, sun: [-0.4, 0.9, 0.1] })
+```
+
+The coordinates and `feather` are in metres. Each minimum must be below its maximum. The light fades inward from each face over 10% of the shortest side by default. Set `feather` to zero for a hard boundary or up to half the shortest side for a softer transition.
+
+With `std.scene3d`, set `config.caustics = true`, set `config.causticBounds` to the same box and supply the intensity in `frame[67]`. Leave the bounds out for an unbounded effect. The pattern uses the renderer’s traveling waves. It runs independently of any `std.water` simulation.
+
 ## Bring your own mesh
 
 Each vertex contains position XYZ, normal XYZ and UV. Indices form counterclockwise triangles. Use number arrays or typed arrays. Kuda copies them and checks the indices before choosing 16 or 32 bits.
