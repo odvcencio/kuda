@@ -166,6 +166,20 @@ For a scene with many local lights, try `environment.filteredEnergy: true` and m
 
 For a custom pipeline, `openpbr.filteredShader()` uses the same buffer at binding 22 as `openpbr.shader()`. Also bind the first 88 four-channel entries from `openpbr.pack` as an 11 × 8 `rgba16float` texture at binding 29 and a linear clamp sampler at binding 30, all in group 0. Use `openpbr.shader()` for full-precision interpolation without the extra bindings.
 
+## Keep fog close to the ground
+
+When a camera climbs above a street, keep the air thick between buildings and let the rooftops come into view. Set `environment.heightFog` when creating the scene.
+
+```kuda
+let mist = browser.Object.{ base: 2, halfHeight: 18, density: 0.006, color: [0.12, 0.125, 0.154] }
+let air = browser.Object.{ heightFog: mist }
+let world = scene.create(browser.Object.{ environment: air, fog: 0.0006 })
+```
+
+The layer has constant density up to `base`, a world Y coordinate that defaults to 0. Above that, each `halfHeight` of elevation halves the density. In the example the layer has density 0.003 at Y = 20 and 0.0015 at Y = 38. Use a positive `halfHeight` in scene units, a nonnegative `density` per scene unit and a linear RGB `color`. Zero density switches off the layer.
+
+The browser renderer integrates the density along each line of sight. A horizontal ray near the ground collects more fog than one at roof height. Reflections also account for the stretch between the reflecting plane and the reflected object. The uniform `fog` setting still applies. Set it to 0 to use just the height layer. This effect shades rasterized surfaces. A sky backdrop or traced still needs its own atmosphere.
+
 ## Aim a spotlight
 
 The [kinetic sculpture](../examples/browser_motion/main.kd) has a warm key light above the blades and a blue light behind them. Add a spotlight before you call `scene.show`. Aim it with a direction vector. To light a particular point, subtract the lamp position from that point.
