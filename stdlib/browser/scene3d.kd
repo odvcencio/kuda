@@ -188,9 +188,254 @@ func texture(s: browser.Value, size: browser.Value, format: str, usage: browser.
     return t
 }
 
+// A spotlight selects a row of the ordinary clustered light buffer. Keep
+// positions and ranges there so GPU light animation still happens before
+// culling. Upload all orientations in one small uniform write.
+func aimSpots(s: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    let data = s.spots.data
+    for i in 0..s.spots.lamps.length {
+        let lamp = s.spots.lamps[i]
+        let options = lamp.options
+        let v = options.direction
+        require(v && v.length == 3 && env.Number.isFinite(v[0]) && env.Number.isFinite(v[1]) && env.Number.isFinite(v[2]), "invalid spotlight direction")
+        let length = m.hypot(v[0], v[1], v[2])
+        require(length > 0 && env.Number.isFinite(length), "expected a nonzero spotlight direction")
+        let x = v[0] / length
+        let y = v[1] / length
+        let z = v[2] / length
+        let half = setting(options.angle ?? 60, 2, 165) * m.PI / 360
+        let core = half * (1 - setting(options.softness ?? 0.28, 0, 1))
+        let focal = 1 / m.tan(half)
+        // Stable orthonormal basis, including when the light points
+        // straight down. The projected axes already include the lens.
+        let sign = if z < 0 {
+            -1
+        } else {
+            1
+        }
+        let a = -1 / (sign + z)
+        let b = x * y * a
+        let k = 12 * i
+        data[k] = (1 + sign * x * x * a) * focal
+        data[k + 1] = sign * b * focal
+        data[k + 2] = -sign * x * focal
+        data[k + 3] = m.cos(half)
+        data[k + 4] = b * focal
+        data[k + 5] = (sign + y * y * a) * focal
+        data[k + 6] = -y * focal
+        data[k + 7] = m.cos(core)
+        data[k + 8] = x
+        data[k + 9] = y
+        data[k + 10] = z
+        data[k + 11] = lamp.index
+    }
+}
+
+func setupSpots(s: browser.Value, config: browser.Value) {
+    let env = browser.Global()
+    let sources = config.spotlights
+    require(env.Array.isArray(sources) && sources.length <= 4, "expected up to four spotlights")
+    if sources.length == 0 {
+        return
+    }
+    require(s.pbr, "spotlights need material maps")
+    let side = config.spotShadowSide ?? 512
+    require(env.Number.isInteger(side) && side > 0 && side <= s.device.limits.maxTextureDimension2D, "invalid spotlight shadow size")
+    let lamps = []
+    for source in sources {
+        require(source && env.Number.isInteger(source.index) && source.index >= 0 && source.index < s.maxLights, "invalid spotlight index")
+        for other in lamps {
+            require(source.index != other.index, "repeated spotlight index")
+        }
+        lamps.push(browser.Object.{ index: source.index, options: source, name: "spot" + env.String(lamps.length) })
+    }
+    s.spots = browser.Object.{ lamps: lamps, data: browser.New(env.Float32Array, 12 * lamps.length), side: side, passes: browser.Object.{  } }
+    aimSpots(s)
+    s.spots.submitted = s.spots.data.slice()
+    let u = env.GPUBufferUsage
+    s.spots.axes = allocate(s, s.spots.data.byteLength, u.UNIFORM + u.COPY_DST)
+    let t = env.GPUTextureUsage
+    let map = texture(s, [side, side, lamps.length], "depth24plus", t.TEXTURE_BINDING + t.RENDER_ATTACHMENT)
+    s.spots.map = map.createView(browser.Object.{ dimension: "2d-array" })
+    for i in 0..lamps.length {
+        let lamp = lamps[i]
+        lamp.view = map.createView(browser.Object.{ dimension: "2d", baseArrayLayer: i, arrayLayerCount: 1 })
+        s.spots.passes[lamp.name] = lamp
+    }
+}
+
+func spotPipelines(s: browser.Value, module: browser.Value, streams: browser.Value) {
+    let depth = browser.Object.{ format: "depth24plus", depthCompare: "less", depthWriteEnabled: true, depthBias: 1, depthBiasSlopeScale: 1.35 }
+    for i in 0..s.spots.lamps.length {
+        let lamp = s.spots.lamps[i]
+        let caster = browser.Object.{ module: module, entryPoint: "castSpot", buffers: streams, constants: browser.Object.{ spotLayer: i } }
+        lamp.pipe = s.device.createRenderPipeline(browser.Object.{ layout: "auto", vertex: caster, depthStencil: depth })
+        lamp.group = bind(s, lamp.pipe, [buf(1, s.lights), buf(3, s.world), buf(31, s.spots.axes)])
+    }
+}
+
+func spotInputs(s: browser.Value, dst: browser.Value) {
+    dst.push(buf(31, s.spots.axes), entry(32, s.spots.map))
+}
+
+// Project relative to the current light position. The near plane is
+// range / 512. Culling and rasterization share exactly this transform.
+func spotProjection(s: browser.Value) -> str {
+    var code = ""
+    code += "struct Cone \x7b x:vec4f, y:vec4f, axis:vec4f }\n"
+    code += "const coneCount = " + browser.Global().String(s.spots.lamps.length) + "u;\n"
+    code += "@group(0) @binding(31) var<uniform> cones: array<Cone,coneCount>;\n"
+    code += "fn spotVP(b:Cone, light:vec4f) -> mat4x4f \x7b\n"
+    code += "    let x = vec4f(b.x.xyz,-dot(b.x.xyz,light.xyz));\n"
+    code += "    let y = vec4f(b.y.xyz,-dot(b.y.xyz,light.xyz));\n"
+    code += "    let w = vec4f(b.axis.xyz,-dot(b.axis.xyz,light.xyz));\n"
+    code += "    let z = (512.0*w-vec4f(0,0,0,light.w))/511.0;\n"
+    code += "    return transpose(mat4x4f(x,y,z,w));\n"
+    code += "}\n"
+    return code
+}
+
+func spotCulling(s: browser.Value) -> str {
+    let env = browser.Global()
+    let first = s.drawLists.spot0
+    var code = ""
+    code += "    if (f.grid.w>0.0) \x7b\n"
+    // Cull against the finite light radius first. A perspective far
+    // plane is very loose when z and w are bounded independently.
+    code += "        let extent = clipRadius(m,src.bounds.xyz).xyz;\n"
+    code += "        for (var k=0u; k<coneCount; k++) \x7b\n"
+    code += "            let b = cones[k];\n"
+    code += "            if (b.axis.w>=f.grid.z) \x7b continue; }\n"
+    code += "            let light = lights[u32(b.axis.w)].positionRadius;\n"
+    code += "            let pad = 1e-5*(abs(m[3].xyz)+abs(light.xyz)+extent+1.0);\n"
+    code += "            let gap = max(abs(m[3].xyz-light.xyz)-extent-pad,vec3f(0));\n"
+    code += "            if (dot(gap,gap)>light.w*light.w) \x7b continue; }\n"
+    code += "            let slot = " + env.String(first.slot) + "u+k*" + env.String(s.meshes.length) + "u;\n"
+    code += "            let first = " + env.String(first.first) + "u+k*" + env.String(s.n) + "u;\n"
+    code += "            appendView(spotVP(b,light)*m,src.bounds.xyz,src.refs.xy,id.x,slot,first);\n"
+    code += "        }\n"
+    code += "    }\n"
+    return code
+}
+
+// In perspective depth, the difference between receiver and blocker
+// measures the difference between their inverse distances. Multiplying
+// it by 511/range and the projected source radius gives the penumbra
+// directly in texture coordinates. The local plane cancels self-shadowing
+// when samples fall higher up the slope than the point being shaded.
+func softSpotShader() -> str {
+    var code = ""
+    code += "fn spotShadow(i:i32, uv:vec2f, d:vec3f, n:vec3f, z:f32, reach:f32, radius:f32, seed:vec2f) -> f32 \x7b\n"
+    code += "    let b = cones[i];\n"
+    code += "    let size = vec2f(textureDimensions(coneDepth));\n"
+    code += "    let px = 1.0/size;\n"
+    code += "    let focal = length(b.x.xyz);\n"
+    code += "    let center = (512.0-reach/z)/511.0;\n"
+    code += "    let slope = vec2f(dot(b.x.xyz,n),-dot(b.y.xyz,n))*(2.0*reach/(511.0*focal*focal*max(-dot(n,d),0.025*z)));\n"
+    code += "    let bias = max(3e-7,dot(abs(slope),0.65*px));\n"
+    code += "    let projected = 0.5*radius*focal;\n"
+    code += "    let search = min(24.0*px.x,projected/z);\n"
+    code += "    let theta = 6.2831853*fract(52.982*fract(dot(seed,vec2f(0.06711056,0.00583715))));\n"
+    code += "    let turn = mat2x2f(-0.7373689,0.6754903,-0.6754903,-0.7373689);\n"
+    code += "    var ray = vec2f(cos(theta),sin(theta));\n"
+    code += "    var gap = 0.; var hits = 0.;\n"
+    code += "    for (var j=0; j<=10; j++) \x7b\n"
+    code += "        let r = 0.1*f32(j);\n"
+    code += "        let at = floor((uv+ray*search*r*r)*size);\n"
+    code += "        ray = turn*ray;\n"
+    code += "        let blocker = textureLoad(coneDepth,vec2i(at),i,0);\n"
+    code += "        let dz = center-blocker+dot(slope,(at+0.5)*px-uv);\n"
+    code += "        if (dz>bias && all(at>=vec2f(0)) && all(at<size)) \x7b\n"
+    code += "            gap += max(center-blocker,0.); hits += 1.;\n"
+    code += "        }\n"
+    code += "    }\n"
+    code += "    if hits==0. \x7b return 1.; }\n"
+    code += "    if hits==11. \x7b return 0.; }\n"
+    code += "    let span = clamp(projected*(511.0/reach)*(gap/hits),px.x,search);\n"
+    code += "    let taps = select(12,24,span*size.x>4.0);\n"
+    code += "    var sum = 0.;\n"
+    code += "    for (var j=0; j<taps; j++) \x7b\n"
+    code += "        let off = ray*span*sqrt((f32(j)+0.5)/f32(taps));\n"
+    code += "        ray = turn*ray;\n"
+    code += "        let at = uv+off;\n"
+    code += "        let depth = center-bias+dot(slope,off);\n"
+    code += "        let v = textureSampleCompareLevel(coneDepth,pcf,at,i,depth);\n"
+    code += "        sum += select(1.,v,all(at>=vec2f(0)) && all(at<=vec2f(1)));\n"
+    code += "    }\n"
+    code += "    return sum/f32(taps);\n"
+    code += "}\n"
+    return code
+}
+
+// A material and a volume sample see the same cone. The fog uses a single
+// comparison. On a surface, offset the receiver along its geometric normal
+// in proportion to the shadow texel's footprint. Filter four taps unless
+// the emitter is wide enough to resolve a variable penumbra.
+func spotLighting(s: browser.Value, fog: bool) -> str {
+    let env = browser.Global()
+    var code = ""
+    if !fog {
+        code += "override spotLayer:u32 = 0u;\n"
+        code += "@vertex fn castSpot(v:Vertex) -> @builtin(position) vec4f \x7b\n"
+        code += "    let b = cones[spotLayer];\n"
+        code += "    let light = lights[u32(b.axis.w)].positionRadius;\n"
+        code += "    return spotVP(b,light)*world[v.id].model*vec4f(v.pos,1);\n"
+        code += "}\n"
+    }
+    code += "@group(0) @binding(32) var coneDepth: texture_depth_2d_array;\n"
+    if s.softShadows && !fog {
+        code += softSpotShader()
+    }
+    code += "fn spotFactor(index:u32, delta:vec3f, reach:f32, normal:vec3f, pixel:vec2f) -> f32 \x7b\n"
+    code += "    var layer = coneCount;\n"
+    for i in 0..s.spots.lamps.length {
+        let lamp = s.spots.lamps[i]
+        code += "    if (index==" + env.String(lamp.index) + "u) \x7b layer=" + env.String(i) + "u; }\n"
+    }
+    code += "    if (layer==coneCount) \x7b return 1.0; }\n"
+    code += "    let b = cones[layer];\n"
+    code += "    let len2 = max(1e-16,dot(delta,delta));\n"
+    code += "    let axis = dot(delta,b.axis.xyz);\n"
+    code += "    let cosine = axis*inverseSqrt(len2);\n"
+    code += "    if (cosine<=b.x.w) \x7b return 0.0; }\n"
+    code += "    let fade = clamp((cosine-b.x.w)/max(1e-7,b.y.w-b.x.w),0.0,1.0);\n"
+    code += "    let strength = fade*fade*(3.0-2.0*fade);\n"
+    code += "    if (f.grid.w<=0.0 || axis*512.0<=reach) \x7b return strength; }\n"
+    if fog {
+        code += "    let d = delta;\n"
+    } else {
+        code += "    let stepUV = 1.0/vec2f(textureDimensions(coneDepth));\n"
+        code += "    let texel = 2.0*axis*stepUV.x*inverseSqrt(dot(b.x.xyz,b.x.xyz));\n"
+        code += "    let d = delta+normal*texel;\n"
+    }
+    code += "    let z = max(dot(d,b.axis.xyz),reach/512.0);\n"
+    code += "    let uv = vec2f(dot(b.x.xyz,d),dot(b.y.xyz,d))*vec2f(0.5,-0.5)/z+0.5;\n"
+    code += "    let referenceDepth = (512.0-reach/z)/511.0;\n"
+    if fog {
+        code += "    return strength*textureSampleCompareLevel(coneDepth,pcf,uv,i32(layer),referenceDepth);\n"
+    } else {
+        if s.softShadows {
+            code += "    let radius = lights[index].color.w;\n"
+            code += "    if (radius>texel) \x7b\n"
+            code += "        return strength*spotShadow(i32(layer),uv,d,normal,z,reach,radius,pixel);\n"
+            code += "    }\n"
+        }
+        code += "    let a = stepUV*vec2f(0.72,0.31);\n"
+        code += "    let c = stepUV*vec2f(-0.31,0.72);\n"
+        code += "    let i = i32(layer);\n"
+        code += "    let u = textureSampleCompareLevel(coneDepth,pcf,uv+a,i,referenceDepth)+textureSampleCompareLevel(coneDepth,pcf,uv-a,i,referenceDepth);\n"
+        code += "    let v = textureSampleCompareLevel(coneDepth,pcf,uv+c,i,referenceDepth)+textureSampleCompareLevel(coneDepth,pcf,uv-c,i,referenceDepth);\n"
+        code += "    return strength*0.25*(u+v);\n"
+    }
+    code += "}\n"
+    return code
+}
+
 func pipelines(s: browser.Value, atlas: browser.Value) {
     let d = s.device
-    let work = d.createShaderModule(browser.Object.{ code: declarations(s) + culling() })
+    let work = d.createShaderModule(browser.Object.{ code: declarations(s) + culling(s) })
     var effect = "fn caustic(v: Varying, diffuse: vec3f) -> vec3f " + browser.Global().String.fromCharCode(123) + " return vec3f(0); }"
     if s.volume {
         effect = refraction() + scattering(s.caustics)
@@ -221,7 +466,11 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     }
     s.prepare = d.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: work, entryPoint: "prepare", constants: ranges } })
     s.cluster = d.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: work, entryPoint: "cluster" } })
-    s.inputs = bind(s, s.prepare, [buf(0, s.frame), buf(3, s.source), buf(4, s.poses), buf(5, s.world), buf(6, s.visible), buf(7, s.args)])
+    let inputs = [buf(0, s.frame), buf(3, s.source), buf(4, s.poses), buf(5, s.world), buf(6, s.visible), buf(7, s.args)]
+    if s.spots {
+        inputs.push(buf(1, s.lights), buf(31, s.spots.axes))
+    }
+    s.inputs = bind(s, s.prepare, inputs)
     s.bins = bind(s, s.cluster, [buf(0, s.frame), buf(1, s.lights), buf(2, s.masks)])
     let ids = browser.Object.{ arrayStride: 4, stepMode: "instance", attributes: [attr(3, 0, "uint32")] }
     let streams = [meshLayout(), ids]
@@ -229,6 +478,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     let caster = browser.Object.{ module: lit, entryPoint: "shadow", buffers: streams }
     s.caster = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: caster, depthStencil: depth })
     s.casters = bind(s, s.caster, [buf(0, s.frame), buf(3, s.world)])
+    if s.spots {
+        spotPipelines(s, lit, streams)
+    }
     let vertex = browser.Object.{ module: lit, entryPoint: "surface", buffers: streams }
     let fragment = browser.Object.{ module: lit, entryPoint: "shade", targets: [browser.Object.{ format: s.colorFormat }] }
     if s.temporal {
@@ -274,16 +526,22 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     s.albedo = atlas.createView(browser.Object.{ dimension: "2d-array" })
     s.filter = sampler
     base.push(entry(4, s.albedo), entry(5, sampler), entry(6, s.shadow), entry(7, pcf))
+    if s.spots {
+        spotInputs(s, base)
+    }
     if s.volume {
         let usage = browser.Global().GPUTextureUsage
         let tex = d.createTexture(browser.Object.{ dimension: "3d", size: [160, 90, 33], format: "rgba16float", usage: usage.TEXTURE_BINDING + usage.STORAGE_BINDING })
         s.owned.push(tex)
         let volume = tex.createView()
-        let shader = d.createShaderModule(browser.Object.{ code: declarations(s) + refraction() + integration(s.caustics, s.haze > 0) })
+        let shader = d.createShaderModule(browser.Object.{ code: declarations(s) + refraction() + integration(s, s.caustics, s.haze > 0) })
         let shaderStage = browser.Object.{ module: shader, entryPoint: "integrate" }
         let resources = [buf(0, s.frame), entry(4, s.shadow), entry(2, pcf), entry(3, volume)]
         if s.haze > 0 {
             resources.push(buf(1, s.lights), buf(5, s.masks))
+            if s.spots {
+                spotInputs(s, resources)
+            }
             shaderStage.constants = browser.Object.{ density: s.haze }
         }
         s.integrate = d.createComputePipeline(browser.Object.{ layout: "auto", compute: shaderStage })
@@ -507,6 +765,11 @@ func drawBuffers(s: browser.Value, config: browser.Value) {
     if s.mirror && (config.cullReflections ?? true) {
         passes.push("reflection")
     }
+    if s.spots {
+        for lamp in s.spots.lamps {
+            passes.push(lamp.name)
+        }
+    }
     let drawBytes = 20 * slots * passes.length
     let idBytes = 4 * s.n * (levels + passes.length - 1)
     let limit = s.device.limits.maxStorageBufferBindingSize
@@ -614,6 +877,9 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
         if config.probe {
             setupProbe(s, config.probe)
         }
+        if (config.spotlights ?? null) != null {
+            setupSpots(s, config)
+        }
         geometry(s, config)
     }, |error: browser.Value| {
         destroyScene3D(s)
@@ -678,7 +944,12 @@ func project(s: browser.Value, enc: browser.Value, kind: str) {
     var view = s.shadow
     var group = s.casters
     var pipeline = s.caster
-    if kind == "reflection" {
+    if s.spots && s.spots.passes[kind] {
+        let lamp = s.spots.passes[kind]
+        group = lamp.group
+        pipeline = lamp.pipe
+        view = lamp.view
+    } else if kind == "reflection" {
         view = s.mirror.depth
         group = s.mirror.group
         pipeline = s.mirror.pipe
@@ -792,6 +1063,9 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
     if s.caustics {
         require(env.Number.isFinite(frame[66]) && env.Number.isFinite(frame[67]) && frame[67] >= 0 && frame[49] >= 0.1, "invalid caustic time, strength or sun elevation")
     }
+    if s.spots {
+        aimSpots(s)
+    }
     s.lightCount = lights.length / 8
     frame[62] = s.lightCount
     frame[64] = 16 / s.width
@@ -806,6 +1080,9 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
     }
     d.queue.writeBuffer(s.frame, 0, frame)
     d.queue.writeBuffer(s.poses, 0, poses)
+    if s.spots {
+        d.queue.writeBuffer(s.spots.axes, 0, s.spots.data)
+    }
     if lights.length > 0 {
         d.queue.writeBuffer(s.lights, 0, lights)
     }
@@ -823,11 +1100,18 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
     work.setBindGroup(0, s.bins)
     work.dispatchWorkgroups(36 * s.banks)
     work.end()
-    if s.probe && s.probe.dirty {
-        captureProbe(s, enc)
-    }
     if frame[63] > 0 {
         project(s, enc, "shadow")
+        if s.spots {
+            for lamp in s.spots.lamps {
+                if lamp.index < s.lightCount {
+                    project(s, enc, lamp.name)
+                }
+            }
+        }
+    }
+    if s.probe && s.probe.dirty {
+        captureProbe(s, enc)
     }
     if s.volume {
         let light = enc.beginComputePass(browser.Object.{ label: "caustics" })
@@ -850,6 +1134,10 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
         fullscreen(enc, "composite", s.post.last, s.post.join, s.context.getCurrentTexture().createView())
     }
     d.queue.submit([enc.finish()])
+    if s.spots {
+        // Keep the submitted angles even if the next edit fails validation.
+        s.spots.submitted.set(s.spots.data)
+    }
     s.drawn = true
 }
 
@@ -865,6 +1153,11 @@ func readSnapshot(s: browser.Value) -> browser.Value {
     let a = 16 * s.joints
     let b = 8 * s.lightCount
     let copies = []
+    let spots = if s.spots {
+        s.spots.submitted.slice()
+    } else {
+        null
+    }
     var size = a + b
     if s.streams {
         for item in s.streams.keys() {
@@ -893,7 +1186,7 @@ func readSnapshot(s: browser.Value) -> browser.Value {
             validateStream(copy.mesh, vertices)
             streams.set(copy.item, vertices)
         }
-        return browser.Object.{ poses: values.subarray(0, a), lights: values.subarray(a, a + b), streams: streams }
+        return browser.Object.{ poses: values.subarray(0, a), lights: values.subarray(a, a + b), spots: spots, streams: streams }
     }).finally(|| dst.destroy())
 }
 
@@ -977,10 +1270,13 @@ func declarations(s: browser.Value) -> str {
     code += "struct Light " + open + " positionRadius: vec4f, color: vec4f }\n"
     code += "@group(0) @binding(0) var<uniform> f: Frame;\n"
     code += "@group(0) @binding(1) var<storage, read> lights: array<Light>;\n"
+    if s.spots {
+        code += spotProjection(s)
+    }
     return code
 }
 
-func culling() -> str {
+func culling(s: browser.Value) -> str {
     let open = browser.Global().String.fromCharCode(123)
     var code = ""
     code += "struct Source " + open + " base: Row, bounds: vec4f, refs: vec4u }\n"
@@ -1025,6 +1321,9 @@ func culling() -> str {
     code += "    if (shadowSlot != 0u && f.grid.w > 0.0) " + open + "\n"
     code += "        appendView(f.lightVP*m,src.bounds.xyz,src.refs.xy,id.x,shadowSlot,shadowFirst);\n"
     code += "    }\n"
+    if s.spots {
+        code += spotCulling(s)
+    }
     code += "    let vp = f.projection * f.view;\n"
     code += "    if (reflectionSlot != 0u) " + open + "\n"
     code += "        let ry = dot(abs(vec3f(m[0].y,m[1].y,m[2].y)),src.bounds.xyz);\n"
@@ -1124,6 +1423,9 @@ func lighting(s: browser.Value) -> str {
     code += "    @location(3) @interpolate(flat) tint: vec4f,\n"
     code += "    @location(4) @interpolate(flat) mat: vec2f,\n"
     code += "}\n"
+    if s.spots {
+        code += spotLighting(s, false)
+    }
     code += "@vertex fn shadow(v: Vertex) -> @builtin(position) vec4f " + open + "\n"
     code += "    return f.lightVP * world[v.id].model * vec4f(v.pos,1.0);\n"
     code += "}\n"
@@ -1248,7 +1550,17 @@ func lighting(s: browser.Value) -> str {
         code += "            let r2 = l.positionRadius.w*l.positionRadius.w;\n"
         code += "            if (d2<r2 && dot(d,n)>0.0) " + open + "\n"
         code += "                let w = 1.0-d2/r2;\n"
-        code += "                let radiance = l.color.rgb*(w*w/(1.0+d2));\n"
+        if s.spots {
+            if s.softShadows && s.temporal {
+                code += "                let amount = spotFactor(i,-d,l.positionRadius.w,v.normal,floor(v.clip.xy)+history.sample.xy*31.0);\n"
+            } else {
+                code += "                let amount = spotFactor(i,-d,l.positionRadius.w,v.normal,floor(v.clip.xy));\n"
+            }
+            code += "                if (amount<=0.0) \x7b continue; }\n"
+            code += "                let radiance = l.color.rgb*(amount*w*w/(1.0+d2));\n"
+        } else {
+            code += "                let radiance = l.color.rgb*(w*w/(1.0+d2));\n"
+        }
         code += "                let extent = min(1.0,l.color.w*l.color.w/d2);\n"
         if layers {
             code += "                hdr += opEval(p,eye,basis*unit3(d),extent+spread)*radiance;\n"
@@ -1338,7 +1650,7 @@ func lighting(s: browser.Value) -> str {
     return code
 }
 
-func integration(caustics: bool, haze: bool) -> str {
+func integration(s: browser.Value, caustics: bool, haze: bool) -> str {
     let open = browser.Global().String.fromCharCode(123)
     var code = ""
     if haze {
@@ -1362,7 +1674,12 @@ func integration(caustics: bool, haze: bool) -> str {
         code += "                let cosTheta = dot(d,dir)*inverseSqrt(d2);\n"
         code += "                let phase = 1.0 - 0.48*cosTheta;\n"
         code += "                let taper = (1.0 - d2/r2)/phase;\n"
-        code += "                incoming += l.color.rgb*(0.1924*taper*taper/(0.28+d2));\n"
+        if s.spots {
+            code += "                let amount = spotFactor(i,-d,l.positionRadius.w,vec3f(0),vec2f(0));\n"
+            code += "                incoming += l.color.rgb*(0.1924*amount*taper*taper/(0.28+d2));\n"
+        } else {
+            code += "                incoming += l.color.rgb*(0.1924*taper*taper/(0.28+d2));\n"
+        }
         code += "            }\n"
         code += "        }\n"
         code += "    }\n"
@@ -1371,6 +1688,9 @@ func integration(caustics: bool, haze: bool) -> str {
     }
     code += "@group(0) @binding(4) var depthMap: texture_depth_2d;\n"
     code += "@group(0) @binding(2) var pcf: sampler_comparison;\n"
+    if haze && s.spots {
+        code += spotLighting(s, true)
+    }
     code += "@group(0) @binding(3) var volume: texture_storage_3d<rgba16float,write>;\n"
     code += "@compute @workgroup_size(8, 8)\n"
     code += "fn integrate(@builtin(global_invocation_id) id: vec3u) " + open + "\n"
@@ -2721,6 +3041,10 @@ func probePipelines(s: browser.Value, module: browser.Value, streams: browser.Va
         words.set(axes[face], 4)
         let b = send(s, words, env.GPUBufferUsage.UNIFORM)
         let inputs = [base[0], base[1], base[3], base[4], base[5], buf(13, s.environment), buf(17, b)]
+        if s.spots {
+            inputs.push(base[7])
+            spotInputs(s, inputs)
+        }
         if s.panorama {
             inputs.push(entry(24, s.panorama.diffuse), entry(26, s.lightFilter.sampler))
         }
@@ -2811,7 +3135,14 @@ func reflectionProbe(s: browser.Value) -> str {
     code += "        let delta = l.positionRadius.xyz-v.pos;\n"
     code += "        let a = max(0.000001,dot(delta,delta));\n"
     code += "        let fall = max(0.0,1.0-a/(l.positionRadius.w*l.positionRadius.w));\n"
-    code += "        energy += l.color.rgb*(max(0.0,dot(n,delta))*inverseSqrt(a)*fall*fall/(1.0+a));\n"
+    if s.spots {
+        code += "        if (fall>0.0 && dot(n,delta)>0.0) \x7b\n"
+        code += "            let vis = spotFactor(i,-delta,l.positionRadius.w,n,floor(v.clip.xy));\n"
+        code += "            energy += l.color.rgb*(vis*dot(n,delta)*inverseSqrt(a)*fall*fall/(1.0+a));\n"
+        code += "        }\n"
+    } else {
+        code += "        energy += l.color.rgb*(max(0.0,dot(n,delta))*inverseSqrt(a)*fall*fall/(1.0+a));\n"
+    }
     code += "    }\n"
     code += "    return vec4f(min(vec3f(4096),albedo*energy+glow),1);\n"
     code += "}\n"

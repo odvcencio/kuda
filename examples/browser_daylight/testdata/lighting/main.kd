@@ -425,8 +425,11 @@ func lifecycle(device: browser.Value) {
     let film = browser.Object.{ temporal: browser.Object.{ settle: true } }
     let world = scene.create(browser.Object.{ device: device, canvas: canvas, pixelRatio: 1, controls: false, shadows: false, film: film })
     scene.box(world, [0, 0, 0], [1, 1, 1], browser.Object.{ color: "#a82035" })
+    let fill = scene.spotlight(world, [-2, 3, 1], [2, -3, -1], [4, 2, 1], 6, 48)
+    fill.softness = 0.44
     let ready = browser.Await(scene.show(world))
     expect(ready && world.refining, "No initial refinement")
+    expect(world.renderer.spots.side == 1 && world.renderer.spots.lamps.length == 1, "Unshadowed lamp lost its cone")
     browser.Await(render.capture(world, browser.Object.{ samples: 1, bounces: 1 }))
     browser.Await(nextFrame())
     browser.Await(nextFrame())
@@ -447,6 +450,161 @@ func lifecycle(device: browser.Value) {
     return true
 }
 
+// Put the light to the right of the view. The blocker at x=1.9 is
+// outside the camera frustum but lies on the ray to the center pixel.
+func beam(device: browser.Value) {
+    let env = browser.Global()
+    let s = fixture(device)
+    let c = s.config
+    c.environment = browser.Object.{ sky: [0, 0, 0], ground: [0, 0, 0] }
+    c.materials.set([128, 128, 255, 0])
+    c.maxLights = 66
+    c.spotShadowSide = 512
+    let lamp = browser.Object.{ index: 65, direction: [-2.85, 0, -1.5], angle: 41, softness: 0.27 }
+    let fill = browser.Object.{ index: 0, direction: [0, 0, -1], angle: 50, softness: 0 }
+    let rim = browser.Object.{ index: 32, direction: [1, 1, 1] }
+    let top = browser.Object.{ index: 33, direction: [0, -1, 0] }
+    let bad = [false, [lamp, lamp], [lamp, fill, top, rim, lamp], [browser.Object.{ index: 66, direction: [0, -1, 0] }], [browser.Object.{ index: 1.5, direction: [0, -1, 0] }], [browser.Object.{ index: 0, direction: [0, 0, 0] }], [browser.Object.{ index: 0, direction: [1, 0, env.NaN] }], [browser.Object.{ index: 0, direction: [1, 0] }], [browser.Object.{ index: 0, direction: [0, 1, 0], angle: 0 }], [browser.Object.{ index: 0, direction: [0, 1, 0], angle: 167 }], [browser.Object.{ index: 0, direction: [0, 1, 0], softness: 1.1 }]]
+    for opts in bad {
+        c.spotlights = opts
+        let rejected = browser.Try(|unused: browser.Value| {
+            scene3d.destroyScene3D(open(s))
+            return false
+        }, |err: browser.Value| true)
+        expect(rejected, "Invalid spotlight setup")
+    }
+    c.spotlights = [top, lamp, fill, rim]
+    c.meshes.push(panel(1.9, -1, 0.15, 1))
+    s.lights = browser.New(env.Float32Array, 66 * 8)
+    for i in 0..66 {
+        s.lights[8 * i + 3] = 0.01
+    }
+    s.lights.set([2.85, 0, -0.5, 6, 25, 0, 0, 0], 65 * 8)
+    s.lights.set([0, 0, -0.26, 5, 0, 2, 0, 0], 0)
+    s.lights.set([0, 0, -0.26, 5, 0, 0, 2, 0], 31 * 8)
+    s.frame[63] = 1
+    let r = open(s)
+    let shaded = browser.Await(scan(s, r))
+    s.poses[28] = 7
+    let bright = browser.Await(scan(s, r))
+    s.poses[28] = 0
+    s.frame[63] = 0
+    let bypass = browser.Await(scan(s, r))
+    lamp.direction = [1, 0, 0]
+    let reversed = browser.Await(scan(s, r))
+    s.lights = s.lights.subarray(0, 32 * 8)
+    s.frame[63] = 1
+    let short = browser.Await(scan(s, r))
+    top.direction = [1, 0, 0]
+    lamp.direction = [0, 0, 0]
+    let rejected = browser.Try(|unused: browser.Value| {
+        scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+        return false
+    }, |err: browser.Value| true)
+    expect(rejected, "Invalid spotlight edit")
+    let previous = browser.Await(scene3d.snapshot(r))
+    expect(previous.spots[8] == 0 && previous.spots[9] == -1, "Invalid edit changed the last exposure")
+    scene3d.destroyScene3D(r)
+    s.image.destroy()
+    expect(shaded[512] < 5 && bright[512] > 120, "Offscreen object missed the spotlight shadow")
+    expect(env.Math.abs(bypass[512] - bright[512]) <= 1, "Disabling shadows lost the cone")
+    expect(reversed[512] == 0 && short[512] == 0, "Stale beam after aim or light count changed")
+    // The green cone and the adjacent blue point light share intensity
+    // and range. Both reach the center. Only the point reaches the edge.
+    for row in [shaded, bright, bypass, reversed, short] {
+        expect(row[513] > 110 && row[513] == row[514], "Other lights changed")
+        expect(row[21] == 0 && row[22] > 45, "Spotlight leaked beyond cone")
+    }
+    return browser.Object.{ rejected: bad.length + 1, shaded: shaded[512], lit: bright[512], edge: [short[21], short[22]] }
+}
+
+// The two capture kernels must agree about the cone even when the light
+// object is edited again before the submitted frame is read back.
+func tracedBeam(device: browser.Value) {
+    let env = browser.Global()
+    let s = fixture(device)
+    let camera = browser.Object.{ eye: [0, 0, 0], matrix: s.frame, lens: 35, stop: 8, distance: 2 }
+    s.config.environment = browser.Object.{ sky: [0, 0, 0], ground: [0, 0, 0] }
+    s.config.materials.set([128, 128, 255, 0])
+    let lamp = browser.Object.{ index: 0, direction: [0, 0, -1], angle: 38 }
+    s.config.spotlights = [lamp]
+    s.lights = browser.New(env.Float32Array, [0, 0, -0.2, 5, 5, 2, 1, 0.2])
+    let r = open(s)
+    let world = browser.Object.{ renderer: r, camera: camera, config: s.config }
+    let values = []
+    for textured in [true, false] {
+        for side in [-1, 1] {
+            lamp.direction = [0, 0, side]
+            scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+            lamp.direction[2] = -side
+            let options = browser.Object.{ aperture: 0, samples: 2, grain: 0, bloom: 0, bounces: 0, sky: [0, 0, 0], denoise: 0, textured: textured }
+            browser.Await(render.capture(world, options))
+            let pixels = browser.Await(readLine(s))
+            if side < 0 {
+                expect(pixels[512] > 100 && pixels[96] == 0, "Missing traced cone")
+            } else {
+                expect(pixels[512] == 0, "Traced lamp ignored its direction")
+            }
+            values.push(pixels[512])
+        }
+    }
+    scene3d.destroyScene3D(r)
+    s.image.destroy()
+    return values
+}
+
+// Scale the blocker as it moves along the light ray. Its hard shadow
+// has constant width. A finite source should soften the farther shadow.
+func spotWidth(device: browser.Value) {
+    let s = fixture(device)
+    s.frame[63] = 1
+    s.config.materials.set([128, 128, 240, 0])
+    s.config.environment = browser.Object.{ sky: [0, 0, 0], ground: [0, 0, 0], softShadows: true }
+    s.config.spotlights = [browser.Object.{ index: 0, direction: [-1.8, 0, -1.68], angle: 90 }]
+    s.lights = browser.New(browser.Global().Float32Array, [1.8, 0, -0.32, 6, 13, 8, 5, 0.24])
+    let reference = browser.Await(drawOnce(s))
+    let widths = []
+    for t in [0.15, 0.52] {
+        s.config.meshes[1] = panel(1.8 * t, -2 + 1.68 * t, 0.43 * (1 - t), 1)
+        let row = browser.Await(drawOnce(s))
+        var width = 0
+        for x in 65..127 {
+            let level = row[4 * x] / reference[4 * x]
+            if level > 0.16 && level < 0.85 {
+                width += 1
+            }
+        }
+        widths.push(width)
+    }
+    s.image.destroy()
+    expect(widths[0] > 0 && widths[1] >= widths[0] + 5, "Spotlight penumbra did not widen with distance")
+    return widths
+}
+
+// The cone crosses the view ray before it hits the wall. The wall is
+// outside the beam, so the central pixel records light scattered in air.
+func mist(device: browser.Value) {
+    let s = fixture(device)
+    s.frame[63] = 1
+    let c = s.config
+    c.materials.set([128, 128, 255, 0])
+    c.environment = browser.Object.{ sky: [0, 0, 0], ground: [0, 0, 0] }
+    c.haze = 0.47
+    c.spotlights = [browser.Object.{ index: 0, direction: [-2.85, 0, -0.75], angle: 14 }]
+    c.meshes.push(panel(1.9, -0.75, 0.38, 1))
+    s.lights = browser.New(browser.Global().Float32Array, [2.85, 0, -0.5, 6, 62, 0, 0, 0.14])
+    let r = open(s)
+    let shade = browser.Await(scan(s, r))
+    s.poses[28] = 6
+    let clear = browser.Await(scan(s, r))
+    c.spotlights[0].direction = [1, 0, 0]
+    let dark = browser.Await(scan(s, r))
+    s.image.destroy()
+    scene3d.destroyScene3D(r)
+    expect(shade[512] < 5 && clear[512] > 45 && dark[512] < 5, "Haze missed the spotlight or its shadow")
+    return [shade[512], clear[512], dark[512]]
+}
+
 func run() {
     let env = browser.Global()
     let adapter = browser.Await(env.navigator.gpu.requestAdapter())
@@ -454,6 +612,10 @@ func run() {
     let s = fixture(device)
     device.pushErrorScope("validation")
     let report = browser.Object.{ rejected: validInput(s) }
+    report.beams = browser.Await(beam(device))
+    report.tracedBeam = browser.Await(tracedBeam(device))
+    report.mist = browser.Await(mist(device))
+    report.variable = browser.Await(spotWidth(device))
     report.furnace = browser.Await(furnace(s))
     report.lobes = browser.Await(lobe(s))
     report.background = browser.Await(backdrop(s))

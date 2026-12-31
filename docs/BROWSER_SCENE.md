@@ -166,6 +166,26 @@ For a scene with many local lights, try `environment.filteredEnergy: true` and m
 
 For a custom pipeline, `openpbr.filteredShader()` uses the same buffer at binding 22 as `openpbr.shader()`. Also bind the first 88 four-channel entries from `openpbr.pack` as an 11 × 8 `rgba16float` texture at binding 29 and a linear clamp sampler at binding 30, all in group 0. Use `openpbr.shader()` for full-precision interpolation without the extra bindings.
 
+## Aim a spotlight
+
+The [kinetic sculpture](../examples/browser_motion/main.kd) has a warm key light above the blades and a blue light behind them. Add a spotlight before you call `scene.show`. Aim it with a direction vector. To light a particular point, subtract the lamp position from that point.
+
+```kuda
+let key = scene.spotlight(world, [-1.9, 2.9, 1.4], [1.9, -1.74, -1.4], [31, 20, 12], 7, 54)
+key.softness = 0.4
+key.radius = 0.16
+```
+
+The last two arguments set the range in scene units and the full cone angle in degrees (2 to 165). Change `direction`, `angle` or `softness` on the returned light to move or reshape the beam. Position, color and range work as they do for `scene.light`.
+
+- `softness` controls the edge of the beam. At 0 the edge is sharp. At 1 the light starts fading at the center. The default is 0.28.
+- `radius` controls the size of the emitter. With `environment.softShadows` enabled, a wider lamp gives objects softer shadows as they move away from the surface below them.
+- Set `haze` on the scene to see shafts of light in the air. Turning off shadows keeps the shape of the beam.
+
+Up to four of the scene's lights can be spotlights. Each active spotlight adds one depth pass when shadows are on. The `spotShadowSide` scene option sets the shadow map width and height in pixels, both 512 by default. A traced still uses the submitted light positions and cones unless you supply a separate light list.
+
+For `scene3d.createScene3D`, use material maps and set `spotlights` to an array of objects such as `browser.Object.{ index: 0, direction: [0, -1, 0], angle: 54 }`. Each index selects a distinct row in the light buffer. Leave that row out of the frame to turn the lamp off. The renderer reads its position, range, color and radius from the same eight values as a point light.
+
 ## Soften bright reflections
 
 Try a little diffusion on a metal edge or a bright lamp against a dark wall. The [studio camera](../examples/browser_studio/main.kd) uses these settings to soften reflections on the brass trim.
