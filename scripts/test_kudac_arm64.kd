@@ -226,6 +226,298 @@ func instructions() -> bool uses /io/stderr:wo {
     return true
 }
 
+func buildFacts(name: str, source: str, platform: str, option: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = path("t.kd")
+    let out = path(name)
+    let factsFile = cat(out, ".facts.json")
+    fs.unlink(out)
+    fs.unlink(factsFile)
+    let res = fs.write_file(src, source.bytes())
+    if res.err != 0 || res.val != source.len {
+        eprintln("FAIL writing {}", src)
+        return false
+    }
+    let args: [10]str = ["-i", "PATH=", compiler, "build", cat("--platform=", platform), "--facts", option, "-o", out, src]
+    if run("/usr/bin/env", args) == 0 {
+        return true
+    }
+    eprintln("FAIL building {} for {} with --facts {}\n{}", name, platform, option, text())
+    return false
+}
+
+func hasVectorFact(name: str, fnName: str, want: usize) -> bool uses /fs:ro, /io/stderr:wo {
+    let factsFile = cat(path(name), ".facts.json")
+    let f = fs.open_ro(factsFile)
+    if f.err != 0 {
+        eprintln("FAIL opening {}", factsFile)
+        return false
+    }
+    defer fs.close(f.val)
+    let data = fs.pread(f.val, 0 as u64, output[..])
+    if data.err != 0 {
+        eprintln("FAIL reading {}", factsFile)
+        return false
+    }
+    var digitBuf: [20]u8
+    var at: usize = 20
+    var rest = want
+    while at == 20 || rest != 0 {
+        at -= 1
+        digitBuf[at] = 48u8 + ((rest % 10) as u8)
+        rest /= 10
+    }
+    let wantName = cat("\"name\": \"", cat(fnName, "\""))
+    let wantVec = cat("\"vectors\": ", cat(digitBuf[at..20].as_str(), "}"))
+    var start: usize
+    for i in 0..data.val {
+        if output[i] != 10u8 {
+            continue
+        }
+        let line = output[start..i].as_str()
+        start = i + 1
+        if str.contains(line, wantName) && str.contains(line, wantVec) {
+            return true
+        }
+    }
+    eprintln("FAIL {} missing {} and {}", factsFile, wantName, wantVec)
+    return false
+}
+
+func hasOpcode(mask: usize, want: usize) -> bool {
+    var at: usize = 192
+    while at + 4 <= size {
+        if (little(at, 4) & mask) == want {
+            return true
+        }
+        at += 4
+    }
+    return false
+}
+
+func checkPacked(what: str, source: str, wantVec: usize, opMask1: usize, opWant1: usize, opMask2: usize, opWant2: usize, opMask3: usize, opWant3: usize) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    if !buildFacts("neon", source, "linux/arm64", "--simd=auto") {
+        return false
+    }
+    if !hasVectorFact("neon", "t.work", wantVec) {
+        eprintln("FAIL {}: linux/arm64 --simd=auto vectors != {}", what, wantVec)
+        return false
+    }
+    if wantVec > 0 {
+        if !load("neon") {
+            eprintln("FAIL {}: loading neon binary", what)
+            return false
+        }
+        if opMask1 != 0 && !hasOpcode(opMask1, opWant1) {
+            eprintln("FAIL {}: missing opcode {} (mask {})", what, opWant1, opMask1)
+            return false
+        }
+        if opMask2 != 0 && !hasOpcode(opMask2, opWant2) {
+            eprintln("FAIL {}: missing opcode {} (mask {})", what, opWant2, opMask2)
+            return false
+        }
+        if opMask3 != 0 && !hasOpcode(opMask3, opWant3) {
+            eprintln("FAIL {}: missing opcode {} (mask {})", what, opWant3, opMask3)
+            return false
+        }
+    }
+    if !buildFacts("neon_scalar", source, "linux/arm64", "--simd=scalar") {
+        return false
+    }
+    if !hasVectorFact("neon_scalar", "t.work", 0) {
+        eprintln("FAIL {}: linux/arm64 --simd=scalar vectors != 0", what)
+        return false
+    }
+    if runner != "" {
+        if !agrees(what, source, "--simd=auto", 0, "", "") {
+            return false
+        }
+    }
+    used = mark
+    println("PASS {}", what)
+    return true
+}
+
+func packedLoops() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let arith4 = """
+        pkg t
+        var a: [4]f32
+        var b: [4]f32
+        var c: [4]f32
+        var out: [4]f32
+        func work() {
+            for i in 0..4 {
+                out[i] = (a[i] + b[i]) * (a[i] - c[i])
+            }
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            for i in 0..4 { a[i] = (i as f32) + 1.5; b[i] = 2.25; c[i] = 0.5 }
+            work()
+            println("{} {} {} {}", math.f32_bits(out[0]), math.f32_bits(out[1]), math.f32_bits(out[2]), math.f32_bits(out[3]))
+            return 0
+        }
+        """
+    if !checkPacked("arm64 NEON 4-lane f32 add/sub/mul", arith4, 1, 0xffe0fc00, 0x4e20d400, 0xffe0fc00, 0x4ea0d400, 0xffe0fc00, 0x6e20dc00) {
+        return false
+    }
+    // Verify darwin/arm64 also packs the loop.
+    if !buildFacts("neon_mac", arith4, "darwin/arm64", "--simd=auto") || !hasVectorFact("neon_mac", "t.work", 1) {
+        return false
+    }
+    println("PASS darwin/arm64 NEON 4-lane f32 packed loop")
+    let sqrtDiv4 = """
+        pkg t
+        var a: [4]f32
+        var b: [4]f32
+        var out: [4]f32
+        func work() {
+            for i in 0..4 {
+                out[i] = b[i] / sqrt(a[i])
+            }
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            for i in 0..4 { a[i] = ((i + 1) * (i + 1)) as f32; b[i] = 12.0 }
+            work()
+            println("{} {} {} {}", math.f32_bits(out[0]), math.f32_bits(out[1]), math.f32_bits(out[2]), math.f32_bits(out[3]))
+            return 0
+        }
+        """
+    if !checkPacked("arm64 NEON 4-lane f32 sqrt/div", sqrtDiv4, 1, 0xfffffc00, 0x6ea1f800, 0xffe0fc00, 0x6e20fc00, 0, 0) {
+        return false
+    }
+    let minMax4 = """
+        pkg t
+        var a: [4]f32
+        var b: [4]f32
+        var out: [4]f32
+        func work(lo: f32) {
+            for i in 0..4 {
+                var v = b[i]
+                if a[i] < v { v = a[i] }
+                if lo > v { v = lo }
+                out[i] = v
+            }
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            a[0] = -1.0; b[0] = 2.0
+            a[1] = 3.0;  b[1] = 2.5
+            a[2] = 0.0;  b[2] = -0.0
+            a[3] = 5.0;  b[3] = 4.0
+            work(1.0)
+            println("{} {} {} {}", math.f32_bits(out[0]), math.f32_bits(out[1]), math.f32_bits(out[2]), math.f32_bits(out[3]))
+            return 0
+        }
+        """
+    if !checkPacked("arm64 NEON 4-lane f32 ordered min/max (fcmgt+bsl)", minMax4, 1, 0xffe0fc00, 0x6ea0e400, 0xffe0fc00, 0x6e601c00, 0, 0) {
+        return false
+    }
+    let arith8 = """
+        pkg t
+        var a: [8]f32
+        var b: [8]f32
+        var out: [8]f32
+        func work() {
+            for i in 0..8 {
+                out[i] = (a[i] + b[i]) * (a[i] - b[i])
+            }
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            for i in 0..8 { a[i] = i as f32; b[i] = 0.5 }
+            work()
+            println("{} {} {} {}", math.f32_bits(out[0]), math.f32_bits(out[3]), math.f32_bits(out[4]), math.f32_bits(out[7]))
+            return 0
+        }
+        """
+    if !checkPacked("arm64 NEON 8-lane f32 loop (2x4 halves)", arith8, 1, 0xffe0fc00, 0x4e20d400, 0xffc00000, 0x3dc00000, 0xffc00000, 0x3d800000) {
+        return false
+    }
+    let st4Pack = """
+        pkg t
+        var x: [8]f32
+        var y: [8]f32
+        var z: [8]f32
+        var pts: [8][4]f32
+        func work() {
+            for i in 0..8 {
+                pts[i][0] = x[i]
+                pts[i][1] = y[i]
+                pts[i][2] = z[i]
+                pts[i][3] = 1.0
+            }
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            for i in 0..8 { x[i] = i as f32; y[i] = (i * 2) as f32; z[i] = (i * 3) as f32 }
+            work()
+            println("{} {} {} {}", math.f32_bits(pts[0][0]), math.f32_bits(pts[0][3]), math.f32_bits(pts[7][2]), math.f32_bits(pts[7][3]))
+            return 0
+        }
+        """
+    if !checkPacked("arm64 NEON 4-field interleaved transpose (st4)", st4Pack, 1, 0xfffffc1f, 0x4c000800, 0, 0, 0, 0) {
+        return false
+    }
+    let stridedPack = """
+        pkg t
+        var x: [4]f32
+        var y: [4]f32
+        var z: [4]f32
+        var recs: [4][6]f32
+        func work() {
+            for i in 0..4 {
+                recs[i][0] = x[i]
+                recs[i][1] = y[i]
+                recs[i][2] = z[i]
+                recs[i][3] = 1.0
+            }
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            for i in 0..4 { x[i] = i as f32; y[i] = (i + 10) as f32; z[i] = (i + 20) as f32 }
+            work()
+            println("{} {} {} {}", math.f32_bits(recs[0][0]), math.f32_bits(recs[0][3]), math.f32_bits(recs[3][2]), math.f32_bits(recs[3][3]))
+            return 0
+        }
+        """
+    if !checkPacked("arm64 NEON strided 4-field transpose (trn1+zip1+str q)", stridedPack, 1, 0xffe0fc00, 0x4e802800, 0xffe0fc00, 0x4ec03800, 0xffc00000, 0x3d800000) {
+        return false
+    }
+    let aliased = """
+        pkg t
+        var a: [4]f32
+        func work() {
+            for i in 0..4 {
+                a[i] = a[i] + a[0]
+            }
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            for i in 0..4 { a[i] = (i + 1) as f32 }
+            work()
+            println("{} {} {} {}", math.f32_bits(a[0]), math.f32_bits(a[1]), math.f32_bits(a[2]), math.f32_bits(a[3]))
+            return 0
+        }
+        """
+    if !checkPacked("arm64 NEON rejects same-region broadcast+write aliasing", aliased, 0, 0, 0, 0, 0, 0, 0) {
+        return false
+    }
+    let shifted = """
+        pkg t
+        var a: [8]f32
+        func work() {
+            for i in 0..4 {
+                a[i + 1] = a[i] + 1.0
+            }
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            for i in 0..8 { a[i] = i as f32 }
+            work()
+            println("{} {} {} {}", math.f32_bits(a[1]), math.f32_bits(a[2]), math.f32_bits(a[3]), math.f32_bits(a[4]))
+            return 0
+        }
+        """
+    if !checkPacked("arm64 NEON rejects shifted dependency loop", shifted, 0, 0, 0, 0, 0, 0, 0) {
+        return false
+    }
+    return true
+}
+
 func files() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let bare = """
         pkg bare
@@ -1527,7 +1819,7 @@ func one(id: usize) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:w
 }
 
 func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    return files() && (runner == "" || programs()) && generated()
+    return files() && packedLoops() && (runner == "" || programs()) && generated()
 }
 
 func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {

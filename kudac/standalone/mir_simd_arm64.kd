@@ -261,3 +261,249 @@ func mirArmSimdSumOut(i: usize) {
     here(done)
     mirFpDone(i, 0)
 }
+
+// 128-bit NEON encodings for packed 4/8-lane f32 loops and 4-field record
+// transposes. Only x0..x2, x16, x17 and v0..v2 are used as scratch in packed
+// loops; interleaved stores additionally reuse v3..v5 once mirSeparateStreams
+// verifies no scalar FP value is live in v3..v7 across the loop entry.
+const (
+    NeonLdrQ: usize = 0x3dc00000 // ldr qD, [xN, #imm12*16]
+    NeonStrQ: usize = 0x3d800000 // str qS, [xN, #imm12*16]
+    NeonDupElem4s: usize = 0x4e040400 // dup vD.4s, vN.s[0]
+    NeonDupGpr4s: usize = 0x4e040c00 // dup vD.4s, wN
+    NeonMoviZero: usize = 0x6f00e400 // movi vD.2d, #0
+    NeonFadd4s: usize = 0x4e20d400 // fadd vD.4s, vN.4s, vM.4s
+    NeonFsub4s: usize = 0x4ea0d400 // fsub vD.4s, vN.4s, vM.4s
+    NeonFmul4s: usize = 0x6e20dc00 // fmul vD.4s, vN.4s, vM.4s
+    NeonFdiv4s: usize = 0x6e20fc00 // fdiv vD.4s, vN.4s, vM.4s
+    NeonFsqrt4s: usize = 0x6ea1f800 // fsqrt vD.4s, vN.4s
+    NeonFcmgt4s: usize = 0x6ea0e400 // fcmgt vD.4s, vN.4s, vM.4s
+    NeonBsl16b: usize = 0x6e601c00 // bsl vD.16b, vN.16b, vM.16b
+    NeonOrr16b: usize = 0x4ea01c00 // orr vD.16b, vN.16b, vM.16b
+    NeonSt4_4s: usize = 0x4c000800 // st4 {vT.4s..vT+3.4s}, [xN]
+    NeonTrn1_4s: usize = 0x4e802800 // trn1 vD.4s, vN.4s, vM.4s
+    NeonTrn2_4s: usize = 0x4e806800 // trn2 vD.4s, vN.4s, vM.4s
+    NeonZip1_2d: usize = 0x4ec03800 // zip1 vD.2d, vN.2d, vM.2d
+    NeonZip2_2d: usize = 0x4ec07800 // zip2 vD.2d, vN.2d, vM.2d
+)
+
+func mirArmQMem(isLoad: bool, vreg: usize, m: Operand) {
+    let p = armLinked(m)
+    let op = if isLoad {
+        NeonLdrQ
+    } else {
+        NeonStrQ
+    }
+    if p.base != 0 && p.index == 0 && (p.disp & 15) == 0 && (p.disp >> 4) < 4096 {
+        arm(op | ((p.disp >> 4) << 10) | ((p.base - 1) << 5) | vreg)
+        return
+    }
+    loadAddress(16, m)
+    arm(op | (16 << 5) | vreg)
+}
+
+func mirArmQMemBase(isLoad: bool, vreg: usize, base: usize, offset: usize) {
+    let op = if isLoad {
+        NeonLdrQ
+    } else {
+        NeonStrQ
+    }
+    if (offset & 15) == 0 && (offset >> 4) < 4096 {
+        arm(op | ((offset >> 4) << 10) | (base << 5) | vreg)
+        return
+    }
+    armPlus(16, base, offset)
+    arm(op | (16 << 5) | vreg)
+}
+
+func mirArmPackedInput(x: usize, h: usize, scratch: usize) -> usize {
+    if insts[x].block == h {
+        return mirFpGoal(x)
+    }
+    mirFpFetch(scratch, x)
+    arm(NeonDupElem4s | (scratch << 5) | scratch)
+    return scratch
+}
+
+func mirArmPackedInstruction(i: usize, h: usize, offset: usize) {
+    let op = insts[i].op
+    if op == MAddr {
+        if offset == 0 {
+            mirOne(i, 0)
+        }
+        return
+    }
+    if op == MFcmp {
+        return
+    }
+    if op == MStore {
+        let src = mirArmPackedInput(insts[i].c, h, 1)
+        let addr = mirBaseOf(insts[i].a, insts[i].n + offset, 0)
+        mirArmQMem(false, src, addr)
+        return
+    }
+    let dst = mirFpGoal(i)
+    if op == MLoad {
+        let scalar = insts[i].b == 0
+        let extra = if scalar {
+            0usize
+        } else {
+            offset
+        }
+        let addr = mirBaseOf(insts[i].a, insts[i].n + extra, 0)
+        if scalar {
+            mirArmFpLoadMem(dst, addr, F32)
+            arm(NeonDupElem4s | (dst << 5) | dst)
+        } else {
+            mirArmQMem(true, dst, addr)
+        }
+        return
+    }
+    let lhs = mirArmPackedInput(insts[i].a, h, 0)
+    if op == MSqrt {
+        arm(NeonFsqrt4s | (lhs << 5) | dst)
+        return
+    }
+    let rhs = mirArmPackedInput(insts[i].b, h, 1)
+    if op == MPick {
+        // Match "if a < b { a } else { b }" (and ">"), preserving b on ties
+        // and unordered (NaN) comparisons. v2 is always scratch here.
+        if insts[insts[i].c].s == CmpUgt {
+            arm(NeonFcmgt4s | (rhs << 16) | (lhs << 5) | 2)
+        } else {
+            arm(NeonFcmgt4s | (lhs << 16) | (rhs << 5) | 2)
+        }
+        arm(NeonBsl16b | (rhs << 16) | (lhs << 5) | 2)
+        if dst != 2 {
+            arm(NeonOrr16b | (2 << 16) | (2 << 5) | dst)
+        }
+        return
+    }
+    let code = match op {
+        MSub => NeonFsub4s,
+        MMul => NeonFmul4s,
+        MDiv => NeonFdiv4s,
+        _ => NeonFadd4s,
+    }
+    arm(code | (rhs << 16) | (lhs << 5) | dst)
+}
+
+func mirArmInterleaveInput(src: usize, vreg: usize, start: usize) {
+    if insts[src].op == MLoad {
+        let m = mirBaseOf(insts[src].a, insts[src].n + start * 4, 0)
+        mirArmQMem(true, vreg, m)
+    } else if insts[src].n == 0 {
+        arm(NeonMoviZero | vreg)
+    } else {
+        armNumber(17, insts[src].n & 0xffffffff)
+        arm(NeonDupGpr4s | (17 << 5) | vreg)
+    }
+}
+
+// Transpose 4x4 f32 tile from v0..v3 into rows in v2..v5 using only v0..v5.
+func mirArmTransposeTile() {
+    arm(NeonTrn1_4s | (1 << 16) | (0 << 5) | 4) // v4 = [a0, b0, a2, b2]
+    arm(NeonTrn2_4s | (1 << 16) | (0 << 5) | 5) // v5 = [a1, b1, a3, b3]
+    arm(NeonTrn1_4s | (3 << 16) | (2 << 5) | 0) // v0 = [c0, d0, c2, d2]
+    arm(NeonTrn2_4s | (3 << 16) | (2 << 5) | 1) // v1 = [c1, d1, c3, d3]
+    arm(NeonZip1_2d | (0 << 16) | (4 << 5) | 2) // v2 = [a0, b0, c0, d0]
+    arm(NeonZip1_2d | (1 << 16) | (5 << 5) | 3) // v3 = [a1, b1, c1, d1]
+    arm(NeonZip2_2d | (0 << 16) | (4 << 5) | 4) // v4 = [a2, b2, c2, d2]
+    arm(NeonZip2_2d | (1 << 16) | (5 << 5) | 5) // v5 = [a3, b3, c3, d3]
+}
+
+func mirArmInterleaveOut(plan: &MirInterleave, lanes: usize) {
+    // x2 holds the first record. Address materialization and broadcasts use
+    // x0, x16, and x17, leaving x2 intact across all column groups.
+    mirFetch(2, plan.base)
+    if plan.index != 0 {
+        mirFetch(0, plan.index)
+        arm(0x8b000042) // add x2, x2, x0
+    }
+    let rows: [4]usize = [2, 3, 4, 5]
+    var start: usize
+    while start < lanes {
+        var col: usize
+        while col < plan.fields / 4 {
+            for r in 0..4 {
+                mirArmInterleaveInput(plan.sources[col * 4 + r], r, start)
+            }
+            if plan.stride == 16 && plan.fields == 4 {
+                let offset = start * plan.stride
+                if offset == 0 {
+                    arm(NeonSt4_4s | (2 << 5)) // st4 {v0.4s..v3.4s}, [x2]
+                } else {
+                    armPlus(16, 2, offset)
+                    arm(NeonSt4_4s | (16 << 5)) // st4 {v0.4s..v3.4s}, [x16]
+                }
+                col += 1
+                continue
+            }
+            mirArmTransposeTile()
+            for r in 0..4 {
+                let offset = (start + r) * plan.stride + col * 16
+                mirArmQMemBase(false, rows[r], 2, offset)
+            }
+            col += 1
+        }
+        start += 4
+    }
+}
+
+func mirArmPackedLoop(h: usize, next: usize) -> bool {
+    let first = blocks[h].first
+    let end = blocks[h].last
+    guard insts[first].op == MPhi && insts[end].op == MBranch else {
+        return false
+    }
+    let back = insts[end].n
+    let jumpBack = blocks[back].first
+    guard jumpBack == blocks[back].last && insts[jumpBack].op == MJump && insts[jumpBack].n == h && insts[end].s != back else {
+        return false
+    }
+    let compare = insts[end].prev
+    let step = insts[compare].a
+    guard insts[end].a == compare && insts[compare].op == MCmp && insts[compare].s == CmpUlt && mirUseCount[compare] == 1 else {
+        return false
+    }
+    let limit = insts[compare].b
+    guard mirIs(limit, 4) || mirIs(limit, 8) else {
+        return false
+    }
+    let edge = mirTrueEdge(back)
+    var phi = first
+    var last = compare
+    if insts[insts[first].next].op == MPhi {
+        phi = insts[first].next
+        last = insts[compare].prev
+        guard mirPackedCounter(h, first, last, edge) && mirUseCount[last] == 1 else {
+            return false
+        }
+    }
+    guard insts[last].prev == step && mirPackedCounter(h, phi, step, edge) && mirIs(insts[step].b, 1) && mirUseCount[step] == 2 else {
+        return false
+    }
+    let lanes = insts[limit].n
+    if first == phi && mirPackedBody(h, phi, step, lanes) {
+        // ARM64 NEON is 128-bit, so an eight-lane batch runs as two 4-lane halves.
+        for part in 0..lanes / 4 {
+            var i = insts[phi].next
+            while i != step {
+                mirArmPackedInstruction(i, h, part * 16)
+                i = insts[i].next
+            }
+        }
+    } else {
+        var plan: MirInterleave
+        guard mirInterleaveBody(h, phi, step, lanes, &mut plan) else {
+            return false
+        }
+        mirArmInterleaveOut(&plan, lanes)
+    }
+    checkTally.loops += 1
+    let exit = mirLanding(insts[end].s)
+    if exit != next {
+        mirLeap(0, exit)
+    }
+    return true
+}
