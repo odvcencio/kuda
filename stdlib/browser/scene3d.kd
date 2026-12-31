@@ -438,7 +438,7 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     let work = d.createShaderModule(browser.Object.{ code: declarations(s) + culling(s) })
     var effect = "fn caustic(v: Varying, diffuse: vec3f) -> vec3f " + browser.Global().String.fromCharCode(123) + " return vec3f(0); }"
     if s.volume {
-        effect = refraction() + scattering(s.caustics)
+        effect = refraction(!(!s.causticBounds)) + scattering(s.caustics)
     }
     if s.mirror {
         effect += "\n" + reflections(s)
@@ -502,6 +502,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     if s.heightFog {
         fragment.constants = browser.Global().Object.assign(fragment.constants ?? browser.Object.{  }, s.heightFog)
     }
+    if s.causticBounds {
+        fragment.constants = browser.Global().Object.assign(fragment.constants ?? browser.Object.{  }, s.causticBounds)
+    }
     if s.screen {
         fragment.constants = browser.Global().Object.assign(fragment.constants ?? browser.Object.{  }, s.screen)
     }
@@ -540,7 +543,7 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
         let tex = d.createTexture(browser.Object.{ dimension: "3d", size: [160, 90, 33], format: "rgba16float", usage: usage.TEXTURE_BINDING + usage.STORAGE_BINDING })
         s.owned.push(tex)
         let volume = tex.createView()
-        let shader = d.createShaderModule(browser.Object.{ code: declarations(s) + refraction() + integration(s, s.caustics, s.haze > 0) })
+        let shader = d.createShaderModule(browser.Object.{ code: declarations(s) + refraction(!(!s.causticBounds)) + integration(s, s.caustics, s.haze > 0) })
         let shaderStage = browser.Object.{ module: shader, entryPoint: "integrate" }
         let resources = [buf(0, s.frame), entry(4, s.shadow), entry(2, pcf), entry(3, volume)]
         if s.haze > 0 {
@@ -549,6 +552,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
                 spotInputs(s, resources)
             }
             shaderStage.constants = browser.Object.{ density: s.haze }
+        }
+        if s.causticBounds {
+            shaderStage.constants = browser.Global().Object.assign(shaderStage.constants ?? browser.Object.{  }, s.causticBounds)
         }
         s.integrate = d.createComputePipeline(browser.Object.{ layout: "auto", compute: shaderStage })
         s.rays = bind(s, s.integrate, resources)
@@ -938,6 +944,10 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
         s.prepass = config.prepass ?? false
         s.caustics = config.caustics ?? false
         s.haze = setting(config.haze ?? 0, 0, 1)
+        if (config.causticBounds ?? null) != null {
+            require(s.caustics, "causticBounds needs caustics")
+            s.causticBounds = causticBox(config.causticBounds)
+        }
         s.volume = s.caustics || s.haze > 0
         if s.panorama || (s.probe && s.probe.prefilter) {
             prepareRadiance(s)
@@ -1926,19 +1936,55 @@ func scattering(caustics: bool) -> str {
     return code
 }
 
-func refraction() -> str {
+// Both the volume integrator and the receiving surfaces use the same
+// world-space box. Check the values the shader will actually receive.
+func causticBox(box: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let lo = box.min
+    let hi = box.max
+    require(lo && hi && lo.length == 3 && hi.length == 3, "causticBounds requires min and max corners")
+    let sides = []
+    for i in 0..3 {
+        require(env.Number.isFinite(lo[i]) && env.Number.isFinite(hi[i]), "expected finite caustic bounds")
+        let span = m.fround(m.fround(hi[i]) - m.fround(lo[i]))
+        require(span > 0 && env.Number.isFinite(span), "invalid caustic span")
+        sides.push(span)
+    }
+    let half = 0.5 * m.min(sides[0], sides[1], sides[2])
+    let fade = box.feather ?? (0.2 * half)
+    require(env.Number.isFinite(fade) && fade >= 0 && m.fround(fade) <= half, "caustic feather exceeds half the shortest side")
+    return browser.Object.{ lowX: lo[0], lowY: lo[1], lowZ: lo[2], highX: hi[0], highY: hi[1], highZ: hi[2], causticFade: fade }
+}
+
+func refraction(bounded: bool) -> str {
     let open = browser.Global().String.fromCharCode(123)
     var code = ""
+    if bounded {
+        code += "override lowX:f32; override lowY:f32; override lowZ:f32;\n"
+        code += "override highX:f32; override highY:f32; override highZ:f32;\n"
+        code += "override causticFade:f32;\n"
+    }
     // Focus of a thin refracting sheet. Three traveling waves curve the
     // sheet. Limit the inverse Jacobian near folds to avoid flashing.
     code += "fn focus(p: vec3f) -> f32 " + open + "\n"
+    if bounded {
+        code += "    let inner = min(p-vec3f(lowX,lowY,lowZ),vec3f(highX,highY,highZ)-p);\n"
+        code += "    let edge = min(inner.x,min(inner.y,inner.z));\n"
+        code += "    if (edge<=0.) \x7b return 0.; }\n"
+        code += "    let cover = select(1.,smoothstep(0.,max(causticFade,1e-8),edge),causticFade>0.);\n"
+    }
     code += "    let q = p.xz - p.y*f.sun.xz/max(f.sun.y,0.1);\n"
     code += "    let phase = vec3f(q.x*2.3+q.y, q.y*2.65-q.x, 3.1*(q.x+q.y));\n"
     code += "    let c = cos(phase+f.size.z*vec3f(1.1,-0.75,0.58));\n"
     code += "    let a = 1.0+dot(c,vec3f(0.83,0.12,0.35));\n"
     code += "    let b = 1.0+dot(c,vec3f(0.16,0.84,0.35));\n"
     code += "    let crossTerm = dot(c,vec3f(0.36,-0.32,0.35));\n"
-    code += "    return 1.0/(0.14+abs(a*b-crossTerm*crossTerm));\n"
+    if bounded {
+        code += "    return cover/(0.14+abs(a*b-crossTerm*crossTerm));\n"
+    } else {
+        code += "    return 1.0/(0.14+abs(a*b-crossTerm*crossTerm));\n"
+    }
     code += "}\n"
     return code
 }
