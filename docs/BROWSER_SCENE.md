@@ -89,7 +89,7 @@ Add objects, materials and lights before showing the scene. `scene.show(world)` 
 
 ## Trace a still
 
-Import `std.render` in the same browser module. After the first draw, call `render.capture(world, browser.Object.{ samples: 64, bounces: 3 })` to trace the current pose into the canvas. Wait for the returned promise before starting another capture or destroying the scene. Pause animation and camera input during capture so live frames do not overwrite the still. If a compute shader writes the vertices, update the CPU copy before tracing.
+Import `std.render` in the same browser module. After the first draw, call `render.capture(world, browser.Object.{ samples: 64, bounces: 3 })` to trace the current pose into the canvas. Wait for the returned promise before starting another capture or destroying the scene. Pause animation and camera input during capture so live frames do not overwrite the still. For a [dynamic mesh](WEB_AND_GFX3D.md#draw-opaque-scene3d-meshes-with-gpu-culling), the tracer reads the vertices, pose and lights from the same GPU snapshot. This leaves the original mesh data untouched.
 
 The renderer takes 32 samples and allows two bounces by default. It copies the point lights and approximates the studio sun with a distant square light. Pass `lights` to replace both with your own point or area lights. It uses the camera's focus distance and aperture. Set `aperture: 0` for a pinhole. More samples reduce noise and take longer.
 

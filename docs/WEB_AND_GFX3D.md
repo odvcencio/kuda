@@ -668,6 +668,8 @@ To deform a mesh, supply `motionExtent` with three finite bounds on absolute loc
 
 For a GPU simulation, `renderer.vertexBuffer(scene, mesh)` returns the same storage and vertex buffer. Encode writes in `scene.beforeCull`, which receives the command encoder. Your shader must respect the bounds. GPU writes leave the CPU copy unchanged. The renderer owns the buffer and frees it when you call `destroyScene3D`.
 
+For an export, call `browser.Await(renderer.snapshot(scene))` after drawing. The snapshot contains `poses`, `lights` and a `streams` map. Read `snapshot.streams.get(mesh)` with the mesh object you passed to the renderer. This Float32Array holds the GPU vertices for that frame, including changes made in `beforeCull`. Kuda copies all three parts in one submission and checks the vertices against the original bounds. The snapshot must fit in one GPU buffer. Take snapshots on demand to avoid waiting for a readback on every frame.
+
 The renderer checks the shadow and reflection views separately. To draw every eligible instance in either pass, set `cullShadows` or `cullReflections` to `false` when creating the scene.
 
 For an opaque KGPU v2 mesh setup, use `renderer.sceneMeshes(gpu.decodeKGPU(packet))` to import geometry, transforms and tints. Supply textures and lighting separately. This imports full snapshots with 64- or 80-byte rows. Use the existing KGPU player for deltas, custom shaders or transparency.

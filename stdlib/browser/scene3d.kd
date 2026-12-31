@@ -299,9 +299,15 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
 // view is also available to callers exporting the current scene.
 @export("updateVertices")
 func updateVertices(s: browser.Value, item: browser.Value, vertices: browser.Value) {
-    let env = browser.Global()
     require(!s.closed && s.streams && s.streams.has(item), "expected a live scene mesh with motionExtent")
     let mesh = s.streams.get(item)
+    validateStream(mesh, vertices)
+    s.device.queue.writeBuffer(mesh.vertices, 0, vertices)
+    item.vertices = vertices
+}
+
+func validateStream(mesh: browser.Value, vertices: browser.Value) {
+    let env = browser.Global()
     require(vertices && vertices.constructor == env.Float32Array && vertices.length == mesh.elements, "vertex count or layout changed")
     let limit = mesh.extent
     for i in 0..vertices.length {
@@ -309,8 +315,6 @@ func updateVertices(s: browser.Value, item: browser.Value, vertices: browser.Val
         let axis = i % 8
         require(env.Number.isFinite(v) && (axis >= 3 || env.Math.abs(v) <= limit[axis]), "invalid vertex or motion extent exceeded")
     }
-    s.device.queue.writeBuffer(mesh.vertices, 0, vertices)
-    item.vertices = vertices
 }
 
 func trackVertices(s: browser.Value, item: browser.Value, mesh: browser.Value) {
@@ -333,7 +337,7 @@ func trackVertices(s: browser.Value, item: browser.Value, mesh: browser.Value) {
 
 // Use a mesh with motionExtent in compute passes encoded before culling.
 // The renderer owns the buffer. Keep storage writes within the same bound
-// and update the CPU copy explicitly if the application needs a readback.
+// and call snapshot to read the result without changing the CPU copy.
 @export("vertexBuffer")
 func vertexBuffer(s: browser.Value, item: browser.Value) -> browser.Value {
     require(!s.closed && s.streams && s.streams.has(item), "expected a live scene mesh with motionExtent")
@@ -702,6 +706,7 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
 
 // Read current GPU state once before tracing a still. A simulation may
 // have changed these buffers since the host submitted the input pose.
+// Copy dynamic vertices in the same submission as poses and lights.
 @export("snapshot")
 func readSnapshot(s: browser.Value) -> browser.Value {
     require(s.drawn && !s.closed, "Draw a scene before taking a snapshot")
@@ -710,17 +715,36 @@ func readSnapshot(s: browser.Value) -> browser.Value {
     let d = s.device
     let a = 16 * s.joints
     let b = 8 * s.lightCount
-    let dst = d.createBuffer(browser.Object.{ size: 4 * (a + b), usage: usage.COPY_DST + usage.MAP_READ })
+    let copies = []
+    var size = a + b
+    if s.streams {
+        for item in s.streams.keys() {
+            let mesh = s.streams.get(item)
+            copies.push(browser.Object.{ item: item, mesh: mesh, first: size })
+            size += mesh.elements
+        }
+    }
+    require(size * 4 <= d.limits.maxBufferSize, "scene snapshot exceeds the device buffer limit")
+    let dst = d.createBuffer(browser.Object.{ size: 4 * size, usage: usage.COPY_DST + usage.MAP_READ })
     let enc = d.createCommandEncoder()
     enc.copyBufferToBuffer(s.poses, 0, dst, 0, 4 * a)
     if b > 0 {
         enc.copyBufferToBuffer(s.lights, 0, dst, 4 * a, 4 * b)
     }
+    for copy in copies {
+        enc.copyBufferToBuffer(copy.mesh.vertices, 0, dst, 4 * copy.first, 4 * copy.mesh.elements)
+    }
     d.queue.submit([enc.finish()])
     return dst.mapAsync(env.GPUMapMode.READ).then(|unused: browser.Value| {
         let values = browser.New(env.Float32Array, dst.getMappedRange()).slice()
         dst.unmap()
-        return browser.Object.{ poses: values.subarray(0, a), lights: values.subarray(a) }
+        let streams = browser.New(env.Map)
+        for copy in copies {
+            let vertices = values.subarray(copy.first, copy.first + copy.mesh.elements)
+            validateStream(copy.mesh, vertices)
+            streams.set(copy.item, vertices)
+        }
+        return browser.Object.{ poses: values.subarray(0, a), lights: values.subarray(a, a + b), streams: streams }
     }).finally(|| dst.destroy())
 }
 
