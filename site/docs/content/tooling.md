@@ -30,18 +30,20 @@ The dot is the package in the folder where you are. You can also name one file. 
 | Check and test | |
 | --- | --- |
 | `kuda check` | Report errors, and write no program |
-| `kuda lint` | Report code that is allowed but doubtful |
-| `kuda test` | Run the `test` blocks: [Testing and profiling](/docs/testing) |
+| `kuda lint` | Report code that is allowed but doubtful (`--strict` adds `KD7015`–`KD7021`) |
+| `kuda test` | Run `test` blocks across a file, package, or recursively with `./...`: [Testing and profiling](/docs/testing) |
 | `kuda verify` | Look for input that breaks a rule: [Verification](/docs/verification) |
-| `kuda facts` | Print what each function costs |
+| `kuda verify-receipt` | Verify a binary's `.kuda.seal` receipt, ML-DSA-65 signature, and `--require-facts` digest |
+| `kuda facts` | Print what each function costs (including `vectors` and `mir_fallback`) |
 | `kuda tape` | List a recorded run, or compare two |
 
 | Read and learn | |
 | --- | --- |
 | `kuda explain-error` | Say what an error code means: [Diagnostics](/docs/diagnostics) |
 | `kuda explain` | Show the permissions, the layouts and the costs of a file or a package |
-| `kuda api` | Search the reference |
-| `kuda idioms` | Print the style guide |
+| `kuda api` | Search the reference (`kuda api idioms`, `kuda api style`, `kuda api std.sci`) |
+| `kuda idioms` | Print the [idiomatic Kuda guide](/docs/idioms) (`--json [section]`) |
+| `kuda style` | Print the project-level [style guide](/docs/style) (`--json [section]`) |
 | `kuda doc` | Print the documentation of a file: [Markdown and documentation](/docs/markdown-and-docs) |
 | `kuda md` | Turn Markdown into HTML |
 | `kuda highlight` | Print code as HTML with colors |
@@ -65,7 +67,7 @@ The dot is the package in the folder where you are. You can also name one file. 
 Commands that report something take `--json`, for example `kuda check --json .`, so that a script can read the result.
 
 :::note
-At its end, `kuda help` names four more commands: `fix`, `miri`, `mod` and `verify-receipt`. They belong to the older compiler, which was written in Go and is retired. This program does not run them. Eight other commands of that compiler have no successor: `acid`, `bootstrap`, `emit-c23-parser`, `eval`, `k8s`, `pprof`, `resume` and `task`. Its last release is `v0.15.1`, and its source is at the Git tag `bootstrap-go-archive`.
+Use `kuda help` to see all active commands of the self-hosted compiler. Build caches normalize line endings while preserving line numbers so diagnostics and cached builds stay accurate across edits.
 :::
 
 ## Scripts
@@ -130,9 +132,14 @@ report.kd:10:13: KD7018 at byte 123: old is deprecated: use fresh
 | `KD7015` | `x = x + y`, where `x += y` is shorter | Yes |
 | `KD7016` | `module` in place of `pkg` in the first line | Yes |
 | `KD7017` | `"{name}"` outside a print call, where it stays as it is | Yes |
-| `KD7018` | A call of a function marked `@deprecated("use fresh")` | |
+| `KD7018` | A call of a function marked `@deprecated("use fresh")` (skipped in same-package `test` blocks) | |
+| `KD7019` | Redundant zero initializer on a typed scalar (`var x: T = 0`, `= 0.0`, or `= false`); write `var x: T` | Yes |
+| `KD7020` | `func main()` assertion dispatcher inside `*_test.kd`; use named `test "..."` blocks | Yes |
+| `KD7021` | `verify` block inside `*_test.kd` (skipped by directory `kuda verify`); move beside code or into `*_verify.kd` | Yes |
 
 `kuda lint` ends with status 1 when it finds something. With `KD7018` alone, it does so only under `--strict`.
+
+Run `kuda test ./...` to discover and run tests recursively across packages while respecting nested `kuda.toml` module boundaries (reported explicitly as `SKIP`, with workspace members deduplicated). Add `--require-tests` in CI to fail if a package has no test blocks.
 
 `kuda lint` looks at your own functions. Calls of deprecated functions in `std` and in other modules are reported by `kuda check .`, also as `KD7018`.
 

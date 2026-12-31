@@ -13,9 +13,11 @@ Choose the part of a scene you want to control.
 | You want to | Start with |
 | --- | --- |
 | Change lighting or materials | [Write a shader](#write-a-shader) with Selena |
-| Change the camera, focus or animation | [Kuda motion module](https://github.com/odvcencio/kuda/blob/main/examples/selena/stream/motion.kd) |
-| Move the same object in a renderer and a simulation | [Build a scene from layers](#build-a-scene-from-layers) with [`std.scene`](/api/std.scene) |
+| Change the camera, focus or animation | [`std.camera`](/api/std.camera) thin-lens rig or [Kuda motion module](https://github.com/odvcencio/kuda/blob/main/examples/selena/stream/motion.kd) |
+| Move the same object in a renderer and a simulation | [Build a scene from layers](#build-a-scene-from-layers) with [`std.scene`](/api/std.scene) or [`std.stage`](/api/std.stage) |
 | Send one changed transform to a browser | [Send scene updates](#send-scene-updates) with [`std.scene3d`](/api/std.scene3d) |
+| Render natively in a desktop window or direct display | [Native desktop rendering](#native-desktop-rendering) with [`std.window`](/api/std.window) and [`std.gpu`](/api/std.gpu) |
+| Path trace offline or exchange OpenUSD / MaterialX | [Offline path tracing and interchange](#offline-path-tracing-and-interchange) with [`std.render`](/api/std.render), [`std.mtlx`](/api/std.mtlx), and [`std.usda`](/api/std.usda) |
 | Export a model, image or animation | [`std.selena` examples](/docs/stdlib#stdselena) and [API reference](/api/std.selena) |
 
 A **graph** connects the shaders that work on one frame. In the [Parallax graph](https://github.com/odvcencio/kuda/blob/main/examples/selena/stream/scene.sel), compute passes move 16,384 rays, keep the visible ones and request geometry for nearby schools. The render pass draws the instances the GPU selected. The water pass combines the light and water into a linear image. The display pass applies bloom, color grading and tone mapping for the screen.
@@ -270,3 +272,30 @@ func main() uses /io/stdout:wo {
 ```
 
 Read the signatures for [`scene.Resolve`](/api/std.scene#Resolve), [`scene.Source`](/api/std.scene#Source) and [`scene.Changes`](/api/std.scene#Changes). For camera math and animation, see [`std.math3d`](/api/std.math3d) and [`std.keyframes`](/api/std.keyframes).
+
+## Native desktop rendering
+
+Kuda renders natively across desktop platforms without a browser engine:
+
+- **Linux (`linux/amd64`)**: Open a window with [`std.window.Open`](/api/std.window) (`uses /window:rw`) and present a compute dispatch with `gpu.present_spirv` (uses Vulkan + XCB surface/swapchain; links `libxcb.so.1` only when window APIs are used). Build with **`--direct-display`** to bypass X11/Wayland entirely and present through `VK_KHR_display` on the active virtual console or `VK_EXT_headless_surface` for hidden windows.
+- **macOS (`darwin/arm64`)**: Run a Selena graph in a native Metal window and read desktop input (`PollDesktopWindow` with absolute pointer position, wheel, and keyboard/button events).
+- **Windows (`windows/amd64`)**: Call `window.accelerate()` on an open window and draw straight-alpha indexed triangles over the scene with `window.overlay(vertices, indices)`.
+
+See [SELENA_GRAPHS.md](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_GRAPHS.md) for error codes, swapchain lifetime, and `--direct-display` requirements.
+
+## Browser scene features
+
+When you build a browser package (`kuda build --target=browser ./pkg out.mjs`) that imports `std.scene`, `std.scene3d`, `std.camera`, or `std.render`, Kuda automatically bundles the scene runtime (including the camera WebAssembly module) up to the 1 MiB emitted-file cap:
+
+- **OpenPBR surface layers (`std.openpbr`, browser-bundled)**: Per-material OpenPBR Surface inputs with coat and fuzz shading (`--browser=stdlib/browser/openpbr.kd`; core OpenPBR geometry lives in `std.selena`). Materials without OpenPBR keep the metallic/roughness path; opaque passes reject unimplemented transmission, subsurface, and non-unit opacity.
+- **Temporal antialiasing & motion blur (`film.temporal`)**: Blends samples across frames and blurs moving edges with a short shutter (~24 extra bytes/pixel of GPU memory for history and motion). Call `resetHistory` on camera cuts or seeks.
+- **GPU shallow-water reflections (`std.water`, browser-bundled)**: Fixed-step wave solver (`--browser=stdlib/browser/water.kd`) writing a shared reflection texture so taps or footsteps ripple lighting and reflections.
+
+## Offline path tracing and interchange
+
+- **[`std.camera`](/api/std.camera)**: Right-handed camera rig, 35 mm default lens, shift/roll, WebGPU `[0, 1]` depth projection, `FocusAt`, `Depth`, and thin-lens defocus blur coefficient.
+- **[`std.render`](/api/std.render)**: Zero-alloc CPU/GPU path tracer with thin-lens camera rays, ReSTIR, SVGF denoising, inverse OpenPBR optimization, physical sky baking, optical post-processing, and LPE AOVs.
+- **[`std.color`](/api/std.color)**: CIE 1931 2-degree colorimetry, exact chromaticity-derived matrices (`ACEScg`, `AP0`, `Rec709`, `Rec2020`), hero-wavelength spectral transport, Abbe-Cauchy dispersion, and ACES 2.0-style output transforms.
+- **[`std.imageqa`](/api/std.imageqa)**: CIEDE2000 (`DeltaE00`), `ComputeSSIM`, `HpRatio`, luminance stats, and worst-tile regression checks.
+- **[`std.mtlx`](/api/std.mtlx)**: Schema-clean MaterialX 1.39.4 XML export for OpenPBR 1.1.1 surfaces (`MtlxExportOpenPBRWithUIName`, and `MtlxExportOpenPBRTextures` for sRGB albedo, raw scalar maps, and tangent-space normal maps).
+- **[`std.stage`](/api/std.stage) & [`std.usda`](/api/std.usda)**: USD-style layered composition (opinions, references, variants, instances, time samples) and `#usda 1.0` ASCII import/export into caller-owned buffers.

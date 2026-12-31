@@ -241,7 +241,7 @@ func main() {
 }
 ```
 
-The same target can catch errors, import other JavaScript modules and export functions to them. [The reference for web pages](https://github.com/odvcencio/kuda/blob/main/docs/WEB_AND_GFX3D.md#the-language-of-the-browser-target) lists every call and what the target does not support.
+The same target can catch errors, import other JavaScript modules, export functions with `@export("name")`, embed binary data with `@embed_bytes`, and **link local package directories** into one browser module. Importing `std.scene`, `std.scene3d`, `std.camera`, or `std.render` in a browser package automatically bundles those modules (including the camera WebAssembly runtime) up to the 1 MiB emitted-file limit. [The reference for web pages](https://github.com/odvcencio/kuda/blob/main/docs/WEB_AND_GFX3D.md#the-language-of-the-browser-target) lists every call and what the target does not support.
 
 To send `page.js` and your HTML from the server, embed them with `--embed`. [Markdown and documentation](/docs/markdown-and-docs) shows how.
 
@@ -249,17 +249,29 @@ For heavy math in the page, build a WebAssembly module instead. [Compilation tar
 
 ## Shimu, the web framework
 
-[Shimu](https://shimu.m31labs.dev) builds on [`std.http`](/api/std.http). It adds file-based routes, HTML components, signed forms, live updates and 3D scenes. Follow the [Shimu setup guide](https://shimu.m31labs.dev/docs/getting-started) to install the `shimu` command. Then create an observing log.
+Kuda's bundled `std.*` modules already give you a zero-dependency foundation for HTTP servers, TLS clients, session/CSRF signing, Markdown++, and 3D scene encoding. Add [Shimu](https://shimu.m31labs.dev) when you want a full-stack web, reactive UI, 3D viewport, and game framework on top:
+
+| Capability | Kuda `std.*` (zero deps) | Shimu (full-stack layer) |
+| --- | --- | --- |
+| HTTP & sessions | `std.http`, `std.https`, `std.tls` (TLS 1.3 client/server, `AcceptMtls`, `OfferAlpn`, PQ `X25519MLKEM768`), `std.web` (HTTP, WS, SSE, signed cookies/CSRF, GSXM patches) | File-based routes (`app/`), chunked SSR, CSRF/OAuth actions, static `ETag`/precompressed serving, graceful `Lifecycle` drain, native TLS 1.3/mTLS/ALPN/HTTP/2 (`net/tls_server`) |
+| Reactive UI & `.kdm` | Compiler-checked `.kdm` components (`Render*` / `@stream` `Write*`) | `shimu split` compiling single-file `.kdm` (`@query`, `@derive`, `@action`, `@live`, `@optimistic`) into 7 capability-gated artifacts with SMT-proved escape/leak/binding guards |
+| Live updates & offline sync | `std.web` GSXM binary patch codec | KDB v1 wire patches (`web/kdb`), local-first reconciliation (`optimistic.js`, 2,501 / 2,560 B), PQ mesh hub (`web/mesh_hub`) |
+| Data & CMS | `std.json`, `std.toml`, `std.csv`, `std.xml`, `std.cbor`, `std.fs` | Reactive DAG engine (`pages/graph_gen.kd`, atomic PGWire v3 group-commit into [DeltaDB](https://github.com/odvcencio/deltadb)), CMS (`web/cms`), stale-while-revalidate `query.Loader` |
+| 3D & CGI viewport | `std.selena`, `std.scene`, `std.scene3d`, `std.camera`, `std.render`, `std.mtlx`, `std.usda`, `std.stage` | WebGPU CGI viewport chrome (`web/cgi`, `--template cgi`: RGBA8 AOVs, 6-part OpenEXR 2.0+, `std430`/WGSL buffers, pose-aware `/api/pick`) and W3C HTML-in-3D-Canvas (`canvas_html.js`, 8,126 / 8,192 B) |
+| Tooling & verification | `kuda check`, `lint`, `test`, `verify`, `--seal`, `--facts`, `verify-receipt` | `shimu verify --app` (with `--facts` zero-alloc enforcement), `shimu plan`, `shimu release` (reproducible receipts + CycloneDX SBOM), `shimu replay` (`SHRP` deterministic replay) |
+| Game systems | `std.math3d`, `std.keyframes`, `std.media` | `game/`, `animation/`, `audio/`, `input/`, `physics/`, `netplay/` (rollback), `det/` (cross-machine deterministic RNG/fixed/math) |
+
+Follow the [Shimu setup guide](https://shimu.m31labs.dev/docs/getting-started) to install the `shimu` command and scaffold any of the 7 templates (`api`, `fullstack`, `dashboard`, `game`, `slides`, `reactive`, `cgi`):
 
 ```sh
 shimu new nightwatch --template dashboard --name nightwatch
-cd nightwatch
-shimu dev
+shimu new taskboard --template reactive --name taskboard
+shimu new studio --template cgi --name studio
 ```
 
-Start with [routes and server rendering](https://shimu.m31labs.dev/docs/routing-ssr) or [Kuda Markup components](https://shimu.m31labs.dev/docs/kdm-components). For graphics, follow [Shimu’s Selena walkthrough](https://shimu.m31labs.dev/docs/selena-graph) or open [Parallax](/scene3d) to see Shimu serve a live geometry stream.
+Start with [routes and server rendering](https://shimu.m31labs.dev/docs/routing-ssr) or [Kuda Markup components](https://shimu.m31labs.dev/docs/kdm-components). For graphics, open [Parallax](/scene3d) to see Shimu serve a live Selena geometry stream.
 
-The Kuda website uses Shimu too. The [page templates](https://github.com/odvcencio/kuda/blob/main/site/pages/views.kdm) define the navigation and examples. The [reference renderer](https://github.com/odvcencio/kuda/blob/main/site/pages/reference.kd) writes the index, search results and chapter contents to one HTTP response.
+The Kuda website itself runs on `std.http` and Shimu. Its [page templates](https://github.com/odvcencio/kuda/blob/main/site/pages/views.kdm) define the navigation and examples, and the [reference renderer](https://github.com/odvcencio/kuda/blob/main/site/pages/reference.kd) writes the index, search results, and chapter contents in one HTTP response.
 
 ## Kuda Markup
 

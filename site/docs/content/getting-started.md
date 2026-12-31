@@ -225,11 +225,12 @@ Builds never use the network. They read the module from the cache and stop with 
 | `kuda fmt main.kd` | Print the file in the standard format |
 | `kuda fmt --check main.kd` | Print nothing if the format is standard; else fail and name the first line that differs |
 | `kuda check .` | Report errors, and write no program |
-| `kuda lint .` | Report code that is allowed but doubtful |
-| `kuda test .` | Run the `test` blocks |
+| `kuda lint --strict .` | Report code issues, one-spelling rules (`KD7015`–`KD7019`), and test-layout checks (`KD7020`–`KD7021`) |
+| `kuda test ./...` | Run `test` blocks recursively across packages (respects nested `kuda.toml` boundaries) |
 | `kuda verify .` | Look for input that breaks a rule, such as an index out of range |
 | `kuda run .` | Build the program and start it |
 | `kuda build -o hello .` | Write the program to a file |
+| `kuda style` / `kuda idioms` | Print the offline project-level style guide and idiomatic Kuda guide |
 
 Each of them takes one file, and all but `fmt` also take a folder. When a message has a code such as `KD4201`, ask for its meaning:
 
@@ -240,5 +241,7 @@ kuda explain-error KD4201
 ## Where to go next
 
 - [Language tour](/docs/tour) shows the language in one page.
+- [Style guide](/docs/style) (`kuda style`) covers project layout, capabilities, testing, verification, and release checks.
+- [Idiomatic Kuda](/docs/idioms) (`kuda idioms`) covers naming, guards, errors, and zero-alloc patterns.
 - [Capabilities](/docs/capabilities) explains the words after `uses`.
 - The [playground](/playground) runs Kuda without an installation.

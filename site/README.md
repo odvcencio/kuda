@@ -8,10 +8,11 @@ The [Kuda site](https://kuda.m31labs.dev) runs on `std.http` and [Shimu](https:/
 | --- | --- |
 | `/docs/spec` | The language specification in [docs/SPEC.md](../docs/SPEC.md) |
 | `/docs/grammar` | The EBNF summary from the specification and the parser productions in [grammar/kuda.rules](../grammar/kuda.rules) |
-| `/docs/idioms` | The same [guide](../docs/IDIOMATIC_KUDA.md) as `kuda api idioms` |
+| `/docs/idioms` | The same [guide](../docs/IDIOMATIC_KUDA.md) as `kuda idioms` and `kuda api idioms` |
+| `/docs/style` | The same [project-level style guide](../docs/KUDA_STYLE_GUIDE.md) as `kuda style` and `kuda api style` |
 | `/api`, `/api/std.selena` | `kuda doc --json` on the standard and extension libraries bundled by [native.libs](../kudac/standalone/native.libs) |
 
-Run `kuda run scripts/language.kd` in this directory to regenerate the three embedded references. Rebuild the server to pick up their contents. To refresh library declarations, run `kuda run scripts/reference.kd` and restart the server. Both commands run as part of the full build below.
+Run `kuda run scripts/language.kd` in this directory to regenerate the four embedded references. Rebuild the server to pick up their contents. To refresh library declarations, run `kuda run scripts/reference.kd` and restart the server. Both commands run as part of the full build below.
 
 The API generator writes `dist/api.catalog`. Keep this file next to the other files in `dist/` when packaging the site. Shimu reads it once at startup. Search and navigation work without browser scripts. Package descriptions live in `scripts/reference.kd`. Edit the comments on declarations in their source files to update the API prose.
 
@@ -167,4 +168,4 @@ The playground runs the real compiler on text from strangers. These limits are i
 
 **The last rule only compares text. It is not a sandbox.** The container protects the machine: `k8s/deployment.yaml` runs the server without root, without extra rights, and with a file system that it cannot change except `/tmp`. `k8s/network-policy.yaml` forbids connections from the server to other machines. `scripts/deploy.kd` applies only `deployment.yaml`, so apply the other files in `k8s/` yourself.
 
-The button for WebAssembly builds only what the `wasm32` target accepts: numeric functions without host operations such as `println`. Of the nine samples, "Real-time math, also for WebAssembly" is the one that builds.
+The button for WebAssembly builds only what the `wasm32` target accepts: numeric functions without host operations such as `println`. The sample list tracks `presets/presets.kd`; check the current presets for which samples build for WebAssembly.

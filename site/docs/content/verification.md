@@ -303,7 +303,7 @@ Only a constant can have a unit today. `@unit("m")` before a type, such as `type
 
 ## Secrets
 
-`@constant_time` marks a function that handles a secret, such as a key. The compiler refuses a branch or an index that depends on its arguments, and a division that the processor does in one instruction (`KD4401`). The time of these could tell an attacker something:
+`@constant_time` marks a function that handles a secret, such as a key. The compiler refuses branches, indexing, mutable-memory alias patterns that depend on secret arguments, indirect calls through function values, and variable-latency hardware division (`KD4401`):
 
 ```kuda
 pkg main
@@ -326,7 +326,7 @@ func main() uses /io/stdout:wo {
 true
 ```
 
-`kuda check` and `kuda build` check each function that your program uses. In the folder of a library, `kuda check .` checks every function. For one file of a library, run `kuda verify`. No command measures the time itself.
+`kuda check` and `kuda build` check each function that your program uses. In the folder of a library, `kuda check .` checks every function. For one file of a library, run `kuda verify`. No command measures wall-clock timing itself.
 
 ## Contracts
 
@@ -401,9 +401,22 @@ main.publish line 12, state 0, event set.shown=n: forbidden transition
 
 A protocol can also describe tasks that share a lock, and require that each task gets back to its start. [The compiler's manual](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#check-handler-protocols) explains the format.
 
+## Signed build receipts, facts, and LRAT proofs
+
+Build with `--seal=strict --facts` to embed a seal record, sign the receipt (ML-DSA-65), write `<binary>.facts.json`, and bind its SHA-256 digest into the receipt:
+
+```sh
+kuda build --seal=strict --facts -o app .
+kuda verify-receipt --require-signed --pubkey "$TRUSTED_PUBLIC_KEY" --require-facts ./app
+```
+
+`--require-facts` opens `<binary>.facts.json`, refuses symbolic links or races (checking `/proc/self/fd/<fd>` `(dev, ino)` identity), enforces the 16 MiB size cap, and verifies every byte against `facts_sha256`. For any function where `mir` is `false`, `--facts` emits `mir_fallback` naming the reason (`direct_flag`, `direct_vector`, `"a stack limit or an assertion of the program"`, or the MIR refusal reason).
+
+For independent unsatisfiability checking, [`examples/lrat`](https://github.com/odvcencio/kuda/blob/main/examples/lrat) is a sealed, pure-Kuda LRAT proof checker that accepts a DIMACS CNF formula and a solver certificate on standard input, deriving the empty clause before accepting.
+
 ## Use it in a script
 
-`kuda verify .` reports on every file of the package in this folder. `kuda verify cart.kd` reports on that file only, and reads the other files of the package if it uses their names.
+`kuda verify .` reports on every file of the package in this folder (and skips `*_test.kd` — keep `verify` blocks beside production code or in `*_verify.kd`, enforced by `KD7021` under `kuda lint --strict`). `kuda verify cart.kd` reports on that file only, and reads the other files of the package if it uses their names.
 
 `kuda verify` ends with status 0 when it found nothing and 1 when it found something. `--json` prints the same as data:
 

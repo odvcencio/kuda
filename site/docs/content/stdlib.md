@@ -63,10 +63,16 @@ Only the functions that you call end up in your program. Find a declaration by n
 | [`std.http`](/api/std.http) | Write a web server, or send a request without encryption |
 | [`std.https`](/api/std.https) | Fetch a file over HTTPS |
 | [`std.url`](/api/std.url) | Take addresses apart and encode their parts |
-| [`std.tls`](/api/std.tls) | The client side of TLS 1.3 |
+| [`std.tls`](/api/std.tls) | TLS 1.3 client and server (`Accept`, `AcceptMtls`, `OfferAlpn`, hybrid PQ `X25519MLKEM768`) |
+| [`std.web`](/api/std.web) | HTTP message helpers, WebSockets, SSE, signed sessions/CSRF, and GSXM DOM patches |
+| [`std.mdpp`](/api/std.mdpp) | Render Markdown++ and TeX math into HTML at run time |
+| [`std.textlayout`](/api/std.textlayout) | UTF-8, font parsing/authoring (`.kdfont`, TTF/WOFF), i18n/BiDi shaping, line breaking, and SDF/MSDF atlases |
+| [`std.media`](/api/std.media) | Bitstream readers, IMA ADPCM, BT.709 YUV/RGB, and clamped PCM mixing |
 | [`std.tar`](/api/std.tar) | Read tar archives |
 | [`std.flate`](/api/std.flate) | Unpack gzip and DEFLATE data |
 | [`std.plan9`](/api/std.plan9) | Read and write files over the 9P protocol, and check the seal of a program |
+| [`std.cell`](/api/std.cell) | Supervise Linux sealed workers and pinned macOS/Windows desktop workers over framed pipes |
+| [`std.mesh`](/api/std.mesh) | Post-quantum mesh handshakes, replay windows, and authenticated UDP sessions |
 | [`std.crypto`](/api/std.crypto) | SHA-256, HMAC, checksums and safe comparison |
 | [`std.aead`](/api/std.aead) | Encrypt and check a message |
 | [`std.sha512`](/api/std.sha512) | SHA-384 and SHA-512 |
@@ -79,11 +85,22 @@ Only the functions that you call end up in your program. Find a declaration by n
 | [`std.mldsa`](/api/std.mldsa) | Sign and check with ML-DSA-65 |
 | [`std.factotum`](/api/std.factotum) | Keep secret keys in one place, and sign and seal with them |
 | [`std.math`](/api/std.math) | Exponentials, logarithms, angles and rounding |
-| [`std.sci`](/api/std.sci) | Statistics, signals and small vectors |
+| [`std.sci`](/api/std.sci) | Statistics, signals, outward-rounded intervals, strided views, reverse-mode AD, and TurboQuant |
 | [`std.math3d`](/api/std.math3d) | Vectors, rotations and matrices |
 | [`std.space`](/api/std.space) | Positions that know their space |
 | [`std.keyframes`](/api/std.keyframes) | Values that change over time, and soft starts and stops |
+| [`std.camera`](/api/std.camera) | Right-handed cameras, 35 mm lenses, rays, focus, and WebGPU projections |
+| [`std.color`](/api/std.color) | CIE 1931 colorimetry, color-space matrices, spectral transport, and ACES 2.0 transforms |
+| [`std.imageqa`](/api/std.imageqa) | CIEDE2000, SSIM, high-pass ratios, luminance stats, and worst-tile diffing |
+| [`std.window`](/api/std.window) | Native desktop windows, frame/Vulkan presentation, overlays, and input polling |
+| [`std.gpu`](/api/std.gpu) | Coarse `/gpu` KFG4 frame graphs, cache keys, lease-aware LRU, and compute dispatches |
 | [`std.scene`](/api/std.scene) | Describe a scene in layers |
+| [`std.scene3d`](/api/std.scene3d) | Wire packets and WebGPU command encoding for 3D scenes |
+| [`std.stage`](/api/std.stage) | USD-like layered composition with opinions, references, variants, and time samples |
+| [`std.usda`](/api/std.usda) | OpenUSD ASCII (`#usda 1.0`) import/export into caller-owned `std.stage` buffers |
+| [`std.mtlx`](/api/std.mtlx) | MaterialX 1.39.4 OpenPBR XML export (including texture maps) |
+| [`std.render`](/api/std.render) | CPU/GPU path tracer with ReSTIR, SVGF denoising, inverse OpenPBR, and LPE AOVs |
+| [`std.studio`](/api/std.studio) | Studio rendering sessions with CLI and MCP JSON bridges |
 | [`std.selena`](/api/std.selena) | Compile shaders, run graphs of GPU passes, work on meshes, write images |
 
 Some functions need no module at all. `fs`, `net`, `io`, `os`, `proc`, `clock`, `str` and parts of `math` are built in, and `kuda api builtins` lists them.
@@ -2201,9 +2218,10 @@ func TanhF32(x: f32) -> f32
 
 ### std.sci
 
-Sums that lose little precision, mean and variance, FFT, resampling and more.
+Zero-allocation numerical primitives covering compensated sums, statistics, FFT, resampling, outward-rounded interval arithmetic, strided views, reverse-mode autodiff, and TurboQuant vector packing. Compiles for both native targets and zero-import `wasm32`.
 
-- Types: `TensorShape2D`, `Dual64`, `Vec3`, `WelfordState`.
+- Core types: `TensorShape2D`, `Dual64`, `Vec3`, `WelfordState`.
+- Intervals & AD types: `Eft64`, `Interval64`, `Interval32`, `View2DF64`, `View2DF32`, `View3DF64`, `GradTape64`.
 - Values of `MemOrder`: `RowMajor`, `ColMajor`.
 - Values of `IndexBase`: `ZeroBased`, `OneBased`.
 
@@ -2242,7 +2260,62 @@ func VarianceF64(xs: []f64) -> f64
 func StdDevF64(xs: []f64) -> f64
 func QuantileF64(xs: []f64, q: f64, mut scratch: []mut f64) -> f64
 func MedianF64(xs: []f64, mut scratch: []mut f64) -> f64
+func NextUpF64(x: f64) -> f64
+func NextDownF64(x: f64) -> f64
+func TwoSum64(a: f64, b: f64) -> Eft64
+func TwoProd64(a: f64, b: f64) -> Eft64
+func AddDownF64(a: f64, b: f64) -> f64
+func AddUpF64(a: f64, b: f64) -> f64
+func MulDownF64(a: f64, b: f64) -> f64
+func MulUpF64(a: f64, b: f64) -> f64
+func DivDownF64(a: f64, b: f64) -> f64
+func DivUpF64(a: f64, b: f64) -> f64
+func SqrtDownF64(x: f64) -> f64
+func SqrtUpF64(x: f64) -> f64
+func IvEmpty() -> Interval64
+func IvEntire() -> Interval64
+func IvPoint(x: f64) -> Interval64
+func IvRange(lo: f64, hi: f64) -> Interval64
+func IvContains(a: Interval64, x: f64) -> bool
+func IvOverlaps(a: Interval64, b: Interval64) -> bool
+func Iv32Range(lo: f32, hi: f32) -> Interval32
+func Iv32Add(a: Interval32, b: Interval32) -> Interval32
+func Iv32Sub(a: Interval32, b: Interval32) -> Interval32
+func Iv32Mul(a: Interval32, b: Interval32) -> Interval32
+func Iv32Div(a: Interval32, b: Interval32) -> Interval32
+func Iv32Sqrt(a: Interval32) -> Interval32
+func View2DMakeContig(rows: usize, cols: usize) -> View2DF64
+func View2DGet(data: []f64, v: View2DF64, r: usize, c: usize) -> !f64
+func View2DSet(mut data: []mut f64, v: View2DF64, r: usize, c: usize, val: f64) -> !bool
+func View2DTranspose(v: View2DF64) -> View2DF64
+func View2DSlice(v: View2DF64, r0: usize, c0: usize, rows: usize, cols: usize) -> !View2DF64
+func View2DMatMul(a_data: []f64, a: View2DF64, b_data: []f64, b: View2DF64, mut c_data: []mut f64, c: View2DF64) -> !bool
+func View3DF64MakeContig(d0: usize, d1: usize, d2: usize) -> !View3DF64
+func TapeInit(t: &mut GradTape64)
+func TapeConst(t: &mut GradTape64, x: f64) -> usize
+func TapeVar(t: &mut GradTape64, x: f64) -> usize
+func TapeAdd(t: &mut GradTape64, a: usize, b: usize) -> usize
+func TapeSub(t: &mut GradTape64, a: usize, b: usize) -> usize
+func TapeMul(t: &mut GradTape64, a: usize, b: usize) -> usize
+func TapeDiv(t: &mut GradTape64, a: usize, b: usize) -> usize
+func TapeSqrt(t: &mut GradTape64, a: usize) -> usize
+func TapeSqr(t: &mut GradTape64, a: usize) -> usize
+func TapeRelu(t: &mut GradTape64, a: usize) -> usize
+func TapeDot(t: &mut GradTape64, a: []usize, b: []usize) -> usize
+func TapeBackward(t: &mut GradTape64, loss: usize)
+func L2NormSqF32(v: []f32) -> f32
+func FwhtInplaceF32(mut v: []mut f32)
+func Pack2bit(indices: []u8, mut dst: []mut u8) -> usize
+func Unpack2bit(packed: []u8, mut dst: []mut u8, dim: usize)
+func Pack3bit(indices: []u8, mut dst: []mut u8) -> usize
+func Unpack3bit(packed: []u8, mut dst: []mut u8, dim: usize)
+func Pack4bit(indices: []u8, mut dst: []mut u8) -> usize
+func Unpack4bit(packed: []u8, mut dst: []mut u8, dim: usize)
+func QjlSignDotU64(a: []u64, b: []u64) -> i64
+func AdcScoreLut4bit(packed: []u8, lut: []f32, dim: usize) -> f32
 ```
+
+See [SIMD and math](/docs/simd-and-math#statistics-signals-intervals-and-autodiff) and [`/api/std.sci`](/api/std.sci) for the full list including `F32` variants.
 
 ### std.math3d
 
@@ -2719,3 +2792,77 @@ func PackSceneBounds(mut dst: []mut u8, snapshot: []u8, bounds: []f32) -> usize
 func MaterialOrder(mut order: []mut usize, slots: []usize, bounds: []f32) -> usize
 func PoseUpdates(mut spans: []mut usize, previous: []u8, current: []u8) -> i32
 ```
+
+## Web, documents, fonts and media
+
+### std.web
+
+HTTP message parsing/formatting, WebSocket framing, server-sent events, signed session/CSRF/flash cookies, cache/ETag helpers, CSS rule helpers, and binary GSXM DOM patch encoding/decoding. See [Web servers and pages](/docs/web-and-kdm) and [`/api/std.web`](/api/std.web).
+
+### std.mdpp
+
+Renders Markdown++ (admonitions, TeX-to-MathML formulas, syntax highlighting, footnotes, frontmatter, slide splitting, and directives) into caller-owned HTML buffers at run time. Use `@mdpp_file` for compile-time pages. See [`/api/std.mdpp`](/api/std.mdpp).
+
+### std.textlayout
+
+UTF-8 decoding, TrueType/WOFF/WOFF 2.0 parsing and authoring (`.kdfont`, subsetting, linting `KF001`–`KF009`, SVG specimens), i18n/BiDi and Arabic shaping, line breaking, paragraph presentation, and SDF/MSDF glyph atlas packing. See [`/api/std.textlayout`](/api/std.textlayout).
+
+### std.media
+
+Zero-alloc bitstream readers (`ReadBit`, `ReadBits`, `ReadUe`, `ReadRice`), IMA ADPCM audio encode/decode, `Sad4x4`, integer BT.709 `YuvToRgbPixel`, lock-free audio ring indices, and clamped PCM mixing (`MixPcm16Clamped`). See [`/api/std.media`](/api/std.media).
+
+## Isolation and mesh networking
+
+### std.cell
+
+Supervises Linux sealed workers (`Probe`, `VerifySeal`, `Spawn`, `ShmCreate`, `ShmAttach`, `Poll`, `Kill`, `Close`) and pinned macOS arm64 / Windows amd64 workers (`SpawnPinned`) over framed pipes (`WriteFrame`, `ReadFrame`, `WriteFrameStdio`, `ReadFrameStdio`). See [Capabilities](/docs/capabilities) and [`/api/std.cell`](/api/std.cell).
+
+### std.mesh
+
+Post-quantum mesh identity generation (`GenerateIdentity`, `IdentityFingerprint`), replay windows (`ReplayInit`, `ReplayCheck`, `ReplayAccept`), handshake state machine (`BuildHandshakeInit`, `RespondHandshake`, `CompleteHandshake`), authenticated packet framing (`SealPacket`, `OpenPacket`), and UDP binding (`UdpBind`). See [`/api/std.mesh`](/api/std.mesh).
+
+## Desktop graphics, path tracing and scene interchange
+
+### std.window
+
+Opens native desktop windows (`Open`, `Present`, `Poll`, `SetTitle`, `Wait`, `Close`, `PackRgb`, `uses /window:rw`) across Linux (XCB or `--direct-display` Vulkan), macOS, and Windows (including `window.accelerate()` and `window.overlay()`). See [3D scenes](/docs/scene3d#native-desktop-rendering) and [`/api/std.window`](/api/std.window).
+
+### std.gpu
+
+Coarse `/gpu` boundary primitives: backend-independent KFG4 frame-graph encode/decode/validate, domain-separated 128-bit cache keys, lease-aware LRU index (zero implicit destruction), 48-byte `CacheHeader` framing, and alignment/row-copy helpers. See [`/api/std.gpu`](/api/std.gpu).
+
+### std.camera
+
+Right-handed camera rigs in metres with a 35 mm default lens, shift/roll, WebGPU `[0, 1]` depth projection, thin-lens defocus blur coefficient, `Depth`, `FocusAt`, `Compose`, `Resolve`, and column-major matrix packing (`Write`). See [`/api/std.camera`](/api/std.camera).
+
+### std.color
+
+CIE 1931 2-degree standard observer tables, exact chromaticity-derived 3×3 color-space matrices (`ACEScg`, `AP0`, `Rec709`, `Rec2020`, `XYZ`), hero-wavelength spectral transport, Abbe-Cauchy dispersion, and ACES 2.0-style JMh output transforms. See [`/api/std.color`](/api/std.color).
+
+### std.imageqa
+
+Perceptual image comparison helpers for rendered outputs: CIEDE2000 (`DeltaE00`), `ComputeSSIM`, `HpRatio`, luminance statistics (`ComputeLumaStats`), `FindWorstTiles`, and thresholded `CompareImages`. See [`/api/std.imageqa`](/api/std.imageqa).
+
+### std.scene3d
+
+Wire-format scene delta packets (`SceneBeginWire`, `ScenePutCamera`, `ScenePutTransform`, `ScenePutMaterial`, `ScenePutInstances`, `ScenePutMesh*`, `SceneSealWire`) and WebGPU command-buffer encoding (`SceneEncodeFrameV2`, `SceneEncodeMeshFrameV2`). See [3D scenes](/docs/scene3d#send-scene-updates) and [`/api/std.scene3d`](/api/std.scene3d).
+
+### std.stage
+
+USD-style layered scene composition with opinions, reference arcs, variant selections, instance bindings, typed attribute resolution, and rational `TimeCode` / subframe sampling. See [`/api/std.stage`](/api/std.stage).
+
+### std.usda
+
+Zero-alloc OpenUSD ASCII (`#usda 1.0`) subset import/export backed by caller-owned `UsdaLayerBuf` storage, preserving declared USD attribute types and unnormalized `float4` time samples alongside `std.stage` layers. See [`/api/std.usda`](/api/std.usda).
+
+### std.mtlx
+
+Schema-clean MaterialX 1.39.4 XML export for OpenPBR 1.1.1 surfaces (`MtlxExportOpenPBRWithUIName` and `MtlxExportOpenPBRTextures` for sRGB base color, raw scalar maps, and tangent-space normal maps), reusing `std.xml`. See [`/api/std.mtlx`](/api/std.mtlx).
+
+### std.render
+
+Zero-alloc CPU/GPU path tracer with thin-lens `CameraRay`, `CpuReferenceTrace` / `CpuReferenceTracePackedScene`, physical sky baking (`BakePhysicalSkyEnv`), optical post-processing (`ApplyOpticalPost`), adaptive sampling, ReSTIR, SVGF denoising, inverse OpenPBR, and LPE AOVs. See [`/api/std.render`](/api/std.render).
+
+### std.studio
+
+Headless studio rendering session controller (`StudioSessionInit`, `StudioExecCommand`, `StudioLoadTakeJson`, `StudioSaveTakeJson`) with an MCP JSON bridge (`StudioMcpHandle`, `StudioMcpHandleStatus`). See [`/api/std.studio`](/api/std.studio).

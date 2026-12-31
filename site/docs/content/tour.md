@@ -317,7 +317,7 @@ rest 1
 
 ## Functions as values
 
-`|x: i64| x > limit` is a closure: a small function that can use the names around it. A parameter of the type `&func(i64) -> bool` takes a closure or the name of a function:
+`|x: i64| x > limit` is a closure: a small function that can use the names around it. A zero-argument closure uses `|| expr`, such as `|| 42`. A parameter of the type `&func(i64) -> bool` takes a closure or the name of a function:
 
 ```kuda
 pkg main
@@ -565,7 +565,7 @@ test "clamp keeps the bounds" {
 | A struct value | `Point.{ x: 1, y: 2 }` |
 | A value of an enum with data | `Shape.Circle(2)`, or `.Circle(2)` where the type is known |
 | Two results | `return (a, b)`, `let (x, y) = pair()` |
-| A closure | `\|x: i64\| x > limit` |
+| A closure | `\|x: i64\| x > limit`, zero-arg `\|\| 42` |
 | A value for a missing one | `maybe ?? 0` |
 | An early exit | `guard ready else { return }` |
 | To pass an error on | `let v = load()?` |
@@ -578,4 +578,4 @@ test "clamp keeps the bounds" {
 | Text with several lines | `""" ... """` |
 | A number with a format | `println("{n:06} {x:.2}")` |
 
-If you come from an older version of Kuda: `fn`, `let mut`, `pub` and `::` are not part of the language. Write `func`, `var`, a capital letter and `.`.
+If you come from an older version of Kuda: `fn`, `let mut`, `pub` and `::` are not part of the language. Write `func`, `var`, a capital letter and `.`. See [Idiomatic Kuda](/docs/idioms) (`kuda idioms`) and the [Style guide](/docs/style) (`kuda style`).
