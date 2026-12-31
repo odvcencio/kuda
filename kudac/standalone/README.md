@@ -709,7 +709,7 @@ Kuda sometimes accepts several spellings. `lint --strict` asks for one of them. 
 | `KD7018` | A call of a function marked `@deprecated`. `lint` without `--strict` prints it too and exits with status 0. Same-package `test` blocks are skipped so deprecation-compatibility tests stay quiet. |
 | `KD7019` | Write `var x: T`, not `var x: T = 0`, `= 0.0`, or `= false` on an explicit scalar type. Untyped `var x = 0` is allowed. |
 | `KD7020` | Do not declare `func main()` inside `*_test.kd`; prefer named `test "..."` blocks. |
-| `KD7021` | Do not place `verify` blocks inside `*_test.kd`; `kuda verify` skips `*_test.kd`. Move them beside production code or into `*_verify.kd`. |
+| `KD7021` | Do not place `verify` blocks inside `*_test.kd`; directory `kuda verify` skips `*_test.kd`. Move them beside production code or into `*_verify.kd`. |
 
 ### Calls of deprecated functions
 
@@ -4830,7 +4830,7 @@ The compiler does not know which function such a call reaches. A check that depe
 ### What does not work yet
 
 - A method, a generic function, a built-in function and `main` cannot be a value. Write a closure: `|x: i64| Max(x, 0)`.
-- A closure needs at least one parameter, and a type for each parameter.
+- A closure takes zero (`|| expr`) or more (`|x: T| expr`) parameters; each parameter needs a type.
 - In a closure with braces, only `return` gives a result. The last expression of the block does not.
 - A closure cannot stand directly in an arm of `if` or `match`. Bind it with `let` first.
 - A `const` and the default of a field cannot be a function value. A package variable can start with the name of a function, not with a closure.

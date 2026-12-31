@@ -7,7 +7,7 @@ This guide is the companion to [`IDIOMATIC_KUDA.md`](IDIOMATIC_KUDA.md). That gu
 Read it offline with `kuda style` or `kuda style <section>` (for example `kuda style testing` or `kuda style capabilities`).
 
 > [!NOTE]
-> Sections distinguish **shipped `v0.24.0` behavior** from **planned roadmap items**. Every command marked as shipped works today with the pure-Kuda native compiler; planned extensions are explicitly labeled.
+> Sections distinguish **behavior implemented for `v0.24.0`** (this release branch) from **planned roadmap items**. Every shipped command works with the pure-Kuda native compiler; planned extensions are explicitly labeled.
 
 ## 1. Start with a package
 
@@ -354,7 +354,7 @@ Rules:
 - Test boundaries, empty inputs, malformed inputs, capacity limits, and error paths.
 - Use fresh storage and deterministic seeds; never depend on execution order.
 - Never write an assertion dispatcher in `func main()` inside `*_test.kd` (`KD7020` in `kuda lint --strict`).
-- Never place `verify` blocks inside `*_test.kd` (`KD7021` in `kuda lint --strict`; `kuda verify` skips `*_test.kd`).
+- Never place `verify` blocks inside `*_test.kd` (`KD7021` in `kuda lint --strict`; directory `kuda verify` skips `*_test.kd`).
 - Never create a separate `tests/main.kd` package just to test a library.
 
 The native runner executes each test in a fresh process, isolating package globals. It does **not** automatically isolate external files, ports, databases, or subprocesses.

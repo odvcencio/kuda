@@ -3,7 +3,8 @@ pkg main
 // Go-style package discovery for recursive and multi-package `kuda test`.
 // Walks each root once in deterministic sorted lexical order, respects nested
 // `kuda.toml` manifest boundaries, includes declared `[workspace].members`,
-// never follows directory symlinks, and fails visibly on limits.
+// never follows directory or source symlinks, and fails closed on every I/O
+// or capacity error.
 const (
     DiscMaxPkgs: usize = 1024
     DiscMaxDirs: usize = 1024
@@ -12,6 +13,7 @@ const (
     DiscMaxPath: usize = 4096
     DiscPoolCap: usize = 262144
     DiscListBuf: usize = 65536
+    DiscManifestMax: usize = 65536
 )
 
 struct DiscSpan {
@@ -64,36 +66,58 @@ func discText(s: DiscSpan) -> str {
     return discPool[s.start..s.end].as_str()
 }
 
+// Normalize a path while preserving whether the original input was absolute.
+// `.//docs` -> `docs`, `alpha/.` -> `alpha`, `./alpha//` -> `alpha`, `/a//b/` -> `/a/b`.
 func discNormalize(raw: str, mut buf: []mut u8) -> str {
-    var b = raw.bytes()
-    var st: usize
-    while st + 2 <= b.len && b[st] == 46 && b[st + 1] == 47 {
-        st += 2
-    }
-    var en = b.len
-    while en > st + 1 && b[en - 1] == 47 {
-        en -= 1
-    }
-    if en == st {
+    let b = raw.bytes()
+    if b.len == 0 {
         return "."
     }
+    let isAbs = b[0] == 47
     var n: usize
-    var i = st
-    while i < en {
-        if b[i] == 47 && n > 0 && buf[n - 1] == 47 {
-            i += 1
-            continue
-        }
-        if n >= buf.len {
+    if isAbs {
+        if buf.len == 0 {
             discFail("discovery path exceeds limit")
             return ""
         }
-        buf[n] = b[i]
-        n += 1
-        i += 1
+        buf[0] = 47
+        n = 1
     }
-    if n > 1 && buf[n - 1] == 47 {
-        n -= 1
+    var i: usize
+    while i < b.len {
+        while i < b.len && b[i] == 47 {
+            i += 1
+        }
+        if i >= b.len {
+            break
+        }
+        let segStart = i
+        while i < b.len && b[i] != 47 {
+            i += 1
+        }
+        let segLen = i - segStart
+        if segLen == 1 && b[segStart] == 46 {
+            continue
+        }
+        if n > 0 && buf[n - 1] != 47 {
+            if n >= buf.len {
+                discFail("discovery path exceeds limit")
+                return ""
+            }
+            buf[n] = 47
+            n += 1
+        }
+        if segLen > buf.len - n {
+            discFail("discovery path exceeds limit")
+            return ""
+        }
+        for k in 0..segLen {
+            buf[n + k] = b[segStart + k]
+        }
+        n += segLen
+    }
+    if n == 0 {
+        return "."
     }
     return buf[0..n].as_str()
 }
@@ -112,18 +136,25 @@ func discJoin(dir: str, name: str, mut buf: []mut u8) -> str {
     }
     let db = dir.bytes()
     let nb = name.bytes()
-    if db.len + 1 + nb.len >= buf.len {
+    let needSlash = db[db.len - 1] != 47
+    var extra: usize
+    if needSlash {
+        extra = 1
+    }
+    if db.len + extra + nb.len >= buf.len {
         discFail("discovery path exceeds limit")
         return ""
     }
     for i in 0..db.len {
         buf[i] = db[i]
     }
-    buf[db.len] = 47
-    for i in 0..nb.len {
-        buf[db.len + 1 + i] = nb[i]
+    if needSlash {
+        buf[db.len] = 47
     }
-    return buf[0..db.len + 1 + nb.len].as_str()
+    for i in 0..nb.len {
+        buf[db.len + extra + i] = nb[i]
+    }
+    return buf[0..db.len + extra + nb.len].as_str()
 }
 
 func discHasPkg(norm: str) -> bool {
@@ -171,6 +202,7 @@ func discAddSkipped(raw: str) {
         }
     }
     if discSkipCount >= DiscMaxSkipped {
+        discFail("discovery exceeded skipped-manifest limit")
         return
     }
     let sp = discAlloc(norm)
@@ -188,110 +220,260 @@ func discSkipDir(name: str) -> bool {
     return name == "vendor" || name == "node_modules" || name == "dist" || name == "testdata"
 }
 
-func discWordBoundary(b: u8) -> bool {
-    let isAlpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
-    let isDigit = b >= 48 && b <= 57
-    return !isAlpha && !isDigit && b != 95
+func discIsIdentStart(b: u8) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
 }
 
-// Conservative scan for inline `test "..."` / `unit "..."` blocks outside
-// comments. Only used to decide whether a package directory is worth testing.
+func discIsIdentPart(b: u8) -> bool {
+    return discIsIdentStart(b) || (b >= 48 && b <= 57)
+}
+
+// Streaming lexer-aware scan for top-level `test`, `unit`, or `bench` blocks.
+// Skips line comments, nested block comments, normal/byte strings, backtick
+// strings, and triple-quoted raw strings. Works across arbitrary chunk boundaries
+// and fails closed on read errors.
 func discFileHasInlineTest(path: str) -> bool uses /fs:ro {
     let fd = fs.open_ro(path)
     if fd.err != 0 {
+        discFail(join("kuda test: cannot read ", path, ""))
         return false
     }
     defer fs.close(fd.val)
-    var buf: [65536]u8
+    var buf: [32768]u8
     var off: u64
-    var atLineStart = true
-    var inLineComment = false
-    var inBlockComment: usize
+    // State: 0=code, 1=line comment, 2=block comment, 3=string, 4=triple string, 5=backtick string
+    var mode: usize
+    var blockDepth: usize
+    var escaped = false
+    var braceDepth: usize
+    var parenDepth: usize
+    var pendingSlash = false
+    var pendingStar = false
+    var quoteRun: usize
+    // Pending top-level keyword tracking: 0=none, 1=saw test/unit/bench, 2=saw name
+    var kwState: usize
+    var prevNonWs: u8
+    var wordBuf: [32]u8
+    var wordLen: usize
+    var inWord = false
+    var wordOverflow = false
     while true {
         let got = fs.pread(fd.val, off, buf[..])
-        if got.err != 0 || got.val == 0 {
+        if got.err != 0 {
+            discFail(join("kuda test: failed reading ", path, ""))
             return false
         }
         let n = got.val
+        if n == 0 {
+            break
+        }
         var i: usize
         while i < n {
             let c = buf[i]
-            if inLineComment {
-                if c == 10 {
-                    inLineComment = false
-                    atLineStart = true
-                }
-                i += 1
-                continue
-            }
-            if inBlockComment > 0 {
-                if c == 47 && i + 1 < n && buf[i + 1] == 42 {
-                    inBlockComment += 1
-                    i += 2
-                    continue
-                }
-                if c == 42 && i + 1 < n && buf[i + 1] == 47 {
-                    inBlockComment -= 1
-                    i += 2
-                    continue
-                }
-                if c == 10 {
-                    atLineStart = true
-                }
-                i += 1
-                continue
-            }
-            if c == 10 {
-                atLineStart = true
-                i += 1
-                continue
-            }
-            if atLineStart {
-                if c == 32 || c == 9 || c == 13 {
-                    i += 1
-                    continue
-                }
-                if c == 47 && i + 1 < n && buf[i + 1] == 47 {
-                    inLineComment = true
-                    i += 2
-                    continue
-                }
-                if c == 47 && i + 1 < n && buf[i + 1] == 42 {
-                    inBlockComment = 1
-                    i += 2
-                    continue
-                }
-                if c == 116 && i + 5 < n && buf[i + 1] == 101 && buf[i + 2] == 115 && buf[i + 3] == 116 && (buf[i + 4] == 32 || buf[i + 4] == 9) {
-                    var j = i + 5
-                    while j < n && (buf[j] == 32 || buf[j] == 9) {
-                        j += 1
-                    }
-                    if j < n && buf[j] == 34 {
-                        return true
-                    }
-                }
-                if c == 117 && i + 5 < n && buf[i + 1] == 110 && buf[i + 2] == 105 && buf[i + 3] == 116 && (buf[i + 4] == 32 || buf[i + 4] == 9) {
-                    var j = i + 5
-                    while j < n && (buf[j] == 32 || buf[j] == 9) {
-                        j += 1
-                    }
-                    if j < n && buf[j] == 34 {
-                        return true
-                    }
-                }
-                atLineStart = false
-            }
-            if c == 47 && i + 1 < n && buf[i + 1] == 47 {
-                inLineComment = true
-                i += 2
-                continue
-            }
-            if c == 47 && i + 1 < n && buf[i + 1] == 42 {
-                inBlockComment = 1
-                i += 2
-                continue
-            }
             i += 1
+            if mode == 1 {
+                if c == 10 {
+                    mode = 0
+                }
+                continue
+            }
+            if mode == 2 {
+                if pendingSlash {
+                    pendingSlash = false
+                    if c == 42 {
+                        blockDepth += 1
+                        continue
+                    }
+                }
+                if pendingStar {
+                    pendingStar = false
+                    if c == 47 {
+                        blockDepth -= 1
+                        if blockDepth == 0 {
+                            mode = 0
+                        }
+                        continue
+                    }
+                }
+                if c == 47 {
+                    pendingSlash = true
+                } else if c == 42 {
+                    pendingStar = true
+                }
+                continue
+            }
+            if mode == 3 {
+                if escaped {
+                    escaped = false
+                    continue
+                }
+                if c == 92 {
+                    escaped = true
+                    continue
+                }
+                if c == 34 {
+                    mode = 0
+                    if kwState == 1 {
+                        kwState = 2
+                    }
+                    prevNonWs = 34
+                }
+                continue
+            }
+            if mode == 4 {
+                if c == 34 {
+                    quoteRun += 1
+                    if quoteRun == 3 {
+                        quoteRun = 0
+                        mode = 0
+                        prevNonWs = 34
+                    }
+                } else {
+                    quoteRun = 0
+                }
+                continue
+            }
+            if mode == 5 {
+                if c == 96 {
+                    mode = 0
+                    prevNonWs = 96
+                }
+                continue
+            }
+            // mode == 0 (code)
+            if quoteRun > 0 {
+                if c == 34 {
+                    quoteRun += 1
+                    if quoteRun == 3 {
+                        quoteRun = 0
+                        mode = 4
+                    }
+                    continue
+                }
+                // Quote run was 1 ("") or 2 ("" — empty string literal)
+                if quoteRun == 1 {
+                    mode = 3
+                    quoteRun = 0
+                    if c == 92 {
+                        escaped = true
+                    } else if c == 34 {
+                        mode = 0
+                    }
+                    continue
+                }
+                // quoteRun == 2 => finished empty string ""
+                quoteRun = 0
+                if kwState == 1 {
+                    kwState = 2
+                }
+                prevNonWs = 34
+            }
+            if pendingSlash {
+                pendingSlash = false
+                if c == 47 {
+                    mode = 1
+                    inWord = false
+                    continue
+                }
+                if c == 42 {
+                    mode = 2
+                    blockDepth = 1
+                    inWord = false
+                    continue
+                }
+                prevNonWs = 47
+            }
+            if inWord {
+                if discIsIdentPart(c) {
+                    if wordLen < wordBuf.len {
+                        wordBuf[wordLen] = c
+                        wordLen += 1
+                    } else {
+                        wordOverflow = true
+                    }
+                    continue
+                }
+                inWord = false
+                if !wordOverflow && braceDepth == 0 && parenDepth == 0 {
+                    let w = wordBuf[0..wordLen].as_str()
+                    if kwState == 1 {
+                        kwState = 2
+                    } else if prevNonWs != 46 && (w == "test" || w == "unit" || w == "bench") {
+                        kwState = 1
+                    } else {
+                        kwState = 0
+                    }
+                } else {
+                    kwState = 0
+                }
+                wordLen = 0
+                wordOverflow = false
+                prevNonWs = 97
+            }
+            if c == 32 || c == 9 || c == 13 || c == 10 {
+                continue
+            }
+            if c == 47 {
+                pendingSlash = true
+                continue
+            }
+            if c == 34 {
+                if kwState == 1 {
+                    // `test "..."` (or `"""` handled by quoteRun)
+                    quoteRun = 1
+                } else {
+                    quoteRun = 1
+                }
+                continue
+            }
+            if c == 96 {
+                mode = 5
+                continue
+            }
+            if discIsIdentStart(c) {
+                inWord = true
+                wordBuf[0] = c
+                wordLen = 1
+                wordOverflow = false
+                continue
+            }
+            if c == 123 {
+                if braceDepth == 0 && parenDepth == 0 && kwState == 2 {
+                    return true
+                }
+                kwState = 0
+                braceDepth += 1
+                prevNonWs = c
+                continue
+            }
+            if c == 125 {
+                if braceDepth > 0 {
+                    braceDepth -= 1
+                }
+                kwState = 0
+                prevNonWs = c
+                continue
+            }
+            if c == 40 {
+                if braceDepth == 0 && parenDepth == 0 && kwState == 2 {
+                    // e.g. `bench name(b: ...)` or `test name(...) {`
+                    return true
+                }
+                kwState = 0
+                parenDepth += 1
+                prevNonWs = c
+                continue
+            }
+            if c == 41 {
+                if parenDepth > 0 {
+                    parenDepth -= 1
+                }
+                kwState = 0
+                prevNonWs = c
+                continue
+            }
+            kwState = 0
+            prevNonWs = c
         }
         off += n as u64
     }
@@ -299,25 +481,51 @@ func discFileHasInlineTest(path: str) -> bool uses /fs:ro {
 }
 
 // Parse `[workspace].members = [...]` from `root/kuda.toml` if present.
-func discWorkspaceMembers(rootDir: str, mut outSpans: []mut DiscSpan) -> usize uses /fs:ro {
+// Fails closed on unreadable or oversized manifests and member overflow.
+func discWorkspaceMembers(rootDir: str, mut outSpans: []mut DiscSpan) -> usize uses /fs:rw {
     var mpBuf: [DiscMaxPath]u8
     let manifestPath = discJoin(rootDir, "kuda.toml", mpBuf[..])
-    if manifestPath == "" || !fs.exists(manifestPath) {
+    if manifestPath == "" {
+        return 0
+    }
+    let mk = fs.lkind(manifestPath)
+    if mk.err != 0 {
+        discFail(join("kuda test: cannot stat ", manifestPath, ""))
+        return 0
+    }
+    if mk.val == 0 {
+        return 0
+    }
+    if mk.val == 10 {
+        discFail(join("kuda test: symlinked manifest disallowed: ", manifestPath, ""))
         return 0
     }
     let fd = fs.open_ro(manifestPath)
     if fd.err != 0 {
+        discFail(join("kuda test: cannot read ", manifestPath, ""))
         return 0
     }
     defer fs.close(fd.val)
-    var buf: [65536]u8
+    var buf: [DiscManifestMax]u8
     var used: usize
     while used < buf.len {
         let got = fs.pread(fd.val, used as u64, buf[used..buf.len])
-        if got.err != 0 || got.val == 0 {
+        if got.err != 0 {
+            discFail(join("kuda test: failed reading ", manifestPath, ""))
+            return 0
+        }
+        if got.val == 0 {
             break
         }
         used += got.val
+    }
+    if used == buf.len {
+        var extra: [1]u8
+        let more = fs.pread(fd.val, used as u64, extra[..])
+        if more.err != 0 || more.val > 0 {
+            discFail(join("kuda test: manifest exceeds 64 KiB limit: ", manifestPath, ""))
+            return 0
+        }
     }
     if used == 0 {
         return 0
@@ -399,13 +607,26 @@ func discWorkspaceMembers(rootDir: str, mut outSpans: []mut DiscSpan) -> usize u
                     q += 1
                 }
                 let member = buf[mStart..mEnd].as_str()
-                if member != "" && count < outSpans.len {
+                if member != "" {
+                    if count >= outSpans.len {
+                        discFail("discovery exceeded workspace member limit")
+                        return count
+                    }
                     var fullBuf: [DiscMaxPath]u8
                     let joined = discJoin(rootDir, member, fullBuf[..])
-                    if joined != "" && discError == "" {
-                        outSpans[count] = discAlloc(joined)
-                        count += 1
+                    if discError != "" {
+                        return count
                     }
+                    var normBuf: [DiscMaxPath]u8
+                    let norm = discNormalize(joined, normBuf[..])
+                    if discError != "" {
+                        return count
+                    }
+                    outSpans[count] = discAlloc(norm)
+                    if discError != "" {
+                        return count
+                    }
+                    count += 1
                 }
                 continue
             }
@@ -413,6 +634,90 @@ func discWorkspaceMembers(rootDir: str, mut outSpans: []mut DiscSpan) -> usize u
         }
     }
     return count
+}
+
+func discDirHasTests(dir: str) -> bool uses /fs:rw {
+    var listBuf: [DiscListBuf]u8
+    let listed = fs.list(dir, listBuf[..])
+    if listed.err != 0 {
+        discFail(join("kuda test: cannot list directory ", dir, ""))
+        return false
+    }
+    if listed.val >= DiscListBuf {
+        discFail(join("kuda test: directory listing exceeds buffer limit: ", dir, ""))
+        return false
+    }
+    var inlineFiles: [512]DiscSpan
+    var inlineCount: usize
+    var hasTestFile = false
+    var p: usize
+    while p < listed.val {
+        if listed.val - p < 20 {
+            discFail("invalid directory record")
+            return false
+        }
+        let width = (listBuf[p + 16] as usize) + (listBuf[p + 17] as usize) * 256
+        if width < 20 || width > listed.val - p {
+            discFail("invalid directory record")
+            return false
+        }
+        let dtype = listBuf[p + 18]
+        let nStart = p + 19
+        var nEnd = nStart
+        while nEnd < p + width && listBuf[nEnd] != 0 {
+            nEnd += 1
+        }
+        let name = listBuf[nStart..nEnd].as_str()
+        p += width
+        if name == "" || name == "." || name == ".." {
+            continue
+        }
+        var childBuf: [DiscMaxPath]u8
+        let childPath = discJoin(dir, name, childBuf[..])
+        if discError != "" {
+            return false
+        }
+        var kind = dtype
+        if kind == 0 {
+            let lk = fs.lkind(childPath)
+            if lk.err != 0 {
+                discFail(join("kuda test: cannot stat ", childPath, ""))
+                return false
+            }
+            kind = lk.val as u8
+        }
+        if kind == 10 && (suffix(name, ".kd") || suffix(name, ".kdm")) {
+            discFail(join("kuda test: symlinked source disallowed: ", childPath, ""))
+            return false
+        }
+        if kind == 8 && name[0] != ByteDot && targetSource(name) {
+            if suffix(name, "_test.kd") {
+                hasTestFile = true
+            } else if suffix(name, ".kd") && !hasTestFile {
+                if inlineCount >= inlineFiles.len {
+                    discFail(join("kuda test: too many source files in ", dir, ""))
+                    return false
+                }
+                inlineFiles[inlineCount] = discAlloc(childPath)
+                if discError != "" {
+                    return false
+                }
+                inlineCount += 1
+            }
+        }
+    }
+    if hasTestFile {
+        return true
+    }
+    for k in 0..inlineCount {
+        if discFileHasInlineTest(discText(inlineFiles[k])) {
+            return true
+        }
+        if discError != "" {
+            return false
+        }
+    }
+    return false
 }
 
 func discWalkRoot(rootDir: str) uses /fs:rw {
@@ -440,12 +745,17 @@ func discWalkRoot(rootDir: str) uses /fs:rw {
         var listBuf: [DiscListBuf]u8
         let listed = fs.list(dir, listBuf[..])
         if listed.err != 0 {
-            continue
+            discFail(join("kuda test: cannot list directory ", dir, ""))
+            return
+        }
+        if listed.val >= DiscListBuf {
+            discFail(join("kuda test: directory listing exceeds buffer limit: ", dir, ""))
+            return
         }
         var subNames: [512]DiscSpan
         var subCount: usize
         var hasTestFile = false
-        var inlineFiles: [256]DiscSpan
+        var inlineFiles: [512]DiscSpan
         var inlineCount: usize
         var p: usize
         while p < listed.val {
@@ -478,9 +788,15 @@ func discWalkRoot(rootDir: str) uses /fs:rw {
             if kind == 0 {
                 let lk = fs.lkind(childPath)
                 if lk.err != 0 {
-                    continue
+                    discFail(join("kuda test: cannot stat ", childPath, ""))
+                    return
                 }
                 kind = lk.val as u8
+            }
+            // Refuse symlinked source files to match kuda lock.
+            if kind == 10 && (suffix(name, ".kd") || suffix(name, ".kdm")) {
+                discFail(join("kuda test: symlinked source disallowed: ", childPath, ""))
+                return
             }
             // Never follow directory symlinks (kind == 10).
             if kind == 4 {
@@ -494,6 +810,9 @@ func discWalkRoot(rootDir: str) uses /fs:rw {
                 }
                 if fs.exists(nestedManifest) {
                     discAddSkipped(childPath)
+                    if discError != "" {
+                        return
+                    }
                     continue
                 }
                 if subCount >= subNames.len {
@@ -516,7 +835,11 @@ func discWalkRoot(rootDir: str) uses /fs:rw {
             if kind == 8 && name[0] != ByteDot && targetSource(name) {
                 if suffix(name, "_test.kd") {
                     hasTestFile = true
-                } else if suffix(name, ".kd") && !hasTestFile && inlineCount < inlineFiles.len {
+                } else if suffix(name, ".kd") && !hasTestFile {
+                    if inlineCount >= inlineFiles.len {
+                        discFail(join("kuda test: too many source files in ", dir, ""))
+                        return
+                    }
                     inlineFiles[inlineCount] = discAlloc(childPath)
                     if discError != "" {
                         return
@@ -531,6 +854,9 @@ func discWalkRoot(rootDir: str) uses /fs:rw {
                 if discFileHasInlineTest(discText(inlineFiles[k])) {
                     testable = true
                     break
+                }
+                if discError != "" {
+                    return
                 }
             }
         }
@@ -554,7 +880,28 @@ func discWalkRoot(rootDir: str) uses /fs:rw {
     }
 }
 
-func discCollect(targets: []str) -> bool uses /fs:rw {
+func discValidateDir(dir: str, label: str) -> bool uses /fs:rw {
+    let lk = fs.lkind(dir)
+    if lk.err != 0 {
+        discFail(join("kuda test: cannot stat ", dir, ""))
+        return false
+    }
+    if lk.val == 0 {
+        discFail(join("kuda test: ", join(label, dir, " does not exist"), ""))
+        return false
+    }
+    if lk.val == 10 {
+        discFail(join("kuda test: symlinked directory disallowed: ", dir, ""))
+        return false
+    }
+    if lk.val != 4 {
+        discFail(join("kuda test: expected directory, got non-directory: ", dir, ""))
+        return false
+    }
+    return true
+}
+
+func discCollect(targets: []str, filterEmptyExplicit: bool) -> bool uses /fs:rw {
     discReset()
     for raw in targets {
         var recursive = false
@@ -569,53 +916,80 @@ func discCollect(targets: []str) -> bool uses /fs:rw {
             }
             recursive = true
         }
-        while base.len > 1 && base[base.len - 1] == ByteSlash {
-            base = str.slice(base, 0, base.len - 1)
+        var normBuf: [DiscMaxPath]u8
+        let normBase = discNormalize(base, normBuf[..])
+        if discError != "" {
+            return false
         }
-        if !fs.exists(base) {
-            discFail(join("kuda test: ", base, " does not exist"))
+        let lk = fs.lkind(normBase)
+        if lk.err != 0 {
+            discFail(join("kuda test: cannot stat ", normBase, ""))
+            return false
+        }
+        if lk.val == 0 {
+            discFail(join("kuda test: ", normBase, " does not exist"))
             return false
         }
         if recursive {
+            if !discValidateDir(normBase, "") {
+                return false
+            }
             var members: [DiscMaxMembers]DiscSpan
-            let mCount = discWorkspaceMembers(base, members[..])
-            discWalkRoot(base)
+            let mCount = discWorkspaceMembers(normBase, members[..])
+            if discError != "" {
+                return false
+            }
+            discWalkRoot(normBase)
             if discError != "" {
                 return false
             }
             for i in 0..mCount {
                 let mDir = discText(members[i])
-                if fs.exists(mDir) {
-                    discWalkRoot(mDir)
-                    if discError != "" {
-                        return false
-                    }
+                if !discValidateDir(mDir, "workspace member ") {
+                    return false
+                }
+                discWalkRoot(mDir)
+                if discError != "" {
+                    return false
                 }
             }
-            // Drop any workspace member that was recorded as skipped during root walk.
-            var writeSkip: usize
-            for i in 0..discSkipCount {
-                let sk = discText(discSkipped[i])
-                var matched = false
-                for j in 0..mCount {
-                    var mb: [DiscMaxPath]u8
-                    if discNormalize(discText(members[j]), mb[..]) == sk {
-                        matched = true
-                        break
-                    }
-                }
-                if !matched {
-                    discSkipped[writeSkip] = discSkipped[i]
-                    writeSkip += 1
-                }
-            }
-            discSkipCount = writeSkip
         } else {
-            discAddPkg(base)
-            if discError != "" {
+            if lk.val == 10 {
+                discFail(join("kuda test: symlink disallowed: ", normBase, ""))
                 return false
+            }
+            if filterEmptyExplicit && lk.val == 4 {
+                if discDirHasTests(normBase) {
+                    discAddPkg(normBase)
+                }
+                if discError != "" {
+                    return false
+                }
+            } else {
+                discAddPkg(normBase)
+                if discError != "" {
+                    return false
+                }
             }
         }
     }
+    // Remove any explicitly included package or ancestor of a package from skipped.
+    var writeSkip: usize
+    for i in 0..discSkipCount {
+        let sk = discText(discSkipped[i])
+        var included = false
+        for j in 0..discPkgCount {
+            let pk = discText(discPkgs[j])
+            if pk == sk || (pk.len > sk.len && pk.starts_with(sk) && pk[sk.len] == 47) {
+                included = true
+                break
+            }
+        }
+        if !included {
+            discSkipped[writeSkip] = discSkipped[i]
+            writeSkip += 1
+        }
+    }
+    discSkipCount = writeSkip
     return true
 }

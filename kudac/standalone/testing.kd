@@ -898,7 +898,7 @@ func parseTestCounts(out: []u8, passedOut: &mut usize, failedOut: &mut usize, to
 }
 
 func runMultiTests(targets: []str, changed: bool, name: str, json: bool, listOnly: bool, requireTests: bool) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
-    if !discCollect(targets) {
+    if !discCollect(targets, listOnly || requireTests) {
         if json {
             print("{\"ok\":false,\"error\":")
             tl_print_json_str(discError)
@@ -936,16 +936,15 @@ func runMultiTests(targets: []str, changed: bool, name: str, json: bool, listOnl
         }
         return 0
     }
-    var selfBin = os.argv(0)
     var exeBuf: [4096]u8
-    if !selfBin.contains("/") {
-        let r = fs.readlink("/proc/self/exe", exeBuf[..])
-        if r.err == 0 && r.val > 0 {
-            selfBin = exeBuf[0..r.val].as_str()
-        }
+    let selfBin = os.self_exe(exeBuf[..])
+    if selfBin == "" {
+        eprintln("kuda test: cannot determine compiler executable path")
+        return 2
     }
     var pkgPassed: usize
     var pkgFailed: usize
+    var pkgSkipped: usize
     var pkgCompileFailed: usize
     var totalTests: usize
     var totalPassed: usize
@@ -955,7 +954,12 @@ func runMultiTests(targets: []str, changed: bool, name: str, json: bool, listOnl
     }
     for i in 0..discPkgCount {
         let pkgPath = discText(discPkgs[i])
-        var args: [6]str
+        let safeTarget = if pkgPath.starts_with("-") {
+            join("./", pkgPath, "")
+        } else {
+            pkgPath
+        }
+        var args: [7]str
         var argc: usize
         args[argc] = "test"
         argc += 1
@@ -969,7 +973,9 @@ func runMultiTests(targets: []str, changed: bool, name: str, json: bool, listOnl
             args[argc] = name
             argc += 1
         }
-        args[argc] = pkgPath
+        args[argc] = "--"
+        argc += 1
+        args[argc] = safeTarget
         argc += 1
         var out: [262144]u8
         var outLen: usize
@@ -979,17 +985,23 @@ func runMultiTests(targets: []str, changed: bool, name: str, json: bool, listOnl
         var pTotal: usize
         var pPass: usize
         var pFail: usize
+        let outText = out[0..outLen].as_str()
         parseTestCounts(out[0..outLen], &mut pPass, &mut pFail, &mut pTotal)
         totalTests += pTotal
         totalPassed += pPass
         totalFailed += pFail
-        let code = if rc.err != 0 {
+        var code = if rc.err != 0 {
             2i32
         } else {
             rc.val
         }
         var status = "PASS"
-        if code == 0 {
+        // With --fn in multi-package mode, treat packages that lack the named function as skipped.
+        if code == 2 && name != "" && str.contains(outText, "no function ") {
+            status = "SKIP"
+            pkgSkipped += 1
+            code = 0
+        } else if code == 0 {
             pkgPassed += 1
         } else if code == 1 {
             status = "FAIL"
@@ -1008,7 +1020,7 @@ func runMultiTests(targets: []str, changed: bool, name: str, json: bool, listOnl
         } else {
             println("{}  {}  {} tests  {} ms", status, pkgPath, pTotal, elapsedMs)
             if code != 0 && outLen > 0 {
-                eprint("{}", out[0..outLen].as_str())
+                eprint("{}", outText)
             }
         }
     }
@@ -1025,10 +1037,10 @@ func runMultiTests(targets: []str, changed: bool, name: str, json: bool, listOnl
             tl_print_json_str(discText(discSkipped[i]))
             print(",\"status\":\"SKIP\",\"reason\":\"nested kuda.toml\"}")
         }
-        println("],\"summary\":{\"packages\":{},\"passed\":{},\"failed\":{},\"skipped\":{},\"tests\":{},\"tests_passed\":{},\"tests_failed\":{}}}", discPkgCount + discSkipCount, pkgPassed, pkgFailed + pkgCompileFailed, discSkipCount, totalTests, totalPassed, totalFailed)
+        println("],\"summary\":{\"packages\":{},\"passed\":{},\"failed\":{},\"skipped\":{},\"tests\":{},\"tests_passed\":{},\"tests_failed\":{}}}", discPkgCount + discSkipCount, pkgPassed, pkgFailed + pkgCompileFailed, discSkipCount + pkgSkipped, totalTests, totalPassed, totalFailed)
     }
     if !json {
-        println("packages={} passed={} failed={} skipped={}", discPkgCount + discSkipCount, pkgPassed, pkgFailed + pkgCompileFailed, discSkipCount)
+        println("packages={} passed={} failed={} skipped={}", discPkgCount + discSkipCount, pkgPassed, pkgFailed + pkgCompileFailed, discSkipCount + pkgSkipped)
         println("tests={} passed={} failed={}", totalTests, totalPassed, totalFailed)
     }
     if pkgCompileFailed != 0 {
@@ -1036,6 +1048,10 @@ func runMultiTests(targets: []str, changed: bool, name: str, json: bool, listOnl
     }
     if pkgFailed != 0 {
         return 1
+    }
+    if name != "" && pkgPassed == 0 {
+        eprintln("kuda test: no function {} in selected packages", name)
+        return 2
     }
     if requireTests && totalTests == 0 {
         eprintln("kuda test: no runnable tests found")
@@ -1057,19 +1073,24 @@ func testCommand() -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /io/stdin
     var targets: [128]str
     var targetCount: usize
     var hasRecursive = false
+    var afterSep = false
     var i: usize = 2
     while i < argc {
         let option = os.argv(i)
         i += 1
-        if option == "--changed" {
+        if !afterSep && option == "--" {
+            afterSep = true
+            continue
+        }
+        if !afterSep && option == "--changed" {
             changed = true
-        } else if option == "--json" {
+        } else if !afterSep && option == "--json" {
             json = true
-        } else if option == "--list" {
+        } else if !afterSep && option == "--list" {
             listOnly = true
-        } else if option == "--require-tests" {
+        } else if !afterSep && option == "--require-tests" {
             requireTests = true
-        } else if option == "--fn" {
+        } else if !afterSep && option == "--fn" {
             if i >= argc {
                 return testUsage()
             }
@@ -1078,7 +1099,7 @@ func testCommand() -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /io/stdin
             if name == "" || name.starts_with("-") {
                 return testUsage()
             }
-        } else if option == "" || option.starts_with("-") {
+        } else if option == "" || (!afterSep && option.starts_with("-")) {
             return testUsage()
         } else {
             if option == "..." || suffix(option, "/...") {

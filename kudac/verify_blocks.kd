@@ -28,6 +28,7 @@ struct BlockValue {
     left: usize,
     right: usize,
     signed: bool,
+    lit: bool,
 }
 
 struct BlockBinding {
@@ -104,6 +105,8 @@ var vb_assume_hi: [16]u64
 var vb_assume_signed: [16]bool
 
 var vb_assume_n: usize
+
+var vb_in_general_guard: bool
 
 func vb_stop(n: u32, reason: str, failed: bool) -> usize {
     if vb_reason == "" {
@@ -260,19 +263,20 @@ func vb_assume_push(id: usize, lo: u64, hi: u64, signed: bool) -> bool {
     return true
 }
 
-func vb_assume_formula(id: usize, truth: bool) -> bool {
-    if id == 0 {
+func vb_assume_formula(id: usize, truth: bool, depth: usize) -> bool {
+    if id == 0 || depth > 32 || vb_budget == 0 {
         return true
     }
+    vb_budget -= 1
     let x = vb_terms[id]
     if x.kind == VBBool {
         return (x.low != 0) == truth
     }
     if x.kind == VBNot {
-        return vb_assume_formula(x.left, !truth)
+        return vb_assume_formula(x.left, !truth, depth + 1)
     }
     if (x.kind == VBAnd && truth) || (x.kind == VBOr && !truth) {
-        return vb_assume_formula(x.left, truth) && vb_assume_formula(x.right, truth)
+        return vb_assume_formula(x.left, truth, depth + 1) && vb_assume_formula(x.right, truth, depth + 1)
     }
     if x.kind == VBLe || x.kind == VBLt {
         let isStrict = (x.kind == VBLt && truth) || (x.kind == VBLe && !truth)
@@ -496,6 +500,9 @@ func vb_signed_arith(op: str, a: usize, b: usize) -> usize {
     if rHi < lLo || (strict && (rHi == lLo || vb_same(lhs, rhs))) {
         return vb_bool(false)
     }
+    if vb_guard_left != 0 && (!strict || vb_guard_strict) && vb_same(lhs, vb_guard_left) && vb_same(rhs, vb_guard_right) {
+        return vb_bool(true)
+    }
     if strict {
         return vb_logic(VBLt, lhs, rhs)
     }
@@ -645,6 +652,16 @@ func vb_arithmetic(op: str, a: usize, b: usize) -> usize {
     let rx = vb_effective(a)
     let ry = vb_effective(b)
     if rx.signed || ry.signed {
+        // When an unsuffixed nonnegative literal meets an explicitly unsigned operand,
+        // promote the literal to the unsigned domain instead of failing or flipping signedness.
+        if rx.lit && !ry.signed && (rx.low as i64) >= 0 && rx.low <= ry.limit {
+            let ua = vb_widen(vb_fixed(VBNumber, rx.low), ry.limit)
+            return vb_arithmetic(op, ua, b)
+        }
+        if ry.lit && !rx.signed && (ry.low as i64) >= 0 && ry.low <= rx.limit {
+            let ub = vb_widen(vb_fixed(VBNumber, ry.low), rx.limit)
+            return vb_arithmetic(op, a, ub)
+        }
         var sa = a
         var sb = b
         if !rx.signed {
@@ -661,6 +678,7 @@ func vb_arithmetic(op: str, a: usize, b: usize) -> usize {
                 return 0
             }
         }
+        // If both operands are unsuffixed literals, keep signed i64 width so overflow is caught.
         return vb_signed_arith(op, sa, sb)
     }
     let x = rx
@@ -1263,7 +1281,7 @@ func vb_call(src: []u8, n: u32, tried: bool, depth: usize) -> usize {
                 return vb_stop(a, "unproved_condition", false)
             }
         } else if vb_terms[test].low == 0 {
-            return vb_stop(a, "false_invariant", vb_guard_left == 0 || vb_replay)
+            return vb_stop(a, "false_invariant", (vb_guard_left == 0 && !vb_in_general_guard) || vb_replay)
         }
         vb_good += 1
         return vb_fixed(VBEffect, 0)
@@ -1364,8 +1382,8 @@ func vb_expr(src: []u8, n: u32, depth: usize) -> usize {
             }
             return 0
         }
-        let number = vb_fixed(VBNumber, rawVal)
         if text.contains("u") {
+            let number = vb_fixed(VBNumber, rawVal)
             for i in 0..text.len {
                 if text[i] == 117 {
                     return vb_widen(number, vb_limit(text.bytes()[i..].as_str()))
@@ -1373,7 +1391,11 @@ func vb_expr(src: []u8, n: u32, depth: usize) -> usize {
             }
             return 0
         }
-        return number
+        // Unconstrained integer literals have type i64 per docs/SPEC.md.
+        if rawVal <= 9223372036854775807u64 {
+            return vb_new(BlockValue.{ kind: VBNumber, low: rawVal, high: rawVal, limit: 9223372036854775807u64, signed: true, lit: true })
+        }
+        return vb_fixed(VBNumber, rawVal)
     }
     if kind == vb_unit {
         return vb_duration(fl_text(src, n))
@@ -1390,6 +1412,12 @@ func vb_expr(src: []u8, n: u32, depth: usize) -> usize {
     if kind == g_vs_cast_expr {
         let x = vb_expr(src, first, depth + 1)
         let target = fl_text(src, last)
+        if x != 0 && vb_terms[x].lit && (vb_terms[x].low as i64) >= 0 {
+            let ulim = vb_limit(target)
+            if ulim != 0 && vb_terms[x].low <= ulim {
+                return vb_widen(vb_fixed(VBNumber, vb_terms[x].low), ulim)
+            }
+        }
         if x != 0 && vb_terms[x].signed {
             return vb_widen(x, vb_signed_limit(target))
         }
@@ -1474,7 +1502,7 @@ func vb_expr(src: []u8, n: u32, depth: usize) -> usize {
             let savedAssume = vb_assume_n
             if !known {
                 vb_pure = true
-                let feasible = vb_assume_formula(left, op == "&&")
+                let feasible = vb_assume_formula(left, op == "&&", 0)
                 if !feasible {
                     vb_pure = saved
                     vb_assume_n = savedAssume
@@ -1693,9 +1721,12 @@ func vb_if(src: []u8, n: u32) -> bool {
     let knownTrue = known && vb_terms[condId].low != 0
     if !known || knownTrue {
         let saved = vb_assume_n
-        let feasible = known || vb_assume_formula(condId, true)
+        let savedGeneral = vb_in_general_guard
+        let feasible = known || vb_assume_formula(condId, true, 0)
         if feasible {
+            vb_in_general_guard = !knownTrue
             let ok = vb_guard(src, body, 0, 0, false)
+            vb_in_general_guard = savedGeneral
             vb_assume_n = saved
             if !ok {
                 return false
@@ -1716,9 +1747,12 @@ func vb_if(src: []u8, n: u32) -> bool {
     }
     if !known || !knownTrue {
         let saved = vb_assume_n
-        let feasible = known || vb_assume_formula(condId, false)
+        let savedGeneral = vb_in_general_guard
+        let feasible = known || vb_assume_formula(condId, false, 0)
         if feasible {
+            vb_in_general_guard = !known
             let ok = vb_guard(src, lw_last[n], 0, 0, false)
+            vb_in_general_guard = savedGeneral
             vb_assume_n = saved
             return ok
         }
@@ -1756,7 +1790,23 @@ func vb_statement(src: []u8, n: u32) -> bool {
                     return false
                 }
             } else {
-                id = vb_widen(id, vb_limit(typeName))
+                let ulim = vb_limit(typeName)
+                if ulim != 0 {
+                    if vb_terms[id].lit && (vb_terms[id].low as i64) >= 0 && vb_terms[id].low <= ulim {
+                        id = vb_widen(vb_fixed(VBNumber, vb_terms[id].low), ulim)
+                    } else if !vb_terms[id].signed {
+                        id = vb_widen(id, ulim)
+                    } else {
+                        return false
+                    }
+                } else {
+                    let slim = vb_signed_limit(typeName)
+                    if slim != 0 && vb_terms[id].signed {
+                        id = vb_widen(id, slim)
+                    } else {
+                        return false
+                    }
+                }
             }
         }
         return vb_bind(fl_text(src, name), id, kind == g_vs_var_stmt)
@@ -1809,6 +1859,7 @@ func vb_evaluate(src: []u8, n: u32, concrete: bool) {
     vb_good = 0
     vb_guard_left = 0
     vb_guard_right = 0
+    vb_in_general_guard = false
     vb_assume_n = 0
     vb_signed_mask = 0
     vb_reason = ""

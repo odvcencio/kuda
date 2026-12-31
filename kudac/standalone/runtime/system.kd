@@ -326,85 +326,117 @@ func removeAllJoin(dir: str, name: str, mut out: []mut u8) -> !str {
     return out[0..d.len + 1 + nm.len].as_str()
 }
 
-func removeAllKind(path: str) -> !usize {
-    let opened = open(path, 0x220000, 0)
-    if opened.err == 2 {
+func removeAllOpenParent(clean: str, mut parentBuf: []mut u8, mut leafOut: &mut str) -> !i32 {
+    let b = clean.bytes()
+    var slash = b.len
+    while slash > 0 && b[slash - 1] != 47 {
+        slash -= 1
+    }
+    let cwd: usize = 0 - 100
+    var parentPath = "."
+    var leaf = clean
+    if slash > 0 {
+        leaf = b[slash..b.len].as_str()
+        if slash == 1 {
+            parentPath = "/"
+        } else {
+            parentPath = b[0..slash - 1].as_str()
+        }
+    }
+    let p = copyPath(parentPath, parentBuf)?
+    // O_DIRECTORY | O_CLOEXEC pins the parent directory descriptor.
+    let fd = sys(257, cwd, p, 0x90000, 0, 0, 0)
+    if fd < 0 {
+        fail(0 - fd) as i32
+    }
+    * leafOut = leaf
+    return fd as i32
+}
+
+func removeAllKindAt(dirfd: i32, name: str) -> !usize {
+    var nb: [256]u8
+    let p = copyPath(name, nb)?
+    var stat: [144]u8
+    let sp = (&stat[0]) as usize
+    // newfstatat(dirfd, name, &stat, AT_SYMLINK_NOFOLLOW=0x100)
+    let rc = sys(262, dirfd as usize, p, sp, 0x100, 0, 0)
+    if rc == -2 {
         return 0
     }
-    if opened.err != 0 {
-        fail opened.err
-    }
-    let fd = opened.val
-    defer fs_close(fd)
-    var stat: [144]u8
-    let p = (&stat[0]) as usize
-    check(sys(5, fd as usize, p, 0, 0, 0, 0))?
+    check(rc)?
     if os_arm64() {
-        return (readWord(p + 16) >> 12) & 15
+        return (readWord(sp + 16) >> 12) & 15
     }
-    return (readWord(p + 24) >> 12) & 15
+    return (readWord(sp + 24) >> 12) & 15
+}
+
+func removeAllUnlinkAt(dirfd: i32, name: str, flags: usize) -> !void {
+    var nb: [256]u8
+    let p = copyPath(name, nb)?
+    let rc = sys(263, dirfd as usize, p, flags, 0, 0, 0)
+    if rc == -2 {
+        return
+    }
+    check(rc)?
 }
 
 func fs_remove_all(path: str) -> !void {
     let clean = removeAllTrim(path)?
-    let rootKind = removeAllKind(clean)?
-    if rootKind == 0 {
-        return
-    }
-    if rootKind != 4 {
-        fs_unlink_checked(clean)?
-        return
-    }
-    var paths: [32768]u8
-    var starts: [256]usize
-    var ends: [256]usize
+    var parentBuf: [4096]u8
+    var leaf = ""
+    let parentFd = removeAllOpenParent(clean, parentBuf, &mut leaf)?
+    var fds: [129]i32
+    var names: [16384]u8
+    var starts: [129]usize
+    var ends: [129]usize
     var dents: [8192]u8
-    var childBuf: [4096]u8
-    var sp: usize
+    var nb: [256]u8
+    var sp: usize = 1
     var used: usize
-    let cb = clean.bytes()
-    if cb.len > paths.len {
+    fds[0] = parentFd
+    defer {
+        while sp > 0 {
+            sp -= 1
+            fs_close(fds[sp])
+        }
+    }
+    let lp = copyPath(leaf, nb)?
+    // O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC pins the target without following symlinks.
+    let rootRc = sys(257, parentFd as usize, lp, 0xb0000, 0, 0, 0)
+    if rootRc == -2 {
+        return
+    }
+    if rootRc == -40 || rootRc == -20 {
+        removeAllUnlinkAt(parentFd, leaf, 0)?
+        return
+    }
+    if rootRc < 0 {
+        fail(0 - rootRc) as i32
+    }
+    let lb = leaf.bytes()
+    if lb.len > names.len {
+        fs_close(rootRc as i32)
         fail 36
     }
-    for i in 0..cb.len {
-        paths[i] = cb[i]
+    starts[1] = 0
+    for i in 0..lb.len {
+        names[i] = lb[i]
     }
-    starts[0] = 0
-    ends[0] = cb.len
-    used = cb.len
-    sp = 1
-    while sp > 0 {
+    ends[1] = lb.len
+    used = lb.len
+    fds[1] = rootRc as i32
+    sp = 2
+    while sp > 1 {
         let top = sp - 1
-        let cur = paths[starts[top]..ends[top]].as_str()
-        // O_DIRECTORY | O_NOFOLLOW prevents following a symlink swapped in after lstat.
-        let opened = open(cur, 0x30000, 0)
-        if opened.err == 2 {
-            used = starts[top]
-            sp = top
-            continue
-        }
-        if opened.err == 40 || opened.err == 20 {
-            let rm = fs_unlink_checked(cur)
-            if rm.err != 0 && rm.err != 2 {
-                fail rm.err
-            }
-            used = starts[top]
-            sp = top
-            continue
-        }
-        if opened.err != 0 {
-            fail opened.err
-        }
-        let fd = opened.val
+        let curFd = fds[top]
         var descended = false
         var empty = false
         while !descended {
-            var n = sys(217, fd as usize, (&dents[0]) as usize, dents.len, 0, 0, 0)
+            var n = sys(217, curFd as usize, (&dents[0]) as usize, dents.len, 0, 0, 0)
             while n == -4 {
-                n = sys(217, fd as usize, (&dents[0]) as usize, dents.len, 0, 0, 0)
+                n = sys(217, curFd as usize, (&dents[0]) as usize, dents.len, 0, 0, 0)
             }
             if n < 0 {
-                fs_close(fd)
                 fail(0 - n) as i32
             }
             if n == 0 {
@@ -415,12 +447,10 @@ func fs_remove_all(path: str) -> !void {
             let total = n as usize
             while off < total {
                 if total - off < 20 {
-                    fs_close(fd)
                     fail 5
                 }
                 let reclen = (dents[off + 16] as usize) + (dents[off + 17] as usize) * 256
                 if reclen < 20 || reclen > total - off {
-                    fs_close(fd)
                     fail 5
                 }
                 let dtype = dents[off + 18]
@@ -434,58 +464,59 @@ func fs_remove_all(path: str) -> !void {
                 if name == "" || name == "." || name == ".." {
                     continue
                 }
-                let child = removeAllJoin(cur, name, childBuf)
-                if child.err != 0 {
-                    fs_close(fd)
-                    fail child.err
-                }
                 var isDir = dtype == 4
                 if dtype == 0 {
-                    let k = removeAllKind(child.val)
-                    if k.err != 0 {
-                        fs_close(fd)
-                        fail k.err
-                    }
-                    if k.val == 0 {
+                    let k = removeAllKindAt(curFd, name)?
+                    if k == 0 {
                         continue
                     }
-                    isDir = k.val == 4
+                    isDir = k == 4
                 }
                 if isDir {
-                    if sp >= starts.len {
-                        fs_close(fd)
+                    if sp >= fds.len {
                         fail 40
                     }
-                    let ch = child.val.bytes()
-                    if ch.len > paths.len - used {
-                        fs_close(fd)
+                    let nm = name.bytes()
+                    if nm.len > names.len - used {
                         fail 28
                     }
-                    starts[sp] = used
-                    for i in 0..ch.len {
-                        paths[used + i] = ch[i]
+                    let cp = copyPath(name, nb)?
+                    let subRc = sys(257, curFd as usize, cp, 0xb0000, 0, 0, 0)
+                    if subRc == -2 {
+                        continue
                     }
-                    used += ch.len
+                    if subRc == -40 || subRc == -20 {
+                        removeAllUnlinkAt(curFd, name, 0)?
+                        continue
+                    }
+                    if subRc < 0 {
+                        fail(0 - subRc) as i32
+                    }
+                    starts[sp] = used
+                    for i in 0..nm.len {
+                        names[used + i] = nm[i]
+                    }
+                    used += nm.len
                     ends[sp] = used
+                    fds[sp] = subRc as i32
                     sp += 1
                     descended = true
                     break
                 }
-                let rm = fs_unlink_checked(child.val)
-                if rm.err != 0 && rm.err != 2 {
-                    fs_close(fd)
-                    fail rm.err
-                }
+                removeAllUnlinkAt(curFd, name, 0)?
             }
         }
-        fs_close(fd)
         if empty {
-            let rd = fs_rmdir(cur)
-            if rd.err != 0 && rd.err != 2 {
-                fail rd.err
+            let curName = names[starts[top]..ends[top]].as_str()
+            fs_close(curFd)
+            sp = top
+            removeAllUnlinkAt(fds[top - 1], curName, 0x200)?
+            // Rewind the parent stream so entries after the descended subdir
+            // in an earlier getdents64 batch are never skipped.
+            if sp > 1 {
+                sys(8, fds[top - 1] as usize, 0, 0, 0, 0, 0)
             }
             used = starts[top]
-            sp = top
         }
     }
 }
@@ -1037,6 +1068,13 @@ func armLinux(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usi
     } // umount2
     else if n == 217 {
         id = 61
+    } else if n == 257 {
+        let mode = (c & ~0x3c000) | ((c & 0x30000) >> 2) | ((c & 0xc000) << 2)
+        return armRaw(56, a, b, mode, d, 0, 0)
+    } else if n == 262 {
+        return armRaw(79, a, b, c, d, 0, 0)
+    } else if n == 263 {
+        return armRaw(35, a, b, c, 0, 0, 0)
     } else if n == 228 {
         id = 113
     } else if n == 231 {
