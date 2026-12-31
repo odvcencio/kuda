@@ -1051,3 +1051,35 @@ particular adapter, set `KUDA_VULKAN_DEVICE` to `gpu:` followed by the
 exact Vulkan device name. A missing name or unmatched device fails the
 submission. This applies to the Linux Vulkan dispatch and presentation
 paths.
+
+### Testing a virtual display
+
+Build with `--direct-display` on Linux amd64 and open a hidden window.
+For example, open a 640 × 480 window, reserve `800 * 600 * 4` bytes in
+`pixels` and submit your shader with the same inputs as `gpu.present_spirv`.
+
+```kuda
+let rc = gpu.present_capture_spirv(spv, "main", inputs, strides, groups, width, 800, pixels[..])
+```
+
+The last two arguments specify the monitor width in pixels and its
+top-down BGRA8 buffer. Kuda derives the height from the buffer length.
+Both dimensions must fit the window and be at most 4096. Use a fixed
+size and presentation method until you close the window. The shader
+writes only the 640 × 480 image in this example. Vulkan centers it on
+black and copies the full swapchain image before presentation. Read the
+buffer only if the call returns zero. The call requires `/gpu:rw`,
+`/window:rw` and a headless surface supporting transfers in both directions.
+Ordinary presentation keeps its image on the device.
+
+For a virtual mouse, import `std.evdev`. Initialize a `ConsoleMouse` at the
+window center and a wheel accumulator at zero for each poll. Feed one
+24-byte little-endian Linux input event to
+`evdev.MousePacket(&mut mouse, packet, width, height, &mut wheel)` at a
+time. Width and height refer to the window, excluding the margins. Reject
+errors. Motion becomes visible on a sync report. Stop on a true result
+to deliver a button edge or a lost report before consuming more events.
+The decoder has no device access. A test can exchange packets and images
+with a sealed cell without opening a console or changing system input.
+This tests presentation up to the swapchain. Physical display planes and
+input hardware require separate checks.

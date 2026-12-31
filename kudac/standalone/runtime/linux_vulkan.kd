@@ -167,13 +167,15 @@ func vkDestroyBuffers(procs: &VkProcs, device: usize, buffers: []usize, memories
     }
 }
 
-func vkCreateStorageBuffer(procs: &VkProcs, device: usize, memProps: []u8, src: []u8, size: usize, present: bool, outBuf: &mut usize, outMem: &mut usize, outMap: &mut usize) -> bool {
+func vkCreateStorageBuffer(procs: &VkProcs, device: usize, memProps: []u8, src: []u8, size: usize, present: bool, readback: bool, outBuf: &mut usize, outMem: &mut usize, outMap: &mut usize) -> bool {
     var bci: [56]u8
     vkZero(bci[..])
     vkPutU32(bci[..], 0, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
     vkPutU64(bci[..], 24, size as u64)
     vkPutU32(bci[..], 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | (if present {
         1u32
+    } else if readback {
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT
     } else {
         0u32
     }
@@ -221,7 +223,7 @@ func vkCreateStorageBuffer(procs: &VkProcs, device: usize, memProps: []u8, src: 
         return true
     }
     vkZero(handle[..])
-    let rcMap = vkCall6(procs.mapMemory, device, mem, 0, src.len as u64, 0, (&handle[0]) as usize) as i32
+    let rcMap = vkCall6(procs.mapMemory, device, mem, 0, size as u64, 0, (&handle[0]) as usize) as i32
     if rcMap != VK_SUCCESS {
         return false
     }
@@ -230,26 +232,45 @@ func vkCreateStorageBuffer(procs: &VkProcs, device: usize, memProps: []u8, src: 
         return false
     }
     * outMap = ptr
-    let _copied = tryForwardCopy(ptr, (&src[0]) as usize, src.len)
+    if !readback {
+        let _copied = tryForwardCopy(ptr, (&src[0]) as usize, src.len)
+    }
     return true
 }
 
 func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, strides: []usize, groups: usize, width: usize, repeats: usize) -> i32 {
-    return vkDispatch(spv, entry, inputs, out, strides, groups, width, repeats, false)
+    return vkDispatch(spv, entry, inputs, out, strides, groups, width, repeats, false, 0)
 }
 
 func gpu_present_spirv(spv: []u8, entry: str, inputs: [][]u8, strides: []usize, groups: usize, width: usize) -> i32 {
     var empty: [0]u8
-    return vkDispatch(spv, entry, inputs, empty[..], strides, groups, width, 1, true)
+    return vkDispatch(spv, entry, inputs, empty[..], strides, groups, width, 1, true, 0)
 }
 
-func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, strides: []usize, groups: usize, width: usize, repeats: usize, present: bool) -> i32 {
+func gpu_present_capture_spirv(spv: []u8, entry: str, inputs: [][]u8, strides: []usize, groups: usize, width: usize, columns: usize, mut pixels: []mut u8) -> i32 {
+    guard columns > 0 && columns <= 4096 && pixels.len > 0 && pixels.len % (columns * 4) == 0 && pixels.len / (columns * 4) <= 4096 else {
+        return 1
+    }
+    return vkDispatch(spv, entry, inputs, pixels, strides, groups, width, 1, true, columns)
+}
+
+func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, strides: []usize, groups: usize, width: usize, repeats: usize, present: bool, columns: usize) -> i32 {
     var display: VkDisplay
     var outputSize = out.len
     if present {
         display.target = nativeVkTarget()
         guard display.target[0] != 0 && display.target[1] > 0 && display.target[2] > 0 && strides.len > 0 && strides[strides.len - 1] == 4 else {
             return 1
+        }
+        if columns != 0 {
+            // Only hidden direct-display windows may request a capture.
+            let rows = out.len / (columns * 4)
+            guard vkKeepDisplay() && display.target[3] == 0 && columns >= display.target[1] as usize && rows >= display.target[2] as usize else {
+                return 1
+            }
+            display.capture = true
+            display.extent[0] = columns as u32
+            display.extent[1] = rows as u32
         }
         outputSize = (display.target[1] as usize) * (display.target[2] as usize) * 4
     }
@@ -294,6 +315,10 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
         }
     }
     if present && vkWindow.instance != 0 {
+        let old = &vkWindow.display
+        if old.capture != display.capture || (display.capture && (old.extent[0] != display.extent[0] || old.extent[1] != display.extent[1])) {
+            return 1
+        }
         procs = vkWindow.procs
         display = vkWindow.display
         instance = vkWindow.instance
@@ -567,14 +592,21 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
             vkCall3(procs.destroyPipeline, device, pipeline, 0)
         }
     }
-    // Allocate and upload host-visible coherent storage buffers (output last).
-    var buffers: [8]usize
-    var memories: [8]usize
-    var mapped: [8]usize
+    // The output is the last shader binding. An extra host-visible
+    // buffer receives the virtual monitor only when capture is enabled.
+    // It is never bound to a shader descriptor.
+    var buffers: [9]usize
+    var memories: [9]usize
+    var mapped: [9]usize
+    let allocated = if display.capture {
+        bindingCount + 1
+    } else {
+        bindingCount
+    }
     var sizes: [8]u64
     defer {
         if canDestroy {
-            vkDestroyBuffers(&procs, device, buffers[0..bindingCount], memories[0..bindingCount], mapped[0..bindingCount])
+            vkDestroyBuffers(&procs, device, buffers[..allocated], memories[..allocated], mapped[..allocated])
         }
     }
     for i in 0..bindingCount {
@@ -588,9 +620,12 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
             bytes.len
         }
         sizes[i] = size as u64
-        if !vkCreateStorageBuffer(&procs, device, memProps[..], bytes, size, present && i == inputs.len, &mut buffers[i], &mut memories[i], &mut mapped[i]) {
+        if !vkCreateStorageBuffer(&procs, device, memProps[..], bytes, size, present && i == inputs.len, false, &mut buffers[i], &mut memories[i], &mut mapped[i]) {
             return 6
         }
+    }
+    if display.capture && !vkCreateStorageBuffer(&procs, device, memProps[..], b"", out.len, false, true, &mut buffers[bindingCount], &mut memories[bindingCount], &mut mapped[bindingCount]) {
+        return 6
     }
     // Descriptor pool + set allocation + writes.
     var poolSize: [8]u8
@@ -698,7 +733,7 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
         guard vkDisplayAcquire(&mut display, chosenPhys, device, procs.getDeviceProcAddr) else {
             return 10
         }
-        vkDisplayCopy(&display, &procs, cmdBuf, buffers[inputs.len])
+        vkDisplayCopy(&display, &procs, cmdBuf, buffers[inputs.len], buffers[bindingCount])
     } else {
         // Explicit compute -> host barrier so final shader writes are available and
         // visible to host readback (required even for coherent memory).
@@ -751,10 +786,12 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
             vkWindow = VkWindowSession.{ instance: instance, device: device, physical: chosenPhys, family: chosenQueue, groups: chosenMaxGroupsX, descriptors: chosenMaxStorageBufs, rangeLimit: chosenMaxStorageRange, procs: procs, display: display }
             retained = true
         }
-        return 0
+        if !display.capture {
+            return 0
+        }
     }
     // Copy output back only after confirmed completion.
-    let outPtr = mapped[inputs.len]
+    let outPtr = mapped[allocated - 1]
     let result = borrow(outPtr, out.len).bytes()
     for i in 0..out.len {
         out[i] = result[i]
