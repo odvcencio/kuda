@@ -998,6 +998,118 @@ func spotWidth(device: browser.Value) {
     return widths
 }
 
+// Read the compute pass itself. The first set of masks also feeds fog.
+// Put one light in a different eighth of each near slice and bank. A
+// seventh light straddles a boundary and an eighth occupies a far tile.
+func clusterMasks(device: browser.Value) {
+    let env = browser.Global()
+    let s = fixture(device)
+    s.config.maxLights = 96
+    s.config.haze = 0.04
+    s.config.environment = browser.Object.{ sky: [0, 0, 0], ground: [0, 0, 0] }
+    s.lights = browser.New(env.Float32Array, 96 * 8)
+    for i in 0..96 {
+        s.lights.set([0, 0, 1, 0.01], 8 * i)
+    }
+    let ids = [31, 32, 66, 0, 63, 95]
+    let bins = [0, 3, 7, 7, 4, 0]
+    for i in 0..6 {
+        let z = 0.1 + env.Math.floor(i / 3) + (bins[i] + 0.5) / 8
+        s.lights.set([z / 16, 0, -z, 0.015, 1, 1, 1, 0], 8 * ids[i])
+    }
+    s.lights.set([0.6 / 16, 0, -0.6, 0.01, 1, 1, 1, 0], 8 * 71)
+    s.lights.set([10.5 / 16, 0, -10.5, 0.02, 1, 1, 1, 0], 8 * 67)
+    let r = open(s)
+    let modes = ["center", "roll", "shift", "oblique", "skew", "orthographic", "scale", "shear", "projective"]
+    let original = s.frame.slice()
+    let count = 2 * 3 * 2304
+    let bytes = count * 4
+    expect(r.banks == 3 && r.masks.size >= bytes, "Missing near cluster masks")
+    let usage = env.GPUBufferUsage
+    let read = device.createBuffer(browser.Object.{ size: bytes * modes.length, usage: usage.COPY_DST + usage.MAP_READ })
+    for i in 0..modes.length {
+        let mode = modes[i]
+        let f = s.frame
+        f.set(original)
+        if mode == "roll" {
+            f.set([0.8, 0.6, 0, 0, -0.6, 0.8], 0)
+        } else if mode == "shift" {
+            f[24] = 0.03125
+            f[25] = -0.02
+        } else if mode == "oblique" {
+            f[18] = 0.08
+        } else if mode == "skew" {
+            f[20] = 0.15
+        } else if mode == "orthographic" {
+            f.set([0, 0, -0.1, 0, 0, 0, -0.01, 1], 24)
+        } else if mode == "scale" {
+            f[0] = 1.25
+        } else if mode == "shear" {
+            // Unit-length axes that are not perpendicular.
+            f[4] = 0.6
+            f[5] = 0.8
+        } else if mode == "projective" {
+            f[3] = 0.01
+        }
+        scene3d.renderScene3D(r, f, s.poses, s.lights)
+        let enc = device.createCommandEncoder()
+        enc.copyBufferToBuffer(r.masks, 0, read, i * bytes, bytes)
+        device.queue.submit([enc.finish()])
+    }
+    browser.Await(read.mapAsync(env.GPUMapMode.READ))
+    let masks = browser.New(env.Uint32Array, read.getMappedRange()).slice()
+    read.unmap()
+    read.destroy()
+    scene3d.destroyScene3D(r)
+    s.image.destroy()
+    let center = 4 * 16 + 8
+    for i in 0..modes.length {
+        let mode = modes[i]
+        let refine = mode == "center" || mode == "roll"
+        let start = i * count
+        expect(masks[start + 2 * 2304 + 10 * 144 + center] == 8, "Far mask changed on " + mode)
+        for bank in 0..3 {
+            let coarse = start + 2304 * bank
+            let fine = coarse + 3 * 2304
+            for cell in 0..288 {
+                let mask = masks[coarse + cell]
+                if !refine {
+                    for j in 0..8 {
+                        expect(masks[fine + 8 * cell + j] == mask, "Unsafe subdivision on " + mode)
+                    }
+                }
+                if cell % 144 != center {
+                    continue
+                }
+                let k = 3 * env.Math.floor(cell / 144) + bank
+                let bit = env.Math.pow(2, ids[k] % 32)
+                let edge = if k == 2 {
+                    128
+                } else {
+                    0
+                }
+                expect(mask == bit + edge, "Wrong coarse mask on " + mode)
+                if refine {
+                    for j in 0..8 {
+                        let source = if j == bins[k] {
+                            bit
+                        } else {
+                            0
+                        }
+                        let extra = if j == 3 || j == 4 {
+                            edge
+                        } else {
+                            0
+                        }
+                        expect(masks[fine + 8 * cell + j] == source + extra, "Wrong near mask on " + mode)
+                    }
+                }
+            }
+        }
+    }
+    return modes
+}
+
 // The cone crosses the view ray before it hits the wall. The wall is
 // outside the beam, so the central pixel records light scattered in air.
 func mist(device: browser.Value) {
@@ -1185,6 +1297,7 @@ func run() {
     report.repeatedWindows = browser.Await(repeatedWindows(device))
     report.tracedBeam = browser.Await(tracedBeam(device))
     report.tracedGrade = browser.Await(tracedGrade(device))
+    report.clusterMasks = browser.Await(clusterMasks(device))
     report.mist = browser.Await(mist(device))
     report.variable = browser.Await(spotWidth(device))
     report.furnace = browser.Await(furnace(s))

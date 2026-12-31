@@ -920,7 +920,14 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
     s.frame = allocate(s, 272, u.UNIFORM + u.COPY_DST)
     s.poses = allocate(s, s.joints * 64, u.STORAGE + u.COPY_DST + u.COPY_SRC)
     s.lights = allocate(s, s.maxLights * 32, u.STORAGE + u.COPY_DST + u.COPY_SRC)
-    s.masks = allocate(s, 16 * 9 * 16 * 4 * s.banks, u.STORAGE + u.COPY_SRC)
+    // Keep every original mask for fog and readback. With several light
+    // banks, subdivide the nearest two slices into eight bins each.
+    let maskSets = if s.banks > 1 {
+        2
+    } else {
+        1
+    }
+    s.masks = allocate(s, 16 * 9 * 16 * 4 * s.banks * maskSets, u.STORAGE + u.COPY_SRC)
     let depthUsage = t.RENDER_ATTACHMENT + t.TEXTURE_BINDING
     s.depth = texture(s, [s.width, s.height], "depth24plus", depthUsage).createView()
     s.shadow = texture(s, [config.shadowSide, config.shadowSide], "depth24plus", t.RENDER_ATTACHMENT + t.TEXTURE_BINDING).createView()
@@ -1406,6 +1413,29 @@ func culling(s: browser.Value) -> str {
     code += "    }\n"
     code += "}\n"
     code += "\n"
+    if s.banks > 1 {
+        // The boxes below assume a centered perspective lens and a rigid
+        // camera. The Gram matrix tolerance admits rounded unit axes.
+        // Its largest eigenvalue is at most 1 + 6e-6, so any stretch is
+        // below 3e-6 and covered by the 2e-5 radius allowance below.
+        code += "fn rigidPerspective() -> bool \x7b\n"
+        code += "    let p = f.projection; let v = f.view;\n"
+        code += "    if any(p[0].yzw!=vec3f(0)) || any(p[1].xzw!=vec3f(0)) \x7b return false; }\n"
+        code += "    if any(p[2].xyw!=vec3f(0,0,-1)) || any(p[3].xyw!=vec3f(0)) \x7b return false; }\n"
+        code += "    if !(p[0].x>0. && p[1].y>0. && p[2].z<=-1. && p[3].z<0. && f.grid.x>=0.) \x7b return false; }\n"
+        code += "    if any(vec4f(v[0].w,v[1].w,v[2].w,v[3].w)!=vec4f(0,0,0,1)) \x7b return false; }\n"
+        code += "    let x = v[0].xyz; let y = v[1].xyz; let z = v[2].xyz;\n"
+        code += "    let diagonal = vec3f(dot(x,x),dot(y,y),dot(z,z));\n"
+        code += "    let crossTerms = vec3f(dot(x,y),dot(y,z),dot(z,x));\n"
+        code += "    return all(max(abs(diagonal-1.),abs(crossTerms))<=vec3f(2e-6));\n}\n"
+        // Clip four sub-frusta at once. Enclose the eight corners of each
+        // in a view-space box. Only reject a light if its sphere misses.
+        code += "fn subMasks(low:vec2f,high:vec2f,front:vec4f,back:vec4f,p:vec3f,r:f32,bit:u32) -> vec4u \x7b\n"
+        code += "    let dx = max(max(min(low.x*front,low.x*back)-p.x,p.x-max(high.x*front,high.x*back)),vec4f(0));\n"
+        code += "    let dy = max(max(min(low.y*front,low.y*back)-p.y,p.y-max(high.y*front,high.y*back)),vec4f(0));\n"
+        code += "    let dz = max(max(front-p.z,p.z-back),vec4f(0));\n"
+        code += "    return select(vec4u(0),vec4u(bit),dx*dx+dy*dy+dz*dz<=vec4f(r*r));\n}\n"
+    }
     // One 32-bit membership mask per screen tile and depth slice per bank.
     // Intersect the light sphere with six planes in view space.
     code += "@compute @workgroup_size(64) fn cluster(@builtin(global_invocation_id) id: vec3u) " + open + "\n"
@@ -1416,6 +1446,17 @@ func culling(s: browser.Value) -> str {
     code += "    let lo = (vec2f(xy)*vec2f(0.125,2.0/9.0)-1.0+f.projection[2].xy*vec2f(1,-1))*inv;\n"
     code += "    let hi = lo + vec2f(0.125,2.0/9.0)*inv;\n"
     code += "    let near = f.grid.x + z*f.grid.y;\n"
+    if s.banks > 1 {
+        // Expand the tile by one pixel for temporal jitter. The first
+        // bin reaches the eye because lighting clamps the slice at zero.
+        code += "    let fine = z<2. && rigidPerspective();\n"
+        code += "    let pad = vec2f(0.125,2./9.)*inv*f.size.xy;\n"
+        code += "    let step = f.grid.y*0.125;\n"
+        code += "    var a = near+step*vec4f(0,1,2,3);\n"
+        code += "    let b = a+step; let c = b+3.*step; let d = c+step;\n"
+        code += "    a.x = select(a.x,min(a.x,0.),z==0.);\n"
+        code += "    var first = vec4u(0); var last = vec4u(0);\n"
+    }
     code += "    var mask = 0u;\n"
     code += "    for (var i=offset; i<min(offset+32u,u32(f.grid.z)); i++) " + open + "\n"
     code += "        let l = lights[i].positionRadius;\n"
@@ -1426,8 +1467,27 @@ func culling(s: browser.Value) -> str {
     code += "        if (any(q < depth*lo - l.w*sqrt(1.0+lo*lo))) " + open + " continue; }\n"
     code += "        if (any(q > depth*hi + l.w*sqrt(1.0+hi*hi))) " + open + " continue; }\n"
     code += "        mask |= 1u << (i-offset);\n"
+    if s.banks > 1 {
+        code += "        if fine \x7b\n"
+        code += "            let r = l.w+2e-5*(dot(abs(l.xyz)+abs(f.view[3].xyz),vec3f(1))+abs(near)+f.grid.y+l.w+1.);\n"
+        code += "            let center = vec3f(q,depth); let bit = 1u<<(i-offset);\n"
+        code += "            first |= subMasks(lo-pad,hi+pad,a,b,center,r,bit);\n"
+        code += "            last |= subMasks(lo-pad,hi+pad,c,d,center,r,bit);\n"
+        code += "        }\n"
+    }
     code += "    }\n"
     code += "    clusters[id.x] = mask;\n"
+    if s.banks > 1 {
+        // Copy the coarse mask into every bin when refinement is unsafe.
+        // The fog integrator still reads the original first set above.
+        code += "    if z<2. \x7b\n"
+        code += "        let base = 2304u*(lightBanks+id.x/2304u)+8u*(id.x%288u);\n"
+        code += "        for (var k=0u; k<4u; k++) \x7b\n"
+        code += "            clusters[base+k] = select(mask,first[k],fine);\n"
+        code += "            clusters[base+4u+k] = select(mask,last[k],fine);\n"
+        code += "        }\n"
+        code += "    }\n"
+    }
     code += "}\n"
     return code
 }
@@ -1783,9 +1843,15 @@ func lighting(s: browser.Value) -> str {
     }
     code += "    }\n"
     code += "    let tile = min(vec2u(v.clip.xy*f.size.xy),vec2u(15,8));\n"
-    code += "    let slice = u32(clamp((1.0/v.clip.w-f.grid.x)/f.grid.y,0.0,15.0));\n"
+    code += "    let layerDepth = clamp((1.0/v.clip.w-f.grid.x)/f.grid.y,0.0,15.0);\n"
+    code += "    let slice = u32(layerDepth);\n"
     if pbr {
-        code += "    let index = tile.x+16u*tile.y+144u*slice;\n"
+        if s.banks > 1 {
+            code += "    let cell = tile.x+16u*tile.y+144u*slice;\n"
+            code += "    let index = select(cell,2304u*lightBanks+cell*8u+(u32(layerDepth*8.)&7u),slice<2u);\n"
+        } else {
+            code += "    let index = tile.x+16u*tile.y+144u*slice;\n"
+        }
         if s.lightFilter && layers && (s.brushedBase || s.brushedCoat) {
             code += "    var hdr = indirect(bsdf,v.pos,p,spread,t);\n"
         } else if s.lightFilter && layers {
