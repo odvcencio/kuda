@@ -122,6 +122,31 @@ triangle.position[2] = 0.4
 
 Add objects, materials and lights before showing the scene. `scene.show(world)` returns a promise for the ready scene or `null` after an error. Assign `world.onError` to handle errors yourself. Otherwise Kuda shows a message on the page. Call `scene.destroy(world)` when removing the scene. It releases GPU resources and event handlers, and preserves a caller-supplied canvas or device.
 
+## Add fine surface detail
+
+Use a second texture scale to put fine grooves over a painted surface. The grooves follow the base UVs as the object turns. They fade as the camera moves away.
+
+```kuda
+let env = browser.Global()
+let lines = browser.New(env.Uint8Array, 32 * 32 * 4)
+for i in 0..1024 {
+    let cut = i % 8
+    let slope = if cut == 0 { 106 } else if cut == 2 { 150 } else { 128 }
+    let tone = if cut == 1 { 89 } else { 133 }
+    lines.set([slope, 128, 128, tone], 4 * i)
+}
+let grain = browser.Object.{ surface: lines, repeat: [6, 3], strength: 0.85 }
+let world = scene.create(browser.Object.{ textureSide: 32 })
+scene.box(world, [0, 0, 0], [2, 1, 0.5], browser.Object.{ color: "#cd8c48", detail: grain })
+scene.show(world)
+```
+
+Supply a square linear RGBA8 array matching `textureSide`. Each channel is neutral at 128. Red and green encode the X and Y components of a tangent-space normal. Blue shifts roughness. Alpha changes the brightness of the base color. Values below 128 darken it and values above 128 brighten it. The base map keeps its metalness. Explicit OpenPBR base color and specular roughness override their respective map channels.
+
+`detail.repeat` counts repeats along each axis of the base texture. It defaults to `[8, 8]` and each value can range from 0.001 to 65536. Set `strength` from 0 to 1, with 1 as the default. Materials using the same detail array share one texture layer.
+
+With `std.scene3d`, place the detail map in a separate layer of `config.materials` and set `config.details` to an array of entries like `browser.Object.{ layer: 0, source: 1, repeat: [6, 3], strength: 0.85 }`. Each base layer can have one detail source. The live camera samples detail on visible surfaces. Mirrors, reflection probes and traced stills use the base maps.
+
 ## Give windows a sense of depth
 
 Show a room behind a pane as the camera moves along a building. Set `textureSide` to 64 on the scene and give the front of the building two 64 × 64 RGBA8 maps. In this example a dark frame surrounds a warm room.

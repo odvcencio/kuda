@@ -881,6 +881,9 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
     if (config.interiors ?? null) != null {
         s.interiors = windowLayers(config)
     }
+    if (config.details ?? null) != null {
+        s.details = detailLayers(config)
+    }
     var packed = null
     if (config.openPBR ?? null) != null {
         require(s.pbr && env.Array.isArray(config.openPBR) && config.openPBR.length == config.layers, "expected one OpenPBR entry per material map")
@@ -1549,6 +1552,75 @@ func windowShader(layers: browser.Value) -> str {
     return code
 }
 
+// A detail layer shares the material atlas. It only needs a second
+// coordinate scale, so mesh rows and draw commands stay unchanged.
+func detailLayers(config: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let items = config.details
+    require(env.Array.isArray(items) && items.length <= config.layers, "expected an array of detail maps")
+    if items.length == 0 {
+        return null
+    }
+    require(config.materials, "detail maps need a material atlas")
+    let seen = browser.New(env.Set)
+    let entries = []
+    for item in items {
+        require(item && browser.Type(item) == "object", "expected detail map settings")
+        for layer in [item.layer, item.source] {
+            require(env.Number.isInteger(layer) && layer >= 0 && layer < config.layers, "invalid detail map layer")
+        }
+        require(item.layer != item.source && !seen.has(item.layer), "expected one detail source per base layer")
+        seen.add(item.layer)
+        let scale = item.repeat ?? [8, 8]
+        require(scale && scale.length == 2, "expected two detail repeat values")
+        let x = setting(scale[0], 0.001, 65536)
+        let y = setting(scale[1], 0.001, 65536)
+        let strength = setting(item.strength ?? 1, 0, 1)
+        if strength > 0 {
+            entries.push([item.layer, x, y, item.source, strength])
+        }
+    }
+    if entries.length == 0 {
+        return null
+    }
+    return entries
+}
+
+func detailShader(layers: browser.Value) -> str {
+    let env = browser.Global()
+    var code = "fn detailParams(layer:u32) -> vec4f \x7b\n    switch layer \x7b\n"
+    for p in layers {
+        code += "        case " + env.String(p[0]) + "u: \x7b return vec4f(" + p.slice(1).join(",") + "); }\n"
+    }
+    code += "        default: \x7b return vec4f(0); }\n    }\n}\n"
+    code += "// Signed RGBA8 detail is neutral at 128 in every channel. Scale\n"
+    code += "// gradients by the detail repeat before entering divergent branches.\n"
+    code += "fn microSample(v:Varying) -> vec4f \x7b\n"
+    code += "    let p = detailParams(u32(v.mat.x));\n"
+    code += "    let uv = v.uv*p.xy;\n"
+    code += "    let a = dpdx(v.uv)*p.xy;\n"
+    code += "    let b = dpdy(v.uv)*p.xy;\n"
+    code += "    if (p.w<=0.) \x7breturn vec4f(0);}\n"
+    code += "    let spans = vec2f(length(a),length(b))*f32(textureDimensions(materials).x);\n"
+    code += "    let footprint = max(min(spans.x,spans.y),.25*max(spans.x,spans.y));\n"
+    code += "    if (footprint>=2.5) \x7breturn vec4f(0);}\n"
+    code += "    let sample = textureSampleGrad(materials,repeatUV,uv,i32(p.z),a,b);\n"
+    code += "    let gain = p.w*(1.-smoothstep(.7,2.5,footprint));\n"
+    code += "    return clamp((sample*255.-128.)/127.,vec4f(-1),vec4f(1))*gain;\n"
+    code += "}\n"
+    code += "\n"
+    code += "// Rotate the small normal into the base normal's frame. A flat\n"
+    code += "// detail map preserves the base, including the panel's bevels.\n"
+    code += "fn reorient(base:vec2f,detail:vec2f) -> vec2f \x7b\n"
+    code += "    if (dot(detail,detail)<1e-10) \x7breturn base;}\n"
+    code += "    let t = vec3f(base,1.+sqrt(max(0.,1.-dot(base,base))));\n"
+    code += "    let u = normalize(vec3f(-detail,sqrt(max(0.,1.-dot(detail,detail)))));\n"
+    code += "    let n = t*(dot(t,u)/t.z)-u;\n"
+    code += "    return normalize(vec3f(n.xy,max(.001,n.z))).xy;\n"
+    code += "}\n"
+    return code
+}
+
 func lighting(s: browser.Value) -> str {
     let pbr = s.pbr
     let layers = s.openPBR
@@ -1594,6 +1666,9 @@ func lighting(s: browser.Value) -> str {
     if s.interiors {
         code += windowShader(s.interiors)
     }
+    if s.details {
+        code += detailShader(s.details)
+    }
     if s.spots {
         code += spotLighting(s, false)
     }
@@ -1614,17 +1689,30 @@ func lighting(s: browser.Value) -> str {
     code += "@fragment fn shade(v: Varying) -> @location(0) vec4f " + open + " return surfaceLight(v); }\n"
     code += "fn surfaceLight(v: Varying) -> vec4f " + open + "\n"
     if s.interiors {
-        code += "    let texel = facade(v,f.eye.xyz);\n"
+        code += "    let colorMap = facade(v,f.eye.xyz);\n"
     } else {
-        code += "    let texel = textureSample(atlas,repeatUV,v.uv,i32(v.mat.x));\n"
+        code += "    let colorMap = textureSample(atlas,repeatUV,v.uv,i32(v.mat.x));\n"
+    }
+    if s.details {
+        code += "    let detail = microSample(v);\n"
+        code += "    let texel = vec4f(saturate(colorMap.rgb*(1.+detail.a)),colorMap.a);\n"
+    } else {
+        code += "    let texel = colorMap;\n"
     }
     if !layers {
         code += "    let albedo = texel.rgb * v.tint.rgb;\n"
     }
     if pbr {
-        code += "    let sample = textureSample(materials,repeatUV,v.uv,i32(v.mat.x));\n"
+        if s.details {
+            code += "    let baseMap = textureSample(materials,repeatUV,v.uv,i32(v.mat.x));\n"
+            code += "    let normalXY = reorient((baseMap.rg*255.-128.)/127.,detail.rg);\n"
+            code += "    let sample = vec4f(baseMap.rg,saturate(baseMap.b+detail.b),baseMap.a);\n"
+        } else {
+            code += "    let sample = textureSample(materials,repeatUV,v.uv,i32(v.mat.x));\n"
+            code += "    let normalXY = (sample.rg*255.-128.)/127.;\n"
+        }
         code += "    let view = unit3(f.eye.xyz-v.pos);\n"
-        code += "    let mapped = mappedNormal(unit3(v.normal),v.pos,v.uv,(sample.rg*255.0-128.0)/127.0);\n"
+        code += "    let mapped = mappedNormal(unit3(v.normal),v.pos,v.uv,normalXY);\n"
         if layers {
             code += "    var p = opMaterial(u32(v.mat.x),texel.rgb,sample.b,sample.a);\n"
             code += "    let albedo = saturate(p.base.xyz*v.tint.rgb);\n"
