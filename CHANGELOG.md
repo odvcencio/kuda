@@ -47,6 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The browser renderer groups depth reads for [reflections on polished surfaces](docs/BROWSER_SCENE.md#reflect-nearby-objects-on-polished-surfaces). It keeps the same search distances, first crossing and five refinement steps.
+
 - [Browser scenes with more than 32 light slots](docs/BROWSER_SCENE.md#light-a-close-subject) can skip more distant lights when shading nearby surfaces. Camera and light data stay the same.
 
 - Browser `std.render.capture` now uses the vertices last drawn on the GPU. `std.scene3d.snapshot` includes the dynamic vertex data beside the poses and lights.
