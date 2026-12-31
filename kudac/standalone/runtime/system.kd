@@ -71,6 +71,13 @@ func os_argv(i: usize) -> str {
     return cstring(readWord(initialStack() + 8 + i * 8))
 }
 
+func os_arg(index: usize) -> ?str {
+    if index >= os_argc() {
+        return none
+    }
+    return some(os_argv(index))
+}
+
 func os_env(name: str) -> ?str {
     let key = name.bytes()
     var p = initialStack() + 16 + os_argc() * 8
@@ -279,6 +286,208 @@ func fs_rmdir(path: str) -> !void {
     var b: [4096]u8
     let p = copyPath(path, b)?
     check(sys(84, p, 0, 0, 0, 0, 0))?
+}
+
+func removeAllTrim(path: str) -> !str {
+    let bytes = path.bytes()
+    var end = bytes.len
+    while end > 0 && bytes[end - 1] == 47 {
+        end -= 1
+    }
+    if end == 0 {
+        fail 22
+    }
+    let clean = bytes[0..end].as_str()
+    if clean == "." || clean == ".." {
+        fail 22
+    }
+    if end >= 2 && bytes[end - 2] == 47 && bytes[end - 1] == 46 {
+        fail 22
+    }
+    if end >= 3 && bytes[end - 3] == 47 && bytes[end - 2] == 46 && bytes[end - 1] == 46 {
+        fail 22
+    }
+    return clean
+}
+
+func removeAllJoin(dir: str, name: str, mut out: []mut u8) -> !str {
+    let d = dir.bytes()
+    let nm = name.bytes()
+    if d.len + 1 + nm.len >= out.len {
+        fail 36
+    }
+    for i in 0..d.len {
+        out[i] = d[i]
+    }
+    out[d.len] = 47
+    for i in 0..nm.len {
+        out[d.len + 1 + i] = nm[i]
+    }
+    return out[0..d.len + 1 + nm.len].as_str()
+}
+
+func removeAllKind(path: str) -> !usize {
+    let opened = open(path, 0x220000, 0)
+    if opened.err == 2 {
+        return 0
+    }
+    if opened.err != 0 {
+        fail opened.err
+    }
+    let fd = opened.val
+    defer fs_close(fd)
+    var stat: [144]u8
+    let p = (&stat[0]) as usize
+    check(sys(5, fd as usize, p, 0, 0, 0, 0))?
+    if os_arm64() {
+        return (readWord(p + 16) >> 12) & 15
+    }
+    return (readWord(p + 24) >> 12) & 15
+}
+
+func fs_remove_all(path: str) -> !void {
+    let clean = removeAllTrim(path)?
+    let rootKind = removeAllKind(clean)?
+    if rootKind == 0 {
+        return
+    }
+    if rootKind != 4 {
+        fs_unlink_checked(clean)?
+        return
+    }
+    var paths: [32768]u8
+    var starts: [256]usize
+    var ends: [256]usize
+    var dents: [8192]u8
+    var childBuf: [4096]u8
+    var sp: usize
+    var used: usize
+    let cb = clean.bytes()
+    if cb.len > paths.len {
+        fail 36
+    }
+    for i in 0..cb.len {
+        paths[i] = cb[i]
+    }
+    starts[0] = 0
+    ends[0] = cb.len
+    used = cb.len
+    sp = 1
+    while sp > 0 {
+        let top = sp - 1
+        let cur = paths[starts[top]..ends[top]].as_str()
+        // O_DIRECTORY | O_NOFOLLOW prevents following a symlink swapped in after lstat.
+        let opened = open(cur, 0x30000, 0)
+        if opened.err == 2 {
+            used = starts[top]
+            sp = top
+            continue
+        }
+        if opened.err == 40 || opened.err == 20 {
+            let rm = fs_unlink_checked(cur)
+            if rm.err != 0 && rm.err != 2 {
+                fail rm.err
+            }
+            used = starts[top]
+            sp = top
+            continue
+        }
+        if opened.err != 0 {
+            fail opened.err
+        }
+        let fd = opened.val
+        var descended = false
+        var empty = false
+        while !descended {
+            var n = sys(217, fd as usize, (&dents[0]) as usize, dents.len, 0, 0, 0)
+            while n == -4 {
+                n = sys(217, fd as usize, (&dents[0]) as usize, dents.len, 0, 0, 0)
+            }
+            if n < 0 {
+                fs_close(fd)
+                fail(0 - n) as i32
+            }
+            if n == 0 {
+                empty = true
+                break
+            }
+            var off: usize
+            let total = n as usize
+            while off < total {
+                if total - off < 20 {
+                    fs_close(fd)
+                    fail 5
+                }
+                let reclen = (dents[off + 16] as usize) + (dents[off + 17] as usize) * 256
+                if reclen < 20 || reclen > total - off {
+                    fs_close(fd)
+                    fail 5
+                }
+                let dtype = dents[off + 18]
+                let nstart = off + 19
+                var nend = nstart
+                while nend < off + reclen && dents[nend] != 0 {
+                    nend += 1
+                }
+                let name = dents[nstart..nend].as_str()
+                off += reclen
+                if name == "" || name == "." || name == ".." {
+                    continue
+                }
+                let child = removeAllJoin(cur, name, childBuf)
+                if child.err != 0 {
+                    fs_close(fd)
+                    fail child.err
+                }
+                var isDir = dtype == 4
+                if dtype == 0 {
+                    let k = removeAllKind(child.val)
+                    if k.err != 0 {
+                        fs_close(fd)
+                        fail k.err
+                    }
+                    if k.val == 0 {
+                        continue
+                    }
+                    isDir = k.val == 4
+                }
+                if isDir {
+                    if sp >= starts.len {
+                        fs_close(fd)
+                        fail 40
+                    }
+                    let ch = child.val.bytes()
+                    if ch.len > paths.len - used {
+                        fs_close(fd)
+                        fail 28
+                    }
+                    starts[sp] = used
+                    for i in 0..ch.len {
+                        paths[used + i] = ch[i]
+                    }
+                    used += ch.len
+                    ends[sp] = used
+                    sp += 1
+                    descended = true
+                    break
+                }
+                let rm = fs_unlink_checked(child.val)
+                if rm.err != 0 && rm.err != 2 {
+                    fs_close(fd)
+                    fail rm.err
+                }
+            }
+        }
+        fs_close(fd)
+        if empty {
+            let rd = fs_rmdir(cur)
+            if rd.err != 0 && rd.err != 2 {
+                fail rd.err
+            }
+            used = starts[top]
+            sp = top
+        }
+    }
 }
 
 func fs_chmod(path: str, mode: usize) -> !void {

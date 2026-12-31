@@ -92,7 +92,7 @@ These options of `kuda build` have no section of their own:
 | `kuda highlight file.kd` | Prints the code as HTML with a `<span class="tk-kw">` around each coloured part, for a page that shows code. `-` reads standard input. See [Print code as HTML](#print-code-as-html) |
 | `kuda explain file.kd`, `kuda explain folder` | Prints the capabilities, the layout of each struct, and size and stack of each function: of one file, or of a whole package |
 | `kuda explain-error KD4201` | Prints the cause of an error code and how to fix it. `--all` lists every code |
-| `kuda idioms`, `kuda api syntax` | Print the style guide, and a short reference by topic |
+| `kuda idioms`, `kuda style`, `kuda api syntax` | Print the idioms guide, the project-level style guide, and a short reference by topic |
 | `kuda entity list a.kd`, `kuda entity diff a.kd b.kd` | List the declarations of a file, and compare two files by declaration. A `capability_widened` line names the entries that a function gains |
 | `kuda merge --base base.kd ours.kd theirs.kd` | Merges two versions of a file by declaration and prints the result. Order, groups and comments stay. `--check` checks the result with the other files of its package. Status 1 means that it contains conflict markers, and status 2 is an error |
 | `kuda merge-driver` | The same for Git, which calls it with the names of three files. It writes the result into the second one |
@@ -708,6 +708,8 @@ Kuda sometimes accepts several spellings. `lint --strict` asks for one of them. 
 | `KD7017` | Only the text of a print call, `format`, `assert` or `panic` fills in `"{name}"`. The rule reports a string elsewhere if `name` is a parameter or a local in scope. |
 | `KD7018` | A call of a function marked `@deprecated`. `lint` without `--strict` prints it too and exits with status 0. Same-package `test` blocks are skipped so deprecation-compatibility tests stay quiet. |
 | `KD7019` | Write `var x: T`, not `var x: T = 0`, `= 0.0`, or `= false` on an explicit scalar type. Untyped `var x = 0` is allowed. |
+| `KD7020` | Do not declare `func main()` inside `*_test.kd`; prefer named `test "..."` blocks. |
+| `KD7021` | Do not place `verify` blocks inside `*_test.kd`; `kuda verify` skips `*_test.kd`. Move them beside production code or into `*_verify.kd`. |
 
 ### Calls of deprecated functions
 
@@ -6040,6 +6042,9 @@ These functions need no import. `docs/SPEC.md` describes the language around the
 | `fs.read_fd(fd: i32, mut data: []mut u8) -> !usize` | `/fs:ro` | One read from an open descriptor |
 | `fs.write_fd(fd: i32, data: []u8) -> !usize` | `/fs:rw` | Writes all bytes to an open descriptor |
 | `fs.rmdir(path: str) -> !void` | `/fs:rw` | Deletes an empty folder |
+| `fs.remove_all(path: str) -> !void` | `/fs:rw` | Iteratively deletes a file, symlink, or directory tree without following symlinks |
+| `net.local_addr(fd: i32, mut out: []mut u8) -> !usize` | `/net/tcp:stat` | Formats the socket's local endpoint (`ip:port` or `[ipv6]:port`) using `getsockname` |
+| `os.arg(index: usize) -> ?str` | (none) | Returns `some(os.argv(index))` if `index < os.argc()`, else `none` |
 | `fs.chmod(path: str, mode: usize) -> !void` | `/fs:rw` | Sets the mode, as in `0o644` |
 | `fs.mode(path: str) -> !usize` | `/fs:ro` | The kind and the mode of a file, as in `st_mode` of POSIX: `0o100644` for a file that all can read. `& 0o777` gives the mode alone |
 | `fs.symlink(target: str, linkpath: str) -> !void` | `/fs:rw` | Makes a symbolic link |
@@ -6093,7 +6098,7 @@ func main() -> !i32 uses /proc:exec, /fs:rw, /clock:ro, /io/stdout:wo {
 
 #### On Windows
 
-[`proc.run`, `proc.spawn` and `proc.exec`](#build-for-windows) work on Windows. The runtime there has none of the process functions of this section, and no `fs.chmod`, `fs.mode`, `fs.rmdir`, `fs.symlink` and `fs.readlink`. The program builds, and such a call fails with error 38. `clock.sleep_ms` waits in a program [with tasks](#tasks-on-windows), and returns at once in one without.
+[`proc.run`, `proc.spawn` and `proc.exec`](#build-for-windows) work on Windows. The runtime there has none of the process functions of this section, and no `fs.chmod`, `fs.mode`, `fs.rmdir`, `fs.remove_all`, `fs.symlink` and `fs.readlink`. The program builds, and such a call fails with error 38. `clock.sleep_ms` waits in a program [with tasks](#tasks-on-windows), and returns at once in one without.
 
 ## Select native source files by target
 

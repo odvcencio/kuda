@@ -2,11 +2,12 @@
 
 How to write Kuda that reads like the compiler and the libraries in this repository. It is for people and coding agents who write `.kd` files here or in their own packages.
 
-The guide is inside the compiler, so it works offline:
+The guide is inside the compiler, so it works offline. For package layout, testing, verification, capabilities, and release checks, see the companion [Kuda Style Guide](KUDA_STYLE_GUIDE.md) (`kuda style`).
 
 ```sh
 kuda idioms            # the whole guide
 kuda idioms guard      # the first section whose heading contains "guard"
+kuda style             # project-level style guide
 ```
 
 `kuda api` prints short topics on the language, and `kuda explain-error KD3203` explains one diagnostic. [`SPEC.md`](SPEC.md) has the full rules.
@@ -391,7 +392,7 @@ kuda lock --verify
 kuda run scripts/check_policy.kd -- origin/main
 ```
 
-`kuda lint --strict` enforces Watch-Outs `KD7001`–`KD7004`, unused locals `KD7010`, dead branches `KD7011`, and one-spelling rules `KD7015` (`x = x + y`), `KD7016` (`module`), `KD7017` (unprinted `{name}`), `KD7018` (`@deprecated`, skipped in same-package `test` blocks), and `KD7019` (redundant `var x: T = 0/0.0/false`).
+`kuda lint --strict` enforces Watch-Outs `KD7001`, `KD7003`, and `KD7004` (`KD7002` is not yet enforced by strict lint and requires separate review or testing), unused locals `KD7010`, dead branches `KD7011`, one-spelling rules `KD7015` (`x = x + y`), `KD7016` (`module`), `KD7017` (unprinted `{name}`), `KD7018` (`@deprecated`, skipped in same-package `test` blocks), `KD7019` (redundant `var x: T = 0/0.0/false`), and test layout checks `KD7020` (`func main()` in `*_test.kd`) and `KD7021` (`verify` block in `*_test.kd`).
 
 `scripts/check_policy.kd` compares your branch with the given base. It refuses a new `.go` file, a net growth of Go lines, a Makefile and a `.sh` script. Automation belongs in `build.kd` and `scripts/*.kd`.
 

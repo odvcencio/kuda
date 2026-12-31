@@ -1,0 +1,621 @@
+pkg main
+
+// Go-style package discovery for recursive and multi-package `kuda test`.
+// Walks each root once in deterministic sorted lexical order, respects nested
+// `kuda.toml` manifest boundaries, includes declared `[workspace].members`,
+// never follows directory symlinks, and fails visibly on limits.
+const (
+    DiscMaxPkgs: usize = 1024
+    DiscMaxDirs: usize = 1024
+    DiscMaxSkipped: usize = 512
+    DiscMaxMembers: usize = 256
+    DiscMaxPath: usize = 4096
+    DiscPoolCap: usize = 262144
+    DiscListBuf: usize = 65536
+)
+
+struct DiscSpan {
+    start: usize,
+    end: usize,
+}
+
+var discPool: [DiscPoolCap]u8
+
+var discUsed: usize
+
+var discPkgs: [DiscMaxPkgs]DiscSpan
+
+var discPkgCount: usize
+
+var discSkipped: [DiscMaxSkipped]DiscSpan
+
+var discSkipCount: usize
+
+var discError: str
+
+func discReset() {
+    discUsed = 0
+    discPkgCount = 0
+    discSkipCount = 0
+    discError = ""
+}
+
+func discFail(msg: str) {
+    if discError == "" {
+        discError = msg
+    }
+}
+
+func discAlloc(text: str) -> DiscSpan {
+    let b = text.bytes()
+    if b.len > DiscPoolCap - discUsed {
+        discFail("discovery path pool exhausted")
+        return DiscSpan.{  }
+    }
+    let st = discUsed
+    for i in 0..b.len {
+        discPool[st + i] = b[i]
+    }
+    discUsed += b.len
+    return DiscSpan.{ start: st, end: discUsed }
+}
+
+func discText(s: DiscSpan) -> str {
+    return discPool[s.start..s.end].as_str()
+}
+
+func discNormalize(raw: str, mut buf: []mut u8) -> str {
+    var b = raw.bytes()
+    var st: usize
+    while st + 2 <= b.len && b[st] == 46 && b[st + 1] == 47 {
+        st += 2
+    }
+    var en = b.len
+    while en > st + 1 && b[en - 1] == 47 {
+        en -= 1
+    }
+    if en == st {
+        return "."
+    }
+    var n: usize
+    var i = st
+    while i < en {
+        if b[i] == 47 && n > 0 && buf[n - 1] == 47 {
+            i += 1
+            continue
+        }
+        if n >= buf.len {
+            discFail("discovery path exceeds limit")
+            return ""
+        }
+        buf[n] = b[i]
+        n += 1
+        i += 1
+    }
+    if n > 1 && buf[n - 1] == 47 {
+        n -= 1
+    }
+    return buf[0..n].as_str()
+}
+
+func discJoin(dir: str, name: str, mut buf: []mut u8) -> str {
+    if dir == "" || dir == "." {
+        let nb = name.bytes()
+        if nb.len >= buf.len {
+            discFail("discovery path exceeds limit")
+            return ""
+        }
+        for i in 0..nb.len {
+            buf[i] = nb[i]
+        }
+        return buf[0..nb.len].as_str()
+    }
+    let db = dir.bytes()
+    let nb = name.bytes()
+    if db.len + 1 + nb.len >= buf.len {
+        discFail("discovery path exceeds limit")
+        return ""
+    }
+    for i in 0..db.len {
+        buf[i] = db[i]
+    }
+    buf[db.len] = 47
+    for i in 0..nb.len {
+        buf[db.len + 1 + i] = nb[i]
+    }
+    return buf[0..db.len + 1 + nb.len].as_str()
+}
+
+func discHasPkg(norm: str) -> bool {
+    for i in 0..discPkgCount {
+        if discText(discPkgs[i]) == norm {
+            return true
+        }
+    }
+    return false
+}
+
+func discAddPkg(raw: str) {
+    var normBuf: [DiscMaxPath]u8
+    let norm = discNormalize(raw, normBuf[..])
+    if discError != "" || discHasPkg(norm) {
+        return
+    }
+    if discPkgCount >= DiscMaxPkgs {
+        discFail("discovery exceeded package limit")
+        return
+    }
+    let sp = discAlloc(norm)
+    if discError != "" {
+        return
+    }
+    // Keep discovered packages in deterministic lexical order.
+    var posIdx = discPkgCount
+    while posIdx > 0 && afterName(discText(discPkgs[posIdx - 1]), norm) {
+        discPkgs[posIdx] = discPkgs[posIdx - 1]
+        posIdx -= 1
+    }
+    discPkgs[posIdx] = sp
+    discPkgCount += 1
+}
+
+func discAddSkipped(raw: str) {
+    var normBuf: [DiscMaxPath]u8
+    let norm = discNormalize(raw, normBuf[..])
+    if discError != "" {
+        return
+    }
+    for i in 0..discSkipCount {
+        if discText(discSkipped[i]) == norm {
+            return
+        }
+    }
+    if discSkipCount >= DiscMaxSkipped {
+        return
+    }
+    let sp = discAlloc(norm)
+    if discError != "" {
+        return
+    }
+    discSkipped[discSkipCount] = sp
+    discSkipCount += 1
+}
+
+func discSkipDir(name: str) -> bool {
+    if name == "" || name[0] == ByteDot {
+        return true
+    }
+    return name == "vendor" || name == "node_modules" || name == "dist" || name == "testdata"
+}
+
+func discWordBoundary(b: u8) -> bool {
+    let isAlpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    let isDigit = b >= 48 && b <= 57
+    return !isAlpha && !isDigit && b != 95
+}
+
+// Conservative scan for inline `test "..."` / `unit "..."` blocks outside
+// comments. Only used to decide whether a package directory is worth testing.
+func discFileHasInlineTest(path: str) -> bool uses /fs:ro {
+    let fd = fs.open_ro(path)
+    if fd.err != 0 {
+        return false
+    }
+    defer fs.close(fd.val)
+    var buf: [65536]u8
+    var off: u64
+    var atLineStart = true
+    var inLineComment = false
+    var inBlockComment: usize
+    while true {
+        let got = fs.pread(fd.val, off, buf[..])
+        if got.err != 0 || got.val == 0 {
+            return false
+        }
+        let n = got.val
+        var i: usize
+        while i < n {
+            let c = buf[i]
+            if inLineComment {
+                if c == 10 {
+                    inLineComment = false
+                    atLineStart = true
+                }
+                i += 1
+                continue
+            }
+            if inBlockComment > 0 {
+                if c == 47 && i + 1 < n && buf[i + 1] == 42 {
+                    inBlockComment += 1
+                    i += 2
+                    continue
+                }
+                if c == 42 && i + 1 < n && buf[i + 1] == 47 {
+                    inBlockComment -= 1
+                    i += 2
+                    continue
+                }
+                if c == 10 {
+                    atLineStart = true
+                }
+                i += 1
+                continue
+            }
+            if c == 10 {
+                atLineStart = true
+                i += 1
+                continue
+            }
+            if atLineStart {
+                if c == 32 || c == 9 || c == 13 {
+                    i += 1
+                    continue
+                }
+                if c == 47 && i + 1 < n && buf[i + 1] == 47 {
+                    inLineComment = true
+                    i += 2
+                    continue
+                }
+                if c == 47 && i + 1 < n && buf[i + 1] == 42 {
+                    inBlockComment = 1
+                    i += 2
+                    continue
+                }
+                if c == 116 && i + 5 < n && buf[i + 1] == 101 && buf[i + 2] == 115 && buf[i + 3] == 116 && (buf[i + 4] == 32 || buf[i + 4] == 9) {
+                    var j = i + 5
+                    while j < n && (buf[j] == 32 || buf[j] == 9) {
+                        j += 1
+                    }
+                    if j < n && buf[j] == 34 {
+                        return true
+                    }
+                }
+                if c == 117 && i + 5 < n && buf[i + 1] == 110 && buf[i + 2] == 105 && buf[i + 3] == 116 && (buf[i + 4] == 32 || buf[i + 4] == 9) {
+                    var j = i + 5
+                    while j < n && (buf[j] == 32 || buf[j] == 9) {
+                        j += 1
+                    }
+                    if j < n && buf[j] == 34 {
+                        return true
+                    }
+                }
+                atLineStart = false
+            }
+            if c == 47 && i + 1 < n && buf[i + 1] == 47 {
+                inLineComment = true
+                i += 2
+                continue
+            }
+            if c == 47 && i + 1 < n && buf[i + 1] == 42 {
+                inBlockComment = 1
+                i += 2
+                continue
+            }
+            i += 1
+        }
+        off += n as u64
+    }
+    return false
+}
+
+// Parse `[workspace].members = [...]` from `root/kuda.toml` if present.
+func discWorkspaceMembers(rootDir: str, mut outSpans: []mut DiscSpan) -> usize uses /fs:ro {
+    var mpBuf: [DiscMaxPath]u8
+    let manifestPath = discJoin(rootDir, "kuda.toml", mpBuf[..])
+    if manifestPath == "" || !fs.exists(manifestPath) {
+        return 0
+    }
+    let fd = fs.open_ro(manifestPath)
+    if fd.err != 0 {
+        return 0
+    }
+    defer fs.close(fd.val)
+    var buf: [65536]u8
+    var used: usize
+    while used < buf.len {
+        let got = fs.pread(fd.val, used as u64, buf[used..buf.len])
+        if got.err != 0 || got.val == 0 {
+            break
+        }
+        used += got.val
+    }
+    if used == 0 {
+        return 0
+    }
+    var count: usize
+    var inWorkspace = false
+    var inArray = false
+    var p: usize
+    while p < used {
+        let ls = p
+        while p < used && buf[p] != 10 {
+            p += 1
+        }
+        let le = p
+        if p < used {
+            p += 1
+        }
+        var s = ls
+        while s < le && (buf[s] == 32 || buf[s] == 9 || buf[s] == 13) {
+            s += 1
+        }
+        if s >= le || buf[s] == 35 {
+            continue
+        }
+        if !inArray {
+            if buf[s] == 91 {
+                var e = s + 1
+                while e < le && buf[e] != 93 {
+                    e += 1
+                }
+                let hdr = buf[s + 1..e].as_str()
+                inWorkspace = hdr == "workspace"
+                continue
+            }
+            if !inWorkspace {
+                continue
+            }
+            if s + 7 <= le && buf[s..s + 7].as_str() == "members" {
+                var q = s + 7
+                while q < le && (buf[q] == 32 || buf[q] == 9) {
+                    q += 1
+                }
+                if q < le && buf[q] == 61 {
+                    q += 1
+                    while q < le && (buf[q] == 32 || buf[q] == 9) {
+                        q += 1
+                    }
+                    if q < le && buf[q] == 91 {
+                        inArray = true
+                        s = q + 1
+                    } else {
+                        continue
+                    }
+                } else {
+                    continue
+                }
+            } else {
+                continue
+            }
+        }
+        var q = s
+        while q < le {
+            let c = buf[q]
+            if c == 35 {
+                break
+            }
+            if c == 93 {
+                inArray = false
+                break
+            }
+            if c == 34 {
+                q += 1
+                let mStart = q
+                while q < le && buf[q] != 34 {
+                    q += 1
+                }
+                let mEnd = q
+                if q < le && buf[q] == 34 {
+                    q += 1
+                }
+                let member = buf[mStart..mEnd].as_str()
+                if member != "" && count < outSpans.len {
+                    var fullBuf: [DiscMaxPath]u8
+                    let joined = discJoin(rootDir, member, fullBuf[..])
+                    if joined != "" && discError == "" {
+                        outSpans[count] = discAlloc(joined)
+                        count += 1
+                    }
+                }
+                continue
+            }
+            q += 1
+        }
+    }
+    return count
+}
+
+func discWalkRoot(rootDir: str) uses /fs:rw {
+    var normBuf: [DiscMaxPath]u8
+    let normRoot = discNormalize(rootDir, normBuf[..])
+    if discError != "" {
+        return
+    }
+    var stack: [DiscMaxDirs]DiscSpan
+    var sp: usize
+    stack[0] = discAlloc(normRoot)
+    if discError != "" {
+        return
+    }
+    sp = 1
+    var visited: usize
+    while sp > 0 && discError == "" {
+        sp -= 1
+        let dir = discText(stack[sp])
+        visited += 1
+        if visited > DiscMaxDirs {
+            discFail("discovery exceeded directory limit")
+            return
+        }
+        var listBuf: [DiscListBuf]u8
+        let listed = fs.list(dir, listBuf[..])
+        if listed.err != 0 {
+            continue
+        }
+        var subNames: [512]DiscSpan
+        var subCount: usize
+        var hasTestFile = false
+        var inlineFiles: [256]DiscSpan
+        var inlineCount: usize
+        var p: usize
+        while p < listed.val {
+            if listed.val - p < 20 {
+                discFail("invalid directory record")
+                return
+            }
+            let width = (listBuf[p + 16] as usize) + (listBuf[p + 17] as usize) * 256
+            if width < 20 || width > listed.val - p {
+                discFail("invalid directory record")
+                return
+            }
+            let dtype = listBuf[p + 18]
+            let nStart = p + 19
+            var nEnd = nStart
+            while nEnd < p + width && listBuf[nEnd] != 0 {
+                nEnd += 1
+            }
+            let name = listBuf[nStart..nEnd].as_str()
+            p += width
+            if name == "" || name == "." || name == ".." {
+                continue
+            }
+            var childBuf: [DiscMaxPath]u8
+            let childPath = discJoin(dir, name, childBuf[..])
+            if discError != "" {
+                return
+            }
+            var kind = dtype
+            if kind == 0 {
+                let lk = fs.lkind(childPath)
+                if lk.err != 0 {
+                    continue
+                }
+                kind = lk.val as u8
+            }
+            // Never follow directory symlinks (kind == 10).
+            if kind == 4 {
+                if discSkipDir(name) {
+                    continue
+                }
+                var mpBuf: [DiscMaxPath]u8
+                let nestedManifest = discJoin(childPath, "kuda.toml", mpBuf[..])
+                if discError != "" {
+                    return
+                }
+                if fs.exists(nestedManifest) {
+                    discAddSkipped(childPath)
+                    continue
+                }
+                if subCount >= subNames.len {
+                    discFail("discovery exceeded subdirectory limit")
+                    return
+                }
+                let childSpan = discAlloc(childPath)
+                if discError != "" {
+                    return
+                }
+                var j = subCount
+                while j > 0 && afterName(discText(subNames[j - 1]), childPath) {
+                    subNames[j] = subNames[j - 1]
+                    j -= 1
+                }
+                subNames[j] = childSpan
+                subCount += 1
+                continue
+            }
+            if kind == 8 && name[0] != ByteDot && targetSource(name) {
+                if suffix(name, "_test.kd") {
+                    hasTestFile = true
+                } else if suffix(name, ".kd") && !hasTestFile && inlineCount < inlineFiles.len {
+                    inlineFiles[inlineCount] = discAlloc(childPath)
+                    if discError != "" {
+                        return
+                    }
+                    inlineCount += 1
+                }
+            }
+        }
+        var testable = hasTestFile
+        if !testable {
+            for k in 0..inlineCount {
+                if discFileHasInlineTest(discText(inlineFiles[k])) {
+                    testable = true
+                    break
+                }
+            }
+        }
+        if testable {
+            discAddPkg(dir)
+            if discError != "" {
+                return
+            }
+        }
+        // Push subdirectories in reverse lexical order so pop order is lexical.
+        var r = subCount
+        while r > 0 {
+            r -= 1
+            if sp >= DiscMaxDirs {
+                discFail("discovery exceeded directory stack limit")
+                return
+            }
+            stack[sp] = subNames[r]
+            sp += 1
+        }
+    }
+}
+
+func discCollect(targets: []str) -> bool uses /fs:rw {
+    discReset()
+    for raw in targets {
+        var recursive = false
+        var base = raw
+        if base == "..." {
+            base = "."
+            recursive = true
+        } else if suffix(base, "/...") {
+            base = str.slice(base, 0, base.len - 4)
+            if base == "" {
+                base = "."
+            }
+            recursive = true
+        }
+        while base.len > 1 && base[base.len - 1] == ByteSlash {
+            base = str.slice(base, 0, base.len - 1)
+        }
+        if !fs.exists(base) {
+            discFail(join("kuda test: ", base, " does not exist"))
+            return false
+        }
+        if recursive {
+            var members: [DiscMaxMembers]DiscSpan
+            let mCount = discWorkspaceMembers(base, members[..])
+            discWalkRoot(base)
+            if discError != "" {
+                return false
+            }
+            for i in 0..mCount {
+                let mDir = discText(members[i])
+                if fs.exists(mDir) {
+                    discWalkRoot(mDir)
+                    if discError != "" {
+                        return false
+                    }
+                }
+            }
+            // Drop any workspace member that was recorded as skipped during root walk.
+            var writeSkip: usize
+            for i in 0..discSkipCount {
+                let sk = discText(discSkipped[i])
+                var matched = false
+                for j in 0..mCount {
+                    var mb: [DiscMaxPath]u8
+                    if discNormalize(discText(members[j]), mb[..]) == sk {
+                        matched = true
+                        break
+                    }
+                }
+                if !matched {
+                    discSkipped[writeSkip] = discSkipped[i]
+                    writeSkip += 1
+                }
+            }
+            discSkipCount = writeSkip
+        } else {
+            discAddPkg(base)
+            if discError != "" {
+                return false
+            }
+        }
+    }
+    return true
+}
