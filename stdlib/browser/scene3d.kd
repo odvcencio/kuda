@@ -2154,7 +2154,7 @@ func penumbraShader(temporal: bool) -> str {
     return code
 }
 
-// All three passes read scene-linear light. Keep the swap chain and
+// The film passes read scene-linear light. Keep the swap chain and
 // animation state outside this API so custom pipelines can use it too.
 func quadPipe(d: browser.Value, module: browser.Value, name: str, format: str) -> browser.Value {
     let vertex = browser.Object.{ module: module, entryPoint: "triangle" }
@@ -2203,12 +2203,23 @@ func createFilm(config: browser.Value) -> browser.Value {
     require(env.Number.isInteger(f[17]) && (f[17] == 0 || f[17] >= 3), "invalid aperture blade count")
     f[18] = setting(opts.streak ?? 0, 0, 1)
     f[19] = setting(opts.contactRadius ?? 0, 0, 60000)
+    let diffusion = setting(opts.diffusion ?? 0, 0, 1)
+    let halation = setting(opts.halation ?? 0, 0, 1)
+    let scatter = f[5] > 0 && (diffusion > 0 || halation > 0)
     s.values = f
     // Generate the aperture samples once. Only the first six vec4s
     // of the uniform need to change during a rack focus.
     let m = env.Math
-    let settings = browser.New(env.Float32Array, 120)
+    let settings = browser.New(env.Float32Array, if scatter {
+        124
+    } else {
+        120
+    })
     settings.set(f)
+    if scatter {
+        settings[120] = diffusion
+        settings[121] = halation
+    }
     var cursor = f.length
     for count in [8, 16] {
         for i in 0..count {
@@ -2232,12 +2243,25 @@ func createFilm(config: browser.Value) -> browser.Value {
     s.glow = texture(s, small, "rgba16float", usage).createView()
     let history = config.temporal
     let contacts = f[19] > 0 && f[7] > 0
-    let module = d.createShaderModule(browser.Object.{ code: filmShader(!(!history), contacts) })
+    let module = d.createShaderModule(browser.Object.{ code: filmShader(!(!history), contacts, scatter) })
     s.reduce = quadPipe(d, module, "reduce", "rgba16float")
     s.bloom = quadPipe(d, module, "highlights", "rgba16float")
     s.compose = quadPipe(d, module, "finish", config.format)
     let linear = d.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear" })
     s.extract = bind(s, s.bloom, [entry(1, linear), entry(4, s.reduced)])
+    var glare = s.glow
+    if scatter {
+        // Build both glows and the optional streak at reduced resolution.
+        // The final pass fetches the result once per screen pixel.
+        let far = [m.ceil(w / 32), m.ceil(h / 32)]
+        s.tail = texture(s, far, "rgba16float", usage).createView()
+        s.diffused = texture(s, small, "rgba16float", usage).createView()
+        s.spread = quadPipe(d, module, "spread", "rgba16float")
+        s.diffuse = quadPipe(d, module, "diffuse", "rgba16float")
+        s.down = bind(s, s.spread, [entry(1, linear), entry(5, s.glow)])
+        s.scatter = bind(s, s.diffuse, [entry(1, linear), buf(3, s.settings), entry(5, s.glow), entry(9, s.tail)])
+        glare = s.diffused
+    }
     if contacts {
         s.horizon = quadPipe(d, module, "horizon", "rg16float")
         s.neighborhood = texture(s, half, "rg16float", usage).createView()
@@ -2255,7 +2279,7 @@ func createFilm(config: browser.Value) -> browser.Value {
     for color in colors {
         let inputs = [entry(0, color), entry(1, linear), entry(2, config.depth), buf(3, s.settings)]
         s.read = bind(s, s.reduce, inputs)
-        inputs.push(entry(4, s.reduced), entry(5, s.glow))
+        inputs.push(entry(4, s.reduced), entry(5, glare))
         if history {
             inputs.push(entry(6, history.velocity), buf(7, history.uniform))
         }
@@ -2304,6 +2328,10 @@ func renderFilm(s: browser.Value, encoder: browser.Value, dst: browser.Value, pr
     }
     fullscreen(encoder, "reduce", s.reduce, s.read, s.reduced)
     fullscreen(encoder, "bloom", s.bloom, s.extract, s.glow)
+    if s.diffused {
+        fullscreen(encoder, "spread", s.spread, s.down, s.tail)
+        fullscreen(encoder, "diffusion", s.diffuse, s.scatter, s.diffused)
+    }
     fullscreen(encoder, "composite", s.compose, s.combine, dst)
 }
 
@@ -2336,7 +2364,65 @@ func displayShader() -> str {
     return code
 }
 
-func filmShader(temporal: bool, contacts: bool) -> str {
+// Each fourfold reduction covers the complete source footprint. The
+// narrow and broad lobes share a normalized binomial filter. Fold pairs
+// of neighbouring taps into one bilinear fetch at 1.2 texels.
+func diffusionShader() -> str {
+    var code = ""
+    code += "@fragment fn highlights(v:Cover) -> @location(0) vec4f \x7b\n"
+    code += "    let stepUV = 1.0/vec2f(textureDimensions(reduced));\n"
+    code += "    var total = vec3f(0);\n"
+    code += "    for (var j=0; j<4; j++) \x7b\n"
+    code += "        for (var i=0; i<4; i++) \x7b\n"
+    code += "            total += hot(v.uv+(vec2f(f32(i),f32(j))-1.5)*stepUV);\n"
+    code += "        }\n"
+    code += "    }\n"
+    code += "    return vec4f(total/16.0,1);\n"
+    code += "}\n"
+    code += "@fragment fn spread(v:Cover) -> @location(0) vec4f \x7b\n"
+    code += "    let d = 1.0/vec2f(textureDimensions(high));\n"
+    code += "    let e = d*vec2f(1,-1);\n"
+    code += "    return vec4f(0.25*(glow(v.uv+d)+glow(v.uv-d)+glow(v.uv+e)+glow(v.uv-e)),1);\n"
+    code += "}\n"
+    code += "@group(0) @binding(9) var radiantTail: texture_2d<f32>;\n"
+    code += "fn lobe(src:texture_2d<f32>, q:vec2f) -> vec3f \x7b\n"
+    code += "    let d = 1.2/vec2f(textureDimensions(src));\n"
+    code += "    var result = vec3f(0);\n"
+    code += "    for (var i=-1; i<=1; i++) \x7b\n"
+    code += "        let p = q+vec2f(0,f32(i)*d.y);\n"
+    code += "        let x = vec2f(d.x,0);\n"
+    code += "        let edges = textureSampleLevel(src,linear,p-x,0).rgb+textureSampleLevel(src,linear,p+x,0).rgb;\n"
+    code += "        let row = 6.0*textureSampleLevel(src,linear,p,0).rgb+5.0*edges;\n"
+    code += "        result += row*select(5.0,6.0,i==0);\n"
+    code += "    }\n"
+    code += "    return result/256.0;\n"
+    code += "}\n"
+    code += "@fragment fn diffuse(v:Cover) -> @location(0) vec4f \x7b\n"
+    code += "    let q = v.uv;\n"
+    code += "    let core = lobe(high,q);\n"
+    code += "    let halo = lobe(radiantTail,q);\n"
+    code += "    var c = mix(core,halo,film.diffuser.x);\n"
+    code += "    let spill = max(0.0,luminance(halo)-luminance(core));\n"
+    code += "    c += film.diffuser.y*vec3f(1.0,0.213,0.049)*spill;\n"
+    code += "    if (film.aperture.z>0.0) \x7b\n"
+    code += "        let dx = vec2f(1.0/f32(textureDimensions(high).x),0.0);\n"
+    // The triangular streak sums to 17 squared. Sample each pair at
+    // its weighted centre so one bilinear tap supplies both weights.
+    code += "        var line = 17.0*glow(q);\n"
+    code += "        for (var j=1; j<=15; j+=2) \x7b\n"
+    code += "            let weight = 17.0-f32(j);\n"
+    code += "            let x = (f32(j)+(weight-1.0)/(2.0*weight-1.0))*dx;\n"
+    code += "            line += (2.0*weight-1.0)*(glow(q+x)+glow(q-x));\n"
+    code += "        }\n"
+    code += "        c += line*(film.aperture.z/289.0);\n"
+    code += "    }\n"
+    code += "    return vec4f(c,1);\n"
+    code += "}\n"
+    code += "fn bloom(q:vec2f) -> vec3f \x7b return glow(q); }\n"
+    return code
+}
+
+func filmShader(temporal: bool, contacts: bool, scatter: bool) -> str {
     let open = browser.Global().String.fromCharCode(123)
     var code = displayShader()
     code += "struct Optics " + open + "\n"
@@ -2347,6 +2433,9 @@ func filmShader(temporal: bool, contacts: bool) -> str {
     code += "    aperture: vec4f,\n"
     code += "    projection: vec4f,\n"
     code += "    disc: array<vec4f,24>,\n"
+    if scatter {
+        code += "    diffuser: vec4f,\n"
+    }
     code += "}\n"
     code += "struct Cover " + open + "\n"
     code += "    @builtin(position) p: vec4f,\n"
@@ -2387,28 +2476,32 @@ func filmShader(temporal: bool, contacts: bool) -> str {
     code += "    let l = max(c.x,max(c.y,c.z));\n"
     code += "    return c*(smoothstep(0.54,1.63,l)*10.0/(10.0+l));\n"
     code += "}\n"
-    code += "@fragment fn highlights(v:Cover) -> @location(0) vec4f " + open + "\n"
-    code += "    let e = vec2f(1.65)/vec2f(textureDimensions(reduced));\n"
-    code += "    let x = vec2f(e.x,0);\n"
-    code += "    let y = vec2f(0,e.y);\n"
-    code += "    let p = v.uv;\n"
-    code += "    let plus = hot(p+x)+hot(p-x)+hot(p+y)+hot(p-y);\n"
-    code += "    let corners = hot(p+e)+hot(p-e)+hot(p+x-y)+hot(p+y-x);\n"
-    code += "    return vec4f((hot(p)*4.0+plus*2.0+corners)*0.0625,1);\n"
-    code += "}\n"
-    code += "fn glow(q:vec2f) -> vec3f " + open + "\n"
+    code += "fn glow(q:vec2f) -> vec3f \x7b\n"
     code += "    return textureSampleLevel(high,linear,q,0).rgb;\n"
     code += "}\n"
-    code += "fn bloom(uv:vec2f) -> vec3f " + open + "\n"
-    code += "    let d = 1.03/vec2f(textureDimensions(high));\n"
-    code += "    let x = vec2f(d.x,0);\n"
-    code += "    let y = vec2f(0,d.y);\n"
-    code += "    let axial = glow(uv+x)+glow(uv-x)+glow(uv+y)+glow(uv-y);\n"
-    code += "    let corners = glow(uv+d)+glow(uv-d)+glow(uv+x-y)+glow(uv+y-x);\n"
-    code += "    let outer = glow(uv+3.5*x)+glow(uv-3.5*x)+glow(uv+3.5*y)+glow(uv-3.5*y);\n"
-    code += "    let streak = 0.5*(glow(uv+7.0*x)+glow(uv-7.0*x));\n"
-    code += "    return (glow(uv)*4.0+axial*2.0+corners+outer)*0.05+film.aperture.z*streak;\n"
-    code += "}\n"
+    if scatter {
+        code += diffusionShader()
+    } else {
+        code += "@fragment fn highlights(v:Cover) -> @location(0) vec4f " + open + "\n"
+        code += "    let e = vec2f(1.65)/vec2f(textureDimensions(reduced));\n"
+        code += "    let x = vec2f(e.x,0);\n"
+        code += "    let y = vec2f(0,e.y);\n"
+        code += "    let p = v.uv;\n"
+        code += "    let plus = hot(p+x)+hot(p-x)+hot(p+y)+hot(p-y);\n"
+        code += "    let corners = hot(p+e)+hot(p-e)+hot(p+x-y)+hot(p+y-x);\n"
+        code += "    return vec4f((hot(p)*4.0+plus*2.0+corners)*0.0625,1);\n"
+        code += "}\n"
+        code += "fn bloom(uv:vec2f) -> vec3f " + open + "\n"
+        code += "    let d = 1.03/vec2f(textureDimensions(high));\n"
+        code += "    let x = vec2f(d.x,0);\n"
+        code += "    let y = vec2f(0,d.y);\n"
+        code += "    let axial = glow(uv+x)+glow(uv-x)+glow(uv+y)+glow(uv-y);\n"
+        code += "    let corners = glow(uv+d)+glow(uv-d)+glow(uv+x-y)+glow(uv+y-x);\n"
+        code += "    let outer = glow(uv+3.5*x)+glow(uv-3.5*x)+glow(uv+3.5*y)+glow(uv-3.5*y);\n"
+        code += "    let streak = 0.5*(glow(uv+7.0*x)+glow(uv-7.0*x));\n"
+        code += "    return (glow(uv)*4.0+axial*2.0+corners+outer)*0.05+film.aperture.z*streak;\n"
+        code += "}\n"
+    }
     code += "fn resolve(uv: vec2f, px: vec2f) -> vec3f " + open + "\n"
     code += "    let c = tap(uv);\n"
     code += "    let box = px*0.62;\n"

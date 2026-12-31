@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Reflections from panoramas and filtered probes now follow the grain of [brushed metal and clear coats](docs/BROWSER_SCENE.md#give-a-surface-a-clear-coat) in browser scenes.
 
+- Browser scenes can [soften bright reflections](docs/BROWSER_SCENE.md#soften-bright-reflections) with `film.diffusion` and give the halo a warm edge with `film.halation`.
+
 - [`std.water`](docs/WEB_AND_GFX3D.md#simulate-ripples-on-a-reflecting-plane) simulates shallow waves on the GPU in browser builds. The [interactive example](examples/browser_water/main.kd) uses the new `std.scene` draw hook to turn a tap into ripples in a reflection.
 
 - A Kuda browser project can now link local packages, embed binary assets and import `std.camera`, `std.scene`, `std.scene3d` and `std.render`. Follow [Build an interactive scene](docs/BROWSER_SCENE.md) to frame and light a scene in a single module.

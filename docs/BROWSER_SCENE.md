@@ -166,6 +166,22 @@ For a scene with many local lights, try `environment.filteredEnergy: true` and m
 
 For a custom pipeline, `openpbr.filteredShader()` uses the same buffer at binding 22 as `openpbr.shader()`. Also bind the first 88 four-channel entries from `openpbr.pack` as an 11 × 8 `rgba16float` texture at binding 29 and a linear clamp sampler at binding 30, all in group 0. Use `openpbr.shader()` for full-precision interpolation without the extra bindings.
 
+## Soften bright reflections
+
+Try a little diffusion on a metal edge or a bright lamp against a dark wall. The [studio camera](../examples/browser_studio/main.kd) uses these settings to soften reflections on the brass trim.
+
+```kuda
+let film = browser.Object.{ bloom: 0.08, diffusion: 0.45, halation: 0.25 }
+let world = scene.create(browser.Object.{ film: film })
+```
+
+- `bloom` sets the overall glow strength. Set it to zero to turn the glow off.
+- `diffusion` moves light from a tight glow into a wider halo. At 1 the whole glow uses the wide filter.
+- `halation` adds a red-orange fringe where the wide halo extends beyond the bright center. It leaves a flat field neutral.
+- `streak` adds a horizontal flare. With diffusion or halation enabled, its intensity tapers toward both ends.
+
+`diffusion` and `halation` each range from 0 to 1 and default to zero. When bloom is on, raising either one adds two passes at reduced resolution. The renderer filters the light before applying exposure and the display curve. The glow can spill across silhouettes.
+
 ## Keep moving edges steady
 
 Enable temporal antialiasing on the HDR film to combine samples across frames. The [kinetic sculpture](../examples/browser_motion/main.kd) uses a short shutter to soften the tips of a spinning wheel. Press Space to jump half a turn and clear the history.
