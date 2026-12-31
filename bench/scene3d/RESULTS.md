@@ -23,9 +23,11 @@ Material IDs already order draws by pass and pipeline. Initialization stores the
 
 Depth bins are 1/64 of a scene unit wide. The draw pass truncates the scaled depth by shifting the float's significand. Values below the first bin map to zero and values at or above 511 clamp to bin 32,704.
 
-The stable sort processes 11 bits, then 9, then 9. After the first pass the remaining 18 sort bits and the 14-bit instance ID fit in a 32-bit word. Culling emits IDs in ascending order, so tied draws keep that order throughout the sort.
+The stable sort processes 11 bits, then 9, then 9. The three histograms use 16-bit counters because even a bucket holding all 16,384 draws fits in 16 bits. After the first pass the remaining 18 sort bits and the 14-bit instance ID fit in a 32-bit word. Culling emits IDs in ascending order, so tied draws keep that order throughout the sort.
 
-The last pass writes instance IDs in draw order. Each material occupies eight consecutive buckets. Their final offsets give the end of each material's range, so the packer reads material values once per nonempty range. It writes the uniforms and commands in order and counts pipeline changes across those ranges.
+The last pass writes instance IDs in draw order. Each material occupies eight consecutive buckets. Their final offsets give the end of each material's range. The packer counts pipeline changes across nonempty ranges and writes the uniforms and commands in order.
+
+Each 128-byte uniform has eight columns of four floats. The packer copies the translation and material columns with 16-byte SIMD loads and stores on amd64. It sets their fourth lanes to 1 and camera depth, respectively. The other matrix entries use scalar arithmetic. Initialization sets the uniform offset for each command slot because the stride stays fixed when draws change order.
 
 The JSON report gives frame times in nanoseconds for 500 frames after 30 warm-up frames. A separate 200-frame run measures the median time of each of the three kernels. The `@realtime` check on `Step` covers allocation and stack use. Frame times are measurements on the machine that ran the benchmark.
 
