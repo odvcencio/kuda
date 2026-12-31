@@ -995,6 +995,167 @@ func mirUnsignedMax(ty: usize) -> usize {
     return 0 - 1
 }
 
+var mirMaskVal: usize
+
+var mirUbVal: usize
+
+func mirIsUnsignedInt(ty: usize) -> bool {
+    return ty == Bool || (integer(ty) && !signed(ty))
+}
+
+// Conservative bitmask where every 0 bit is proven 0 (unsigned only, depth <= 6).
+func mirKnownMask(x: usize, depth: usize) -> bool {
+    if depth > 6 || x == 0 {
+        return false
+    }
+    let op = insts[x].op
+    let ty = insts[x].ty
+    if op == MConst {
+        if !mirIsUnsignedInt(ty) {
+            return false
+        }
+        mirMaskVal = insts[x].n & mirUnsignedMax(ty)
+        return true
+    }
+    if !mirIsUnsignedInt(ty) {
+        return false
+    }
+    let tyMax = mirUnsignedMax(ty)
+    if op == MAnd {
+        let a = insts[x].a
+        let b = insts[x].b
+        if insts[b].op == MConst {
+            var m = insts[b].n & tyMax
+            if mirKnownMask(a, depth + 1) {
+                m &= mirMaskVal
+            }
+            mirMaskVal = m
+            return true
+        }
+        if insts[a].op == MConst {
+            var m = insts[a].n & tyMax
+            if mirKnownMask(b, depth + 1) {
+                m &= mirMaskVal
+            }
+            mirMaskVal = m
+            return true
+        }
+        if mirKnownMask(a, depth + 1) {
+            let ma = mirMaskVal
+            if mirKnownMask(b, depth + 1) {
+                mirMaskVal = ma & mirMaskVal & tyMax
+            } else {
+                mirMaskVal = ma & tyMax
+            }
+            return true
+        }
+        if mirKnownMask(b, depth + 1) {
+            mirMaskVal &= tyMax
+            return true
+        }
+        return false
+    }
+    if op == MConv {
+        let fromTy = insts[x].s
+        if !mirIsUnsignedInt(fromTy) {
+            return false
+        }
+        var m = mirUnsignedMax(fromTy)
+        if tyMax < m {
+            m = tyMax
+        }
+        if mirKnownMask(insts[x].a, depth + 1) {
+            m &= mirMaskVal
+        }
+        mirMaskVal = m
+        return true
+    }
+    if op == MOr || op == MXor {
+        if !mirKnownMask(insts[x].a, depth + 1) {
+            return false
+        }
+        let ma = mirMaskVal
+        if insts[insts[x].b].op == MConst {
+            mirMaskVal = (ma | insts[insts[x].b].n) & tyMax
+            return true
+        }
+        if mirKnownMask(insts[x].b, depth + 1) {
+            mirMaskVal = (ma | mirMaskVal) & tyMax
+            return true
+        }
+        return false
+    }
+    if op == MShl && insts[insts[x].b].op == MConst {
+        let k = insts[insts[x].b].n
+        let bits = mirBytes(ty) * 8
+        if k < 64 && k < bits && mirKnownMask(insts[x].a, depth + 1) {
+            let ma = mirMaskVal
+            if ((ma << k) >> k) == ma {
+                mirMaskVal = (ma << k) & tyMax
+                return true
+            }
+        }
+        return false
+    }
+    if op == MShr && insts[insts[x].b].op == MConst {
+        let k = insts[insts[x].b].n
+        let bits = mirBytes(ty) * 8
+        if k < 64 && k < bits {
+            var ma = tyMax
+            if mirKnownMask(insts[x].a, depth + 1) {
+                ma = mirMaskVal
+            }
+            mirMaskVal = ma >> k
+            return true
+        }
+        return false
+    }
+    return false
+}
+
+// Conservative unsigned upper bound (value <= mirUbVal, depth <= 6).
+func mirUpperBound(x: usize, depth: usize) -> bool {
+    if depth > 6 || x == 0 {
+        return false
+    }
+    let op = insts[x].op
+    let ty = insts[x].ty
+    if op == MAdd && mirIsUnsignedInt(ty) {
+        let tyMax = mirUnsignedMax(ty)
+        let a = insts[x].a
+        let b = insts[x].b
+        if insts[b].op == MConst {
+            let c = insts[b].n & tyMax
+            if mirUpperBound(a, depth + 1) && mirUbVal <= tyMax - c {
+                mirUbVal += c
+                return true
+            }
+            return false
+        }
+        if insts[a].op == MConst {
+            let c = insts[a].n & tyMax
+            if mirUpperBound(b, depth + 1) && mirUbVal <= tyMax - c {
+                mirUbVal += c
+                return true
+            }
+            return false
+        }
+        if mirUpperBound(a, depth + 1) {
+            let ua = mirUbVal
+            if mirUpperBound(b, depth + 1) && ua <= tyMax - mirUbVal {
+                mirUbVal += ua
+                return true
+            }
+        }
+        return false
+    }
+    if mirKnownMask(x, depth) {
+        mirUbVal = mirMaskVal
+        return true
+    }
+    return false
+}
+
 // A check that cannot fail is removed.
 func mirSettled(i: usize) -> usize {
     let a = insts[i].a
@@ -1011,24 +1172,8 @@ func mirSettled(i: usize) -> usize {
             sure = kind == SliceFault && n == 0
         }
     } else if kind == IndexFault && insts[b].op == MConst {
-        let bound = insts[b].n
-        if insts[a].op == MAnd && integer(insts[a].ty) && !signed(insts[a].ty) {
-            if insts[insts[a].b].op == MConst && insts[insts[a].b].n < bound {
-                sure = true
-            } else if insts[insts[a].a].op == MConst && insts[insts[a].a].n < bound {
-                sure = true
-            }
-        } else if insts[a].op == MConv {
-            let fromTy = insts[a].s
-            let toTy = insts[a].ty
-            if integer(fromTy) && !signed(fromTy) && (toTy == Bool || (integer(toTy) && !signed(toTy))) {
-                var maxVal = mirUnsignedMax(fromTy)
-                let toMax = mirUnsignedMax(toTy)
-                if toMax < maxVal {
-                    maxVal = toMax
-                }
-                sure = maxVal < bound
-            }
+        if mirUpperBound(a, 0) && mirUbVal < insts[b].n {
+            sure = true
         }
     }
     if sure {
