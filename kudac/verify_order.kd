@@ -61,7 +61,14 @@ func vb_candidate() {
         vb_model[j] = 0
         for k in 0..vb_size {
             if vb_same(arg, vb_nodes[k]) {
-                if vb_minimum[k] > vb_terms[arg].limit {
+                if vb_terms[arg].signed {
+                    let v = vb_minimum[k] as i64
+                    let lo = (0i64 - (vb_terms[arg].limit as i64)) - 1i64
+                    let hi = vb_terms[arg].limit as i64
+                    if v < lo || v > hi {
+                        return
+                    }
+                } else if vb_minimum[k] > vb_terms[arg].limit {
                     return
                 }
                 vb_model[j] = vb_minimum[k]
@@ -94,6 +101,9 @@ func vb_arithmetic_edges(prefix: usize) -> usize {
     var positive: [32]bool
     for j in 0..prefix {
         let edge = vb_edges[j]
+        if vb_terms[vb_nodes[edge.to]].signed || vb_terms[vb_nodes[edge.from]].signed {
+            continue
+        }
         if vb_terms[vb_nodes[edge.to]].high == 0 {
             zero[edge.from] = true
         }
@@ -104,7 +114,7 @@ func vb_arithmetic_edges(prefix: usize) -> usize {
     var n = prefix
     for i in 0..vb_size {
         let t = vb_terms[vb_nodes[i]]
-        if t.kind != VBAdd && t.kind != VBProduct {
+        if t.signed || (t.kind != VBAdd && t.kind != VBProduct) {
             continue
         }
         for side in 0..2 {
@@ -149,6 +159,107 @@ func vb_arithmetic_edges(prefix: usize) -> usize {
 // lower bound. A path exceeding an upper bound or a positive cycle
 // rules out this branch. Test for overflow before adding one.
 func vb_impossible(prefix: usize) -> bool {
+    var anySigned = false
+    var anyUnsigned = false
+    for i in 0..vb_size {
+        if vb_terms[vb_nodes[i]].signed {
+            anySigned = true
+        } else {
+            anyUnsigned = true
+        }
+    }
+    if anySigned {
+        for j in 0..prefix {
+            let edge = vb_edges[j]
+            if vb_terms[vb_nodes[edge.from]].signed != vb_terms[vb_nodes[edge.to]].signed {
+                return false
+            }
+        }
+        // Check the signed subgraph using signed i64 ordering only.
+        for i in 0..vb_size {
+            if vb_terms[vb_nodes[i]].signed {
+                vb_minimum[i] = vb_terms[vb_nodes[i]].low
+            } else {
+                vb_minimum[i] = 0
+            }
+        }
+        let maxI64: i64 = 9223372036854775807i64
+        for pass in 0..vb_size {
+            var changed = false
+            for j in 0..prefix {
+                let edge = vb_edges[j]
+                if !vb_terms[vb_nodes[edge.from]].signed {
+                    continue
+                }
+                if vb_budget == 0 {
+                    return false
+                }
+                vb_budget -= 1
+                var floor = vb_minimum[edge.from] as i64
+                if edge.strict {
+                    if floor == maxI64 {
+                        return true
+                    }
+                    floor += 1
+                }
+                if floor > (vb_terms[vb_nodes[edge.to]].high as i64) {
+                    return true
+                }
+                if floor > (vb_minimum[edge.to] as i64) {
+                    vb_minimum[edge.to] = floor as u64
+                    changed = true
+                }
+            }
+            if !changed {
+                break
+            }
+            if pass + 1 == vb_size {
+                return true
+            }
+        }
+        if !anyUnsigned {
+            vb_candidate()
+            return false
+        }
+        // Check the unsigned subgraph independently in u64 domain (never read u64::MAX as -1).
+        for i in 0..vb_size {
+            if !vb_terms[vb_nodes[i]].signed {
+                vb_minimum[i] = vb_terms[vb_nodes[i]].low
+            }
+        }
+        for pass in 0..vb_size {
+            var changed = false
+            for j in 0..prefix {
+                let edge = vb_edges[j]
+                if vb_terms[vb_nodes[edge.from]].signed {
+                    continue
+                }
+                if vb_budget == 0 {
+                    return false
+                }
+                vb_budget -= 1
+                var floor = vb_minimum[edge.from]
+                if edge.strict {
+                    if floor == VBMax {
+                        return true
+                    }
+                    floor += 1
+                }
+                if floor > vb_terms[vb_nodes[edge.to]].high {
+                    return true
+                }
+                if floor > vb_minimum[edge.to] {
+                    vb_minimum[edge.to] = floor
+                    changed = true
+                }
+            }
+            if !changed {
+                vb_candidate()
+                return false
+            }
+        }
+        return vb_size > 0
+    }
     let count = vb_arithmetic_edges(prefix)
     for i in 0..vb_size {
         vb_minimum[i] = vb_terms[vb_nodes[i]].low
@@ -330,15 +441,28 @@ func vb_predicate(src: []u8, call: u32, di: u32, depth: usize) -> usize {
             }
         }
         let ty = fl_text(src, lw_last[p])
-        let actual = vb_expr(src, arg, depth + 1)
+        var actual = vb_expr(src, arg, depth + 1)
         if ty == "bool" {
             if !vb_formula(actual) {
                 return 0
             }
         } else {
-            let limit = vb_limit(ty)
-            if !vb_numeric(actual) || limit == 0 || vb_terms[actual].limit != limit {
+            var limit = vb_limit(ty)
+            var wantSigned = false
+            if limit == 0 {
+                limit = vb_signed_limit(ty)
+                wantSigned = limit != 0
+            }
+            if !wantSigned && vb_numeric(actual) && vb_terms[actual].lit && (vb_terms[actual].low as i64) >= 0 && vb_terms[actual].low <= limit {
+                actual = vb_widen(vb_fixed(VBNumber, vb_terms[actual].low), limit)
+            }
+            if !vb_numeric(actual) || limit == 0 || vb_terms[actual].limit != limit || vb_terms[actual].signed != wantSigned {
                 return 0
+            }
+            if vb_terms[actual].lit {
+                var fixed = vb_terms[actual]
+                fixed.lit = false
+                actual = vb_new(fixed)
             }
         }
         frame.args[n] = BlockBinding.{ name: label, value: actual }

@@ -7,10 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
+### Changed
 
 - The amd64 optimizer packs four adjacent `f32` assignments with a shared operand and builds visibility masks from four or eight comparisons. AVX2 builds can gather eight masked `f32` lanes with signed 32-bit indices. The [kernel benchmarks](bench/kernels/README.md) cover rendering, physics, audio, byte processing and quantized scoring.
 - [Scene3d](bench/scene3d/RESULTS.md) now refits the first level of the tree in each culling batch and compacts visible IDs in lane order. The `std.sci` four-bit packer, unpacker and lookup-table scorer process two codes per byte.
+
+## [0.24.2] - 2026-12-30
+
+### Fixed
+
+- **`kuda verify` guarded-term interning (`kudac/verify_blocks.kd`)**: allowed `vb_new` to intern compound arithmetic nodes with matching `guarded` state (`x.guarded == stored.guarded`) while keeping `vb_same` singleton equality restricted to unguarded `VBNumber` terms. Restores idiomatic `&&`-guarded predicate implications in Shimu (`web/cgi/cgi.kd` and `web/cgi/gltf_bridge.kd`, `7/7 PROVED`) without reintroducing guard-to-constant aliasing.
+
+## [0.24.1] - 2026-12-30
+
+### Fixed
+
+- **`kuda verify` guard-scoped compound bounds & interning soundness (`kudac/verify_finite.kd`, `kudac/verify_blocks.kd`)**: stopped rejecting compound arithmetic nodes (`VBAdd`/`VBSub`/`VBProduct`/`VBMin`) against guard-scoped `low`/`high` bounds inside short-circuiting antecedents (`!valid || ...`) while keeping full overflow/underflow checks and `result <= x.limit`; prevented `vb_new` from interning guard-scoped terms or mismatched signedness and restricted `vb_same` singleton equality to unguarded `VBNumber` terms. Fixes DeltaDB's `reader_group_progress` (`8/8 PROVED`) and prevents guard-scoped intern aliasing.
+
+## [0.24.0] - 2026-12-30
+
+### Added
+
+- **Kuda Style Guide & Offline `kuda style` CLI (`#552`)**: added [`docs/KUDA_STYLE_GUIDE.md`](docs/KUDA_STYLE_GUIDE.md) covering project layout, Go-style colocated testing, multi-target boundaries, capability isolation, SMT proof scope, resource ownership, benchmarking, and release gates; embedded via `kuda style [--json] [section]` alongside `kuda idioms` and `kuda api style`. Fixed `KD7002` enforcement note in `docs/IDIOMATIC_KUDA.md`.
+- **Go-Style Recursive & Multi-Package `kuda test` (`#552`)**: added `kudac/standalone/discovery.kd` supporting `kuda test ./...`, `./sub/...`, deduplicated `pkg1 pkg2 ...`, `--list`, `--json`, `--fn`, `--changed`, and `--require-tests`. Parent coordinator spawns a fresh child per package via `os.self_exe()`, enforces nested `kuda.toml` boundaries and `[workspace].members`, rejects directory/parent/source symlinks, uses a lexer-aware inline test scanner (supporting `uses` clauses), and fails closed on read/limit errors.
+- **Strict-Lint Test Layout Rules (`#552`)**: added `KD7020` (`func main()` in `*_test.kd`) and `KD7021` (`verify` blocks in `*_test.kd`, skipped by directory `kuda verify`).
+- **Zero-Argument Lambdas (`#552`)**: added `|| expr` and `|| { ... }` to `grammar/kuda.rules` (`rules=769 states=1433 conflicts=0`), wired through native, closure, MIR fallback, formatter, and browser ESM (`() => ...`), preserving binary `||` precedence and tuple capture metadata (`KD3302`).
+- **Native Runtime Builtins (`#552`)**: added `net.local_addr` (`/net/tcp:stat`, `getsockname`), `fs.remove_all` (`/fs:rw`, iterative descriptor-relative no-follow traversal on Linux & macOS with parent component `openat` + `O_NOFOLLOW`, bounded stack, ARM64 `seal.kd` `newfstatat` coverage, missing-parent `ENOENT` no-op), and `os.arg` (`?str`, zero capabilities).
+- **`kuda verify` Signed Integer Parameters & Guarded Arithmetic (`#552`)**: added `i8`/`i16`/`i32`/`i64`/`isize` support with 4-quadrant overflow-checked multiplication, signed Bellman-Ford ordering, real negative counterexample witnesses, independent signed/unsigned order subgraphs, sound `i64` unsuffixed literal defaults (clearing `lit` on bindings, helper params, and explicit casts), guarded/antecedent propagation with budget & depth limits, and fail-closed unreachable guard handling.
+- **Browser/Wasm/Package Dogfood Fixes (`#548`)**: fixed compact-mode `browser.New` parens, repeated `_` wildcards, `browser.Null()`/`Object()`/`Set()`, atomic `create_new`+`rename` `PaperMode` publish, `--target=wasm32 -o` all 6 permutations, `scan_package` queue `256 -> 2048` (eliminating `KD5012` on large packages like `shimu`), and distinct native `CapGpuCtl` (`1<<33`) + `PKG_CAP_GPU_RW`.
 - **Zero-Fallback MIR Math, Hardened `@constant_time` Aliases & Post-Emit Audit (`#540`)**: lowered `math.hypot` in MIR (zero remaining `math` fallbacks to the direct backend), closed 5 local mutable-memory alias holes in `kudac/standalone/constant_time.kd` (`&mut v`, `&mut buf[0]`, `&mut s.x`, slice aliases, and parenthesized deref writes `(*q).x`), and added `mirAuditEmit` checking monotonic `pc` and reachable block bounds after every MIR function.
 - **WebAssembly `simd128` Vector Lowering (`#539`)**: added conservative `0xfd` `simd128` lowering in `kudac/emit_wasm32.kd` for elementwise `[M]f32` loops (`+`, `-`, `*`, `/`, scalar broadcasts, `math.sqrt`, in-place variants, and scalar tails for non-multiple-of-4 lengths), plus `scripts/test_kudac_wasm_simd.kd` executing in Node.js with zero host imports.
 - **Line-Preserving Comment/Whitespace Build Cache (`#538`)**: added zero-alloc `cachePutNormalizedKuda` (`kudac/standalone/cache.kd`, bumping `CacheDomain` to `v3` and `CachePkgCheckDomain` to `v2`) so comment and horizontal-whitespace edits in `.kd` files hit the cache while preserving every `\n` for exact line numbers.

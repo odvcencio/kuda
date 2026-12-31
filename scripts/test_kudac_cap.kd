@@ -800,6 +800,141 @@ func main() -> i32 {
 """, "KD4210")
 }
 
+func testGpuRwAllowlist() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let rwDir = path("gpu-rw-ok")
+    let rwCtlDir = path("gpu-rw-no-ctl")
+    let ctlRwDir = path("gpu-ctl-allows-rw")
+    let mk: [4]str = ["-p", rwDir, rwCtlDir, ctlRwDir]
+    if run("/bin/mkdir", mk) != 0 {
+        failCase("gpu allowlist mkdir", "mkdir failed", text())
+        return
+    }
+    let rwToml = "[package]\nname = \"gpurw\"\nversion = \"0.1.0\"\n\n[capabilities]\nallow = [\"/gpu:rw\"]\n"
+    let ctlToml = "[package]\nname = \"gpuctl\"\nversion = \"0.1.0\"\n\n[capabilities]\nallow = [\"/gpu:ctl\"]\n"
+    let srcRw = "pkg main\nfunc touch() uses /gpu:rw {}\nfunc main() -> i32 uses /gpu:rw {\n    touch()\n    return 0\n}\n"
+    let srcCtl = "pkg main\nfunc touch() uses /gpu:ctl {}\nfunc main() -> i32 uses /gpu:ctl {\n    touch()\n    return 0\n}\n"
+    assert(save(cat(rwDir, "/kuda.toml"), rwToml))
+    assert(save(cat(rwDir, "/main.kd"), srcRw))
+    assert(save(cat(rwCtlDir, "/kuda.toml"), rwToml))
+    assert(save(cat(rwCtlDir, "/main.kd"), srcCtl))
+    assert(save(cat(ctlRwDir, "/kuda.toml"), ctlToml))
+    assert(save(cat(ctlRwDir, "/main.kd"), srcRw))
+    let checkRw: [3]str = ["check", "--no-cache", rwDir]
+    if run(compiler, checkRw) == 0 {
+        passCase("allow=[\"/gpu:rw\"] permits uses /gpu:rw")
+    } else {
+        failCase("allow=[\"/gpu:rw\"] permits uses /gpu:rw", "expected rc=0", text())
+    }
+    let lockRw: [2]str = ["lock", rwDir]
+    if run(compiler, lockRw) == 0 {
+        let locked = fs.mmap_ro(cat(rwDir, "/kuda.lock"))
+        let okLock = locked.err == 0 && str.contains(locked.val.as_str(), "\"/gpu:rw\"") && !str.contains(locked.val.as_str(), "\"/gpu:ctl\"")
+        if locked.err == 0 {
+            fs.munmap(locked.val)
+        }
+        if okLock {
+            passCase("kuda lock renders /gpu:rw for allow=[\"/gpu:rw\"]")
+        } else {
+            failCase("kuda lock renders /gpu:rw for allow=[\"/gpu:rw\"]", "lockfile missing /gpu:rw", "")
+        }
+    } else {
+        failCase("kuda lock renders /gpu:rw for allow=[\"/gpu:rw\"]", "lock failed", text())
+    }
+    let checkRwCtl: [3]str = ["check", "--no-cache", rwCtlDir]
+    let rcRwCtl = run(compiler, checkRwCtl)
+    if rcRwCtl != 0 && str.contains(text(), "KD4202") {
+        passCase("allow=[\"/gpu:rw\"] rejects uses /gpu:ctl with KD4202")
+    } else {
+        failCase("allow=[\"/gpu:rw\"] rejects uses /gpu:ctl with KD4202", "expected KD4202", text())
+    }
+    let checkCtlRw: [3]str = ["check", "--no-cache", ctlRwDir]
+    if run(compiler, checkCtlRw) == 0 {
+        passCase("allow=[\"/gpu:ctl\"] permits uses /gpu:rw")
+    } else {
+        failCase("allow=[\"/gpu:ctl\"] permits uses /gpu:rw", "expected rc=0", text())
+    }
+    let verifyRw: [3]str = ["lock", "--verify", rwDir]
+    if run(compiler, verifyRw) == 0 {
+        passCase("kuda lock --verify passes for /gpu:rw manifest")
+    } else {
+        failCase("kuda lock --verify passes for /gpu:rw manifest", "expected rc=0", text())
+    }
+    let checkRwLocked: [3]str = ["check", "--no-cache", rwDir]
+    if run(compiler, checkRwLocked) == 0 {
+        passCase("kuda check passes with /gpu:rw kuda.lock")
+    } else {
+        failCase("kuda check passes with /gpu:rw kuda.lock", "expected rc=0", text())
+    }
+    // Dependency ceiling: dep uses /gpu:ctl while parent grants only caps=["/gpu:rw"] -> KD4305.
+    let depParent = path("gpu-dep-parent")
+    let depChild = path("gpu-dep-child")
+    let mkDep: [3]str = ["-p", depParent, depChild]
+    assert(run("/bin/mkdir", mkDep) == 0)
+    assert(save(cat(depChild, "/kuda.toml"), "[package]\nname = \"gpudep\"\nversion = \"0.1.0\"\n"))
+    assert(save(cat(depChild, "/dep.kd"), "pkg gpudep\nfunc Ctl() uses /gpu:ctl {}\n"))
+    assert(save(cat(depParent, "/kuda.toml"), "[package]\nname = \"gpuparent\"\nversion = \"0.1.0\"\n\n[dependencies]\ngpudep = { path = \"../gpu-dep-child\", caps = [\"/gpu:rw\"] }\n"))
+    assert(save(cat(depParent, "/main.kd"), "pkg main\nimport gpudep\nfunc main() -> i32 uses /gpu:ctl {\n    gpudep.Ctl()\n    return 0\n}\n"))
+    let checkDep: [3]str = ["check", "--no-cache", depParent]
+    let rcDep = run(compiler, checkDep)
+    if rcDep != 0 && str.contains(text(), "KD4305") {
+        passCase("dep caps=[\"/gpu:rw\"] rejects /gpu:ctl with KD4305")
+    } else {
+        failCase("dep caps=[\"/gpu:rw\"] rejects /gpu:ctl with KD4305", "expected KD4305", text())
+    }
+    // CTL manifest lock rendering preserves /gpu:ctl.
+    let ctlOnlyDir = path("gpu-ctl-lock")
+    let mkCtl: [2]str = ["-p", ctlOnlyDir]
+    assert(run("/bin/mkdir", mkCtl) == 0)
+    assert(save(cat(ctlOnlyDir, "/kuda.toml"), ctlToml))
+    assert(save(cat(ctlOnlyDir, "/main.kd"), srcCtl))
+    let lockCtl: [2]str = ["lock", ctlOnlyDir]
+    if run(compiler, lockCtl) == 0 {
+        let lockedCtl = fs.mmap_ro(cat(ctlOnlyDir, "/kuda.lock"))
+        let okCtl = lockedCtl.err == 0 && str.contains(lockedCtl.val.as_str(), "\"/gpu:ctl\"")
+        if lockedCtl.err == 0 {
+            fs.munmap(lockedCtl.val)
+        }
+        if okCtl {
+            passCase("kuda lock renders /gpu:ctl for /gpu:ctl program")
+        } else {
+            failCase("kuda lock renders /gpu:ctl for /gpu:ctl program", "missing /gpu:ctl", "")
+        }
+    } else {
+        failCase("kuda lock renders /gpu:ctl for /gpu:ctl program", "lock failed", text())
+    }
+    // Native scoped attenuation: rfork(CAP_GPU_RW) denies /gpu:ctl with KD4201.
+    reject("rfork(CAP_GPU_RW) denies /gpu:ctl with KD4201", """
+pkg main
+func needCtl() uses /gpu:ctl {}
+func main() -> i32 uses /gpu:ctl {
+    rfork(CAP_GPU_RW) {
+        needCtl()
+    }
+    return 0
+}
+""", "KD4201")
+    okBuildOnly("rfork(CAP_GPU_RW) allows /gpu:rw", """
+pkg main
+func needRw() uses /gpu:rw {}
+func main() -> i32 uses /gpu:rw {
+    rfork(CAP_GPU_RW) {
+        needRw()
+    }
+    return 0
+}
+""")
+    okBuildOnly("rfork(CAP_GPU_CTL) allows /gpu:rw", """
+pkg main
+func needRw() uses /gpu:rw {}
+func main() -> i32 uses /gpu:ctl {
+    rfork(CAP_GPU_CTL) {
+        needRw()
+    }
+    return 0
+}
+""")
+}
+
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if os.argc() < 2 {
         eprintln("usage: test_kudac_cap <kuda>")
@@ -815,6 +950,7 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     testRfork()
     testPreservedV020Caps()
     testCapSchemasAndGrants()
+    testGpuRwAllowlist()
     let cleanup: [3]str = ["-rf", "--", folder]
     let _ = run("/bin/rm", cleanup)
     println("cap suite: {} passed, {} failed", passed, failed)

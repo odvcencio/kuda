@@ -96,6 +96,7 @@ func main() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     assert(driver_cases(compiler, file, root.as_str()))
     moduleCases(compiler, file, modulePath)
     compactCases(compiler, file, modulePath)
+    dogfoodBrowserCases(compiler, file, modulePath)
     memberKeywordCases(compiler, file, modulePath)
     let bad: [6]str = ["import x.browser\nfunc main() { unknown() }", "import x.browser\nfunc main() { let x = 1; x = 2 }", "import x.browser\nfunc main() { browser.New() }", "import x.browser\nfunc main() { browser.Raw(\"anything\") }", "import x.browser\nfunc main() { let x = 10u64 }", "import x.browser\nfunc main() { let x = browser.Extend(1,2,3,4) }"]
     for source in bad {
@@ -332,6 +333,177 @@ func compactCases(compiler: str, file: str, out: str) uses /fs:rw, /proc:exec, /
     fs.munmap(compact_map.val)
     fs.unlink(out)
     println("PASS browser --compact mode")
+}
+
+func dogfoodBrowserCases(compiler: str, file: str, out: str) uses /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:wo {
+    let source = """
+        pkg dogfood
+        import x.browser
+
+        @export("ctor")
+        func MakeCtor(gObj: browser.Value, get: browser.Value) -> browser.Value {
+            let a = browser.New(gObj().Object)
+            let b = browser.New(get()[0], a)
+            let c = browser.New((get()).Object)
+            let d = browser.New(browser.Global().URL, "https://example.com")
+            return browser.Array(a, b, c, d)
+        }
+
+        @export("wild")
+        func Wild(items: browser.Value) -> browser.Value {
+            let _ = browser.Null()
+            let _ = browser.Object()
+            let cb = |_: browser.Value, _: browser.Value| {
+                let inner = |_: browser.Value| {
+                    let _ = 1
+                    return browser.Null()
+                }
+                return inner(browser.Object())
+            }
+            for _ in 0..2 {
+                let _ = items
+            }
+            return cb(browser.Null(), browser.Object())
+        }
+
+        @export("emptyObj")
+        func EmptyObj() -> browser.Value {
+            let f = |_: f64| browser.Object()
+            return f(1)
+        }
+
+        @export("mutate")
+        func Mutate(obj: browser.Value, k: str, v: browser.Value) -> browser.Value {
+            let r1 = browser.Set(obj, "value", v)
+            let r2 = browser.Set(obj, k, browser.Null())
+            let r3 = browser.Set(obj, "ok", true) && r1
+            let r4 = browser.Set(obj, "n", 1) + 2
+            if r3 {
+                browser.Set(obj, "ready", true)
+            }
+            if k == "skip" {
+                if r1 == 42 {
+                    browser.Set(obj, "never", 1)
+                } else {
+                    browser.Set(obj, "never", 2)
+                }
+            }
+            let r5 = browser.Set(browser.Get(obj, "child"), "x", v)
+            let r6 = browser.Set(browser.Get(obj, "child"), k, v)
+            let r7 = browser.Set(browser.Get(obj, "child").sub, "y", v)
+            let r8 = browser.Set(browser.Get(obj, "factory")(), "z", v)
+            let r9 = browser.Set(browser.Get(obj, "factory")(), k, v)
+            let f = |t: browser.Value| browser.Set(t, "flag", true)
+            let g = |t: f64| browser.Set(browser.Object(), "x", t)
+            let h = |t: f64| browser.Set(browser.Object.{ a: 1 }, "x", t)
+            return browser.Array(r1, r2, r3, r4, r5, r6, r7, r8, r9, f(obj), g(7), h(8))
+        }
+
+        @export("numRecv")
+        func NumRecv(v: browser.Value) -> browser.Value {
+            let _ = browser.Set(true, "x", v)
+            return browser.Set(1, "x", v)
+        }
+        """
+    assert(fs.write_file(file, source.bytes()).err == 0)
+    let normal_build = ["build", "--target=browser", file, out]
+    let compact_build = ["build", "--target=browser", "--compact", file, out]
+    assert(invoke(compiler, normal_build[..]) == 0)
+    if !os.windows() {
+        assert(((fs.mode(out) ?? 0) & 0o777) == 0o644)
+    }
+    let normal_map = fs.mmap_ro(out)
+    assert(normal_map.err == 0)
+    let ncode = normal_map.val.as_str()
+    assert(ncode.contains("null"))
+    assert(ncode.contains("({})"))
+    assert(ncode.contains("((kd_obj)[\"value\"]=(kd_v))"))
+    assert(ncode.contains("((kd_obj)[kd_k]=(null))"))
+    assert(!ncode.contains("kd__="))
+    assert(ncode.contains("kd_$_"))
+    fs.munmap(normal_map.val)
+    let nodeVer: [2]str = ["node", "--version"]
+    let hasNode = invoke("/usr/bin/env", nodeVer[..]) == 0
+    if hasNode {
+        let chkNorm: [3]str = ["node", "--check", out]
+        assert(invoke("/usr/bin/env", chkNorm[..]) == 0)
+    }
+    fs.unlink(out)
+    assert(invoke(compiler, compact_build[..]) == 0)
+    if !os.windows() {
+        assert(((fs.mode(out) ?? 0) & 0o777) == 0o644)
+    }
+    let compact_map = fs.mmap_ro(out)
+    assert(compact_map.err == 0)
+    let ccode = compact_map.val.as_str()
+    assert(ccode.contains("new (f().Object)"))
+    assert(ccode.contains("new (g()[0])("))
+    assert(ccode.contains("new (g().Object)"))
+    assert(ccode.contains("new URL("))
+    assert(ccode.contains("=>({})"))
+    assert(ccode.contains("null"))
+    assert(ccode.contains(".value="))
+    assert(ccode.contains("[") && ccode.contains("]=null"))
+    assert(ccode.contains(".ok=!0)&&"))
+    assert(ccode.contains(".n=1)+2"))
+    assert(ccode.contains("&&(") && ccode.contains(".ready=!0)"))
+    assert(ccode.contains("?.child).x="))
+    assert(ccode.contains("?.child.sub).y="))
+    assert(ccode.contains("?.factory()).z="))
+    assert(ccode.contains("?.factory())["))
+    assert(ccode.contains("&&(") && ccode.contains("?(") == false && ccode.contains(".never=1:"))
+    assert(ccode.contains("(!0).x="))
+    assert(ccode.contains("=>({}).x="))
+    assert(ccode.contains("=>({a:1}).x="))
+    assert(ccode.contains("(1).x="))
+    assert(ccode.contains(".flag=!0"))
+    fs.munmap(compact_map.val)
+    if hasNode {
+        let chkComp: [3]str = ["node", "--check", out]
+        assert(invoke("/usr/bin/env", chkComp[..]) == 0)
+        // Execute compact module to verify runtime semantics of Set, Null, Object, wildcards, ctor parens, and nested ternary guard.
+        let runJs = "import(process.argv[1]).then(m=>{const bag={};const o={child:{sub:{}},factory:()=>bag};const r=m.mutate(o,'dyn',42);if(o.value!==42||o.dyn!==null||o.ready!==true||o.never!==undefined||o.flag!==true||o.child.x!==42||o.child.dyn!==42||o.child.sub.y!==42||bag.z!==42||bag.dyn!==42||r[3]!==3||r[10]!==7||r[11]!==8){process.exit(1)}const c=m.ctor(()=>({Object:function(){this.ok=1}}),()=>Object.assign([function(a){this.a=a}],{Object:function(){this.ok=2}}));if(c[0].ok!==1||c[1].a!==c[0]||c[2].ok!==2||typeof m.emptyObj()!=='object'||m.wild([1,2])!==null){process.exit(2)}})"
+        let execArgs: [5]str = ["node", "--input-type=module", "-e", runJs, out]
+        assert(invoke("/usr/bin/env", execArgs[..]) == 0)
+    }
+    fs.unlink(out)
+    // Symlink target must not be overwritten through the symlink.
+    if !os.windows() {
+        var symBuf: [4096]u8
+        var slash = out.len
+        while slash > 0 && out[slash - 1] != 47u8 {
+            slash -= 1
+        }
+        let targetPath = (path.JoinInto(out[..slash].bytes(), b"sym_target.js", symBuf) ?? b"").as_str()
+        assert(fs.write_file(targetPath, b"keep-target").err == 0)
+        assert(fs.symlink(targetPath, out).err == 0)
+        assert(invoke(compiler, compact_build[..]) == 0)
+        let kept = fs.mmap_ro(targetPath)
+        assert(kept.err == 0 && kept.val.as_str() == "keep-target")
+        fs.munmap(kept.val)
+        fs.unlink(out)
+        fs.unlink(targetPath)
+    }
+    refusedModule(compiler, file, out, "import x.browser\nfunc main() { let _ = 1; browser.Global().use(_) }")
+    refusedModule(compiler, file, out, "import x.browser\nfunc main() { browser.Null(1) }")
+    refusedModule(compiler, file, out, "import x.browser\nfunc main() { browser.Object(1) }")
+    refusedModule(compiler, file, out, "import x.browser\nfunc main() { browser.Set(1, 2) }")
+    refusedModule(compiler, file, out, "import x.browser\nfunc main() { browser.Set(1, 2, 3, 4) }")
+    refusedModule(compiler, file, out, "import \"./ui.js\" as ui\nimport x.browser\nfunc main() { browser.Set(ui, \"value\", 2) }")
+    refusedModule(compiler, file, out, "import \"./a.js\" as _\nimport \"./b.js\" as _\nfunc main() {}")
+    refusedModule(compiler, file, out, "import x.browser\nfunc _() {}\nfunc main() {}")
+    refusedModule(compiler, file, out, "import x.browser\nconst _ = 1\nfunc main() {}")
+    refusedModule(compiler, file, out, "import x.browser\n@export(\"x\")\nconst _ = 1\n")
+    refusedModule(compiler, file, out, "import x.browser\n@export(\"_\")\nfunc foo() {}\n")
+    // Exhausting all 2048 browser binding slots with repeated _ fails cleanly without OOB.
+    var manyBuf: [32768]u8
+    var mn = text.Put(manyBuf[..], 0, b"import x.browser\nfunc main() {\n")
+    for _ in 0..2049 {
+        mn = text.Put(manyBuf[..], mn, b"let _ = 1\n")
+    }
+    mn = text.Put(manyBuf[..], mn, b"}\n")
+    refusedModule(compiler, file, out, manyBuf[..mn].as_str())
+    println("PASS browser dogfood fixes (ctor parens, _, Null, Object, Set, atomic 0644, Node)")
 }
 
 // Member accesses named after keywords (alt, match, import, var, etc.), struct

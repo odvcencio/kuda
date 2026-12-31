@@ -81,11 +81,12 @@ Write each value on one line. A list over several lines stops the build with `KD
 | `/clock`, `/rand`, `/env`, `/io/stdin` | `ro` |
 | `/io/stdout`, `/io/stderr` | `wo` |
 | `/proc` | `exec`, `ctl` |
-| `/proc/fork`, `/gpu` | `ctl` |
+| `/proc/fork` | `ctl` |
+| `/gpu` | `rw`, `ctl` |
 | `/unsafe`, `/unsafe/raw`, `/unsafe/ffi`, `/unsafe/mmio`, `/unsafe/asm` | without a mode, or with the usual one |
 
-- **Any other entry allows nothing, and there is no message.** Examples are `/window:rw`, `/gpu:rw`, `/fs:ctl` and `/fs/data:ro`. A program that declares one of these builds only without `allow`.
-- `rw` covers `ro`, and for `/net` also `wo` and `stat`. `/net` covers `/net/tcp` and `/net/udp`. `/proc:ctl` covers `/proc:exec` and `/proc/fork:ctl`.
+- **Any other entry allows nothing, and there is no message.** Examples are `/window:rw`, `/fs:ctl` and `/fs/data:ro`. A program that declares one of these builds only without `allow`.
+- `rw` covers `ro`, and for `/net` also `wo` and `stat`. `/net` covers `/net/tcp` and `/net/udp`. `/proc:ctl` covers `/proc:exec` and `/proc/fork:ctl`. `/gpu:ctl` covers `/gpu:rw`.
 - Only the manifest of the project that you build counts. The `allow` row of a dependency does not limit that dependency.
 - `caps` on a dependency limits what that dependency declares, and `pure = true` allows it to declare nothing. More than that stops the build with `KD4305`.
 

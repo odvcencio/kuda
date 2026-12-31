@@ -56,6 +56,12 @@ extern "linux" func mac_unlink(path: usize) -> i32;
 
 extern "linux" func mac_rmdir(path: usize) -> i32;
 
+extern "linux" func mac_openat(dirfd: usize, path: usize, flags: usize, mode: usize) -> i32;
+
+extern "linux" func mac_unlinkat(dirfd: usize, path: usize, flags: usize) -> i32;
+
+extern "linux" func mac_fstatat(dirfd: usize, path: usize, to: usize, flags: usize) -> i32;
+
 extern "linux" func mac_chdir(path: usize) -> i32;
 
 extern "linux" func mac_chmod(path: usize, mode: usize) -> i32;
@@ -266,6 +272,9 @@ func sys_2(n: usize, path: usize, b: usize, mode: usize, d: usize, e: usize, f: 
     }
     if (b & 65536) != 0 {
         flags |= 0x100000
+    }
+    if (b & 131072) != 0 {
+        flags |= 0x100
     }
     if (b & 524288) != 0 {
         flags |= 0x1000000
@@ -485,6 +494,225 @@ func fs_list(path: str, mut buf: []mut u8) -> !usize {
         pos += width
     }
     fail 28
+}
+
+func macDirFd(dirfd: usize) -> usize {
+    // Translate Linux AT_FDCWD (-100) to Darwin AT_FDCWD (-2).
+    if dirfd == (0usize - 100usize) {
+        return 0usize - 2usize
+    }
+    return dirfd
+}
+
+func sys_257(n: usize, dirfd: usize, path: usize, b: usize, mode: usize, e: usize, f: usize) -> i64 {
+    var flags = b & 3
+    if (b & 64) != 0 {
+        flags |= 0x200
+    }
+    if (b & 128) != 0 {
+        flags |= 0x800
+    }
+    if (b & 512) != 0 {
+        flags |= 0x400
+    }
+    if (b & 1024) != 0 {
+        flags |= 8
+    }
+    if (b & 65536) != 0 {
+        flags |= 0x100000
+    }
+    if (b & 131072) != 0 {
+        flags |= 0x100
+    }
+    if (b & 524288) != 0 {
+        flags |= 0x1000000
+    }
+    return linuxResult(mac_openat(macDirFd(dirfd), path, flags, mode))
+}
+
+func sys_262(n: usize, dirfd: usize, path: usize, to: usize, flags: usize, e: usize, f: usize) -> i64 {
+    var macFlags: usize
+    if (flags & 0x100) != 0 {
+        macFlags |= 0x20
+    }
+    return linuxResult(mac_fstatat(macDirFd(dirfd), path, to, macFlags))
+}
+
+func sys_263(n: usize, dirfd: usize, path: usize, flags: usize, d: usize, e: usize, f: usize) -> i64 {
+    var macFlags: usize
+    if (flags & 0x200) != 0 {
+        macFlags |= 0x80
+    }
+    return linuxResult(mac_unlinkat(macDirFd(dirfd), path, macFlags))
+}
+
+func fs_remove_all(path: str) -> !void {
+    let clean = removeAllTrim(path)?
+    var parentBuf: [4096]u8
+    var leaf = ""
+    let parentRes = removeAllOpenParent(clean, parentBuf, &mut leaf)
+    if parentRes.err == 2 {
+        return
+    }
+    if parentRes.err != 0 {
+        fail parentRes.err
+    }
+    let parentFd = parentRes.val
+    var fds: [129]i32
+    var names: [16384]u8
+    var starts: [129]usize
+    var ends: [129]usize
+    var nb: [256]u8
+    var sp: usize = 1
+    var used: usize
+    fds[0] = parentFd
+    defer {
+        while sp > 0 {
+            sp -= 1
+            fs_close(fds[sp])
+        }
+    }
+    let lp = copyPath(leaf, nb)?
+    let rootRc = linuxResult(mac_openat(parentFd as usize, lp, 0x1100100, 0))
+    if rootRc == -2 {
+        return
+    }
+    if rootRc == -40 || rootRc == -20 {
+        let rm = linuxResult(mac_unlinkat(parentFd as usize, lp, 0))
+        if rm != 0 && rm != -2 {
+            check(rm)?
+        }
+        return
+    }
+    if rootRc < 0 {
+        fail(0 - rootRc) as i32
+    }
+    let lb = leaf.bytes()
+    if lb.len > names.len {
+        fs_close(rootRc as i32)
+        fail 36
+    }
+    starts[1] = 0
+    for i in 0..lb.len {
+        names[i] = lb[i]
+    }
+    ends[1] = lb.len
+    used = lb.len
+    fds[1] = rootRc as i32
+    sp = 2
+    var dot: [2]u8
+    dot[0] = 46
+    while sp > 1 {
+        let top = sp - 1
+        let curFd = fds[top]
+        // Reopen "." via openat so mac_closedir never closes our pinned curFd.
+        let dupFd = linuxResult(mac_openat(curFd as usize, (&dot[0]) as usize, 0x1100100, 0))
+        if dupFd < 0 {
+            fail(0 - dupFd) as i32
+        }
+        let dir = mac_fdopendir(dupFd as usize)
+        if dir == 0 {
+            let err = linuxError(macError())
+            fs_close(dupFd as i32)
+            fail(0 - err) as i32
+        }
+        var descended = false
+        var empty = false
+        while !descended {
+            macNoError()
+            let next = mac_readdir(dir)
+            if next == 0 {
+                let err = macError()
+                if err == 0 {
+                    empty = true
+                    break
+                }
+                if err == 4 {
+                    continue
+                }
+                mac_closedir(dir)
+                fail(0 - linuxError(err)) as i32
+            }
+            let nlen = (readByte(next + 18) as usize) + (readByte(next + 19) as usize) * 256
+            let dtype = readByte(next + 20)
+            let name = borrow(next + 21, nlen).bytes().as_str()
+            if name == "" || name == "." || name == ".." {
+                continue
+            }
+            let cp = copyPath(name, nb)
+            if cp.err != 0 {
+                mac_closedir(dir)
+                fail cp.err
+            }
+            var isDir = dtype == 4
+            if dtype == 0 {
+                var st: [144]u8
+                let sr = linuxResult(mac_fstatat(curFd as usize, cp.val, (&st[0]) as usize, 0x20))
+                if sr == -2 {
+                    continue
+                }
+                if sr < 0 {
+                    mac_closedir(dir)
+                    fail(0 - sr) as i32
+                }
+                isDir = ((readWord((&st[0]) as usize) >> 44) & 15) == 4
+            }
+            if isDir {
+                if sp >= fds.len {
+                    mac_closedir(dir)
+                    fail 40
+                }
+                let nm = name.bytes()
+                if nm.len > names.len - used {
+                    mac_closedir(dir)
+                    fail 28
+                }
+                let subRc = linuxResult(mac_openat(curFd as usize, cp.val, 0x1100100, 0))
+                if subRc == -2 {
+                    continue
+                }
+                if subRc == -40 || subRc == -20 {
+                    let rm = linuxResult(mac_unlinkat(curFd as usize, cp.val, 0))
+                    if rm != 0 && rm != -2 {
+                        mac_closedir(dir)
+                        fail(0 - rm) as i32
+                    }
+                    continue
+                }
+                if subRc < 0 {
+                    mac_closedir(dir)
+                    fail(0 - subRc) as i32
+                }
+                starts[sp] = used
+                for i in 0..nm.len {
+                    names[used + i] = nm[i]
+                }
+                used += nm.len
+                ends[sp] = used
+                fds[sp] = subRc as i32
+                sp += 1
+                descended = true
+            } else {
+                let rm = linuxResult(mac_unlinkat(curFd as usize, cp.val, 0))
+                if rm != 0 && rm != -2 {
+                    mac_closedir(dir)
+                    fail(0 - rm) as i32
+                }
+            }
+        }
+        mac_closedir(dir)
+        if empty {
+            let curName = names[starts[top]..ends[top]].as_str()
+            fs_close(curFd)
+            sp = top
+            let cp = copyPath(curName, nb)?
+            let rd = linuxResult(mac_unlinkat(fds[top - 1] as usize, cp, 0x80))
+            if rd != 0 && rd != -2 {
+                check(rd)?
+            }
+            used = starts[top]
+        }
+    }
 }
 
 // Mix the code and the constants of this image. macho.kd puts the size of
