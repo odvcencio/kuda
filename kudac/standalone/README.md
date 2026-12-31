@@ -1037,7 +1037,9 @@ Three functions help a program that runs on several systems:
 - `proc.run` keeps the input of the child in the folder for temporary files. Windows deletes that file when the last program closes it.
 - The child gets three standard streams, and no file or connection that this program opened. If the processor stops it, the status is the one of Linux, such as 139 after a stack overflow.
 
-`proc.fork`, `proc.start`, `proc.start_pipes` and the calls that go with them fail with error 38.
+`proc.start_pipes` starts an ordinary child with separate stdin and stdout pipes. Pass an empty environment list and an empty working directory to inherit both. Other values return error 38. Close both pipe ends and collect the exit status with `proc.wait_nb`, or stop the child with `proc.cell_kill_wait`. Serialize process launches and waits in the supervisor. For an isolated worker use `std.cell.SpawnPinned`.
+
+`proc.fork` and `proc.start` fail with error 38.
 
 #### Tasks on Windows
 
@@ -6104,7 +6106,7 @@ func main() -> !i32 uses /proc:exec, /fs:rw, /clock:ro, /io/stdout:wo {
 
 #### On Windows
 
-[`proc.run`, `proc.spawn` and `proc.exec`](#build-for-windows) work on Windows. The runtime there has none of the process functions of this section, and no `fs.chmod`, `fs.mode`, `fs.rmdir`, `fs.remove_all`, `fs.symlink` and `fs.readlink`. The program builds, and such a call fails with error 38. `clock.sleep_ms` waits in a program [with tasks](#tasks-on-windows), and returns at once in one without.
+[`proc.run`, `proc.spawn`, `proc.exec` and `proc.start_pipes`](#build-for-windows) work on Windows. Use `proc.wait_nb` to collect a pipe child's exit status. Windows lacks `proc.fork`, `proc.start`, `fs.chmod`, `fs.mode`, `fs.rmdir`, `fs.remove_all`, `fs.symlink` and `fs.readlink`. The program builds, and such a call fails with error 38. `clock.sleep_ms` waits even in a program without tasks.
 
 ## Select native source files by target
 
