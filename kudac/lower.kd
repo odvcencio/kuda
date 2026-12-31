@@ -2531,6 +2531,9 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
     if sym == lw_s_match_expr {
         return lw_match(src, n, want, d)
     }
+    if sym == lw_s_if_expr {
+        return lw_if_value(src, n, want, d)
+    }
     return lw_bad()
 }
 
@@ -2581,6 +2584,82 @@ func lw_pattern(src: []u8, n: u32, x: u32, depth: u32) -> u32 {
         return lw_bad_at(lw_start[pat], "a match arm that names an array")
     }
     return mir_expr_binop(IR_TY_BOOL, IR_OP_EQ, x, lw_cast(v, mir_ex_ty(x)))
+}
+
+func lw_if_value(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
+    if depth >= 32u32 {
+        return lw_bad()
+    }
+    let b: u32 = lw_next[lw_first[n]]
+    let cond: u32 = lw_expr(src, b, IR_TY_BOOL, depth + 1)
+    let then_blk: u32 = lw_next[b]
+    let alternative: u32 = lw_after(src, n, "else")
+    if alternative == 0 || want == IR_TY_VOID {
+        lw_push()
+        lw_block(src, then_blk, IR_NONE, depth + 1)
+        let yes: u32 = lw_pop()
+        lw_push()
+        if alternative != 0 {
+            lw_stmt(src, alternative, IR_NONE, depth + 1)
+        }
+        let no: u32 = lw_pop()
+        let _branch: u32 = lw_emit(IR_STMT_IF, IR_NONE, cond, yes, no)
+        return IR_NONE
+    }
+    // Lower the then-branch first so an untyped `let x = if ... { a } else { b }`
+    // learns `t` from its final expression without speculative rollback.
+    var t: u32 = want
+    let saved_then: u32 = lw_scope_n
+    lw_push()
+    var last_stmt: u32
+    var ch: u32 = lw_next[lw_first[then_blk]]
+    while ch != 0 && ch != lw_last[then_blk] {
+        if !lw_eq(src, ch, ";") {
+            last_stmt = ch
+        }
+        ch = lw_next[ch]
+    }
+    var dst: u32 = IR_NONE
+    if t != IR_NONE {
+        dst = lw_temp(t, IR_NONE)
+        lw_block(src, then_blk, dst, depth + 1)
+    } else if last_stmt != 0 && last_stmt != lw_last[then_blk] {
+        ch = lw_next[lw_first[then_blk]]
+        while ch != 0 && ch != lw_last[then_blk] && ch != last_stmt {
+            lw_stmt(src, ch, IR_NONE, depth + 1)
+            ch = lw_next[ch]
+        }
+        var val_node: u32 = last_stmt
+        if (cst_sym[val_node] as u32) == lw_s_expr_stmt {
+            val_node = lw_first[val_node]
+        }
+        let tv: u32 = lw_expr(src, val_node, IR_NONE, depth + 1)
+        t = mir_ex_ty(tv)
+        if t == IR_NONE || t == IR_TY_VOID {
+            let _drop = lw_pop()
+            lw_scope_n = saved_then
+            return lw_bad()
+        }
+        dst = lw_temp(t, IR_NONE)
+        lw_simple(IR_STMT_SET, mir_expr_lhs(dst), lw_cast(tv, t))
+    } else {
+        let _drop = lw_pop()
+        lw_scope_n = saved_then
+        return lw_bad()
+    }
+    let yes: u32 = lw_pop()
+    lw_scope_n = saved_then
+    let saved_else: u32 = lw_scope_n
+    lw_push()
+    if (cst_sym[alternative] as u32) == g_sym_block {
+        lw_block(src, alternative, dst, depth + 1)
+    } else {
+        lw_stmt(src, alternative, dst, depth + 1)
+    }
+    let no: u32 = lw_pop()
+    lw_scope_n = saved_else
+    let _branch: u32 = lw_emit(IR_STMT_IF, IR_NONE, cond, yes, no)
+    return dst
 }
 
 // Each arm owns its guard prelude. A failed pattern skips the guard entirely.
@@ -3168,16 +3247,26 @@ func lw_stmt(src: []u8, n: u32, dst: u32, depth: u32) {
         lw_register_defer()
     } else if sym == lw_s_if_expr {
         let cond: u32 = lw_expr(src, b, IR_TY_BOOL, d)
-        lw_push()
-        lw_block(src, lw_next[b], IR_NONE, d)
-        let yes: u32 = lw_pop()
         let alternative: u32 = lw_after(src, n, "else")
-        lw_push()
-        if alternative != 0 {
-            lw_stmt(src, alternative, IR_NONE, d)
+        if alternative != 0 && dst != IR_NONE {
+            lw_push()
+            lw_block(src, lw_next[b], dst, d)
+            let yes: u32 = lw_pop()
+            lw_push()
+            lw_stmt(src, alternative, dst, d)
+            let no: u32 = lw_pop()
+            let _branch: u32 = lw_emit(IR_STMT_IF, IR_NONE, cond, yes, no)
+        } else {
+            lw_push()
+            lw_block(src, lw_next[b], IR_NONE, d)
+            let yes: u32 = lw_pop()
+            lw_push()
+            if alternative != 0 {
+                lw_stmt(src, alternative, IR_NONE, d)
+            }
+            let no: u32 = lw_pop()
+            let _branch: u32 = lw_emit(IR_STMT_IF, IR_NONE, cond, yes, no)
         }
-        let no: u32 = lw_pop()
-        let _branch: u32 = lw_emit(IR_STMT_IF, IR_NONE, cond, yes, no)
     } else if sym == lw_s_match_expr {
         let _m: u32 = lw_match(src, n, IR_TY_VOID, d)
     } else if sym == lw_s_while_stmt || sym == lw_s_for_stmt {
@@ -3197,7 +3286,7 @@ func lw_stmt(src: []u8, n: u32, dst: u32, depth: u32) {
             node = a
         }
         let v: u32 = lw_expr(src, node, mir_ex_ty(dst), d)
-        if dst != IR_NONE && sym != lw_s_expr_stmt {
+        if dst != IR_NONE {
             lw_simple(IR_STMT_SET, mir_expr_lhs(dst), lw_cast(v, mir_ex_ty(dst)))
         } else if mir_expr_kind(v) == IR_EXPR_CALL {
             lw_simple(IR_STMT_CALL, IR_NONE, v)
@@ -3213,9 +3302,23 @@ func lw_block(src: []u8, n: u32, dst: u32, depth: u32) {
         return
     }
     let saved: u32 = lw_scope_n
+    var last_val: u32
+    if dst != IR_NONE {
+        var scan: u32 = lw_next[lw_first[n]]
+        while scan != 0 && scan != lw_last[n] {
+            if !lw_eq(src, scan, ";") {
+                last_val = scan
+            }
+            scan = lw_next[scan]
+        }
+    }
     var ch: u32 = lw_next[lw_first[n]]
     while ch != 0 && ch != lw_last[n] {
-        lw_stmt(src, ch, dst, depth)
+        var stmt_dst: u32 = dst
+        if dst != IR_NONE && ch != last_val {
+            stmt_dst = IR_NONE
+        }
+        lw_stmt(src, ch, stmt_dst, depth)
         ch = lw_next[ch]
     }
     lw_scope_n = saved
@@ -3785,6 +3888,7 @@ func lw_signature(src: []u8, di: u32) {
     }
     var result_node: u32 = lw_after(src, n, "->")
     let fallible: bool = result_node != 0 && (cst_sym[result_node] as u32) == lw_s_error_type
+    let wasm_errno = lw_wasm_records && lw_host && fallible
     let rich = (lw_native || lw_wasm_records) && (cst_sym[result_node] as u32) == lw_s_error_union_type
     var errors = LW_ERRNO
     if rich {
@@ -3799,7 +3903,7 @@ func lw_signature(src: []u8, di: u32) {
     if shorthand {
         ret = IR_TY_I32
     }
-    if fallible && !lw_native && ((!lw_units && !lw_host) || ret != IR_TY_I32) {
+    if fallible && !lw_native && !wasm_errno && ((!lw_units && !lw_host) || ret != IR_TY_I32) {
         lw_error()
         return
     }
@@ -3847,10 +3951,10 @@ func lw_signature(src: []u8, di: u32) {
     if mir_ty_kind(ret) == IR_TY_REF {
         lw_error()
     }
-    if rich {
+    if rich || wasm_errno {
         ir_fn_fallible[lw_fi] = 3u8
     }
-    if fallible {
+    if fallible && !wasm_errno {
         ir_fn_fallible[lw_fi] = 1u8
     }
     if shorthand {

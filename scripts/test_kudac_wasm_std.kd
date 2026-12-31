@@ -718,6 +718,227 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     """
     let runShNode: [4]str = ["node", "-e", shNodeJs, shWasm]
     check("wasm32 local const shadow runs with zero imports in Node", runCmd("/usr/bin/env", runShNode) == 0)
+    // 17. Full std.sci import: intervals (f64/f32), strided views + matmul (!T),
+    // reverse-mode AD tape, dual/geometry/math helpers, and TurboQuant primitives.
+    let sciSrc = makePath(root, pathA, "std_sci.kd")
+    let sciWasm = makePath(root, pathB, "std_sci.wasm")
+    let sciCode = """
+        pkg wasmsci
+        import std.sci
+
+        @export("iv64_span")
+        func iv64_span() -> f64 {
+            let a = sci.IvPoint(1.0)
+            let b = sci.IvRange(2.0, 3.0)
+            let c = sci.IvAdd(a, b)
+            let d = sci.IvSub(c, a)
+            let e = sci.IvMul(d, b)
+            let f = sci.IvDiv(e, a)
+            let g = sci.IvSqrt(f)
+            return g.hi - g.lo
+        }
+
+        @export("iv32_span")
+        func iv32_span() -> f32 {
+            let a = sci.Iv32Point(1.0f32)
+            let b = sci.Iv32Range(2.0f32, 3.0f32)
+            let c = sci.Iv32Add(a, b)
+            let d = sci.Iv32Sub(c, a)
+            let e = sci.Iv32Mul(d, b)
+            let f = sci.Iv32Div(e, a)
+            let g = sci.Iv32Sqrt(f)
+            return g.hi - g.lo
+        }
+
+        @export("view_matmul_diag")
+        func view_matmul_diag() -> f64 {
+            var a: [4]f64 = [1.0, 2.0, 3.0, 4.0]
+            var b: [4]f64 = [5.0, 6.0, 7.0, 8.0]
+            var c: [4]f64
+            let va = sci.View2DMakeContig(2, 2)
+            let vb = sci.View2DTranspose(sci.View2DMakeContig(2, 2))
+            let vc = sci.View2DMakeContig(2, 2)
+            let r = sci.View2DMatMul(a[..], va, b[..], vb, c[..], vc)
+            return match r {
+                Result.Ok(ok) => {
+                    if ok {
+                        c[0] + c[3]
+                    } else {
+                        -1.0
+                    }
+                }
+                Result.Err(e) => -(e as f64) - 100.0,
+                _ => -2.0,
+            }
+        }
+
+        @export("view_bounds_err")
+        func view_bounds_err() -> i32 {
+            let va = sci.View2DMakeContig(2, 2)
+            return match sci.View2DIndex(va, 5, 1) {
+                Result.Ok(idx) => idx as i32,
+                Result.Err(e) => -100 - e,
+                _ => -2,
+            }
+        }
+
+        @export("tape_grad_sum")
+        func tape_grad_sum(x: f64, y: f64) -> f64 {
+            var t: sci.GradTape64
+            sci.TapeInit(&mut t)
+            let ix = sci.TapeVar(&mut t, x)
+            let iy = sci.TapeVar(&mut t, y)
+            let s = sci.TapeAdd(&mut t, ix, iy)
+            let p = sci.TapeMul(&mut t, s, ix)
+            let q = sci.TapeDiv(&mut t, p, iy)
+            let r = sci.TapeSqrt(&mut t, q)
+            sci.TapeBackward(&mut t, r)
+            return t.grad[ix] + t.grad[iy]
+        }
+
+        @export("sci_math_misc")
+        func sci_math_misc() -> f64 {
+            let a = sci.Dual64.{ val: 2.0, deriv: 1.0 }
+            let b = sci.Dual64.{ val: 3.0, deriv: 0.0 }
+            let c = sci.DualMul(sci.DualAdd(a, b), a)
+            var xs: [2]f64 = [1.0, 2.0]
+            var ys: [2]f64 = [3.0, 4.0]
+            let d = sci.DotF64(xs[..], ys[..])
+            let h = sci.HypotF64(3.0, 4.0)
+            let m = sci.ModF64(5.5, 2.0)
+            let rem = sci.RemainderF64(5.5, 2.0)
+            return c.deriv + d + h + m + rem
+        }
+
+        @export("sci_tq")
+        func sci_tq() -> i32 {
+            var idx: [4]u8 = [0, 1, 2, 3]
+            var pk2: [1]u8
+            var un2: [4]u8
+            let n2 = sci.Pack2bit(idx[..], pk2[..])
+            sci.Unpack2bit(pk2[..], un2[..], 4)
+            var pk4: [2]u8
+            var un4: [4]u8
+            let n4 = sci.Pack4bit(idx[..], pk4[..])
+            sci.Unpack4bit(pk4[..], un4[..], 4)
+            var qa: [1]u64 = [0x0f0f0f0f0f0f0f0fu64]
+            var qb: [1]u64 = [0x0f0f0f0f0f0f0f0fu64]
+            let sd = sci.QjlSignDotU64(qa[..], qb[..])
+            var w: [2]f32 = [1.0f32, 3.0f32]
+            sci.FwhtInplaceF32(w[..])
+            return (n2 as i32) + (n4 as i32) + (un2[3] as i32) + (un4[2] as i32) + (sd as i32) + (w[0] as i32) + (w[1] as i32)
+        }
+    """
+    check("write std_sci.kd", save(sciSrc, sciCode))
+    let buildSci: [4]str = ["build", "--target=wasm32", sciSrc, sciWasm]
+    check("wasm32 builds single-file std.sci", runCmd(compiler, buildSci) == 0)
+    let sciNodeJs = """
+        const fs = require("fs");
+        const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+        if (WebAssembly.Module.imports(mod).length !== 0) {
+            console.error("unexpected imports:", WebAssembly.Module.imports(mod));
+            process.exit(1);
+        }
+        const e = new WebAssembly.Instance(mod, {}).exports;
+        if (e.iv64_span() !== 1) process.exit(2);
+        if (e.iv32_span() !== 1) process.exit(3);
+        if (e.view_matmul_diag() !== 70) process.exit(4);
+        if (e.view_bounds_err() !== -101) process.exit(5);
+        const x = 2, y = 3;
+        const f = Math.sqrt((x + y) * x / y);
+        const wantGrad = (2 * x / y + 1) / (2 * f) + (-x * x / (y * y)) / (2 * f);
+        if (Math.abs(e.tape_grad_sum(x, y) - wantGrad) > 1e-12) process.exit(6);
+        // 7 + 11 + 5 + 1.5 + (-0.5) = 24.0
+        if (e.sci_math_misc() !== 24) process.exit(7);
+        // n2(1) + n4(2) + un2[3](3) + un4[2](2) + sd(64) + w[0](4) + w[1](-2) = 74
+        if (e.sci_tq() !== 74) process.exit(8);
+    """
+    let runSciNode: [4]str = ["node", "-e", sciNodeJs, sciWasm]
+    check("wasm32 std.sci runs with exact results and zero imports in Node", runCmd("/usr/bin/env", runSciNode) == 0)
+    // 18. Selective import from std.sci links cleanly with zero host imports.
+    let selSciSrc = makePath(root, pathA, "sel_sci.kd")
+    let selSciWasm = makePath(root, pathB, "sel_sci.wasm")
+    let selSciCode = """
+        pkg selsci
+        import std.sci.{Interval64, IvPoint, IvAdd, IvDiv, IvSqrt}
+
+        @export("iv_calc")
+        func iv_calc(x: f64) -> f64 {
+            let a: Interval64 = IvPoint(x)
+            let b: Interval64 = IvAdd(a, a)
+            let c: Interval64 = IvDiv(b, a)
+            let d: Interval64 = IvSqrt(c)
+            return (d.lo + d.hi) * 0.5
+        }
+    """
+    check("write sel_sci.kd", save(selSciSrc, selSciCode))
+    let buildSelSci: [4]str = ["build", "--target=wasm32", selSciSrc, selSciWasm]
+    check("wasm32 builds selective import from std.sci", runCmd(compiler, buildSelSci) == 0)
+    let selSciNodeJs = """
+        const fs = require("fs");
+        const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+        if (WebAssembly.Module.imports(mod).length !== 0) {
+            console.error("unexpected imports:", WebAssembly.Module.imports(mod));
+            process.exit(1);
+        }
+        const e = new WebAssembly.Instance(mod, {}).exports;
+        if (Math.abs(e.iv_calc(4.0) - Math.SQRT2) > 1e-12) process.exit(2);
+    """
+    let runSelSciNode: [4]str = ["node", "-e", selSciNodeJs, selSciWasm]
+    check("wasm32 selective std.sci import runs with zero imports in Node", runCmd("/usr/bin/env", runSelSciNode) == 0)
+    // 19. Value-producing if/else expressions (let binding, else-if chain, and inside match arm blocks).
+    let ifExprSrc = makePath(root, pathA, "if_expr.kd")
+    let ifExprWasm = makePath(root, pathB, "if_expr.wasm")
+    let ifExprCode = """
+        pkg ifexpr
+
+        @export("let_chain")
+        func let_chain(x: i32) -> i32 {
+            let v = if x > 1 {
+                10
+            } else if x > 0 {
+                20
+            } else {
+                30
+            }
+            return v
+        }
+
+        @export("match_block_if")
+        func match_block_if(x: i32) -> i32 {
+            return match x {
+                1 => {
+                    if x > 0 {
+                        42
+                    } else {
+                        -1
+                    }
+                },
+                2 => {
+                    let y = 7
+                    if y > 0 {
+                        y * 3
+                    } else {
+                        -2
+                    }
+                },
+                _ => 0,
+            }
+        }
+    """
+    check("write if_expr.kd", save(ifExprSrc, ifExprCode))
+    let buildIfExpr: [4]str = ["build", "--target=wasm32", ifExprSrc, ifExprWasm]
+    check("wasm32 builds value-producing if/else expressions", runCmd(compiler, buildIfExpr) == 0)
+    let ifExprNodeJs = """
+        const fs = require("fs");
+        const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+        if (WebAssembly.Module.imports(mod).length !== 0) process.exit(1);
+        const e = new WebAssembly.Instance(mod, {}).exports;
+        if (e.let_chain(2) !== 10 || e.let_chain(1) !== 20 || e.let_chain(0) !== 30) process.exit(2);
+        if (e.match_block_if(1) !== 42 || e.match_block_if(2) !== 21 || e.match_block_if(9) !== 0) process.exit(3);
+    """
+    let runIfExprNode: [4]str = ["node", "-e", ifExprNodeJs, ifExprWasm]
+    check("wasm32 value-producing if/else expressions run in Node", runCmd("/usr/bin/env", runIfExprNode) == 0)
     let rmArgs: [3]str = ["-rf", "--", root]
     let _ = runCmd("/bin/rm", rmArgs)
     println("wasm_std: {} passed, {} failed", passed, failed)
