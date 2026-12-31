@@ -593,6 +593,14 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
     if (config.openPBR ?? null) != null {
         require(s.pbr && env.Array.isArray(config.openPBR) && config.openPBR.length == config.layers, "expected one OpenPBR entry per material map")
         packed = openpbr.pack(config.openPBR)
+        for p in config.openPBR {
+            if p.specular_roughness_anisotropy {
+                s.brushedBase = true
+            }
+            if p.coat_weight && p.coat_roughness_anisotropy {
+                s.brushedCoat = true
+            }
+        }
     }
     if s.pbr {
         let a = config.materials
@@ -1213,7 +1221,9 @@ func lighting(s: browser.Value) -> str {
     code += "    let slice = u32(clamp((1.0/v.clip.w-f.grid.x)/f.grid.y,0.0,15.0));\n"
     if pbr {
         code += "    let index = tile.x+16u*tile.y+144u*slice;\n"
-        if s.lightFilter && layers {
+        if s.lightFilter && layers && (s.brushedBase || s.brushedCoat) {
+            code += "    var hdr = indirect(bsdf,v.pos,p,spread,t);\n"
+        } else if s.lightFilter && layers {
             code += "    var hdr = indirect(bsdf,v.pos,p,spread);\n"
         } else if s.lightFilter {
             code += "    var hdr = indirect(bsdf,v.pos);\n"
@@ -3065,6 +3075,29 @@ func splitSumShader() -> str {
     return code
 }
 
+// Approximate a stretched microfacet reflection with three overlapping
+// circular footprints. Split the squared GGX slopes along the same
+// axes as opAlpha. Retain the isotropic screen-space variance and overlap
+// the side taps so one light cannot turn into three separate highlights.
+// Normalize after clipping the taps against the horizon.
+func brushedShader() -> str {
+    var code = "fn brushed(b:Brdf,pos:vec3f,t:vec3f,an:f32,r:f32,rough:f32) -> vec3f \x7b\n"
+    code += "    let ray = reflect(-b.eye,b.n);\n"
+    code += "    let a = max(0.01,1.-abs(an)); let r2 = r*r;\n"
+    code += "    let split = r2*r2*(1.-a*a)/(1.+a*a);\n"
+    code += "    if split<0.00001 \x7b return lightSpecular(ray,pos,rough); }\n"
+    code += "    let full = rough*rough; let narrow = sqrt(sqrt(max(0.,full*full-0.60*split)));\n"
+    code += "    let axis = select(cross(b.n,t),t,an>=0.);\n"
+    code += "    let offset = axis*sqrt(0.31*split);\n"
+    code += "    let left = reflect(-b.eye,normalize(b.n-offset));\n"
+    code += "    let right = reflect(-b.eye,normalize(b.n+offset));\n"
+    code += "    let w = saturate(vec2f(dot(left,b.n),dot(right,b.n))/b.nv);\n"
+    code += "    let center = lightSpecular(ray,pos,narrow);\n"
+    code += "    let sides = lightSpecular(left,pos,narrow)*w.x+lightSpecular(right,pos,narrow)*w.y;\n"
+    code += "    return (2.*center+sides)/(2.+w.x+w.y);\n}\n"
+    return code
+}
+
 // A probe stores premultiplied radiance. A filtered texel with partial
 // coverage admits the corresponding fraction of the distant sky.
 func indirectShader(s: browser.Value) -> str {
@@ -3121,12 +3154,18 @@ func indirectShader(s: browser.Value) -> str {
         code += "    value += local.rgb*bounce;\n"
     }
     code += "    return value;\n}\n"
+    if s.brushedBase || s.brushedCoat {
+        code += brushedShader()
+    }
     // GGX multiple scattering. Under unit lighting a fully reflective
     // metal returns unit energy at every roughness. Only the remaining
     // fraction is available to the diffuse substrate.
     code += "fn indirect(b:Brdf,pos:vec3f"
     if s.openPBR {
         code += ",p:OpenPBR,spread:f32"
+        if s.brushedBase || s.brushedCoat {
+            code += ",t:vec3f"
+        }
     }
     code += ") -> vec3f \x7b\n"
     code += "    let rough = sqrt(sqrt(b.alpha2)); let ray = reflect(-b.eye,b.n);\n"
@@ -3135,14 +3174,24 @@ func indirectShader(s: browser.Value) -> str {
     code += "    let lost = saturate(1.-ab.x-ab.y); let mean = b.f0+(1.-b.f0)/21.;\n"
     code += "    let multi = single*mean*lost/max(vec3f(1e-5),1.-mean*lost);\n"
     code += "    let matte = lightDiffuse(b.n);\n"
-    code += "    var value = lightSpecular(ray,pos,rough)*single+matte*(multi+b.diffuse*saturate(1.-single-multi));\n"
+    if s.brushedBase {
+        code += "    let gloss = brushed(b,pos,t,p.surface.w,p.surface.x,rough);\n"
+    } else {
+        code += "    let gloss = lightSpecular(ray,pos,rough);\n"
+    }
+    code += "    var value = gloss*single+matte*(multi+b.diffuse*saturate(1.-single-multi));\n"
     if s.openPBR {
         code += "    if p.coat.w>0. \x7b\n"
         code += "        let alpha = p.ior.z*p.ior.z;\n"
         code += "        let coatR = sqrt(sqrt(saturate(alpha*alpha+0.25*spread)));\n"
         code += "        let weight = textureSampleLevel(lightWeights,lightSampler,vec2f(b.nv,coatR),0.).xy;\n"
         code += "        let coatF = saturate(p.coat.w*(p.optical.z*weight.x+weight.y));\n"
-        code += "        value = mix(value*opTint(p),lightSpecular(ray,pos,coatR),coatF);\n"
+        if s.brushedCoat {
+            code += "        let coat = brushed(b,pos,t,p.ior.w,p.ior.z,coatR);\n"
+        } else {
+            code += "        let coat = lightSpecular(ray,pos,coatR);\n"
+        }
+        code += "        value = mix(value*opTint(p),coat,coatF);\n"
         code += "    }\n"
         code += "    if p.fuzz.w>0. \x7b\n"
         code += "        value = mix(value,matte*p.fuzz.xyz,saturate(p.fuzz.w*opFiber(b.nv,p.veil.y).x));\n"
