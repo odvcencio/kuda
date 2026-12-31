@@ -1,0 +1,197 @@
+pkg field
+
+import (
+    x.browser
+    "/gpu.js" as gpu
+)
+
+func check(ok: browser.Value, message: str) {
+    if !ok {
+        browser.Throw(browser.New(browser.Global().Error, message))
+    }
+}
+
+func stats(values: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let n = values.length
+    values.sort(|a: browser.Value, b: browser.Value| a - b)
+    var within = 0
+    for v in values {
+        if v <= 1000 / 120 {
+            within += 1
+        }
+    }
+    return browser.Object.{ p50: values[env.Math.ceil(n * 0.5) - 1], p95: values[env.Math.ceil(n * 0.95) - 1], p99: values[env.Math.ceil(n * 0.99) - 1], within: within }
+}
+
+// Instrument only this benchmark's device. Read timestamps once, after
+// the timed queue drain. The player emits one render pass per field.
+func timestamps(device: browser.Value, n: browser.Value) -> browser.Value {
+    let meter = browser.Object.{ index: 0 }
+    if device.features.has("timestamp-query") {
+        meter.set = device.createQuerySet(browser.Object.{ type: "timestamp", count: 2 * n })
+        let create = device.createCommandEncoder.bind(device)
+        device.createCommandEncoder = |options: browser.Value| {
+            let encoder = create(options)
+            let begin = encoder.beginRenderPass.bind(encoder)
+            encoder.beginRenderPass = |desc: browser.Value| {
+                desc.timestampWrites = browser.Object.{ querySet: meter.set, beginningOfPassWriteIndex: meter.index, endOfPassWriteIndex: meter.index + 1 }
+                meter.index += 2
+                return begin(desc)
+            }
+            return encoder
+        }
+    }
+    return meter
+}
+
+func resolveTimes(device: browser.Value, meter: browser.Value, result: browser.Value) {
+    let env = browser.Global()
+    let size = meter.index * 8
+    check(meter.index == result.frames * 2, "unexpected pass count")
+    let tmp = device.createBuffer(browser.Object.{ size: size, usage: env.GPUBufferUsage.QUERY_RESOLVE + env.GPUBufferUsage.COPY_SRC })
+    let out = device.createBuffer(browser.Object.{ size: size, usage: env.GPUBufferUsage.MAP_READ + env.GPUBufferUsage.COPY_DST })
+    let enc = device.createCommandEncoder()
+    enc.resolveQuerySet(meter.set, 0, meter.index, tmp, 0)
+    enc.copyBufferToBuffer(tmp, 0, out, 0, size)
+    device.queue.submit([enc.finish()])
+    browser.Await(out.mapAsync(env.GPUMapMode.READ))
+    let stamps = browser.New(env.BigUint64Array, out.getMappedRange())
+    let samples = browser.Array()
+    for i in 0..result.frames {
+        let ns = env.Number(stamps[2 * i + 1] - stamps[2 * i])
+        check(ns >= 0, "invalid timestamp pair")
+        samples.push(ns / 1000000)
+    }
+    result.renderMs = stats(samples)
+    out.unmap()
+    out.destroy()
+    tmp.destroy()
+    meter.set.destroy()
+}
+
+func submit(live: browser.Value, i: browser.Value) {
+    let clock = browser.Global().performance
+    let ex = live.ex
+    let start = clock.now()
+    let n = ex.scene_field(i)
+    let built = clock.now()
+    check(n > 0 && n <= live.buffer.length && ex.scene_copy_frame(live.base, n) == n, "invalid frame")
+    let copied = clock.now()
+    check(live.player.replay(live.buffer.subarray(0, n)) == n, "KGPU replay failed")
+    let sent = clock.now()
+    if live.measure {
+        live.build.push(built - start)
+        live.copy.push(copied - built)
+        live.replay.push(sent - copied)
+        live.cpu.push(sent - start)
+        live.bytes += n
+    }
+}
+
+func completed(queue: browser.Value, start: browser.Value, samples: browser.Value, schedule: browser.Value, index: browser.Value) -> browser.Value {
+    return queue.onSubmittedWorkDone().then(|unused: browser.Value| {
+        let now = browser.Global().performance.now()
+        samples.push(now - start)
+        if now <= schedule.start + (index + 1) * 1000 / 120 {
+            schedule.met += 1
+        }
+    })
+}
+
+func run() {
+    let env = browser.Global()
+    let canvas = env.document.querySelector("canvas")
+    let params = browser.New(env.URLSearchParams, env.location.search)
+    let paced = params.has("raf")
+    let target = params.has("target") && !paced
+    let n = 600
+    let adapter = browser.Await(env.navigator.gpu.requestAdapter())
+    check(adapter, "WebGPU adapter unavailable")
+    let features = browser.Array()
+    if adapter.features.has("timestamp-query") {
+        features.push("timestamp-query")
+    }
+    let device = browser.Await(adapter.requestDevice(browser.Object.{ requiredFeatures: features }))
+    var lost = false
+    device.lost.then(|info: browser.Value| {
+        lost = true
+    })
+    let context = canvas.getContext("webgpu")
+    canvas.width = 2560
+    canvas.height = 1440
+    context.configure(browser.Object.{ device: device, format: "bgra8unorm", alphaMode: "opaque" })
+    let source = browser.Await(env.fetch("client.wasm"))
+    let module = browser.Await(env.WebAssembly.compile(browser.Await(source.arrayBuffer())))
+    let instance = browser.Await(env.WebAssembly.instantiate(module, browser.Object.{  }))
+    let ex = instance.exports
+    let base = ex.memory.grow(13) * 65536
+    ex.scene_set_surface(canvas.width, canvas.height)
+    let player = gpu.createGPUPlayer(browser.Object.{ gpuDevice: device, gpuContext: context, gpuFormat: "bgra8unorm" })
+    let live = browser.Object.{ ex: ex, player: player, base: base, buffer: browser.New(env.Uint8Array, ex.memory.buffer, base), build: browser.Array(), copy: browser.Array(), replay: browser.Array(), cpu: browser.Array(), bytes: 0, measure: false }
+    device.pushErrorScope("validation")
+    for i in 0..60 {
+        submit(live, i)
+        if i % 3 == 2 {
+            browser.Await(device.queue.onSubmittedWorkDone())
+        }
+    }
+    let meter = timestamps(device, n)
+    live.measure = true
+    let pending = browser.Array()
+    let intervals = browser.Array()
+    let latency = browser.Array()
+    let start = env.performance.now()
+    let schedule = browser.Object.{ start: start, met: 0 }
+    var last = start
+    for i in 0..n {
+        if pending.length == 3 {
+            browser.Await(pending.shift())
+        }
+        if paced {
+            browser.Await(browser.New(env.Promise, |resolve: browser.Value| env.requestAnimationFrame(resolve)))
+            let now = env.performance.now()
+            intervals.push(now - last)
+            last = now
+        }
+        if target {
+            let wait = start + i * 1000 / 120 - env.performance.now()
+            if wait > 0 {
+                browser.Await(browser.New(env.Promise, |resolve: browser.Value| env.setTimeout(resolve, wait)))
+            }
+        }
+        let before = env.performance.now()
+        submit(live, i + 60)
+        pending.push(completed(device.queue, before, latency, schedule, i))
+    }
+    browser.Await(env.Promise.all(pending))
+    let elapsed = env.performance.now() - start
+    let result = browser.Object.{ adapter: adapter.info.architecture, width: canvas.width, height: canvas.height, frames: n, raf: paced, target: target, completionMs: stats(latency), elapsedMs: elapsed, fps: n * 1000 / elapsed, bytes: live.bytes / n, buildMs: stats(live.build), copyMs: stats(live.copy), replayMs: stats(live.replay), cpuMs: stats(live.cpu) }
+    if target {
+        result.deadlines = schedule.met
+    }
+    if paced {
+        result.intervalMs = stats(intervals)
+    }
+    if meter.set {
+        browser.Await(resolveTimes(device, meter, result))
+    }
+    let error = browser.Await(device.popErrorScope())
+    if error {
+        browser.Throw(error)
+    }
+    check(!lost, "device lost")
+    return result
+}
+
+func report(result: browser.Value) {
+    let env = browser.Global()
+    env.document.querySelector("pre").textContent = env.JSON.stringify(result, null, 2)
+    env.fieldResult = result
+}
+
+func main() {
+    run().then(report).catch(|err: browser.Value| {
+        report(browser.Object.{ error: browser.Global().String(err) })
+    })
+}
