@@ -843,35 +843,288 @@ func testUsage() -> i32 uses /io/stdout:wo, /io/stderr:wo {
     return usageNamed("test")
 }
 
-func testCommand() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+func parseTestCounts(out: []u8, passedOut: &mut usize, failedOut: &mut usize, totalOut: &mut usize) {
+    // Scan from the end for `tests=N passed=P failed=F`.
+    var lineStart = out.len
+    while lineStart > 0 {
+        var lineEnd = lineStart
+        while lineEnd > 0 && (out[lineEnd - 1] == 10 || out[lineEnd - 1] == 13) {
+            lineEnd -= 1
+        }
+        var s = lineEnd
+        while s > 0 && out[s - 1] != 10 {
+            s -= 1
+        }
+        let line = out[s..lineEnd].as_str()
+        if line.starts_with("tests=") {
+            var p = s + 6
+            var t: usize
+            while p < lineEnd && out[p] >= 48 && out[p] <= 57 {
+                t = t * 10 + ((out[p] - 48) as usize)
+                p += 1
+            }
+            while p < lineEnd && out[p] == 32 {
+                p += 1
+            }
+            var pass: usize
+            if p + 7 <= lineEnd && out[p..p + 7].as_str() == "passed=" {
+                p += 7
+                while p < lineEnd && out[p] >= 48 && out[p] <= 57 {
+                    pass = pass * 10 + ((out[p] - 48) as usize)
+                    p += 1
+                }
+            }
+            while p < lineEnd && out[p] == 32 {
+                p += 1
+            }
+            var fl: usize
+            if p + 7 <= lineEnd && out[p..p + 7].as_str() == "failed=" {
+                p += 7
+                while p < lineEnd && out[p] >= 48 && out[p] <= 57 {
+                    fl = fl * 10 + ((out[p] - 48) as usize)
+                    p += 1
+                }
+            }
+            * totalOut = t
+            * passedOut = pass
+            * failedOut = fl
+            return
+        }
+        lineStart = s
+        if lineStart > 0 {
+            lineStart -= 1
+        }
+    }
+}
+
+func runMultiTests(targets: []str, changed: bool, name: str, json: bool, listOnly: bool, requireTests: bool) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    if !discCollect(targets, listOnly || requireTests) {
+        if json {
+            print("{\"ok\":false,\"error\":")
+            tl_print_json_str(discError)
+            println("}")
+        } else {
+            eprintln("{}", discError)
+        }
+        return 2
+    }
+    if listOnly {
+        if json {
+            print("{\"packages\":[")
+            for i in 0..discPkgCount {
+                if i > 0 {
+                    print(",")
+                }
+                tl_print_json_str(discText(discPkgs[i]))
+            }
+            print("],\"skipped\":[")
+            for i in 0..discSkipCount {
+                if i > 0 {
+                    print(",")
+                }
+                tl_print_json_str(discText(discSkipped[i]))
+            }
+            println("]}")
+        } else {
+            for i in 0..discPkgCount {
+                println("{}", discText(discPkgs[i]))
+            }
+        }
+        if requireTests && discPkgCount == 0 {
+            eprintln("kuda test: no testable packages found")
+            return 2
+        }
+        return 0
+    }
+    var exeBuf: [4096]u8
+    let selfBin = os.self_exe(exeBuf[..])
+    if selfBin == "" {
+        eprintln("kuda test: cannot determine compiler executable path")
+        return 2
+    }
+    var pkgPassed: usize
+    var pkgFailed: usize
+    var pkgSkipped: usize
+    var pkgCompileFailed: usize
+    var totalTests: usize
+    var totalPassed: usize
+    var totalFailed: usize
+    if json {
+        print("{\"packages\":[")
+    }
+    for i in 0..discPkgCount {
+        let pkgPath = discText(discPkgs[i])
+        let safeTarget = if pkgPath.starts_with("-") {
+            join("./", pkgPath, "")
+        } else {
+            pkgPath
+        }
+        var args: [7]str
+        var argc: usize
+        args[argc] = "test"
+        argc += 1
+        if changed {
+            args[argc] = "--changed"
+            argc += 1
+        }
+        if name != "" {
+            args[argc] = "--fn"
+            argc += 1
+            args[argc] = name
+            argc += 1
+        }
+        args[argc] = "--"
+        argc += 1
+        args[argc] = safeTarget
+        argc += 1
+        var out: [262144]u8
+        var outLen: usize
+        let t0 = clock.mono_ns()
+        let rc = proc.run(selfBin, args[0..argc], b"", out[..], &mut outLen, 300000)
+        let elapsedMs = (clock.mono_ns() - t0) / 1000000u64
+        var pTotal: usize
+        var pPass: usize
+        var pFail: usize
+        let outText = out[0..outLen].as_str()
+        parseTestCounts(out[0..outLen], &mut pPass, &mut pFail, &mut pTotal)
+        totalTests += pTotal
+        totalPassed += pPass
+        totalFailed += pFail
+        var code = if rc.err != 0 {
+            2i32
+        } else {
+            rc.val
+        }
+        var status = "PASS"
+        // With --fn in multi-package mode, anchor kuda test's exact selection miss
+        // diagnostic to line start so KD2002 compile errors or user text cannot trigger SKIP.
+        let fnMiss = outText.starts_with("kuda test: no function ") || str.contains(outText, "\nkuda test: no function ")
+        if code == 2 && name != "" && fnMiss {
+            status = "SKIP"
+            pkgSkipped += 1
+            code = 0
+        } else if code == 0 {
+            pkgPassed += 1
+        } else if code == 1 {
+            status = "FAIL"
+            pkgFailed += 1
+        } else {
+            status = "FAIL"
+            pkgCompileFailed += 1
+        }
+        if json {
+            if i > 0 {
+                print(",")
+            }
+            print("{\"package\":")
+            tl_print_json_str(pkgPath)
+            print(",\"status\":\"{}\",\"exit_code\":{},\"tests\":{},\"passed\":{},\"failed\":{},\"duration_ms\":{}}", status, code, pTotal, pPass, pFail, elapsedMs)
+        } else {
+            println("{}  {}  {} tests  {} ms", status, pkgPath, pTotal, elapsedMs)
+            if code != 0 && outLen > 0 {
+                eprint("{}", outText)
+            }
+        }
+    }
+    if !json {
+        for i in 0..discSkipCount {
+            println("SKIP  {}  nested kuda.toml", discText(discSkipped[i]))
+        }
+    } else {
+        for i in 0..discSkipCount {
+            if discPkgCount > 0 || i > 0 {
+                print(",")
+            }
+            print("{\"package\":")
+            tl_print_json_str(discText(discSkipped[i]))
+            print(",\"status\":\"SKIP\",\"reason\":\"nested kuda.toml\"}")
+        }
+        println("],\"summary\":{\"packages\":{},\"passed\":{},\"failed\":{},\"skipped\":{},\"tests\":{},\"tests_passed\":{},\"tests_failed\":{}}}", discPkgCount + discSkipCount, pkgPassed, pkgFailed + pkgCompileFailed, discSkipCount + pkgSkipped, totalTests, totalPassed, totalFailed)
+    }
+    if !json {
+        println("packages={} passed={} failed={} skipped={}", discPkgCount + discSkipCount, pkgPassed, pkgFailed + pkgCompileFailed, discSkipCount + pkgSkipped)
+        println("tests={} passed={} failed={}", totalTests, totalPassed, totalFailed)
+    }
+    if pkgCompileFailed != 0 {
+        return 2
+    }
+    if pkgFailed != 0 {
+        return 1
+    }
+    if name != "" && pkgPassed == 0 {
+        eprintln("kuda test: no function {} in selected packages", name)
+        return 2
+    }
+    if requireTests && totalTests == 0 {
+        eprintln("kuda test: no runnable tests found")
+        return 2
+    }
+    return 0
+}
+
+func testCommand() -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
-    if argc > 2 && (os.argv(2) == "--list" || os.argv(2) == "--emit-harness") {
+    if argc > 2 && os.argv(2) == "--emit-harness" {
         return libraryCommand(commandNamed("test"))
     }
     var name = ""
-    var path = ""
     var changed = false
+    var json = false
+    var listOnly = false
+    var requireTests = false
+    var targets: [128]str
+    var targetCount: usize
+    var hasRecursive = false
+    var afterSep = false
     var i: usize = 2
     while i < argc {
         let option = os.argv(i)
         i += 1
-        if option == "--changed" {
+        if !afterSep && option == "--" {
+            afterSep = true
+            continue
+        }
+        if !afterSep && option == "--changed" {
             changed = true
-        } else if option == "--fn" {
+        } else if !afterSep && option == "--json" {
+            json = true
+        } else if !afterSep && option == "--list" {
+            listOnly = true
+        } else if !afterSep && option == "--require-tests" {
+            requireTests = true
+        } else if !afterSep && option == "--fn" {
+            if i >= argc {
+                return testUsage()
+            }
             name = os.argv(i)
             i += 1
             if name == "" || name.starts_with("-") {
                 return testUsage()
             }
-        } else if option == "" || option.starts_with("-") || path != "" {
+        } else if option == "" || (!afterSep && option.starts_with("-")) {
             return testUsage()
         } else {
-            path = option
+            if option == "..." || suffix(option, "/...") {
+                hasRecursive = true
+            }
+            if targetCount >= targets.len {
+                eprintln("kuda test: too many target paths")
+                return 2
+            }
+            targets[targetCount] = option
+            targetCount += 1
         }
     }
-    if path == "" {
+    if targetCount == 0 {
         return testUsage()
     }
+    if listOnly && targetCount == 1 && !hasRecursive && !json && !changed && name == "" && !requireTests {
+        return libraryCommand(commandNamed("test"))
+    }
+    if hasRecursive || targetCount > 1 || json || listOnly {
+        return runMultiTests(targets[0..targetCount], changed, name, json, listOnly, requireTests)
+    }
+    var path = targets[0]
     if !fs.exists(path) {
         eprintln("kuda test: {} does not exist", path)
         return 2
@@ -887,5 +1140,9 @@ func testCommand() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stdin:ro, /io/st
     }
     emitAssets()
     compile()
+    if requireTests && testCount == 0 {
+        eprintln("kuda test: no runnable tests found in {}", path)
+        return 2
+    }
     return runTests(path, changed, name)
 }

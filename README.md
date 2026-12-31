@@ -184,6 +184,7 @@ Learn:
 
 - [Why Kuda](docs/WHY_KUDA.md): what the language is for, with a sample for each claim.
 - [Idiomatic Kuda](docs/IDIOMATIC_KUDA.md): how to write code that reads well. `kuda idioms` prints it.
+- [Kuda Style Guide](docs/KUDA_STYLE_GUIDE.md): package layout, testing, verification, capabilities, and release checks. `kuda style` prints it.
 - [Packages and the standard library](docs/PACKAGES_AND_STDLIB.md): projects, imports and dependencies.
 - [Platforms and concurrency](docs/MULTIPLATFORM_AND_CONCURRENCY.md): cross-builds, `par` and channels.
 - [Web pages and 3D graphics](docs/WEB_AND_GFX3D.md) and [Kuda markup](docs/KUDA_MARKUP.md).

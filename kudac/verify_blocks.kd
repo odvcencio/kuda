@@ -27,6 +27,8 @@ struct BlockValue {
     limit: u64,
     left: usize,
     right: usize,
+    signed: bool,
+    lit: bool,
 }
 
 struct BlockBinding {
@@ -41,6 +43,7 @@ struct BlockResult {
     reason: str,
     proved: usize,
     arity: usize,
+    signed_mask: u8,
 }
 
 var vb_inputs: [4096]u64
@@ -90,6 +93,20 @@ var vb_rfork: u32
 var vb_unit: u32
 
 var vb_bytes: u32
+
+var vb_signed_mask: u8
+
+var vb_assume_id: [16]usize
+
+var vb_assume_lo: [16]u64
+
+var vb_assume_hi: [16]u64
+
+var vb_assume_signed: [16]bool
+
+var vb_assume_n: usize
+
+var vb_in_general_guard: bool
 
 func vb_stop(n: u32, reason: str, failed: bool) -> usize {
     if vb_reason == "" {
@@ -152,6 +169,346 @@ func vb_limit(name: str) -> u64 {
     return 0
 }
 
+func vb_signed_limit(name: str) -> u64 {
+    if name == "i8" {
+        return 127
+    }
+    if name == "i16" {
+        return 32767
+    }
+    if name == "i32" {
+        return 2147483647
+    }
+    if name == "i64" || name == "isize" {
+        return 9223372036854775807
+    }
+    return 0
+}
+
+func vb_signed_min(limit: u64) -> i64 {
+    return (0i64 - (limit as i64)) - 1i64
+}
+
+func vb_signed_fixed(value: i64, limit: u64) -> usize {
+    let bits = value as u64
+    return vb_new(BlockValue.{ kind: VBNumber, low: bits, high: bits, limit: limit, signed: true })
+}
+
+func vb_effective(id: usize) -> BlockValue {
+    var v = vb_terms[id]
+    if !vb_numeric(id) {
+        return v
+    }
+    for i in 0..vb_assume_n {
+        if !vb_same(id, vb_assume_id[i]) {
+            continue
+        }
+        if v.signed {
+            if !vb_assume_signed[i] {
+                continue
+            }
+            if (vb_assume_lo[i] as i64) > (v.low as i64) {
+                v.low = vb_assume_lo[i]
+            }
+            if (vb_assume_hi[i] as i64) < (v.high as i64) {
+                v.high = vb_assume_hi[i]
+            }
+        } else if !vb_assume_signed[i] {
+            if vb_assume_lo[i] > v.low {
+                v.low = vb_assume_lo[i]
+            }
+            if vb_assume_hi[i] < v.high {
+                v.high = vb_assume_hi[i]
+            }
+        }
+    }
+    return v
+}
+
+func vb_assume_push(id: usize, lo: u64, hi: u64, signed: bool) -> bool {
+    let cur = vb_effective(id)
+    if cur.signed != signed {
+        return true
+    }
+    var nlo = lo
+    var nhi = hi
+    if signed {
+        if (cur.low as i64) > (nlo as i64) {
+            nlo = cur.low
+        }
+        if (cur.high as i64) < (nhi as i64) {
+            nhi = cur.high
+        }
+        if (nlo as i64) > (nhi as i64) {
+            return false
+        }
+    } else {
+        if cur.low > nlo {
+            nlo = cur.low
+        }
+        if cur.high < nhi {
+            nhi = cur.high
+        }
+        if nlo > nhi {
+            return false
+        }
+    }
+    if vb_assume_n < vb_assume_id.len {
+        vb_assume_id[vb_assume_n] = id
+        vb_assume_lo[vb_assume_n] = nlo
+        vb_assume_hi[vb_assume_n] = nhi
+        vb_assume_signed[vb_assume_n] = signed
+        vb_assume_n += 1
+    }
+    return true
+}
+
+func vb_assume_formula(id: usize, truth: bool, depth: usize) -> bool {
+    if id == 0 || depth > 32 || vb_budget == 0 {
+        return true
+    }
+    vb_budget -= 1
+    let x = vb_terms[id]
+    if x.kind == VBBool {
+        return (x.low != 0) == truth
+    }
+    if x.kind == VBNot {
+        return vb_assume_formula(x.left, !truth, depth + 1)
+    }
+    if (x.kind == VBAnd && truth) || (x.kind == VBOr && !truth) {
+        return vb_assume_formula(x.left, truth, depth + 1) && vb_assume_formula(x.right, truth, depth + 1)
+    }
+    if x.kind == VBLe || x.kind == VBLt {
+        let isStrict = (x.kind == VBLt && truth) || (x.kind == VBLe && !truth)
+        var lhs = x.left
+        var rhs = x.right
+        if !truth {
+            lhs = x.right
+            rhs = x.left
+        }
+        let lv = vb_effective(lhs)
+        let rv = vb_effective(rhs)
+        if !vb_numeric(lhs) || !vb_numeric(rhs) || lv.signed != rv.signed {
+            return true
+        }
+        if lv.signed {
+            let minLim = vb_signed_min(lv.limit)
+            let maxLim = lv.limit as i64
+            if rv.low == rv.high {
+                var hi = rv.low as i64
+                if isStrict {
+                    if hi <= minLim {
+                        return false
+                    }
+                    hi -= 1
+                }
+                return vb_assume_push(lhs, minLim as u64, hi as u64, true)
+            }
+            if lv.low == lv.high {
+                var lo = lv.low as i64
+                if isStrict {
+                    if lo >= maxLim {
+                        return false
+                    }
+                    lo += 1
+                }
+                return vb_assume_push(rhs, lo as u64, maxLim as u64, true)
+            }
+        } else {
+            if rv.low == rv.high {
+                var hi = rv.low
+                if isStrict {
+                    if hi == 0 {
+                        return false
+                    }
+                    hi -= 1
+                }
+                return vb_assume_push(lhs, 0, hi, false)
+            }
+            if lv.low == lv.high {
+                var lo = lv.low
+                if isStrict {
+                    if lo == VBMax {
+                        return false
+                    }
+                    lo += 1
+                }
+                return vb_assume_push(rhs, lo, lv.limit, false)
+            }
+        }
+    }
+    return true
+}
+
+func vb_checked_mul_i64(u: i64, v: i64, minLim: i64, maxLim: i64, ok: &mut bool) -> i64 {
+    if u == 0 || v == 0 {
+        return 0
+    }
+    let i64Min: i64 = (0i64 - 9223372036854775807i64) - 1i64
+    if u == i64Min || v == i64Min {
+        // Any non-zero factor times i64::MIN except 1 overflows signed i64.
+        if (u == i64Min && v == 1) || (v == i64Min && u == 1) {
+            if i64Min < minLim {
+                *ok = false
+                return 0
+            }
+            return i64Min
+        }
+        * ok = false
+        return 0
+    }
+    var prod: i64
+    if u > 0 {
+        if v > 0 {
+            if u > maxLim / v {
+                *ok = false
+                return 0
+            }
+        } else {
+            if v < minLim / u {
+                *ok = false
+                return 0
+            }
+        }
+    } else {
+        if v > 0 {
+            if u < minLim / v {
+                *ok = false
+                return 0
+            }
+        } else {
+            if v == -1 {
+                if u < (0i64 - maxLim) {
+                    *ok = false
+                    return 0
+                }
+            } else if u < maxLim / v {
+                *ok = false
+                return 0
+            }
+        }
+    }
+    prod = u * v
+    if prod < minLim || prod > maxLim {
+        *ok = false
+        return 0
+    }
+    return prod
+}
+
+func vb_signed_arith(op: str, a: usize, b: usize) -> usize {
+    let x = vb_effective(a)
+    let y = vb_effective(b)
+    let limit = min(x.limit, y.limit)
+    let minLim = vb_signed_min(limit)
+    let maxLim = limit as i64
+    let aLo = x.low as i64
+    let aHi = x.high as i64
+    let bLo = y.low as i64
+    let bHi = y.high as i64
+    if aLo < minLim || aHi > maxLim || bLo < minLim || bHi > maxLim || aLo > aHi || bLo > bHi {
+        return 0
+    }
+    if op == "+" {
+        if (bLo < 0 && aLo < minLim - bLo) || (bLo > 0 && aLo > maxLim - bLo) {
+            return 0
+        }
+        if (bHi > 0 && aHi > maxLim - bHi) || (bHi < 0 && aHi < minLim - bHi) {
+            return 0
+        }
+        return vb_new(BlockValue.{ kind: VBAdd, low: (aLo + bLo) as u64, high: (aHi + bHi) as u64, limit: limit, left: a, right: b, signed: true })
+    }
+    if op == "-" {
+        if vb_same(a, b) {
+            return vb_signed_fixed(0, limit)
+        }
+        if (bHi > 0 && aLo < minLim + bHi) || (bHi < 0 && aLo > maxLim + bHi) {
+            return 0
+        }
+        if (bLo < 0 && aHi > maxLim + bLo) || (bLo > 0 && aHi < minLim + bLo) {
+            return 0
+        }
+        return vb_new(BlockValue.{ kind: VBSub, low: (aLo - bHi) as u64, high: (aHi - bLo) as u64, limit: limit, left: a, right: b, signed: true })
+    }
+    if op == "*" {
+        var ok = true
+        let p1 = vb_checked_mul_i64(aLo, bLo, minLim, maxLim, &mut ok)
+        let p2 = vb_checked_mul_i64(aLo, bHi, minLim, maxLim, &mut ok)
+        let p3 = vb_checked_mul_i64(aHi, bLo, minLim, maxLim, &mut ok)
+        let p4 = vb_checked_mul_i64(aHi, bHi, minLim, maxLim, &mut ok)
+        if !ok {
+            return 0
+        }
+        var lo = p1
+        var hi = p1
+        if p2 < lo {
+            lo = p2
+        }
+        if p3 < lo {
+            lo = p3
+        }
+        if p4 < lo {
+            lo = p4
+        }
+        if p2 > hi {
+            hi = p2
+        }
+        if p3 > hi {
+            hi = p3
+        }
+        if p4 > hi {
+            hi = p4
+        }
+        return vb_new(BlockValue.{ kind: VBProduct, low: lo as u64, high: hi as u64, limit: limit, left: a, right: b, signed: true })
+    }
+    if op == "==" || op == "!=" {
+        if vb_same(a, b) {
+            return vb_bool(op == "==")
+        }
+        if aHi < bLo || bHi < aLo {
+            return vb_bool(op == "!=")
+        }
+        let ab = vb_logic(VBLe, a, b)
+        let ba = vb_logic(VBLe, b, a)
+        let same = vb_logic(VBAnd, ab, ba)
+        if op == "!=" {
+            return vb_logic(VBNot, same, 0)
+        }
+        return same
+    }
+    if op != ">" && op != ">=" && op != "<" && op != "<=" {
+        return 0
+    }
+    var lhs = a
+    var rhs = b
+    var lv = x
+    var rv = y
+    if op == ">" || op == ">=" {
+        lhs = b
+        rhs = a
+        lv = y
+        rv = x
+    }
+    let strict = op == ">" || op == "<"
+    let lLo = lv.low as i64
+    let lHi = lv.high as i64
+    let rLo = rv.low as i64
+    let rHi = rv.high as i64
+    if lHi < rLo || (!strict && (lHi == rLo || vb_same(lhs, rhs))) {
+        return vb_bool(true)
+    }
+    if rHi < lLo || (strict && (rHi == lLo || vb_same(lhs, rhs))) {
+        return vb_bool(false)
+    }
+    if vb_guard_left != 0 && (!strict || vb_guard_strict) && vb_same(lhs, vb_guard_left) && vb_same(rhs, vb_guard_right) {
+        return vb_bool(true)
+    }
+    if strict {
+        return vb_logic(VBLt, lhs, rhs)
+    }
+    return vb_logic(VBLe, lhs, rhs)
+}
+
 func vb_lookup(name: str) -> usize {
     for i in 0..vb_bound {
         if vb_names[i].name == name {
@@ -173,13 +530,21 @@ func vb_bind(name: str, id: usize, writable: bool) -> bool {
 // A widening conversion preserves the value and can raise the limit of
 // arithmetic performed later. Track the original term for comparisons.
 func vb_widen(id: usize, limit: u64) -> usize {
-    if !vb_numeric(id) || limit == 0 || vb_terms[id].high > limit {
+    if !vb_numeric(id) || limit == 0 {
         return 0
     }
-    if vb_terms[id].limit == limit {
+    let cur = vb_terms[id]
+    if cur.signed {
+        if (cur.low as i64) < vb_signed_min(limit) || (cur.high as i64) > (limit as i64) {
+            return 0
+        }
+    } else if cur.high > limit {
+        return 0
+    }
+    if cur.limit == limit {
         return id
     }
-    var value = vb_terms[id]
+    var value = cur
     value.limit = limit
     if value.kind == VBNumber {
         if value.left == 0 {
@@ -195,7 +560,7 @@ func vb_same(a: usize, b: usize) -> bool {
     }
     let x = vb_terms[a]
     let y = vb_terms[b]
-    if x.low == x.high && y.low == y.high && x.low == y.low {
+    if x.signed == y.signed && x.low == x.high && y.low == y.high && x.low == y.low {
         return true
     }
     if x.kind != VBNumber || y.kind != VBNumber {
@@ -284,8 +649,40 @@ func vb_arithmetic(op: str, a: usize, b: usize) -> usize {
     if !vb_numeric(a) || !vb_numeric(b) {
         return 0
     }
-    let x = vb_terms[a]
-    let y = vb_terms[b]
+    let rx = vb_effective(a)
+    let ry = vb_effective(b)
+    if rx.signed || ry.signed {
+        // When an unsuffixed nonnegative literal meets an explicitly unsigned operand,
+        // promote the literal to the unsigned domain instead of failing or flipping signedness.
+        if rx.lit && !ry.signed && (rx.low as i64) >= 0 && rx.low <= ry.limit {
+            let ua = vb_widen(vb_fixed(VBNumber, rx.low), ry.limit)
+            return vb_arithmetic(op, ua, b)
+        }
+        if ry.lit && !rx.signed && (ry.low as i64) >= 0 && ry.low <= rx.limit {
+            let ub = vb_widen(vb_fixed(VBNumber, ry.low), rx.limit)
+            return vb_arithmetic(op, a, ub)
+        }
+        var sa = a
+        var sb = b
+        if !rx.signed {
+            if rx.kind == VBNumber && rx.low == rx.high && rx.low <= ry.limit {
+                sa = vb_signed_fixed(rx.low as i64, ry.limit)
+            } else {
+                return 0
+            }
+        }
+        if !ry.signed {
+            if ry.kind == VBNumber && ry.low == ry.high && ry.low <= rx.limit {
+                sb = vb_signed_fixed(ry.low as i64, rx.limit)
+            } else {
+                return 0
+            }
+        }
+        // If both operands are unsuffixed literals, keep signed i64 width so overflow is caught.
+        return vb_signed_arith(op, sa, sb)
+    }
+    let x = rx
+    let y = ry
     let limit = min(x.limit, y.limit)
     if x.high > limit || y.high > limit {
         return 0
@@ -884,7 +1281,7 @@ func vb_call(src: []u8, n: u32, tried: bool, depth: usize) -> usize {
                 return vb_stop(a, "unproved_condition", false)
             }
         } else if vb_terms[test].low == 0 {
-            return vb_stop(a, "false_invariant", vb_guard_left == 0 || vb_replay)
+            return vb_stop(a, "false_invariant", (vb_guard_left == 0 && !vb_in_general_guard) || vb_replay)
         }
         vb_good += 1
         return vb_fixed(VBEffect, 0)
@@ -967,16 +1364,26 @@ func vb_expr(src: []u8, n: u32, depth: usize) -> usize {
     }
     if kind == g_vs_int_lit {
         let text = fl_text(src, n)
-        // Signed arithmetic needs separate promotion and overflow rules.
-        if text.contains("i") && !text.ends_with("usize") {
-            return 0
-        }
+        let isSignedLit = text.contains("i") && !text.ends_with("usize")
         let v = vf_literal(src, n)
         if v.is_none() {
             return 0
         }
-        let number = vb_fixed(VBNumber, v ?? 0u64)
+        let rawVal = v ?? 0u64
+        if isSignedLit {
+            for i in 0..text.len {
+                if text[i] == 105 {
+                    let lim = vb_signed_limit(text.bytes()[i..].as_str())
+                    if lim == 0 || rawVal > lim {
+                        return 0
+                    }
+                    return vb_signed_fixed(rawVal as i64, lim)
+                }
+            }
+            return 0
+        }
         if text.contains("u") {
+            let number = vb_fixed(VBNumber, rawVal)
             for i in 0..text.len {
                 if text[i] == 117 {
                     return vb_widen(number, vb_limit(text.bytes()[i..].as_str()))
@@ -984,7 +1391,11 @@ func vb_expr(src: []u8, n: u32, depth: usize) -> usize {
             }
             return 0
         }
-        return number
+        // Unconstrained integer literals have type i64 per docs/SPEC.md.
+        if rawVal <= 9223372036854775807u64 {
+            return vb_new(BlockValue.{ kind: VBNumber, low: rawVal, high: rawVal, limit: 9223372036854775807u64, signed: true, lit: true })
+        }
+        return vb_fixed(VBNumber, rawVal)
     }
     if kind == vb_unit {
         return vb_duration(fl_text(src, n))
@@ -1000,7 +1411,73 @@ func vb_expr(src: []u8, n: u32, depth: usize) -> usize {
     }
     if kind == g_vs_cast_expr {
         let x = vb_expr(src, first, depth + 1)
-        return vb_widen(x, vb_limit(fl_text(src, last)))
+        let target = fl_text(src, last)
+        if x != 0 && vb_terms[x].lit && (vb_terms[x].low as i64) >= 0 {
+            let ulim = vb_limit(target)
+            if ulim != 0 && vb_terms[x].low <= ulim {
+                return vb_widen(vb_fixed(VBNumber, vb_terms[x].low), ulim)
+            }
+        }
+        if x != 0 && vb_terms[x].signed {
+            let widened = vb_widen(x, vb_signed_limit(target))
+            if widened != 0 && vb_terms[widened].lit {
+                var fixed = vb_terms[widened]
+                fixed.lit = false
+                return vb_new(fixed)
+            }
+            return widened
+        }
+        return vb_widen(x, vb_limit(target))
+    }
+    if kind == g_vs_unary_expr && fl_text(src, first) == "-" {
+        if fl_sym(last) == g_vs_int_lit {
+            let text = fl_text(src, last)
+            let v = vf_literal(src, last)
+            if v.is_none() {
+                return 0
+            }
+            let mag = v ?? 0u64
+            let maxI64U: u64 = 9223372036854775807u64
+            let minI64Mag: u64 = 9223372036854775808u64
+            var lim = maxI64U
+            if text.contains("i") && !text.ends_with("isize") {
+                for i in 0..text.len {
+                    if text[i] == 105 {
+                        lim = vb_signed_limit(text.bytes()[i..].as_str())
+                        break
+                    }
+                }
+            } else if text.contains("u") {
+                return 0
+            }
+            if lim == 0 {
+                return 0
+            }
+            let maxNegMag = lim + 1u64
+            if mag > maxNegMag {
+                return 0
+            }
+            if mag == minI64Mag {
+                let i64Min: i64 = (0i64 - 9223372036854775807i64) - 1i64
+                return vb_signed_fixed(i64Min, lim)
+            }
+            return vb_signed_fixed(0i64 - (mag as i64), lim)
+        }
+        let arg = vb_expr(src, last, depth + 1)
+        if arg == 0 || !vb_numeric(arg) {
+            return 0
+        }
+        let av = vb_effective(arg)
+        if !av.signed {
+            return 0
+        }
+        let minLim = vb_signed_min(av.limit)
+        let aLo = av.low as i64
+        let aHi = av.high as i64
+        if aLo <= minLim {
+            return 0
+        }
+        return vb_new(BlockValue.{ kind: VBNumber, low: (0i64 - aHi) as u64, high: (0i64 - aLo) as u64, limit: av.limit, signed: true })
     }
     if kind == g_vs_unary_expr && fl_text(src, first) == "!" {
         let arg = vb_expr(src, last, depth + 1)
@@ -1028,16 +1505,33 @@ func vb_expr(src: []u8, n: u32, depth: usize) -> usize {
             }
             // A symbolic short-circuit must not execute conditional effects.
             let saved = vb_pure
+            let savedAssume = vb_assume_n
             if !known {
                 vb_pure = true
+                let feasible = vb_assume_formula(left, op == "&&", 0)
+                if !feasible {
+                    vb_pure = saved
+                    vb_assume_n = savedAssume
+                    return vb_bool(op == "||")
+                }
             }
             let second = vb_expr(src, last, depth + 1)
             vb_pure = saved
+            vb_assume_n = savedAssume
             if !vb_formula(second) {
                 return 0
             }
             if known {
                 return second
+            }
+            if vb_terms[second].kind == VBBool {
+                if op == "||" && vb_terms[second].low == 1 {
+                    return vb_bool(true)
+                }
+                if op == "&&" && vb_terms[second].low == 0 {
+                    return vb_bool(false)
+                }
+                return left
             }
             if op == "&&" {
                 return vb_logic(VBAnd, left, second)
@@ -1124,70 +1618,152 @@ func vb_guard(src: []u8, body: u32, x: usize, y: usize, strict: bool) -> bool {
 func vb_if(src: []u8, n: u32) -> bool {
     let cond = lw_next[lw_first[n]]
     let body = lw_next[cond]
-    if fl_sym(cond) != fl_binary || fl_sym(body) != g_sym_block {
+    if fl_sym(body) != g_sym_block {
         return false
     }
     let stmt = lw_next[lw_first[body]]
     if lw_next[stmt] != lw_last[body] {
         return false
     }
-    let a = lw_first[cond]
-    let b = lw_last[cond]
-    let op = fl_text(src, lw_next[a])
-    if !lw_is_ident_sym(fl_sym(a)) || !lw_is_ident_sym(fl_sym(b)) {
-        return false
-    }
-    let left = vb_lookup(fl_text(src, a))
-    let right = vb_lookup(fl_text(src, b))
-    if left == vb_bound || right == vb_bound {
-        return false
-    }
-    let x = vb_names[left].value
-    let y = vb_names[right].value
-    if !vb_numeric(x) || !vb_numeric(y) {
-        return false
-    }
-    if op == "<" && fl_sym(stmt) == fl_expr_stmt {
-        let taken = vb_terms[x].low < vb_terms[y].low
-        if !vb_replay || taken {
-            if !vb_guard(src, body, x, y, true) {
-                return false
-            }
-            if vb_replay {
-                return true
-            }
-        }
-        if body == lw_last[n] {
-            return true
-        }
-        let other = lw_next[body]
-        if fl_text(src, other) != "else" || lw_next[other] != lw_last[n] {
+    // Preserve clamp recognition for `if a > b { a = b }`.
+    if fl_sym(stmt) == g_vs_assign_stmt {
+        if body != lw_last[n] || fl_sym(cond) != fl_binary {
             return false
         }
-        return vb_guard(src, lw_last[n], y, x, false)
+        let a = lw_first[cond]
+        let b = lw_last[cond]
+        let op = fl_text(src, lw_next[a])
+        if op != ">" || !lw_is_ident_sym(fl_sym(a)) || !lw_is_ident_sym(fl_sym(b)) {
+            return false
+        }
+        let left = vb_lookup(fl_text(src, a))
+        let right = vb_lookup(fl_text(src, b))
+        if left == vb_bound || right == vb_bound || !vb_names[left].writable {
+            return false
+        }
+        let x = vb_names[left].value
+        let y = vb_names[right].value
+        if !vb_numeric(x) || !vb_numeric(y) {
+            return false
+        }
+        let lhs = lw_first[stmt]
+        let eq = lw_next[lhs]
+        let rhs = lw_next[eq]
+        if fl_text(src, lhs) != fl_text(src, a) || fl_text(src, eq) != "=" || fl_text(src, rhs) != fl_text(src, b) {
+            return false
+        }
+        let l = vb_terms[x]
+        let r = vb_terms[y]
+        if l.limit != r.limit || l.signed != r.signed {
+            return false
+        }
+        var lo = min(l.low, r.low)
+        var hi = min(l.high, r.high)
+        if l.signed {
+            if (r.low as i64) < (l.low as i64) {
+                lo = r.low
+            } else {
+                lo = l.low
+            }
+            if (r.high as i64) < (l.high as i64) {
+                hi = r.high
+            } else {
+                hi = l.high
+            }
+        }
+        let result = vb_new(BlockValue.{ kind: VBMin, low: lo, high: hi, limit: l.limit, left: x, right: y, signed: l.signed })
+        if result == 0 {
+            return false
+        }
+        vb_names[left].value = result
+        return true
     }
-    if body != lw_last[n] {
+    if fl_sym(stmt) != fl_expr_stmt {
         return false
     }
-    if op != ">" || fl_sym(stmt) != g_vs_assign_stmt || !vb_names[left].writable {
+    // Check if this is a simple `ident < ident` guard (keeps existing vb_guard_left/right path).
+    if fl_sym(cond) == fl_binary {
+        let a = lw_first[cond]
+        let b = lw_last[cond]
+        let op = fl_text(src, lw_next[a])
+        if op == "<" && lw_is_ident_sym(fl_sym(a)) && lw_is_ident_sym(fl_sym(b)) {
+            let left = vb_lookup(fl_text(src, a))
+            let right = vb_lookup(fl_text(src, b))
+            if left != vb_bound && right != vb_bound {
+                let x = vb_names[left].value
+                let y = vb_names[right].value
+                if vb_numeric(x) && vb_numeric(y) && vb_terms[x].signed == vb_terms[y].signed {
+                    let taken = if vb_terms[x].signed {
+                        (vb_terms[x].low as i64) < (vb_terms[y].low as i64)
+                    } else {
+                        vb_terms[x].low < vb_terms[y].low
+                    }
+                    if !vb_replay || taken {
+                        if !vb_guard(src, body, x, y, true) {
+                            return false
+                        }
+                        if vb_replay {
+                            return true
+                        }
+                    }
+                    if body == lw_last[n] {
+                        return true
+                    }
+                    let other = lw_next[body]
+                    if fl_text(src, other) != "else" || lw_next[other] != lw_last[n] {
+                        return false
+                    }
+                    return vb_guard(src, lw_last[n], y, x, false)
+                }
+            }
+        }
+    }
+    // General guarded invariant: propagate bounds from `cond` into then/else arms.
+    let condId = vb_expr(src, cond, 0)
+    if condId == 0 || !vb_formula(condId) {
         return false
     }
-    let lhs = lw_first[stmt]
-    let eq = lw_next[lhs]
-    let rhs = lw_next[eq]
-    if fl_text(src, lhs) != fl_text(src, a) || fl_text(src, eq) != "=" || fl_text(src, rhs) != fl_text(src, b) {
+    let known = vb_terms[condId].kind == VBBool
+    let knownTrue = known && vb_terms[condId].low != 0
+    if !known || knownTrue {
+        let saved = vb_assume_n
+        let savedGeneral = vb_in_general_guard
+        let feasible = known || vb_assume_formula(condId, true, 0)
+        if feasible {
+            vb_in_general_guard = !knownTrue
+            let ok = vb_guard(src, body, 0, 0, false)
+            vb_in_general_guard = savedGeneral
+            vb_assume_n = saved
+            if !ok {
+                return false
+            }
+        } else {
+            vb_assume_n = saved
+        }
+        if vb_replay && knownTrue {
+            return true
+        }
+    }
+    if body == lw_last[n] {
+        return true
+    }
+    let other = lw_next[body]
+    if fl_text(src, other) != "else" || lw_next[other] != lw_last[n] {
         return false
     }
-    let l = vb_terms[x]
-    let r = vb_terms[y]
-    if l.limit != r.limit {
-        return false
+    if !known || !knownTrue {
+        let saved = vb_assume_n
+        let savedGeneral = vb_in_general_guard
+        let feasible = known || vb_assume_formula(condId, false, 0)
+        if feasible {
+            vb_in_general_guard = !known
+            let ok = vb_guard(src, lw_last[n], 0, 0, false)
+            vb_in_general_guard = savedGeneral
+            vb_assume_n = saved
+            return ok
+        }
+        vb_assume_n = saved
     }
-    let result = vb_new(BlockValue.{ kind: VBMin, low: min(l.low, r.low), high: min(l.high, r.high), limit: l.limit, left: x, right: y })
-    if result == 0 {
-        return false
-    }
-    vb_names[left].value = result
     return true
 }
 
@@ -1220,8 +1796,29 @@ func vb_statement(src: []u8, n: u32) -> bool {
                     return false
                 }
             } else {
-                id = vb_widen(id, vb_limit(typeName))
+                let ulim = vb_limit(typeName)
+                if ulim != 0 {
+                    if vb_terms[id].lit && (vb_terms[id].low as i64) >= 0 && vb_terms[id].low <= ulim {
+                        id = vb_widen(vb_fixed(VBNumber, vb_terms[id].low), ulim)
+                    } else if !vb_terms[id].signed {
+                        id = vb_widen(id, ulim)
+                    } else {
+                        return false
+                    }
+                } else {
+                    let slim = vb_signed_limit(typeName)
+                    if slim != 0 && vb_terms[id].signed {
+                        id = vb_widen(id, slim)
+                    } else {
+                        return false
+                    }
+                }
             }
+        }
+        if vb_terms[id].lit {
+            var fixed = vb_terms[id]
+            fixed.lit = false
+            id = vb_new(fixed)
         }
         return vb_bind(fl_text(src, name), id, kind == g_vs_var_stmt)
     }
@@ -1273,6 +1870,9 @@ func vb_evaluate(src: []u8, n: u32, concrete: bool) {
     vb_good = 0
     vb_guard_left = 0
     vb_guard_right = 0
+    vb_in_general_guard = false
+    vb_assume_n = 0
+    vb_signed_mask = 0
     vb_reason = ""
     vb_site = lw_start[n]
     vb_false = false
@@ -1286,19 +1886,32 @@ func vb_evaluate(src: []u8, n: u32, concrete: bool) {
     while p != 0 {
         if fl_sym(p) == g_vs_param {
             let ty = fl_text(src, lw_last[p])
+            var signedParam = false
             var limit = vb_limit(ty)
+            if limit == 0 {
+                limit = vb_signed_limit(ty)
+                if limit != 0 {
+                    signedParam = true
+                }
+            }
             if ty == "bool" {
                 limit = 1
             }
             var low: u64
             var high = limit
+            if signedParam {
+                low = vb_signed_min(limit) as u64
+                if vb_parameters < 8 {
+                    vb_signed_mask |= (1u8 << (vb_parameters as u8))
+                }
+            }
             if concrete {
                 low = vb_sample[vb_parameters]
                 high = low
             }
             // Encode a Boolean input as a private 0..1 order variable.
             // Only the predicate is visible in the source-level scope.
-            var arg = vb_new(BlockValue.{ kind: VBNumber, low: low, high: high, limit: limit })
+            var arg = vb_new(BlockValue.{ kind: VBNumber, low: low, high: high, limit: limit, signed: signedParam })
             if vb_parameters < vb_arg_terms.len {
                 vb_arg_terms[vb_parameters] = arg
             }
@@ -1346,8 +1959,10 @@ func vb_witness(src: []u8, n: u32, site: u32, arity: usize) -> usize {
     // Replays reuse the term table. Copy widths and concrete terms
     // from the original symbolic evaluation before starting any trial.
     var limits: [8]u64
+    var signedFlags: [8]bool
     for j in 0..arity {
         limits[j] = vb_terms[vb_arg_terms[j]].limit
+        signedFlags[j] = vb_terms[vb_arg_terms[j]].signed
     }
     var constants: [16]u64
     var count: usize
@@ -1386,13 +2001,36 @@ func vb_witness(src: []u8, n: u32, site: u32, arity: usize) -> usize {
             return 0
         }
         for j in 0..arity {
-            vb_sample[j] = 0
+            if signedFlags[j] {
+                vb_sample[j] = vb_signed_min(limits[j]) as u64
+            } else {
+                vb_sample[j] = 0
+            }
             if ((bits >> j) & 1) != 0 {
                 vb_sample[j] = limits[j]
             }
         }
         if vb_trial(src, n, site, arity) {
             return arity
+        }
+    }
+    // Probe signed zero and -1/1 boundaries when any parameter is signed.
+    for j in 0..arity {
+        if !signedFlags[j] {
+            continue
+        }
+        let probes: [3]i64 = [0, -1, 1]
+        for pv in probes {
+            if vb_trials == 0 {
+                return 0
+            }
+            for k in 0..arity {
+                vb_sample[k] = 0
+            }
+            vb_sample[j] = pv as u64
+            if vb_trial(src, n, site, arity) {
+                return arity
+            }
         }
     }
     // An equality, cutoff or narrow gap can fail only in the interior.
@@ -1405,6 +2043,34 @@ func vb_witness(src: []u8, n: u32, site: u32, arity: usize) -> usize {
         for j in 0..arity {
             if vb_trials == 0 {
                 return 0
+            }
+            if signedFlags[j] {
+                let sv = v as i64
+                let smin = vb_signed_min(limits[j])
+                let smax = limits[j] as i64
+                if sv < smin || sv > smax {
+                    continue
+                }
+                if sv > smin && sv < smax {
+                    vb_sample[j] = sv as u64
+                    if vb_trial(src, n, site, arity) {
+                        return arity
+                    }
+                }
+                if sv > smin {
+                    vb_sample[j] = (sv - 1) as u64
+                    if vb_trial(src, n, site, arity) {
+                        return arity
+                    }
+                }
+                if sv < smax {
+                    vb_sample[j] = (sv + 1) as u64
+                    if vb_trial(src, n, site, arity) {
+                        return arity
+                    }
+                }
+                vb_sample[j] = 0
+                continue
             }
             if v > limits[j] {
                 continue
@@ -1461,6 +2127,7 @@ func vb_block(src: []u8, n: u32) {
     let reason = vb_reason
     let failed = vb_false
     let arity = vb_parameters
+    let signedMask = vb_signed_mask
     var witness: usize
     if reason == "unproved_condition" || reason == "false_invariant" {
         witness = vb_witness(src, n, site, arity)
@@ -1477,7 +2144,7 @@ func vb_block(src: []u8, n: u32) {
         vb_incomplete += 1
         status = "UNPROVEN"
     }
-    vb_results[vb_count] = BlockResult.{ site: site, status: status, reason: message, proved: proved, arity: witness }
+    vb_results[vb_count] = BlockResult.{ site: site, status: status, reason: message, proved: proved, arity: witness, signed_mask: signedMask }
     vb_count += 1
 }
 
