@@ -346,7 +346,10 @@ Compile one file at a time. Import `x.browser` to use browser operations. A libr
 | `browser.Array(...)`, `browser.Object.{ ... }` | A JavaScript array or object |
 | `browser.Type(value)`, `browser.IsInstance(value, ctor)` | JavaScript `typeof` and `instanceof` |
 | `browser.Get(options, "width") ?? 640` | Read a property if the receiver exists. Use the fallback only for null or undefined. |
+| `browser.Set(obj, "width", 640)` | Assign a property on `obj` and return the assigned value. |
 | `browser.Undefined()` | Distinguish an omitted argument from an explicit null. |
+| `browser.Null()` | JavaScript `null`. |
+| `browser.Object()` | An empty JavaScript object (`{}`). |
 | `browser.U32(value)`, `browser.I32(value)` | Convert to an unsigned or signed 32-bit number. Bitwise operators use JavaScript's 32-bit semantics. |
 | `browser.Try(run, recover)` | Call `run()`, returning its result. If it throws synchronously, return `recover(error)`. Handle rejected promises with `.catch`. |
 | `browser.Invoke(item, "close", ...)` | Call an optional method on its receiver. If either is missing, skip the arguments and yield undefined. |
@@ -355,7 +358,7 @@ Compile one file at a time. Import `x.browser` to use browser operations. A libr
 | `browser.Throw(error)` | Throw an exception to the caller |
 | `browser.Extend(Base, setup, "method", fn)` | A class that extends `Base`, for example a custom element |
 
-A lambda needs at least one parameter. For the `run` of `browser.Try`, which gets no argument, write `browser.Try(|ignored: browser.Value| { return load() }, recover)`.
+A lambda needs at least one parameter. Repeated `_` wildcard bindings are allowed for locals, lambda parameters, and loop variables (and cannot be read back). For the `run` of `browser.Try`, which gets no argument, write `browser.Try(|_: browser.Value| { return load() }, recover)`.
 
 Use a block-scoped `defer` to release resources even if a promise rejects.
 
