@@ -89,7 +89,8 @@ scheduled during that phase.
 
 When only one worker has an answer ready to decode, Glimmer looks for
 a repeated sequence of at least four tokens in the prompt or the answer
-so far. It can check up to three proposed tokens in one pass. It keeps
+so far. It can check up to seven proposed tokens in one pass with wide
+drafting enabled, or three otherwise. It keeps
 only the prefix that matches its own greedy predictions and emits the
 model's prediction at the first mismatch. This can speed up copying and
 repetitive code. It does not apply to reasoning or multiple ready workers.
@@ -120,13 +121,19 @@ This shortlist can miss a candidate. Glimmer verifies every proposed
 token using causal attention and emits its own prediction at a mismatch.
 Only verified positions advance the cache.
 
-With one active decode stream, the server tries a prompt match first,
-then asks the assistant for two tokens. It stops asking the assistant
-for the rest of that request if fewer than six guesses match in eight
-verification passes. An explicit `"draft_depth"` of `1`, `2` or `3`
-fixes the proposal count and disables that backoff. Shared decoding
-takes priority and disables the assistant for those requests. The
-remaining context and output limits always apply.
+With one active decode stream, the server tries a prompt match first.
+If it finds none, the assistant proposes up to seven tokens. The server
+checks acceptance every eight assistant passes. If fewer than twelve
+guesses match, it reduces the next proposal to two tokens. If fewer
+than six guesses match in a subsequent eight-pass window, it stops
+drafting for that request.
+
+Set `"draft_depth"` to an integer from 1 to 7 to fix the assistant
+proposal count and disable automatic backoff. Use 2 for a narrow
+comparison or 7 to measure the widest batch. The remaining context
+and output limits always apply. When several streams are ready, they
+share the next decode step and stop using the assistant for the rest
+of those requests.
 
 For a greedy control set `"prompt_lookup": false` and `"draft_depth": 0`.
 This skips both proposal sources. An installed assistant still prepares
@@ -137,6 +144,13 @@ counts assistant calls. The draft and accepted token counts include
 both proposal sources. Disable prompt lookup to isolate the assistant.
 
 ### Metal projection sizes
+
+For five to eight positions, a Metal threadgroup computes 32 output
+channels. Four SIMD groups share a tile of 64 input columns. The kernel
+keeps FP32 activations and accumulators, and pads unused positions with
+zeros. Matrix multiplication sums terms in a different order from the
+one-token kernel, so close logits can produce a different greedy choice.
+For the one-token path, disable both proposal sources as shown above.
 
 The Metal backend multiplies up to 64 prompt positions in one dispatch per
 projection. Two sets of four SIMD groups share each weight tile. For up

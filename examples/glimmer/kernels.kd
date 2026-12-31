@@ -274,7 +274,7 @@ inline float4 widenBF(device const ushort4 *w, uint i) {
 kernel void draftDense(device const ushort4 *w, device const float4 *x, device float *out,
                        constant uint *p, uint i [[thread_position_in_grid]]) {
     uint row=i/32, lane=i%32;
-    float acc[4]={};
+    float acc[8]={};
     for(uint j=lane;j<1664;j+=32) {
         float4 a=widenBF(w,row*1664+j);
         for(uint t=0;t<p[1];t++) acc[t]+=dot(a,x[t*1664+j]);
@@ -409,6 +409,50 @@ kernel void draftSelect(device const DraftScore *top, device const float4 *z,
         }
         if(!lane) out[t]=chosen;
         prev=chosen;
+    }
+}
+
+// Verify five to eight consecutive positions. Four SIMD groups each
+// own eight output channels and share the same 64-column input tile.
+// The FP4 values times their block scales fit exactly in half. Keep
+// the activations, accumulators and final tensor scale in float.
+kernel void verifyRows(device const uint2 *w, device const uchar *sc, device const float *g,
+                       device const float4 *x, device float *y, constant uint *p,
+                       uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half2 table[256];
+    threadgroup half4 weights[512];
+    threadgroup float4 inputs[128];
+    buildTable(table,tid);
+    uint blocks=p[0], tokens=p[3], token=tid/16;
+    uint row=group*32+tid/4;
+    simdgroup_float8x8 sum=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for(uint j=0;j<blocks;j+=4) {
+        inputs[tid]=token<tokens ? x[(token*blocks+j)*4+tid%16] : float4(0);
+        uint idx=row*blocks+j+tid%4;
+        uint2 v=w[idx];
+        half s=half(blockScale(sc[idx]));
+        weights[4*tid]=decode4(v.x,table)*s;
+        weights[4*tid+1]=decode4(v.x>>16,table)*s;
+        weights[4*tid+2]=decode4(v.y,table)*s;
+        weights[4*tid+3]=decode4(v.y>>16,table)*s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for(uint k=0;k<64;k+=8) {
+            simdgroup_float8x8 b;
+            simdgroup_half8x8 a;
+            simdgroup_load(b,reinterpret_cast<threadgroup float*>(inputs)+k,64,0,true);
+            simdgroup_load(a,reinterpret_cast<threadgroup half*>(weights)+sg*512+k,64);
+            simdgroup_multiply_accumulate(sum,a,b,sum);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // Reuse the tile after the last barrier. Transpose back to token-major.
+    threadgroup float *out=reinterpret_cast<threadgroup float*>(weights)+sg*64;
+    simdgroup_store(sum,out,8,0,true);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint i=lane;i<64;i+=32) {
+        if(i/8<tokens) y[(i/8)*p[1]+group*32+sg*8+i%8]=out[i]*g[0];
     }
 }
 """
