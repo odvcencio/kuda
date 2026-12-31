@@ -58,7 +58,7 @@ If you changed the compiler or its runtime, also run the isolated rebuild. It ne
 KUDA_BIN="$PWD/dist/kuda" dist/kuda run build.kd -- bootstrap
 ```
 
-`kuda run build.kd -- help` lists the other tasks. [How the compiler builds itself](docs/SELF_HOSTING.md) explains the rebuild.
+`kuda run build.kd -- help` lists the other tasks. The [self-hosting guide](docs/SELF_HOSTING.md#which-check-should-i-run) shows how to test a single build while editing and [why the isolated check compares stages 2, 3 and 4](docs/SELF_HOSTING.md#why-four-stages).
 
 ### Run the suites together
 
