@@ -45,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [Grade browser scenes and traced stills](docs/BROWSER_SCENE.md#grade-colors-with-a-3d-lookup-table) with a shared 3D lookup table. Build one with `scene3d.colorLut` or pass your own samples in `film.lut`.
 
+- [Show rooms through windows](docs/BROWSER_SCENE.md#give-windows-a-sense-of-depth) with `material.interior` on browser scenes. The room shifts with the viewpoint while the frame stays fixed.
+
 - [`std.water`](docs/WEB_AND_GFX3D.md#simulate-ripples-on-a-reflecting-plane) simulates shallow waves on the GPU in browser builds. The [interactive example](examples/browser_water/main.kd) uses the new `std.scene` draw hook to turn a tap into ripples in a reflection.
 
 - [Native desktop graphics](docs/SELENA_GRAPHS.md#native-graphics-outside-the-metal-graph) can present Vulkan compute output directly on Linux amd64, blend indexed overlays on Windows amd64 and deliver pointer and keyboard events to Metal windows on Apple silicon.
