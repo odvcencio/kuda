@@ -2,7 +2,10 @@
 // devices, indexed geometry, 80-byte instance rows and frame uniforms.
 pkg scene3d
 
-import x.browser
+import (
+    std.openpbr
+    x.browser
+)
 
 func require(ok: browser.Value, message: str) {
     if !ok {
@@ -201,7 +204,7 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     if s.temporal {
         effect += "\n" + velocityShader()
     }
-    let lit = d.createShaderModule(browser.Object.{ code: declarations(s) + lighting(s.specular, s.mirror, s.pbr, s.hdr, s.probe) + effect })
+    let lit = d.createShaderModule(browser.Object.{ code: declarations(s) + lighting(s.specular, s.mirror, s.pbr, s.hdr, s.probe, s.openPBR) + effect })
     let lists = s.drawLists
     let ranges = browser.Object.{  }
     if lists.shadow {
@@ -311,6 +314,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     }
     if s.pbr {
         base.push(entry(12, s.materials), buf(13, s.environment))
+    }
+    if s.openPBR {
+        base.push(buf(22, s.openPBR))
     }
     if s.probe {
         probePipelines(s, lit, streams, base, depth)
@@ -544,6 +550,11 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
     require(s.pbr || s.banks == 1, "extended lights require material maps")
     let side = config.textureSide
     require(env.Number.isInteger(side) && side > 0 && side <= device.limits.maxTextureDimension2D && env.Number.isInteger(config.layers) && config.layers > 0 && config.layers <= device.limits.maxTextureArrayLayers && config.pixels.byteLength == side * side * config.layers * 4, "invalid RGBA texture array")
+    var packed = null
+    if (config.openPBR ?? null) != null {
+        require(s.pbr && env.Array.isArray(config.openPBR) && config.openPBR.length == config.layers, "expected one OpenPBR entry per material map")
+        packed = openpbr.pack(config.openPBR)
+    }
     if s.pbr {
         let a = config.materials
         require((a.constructor == env.Uint8Array || a.constructor == env.Uint8ClampedArray) && a.byteLength == config.pixels.byteLength, "invalid normal, roughness and metallic map array")
@@ -575,6 +586,9 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
             let normal = textureArray(s, dims, "rgba8unorm", config.materials)
             s.materials = normal.createView(browser.Object.{ dimension: "2d-array" })
             s.environment = send(s, s.lightValues, u.UNIFORM)
+            if packed {
+                s.openPBR = send(s, packed, u.STORAGE)
+            }
         }
         s.specular = config.specular
         s.prepass = config.prepass ?? false
@@ -1008,11 +1022,14 @@ func culling() -> str {
     return code
 }
 
-func lighting(specular: bool, mirror: browser.Value, pbr: bool, hdr: bool, probe: browser.Value) -> str {
+func lighting(specular: bool, mirror: browser.Value, pbr: bool, hdr: bool, probe: browser.Value, layers: browser.Value) -> str {
     let open = browser.Global().String.fromCharCode(123)
     var code = ""
     if pbr {
         code += materialShader() + mappedLights()
+    }
+    if layers {
+        code += openpbr.shader()
     }
     if mirror && mirror.water {
         code += waterShader()
@@ -1051,12 +1068,22 @@ func lighting(specular: bool, mirror: browser.Value, pbr: bool, hdr: bool, probe
     code += "@fragment fn shade(v: Varying) -> @location(0) vec4f " + open + " return surfaceLight(v); }\n"
     code += "fn surfaceLight(v: Varying) -> vec4f " + open + "\n"
     code += "    let texel = textureSample(atlas,repeatUV,v.uv,i32(v.mat.x));\n"
-    code += "    let albedo = texel.rgb * v.tint.rgb;\n"
+    if !layers {
+        code += "    let albedo = texel.rgb * v.tint.rgb;\n"
+    }
     if pbr {
         code += "    let sample = textureSample(materials,repeatUV,v.uv,i32(v.mat.x));\n"
         code += "    let view = unit3(f.eye.xyz-v.pos);\n"
         code += "    let mapped = mappedNormal(unit3(v.normal),v.pos,v.uv,(sample.rg*255.0-128.0)/127.0);\n"
-        code += "    let roughness = clamp(sample.b*(1.0-0.48*clamp(v.tint.w,0.0,1.0)),0.055,1.0);\n"
+        if layers {
+            code += "    var p = opMaterial(u32(v.mat.x),texel.rgb,sample.b,sample.a);\n"
+            code += "    let albedo = saturate(p.base.xyz*v.tint.rgb);\n"
+            code += "    p.base = vec4f(albedo,p.base.w);\n"
+            code += "    let roughness = p.surface.x*(1.-0.48*saturate(v.tint.w));\n"
+            code += "    p.surface.x = roughness;\n"
+        } else {
+            code += "    let roughness = clamp(sample.b*(1.0-0.48*clamp(v.tint.w,0.0,1.0)),0.055,1.0);\n"
+        }
         if mirror && mirror.water {
             code += "    var slope = vec2f(0);\n"
             code += "    if (abs(v.pos.y-planeY)<0.0005 && v.normal.y>0.99) " + open + "\n"
@@ -1066,7 +1093,31 @@ func lighting(specular: bool, mirror: browser.Value, pbr: bool, hdr: bool, probe
         } else {
             code += "    let n = mapped;\n"
         }
-        code += "    let bsdf = makeBrdf(n,view,albedo,roughness,sample.a);\n"
+        if layers {
+            // Rebuild an orthonormal frame around the perturbed normal.
+            // Isotropic maps and degenerate UVs still need a stable tangent.
+            code += "    let cot = cross(dpdy(v.pos),n)*dpdx(v.uv.x)+cross(n,dpdx(v.pos))*dpdy(v.uv.x);\n"
+            code += "    let axis = select(vec3f(0,0,1),vec3f(0,1,0),abs(n.z)>0.9);\n"
+            code += "    let t = unit3(select(cross(axis,n),cot,dot(cot,cot)>1e-18));\n"
+            code += "    let basis = transpose(mat3x3f(t,cross(n,t),n)); let eye = basis*view;\n"
+            code += "    let dx = dpdx(n); let dy = dpdy(n);\n"
+            code += "    let spread = min(0.72,0.88*(dot(dx,dx)+dot(dy,dy)));\n"
+            // The environment and the reflection probe use an effective
+            // single lobe. Direct lights resolve all layers below.
+            code += "    var bsdf = makeBrdf(n,view,albedo*p.base.w,roughness,p.surface.y);\n"
+            code += "    let filmF = opDielectric(p,1.0)*p.spec.xyz;\n"
+            code += "    var metalF = albedo*p.base.w;\n"
+            code += "    if p.surface.y>0. && p.optical.x>0. && p.veil.z>0. " + open + "\n"
+            code += "        metalF = mix(metalF,opFilm(p,bsdf.nv,true,metalF),p.optical.x);\n    }\n"
+            code += "    let under = (1.-p.coat.w*p.optical.z)*opTint(p);\n"
+            code += "    bsdf.f0 = saturate(mix(filmF,metalF*p.spec.w,p.surface.y)*under+p.coat.w*p.optical.z);\n"
+            code += "    bsdf.diffuse *= under;\n"
+            code += "    if p.fuzz.w>0. " + open + "\n"
+            code += "        let fiber = p.fuzz.w*opFiber(bsdf.nv,p.veil.y).x;\n"
+            code += "        bsdf.diffuse = mix(bsdf.diffuse,p.fuzz.xyz,fiber); bsdf.f0 *= 1.-fiber;\n    }\n"
+        } else {
+            code += "    let bsdf = makeBrdf(n,view,albedo,roughness,sample.a);\n"
+        }
     } else {
         code += "    let n = normalize(v.normal);\n"
     }
@@ -1086,7 +1137,13 @@ func lighting(specular: bool, mirror: browser.Value, pbr: bool, hdr: bool, probe
     if pbr {
         code += "    let index = tile.x+16u*tile.y+144u*slice;\n"
         code += "    var hdr = skylight(bsdf,env.sky.rgb,env.ground.rgb);\n"
-        code += "    hdr += directLight(bsdf,f.sun.xyz,env.sun.w)*(visibility*f.sun.w)*env.sun.rgb;\n"
+        if layers {
+            code += "    hdr += p.emission.xyz*p.emission.w;\n"
+            code += "    if ndl*visibility*f.sun.w>0. " + open + "\n"
+            code += "        hdr += opEval(p,eye,basis*f.sun.xyz,env.sun.w+spread)*(visibility*f.sun.w)*env.sun.rgb;\n    }\n"
+        } else {
+            code += "    hdr += directLight(bsdf,f.sun.xyz,env.sun.w)*(visibility*f.sun.w)*env.sun.rgb;\n"
+        }
         code += "    for (var groupId=0u; groupId<lightBanks; groupId++) " + open + "\n"
         code += "        var mask = clusters[index+2304u*groupId];\n"
         code += "        while (mask != 0u) " + open + "\n"
@@ -1100,7 +1157,11 @@ func lighting(specular: bool, mirror: browser.Value, pbr: bool, hdr: bool, probe
         code += "                let w = 1.0-d2/r2;\n"
         code += "                let radiance = l.color.rgb*(w*w/(1.0+d2));\n"
         code += "                let extent = min(1.0,l.color.w*l.color.w/d2);\n"
-        code += "                hdr += directLight(bsdf,d*inverseSqrt(d2),extent)*radiance;\n"
+        if layers {
+            code += "                hdr += opEval(p,eye,basis*unit3(d),extent+spread)*radiance;\n"
+        } else {
+            code += "                hdr += directLight(bsdf,d*inverseSqrt(d2),extent)*radiance;\n"
+        }
         code += "            }\n"
         code += "        }\n"
         code += "    }\n"
