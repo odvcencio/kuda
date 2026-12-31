@@ -273,6 +273,16 @@ kernel void swiglu(device float *gate, device const float *up, uint i [[thread_p
     float a=gate[i];
     gate[i]=a*up[i]/(1.f+exp(-a));
 }
+// Write the gated activation straight into the verifier's column layout.
+// Read-only input and a separate output keep the transpose race-free.
+kernel void verifyGate(device const float *gate, device const float *up, device float *dst,
+                       constant uint *count, uint i [[thread_position_in_grid]]) {
+    uint row=i%8;
+    if(row>=count[0]) { dst[i]=0; return; }
+    uint j=row*19968+i/8;
+    float a=gate[j];
+    dst[i]=a*up[j]/(1.f+exp(-a));
+}
 // Greedy decoding. Both the logit multiplier and soft cap preserve order.
 kernel void bestToken(device const float *logits, device uint *token, uint2 t [[thread_position_in_grid]]) {
     uint i=t.x;
@@ -447,8 +457,11 @@ kernel void draftSelect(device const DraftScore *top, device const float4 *z,
 // Multiplying the E4M3 block scale by 32 leaves a factor of 512
 // to restore after the float accumulation, including for subnormals.
 inline half4 shifted4(uint p) {
-    ushort4 n=ushort4(ushort(p))<<ushort4(12,8,4,0);
-    return as_type<half4>((n & ushort(0x8000)) | ((n>>3)&ushort(0xe00)));
+    // Each byte carries two adjacent nibbles. Multiplication places
+    // their sign bits at bit 15 of the two independent half words.
+    uint2 bytes=uint2(p,p>>8)&255;
+    uint2 n=bytes*0x01001000u;
+    return as_type<half4>((n&0x80008000u)|((n>>3)&0x0e000e00u));
 }
 // Check all 16 codes in every nibble position against every scale on
 // the actual device. Use the original lookup path if it flushes to zero.
@@ -463,6 +476,13 @@ kernel void checkFP4(device uchar *out, uint i [[thread_position_in_grid]]) {
             ok=ok && float(values[k])*512.f==scale*float(fp4(word>>(4*k)));
     }
     out[i]=ok ? 1 : 0;
+}
+// Transpose once per input, padding to eight rows. Every output group
+// can then load contiguous 8x8 float matrices directly from the device.
+kernel void verifyInput(device const float *src, device float *dst,
+                        constant uint *p, uint i [[thread_position_in_grid]]) {
+    uint row=i%8, col=i/8;
+    dst[i]=row<p[1] ? src[row*p[0]+col] : 0.f;
 }
 // Five to eight rows use one 32x64 tile. Prefetch the next inputs
 // and packed weights before the barrier to overlap loads with math.
@@ -481,9 +501,9 @@ inline void verifyTile(device const uint2 *w, device const uchar *sc, device con
     uint idx=row*blocks+tid%4, token=tid/16, xi=token*blocks*4+tid%16;
     uint2 nextW=w[idx];
     uchar nextS=sc[idx];
-    float4 nextX=token<tokens ? x[xi] : float4(0);
+    float4 nextX=!Shift && token<tokens ? x[xi] : float4(0);
     simdgroup_float8x8 sum=make_filled_simdgroup_matrix<float,8,8>(0.f);
-    #pragma unroll 1
+    #pragma unroll 2
     for(uint j=0;j<blocks;j+=4) {
         uint2 v=nextW;
         half s=Shift ? scales[nextS] : half(blockScale(nextS));
@@ -491,11 +511,11 @@ inline void verifyTile(device const uint2 *w, device const uchar *sc, device con
         nextW=w[idx+next];
         nextS=sc[idx+next];
         // Store contiguous 8x8 matrices in the order read by the SIMD groups.
-        // Alternate the activation tiles. The next full barrier retires
-        // all readers before this half of the buffer is used again.
         uint bank=(j&4)*32;
-        inputs[bank+(tid%16/2)*16+2*token+tid%2]=nextX;
-        nextX=token<tokens ? x[xi+4*next] : float4(0);
+        if(!Shift) {
+            inputs[bank+(tid%16/2)*16+2*token+tid%2]=nextX;
+            nextX=token<tokens ? x[xi+4*next] : float4(0);
+        }
         uint tile=sg*128+(tid%4)*32+((tid%32)/4)*2;
         if(Shift) {
             weights[tile]=shifted4(v.x)*s;
@@ -508,13 +528,15 @@ inline void verifyTile(device const uint2 *w, device const uchar *sc, device con
             weights[tile+16]=decode4(v.y,table)*s;
             weights[tile+17]=decode4(v.y>>16,table)*s;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(Shift) simdgroup_barrier(mem_flags::mem_threadgroup);
+        else threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for(uint k=0;k<64;k+=8) {
             simdgroup_half8x8 a;
             simdgroup_load(a,reinterpret_cast<threadgroup half*>(weights)+sg*512+k*8,8);
             simdgroup_float8x8 b;
-            simdgroup_load(b,reinterpret_cast<threadgroup float*>(inputs+bank)+k*8,8,0,true);
+            if(Shift) simdgroup_load(b,reinterpret_cast<device const float*>(x)+j*128+k*8,8);
+            else simdgroup_load(b,reinterpret_cast<threadgroup float*>(inputs+bank)+k*8,8,0,true);
             simdgroup_multiply_accumulate(sum,a,b,sum);
         }
         // Each SIMD group alone reads and rewrites its weight tile.
@@ -542,7 +564,7 @@ kernel void verifyShift(device const uint2 *w, device const uchar *sc, device co
                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup half2 table[256];
     threadgroup half4 weights[512];
-    threadgroup float4 inputs[256];
+    threadgroup float4 inputs[1];
     verifyTile<true>(w,sc,g,x,y,p,group,tid,sg,lane,table,weights,inputs);
 }
 // Each uint4 contains eight half values. The source and destination

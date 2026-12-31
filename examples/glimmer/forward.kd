@@ -29,6 +29,8 @@ const logits: u32 = 1619
 
 const winner: u32 = 1620
 
+const tiled: u32 = 1621
+
 // Packed absolute K/V offsets. A batch can hold up to eight consecutive
 // positions for each of four independent streams.
 var decodeRows: usize
@@ -57,8 +59,37 @@ func supportsShift() -> bool uses /gpu:rw {
     return true
 }
 
+func packedRows(count: u32) -> bool {
+    return verifyKernel == 32 && decodeRows > 1 && count >= 5 && count <= 8
+}
+
+func gatedInput(count: u32) -> u32 {
+    let shape = [count]
+    if packedRows(count) {
+        let io = [gate, up, tiled]
+        batch.Dispatch(36, 624, 1, 256, io, shape)
+        return tiled
+    }
+    let activation = [gate, up]
+    batch.Dispatch(6, 78 * count, 1, 256, activation, shape[..0])
+    return gate
+}
+
+// The same Q/K/V and gate/up input feeds several adjacent projections.
+// Never retain this scratch slot across a different activation.
+func verifyInput(src: u32, cols: u32, count: u32) -> u32 {
+    if !packedRows(count) || src == tiled {
+        return src
+    }
+    let slots = [src, tiled]
+    let shape = [cols, count]
+    batch.Dispatch(35, cols / 16, 1, 128, slots, shape)
+    return tiled
+}
+
 func project(matrix: u32, src: u32, dst: u32, cols: u32, rows: u32, count: u32, skip: u32) {
-    let slots = [matrix, matrix + 1, matrix + 2, src, dst]
+    let input = verifyInput(src, cols, count)
+    let slots = [matrix, matrix + 1, matrix + 2, input, dst]
     let dims = [cols / 16, rows, skip, count]
     if count == 1 {
         batch.Dispatch(1, rows / 16, 1, 256, slots, dims)
@@ -86,10 +117,11 @@ func normalize(src: u32, weights: u32, dst: u32, mode: u32, count: u32) {
 func block(layer: u32, pos: u32, count: u32) {
     let base = layer * 28
     normalize(residual, base + 24, hidden, 1, count)
-    project(base, hidden, queries, 6656, 4096, count, 0)
-    project(base + 3, hidden, keys, 6656, 256, count, 0)
-    project(base + 6, hidden, values, 6656, 256, count, 0)
-    project(base + 9, hidden, gate, 6656, 4096, count, 0)
+    let qkv = verifyInput(hidden, 6656, count)
+    project(base, qkv, queries, 6656, 4096, count, 0)
+    project(base + 3, qkv, keys, 6656, 256, count, 0)
+    project(base + 6, qkv, values, 6656, 256, count, 0)
+    project(base + 9, qkv, gate, 6656, 4096, count, 0)
     let cache = 1700u32 + layer * 2
     var sliding = 1u32
     if layer % 4 == 3 {
@@ -114,11 +146,11 @@ func block(layer: u32, pos: u32, count: u32) {
     project(base + 12, attention, projected, 4096, 6656, count, 0)
     normalize(projected, base + 25, residual, 2, count)
     normalize(residual, base + 26, hidden, 1, count)
-    project(base + 15, hidden, gate, 6656, 19968, count, 0)
-    project(base + 18, hidden, up, 6656, 19968, count, 0)
-    let activation = [gate, up]
-    batch.Dispatch(6, 78 * count, 1, 256, activation, params[..0])
-    project(base + 21, gate, projected, 19968, 6656, count, 0)
+    let mlp = verifyInput(hidden, 6656, count)
+    project(base + 15, mlp, gate, 6656, 19968, count, 0)
+    project(base + 18, mlp, up, 6656, 19968, count, 0)
+    let input = gatedInput(count)
+    project(base + 21, input, projected, 19968, 6656, count, 0)
     normalize(projected, base + 27, residual, 2, count)
 }
 

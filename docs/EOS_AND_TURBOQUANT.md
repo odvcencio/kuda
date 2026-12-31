@@ -180,8 +180,12 @@ Disable prompt lookup to isolate the assistant.
 ### Metal projection sizes
 
 For 5 to 8 verification positions, a Metal threadgroup computes 32
-output channels. It prefetches 64 columns at a time and arranges the
-weights and activations in contiguous 8×8 tiles for matrix multiplication.
+output channels and reads 64 input columns at a time. On devices that
+pass the startup check, Glimmer packs each input once into 8×8 tiles
+and pads unused positions with zeros. Adjacent projections share the
+packed input. The gate writes its result directly into this layout.
+The draft and target models reuse one scratch buffer of about 1 MiB.
+The checkpoint format stays the same.
 
 At startup Glimmer checks all 16 FP4 codes against all 256 block scale
 encodings on the GPU. The log entry `verification kernel 32` means the
