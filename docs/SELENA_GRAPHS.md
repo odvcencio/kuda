@@ -1021,7 +1021,7 @@ Call `std.window.Open` and present with `gpu.present_spirv`. A visible
 window needs the foreground Linux virtual console on standard input and
 a driver exposing a usable `VK_KHR_display` plane and mode. Kuda centers
 the requested image on a mode large enough to contain it. The console
-supports keyboard input. Ctrl+Q ends polling. Always close the window
+accepts keyboard input. Ctrl+Q ends polling. Always close the window
 to restore the terminal. A hidden window uses `VK_EXT_headless_surface`
 and never takes a physical screen. Unsupported drivers return an error.
 
@@ -1029,3 +1029,25 @@ The runtime keeps the Vulkan device, surface and swapchain between
 successful frames and releases them at window close. It waits for each
 submission and uses a separate presentation semaphore for each image.
 The software pixel-buffer `Window.Present` API is unavailable in this mode.
+
+To use a mouse, pass a readable Linux evdev node when you start the app.
+
+```sh
+KUDA_MOUSE_DEVICE=/dev/input/event7 ./viewer
+```
+
+Choose the relative mouse for your seat. Only a foreground console opens
+the named device. Kuda checks for relative X and Y axes and a left button.
+An invalid or inaccessible device fails window startup. Unset the variable
+for keyboard-only input. A hidden window never opens a mouse.
+
+When `WindowEvent.draw_cursor` is true, draw a cursor at `pointer_x` and
+`pointer_y` after the rest of the scene. Bits 0, 1 and 2 of `buttons` hold
+the left, right and middle buttons. Positive `wheel_y` ticks scroll up.
+Unplugging the device cancels held buttons and hides the cursor.
+
+Use `KUDA_VULKAN_DEVICE=gpu` to exclude software devices. To verify a
+particular adapter, set `KUDA_VULKAN_DEVICE` to `gpu:` followed by the
+exact Vulkan device name. A missing name or unmatched device fails the
+submission. This applies to the Linux Vulkan dispatch and presentation
+paths.

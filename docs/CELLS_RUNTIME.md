@@ -159,6 +159,12 @@ an application handshake to confirm that the worker initialized.
   shared memory, inherited environment, Linux resource limits or weaker
   isolation. Unsupported configurations fail before launch.
 
+A Windows supervisor running a local service can use
+`net.listen("unix:service.sock")` with or without parallel tasks. Use a
+private working directory. Kuda Factotum clients take an absolute local
+drive path. A Windows worker's `internetClient` grant does not request a
+loopback exemption.
+
 The supervisor trusts its embedded bytes and the installation directory.
 Keep both executables outside directories writable by untrusted users.
 The comparison and OS launch use separate path operations. There is no
