@@ -317,7 +317,7 @@ When clearing sensitive stack frames after signing or key generation, verify the
 
 ### MIR-vectorizable loops
 
-Write fixed-trip `for i in 0..2`/`0..4`/`0..8` loops (amd64 supports `f32`/`f64`/`i32`/`u32`; arm64 NEON currently packs `f32` `0..4`/`0..8`) or dynamic strip-mined `for i in 0..n` loops (amd64) with these rules:
+Write fixed-trip `for i in 0..2`/`0..4`/`0..8` loops or dynamic strip-mined `for i in 0..n` loops (both amd64 and arm64 NEON support `f32`/`f64`/`i32`/`u32` packed lanes and scalar epilogues; arm64 supports native `mul.4s`, while amd64 integer multiply `vpmulld` requires AVX2) with these rules:
 
 - Put a dominating bound guard (`guard n <= 64 else { return }`) before a dynamic `0..n` loop and keep arrays disjoint (or update the exact same offset in place). Scalar broadcasts must not alias writes.
 - Use `var low = limit; if sum < limit { low = sum }` (ordered pick) when hardware min/max matches your tie and `NaN` semantics (keeping the second operand on ties and `NaN`).

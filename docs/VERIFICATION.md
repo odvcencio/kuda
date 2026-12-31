@@ -176,7 +176,7 @@ Write one of these before a function or a type. If it is false, the command stop
 
 `@no_panic` accepts a division after a `guard` that excludes zero. It refuses every `xs[i]`, also after a check of the length. Use `for x in xs` in such a function.
 
-`check` and `build` look for `@constant_time` at the functions that the program uses, also in their machine code. `verify` reads the source of every function in the package. For each function where `constant_time` is `true` (outside `--instrument` and `--tape` builds), `--facts` records `ct_scope` as `arch=<arch>,checks=no_var_div+no_secret_branch+no_secret_index+no_indirect_call`. **No command measures that the code takes the same time for each secret.**
+`check` and `build` look for `@constant_time` at the functions that the program uses, also in their machine code, and track secret writes through local mutable aliases (`&mut v`, `&mut buf[0]`, `&mut s.x`, slice aliases, and parenthesized deref writes `(*q).x`). `verify` reads the source of every function in the package. For each function where `constant_time` is `true` (outside `--instrument` and `--tape` builds), `--facts` records `ct_scope` as `arch=<arch>,checks=no_var_div+no_secret_branch+no_secret_index+no_indirect_call`. **No command measures that the code takes the same time for each secret.**
 
 `@budget(steps)` counts statements. A loop with bounds that the compiler cannot see needs `@loop_bound(n)`, which it takes on trust.
 
