@@ -145,7 +145,7 @@ Kuda stands alone out of the box: a single `kuda` executable covers systems prog
 | Systems & network | `std.fs`, `std.env`, `std.path`, `std.tar`, `std.flate`, `std.http`, `std.https`, `std.url`, `std.tls` (TLS 1.3 + ALPN + mTLS), `std.x509`, `std.mesh` (PQ UDP), `std.plan9` (9P2000.L), `std.cell` (Linux sealed cells + pinned macOS/Windows workers) |
 | Crypto & proofs | `std.crypto`, `std.sha512`, `std.aead`, `std.x25519`, `std.ec` (constant-time P-256 signing), `std.rsa`, `std.bigmod`, `std.pqc` (ML-KEM-768, SHA-3/SHAKE), `std.mldsa` (ML-DSA-65), `std.factotum`, `--seal` ML-DSA-65 receipts, `--facts`/`verify-receipt --require-facts`, `kuda verify`, LRAT proof checking |
 | Science & SIMD | 3-way SIMD (`amd64` SSE2/AVX2, `arm64` NEON, `wasm32` `simd128`), `std.math`, `std.math3d`, `std.decimal`, `std.sci` (outward-rounded IEEE-754 intervals, strided views, `GradTape64` reverse-mode AD, FFT, TurboQuant) on native and zero-import `wasm32` |
-| Graphics, shaders & desktop | `std.window` (static X11 / Win32 GDI), `std.gpu` (`KFG4` coarse frame graphs), `std.selena`, `std.render` (OpenPBR/spectral path tracing, ReSTIR, SVGF, NanoVDB), `std.color` (ACES 2.0/spectral), `std.camera`, `std.mtlx`, `std.usda`, `std.stage`, `std.studio`, `std.imageqa`, `std.media`, `std.scene3d`, `std.textlayout` (i18n/BiDi/TTF/WOFF2), `--direct-display` (Linux Vulkan `VK_KHR_display` / headless) |
+| Graphics, shaders & desktop | `std.window` (static X11 / Win32 GDI), `std.gpu` (`KFG4` coarse frame graphs), `std.selena`, `std.render` (OpenPBR/spectral path tracing, ReSTIR, SVGF, NanoVDB), `std.color` (ACES 2.0/spectral), `std.camera`, `std.mtlx`, `std.usda`, `std.scene`, `std.stage`, `std.studio`, `std.keyframes`, `std.imageqa`, `std.media`, `std.scene3d`, `std.textlayout` (i18n/BiDi/TTF/WOFF2), `--direct-display` (Linux Vulkan `VK_KHR_display` / headless), browser WebGPU modules (`stdlib/browser/*`) |
 | Web & markup | `std.web` (HTTP/1.1 framing, WebSocket, SSE, signed sessions/CSRF, 24-byte `GSXM` patches), `std.mdpp` (Markdown++ with MathML), `std.json`, `std.toml`, `std.csv`, `std.cbor`, `std.xml`, `std.base64`, `std.hex`, `std.uuid`, `std.wire`, browser `std.scene` / `std.water` |
 
 ### Kuda `std.*` vs. Shimu (and DeltaDB)
@@ -154,8 +154,8 @@ Set a high bar for external dependencies: add one only when it contributes a sub
 
 | Need | Use | Why |
 | --- | --- | --- |
-| CLIs, daemons, parsers, crypto, protocols, numerical kernels, `wasm32` modules, Selena shaders, desktop tools | **Kuda `std.*` alone** | Zero external dependencies, one static binary, minimal capability surface. |
-| File-based SSR routing, CSRF/OAuth actions, single-file reactive `.kdm` (`shimu split` into 7 capability-gated SMT-verified artifacts), KDB v1 binary DOM patches + `optimistic.js`, HTTP/2 + PQ mesh hub, WebGPU CGI viewport chrome, HTML-in-3D-Canvas, `shimu verify --app`/`plan`/`release`/`replay`, or generalized game systems | **[Shimu](https://github.com/odvcencio/shimu)** | Full-stack web, reactive UI, 3D delivery, and game-system framework layered directly over `std.http`, `std.web`, `std.selena`, and `std.render`. |
+| CLIs, daemons, parsers, crypto, protocols, numerical kernels, `wasm32` modules, desktop tools, and all 3D rendering (Selena shaders, path tracing, OpenPBR/MaterialX/OpenUSD, browser WebGPU scenes) | **Kuda `std.*` alone** | Zero external dependencies, one static binary, minimal capability surface. |
+| File-based routing, zero-alloc chunked SSR, single-file reactive `.kdm` (`shimu split` into 7 capability-gated SMT-verified artifacts), CSRF/OAuth/session actions (`web/auth`, `web/action`, `web/oauth`), KDB v1 binary DOM patches + `optimistic.js`, reactive DAG + DeltaDB CMS/PGWire group-commit, HTTP/2 + ALPN + PQ mesh hub, `shimu verify --app`/`plan`/`release`/`replay`, or web utilities (SEO/feeds, assetpipe/imagepipe, content, rate limiting, traps, syntax highlighting, API reference, telemetry, WebMCP, UI components) | **[Shimu](https://github.com/odvcencio/shimu)** | Web framework and reactive UI layer built on top of Kuda's `std.http` and `std.web`. Kuda owns 3D rendering entirely. |
 | Multimodel persistent or distributed state (SQL transactions, KV/RESP3, vector search, full-text, PGWire v3, Raft) | **[DeltaDB](https://github.com/odvcencio/deltadb)** | Full database engine when embedded files and caller-owned in-memory slices are not enough. |
 
 ## What it builds for
@@ -233,8 +233,10 @@ Internals:
 
 ## Built with Kuda
 
-- [Shimu](https://github.com/odvcencio/shimu): a full-stack web, reactive `.kdm`, 3D viewport, and game-system framework layered over `std.http`, `std.web`, `std.selena`, and `std.render`. Its site is [shimu.m31labs.dev](https://shimu.m31labs.dev).
+- [Shimu](https://github.com/odvcencio/shimu): a web framework and reactive `.kdm` layer built on top of Kuda's `std.http` and `std.web` (routing, zero-alloc chunked SSR, CSRF/OAuth/session actions, KDB v1 live patches, HTTP/2 + ALPN + PQ mesh hub, verification/release tooling, and web utilities). Its site is [shimu.m31labs.dev](https://shimu.m31labs.dev).
 - [DeltaDB](https://github.com/odvcencio/deltadb): a multimodel database engine with SQL transactions, KV/RESP3, vector storage, full-text search, PGWire v3, and Raft.
+
+`kuda.m31labs.dev` itself uses Shimu for its web-framework layer (routing, SSR, SEO, syntax highlighting, auth/CSRF, rate limiting, API search, and static files), while Kuda renders the 3D scenes (Parallax, Knight, and classic WebGPU).
 
 ## Repository layout
 

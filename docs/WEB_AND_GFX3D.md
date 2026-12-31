@@ -450,8 +450,11 @@ Use this target for events and page changes. Put the numeric work in a `wasm32` 
 ## Draw a 3D scene
 
 For a full WebGPU example, [build the language site](../site/README.md#build)
-and open `/scene3d`. The Shimu server streams the mesh pages requested by
-the [Selena graph](SELENA_GRAPHS.md#focus-a-still-in-webgpu). Its motion
+and open `/scene3d`. `kuda.m31labs.dev` uses Shimu for its web-framework
+layer (routing, SSR, SEO, syntax highlighting, auth/CSRF, rate limiting,
+API search, and static files), while Kuda renders the 3D scenes (Parallax,
+Knight, and classic WebGPU) and serves the mesh pages requested by the
+[Selena graph](SELENA_GRAPHS.md#focus-a-still-in-webgpu). Its motion
 file runs in WebAssembly. Only its HTML player pages opt into same-origin
 framing with `std.http.BeginEmbeddedHTMLFile`.
 
@@ -771,21 +774,22 @@ The browser and native 3D stacks share the same material, camera, and rendering 
 
 ## Build a larger app with Shimu
 
-Pure Kuda already covers self-contained servers, browsers, WebAssembly modules, and 3D scenes with zero external dependencies. [Shimu](https://github.com/odvcencio/shimu) is a separate pure-Kuda web and 3D application framework built on top of `std.*` when you want a full application layer instead of wiring those primitives yourself.
+Pure Kuda already covers self-contained servers, browsers, WebAssembly modules, and the entire 3D rendering stack with zero external dependencies. [Shimu](https://github.com/odvcencio/shimu) is a separate pure-Kuda web framework layered on top of `std.http` and `std.web` when you want routing, SSR, reactive `.kdm` tooling, and web utilities instead of wiring those primitives yourself.
 
 | Layer | Pure Kuda (`std.*` / `x.browser`) | Shimu (`github.com/odvcencio/shimu`) |
 | --- | --- | --- |
-| HTTP & transport | `std.http` (HTTP/1.1), `std.tls` (TLS 1.3 / mTLS / ALPN / PQ), `std.web` (WS, SSE, CSRF/session helpers) | File routing, chunked SSR, CSRF/OAuth actions, HTTP/2 + ALPN (`net/tls_server`), PQ mesh hub (`web/mesh_hub`) |
+| HTTP & transport | `std.http` (HTTP/1.1), `std.tls` (TLS 1.3 / mTLS / ALPN / PQ), `std.web` (WS, SSE, CSRF/session helpers) | File-based routing, zero-alloc chunked SSR, CSRF/OAuth/session actions (`web/auth`, `web/action`, `web/oauth`), HTTP/2 + ALPN (`net/tls_server`), PQ mesh hub (`web/mesh_hub`) |
 | Markup & reactivity | `.kdm` server-rendered HTML ([KUDA_MARKUP.md](KUDA_MARKUP.md)), `x.browser` ES modules | `shimu split` 7-artifact SMT-verified reactive `.kdm` (`@query`, `@derive`, `@action`, `@live`, `@optimistic`), KDB v1 binary DOM patches + `optimistic.js` (2,501 B) |
 | Data & persistence | Caller-owned buffers, `std.json`/`toml`/`csv`/`xml`/`cbor`, optional DeltaDB client | Reactive DAG (`web/graph`), DeltaDB CMS, atomic PGWire v3 group-commit |
-| 3D & CGI delivery | `std.scene`, `std.scene3d` (KGPU v2 + `gpu.js`), `std.render`, `std.selena`, `wasm32`, `std.water`, `std.openpbr` | WebGPU CGI viewport chrome (`web/cgi`, `/api/render/frame`, `/api/render/exr`, `/api/pick`), W3C HTML-in-3D-Canvas (`web/canvas_html`, 8,126 B), `web/scene3d/gpu.mjs` (KST1) |
-| App ops & gameplay | `kuda check`, `test`, `verify`, `build --seal --facts`, `verify-receipt` | `shimu verify --app`, `shimu plan`, `shimu release` (receipts + CycloneDX SBOM), `shimu replay`, shared game/audio/input systems |
+| Web utilities | Minimal primitives in `std.web` and `std.http` | SEO/feeds, assetpipe/imagepipe, content, rate limiting, traps, syntax highlighting, API reference, telemetry, WebMCP, UI components |
+| 3D rendering | Owned entirely by Kuda: `std.selena`, `std.render`, `std.mtlx`, `std.usda`, `std.camera`, `std.scene`, `std.scene3d` (KGPU v2 + `gpu.js`), `std.stage`, `std.studio`, `std.keyframes`, `std.color`, `std.gpu`, `std.window`, `stdlib/browser/*` (`std.water`, `std.openpbr`) | Not provided by Shimu — call Kuda directly |
+| App ops | `kuda check`, `test`, `verify`, `build --seal --facts`, `verify-receipt` | `shimu verify --app`, `shimu plan`, `shimu release` (receipts + CycloneDX SBOM), `shimu replay` |
 
 ```sh
 shimu new nightwatch --template dashboard --name nightwatch
 ```
 
-All seven templates are `api`, `fullstack`, `dashboard`, `game`, `slides`, `reactive`, and `cgi`. In a `game` project, `client/` compiles to WebAssembly; in `reactive`, `shimu split` compiles `.kdm` components into capability-gated server, browser, and WASM artifacts. Shimu's renderer (`web/scene3d/gpu.mjs`) reads its own frame format (KST1), not KGPU v2 frames; `gpu.js` reads KGPU v2 only.
+The five web templates are `api`, `fullstack`, `dashboard`, `slides`, and `reactive`. In `reactive`, `shimu split` compiles `.kdm` components into capability-gated server, browser, and WASM artifacts. `kuda.m31labs.dev` uses Shimu for its web-framework layer (routing, SSR, SEO, syntax highlighting, auth/CSRF, rate limiting, API search, and static files), while Kuda renders the 3D scenes (Parallax, Knight, and classic WebGPU).
 
 ## What this repository no longer has
 

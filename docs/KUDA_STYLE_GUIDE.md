@@ -230,8 +230,8 @@ allow = ["/fs:ro", "/io/stdout:wo", "/io/stderr:wo"]
 
 Kuda ships 58 embedded `std.*` modules covering networking, TLS 1.3/mTLS, post-quantum cryptography, parsers, scientific math/AD, shaders, rendering, typography, windows, and sandboxes. Hold external dependencies to a high bar:
 
-- **Stay on `std.*` alone** for CLIs, APIs, parsers, crypto, protocols, scientific kernels, Selena shaders, and desktop tools.
-- **Add [Shimu](https://github.com/odvcencio/shimu)** only when you need its full-stack application layer (file-based SSR routing, CSRF/OAuth actions, single-file reactive `.kdm` / `shimu split`, KDB v1 binary patches + `optimistic.js`, reactive DAG + PGWire group-commit, HTTP/2 + PQ mesh hub, WebGPU CGI viewport chrome, HTML-in-3D-Canvas, `shimu verify --app`/`plan`/`release`/`replay`, or game systems).
+- **Stay on `std.*` alone** for CLIs, APIs, parsers, crypto, protocols, scientific kernels, desktop tools, and all 3D rendering (`std.selena`, `std.render`, `std.mtlx`, `std.usda`, `std.camera`, `std.scene`, `std.scene3d`, `std.stage`, `std.studio`, `std.keyframes`, `std.color`, `std.gpu`, `std.window`, and `stdlib/browser/*`).
+- **Add [Shimu](https://github.com/odvcencio/shimu)** only when you need its web framework utilities layered on top of `std.http` and `std.web` (file-based routing, zero-alloc chunked SSR, CSRF/OAuth/session actions, single-file reactive `.kdm` / `shimu split`, KDB v1 binary patches + `optimistic.js`, reactive DAG + DeltaDB CMS/PGWire group-commit, HTTP/2 + ALPN + PQ mesh hub, `shimu verify --app`/`plan`/`release`/`replay`, and web utilities such as SEO/feeds, assetpipe/imagepipe, content, rate limiting, traps, syntax highlighting, API reference, telemetry, WebMCP, and UI components).
 - **Add [DeltaDB](https://github.com/odvcencio/deltadb)** only when embedded files and caller-owned in-memory slices are not enough and you need a multimodel persistent or distributed database (SQL transactions, KV/RESP3, vector search, full-text, PGWire v3, Raft).
 
 ### What isolation means in `v0.24.2+`

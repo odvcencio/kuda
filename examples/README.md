@@ -77,8 +77,8 @@ The [`selena/`](selena/) directory groups focused shader, transport, material, a
 
 ## When to reach for Shimu
 
-Kuda ships everything needed to build native CLIs, servers, scientific kernels, verified proofs, browser modules, and Selena shaders with zero external dependencies. When you want a batteries-included full-stack web and 3D app framework — reactive `.kdm` auto-splitting, file routing, chunked SSR, CSRF/OAuth actions, KDB live binary DOM patches, DeltaDB CMS, or CGI viewports — layer [Shimu](https://shimu.m31labs.dev) on top and start from a template:
+Kuda ships everything needed to build native CLIs, servers, scientific kernels, verified proofs, browser modules, Selena shaders, and 3D rendering (`std.selena`, `std.render`, `std.scene3d`, `std.gpu`, `std.window`, and `stdlib/browser/*`) with zero external dependencies. When you want a batteries-included web framework layered on top of `std.http` and `std.web` — file routing, zero-alloc chunked SSR, reactive `.kdm` auto-splitting (`shimu split`), CSRF/OAuth/session actions, KDB v1 live binary DOM patches + `optimistic.js`, reactive DAG + DeltaDB CMS/PGWire group-commit, HTTP/2 + ALPN + PQ mesh hub, verification/release tooling, and web utilities — layer [Shimu](https://shimu.m31labs.dev) on top and start from a template:
 
 ```sh
-shimu new my-app --template reactive   # api|fullstack|dashboard|game|slides|reactive|cgi
+shimu new my-app --template reactive   # api|fullstack|dashboard|slides|reactive
 ```
