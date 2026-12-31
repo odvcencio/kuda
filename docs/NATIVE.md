@@ -60,6 +60,22 @@ func pack() {
 
 On amd64 and arm64, `-O2` can transpose the inputs in registers and write four consecutive fields with one store. For eight iterations with AVX2, it can combine two groups of four fields into a 32-byte store. On arm64, contiguous 4-field records (`stride == 16`) emit hardware `st4 {v0.4s..v3.4s}` stores, while wider strided records transpose 4x4 tiles with `trn1.4s`, `trn2.4s`, `zip1.2d`, and `zip2.2d` before issuing 16-byte `str q` stores. The compiler looks for 4, 8, 12 or 16 consecutive fields starting at the first field. Each value must come from a matching lane or a literal. The loop stays scalar if the compiler cannot rule out overlap, if a bounds check remains inside it or if the required registers are busy.
 
+A four-float copy can also share a store with a change to one lane. For example, a renderer can copy a material column and set the last lane to the current depth.
+
+```kuda
+var material: [4]f32
+var columns: [64][4]f32
+
+func pack(row: usize, depth: f32) {
+    columns[row] = material
+    columns[row][3] = depth
+}
+```
+
+With AVX2 enabled, the amd64 optimizer can insert the replacement lane in a register and write the column once. The copy and replacement must be adjacent after optimization and refer to the same destination. A remaining bounds check or a read between them keeps the writes separate. This transformation does not add to the count of vectorized loops.
+
+For indexed records, the allocator can share a base register across fields and encode field offsets in loads and stores. Eight-lane AVX2 arithmetic can read a single-use right operand directly from memory. These changes preserve operand order and separate rounding.
+
 AVX2 builds align nonempty global arrays whose byte size is divisible by 32 to a 32-byte boundary. This can add up to 16 bytes of space before an array. Element sizes and record layouts stay the same.
 
 ## Build for another platform
