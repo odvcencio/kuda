@@ -3649,7 +3649,7 @@ MIR covers these statements: `let`, `var`, assignments, `if`, `guard`, `while`, 
 
 - A loop with vector code that only the direct path has. See [the next section](#which-loops-get-vector-code).
 - `par`, `alt`, channels or network calls.
-- Vector values, matrices, or one of the `math` functions `sin`, `cos`, `tan`, `exp`, `atan2` and `copysign`.
+- Vector values, matrices, or `math.hypot`.
 - A [`@banked` variable](#keep-two-copies-of-a-package-variable), or `proc.fork` in a program with tasks.
 - `@assert_fact` or a budget for disk writes.
 - An enum with data, or a `match` with a condition, a name for the value or a block that gives a value.
