@@ -63,22 +63,221 @@ func resolveTimes(device: browser.Value, meter: browser.Value, result: browser.V
         check(ns >= 0, "invalid timestamp pair")
         samples.push(ns / 1000000)
     }
-    result.renderMs = stats(samples)
+    if meter.compute {
+        result.computeMs = stats(samples)
+    } else {
+        result.renderMs = stats(samples)
+    }
     out.unmap()
     out.destroy()
     tmp.destroy()
     meter.set.destroy()
 }
 
+// The field is opaque. Atomic compaction can emit the visible rows in
+// any order. Each invocation can reserve at most one of the 9,216 rows.
+func waveShader() -> str {
+    let openBrace = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "struct Camera " + openBrace + " view: mat4x4f, proj: mat4x4f, tail: array<vec4f, 8> }\n"
+    code += "struct Row " + openBrace + " model: mat4x4f, color: vec4f }\n"
+    code += "struct Args " + openBrace + " indices: u32, count: atomic<u32>, first: u32, base: i32, instance: u32 }\n"
+    code += "@group(0) @binding(0) var<uniform> camera: Camera;\n"
+    code += "@group(0) @binding(1) var<storage, read_write> rows: array<Row>;\n"
+    code += "@group(0) @binding(2) var<storage, read_write> args: Args;\n"
+    code += "@compute @workgroup_size(64) fn wave(@builtin(global_invocation_id) id: vec3u) " + openBrace + "\n"
+    code += "    if (id.x >= 9216u) " + openBrace + " return; }\n"
+    code += "    let x = (f32(id.x % 96u) - 47.5) * 0.36;\n"
+    code += "    let z = (f32(id.x / 96u) - 47.5) * 0.36;\n"
+    code += "    let center = camera.view * vec4f(x, -0.35, z, 1);\n"
+    code += "    let scale = vec2f(camera.proj[0].x, camera.proj[1].y);\n"
+    code += "    let bound = vec2f(-center.z + 0.63) + scale * 0.63;\n"
+    code += "    if (center.z > 0.53 || center.z < -40.63 || any(abs(center.xy * scale) > bound)) " + openBrace + " return; }\n"
+    code += "    let t = camera.tail[7].x;\n"
+    code += "    let a = sin(length(vec2f(x,z)) * 3.1 - t * 2.6);\n"
+    code += "    let b = cos(x * 2.4 + t * 1.3) * sin(z * 2.2 - t * 1.1);\n"
+    code += "    let v = clamp(0.5 + 0.32 * a + 0.24 * b, 0.0, 1.0);\n"
+    code += "    let h = 0.35 + v * 2.15;\n"
+    code += "    let cold = vec3f(0.12, 0.26, 0.72) + vec3f(0.10, 0.62, 0.24) * (2.0 * v);\n"
+    code += "    let hot = vec3f(0.22, 0.88, 0.96) + vec3f(0.76, -0.20, -0.82) * (2.0 * (v - 0.5));\n"
+    code += "    let model = mat4x4f(vec4f(0.92,0,0,0),vec4f(0,h,0,0),vec4f(0,0,0.92,0),vec4f(x,-0.95+h*0.24,z,1));\n"
+    code += "    let at = atomicAdd(&args.count, 1u);\n"
+    code += "    rows[at] = Row(model, vec4f(select(cold, hot, v >= 0.5), 1));\n"
+    code += "}\n"
+    return code
+}
+
+func attribute(slot: browser.Value, offset: browser.Value, format: str) -> browser.Value {
+    return browser.Object.{ shaderLocation: slot, offset: offset, format: format }
+}
+
+func binding(slot: browser.Value, buffer: browser.Value, size: browser.Value) -> browser.Value {
+    return browser.Object.{ binding: slot, resource: browser.Object.{ buffer: buffer, size: size } }
+}
+
+func upload(device: browser.Value, bytes: browser.Value, usage: browser.Value) -> browser.Value {
+    let buffer = device.createBuffer(browser.Object.{ size: bytes.length, usage: usage + browser.Global().GPUBufferUsage.COPY_DST })
+    device.queue.writeBuffer(buffer, 0, bytes)
+    return buffer
+}
+
+// Decode the trusted local setup frame once to share the classic meshes
+// and lit shader. No KGPU protocol extension or host readback per frame.
+func indirect(live: browser.Value, device: browser.Value, context: browser.Value, canvas: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let usage = env.GPUBufferUsage
+    let tex = env.GPUTextureUsage
+    let n = live.ex.scene_field(0)
+    check(n > 0 && live.ex.scene_copy_frame(live.base, n) == n, "missing mesh setup")
+    let setup = gpu.decodeKGPU(live.buffer.subarray(0, n))
+    let geo = browser.New(env.Map)
+    var shader = null
+    for record in setup.records {
+        if record.op == 17 {
+            shader = device.createShaderModule(browser.Object.{ code: browser.New(env.TextDecoder).decode(record.data) })
+        }
+        if record.op == 48 {
+            geo.set(record.w[0], record.data)
+        }
+    }
+    let meshes = browser.Array()
+    for i in 0..3 {
+        let v = geo.get(0x10051 + i)
+        let idx = geo.get(0x10091 + i)
+        meshes.push(browser.Object.{ vertices: upload(device, v, usage.VERTEX), indices: upload(device, idx, usage.INDEX), count: idx.length / 2 })
+    }
+    let controls = device.createBuffer(browser.Object.{ size: 416, usage: usage.UNIFORM + usage.VERTEX + usage.COPY_DST })
+    let rows = device.createBuffer(browser.Object.{ size: 9216 * 80, usage: usage.STORAGE + usage.VERTEX + usage.COPY_SRC })
+    let args = upload(device, browser.New(env.Uint8Array, browser.New(env.Uint32Array, [meshes[2].count, 0, 0, 0, 0]).buffer), usage.STORAGE + usage.INDIRECT + usage.COPY_SRC)
+    let program = device.createShaderModule(browser.Object.{ code: waveShader() })
+    let compute = device.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: program, entryPoint: "wave" } })
+    let storage = device.createBindGroup(browser.Object.{ layout: compute.getBindGroupLayout(0), entries: [binding(0, controls, 256), binding(1, rows, 9216 * 80), binding(2, args, 20)] })
+    let verts = browser.Object.{ arrayStride: 32, stepMode: "vertex", attributes: [attribute(0, 0, "float32x3"), attribute(1, 12, "float32x3"), attribute(2, 24, "float32x2")] }
+    let attrs = browser.Array()
+    for i in 0..5 {
+        attrs.push(attribute(i + 3, 16 * i, "float32x4"))
+    }
+    let inst = browser.Object.{ arrayStride: 80, stepMode: "instance", attributes: attrs }
+    let vertex = browser.Object.{ module: shader, entryPoint: "vs80", buffers: [verts, inst] }
+    let fragment = browser.Object.{ module: shader, entryPoint: "fs", targets: [browser.Object.{ format: "bgra8unorm" }] }
+    let z = browser.Object.{ format: "depth24plus", depthCompare: "less", depthWriteEnabled: true }
+    let pipeline = device.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, fragment: fragment, depthStencil: z })
+    let depth = device.createTexture(browser.Object.{ size: [canvas.width, canvas.height], format: "depth24plus", usage: tex.RENDER_ATTACHMENT })
+    let white = device.createTexture(browser.Object.{ size: [1, 1], format: "rgba8unorm", usage: tex.TEXTURE_BINDING + tex.COPY_DST })
+    device.queue.writeTexture(browser.Object.{ texture: white }, browser.New(env.Uint8Array, [255, 255, 255, 255]), browser.Object.{  }, [1, 1])
+    let texture = browser.Object.{ binding: 1, resource: white.createView() }
+    let sampler = browser.Object.{ binding: 2, resource: device.createSampler() }
+    let group = device.createBindGroup(browser.Object.{ layout: pipeline.getBindGroupLayout(0), entries: [binding(0, controls, 256), texture, sampler] })
+    return browser.Object.{ device: device, context: context, controls: controls, args: args, compute: compute, storage: storage, pipeline: pipeline, group: group, depth: depth.createView(), meshes: meshes, rows: rows }
+}
+
+func drawIndirect(path: browser.Value, input: browser.Value) {
+    let device = path.device
+    device.queue.writeBuffer(path.controls, 0, input)
+    let enc = device.createCommandEncoder()
+    // Only instanceCount changes. Preserve the other four indexed arguments.
+    enc.clearBuffer(path.args, 4, 4)
+    let desc = browser.Object.{  }
+    if path.timer {
+        let timer = path.timer
+        desc.timestampWrites = browser.Object.{ querySet: timer.set, beginningOfPassWriteIndex: timer.index, endOfPassWriteIndex: timer.index + 1 }
+        timer.index += 2
+    }
+    let work = enc.beginComputePass(desc)
+    work.setPipeline(path.compute)
+    work.setBindGroup(0, path.storage)
+    work.dispatchWorkgroups(144)
+    work.end()
+    let color = browser.Object.{ view: path.context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }
+    let depth = browser.Object.{ view: path.depth, depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 1 }
+    let pass = enc.beginRenderPass(browser.Object.{ colorAttachments: [color], depthStencilAttachment: depth })
+    pass.setPipeline(path.pipeline)
+    pass.setBindGroup(0, path.group)
+    for i in 0..3 {
+        let mesh = path.meshes[i]
+        pass.setVertexBuffer(0, mesh.vertices)
+        pass.setIndexBuffer(mesh.indices, "uint16")
+        if i == 2 {
+            pass.setVertexBuffer(1, path.rows)
+            pass.drawIndexedIndirect(path.args, 0)
+        } else {
+            pass.setVertexBuffer(1, path.controls, 256 + i * 80, 80)
+            pass.drawIndexed(mesh.count, 1)
+        }
+    }
+    pass.end()
+    device.queue.submit([enc.finish()])
+}
+
+// After the timed drain, compare the last indirect draw with a fresh CPU
+// evaluation. Match by lattice position since atomic append order can vary.
+func verifyField(live: browser.Value, index: browser.Value, result: browser.Value) {
+    let env = browser.Global()
+    let path = live.path
+    let device = path.device
+    let bytes = 9216 * 80
+    let out = device.createBuffer(browser.Object.{ size: bytes + 20, usage: env.GPUBufferUsage.MAP_READ + env.GPUBufferUsage.COPY_DST })
+    let enc = device.createCommandEncoder()
+    enc.copyBufferToBuffer(path.args, 0, out, 0, 20)
+    enc.copyBufferToBuffer(path.rows, 0, out, 20, bytes)
+    device.queue.submit([enc.finish()])
+    browser.Await(out.mapAsync(env.GPUMapMode.READ))
+    let raw = out.getMappedRange()
+    let args = browser.New(env.Uint32Array, raw, 0, 5)
+    let count = args[1]
+    check(args[0] == 36 && count > 0 && count <= 9216 && !args[2] && !args[3] && !args[4], "invalid indirect arguments")
+    let gpuRows = browser.New(env.Float32Array, raw, 20, count * 20)
+    let ex = live.ex
+    check(ex.scene_field(index) > 0 && ex.scene_instance_count() == count, "CPU and GPU draw counts differ")
+    check(ex.scene_copy_instances(3, live.base, bytes) == count * 80, "incomplete CPU reference")
+    let cpuRows = browser.New(env.Float32Array, ex.memory.buffer, live.base, count * 20)
+    let cells = browser.New(env.Map)
+    for i in 0..count {
+        cells.set(cellID(cpuRows, i), i)
+    }
+    var largest = 0
+    for i in 0..count {
+        let cell = cellID(gpuRows, i)
+        check(cells.has(cell), "unmatched GPU cell")
+        let j = cells.get(cell)
+        cells.delete(cell)
+        for component in 0..20 {
+            largest = env.Math.max(largest, env.Math.abs(cpuRows[j * 20 + component] - gpuRows[i * 20 + component]))
+        }
+    }
+    check(cells.size == 0 && largest < 0.001, "field output differs from CPU reference")
+    result.maxRowError = largest
+    result.visible = count
+    out.unmap()
+    out.destroy()
+}
+
+func cellID(rows: browser.Value, i: browser.Value) -> browser.Value {
+    let m = browser.Global().Math
+    return m.round(rows[i * 20 + 12] / 0.36 + 47.5) + 96 * m.round(rows[i * 20 + 14] / 0.36 + 47.5)
+}
+
 func submit(live: browser.Value, i: browser.Value) {
     let clock = browser.Global().performance
     let ex = live.ex
     let start = clock.now()
-    let n = ex.scene_field(i)
+    var n = 0
+    if live.path {
+        n = ex.scene_field_inputs(i, live.base, 416)
+    } else {
+        n = ex.scene_field(i)
+    }
     let built = clock.now()
-    check(n > 0 && n <= live.buffer.length && ex.scene_copy_frame(live.base, n) == n, "invalid frame")
+    check(n > 0 && n <= live.buffer.length, "invalid frame")
+    if !live.path {
+        check(ex.scene_copy_frame(live.base, n) == n, "truncated packet")
+    }
     let copied = clock.now()
-    check(live.player.replay(live.buffer.subarray(0, n)) == n, "KGPU replay failed")
+    if live.path {
+        drawIndirect(live.path, live.buffer.subarray(0, n))
+    } else {
+        check(live.player.replay(live.buffer.subarray(0, n)) == n, "KGPU replay failed")
+    }
     let sent = clock.now()
     if live.measure {
         live.build.push(built - start)
@@ -93,7 +292,9 @@ func completed(queue: browser.Value, start: browser.Value, samples: browser.Valu
     return queue.onSubmittedWorkDone().then(|unused: browser.Value| {
         let now = browser.Global().performance.now()
         samples.push(now - start)
-        if now <= schedule.start + (index + 1) * 1000 / 120 {
+        // Charge late timer wake-ups to this frame. An early wake-up
+        // must not give any frame more than one budget of CPU + GPU work.
+        if now <= schedule.start + (index + 1) * 1000 / 120 && now - start <= 1000 / 120 {
             schedule.met += 1
         }
     })
@@ -105,11 +306,15 @@ func run() {
     let params = browser.New(env.URLSearchParams, env.location.search)
     let paced = params.has("raf")
     let target = params.has("target") && !paced
-    let n = 600
+    var n = 600
+    if params.has("long") {
+        n = 3600
+    }
+    env.document.querySelector("pre").textContent = "Measuring " + n + " frames…"
     let adapter = browser.Await(env.navigator.gpu.requestAdapter())
     check(adapter, "WebGPU adapter unavailable")
     let features = browser.Array()
-    if adapter.features.has("timestamp-query") {
+    if n == 600 && adapter.features.has("timestamp-query") {
         features.push("timestamp-query")
     }
     let device = browser.Await(adapter.requestDevice(browser.Object.{ requiredFeatures: features }))
@@ -130,6 +335,9 @@ func run() {
     let player = gpu.createGPUPlayer(browser.Object.{ gpuDevice: device, gpuContext: context, gpuFormat: "bgra8unorm" })
     let live = browser.Object.{ ex: ex, player: player, base: base, buffer: browser.New(env.Uint8Array, ex.memory.buffer, base), build: browser.Array(), copy: browser.Array(), replay: browser.Array(), cpu: browser.Array(), bytes: 0, measure: false }
     device.pushErrorScope("validation")
+    if params.has("gpu") {
+        live.path = indirect(live, device, context, canvas)
+    }
     for i in 0..60 {
         submit(live, i)
         if i % 3 == 2 {
@@ -137,6 +345,9 @@ func run() {
         }
     }
     let meter = timestamps(device, n)
+    if live.path && meter.set {
+        live.path.timer = browser.Object.{ index: 0, compute: true, set: device.createQuerySet(browser.Object.{ type: "timestamp", count: 2 * n }) }
+    }
     live.measure = true
     let pending = browser.Array()
     let intervals = browser.Array()
@@ -157,7 +368,7 @@ func run() {
         if target {
             let wait = start + i * 1000 / 120 - env.performance.now()
             if wait > 0 {
-                browser.Await(browser.New(env.Promise, |resolve: browser.Value| env.setTimeout(resolve, wait)))
+                browser.Await(browser.New(env.Promise, |resolve: browser.Value| env.setTimeout(resolve, env.Math.ceil(wait))))
             }
         }
         let before = env.performance.now()
@@ -166,7 +377,7 @@ func run() {
     }
     browser.Await(env.Promise.all(pending))
     let elapsed = env.performance.now() - start
-    let result = browser.Object.{ adapter: adapter.info.architecture, width: canvas.width, height: canvas.height, frames: n, raf: paced, target: target, completionMs: stats(latency), elapsedMs: elapsed, fps: n * 1000 / elapsed, bytes: live.bytes / n, buildMs: stats(live.build), copyMs: stats(live.copy), replayMs: stats(live.replay), cpuMs: stats(live.cpu) }
+    let result = browser.Object.{ adapter: adapter.info.architecture, width: canvas.width, height: canvas.height, frames: n, indirect: params.has("gpu"), raf: paced, target: target, completionMs: stats(latency), elapsedMs: elapsed, fps: n * 1000 / elapsed, bytes: live.bytes / n, buildMs: stats(live.build), copyMs: stats(live.copy), replayMs: stats(live.replay), cpuMs: stats(live.cpu) }
     if target {
         result.deadlines = schedule.met
     }
@@ -175,6 +386,12 @@ func run() {
     }
     if meter.set {
         browser.Await(resolveTimes(device, meter, result))
+    }
+    if live.path {
+        if live.path.timer {
+            browser.Await(resolveTimes(device, live.path.timer, result))
+        }
+        browser.Await(verifyField(live, n + 59, result))
     }
     let error = browser.Await(device.popErrorScope())
     if error {
