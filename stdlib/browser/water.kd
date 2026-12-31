@@ -1,0 +1,296 @@
+// A fixed-step WebGPU height field. The public texture stays bound while
+// two private grids alternate. Sample at (worldXZ - bounds.xy) / bounds.zw.
+// Texel centers lie half a cell inside the minimum corner.
+pkg water
+
+import x.browser
+
+const MaxImpulses = 128
+
+func require(ok: browser.Value, message: str) {
+    if !ok {
+        browser.Throw(browser.New(browser.Global().Error, message))
+    }
+}
+
+func buffer(f: browser.Value, size: f64, usage: browser.Value) -> browser.Value {
+    let b = f.device.createBuffer(browser.Object.{ size: size, usage: usage })
+    f.owned.push(b)
+    return b
+}
+
+func binding(index: f64, b: browser.Value) -> browser.Value {
+    return browser.Object.{ binding: index, resource: browser.Object.{ buffer: b } }
+}
+
+func setup(f: browser.Value, wave: f64, diffusion: f64, decay: f64) {
+    let env = browser.Global()
+    let u = env.GPUBufferUsage
+    let t = env.GPUTextureUsage
+    let d = f.device
+    let bytes = f.width * f.height * 12
+    let states = [buffer(f, bytes, u.STORAGE), buffer(f, bytes, u.STORAGE)]
+    f.upload = browser.New(env.Float32Array, 4 * MaxImpulses)
+    f.pending = browser.New(env.Float32Array, 4 * MaxImpulses)
+    f.quiet = f.pending.subarray(0, 0)
+    f.count = 0
+    f.tick = -1
+    f.impulses = buffer(f, f.upload.byteLength, u.STORAGE + u.COPY_DST)
+    f.texture = d.createTexture(browser.Object.{ size: [f.width, f.height], format: "rgba16float", usage: t.STORAGE_BINDING + t.TEXTURE_BINDING + t.COPY_SRC })
+    f.owned.push(f.texture)
+    f.view = f.texture.createView()
+    let module = d.createShaderModule(browser.Object.{ label: "Water waves", code: shader() })
+    let grid = browser.Object.{ width: f.width, height: f.height }
+    let params = browser.Object.{ width: f.width, height: f.height, wave: wave, diffusion: diffusion, decay: decay, depth: f.depth, slope: 0.5 * f.depth / f.cell, speed: f.hz * f.depth }
+    let scatter = browser.Object.{ module: module, entryPoint: "scatter", constants: grid }
+    let integrate = browser.Object.{ module: module, entryPoint: "advance", constants: params }
+    f.scatter = d.createComputePipeline(browser.Object.{ layout: "auto", compute: scatter })
+    f.advance = d.createComputePipeline(browser.Object.{ layout: "auto", compute: integrate })
+    f.sources = browser.Array()
+    f.grids = browser.Array()
+    for i in 0..2 {
+        let hits = [binding(0, f.impulses), binding(1, states[i])]
+        let view = browser.Object.{ binding: 4, resource: f.view }
+        let cells = [binding(2, states[i]), binding(3, states[1 - i]), view]
+        f.sources.push(d.createBindGroup(browser.Object.{ layout: f.scatter.getBindGroupLayout(0), entries: hits }))
+        f.grids.push(d.createBindGroup(browser.Object.{ layout: f.advance.getBindGroupLayout(0), entries: cells }))
+    }
+}
+
+// Distances are metres. Damping is the exponential amplitude decay rate
+// per second. The view stores dh/dx, dh/dz, height and vertical speed.
+@export("create")
+func create(device: browser.Value, options: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let limit = device.limits
+    let cfg = options ?? browser.Object.{  }
+    let w = cfg.width ?? 256
+    let h = cfg.height ?? 768
+    let x = cfg.x ?? 0
+    let z = cfg.z ?? 0
+    let cell = cfg.cell ?? 0.028
+    let depth = cfg.depth ?? 0.018
+    let hz = cfg.hz ?? 120
+    let damping = cfg.damping ?? 1.6
+    require(env.Number.isSafeInteger(w) && env.Number.isSafeInteger(h) && w >= 2 && h >= 2 && m.max(w, h) <= limit.maxTextureDimension2D, "invalid water grid dimensions")
+    let gx = m.ceil(w / 16)
+    let gz = m.ceil(h / 8)
+    require(w * h * 12 <= m.min(limit.maxStorageBufferBindingSize, limit.maxBufferSize) && m.max(gx, gz, MaxImpulses) <= limit.maxComputeWorkgroupsPerDimension, "water grid exceeds device limits")
+    for value in [x, z, cell, depth, hz, damping] {
+        require(env.Number.isFinite(value) && env.Number.isFinite(m.fround(value)), "invalid water parameter")
+    }
+    require(m.fround(cell) > 0 && m.fround(depth) > 0 && m.fround(hz) > 0 && damping >= 0, "expected positive cell, depth, rate and nonnegative damping")
+    require(env.Number.isFinite(m.fround(m.max(w, h) * cell)) && depth <= 65504 && depth / cell <= 65504 && 2 * depth * hz <= 65504, "water field exceeds texture range")
+    // For a five-point stencil the largest eigenvalue of -L is eight.
+    // Diffusing the velocity consumes twice its coefficient in the CFL
+    // bound. Leave half the available stability margin unused.
+    let c = m.sqrt(9.81 * depth) / (cell * hz)
+    let wave = m.fround(c * c)
+    require(wave > 0 && wave < 0.5, "unstable water step, increase cell size or tick rate")
+    let diffusion = m.fround(m.min(0.1 * c, 0.25 * (0.5 - wave)))
+    let decay = m.exp(-damping / hz)
+    let f = browser.Object.{ device: device, width: w, height: h, cell: cell, depth: depth, hz: hz, damping: damping, bounds: [x, z, w * cell, h * cell], gx: gx, gz: gz, index: 0, closed: false, owned: browser.Array(), pass: browser.Object.{ label: "water" } }
+    browser.Try(|start: browser.Value| {
+        setup(f, wave, diffusion, decay)
+    }, |error: browser.Value| {
+        destroy(f)
+        browser.Throw(error)
+    })
+    return f
+}
+
+// Record one tick per queue submission. Submit the encoder before the
+// next step, since all impulses share a single upload buffer. Pass an
+// empty Float32Array for a quiet tick. Each tuple is (x,z,radius,height).
+@export("step")
+func step(f: browser.Value, encoder: browser.Value, impulses: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    require(!f.closed, "closed water field")
+    require(impulses && impulses.constructor == env.Float32Array && impulses.length % 4 == 0 && impulses.length <= 4 * MaxImpulses, "expected up to 128 water impulse tuples")
+    let packed = f.upload
+    var count = 0
+    var groups = 1
+    for i in 0..(impulses.length / 4) {
+        let p = i * 4
+        let x = (impulses[p] - f.bounds[0]) / f.cell - 0.5
+        let z = (impulses[p + 1] - f.bounds[1]) / f.cell - 0.5
+        let r = impulses[p + 2] / f.cell
+        let amplitude = impulses[p + 3] / f.depth
+        require(env.Number.isFinite(m.fround(x)) && env.Number.isFinite(m.fround(z)) && env.Number.isFinite(m.fround(r)) && r > 0 && env.Number.isFinite(amplitude), "invalid water impulse")
+        // Resolve a subcell contact across adjacent samples. Normalize
+        // the discrete kernel to the requested displacement at its center.
+        let radius = m.max(1.5, r)
+        if amplitude == 0 || x + radius < -0.5 || z + radius < -0.5 || x - radius > f.width - 0.5 || z - radius > f.height - 0.5 {
+            continue
+        }
+        let k = 1 - 0.25 / (radius * radius)
+        packed[4 * count] = x
+        packed[4 * count + 1] = z
+        packed[4 * count + 2] = radius
+        packed[4 * count + 3] = m.max(-1, m.min(1, amplitude)) / (k * k * k)
+        let side = m.ceil(2 * radius) + 2
+        groups = m.max(groups, m.min(32, m.ceil(side * side / 64)))
+        count += 1
+    }
+    if count > 0 {
+        f.device.queue.writeBuffer(f.impulses, 0, packed.buffer, 0, count * 16)
+    }
+    let pass = encoder.beginComputePass(f.pass)
+    if count > 0 {
+        pass.setPipeline(f.scatter)
+        pass.setBindGroup(0, f.sources[f.index])
+        pass.dispatchWorkgroups(count, groups)
+    }
+    pass.setPipeline(f.advance)
+    pass.setBindGroup(0, f.grids[f.index])
+    pass.dispatchWorkgroups(f.gx, f.gz)
+    pass.end()
+    f.index = 1 - f.index
+}
+
+// Queue a world-space impact for the next clock tick. A full queue
+// returns false, so a caller can coalesce contacts before the next draw.
+@export("drop")
+func drop(f: browser.Value, x: f64, z: f64, radius: f64, height: f64) -> bool {
+    let env = browser.Global()
+    require(!f.closed, "closed water field")
+    if f.count == MaxImpulses {
+        return false
+    }
+    let m = env.Math
+    let finite = env.Number.isFinite
+    require(finite(m.fround(x)) && finite(m.fround(z)) && finite(m.fround(radius)) && m.fround(radius) > 0 && finite(m.fround(height)), "invalid water impulse")
+    require(finite(m.fround((m.fround(x) - f.bounds[0]) / f.cell)) && finite(m.fround((m.fround(z) - f.bounds[1]) / f.cell)) && finite(m.fround(m.fround(radius) / f.cell)), "water impulse exceeds grid range")
+    let i = f.count * 4
+    f.pending[i] = x
+    f.pending[i + 1] = z
+    f.pending[i + 2] = radius
+    f.pending[i + 3] = height
+    f.count += 1
+    return true
+}
+
+// Use elapsed seconds, not a frame counter. Catch up at most twelve
+// ticks after a long pause. All but the last tick have empty input,
+// so the command buffer needs only one upload even at low frame rates.
+@export("advance")
+func advance(f: browser.Value, encoder: browser.Value, seconds: f64) {
+    let env = browser.Global()
+    let tick = env.Math.floor(seconds * f.hz)
+    require(!f.closed, "closed water field")
+    require(env.Number.isFinite(seconds) && env.Number.isSafeInteger(tick) && seconds >= 0 && tick >= f.tick, "expected a monotonic water clock")
+    if tick == f.tick {
+        return
+    }
+    if f.tick >= 0 {
+        let missed = env.Math.min(11, tick - f.tick - 1)
+        for i in 0..missed {
+            step(f, encoder, f.quiet)
+        }
+    }
+    let batch = if f.count == 0 {
+        f.quiet
+    } else {
+        f.pending.subarray(0, f.count * 4)
+    }
+    step(f, encoder, batch)
+    f.count = 0
+    f.tick = tick
+}
+
+@export("destroy")
+func destroy(f: browser.Value) {
+    if !f.closed {
+        for resource in f.owned {
+            resource.destroy()
+        }
+        f.owned.length = 0
+        f.closed = true
+    }
+}
+
+func shader() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "override width: u32;\n"
+    code += "override height: u32;\n"
+    code += "override wave: f32;\n"
+    code += "override diffusion: f32;\n"
+    code += "override decay: f32;\n"
+    code += "override depth: f32;\n"
+    code += "override slope: f32;\n"
+    code += "override speed: f32;\n"
+    code += "struct Cell " + open + " level: f32, delta: f32, push: i32 }\n"
+    code += "struct Target " + open + " level: f32, delta: f32, push: atomic<i32> }\n"
+    code += "@group(0) @binding(0) var<storage,read> impulses: array<vec4f>;\n"
+    code += "@group(0) @binding(1) var<storage,read_write> hits: array<Target>;\n"
+    code += "@group(0) @binding(2) var<storage,read> src: array<Cell>;\n"
+    code += "@group(0) @binding(3) var<storage,read_write> dst: array<Cell>;\n"
+    code += "@group(0) @binding(4) var surface: texture_storage_2d<rgba16float,write>;\n"
+    code += "\n"
+    // Scatter the divergence of a compact radial flux over one footprint.
+    // Adjacent cells round the same face once with opposite signs. Exterior
+    // fluxes vanish, so a contact moves water without adding net volume.
+    code += "@compute @workgroup_size(64)\n"
+    code += "fn scatter(@builtin(workgroup_id) group: vec3u,\n"
+    code += "           @builtin(num_workgroups) count: vec3u,\n"
+    code += "           @builtin(local_invocation_index) lane: u32) " + open + "\n"
+    code += "    let p = impulses[group.x];\n"
+    code += "    let extent = vec2f(f32(width),f32(height));\n"
+    code += "    let lo = vec2u(clamp(ceil(p.xy-vec2f(p.z+0.5)),vec2f(0),extent));\n"
+    code += "    let hi = vec2u(clamp(floor(p.xy+vec2f(p.z+0.5))+vec2f(1),vec2f(0),extent));\n"
+    code += "    let span = hi-lo;\n"
+    code += "    for (var i=64u*group.y+lane; i<span.x*span.y; i+=64u*count.y) " + open + "\n"
+    code += "        let cell = lo+vec2u(i%span.x,i/span.x);\n"
+    code += "        let q = vec2f(cell);\n"
+    code += "        let faces = q.xxyy+vec4f(0.5,-0.5,0.5,-0.5)-p.xxyy;\n"
+    code += "        let along = faces/p.z;\n"
+    code += "        let across = (q-p.xy).yyxx/p.z;\n"
+    code += "        let kernel = max(vec4f(0),vec4f(1)-along*along-across*across);\n"
+    // 65536 units per depth. Four faces times 128 coincident
+    // impulses stay within signed i32 even at the saturation limit.
+    code += "        let raw = faces*(kernel*kernel*kernel)*(32768.0*p.w);\n"
+    code += "        let quantized = vec4i(round(clamp(raw,vec4f(-4194303),vec4f(4194303))));\n"
+    code += "        let interior = vec4<bool>(cell.x+1u<width,cell.x>0u,cell.y+1u<height,cell.y>0u);\n"
+    code += "        let flux = select(vec4i(0),quantized,interior);\n"
+    code += "        let push = flux.x-flux.y+flux.z-flux.w;\n"
+    code += "        if (push!=0) " + open + " atomicAdd(&hits[cell.y*width+cell.x].push,push); }\n"
+    code += "    }\n"
+    code += "}\n"
+    code += "\n"
+    // The dispatch boundary makes the atomic writes visible. Read the same
+    // packed cells as ordinary storage throughout the stencil, then reset
+    // the impulse lane on the opposite grid for its next turn.
+    code += "fn stateAt(i: u32) -> vec2f " + open + "\n"
+    code += "    let sample = src[i];\n"
+    code += "    let h = sample.level+f32(sample.push)*(1.0/65536.0);\n"
+    code += "    return vec2f(h,sample.delta);\n"
+    code += "}\n"
+    code += "\n"
+    code += "@compute @workgroup_size(16,8)\n"
+    code += "fn advance(@builtin(global_invocation_id) id: vec3u) " + open + "\n"
+    code += "    if (id.x>=width || id.y>=height) " + open + " return; }\n"
+    code += "    let i = id.y*width+id.x;\n"
+    code += "    let center = stateAt(i);\n"
+    code += "    let west = stateAt(i-min(id.x,1u));\n"
+    code += "    let east = stateAt(i+min(width-1u-id.x,1u));\n"
+    code += "    let north = stateAt(i-width*min(id.y,1u));\n"
+    code += "    let south = stateAt(i+width*min(height-1u-id.y,1u));\n"
+    // Integrate velocity before height. Opposing fluxes cancel at
+    // shared faces. Clipping internal velocities would inject a bias
+    // when many disturbances land on the same cell.
+    code += "    let lap = ((west-center)+(east-center))+((north-center)+(south-center));\n"
+    code += "    let delta = center.y+wave*lap.x+diffusion*lap.y;\n"
+    code += "    let next = decay*(center.x+delta);\n"
+    code += "    dst[i] = Cell(next,decay*delta,0);\n"
+    // The public surface stays within one depth even during overload.
+    // Its gradients and velocity use the same bounded heights.
+    code += "    let edges = clamp(vec4f(east.x,south.x,west.x,north.x),vec4f(-1),vec4f(1));\n"
+    code += "    let level = clamp(center.x,-1.0,1.0);\n"
+    code += "    let rate = clamp(next,-1.0,1.0)-level;\n"
+    code += "    textureStore(surface,vec2i(id.xy),vec4f((edges.xy-edges.zw)*slope,depth*level,speed*rate));\n"
+    code += "}\n"
+    return code
+}

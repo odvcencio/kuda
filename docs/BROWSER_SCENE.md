@@ -59,6 +59,28 @@ world.onPointer = |event: browser.Value, ray: browser.Value| {
 
 The clock reports elapsed seconds and a frame step capped at 0.1 seconds. It pauses in hidden tabs. The pointer hook receives the original event and a world-space ray. Return `false` to consume the event. A static scene redraws only on input or resize. Call `scene.draw(world)` after changing an object from another callback.
 
+## Make a tap disturb a reflection
+
+Run the [water example](../examples/browser_water/main.kd) with the same build command. Tap the floor or drag to orbit the sculpture. The point under the pointer stays in world coordinates as the camera moves.
+
+Import `std.water` and pass the same WebGPU device to the field and the scene. The example puts a 6.4 m square of water around the origin. At 256 cells per side, each cell spans 2.5 cm.
+
+```kuda
+let field = water.create(device, browser.Object.{ width: 256, height: 256, cell: 0.025, x: -3.2, z: -3.2 })
+let reflection = browser.Object.{ height: 0, water: field }
+let world = scene.create(browser.Object.{ device: device, studio: false, floorY: 0, reflection: reflection })
+scene.floor(world, browser.Object.{ color: "#123a44", roughness: 0.13 })
+world.onTick = |seconds: f64, delta: f64| {
+    // Keep requesting frames while the waves travel.
+}
+world.onEncode = |encoder: browser.Value, seconds: f64| water.advance(field, encoder, seconds)
+water.drop(field, 0, 0, 0.13, -0.014)
+```
+
+Add objects to reflect and call `scene.show(world)`. Set `onEncode` before showing the scene. The renderer calls it after uploading the pose and lights, before culling or drawing. Record compute work on the supplied encoder. The renderer finishes and submits it. The hook survives canvas resizes.
+
+The last line queues a 14 mm depression at the origin with a radius of 13 cm. The [water reference](WEB_AND_GFX3D.md#simulate-ripples-on-a-reflecting-plane) explains how to set the depth and rate. When removing this scene, call `scene.destroy(world)`, then `water.destroy(field)`. Release your device after its last user is gone.
+
 ## Bring your own mesh
 
 Each vertex contains position XYZ, normal XYZ and UV. Indices form counterclockwise triangles. Use number arrays or typed arrays. Kuda copies them and checks the indices before choosing 16 or 32 bits.
