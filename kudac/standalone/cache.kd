@@ -17,7 +17,14 @@ const (
     // More than this and cacheTrim drops entries, down to three quarters.
     CacheMostBytes: u64 = 268435456
     CacheMostPrograms: usize = 512
-    CacheDomain: str = "kuda-build-cache-v2"
+    CacheDomain: str = "kuda-build-cache-v3"
+    CachePkgCheckDomain: str = "kuda-pkg-check-v2"
+    CacheNormCode: u8 = 0
+    CacheNormString: u8 = 1
+    CacheNormTriple: u8 = 2
+    CacheNormChar: u8 = 3
+    CacheNormLineComment: u8 = 4
+    CacheNormBlockComment: u8 = 5
 )
 
 var noCache: bool
@@ -136,6 +143,174 @@ func cachePutBytes(data: []u8) {
 
 func cachePutStr(s: str) {
     cachePutBytes(s.bytes())
+}
+
+func cacheIsIdentByte(b: u8) -> bool {
+    return (b >= ByteLowerA && b <= ByteLowerZ) || (b >= ByteUpperA && b <= ByteUpperZ) || (b >= ByteZero && b <= ByteNine) || b == ByteUnderscore
+}
+
+func cacheNormFlush(pos: usize) -> usize {
+    if pos == 0 {
+        return 0
+    }
+    cachePutU64(pos as u64)
+    kudac.pkg_sha256_update(cacheChunkBuf[0..pos])
+    return 0
+}
+
+func cacheNormEmit(b: u8, pos: usize) -> usize {
+    cacheChunkBuf[pos] = b
+    let next = pos + 1
+    if next == cacheChunkBuf.len {
+        return cacheNormFlush(next)
+    }
+    return next
+}
+
+// Hash a Kuda (.kd) source buffer after stripping comments and normalizing
+// horizontal whitespace outside literals while preserving every newline byte
+// so line numbers in panics, traps, and assert messages remain identical.
+// Uses chunked framing terminated by a 0-length chunk so boundaries between
+// consecutive files cannot collide.
+func cachePutNormalizedKuda(data: []u8) {
+    var pos: usize
+    var i: usize
+    var state = CacheNormCode
+    var escaped = false
+    var pendingSpace = false
+    var lineHasToken = false
+    while i < data.len {
+        let b = data[i]
+        match state {
+            CacheNormLineComment => {
+                if b == ByteNewline {
+                    pos = cacheNormEmit(ByteNewline, pos)
+                    state = CacheNormCode
+                    pendingSpace = false
+                    lineHasToken = false
+                }
+                i += 1
+            },
+            CacheNormBlockComment => {
+                if b == ByteStar && i + 1 < data.len && data[i + 1] == ByteSlash {
+                    if lineHasToken {
+                        pendingSpace = true
+                    }
+                    state = CacheNormCode
+                    i += 2
+                } else {
+                    if b == ByteNewline {
+                        pos = cacheNormEmit(ByteNewline, pos)
+                        pendingSpace = false
+                        lineHasToken = false
+                    }
+                    i += 1
+                }
+            },
+            CacheNormString => {
+                pos = cacheNormEmit(b, pos)
+                if escaped {
+                    escaped = false
+                } else if b == ByteBackslash {
+                    escaped = true
+                } else if b == ByteQuote {
+                    state = CacheNormCode
+                }
+                i += 1
+            },
+            CacheNormTriple => {
+                if escaped {
+                    pos = cacheNormEmit(b, pos)
+                    escaped = false
+                    i += 1
+                } else if b == ByteBackslash {
+                    pos = cacheNormEmit(b, pos)
+                    escaped = true
+                    i += 1
+                } else if b == ByteQuote && i + 2 < data.len && data[i + 1] == ByteQuote && data[i + 2] == ByteQuote {
+                    pos = cacheNormEmit(ByteQuote, pos)
+                    pos = cacheNormEmit(ByteQuote, pos)
+                    pos = cacheNormEmit(ByteQuote, pos)
+                    state = CacheNormCode
+                    i += 3
+                } else {
+                    pos = cacheNormEmit(b, pos)
+                    i += 1
+                }
+            },
+            CacheNormChar => {
+                pos = cacheNormEmit(b, pos)
+                if escaped {
+                    escaped = false
+                } else if b == ByteBackslash {
+                    escaped = true
+                } else if b == ByteSQuote || b == ByteNewline {
+                    state = CacheNormCode
+                    if b == ByteNewline {
+                        pendingSpace = false
+                        lineHasToken = false
+                    }
+                }
+                i += 1
+            },
+            _ => {
+                if b == ByteNewline {
+                    pos = cacheNormEmit(ByteNewline, pos)
+                    pendingSpace = false
+                    lineHasToken = false
+                    i += 1
+                } else if b == ByteSpace || b == ByteTab || b == ByteCR {
+                    if (b == ByteSpace || b == ByteTab) && lineHasToken {
+                        pendingSpace = true
+                    }
+                    i += 1
+                } else if b == ByteSlash && i + 1 < data.len && data[i + 1] == ByteSlash {
+                    state = CacheNormLineComment
+                    i += 2
+                } else if b == ByteSlash && i + 1 < data.len && data[i + 1] == ByteStar {
+                    state = CacheNormBlockComment
+                    i += 2
+                } else if b == ByteQuote {
+                    if pendingSpace {
+                        pos = cacheNormEmit(ByteSpace, pos)
+                        pendingSpace = false
+                    }
+                    lineHasToken = true
+                    let isBytePrefix = i > 0 && data[i - 1] == ByteLowerB && (i < 2 || !cacheIsIdentByte(data[i - 2]))
+                    if !isBytePrefix && i + 2 < data.len && data[i + 1] == ByteQuote && data[i + 2] == ByteQuote {
+                        pos = cacheNormEmit(ByteQuote, pos)
+                        pos = cacheNormEmit(ByteQuote, pos)
+                        pos = cacheNormEmit(ByteQuote, pos)
+                        state = CacheNormTriple
+                        i += 3
+                    } else {
+                        pos = cacheNormEmit(ByteQuote, pos)
+                        state = CacheNormString
+                        i += 1
+                    }
+                } else if b == ByteSQuote {
+                    if pendingSpace {
+                        pos = cacheNormEmit(ByteSpace, pos)
+                        pendingSpace = false
+                    }
+                    lineHasToken = true
+                    pos = cacheNormEmit(ByteSQuote, pos)
+                    state = CacheNormChar
+                    i += 1
+                } else {
+                    if pendingSpace {
+                        pos = cacheNormEmit(ByteSpace, pos)
+                        pendingSpace = false
+                    }
+                    lineHasToken = true
+                    pos = cacheNormEmit(b, pos)
+                    i += 1
+                }
+            },
+        }
+    }
+    pos = cacheNormFlush(pos)
+    cachePutU64(0u64)
 }
 
 // Mix the bytes of the compiler and of its library into four numbers. This
@@ -426,6 +601,8 @@ func cacheComputeKey() -> bool uses /fs:ro, /env:ro {
         }
         if trusted[u] {
             cacheMixBytes(storage[begin..end])
+        } else if suffix(unitName[u], ".kd") {
+            cachePutNormalizedKuda(storage[begin..end])
         } else {
             cachePutBytes(storage[begin..end])
         }
@@ -572,11 +749,11 @@ func cacheBundleCheckHit(table: []u8, data: []u8) -> bool uses /fs:ro {
 
 func cachePkgCheckHit(pkgName: str, isRootTests: bool, snap: []u8, files: []str, ends: []usize) -> bool uses /fs:ro {
     cacheAuxPathLen = 0
-    if !cacheAuxEnabled || !cacheSelfReady {
+    guard cacheAuxEnabled && cacheSelfReady && files.len == ends.len else {
         return false
     }
     kudac.pkg_sha256_init()
-    cachePutStr("kuda-pkg-check-v1")
+    cachePutStr(CachePkgCheckDomain)
     cachePutBytes(cacheSelfShaHex[..])
     cachePutStr(pkgName)
     cachePutBool(isRootTests)
@@ -584,11 +761,24 @@ func cachePkgCheckHit(pkgName: str, isRootTests: bool, snap: []u8, files: []str,
         cachePutU64(cachePkgDepsMix[i])
     }
     cachePutU64(files.len as u64)
+    var prev: usize
     for i in 0..files.len {
         cachePutStr(files[i])
-        cachePutU64(ends[i] as u64)
+        let stop = ends[i]
+        if stop < prev || stop > snap.len {
+            return false
+        }
+        var fileEnd = stop
+        if fileEnd > prev && snap[fileEnd - 1] == ByteNewline {
+            fileEnd -= 1
+        }
+        if suffix(files[i], ".kd") {
+            cachePutNormalizedKuda(snap[prev..fileEnd])
+        } else {
+            cachePutBytes(snap[prev..fileEnd])
+        }
+        prev = stop
     }
-    cachePutBytes(snap)
     if !kudac.pkg_sha256_final() {
         return false
     }
