@@ -1528,7 +1528,9 @@ func setupTemporal(s: browser.Value, opts: browser.Value) {
     let weight = setting(opts.weight ?? 0.88, 0, 0.97)
     let shutter = setting(opts.shutter ?? 0, 0, 1)
     let spread = setting(opts.spread ?? 1, 0, 1)
-    let h = browser.Object.{ weight: weight, shutter: shutter, phase: 0, valid: false, slot: 0, frames: [], groups: [] }
+    let settle = opts.settle ?? false
+    require(browser.Type(settle) == "boolean", "temporal.settle must be a boolean")
+    let h = browser.Object.{ weight: weight, shutter: shutter, phase: 0, valid: false, slot: 0, frames: [], groups: [], settle: settle && spread > 0, refined: 0 }
     h.previous = allocate(s, s.world.size, u.STORAGE + u.COPY_DST)
     h.uniform = allocate(s, 160, u.UNIFORM + u.COPY_DST)
     h.values = browser.New(env.Float32Array, 40)
@@ -1559,12 +1561,14 @@ func resetHistory(s: browser.Value) {
     if s.temporal {
         s.temporal.valid = false
         s.temporal.phase = 0
+        s.temporal.refined = 0
     }
 }
 
 func beginTemporal(s: browser.Value, frame: browser.Value) {
     let h = s.temporal
     let v = h.values
+    h.refined = 0
     if h.valid {
         v[32] = h.jitter[2 * h.phase]
         v[33] = h.jitter[2 * h.phase + 1]
@@ -1582,12 +1586,49 @@ func beginTemporal(s: browser.Value, frame: browser.Value) {
 func resolveTemporal(s: browser.Value, enc: browser.Value) {
     let h = s.temporal
     let i = h.slot
-    enc.copyBufferToBuffer(s.world, 0, h.previous, 0, s.world.size)
+    if h.refined == 0 {
+        enc.copyBufferToBuffer(s.world, 0, h.previous, 0, s.world.size)
+    }
     fullscreen(enc, "temporal", h.resolve, h.groups[i], h.frames[i])
     s.film.read = h.reads[i]
     s.film.combine = h.combines[i]
     h.slot = 1 - i
     h.valid = true
+}
+
+// Draw one sample of the last stationary view. Return true while another
+// sample is due. Reuse the recorded visibility, lighting and shadow passes.
+// No user callback, simulation or clock runs during refinement.
+@export("refineScene3D")
+func refineScene3D(s: browser.Value) -> bool {
+    let h = s.temporal
+    if s.closed || !h || !h.settle || !h.valid || s.tracing || s.beforeCull || s.afterOpaque || h.refined >= 9 {
+        return false
+    }
+    let v = h.values
+    if h.refined < 8 {
+        // Interleave opposite halves so early pairs are nearly centered.
+        let j = browser.Global().Math.floor(h.refined / 2) + 4 * (h.refined % 2)
+        v[32] = h.jitter[2 * j]
+        v[33] = h.jitter[2 * j + 1]
+    } else {
+        // Leave depth and the next motion estimate at the pixel center.
+        v[32] = 0
+        v[33] = 0
+    }
+    h.refined += 1
+    // A negative weight selects the arithmetic mean in scene-linear HDR.
+    // The first tap replaces all history from the moving view.
+    v[34] = -1 / h.refined
+    v[35] = 0
+    let d = s.device
+    d.queue.writeBuffer(h.uniform, 0, v)
+    let enc = d.createCommandEncoder()
+    project(s, enc, "scene")
+    resolveTemporal(s, enc)
+    renderFilm(s.film, enc, s.context.getCurrentTexture().createView(), v.subarray(16, 32))
+    d.queue.submit([enc.finish()])
+    return h.refined < 9
 }
 
 func historyStruct() -> str {
@@ -1673,6 +1714,11 @@ func temporalShader() -> str {
     code += "    let signal = textureLoad(raw,at,0).xyz;\n"
     code += "    let v = textureLoad(flow,at,0);\n"
     code += "    let current = vec4f(signal,v.w);\n"
+    code += "    if (history.sample.z < 0.0) " + open + "\n"
+    code += "        if (history.sample.z == -1.0) " + open + " return current; }\n"
+    code += "        let mean = mix(textureLoad(last,at,0).xyz,signal,-history.sample.z);\n"
+    code += "        return vec4f(mean,v.w);\n"
+    code += "    }\n"
     code += "    let old = p.xy + v.xy;\n"
     code += "    if (history.sample.z==0.0 || v.z<=0.0 || v.w<=0.0 ||\n"
     code += "        any(old<vec2f(0.5)) || any(old>history.size.xy-0.5)) " + open + " return current; }\n"

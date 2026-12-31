@@ -175,12 +175,26 @@ You can also pass the same `film` to `std.scene3d.createScene3D`. Temporal filte
 | `weight` | 0.88 | Maximum fraction of the previous image to keep, from 0 to 0.97. Lower it if lighting changes quickly. |
 | `spread` | 1 | Width of the eight-sample subpixel pattern in pixels, from 0 to 1. Zero disables jitter. |
 | `shutter` | 0 | Exposure as a fraction of the last frame interval, from 0 to 1. For example, 0.5 gives a half-frame exposure. Blur covers at most 32 pixels. |
+| `settle` | false | Refine a stationary view with nine samples, then stop drawing. Requires a positive `spread`. |
 
 Import `std.scene3d` and call `scene3d.resetHistory(world.renderer)` before the next draw after a camera cut, a seek or a teleport. For a low-level scene, pass the renderer directly. The next frame starts with a centered sample and no motion blur. Continuous moves need no reset. Resizing creates fresh history.
 
 The renderer tracks the camera and each instance transform. It rejects samples whose depth no longer matches and limits old color to the current neighborhood. Meshes with `motionExtent` can change their vertices between frames, so the renderer skips history and blur for those pixels. A custom `afterOpaque` hook still draws into a single color target. Its pixels use the underlying geometry's motion.
 
 Budget 24 extra bytes per pixel for two HDR history textures and a motion texture, about 84 MiB at 2560 × 1440, plus a copy of the instance transforms. These resources stay on the GPU.
+
+## Smooth edges when the camera stops
+
+Try the [studio camera](../examples/browser_studio/main.kd). Drag to rotate it, then release. Watch the edge of the lens and the thin markings around it.
+
+```kuda
+let film = browser.Object.{ temporal: browser.Object.{ settle: true } }
+let world = scene.create(browser.Object.{ film: film })
+```
+
+`std.scene` draws the new view immediately. When the view stops changing, it averages eight subpixel samples and a centered sample in linear light, one per animation frame. It reuses the temporal textures, shadows and reflections. A new input or resize takes priority over the next sample. A traced capture cancels the pending refinement.
+
+Automatic refinement runs only without `onTick` and `onEncode`. When you drive the renderer yourself, call `scene3d.refineScene3D(renderer)` once per frame after your last normal draw. Stop when it returns false. It skips renderers with custom GPU hooks. Keep geometry, lights and the camera fixed between samples.
 
 ## Trace a still
 

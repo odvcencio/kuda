@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Browser scenes can [use an HDR panorama](docs/BROWSER_SCENE.md#light-a-scene-with-a-panorama) for lighting, reflections and traced stills. `scene.daylight` builds a sky from a sun direction. Enable soft shadows and contact shading to show where objects meet.
 
+- Set `film.temporal.settle` to [smooth stationary views](docs/BROWSER_SCENE.md#smooth-edges-when-the-camera-stops) with nine samples. Once the picture settles, the browser scene stops drawing until the next input or resize.
+
 - [`std.water`](docs/WEB_AND_GFX3D.md#simulate-ripples-on-a-reflecting-plane) simulates shallow waves on the GPU in browser builds. The [interactive example](examples/browser_water/main.kd) uses the new `std.scene` draw hook to turn a tap into ripples in a reflection.
 
 - A Kuda browser project can now link local packages, embed binary assets and import `std.camera`, `std.scene`, `std.scene3d` and `std.render`. Follow [Build an interactive scene](docs/BROWSER_SCENE.md) to frame and light a scene in a single module.
