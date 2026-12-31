@@ -47,6 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- [Browser OpenPBR materials](docs/BROWSER_SCENE.md#give-a-surface-a-clear-coat) can skip the work for rough diffuse reflection, fuzz and thin film when all three are off. This also works in scenes where neighboring objects use those effects.
+
 - The browser renderer groups depth reads for [reflections on polished surfaces](docs/BROWSER_SCENE.md#reflect-nearby-objects-on-polished-surfaces). It keeps the same search distances, first crossing and five refinement steps.
 
 - [Browser scenes with more than 32 light slots](docs/BROWSER_SCENE.md#light-a-close-subject) can skip more distant lights when shading nearby surfaces. Camera and light data stay the same.

@@ -523,7 +523,18 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
         s.priming = bind(s, s.prime, bindings)
         test = browser.Object.{ format: "depth24plus", depthCompare: "equal", depthWriteEnabled: false }
     }
+    // The full pipeline handles diffuse roughness, thin film and fuzz.
+    // Uniform scenes still create a single shading pipeline.
+    let objects = browser.Global().Object
+    if s.basicPBR && !s.fullPBR {
+        fragment.constants = objects.assign(fragment.constants ?? browser.Object.{  }, browser.Object.{ basicPBR: 1 })
+    }
     s.pipeline = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, fragment: fragment, depthStencil: test })
+    if s.basicPBR && s.fullPBR {
+        let constants = objects.assign(browser.Object.{  }, fragment.constants ?? browser.Object.{  }, browser.Object.{ basicPBR: 1 })
+        let basic = objects.assign(browser.Object.{  }, fragment, browser.Object.{ constants: constants })
+        s.basicPipeline = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, fragment: basic, depthStencil: test })
+    }
     let sampler = d.createSampler(browser.Object.{ addressModeU: "repeat", addressModeV: "repeat", magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", maxAnisotropy: if s.mips {
         4
     } else {
@@ -629,10 +640,17 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     // Slot 0 writes frame 0, so its material group reads frame 1.
     // A pair of groups keeps both render bundles immutable.
     if s.screen {
-        s.altGroup = bind(s, s.pipeline, base.concat([entry(33, s.temporal.frames[0])]))
+        let alternate = base.concat([entry(33, s.temporal.frames[0])])
+        s.altGroup = bind(s, s.pipeline, alternate)
+        if s.basicPipeline {
+            s.basicAltGroup = bind(s, s.basicPipeline, alternate)
+        }
         base.push(entry(33, s.temporal.frames[1]))
     }
     s.group = bind(s, s.pipeline, base)
+    if s.basicPipeline {
+        s.basicGroup = bind(s, s.basicPipeline, base)
+    }
 }
 
 // Dynamic meshes keep their index buffer and a conservative local bound.
@@ -729,6 +747,20 @@ func geometry(s: browser.Value, config: browser.Value) {
             }
         }
         require(item.surface.length == 4 && env.Number.isInteger(item.surface[0]) && item.surface[0] >= 0 && item.surface[0] < config.layers, "invalid texture layer")
+        // The layer index is fixed for all instances, including the
+        // alternate mesh. Material maps can still vary per fragment.
+        if config.openPBR {
+            let material = config.openPBR[item.surface[0]]
+            mesh.basicPBR = (material.base_diffuse_roughness ?? 0) == 0 && (material.fuzz_weight ?? 0) == 0 && (material.thin_film_weight ?? 0) == 0
+            if mesh.low {
+                mesh.low.basicPBR = mesh.basicPBR
+            }
+            if mesh.basicPBR {
+                s.basicPBR = true
+            } else {
+                s.fullPBR = true
+            }
+        }
         for i in 0..mesh.instances {
             let p = 32 * index
             source.set(item.rows.subarray(20 * i, 20 * i + 20), p)
@@ -1060,12 +1092,28 @@ func project(s: browser.Value, enc: browser.Value, kind: str) {
                 record.drawIndexedIndirect(s.args, i * 20)
             }
         }
-        record.setPipeline(pipeline)
-        record.setBindGroup(0, group)
+        // Keep original draw order and equal-depth behavior. Auto layouts
+        // require a matching group for each pipeline and history slot.
+        var active = null
         for i in 0..s.meshes.length {
             let mesh = s.meshes[i]
             if kind != "scene" && mesh.secondary {
                 continue
+            }
+            var next = pipeline
+            var inputs = group
+            if kind == "scene" && s.basicPipeline && mesh.basicPBR {
+                next = s.basicPipeline
+                inputs = if key == "alternate" {
+                    s.basicAltGroup
+                } else {
+                    s.basicGroup
+                }
+            }
+            if next != active {
+                record.setPipeline(next)
+                record.setBindGroup(0, inputs)
+                active = next
             }
             var detail = mesh
             if kind != "scene" && mesh.low {
@@ -1703,6 +1751,9 @@ func lighting(s: browser.Value) -> str {
     } else if layers {
         code += openpbr.shader()
     }
+    if layers {
+        code += "override basicPBR:bool = false;\n"
+    }
     if mirror && mirror.water {
         code += waterShader()
     }
@@ -1775,6 +1826,7 @@ func lighting(s: browser.Value) -> str {
         code += "    let mapped = mappedNormal(unit3(v.normal),v.pos,v.uv,normalXY);\n"
         if layers {
             code += "    var p = opMaterial(u32(v.mat.x),texel.rgb,sample.b,sample.a);\n"
+            code += "    if basicPBR \x7b p.surface.z = 0.; p.fuzz.w = 0.; p.optical.x = 0.; }\n"
             code += "    let albedo = saturate(p.base.xyz*v.tint.rgb);\n"
             code += "    p.base = vec4f(albedo,p.base.w);\n"
             code += "    let roughness = p.surface.x*(1.-0.48*saturate(v.tint.w));\n"
