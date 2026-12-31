@@ -193,6 +193,7 @@ The [compiler manual](../kudac/standalone/README.md#fetch-a-module) describes `k
 | `std.time` | read, write and calculate dates in UTC | `ParseTimestamp(src: []u8) -> Instant ! TimeErr` |
 | `std.math` | sine, exponential and other functions for `f32` and `f64` | `SinF64(x: f64) -> f64` |
 | `std.math3d` | vectors, matrices and fixed-point numbers for 3D | `Vec3Dot(a: Vec3f, b: Vec3f) -> f32` |
+| [`std.camera`](CAMERA.md) | frame a subject with a physical lens and WebGPU depth | `Compose(subject: math3d.Vec3f) -> Frame` |
 | `std.space` | give positions and transforms a type for their space | `Compose<A, B, C>(first: Xform<A, B>, second: Xform<B, C>) -> Xform<A, C>` |
 | `std.sci` | statistics, Fourier transforms, geometry, outward-rounded intervals, strided views and reverse-mode AD | `IvAdd(a: Interval64, b: Interval64) -> Interval64` |
 | `std.keyframes` | read a control curve at any sample rate; convert between frames, beats and milliseconds; ease a movement | `Evaluate(points: []Point, clock: u64, rate: u32, divisor: u32, cursor: &mut usize) -> f64` |
