@@ -212,7 +212,7 @@ It prints `hello` and exits with 9, because `revoke` also ends every handle that
 
 ## Windows on a screen
 
-`window.*` calls need `/window:rw`. They draw on `windows/amd64`. On Linux and macOS the same program builds, and the calls return false, 0 or nothing.
+`window.*` calls need `/window:rw`. The native window backend supports Windows and Linux with X11. Platform-specific features are described below.
 
 | Call | Meaning |
 |---|---|
@@ -228,16 +228,26 @@ It prints `hello` and exits with 9, because `revoke` also ends every handle that
 
 | Element | Value |
 |---|---|
-| 0 to 255 | 1 for a key that is down, by its Windows key code |
+| 0 to 255 | 1 for a key that is down, by Windows virtual key code or X11 keycode |
 | 256, 257 | the window has the focus; the last character |
 | 258, 259, 260 | pointer X, Y and buttons. For a pen: bit 0 is contact, bit 1 the button on its side, bit 5 the eraser |
 | 261 to 268 | a game controller: connected, buttons, two triggers, two sticks |
 | 269 | pressure of the pen, from 0 to 1024; a pen without a sensor reports 1024 |
 | 270 | 2 while a pen touches |
 
+On Windows and Linux, element 261 is 1 when a controller is connected and the window has focus. Otherwise elements 261 through 268 are zero. Element 262 holds the XInput button mask. Elements 263 and 264 report the left and right triggers from 0 to 255. Elements 265 through 268 report left X, left Y, right X and right Y as signed 16-bit values. Right and up are positive. Apply any game-specific deadzone after polling.
+
+If you import `std.window`, `Window.Poll` puts the same values in `WindowEvent.gamepad`. Read `connected`, `buttons`, `left_trigger`, `right_trigger`, `left_x`, `left_y`, `right_x` and `right_y` on that value.
+
+Linux uses the first readable joystick with axis and button mappings from `/dev/input/js0` through `js3`. The kernel's joydev driver calibrates the axes. While focused, a window without a controller checks for a device every 500 ms. Closing the window releases the device.
+
 `window.caption` returns false if no window is open, or if the title is empty, longer than 4,095 bytes or not valid UTF-8. A Windows program with `par`, `chan` or `alt` cannot use it (`KD2415`). The same holds for `net.wss_dial` and the calls that go with it, which [send messages over a secure WebSocket](../kudac/standalone/README.md#send-binary-messages-from-a-windows-window).
 
 Call `window.paste_text` only after the user asked to paste. It works while the window has the focus. It returns the number of bytes in UTF-8, or 0 when there is no text or `out` is too short for all of it.
+
+On Linux with X11, pass at least 277 integers to `window.poll` for optional window controls. Set element 276 before polling. Bit 0 lets the pixel buffer follow resizes up to 4096 pixels on each axis. Bit 1 asks the window manager to toggle fullscreen and clears after one request. A window manager that supports `_NET_WM_STATE_FULLSCREEN` applies the change asynchronously. No keyboard shortcut is reserved.
+
+Elements 271 and 272 report the width and height in pixels that `window.present` expects. Element 273 is 1 after an exposure or resize. Elements 274 and 275 report the X11 screen dimensions. With bit 0 clear, a window keeps its last presentation size.
 
 `window.accelerate`, `mesh`, `scene`, `draw`, `blit`, `flip`, `finish`, `drop` and `readback` draw in 3D through the graphics driver. The comments in [`windows.kd`](../kudac/standalone/runtime/windows.kd) describe their arguments.
 

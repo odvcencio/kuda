@@ -10,6 +10,18 @@ var x11Width: usize
 
 var x11Height: usize
 
+var x11ScreenWidth: usize
+
+var x11ScreenHeight: usize
+
+var x11ClientWidth: usize
+
+var x11ClientHeight: usize
+
+var x11AtomState: u32
+
+var x11AtomFullscreen: u32
+
 var x11Root: u32
 
 var x11Visual: u32
@@ -189,7 +201,17 @@ func x11ConnectUnix(dispNum: usize) -> i32 {
     if fd < 0 {
         return -1
     }
-    let rc = sys(42, fd as usize, (&addr[0]) as usize, 2 + pos + 1, 0, 0, 0)
+    var rc = sys(42, fd as usize, (&addr[0]) as usize, 2 + pos + 1, 0, 0, 0)
+    // Xwayland and Xvfb can expose only an abstract Linux socket, for
+    // example when /tmp/.X11-unix is a read-only mount. Its name starts
+    // with a zero byte and excludes the filesystem path's terminator.
+    if rc == -2 {
+        addr[2] = 0u8
+        for i in 0..pos {
+            addr[3 + i] = path[i]
+        }
+        rc = sys(42, fd as usize, (&addr[0]) as usize, 3 + pos, 0, 0, 0)
+    }
     if rc < 0 {
         sys(3, fd as usize, 0, 0, 0, 0, 0)
         return -1
@@ -329,6 +351,8 @@ func x11Handshake(fd: i32) -> bool {
         return false
     }
     x11Root = x11GetU32(body, screenOff)
+    x11ScreenWidth = x11GetU16(body, screenOff + 20) as usize
+    x11ScreenHeight = x11GetU16(body, screenOff + 22) as usize
     x11Visual = x11GetU32(body, screenOff + 32)
     x11Depth = body[screenOff + 38]
     return x11Root != 0u32 && x11ResMask != 0u32
@@ -416,6 +440,8 @@ func window_open(title: str, width: usize, height: usize, visible: bool) -> bool
     x11Fd = fd
     x11Width = width
     x11Height = height
+    x11ClientWidth = width
+    x11ClientHeight = height
     x11Closed = false
     x11Focused = true
     x11PointerX = 0
@@ -445,7 +471,7 @@ func window_open(title: str, width: usize, height: usize, visible: bool) -> bool
     x11PutU32(cw, 24, x11Visual)
     x11PutU32(cw, 28, 0x00000802u32)
     x11PutU32(cw, 32, 0x000f141eu32)
-    x11PutU32(cw, 36, 0x0020804fu32)
+    x11PutU32(cw, 36, 0x0022804fu32) // also StructureNotify for client size changes
     if !x11WriteAll(x11Fd, cw) {
         window_close()
         return false
@@ -465,6 +491,8 @@ func window_open(title: str, width: usize, height: usize, visible: bool) -> bool
     }
     x11AtomProtocols = x11InternAtom("WM_PROTOCOLS")
     x11AtomDelete = x11InternAtom("WM_DELETE_WINDOW")
+    x11AtomState = x11InternAtom("_NET_WM_STATE")
+    x11AtomFullscreen = x11InternAtom("_NET_WM_STATE_FULLSCREEN")
     x11AtomName = 39u32 // XA_WM_NAME
     x11AtomString = 31u32 // XA_STRING
     if x11AtomProtocols != 0u32 && x11AtomDelete != 0u32 {
@@ -502,6 +530,7 @@ func window_open(title: str, width: usize, height: usize, visible: bool) -> bool
 }
 
 func window_close() {
+    linuxPadClose()
     if x11Fd >= 0 {
         if x11Win != 0u32 {
             var dw: [8]u8
@@ -599,12 +628,37 @@ func window_wait(ms: usize) {
     let _rc = sys(7, (&pfd[0]) as usize, 1, pause, 0, 0, 0)
 }
 
+// Ask the window manager to toggle fullscreen. Its ConfigureNotify
+// supplies the actual client dimensions when the request takes effect.
+func x11ToggleFullscreen() -> bool {
+    var msg: [44]u8
+    msg[0] = 25u8 // SendEvent
+    msg[2] = 11u8
+    x11PutU32(msg, 4, x11Root)
+    x11PutU32(msg, 8, 0x180000u32) // SubstructureNotify | SubstructureRedirect
+    msg[12] = 33u8 // ClientMessage
+    msg[13] = 32u8
+    x11PutU32(msg, 16, x11Win)
+    x11PutU32(msg, 20, x11AtomState)
+    x11PutU32(msg, 24, 2u32) // _NET_WM_STATE_TOGGLE
+    x11PutU32(msg, 28, x11AtomFullscreen)
+    x11PutU32(msg, 36, 1u32) // application
+    return x11WriteAll(x11Fd, msg)
+}
+
 func window_poll(mut input: []mut i32) -> bool {
     if x11Fd < 0 || x11Closed || input.len < 269 {
         return false
     }
     for i in 0..269 {
         input[i] = 0
+    }
+    var repaint = false
+    if input.len >= 277 && (input[276] & 2) != 0 {
+        input[276] &= ~2
+        if !x11ToggleFullscreen() {
+            return false
+        }
     }
     while true {
         let got = x11ReadNonBlock(x11Fd, x11EvBuf[x11EvGot..32])
@@ -671,6 +725,12 @@ func window_poll(mut input: []mut i32) -> bool {
             for i in 0..256 {
                 x11Held[i] = 0u8
             }
+        } else if kind == 12u8 {
+            repaint = true
+        } else if kind == 22u8 && x11GetU32(x11EvBuf, 8) == x11Win {
+            x11ClientWidth = x11GetU16(x11EvBuf, 20) as usize
+            x11ClientHeight = x11GetU16(x11EvBuf, 22) as usize
+            repaint = true
         } else if kind == 33u8 {
             if x11EvBuf[1] == 32u8 && x11AtomProtocols != 0u32 && x11AtomDelete != 0u32 && x11GetU32(x11EvBuf, 4) == x11Win && x11GetU32(x11EvBuf, 8) == x11AtomProtocols && x11GetU32(x11EvBuf, 12) == x11AtomDelete {
                 window_close()
@@ -693,5 +753,24 @@ func window_poll(mut input: []mut i32) -> bool {
     input[258] = x11PointerX
     input[259] = x11PointerY
     input[260] |= x11Buttons
+    if x11Focused {
+        linuxPadPoll(input)
+    }
+    if input.len >= 277 {
+        if (input[276] & 1) != 0 && x11ClientWidth > 0 && x11ClientHeight > 0 && x11ClientWidth <= 4096 && x11ClientHeight <= 4096 {
+            repaint = repaint || x11Width != x11ClientWidth || x11Height != x11ClientHeight
+            x11Width = x11ClientWidth
+            x11Height = x11ClientHeight
+        }
+        input[271] = x11Width as i32
+        input[272] = x11Height as i32
+        input[273] = if repaint {
+            1
+        } else {
+            0
+        }
+        input[274] = x11ScreenWidth as i32
+        input[275] = x11ScreenHeight as i32
+    }
     return true
 }
