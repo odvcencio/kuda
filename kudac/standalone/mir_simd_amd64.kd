@@ -678,11 +678,178 @@ func mirPackedPick(i: usize) -> bool {
     return insts[i].op == MPick && insts[i].c == c && insts[c].op == MFcmp && mirUseCount[c] == 1 && (insts[c].s == CmpUlt || insts[c].s == CmpUgt) && insts[c].a == insts[i].a && insts[c].b == insts[i].b
 }
 
-func mirPackedBody(h: usize, phi: usize, step: usize, lanes: usize) -> bool {
+const MirPackedRegsMax: usize = 16
+
+struct MirPackedPlan {
+    elemTy: usize,
+    stride: usize,
+    scale: usize,
+    isFloat: bool,
+    isInt: bool,
+    wide: bool,
+    width: usize,
+    vecInst: [MirPackedRegsMax]usize,
+    vecReg: [MirPackedRegsMax]usize,
+    vecCount: usize,
+}
+
+struct MirStripAccess {
+    region: usize, // 1 MGlobal, 2 MFrame
+    off: usize,
+    indexed: bool,
+    write: bool,
+}
+
+func mirPackedAssign(plan: &mut MirPackedPlan, inst: usize, liveFp: usize, mut used: usize) -> usize {
+    guard plan.vecCount < MirPackedRegsMax else {
+        return 0
+    }
+    let taken = liveFp | used
+    for r in 3..16 {
+        if ((taken >> r) & 1) == 0 {
+            plan.vecInst[plan.vecCount] = inst
+            plan.vecReg[plan.vecCount] = r
+            plan.vecCount += 1
+            return used | (1 << r)
+        }
+    }
+    return 0
+}
+
+func mirPackedReg(plan: &MirPackedPlan, i: usize) -> usize {
+    if plan.isFloat {
+        return mirFpGoal(i)
+    }
+    for k in 0..plan.vecCount {
+        if plan.vecInst[k] == i {
+            return plan.vecReg[k]
+        }
+    }
+    return 0
+}
+
+func mirPackedOpAllowed(op: usize, plan: &MirPackedPlan) -> bool {
+    if plan.isFloat {
+        return op == MAdd || op == MSub || op == MMul || op == MDiv || op == MSqrt
+    }
+    if op == MMul {
+        return cpuAvx2
+    }
+    return op == MAdd || op == MSub || op == MAnd || op == MOr || op == MXor
+}
+
+func mirPackedInitPlan(elemTy: usize, lanes: usize, plan: &mut MirPackedPlan) -> bool {
+    var stride: usize
+    var scale: usize
+    var isFloat = false
+    var isInt = false
+    if elemTy == F32 {
+        stride = 4
+        scale = 2
+        isFloat = true
+    } else if elemTy == F64 {
+        stride = 8
+        scale = 3
+        isFloat = true
+    } else if elemTy == I32 || elemTy == U32 {
+        stride = 4
+        scale = 2
+        isInt = true
+    } else {
+        return false
+    }
+    var wide = false
+    var width: usize
+    if lanes == 0 {
+        if stride == 4 {
+            wide = cpuAvx2
+            width = if wide {
+                8usize
+            } else {
+                4usize
+            }
+        } else {
+            wide = cpuAvx2
+            width = if wide {
+                4usize
+            } else {
+                2usize
+            }
+        }
+    } else if stride == 4 {
+        guard lanes == 4 || lanes == 8 else {
+            return false
+        }
+        wide = lanes == 8 && cpuAvx2
+        width = if wide {
+            8usize
+        } else {
+            4usize
+        }
+    } else {
+        guard lanes == 2 || lanes == 4 else {
+            return false
+        }
+        wide = lanes == 4 && cpuAvx2
+        width = if wide {
+            4usize
+        } else {
+            2usize
+        }
+    }
+    plan.elemTy = elemTy
+    plan.stride = stride
+    plan.scale = scale
+    plan.isFloat = isFloat
+    plan.isInt = isInt
+    plan.wide = wide
+    plan.width = width
+    plan.vecCount = 0
+    return true
+}
+
+func mirPackedLiveFpMask(h: usize) -> usize {
+    var mask: usize
+    let from = mirBlockFrom[h]
+    let to = mirBlockTo[h]
+    for k in 1..instCount + 1 {
+        let r = mirFpReg[k]
+        if r != 0 && mirBirth[k] <= to && mirDeath[k] >= from {
+            mask |= 1 << (r as usize - 1)
+        }
+    }
+    return mask
+}
+
+func mirPackedBody(h: usize, phi: usize, step: usize, lanes: usize, plan: &mut MirPackedPlan) -> bool {
+    var elemTy: usize
+    var i = insts[phi].next
+    while i != step {
+        let op = insts[i].op
+        if op == MAddr || (op == MFcmp && mirPackedPick(insts[i].next)) {
+            i = insts[i].next
+            continue
+        }
+        elemTy = insts[i].ty
+        break
+    }
+    guard mirPackedInitPlan(elemTy, lanes, plan) else {
+        return false
+    }
+    var liveFp: usize
+    var usedVec: usize
+    if plan.isInt {
+        liveFp = mirPackedLiveFpMask(h)
+    }
+    let mask = if lanes > 0 {
+        lanes * plan.stride - 1
+    } else {
+        0usize
+    }
     var residues: [3]usize
     var writes: usize
     var broadcasts: usize
-    var i = insts[phi].next
+    i = insts[phi].next
     while i != step {
         let op = insts[i].op
         // A field address can remain in the body after a store. Compute
@@ -694,34 +861,57 @@ func mirPackedBody(h: usize, phi: usize, step: usize, lanes: usize) -> bool {
             i = insts[i].next
             continue
         }
-        if op == MFcmp && mirPackedPick(insts[i].next) {
+        if plan.isFloat && op == MFcmp && mirPackedPick(insts[i].next) {
             i = insts[i].next
             continue
         }
-        guard insts[i].ty == F32 else {
+        guard insts[i].ty == plan.elemTy else {
             return false
         }
-        if op != MStore && (mirFpReg[i] == 0 || !mirPackedLocal(i, h)) {
-            return false
+        if op != MStore {
+            guard mirPackedLocal(i, h) else {
+                return false
+            }
+            if plan.isFloat {
+                guard mirFpReg[i] != 0 else {
+                    return false
+                }
+            } else {
+                usedVec = mirPackedAssign(plan, i, liveFp, usedVec)
+                guard usedVec != 0 else {
+                    return false
+                }
+            }
         }
         if op == MLoad || op == MStore {
-            let region = mirPackedRegion(i, lanes * 4 - 1, residues)
-            guard region != 0 else {
-                return false
-            }
-            if op == MLoad && insts[i].b == 0 {
-                broadcasts |= region
-            } else if insts[i].b != phi || insts[i].s != 2 {
+            if lanes > 0 {
+                let region = mirPackedRegion(i, mask, residues)
+                guard region != 0 else {
+                    return false
+                }
+                if op == MLoad && insts[i].b == 0 {
+                    broadcasts |= region
+                } else if insts[i].b != phi || insts[i].s != plan.scale {
+                    return false
+                } else if op == MStore {
+                    writes |= region
+                }
+            } else if op == MLoad && insts[i].b == 0 {
+                // Scalar broadcast; alias check runs in mirStripDisjoint.
+            } else if insts[i].b != phi || insts[i].s != plan.scale {
                 return false
             } else if op == MStore {
-                writes |= region
+                writes = 1
             }
-        } else if op != MAdd && op != MSub && op != MMul && op != MDiv && op != MSqrt && !mirPackedPick(i) {
+        } else if !mirPackedOpAllowed(op, plan) && !(plan.isFloat && mirPackedPick(i)) {
             return false
         }
         i = insts[i].next
     }
-    return writes != 0 && (writes & broadcasts) == 0
+    if lanes > 0 {
+        return writes != 0 && (writes & broadcasts) == 0
+    }
+    return writes != 0
 }
 
 // Emit a three-byte VEX prefix. The high register bits and the first
@@ -748,14 +938,32 @@ func mirVexReg(map: usize, flags: usize, opcode: usize, dst: usize, lhs: usize, 
     byte(0xc0 | ((dst & 7) << 3) | (rhs & 7))
 }
 
-// vmovups or vbroadcastss. The latter reads exactly one f32.
+// vmovups, vbroadcastss, or vbroadcastsd. Broadcasts read exactly one lane.
 func mirYmmMemory(opcode: usize, reg: usize, m: Operand) {
-    if opcode == 0x18 {
+    if opcode == 0x18 || opcode == 0x19 {
         mirVex(2, 5, reg, 0, m.base > 8, m.index > 8)
     } else {
         mirVex(1, 4, reg, 0, m.base > 8, m.index > 8)
     }
     byte(opcode)
+    memoryAddress(reg, m)
+}
+
+func mirYmmMemoryPd(opcode: usize, reg: usize, m: Operand) {
+    mirVex(1, 5, reg, 0, m.base > 8, m.index > 8)
+    byte(opcode)
+    memoryAddress(reg, m)
+}
+
+func mirYmmMemoryDqu(opcode: usize, reg: usize, m: Operand) {
+    mirVex(1, 6, reg, 0, m.base > 8, m.index > 8)
+    byte(opcode)
+    memoryAddress(reg, m)
+}
+
+func mirYmmMemoryBd(reg: usize, m: Operand) {
+    mirVex(2, 5, reg, 0, m.base > 8, m.index > 8)
+    byte(0x58)
     memoryAddress(reg, m)
 }
 
@@ -774,44 +982,121 @@ func mirYmmSplat(x: usize, scratch: usize) {
     mirVexReg(2, 5, 0x18, scratch, 0, src) // vbroadcastss
 }
 
+func mirYmmSplatTyped(x: usize, scratch: usize, plan: &MirPackedPlan) {
+    if plan.isInt {
+        if mirSpot[x] != 0 && mirReg[x] == 0 {
+            mirYmmMemoryBd(scratch, mirSlotAt(mirSpot[x] - 1))
+            return
+        }
+        let reg = mirRegister(x, 0)
+        mirVexReg(1, 1, 0x6e, scratch, 0, reg) // vmovd
+        mirVexReg(2, 5, 0x58, scratch, 0, scratch) // vpbroadcastd
+        return
+    }
+    if plan.elemTy == F64 {
+        var src = scratch
+        if mirFpReg[x] != 0 {
+            src = mirFpGoal(x)
+        } else if mirSpot[x] != 0 && mirReg[x] == 0 {
+            mirYmmMemory(0x19, scratch, mirSlotAt(mirSpot[x] - 1)) // vbroadcastsd
+            return
+        } else {
+            let reg = mirRegister(x, 0)
+            mirVexReg(1, 0x81, 0x6e, scratch, 0, reg) // vmovq
+        }
+        mirVexReg(2, 5, 0x19, scratch, 0, src) // vbroadcastsd
+        return
+    }
+    mirYmmSplat(x, scratch)
+}
+
 func mirPackedSplat(r: usize) {
     mirXmmReg(0, 0x0f, 0xc6, r, r) // shufps r, r, 0
     byte(0)
 }
 
-func mirPackedInput(x: usize, h: usize, scratch: usize, wide: bool) -> usize {
-    if insts[x].block == h {
-        return mirFpGoal(x)
+func mirPackedSplatTyped(r: usize, plan: &MirPackedPlan) {
+    if plan.elemTy == F64 {
+        mirXmmReg(0x66, 0x0f, 0x14, r, r) // unpcklpd r, r (pure SSE2)
+    } else if plan.isInt {
+        mirXmmReg(0x66, 0x0f, 0x70, r, r) // pshufd r, r, 0
+        byte(0)
+    } else {
+        mirPackedSplat(r)
     }
-    if wide {
-        mirYmmSplat(x, scratch)
+}
+
+func mirPackedCopy(dst: usize, src: usize, plan: &MirPackedPlan) {
+    if dst == src {
+        return
+    }
+    if plan.isInt {
+        mirXmmReg(0x66, 0x0f, 0x6f, dst, src) // movdqa
+    } else {
+        mirFpCopy(dst, src, plan.elemTy)
+    }
+}
+
+func mirPackedInput(x: usize, h: usize, scratch: usize, plan: &MirPackedPlan) -> usize {
+    if insts[x].block == h {
+        return mirPackedReg(plan, x)
+    }
+    if plan.wide {
+        mirYmmSplatTyped(x, scratch, plan)
+    } else if plan.isInt {
+        if mirSpot[x] != 0 && mirReg[x] == 0 {
+            byte(0x66)
+            memory(0x0f6e, scratch, false, mirSlotAt(mirSpot[x] - 1)) // movd
+        } else {
+            let reg = mirRegister(x, 0)
+            mirXmmGpr64(0x6e, scratch, reg) // movq
+        }
+        mirPackedSplatTyped(scratch, plan)
     } else {
         mirFpFetch(scratch, x)
-        mirPackedSplat(scratch)
+        mirPackedSplatTyped(scratch, plan)
     }
     return scratch
 }
 
-func mirPackedInstruction(i: usize, h: usize, wide: bool, offset: usize) {
-    let op = insts[i].op
-    if op == MAddr {
-        mirOne(i, 0)
-        return
+func mirPackedAddr(i: usize, extra: usize, phi: usize, plan: &MirPackedPlan, dynamic: bool, scalar: bool) -> Operand {
+    var addr = mirBaseOf(insts[i].a, insts[i].n + extra, 0)
+    if dynamic && !scalar {
+        let idxReg = mirRegister(phi, 1)
+        addr.index = idxReg + 1
+        addr.scale = plan.scale
     }
-    if op == MFcmp {
+    return addr
+}
+
+func mirPackedInstruction(i: usize, h: usize, phi: usize, offset: usize, plan: &MirPackedPlan, dynamic: bool) {
+    let op = insts[i].op
+    if op == MAddr || op == MFcmp {
         return
     }
     if op == MStore {
-        let src = mirPackedInput(insts[i].c, h, 1, wide)
-        let addr = mirBaseOf(insts[i].a, insts[i].n + offset, 0)
-        if wide {
-            mirYmmMemory(0x11, src, addr)
+        let src = mirPackedInput(insts[i].c, h, 1, plan)
+        let addr = mirPackedAddr(i, offset, phi, plan, dynamic, false)
+        if plan.wide {
+            if plan.isInt {
+                mirYmmMemoryDqu(0x7f, src, addr)
+            } else if plan.elemTy == F64 {
+                mirYmmMemoryPd(0x11, src, addr)
+            } else {
+                mirYmmMemory(0x11, src, addr)
+            }
+        } else if plan.isInt {
+            byte(0xf3)
+            memory(0x0f7f, src, false, addr) // movdqu
+        } else if plan.elemTy == F64 {
+            byte(0x66)
+            memory(0x0f11, src, false, addr) // movupd
         } else {
-            memory(0x0f11, src, false, addr)
+            memory(0x0f11, src, false, addr) // movups
         }
         return
     }
-    let dst = mirFpGoal(i)
+    let dst = mirPackedReg(plan, i)
     if op == MLoad {
         let scalar = insts[i].b == 0
         let extra = if scalar {
@@ -819,55 +1104,349 @@ func mirPackedInstruction(i: usize, h: usize, wide: bool, offset: usize) {
         } else {
             offset
         }
-        let addr = mirBaseOf(insts[i].a, insts[i].n + extra, 0)
-        if wide {
-            mirYmmMemory(if scalar {
-                0x18usize
+        let addr = mirPackedAddr(i, extra, phi, plan, dynamic, scalar)
+        if plan.wide {
+            if plan.isInt {
+                if scalar {
+                    mirYmmMemoryBd(dst, addr)
+                } else {
+                    mirYmmMemoryDqu(0x6f, dst, addr)
+                }
+            } else if plan.elemTy == F64 {
+                if scalar {
+                    mirYmmMemory(0x19, dst, addr)
+                } else {
+                    mirYmmMemoryPd(0x10, dst, addr)
+                }
             } else {
-                0x10usize
-            }, dst, addr)
+                mirYmmMemory(if scalar {
+                    0x18usize
+                } else {
+                    0x10usize
+                }, dst, addr)
+            }
         } else if scalar {
-            mirFpLoadMem(dst, addr, F32)
-            mirPackedSplat(dst)
+            if plan.isInt {
+                byte(0x66)
+                memory(0x0f6e, dst, false, addr) // movd
+            } else {
+                mirFpLoadMem(dst, addr, plan.elemTy)
+            }
+            mirPackedSplatTyped(dst, plan)
+        } else if plan.isInt {
+            byte(0xf3)
+            memory(0x0f6f, dst, false, addr) // movdqu
+        } else if plan.elemTy == F64 {
+            byte(0x66)
+            memory(0x0f10, dst, false, addr) // movupd
         } else {
             memory(0x0f10, dst, false, addr) // movups
         }
         return
     }
-    let lhs = mirPackedInput(insts[i].a, h, 0, wide)
+    let lhs = mirPackedInput(insts[i].a, h, 0, plan)
     if op == MSqrt {
-        if wide {
-            mirVexReg(1, 4, 0x51, dst, 0, lhs) // vsqrtps
+        if plan.wide {
+            let flags = if plan.elemTy == F64 {
+                5usize
+            } else {
+                4usize
+            }
+            mirVexReg(1, flags, 0x51, dst, 0, lhs) // vsqrtps / vsqrtpd
         } else {
-            mirXmmReg(0, 0x0f, 0x51, dst, lhs) // sqrtps
+            let pfx = if plan.elemTy == F64 {
+                0x66usize
+            } else {
+                0usize
+            }
+            mirXmmReg(pfx, 0x0f, 0x51, dst, lhs) // sqrtps / sqrtpd
         }
         return
     }
-    let rhs = mirPackedInput(insts[i].b, h, 1, wide)
-    var opcode: usize = 0x58 // addps
+    let rhs = mirPackedInput(insts[i].b, h, 1, plan)
+    if plan.isInt {
+        if op == MMul {
+            // SSE2 lacks pmulld; guarded to cpuAvx2 in mirPackedOpAllowed.
+            let flags = if plan.wide {
+                5usize
+            } else {
+                1usize
+            }
+            mirVexReg(2, flags, 0x40, dst, lhs, rhs) // vpmulld
+            return
+        }
+        let opcode = match op {
+            MAdd => 0xfeusize, // paddd
+            MSub => 0xfausize, // psubd
+            MAnd => 0xdbusize, // pand
+            MOr => 0xebusize, // por
+            _ => 0xefusize, // pxor
+        }
+        if plan.wide {
+            mirVexReg(1, 5, opcode, dst, lhs, rhs)
+            return
+        }
+        var out = dst
+        if dst == rhs {
+            out = 2
+        }
+        mirPackedCopy(out, lhs, plan)
+        mirXmmReg(0x66, 0x0f, opcode, out, rhs)
+        mirPackedCopy(dst, out, plan)
+        return
+    }
+    var opcode: usize = 0x58 // addps / addpd
     if op == MSub {
         opcode = 0x5c
     } else if op == MMul {
         opcode = 0x59
     } else if op == MDiv {
-        opcode = 0x5e // divps
+        opcode = 0x5e
     } else if op == MPick {
         opcode = 0x5d
         if insts[insts[i].c].s == CmpUgt {
             opcode = 0x5f
         }
     }
-    if wide {
-        mirVexReg(1, 4, opcode, dst, lhs, rhs)
+    if plan.wide {
+        let flags = if plan.elemTy == F64 {
+            5usize
+        } else {
+            4usize
+        }
+        mirVexReg(1, flags, opcode, dst, lhs, rhs)
         return
+    }
+    let pfx = if plan.elemTy == F64 {
+        0x66usize
+    } else {
+        0usize
     }
     var out = dst
     if dst == rhs {
         out = 2
     }
-    mirFpCopy(out, lhs, F32)
-    mirXmmReg(0, 0x0f, opcode, out, rhs)
-    mirFpCopy(dst, out, F32)
+    mirPackedCopy(out, lhs, plan)
+    mirXmmReg(pfx, 0x0f, opcode, out, rhs)
+    mirPackedCopy(dst, out, plan)
+}
+
+// Find a dominating upper bound on limit (0 if none proven).
+func mirStripMaxBound(h: usize, limit: usize) -> usize {
+    let real = mirReal(limit)
+    if insts[real].op == MConst {
+        return insts[real].n
+    }
+    if insts[real].op == MAnd && insts[insts[real].b].op == MConst {
+        return insts[insts[real].b].n
+    }
+    var bound: usize
+    var b = blocks[h].above
+    var steps: usize
+    while b != 0 && steps < 16 {
+        let end = blocks[b].last
+        if end != 0 && insts[end].op == MBranch {
+            let cond = insts[end].a
+            let yes = insts[end].n
+            let no = insts[end].s
+            if insts[cond].op == MCmp && yes != no {
+                let inYes = mirOver(yes, h)
+                let inNo = mirOver(no, h)
+                if inYes != inNo {
+                    var rel = insts[cond].s
+                    if inNo {
+                        rel ^= 1
+                    }
+                    let ca = mirReal(insts[cond].a)
+                    let cb = mirReal(insts[cond].b)
+                    var k: usize
+                    var matched = false
+                    if ca == real && insts[cb].op == MConst {
+                        k = insts[cb].n
+                        matched = true
+                    } else if cb == real && insts[ca].op == MConst {
+                        k = insts[ca].n
+                        // Flip comparison direction when constant is on the left.
+                        rel = match rel {
+                            2 => 7,
+                            3 => 6,
+                            6 => 3,
+                            7 => 2,
+                            12 => 15,
+                            13 => 14,
+                            14 => 13,
+                            15 => 12,
+                            _ => rel,
+                        }
+                        matched = true
+                    }
+                    if matched {
+                        var candidate: usize
+                        if rel == 2 || rel == 4 || rel == 6 {
+                            candidate = k
+                        } else if (rel == 12 || rel == 14) && (k as i64) >= 0 {
+                            candidate = k
+                        }
+                        if candidate != 0 && (bound == 0 || candidate < bound) {
+                            bound = candidate
+                        }
+                    }
+                }
+            }
+        }
+        b = blocks[b].above
+        steps += 1
+    }
+    return bound
+}
+
+func mirStripResolve(i: usize, access: &mut MirStripAccess) -> bool {
+    var base = insts[i].a
+    var off = insts[i].n
+    if insts[base].op == MAddr {
+        guard insts[base].b == 0 && insts[base].n < MirSpanLimit else {
+            return false
+        }
+        off += insts[base].n
+        base = insts[base].a
+    }
+    let op = insts[base].op
+    guard (op == MGlobal || op == MFrame) && insts[base].n < MirSpanLimit else {
+        return false
+    }
+    let total = insts[base].n + off
+    guard total >= insts[base].n && total < MirSpanLimit else {
+        return false
+    }
+    access.region = if op == MGlobal {
+        1usize
+    } else {
+        2usize
+    }
+    access.off = total
+    access.indexed = insts[i].b != 0
+    access.write = insts[i].op == MStore
+    return true
+}
+
+func mirStripDisjoint(h: usize, phi: usize, step: usize, limit: usize, plan: &MirPackedPlan) -> bool {
+    var accesses: [32]MirStripAccess
+    var count: usize
+    var i = insts[phi].next
+    while i != step {
+        let op = insts[i].op
+        if op == MLoad || op == MStore {
+            guard count < accesses.len else {
+                return false
+            }
+            var acc: MirStripAccess
+            guard mirStripResolve(i, &mut acc) else {
+                return false
+            }
+            accesses[count] = acc
+            count += 1
+        }
+        i = insts[i].next
+    }
+    let maxN = mirStripMaxBound(h, limit)
+    var hasRange = false
+    var rangeBytes: usize
+    if maxN != 0 && maxN < MirSpanLimit / plan.stride {
+        hasRange = true
+        rangeBytes = maxN * plan.stride
+    }
+    for a in 0..count {
+        if !accesses[a].write {
+            continue
+        }
+        for b in 0..count {
+            if a == b || accesses[a].region != accesses[b].region {
+                continue
+            }
+            // Exact in-place elementwise read/write at the same offset is safe.
+            if accesses[a].indexed && accesses[b].indexed && accesses[a].off == accesses[b].off {
+                continue
+            }
+            guard hasRange else {
+                return false
+            }
+            let aLo = accesses[a].off
+            let aHi = aLo + rangeBytes
+            let bLo = accesses[b].off
+            let bSize = if accesses[b].indexed {
+                rangeBytes
+            } else {
+                plan.stride
+            }
+            let bHi = bLo + bSize
+            guard aHi <= MirSpanLimit && bHi <= MirSpanLimit && (aHi <= bLo || bHi <= aLo) else {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// Emit a strip-mined vector loop before the scalar epilogue of block h.
+// Sets mirPC[h] to the scalar loop entry so the back edge stays scalar.
+func mirStripMinedLoop(h: usize, phi: usize, step: usize, limit: usize, end: usize, back: usize) {
+    guard insts[limit].block != h && insts[limit].ty == U64 && (mirReg[limit] != 0 || mirSpot[limit] != 0 || mirCheap(limit)) else {
+        return
+    }
+    guard mirReg[phi] != 0 || mirSpot[phi] != 0 else {
+        return
+    }
+    guard mirPC[back] == 0 else {
+        return
+    }
+    var plan: MirPackedPlan
+    guard mirPackedBody(h, phi, step, 0, &mut plan) else {
+        return
+    }
+    guard mirStripDisjoint(h, phi, step, limit, &plan) else {
+        return
+    }
+    // Emit loop-invariant MAddr instructions once before the vector loop.
+    var i = insts[phi].next
+    while i != step {
+        if insts[i].op == MAddr {
+            mirOne(i, 0)
+        }
+        i = insts[i].next
+    }
+    let exit = mirLanding(insts[end].s)
+    label()
+    let vecLoop = pc
+    mirFetch(0, limit)
+    let pReg = mirRegister(phi, 1)
+    arith(5, 0, inRegister(pReg), true) // sub rax, pReg (overflow-free remaining)
+    arith(7, 0, constant(plan.width), true) // cmp rax, width
+    let vecDone = jump(2) // jb vecDone
+    i = insts[phi].next
+    while i != step {
+        mirPackedInstruction(i, h, phi, 0, &plan, true)
+        i = insts[i].next
+    }
+    if mirReg[phi] != 0 {
+        arith(0, mirReg[phi] as usize - 1, constant(plan.width), true)
+    } else {
+        let slot = mirSlotAt(mirSpot[phi] - 1)
+        fetch(0, loaded(slot, U64))
+        arith(0, 0, constant(plan.width), true)
+        storeWord(0, slot)
+    }
+    branch(0, vecLoop)
+    here(vecDone)
+    if plan.wide {
+        raw(b"\xc5\xf8\x77") // vzeroupper
+    }
+    mirFetch(0, limit)
+    let pEnd = mirRegister(phi, 1)
+    arith(7, 0, inRegister(pEnd), true) // cmp rax, pEnd
+    mirLeap(4, exit) // je exit
+    label()
+    mirPC[h] = pc
+    checkTally.loops += 1
 }
 
 // A zero-based induction variable with a single back edge.
@@ -905,9 +1484,6 @@ func mirPackedLoop(h: usize, next: usize) -> bool {
         return false
     }
     let limit = insts[compare].b
-    guard mirIs(limit, 4) || mirIs(limit, 8) else {
-        return false
-    }
     let edge = mirTrueEdge(back)
     var phi = first
     var last = compare
@@ -921,31 +1497,46 @@ func mirPackedLoop(h: usize, next: usize) -> bool {
     guard insts[last].prev == step && mirPackedCounter(h, phi, step, edge) && mirIs(insts[step].b, 1) && mirUseCount[step] == 2 else {
         return false
     }
-    let lanes = insts[limit].n
-    let wide = lanes == 8 && cpuAvx2
-    if first == phi && mirPackedBody(h, phi, step, lanes) {
-        // Generic amd64 executes an eight-lane batch as two SSE2 halves.
-        let width = if wide {
-            8usize
-        } else {
-            4usize
+    let isFixed = mirIs(limit, 2) || mirIs(limit, 4) || mirIs(limit, 8)
+    if !isFixed {
+        if first == phi {
+            mirStripMinedLoop(h, phi, step, limit, end, back)
         }
-        for part in 0..lanes / width {
-            var i = insts[phi].next
+        return false
+    }
+    let lanes = insts[limit].n
+    var plan: MirPackedPlan
+    if first == phi && mirPackedBody(h, phi, step, lanes, &mut plan) {
+        // Emit loop-invariant MAddr instructions once before the vector parts.
+        var i = insts[phi].next
+        while i != step {
+            if insts[i].op == MAddr {
+                mirOne(i, 0)
+            }
+            i = insts[i].next
+        }
+        // Generic amd64 executes a double-width batch as two SSE2 halves.
+        for part in 0..lanes / plan.width {
+            i = insts[phi].next
             while i != step {
-                mirPackedInstruction(i, h, wide, part * 16)
+                mirPackedInstruction(i, h, phi, part * 16, &plan, false)
                 i = insts[i].next
             }
         }
     } else {
-        var plan: MirInterleave
-        guard mirInterleaveBody(h, phi, step, lanes, &mut plan) else {
+        guard lanes == 4 || lanes == 8 else {
             return false
         }
-        mirInterleaveOut(&plan, lanes, wide)
+        let wide = lanes == 8 && cpuAvx2
+        var interleave: MirInterleave
+        guard mirInterleaveBody(h, phi, step, lanes, &mut interleave) else {
+            return false
+        }
+        mirInterleaveOut(&interleave, lanes, wide)
+        plan.wide = wide
     }
     checkTally.loops += 1
-    if wide {
+    if plan.wide {
         raw(b"\xc5\xf8\x77") // vzeroupper
     }
     let exit = mirLanding(insts[end].s)
