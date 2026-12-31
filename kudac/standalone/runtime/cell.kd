@@ -495,3 +495,613 @@ func proc_cell_start(path: str, name: str, args: []str, keep: usize, timeout_ms:
     }
     return (status >> 8) & 255
 }
+
+// --- Programmatic bidirectional sealed cell supervisor primitives ---
+
+const (
+    CellSpawnFlagNet: usize = 1
+    CellSpawnFlagEnv: usize = 2
+    CellSpawnFlagWeaker: usize = 4
+    CellDefaultMemBytes: u64 = 536870912
+    CellDefaultCpuSecs: u64 = 30
+    CellDefaultNofile: u64 = 64
+    CellRlimitCpu: usize = 0
+    CellRlimitCore: usize = 4
+    CellLandlockExecRead: usize = 5
+    CellLandlockRead: usize = 12
+    CellLandlockWrite: usize = 0x61be
+    CellLandlockAll: usize = 0x7fff
+)
+
+// Create every missing directory component along an absolute path inside the
+// fresh tmpfs root (used after proc_cell_root). Ignores EEXIST (-17).
+func cellMkdirParents(path: str) -> i64 {
+    var b: [4096]u8
+    let bytes = path.bytes()
+    if bytes.len == 0 || bytes.len >= b.len || bytes[0] != 47 {
+        return -22
+    }
+    var i: usize = 1
+    while i < bytes.len {
+        if bytes[i] == 47 {
+            for k in 0..i {
+                b[k] = bytes[k]
+            }
+            b[i] = 0
+            let rc = sys(83, (&b[0]) as usize, 493, 0, 0, 0, 0)
+            if rc < 0 && rc != -17 {
+                return rc
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+// Create the mountpoint inside the fresh tmpfs root for a file or directory.
+func cellEnsureMountTarget(path: str, isDir: bool) -> i64 {
+    let pRc = cellMkdirParents(path)
+    if pRc < 0 {
+        return pRc
+    }
+    var b: [4096]u8
+    let bytes = path.bytes()
+    if bytes.len == 0 || bytes.len >= b.len {
+        return -22
+    }
+    for i in 0..bytes.len {
+        b[i] = bytes[i]
+    }
+    b[bytes.len] = 0
+    if isDir {
+        let rc = sys(83, (&b[0]) as usize, 493, 0, 0, 0, 0)
+        if rc < 0 && rc != -17 {
+            return rc
+        }
+        return 0
+    }
+    let fd = sys(2, (&b[0]) as usize, 577, 420, 0, 0, 0)
+    if fd < 0 {
+        return fd
+    }
+    sys(3, fd as usize, 0, 0, 0, 0, 0)
+    return 0
+}
+
+func cellPathIsSafeAbs(path: str) -> bool {
+    let bytes = path.bytes()
+    if bytes.len == 0 || bytes[0] != 47u8 || bytes.len >= 4090 {
+        return false
+    }
+    // Reject /proc prefixes so a caller cannot target host procfs inside the cell.
+    if bytes.len >= 5 && bytes[1] == 112u8 && bytes[2] == 114u8 && bytes[3] == 111u8 && bytes[4] == 99u8 && (bytes.len == 5 || bytes[5] == 47u8) {
+        return false
+    }
+    // Reject any "." or ".." path component.
+    var i: usize = 1
+    while i <= bytes.len {
+        let start = i
+        while i < bytes.len && bytes[i] != 47u8 {
+            if bytes[i] == 0u8 {
+                return false
+            }
+            i += 1
+        }
+        let segLen = i - start
+        if segLen == 1 && bytes[start] == 46u8 {
+            return false
+        }
+        if segLen == 2 && bytes[start] == 46u8 && bytes[start + 1] == 46u8 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+func cellPathIsDir(path: str) -> !bool {
+    let mode = fs_mode(path)?
+    return (mode & 0xf000u32) == 0x4000u32
+}
+
+func cellWriteErrAndExit(errFd: i32, errno: i64) {
+    var code = errno
+    if code < 0 {
+        code = 0 - code
+    }
+    if code == 0 {
+        code = 71
+    }
+    sys(1, errFd as usize, (&code) as usize, 8, 0, 0, 0)
+    os.exit(71)
+}
+
+func cellSpawnReadErr(fd: i32) -> i64 {
+    var code: i64
+    var got: usize
+    while got < 8 {
+        let n = sys(0, fd as usize, ((&code) as usize) + got, 8 - got, 0, 0, 0)
+        if n == -4 {
+            continue
+        }
+        if n < 0 {
+            return 0 - n
+        }
+        if n == 0 {
+            if got == 0 {
+                return 0
+            }
+            return 5
+        }
+        got += (n as usize)
+    }
+    if code <= 0 {
+        return 71
+    }
+    return code
+}
+
+// Clear FD_CLOEXEC on a descriptor so it survives execve.
+func cellClearCloexec(fd: i32) -> bool {
+    return sys(72, fd as usize, 2, 0, 0, 0, 0) >= 0
+}
+
+// Close every FD >= minFd except keepFd (used to preserve word[1] O_CLOEXEC across close_range).
+func cellCloseExcept(minFd: usize, keepFd: i32) -> i64 {
+    let keep = keepFd as usize
+    if keep >= minFd {
+        if keep > minFd {
+            let r1 = sys(436, minFd, keep - 1, 0, 0, 0, 0)
+            if r1 < 0 {
+                return r1
+            }
+        }
+        return sys(436, keep + 1, 0xffffffff, 0, 0, 0, 0)
+    }
+    return sys(436, minFd, 0xffffffff, 0, 0, 0, 0)
+}
+
+func cellSpawnHelper(path: str, c: &Command, flags: usize, memBytes: u64, cpuSecs: u64, nofile: u64, shmFd: i32, roPaths: []str, rwPaths: []str, inRead: i32, outWrite: i32, errWrite: i32) {
+    // End helper automatically if supervisor dies.
+    let bound = sys(157, 1, 9, 0, 0, 0, 0)
+    if bound < 0 {
+        cellWriteErrAndExit(errWrite, bound)
+    }
+    let allowNet = (flags & CellSpawnFlagNet) != 0
+    let keepEnv = (flags & CellSpawnFlagEnv) != 0
+    let allowWeaker = (flags & CellSpawnFlagWeaker) != 0
+    let llVer = proc_cell_landlock()
+    if llVer < 3 && !allowWeaker {
+        cellWriteErrAndExit(errWrite, 71)
+    }
+    var hasSpaces = true
+    let sp = proc_cell_spaces(allowNet)
+    if sp.err != 0 {
+        if !allowWeaker {
+            cellWriteErrAndExit(errWrite, sp.err as i64)
+        }
+        hasSpaces = false
+    }
+    var roDir: [16]bool
+    var rwDir: [16]bool
+    if roPaths.len > 16 || rwPaths.len > 16 || !cellPathIsSafeAbs(path) {
+        cellWriteErrAndExit(errWrite, 22)
+    }
+    for i in 0..roPaths.len {
+        if !cellPathIsSafeAbs(roPaths[i]) {
+            cellWriteErrAndExit(errWrite, 22)
+        }
+    }
+    for i in 0..rwPaths.len {
+        if !cellPathIsSafeAbs(rwPaths[i]) {
+            cellWriteErrAndExit(errWrite, 22)
+        }
+    }
+    if hasSpaces {
+        for i in 0..roPaths.len {
+            let rd = cellPathIsDir(roPaths[i])
+            if rd.err != 0 {
+                cellWriteErrAndExit(errWrite, rd.err as i64)
+            }
+            roDir[i] = rd.val
+        }
+        for i in 0..rwPaths.len {
+            let wd = cellPathIsDir(rwPaths[i])
+            if wd.err != 0 {
+                cellWriteErrAndExit(errWrite, wd.err as i64)
+            }
+            rwDir[i] = wd.val
+        }
+        let rt = proc_cell_root()
+        if rt.err != 0 {
+            cellWriteErrAndExit(errWrite, rt.err as i64)
+        }
+        // Build ALL mountpoints inside tmpfs root before ANY bind mount so
+        // creating a later mountpoint can never touch an already-bound host dir.
+        var target: [4096]u8
+        let procPfx = "/proc".bytes()
+        for k in 0..procPfx.len {
+            target[k] = procPfx[k]
+        }
+        let pBytes = path.bytes()
+        for k in 0..pBytes.len {
+            target[procPfx.len + k] = pBytes[k]
+        }
+        let mkBin = cellEnsureMountTarget(target[0..procPfx.len + pBytes.len].as_str(), false)
+        if mkBin < 0 {
+            cellWriteErrAndExit(errWrite, mkBin)
+        }
+        for i in 0..roPaths.len {
+            let rb = roPaths[i].bytes()
+            for k in 0..rb.len {
+                target[procPfx.len + k] = rb[k]
+            }
+            let mkRo = cellEnsureMountTarget(target[0..procPfx.len + rb.len].as_str(), roDir[i])
+            if mkRo < 0 {
+                cellWriteErrAndExit(errWrite, mkRo)
+            }
+        }
+        for i in 0..rwPaths.len {
+            let wb = rwPaths[i].bytes()
+            for k in 0..wb.len {
+                target[procPfx.len + k] = wb[k]
+            }
+            let mkRw = cellEnsureMountTarget(target[0..procPfx.len + wb.len].as_str(), rwDir[i])
+            if mkRw < 0 {
+                cellWriteErrAndExit(errWrite, mkRw)
+            }
+        }
+        // Bind-mount binary and granted host paths after all mountpoints exist.
+        for k in 0..pBytes.len {
+            target[procPfx.len + k] = pBytes[k]
+        }
+        // 7 = MS_RDONLY | MS_NOSUID | MS_NODEV (keep executable).
+        let bindBin = proc_cell_bind(path, target[0..procPfx.len + pBytes.len].as_str(), 7)
+        if bindBin.err != 0 {
+            cellWriteErrAndExit(errWrite, bindBin.err as i64)
+        }
+        for i in 0..roPaths.len {
+            let rb = roPaths[i].bytes()
+            for k in 0..rb.len {
+                target[procPfx.len + k] = rb[k]
+            }
+            // 15 = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC.
+            let bRo = proc_cell_bind(roPaths[i], target[0..procPfx.len + rb.len].as_str(), 15)
+            if bRo.err != 0 {
+                cellWriteErrAndExit(errWrite, bRo.err as i64)
+            }
+        }
+        for i in 0..rwPaths.len {
+            let wb = rwPaths[i].bytes()
+            for k in 0..wb.len {
+                target[procPfx.len + k] = wb[k]
+            }
+            // 14 = MS_NOSUID | MS_NODEV | MS_NOEXEC (writable).
+            let bRw = proc_cell_bind(rwPaths[i], target[0..procPfx.len + wb.len].as_str(), 14)
+            if bRw.err != 0 {
+                cellWriteErrAndExit(errWrite, bRw.err as i64)
+            }
+        }
+        let ent = proc_cell_enter("/")
+        if ent.err != 0 {
+            cellWriteErrAndExit(errWrite, ent.err as i64)
+        }
+    }
+    let drp = proc_cell_drop()
+    if drp.err != 0 {
+        cellWriteErrAndExit(errWrite, drp.err as i64)
+    }
+    if llVer > 0 {
+        var known = CellLandlockAll
+        if llVer == 1 {
+            known = 0x1fff
+        } else if llVer == 2 {
+            known = 0x3fff
+        }
+        let rules = proc_cell_rules(known)
+        if rules.err != 0 {
+            cellWriteErrAndExit(errWrite, rules.err as i64)
+        }
+        let allowBin = proc_cell_allow(rules.val, path, CellLandlockExecRead)
+        if allowBin.err != 0 {
+            cellWriteErrAndExit(errWrite, allowBin.err as i64)
+        }
+        for i in 0..roPaths.len {
+            // Landlock rejects directory-only rights on regular files (EINVAL).
+            var rRights = CellLandlockRead & known
+            if !roDir[i] {
+                rRights = 4 & known
+            }
+            let aRo = proc_cell_allow(rules.val, roPaths[i], rRights)
+            if aRo.err != 0 {
+                cellWriteErrAndExit(errWrite, aRo.err as i64)
+            }
+        }
+        for i in 0..rwPaths.len {
+            var wRights = CellLandlockWrite & known
+            if !rwDir[i] {
+                wRights = (4 | 2 | 16384) & known
+            }
+            let aRw = proc_cell_allow(rules.val, rwPaths[i], wRights)
+            if aRw.err != 0 {
+                cellWriteErrAndExit(errWrite, aRw.err as i64)
+            }
+        }
+        let conf = proc_cell_confine(rules.val)
+        if conf.err != 0 {
+            cellWriteErrAndExit(errWrite, conf.err as i64)
+        }
+    }
+    // Apply tight per-cell resource limits (RLIMIT_NPROC stays >= 4096 because
+    // Linux enforces it per real UID host-wide).
+    let effMem = if memBytes > 0 {
+        memBytes
+    } else {
+        CellDefaultMemBytes
+    }
+    let effCpu = if cpuSecs > 0 {
+        cpuSecs
+    } else {
+        CellDefaultCpuSecs
+    }
+    let effNofile = if nofile > 0 {
+        nofile
+    } else {
+        CellDefaultNofile
+    }
+    let c0 = cellClampLimit(CellRlimitCore, 0)
+    if c0 < 0 {
+        cellWriteErrAndExit(errWrite, c0)
+    }
+    let c1 = cellClampLimit(CellRlimitAs, effMem)
+    if c1 < 0 {
+        cellWriteErrAndExit(errWrite, c1)
+    }
+    let c2 = cellClampLimit(CellRlimitCpu, effCpu)
+    if c2 < 0 {
+        cellWriteErrAndExit(errWrite, c2)
+    }
+    let c3 = cellClampLimit(CellRlimitNofile, effNofile)
+    if c3 < 0 {
+        cellWriteErrAndExit(errWrite, c3)
+    }
+    let c4 = cellClampLimit(CellRlimitNproc, CellLimitNproc)
+    if c4 < 0 {
+        cellWriteErrAndExit(errWrite, c4)
+    }
+    var life: [2]i32
+    if sys(293, (&life[0]) as usize, 524288, 0, 0, 0, 0) < 0 {
+        cellWriteErrAndExit(errWrite, 24)
+    }
+    var holder: i64
+    if hasSpaces {
+        holder = sys(57, 0, 0, 0, 0, 0, 0)
+        if holder == 0 {
+            fs_close(life[1])
+            fs_close(errWrite)
+            fs_close(inRead)
+            fs_close(outWrite)
+            if shmFd >= 0 {
+                fs_close(shmFd)
+            }
+            var last: u8
+            while sys(0, life[0] as usize, (&last) as usize, 1, 0, 0, 0) == -4 {}
+            os.exit(0)
+        }
+        if holder < 0 {
+            cellWriteErrAndExit(errWrite, 0 - holder)
+        }
+    }
+    var word: [2]i32
+    if sys(293, (&word[0]) as usize, 524288, 0, 0, 0, 0) < 0 {
+        let _h = cellReapHolder(holder, life[1])
+        cellWriteErrAndExit(errWrite, 24)
+    }
+    var pb: [4096]u8
+    let pPtr = copyPath(path, pb)
+    if pPtr.err != 0 {
+        let _h = cellReapHolder(holder, life[1])
+        cellWriteErrAndExit(errWrite, pPtr.err as i64)
+    }
+    let pid = sys(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0 {
+        // Move word[1] to a high FD with O_CLOEXEC before touching 0..3.
+        var reportFd = word[1]
+        if reportFd < 16 {
+            let moved = sys(72, word[1] as usize, 1030, 16, 0, 0, 0)
+            if moved < 0 {
+                cellWriteErrAndExit(reportFd, 0 - moved)
+            }
+            reportFd = moved as i32
+        }
+        let wb = sys(157, 1, 9, 0, 0, 0, 0)
+        if wb < 0 {
+            cellWriteErrAndExit(reportFd, 0 - wb)
+        }
+        let ws = sys(112, 0, 0, 0, 0, 0, 0)
+        if ws < 0 {
+            cellWriteErrAndExit(reportFd, 0 - ws)
+        }
+        if !childRedirect(inRead, 0) || !childRedirect(outWrite, 1) {
+            cellWriteErrAndExit(reportFd, 9)
+        }
+        var minClose: usize = 3
+        if shmFd >= 0 {
+            var srcShm = shmFd
+            if srcShm == 0 || srcShm == 1 || srcShm == 2 {
+                cellWriteErrAndExit(reportFd, 9)
+            }
+            if srcShm != 3 {
+                let duped = sys(33, srcShm as usize, 3, 0, 0, 0, 0)
+                if duped < 0 {
+                    cellWriteErrAndExit(reportFd, 0 - duped)
+                }
+            } else if !cellClearCloexec(3) {
+                cellWriteErrAndExit(reportFd, 9)
+            }
+            minClose = 4
+        }
+        let ce = cellCloseExcept(minClose, reportFd)
+        if ce < 0 {
+            cellWriteErrAndExit(reportFd, 0 - ce)
+        }
+        var empty: [1]usize
+        var env = (&empty[0]) as usize
+        if keepEnv {
+            env = initialStack() + 16 + os_argc() * 8
+        }
+        let rc = sys(59, pPtr.val, (&c.argv[0]) as usize, env, 0, 0, 0)
+        cellWriteErrAndExit(reportFd, 0 - rc)
+    }
+    if pid < 0 {
+        let _h = cellReapHolder(holder, life[1])
+        cellWriteErrAndExit(errWrite, 0 - pid)
+    }
+    fs_close(word[1])
+    let workerErr = cellSpawnReadErr(word[0])
+    fs_close(word[0])
+    if workerErr != 0 {
+        let _kw = cellKillAndWait(pid as usize)
+        let _rh = cellReapHolder(holder, life[1])
+        cellWriteErrAndExit(errWrite, workerErr)
+    }
+    // Worker execve succeeded: signal OK to supervisor by closing errWrite.
+    fs_close(errWrite)
+    fs_close(inRead)
+    fs_close(outWrite)
+    if shmFd >= 0 {
+        fs_close(shmFd)
+    }
+    var status: i32
+    var waited = sys(61, pid as usize, (&status) as usize, 0, 0, 0, 0)
+    while waited == -4 {
+        waited = sys(61, pid as usize, (&status) as usize, 0, 0, 0, 0)
+    }
+    let _rh = cellReapHolder(holder, life[1])
+    if (status & 127) != 0 {
+        os.exit(128 + (status & 127))
+    }
+    os.exit((status >> 8) & 255)
+}
+
+// Spawn a sealed binary inside a freshly isolated child cell with bidirectional
+// stdin/stdout pipes and optional shared-memory descriptor inherited as FD 3.
+// Never mutates the caller's own namespaces or Landlock state.
+// flags: bit 1 = allow host network, bit 2 = keep env, bit 4 = allow weaker sandbox.
+func proc_cell_spawn_pipes(path: str, name: str, args: []str, flags: usize, mem_bytes: u64, cpu_secs: u64, nofile: u64, shm_fd: i32, ro_paths: []str, rw_paths: []str, stdin_w: &mut i32, stdout_r: &mut i32) -> !i32 {
+    if path.len == 0 || path[0] != 47 || ro_paths.len > 16 || rw_paths.len > 16 {
+        fail 22
+    }
+    var c: Command
+    commandArg(&mut c, name)?
+    for i in 0..args.len {
+        commandArg(&mut c, args[i])?
+    }
+    var inPipe: [2]i32
+    check(sys(293, (&inPipe[0]) as usize, 524288, 0, 0, 0, 0))?
+    var outPipe: [2]i32
+    let rc2 = sys(293, (&outPipe[0]) as usize, 524288, 0, 0, 0, 0)
+    if rc2 < 0 {
+        fs_close(inPipe[0])
+        fs_close(inPipe[1])
+        fail(0 - rc2) as i32
+    }
+    var errPipe: [2]i32
+    let rc3 = sys(293, (&errPipe[0]) as usize, 524288, 0, 0, 0, 0)
+    if rc3 < 0 {
+        fs_close(inPipe[0])
+        fs_close(inPipe[1])
+        fs_close(outPipe[0])
+        fs_close(outPipe[1])
+        fail(0 - rc3) as i32
+    }
+    let pid = sys(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0 {
+        fs_close(inPipe[1])
+        fs_close(outPipe[0])
+        fs_close(errPipe[0])
+        cellSpawnHelper(path, &c, flags, mem_bytes, cpu_secs, nofile, shm_fd, ro_paths, rw_paths, inPipe[0], outPipe[1], errPipe[1])
+        os.exit(71)
+    }
+    fs_close(inPipe[0])
+    fs_close(outPipe[1])
+    fs_close(errPipe[1])
+    if pid < 0 {
+        fs_close(inPipe[1])
+        fs_close(outPipe[0])
+        fs_close(errPipe[0])
+        fail(0 - pid) as i32
+    }
+    let errCode = cellSpawnReadErr(errPipe[0])
+    fs_close(errPipe[0])
+    if errCode != 0 {
+        fs_close(inPipe[1])
+        fs_close(outPipe[0])
+        let _w = cellKillAndWait(pid as usize)
+        fail errCode as i32
+    }
+    * stdin_w = inPipe[1]
+    * stdout_r = outPipe[0]
+    return pid as i32
+}
+
+// Read bytes from an IPC pipe returned by proc_cell_spawn_pipes (retries EINTR).
+func proc_cell_pipe_read(fd: i32, mut data: []mut u8) -> !usize {
+    if fd < 0 {
+        fail 9
+    }
+    if data.len == 0 {
+        return 0
+    }
+    var n = sys(0, fd as usize, (&data[0]) as usize, data.len, 0, 0, 0)
+    while n == -4 {
+        n = sys(0, fd as usize, (&data[0]) as usize, data.len, 0, 0, 0)
+    }
+    if n < 0 {
+        fail(0 - n) as i32
+    }
+    return n as usize
+}
+
+// Write all bytes to an IPC pipe returned by proc_cell_spawn_pipes (retries EINTR).
+func proc_cell_pipe_write(fd: i32, data: []u8) -> !usize {
+    if fd < 0 {
+        fail 9
+    }
+    if data.len == 0 {
+        return 0
+    }
+    var pos: usize
+    while pos < data.len {
+        let n = sys(1, fd as usize, (&data[pos]) as usize, data.len - pos, 0, 0, 0)
+        if n == -4 {
+            continue
+        }
+        if n <= 0 {
+            if n == 0 {
+                fail 32
+            }
+            fail(0 - n) as i32
+        }
+        pos += (n as usize)
+    }
+    return pos
+}
+
+// Close an IPC pipe descriptor owned by a CellHandle.
+func proc_cell_pipe_close(fd: i32) {
+    if fd >= 0 {
+        fs_close(fd)
+    }
+}
+
+// Terminate and synchronously reap a cell helper process (prevents zombies).
+func proc_cell_kill_wait(pid: i32) -> !void {
+    if pid <= 0 {
+        fail 22
+    }
+    let rc = cellKillAndWait(pid as usize)
+    if rc < 0 {
+        fail(0 - rc) as i32
+    }
+}

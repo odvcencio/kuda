@@ -1,0 +1,364 @@
+pkg main
+
+import (
+    std.cell
+    std.text
+)
+
+// Live integration test for std.cell (sealed bidirectional spawn, memfd shm,
+// fail-closed missing/tampered seals, kernel /fs & /net isolation, and Kill).
+var failed: usize
+
+var passed: usize
+
+func ok(name: str) {
+    passed += 1
+    println("PASS {}", name)
+}
+
+func bad(name: str, detail: str) {
+    failed += 1
+    eprintln("FAIL {}: {}", name, detail)
+}
+
+func main() -> i32 uses /fs:rw, /net:rw, /clock:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("usage: test_kudac_cell_api <kuda>")
+        return 2
+    }
+    let compiler = os.argv(1)
+    let stamp = (clock.mono_ns() & 0xfffffffu64) as usize
+    var dirBuf: [512]u8
+    var dp = text.Put(dirBuf[..], 0, "/tmp/kuda_cell_api_".bytes())
+    var digs: [20]u8
+    var dn: usize
+    var sv = stamp
+    while true {
+        digs[dn] = (48 + (sv % 10)) as u8
+        dn += 1
+        sv /= 10
+        if sv == 0 {
+            break
+        }
+    }
+    while dn > 0 {
+        dn -= 1
+        dirBuf[dp] = digs[dn]
+        dp += 1
+    }
+    let work = dirBuf[0..dp].as_str()
+    let mkArgs: [2]str = ["-p", work]
+    let mk = proc.spawn("/bin/mkdir", mkArgs)
+    if mk.err != 0 || mk.val != 0 {
+        eprintln("mkdir failed")
+        return 1
+    }
+    defer {
+        let _rm = fs.remove_all(work)
+    }
+    // 1. Write a zero-/fs, zero-/net sealed echo + shm worker.
+    var s1Buf: [600]u8
+    var s2Buf: [600]u8
+    var s3Buf: [600]u8
+    var s4Buf: [600]u8
+    var n1 = text.Put(s1Buf[..], 0, work.bytes())
+    n1 = text.Put(s1Buf[..], n1, "/worker.kd".bytes())
+    let workerSrc = s1Buf[0..n1].as_str()
+    var n2 = text.Put(s2Buf[..], 0, work.bytes())
+    n2 = text.Put(s2Buf[..], n2, "/worker".bytes())
+    let workerBin = s2Buf[0..n2].as_str()
+    var n3 = text.Put(s3Buf[..], 0, work.bytes())
+    n3 = text.Put(s3Buf[..], n3, "/worker_plain".bytes())
+    let plainBin = s3Buf[0..n3].as_str()
+    var n4 = text.Put(s4Buf[..], 0, work.bytes())
+    n4 = text.Put(s4Buf[..], n4, "/worker_tampered".bytes())
+    let tamperBin = s4Buf[0..n4].as_str()
+    let code = """
+pkg main
+import std.cell
+func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
+    var shm = cell.ShmAttach(3, 64)
+    let hasShm = shm.err == 0
+    var buf: [4096]u8
+    while true {
+        let n = cell.ReadFrameStdio(buf[..], 4096)
+        if n.err != 0 {
+            break
+        }
+        let msg = buf[0..n.val].as_str()
+        if msg == "quit" {
+            break
+        }
+        if msg == "shm" && hasShm {
+            shm.val.view[0] = 0x5au8
+            shm.val.view[1] = 0xa5u8
+            shm.val.view[2] = shm.val.view[2] + 1u8
+            let _w = cell.WriteFrameStdio(b"shm-ok", 4096)
+        } else {
+            let _w = cell.WriteFrameStdio(buf[0..n.val], 4096)
+        }
+    }
+    if hasShm {
+        cell.ShmClose(&mut shm.val)
+    }
+    return 0
+}
+"""
+    if fs.write_file(workerSrc, code.bytes()).err != 0 {
+        bad("write worker source", workerSrc)
+        return 1
+    }
+    let buildSealed: [5]str = ["build", "--seal", "-o", workerBin, workerSrc]
+    let bs = proc.spawn(compiler, buildSealed)
+    if bs.err != 0 || bs.val != 0 {
+        bad("build sealed worker", workerSrc)
+        return 1
+    }
+    ok("built sealed zero-cap worker")
+    let buildPlain: [4]str = ["build", "-o", plainBin, workerSrc]
+    let bp = proc.spawn(compiler, buildPlain)
+    if bp.err != 0 || bp.val != 0 {
+        bad("build unsealed worker", plainBin)
+        return 1
+    }
+    // 2. VerifySeal accepts sealed worker and rejects unsealed binary.
+    let vOk = cell.VerifySeal(workerBin)
+    if vOk.err == 0 && vOk.val.io_stdin && vOk.val.io_stdout && !vOk.val.fs_ro && !vOk.val.net && !vOk.val.env {
+        ok("VerifySeal accepts zero-/fs zero-/net worker")
+    } else {
+        bad("VerifySeal accepts zero-/fs zero-/net worker", "unexpected flags or err")
+    }
+    let vPlain = cell.VerifySeal(plainBin)
+    if vPlain.err != 0 {
+        ok("VerifySeal rejects unsealed binary")
+    } else {
+        bad("VerifySeal rejects unsealed binary", "should have failed")
+    }
+    // 3. Probe kernel cell capability.
+    let pr = cell.Probe()
+    println("info: Probe supported={} landlock_abi={} namespaces_ok={}", pr.supported, pr.landlock_abi, pr.namespaces_ok)
+    // 4. Spawn sealed worker with memfd shm + bidirectional pipes.
+    var shmRes = cell.ShmCreate(64)
+    if shmRes.err != 0 {
+        bad("ShmCreate(64)", "failed")
+        return 1
+    }
+    defer cell.ShmClose(&mut shmRes.val)
+    shmRes.val.view[2] = 41u8
+    var emptyArgs: [0]str
+    var emptyPaths: [0]str
+    let cfg = cell.CellConfig.{ binary_path: workerBin, argv_name: "worker", args: emptyArgs[..], allow_net: false, keep_env: false, allow_weaker: !pr.supported, mem_bytes: 268435456u64, cpu_secs: 10u64, nofile: 32u64, shm_fd: shmRes.val.fd, ro_paths: emptyPaths[..], rw_paths: emptyPaths[..] }
+    var hRes = cell.Spawn(cfg)
+    if hRes.err != 0 {
+        bad("Spawn sealed worker", "failed")
+        return 1
+    }
+    defer cell.Close(&mut hRes.val)
+    ok("Spawn sealed worker with inherited shm FD 3")
+    // 5. Echo round-trip over framed IPC.
+    if cell.WriteFrame(hRes.val.stdin_w, b"hello-meo-cell", 4096).err != 0 {
+        bad("WriteFrame echo", "failed")
+    }
+    var recv: [4096]u8
+    let r1 = cell.ReadFrame(hRes.val.stdout_r, recv[..], 4096)
+    if r1.err == 0 && recv[0..r1.val].as_str() == "hello-meo-cell" {
+        ok("bidirectional framed IPC round-trip")
+    } else {
+        bad("bidirectional framed IPC round-trip", "mismatch")
+    }
+    // 6. Zero-copy shared memory mutation across sealed cell boundary.
+    let _w2 = cell.WriteFrame(hRes.val.stdin_w, b"shm", 4096)
+    let r2 = cell.ReadFrame(hRes.val.stdout_r, recv[..], 4096)
+    if r2.err == 0 && recv[0..r2.val].as_str() == "shm-ok" && shmRes.val.view[0] == 0x5au8 && shmRes.val.view[1] == 0xa5u8 && shmRes.val.view[2] == 42u8 {
+        ok("zero-copy memfd shm round-trip across sealed cell")
+    } else {
+        bad("zero-copy memfd shm round-trip across sealed cell", "shm bytes mismatch")
+    }
+    // 7. Clean quit + reap.
+    let _w3 = cell.WriteFrame(hRes.val.stdin_w, b"quit", 4096)
+    var codeOut: i32
+    var done = false
+    var spins: usize
+    while spins < 500 {
+        let p = cell.Poll(&mut hRes.val, &mut codeOut)
+        if p.err == 0 && p.val {
+            done = true
+            break
+        }
+        clock.sleep_ms(5)
+        spins += 1
+    }
+    if done && codeOut == 0 {
+        ok("sealed worker exited cleanly with status 0")
+    } else {
+        bad("sealed worker exited cleanly with status 0", "not reaped or non-zero")
+    }
+    // 8. Tampered ELF byte causes DigestMismatch.
+    arena tbuf(1048576) {
+        let rawRes = fs.read_file(tbuf, workerBin)
+        if rawRes.err == 0 && rawRes.val.len > 200 {
+            var copy: [262144]u8
+            if rawRes.val.len <= copy.len {
+                for i in 0..rawRes.val.len {
+                    copy[i] = rawRes.val[i]
+                }
+                copy[240] ^= 0xffu8
+                let _wt = fs.write_file(tamperBin, copy[0..rawRes.val.len])
+                let vt = cell.VerifySeal(tamperBin)
+                if vt.err != 0 {
+                    ok("VerifySeal rejects tampered ELF digest")
+                } else {
+                    bad("VerifySeal rejects tampered ELF digest", "accepted tampered binary")
+                }
+            }
+        }
+    }
+    // 9. CapExceeded when requesting allow_net on a no-net sealed binary.
+    let netCfg = cell.CellConfig.{ binary_path: workerBin, argv_name: "worker", args: emptyArgs[..], allow_net: true, keep_env: false, allow_weaker: !pr.supported, mem_bytes: 0u64, cpu_secs: 0u64, nofile: 0u64, shm_fd: -1, ro_paths: emptyPaths[..], rw_paths: emptyPaths[..] }
+    let denied = cell.Spawn(netCfg)
+    if denied.err != 0 {
+        ok("Spawn refuses allow_net when seal lacks /net")
+    } else {
+        bad("Spawn refuses allow_net when seal lacks /net", "allowed network escalation")
+    }
+    // 10. Live hostile /fs probe: sealed worker with /fs:ro spawned with ro_paths=[]
+    // must NOT be able to read host /etc/passwd inside the isolated tmpfs root.
+    var fsSrcBuf: [600]u8
+    var fsBinBuf: [600]u8
+    var nf1 = text.Put(fsSrcBuf[..], 0, work.bytes())
+    nf1 = text.Put(fsSrcBuf[..], nf1, "/probe_fs.kd".bytes())
+    let fsSrc = fsSrcBuf[0..nf1].as_str()
+    var nf2 = text.Put(fsBinBuf[..], 0, work.bytes())
+    nf2 = text.Put(fsBinBuf[..], nf2, "/probe_fs".bytes())
+    let fsBin = fsBinBuf[0..nf2].as_str()
+    let fsCode = """
+pkg main
+import std.cell
+func main() -> i32 uses /fs:ro, /io/stdin:ro, /io/stdout:wo {
+    let f = fs.open_ro("/etc/passwd")
+    if f.err == 0 {
+        fs.close(f.val)
+        let _w = cell.WriteFrameStdio(b"LEAKED", 64)
+    } else {
+        let _w = cell.WriteFrameStdio(b"BLOCKED", 64)
+    }
+    return 0
+}
+"""
+    if fs.write_file(fsSrc, fsCode.bytes()).err == 0 {
+        let bFs: [5]str = ["build", "--seal", "-o", fsBin, fsSrc]
+        if proc.spawn(compiler, bFs).val == 0 {
+            let fsCfg = cell.CellConfig.{ binary_path: fsBin, argv_name: "probe_fs", args: emptyArgs[..], allow_net: false, keep_env: false, allow_weaker: false, mem_bytes: 0u64, cpu_secs: 5u64, nofile: 32u64, shm_fd: -1, ro_paths: emptyPaths[..], rw_paths: emptyPaths[..] }
+            var hFs = cell.Spawn(fsCfg)
+            if hFs.err == 0 {
+                let rf = cell.ReadFrame(hFs.val.stdout_r, recv[..], 64)
+                cell.Close(&mut hFs.val)
+                if rf.err == 0 && recv[0..rf.val].as_str() == "BLOCKED" {
+                    ok("sealed /fs:ro cell with empty ro_paths blocked from /etc/passwd")
+                } else {
+                    bad("sealed /fs:ro cell with empty ro_paths blocked from /etc/passwd", "leaked or unexpected reply")
+                }
+            } else {
+                bad("spawn hostile /fs probe cell", "failed")
+            }
+        } else {
+            bad("build hostile /fs probe cell", "failed")
+        }
+    }
+    // 11. Live hostile /net probe: sealed worker with /net:rw spawned with allow_net=false
+    // must NOT be able to reach a live host loopback TCP listener (empty CLONE_NEWNET).
+    let srv = net.listen("127.0.0.1:0")
+    if srv.err != 0 {
+        bad("bind live loopback listener", "failed")
+        return 1
+    }
+    defer net.close(srv.val)
+    let lp = net.local_port(srv.val)
+    if lp.err != 0 {
+        bad("read loopback listener local_port", "failed")
+        return 1
+    }
+    var addrBuf: [32]u8
+    var ap = text.Put(addrBuf[..], 0, "127.0.0.1:".bytes())
+    var pdigs: [10]u8
+    var pdn: usize
+    var pv = lp.val as usize
+    while true {
+        pdigs[pdn] = (48 + (pv % 10)) as u8
+        pdn += 1
+        pv /= 10
+        if pv == 0 {
+            break
+        }
+    }
+    while pdn > 0 {
+        pdn -= 1
+        addrBuf[ap] = pdigs[pdn]
+        ap += 1
+    }
+    let listenAddr = addrBuf[0..ap].as_str()
+    var netSrcBuf: [600]u8
+    var netBinBuf: [600]u8
+    var nn1 = text.Put(netSrcBuf[..], 0, work.bytes())
+    nn1 = text.Put(netSrcBuf[..], nn1, "/probe_net.kd".bytes())
+    let netSrc = netSrcBuf[0..nn1].as_str()
+    var nn2 = text.Put(netBinBuf[..], 0, work.bytes())
+    nn2 = text.Put(netBinBuf[..], nn2, "/probe_net".bytes())
+    let netBin = netBinBuf[0..nn2].as_str()
+    let netCode = """
+pkg main
+import std.cell
+func main() -> i32 uses /net:rw, /io/stdin:ro, /io/stdout:wo {
+    let target = os.argv(1)
+    let c = net.dial(target)
+    if c.err == 0 {
+        net.close(c.val)
+        let _w = cell.WriteFrameStdio(b"LEAKED", 64)
+    } else {
+        let _w = cell.WriteFrameStdio(b"BLOCKED", 64)
+    }
+    return 0
+}
+"""
+    if fs.write_file(netSrc, netCode.bytes()).err == 0 {
+        let bNet: [5]str = ["build", "--seal", "-o", netBin, netSrc]
+        if proc.spawn(compiler, bNet).val == 0 {
+            var pArgs: [1]str = [listenAddr]
+            let nCfg = cell.CellConfig.{ binary_path: netBin, argv_name: "probe_net", args: pArgs[..], allow_net: false, keep_env: false, allow_weaker: false, mem_bytes: 0u64, cpu_secs: 5u64, nofile: 32u64, shm_fd: -1, ro_paths: emptyPaths[..], rw_paths: emptyPaths[..] }
+            var hNet = cell.Spawn(nCfg)
+            if hNet.err == 0 {
+                let rn = cell.ReadFrame(hNet.val.stdout_r, recv[..], 64)
+                var exitCode: i32
+                var sp: usize
+                while sp < 200 {
+                    let p = cell.Poll(&mut hNet.val, &mut exitCode)
+                    if p.err == 0 && p.val {
+                        break
+                    }
+                    clock.sleep_ms(5)
+                    sp += 1
+                }
+                cell.Close(&mut hNet.val)
+                if rn.err == 0 && recv[0..rn.val].as_str() == "BLOCKED" {
+                    ok("sealed /net:rw cell with allow_net=false blocked from live host loopback")
+                } else {
+                    if rn.err == 0 {
+                        bad("sealed /net:rw cell with allow_net=false blocked from live host loopback", recv[0..rn.val].as_str())
+                    } else {
+                        println("probe_net read err={} exitCode={}", rn.err, exitCode)
+                        bad("sealed /net:rw cell with allow_net=false blocked from live host loopback", "read err")
+                    }
+                }
+            } else {
+                bad("spawn hostile /net probe cell", "failed")
+            }
+        } else {
+            bad("build hostile /net probe cell", "failed")
+        }
+    }
+    println("test_kudac_cell_api: {} passed, {} failed", passed, failed)
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}

@@ -79,6 +79,8 @@ To look something up:
 
 | Module | What it does |
 | --- | --- |
+| `std.cell` | Programmatic Linux sealed-cell supervisor (`VerifySeal`, `Spawn`, `Probe`), `memfd` shared memory, and length-prefixed IPC framing |
+| `std.window` | Thin cross-platform native window surface (`Open`, `Present`, `Poll`, `SetTitle`, `Close`) backed by pure-Kuda Linux X11 and Win32 GDI |
 | `std.scene` | Describes a 3D scene in layers and resolves them |
 | `std.scene3d` | Standalone 3D scene packets (KSCN) and KGPU v2 WebGPU command stream encoding |
 | `std.selena` | Compiles shaders, builds solids and meshes, and runs [compute, draw and post passes on Metal](../docs/SELENA_GRAPHS.md#run-a-graph-on-metal). |
