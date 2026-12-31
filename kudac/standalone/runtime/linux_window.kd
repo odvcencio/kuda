@@ -1,0 +1,697 @@
+pkg system
+
+// Pure-Kuda static Linux X11 client backend (zero CGo, zero dlopen).
+// Loaded only when Linux targets declare /window:rw via unpack("--linux-window").
+// Speaks core X11 wire protocol over /tmp/.X11-unix/X<display>, reading optional
+// MIT-MAGIC-COOKIE-1 from XAUTHORITY / ~/.Xauthority when present.
+var x11Fd: i32 = -1
+
+var x11Width: usize
+
+var x11Height: usize
+
+var x11Root: u32
+
+var x11Visual: u32
+
+var x11Depth: u8
+
+var x11ResBase: u32
+
+var x11ResMask: u32
+
+var x11NextId: u32
+
+var x11Win: u32
+
+var x11Gc: u32
+
+var x11AtomProtocols: u32
+
+var x11AtomDelete: u32
+
+var x11AtomName: u32
+
+var x11AtomString: u32
+
+var x11Seq: u16
+
+var x11Closed: bool
+
+var x11Focused: bool = true
+
+var x11PointerX: i32
+
+var x11PointerY: i32
+
+var x11Buttons: i32
+
+var x11Held: [256]u8
+
+var x11PendingChar: i32
+
+var x11MaxRequestBytes: usize = 65536
+
+var x11EvBuf: [32]u8
+
+var x11EvGot: usize
+
+var x11RowBuf: [65536]u8
+
+func x11PutU16(mut dst: []mut u8, off: usize, v: u16) {
+    dst[off] = (v & 255u16) as u8
+    dst[off + 1] = ((v >> 8u16) & 255u16) as u8
+}
+
+func x11PutU32(mut dst: []mut u8, off: usize, v: u32) {
+    dst[off] = (v & 255u32) as u8
+    dst[off + 1] = ((v >> 8u32) & 255u32) as u8
+    dst[off + 2] = ((v >> 16u32) & 255u32) as u8
+    dst[off + 3] = ((v >> 24u32) & 255u32) as u8
+}
+
+func x11GetU16(src: []u8, off: usize) -> u16 {
+    return (src[off] as u16) | ((src[off + 1] as u16) << 8u16)
+}
+
+func x11GetU32(src: []u8, off: usize) -> u32 {
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+}
+
+func x11Pad4(n: usize) -> usize {
+    return (n + 3) & ~3usize
+}
+
+func x11WriteAll(fd: i32, data: []u8) -> bool {
+    var off: usize
+    while off < data.len {
+        let n = sys(44, fd as usize, (&data[off]) as usize, data.len - off, 0x4000, 0, 0)
+        if n == -4 {
+            continue
+        }
+        if n <= 0 {
+            return false
+        }
+        off += (n as usize)
+    }
+    return true
+}
+
+func x11ReadExact(fd: i32, mut dst: []mut u8) -> bool {
+    var off: usize
+    while off < dst.len {
+        let n = sys(45, fd as usize, (&dst[off]) as usize, dst.len - off, 0, 0, 0)
+        if n == -4 {
+            continue
+        }
+        if n <= 0 {
+            return false
+        }
+        off += (n as usize)
+    }
+    return true
+}
+
+func x11ReadNonBlock(fd: i32, mut dst: []mut u8) -> i64 {
+    var n = sys(45, fd as usize, (&dst[0]) as usize, dst.len, 0x40, 0, 0)
+    while n == -4 {
+        n = sys(45, fd as usize, (&dst[0]) as usize, dst.len, 0x40, 0, 0)
+    }
+    return n
+}
+
+func x11AllocId() -> u32 {
+    let id = x11ResBase | (x11NextId & x11ResMask)
+    x11NextId += 1u32
+    return id
+}
+
+func x11DisplayNumber() -> usize {
+    let disp = os_env("DISPLAY")
+    if disp.is_none() {
+        return 0
+    }
+    let s = disp.val.bytes()
+    var colon: usize = s.len
+    for i in 0..s.len {
+        if s[i] == 58u8 {
+            colon = i
+            break
+        }
+    }
+    if colon + 1 >= s.len {
+        return 0
+    }
+    var n: usize
+    var i = colon + 1
+    while i < s.len && s[i] >= 48u8 && s[i] <= 57u8 {
+        n = n * 10 + ((s[i] - 48u8) as usize)
+        if n > 999 {
+            return 0
+        }
+        i += 1
+    }
+    return n
+}
+
+func x11ConnectUnix(dispNum: usize) -> i32 {
+    var path: [64]u8
+    let pfx = "/tmp/.X11-unix/X".bytes()
+    for i in 0..pfx.len {
+        path[i] = pfx[i]
+    }
+    var pos = pfx.len
+    var digits: [16]u8
+    var dn: usize
+    var v = dispNum
+    while true {
+        digits[dn] = (48 + (v % 10)) as u8
+        dn += 1
+        v /= 10
+        if v == 0 {
+            break
+        }
+    }
+    while dn > 0 {
+        dn -= 1
+        path[pos] = digits[dn]
+        pos += 1
+    }
+    var addr: [112]u8
+    for i in 0..addr.len {
+        addr[i] = 0u8
+    }
+    addr[0] = 1u8
+    for i in 0..pos {
+        addr[2 + i] = path[i]
+    }
+    let fd = sys(41, 1, 524289, 0, 0, 0, 0)
+    if fd < 0 {
+        return -1
+    }
+    let rc = sys(42, fd as usize, (&addr[0]) as usize, 2 + pos + 1, 0, 0, 0)
+    if rc < 0 {
+        sys(3, fd as usize, 0, 0, 0, 0, 0)
+        return -1
+    }
+    return fd as i32
+}
+
+// Parse optional MIT-MAGIC-COOKIE-1 from XAUTHORITY or $HOME/.Xauthority.
+func x11ReadCookie(mut cookie: []mut u8) -> usize {
+    var authPathBuf: [512]u8
+    var authPath: str
+    let envAuth = os_env("XAUTHORITY")
+    if envAuth.is_some() && envAuth.val.len > 0 {
+        authPath = envAuth.val
+    } else {
+        let home = os_env("HOME")
+        if home.is_none() || home.val.len == 0 || home.val.len + 13 >= authPathBuf.len {
+            return 0
+        }
+        let hb = home.val.bytes()
+        let suf = "/.Xauthority".bytes()
+        for i in 0..hb.len {
+            authPathBuf[i] = hb[i]
+        }
+        for i in 0..suf.len {
+            authPathBuf[hb.len + i] = suf[i]
+        }
+        authPath = authPathBuf[0..hb.len + suf.len].as_str()
+    }
+    let fdRes = open(authPath, 0, 0)
+    if fdRes.err != 0 {
+        return 0
+    }
+    let fd = fdRes.val
+    defer fs_close(fd)
+    var buf: [4096]u8
+    let got = sys(0, fd as usize, (&buf[0]) as usize, buf.len, 0, 0, 0)
+    if got <= 0 {
+        return 0
+    }
+    let n = got as usize
+    var p: usize
+    while p + 4 <= n {
+        let _family = ((buf[p] as usize) << 8) | (buf[p + 1] as usize)
+        p += 2
+        if p + 2 > n {
+            break
+        }
+        let addrLen = ((buf[p] as usize) << 8) | (buf[p + 1] as usize)
+        p += 2 + addrLen
+        if p + 2 > n {
+            break
+        }
+        let numLen = ((buf[p] as usize) << 8) | (buf[p + 1] as usize)
+        p += 2 + numLen
+        if p + 2 > n {
+            break
+        }
+        let nameLen = ((buf[p] as usize) << 8) | (buf[p + 1] as usize)
+        p += 2
+        if p + nameLen + 2 > n {
+            break
+        }
+        let isMit = nameLen == 18 && buf[p..p + 18].as_str() == "MIT-MAGIC-COOKIE-1"
+        p += nameLen
+        let dataLen = ((buf[p] as usize) << 8) | (buf[p + 1] as usize)
+        p += 2
+        if p + dataLen > n {
+            break
+        }
+        if isMit && dataLen > 0 && dataLen <= cookie.len {
+            for k in 0..dataLen {
+                cookie[k] = buf[p + k]
+            }
+            return dataLen
+        }
+        p += dataLen
+    }
+    return 0
+}
+
+func x11Handshake(fd: i32) -> bool {
+    var cookie: [64]u8
+    let cookieLen = x11ReadCookie(cookie)
+    var req: [128]u8
+    for i in 0..req.len {
+        req[i] = 0u8
+    }
+    req[0] = 108u8 // 'l' little-endian
+    x11PutU16(req, 2, 11u16) // major 11
+    x11PutU16(req, 4, 0u16) // minor 0
+    var total: usize = 12
+    if cookieLen > 0 {
+        let name = "MIT-MAGIC-COOKIE-1".bytes()
+        x11PutU16(req, 6, name.len as u16)
+        x11PutU16(req, 8, cookieLen as u16)
+        for i in 0..name.len {
+            req[total + i] = name[i]
+        }
+        total += x11Pad4(name.len)
+        for i in 0..cookieLen {
+            req[total + i] = cookie[i]
+        }
+        total += x11Pad4(cookieLen)
+    }
+    if !x11WriteAll(fd, req[0..total]) {
+        return false
+    }
+    var head: [8]u8
+    if !x11ReadExact(fd, head) {
+        return false
+    }
+    if head[0] != 1u8 {
+        return false
+    }
+    let bodyBytes = (x11GetU16(head, 6) as usize) * 4
+    if bodyBytes < 32 || bodyBytes > 65536 {
+        return false
+    }
+    var body: [65536]u8
+    if !x11ReadExact(fd, body[0..bodyBytes]) {
+        return false
+    }
+    x11ResBase = x11GetU32(body, 4)
+    x11ResMask = x11GetU32(body, 8)
+    let maxReqWords = x11GetU16(body, 18) as usize
+    if maxReqWords > 0 && maxReqWords * 4 < 65536 {
+        x11MaxRequestBytes = maxReqWords * 4
+    } else {
+        x11MaxRequestBytes = 65536
+    }
+    x11NextId = 1u32
+    let vendorLen = x11GetU16(body, 16) as usize
+    let numFormats = body[21] as usize
+    let screenOff = 32 + x11Pad4(vendorLen) + numFormats * 8
+    if screenOff + 40 > bodyBytes {
+        return false
+    }
+    x11Root = x11GetU32(body, screenOff)
+    x11Visual = x11GetU32(body, screenOff + 32)
+    x11Depth = body[screenOff + 38]
+    return x11Root != 0u32 && x11ResMask != 0u32
+}
+
+func x11InternAtom(name: str) -> u32 {
+    var req: [128]u8
+    let nb = name.bytes()
+    if nb.len == 0 || nb.len > 96 {
+        return 0u32
+    }
+    let padded = x11Pad4(nb.len)
+    let total = 8 + padded
+    for i in 0..total {
+        req[i] = 0u8
+    }
+    req[0] = 16u8 // InternAtom
+    req[1] = 0u8
+    x11PutU16(req, 2, (total / 4) as u16)
+    x11PutU16(req, 4, nb.len as u16)
+    for i in 0..nb.len {
+        req[8 + i] = nb[i]
+    }
+    x11Seq += 1u16
+    if !x11WriteAll(x11Fd, req[0..total]) {
+        return 0u32
+    }
+    var reply: [32]u8
+    while true {
+        if !x11ReadExact(x11Fd, reply) {
+            return 0u32
+        }
+        if reply[0] == 1u8 {
+            return x11GetU32(reply, 8)
+        }
+        if reply[0] == 0u8 {
+            return 0u32
+        }
+    }
+    return 0u32
+}
+
+func x11SetTitle(title: str) -> bool {
+    if x11Fd < 0 || x11Win == 0u32 || x11AtomName == 0u32 || x11AtomString == 0u32 {
+        return false
+    }
+    let tb = title.bytes()
+    var len = tb.len
+    if len > 1024 {
+        len = 1024
+    }
+    let padded = x11Pad4(len)
+    let total = 24 + padded
+    var req: [1088]u8
+    for i in 0..total {
+        req[i] = 0u8
+    }
+    req[0] = 18u8 // ChangeProperty
+    req[1] = 0u8 // Replace
+    x11PutU16(req, 2, (total / 4) as u16)
+    x11PutU32(req, 4, x11Win)
+    x11PutU32(req, 8, x11AtomName)
+    x11PutU32(req, 12, x11AtomString)
+    req[16] = 8u8 // format 8
+    x11PutU32(req, 20, len as u32)
+    for i in 0..len {
+        req[24 + i] = tb[i]
+    }
+    x11Seq += 1u16
+    return x11WriteAll(x11Fd, req[0..total])
+}
+
+func window_open(title: str, width: usize, height: usize, visible: bool) -> bool {
+    if x11Fd >= 0 || width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return false
+    }
+    let fd = x11ConnectUnix(x11DisplayNumber())
+    if fd < 0 {
+        return false
+    }
+    if !x11Handshake(fd) {
+        sys(3, fd as usize, 0, 0, 0, 0, 0)
+        return false
+    }
+    x11Fd = fd
+    x11Width = width
+    x11Height = height
+    x11Closed = false
+    x11Focused = true
+    x11PointerX = 0
+    x11PointerY = 0
+    x11Buttons = 0
+    x11PendingChar = 0
+    x11EvGot = 0
+    for i in 0..256 {
+        x11Held[i] = 0u8
+    }
+    x11Win = x11AllocId()
+    x11Gc = x11AllocId()
+    // CreateWindow with CWBackPixel (0x02) | CWEventMask (0x800).
+    // Events: KeyPress(1)|KeyRelease(2)|ButtonPress(4)|ButtonRelease(8)|PointerMotion(64)|Exposure(32768)|FocusChange(2097152).
+    var cw: [40]u8
+    for i in 0..cw.len {
+        cw[i] = 0u8
+    }
+    cw[0] = 1u8 // CreateWindow
+    cw[1] = x11Depth
+    x11PutU16(cw, 2, 10u16)
+    x11PutU32(cw, 4, x11Win)
+    x11PutU32(cw, 8, x11Root)
+    x11PutU16(cw, 16, width as u16)
+    x11PutU16(cw, 18, height as u16)
+    x11PutU16(cw, 22, 1u16) // InputOutput
+    x11PutU32(cw, 24, x11Visual)
+    x11PutU32(cw, 28, 0x00000802u32)
+    x11PutU32(cw, 32, 0x000f141eu32)
+    x11PutU32(cw, 36, 0x0020804fu32)
+    if !x11WriteAll(x11Fd, cw) {
+        window_close()
+        return false
+    }
+    // CreateGC.
+    var gc: [16]u8
+    for i in 0..gc.len {
+        gc[i] = 0u8
+    }
+    gc[0] = 55u8
+    x11PutU16(gc, 2, 4u16)
+    x11PutU32(gc, 4, x11Gc)
+    x11PutU32(gc, 8, x11Win)
+    if !x11WriteAll(x11Fd, gc) {
+        window_close()
+        return false
+    }
+    x11AtomProtocols = x11InternAtom("WM_PROTOCOLS")
+    x11AtomDelete = x11InternAtom("WM_DELETE_WINDOW")
+    x11AtomName = 39u32 // XA_WM_NAME
+    x11AtomString = 31u32 // XA_STRING
+    if x11AtomProtocols != 0u32 && x11AtomDelete != 0u32 {
+        var cp: [28]u8
+        for i in 0..cp.len {
+            cp[i] = 0u8
+        }
+        cp[0] = 18u8
+        x11PutU16(cp, 2, 7u16)
+        x11PutU32(cp, 4, x11Win)
+        x11PutU32(cp, 8, x11AtomProtocols)
+        x11PutU32(cp, 12, 4u32) // XA_ATOM
+        cp[16] = 32u8
+        x11PutU32(cp, 20, 1u32)
+        x11PutU32(cp, 24, x11AtomDelete)
+        let _ok = x11WriteAll(x11Fd, cp)
+    }
+    if title.len > 0 {
+        let _t = x11SetTitle(title)
+    }
+    if visible {
+        var mw: [8]u8
+        for i in 0..mw.len {
+            mw[i] = 0u8
+        }
+        mw[0] = 8u8 // MapWindow
+        x11PutU16(mw, 2, 2u16)
+        x11PutU32(mw, 4, x11Win)
+        if !x11WriteAll(x11Fd, mw) {
+            window_close()
+            return false
+        }
+    }
+    return true
+}
+
+func window_close() {
+    if x11Fd >= 0 {
+        if x11Win != 0u32 {
+            var dw: [8]u8
+            for i in 0..dw.len {
+                dw[i] = 0u8
+            }
+            dw[0] = 4u8 // DestroyWindow
+            x11PutU16(dw, 2, 2u16)
+            x11PutU32(dw, 4, x11Win)
+            let _ok = x11WriteAll(x11Fd, dw)
+        }
+        sys(3, x11Fd as usize, 0, 0, 0, 0, 0)
+        x11Fd = -1
+    }
+    x11Win = 0u32
+    x11Gc = 0u32
+    x11EvGot = 0
+    x11Closed = true
+}
+
+// Upload top-down XRGB8888 pixels via chunked core X11 PutImage (ZPixmap).
+func window_present(pixels: []u32) -> bool {
+    if x11Fd < 0 || x11Win == 0u32 || x11Closed || pixels.len != x11Width * x11Height {
+        return false
+    }
+    let rowBytes = x11Width * 4
+    var reqCap = x11MaxRequestBytes
+    if reqCap > x11RowBuf.len {
+        reqCap = x11RowBuf.len
+    }
+    if reqCap <= 24 {
+        return false
+    }
+    let maxBandBytes: usize = reqCap - 24
+    if rowBytes > maxBandBytes {
+        return false
+    }
+    var bandRows = maxBandBytes / rowBytes
+    if bandRows == 0 {
+        bandRows = 1
+    }
+    var y: usize
+    while y < x11Height {
+        var rows = bandRows
+        if y + rows > x11Height {
+            rows = x11Height - y
+        }
+        let imgBytes = rows * rowBytes
+        let total = 24 + imgBytes
+        x11RowBuf[0] = 72u8 // PutImage
+        x11RowBuf[1] = 2u8 // ZPixmap
+        x11PutU16(x11RowBuf, 2, (total / 4) as u16)
+        x11PutU32(x11RowBuf, 4, x11Win)
+        x11PutU32(x11RowBuf, 8, x11Gc)
+        x11PutU16(x11RowBuf, 12, x11Width as u16)
+        x11PutU16(x11RowBuf, 14, rows as u16)
+        x11PutU16(x11RowBuf, 16, 0u16)
+        x11PutU16(x11RowBuf, 18, y as u16)
+        x11RowBuf[20] = 0u8
+        x11RowBuf[21] = x11Depth
+        x11RowBuf[22] = 0u8
+        x11RowBuf[23] = 0u8
+        var off: usize = 24
+        for r in 0..rows {
+            let base = (y + r) * x11Width
+            for x in 0..x11Width {
+                x11PutU32(x11RowBuf, off, pixels[base + x])
+                off += 4
+            }
+        }
+        if !x11WriteAll(x11Fd, x11RowBuf[0..total]) {
+            return false
+        }
+        y += rows
+    }
+    return true
+}
+
+func window_caption(title: str) -> bool {
+    return x11SetTitle(title)
+}
+
+func window_wait(ms: usize) {
+    if x11Fd < 0 || x11Closed {
+        return
+    }
+    var pause = ms
+    if pause > 100 {
+        pause = 100
+    }
+    var pfd: [8]u8
+    x11PutU32(pfd, 0, x11Fd as u32)
+    x11PutU16(pfd, 4, 1u16) // POLLIN
+    x11PutU16(pfd, 6, 0u16)
+    let _rc = sys(7, (&pfd[0]) as usize, 1, pause, 0, 0, 0)
+}
+
+func window_poll(mut input: []mut i32) -> bool {
+    if x11Fd < 0 || x11Closed || input.len < 269 {
+        return false
+    }
+    for i in 0..269 {
+        input[i] = 0
+    }
+    while true {
+        let got = x11ReadNonBlock(x11Fd, x11EvBuf[x11EvGot..32])
+        if got <= 0 {
+            if got == -11 || got == -35 {
+                break
+            }
+            if got == 0 {
+                window_close()
+                return false
+            }
+            break
+        }
+        x11EvGot += (got as usize)
+        if x11EvGot < 32 {
+            continue
+        }
+        x11EvGot = 0
+        let kind = x11EvBuf[0] & 127u8
+        if kind == 2u8 {
+            let code = x11EvBuf[1] as usize
+            if code < 256 {
+                x11Held[code] = 1u8
+                input[code] = 1
+            }
+            if code == 9 {
+                x11PendingChar = 27
+            } else if code == 36 {
+                x11PendingChar = 13
+            } else if code == 22 {
+                x11PendingChar = 8
+            } else if code == 23 {
+                x11PendingChar = 9
+            }
+        } else if kind == 3u8 {
+            let code = x11EvBuf[1] as usize
+            if code < 256 {
+                x11Held[code] = 0u8
+            }
+        } else if kind == 4u8 {
+            let btn = x11EvBuf[1] as i32
+            x11PointerX = (x11GetU16(x11EvBuf, 24) as i16) as i32
+            x11PointerY = (x11GetU16(x11EvBuf, 26) as i16) as i32
+            if btn >= 1 && btn <= 3 {
+                x11Buttons |= (1 << (btn - 1))
+                input[260] |= (1 << (btn - 1))
+            }
+        } else if kind == 5u8 {
+            let btn = x11EvBuf[1] as i32
+            x11PointerX = (x11GetU16(x11EvBuf, 24) as i16) as i32
+            x11PointerY = (x11GetU16(x11EvBuf, 26) as i16) as i32
+            if btn >= 1 && btn <= 3 {
+                x11Buttons &= ~(1 << (btn - 1))
+            }
+        } else if kind == 6u8 {
+            x11PointerX = (x11GetU16(x11EvBuf, 24) as i16) as i32
+            x11PointerY = (x11GetU16(x11EvBuf, 26) as i16) as i32
+        } else if kind == 9u8 {
+            x11Focused = true
+        } else if kind == 10u8 {
+            x11Focused = false
+            x11Buttons = 0
+            x11PendingChar = 0
+            for i in 0..256 {
+                x11Held[i] = 0u8
+            }
+        } else if kind == 33u8 {
+            if x11EvBuf[1] == 32u8 && x11AtomProtocols != 0u32 && x11AtomDelete != 0u32 && x11GetU32(x11EvBuf, 4) == x11Win && x11GetU32(x11EvBuf, 8) == x11AtomProtocols && x11GetU32(x11EvBuf, 12) == x11AtomDelete {
+                window_close()
+                return false
+            }
+        }
+    }
+    for i in 0..256 {
+        if x11Held[i] != 0u8 {
+            input[i] = 1
+        }
+    }
+    input[256] = if x11Focused {
+        1
+    } else {
+        0
+    }
+    input[257] = x11PendingChar
+    x11PendingChar = 0
+    input[258] = x11PointerX
+    input[259] = x11PointerY
+    input[260] |= x11Buttons
+    return true
+}

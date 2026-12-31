@@ -1,0 +1,676 @@
+// std.cell — programmatic sealed-cell supervisor, shared memory (memfd), and
+// length-prefixed IPC framing for Linux (fail-closed on missing/tampered seals).
+pkg std.cell
+
+import (
+    std.crypto
+    std.mldsa
+    std.text
+)
+
+const (
+    CELL_FLAG_NET: usize = 1
+    CELL_FLAG_ENV: usize = 2
+    CELL_FLAG_WEAKER: usize = 4
+    CELL_DEFAULT_MEM_BYTES: u64 = 536870912
+    CELL_DEFAULT_CPU_SECS: u64 = 30
+    CELL_DEFAULT_NOFILE: u64 = 64
+    CELL_DEFAULT_MAX_FRAME: usize = 8388608
+    SEAL_MIN_LOAD_END: usize = 232
+    SEAL_LIMIT: usize = 65536
+    SEAL_HASH_PREFIX: str = ",\n  \"seal_sha256\": \""
+    SEAL_HASH_SUFFIX: str = "\"\n}\n"
+    SEAL_SIG_ALG_PREFIX: str = "\",\n  \"signature_alg\": \"ML-DSA-65\",\n  \"signer_pubkey\": \""
+    SEAL_SIG_PK_TO_SIG: str = "\",\n  \"seal_signature\": \""
+    SEAL_SIG_SUFFIX: str = "\"\n}\n"
+    MOD_HEX_PK_LEN: usize = 3904
+    MOD_HEX_SIG_LEN: usize = 6618
+    EM_X86_64: usize = 62
+    EM_AARCH64: usize = 183
+)
+
+enum CellErr {
+    MissingSeal,
+    BadSeal,
+    DigestMismatch,
+    CapExceeded,
+    NoLandlock,
+    NoNamespaces,
+    SpawnFailed(i32),
+    FrameTooLarge,
+    Truncated,
+    Closed,
+    ShmFailed(i32),
+    IoFailed(i32),
+    Unsupported,
+}
+
+struct CellProbe {
+    supported: bool,
+    landlock_abi: i32,
+    namespaces_ok: bool,
+}
+
+struct CellSealInfo {
+    fs_ro: bool,
+    fs_rw: bool,
+    net: bool,
+    env: bool,
+    io_stdin: bool,
+    io_stdout: bool,
+    io_stderr: bool,
+    gpu: bool,
+    window: bool,
+    proc_exec: bool,
+    signed: bool,
+    has_scoped_fs: bool,
+}
+
+struct CellConfig {
+    binary_path: str,
+    argv_name: str,
+    args: []str,
+    allow_net: bool,
+    keep_env: bool,
+    allow_weaker: bool,
+    mem_bytes: u64,
+    cpu_secs: u64,
+    nofile: u64,
+    shm_fd: i32,
+    ro_paths: []str,
+    rw_paths: []str,
+}
+
+struct CellHandle {
+    pid: i32,
+    stdin_w: i32,
+    stdout_r: i32,
+    alive: bool,
+    owned: bool,
+}
+
+struct ShmRegion {
+    fd: i32,
+    size: usize,
+    view: []mut u8,
+    owned: bool,
+}
+
+func readLeU16(data: []u8, off: usize) -> u16 {
+    return (data[off] as u16) | ((data[off + 1] as u16) << 8u16)
+}
+
+func readLeU32(data: []u8, off: usize) -> u32 {
+    return (data[off] as u32) | ((data[off + 1] as u32) << 8u32) | ((data[off + 2] as u32) << 16u32) | ((data[off + 3] as u32) << 24u32)
+}
+
+func readLeU64(data: []u8, off: usize) -> u64 {
+    return (readLeU32(data, off) as u64) | ((readLeU32(data, off + 4) as u64) << 32u64)
+}
+
+func putLeU64(mut out: []mut u8, v: u64) {
+    var x = v
+    for i in 0..8 {
+        out[i] = (x & 255u64) as u8
+        x = x >> 8u64
+    }
+}
+
+func putBeU32(mut out: []mut u8, v: u32) {
+    out[0] = ((v >> 24u32) & 255u32) as u8
+    out[1] = ((v >> 16u32) & 255u32) as u8
+    out[2] = ((v >> 8u32) & 255u32) as u8
+    out[3] = (v & 255u32) as u8
+}
+
+func getBeU32(src: []u8) -> u32 {
+    return ((src[0] as u32) << 24u32) | ((src[1] as u32) << 16u32) | ((src[2] as u32) << 8u32) | (src[3] as u32)
+}
+
+func readAtExact(fd: i32, off: u64, mut dst: []mut u8) -> bool uses /fs:ro {
+    var got: usize
+    while got < dst.len {
+        let r = fs.pread(fd, off + (got as u64), dst[got..dst.len])
+        if r.err != 0 || r.val == 0 {
+            return false
+        }
+        got += r.val
+    }
+    return true
+}
+
+func hexVal(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8) as i32
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 97u8 + 10u8) as i32
+    }
+    return -1
+}
+
+func hexDecodeExact(src: []u8, mut dst: []mut u8) -> bool {
+    if src.len != dst.len * 2 {
+        return false
+    }
+    for i in 0..dst.len {
+        let hi = hexVal(src[i * 2])
+        let lo = hexVal(src[i * 2 + 1])
+        if hi < 0 || lo < 0 {
+            return false
+        }
+        dst[i] = ((hi << 4) | lo) as u8
+    }
+    return true
+}
+
+func parseSealFlags(record: []u8, info: &mut CellSealInfo) {
+    let key = "\"main_uses\": [".bytes()
+    let atOpt = text.Find(record, key)
+    if atOpt.is_none() {
+        return
+    }
+    var i = atOpt.val + key.len
+    while i < record.len && record[i] != 93u8 {
+        if record[i] != 34u8 {
+            i += 1
+            continue
+        }
+        let s = i + 1
+        var e = s
+        while e < record.len && record[e] != 34u8 {
+            e += 1
+        }
+        let tok = record[s..e].as_str()
+        if tok == "/fs:ro" {
+            info.fs_ro = true
+        } else if tok == "/fs:rw" || tok == "/fs:ctl" {
+            info.fs_ro = true
+            info.fs_rw = true
+        } else if tok.starts_with("/fs/") {
+            info.has_scoped_fs = true
+            if tok.ends_with(":rw") || tok.ends_with(":ctl") {
+                info.fs_ro = true
+                info.fs_rw = true
+            } else if tok.ends_with(":ro") {
+                info.fs_ro = true
+            }
+        } else if tok.starts_with("/net") {
+            info.net = true
+        } else if tok.starts_with("/env") {
+            info.env = true
+        } else if tok == "/io/stdin:ro" || tok == "/io/stdin:rw" || tok == "/io/stdin:ctl" {
+            info.io_stdin = true
+        } else if tok == "/io/stdout:wo" || tok == "/io/stdout:rw" || tok == "/io/stdout:ctl" {
+            info.io_stdout = true
+        } else if tok == "/io/stderr:wo" || tok == "/io/stderr:rw" || tok == "/io/stderr:ctl" {
+            info.io_stderr = true
+        } else if tok.starts_with("/gpu:") {
+            info.gpu = true
+        } else if tok.starts_with("/window:") {
+            info.window = true
+        } else if tok.starts_with("/proc:exec") || tok.starts_with("/proc:ctl") {
+            info.proc_exec = true
+        }
+        i = e + 1
+    }
+}
+
+func ParseSealBodyEnd(record: []u8, signed: &mut bool) -> usize {
+    *signed = false
+    let unsignedTail = SEAL_HASH_PREFIX.len + 64 + SEAL_HASH_SUFFIX.len
+    let signedTail = SEAL_HASH_PREFIX.len + 64 + SEAL_SIG_ALG_PREFIX.len + MOD_HEX_PK_LEN + SEAL_SIG_PK_TO_SIG.len + MOD_HEX_SIG_LEN + SEAL_SIG_SUFFIX.len
+    if record.len >= signedTail {
+        let sufStart = record.len - SEAL_SIG_SUFFIX.len
+        if record[sufStart..record.len].as_str() == SEAL_SIG_SUFFIX {
+            let cand = record.len - signedTail
+            let algAt = cand + SEAL_HASH_PREFIX.len + 64
+            let pkAt = algAt + SEAL_SIG_ALG_PREFIX.len
+            let midAt = pkAt + MOD_HEX_PK_LEN
+            if record[cand..cand + SEAL_HASH_PREFIX.len].as_str() == SEAL_HASH_PREFIX && record[algAt..algAt + SEAL_SIG_ALG_PREFIX.len].as_str() == SEAL_SIG_ALG_PREFIX && record[midAt..midAt + SEAL_SIG_PK_TO_SIG.len].as_str() == SEAL_SIG_PK_TO_SIG {
+                *signed = true
+                return cand
+            }
+        }
+    }
+    if record.len < unsignedTail {
+        return 0
+    }
+    let sufStart = record.len - SEAL_HASH_SUFFIX.len
+    if record[sufStart..record.len].as_str() != SEAL_HASH_SUFFIX {
+        return 0
+    }
+    let cand = record.len - unsignedTail
+    if record[cand..cand + SEAL_HASH_PREFIX.len].as_str() != SEAL_HASH_PREFIX {
+        return 0
+    }
+    return cand
+}
+
+func Probe() -> CellProbe uses /proc:exec {
+    if os.darwin() || os.windows() {
+        return CellProbe.{ supported: false, landlock_abi: 0, namespaces_ok: false }
+    }
+    let ll = proc.cell_landlock()
+    let pr = proc.cell_probe(false)
+    let nsOk = pr.err == 0 && pr.val == 0
+    return CellProbe.{ supported: ll >= 3 && nsOk, landlock_abi: ll, namespaces_ok: nsOk }
+}
+
+func VerifySeal(binary_path: str) -> CellSealInfo ! CellErr uses /fs:ro {
+    if os.darwin() || os.windows() {
+        fail CellErr.Unsupported
+    }
+    let fdRes = fs.open_ro(binary_path)
+    if fdRes.err != 0 {
+        fail CellErr.IoFailed(fdRes.err)
+    }
+    let fd = fdRes.val
+    defer fs.close(fd)
+    let szRes = fs.fsize(fd)
+    if szRes.err != 0 || szRes.val < (SEAL_MIN_LOAD_END as u64) {
+        fail CellErr.MissingSeal
+    }
+    let fileSize = szRes.val as usize
+    var ehdr: [64]u8
+    if !readAtExact(fd, 0u64, ehdr[..]) {
+        fail CellErr.BadSeal
+    }
+    if ehdr[0] != 127u8 || ehdr[1] != 69u8 || ehdr[2] != 76u8 || ehdr[3] != 70u8 {
+        fail CellErr.BadSeal
+    }
+    if ehdr[4] != 2u8 || ehdr[5] != 1u8 {
+        fail CellErr.BadSeal
+    }
+    let machine = readLeU16(ehdr[..], 18) as usize
+    if machine != EM_X86_64 && machine != EM_AARCH64 {
+        fail CellErr.BadSeal
+    }
+    let phoff = readLeU64(ehdr[..], 32) as usize
+    let shoff = readLeU64(ehdr[..], 40) as usize
+    let phentsize = readLeU16(ehdr[..], 54) as usize
+    let phnum = readLeU16(ehdr[..], 56) as usize
+    let shentsize = readLeU16(ehdr[..], 58) as usize
+    let shnum = readLeU16(ehdr[..], 60) as usize
+    let shstrndx = readLeU16(ehdr[..], 62) as usize
+    if phoff != 64 || phnum != 3 || phentsize != 56 || shoff == 0 || shnum < 2 || shentsize != 64 || shstrndx >= shnum {
+        fail CellErr.MissingSeal
+    }
+    var phdrs: [168]u8
+    if phoff + 168 > fileSize || !readAtExact(fd, phoff as u64, phdrs[..]) {
+        fail CellErr.BadSeal
+    }
+    // Match kudac/standalone/cell.kd:sealOf — ph0 must be PT_LOAD at offset 0;
+    // ph1 (PT_LOAD BSS) and ph2 (PT_GNU_STACK) must carry zero file bytes so no
+    // unhashed bytes outside [0..loadEnd] can be mapped by the kernel.
+    let loadEnd = readLeU64(phdrs[..], 32) as usize
+    if readLeU32(phdrs[..], 0) != 1u32 || readLeU64(phdrs[..], 8) != 0u64 || loadEnd < SEAL_MIN_LOAD_END || loadEnd > fileSize {
+        fail CellErr.BadSeal
+    }
+    if readLeU32(phdrs[..], 56) != 1u32 || readLeU64(phdrs[..], 56 + 32) != 0u64 || readLeU32(phdrs[..], 112) != 0x6474e551u32 || readLeU64(phdrs[..], 112 + 32) != 0u64 {
+        fail CellErr.BadSeal
+    }
+    if shoff > fileSize || shnum * 64 > fileSize - shoff {
+        fail CellErr.BadSeal
+    }
+    var strShdr: [64]u8
+    if !readAtExact(fd, (shoff + shstrndx * 64) as u64, strShdr[..]) {
+        fail CellErr.BadSeal
+    }
+    let strOff = readLeU64(strShdr[..], 24) as usize
+    let strSize = readLeU64(strShdr[..], 32) as usize
+    if strSize == 0 || strSize > 256 || strOff > fileSize || strSize > fileSize - strOff {
+        fail CellErr.MissingSeal
+    }
+    var shstr: [256]u8
+    if !readAtExact(fd, strOff as u64, shstr[0..strSize]) {
+        fail CellErr.BadSeal
+    }
+    var sealOff: usize
+    var sealSize: usize
+    var sh: [64]u8
+    for i in 0..shnum {
+        if !readAtExact(fd, (shoff + i * 64) as u64, sh[..]) {
+            fail CellErr.BadSeal
+        }
+        let nameOff = readLeU32(sh[..], 0) as usize
+        if nameOff <= strSize && 11 <= strSize - nameOff && shstr[nameOff..nameOff + 11].as_str() == ".kuda.seal\0" {
+            sealOff = readLeU64(sh[..], 24) as usize
+            sealSize = readLeU64(sh[..], 32) as usize
+            break
+        }
+    }
+    if sealSize == 0 || sealSize > SEAL_LIMIT || sealOff < loadEnd || sealOff > fileSize || sealSize > fileSize - sealOff {
+        fail CellErr.MissingSeal
+    }
+    var record: [65536]u8
+    if !readAtExact(fd, sealOff as u64, record[0..sealSize]) {
+        fail CellErr.BadSeal
+    }
+    let recSlice = record[0..sealSize]
+    if text.Find(recSlice, "\"format\": \"kuda-seal-1\"".bytes()).is_none() {
+        fail CellErr.BadSeal
+    }
+    var isSigned = false
+    let bodyLen = ParseSealBodyEnd(recSlice, &mut isSigned)
+    if bodyLen == 0 {
+        fail CellErr.BadSeal
+    }
+    let hexAt = bodyLen + SEAL_HASH_PREFIX.len
+    var expected: [32]u8
+    for i in 0..32 {
+        let hi = hexVal(recSlice[hexAt + i * 2])
+        let lo = hexVal(recSlice[hexAt + i * 2 + 1])
+        if hi < 0 || lo < 0 {
+            fail CellErr.BadSeal
+        }
+        expected[i] = ((hi << 4) | lo) as u8
+    }
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    var lenBytes: [8]u8
+    putLeU64(lenBytes[..], bodyLen as u64)
+    crypto.Sha256Update(&mut st, lenBytes[..])
+    crypto.Sha256Update(&mut st, recSlice[0..bodyLen])
+    var buf: [4096]u8
+    var off: usize
+    while off < loadEnd {
+        var take = loadEnd - off
+        if take > buf.len {
+            take = buf.len
+        }
+        if !readAtExact(fd, off as u64, buf[0..take]) {
+            fail CellErr.BadSeal
+        }
+        if off == 0 {
+            for i in 40..48 {
+                buf[i] = 0u8
+            }
+            for i in 58..64 {
+                buf[i] = 0u8
+            }
+        }
+        crypto.Sha256Update(&mut st, buf[0..take])
+        off += take
+    }
+    var actual: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut actual)
+    var diff: u8
+    for i in 0..32 {
+        diff |= actual.bytes[i] ^ expected[i]
+    }
+    if diff != 0u8 {
+        fail CellErr.DigestMismatch
+    }
+    if isSigned {
+        let pkAt = hexAt + 64 + SEAL_SIG_ALG_PREFIX.len
+        let sigAt = pkAt + MOD_HEX_PK_LEN + SEAL_SIG_PK_TO_SIG.len
+        var pkBytes: [1952]u8
+        var sigBytes: [3309]u8
+        if !hexDecodeExact(recSlice[pkAt..pkAt + MOD_HEX_PK_LEN], pkBytes[..]) || !hexDecodeExact(recSlice[sigAt..sigAt + MOD_HEX_SIG_LEN], sigBytes[..]) {
+            fail CellErr.BadSeal
+        }
+        var sigMsg: [77]u8
+        let pfx = "kuda-seal-v1:".bytes()
+        for i in 0..pfx.len {
+            sigMsg[i] = pfx[i]
+        }
+        for i in 0..64 {
+            sigMsg[pfx.len + i] = recSlice[hexAt + i]
+        }
+        if !mldsa.MlDsa65Verify(pkBytes[..], sigMsg[..], "kuda-seal-v1".bytes(), sigBytes[..]) {
+            fail CellErr.BadSeal
+        }
+    }
+    var info: CellSealInfo
+    info.signed = isSigned
+    parseSealFlags(recSlice[0..bodyLen], &mut info)
+    return info
+}
+
+func Spawn(cfg: CellConfig) -> CellHandle ! CellErr uses /fs:ro, /proc:exec {
+    if os.darwin() || os.windows() {
+        fail CellErr.Unsupported
+    }
+    if cfg.binary_path.len == 0 || cfg.binary_path[0] != 47u8 {
+        fail CellErr.SpawnFailed(22)
+    }
+    let seal = VerifySeal(cfg.binary_path)?
+    if cfg.allow_net && !seal.net {
+        fail CellErr.CapExceeded
+    }
+    if cfg.keep_env && !seal.env {
+        fail CellErr.CapExceeded
+    }
+    if cfg.ro_paths.len > 0 && !seal.fs_ro && !seal.fs_rw {
+        fail CellErr.CapExceeded
+    }
+    if cfg.rw_paths.len > 0 && !seal.fs_rw {
+        fail CellErr.CapExceeded
+    }
+    var flags: usize
+    if cfg.allow_net {
+        flags |= CELL_FLAG_NET
+    }
+    if cfg.keep_env {
+        flags |= CELL_FLAG_ENV
+    }
+    if cfg.allow_weaker {
+        flags |= CELL_FLAG_WEAKER
+    }
+    let name = if cfg.argv_name.len > 0 {
+        cfg.argv_name
+    } else {
+        cfg.binary_path
+    }
+    var inW: i32 = -1
+    var outR: i32 = -1
+    let spawned = proc.cell_spawn_pipes(cfg.binary_path, name, cfg.args, flags, cfg.mem_bytes, cfg.cpu_secs, cfg.nofile, cfg.shm_fd, cfg.ro_paths, cfg.rw_paths, &mut inW, &mut outR)
+    if spawned.err != 0 {
+        fail CellErr.SpawnFailed(spawned.err)
+    }
+    return CellHandle.{ pid: spawned.val, stdin_w: inW, stdout_r: outR, alive: true, owned: true }
+}
+
+func ShmCreate(size: usize) -> ShmRegion ! CellErr {
+    if os.darwin() || os.windows() {
+        fail CellErr.Unsupported
+    }
+    if size == 0 {
+        fail CellErr.ShmFailed(22)
+    }
+    let fdRes = mem.shm_create(size)
+    if fdRes.err != 0 {
+        fail CellErr.ShmFailed(fdRes.err)
+    }
+    let mapRes = mem.map_shared(fdRes.val, size)
+    if mapRes.err != 0 {
+        mem.shm_close(fdRes.val)
+        fail CellErr.ShmFailed(mapRes.err)
+    }
+    return ShmRegion.{ fd: fdRes.val, size: size, view: mapRes.val, owned: true }
+}
+
+func ShmAttach(fd: i32, size: usize) -> ShmRegion ! CellErr {
+    if os.darwin() || os.windows() {
+        fail CellErr.Unsupported
+    }
+    if fd < 0 || size == 0 {
+        fail CellErr.ShmFailed(22)
+    }
+    let mapRes = mem.map_shared(fd, size)
+    if mapRes.err != 0 {
+        fail CellErr.ShmFailed(mapRes.err)
+    }
+    return ShmRegion.{ fd: fd, size: size, view: mapRes.val, owned: true }
+}
+
+func ShmClose(r: &mut ShmRegion) {
+    if !r.owned {
+        return
+    }
+    if r.view.len > 0 {
+        mem.unmap(r.view)
+        var empty: []mut u8
+        r.view = empty
+    }
+    if r.fd >= 0 {
+        mem.shm_close(r.fd)
+        r.fd = -1
+    }
+    r.size = 0
+    r.owned = false
+}
+
+func WriteFrame(fd: i32, payload: []u8, max_frame: usize) -> void ! CellErr uses /proc:exec {
+    if fd < 0 {
+        fail CellErr.Closed
+    }
+    if payload.len > max_frame || payload.len > 0xffffffff {
+        fail CellErr.FrameTooLarge
+    }
+    var hdr: [4]u8
+    putBeU32(hdr[..], payload.len as u32)
+    let w1 = proc.cell_pipe_write(fd, hdr[..])
+    if w1.err != 0 {
+        fail CellErr.IoFailed(w1.err)
+    }
+    if payload.len > 0 {
+        let w2 = proc.cell_pipe_write(fd, payload)
+        if w2.err != 0 {
+            fail CellErr.IoFailed(w2.err)
+        }
+    }
+}
+
+func ReadFrame(fd: i32, mut dst: []mut u8, max_frame: usize) -> usize ! CellErr uses /proc:exec {
+    if fd < 0 {
+        fail CellErr.Closed
+    }
+    var hdr: [4]u8
+    var got: usize
+    while got < 4 {
+        let r = proc.cell_pipe_read(fd, hdr[got..4])
+        if r.err != 0 {
+            fail CellErr.IoFailed(r.err)
+        }
+        if r.val == 0 {
+            if got == 0 {
+                fail CellErr.Closed
+            }
+            fail CellErr.Truncated
+        }
+        got += r.val
+    }
+    let need = getBeU32(hdr[..]) as usize
+    if need > max_frame || need > dst.len {
+        fail CellErr.FrameTooLarge
+    }
+    var p: usize
+    while p < need {
+        let r = proc.cell_pipe_read(fd, dst[p..need])
+        if r.err != 0 {
+            fail CellErr.IoFailed(r.err)
+        }
+        if r.val == 0 {
+            fail CellErr.Truncated
+        }
+        p += r.val
+    }
+    return need
+}
+
+func WriteFrameStdio(payload: []u8, max_frame: usize) -> void ! CellErr uses /io/stdout:wo {
+    if payload.len > max_frame || payload.len > 0xffffffff {
+        fail CellErr.FrameTooLarge
+    }
+    var hdr: [4]u8
+    putBeU32(hdr[..], payload.len as u32)
+    let w1 = io.write_stdout(hdr[..])
+    if w1.err != 0 {
+        fail CellErr.IoFailed(w1.err)
+    }
+    if payload.len > 0 {
+        let w2 = io.write_stdout(payload)
+        if w2.err != 0 {
+            fail CellErr.IoFailed(w2.err)
+        }
+    }
+}
+
+func ReadFrameStdio(mut dst: []mut u8, max_frame: usize) -> usize ! CellErr uses /io/stdin:ro {
+    var hdr: [4]u8
+    var got: usize
+    while got < 4 {
+        let r = io.read_stdin_some(hdr[got..4])
+        if r.err != 0 {
+            fail CellErr.IoFailed(r.err)
+        }
+        if r.val == 0 {
+            if got == 0 {
+                fail CellErr.Closed
+            }
+            fail CellErr.Truncated
+        }
+        got += r.val
+    }
+    let need = getBeU32(hdr[..]) as usize
+    if need > max_frame || need > dst.len {
+        fail CellErr.FrameTooLarge
+    }
+    var p: usize
+    while p < need {
+        let r = io.read_stdin_some(dst[p..need])
+        if r.err != 0 {
+            fail CellErr.IoFailed(r.err)
+        }
+        if r.val == 0 {
+            fail CellErr.Truncated
+        }
+        p += r.val
+    }
+    return need
+}
+
+func Poll(h: &mut CellHandle, exit_code: &mut i32) -> bool ! CellErr uses /proc:exec {
+    if !h.alive || h.pid <= 0 {
+        return true
+    }
+    let r = proc.wait_nb(h.pid, exit_code)
+    if r.err != 0 {
+        fail CellErr.IoFailed(r.err)
+    }
+    if r.val {
+        h.alive = false
+    }
+    return r.val
+}
+
+func Kill(h: &mut CellHandle) -> void ! CellErr uses /proc:exec {
+    if h.alive && h.pid > 0 {
+        let k = proc.kill(h.pid, 9)
+        if k.err != 0 && k.err != 3 {
+            fail CellErr.IoFailed(k.err)
+        }
+    }
+}
+
+func Close(h: &mut CellHandle) uses /proc:exec {
+    if !h.owned {
+        return
+    }
+    if h.stdin_w >= 0 {
+        proc.cell_pipe_close(h.stdin_w)
+        h.stdin_w = -1
+    }
+    if h.stdout_r >= 0 {
+        proc.cell_pipe_close(h.stdout_r)
+        h.stdout_r = -1
+    }
+    if h.alive && h.pid > 0 {
+        let _reaped = proc.cell_kill_wait(h.pid)
+        h.alive = false
+    }
+    h.pid = 0
+    h.owned = false
+}
