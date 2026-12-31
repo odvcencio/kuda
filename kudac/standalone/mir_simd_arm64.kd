@@ -262,14 +262,17 @@ func mirArmSimdSumOut(i: usize) {
     mirFpDone(i, 0)
 }
 
-// 128-bit NEON encodings for packed 4/8-lane f32 loops and 4-field record
-// transposes. Only x0..x2, x16, x17 and v0..v2 are used as scratch in packed
-// loops; interleaved stores additionally reuse v3..v5 once mirSeparateStreams
-// verifies no scalar FP value is live in v3..v7 across the loop entry.
+// 128-bit NEON encodings for packed f32/f64/i32/u32 loops (fixed and dynamic
+// strip-mined) and 4-field record transposes. Only x0..x2, x16, x17 and v0..v2
+// are used as scratch in packed loops; allocated FP registers v3..v7 and
+// v16..v23 are respected via mirPackedLiveFpMask, and callee-saved v8..v15 are
+// never touched. Interleaved stores additionally reuse v3..v5 once
+// mirSeparateStreams verifies no scalar FP value is live across the loop entry.
 const (
     NeonLdrQ: usize = 0x3dc00000 // ldr qD, [xN, #imm12*16]
     NeonStrQ: usize = 0x3d800000 // str qS, [xN, #imm12*16]
     NeonDupElem4s: usize = 0x4e040400 // dup vD.4s, vN.s[0]
+    NeonDupElem2d: usize = 0x4e080400 // dup vD.2d, vN.d[0]
     NeonDupGpr4s: usize = 0x4e040c00 // dup vD.4s, wN
     NeonMoviZero: usize = 0x6f00e400 // movi vD.2d, #0
     NeonFadd4s: usize = 0x4e20d400 // fadd vD.4s, vN.4s, vM.4s
@@ -278,14 +281,192 @@ const (
     NeonFdiv4s: usize = 0x6e20fc00 // fdiv vD.4s, vN.4s, vM.4s
     NeonFsqrt4s: usize = 0x6ea1f800 // fsqrt vD.4s, vN.4s
     NeonFcmgt4s: usize = 0x6ea0e400 // fcmgt vD.4s, vN.4s, vM.4s
+    NeonFadd2d: usize = 0x4e60d400 // fadd vD.2d, vN.2d, vM.2d
+    NeonFsub2d: usize = 0x4ee0d400 // fsub vD.2d, vN.2d, vM.2d
+    NeonFmul2d: usize = 0x6e60dc00 // fmul vD.2d, vN.2d, vM.2d
+    NeonFdiv2d: usize = 0x6e60fc00 // fdiv vD.2d, vN.2d, vM.2d
+    NeonFsqrt2d: usize = 0x6ee1f800 // fsqrt vD.2d, vN.2d
+    NeonFcmgt2d: usize = 0x6ee0e400 // fcmgt vD.2d, vN.2d, vM.2d
+    NeonAdd4s: usize = 0x4ea08400 // add vD.4s, vN.4s, vM.4s
+    NeonSub4s: usize = 0x6ea08400 // sub vD.4s, vN.4s, vM.4s
+    NeonMul4s: usize = 0x4ea09c00 // mul vD.4s, vN.4s, vM.4s
+    NeonAnd16b: usize = 0x4e201c00 // and vD.16b, vN.16b, vM.16b
     NeonBsl16b: usize = 0x6e601c00 // bsl vD.16b, vN.16b, vM.16b
     NeonOrr16b: usize = 0x4ea01c00 // orr vD.16b, vN.16b, vM.16b
+    NeonEor16b: usize = 0x6e201c00 // eor vD.16b, vN.16b, vM.16b
     NeonSt4_4s: usize = 0x4c000800 // st4 {vT.4s..vT+3.4s}, [xN]
     NeonTrn1_4s: usize = 0x4e802800 // trn1 vD.4s, vN.4s, vM.4s
     NeonTrn2_4s: usize = 0x4e806800 // trn2 vD.4s, vN.4s, vM.4s
     NeonZip1_2d: usize = 0x4ec03800 // zip1 vD.2d, vN.2d, vM.2d
     NeonZip2_2d: usize = 0x4ec07800 // zip2 vD.2d, vN.2d, vM.2d
 )
+
+// Caller-saved AArch64 vector registers only (never v0..v2 scratch or v8..v15 callee-saved).
+func mirArmPackedRegOk(r: usize) -> bool {
+    return (r >= 3 && r <= 7) || (r >= 16 && r <= 23)
+}
+
+func mirArmPackedAssign(plan: &mut MirPackedPlan, inst: usize, liveFp: usize, mut used: usize) -> usize {
+    guard plan.vecCount < MirPackedRegsMax else {
+        return 0
+    }
+    let taken = liveFp | used
+    for k in 0..mirFpCount {
+        let r = mirFpRegs[k]
+        if mirArmPackedRegOk(r) && ((taken >> r) & 1) == 0 {
+            plan.vecInst[plan.vecCount] = inst
+            plan.vecReg[plan.vecCount] = r
+            plan.vecCount += 1
+            return used | (1 << r)
+        }
+    }
+    return 0
+}
+
+func mirArmPackedOpAllowed(op: usize, plan: &MirPackedPlan) -> bool {
+    if plan.isFloat {
+        return op == MAdd || op == MSub || op == MMul || op == MDiv || op == MSqrt
+    }
+    // ARMv8-A NEON includes mul.4s unconditionally.
+    return op == MAdd || op == MSub || op == MMul || op == MAnd || op == MOr || op == MXor
+}
+
+func mirArmPackedInitPlan(elemTy: usize, lanes: usize, plan: &mut MirPackedPlan) -> bool {
+    var stride: usize
+    var scale: usize
+    var width: usize
+    var isFloat = false
+    var isInt = false
+    if elemTy == F32 {
+        stride = 4
+        scale = 2
+        width = 4
+        isFloat = true
+    } else if elemTy == F64 {
+        stride = 8
+        scale = 3
+        width = 2
+        isFloat = true
+    } else if elemTy == I32 || elemTy == U32 {
+        stride = 4
+        scale = 2
+        width = 4
+        isInt = true
+    } else {
+        return false
+    }
+    if lanes != 0 {
+        if stride == 4 {
+            guard lanes == 4 || lanes == 8 else {
+                return false
+            }
+        } else {
+            guard lanes == 2 || lanes == 4 else {
+                return false
+            }
+        }
+    }
+    plan.elemTy = elemTy
+    plan.stride = stride
+    plan.scale = scale
+    plan.isFloat = isFloat
+    plan.isInt = isInt
+    plan.wide = false
+    plan.width = width
+    plan.vecCount = 0
+    return true
+}
+
+func mirArmPackedBody(h: usize, phi: usize, step: usize, lanes: usize, plan: &mut MirPackedPlan) -> bool {
+    var elemTy: usize
+    var i = insts[phi].next
+    while i != step {
+        let op = insts[i].op
+        if op == MAddr || (op == MFcmp && mirPackedPick(insts[i].next)) {
+            i = insts[i].next
+            continue
+        }
+        elemTy = insts[i].ty
+        break
+    }
+    guard mirArmPackedInitPlan(elemTy, lanes, plan) else {
+        return false
+    }
+    var liveFp: usize
+    var usedVec: usize
+    if plan.isInt {
+        liveFp = mirPackedLiveFpMask(h)
+    }
+    let mask = if lanes > 0 {
+        lanes * plan.stride - 1
+    } else {
+        0usize
+    }
+    var residues: [3]usize
+    var writes: usize
+    var broadcasts: usize
+    i = insts[phi].next
+    while i != step {
+        let op = insts[i].op
+        if op == MAddr {
+            if insts[insts[i].a].block == h || (insts[i].b != 0 && insts[insts[i].b].block == h) {
+                return false
+            }
+            i = insts[i].next
+            continue
+        }
+        if plan.isFloat && op == MFcmp && mirPackedPick(insts[i].next) {
+            i = insts[i].next
+            continue
+        }
+        guard insts[i].ty == plan.elemTy else {
+            return false
+        }
+        if op != MStore {
+            guard mirPackedLocal(i, h) else {
+                return false
+            }
+            if plan.isFloat {
+                guard mirFpReg[i] != 0 && mirArmPackedRegOk(mirFpReg[i] as usize - 1) else {
+                    return false
+                }
+            } else {
+                usedVec = mirArmPackedAssign(plan, i, liveFp, usedVec)
+                guard usedVec != 0 else {
+                    return false
+                }
+            }
+        }
+        if op == MLoad || op == MStore {
+            if lanes > 0 {
+                let region = mirPackedRegion(i, mask, residues)
+                guard region != 0 else {
+                    return false
+                }
+                if op == MLoad && insts[i].b == 0 {
+                    broadcasts |= region
+                } else if insts[i].b != phi || insts[i].s != plan.scale {
+                    return false
+                } else if op == MStore {
+                    writes |= region
+                }
+            } else if op == MLoad && insts[i].b == 0 {
+                // Scalar broadcast; alias check runs in mirStripDisjoint.
+            } else if insts[i].b != phi || insts[i].s != plan.scale {
+                return false
+            } else if op == MStore {
+                writes = 1
+            }
+        } else if !mirArmPackedOpAllowed(op, plan) && !(plan.isFloat && mirPackedPick(i)) {
+            return false
+        }
+        i = insts[i].next
+    }
+    if lanes > 0 {
+        return writes != 0 && (writes & broadcasts) == 0
+    }
+    return writes != 0
+}
 
 func mirArmQMem(isLoad: bool, vreg: usize, m: Operand) {
     let p = armLinked(m)
@@ -316,33 +497,47 @@ func mirArmQMemBase(isLoad: bool, vreg: usize, base: usize, offset: usize) {
     arm(op | (16 << 5) | vreg)
 }
 
-func mirArmPackedInput(x: usize, h: usize, scratch: usize) -> usize {
+func mirArmPackedInput(x: usize, h: usize, scratch: usize, plan: &MirPackedPlan) -> usize {
     if insts[x].block == h {
-        return mirFpGoal(x)
+        return mirPackedReg(plan, x)
+    }
+    if plan.isInt {
+        mirFetch(0, x)
+        arm(NeonDupGpr4s | (0 << 5) | scratch)
+        return scratch
     }
     mirFpFetch(scratch, x)
-    arm(NeonDupElem4s | (scratch << 5) | scratch)
+    let dup = if plan.elemTy == F64 {
+        NeonDupElem2d
+    } else {
+        NeonDupElem4s
+    }
+    arm(dup | (scratch << 5) | scratch)
     return scratch
 }
 
-func mirArmPackedInstruction(i: usize, h: usize, offset: usize) {
-    let op = insts[i].op
-    if op == MAddr {
-        if offset == 0 {
-            mirOne(i, 0)
-        }
-        return
+func mirArmPackedAddr(i: usize, extra: usize, phi: usize, plan: &MirPackedPlan, dynamic: bool, scalar: bool) -> Operand {
+    var addr = mirBaseOf(insts[i].a, insts[i].n + extra, 0)
+    if dynamic && !scalar {
+        let idxReg = mirRegister(phi, 1)
+        addr.index = idxReg + 1
+        addr.scale = plan.scale
     }
-    if op == MFcmp {
+    return addr
+}
+
+func mirArmPackedInstruction(i: usize, h: usize, phi: usize, offset: usize, plan: &MirPackedPlan, dynamic: bool) {
+    let op = insts[i].op
+    if op == MAddr || op == MFcmp {
         return
     }
     if op == MStore {
-        let src = mirArmPackedInput(insts[i].c, h, 1)
-        let addr = mirBaseOf(insts[i].a, insts[i].n + offset, 0)
+        let src = mirArmPackedInput(insts[i].c, h, 1, plan)
+        let addr = mirArmPackedAddr(i, offset, phi, plan, dynamic, false)
         mirArmQMem(false, src, addr)
         return
     }
-    let dst = mirFpGoal(i)
+    let dst = mirPackedReg(plan, i)
     if op == MLoad {
         let scalar = insts[i].b == 0
         let extra = if scalar {
@@ -350,28 +545,61 @@ func mirArmPackedInstruction(i: usize, h: usize, offset: usize) {
         } else {
             offset
         }
-        let addr = mirBaseOf(insts[i].a, insts[i].n + extra, 0)
+        let addr = mirArmPackedAddr(i, extra, phi, plan, dynamic, scalar)
         if scalar {
-            mirArmFpLoadMem(dst, addr, F32)
-            arm(NeonDupElem4s | (dst << 5) | dst)
+            if plan.isInt {
+                loadAddress(16, addr)
+                arm(0xb9400210) // ldr w16, [x16]
+                arm(NeonDupGpr4s | (16 << 5) | dst)
+            } else {
+                mirArmFpLoadMem(dst, addr, plan.elemTy)
+                let dup = if plan.elemTy == F64 {
+                    NeonDupElem2d
+                } else {
+                    NeonDupElem4s
+                }
+                arm(dup | (dst << 5) | dst)
+            }
         } else {
             mirArmQMem(true, dst, addr)
         }
         return
     }
-    let lhs = mirArmPackedInput(insts[i].a, h, 0)
+    let lhs = mirArmPackedInput(insts[i].a, h, 0, plan)
     if op == MSqrt {
-        arm(NeonFsqrt4s | (lhs << 5) | dst)
+        let fsqrt = if plan.elemTy == F64 {
+            NeonFsqrt2d
+        } else {
+            NeonFsqrt4s
+        }
+        arm(fsqrt | (lhs << 5) | dst)
         return
     }
-    let rhs = mirArmPackedInput(insts[i].b, h, 1)
+    let rhs = mirArmPackedInput(insts[i].b, h, 1, plan)
+    if plan.isInt {
+        let code = match op {
+            MSub => NeonSub4s,
+            MMul => NeonMul4s,
+            MAnd => NeonAnd16b,
+            MOr => NeonOrr16b,
+            MXor => NeonEor16b,
+            _ => NeonAdd4s,
+        }
+        arm(code | (rhs << 16) | (lhs << 5) | dst)
+        return
+    }
     if op == MPick {
         // Match "if a < b { a } else { b }" (and ">"), preserving b on ties
         // and unordered (NaN) comparisons. v2 is always scratch here.
-        if insts[insts[i].c].s == CmpUgt {
-            arm(NeonFcmgt4s | (rhs << 16) | (lhs << 5) | 2)
+        let fcmgt = if plan.elemTy == F64 {
+            NeonFcmgt2d
         } else {
-            arm(NeonFcmgt4s | (lhs << 16) | (rhs << 5) | 2)
+            NeonFcmgt4s
+        }
+        if insts[insts[i].c].s == CmpUgt {
+            arm(fcmgt | (rhs << 16) | (lhs << 5) | 2)
+        } else {
+            arm(fcmgt | (lhs << 16) | (rhs << 5) | 2)
         }
         arm(NeonBsl16b | (rhs << 16) | (lhs << 5) | 2)
         if dst != 2 {
@@ -379,11 +607,20 @@ func mirArmPackedInstruction(i: usize, h: usize, offset: usize) {
         }
         return
     }
-    let code = match op {
-        MSub => NeonFsub4s,
-        MMul => NeonFmul4s,
-        MDiv => NeonFdiv4s,
-        _ => NeonFadd4s,
+    let code = if plan.elemTy == F64 {
+        match op {
+            MSub => NeonFsub2d,
+            MMul => NeonFmul2d,
+            MDiv => NeonFdiv2d,
+            _ => NeonFadd2d,
+        }
+    } else {
+        match op {
+            MSub => NeonFsub4s,
+            MMul => NeonFmul4s,
+            MDiv => NeonFdiv4s,
+            _ => NeonFadd4s,
+        }
     }
     arm(code | (rhs << 16) | (lhs << 5) | dst)
 }
@@ -450,6 +687,68 @@ func mirArmInterleaveOut(plan: &MirInterleave, lanes: usize) {
     }
 }
 
+// Emit a strip-mined NEON vector loop before the scalar epilogue of block h.
+// Advances mirPC[h] to the scalar loop entry so the back edge stays scalar.
+func mirArmStripMinedLoop(h: usize, phi: usize, step: usize, limit: usize, end: usize, back: usize) {
+    guard insts[limit].block != h && insts[limit].ty == U64 && (mirReg[limit] != 0 || mirSpot[limit] != 0 || mirCheap(limit)) else {
+        return
+    }
+    guard mirReg[phi] != 0 || mirSpot[phi] != 0 else {
+        return
+    }
+    guard mirPC[back] == 0 else {
+        return
+    }
+    var plan: MirPackedPlan
+    guard mirArmPackedBody(h, phi, step, 0, &mut plan) else {
+        return
+    }
+    guard mirStripDisjoint(h, phi, step, limit, &plan) else {
+        return
+    }
+    // Emit loop-invariant MAddr instructions once before the vector loop.
+    var i = insts[phi].next
+    while i != step {
+        if insts[i].op == MAddr {
+            mirOne(i, 0)
+        }
+        i = insts[i].next
+    }
+    let exit = mirLanding(insts[end].s)
+    label()
+    let vecLoop = pc
+    mirFetch(0, limit)
+    let pReg = mirRegister(phi, 1)
+    arm(0xcb000000 | (pReg << 16)) // sub x0, x0, x_pReg (overflow-free remaining)
+    arm(0xf100001f | (plan.width << 10)) // cmp x0, #width
+    let vecDone = jump(2) // b.lo vecDone
+    i = insts[phi].next
+    while i != step {
+        if insts[i].op != MAddr {
+            mirArmPackedInstruction(i, h, phi, 0, &plan, true)
+        }
+        i = insts[i].next
+    }
+    if mirReg[phi] != 0 {
+        let r = mirReg[phi] as usize - 1
+        armPlus(r, r, plan.width)
+    } else {
+        let slot = mirSlotAt(mirSpot[phi] - 1)
+        fetch(0, loaded(slot, U64))
+        armPlus(0, 0, plan.width)
+        storeWord(0, slot)
+    }
+    branch(0, vecLoop)
+    here(vecDone)
+    mirFetch(0, limit)
+    let pEnd = mirRegister(phi, 1)
+    arm(0xeb00001f | (pEnd << 16)) // cmp x0, x_pEnd
+    mirLeap(4, exit) // b.eq exit
+    label()
+    mirPC[h] = pc
+    checkTally.loops += 1
+}
+
 func mirArmPackedLoop(h: usize, next: usize) -> bool {
     let first = blocks[h].first
     let end = blocks[h].last
@@ -467,9 +766,6 @@ func mirArmPackedLoop(h: usize, next: usize) -> bool {
         return false
     }
     let limit = insts[compare].b
-    guard mirIs(limit, 4) || mirIs(limit, 8) else {
-        return false
-    }
     let edge = mirTrueEdge(back)
     var phi = first
     var last = compare
@@ -483,18 +779,38 @@ func mirArmPackedLoop(h: usize, next: usize) -> bool {
     guard insts[last].prev == step && mirPackedCounter(h, phi, step, edge) && mirIs(insts[step].b, 1) && mirUseCount[step] == 2 else {
         return false
     }
+    let isFixed = mirIs(limit, 2) || mirIs(limit, 4) || mirIs(limit, 8)
+    if !isFixed {
+        if first == phi {
+            mirArmStripMinedLoop(h, phi, step, limit, end, back)
+        }
+        return false
+    }
     let lanes = insts[limit].n
     var bodyPlan: MirPackedPlan
-    if first == phi && mirPackedBody(h, phi, step, lanes, &mut bodyPlan) && bodyPlan.elemTy == F32 {
-        // ARM64 NEON is 128-bit, so an eight-lane batch runs as two 4-lane halves.
-        for part in 0..lanes / 4 {
-            var i = insts[phi].next
+    if first == phi && mirArmPackedBody(h, phi, step, lanes, &mut bodyPlan) {
+        // Emit loop-invariant MAddr instructions once before the vector parts.
+        var i = insts[phi].next
+        while i != step {
+            if insts[i].op == MAddr {
+                mirOne(i, 0)
+            }
+            i = insts[i].next
+        }
+        // ARM64 NEON is 128-bit, so double-width batches run as two halves.
+        for part in 0..lanes / bodyPlan.width {
+            i = insts[phi].next
             while i != step {
-                mirArmPackedInstruction(i, h, part * 16)
+                if insts[i].op != MAddr {
+                    mirArmPackedInstruction(i, h, phi, part * 16, &bodyPlan, false)
+                }
                 i = insts[i].next
             }
         }
     } else {
+        guard lanes == 4 || lanes == 8 else {
+            return false
+        }
         var plan: MirInterleave
         guard mirInterleaveBody(h, phi, step, lanes, &mut plan) else {
             return false
