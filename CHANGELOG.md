@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.2] - 2026-12-30
+
+### Fixed
+
+- **`kuda verify` guarded-term interning (`kudac/verify_blocks.kd`)**: allowed `vb_new` to intern compound arithmetic nodes with matching `guarded` state (`x.guarded == stored.guarded`) while keeping `vb_same` singleton equality restricted to unguarded `VBNumber` terms. Restores idiomatic `&&`-guarded predicate implications in Shimu (`web/cgi/cgi.kd` and `web/cgi/gltf_bridge.kd`, `7/7 PROVED`) without reintroducing guard-to-constant aliasing.
+
 ## [0.24.1] - 2026-12-30
 
 ### Fixed
