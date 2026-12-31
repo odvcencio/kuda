@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux supervisors with many open files can [start cells](docs/CELLS_RUNTIME.md) with a smaller file limit. The helper releases unused descriptors before it creates the worker's pipes.
+
 ### Added
 
 - [Direct display](docs/SELENA_GRAPHS.md#direct-vulkan-display-on-linux) accepts an explicit Linux mouse through `KUDA_MOUSE_DEVICE`. Vulkan can require an exact GPU name.
