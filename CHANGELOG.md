@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [Sample the aperture across several draws](docs/CAMERA.md#sample-the-aperture-across-several-draws) with `camera.ApertureSample` or the browser's `camera.applyApertureSample`. The camera keeps the focus plane fixed while near and far objects move across it.
+
 - [Export a textured OpenPBR material](docs/PACKAGES_AND_STDLIB.md#export-a-textured-openpbr-material) with `std.mtlx`. The MaterialX graph connects base color, metalness, specular roughness and tangent-space normal images. It can also carry occlusion and height maps.
 
 - Browser scenes can enable [temporal antialiasing and motion blur](docs/BROWSER_SCENE.md#keep-moving-edges-steady) with `film.temporal`. Call `scene3d.resetHistory` before a cut. The [kinetic sculpture](examples/browser_motion/main.kd) demonstrates both.

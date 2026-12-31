@@ -92,6 +92,23 @@ Manual focus stays fixed when moving the rig.
   `2^(lens.exposure_ev - EV100)`. Raising `exposure_ev` one stop doubles
   the gain. Apply it before tone mapping.
 
+## Sample the aperture across several draws
+
+To resolve a near edge against a distant background, render from several points on the lens and average the images in linear light. Start each draw with the same resolved frame.
+
+```kd
+let centre = camera.Resolve(shot)
+let left = camera.ApertureSample(centre, -0.5f32, 0.0f32)
+let right = camera.ApertureSample(centre, 0.5f32, 0.0f32)
+guard left.is_some() && right.is_some() else { return 1 }
+```
+
+A sample moves the eye and shifts the projection together. The views stay parallel. Points at the focus distance keep their screen positions. Near and far objects shift in opposite directions. At (1, 0), a point at depth `d` moves horizontally by `BlurRadius(centre, d)` times the image width. Lens shift, roll and exposure stay intact.
+
+Use coordinates inside the unit disk. Positive U moves the eye to the camera's right and positive V moves it up. The center gives the original frame. `ApertureSample` returns `none` for a failed resolve, nonfinite coordinates, points outside the disk or offsets that overflow the camera transform.
+
+In a browser, call `camera.applyApertureSample(rig, frame, u, v)` before each draw. It writes the view, projection and eye into the same 68-float array as `camera.applyCamera`. Other uniforms stay intact. Invalid samples throw before the array changes. Use a centered view for picking. When the samples cover the full aperture, turn off any additional lens blur and reset temporal history between independent stills.
+
 ## Trace a thin lens in std.render
 
 `render.PackStudioSceneForGpu` accepts the same aperture and focus
