@@ -37,7 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Browser scenes can [soften bright reflections](docs/BROWSER_SCENE.md#soften-bright-reflections) with `film.diffusion` and give the halo a warm edge with `film.halation`.
 
-- [Aim up to four spotlights](docs/BROWSER_SCENE.md#aim-a-spotlight) with `scene.spotlight`. The beams cast shadows on surfaces and in haze. Increase the lamp radius with soft shadows on to soften the edge of a cast shadow.
+- [Aim up to eight spotlights](docs/BROWSER_SCENE.md#aim-a-spotlight) with `scene.spotlight`. Set `haze` to a density or a height profile to control how high the beams stay visible. The beams cast shadows on surfaces and in haze. Increase the lamp radius with soft shadows on to soften the edge of a cast shadow.
 
 - Browser overlays can [read scene depth](docs/BROWSER_SCENE.md#fade-a-particle-against-a-solid-surface) with `overlayReadsDepth` to fade particles at a surface or stop a volume at a wall.
 
