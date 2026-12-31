@@ -6,7 +6,7 @@ pkg scene
 //   1: Shimu Torus Knot        ((p=2,q=3) knot w/ Frenet normals + dual halos + orbiting prisms)
 //   2: Harmonic Wave Field     (12x12 = 144 instanced wave monoliths + hovering beacon)
 //   3: Double Helix            (intertwined helical strands + base-pair crystal rungs)
-var g_uniforms: [768]u8
+var g_uniforms: [256]u8
 
 // A 96 by 96 field needs 720 KiB of tinted matrices plus setup data.
 const FieldSide: usize = 96
@@ -821,7 +821,11 @@ func reserve(n: usize) -> usize {
 }
 
 func payload(data: []u8) -> u32 {
-    let p = reserve(data.len)
+    let p = payloadEnd
+    payloadEnd += (data.len + 15) / 16 * 16
+    for i in (p + data.len)..payloadEnd {
+        g_frame[i] = 0
+    }
     for i in 0..data.len {
         g_frame[p + i] = data[i]
     }
@@ -854,7 +858,7 @@ func setupResources() {
     // Reuse std.scene3d.SceneMeshLitShader byte for byte.
     let shader = b"struct U { view:mat4x4f, proj:mat4x4f, flags:u32, model:mat4x4f, color:vec4f, rough:f32, metal:f32, mode:u32 }; @group(0) @binding(0) var<uniform> u:U; @group(0) @binding(1) var tex:texture_2d<f32>; @group(0) @binding(2) var samp:sampler; struct V { @builtin(position) p:vec4f, @location(0) c:vec4f, @location(1) uv:vec2f, @location(2) nrm:vec3f, @location(3) rmm:vec3f }; struct P { @location(0) p:vec3f, @location(1) normal:vec3f, @location(2) uv:vec2f }; struct M { @location(3) a:vec4f, @location(4) b:vec4f, @location(5) c:vec4f, @location(6) d:vec4f }; fn buildVert(v:P,m:M,t:vec4f)->V { let mv=u.view*u.model*mat4x4f(m.a,m.b,m.c,m.d); var q=u.proj*mv*vec4f(v.p,1.0); if(u.flags==1u){q.y=-q.y;} let vn=normalize(mat3x3f(mv[0].xyz,mv[1].xyz,mv[2].xyz)*v.normal); let col=select(t*u.color,t,t.r+t.g+t.b>0.01&&u.color.r==1.0&&u.color.g==1.0&&u.color.b==1.0); return V(q,col,v.uv,vn,vec3f(u.rough,u.metal,f32(u.mode))); } @vertex fn vs64(v:P,m:M)->V { return buildVert(v,m,vec4f(1.0)); } @vertex fn vs80(v:P,m:M,@location(7) color:vec4f)->V { return buildVert(v,m,color); } @fragment fn fs(v:V,@builtin(front_facing) ff:bool)->@location(0) vec4f { let s=textureSample(tex,samp,v.uv); let base=v.c.rgb*s.rgb; let n=normalize(select(-v.nrm,v.nrm,ff)); let rough=clamp(v.rmm.x,0.08,0.95); let metal=clamp(v.rmm.y,0.0,1.0); let kDir=normalize(vec3f(0.56,0.64,0.52)); let kDiff=max(dot(n,kDir),0.0); let fDir=normalize(vec3f(-0.68,-0.22,0.70)); let fDiff=max(dot(n,fDir),0.0)*0.48; let hDir=normalize(kDir+vec3f(0.0,0.0,1.0)); let spec=pow(max(dot(n,hDir),0.0),mix(64.0,14.0,rough))*mix(0.35,1.15,metal); let fres=pow(1.0-abs(n.z),2.3); let rimCol=mix(vec3f(0.96,0.66,0.22),vec3f(0.22,0.92,1.0),smoothstep(0.18,0.14,rough)); var rgb=base*(0.22+kDiff*vec3f(1.02,0.95,0.84)+fDiff*vec3f(0.46,0.78,1.08))+spec*mix(vec3f(1.0),base+vec3f(0.35),metal*0.6)+fres*rimCol*mix(0.30,0.68,metal); if(v.rmm.z>0.5){ let edge=max(step(v.uv.x,0.06),max(step(0.94,v.uv.x),max(step(v.uv.y,0.06),step(0.94,v.uv.y)))); rgb=mix(rgb*0.18,rimCol*1.15,edge); } return vec4f(clamp(rgb,vec3f(0.0),vec3f(1.0)),v.c.a*s.a); }"
     command(0x11, 24, shaderHandle, 1, payload(shader), shader.len as u32, 0)
-    command(0x10, 24, uniformHandle, 768, 72, 0, 0)
+    command(0x10, 24, uniformHandle, 256, 72, 0, 0)
     texture(textureHandle, 1, 1, 1, 6)
     command(0x16, 48, samplerHandle, 1, 1, 1, 0)
     let write = command(0x31, 48, textureHandle, 0, 0, 1, 1)
@@ -883,10 +887,6 @@ func setupResources() {
 }
 
 func drawMesh(id: u32, verts: u32, indices: u32, count: u32) {
-    command(0x21, 16, pipelineHandle, 0, 0, 0, 0)
-    let offset = reserve(4)
-    frameWord(offset, 256 * id)
-    command(0x22, 24, 0, groupHandle, 1, offset as u32, 0)
     command(0x23, 24, 0, vertexBase + id, 0, verts, 0)
     command(0x23, 24, 1, instanceBase + id, 0, count * 80, 0)
     command(0x29, 24, indexBase + id, 0, 0, indices, 0)
@@ -908,9 +908,50 @@ func uniformRow(mut row: []mut u8, red: f32, green: f32, blue: f32, rough: f32, 
     putU32(row, 232, g_wireframe as u32)
 }
 
+// One writer owns the frame and these four 256-entry CRC-32C tables.
+// Entry k advances one input byte by k + 1 bytes of the reflected CRC.
+var crcTables: [1024]u32
+
+func initCRC() {
+    for i in 0..256 {
+        var c = i as u32
+        for k in 0..4 {
+            for bit in 0..8 {
+                let mask = 0u32 - (c & 1)
+                c = (c >> 1) ^ (mask & 0x82f63b78)
+            }
+            crcTables[k * 256 + i] = c
+        }
+    }
+}
+
+func loadWord(data: []u8, p: usize) -> u32 {
+    return (data[p] as u32) | ((data[p + 1] as u32) << 8) | ((data[p + 2] as u32) << 16) | ((data[p + 3] as u32) << 24)
+}
+
+// All frames end on a 16-byte boundary. The checksum field is still zero.
+func frameCRC() -> u32 {
+    var crc: u32 = 0xffffffff
+    for i in 0..(payloadEnd / 4) {
+        let word = crc ^ loadWord(g_frame[..], i * 4)
+        crc = crcTables[768 + (word & 255)] ^ crcTables[512 + ((word >> 8) & 255)] ^ crcTables[256 + ((word >> 16) & 255)] ^ crcTables[word >> 24]
+    }
+    return crc ^ 0xffffffff
+}
+
+// Fold each mesh's color into the GPU copy of its one instance. Preserve
+// the original rows for scene_copy_instances and share one white uniform.
+func tinted(handle: u32, row: []u8, r: f32, g: f32, b: f32) {
+    let p = payload(row) as usize
+    putF32(g_frame[p..p + 80], 16, math.f32_from_bits(loadWord(row, 64)) * r)
+    putF32(g_frame[p..p + 80], 17, math.f32_from_bits(loadWord(row, 68)) * g)
+    putF32(g_frame[p..p + 80], 18, math.f32_from_bits(loadWord(row, 72)) * b)
+    command(0x30, 24, handle, 0, p as u32, 80, 0)
+}
+
 func gpuFrame(setup: bool, rough: f32, metal: f32) -> u32 {
     // Header, four uploads, surface/pass/end/submit and three indexed draws.
-    var bulk: usize = 96 + 4 * 24 + 64 + 3 * 144
+    var bulk: usize = 96 + 4 * 24 + 64 + 40 + 3 * 104
     var flags: u32 = 1
     if setup {
         bulk += 360 + 3 * 120
@@ -928,12 +969,10 @@ func gpuFrame(setup: bool, rough: f32, metal: f32) -> u32 {
     if setup {
         setupResources()
     }
-    uniformRow(g_uniforms[0..256], 0.97f32, 0.64f32, 0.06f32, rough, metal)
-    uniformRow(g_uniforms[256..512], 0.62f32, 0.72f32, 0.86f32, rough, metal)
-    uniformRow(g_uniforms[512..768], 1.0f32, 1.0f32, 1.0f32, rough, metal)
+    uniformRow(g_uniforms[..], 1.0f32, 1.0f32, 1.0f32, rough, metal)
     writeBuffer(uniformHandle, g_uniforms[..])
-    writeBuffer(instanceBase, g_core_row[..])
-    writeBuffer(instanceBase + 1, g_ring_row[..])
+    tinted(instanceBase, g_core_row[..], 0.97f32, 0.64f32, 0.06f32)
+    tinted(instanceBase + 1, g_ring_row[..], 0.62f32, 0.72f32, 0.86f32)
     writeBuffer(instanceBase + 2, g_rows[..(g_inst_count as usize) * 80])
     let serial = (g_seq as u32) - 1
     let surface = ((1 + serial % 65535) << 16) | (32768 + serial / 65535)
@@ -946,6 +985,9 @@ func gpuFrame(setup: bool, rough: f32, metal: f32) -> u32 {
     frameWord(depth + 4, 1)
     frameWord(depth + 16, 0x3f800000)
     command(0x20, 32, 1, 1, color as u32, depth as u32, 1)
+    command(0x21, 16, pipelineHandle, 0, 0, 0, 0)
+    let offset = reserve(4)
+    command(0x22, 24, 0, groupHandle, 1, offset as u32, 0)
     drawMesh(0, g_core_vlen, g_core_ilen, 1)
     drawMesh(1, g_ring_vlen, g_ring_ilen, 1)
     drawMesh(2, g_shard_vlen, g_shard_ilen, g_inst_count)
@@ -972,15 +1014,10 @@ func gpuFrame(setup: bool, rough: f32, metal: f32) -> u32 {
     for i in 0..profile.len {
         g_frame[64 + i] = profile[i]
     }
-    // CRC-32C uses the same nibble table as std.crypto.Crc32cUpdate.
-    let table: [16]u32 = [0x00000000, 0x105ec76f, 0x20bd8ede, 0x30e349b1, 0x417b1dbc, 0x5125dad3, 0x61c69362, 0x7198540d, 0x82f63b78, 0x92a8fc17, 0xa24bb5a6, 0xb21572c9, 0xc38d26c4, 0xd3d3e1ab, 0xe330a81a, 0xf36e6f75]
-    var crc: u32 = 0xffffffff
-    for i in 0..payloadEnd {
-        crc ^= g_frame[i] as u32
-        crc = (crc >> 4) ^ table[(crc & 15) as usize]
-        crc = (crc >> 4) ^ table[(crc & 15) as usize]
+    if g_seq == 1 {
+        initCRC()
     }
-    frameWord(56, crc ^ 0xffffffff)
+    frameWord(56, frameCRC())
     return payloadEnd as u32
 }
 
