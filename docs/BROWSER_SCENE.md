@@ -272,7 +272,11 @@ The last two arguments set the range in scene units and the full cone angle in d
 - `radius` controls the size of the emitter. With `environment.softShadows` enabled, a wider lamp gives objects softer shadows as they move away from the surface below them.
 - Set `haze` on the scene to see shafts of light in the air. Turning off shadows keeps the shape of the beam.
 
-Up to four of the scene's lights can be spotlights. Each active spotlight adds one depth pass when shadows are on. The `spotShadowSide` scene option sets the shadow map width and height in pixels, both 512 by default. A traced still uses the submitted light positions and cones unless you supply a separate light list.
+For light near the ground, start with `haze: 0.03`. To keep beams visible higher up, set `haze: browser.Object.{ density: 0.03, base: 1, halfHeight: 8 }`. The density stays at 0.03 up to Y = 1, then halves every 8 scene units. At Y = 17 it reaches 0.0075.
+
+`density` ranges from 0 to 1. Set it to zero to disable the haze. A height profile requires `halfHeight` between 0.00001 and 100,000,000 scene units. The optional `base` defaults to 0 and can range from −100,000,000 to 100,000,000. A number alone keeps the original base of 0.48 and half-height of about 2.39 units.
+
+Up to eight of the scene's lights can be spotlights. Each active spotlight adds one depth pass when shadows are on. The `spotShadowSide` scene option sets the shadow map width and height in pixels, both 512 by default. A traced still uses the submitted light positions and cones unless you supply a separate light list.
 
 For `scene3d.createScene3D`, use material maps and set `spotlights` to an array of objects such as `browser.Object.{ index: 0, direction: [0, -1, 0], angle: 54 }`. Each index selects a distinct row in the light buffer. Leave that row out of the frame to turn the lamp off. The renderer reads its position, range, color and radius from the same eight values as a point light.
 
