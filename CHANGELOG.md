@@ -37,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [Aim up to four spotlights](docs/BROWSER_SCENE.md#aim-a-spotlight) with `scene.spotlight`. The beams cast shadows on surfaces and in haze. Increase the lamp radius with soft shadows on to soften the edge of a cast shadow.
 
+- Browser overlays can [read scene depth](docs/BROWSER_SCENE.md#fade-a-particle-against-a-solid-surface) with `overlayReadsDepth` to fade particles at a surface or stop a volume at a wall.
+
 - [`std.water`](docs/WEB_AND_GFX3D.md#simulate-ripples-on-a-reflecting-plane) simulates shallow waves on the GPU in browser builds. The [interactive example](examples/browser_water/main.kd) uses the new `std.scene` draw hook to turn a tap into ripples in a reflection.
 
 - [Native desktop graphics](docs/SELENA_GRAPHS.md#native-graphics-outside-the-metal-graph) can present Vulkan compute output directly on Linux amd64, blend indexed overlays on Windows amd64 and deliver pointer and keyboard events to Metal windows on Apple silicon.
