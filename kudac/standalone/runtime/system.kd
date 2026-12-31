@@ -333,24 +333,57 @@ func removeAllOpenParent(clean: str, mut parentBuf: []mut u8, mut leafOut: &mut 
         slash -= 1
     }
     let cwd: usize = 0 - 100
-    var parentPath = "."
     var leaf = clean
+    var parentEnd: usize
     if slash > 0 {
         leaf = b[slash..b.len].as_str()
-        if slash == 1 {
-            parentPath = "/"
-        } else {
-            parentPath = b[0..slash - 1].as_str()
-        }
+        parentEnd = slash
     }
-    let p = copyPath(parentPath, parentBuf)?
-    // O_DIRECTORY | O_CLOEXEC pins the parent directory descriptor.
-    let fd = sys(257, cwd, p, 0x90000, 0, 0, 0)
-    if fd < 0 {
-        fail(0 - fd) as i32
+    var anchor: [2]u8
+    if parentEnd > 0 && b[0] == 47 {
+        anchor[0] = 47
+    } else {
+        anchor[0] = 46
+    }
+    var curFd = sys(257, cwd, (&anchor[0]) as usize, 0x90000, 0, 0, 0)
+    if curFd < 0 {
+        fail(0 - curFd) as i32
+    }
+    // Walk every parent directory component with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    // so symlinks anywhere in the supplied parent path are refused with ELOOP.
+    var i: usize
+    if parentEnd > 0 && b[0] == 47 {
+        i = 1
+    }
+    while i < parentEnd {
+        while i < parentEnd && b[i] == 47 {
+            i += 1
+        }
+        if i >= parentEnd {
+            break
+        }
+        let segStart = i
+        while i < parentEnd && b[i] != 47 {
+            i += 1
+        }
+        let seg = b[segStart..i].as_str()
+        if seg == "." {
+            continue
+        }
+        let cp = copyPath(seg, parentBuf)
+        if cp.err != 0 {
+            fs_close(curFd as i32)
+            fail cp.err
+        }
+        let nextFd = sys(257, curFd as usize, cp.val, 0xb0000, 0, 0, 0)
+        fs_close(curFd as i32)
+        if nextFd < 0 {
+            fail(0 - nextFd) as i32
+        }
+        curFd = nextFd
     }
     * leafOut = leaf
-    return fd as i32
+    return curFd as i32
 }
 
 func removeAllKindAt(dirfd: i32, name: str) -> !usize {
@@ -384,7 +417,14 @@ func fs_remove_all(path: str) -> !void {
     let clean = removeAllTrim(path)?
     var parentBuf: [4096]u8
     var leaf = ""
-    let parentFd = removeAllOpenParent(clean, parentBuf, &mut leaf)?
+    let parentRes = removeAllOpenParent(clean, parentBuf, &mut leaf)
+    if parentRes.err == 2 {
+        return
+    }
+    if parentRes.err != 0 {
+        fail parentRes.err
+    }
+    let parentFd = parentRes.val
     var fds: [129]i32
     var names: [16384]u8
     var starts: [129]usize

@@ -52,7 +52,7 @@ Each command produces different evidence:
 
 - `kuda check` checks types, borrows, capabilities, and compiler invariants.
 - `kuda test` compiles and runs each `test` block in a fresh process.
-- `kuda verify` evaluates `verify` blocks, contracts, and protocol models statically.
+- `kuda verify` evaluates supported `verify` blocks, contracts, and protocol models statically (see [`VERIFICATION.md`](VERIFICATION.md) for exact limits).
 
 See [`VERIFICATION.md`](VERIFICATION.md) for the exact scope of each check.
 
@@ -286,7 +286,7 @@ studio/
 | Wasm32 | Numeric kernels, explicit buffers, portable computation | Host-dependent operations |
 | Selena | GPU computation, shading, bindings, pass graphs | Application orchestration |
 
-Shipped `v0.24.0` build commands:
+`v0.24.0` build commands:
 
 ```sh
 kuda build -o studio ./cmd/studio
@@ -359,7 +359,7 @@ Rules:
 
 The native runner executes each test in a fresh process, isolating package globals. It does **not** automatically isolate external files, ports, databases, or subprocesses.
 
-Shipped `v0.24.0` test commands:
+`v0.24.0` test commands:
 
 ```sh
 kuda test .
