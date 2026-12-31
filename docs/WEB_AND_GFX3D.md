@@ -605,7 +605,12 @@ Use Float32Array for floating-point buffers. The pose palette holds one column-m
 | 52–55 | World camera position and padding |
 | 56–59 | Linear fog color and density |
 | 60–63 | Near distance, depth slice width (far minus near divided by 16), reserved light count, shadow enable (0 or 1) |
-| 64–67 | Renderer scratch space |
+| 64–65 | Renderer scratch space |
+| 66–67 | Time in seconds and nonnegative caustic strength when enabled |
+
+Set `config.caustics = true` before creating the renderer to enable animated volumetric caustics. Start with strength 1. Use a symmetric perspective projection, a rigid camera transform and a direction toward the sun with Y at least 0.1. The scene uses Y up. Leave the option off to omit the extra compute pass and 3D texture.
+
+This effect approximates a rippling horizontal refractor with three waves. The GPU integrates single scattering and directional shadow visibility every half world unit along 160 × 90 rays. Each opaque surface samples the accumulated light up to its depth, capped at 16 units. Direct caustic highlights use the same wave field at the surface and fade over distances 20–32. The model assumes a uniform medium throughout the view. It does not trace photons, infer water boundaries or shade empty sky pixels.
 
 ## Write shaders
 

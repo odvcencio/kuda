@@ -178,7 +178,11 @@ func texture(s: browser.Value, size: browser.Value, format: str, usage: browser.
 func pipelines(s: browser.Value, atlas: browser.Value) {
     let d = s.device
     let work = d.createShaderModule(browser.Object.{ code: declarations() + culling() })
-    let lit = d.createShaderModule(browser.Object.{ code: declarations() + lighting() })
+    var effect = "fn caustic(v: Varying, diffuse: vec3f) -> vec3f " + browser.Global().String.fromCharCode(123) + " return vec3f(0); }"
+    if s.caustics {
+        effect = refraction() + scattering()
+    }
+    let lit = d.createShaderModule(browser.Object.{ code: declarations() + lighting() + effect })
     s.prepare = d.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: work, entryPoint: "prepare" } })
     s.cluster = d.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: work, entryPoint: "cluster" } })
     s.inputs = bind(s, s.prepare, [buf(0, s.frame), buf(3, s.source), buf(4, s.poses), buf(5, s.world), buf(6, s.visible), buf(7, s.args)])
@@ -196,6 +200,17 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     let pcf = d.createSampler(browser.Object.{ compare: "less-equal", magFilter: "linear", minFilter: "linear" })
     let base = [buf(0, s.frame), buf(1, s.lights), buf(2, s.masks), buf(3, s.world)]
     base.push(entry(4, atlas.createView(browser.Object.{ dimension: "2d-array" })), entry(5, sampler), entry(6, s.shadow), entry(7, pcf))
+    if s.caustics {
+        let usage = browser.Global().GPUTextureUsage
+        let tex = d.createTexture(browser.Object.{ dimension: "3d", size: [160, 90, 33], format: "rgba16float", usage: usage.TEXTURE_BINDING + usage.STORAGE_BINDING })
+        s.owned.push(tex)
+        let volume = tex.createView()
+        let shader = d.createShaderModule(browser.Object.{ code: declarations() + refraction() + integration() })
+        s.integrate = d.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: shader, entryPoint: "integrate" } })
+        s.rays = bind(s, s.integrate, [buf(0, s.frame), entry(1, s.shadow), entry(2, pcf), entry(3, volume)])
+        let linear = d.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear" })
+        base.push(entry(8, volume), entry(9, linear))
+    }
     s.group = bind(s, s.pipeline, base)
 }
 
@@ -275,6 +290,7 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
     let dims = [side, side, config.layers]
     let atlas = texture(s, dims, "rgba8unorm-srgb", t.TEXTURE_BINDING + t.COPY_DST)
     device.queue.writeTexture(browser.Object.{ texture: atlas }, config.pixels, browser.Object.{ bytesPerRow: 4 * side, rowsPerImage: side }, dims)
+    s.caustics = config.caustics
     pipelines(s, atlas)
     return s
 }
@@ -317,6 +333,9 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
     let env = browser.Global()
     require(!s.closed && frame.constructor == env.Float32Array && frame.length == 68 && poses.constructor == env.Float32Array && poses.length == 16 * s.joints, "invalid scene frame")
     require(lights.constructor == env.Float32Array && lights.length % 8 == 0 && lights.length <= 256 && frame[61] > 0, "invalid lights or depth interval")
+    if s.caustics {
+        require(env.Number.isFinite(frame[66]) && env.Number.isFinite(frame[67]) && frame[67] >= 0 && frame[49] >= 0.1, "invalid caustic time, strength or sun elevation")
+    }
     frame[62] = lights.length / 8
     frame[64] = 16 / s.width
     frame[65] = 9 / s.height
@@ -339,6 +358,13 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
     work.end()
     if frame[63] > 0 {
         project(s, enc, true)
+    }
+    if s.caustics {
+        let light = enc.beginComputePass(browser.Object.{ label: "caustics" })
+        light.setPipeline(s.integrate)
+        light.setBindGroup(0, s.rays)
+        light.dispatchWorkgroups(20, 12)
+        light.end()
     }
     project(s, enc, false)
     d.queue.submit([enc.finish()])
@@ -477,10 +503,76 @@ func lighting() -> str {
     code += "        let falloff = max(1.0-d2/(l.positionRadius.w*l.positionRadius.w),0.0);\n"
     code += "        illumination += l.color.xyz * (max(dot(n,d)*inverseSqrt(d2),0.0)*falloff*falloff/(1.0+d2));\n"
     code += "    }\n"
-    code += "    let hdr = albedo*(illumination+v.mat.y);\n"
+    code += "    let hdr = albedo*(illumination+v.mat.y)+caustic(v,albedo*visibility*ndl);\n"
     code += "    let color = hdr/(vec3f(1)+hdr);\n"
     code += "    let haze = 1.0-exp(-f.fog.w*distance(f.eye.xyz,v.pos));\n"
     code += "    return vec4f(sqrt(mix(color,f.fog.rgb,haze)),1);\n"
+    code += "}\n"
+    return code
+}
+
+func integration() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "@group(0) @binding(1) var depthMap: texture_depth_2d;\n"
+    code += "@group(0) @binding(2) var pcf: sampler_comparison;\n"
+    code += "@group(0) @binding(3) var volume: texture_storage_3d<rgba16float,write>;\n"
+    code += "@compute @workgroup_size(8, 8)\n"
+    code += "fn integrate(@builtin(global_invocation_id) id: vec3u) " + open + "\n"
+    code += "    let dims = textureDimensions(volume);\n"
+    code += "    if (any(id.xy >= dims.xy)) " + open + " return; }\n"
+    code += "    let ndc = ((vec2f(id.xy)+0.5)/vec2f(dims.xy)-0.5)*vec2f(2,-2);\n"
+    code += "    let rotation = mat3x3f(f.view[0].xyz,f.view[1].xyz,f.view[2].xyz);\n"
+    code += "    let ray = transpose(rotation)*vec3f(ndc/vec2f(f.projection[0].x,f.projection[1].y),-1);\n"
+    code += "    let rayLength = length(ray);\n"
+    code += "    var sum = 0.0;\n"
+    code += "    textureStore(volume,id,vec4f(0));\n"
+    code += "    for (var i = 1u; i < dims.z; i++) " + open + "\n"
+    code += "        let t = (f32(i)-0.5)*0.5;\n"
+    code += "        let p = f.eye.xyz+t*ray;\n"
+    code += "        let q = f.lightVP*vec4f(p,1);\n"
+    code += "        let uv = q.xy*vec2f(0.5,-0.5)+0.5;\n"
+    code += "        var visibility = 1.0;\n"
+    code += "        if (f.grid.w>0.0 && all(uv>=vec2f(0)) && all(uv<=vec2f(1)) && q.z>0.0 && q.z<1.0) " + open + "\n"
+    code += "            visibility = textureSampleCompareLevel(depthMap,pcf,uv,q.z-0.00035);\n"
+    code += "        }\n"
+    code += "        let strength = focus(p);\n"
+    code += "        sum += visibility*strength*exp(-0.085*t*rayLength)*rayLength*0.5;\n"
+    code += "        textureStore(volume,vec3u(id.xy,i),vec4f(sum,0,0,0));\n"
+    code += "    }\n"
+    code += "}\n"
+    return code
+}
+
+func scattering() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "@group(0) @binding(8) var volume: texture_3d<f32>;\n"
+    code += "@group(0) @binding(9) var clampUV: sampler;\n"
+    code += "fn caustic(v: Varying, diffuse: vec3f) -> vec3f " + open + "\n"
+    code += "    let depth = 1.0/v.clip.w;\n"
+    code += "    let uv = v.clip.xy*f.size.xy/vec2f(16,9);\n"
+    code += "    let integrated = textureSampleLevel(volume,clampUV,vec3f(uv,(2.0*depth+0.5)/33.0),0.0);\n"
+    code += "    let tint = vec3f(0.13,0.82,1.25)*f.size.w*f.sun.w;\n"
+    code += "    let receiver = diffuse*focus(v.pos)*(1.0-smoothstep(20.0,32.0,depth));\n"
+    code += "    return tint*(integrated.x*0.005+receiver*0.85);\n"
+    code += "}\n"
+    return code
+}
+
+func refraction() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    // Focus of a thin refracting sheet. Three traveling waves curve the
+    // sheet. Limit the inverse Jacobian near folds to avoid flashing.
+    code += "fn focus(p: vec3f) -> f32 " + open + "\n"
+    code += "    let q = p.xz - p.y*f.sun.xz/max(f.sun.y,0.1);\n"
+    code += "    let phase = vec3f(q.x*2.3+q.y, q.y*2.65-q.x, 3.1*(q.x+q.y));\n"
+    code += "    let c = cos(phase+f.size.z*vec3f(1.1,-0.75,0.58));\n"
+    code += "    let a = 1.0+dot(c,vec3f(0.83,0.12,0.35));\n"
+    code += "    let b = 1.0+dot(c,vec3f(0.16,0.84,0.35));\n"
+    code += "    let crossTerm = dot(c,vec3f(0.36,-0.32,0.35));\n"
+    code += "    return 1.0/(0.14+abs(a*b-crossTerm*crossTerm));\n"
     code += "}\n"
     return code
 }

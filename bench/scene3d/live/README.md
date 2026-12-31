@@ -16,6 +16,8 @@ Open [Lantern Market](http://127.0.0.1:8000/?market&target&long) to time the sha
 
 Drop `long` to collect GPU timestamps where available. `computeMs` covers visibility and clustering, `shadowMs` covers shadow casters and `renderMs` covers the color pass. Append `&unshadowed` to skip directional shadows or `&unlit` to remove point lights while retaining the sun.
 
+Try [volumetric caustics](http://127.0.0.1:8000/?market&target&caustics). With GPU timestamps, `volumeMs` measures the light integration pass. The color pass also evaluates focused light on surfaces. Compare both and the end-to-end times. The effect assumes the entire street sits beneath a rippling surface.
+
 Open [the field](http://127.0.0.1:8000/) in a foreground WebGPU tab. The default path uses the classic site's lit mesh shader and KGPU player. The camera orbits 9,216 animated prisms, a beacon and a ring. The client tests groups of eight prisms and then individual cells against the frustum before animation. It uploads only the populated prefix of a persistent instance buffer. Both the color and depth attachments are 2560 × 1440 regardless of CSS size. The interactive site's smaller presets keep their existing controls.
 
 To check GPU culling, joint motion and cluster membership independently, build `bench/scene3d/live/check.kd` as `dist/field/field.mjs` instead of `main.kd`. Reload and inspect `window.fieldResult` for `passed: true`. Rebuild `main.kd` to resume timing.
