@@ -3,7 +3,6 @@
 This page shows how to serve a web page, run Kuda code in a browser and draw a 3D scene with WebGPU. This repository has the parts for that:
 
 - **The compiler**, with the targets `wasm32`, `browser` and `webgpu`.
-- **The library `std`**, with the HTTP server `std.http`.
 - **The library `std`**, with the HTTP server `std.http`, plus `std.web` (sessions, WebSocket, safe HTML), `std.scene3d` (3D frames), and `std.textlayout` (fonts and text layout). [PACKAGES_AND_STDLIB.md](PACKAGES_AND_STDLIB.md) lists all of them.
 - **The Kuda website in [`site/`](../site)**, a complete server in Kuda, with the WebGPU player `gpu.js`.
 
@@ -162,18 +161,18 @@ Free functions use their source names by default. Use `@export("name")` to give 
 
 | Works | Does not build |
 |---|---|
-| Numbers up to 64 bits, arrays, slices, structs, optionals, enums without data, `match`, globals, constant tables of numbers | `str` values, tables of text, 128-bit integers, SIMD vectors, results with `!`, tuples, enums with data, conditions on `match` arms, `if` as a value |
+| Numbers up to 64 bits, arrays, slices, structs, optionals, enums without data, `match`, globals, constant tables of numbers, `if` as a value, error-union results (`T ! E`, `void ! E`, and linked errno `-> !T`), `simd128` (`0xfd`) elementwise `[M]f32` loops (`+`, `-`, `*`, `/`, scalar broadcasts, `math.sqrt`, in-place, scalar tail) | `str` values, tables of text, 128-bit integers, explicit SIMD vector types, tuples, enums with data, conditions on `match` arms |
 | Functions, also those that return a slice, and methods written as `func (p: &Point) Sum() -> i64` | Methods in an `impl` block, generics, closures, function types, functions that return a reference, a reference to a number |
 | Loops, calls, `guard`, `defer`, integer division | `par`, `arena`, `assert`, `panic`, `println` and other calls to the system, `%` on `f32` and `f64` |
 | `math.sqrt`, `abs`, `floor`, `ceil`, `round`, `trunc`, `min`, `max`, `copysign`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan2`, `exp`, `f32_bits` | `math.atan`, `log`, `pow`, `hypot`, `fma`, `exp2`, `log2`, `tanh` |
 | `test` blocks, which the build leaves out | Most packages of `std` and `x` |
-| In a folder: `std.math`, and the parts of `std.text` and `std.web` that work on bytes, such as `text.Put` and `web.Escaped` | |
+| Single-file or folder imports (including selective imports and `as` aliases) of `std.math`, `std.sci`, and the pure byte/numeric parts of `std.text`, `std.web`, and `std.json` (such as `text.Put`, `web.Escaped`, and `json.ReadU64`) | |
 
 When a file uses something from the right column, the build stops. In most cases it names the first place and the function, as in `wave.kd:5:12: lowering failed in Fill (1 errors)`. For a `str` value it prints only `wasm32 requires a numeric kernel without host operations`, and for a package that it cannot use `wasm32 cannot link trusted package import` and the name. `kuda check` can pass on the same file, because it checks for the native target.
 
-A folder builds as one package, without its `_test.kd` files. A folder can import other packages of the same project if `kuda.toml` names the project. A single file cannot import.
+A folder builds as one package, without its `_test.kd` files. A folder can import other packages of the same project if `kuda.toml` names the project. A single file can import those five built-in libraries; it cannot import other local packages.
 
-WebAssembly allows up to 16 MiB for global storage, including padding to eight-byte boundaries. The compiler reserves only the pages the module needs. Zero-filled arrays take space in linear memory without adding their contents to the module file. The [scene benchmark](../bench/scene3d/RESULTS.md) builds the same kernels for WebAssembly and native code and shows how to check a frame.
+WebAssembly allows up to 16 MiB for global storage, including padding to eight-byte boundaries. The compiler reserves only the pages the module needs. Zero-filled arrays take space in linear memory without adding their contents to the module file. The [scene benchmark](../bench/scene3d/RESULTS.md) builds the same pure-Kuda kernels for WebAssembly and native code and shows how to check a frame. Recent benchmark and amd64 SIMD improvements pack draws per material run with bit-shift depth binning (`#525`), shrink radix histograms to `u16` and copy uniform columns as 4-float groups (`#526`), combine adjacent 16-byte copies and `f32` lane patches via `vinsertps` while sharing record base registers and folding single-use right operands into AVX2 memory instructions (`#528`), and reorder operands in `cull.kd`, `skin.kd`, and `draw.kd` to expose those lowerings (`#533`).
 
 ## Create a page with `kuda web-build`
 
