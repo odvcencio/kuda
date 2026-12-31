@@ -63,6 +63,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- [Browser scenes with more than 32 light slots](docs/BROWSER_SCENE.md#light-a-close-subject) can skip more distant lights when shading nearby surfaces. Camera and light data stay the same.
+
 - Browser `std.render.capture` now uses the vertices last drawn on the GPU. `std.scene3d.snapshot` includes the dynamic vertex data beside the poses and lights.
 
 - The amd64 optimizer packs four adjacent `f32` assignments with a shared operand and builds visibility masks from four or eight comparisons. AVX2 builds can gather eight masked `f32` lanes with signed 32-bit indices. The [kernel benchmarks](bench/kernels/README.md) cover rendering, physics, audio, byte processing and quantized scoring.

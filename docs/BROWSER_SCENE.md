@@ -245,6 +245,12 @@ The layer has constant density up to `base`, a world Y coordinate that defaults 
 
 The browser renderer integrates the density along each line of sight. A horizontal ray near the ground collects more fog than one at roof height. Reflections also account for the stretch between the reflecting plane and the reflected object. The uniform `fog` setting still applies. Set it to 0 to use just the height layer. This effect shades rasterized surfaces. A sky backdrop or traced still needs its own atmosphere.
 
+## Light a close subject
+
+Keep each local light's range close to the surfaces it needs to reach. A lamp in the background can share a screen tile with a nearby face. With space for more than 32 lights, the renderer splits each of the two nearest depth slices into eight smaller intervals. The face can then skip the distant lamp.
+
+This runs automatically with a centered perspective projection and a rigid camera. For other cameras the renderer keeps the original light lists. Fog uses the original lists at every depth. The extra masks take 9 KiB per group of 32 lights, up to 72 KiB at a capacity of 256.
+
 ## Aim a spotlight
 
 The [kinetic sculpture](../examples/browser_motion/main.kd) has a warm key light above the blades and a blue light behind them. Add a spotlight before you call `scene.show`. Aim it with a direction vector. To light a particular point, subtract the lamp position from that point.
