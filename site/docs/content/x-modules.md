@@ -66,9 +66,9 @@ Browser builds also accept a **package directory**, link local Kuda imports into
 
 ## The high bar for external layers
 
-Kuda keeps its core stdlib comprehensive and zero-dependency so ordinary services, tools, codecs, renderers, and math kernels never need an external dependency graph. External packages live above `std.*` only when they provide a distinct architectural layer:
+Kuda keeps its core stdlib comprehensive and zero-dependency — including the entire 3D rendering stack (`std.selena`, `std.gpu`, `std.scene`, `std.scene3d`, `std.camera`, `std.render`, `std.mtlx`, `std.usda`, `std.stage`, and `std.window`) — so ordinary services, tools, codecs, renderers, and math kernels never need an external dependency graph. External packages live above `std.*` only when they provide a distinct architectural layer:
 
-- **[Shimu](https://github.com/odvcencio/shimu)** (`shimu.*`) — the full-stack web, reactive `.kdm`, 3D viewport, and game framework layered on `std.http`, `std.web`, `std.render`, and `std.stage`. Adds `shimu split` (7 capability-gated artifacts with SMT guards), file routing, chunked SSR, CSRF/OAuth actions, KDB v1 live patches, `optimistic.js`, reactive DAG + PGWire group-commit, W3C HTML-in-3D-Canvas, `shimu verify --app`/`plan`/`release`/`replay`, and generalized game systems (`game/`, `animation/`, `audio/`, `input/`, `netplay/`).
+- **[Shimu](https://github.com/odvcencio/shimu)** (`shimu.*`) — web framework utilities layered on `std.http` and `std.web`. Adds file-based routing, chunked SSR, reactive `.kdm` / `shimu split` (7 capability-gated artifacts with SMT guards), CSRF/OAuth/sessions, KDB v1 live patches, `optimistic.js`, reactive DAG + DeltaDB CMS/PGWire group-commit, HTTP/2/ALPN/PQ mesh hub, `shimu verify --app`/`plan`/`release`/`replay`, and SEO/feeds/assetpipe/imagepipe/content/ratelimit/highlight/apiref/telemetry/WebMCP/UI components. 3D rendering stays entirely in Kuda.
 - **[DeltaDB](https://github.com/odvcencio/deltadb)** (`deltadb.*`) — the persistent, replicated multi-model database engine speaking RESP and PGWire v3 when your application outgrows in-memory or flat-file state.
 
 See [Web servers and pages](/docs/web-and-kdm#shimu-the-web-framework) for a side-by-side comparison of what `std.*` already provides versus what Shimu adds.
@@ -86,4 +86,4 @@ If you are updating code from an earlier release, replace legacy `x.*` imports w
 | `x.font` | `std.textlayout` | [`/api/std.textlayout`](/api/std.textlayout) · [Standard library](/docs/stdlib#stdtextlayout) |
 | `x.media` | `std.media` | [`/api/std.media`](/api/std.media) · [Standard library](/docs/stdlib#stdmedia) |
 | `x.turboquant` | `std.sci` | [`/api/std.sci`](/api/std.sci) · [SIMD and math](/docs/simd-and-math#statistics-signals-intervals-and-autodiff) |
-| `x.netplay` | `shimu.netplay` | [Shimu README](https://github.com/odvcencio/shimu#play-over-the-network-netplay) |
+| `x.netplay` | Retired from `x/` | See [Concurrency](/docs/concurrency) and [Compilation targets](/docs/targets) |

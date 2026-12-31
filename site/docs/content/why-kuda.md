@@ -13,10 +13,10 @@ Add an external layer only when you need what a single compiler and stdlib inten
 | Layer | Add it when you need |
 | --- | --- |
 | Kuda `std.*` (zero deps) | Static CLIs, HTTP/HTTPS APIs, binary codecs, crypto/PQC, math/SIMD, desktop windows, Selena/WebGPU shaders, path tracing, and USD/MaterialX interchange |
-| [Shimu](https://github.com/odvcencio/shimu) | A full-stack web & 3D application framework: file-based routes, chunked SSR, CSRF/OAuth actions, `shimu split` reactive `.kdm`, KDB v1 live patches, optimistic reconciliation, WebGPU CGI viewport chrome, game systems, and release workflows |
+| [Shimu](https://github.com/odvcencio/shimu) | Web framework utilities on top of `std.http` and `std.web`: file-based routing, chunked SSR, reactive `.kdm` / `shimu split`, CSRF/OAuth/sessions, KDB v1 + `optimistic.js`, reactive DAG + DeltaDB CMS/PGWire group-commit, HTTP/2/ALPN/PQ mesh hub, `shimu verify --app`/`plan`/`release`/`replay`, SEO/feeds/assetpipe/imagepipe/content/ratelimit/highlight/apiref/telemetry/WebMCP/UI components |
 | [DeltaDB](https://github.com/odvcencio/deltadb) | Persistent, replicated, multi-model storage (KV/relational/vector/graph) accessed over RESP or PGWire v3 with atomic group-commit |
 
-You keep one language from server to browser to WebAssembly, without Node, npm, or Go anywhere in the build.
+Kuda owns the entire compiler, standard library, and 3D rendering stack (Selena shaders, WebGPU/Vulkan/Metal render graphs, path tracing, OpenPBR, MaterialX, USD, and desktop windows) with zero external dependencies. You keep one language from server to browser to WebAssembly, without Node, npm, or Go anywhere in the build.
 
 ## You can see what a function may do
 
