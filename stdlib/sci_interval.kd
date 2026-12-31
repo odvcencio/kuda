@@ -1,0 +1,1328 @@
+// std.sci — checked outward-rounded IEEE-754 interval arithmetic,
+// zero-alloc strided views, and fixed-capacity reverse-mode autodiff tape.
+//
+// All directed-rounding helpers operate purely on IEEE-754 bit patterns and
+// error-free transformations without mutating CPU rounding-mode state, so
+// enclosures are identical across amd64, arm64, and wasm32.
+pkg std.sci
+
+const (
+    ivF64SignMask: u64 = 0x8000000000000000u64
+    ivF64MagMask: u64 = 0x7fffffffffffffffu64
+    ivF64InfBits: u64 = 0x7ff0000000000000u64
+    ivF64MaxBits: u64 = 0x7fefffffffffffffu64
+    ivF64NanBits: u64 = 0x7ff8000000000000u64
+    ivF64MinSubBits: u64 = 0x0000000000000001u64
+    ivF32SignMask: u32 = 0x80000000u32
+    ivF32MagMask: u32 = 0x7fffffffu32
+    ivF32InfBits: u32 = 0x7f800000u32
+    ivF32NanBits: u32 = 0x7fc00000u32
+    ivF32MinSubBits: u32 = 0x00000001u32
+    // Veltkamp splitting factor (2^27 + 1) and overflow/underflow guard bounds
+    // for exact binary64 error-free transformations.
+    ivF64SplitC: f64 = 134217729.0
+    ivF64SplitLimit: f64 = 6.69692879491417e+299
+    ivF64HalfMax: f64 = 8.988465674311579e+307
+    ivF64NormalMin: f64 = 2.2250738585072014e-308
+    ivF64TwoProdSafe: f64 = 4.008336720017946e-292 // 2^-968
+    SciErrBounds: i32 = 1
+    SciErrOverflow: i32 = 2
+    SciErrShape: i32 = 3
+    TapeCap: usize = 1024
+    tapeOpConst: u8 = 0
+    tapeOpVar: u8 = 1
+    tapeOpAdd: u8 = 2
+    tapeOpSub: u8 = 3
+    tapeOpMul: u8 = 4
+    tapeOpDiv: u8 = 5
+    tapeOpNeg: u8 = 6
+    tapeOpSqrt: u8 = 7
+    tapeOpSqr: u8 = 8
+    tapeOpRelu: u8 = 9
+)
+
+@repr(c)
+@derive(Eq, Debug)
+struct Eft64 {
+    hi: f64,
+    err: f64,
+}
+
+@repr(c)
+@derive(Eq, Debug)
+struct Interval64 {
+    lo: f64,
+    hi: f64,
+}
+
+@repr(c)
+@derive(Eq, Debug)
+struct Interval32 {
+    lo: f32,
+    hi: f32,
+}
+
+@repr(c)
+@derive(Eq, Debug)
+struct View2DF64 {
+    offset: usize,
+    rows: usize,
+    cols: usize,
+    row_stride: usize,
+    col_stride: usize,
+}
+
+@repr(c)
+@derive(Eq, Debug)
+struct View2DF32 {
+    offset: usize,
+    rows: usize,
+    cols: usize,
+    row_stride: usize,
+    col_stride: usize,
+}
+
+@repr(c)
+@derive(Eq, Debug)
+struct View3DF64 {
+    offset: usize,
+    d0: usize,
+    d1: usize,
+    d2: usize,
+    s0: usize,
+    s1: usize,
+    s2: usize,
+}
+
+struct GradTape64 {
+    val: [1024]f64,
+    grad: [1024]f64,
+    op: [1024]u8,
+    lhs: [1024]usize,
+    rhs: [1024]usize,
+    len: usize,
+    full: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Internal IEEE-754 helpers
+// ---------------------------------------------------------------------------
+func ivAbs64(x: f64) -> f64 {
+    return math.f64_from_bits(math.f64_bits(x) & ivF64MagMask)
+}
+
+func ivIsFinite64(x: f64) -> bool {
+    return (math.f64_bits(x) & ivF64InfBits) < ivF64InfBits
+}
+
+func ivIsFinite32(x: f32) -> bool {
+    return (math.f32_bits(x) & ivF32InfBits) < ivF32InfBits
+}
+
+func ivNan64() -> f64 {
+    return math.f64_from_bits(ivF64NanBits)
+}
+
+func ivPosInf64() -> f64 {
+    return math.f64_from_bits(ivF64InfBits)
+}
+
+func ivNegInf64() -> f64 {
+    return math.f64_from_bits(ivF64InfBits | ivF64SignMask)
+}
+
+func ivPosInf32() -> f32 {
+    return math.f32_from_bits(ivF32InfBits)
+}
+
+func ivNegInf32() -> f32 {
+    return math.f32_from_bits(ivF32InfBits | ivF32SignMask)
+}
+
+func ivMin64(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+func ivMax64(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+func ivMin32(a: f32, b: f32) -> f32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+func ivMax32(a: f32, b: f32) -> f32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+func ivIsNegProd64(a: f64, b: f64) -> bool {
+    return ((math.f64_bits(a) ^ math.f64_bits(b)) & ivF64SignMask) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Bit-exact next-representable primitives (amd64 / arm64 / wasm32)
+// ---------------------------------------------------------------------------
+func NextUpF64(x: f64) -> f64 {
+    guard x == x else {
+        return x
+    }
+    if x == 0.0 {
+        return math.f64_from_bits(ivF64MinSubBits)
+    }
+    let bits = math.f64_bits(x)
+    if bits == ivF64InfBits {
+        return x
+    }
+    if (bits & ivF64SignMask) == 0 {
+        return math.f64_from_bits(bits + 1)
+    }
+    return math.f64_from_bits(bits - 1)
+}
+
+func NextDownF64(x: f64) -> f64 {
+    guard x == x else {
+        return x
+    }
+    return -NextUpF64(-x)
+}
+
+func NextUpF32(x: f32) -> f32 {
+    guard x == x else {
+        return x
+    }
+    if x == 0.0f32 {
+        return math.f32_from_bits(ivF32MinSubBits)
+    }
+    let bits = math.f32_bits(x)
+    if bits == ivF32InfBits {
+        return x
+    }
+    if (bits & ivF32SignMask) == 0 {
+        return math.f32_from_bits(bits + 1)
+    }
+    return math.f32_from_bits(bits - 1)
+}
+
+func NextDownF32(x: f32) -> f32 {
+    guard x == x else {
+        return x
+    }
+    return -NextUpF32(-x)
+}
+
+// ---------------------------------------------------------------------------
+// Error-free transformations and directed-rounding binary64 arithmetic
+// ---------------------------------------------------------------------------
+// Knuth's TwoSum: returns (s, e) with s = fl(a + b) and s + e = a + b exactly
+// when |a|, |b| <= MAX/2 and s is finite.
+func TwoSum64(a: f64, b: f64) -> Eft64 {
+    let s = a + b
+    let v = s - a
+    let e = (a - (s - v)) + (b - v)
+    return Eft64.{ hi: s, err: e }
+}
+
+// Dekker/Veltkamp TwoProd: returns (p, e) with p = fl(a * b) and p + e = a * b
+// exactly when inputs avoid split overflow and product avoids subnormal loss.
+func TwoProd64(a: f64, b: f64) -> Eft64 {
+    let p = a * b
+    let ca = ivF64SplitC * a
+    let a_hi = ca - (ca - a)
+    let a_lo = a - a_hi
+    let cb = ivF64SplitC * b
+    let b_hi = cb - (cb - b)
+    let b_lo = b - b_hi
+    let e = (((a_hi * b_hi - p) + a_hi * b_lo) + a_lo * b_hi) + a_lo * b_lo
+    return Eft64.{ hi: p, err: e }
+}
+
+// Returns true when TwoProd64(a, b) is provably free of overflow and subnormal
+// rounding loss in IEEE-754 binary64.
+func ivTwoProdExact(a: f64, b: f64, p: f64) -> bool {
+    guard ivIsFinite64(p) else {
+        return false
+    }
+    let aa = ivAbs64(a)
+    let ab = ivAbs64(b)
+    guard aa >= ivF64NormalMin && ab >= ivF64NormalMin else {
+        return false
+    }
+    guard aa <= ivF64SplitLimit && ab <= ivF64SplitLimit else {
+        return false
+    }
+    guard ivAbs64(p) >= ivF64TwoProdSafe else {
+        return false
+    }
+    let ca = ivF64SplitC * a
+    let a_hi = ca - (ca - a)
+    let cb = ivF64SplitC * b
+    let b_hi = cb - (cb - b)
+    let t = a_hi * b_hi
+    return ivIsFinite64(t) && ivIsFinite64(t - p)
+}
+
+// Returns the sign (-1, 0, +1) of the exact difference p + err - target,
+// or 2 if an EFT guard fails and the caller must round outward conservatively.
+func ivExactResidualSign(p: f64, err: f64, target: f64) -> i32 {
+    if p == target {
+        if err < 0.0 {
+            return -1
+        }
+        if err > 0.0 {
+            return 1
+        }
+        return 0
+    }
+    guard ivAbs64(p) <= ivF64HalfMax && ivAbs64(target) <= ivF64HalfMax else {
+        return 2
+    }
+    let d = TwoSum64(p, -target)
+    guard ivIsFinite64(d.hi) && d.err == 0.0 else {
+        return 2
+    }
+    guard ivAbs64(d.hi) <= ivF64HalfMax && ivAbs64(err) <= ivF64HalfMax else {
+        return 2
+    }
+    let s = TwoSum64(d.hi, err)
+    guard ivIsFinite64(s.hi) else {
+        return 2
+    }
+    let sig = if s.hi != 0.0 {
+        s.hi
+    } else {
+        s.err
+    }
+    if sig < 0.0 {
+        return -1
+    }
+    if sig > 0.0 {
+        return 1
+    }
+    return 0
+}
+
+func AddDownF64(a: f64, b: f64) -> f64 {
+    guard a == a && b == b else {
+        return ivNan64()
+    }
+    if !ivIsFinite64(a) || !ivIsFinite64(b) {
+        return a + b
+    }
+    let s = a + b
+    if !ivIsFinite64(s) {
+        return NextDownF64(s)
+    }
+    if ivAbs64(a) <= ivF64HalfMax && ivAbs64(b) <= ivF64HalfMax {
+        let t = TwoSum64(a, b)
+        if t.err < 0.0 {
+            return NextDownF64(t.hi)
+        }
+        return t.hi
+    }
+    return NextDownF64(s)
+}
+
+func AddUpF64(a: f64, b: f64) -> f64 {
+    guard a == a && b == b else {
+        return ivNan64()
+    }
+    if !ivIsFinite64(a) || !ivIsFinite64(b) {
+        return a + b
+    }
+    let s = a + b
+    if !ivIsFinite64(s) {
+        return NextUpF64(s)
+    }
+    if ivAbs64(a) <= ivF64HalfMax && ivAbs64(b) <= ivF64HalfMax {
+        let t = TwoSum64(a, b)
+        if t.err > 0.0 {
+            return NextUpF64(t.hi)
+        }
+        return t.hi
+    }
+    return NextUpF64(s)
+}
+
+func SubDownF64(a: f64, b: f64) -> f64 {
+    return AddDownF64(a, -b)
+}
+
+func SubUpF64(a: f64, b: f64) -> f64 {
+    return AddUpF64(a, -b)
+}
+
+func MulDownF64(a: f64, b: f64) -> f64 {
+    guard a == a && b == b else {
+        return ivNan64()
+    }
+    if !ivIsFinite64(a) || !ivIsFinite64(b) {
+        return a * b
+    }
+    if a == 0.0 || b == 0.0 {
+        return 0.0
+    }
+    let p = a * b
+    if !ivIsFinite64(p) {
+        return NextDownF64(p)
+    }
+    if p == 0.0 {
+        if ivIsNegProd64(a, b) {
+            return NextDownF64(0.0)
+        }
+        return 0.0
+    }
+    if ivTwoProdExact(a, b, p) {
+        let t = TwoProd64(a, b)
+        if t.err < 0.0 {
+            return NextDownF64(t.hi)
+        }
+        return t.hi
+    }
+    return NextDownF64(p)
+}
+
+func MulUpF64(a: f64, b: f64) -> f64 {
+    guard a == a && b == b else {
+        return ivNan64()
+    }
+    if !ivIsFinite64(a) || !ivIsFinite64(b) {
+        return a * b
+    }
+    if a == 0.0 || b == 0.0 {
+        return 0.0
+    }
+    let p = a * b
+    if !ivIsFinite64(p) {
+        return NextUpF64(p)
+    }
+    if p == 0.0 {
+        if ivIsNegProd64(a, b) {
+            return 0.0
+        }
+        return NextUpF64(0.0)
+    }
+    if ivTwoProdExact(a, b, p) {
+        let t = TwoProd64(a, b)
+        if t.err > 0.0 {
+            return NextUpF64(t.hi)
+        }
+        return t.hi
+    }
+    return NextUpF64(p)
+}
+
+func DivDownF64(a: f64, b: f64) -> f64 {
+    guard a == a && b == b else {
+        return ivNan64()
+    }
+    if b == 0.0 || !ivIsFinite64(a) || !ivIsFinite64(b) {
+        return a / b
+    }
+    if a == 0.0 {
+        return 0.0
+    }
+    let q = a / b
+    if !ivIsFinite64(q) {
+        return NextDownF64(q)
+    }
+    if q == 0.0 {
+        if ivIsNegProd64(a, b) {
+            return NextDownF64(0.0)
+        }
+        return 0.0
+    }
+    let p = q * b
+    if ivTwoProdExact(q, b, p) {
+        let t = TwoProd64(q, b)
+        let cmp = ivExactResidualSign(t.hi, t.err, a)
+        if cmp != 2 {
+            // If b > 0, q*b > a means q > a/b. If b < 0, q*b < a means q > a/b.
+            let above = (b > 0.0 && cmp > 0) || (b < 0.0 && cmp < 0)
+            if above {
+                return NextDownF64(q)
+            }
+            return q
+        }
+    }
+    return NextDownF64(q)
+}
+
+func DivUpF64(a: f64, b: f64) -> f64 {
+    guard a == a && b == b else {
+        return ivNan64()
+    }
+    if b == 0.0 || !ivIsFinite64(a) || !ivIsFinite64(b) {
+        return a / b
+    }
+    if a == 0.0 {
+        return 0.0
+    }
+    let q = a / b
+    if !ivIsFinite64(q) {
+        return NextUpF64(q)
+    }
+    if q == 0.0 {
+        if ivIsNegProd64(a, b) {
+            return 0.0
+        }
+        return NextUpF64(0.0)
+    }
+    let p = q * b
+    if ivTwoProdExact(q, b, p) {
+        let t = TwoProd64(q, b)
+        let cmp = ivExactResidualSign(t.hi, t.err, a)
+        if cmp != 2 {
+            let below = (b > 0.0 && cmp < 0) || (b < 0.0 && cmp > 0)
+            if below {
+                return NextUpF64(q)
+            }
+            return q
+        }
+    }
+    return NextUpF64(q)
+}
+
+func SqrtDownF64(x: f64) -> f64 {
+    guard x == x && x >= 0.0 else {
+        return ivNan64()
+    }
+    if x == 0.0 || !ivIsFinite64(x) {
+        return x
+    }
+    let r = math.sqrt(x)
+    let p = r * r
+    if ivTwoProdExact(r, r, p) {
+        let t = TwoProd64(r, r)
+        let cmp = ivExactResidualSign(t.hi, t.err, x)
+        if cmp != 2 {
+            if cmp > 0 {
+                return NextDownF64(r)
+            }
+            return r
+        }
+    }
+    let lo = NextDownF64(r)
+    if lo < 0.0 {
+        return 0.0
+    }
+    return lo
+}
+
+func SqrtUpF64(x: f64) -> f64 {
+    guard x == x && x >= 0.0 else {
+        return ivNan64()
+    }
+    if x == 0.0 || !ivIsFinite64(x) {
+        return x
+    }
+    let r = math.sqrt(x)
+    let p = r * r
+    if ivTwoProdExact(r, r, p) {
+        let t = TwoProd64(r, r)
+        let cmp = ivExactResidualSign(t.hi, t.err, x)
+        if cmp != 2 {
+            if cmp < 0 {
+                return NextUpF64(r)
+            }
+            return r
+        }
+    }
+    return NextUpF64(r)
+}
+
+// ---------------------------------------------------------------------------
+// Directed-rounding binary32 arithmetic (widened to binary64)
+// ---------------------------------------------------------------------------
+func ivRoundDownF32(exact: f64) -> f32 {
+    guard exact == exact else {
+        return math.f32_from_bits(ivF32NanBits)
+    }
+    let r = exact as f32
+    if (r as f64) > exact {
+        return NextDownF32(r)
+    }
+    return r
+}
+
+func ivRoundUpF32(exact: f64) -> f32 {
+    guard exact == exact else {
+        return math.f32_from_bits(ivF32NanBits)
+    }
+    let r = exact as f32
+    if (r as f64) < exact {
+        return NextUpF32(r)
+    }
+    return r
+}
+
+func AddDownF32(a: f32, b: f32) -> f32 {
+    return ivRoundDownF32(AddDownF64(a as f64, b as f64))
+}
+
+func AddUpF32(a: f32, b: f32) -> f32 {
+    return ivRoundUpF32(AddUpF64(a as f64, b as f64))
+}
+
+func SubDownF32(a: f32, b: f32) -> f32 {
+    return ivRoundDownF32(SubDownF64(a as f64, b as f64))
+}
+
+func SubUpF32(a: f32, b: f32) -> f32 {
+    return ivRoundUpF32(SubUpF64(a as f64, b as f64))
+}
+
+// Any two finite binary32 values multiply exactly inside binary64.
+func MulDownF32(a: f32, b: f32) -> f32 {
+    return ivRoundDownF32((a as f64) * (b as f64))
+}
+
+func MulUpF32(a: f32, b: f32) -> f32 {
+    return ivRoundUpF32((a as f64) * (b as f64))
+}
+
+func DivDownF32(a: f32, b: f32) -> f32 {
+    return ivRoundDownF32(DivDownF64(a as f64, b as f64))
+}
+
+func DivUpF32(a: f32, b: f32) -> f32 {
+    return ivRoundUpF32(DivUpF64(a as f64, b as f64))
+}
+
+func SqrtDownF32(x: f32) -> f32 {
+    return ivRoundDownF32(SqrtDownF64(x as f64))
+}
+
+func SqrtUpF32(x: f32) -> f32 {
+    return ivRoundUpF32(SqrtUpF64(x as f64))
+}
+
+// ---------------------------------------------------------------------------
+// Interval64 constructors, predicates, metrics, and operations
+// ---------------------------------------------------------------------------
+func IvEmpty() -> Interval64 {
+    return Interval64.{ lo: 1.0, hi: -1.0 }
+}
+
+func IvEntire() -> Interval64 {
+    return Interval64.{ lo: ivNegInf64(), hi: ivPosInf64() }
+}
+
+func IvPoint(x: f64) -> Interval64 {
+    guard x == x else {
+        return IvEmpty()
+    }
+    return Interval64.{ lo: x, hi: x }
+}
+
+func IvRange(lo: f64, hi: f64) -> Interval64 {
+    guard lo == lo && hi == hi && lo <= hi else {
+        return IvEmpty()
+    }
+    return Interval64.{ lo: lo, hi: hi }
+}
+
+func IvIsEmpty(a: Interval64) -> bool {
+    return a.lo != a.lo || a.hi != a.hi || a.lo > a.hi
+}
+
+func IvContains(a: Interval64, x: f64) -> bool {
+    guard !IvIsEmpty(a) && x == x else {
+        return false
+    }
+    return x >= a.lo && x <= a.hi
+}
+
+func IvOverlaps(a: Interval64, b: Interval64) -> bool {
+    guard !IvIsEmpty(a) && !IvIsEmpty(b) else {
+        return false
+    }
+    return a.lo <= b.hi && b.lo <= a.hi
+}
+
+func IvIsFinite(a: Interval64) -> bool {
+    guard !IvIsEmpty(a) else {
+        return false
+    }
+    return ivIsFinite64(a.lo) && ivIsFinite64(a.hi)
+}
+
+func IvWidth(a: Interval64) -> f64 {
+    guard !IvIsEmpty(a) else {
+        return 0.0
+    }
+    return SubUpF64(a.hi, a.lo)
+}
+
+func IvMid(a: Interval64) -> f64 {
+    guard !IvIsEmpty(a) else {
+        return ivNan64()
+    }
+    let loFin = ivIsFinite64(a.lo)
+    let hiFin = ivIsFinite64(a.hi)
+    if !loFin && !hiFin {
+        return 0.0
+    }
+    if !loFin {
+        return -math.f64_from_bits(ivF64MaxBits)
+    }
+    if !hiFin {
+        return math.f64_from_bits(ivF64MaxBits)
+    }
+    return a.lo * 0.5 + a.hi * 0.5
+}
+
+func IvRad(a: Interval64) -> f64 {
+    guard !IvIsEmpty(a) else {
+        return 0.0
+    }
+    let m = IvMid(a)
+    let r1 = SubUpF64(m, a.lo)
+    let r2 = SubUpF64(a.hi, m)
+    return ivMax64(r1, r2)
+}
+
+func IvAdd(a: Interval64, b: Interval64) -> Interval64 {
+    guard !IvIsEmpty(a) && !IvIsEmpty(b) else {
+        return IvEmpty()
+    }
+    let lo = AddDownF64(a.lo, b.lo)
+    let hi = AddUpF64(a.hi, b.hi)
+    if lo != lo || hi != hi {
+        return IvEntire()
+    }
+    return Interval64.{ lo: lo, hi: hi }
+}
+
+func IvSub(a: Interval64, b: Interval64) -> Interval64 {
+    guard !IvIsEmpty(a) && !IvIsEmpty(b) else {
+        return IvEmpty()
+    }
+    let lo = SubDownF64(a.lo, b.hi)
+    let hi = SubUpF64(a.hi, b.lo)
+    if lo != lo || hi != hi {
+        return IvEntire()
+    }
+    return Interval64.{ lo: lo, hi: hi }
+}
+
+func IvNeg(a: Interval64) -> Interval64 {
+    guard !IvIsEmpty(a) else {
+        return IvEmpty()
+    }
+    return Interval64.{ lo: -a.hi, hi: -a.lo }
+}
+
+func IvAbs(a: Interval64) -> Interval64 {
+    guard !IvIsEmpty(a) else {
+        return IvEmpty()
+    }
+    if a.lo >= 0.0 {
+        return a
+    }
+    if a.hi <= 0.0 {
+        return Interval64.{ lo: -a.hi, hi: -a.lo }
+    }
+    return Interval64.{ lo: 0.0, hi: ivMax64(-a.lo, a.hi) }
+}
+
+func ivZeroInfMul(a: f64, b: f64) -> bool {
+    return (a == 0.0 && !ivIsFinite64(b)) || (!ivIsFinite64(a) && b == 0.0)
+}
+
+func IvMul(a: Interval64, b: Interval64) -> Interval64 {
+    guard !IvIsEmpty(a) && !IvIsEmpty(b) else {
+        return IvEmpty()
+    }
+    if ivZeroInfMul(a.lo, b.lo) || ivZeroInfMul(a.lo, b.hi) || ivZeroInfMul(a.hi, b.lo) || ivZeroInfMul(a.hi, b.hi) {
+        return IvEntire()
+    }
+    let l0 = MulDownF64(a.lo, b.lo)
+    let l1 = MulDownF64(a.lo, b.hi)
+    let l2 = MulDownF64(a.hi, b.lo)
+    let l3 = MulDownF64(a.hi, b.hi)
+    let h0 = MulUpF64(a.lo, b.lo)
+    let h1 = MulUpF64(a.lo, b.hi)
+    let h2 = MulUpF64(a.hi, b.lo)
+    let h3 = MulUpF64(a.hi, b.hi)
+    let lo = ivMin64(ivMin64(l0, l1), ivMin64(l2, l3))
+    let hi = ivMax64(ivMax64(h0, h1), ivMax64(h2, h3))
+    if lo != lo || hi != hi {
+        return IvEntire()
+    }
+    return Interval64.{ lo: lo, hi: hi }
+}
+
+func IvSqr(a: Interval64) -> Interval64 {
+    guard !IvIsEmpty(a) else {
+        return IvEmpty()
+    }
+    if a.lo <= 0.0 && a.hi >= 0.0 {
+        let hi = ivMax64(MulUpF64(a.lo, a.lo), MulUpF64(a.hi, a.hi))
+        return Interval64.{ lo: 0.0, hi: hi }
+    }
+    if a.lo >= 0.0 {
+        return Interval64.{ lo: MulDownF64(a.lo, a.lo), hi: MulUpF64(a.hi, a.hi) }
+    }
+    return Interval64.{ lo: MulDownF64(a.hi, a.hi), hi: MulUpF64(a.lo, a.lo) }
+}
+
+func IvDiv(a: Interval64, b: Interval64) -> Interval64 {
+    guard !IvIsEmpty(a) && !IvIsEmpty(b) else {
+        return IvEmpty()
+    }
+    // Fail-closed: any divisor containing zero can yield +/-Inf.
+    if b.lo <= 0.0 && b.hi >= 0.0 {
+        return IvEntire()
+    }
+    if (!ivIsFinite64(a.lo) || !ivIsFinite64(a.hi)) && (!ivIsFinite64(b.lo) || !ivIsFinite64(b.hi)) {
+        return IvEntire()
+    }
+    let l0 = DivDownF64(a.lo, b.lo)
+    let l1 = DivDownF64(a.lo, b.hi)
+    let l2 = DivDownF64(a.hi, b.lo)
+    let l3 = DivDownF64(a.hi, b.hi)
+    let h0 = DivUpF64(a.lo, b.lo)
+    let h1 = DivUpF64(a.lo, b.hi)
+    let h2 = DivUpF64(a.hi, b.lo)
+    let h3 = DivUpF64(a.hi, b.hi)
+    let lo = ivMin64(ivMin64(l0, l1), ivMin64(l2, l3))
+    let hi = ivMax64(ivMax64(h0, h1), ivMax64(h2, h3))
+    if lo != lo || hi != hi {
+        return IvEntire()
+    }
+    return Interval64.{ lo: lo, hi: hi }
+}
+
+func IvSqrt(a: Interval64) -> Interval64 {
+    guard !IvIsEmpty(a) && a.hi >= 0.0 else {
+        return IvEmpty()
+    }
+    let lo = if a.lo < 0.0 {
+        0.0
+    } else {
+        a.lo
+    }
+    return Interval64.{ lo: SqrtDownF64(lo), hi: SqrtUpF64(a.hi) }
+}
+
+func IvHull(a: Interval64, b: Interval64) -> Interval64 {
+    if IvIsEmpty(a) {
+        return b
+    }
+    if IvIsEmpty(b) {
+        return a
+    }
+    return Interval64.{ lo: ivMin64(a.lo, b.lo), hi: ivMax64(a.hi, b.hi) }
+}
+
+func IvIntersect(a: Interval64, b: Interval64) -> Interval64 {
+    guard !IvIsEmpty(a) && !IvIsEmpty(b) else {
+        return IvEmpty()
+    }
+    let lo = ivMax64(a.lo, b.lo)
+    let hi = ivMin64(a.hi, b.hi)
+    guard lo <= hi else {
+        return IvEmpty()
+    }
+    return Interval64.{ lo: lo, hi: hi }
+}
+
+// ---------------------------------------------------------------------------
+// Interval32 core constructors and operations
+// ---------------------------------------------------------------------------
+func Iv32Empty() -> Interval32 {
+    return Interval32.{ lo: 1.0f32, hi: -1.0f32 }
+}
+
+func Iv32Entire() -> Interval32 {
+    return Interval32.{ lo: ivNegInf32(), hi: ivPosInf32() }
+}
+
+func Iv32IsEmpty(a: Interval32) -> bool {
+    return a.lo != a.lo || a.hi != a.hi || a.lo > a.hi
+}
+
+func Iv32Point(x: f32) -> Interval32 {
+    guard x == x else {
+        return Iv32Empty()
+    }
+    return Interval32.{ lo: x, hi: x }
+}
+
+func Iv32Range(lo: f32, hi: f32) -> Interval32 {
+    guard lo == lo && hi == hi && lo <= hi else {
+        return Iv32Empty()
+    }
+    return Interval32.{ lo: lo, hi: hi }
+}
+
+func Iv32Add(a: Interval32, b: Interval32) -> Interval32 {
+    guard !Iv32IsEmpty(a) && !Iv32IsEmpty(b) else {
+        return Iv32Empty()
+    }
+    let lo = AddDownF32(a.lo, b.lo)
+    let hi = AddUpF32(a.hi, b.hi)
+    if lo != lo || hi != hi {
+        return Iv32Entire()
+    }
+    return Interval32.{ lo: lo, hi: hi }
+}
+
+func Iv32Sub(a: Interval32, b: Interval32) -> Interval32 {
+    guard !Iv32IsEmpty(a) && !Iv32IsEmpty(b) else {
+        return Iv32Empty()
+    }
+    let lo = SubDownF32(a.lo, b.hi)
+    let hi = SubUpF32(a.hi, b.lo)
+    if lo != lo || hi != hi {
+        return Iv32Entire()
+    }
+    return Interval32.{ lo: lo, hi: hi }
+}
+
+func ivZeroInfMul32(a: f32, b: f32) -> bool {
+    return (a == 0.0f32 && !ivIsFinite32(b)) || (!ivIsFinite32(a) && b == 0.0f32)
+}
+
+func Iv32Mul(a: Interval32, b: Interval32) -> Interval32 {
+    guard !Iv32IsEmpty(a) && !Iv32IsEmpty(b) else {
+        return Iv32Empty()
+    }
+    if ivZeroInfMul32(a.lo, b.lo) || ivZeroInfMul32(a.lo, b.hi) || ivZeroInfMul32(a.hi, b.lo) || ivZeroInfMul32(a.hi, b.hi) {
+        return Iv32Entire()
+    }
+    let l0 = MulDownF32(a.lo, b.lo)
+    let l1 = MulDownF32(a.lo, b.hi)
+    let l2 = MulDownF32(a.hi, b.lo)
+    let l3 = MulDownF32(a.hi, b.hi)
+    let h0 = MulUpF32(a.lo, b.lo)
+    let h1 = MulUpF32(a.lo, b.hi)
+    let h2 = MulUpF32(a.hi, b.lo)
+    let h3 = MulUpF32(a.hi, b.hi)
+    let lo = ivMin32(ivMin32(l0, l1), ivMin32(l2, l3))
+    let hi = ivMax32(ivMax32(h0, h1), ivMax32(h2, h3))
+    if lo != lo || hi != hi {
+        return Iv32Entire()
+    }
+    return Interval32.{ lo: lo, hi: hi }
+}
+
+func Iv32Div(a: Interval32, b: Interval32) -> Interval32 {
+    guard !Iv32IsEmpty(a) && !Iv32IsEmpty(b) else {
+        return Iv32Empty()
+    }
+    if b.lo <= 0.0f32 && b.hi >= 0.0f32 {
+        return Iv32Entire()
+    }
+    if (!ivIsFinite32(a.lo) || !ivIsFinite32(a.hi)) && (!ivIsFinite32(b.lo) || !ivIsFinite32(b.hi)) {
+        return Iv32Entire()
+    }
+    let l0 = DivDownF32(a.lo, b.lo)
+    let l1 = DivDownF32(a.lo, b.hi)
+    let l2 = DivDownF32(a.hi, b.lo)
+    let l3 = DivDownF32(a.hi, b.hi)
+    let h0 = DivUpF32(a.lo, b.lo)
+    let h1 = DivUpF32(a.lo, b.hi)
+    let h2 = DivUpF32(a.hi, b.lo)
+    let h3 = DivUpF32(a.hi, b.hi)
+    let lo = ivMin32(ivMin32(l0, l1), ivMin32(l2, l3))
+    let hi = ivMax32(ivMax32(h0, h1), ivMax32(h2, h3))
+    if lo != lo || hi != hi {
+        return Iv32Entire()
+    }
+    return Interval32.{ lo: lo, hi: hi }
+}
+
+func Iv32Sqrt(a: Interval32) -> Interval32 {
+    guard !Iv32IsEmpty(a) && a.hi >= 0.0f32 else {
+        return Iv32Empty()
+    }
+    let lo = if a.lo < 0.0f32 {
+        0.0f32
+    } else {
+        a.lo
+    }
+    return Interval32.{ lo: SqrtDownF32(lo), hi: SqrtUpF32(a.hi) }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-alloc overflow-safe strided views
+// ---------------------------------------------------------------------------
+func ivCheckedMulAdd(a: usize, b: usize, acc: usize) -> !usize {
+    let max: usize = ~(0 as usize)
+    if b != 0 && a > max / b {
+        fail SciErrOverflow
+    }
+    let prod = a * b
+    if acc > max - prod {
+        fail SciErrOverflow
+    }
+    return acc + prod
+}
+
+func View2DMake(offset: usize, rows: usize, cols: usize, row_stride: usize, col_stride: usize) -> View2DF64 {
+    return View2DF64.{ offset: offset, rows: rows, cols: cols, row_stride: row_stride, col_stride: col_stride }
+}
+
+func View2DMakeContig(rows: usize, cols: usize) -> View2DF64 {
+    return View2DF64.{ offset: 0, rows: rows, cols: cols, row_stride: cols, col_stride: 1 }
+}
+
+func View2DIndex(v: View2DF64, r: usize, c: usize) -> !usize {
+    guard r < v.rows && c < v.cols else {
+        fail SciErrBounds
+    }
+    let off = ivCheckedMulAdd(r, v.row_stride, v.offset)?
+    return ivCheckedMulAdd(c, v.col_stride, off)?
+}
+
+func View2DGet(data: []f64, v: View2DF64, r: usize, c: usize) -> !f64 {
+    let idx = View2DIndex(v, r, c)?
+    guard idx < data.len else {
+        fail SciErrBounds
+    }
+    return data[idx]
+}
+
+func View2DSet(mut data: []mut f64, v: View2DF64, r: usize, c: usize, val: f64) -> !bool {
+    let idx = View2DIndex(v, r, c)?
+    guard idx < data.len else {
+        fail SciErrBounds
+    }
+    data[idx] = val
+    return true
+}
+
+func View2DTranspose(v: View2DF64) -> View2DF64 {
+    return View2DF64.{ offset: v.offset, rows: v.cols, cols: v.rows, row_stride: v.col_stride, col_stride: v.row_stride }
+}
+
+func View2DSlice(v: View2DF64, r0: usize, c0: usize, rows: usize, cols: usize) -> !View2DF64 {
+    guard r0 <= v.rows && rows <= v.rows - r0 else {
+        fail SciErrBounds
+    }
+    guard c0 <= v.cols && cols <= v.cols - c0 else {
+        fail SciErrBounds
+    }
+    let off = ivCheckedMulAdd(r0, v.row_stride, v.offset)?
+    let base = ivCheckedMulAdd(c0, v.col_stride, off)?
+    return View2DF64.{ offset: base, rows: rows, cols: cols, row_stride: v.row_stride, col_stride: v.col_stride }
+}
+
+func ivView2DFits(v: View2DF64, buf_len: usize) -> !bool {
+    if v.rows == 0 || v.cols == 0 {
+        return true
+    }
+    let last = View2DIndex(v, v.rows - 1, v.cols - 1)?
+    guard last < buf_len else {
+        fail SciErrBounds
+    }
+    return true
+}
+
+func View2DMatMul(a_data: []f64, a: View2DF64, b_data: []f64, b: View2DF64, mut c_data: []mut f64, c: View2DF64) -> !bool {
+    guard a.cols == b.rows && c.rows == a.rows && c.cols == b.cols else {
+        fail SciErrShape
+    }
+    ivView2DFits(a, a_data.len)?
+    ivView2DFits(b, b_data.len)?
+    ivView2DFits(c, c_data.len)?
+    for i in 0..a.rows {
+        let a_row = a.offset + i * a.row_stride
+        let c_row = c.offset + i * c.row_stride
+        for j in 0..b.cols {
+            var acc: f64
+            let b_col = b.offset + j * b.col_stride
+            for k in 0..a.cols {
+                acc += a_data[a_row + k * a.col_stride] * b_data[b_col + k * b.row_stride]
+            }
+            c_data[c_row + j * c.col_stride] = acc
+        }
+    }
+    return true
+}
+
+func View2DF32Make(offset: usize, rows: usize, cols: usize, row_stride: usize, col_stride: usize) -> View2DF32 {
+    return View2DF32.{ offset: offset, rows: rows, cols: cols, row_stride: row_stride, col_stride: col_stride }
+}
+
+func View2DF32MakeContig(rows: usize, cols: usize) -> View2DF32 {
+    return View2DF32.{ offset: 0, rows: rows, cols: cols, row_stride: cols, col_stride: 1 }
+}
+
+func View2DF32Index(v: View2DF32, r: usize, c: usize) -> !usize {
+    guard r < v.rows && c < v.cols else {
+        fail SciErrBounds
+    }
+    let off = ivCheckedMulAdd(r, v.row_stride, v.offset)?
+    return ivCheckedMulAdd(c, v.col_stride, off)?
+}
+
+func View2DF32Get(data: []f32, v: View2DF32, r: usize, c: usize) -> !f32 {
+    let idx = View2DF32Index(v, r, c)?
+    guard idx < data.len else {
+        fail SciErrBounds
+    }
+    return data[idx]
+}
+
+func View2DF32Set(mut data: []mut f32, v: View2DF32, r: usize, c: usize, val: f32) -> !bool {
+    let idx = View2DF32Index(v, r, c)?
+    guard idx < data.len else {
+        fail SciErrBounds
+    }
+    data[idx] = val
+    return true
+}
+
+func View2DF32Transpose(v: View2DF32) -> View2DF32 {
+    return View2DF32.{ offset: v.offset, rows: v.cols, cols: v.rows, row_stride: v.col_stride, col_stride: v.row_stride }
+}
+
+func View2DF32Slice(v: View2DF32, r0: usize, c0: usize, rows: usize, cols: usize) -> !View2DF32 {
+    guard r0 <= v.rows && rows <= v.rows - r0 else {
+        fail SciErrBounds
+    }
+    guard c0 <= v.cols && cols <= v.cols - c0 else {
+        fail SciErrBounds
+    }
+    let off = ivCheckedMulAdd(r0, v.row_stride, v.offset)?
+    let base = ivCheckedMulAdd(c0, v.col_stride, off)?
+    return View2DF32.{ offset: base, rows: rows, cols: cols, row_stride: v.row_stride, col_stride: v.col_stride }
+}
+
+func View3DF64Make(offset: usize, d0: usize, d1: usize, d2: usize, s0: usize, s1: usize, s2: usize) -> View3DF64 {
+    return View3DF64.{ offset: offset, d0: d0, d1: d1, d2: d2, s0: s0, s1: s1, s2: s2 }
+}
+
+func View3DF64MakeContig(d0: usize, d1: usize, d2: usize) -> !View3DF64 {
+    let s0 = ivCheckedMulAdd(d1, d2, 0)?
+    return View3DF64.{ offset: 0, d0: d0, d1: d1, d2: d2, s0: s0, s1: d2, s2: 1 }
+}
+
+func View3DF64Index(v: View3DF64, i0: usize, i1: usize, i2: usize) -> !usize {
+    guard i0 < v.d0 && i1 < v.d1 && i2 < v.d2 else {
+        fail SciErrBounds
+    }
+    let o0 = ivCheckedMulAdd(i0, v.s0, v.offset)?
+    let o1 = ivCheckedMulAdd(i1, v.s1, o0)?
+    return ivCheckedMulAdd(i2, v.s2, o1)?
+}
+
+func View3DF64Get(data: []f64, v: View3DF64, i0: usize, i1: usize, i2: usize) -> !f64 {
+    let idx = View3DF64Index(v, i0, i1, i2)?
+    guard idx < data.len else {
+        fail SciErrBounds
+    }
+    return data[idx]
+}
+
+func View3DF64Set(mut data: []mut f64, v: View3DF64, i0: usize, i1: usize, i2: usize, val: f64) -> !bool {
+    let idx = View3DF64Index(v, i0, i1, i2)?
+    guard idx < data.len else {
+        fail SciErrBounds
+    }
+    data[idx] = val
+    return true
+}
+
+func View3DF64Slice(v: View3DF64, i0: usize, i1: usize, i2: usize, d0: usize, d1: usize, d2: usize) -> !View3DF64 {
+    guard i0 <= v.d0 && d0 <= v.d0 - i0 else {
+        fail SciErrBounds
+    }
+    guard i1 <= v.d1 && d1 <= v.d1 - i1 else {
+        fail SciErrBounds
+    }
+    guard i2 <= v.d2 && d2 <= v.d2 - i2 else {
+        fail SciErrBounds
+    }
+    let o0 = ivCheckedMulAdd(i0, v.s0, v.offset)?
+    let o1 = ivCheckedMulAdd(i1, v.s1, o0)?
+    let base = ivCheckedMulAdd(i2, v.s2, o1)?
+    return View3DF64.{ offset: base, d0: d0, d1: d1, d2: d2, s0: v.s0, s1: v.s1, s2: v.s2 }
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-capacity reverse-mode autodiff tape (GradTape64)
+// ---------------------------------------------------------------------------
+func TapeInit(t: &mut GradTape64) {
+    t.len = 0
+    t.full = false
+}
+
+func tapePush(t: &mut GradTape64, op: u8, val: f64, lhs: usize, rhs: usize) -> usize {
+    guard !t.full && t.len < TapeCap else {
+        t.full = true
+        return 0
+    }
+    let id = t.len
+    t.val[id] = val
+    t.grad[id] = 0.0
+    t.op[id] = op
+    t.lhs[id] = lhs
+    t.rhs[id] = rhs
+    t.len = id + 1
+    return id
+}
+
+func TapeConst(t: &mut GradTape64, x: f64) -> usize {
+    return tapePush(t, tapeOpConst, x, 0, 0)
+}
+
+func TapeVar(t: &mut GradTape64, x: f64) -> usize {
+    return tapePush(t, tapeOpVar, x, 0, 0)
+}
+
+func TapeAdd(t: &mut GradTape64, a: usize, b: usize) -> usize {
+    guard !t.full && a < t.len && b < t.len else {
+        t.full = true
+        return 0
+    }
+    return tapePush(t, tapeOpAdd, t.val[a] + t.val[b], a, b)
+}
+
+func TapeSub(t: &mut GradTape64, a: usize, b: usize) -> usize {
+    guard !t.full && a < t.len && b < t.len else {
+        t.full = true
+        return 0
+    }
+    return tapePush(t, tapeOpSub, t.val[a] - t.val[b], a, b)
+}
+
+func TapeMul(t: &mut GradTape64, a: usize, b: usize) -> usize {
+    guard !t.full && a < t.len && b < t.len else {
+        t.full = true
+        return 0
+    }
+    return tapePush(t, tapeOpMul, t.val[a] * t.val[b], a, b)
+}
+
+func TapeDiv(t: &mut GradTape64, a: usize, b: usize) -> usize {
+    guard !t.full && a < t.len && b < t.len else {
+        t.full = true
+        return 0
+    }
+    return tapePush(t, tapeOpDiv, t.val[a] / t.val[b], a, b)
+}
+
+func TapeNeg(t: &mut GradTape64, a: usize) -> usize {
+    guard !t.full && a < t.len else {
+        t.full = true
+        return 0
+    }
+    return tapePush(t, tapeOpNeg, -t.val[a], a, 0)
+}
+
+func TapeSqrt(t: &mut GradTape64, a: usize) -> usize {
+    guard !t.full && a < t.len else {
+        t.full = true
+        return 0
+    }
+    return tapePush(t, tapeOpSqrt, math.sqrt(t.val[a]), a, 0)
+}
+
+func TapeSqr(t: &mut GradTape64, a: usize) -> usize {
+    guard !t.full && a < t.len else {
+        t.full = true
+        return 0
+    }
+    let v = t.val[a]
+    return tapePush(t, tapeOpSqr, v * v, a, 0)
+}
+
+func TapeRelu(t: &mut GradTape64, a: usize) -> usize {
+    guard !t.full && a < t.len else {
+        t.full = true
+        return 0
+    }
+    let v = t.val[a]
+    let out = if v > 0.0 {
+        v
+    } else {
+        0.0
+    }
+    return tapePush(t, tapeOpRelu, out, a, 0)
+}
+
+func TapeDot(t: &mut GradTape64, a: []usize, b: []usize) -> usize {
+    guard !t.full && a.len == b.len else {
+        t.full = true
+        return 0
+    }
+    if a.len == 0 {
+        return TapeConst(t, 0.0)
+    }
+    var acc = TapeMul(t, a[0], b[0])
+    for i in 1..a.len {
+        let p = TapeMul(t, a[i], b[i])
+        acc = TapeAdd(t, acc, p)
+    }
+    return acc
+}
+
+func TapeBackward(t: &mut GradTape64, loss: usize) {
+    let n = t.len
+    for k in 0..n {
+        t.grad[k] = 0.0
+    }
+    guard !t.full && loss < n else {
+        return
+    }
+    t.grad[loss] = 1.0
+    var i = loss + 1
+    while i > 0 {
+        i -= 1
+        let g = t.grad[i]
+        if g == 0.0 {
+            continue
+        }
+        let l = t.lhs[i]
+        let r = t.rhs[i]
+        match t.op[i] {
+            tapeOpAdd => {
+                t.grad[l] += g
+                t.grad[r] += g
+            },
+            tapeOpSub => {
+                t.grad[l] += g
+                t.grad[r] -= g
+            },
+            tapeOpMul => {
+                t.grad[l] += g * t.val[r]
+                t.grad[r] += g * t.val[l]
+            },
+            tapeOpDiv => {
+                let d = t.val[r]
+                t.grad[l] += g / d
+                t.grad[r] -= g * t.val[l] / (d * d)
+            },
+            tapeOpNeg => {
+                t.grad[l] -= g
+            },
+            tapeOpSqrt => {
+                t.grad[l] += g / (2.0 * t.val[i])
+            },
+            tapeOpSqr => {
+                t.grad[l] += 2.0 * g * t.val[l]
+            },
+            tapeOpRelu => {
+                if t.val[l] > 0.0 {
+                    t.grad[l] += g
+                }
+            },
+            _ => {},
+        }
+    }
+}
