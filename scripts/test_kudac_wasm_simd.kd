@@ -1,0 +1,537 @@
+#!/usr/bin/env -S kuda run
+
+// Regression tests for WebAssembly simd128 (0xfd) vector lowering of fixed-size
+// [M]f32 elementwise loops, verified by bytecode inspection and bit-exact IEEE-754
+// execution in Node.js with zero host imports.
+var outBuf: [65536]u8
+
+var outLen: usize
+
+var passed: usize
+
+var failed: usize
+
+func runCmd(bin: str, args: []str) -> i32 uses /proc:exec {
+    outLen = 0
+    let r = proc.run(bin, args, b"", outBuf, &mut outLen, 60000)
+    if r.err != 0 {
+        return -1
+    }
+    return r.val
+}
+
+func outText() -> str {
+    return outBuf[0..outLen].as_str()
+}
+
+func save(path: str, data: str) -> bool uses /fs:rw {
+    fs.unlink(path)
+    let fd = fs.open_rw(path)
+    if fd.err != 0 {
+        return false
+    }
+    let w = fs.pwrite(fd.val, 0, data.bytes())
+    fs.close(fd.val)
+    return w.err == 0 && w.val == data.len
+}
+
+func check(what: str, ok: bool) uses /io/stdout:wo, /io/stderr:wo {
+    if ok {
+        passed += 1
+        println("PASS {}", what)
+        return
+    }
+    failed += 1
+    eprintln("FAIL {}: [{}]", what, outText())
+}
+
+func makePath(root: str, mut dst: []mut u8, name: str) -> str {
+    var k: usize
+    for i in 0..root.len {
+        dst[k] = root[i]
+        k += 1
+    }
+    dst[k] = 47u8
+    k += 1
+    for i in 0..name.len {
+        dst[k] = name[i]
+        k += 1
+    }
+    return dst[0..k].as_str()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_wasm_simd path-to-compiler")
+        return 2
+    }
+    let compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-wasm-simd.XXXXXXXX"]
+    if runCmd("/usr/bin/mktemp", mk) != 0 || outLen < 2 {
+        eprintln("FAIL mktemp")
+        return 1
+    }
+    let dir = str.slice(outText(), 0, outLen - 1)
+    var dirCopy: [256]u8
+    for i in 0..dir.len {
+        dirCopy[i] = dir[i]
+    }
+    let root = dirCopy[0..dir.len].as_str()
+    var pathA: [320]u8
+    var pathB: [320]u8
+    // 1. All positive simd128 patterns on global and local [M]f32 arrays,
+    //    including binary (+,-,*,/), scalar broadcasts (both operand orders),
+    //    math.sqrt, IEEE-754 signed zero / inf / nan, in-place, and tails.
+    let simdSrc = makePath(root, pathA, "simd_ops.kd")
+    let simdWasm = makePath(root, pathB, "simd_ops.wasm")
+    let simdCode = """
+        pkg wasmsimd
+
+        var ga: [8]f32
+        var gb: [8]f32
+        var gd: [8]f32
+
+        @export("set_ga")
+        func set_ga(i: i32, bits: u32) {
+            if i >= 0 && i < 8 {
+                ga[i] = math.f32_from_bits(bits)
+            }
+        }
+
+        @export("set_gb")
+        func set_gb(i: i32, bits: u32) {
+            if i >= 0 && i < 8 {
+                gb[i] = math.f32_from_bits(bits)
+            }
+        }
+
+        @export("get_gd_bits")
+        func get_gd_bits(i: i32) -> u32 {
+            if i >= 0 && i < 8 {
+                return math.f32_bits(gd[i])
+            }
+            return 0u32
+        }
+
+        @export("get_ga_bits")
+        func get_ga_bits(i: i32) -> u32 {
+            if i >= 0 && i < 8 {
+                return math.f32_bits(ga[i])
+            }
+            return 0u32
+        }
+
+        @export("vec_add")
+        func vec_add() {
+            for i in 0..8 {
+                gd[i] = ga[i] + gb[i]
+            }
+        }
+
+        @export("vec_sub")
+        func vec_sub() {
+            for i in 0..8 {
+                gd[i] = ga[i] - gb[i]
+            }
+        }
+
+        @export("vec_mul")
+        func vec_mul() {
+            for i in 0..8 {
+                gd[i] = ga[i] * gb[i]
+            }
+        }
+
+        @export("vec_div")
+        func vec_div() {
+            for i in 0..8 {
+                gd[i] = ga[i] / gb[i]
+            }
+        }
+
+        @export("vec_sqrt")
+        func vec_sqrt() {
+            for i in 0..8 {
+                gd[i] = math.sqrt(ga[i])
+            }
+        }
+
+        @export("vec_scale_rhs")
+        func vec_scale_rhs(s_bits: u32) {
+            let s = math.f32_from_bits(s_bits)
+            for i in 0..8 {
+                gd[i] = ga[i] * s
+            }
+        }
+
+        @export("vec_sub_lhs")
+        func vec_sub_lhs(s_bits: u32) {
+            let s = math.f32_from_bits(s_bits)
+            for i in 0..8 {
+                gd[i] = s - ga[i]
+            }
+        }
+
+        @export("vec_div_lhs")
+        func vec_div_lhs(s_bits: u32) {
+            let s = math.f32_from_bits(s_bits)
+            for i in 0..8 {
+                gd[i] = s / ga[i]
+            }
+        }
+
+        @export("vec_inplace_scale")
+        func vec_inplace_scale(s_bits: u32) {
+            let s = math.f32_from_bits(s_bits)
+            for i in 0..8 {
+                ga[i] = ga[i] * s
+            }
+        }
+
+        @export("vec_inplace_add")
+        func vec_inplace_add() {
+            for i in 0..8 {
+                ga[i] = ga[i] + gb[i]
+            }
+        }
+
+        @export("vec_inplace_sqrt")
+        func vec_inplace_sqrt() {
+            for i in 0..8 {
+                ga[i] = math.sqrt(ga[i])
+            }
+        }
+
+        @export("local_add_bits")
+        func local_add_bits(idx: i32) -> u32 {
+            var la: [8]f32 = [1.0f32, -0.0f32, 3.5f32, 4.0f32, -2.0f32, 0.25f32, 7.0f32, 8.0f32]
+            var lb: [8]f32 = [2.0f32, -0.0f32, 0.5f32, -4.0f32, 5.0f32, 0.75f32, -7.0f32, 1.5f32]
+            var ld: [8]f32
+            for i in 0..8 {
+                ld[i] = la[i] + lb[i]
+            }
+            if idx >= 0 && idx < 8 {
+                return math.f32_bits(ld[idx])
+            }
+            return 0u32
+        }
+
+        @export("mixed_len_add_bits")
+        func mixed_len_add_bits(idx: i32) -> u32 {
+            var src: [12]f32
+            var dst: [8]f32
+            for i in 0..12 {
+                src[i] = (i as f32) + 1.0f32
+            }
+            for i in 0..8 {
+                dst[i] = src[i] + ga[i]
+            }
+            if idx >= 0 && idx < 8 {
+                return math.f32_bits(dst[idx])
+            }
+            return 0u32
+        }
+    """
+    check("write simd_ops.kd", save(simdSrc, simdCode))
+    let buildSimd: [4]str = ["build", "--target=wasm32", simdSrc, simdWasm]
+    check("wasm32 builds simd_ops.kd", runCmd(compiler, buildSimd) == 0)
+    let simdNodeJs = """
+        const fs = require("fs");
+        const bytes = fs.readFileSync(process.argv[1]);
+        const hasSeq = (seq) => {
+            outer: for (let i = 0; i <= bytes.length - seq.length; i++) {
+                for (let j = 0; j < seq.length; j++) {
+                    if (bytes[i + j] !== seq[j]) continue outer;
+                }
+                return true;
+            }
+            return false;
+        };
+        const expected = [
+            ["v128.load", [0xfd, 0x00, 0x02, 0x00]],
+            ["v128.store", [0xfd, 0x0b, 0x02, 0x00]],
+            ["f32x4.splat", [0xfd, 0x13]],
+            ["f32x4.sqrt", [0xfd, 0xe3, 0x01]],
+            ["f32x4.add", [0xfd, 0xe4, 0x01]],
+            ["f32x4.sub", [0xfd, 0xe5, 0x01]],
+            ["f32x4.mul", [0xfd, 0xe6, 0x01]],
+            ["f32x4.div", [0xfd, 0xe7, 0x01]],
+        ];
+        for (const [name, seq] of expected) {
+            if (!hasSeq(seq)) {
+                console.error("missing opcode:", name, seq);
+                process.exit(10);
+            }
+        }
+        const mod = new WebAssembly.Module(bytes);
+        if (WebAssembly.Module.imports(mod).length !== 0) {
+            console.error("unexpected imports:", WebAssembly.Module.imports(mod));
+            process.exit(1);
+        }
+        const e = new WebAssembly.Instance(mod, {}).exports;
+        const ab = new ArrayBuffer(4);
+        const dv = new DataView(ab);
+        const f2u = (x) => { dv.setFloat32(0, x, true); return dv.getUint32(0, true); };
+        const u2f = (u) => { dv.setUint32(0, u >>> 0, true); return dv.getFloat32(0, true); };
+        const assertBits = (label, got, want) => {
+            if ((got >>> 0) !== (want >>> 0)) {
+                console.error(label + ": got 0x" + (got >>> 0).toString(16) + " (" + u2f(got) + ") want 0x" + (want >>> 0).toString(16) + " (" + u2f(want) + ")");
+                process.exit(2);
+            }
+        };
+        const aVals = [1.0, -0.0, 0.0, 4.0, -2.5, 9.0, 2.25, Infinity];
+        const bVals = [2.0, -0.0, 0.0, -4.0, 0.5, 3.0, 0.25, 2.0];
+        const loadInputs = (av, bv) => {
+            for (let i = 0; i < 8; i++) {
+                e.set_ga(i, f2u(av[i]));
+                e.set_gb(i, f2u(bv[i]));
+            }
+        };
+        // add
+        loadInputs(aVals, bVals);
+        e.vec_add();
+        for (let i = 0; i < 8; i++) assertBits("add[" + i + "]", e.get_gd_bits(i), f2u(Math.fround(aVals[i] + bVals[i])));
+        // sub
+        loadInputs(aVals, bVals);
+        e.vec_sub();
+        for (let i = 0; i < 8; i++) assertBits("sub[" + i + "]", e.get_gd_bits(i), f2u(Math.fround(aVals[i] - bVals[i])));
+        // mul
+        loadInputs(aVals, bVals);
+        e.vec_mul();
+        for (let i = 0; i < 8; i++) assertBits("mul[" + i + "]", e.get_gd_bits(i), f2u(Math.fround(aVals[i] * bVals[i])));
+        // div (including -0.0 / 1.0, 1.0 / -0.0, Inf / 2.0)
+        const dA = [1.0, -0.0, 1.0, 9.0, -0.0, 7.0, 0.5, Infinity];
+        const dB = [2.0, 1.0, -0.0, 3.0, -1.0, -2.0, 0.25, 2.0];
+        loadInputs(dA, dB);
+        e.vec_div();
+        for (let i = 0; i < 8; i++) assertBits("div[" + i + "]", e.get_gd_bits(i), f2u(Math.fround(dA[i] / dB[i])));
+        // sqrt (including +0.0, -0.0, exact squares, +Inf)
+        const sA = [0.0, -0.0, 1.0, 4.0, 9.0, 2.25, 0.25, Infinity];
+        loadInputs(sA, bVals);
+        e.vec_sqrt();
+        for (let i = 0; i < 8; i++) assertBits("sqrt[" + i + "]", e.get_gd_bits(i), f2u(Math.fround(Math.sqrt(sA[i]))));
+        // scalar broadcast rhs: a * s
+        loadInputs(aVals, bVals);
+        const sc = -3.0;
+        e.vec_scale_rhs(f2u(sc));
+        for (let i = 0; i < 8; i++) assertBits("scale_rhs[" + i + "]", e.get_gd_bits(i), f2u(Math.fround(aVals[i] * sc)));
+        // scalar broadcast lhs: s - a and s / a
+        loadInputs(aVals, bVals);
+        e.vec_sub_lhs(f2u(10.0));
+        for (let i = 0; i < 8; i++) assertBits("sub_lhs[" + i + "]", e.get_gd_bits(i), f2u(Math.fround(10.0 - aVals[i])));
+        loadInputs([2.0, -0.0, 4.0, 0.5, -2.0, 8.0, 0.25, Infinity], bVals);
+        e.vec_div_lhs(f2u(1.0));
+        const divLhsIn = [2.0, -0.0, 4.0, 0.5, -2.0, 8.0, 0.25, Infinity];
+        for (let i = 0; i < 8; i++) assertBits("div_lhs[" + i + "]", e.get_gd_bits(i), f2u(Math.fround(1.0 / divLhsIn[i])));
+        // in-place scale: a[i] = a[i] * s
+        loadInputs([1.0, -0.0, 2.0, -3.0, 4.5, 0.0, -0.5, 8.0], bVals);
+        const ipIn = [1.0, -0.0, 2.0, -3.0, 4.5, 0.0, -0.5, 8.0];
+        e.vec_inplace_scale(f2u(2.0));
+        for (let i = 0; i < 8; i++) assertBits("inplace_scale[" + i + "]", e.get_ga_bits(i), f2u(Math.fround(ipIn[i] * 2.0)));
+        // in-place add: a[i] = a[i] + b[i]
+        loadInputs(aVals, bVals);
+        e.vec_inplace_add();
+        for (let i = 0; i < 8; i++) assertBits("inplace_add[" + i + "]", e.get_ga_bits(i), f2u(Math.fround(aVals[i] + bVals[i])));
+        // in-place sqrt: a[i] = math.sqrt(a[i])
+        loadInputs(sA, bVals);
+        e.vec_inplace_sqrt();
+        for (let i = 0; i < 8; i++) assertBits("inplace_sqrt[" + i + "]", e.get_ga_bits(i), f2u(Math.fround(Math.sqrt(sA[i]))));
+        // local [8]f32 add
+        const la = [1.0, -0.0, 3.5, 4.0, -2.0, 0.25, 7.0, 8.0];
+        const lb = [2.0, -0.0, 0.5, -4.0, 5.0, 0.75, -7.0, 1.5];
+        for (let i = 0; i < 8; i++) assertBits("local_add[" + i + "]", e.local_add_bits(i), f2u(Math.fround(la[i] + lb[i])));
+        // mixed lengths ([12]f32 + [8]f32 -> [8]f32)
+        loadInputs(aVals, bVals);
+        for (let i = 0; i < 8; i++) assertBits("mixed_len[" + i + "]", e.mixed_len_add_bits(i), f2u(Math.fround((i + 1.0) + aVals[i])));
+    """
+    let runSimdNode: [4]str = ["node", "-e", simdNodeJs, simdWasm]
+    check("wasm32 simd_ops emits all 0xfd opcodes and runs bit-exact in Node", runCmd("/usr/bin/env", runSimdNode) == 0)
+    // 2. Non-multiple-of-4 tail lengths: N = 5, 7, 9, 10 (with sentinel untouched lanes).
+    let tailSrc = makePath(root, pathA, "simd_tails.kd")
+    let tailWasm = makePath(root, pathB, "simd_tails.wasm")
+    let tailCode = """
+        pkg wasmsimdtails
+
+        @export("tail_n")
+        func tail_n(n: i32, idx: i32) -> u32 {
+            var a: [12]f32 = [1.0f32, -0.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32, 10.0f32, 11.0f32, 12.0f32]
+            var b: [12]f32 = [10.0f32, -0.0f32, -3.0f32, 0.5f32, 2.0f32, -6.0f32, 1.5f32, 0.25f32, -9.0f32, 3.0f32, 99.0f32, 99.0f32]
+            var d: [12]f32 = [999.0f32, 999.0f32, 999.0f32, 999.0f32, 999.0f32, 999.0f32, 999.0f32, 999.0f32, 999.0f32, 999.0f32, 999.0f32, 999.0f32]
+            if n == 5 {
+                for i in 0..5 {
+                    d[i] = a[i] + b[i]
+                }
+            } else if n == 7 {
+                for i in 0..7 {
+                    d[i] = a[i] * 2.0f32
+                }
+            } else if n == 9 {
+                for i in 0..9 {
+                    d[i] = math.sqrt(a[i])
+                }
+            } else if n == 10 {
+                for i in 0..10 {
+                    d[i] = a[i] - b[i]
+                }
+            }
+            if idx >= 0 && idx < 12 {
+                return math.f32_bits(d[idx])
+            }
+            return 0u32
+        }
+    """
+    check("write simd_tails.kd", save(tailSrc, tailCode))
+    let buildTail: [4]str = ["build", "--target=wasm32", tailSrc, tailWasm]
+    check("wasm32 builds simd_tails.kd", runCmd(compiler, buildTail) == 0)
+    let tailNodeJs = """
+        const fs = require("fs");
+        const bytes = fs.readFileSync(process.argv[1]);
+        if (!bytes.includes(0xfd)) {
+            console.error("expected 0xfd simd128 opcodes in tail module");
+            process.exit(10);
+        }
+        const mod = new WebAssembly.Module(bytes);
+        if (WebAssembly.Module.imports(mod).length !== 0) process.exit(1);
+        const e = new WebAssembly.Instance(mod, {}).exports;
+        const ab = new ArrayBuffer(4);
+        const dv = new DataView(ab);
+        const f2u = (x) => { dv.setFloat32(0, x, true); return dv.getUint32(0, true); };
+        const assertBits = (label, got, want) => {
+            if ((got >>> 0) !== (want >>> 0)) {
+                console.error(label + ": got 0x" + (got >>> 0).toString(16) + " want 0x" + (want >>> 0).toString(16));
+                process.exit(2);
+            }
+        };
+        const a = [1.0, -0.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0];
+        const b = [10.0, -0.0, -3.0, 0.5, 2.0, -6.0, 1.5, 0.25, -9.0, 3.0, 99.0, 99.0];
+        for (let i = 0; i < 12; i++) {
+            assertBits("n5[" + i + "]", e.tail_n(5, i), f2u(i < 5 ? Math.fround(a[i] + b[i]) : 999.0));
+            assertBits("n7[" + i + "]", e.tail_n(7, i), f2u(i < 7 ? Math.fround(a[i] * 2.0) : 999.0));
+            assertBits("n9[" + i + "]", e.tail_n(9, i), f2u(i < 9 ? Math.fround(Math.sqrt(a[i])) : 999.0));
+            assertBits("n10[" + i + "]", e.tail_n(10, i), f2u(i < 10 ? Math.fround(a[i] - b[i]) : 999.0));
+        }
+    """
+    let runTailNode: [4]str = ["node", "-e", tailNodeJs, tailWasm]
+    check("wasm32 simd_tails N=5,7,9,10 bit-exact with untouched sentinels", runCmd("/usr/bin/env", runTailNode) == 0)
+    // 3. Negative tests: shifted dependencies, dst == b aliasing, short loops,
+    //    i-dependent scalar, and f64 loops must stay scalar (zero 0xfd bytes).
+    let negSrc = makePath(root, pathA, "simd_neg.kd")
+    let negWasm = makePath(root, pathB, "simd_neg.wasm")
+    let negCode = """
+        pkg wasmsimdneg
+
+        @export("shifted_dep")
+        func shifted_dep(idx: i32) -> u32 {
+            var a: [9]f32 = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32]
+            var b: [8]f32 = [10.0f32, 20.0f32, 30.0f32, 40.0f32, 50.0f32, 60.0f32, 70.0f32, 80.0f32]
+            var d: [8]f32
+            for i in 0..8 {
+                d[i] = a[i + 1] + b[i]
+            }
+            if idx >= 0 && idx < 8 {
+                return math.f32_bits(d[idx])
+            }
+            return 0u32
+        }
+
+        @export("alias_dst_b")
+        func alias_dst_b(idx: i32) -> u32 {
+            var a: [8]f32 = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32]
+            var b: [8]f32 = [10.0f32, 20.0f32, 30.0f32, 40.0f32, 50.0f32, 60.0f32, 70.0f32, 80.0f32]
+            for i in 0..8 {
+                a[i] = b[i] + a[i]
+            }
+            if idx >= 0 && idx < 8 {
+                return math.f32_bits(a[idx])
+            }
+            return 0u32
+        }
+
+        @export("shifted_inplace")
+        func shifted_inplace(idx: i32) -> u32 {
+            var a: [9]f32 = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32]
+            for i in 0..8 {
+                a[i] = a[i + 1] * 2.0f32
+            }
+            if idx >= 0 && idx < 8 {
+                return math.f32_bits(a[idx])
+            }
+            return 0u32
+        }
+
+        @export("short_loop")
+        func short_loop(idx: i32) -> u32 {
+            var a: [3]f32 = [1.0f32, 2.0f32, 3.0f32]
+            var d: [3]f32
+            for i in 0..3 {
+                d[i] = a[i] + 1.0f32
+            }
+            if idx >= 0 && idx < 3 {
+                return math.f32_bits(d[idx])
+            }
+            return 0u32
+        }
+
+        @export("idx_scalar_dep")
+        func idx_scalar_dep(idx: i32) -> u32 {
+            var a: [8]f32 = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32]
+            var d: [8]f32
+            for i in 0..8 {
+                d[i] = a[i] + (i as f32)
+            }
+            if idx >= 0 && idx < 8 {
+                return math.f32_bits(d[idx])
+            }
+            return 0u32
+        }
+
+        @export("f64_loop")
+        func f64_loop(idx: i32) -> f64 {
+            var a: [8]f64 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+            var d: [8]f64
+            for i in 0..8 {
+                d[i] = a[i] * 2.0
+            }
+            if idx >= 0 && idx < 8 {
+                return d[idx]
+            }
+            return 0.0
+        }
+    """
+    check("write simd_neg.kd", save(negSrc, negCode))
+    let buildNeg: [4]str = ["build", "--target=wasm32", negSrc, negWasm]
+    check("wasm32 builds simd_neg.kd", runCmd(compiler, buildNeg) == 0)
+    let negNodeJs = """
+        const fs = require("fs");
+        const bytes = fs.readFileSync(process.argv[1]);
+        if (bytes.includes(0xfd)) {
+            console.error("unexpected 0xfd opcode in scalar-only negative module");
+            process.exit(10);
+        }
+        const mod = new WebAssembly.Module(bytes);
+        if (WebAssembly.Module.imports(mod).length !== 0) process.exit(1);
+        const e = new WebAssembly.Instance(mod, {}).exports;
+        const ab = new ArrayBuffer(4);
+        const dv = new DataView(ab);
+        const f2u = (x) => { dv.setFloat32(0, x, true); return dv.getUint32(0, true); };
+        for (let i = 0; i < 8; i++) {
+            if ((e.shifted_dep(i) >>> 0) !== f2u((i + 2.0) + (i + 1.0) * 10.0)) process.exit(2);
+            if ((e.alias_dst_b(i) >>> 0) !== f2u((i + 1.0) * 11.0)) process.exit(3);
+            if ((e.shifted_inplace(i) >>> 0) !== f2u((i + 2.0) * 2.0)) process.exit(4);
+            if ((e.idx_scalar_dep(i) >>> 0) !== f2u((i + 1.0) + i)) process.exit(5);
+            if (e.f64_loop(i) !== (i + 1.0) * 2.0) process.exit(6);
+        }
+        for (let i = 0; i < 3; i++) {
+            if ((e.short_loop(i) >>> 0) !== f2u(i + 2.0)) process.exit(7);
+        }
+    """
+    let runNegNode: [4]str = ["node", "-e", negNodeJs, negWasm]
+    check("wasm32 simd_neg stays scalar (zero 0xfd) and runs accurately", runCmd("/usr/bin/env", runNegNode) == 0)
+    let rmCmd: [2]str = ["-rf", root]
+    let _ = runCmd("/bin/rm", rmCmd)
+    println("SUMMARY pass={} fail={}", passed, failed)
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}
