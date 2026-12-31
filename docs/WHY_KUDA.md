@@ -1,6 +1,6 @@
 # Why Kuda
 
-This page is for people who wonder whether Kuda is worth their time. Each section makes one claim and shows a program or a message that you can reproduce. The last section says where Kuda is not ready.
+This page is for people who wonder whether Kuda is worth their time. Kuda is designed to stand alone with zero external dependencies—one self-hosted binary that compiles, verifies, renders, serves, and seals without pulling in a C toolchain, runtime VM, or sprawling package tree. Each section makes one claim and shows a program or a message that you can reproduce. The last section says where Kuda is not ready.
 
 ## A signature says what a function may touch
 
@@ -25,7 +25,7 @@ title.kd:5:15: KD4201 at byte 129: required capability is missing from uses
 
 The check of `main` is complete. The check of other functions is not: such a row can miss an entry, for example one for the clock. [The language specification](SPEC.md#41-paths-and-modes) has the exact rule.
 
-The same rows work after the build. `kuda build --seal` makes the kernel stop a program that does more, and `kuda cell-run` starts it with only the folders you name. [The sandbox](CELLS_RUNTIME.md) shows both.
+The same rows work after the build. `kuda build --seal` makes the kernel stop a program that does more, and `--sign-key` attaches an ML-DSA-65 signature to the `.kuda.seal` receipt so `kuda verify-receipt --require-signed --require-facts` binds the binary and its measured facts to a trusted key. `kuda cell-run` starts Linux programs with only the folders you name, and `std.cell.SpawnPinned` runs pinned desktop workers inside macOS `sandbox-exec` or Windows AppContainer sandboxes. [The sandbox](CELLS_RUNTIME.md) shows both.
 
 ## An error has a name, and you cannot forget it
 
@@ -131,11 +131,13 @@ verify passed
 
 Replace `vote == 0 || vote == candidate` in the function with `true`, and the answer is `COUNTEREXAMPLE … inputs [0,18446744073709551615,0,0]`.
 
+For proofs produced outside Kuda, [`examples/lrat`](../examples/lrat/README.md) checks SAT solver LRAT certificates in a zero-allocation streaming verifier. Build with `--seal=strict --facts --sign-key=<key>` and run `kuda verify-receipt --require-signed --pubkey "$PK" --require-facts` to bind the executable to its `.facts.json` (verified via `/proc/self/fd` device/inode identity) and ML-DSA-65 receipt signature.
+
 [Verification](VERIFICATION.md) says which conditions it can decide.
 
 ## One source, several targets
 
-The same function can run in a native program, in a web page and in a Go program:
+The same function can run in a native program, in a web page, and in a Go program—with 3-way SIMD across `amd64` (SSE2/AVX2), `arm64` (NEON), and `wasm32` (`simd128`):
 
 ```kuda
 pkg dot
@@ -154,24 +156,36 @@ kuda build --target=wasm32 dot.kd dot.wasm
 kuda build --target=gopkg dot.kd dot.go
 ```
 
-The WebAssembly module has 289 bytes and imports nothing. The Go file has 628 bytes and needs only the package `math`. Both targets are for functions that compute: they do not print, open files or start tasks. A native program can do all of that. The manual lists [the few forms that it does not support](../kudac/standalone/README.md#forms-that-the-native-compiler-does-not-support).
+The WebAssembly module has 289 bytes and imports nothing. On `wasm32`, elementwise `[M]f32` loops lower to `simd128` instructions and zero-import `std.sci` brings outward-rounded IEEE-754 intervals (`Interval64`/`Interval32`), checked strided views, and fixed-capacity `GradTape64` reverse-mode AD directly to the browser. The Go file has 628 bytes and needs only the package `math`.
+
+Native programs go further without external toolchains: `std.window` (static X11 on Linux, Win32 GDI on Windows), `std.gpu` (`KFG4` coarse frame graphs), Vulkan XCB / `--direct-display` (`VK_KHR_display` or headless surface), Metal graphs on Apple silicon, and pinned desktop cells (`std.cell.SpawnPinned`). Browser targets (`--target=browser`) link local packages, embed binary assets, and compile `std.scene` / `std.water` OpenPBR WebGPU scenes. The manual lists [the few forms that the native compiler does not support](../kudac/standalone/README.md#forms-that-the-native-compiler-does-not-support).
 
 ## The toolchain is one file
 
-`kuda` is a static program for Linux/amd64 of 8.6 MB in v0.20.0, and of about 11 MB if you build it from `main`. It holds the compiler, the standard library, the formatter, the linter, the test runner, and the servers for editors and agents. It needs no C compiler, no assembler and no linker, also when it builds for another platform.
+`kuda` is a static pure-Kuda program for Linux/amd64 of about 15 MB (`15.7 MB` / `~15.0 MiB` on `stage3` builds from this branch). It holds the compiler, 58 embedded `std.*` modules, the formatter, the strict linter, the test runner, the verifier, the fact checker, the Selena shader compiler, and the servers for editors and agents. It needs no C compiler, no assembler, and no linker—also when it builds for another platform.
 
 The compiler is written in Kuda and compiles itself. The second and the third generation are the same byte for byte, and [you can check that](SELF_HOSTING.md).
 
 Programs are small because they hold only what they use. A program that prints `hello` has 746 bytes on Linux/amd64. [Benchmarks](../BENCHMARKS.md) has more sizes and the commands to measure them.
+
+## When to stay on `std.*` vs. pull in Shimu or DeltaDB
+
+Zero dependencies is the default, not a dogma. Stay on Kuda's built-in `std.*` modules unless an external package delivers a concrete architectural layer you would otherwise rebuild from scratch:
+
+- **Stay on `std.*` alone** for CLIs, daemons, parsers (`json`/`toml`/`csv`/`cbor`/`xml`), TLS 1.3/mTLS/PQ UDP networking, Plan 9 9P, ML-DSA-65/ML-KEM-768/P-256 cryptography, scientific kernels (`std.sci` intervals, views, `GradTape64`, TurboQuant), Selena shaders, OpenPBR/MaterialX/OpenUSD rendering pipelines, `std.textlayout` typography, `std.window`/`std.gpu` desktop apps, and standalone WebGPU scenes.
+- **Pull in [Shimu](https://github.com/odvcencio/shimu)** when you want its full-stack application layer on top of `std.http`, `std.web`, `std.selena`, and `std.render`: file-based SSR routing, CSRF/OAuth actions, single-file reactive `.kdm` (`shimu split` into 7 capability-gated SMT-verified artifacts for `@query`/`@derive`/`@action`/`@live`/`@optimistic`), KDB v1 binary DOM patches with `optimistic.js` (2.5 KiB), reactive DAG + PGWire group-commit, HTTP/2 + ALPN + PQ mesh hub, WebGPU CGI viewport chrome (`web/cgi`), W3C HTML-in-3D-Canvas (`web/canvas_html`), `shimu verify --app`/`plan`/`release`/`replay`, and generalized game systems.
+- **Pull in [DeltaDB](https://github.com/odvcencio/deltadb)** when embedded files and caller-owned in-memory slices are not enough and you need a multimodel persistent or distributed state engine (SQL transactions, KV/RESP3, vector search, full-text, PGWire v3, Raft).
 
 ## Where Kuda is not ready
 
 - The language is at `v0.x`. A new version can change it.
 - The compiler is packaged for Linux only, on amd64 and arm64. To get one for macOS on Apple silicon or for Windows, [build it](SELF_HOSTING.md) with the Linux one.
 - For Windows programs, the build refuses `--seal`, `--tape`, `--facts`, `--instrument`, `--pprof` and `--io=uring`.
+- Direct Vulkan display (`--direct-display`) and pinned desktop cells (`std.cell.SpawnPinned`) are implemented for Linux/macOS/Windows targets; hardware display validation and native macOS/Windows host runs remain ongoing.
 - A rename in the editor changes one package. It does not change other packages that use the name.
-- Nobody outside the project has reviewed the TLS client.
+- Nobody outside the project has reviewed the TLS client (`std.tls`) or the post-quantum mesh (`std.mesh`).
 - Proofs cover the conditions that you write in `verify` blocks. `@requires` and `@ensures` on a function are not proved and not checked at run time.
+- No command measures that `@constant_time` code runs in the same wall-clock time for every secret; the compiler checks structural rules (no secret branch, variable division, secret index, or indirect call).
 
 ## The name
 
