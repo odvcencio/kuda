@@ -27,7 +27,7 @@ The stable sort processes 11 bits, then 9, then 9. The three histograms use 16-b
 
 The last pass writes instance IDs in draw order. Each material occupies eight consecutive buckets. Their final offsets give the end of each material's range. The packer counts pipeline changes across nonempty ranges and writes the uniforms and commands in order.
 
-Each 128-byte uniform has eight columns of four floats. The packer copies the translation and material columns with 16-byte SIMD loads and stores on amd64. It sets their fourth lanes to 1 and camera depth, respectively. The other matrix entries use scalar arithmetic. Initialization sets the uniform offset for each command slot because the stride stays fixed when draws change order.
+Each 128-byte uniform has eight columns of four floats. The packer copies the translation and material columns with 16-byte SIMD loads and stores on amd64. It sets their fourth lanes to 1 and camera depth, respectively. The packer reads depth before copying the material column so AVX2 builds can insert the lane in a register and store the result once. The other matrix entries use scalar arithmetic. Initialization sets the uniform offset for each command slot because the stride stays fixed when draws change order.
 
 The JSON report gives frame times in nanoseconds for 500 frames after 30 warm-up frames. A separate 200-frame run measures the median time of each of the three kernels. The `@realtime` check on `Step` covers allocation and stack use. Frame times are measurements on the machine that ran the benchmark.
 
