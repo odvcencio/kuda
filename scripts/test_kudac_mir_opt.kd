@@ -414,6 +414,58 @@ func testSettledAndAlias() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo
     let wnMArgs: [6]str = ["build", "--no-cache", "--mir=verify", "-o", wnMir, wnSrc]
     let wnDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", wnDir, wnSrc]
     verdict("mask: add-wrap keeps check.index and traps (MIR == DIR)", run(compiler, wnMArgs[..]) == 0 && run(compiler, wnDArgs[..]) == 0 && run(wnMir, empty[0..0]) == 70 && run(wnDir, empty[0..0]) == 70)
+    // Regression 6 (positive): @inline(always) guard wi + 3 < s.len (wi = (id as usize) * 4, id: u32) removes all 4 checks.
+    let bcPosBody = "pkg main\n\n@inline(always)\nfunc readQuad(s: []u32, id: u32) -> u32 {\n    let wi = (id as usize) * 4\n    guard wi + 3 < s.len else {\n        return 0u32\n    }\n    return s[wi] ^ s[wi + 1] ^ s[wi + 2] ^ s[wi + 3]\n}\n\nfunc main() uses /io/stdout:wo {\n    var buf: [16]u32\n    buf[4] = 1u32\n    buf[5] = 2u32\n    buf[6] = 4u32\n    buf[7] = 8u32\n    let id = (os.argc() as u32)\n    println(\"{}\", readQuad(buf, id))\n}\n"
+    let bpSrc = path("bc_pos.kd")
+    let bpBin = path("bc_pos_mir")
+    let _ = save(bpSrc, bcPosBody)
+    let bpArgs: [6]str = ["build", "--no-cache", "--mir=print", "-o", bpBin, bpSrc]
+    let bpOk = run(compiler, bpArgs[..]) == 0
+    let bpMir = cat(text(), "")
+    verdict("branch: guard wi + 3 < s.len removes all 4 checks", bpOk && countSub(bpMir, "bc_pos.kd") == 0 && run(bpBin, empty[0..0]) == 0 && text() == "15\n")
+    // Regression 7 (positive): dominating if idx < s.len removes check in inlined callee.
+    let bcInlBody = "pkg main\n\n@inline(always)\nfunc atUnchecked(s: []u32, idx: usize) -> u32 {\n    return s[idx]\n}\n\nfunc safeGet(s: []u32, idx: usize) -> u32 {\n    if idx < s.len {\n        return atUnchecked(s, idx)\n    }\n    return 0u32\n}\n\nfunc main() uses /io/stdout:wo {\n    var buf: [8]u32\n    buf[1] = 55u32\n    println(\"{}\", safeGet(buf, os.argc()))\n}\n"
+    let biSrc = path("bc_inl.kd")
+    let biBin = path("bc_inl_mir")
+    let _ = save(biSrc, bcInlBody)
+    let biArgs: [6]str = ["build", "--no-cache", "--mir=print", "-o", biBin, biSrc]
+    let biOk = run(compiler, biArgs[..]) == 0
+    let biMir = cat(text(), "")
+    verdict("branch: if idx < s.len removes check in inlined callee", biOk && countSub(biMir, "bc_inl.kd") == 0 && run(biBin, empty[0..0]) == 0 && text() == "55\n")
+    // Regression 8 (negative): guard x + 3 < s.len with arbitrary x: usize (u64::MAX) MUST keep check and trap.
+    let bcWrapBody = "pkg main\n\nfunc readWrap(s: []u32, x: usize) -> u32 {\n    guard x + 3 < s.len else {\n        return 0u32\n    }\n    return s[x]\n}\n\nfunc main() {\n    var buf: [8]u32\n    let x: usize = 0xffffffffffffffffusize\n    let _ = readWrap(buf, x)\n}\n"
+    let bwSrc = path("bc_wrap.kd")
+    let bwMir = path("bc_wrap_mir")
+    let bwDir = path("bc_wrap_dir")
+    let _ = save(bwSrc, bcWrapBody)
+    let bwMArgs: [6]str = ["build", "--no-cache", "--mir=verify", "-o", bwMir, bwSrc]
+    let bwDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", bwDir, bwSrc]
+    verdict("branch: guard x + 3 < s.len keeps check on wrapping x: usize (MIR == DIR)", run(compiler, bwMArgs[..]) == 0 && run(compiler, bwDArgs[..]) == 0 && run(bwMir, empty[0..0]) == 70 && run(bwDir, empty[0..0]) == 70)
+    // Regression 9 (negative): merge block after if idx < s.len MUST keep check and trap.
+    let bcMrgBody = "pkg main\n\nfunc badMerge(s: []u32, idx: usize) -> u32 {\n    var acc: u32 = 0u32\n    if idx < s.len {\n        acc = 1u32\n    }\n    return acc + s[idx]\n}\n\nfunc main() {\n    var buf: [4]u32\n    let _ = badMerge(buf, 9usize)\n}\n"
+    let bmSrc = path("bc_mrg.kd")
+    let bmMir = path("bc_mrg_mir")
+    let bmDir = path("bc_mrg_dir")
+    let _ = save(bmSrc, bcMrgBody)
+    let bmMArgs: [6]str = ["build", "--no-cache", "--mir=verify", "-o", bmMir, bmSrc]
+    let bmDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", bmDir, bmSrc]
+    verdict("branch: merge block after if idx < s.len keeps check and traps (MIR == DIR)", run(compiler, bmMArgs[..]) == 0 && run(compiler, bmDArgs[..]) == 0 && run(bmMir, empty[0..0]) == 70 && run(bmDir, empty[0..0]) == 70)
+    // Regression 10 (PGO mirLoopWeight 8x scaling): 1-turn/call loop under --pgo builds cleanly and matches --direct.
+    let pgoBody = "pkg main\n\nfunc spin(n: usize) -> usize {\n    var s: usize\n    for i in 0..n {\n        s += i\n    }\n    return s\n}\n\nfunc main() uses /io/stdout:wo {\n    var tot: usize\n    for k in 0..10 {\n        tot += spin(1)\n    }\n    println(\"{}\", tot)\n}\n"
+    let pgSrc = path("pgo_loop.kd")
+    let pgCnt = path("pgo_loop.counts")
+    let pgBin = path("pgo_loop_pgo")
+    let pgDir = path("pgo_loop_dir")
+    let _ = save(pgSrc, pgoBody)
+    let pgProf: [5]str = ["build", "--no-cache", "--instrument=counts", "-o", pgBin]
+    let pgProfAll: [6]str = [pgProf[0], pgProf[1], pgProf[2], pgProf[3], pgProf[4], pgSrc]
+    let pgOk1 = run(compiler, pgProfAll[..]) == 0
+    let pgRun = run(pgBin, empty[0..0]) == 0
+    let pgOut = cat(text(), "")
+    let pgSaved = save(pgCnt, pgOut)
+    let pgBuild: [6]str = ["build", "--no-cache", cat("--pgo=", pgCnt), "-o", pgBin, pgSrc]
+    let pgDBuild: [6]str = ["build", "--no-cache", "--direct", "-o", pgDir, pgSrc]
+    verdict("pgo: 1-turn/call loop weight scales cleanly (MIR == DIR)", pgOk1 && pgRun && pgSaved && run(compiler, pgBuild[..]) == 0 && run(compiler, pgDBuild[..]) == 0 && run(pgBin, empty[0..0]) == 0 && text() == "0\n")
 }
 
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
