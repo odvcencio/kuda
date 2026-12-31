@@ -36,6 +36,7 @@ To look something up:
 | `std.sort` | Sorts and searches slices, with a comparison of your own if you need one |
 | `std.math` | Floating-point functions with the same result on every platform |
 | `std.math3d` | 3D vectors and matrices, and fixed-point numbers for physics |
+| [`std.camera`](../docs/CAMERA.md) | Frame a subject, move a camera, set focus and exposure, project points and cast picking rays |
 | `std.sci` | Tensor indexes, signal processing, statistics, dual numbers, and TurboQuant primitives (FWHT, 2/3/4-bit packing, QJL sign dot, ADC LUT scoring) |
 | `std.decimal` | Exact amounts of money |
 | `std.time` | Dates and times in UTC, years 0000 to 9999 |

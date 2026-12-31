@@ -1,0 +1,397 @@
+// std.camera builds a right-handed view and WebGPU projection in metres.
+// Compose(subject) gives a ready-to-render establishing shot. For control,
+// start with Default(subject), adjust the rig or lens, then call Resolve.
+pkg std.camera
+
+import (
+    std.math
+    std.math3d
+)
+
+struct Lens {
+    sensor_mm: f32,
+    focal_mm: f32,
+    f_stop: f32,
+    focus_m: f32,
+    near_m: f32,
+    far_m: f32,
+    aspect: f32,
+    shift_x: f32,
+    shift_y: f32,
+    exposure_ev: f32,
+}
+
+struct Camera {
+    eye: math3d.Vec3f,
+    target: math3d.Vec3f,
+    up: math3d.Vec3f,
+    roll: f32,
+    lens: Lens,
+}
+
+struct Frame {
+    valid: bool,
+    view: math3d.Mat4f,
+    projection: math3d.Mat4f,
+    focus_m: f32,
+    coc: f32,
+    exposure_ev: f32,
+}
+
+// A full-frame 35 mm lens with automatic focus and a 16:9 gate.
+func DefaultLens() -> Lens {
+    return Lens.{ sensor_mm: 36.0f32, focal_mm: 35.0f32, f_stop: 2.8f32, near_m: 0.05f32, far_m: 1000.0f32, aspect: 16.0f32 / 9.0f32 }
+}
+
+func Default(subject: math3d.Vec3f) -> Camera {
+    let eye = math3d.Vec3Add(subject, math3d.Vec3f.{ y: 0.6f32, z: 5.0f32 })
+    return Camera.{ eye: eye, target: subject, up: math3d.Vec3f.{ y: 1.0f32 }, lens: DefaultLens() }
+}
+
+func Compose(subject: math3d.Vec3f) -> Frame {
+    return Resolve(Default(subject))
+}
+
+func finite(v: math3d.Vec3f) -> bool {
+    return math.IsFiniteF32(v.x) && math.IsFiniteF32(v.y) && math.IsFiniteF32(v.z)
+}
+
+func positive(x: f32) -> bool {
+    return math.IsFiniteF32(x) && x > 0.0f32
+}
+
+func ValidLens(lens: Lens) -> bool {
+    guard positive(lens.sensor_mm) && positive(lens.focal_mm) && positive(lens.f_stop) && positive(lens.aspect) else {
+        return false
+    }
+    guard positive(lens.near_m) && positive(lens.far_m) && lens.near_m < lens.far_m else {
+        return false
+    }
+    guard math.IsFiniteF32(lens.focus_m) && (lens.focus_m == 0.0f32 || lens.focus_m > lens.focal_mm / 1000.0f32) else {
+        return false
+    }
+    guard math.IsFiniteF32(lens.shift_x) && math.IsFiniteF32(lens.shift_y) && math.IsFiniteF32(lens.exposure_ev) else {
+        return false
+    }
+    let scale = 2.0f32 * lens.focal_mm / lens.sensor_mm
+    let depth = lens.far_m / (lens.far_m - lens.near_m)
+    return positive(scale) && positive(scale * lens.aspect) && positive(depth * lens.near_m)
+}
+
+// Shift is the projected optical centre in normalized device coordinates.
+// Camera space looks along -Z. The visible depth interval maps to [0,1].
+func projection(lens: Lens) -> math3d.Mat4f {
+    let scale = 2.0f32 * lens.focal_mm / lens.sensor_mm
+    let z = lens.far_m / (lens.near_m - lens.far_m)
+    return math3d.Mat4f.{ m00: scale, m11: scale * lens.aspect, m20: -lens.shift_x, m21: -lens.shift_y, m22: z, m23: -1.0f32, m32: lens.near_m * z }
+}
+
+// Thin lens blur radius divided by horizontal sensor width. Multiply by
+// abs((depth - focus) / depth) for a point at positive axial depth.
+func coefficient(lens: Lens, focus: f32) -> f32 {
+    let focal = lens.focal_mm as f64
+    let gap = (focus as f64) * 1000.0 - focal
+    if gap <= 0.0 {
+        return 0.0f32
+    }
+    return (focal * focal / (2.0 * (lens.f_stop as f64) * (lens.sensor_mm as f64) * gap)) as f32
+}
+
+// A failed frame is zeroed. Check valid before uploading either matrix.
+func Resolve(c: Camera) -> Frame {
+    var frame: Frame
+    guard ValidLens(c.lens) && finite(c.eye) && finite(c.target) && finite(c.up) && math.IsFiniteF32(c.roll) else {
+        return frame
+    }
+    let delta = math3d.Vec3Sub(c.target, c.eye)
+    let distance = math3d.Vec3Len(delta)
+    guard positive(distance) else {
+        return frame
+    }
+    let forward = math3d.Vec3Norm(delta)
+    let side = math3d.Vec3Cross(forward, math3d.Vec3Norm(c.up))
+    guard math3d.Vec3Dot(side, side) > 1.0e-12f32 else {
+        return frame
+    }
+    let right = math3d.Vec3Norm(side)
+    var up = math3d.Vec3Cross(right, forward)
+    if c.roll != 0.0f32 {
+        let pair = math.SinCosF32(c.roll)
+        up = math3d.Vec3Add(math3d.Vec3Scale(up, pair.cos), math3d.Vec3Scale(right, pair.sin))
+    }
+    let view = math3d.Mat4LookAt(c.eye, c.target, up)
+    guard finite(up) && math.IsFiniteF32(view.m30) && math.IsFiniteF32(view.m31) && math.IsFiniteF32(view.m32) else {
+        return frame
+    }
+    var focus = c.lens.focus_m
+    if focus == 0.0f32 {
+        focus = distance
+    }
+    guard focus > c.lens.focal_mm / 1000.0f32 else {
+        return frame
+    }
+    let factor = coefficient(c.lens, focus)
+    guard positive(factor) else {
+        return frame
+    }
+    frame.valid = true
+    frame.view = view
+    frame.projection = projection(c.lens)
+    frame.focus_m = focus
+    frame.coc = factor
+    frame.exposure_ev = c.lens.exposure_ev
+    return frame
+}
+
+func writeMatrix(mut buffer: []mut f32, offset: usize, m: math3d.Mat4f) {
+    buffer[offset + 0] = m.m00
+    buffer[offset + 1] = m.m01
+    buffer[offset + 2] = m.m02
+    buffer[offset + 3] = m.m03
+    buffer[offset + 4] = m.m10
+    buffer[offset + 5] = m.m11
+    buffer[offset + 6] = m.m12
+    buffer[offset + 7] = m.m13
+    buffer[offset + 8] = m.m20
+    buffer[offset + 9] = m.m21
+    buffer[offset + 10] = m.m22
+    buffer[offset + 11] = m.m23
+    buffer[offset + 12] = m.m30
+    buffer[offset + 13] = m.m31
+    buffer[offset + 14] = m.m32
+    buffer[offset + 15] = m.m33
+}
+
+// Write two column-major matrices, focus distance and the blur coefficient.
+// A short destination or invalid frame leaves the entire buffer untouched.
+func Write(frame: Frame, mut out: []mut f32) -> bool {
+    guard frame.valid && out.len >= 34 else {
+        return false
+    }
+    writeMatrix(out, 0, frame.view)
+    writeMatrix(out, 16, frame.projection)
+    out[32] = frame.focus_m
+    out[33] = frame.coc
+    return true
+}
+
+struct Ray {
+    origin: math3d.Vec3f,
+    direction: math3d.Vec3f,
+}
+
+func inUnit(x: f32) -> bool {
+    return math.IsFiniteF32(x) && x >= 0.0f32 && x <= 1.0f32
+}
+
+func checked(c: Camera) -> ?Camera {
+    if !Resolve(c).valid {
+        return none
+    }
+    return some(c)
+}
+
+// Distance from a world point to the camera's focal plane origin, measured
+// along the optical axis. A point beside the subject can share its focus.
+func Depth(frame: Frame, point: math3d.Vec3f) -> ?f32 {
+    guard frame.valid && finite(point) else {
+        return none
+    }
+    let p = math3d.Mat4TransformPoint(frame.view, point)
+    if !positive(-p.z) {
+        return none
+    }
+    return some(-p.z)
+}
+
+func FocusAt(c: Camera, point: math3d.Vec3f) -> ?Camera {
+    let depth = Depth(Resolve(c), point)
+    guard depth.is_some() else {
+        return none
+    }
+    var next = c
+    next.lens.focus_m = depth.val
+    return checked(next)
+}
+
+func BlurRadius(frame: Frame, depth_m: f32) -> ?f32 {
+    guard frame.valid && positive(depth_m) else {
+        return none
+    }
+    var r = frame.coc * ((depth_m - frame.focus_m) / depth_m)
+    guard math.IsFiniteF32(r) else {
+        return none
+    }
+    if r < 0.0f32 {
+        r = -r
+    }
+    return some(r)
+}
+
+// Unit viewport coordinates start at top left. Include shift and roll when
+// constructing the ray so projecting a point on it recovers the input.
+func ScreenRay(frame: Frame, u: f32, v: f32) -> ?Ray {
+    guard frame.valid && inUnit(u) && inUnit(v) else {
+        return none
+    }
+    let p = frame.projection
+    let local = math3d.Vec3f.{ x: (2.0f32 * u - 1.0f32 + p.m20) / p.m00, y: (1.0f32 - 2.0f32 * v + p.m21) / p.m11, z: -1.0f32 }
+    let world = math3d.Mat4InverseRigid(frame.view)
+    let origin = math3d.Vec3f.{ x: world.m30, y: world.m31, z: world.m32 }
+    let direction = math3d.Vec3Norm(math3d.Mat4TransformDir(world, local))
+    guard finite(origin) && finite(direction) && math3d.Vec3Dot(direction, direction) > 0.0f32 else {
+        return none
+    }
+    return some(Ray.{ origin: origin, direction: direction })
+}
+
+// Return viewport xy and WebGPU depth. Preserve out-of-frustum coordinates
+// for callers placing edge markers. Points behind the camera have no image.
+func Project(frame: Frame, point: math3d.Vec3f) -> ?math3d.Vec3f {
+    guard frame.valid && finite(point) else {
+        return none
+    }
+    let view = math3d.Mat4TransformPoint(frame.view, point)
+    if !positive(-view.z) {
+        return none
+    }
+    let p = math3d.Mat4TransformVec3(frame.projection, view)
+    guard finite(p) else {
+        return none
+    }
+    return some(math3d.Vec3f.{ x: 0.5f32 * (p.x + 1.0f32), y: 0.5f32 * (1.0f32 - p.y), z: p.z })
+}
+
+// Move along the current sight line to an absolute target distance.
+func Dolly(c: Camera, distance_m: f32) -> ?Camera {
+    guard positive(distance_m) && Resolve(c).valid else {
+        return none
+    }
+    let back = math3d.Vec3Norm(math3d.Vec3Sub(c.eye, c.target))
+    var next = c
+    next.eye = math3d.Vec3Add(c.target, math3d.Vec3Scale(back, distance_m))
+    return checked(next)
+}
+
+// Keep the target plane's image scale constant while changing perspective.
+func DollyZoom(c: Camera, distance_m: f32) -> ?Camera {
+    guard positive(distance_m) && Resolve(c).valid else {
+        return none
+    }
+    let back = math3d.Vec3Sub(c.eye, c.target)
+    var next = c
+    next.eye = math3d.Vec3Add(c.target, math3d.Vec3Scale(math3d.Vec3Norm(back), distance_m))
+    next.lens.focal_mm = c.lens.focal_mm * (distance_m / math3d.Vec3Len(back))
+    return checked(next)
+}
+
+// Fit a sphere at the target against the more restrictive side of the
+// shifted gate. Padding is a fraction of each available half-extent.
+func Fit(c: Camera, radius_m: f32, padding: f32) -> ?Camera {
+    let frame = Resolve(c)
+    guard frame.valid && positive(radius_m) && inUnit(padding) && padding < 1.0f32 else {
+        return none
+    }
+    var sx = c.lens.shift_x
+    var sy = c.lens.shift_y
+    if sx < 0.0f32 {
+        sx = -sx
+    }
+    if sy < 0.0f32 {
+        sy = -sy
+    }
+    let x = (1.0f32 - sx) / frame.projection.m00
+    let y = (1.0f32 - sy) / frame.projection.m11
+    var slope = x
+    if y < x {
+        slope = y
+    }
+    slope *= 1.0f32 - padding
+    guard positive(slope) else {
+        return none
+    }
+    var d = radius_m * math3d.Vec3Len(math3d.Vec3f.{ x: 1.0f32, y: 1.0f32 / slope })
+    if d < radius_m + c.lens.near_m {
+        d = radius_m + c.lens.near_m
+    }
+    if d + radius_m > c.lens.far_m {
+        return none
+    }
+    return Dolly(c, d)
+}
+
+// Absolute azimuth from +Z toward +X, elevation toward +Y, both in radians.
+func Orbit(c: Camera, azimuth: f32, elevation: f32) -> ?Camera {
+    guard Resolve(c).valid && math.IsFiniteF32(azimuth) && math.IsFiniteF32(elevation) && elevation > -1.57079633f32 && elevation < 1.57079633f32 else {
+        return none
+    }
+    let yaw = math.SinCosF32(azimuth)
+    let pitch = math.SinCosF32(elevation)
+    let unit = math3d.Vec3f.{ x: yaw.sin * pitch.cos, y: pitch.sin, z: yaw.cos * pitch.cos }
+    var next = c
+    next.eye = math3d.Vec3Add(c.target, math3d.Vec3Scale(unit, math3d.Vec3Dist(c.eye, c.target)))
+    return checked(next)
+}
+
+// Translate the rig with exponential lag. lambda is in inverse seconds.
+func Follow(c: Camera, subject: math3d.Vec3f, lambda: f32, seconds: f32) -> ?Camera {
+    guard Resolve(c).valid && finite(subject) && positive(lambda) && math.IsFiniteF32(seconds) && seconds >= 0.0f32 else {
+        return none
+    }
+    let t = math3d.DampF32(0.0f32, 1.0f32, lambda, seconds)
+    let offset = math3d.Vec3Scale(math3d.Vec3Sub(subject, c.target), t)
+    var next = c
+    next.eye = math3d.Vec3Add(c.eye, offset)
+    next.target = math3d.Vec3Add(c.target, offset)
+    return checked(next)
+}
+
+// A quintic position and aim move with zero velocity and acceleration at
+// the ends. Keep the lens and up axis. Use separate moves for focus or zoom.
+func Move(c: Camera, eye: math3d.Vec3f, target: math3d.Vec3f, t: f32) -> ?Camera {
+    guard inUnit(t) && Resolve(c).valid && finite(eye) && finite(target) else {
+        return none
+    }
+    let s = math3d.SmootherstepF32(0.0f32, 1.0f32, t)
+    var next = c
+    next.eye = math3d.Vec3Lerp(c.eye, eye, s)
+    next.target = math3d.Vec3Lerp(c.target, target, s)
+    return checked(next)
+}
+
+// Interpolate in dioptres, giving near subjects more focus travel.
+func RackFocus(c: Camera, end_m: f32, t: f32) -> ?Camera {
+    let frame = Resolve(c)
+    guard frame.valid && positive(end_m) && end_m > c.lens.focal_mm / 1000.0f32 && inUnit(t) else {
+        return none
+    }
+    let s = math3d.SmootherstepF32(0.0f32, 1.0f32, t)
+    var next = c
+    next.lens.focus_m = 1.0f32 / ((1.0f32 - s) / frame.focus_m + s / end_m)
+    return checked(next)
+}
+
+// ISO-adjusted EV100. Each positive stop of compensation doubles the
+// relative linear exposure returned by Exposure.
+func EV100(lens: Lens, seconds: f32, iso: f32) -> ?f32 {
+    guard ValidLens(lens) && positive(seconds) && positive(iso) else {
+        return none
+    }
+    let value = 2.0f32 * math.Log2F32(lens.f_stop) - math.Log2F32(seconds) + math.Log2F32(100.0f32) - math.Log2F32(iso)
+    if !math.IsFiniteF32(value) {
+        return none
+    }
+    return some(value)
+}
+
+func Exposure(lens: Lens, seconds: f32, iso: f32) -> ?f32 {
+    let ev = EV100(lens, seconds, iso)
+    guard ev.is_some() else {
+        return none
+    }
+    let gain = math.Exp2F32(lens.exposure_ev - ev.val)
+    if !positive(gain) {
+        return none
+    }
+    return some(gain)
+}
