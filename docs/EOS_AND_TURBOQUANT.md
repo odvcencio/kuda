@@ -152,10 +152,20 @@ Disable prompt lookup to isolate the assistant.
 ### Metal projection sizes
 
 For 5 to 8 verification positions, a Metal threadgroup computes 32
-output channels. It prefetches the next tile of 64 input columns while
-processing the current one. For 9 to 32 positions, four SIMD groups
-share a tile of 64 output channels and 32 input columns. Both kernels
-keep FP32 activations and accumulators. Matrix multiplication sums terms
+output channels. It prefetches 64 columns at a time and arranges the
+weights and activations in contiguous 8×8 tiles for matrix multiplication.
+
+At startup Glimmer checks all 16 FP4 codes against all 256 block scale
+encodings on the GPU. The log entry `verification kernel 32` means the
+device passed. That kernel places the FP4 bits directly into scaled
+half-precision values and restores the remaining factor of 512 after
+accumulation. If the device loses small values or the check fails,
+Glimmer uses the lookup table instead (`verification kernel 20`).
+Both kernels keep activations and accumulators in FP32.
+
+For 9 to 32 positions, four SIMD groups
+share a tile of 64 output channels and 32 input columns.
+This path also uses FP32 activations and accumulators. Matrix multiplication sums terms
 in a different order from the one-token kernel, so close logits can
 produce a different greedy choice.
 
