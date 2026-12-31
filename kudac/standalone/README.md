@@ -78,7 +78,7 @@ These options of `kuda build` have no section of their own:
 |---|---|
 | `--embed <name>=<path>` | Puts a file into the program. The source reads it as `@embed_bytes("name")` or `@embed_str("name")` and never sees the path. `check` and `run` take the option too. |
 | `--pprof` | Builds a program that writes a CPU profile in the pprof format when you start it with `--cpuprofile=<path>`. Read the profile with `kuda pprof top <path>` |
-| `--target=browser` | Writes JavaScript for a file that imports `x.browser`. See [Build a browser module](#build-a-browser-module) |
+| `--target=browser` | Writes JavaScript for a `.kd` file or package directory. See [Build a browser module](#build-a-browser-module) |
 | `--target=webgpu` | Writes a web page that draws a Selena graph. See [Open a graph in a browser](../../docs/SELENA_GRAPHS.md#open-a-graph-in-a-browser) |
 | `--target=gopkg` | Writes a Go package that a Go program can import. See `docs/GO_INTEROP.md` |
 
@@ -3318,7 +3318,7 @@ func main() -> i32 { return down(0) as i32 }
 
 ## Build a browser module
 
-`--target=browser` writes one JavaScript module from a file that imports `x.browser`. `check` reports the same errors and writes nothing:
+`--target=browser` writes JavaScript from a `.kd` file or a directory. `check` runs the same compiler passes without writing an output file.
 
 ```sh
 ./bin/kuda check --target=browser view.kd
@@ -3360,7 +3360,11 @@ func main() {
 | `browser.Invoke(item, "close", ...)` | A call of a method that may be missing |
 | `browser.Try(run, recover)`, `browser.TryAsync(run, recover)`, `browser.Throw(error)` | `try`, `catch` and `throw` |
 
-[The language of the browser target](../../docs/WEB_AND_GFX3D.md#the-language-of-the-browser-target) lists the functions, and says how `defer`, `@embed_str` and exported constants work.
+[The language of the browser target](../../docs/WEB_AND_GFX3D.md#the-language-of-the-browser-target) lists the functions and describes `defer`, `@embed_str` and exported constants.
+
+Browser builds can [link a 3D scene or camera](../../docs/WEB_AND_GFX3D.md#link-a-3d-scene-or-camera) using `import std.scene`, `import std.scene3d` or `import std.camera`. The compiler includes the camera WebAssembly module automatically when the program uses `scene.show` or `camera.createCamera`. You only need to serve the emitted JavaScript module alongside your page.
+
+For a package, run `kuda build --target=browser -o view.mjs view`. Kuda reads the visible `.kd` files in `view` in filename order and skips `_test.kd` files. With a project named `app`, `import app.math` links the local `math` package. Only the entry package publishes ES exports. See [Build a browser package](../../docs/WEB_AND_GFX3D.md#build-a-browser-package) for a complete example.
 
 The output runs in strict mode and calls `main` when present. Use `import "./view.js" as view` for a local ES module and `@export("render")` on a function to publish it. A library with exports can omit `main`. Load an ES module with `<script type="module">`. See [the two-file example](../../docs/WEB_AND_GFX3D.md#import-and-export-es-modules).
 
@@ -3945,7 +3949,7 @@ A `*_test.kd` file can be a program of its own, with `pkg main` and a `main`:
 - A changed test that you do not name stops no build. `kuda lock --verify` and `kuda audit` report it.
 - `uses` in the lock leaves out the capabilities of the tests. The program itself can use only what `[capabilities]` in `kuda.toml` allows (`KD4202`).
 
-Some commands do not read the lock, for tests or for any other source: `check` of one file without a `main`, and a build of one file with `--target=wasm32`, `--target=browser` or `--target=gopkg`.
+A native `check` of one file without a `main` and a single-file build with `--target=wasm32` or `--target=gopkg` skip the lock. Browser builds check the lock for a directory or a file that imports local Kuda packages.
 
 A lock without `[package.tests]`, for example one from v0.20.0, stays valid, but a build that names a `*_test.kd` file stops with `KD5010` until you run `kuda lock`. The other way round does not work: if the lock has the table, `build`, `run`, `check` and `test` of v0.20.0 stop with `KD5010`.
 

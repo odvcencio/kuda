@@ -108,3 +108,31 @@ each enabled setting. Both `GpuSceneKernelWgsl` and
 `CpuReferenceTracePackedScene` sample a disk and aim rays at the
 focus plane. Reset the accumulation buffer and frame number after
 changing the lens or pose. These rays already include defocus.
+
+## Use the same camera from WebAssembly
+
+The [browser target](WEB_AND_GFX3D.md#link-a-3d-scene-or-camera) includes the camera automatically when you use `camera.createCamera` or `scene.show`. To use the bridge directly from a JavaScript host, build a separate WebAssembly file from the Kuda source root.
+
+```sh
+kuda build --target=wasm32 -o rig.wasm stdlib/browser/rig.kd
+```
+
+Each module instance owns one Y-up rig. Call `SetLens` with sensor width
+and focal length in millimetres, f-stop, focus in metres (0 for automatic),
+near and far distances in metres, and width divided by height. Call `Look`
+with eye XYZ, target XYZ and roll in radians. Both return 1 on success
+and 0 on invalid input.
+
+```js
+const { instance } = await WebAssembly.instantiateStreaming(fetch("rig.wasm"))
+const e = instance.exports
+if (!e.SetLens(36, 50, 2, 0, 0.1, 100, 16 / 9)) throw Error("invalid lens")
+if (!e.Look(0, 0, 5, 0, 0, 0, 0)) throw Error("invalid pose")
+const [offset, count] = e.CameraData()
+const values = new Float32Array(e.memory.buffer, offset, count)
+```
+
+The slice uses the same 34 floats as `camera.Write`. It borrows memory until
+the next setup or pose call. Copy it to retain the frame. A failed setup or
+pose returns an empty slice. `CameraValue(i)` reads a single float or returns
+zero for an invalid frame or index.

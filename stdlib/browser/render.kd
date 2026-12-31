@@ -1,0 +1,840 @@
+// Browser adapter for std.render. Pack the pose, then trace it over
+// multiple submissions. The live renderer owns the source textures.
+pkg render
+
+import (
+    std.render.kernel as kernel
+    std.scene3d
+    x.browser
+)
+
+@export("GpuSceneKernelWgsl")
+func GpuSceneKernelWgsl() -> str {
+    return kernel.source()
+}
+
+func check(ok: browser.Value, why: str) {
+    if !ok {
+        browser.Throw(browser.New(browser.Global().Error, why))
+    }
+}
+
+func number(v: f64, low: f64, high: f64) -> f64 {
+    check(browser.Global().Number.isFinite(v) && v >= low && v <= high, "Invalid trace parameter")
+    return v
+}
+
+func integer(v: f64, low: f64, high: f64) -> f64 {
+    check(browser.Global().Number.isInteger(v), "Expected an integer trace parameter")
+    return number(v, low, high)
+}
+
+// Compose a rigid or scaled pose with the mesh instance transform.
+func model(out: browser.Value, rows: browser.Value, k: f64, poses: browser.Value, j: f64) {
+    for col in 0..4 {
+        let base = k + col * 4
+        let x = rows[base]
+        let y = rows[base + 1]
+        let z = rows[base + 2]
+        for r in 0..3 {
+            let q = j + r
+            let t = if col == 3 {
+                poses[q + 12]
+            } else {
+                0
+            }
+            out[4 * col + r] = poses[q] * x + poses[q + 4] * y + poses[q + 8] * z + t
+        }
+    }
+}
+
+// Inverse transpose via the cofactor matrix. Normalize before storing so
+// the three normals have equal weight during barycentric interpolation.
+func transform(dst: browser.Value, a: browser.Value, src: browser.Value, surface: browser.Value) {
+    let m = browser.Global().Math
+    let r = a[5] * a[10] - a[6] * a[9]
+    let s = a[6] * a[8] - a[4] * a[10]
+    let t = a[4] * a[9] - a[5] * a[8]
+    let u = a[9] * a[2] - a[10] * a[1]
+    let v = a[10] * a[0] - a[8] * a[2]
+    let w = a[8] * a[1] - a[9] * a[0]
+    let l = a[1] * a[6] - a[2] * a[5]
+    let h = a[2] * a[4] - a[0] * a[6]
+    let b = a[0] * a[5] - a[1] * a[4]
+    let sign = m.sign(a[0] * r + a[1] * s + a[2] * t)
+    check(sign == 1 || sign == -1, "Cannot trace a singular instance")
+    for i in 0..(src.length / 8) {
+        let k = i * 8
+        let x = src[k]
+        let y = src[k + 1]
+        let z = src[k + 2]
+        dst[k] = a[0] * x + a[4] * y + a[8] * z + a[12]
+        dst[k + 1] = a[1] * x + a[5] * y + a[9] * z + a[13]
+        dst[k + 2] = a[2] * x + a[6] * y + a[10] * z + a[14]
+        let nx = src[k + 3]
+        let ny = src[k + 4]
+        let nz = src[k + 5]
+        let dx = nx * r + ny * u + nz * l
+        let dy = nx * s + ny * v + nz * h
+        let dz = nx * t + ny * w + nz * b
+        let inv = sign / m.sqrt(m.max(dx * dx + dy * dy + dz * dz, 0.00000000000000000000000000000001))
+        dst[k + 3] = dx * inv
+        dst[k + 4] = dy * inv
+        dst[k + 5] = dz * inv
+        dst[k + 6] = src[k + 6] * surface[1]
+        dst[k + 7] = src[k + 7] * surface[2]
+    }
+}
+
+// Stage triangle bounds for the tree. Keep the source indices so the
+// final packed buffers can be filled in leaf order without moving records.
+func stage(t: browser.Value, geo: browser.Value, mat: f64, layer: f64) {
+    let pos = t.vertices
+    let ix = geo.indices
+    let m = browser.Global().Math
+    for i in 0..(ix.length / 3) {
+        let a = ix[i * 3] * 8 + t.offset
+        let b = ix[i * 3 + 1] * 8 + t.offset
+        let c = ix[i * 3 + 2] * 8 + t.offset
+        let base = t.n * 6
+        let id = t.n * 5
+        t.index[id] = a
+        t.index[id + 1] = b
+        t.index[id + 2] = c
+        t.index[id + 3] = mat
+        t.index[id + 4] = layer
+        for k in 0..3 {
+            let x = pos[a + k]
+            let y = pos[b + k]
+            let z = pos[c + k]
+            t.bounds[base + k] = m.min(x, y, z)
+            t.bounds[base + k + 3] = m.max(x, y, z)
+        }
+        t.order[t.n] = t.n
+        t.n += 1
+    }
+}
+
+func emitLeaf(t: browser.Value, start: f64, end: f64) {
+    let p = t.vertices
+    let tri = t.tris
+    let attr = t.attrs
+    for i in start..end {
+        let q = t.order[i] * 5
+        let a = t.index[q]
+        let b = t.index[q + 1]
+        let c = t.index[q + 2]
+        let mat = t.index[q + 3]
+        let k = i * 12
+        let d = i * 16
+        for j in 0..3 {
+            tri[k + j] = p[a + j]
+            tri[k + j + 4] = p[b + j] - p[a + j]
+            tri[k + j + 8] = p[c + j] - p[a + j]
+            attr[d + j] = p[a + j + 3]
+            attr[d + j + 4] = p[b + j + 3]
+            attr[d + j + 8] = p[c + j + 3]
+        }
+        t.triIDs[k + 3] = mat
+        t.triIDs[k + 7] = mat
+        t.triIDs[k + 11] = if t.mats[mat * 20 + 15] > 0 {
+            3
+        } else {
+            1
+        }
+        attr[d + 3] = t.index[q + 4]
+        attr[d + 7] = p[a + 6]
+        attr[d + 11] = p[a + 7]
+        attr[d + 12] = p[b + 6]
+        attr[d + 13] = p[b + 7]
+        attr[d + 14] = p[c + 6]
+        attr[d + 15] = p[c + 7]
+    }
+}
+
+// Split the longest centroid axis into eight bins. Minimize the
+// child surface area times its population, then partition only IDs.
+func enclose(a: browser.Value, i: f64, b: browser.Value, j: f64) {
+    let m = browser.Global().Math
+    for k in 0..3 {
+        a[i + k] = m.min(a[i + k], b[j + k])
+        a[i + k + 3] = m.max(a[i + k + 3], b[j + k + 3])
+    }
+}
+
+func empty(b: browser.Value, j: f64) {
+    for i in 0..3 {
+        b[j + i] = browser.Global().Infinity
+        b[j + i + 3] = -browser.Global().Infinity
+    }
+}
+
+func cost(box: browser.Value, n: f64) -> f64 {
+    let w = box[3] - box[0]
+    let h = box[4] - box[1]
+    let d = box[5] - box[2]
+    return n * (w * h + d * (w + h))
+}
+
+func split(t: browser.Value, start: f64, end: f64, axis: f64, lo: f64, span: f64) -> f64 {
+    let bins = t.bins
+    let box = t.scratch
+    let bounds = t.bounds
+    let ids = t.order
+    let m = browser.Global().Math
+    let inv = 8 / span
+    for i in 0..8 {
+        empty(bins, i * 8)
+        bins[i * 8 + 6] = 0
+    }
+    for i in start..end {
+        let offset = ids[i] * 6
+        let c = offset + axis
+        let bin = m.min(7, m.floor((bounds[c] + bounds[c + 3] - lo) * inv))
+        bins[bin * 8 + 6] += 1
+        enclose(bins, bin * 8, bounds, offset)
+    }
+    empty(box, 0)
+    var n = 0
+    for i in 0..7 {
+        let p = i * 8
+        n += bins[p + 6]
+        enclose(box, 0, bins, p)
+        bins[p + 7] = cost(box, n)
+    }
+    empty(box, 0)
+    n = 0
+    var best = browser.Global().Infinity
+    var threshold = 0
+    for i in 0..7 {
+        let p = (7 - i) * 8
+        n += bins[p + 6]
+        enclose(box, 0, bins, p)
+        let price = cost(box, n) + bins[p - 1]
+        if n > 0 && n < end - start && price < best {
+            best = price
+            threshold = lo + (7 - i) / inv
+        }
+    }
+    var left = start
+    for i in start..end {
+        let p = ids[i] * 6 + axis
+        if bounds[p] + bounds[p + 3] < threshold {
+            let id = ids[left]
+            ids[left] = ids[i]
+            ids[i] = id
+            left += 1
+        }
+    }
+    return left
+}
+
+func tree(t: browser.Value, start: f64, end: f64, depth: f64) -> f64 {
+    let m = browser.Global().Math
+    let node = t.nodes
+    let k = node * 8
+    t.nodes += 1
+    t.depth = m.max(depth, t.depth)
+    let box = t.box
+    let center = t.center
+    let bounds = t.bounds
+    empty(box, 0)
+    empty(center, 0)
+    for i in start..end {
+        let p = t.order[i] * 6
+        for j in 0..3 {
+            let a = bounds[p + j]
+            let b = bounds[p + j + 3]
+            box[j] = m.min(box[j], a)
+            box[j + 3] = m.max(box[j + 3], b)
+            center[j] = m.min(center[j], a + b)
+            center[j + 3] = m.max(center[j + 3], a + b)
+        }
+    }
+    for i in 0..3 {
+        t.bvh[k + i] = box[i]
+        t.bvh[k + i + 4] = box[i + 3]
+    }
+    if end - start <= 4 || depth == 28 {
+        t.refs[k + 3] = start
+        t.refs[k + 7] = 2147483648 + (end - start)
+        emitLeaf(t, start, end)
+        return node
+    }
+    var axis = 0
+    for i in 1..3 {
+        if center[i + 3] - center[i] > center[axis + 3] - center[axis] {
+            axis = i
+        }
+    }
+    let span = center[axis + 3] - center[axis]
+    var mid = start
+    if span > 0 {
+        mid = split(t, start, end, axis, center[axis], span)
+    }
+    if mid == start || mid == end {
+        mid = m.floor((start + end) * 0.5)
+    }
+    t.refs[k + 3] = tree(t, start, mid, depth + 1)
+    t.refs[k + 7] = tree(t, mid, end, depth + 1)
+    return node
+}
+
+// All arrays describe a single world-space snapshot of the raster scene.
+// choose(mesh, row, joint, model) can exclude an instance with false or
+// select its low-detail geometry with "low". The model array is borrowed.
+@export("pack")
+func pack(config: browser.Value, poses: browser.Value, options: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let o = options ?? browser.Object.{  }
+    let max = integer(o.limit ?? 524288, 1, 1048576)
+    let a = browser.New(env.Float64Array, 16)
+    let instances = []
+    var count = 0
+    var total = 0
+    check(poses.constructor == env.Float32Array && poses.length % 16 == 0 && poses.length >= 16 && poses.every(env.Number.isFinite), "Expected finite joint matrices")
+    for item in config.meshes {
+        let rows = item.rows
+        check(rows.constructor == env.Float32Array && rows.length % 20 == 0 && rows.every(env.Number.isFinite), "Expected finite instance rows")
+        check(item.surface.length == 4 && item.surface.every(env.Number.isFinite), "Expected material layer, tiling and emission")
+        integer(item.surface[0], 0, config.layers - 1)
+        for geo in [item, item.lod] {
+            if geo {
+                let v = geo.vertices
+                let idx = geo.indices
+                check(v.constructor == env.Float32Array && v.length % 8 == 0 && v.every(env.Number.isFinite), "Expected position, normal and texture coordinates")
+                check((idx.constructor == env.Uint32Array || idx.constructor == env.Uint16Array) && idx.length % 3 == 0 && idx.length > 0 && idx.every(|k: f64| k < v.length / 8), "Expected valid triangle indices")
+            }
+        }
+        for i in 0..(rows.length / 20) {
+            let joint = if item.joints {
+                integer(item.joints[i], 0, poses.length / 16 - 1)
+            } else {
+                0
+            }
+            model(a, rows, i * 20, poses, joint * 16)
+            let use = if o.choose {
+                o.choose(item, i, joint, a)
+            } else {
+                true
+            }
+            if use == false {
+                continue
+            }
+            let detail = if use == "low" && item.lod {
+                item.lod
+            } else {
+                item
+            }
+            count += detail.indices.length / 3
+            total += detail.vertices.length
+            check(count <= max && total <= 25165824, "Trace limit exceeded. Reduce the scene or select a lower mesh detail")
+            instances.push(browser.Object.{ shape: detail, material: item, row: i * 20, joint: joint })
+        }
+    }
+    check(count > 0, "No triangles to trace")
+    let t = browser.Object.{ n: 0, nodes: 0, offset: 0, depth: 0 }
+    t.vertices = browser.New(env.Float32Array, total)
+    t.order = browser.New(env.Uint32Array, count)
+    t.index = browser.New(env.Uint32Array, count * 5)
+    t.bounds = browser.New(env.Float32Array, count * 6)
+    t.box = browser.New(env.Float64Array, 6)
+    t.center = browser.New(env.Float64Array, 6)
+    t.scratch = browser.New(env.Float64Array, 6)
+    t.bins = browser.New(env.Float64Array, 64)
+    t.bvh = browser.New(env.Float32Array, count * 16)
+    t.refs = browser.New(env.Uint32Array, t.bvh.buffer)
+    t.tris = browser.New(env.Float32Array, count * 12)
+    t.triIDs = browser.New(env.Uint32Array, t.tris.buffer)
+    t.attrs = browser.New(env.Float32Array, count * 16)
+    t.mats = browser.New(env.Float32Array, instances.length * 20)
+    for i in 0..instances.length {
+        let item = instances[i]
+        let mat = item.material
+        let geo = item.shape
+        let k = item.row + 16
+        let color = mat.rows
+        let gloss = env.Math.min(1, env.Math.max(0, color[k + 3]))
+        let emit = env.Math.max(0, mat.surface[3])
+        t.mats.set([color[k], color[k + 1], color[k + 2], 0, 1, 1, 1, 1 - 0.48 * gloss, 1, 1, 1, 1.5, color[k], color[k + 1], color[k + 2], emit, 0.35 * gloss, 0.18, 0, 0], i * 20)
+        model(a, mat.rows, item.row, poses, item.joint * 16)
+        transform(t.vertices.subarray(t.offset), a, geo.vertices, mat.surface)
+        stage(t, geo, i, mat.surface[0])
+        t.offset += geo.vertices.length
+    }
+    check(t.vertices.every(env.Number.isFinite) && t.mats.every(env.Number.isFinite), "Nonfinite transformed geometry")
+    tree(t, 0, count, 0)
+    return browser.Object.{ nodes: t.bvh.subarray(0, t.nodes * 8), triangles: t.tris, attributes: t.attrs, materials: t.mats, depth: t.depth, count: t.n }
+}
+
+// The packed kernel ends with a default, untextured surface. Preserve
+// the complete sampling and transport loop, changing only this extension.
+@export("mappedShader")
+func mappedShader() -> str {
+    let base = kernel.source()
+    let hook = base.indexOf("// Default packed surface")
+    check(hook > 0, "Missing packed surface interface")
+    return base.slice(0, hook) + mapShader()
+}
+
+func mapShader() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "// Four more resources add smooth normals and the renderer's material\n"
+    code += "// textures without changing the node, triangle or material strides.\n"
+    code += "struct Detail " + open + "\n"
+    code += "    a: vec3f, layer: f32,\n"
+    code += "    b: vec3f, u: f32,\n"
+    code += "    c: vec3f, v: f32,\n"
+    code += "    uv: vec4f,\n"
+    code += "}\n"
+    code += "@group(0) @binding(7) var<storage,read> details: array<Detail>;\n"
+    code += "@group(0) @binding(8) var albedo: texture_2d_array<f32>;\n"
+    code += "@group(0) @binding(9) var surface_map: texture_2d_array<f32>;\n"
+    code += "@group(0) @binding(10) var repeat_uv: sampler;\n"
+    code += "override shift_x: f32 = 0.0;\n"
+    code += "override shift_y: f32 = 0.0;\n"
+    code += "override sample_limit: f32 = 0.0;\n"
+    code += "override has_detail: bool = true;\n"
+    code += "fn optical_shift() -> vec2f " + open + "\n"
+    code += "    return vec2f(shift_x,shift_y);\n"
+    code += "}\n"
+    code += "fn evaluate_surface(hit: HitInfo, base: GpuMat, ray: vec3f, bounce: u32) -> GpuSurface " + open + "\n"
+    code += "    let d = details[hit.tri_idx];\n"
+    code += "    let tri = triangles[hit.tri_idx];\n"
+    code += "    let a = vec2f(d.u, d.v);\n"
+    code += "    let s = d.uv.xy-a;\n"
+    code += "    let t = d.uv.zw-a;\n"
+    code += "    let uv = a+hit.u*s+hit.v*t;\n"
+    code += "    let level = select(0.0,1.3,bounce>0u);\n"
+    code += "    let base_tex = textureSampleLevel(albedo,repeat_uv,uv,i32(d.layer),level).rgb;\n"
+    code += "    var surface_tex = vec4f(128.0/255.0,128.0/255.0,0.82,0.0);\n"
+    code += "    if (has_detail) " + open + "\n"
+    code += "        surface_tex = textureSampleLevel(surface_map,repeat_uv,uv,i32(d.layer),level);\n"
+    code += "    }\n"
+    code += "    var mat = base;\n"
+    code += "    mat.base_color_metallic = vec4f(base.base_color_metallic.rgb * base_tex, surface_tex.a);\n"
+    code += "    let rough = clamp(surface_tex.b*base.specular_color_roughness.w,0.055,1.0);\n"
+    code += "    mat.specular_color_roughness = vec4f(base.specular_color_roughness.rgb,rough);\n"
+    code += "    mat.emission_color_lum = base.emission_color_lum * vec4f(base_tex,1);\n"
+    code += "    var normal = d.a*(1.0-hit.u-hit.v)+d.b*hit.u+d.c*hit.v;\n"
+    code += "    if (dot(normal,normal)<1e-12) " + open + "\n"
+    code += "        normal = hit.normal;\n"
+    code += "    }\n"
+    code += "    normal = normalize(normal);\n"
+    code += "    let det = s.x*t.y-s.y*t.x;\n"
+    code += "    let tu = (tri.e1*t.y-tri.e2*s.y)*sign(det);\n"
+    code += "    let tv = (tri.e2*s.x-tri.e1*t.x)*sign(det);\n"
+    code += "    let tx = tu-dot(tu,normal)*normal;\n"
+    code += "    if (abs(det)>1e-10 && dot(tx,tx)>1e-15) " + open + "\n"
+    code += "        let tangent = normalize(tx);\n"
+    code += "        let b = cross(normal,tangent);\n"
+    code += "        let bitangent = b*sign(dot(b,tv));\n"
+    code += "        let xy = (surface_tex.rg*255.0-128.0)/127.0;\n"
+    code += "        normal = normalize(tangent*xy.x + bitangent*xy.y + normal*sqrt(max(0.001,1.0-dot(xy,xy))));\n"
+    code += "    }\n"
+    code += "    normal = select(-normal,normal,dot(hit.normal,normal)>=0.0);\n"
+    code += "    return GpuSurface(mat,select(hit.normal,normal,dot(-ray,normal)>0.0001));\n"
+    code += "}\n"
+    code += "fn finish_sample(rad: vec3f) -> vec3f " + open + "\n"
+    code += "    let peak = max(rad.r,max(rad.g,rad.b));\n"
+    code += "    if (sample_limit>0.0 && peak>sample_limit) " + open + "\n"
+    code += "        return rad*(sample_limit/peak);\n"
+    code += "    }\n"
+    code += "    return rad;\n"
+    code += "}\n"
+    return code
+}
+
+@export("printShader")
+func printShader() -> str {
+    return scene3d.displayShader() + outputShader()
+}
+
+func outputShader() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "struct Output " + open + "\n"
+    code += "    size:vec2u,\n"
+    code += "    exposure:f32,\n"
+    code += "    denoise:f32,\n"
+    code += "    bloom:f32,\n"
+    code += "    vignette:f32,\n"
+    code += "    saturation:f32,\n"
+    code += "    grain:f32,\n"
+    code += "}\n"
+    code += "@group(0) @binding(0) var<storage,read> pixels:array<vec4f>;\n"
+    code += "@group(0) @binding(1) var<uniform> look:Output;\n"
+    code += "@vertex fn vs(@builtin(vertex_index) i:u32) -> @builtin(position) vec4f " + open + "\n"
+    code += "    return vec4f(vec2f(f32(i&1u),f32(i>>1u))*4.0-1.0,0,1);\n"
+    code += "}\n"
+    code += "fn lookup(q:vec2i) -> vec3f " + open + "\n"
+    code += "    let p = vec2u(clamp(q,vec2i(0),vec2i(look.size)-1));\n"
+    code += "    return pixels[p.y*look.size.x+p.x].rgb*look.exposure;\n"
+    code += "}\n"
+    code += "// A display-only range filter. Further samples always integrate raw HDR.\n"
+    code += "fn filter_light(p:vec2i, c:vec3f) -> vec3f " + open + "\n"
+    code += "    if (look.denoise<=0.0) " + open + " return c; }\n"
+    code += "    let mean = c/(1.0+luminance(c));\n"
+    code += "    var total = 1.0;\n"
+    code += "    var sum = c;\n"
+    code += "    for (var j=-2;j<=2;j++) " + open + "\n"
+    code += "        for (var i=-2;i<=2;i++) " + open + "\n"
+    code += "            if (i==0 && j==0) " + open + " continue; }\n"
+    code += "            let q = lookup(p+vec2i(i,j));\n"
+    code += "            let delta = mean-q/(1.0+luminance(q));\n"
+    code += "            let weight = exp(-0.25*f32(i*i+j*j)-dot(delta,delta)/look.denoise);\n"
+    code += "            total += weight;\n"
+    code += "            sum += q*weight;\n"
+    code += "        }\n"
+    code += "    }\n"
+    code += "    return sum/total;\n"
+    code += "}\n"
+    code += "@fragment fn fs(@builtin(position) pos:vec4f) -> @location(0) vec4f " + open + "\n"
+    code += "    let p = vec2i(pos.xy);\n"
+    code += "    let uv = pos.xy/vec2f(look.size);\n"
+    code += "    var c = filter_light(p,lookup(p));\n"
+    code += "    if (look.bloom>0.0) " + open + "\n"
+    code += "        var halo = vec3f(0);\n"
+    code += "        for (var i=0u;i<16u;i++) " + open + "\n"
+    code += "            let angle = f32(i)*2.399963;\n"
+    code += "            let r = 1.0+f32(i*i)*0.166*f32(look.size.x)/1920.0;\n"
+    code += "            let q = lookup(p+vec2i(r*vec2f(sin(angle),cos(angle))));\n"
+    code += "            halo += q*smoothstep(0.8,2.8,luminance(q));\n"
+    code += "        }\n"
+    code += "        c += halo*(look.bloom/16.0);\n"
+    code += "    }\n"
+    code += "    let k = 1.0-look.vignette*smoothstep(0.04,0.68,dot(uv-0.5,uv-0.5));\n"
+    code += "    let print = signal(filmCurve(c*k,look.saturation));\n"
+    code += "    return vec4f(print+(noisePixel(pos.xy)-0.5)*look.grain,1);\n"
+    code += "}\n"
+    return code
+}
+
+// Area lights are specified by their centre and two full edge vectors.
+// The packed ABI stores the corner, area and unnormalised edge vectors.
+func triple(dst: browser.Value, k: f64, value: browser.Value, lo: f64) {
+    check(value && value.length == 3, "Expected a three-component vector")
+    for i in 0..3 {
+        dst[k + i] = number(value[i], lo, 100000000)
+    }
+}
+
+// Match the studio sun with a distant light in the packed light format.
+// The square subtends the same small solid angle as the solar disc.
+// Its outward normal faces the subject. A zero radius uses a point.
+func studioSun(world: browser.Value) -> browser.Value {
+    let f = world.frame
+    let env = world.renderer.lightValues
+    if !f || !env || !world.center || !world.radius || f[51] <= 0 {
+        return null
+    }
+    let m = browser.Global().Math
+    let distance = m.max(1, world.radius) * 256
+    let angle = m.PI * env[11]
+    let span = distance * m.sqrt(angle)
+    let area = span * span
+    let power = if area > 0.000001 {
+        f[51] / angle
+    } else {
+        f[51] * distance * distance
+    }
+    let a = browser.New(browser.Global().Float32Array, 16)
+    a[3] = 1
+    if area > 0.000001 {
+        a[3] = 0
+        a[7] = area
+        // Remove the orthographic scale from the shadow camera axes.
+        let u = -span / m.hypot(f[32], f[36], f[40])
+        let v = span / m.hypot(f[33], f[37], f[41])
+        for i in 0..3 {
+            a[4 + i] = f[32 + i * 4] * u
+            a[8 + i] = f[33 + i * 4] * v
+        }
+    }
+    for i in 0..3 {
+        a[i] = world.center[i] + f[48 + i] * distance - 0.5 * (a[4 + i] + a[8 + i])
+        a[12 + i] = power * env[8 + i]
+    }
+    check(a.every(browser.Global().Number.isFinite), "Invalid studio sun")
+    return a
+}
+
+func lighting(state: browser.Value, selected: browser.Value, sun: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let source = state.lights
+    let count = if selected {
+        integer(selected.length, 0, 256)
+    } else {
+        source.length / 8
+    }
+    let total = count + (if sun {
+        1
+    } else {
+        0
+    }
+    )
+    let a = browser.New(env.Float32Array, 16 * env.Math.max(1, total))
+    if sun {
+        a.set(sun, 16 * count)
+    }
+    for i in 0..count {
+        let k = 16 * i
+        a[k + 3] = 1
+        if !selected {
+            let j = i * 8
+            triple(a, k, source.subarray(j, j + 3), -100000000)
+            triple(a, k + 12, source.subarray(j + 4, j + 7), 0)
+            continue
+        }
+        let lamp = selected[i]
+        triple(a, k, lamp.position, -100000000)
+        triple(a, k + 12, lamp.color, 0)
+        if lamp.u || lamp.v {
+            let u = lamp.u
+            let v = lamp.v
+            triple(a, k + 4, u, -100000000)
+            triple(a, k + 8, v, -100000000)
+            let area = env.Math.hypot(u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+            a[k + 7] = number(area, 0.000001, 100000000)
+            a[k + 3] = if lamp.twoSided {
+                2
+            } else {
+                0
+            }
+            for j in 0..3 {
+                a[k + j] -= 0.5 * (u[j] + v[j])
+            }
+        }
+    }
+    return browser.Object.{ data: a, count: total }
+}
+
+// The camera is copied synchronously with the request. The two matrices
+// use the same convention as std.camera.ray, including roll and lens shift.
+func metadata(r: browser.Value, c: browser.Value, o: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let f = browser.New(env.Float32Array, 32)
+    let u = browser.New(env.Uint32Array, f.buffer)
+    let a = c.matrix
+    check(a && a.length >= 32 && a[21] > 0 && a[16] > 0, "Apply a perspective camera before tracing")
+    triple(f, 0, c.eye, -100000000)
+    f[3] = 1 / a[21]
+    triple(f, 4, [-a[2], -a[6], -a[10]], -1.001)
+    f[7] = a[21] / a[16]
+    triple(f, 8, [a[0], a[4], a[8]], -1.001)
+    triple(f, 12, [a[1], a[5], a[9]], -1.001)
+    u[11] = r.width
+    u[15] = r.height
+    u[16] = 1
+    u[17] = integer(o.bounces ?? 2, 0, 16)
+    u[19] = integer(o.seed ?? 7421, 0, 4294967295)
+    triple(f, 24, o.sky ?? [0.12, 0.17, 0.28], 0)
+    f[30] = number(o.aperture ?? (0.001 * c.lens / c.stop), 0, 10000)
+    f[31] = number(o.focus ?? c.distance, 0, 100000000)
+    check(env.Number.isFinite(f[3]) && env.Number.isFinite(f[7]) && f[7] > 0, "Invalid projection")
+    let shiftX = number(-a[24], -128, 128)
+    let shiftY = number(-a[25], -128, 128)
+    let constants = browser.Object.{ shift_x: shiftX, shift_y: shiftY, has_detail: r.pbr, sample_limit: number(o.clamp ?? 0, 0, 1000000) }
+    return browser.Object.{ values: f, words: u, constants: constants }
+}
+
+func printSettings(r: browser.Value, o: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let f = browser.New(env.Float32Array, 8)
+    let u = browser.New(env.Uint32Array, f.buffer)
+    u[0] = r.width
+    u[1] = r.height
+    f[2] = env.Math.pow(2, number(o.exposure ?? 0, -16, 16))
+    f[3] = number(o.denoise ?? 0.05, 0, 1)
+    f[4] = number(o.bloom ?? 0.13, 0, 4)
+    f[5] = number(o.vignette ?? 0.28, 0, 1)
+    f[6] = number(o.saturation ?? 1, 0, 2)
+    f[7] = number(o.grain ?? 0.003, 0, 0.2)
+    return f
+}
+
+// Capture buffers live for one exposure. The live material maps, sampler,
+// context and device remain owned by the source scene.
+func allocate(t: browser.Value, size: f64, usage: f64, mapped: bool) -> browser.Value {
+    let d = t.device
+    check(size > 0 && size <= d.limits.maxStorageBufferBindingSize && size <= d.limits.maxBufferSize, "Trace buffer exceeds device capacity")
+    let b = d.createBuffer(browser.Object.{ size: size, usage: usage, mappedAtCreation: mapped })
+    t.buffers.push(b)
+    return b
+}
+
+func upload(t: browser.Value, data: browser.Value, usage: f64) -> browser.Value {
+    let b = allocate(t, data.byteLength, usage, true)
+    let bytes = browser.Global().Uint8Array
+    let src = browser.New(bytes, data.buffer, data.byteOffset, data.byteLength)
+    browser.New(bytes, b.getMappedRange()).set(src)
+    b.unmap()
+    return b
+}
+
+func binding(index: f64, buf: browser.Value) -> browser.Value {
+    return browser.Object.{ binding: index, resource: browser.Object.{ buffer: buf } }
+}
+
+func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, packed: browser.Value) {
+    let r = t.renderer
+    let d = t.device
+    let env = browser.Global()
+    let flags = env.GPUBufferUsage
+    let lamps = lighting(state, t.options.lights, t.sun)
+    let f = meta.words
+    f[20] = packed.nodes.length / 8
+    f[21] = packed.count
+    f[22] = packed.materials.length / 20
+    f[23] = lamps.count
+    let sky = t.options.environment
+    var background = browser.New(env.Float32Array, 3)
+    if sky {
+        f[27] = integer(sky.width, 1, 8192)
+        f[28] = integer(sky.height, 1, 8192)
+        f[29] = 1
+        background = sky.pixels
+        check(background.constructor == env.Float32Array && background.length == f[27] * f[28] * 3 && background.every(env.Number.isFinite), "Expected finite linear RGB environment")
+    }
+    let storage = flags.STORAGE
+    t.uniform = upload(t, f, flags.UNIFORM + flags.COPY_DST)
+    let entries = [binding(0, t.uniform)]
+    for data in [packed.nodes, packed.triangles, packed.materials, lamps.data, background] {
+        entries.push(binding(entries.length, upload(t, data, storage)))
+    }
+    t.image = allocate(t, 16 * r.width * r.height, storage, false)
+    entries.push(binding(6, t.image))
+    if t.mapped {
+        entries.push(binding(7, upload(t, packed.attributes, storage)))
+        entries.push(browser.Object.{ binding: 8, resource: r.albedo })
+        entries.push(browser.Object.{ binding: 9, resource: r.materials ?? r.albedo })
+        entries.push(browser.Object.{ binding: 10, resource: r.filter })
+    }
+    t.traceBindings = d.createBindGroup(browser.Object.{ layout: t.trace.getBindGroupLayout(0), entries: entries })
+    let output = [binding(0, t.image), binding(1, upload(t, t.settings, flags.UNIFORM))]
+    t.displayBindings = d.createBindGroup(browser.Object.{ layout: t.print.getBindGroupLayout(0), entries: output })
+}
+
+func printFrame(t: browser.Value, enc: browser.Value) {
+    let r = t.renderer
+    let texture = t.options.target ?? r.context.getCurrentTexture()
+    check(texture.width == r.width && texture.height == r.height && texture.format == r.format, "Capture target must match the live frame")
+    let color = browser.Object.{ view: texture.createView(), loadOp: "clear", storeOp: "store" }
+    let pass = enc.beginRenderPass(browser.Object.{ colorAttachments: [color] })
+    pass.setPipeline(t.print)
+    pass.setBindGroup(0, t.displayBindings)
+    pass.draw(3)
+    pass.end()
+}
+
+func cancelled(t: browser.Value) -> bool {
+    let signal = t.options.signal
+    return t.renderer.closed || (signal && signal.aborted) || false
+}
+
+func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let clock = env.performance
+    let r = t.renderer
+    let d = t.device
+    let o = t.options
+    let info = browser.Object.{ samples: 0, cancelled: false, total: t.samples, elapsedMs: 0 }
+    if cancelled(t) {
+        info.cancelled = true
+        return info
+    }
+    let module = d.createShaderModule(browser.Object.{ code: if t.mapped {
+        mappedShader()
+    } else {
+        GpuSceneKernelWgsl()
+    }
+    })
+    let compute = browser.Object.{ module: module, entryPoint: "main" }
+    if t.mapped {
+        compute.constants = meta.constants
+    }
+    let display = d.createShaderModule(browser.Object.{ code: printShader() })
+    let vertex = browser.Object.{ module: display, entryPoint: "vs" }
+    let fragment = browser.Object.{ module: display, entryPoint: "fs", targets: [browser.Object.{ format: r.format }] }
+    let start = clock.now()
+    let packed = pack(t.config, state.poses, o)
+    info.packMs = clock.now() - start
+    info.triangles = packed.count
+    info.nodes = packed.nodes.length / 8
+    info.depth = packed.depth
+    let pipes = browser.Await(env.Promise.all([d.createComputePipelineAsync(browser.Object.{ layout: "auto", compute: compute }), d.createRenderPipelineAsync(browser.Object.{ layout: "auto", vertex: vertex, fragment: fragment })]))
+    t.trace = pipes[0]
+    t.print = pipes[1]
+    if cancelled(t) {
+        info.cancelled = true
+        return info
+    }
+    bindTrace(t, meta, state, packed)
+    let frame = meta.words.subarray(18, 19)
+    let w = env.Math.ceil(r.width / 8)
+    let h = env.Math.ceil(r.height / 8)
+    // Update one word per sample. Only a completed sample is displayed
+    // and no display filter ever feeds back into the HDR accumulation.
+    for i in 0..t.samples {
+        if cancelled(t) {
+            info.cancelled = true
+            break
+        }
+        frame[0] = i
+        d.queue.writeBuffer(t.uniform, 72, frame)
+        let enc = d.createCommandEncoder()
+        let pass = enc.beginComputePass()
+        pass.setPipeline(t.trace)
+        pass.setBindGroup(0, t.traceBindings)
+        pass.dispatchWorkgroups(w, h)
+        pass.end()
+        let show = i == 0 || i + 1 == t.samples || (i + 1) % t.interval == 0
+        if show {
+            printFrame(t, enc)
+        }
+        d.queue.submit([enc.finish()])
+        browser.Await(d.queue.onSubmittedWorkDone())
+        info.samples = i + 1
+        info.elapsedMs = clock.now() - t.start
+        if show && o.progress && !cancelled(t) {
+            o.progress(info.samples, t.samples)
+        }
+    }
+    return info
+}
+
+@export("capture")
+func capture(world: browser.Value, options: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let o = options ?? browser.Object.{  }
+    let r = world.renderer
+    check(r && r.drawn && !r.closed, "Draw a scene before tracing")
+    check(!r.tracing, "A capture is already in progress")
+    check(world.camera && world.config, "Expected a scene with camera and mesh data")
+    let meta = metadata(r, world.camera, o)
+    let t = browser.Object.{ device: r.device, config: world.config, renderer: r, options: o, buffers: [], start: env.performance.now() }
+    if !o.lights {
+        t.sun = studioSun(world)
+    }
+    t.mapped = o.textured ?? true
+    t.settings = printSettings(r, o)
+    t.samples = integer(o.samples ?? 32, 1, 4096)
+    t.interval = integer(o.interval ?? 4, 1, 4096)
+    if !t.mapped {
+        check(meta.constants.shift_x == 0 && meta.constants.shift_y == 0, "Lens shift requires the textured kernel")
+    }
+    r.tracing = true
+    let operation = browser.TryAsync(|unused: browser.Value| {
+        let state = browser.Await(scene3d.snapshot(r))
+        return browser.Await(integrate(t, meta, state))
+    }, |error: browser.Value| {
+        browser.Throw(error)
+    })
+    return operation.finally(|| {
+        r.tracing = false
+        for b in t.buffers {
+            b.destroy()
+        }
+    })
+}

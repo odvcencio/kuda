@@ -1,0 +1,390 @@
+// Browser adapter for std.camera. A camera owns its state and the caller
+// owns the scene clock. Units are metres, millimetres, stops and radians.
+pkg camera
+
+import x.browser
+
+// A direct build of this adapter loads a sibling rig. When linked as
+// std.camera, the browser compiler supplies the same rig as Wasm bytes.
+const defaultRig: browser.Value = "rig.wasm"
+
+func checkCamera(ok: browser.Value, message: str) {
+    if !ok {
+        browser.Throw(browser.New(browser.Global().Error, message))
+    }
+}
+
+func viewOptions(o: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let c = browser.Object.{  }
+    c.eye = env.Array.from(o.eye ?? [2.7, 1.85, 4.25])
+    c.target = env.Array.from(o.target ?? [0, 0, 0])
+    c.aspect = o.aspect ?? (16 / 9)
+    c.sensor = o.sensor ?? 36
+    c.lens = o.lens ?? 35
+    c.stop = o.stop ?? 4
+    c.focus = o.focus ?? 0
+    c.near = o.near ?? 0.05
+    c.far = o.far ?? 500
+    c.roll = o.roll ?? 0
+    c.shiftX = o.shiftX ?? 0
+    c.shiftY = o.shiftY ?? 0
+    c.exposure = o.exposure ?? 0
+    return c
+}
+
+// Use a URL, WebAssembly.Module, byte view, or an existing instance's
+// exports. There is no server callback or per-frame allocation in resolve.
+@export("createCamera")
+func createCamera(options: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let o = options ?? browser.Object.{  }
+    let c = viewOptions(o)
+    let wasm = env.WebAssembly
+    var src = o.source ?? defaultRig
+    if browser.Type(src) == "string" {
+        let reply = browser.Await(env.fetch(src))
+        checkCamera(reply.ok, "Cannot load the camera module")
+        src = browser.Await(reply.arrayBuffer())
+    }
+    if src.SetLens {
+        c.rig = src
+    } else {
+        var unit = src
+        if env.ArrayBuffer.isView(src) || src.constructor == env.ArrayBuffer {
+            unit = browser.Await(wasm.compile(src))
+        }
+        let instance = browser.Await(wasm.instantiate(unit, browser.Object.{  }))
+        c.rig = instance.exports
+    }
+    checkCamera(c.rig && c.rig.SetLens && c.rig.Look && c.rig.CameraData && c.rig.memory, "Expected a std.camera module")
+    c.matrix = browser.New(env.Float32Array, 34)
+    c.matrices = c.matrix.subarray(0, 32)
+    resolveCamera(c)
+    return c
+}
+
+func resolveCamera(c: browser.Value) {
+    let r = c.rig
+    checkCamera(r.SetLens(c.sensor, c.lens, c.stop, c.focus, c.near, c.far, c.aspect) == 1, "Invalid camera lens")
+    let p = c.eye
+    let at = c.target
+    checkCamera(r.Look(p[0], p[1], p[2], at[0], at[1], at[2], c.roll) == 1, "Cannot frame the camera target")
+    if !c.data || c.data.buffer != r.memory.buffer {
+        let address = r.CameraData()
+        checkCamera(address[1] == 34 && address[0] % 4 == 0, "Invalid std.camera layout")
+        c.data = browser.New(browser.Global().Float32Array, r.memory.buffer, address[0], 34)
+    }
+    c.matrix.set(c.data)
+    c.matrix[24] = -c.shiftX
+    c.matrix[25] = -c.shiftY
+    let num = browser.Global().Number
+    checkCamera(num.isFinite(c.matrix[24]) && num.isFinite(c.matrix[25]), "Invalid lens shift")
+    c.distance = c.data[32]
+    c.coc = c.data[33]
+}
+
+// Update only the camera portion of a scene3d frame. The other uniforms
+// (sun, light projection, fog, time, depth grid) remain caller-controlled.
+@export("applyCamera")
+func applyCamera(c: browser.Value, frame: browser.Value) {
+    checkCamera(frame.constructor == browser.Global().Float32Array && frame.length == 68, "Expected a 68-float scene frame")
+    resolveCamera(c)
+    frame.set(c.matrices)
+    for i in 0..3 {
+        frame[52 + i] = c.eye[i]
+    }
+}
+
+func targetDistance(c: browser.Value) -> f64 {
+    let p = c.eye
+    let t = c.target
+    return browser.Global().Math.hypot(p[0] - t[0], p[1] - t[1], p[2] - t[2])
+}
+
+@export("orbit")
+func orbit(c: browser.Value, azimuth: f64, elevation: f64, zoom: f64) {
+    let env = browser.Global()
+    let m = env.Math
+    let p = c.eye
+    let t = c.target
+    checkCamera(env.Number.isFinite(zoom) && zoom > 0 && env.Number.isFinite(azimuth) && env.Number.isFinite(elevation), "Invalid camera orbit")
+    let dx = p[0] - t[0]
+    let dz = p[2] - t[2]
+    let a = m.atan2(dx, dz) + azimuth
+    let e = m.max(-1.56, m.min(1.56, m.atan2(p[1] - t[1], m.hypot(dx, dz)) + elevation))
+    let distance = m.max(m.max(c.near * 1.2, c.lens * 0.0011), m.min(c.far * 0.98, targetDistance(c) * zoom))
+    p[0] = t[0] + m.sin(a) * m.cos(e) * distance
+    p[1] = t[1] + m.sin(e) * distance
+    p[2] = t[2] + m.cos(a) * m.cos(e) * distance
+}
+
+@export("pan")
+func pan(c: browser.Value, right: f64, up: f64) {
+    let env = browser.Global()
+    checkCamera(env.Number.isFinite(right) && env.Number.isFinite(up), "Invalid pan distance")
+    resolveCamera(c)
+    for i in 0..3 {
+        let step = c.matrix[4 * i] * right + c.matrix[4 * i + 1] * up
+        c.eye[i] += step
+        c.target[i] += step
+    }
+}
+
+// Hold framing through a dolly by changing focal length in proportion
+// to subject distance. Call once per input delta, not once per pixel.
+@export("dollyZoom")
+func dollyZoom(c: browser.Value, zoom: f64) {
+    let before = targetDistance(c)
+    orbit(c, 0, 0, zoom)
+    c.lens *= targetDistance(c) / before
+}
+
+@export("rackFocus")
+func rackFocus(c: browser.Value, start: f64, end: f64, position: f64) {
+    let env = browser.Global()
+    checkCamera(env.Number.isFinite(start) && start > c.lens * 0.001 && env.Number.isFinite(end) && end > c.lens * 0.001 && env.Number.isFinite(position), "Invalid focus pull")
+    let u = env.Math.max(0, env.Math.min(1, position))
+    let k = u * u * (3 - 2 * u)
+    c.focus = 1 / ((1 - k) / start + k / end)
+}
+
+@export("ray")
+func ray(c: browser.Value, u: f64, v: f64) -> browser.Value {
+    let env = browser.Global()
+    checkCamera(env.Number.isFinite(u) && env.Number.isFinite(v), "Invalid ray coordinates")
+    resolveCamera(c)
+    let a = c.matrix
+    let x = (u * 2 - 1 + a[24]) / a[16]
+    let y = (1 - v * 2 + a[25]) / a[21]
+    let k = 1 / env.Math.hypot(x, y, 1)
+    let dir = []
+    for i in 0..3 {
+        dir.push(k * (a[i * 4] * x + a[i * 4 + 1] * y - a[i * 4 + 2]))
+    }
+    return browser.Object.{ origin: env.Array.from(c.eye), direction: dir, near: c.near / k, far: c.far / k }
+}
+
+// Return top-left normalized screen coordinates, WebGPU depth and the
+// focus distance in metres. Points behind the eye have no projection.
+@export("project")
+func project(c: browser.Value, point: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    resolveCamera(c)
+    let m = c.matrix
+    let x = point[0] - c.eye[0]
+    let y = point[1] - c.eye[1]
+    let z = point[2] - c.eye[2]
+    checkCamera(env.Number.isFinite(x) && env.Number.isFinite(y) && env.Number.isFinite(z), "Invalid world point")
+    let d = -(x * m[2] + y * m[6] + z * m[10])
+    if d <= 0 {
+        return null
+    }
+    let u = (x * m[0] + y * m[4] + z * m[8]) * m[16] / d - m[24]
+    let v = (x * m[1] + y * m[5] + z * m[9]) * m[21] / d - m[25]
+    return browser.Object.{ u: 0.5 + u * 0.5, v: 0.5 - v * 0.5, depth: m[30] / d - m[26], distance: d }
+}
+
+// Focus on the plane through a point. Off-axis subjects need axial
+// distance, not the length of the pointer ray.
+@export("focusAt")
+func focusAt(c: browser.Value, point: browser.Value) -> bool {
+    let p = project(c, point)
+    if !p || p.distance <= c.lens * 0.00101 {
+        return false
+    }
+    c.focus = p.distance
+    return true
+}
+
+// Track a moving mark while preserving the camera offset. The response
+// is an exponential rate per second, independent of the frame rate.
+@export("follow")
+func follow(c: browser.Value, point: browser.Value, response: f64, seconds: f64) {
+    let env = browser.Global()
+    checkCamera(env.Number.isFinite(response) && response >= 0 && env.Number.isFinite(seconds) && seconds >= 0, "Invalid camera response")
+    let w = -env.Math.expm1(-response * seconds)
+    for i in 0..3 {
+        checkCamera(env.Number.isFinite(point[i]), "Invalid camera target")
+    }
+    for i in 0..3 {
+        let offset = (point[i] - c.target[i]) * w
+        c.eye[i] += offset
+        c.target[i] += offset
+    }
+}
+
+// Default gestures for a viewport. Override orbit, pan and home for a
+// camera driven by an animation. Call disconnect when removing the canvas.
+@export("controls")
+func controls(canvas: browser.Value, c: browser.Value, options: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let o = options ?? browser.Object.{  }
+    let ctrl = browser.Object.{ canvas: canvas, camera: c, options: o, enabled: o.enabled != false, drag: browser.New(env.Map), events: browser.New(env.AbortController), touch: canvas.style.touchAction }
+    let initial = viewOptions(c)
+    ctrl.orbit = o.orbit ?? (|a: f64, b: f64, z: f64| orbit(c, a, b, z))
+    ctrl.pan = o.pan ?? (|right: f64, up: f64| pan(c, right, up))
+    ctrl.changed = o.onChange ?? (|| resolveCamera(c))
+    ctrl.home = o.home ?? (|| {
+        initial.aspect = c.aspect
+        env.Object.assign(c, viewOptions(initial))
+    })
+    ctrl.clear = || {
+        let held = env.Array.from(ctrl.drag.keys())
+        ctrl.drag.clear()
+        for id in held {
+            if canvas.hasPointerCapture(id) {
+                canvas.releasePointerCapture(id)
+            }
+        }
+    }
+    ctrl.disconnect = || {
+        if !ctrl.events.signal.aborted {
+            ctrl.events.abort()
+            ctrl.clear()
+            if ctrl.enabled {
+                canvas.style.touchAction = ctrl.touch
+                if ctrl.addedFocus {
+                    canvas.removeAttribute("tabindex")
+                }
+            }
+        }
+    }
+    for name in ["pointerdown", "pointermove", "pointerup", "pointercancel", "lostpointercapture"] {
+        bindInput(ctrl, name, |e: browser.Value| pointer(ctrl, e))
+    }
+    bindInput(ctrl, "blur", |e: browser.Value| ctrl.clear())
+    if ctrl.enabled {
+        if !canvas.hasAttribute("tabindex") {
+            canvas.tabIndex = 0
+            ctrl.addedFocus = true
+        }
+        canvas.style.touchAction = "none"
+        bindInput(ctrl, "wheel", |e: browser.Value| {
+            if e.ctrlKey || e.metaKey || e.altKey {
+                return
+            }
+            e.preventDefault()
+            var unit = 1
+            if e.deltaMode == 1 {
+                unit = 16
+            } else if e.deltaMode == 2 {
+                unit = canvas.clientHeight
+            }
+            let factor = env.Math.exp(env.Math.max(-1, env.Math.min(1, e.deltaY * unit * 0.001)))
+            if e.shiftKey && o.focus {
+                o.focus(factor)
+            } else {
+                ctrl.orbit(0, 0, factor)
+            }
+            ctrl.changed()
+        })
+        bindInput(ctrl, "keydown", |e: browser.Value| {
+            if e.ctrlKey || e.metaKey || e.altKey {
+                return
+            }
+            if e.key == "ArrowLeft" {
+                ctrl.orbit(-0.12, 0, 1)
+            } else if e.key == "ArrowRight" {
+                ctrl.orbit(0.12, 0, 1)
+            } else if e.key == "ArrowUp" {
+                ctrl.orbit(0, 0.09, 1)
+            } else if e.key == "ArrowDown" {
+                ctrl.orbit(0, -0.09, 1)
+            } else if e.key == "+" || e.key == "=" {
+                ctrl.orbit(0, 0, 0.9)
+            } else if e.key == "-" {
+                ctrl.orbit(0, 0, 1.1)
+            } else if e.key == "Home" {
+                ctrl.home()
+            } else {
+                return
+            }
+            e.preventDefault()
+            ctrl.changed()
+        })
+    }
+    return ctrl
+}
+
+func bindInput(ctrl: browser.Value, name: str, handle: browser.Value) {
+    let options = browser.Object.{ signal: ctrl.events.signal, passive: false }
+    ctrl.canvas.addEventListener(name, |event: browser.Value| {
+        browser.Try(|unused: browser.Value| handle(event), |error: browser.Value| {
+            if ctrl.options.onError {
+                ctrl.options.onError(error)
+            } else {
+                browser.Throw(error)
+            }
+        })
+    }, options)
+}
+
+func pointer(ctrl: browser.Value, e: browser.Value) {
+    let m = browser.Global().Math
+    let canvas = ctrl.canvas
+    let drag = ctrl.drag
+    let o = ctrl.options
+    let c = ctrl.camera
+    let id = e.pointerId
+    let x = e.clientX
+    let y = e.clientY
+    let prev = drag.get(id)
+    let end = e.type == "pointerup" || e.type == "pointercancel" || e.type == "lostpointercapture"
+    if end {
+        drag.delete(id)
+    }
+    if e.type == "lostpointercapture" || (!prev && e.type == "pointermove" && !o.onPointer) {
+        return
+    }
+    let rect = canvas.getBoundingClientRect()
+    if rect.width <= 0 || rect.height <= 0 {
+        return
+    }
+    let u = (x - rect.left) / rect.width
+    let v = (y - rect.top) / rect.height
+    if o.onPointer && o.onPointer(e, u, v) == false {
+        return
+    }
+    if !ctrl.enabled || ctrl.events.signal.aborted {
+        return
+    }
+    if end {
+        if e.type == "pointerup" && o.onTap && prev && prev.tap && m.hypot(x - prev.x0, y - prev.y0) <= 4 && u >= 0 && u <= 1 && v >= 0 && v <= 1 {
+            o.onTap(u, v, e)
+        }
+        return
+    }
+    if e.type == "pointerdown" && e.button == 0 && drag.size < 2 {
+        canvas.focus(browser.Object.{ preventScroll: true })
+        canvas.setPointerCapture(id)
+        for other in drag.values() {
+            other.tap = false
+        }
+        drag.set(id, browser.Object.{ x: x, y: y, x0: x, y0: y, tap: drag.size == 0 })
+    } else if e.type == "pointermove" && prev {
+        if prev.tap && o.onTap && m.hypot(x - prev.x0, y - prev.y0) <= 4 {
+            return
+        }
+        prev.tap = false
+        if drag.size == 2 {
+            for other in drag.values() {
+                if other != prev {
+                    let old = m.hypot(other.x - prev.x, other.y - prev.y)
+                    let now = m.hypot(other.x - x, other.y - y)
+                    if old > 1 && now > 1 {
+                        ctrl.orbit(0, 0, old / now)
+                    }
+                }
+            }
+        } else if e.shiftKey {
+            let step = targetDistance(c) * c.sensor / (c.lens * rect.width)
+            ctrl.pan((prev.x - x) * step, (y - prev.y) * step)
+        } else {
+            ctrl.orbit(5 * (prev.x - x) / rect.width, 3 * (y - prev.y) / rect.height, 1)
+        }
+        prev.x = x
+        prev.y = y
+        ctrl.changed()
+    }
+}
