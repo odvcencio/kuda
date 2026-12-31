@@ -29,29 +29,33 @@ const logits: u32 = 1619
 
 const winner: u32 = 1620
 
-// Packed absolute K/V offsets. A batch can hold four independent
-// streams or up to eight consecutive positions of one stream.
+// Packed absolute K/V offsets. A batch can hold up to eight consecutive
+// positions for each of four independent streams.
 var decodeRows: usize
 
-var positions: [8]u32
+var positions: [32]u32
 
-var predictions: [8]u32
+var captureDecode: bool
+
+var predictions: [32]u32
 
 func project(matrix: u32, src: u32, dst: u32, cols: u32, rows: u32, count: u32, skip: u32) {
     let slots = [matrix, matrix + 1, matrix + 2, src, dst]
     let dims = [cols / 16, rows, skip, count]
     if count == 1 {
         batch.Dispatch(1, rows / 16, 1, 256, slots, dims)
+    } else if decodeRows > 1 && count > 8 {
+        batch.Dispatch(20 + (count - 1) / 8, rows / 64, 1, 128, slots, dims)
     } else if decodeRows > 1 && count > 4 {
         batch.Dispatch(20, rows / 32, 1, 128, slots, dims)
     } else if decodeRows > 1 {
         batch.Dispatch(6 + count, rows / 8, 1, 128, slots, dims)
     } else {
-        var width = 128u32
-        if count > 32 {
-            width = 256
+        var kernel = 2u32
+        if count <= 56 {
+            kernel = 24 + (count - 1) / 8
         }
-        batch.Dispatch(2, rows / 64, 1, width, slots, dims)
+        batch.Dispatch(kernel, rows / 64, 1, 128, slots, dims)
     }
 }
 
@@ -74,7 +78,12 @@ func block(layer: u32, pos: u32, count: u32) {
         sliding = 0
     }
     var params = [0u32, sliding, (current as u32) * 8192 + pos, 0, 0, 0, 0, 0, 0, 0]
-    if decodeRows > 0 {
+    if decodeRows > 8 {
+        params[0] = 2
+        for j in 0..8 {
+            params[2 + j] = spans[j]
+        }
+    } else if decodeRows > 0 {
         params[0] = 1
         for i in 0..decodeRows {
             params[2 + i] = positions[i]
@@ -95,11 +104,39 @@ func block(layer: u32, pos: u32, count: u32) {
     normalize(projected, base + 27, residual, 2, count)
 }
 
+// For larger batches pass four (absolute start, exclusive row end)
+// pairs instead of duplicating a long position list in every layer.
+var spans: [8]u32
+
+func packSpans(coords: []u32) -> bool {
+    var used = 0usize
+    for i in 0..coords.len {
+        let pos = coords[i]
+        if pos >= 32768 {
+            return false
+        }
+        if i == 0 || pos / 8192 != coords[i - 1] / 8192 {
+            if used == spans.len || (i > 0 && pos < coords[i - 1]) {
+                return false
+            }
+            spans[used] = pos
+            used += 2
+        } else if pos != coords[i - 1] + 1 {
+            return false
+        }
+        spans[used - 1] = (i + 1) as u32
+    }
+    return true
+}
+
 func forward(ids: []u32, pos: usize, predict: bool) -> u32 uses /gpu:rw, /io/stderr:wo {
     if ids.len == 0 || ids.len > batchTokens || pos > 8192 - ids.len {
         return 202048
     }
     if decodeRows > 0 && (!predict || decodeRows != ids.len || decodeRows > positions.len) {
+        return 202048
+    }
+    if decodeRows > 8 && !packSpans(positions[..decodeRows]) {
         return 202048
     }
     for id in ids {
@@ -112,7 +149,7 @@ func forward(ids: []u32, pos: usize, predict: bool) -> u32 uses /gpu:rw, /io/std
     let embedding = [1456u32, 1457, 1458, hidden]
     batch.Dispatch(0, 13, count, 128, embedding, ids)
     normalize(hidden, 1462, residual, 0, count)
-    let capture = assistant && (decodeRows == 0 || jobs[current].depth > 0)
+    let capture = assistant && (decodeRows == 0 || captureDecode)
     for i in 0..52 {
         block(i as u32, pos as u32, count)
         if capture {
@@ -136,7 +173,7 @@ func forward(ids: []u32, pos: usize, predict: bool) -> u32 uses /gpu:rw, /io/std
         let output = [logits, winner]
         batch.Dispatch(7, 1, outputs, 256, output, ids[..0])
     }
-    var result: [32]u8
+    var result: [128]u8
     let rc = selena.SubmitComputeBatch(&batch, winner, result[..(outputs as usize) * 4])
     if rc != 0 {
         eprintln("submit {}", rc)

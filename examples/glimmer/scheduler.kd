@@ -239,75 +239,83 @@ func propose(i: usize, mut ids: []mut u32) -> usize {
     }
     let visible = j.n - j.thought
     let history = sessions[i].ids[..j.total + visible]
-    let extra = draft(history, visible, ids[1..width])
-    for k in 0..extra {
-        positions[k + 1] = positions[0] + 1 + k as u32
-    }
-    return 1 + extra
+    return 1 + draft(history, visible, ids[1..width])
 }
 
 func decodeStep() uses /clock:ro, /net:rw, /gpu:rw, /io/stderr:wo {
-    var ids: [8]u32
-    var indices: [4]usize
-    var count = 0usize
+    // First collect prompt matches and independent assistant windows.
+    var windows: [4][8]u32
+    var widths: [4]usize
+    var learned: [4]bool
+    var d: DraftBatch
     for i in 0..jobs.len {
-        if busy[i] && jobs[i].first != 0 && !jobs[i].switching {
-            ids[count] = jobs[i].next
-            indices[count] = i
-            positions[count] = (8192 * i + jobs[i].pos) as u32
-            count += 1
+        if !busy[i] || jobs[i].first == 0 || jobs[i].switching {
+            continue
         }
+        windows[i][0] = jobs[i].next
+        var capacity = 4usize
+        if jobs[i].depth > 3 {
+            capacity = jobs[i].depth + 1
+        }
+        widths[i] = propose(i, windows[i][..capacity])
+        if widths[i] == 1 && draftWidth(&jobs[i]) > 1 {
+            let offset = (8192 * i + jobs[i].pos) as u32
+            addWindow(&mut d, jobs[i].next, offset, draftWidth(&jobs[i]))
+            learned[i] = true
+        }
+    }
+    if d.streams > 0 {
+        let start = clock.mono_ns()
+        var result: [112]u8
+        let ok = predictDraft(&d, result[..d.guesses * 4])
+        let elapsed = clock.mono_ns() - start
+        var stream = 0usize
+        for i in 0..jobs.len {
+            if learned[i] {
+                jobs[i].draftTime += elapsed
+                if ok {
+                    jobs[i].draftPasses += 1
+                    widths[i] = unpackDraft(&d, stream, result[..], windows[i][..])
+                } else {
+                    jobs[i].depth = 0
+                }
+                learned[i] = widths[i] > 1
+                stream += 1
+            }
+        }
+    }
+    // Compact the actual proposals before the shared causal pass.
+    var ids: [32]u32
+    var starts: [4]usize
+    var count = 0usize
+    var width = 0usize
+    for i in 0..jobs.len {
+        if widths[i] == 0 {
+            continue
+        }
+        starts[i] = width
+        let offset = (8192 * i + jobs[i].pos) as u32
+        for k in 0..widths[i] {
+            ids[width] = windows[i][k]
+            positions[width] = offset + k as u32
+            width += 1
+        }
+        if jobs[i].depth > 0 {
+            captureDecode = true
+        }
+        count += 1
     }
     if count == 0 {
         return
     }
-    var learned = false
-    var width = count
-    if count == 1 {
-        current = indices[0]
-        var capacity = 4usize
-        if jobs[current].depth > 3 {
-            capacity = ids.len
-        }
-        width = propose(current, ids[..capacity])
-        if width == 1 && jobs[current].depth > 0 {
-            let start = clock.mono_ns()
-            width = predictDraft(current, ids[..])
-            learned = width > 1
-            jobs[current].draftTime += clock.mono_ns() - start
-        }
-    } else {
-        // Shared decode rows are unrelated streams, not one block.
-        // Stop using the assistant for the rest of these requests.
-        current = indices[0]
-        for k in 0..count {
-            jobs[indices[k]].depth = 0
-        }
-    }
     decodeRows = width
     let result = forward(ids[..width], 0, true)
     decodeRows = 0
-    if width > count && result < 202048 {
-        let i = indices[0]
-        let advance = verified(ids[..width], predictions[..width])
-        if learned {
-            observeDraft(&mut jobs[i], advance - 1)
+    captureDecode = false
+    for i in 0..jobs.len {
+        if widths[i] == 0 {
+            continue
         }
-        jobs[i].drafted += width - 1
-        jobs[i].accepted += advance - 1
-        // Ignore the rejected suffix. The next graph overwrites it
-        // before causal attention can read any of those positions.
-        for k in 0..advance {
-            jobs[i].pos += 1
-            consume(i, &mut jobs[i], predictions[k])
-            if !busy[i] {
-                break
-            }
-        }
-        return
-    }
-    for k in 0..count {
-        let i = indices[k]
         if result >= 202048 {
             sessions[i].cached = 0
             failure(i)
@@ -319,7 +327,20 @@ func decodeStep() uses /clock:ro, /net:rw, /gpu:rw, /io/stderr:wo {
         if count > jobs[i].peak {
             jobs[i].peak = count
         }
-        jobs[i].pos += 1
-        consume(i, &mut jobs[i], predictions[k])
+        let start = starts[i]
+        let end = start + widths[i]
+        let advance = verified(ids[start..end], predictions[start..end])
+        if learned[i] {
+            observeDraft(&mut jobs[i], advance - 1)
+        }
+        jobs[i].drafted += end - start - 1
+        jobs[i].accepted += advance - 1
+        for j in start..start + advance {
+            jobs[i].pos += 1
+            consume(i, &mut jobs[i], predictions[j])
+            if !busy[i] || jobs[i].switching {
+                break
+            }
+        }
     }
 }

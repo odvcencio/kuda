@@ -79,21 +79,18 @@ the answer. Times exclude network delays and waiting for other requests.
 
 The scheduler alternates one prompt tile with a decode step shared by
 all ready workers. Each worker pins its own attention cache until it
-finishes, even if another request uses the same key. Two, three and four
-workers use specialized Metal kernels that unpack weights once per row
-pair and accumulate each worker's result separately. The server reports
-the largest worker batch
-in `timings.peak_batch` and the number of steps shared with another
+finishes, even if another request uses the same key. The server reports
+the largest worker batch in `timings.peak_batch` and the number of steps shared with another
 request in `timings.batched_steps`. Phase times include other work
 scheduled during that phase.
 
-When only one worker has an answer ready to decode, Glimmer looks for
+For each worker decoding an answer, Glimmer looks for
 a repeated sequence of at least four tokens in the prompt or the answer
 so far. It can check up to seven proposed tokens in one pass with wide
 drafting enabled, or three otherwise. It keeps
 only the prefix that matches its own greedy predictions and emits the
 model's prediction at the first mismatch. This can speed up copying and
-repetitive code. It does not apply to reasoning or multiple ready workers.
+repetitive code. Prompt lookup skips reasoning.
 Set `"prompt_lookup": false` to disable it. Compare `timings.draft_tokens`
 and `timings.accepted_tokens` to check whether lookup helps your workload.
 Drafts do not count as extra workers or increase the completion limit.
@@ -121,7 +118,7 @@ This shortlist can miss a candidate. Glimmer verifies every proposed
 token using causal attention and emits its own prediction at a mismatch.
 Only verified positions advance the cache.
 
-With one active decode stream, the server tries a prompt match first.
+Each stream tries a prompt match first when lookup is enabled.
 If it finds none, the assistant proposes up to seven tokens. The server
 checks acceptance every eight assistant passes. If fewer than twelve
 guesses match, it reduces the next proposal to two tokens. If fewer
@@ -131,30 +128,41 @@ drafting for that request.
 Set `"draft_depth"` to an integer from 1 to 7 to fix the assistant
 proposal count and disable automatic backoff. Use 2 for a narrow
 comparison or 7 to measure the widest batch. The remaining context
-and output limits always apply. When several streams are ready, they
-share the next decode step and stop using the assistant for the rest
-of those requests.
+and output limits always apply.
+
+Up to four workers can draft together. Each gets a separate window of
+one anchor and up to seven guesses. The assistant keeps its attention,
+convolution and token selection within each worker's window and history.
+Glimmer combines these windows, prompt matches and individual greedy
+tokens into one causal verification pass. A mismatch discards the
+remaining guesses for that worker alone.
 
 For a greedy control set `"prompt_lookup": false` and `"draft_depth": 0`.
 This skips both proposal sources. An installed assistant still prepares
 prompt keys and values so later requests can reuse that prompt.
 Compare `timings.decode_ms` on identical outputs at `peak_batch` one.
 `draft_ms` measures the proposal part of `decode_ms` and `draft_passes`
-counts assistant calls. The draft and accepted token counts include
-both proposal sources. Disable prompt lookup to isolate the assistant.
+counts assistant calls for that request. A shared call contributes its
+full duration to each participant. To measure total throughput, divide
+the sum of completion tokens by the elapsed time for the whole group.
+Use different prompts and check that `peak_batch` reaches the group size.
+Both proposal sources count toward the draft and accepted token totals.
+Disable prompt lookup to isolate the assistant.
 
 ### Metal projection sizes
 
-For five to eight positions, a Metal threadgroup computes 32 output
-channels. Four SIMD groups share a tile of 64 input columns. The kernel
-keeps FP32 activations and accumulators, and pads unused positions with
-zeros. Matrix multiplication sums terms in a different order from the
-one-token kernel, so close logits can produce a different greedy choice.
-For the one-token path, disable both proposal sources as shown above.
+For 5 to 8 verification positions, a Metal threadgroup computes 32
+output channels. It prefetches the next tile of 64 input columns while
+processing the current one. For 9 to 32 positions, four SIMD groups
+share a tile of 64 output channels and 32 input columns. Both kernels
+keep FP32 activations and accumulators. Matrix multiplication sums terms
+in a different order from the one-token kernel, so close logits can
+produce a different greedy choice.
 
-The Metal backend multiplies up to 64 prompt positions in one dispatch per
-projection. Two sets of four SIMD groups share each weight tile. For up
-to 32 positions, only the first set runs. Single-token projections share
+Each prompt projection handles up to 64 tokens. The server rounds the
+tile width up to the next multiple of eight and fills unused rows with
+zeros. Prompt tiles use half-precision activations and FP32 accumulators.
+Single-token projections share
 activation loads across two weight rows. Run `dist/kuda test examples/glimmer`
 to check batch dimensions, cache eviction and model input validation
 without loading weights.

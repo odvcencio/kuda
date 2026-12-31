@@ -72,8 +72,12 @@ test "partial prompt tiles pass their row count and singletons use the vector ke
     for n in 2..65 {
         batch.Reset()
         project(0, hidden, queries, 6656, 4096, n as u32, 0)
-        assert(batch.words[0] == 2 && batch.words[1] == 64)
-        assert((n <= 32 && batch.words[3] == 128) || (n > 32 && batch.words[3] == 256))
+        assert(batch.words[1] == 64 && batch.words[3] == 128)
+        if n <= 56 {
+            assert(batch.words[0] == 24 + ((n - 1) / 8) as u32)
+        } else {
+            assert(batch.words[0] == 2)
+        }
         assert(batch.words[batch.used - 1] == n as u32)
     }
 }
@@ -146,7 +150,10 @@ test "new prompt tiles and reasoning transitions take turns" {
 }
 
 test "each decode width uses one shared projection and separate cache offsets" {
-    positions = [17u32, 8193, 16401, 32767, 0, 0, 0, 0]
+    positions[0] = 17
+    positions[1] = 8193
+    positions[2] = 16401
+    positions[3] = 32767
     for n in 2..5 {
         decodeRows = n
         batch.Reset()
@@ -199,11 +206,9 @@ test "draft rows stay inside one cache slot and respect request limits" {
         sessions[2].ids[k] = history[k]
     }
     jobs[2] = Job.{ lookup: true, total: 7, pos: 8190, n: 4, limit: 8 }
-    positions[0] = 2 * 8192 + 8190
-    assert(propose(2, ids[..]) == 2 && positions[1] == 24575 && ids[1] == 4)
+    assert(propose(2, ids[..]) == 2 && ids[1] == 4)
     jobs[2].pos = 10
-    positions[0] = 2 * 8192 + 10
-    assert(propose(2, ids[..]) == 4 && positions[3] == positions[0] + 3)
+    assert(propose(2, ids[..]) == 4)
     jobs[2].limit = 5
     assert(propose(2, ids[..]) == 1)
     jobs[2].limit = 8
@@ -259,7 +264,9 @@ test "draft graph observes KV bounds, assistant widths and request limits" {
     assert(draftWidth(&job) == 1)
     for n in 1..8 {
         decodeRows = n + 1
-        draftGraph(123, 16376, n as u32)
+        var d: DraftBatch
+        addWindow(&mut d, 123, 16376, n + 1)
+        draftGraph(&d)
         assert(!batch.failed && batch.words[2] == n as u32 + 1)
         var at = 0usize
         var kv = 0usize
@@ -350,4 +357,110 @@ test "wide speculation clips to limits and backs off in two stages" {
     let ids = [1u32, 2, 3, 4, 5, 6, 7, 8]
     assert(verified(ids, [2u32, 3, 4, 5, 6, 7, 8, 9]) == 8)
     assert(verified(ids, [2u32, 3, 4, 5, 6, 7, 9, 9]) == 7)
+}
+
+test "packed verification separates caches and fits four full draft windows" {
+    assert(!packSpans([0u32, 2]))
+    assert(!packSpans([8192u32, 0]))
+    assert(!packSpans([32768u32]))
+    assert(packSpans([7u32, 8193, 8194, 32767]))
+    assert(spans[1] == 1 && spans[3] == 3 && spans[5] == 4)
+    for k in 0..32 {
+        positions[k] = ((k / 8) * 8192 + 8184 + k % 8) as u32
+    }
+    assert(packSpans(positions[..]))
+    for n in 9..33 {
+        decodeRows = n
+        batch.Reset()
+        project(1459, hidden, logits, 6656, 202048, n as u32, 0)
+        assert(batch.words[0] == 20 + ((n - 1) / 8) as u32 && batch.words[1] == 3157)
+    }
+    captureDecode = true
+    batch.Reset()
+    for layer in 0..52 {
+        block(layer as u32, 0, 32)
+        captureTap(layer as u32, 32)
+    }
+    ingestTaps(8184, 32)
+    assert(!batch.failed && batch.used + 128 < batch.words.len)
+    var at = 0usize
+    var seen = 0usize
+    var caches = 0usize
+    while at < batch.used {
+        let args = at + 6 + batch.words[at + 4] as usize
+        if batch.words[at] == 4 || batch.words[at] == 5 {
+            assert(batch.words[args] == 2)
+            for k in 0..4 {
+                assert(batch.words[args + 2 + k * 2] == positions[k * 8])
+                assert(batch.words[args + 3 + k * 2] == (8 * (k + 1)) as u32)
+            }
+            seen += 1
+        }
+        if batch.words[at] == 14 {
+            assert(batch.words[at + 5] == 32)
+            for k in 0..32 {
+                assert(batch.words[args + k] == positions[k])
+            }
+            caches += 1
+        }
+        at = args + batch.words[at + 5] as usize
+    }
+    assert(seen == 104 && caches == 5)
+    captureDecode = false
+    decodeRows = 0
+}
+
+test "assistant packs mixed widths and restarts the selector for each window" {
+    var d: DraftBatch
+    addWindow(&mut d, 11, 8189, 3)
+    addWindow(&mut d, 22, 16376, 8)
+    addWindow(&mut d, 33, 16384, 2)
+    addWindow(&mut d, 44, 32760, 8)
+    assert(d.streams == 4 && d.rows == 21 && d.guesses == 17)
+    assert(d.ids[2] == 201818 && d.ids[3] == 22 && d.ids[11] == 33 && d.ids[13] == 44)
+    assert(d.masks[1] == 2 && d.masks[2] == 4 && d.masks[9] == 12 && d.masks[10] == 14)
+    assert(d.coords[20] == 32767 && d.limits[5] == 8192 && d.limits[7] == 16384)
+    assert(d.selector[6] == 33 && d.selector[7] == 9 && d.selector[8] == 1)
+    assert(d.selector[10] == 10 && d.selector[11] == 7)
+    var ids: [8]u32
+    var result: [112]u8
+    result[36] = 127
+    result[40] = 8
+    result[46] = 4
+    assert(unpackDraft(&d, 2, result[..], ids[..]) == 2 && ids[1] == 127)
+    assert(unpackDraft(&d, 3, result[..], ids[..]) == 2 && ids[1] == 8)
+}
+
+test "a full assistant batch binds every mask and clips attention per slot" {
+    var d: DraftBatch
+    for k in 0..4 {
+        addWindow(&mut d, (k + 5) as u32, (8192 * k + 8184) as u32, 8)
+    }
+    decodeRows = d.rows
+    draftGraph(&d)
+    assert(d.rows == 32 && d.guesses == 28 && !batch.failed)
+    var at = 0usize
+    var checked = 0usize
+    while at < batch.used {
+        let args = at + 6 + batch.words[at + 4] as usize
+        let kernel = batch.words[at]
+        if kernel == 13 {
+            assert(batch.words[args + 8] == 0 && batch.words[args + 9] == 1)
+            assert(batch.words[args + 32] == 3)
+            checked += 1
+        } else if kernel == 15 {
+            assert(batch.words[at + 5] == 64)
+            assert(batch.words[args + 15] == 8192 && batch.words[args + 63] == 32768)
+            checked += 1
+        } else if kernel == 16 {
+            assert(batch.words[args] == 1 && batch.words[args + 27] == 31)
+            checked += 1
+        } else if kernel == 19 {
+            assert(batch.words[at + 2] == 4 && batch.words[args + 10] == 21)
+            checked += 1
+        }
+        at = args + batch.words[at + 5] as usize
+    }
+    assert(checked == 27)
+    decodeRows = 0
 }

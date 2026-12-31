@@ -8,28 +8,33 @@ const deltas: u32 = 2211
 
 // Each draft layer has two pre-normalized residual sublayers.
 // The learned convolution has distinct input/output filters.
-func draftFilter(src: u32, dst: u32, base: u32, side: u32, count: u32) {
+func draftFilter(src: u32, dst: u32, base: u32, side: u32, d: &DraftBatch) {
     let slots = [src, base, deltas, dst]
-    let params = [side]
-    batch.Dispatch(13, 13, count, 128, slots, params)
+    var params: [33]u32
+    params[0] = side
+    for i in 0..d.rows {
+        params[i + 1] = d.coords[i] / 8192
+    }
+    batch.Dispatch(13, 13, d.rows as u32, 128, slots, params[..d.rows + 1])
 }
 
-func draftInput(norm: u32, conv: u32, count: u32) {
+func draftInput(norm: u32, conv: u32, d: &DraftBatch) {
+    let count = d.rows as u32
     normalize(residual, norm, hidden, 3, count)
     let slots = [conv + 1, hidden, deltas]
     let params = [1664u32, count]
-    batch.Dispatch(12, 208, 1, 256, slots, params)
-    draftFilter(hidden, projected, conv, 0, count)
+    batch.Dispatch(12, 208, (count + 7) / 8, 256, slots, params)
+    draftFilter(hidden, projected, conv, 0, d)
 }
 
-func draftKV(layer: u32, src: u32, offset: u32, count: u32) {
+func draftKV(layer: u32, src: u32, coords: []u32) {
+    let count = coords.len as u32
     let base = draftBase + layer * 29
     let cache = 2200u32 + layer * 2
     project(base + 3, src, keys, 6656, 1024, count, 0)
     project(base + 6, src, values, 6656, 1024, count, 0)
     let slots = [keys, values, base + 24, cache, cache + 1]
-    let params = [offset]
-    batch.Dispatch(14, 8, count, 32, slots, params)
+    batch.Dispatch(14, 8, count, 32, slots, coords)
 }
 
 func captureTap(layer: u32, count: u32) {
@@ -43,56 +48,96 @@ func captureTap(layer: u32, count: u32) {
 // Context projections follow the target's absolute KV coordinates. The
 // causal verifier overwrites stale rows before any can become visible.
 func ingestTaps(offset: u32, count: u32) {
+    var coords: [64]u32
+    for i in 0..count as usize {
+        coords[i] = offset + i as u32
+        if captureDecode {
+            coords[i] = positions[i]
+        }
+    }
     project(draftBase + 145, taps, projected, 33280, 6656, count, 0)
     normalize(projected, draftBase + 148, hidden, 3, count)
     for i in 0..5 {
-        draftKV(i as u32, hidden, offset, count)
+        draftKV(i as u32, hidden, coords[..count as usize])
     }
 }
 
-func draftLayer(layer: u32, offset: u32, count: u32) {
+func draftLayer(layer: u32, d: &DraftBatch, count: u32) {
     let base = draftBase + layer * 29
     let cache = 2200u32 + layer * 2
-    draftInput(base + 21, base + 25, count)
+    draftInput(base + 21, base + 25, d)
     project(base, projected, queries, 6656, 4096, count, 0)
-    draftKV(layer, projected, offset, count)
+    draftKV(layer, projected, d.coords[..d.rows])
     let attn = [queries, base + 23, cache, cache + 1, attention]
-    let params = [offset, count]
+    let params = d.limits[..d.rows * 2]
     batch.Dispatch(15, 32, count, 256, attn, params)
     project(base + 9, attention, hidden, 4096, 6656, count, 0)
-    draftFilter(hidden, residual, base + 25, 1, count)
-    draftInput(base + 22, base + 27, count)
+    draftFilter(hidden, residual, base + 25, 1, d)
+    draftInput(base + 22, base + 27, d)
     project(base + 12, projected, gate, 6656, 19968, count, 0)
     project(base + 15, projected, up, 6656, 19968, count, 0)
     let activation = [gate, up]
     batch.Dispatch(6, 78 * count, 1, 256, activation, params[..0])
     project(base + 18, gate, hidden, 19968, 6656, count, 0)
-    draftFilter(hidden, residual, base + 27, 1, count)
+    draftFilter(hidden, residual, base + 27, 1, d)
 }
 
-func draftGraph(anchor: u32, offset: u32, depth: u32) {
+// Each window starts with one anchor. The assistant predicts the other
+// rows in parallel. Only masked rows reach the shortlist and selector.
+struct DraftBatch {
+    ids: [32]u32,
+    coords: [32]u32,
+    limits: [64]u32,
+    masks: [28]u32,
+    selector: [12]u32,
+    rows: usize,
+    guesses: usize,
+    streams: usize,
+}
+
+func addWindow(d: &mut DraftBatch, anchor: u32, offset: u32, width: usize) {
+    let base = d.streams * 3
+    d.selector[base] = anchor
+    d.selector[base + 1] = d.guesses as u32
+    d.selector[base + 2] = (width - 1) as u32
+    for k in 0..width {
+        let row = d.rows
+        d.coords[row] = offset + k as u32
+        d.limits[row * 2] = d.coords[row]
+        d.limits[row * 2 + 1] = offset + width as u32
+        d.ids[row] = anchor
+        if k > 0 {
+            d.ids[row] = 201818
+            d.masks[d.guesses] = row as u32
+            d.guesses += 1
+        }
+        d.rows += 1
+    }
+    d.streams += 1
+}
+
+func draftGraph(d: &DraftBatch) {
     batch.Reset()
-    let count = depth + 1
-    let ids = [anchor, 201818, 201818, 201818, 201818, 201818, 201818, 201818]
+    let count = d.rows as u32
+    let depth = d.guesses as u32
     let embedding = [1456u32, 1457, 1458, residual]
-    batch.Dispatch(0, 13, count, 128, embedding, ids)
+    batch.Dispatch(0, 13, count, 128, embedding, d.ids[..d.rows])
     for i in 0..5 {
-        draftLayer(i as u32, offset, count)
+        draftLayer(i as u32, d, count)
     }
     let masks = [residual, projected]
-    batch.Dispatch(16, 13, depth, 128, masks, ids[..0])
+    batch.Dispatch(16, 13, depth, 128, masks, d.masks[..d.guesses])
     normalize(projected, draftBase + 149, hidden, 3, depth)
     let dense = [draftBase + 150, hidden, 2212]
     let dims = [256u32, depth]
-    batch.Dispatch(12, 32, 1, 256, dense, dims)
+    batch.Dispatch(12, 32, (depth + 7) / 8, 256, dense, dims)
     project(1459, hidden, logits, 6656, 202048, depth, 0)
     let partial = [logits, 2213]
-    batch.Dispatch(17, 16, depth, 256, partial, ids[..0])
+    batch.Dispatch(17, 16, depth, 256, partial, dims[..0])
     let top = [2213u32, 2214]
-    batch.Dispatch(18, 1, depth, 256, top, ids[..0])
+    batch.Dispatch(18, 1, depth, 256, top, dims[..0])
     let select = [2214u32, 2212, draftBase + 151, draftBase + 152, winner]
-    let params = [anchor, depth]
-    batch.Dispatch(19, 1, 1, 32, select, params)
+    batch.Dispatch(19, 1, d.streams as u32, 32, select, d.selector[..d.streams * 3])
 }
 
 func draftWidth(j: &Job) -> usize {
@@ -109,27 +154,22 @@ func draftWidth(j: &Job) -> usize {
     return width
 }
 
-func predictDraft(i: usize, mut ids: []mut u32) -> usize uses /gpu:rw {
-    let width = draftWidth(&jobs[i])
-    if width <= 1 || width > ids.len {
-        return 1
-    }
-    decodeRows = width
-    draftGraph(ids[0], positions[0], (width - 1) as u32)
+func predictDraft(d: &DraftBatch, mut result: []mut u8) -> bool uses /gpu:rw {
+    decodeRows = d.rows
+    draftGraph(d)
     decodeRows = 0
-    var result: [28]u8
-    if selena.SubmitComputeBatch(&batch, winner, result[..(width - 1) * 4]) != 0 {
-        jobs[i].depth = 0
-        return 1
-    }
-    jobs[i].draftPasses += 1
+    return selena.SubmitComputeBatch(&batch, winner, result) == 0
+}
+
+func unpackDraft(d: &DraftBatch, stream: usize, result: []u8, mut ids: []mut u32) -> usize {
+    let first = d.selector[3 * stream + 1] as usize
+    let width = d.selector[3 * stream + 2] as usize + 1
     for k in 1..width {
-        let j = (k - 1) * 4
+        let j = (first + k - 1) * 4
         ids[k] = result[j] as u32 + (result[j + 1] as u32) * 256 + (result[j + 2] as u32) * 65536 + (result[j + 3] as u32) * 16777216
         if ids[k] >= 200000 {
             return k
         }
-        positions[k] = positions[0] + k as u32
     }
     return width
 }

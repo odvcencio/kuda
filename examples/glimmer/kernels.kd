@@ -116,45 +116,39 @@ kernel void sharedRows4(device const uint2 *w, device const uchar *sc, device co
     buildTable(table,tid);
     vectors<4>(w,sc,g,x,y,p,table,i);
 }
-// One group multiplies a 64-row weight tile by up to 64 tokens. The
-// upper four SIMD groups share weights with the lower four and handle
-// tokens 32..63. A tail of 32 or fewer only needs the lower groups.
-kernel void multiRow(device const uint2 *w, device const uchar *sc, device const float *g,
+// For prompt tiles and batches larger than eight, each SIMD group
+// computes 16 channels across N groups of eight tokens. Only prompts
+// narrow activations to half. Both paths use float accumulators.
+template <uint N, typename Scalar, typename X, typename B>
+inline void wideRows(device const uint2 *w, device const uchar *sc, device const float *g,
                      device const float4 *x, device float *y, constant uint *p,
-                     uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup half2 table[256];
-    threadgroup half4 weights[512], inputs[512];
-    threadgroup float results[1024];
-    table[tid]=half2(fp4(tid),fp4(tid>>4));
-    if (p[3]<=32) table[tid+128]=half2(fp4(tid),fp4((tid+128)>>4));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint offset=(sg/4)*32, stripe=sg%4, width=p[3]>32 ? 256 : 128;
+                     uint group, uint tid, uint sg, uint lane, threadgroup half2 *table,
+                     threadgroup half4 *weights, threadgroup X *inputs, threadgroup float *results) {
+    buildTable(table,tid);
     uint blocks=p[0], rows=p[1], tokens=p[3], row=group*64+tid/2;
-    simdgroup_float8x8 sums[2][4];
-    for (uint m=0;m<2;m++) for (uint n=0;n<4;n++)
+    simdgroup_float8x8 sums[2][N];
+    for (uint m=0;m<2;m++) for (uint n=0;n<N;n++)
         sums[m][n]=make_filled_simdgroup_matrix<float,8,8>(0.f);
     for (uint k=0;k<blocks;k+=2) {
-        if (tid<128) {
-            uint idx=row*blocks+k+(tid&1);
-            uint2 v=w[idx];
-            half s=half(blockScale(sc[idx]));
-            weights[4*tid]=decode4(v.x,table)*s;
-            weights[4*tid+1]=decode4(v.x>>16,table)*s;
-            weights[4*tid+2]=decode4(v.y,table)*s;
-            weights[4*tid+3]=decode4(v.y>>16,table)*s;
-        }
-        for (uint t=tid;t<2*width;t+=width) {
+        uint idx=row*blocks+k+(tid&1);
+        uint2 v=w[idx];
+        half s=half(blockScale(sc[idx]));
+        weights[4*tid]=decode4(v.x,table)*s;
+        weights[4*tid+1]=decode4(v.x>>16,table)*s;
+        weights[4*tid+2]=decode4(v.y,table)*s;
+        weights[4*tid+3]=decode4(v.y>>16,table)*s;
+        for (uint t=tid;t<N*64;t+=128) {
             uint token=t/8;
-            inputs[t]=token<tokens ? half4(x[(token*blocks+k)*4+(t&7)]) : half4(0);
+            inputs[t]=token<tokens ? X(x[(token*blocks+k)*4+(t&7)]) : X(0);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j=0;j<8;j+=2) {
-            simdgroup_half8x8 a[2], b;
+            simdgroup_half8x8 a[2];
+            B b;
             for (uint m=0;m<2;m++)
-                simdgroup_load(a[m],reinterpret_cast<threadgroup half*>(weights+stripe*128+m*64+j),32);
-            for (uint n=0;n<4;n++) {
-                simdgroup_load(b,reinterpret_cast<threadgroup half*>(inputs+offset*8+n*64+j),32,0,true);
+                simdgroup_load(a[m],reinterpret_cast<threadgroup half*>(weights+sg*128+m*64+j),32);
+            for (uint n=0;n<N;n++) {
+                simdgroup_load(b,reinterpret_cast<threadgroup Scalar*>(inputs+n*64+j),32,0,true);
                 for (uint m=0;m<2;m++)
                     simdgroup_multiply_accumulate(sums[m][n],a[m],b,sums[m][n]);
             }
@@ -162,17 +156,39 @@ kernel void multiRow(device const uint2 *w, device const uchar *sc, device const
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     threadgroup float *tile=results+sg*128;
-    for (uint n=0;n<4;n++) {
+    for (uint n=0;n<N;n++) {
         simdgroup_store(sums[0][n],tile,8);
         simdgroup_store(sums[1][n],tile+64,8);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j=lane;j<128;j+=32) {
-            uint token=offset+n*8+(j&7);
-            if (token<tokens) y[token*rows+group*64+stripe*16+j/8]=tile[j]*g[0];
+            uint token=n*8+(j&7);
+            if (token<tokens) y[token*rows+group*64+sg*16+j/8]=tile[j]*g[0];
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+#define WIDE_ROWS(NAME,N,Scalar,X,B) kernel void NAME(device const uint2 *w, device const uchar *sc, device const float *g, \\
+                     device const float4 *x, device float *y, constant uint *p, \\
+                     uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \\
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \\
+    threadgroup half2 table[256]; \\
+    threadgroup half4 weights[512]; \\
+    threadgroup X inputs[N*64]; \\
+    threadgroup float results[512]; \\
+    wideRows<N,Scalar,X,B>(w,sc,g,x,y,p,group,tid,sg,lane,table,weights,inputs,results); \\
+}
+WIDE_ROWS(prompt8,1,half,half4,simdgroup_half8x8)
+WIDE_ROWS(prompt16,2,half,half4,simdgroup_half8x8)
+WIDE_ROWS(prompt24,3,half,half4,simdgroup_half8x8)
+WIDE_ROWS(prompt32,4,half,half4,simdgroup_half8x8)
+WIDE_ROWS(prompt40,5,half,half4,simdgroup_half8x8)
+WIDE_ROWS(prompt48,6,half,half4,simdgroup_half8x8)
+WIDE_ROWS(prompt56,7,half,half4,simdgroup_half8x8)
+WIDE_ROWS(prompt64,8,half,half4,simdgroup_half8x8)
+WIDE_ROWS(verify16,2,float,float4,simdgroup_float8x8)
+WIDE_ROWS(verify24,3,float,float4,simdgroup_float8x8)
+WIDE_ROWS(verify32,4,float,float4,simdgroup_float8x8)
+#undef WIDE_ROWS
 // One SIMD group per token. Modes: plain embedding, pre, residual add, final.
 kernel void normalizeRow(device const float4 *x, device const ushort4 *weights, device float4 *y,
                          constant uint *mode, uint2 t [[thread_position_in_grid]]) {
@@ -190,10 +206,20 @@ kernel void normalizeRow(device const float4 *x, device const ushort4 *weights, 
         y[idx]=v;
     }
 }
+inline uint cacheSlot(constant uint *p, uint row) {
+    if (!p[0]) return p[2]+row;
+    if (p[0]==1) return p[2+row];
+    uint start=0;
+    for(uint i=2;i<10;i+=2) {
+        if(row<p[i+1]) return p[i]+row-start;
+        start=p[i+1];
+    }
+    return 0;
+}
 kernel void rotateKV(device float2 *q, device const float2 *k, device const float2 *v,
                      device half2 *keys, device half2 *values, constant uint *p,
                      uint2 t [[thread_position_in_grid]]) {
-    uint h=t.x/32, i=t.x%32, slot=p[0] ? p[2+t.y] : p[2]+t.y, pos=slot%8192;
+    uint h=t.x/32, i=t.x%32, slot=cacheSlot(p,t.y), pos=slot%8192;
     bool query=h<32;
     uint z=query ? t.y*2048+h*64+i : t.y*128+(h-32)*64+i;
     float2 a=query ? q[z] : k[z], b=query ? q[z+32] : k[z+32];
@@ -219,7 +245,7 @@ kernel void attend(device const float4 *q, device const half4 *keys, device cons
     // in the same exponent range before applying the output gate.
     threadgroup float4 partial[256];
     threadgroup float2 stats[8];
-    uint h=group.x, idx=group.y*1024+h*32+lane, slot=p[0] ? p[2+group.y] : p[2]+group.y, pos=slot%8192;
+    uint h=group.x, idx=group.y*1024+h*32+lane, slot=cacheSlot(p,group.y), pos=slot%8192;
     float4 query=q[idx]*0.088388347648f, sum=0;
     float m=-1e30f, denom=0;
     uint first=(p[1] && pos>=2048 ? pos-2047 : 0);
@@ -272,14 +298,17 @@ inline float4 widenBF(device const ushort4 *w, uint i) {
 }
 // One SIMD group projects one output channel of each draft row.
 kernel void draftDense(device const ushort4 *w, device const float4 *x, device float *out,
-                       constant uint *p, uint i [[thread_position_in_grid]]) {
-    uint row=i/32, lane=i%32;
+                       constant uint *p, uint2 grid [[thread_position_in_grid]]) {
+    uint row=grid.x/32, lane=grid.x%32, start=grid.y*8;
+    uint count=min(8u,p[1]-start);
+    x+=start*1664;
+    out+=start*p[0];
     float acc[8]={};
     for(uint j=lane;j<1664;j+=32) {
         float4 a=widenBF(w,row*1664+j);
-        for(uint t=0;t<p[1];t++) acc[t]+=dot(a,x[t*1664+j]);
+        for(uint t=0;t<count;t++) acc[t]+=dot(a,x[t*1664+j]);
     }
-    for(uint t=0;t<p[1];t++) {
+    for(uint t=0;t<count;t++) {
         float v=simd_sum(acc[t]);
         if(!lane) out[t*p[0]+row]=v;
     }
@@ -290,7 +319,7 @@ kernel void draftConv(device const float4 *x, device const ushort4 *base, device
                       device float4 *out, constant uint *p, uint2 t [[thread_position_in_grid]]) {
     uint j=t.y*1664+t.x, side=p[0]*2;
     float4 v=0;
-    for(uint lag=0;lag<2 && lag<=t.y;lag++) {
+    for(uint lag=0;lag<2 && lag<=t.y && p[1+t.y-lag]==p[1+t.y];lag++) {
         uint tap=side+lag;
         float d=delta[t.y*1664+tap*416+t.x/4];
         v+=x[j-lag*1664]*(widenBF(base,tap*1664+t.x)+d);
@@ -308,8 +337,8 @@ kernel void draftKV(device const float2 *x, device const float2 *v, device const
     float scale=rsqrt(simd_sum(dot(a,a)+dot(b,b))/128.f+1e-5f);
     a*=scale*as_type<float2>(uint2(norm[i])<<16);
     b*=scale*as_type<float2>(uint2(norm[i+32])<<16);
-    float2 angle=float(p[0]%8192+t.y)*pow(float2(500000.f),-float2(2*i,2*i+1)/64.f);
-    uint dst=p[0]*512+j;
+    float2 angle=float(p[t.y]%8192)*pow(float2(500000.f),-float2(2*i,2*i+1)/64.f);
+    uint dst=p[t.y]*512+j%512;
     keys[dst]=half2(a*cos(angle)-b*sin(angle));
     keys[dst+32]=half2(b*cos(angle)+a*sin(angle));
     values[dst]=half2(v[j]); values[dst+32]=half2(v[j+32]);
@@ -324,13 +353,13 @@ kernel void draftAttention(device const float2 *q, device const ushort2 *norm,
     float scale=rsqrt(simd_sum(dot(a,a)+dot(b,b))/128.f+1e-5f);
     a*=scale*as_type<float2>(uint2(norm[lane])<<16);
     b*=scale*as_type<float2>(uint2(norm[lane+32])<<16);
-    uint pos=p[0]%8192+row;
+    uint slot=p[2*row], pos=slot%8192;
     float2 angle=float(pos)*pow(float2(500000.f),-float2(2*lane,2*lane+1)/64.f);
     float4 query=float4(a*cos(angle)-b*sin(angle),b*cos(angle)+a*sin(angle))*0.088388347648f;
-    uint first=p[0]-p[0]%8192+(pos>=2048 ? pos-2047 : 0);
+    uint first=slot-pos+(pos>=2048 ? pos-2047 : 0);
     float m=-1e30f, denom=0;
     float4 sum=0;
-    for(uint k=first+sg;k<p[0]+p[1];k+=8) {
+    for(uint k=first+sg;k<p[2*row+1];k+=8) {
         uint z=k*512+(h/4)*64+lane;
         float score=simd_sum(dot(query,float4(half4(keys[z],keys[z+32]))));
         float next=max(m,score), prev=exp(m-next), add=exp(score-next);
@@ -352,9 +381,8 @@ kernel void draftAttention(device const float2 *q, device const ushort2 *norm,
     }
     out[j]=sum.xy/denom; out[j+32]=sum.zw/denom;
 }
-kernel void maskRows(device const float4 *x, device float4 *out, uint2 t [[thread_position_in_grid]]) {
-    uint i=t.y*1664+t.x;
-    out[i]=x[i+1664];
+kernel void maskRows(device const float4 *x, device float4 *out, constant uint *p, uint2 t [[thread_position_in_grid]]) {
+    out[t.y*1664+t.x]=x[p[t.y]*1664+t.x];
 }
 // A compact shortlist is sufficient for proposals. Keep one winner
 // per stripe, then score the best 16 with the learned transition term.
@@ -395,9 +423,11 @@ kernel void draftTop(device const DraftScore *buf, device DraftScore *out,
 }
 kernel void draftSelect(device const DraftScore *top, device const float4 *z,
                         device const ushort4 *pred, device const ushort4 *succ,
-                        device uint *out, constant uint *p, uint lane [[thread_index_in_simdgroup]]) {
+                        device uint *out, constant uint *p, uint lane [[thread_index_in_simdgroup]],
+                        uint2 group [[threadgroup_position_in_grid]]) {
+    p+=3*group.y;
     uint prev=p[0];
-    for(uint t=0;t<p[1];t++) {
+    for(uint t=p[1];t<p[1]+p[2];t++) {
         float high=-1e30f; uint chosen=0;
         for(uint k=0;k<16;k++) {
             DraftScore item=top[t*16+k];
@@ -412,26 +442,31 @@ kernel void draftSelect(device const DraftScore *top, device const float4 *z,
     }
 }
 
-// Verify five to eight consecutive positions. Four SIMD groups each
-// own eight output channels and share the same 64-column input tile.
-// The FP4 values times their block scales fit exactly in half. Keep
-// the activations, accumulators and final tensor scale in float.
+// Five to eight rows use one 32x64 tile. Prefetch the next inputs
+// and packed weights before the barrier to overlap loads with math.
 kernel void verifyRows(device const uint2 *w, device const uchar *sc, device const float *g,
-                       device const float4 *x, device float *y, constant uint *p,
-                       uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                  device const float4 *x, device float *y, constant uint *p,
+                  uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup half2 table[256];
     threadgroup half4 weights[512];
     threadgroup float4 inputs[128];
     buildTable(table,tid);
-    uint blocks=p[0], tokens=p[3], token=tid/16;
-    uint row=group*32+tid/4;
+    uint blocks=p[0], row=group*32+tid/4, tokens=p[3];
+    uint idx=row*blocks+tid%4, token=tid/16, xi=token*blocks*4+tid%16;
+    uint2 nextW=w[idx];
+    uchar nextS=sc[idx];
+    float4 nextX=token<tokens ? x[xi] : float4(0);
     simdgroup_float8x8 sum=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    #pragma unroll 1
     for(uint j=0;j<blocks;j+=4) {
-        inputs[tid]=token<tokens ? x[(token*blocks+j)*4+tid%16] : float4(0);
-        uint idx=row*blocks+j+tid%4;
-        uint2 v=w[idx];
-        half s=half(blockScale(sc[idx]));
+        uint2 v=nextW;
+        half s=half(blockScale(nextS));
+        uint next=min(j+4,blocks-4);
+        nextW=w[idx+next];
+        nextS=sc[idx+next];
+        inputs[tid]=nextX;
+        nextX=token<tokens ? x[xi+4*next] : float4(0);
         weights[4*tid]=decode4(v.x,table)*s;
         weights[4*tid+1]=decode4(v.x>>16,table)*s;
         weights[4*tid+2]=decode4(v.y,table)*s;
@@ -439,16 +474,15 @@ kernel void verifyRows(device const uint2 *w, device const uchar *sc, device con
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for(uint k=0;k<64;k+=8) {
-            simdgroup_float8x8 b;
             simdgroup_half8x8 a;
-            simdgroup_load(b,reinterpret_cast<threadgroup float*>(inputs)+k,64,0,true);
             simdgroup_load(a,reinterpret_cast<threadgroup half*>(weights)+sg*512+k,64);
+            simdgroup_float8x8 b;
+            simdgroup_load(b,reinterpret_cast<threadgroup float*>(inputs)+k,64,0,true);
             simdgroup_multiply_accumulate(sum,a,b,sum);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    // Reuse the tile after the last barrier. Transpose back to token-major.
-    threadgroup float *out=reinterpret_cast<threadgroup float*>(weights)+sg*64;
+    threadgroup float *out=reinterpret_cast<threadgroup float*>(weights)+sg*256;
     simdgroup_store(sum,out,8,0,true);
     simdgroup_barrier(mem_flags::mem_threadgroup);
     for(uint i=lane;i<64;i+=32) {
