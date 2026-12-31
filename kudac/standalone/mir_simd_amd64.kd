@@ -1069,7 +1069,16 @@ func mirPackedAddr(i: usize, extra: usize, phi: usize, plan: &MirPackedPlan, dyn
     return addr
 }
 
-func mirPackedInstruction(i: usize, h: usize, phi: usize, offset: usize, plan: &MirPackedPlan, dynamic: bool) {
+// AVX arithmetic accepts an unaligned memory right operand. Only fold
+// an adjacent single-use lane load. Broadcasts and shared inputs keep
+// their registers, and the order of floating-point operands is unchanged.
+func mirPackedRight(load: usize) -> bool {
+    let use = insts[load].next
+    let op = insts[use].op
+    return insts[load].op == MLoad && insts[load].b != 0 && mirUseCount[load] == 1 && insts[use].b == load && (op == MAdd || op == MSub || op == MMul || op == MDiv)
+}
+
+func mirPackedInstruction(i: usize, h: usize, phi: usize, offset: usize, plan: &MirPackedPlan, dynamic: bool, folded: bool) {
     let op = insts[i].op
     if op == MAddr || op == MFcmp {
         return
@@ -1163,8 +1172,8 @@ func mirPackedInstruction(i: usize, h: usize, phi: usize, offset: usize, plan: &
         }
         return
     }
-    let rhs = mirPackedInput(insts[i].b, h, 1, plan)
     if plan.isInt {
+        let rhs = mirPackedInput(insts[i].b, h, 1, plan)
         if op == MMul {
             // SSE2 lacks pmulld; guarded to cpuAvx2 in mirPackedOpAllowed.
             let flags = if plan.wide {
@@ -1208,6 +1217,20 @@ func mirPackedInstruction(i: usize, h: usize, phi: usize, offset: usize, plan: &
             opcode = 0x5f
         }
     }
+    let right = insts[i].b
+    if folded {
+        let m = mirPackedAddr(right, offset, phi, plan, dynamic, false)
+        let flags = if plan.elemTy == F64 {
+            5usize
+        } else {
+            4usize
+        }
+        mirVex(1, flags, dst, lhs, m.base > 8, m.index > 8)
+        byte(opcode)
+        memoryAddress(dst, m)
+        return
+    }
+    let rhs = mirPackedInput(right, h, 1, plan)
     if plan.wide {
         let flags = if plan.elemTy == F64 {
             5usize
@@ -1424,7 +1447,7 @@ func mirStripMinedLoop(h: usize, phi: usize, step: usize, limit: usize, end: usi
     let vecDone = jump(2) // jb vecDone
     i = insts[phi].next
     while i != step {
-        mirPackedInstruction(i, h, phi, 0, &plan, true)
+        mirPackedInstruction(i, h, phi, 0, &plan, true, false)
         i = insts[i].next
     }
     if mirReg[phi] != 0 {
@@ -1519,7 +1542,11 @@ func mirPackedLoop(h: usize, next: usize) -> bool {
         for part in 0..lanes / plan.width {
             i = insts[phi].next
             while i != step {
-                mirPackedInstruction(i, h, phi, part * 16, &plan, false)
+                let folded = plan.wide && plan.isFloat && mirPackedRight(i)
+                if folded {
+                    i = insts[i].next
+                }
+                mirPackedInstruction(i, h, phi, part * 16, &plan, false, folded)
                 i = insts[i].next
             }
         }
@@ -1543,5 +1570,34 @@ func mirPackedLoop(h: usize, next: usize) -> bool {
     if exit != next {
         mirLeap(0, exit)
     }
+    return true
+}
+
+// A 16-byte copy immediately patched in one f32 lane can go out as
+// one store. Require the very same address expression and no intervening
+// instruction, including a load or check that could observe the copy.
+func mirPatchedCopy(i: usize) -> bool {
+    let patch = insts[i].next
+    guard insts[i].n == 16 && insts[patch].op == MStore && insts[patch].ty == F32 else {
+        return false
+    }
+    let dest = insts[i].a
+    var offset = insts[patch].n
+    if insts[patch].a != dest || insts[patch].b != 0 {
+        guard insts[dest].op == MAddr && insts[patch].a == insts[dest].a && insts[patch].b == insts[dest].b && insts[patch].s == insts[dest].s && offset >= insts[dest].n else {
+            return false
+        }
+        offset -= insts[dest].n
+    }
+    guard offset <= 12 && (offset & 3) == 0 else {
+        return false
+    }
+    let src = mirFpRegOf(insts[patch].c, 1)
+    let to = mirBaseOf(dest, 0, 0)
+    let from = mirBaseOf(insts[i].b, 0, 1)
+    memory(0x0f10, 0, false, from)
+    mirVexReg(3, 1, 0x21, 0, 0, src) // vinsertps xmm0, xmm0, src, lane << 4
+    byte(offset << 2)
+    memory(0x0f11, 0, false, to)
     return true
 }

@@ -888,9 +888,8 @@ func vectorFacts(source: str, option: str, want: usize) -> bool uses /proc:exec,
 }
 
 // A Haswell build can be inspected even on a machine without AVX2.
-// This program has no other operation that uses a YMM register.
-func hasUpperClear(source: str, cpu: str, expected: bool) -> bool uses /proc:exec, /fs:rw {
-    guard build(source, cpu, "--simd=auto") == 0 else {
+func hasInstruction(source: str, cpu: str, mode: str, opcode: []u8, expected: bool) -> bool uses /proc:exec, /fs:rw {
+    guard build(source, cpu, mode) == 0 else {
         return false
     }
     let fd = fs.open_ro(path("program"))
@@ -902,12 +901,107 @@ func hasUpperClear(source: str, cpu: str, expected: bool) -> bool uses /proc:exe
     guard data.err == 0 && data.val < output.len else {
         return false
     }
-    for i in 2..data.val {
-        if output[i - 2] == 0xc5u8 && output[i - 1] == 0xf8u8 && output[i] == 0x77u8 {
-            return expected
+    return str.contains(output[..data.val].as_str(), opcode.as_str()) == expected
+}
+
+func hasUpperClear(source: str, cpu: str, expected: bool) -> bool uses /proc:exec, /fs:rw {
+    return hasInstruction(source, cpu, "--simd=auto", b"\xc5\xf8\x77", expected)
+}
+
+func columnStores() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let columns = """
+        pkg t
+        var src: [4]f32
+        var dst: [5][4]f32
+
+        @inline(never)
+        func patch(row: usize) {
+            let x = src[1] + 1.0f32
+            dst[row] = src
+            dst[row][1] = x
+            dst[3] = src
+            dst[3][3] = 1.0
         }
+
+        func main() uses /io/stdout:wo {
+            src[0] = math.f32_from_bits(0x80000000)
+            src[1] = 7.0
+            src[2] = math.f32_from_bits(0x7fc00001)
+            src[3] = 20.0
+            dst[4][0] = 31.0
+            patch(2)
+            for i in 0..4 {
+                println("{}", math.f32_bits(dst[2][i]))
+            }
+            println("{} {}", dst[3][3] as i32, dst[4][0] as i32)
+        }
+        """
+    let separate = """
+        pkg t
+        var src: [4]f32
+        var dst: [3][4]f32
+
+        @inline(never)
+        func patch(row: usize) -> f32 {
+            dst[row] = src
+            let before = dst[row][1]
+            dst[row][1] = 13.0
+            dst[0] = src
+            dst[1][3] = 17.0
+            return before
+        }
+
+        func main() uses /io/stdout:wo {
+            src[1] = 5.0
+            src[3] = 9.0
+            let old = patch(2)
+            println("{} {} {} {}", old as i32, dst[2][1] as i32, dst[0][3] as i32, dst[1][3] as i32)
+        }
+        """
+    let rows = """
+        pkg t
+        struct Row {
+            a: [8]f32,
+            b: [8]f32,
+            c: [8]f32,
+        }
+        var left: [3]Row
+        var right: [3]Row
+
+        @inline(never)
+        func update(k: usize) {
+            for i in 0..8 {
+                let x = left[k].a[i] - left[k].b[i]
+                right[k].c[i] = x / right[k].a[i] + right[k].b[i]
+                left[k].c[i] = x * left[k].a[i]
+            }
+        }
+
+        func main() uses /io/stdout:wo {
+            for i in 0..8 {
+                left[2].a[i] = (i as f32) + 3.0f32
+                left[2].b[i] = 2.0
+                right[2].a[i] = 2.0
+                right[2].b[i] = 6.0
+            }
+            update(2)
+            for i in 0..8 {
+                println("{} {}", left[2].c[i] as i32, right[2].c[i] as i32)
+            }
+        }
+        """
+    check("patch complete columns with exact payloads", columns, 0, 0, "2147483648\n1090519040\n2143289345\n1101004800\n1 31\n")
+    check("a read and a different row keep stores separate", separate, 0, 0, "5 13 9 17\n")
+    check("two records with the same index keep distinct bases", rows, mirOnly(1), 0, "80 10\n")
+    if !mac && !direct {
+        verdict("native column patches agree with scalar", agree("columns", columns, "--cpu=native", 0, "1 31\n"))
+        verdict("native record arithmetic agrees with scalar", agree("rows", rows, "--cpu=native", 0, "80 10\n"))
+        // vinsertps xmm0, xmm0, xmm1, 0x30 patches the last lane with a constant.
+        let insert = b"\xc4\xe3\x79\x21\xc1\x30"
+        verdict("Haswell combines column stores", hasInstruction(columns, "--cpu=haswell", "--simd=auto", insert, true))
+        verdict("generic and scalar modes omit vinsertps", hasInstruction(columns, "--cpu=generic", "--simd=auto", insert, false) && hasInstruction(columns, "--cpu=haswell", "--simd=scalar", insert, false))
+        verdict("Haswell preserves observable and distinct writes", hasInstruction(separate, "--cpu=haswell", "--simd=auto", b"\xc4\xe3\x79\x21", false))
     }
-    return !expected
 }
 
 func transposeLanes() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
@@ -1540,6 +1634,7 @@ func both() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         i32Lanes()
         stripMinedLanes()
         transposeLanes()
+        columnStores()
         forms()
         ends()
         edges()

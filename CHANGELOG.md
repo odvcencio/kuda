@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- On amd64, `-O2` can reuse one base register for indexed record fields. AVX2 builds can combine a 16-byte copy and an adjacent `f32` lane update into one store, and use a memory operand in eight-lane arithmetic.
 - **MIR Math Builtin Coverage (`#536`)**: lowered `math.sin`, `math.cos`, `math.tan`, `math.exp`, `math.atan2`, `math.asin`, `math.acos`, and bit-exact SSA `math.copysign` directly in MIR (matching direct-backend evaluation order and mixed `f32`/`f64` rules; only `math.hypot` remains as a `math` fallback).
 - **Zero-Import `std.sci` on `--target=wasm32` (`#535`)**: added `std.sci` to `wasmLibrary` so zero-import Wasm modules can link `Interval64`/`Interval32`, `View2DF64`/`View2DF32`/`View3DF64`, `GradTape64`, `Dual64`, `DotF64`, `HypotF64`, and TurboQuant; also added value-producing `if`/`else` expressions and linked errno `-> !T` lowering in `kudac/lower.kd`.
 - **ARM64 NEON Full SIMD Parity (`#534`)**: added an AArch64 ABI-safe planner (`v3..v7, v16..v23`, protecting callee-saved `v8..v15`), NEON `f64` (`.2d`) and `i32`/`u32` (`.4s`, including native `mul.4s`) packed loops, dynamic strip-mined `0..n` loops with scalar epilogues, and cleared all remaining `slowOnArm` guards in `scripts/test_kudac_vector.kd`.
