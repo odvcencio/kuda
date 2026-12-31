@@ -1,6 +1,6 @@
 # Run a program in a sandbox
 
-`kuda cell-run` starts a Kuda program in a sandbox on Linux/amd64. You write no policy: the program can use what its `main` declares after `uses`, and nothing else. This page shows one program from the source to the sandbox. The [compiler manual](../kudac/standalone/README.md) has the full rules.
+`kuda cell-run` starts a Kuda program in a sandbox on Linux/amd64. You write no policy: the program can use what its `main` declares after `uses`, and nothing else. This page shows one program from the source to the sandbox. From Kuda code, [`std.cell`](PACKAGES_AND_STDLIB.md#files-and-data-formats) supervises both Linux sealed workers (`Spawn`, `VerifySeal`, `Probe`, `ShmCreate`, `ShmAttach`) and [pinned desktop workers](#pinned-desktop-workers) (`SpawnPinned` on macOS arm64 and Windows amd64). The [compiler manual](../kudac/standalone/README.md) has the full rules.
 
 ## An example
 
@@ -69,6 +69,8 @@ func main() -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
 | `/env:ro` | The environment of the command. Without it, the environment is empty. |
 | `/io/stdin:ro` | The standard input of the command. Without it, the input is empty. |
 
+In `kuda.toml`, `[capabilities] allow` also recognizes `/window:rw`, `/window:ctl`, `/gpu:rw`, and `/gpu:ctl` (`kudac/pkg.kd`, enforced transitively by `KD4202`). `kuda cell-run` does not mount X11 or GPU devices; Linux `--direct-display` builds (which require both `/window:rw` and `/gpu:rw`) talk directly to `VK_KHR_display` or `VK_EXT_headless_surface` without a desktop server.
+
 A flag never gives more than the program declares. If you name a folder that the program has no right to, nothing starts:
 
 ```text
@@ -84,7 +86,7 @@ A program built with `--seal` protects itself also when you start it directly. T
 
 The seal looks at the number of a system call, not at its arguments. A sealed program that may open files can open any file that you can read. The sandbox closes that gap.
 
-If the program always works in the same folders, you can also name them in the build. This is newer than v0.20.0. `--seal-ro` names a folder or file that it may read, `--seal-rw` one that it may also change, and you can repeat both. Each path must be absolute:
+If the program always works in the same folders, you can also name them in the build. `--seal-ro` names a folder or file that it may read, `--seal-rw` one that it may also change, and you can repeat both. Each path must be absolute:
 
 ```sh
 kuda build --seal --seal-ro="$PWD/in" --seal-rw="$PWD/out" -o copy copy.kd

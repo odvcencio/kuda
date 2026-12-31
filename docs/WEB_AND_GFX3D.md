@@ -85,7 +85,7 @@ func main() -> void ! (http.AcceptErr | Errno) uses /net:rw, /io/stdout:wo {
    <!doctype html><title>Kuda</title><h1>Hello, &lt;b&gt;Ada&lt;/b&gt;</h1>
    ```
 
-This server handles one request at a time over HTTP/1.1. Kuda has no TLS server: `std.tls` and `std.https` are clients. Put a proxy that ends TLS in front of a public server.
+This server handles one request at a time over HTTP/1.1. `std.http` itself speaks plain HTTP/1.1; pair it with `std.tls` (which implements TLS 1.3 client and server with `Accept`, `AcceptMtls`, `OfferAlpn`, and hybrid post-quantum `X25519MLKEM768`) or put a proxy that ends TLS in front of a public server.
 
 In a checkout of this repository, `kuda doc stdlib/http.kd` lists the calls of `std.http`. [Send a file over HTTP](PACKAGES_AND_STDLIB.md#send-a-file-over-http) shows how to answer with a file. The library `std.web` ([source](../stdlib/web.kd)) has parts that a larger server needs:
 
@@ -107,7 +107,7 @@ pkg wave
 
 // Write a sine wave into out and return its peak.
 func Fill(mut out: []mut f32, step: f32) -> f32 {
-    var peak: f32 = 0.0
+    var peak: f32
     for i in 0..out.len {
         let v = math.sin(i as f32 * step)
         out[i] = v
@@ -183,7 +183,7 @@ WebAssembly allows up to 16 MiB for global storage, including padding to eight-b
 pkg main
 
 func main() -> i32 {
-    var total: i32 = 0
+    var total: i32
     for i in 1..11 {
         total += i * i
     }
@@ -754,17 +754,38 @@ If a file has several materials, choose one with `--material <name>`. A Kuda pro
 
 For CUDA kernels, use `--target=ptx`, which [NATIVE.md](NATIVE.md) describes.
 
+## Recent 3D and desktop capabilities
+
+The browser and native 3D stacks share the same material, camera, and rendering concepts:
+
+| Capability | Where to look |
+| --- | --- |
+| Local browser package linking, `@embed_bytes`, and auto-bundled `std.scene`, `std.scene3d`, `std.camera`, `std.render` | [Build a browser package](#build-a-browser-package), [Link a 3D scene or camera](#link-a-3d-scene-or-camera) |
+| Browser OpenPBR surface layers (`std.openpbr`: coat, fuzz, anisotropy, thin film; opaque pass rejects transmission, subsurface, and non-unit opacity) | [`examples/browser_openpbr`](../examples/browser_openpbr/main.kd), [BROWSER_SCENE.md](BROWSER_SCENE.md#give-a-surface-a-clear-coat) |
+| Temporal antialiasing and motion blur (`film.temporal`, `scene3d.resetHistory`, ~24 extra B/px GPU memory) | [`examples/browser_motion`](../examples/browser_motion/main.kd), [BROWSER_SCENE.md](BROWSER_SCENE.md#keep-moving-edges-steady) |
+| GPU shallow-water reflections (`std.water`, damped linear wave equation, CFL check `9.81 * depth / (cell * hz)² < 0.5`) | [`examples/browser_water`](../examples/browser_water/main.kd), [Simulate ripples on a reflecting plane](#simulate-ripples-on-a-reflecting-plane) |
+| GPU vertex snapshot tracing (`renderer.snapshot(scene)` reads GPU vertices, poses, and lights for `render.capture` without touching CPU buffers) | [Draw opaque scene3d meshes with GPU culling](#draw-opaque-scene3d-meshes-with-gpu-culling) |
+| Thin-lens camera defocus in CPU and GPU path tracers (`std.camera`; zero aperture or focus keeps pinhole) | [CAMERA.md](CAMERA.md) |
+| MaterialX 1.39 textured OpenPBR export (`std.mtlx.MtlxExportOpenPBRTextures`) | [PACKAGES_AND_STDLIB.md](PACKAGES_AND_STDLIB.md#export-a-textured-openpbr-material) |
+| Native desktop parity: Linux Vulkan/XCB (`gpu.present_spirv`) & `--direct-display` (`VK_KHR_display` / `VK_EXT_headless_surface`), macOS Metal (`OpenWindowGraph`), Windows (`window.overlay`) | [NATIVE.md](NATIVE.md#windows-on-a-screen), [SELENA_GRAPHS.md](SELENA_GRAPHS.md#direct-vulkan-display-on-linux) |
+
 ## Build a larger app with Shimu
 
-[Shimu](https://github.com/odvcencio/shimu) is a web framework written in Kuda, in its own repository. It adds file routes, layouts, forms, sessions and live updates. Kuda programs can use `std.scene` and `std.scene3d` directly.
+Pure Kuda already covers self-contained servers, browsers, WebAssembly modules, and 3D scenes with zero external dependencies. [Shimu](https://github.com/odvcencio/shimu) is a separate pure-Kuda web and 3D application framework built on top of `std.*` when you want a full application layer instead of wiring those primitives yourself.
+
+| Layer | Pure Kuda (`std.*` / `x.browser`) | Shimu (`github.com/odvcencio/shimu`) |
+| --- | --- | --- |
+| HTTP & transport | `std.http` (HTTP/1.1), `std.tls` (TLS 1.3 / mTLS / ALPN / PQ), `std.web` (WS, SSE, CSRF/session helpers) | File routing, chunked SSR, CSRF/OAuth actions, HTTP/2 + ALPN (`net/tls_server`), PQ mesh hub (`web/mesh_hub`) |
+| Markup & reactivity | `.kdm` server-rendered HTML ([KUDA_MARKUP.md](KUDA_MARKUP.md)), `x.browser` ES modules | `shimu split` 7-artifact SMT-verified reactive `.kdm` (`@query`, `@derive`, `@action`, `@live`, `@optimistic`), KDB v1 binary DOM patches + `optimistic.js` (2,501 B) |
+| Data & persistence | Caller-owned buffers, `std.json`/`toml`/`csv`/`xml`/`cbor`, optional DeltaDB client | Reactive DAG (`web/graph`), DeltaDB CMS, atomic PGWire v3 group-commit |
+| 3D & CGI delivery | `std.scene`, `std.scene3d` (KGPU v2 + `gpu.js`), `std.render`, `std.selena`, `wasm32`, `std.water`, `std.openpbr` | WebGPU CGI viewport chrome (`web/cgi`, `/api/render/frame`, `/api/render/exr`, `/api/pick`), W3C HTML-in-3D-Canvas (`web/canvas_html`, 8,126 B), `web/scene3d/gpu.mjs` (KST1) |
+| App ops & gameplay | `kuda check`, `test`, `verify`, `build --seal --facts`, `verify-receipt` | `shimu verify --app`, `shimu plan`, `shimu release` (receipts + CycloneDX SBOM), `shimu replay`, shared game/audio/input systems |
 
 ```sh
 shimu new nightwatch --template dashboard --name nightwatch
 ```
 
-The other templates are `fullstack`, `game` and `api`. In a `game` project, the folder `client/` becomes a `wasm32` module.
-
-The renderer of Shimu (`web/scene3d/gpu.mjs`) reads its own frame format, KST1. It does not read KGPU frames, and `gpu.js` does not read KST1 frames.
+All seven templates are `api`, `fullstack`, `dashboard`, `game`, `slides`, `reactive`, and `cgi`. In a `game` project, `client/` compiles to WebAssembly; in `reactive`, `shimu split` compiles `.kdm` components into capability-gated server, browser, and WASM artifacts. Shimu's renderer (`web/scene3d/gpu.mjs`) reads its own frame format (KST1), not KGPU v2 frames; `gpu.js` reads KGPU v2 only.
 
 ## What this repository no longer has
 
