@@ -499,6 +499,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
             fragment.constants.waveStrength = s.mirror.strength
         }
     }
+    if s.heightFog {
+        fragment.constants = browser.Global().Object.assign(fragment.constants ?? browser.Object.{  }, s.heightFog)
+    }
     // Dense scenes can spend more time shading hidden fragments than
     // projecting the same geometry twice. A depth prepass uses the same
     // vertex entry, indirect IDs and depth texture inside one render pass.
@@ -563,6 +566,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
             "rgba8unorm"
         }
         let ff = browser.Object.{ module: lit, constants: plane, entryPoint: "reflectedColor", targets: [browser.Object.{ format: reflectedFormat }] }
+        if s.heightFog {
+            ff.constants = browser.Global().Object.assign(browser.Object.{  }, plane, s.heightFog)
+        }
         s.mirror.imageFormat = reflectedFormat
         s.mirror.pipe = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vf, fragment: ff, depthStencil: depth })
         let reflected = [base[0], base[3], base[4], base[5]]
@@ -833,6 +839,9 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
     s.overlayReadsDepth = config.overlayReadsDepth ?? false
     require(browser.Type(s.overlayReadsDepth) == "boolean", "overlayReadsDepth must be a boolean")
     let environment = config.environment ?? browser.Object.{  }
+    if (environment.heightFog ?? null) != null {
+        s.heightFog = fogValues(environment.heightFog)
+    }
     // Whether texture filtering helps depends on shader load and light
     // coverage. Keep the full-precision path until a scene opts in.
     let filteredEnergy = environment.filteredEnergy ?? false
@@ -1393,6 +1402,52 @@ func culling(s: browser.Value) -> str {
     return code
 }
 
+// A constant layer below the base, with density halved every
+// halfHeight above it. The six pipeline constants are shared by
+// the direct and reflected views. Neither needs another binding.
+func fogValues(layer: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    require(layer && browser.Type(layer) == "object" && !env.Array.isArray(layer), "expected height fog settings")
+    let c = layer.color
+    require(c && c.length == 3, "expected RGB height fog color")
+    let density = setting(layer.density, 0, 1000000)
+    let height = setting(layer.halfHeight, 0.00001, 100000000)
+    let base = setting(layer.base ?? 0, -100000000, 100000000)
+    let values = browser.Object.{ mistBase: base, mistDecay: env.Math.LN2 / height, mistDensity: density, mistRed: setting(c[0], 0, 4096), mistGreen: setting(c[1], 0, 4096), mistBlue: setting(c[2], 0, 4096) }
+    if density == 0 {
+        return null
+    }
+    return values
+}
+
+// Integrate optical depth over the ray. Use the horizontal limit of
+// (1-exp(-x))/x for short vertical spans, including a level camera.
+func heightAirShader() -> str {
+    var code = ""
+    code += "override mistBase:f32;\n"
+    code += "override mistDecay:f32;\n"
+    code += "override mistDensity:f32;\n"
+    code += "override mistRed:f32;\n"
+    code += "override mistGreen:f32;\n"
+    code += "override mistBlue:f32;\n"
+    code += "fn heightAir(light:vec3f,eye:vec3f,p:vec3f) -> vec3f \x7b\n"
+    code += "    let low=(min(p.y,eye.y)-mistBase)*mistDecay;\n"
+    code += "    let high=(max(p.y,eye.y)-mistBase)*mistDecay;\n"
+    code += "    let under=clamp(-low/max(1.e-7,high-low),0.,1.);\n"
+    code += "    let bottom=max(0.,low);\n"
+    code += "    let width=max(0.,high)-bottom;\n"
+    code += "    let approx=1.-width*.5;\n"
+    code += "    let ratio=select((1.-exp(-width))/max(width,.00001),approx,width<.001);\n"
+    code += "    let mean=mix(exp(-bottom)*ratio,1.,under);\n"
+    code += "    let layer=mistDensity*mean;\n"
+    code += "    let total=layer+f.fog.w;\n"
+    code += "    let opacity=1.-exp(-total*distance(eye,p));\n"
+    code += "    let color=mix(f.fog.rgb,vec3f(mistRed,mistGreen,mistBlue),layer/max(total,1.e-20));\n"
+    code += "    return mix(light,color,opacity);\n"
+    code += "}\n"
+    return code
+}
+
 func lighting(s: browser.Value) -> str {
     let pbr = s.pbr
     let layers = s.openPBR
@@ -1401,6 +1456,9 @@ func lighting(s: browser.Value) -> str {
     let specular = s.specular
     let open = browser.Global().String.fromCharCode(123)
     var code = ""
+    if s.heightFog {
+        code += heightAirShader()
+    }
     if pbr {
         code += materialShader() + mappedLights()
         if s.softShadows {
@@ -1649,11 +1707,20 @@ func lighting(s: browser.Value) -> str {
         code += "        color = mix(color,(l.rgb+r.rgb)*0.5,wet);\n"
         code += "    }\n"
     }
-    code += "    let haze = 1.0-exp(-f.fog.w*distance(f.eye.xyz,v.pos));\n"
-    if hdr {
-        code += "    return vec4f(clamp(mix(color,f.fog.rgb,haze),vec3f(0),vec3f(60000)),1);\n"
+    if s.heightFog {
+        code += "    let aerial=heightAir(color,f.eye.xyz,v.pos);\n"
+        if hdr {
+            code += "    return vec4f(clamp(aerial,vec3f(0),vec3f(60000)),1);\n"
+        } else {
+            code += "    return vec4f(sqrt(max(aerial,vec3f(0))),1);\n"
+        }
     } else {
-        code += "    return vec4f(sqrt(mix(color,f.fog.rgb,haze)),1);\n"
+        code += "    let haze = 1.0-exp(-f.fog.w*distance(f.eye.xyz,v.pos));\n"
+        if hdr {
+            code += "    return vec4f(clamp(mix(color,f.fog.rgb,haze),vec3f(0),vec3f(60000)),1);\n"
+        } else {
+            code += "    return vec4f(sqrt(mix(color,f.fog.rgb,haze)),1);\n"
+        }
     }
     code += "}\n"
     return code
@@ -1836,7 +1903,15 @@ func reflections(s: browser.Value) -> str {
     } else {
         code += "    let sky = 0.22+0.31*max(0.0,dot(normalize(v.normal),f.sun.xyz));\n"
     }
-    code += "    let hdr = albedo*sky+glow;\n"
+    if s.heightFog {
+        // Only the reflected leg ends up in this texture. The surface
+        // shader will account for the distance from the eye to the plane.
+        code += "    let source=vec3f(f.eye.x,2.*planeY-f.eye.y,f.eye.z);\n"
+        code += "    let t=clamp((planeY-source.y)/max(1.e-6,v.pos.y-source.y),0.,1.);\n"
+        code += "    let hdr=heightAir(albedo*sky+glow,mix(source,v.pos,t),v.pos);\n"
+    } else {
+        code += "    let hdr = albedo*sky+glow;\n"
+    }
     if s.hdr {
         code += "    return vec4f(min(hdr,vec3f(60000)),1);\n"
     } else {
