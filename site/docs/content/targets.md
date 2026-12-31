@@ -29,7 +29,7 @@ The **target** says what kind of thing you get. `kuda targets` prints the list.
 | --- | --- | --- |
 | `native` | A program | An executable file |
 | `wasm32` | Functions and data with no host I/O | A WebAssembly module |
-| `browser` | One file that uses `x.browser` | JavaScript for a page |
+| `browser` | A file or package directory (uses `x.browser` or scene modules) | One ES module JavaScript file (up to 1 MiB) |
 | `gopkg` | One file with numeric functions | A Go source file |
 | `ptx` | One file with loops over lists | Code for NVIDIA GPUs |
 | `webgpu` | A graph of Selena shaders | An HTML page that draws with WebGPU |
@@ -74,8 +74,12 @@ kuda cell-run ./hello
 | `--seal-ro=/srv/data` | With `--seal`: opens files for reading only below this folder. The path starts with `/` |
 | `--seal-rw=/srv/out` | With `--seal`: opens files for reading and writing only below this folder. The path starts with `/` |
 | `--seal-deny=name,...` | Refuses these system calls too |
+| `--facts` | With `--seal`: writes `<binary>.facts.json` and records its SHA-256 digest in the receipt |
+| `--direct-display` | On `linux/amd64` with `/window:rw` and `/gpu:rw`: uses `VK_KHR_display` or headless Vulkan instead of X11/XCB |
 
-The list is also written to `hello.seal.json`, so you can read it before you start the program. `--seal` needs Linux 6.2 or later. On an older kernel the program ends with status 71 before `main` starts. A program that makes a call outside the list is killed, and the shell shows status 159. A sealed program for `linux/arm64` builds too, but the project's tests check only its file and do not run it.
+The seal manifest is also written to `hello.seal.json`, and signed receipts can be verified with `kuda verify-receipt --require-signed --pubkey <hex> --require-facts ./hello` (ML-DSA-65). `--seal` needs Linux 6.2 or later. On an older kernel the program ends with status 71 before `main` starts. A program that makes a call outside the list is killed, and the shell shows status 159. A sealed program for `linux/arm64` builds too, but the project's tests check only its file and do not run it.
+
+On macOS arm64 and Windows amd64, where Linux ELF seals do not exist, `std.cell.SpawnPinned` supervises workers by comparing the worker binary on disk against trusted bytes embedded with `@embed_bytes`, launching inside `sandbox-exec` (macOS) or an AppContainer job object (Windows). See [CELLS_RUNTIME.md](https://github.com/odvcencio/kuda/blob/main/docs/CELLS_RUNTIME.md#pinned-desktop-workers).
 
 `kuda cell-run` starts a sealed program for amd64 in a sandbox: `--ro` and `--rw` name the folders that it may see, and `--timeout` limits its time in milliseconds. It refuses a program without a seal. [Capabilities](/docs/capabilities) explains what the seal does not protect.
 
@@ -132,7 +136,7 @@ kuda build --target=browser sum_page.kd sum_page.mjs
 
 Serve `sum.wasm` and `sum_page.mjs` from the root of the same site. Load `<script type="module" src="/sum_page.mjs"></script>` in a page there. The console prints `10`.
 
-Functions can use numbers, lists, structs with methods, constants and variables of the package, and functions of `std.math` such as `math.sqrt` and `math.sin`. The build refuses a few of these, such as `math.log`, `math.pow` and `math.tanh`. They cannot use values of the type `str`, tuples, closures, vectors such as `Vec<f32, 4>`, or anything that needs a capability.
+Functions can use numbers up to 64 bits, slices, structs with methods, globals, constant numeric tables, optionals, error unions (`T ! E`, `void ! E`, and linked `!T`), zero-import `std.sci` (intervals, strided views, reverse-mode AD, TurboQuant), and `math.sqrt`/`math.sin`. Elementwise `[M]f32` loops (`+`, `-`, `*`, `/`, scalar broadcasts, `math.sqrt`, in-place, scalar tail) automatically lower to WebAssembly **`simd128` (`0xfd`)** instructions. Explicit `Vec<f32, 4>` types, `str` values, tuples, closures, enums with data, and capabilities are not supported on `wasm32` yet; the build refuses unsupported constructs (`math.log`, `math.pow`, `math.tanh`, etc.) at the source line.
 
 A folder with several files builds in the same way. A folder can also use functions of `std.text` and `std.web` that only compute. Save this as `page/escape.kd`:
 
@@ -157,13 +161,14 @@ kuda build --target=wasm32 page page.wasm
 
 ## JavaScript for a page
 
-The target `browser` writes JavaScript that works with the elements of a page:
+The target `browser` compiles a single file or a **package directory** into JavaScript for a page, linking local Kuda imports into one ES module:
 
 ```sh
 kuda build --target=browser page.kd page.js
+kuda build --target=browser --compact ./web_pkg bundle.mjs
 ```
 
-[Web servers and pages](/docs/web-and-kdm) has a sample with a button. To send fewer bytes to the page, add `--compact` after `--target=browser`: it removes line breaks and spaces and shortens the names inside the file. The names in `@export("...")` stay.
+When a browser package imports `std.scene`, `std.scene3d`, `std.camera`, or `std.render`, Kuda automatically bundles those modules (including OpenPBR surface layers, temporal AA/motion blur, and GPU shallow-water reflections) and embeds the camera WebAssembly runtime. Use `--compact` to minify output and preserve `@export("...")` names; emitted bundles have a 1 MiB limit. [Web servers and pages](/docs/web-and-kdm) has a sample with a button.
 
 ## WebGPU pages from Selena
 
