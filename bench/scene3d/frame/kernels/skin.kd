@@ -18,13 +18,14 @@ struct Points {
     z: [RigLanes]f32,
 }
 
+// Store each batch in consumption order, from animation to inverse bind.
 struct Joint {
-    rest: Points,
-    inverseBind: Points,
     sinA: [RigLanes]f32,
     cosA: [RigLanes]f32,
     cosB: [RigLanes]f32,
     sinB: [RigLanes]f32,
+    rest: Points,
+    inverseBind: Points,
 }
 
 // Column-major affine transform with an implicit last row (0, 0, 0, 1).
@@ -35,6 +36,15 @@ struct Affine {
     t: Points,
 }
 
+// Reused across bones. The renderer stores the determinant in the
+// first column's padding lane.
+struct Normal {
+    x: Points,
+    det: [RigLanes]f32,
+    y: Points,
+    z: Points,
+}
+
 var joints: [Batches]Joint
 
 var roots: [RigGroups]Points
@@ -43,9 +53,15 @@ var local: Affine
 
 var world: [Bones]Affine
 
+// Place scratch buffers between the large arrays so the world, skin
+// and normal streams start at different offsets within a 4 KiB page.
+var normal: Normal
+
 // Splitting the rig index into group and lane preserves the renderer's
 // contiguous sequence of 64 bones per rig.
 var skinMatrices: [RigGroups][RigLanes][Bones][16]f32
+
+var translation: Points
 
 var normals: [RigGroups][RigLanes][Bones][12]f32
 
@@ -99,9 +115,9 @@ func animate(j: usize, s: f32, c: f32) {
         let qx = x * w
         let qy = y * w
         let qz = z * w
-        local.t.x[i] = joints[j].rest.x[i] + a * 0.015f32
-        local.t.y[i] = joints[j].rest.y[i] + b * 0.01f32
-        local.t.z[i] = joints[j].rest.z[i] + h * 0.015f32
+        local.t.x[i] = a * 0.015f32 + joints[j].rest.x[i]
+        local.t.y[i] = b * 0.01f32 + joints[j].rest.y[i]
+        local.t.z[i] = h * 0.015f32 + joints[j].rest.z[i]
         let sx = 1.0f32 + a * 0.05f32
         let sy = 1.0f32 + b * 0.05f32
         let sz = 1.0f32 - h * 0.05f32
@@ -126,70 +142,65 @@ func animate(j: usize, s: f32, c: f32) {
     }
 }
 
-// Reuse each parent row across columns. Keep pairwise addition for translation.
-func compose(b: usize, parent: usize) {
-    for i in 0..RigLanes {
-        let xx = local.x.x[i]
-        let xy = local.x.y[i]
-        let xz = local.x.z[i]
-        let yx = local.y.x[i]
-        let yy = local.y.y[i]
-        let yz = local.y.z[i]
-        let pxx = world[parent].x.x[i]
-        let pyx = world[parent].y.x[i]
-        let pzx = world[parent].z.x[i]
-        world[b].x.x[i] = (pxx * xx + pyx * xy) + pzx * xz
-        world[b].y.x[i] = (pxx * yx + pyx * yy) + pzx * yz
-        let pxy = world[parent].x.y[i]
-        let pyy = world[parent].y.y[i]
-        let pzy = world[parent].z.y[i]
-        world[b].x.y[i] = (pxy * xx + pyy * xy) + pzy * xz
-        world[b].y.y[i] = (pxy * yx + pyy * yy) + pzy * yz
-        let pxz = world[parent].x.z[i]
-        let pyz = world[parent].y.z[i]
-        let pzz = world[parent].z.z[i]
-        world[b].x.z[i] = (pxz * xx + pyz * xy) + pzz * xz
-        world[b].y.z[i] = (pxz * yx + pyz * yy) + pzz * yz
+func composeAndPack(j: usize, b: usize) {
+    let group = j / Bones
+    if b == 0 {
+        world[0] = local
+        for i in 0..RigLanes {
+            world[0].t.x[i] += roots[group].x[i]
+            world[0].t.z[i] += roots[group].z[i]
+        }
+    } else {
+        // Reuse each parent row across columns. Keep the two pairs
+        // of terms separate when computing the translation.
+        let parent = Parent[b]
+        for i in 0..RigLanes {
+            let xx = local.x.x[i]
+            let xy = local.x.y[i]
+            let xz = local.x.z[i]
+            let yx = local.y.x[i]
+            let yy = local.y.y[i]
+            let yz = local.y.z[i]
+            let pxx = world[parent].x.x[i]
+            let pyx = world[parent].y.x[i]
+            let pzx = world[parent].z.x[i]
+            world[b].x.x[i] = (pxx * xx + pyx * xy) + pzx * xz
+            world[b].y.x[i] = (pxx * yx + pyx * yy) + pzx * yz
+            let pxy = world[parent].x.y[i]
+            let pyy = world[parent].y.y[i]
+            let pzy = world[parent].z.y[i]
+            world[b].x.y[i] = (pxy * xx + pyy * xy) + pzy * xz
+            world[b].y.y[i] = (pxy * yx + pyy * yy) + pzy * yz
+            let pxz = world[parent].x.z[i]
+            let pyz = world[parent].y.z[i]
+            let pzz = world[parent].z.z[i]
+            world[b].x.z[i] = (pxz * xx + pyz * xy) + pzz * xz
+            world[b].y.z[i] = (pxz * yx + pyz * yy) + pzz * yz
+        }
+        for i in 0..RigLanes {
+            let zx = local.z.x[i]
+            let zy = local.z.y[i]
+            let zz = local.z.z[i]
+            let tx = local.t.x[i]
+            let ty = local.t.y[i]
+            let tz = local.t.z[i]
+            let pxx = world[parent].x.x[i]
+            let pyx = world[parent].y.x[i]
+            let pzx = world[parent].z.x[i]
+            world[b].z.x[i] = (pxx * zx + pyx * zy) + pzx * zz
+            world[b].t.x[i] = (pxx * tx + pyx * ty) + (pzx * tz + world[parent].t.x[i])
+            let pxy = world[parent].x.y[i]
+            let pyy = world[parent].y.y[i]
+            let pzy = world[parent].z.y[i]
+            world[b].z.y[i] = (pxy * zx + pyy * zy) + pzy * zz
+            world[b].t.y[i] = (pxy * tx + pyy * ty) + (pzy * tz + world[parent].t.y[i])
+            let pxz = world[parent].x.z[i]
+            let pyz = world[parent].y.z[i]
+            let pzz = world[parent].z.z[i]
+            world[b].z.z[i] = (pxz * zx + pyz * zy) + pzz * zz
+            world[b].t.z[i] = (pxz * tx + pyz * ty) + (pzz * tz + world[parent].t.z[i])
+        }
     }
-    for i in 0..RigLanes {
-        let zx = local.z.x[i]
-        let zy = local.z.y[i]
-        let zz = local.z.z[i]
-        let tx = local.t.x[i]
-        let ty = local.t.y[i]
-        let tz = local.t.z[i]
-        let pxx = world[parent].x.x[i]
-        let pyx = world[parent].y.x[i]
-        let pzx = world[parent].z.x[i]
-        world[b].z.x[i] = (pxx * zx + pyx * zy) + pzx * zz
-        world[b].t.x[i] = (pxx * tx + pyx * ty) + (pzx * tz + world[parent].t.x[i])
-        let pxy = world[parent].x.y[i]
-        let pyy = world[parent].y.y[i]
-        let pzy = world[parent].z.y[i]
-        world[b].z.y[i] = (pxy * zx + pyy * zy) + pzy * zz
-        world[b].t.y[i] = (pxy * tx + pyy * ty) + (pzy * tz + world[parent].t.y[i])
-        let pxz = world[parent].x.z[i]
-        let pyz = world[parent].y.z[i]
-        let pzz = world[parent].z.z[i]
-        world[b].z.z[i] = (pxz * zx + pyz * zy) + pzz * zz
-        world[b].t.z[i] = (pxz * tx + pyz * ty) + (pzz * tz + world[parent].t.z[i])
-    }
-}
-
-// Reused across bones. The renderer stores the determinant in the
-// first column's padding lane.
-struct Normal {
-    x: Points,
-    det: [RigLanes]f32,
-    y: Points,
-    z: Points,
-}
-
-var normal: Normal
-
-var translation: Points
-
-func packJoint(j: usize, b: usize) {
     // The inverse bind pose is a translation, so the basis is unchanged.
     for i in 0..RigLanes {
         let x = joints[j].inverseBind.x[i]
@@ -230,7 +241,6 @@ func packJoint(j: usize, b: usize) {
     }
     // Write complete columns so the compiler can transpose each group
     // of four streams, including the homogeneous and padding words.
-    let group = j / Bones
     for i in 0..RigLanes {
         skinMatrices[group][i][b][0] = world[b].x.x[i]
         skinMatrices[group][i][b][1] = world[b].x.y[i]
@@ -274,16 +284,7 @@ func Skin(frame: u32) {
         for b in 0..Bones {
             let j = group * Bones + b
             animate(j, s, c)
-            if b == 0 {
-                world[0] = local
-                for i in 0..RigLanes {
-                    world[0].t.x[i] += roots[group].x[i]
-                    world[0].t.z[i] += roots[group].z[i]
-                }
-            } else {
-                compose(b, Parent[b])
-            }
-            packJoint(j, b)
+            composeAndPack(j, b)
         }
     }
 }
@@ -292,11 +293,16 @@ test "packing writes each lane's columns and leaves adjacent bones alone" {
     let group = RigGroups - 1
     let b = Bones - 1
     let j = group * Bones + b
-    world[b] = Affine.{  }
+    local = Affine.{  }
+    let parent = Parent[b]
+    world[parent] = Affine.{  }
     for i in 0..RigLanes {
-        world[b].x.x[i] = 2.0
-        world[b].y.y[i] = 4.0
-        world[b].z.z[i] = 8.0
+        world[parent].x.x[i] = 1.0
+        world[parent].y.y[i] = 1.0
+        world[parent].z.z[i] = 1.0
+        local.x.x[i] = 2.0
+        local.y.y[i] = 4.0
+        local.z.z[i] = 8.0
         joints[j].inverseBind.x[i] = i as f32
         joints[j].inverseBind.y[i] = (i + 1) as f32
         joints[j].inverseBind.z[i] = (i + 2) as f32
@@ -305,7 +311,7 @@ test "packing writes each lane's columns and leaves adjacent bones alone" {
         skinMatrices[group][i][b][11] = 21.0
         normals[group][i][b][7] = 23.0
     }
-    packJoint(j, b)
+    composeAndPack(j, b)
     for i in 0..RigLanes {
         let m = skinMatrices[group][i][b]
         let n = normals[group][i][b]
