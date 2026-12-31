@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [Direct Vulkan display](docs/SELENA_GRAPHS.md#direct-vulkan-display-on-linux) on Linux amd64 with `--direct-display`, including headless presentation.
+- [Pinned desktop cells](docs/CELLS_RUNTIME.md#pinned-desktop-workers) on macOS arm64 and Windows amd64 with framed pipes and optional outbound network. Windows Factotum clients can connect to local Unix-domain sockets.
+
 - [Export a textured OpenPBR material](docs/PACKAGES_AND_STDLIB.md#export-a-textured-openpbr-material) with `std.mtlx`. The MaterialX graph connects base color, metalness, specular roughness and tangent-space normal images. It can also carry occlusion and height maps.
 
 - Browser scenes can enable [temporal antialiasing and motion blur](docs/BROWSER_SCENE.md#keep-moving-edges-steady) with `film.temporal`. Call `scene3d.resetHistory` before a cut. The [kinetic sculpture](examples/browser_motion/main.kd) demonstrates both.

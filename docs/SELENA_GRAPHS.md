@@ -1009,3 +1009,23 @@ restores the previous mesh state. Both slices can be reused on return.
 The command needs `/window:rw` and returns false for an invalid batch
 or an unavailable context. Read the back buffer before `window.flip()`
 only when a capture is needed.
+
+## Direct Vulkan display on Linux
+
+Use `kuda build --direct-display -o viewer viewer.kd` for a Linux amd64
+application that uses both `/window:rw` and `/gpu:rw`. Its only direct
+graphics dependency is the Vulkan loader. The option selects a different
+window runtime at build time. It never contacts a desktop display server.
+
+Call `std.window.Open` and present with `gpu.present_spirv`. A visible
+window needs the foreground Linux virtual console on standard input and
+a driver exposing a usable `VK_KHR_display` plane and mode. Kuda centers
+the requested image on a mode large enough to contain it. The console
+supports keyboard input. Ctrl+Q ends polling. Always close the window
+to restore the terminal. A hidden window uses `VK_EXT_headless_surface`
+and never takes a physical screen. Unsupported drivers return an error.
+
+The runtime keeps the Vulkan device, surface and swapchain between
+successful frames and releases them at window close. It waits for each
+submission and uses a separate presentation semaphore for each image.
+The software pixel-buffer `Window.Present` API is unavailable in this mode.

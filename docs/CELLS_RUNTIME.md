@@ -114,3 +114,57 @@ The sandbox needs user namespaces and version 3 of Landlock, the part of Linux t
 ## The earlier `cell-run`
 
 The Go-based compiler, now retired, had another command with this name. It took a source file and used the separate `cells` project. Nothing of it is left in this repository. Its measurements are in [Benchmarks](../BENCHMARKS.md).
+
+## Pinned desktop workers
+
+On macOS arm64 and Windows amd64, compile the worker first. Embed the
+trusted image into its supervisor so a changed worker fails the comparison
+before launch. For example, build the Windows supervisor with these commands.
+
+```sh
+kuda build --platform=windows/amd64 -o worker.exe worker.kd
+kuda build --platform=windows/amd64 --embed worker=worker.exe -o supervisor.exe supervisor.kd
+```
+
+Give the supervisor a trusted, absolute path to the installed worker.
+
+```kuda
+var config: cell.CellConfig
+config.binary_path = path
+config.shm_fd = -1
+var worker = cell.SpawnPinned(config, @embed_bytes("worker"))
+guard worker.err == 0 else { return 1 }
+defer cell.Close(&mut worker.val)
+```
+
+The supervisor needs `/fs:ro` and `/proc:exec`. Use `WriteFrame` and
+`ReadFrame` on the returned pipes. Workers use `ReadFrameStdio` and
+`WriteFrameStdio`. A successful spawn starts the platform launcher. Use
+an application handshake to confirm that the worker initialized.
+
+- On macOS the launcher uses `posix_spawn`, an empty environment, two
+  explicit pipe actions and a deny-by-default `sandbox-exec` profile. It
+  allows the worker image, system libraries, system queries and a read
+  of the root directory itself. Launch requires the system sandbox utility.
+- On Windows each launch creates an AppContainer profile. Its job limits
+  it to one process and ends it when the last job handle closes. Normal
+  teardown removes the profile. The startup block includes only the
+  application data, profile, Windows and system drive directory variables.
+  Install on a local drive. Windows can still grant access to resources
+  shared with all application packages.
+- `allow_net` enables outbound IP on macOS or the Windows internetClient
+  capability. Workers cannot request extra arguments, filesystem grants,
+  shared memory, inherited environment, Linux resource limits or weaker
+  isolation. Unsupported configurations fail before launch.
+
+The supervisor trusts its embedded bytes and the installation directory.
+Keep both executables outside directories writable by untrusted users.
+The comparison and OS launch use separate path operations. There is no
+protection against replacement by a concurrent writer between those steps.
+Linux `Spawn`, `VerifySeal`, `Probe` and `cell-run` keep their ELF and
+namespace contracts.
+
+To check a desktop host, build `scripts/testdata/desktop_cell.kd` for it,
+then run that program with the absolute path of a nonempty private test
+file. The supervisor checks its own access first. The worker must fail
+both the file read and the connection to the supervisor's loopback listener.
