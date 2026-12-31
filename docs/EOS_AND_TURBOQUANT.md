@@ -97,6 +97,47 @@ Set `"prompt_lookup": false` to disable it. Compare `timings.draft_tokens`
 and `timings.accepted_tokens` to check whether lookup helps your workload.
 Drafts do not count as extra workers or increase the completion limit.
 
+### Predict several tokens with the Glimmer assistant
+
+For novel text, put the matching Muse Glimmer 1.5 30B NVFP4 DFlash2
+assistant next to the target shards. From the model directory, link the
+assistant's single weight file and restart the server.
+
+```sh
+ln -s /path/to/assistant/model.safetensors assistant.safetensors
+```
+
+Check for `"assistant":"dflash2"` in `GET /health`. The target runs on
+its own when the file is absent. The assistant adds about 1.7 GiB of
+weights and 640 MiB of key and value buffers, plus scratch space.
+A mapped checkpoint with missing or incompatible tensors stops startup.
+
+The assistant reads the residuals after layers 1, 13, 25, 37 and 49.
+It sees the last emitted token and predicts the masked positions together.
+The selector keeps the best candidate in each of 4,096 vocabulary stripes
+and rescores the best 16 of those with its learned transition scores.
+This shortlist can miss a candidate. Glimmer verifies every proposed
+token using causal attention and emits its own prediction at a mismatch.
+Only verified positions advance the cache.
+
+With one active decode stream, the server tries a prompt match first,
+then asks the assistant for two tokens. It stops asking the assistant
+for the rest of that request if fewer than six guesses match in eight
+verification passes. An explicit `"draft_depth"` of `1`, `2` or `3`
+fixes the proposal count and disables that backoff. Shared decoding
+takes priority and disables the assistant for those requests. The
+remaining context and output limits always apply.
+
+For a greedy control set `"prompt_lookup": false` and `"draft_depth": 0`.
+This skips both proposal sources. An installed assistant still prepares
+prompt keys and values so later requests can reuse that prompt.
+Compare `timings.decode_ms` on identical outputs at `peak_batch` one.
+`draft_ms` measures the proposal part of `decode_ms` and `draft_passes`
+counts assistant calls. The draft and accepted token counts include
+both proposal sources. Disable prompt lookup to isolate the assistant.
+
+### Metal projection sizes
+
 The Metal backend multiplies up to 64 prompt positions in one dispatch per
 projection. Two sets of four SIMD groups share each weight tile. For up
 to 32 positions, only the first set runs. Single-token projections share

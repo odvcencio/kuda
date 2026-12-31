@@ -1,0 +1,134 @@
+pkg glimmer
+
+import (
+    std.json
+    std.selena
+    std.text
+)
+
+// The NVFP4 Glimmer assistant shares the target embedding and output head.
+// Five groups of 29 buffers precede the projection, norms and selector.
+const draftBase: u32 = 2000
+
+var draftSizes: [153]usize
+
+var draftViews: [153][]u8
+
+var assistant: bool
+
+func draftSlot(name: []u8) -> usize {
+    let suffix = [".weight", ".weight_scale", ".weight_scale_2"]
+    let globals = ["fc.weight", "fc.weight_scale", "fc.weight_scale_2", "hidden_norm.weight", "norm.weight", "candidate_selector.hidden_projection.weight", "candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook"]
+    for j in 0..globals.len {
+        if name.as_str() == globals[j] {
+            return 145 + j
+        }
+    }
+    if name.len < 10 || name[..7].as_str() != "layers." || name[7] < 48 || name[7] > 52 || name[8] != 46 {
+        return draftSizes.len
+    }
+    let base = (name[7] as usize - 48) * 29
+    let part = name[9..]
+    let extras = ["input_layernorm.weight", "post_attention_layernorm.weight", "self_attn.q_norm.weight", "self_attn.k_norm.weight", "attention_conv.base_kernel", "attention_conv.kernel_projection.weight", "mlp_conv.base_kernel", "mlp_conv.kernel_projection.weight"]
+    for j in 0..extras.len {
+        if part.as_str() == extras[j] {
+            return base + 21 + j
+        }
+    }
+    let matrices = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"]
+    for s in 0..3 {
+        let stem = text.TrimSuffix(part, suffix[s].bytes())
+        if stem.len != part.len {
+            for j in 0..matrices.len {
+                if stem.as_str() == matrices[j] {
+                    return base + j * 3 + s
+                }
+            }
+        }
+    }
+    return draftSizes.len
+}
+
+func validDraft(id: usize, meta: []u8, size: usize) -> bool {
+    if id >= draftSizes.len {
+        return false
+    }
+    let dtype = rawField(meta, b"dtype").as_str()
+    let kind = id % 29
+    var shape = json.NewArrIter(rawField(meta, b"shape")) ?? json.ArrIter.{  }
+    let rows = number(shape.Next() ?? b"")
+    if id >= 148 || kind >= 21 {
+        let dims = [6656usize, 6656, 128, 128, 2, 1664, 2, 1664, 6656, 6656, 256, 202048, 202048]
+        let cols = [1usize, 1, 1, 1, 6656, 6656, 6656, 6656, 1, 1, 6656, 256, 256]
+        var j = 0usize
+        if id >= 148 {
+            j = id - 140
+        } else {
+            j = kind - 21
+        }
+        if dtype != "\"BF16\"" || rows != dims[j] {
+            return false
+        }
+        var count = rows
+        if j == 4 || j == 6 {
+            if number(shape.Next() ?? b"") != 2 {
+                return false
+            }
+            count *= 2
+        }
+        if cols[j] > 1 && number(shape.Next() ?? b"") != cols[j] {
+            return false
+        }
+        return shape.pos == shape.data.len && size == 2 * count * cols[j]
+    }
+    if kind % 3 == 2 {
+        return size == 4 && dtype == "\"F32\"" && shape.data.as_str() == "[]"
+    }
+    var index = kind / 3
+    if id >= 145 {
+        index = 7
+    }
+    let widths = [6656usize, 6656, 6656, 4096, 6656, 6656, 19968, 33280]
+    let heights = [4096usize, 1024, 1024, 6656, 19968, 19968, 6656, 6656]
+    let cols = number(shape.Next() ?? b"")
+    if rows != heights[index] || shape.pos != shape.data.len || size != rows * cols {
+        return false
+    }
+    if kind % 3 == 0 {
+        return dtype == "\"U8\"" && cols == widths[index] / 2
+    }
+    return dtype == "\"F8_E4M3\"" && cols == widths[index] / 16
+}
+
+func loadAssistant() -> bool uses /fs:ro, /gpu:rw, /io/stderr:wo {
+    let data = fs.mmap_ro("assistant.safetensors") ?? b""
+    if data.len == 0 {
+        return true
+    }
+    defer fs.munmap(data)
+    if !readShard(data, true) {
+        return false
+    }
+    for i in 0..draftSizes.len {
+        if draftSizes[i] == 0 {
+            eprintln("missing draft slot {}", i)
+            return false
+        }
+    }
+    if selena.ResidentBuffers(draftBase as usize, draftSizes, draftViews) != 0 {
+        return false
+    }
+    // One target-aligned KV pair per draft layer, plus tap and conv scratch.
+    var lengths: [15]usize
+    var empty: [15][]u8
+    for i in 0..10 {
+        lengths[i] = 4 * 8192 * 1024 * 2
+    }
+    lengths[10] = batchTokens * 33280 * 4
+    lengths[11] = batchTokens * 1664 * 4
+    lengths[12] = 4 * 256 * 4
+    lengths[13] = 4 * 4096 * 8
+    lengths[14] = 4 * 16 * 8
+    assistant = selena.ResidentBuffers(2200, lengths, empty) == 0
+    return assistant
+}

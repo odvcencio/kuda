@@ -1,0 +1,153 @@
+pkg glimmer
+
+import std.selena
+
+const taps: u32 = 2210
+
+const deltas: u32 = 2211
+
+// Each draft layer has two pre-normalized residual sublayers.
+// The learned convolution has distinct input/output filters.
+func draftFilter(src: u32, dst: u32, base: u32, side: u32, count: u32) {
+    let slots = [src, base, deltas, dst]
+    let params = [side]
+    batch.Dispatch(13, 13, count, 128, slots, params)
+}
+
+func draftInput(norm: u32, conv: u32, count: u32) {
+    normalize(residual, norm, hidden, 3, count)
+    let slots = [conv + 1, hidden, deltas]
+    let params = [1664u32, count]
+    batch.Dispatch(12, 208, 1, 256, slots, params)
+    draftFilter(hidden, projected, conv, 0, count)
+}
+
+func draftKV(layer: u32, src: u32, offset: u32, count: u32) {
+    let base = draftBase + layer * 29
+    let cache = 2200u32 + layer * 2
+    project(base + 3, src, keys, 6656, 1024, count, 0)
+    project(base + 6, src, values, 6656, 1024, count, 0)
+    let slots = [keys, values, base + 24, cache, cache + 1]
+    let params = [offset]
+    batch.Dispatch(14, 8, count, 32, slots, params)
+}
+
+func captureTap(layer: u32, count: u32) {
+    if layer % 12 == 1 {
+        let slots = [residual, taps]
+        let params = [layer / 12]
+        batch.Dispatch(11, 13, count, 128, slots, params)
+    }
+}
+
+// Context projections follow the target's absolute KV coordinates. The
+// causal verifier overwrites stale rows before any can become visible.
+func ingestTaps(offset: u32, count: u32) {
+    project(draftBase + 145, taps, projected, 33280, 6656, count, 0)
+    normalize(projected, draftBase + 148, hidden, 3, count)
+    for i in 0..5 {
+        draftKV(i as u32, hidden, offset, count)
+    }
+}
+
+func draftLayer(layer: u32, offset: u32, count: u32) {
+    let base = draftBase + layer * 29
+    let cache = 2200u32 + layer * 2
+    draftInput(base + 21, base + 25, count)
+    project(base, projected, queries, 6656, 4096, count, 0)
+    draftKV(layer, projected, offset, count)
+    let attn = [queries, base + 23, cache, cache + 1, attention]
+    let params = [offset, count]
+    batch.Dispatch(15, 32, count, 256, attn, params)
+    project(base + 9, attention, hidden, 4096, 6656, count, 0)
+    draftFilter(hidden, residual, base + 25, 1, count)
+    draftInput(base + 22, base + 27, count)
+    project(base + 12, projected, gate, 6656, 19968, count, 0)
+    project(base + 15, projected, up, 6656, 19968, count, 0)
+    let activation = [gate, up]
+    batch.Dispatch(6, 78 * count, 1, 256, activation, params[..0])
+    project(base + 18, gate, hidden, 19968, 6656, count, 0)
+    draftFilter(hidden, residual, base + 27, 1, count)
+}
+
+func draftGraph(anchor: u32, offset: u32, depth: u32) {
+    batch.Reset()
+    let count = depth + 1
+    let ids = [anchor, 201818, 201818, 201818]
+    let embedding = [1456u32, 1457, 1458, residual]
+    batch.Dispatch(0, 13, count, 128, embedding, ids)
+    for i in 0..5 {
+        draftLayer(i as u32, offset, count)
+    }
+    let masks = [residual, projected]
+    batch.Dispatch(16, 13, depth, 128, masks, ids[..0])
+    normalize(projected, draftBase + 149, hidden, 3, depth)
+    let dense = [draftBase + 150, hidden, 2212]
+    let dims = [256u32, depth]
+    batch.Dispatch(12, 32, 1, 256, dense, dims)
+    project(1459, hidden, logits, 6656, 202048, depth, 0)
+    let partial = [logits, 2213]
+    batch.Dispatch(17, 16, depth, 256, partial, ids[..0])
+    let top = [2213u32, 2214]
+    batch.Dispatch(18, 1, depth, 256, top, ids[..0])
+    let select = [2214u32, 2212, draftBase + 151, draftBase + 152, winner]
+    let params = [anchor, depth]
+    batch.Dispatch(19, 1, 1, 32, select, params)
+}
+
+func draftWidth(j: &Job) -> usize {
+    if j.depth == 0 || j.depth > 3 || j.pos >= tokens.len || j.n >= j.limit {
+        return 1
+    }
+    var width = j.depth + 1
+    if width > tokens.len - j.pos {
+        width = tokens.len - j.pos
+    }
+    if width > j.limit - j.n {
+        width = j.limit - j.n
+    }
+    return width
+}
+
+func predictDraft(i: usize, mut ids: []mut u32) -> usize uses /gpu:rw {
+    let width = draftWidth(&jobs[i])
+    if width <= 1 {
+        return 1
+    }
+    decodeRows = width
+    draftGraph(ids[0], positions[0], (width - 1) as u32)
+    decodeRows = 0
+    var result: [12]u8
+    if selena.SubmitComputeBatch(&batch, winner, result[..(width - 1) * 4]) != 0 {
+        jobs[i].depth = 0
+        return 1
+    }
+    jobs[i].draftPasses += 1
+    for k in 1..width {
+        let j = (k - 1) * 4
+        ids[k] = result[j] as u32 + (result[j + 1] as u32) * 256 + (result[j + 2] as u32) * 65536 + (result[j + 3] as u32) * 16777216
+        if ids[k] >= 200000 {
+            return k
+        }
+        positions[k] = positions[0] + k as u32
+    }
+    return width
+}
+
+// At two guesses per pass, three-row verification plus drafting costs
+// roughly 1.8 single steps on the M4 Pro. Back off on sustained misses.
+// Explicit depths stay fixed so callers can measure each width.
+func observeDraft(j: &mut Job, hits: usize) {
+    if !j.adaptive {
+        return
+    }
+    j.windowPasses += 1
+    j.windowHits += hits
+    if j.windowPasses == 8 {
+        if j.windowHits < 6 {
+            j.depth = 0
+        }
+        j.windowPasses = 0
+        j.windowHits = 0
+    }
+}

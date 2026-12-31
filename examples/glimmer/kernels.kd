@@ -262,5 +262,154 @@ kernel void bestToken(device const float *logits, device uint *token, uint2 t [[
         token[t.y]=index;
     }
 }
+// Keep the five residual taps contiguous within each token.
+kernel void collectTap(device const float4 *x, device float4 *out, constant uint *p,
+                       uint2 t [[thread_position_in_grid]]) {
+    out[(5*t.y+p[0])*1664+t.x]=x[t.y*1664+t.x];
+}
+inline float4 widenBF(device const ushort4 *w, uint i) {
+    return as_type<float4>(uint4(w[i])<<16);
+}
+// One SIMD group projects one output channel of each draft row.
+kernel void draftDense(device const ushort4 *w, device const float4 *x, device float *out,
+                       constant uint *p, uint i [[thread_position_in_grid]]) {
+    uint row=i/32, lane=i%32;
+    float acc[4]={};
+    for(uint j=lane;j<1664;j+=32) {
+        float4 a=widenBF(w,row*1664+j);
+        for(uint t=0;t<p[1];t++) acc[t]+=dot(a,x[t*1664+j]);
+    }
+    for(uint t=0;t<p[1];t++) {
+        float v=simd_sum(acc[t]);
+        if(!lane) out[t*p[0]+row]=v;
+    }
+}
+// Two causal taps. Each group of 16 channels shares one learned delta.
+// The output convolution uses the same deltas and adds the residual.
+kernel void draftConv(device const float4 *x, device const ushort4 *base, device const float *delta,
+                      device float4 *out, constant uint *p, uint2 t [[thread_position_in_grid]]) {
+    uint j=t.y*1664+t.x, side=p[0]*2;
+    float4 v=0;
+    for(uint lag=0;lag<2 && lag<=t.y;lag++) {
+        uint tap=side+lag;
+        float d=delta[t.y*1664+tap*416+t.x/4];
+        v+=x[j-lag*1664]*(widenBF(base,tap*1664+t.x)+d);
+    }
+    if(side) v+=out[j];
+    out[j]=v;
+}
+// Target context and the temporary noncausal block occupy disjoint
+// ranges. The next verified target pass replaces tentative KV rows.
+kernel void draftKV(device const float2 *x, device const float2 *v, device const ushort2 *norm,
+                    device half2 *keys, device half2 *values, constant uint *p,
+                    uint2 t [[thread_position_in_grid]]) {
+    uint i=t.x%32, j=t.y*512+(t.x/32)*64+i;
+    float2 a=x[j], b=x[j+32];
+    float scale=rsqrt(simd_sum(dot(a,a)+dot(b,b))/128.f+1e-5f);
+    a*=scale*as_type<float2>(uint2(norm[i])<<16);
+    b*=scale*as_type<float2>(uint2(norm[i+32])<<16);
+    float2 angle=float(p[0]%8192+t.y)*pow(float2(500000.f),-float2(2*i,2*i+1)/64.f);
+    uint dst=p[0]*512+j;
+    keys[dst]=half2(a*cos(angle)-b*sin(angle));
+    keys[dst+32]=half2(b*cos(angle)+a*sin(angle));
+    values[dst]=half2(v[j]); values[dst+32]=half2(v[j+32]);
+}
+kernel void draftAttention(device const float2 *q, device const ushort2 *norm,
+                           device const half2 *keys, device const half2 *values,
+                           device float2 *out, constant uint *p,
+                           uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint h=group.x, row=group.y, j=row*2048+h*64+lane;
+    float2 a=q[j], b=q[j+32];
+    float scale=rsqrt(simd_sum(dot(a,a)+dot(b,b))/128.f+1e-5f);
+    a*=scale*as_type<float2>(uint2(norm[lane])<<16);
+    b*=scale*as_type<float2>(uint2(norm[lane+32])<<16);
+    uint pos=p[0]%8192+row;
+    float2 angle=float(pos)*pow(float2(500000.f),-float2(2*lane,2*lane+1)/64.f);
+    float4 query=float4(a*cos(angle)-b*sin(angle),b*cos(angle)+a*sin(angle))*0.088388347648f;
+    uint first=p[0]-p[0]%8192+(pos>=2048 ? pos-2047 : 0);
+    float m=-1e30f, denom=0;
+    float4 sum=0;
+    for(uint k=first+sg;k<p[0]+p[1];k+=8) {
+        uint z=k*512+(h/4)*64+lane;
+        float score=simd_sum(dot(query,float4(half4(keys[z],keys[z+32]))));
+        float next=max(m,score), prev=exp(m-next), add=exp(score-next);
+        sum=sum*prev+add*float4(half4(values[z],values[z+32]));
+        denom=denom*prev+add; m=next;
+    }
+    threadgroup float4 partial[256];
+    threadgroup float2 stats[8];
+    partial[sg*32+lane]=sum;
+    if(!lane) stats[sg]=float2(m,denom);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(sg) return;
+    for(uint k=1;k<8;k++) m=max(m,stats[k].x);
+    sum=0; denom=0;
+    for(uint k=0;k<8;k++) {
+        float factor=exp(stats[k].x-m);
+        sum+=factor*partial[k*32+lane];
+        denom+=factor*stats[k].y;
+    }
+    out[j]=sum.xy/denom; out[j+32]=sum.zw/denom;
+}
+kernel void maskRows(device const float4 *x, device float4 *out, uint2 t [[thread_position_in_grid]]) {
+    uint i=t.y*1664+t.x;
+    out[i]=x[i+1664];
+}
+// A compact shortlist is sufficient for proposals. Keep one winner
+// per stripe, then score the best 16 with the learned transition term.
+struct DraftScore { float value; uint id; };
+kernel void draftStripes(device const float *logits, device DraftScore *buf, uint2 t [[thread_position_in_grid]]) {
+    DraftScore best={-1e30f,0};
+    for(uint j=t.x;j<202048;j+=4096) {
+        float v=logits[t.y*202048+j];
+        if(v>best.value) best=DraftScore{v,j};
+    }
+    buf[t.y*4096+t.x]=best;
+}
+kernel void draftTop(device const DraftScore *buf, device DraftScore *out,
+                     uint2 t [[thread_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup DraftScore partial[16];
+    threadgroup uint taken;
+    DraftScore local[16];
+    for(uint j=0;j<16;j++) local[j]=buf[t.y*4096+t.x+256*j];
+    for(uint k=0;k<16;k++) {
+        float best=-1e30f;
+        for(uint j=0;j<16;j++) best=max(best,local[j].value);
+        best=simd_max(best);
+        uint id=202048;
+        for(uint j=0;j<16;j++) if(local[j].value==best) id=min(id,local[j].id);
+        id=simd_min(id);
+        if(!(t.x%32)) partial[sg]=DraftScore{best,id};
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(!t.x) {
+            DraftScore top=partial[0];
+            for(uint j=1;j<8;j++) if(partial[j].value>top.value) top=partial[j];
+            if(top.id>=202048) top.id=0;
+            out[t.y*16+k]=top;
+            taken=top.id;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint j=0;j<16;j++) if(local[j].id==taken) local[j].value=-1e30f;
+    }
+}
+kernel void draftSelect(device const DraftScore *top, device const float4 *z,
+                        device const ushort4 *pred, device const ushort4 *succ,
+                        device uint *out, constant uint *p, uint lane [[thread_index_in_simdgroup]]) {
+    uint prev=p[0];
+    for(uint t=0;t<p[1];t++) {
+        float high=-1e30f; uint chosen=0;
+        for(uint k=0;k<16;k++) {
+            DraftScore item=top[t*16+k];
+            float term=0;
+            for(uint r=lane;r<64;r+=32)
+                term+=dot(z[t*64+r]*widenBF(pred,prev*64+r),widenBF(succ,item.id*64+r));
+            float score=item.value+simd_sum(term);
+            if(score>high) {high=score; chosen=item.id;}
+        }
+        if(!lane) out[t]=chosen;
+        prev=chosen;
+    }
+}
 """
 }

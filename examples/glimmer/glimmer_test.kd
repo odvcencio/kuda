@@ -214,3 +214,84 @@ test "draft rows stay inside one cache slot and respect request limits" {
     assert(propose(2, ids[..]) == 1)
     jobs[2] = Job.{  }
 }
+
+test "NVFP4 assistant binds only matching draft tensor names and layouts" {
+    assert(draftSlot(b"layers.0.self_attn.q_proj.weight") == 0)
+    assert(draftSlot(b"layers.4.mlp_conv.kernel_projection.weight") == 144)
+    assert(draftSlot(b"layers.5.self_attn.q_proj.weight") == 153)
+    assert(draftSlot(b"layers.2.self_attn.k_norm.weight") == 82)
+    assert(draftSlot(b"fc.weight_scale") == 146)
+    assert(draftSlot(b"candidate_selector.successor_codebook") == 152)
+    assert(validDraft(0, b"{\"dtype\":\"U8\",\"shape\":[4096,3328]}", 4096 * 3328))
+    assert(validDraft(146, b"{\"dtype\":\"F8_E4M3\",\"shape\":[6656,2080]}", 6656 * 2080))
+    assert(!validDraft(146, b"{\"dtype\":\"F8_E4M3\",\"shape\":[6656,416]}", 6656 * 416))
+    assert(validDraft(25, b"{\"dtype\":\"BF16\",\"shape\":[2,2,6656]}", 8 * 6656))
+    assert(!validDraft(25, b"{\"dtype\":\"BF16\",\"shape\":[4,6656]}", 8 * 6656))
+    assert(!validDraft(151, b"{\"dtype\":\"BF16\",\"shape\":[202048,256]}", 256))
+    assert(!validDraft(153, b"{}", 0))
+}
+
+test "capture only five post-block states and fit context ingest into the graph" {
+    batch.Reset()
+    for i in 0..52 {
+        captureTap(i as u32, 64)
+    }
+    assert(batch.used == 45)
+    for i in 0..5 {
+        assert(batch.words[i * 9] == 11 && batch.words[i * 9 + 8] == i as u32)
+    }
+    for i in 0..52 {
+        block(i as u32, 8128, 64)
+    }
+    ingestTaps(8128, 64)
+    assert(!batch.failed && batch.used + 128 < batch.words.len)
+}
+
+test "draft graph observes KV bounds, assistant widths and request limits" {
+    var job = Job.{ depth: 3, pos: 8188, n: 2, limit: 6 }
+    assert(draftWidth(&job) == 4)
+    job.pos = 8191
+    assert(draftWidth(&job) == 1)
+    job.pos = 12
+    job.limit = 4
+    assert(draftWidth(&job) == 2)
+    job.depth = 0
+    assert(draftWidth(&job) == 1)
+    for n in 1..4 {
+        decodeRows = n + 1
+        draftGraph(123, 16380, n as u32)
+        assert(!batch.failed && batch.words[2] == n as u32 + 1)
+        var at = 0usize
+        var kv = 0usize
+        while at < batch.used {
+            let args = at + 6 + batch.words[at + 4] as usize
+            if batch.words[at] == 14 || batch.words[at] == 15 {
+                assert(batch.words[args] == 16380)
+                kv += 1
+            }
+            at = args + batch.words[at + 5] as usize
+        }
+        assert(kv == 10 && batch.words[batch.used - 1] == n as u32)
+    }
+    decodeRows = 0
+}
+
+test "adaptive drafting backs off only after a poor window" {
+    var job = Job.{ depth: 2, adaptive: true }
+    for i in 0..8 {
+        observeDraft(&mut job, 1)
+    }
+    assert(job.depth == 2 && job.windowHits == 0)
+    for i in 0..7 {
+        observeDraft(&mut job, 0)
+    }
+    assert(job.depth == 2)
+    observeDraft(&mut job, 1)
+    assert(job.depth == 0)
+    job.depth = 3
+    job.adaptive = false
+    for i in 0..8 {
+        observeDraft(&mut job, 0)
+    }
+    assert(job.depth == 3)
+}
