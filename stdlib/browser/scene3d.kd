@@ -2388,6 +2388,9 @@ func resolveTemporal(s: browser.Value, enc: browser.Value) {
     fullscreen(enc, "temporal", h.resolve, h.groups[i], h.frames[i])
     s.film.read = h.reads[i]
     s.film.combine = h.combines[i]
+    if h.contacts {
+        s.film.geometry = h.contacts[i]
+    }
     h.slot = 1 - i
     h.valid = true
 }
@@ -3050,6 +3053,9 @@ func createFilm(config: browser.Value) -> browser.Value {
     require(env.Number.isInteger(f[17]) && (f[17] == 0 || f[17] >= 3), "invalid aperture blade count")
     f[18] = setting(opts.streak ?? 0, 0, 1)
     f[19] = setting(opts.contactRadius ?? 0, 0, 60000)
+    let bounce = setting(opts.contactBounce ?? 0, 0, 1)
+    let tinted = bounce > 0
+    require(!tinted || (f[19] > 0 && f[7] > 0), "contact bounce needs contact radius and occlusion")
     let diffusion = setting(opts.diffusion ?? 0, 0, 1)
     let halation = setting(opts.halation ?? 0, 0, 1)
     let scatter = f[5] > 0 && (diffusion > 0 || halation > 0)
@@ -3060,13 +3066,14 @@ func createFilm(config: browser.Value) -> browser.Value {
     // Generate the aperture samples once. Only the first six vec4s
     // of the uniform need to change during a rack focus.
     let m = env.Math
-    let settings = browser.New(env.Float32Array, if scatter {
+    let settings = browser.New(env.Float32Array, if scatter || tinted {
         124
     } else {
         120
     })
     settings.set(f)
-    if scatter {
+    if scatter || tinted {
+        settings[122] = bounce
         settings[120] = diffusion
         settings[121] = halation
     }
@@ -3093,7 +3100,7 @@ func createFilm(config: browser.Value) -> browser.Value {
     s.glow = texture(s, small, "rgba16float", usage).createView()
     let history = config.temporal
     let contacts = f[19] > 0 && f[7] > 0
-    let module = d.createShaderModule(browser.Object.{ code: filmShader(!(!history), contacts, scatter, !(!s.lut)) })
+    let module = d.createShaderModule(browser.Object.{ code: filmShader(!(!history), contacts, scatter, !(!s.lut), tinted) })
     s.reduce = quadPipe(d, module, "reduce", "rgba16float")
     s.bloom = quadPipe(d, module, "highlights", "rgba16float")
     s.compose = quadPipe(d, module, "finish", config.format)
@@ -3116,9 +3123,16 @@ func createFilm(config: browser.Value) -> browser.Value {
         glare = s.diffused
     }
     if contacts {
-        s.horizon = quadPipe(d, module, "horizon", "rg16float")
-        s.neighborhood = texture(s, half, "rg16float", usage).createView()
-        s.geometry = bind(s, s.horizon, [entry(2, config.depth), buf(3, s.settings)])
+        let format = if tinted {
+            "rgba16float"
+        } else {
+            "rg16float"
+        }
+        s.horizon = quadPipe(d, module, "horizon", format)
+        s.neighborhood = texture(s, half, format, usage).createView()
+        if !tinted {
+            s.geometry = bind(s, s.horizon, [entry(2, config.depth), buf(3, s.settings)])
+        }
     }
     let colors = if history {
         history.frames
@@ -3128,8 +3142,21 @@ func createFilm(config: browser.Value) -> browser.Value {
     if history {
         history.reads = []
         history.combines = []
+        history.contacts = if tinted {
+            []
+        } else {
+            null
+        }
     }
     for color in colors {
+        if tinted {
+            // Sample the resolved color matching this depth pass. Both
+            // temporal slots use immutable bind groups.
+            s.geometry = bind(s, s.horizon, [entry(0, color), entry(2, config.depth), buf(3, s.settings)])
+            if history {
+                history.contacts.push(s.geometry)
+            }
+        }
         let inputs = [entry(0, color), entry(1, filmSampler), entry(2, config.depth), buf(3, s.settings)]
         s.read = bind(s, s.reduce, inputs)
         inputs.push(entry(4, s.reduced), entry(5, glare))
@@ -3257,9 +3284,9 @@ func diffusionShader() -> str {
     code += "    let q = v.uv;\n"
     code += "    let core = lobe(high,q);\n"
     code += "    let halo = lobe(radiantTail,q);\n"
-    code += "    var c = mix(core,halo,film.diffuser.x);\n"
+    code += "    var c = mix(core,halo,film.scatter.x);\n"
     code += "    let spill = max(0.0,luminance(halo)-luminance(core));\n"
-    code += "    c += film.diffuser.y*vec3f(1.0,0.213,0.049)*spill;\n"
+    code += "    c += film.scatter.y*vec3f(1.0,0.213,0.049)*spill;\n"
     code += "    if (film.aperture.z>0.0) \x7b\n"
     code += "        let dx = vec2f(1.0/f32(textureDimensions(high).x),0.0);\n"
     // The triangular streak sums to 17 squared. Sample each pair at
@@ -3278,7 +3305,7 @@ func diffusionShader() -> str {
     return code
 }
 
-func filmShader(temporal: bool, contacts: bool, scatter: bool, graded: bool) -> str {
+func filmShader(temporal: bool, contacts: bool, scatter: bool, graded: bool, tinted: bool) -> str {
     let open = browser.Global().String.fromCharCode(123)
     var code = displayShader()
     if graded {
@@ -3292,8 +3319,8 @@ func filmShader(temporal: bool, contacts: bool, scatter: bool, graded: bool) -> 
     code += "    aperture: vec4f,\n"
     code += "    projection: vec4f,\n"
     code += "    disc: array<vec4f,24>,\n"
-    if scatter {
-        code += "    diffuser: vec4f,\n"
+    if scatter || tinted {
+        code += "    scatter: vec4f,\n"
     }
     code += "}\n"
     code += "struct Cover " + open + "\n"
@@ -3405,7 +3432,7 @@ func filmShader(temporal: bool, contacts: bool, scatter: bool, graded: bool) -> 
     code += "    return mix(sharp,sum/total,smoothstep(0.65,2.5,spread));\n"
     code += "}\n"
     if contacts {
-        code += contactShader()
+        code += contactShader(tinted)
     } else {
         code += ambientShader()
     }
@@ -3423,8 +3450,16 @@ func filmShader(temporal: bool, contacts: bool, scatter: bool, graded: bool) -> 
         code += "    let sharp = resolve(q,px);\n"
     }
     code += "    let image = focusGather(p,sharp,px,z,coc);\n"
-    code += "    let vis = ambientVisibility(vec2i(p.p.xy),z);\n"
-    code += "    let c = image*mix(1.0,vis,1.0-smoothstep(1.0,5.0,abs(coc)))+film.grade.y*bloom(q);\n"
+    code += "    let detail = 1.0-smoothstep(1.0,5.0,abs(coc));\n"
+    let clear = if tinted {
+        "vec3f(1.)"
+    } else {
+        "1."
+    }
+    code += "    var vis = " + clear + ";\n"
+    code += "    if detail>0. " + open + "\n"
+    code += "        vis = mix(" + clear + ",ambientVisibility(vec2i(p.p.xy),z),detail);\n    }\n"
+    code += "    let c = image*vis+film.grade.y*bloom(q);\n"
     code += "    let off = (q-0.5)*vec2f(1.13,1.0);\n"
     code += "    let vignette = 1.0-film.lens.w*smoothstep(0.053,0.67,dot(off,off));\n"
     code += "    let toned = filmCurve(c*film.grade.x*film.balance.rgb*vignette,film.grade.z);\n"
@@ -3441,7 +3476,21 @@ func filmShader(temporal: bool, contacts: bool, scatter: bool, graded: bool) -> 
 // Reconstruct a local tangent from the nearer depth on either side.
 // Looking up the horizon in view space gives contactRadius world units.
 // Keep the center depth for bilateral reconstruction at full resolution.
-func contactShader() -> str {
+func contactShader(tinted: bool) -> str {
+    // Store a scalar or RGB occlusion followed by the same view depth.
+    // The uncolored path has no binding for scene radiance.
+    var texel = "vec2f"
+    var ambient = "f32"
+    var zero = "0."
+    var rgb = ".x"
+    var distance = ".y"
+    if tinted {
+        texel = "vec4f"
+        ambient = "vec3f"
+        zero = "vec3f(0.)"
+        rgb = ".xyz"
+        distance = ".w"
+    }
     var code = "@group(0) @binding(8) var contacts: texture_2d<f32>;\n"
     code += "fn contactPoint(p:vec2i,z:f32) -> vec3f \x7b\n"
     code += "    let xy = (vec2f(p)+0.5)/vec2f(textureDimensions(depth))*2.-1.;\n"
@@ -3452,42 +3501,65 @@ func contactShader() -> str {
     code += "    let a = contactPoint(p+axis,depthAt(p+axis))-c;\n"
     code += "    let b = c-contactPoint(p-axis,depthAt(p-axis));\n"
     code += "    return select(a,b,abs(b.z)<abs(a.z));\n}\n"
-    code += "@fragment fn horizon(v:Cover) -> @location(0) vec2f \x7b\n"
+    code += "@fragment fn horizon(v:Cover) -> @location(0) " + texel + " \x7b\n"
     code += "    let size = vec2i(textureDimensions(depth));\n"
     code += "    let p = min(2*vec2i(v.p.xy),size-1);\n"
     code += "    let z = depthAt(p); let r = film.aperture.w;\n"
     code += "    let scale = abs(film.depth.w-film.depth.y*z);\n"
     code += "    let reach = min(128.,0.5*r*f32(size.y)*abs(film.projection.y)/max(scale,1e-8));\n"
-    code += "    if reach<1. || textureLoad(depth,p,0)>=1. \x7b return vec2f(0.,z); }\n"
+    code += "    if reach<1. || textureLoad(depth,p,0)>=1. \x7b return " + texel + "(" + zero + ",z); }\n"
+    // A contact reaches only receivers within 2.5 bilateral spans.
+    // Bound both 0.225*r and 0.00375*receiverDepth, with room for
+    // rg16float depth rounding. Blur is smallest nearest the focus.
+    // Preserve depth so the bilateral denominator stays unchanged.
+    code += "    let pad = 0.226*r + 0.005*z;\n"
+    code += "    let nearest = clamp(film.lens.x,z-pad,z+pad);\n"
+    code += "    if abs(radius(nearest))>=5. \x7b return " + texel + "(" + zero + ",z); }\n"
     code += "    let c = contactPoint(p,z);\n"
     code += "    let t = contactAxis(p,c,vec2i(1,0)); let b = contactAxis(p,c,vec2i(0,1));\n"
     code += "    let normal = cross(t,b);\n"
     code += "    let n = normal*inverseSqrt(max(1e-30,dot(normal,normal)));\n"
     code += "    let angle = 0.78539816*noisePixel(v.p.xy);\n"
-    code += "    var axis = vec2f(cos(angle),sin(angle)); var sum = 0.;\n"
+    code += "    var axis = vec2f(cos(angle),sin(angle)); var sum = " + zero + ";\n"
     code += "    let turn = mat2x2f(0.70710678,0.70710678,-0.70710678,0.70710678);\n"
     code += "    for (var i=0; i<8; i++) \x7b\n"
     code += "        var h = 0.;\n"
+    if tinted {
+        code += "        var blocker = p;\n"
+    }
     code += "        for (var j=0; j<5; j++) \x7b\n"
     code += "            let k = (f32(j)+0.25)*0.21;\n"
     code += "            let q = clamp(p+vec2i(round(axis*(1.+reach*k*k))),vec2i(0),size-1);\n"
     code += "            let d = contactPoint(q,depthAt(q))-c;\n"
     code += "            let len2 = max(1e-20,dot(d,d));\n"
     code += "            let height = dot(n,d)*inverseSqrt(len2)-0.035;\n"
-    code += "            h = max(h,height*saturate(1.-len2/(r*r)));\n"
-    code += "        }\n"
-    code += "        sum += h; axis = turn*axis;\n    }\n"
-    code += "    return vec2f(sum*0.125,z);\n}\n"
-    code += "fn ambientVisibility(p:vec2i,z:f32) -> f32 \x7b\n"
+    code += "            let coverage = height*saturate(1.-len2/(r*r));\n"
+    if tinted {
+        code += "            blocker = select(blocker,q,coverage>h);\n"
+    }
+    code += "            h = max(h,coverage);\n        }\n"
+    if tinted {
+        // Only the winning surface contributes for this direction.
+        // Its linear color can give back a fraction of the occluded
+        // ambient term. A bright source cannot add unbounded light.
+        code += "        let light = clamp(textureLoad(scene,blocker,0).rgb,vec3f(0.),vec3f(64.));\n"
+        code += "        let fill = light/(light+vec3f(.32));\n"
+        code += "        sum += h*(vec3f(1.)-film.scatter.z*fill);\n"
+    } else {
+        code += "        sum += h;\n"
+    }
+    code += "        axis = turn*axis;\n    }\n"
+    code += "    return " + texel + "(sum*0.125,z);\n}\n"
+    code += "fn ambientVisibility(p:vec2i,z:f32) -> " + ambient + " \x7b\n"
     code += "    let limit = vec2i(textureDimensions(contacts))-1;\n"
     code += "    let span = max(film.aperture.w*0.09,z*0.0015);\n"
-    code += "    var total = 0.; var occlusion = 0.;\n"
+    code += "    var total = 0.; var occlusion = " + zero + ";\n"
     code += "    for (var i=0; i<4; i++) \x7b\n"
     code += "        let q = min(p/2+vec2i(i&1,i>>1),limit);\n"
-    code += "        let sample = textureLoad(contacts,q,0).xy;\n"
-    code += "        let error = abs(sample.y-z)/span;\n"
+    code += "        let sample = textureLoad(contacts,q,0);\n"
+    code += "        let error = abs(sample" + distance + "-z)/span;\n"
     code += "        let weight = (1.-smoothstep(0.35,2.5,error))/(1.+error);\n"
-    code += "        total += weight; occlusion += weight*sample.x;\n    }\n"
+    code += "        total += weight; occlusion += weight*sample" + rgb + ";\n    }\n"
     code += "    return exp2(-2.0*film.grade.w*occlusion/max(total,0.25));\n}\n"
     return code
 }
