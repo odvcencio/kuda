@@ -1,0 +1,96 @@
+# Your first WebGPU scene
+
+Build a scene in Kuda with a warm ceramic box, a metallic sphere and a floor that receives shadows. Drag to orbit, scroll or pinch to zoom, and Shift-drag to pan. On a focused canvas, the arrow keys orbit, + and − zoom, and Home restores the camera.
+
+The [example](../examples/browser_scene/main.kd) is the whole app. The browser target selects the WebGPU builder for `std.scene`. Native code continues to use the [scene description API](../stdlib/scene.kd).
+
+```kuda
+pkg main
+
+import (
+    std.scene
+    x.browser
+)
+
+func main() {
+    let world = scene.create(browser.Object.{  })
+    scene.box(world, [-0.68, 0.55, 0], [1.1, 1.1, 1.1], "#e56d39")
+    scene.sphere(world, [0.69, 0.64, 0], 0.64, browser.Object.{ color: "#29b8bb", metallic: 0.36, roughness: 0.24 })
+    scene.floor(world, "#4c5264")
+    scene.light(world, [1, 2, -1.4], [3, 5, 9], 5)
+    scene.show(world)
+}
+```
+
+## Run the example
+
+1. Save the example as `main.kd` in an empty folder. Run this command in that folder. The installed compiler includes the renderer and camera, including the camera's WebAssembly code, in `app.mjs`.
+
+   ```sh
+   kuda build --target=browser main.kd app.mjs
+   ```
+
+2. Add an `index.html` beside `app.mjs`. The module creates a full-window canvas.
+
+   ```html
+   <!doctype html>
+   <meta name="viewport" content="width=device-width,initial-scale=1">
+   <title>Kuda studio</title>
+   <script type="module" src="./app.mjs"></script>
+   ```
+
+3. Serve `index.html` and `app.mjs` with a static server. Open the page in a WebGPU browser over HTTPS or on [localhost](http://localhost:3131/).
+
+## Move an object and respond to a pointer
+
+Keep the object returned by a primitive or mesh call. Set the hooks before calling `scene.show`. For example, replace the box call with these lines.
+
+```kuda
+let part = scene.box(world, [-0.68, 0.55, 0], 1.1, "#e56d39")
+world.onTick = |seconds: f64, delta: f64| {
+    part.rotation[1] += 0.4 * delta
+}
+world.onPointer = |event: browser.Value, ray: browser.Value| {
+    if event.type == "pointerdown" {
+        browser.Global().console.log(ray.origin, ray.direction)
+    }
+}
+```
+
+The clock reports elapsed seconds and a frame step capped at 0.1 seconds. It pauses in hidden tabs. The pointer hook receives the original event and a world-space ray. Return `false` to consume the event. A static scene redraws only on input or resize. Call `scene.draw(world)` after changing an object from another callback.
+
+## Bring your own mesh
+
+Each vertex contains position XYZ, normal XYZ and UV. Indices form counterclockwise triangles. Use number arrays or typed arrays. Kuda copies them and checks the indices before choosing 16 or 32 bits.
+
+```kuda
+let triangle = scene.mesh(world, [
+    -1, 0, 0,  0, 0, 1,  0, 1,
+     1, 0, 0,  0, 0, 1,  1, 1,
+     0, 1, 0,  0, 0, 1,  0.5, 0,
+], [0, 1, 2], "#fdbe5b")
+triangle.position[2] = 0.4
+```
+
+## Choose how it looks
+
+| Setting | Meaning |
+| --- | --- |
+| Dimensions | World units are metres. Y points up. A box takes a center and full side lengths or one length. A sphere takes a center and radius. Rotations use XYZ radians. Scale components must be positive. |
+| Framing | The initial camera fits the transformed objects. `scene.bounds(world)` returns `min`, `max`, `center` and `radius`, excluding the optional floor. Set `floorY` to override its height. |
+| Floor | The studio floor curves up into a backdrop that follows the camera. Choose `studio: false` for a stationary plane. Floors with material maps default to the stationary plane. |
+| Camera | Pass `eye`, `target`, `lens` in mm, `stop`, `focus` in metres or `exposure` in stops to `scene.create`. Focus defaults to the target distance. The live `world.camera` works with `std.camera`. |
+| Materials | Use a hex sRGB string or an object with `color`, `roughness`, `metallic`, `gloss`, `emission` and UV `repeat`. Color can also be a linear RGB triple. Boxes accept a `bevel` fraction from 0 to 0.49. |
+| Maps | Set the scene's `textureSide` in texels. Each material can supply square RGBA8 `pixels` in sRGB and a linear RGBA8 `surface` map with tangent normal X and Y, roughness and metallic. A neutral normal uses 128 in both channels. |
+| Lighting | `sun` points toward the directional light. `intensity` controls its brightness. Pass `shadows: false` to skip the shadow pass or set `shadowSide` in pixels. Point lights take position, linear RGB intensity and range. Up to 256 lights can move. |
+| Display | The default HDR film uses bloom and a lens model. Pass `film: false` for a simpler display path. Supply an existing CSS-sized `canvas` or a caller-owned WebGPU `device` to integrate with another app. |
+
+Add objects, materials and lights before showing the scene. `scene.show(world)` returns a promise for the ready scene or `null` after an error. Assign `world.onError` to handle errors yourself. Otherwise Kuda shows a message on the page. Call `scene.destroy(world)` when removing the scene. It releases GPU resources and event handlers, and preserves a caller-supplied canvas or device.
+
+## Trace a still
+
+Import `std.render` in the same browser module. After the first draw, call `render.capture(world, browser.Object.{ samples: 64, bounces: 3 })` to trace the current pose into the canvas. Wait for the returned promise before starting another capture or destroying the scene. Pause animation and camera input during capture so live frames do not overwrite the still. If a compute shader writes the vertices, update the CPU copy before tracing.
+
+The renderer takes 32 samples and allows two bounces by default. It copies the point lights and approximates the studio sun with a distant square light. Pass `lights` to replace both with your own point or area lights. It uses the camera's focus distance and aperture. Set `aperture: 0` for a pinhole. More samples reduce noise and take longer.
+
+For explicit buffer ownership, per-instance rows or custom frame scheduling, use [the lower-level renderer](WEB_AND_GFX3D.md#draw-opaque-scene3d-meshes-with-gpu-culling) through `import std.scene3d`.

@@ -1,4 +1,4 @@
-// Single-file browser bindings. Use the same visible syntax tree, lexical
+// Browser bindings. Use the same visible syntax tree, lexical
 // scopes and diagnostics as the other backends. Browser values are dynamic.
 // Only the host boundary runs here. Numeric kernels belong in wasm32.
 pkg kudac
@@ -25,7 +25,7 @@ var br_export_names: [BrBindings]str
 
 var br_export_nodes: [BrBindings]u32
 
-var br_export_is_fn: [BrBindings]bool
+var br_direct_export: [BrBindings]bool
 
 var br_compact: bool
 
@@ -61,6 +61,40 @@ var br_asset_count: usize
 var br_data: [1048576]u8
 
 var br_embed_sym: u32
+
+var br_bytes_sym: u32
+
+// The private std.camera fallback is independent of public --embed keys.
+var br_rig: [131072]u8
+
+var br_rig_len: usize
+
+// Binary assets stay binary, including NULs and invalid UTF-8. Base64
+// bounds the code size and never closes an inline script element.
+func br_asset_bytes(data: []u8) {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    br_put("globalThis.Uint8Array.from(globalThis.atob(\"")
+    var at: usize
+    while at < data.len && br_error == "" {
+        var x = (data[at] as usize) << 16
+        if at + 1 < data.len {
+            x |= (data[at + 1] as usize) << 8
+        }
+        if at + 2 < data.len {
+            x |= data[at + 2] as usize
+        }
+        var buf: [4]u8
+        for j in 0..4 {
+            buf[j] = alphabet[(x >> (18 - 6 * j)) & 63]
+            if at + j > data.len {
+                buf[j] = 61
+            }
+        }
+        br_put(buf[..].as_str())
+        at += 3
+    }
+    br_put("\"),c=>c.charCodeAt(0))")
+}
 
 // Quoted strings keep shader braces and backticks literal. Escape '<' too
 // so the same output can safely appear inside an inline script element.
@@ -99,7 +133,11 @@ func br_embed(src: []u8, n: u32) {
             for i in 0..br_asset_count {
                 let asset = br_assets[i]
                 if name == asset.name {
-                    br_asset_text(n, br_data[asset.start..asset.end])
+                    if fl_sym(n) == br_bytes_sym {
+                        br_asset_bytes(br_data[asset.start..asset.end])
+                    } else {
+                        br_asset_text(n, br_data[asset.start..asset.end])
+                    }
                     return
                 }
             }
@@ -176,6 +214,11 @@ const BrAlpha: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 const BrDigits: str = "0123456789"
 
 func br_put_short(slot: usize) {
+    br_prefix(br_owner)
+    br_short_name(slot)
+}
+
+func br_short_name(slot: usize) {
     if slot < 52 {
         br_put(str.slice(BrAlpha, slot, slot + 1))
         return
@@ -205,7 +248,7 @@ func br_put_short(slot: usize) {
 }
 
 func br_exported_fn_name(src: []u8, slot: usize) -> str {
-    if !br_compact || slot >= br_count || !br_function[slot] {
+    if br_owner != 0 || !br_compact || slot >= br_count || !br_function[slot] {
         return ""
     }
     let sym_node = br_symbols[slot]
@@ -214,7 +257,7 @@ func br_exported_fn_name(src: []u8, slot: usize) -> str {
     }
     let name = fl_text(src, sym_node)
     for i in 0..br_exports {
-        if br_export_is_fn[i] && fl_text(src, br_export_nodes[i]) == name {
+        if br_direct_export[i] && fl_text(src, br_export_nodes[i]) == name {
             return br_export_names[i]
         }
     }
@@ -226,6 +269,7 @@ func br_put_decl_name(ident: str, slot: usize) {
         br_put_short(slot)
         return
     }
+    br_prefix(br_owner)
     if ident == "_" {
         br_put("kd_$_")
         var buf: [24]u8
@@ -435,6 +479,7 @@ func br_bind(src: []u8, n: u32, mutable: bool, fn: bool, arity: usize) {
     br_symbols[br_count] = n
     br_mutable[br_count] = mutable
     br_namespace[br_count] = false
+    br_target[br_count] = 0
     br_function[br_count] = fn
     br_arity[br_count] = arity
     br_count += 1
@@ -450,6 +495,12 @@ func br_type(src: []u8, n: u32) {
     }
 }
 
+// A single ASCII hex escape denotes the same byte on the native and
+// browser targets. Higher octets have no one-byte JavaScript equivalent.
+func br_hex(c: u8) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
 func br_string(src: []u8, n: u32) {
     let s = fl_text(src, n)
     if s.len < 2 || s[0] != 34 || s[s.len - 1] != 34 {
@@ -463,7 +514,9 @@ func br_string(src: []u8, n: u32) {
         if c == 92 {
             i += 1
             let e = s[i]
-            if e != 110 && e != 114 && e != 116 && e != 34 && e != 92 {
+            if e == 120 && i + 2 < s.len - 1 && s[i + 1] >= 48 && s[i + 1] <= 55 && br_hex(s[i + 2]) {
+                i += 2
+            } else if e != 110 && e != 114 && e != 116 && e != 34 && e != 92 {
                 br_fail(n, "unsupported browser string escape")
                 return
             }
@@ -565,11 +618,11 @@ func br_record(src: []u8, n: u32, depth: u32, min_prec: i32) {
             first_field = false
             let val = lw_last[field]
             var shorthand = false
-            if br_compact && lw_is_ident_sym(fl_sym(val)) {
+            if br_compact && br_owner == 0 && lw_is_ident_sym(fl_sym(val)) {
                 let id_name = fl_text(src, val)
                 if id_name == name {
                     let slot = br_find(src, id_name)
-                    if slot < 52 && name.len == 1 && name[0] == BrAlpha[slot] {
+                    if slot < br_count && slot < 52 && br_target[slot] == 0 && name.len == 1 && name[0] == BrAlpha[slot] {
                         shorthand = true
                     }
                 }
@@ -1085,12 +1138,16 @@ func br_call(src: []u8, n: u32, depth: u32, min_prec: i32) {
         return
     }
     let slot = br_find(src, fl_text(src, callee))
+    let member = br_member(src, callee)
     br_expr_p(src, callee, depth + 1, 12)
     br_put("(")
     let count = br_args(src, arg, end, depth)
     br_put(")")
     if slot < br_count && br_function[slot] && count != br_arity[slot] {
         br_fail(callee, "wrong number of function arguments")
+    }
+    if member < br_members_len && (!br_members[member].function || count != br_members[member].arity) {
+        br_fail(callee, "expected an imported Kuda function with matching argument count")
     }
 }
 
@@ -1162,8 +1219,12 @@ func br_expr_p(src: []u8, n: u32, depth: u32, min_prec: i32) {
             br_fail(n, "unknown browser binding")
             return
         }
+        if br_target[slot] != 0 {
+            br_fail(n, "expected a qualified Kuda browser module member")
+            return
+        }
         br_put_slot(src, slot)
-    } else if sym == br_embed_sym {
+    } else if sym == br_embed_sym || sym == br_bytes_sym {
         br_embed(src, n)
     } else if sym == lw_s_string_literal {
         br_string(src, n)
@@ -1276,6 +1337,18 @@ func br_expr_p(src: []u8, n: u32, depth: u32, min_prec: i32) {
             br_put(")")
         }
     } else if sym == lw_s_field_expr {
+        let member = br_member(src, n)
+        if member < br_members_len {
+            let binding = br_members[member]
+            br_prefix(binding.owner)
+            if br_compact {
+                br_short_name(binding.slot)
+            } else {
+                br_put("kd_")
+                br_put(binding.binding)
+            }
+            return
+        }
         if br_compact && br_is_browser_global_call(src, first) && br_is_std_global(fl_text(src, last)) {
             br_put(br_identifier(src, last))
             return
@@ -1875,19 +1948,48 @@ func br_declare(src: []u8, n: u32) {
 // browser resolution, caching and live bindings work across modules.
 func br_import(src: []u8, spec: u32) {
     let path = lw_first[spec]
-    let alias = fl_after(src, spec, "as")
+    var alias = fl_after(src, spec, "as")
     if lw_eq(src, path, "x.browser") {
-        if br_host || alias != 0 {
+        if (br_host && br_host_file == br_file) || alias != 0 {
             br_fail(spec, "expected one unaliased import x.browser")
         }
         br_host = true
-        return
-    }
-    guard fl_sym(path) == lw_s_string_literal && alias != 0 && !lw_eq(src, alias, "main") && !lw_eq(src, alias, "_") else {
-        br_fail(spec, "expected a local module path with an alias")
+        br_host_file = br_file
         return
     }
     let quoted = fl_text(src, path)
+    var target: usize
+    for i in 0..br_edges_len {
+        let edge = br_edges[i]
+        if edge.owner == br_owner && edge.spelling == quoted {
+            target = edge.target
+            if alias == 0 {
+                alias = lw_last[path]
+            }
+            break
+        }
+    }
+    guard (target != 0 || fl_sym(path) == lw_s_string_literal) && alias != 0 && !lw_eq(src, alias, "main") && !lw_eq(src, alias, "_") else {
+        br_fail(spec, "expected a local module path with an alias")
+        return
+    }
+    let existing = br_find(src, fl_text(src, alias))
+    if existing < br_count && br_namespace[existing] && br_import_file[existing] != br_file && lw_eq(src, br_import_spec[existing], quoted) {
+        br_import_file[existing] = br_file
+        return
+    }
+    let slot = br_count
+    br_bind(src, alias, false, false, 0)
+    if br_error != "" {
+        return
+    }
+    br_namespace[slot] = true
+    br_import_spec[slot] = path
+    br_import_file[slot] = br_file
+    if target != 0 {
+        br_target[slot] = target
+        return
+    }
     guard quoted.len > 2 else {
         br_fail(path, "empty browser module path")
         return
@@ -1897,19 +1999,13 @@ func br_import(src: []u8, spec: u32) {
         br_fail(path, "expected a local browser module path")
         return
     }
-    let slot = br_count
-    br_bind(src, alias, false, false, 0)
-    if br_error != "" {
-        return
-    }
-    br_namespace[slot] = true
     if br_compact {
         br_put("import*as ")
         br_put_short(slot)
         br_put(" from")
     } else {
-        br_put("import * as kd_")
-        br_put(br_identifier(src, alias))
+        br_put("import * as ")
+        br_put_decl_name(br_identifier(src, alias), slot)
         br_put(" from ")
     }
     br_string(src, path)
@@ -1943,9 +2039,11 @@ func br_export(src: []u8, decl: u32, node: u32, binding: u32) {
     }
     br_export_names[br_exports] = name
     br_export_nodes[br_exports] = binding
-    br_export_is_fn[br_exports] = ast_kind[decl] == AST_DECL_FN
+    // Across files, a public name like "b" can also be a generated local
+    // name. Keep the lexical bindings distinct and export through aliases.
+    br_direct_export[br_exports] = ast_kind[decl] == AST_DECL_FN && br_edges_len == 0 && cli_unit_count < 2 && name.len > 1
     br_exports += 1
-    if !br_compact {
+    if !br_compact && br_owner == 0 {
         br_put("export {kd_")
         br_put(br_identifier(src, binding))
         br_put(" as ")
@@ -1993,14 +2091,14 @@ func br_constants(src: []u8, node: u32, cont: bool) -> bool {
             }
             let slot = br_count
             let _ident = br_identifier(src, name)
-            if br_compact {
-                br_put_short(slot)
-            } else {
-                br_put("kd_")
-                br_put(_ident)
-            }
+            br_put_decl_name(_ident, slot)
             br_put("=")
-            br_expr(src, value, 0)
+            if br_rig_len != 0 && br_units[br_owner].builtin && br_units[br_owner].path == "std.camera" && _ident == "defaultRig" {
+                br_asset_bytes(br_rig[..br_rig_len])
+                br_rig_len = 0
+            } else {
+                br_expr(src, value, 0)
+            }
             br_bind(src, name, false, false, 0)
             br_eol()
             has_const = true
@@ -2010,9 +2108,12 @@ func br_constants(src: []u8, node: u32, cont: bool) -> bool {
     return has_const
 }
 
-func browser_emit(blob: []u8, src: []u8) -> bool {
+func browser_emit(blob: []u8, src: []u8, raw: []u8) -> bool {
     br_count = 0
-    br_used = 0
+    br_file = 0
+    if br_collect || br_units_len < 2 {
+        br_used = 0
+    }
     br_error = ""
     br_at = 0
     br_deferred = false
@@ -2024,25 +2125,53 @@ func browser_emit(blob: []u8, src: []u8) -> bool {
     br_global_alias = false
     lw_init_syms(blob)
     br_embed_sym = ast_find_sym(blob, "embed_str_expr")
+    br_bytes_sym = ast_find_sym(blob, "embed_bytes_expr")
     let spec = ast_find_sym(blob, "import_spec")
+    if br_collect {
+        if !br_collect_units(raw, src, spec) || br_edges_len != 0 || br_with_project {
+            return br_error == ""
+        }
+        // Most builds need no linker pass. Reuse the current syntax tree.
+        br_collect = false
+    }
+    // Bind package imports before signatures, independently of file order.
     for i in 0..g_ast_decl_count {
+        if ast_kind[i] != AST_DECL_IMPORT {
+            continue
+        }
+        let offset = cli_offset(raw, src, ast_start[i])
+        while br_file + 1 < cli_unit_count && offset >= cli_unit_ends[br_file] {
+            br_file += 1
+        }
+        let node = ast_cst_node[i]
+        if !ast_index_visible(i, sema_compute_cst_decl_start(i)) {
+            br_fail(node, "cannot index browser import")
+            return false
+        }
+        var part = fl_child(node, spec)
+        if part == 0 {
+            br_fail(node, "expected a browser import")
+        }
+        while part != 0 && br_error == "" {
+            if fl_sym(part) == spec {
+                br_import(src, part)
+            }
+            part = lw_next[part]
+        }
+        if br_error != "" {
+            return false
+        }
+    }
+    for i in 0..g_ast_decl_count {
+        if ast_kind[i] == AST_DECL_IMPORT {
+            continue
+        }
         let node = ast_cst_node[i]
         if !ast_index_visible(i, sema_compute_cst_decl_start(i)) {
             br_fail(node, "cannot index browser declaration")
             return false
         }
-        if ast_kind[i] == AST_DECL_IMPORT {
-            var part = fl_child(node, spec)
-            if part == 0 {
-                br_fail(node, "expected a browser import")
-            }
-            while part != 0 && br_error == "" {
-                if fl_sym(part) == spec {
-                    br_import(src, part)
-                }
-                part = lw_next[part]
-            }
-        } else if ast_kind[i] == AST_DECL_FN && (ast_flags[i] & (AST_FLAG_RECEIVER | AST_FLAG_USES | AST_FLAG_ERR_UNION)) == 0 {
+        if ast_kind[i] == AST_DECL_FN && (ast_flags[i] & (AST_FLAG_RECEIVER | AST_FLAG_USES | AST_FLAG_ERR_UNION)) == 0 {
             br_declare(src, node)
             if ast_attr_count[i] != 0 && br_error == "" {
                 br_export(src, i, node, lw_next[lw_first[node]])
@@ -2063,15 +2192,21 @@ func browser_emit(blob: []u8, src: []u8) -> bool {
             return false
         }
     }
+    if br_units[br_owner].builtin {
+        br_reachable(src)
+        if br_plan {
+            return br_error == ""
+        }
+    }
     let entry_slot = br_find(src, "main")
     let entry = entry_slot != br_count
-    guard (br_host || br_used > 0 || br_exports > 0) && (entry || br_exports > 0) else {
+    guard br_owner != 0 || ((br_host || br_used > 0 || br_exports > 0 || br_edges_len > 0) && (entry || br_exports > 0)) else {
         br_error = "expected a browser entry point or an export"
         return false
     }
     // A plain script still runs with a private scope. A real ES module
     // already has strict mode and its own scope.
-    let module = br_used != 0 || br_exports != 0
+    let module = br_used != 0 || br_exports != 0 || br_edges_len != 0
     if !module {
         if br_compact {
             br_put("\"use strict\";(()=>{")
@@ -2080,7 +2215,7 @@ func browser_emit(blob: []u8, src: []u8) -> bool {
         }
     }
     var has_const = false
-    if br_compact && br_host {
+    if br_compact && br_host && br_owner == 0 {
         for i in 0..g_ast_decl_count {
             if ast_kind[i] == AST_DECL_CONST || ast_kind[i] == AST_DECL_FN {
                 br_count_nonstd_globals(src, ast_cst_node[i], 0)
@@ -2108,6 +2243,9 @@ func browser_emit(blob: []u8, src: []u8) -> bool {
         if fn_slot >= br_count || br_error != "" {
             return false
         }
+        if br_units[br_owner].builtin && !br_live[fn_slot] {
+            continue
+        }
         let exp_name = br_exported_fn_name(src, fn_slot)
         if br_compact && exp_name != "" {
             br_put("export ")
@@ -2125,6 +2263,10 @@ func browser_emit(blob: []u8, src: []u8) -> bool {
             return false
         }
     }
+    if br_owner != 0 {
+        br_publish(src)
+        return br_error == ""
+    }
     if entry {
         br_put_slot(src, entry_slot)
         br_put("()")
@@ -2133,7 +2275,7 @@ func browser_emit(blob: []u8, src: []u8) -> bool {
     if br_compact && br_exports > 0 {
         var emitted_any = false
         for i in 0..br_exports {
-            if br_export_is_fn[i] {
+            if br_direct_export[i] {
                 continue
             }
             if !emitted_any {

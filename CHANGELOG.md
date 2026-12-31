@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A Kuda browser project can now link local packages, embed binary assets and import `std.camera`, `std.scene`, `std.scene3d` and `std.render`. Follow [Build an interactive scene](docs/BROWSER_SCENE.md) to frame and light a scene in a single module.
+
 - [`std.camera`](docs/CAMERA.md) frames subjects, moves a rig, projects points and casts picking rays. The packed `std.render` path tracer can now focus a thin lens on the CPU and GPU. A zero aperture or focus distance keeps the pinhole camera.
 
 ### Changed

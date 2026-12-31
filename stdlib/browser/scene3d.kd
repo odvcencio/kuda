@@ -1,0 +1,1974 @@
+// Scene3D meshes for the browser target. Callers supply WebGPU
+// devices, indexed geometry, 80-byte instance rows and frame uniforms.
+pkg scene3d
+
+import x.browser
+
+func require(ok: browser.Value, message: str) {
+    if !ok {
+        browser.Throw(browser.New(browser.Global().Error, message))
+    }
+}
+
+func allocate(s: browser.Value, size: browser.Value, usage: browser.Value) -> browser.Value {
+    let b = s.device.createBuffer(browser.Object.{ size: size, usage: usage })
+    s.owned.push(b)
+    return b
+}
+
+func send(s: browser.Value, bytes: browser.Value, usage: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let size = env.Math.ceil(bytes.byteLength / 4) * 4
+    let b = allocate(s, size, usage + env.GPUBufferUsage.COPY_DST)
+    if size == bytes.byteLength {
+        s.device.queue.writeBuffer(b, 0, bytes)
+    } else {
+        let pad = browser.New(env.Uint8Array, size)
+        pad.set(browser.New(env.Uint8Array, bytes.buffer, bytes.byteOffset, bytes.byteLength))
+        s.device.queue.writeBuffer(b, 0, pad)
+    }
+    return b
+}
+
+func attr(slot: browser.Value, offset: browser.Value, format: str) -> browser.Value {
+    return browser.Object.{ shaderLocation: slot, offset: offset, format: format }
+}
+
+@export("meshLayout")
+func meshLayout() -> browser.Value {
+    return browser.Object.{ arrayStride: 32, stepMode: "vertex", attributes: [attr(0, 0, "float32x3"), attr(1, 12, "float32x3"), attr(2, 24, "float32x2")] }
+}
+
+func indexFormat(indices: browser.Value) -> str {
+    if indices.BYTES_PER_ELEMENT == 4 {
+        return "uint32"
+    }
+    return "uint16"
+}
+
+// Inputs are the same position/normal/UV and index layouts as MeshSync.
+// Retain all allocations in owned for explicit teardown.
+@export("uploadMesh")
+func uploadMesh(device: browser.Value, owned: browser.Value, vertices: browser.Value, indices: browser.Value) -> browser.Value {
+    return meshBuffers(device, owned, vertices, indices, false)
+}
+
+func meshBuffers(device: browser.Value, owned: browser.Value, vertices: browser.Value, indices: browser.Value, dynamic: bool) -> browser.Value {
+    let env = browser.Global()
+    let s = browser.Object.{ device: device, owned: owned }
+    require(vertices.constructor == env.Float32Array && vertices.length > 0 && vertices.length % 8 == 0, "invalid scene vertices")
+    require((indices.constructor == env.Uint16Array || indices.constructor == env.Uint32Array) && indices.length > 0 && indices.length % 3 == 0, "invalid triangle indices")
+    let m = env.Math
+    let extent = [0, 0, 0]
+    for i in 0..vertices.length {
+        require(env.Number.isFinite(vertices[i]), "nonfinite vertex")
+        let axis = i % 8
+        if axis < 3 {
+            extent[axis] = m.max(extent[axis], m.abs(vertices[i]))
+        }
+    }
+    for i in indices {
+        require(i < vertices.length / 8, "mesh index exceeds vertex count")
+    }
+    let flags = env.GPUBufferUsage
+    var usage = flags.VERTEX
+    if dynamic {
+        require(vertices.byteLength <= device.limits.maxStorageBufferBindingSize, "dynamic mesh exceeds storage limit")
+        usage += flags.STORAGE + flags.COPY_SRC
+    }
+    let v = send(s, vertices, usage)
+    let idx = send(s, indices, env.GPUBufferUsage.INDEX)
+    return browser.Object.{ vertices: v, indices: idx, count: indices.length, format: indexFormat(indices), extent: extent }
+}
+
+// Import a complete opaque KGPU mesh setup decoded by gpu.decodeKGPU.
+// Material and object transforms become part of each 80-byte base row.
+// This is a snapshot import. Stream deltas still belong to the KGPU player.
+@export("sceneMeshes")
+func sceneMeshes(snapshot: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let uploads = browser.New(env.Map)
+    let profiles = browser.New(env.Map)
+    let uniforms = browser.New(env.Uint8Array, 64 * 256)
+    let values = browser.New(env.Float32Array, uniforms.buffer)
+    let meshes = browser.Array()
+    var vertex = null
+    var index = null
+    var rows = null
+    var profile = 0
+    var base = -1
+    var wide = false
+    for record in snapshot.records {
+        let w = record.w
+        let op = record.op
+        if op == 48 {
+            if w[0] == 0x10002 {
+                uniforms.set(record.data, w[1])
+            } else {
+                require(w[1] == 0, "expected full mesh uploads")
+                uploads.set(w[0], record.data)
+            }
+        }
+        if op == 18 {
+            profiles.set(w[0], w[3])
+        }
+        if op == 33 {
+            profile = profiles.get(w[0])
+        }
+        if op == 34 {
+            require(w[2] == 1, "expected one dynamic offset")
+            base = snapshot.u(w[3]) / 4
+        }
+        if op == 35 {
+            require(w[2] == 0, "unsupported mesh offset")
+            if w[0] == 0 {
+                vertex = uploads.get(w[1])
+            } else {
+                rows = uploads.get(w[1])
+            }
+        }
+        if op == 41 {
+            require(w[2] == 0, "unsupported index offset")
+            index = uploads.get(w[0])
+            wide = w[1] == 1
+        }
+        if op == 42 {
+            require((profile == 320 || profile == 336) && base >= 0 && base < values.length && base % 64 == 0, "expected opaque mesh profile")
+            require(vertex && index && rows && w[2] == 0 && w[3] == 0 && w[4] == 0 && w[1] > 0, "incomplete mesh setup")
+            let stride = (profile - 256) / 4
+            require(rows.length >= w[1] * stride * 4 && vertex.length % 32 == 0 && index.length >= w[0] * (2 + 2 * env.Number(wide)), "truncated mesh upload")
+            let data = browser.New(env.Float32Array, rows.buffer, rows.byteOffset, w[1] * stride)
+            let out = browser.New(env.Float32Array, w[1] * 20)
+            for i in 0..w[1] {
+                for col in 0..4 {
+                    let p = i * stride + 4 * col
+                    for r in 0..4 {
+                        let m = base + 36 + r
+                        out[20 * i + 4 * col + r] = values[m] * data[p] + values[m + 4] * data[p + 1] + values[m + 8] * data[p + 2] + values[m + 12] * data[p + 3]
+                    }
+                    var color = values[base + 52 + col]
+                    if stride == 20 {
+                        color *= data[i * stride + 16 + col]
+                    }
+                    out[20 * i + 16 + col] = color
+                }
+            }
+            let v = browser.New(env.Float32Array, vertex.buffer, vertex.byteOffset, vertex.length / 4)
+            var indices = null
+            if wide {
+                indices = browser.New(env.Uint32Array, index.buffer, index.byteOffset, w[0])
+            } else {
+                indices = browser.New(env.Uint16Array, index.buffer, index.byteOffset, w[0])
+            }
+            meshes.push(browser.Object.{ vertices: v, indices: indices, rows: out, surface: [0, 1, 1, 0] })
+        }
+    }
+    require(meshes.length > 0, "missing mesh draws")
+    return meshes
+}
+
+func entry(i: browser.Value, value: browser.Value) -> browser.Value {
+    return browser.Object.{ binding: i, resource: value }
+}
+
+func buf(i: browser.Value, b: browser.Value) -> browser.Value {
+    return entry(i, browser.Object.{ buffer: b })
+}
+
+func bind(s: browser.Value, pipeline: browser.Value, resources: browser.Value) -> browser.Value {
+    return s.device.createBindGroup(browser.Object.{ layout: pipeline.getBindGroupLayout(0), entries: resources })
+}
+
+func texture(s: browser.Value, size: browser.Value, format: str, usage: browser.Value) -> browser.Value {
+    let t = s.device.createTexture(browser.Object.{ size: size, format: format, usage: usage })
+    s.owned.push(t)
+    return t
+}
+
+func pipelines(s: browser.Value, atlas: browser.Value) {
+    let d = s.device
+    let work = d.createShaderModule(browser.Object.{ code: declarations(s) + culling() })
+    var effect = "fn caustic(v: Varying, diffuse: vec3f) -> vec3f " + browser.Global().String.fromCharCode(123) + " return vec3f(0); }"
+    if s.volume {
+        effect = refraction() + scattering(s.caustics)
+    }
+    if s.mirror {
+        effect += "\n" + reflections(s.hdr)
+    }
+    if s.probe {
+        effect += "\n" + reflectionProbe()
+    }
+    let lit = d.createShaderModule(browser.Object.{ code: declarations(s) + lighting(s.specular, s.mirror, s.pbr, s.hdr, s.probe) + effect })
+    let lists = s.drawLists
+    let ranges = browser.Object.{  }
+    if lists.shadow {
+        ranges.shadowSlot = lists.shadow.slot
+        ranges.shadowFirst = lists.shadow.first
+    }
+    if lists.reflection {
+        ranges.reflectionSlot = lists.reflection.slot
+        ranges.reflectionFirst = lists.reflection.first
+        ranges.reflectionY = s.mirror.height
+    }
+    s.prepare = d.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: work, entryPoint: "prepare", constants: ranges } })
+    s.cluster = d.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: work, entryPoint: "cluster" } })
+    s.inputs = bind(s, s.prepare, [buf(0, s.frame), buf(3, s.source), buf(4, s.poses), buf(5, s.world), buf(6, s.visible), buf(7, s.args)])
+    s.bins = bind(s, s.cluster, [buf(0, s.frame), buf(1, s.lights), buf(2, s.masks)])
+    let ids = browser.Object.{ arrayStride: 4, stepMode: "instance", attributes: [attr(3, 0, "uint32")] }
+    let streams = [meshLayout(), ids]
+    let depth = browser.Object.{ format: "depth24plus", depthCompare: "less", depthWriteEnabled: true }
+    let caster = browser.Object.{ module: lit, entryPoint: "shadow", buffers: streams }
+    s.caster = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: caster, depthStencil: depth })
+    s.casters = bind(s, s.caster, [buf(0, s.frame), buf(3, s.world)])
+    let vertex = browser.Object.{ module: lit, entryPoint: "surface", buffers: streams }
+    let fragment = browser.Object.{ module: lit, entryPoint: "shade", targets: [browser.Object.{ format: s.colorFormat }] }
+    if s.mirror {
+        fragment.constants = browser.Object.{ planeY: s.mirror.height }
+    }
+    // Dense scenes can spend more time shading hidden fragments than
+    // projecting the same geometry twice. A depth prepass uses the same
+    // vertex entry, indirect IDs and depth texture inside one render pass.
+    var test = depth
+    if s.prepass {
+        let blank = browser.Object.{ module: lit, entryPoint: "prime", targets: [browser.Object.{ format: s.colorFormat, writeMask: 0 }] }
+        s.prime = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, fragment: blank, depthStencil: depth })
+        s.priming = bind(s, s.prime, [buf(0, s.frame), buf(3, s.world)])
+        test = browser.Object.{ format: "depth24plus", depthCompare: "equal", depthWriteEnabled: false }
+    }
+    s.pipeline = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, fragment: fragment, depthStencil: test })
+    let sampler = d.createSampler(browser.Object.{ addressModeU: "repeat", addressModeV: "repeat", magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", maxAnisotropy: if s.mips {
+        4
+    } else {
+        1
+    }
+    })
+    let pcf = d.createSampler(browser.Object.{ compare: "less-equal", magFilter: "linear", minFilter: "linear" })
+    let base = [buf(0, s.frame), buf(1, s.lights), buf(2, s.masks), buf(3, s.world)]
+    s.albedo = atlas.createView(browser.Object.{ dimension: "2d-array" })
+    s.filter = sampler
+    base.push(entry(4, s.albedo), entry(5, sampler), entry(6, s.shadow), entry(7, pcf))
+    if s.volume {
+        let usage = browser.Global().GPUTextureUsage
+        let tex = d.createTexture(browser.Object.{ dimension: "3d", size: [160, 90, 33], format: "rgba16float", usage: usage.TEXTURE_BINDING + usage.STORAGE_BINDING })
+        s.owned.push(tex)
+        let volume = tex.createView()
+        let shader = d.createShaderModule(browser.Object.{ code: declarations(s) + refraction() + integration(s.caustics, s.haze > 0) })
+        let shaderStage = browser.Object.{ module: shader, entryPoint: "integrate" }
+        let resources = [buf(0, s.frame), entry(4, s.shadow), entry(2, pcf), entry(3, volume)]
+        if s.haze > 0 {
+            resources.push(buf(1, s.lights), buf(5, s.masks))
+            shaderStage.constants = browser.Object.{ density: s.haze }
+        }
+        s.integrate = d.createComputePipeline(browser.Object.{ layout: "auto", compute: shaderStage })
+        s.rays = bind(s, s.integrate, resources)
+        let linear = d.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear" })
+        base.push(entry(8, volume), entry(9, linear))
+    }
+    if s.mirror {
+        // Both passes share the immutable mesh streams and animated transforms.
+        // Specialize the plane once, keeping the frame layout unchanged.
+        let t = browser.Global().GPUTextureUsage
+        let m = browser.Global().Math
+        let dims = [m.ceil(s.width / 3), m.ceil(s.height / 3)]
+        let plane = browser.Object.{ planeY: s.mirror.height }
+        let vf = browser.Object.{ module: lit, constants: plane, entryPoint: "reflected", buffers: streams }
+        let reflectedFormat = if s.hdr {
+            "rgba16float"
+        } else {
+            "rgba8unorm"
+        }
+        let ff = browser.Object.{ module: lit, constants: plane, entryPoint: "reflectedColor", targets: [browser.Object.{ format: reflectedFormat }] }
+        s.mirror.pipe = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vf, fragment: ff, depthStencil: depth })
+        s.mirror.group = bind(s, s.mirror.pipe, [base[0], base[3], base[4], base[5]])
+        s.mirror.image = texture(s, dims, reflectedFormat, t.RENDER_ATTACHMENT + t.TEXTURE_BINDING).createView()
+        s.mirror.depth = texture(s, dims, "depth24plus", t.RENDER_ATTACHMENT).createView()
+        let mirrorFilter = d.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear" })
+        base.push(entry(10, s.mirror.image), entry(11, mirrorFilter))
+    }
+    if s.pbr {
+        base.push(entry(12, s.materials), buf(13, s.environment))
+    }
+    if s.probe {
+        probePipelines(s, lit, streams, base, depth)
+    }
+    s.group = bind(s, s.pipeline, base)
+}
+
+// Dynamic meshes keep their index buffer and a conservative local bound.
+// Validate all eight lanes before touching the queue. The same vertex
+// view is also available to callers exporting the current scene.
+@export("updateVertices")
+func updateVertices(s: browser.Value, item: browser.Value, vertices: browser.Value) {
+    let env = browser.Global()
+    require(!s.closed && s.streams && s.streams.has(item), "expected a live scene mesh with motionExtent")
+    let mesh = s.streams.get(item)
+    require(vertices && vertices.constructor == env.Float32Array && vertices.length == mesh.elements, "vertex count or layout changed")
+    let limit = mesh.extent
+    for i in 0..vertices.length {
+        let v = vertices[i]
+        let axis = i % 8
+        require(env.Number.isFinite(v) && (axis >= 3 || env.Math.abs(v) <= limit[axis]), "invalid vertex or motion extent exceeded")
+    }
+    s.device.queue.writeBuffer(mesh.vertices, 0, vertices)
+    item.vertices = vertices
+}
+
+func trackVertices(s: browser.Value, item: browser.Value, mesh: browser.Value) {
+    let env = browser.Global()
+    let bounds = item.motionExtent
+    require(!item.lod && bounds.length == 3, "expected three motion extents on a single-resolution mesh")
+    if !s.streams {
+        s.streams = browser.New(env.Map)
+    }
+    require(!s.streams.has(item), "duplicate dynamic mesh")
+    for axis in 0..3 {
+        let value = bounds[axis]
+        let limit = env.Math.fround(value)
+        require(env.Number.isFinite(value) && env.Number.isFinite(limit) && value >= mesh.extent[axis] && limit >= mesh.extent[axis], "invalid motion extent")
+        mesh.extent[axis] = limit
+    }
+    mesh.elements = item.vertices.length
+    s.streams.set(item, mesh)
+}
+
+// Use a mesh with motionExtent in compute passes encoded before culling.
+// The renderer owns the buffer. Keep storage writes within the same bound
+// and update the CPU copy explicitly if the application needs a readback.
+@export("vertexBuffer")
+func vertexBuffer(s: browser.Value, item: browser.Value) -> browser.Value {
+    require(!s.closed && s.streams && s.streams.has(item), "expected a live scene mesh with motionExtent")
+    return s.streams.get(item).vertices
+}
+
+// Each draw owns a fixed range of source and compacted instance IDs.
+// The GPU writes instanceCount. No indirect first-instance feature is needed.
+func geometry(s: browser.Value, config: browser.Value) {
+    let env = browser.Global()
+    let u = env.GPUBufferUsage
+    var n = 0
+    for item in config.meshes {
+        require(item.rows.constructor == env.Float32Array && item.rows.length > 0 && item.rows.length % 20 == 0, "expected 80-byte instance rows")
+        n += item.rows.length / 20
+    }
+    require(n > 0 && n * 128 <= s.device.limits.maxStorageBufferBindingSize && env.Math.ceil(n / 64) <= s.device.limits.maxComputeWorkgroupsPerDimension, "invalid scene size")
+    let source = browser.New(env.Float32Array, n * 32)
+    let refs = browser.New(env.Uint32Array, source.buffer)
+    var captured = null
+    var nCapture = 0
+    if s.probe {
+        captured = browser.New(env.Uint32Array, n)
+    }
+    var index = 0
+    for item in config.meshes {
+        let dynamic = (item.motionExtent ?? null) != null
+        let mesh = meshBuffers(s.device, s.owned, item.vertices, item.indices, dynamic)
+        if dynamic {
+            trackVertices(s, item, mesh)
+        }
+        mesh.first = index
+        mesh.offset = nCapture
+        mesh.instances = item.rows.length / 20
+        let slot = s.meshes.length
+        s.meshes.push(mesh)
+        var threshold = 0
+        if item.lod {
+            let low = uploadMesh(s.device, s.owned, item.lod.vertices, item.lod.indices)
+            threshold = setting(item.lod.radius, 0.01, 32768)
+            low.first = mesh.first + n
+            low.instances = mesh.instances
+            low.secondary = true
+            mesh.low = low
+            s.meshes.push(low)
+            for axis in 0..3 {
+                mesh.extent[axis] = env.Math.max(mesh.extent[axis], low.extent[axis])
+            }
+        }
+        require(item.surface.length == 4 && env.Number.isInteger(item.surface[0]) && item.surface[0] >= 0 && item.surface[0] < config.layers, "invalid texture layer")
+        for i in 0..mesh.instances {
+            let p = 32 * index
+            source.set(item.rows.subarray(20 * i, 20 * i + 20), p)
+            source.set(item.surface, p + 20)
+            source.set(mesh.extent, p + 24)
+            source[p + 27] = threshold
+            refs[p + 28] = slot
+            refs[p + 29] = mesh.first
+            if item.joints {
+                let joint = item.joints[i]
+                require(env.Number.isInteger(joint) && joint >= 0 && joint < config.jointCount, "invalid pose index")
+                refs[p + 30] = joint
+            }
+            if captured && item.reflect != false && (s.probe.dynamic || (!item.motionExtent && refs[p + 30] == 0)) {
+                captured[nCapture] = index
+                nCapture += 1
+            }
+            index += 1
+        }
+        mesh.capture = nCapture - mesh.offset
+    }
+    if nCapture > 0 {
+        s.probe.ids = send(s, captured.subarray(0, nCapture), u.VERTEX)
+    }
+    s.n = n
+    s.source = send(s, source, u.STORAGE)
+    s.world = allocate(s, 96 * n, u.STORAGE)
+    drawBuffers(s, config)
+}
+
+// Keep the camera's original slots and ID ranges, including its optional
+// second level of detail. Each extra view appends one ID range and reuses
+// the primary mesh slots with the same detail as the direct draw path.
+func drawBuffers(s: browser.Value, config: browser.Value) {
+    let env = browser.Global()
+    let u = env.GPUBufferUsage
+    let slots = s.meshes.length
+    let levels = if slots > config.meshes.length {
+        2
+    } else {
+        1
+    }
+    let passes = ["scene"]
+    if config.cullShadows ?? true {
+        passes.push("shadow")
+    }
+    if s.mirror && (config.cullReflections ?? true) {
+        passes.push("reflection")
+    }
+    let drawBytes = 20 * slots * passes.length
+    let idBytes = 4 * s.n * (levels + passes.length - 1)
+    let limit = s.device.limits.maxStorageBufferBindingSize
+    require(drawBytes <= limit && idBytes <= limit, "scene draw buffers exceed storage limit")
+    let args = browser.New(env.Uint32Array, drawBytes / 4)
+    s.drawLists = browser.Object.{  }
+    for i in 0..passes.length {
+        let slot = i * slots
+        let first = if i == 0 {
+            0
+        } else {
+            (levels + i - 1) * s.n
+        }
+        s.drawLists[passes[i]] = browser.Object.{ slot: slot, first: first }
+        for j in 0..slots {
+            let mesh = s.meshes[j]
+            let detail = if i > 0 && mesh.low {
+                mesh.low
+            } else {
+                mesh
+            }
+            args[(slot + j) * 5] = detail.count
+        }
+    }
+    if !s.drawLists.shadow || (s.mirror && !s.drawLists.reflection) {
+        let ids = browser.New(env.Uint32Array, s.n)
+        for i in 0..s.n {
+            ids[i] = i
+        }
+        s.ids = send(s, ids, u.VERTEX)
+    }
+    s.initial = send(s, args, u.COPY_SRC)
+    s.args = allocate(s, args.byteLength, u.INDIRECT + u.STORAGE + u.COPY_DST + u.COPY_SRC)
+    s.visible = allocate(s, idBytes, u.STORAGE + u.VERTEX + u.COPY_SRC)
+}
+
+@export("createScene3D")
+func createScene3D(device: browser.Value, context: browser.Value, config: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let u = env.GPUBufferUsage
+    let t = env.GPUTextureUsage
+    let s = browser.Object.{ device: device, context: context, format: config.format, owned: browser.Array(), meshes: browser.Array(), width: config.width, height: config.height, joints: config.jointCount }
+    require(env.Number.isInteger(s.joints) && s.joints > 0 && s.joints * 64 <= device.limits.maxStorageBufferBindingSize, "invalid joint capacity")
+    if config.reflection {
+        require(env.Number.isFinite(config.reflection.height) && env.Number.isFinite(env.Math.fround(config.reflection.height)), "expected a finite reflection height")
+        s.mirror = browser.Object.{ height: config.reflection.height }
+    }
+    s.hdr = !(!config.film)
+    s.pbr = !(!config.materials)
+    s.mips = config.mipmaps ?? (s.pbr || s.hdr)
+    s.colorFormat = if s.hdr {
+        "rgba16float"
+    } else {
+        s.format
+    }
+    s.maxLights = config.maxLights ?? 32
+    require(env.Number.isInteger(s.maxLights) && s.maxLights >= 1 && s.maxLights <= 256, "invalid light capacity")
+    s.banks = env.Math.ceil(s.maxLights / 32)
+    require(s.pbr || s.banks == 1, "extended lights require material maps")
+    let side = config.textureSide
+    require(env.Number.isInteger(side) && side > 0 && side <= device.limits.maxTextureDimension2D && env.Number.isInteger(config.layers) && config.layers > 0 && config.layers <= device.limits.maxTextureArrayLayers && config.pixels.byteLength == side * side * config.layers * 4, "invalid RGBA texture array")
+    if s.pbr {
+        let a = config.materials
+        require((a.constructor == env.Uint8Array || a.constructor == env.Uint8ClampedArray) && a.byteLength == config.pixels.byteLength, "invalid normal, roughness and metallic map array")
+        s.lightValues = lightingValues(config)
+    }
+    for dim in [config.width, config.height, config.shadowSide] {
+        require(env.Number.isInteger(dim) && dim > 0 && dim <= device.limits.maxTextureDimension2D, "invalid attachment dimensions")
+    }
+    browser.Try(|start: browser.Value| {
+        if config.probe {
+            setupProbe(s, config.probe)
+        }
+        geometry(s, config)
+    }, |error: browser.Value| {
+        destroyScene3D(s)
+        browser.Throw(error)
+    })
+    s.frame = allocate(s, 272, u.UNIFORM + u.COPY_DST)
+    s.poses = allocate(s, s.joints * 64, u.STORAGE + u.COPY_DST + u.COPY_SRC)
+    s.lights = allocate(s, s.maxLights * 32, u.STORAGE + u.COPY_DST + u.COPY_SRC)
+    s.masks = allocate(s, 16 * 9 * 16 * 4 * s.banks, u.STORAGE + u.COPY_SRC)
+    let depthUsage = t.RENDER_ATTACHMENT + t.TEXTURE_BINDING
+    s.depth = texture(s, [s.width, s.height], "depth24plus", depthUsage).createView()
+    s.shadow = texture(s, [config.shadowSide, config.shadowSide], "depth24plus", t.RENDER_ATTACHMENT + t.TEXTURE_BINDING).createView()
+    let dims = [side, side, config.layers]
+    browser.Try(|start: browser.Value| {
+        let atlas = textureArray(s, dims, "rgba8unorm-srgb", config.pixels)
+        if s.pbr {
+            let normal = textureArray(s, dims, "rgba8unorm", config.materials)
+            s.materials = normal.createView(browser.Object.{ dimension: "2d-array" })
+            s.environment = send(s, s.lightValues, u.UNIFORM)
+        }
+        s.specular = config.specular
+        s.prepass = config.prepass ?? false
+        s.caustics = config.caustics ?? false
+        s.haze = setting(config.haze ?? 0, 0, 1)
+        s.volume = s.caustics || s.haze > 0
+        pipelines(s, atlas)
+        s.commands = browser.Object.{  }
+        if s.hdr {
+            s.radiance = texture(s, [s.width, s.height], s.colorFormat, t.RENDER_ATTACHMENT + t.TEXTURE_BINDING).createView()
+            s.film = createFilm(browser.Object.{ device: device, owned: s.owned, width: s.width, height: s.height, format: s.format, color: s.radiance, depth: s.depth, options: config.film })
+        } else if config.postprocess {
+            postSetup(s)
+        }
+    }, |error: browser.Value| {
+        destroyScene3D(s)
+        browser.Throw(error)
+    })
+    return s
+}
+
+func project(s: browser.Value, enc: browser.Value, kind: str) {
+    let targets = browser.Array()
+    var view = s.shadow
+    var group = s.casters
+    var pipeline = s.caster
+    if kind == "reflection" {
+        view = s.mirror.depth
+        group = s.mirror.group
+        pipeline = s.mirror.pipe
+        targets.push(browser.Object.{ view: s.mirror.image, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] })
+    } else if kind == "scene" {
+        view = s.depth
+        group = s.group
+        pipeline = s.pipeline
+        var surface = view
+        if s.hdr {
+            surface = s.radiance
+        } else if s.post {
+            surface = s.post.color
+        } else {
+            surface = s.context.getCurrentTexture().createView()
+        }
+        targets.push(browser.Object.{ view: surface, loadOp: "clear", storeOp: "store", clearValue: s.sky })
+    }
+    let z = browser.Object.{ view: view, depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 1 }
+    let pass = enc.beginRenderPass(browser.Object.{ label: kind, colorAttachments: targets, depthStencilAttachment: z })
+    // Bindings and indirect offsets never move. A render bundle records
+    // those stable draws once. Instance IDs, counts and poses stay live.
+    if !s.commands[kind] {
+        let list = s.drawLists[kind]
+        let instances = if list {
+            s.visible
+        } else {
+            s.ids
+        }
+        let first = if list {
+            list.first
+        } else {
+            0
+        }
+        let colors = []
+        if kind == "scene" {
+            colors.push(s.colorFormat)
+        } else if kind == "reflection" {
+            colors.push(if s.hdr {
+                "rgba16float"
+            } else {
+                "rgba8unorm"
+            })
+        }
+        let record = s.device.createRenderBundleEncoder(browser.Object.{ colorFormats: colors, depthStencilFormat: "depth24plus" })
+        if kind == "scene" && s.prepass {
+            record.setPipeline(s.prime)
+            record.setBindGroup(0, s.priming)
+            for i in 0..s.meshes.length {
+                let m = s.meshes[i]
+                record.setVertexBuffer(0, m.vertices)
+                record.setVertexBuffer(1, instances, m.first * 4, m.instances * 4)
+                record.setIndexBuffer(m.indices, m.format)
+                record.drawIndexedIndirect(s.args, i * 20)
+            }
+        }
+        record.setPipeline(pipeline)
+        record.setBindGroup(0, group)
+        for i in 0..s.meshes.length {
+            let mesh = s.meshes[i]
+            if kind != "scene" && mesh.secondary {
+                continue
+            }
+            var detail = mesh
+            if kind != "scene" && mesh.low {
+                detail = mesh.low
+            }
+            record.setVertexBuffer(0, detail.vertices)
+            record.setVertexBuffer(1, instances, (first + mesh.first) * 4, mesh.instances * 4)
+            record.setIndexBuffer(detail.indices, detail.format)
+            if list {
+                record.drawIndexedIndirect(s.args, (list.slot + i) * 20)
+            } else {
+                record.drawIndexed(detail.count, mesh.instances)
+            }
+        }
+        s.commands[kind] = [record.finish()]
+    }
+    pass.executeBundles(s.commands[kind])
+    if kind == "scene" && s.afterOpaque {
+        s.afterOpaque(pass)
+    }
+    pass.end()
+}
+
+@export("renderScene3D")
+func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value, lights: browser.Value) {
+    let env = browser.Global()
+    require(!s.closed && frame.constructor == env.Float32Array && frame.length == 68 && poses.constructor == env.Float32Array && poses.length == 16 * s.joints, "invalid scene frame")
+    require(lights.constructor == env.Float32Array && lights.length % 8 == 0 && lights.length <= 8 * s.maxLights && frame[61] > 0, "invalid lights or depth interval")
+    if s.caustics {
+        require(env.Number.isFinite(frame[66]) && env.Number.isFinite(frame[67]) && frame[67] >= 0 && frame[49] >= 0.1, "invalid caustic time, strength or sun elevation")
+    }
+    s.lightCount = lights.length / 8
+    frame[62] = s.lightCount
+    frame[64] = 16 / s.width
+    frame[65] = 9 / s.height
+    s.sky = [env.Math.sqrt(frame[56]), env.Math.sqrt(frame[57]), env.Math.sqrt(frame[58]), 1]
+    if s.hdr {
+        s.sky = [frame[56], frame[57], frame[58], 1]
+    }
+    let d = s.device
+    d.queue.writeBuffer(s.frame, 0, frame)
+    d.queue.writeBuffer(s.poses, 0, poses)
+    if lights.length > 0 {
+        d.queue.writeBuffer(s.lights, 0, lights)
+    }
+    let enc = d.createCommandEncoder()
+    // Optional GPU simulation can update poses and lights before culling.
+    if s.beforeCull {
+        s.beforeCull(enc)
+    }
+    enc.copyBufferToBuffer(s.initial, 0, s.args, 0, s.args.size)
+    let work = enc.beginComputePass(browser.Object.{  })
+    work.setPipeline(s.prepare)
+    work.setBindGroup(0, s.inputs)
+    work.dispatchWorkgroups(env.Math.ceil(s.n / 64))
+    work.setPipeline(s.cluster)
+    work.setBindGroup(0, s.bins)
+    work.dispatchWorkgroups(36 * s.banks)
+    work.end()
+    if s.probe && s.probe.dirty {
+        captureProbe(s, enc)
+    }
+    if frame[63] > 0 {
+        project(s, enc, "shadow")
+    }
+    if s.volume {
+        let light = enc.beginComputePass(browser.Object.{ label: "caustics" })
+        light.setPipeline(s.integrate)
+        light.setBindGroup(0, s.rays)
+        light.dispatchWorkgroups(20, 12)
+        light.end()
+    }
+    if s.mirror {
+        project(s, enc, "reflection")
+    }
+    project(s, enc, "scene")
+    if s.hdr {
+        renderFilm(s.film, enc, s.context.getCurrentTexture().createView(), frame.subarray(16, 32))
+    } else if s.post {
+        fullscreen(enc, "bloom", s.post.first, s.post.read, s.post.glow)
+        fullscreen(enc, "composite", s.post.last, s.post.join, s.context.getCurrentTexture().createView())
+    }
+    d.queue.submit([enc.finish()])
+    s.drawn = true
+}
+
+// Read current GPU state once before tracing a still. A simulation may
+// have changed these buffers since the host submitted the input pose.
+@export("snapshot")
+func readSnapshot(s: browser.Value) -> browser.Value {
+    require(s.drawn && !s.closed, "Draw a scene before taking a snapshot")
+    let env = browser.Global()
+    let usage = env.GPUBufferUsage
+    let d = s.device
+    let a = 16 * s.joints
+    let b = 8 * s.lightCount
+    let dst = d.createBuffer(browser.Object.{ size: 4 * (a + b), usage: usage.COPY_DST + usage.MAP_READ })
+    let enc = d.createCommandEncoder()
+    enc.copyBufferToBuffer(s.poses, 0, dst, 0, 4 * a)
+    if b > 0 {
+        enc.copyBufferToBuffer(s.lights, 0, dst, 4 * a, 4 * b)
+    }
+    d.queue.submit([enc.finish()])
+    return dst.mapAsync(env.GPUMapMode.READ).then(|unused: browser.Value| {
+        let values = browser.New(env.Float32Array, dst.getMappedRange()).slice()
+        dst.unmap()
+        return browser.Object.{ poses: values.subarray(0, a), lights: values.subarray(a) }
+    }).finally(|| dst.destroy())
+}
+
+// Read a single visible surface from the last submission, for a tap or
+// focus pull. Coordinates are normalized from the top left. Zero means
+// clear depth. Readback is never scheduled by the frame loop.
+@export("depthAt")
+func depthAt(s: browser.Value, u: f64, v: f64) -> browser.Value {
+    let env = browser.Global()
+    require(s.drawn && !s.closed, "Draw a scene before sampling depth")
+    require(env.Number.isFinite(u) && u >= 0 && u <= 1 && env.Number.isFinite(v) && v >= 0 && v <= 1, "Expected normalized coordinates")
+    let usage = env.GPUBufferUsage
+    let d = s.device
+    if !s.pick {
+        let shader = d.createShaderModule(browser.Object.{ code: declarations(s) + depthShader() })
+        let pipeline = d.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: shader, entryPoint: "readDepth" } })
+        let xy = allocate(s, 8, usage.UNIFORM + usage.COPY_DST)
+        let value = allocate(s, 4, usage.STORAGE + usage.COPY_SRC)
+        let resources = [buf(0, s.frame), entry(2, s.depth), buf(3, xy), buf(4, value)]
+        s.pick = browser.Object.{ pipeline: pipeline, group: bind(s, pipeline, resources), xy: xy, value: value }
+    }
+    let m = env.Math
+    let pick = s.pick
+    let xy = [m.min(s.width - 1, m.floor(u * s.width)), m.min(s.height - 1, m.floor(v * s.height))]
+    d.queue.writeBuffer(pick.xy, 0, browser.New(env.Uint32Array, xy))
+    let enc = d.createCommandEncoder()
+    let pass = enc.beginComputePass(browser.Object.{ label: "focus" })
+    pass.setPipeline(pick.pipeline)
+    pass.setBindGroup(0, pick.group)
+    pass.dispatchWorkgroups(1)
+    pass.end()
+    // Concurrent taps can share the GPU scratch slot. Each needs an
+    // independent mapped result until its own promise resolves.
+    let dst = d.createBuffer(browser.Object.{ size: 4, usage: usage.MAP_READ + usage.COPY_DST })
+    enc.copyBufferToBuffer(pick.value, 0, dst, 0, 4)
+    d.queue.submit([enc.finish()])
+    return dst.mapAsync(env.GPUMapMode.READ).then(|unused: browser.Value| {
+        let distance = browser.New(env.Float32Array, dst.getMappedRange())[0]
+        dst.unmap()
+        return distance
+    }).finally(|| dst.destroy())
+}
+
+func depthShader() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "@group(0) @binding(2) var image: texture_depth_2d;\n"
+    code += "@group(0) @binding(3) var<uniform> pixel: vec2u;\n"
+    code += "@group(0) @binding(4) var<storage, read_write> result: f32;\n"
+    code += "@compute @workgroup_size(1) fn readDepth() " + open + "\n"
+    code += "    let z = textureLoad(image, vec2i(pixel), 0);\n"
+    code += "    let p = f.projection;\n"
+    code += "    let depth = (p[3].z - z * p[3].w) / (p[2].z - z * p[2].w);\n"
+    code += "    result = select(0.0, depth, z < 1.0 && depth > 0.0);\n"
+    code += "}\n"
+    return code
+}
+
+@export("destroyScene3D")
+func destroyScene3D(s: browser.Value) {
+    if !s.closed {
+        if s.streams {
+            s.streams.clear()
+        }
+        for resource in s.owned {
+            resource.destroy()
+        }
+        s.closed = true
+    }
+}
+
+func declarations(s: browser.Value) -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "const lightBanks: u32 = " + browser.Global().String(s.banks) + "u;\n"
+    code += "struct Frame " + open + "\n"
+    code += "    view: mat4x4f, projection: mat4x4f, lightVP: mat4x4f,\n"
+    code += "    sun: vec4f, eye: vec4f, fog: vec4f, grid: vec4f, size: vec4f,\n"
+    code += "}\n"
+    code += "struct Row " + open + " model: mat4x4f, tint: vec4f, surface: vec4f }\n"
+    code += "struct Light " + open + " positionRadius: vec4f, color: vec4f }\n"
+    code += "@group(0) @binding(0) var<uniform> f: Frame;\n"
+    code += "@group(0) @binding(1) var<storage, read> lights: array<Light>;\n"
+    return code
+}
+
+func culling() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "struct Source " + open + " base: Row, bounds: vec4f, refs: vec4u }\n"
+    code += "struct Draw " + open + " indices: u32, count: atomic<u32>, first: u32, base: i32, offset: u32 }\n"
+    code += "@group(0) @binding(2) var<storage, read_write> clusters: array<u32>;\n"
+    code += "@group(0) @binding(3) var<storage, read> objects: array<Source>;\n"
+    code += "@group(0) @binding(4) var<storage, read> joints: array<mat4x4f>;\n"
+    code += "@group(0) @binding(5) var<storage, read_write> world: array<Row>;\n"
+    code += "@group(0) @binding(6) var<storage, read_write> ids: array<u32>;\n"
+    code += "@group(0) @binding(7) var<storage, read_write> draws: array<Draw>;\n"
+    // Slot zero belongs to the camera. An omitted pass compiles out.
+    code += "override shadowSlot: u32 = 0u;\n"
+    code += "override shadowFirst: u32 = 0u;\n"
+    code += "override reflectionSlot: u32 = 0u;\n"
+    code += "override reflectionFirst: u32 = 0u;\n"
+    code += "override reflectionY: f32 = 0.0;\n"
+    code += "\n"
+    code += "fn outside(p: vec4f, r: vec4f) -> bool " + open + "\n"
+    code += "    return any(abs(p.xy) > vec2f(p.w+r.w)+r.xy) || p.z < -r.z || p.z > p.w+r.w+r.z;\n"
+    code += "}\n"
+    code += "fn clipRadius(clip: mat4x4f, b: vec3f) -> vec4f " + open + "\n"
+    code += "    return abs(clip[0])*b.x + abs(clip[1])*b.y + abs(clip[2])*b.z;\n"
+    code += "}\n"
+    // Test in homogeneous coordinates. Even if the center is behind the
+    // eye, part of the box may be visible. Pad the boundary for roundoff.
+    code += "fn appendView(clip: mat4x4f, bounds: vec3f, refs: vec2u, id: u32, slot: u32, first: u32) " + open + "\n"
+    code += "    let r = clipRadius(clip,bounds);\n"
+    code += "    let pad = 1e-5 * (abs(clip[3])+r+vec4f(1));\n"
+    code += "    if (!outside(clip[3],r+pad)) " + open + "\n"
+    code += "        let dst = atomicAdd(&draws[slot+refs.x].count,1u);\n"
+    code += "        ids[first+refs.y+dst] = id;\n"
+    code += "    }\n"
+    code += "}\n"
+    code += "\n"
+    code += "@compute @workgroup_size(64) fn prepare(@builtin(global_invocation_id) id: vec3u) " + open + "\n"
+    code += "    if (id.x >= arrayLength(&objects)) " + open + " return; }\n"
+    code += "    let src = objects[id.x];\n"
+    code += "    let m = joints[src.refs.z] * src.base.model;\n"
+    code += "    world[id.x] = Row(m, src.base.tint, src.base.surface);\n"
+    // Neither light nor mirror visibility depends on camera visibility.
+    // Use the composed pose, including the motion bound of streamed meshes.
+    code += "    if (shadowSlot != 0u && f.grid.w > 0.0) " + open + "\n"
+    code += "        appendView(f.lightVP*m,src.bounds.xyz,src.refs.xy,id.x,shadowSlot,shadowFirst);\n"
+    code += "    }\n"
+    code += "    let vp = f.projection * f.view;\n"
+    code += "    if (reflectionSlot != 0u) " + open + "\n"
+    code += "        let ry = dot(abs(vec3f(m[0].y,m[1].y,m[2].y)),src.bounds.xyz);\n"
+    code += "        let slack = 1e-5 * (abs(m[3].y)+ry+1.0);\n"
+    code += "        if (m[3].y+ry+slack >= reflectionY) " + open + "\n"
+    // Match reflected() exactly. Reflect the three axes as directions
+    // and the origin as a point, then clip the entire transformed box.
+    code += "            let mirror = mat4x4f(\n"
+    code += "                vec4f(m[0].x,-m[0].y,m[0].z,0),\n"
+    code += "                vec4f(m[1].x,-m[1].y,m[1].z,0),\n"
+    code += "                vec4f(m[2].x,-m[2].y,m[2].z,0),\n"
+    code += "                vec4f(m[3].x,2.0*reflectionY-m[3].y,m[3].z,1));\n"
+    code += "            appendView(vp*mirror,src.bounds.xyz,src.refs.xy,id.x,reflectionSlot,reflectionFirst);\n"
+    code += "        }\n"
+    code += "    }\n"
+    code += "    let clip = vp * m;\n"
+    code += "    let r = clipRadius(clip,src.bounds.xyz);\n"
+    code += "    if (!outside(clip[3],r)) " + open + "\n"
+    // A low-detail draw owns the matching range in the second half of
+    // the ID buffer. Exactly one atomic append per surviving instance.
+    code += "        var level = 0u;\n"
+    code += "        if (src.bounds.w>0.0) " + open + "\n"
+    code += "            let p = clip[3];\n"
+    code += "            let extent = r.xy+abs(p.xy/max(0.0001,p.w))*r.w;\n"
+    code += "            let projected = extent*(vec2f(8.0,4.5)/f.size.xy);\n"
+    code += "            if (max(projected.x,projected.y)<src.bounds.w*(p.w-r.w)) " + open + "\n"
+    code += "                level = 1u;\n"
+    code += "            }\n"
+    code += "        }\n"
+    code += "        let dst = atomicAdd(&draws[src.refs.x+level].count,1u);\n"
+    code += "        ids[src.refs.y+dst+level*arrayLength(&objects)] = id.x;\n"
+    code += "    }\n"
+    code += "}\n"
+    code += "\n"
+    // One 32-bit membership mask per screen tile and depth slice per bank.
+    // Intersect the light sphere with six planes in view space.
+    code += "@compute @workgroup_size(64) fn cluster(@builtin(global_invocation_id) id: vec3u) " + open + "\n"
+    code += "    let xy = vec2u(id.x%16u,(id.x/16u)%9u);\n"
+    code += "    let z = f32((id.x/144u)%16u);\n"
+    code += "    let offset = (id.x/2304u)*32u;\n"
+    code += "    let inv = 1.0 / vec2f(f.projection[0].x,f.projection[1].y);\n"
+    code += "    let lo = (vec2f(xy)*vec2f(0.125,2.0/9.0)-1.0+f.projection[2].xy*vec2f(1,-1))*inv;\n"
+    code += "    let hi = lo + vec2f(0.125,2.0/9.0)*inv;\n"
+    code += "    let near = f.grid.x + z*f.grid.y;\n"
+    code += "    var mask = 0u;\n"
+    code += "    for (var i=offset; i<min(offset+32u,u32(f.grid.z)); i++) " + open + "\n"
+    code += "        let l = lights[i].positionRadius;\n"
+    code += "        let p = f.view * vec4f(l.xyz,1);\n"
+    code += "        let depth = -p.z;\n"
+    code += "        if (depth+l.w < near || depth-l.w > near+f.grid.y) " + open + " continue; }\n"
+    code += "        let q = vec2f(p.x,-p.y);\n"
+    code += "        if (any(q < depth*lo - l.w*sqrt(1.0+lo*lo))) " + open + " continue; }\n"
+    code += "        if (any(q > depth*hi + l.w*sqrt(1.0+hi*hi))) " + open + " continue; }\n"
+    code += "        mask |= 1u << (i-offset);\n"
+    code += "    }\n"
+    code += "    clusters[id.x] = mask;\n"
+    code += "}\n"
+    return code
+}
+
+func lighting(specular: bool, mirror: browser.Value, pbr: bool, hdr: bool, probe: browser.Value) -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    if pbr {
+        code += materialShader() + mappedLights()
+    }
+    code += "@group(0) @binding(2) var<storage, read> clusters: array<u32>;\n"
+    code += "@group(0) @binding(3) var<storage, read> world: array<Row>;\n"
+    code += "@group(0) @binding(4) var atlas: texture_2d_array<f32>;\n"
+    code += "@group(0) @binding(5) var repeatUV: sampler;\n"
+    code += "@group(0) @binding(6) var depthMap: texture_depth_2d;\n"
+    code += "@group(0) @binding(7) var pcf: sampler_comparison;\n"
+    code += "\n"
+    code += "struct Vertex " + open + "\n"
+    code += "    @location(0) pos: vec3f, @location(1) normal: vec3f,\n"
+    code += "    @location(2) uv: vec2f, @location(3) id: u32,\n"
+    code += "}\n"
+    code += "struct Varying " + open + "\n"
+    code += "    @builtin(position) clip: vec4f, @location(0) pos: vec3f,\n"
+    code += "    @location(1) normal: vec3f, @location(2) uv: vec2f,\n"
+    code += "    @location(3) @interpolate(flat) tint: vec4f,\n"
+    code += "    @location(4) @interpolate(flat) mat: vec2f,\n"
+    code += "}\n"
+    code += "@vertex fn shadow(v: Vertex) -> @builtin(position) vec4f " + open + "\n"
+    code += "    return f.lightVP * world[v.id].model * vec4f(v.pos,1.0);\n"
+    code += "}\n"
+    code += "fn transform(v: Vertex) -> Varying " + open + "\n"
+    code += "    let item = world[v.id];\n"
+    code += "    let m = item.model;\n"
+    code += "    let p = m * vec4f(v.pos,1);\n"
+    code += "    let b = mat3x3f(m[0].xyz,m[1].xyz,m[2].xyz);\n"
+    code += "    let len = vec3f(dot(b[0],b[0]),dot(b[1],b[1]),dot(b[2],b[2]));\n"
+    code += "    let normal = normalize(b*(v.normal/max(len,vec3f(1e-10))));\n"
+    code += "    return Varying(f.projection * f.view * p,p.xyz,normal,v.uv*item.surface.yz,item.tint,item.surface.xw);\n"
+    code += "}\n"
+    code += "@vertex fn surface(v: Vertex) -> Varying " + open + " return transform(v); }\n"
+    code += "@fragment fn prime() " + open + " }\n"
+    code += "@fragment fn shade(v: Varying) -> @location(0) vec4f " + open + "\n"
+    code += "    let texel = textureSample(atlas,repeatUV,v.uv,i32(v.mat.x));\n"
+    code += "    let albedo = texel.rgb * v.tint.rgb;\n"
+    if pbr {
+        code += "    let sample = textureSample(materials,repeatUV,v.uv,i32(v.mat.x));\n"
+        code += "    let view = unit3(f.eye.xyz-v.pos);\n"
+        code += "    let n = mappedNormal(unit3(v.normal),v.pos,v.uv,(sample.rg*255.0-128.0)/127.0);\n"
+        code += "    let roughness = clamp(sample.b*(1.0-0.48*clamp(v.tint.w,0.0,1.0)),0.055,1.0);\n"
+        code += "    let bsdf = makeBrdf(n,view,albedo,roughness,sample.a);\n"
+    } else {
+        code += "    let n = normalize(v.normal);\n"
+    }
+    code += "    let ndl = max(dot(n,f.sun.xyz),0.0);\n"
+    code += "    let q = f.lightVP * vec4f(v.pos,1);\n"
+    code += "    let uv = q.xy * vec2f(0.5,-0.5) + 0.5;\n"
+    code += "    var visibility = 1.0;\n"
+    code += "    if (f.grid.w > 0.0 && all(uv >= vec2f(0)) && all(uv <= vec2f(1)) && q.z>0.0 && q.z<1.0) " + open + "\n"
+    if pbr {
+        code += "        visibility = filteredShadow(uv,q.z-0.00038-0.001*(1.0-ndl));\n"
+    } else {
+        code += "        visibility = textureSampleCompareLevel(depthMap,pcf,uv,q.z - 0.00035 - 0.0008*(1.0-ndl));\n"
+    }
+    code += "    }\n"
+    code += "    let tile = min(vec2u(v.clip.xy*f.size.xy),vec2u(15,8));\n"
+    code += "    let slice = u32(clamp((1.0/v.clip.w-f.grid.x)/f.grid.y,0.0,15.0));\n"
+    if pbr {
+        code += "    let index = tile.x+16u*tile.y+144u*slice;\n"
+        code += "    var hdr = skylight(bsdf,env.sky.rgb,env.ground.rgb);\n"
+        code += "    hdr += directLight(bsdf,f.sun.xyz,env.sun.w)*(visibility*f.sun.w)*env.sun.rgb;\n"
+        code += "    for (var groupId=0u; groupId<lightBanks; groupId++) " + open + "\n"
+        code += "        var mask = clusters[index+2304u*groupId];\n"
+        code += "        while (mask != 0u) " + open + "\n"
+        code += "            let i = firstTrailingBit(mask)+groupId*32u;\n"
+        code += "            mask &= mask-1u;\n"
+        code += "            let l = lights[i];\n"
+        code += "            let d = l.positionRadius.xyz-v.pos;\n"
+        code += "            let d2 = max(dot(d,d),0.0001);\n"
+        code += "            let r2 = l.positionRadius.w*l.positionRadius.w;\n"
+        code += "            if (d2<r2 && dot(d,n)>0.0) " + open + "\n"
+        code += "                let w = 1.0-d2/r2;\n"
+        code += "                let radiance = l.color.rgb*(w*w/(1.0+d2));\n"
+        code += "                let extent = min(1.0,l.color.w*l.color.w/d2);\n"
+        code += "                hdr += directLight(bsdf,d*inverseSqrt(d2),extent)*radiance;\n"
+        code += "            }\n"
+        code += "        }\n"
+        code += "    }\n"
+        if probe {
+            code += "    hdr += reflectedLight(bsdf,v.pos);\n"
+        }
+        code += "    hdr += albedo*v.mat.y+caustic(v,albedo*visibility*ndl);\n"
+    } else {
+        code += "    var mask = clusters[tile.x+16u*tile.y+144u*slice];\n"
+        code += "    var illumination = vec3f(0.145,0.18,0.28)*(1.0+0.36*n.y) + vec3f(1.0,0.87,0.72)*f.sun.w*ndl*visibility;\n"
+        // Optional per-instance gloss in tint.w. Leave the original diffuse
+        // path intact unless the caller supplies the extra material channel.
+        if specular {
+            code += "    let view = normalize(f.eye.xyz-v.pos);\n"
+            code += "    let edge = 1.0-clamp(dot(n,view),0.0,1.0);\n"
+            code += "    let gloss = clamp(v.tint.w,0.0,1.0);\n"
+            code += "    var sheen = vec3f(0.04,0.28,0.44)*gloss*edge*edge*edge;\n"
+        }
+        code += "    while (mask != 0u) " + open + "\n"
+        code += "        let i = firstTrailingBit(mask);\n"
+        code += "        mask &= mask-1u;\n"
+        code += "        let l = lights[i];\n"
+        code += "        let d = l.positionRadius.xyz-v.pos;\n"
+        code += "        let d2 = max(dot(d,d),0.0001);\n"
+        code += "        let falloff = max(1.0-d2/(l.positionRadius.w*l.positionRadius.w),0.0);\n"
+        code += "        illumination += l.color.xyz * (max(dot(n,d)*inverseSqrt(d2),0.0)*falloff*falloff/(1.0+d2));\n"
+        if specular {
+            code += "        let h = d*inverseSqrt(d2)+view;\n"
+            code += "        let nh = clamp(dot(n,h)*inverseSqrt(max(dot(h,h),0.0001)),0.0,1.0);\n"
+            code += "        let lobe = nh*nh*nh*nh;\n"
+            code += "        let peak = lobe*lobe*lobe*lobe;\n"
+            code += "        sheen += l.color.rgb*gloss*peak*peak*(0.13+peak*peak)*falloff*falloff;\n"
+        }
+        code += "    }\n"
+        code += "    var hdr = albedo*(illumination+v.mat.y)+caustic(v,albedo*visibility*ndl);\n"
+        if specular {
+            code += "    hdr += sheen;\n"
+        }
+    }
+    if hdr {
+        code += "    var color = hdr;\n"
+    } else {
+        code += "    var color = hdr/(vec3f(1)+hdr);\n"
+    }
+    if mirror && pbr {
+        code += "    if (abs(v.pos.y-planeY)<0.0005 && v.normal.y>0.99) " + open + "\n"
+        code += "        let uvw = v.clip.xy*f.size.xy/vec2f(16,9);\n"
+        code += "        let wave = vec2f(n.x*0.012,n.z*0.045)+(texel.a-0.5)*vec2f(0.001,0.008);\n"
+        code += "        let blur = vec2f(0.0003,0.013)*roughness;\n"
+        code += "        let l = textureSampleLevel(reflection,clampMirror,uvw+wave-blur,0.0);\n"
+        code += "        let r = textureSampleLevel(reflection,clampMirror,uvw+wave+blur,0.0);\n"
+        code += "        let wet = (1.0-smoothstep(0.32,0.69,roughness))*(0.17+0.76*fifth(1.0-bsdf.nv));\n"
+        code += "        color = mix(color,(l.rgb+r.rgb)*0.5,wet);\n"
+        code += "    }\n"
+    } else if mirror {
+        code += "    if (abs(v.pos.y-planeY)<0.0005 && n.y>0.999) " + open + "\n"
+        code += "        let uvw = v.clip.xy*f.size.xy/vec2f(16,9);\n"
+        code += "        let wave = (texel.a-0.5)*vec2f(0.003,0.021);\n"
+        code += "        let blur = vec2f(0.0,0.002+0.003*abs(texel.a-0.5));\n"
+        code += "        let l = textureSampleLevel(reflection,clampMirror,uvw+wave-blur,0.0);\n"
+        code += "        let r = textureSampleLevel(reflection,clampMirror,uvw+wave+blur,0.0);\n"
+        code += "        let edge = 1.0-clamp(dot(normalize(f.eye.xyz-v.pos),n),0.0,1.0);\n"
+        code += "        let wet = smoothstep(0.12,0.32,texel.g)*(0.24+0.55*edge*edge);\n"
+        code += "        color = mix(color,(l.rgb+r.rgb)*0.5,wet);\n"
+        code += "    }\n"
+    }
+    code += "    let haze = 1.0-exp(-f.fog.w*distance(f.eye.xyz,v.pos));\n"
+    if hdr {
+        code += "    return vec4f(clamp(mix(color,f.fog.rgb,haze),vec3f(0),vec3f(60000)),1);\n"
+    } else {
+        code += "    return vec4f(sqrt(mix(color,f.fog.rgb,haze)),1);\n"
+    }
+    code += "}\n"
+    return code
+}
+
+func integration(caustics: bool, haze: bool) -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    if haze {
+        code += "@group(0) @binding(5) var<storage,read> bins:array<u32>;\n"
+        code += "override density:f32 = 0.0;\n"
+        code += "// Use the surface pass's view-space light grid. Each sample integrates\n"
+        code += "// only the lights that touch its tile and depth slice. The phase is a\n"
+        code += "// normalized Schlick approximation with moderate forward scattering.\n"
+        code += "fn localMist(p:vec3f, dir:vec3f, index:u32) -> vec3f " + open + "\n"
+        code += "    var incoming = vec3f(0);\n"
+        code += "    for (var b = 0u; b<lightBanks; b++) " + open + "\n"
+        code += "        var mask = bins[index+b*2304u];\n"
+        code += "        while (mask>0u) " + open + "\n"
+        code += "            let i = firstTrailingBit(mask) + b*32u;\n"
+        code += "            mask &= mask-1u;\n"
+        code += "            let l = lights[i];\n"
+        code += "            let d = l.positionRadius.xyz-p;\n"
+        code += "            let d2 = max(dot(d,d),1e-5);\n"
+        code += "            let r2 = l.positionRadius.w*l.positionRadius.w;\n"
+        code += "            if (d2<r2) " + open + "\n"
+        code += "                let cosTheta = dot(d,dir)*inverseSqrt(d2);\n"
+        code += "                let phase = 1.0 - 0.48*cosTheta;\n"
+        code += "                let taper = (1.0 - d2/r2)/phase;\n"
+        code += "                incoming += l.color.rgb*(0.1924*taper*taper/(0.28+d2));\n"
+        code += "            }\n"
+        code += "        }\n"
+        code += "    }\n"
+        code += "    return incoming;\n"
+        code += "}\n"
+    }
+    code += "@group(0) @binding(4) var depthMap: texture_depth_2d;\n"
+    code += "@group(0) @binding(2) var pcf: sampler_comparison;\n"
+    code += "@group(0) @binding(3) var volume: texture_storage_3d<rgba16float,write>;\n"
+    code += "@compute @workgroup_size(8, 8)\n"
+    code += "fn integrate(@builtin(global_invocation_id) id: vec3u) " + open + "\n"
+    code += "    let dims = textureDimensions(volume);\n"
+    code += "    if (any(id.xy >= dims.xy)) " + open + " return; }\n"
+    code += "    let ndc = ((vec2f(id.xy)+0.5)/vec2f(dims.xy)-0.5)*vec2f(2,-2);\n"
+    code += "    let rotation = mat3x3f(f.view[0].xyz,f.view[1].xyz,f.view[2].xyz);\n"
+    code += "    let ray = transpose(rotation)*vec3f((ndc+f.projection[2].xy)/vec2f(f.projection[0].x,f.projection[1].y),-1);\n"
+    code += "    let rayLength = length(ray);\n"
+    code += "    var sum = 0.0;\n"
+    code += "    var fog = vec3f(0);\n"
+    if haze {
+        code += "    let dir = ray/rayLength;\n"
+        code += "    let tile = id.x/10u+16u*(id.y/10u);\n"
+    }
+    code += "    textureStore(volume,id,vec4f(0));\n"
+    code += "    for (var i = 1u; i < dims.z; i++) " + open + "\n"
+    code += "        let t = (f32(i)-0.5)*0.5;\n"
+    code += "        let p = f.eye.xyz+t*ray;\n"
+    code += "        let q = f.lightVP*vec4f(p,1);\n"
+    code += "        let uv = q.xy*vec2f(0.5,-0.5)+0.5;\n"
+    code += "        var visibility = 1.0;\n"
+    code += "        if (f.grid.w>0.0 && all(uv>=vec2f(0)) && all(uv<=vec2f(1)) && q.z>0.0 && q.z<1.0) " + open + "\n"
+    code += "            visibility = textureSampleCompareLevel(depthMap,pcf,uv,q.z-0.00035);\n"
+    code += "        }\n"
+    code += "        let ds = exp(-0.085*t*rayLength)*rayLength*0.5;\n"
+    if caustics {
+        code += "        sum += visibility*focus(p)*ds;\n"
+    }
+    if haze {
+        code += "        let slice = u32(clamp((t-f.grid.x)/f.grid.y,0.0,15.0));\n"
+        code += "        let shafts = vec3f(0.07,0.126,0.194)*visibility*f.sun.w;\n"
+        code += "        let li = localMist(p,dir,tile+144u*slice)+shafts;\n"
+        code += "        let falloff = exp(-0.29*max(0.0,p.y-0.48));\n"
+        code += "        fog += li*(density*falloff*ds);\n"
+    }
+    code += "        textureStore(volume,vec3u(id.xy,i),vec4f(sum,fog));\n"
+    code += "    }\n"
+    code += "}\n"
+    return code
+}
+
+func scattering(caustics: bool) -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "@group(0) @binding(8) var volume: texture_3d<f32>;\n"
+    code += "@group(0) @binding(9) var clampUV: sampler;\n"
+    code += "fn caustic(v: Varying, diffuse: vec3f) -> vec3f " + open + "\n"
+    code += "    let depth = 1.0/v.clip.w;\n"
+    code += "    let uv = v.clip.xy*f.size.xy/vec2f(16,9);\n"
+    code += "    let integrated = textureSampleLevel(volume,clampUV,vec3f(uv,(2.0*depth+0.5)/33.0),0.0);\n"
+    if !caustics {
+        return code + "    return integrated.yzw;\n}\n"
+    }
+    code += "    let tint = vec3f(0.13,0.82,1.25)*f.size.w*f.sun.w;\n"
+    code += "    let receiver = diffuse*focus(v.pos)*(1.0-smoothstep(20.0,32.0,depth));\n"
+    code += "    return integrated.yzw+tint*(integrated.x*0.005+receiver*0.85);\n"
+    code += "}\n"
+    return code
+}
+
+func refraction() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    // Focus of a thin refracting sheet. Three traveling waves curve the
+    // sheet. Limit the inverse Jacobian near folds to avoid flashing.
+    code += "fn focus(p: vec3f) -> f32 " + open + "\n"
+    code += "    let q = p.xz - p.y*f.sun.xz/max(f.sun.y,0.1);\n"
+    code += "    let phase = vec3f(q.x*2.3+q.y, q.y*2.65-q.x, 3.1*(q.x+q.y));\n"
+    code += "    let c = cos(phase+f.size.z*vec3f(1.1,-0.75,0.58));\n"
+    code += "    let a = 1.0+dot(c,vec3f(0.83,0.12,0.35));\n"
+    code += "    let b = 1.0+dot(c,vec3f(0.16,0.84,0.35));\n"
+    code += "    let crossTerm = dot(c,vec3f(0.36,-0.32,0.35));\n"
+    code += "    return 1.0/(0.14+abs(a*b-crossTerm*crossTerm));\n"
+    code += "}\n"
+    return code
+}
+
+func reflections(hdr: bool) -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "@group(0) @binding(10) var reflection: texture_2d<f32>;\n"
+    code += "@group(0) @binding(11) var clampMirror: sampler;\n"
+    code += "override planeY: f32 = 0.0;\n"
+    code += "\n"
+    code += "@vertex fn reflected(v: Vertex) -> Varying " + open + "\n"
+    code += "    var o = transform(v);\n"
+    code += "    let p = vec3f(o.pos.x,2.0*planeY-o.pos.y,o.pos.z);\n"
+    code += "    o.clip = f.projection*f.view*vec4f(p,1);\n"
+    code += "    return o;\n"
+    code += "}\n"
+    code += "\n"
+    // A lower-resolution image of the environment. Keep the emissive
+    // component and diffuse tint, without recursively evaluating reflections.
+    code += "@fragment fn reflectedColor(v: Varying) -> @location(0) vec4f " + open + "\n"
+    code += "    let albedo = textureSample(atlas,repeatUV,v.uv,i32(v.mat.x)).rgb*v.tint.rgb;\n"
+    code += "    if (v.pos.y <= planeY+0.0005) " + open + " discard; }\n"
+    code += "    let sky = 0.22+0.31*max(0.0,dot(normalize(v.normal),f.sun.xyz));\n"
+    code += "    let hdr = albedo*(sky+v.mat.y);\n"
+    if hdr {
+        code += "    return vec4f(min(hdr,vec3f(60000)),1);\n"
+    } else {
+        code += "    return vec4f(hdr/(vec3f(1)+hdr),1);\n"
+    }
+    code += "}\n"
+    return code
+}
+
+// Keep the swap chain out of the scene pass when effects need to read
+// the shaded image. Both passes share a full-screen triangle and sampler.
+func postSetup(s: browser.Value) {
+    let env = browser.Global()
+    let d = s.device
+    let t = env.GPUTextureUsage
+    let usage = t.RENDER_ATTACHMENT + t.TEXTURE_BINDING
+    let color = texture(s, [s.width, s.height], s.format, usage).createView()
+    let small = [env.Math.ceil(s.width / 6), env.Math.ceil(s.height / 6)]
+    let glow = texture(s, small, "rgba8unorm", usage).createView()
+    let module = d.createShaderModule(browser.Object.{ code: postShader() })
+    let vertex = browser.Object.{ module: module, entryPoint: "triangle" }
+    let high = browser.Object.{ module: module, entryPoint: "highlights", targets: [browser.Object.{ format: "rgba8unorm" }] }
+    let finalPass = browser.Object.{ module: module, entryPoint: "finish", targets: [browser.Object.{ format: s.format }] }
+    let downsample = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, fragment: high })
+    let finish = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, fragment: finalPass })
+    let linear = d.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear" })
+    let src = [entry(0, color), entry(1, linear)]
+    let read = bind(s, downsample, src)
+    let join = bind(s, finish, [src[0], src[1], entry(2, glow), entry(3, s.depth), buf(4, s.frame)])
+    s.post = browser.Object.{ color: color, glow: glow, first: downsample, last: finish, read: read, join: join }
+}
+
+func fullscreen(enc: browser.Value, name: str, pipeline: browser.Value, group: browser.Value, target: browser.Value) {
+    let dst = browser.Object.{ view: target, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }
+    let pass = enc.beginRenderPass(browser.Object.{ label: name, colorAttachments: [dst] })
+    pass.setPipeline(pipeline)
+    pass.setBindGroup(0, group)
+    pass.draw(3)
+    pass.end()
+}
+
+func postShader() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "@group(0) @binding(0) var scene: texture_2d<f32>;\n"
+    code += "@group(0) @binding(1) var linear: sampler;\n"
+    code += "@group(0) @binding(2) var glow: texture_2d<f32>;\n"
+    code += "@group(0) @binding(3) var depth: texture_depth_2d;\n"
+    code += "struct Camera " + open + "\n"
+    code += "    view: mat4x4f, projection: mat4x4f,\n"
+    code += "}\n"
+    code += "@group(0) @binding(4) var<uniform> camera: Camera;\n"
+    code += "\n"
+    code += "struct Cover " + open + "\n"
+    code += "    @builtin(position) p: vec4f,\n"
+    code += "    @location(0) uv: vec2f,\n"
+    code += "}\n"
+    code += "@vertex fn triangle(@builtin(vertex_index) i: u32) -> Cover " + open + "\n"
+    code += "    let v = vec2f(f32(i&1u),f32(i>>1u))*2.0;\n"
+    code += "    return Cover(vec4f(v*2.0-1.0,0,1),vec2f(v.x,1.0-v.y));\n"
+    code += "}\n"
+    code += "fn tap(uv: vec2f) -> vec3f " + open + "\n"
+    code += "    return textureSampleLevel(scene,linear,uv,0.0).rgb;\n"
+    code += "}\n"
+    code += "fn light(uv: vec2f) -> vec3f " + open + "\n"
+    code += "    let c = tap(uv);\n"
+    code += "    return c*c*smoothstep(0.68,1.04,max(max(c.x,c.y),c.z));\n"
+    code += "}\n"
+    code += "@fragment fn highlights(v: Cover) -> @location(0) vec4f " + open + "\n"
+    code += "    let d = 2.6 / vec2f(textureDimensions(scene));\n"
+    code += "    let uv = v.uv;\n"
+    code += "    let p = light(uv+d.xy)+light(uv-d.xy)+light(uv+vec2f(d.x,-d.y))+light(uv+vec2f(-d.x,d.y));\n"
+    code += "    let n = light(uv+vec2f(d.x,0))+light(uv-vec2f(d.x,0))+light(uv+vec2f(0,d.y))+light(uv-vec2f(0,d.y));\n"
+    code += "    return vec4f((light(uv)*4.0+p+n*2.0)*0.0625,1);\n"
+    code += "}\n"
+    code += "fn luminance(c: vec3f) -> f32 " + open + "\n"
+    code += "    return dot(c,vec3f(0.23,0.66,0.11));\n"
+    code += "}\n"
+    // Filter along a high-contrast edge. The shorter pair of samples
+    // protects thin wires whenever the wider taps cross a second edge.
+    code += "fn resolve(uv: vec2f, px: vec2f) -> vec3f " + open + "\n"
+    code += "    let c = tap(uv);\n"
+    code += "    let box = px*0.62;\n"
+    code += "    let nw = luminance(tap(uv-box));\n"
+    code += "    let ne = luminance(tap(uv+vec2f(box.x,-box.y)));\n"
+    code += "    let sw = luminance(tap(uv+vec2f(-box.x,box.y)));\n"
+    code += "    let se = luminance(tap(uv+box));\n"
+    code += "    let lo = min(min(nw,ne),min(sw,se));\n"
+    code += "    let hi = max(max(nw,ne),max(sw,se));\n"
+    code += "    if (hi-lo < max(0.034,0.107*hi)) " + open + " return c; }\n"
+    code += "    let dir = vec2f(sw+se-nw-ne,nw+sw-ne-se);\n"
+    code += "    let weight = min(abs(dir.x),abs(dir.y))+0.057*(nw+ne+sw+se)+0.008;\n"
+    code += "    let step = px*clamp(dir/weight,vec2f(-6),vec2f(6));\n"
+    code += "    let a = (tap(uv-step*0.16667)+tap(uv+step*0.16667))*0.5;\n"
+    code += "    let b = (tap(uv-step*0.50)+tap(uv+step*0.50))*0.25+0.5*a;\n"
+    code += "    let l = luminance(b);\n"
+    code += "    return mix(c,select(b,a,l<lo || l>hi),0.86);\n"
+    code += "}\n"
+    code += "fn halo(uv: vec2f) -> vec3f " + open + "\n"
+    code += "    return textureSampleLevel(glow,linear,uv,0.0).rgb;\n"
+    code += "}\n"
+    code += "fn bloom(uv: vec2f) -> vec3f " + open + "\n"
+    code += "    let d = 1.3/vec2f(textureDimensions(glow));\n"
+    code += "    let x = vec2f(d.x,0);\n"
+    code += "    let y = vec2f(0,d.y);\n"
+    code += "    let a = halo(uv+x)+halo(uv-x)+halo(uv+y)+halo(uv-y);\n"
+    code += "    let b = halo(uv+d)+halo(uv-d)+halo(uv+x-y)+halo(uv+y-x);\n"
+    code += "    let h = halo(uv+3.4*x)+halo(uv-3.4*x)+halo(uv+2.2*y)+halo(uv-2.2*y);\n"
+    code += "    return (halo(uv)*4.0 + a*2.0 + b + h)*0.05;\n"
+    code += "}\n"
+    code += "fn zAt(x: vec2i, hi: vec2i) -> f32 " + open + "\n"
+    code += "    let z = textureLoad(depth,clamp(x,vec2i(0),hi),0);\n"
+    code += "    let p = camera.projection;\n"
+    code += "    return (p[3].z-p[3].w*z)/(p[2].z-p[2].w*z);\n"
+    code += "}\n"
+    code += "fn bent(p: vec2i, hi: vec2i, d: vec2i, z: f32, span: f32) -> f32 " + open + "\n"
+    code += "    let delta = vec2f(z-zAt(p-d,hi),z-zAt(p+d,hi))/span;\n"
+    code += "    let w = smoothstep(vec2f(0.04),vec2f(0.62),abs(delta));\n"
+    code += "    let falloff = vec2f(1.0)-smoothstep(vec2f(0.80),vec2f(2.9),abs(delta));\n"
+    code += "    let pair = sign(delta)*w*falloff;\n"
+    code += "    return max(0.0,pair.x+pair.y);\n"
+    code += "}\n"
+    code += "fn occlusion(v: Cover) -> f32 " + open + "\n"
+    code += "    let p = vec2i(v.p.xy);\n"
+    code += "    let hi = vec2i(textureDimensions(depth))-vec2i(1);\n"
+    code += "    let z = zAt(p,hi);\n"
+    code += "    if (z <= 0.0 || z > 35.0) " + open + " return 1.0; }\n"
+    code += "    let r = i32(clamp(67.0/z,2.0,27.0));\n"
+    code += "    let h = max(1,r/3);\n"
+    code += "    let s = 0.11;\n"
+    code += "    var k = bent(p,hi,vec2i(h,0),z,0.44*s)+bent(p,hi,vec2i(0,h),z,0.44*s);\n"
+    code += "    k += bent(p,hi,vec2i(r,h),z,s)+bent(p,hi,vec2i(h,-r),z,s);\n"
+    code += "    k += bent(p,hi,vec2i(2*h,2*h),z,s)+bent(p,hi,vec2i(-2*h,2*h),z,s);\n"
+    code += "    return 1.0-clamp(k*0.054,0.0,0.34);\n"
+    code += "}\n"
+    code += "@fragment fn finish(v: Cover) -> @location(0) vec4f " + open + "\n"
+    code += "    let base = resolve(v.uv,1.0/vec2f(textureDimensions(scene)));\n"
+    code += "    let soft = bloom(v.uv);\n"
+    code += "    let shaded = base*occlusion(v);\n"
+    code += "    let rgb = shaded + (1.0-shaded)*(soft*0.37);\n"
+    code += "    let y = luminance(rgb);\n"
+    code += "    let chroma = mix(vec3f(y),rgb,1.09);\n"
+    code += "    let grade = (chroma-0.40)*1.087+0.402+vec3f(-0.016,0.001,0.021)*(1.0-y);\n"
+    code += "    let dist = (v.uv-0.5)*vec2f(1.12,1.0);\n"
+    code += "    let fall = 1.0-0.28*smoothstep(0.12,0.68,dot(dist,dist));\n"
+    code += "    return vec4f(grade*fall,1);\n"
+    code += "}\n"
+    return code
+}
+
+// Generate mip levels once on upload. Hardware performs sRGB decoding
+// before filtering albedo. Normal XY, roughness and metalness stay linear.
+func mipView(atlas: browser.Value, layer: f64, level: f64) -> browser.Value {
+    return atlas.createView(browser.Object.{ dimension: "2d", baseMipLevel: level, mipLevelCount: 1, baseArrayLayer: layer, arrayLayerCount: 1 })
+}
+
+func textureArray(s: browser.Value, size: browser.Value, format: str, pixels: browser.Value) -> browser.Value {
+    let d = s.device
+    let env = browser.Global()
+    let t = env.GPUTextureUsage
+    let side = size[0]
+    var count = 1
+    if s.mips {
+        count += env.Math.floor(env.Math.log2(side))
+    }
+    let atlas = d.createTexture(browser.Object.{ size: size, format: format, mipLevelCount: count, usage: t.TEXTURE_BINDING + t.COPY_DST + t.RENDER_ATTACHMENT })
+    s.owned.push(atlas)
+    d.queue.writeTexture(browser.Object.{ texture: atlas }, pixels, browser.Object.{ bytesPerRow: 4 * side, rowsPerImage: side }, size)
+    if count > 1 {
+        let module = d.createShaderModule(browser.Object.{ code: mipShader() })
+        let pipe = quadPipe(d, module, "down", format)
+        let linear = d.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear" })
+        let enc = d.createCommandEncoder()
+        for i in 0..size[2] {
+            var previous = mipView(atlas, i, 0)
+            for level in 1..count {
+                let next = mipView(atlas, i, level)
+                let inputs = bind(s, pipe, [entry(0, previous), entry(1, linear)])
+                fullscreen(enc, "texture pyramid", pipe, inputs, next)
+                previous = next
+            }
+        }
+        d.queue.submit([enc.finish()])
+    }
+    return atlas
+}
+
+func lightingValues(config: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let options = config.environment ?? browser.Object.{  }
+    let colors = [options.sky ?? [0.22, 0.28, 0.39], options.ground ?? [0.084, 0.071, 0.064], options.sun ?? [1, 0.87, 0.72]]
+    let table = browser.New(env.Float32Array, 12)
+    for k in 0..3 {
+        for i in 0..3 {
+            table[k * 4 + i] = setting(colors[k][i], 0, 4096)
+        }
+    }
+    table[11] = setting(options.sunRadius ?? 0.00465, 0, 1)
+    table[11] *= table[11]
+    return table
+}
+
+func mipShader() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "struct Cover " + open + "\n"
+    code += "    @builtin(position) p:vec4f,\n"
+    code += "    @location(0) uv:vec2f,\n"
+    code += "}\n"
+    code += "@vertex fn triangle(@builtin(vertex_index) i:u32) -> Cover " + open + "\n"
+    code += "    let v = vec2f(f32(i&1u),f32(i>>1u))*2.0;\n"
+    code += "    return Cover(vec4f(v*2.0-1.0,0,1),vec2f(v.x,1.0-v.y));\n"
+    code += "}\n"
+    code += "@group(0) @binding(0) var src: texture_2d<f32>;\n"
+    code += "@group(0) @binding(1) var linear: sampler;\n"
+    code += "@fragment fn down(v:Cover) -> @location(0) vec4f " + open + "\n"
+    code += "    return textureSampleLevel(src,linear,v.uv,0.0);\n"
+    code += "}\n"
+    return code
+}
+
+@export("materialShader")
+func materialShader() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "fn unit3(v:vec3f) -> vec3f " + open + "\n"
+    code += "    return v*inverseSqrt(max(dot(v,v),1e-16));\n"
+    code += "}\n"
+    code += "fn fifth(x:f32) -> f32 " + open + "\n"
+    code += "    let a = x*x;\n"
+    code += "    return a*a*x;\n"
+    code += "}\n"
+    code += "// The signed cotangent frame also handles tiling, mirrored UVs and\n"
+    code += "// degenerate charts. All derivatives are taken before divergent branches.\n"
+    code += "fn mappedNormal(n:vec3f, p:vec3f, uv:vec2f, xy:vec2f) -> vec3f " + open + "\n"
+    code += "    let dx = dpdx(p);\n"
+    code += "    let dy = dpdy(p);\n"
+    code += "    let u = dpdx(uv);\n"
+    code += "    let v = dpdy(uv);\n"
+    code += "    let a = cross(dy,n);\n"
+    code += "    let b = cross(n,dx);\n"
+    code += "    let ts = a*u.x+b*v.x;\n"
+    code += "    let bs = a*u.y+b*v.y;\n"
+    code += "    let inv = inverseSqrt(max(max(dot(ts,ts),dot(bs,bs)),1e-18));\n"
+    code += "    let hemi = sqrt(max(0.001,1.0-dot(xy,xy)));\n"
+    code += "    return unit3(n*hemi+(ts*xy.x+bs*xy.y)*inv);\n"
+    code += "}\n"
+    code += "struct Brdf " + open + "\n"
+    code += "    n: vec3f,\n"
+    code += "    eye: vec3f,\n"
+    code += "    f0: vec3f,\n"
+    code += "    diffuse: vec3f,\n"
+    code += "    nv: f32,\n"
+    code += "    alpha2: f32\n"
+    code += "}\n"
+    code += "fn makeBrdf(n:vec3f, eye:vec3f, base:vec3f, roughness:f32, metal:f32) -> Brdf " + open + "\n"
+    code += "    let nv = clamp(dot(n,eye),0.0001,1.0);\n"
+    code += "    let a = roughness*roughness;\n"
+    code += "    // Widen highlights when subpixel surface normals vary rapidly.\n"
+    code += "    let x = dpdx(n);\n"
+    code += "    let y = dpdy(n);\n"
+    code += "    let spread = min(0.18,0.22*(dot(x,x)+dot(y,y)));\n"
+    code += "    return Brdf(n,eye,mix(vec3f(0.04),base,metal),(1.0-metal)*base,nv,clamp(a*a+spread,0.00024,1.0));\n"
+    code += "}\n"
+    code += "// GGX distribution, height-correlated Smith visibility, Schlick Fresnel.\n"
+    code += "// Light colors are radiance divided by pi for a unit diffuse reflector.\n"
+    code += "// radius2 is the squared sine of the emitter's apparent half-angle.\n"
+    code += "fn directLight(b:Brdf, dir:vec3f, radius2:f32) -> vec3f " + open + "\n"
+    code += "    let nl = clamp(dot(b.n,dir),0.0,1.0);\n"
+    code += "    let h = unit3(b.eye+dir);\n"
+    code += "    let nh = clamp(dot(b.n,h),0.0,1.0);\n"
+    code += "    let vh = clamp(dot(b.eye,h),0.0,1.0);\n"
+    code += "    let alpha2 = min(1.0,b.alpha2+0.25*radius2);\n"
+    code += "    let den = 1.0+(alpha2-1.0)*nh*nh;\n"
+    code += "    let dist = alpha2/max(den*den,1e-8);\n"
+    code += "    let lv = nl*sqrt(b.nv*b.nv*(1.0-alpha2)+alpha2);\n"
+    code += "    let ll = b.nv*sqrt(nl*nl*(1.0-alpha2)+alpha2);\n"
+    code += "    let vis = 0.5/max(lv+ll,0.0001);\n"
+    code += "    let fr = b.f0+(1.0-b.f0)*fifth(1.0-vh);\n"
+    code += "    return (b.diffuse*(1.0-fr)+fr*(dist*vis))*nl;\n"
+    code += "}\n"
+    code += "fn skylight(b:Brdf, sky:vec3f, ground:vec3f) -> vec3f " + open + "\n"
+    code += "    let diffuse = mix(ground,sky,b.n.y*0.5+0.5)*b.diffuse;\n"
+    code += "    let reflected = reflect(-b.eye,b.n);\n"
+    code += "    let blend = clamp(reflected.y*0.57+0.5,0.0,1.0);\n"
+    code += "    let env = mix(ground,sky,blend);\n"
+    code += "    let fr = b.f0+(1.0-b.f0)*fifth(1.0-b.nv);\n"
+    code += "    return diffuse+env*fr*(1.0-0.52*sqrt(b.alpha2));\n"
+    code += "}\n"
+    return code
+}
+
+func mappedLights() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "@group(0) @binding(12) var materials: texture_2d_array<f32>;\n"
+    code += "struct Lighting " + open + "\n"
+    code += "    sky: vec4f, ground: vec4f, sun: vec4f,\n"
+    code += "}\n"
+    code += "@group(0) @binding(13) var<uniform> env: Lighting;\n"
+    code += "fn filteredShadow(uv:vec2f, z:f32) -> f32 " + open + "\n"
+    code += "    let px = 1.0 / vec2f(textureDimensions(depthMap));\n"
+    code += "    let a = px*vec2f(0.43,1.09);\n"
+    code += "    let b = vec2f(-a.y,a.x);\n"
+    code += "    let v0 = textureSampleCompareLevel(depthMap,pcf,uv-a,z);\n"
+    code += "    let v1 = textureSampleCompareLevel(depthMap,pcf,uv+a,z);\n"
+    code += "    let v2 = textureSampleCompareLevel(depthMap,pcf,uv-b,z);\n"
+    code += "    let v3 = textureSampleCompareLevel(depthMap,pcf,uv+b,z);\n"
+    code += "    return 0.25*(v0+v1+v2+v3);\n"
+    code += "}\n"
+    return code
+}
+
+// All three passes read scene-linear light. Keep the swap chain and
+// animation state outside this API so custom pipelines can use it too.
+func quadPipe(d: browser.Value, module: browser.Value, name: str, format: str) -> browser.Value {
+    let vertex = browser.Object.{ module: module, entryPoint: "triangle" }
+    let fragment = browser.Object.{ module: module, entryPoint: name, targets: [browser.Object.{ format: format }] }
+    return d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, fragment: fragment })
+}
+
+func setting(value: browser.Value, min: f64, max: f64) -> f64 {
+    let env = browser.Global()
+    require(env.Number.isFinite(value) && value >= min && value <= max, "invalid film or lighting parameter")
+    return value
+}
+
+// Config takes a device, an owned resource list, input color (rgba16float)
+// and depth texture views, width, height and the output format. Options
+// are optional. Exposure is in stops. Blur radii are in screen pixels.
+@export("createFilm")
+func createFilm(config: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let t = env.GPUTextureUsage
+    let g = env.GPUBufferUsage
+    let d = config.device
+    let w = config.width
+    let h = config.height
+    for dim in [w, h] {
+        require(env.Number.isInteger(dim) && dim > 0 && dim <= d.limits.maxTextureDimension2D, "invalid film dimensions")
+    }
+    let s = browser.Object.{ device: d, owned: config.owned }
+    let opts = config.options ?? browser.Object.{  }
+    let white = opts.balance ?? [1, 1, 1]
+    let f = browser.New(env.Float32Array, 20)
+    f[4] = env.Math.pow(2, setting(opts.exposure ?? 0, -16, 16))
+    f[5] = setting(opts.bloom ?? 0.085, 0, 4)
+    f[6] = setting(opts.saturation ?? 1, 0, 3)
+    f[7] = setting(opts.occlusion ?? 1, 0, 3)
+    f[8] = setting(opts.focus ?? 4, 0.001, 60000)
+    f[9] = setting(opts.blur ?? 0, 0, 1000000)
+    f[10] = setting(opts.maxRadius ?? 16, 0, 60)
+    f[11] = setting(opts.vignette ?? 0.21, 0, 1)
+    for i in 0..3 {
+        f[12 + i] = setting(white[i], 0, 8)
+    }
+    f[15] = setting(opts.grain ?? 0.006, 0, 0.1)
+    f[16] = setting(opts.squeeze ?? 1, 0.2, 4)
+    f[17] = setting(opts.blades ?? 0, 0, 16)
+    require(env.Number.isInteger(f[17]) && (f[17] == 0 || f[17] >= 3), "invalid aperture blade count")
+    f[18] = setting(opts.streak ?? 0, 0, 1)
+    s.values = f
+    // Generate the aperture samples once. Only the first five vec4s
+    // of the uniform need to change during a rack focus.
+    let m = env.Math
+    let settings = browser.New(env.Float32Array, 116)
+    settings.set(f)
+    var cursor = 20
+    for count in [8, 16] {
+        for i in 0..count {
+            let theta = (i + 1) * 2.3999632297
+            var reach = m.sqrt((i + 0.73) / count)
+            if f[17] >= 3 {
+                let sector = 2 * m.PI / f[17]
+                reach *= m.cos(sector * 0.5) / m.cos(theta - m.round(theta / sector) * sector)
+            }
+            settings[cursor] = -m.sin(theta) * reach * f[16]
+            settings[cursor + 1] = m.cos(theta) * reach
+            settings[cursor + 2] = reach
+            cursor += 4
+        }
+    }
+    s.settings = send(s, settings, g.UNIFORM)
+    let usage = t.RENDER_ATTACHMENT + t.TEXTURE_BINDING
+    let half = [env.Math.ceil(w / 2), env.Math.ceil(h / 2)]
+    let small = [env.Math.ceil(w / 8), env.Math.ceil(h / 8)]
+    s.reduced = texture(s, half, "rgba16float", usage).createView()
+    s.glow = texture(s, small, "rgba16float", usage).createView()
+    let module = d.createShaderModule(browser.Object.{ code: filmShader() })
+    s.reduce = quadPipe(d, module, "reduce", "rgba16float")
+    s.bloom = quadPipe(d, module, "highlights", "rgba16float")
+    s.compose = quadPipe(d, module, "finish", config.format)
+    let linear = d.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear" })
+    let inputs = [entry(0, config.color), entry(1, linear), entry(2, config.depth), buf(3, s.settings)]
+    s.read = bind(s, s.reduce, inputs)
+    inputs.push(entry(4, s.reduced))
+    s.extract = bind(s, s.bloom, [inputs[1], inputs[4]])
+    inputs.push(entry(5, s.glow))
+    s.combine = bind(s, s.compose, inputs)
+    return s
+}
+
+// Set camera focus without rebuilding a pipeline or bind group.
+@export("focusFilm")
+func focusFilm(s: browser.Value, distance: f64, radius: f64, exposure: f64) {
+    let z = setting(distance, 0.001, 60000)
+    let r = setting(radius, 0, 1000000)
+    s.values[4] = browser.Global().Math.pow(2, setting(exposure, -16, 16))
+    s.values[8] = z
+    s.values[9] = r
+}
+
+@export("renderFilm")
+func renderFilm(s: browser.Value, encoder: browser.Value, dst: browser.Value, projection: browser.Value) {
+    let f = s.values
+    f[0] = projection[10]
+    f[1] = projection[11]
+    f[2] = projection[14]
+    f[3] = projection[15]
+    let det = f[0] * f[3] - f[1] * f[2]
+    require(browser.Global().Number.isFinite(det) && det != 0, "film needs a nondegenerate depth projection")
+    s.device.queue.writeBuffer(s.settings, 0, f)
+    fullscreen(encoder, "reduce", s.reduce, s.read, s.reduced)
+    fullscreen(encoder, "bloom", s.bloom, s.extract, s.glow)
+    fullscreen(encoder, "composite", s.compose, s.combine, dst)
+}
+
+@export("displayShader")
+func displayShader() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "fn luminance(c:vec3f) -> f32 " + open + "\n"
+    code += "    return dot(c,vec3f(0.2126,0.7152,0.0722));\n"
+    code += "}\n"
+    code += "fn signal(c:vec3f) -> vec3f " + open + "\n"
+    code += "    let x = clamp(c,vec3f(0),vec3f(1));\n"
+    code += "    return select(12.92*x,1.055*pow(x,vec3f(1.0/2.4))-0.055,x>vec3f(0.0031308));\n"
+    code += "}\n"
+    code += "// A soft shoulder in a wider gamut. Bend very hot channels toward white\n"
+    code += "// without turning a copper highlight into an abrupt yellow patch.\n"
+    code += "fn filmCurve(radiance:vec3f, saturation:f32) -> vec3f " + open + "\n"
+    code += "    let c = min(max(radiance,vec3f(0)),vec3f(4096.0));\n"
+    code += "    let l = luminance(c);\n"
+    code += "    let wide = mix(c,vec3f(l),0.135);\n"
+    code += "    let x = wide*0.76;\n"
+    code += "    let y = (x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14);\n"
+    code += "    let targetLuma = luminance(y);\n"
+    code += "    let slope = saturation*(1.12-0.12*smoothstep(0.5,1.0,targetLuma));\n"
+    code += "    return mix(vec3f(targetLuma),y,slope);\n"
+    code += "}\n"
+    code += "fn noisePixel(p:vec2f) -> f32 " + open + "\n"
+    code += "    return fract(52.982*fract(dot(p,vec2f(0.06711,0.005837))));\n"
+    code += "}\n"
+    return code
+}
+
+func filmShader() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = displayShader()
+    code += "struct Optics " + open + "\n"
+    code += "    depth: vec4f,\n"
+    code += "    grade: vec4f,\n"
+    code += "    lens: vec4f,\n"
+    code += "    balance: vec4f,\n"
+    code += "    aperture: vec4f,\n"
+    code += "    disc: array<vec4f,24>,\n"
+    code += "}\n"
+    code += "struct Cover " + open + "\n"
+    code += "    @builtin(position) p: vec4f,\n"
+    code += "    @location(0) uv: vec2f,\n"
+    code += "}\n"
+    code += "@vertex fn triangle(@builtin(vertex_index) i:u32) -> Cover " + open + "\n"
+    code += "    let v = vec2f(f32(i&1u),f32(i>>1u))*2.0;\n"
+    code += "    return Cover(vec4f(v*2.0-1.0,0,1),vec2f(v.x,1.0-v.y));\n"
+    code += "}\n"
+    code += "@group(0) @binding(0) var scene: texture_2d<f32>;\n"
+    code += "@group(0) @binding(1) var linear: sampler;\n"
+    code += "@group(0) @binding(2) var depth: texture_depth_2d;\n"
+    code += "@group(0) @binding(3) var<uniform> film: Optics;\n"
+    code += "@group(0) @binding(4) var reduced: texture_2d<f32>;\n"
+    code += "@group(0) @binding(5) var high: texture_2d<f32>;\n"
+    code += "\n"
+    code += "fn tap(q:vec2f) -> vec3f " + open + "\n"
+    code += "    return textureSampleLevel(scene,linear,q,0).rgb;\n"
+    code += "}\n"
+    code += "fn depthAt(p:vec2i) -> f32 " + open + "\n"
+    code += "    let z = textureLoad(depth,clamp(p,vec2i(0),vec2i(textureDimensions(depth))-1),0);\n"
+    code += "    let d = film.depth;\n"
+    code += "    let m = d.x-d.y*z;\n"
+    code += "    return clamp((d.z-d.w*z)*sign(m)/max(1e-10,abs(m)),0.0001,60000.0);\n"
+    code += "}\n"
+    code += "fn radius(z:f32) -> f32 " + open + "\n"
+    code += "    return clamp(film.lens.y*(1.0-film.lens.x/z),-film.lens.z,film.lens.z);\n"
+    code += "}\n"
+    code += "// Preserve a coarse depth layer alongside the source radiance for\n"
+    code += "// aperture gathers. A foreground silhouette cannot borrow the sky.\n"
+    code += "@fragment fn reduce(v:Cover) -> @location(0) vec4f " + open + "\n"
+    code += "    let p = vec2i(v.uv*vec2f(textureDimensions(scene)));\n"
+    code += "    let z = min(min(depthAt(p-1),depthAt(p)),min(depthAt(p-vec2i(1,0)),depthAt(p-vec2i(0,1))));\n"
+    code += "    return vec4f(tap(v.uv),z);\n"
+    code += "}\n"
+    code += "fn hot(q:vec2f) -> vec3f " + open + "\n"
+    code += "    let c = textureSampleLevel(reduced,linear,q,0).rgb;\n"
+    code += "    let l = max(c.x,max(c.y,c.z));\n"
+    code += "    return c*(smoothstep(0.54,1.63,l)*10.0/(10.0+l));\n"
+    code += "}\n"
+    code += "@fragment fn highlights(v:Cover) -> @location(0) vec4f " + open + "\n"
+    code += "    let e = vec2f(1.65)/vec2f(textureDimensions(reduced));\n"
+    code += "    let x = vec2f(e.x,0);\n"
+    code += "    let y = vec2f(0,e.y);\n"
+    code += "    let p = v.uv;\n"
+    code += "    let plus = hot(p+x)+hot(p-x)+hot(p+y)+hot(p-y);\n"
+    code += "    let corners = hot(p+e)+hot(p-e)+hot(p+x-y)+hot(p+y-x);\n"
+    code += "    return vec4f((hot(p)*4.0+plus*2.0+corners)*0.0625,1);\n"
+    code += "}\n"
+    code += "fn glow(q:vec2f) -> vec3f " + open + "\n"
+    code += "    return textureSampleLevel(high,linear,q,0).rgb;\n"
+    code += "}\n"
+    code += "fn bloom(uv:vec2f) -> vec3f " + open + "\n"
+    code += "    let d = 1.03/vec2f(textureDimensions(high));\n"
+    code += "    let x = vec2f(d.x,0);\n"
+    code += "    let y = vec2f(0,d.y);\n"
+    code += "    let axial = glow(uv+x)+glow(uv-x)+glow(uv+y)+glow(uv-y);\n"
+    code += "    let corners = glow(uv+d)+glow(uv-d)+glow(uv+x-y)+glow(uv+y-x);\n"
+    code += "    let outer = glow(uv+3.5*x)+glow(uv-3.5*x)+glow(uv+3.5*y)+glow(uv-3.5*y);\n"
+    code += "    let streak = 0.5*(glow(uv+7.0*x)+glow(uv-7.0*x));\n"
+    code += "    return (glow(uv)*4.0+axial*2.0+corners+outer)*0.05+film.aperture.z*streak;\n"
+    code += "}\n"
+    code += "fn resolve(uv: vec2f, px: vec2f) -> vec3f " + open + "\n"
+    code += "    let c = tap(uv);\n"
+    code += "    let box = px*0.62;\n"
+    code += "    let nw = luminance(tap(uv-box));\n"
+    code += "    let ne = luminance(tap(uv+vec2f(box.x,-box.y)));\n"
+    code += "    let sw = luminance(tap(uv+vec2f(-box.x,box.y)));\n"
+    code += "    let se = luminance(tap(uv+box));\n"
+    code += "    let lo = min(min(nw,ne),min(sw,se));\n"
+    code += "    let hi = max(max(nw,ne),max(sw,se));\n"
+    code += "    if (hi-lo < max(0.034,0.107*hi)) " + open + " return c; }\n"
+    code += "    let dir = vec2f(sw+se-nw-ne,nw+sw-ne-se);\n"
+    code += "    let weight = min(abs(dir.x),abs(dir.y))+0.057*(nw+ne+sw+se)+0.008;\n"
+    code += "    let step = px*clamp(dir/weight,vec2f(-6),vec2f(6));\n"
+    code += "    let a = (tap(uv-step*0.16667)+tap(uv+step*0.16667))*0.5;\n"
+    code += "    let b = (tap(uv-step*0.50)+tap(uv+step*0.50))*0.25+0.5*a;\n"
+    code += "    let l = luminance(b);\n"
+    code += "    return mix(c,select(b,a,l<lo || l>hi),0.86);\n"
+    code += "}\n"
+    code += "\n"
+    code += "fn focusGather(p:Cover, sharp:vec3f, px:vec2f, z:f32, coc:f32) -> vec3f " + open + "\n"
+    code += "    let spread = abs(coc);\n"
+    code += "    if (spread<0.65) " + open + "return sharp;}\n"
+    code += "    // The same polygon and squeeze work for near and far blur. Keep\n"
+    code += "    // highlights in linear light so small lamps can form bokeh discs.\n"
+    code += "    let fine = spread>5.0;\n"
+    code += "    let count = select(8u,16u,fine);\n"
+    code += "    let offset = select(0u,8u,fine);\n"
+    code += "    var sum = sharp;\n"
+    code += "    var total = 1.0;\n"
+    code += "    for (var i=0u; i<count; i++) " + open + "\n"
+    code += "        let tap = film.disc[i+offset];\n"
+    code += "        let scale = spread*tap.z;\n"
+    code += "        let q = p.uv+tap.xy*px*spread;\n"
+    code += "        let sample = textureSampleLevel(reduced,linear,q,0);\n"
+    code += "        let local = radius(sample.w);\n"
+    code += "        let w = smoothstep(-1.6,0.32,abs(local)-scale);\n"
+    code += "        let nearSide = select(1.0,0.0,sample.w>z*1.14 && coc<0.0);\n"
+    code += "        let weight = w*nearSide;\n"
+    code += "        total += weight;\n"
+    code += "        sum += sample.rgb*weight;\n"
+    code += "    }\n"
+    code += "    return mix(sharp,sum/total,smoothstep(0.65,2.5,spread));\n"
+    code += "}\n"
+    code += "fn occluder(a:vec2i, b:vec2i, depth0:f32, span:f32) -> f32 " + open + "\n"
+    code += "    let d = vec2f(depth0-depthAt(a),depth0-depthAt(b))/span;\n"
+    code += "    let v = smoothstep(vec2f(0.043),vec2f(0.8),abs(d));\n"
+    code += "    let k = sign(d)*v*(1.0-smoothstep(vec2f(1.0),vec2f(3.3),abs(d)));\n"
+    code += "    return max(0.0,k.x+k.y);\n"
+    code += "}\n"
+    code += "fn ambientVisibility(p:vec2i, z:f32) -> f32 " + open + "\n"
+    code += "    if (z>51.0 || film.grade.w==0.0) " + open + "return 1.0;}\n"
+    code += "    let h = f32(textureDimensions(depth).y);\n"
+    code += "    let size = clamp(0.054*h/z,2.0,34.0);\n"
+    code += "    let small = i32(size*0.38);\n"
+    code += "    let tall = i32(size);\n"
+    code += "    let a = vec2i(max(1,small),0);\n"
+    code += "    let b = vec2i(tall,small);\n"
+    code += "    let c = vec2i(-small,tall);\n"
+    code += "    let d = vec2i(small*2,small*2);\n"
+    code += "    let e = vec2i(-d.x,d.y);\n"
+    code += "    var oc = occluder(p-a,p+a,z,0.042)+occluder(p-a.yx,p+a.yx,z,0.042);\n"
+    code += "    oc += occluder(p-b,p+b,z,0.125)+occluder(p-c,p+c,z,0.125);\n"
+    code += "    oc += occluder(p-d,p+d,z,0.088)+occluder(p-e,p+e,z,0.088);\n"
+    code += "    return 1.0-clamp(oc*0.092*film.grade.w,0.0,0.6);\n"
+    code += "}\n"
+    code += "@fragment fn finish(p:Cover) -> @location(0) vec4f " + open + "\n"
+    code += "    let q = p.uv;\n"
+    code += "    let px = 1.0/vec2f(textureDimensions(scene));\n"
+    code += "    let z = depthAt(vec2i(p.p.xy));\n"
+    code += "    let coc = radius(z);\n"
+    code += "    let sharp = resolve(q,px);\n"
+    code += "    let image = focusGather(p,sharp,px,z,coc);\n"
+    code += "    let vis = ambientVisibility(vec2i(p.p.xy),z);\n"
+    code += "    let c = image*mix(1.0,vis,1.0-smoothstep(1.0,5.0,abs(coc)))+film.grade.y*bloom(q);\n"
+    code += "    let off = (q-0.5)*vec2f(1.13,1.0);\n"
+    code += "    let vignette = 1.0-film.lens.w*smoothstep(0.053,0.67,dot(off,off));\n"
+    code += "    let toned = filmCurve(c*film.grade.x*film.balance.rgb*vignette,film.grade.z);\n"
+    code += "    let noise = (noisePixel(p.p.xy)-0.5)*film.balance.w;\n"
+    code += "    return vec4f(signal(toned)+noise,1.0);\n"
+    code += "}\n"
+    return code
+}
+
+// A bounded, scene-linear cube of incident light. Build it after the
+// first pose upload and reuse it until the application asks to recapture.
+func setupProbe(s: browser.Value, cfg: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    let side = cfg.side ?? 128
+    let center = cfg.center ?? [0, 1, 0]
+    let low = cfg.min ?? [-4, 0, -4]
+    let high = cfg.max ?? [4, 4, 4]
+    let repeat = cfg.period ?? [0, 0, 0]
+    require(s.pbr && env.Number.isInteger(side) && side >= 8 && side <= 1024 && (side & (side - 1)) == 0, "a reflection probe needs materials and a power-of-two size from 8 to 1024")
+    let levels = 1 + m.log2(side)
+    let info = browser.New(env.Float32Array, 16)
+    for i in 0..3 {
+        info[i] = setting(center[i], -1000000, 1000000)
+        info[4 + i] = setting(low[i], -1000000, 1000000)
+        info[8 + i] = setting(high[i], -1000000, 1000000)
+        info[12 + i] = setting(repeat[i], 0, 1000000)
+        require(info[4 + i] < info[i] && info[i] < info[8 + i], "probe must be inside its bounds")
+    }
+    info[3] = setting(cfg.intensity ?? 0.7, 0, 16)
+    info[7] = levels - 1
+    info[11] = side
+    info[15] = setting(cfg.bounce ?? 0.08, 0, 1)
+    let d = s.device
+    let t = env.GPUTextureUsage
+    let format = "rgba16float"
+    let tex = d.createTexture(browser.Object.{ size: [side, side, 6], format: format, mipLevelCount: levels, usage: t.RENDER_ATTACHMENT + t.TEXTURE_BINDING })
+    s.owned.push(tex)
+    let z = texture(s, [side, side], "depth24plus", t.RENDER_ATTACHMENT).createView()
+    let data = send(s, info, env.GPUBufferUsage.UNIFORM)
+    s.probe = browser.Object.{ dirty: true, texture: tex, depth: z, levels: levels, info: info, data: data, dynamic: cfg.dynamic ?? false, faces: [], sky: cfg.sky ?? [0.14, 0.22, 0.38] }
+}
+
+func probePipelines(s: browser.Value, module: browser.Value, streams: browser.Value, base: browser.Value, depth: browser.Value) {
+    let p = s.probe
+    let d = s.device
+    let env = browser.Global()
+    let format = "rgba16float"
+    let vertex = browser.Object.{ module: module, entryPoint: "captureVertex", buffers: streams }
+    let fragment = browser.Object.{ module: module, entryPoint: "captureFragment", targets: [browser.Object.{ format: format }] }
+    p.render = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, fragment: fragment, depthStencil: depth })
+    p.filter = quadPipe(d, d.createShaderModule(browser.Object.{ code: mipShader() }), "down", format)
+    let sampler = d.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear", mipmapFilter: "linear" })
+    // Right, up and forward in WebGPU cube order +X -X +Y -Y +Z -Z.
+    let axes = [[0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0], [0, 0, 1, 0, 0, 1, 0, 0, -1, 0, 0, 0], [1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0], [1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0], [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], [-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0]]
+    for face in 0..6 {
+        let words = browser.New(env.Float32Array, 16)
+        words.set(p.info.subarray(0, 4))
+        words.set(axes[face], 4)
+        let b = send(s, words, env.GPUBufferUsage.UNIFORM)
+        let group = bind(s, p.render, [base[0], base[1], base[3], base[4], base[5], buf(13, s.environment), buf(17, b)])
+        let item = browser.Object.{ view: mipView(p.texture, face, 0), group: group, levels: [] }
+        var before = item.view
+        for i in 1..p.levels {
+            let next = mipView(p.texture, face, i)
+            let prev = bind(s, p.filter, [entry(0, before), entry(1, sampler)])
+            item.levels.push(browser.Object.{ view: next, group: prev })
+            before = next
+        }
+        p.faces.push(item)
+    }
+    base.push(entry(14, p.texture.createView(browser.Object.{ dimension: "cube" })), entry(15, sampler), buf(16, p.data))
+}
+
+@export("refreshProbe")
+func refreshProbe(s: browser.Value) {
+    require(!s.closed && s.probe, "no active reflection probe")
+    s.probe.dirty = true
+}
+
+func captureProbe(s: browser.Value, enc: browser.Value) {
+    let probe = s.probe
+    let sky = probe.sky
+    for item in probe.faces {
+        let color = browser.Object.{ view: item.view, loadOp: "clear", storeOp: "store", clearValue: [sky[0], sky[1], sky[2], 1] }
+        let z = browser.Object.{ view: probe.depth, depthLoadOp: "clear", depthStoreOp: "discard", depthClearValue: 1 }
+        let pass = enc.beginRenderPass(browser.Object.{ label: "probe", colorAttachments: [color], depthStencilAttachment: z })
+        pass.setPipeline(probe.render)
+        pass.setBindGroup(0, item.group)
+        for mesh in s.meshes {
+            if mesh.capture > 0 {
+                pass.setVertexBuffer(0, mesh.vertices)
+                pass.setVertexBuffer(1, probe.ids, mesh.offset * 4, mesh.capture * 4)
+                pass.setIndexBuffer(mesh.indices, mesh.format)
+                pass.drawIndexed(mesh.count, mesh.capture)
+            }
+        }
+        pass.end()
+        for next in item.levels {
+            fullscreen(enc, "roughness", probe.filter, next.group, next.view)
+        }
+    }
+    probe.dirty = false
+}
+
+func reflectionProbe() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "struct Capture " + open + "\n"
+    code += "    eye: vec4f, right: vec4f, up: vec4f, front: vec4f,\n"
+    code += "}\n"
+    code += "@group(0) @binding(17) var<uniform> capture: Capture;\n"
+    code += "@vertex fn captureVertex(v:Vertex) -> Varying " + open + "\n"
+    code += "    var o = transform(v);\n"
+    code += "    let p = o.pos-capture.eye.xyz;\n"
+    code += "    let z = dot(p,capture.front.xyz);\n"
+    code += "    o.clip = vec4f(dot(p,capture.right.xyz),dot(p,capture.up.xyz),z-0.05,z);\n"
+    code += "    return o;\n"
+    code += "}\n"
+    code += "@fragment fn captureFragment(v:Varying) -> @location(0) vec4f " + open + "\n"
+    code += "    let diffuse = textureSample(atlas,repeatUV,v.uv,i32(v.mat.x)).rgb*v.tint.rgb;\n"
+    code += "    let n = unit3(v.normal);\n"
+    code += "    var energy = mix(env.ground.rgb,env.sky.rgb,0.5+0.5*n.y);\n"
+    code += "    energy += env.sun.rgb*(f.sun.w*max(0.0,dot(n,f.sun.xyz)));\n"
+    code += "    for (var i=0u; i<u32(f.grid.z); i++) " + open + "\n"
+    code += "        let l = lights[i];\n"
+    code += "        let delta = l.positionRadius.xyz-v.pos;\n"
+    code += "        let a = max(0.000001,dot(delta,delta));\n"
+    code += "        let fall = max(0.0,1.0-a/(l.positionRadius.w*l.positionRadius.w));\n"
+    code += "        energy += l.color.rgb*(max(0.0,dot(n,delta))*inverseSqrt(a)*fall*fall/(1.0+a));\n"
+    code += "    }\n"
+    code += "    return vec4f(min(vec3f(4096),diffuse*(v.mat.y+energy)),1);\n"
+    code += "}\n"
+    code += "struct Probe " + open + "\n"
+    code += "    eye: vec4f, lo: vec4f, hi: vec4f, period: vec4f,\n"
+    code += "}\n"
+    code += "@group(0) @binding(14) var radianceCube: texture_cube<f32>;\n"
+    code += "@group(0) @binding(15) var trilinear: sampler;\n"
+    code += "@group(0) @binding(16) var<uniform> volumeBox: Probe;\n"
+    code += "// Local box projection keeps a reflected wall attached to its surface.\n"
+    code += "// Outside the box we smoothly return to a distant environment.\n"
+    code += "fn lookupDirection(pos:vec3f, dir:vec3f) -> vec3f " + open + "\n"
+    code += "    let center = volumeBox.eye.xyz;\n"
+    code += "    let period = volumeBox.period.xyz;\n"
+    code += "    let offset = (pos-center)/max(period,vec3f(1e-5));\n"
+    code += "    let p = pos-round(offset)*period;\n"
+    code += "    let lo = volumeBox.lo.xyz-p;\n"
+    code += "    let hi = volumeBox.hi.xyz-p;\n"
+    code += "    let inside = min(hi,-lo);\n"
+    code += "    let boxWeight = smoothstep(0.0,0.75,min(inside.x,min(inside.y,inside.z)));\n"
+    code += "    let inv = select(-vec3f(1),vec3f(1),dir>=vec3f(0))/max(abs(dir),vec3f(0.00001));\n"
+    code += "    let end = max(hi*inv,lo*inv);\n"
+    code += "    let t = max(0.0,min(end.x,min(end.y,end.z)));\n"
+    code += "    let corrected = unit3(p+dir*t-center);\n"
+    code += "    return mix(dir,corrected,boxWeight);\n"
+    code += "}\n"
+    code += "fn reflectedLight(b:Brdf, p:vec3f) -> vec3f " + open + "\n"
+    code += "    let dir = reflect(-b.eye,b.n);\n"
+    code += "    let ray = lookupDirection(p,dir);\n"
+    code += "    let a = sqrt(b.alpha2);\n"
+    code += "    let level = clamp(1.0+log2(max(a*volumeBox.hi.w,0.25)),0.0,volumeBox.lo.w);\n"
+    code += "    let spec = textureSampleLevel(radianceCube,trilinear,ray,level).rgb;\n"
+    code += "    let f0 = b.f0;\n"
+    code += "    let fresnel = f0+(1.0-f0)*fifth(1.0-b.nv);\n"
+    code += "    let indirect = spec*fresnel*(1.0-0.68*a);\n"
+    code += "    let diffuse = textureSampleLevel(radianceCube,trilinear,b.n,volumeBox.lo.w).rgb*b.diffuse;\n"
+    code += "    return volumeBox.eye.w*(indirect+volumeBox.period.w*diffuse);\n"
+    code += "}\n"
+    return code
+}
