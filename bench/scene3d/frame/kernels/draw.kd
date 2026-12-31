@@ -28,13 +28,20 @@ func staticDrawKey(id: u32, mat: u32, mesh: u32) -> u64 {
 
 @inline(always)
 func drawKey(id: u32) -> u64 {
-    // Clamp before conversion so negative depths never trap on WebAssembly.
     let d = poses[id].depth
     var depth: u32
-    if d >= 511.0f32 {
+    let bits = math.f32_bits(d)
+    // Nonnegative f32 bit patterns sort in numerical order. Only normal
+    // values in [1/64, 511) need conversion. Smaller or negative depths
+    // and NaNs keep bin zero. Positive overflow clamps to the last bin.
+    if bits >= math.f32_bits(1.0f32 / 64.0f32) && bits < math.f32_bits(511.0f32) {
+        // Restore the implicit leading bit. To truncate d * 64, shift
+        // by 23 fraction bits minus the unbiased exponent minus 6.
+        let significand = (bits & 0x7fffff) | 0x800000
+        let shift = (23 + 127 - 6) - (bits >> 23)
+        depth = significand >> shift
+    } else if d >= 511.0f32 {
         depth = 511 * 64
-    } else if d > 0.0f32 {
-        depth = (d * 64.0f32) as u32
     }
     return instances[id].sortBase ^ ((depth as u64) << 8)
 }
@@ -48,36 +55,48 @@ func bucketStarts(mut buckets: []mut u32) {
     }
 }
 
-// The zero entries of the transform and normal matrices stay zero for
-// every draw, including when the visible set changes.
-func pack(k: usize, id: u32, mat: u32) {
-    let u = poses[id].wave * 0.5f32
-    let inv = 1.0f32 / (1.0f32 + u * u)
-    let c = (1.0f32 - u * u) * inv
-    let s = (2.0f32 * u) * inv
-    uniforms[k][0] = c * instances[id].half.x
-    uniforms[k][2] = -s * instances[id].half.x
-    uniforms[k][5] = instances[id].half.y
-    uniforms[k][8] = s * instances[id].half.z
-    uniforms[k][10] = c * instances[id].half.z
-    uniforms[k][12] = poses[id].center.x
-    uniforms[k][13] = poses[id].center.y
-    uniforms[k][14] = poses[id].center.z
-    uniforms[k][15] = 1.0
-    uniforms[k][16] = c * instances[id].inverse.x
-    uniforms[k][18] = -s * instances[id].inverse.x
-    uniforms[k][19] = instances[id].half.x * instances[id].half.y * instances[id].half.z
-    uniforms[k][21] = instances[id].inverse.y
-    uniforms[k][24] = s * instances[id].inverse.z
-    uniforms[k][26] = c * instances[id].inverse.z
-    uniforms[k][28] = materials[mat].roughness
-    uniforms[k][29] = materials[mat].metalness
-    uniforms[k][30] = materials[mat].opacity
-    uniforms[k][31] = poses[id].depth
-    commands[k][0] = id
-    commands[k][1] = (k * 128) as u32
-    commands[k][2] = ((mat >> 3) << 16) | mat
-    commands[k][3] = materials[mat].pass
+// Only the nonzero matrix slots need stores. Every draw uses the same layout.
+func packMaterial(first: usize, end: usize, mat: u32) {
+    let roughness = materials[mat].roughness
+    let metalness = materials[mat].metalness
+    let opacity = materials[mat].opacity
+    let pass = materials[mat].pass
+    let binding = ((mat >> 3) << 16) | mat
+    for i in first..end {
+        let id = compact[i]
+        let u = poses[id].wave * 0.5f32
+        let inv = 1.0f32 / (1.0f32 + u * u)
+        let c = (1.0f32 - u * u) * inv
+        let s = (2.0f32 * u) * inv
+        let hx = instances[id].half.x
+        let hy = instances[id].half.y
+        let hz = instances[id].half.z
+        let ix = instances[id].inverse.x
+        let iz = instances[id].inverse.z
+        uniforms[i][0] = c * hx
+        uniforms[i][2] = -s * hx
+        uniforms[i][5] = hy
+        uniforms[i][8] = s * hz
+        uniforms[i][10] = c * hz
+        uniforms[i][12] = poses[id].center.x
+        uniforms[i][13] = poses[id].center.y
+        uniforms[i][14] = poses[id].center.z
+        uniforms[i][15] = 1.0
+        uniforms[i][16] = c * ix
+        uniforms[i][18] = -s * ix
+        uniforms[i][19] = hx * hy * hz
+        uniforms[i][21] = instances[id].inverse.y
+        uniforms[i][24] = s * iz
+        uniforms[i][26] = c * iz
+        uniforms[i][28] = roughness
+        uniforms[i][29] = metalness
+        uniforms[i][30] = opacity
+        uniforms[i][31] = poses[id].depth
+        commands[i][0] = id
+        commands[i][1] = (i * 128) as u32
+        commands[i][2] = binding
+        commands[i][3] = pass
+    }
 }
 
 @export("kernel3_draw_sort_pack")
@@ -95,42 +114,50 @@ func Draw(frame: u32) -> u32 {
         high[(key >> 20) & 511] += 1
     }
     // Once the first 11 bits are sorted, the ID and both remaining
-    // nine-bit digits fit in 32 bits. Keep that layout through packing.
+    // nine-bit digits fit in 32 bits. The final scatter keeps only the ID.
     bucketStarts(low)
     for i in 0..count {
         let key = keys[i]
         let bucket = key & 2047
-        compact[low[bucket]] = (key >> 11) as u32
-        low[bucket] += 1
+        let at = low[bucket]
+        low[bucket] = at + 1
+        compact[at] = (key >> 11) as u32
     }
     bucketStarts(mid)
     for i in 0..count {
         let key = compact[i]
         let bucket = key & 511
-        partial[mid[bucket]] = key
-        mid[bucket] += 1
+        let at = mid[bucket]
+        mid[bucket] = at + 1
+        partial[at] = key
     }
     bucketStarts(high)
     for i in 0..count {
         let key = partial[i]
         let bucket = (key >> 9) & 511
-        compact[high[bucket]] = key
-        high[bucket] += 1
+        let at = high[bucket]
+        high[bucket] = at + 1
+        compact[at] = key >> 18
     }
     pipelines = 0
     materialChanges = 0
+    // The last scatter leaves cumulative ends. Each material spans
+    // eight adjacent high buckets, even when some of them are empty.
+    var first: usize
     var previous: u32 = 0xffffffff
-    for i in 0..count {
-        let id = compact[i] >> 18
-        let mat = (compact[i] >> 12) & 63
+    for m in 0..materials.len {
+        let end = high[m * 8 + 7] as usize
+        if end == first {
+            continue
+        }
+        let mat = m as u32
         if (previous >> 3) != (mat >> 3) {
             pipelines += 1
         }
-        if mat != previous {
-            materialChanges += 1
-            previous = mat
-        }
-        pack(i, id, mat)
+        materialChanges += 1
+        previous = mat
+        packMaterial(first, end, mat)
+        first = end
     }
     return count as u32
 }
@@ -195,4 +222,56 @@ test "all draw IDs survive the compact sort across bucket boundaries" {
     count = 0
     assert(Draw(1) == 0)
     assert(materialChanges == 0 && pipelines == 0)
+}
+
+test "depth bins truncate at every 1/64 step and clamp at the endpoints" {
+    Init(0)
+    instances[0].sortBase = staticDrawKey(0, 0, 0)
+    for i in 1..32705 {
+        let edge = math.f32_bits((i as f32) / 64.0f32)
+        poses[0].depth = math.f32_from_bits(edge - 1)
+        assert((drawKey(0) >> 8) == ((i - 1) as u64))
+        poses[0].depth = math.f32_from_bits(edge)
+        assert((drawKey(0) >> 8) == (i as u64))
+        poses[0].depth = math.f32_from_bits(edge + 1)
+        assert((drawKey(0) >> 8) == (i as u64))
+    }
+    poses[0].depth = math.f32_from_bits(1)
+    assert(drawKey(0) == 0)
+    poses[0].depth = math.f32_from_bits(0x7fc00000)
+    assert(drawKey(0) == 0)
+    poses[0].depth = math.f32_from_bits(0x7f800000)
+    assert((drawKey(0) >> 8) == 32704)
+}
+
+test "sparse material runs reuse pipelines and replace the previous frame" {
+    Init(0)
+    let mats: [6]u32 = [60, 7, 1, 52, 7, 51]
+    count = mats.len
+    for i in 0..count {
+        let id = i as u32
+        visible[i] = id
+        instances[i].sortBase = staticDrawKey(id, mats[i], 0)
+        poses[i].depth = i as f32
+    }
+    assert(Draw(0) == 6)
+    assert(materialChanges == 5 && pipelines == 3)
+    let expected: [6]u32 = [2, 1, 4, 5, 3, 0]
+    for i in 0..count {
+        let id = expected[i]
+        let mat = mats[id]
+        assert(commands[i][0] == id)
+        assert(commands[i][1] == (i * 128) as u32)
+        assert(commands[i][3] == materials[mat].pass)
+        assert(uniforms[i][15] == 1.0f32)
+        assert(uniforms[i][28] == materials[mat].roughness)
+        assert(uniforms[i][29] == materials[mat].metalness)
+        assert(uniforms[i][30] == materials[mat].opacity)
+        assert(uniforms[i][31] == id as f32)
+    }
+    count = 1
+    assert(Draw(1) == 1)
+    assert(materialChanges == 1 && pipelines == 1)
+    assert(commands[0][0] == 0 && commands[0][3] == 2)
+    assert(uniforms[0][30] == materials[60].opacity)
 }
