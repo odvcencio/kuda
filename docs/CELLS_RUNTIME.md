@@ -2,6 +2,11 @@
 
 `kuda cell-run` starts a Kuda program in a sandbox on Linux/amd64. You write no policy: the program can use what its `main` declares after `uses`, and nothing else. This page shows one program from the source to the sandbox. From Kuda code, [`std.cell`](PACKAGES_AND_STDLIB.md#files-and-data-formats) supervises both Linux sealed workers (`Spawn`, `VerifySeal`, `Probe`, `ShmCreate`, `ShmAttach`) and [pinned desktop workers](#pinned-desktop-workers) (`SpawnPinned` on macOS arm64 and Windows amd64). The [compiler manual](../kudac/standalone/README.md) has the full rules.
 
+On Linux, the helper that starts a worker closes unrelated supervisor
+descriptors before setting the worker's file limit. This lets a program
+with many open files or GPU resources start a cell with a smaller
+`nofile` limit. The supervisor retains its files.
+
 ## An example
 
 This program copies a file. Save it as `copy.kd`:
