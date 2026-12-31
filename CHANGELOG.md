@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [Direct display](docs/SELENA_GRAPHS.md#direct-vulkan-display-on-linux) accepts an explicit Linux mouse through `KUDA_MOUSE_DEVICE`. Vulkan can require an exact GPU name.
+- Windows programs can host a local Unix stream socket in parallel tasks, including a [Factotum service](docs/CELLS_RUNTIME.md#pinned-desktop-workers).
+
 - [Direct Vulkan display](docs/SELENA_GRAPHS.md#direct-vulkan-display-on-linux) on Linux amd64 with `--direct-display`, including headless presentation.
 - [Pinned desktop cells](docs/CELLS_RUNTIME.md#pinned-desktop-workers) on macOS arm64 and Windows amd64 with framed pipes and optional outbound network. Windows Factotum clients can connect to local Unix-domain sockets.
 
