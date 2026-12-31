@@ -3,6 +3,7 @@
 pkg main
 
 import (
+    std.openpbr
     std.render
     std.scene
     std.scene3d
@@ -257,6 +258,81 @@ func stationary(device: browser.Value) {
     return [first[edge], last[edge - 4], last[edge], last[edge + 4]]
 }
 
+// Compare the small filtered energy texture with the original full-float
+// interpolation, including the nearly grazing part of the lighting model.
+func evaluate(r: browser.Value, filtered: bool) {
+    let env = browser.Global()
+    let d = r.device
+    let u = env.GPUBufferUsage
+    let bytes = 256 * 128 * 32
+    let gpu = d.createBuffer(browser.Object.{ size: bytes, usage: u.STORAGE + u.COPY_SRC })
+    let cpu = d.createBuffer(browser.Object.{ size: bytes, usage: u.MAP_READ + u.COPY_DST })
+    var code = if filtered {
+        openpbr.filteredShader()
+    } else {
+        openpbr.shader()
+    }
+    code += "@group(0) @binding(0) var<storage,read_write> result:array<vec4f>;\n"
+    code += "@compute @workgroup_size(8,8) fn test(@builtin(global_invocation_id) i:vec3u) \x7b\n"
+    code += "    let k = (i.y*256u+i.x)*2u;\n"
+    code += "    let t = vec2f(i.xy)/vec2f(255,127);\n"
+    code += "    result[k] = opLut(10.*t.x,7.*t.y);\n"
+    code += "    let nv = max(0.0001,t.x*t.x); let nl = max(0.0001,1.-t.x*t.x);\n"
+    code += "    let v = vec3f(sqrt(1.-nv*nv),0.,nv); let l = vec3f(0.,sqrt(1.-nl*nl),nl);\n"
+    code += "    var p = opMaterial(0u,vec3f(0.9,0.6,0.3),t.y,f32(i.x%3u)*0.5);\n"
+    code += "    p.ior.z = 1.-t.y; p.veil.y = t.y;\n"
+    code += "    result[k+1u] = vec4f(opEval(p,v,l,0.01),1.);\n}\n"
+    let shader = d.createShaderModule(browser.Object.{ code: code })
+    let pipeline = d.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: shader, entryPoint: "test" } })
+    let slots = [browser.Object.{ binding: 0, resource: browser.Object.{ buffer: gpu } }, browser.Object.{ binding: 22, resource: browser.Object.{ buffer: r.openPBR } }]
+    if filtered {
+        let sampler = d.createSampler(browser.Object.{ minFilter: "linear", magFilter: "linear" })
+        slots.push(browser.Object.{ binding: 29, resource: r.energy }, browser.Object.{ binding: 30, resource: sampler })
+    }
+    let group = d.createBindGroup(browser.Object.{ layout: pipeline.getBindGroupLayout(0), entries: slots })
+    let encoder = d.createCommandEncoder()
+    let pass = encoder.beginComputePass()
+    pass.setPipeline(pipeline)
+    pass.setBindGroup(0, group)
+    pass.dispatchWorkgroups(32, 16)
+    pass.end()
+    encoder.copyBufferToBuffer(gpu, 0, cpu, 0, bytes)
+    d.queue.submit([encoder.finish()])
+    browser.Await(cpu.mapAsync(env.GPUMapMode.READ))
+    let data = browser.New(env.Float32Array, cpu.getMappedRange()).slice()
+    cpu.unmap()
+    cpu.destroy()
+    gpu.destroy()
+    return data
+}
+
+func energy(device: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    let s = fixture(device)
+    s.config.openPBR = [browser.Object.{ specular_roughness_anisotropy: -0.4, coat_weight: 0.65, fuzz_weight: 0.35 }]
+    let r = open(s)
+    let plain = browser.Await(evaluate(r, false))
+    let result = browser.Object.{ points: plain.length / 8, tableError: 0, lightError: 0, filtered: !(!r.energy) }
+    expect(result.filtered == (browser.Type(env.Float16Array) == "function"), "Unexpected energy interpolation path")
+    expect(plain[0] == 1 && plain[12] > 0, "No reference lighting")
+    if r.energy {
+        let fast = browser.Await(evaluate(r, true))
+        for i in 0..plain.length {
+            let delta = m.abs(plain[i] - fast[i])
+            if i % 8 < 4 {
+                result.tableError = m.max(result.tableError, delta)
+            } else {
+                result.lightError = m.max(result.lightError, delta / (1 + m.abs(plain[i])))
+            }
+        }
+        expect(result.tableError < 0.003 && result.lightError < 0.004, "Filtered table exceeded the lighting tolerance")
+    }
+    scene3d.destroyScene3D(r)
+    s.image.destroy()
+    return result
+}
+
 func nextFrame() {
     let env = browser.Global()
     return browser.New(env.Promise, |done: browser.Value| env.requestAnimationFrame(done))
@@ -308,6 +384,7 @@ func run() {
     report.penumbra = browser.Await(shadow(s))
     report.stationary = browser.Await(stationary(device))
     report.lifecycle = browser.Await(lifecycle(device))
+    report.energy = browser.Await(energy(device))
     let error = browser.Await(device.popErrorScope())
     if error {
         browser.Throw(error)

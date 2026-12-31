@@ -158,6 +158,10 @@ The sun and clustered lights evaluate rough diffuse reflection, dielectric and F
 
 For `std.scene3d.createScene3D`, pass `openPBR` alongside `pixels` and `materials`. Give it one property object per texture layer, in atlas order. An empty object uses the maps and default finish. Omit the entire array to keep the simpler metallic and roughness shader. The browser module `std.openpbr` also exposes `pack` for validating a property array and `shader` for custom pipelines. Bind the packed buffer as read-only storage at group 0, binding 22. `opMaterial` resolves a layer and its map samples. `opEval` expects unit view and light vectors in the tangent frame with +Z along the normal, plus the squared sine of the light's angular radius. It returns the reflected factor multiplied by π and the incident cosine.
 
+When the browser supports `Float16Array`, `std.scene3d` uses hardware filtering for the fixed OpenPBR energy table. Only the table uses half precision. Material properties retain their original precision. A browser without that array uses the full-precision buffer for both. Small differences in highlights are possible.
+
+For a custom pipeline, `openpbr.filteredShader()` uses the same buffer at binding 22 as `openpbr.shader()`. Also bind the first 88 four-channel entries from `openpbr.pack` as an 11 × 8 `rgba16float` texture at binding 29 and a linear clamp sampler at binding 30, all in group 0. Use `openpbr.shader()` for full-precision interpolation without the extra bindings.
+
 ## Keep moving edges steady
 
 Enable temporal antialiasing on the HDR film to combine samples across frames. The [kinetic sculpture](../examples/browser_motion/main.kd) uses a short shutter to soften the tips of a spinning wheel. Press Space to jump half a turn and clear the history.
