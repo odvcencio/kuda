@@ -25,6 +25,7 @@ const (
     mtlxByteUnderscore: u8 = 95
     mtlxVersion: str = "1.39"
     mtlxMaxName: usize = 256
+    mtlxNodeCapacity: usize = mtlxMaxName + 24
     mtlxMaxVal: usize = 256
     mtlxMaxType: usize = 32
     mtlxEdgeExtPrefix: str = "kuda_ext:specular_edge_tint="
@@ -41,6 +42,18 @@ enum MtlxErr {
     DuplicateInput,
     UnsupportedFeature,
     AmbiguousMaterial,
+}
+
+// Optional image filenames for an OpenPBR surface. Empty fields keep
+// the corresponding parameter values. Occlusion and height are separate
+// scalar data for consumers that handle baked lighting or displacement.
+struct OpenPBRTextures {
+    baseColor: str,
+    specularRoughness: str,
+    normal: str,
+    metalness: str,
+    occlusion: str,
+    height: str,
 }
 
 func mtlxCopyBytes(mut dst: []mut u8, src: []u8) -> usize ! MtlxErr {
@@ -235,12 +248,59 @@ func mtlxFinishXml(w: &xml.XmlBuf) -> []u8 ! MtlxErr {
     fail MtlxErr.MalformedXml
 }
 
+func mtlxConnect(w: &mut xml.XmlBuf, input: []u8, kind: []u8, source: []u8) {
+    xml.Text(w, b"\n    ")
+    xml.ElemBegin(w, b"input")
+    xml.Attr(w, b"name", input)
+    xml.Attr(w, b"type", kind)
+    xml.Attr(w, b"nodename", source)
+    xml.ElemEnd(w, b"input")
+}
+
+// Include the validated material name in every node identifier. Separate
+// prefixes distinguish texture, normal-map and surface nodes even when
+// the caller names the material after a texture.
+func mtlxNodeName(prefix: []u8, name: str, suffix: []u8, mut dst: []mut u8) -> []u8 ! MtlxErr {
+    var n = mtlxCopyBytes(dst, prefix)?
+    n += mtlxCopyBytes(dst[n..], name.bytes())?
+    n += mtlxCopyBytes(dst[n..], suffix)?
+    return dst[0..n]
+}
+
+func mtlxImage(w: &mut xml.XmlBuf, name: str, suffix: []u8, file: str, kind: []u8, space: []u8, mut dst: []mut u8) -> []u8 ! MtlxErr {
+    if file.len == 0 {
+        return b""
+    }
+    let node = mtlxNodeName(b"TX_", name, suffix, dst)?
+    xml.Text(w, b"\n  ")
+    xml.ElemBegin(w, b"image")
+    xml.Attr(w, b"name", node)
+    xml.Attr(w, b"type", kind)
+    xml.Attr(w, b"colorspace", space)
+    xml.Text(w, b"\n    ")
+    xml.ElemBegin(w, b"input")
+    xml.Attr(w, b"name", b"file")
+    xml.Attr(w, b"type", b"filename")
+    xml.Attr(w, b"value", file.bytes())
+    xml.ElemEnd(w, b"input")
+    xml.Text(w, b"\n  ")
+    xml.ElemEnd(w, b"image")
+    return node
+}
+
 // Emit a spec-compliant MaterialX 1.39.4 document containing strictly the 37
 // standard open_pbr_surface inputs on shader "SR_<name>" bound to a
 // surfacematerial "<name>" with optional XML-escaped display label `uiname`.
 // Kuda's nonstandard specularEdgeTint extension is emitted as an explicit
 // XML comment when non-default so <open_pbr_surface> remains schema-clean.
 func MtlxExportOpenPBRWithUIName(name: str, uiname: str, p: &selena.OpenPBRParams, mut out: []mut u8) -> usize ! MtlxErr {
+    var maps: OpenPBRTextures
+    return MtlxExportOpenPBRTextures(name, uiname, p, &maps, out)
+}
+
+// Emit a MaterialX 1.39 surface using sRGB base color, raw scalar maps
+// and a tangent-space normal map. The importer supports constants only.
+func MtlxExportOpenPBRTextures(name: str, uiname: str, p: &selena.OpenPBRParams, maps: &OpenPBRTextures, mut out: []mut u8) -> usize ! MtlxErr {
     var srBuf: [mtlxMaxName]u8
     let srName = mtlxMakeShaderName(name, srBuf[..])?
     let decl = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -258,19 +318,53 @@ func MtlxExportOpenPBRWithUIName(name: str, uiname: str, p: &selena.OpenPBRParam
     var w = xml.XmlInit(out[pos..])
     xml.ElemBegin(&mut w, b"materialx")
     xml.Attr(&mut w, b"version", mtlxVersion.bytes())
+    var baseBuf: [mtlxNodeCapacity]u8
+    var roughBuf: [mtlxNodeCapacity]u8
+    var metalBuf: [mtlxNodeCapacity]u8
+    var normalBuf: [mtlxNodeCapacity]u8
+    var mapBuf: [mtlxNodeCapacity]u8
+    var auxBuf: [mtlxNodeCapacity]u8
+    let base = mtlxImage(&mut w, name, b"_base_color", maps.baseColor, b"color3", b"srgb_texture", baseBuf[..])?
+    let rough = mtlxImage(&mut w, name, b"_specular_roughness", maps.specularRoughness, b"float", b"raw", roughBuf[..])?
+    let metal = mtlxImage(&mut w, name, b"_metalness", maps.metalness, b"float", b"raw", metalBuf[..])?
+    let normal = mtlxImage(&mut w, name, b"_normal", maps.normal, b"vector3", b"raw", normalBuf[..])?
+    let _ao = mtlxImage(&mut w, name, b"_occlusion", maps.occlusion, b"float", b"raw", auxBuf[..])?
+    let _height = mtlxImage(&mut w, name, b"_height", maps.height, b"float", b"raw", auxBuf[..])?
+    let normalMap = mtlxNodeName(b"NM_", name, b"", mapBuf[..])?
+    if normal.len > 0 {
+        xml.Text(&mut w, b"\n  ")
+        xml.ElemBegin(&mut w, b"normalmap")
+        xml.Attr(&mut w, b"name", normalMap)
+        xml.Attr(&mut w, b"type", b"vector3")
+        mtlxConnect(&mut w, b"in", b"vector3", normal)
+        xml.Text(&mut w, b"\n  ")
+        xml.ElemEnd(&mut w, b"normalmap")
+    }
     xml.Text(&mut w, b"\n  ")
     xml.ElemBegin(&mut w, b"open_pbr_surface")
     xml.Attr(&mut w, b"name", srName)
     xml.Attr(&mut w, b"type", b"surfaceshader")
     // Base (4 inputs)
     mtlxEmitFloat(&mut w, b"base_weight", p.baseWeight)?
-    mtlxEmitColor3(&mut w, b"base_color", p.baseColor)?
+    if base.len > 0 {
+        mtlxConnect(&mut w, b"base_color", b"color3", base)
+    } else {
+        mtlxEmitColor3(&mut w, b"base_color", p.baseColor)?
+    }
     mtlxEmitFloat(&mut w, b"base_diffuse_roughness", p.baseDiffuseRoughness)?
-    mtlxEmitFloat(&mut w, b"base_metalness", p.baseMetalness)?
+    if metal.len > 0 {
+        mtlxConnect(&mut w, b"base_metalness", b"float", metal)
+    } else {
+        mtlxEmitFloat(&mut w, b"base_metalness", p.baseMetalness)?
+    }
     // Specular (5 standard inputs; specular_edge_tint lives in extension comment)
     mtlxEmitFloat(&mut w, b"specular_weight", p.specularWeight)?
     mtlxEmitColor3(&mut w, b"specular_color", p.specularColor)?
-    mtlxEmitFloat(&mut w, b"specular_roughness", p.specularRoughness)?
+    if rough.len > 0 {
+        mtlxConnect(&mut w, b"specular_roughness", b"float", rough)
+    } else {
+        mtlxEmitFloat(&mut w, b"specular_roughness", p.specularRoughness)?
+    }
     mtlxEmitFloat(&mut w, b"specular_roughness_anisotropy", p.specularRoughnessAnisotropy)?
     mtlxEmitFloat(&mut w, b"specular_ior", p.specularIor)?
     // Transmission (7 inputs)
@@ -305,9 +399,12 @@ func MtlxExportOpenPBRWithUIName(name: str, uiname: str, p: &selena.OpenPBRParam
     // Emission (2 inputs)
     mtlxEmitFloat(&mut w, b"emission_luminance", p.emissionLuminance)?
     mtlxEmitColor3(&mut w, b"emission_color", p.emissionColor)?
-    // Geometry (2 inputs)
+    // Geometry
     mtlxEmitFloat(&mut w, b"geometry_opacity", p.geometryOpacity)?
     mtlxEmitBool(&mut w, b"geometry_thin_walled", p.geometryThinWalled)
+    if normal.len > 0 {
+        mtlxConnect(&mut w, b"geometry_normal", b"vector3", normalMap)
+    }
     xml.Text(&mut w, b"\n  ")
     xml.ElemEnd(&mut w, b"open_pbr_surface")
     xml.Text(&mut w, b"\n  ")
@@ -317,12 +414,7 @@ func MtlxExportOpenPBRWithUIName(name: str, uiname: str, p: &selena.OpenPBRParam
     if uiname.len > 0 {
         xml.Attr(&mut w, b"uiname", uiname.bytes())
     }
-    xml.Text(&mut w, b"\n    ")
-    xml.ElemBegin(&mut w, b"input")
-    xml.Attr(&mut w, b"name", b"surfaceshader")
-    xml.Attr(&mut w, b"type", b"surfaceshader")
-    xml.Attr(&mut w, b"nodename", srName)
-    xml.ElemEnd(&mut w, b"input")
+    mtlxConnect(&mut w, b"surfaceshader", b"surfaceshader", srName)
     xml.Text(&mut w, b"\n  ")
     xml.ElemEnd(&mut w, b"surfacematerial")
     xml.Text(&mut w, b"\n")
@@ -458,11 +550,11 @@ func mtlxParseEdgeExtComment(raw: []u8) -> (bool, selena.Vec3) ! MtlxErr {
     let trimmed = text.TrimAscii(raw)
     let pfx = mtlxEdgeExtPrefix.bytes()
     if trimmed.len < pfx.len {
-        return (false, selena.Vec3.{})
+        return (false, selena.Vec3.{  })
     }
     for i in 0..pfx.len {
         if trimmed[i] != pfx[i] {
-            return (false, selena.Vec3.{})
+            return (false, selena.Vec3.{  })
         }
     }
     let rest = trimmed[pfx.len..trimmed.len]
@@ -804,6 +896,10 @@ func MtlxImportOpenPBRWithUIName(xmlBytes: []u8, mut outName: []mut u8, mut outN
             }
             seenRoot = true
             continue
+        }
+        // Scalar import must not silently discard even an auxiliary map.
+        if elemDepth == 2 && (tok.name == b"image" || tok.name == b"normalmap" || tok.name == b"nodegraph") {
+            fail MtlxErr.UnsupportedFeature
         }
         if elemDepth == 2 && tok.name == b"open_pbr_surface" {
             guard !seenShader else {

@@ -277,6 +277,7 @@ For RFC 7301 ALPN with `std.tls`:
 |---|---|---|
 | `std.scene` | describe objects once and place them by reference | `Resolve(layers: []Layer, path: str) -> Result` |
 | `std.selena` | compile shaders to WGSL and Metal; build and measure shapes | `CompileShader(source: str, material: str, result: &mut ShaderOutput) -> bool` |
+| [`std.mtlx`](#export-a-textured-openpbr-material) | read constant OpenPBR parameters and write constant or textured MaterialX surfaces | `MtlxExportOpenPBRTextures(name, label, &surface, &maps, out)` |
 | `std.scene3d` | write the data of 3D scenes and frames | `SceneEncodeFrameV2(mut state: []mut u8, packet: []u8, mut b: []mut u8) -> u32` |
 | `std.textlayout` | shape text (incl. i18n/BiDi/Arabic), break lines, present paragraphs, draw glyphs, and read/author/subset/encode fonts (`.kdfont`, TTF, WOFF1, WOFF2, Brotli) | `ParseFont(data: []u8) -> FontParseResult`, `EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult` |
 | `std.media` | sound codecs, bit readers, PCM mixing and pixel helpers | `ReadBits(data: []u8, start_bit: usize, n: usize) -> u32` |
@@ -287,6 +288,42 @@ For RFC 7301 ALPN with `std.tls`:
 ---
 
 ## 3. Guides
+
+### Export a textured OpenPBR material
+
+Put the texture images next to the MaterialX file. Pass their relative names so a renderer can find the images after you move the folder.
+
+```kuda
+pkg materials
+
+import (
+    std.mtlx
+    std.selena
+)
+
+func enamel(mut out: []mut u8) -> usize ! mtlx.MtlxErr {
+    var surface = selena.DefaultOpenPBR()
+    surface.coatWeight = 0.6
+    surface.coatRoughness = 0.15
+    let maps = mtlx.OpenPBRTextures.{
+        baseColor: "enamel.png",
+        specularRoughness: "rough.png",
+        normal: "normal.png",
+    }
+    return mtlx.MtlxExportOpenPBRTextures("Enamel", "Blue enamel", &surface, &maps, out)
+}
+```
+
+Write the first `n` bytes of `out` to a `.mtlx` file, where `n` is the returned length. The exporter writes XML only. It never opens the named files.
+
+| Texture field | MaterialX 1.39 connection |
+| --- | --- |
+| `baseColor` | An sRGB color image drives `base_color`. |
+| `metalness`, `specularRoughness` | Raw scalar images drive `base_metalness` and `specular_roughness`. |
+| `normal` | A raw RGB image feeds a `normalmap` node, which supplies `geometry_normal`. |
+| `occlusion`, `height` | Separate raw scalar nodes let the renderer choose how to apply occlusion and how far to displace the surface. |
+
+Omit a filename to keep the matching value on `surface`. Use `MtlxExportOpenPBR` for a material you want to read back with `MtlxImportOpenPBR`. The importer accepts constant parameters and rejects texture graphs.
 
 ### Build a list, look up names and format a line
 
