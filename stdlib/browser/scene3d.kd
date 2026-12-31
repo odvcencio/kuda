@@ -196,15 +196,18 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
         effect = refraction() + scattering(s.caustics)
     }
     if s.mirror {
-        effect += "\n" + reflections(s.hdr)
+        effect += "\n" + reflections(s)
     }
     if s.probe {
-        effect += "\n" + reflectionProbe()
+        effect += "\n" + reflectionProbe(s)
+    }
+    if s.lightFilter {
+        effect += "\n" + indirectShader(s)
     }
     if s.temporal {
         effect += "\n" + velocityShader()
     }
-    let lit = d.createShaderModule(browser.Object.{ code: declarations(s) + lighting(s.specular, s.mirror, s.pbr, s.hdr, s.probe, s.openPBR) + effect })
+    let lit = d.createShaderModule(browser.Object.{ code: declarations(s) + lighting(s) + effect })
     let lists = s.drawLists
     let ranges = browser.Object.{  }
     if lists.shadow {
@@ -293,7 +296,7 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
         // Specialize the plane once, keeping the frame layout unchanged.
         let t = browser.Global().GPUTextureUsage
         let m = browser.Global().Math
-        let dims = [m.ceil(s.width / 3), m.ceil(s.height / 3)]
+        let dims = [m.ceil(s.width * s.mirror.scale), m.ceil(s.height * s.mirror.scale)]
         let plane = browser.Object.{ planeY: s.mirror.height }
         let vf = browser.Object.{ module: lit, constants: plane, entryPoint: "reflected", buffers: streams }
         let reflectedFormat = if s.hdr {
@@ -302,8 +305,16 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
             "rgba8unorm"
         }
         let ff = browser.Object.{ module: lit, constants: plane, entryPoint: "reflectedColor", targets: [browser.Object.{ format: reflectedFormat }] }
+        s.mirror.imageFormat = reflectedFormat
         s.mirror.pipe = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vf, fragment: ff, depthStencil: depth })
-        s.mirror.group = bind(s, s.mirror.pipe, [base[0], base[3], base[4], base[5]])
+        let reflected = [base[0], base[3], base[4], base[5]]
+        if s.panorama {
+            reflected.push(buf(13, s.environment), entry(24, s.panorama.diffuse), entry(26, s.lightFilter.sampler))
+        }
+        if s.openPBR {
+            reflected.push(buf(22, s.openPBR))
+        }
+        s.mirror.group = bind(s, s.mirror.pipe, reflected)
         s.mirror.image = texture(s, dims, reflectedFormat, t.RENDER_ATTACHMENT + t.TEXTURE_BINDING).createView()
         s.mirror.depth = texture(s, dims, "depth24plus", t.RENDER_ATTACHMENT).createView()
         let mirrorFilter = d.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear" })
@@ -323,6 +334,21 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     }
     if s.temporal {
         temporalInputs(s, base)
+    }
+    if s.lightFilter {
+        base.push(entry(25, s.lightFilter.lut), entry(26, s.lightFilter.sampler))
+    }
+    if s.panorama {
+        base.push(entry(23, s.panorama.specular), entry(24, s.panorama.diffuse))
+        if s.panorama.sun {
+            base.push(buf(28, s.panorama.sun))
+        }
+        if s.panorama.show {
+            s.backdrop = skyPipeline(s, lit, s.colorFormat, false)
+        }
+        if s.mirror {
+            s.mirror.backdrop = skyPipeline(s, lit, s.mirror.imageFormat, true)
+        }
     }
     s.group = bind(s, s.pipeline, base)
 }
@@ -523,7 +549,7 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
     require(env.Number.isInteger(s.joints) && s.joints > 0 && s.joints * 64 <= device.limits.maxStorageBufferBindingSize, "invalid joint capacity")
     if config.reflection {
         require(env.Number.isFinite(config.reflection.height) && env.Number.isFinite(env.Math.fround(config.reflection.height)), "expected a finite reflection height")
-        s.mirror = browser.Object.{ height: config.reflection.height }
+        s.mirror = browser.Object.{ height: config.reflection.height, scale: setting(config.reflection.scale ?? (1 / 3), 0.125, 1) }
         let water = config.reflection.water
         if water {
             let b = water.bounds
@@ -538,6 +564,12 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
     }
     s.hdr = !(!config.film)
     s.pbr = !(!config.materials)
+    let environment = config.environment ?? browser.Object.{  }
+    s.softShadows = environment.softShadows ?? false
+    require(browser.Type(s.softShadows) == "boolean" && (!s.softShadows || s.pbr), "softShadows needs material maps and a boolean")
+    if (environment.map ?? null) != null {
+        s.panorama = panorama(s, environment)
+    }
     s.mips = config.mipmaps ?? (s.pbr || s.hdr)
     s.colorFormat = if s.hdr {
         "rgba16float"
@@ -595,6 +627,9 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
         s.caustics = config.caustics ?? false
         s.haze = setting(config.haze ?? 0, 0, 1)
         s.volume = s.caustics || s.haze > 0
+        if s.panorama || (s.probe && s.probe.prefilter) {
+            prepareRadiance(s)
+        }
         if s.hdr {
             s.radiance = texture(s, [s.width, s.height], s.colorFormat, t.RENDER_ATTACHMENT + t.TEXTURE_BINDING).createView()
             if config.film.temporal {
@@ -702,6 +737,11 @@ func project(s: browser.Value, enc: browser.Value, kind: str) {
             } else {
                 record.drawIndexed(detail.count, mesh.instances)
             }
+        }
+        if kind == "scene" && s.backdrop {
+            drawSky(record, s.backdrop)
+        } else if kind == "reflection" && s.mirror.backdrop {
+            drawSky(record, s.mirror.backdrop)
         }
         s.commands[kind] = [record.finish()]
     }
@@ -1022,11 +1062,19 @@ func culling() -> str {
     return code
 }
 
-func lighting(specular: bool, mirror: browser.Value, pbr: bool, hdr: bool, probe: browser.Value, layers: browser.Value) -> str {
+func lighting(s: browser.Value) -> str {
+    let pbr = s.pbr
+    let layers = s.openPBR
+    let hdr = s.hdr
+    let mirror = s.mirror
+    let specular = s.specular
     let open = browser.Global().String.fromCharCode(123)
     var code = ""
     if pbr {
         code += materialShader() + mappedLights()
+        if s.softShadows {
+            code += penumbraShader(!(!s.temporal))
+        }
     }
     if layers {
         code += openpbr.shader()
@@ -1081,6 +1129,8 @@ func lighting(specular: bool, mirror: browser.Value, pbr: bool, hdr: bool, probe
             code += "    p.base = vec4f(albedo,p.base.w);\n"
             code += "    let roughness = p.surface.x*(1.-0.48*saturate(v.tint.w));\n"
             code += "    p.surface.x = roughness;\n"
+        } else if s.lightFilter {
+            code += "    let roughness = sample.b*(1.-0.48*saturate(v.tint.w));\n"
         } else {
             code += "    let roughness = clamp(sample.b*(1.0-0.48*clamp(v.tint.w,0.0,1.0)),0.055,1.0);\n"
         }
@@ -1102,19 +1152,22 @@ func lighting(specular: bool, mirror: browser.Value, pbr: bool, hdr: bool, probe
             code += "    let basis = transpose(mat3x3f(t,cross(n,t),n)); let eye = basis*view;\n"
             code += "    let dx = dpdx(n); let dy = dpdy(n);\n"
             code += "    let spread = min(0.72,0.88*(dot(dx,dx)+dot(dy,dy)));\n"
-            // The environment and the reflection probe use an effective
-            // single lobe. Direct lights resolve all layers below.
             code += "    var bsdf = makeBrdf(n,view,albedo*p.base.w,roughness,p.surface.y);\n"
             code += "    let filmF = opDielectric(p,1.0)*p.spec.xyz;\n"
             code += "    var metalF = albedo*p.base.w;\n"
             code += "    if p.surface.y>0. && p.optical.x>0. && p.veil.z>0. " + open + "\n"
             code += "        metalF = mix(metalF,opFilm(p,bsdf.nv,true,metalF),p.optical.x);\n    }\n"
-            code += "    let under = (1.-p.coat.w*p.optical.z)*opTint(p);\n"
-            code += "    bsdf.f0 = saturate(mix(filmF,metalF*p.spec.w,p.surface.y)*under+p.coat.w*p.optical.z);\n"
-            code += "    bsdf.diffuse *= under;\n"
-            code += "    if p.fuzz.w>0. " + open + "\n"
-            code += "        let fiber = p.fuzz.w*opFiber(bsdf.nv,p.veil.y).x;\n"
-            code += "        bsdf.diffuse = mix(bsdf.diffuse,p.fuzz.xyz,fiber); bsdf.f0 *= 1.-fiber;\n    }\n"
+            if s.lightFilter {
+                code += "    bsdf.f0 = saturate(mix(filmF,metalF*p.spec.w,p.surface.y));\n"
+            } else {
+                // The inexpensive two-color sky uses one effective lobe.
+                code += "    let under = (1.-p.coat.w*p.optical.z)*opTint(p);\n"
+                code += "    bsdf.f0 = saturate(mix(filmF,metalF*p.spec.w,p.surface.y)*under+p.coat.w*p.optical.z);\n"
+                code += "    bsdf.diffuse *= under;\n"
+                code += "    if p.fuzz.w>0. " + open + "\n"
+                code += "        let fiber = p.fuzz.w*opFiber(bsdf.nv,p.veil.y).x;\n"
+                code += "        bsdf.diffuse = mix(bsdf.diffuse,p.fuzz.xyz,fiber); bsdf.f0 *= 1.-fiber;\n    }\n"
+            }
         } else {
             code += "    let bsdf = makeBrdf(n,view,albedo,roughness,sample.a);\n"
         }
@@ -1124,9 +1177,16 @@ func lighting(specular: bool, mirror: browser.Value, pbr: bool, hdr: bool, probe
     code += "    let ndl = max(dot(n,f.sun.xyz),0.0);\n"
     code += "    let q = f.lightVP * vec4f(v.pos,1);\n"
     code += "    let uv = q.xy * vec2f(0.5,-0.5) + 0.5;\n"
+    if s.softShadows {
+        // Take derivatives outside any fragment-dependent branch.
+        code += "    let receiver = vec3f(uv,q.z);\n"
+        code += "    let gradient = planeDepth(dpdx(receiver),dpdy(receiver));\n"
+    }
     code += "    var visibility = 1.0;\n"
     code += "    if (f.grid.w > 0.0 && all(uv >= vec2f(0)) && all(uv <= vec2f(1)) && q.z>0.0 && q.z<1.0) " + open + "\n"
-    if pbr {
+    if s.softShadows {
+        code += "        if ndl*f.sun.w>0. \x7b visibility = sunShadow(receiver,gradient,v.clip.xy); }\n"
+    } else if pbr {
         code += "        visibility = filteredShadow(uv,q.z-0.00038-0.001*(1.0-ndl));\n"
     } else {
         code += "        visibility = textureSampleCompareLevel(depthMap,pcf,uv,q.z - 0.00035 - 0.0008*(1.0-ndl));\n"
@@ -1136,7 +1196,13 @@ func lighting(specular: bool, mirror: browser.Value, pbr: bool, hdr: bool, probe
     code += "    let slice = u32(clamp((1.0/v.clip.w-f.grid.x)/f.grid.y,0.0,15.0));\n"
     if pbr {
         code += "    let index = tile.x+16u*tile.y+144u*slice;\n"
-        code += "    var hdr = skylight(bsdf,env.sky.rgb,env.ground.rgb);\n"
+        if s.lightFilter && layers {
+            code += "    var hdr = indirect(bsdf,v.pos,p,spread);\n"
+        } else if s.lightFilter {
+            code += "    var hdr = indirect(bsdf,v.pos);\n"
+        } else {
+            code += "    var hdr = skylight(bsdf,env.sky.rgb,env.ground.rgb);\n"
+        }
         if layers {
             code += "    hdr += p.emission.xyz*p.emission.w;\n"
             code += "    if ndl*visibility*f.sun.w>0. " + open + "\n"
@@ -1165,7 +1231,7 @@ func lighting(specular: bool, mirror: browser.Value, pbr: bool, hdr: bool, probe
         code += "            }\n"
         code += "        }\n"
         code += "    }\n"
-        if probe {
+        if s.probe && !s.probe.prefilter {
             code += "    hdr += reflectedLight(bsdf,v.pos);\n"
         }
         code += "    hdr += albedo*v.mat.y+caustic(v,albedo*visibility*ndl);\n"
@@ -1375,7 +1441,21 @@ func waterShader() -> str {
     return code
 }
 
-func reflections(hdr: bool) -> str {
+// Secondary views see the same base color and emissive layers. Keep
+// reflections nonrecursive even when a probe looks into a mirror.
+func secondaryColor(s: browser.Value) -> str {
+    if !s.openPBR {
+        return "    let albedo = textureSample(atlas,repeatUV,v.uv,i32(v.mat.x)).rgb*v.tint.rgb;\n    let glow = albedo*v.mat.y;\n"
+    }
+    var code = "    let texel = textureSample(atlas,repeatUV,v.uv,i32(v.mat.x));\n"
+    code += "    let p = opMaterial(u32(v.mat.x),texel.rgb,1.,0.);\n"
+    code += "    let base = saturate(p.base.xyz*v.tint.rgb);\n"
+    code += "    let albedo = base*p.base.w;\n"
+    code += "    let glow = base*v.mat.y+p.emission.xyz*p.emission.w;\n"
+    return code
+}
+
+func reflections(s: browser.Value) -> str {
     let open = browser.Global().String.fromCharCode(123)
     var code = ""
     code += "@group(0) @binding(10) var reflection: texture_2d<f32>;\n"
@@ -1392,11 +1472,16 @@ func reflections(hdr: bool) -> str {
     // A lower-resolution image of the environment. Keep the emissive
     // component and diffuse tint, without recursively evaluating reflections.
     code += "@fragment fn reflectedColor(v: Varying) -> @location(0) vec4f " + open + "\n"
-    code += "    let albedo = textureSample(atlas,repeatUV,v.uv,i32(v.mat.x)).rgb*v.tint.rgb;\n"
+    code += secondaryColor(s)
     code += "    if (v.pos.y <= planeY+0.0005) " + open + " discard; }\n"
-    code += "    let sky = 0.22+0.31*max(0.0,dot(normalize(v.normal),f.sun.xyz));\n"
-    code += "    let hdr = albedo*(sky+v.mat.y);\n"
-    if hdr {
+    if s.panorama {
+        code += "    let n = unit3(v.normal);\n"
+        code += "    let sky = textureSampleLevel(skyMatte,lightSampler,n,0.).rgb+env.sun.rgb*(f.sun.w*max(0.,dot(n,f.sun.xyz)));\n"
+    } else {
+        code += "    let sky = 0.22+0.31*max(0.0,dot(normalize(v.normal),f.sun.xyz));\n"
+    }
+    code += "    let hdr = albedo*sky+glow;\n"
+    if s.hdr {
         code += "    return vec4f(min(hdr,vec3f(60000)),1);\n"
     } else {
         code += "    return vec4f(hdr/(vec3f(1)+hdr),1);\n"
@@ -1884,7 +1969,9 @@ func materialShader() -> str {
     code += "    let x = dpdx(n);\n"
     code += "    let y = dpdy(n);\n"
     code += "    let spread = min(0.18,0.22*(dot(x,x)+dot(y,y)));\n"
-    code += "    return Brdf(n,eye,mix(vec3f(0.04),base,metal),(1.0-metal)*base,nv,clamp(a*a+spread,0.00024,1.0));\n"
+    // Let polished surfaces reach the original cube level. Only the
+    // analytic light evaluation needs a nonzero minimum GGX width.
+    code += "    return Brdf(n,eye,mix(vec3f(0.04),base,metal),(1.0-metal)*base,nv,saturate(a*a+spread));\n"
     code += "}\n"
     code += "// GGX distribution, height-correlated Smith visibility, Schlick Fresnel.\n"
     code += "// Light colors are radiance divided by pi for a unit diffuse reflector.\n"
@@ -1894,7 +1981,7 @@ func materialShader() -> str {
     code += "    let h = unit3(b.eye+dir);\n"
     code += "    let nh = clamp(dot(b.n,h),0.0,1.0);\n"
     code += "    let vh = clamp(dot(b.eye,h),0.0,1.0);\n"
-    code += "    let alpha2 = min(1.0,b.alpha2+0.25*radius2);\n"
+    code += "    let alpha2 = min(1.0,max(b.alpha2,0.00024)+0.25*radius2);\n"
     code += "    let den = 1.0+(alpha2-1.0)*nh*nh;\n"
     code += "    let dist = alpha2/max(den*den,1e-8);\n"
     code += "    let lv = nl*sqrt(b.nv*b.nv*(1.0-alpha2)+alpha2);\n"
@@ -1909,7 +1996,7 @@ func materialShader() -> str {
     code += "    let blend = clamp(reflected.y*0.57+0.5,0.0,1.0);\n"
     code += "    let env = mix(ground,sky,blend);\n"
     code += "    let fr = b.f0+(1.0-b.f0)*fifth(1.0-b.nv);\n"
-    code += "    return diffuse+env*fr*(1.0-0.52*sqrt(b.alpha2));\n"
+    code += "    return diffuse+env*fr*(1.0-0.52*sqrt(max(b.alpha2,0.00024)));\n"
     code += "}\n"
     return code
 }
@@ -1932,6 +2019,65 @@ func mappedLights() -> str {
     code += "    let v3 = textureSampleCompareLevel(depthMap,pcf,uv+b,z);\n"
     code += "    return 0.25*(v0+v1+v2+v3);\n"
     code += "}\n"
+    return code
+}
+
+// A directional light has an orthographic shadow map. Its matrix gives
+// the ratio of depth to UV distance, so the penumbra scales with the
+// caster-to-receiver gap even when a scene changes units or resolution.
+func penumbraShader(temporal: bool) -> str {
+    var code = "fn planeDepth(dx:vec3f,dy:vec3f) -> vec2f \x7b\n"
+    code += "    let n = cross(dx,dy);\n"
+    code += "    if abs(n.z)<1e-14 \x7b return vec2f(0.); }\n"
+    code += "    return clamp(-n.xy/n.z,vec2f(-4.),vec2f(4.));\n}\n"
+    code += "fn sunShadow(p:vec3f, slope:vec2f, pixel:vec2f) -> f32 \x7b\n"
+    code += "    let size = vec2f(textureDimensions(depthMap)); let px = 1./size;\n"
+    code += "    let rows = transpose(f.lightVP);\n"
+    code += "    let units = 0.5*vec2f(length(rows[0].xyz),length(rows[1].xyz))/max(length(rows[2].xyz),1e-9);\n"
+    code += "    let bias = dot(abs(slope),px)+max(3e-6,0.12*px.x/max(units.x,0.01));\n"
+    code += "    let sun = units*sqrt(env.sun.w/max(0.001,1.-env.sun.w));\n"
+    code += "    let reach = min(px*48.,p.z*sun);\n"
+    code += "    if all(reach<=px) \x7b return filteredShadow(p.xy,p.z-bias); }\n"
+    // A center tap and a nested spiral cover narrow contacts as well as
+    // distant casters. Compare against the local plane at the texel center
+    // so a sloping receiver does not register as its own blocker.
+    code += "    let turn = mat2x2f(-0.7373689,0.6754903,-0.6754903,-0.7373689);\n"
+    code += "    var angle = 6.2831853*fract(52.982*fract(dot(floor(pixel),vec2f(0.06711056,0.00583715))));\n"
+    if temporal {
+        code += "    angle += history.sample.x*6.2831853;\n"
+    }
+    code += "    var ray = vec2f(cos(angle),sin(angle));\n"
+    code += "    var gap = 0.; var hits = 0.;\n"
+    if temporal {
+        code += "    const steps = 8;\n"
+    } else {
+        code += "    const steps = 12;\n"
+    }
+    code += "    for (var i=0; i<=steps; i++) \x7b\n"
+    code += "        let r = f32(i)/f32(steps);\n"
+    code += "        let uv = p.xy+ray*reach*r*r; ray = turn*ray;\n"
+    code += "        let at = floor(uv*size);\n"
+    code += "        let z = textureLoad(depthMap,vec2i(at),0);\n"
+    code += "        let d = p.z-z+dot(slope,(at+0.5)*px-p.xy);\n"
+    code += "        if d>bias && all(at>=vec2f(0)) && all(at<size) \x7b\n"
+    code += "            gap += max(p.z-z,0.); hits += 1.;\n        }\n    }\n"
+    code += "    if hits==0. \x7b return 1.; }\n"
+    code += "    if hits==f32(steps+1) \x7b return 0.; }\n"
+    code += "    let radius = min(reach,sun*(gap/hits));\n"
+    code += "    let span = max(radius.x*size.x,radius.y*size.y);\n"
+    if temporal {
+        code += "    let taps = select(8,16,span>5.);\n"
+    } else {
+        code += "    let taps = select(12,32,span>5.);\n"
+    }
+    code += "    var visible = 0.;\n"
+    code += "    for (var i=0; i<taps; i++) \x7b\n"
+    code += "        let offset = ray*max(px,radius)*sqrt((f32(i)+0.5)/f32(taps)); ray = turn*ray;\n"
+    code += "        let uv = p.xy+offset;\n"
+    code += "        let z = p.z-bias+dot(slope,offset);\n"
+    code += "        let v = textureSampleCompareLevel(depthMap,pcf,uv,z);\n"
+    code += "        visible += select(1.,v,all(uv>=vec2f(0)) && all(uv<=vec2f(1)));\n    }\n"
+    code += "    return visible/f32(taps);\n}\n"
     return code
 }
 
@@ -1966,7 +2112,7 @@ func createFilm(config: browser.Value) -> browser.Value {
     let s = browser.Object.{ device: d, owned: config.owned }
     let opts = config.options ?? browser.Object.{  }
     let white = opts.balance ?? [1, 1, 1]
-    let f = browser.New(env.Float32Array, 20)
+    let f = browser.New(env.Float32Array, 24)
     f[4] = env.Math.pow(2, setting(opts.exposure ?? 0, -16, 16))
     f[5] = setting(opts.bloom ?? 0.085, 0, 4)
     f[6] = setting(opts.saturation ?? 1, 0, 3)
@@ -1983,13 +2129,14 @@ func createFilm(config: browser.Value) -> browser.Value {
     f[17] = setting(opts.blades ?? 0, 0, 16)
     require(env.Number.isInteger(f[17]) && (f[17] == 0 || f[17] >= 3), "invalid aperture blade count")
     f[18] = setting(opts.streak ?? 0, 0, 1)
+    f[19] = setting(opts.contactRadius ?? 0, 0, 60000)
     s.values = f
-    // Generate the aperture samples once. Only the first five vec4s
+    // Generate the aperture samples once. Only the first six vec4s
     // of the uniform need to change during a rack focus.
     let m = env.Math
-    let settings = browser.New(env.Float32Array, 116)
+    let settings = browser.New(env.Float32Array, 120)
     settings.set(f)
-    var cursor = 20
+    var cursor = f.length
     for count in [8, 16] {
         for i in 0..count {
             let theta = (i + 1) * 2.3999632297
@@ -2011,12 +2158,18 @@ func createFilm(config: browser.Value) -> browser.Value {
     s.reduced = texture(s, half, "rgba16float", usage).createView()
     s.glow = texture(s, small, "rgba16float", usage).createView()
     let history = config.temporal
-    let module = d.createShaderModule(browser.Object.{ code: filmShader(!(!history)) })
+    let contacts = f[19] > 0 && f[7] > 0
+    let module = d.createShaderModule(browser.Object.{ code: filmShader(!(!history), contacts) })
     s.reduce = quadPipe(d, module, "reduce", "rgba16float")
     s.bloom = quadPipe(d, module, "highlights", "rgba16float")
     s.compose = quadPipe(d, module, "finish", config.format)
     let linear = d.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear" })
     s.extract = bind(s, s.bloom, [entry(1, linear), entry(4, s.reduced)])
+    if contacts {
+        s.horizon = quadPipe(d, module, "horizon", "rg16float")
+        s.neighborhood = texture(s, half, "rg16float", usage).createView()
+        s.geometry = bind(s, s.horizon, [entry(2, config.depth), buf(3, s.settings)])
+    }
     let colors = if history {
         history.frames
     } else {
@@ -2032,6 +2185,9 @@ func createFilm(config: browser.Value) -> browser.Value {
         inputs.push(entry(4, s.reduced), entry(5, s.glow))
         if history {
             inputs.push(entry(6, history.velocity), buf(7, history.uniform))
+        }
+        if contacts {
+            inputs.push(entry(8, s.neighborhood))
         }
         s.combine = bind(s, s.compose, inputs)
         if history {
@@ -2061,7 +2217,18 @@ func renderFilm(s: browser.Value, encoder: browser.Value, dst: browser.Value, pr
     f[3] = projection[15]
     let det = f[0] * f[3] - f[1] * f[2]
     require(browser.Global().Number.isFinite(det) && det != 0, "film needs a nondegenerate depth projection")
+    if s.horizon {
+        f[20] = projection[0]
+        f[21] = projection[5]
+        f[22] = projection[8]
+        f[23] = projection[9]
+        let valid = browser.Global().Number
+        require(valid.isFinite(f[20] * f[21]) && f[20] * f[21] != 0 && valid.isFinite(f[22]) && valid.isFinite(f[23]), "contact lighting needs a finite camera projection")
+    }
     s.device.queue.writeBuffer(s.settings, 0, f)
+    if s.horizon {
+        fullscreen(encoder, "contact", s.horizon, s.geometry, s.neighborhood)
+    }
     fullscreen(encoder, "reduce", s.reduce, s.read, s.reduced)
     fullscreen(encoder, "bloom", s.bloom, s.extract, s.glow)
     fullscreen(encoder, "composite", s.compose, s.combine, dst)
@@ -2096,7 +2263,7 @@ func displayShader() -> str {
     return code
 }
 
-func filmShader(temporal: bool) -> str {
+func filmShader(temporal: bool, contacts: bool) -> str {
     let open = browser.Global().String.fromCharCode(123)
     var code = displayShader()
     code += "struct Optics " + open + "\n"
@@ -2105,6 +2272,7 @@ func filmShader(temporal: bool) -> str {
     code += "    lens: vec4f,\n"
     code += "    balance: vec4f,\n"
     code += "    aperture: vec4f,\n"
+    code += "    projection: vec4f,\n"
     code += "    disc: array<vec4f,24>,\n"
     code += "}\n"
     code += "struct Cover " + open + "\n"
@@ -2211,28 +2379,11 @@ func filmShader(temporal: bool) -> str {
     code += "    }\n"
     code += "    return mix(sharp,sum/total,smoothstep(0.65,2.5,spread));\n"
     code += "}\n"
-    code += "fn occluder(a:vec2i, b:vec2i, depth0:f32, span:f32) -> f32 " + open + "\n"
-    code += "    let d = vec2f(depth0-depthAt(a),depth0-depthAt(b))/span;\n"
-    code += "    let v = smoothstep(vec2f(0.043),vec2f(0.8),abs(d));\n"
-    code += "    let k = sign(d)*v*(1.0-smoothstep(vec2f(1.0),vec2f(3.3),abs(d)));\n"
-    code += "    return max(0.0,k.x+k.y);\n"
-    code += "}\n"
-    code += "fn ambientVisibility(p:vec2i, z:f32) -> f32 " + open + "\n"
-    code += "    if (z>51.0 || film.grade.w==0.0) " + open + "return 1.0;}\n"
-    code += "    let h = f32(textureDimensions(depth).y);\n"
-    code += "    let size = clamp(0.054*h/z,2.0,34.0);\n"
-    code += "    let small = i32(size*0.38);\n"
-    code += "    let tall = i32(size);\n"
-    code += "    let a = vec2i(max(1,small),0);\n"
-    code += "    let b = vec2i(tall,small);\n"
-    code += "    let c = vec2i(-small,tall);\n"
-    code += "    let d = vec2i(small*2,small*2);\n"
-    code += "    let e = vec2i(-d.x,d.y);\n"
-    code += "    var oc = occluder(p-a,p+a,z,0.042)+occluder(p-a.yx,p+a.yx,z,0.042);\n"
-    code += "    oc += occluder(p-b,p+b,z,0.125)+occluder(p-c,p+c,z,0.125);\n"
-    code += "    oc += occluder(p-d,p+d,z,0.088)+occluder(p-e,p+e,z,0.088);\n"
-    code += "    return 1.0-clamp(oc*0.092*film.grade.w,0.0,0.6);\n"
-    code += "}\n"
+    if contacts {
+        code += contactShader()
+    } else {
+        code += ambientShader()
+    }
     if temporal {
         code += shutterShader()
     }
@@ -2254,6 +2405,87 @@ func filmShader(temporal: bool) -> str {
     code += "    let toned = filmCurve(c*film.grade.x*film.balance.rgb*vignette,film.grade.z);\n"
     code += "    let noise = (noisePixel(p.p.xy)-0.5)*film.balance.w;\n"
     code += "    return vec4f(signal(toned)+noise,1.0);\n"
+    code += "}\n"
+    return code
+}
+
+// Reconstruct a local tangent from the nearer depth on either side.
+// Looking up the horizon in view space gives contactRadius world units.
+// Keep the center depth for bilateral reconstruction at full resolution.
+func contactShader() -> str {
+    var code = "@group(0) @binding(8) var contacts: texture_2d<f32>;\n"
+    code += "fn contactPoint(p:vec2i,z:f32) -> vec3f \x7b\n"
+    code += "    let xy = (vec2f(p)+0.5)/vec2f(textureDimensions(depth))*2.-1.;\n"
+    code += "    let w = film.depth.w-film.depth.y*z;\n"
+    code += "    let shift = film.projection.zw*vec2f(1,-1);\n"
+    code += "    return vec3f((xy*w+shift*z)/film.projection.xy,-z);\n}\n"
+    code += "fn contactAxis(p:vec2i,c:vec3f,axis:vec2i) -> vec3f \x7b\n"
+    code += "    let a = contactPoint(p+axis,depthAt(p+axis))-c;\n"
+    code += "    let b = c-contactPoint(p-axis,depthAt(p-axis));\n"
+    code += "    return select(a,b,abs(b.z)<abs(a.z));\n}\n"
+    code += "@fragment fn horizon(v:Cover) -> @location(0) vec2f \x7b\n"
+    code += "    let size = vec2i(textureDimensions(depth));\n"
+    code += "    let p = min(2*vec2i(v.p.xy),size-1);\n"
+    code += "    let z = depthAt(p); let r = film.aperture.w;\n"
+    code += "    let scale = abs(film.depth.w-film.depth.y*z);\n"
+    code += "    let reach = min(128.,0.5*r*f32(size.y)*abs(film.projection.y)/max(scale,1e-8));\n"
+    code += "    if reach<1. || textureLoad(depth,p,0)>=1. \x7b return vec2f(0.,z); }\n"
+    code += "    let c = contactPoint(p,z);\n"
+    code += "    let t = contactAxis(p,c,vec2i(1,0)); let b = contactAxis(p,c,vec2i(0,1));\n"
+    code += "    let normal = cross(t,b);\n"
+    code += "    let n = normal*inverseSqrt(max(1e-30,dot(normal,normal)));\n"
+    code += "    let angle = 0.78539816*noisePixel(v.p.xy);\n"
+    code += "    var axis = vec2f(cos(angle),sin(angle)); var sum = 0.;\n"
+    code += "    let turn = mat2x2f(0.70710678,0.70710678,-0.70710678,0.70710678);\n"
+    code += "    for (var i=0; i<8; i++) \x7b\n"
+    code += "        var h = 0.;\n"
+    code += "        for (var j=0; j<5; j++) \x7b\n"
+    code += "            let k = (f32(j)+0.25)*0.21;\n"
+    code += "            let q = clamp(p+vec2i(round(axis*(1.+reach*k*k))),vec2i(0),size-1);\n"
+    code += "            let d = contactPoint(q,depthAt(q))-c;\n"
+    code += "            let len2 = max(1e-20,dot(d,d));\n"
+    code += "            let height = dot(n,d)*inverseSqrt(len2)-0.035;\n"
+    code += "            h = max(h,height*saturate(1.-len2/(r*r)));\n"
+    code += "        }\n"
+    code += "        sum += h; axis = turn*axis;\n    }\n"
+    code += "    return vec2f(sum*0.125,z);\n}\n"
+    code += "fn ambientVisibility(p:vec2i,z:f32) -> f32 \x7b\n"
+    code += "    let limit = vec2i(textureDimensions(contacts))-1;\n"
+    code += "    let span = max(film.aperture.w*0.09,z*0.0015);\n"
+    code += "    var total = 0.; var occlusion = 0.;\n"
+    code += "    for (var i=0; i<4; i++) \x7b\n"
+    code += "        let q = min(p/2+vec2i(i&1,i>>1),limit);\n"
+    code += "        let sample = textureLoad(contacts,q,0).xy;\n"
+    code += "        let error = abs(sample.y-z)/span;\n"
+    code += "        let weight = (1.-smoothstep(0.35,2.5,error))/(1.+error);\n"
+    code += "        total += weight; occlusion += weight*sample.x;\n    }\n"
+    code += "    return exp2(-2.0*film.grade.w*occlusion/max(total,0.25));\n}\n"
+    return code
+}
+
+func ambientShader() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = "fn occluder(a:vec2i, b:vec2i, depth0:f32, span:f32) -> f32 " + open + "\n"
+    code += "    let d = vec2f(depth0-depthAt(a),depth0-depthAt(b))/span;\n"
+    code += "    let v = smoothstep(vec2f(0.043),vec2f(0.8),abs(d));\n"
+    code += "    let k = sign(d)*v*(1.0-smoothstep(vec2f(1.0),vec2f(3.3),abs(d)));\n"
+    code += "    return max(0.0,k.x+k.y);\n"
+    code += "}\n"
+    code += "fn ambientVisibility(p:vec2i, z:f32) -> f32 " + open + "\n"
+    code += "    if (z>51.0 || film.grade.w==0.0) " + open + "return 1.0;}\n"
+    code += "    let h = f32(textureDimensions(depth).y);\n"
+    code += "    let size = clamp(0.054*h/z,2.0,34.0);\n"
+    code += "    let small = i32(size*0.38);\n"
+    code += "    let tall = i32(size);\n"
+    code += "    let a = vec2i(max(1,small),0);\n"
+    code += "    let b = vec2i(tall,small);\n"
+    code += "    let c = vec2i(-small,tall);\n"
+    code += "    let d = vec2i(small*2,small*2);\n"
+    code += "    let e = vec2i(-d.x,d.y);\n"
+    code += "    var oc = occluder(p-a,p+a,z,0.042)+occluder(p-a.yx,p+a.yx,z,0.042);\n"
+    code += "    oc += occluder(p-b,p+b,z,0.125)+occluder(p-c,p+c,z,0.125);\n"
+    code += "    oc += occluder(p-d,p+d,z,0.088)+occluder(p-e,p+e,z,0.088);\n"
+    code += "    return 1.0-clamp(oc*0.092*film.grade.w,0.0,0.6);\n"
     code += "}\n"
     return code
 }
@@ -2285,11 +2517,17 @@ func setupProbe(s: browser.Value, cfg: browser.Value) {
     let d = s.device
     let t = env.GPUTextureUsage
     let format = "rgba16float"
-    let tex = d.createTexture(browser.Object.{ size: [side, side, 6], format: format, mipLevelCount: levels, usage: t.RENDER_ATTACHMENT + t.TEXTURE_BINDING })
+    let prefilter = cfg.prefilter ?? !(!s.panorama)
+    require(browser.Type(prefilter) == "boolean", "probe prefilter must be boolean")
+    var usage = t.RENDER_ATTACHMENT + t.TEXTURE_BINDING
+    if prefilter {
+        usage += t.COPY_SRC + t.STORAGE_BINDING
+    }
+    let tex = d.createTexture(browser.Object.{ size: [side, side, 6], format: format, mipLevelCount: levels, usage: usage })
     s.owned.push(tex)
     let z = texture(s, [side, side], "depth24plus", t.RENDER_ATTACHMENT).createView()
     let data = send(s, info, env.GPUBufferUsage.UNIFORM)
-    s.probe = browser.Object.{ dirty: true, texture: tex, depth: z, levels: levels, info: info, data: data, dynamic: cfg.dynamic ?? false, faces: [], sky: cfg.sky ?? [0.14, 0.22, 0.38] }
+    s.probe = browser.Object.{ dirty: true, prefilter: prefilter, texture: tex, depth: z, levels: levels, info: info, data: data, dynamic: cfg.dynamic ?? false, faces: [], sky: cfg.sky ?? [0.14, 0.22, 0.38] }
 }
 
 func probePipelines(s: browser.Value, module: browser.Value, streams: browser.Value, base: browser.Value, depth: browser.Value) {
@@ -2300,8 +2538,15 @@ func probePipelines(s: browser.Value, module: browser.Value, streams: browser.Va
     let vertex = browser.Object.{ module: module, entryPoint: "captureVertex", buffers: streams }
     let fragment = browser.Object.{ module: module, entryPoint: "captureFragment", targets: [browser.Object.{ format: format }] }
     p.render = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, fragment: fragment, depthStencil: depth })
-    p.filter = quadPipe(d, d.createShaderModule(browser.Object.{ code: mipShader() }), "down", format)
-    let sampler = d.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear", mipmapFilter: "linear" })
+    var sampler = null
+    if p.prefilter {
+        p.filtered = setupLightFilter(s, s, p.info[11], p.texture)
+        base.push(entry(14, p.filtered.specular), buf(16, p.data), entry(27, p.filtered.diffuse))
+    } else {
+        p.filter = quadPipe(d, d.createShaderModule(browser.Object.{ code: mipShader() }), "down", format)
+        sampler = d.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear", mipmapFilter: "linear" })
+        base.push(entry(14, p.texture.createView(browser.Object.{ dimension: "cube" })), entry(15, sampler), buf(16, p.data))
+    }
     // Right, up and forward in WebGPU cube order +X -X +Y -Y +Z -Z.
     let axes = [[0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0], [0, 0, 1, 0, 0, 1, 0, 0, -1, 0, 0, 0], [1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0], [1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0], [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], [-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0]]
     for face in 0..6 {
@@ -2309,8 +2554,19 @@ func probePipelines(s: browser.Value, module: browser.Value, streams: browser.Va
         words.set(p.info.subarray(0, 4))
         words.set(axes[face], 4)
         let b = send(s, words, env.GPUBufferUsage.UNIFORM)
-        let group = bind(s, p.render, [base[0], base[1], base[3], base[4], base[5], buf(13, s.environment), buf(17, b)])
+        let inputs = [base[0], base[1], base[3], base[4], base[5], buf(13, s.environment), buf(17, b)]
+        if s.panorama {
+            inputs.push(entry(24, s.panorama.diffuse), entry(26, s.lightFilter.sampler))
+        }
+        if s.openPBR {
+            inputs.push(buf(22, s.openPBR))
+        }
+        let group = bind(s, p.render, inputs)
         let item = browser.Object.{ view: mipView(p.texture, face, 0), group: group, levels: [] }
+        p.faces.push(item)
+        if p.prefilter {
+            continue
+        }
         var before = item.view
         for i in 1..p.levels {
             let next = mipView(p.texture, face, i)
@@ -2318,9 +2574,7 @@ func probePipelines(s: browser.Value, module: browser.Value, streams: browser.Va
             item.levels.push(browser.Object.{ view: next, group: prev })
             before = next
         }
-        p.faces.push(item)
     }
-    base.push(entry(14, p.texture.createView(browser.Object.{ dimension: "cube" })), entry(15, sampler), buf(16, p.data))
 }
 
 @export("refreshProbe")
@@ -2332,8 +2586,14 @@ func refreshProbe(s: browser.Value) {
 func captureProbe(s: browser.Value, enc: browser.Value) {
     let probe = s.probe
     let sky = probe.sky
+    var clear = [sky[0], sky[1], sky[2], 1]
+    if s.panorama && probe.prefilter {
+        // Filter radiance and coverage together. Open directions keep the
+        // distant panorama, even under a broad roughness lobe.
+        clear = [0, 0, 0, 0]
+    }
     for item in probe.faces {
-        let color = browser.Object.{ view: item.view, loadOp: "clear", storeOp: "store", clearValue: [sky[0], sky[1], sky[2], 1] }
+        let color = browser.Object.{ view: item.view, loadOp: "clear", storeOp: "store", clearValue: clear }
         let z = browser.Object.{ view: probe.depth, depthLoadOp: "clear", depthStoreOp: "discard", depthClearValue: 1 }
         let pass = enc.beginRenderPass(browser.Object.{ label: "probe", colorAttachments: [color], depthStencilAttachment: z })
         pass.setPipeline(probe.render)
@@ -2351,10 +2611,13 @@ func captureProbe(s: browser.Value, enc: browser.Value) {
             fullscreen(enc, "roughness", probe.filter, next.group, next.view)
         }
     }
+    if probe.prefilter {
+        filterLight(s, enc, probe.filtered)
+    }
     probe.dirty = false
 }
 
-func reflectionProbe() -> str {
+func reflectionProbe(s: browser.Value) -> str {
     let open = browser.Global().String.fromCharCode(123)
     var code = ""
     code += "struct Capture " + open + "\n"
@@ -2369,9 +2632,13 @@ func reflectionProbe() -> str {
     code += "    return o;\n"
     code += "}\n"
     code += "@fragment fn captureFragment(v:Varying) -> @location(0) vec4f " + open + "\n"
-    code += "    let diffuse = textureSample(atlas,repeatUV,v.uv,i32(v.mat.x)).rgb*v.tint.rgb;\n"
+    code += secondaryColor(s)
     code += "    let n = unit3(v.normal);\n"
-    code += "    var energy = mix(env.ground.rgb,env.sky.rgb,0.5+0.5*n.y);\n"
+    if s.panorama {
+        code += "    var energy = textureSampleLevel(skyMatte,lightSampler,n,0.).rgb;\n"
+    } else {
+        code += "    var energy = mix(env.ground.rgb,env.sky.rgb,0.5+0.5*n.y);\n"
+    }
     code += "    energy += env.sun.rgb*(f.sun.w*max(0.0,dot(n,f.sun.xyz)));\n"
     code += "    for (var i=0u; i<u32(f.grid.z); i++) " + open + "\n"
     code += "        let l = lights[i];\n"
@@ -2380,13 +2647,12 @@ func reflectionProbe() -> str {
     code += "        let fall = max(0.0,1.0-a/(l.positionRadius.w*l.positionRadius.w));\n"
     code += "        energy += l.color.rgb*(max(0.0,dot(n,delta))*inverseSqrt(a)*fall*fall/(1.0+a));\n"
     code += "    }\n"
-    code += "    return vec4f(min(vec3f(4096),diffuse*(v.mat.y+energy)),1);\n"
+    code += "    return vec4f(min(vec3f(4096),albedo*energy+glow),1);\n"
     code += "}\n"
     code += "struct Probe " + open + "\n"
     code += "    eye: vec4f, lo: vec4f, hi: vec4f, period: vec4f,\n"
     code += "}\n"
     code += "@group(0) @binding(14) var radianceCube: texture_cube<f32>;\n"
-    code += "@group(0) @binding(15) var trilinear: sampler;\n"
     code += "@group(0) @binding(16) var<uniform> volumeBox: Probe;\n"
     code += "// Local box projection keeps a reflected wall attached to its surface.\n"
     code += "// Outside the box we smoothly return to a distant environment.\n"
@@ -2405,10 +2671,14 @@ func reflectionProbe() -> str {
     code += "    let corrected = unit3(p+dir*t-center);\n"
     code += "    return mix(dir,corrected,boxWeight);\n"
     code += "}\n"
+    if s.probe.prefilter {
+        return code + "@group(0) @binding(27) var probeMatte: texture_cube<f32>;\n"
+    }
+    code += "@group(0) @binding(15) var trilinear: sampler;\n"
     code += "fn reflectedLight(b:Brdf, p:vec3f) -> vec3f " + open + "\n"
     code += "    let dir = reflect(-b.eye,b.n);\n"
     code += "    let ray = lookupDirection(p,dir);\n"
-    code += "    let a = sqrt(b.alpha2);\n"
+    code += "    let a = sqrt(max(b.alpha2,0.00024));\n"
     code += "    let level = clamp(1.0+log2(max(a*volumeBox.hi.w,0.25)),0.0,volumeBox.lo.w);\n"
     code += "    let spec = textureSampleLevel(radianceCube,trilinear,ray,level).rgb;\n"
     code += "    let f0 = b.f0;\n"
@@ -2418,4 +2688,486 @@ func reflectionProbe() -> str {
     code += "    return volumeBox.eye.w*(indirect+volumeBox.period.w*diffuse);\n"
     code += "}\n"
     return code
+}
+
+// The same linear RGB, +Y-up lat-long map can light the live scene and
+// std.render.capture. Validate the entire upload before allocating anything.
+func panorama(s: browser.Value, options: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let src = options.map
+    let w = src.width
+    let h = src.height
+    let data = src.pixels
+    require(s.pbr, "environment lighting requires material maps")
+    require(env.Number.isInteger(w) && env.Number.isInteger(h) && w > 0 && h > 0 && w <= 8192 && h <= 8192, "invalid environment map dimensions")
+    require(data && data.constructor == env.Float32Array && data.length == 3 * w * h, "expected linear RGB environment pixels")
+    let limits = s.device.limits
+    require(data.byteLength <= limits.maxStorageBufferBindingSize && data.byteLength <= limits.maxBufferSize, "environment map exceeds device capacity")
+    let side = options.mapSide ?? m.max(32, m.min(512, m.pow(2, m.ceil(m.log2(m.max(0.25 * w, 0.5 * h))))))
+    require(env.Number.isInteger(side) && side >= 16 && side <= 1024 && side <= limits.maxTextureDimension2D && (side & (side - 1)) == 0, "environment mapSide must be a power of two from 16 to 1024")
+    let show = options.background ?? true
+    require(browser.Type(show) == "boolean", "environment background must be boolean")
+    for i in 0..data.length {
+        if !env.Number.isFinite(data[i]) || data[i] < 0 {
+            require(false, "expected finite nonnegative environment radiance")
+        }
+    }
+    let result = browser.Object.{ side: side, map: src, show: show }
+    let disc = src.solarDisc
+    if disc {
+        let strip = disc.sky
+        require(strip && strip.constructor == env.Float32Array && strip.length > 0 && strip.length % (3 * w) == 0, "invalid solar background")
+        require(env.Number.isInteger(disc.start) && disc.start >= 0 && disc.start * 3 * w + strip.length <= data.length, "invalid solar latitude")
+        for v in strip {
+            require(env.Number.isFinite(v) && v >= 0, "invalid solar radiance")
+        }
+        let direction = disc.direction
+        require(direction && direction.length == 3 && m.abs(m.hypot(direction[0], direction[1], direction[2]) - 1) < 0.00001, "invalid solar direction")
+        let info = browser.New(env.Float32Array, 8)
+        for i in 0..3 {
+            info[i] = setting(direction[i], -1, 1)
+            info[4 + i] = setting(disc.color[i], 0, 60000)
+        }
+        info[3] = 2 * m.sin(0.5 * setting(disc.radius, 0.0001, 0.5))
+        result.disc = info
+    }
+    return result
+}
+
+// Six faces in WebGPU order. A view of just one level lets a dispatch
+// read the previous level of a texture while writing the next.
+func cubeLevel(image: browser.Value, level: f64) -> browser.Value {
+    return image.createView(browser.Object.{ dimension: "2d-array", baseMipLevel: level, mipLevelCount: 1 })
+}
+
+func lightCube(s: browser.Value, side: f64, levels: f64, extra: f64) -> browser.Value {
+    let t = browser.Global().GPUTextureUsage
+    let image = s.device.createTexture(browser.Object.{ size: [side, side, 6], format: "rgba16float", mipLevelCount: levels, usage: t.TEXTURE_BINDING + t.STORAGE_BINDING + extra })
+    s.owned.push(image)
+    return image
+}
+
+func lightPass(s: browser.Value, module: browser.Value, name: str) -> browser.Value {
+    return s.device.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: module, entryPoint: name } })
+}
+
+// Cosine-distributed samples integrate irradiance / pi. The glossy lobes
+// sample GGX half-vectors with the view aligned to the normal. Reuse one
+// tangent-space sequence per level across every pixel on all six faces.
+func lightSamples(roughness: f64, count: f64, side: f64) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let result = browser.New(env.Float32Array, count * 4)
+    let a = roughness * roughness
+    let a2 = a * a
+    var n = 0
+    for i in 0..count {
+        let u = (i + 0.5) / count
+        var cosL = m.sqrt(1 - u)
+        var pdf = cosL / m.PI
+        if roughness > 0 {
+            let h2 = (1 - u) / (1 - u + a2 * u)
+            cosL = 2 * h2 - 1
+            if cosL <= 0 {
+                break
+            }
+            let d = h2 * a2 + 1 - h2
+            pdf = a2 / (4 * m.PI * d * d)
+        }
+        let r = m.sqrt(m.max(0, 1 - cosL * cosL))
+        let angle = 2.399963229728653 * i
+        result[n] = r * m.cos(angle)
+        result[n + 1] = r * m.sin(angle)
+        result[n + 2] = cosL
+        // The shader adds the directional part of the cube texel's
+        // solid angle. This keeps subpixel emitters from becoming dots.
+        result[n + 3] = 0.5 * m.log2(side * side / (4 * count * pdf))
+        n += 4
+    }
+    return result.subarray(0, n)
+}
+
+func setupLightFilter(s: browser.Value, work: browser.Value, side: f64, source: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let t = env.GPUTextureUsage
+    let levels = m.log2(side) - 1
+    let sharp = lightCube(s, side, levels, t.COPY_DST)
+    let dim = m.min(32, side)
+    let dull = lightCube(s, dim, 1, 0)
+    let cube = browser.Object.{ dimension: "cube" }
+    let src = source.createView(cube)
+    let filter = s.lightFilter
+    let jobs = []
+    var w = side
+    for i in 1..levels {
+        w /= 2
+        let steps = m.min(256, 32 * i)
+        let taps = lightSamples(i / (levels - 1), steps, side)
+        let b = send(work, taps, env.GPUBufferUsage.STORAGE)
+        let set = bind(s, filter.gloss, [entry(0, src), entry(1, filter.sampler), buf(2, b), entry(3, cubeLevel(sharp, i))])
+        jobs.push(browser.Object.{ size: m.ceil(w / 8), pipe: filter.gloss, group: set })
+    }
+    let diffuse = send(work, lightSamples(0, 256, side), env.GPUBufferUsage.STORAGE)
+    let group = bind(s, filter.matte, [entry(0, src), entry(1, filter.sampler), buf(2, diffuse), entry(3, cubeLevel(dull, 0))])
+    jobs.push(browser.Object.{ size: m.ceil(dim / 8), pipe: filter.matte, group: group })
+    let down = []
+    for i in 1..(1 + m.log2(side)) {
+        let slots = [entry(4, cubeLevel(source, i - 1)), entry(3, cubeLevel(source, i))]
+        down.push(bind(s, filter.down, slots))
+    }
+    return browser.Object.{ jobs: jobs, side: side, input: source, output: sharp, down: down, specular: sharp.createView(cube), diffuse: dull.createView(cube) }
+}
+
+func filterLight(s: browser.Value, enc: browser.Value, maps: browser.Value) {
+    let m = browser.Global().Math
+    let size = maps.side
+    enc.copyTextureToTexture(browser.Object.{ texture: maps.input }, browser.Object.{ texture: maps.output }, [size, size, 6])
+    let pass = enc.beginComputePass(browser.Object.{ label: "environment convolution" })
+    pass.setPipeline(s.lightFilter.down)
+    var w = size
+    for group in maps.down {
+        w /= 2
+        let n = m.ceil(w / 8)
+        pass.setBindGroup(0, group)
+        pass.dispatchWorkgroups(n, n, 6)
+    }
+    for job in maps.jobs {
+        pass.setPipeline(job.pipe)
+        pass.setBindGroup(0, job.group)
+        pass.dispatchWorkgroups(job.size, job.size, 6)
+    }
+    pass.end()
+}
+
+// Static lighting is built once, entirely on the GPU. A panorama needs
+// neither a per-frame dispatch nor a resident copy of the upload buffer.
+func prepareRadiance(s: browser.Value) {
+    let env = browser.Global()
+    let t = env.GPUTextureUsage
+    let d = s.device
+    let shader = d.createShaderModule(browser.Object.{ code: convolutionShader() })
+    let sampler = d.createSampler(browser.Object.{ minFilter: "linear", magFilter: "linear", mipmapFilter: "linear" })
+    let lut = texture(s, [64, 64], "rgba16float", t.STORAGE_BINDING + t.TEXTURE_BINDING).createView()
+    s.lightFilter = browser.Object.{ sampler: sampler, lut: lut, gloss: lightPass(s, shader, "glossy"), matte: lightPass(s, shader, "matte"), down: lightPass(s, shader, "shrink") }
+    let work = browser.Object.{ device: d, owned: [] }
+    browser.Try(|unused: browser.Value| {
+        let enc = d.createCommandEncoder()
+        let init = enc.beginComputePass(browser.Object.{ label: "environment setup" })
+        let integrate = lightPass(s, shader, "splitSum")
+        init.setPipeline(integrate)
+        init.setBindGroup(0, bind(s, integrate, [entry(5, lut)]))
+        init.dispatchWorkgroups(8, 8)
+        if s.panorama {
+            let sky = s.panorama
+            let w = sky.side
+            let image = lightCube(work, w, 1 + env.Math.log2(w), t.COPY_SRC)
+            let pixels = send(work, sky.map.pixels, env.GPUBufferUsage.STORAGE)
+            let size = send(work, browser.New(env.Uint32Array, [sky.map.width, sky.map.height]), env.GPUBufferUsage.UNIFORM)
+            let build = lightPass(s, shader, "latlong")
+            init.setPipeline(build)
+            init.setBindGroup(0, bind(s, build, [entry(3, cubeLevel(image, 0)), buf(6, pixels), buf(7, size)]))
+            init.dispatchWorkgroups(w / 8, w / 8, 6)
+            init.end()
+            let maps = setupLightFilter(s, work, w, image)
+            filterLight(s, enc, maps)
+            // Mips and irradiance keep the solid-angle integral. Restore
+            // the unlit strip on level zero for a round disc at any zoom.
+            if sky.disc {
+                let disc = sky.map.solarDisc
+                let strip = send(work, disc.sky, env.GPUBufferUsage.COPY_SRC)
+                enc.copyBufferToBuffer(strip, 0, pixels, 12 * disc.start * sky.map.width, strip.size)
+                let clean = enc.beginComputePass(browser.Object.{ label: "solar background" })
+                clean.setPipeline(build)
+                clean.setBindGroup(0, bind(s, build, [entry(3, cubeLevel(maps.output, 0)), buf(6, pixels), buf(7, size)]))
+                clean.dispatchWorkgroups(w / 8, w / 8, 6)
+                clean.end()
+                sky.sun = send(s, sky.disc, env.GPUBufferUsage.UNIFORM)
+            }
+            sky.specular = maps.specular
+            sky.diffuse = maps.diffuse
+        } else {
+            init.end()
+        }
+        d.queue.submit([enc.finish()])
+    }, |error: browser.Value| {
+        destroyScene3D(work)
+        browser.Throw(error)
+    })
+    destroyScene3D(work)
+}
+
+func convolutionShader() -> str {
+    var code = ""
+    code += "@group(0) @binding(0) var sourceCube: texture_cube<f32>;\n"
+    code += "@group(0) @binding(1) var trilinear: sampler;\n"
+    code += "@group(0) @binding(2) var<storage,read> samples: array<vec4f>;\n"
+    code += "@group(0) @binding(3) var dst: texture_storage_2d_array<rgba16float,write>;\n"
+    code += "@group(0) @binding(4) var src: texture_2d_array<f32>;\n"
+    code += "@group(0) @binding(5) var weights: texture_storage_2d<rgba16float,write>;\n"
+    code += "@group(0) @binding(6) var<storage,read> rgb: array<f32>;\n"
+    code += "@group(0) @binding(7) var<uniform> dims: vec2u;\n"
+    code += "fn ray(face:u32, p:vec2f) -> vec3f \x7b\n"
+    code += "    let v = p*2.-1.;\n"
+    code += "    switch face \x7b\n"
+    code += "        case 0u: \x7b return vec3f(1.,-v.y,-v.x); }\n"
+    code += "        case 1u: \x7b return vec3f(-1.,-v.y,v.x); }\n"
+    code += "        case 2u: \x7b return vec3f(v.x,1.,v.y); }\n"
+    code += "        case 3u: \x7b return vec3f(v.x,-1.,-v.y); }\n"
+    code += "        case 4u: \x7b return vec3f(v.x,-v.y,1.); }\n"
+    code += "        default: \x7b return vec3f(-v.x,-v.y,-1.); }\n"
+    code += "    }\n}\n"
+    code += "fn readRGB(p:vec2i) -> vec3f \x7b\n"
+    code += "    let x = u32(p.x+i32(dims.x))%dims.x;\n"
+    code += "    let y = u32(clamp(p.y,0,i32(dims.y)-1));\n"
+    code += "    let i = 3u*(y*dims.x+x);\n"
+    code += "    return min(vec3f(rgb[i],rgb[i+1u],rgb[i+2u]),vec3f(60000));\n}\n"
+    code += "fn panoramaRGB(d:vec3f) -> vec3f \x7b\n"
+    code += "    let uv = vec2f(atan2(d.z,d.x)*0.159154943+0.5,atan2(length(d.xz),d.y)*0.318309886);\n"
+    code += "    let pixel = uv*vec2f(dims)-0.5;\n"
+    code += "    let p = vec2i(floor(pixel)); let k = fract(pixel);\n"
+    code += "    let top = mix(readRGB(p),readRGB(p+vec2i(1,0)),k.x);\n"
+    code += "    let bottom = mix(readRGB(p+vec2i(0,1)),readRGB(p+1),k.x);\n"
+    code += "    return mix(top,bottom,k.y);\n}\n"
+    code += "@compute @workgroup_size(8,8) fn latlong(@builtin(global_invocation_id) i:vec3u) \x7b\n"
+    code += "    let size = textureDimensions(dst);\n"
+    code += "    let count = clamp((max(dims.x,2u*dims.y)+2u*size.x-1u)/(2u*size.x),1u,4u);\n"
+    code += "    var sum = vec3f(0);\n"
+    code += "    for (var y=0u; y<count; y++) \x7b\n"
+    code += "        for (var x=0u; x<count; x++) \x7b\n"
+    code += "            let pos = vec2f(i.xy)+(vec2f(vec2u(x,y))+0.5)/f32(count);\n"
+    code += "            sum += panoramaRGB(ray(i.z,pos/vec2f(size)));\n"
+    code += "        }\n    }\n"
+    code += "    textureStore(dst,i.xy,i.z,vec4f(sum/f32(count*count),1));\n}\n"
+    code += "@compute @workgroup_size(8,8) fn shrink(@builtin(global_invocation_id) i:vec3u) \x7b\n"
+    code += "    let size = textureDimensions(dst);\n"
+    code += "    if any(i.xy>=size) \x7b return; }\n"
+    code += "    var sum = vec4f(0); var total = 0.;\n"
+    code += "    for (var j=0u; j<4u; j++) \x7b\n"
+    code += "        let p = 2u*i.xy+vec2u(j&1u,j>>1u);\n"
+    code += "        let a = (vec2f(p)+0.5)/vec2f(size)-1.;\n"
+    code += "        let r = inverseSqrt(1.+dot(a,a)); let w = r*r*r;\n"
+    code += "        sum += w*textureLoad(src,p,i.z,0); total += w;\n"
+    code += "    }\n"
+    code += "    textureStore(dst,i.xy,i.z,sum/total);\n}\n"
+    code += "fn convolve(i:vec3u, gloss:bool) \x7b\n"
+    code += "    let size = textureDimensions(dst);\n"
+    code += "    if any(i.xy>=size) \x7b return; }\n"
+    code += "    let n = normalize(ray(i.z,(vec2f(i.xy)+0.5)/vec2f(size)));\n"
+    code += "    let z = select(-1.,1.,n.z>=0.); let a = -1./(z+n.z); let b = n.x*n.y*a;\n"
+    code += "    let t = vec3f(1.+z*n.x*n.x*a,z*b,-z*n.x);\n"
+    code += "    let v = vec3f(b,z+n.y*n.y*a,-n.y);\n"
+    code += "    var sum = vec4f(0); var total = 0.;\n"
+    code += "    for (var j=0u; j<arrayLength(&samples); j++) \x7b\n"
+    code += "        let s = samples[j]; let l = t*s.x+v*s.y+n*s.z;\n"
+    code += "        let major = max(abs(l.x),max(abs(l.y),abs(l.z)));\n"
+    code += "        let lod = max(0.,s.w-1.5*log2(major));\n"
+    code += "        let w = select(1.,s.z,gloss);\n"
+    code += "        sum += w*textureSampleLevel(sourceCube,trilinear,l,lod);\n"
+    code += "        total += w;\n"
+    code += "    }\n"
+    code += "    textureStore(dst,i.xy,i.z,sum/max(total,1e-6));\n}\n"
+    code += "@compute @workgroup_size(8,8) fn glossy(@builtin(global_invocation_id) i:vec3u) \x7b convolve(i,true); }\n"
+    code += "@compute @workgroup_size(8,8) fn matte(@builtin(global_invocation_id) i:vec3u) \x7b convolve(i,false); }\n"
+    return code + splitSumShader()
+}
+
+// Integrate the two coefficients of Schlick Fresnel over the visible GGX
+// normal distribution. G2/G1 is bounded even at grazing incidence.
+func splitSumShader() -> str {
+    var code = ""
+    code += "@compute @workgroup_size(8,8) fn splitSum(@builtin(global_invocation_id) i:vec3u) \x7b\n"
+    code += "    let uv = (vec2f(i.xy)+0.5)/vec2f(textureDimensions(weights));\n"
+    code += "    let nv = uv.x; let alpha = uv.y*uv.y; let a2 = alpha*alpha;\n"
+    code += "    let eye = vec3f(sqrt(1.-nv*nv),0.,nv);\n"
+    code += "    let v = normalize(vec3f(alpha*eye.x,0.,nv));\n"
+    code += "    let sv = sqrt(nv*nv*(1.-a2)+a2);\n"
+    code += "    var ab = vec2f(0);\n"
+    code += "    for (var j=0u; j<256u; j++) \x7b\n"
+    code += "        let phi = f32(reverseBits(j))*1.462918079e-9;\n"
+    code += "        let r = sqrt((f32(j)+0.5)/256.);\n"
+    code += "        let x = cos(phi)*r;\n"
+    code += "        let y = mix(sqrt(max(0.,1.-x*x)),sin(phi)*r,0.5+0.5*v.z);\n"
+    code += "        let normal = vec3f(-v.z*y,x,v.x*y)+v*sqrt(max(0.,1.-x*x-y*y));\n"
+    code += "        let h = normalize(vec3f(alpha*normal.xy,max(0.,normal.z)));\n"
+    code += "        let vh = saturate(dot(eye,h)); let nl = 2.*vh*h.z-nv;\n"
+    code += "        if nl>0. \x7b\n"
+    code += "            let sl = sqrt(nl*nl*(1.-a2)+a2);\n"
+    code += "            let vis = nl*(nv+sv)/(nl*sv+nv*sl);\n"
+    code += "            let f = 1.-vh; let tail = f*f*f*f*f;\n"
+    code += "            ab += vec2f(1.-tail,tail)*vis;\n"
+    code += "        }\n    }\n"
+    code += "    textureStore(weights,i.xy,vec4f(ab/256.,0,1));\n}\n"
+    return code
+}
+
+// A probe stores premultiplied radiance. A filtered texel with partial
+// coverage admits the corresponding fraction of the distant sky.
+func indirectShader(s: browser.Value) -> str {
+    var code = "@group(0) @binding(25) var lightWeights: texture_2d<f32>;\n"
+    code += "@group(0) @binding(26) var lightSampler: sampler;\n"
+    if s.panorama {
+        code += "@group(0) @binding(23) var skyGloss: texture_cube<f32>;\n"
+        code += "@group(0) @binding(24) var skyMatte: texture_cube<f32>;\n"
+        if s.panorama.sun {
+            code += "struct SolarDisc \x7b axis:vec4f, color:vec4f }\n"
+            code += "@group(0) @binding(28) var<uniform> solar:SolarDisc;\n"
+            code += "fn sunDisc(ray:vec3f,footprint:f32) -> vec3f \x7b\n"
+            code += "    let d = unit3(ray); let r = solar.axis.w;\n"
+            code += "    let a = distance(d,solar.axis.xyz);\n"
+            code += "    let w = max(footprint,1e-6);\n"
+            code += "    let coverage = (1.-smoothstep(r-w,r+w,a))*smoothstep(-w,w,d.y);\n"
+            code += "    let limb = 0.4+0.6*sqrt(saturate(1.-a*a/(r*r)));\n"
+            code += "    return solar.color.xyz*(coverage*limb);\n}\n"
+        }
+        code += skyShader(s)
+    }
+    code += "fn lightSpecular(dir:vec3f, pos:vec3f, rough:f32) -> vec3f \x7b\n"
+    if s.panorama {
+        code += "    let lod = rough*f32(textureNumLevels(skyGloss)-1u);\n"
+        code += "    var value = textureSampleLevel(skyGloss,lightSampler,dir,lod).rgb;\n"
+        if s.panorama.sun {
+            code += "    if lod<1. \x7b value += sunDisc(dir,0.05*solar.axis.w)*(1.-lod); }\n"
+        }
+    } else {
+        code += "    var value = mix(env.ground.rgb,env.sky.rgb,saturate(0.57*dir.y+0.5));\n"
+    }
+    if s.probe && s.probe.prefilter {
+        code += "    let level = rough*f32(textureNumLevels(radianceCube)-1u);\n"
+        code += "    let ray = lookupDirection(pos,dir);\n"
+        code += "    let local = textureSampleLevel(radianceCube,lightSampler,ray,level);\n"
+        if s.panorama {
+            code += "    value *= 1.-saturate(local.a*volumeBox.eye.w);\n"
+        }
+        code += "    value += local.rgb*volumeBox.eye.w;\n"
+    }
+    code += "    return value;\n}\n"
+    code += "fn lightDiffuse(n:vec3f) -> vec3f \x7b\n"
+    if s.panorama {
+        code += "    var value = textureSampleLevel(skyMatte,lightSampler,n,0.).rgb;\n"
+    } else {
+        code += "    var value = mix(env.ground.rgb,env.sky.rgb,0.5*n.y+0.5);\n"
+    }
+    if s.probe && s.probe.prefilter {
+        code += "    let local = textureSampleLevel(probeMatte,lightSampler,n,0.);\n"
+        code += "    let bounce = volumeBox.eye.w*volumeBox.period.w;\n"
+        if s.panorama {
+            code += "    value *= 1.-saturate(local.a*bounce);\n"
+        }
+        code += "    value += local.rgb*bounce;\n"
+    }
+    code += "    return value;\n}\n"
+    // GGX multiple scattering. Under unit lighting a fully reflective
+    // metal returns unit energy at every roughness. Only the remaining
+    // fraction is available to the diffuse substrate.
+    code += "fn indirect(b:Brdf,pos:vec3f"
+    if s.openPBR {
+        code += ",p:OpenPBR,spread:f32"
+    }
+    code += ") -> vec3f \x7b\n"
+    code += "    let rough = sqrt(sqrt(b.alpha2)); let ray = reflect(-b.eye,b.n);\n"
+    code += "    let ab = textureSampleLevel(lightWeights,lightSampler,vec2f(b.nv,rough),0.).xy;\n"
+    code += "    let single = saturate(b.f0*ab.x+ab.y);\n"
+    code += "    let lost = saturate(1.-ab.x-ab.y); let mean = b.f0+(1.-b.f0)/21.;\n"
+    code += "    let multi = single*mean*lost/max(vec3f(1e-5),1.-mean*lost);\n"
+    code += "    let matte = lightDiffuse(b.n);\n"
+    code += "    var value = lightSpecular(ray,pos,rough)*single+matte*(multi+b.diffuse*saturate(1.-single-multi));\n"
+    if s.openPBR {
+        code += "    if p.coat.w>0. \x7b\n"
+        code += "        let alpha = p.ior.z*p.ior.z;\n"
+        code += "        let coatR = sqrt(sqrt(saturate(alpha*alpha+0.25*spread)));\n"
+        code += "        let weight = textureSampleLevel(lightWeights,lightSampler,vec2f(b.nv,coatR),0.).xy;\n"
+        code += "        let coatF = saturate(p.coat.w*(p.optical.z*weight.x+weight.y));\n"
+        code += "        value = mix(value*opTint(p),lightSpecular(ray,pos,coatR),coatF);\n"
+        code += "    }\n"
+        code += "    if p.fuzz.w>0. \x7b\n"
+        code += "        value = mix(value,matte*p.fuzz.xyz,saturate(p.fuzz.w*opFiber(b.nv,p.veil.y).x));\n"
+        code += "    }\n"
+    }
+    code += "    return value;\n}\n"
+    return code
+}
+
+// Draw only uncovered samples at the far plane in the existing bundle.
+// Project the direction at infinity into the previous camera for motion.
+func skyShader(s: browser.Value) -> str {
+    var code = "struct SkyVertex \x7b @builtin(position) clip:vec4f, @location(0) ray:vec3f }\n"
+    code += "fn skyColor(ray:vec3f) -> vec3f \x7b\n"
+    code += "    let c = textureSampleLevel(skyGloss,lightSampler,ray,0.).rgb;\n"
+    if s.panorama.sun {
+        code += "    return c+sunDisc(ray,0.4*length(fwidth(normalize(ray))));\n}\n"
+    } else {
+        code += "    return c;\n}\n"
+    }
+    code += "fn skyRay(xy:vec2f) -> vec3f \x7b\n"
+    code += "    let p = transpose(f.projection);\n"
+    code += "    let d = -cross((p[0]-xy.x*p[3]).xyz,(p[1]-xy.y*p[3]).xyz);\n"
+    code += "    return transpose(mat3x3f(f.view[0].xyz,f.view[1].xyz,f.view[2].xyz))*d;\n}\n"
+    code += "fn skyCorner(i:u32) -> vec2f \x7b return vec2f(vec2u(i&2u,(i<<1u)&2u))*2.-1.; }\n"
+    if s.panorama.show {
+        code += "@vertex fn skyVertex(@builtin(vertex_index) i:u32) -> SkyVertex \x7b\n"
+        code += "    let xy = skyCorner(i);\n"
+        if s.temporal {
+            code += "    let jitter = history.sample.xy*history.size.zw*vec2f(2,-2);\n"
+            code += "    return SkyVertex(vec4f(xy,1,1),skyRay(xy-jitter));\n}\n"
+            code += "@fragment fn seeSky(v:SkyVertex) -> Tracked \x7b\n"
+            code += "    let c = vec4f(skyColor(v.ray),1);\n"
+            code += "    let old = history.projection*history.view*vec4f(v.ray,0.);\n"
+            code += "    var motion = vec4f(0,0,-1,60000);\n"
+            code += "    if old.w>1e-6 && history.sample.z>0. \x7b\n"
+            code += "        let pixel = (old.xy/old.w*vec2f(0.5,-0.5)+0.5)*history.size.xy;\n"
+            code += "        let delta = pixel-(v.clip.xy-history.sample.xy);\n"
+            code += "        motion = vec4f(clamp(delta,vec2f(-65504),vec2f(65504)),60000,60000);\n    }\n"
+            code += "    return Tracked(c,motion);\n}\n"
+        } else {
+            code += "    return SkyVertex(vec4f(xy,1,1),skyRay(xy));\n}\n"
+            code += "@fragment fn seeSky(v:SkyVertex) -> @location(0) vec4f \x7b\n"
+            code += "    let c = skyColor(v.ray);\n"
+            if s.hdr {
+                code += "    return vec4f(c,1);\n}\n"
+            } else {
+                code += "    return vec4f(sqrt(c/(1.+c)),1);\n}\n"
+            }
+        }
+    }
+    if s.mirror {
+        code += "@vertex fn mirrorSky(@builtin(vertex_index) i:u32) -> SkyVertex \x7b\n"
+        code += "    let xy = skyCorner(i);\n"
+        code += "    return SkyVertex(vec4f(xy,1,1),skyRay(xy)*vec3f(1,-1,1));\n}\n"
+        code += "@fragment fn skyReflection(v:SkyVertex) -> @location(0) vec4f \x7b\n"
+        code += "    let c = skyColor(v.ray);\n"
+        if s.hdr {
+            code += "    return vec4f(c,1);\n}\n"
+        } else {
+            code += "    return vec4f(c/(1.+c),1);\n}\n"
+        }
+    }
+    return code
+}
+
+func skyPipeline(s: browser.Value, module: browser.Value, format: str, reflected: bool) -> browser.Value {
+    let targets = [browser.Object.{ format: format }]
+    let inputs = [buf(0, s.frame), entry(23, s.panorama.specular), entry(26, s.lightFilter.sampler)]
+    if s.panorama.sun {
+        inputs.push(buf(28, s.panorama.sun))
+    }
+    let vertex = browser.Object.{ module: module, entryPoint: "skyVertex" }
+    let fragment = browser.Object.{ module: module, entryPoint: "seeSky", targets: targets }
+    if reflected {
+        vertex.entryPoint = "mirrorSky"
+        fragment.entryPoint = "skyReflection"
+    } else if s.temporal {
+        targets.push(browser.Object.{ format: "rgba16float" })
+        inputs.push(buf(20, s.temporal.uniform))
+    }
+    let far = browser.Object.{ format: "depth24plus", depthCompare: "equal", depthWriteEnabled: false }
+    let pipe = s.device.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, fragment: fragment, depthStencil: far })
+    return browser.Object.{ pipe: pipe, group: bind(s, pipe, inputs) }
+}
+
+func drawSky(record: browser.Value, sky: browser.Value) {
+    record.setPipeline(sky.pipe)
+    record.setBindGroup(0, sky.group)
+    record.draw(3)
 }
