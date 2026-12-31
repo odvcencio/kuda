@@ -1542,9 +1542,50 @@ func browserStandard() uses /proc:exec, /fs:rw, /io/stdout:wo {
         import std.scene
         import std.camera as cam
         import std.render
+        // Exercise the copy layout with two meshes and no hardware dependency.
+        func Snapshots() -> bool {
+            let env = browser.Global()
+            env.GPUBufferUsage = browser.Object.{ COPY_DST: 1, MAP_READ: 2 }
+            env.GPUMapMode = browser.Object.{ READ: 1 }
+            let dev = browser.Object.{ limits: browser.Object.{ maxBufferSize: 4096 } }
+            let enc = browser.Object.{ finish: || true }
+            var freed = 0
+            dev.queue = browser.Object.{ submit: |work: browser.Value| true }
+            dev.createCommandEncoder = || enc
+            dev.createBuffer = |opts: browser.Value| {
+                let b = browser.Object.{ data: browser.New(env.Float32Array, opts.size / 4) }
+                b.mapAsync = |mode: f64| env.Promise.resolve()
+                b.getMappedRange = || b.data.buffer
+                b.unmap = || b.data.fill(0)
+                b.destroy = || {
+                    freed += 1
+                }
+                return b
+            }
+            enc.copyBufferToBuffer = |a: browser.Value, off: f64, b: browser.Value, dst: f64, n: f64| {
+                b.data.set(a.subarray(off / 4, (off + n) / 4), dst / 4)
+            }
+            let state = browser.Object.{ drawn: true, device: dev, joints: 1, poses: browser.New(env.Float32Array, 16), lightCount: 1, lights: browser.New(env.Float32Array, 8), streams: browser.New(env.Map) }
+            state.poses[15] = 1
+            state.lights[7] = 7
+            let first = browser.Object.{  }
+            let other = browser.Object.{  }
+            for item in [first, other] {
+                let vertices = browser.New(env.Float32Array, 8)
+                vertices[0] = if item == first { 1 } else { 2 }
+                state.streams.set(item, browser.Object.{ elements: 8, extent: [2, 1, 1], vertices: vertices })
+            }
+            let copy = browser.Await(gpu.snapshot(state))
+            state.streams.get(other).vertices[0] = 3
+            let rejected = browser.Await(browser.TryAsync(|unused: browser.Value| {
+                browser.Await(gpu.snapshot(state))
+                return false
+            }, |error: browser.Value| error.message == "invalid vertex or motion extent exceeded"))
+            return rejected && freed == 2 && copy.poses.length == 16 && copy.poses[15] == 1 && copy.lights.length == 8 && copy.lights[7] == 7 && copy.streams.size == 2 && copy.streams.get(first)[0] == 1 && copy.streams.get(other)[0] == 2
+        }
         @export("demo")
         func Demo() -> browser.Value {
-            return browser.Object.{ world: scene.create(null), layout: gpu.meshLayout, camera: cam.createCamera, kernel: render.GpuSceneKernelWgsl(), update: gpu.updateVertices, buffer: gpu.vertexBuffer, source: @embed_bytes("rig"), raw: @embed_bytes("raw") }
+            return browser.Object.{ world: scene.create(null), layout: gpu.meshLayout, camera: cam.createCamera, kernel: render.GpuSceneKernelWgsl(), update: gpu.updateVertices, buffer: gpu.vertexBuffer, snapshots: Snapshots, source: @embed_bytes("rig"), raw: @embed_bytes("raw") }
         }
         """
     save("standard.kd", source)
@@ -1568,6 +1609,8 @@ func browserStandard() uses /proc:exec, /fs:rw, /io/stdout:wo {
     if shell("command -v node") == 0 {
         let js = "node --input-type=module -e 'for (const file of [\"./std.mjs\", \"./std-min.mjs\"]) {const m=await import(file); const o=m.demo(); if(Object.keys(m).join()!==\"demo\" || o.world.objects.length!==0 || o.layout().arrayStride!==32 || !o.kernel.includes(\"valid_lens_component\") || typeof o.update!==\"function\" || typeof o.buffer!==\"function\" || typeof o.camera!==\"function\" || !(o.raw instanceof Uint8Array) || o.raw.join()!==\"255,0,128,60\" || !WebAssembly.validate(o.source)) process.exit(1)}'"
         expect("execute browser standard callbacks and preserve arbitrary binary data", shell(js), 0, "")
+        let snapshot = "node --input-type=module -e 'for (const file of [\"./std.mjs\", \"./std-min.mjs\"]) {const m=await import(file); if(!await m.demo().snapshots())process.exit(1)}'"
+        expect("browser snapshots preserve dynamic streams and reject invalid GPU positions", shell(snapshot), 0, "")
         let rig = "node --input-type=module -e 'globalThis.fetch=()=>{throw Error(\"unexpected fetch\")}; for (const file of [\"./std.mjs\", \"./std-min.mjs\"]) {const make=(await import(file)).demo().camera; const a=await make({eye:[0,0,4]}); const b=await make({eye:[0,0,6]}); if (a.distance!==4 || b.distance!==6 || a.matrix.length!==34 || a.rig===b.rig || a.rig.CameraValue(32)!==4) process.exit(1); const c=await make({source:b.rig,eye:[0,0,8]}); if(c.distance!==8 || c.rig!==b.rig) process.exit(1)}'"
         expect("camera compiles offline, isolates instances and accepts explicit exports", shell(rig), 0, "")
         if fs.exists("stdlib/browser/rig.kd") {
