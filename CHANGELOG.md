@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The amd64 optimizer packs four adjacent `f32` assignments with a shared operand and builds visibility masks from four or eight comparisons. AVX2 builds can gather eight masked `f32` lanes with signed 32-bit indices. The [kernel benchmarks](bench/kernels/README.md) cover rendering, physics, audio, byte processing and quantized scoring.
+- [Scene3d](bench/scene3d/RESULTS.md) now refits the first level of the tree in each culling batch and compacts visible IDs in lane order. The `std.sci` four-bit packer, unpacker and lookup-table scorer process two codes per byte.
+
 ## [0.24.2] - 2026-12-30
 
 ### Fixed

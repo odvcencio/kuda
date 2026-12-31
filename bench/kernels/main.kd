@@ -1,0 +1,184 @@
+pkg main
+
+import std.sci
+
+// The working set fits in cache. Time one kind of work per sample.
+// Each repetition visits every group. Checksums sample different lanes.
+const (
+    Groups: usize = 512
+    Size: usize = Groups * 8
+    Repeats: usize = 64
+    Samples: usize = 21
+)
+
+var x: [Groups][8]f32
+
+var y: [Groups][8]f32
+
+var z: [Groups][8]f32
+
+var out: [Groups][8]f32
+
+var codes: [Size]u8
+
+var packed: [Size / 2]u8
+
+var lut: [Size * 16]f32
+
+var digits: [Size]u8
+
+var runs: [Size]u8
+
+var encoded: [Size * 2]u8
+
+var bins: [256]u16
+
+var indices: [Size]i32
+
+func initData() {
+    for i in 0..Size {
+        x[i >> 3][i & 7] = ((i * 13) & 255) as f32
+        y[i >> 3][i & 7] = ((i * 31) & 127) as f32
+        z[i >> 3][i & 7] = ((i * 7) & 63) as f32
+        codes[i] = ((i * 73 + (i >> 3)) & 255) as u8
+        runs[i] = ((i / 13) & 255) as u8
+        indices[i] = ((i * 199) & 4095) as i32
+        digits[i] = 48 + codes[i] % 10
+    }
+    for i in 0..lut.len {
+        lut[i] = ((i * 17) & 127) as f32
+    }
+    assert(sci.Pack4bit(codes, packed) == packed.len)
+}
+
+// A row of an affine transform, one point per lane.
+func transform(t: usize) -> u64 {
+    let bias = t as f32
+    for g in 0..Groups {
+        for i in 0..8 {
+            out[g][i] = (x[g][i] * 0.5f32 + y[g][i] * 0.25f32) + (z[g][i] * 2.0f32 + bias)
+        }
+    }
+    return math.f32_bits(out[t][t & 7]) as u64
+}
+
+// One damped spring step from the same initial state.
+func spring(t: usize) -> u64 {
+    for g in 0..Groups {
+        for i in 0..8 {
+            let a = (z[g][i] - x[g][i]) * 4.0f32 - y[g][i] * 0.5f32
+            out[g][i] = x[g][i] + (y[g][i] + a * 0.125f32) * 0.125f32
+        }
+    }
+    return math.f32_bits(out[t][t & 7]) as u64
+}
+
+func mix(t: usize) -> u64 {
+    let gain = (t as f32) / 64.0f32
+    for g in 0..Groups {
+        for i in 0..8 {
+            out[g][i] = x[g][i] * gain + y[g][i] * (1.0f32 - gain)
+        }
+    }
+    return math.f32_bits(out[t][t & 7]) as u64
+}
+
+func compress() -> u64 {
+    var n: usize
+    var i: usize
+    while i < runs.len {
+        let first = i
+        let v = runs[i]
+        i += 1
+        while i < runs.len && runs[i] == v && i - first < 255 {
+            i += 1
+        }
+        encoded[n] = (i - first) as u8
+        encoded[n + 1] = v
+        n += 2
+    }
+    return n as u64
+}
+
+// Parse fixed-width, prevalidated decimal fields.
+func parse() -> u64 {
+    var total: u64
+    for g in 0..Groups {
+        var value: u32
+        for i in 0..8 {
+            value = value * 10 + ((digits[g * 8 + i] - 48) as u32)
+        }
+        total += value as u64
+    }
+    return total
+}
+
+func histogram(t: usize) -> u64 {
+    for i in 0..bins.len {
+        bins[i] = 0
+    }
+    for i in 0..codes.len {
+        bins[codes[i]] += 1
+    }
+    return bins[t] as u64
+}
+
+// Indexed attribute reads with two inactive lanes in each batch.
+func attributes() -> u64 {
+    let active: Mask<8> = simd.make(true, false, true, true, true, false, true, true)
+    let fallback: Vec<f32, 8> = simd.splat(0.0f32)
+    var total: f32
+    for g in 0..Groups {
+        let idx: Vec<i32, 8> = simd.load(indices, g * 8)
+        let values = simd.gather(lut, idx, active, fallback)
+        total += simd.reduce_add(values)
+    }
+    return total as u64
+}
+
+func kernel(k: usize, t: usize) -> u64 {
+    return match k {
+        0 => transform(t),
+        1 => spring(t),
+        2 => mix(t),
+        3 => compress(),
+        4 => parse(),
+        5 => histogram(t),
+        6 => sci.Pack4bit(codes, packed) as u64,
+        7 => math.f32_bits(sci.AdcScoreLut4bit(packed, lut, Size - (t & 1))) as u64,
+        _ => attributes(),
+    }
+}
+
+func batch(k: usize) -> u64 {
+    var sum: u64
+    for t in 0..Repeats {
+        sum += kernel(k, t)
+    }
+    return sum
+}
+
+func main() uses /clock:ro, /io/stdout:wo {
+    let names: [9]str = ["transform", "spring", "mix", "rle", "decimal", "histogram", "pack4", "adc4", "attributes"]
+    // Frozen from the scalar build. A faster run with different answers fails.
+    let expected: [9]u64 = [71152107520, 69574440960, 69299286016, 40448, 1621333317120, 1024, 131072, 77837717504, 12386304]
+    initData()
+    for k in 0..names.len {
+        let want = expected[k]
+        assert(batch(k) == want)
+        var times: [Samples]u64
+        for i in 0..Samples {
+            let start = clock.mono_ns()
+            let actual = batch(k)
+            let elapsed = clock.mono_ns() - start
+            assert(actual == want)
+            var j = i
+            while j > 0 && elapsed < times[j - 1] {
+                times[j] = times[j - 1]
+                j -= 1
+            }
+            times[j] = elapsed
+        }
+        println("{} {} {}", names[k], times[Samples / 2], want)
+    }
+}

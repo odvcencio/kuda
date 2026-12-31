@@ -38,6 +38,28 @@ On both amd64 and arm64, loop-invariant `MAddr` address calculations are hoisted
 
 The second command **runs your program** once on Linux with `README.md` as its argument, then rebuilds it using the measured counts. Choose a representative input that is safe to run. The training program can write files or perform other operations just as it would when run by hand. See [how to use measured counts](../kudac/standalone/README.md#use-measured-counts).
 
+### Build a visibility mask
+
+Each set bit identifies a lane with a nonnegative margin. On amd64, `-O2` can emit one packed comparison and a mask extraction for four lanes, or for eight lanes with AVX2. Generic amd64 builds combine two four-lane masks for eight inputs.
+
+```kuda
+var margin: [8]f32
+
+func visible() -> u32 {
+    var mask: u32
+    for i in 0..8 {
+        mask |= ((margin[i] >= 0.0f32) as u32) << i
+    }
+    return mask
+}
+```
+
+Both signed zeros pass the test. NaNs fail it. The optimizer requires a zero initial mask, consecutive inputs and no other work in the loop.
+
+For indexed reads, `simd.gather` can use AVX2 with an `f32` source, `Vec<i32, 8>` indices, a `Mask<8>` and a `Vec<f32, 8>` fallback. An active index outside the source traps. Inactive lanes keep their fallback values even if the source is empty. Floating-point `simd.reduce_add` and `simd.reduce_mul` keep the original lane order.
+
+The amd64 optimizer can also pack four consecutive scalar assignments such as `dst[0] = src[0] * scale` through `dst[3] = src[3] * scale`. Each assignment must use the same operation and right operand. The source and destination ranges must be provably disjoint. This straight-line optimization does not increment the loop count in `--facts`.
+
 ### Pack float streams into records
 
 This loop writes three coordinates and a homogeneous coordinate for each point.

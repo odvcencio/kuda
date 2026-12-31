@@ -126,6 +126,9 @@ func mirAllocate() {
     }
     mirDescribe()
     mirNumberUses()
+    if !arm64 && vectors && proofs && cpuAvx2 && !mirHalted {
+        mirScheduleRightLoads()
+    }
     mirIntervals()
     mirScan()
 }
@@ -583,6 +586,56 @@ func mirFpHinted(x: usize) -> usize {
     return 0
 }
 
+func mirEightLaneCandidate(b: usize) -> bool {
+    let end = blocks[b].last
+    let test = insts[end].prev
+    return insts[blocks[b].first].op == MPhi && insts[end].op == MBranch && insts[test].op == MCmp && insts[test].s == CmpUlt && mirIs(insts[test].b, 8)
+}
+
+// Shorten the lifetime of a single-use right operand before linear scan.
+// Cross only independent f32 arithmetic and loads, never a check or write.
+func mirScheduleRightLoads() {
+    for k in 0..placed {
+        let b = mirOrder[k]
+        if !mirEightLaneCandidate(b) {
+            continue
+        }
+        var i = blocks[b].first
+        while i != 0 {
+            let op = insts[i].op
+            let x = insts[i].b
+            if insts[i].ty == F32 && (op == MAdd || op == MSub || op == MMul || op == MDiv) && insts[x].op == MLoad && insts[x].block == b && insts[x].b != 0 && mirUseCount[x] == 1 && insts[x].next != i {
+                var p = insts[i].prev
+                for distance in 0..8 {
+                    let prev = insts[p].op
+                    if insts[p].ty != F32 || (prev != MLoad && prev != MAdd && prev != MSub && prev != MMul && prev != MDiv) {
+                        break
+                    }
+                    p = insts[p].prev
+                    if p == x {
+                        mirPutBefore(x, b, i)
+                        break
+                    }
+                }
+            }
+            i = insts[i].next
+        }
+    }
+}
+
+// Prefer to spill a load that an eight-lane operation can read directly.
+// If another constraint prevents packing, the scalar spill slot still works.
+func mirFpLess(x: usize, y: usize) -> bool {
+    if !arm64 && cpuAvx2 && vectors && proofs && insts[x].block == insts[y].block && mirEightLaneCandidate(insts[x].block) {
+        let a = mirPackedRight(x)
+        let b = mirPackedRight(y)
+        if a != b {
+            return a
+        }
+    }
+    return mirLess(x, y)
+}
+
 // Allocate caller-saved FP registers (xmm3..xmm15 / v3..v7,v16..v23).
 // Values live across a call spill to a slot; vector ops only use scratch 0..2.
 func mirFpPick(x: usize) -> bool {
@@ -609,11 +662,11 @@ func mirFpPick(x: usize) -> bool {
         if y == 0 || mirDeath[y] <= mirBirth[x] || mirFpReg[y] as usize != r + 1 {
             continue
         }
-        if worst == 0 || mirLess(y, mirFpOwner[worst - 1]) {
+        if worst == 0 || mirFpLess(y, mirFpOwner[worst - 1]) {
             worst = r + 1
         }
     }
-    if worst == 0 || !mirLess(mirFpOwner[worst - 1], x) {
+    if worst == 0 || !mirFpLess(mirFpOwner[worst - 1], x) {
         return false
     }
     mirFpReg[mirFpOwner[worst - 1]] = 0
