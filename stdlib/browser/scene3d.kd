@@ -863,6 +863,9 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
     require(s.pbr || s.banks == 1, "extended lights require material maps")
     let side = config.textureSide
     require(env.Number.isInteger(side) && side > 0 && side <= device.limits.maxTextureDimension2D && env.Number.isInteger(config.layers) && config.layers > 0 && config.layers <= device.limits.maxTextureArrayLayers && config.pixels.byteLength == side * side * config.layers * 4, "invalid RGBA texture array")
+    if (config.interiors ?? null) != null {
+        s.interiors = windowLayers(config)
+    }
     var packed = null
     if (config.openPBR ?? null) != null {
         require(s.pbr && env.Array.isArray(config.openPBR) && config.openPBR.length == config.layers, "expected one OpenPBR entry per material map")
@@ -1448,6 +1451,80 @@ func heightAirShader() -> str {
     return code
 }
 
+// Room coordinates come from the front material's UVs. Each occupied
+// cell looks into the corresponding tile on a separate atlas layer.
+func windowLayers(config: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let items = config.interiors
+    require(env.Array.isArray(items) && items.length <= config.layers, "expected an array of interior maps")
+    if items.length == 0 {
+        return null
+    }
+    let seen = browser.New(env.Set)
+    let rooms = []
+    for item in items {
+        require(item && browser.Type(item) == "object", "expected interior map settings")
+        for layer in [item.front, item.back] {
+            require(env.Number.isInteger(layer) && layer >= 0 && layer < config.layers, "invalid interior map layer")
+        }
+        require(item.front != item.back && !seen.has(item.front), "expected distinct window layers")
+        seen.add(item.front)
+        let cols = item.columns ?? 1
+        let rows = item.rows ?? 1
+        for cells in [cols, rows] {
+            require(env.Number.isInteger(cells) && cells >= 1 && cells * 4 <= config.textureSide && config.textureSide % cells == 0, "expected whole room tiles at least four texels wide")
+        }
+        let depth = setting(item.depth, 0.000001, 1000000)
+        rooms.push([item.front, cols, rows, depth, item.back])
+    }
+    return rooms
+}
+
+// Parameterize the five walls with one square. The back wall takes
+// the central half. The four surrounding trapezoids meet the opening.
+// Keep derivatives in uniform control flow even on a window silhouette.
+func windowShader(layers: browser.Value) -> str {
+    let env = browser.Global()
+    var code = ""
+    code += "fn roomParams(index:u32) -> vec4f \x7b\n"
+    code += "    switch index \x7b\n"
+    for p in layers {
+        code += "        case " + env.String(p[0]) + "u: \x7b return vec4f(" + p.slice(1).join(",") + "); }\n"
+    }
+    code += "        default: \x7b return vec4f(0); }\n    }\n}\n"
+    code += "fn facade(v:Varying,eye:vec3f) -> vec4f \x7b\n"
+    code += "    let face=textureSample(atlas,repeatUV,v.uv,i32(v.mat.x));\n"
+    code += "    let p=roomParams(u32(v.mat.x));\n"
+    code += "    let px=dpdx(v.pos); let py=dpdy(v.pos);\n"
+    code += "    let ux=dpdx(v.uv); let uy=dpdy(v.uv);\n"
+    code += "    let footprint=max(abs(ux),abs(uy))*p.xy;\n"
+    code += "    let coverage=(1.-face.a)*(1.-smoothstep(.15,.52,max(footprint.x,footprint.y)));\n"
+    code += "    if (p.z<=0. || coverage<=0.) \x7b return face; }\n"
+    // Convert physical depth into UV travel. This reciprocal basis
+    // handles rotated, mirrored and nonuniformly scaled geometry.
+    code += "    let perpendicular=cross(px,py);\n"
+    code += "    let ray=v.pos-eye;\n"
+    code += "    let denom=abs(dot(perpendicular,ray));\n"
+    code += "    if (denom<=1e-20) \x7b return face; }\n"
+    code += "    let n=normalize(perpendicular);\n"
+    code += "    let stepUV=(ux*dot(cross(py,n),ray)+uy*dot(cross(n,px),ray))*(p.z/denom);\n"
+    code += "    let shift=stepUV*p.xy;\n"
+    code += "    let tile=v.uv*p.xy; let origin=fract(tile);\n"
+    code += "    let gap=select(origin,1.-origin,shift>=vec2f(0));\n"
+    code += "    let limit=select(vec2f(1),gap/max(abs(shift),vec2f(1e-8)),abs(shift)>vec2f(1e-8));\n"
+    code += "    let t=min(1.,min(limit.x,limit.y));\n"
+    code += "    let hit=(origin+t*shift-.5)*(1.-.5*t)+.5;\n"
+    // The fade above returns very small windows to their baked front.
+    // Inset the room sample to keep adjacent rooms out of its filter.
+    code += "    let texel=p.xy/vec2f(textureDimensions(atlas));\n"
+    code += "    let pad=min(vec2f(.49),max(.5*texel,.75*footprint));\n"
+    code += "    let uv=(floor(tile)+clamp(hit,pad,1.-pad))/p.xy;\n"
+    code += "    let room=textureSampleGrad(atlas,repeatUV,uv,i32(p.w),ux*.65,uy*.65);\n"
+    code += "    return vec4f(mix(face.rgb,room.rgb,coverage),face.a);\n"
+    code += "}\n"
+    return code
+}
+
 func lighting(s: browser.Value) -> str {
     let pbr = s.pbr
     let layers = s.openPBR
@@ -1490,6 +1567,9 @@ func lighting(s: browser.Value) -> str {
     code += "    @location(3) @interpolate(flat) tint: vec4f,\n"
     code += "    @location(4) @interpolate(flat) mat: vec2f,\n"
     code += "}\n"
+    if s.interiors {
+        code += windowShader(s.interiors)
+    }
     if s.spots {
         code += spotLighting(s, false)
     }
@@ -1509,7 +1589,11 @@ func lighting(s: browser.Value) -> str {
     code += "@fragment fn prime() " + open + " }\n"
     code += "@fragment fn shade(v: Varying) -> @location(0) vec4f " + open + " return surfaceLight(v); }\n"
     code += "fn surfaceLight(v: Varying) -> vec4f " + open + "\n"
-    code += "    let texel = textureSample(atlas,repeatUV,v.uv,i32(v.mat.x));\n"
+    if s.interiors {
+        code += "    let texel = facade(v,f.eye.xyz);\n"
+    } else {
+        code += "    let texel = textureSample(atlas,repeatUV,v.uv,i32(v.mat.x));\n"
+    }
     if !layers {
         code += "    let albedo = texel.rgb * v.tint.rgb;\n"
     }
@@ -1866,11 +1950,15 @@ func waterShader() -> str {
 
 // Secondary views see the same base color and emissive layers. Keep
 // reflections nonrecursive even when a probe looks into a mirror.
-func secondaryColor(s: browser.Value) -> str {
-    if !s.openPBR {
-        return "    let albedo = textureSample(atlas,repeatUV,v.uv,i32(v.mat.x)).rgb*v.tint.rgb;\n    let glow = albedo*v.mat.y;\n"
+func secondaryColor(s: browser.Value, eye: str) -> str {
+    var sample = "textureSample(atlas,repeatUV,v.uv,i32(v.mat.x))"
+    if s.interiors {
+        sample = "facade(v," + eye + ")"
     }
-    var code = "    let texel = textureSample(atlas,repeatUV,v.uv,i32(v.mat.x));\n"
+    if !s.openPBR {
+        return "    let albedo = " + sample + ".rgb*v.tint.rgb;\n    let glow = albedo*v.mat.y;\n"
+    }
+    var code = "    let texel = " + sample + ";\n"
     code += "    let p = opMaterial(u32(v.mat.x),texel.rgb,1.,0.);\n"
     code += "    let base = saturate(p.base.xyz*v.tint.rgb);\n"
     code += "    let albedo = base*p.base.w;\n"
@@ -1895,7 +1983,7 @@ func reflections(s: browser.Value) -> str {
     // A lower-resolution image of the environment. Keep the emissive
     // component and diffuse tint, without recursively evaluating reflections.
     code += "@fragment fn reflectedColor(v: Varying) -> @location(0) vec4f " + open + "\n"
-    code += secondaryColor(s)
+    code += secondaryColor(s, "vec3f(f.eye.x,2.*planeY-f.eye.y,f.eye.z)")
     code += "    if (v.pos.y <= planeY+0.0005) " + open + " discard; }\n"
     if s.panorama {
         code += "    let n = unit3(v.normal);\n"
@@ -3300,7 +3388,7 @@ func reflectionProbe(s: browser.Value) -> str {
     code += "    return o;\n"
     code += "}\n"
     code += "@fragment fn captureFragment(v:Varying) -> @location(0) vec4f " + open + "\n"
-    code += secondaryColor(s)
+    code += secondaryColor(s, "capture.eye.xyz")
     code += "    let n = unit3(v.normal);\n"
     if s.panorama {
         code += "    var energy = textureSampleLevel(skyMatte,lightSampler,n,0.).rgb;\n"

@@ -109,6 +109,33 @@ triangle.position[2] = 0.4
 
 Add objects, materials and lights before showing the scene. `scene.show(world)` returns a promise for the ready scene or `null` after an error. Assign `world.onError` to handle errors yourself. Otherwise Kuda shows a message on the page. Call `scene.destroy(world)` when removing the scene. It releases GPU resources and event handlers, and preserves a caller-supplied canvas or device.
 
+## Give windows a sense of depth
+
+Show a room behind a pane as the camera moves along a building. Set `textureSide` to 64 on the scene and give the front of the building two 64 × 64 RGBA8 maps. In this example a dark frame surrounds a warm room.
+
+```kuda
+let pane = browser.New(browser.Global().Uint8Array, 64 * 64 * 4)
+let room = browser.New(browser.Global().Uint8Array, pane.length)
+for y in 0..64 {
+    for x in 0..64 {
+        let p = 4 * (y * 64 + x)
+        let frame = x < 4 || x >= 60 || y < 4 || y >= 60
+        pane.set([55, 77, 93, if frame { 255 } else { 25 }], p)
+        let rear = x >= 16 && x < 48 && y >= 16 && y < 48
+        room.set(if rear { [242, 180, 102, 255] } else { [139, 97, 69, 255] }, p)
+    }
+}
+let interior = browser.Object.{ pixels: room, depth: 2 }
+let glass = browser.Object.{ color: "#ffffff", pixels: pane, interior: interior, emission: 0.6 }
+scene.box(world, [0, 2, 0], [4, 3, 0.1], glass)
+```
+
+- In the front map, alpha 255 keeps the frame fixed. Alpha 0 reveals the room. Paint a faint tint between them for glass or use a higher alpha for blinds.
+- In the room map, the central half of each axis covers the back wall. Four trapezoids extend from its corners to the tile corners for the ceiling, side walls and floor. Only RGB matters.
+- Set `interior.depth` in metres. To give each pane its own room, split both maps into the same grid with `interior.columns` and `interior.rows`. Each defaults to 1 and must divide the texture side into whole tiles at least four texels wide and tall.
+
+The renderer projects the view into each room for live views, planar reflections and reflection probes. Very small panes fade to the front map. The surface still casts a solid shadow and traced stills use only the front map. With `std.scene3d`, pass `config.interiors` as an array of objects with `front` and `back` atlas layer indices, `depth`, `columns` and `rows`. Each front layer can appear once.
+
 ## Light a scene with a panorama
 
 Use one sky for the backdrop, the light on painted surfaces and the reflections in polished metal. Point the sun in the same direction in both calls. Try the [reflecting pool](../examples/browser_daylight/main.kd) or see how the [brass camera](../examples/browser_studio/main.kd) uses bright studio panels with a plain backdrop.
