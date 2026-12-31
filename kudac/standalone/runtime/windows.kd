@@ -2154,6 +2154,49 @@ func winCellAttr(list: usize, key: usize, value: usize, size: usize) -> !void {
     }
 }
 
+extern "windows" func GetProcessId(process: usize) -> usize;
+
+// An ordinary child can itself supervise pinned cells. Use the same
+// descriptor and wait tables, with no AppContainer profile or job.
+func proc_start_pipes(bin: str, args: []str, env: []str, cwd: str, stdin_w: &mut i32, stdout_r: &mut i32) -> !i32 {
+    guard env.len == 0 && cwd.len == 0 else {
+        fail 38
+    }
+    var slot: usize
+    while slot < winCells.len && winCells[slot].process != 0 {
+        slot += 1
+    }
+    guard slot < winCells.len else {
+        fail 24
+    }
+    var input: [2]usize
+    var output: [2]usize
+    if (CreatePipe((&input[0]) as usize, (&input[1]) as usize, 0, 65536) as u32) == 0 {
+        fail winError()
+    }
+    defer CloseHandle(input[0])
+    let writer = winCellPipe(input[1])?
+    errdefer fs_close(writer)
+    if (CreatePipe((&output[0]) as usize, (&output[1]) as usize, 0, 65536) as u32) == 0 {
+        fail winError()
+    }
+    defer CloseHandle(output[1])
+    let reader = winCellPipe(output[0])?
+    errdefer fs_close(reader)
+    let process = winStart(bin, args, input[0], output[1], winHandle(2))?
+    let pid = GetProcessId(process) as i32
+    if pid <= 0 {
+        TerminateProcess(process, 137)
+        WaitForSingleObject(process, 0xffffffff)
+        CloseHandle(process)
+        fail 5
+    }
+    winCells[slot] = WinCell.{ process: process, pid: pid }
+    * stdin_w = writer
+    * stdout_r = reader
+    return pid
+}
+
 func proc_cell_spawn_pipes(path: str, name: str, args: []str, flags: usize, mem_bytes: u64, cpu_secs: u64, nofile: u64, shm_fd: i32, ro_paths: []str, rw_paths: []str, stdin_w: &mut i32, stdout_r: &mut i32) -> !i32 {
     guard flags <= 1 && args.len == 0 && ro_paths.len == 0 && rw_paths.len == 0 && shm_fd < 0 && mem_bytes == 0 && cpu_secs == 0 && nofile == 0 else {
         fail 22
@@ -2312,8 +2355,10 @@ func proc_wait_nb(pid: i32, exit_code: &mut i32) -> !bool {
     }
     * exit_code = winStatus(c.process)?
     CloseHandle(c.process)
-    CloseHandle(c.job)
-    DeleteAppContainerProfile((&c.profile[0]) as usize)
+    if c.job != 0 {
+        CloseHandle(c.job)
+        DeleteAppContainerProfile((&c.profile[0]) as usize)
+    }
     winCells[slot] = WinCell.{  }
     return true
 }
@@ -2332,9 +2377,15 @@ func proc_kill(pid: i32, sig: i32) -> !void {
 func proc_cell_kill_wait(pid: i32) -> !void {
     let slot = winCellIndex(pid)?
     let c = winCells[slot]
-    CloseHandle(c.job)
+    if c.job != 0 {
+        CloseHandle(c.job)
+    } else {
+        proc_kill(pid, 9)?
+    }
     WaitForSingleObject(c.process, 0xffffffff)
     CloseHandle(c.process)
-    DeleteAppContainerProfile((&c.profile[0]) as usize)
+    if c.job != 0 {
+        DeleteAppContainerProfile((&c.profile[0]) as usize)
+    }
     winCells[slot] = WinCell.{  }
 }
