@@ -109,6 +109,30 @@ triangle.position[2] = 0.4
 
 Add objects, materials and lights before showing the scene. `scene.show(world)` returns a promise for the ready scene or `null` after an error. Assign `world.onError` to handle errors yourself. Otherwise Kuda shows a message on the page. Call `scene.destroy(world)` when removing the scene. It releases GPU resources and event handlers, and preserves a caller-supplied canvas or device.
 
+## Keep moving edges steady
+
+Enable temporal antialiasing on the HDR film to combine samples across frames. The [kinetic sculpture](../examples/browser_motion/main.kd) uses a short shutter to soften the tips of a spinning wheel. Press Space to jump half a turn and clear the history.
+
+```kuda
+let motion = browser.Object.{ weight: 0.88, spread: 1, shutter: 0.46 }
+let film = browser.Object.{ temporal: motion }
+let world = scene.create(browser.Object.{ film: film })
+```
+
+You can also pass the same `film` to `std.scene3d.createScene3D`. Temporal filtering is off by default. Use `temporal: true` for these defaults or set the fields individually.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `weight` | 0.88 | Maximum fraction of the previous image to keep, from 0 to 0.97. Lower it if lighting changes quickly. |
+| `spread` | 1 | Width of the eight-sample subpixel pattern in pixels, from 0 to 1. Zero disables jitter. |
+| `shutter` | 0 | Exposure as a fraction of the last frame interval, from 0 to 1. For example, 0.5 gives a half-frame exposure. Blur covers at most 32 pixels. |
+
+Import `std.scene3d` and call `scene3d.resetHistory(world.renderer)` before the next draw after a camera cut, a seek or a teleport. For a low-level scene, pass the renderer directly. The next frame starts with a centered sample and no motion blur. Continuous moves need no reset. Resizing creates fresh history.
+
+The renderer tracks the camera and each instance transform. It rejects samples whose depth no longer matches and limits old color to the current neighborhood. Meshes with `motionExtent` can change their vertices between frames, so the renderer skips history and blur for those pixels. A custom `afterOpaque` hook still draws into a single color target. Its pixels use the underlying geometry's motion.
+
+Budget 24 extra bytes per pixel for two HDR history textures and a motion texture, about 84 MiB at 2560 × 1440, plus a copy of the instance transforms. These resources stay on the GPU.
+
 ## Trace a still
 
 Import `std.render` in the same browser module. After the first draw, call `render.capture(world, browser.Object.{ samples: 64, bounces: 3 })` to trace the current pose into the canvas. Wait for the returned promise before starting another capture or destroying the scene. Pause animation and camera input during capture so live frames do not overwrite the still. For a [dynamic mesh](WEB_AND_GFX3D.md#draw-opaque-scene3d-meshes-with-gpu-culling), the tracer reads the vertices, pose and lights from the same GPU snapshot. This leaves the original mesh data untouched.
