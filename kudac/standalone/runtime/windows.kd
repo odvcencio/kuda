@@ -26,6 +26,14 @@ extern "windows" func VirtualAlloc(start: usize, size: usize, how: usize, protec
 
 extern "windows" func VirtualFree(start: usize, size: usize, how: usize) -> usize;
 
+extern "windows" func VirtualProtect(addr: usize, size: usize, newProt: usize, oldProt: usize) -> usize;
+
+extern "windows" func AddVectoredExceptionHandler(first: usize, handler: usize) -> usize;
+
+extern "windows" func GetModuleHandleA(name: usize) -> usize;
+
+extern "windows" func GetProcAddress(module: usize, name: usize) -> usize;
+
 extern "windows" func WideCharToMultiByte(page: usize, flags: usize, src: usize, len: usize, dest: usize, cap: usize, def: usize, used: usize) -> usize;
 
 extern "windows" func MultiByteToWideChar(page: usize, flags: usize, src: usize, len: usize, dest: usize, cap: usize) -> usize;
@@ -492,12 +500,135 @@ func fs_munmap(view: []u8) {
     }
 }
 
+// Open/create path and map [0, size) read/write shared across processes.
+func fs_mmap_rw_shared(path: str, size: usize) -> ![]mut u8 {
+    if size == 0 {
+        return lend(0, 0)
+    }
+    if (size as i64) < 0 {
+        fail 22
+    }
+    let fd = fs_open_rw(path)?
+    defer fs_close(fd)
+    let file = winHandle(fd as usize)
+    let cur = fs_fsize(fd)?
+    if cur < (size as u64) {
+        if (SetFilePointerEx(file, size, 0, 0) as u32) == 0 {
+            fail winError()
+        }
+        if (SetEndOfFile(file) as u32) == 0 {
+            fail winError()
+        }
+    }
+    let hi = (size >> 32) & 0xffffffff
+    let lo = size & 0xffffffff
+    let mapping = CreateFileMappingW(file, 0, 4, hi, lo, 0) // PAGE_READWRITE
+    if mapping == 0 {
+        fail winError()
+    }
+    defer CloseHandle(mapping)
+    let addr = MapViewOfFile(mapping, 0xf001f, 0, 0, size) // FILE_MAP_ALL_ACCESS
+    if addr == 0 {
+        fail winError()
+    }
+    return lend(addr, size)
+}
+
+// Sparse lazy-commit tracker: up to 128 regions [base, end) > 4 MiB backed
+// by MEM_RESERVE and committed on demand in 256 KiB chunks by a tiny Win64
+// x86-64 vectored exception handler (no r15 / Kuda ABI dependency).
+const WinSparseCap: usize = 128
+
+const WinSparseMin: usize = 4194304
+
+var winSparseRegions: [256]usize
+
+var winSparseVeh: usize
+
+var winSparseTried: bool
+
+func winPutU64LE(mut dst: []mut u8, off: usize, v: u64) {
+    dst[off] = (v & 255) as u8
+    dst[off + 1] = ((v >> 8) & 255) as u8
+    dst[off + 2] = ((v >> 16) & 255) as u8
+    dst[off + 3] = ((v >> 24) & 255) as u8
+    dst[off + 4] = ((v >> 32) & 255) as u8
+    dst[off + 5] = ((v >> 40) & 255) as u8
+    dst[off + 6] = ((v >> 48) & 255) as u8
+    dst[off + 7] = ((v >> 56) & 255) as u8
+}
+
+func winSparseEnsure() -> bool {
+    if winSparseVeh != 0 {
+        return true
+    }
+    if winSparseTried {
+        return false
+    }
+    winSparseTried = true
+    let k32Name = b"KERNEL32.dll\x00"
+    let vaName = b"VirtualAlloc\x00"
+    let k32 = GetModuleHandleA((&k32Name[0]) as usize)
+    if k32 == 0 {
+        return false
+    }
+    let vaAddr = GetProcAddress(k32, (&vaName[0]) as usize)
+    if vaAddr == 0 {
+        return false
+    }
+    let page = VirtualAlloc(0, 4096, 0x3000, 4)
+    if page == 0 {
+        return false
+    }
+    let stub = b"\x48\x8b\x01\x81\x38\x05\x00\x00\xc0\x0f\x85\x8f\x00\x00\x00\x83\x78\x18\x02\x0f\x82\x85\x00\x00\x00\x4c\x8b\x50\x28\x49\xb9\x11\x11\x11\x11\x11\x11\x11\x11\x41\xb8\x80\x00\x00\x00\x49\x8b\x11\x4d\x8b\x59\x08\x48\x85\xd2\x74\x5c\x49\x39\xd2\x72\x57\x4d\x39\xda\x73\x52\x4c\x89\xd1\x48\x81\xe1\x00\x00\xfc\xff\x48\x39\xd1\x73\x03\x48\x89\xd1\x48\x89\xca\x48\x81\xc2\x00\x00\x04\x00\x4c\x39\xda\x76\x03\x4c\x89\xda\x48\x29\xca\x41\xb8\x00\x10\x00\x00\x41\xb9\x04\x00\x00\x00\x48\xb8\x22\x22\x22\x22\x22\x22\x22\x22\x48\x83\xec\x28\xff\xd0\x48\x83\xc4\x28\x48\x85\xc0\x74\x0f\xb8\xff\xff\xff\xff\xc3\x49\x83\xc1\x10\x41\xff\xc8\x75\x8f\x31\xc0\xc3"
+    var dst = lend(page, stub.len)
+    for i in 0..stub.len {
+        dst[i] = stub[i]
+    }
+    winPutU64LE(dst, 31, ((&winSparseRegions[0]) as usize) as u64)
+    winPutU64LE(dst, 120, vaAddr as u64)
+    var oldProt: u32
+    if (VirtualProtect(page, 4096, 0x20, (&oldProt) as usize) as u32) == 0 {
+        VirtualFree(page, 0, 0x8000)
+        return false
+    }
+    let h = AddVectoredExceptionHandler(1, page)
+    if h == 0 {
+        VirtualFree(page, 0, 0x8000)
+        return false
+    }
+    winSparseVeh = h
+    return true
+}
+
 func mem_map_rw(size: usize) -> ![]mut u8 {
     if size == 0 {
         return lend(0, 0)
     }
     if (size as i64) < 0 {
         fail 22
+    }
+    if size > WinSparseMin && winSparseEnsure() {
+        var slot = WinSparseCap
+        for i in 0..WinSparseCap {
+            if winSparseRegions[i * 2] == 0 {
+                slot = i
+                break
+            }
+        }
+        if slot < WinSparseCap {
+            let addr = VirtualAlloc(0, size, 0x2000, 4) // MEM_RESERVE
+            if addr == 0 {
+                fail winError()
+            }
+            if addr + size < addr {
+                VirtualFree(addr, 0, 0x8000)
+                fail 22
+            }
+            winSparseRegions[slot * 2] = addr
+            winSparseRegions[slot * 2 + 1] = addr + size
+            return lend(addr, size)
+        }
     }
     let addr = VirtualAlloc(0, size, 0x3000, 4)
     if addr == 0 {
@@ -510,10 +641,45 @@ func mem_unmap(view: []mut u8) {
     if view.len == 0 {
         return
     }
-    VirtualFree((&view[0]) as usize, 0, 0x8000)
+    let addr = (&view[0]) as usize
+    for i in 0..WinSparseCap {
+        if winSparseRegions[i * 2] == addr {
+            winSparseRegions[i * 2] = 0
+            winSparseRegions[i * 2 + 1] = 0
+        }
+    }
+    VirtualFree(addr, 0, 0x8000)
 }
 
-func mem_discard(buf: []mut u8) {}
+func mem_discard(buf: []mut u8) {
+    if buf.len < 4096 {
+        return
+    }
+    let addr = (&buf[0]) as usize
+    let end = addr + buf.len
+    if end < addr {
+        return
+    }
+    let start = (addr + 4095) & (0xffffffffffffffffusize ^ 4095usize)
+    let alignedEnd = end & (0xffffffffffffffffusize ^ 4095usize)
+    if start < addr || alignedEnd <= start {
+        return
+    }
+    var isSparse = false
+    for i in 0..WinSparseCap {
+        let lo = winSparseRegions[i * 2]
+        let hi = winSparseRegions[i * 2 + 1]
+        if lo != 0 && start >= lo && alignedEnd <= hi {
+            isSparse = true
+            break
+        }
+    }
+    if isSparse {
+        VirtualFree(start, alignedEnd - start, 0x4000) // MEM_DECOMMIT
+    } else {
+        VirtualAlloc(start, alignedEnd - start, 0x80000, 4) // MEM_RESET
+    }
+}
 
 func fs_pipe_packets() -> !u64 {
     fail 38
@@ -927,6 +1093,24 @@ func proc_spawn(bin: str, args: []str) -> !i32 {
         fail 22
     }
     let child = winStart(bin, args, winHandle(0), winHandle(1), winHandle(2))?
+    defer CloseHandle(child)
+    WaitForSingleObject(child, 0xffffffff)
+    return winStatus(child)?
+}
+
+func proc_spawn_async(bin: str, args: []str) -> !u64 {
+    if bin.len == 0 {
+        fail 22
+    }
+    let child = winStart(bin, args, winHandle(0), winHandle(1), winHandle(2))?
+    return child as u64
+}
+
+func proc_wait_async(handle: u64) -> !i32 {
+    if handle == 0 {
+        fail 22
+    }
+    let child = handle as usize
     defer CloseHandle(child)
     WaitForSingleObject(child, 0xffffffff)
     return winStatus(child)?
