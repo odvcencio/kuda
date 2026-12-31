@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-30
+
+### Fixed
+
+- **`kuda verify` guard-scoped compound bounds & interning soundness (`kudac/verify_finite.kd`, `kudac/verify_blocks.kd`)**: stopped rejecting compound arithmetic nodes (`VBAdd`/`VBSub`/`VBProduct`/`VBMin`) against guard-scoped `low`/`high` bounds inside short-circuiting antecedents (`!valid || ...`) while keeping full overflow/underflow checks and `result <= x.limit`; prevented `vb_new` from interning guard-scoped terms or mismatched signedness and restricted `vb_same` singleton equality to unguarded `VBNumber` terms. Fixes DeltaDB's `reader_group_progress` (`8/8 PROVED`) and prevents guard-scoped intern aliasing.
+
 ## [0.24.0] - 2026-12-30
 
 ### Added
