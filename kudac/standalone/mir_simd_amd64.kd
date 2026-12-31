@@ -620,7 +620,7 @@ func mirSimdSumOut(i: usize) {
 func mirPackedRegion(i: usize, mask: usize, mut residues: []mut usize) -> usize {
     var base = insts[i].a
     var offset = insts[i].n
-    if insts[base].op == MAddr {
+    while insts[base].op == MAddr {
         let index = insts[base].b
         if index != 0 {
             // A record stride can be a multiple of the batch size without being a
@@ -852,10 +852,17 @@ func mirPackedBody(h: usize, phi: usize, step: usize, lanes: usize, plan: &mut M
     i = insts[phi].next
     while i != step {
         let op = insts[i].op
-        // A field address can remain in the body after a store. Compute
-        // it once if neither operand depends on the lane.
-        if op == MAddr {
-            if insts[insts[i].a].block == h || (insts[i].b != 0 && insts[insts[i].b].block == h) {
+        // Hoist an invariant scale with its field address when both
+        // remain in the body. Never hoist a lane-dependent shift.
+        if lanes > 0 && plan.elemTy == F32 && op == MShl && insts[i].ty == U64 && insts[insts[i].a].block != h && insts[insts[i].b].op == MConst && insts[insts[i].next].op == MAddr && insts[insts[i].next].b == i && mirUseCount[i] == 1 {
+            i = insts[i].next
+        } else if op == MAddr {
+            if insts[i].b != 0 && insts[insts[i].b].block == h {
+                return false
+            }
+        }
+        if insts[i].op == MAddr {
+            if insts[insts[i].a].block == h {
                 return false
             }
             i = insts[i].next
@@ -873,7 +880,8 @@ func mirPackedBody(h: usize, phi: usize, step: usize, lanes: usize, plan: &mut M
                 return false
             }
             if plan.isFloat {
-                guard mirFpReg[i] != 0 else {
+                let folded = lanes == 8 && plan.wide && plan.elemTy == F32 && mirPackedRight(i)
+                guard mirFpReg[i] != 0 || folded else {
                     return false
                 }
             } else {
@@ -1078,9 +1086,27 @@ func mirPackedRight(load: usize) -> bool {
     return insts[load].op == MLoad && insts[load].b != 0 && mirUseCount[load] == 1 && insts[use].b == load && (op == MAdd || op == MSub || op == MMul || op == MDiv)
 }
 
+func mirPackedOpcode(i: usize) -> usize {
+    let op = insts[i].op
+    var opcode: usize = 0x58 // addps
+    if op == MSub {
+        opcode = 0x5c
+    } else if op == MMul {
+        opcode = 0x59
+    } else if op == MDiv {
+        opcode = 0x5e // divps
+    } else if op == MPick {
+        opcode = 0x5d
+        if insts[insts[i].c].s == CmpUgt {
+            opcode = 0x5f
+        }
+    }
+    return opcode
+}
+
 func mirPackedInstruction(i: usize, h: usize, phi: usize, offset: usize, plan: &MirPackedPlan, dynamic: bool, folded: bool) {
     let op = insts[i].op
-    if op == MAddr || op == MFcmp {
+    if op == MAddr || op == MShl || op == MFcmp {
         return
     }
     if op == MStore {
@@ -1204,19 +1230,7 @@ func mirPackedInstruction(i: usize, h: usize, phi: usize, offset: usize, plan: &
         mirPackedCopy(dst, out, plan)
         return
     }
-    var opcode: usize = 0x58 // addps / addpd
-    if op == MSub {
-        opcode = 0x5c
-    } else if op == MMul {
-        opcode = 0x59
-    } else if op == MDiv {
-        opcode = 0x5e
-    } else if op == MPick {
-        opcode = 0x5d
-        if insts[insts[i].c].s == CmpUgt {
-            opcode = 0x5f
-        }
-    }
+    let opcode = mirPackedOpcode(i)
     let right = insts[i].b
     if folded {
         let m = mirPackedAddr(right, offset, phi, plan, dynamic, false)
@@ -1488,6 +1502,72 @@ func mirPackedCounter(h: usize, phi: usize, step: usize, edge: usize) -> bool {
     return true
 }
 
+// Recognize mask |= ((values[i] >= 0.0f32) as u32) << i. The
+// accumulator's final OR is the only result allowed to leave the loop.
+func mirPackedMask(h: usize, first: usize, step: usize, edge: usize, lanes: usize) -> bool {
+    guard insts[step].op == MAdd else {
+        return false
+    }
+    let second = insts[first].next
+    let phi = insts[step].a
+    let acc = if phi == first {
+        second
+    } else {
+        first
+    }
+    guard insts[second].op == MPhi && (phi == first || phi == second) && mirPackedCounter(h, phi, step, edge) && mirIs(insts[step].b, 1) && mirUseCount[step] == 2 else {
+        return false
+    }
+    let input = insts[second].next
+    let cmp = insts[input].next
+    let shift = insts[cmp].next
+    let update = insts[shift].next
+    guard insts[acc].ty == U32 && insts[acc].b == 2 && mirUseCount[acc] == 1 && mirIncoming(acc, edge) == update else {
+        return false
+    }
+    for j in insts[acc].a..insts[acc].a + 2 {
+        if mirFrom[j] != edge && !mirIs(mirArgs[j], 0) {
+            return false
+        }
+    }
+    guard insts[input].op == MLoad && insts[input].ty == F32 && insts[input].b == phi && insts[input].s == 2 && mirUseCount[input] == 1 && insts[insts[input].a].block != h else {
+        return false
+    }
+    guard insts[cmp].op == MFcmp && insts[cmp].s == (CmpUlt ^ 1) && insts[cmp].a == input && mirIs(insts[cmp].b, 0) && mirUseCount[cmp] == 1 else {
+        return false
+    }
+    guard insts[shift].op == MShl && insts[shift].ty == U32 && insts[shift].a == cmp && insts[shift].b == phi && mirUseCount[shift] == 1 else {
+        return false
+    }
+    guard insts[update].op == MOr && insts[update].ty == U32 && insts[update].a == acc && insts[update].b == shift && insts[update].next == step else {
+        return false
+    }
+    // Ordered 0 <= value accepts both signed zeros and rejects NaNs.
+    let addr = mirBaseOf(insts[input].a, insts[input].n, 2)
+    if lanes == 8 && cpuAvx2 {
+        mirYmmMemory(0x10, 1, addr)
+        mirVexReg(1, 4, 0x57, 0, 0, 0)
+        mirVexReg(1, 4, 0xc2, 0, 0, 1)
+        byte(2)
+        mirVexReg(1, 4, 0x50, 0, 0, 0)
+    } else {
+        for part in 0..lanes / 4 {
+            var m = addr
+            m.disp += part * 16
+            memory(0x0f10, 1, false, m)
+            mirXmmReg(0, 0x0f, 0x57, 0, 0)
+            mirXmmReg(0, 0x0f, 0xc2, 0, 1)
+            byte(2)
+            mirXmmReg(0, 0x0f, 0x50, part, 0)
+        }
+        if lanes == 8 {
+            raw(b"\xc1\xe1\x04\x09\xc8") // shl ecx,4; or eax,ecx
+        }
+    }
+    mirDone1(update, 0)
+    return true
+}
+
 // mirSplit places an empty jump block on the back edge. An interleaved
 // store may also have a strength-reduced byte offset on that edge.
 func mirPackedLoop(h: usize, next: usize) -> bool {
@@ -1508,6 +1588,10 @@ func mirPackedLoop(h: usize, next: usize) -> bool {
     }
     let limit = insts[compare].b
     let edge = mirTrueEdge(back)
+    if (mirIs(limit, 4) || mirIs(limit, 8)) && insts[compare].prev == step && mirPackedMask(h, first, step, edge, insts[limit].n) {
+        mirPackedExit(end, next, mirIs(limit, 8) && cpuAvx2)
+        return true
+    }
     var phi = first
     var last = compare
     if insts[insts[first].next].op == MPhi {
@@ -1530,10 +1614,10 @@ func mirPackedLoop(h: usize, next: usize) -> bool {
     let lanes = insts[limit].n
     var plan: MirPackedPlan
     if first == phi && mirPackedBody(h, phi, step, lanes, &mut plan) {
-        // Emit loop-invariant MAddr instructions once before the vector parts.
+        // Emit invariant address calculations once before the vector parts.
         var i = insts[phi].next
         while i != step {
-            if insts[i].op == MAddr {
+            if insts[i].op == MAddr || insts[i].op == MShl {
                 mirOne(i, 0)
             }
             i = insts[i].next
@@ -1562,15 +1646,19 @@ func mirPackedLoop(h: usize, next: usize) -> bool {
         mirInterleaveOut(&interleave, lanes, wide)
         plan.wide = wide
     }
+    mirPackedExit(end, next, plan.wide)
+    return true
+}
+
+func mirPackedExit(end: usize, next: usize, wide: bool) {
     checkTally.loops += 1
-    if plan.wide {
+    if wide {
         raw(b"\xc5\xf8\x77") // vzeroupper
     }
     let exit = mirLanding(insts[end].s)
     if exit != next {
         mirLeap(0, exit)
     }
-    return true
 }
 
 // A 16-byte copy immediately patched in one f32 lane can go out as
@@ -1600,4 +1688,52 @@ func mirPatchedCopy(i: usize) -> bool {
     byte(offset << 2)
     memory(0x0f11, 0, false, to)
     return true
+}
+
+// Four adjacent scalar assignments with a common right operand. Require
+// a known frame or global range on both sides. No checks, extra uses or
+// intervening instructions may disappear with the scalar assignments.
+func mirSlpFour(first: usize) -> usize {
+    let calc = insts[first].next
+    let store = insts[calc].next
+    let op = insts[calc].op
+    guard (op == MAdd || op == MSub || op == MMul || op == MDiv) && insts[store].op == MStore else {
+        return 0
+    }
+    let src = insts[first].a
+    let dst = insts[store].a
+    let factor = insts[calc].b
+    guard (insts[src].op == MFrame || insts[src].op == MGlobal) && (insts[dst].op == MFrame || insts[dst].op == MGlobal) else {
+        return 0
+    }
+    guard insts[src].n < MirSpanLimit && insts[dst].n < MirSpanLimit && insts[first].n < MirSpanLimit && insts[store].n < MirSpanLimit else {
+        return 0
+    }
+    let a = mirSpanOf(src, 0, insts[first].n, 16)
+    let b = mirSpanOf(dst, 0, insts[store].n, 16)
+    if a.hi > MirSpanLimit || b.hi > MirSpanLimit || a.kind == b.kind && a.lo < b.hi && b.lo < a.hi {
+        return 0
+    }
+    var i = first
+    var last: usize
+    for lane in 0..4 {
+        let x = insts[i].next
+        last = insts[x].next
+        guard insts[i].op == MLoad && insts[i].ty == F32 && insts[i].a == src && insts[i].b == 0 && insts[i].n == insts[first].n + lane * 4 && mirUseCount[i] == 1 else {
+            return 0
+        }
+        guard insts[x].op == op && insts[x].ty == F32 && insts[x].a == i && insts[x].b == factor && mirUseCount[x] == 1 else {
+            return 0
+        }
+        guard insts[last].op == MStore && insts[last].ty == F32 && insts[last].a == dst && insts[last].b == 0 && insts[last].c == x && insts[last].n == insts[store].n + lane * 4 else {
+            return 0
+        }
+        i = insts[last].next
+    }
+    mirFpFetch(1, factor)
+    mirPackedSplat(1)
+    memory(0x0f10, 0, false, mirBaseOf(src, insts[first].n, 0))
+    mirXmmReg(0, 0x0f, mirPackedOpcode(calc), 0, 1)
+    memory(0x0f11, 0, false, mirBaseOf(dst, insts[store].n, 0))
+    return last
 }

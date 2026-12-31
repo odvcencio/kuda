@@ -13,7 +13,9 @@ The scene has 16,384 moving boxes and 256 rigs with 64 bones each. Each frame re
 
 Each tree node has two four-float rows. The first three lanes hold the bounds and the fourth carries the leaf ID or count. Initialization sets those fixed leaf values. Each frame updates all bounds, including those of rejected boxes, and refits the tree from the leaves to the root.
 
-Culling prepares the six camera planes once per frame. It computes motion and camera depth for eight boxes at a time, then checks each box against three pairs of opposite planes. A box touching a plane remains visible. Only visible boxes write poses for the draw pass.
+Culling prepares the six camera planes once per frame. It computes motion and camera depth for eight boxes at a time, then checks each box against three pairs of opposite planes. A box touching a plane remains visible.
+
+Each batch writes eight complete leaf records and eight pose columns. It refits the four immediate parents while those leaves are still in cache. A visibility mask controls how far the output cursor advances after each ID. Rejected IDs leave the cursor in place, so the next ID overwrites that slot. The draw pass reads only the visible prefix and fetches depth from a separate array.
 
 Skinning processes the same bone in eight rigs at once. Each lane normalizes its quaternion and composes the bone with its parent, which has already been processed. Composition reuses each parent row across two columns. The normal matrix uses the three cofactor columns and a shared reciprocal determinant for each lane.
 

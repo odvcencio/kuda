@@ -1,6 +1,6 @@
 pkg kernels
 
-// Each lane describes the same box across all eight fields.
+// Each lane describes the same box across all fields.
 struct Boxes {
     x: [BoxLanes]f32,
     y: [BoxLanes]f32,
@@ -9,6 +9,7 @@ struct Boxes {
     hy: [BoxLanes]f32,
     hz: [BoxLanes]f32,
     phase: [BoxLanes]f32,
+    ids: [BoxLanes]f32,
     complement: [BoxLanes]f32,
 }
 
@@ -33,14 +34,17 @@ var planes: [6]Plane
 struct Pose {
     // The packer copies xyz together and replaces the wave with 1.
     centerWave: [4]f32,
-    depth: f32,
 }
 
-var poses: [Instances]Pose
+var poses: [Groups][BoxLanes]Pose
+
+var poseDepth: [Instances]f32
 
 // Node zero stays empty. Children of an interior node i are 2i and 2i+1.
 // Each node holds two groups of four floats, including the leaf ID and count.
-var nodes: [NodeCount][8]f32
+var nodes: [Instances][8]f32
+
+var leaves: [Groups][BoxLanes][8]f32
 
 var masks: [MaskWords]u32
 
@@ -162,26 +166,65 @@ func cullBatch(group: usize, s1: f32, c1: f32, s2: f32, c2: f32) -> u32 {
         margin[i] = smallerMargin(smallerMargin(sides, vertical), depth)
     }
     var mask: u32
+    for lane in 0..BoxLanes {
+        mask |= ((margin[lane] >= 0.0f32) as u32) << lane
+    }
+    // Compute every bound, including those of rejected leaves. Write
+    // the fixed ID and count with the bounds in two complete columns.
+    var lo: [3][BoxLanes]f32
+    var hi: [3][BoxLanes]f32
+    for i in 0..BoxLanes {
+        lo[0][i] = x[i] - boxes[group].hx[i]
+        lo[1][i] = y[i] - boxes[group].hy[i]
+        lo[2][i] = z[i] - boxes[group].hz[i]
+        hi[0][i] = x[i] + boxes[group].hx[i]
+        hi[1][i] = y[i] + boxes[group].hy[i]
+        hi[2][i] = z[i] + boxes[group].hz[i]
+    }
+    for i in 0..BoxLanes {
+        leaves[group][i][0] = lo[0][i]
+        leaves[group][i][1] = lo[1][i]
+        leaves[group][i][2] = lo[2][i]
+        leaves[group][i][3] = boxes[group].ids[i]
+        leaves[group][i][4] = hi[0][i]
+        leaves[group][i][5] = hi[1][i]
+        leaves[group][i][6] = hi[2][i]
+        leaves[group][i][7] = 1.0
+    }
+    for i in 0..BoxLanes {
+        poses[group][i].centerWave[0] = x[i]
+        poses[group][i].centerWave[1] = y[i]
+        poses[group][i].centerWave[2] = z[i]
+        poses[group][i].centerWave[3] = wave[i]
+    }
+    // Refit these four parents while their children are still in cache.
+    for pair in 0..4 {
+        let index = Instances / 2 + group * 4 + pair
+        let left = pair * 2
+        let right = left + 1
+        for lane in 0..4 {
+            var low = leaves[group][right][lane]
+            var high = leaves[group][right][lane + 4]
+            if leaves[group][left][lane] < low {
+                low = leaves[group][left][lane]
+            }
+            if leaves[group][left][lane + 4] > high {
+                high = leaves[group][left][lane + 4]
+            }
+            nodes[index][lane] = low
+            nodes[index][lane + 4] = high
+        }
+    }
+    // At entry count <= group * BoxLanes. Each lane has room to
+    // write one ID. A rejected lane leaves its slot for the next one.
     var end = count
+    var remaining = mask
     for i in 0..BoxLanes {
         let id = group * BoxLanes + i
-        let k = Instances + id
-        nodes[k][0] = x[i] - boxes[group].hx[i]
-        nodes[k][1] = y[i] - boxes[group].hy[i]
-        nodes[k][2] = z[i] - boxes[group].hz[i]
-        nodes[k][4] = x[i] + boxes[group].hx[i]
-        nodes[k][5] = y[i] + boxes[group].hy[i]
-        nodes[k][6] = z[i] + boxes[group].hz[i]
-        if margin[i] >= 0.0f32 {
-            poses[id].centerWave[0] = x[i]
-            poses[id].centerWave[1] = y[i]
-            poses[id].centerWave[2] = z[i]
-            poses[id].centerWave[3] = wave[i]
-            poses[id].depth = -view[i]
-            mask |= 1u32 << i
-            visible[end] = id as u32
-            end += 1
-        }
+        poseDepth[id] = -view[i]
+        visible[end] = id as u32
+        end += (remaining & 1) as usize
+        remaining >>= 1
     }
     count = end
     return mask
@@ -204,8 +247,8 @@ func Cull(frame: u32) -> u32 {
         masks[word] = mask
     }
     // Visit children before their parent, stopping at the root (node 1).
-    for offset in 1..Instances {
-        let index = Instances - offset
+    for offset in 1..Instances / 2 {
+        let index = Instances / 2 - offset
         let left = index * 2
         let right = left + 1
         // The fourth lane propagates the first leaf ID and leaf count.
@@ -251,8 +294,41 @@ test "each plane keeps touching boxes and compacts visible lanes in order" {
             assert(visible[lane - 1] == (first + lane) as u32)
         }
         // Even the rejected leaves must participate in the tree refit.
-        assert(nodes[Instances + first][0] == -4.0f32)
-        assert(nodes[Instances + first][3] == first as f32)
-        assert(nodes[NodeCount - 1][7] == 1.0f32)
+        assert(leaves[group][0][0] == -4.0f32)
+        assert(leaves[group][0][3] == first as f32)
+        assert(leaves[group][7][7] == 1.0f32)
+    }
+}
+
+test "all eight-bit masks compact the last batch without disturbing its prefix" {
+    Init(0)
+    let group = Groups - 1
+    let first = Instances - BoxLanes
+    for p in 0..6 {
+        planes[p] = Plane.{  }
+    }
+    for i in 0..BoxLanes {
+        planes[0].x[i] = 1.0
+    }
+    visible[first - 1] = 123
+    for bits in 0..256 {
+        for i in 0..BoxLanes {
+            boxes[group].x[i] = if (bits & (1 << i)) != 0 {
+                1.0f32
+            } else {
+                -1.0f32
+            }
+        }
+        count = first
+        assert(cullBatch(group, 0.0, 0.0, 0.0, 0.0) == bits as u32)
+        assert(visible[first - 1] == 123)
+        var end = first
+        for i in 0..BoxLanes {
+            if (bits & (1 << i)) != 0 {
+                assert(visible[end] == (first + i) as u32)
+                end += 1
+            }
+        }
+        assert(count == end)
     }
 }

@@ -908,6 +908,150 @@ func hasUpperClear(source: str, cpu: str, expected: bool) -> bool uses /proc:exe
     return hasInstruction(source, cpu, "--simd=auto", b"\xc5\xf8\x77", expected)
 }
 
+func packedPatterns() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let visibility = """
+        pkg t
+        var v: [8]f32
+        @inline(never)
+        func bits() -> u32 {
+            var mask: u32
+            for i in 0..8 {
+                mask |= ((v[i] >= 0.0f32) as u32) << i
+            }
+            return mask
+        }
+        func main() uses /io/stdout:wo {
+            v[0] = math.f32_from_bits(0x80000000)
+            v[1] = -2.0
+            v[2] = math.f32_from_bits(0x7fc00001)
+            v[4] = math.f32_from_bits(0xff800000)
+            v[5] = math.f32_from_bits(0x7f800000)
+            v[6] = -1.0
+            println("{}", bits())
+        }
+        """
+    let scale = """
+        pkg t
+        var a: [8]f32
+        var dst: [4]f32
+        @inline(never)
+        func work(scale: f32) {
+            dst[0] = a[1] * scale
+            dst[1] = a[2] * scale
+            dst[2] = a[3] * scale
+            dst[3] = a[4] * scale
+        }
+        func main() uses /io/stdout:wo {
+            for i in 0..8 { a[i] = i as f32 }
+            work(3.0)
+            for i in 0..4 { println("{}", dst[i] as i32) }
+        }
+        """
+    let counters = """
+        pkg t
+        var counts: [8]u16
+        @inline(never)
+        func bump(i: usize) -> u16 {
+            counts[i] += 1
+            let old = counts[i]
+            counts[i] = old + 1
+            return old
+        }
+        func main() uses /io/stdout:wo {
+            counts[2] = 17
+            counts[3] = 65534
+            counts[4] = 19
+            let before = bump(3)
+            println("{} {} {} {}", before, counts[2], counts[3], counts[4])
+        }
+        """
+    let reductions = """
+        pkg t
+        func main() uses /io/stdout:wo {
+            let a = vec4f(16777216.0, 1.0, -16777216.0, 3.0)
+            let b: Vec<f64, 4> = simd.make(0.5, 2.0, 3.0, 7.0)
+            let z = vec4f(math.f32_from_bits(0x80000000))
+            println("{} {} {}", simd.reduce_add(a) as i32, simd.reduce_mul(b) as i32, math.f32_bits(simd.hsum(z)))
+        }
+        """
+    check("ordered reductions keep cancellation, width and signed zero", reductions, 0, 0, "3 21 2147483648\n")
+    slowOnArm = mirOnly(1)
+    check("visibility includes signed zero and excludes NaN", visibility, mirOnly(1), 0, "169\n")
+    check("four lanes ignore the high half", put(visibility, "0..8", "0..4"), mirOnly(1), 0, "9\n")
+    slowOnArm = 0
+    check("a nonzero accumulator keeps its high bits", put(visibility, "var mask: u32", "var mask: u32 = 256"), 0, 0, "425\n")
+    check("four independent scalar products", scale, 0, 0, "3\n6\n9\n12\n")
+    check("a word counter wraps without changing either neighbor", counters, 0, 0, "65535 17 0 19\n")
+    if !mac && !direct {
+        let alias = put(put(put(put(put(scale, "dst[0]", "a[2]"), "dst[1]", "a[3]"), "dst[2]", "a[4]"), "dst[3]", "a[5]"), "dst[i]", "a[i + 2]")
+        verdict("overlapping products keep sequential semantics", agree("overlap", alias, "--cpu=native", 0, "3\n9\n27\n81\n"))
+        let mul = b"\x0f\x59\xc1"
+        verdict("SLP packs four independent products", hasInstruction(scale, "--cpu=generic", "--simd=auto", b"\x0f\x10\x04\x25", true) && hasInstruction(scale, "--cpu=generic", "--simd=auto", mul, true))
+        verdict("AVX2 visibility agrees with scalar", agree("visibility", visibility, "--cpu=native", 0, "169\n"))
+        let pressure = """
+            pkg t
+            var src: [14][8]f32
+            var out: [8]f32
+            @inline(never)
+            func work() {
+                for i in 0..8 {
+                    let x0 = src[0][i]
+                    let x1 = src[1][i]
+                    let x2 = src[2][i]
+                    let x3 = src[3][i]
+                    let x4 = src[4][i]
+                    let x5 = src[5][i]
+                    let x6 = src[6][i]
+                    let x7 = src[7][i]
+                    let x8 = src[8][i]
+                    let x9 = src[9][i]
+                    let x10 = src[10][i]
+                    let x11 = src[11][i]
+                    let x12 = src[12][i]
+                    let y = src[13][i]
+                    let a = x0 * x1
+                    let b = x2 * y
+                    out[i] = a + b + x3 + x4 + x5 + x6 + x7 + x8 + x9 + x10 + x11 + x12
+                }
+            }
+            func main() uses /io/stdout:wo {
+                for j in 0..14 {
+                    for i in 0..8 { src[j][i] = (j + i) as f32 }
+                }
+                work()
+                println("{} {}", out[0] as i32, out[7] as i32)
+            }
+            """
+        verdict("a scheduled right operand leaves room for thirteen inputs", counted("pressure", pressure, "--cpu=haswell", 1) && agree("pressure", pressure, "--cpu=native", 0, "101 381\n"))
+    }
+    if !mac {
+        let gather = """
+            pkg t
+            var data: [6]f32
+            @inline(never)
+            func work(n: usize) -> Vec<f32, 8> {
+                let idx: Vec<i32, 8> = simd.make(4, 0, -1, 1, 5, 6, 2, 3)
+                let active: Mask<8> = simd.make(true, true, false, true, true, false, true, true)
+                let fallback: Vec<f32, 8> = simd.splat(17.0f32)
+                return simd.gather(data[..n], idx, active, fallback)
+            }
+            func main() uses /io/stdout:wo {
+                for i in 0..6 { data[i] = i as f32 }
+                let a = work(6)
+                for i in 0..8 { println("{}", a[i] as i32) }
+            }
+            """
+        let want = "4\n0\n17\n1\n5\n17\n2\n3\n"
+        let opcode = b"\xc4\xe2\x6d\x92\x04\x88"
+        verdict("AVX2 gather keeps inactive fallback lanes", agree("gather", gather, "--cpu=native", 0, want))
+        let empty = put(put(gather, "work(6)", "work(0)"), "true", "false")
+        verdict("a disabled gather accepts an empty slice", agree("gather empty", empty, "--cpu=native", 0, "17\n17\n17\n17\n17\n17\n17\n17\n"))
+        verdict("AVX2 gather rejects the first index outside the slice", agree("gather bound", put(gather, "work(6)", "work(5)"), "--cpu=native", 70, ": index out of range\n"))
+        verdict("AVX2 gather rejects negative active indices", agree("gather sign", put(gather, "4, 0, -1", "-1, 0, 4"), "--cpu=native", 70, ": index out of range\n"))
+        verdict("only AVX2 auto emits vgatherdps", hasInstruction(gather, "--cpu=haswell", "--simd=auto", opcode, true) && hasInstruction(gather, "--cpu=generic", "--simd=auto", opcode, false) && hasInstruction(gather, "--cpu=haswell", "--simd=scalar", opcode, false))
+    }
+}
+
 func columnStores() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let columns = """
         pkg t
@@ -1635,6 +1779,7 @@ func both() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         stripMinedLanes()
         transposeLanes()
         columnStores()
+        packedPatterns()
         forms()
         ends()
         edges()
