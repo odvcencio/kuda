@@ -1,6 +1,28 @@
 # How the compiler builds itself
 
-Kuda's compiler is written in Kuda. To build it you need one file: an earlier `kuda` program, called the **seed**. No C compiler, assembler or linker takes part. This page shows how to rebuild the compiler and how to check that the result is the same every time.
+Kuda's compiler is written in Kuda. A working `kuda` executable, called the **seed**, compiles the next one. You can build an application with the installed compiler without rebuilding Kuda.
+
+## Which check should I run?
+
+| When | What to run from the repository root | What it checks |
+| --- | --- | --- |
+| Trying a compiler edit | [Build one candidate](#try-a-compiler-edit) and run the affected tests | The new code builds and handles those cases |
+| Updating `dist/kuda` | [Run the build task](#rebuild-it-with-one-command) | Two successive builds produce identical bytes |
+| Preparing a compiler or runtime change for review | [Run the isolated bootstrap](#check-it-in-isolation) | The compiler reproduces itself with both the checkout and its embedded bundle |
+| Preparing a Linux release | [Run the packager](#check-the-release-archives) | The isolated check passes, the archive contains the inputs needed to rebuild, and the packaged test suites pass |
+
+## Try a compiler edit
+
+Build once to a separate path. This example tests a browser compiler change and leaves the installed compiler and `dist/kuda` alone.
+
+```sh
+seed="$(command -v kuda)"
+mkdir -p dist
+"$seed" build --bundle kudac/standalone/native.libs -o dist/kuda-dev kudac/standalone
+dist/kuda-dev run scripts/test_kudac_browser.kd -- "$PWD/dist/kuda-dev"
+```
+
+Choose a [suite for your change](../CONTRIBUTING.md#which-suite-covers-what). Save the isolated rebuild for the candidate you intend to submit.
 
 ## Rebuild it with one command
 
@@ -18,7 +40,9 @@ Installed byte-identical rebuild in dist/kuda
 
 The seed builds a first compiler, and the first compiler builds a second. When the two are the same, byte for byte, the task writes `dist/kuda`.
 
-A seed of another version, such as the newest release, writes a first compiler with other bytes. The task then builds a third compiler with the second, prints a third `==>` line, and writes `dist/kuda` only if the second and the third are the same. Otherwise it prints `compiler rebuild mismatch` and stops. The minimum seed version for current `main` is **`v0.21.0+`**: older `v0.20.0` seeds hit their hard `1,048,576`-token limit on current sources (`kudac/standalone/bootstrap.libs` remains in place for bundle-capped seeds under that token ceiling, with automatic fallback in `build.kd`).
+If the first two builds differ, the task builds a third compiler with the second. It installs the third only if the second and third match. Otherwise it prints `compiler rebuild mismatch` and stops. The task compares bytes, so a change to code generation can trigger the third build even when the version string stays the same.
+
+Use a seed from **v0.21.0 or later**. The current sources exceed the token limit of v0.20.0. For seeds with a smaller bundle limit, `build.kd` can first build a temporary compiler with `kudac/standalone/bootstrap.libs`.
 
 ## Rebuild it by hand
 
@@ -50,13 +74,40 @@ To build the compiler for another system, repeat the last `kuda build` with `--p
 KUDA_BIN="$(command -v kuda)" kuda run build.kd -- bootstrap
 ```
 
-This task needs `readelf` and [Bubblewrap](https://github.com/containers/bubblewrap), a tool that starts a program in a sandbox. Each step sees one compiler, the source files as read-only, an empty environment and no network. It runs four steps. The last uses only the sources inside the third compiler, and compilers two, three and four must be equal. Then it runs tests on the result.
+This task needs Linux, `readelf` and [Bubblewrap](https://github.com/containers/bubblewrap). Each build runs in a fresh sandbox with one compiler, read-only inputs, an empty environment and no network.
+
+### Why four stages?
+
+Each stage builds the same `kudac/standalone` source. The **stage number names the executable produced**. The first three builds take the grammar, checker, runtime and libraries from the files listed in `native.libs`.
+
+| Stage | Built by | Why run it? |
+| --- | --- | --- |
+| 1 | The trusted seed | Get a compiler built from this checkout. Its bytes may reflect the seed's older code generator. |
+| 2 | Stage 1 | Rebuild with the checkout's own code generator. This is the reference executable. |
+| 3 | Stage 2 | Repeat with the same inputs. Matching stage 2 establishes a fixed point. |
+| 4 | Stage 3 | Omit `--bundle`. The compiler still reads the standalone source but must use its embedded copies of the other inputs. Matching stage 3 checks that the bundle can reproduce the compiler. |
+
+The [verifier](../scripts/selfhost_native.kd) compares stages **2, 3 and 4** byte for byte. A difference between stages 1 and 2 alone is allowed. If 2 and 3 differ, check for unstable code generation or inputs. If only 4 differs, start with the [bundle manifest](../kudac/standalone/native.libs) and the embedded inputs.
+
+As a control, the verifier changes the compiler's version text in an isolated source copy and checks that the rebuilt program reports the changed version.
+
+## Check the release archives
+
+Run the packager from a clean Linux/amd64 checkout. Pick a new output directory. The `--both` option needs `qemu-aarch64` on `PATH`.
+
+```sh
+seed="$(command -v kuda)"
+mkdir -p dist
+"$seed" run scripts/package_selfhost_native.kd -- "$seed" "$PWD/dist/release-check" --both
+```
+
+The packager runs the four stages, rebuilds from the packaged files and runs the release suites. With `--both`, it also checks that the Linux/arm64 compiler reproduces both itself and the Linux/amd64 compiler. Omit `--both` to package only Linux/amd64.
 
 The compiler manual describes [this check](../kudac/standalone/README.md#verify-the-bootstrap-in-isolation) and [the release archives](../kudac/standalone/README.md#package-a-verified-compiler) in full.
 
 ## What a fixed point tells you
 
-It shows that this source builds this compiler, and that nothing from your machine gets into it. It does not show that the seed is honest: a changed seed could put the same change into each compiler that it builds. Check where your seed comes from. A release archive has a `.sha256` file beside it.
+It shows that the compiler reproduced its own bytes under the tested conditions. A compiler can reproduce a bug, so run the behavior tests too. A modified seed could also propagate a change through every stage. Check where your seed comes from and verify the release archive against a trusted checksum.
 
 The first seed was built with the Go-based compiler, which is retired. Its source is at the Git tag `bootstrap-go-archive`.
 

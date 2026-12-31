@@ -3974,7 +3974,9 @@ The checkout also has rules for [`kuda verify`](#verify-declarations). Run these
 
 ## Verify the bootstrap in isolation
 
-The verifier rebuilds the compiler four times, each time with the compiler of the step before, and compares the results. It needs the usual Linux command-line tools, `readelf`, and Bubblewrap (`bwrap`) with unprivileged namespaces. Choose a new output folder:
+The verifier rebuilds the compiler four times. The installed compiler makes stage 1, which makes stage 2. These can differ when the installed compiler generates different code. Stage 2 must reproduce its own bytes in stage 3. Stage 3 repeats the build without `--bundle`, reading the standalone source with its embedded grammar and libraries. Stage 4 must match stage 3. This last comparison checks the embedded bundle before packaging.
+
+The verifier needs the usual Linux command-line tools, `readelf`, and Bubblewrap (`bwrap`) with unprivileged namespaces. Choose a new output folder.
 
 ```sh
 ./bin/kuda build -o ./verify scripts/selfhost_native.kd
