@@ -6,7 +6,8 @@ var compact: [Instances]u32
 
 var partial: [Instances]u32
 
-var uniforms: [Instances][32]f32
+// Eight columns of four floats keep the 128-byte uniform layout.
+var uniforms: [Instances][8][4]f32
 
 var commands: [Instances][4]u32
 
@@ -46,8 +47,8 @@ func drawKey(id: u32) -> u64 {
     return instances[id].sortBase ^ ((depth as u64) << 8)
 }
 
-func bucketStarts(mut buckets: []mut u32) {
-    var total: u32
+func bucketStarts(mut buckets: []mut u16) {
+    var total: u16
     for i in 0..buckets.len {
         let n = buckets[i]
         buckets[i] = total
@@ -57,14 +58,11 @@ func bucketStarts(mut buckets: []mut u32) {
 
 // Only the nonzero matrix slots need stores. Every draw uses the same layout.
 func packMaterial(first: usize, end: usize, mat: u32) {
-    let roughness = materials[mat].roughness
-    let metalness = materials[mat].metalness
-    let opacity = materials[mat].opacity
     let pass = materials[mat].pass
     let binding = ((mat >> 3) << 16) | mat
     for i in first..end {
         let id = compact[i]
-        let u = poses[id].wave * 0.5f32
+        let u = poses[id].centerWave[3] * 0.5f32
         let inv = 1.0f32 / (1.0f32 + u * u)
         let c = (1.0f32 - u * u) * inv
         let s = (2.0f32 * u) * inv
@@ -73,27 +71,23 @@ func packMaterial(first: usize, end: usize, mat: u32) {
         let hz = instances[id].half.z
         let ix = instances[id].inverse.x
         let iz = instances[id].inverse.z
-        uniforms[i][0] = c * hx
-        uniforms[i][2] = -s * hx
-        uniforms[i][5] = hy
-        uniforms[i][8] = s * hz
-        uniforms[i][10] = c * hz
-        uniforms[i][12] = poses[id].center.x
-        uniforms[i][13] = poses[id].center.y
-        uniforms[i][14] = poses[id].center.z
-        uniforms[i][15] = 1.0
-        uniforms[i][16] = c * ix
-        uniforms[i][18] = -s * ix
-        uniforms[i][19] = hx * hy * hz
-        uniforms[i][21] = instances[id].inverse.y
-        uniforms[i][24] = s * iz
-        uniforms[i][26] = c * iz
-        uniforms[i][28] = roughness
-        uniforms[i][29] = metalness
-        uniforms[i][30] = opacity
-        uniforms[i][31] = poses[id].depth
+        uniforms[i][0][0] = c * hx
+        uniforms[i][0][2] = -s * hx
+        uniforms[i][1][1] = hy
+        uniforms[i][2][0] = s * hz
+        uniforms[i][2][2] = c * hz
+        // Copy each complete column, then replace the fourth lane.
+        uniforms[i][3] = poses[id].centerWave
+        uniforms[i][3][3] = 1.0
+        uniforms[i][4][0] = c * ix
+        uniforms[i][4][2] = -s * ix
+        uniforms[i][4][3] = hx * hy * hz
+        uniforms[i][5][1] = instances[id].inverse.y
+        uniforms[i][6][0] = s * iz
+        uniforms[i][6][2] = c * iz
+        uniforms[i][7] = materials[mat].params
+        uniforms[i][7][3] = poses[id].depth
         commands[i][0] = id
-        commands[i][1] = (i * 128) as u32
         commands[i][2] = binding
         commands[i][3] = pass
     }
@@ -103,9 +97,10 @@ func packMaterial(first: usize, end: usize, mat: u32) {
 func Draw(frame: u32) -> u32 {
     // Count all three digits together. The stable scatters below only
     // change the order of keys, so their bucket sizes stay the same.
-    var low: [2048]u32
-    var mid: [512]u32
-    var high: [512]u32
+    // Each count and exclusive end is at most Instances (16,384).
+    var low: [2048]u16
+    var mid: [512]u16
+    var high: [512]u16
     for i in 0..count {
         let key = drawKey(visible[i])
         keys[i] = key
@@ -263,15 +258,42 @@ test "sparse material runs reuse pipelines and replace the previous frame" {
         assert(commands[i][0] == id)
         assert(commands[i][1] == (i * 128) as u32)
         assert(commands[i][3] == materials[mat].pass)
-        assert(uniforms[i][15] == 1.0f32)
-        assert(uniforms[i][28] == materials[mat].roughness)
-        assert(uniforms[i][29] == materials[mat].metalness)
-        assert(uniforms[i][30] == materials[mat].opacity)
-        assert(uniforms[i][31] == id as f32)
+        assert(uniforms[i][3][3] == 1.0f32)
+        assert(uniforms[i][7][0] == materials[mat].params[0])
+        assert(uniforms[i][7][1] == materials[mat].params[1])
+        assert(uniforms[i][7][2] == materials[mat].params[2])
+        assert(uniforms[i][7][3] == id as f32)
     }
     count = 1
     assert(Draw(1) == 1)
     assert(materialChanges == 1 && pipelines == 1)
     assert(commands[0][0] == 0 && commands[0][3] == 2)
-    assert(uniforms[0][30] == materials[60].opacity)
+    assert(uniforms[0][7][2] == materials[60].params[2])
+}
+
+test "a full material run packs translation and depth through the last slot" {
+    Init(0)
+    // Every counter must hold the exclusive end, including a single
+    // bucket containing the whole scene. Ties stay in instance order.
+    count = Instances
+    for i in 0..count {
+        let id = i as u32
+        visible[i] = id
+        instances[i].sortBase = staticDrawKey(id, 63, 255)
+        poses[i].centerWave[0] = i as f32
+        poses[i].centerWave[1] = -2.5
+        poses[i].centerWave[2] = 1.25
+        poses[i].depth = 64.0
+    }
+    assert(Draw(0) == Instances as u32)
+    assert(pipelines == 1 && materialChanges == 1)
+    for i in 0..count {
+        assert(commands[i][0] == i as u32)
+        assert(commands[i][1] == (i * 128) as u32)
+        assert(uniforms[i][3][0] == i as f32)
+        assert(uniforms[i][3][1] == -2.5f32)
+        assert(uniforms[i][3][2] == 1.25f32)
+        assert(uniforms[i][3][3] == 1.0f32)
+        assert(uniforms[i][7][3] == 64.0f32)
+    }
 }
