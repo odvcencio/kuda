@@ -72,7 +72,7 @@ func readAll(p: str, mut dst: []mut u8) -> usize uses /fs:ro {
     let sz = fs.fsize(fd)
     assert(sz.err == 0 && sz.val <= (dst.len as u64))
     let total = sz.val as usize
-    var off: usize = 0
+    var off: usize
     while off < total {
         let r = fs.pread(fd, off as u64, dst[off..total])
         assert(r.err == 0 && r.val > 0)
@@ -107,7 +107,7 @@ func fileSha256(rel: str, mut scratch: []mut u8) -> str uses /fs:ro {
 
 func kudaWithEnv(envVars: []str, buildArgs: []str) -> i32 uses /proc:exec {
     var args: [40]str
-    var n: usize = 0
+    var n: usize
     args[n] = "-i"
     n += 1
     args[n] = "-C"
@@ -133,8 +133,8 @@ func countCacheEntries(dirRel: str, ext: str) -> usize uses /fs:rw {
     if r.err != 0 {
         return 0
     }
-    var count: usize = 0
-    var p: usize = 0
+    var count: usize
+    var p: usize
     while p < r.val {
         let width = (listBuf[p + 16] as usize) + (listBuf[p + 17] as usize) * 256
         let start = p + 19
@@ -155,7 +155,7 @@ func findFirstFile(dirRel: str, ext: str) -> str uses /fs:rw {
     var listBuf: [65536]u8
     let r = fs.list(path(dirRel), listBuf)
     assert(r.err == 0)
-    var p: usize = 0
+    var p: usize
     while p < r.val {
         let width = (listBuf[p + 16] as usize) + (listBuf[p + 17] as usize) * 256
         let start = p + 19
@@ -189,7 +189,7 @@ func same(a: str, b: str) -> bool uses /fs:ro {
 // The byte is number skip of the first place that holds text.
 func changeByte(file: str, text: str, skip: usize, value: u8) uses /fs:rw {
     let n = readAll(file, bufA[..])
-    var at: usize = 0
+    var at: usize
     while at + text.len <= n && bufA[at..at + text.len].as_str() != text {
         at += 1
     }
@@ -502,6 +502,106 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo, /clock
     assert(hole.err == 0 && fs.truncate(hole.val, 268435457).err == 0)
     fs.close(hole.val)
     report("the cache keeps at most 256 MiB", agrees(envLarge, bFull) && !fs.exists(large) && countCacheEntries("cache_large", ".bin") == 1, "expected 1 entry")
+    // 17. Normalized comment/whitespace-insensitive hashing preserves line numbers
+    mkdir("cache_norm")
+    mkdir("norm_proj")
+    let envNorm: [1]str = [cat("KUDA_CACHE_DIR=", path("cache_norm"))]
+    let normManifest = "[package]\nname = \"normproj\"\nversion = \"0.1.0\"\n"
+    save("norm_proj/kuda.toml", normManifest)
+    save("norm_proj/main.kd", "pkg main\n// initial comment\nfunc main() -> i32 uses /io/stdout:wo {\n    let s = \"http://example.com\"\n    let raw = \"\"\"\n        a // b\n        \"\"\"\n    let bs = b\"x // y\"\n    println(\"{}|{}|{}\" , s, raw, bs.len)\n    return 0\n}\n")
+    let bNorm: [4]str = ["build", "-o", "norm_app", "norm_proj/main.kd"]
+    let rn1 = kudaWithEnv(envNorm, bNorm)
+    let shaNorm1 = fileSha256("norm_app", bufA[..])
+    let outNorm1 = runBuilt("norm_app")
+    report("norm baseline build succeeds", rn1 == 0 && outNorm1 == "http://example.com|a // b|6\n" && countCacheEntries("cache_norm", ".bin") == 1, outNorm1)
+    // Editing a // comment with same line count hits the cache
+    save("norm_proj/main.kd", "pkg main\n// completely different comment text!\nfunc main() -> i32 uses /io/stdout:wo {\n    let s = \"http://example.com\"\n    let raw = \"\"\"\n        a // b\n        \"\"\"\n    let bs = b\"x // y\"\n    println(\"{}|{}|{}\" , s, raw, bs.len)\n    return 0\n}\n")
+    let rn2 = kudaWithEnv(envNorm, bNorm)
+    let shaNorm2 = fileSha256("norm_app", bufB[..])
+    report("editing // comment hits cache", rn2 == 0 && shaNorm2 == shaNorm1 && countCacheEntries("cache_norm", ".bin") == 1, "expected cache hit (1 .bin)")
+    // Adding/removing trailing spaces, tabs, and CRLF hits the cache
+    save("norm_proj/main.kd", "pkg main   \t\r\n// trailing whitespace   \t\r\nfunc main() -> i32 uses /io/stdout:wo {  \r\n    let  s = \"http://example.com\" \t\r\n    let raw = \"\"\"\n        a // b\n        \"\"\"\n    let bs = b\"x // y\"  \r\n    println(\"{}|{}|{}\" , s, raw, bs.len)\t\r\n    return 0   \r\n}\r\n")
+    let rn3 = kudaWithEnv(envNorm, bNorm)
+    let shaNorm3 = fileSha256("norm_app", bufB[..])
+    report("trailing spaces/tabs/CRLF hit cache", rn3 == 0 && shaNorm3 == shaNorm1 && countCacheEntries("cache_norm", ".bin") == 1, "expected cache hit (1 .bin)")
+    // Touching main.kd hits the cache
+    let touchArgs: [1]str = [path("norm_proj/main.kd")]
+    assert(run("/usr/bin/touch", touchArgs) == 0)
+    let rn4 = kudaWithEnv(envNorm, bNorm)
+    let shaNorm4 = fileSha256("norm_app", bufB[..])
+    report("touching .kd file hits cache", rn4 == 0 && shaNorm4 == shaNorm1 && countCacheEntries("cache_norm", ".bin") == 1, "expected cache hit (1 .bin)")
+    // Editing block comment (preserving line count) hits the cache
+    save("norm_proj/main.kd", "pkg main\n/* block comment */\nfunc main() -> i32 uses /io/stdout:wo {\n    let s = \"http://example.com\"\n    let raw = \"\"\"\n        a // b\n        \"\"\"\n    let bs = b\"x // y\"\n    println(\"{}|{}|{}\" , s, raw, bs.len)\n    return 0\n}\n")
+    let rn5 = kudaWithEnv(envNorm, bNorm)
+    let shaNorm5 = fileSha256("norm_app", bufB[..])
+    report("block comment edit hits cache", rn5 == 0 && shaNorm5 == shaNorm1 && countCacheEntries("cache_norm", ".bin") == 1, "expected cache hit (1 .bin)")
+    // Adding a blank line (changes line numbers!) invalidates the cache
+    save("norm_proj/main.kd", "pkg main\n\n/* block comment */\nfunc main() -> i32 uses /io/stdout:wo {\n    let s = \"http://example.com\"\n    let raw = \"\"\"\n        a // b\n        \"\"\"\n    let bs = b\"x // y\"\n    println(\"{}|{}|{}\" , s, raw, bs.len)\n    return 0\n}\n")
+    let rn6 = kudaWithEnv(envNorm, bNorm)
+    report("adding blank line invalidates cache", rn6 == 0 && countCacheEntries("cache_norm", ".bin") == 2, "expected 2 cache entries")
+    // Changing string literal containing // invalidates the cache
+    save("norm_proj/main.kd", "pkg main\n\n/* block comment */\nfunc main() -> i32 uses /io/stdout:wo {\n    let s = \"http://other.example\"\n    let raw = \"\"\"\n        a // b\n        \"\"\"\n    let bs = b\"x // y\"\n    println(\"{}|{}|{}\" , s, raw, bs.len)\n    return 0\n}\n")
+    let rn7 = kudaWithEnv(envNorm, bNorm)
+    let outNorm7 = runBuilt("norm_app")
+    report("changing string with // invalidates cache", rn7 == 0 && outNorm7 == "http://other.example|a // b|6\n" && countCacheEntries("cache_norm", ".bin") == 3, outNorm7)
+    // Changing triple-quoted string containing // invalidates the cache
+    save("norm_proj/main.kd", "pkg main\n\n/* block comment */\nfunc main() -> i32 uses /io/stdout:wo {\n    let s = \"http://other.example\"\n    let raw = \"\"\"\n        a // c\n        \"\"\"\n    let bs = b\"x // y\"\n    println(\"{}|{}|{}\" , s, raw, bs.len)\n    return 0\n}\n")
+    let rn8 = kudaWithEnv(envNorm, bNorm)
+    let outNorm8 = runBuilt("norm_app")
+    report("changing triple-quoted string with // invalidates cache", rn8 == 0 && outNorm8 == "http://other.example|a // c|6\n" && countCacheEntries("cache_norm", ".bin") == 4, outNorm8)
+    // Changing byte string containing // invalidates the cache
+    save("norm_proj/main.kd", "pkg main\n\n/* block comment */\nfunc main() -> i32 uses /io/stdout:wo {\n    let s = \"http://other.example\"\n    let raw = \"\"\"\n        a // c\n        \"\"\"\n    let bs = b\"x // zz\"\n    println(\"{}|{}|{}\" , s, raw, bs.len)\n    return 0\n}\n")
+    let rn9 = kudaWithEnv(envNorm, bNorm)
+    let outNorm9 = runBuilt("norm_app")
+    report("changing byte string with // invalidates cache", rn9 == 0 && outNorm9 == "http://other.example|a // c|7\n" && countCacheEntries("cache_norm", ".bin") == 5, outNorm9)
+    // Changing a code token invalidates the cache
+    save("norm_proj/main.kd", "pkg main\n\n/* block comment */\nfunc main() -> i32 uses /io/stdout:wo {\n    let s = \"http://other.example\"\n    let raw = \"\"\"\n        a // c\n        \"\"\"\n    let bs = b\"x // zz\"\n    println(\"{}|{}|{}\" , s, raw, bs.len)\n    return 3\n}\n")
+    let rn10 = kudaWithEnv(envNorm, bNorm)
+    report("changing code token invalidates cache", rn10 == 0 && countCacheEntries("cache_norm", ".bin") == 6, "expected 6 cache entries")
+    // Changing a kuda.toml comment/space still hashes raw bytes and invalidates the cache
+    save("norm_proj/kuda.toml", cat(normManifest, "# comment in manifest\n"))
+    let rn11 = kudaWithEnv(envNorm, bNorm)
+    report("kuda.toml comment invalidates cache", rn11 == 0 && countCacheEntries("cache_norm", ".bin") == 7, "expected 7 cache entries")
+    save("norm_proj/kuda.toml", cat(normManifest, "# comment in manifest  \n"))
+    let rn12 = kudaWithEnv(envNorm, bNorm)
+    report("kuda.toml trailing space invalidates cache", rn12 == 0 && countCacheEntries("cache_norm", ".bin") == 8, "expected 8 cache entries")
+    // Adjacent tokens separated by /*c*/ never merge when comment text changes
+    save("norm_proj/merge.kd", "pkg main\nfunc main() -> i32 {\n    let/*c1*/x = 7\n    return x\n}\n")
+    let bMerge: [4]str = ["build", "-o", "merge_app", "norm_proj/merge.kd"]
+    let rm1 = kudaWithEnv(envNorm, bMerge)
+    let shaMerge1 = fileSha256("merge_app", bufA[..])
+    save("norm_proj/merge.kd", "pkg main\nfunc main() -> i32 {\n    let/*c2*/x = 7\n    return x\n}\n")
+    let rm2 = kudaWithEnv(envNorm, bMerge)
+    let shaMerge2 = fileSha256("merge_app", bufB[..])
+    let emptyArgs: [0]str = []
+    let rmRun = run(path("merge_app"), emptyArgs)
+    report("block comment between tokens hits cache without merging", rm1 == 0 && rm2 == 0 && shaMerge1 == shaMerge2 && rmRun == 7 && countCacheEntries("cache_norm", ".bin") == 9, "expected 9 cache entries and exit 7")
+    // Escaped quote inside string preserves //; escaped backslash closes string so // is stripped
+    save("norm_proj/esc.kd", "pkg main\nfunc main() -> i32 uses /io/stdout:wo {\n    let a = \"x\\\"//1\"\n    let b = \"tail\\\\\" // c1\n    println(\"{}|{}\", a, b)\n    return 0\n}\n")
+    let bEsc: [4]str = ["build", "-o", "esc_app", "norm_proj/esc.kd"]
+    let re_1 = kudaWithEnv(envNorm, bEsc)
+    let shaEsc1 = fileSha256("esc_app", bufA[..])
+    save("norm_proj/esc.kd", "pkg main\nfunc main() -> i32 uses /io/stdout:wo {\n    let a = \"x\\\"//1\"\n    let b = \"tail\\\\\" // different trailing comment\n    println(\"{}|{}\", a, b)\n    return 0\n}\n")
+    let re_2 = kudaWithEnv(envNorm, bEsc)
+    let shaEsc2 = fileSha256("esc_app", bufB[..])
+    report("escaped backslash before // comment hits cache", re_1 == 0 && re_2 == 0 && shaEsc1 == shaEsc2 && countCacheEntries("cache_norm", ".bin") == 10, "expected 10 cache entries")
+    save("norm_proj/esc.kd", "pkg main\nfunc main() -> i32 uses /io/stdout:wo {\n    let a = \"x\\\"//2\"\n    let b = \"tail\\\\\" // different trailing comment\n    println(\"{}|{}\", a, b)\n    return 0\n}\n")
+    let re_3 = kudaWithEnv(envNorm, bEsc)
+    let outEsc3 = runBuilt("esc_app")
+    report("escaped quote before // change invalidates cache", re_3 == 0 && outEsc3 == "x\"//2|tail\\\n" && countCacheEntries("cache_norm", ".bin") == 11, outEsc3)
+    // Comment edit in imported package hits cache and package-check stamp
+    mkdir("norm_imp/helper")
+    save("norm_imp/kuda.toml", "[package]\nname = \"normimp\"\nversion = \"0.1.0\"\n")
+    save("norm_imp/helper/helper.kd", "pkg helper\n// doc v1\nfunc Val() -> i32 {\n    return 9\n}\n")
+    save("norm_imp/main.kd", "pkg main\nimport normimp.helper\nfunc main() -> i32 {\n    return helper.Val()\n}\n")
+    let bNormImp: [4]str = ["build", "-o", "norm_imp_app", "norm_imp/main.kd"]
+    let ri1 = kudaWithEnv(envNorm, bNormImp)
+    let shaImp1 = fileSha256("norm_imp_app", bufA[..])
+    save("norm_imp/helper/helper.kd", "pkg helper\n// doc v2 revised comment\nfunc Val() -> i32 {\n    return 9\n}\n")
+    let ri2 = kudaWithEnv(envNorm, bNormImp)
+    let shaImp2 = fileSha256("norm_imp_app", bufB[..])
+    let riRun = run(path("norm_imp_app"), emptyArgs)
+    report("imported package comment edit hits cache", ri1 == 0 && ri2 == 0 && shaImp1 == shaImp2 && riRun == 9 && countCacheEntries("cache_norm", ".bin") == 12, "expected 12 cache entries and exit 9")
     let cleanup: [3]str = ["-rf", "--", folder]
     let cleaned = run("/bin/rm", cleanup)
     if failed != 0 {
