@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **MIR Math Builtin Coverage (`#536`)**: lowered `math.sin`, `math.cos`, `math.tan`, `math.exp`, `math.atan2`, `math.asin`, `math.acos`, and bit-exact SSA `math.copysign` directly in MIR (matching direct-backend evaluation order and mixed `f32`/`f64` rules; only `math.hypot` remains as a `math` fallback).
+- **Zero-Import `std.sci` on `--target=wasm32` (`#535`)**: added `std.sci` to `wasmLibrary` so zero-import Wasm modules can link `Interval64`/`Interval32`, `View2DF64`/`View2DF32`/`View3DF64`, `GradTape64`, `Dual64`, `DotF64`, `HypotF64`, and TurboQuant; also added value-producing `if`/`else` expressions and linked errno `-> !T` lowering in `kudac/lower.kd`.
+- **ARM64 NEON Full SIMD Parity (`#534`)**: added an AArch64 ABI-safe planner (`v3..v7, v16..v23`, protecting callee-saved `v8..v15`), NEON `f64` (`.2d`) and `i32`/`u32` (`.4s`, including native `mul.4s`) packed loops, dynamic strip-mined `0..n` loops with scalar epilogues, and cleared all remaining `slowOnArm` guards in `scripts/test_kudac_vector.kd`.
+- **MIR Packed `f64`/`i32`/`u32` Lanes & Dynamic Strip-Mined `0..n` Loops on amd64 (`#531`)**: extended amd64 MIR auto-vectorization to `f64` (`0..2`/`0..4`), `i32`/`u32` (`0..4`/`0..8`, with `vpmulld` guarded to AVX2), dynamic strip-mined `for i in 0..n` loops with `mirStripDisjoint` aliasing proofs and scalar epilogues, and hoisted loop-invariant `MAddr` address calculations.
+- **ARM64 NEON Packed `f32` Loops & `st4` Transpose (`#530`)**: added `mirArmPackedLoop` for 4- and 8-lane `f32` loops (two 4-lane NEON halves for `0..8`) with `fcmgt`+`bsl` tie/NaN-preserving ordered min/max, hardware `st4 {v0.4s..v3.4s}` stores for contiguous 4-field records (`stride == 16`), and `trn1.4s`/`trn2.4s`/`zip1.2d`/`zip2.2d` 4x4 tile transposes with `str q` stores for wider strided records.
+- **`std.sci` Outward-Rounded Intervals, Strided Views & Reverse-Mode AD Tape (`#529`)**: added [`stdlib/sci_interval.kd`](stdlib/sci_interval.kd) with bit-exact `NextUp`/`NextDown`, EFT `TwoSum64`/`TwoProd64`, directed-rounding arithmetic, `Interval64`/`Interval32`, checked zero-alloc `View2DF64`/`View2DF32`/`View3DF64` + `View2DMatMul`, and fixed-capacity `GradTape64` (`TapeCap = 1024`), plus `scripts/test_sci_intervals.kd`.
+- **Verification Hardening & Fallback Provenance (`#527`)**: recorded per-function `mir_fallback` provenance (control-character-sanitized) and `ct_scope` (`arch=<arch>,checks=no_var_div+no_secret_branch+no_secret_index+no_indirect_call`) in `--facts`, hardened `checkFactsFile` (`verify-receipt --require-facts`) with `/proc/self/fd/<fd>` `(dev, ino)` verification and an explicit 16 MiB stderr diagnostic, and added partial-state rollback in `examples/lrat/check.kd` (`insert`) and `examples/lrat/main.kd` (`readClause`).
 - On amd64, `-O2` can transpose independent streams of four or eight `f32` values into consecutive record fields. AVX2 builds can write eight fields at a time and align global arrays whose size is a multiple of 32 bytes to a 32-byte boundary.
 - On amd64, `-O2` can pack loops of four or eight independent `f32` iterations, including division, square root and ordered minimum and maximum selections. Eight iterations use one AVX2 vector on supported `--cpu=native` builds or two SSE2 vectors on generic builds. Use `--simd=scalar` to compare results. The `vectors` field in `--facts` reports how many loops use vector instructions in each function.
 - Linux builds with `--seal --facts` bind the facts file to the executable. Use [`kuda verify-receipt --require-facts`](kudac/standalone/README.md#sign-and-verify-a-sealed-program) to reject missing or mismatched reports.
@@ -19,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On amd64, casts from `f32` and `f64` to `u8`, `u16` and `u32` now use a shorter, branch-free sequence. They still saturate at the limits and convert NaN to zero.
 - The [scene benchmark](bench/scene3d/RESULTS.md) builds native and WebAssembly kernels from the same Kuda source. The native runs check two complete frames against the former C implementation. WebAssembly now accepts up to 16 MiB of global storage.
 - Removed the remaining C sources, headers and assembly. The [parser corpus](corpus/README.md) links to the archived C samples. The repository check rejects new files in these languages.
+
+### Fixed
+
+- **ARM64 NEON `mirPackedBody` Signature & Vector Test Guards (`#532`)**: updated `mirArmPackedLoop` (`kudac/standalone/mir_simd_arm64.kd`) to pass `&mut bodyPlan` and restrict to `bodyPlan.elemTy == F32`, and cleared stale `slowOnArm` guards in `scripts/test_kudac_vector.kd`.
 
 ## [0.23.0] - 2026-12-30
 
