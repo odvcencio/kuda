@@ -50,6 +50,20 @@ together. A length stop produces `finish_reason` equal to `length`. Discard
 incomplete calls. The byte-level tokenizer uses the model vocabulary and
 approximates Unicode word boundaries.
 
+Ask “Write a function to count words” or “Write a script to find errors
+in a log” to use Kuda by default. Glimmer adds a short Kuda syntax and
+file I/O reference to the system prompt for coding tasks. It looks for
+language names and source extensions in user requests. Explicit language
+requests take precedence. Inu assignments use the prompt field so the
+contents of a tool result cannot select the language.
+
+Set `"kuda_code": true` to force the reference or `"kuda_code": false`
+to disable it. Automatic selection skips the reference if it would leave
+less room than the requested token limit or 512 tokens when no limit
+is set. Check `usage.prompt_tokens_details.kuda_guide_tokens` for the
+number added. The field is absent when the reference is off. The server
+generates code. Clients such as Inu handle execution.
+
 Direct answers are the default. For a harder task, add
 `"reasoning_effort":"medium"` to the request. The other supported levels
 are `none`, `low`, `high` and `xhigh`. Glimmer signals when it has finished
