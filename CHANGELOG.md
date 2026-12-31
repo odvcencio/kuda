@@ -51,6 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- [Brushed surfaces](docs/BROWSER_SCENE.md#give-a-surface-a-clear-coat) keep their highlight direction in close-ups. Small UV charts could cause bright stripes across adjacent triangles in browser OpenPBR scenes.
+
 - [Browser OpenPBR materials](docs/BROWSER_SCENE.md#give-a-surface-a-clear-coat) can skip the work for rough diffuse reflection, fuzz and thin film when all three are off. This also works in scenes where neighboring objects use those effects.
 
 - The browser renderer groups depth reads for [reflections on polished surfaces](docs/BROWSER_SCENE.md#reflect-nearby-objects-on-polished-surfaces). It keeps the same search distances, first crossing and five refinement steps.
