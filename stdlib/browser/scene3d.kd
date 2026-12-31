@@ -502,6 +502,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     if s.heightFog {
         fragment.constants = browser.Global().Object.assign(fragment.constants ?? browser.Object.{  }, s.heightFog)
     }
+    if s.screen {
+        fragment.constants = browser.Global().Object.assign(fragment.constants ?? browser.Object.{  }, s.screen)
+    }
     // Dense scenes can spend more time shading hidden fragments than
     // projecting the same geometry twice. A depth prepass uses the same
     // vertex entry, indirect IDs and depth texture inside one render pass.
@@ -616,6 +619,12 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
         if s.mirror {
             s.mirror.backdrop = skyPipeline(s, lit, s.mirror.imageFormat, true)
         }
+    }
+    // Slot 0 writes frame 0, so its material group reads frame 1.
+    // A pair of groups keeps both render bundles immutable.
+    if s.screen {
+        s.altGroup = bind(s, s.pipeline, base.concat([entry(33, s.temporal.frames[0])]))
+        base.push(entry(33, s.temporal.frames[1]))
     }
     s.group = bind(s, s.pipeline, base)
 }
@@ -989,7 +998,12 @@ func project(s: browser.Value, enc: browser.Value, kind: str) {
     let pass = enc.beginRenderPass(browser.Object.{ label: kind, colorAttachments: targets, depthStencilAttachment: z })
     // Bindings and indirect offsets never move. A render bundle records
     // those stable draws once. Instance IDs, counts and poses stay live.
-    if !s.commands[kind] {
+    var key = kind
+    if s.screen && kind == "scene" && s.temporal.slot == 1 {
+        group = s.altGroup
+        key = "alternate"
+    }
+    if !s.commands[key] {
         let list = s.drawLists[kind]
         let instances = if list {
             s.visible
@@ -1051,9 +1065,9 @@ func project(s: browser.Value, enc: browser.Value, kind: str) {
         } else if kind == "reflection" && s.mirror.backdrop {
             drawSky(record, s.mirror.backdrop)
         }
-        s.commands[kind] = [record.finish()]
+        s.commands[key] = [record.finish()]
     }
-    pass.executeBundles(s.commands[kind])
+    pass.executeBundles(s.commands[key])
     let overlayHook = kind == "scene" && s.afterOpaque
     let separate = s.temporal || s.overlayReadsDepth
     if overlayHook && !separate {
@@ -2047,6 +2061,17 @@ func setupTemporal(s: browser.Value, opts: browser.Value) {
     let weight = setting(opts.weight ?? 0.88, 0, 0.97)
     let shutter = setting(opts.shutter ?? 0, 0, 1)
     let spread = setting(opts.spread ?? 1, 0, 1)
+    if (opts.reflections ?? null) != null {
+        let o = opts.reflections
+        require(o && browser.Type(o) == "object" && !env.Array.isArray(o), "expected reflection settings")
+        let power = setting(o.strength ?? 0.88, 0, 1)
+        let reach = setting(o.distance ?? 10, 0.001, 1000000)
+        let depth = setting(o.thickness ?? 0.085, 0.001, 1000)
+        if power > 0 {
+            require(weight > 0 && s.lightFilter && s.pbr, "screen reflections need a positive history weight, material maps and a filtered environment")
+            s.screen = browser.Object.{ rayStrength: power, rayReach: reach, rayThickness: depth }
+        }
+    }
     let settle = opts.settle ?? false
     require(browser.Type(settle) == "boolean", "temporal.settle must be a boolean")
     let h = browser.Object.{ weight: weight, shutter: shutter, phase: 0, valid: false, slot: 0, frames: [], groups: [], settle: settle && spread > 0, refined: 0 }
@@ -3790,6 +3815,91 @@ func brushedShader() -> str {
 
 // A probe stores premultiplied radiance. A filtered texel with partial
 // coverage admits the corresponding fraction of the distant sky.
+// Walk the previous resolved image in pixel space. Invert the
+// perspective projection at each step to compare depths in metres.
+// A front to back crossing is only a candidate. Reject large gaps
+// at silhouettes and keep the environment light on a miss.
+func screenShader(mirror: bool) -> str {
+    var code = ""
+    code += "@group(0) @binding(33) var lastScene:texture_2d<f32>;\n"
+    code += "override rayStrength:f32 = 0.88;\n"
+    code += "override rayReach:f32 = 10.;\n"
+    code += "override rayThickness:f32 = 0.085;\n"
+    code += "\n"
+    code += "fn screenRay(pos:vec3f,dir:vec3f,n:vec3f,rough:f32)->vec4f \x7b\n"
+    code += "    if (history.sample.z==0. || rough>=.314) \x7breturn vec4f(0);}\n"
+    if mirror {
+        code += "    if (abs(pos.y-planeY)<.0005 && n.y>.9) \x7b return vec4f(0); }\n"
+    }
+    code += "    let start=history.view*vec4f(pos,1.);\n"
+    code += "    let vector=history.view*vec4f(dir,0.);\n"
+    code += "    let h=history.projection*start;\n"
+    code += "    if (h.w<=0. || -start.z>6.*rayReach) \x7breturn vec4f(0);}\n"
+    code += "    let v=history.projection*vector;\n"
+    code += "    let ndc=h.xy/h.w;\n"
+    code += "    let first=(ndc*vec2f(.5,-.5)+.5)*history.size.xy;\n"
+    code += "    let gradient=(v.xy-ndc*v.w)*vec2f(.5,-.5)*history.size.xy;\n"
+    code += "    let speed=length(gradient);\n"
+    code += "    if (speed<=.001) \x7breturn vec4f(0);}\n"
+    code += "    let line=gradient/speed;\n"
+    code += "    let bias=max(.002,-.0014*start.z);\n"
+    code += "    let cap=rayThickness+bias;\n"
+    code += "    let noise=fract(52.982*fract(dot(floor(first),vec2f(.06711056,.00583715))+history.sample.x));\n"
+    code += "    var stepPix=1.3+noise*.94;\n"
+    code += "    var prev=0.;\n"
+    code += "    var clear=false;\n"
+    code += "    var hit=0.;\n"
+    code += "    for(var i=0;i<15;i++) \x7b\n"
+    code += "        let p=first+line*stepPix;\n"
+    code += "        let k=speed-stepPix*v.w;\n"
+    code += "        if (any(p<vec2f(.5)) || any(p>history.size.xy-.5) || k<=0.) \x7bbreak;}\n"
+    code += "        let t=h.w*stepPix/k;\n"
+    code += "        if (t>=rayReach) \x7bbreak;}\n"
+    code += "        let z=textureLoad(lastScene,vec2i(p),0).a;\n"
+    code += "        let gap=z+start.z+t*vector.z;\n"
+    code += "        if(z>0. && gap<=0. && clear) \x7b\n"
+    code += "            hit=stepPix;\n"
+    code += "            break;\n"
+    code += "        }\n"
+    code += "        clear=(gap>bias || z==0.);\n"
+    code += "        prev=stepPix;\n"
+    code += "        stepPix=stepPix*1.424+1.12;\n"
+    code += "    }\n"
+    code += "    if (hit<=0.) \x7breturn vec4f(0);}\n"
+    code += "    for(var i=0;i<5;i++) \x7b\n"
+    code += "        let mid=.5*(prev+hit);\n"
+    code += "        let p=first+line*mid;\n"
+    code += "        let t=h.w*mid/(speed-mid*v.w);\n"
+    code += "        let z=textureLoad(lastScene,vec2i(p),0).a;\n"
+    code += "        if (z>0. && z+start.z+t*vector.z<=0.) \x7bhit=mid;} else \x7bprev=mid;}\n"
+    code += "    }\n"
+    code += "    let foot=first+line*hit;\n"
+    code += "    let travel=h.w*hit/(speed-hit*v.w);\n"
+    code += "    let posZ=-(start.z+travel*vector.z);\n"
+    code += "    let center=textureLoad(lastScene,vec2i(foot),0);\n"
+    code += "    let width=posZ-center.a;\n"
+    code += "    if (center.a<=0. || width<0. || width>cap || travel<bias*2.) \x7breturn vec4f(0);}\n"
+    code += "    let margin=min(foot,history.size.xy-foot);\n"
+    code += "    let border=smoothstep(.0,24.,min(margin.x,margin.y));\n"
+    code += "    let range=1.-smoothstep(.63*rayReach,rayReach,travel);\n"
+    code += "    let startFade=smoothstep(2.,6.,hit)*smoothstep(bias*2.,bias*5.,travel);\n"
+    code += "    let fade=border*range*startFade*(1.-smoothstep(.36*cap,cap,width));\n"
+    code += "    let span=clamp(rough*rough*hit*.76,.55,6.);\n"
+    code += "    let axis=vec2f(cos(noise*1.570796),sin(noise*1.570796));\n"
+    code += "    let turn=mat2x2f(axis,vec2f(-axis.y,axis.x));\n"
+    code += "    var total=vec4f(center.rgb,1.);\n"
+    code += "    for (var j=0u;j<4u;j++) \x7b\n"
+    code += "        let delta=turn*(vec2f(f32(j&1u),f32(j>>1u))*2.-1.)*span;\n"
+    code += "        let coord=clamp(foot+delta,vec2f(.5),history.size.xy-.5);\n"
+    code += "        let tap=textureLoad(lastScene,vec2i(coord),0);\n"
+    code += "        let weight=select(0.,1.-smoothstep(.23*cap,cap,abs(tap.a-center.a)),tap.a>0.);\n"
+    code += "        total+=vec4f(tap.rgb,1.)*weight;\n"
+    code += "    }\n"
+    code += "    return vec4f(total.rgb/total.a,rayStrength*fade*smoothstep(1.,4.,total.a));\n"
+    code += "}\n"
+    return code
+}
+
 func indirectShader(s: browser.Value) -> str {
     var code = "@group(0) @binding(25) var lightWeights: texture_2d<f32>;\n"
     code += "@group(0) @binding(26) var lightSampler: sampler;\n"
@@ -3844,6 +3954,9 @@ func indirectShader(s: browser.Value) -> str {
         code += "    value += local.rgb*bounce;\n"
     }
     code += "    return value;\n}\n"
+    if s.screen {
+        code += screenShader(!(!s.mirror))
+    }
     if s.brushedBase || s.brushedCoat {
         code += brushedShader()
     }
@@ -3869,7 +3982,18 @@ func indirectShader(s: browser.Value) -> str {
     } else {
         code += "    let gloss = lightSpecular(ray,pos,rough);\n"
     }
-    code += "    var value = gloss*single+matte*(multi+b.diffuse*saturate(1.-single-multi));\n"
+    if s.screen {
+        if s.openPBR {
+            code += "    let smoothCoat=select(rough,min(sqrt(sqrt(p.ior.z*p.ior.z*p.ior.z*p.ior.z+.25*spread)),rough),p.coat.w>.04);\n"
+            code += "    let bounce=screenRay(pos,ray,b.n,smoothCoat);\n"
+        } else {
+            code += "    let bounce=screenRay(pos,ray,b.n,rough);\n"
+        }
+        code += "    let spec=mix(gloss,bounce.rgb,bounce.a*(1.-smoothstep(.095,.314,rough)));\n"
+        code += "    var value = spec*single+matte*(multi+b.diffuse*saturate(1.-single-multi));\n"
+    } else {
+        code += "    var value = gloss*single+matte*(multi+b.diffuse*saturate(1.-single-multi));\n"
+    }
     if s.openPBR {
         code += "    if p.coat.w>0. \x7b\n"
         code += "        let alpha = p.ior.z*p.ior.z;\n"
@@ -3881,7 +4005,12 @@ func indirectShader(s: browser.Value) -> str {
         } else {
             code += "        let coat = lightSpecular(ray,pos,coatR);\n"
         }
-        code += "        value = mix(value*opTint(p),coat,coatF);\n"
+        if s.screen {
+            code += "        let top=mix(coat,bounce.rgb,bounce.a*(1.-smoothstep(.095,.314,coatR)));\n"
+            code += "        value=mix(value*opTint(p),top,coatF);\n"
+        } else {
+            code += "        value = mix(value*opTint(p),coat,coatF);\n"
+        }
         code += "    }\n"
         code += "    if p.fuzz.w>0. \x7b\n"
         code += "        value = mix(value,matte*p.fuzz.xyz,saturate(p.fuzz.w*opFiber(b.nv,p.veil.y).x));\n"

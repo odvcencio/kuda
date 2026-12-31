@@ -285,6 +285,31 @@ The renderer tracks the camera and each instance transform. It rejects samples w
 
 Budget 24 extra bytes per pixel for two HDR history textures and a motion texture, about 84 MiB at 2560 × 1440, plus a copy of the instance transforms. These resources stay on the GPU.
 
+## Reflect nearby objects on polished surfaces
+
+Put a red box and a blue sphere on polished metal. Set `film.temporal.reflections` to trace short rays through the previous frame. The panorama supplies light from directions the camera missed. Turn on `settle` so a stationary camera has time to build the reflection.
+
+```kuda
+let sky = scene.daylight(browser.Object.{ turbidity: 3, brightness: 0.27 })
+let rays = browser.Object.{ strength: 0.84, distance: 6, thickness: 0.06 }
+let film = browser.Object.{ temporal: browser.Object.{ reflections: rays, settle: true } }
+let world = scene.create(browser.Object.{ environment: browser.Object.{ map: sky }, film: film, eye: [2, 2.7, 5], target: [0, 0.45, 0] })
+scene.box(world, [-0.63, 0.9, 0], [0.94, 1.8, 0.94], browser.Object.{ color: "#fc4611" })
+scene.sphere(world, [0.75, 0.64, 0.18], 0.64, browser.Object.{ color: "#2aa6d9" })
+scene.floor(world, browser.Object.{ color: "#abadc6", metallic: 1, roughness: 0.11 })
+scene.show(world)
+```
+
+Use a panorama or a probe with `prefilter: true` and a positive temporal weight. With `std.scene3d`, supply material maps too. Leave out `reflections` or set `strength` to zero to skip the work.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `strength` | 0.88 | Maximum share of the indirect specular light to replace, from 0 to 1. |
+| `distance` | 10 m | Maximum ray length, from 0.001 to 1,000,000 m. Set it to the scale of the nearby objects. |
+| `thickness` | 0.085 m | Depth tolerance at a hit, from 0.001 to 1,000 m. Lower it if objects bleed across edges. |
+
+The effect uses the existing HDR history and adds texture reads on smooth surfaces. It fades out on rough finishes, at the image border and near the ray limit. A moving object can appear one frame late. Hidden objects and objects outside the view can disappear from the reflection. The first frame after a cut uses the environment alone. Planar reflections and traced stills use their own paths.
+
 ## Fade a particle against a solid surface
 
 A soft particle can fade as it approaches a wall. A ray through a cloud can stop at the nearest solid object. For either effect, let your `afterOpaque` shader sample the renderer's depth texture.
