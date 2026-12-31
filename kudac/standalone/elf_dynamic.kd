@@ -8,8 +8,8 @@ const (
     DynInterpSize: usize = 28
     DynamicElfStart: usize = 512
     VkGotAddr: usize = 0x3fff000
-    VkDynOff: usize = 16
-    VkDynSize: usize = 160
+    VkDynOff: usize = 32
+    VkDynSize: usize = 176
     PtPhdr: usize = 6
     PtInterp: usize = 3
     PtDynamic: usize = 2
@@ -197,7 +197,18 @@ func finishDynamicELF(start: usize) {
     // Offset 0: "", offset 1: "libvulkan.so.1\0", offset 16: "vkGetInstanceProcAddr\0"
     let dynstr = b"\x00libvulkan.so.1\x00vkGetInstanceProcAddr\x00"
     raw(dynstr)
-    let dynstrSize = dynstr.len
+    // Compute-only programs keep the single Vulkan dependency. Only a
+    // program requesting both native APIs needs the WSI connection.
+    let wsi = linuxWindowUnpacked
+    let xcb = b"libxcb.so.1\x00"
+    let connect = b"xcb_connect\x00"
+    let disconnect = b"xcb_disconnect\x00"
+    if wsi {
+        raw(xcb)
+        raw(connect)
+        raw(disconnect)
+    }
+    let dynstrSize = Base + pc - dynstrAddr
     dynAlign8()
     let dynsymAddr = Base + pc
     let sym0 = pc
@@ -212,20 +223,39 @@ func finishDynamicELF(start: usize) {
     patch(sym1, 16, 4)
     patch(sym1 + 4, 0x12, 1)
     let _ = sym0
+    let imports = if wsi {
+        3usize
+    } else {
+        1usize
+    }
+    if wsi {
+        let names = [dynstr.len + xcb.len, dynstr.len + xcb.len + connect.len]
+        for name in names {
+            let at = pc
+            for i in 0..ElfDynSymSize {
+                byte(0)
+            }
+            patch(at, name, 4)
+            patch(at + 4, 0x12, 1)
+        }
+    }
     dynAlign8()
     let hashAddr = Base + pc
-    // SysV hash: nbucket=1, nchain=2, bucket[0]=1, chain[0]=0, chain[1]=0
     int32(1)
-    int32(2)
+    int32(imports + 1)
     int32(1)
     int32(0)
+    for i in 1..imports {
+        int32(i + 1)
+    }
     int32(0)
     dynAlign8()
     let relaAddr = Base + pc
-    // Single R_X86_64_GLOB_DAT relocation targeting VkGotAddr for symbol 1.
-    int64(VkGotAddr)
-    int64((1 << 32) | ElfRelaGlobDat)
-    int64(0)
+    for i in 0..imports {
+        int64(VkGotAddr + 8 * i)
+        int64(((i + 1) << 32) | ElfRelaGlobDat)
+        int64(0)
+    }
     let roEnd = pc
     let rwOff = align(roEnd, ElfPageSize)
     if rwOff + ElfPageSize > image.len {
@@ -243,9 +273,12 @@ func finishDynamicELF(start: usize) {
     dynEntry(d0 + 64, DtSyment, ElfDynSymSize)
     dynEntry(d0 + 80, DtHash, hashAddr)
     dynEntry(d0 + 96, DtRela, relaAddr)
-    dynEntry(d0 + 112, DtRelasz, ElfRelaSize)
+    dynEntry(d0 + 112, DtRelasz, ElfRelaSize * imports)
     dynEntry(d0 + 128, DtRelaent, ElfRelaSize)
-    dynEntry(d0 + 144, DtNull, 0)
+    if wsi {
+        dynEntry(d0 + 144, DtNeeded, dynstr.len)
+    }
+    dynEntry(d0 + 160, DtNull, 0)
     // Write PT_INTERP string right after the 7 program headers.
     let interp = b"/lib64/ld-linux-x86-64.so.2\x00"
     for i in 0..interp.len {
@@ -275,11 +308,16 @@ func finishDynamicELF(start: usize) {
 // On entry, r11 holds [rbp-8], the Kuda argument block:
 //   [r11+0] = result, [r11+8] = fn ptr, [r11+16..] = args 0..9.
 func vkTrampoline(name: str) -> bool {
-    if name == "vkGetProcAddrSlot" {
-        if dynamicELF {
+    if name == "vkGetProcAddrSlot" || name == "vkXcbConnectSlot" || name == "vkXcbDisconnectSlot" {
+        let slot = match name {
+            "vkXcbConnectSlot" => 8usize,
+            "vkXcbDisconnectSlot" => 16usize,
+            _ => 0usize,
+        }
+        if dynamicELF && (slot == 0 || linuxWindowUnpacked) {
             // mov rax, qword ptr [VkGotAddr]
             raw(b"\x48\x8b\x04\x25")
-            int32(VkGotAddr)
+            int32(VkGotAddr + slot)
         } else {
             raw(b"\x31\xc0")
         }
