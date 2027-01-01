@@ -4471,6 +4471,7 @@ func createFilm(config: browser.Value) -> browser.Value {
             null
         }
     }
+    let nearest = d.createSampler()
     for color in colors {
         if tinted {
             // Sample the resolved color matching this depth pass. Both
@@ -4481,7 +4482,7 @@ func createFilm(config: browser.Value) -> browser.Value {
             }
         }
         let inputs = [entry(0, color), entry(1, filmSampler), entry(2, config.depth), buf(3, s.settings)]
-        s.read = bind(s, s.reduce, inputs)
+        s.read = bind(s, s.reduce, inputs.concat([entry(15, nearest)]))
         inputs.push(entry(4, s.reduced), entry(5, glare))
         if history {
             inputs.push(entry(6, history.velocity), buf(7, history.uniform))
@@ -4798,21 +4799,37 @@ func filmShader(temporal: bool, contacts: bool, scatter: bool, graded: bool, tin
     code += "fn tap(q:vec2f) -> vec3f " + open + "\n"
     code += "    return textureSampleLevel(scene,linear,q,0).rgb;\n"
     code += "}\n"
-    code += "fn depthAt(p:vec2i) -> f32 " + open + "\n"
-    code += "    let z = textureLoad(depth,clamp(p,vec2i(0),vec2i(textureDimensions(depth))-1),0);\n"
+    code += "@group(0) @binding(15) var depthSampler: sampler;\n"
+    code += "fn filmZ(z:f32) -> f32 \x7b\n"
     code += "    let d = film.depth;\n"
     code += "    let m = d.x-d.y*z;\n"
     code += "    return clamp((d.z-d.w*z)*sign(m)/max(1e-10,abs(m)),0.0001,60000.0);\n"
     code += "}\n"
-    code += "fn radius(z:f32) -> f32 " + open + "\n"
+    code += "fn depthAt(p:vec2i) -> f32 \x7b\n"
+    code += "    return filmZ(textureLoad(depth,clamp(p,vec2i(0),vec2i(textureDimensions(depth))-1),0));\n"
+    code += "}\n"
+    code += "fn radius(z:f32) -> f32 \x7b\n"
     code += "    return clamp(film.lens.y*(1.0-film.lens.x/z),-film.lens.z,film.lens.z);\n"
     code += "}\n"
-    code += "// Preserve a coarse depth layer alongside the source radiance for\n"
-    code += "// aperture gathers. A foreground silhouette cannot borrow the sky.\n"
-    code += "@fragment fn reduce(v:Cover) -> @location(0) vec4f " + open + "\n"
-    code += "    let p = vec2i(v.uv*vec2f(textureDimensions(scene)));\n"
-    code += "    let z = min(min(depthAt(p-1),depthAt(p)),min(depthAt(p-vec2i(1,0)),depthAt(p-vec2i(0,1))));\n"
-    code += "    return vec4f(tap(v.uv),z);\n"
+    code += "// Resolve the signed blur before interpolation. Expand each footprint\n"
+    code += "// by a pixel to catch a depth edge even between two reduction blocks.\n"
+    code += "@fragment fn reduce(v:Cover) -> @location(0) vec4f \x7b\n"
+    code += "    let c = tap(v.uv);\n"
+    code += "    if film.lens.y==0. || film.lens.z==0. \x7b return vec4f(c,0); }\n"
+    code += "    let a = textureGather(depth,depthSampler,v.uv,vec2i(-1,-1));\n"
+    code += "    let b = textureGather(depth,depthSampler,v.uv,vec2i(1,-1));\n"
+    code += "    let h = textureGather(depth,depthSampler,v.uv,vec2i(-1,1));\n"
+    code += "    let k = textureGather(depth,depthSampler,v.uv,vec2i(1,1));\n"
+    code += "    let lo = min(min(a,b),min(h,k));\n"
+    code += "    let hi = max(max(a,b),max(h,k));\n"
+    code += "    let z0 = filmZ(min(min(lo.x,lo.y),min(lo.z,lo.w)));\n"
+    code += "    let z1 = filmZ(max(max(hi.x,hi.y),max(hi.z,hi.w)));\n"
+    code += "    let nearZ = min(z0,z1);\n"
+    code += "    let farZ = max(z0,z1);\n"
+    code += "    let r = radius(clamp(film.lens.x,nearZ,farZ));\n"
+    code += "    // A mixed footprint must remain invalid through a linear lookup.\n"
+    code += "    // The valid range is -60 to +60. Leave glow extraction unchanged.\n"
+    code += "    return vec4f(c,select(r,-65504.,farZ>nearZ*1.14));\n"
     code += "}\n"
     code += "fn hot(q:vec2f) -> vec3f " + open + "\n"
     code += "    let c = textureSampleLevel(reduced,linear,q,0).rgb;\n"
@@ -4879,10 +4896,9 @@ func filmShader(temporal: bool, contacts: bool, scatter: bool, graded: bool, tin
     code += "        let scale = spread*tap.z;\n"
     code += "        let q = p.uv+tap.xy*px*spread;\n"
     code += "        let sample = textureSampleLevel(reduced,linear,q,0);\n"
-    code += "        let local = radius(sample.w);\n"
-    code += "        let w = smoothstep(-1.6,0.32,abs(local)-scale);\n"
-    code += "        let nearSide = select(1.0,0.0,sample.w>z*1.14 && coc<0.0);\n"
-    code += "        let weight = w*nearSide;\n"
+    code += "        let local = sample.w;\n"
+    code += "        let accept = local>=-60. && (coc>=0. || local<0.);\n"
+    code += "        let weight = select(0.,smoothstep(-0.35,0.65,abs(local)-scale),accept);\n"
     code += "        total += weight;\n"
     code += "        sum += sample.rgb*weight;\n"
     code += "    }\n"

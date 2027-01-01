@@ -565,6 +565,12 @@ The live renderer integrates the visible part of the light above the surface's h
 
 For `scene3d.createScene3D`, supply material maps and set `areaLights` to an array of objects such as `browser.Object.{ index: 2, u: [2.4, 0, 0], v: [0, 0, 0.18] }`. Each index selects a distinct light row and cannot also select a spotlight. The row supplies the center, range and color. The radius is ignored. Omit the row from the submitted lights to disable the panel.
 
+## Hold a silhouette in focus
+
+Set `focus` to the subject distance in metres. Use a larger `stop` for a close-up that needs more of the surface in focus. The live film caps the blur radius at 16 pixels by default. Set `film.maxRadius` from 0 to 60 to change the limit. Zero turns off lens blur and leaves bloom available.
+
+The live filter uses a small depth neighborhood to keep an in-focus edge out of a blurred background. It can only sample visible surfaces. For a soft foreground that reveals detail behind it, use `render.photo` with a nonzero `aperture`.
+
 ## Soften bright reflections
 
 Try a little diffusion on a metal edge or a bright lamp against a dark wall. The [studio camera](../examples/browser_studio/main.kd) uses these settings to soften reflections on the brass trim.
