@@ -97,8 +97,9 @@ Pass options to `scene.create(browser.Object.{ ... })`:
 | Camera | Pass `eye`, `target`, `lens` (mm), `stop` (f-number), `focus` (metres), or `exposure` (stops). Focus defaults to the target distance. The live `world.camera` works with `std.camera`. |
 | Materials | Pass a hex sRGB string or an object with `color`, `roughness`, `metallic`, `gloss`, `emission`, and UV `repeat`. `color` may also be a linear RGB triple. Boxes accept a `bevel` fraction in `[0, 0.49]`. |
 | Texture maps | Set `textureSide` on the scene in texels. Each material can provide square RGBA8 `pixels` (sRGB) and linear RGBA8 `surface` maps (`normal.x`, `normal.y`, `roughness`, `metallic`). A neutral normal uses `128` in both channels. |
-| Lighting | `sun` points toward the directional light; `intensity` scales its brightness. Pass `shadows: false` to disable the shadow pass or set `shadowSide` in pixels. Point lights take `(position, linearRGB, range)` — up to 256 lights can move per frame. |
-| Display | The default HDR film uses bloom and a lens model. Pass `film: false` for a simpler display path. Provide an existing CSS-sized `canvas` or a caller-owned WebGPU `device` to integrate with another app. |
+| Lighting | `sun` points toward the directional light; `intensity` scales its brightness. Pass `shadows: false` to disable the shadow pass or set `shadowSide` in pixels. Point lights take `(position, linearRGB, range)` — up to 256 lights can move per frame. Add up to eight `scene.spotlight` cones (`spotShadowSide`, `haze`) and up to 16 `scene.areaLight` strips sharing those 256 light slots. Use `scene.daylight` or an HDR `environment.map` for panorama lighting and reflections (`environment.filteredEnergy` opts into GPU filtering for the OpenPBR energy table). |
+| Display | The default HDR film uses bloom and a lens model (`film.diffusion`, `film.halation`, `film.lut` with `scene3d.colorLut`). Pass `film: false` for a simpler display path. Provide an existing CSS-sized `canvas` or a caller-owned WebGPU `device` to integrate with another app. |
+| Atmosphere & contacts | Set `environment.heightFog` (`base`, `halfHeight`, `density`, `color`) for exponential height fog, `causticBounds` to confine caustics to a world-space box, and `film.contactRadius` / `film.contactBounce` for tinted contact shadows. On lower-level `scene3d.createScene3D`, set `overlayReadsDepth: true` so custom `afterOpaque` overlays can sample scene depth. |
 
 Add all objects, materials, and lights before calling `scene.show(world)`. `scene.show` returns a promise resolving to the ready scene (or `null` on error). Set `world.onError` to handle errors yourself; otherwise Kuda displays a diagnostic message on the page. Call `scene.destroy(world)` on teardown to release GPU allocations and event listeners without destroying a caller-supplied canvas or device.
 
@@ -168,6 +169,18 @@ For lower-level `std.scene3d.createScene3D`, pass `openPBR` alongside `pixels` a
 
 Core offline OpenPBR 1.1.1 math lives in `std.selena` — see [Selena materials and volumes](/docs/selena-materials).
 
+## Surface detail, brushed grain, decals, and atlases
+
+Browser materials layer fine detail, directional relief, and painted decals without adding live triangles:
+
+- **Fine surface detail (`material.detail`):** attach a square linear RGBA8 `surface` map (tangent normal XY, roughness shift, brightness) with `repeat` and `strength` (default `[8, 8]` and `1`).
+- **Brushed grain & relief (`openpbr.bakeGrain`, `openpbr.bakeRelief`):** bake ridge directions (and optional alpha height `relief`) or triangle height patches into square linear grain tiles (`config.grains` / `material.grain`). `bakeGrain` accepts rectangular sources via `height` for decal relief workflows. Set `filterRelief: true` to record normal variance per mip level so distant ridges keep a wider highlight (one extra RGBA8 slice per distinct filtered tile).
+- **Painted & projected decals (`material.decal`, `openpbr.bakeDecal`, `openpbr.bakeDecalLayers`):** paint straight-alpha sRGB decals with optional `roughness` and `metallic` overrides over base materials. `bakeDecal` projects multiple orthographic views onto a curved mesh with a size-indexed occluder grid to accelerate visibility tests; `bakeDecalLayers` pairs color and surface relief from the same winning view at each sample.
+- **Mixed tile sizes:** active decals and grain maps may use distinct square side lengths; each distinct size gets its own texture array binding (staying within the device's `maxSampledTexturesPerShaderStage` limit), while single-size scenes keep the original bindings.
+- **Per-instance UV atlases (`uvRects`):** in `std.scene3d`, attach a `Float32Array` of `[u, v, width, height]` rectangles per 80-byte instance row so one mesh and texture layer displays distinct labels across culling, reflections, and `std.render.pack`.
+- **Window interiors (`material.interior`):** pass a room-box `pixels` map, `depth`, and optional `columns`/`rows` grid to project parallax interiors behind window frames in live views, planar reflections, and reflection probes.
+- **Box occlusion & visibility bakes:** add `scene3d.occlusionShader()` to custom WGSL for textureless `boxOcclusion(point, normal, halfSize)` contact shadows under moving parts, or call `render.bakeVisibility(device, mesh, options)` to bake GPU cosine-weighted bent normals and ambient visibility onto rigid assemblies.
+
 ## Temporal antialiasing and motion blur (`film.temporal`)
 
 Enable temporal filtering on the HDR film to stabilize subpixel edges and add shutter-based motion blur. See [`examples/browser_motion/main.kd`](https://github.com/odvcencio/kuda/blob/main/examples/browser_motion/main.kd):
@@ -186,6 +199,10 @@ Pass `temporal: true` to use defaults, or configure each field:
 | `weight` | `0.88` | Maximum fraction of previous frame kept (`0` to `0.97`). Lower it if lighting changes rapidly. |
 | `spread` | `1` | Width of the 8-sample subpixel jitter pattern in pixels (`0` to `1`). `0` disables jitter. |
 | `shutter` | `0` | Exposure as a fraction of the last frame interval (`0` to `1`). Blur is capped at 32 pixels. |
+| `settle` | `false` | Refine a stationary view with nine samples, then stop drawing until the next input or resize (requires positive `spread`; automatic settling is disabled when `onTick` or `onEncode` is set, and refinement skips custom GPU hooks). |
+| `reflections` | off | Enable screen-space reflections (`strength`, `distance`, `thickness`) by marching previous HDR history and falling back to the environment panorama or prefiltered probe at edges. Requires positive temporal `weight`, material maps, and a panorama or prefiltered probe; missing prerequisites fail initialization. |
+
+For offline motion blur or multi-pose exposure, call `scene.expose(world, samples, poseFn)` (or `scene3d.exposeScene3D` at the lower level) to average 2 to 256 full linear-light renders into row-banded buffers sized for device limits.
 
 After a camera cut, seek, or object teleport, import `std.scene3d` and call `scene3d.resetHistory(world.renderer)` before the next draw. The next frame starts with a centered sample and zero motion blur. Continuous motion needs no reset, and canvas resizes automatically allocate fresh history.
 
@@ -256,6 +273,11 @@ let done = browser.Await(render.capture(world, browser.Object.{ samples: 64, bou
 - Point lights are copied directly; the studio sun is approximated as a distant square area light. Pass `lights` to override both with custom point or area lights.
 - Focus distance and aperture come from `world.camera` (pass `aperture: 0` for a pinhole).
 - For dynamic meshes, the tracer reads vertices, poses, and lights from the same GPU snapshot (`renderer.snapshot(scene)`) without touching CPU buffers.
+- **Traced surface & OpenPBR layers:** by default (`textured: true`), stills sample instance UV rectangles, decal pigment and finish, fine detail, grain relief, and opaque OpenPBR layers at every bounce (matching brushed and coated highlights in reflections). Pass `textured: false` to trace packed materials only.
+- **Scrambled Sobol sampling:** pass `sampling: "sobol"` (and optional `seed`) to spread samples evenly across pixels, lens, and lights for fine edges and shallow focus; `"independent"` stays the default.
+- **Guided denoiser:** pass `denoiser: "guided"` (with `denoise` in `[0, 1]`, default `0.05`) for a display-only filter guided by first-hit depth, normal, color, and finish (8 extra GPU bytes per pixel; accumulated HDR light stays raw). Single-sample captures fall back to the default `"range"` filter.
+- **High-resolution targets:** pass a caller-owned single-sample 2D `target` texture larger than the live canvas (same aspect ratio and format). Light buffers split into horizontal bands automatically (tunable via `rowsPerBuffer`) so large captures stay within per-binding limits while keeping the live frame unchanged.
+- **Thin glass panes:** pass `panes: [{ mesh, ior, tint }]` (`ior` in `[1, 3]`, default `1.5`; linear RGB `tint` in `[0, 1]`) to trace thin parallel sheets outside opaque meshes, summing reflections and straight-through tinted transmission (up to 16 crossings).
 - Pause animation and camera input while capturing, and await the returned promise before starting another capture or destroying the scene.
 
 ## Related chapters
