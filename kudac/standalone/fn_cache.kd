@@ -1204,7 +1204,7 @@ func fnArm64InDarwinImports(targetPage: usize) -> bool {
     }
     let lo = Imports >> 12
     let hi = (Imports + importName.len * 8 + 4095) >> 12
-    return targetPage >= lo && targetPage <= hi
+    return targetPage >= lo && targetPage < hi
 }
 
 func fnArm64InCheckSet(at: usize, nChecks: usize) -> bool {
@@ -1379,7 +1379,7 @@ func fnArm64ScanPcRels(from: Mark, codeLen: usize, nChecks: usize) -> bool {
             }
             if !isLink && !(ins == 0x14000000 && fnArm64InCheckSet(at, nChecks)) {
                 let dest = at + (fnSext(ins & 0x3ffffff, 26) << 2)
-                if dest < from.pc || dest > endPC {
+                if dest < from.pc || dest >= endPC {
                     if (ins & 0x80000000) != 0 {
                         // External BL not tracked by linkAt: fail closed.
                         return false
@@ -1390,12 +1390,15 @@ func fnArm64ScanPcRels(from: Mark, codeLen: usize, nChecks: usize) -> bool {
                     }
                 }
             }
+        } else if (ins & 0xff000010) == 0x54000010 {
+            // BC.cond (unhandled hint-conditional branch; fail closed)
+            return false
         } else if (ins & 0xff000010) == 0x54000000 || (ins & 0x7e000000) == 0x34000000 {
             // B.cond / CBZ / CBNZ
             let imm19 = (ins >> 5) & 0x7ffff
             if !(imm19 == 0 && fnArm64InCheckSet(at, nChecks)) {
                 let dest = at + (fnSext(imm19, 19) << 2)
-                if dest < from.pc || dest > endPC {
+                if dest < from.pc || dest >= endPC {
                     let tk = fnArm64ClassifyDest(dest)
                     if tk == 255u8 || !fnArm64NotePcRel(rel, tk, FnInstArm64CondBranch) {
                         return false
@@ -1406,7 +1409,7 @@ func fnArm64ScanPcRels(from: Mark, codeLen: usize, nChecks: usize) -> bool {
             // TBZ / TBNZ
             let imm14 = (ins >> 5) & 0x3fff
             let dest = at + (fnSext(imm14, 14) << 2)
-            if dest < from.pc || dest > endPC {
+            if dest < from.pc || dest >= endPC {
                 return false
             }
         }
@@ -1419,7 +1422,7 @@ func fnArm64ScanPcRels(from: Mark, codeLen: usize, nChecks: usize) -> bool {
 // and right before faults(). Returns encoded length, or 0 if ineligible.
 func fnBlobCapture(f: usize, from: Mark, keySha: []u8, mut out: []mut u8) -> usize uses /io/stderr:wo, /io/stdout:wo {
     let armExtLen: usize = if arm64 {
-        8
+        16
     } else {
         0
     }
@@ -1475,7 +1478,8 @@ func fnBlobCapture(f: usize, from: Mark, keySha: []u8, mut out: []mut u8) -> usi
     }
     if arm64 {
         fnPutU64(out, at, from.pc as u64)
-        at += 8
+        fnPutU64(out, at + 8, fnCacheSavedTextCount as u64)
+        at += 16
     }
     // 1. Raw machine code bytes
     if codeLen > out.len - at {
@@ -1704,7 +1708,7 @@ func fnBlobCapture(f: usize, from: Mark, keySha: []u8, mut out: []mut u8) -> usi
 // Strictly validate KDFN1 header, key, bounds, flags, placeholders, non-overlap, and checksum.
 func fnBlobValidate(blob: []u8, expectedKey: []u8) -> bool {
     let armExtLen: usize = if arm64 {
-        8
+        16
     } else {
         0
     }
@@ -1756,7 +1760,11 @@ func fnBlobValidate(blob: []u8, expectedKey: []u8) -> bool {
     }
     if arm64 {
         let capPC = fnGetU64(blob, FnBlobHdrLen + RightWords * 8)
-        if (capPC & 3u64) != 0u64 || capPC > (image.len as u64) {
+        let savedTxt = fnGetU64(blob, FnBlobHdrLen + RightWords * 8 + 8)
+        if (capPC & 3u64) != 0u64 || capPC > (image.len as u64) || (codeLen as u64) > (image.len as u64) - capPC {
+            return false
+        }
+        if savedTxt >= (texts.len as u64) {
             return false
         }
     }
@@ -1982,12 +1990,17 @@ func fnBlobApplyWithKey(f: usize, blob: []u8, expectedKey: []u8) -> bool uses /i
     let ownMate = tokens[ownBody].mate
     let ownSpan = ownMate - ownBody
     let armExtLen: usize = if arm64 {
-        8
+        16
     } else {
         0
     }
     let capPC: usize = if arm64 {
         fnGetU64(blob, rightsOff + RightWords * 8) as usize
+    } else {
+        0
+    }
+    let savedCapTextCount: usize = if arm64 {
+        fnGetU64(blob, rightsOff + RightWords * 8 + 8) as usize
     } else {
         0
     }
@@ -2021,7 +2034,14 @@ func fnBlobApplyWithKey(f: usize, blob: []u8, expectedKey: []u8) -> bool uses /i
             if libraryText != 0 && expectedId == libraryText {
                 return false
             }
-            if expectedId >= 1 && expectedId <= textCount {
+            if expectedId <= savedCapTextCount {
+                // Pre-existing slot from capture time: must already match verbatim.
+                // Never recreate missing pre-existing slots in sorted ID order, since
+                // fresh compilation would intern them in function-reference order.
+                if expectedId == 0 || expectedId > textCount || texts[expectedId].data.bytes() != blob[lo..lo + llen] {
+                    return false
+                }
+            } else if expectedId >= 1 && expectedId <= textCount {
                 if texts[expectedId].data.bytes() != blob[lo..lo + llen] {
                     return false
                 }
