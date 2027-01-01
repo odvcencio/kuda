@@ -19,7 +19,7 @@ func main() uses /io/stdout:wo {
 
 ### Standard library completeness vs. layered dependencies
 
-One self-hosted pure-Kuda binary bundles the compiler, formatter, strict linter, test runner, formal verifier, LSP/MCP servers, and **58 embedded `std.*` modules** (listed in `kudac/standalone/native.libs`), plus compiler-linked `std.text`, `std.sort`, and `std.crypto`. Most CLI tools, network services, cryptographic protocols, data-format parsers, CGI renderers, native windows, and sandboxed workers need **zero external dependencies**.
+One self-hosted pure-Kuda binary bundles the compiler, formatter, strict linter, test runner, formal verifier, LSP/MCP servers, and **59 embedded `std.*` modules** (listed in `kudac/standalone/native.libs`), plus compiler-linked `std.text`, `std.sort`, and `std.crypto`. Most CLI tools, network services, cryptographic protocols, data-format parsers, CGI renderers, native windows, and sandboxed workers need **zero external dependencies**.
 
 Pull in an external package only when it adds a substantial architectural layer above `std.*`:
 
@@ -229,6 +229,7 @@ The [compiler manual](../kudac/standalone/README.md#fetch-a-module) describes `k
 | `std.task` | check KDT1 and KDJ1 frames; add up numbers in a fixed tree order | `Crc32c(data: []u8) -> u32` |
 | `std.cell` | supervise Linux sealed ELF workers and pinned macOS/Windows workers over framed pipes; Linux shared memory helpers | `Spawn(cfg: CellConfig) -> CellHandle ! CellErr uses /fs:ro, /proc:exec`, `SpawnPinned(cfg: CellConfig, image: []u8) -> CellHandle ! CellErr uses /fs:ro, /proc:exec`, `VerifySeal`, `Probe`, `ShmCreate`, `ShmAttach` |
 | `std.window` | thin cross-platform native window surface (static X11 wire-protocol runtime on Linux with zero CGo/`dlopen`, Win32 GDI on Windows; XRGB8888 top-down buffers) | `Open(title: str, width: usize, height: usize, visible: bool) -> Window ! WindowErr uses /window:rw`, `PackRgb(r: u8, g: u8, b: u8) -> u32` |
+| `std.evdev` | pure zero-capability decoder for 24-byte little-endian Linux `input_event` mouse packets (64-bit `timeval`), shared by direct-display console input and replay tests (`kudac/standalone/runtime/pointer/pointer.kd`) | `MousePacket(m: &mut ConsoleMouse, packet: []u8, width: i32, height: i32, wheel: &mut i32) -> !bool` |
 
 ### Network
 

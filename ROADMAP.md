@@ -2,23 +2,43 @@
 
 This page says what is planned for Kuda and which version shipped what. The [changelog](CHANGELOG.md) has the details of each version, and the [language specification](docs/SPEC.md) describes the language as it is.
 
-## Proposed for `v0.24.0` — Native verifiers and reproducible grading
+## Formalized path to `v0.30.0` (Freeze / RC)
 
-Someone receiving a Kuda verifier should be able to check which executable ran, which resources it can use and how to reproduce a disputed verdict. A proof checker and a grader for model outputs need the same three things.
+The pre-`v1.0` course moves Kuda through four milestones toward a frozen `v0.30.0` release candidate. Each milestone names concrete deliverables and exits only on measured verification.
 
-1. **Check the build.** Carry the results of `@assert_fact`, `@realtime` and `@constant_time` through compilation and bind the per-function facts to the sealed executable. A recipient who pins the publisher's key should be able to reject a changed program, policy or facts file offline. Report skipped checks and unknown bounds explicitly.
-2. **Check the proof.** Start with [a streaming LRAT checker](examples/lrat/README.md). Compare its verdicts with an independent checker on real solver output and invalid certificates. Publish binary size, peak resident memory, bytes per second and the live clause limits alongside the inputs. The initial Linux/amd64 executable target is under 200 kB.
-3. **Reproduce the verdict.** Grade the same Lean declarations with one worker and with a preloaded pool. Require the same decisions, including rejections and resource limits. Replay a disputed submission in one worker and identify the first difference. Today a tape cannot follow a fork. Keep the replay build separate from the measured release build.
+### Milestone 1 (`v0.25.0`) — Zero rough edges & multi-OS host toolchain
 
-### Where the language goes next
+- **Compiler, bounds, and I/O fixes (`#609`):** resolve remaining MIR, bounds-checking, and runtime I/O issues surfaced in real workloads.
+- **Sandboxed test execution (`#620`):** add `kuda test --cell` so test suites can run inside sealed worker isolation.
+- **Linux desktop input & resize (`#560`):** add Linux gamepad support and live X11 window resize handling in the native window runtime.
+- **Embedded-asset tests:** add `kuda test --embed` so `@embed_bytes` tests run directly without manual wrapper harnesses.
+- **Full non-`main` `uses` enforcement:** close remaining capability-checking gaps beyond currently enforced declared non-`main` `uses` rows (`kudac/standalone/authority.kd`), including transitive and undeclared library/helper boundaries.
+- **Explicit `Vec<T, N>` on `wasm32` `simd128`:** lower explicit SIMD vector types directly to WebAssembly `0xfd` `simd128` instructions.
+- **Close remaining `KD2415` paper cuts:** eliminate remaining false positives and rough edges around `KD2415`.
+- **First-class native host compilers:** ship native `darwin/arm64` and `windows/amd64` host compiler releases with self-host fixed-point receipts alongside `linux/amd64`.
 
-| Direction | Evidence needed before a guarantee |
-| --- | --- |
-| Compiler and parser verification | Compare operations in static single assignment form (SSA) with emitted instructions, including traps. Record which functions use the optimizing compiler and where it falls back. |
-| Interval arithmetic and analytic certificates | Make rounding part of each checked operation. Compare enclosures against exact reference values on amd64 and arm64, including subnormals and overflow. Keep reassociation and contraction out of strict calculations. |
-| Constant-time code | Extend the native machine-code checks across calls and mutable memory. State the supported instructions and targets in the receipt. Refuse a requested guarantee when analysis is incomplete. |
-| Inference and portable kernels | Start with `@fsm` for constrained decoding and a bounded cache. Compare one typed `@kernel` with a scalar reference on real NVIDIA, Apple and WebGPU devices before extending it to attention and quantization. |
-| Training and simulation | Define strided views and `@grad` rules on the shared intermediate representation. Check gradients against independent examples. Separate replay of host inputs from numerical agreement on devices. |
+### Milestone 2 (`v0.26.0`) — Instant builds & clean ecosystem consolidation
+
+- **On-demand library parsing and codegen:** parse and emit only the library code reachable from the target program.
+- **Parallel per-function MIR codegen:** compile independent MIR functions concurrently across host cores.
+- **Content-addressed per-function machine-code cache:** target under 25 ms incremental rebuilds on unchanged functions.
+- **Physical 3D consolidation:** keep 100% of 3D rendering in Kuda (`std.selena`, `std.render`, `std.scene`, `std.scene3d`, `std.camera`, `std.color`, `std.gpu`, `std.window`, `std.mtlx`, `std.usda`, `std.stage`, `std.studio`, `std.keyframes`, and `stdlib/browser/*`) and 100% of web framework utilities in [Shimu](https://github.com/odvcencio/shimu).
+- **Cross-package LSP rename & `kuda fix`:** add workspace-aware symbol renaming in the LSP server and automated remediation in `kuda fix`.
+
+### Milestone 3 (`v0.27.0`–`v0.28.0`) — Proof-carrying computing, portable `@kernel` & native `@grad`
+
+- **Enforced `@requires` / `@ensures`:** carry preconditions and postconditions through checking and verification, refusing incomplete proofs explicitly.
+- **Complete offline `kuda verify-receipt`:** bind the executable, seal manifest, `--facts` report, proof digests, and ML-DSA-65 signature into one offline check that rejects any modified artifact.
+- **Wycheproof & differential crypto harness:** continuously test `std.tls`, `std.mldsa`, and `std.ec` against Wycheproof vectors and independent reference implementations.
+- **Portable `@kernel`:** compare typed `@kernel` execution across PTX, Metal, Vulkan, and WebGPU against a scalar reference on real hardware.
+- **MIR-lowered `@grad` & `Interval64` certificates:** lower differentiable `@grad` rules on MIR and verify outward-rounded `Interval64` enclosures against exact reference values on `amd64` and `arm64`, keeping reassociation and contraction out of strict calculations.
+- **Reproducible one-command flagship suite:** ship a single command that reproduces benchmarks and proof artifacts (including the [streaming LRAT checker](examples/lrat/README.md) with binary size, peak RSS, bytes/s, and live clause limits).
+
+### Milestone 4 (`v0.30.0` RC Freeze → `v1.0.0` Held)
+
+- **Contract freeze:** freeze [`docs/SPEC.md`](docs/SPEC.md), `kuda.toml`/`kuda.lock`, `KDxxxx` diagnostic codes, the capability grammar, the receipt wire schema, and Tier-1 `std.*` APIs.
+- **Day-1 distribution:** publish signed multi-platform releases, Homebrew, winget, `.deb`, and `FROM scratch` sealed container packages, plus packaged IDE LSP extensions.
+- **External beta sign-off:** gather sustained external beta usage and fix regressions before considering `v1.0.0`.
 
 ## Planned: `v1.0.0`, held
 
@@ -28,13 +48,7 @@ Someone receiving a Kuda verifier should be able to check which executable ran, 
 - Applications written in Kuda run reliably in production on its platforms.
 - The maintainer signs it off.
 
-When that is so, `v1.0.0` will:
-
-- freeze the language contract in [docs/SPEC.md](docs/SPEC.md),
-- freeze the format of `kuda.lock`,
-- ship signed releases for several platforms.
-
-Until then, versions are `v0.x.y`, and a new one can change the language.
+Until those criteria and the `v0.30.0` contract freeze are met, versions remain `v0.x.y`, and a new release can change the language.
 
 ## Shipped
 
@@ -42,6 +56,9 @@ Each line names what that version added and the repository still has.
 
 | Version | Main additions |
 | --- | --- |
+| `main` (post-`v0.24.2`) | Native desktop Vulkan/Metal/direct display (`--direct-display`, `gpu.present_capture_spirv`, `KUDA_MOUSE_DEVICE`, `KUDA_VULKAN_DEVICE`, Windows `proc.start_pipes` & local Unix stream sockets, cell helper fd cleanup & DNS-over-TCP fallback), `std.window`/`std.cell`/`std.evdev`/`std.camera`, browser OpenPBR & path-tracing suite (panorama/daylight sky, brushed grain/anisotropy, projected & relief decals, per-instance UV atlases, box occlusion, ambient visibility bake, bounded caustics, SSR, film LUT, lens diffusion/halation, height fog, area & shadowed spotlights, shutter exposure, `film.temporal` TAA/settle, scrambled Sobol sampling, guided stills, high-res banded captures, thin glass panes, mixed tile sizes, size-indexed decal visibility, `std.water`), and the 46-chapter Shimu-powered handbook site |
+| `v0.24.2` | `kuda verify` guarded-term interning fix in `kudac/verify_blocks.kd` allowing matching `guarded` state on compound arithmetic nodes while keeping singleton equality in `vb_same` restricted to unguarded `VBNumber` terms |
+| `v0.24.1` | `kuda verify` guard-scoped compound bounds and interning soundness fixes (`kudac/verify_finite.kd`, `kudac/verify_blocks.kd`) |
 | `v0.24.0` | `docs/KUDA_STYLE_GUIDE.md` + offline `kuda style`, Go-style `kuda test ./...` & `KD7020`/`KD7021`, zero-arg `||` lambdas, `net.local_addr`/`fs.remove_all`/`os.arg`, signed `kuda verify` + guarded arithmetic, and browser/wasm32/`scan_package`/`CapGpuCtl` dogfood fixes |
 | `v0.23.0` | Deep CGI `std.render` engine (`envmap`, `volume_transport`, `guiding`, `gpu_scene`, `pipeline`, OpenEXR 2.0+, Naga WGSL), `gpu.dispatch_spirv` stub + Vulkan override, `--target=wasm32` zero-import `std.text`/`std.json`, selective imports (with aliases, constant-only imports, local shadowing), and full `T ! E` / `void ! E` error-union lowering (`std.json.ReadU64`) |
 | `v0.22.0` | Wave 2 FTLC + MIR overdrive (signed magic div, AVX2+FMA dot/SIMD, self-TCO, `gtsv3raw` cache, PGO-in-MIR), whole-codebase idiomatic Kuda pass (280 `.kd` files, `mir_loops.kd` refactor), flat `lw_match`, zero `kuda lint` overflows, `--strict` `KD7019`, hardened `IDIOMATIC_KUDA.md`, doubled `.bss` capacity tables (`image`/`library` 32 MiB, `tokens` 4M, `decls`/`funcs` 65k), early/bundle/per-package check caches |

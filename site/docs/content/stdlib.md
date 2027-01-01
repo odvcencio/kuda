@@ -93,6 +93,7 @@ Only the functions that you call end up in your program. Find a declaration by n
 | [`std.color`](/api/std.color) | CIE 1931 colorimetry, color-space matrices, spectral transport, and ACES 2.0 transforms |
 | [`std.imageqa`](/api/std.imageqa) | CIEDE2000, SSIM, high-pass ratios, luminance stats, and worst-tile diffing |
 | [`std.window`](/api/std.window) | Native desktop windows, frame/Vulkan presentation, overlays, and input polling |
+| [`std.evdev`](/api/std.evdev) | Pure Linux `input_event` mouse packet decoder for direct display and replay tests |
 | [`std.gpu`](/api/std.gpu) | Coarse `/gpu` KFG4 frame graphs, cache keys, lease-aware LRU, and compute dispatches |
 | [`std.scene`](/api/std.scene) | Describe a scene in layers |
 | [`std.scene3d`](/api/std.scene3d) | Wire packets and WebGPU command encoding for 3D scenes |
@@ -2826,6 +2827,10 @@ Post-quantum mesh identity generation (`GenerateIdentity`, `IdentityFingerprint`
 ### std.window
 
 Opens native desktop windows (`Open`, `Present`, `Poll`, `SetTitle`, `Wait`, `Close`, `PackRgb`, `uses /window:rw`) across Linux (XCB or `--direct-display` Vulkan), macOS, and Windows (including `window.accelerate()` and `window.overlay()`). See [3D scenes](/docs/scene3d#native-desktop-rendering) and [`/api/std.window`](/api/std.window).
+
+### std.evdev
+
+Zero-capability decoder for 24-byte little-endian Linux `input_event` mouse packets (64-bit `timeval`). Provides `ConsoleMouse` (`x`, `y`, `buttons`, `dx`, `dy`, `wheel`, `pending`, `dropped`) and `MousePacket(m: &mut ConsoleMouse, packet: []u8, width: i32, height: i32, wheel: &mut i32) -> !bool`. Returns `true` on a button edge or sync loss (`SYN_DROPPED`), and publishes motion and buttons together on `SYN_REPORT`. Shared by `--direct-display` console input and headless virtual-mouse replay tests. See [`/api/std.evdev`](/api/std.evdev).
 
 ### std.gpu
 
