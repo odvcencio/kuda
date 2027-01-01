@@ -1,5 +1,7 @@
 # Benchmarks
 
+For interactive graphics, run [Dock 07 or High Pass](bench/scene3d/live/README.md) at 2560 × 1440. The [frame pacing guide](bench/scene3d/live/README.md#check-frame-pacing) explains how to compare GPU time, browser callbacks and the number of frames that finish on a 120 Hz schedule. The schedule alone cannot tell you how many frames reached the display.
+
 This page has three parts: the one-command flagship showcase, sizes that you can measure yourself in a minute, and a record of measurements from earlier versions.
 
 ## One-command flagship showcase
