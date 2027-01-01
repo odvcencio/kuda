@@ -556,7 +556,9 @@ func submit(live: browser.Value, i: browser.Value) {
     let ex = live.ex
     let start = clock.now()
     var n = 0
-    if live.market {
+    if live.terrain {
+        n = browser.Global().highPass.sample(live.terrain, i, live.poseTime)
+    } else if live.market {
         n = market.sampleMarket(live.market, i, live.poseTime ?? (i / 120))
         if live.market.physics {
             browser.Global().marketPhysics.prepare(live.market.physics, i)
@@ -568,16 +570,21 @@ func submit(live: browser.Value, i: browser.Value) {
         n = ex.scene_field(i)
     }
     let built = clock.now()
-    check(n > 0 && (live.market || n <= live.buffer.length), "invalid frame")
-    if !live.path && !live.market {
+    check(n > 0 && (live.scene || n <= live.buffer.length), "invalid frame")
+    if !live.path && !live.scene {
         check(ex.scene_copy_frame(live.base, n) == n, "truncated packet")
     }
     let copied = clock.now()
-    if live.market {
+    if live.scene {
         if live.timer {
             live.timer.armed = true
         }
-        market.drawMarket(live.market)
+        if live.terrain {
+            let t = live.terrain
+            renderer.renderScene3D(t.renderer, t.frame, t.pose, t.lights)
+        } else {
+            market.drawMarket(live.market)
+        }
     } else if live.path {
         drawIndirect(live.path, live.buffer.subarray(0, n))
     } else {
@@ -637,16 +644,22 @@ func loadPhysics() {
 }
 
 // Install camera input only in the interactive preview.
-func liveControls(s: browser.Value, params: browser.Value) {
+func liveControls(s: browser.Value, params: browser.Value, terrain: bool) {
     let env = browser.Global()
     let doc = env.document
-    doc.title = "Meridian · Dock 07 · Kuda scene3d"
+    doc.title = if terrain {
+        "Meridian · High Pass · Kuda scene3d"
+    } else {
+        "Meridian · Dock 07 · Kuda scene3d"
+    }
     doc.body.className = "live"
     if params.has("hud") {
         doc.body.classList.add("hud")
     }
     let canvas = doc.querySelector("canvas")
-    operator.connect(s, canvas, params)
+    if !terrain {
+        operator.connect(s, canvas, params)
+    }
     let fullscreen = |e: browser.Value| {
         if doc.fullscreenElement {
             doc.exitFullscreen()
@@ -703,9 +716,11 @@ func run() {
     context.configure(browser.Object.{ device: device, format: "bgra8unorm", alphaMode: "opaque" })
     let live = browser.Object.{ build: browser.Array(), copy: browser.Array(), replay: browser.Array(), cpu: browser.Array(), bytes: 0, measure: false }
     let port = params.has("dock") || params.has("market")
+    let terrain = params.has("terrain")
+    check(!(terrain && port), "Choose either terrain or Dock 07")
     // The wave field is a separate Wasm workload. The dock owns its
     // mesh buffers and never has to boot a field client to draw a frame.
-    if !port {
+    if !port && !terrain {
         let source = browser.Await(env.fetch("client.wasm"))
         check(source.ok, "could not load the wave field")
         let module = browser.Await(env.WebAssembly.compile(browser.Await(source.arrayBuffer())))
@@ -720,7 +735,10 @@ func run() {
         }
     }
     device.pushErrorScope("validation")
-    if port {
+    if terrain {
+        browser.Await(loadModule("./terrain.mjs", "Start the preview with --terrain to build High Pass"))
+        live.terrain = browser.Await(env.highPass.setup(device, context, canvas, params))
+    } else if port {
         var model = false
         var gpuModel = false
         if params.has("nedo") || params.has("physics") {
@@ -745,8 +763,9 @@ func run() {
     }
     // Allocate and exercise the query pages before starting the clock.
     // Reuse the first page only after the warm-up queue has drained.
-    let interactive = params.has("live") && live.market
-    let meter = if interactive {
+    live.scene = live.market ?? live.terrain
+    let interactive = params.has("live") && live.scene
+    var meter = if interactive || terrain {
         null
     } else {
         timestamps(device, n, live.market)
@@ -758,6 +777,14 @@ func run() {
         submit(live, i)
         if i % 3 == 2 {
             browser.Await(device.queue.onSubmittedWorkDone())
+        }
+    }
+    if terrain {
+        // The terrain and sun are fixed. The first draw populates the
+        // shadow map and subsequent frames only sample it.
+        browser.Await(env.highPass.settle(live.terrain))
+        if !interactive {
+            meter = timestamps(device, n, live.terrain)
         }
     }
     if meter && meter.set {
@@ -784,11 +811,16 @@ func run() {
         if validation {
             browser.Throw(validation.message)
         }
-        liveControls(live.market, params)
+        liveControls(live.scene, params, terrain)
         let status = env.document.querySelector("pre")
         let pendingFrames = browser.Array()
         let budget = 1000 / 120
-        let counts = browser.Object.{ submitted: 0, callbacks: 0, skipped: 0, gapSlots: 0, gaps: 0, time: 0, fps: 0, hz: 0, market: live.market.info }
+        let counts = browser.Object.{ submitted: 0, callbacks: 0, skipped: 0, gapSlots: 0, gaps: 0, time: 0, fps: 0, hz: 0 }
+        if terrain {
+            counts.terrain = live.terrain.info
+        } else {
+            counts.market = live.market.info
+        }
         env.liveStats = counts
         let measure = params.has("measure")
         let completions = []
@@ -830,8 +862,10 @@ func run() {
             if measure {
                 arrivals.push(env.performance.now() - tick)
             }
-            let scene = live.market
-            operator.update(scene)
+            let scene = live.scene
+            if !terrain {
+                operator.update(scene)
+            }
             if scene.paused {
                 // Redraw a held frame only while the operator is moving
                 // the camera. Do not advance the scene or rewind physics.
@@ -894,7 +928,7 @@ func run() {
                     skips += due - 1
                     counts.skipped += due - 1
                     for j in 1..due {
-                        if live.market.model {
+                        if live.market && live.market.model {
                             market.prepareMarket(live.market, step)
                             market.advanceMarket(live.market, step)
                         }
@@ -988,7 +1022,9 @@ func run() {
                     }
                     gpuCadence(counts, stamps, 0, counts.frames)
                 }
-                if live.market.physics {
+                if terrain {
+                    browser.Await(env.highPass.settle(live.terrain))
+                } else if live.market.physics {
                     browser.Await(env.marketPhysics.verify(live.market))
                 }
                 return counts
@@ -1000,7 +1036,7 @@ func run() {
                 counts.hz = ticks * 1000 / span
                 counts.intervalMs = stats(gaps)
                 counts.recentSkipped = skips
-                let timing = live.market.info.timing
+                let timing = scene.info.timing
                 var detailLine = ""
                 if timing {
                     detailLine = if !timing.available {
@@ -1011,7 +1047,24 @@ func run() {
                         "Measuring GPU time…\n"
                     }
                 }
-                status.textContent = "Meridian · Dock 07   /   Kuda scene3d\n2560 × 1440   ·   " + counts.fps.toFixed(1) + " fps submitted\n" + counts.hz.toFixed(1) + " Hz callbacks   ·   " + counts.intervalMs.p99.toFixed(2) + " ms p99\n" + skips + " missed slots   ·   " + live.market.info.actors + " couriers\n" + detailLine + "K camera guide    C reel    F fullscreen    H hide"
+                let title = if terrain {
+                    "High Pass"
+                } else {
+                    "Dock 07"
+                }
+                var line = ""
+                if terrain {
+                    let cache = scene.info.geometryPages
+                    let state = if cache {
+                        cache.resident + " / " + cache.capacity + " pages"
+                    } else {
+                        "fully resident"
+                    }
+                    line = scene.info.shot + "   ·   " + state + "\nF fullscreen    H hide"
+                } else {
+                    line = live.market.info.actors + " couriers\n" + detailLine + "K camera guide    C reel    F fullscreen    H hide"
+                }
+                status.textContent = "Meridian · " + title + "   /   Kuda scene3d\n2560 × 1440   ·   " + counts.fps.toFixed(1) + " fps submitted\n" + counts.hz.toFixed(1) + " Hz callbacks   ·   " + counts.intervalMs.p99.toFixed(2) + " ms p99\n" + skips + " missed slots   ·   " + line
                 since = tick
                 draws = 0
                 ticks = 0
@@ -1104,8 +1157,8 @@ func run() {
         if i == 0 {
             live.firstWake = before
         }
-        if live.market && live.market.info.shot && live.currentShot != live.market.info.shot {
-            live.currentShot = live.market.info.shot
+        if live.scene && live.scene.info.shot && live.currentShot != live.scene.info.shot {
+            live.currentShot = live.scene.info.shot
             live.shots.push(browser.Object.{ name: live.currentShot, first: i })
         }
         pending.push(completed(device.queue, before, latency, schedule, i))
@@ -1116,6 +1169,9 @@ func run() {
     }
     browser.Await(env.Promise.all(pending))
     let elapsed = env.performance.now() - start
+    if terrain {
+        browser.Await(env.highPass.settle(live.terrain))
+    }
     // Report a failed submission before trying to validate its physics
     // state or resolve queries from the corresponding frame.
     let fault = browser.Await(device.popErrorScope())
@@ -1124,7 +1180,7 @@ func run() {
     }
     device.pushErrorScope("validation")
     shotStats(live, schedule, latency, start, target)
-    let result = browser.Object.{ shots: live.shots, adapter: adapter.info.architecture, width: canvas.width, height: canvas.height, frames: n, indirect: params.has("gpu") || port, raf: paced, target: target, completionMs: stats(latency.slice()), elapsedMs: elapsed, fps: n * 1000 / elapsed, bytes: live.bytes / n, buildMs: stats(live.build), copyMs: stats(live.copy), replayMs: stats(live.replay), cpuMs: stats(live.cpu.slice()) }
+    let result = browser.Object.{ shots: live.shots, adapter: adapter.info.architecture, width: canvas.width, height: canvas.height, frames: n, indirect: params.has("gpu") || port || terrain, raf: paced, target: target, completionMs: stats(latency.slice()), elapsedMs: elapsed, fps: n * 1000 / elapsed, bytes: live.bytes / n, buildMs: stats(live.build), copyMs: stats(live.copy), replayMs: stats(live.replay), cpuMs: stats(live.cpu.slice()) }
     if target {
         result.deadlines = schedule.met
         result.preciseTimer = precise == true
@@ -1157,6 +1213,9 @@ func run() {
     if meter.set {
         browser.Await(resolveTimes(device, meter, result, live.shots, totals))
     }
+    if terrain {
+        result.terrain = live.terrain.info
+    }
     if live.market {
         result.market = live.market.info
         if live.market.physics {
@@ -1171,6 +1230,8 @@ func run() {
         if live.market.model || live.market.physics {
             check(result.market.predictions == (n + 60) / 4 && result.market.accepted > 0 && result.market.peak > 0.01, "NeDO cable did not move")
         }
+    }
+    if live.scene {
         if meter.temporal {
             browser.Await(resolveTimes(device, meter.temporal, result, live.shots, totals))
         }
