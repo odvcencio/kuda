@@ -25,7 +25,7 @@ Press **G** or open [free flight](http://localhost:3131/?dock&live&caustics&vari
 | [Full 120 Hz schedule](http://localhost:3131/?dock&story&target&timings&seed=413&caustics&gpuBudgetMs=6.5&varied) | Inspect `deadlines`, `scheduledMs`, `gpuSpanMs` and `shots` across all 6,480 steps. |
 | [Short fixed-detail run](http://localhost:3131/?dock&target&timings&seed=413&caustics&varied) | Measure 600 steps with the authored detail thresholds. |
 
-Results appear in the page and in `window.fieldResult`. In live mode, `window.liveStats` updates during playback. The render target stays at 2560 × 1440 even in a smaller window. The renderer draws rigid joints, clustered lights, a directional shadow map, wet reflections and depth of field. The count in `market.triangles` describes all instances before culling. The benchmark excludes scene setup and the first 60 frames.
+Results appear in the page and in `window.fieldResult`. In live mode, `window.liveStats` updates during playback. The render target stays at 2560 × 1440 even in a smaller window. The renderer draws rigid joints, clustered lights, a directional shadow map, wet reflections and depth of field. The count in `market.triangles` describes all instances before culling. The benchmark excludes scene setup and the first 60 frames. Live Dock 07 also resolves the camera into a scratch frame 1,024 times during setup to warm the WebAssembly calls.
 
 - `caustics` adds volumetric light integration. `varied` varies five material layers across the station. Compare with `noPages` to disable caching for that variation.
 - `gpuBudgetMs=6.5` lets the renderer increase geometric detail when GPU time permits. Check `market.timing.available` on devices without timestamp queries.
@@ -34,6 +34,12 @@ Results appear in the page and in `window.fieldResult`. In live mode, `window.li
 ### Check frame pacing
 
 Start with the live sample. If the callback frequency is 60 Hz, the live loop can submit at most 60 frames per second. Compare `callbackMs` with `submitMs` and `queueWaitMs` to see whether the browser offered more frames than the scene could submit. The scheduled run measures a separate 120 Hz workload. Neither run measures physical display refresh.
+
+On fast displays, Dock 07 can separate rendering from presentation. At startup it samples nine callback intervals. If the median is at most 4.35 ms (about 230 Hz or faster), it draws into one extra 2560 × 1440 texture and copies the result to the canvas on the next callback. The captions change with the image. This uses another 14.1 MiB and can add a refresh of latency. Add `direct` to render to the canvas immediately. Repeat the run after moving between displays.
+
+- `staged` says which path ran. On the staged path, `copies` counts canvas copies. Each submitted animation frame must reach the canvas once. The copy time is outside `gpuSpanMs`.
+- `slowest120` gives the slowest span of 120 consecutive submission intervals, including camera cuts. `first` is the zero-based frame at the start of that span. `ms` and `fps` report its duration and rate. A run shorter than 121 submissions returns `null`.
+- Discard a run if `interrupted` is true. The tab was hidden or playback paused. To check the compositor separately, record a browser trace between the `Dock07.start` and `Dock07.end` performance marks. Other page updates can also trigger a presentation.
 
 Add `timings` to a live measurement to collect GPU timestamps where supported. This adds two empty timestamp passes per submitted frame and reads them back once after the run. Paused redraws and skipped simulation steps do not count as new frames. Without GPU timestamps, the browser still reports `completionMs` and the callback and submission intervals.
 
