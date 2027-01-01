@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `std.textlayout.ParseFontFace(data, index)` selects a zero-based face in a TrueType collection. Keep the whole collection mapped for glyph lookup and outline extraction. Existing `ParseFont` calls still reject collections.
+
 ## [0.30.0] - 2027-01-01 (RC prep; Git tag pending)
 
 ### Added
