@@ -1,0 +1,482 @@
+#!/usr/bin/env -S kuda run
+
+// Tests for the content-addressed per-function machine-code cache (KDFN1 / .kfc)
+// in kudac/standalone/fn_cache.kd.
+// Run: kuda run scripts/test_kudac_fn_cache.kd -- <path-to-kuda>
+import std.crypto
+
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [131072]u8
+
+var outputSize: usize
+
+var bufA: [33554432]u8
+
+var bufB: [33554432]u8
+
+var srcBuf: [524288]u8
+
+var compiler: str
+
+var folder: str
+
+var cases: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func runText() -> str {
+    return cat(output[0..outputSize].as_str(), "")
+}
+
+func save(rel: str, data: str) uses /fs:rw {
+    let res = fs.write_file(path(rel), data.bytes())
+    assert(res.err == 0 && res.val == data.len)
+}
+
+func saveBytes(rel: str, data: []u8) uses /fs:rw {
+    let res = fs.write_file(path(rel), data)
+    assert(res.err == 0 && res.val == data.len)
+}
+
+func mkdir(rel: str) uses /fs:rw {
+    let res = fs.mkdir_all(path(rel))
+    assert(res.err == 0)
+}
+
+func readAll(p: str, mut dst: []mut u8) -> usize uses /fs:ro {
+    let f = fs.open_ro(p)
+    assert(f.err == 0)
+    let fd = f.val
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)
+    assert(sz.err == 0 && sz.val <= (dst.len as u64))
+    let total = sz.val as usize
+    var off: usize
+    while off < total {
+        let r = fs.pread(fd, off as u64, dst[off..total])
+        assert(r.err == 0 && r.val > 0)
+        off += r.val
+    }
+    return total
+}
+
+func hexDigit(v: u8) -> u8 {
+    let d = v & 15u8
+    if d < 10u8 {
+        return 48u8 + d
+    }
+    return 87u8 + d
+}
+
+func sha256Hex(data: []u8) -> str {
+    var digest = crypto.Sha256Digest.{  }
+    crypto.Sha256Oneshot(data, &mut digest)
+    var hex: [64]u8
+    for i in 0..32 {
+        hex[i * 2] = hexDigit(digest.bytes[i] >> 4u8)
+        hex[i * 2 + 1] = hexDigit(digest.bytes[i])
+    }
+    return cat(hex[..].as_str(), "")
+}
+
+func fileSha256(rel: str, mut scratch: []mut u8) -> str uses /fs:ro {
+    let n = readAll(path(rel), scratch)
+    return sha256Hex(scratch[0..n])
+}
+
+func kudaBuild(cacheDir: str, outName: str, srcName: str, extra: []str) -> i32 uses /proc:exec {
+    var args: [32]str
+    var n: usize
+    args[n] = "-i"
+    n += 1
+    args[n] = "-C"
+    n += 1
+    args[n] = folder
+    n += 1
+    args[n] = cat("KUDA_CACHE_DIR=", path(cacheDir))
+    n += 1
+    args[n] = cat("HOME=", folder)
+    n += 1
+    args[n] = compiler
+    n += 1
+    args[n] = "build"
+    n += 1
+    args[n] = "-o"
+    n += 1
+    args[n] = outName
+    n += 1
+    for i in 0..extra.len {
+        args[n] = extra[i]
+        n += 1
+    }
+    args[n] = srcName
+    n += 1
+    return run("/usr/bin/env", args[0..n])
+}
+
+func runBuilt(rel: str) -> str uses /proc:exec {
+    let args: [0]str = []
+    let rc = run(path(rel), args)
+    assert(rc == 0)
+    return runText()
+}
+
+func findSub(hay: str, needle: str) -> usize {
+    if needle.len == 0 || needle.len > hay.len {
+        return hay.len
+    }
+    var i: usize
+    while i + needle.len <= hay.len {
+        if str.slice(hay, i, i + needle.len) == needle {
+            return i
+        }
+        i += 1
+    }
+    return hay.len
+}
+
+func parseU64After(hay: str, key: str) -> u64 {
+    let idx = findSub(hay, key)
+    if idx == hay.len {
+        return 0u64
+    }
+    var i = idx + key.len
+    var val: u64
+    while i < hay.len && hay[i] >= 48u8 && hay[i] <= 57u8 {
+        val = val * 10u64 + ((hay[i] - 48u8) as u64)
+        i += 1
+    }
+    return val
+}
+
+func appendStr(mut dst: []mut u8, at: usize, s: str) -> usize {
+    for i in 0..s.len {
+        dst[at + i] = s[i]
+    }
+    return at + s.len
+}
+
+func appendU64(mut dst: []mut u8, at: usize, n: u64) -> usize {
+    if n == 0u64 {
+        dst[at] = 48u8
+        return at + 1
+    }
+    var tmp: [24]u8
+    var len: usize
+    var v = n
+    while v > 0u64 {
+        tmp[len] = (48u64 + (v % 10u64)) as u8
+        v /= 10u64
+        len += 1
+    }
+    var i = len
+    var p = at
+    while i > 0 {
+        i -= 1
+        dst[p] = tmp[i]
+        p += 1
+    }
+    return p
+}
+
+// Generate a 120-function Kuda program with arithmetic, loops, branches,
+// string literals, a struct, a global variable, and an inlined helper chain.
+func writeLargeProgram(rel: str, editFn: usize, editDelta: u64, leafMul: u64, structSwap: bool, globalInit: u64, padBlankLines: usize) uses /fs:rw {
+    var p: usize
+    p = appendStr(srcBuf[..], p, "pkg main\n\n")
+    for _ in 0..padBlankLines {
+        p = appendStr(srcBuf[..], p, "\n")
+    }
+    if structSwap {
+        p = appendStr(srcBuf[..], p, "struct Pair { b: i64, a: i64 }\n")
+    } else {
+        p = appendStr(srcBuf[..], p, "struct Pair { a: i64, b: i64 }\n")
+    }
+    p = appendStr(srcBuf[..], p, "var gSeed: i64 = ")
+    p = appendU64(srcBuf[..], p, globalInit)
+    p = appendStr(srcBuf[..], p, "\n")
+    p = appendStr(srcBuf[..], p, "func leaf(x: i64) -> i64 {\n    return x * ")
+    p = appendU64(srcBuf[..], p, leafMul)
+    p = appendStr(srcBuf[..], p, " + 3\n}\n")
+    p = appendStr(srcBuf[..], p, "func mid(x: i64) -> i64 {\n    return leaf(x + 1) ^ 5\n}\n")
+    for idx in 1..121 {
+        let i = idx as u64
+        p = appendStr(srcBuf[..], p, "func fn_")
+        p = appendU64(srcBuf[..], p, i)
+        p = appendStr(srcBuf[..], p, "(n: i64) -> i64 {\n")
+        p = appendStr(srcBuf[..], p, "    var acc: i64 = gSeed + ")
+        if idx == editFn {
+            p = appendU64(srcBuf[..], p, i + editDelta)
+        } else {
+            p = appendU64(srcBuf[..], p, i)
+        }
+        p = appendStr(srcBuf[..], p, "\n    var pr = Pair.{ a: n, b: acc }\n")
+        p = appendStr(srcBuf[..], p, "    var k: i64 = 0\n    while k < 4 {\n        if (k & 1) == 0 {\n            acc += pr.a * 3 + pr.b\n        } else {\n            acc ^= (pr.a + k * 7)\n        }\n        k += 1\n    }\n")
+        if idx % 10 == 0 {
+            p = appendStr(srcBuf[..], p, "    acc += mid(n)\n")
+        }
+        if idx % 15 == 0 {
+            p = appendStr(srcBuf[..], p, "    let tag = \"fn-tag-")
+            p = appendU64(srcBuf[..], p, i)
+            p = appendStr(srcBuf[..], p, "\"\n    acc += tag.len as i64\n")
+        }
+        p = appendStr(srcBuf[..], p, "    return acc\n}\n")
+    }
+    p = appendStr(srcBuf[..], p, "func main() -> i32 uses /io/stdout:wo {\n    var sum: i64 = 0\n")
+    for idx in 1..121 {
+        let i = idx as u64
+        p = appendStr(srcBuf[..], p, "    sum += fn_")
+        p = appendU64(srcBuf[..], p, i)
+        p = appendStr(srcBuf[..], p, "(")
+        p = appendU64(srcBuf[..], p, (i % 13u64) + 1u64)
+        p = appendStr(srcBuf[..], p, ")\n")
+    }
+    p = appendStr(srcBuf[..], p, "    println(\"{}\", sum)\n    return 0\n}\n")
+    saveBytes(rel, srcBuf[0..p])
+}
+
+func findKfcPath(cacheRel: str) -> str uses /fs:ro {
+    let dir = path(cat(cacheRel, "/fn-v1"))
+    var list: [65536]u8
+    let r = fs.list(dir, list[..])
+    if r.err != 0 {
+        return ""
+    }
+    var p: usize
+    while p + 19 < r.val {
+        let width = (list[p + 16] as usize) + (list[p + 17] as usize) * 256
+        if width < 20 || width > r.val - p {
+            break
+        }
+        var end = p + 19
+        while end < p + width && list[end] != 0u8 {
+            end += 1
+        }
+        let name = list[p + 19..end].as_str()
+        p += width
+        if name.ends_with(".kfc") && !name.starts_with(".") {
+            return cat(dir, cat("/", name))
+        }
+    }
+    return ""
+}
+
+func report(name: str, ok: bool, detail: str) uses /io/stdout:wo {
+    cases += 1
+    if ok {
+        println("PASS {}", name)
+    } else {
+        failed += 1
+        println("FAIL {}: {}", name, detail)
+    }
+}
+
+func sortU64(mut a: []mut u64) {
+    for i in 1..a.len {
+        let key = a[i]
+        var j = i
+        while j > 0 && a[j - 1] > key {
+            a[j] = a[j - 1]
+            j -= 1
+        }
+        a[j] = key
+    }
+}
+
+func u64Text(n: u64) -> str {
+    var tmp: [24]u8
+    let len = appendU64(tmp[..], 0, n)
+    return cat(tmp[0..len].as_str(), "")
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("usage: test_kudac_fn_cache.kd <compiler>")
+        return 2
+    }
+    compiler = os.argv(1)
+    folder = cat("/tmp/kuda-test-fn-cache-", cat(u64Text(os.pid() as u64), cat("-", u64Text(clock.mono_ns()))))
+    mkdir("proj")
+    mkdir("cache")
+    let timeArgs: [1]str = ["--time"]
+    let noCacheArgs: [1]str = ["--no-cache"]
+    let directArgs: [2]str = ["--direct", "--time"]
+    // 1. Cold build of 120-function program populates .kfc
+    writeLargeProgram("proj/main.kd", 0, 0u64, 2u64, false, 10u64, 0)
+    let rcCold = kudaBuild("cache", "app_cold", "proj/main.kd", timeArgs[..])
+    let coldLog = runText()
+    let coldHits = parseU64After(coldLog, "fn-cache: hits=")
+    let coldMisses = parseU64After(coldLog, "misses=")
+    let kfcPath = findKfcPath("cache")
+    report("cold build populates .kfc", rcCold == 0 && coldHits == 0u64 && coldMisses > 100u64 && kfcPath != "", coldLog)
+    let outCold = runBuilt("app_cold")
+    // 2. Warm 1-function edit: hits > 90, misses >= 1, bit-for-bit identical to --no-cache
+    writeLargeProgram("proj/main.kd", 50, 99u64, 2u64, false, 10u64, 0)
+    let rcWarm = kudaBuild("cache", "app_warm", "proj/main.kd", timeArgs[..])
+    let warmLog = runText()
+    let warmHits = parseU64After(warmLog, "fn-cache: hits=")
+    let warmMisses = parseU64After(warmLog, "misses=")
+    let rcRef = kudaBuild("cache", "app_ref", "proj/main.kd", noCacheArgs[..])
+    let shaWarm = fileSha256("app_warm", bufA[..])
+    let shaRef = fileSha256("app_ref", bufB[..])
+    let outWarm = runBuilt("app_warm")
+    let outRef = runBuilt("app_ref")
+    report("warm 1-fn edit hits cache and matches --no-cache bit-for-bit", rcWarm == 0 && rcRef == 0 && warmHits > 90u64 && warmMisses >= 1u64 && shaWarm == shaRef && outWarm == outRef && outWarm != outCold, warmLog)
+    // 3. Measure warm 1-function-edit incremental rebuild latency across 5 runs
+    var wallMs: [5]u64
+    var codegenMs: [5]u64
+    for r in 0..5 {
+        writeLargeProgram("proj/main.kd", 50, 200u64 + (r as u64), 2u64, false, 10u64, 0)
+        let t0 = clock.mono_ns()
+        let rcBench = kudaBuild("cache", "app_bench", "proj/main.kd", timeArgs[..])
+        let dt = (clock.mono_ns() - t0) / 1000000u64
+        let blog = runText()
+        assert(rcBench == 0)
+        wallMs[r] = dt
+        codegenMs[r] = parseU64After(blog, "codegen=")
+    }
+    sortU64(wallMs[..])
+    sortU64(codegenMs[..])
+    println("fn-cache bench (120 fns, 1-fn edit): median wall={}ms median codegen={}ms", wallMs[2], codegenMs[2])
+    // 4. Edit transitive inlined helper `leaf` -> invalidates callers & matches --no-cache
+    writeLargeProgram("proj/main.kd", 50, 204u64, 7u64, false, 10u64, 0)
+    let rcInl = kudaBuild("cache", "app_inl", "proj/main.kd", timeArgs[..])
+    let inlLog = runText()
+    let rcInlRef = kudaBuild("cache", "app_inl_ref", "proj/main.kd", noCacheArgs[..])
+    let shaInl = fileSha256("app_inl", bufA[..])
+    let shaInlRef = fileSha256("app_inl_ref", bufB[..])
+    let outInl = runBuilt("app_inl")
+    let outInlRef = runBuilt("app_inl_ref")
+    report("transitive inline helper edit invalidates callers bit-for-bit", rcInl == 0 && rcInlRef == 0 && shaInl == shaInlRef && outInl == outInlRef && outInl != outWarm, inlLog)
+    // 5. Edit struct field order -> invalidates affected functions & matches --no-cache
+    writeLargeProgram("proj/main.kd", 50, 204u64, 7u64, true, 10u64, 0)
+    let rcStr = kudaBuild("cache", "app_str", "proj/main.kd", timeArgs[..])
+    let rcStrRef = kudaBuild("cache", "app_str_ref", "proj/main.kd", noCacheArgs[..])
+    let shaStr = fileSha256("app_str", bufA[..])
+    let shaStrRef = fileSha256("app_str_ref", bufB[..])
+    let outStr = runBuilt("app_str")
+    let outStrRef = runBuilt("app_str_ref")
+    report("struct field layout edit invalidates bit-for-bit", rcStr == 0 && rcStrRef == 0 && shaStr == shaStrRef && outStr == outStrRef, "struct mismatch")
+    // 6. Edit global variable initializer -> invalidates & matches --no-cache
+    writeLargeProgram("proj/main.kd", 50, 204u64, 7u64, true, 42u64, 0)
+    let rcGlob = kudaBuild("cache", "app_glob", "proj/main.kd", timeArgs[..])
+    let rcGlobRef = kudaBuild("cache", "app_glob_ref", "proj/main.kd", noCacheArgs[..])
+    let shaGlob = fileSha256("app_glob", bufA[..])
+    let shaGlobRef = fileSha256("app_glob_ref", bufB[..])
+    let outGlob = runBuilt("app_glob")
+    let outGlobRef = runBuilt("app_glob_ref")
+    report("global initializer edit invalidates bit-for-bit", rcGlob == 0 && rcGlobRef == 0 && shaGlob == shaGlobRef && outGlob == outGlobRef && outGlob != outStr, "global mismatch")
+    // 7. Shift line numbers above functions -> invalidates & matches --no-cache
+    writeLargeProgram("proj/main.kd", 50, 204u64, 7u64, true, 42u64, 5)
+    let rcLine = kudaBuild("cache", "app_line", "proj/main.kd", timeArgs[..])
+    let rcLineRef = kudaBuild("cache", "app_line_ref", "proj/main.kd", noCacheArgs[..])
+    let shaLine = fileSha256("app_line", bufA[..])
+    let shaLineRef = fileSha256("app_line_ref", bufB[..])
+    report("line-number shift invalidates bit-for-bit", rcLine == 0 && rcLineRef == 0 && shaLine == shaLineRef, "line shift mismatch")
+    // 8. Corrupt & truncate .kfc -> fail-closed fresh compilation, exit 0, bit-identical
+    let kfcCorruptPath = findKfcPath("cache")
+    let kfcLen = readAll(kfcCorruptPath, bufA[..])
+    assert(kfcLen > 64)
+    bufA[kfcLen / 2] ^= 0xffu8
+    let wrCor = fs.write_file(kfcCorruptPath, bufA[0..kfcLen])
+    assert(wrCor.err == 0 && wrCor.val == kfcLen)
+    writeLargeProgram("proj/main.kd", 51, 17u64, 7u64, true, 42u64, 5)
+    let rcCor = kudaBuild("cache", "app_cor", "proj/main.kd", timeArgs[..])
+    let rcCorRef = kudaBuild("cache", "app_cor_ref", "proj/main.kd", noCacheArgs[..])
+    let shaCor = fileSha256("app_cor", bufA[..])
+    let shaCorRef = fileSha256("app_cor_ref", bufB[..])
+    report("corrupt .kfc falls back cleanly bit-for-bit", rcCor == 0 && rcCorRef == 0 && shaCor == shaCorRef, "corrupt mismatch")
+    // Truncate .kfc
+    let truncBytes = b"KDFC1\x00\x00\x00\x01\x00"
+    let wrTr = fs.write_file(kfcCorruptPath, truncBytes)
+    assert(wrTr.err == 0 && wrTr.val == truncBytes.len)
+    writeLargeProgram("proj/main.kd", 52, 23u64, 7u64, true, 42u64, 5)
+    let rcTr = kudaBuild("cache", "app_tr", "proj/main.kd", timeArgs[..])
+    let rcTrRef = kudaBuild("cache", "app_tr_ref", "proj/main.kd", noCacheArgs[..])
+    let shaTr = fileSha256("app_tr", bufA[..])
+    let shaTrRef = fileSha256("app_tr_ref", bufB[..])
+    report("truncated .kfc falls back cleanly bit-for-bit", rcTr == 0 && rcTrRef == 0 && shaTr == shaTrRef, "trunc mismatch")
+    // 9. --direct bypasses fn-cache cleanly
+    writeLargeProgram("proj/main.kd", 53, 31u64, 7u64, true, 42u64, 5)
+    let rcDir = kudaBuild("cache", "app_dir", "proj/main.kd", directArgs[..])
+    let dirLog = runText()
+    report("--direct bypasses fn-cache", rcDir == 0 && findSub(dirLog, "fn-cache:") == dirLog.len, dirLog)
+    // 10. Swapped parameter names in inlineable helper invalidate callers (Astra #1)
+    mkdir("swap")
+    save("swap/main.kd", "pkg main\nfunc sub(x: i64, y: i64) -> i64 { return x - y }\nfunc useSub(a: i64, b: i64) -> i64 {\n    var acc: i64 = 0\n    var k: i64 = 0\n    while k < 4 {\n        acc += sub(a + k, b)\n        k += 1\n    }\n    return acc\n}\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"{}\", useSub(10, 3))\n    return 0\n}\n")
+    let rcSw1 = kudaBuild("cache_sw", "sw_1", "swap/main.kd", timeArgs[..])
+    let outSw1 = runBuilt("sw_1")
+    save("swap/main.kd", "pkg main\nfunc sub(y: i64, x: i64) -> i64 { return x - y }\nfunc useSub(a: i64, b: i64) -> i64 {\n    var acc: i64 = 0\n    var k: i64 = 0\n    while k < 4 {\n        acc += sub(a + k, b)\n        k += 1\n    }\n    return acc\n}\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"{}\", useSub(10, 3))\n    return 0\n}\n")
+    let rcSw2 = kudaBuild("cache_sw", "sw_2", "swap/main.kd", timeArgs[..])
+    let rcSwRef = kudaBuild("cache_sw", "sw_ref", "swap/main.kd", noCacheArgs[..])
+    let outSw2 = runBuilt("sw_2")
+    let shaSw2 = fileSha256("sw_2", bufA[..])
+    let shaSwRef = fileSha256("sw_ref", bufB[..])
+    report("swapped inline helper param names invalidate bit-for-bit", rcSw1 == 0 && rcSw2 == 0 && rcSwRef == 0 && outSw1 != outSw2 && shaSw2 == shaSwRef, cat(outSw1, outSw2))
+    // 11. Struct default value edit invalidates callers (Astra #3)
+    mkdir("defs")
+    save("defs/main.kd", "pkg main\nstruct Opt { val: i64 = 10 }\nfunc useOpt(n: i64) -> i64 {\n    var acc: i64 = n\n    var k: i64 = 0\n    while k < 4 {\n        let o = Opt.{}\n        acc += o.val + k\n        k += 1\n    }\n    return acc\n}\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"{}\", useOpt(1))\n    return 0\n}\n")
+    let rcDf1 = kudaBuild("cache_df", "df_1", "defs/main.kd", timeArgs[..])
+    let outDf1 = runBuilt("df_1")
+    save("defs/main.kd", "pkg main\nstruct Opt { val: i64 = 25 }\nfunc useOpt(n: i64) -> i64 {\n    var acc: i64 = n\n    var k: i64 = 0\n    while k < 4 {\n        let o = Opt.{}\n        acc += o.val + k\n        k += 1\n    }\n    return acc\n}\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"{}\", useOpt(1))\n    return 0\n}\n")
+    let rcDf2 = kudaBuild("cache_df", "df_2", "defs/main.kd", timeArgs[..])
+    let rcDfRef = kudaBuild("cache_df", "df_ref", "defs/main.kd", noCacheArgs[..])
+    let outDf2 = runBuilt("df_2")
+    let shaDf2 = fileSha256("df_2", bufA[..])
+    let shaDfRef = fileSha256("df_ref", bufB[..])
+    report("struct default value edit invalidates bit-for-bit", rcDf1 == 0 && rcDf2 == 0 && rcDfRef == 0 && outDf1 != outDf2 && shaDf2 == shaDfRef, cat(outDf1, outDf2))
+    // 12. Selective import alias invalidates callers (Astra #4)
+    mkdir("sel/lib")
+    save("sel/kuda.toml", "[package]\nname = \"sel\"\nversion = \"0.1.0\"\n")
+    save("sel/lib/lib.kd", "pkg lib\nfunc Compute(x: i64) -> i64 { return x * 2 + 1 }\n")
+    save("sel/main.kd", "pkg main\nimport sel.lib.{Compute as Calc}\nfunc caller(n: i64) -> i64 {\n    var acc: i64 = 0\n    var k: i64 = 0\n    while k < 4 {\n        acc += Calc(n + k)\n        k += 1\n    }\n    return acc\n}\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"{}\", caller(3))\n    return 0\n}\n")
+    let rcSl1 = kudaBuild("cache_sl", "sl_1", "sel/main.kd", timeArgs[..])
+    let outSl1 = runBuilt("sl_1")
+    save("sel/lib/lib.kd", "pkg lib\nfunc Compute(x: i64) -> i64 { return x * 5 + 7 }\n")
+    let rcSl2 = kudaBuild("cache_sl", "sl_2", "sel/main.kd", timeArgs[..])
+    let rcSlRef = kudaBuild("cache_sl", "sl_ref", "sel/main.kd", noCacheArgs[..])
+    let outSl2 = runBuilt("sl_2")
+    let shaSl2 = fileSha256("sl_2", bufA[..])
+    let shaSlRef = fileSha256("sl_ref", bufB[..])
+    report("selective import alias edit invalidates bit-for-bit", rcSl1 == 0 && rcSl2 == 0 && rcSlRef == 0 && outSl1 != outSl2 && shaSl2 == shaSlRef, cat(outSl1, outSl2))
+    // Cleanup
+    let cleanup: [3]str = ["-rf", "--", folder]
+    let cleaned = run("/bin/rm", cleanup)
+    if failed != 0 {
+        println("{} of {} cases failed", failed, cases)
+    }
+    if failed != 0 || cleaned != 0 {
+        return 1
+    }
+    println("{} cases passed", cases)
+    return 0
+}
