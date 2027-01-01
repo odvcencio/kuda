@@ -695,6 +695,7 @@ func fs_mmap_ro_random(path: str) -> ![]u8 {
         fail(0 - addr) as i32
     }
     if addr == 0 {
+        sys(11, 0, n, 0, 0, 0, 0)
         fail 12
     }
     return borrow(addr as usize, n).bytes()
@@ -736,9 +737,42 @@ func fs_mmap_rw_shared(path: str, size: usize) -> ![]mut u8 {
     }
     let fd = fs_open_rw(path)?
     defer fs_close(fd)
-    let cur = fs_fsize(fd)?
-    if cur < (size as u64) {
-        check(sys(77, fd as usize, size, 0, 0, 0, 0))?
+    var locked = false
+    var fl: [32]u8
+    if !os_darwin() {
+        // struct flock (64-bit Linux): l_type=F_WRLCK(1), l_whence=SEEK_SET(0), whole file.
+        fl[0] = 1
+        var rc = sys(72, fd as usize, 7, (&fl[0]) as usize, 0, 0, 0)
+        while rc == -4 {
+            rc = sys(72, fd as usize, 7, (&fl[0]) as usize, 0, 0, 0)
+        }
+        if rc == 0 {
+            locked = true
+        } else if rc != -37 && rc != -38 && rc != -95 {
+            fail(0 - rc) as i32
+        }
+    }
+    let cur = fs_fsize(fd)
+    if cur.err != 0 {
+        if locked {
+            fl[0] = 2
+            sys(72, fd as usize, 6, (&fl[0]) as usize, 0, 0, 0)
+        }
+        fail cur.err
+    }
+    if cur.val < (size as u64) {
+        let tr = check(sys(77, fd as usize, size, 0, 0, 0, 0))
+        if tr.err != 0 {
+            if locked {
+                fl[0] = 2
+                sys(72, fd as usize, 6, (&fl[0]) as usize, 0, 0, 0)
+            }
+            fail tr.err
+        }
+    }
+    if locked {
+        fl[0] = 2
+        sys(72, fd as usize, 6, (&fl[0]) as usize, 0, 0, 0)
     }
     // mmap(NULL, size, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0).
     let addr = sys(9, 0, size, 3, 1, fd as usize, 0)
@@ -746,6 +780,7 @@ func fs_mmap_rw_shared(path: str, size: usize) -> ![]mut u8 {
         fail(0 - addr) as i32
     }
     if addr == 0 {
+        sys(11, 0, size, 0, 0, 0, 0)
         fail 12
     }
     return lend(addr as usize, size)
@@ -810,10 +845,41 @@ func mem_shm_close(fd: i32) {
     }
 }
 
-// Advise the kernel to drop pages fully contained in buf (inward 4096-byte
-// aligned interior only, so bytes outside the aligned range are untouched).
+var cachedPageSize: usize
+
+func linuxPageSize() -> usize {
+    if os_darwin() {
+        return 0
+    }
+    if cachedPageSize != 0 {
+        return cachedPageSize
+    }
+    var p = initialStack() + 16 + os_argc() * 8
+    while readWord(p) != 0 {
+        p += 8
+    }
+    p += 8
+    while true {
+        let key = readWord(p)
+        if key == 0 {
+            break
+        }
+        let val = readWord(p + 8)
+        if key == 6 && val >= 4096 && (val & (val - 1)) == 0 {
+            cachedPageSize = val
+            return val
+        }
+        p += 16
+    }
+    cachedPageSize = 4096
+    return 4096
+}
+
+// Advise the kernel to drop pages fully contained in buf (inward page-aligned
+// interior only, using the runtime page size so adjacent bytes are untouched).
 func mem_discard(buf: []mut u8) {
-    if buf.len < 4096 {
+    let pg = linuxPageSize()
+    if pg == 0 || buf.len < pg {
         return
     }
     let addr = (&buf[0]) as usize
@@ -821,8 +887,9 @@ func mem_discard(buf: []mut u8) {
     if end < addr {
         return
     }
-    let start = (addr + 4095) & (0xffffffffffffffffusize ^ 4095usize)
-    let alignedEnd = end & (0xffffffffffffffffusize ^ 4095usize)
+    let mask = pg - 1
+    let start = (addr + mask) & (0xffffffffffffffffusize ^ mask)
+    let alignedEnd = end & (0xffffffffffffffffusize ^ mask)
     if start < addr || alignedEnd <= start {
         return
     }
@@ -834,6 +901,8 @@ func mem_discard(buf: []mut u8) {
 func fs_pipe_packets() -> !u64 {
     var fds: [2]i32
     check(sys(293, (&fds[0]) as usize, 0x84000, 0, 0, 0, 0))?
+    publishedFD(fds[0])
+    publishedFD(fds[1])
     return ((fds[0] as u32) as u64) | (((fds[1] as u32) as u64) << 32)
 }
 
@@ -855,8 +924,9 @@ func fs_fadvise_willneed(fd: i32, off: u64, len: u64) {
     sys(221, fd as usize, off as usize, len as usize, 3, 0, 0)
 }
 
-// Advise the kernel that file pages in [off, off+len) will be read sequentially
-// (POSIX_FADV_SEQUENTIAL = 2). Advisory only; errors are ignored.
+// Advise the kernel that file pages will be read sequentially
+// (POSIX_FADV_SEQUENTIAL = 2). On Linux this affects the entire open file
+// description even when a narrower range is supplied. Advisory only.
 func fs_fadvise_sequential(fd: i32, off: u64, len: u64) {
     if len == 0 {
         return
@@ -1288,7 +1358,8 @@ func armLinux(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usi
         id = 97
     } // unshare
     else if n == 293 {
-        id = 59
+        let mode = (b & ~0x4000) | ((b & 0x4000) << 2)
+        return armRaw(59, a, mode, 0, 0, 0, 0)
     } else if n == 317 {
         id = 277
     } // seccomp

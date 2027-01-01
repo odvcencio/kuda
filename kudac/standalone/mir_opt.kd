@@ -41,10 +41,12 @@ func mirImprove() {
     mirChanged = false
     mirCombineLE()
     mirVerifyAfter("combine_le")
-    mirBranchChecks()
-    mirVerifyAfter("branch_checks")
-    mirCoalesceChecks()
-    mirVerifyAfter("coalesce_checks")
+    if proofs {
+        mirBranchChecks()
+        mirVerifyAfter("branch_checks")
+        mirCoalesceChecks()
+        mirVerifyAfter("coalesce_checks")
+    }
     if mirChanged {
         mirDead()
         mirVerifyAfter("dead_after_le")
@@ -985,7 +987,7 @@ func mirChosen(i: usize) -> usize {
 
 func mirUnsignedMax(ty: usize) -> usize {
     if ty == Bool {
-        return 1
+        return 255
     }
     let w = mirBytes(ty)
     if w == 1 {
@@ -1246,7 +1248,7 @@ func mirSettled(i: usize) -> usize {
         } else {
             sure = kind == SliceFault && n == 0
         }
-    } else if kind == IndexFault && insts[b].op == MConst {
+    } else if proofs && kind == IndexFault && insts[b].op == MConst {
         if mirUpperBound(a, 0) && mirUbVal < insts[b].n {
             sure = true
         }
@@ -1752,6 +1754,31 @@ func mirAnalyzeAlias() {
                 }
             }
             i = insts[i].next
+        }
+    }
+    // Lower mirMinEscapedFrame across any frame load/store straddling the
+    // boundary so MirMemFrame and MirMemGen accesses can never overlap.
+    var shrunk = true
+    while shrunk {
+        shrunk = false
+        for k in 0..placed {
+            var i = blocks[mirOrder[k]].first
+            while i != 0 {
+                let op = insts[i].op
+                if (op == MLoad || op == MStore) && insts[i].b == 0 && insts[i].a != 0 {
+                    let base = insts[i].a
+                    if insts[base].op == MFrame {
+                        let lo = insts[base].n + insts[i].n
+                        let w = mirBytes(insts[i].ty)
+                        let hi = lo + w
+                        if w != 0 && lo >= insts[base].n && hi >= lo && lo < mirMinEscapedFrame && hi > mirMinEscapedFrame {
+                            mirMinEscapedFrame = lo
+                            shrunk = true
+                        }
+                    }
+                }
+                i = insts[i].next
+            }
         }
     }
 }
@@ -2521,7 +2548,7 @@ struct MirLePart {
 
 func mirUnwrapLeLoad(x: usize, wantTy: usize, block: usize) -> usize {
     var cur = x
-    if cur != 0 && insts[cur].op == MConv && !floating(insts[cur].s) && !signed(insts[cur].ty) {
+    if cur != 0 && insts[cur].op == MConv && !floating(insts[cur].s) && !signed(insts[cur].s) && !signed(insts[cur].ty) && insts[cur].s == wantTy && mirBytes(insts[cur].ty) >= mirBytes(wantTy) {
         cur = insts[cur].a
     }
     if cur == 0 || insts[cur].block != block || insts[cur].op != MLoad || insts[cur].ty != wantTy || insts[cur].s != 0 {
@@ -2666,14 +2693,35 @@ func mirFoldLeChecks(b: usize, idx: usize, minOff: usize, width: usize, limitIns
         return
     }
     if idx == 0 {
-        // Constant offset with verified no-wrap: chks[width-1] implies all k < width.
-        for k in 0..width - 1 {
-            mirRemove(chks[k])
+        // Constant offset with verified no-wrap: place the highest-offset check
+        // at firstChk so no earlier surviving load is left unguarded.
+        if firstChk != chks[width - 1] {
+            let hiConst = mirNew(MConst, U64)
+            if mirHalted {
+                return
+            }
+            insts[hiConst].n = minOff + width - 1
+            mirInsert(b, insts[firstChk].prev, hiConst)
+            insts[firstChk].a = hiConst
+            for k in 0..width {
+                if chks[k] != firstChk {
+                    mirRemove(chks[k])
+                }
+            }
+        } else {
+            for k in 0..width - 1 {
+                mirRemove(chks[k])
+            }
         }
         mirChanged = true
         return
     }
-    // Dynamic index: keep chks[0] (a0 < len) and check (width - 1) < (len - a0),
+    // Dynamic index: require chks[0] to be firstChk so a0 dominates the
+    // rewrite point and no earlier surviving load is left unguarded.
+    if chks[0] != firstChk {
+        return
+    }
+    // Check a0 < len && (width - 1) < (len - a0),
     // which is strictly wrap-proof for all (a0, len) in [0, 2^64 - 1]^2.
     let a0 = insts[chks[0]].a
     let at = insts[chks[0]].at
@@ -2761,7 +2809,7 @@ func mirTryCombineLeLoad(b: usize, root: usize, rootTy: usize, wantTy: usize) ->
     if mirHasWriteBetween(firstLoad, root) {
         return false
     }
-    if elemW == 1 {
+    if proofs && elemW == 1 {
         mirFoldLeChecks(b, idx, minOff, totalW, root)
     }
     // Rewrite root MOr into single wide MLoad(rootTy, base, idx, s=0, n=minOff).
@@ -2845,7 +2893,7 @@ func mirTryCombineLeStores(b: usize, first: usize, width: usize) -> usize {
             }
             stores[found] = cur
             found += 1
-        } else if op == MLoad || op == MCopy || op == MMove || op == MZero || op == MFill || op == MSum || op == MSame || op == MCall || op == MCallInd || op == MAtomic || op == MResources || mirEnds(op) {
+        } else if op == MLoad || op == MCopy || op == MMove || op == MZero || op == MFill || op == MSum || op == MSame || op == MCall || op == MCallInd || op == MAtomic || op == MResources || op == MCheck || op == MTrap || mirEnds(op) {
             return 0
         }
         cur = insts[cur].next
@@ -2859,10 +2907,25 @@ func mirTryCombineLeStores(b: usize, first: usize, width: usize) -> usize {
         _ => U64,
     }
     let lastStore = stores[width - 1]
+    var valToStore = srcVal
+    if !mirGives(valToStore, storeTy) {
+        if floating(insts[valToStore].ty) {
+            return 0
+        }
+        let conv = mirNew(MConv, storeTy)
+        if mirHalted {
+            return 0
+        }
+        insts[conv].a = valToStore
+        insts[conv].s = insts[valToStore].ty
+        insts[conv].at = insts[lastStore].at
+        mirInsert(b, insts[lastStore].prev, conv)
+        valToStore = conv
+    }
     insts[lastStore].ty = storeTy
     insts[lastStore].a = base
     insts[lastStore].b = idx
-    insts[lastStore].c = srcVal
+    insts[lastStore].c = valToStore
     insts[lastStore].s = 0
     insts[lastStore].n = minOff
     for k in 0..width - 1 {
@@ -2870,7 +2933,9 @@ func mirTryCombineLeStores(b: usize, first: usize, width: usize) -> usize {
     }
     // Remove stores[0..width-2] first so they do not trip mirHasWriteBetween
     // when folding the matching byte checks into a single wrap-proof guard.
-    mirFoldLeChecks(b, idx, minOff, width, lastStore)
+    if proofs {
+        mirFoldLeChecks(b, idx, minOff, width, lastStore)
+    }
     mirChanged = true
     return lastStore
 }
@@ -3014,10 +3079,7 @@ func mirCoalesceSegment(b: usize, seg: []MirChkInfo, count: usize) {
                 }
                 if nGrp >= 2 {
                     let bestInst = seg[best].inst
-                    let bestA = insts[bestInst].a
-                    let bestAt = insts[bestInst].at
-                    insts[seg[i].inst].a = bestA
-                    insts[seg[i].inst].at = bestAt
+                    insts[seg[i].inst].a = insts[bestInst].a
                     for j in i + 1..count {
                         if used[j] && seg[j].base == 0 && seg[j].len == seg[i].len && seg[j].fault == seg[i].fault {
                             mirRemove(seg[j].inst)
@@ -3278,6 +3340,11 @@ func mirCoalesceChecks() {
                     }
                     seg[count] = info
                     count += 1
+                } else {
+                    if count >= 2 {
+                        mirCoalesceSegment(b, seg[..], count)
+                    }
+                    count = 0
                 }
             } else if mirWrites(op) || op == MTrap || mirEnds(op) {
                 if count >= 2 {
@@ -3714,6 +3781,9 @@ func mirCombineCopy() {
             var dstAddr = dstBase
             if dstIdx != 0 || dstScale != 0 || dstMin != 0 {
                 dstAddr = mirNew(MAddr, MirPtr)
+                if mirHalted {
+                    return
+                }
                 insts[dstAddr].a = dstBase
                 insts[dstAddr].b = dstIdx
                 insts[dstAddr].s = dstScale
@@ -3725,6 +3795,9 @@ func mirCombineCopy() {
             var srcAddr = srcBase
             if srcIdx != 0 || srcScale != 0 || srcMin != 0 {
                 srcAddr = mirNew(MAddr, MirPtr)
+                if mirHalted {
+                    return
+                }
                 insts[srcAddr].a = srcBase
                 insts[srcAddr].b = srcIdx
                 insts[srcAddr].s = srcScale
@@ -3734,6 +3807,9 @@ func mirCombineCopy() {
                 insAfter = srcAddr
             }
             let cp = mirNew(MCopy, Void)
+            if mirHalted {
+                return
+            }
             insts[cp].a = dstAddr
             insts[cp].b = srcAddr
             insts[cp].n = span
