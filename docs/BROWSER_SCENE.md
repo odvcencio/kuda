@@ -618,6 +618,15 @@ Import `std.render` in the same browser module. After the first draw, call `rend
 
 The renderer takes 32 samples and allows two bounces by default. It copies the point lights and approximates the studio sun with a distant square light. Pass `lights` to replace both with your own point or area lights. It uses the camera's focus distance and aperture. Set `aperture: 0` for a pinhole. More samples reduce noise and take longer.
 
+For a still with fine edges or shallow focus, try a scrambled Sobol sequence. It spreads samples across each pixel, the lens and the lights. Powers of two give the most even coverage. A fixed `seed` repeats the sequence.
+
+```kd
+let still = browser.Object.{ samples: 64, bounces: 2, sampling: "sobol", seed: 42 }
+browser.Await(render.capture(world, still))
+```
+
+The default `sampling: "independent"` keeps the original random sequence. Both modes accept 1 to 4096 samples. With one sample the primary ray starts at the pixel center in either mode. A multi-sample Sobol exposure jitters the first ray too.
+
 By default the tracer borrows the scene's textures for the duration of the exposure. Each hit keeps its instance UV rectangle, decal pigment and finish, fine detail and grain relief. The tracer projects a camera pixel onto the triangle to filter the extra maps. For later bounces it estimates the footprint with a wider cone.
 
 If the scene supplies `openPBR`, the tracer uses the same opaque material layers as the live view at every bounce. For example, a brushed metal panel keeps the direction of its highlights in a mirror. The tracer samples the base and coat separately from the light sources. For a smoother reflection, increase `samples`.

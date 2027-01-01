@@ -1175,6 +1175,84 @@ func cancelled(t: browser.Value) -> bool {
     return t.renderer.closed || (signal && signal.aborted) || false
 }
 
+// Build the first four Sobol generator matrices with the leading
+// digit in the least significant bit. Twelve columns cover 4096 frames.
+func sobolDirections() -> str {
+    var code = ""
+    // The three recurrences use x+1, x^2+x+1 and x^3+x+1.
+    let y = [1]
+    let z = [1, 3]
+    let w = [1, 3, 4]
+    let strOf = browser.Global().String
+    for i in 0..12 {
+        if i >= 1 {
+            y.push(y[i - 1] ^ (y[i - 1] << 1))
+        }
+        if i >= 2 {
+            z.push(z[i - 2] ^ (z[i - 2] << 2) ^ z[i - 1])
+        }
+        if i >= 3 {
+            w.push(w[i - 3] ^ (w[i - 3] << 3) ^ w[i - 2])
+        }
+        let dirs = strOf(1 << i) + "," + strOf(y[i]) + "," + strOf(z[i]) + "," + strOf(w[i])
+        code += "    v ^= vec4u(0u-((order>>" + strOf(i) + "u)&1u)) & vec4u(" + dirs + ");\n"
+    }
+    return code
+}
+
+// capture dispatches one sample per pixel per frame. Replace the
+// independent stream and its pixel-center exception together. Changing
+// the number of draws for the first sample would shift lens dimensions.
+func progressiveShader(base: str) -> str {
+    let first = base.indexOf("fn gs_rand(")
+    let next = base.indexOf("fn safe_inv(")
+    let init = base.indexOf("var rng = gs_hash(")
+    let jitter = base.indexOf("var jx:")
+    check(first > 0 && first < next && next < init && init < jitter, "Missing packed sampling interfaces")
+    var code = base.slice(0, first)
+    code += "// A nested shuffle in reverse digit order. Odd products and\n"
+    code += "// addition are invertible. XOR with an even product changes a\n"
+    code += "// digit only according to the digits preceding it.\n"
+    code += "fn nestedDigits(value:u32,key:u32)->u32 \x7b\n"
+    code += "    var x = (value^key)*0x6c8e9cf5u;\n"
+    code += "    x ^= x*0x3de534bau;\n"
+    code += "    x += (key >> 16u);\n"
+    code += "    x *= (key | 1u);\n"
+    code += "    x ^= x*0x8d41e7dcu;\n"
+    code += "    return x^(x*0xa3b7196eu);\n"
+    code += "}\n"
+    code += "// Burley, Practical Hash-based Owen Scrambling. Shuffle the\n"
+    code += "// sample order independently for each four-dimensional block,\n"
+    code += "// then scramble the coordinates independently.\n"
+    code += "fn sobolPoint(frame:u32,seed:u32)->vec4f \x7b\n"
+    code += "    let order = reverseBits(nestedDigits(reverseBits(frame),seed));\n"
+    code += "    var v = vec4u(0);\n"
+    code += sobolDirections()
+    code += "    let digits = vec4u(\n"
+    code += "        nestedDigits(v.x,gs_hash(seed^0x4d01ef65u)),\n"
+    code += "        nestedDigits(v.y,gs_hash(seed^0x792a36c7u)),\n"
+    code += "        nestedDigits(v.z,gs_hash(seed^0xc167021fu)),\n"
+    code += "        nestedDigits(v.w,gs_hash(seed^0xa8ecfde3u)));\n"
+    code += "    return vec4f(reverseBits(digits)>>vec4u(8))*(1./16777216.);\n"
+    code += "}\n"
+    code += "var<private> streamKey:u32;\n"
+    code += "var<private> coordinates:vec4f;\n"
+    code += "fn gs_rand(state: ptr<function,u32>)->f32 \x7b\n"
+    code += "    let dim = *state;\n"
+    code += "    *state = dim+1u;\n"
+    code += "    let lane = dim&3u;\n"
+    code += "    if lane==0u \x7b\n"
+    code += "        coordinates = sobolPoint(scene_meta.frame,gs_hash(streamKey+dim*0x9e3779b9u));\n"
+    code += "    }\n"
+    code += "    return coordinates[lane];\n"
+    code += "}\n"
+    code += base.slice(next, init)
+    code += "streamKey = scene_meta.seed ^ (pix_idx*0x85ebca6bu);\n"
+    code += "        var rng = 0u;\n"
+    code += "        let u_jitter = true;\n        "
+    return code + base.slice(jitter)
+}
+
 func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> browser.Value {
     let env = browser.Global()
     let clock = env.performance
@@ -1186,12 +1264,17 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
         info.cancelled = true
         return info
     }
-    let module = d.createShaderModule(browser.Object.{ code: if t.mapped {
+    let original = if t.mapped {
         texturedKernel(r)
     } else {
         GpuSceneKernelWgsl()
     }
-    })
+    let source = if t.stratified {
+        progressiveShader(original)
+    } else {
+        original
+    }
+    let module = d.createShaderModule(browser.Object.{ code: source })
     let compute = browser.Object.{ module: module, entryPoint: "main" }
     if t.mapped {
         compute.constants = meta.constants
@@ -1269,6 +1352,9 @@ func capture(world: browser.Value, options: browser.Value) -> browser.Value {
     t.graded = !(!(r.film && r.film.lut))
     t.settings = printSettings(r, o)
     t.samples = integer(o.samples ?? 32, 1, 4096)
+    let sampling = o.sampling ?? "independent"
+    check(sampling == "independent" || sampling == "sobol", "Expected independent or sobol sampling")
+    t.stratified = sampling == "sobol" && t.samples > 1
     t.interval = integer(o.interval ?? 4, 1, 4096)
     if !t.mapped {
         check(meta.constants.shift_x == 0 && meta.constants.shift_y == 0, "Lens shift requires the textured kernel")
