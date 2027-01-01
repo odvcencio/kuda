@@ -106,8 +106,8 @@ The page starts with two material samples. Choose **Open GLB** or drop a [suppor
 
 1. Orbit the model, click to focus and adjust the lens. Rotate the lights to check highlights along the silhouette.
 2. Choose **Bake indirect light** to preview reflected light in the live view. Changing the lights clears the bake. Stills trace their own light paths.
-3. Choose **Render still**. Switch to **Normals** and choose **Split view** to compare the surface directions with the finished image. Drag the divider or focus it and use the arrow keys.
-4. **Save PNG** saves the selected [inspection view](#inspect-a-photo) or the beauty image. **Beauty EXR** always saves the filtered, linear RGB of the beauty image. The divider only changes what you see on screen.
+3. Choose **Render still**. To inspect bounced light, tick **Separate direct and indirect light** before rendering. Switch to **Normals** and choose **Split view** to compare the surface directions with the finished image. Drag the divider or focus it and use the arrow keys.
+4. **Save PNG** saves the selected [inspection view](#inspect-a-photo) or the beauty image. **Beauty EXR** saves the filtered, linear RGB of the beauty image. With light separation, **Light EXR** saves the unfiltered beauty image and [both light layers](#separate-direct-and-indirect-light) in one file. The divider only changes what you see on screen.
 
 You can return to **Live** and adjust the next shot while keeping the previous still. The page holds one still at a time. Save it before completing a new render or opening another model.
 
@@ -817,7 +817,7 @@ if !shot.cancelled {
 }
 ```
 
-Pass one to five different names in `views`. Each requested view is a full-size PNG Blob in `shot.views`. You can also request any of the OpenEXR options. Revoke the URL when you replace the image.
+Pass one to seven different names in `views`. Each requested view is a full-size PNG Blob in `shot.views`. You can also request any of the OpenEXR options. Revoke the URL when you replace the image.
 
 | Name | What to look for |
 |---|---|
@@ -825,7 +825,11 @@ Pass one to five different names in `views`. Each requested view is a full-size 
 | `normals` | Red, green and blue show the world X, Y and Z components of the shading normal. Zero is mid-gray. Look for seams and flipped surfaces. |
 | `depth` | Near surfaces are light. The focus distance is mid-gray. With focus set to zero, the view uses the camera distance. |
 | `objects` | Each instance ID has its own color. Use the same `objectID` callback as for a [layered negative](#separate-the-subject-from-the-background). |
+| `direct` | Visible sources and the light they send to the first surface. |
+| `indirect` | Light reflected from one surface onto another. |
 | `noise` | Estimated relative error in the original RGB samples, before filtering. Black means zero, cyan about 6%, yellow 25% and red 100% or more. Use at least two samples. |
+
+The direct and indirect views show the [linear light layers](#separate-direct-and-indirect-light) after exposure, a simple shoulder (`x / (1 + x)`) and sRGB encoding. Add the linear EXR channels for compositing.
 
 The four surface views share one pass through the pixel centers. Misses are black. The noise view uses the full exposure, including edges, blur and sky. It estimates sampling variation, so a bright area suggests where more samples may help. Each view needs a four-byte canvas pixel during export. Request only the views you need. `shot.exportMs` includes their readback and encoding.
 
@@ -1003,6 +1007,22 @@ The extra channels describe the first opaque surface under the pixel center. A p
 By default each ID is the joint index plus one. The optional callback receives the source mesh, zero-based instance row and joint index. Return an integer from 1 through 16777215. The tracer calls it once for each selected instance, including thin panes. Use `objectID` with `exr: "layers"` or the [objects view](#inspect-a-photo).
 
 A 3840 by 2160 file takes about 348 MiB. The extra pass runs once after the exposure and shares the same scene buffers. It reads the film back in blocks of at most 8 MiB.
+
+### Separate direct and indirect light
+
+Add six float channels to an unfiltered negative. For example, use this shot to grade the bounce from a colored wall separately from the lamps.
+
+```kuda
+let shot = browser.Await(render.photo(world, browser.Object.{
+    samples: 128, bounces: 3, exr: true, lightLayers: true, views: ["direct", "indirect"],
+}))
+```
+
+Add `direct.R` to `indirect.R` to recover `R` in scene-linear space. Use the same operation for green and blue. To keep the surface channels and object mask as well, set `exr: "layers"`. A filtered negative (`exr: "denoised"`) can accompany the PNG views, but cannot carry the linear light layers.
+
+Direct light includes the sky or a lamp seen by the camera and light reaching the camera after one reflection. Indirect light has scattered at least twice. A straight ray through a thin pane keeps its count. A reflection in the pane adds one. Kuda splits each path after applying the sample limit and averages both parts over the aperture and shutter.
+
+Either light view or `lightLayers` uses another 16 GPU bytes per pixel during the exposure. The six extra EXR channels take 24 bytes per pixel. They share the original rays.
 
 ### Materials in traced stills
 
