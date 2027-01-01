@@ -1,0 +1,2076 @@
+pkg main
+
+import kudac
+
+// Warm CoW fork server (`kuda daemon start|stop|status`) for Linux amd64/arm64.
+// Pre-loads the embedded runtime bundle, bundle index, and grammar table once
+// at startup, then handles each `check` / `build` request in a CoW-forked
+// child process with strict Unix-socket hygiene, SO_PEERCRED verification,
+// compiler-binary SHA-256 matching, bounded framing, and zero zombie leaks.
+const (
+    DaemonMagic0: u8 = 75 // 'K'
+    DaemonMagic1: u8 = 68 // 'D'
+    DaemonMagic2: u8 = 68 // 'D'
+    DaemonMagic3: u8 = 49 // '1'
+    DaemonProtoVersion: u8 = 1
+    DaemonHeaderSize: usize = 41 // 4 magic + 1 kind + 32 digest + 4 payload_len
+    DaemonReqStatus: u8 = 1
+    DaemonReqStop: u8 = 2
+    DaemonReqRun: u8 = 3
+    DaemonReqRunFast: u8 = 4
+    DaemonFrameStdout: u8 = 1
+    DaemonFrameStderr: u8 = 2
+    DaemonFrameExit: u8 = 3
+    DaemonFrameError: u8 = 4
+    DaemonFrameStatus: u8 = 5
+    DaemonFrameNeedDigest: u8 = 6
+    DaemonSelfIdBytes: usize = 56
+    DaemonStatusBytes: usize = 92
+    DaemonEnvModCache: u8 = 1
+    DaemonEnvXdgCache: u8 = 2
+    DaemonEnvHome: u8 = 3
+    DaemonEnvReplace: u8 = 4
+    DaemonEnvJobs: u8 = 5
+    DaemonMaxReqPayload: usize = 65536
+    DaemonMaxFrameBytes: usize = 65536
+    DaemonMaxArgs: usize = 256
+    DaemonMaxPath: usize = 4096
+    DaemonMaxSockPath: usize = 103
+    DaemonMaxWorkers: usize = 16
+    DaemonAcceptPollMs: i32 = 250
+    DaemonIoTimeoutMs: u32 = 10000
+    DaemonStatusTimeoutMs: u32 = 5000
+    DaemonStartTimeoutMs: u32 = 10000
+    DaemonWorkerTimeoutNs: u64 = 180000000000
+    DaemonWorkerTimeoutMs: u64 = 180000
+    DaemonStopGraceMs: u64 = 5000
+    DaemonModeMask: u64 = 0xf000
+    DaemonDirKind: u64 = 0x4000
+    DaemonSockKind: u64 = 0xc000
+    DaemonGroupOtherMask: u64 = 0x3f // 0077
+    DaemonPermMask: u64 = 0x1ff // 0777
+    DaemonDirMode: usize = 0x1c0 // 0700
+    DaemonSockMode: u64 = 0x180 // 0600
+    DaemonErrNoEnt: i32 = 2
+    DaemonErrExists: i32 = 17
+    DaemonErrLoop: i32 = 40
+    DaemonErrTimeout: i32 = 110
+    DaemonErrRefused: i32 = 111
+)
+
+var daemonSelfDigest: [32]u8
+
+var daemonDigestReady: bool
+
+var daemonSelfId: [7]u64
+
+var daemonSelfIdReady: bool
+
+var daemonWarmed: bool
+
+var daemonParentModCache: str = ""
+
+var daemonParentXdgCache: str = ""
+
+var daemonParentHome: str = ""
+
+var daemonParentReplace: str = ""
+
+var daemonParentJobs: str = ""
+
+var daemonReqBuf: [65536]u8
+
+var daemonRespBuf: [65536]u8
+
+var daemonArgBuf: [65536]u8
+
+var daemonArgSlices: [256]str
+
+var daemonWorkerPids: [16]i32
+
+var daemonWorkerStart: [16]u64
+
+func daemonPutU16LE(mut dst: []mut u8, off: usize, v: usize) {
+    dst[off] = (v & 0xff) as u8
+    dst[off + 1] = ((v >> 8) & 0xff) as u8
+}
+
+func daemonPutU32LE(mut dst: []mut u8, off: usize, v: u32) {
+    dst[off] = (v & 0xffu32) as u8
+    dst[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    dst[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    dst[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func daemonGetU16LE(src: []u8, off: usize) -> usize {
+    return (src[off] as usize) | ((src[off + 1] as usize) << 8)
+}
+
+func daemonGetU32LE(src: []u8, off: usize) -> u32 {
+    let b0 = src[off] as u32
+    let b1 = src[off + 1] as u32
+    let b2 = src[off + 2] as u32
+    let b3 = src[off + 3] as u32
+    return b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+func daemonDigestEqual(a: []u8, b: []u8) -> bool {
+    if a.len != 32 || b.len != 32 {
+        return false
+    }
+    var diff: u8
+    for i in 0..32 {
+        diff |= a[i] ^ b[i]
+    }
+    return diff == 0u8
+}
+
+func daemonComputeSelfDigest(mut out: []mut u8) -> bool uses /fs:ro {
+    if out.len < 32 {
+        return false
+    }
+    let fd = fs.open_ro("/proc/self/exe")
+    if fd.err != 0 {
+        return false
+    }
+    defer fs.close(fd.val)
+    var buf: [65536]u8
+    kudac.pkg_sha256_init()
+    var total: usize
+    while true {
+        let r = fs.read_fd(fd.val, buf[..])
+        if r.err != 0 {
+            return false
+        }
+        if r.val == 0 {
+            break
+        }
+        kudac.pkg_sha256_update(buf[0..r.val])
+        total += r.val
+    }
+    if total == 0 || !kudac.pkg_sha256_final() {
+        return false
+    }
+    for i in 0..8 {
+        let word = kudac.pkg_sha_word(i as u32)
+        out[i * 4] = ((word >> 24u32) & 0xffu32) as u8
+        out[i * 4 + 1] = ((word >> 16u32) & 0xffu32) as u8
+        out[i * 4 + 2] = ((word >> 8u32) & 0xffu32) as u8
+        out[i * 4 + 3] = (word & 0xffu32) as u8
+    }
+    return true
+}
+
+func daemonEnsureSelfId() -> bool {
+    if daemonSelfIdReady {
+        return true
+    }
+    let r = os.daemon_self_id(daemonSelfId[..])
+    if r.err != 0 {
+        return false
+    }
+    daemonSelfIdReady = true
+    return true
+}
+
+func daemonSelfIdBytesEqual(a: []u8, b: []u64) -> bool {
+    if a.len != DaemonSelfIdBytes || b.len < 7 {
+        return false
+    }
+    var diff: u64
+    for i in 0..7 {
+        let lo = daemonGetU32LE(a, i * 8) as u64
+        let hi = daemonGetU32LE(a, i * 8 + 4) as u64
+        let v = lo | (hi << 32u64)
+        diff |= v ^ b[i]
+    }
+    return diff == 0u64
+}
+
+func daemonEncodeSelfId(mut dst: []mut u8, off: usize) {
+    for i in 0..7 {
+        let v = daemonSelfId[i]
+        daemonPutU32LE(dst, off + i * 8, (v & 0xffffffffu64) as u32)
+        daemonPutU32LE(dst, off + i * 8 + 4, (v >> 32u64) as u32)
+    }
+}
+
+func daemonEnsureSelfDigest() -> bool uses /fs:ro {
+    if daemonDigestReady {
+        return true
+    }
+    if !daemonComputeSelfDigest(daemonSelfDigest[..]) {
+        return false
+    }
+    daemonDigestReady = true
+    return true
+}
+
+func daemonFormatHex(digest: []u8, mut out: []mut u8) -> str {
+    let digits = b"0123456789abcdef"
+    var n = digest.len
+    if n * 2 > out.len {
+        n = out.len / 2
+    }
+    for i in 0..n {
+        let b = digest[i] as usize
+        out[i * 2] = digits[b >> 4]
+        out[i * 2 + 1] = digits[b & 15]
+    }
+    return out[0..n * 2].as_str()
+}
+
+func daemonFormatU64(v: u64, mut buf: []mut u8) -> str {
+    if buf.len == 0 {
+        return ""
+    }
+    var n = v
+    var p = buf.len
+    while true {
+        if p == 0 {
+            return ""
+        }
+        p -= 1
+        buf[p] = (48u64 + (n % 10u64)) as u8
+        n /= 10u64
+        if n == 0u64 {
+            break
+        }
+    }
+    return buf[p..buf.len].as_str()
+}
+
+func daemonAppendBytes(mut dst: []mut u8, at: &mut usize, src: []u8) -> bool {
+    if src.len > dst.len - *at {
+        return false
+    }
+    for i in 0..src.len {
+        dst[*at + i] = src[i]
+    }
+    * at += src.len
+    return true
+}
+
+func daemonAppendStr(mut dst: []mut u8, at: &mut usize, s: str) -> bool {
+    return daemonAppendBytes(dst, at, s.bytes())
+}
+
+// Resolve socket path into `out`. Order:
+// 1. $KUDA_DAEMON_SOCK (explicit override, must be absolute)
+// 2. $XDG_RUNTIME_DIR/kuda-daemon.sock
+// 3. $KUDA_CACHE/kuda-daemon.sock
+// 4. /tmp/kuda-daemon-<uid>/kuda-daemon.sock
+func daemonResolveSockPath(mut out: []mut u8, allowCreateFallback: &mut bool) -> str uses /env:ro, /io/stderr:wo {
+    *allowCreateFallback = false
+    var at: usize
+    let explicit = os.env("KUDA_DAEMON_SOCK") ?? ""
+    if explicit != "" {
+        if !explicit.starts_with("/") || explicit.len > DaemonMaxSockPath || !daemonAppendStr(out, &mut at, explicit) {
+            eprintln("kuda daemon: invalid or overly long KUDA_DAEMON_SOCK path")
+            return ""
+        }
+        return out[0..at].as_str()
+    }
+    let xdg = os.env("XDG_RUNTIME_DIR") ?? ""
+    if xdg != "" && xdg.starts_with("/") {
+        var trimmed = xdg
+        while trimmed.len > 1 && trimmed.ends_with("/") {
+            trimmed = str.slice(trimmed, 0, trimmed.len - 1)
+        }
+        if daemonAppendStr(out, &mut at, trimmed) && daemonAppendStr(out, &mut at, "/kuda-daemon.sock") && at <= DaemonMaxSockPath {
+            return out[0..at].as_str()
+        }
+        eprintln("kuda daemon: $XDG_RUNTIME_DIR/kuda-daemon.sock exceeds Unix socket path limit")
+        return ""
+    }
+    let cache = os.env("KUDA_CACHE") ?? ""
+    if cache != "" && cache.starts_with("/") {
+        var trimmed = cache
+        while trimmed.len > 1 && trimmed.ends_with("/") {
+            trimmed = str.slice(trimmed, 0, trimmed.len - 1)
+        }
+        if daemonAppendStr(out, &mut at, trimmed) && daemonAppendStr(out, &mut at, "/kuda-daemon.sock") && at <= DaemonMaxSockPath {
+            return out[0..at].as_str()
+        }
+        eprintln("kuda daemon: $KUDA_CACHE/kuda-daemon.sock exceeds Unix socket path limit")
+        return ""
+    }
+    let euid = os.daemon_geteuid()
+    if euid < 0 {
+        eprintln("kuda daemon: unsupported platform")
+        return ""
+    }
+    var uidBuf: [24]u8
+    let uidStr = daemonFormatU64(euid as u64, uidBuf[..])
+    if uidStr == "" {
+        eprintln("kuda daemon: failed to format effective UID")
+        return ""
+    }
+    * allowCreateFallback = true
+    if !daemonAppendStr(out, &mut at, "/tmp/kuda-daemon-") || !daemonAppendStr(out, &mut at, uidStr) || !daemonAppendStr(out, &mut at, "/kuda-daemon.sock") || at > DaemonMaxSockPath {
+        eprintln("kuda daemon: fallback socket path exceeds Unix socket path limit")
+        return ""
+    }
+    return out[0..at].as_str()
+}
+
+func daemonSplitSockPath(sockPath: str, dirOut: &mut str, baseOut: &mut str) -> bool {
+    if sockPath.len < 3 || sockPath.len > DaemonMaxSockPath || !sockPath.starts_with("/") || sockPath.ends_with("/") {
+        return false
+    }
+    var slash: usize
+    for i in 0..sockPath.len {
+        let c = sockPath[i]
+        if c == 0u8 {
+            return false
+        }
+        if c == ByteSlash {
+            slash = i
+        }
+    }
+    if slash == 0 {
+        return false
+    }
+    let base = str.slice(sockPath, slash + 1, sockPath.len)
+    if base == "" || base == "." || base == ".." {
+        return false
+    }
+    * dirOut = str.slice(sockPath, 0, slash)
+    * baseOut = base
+    return true
+}
+
+// Verify parent directory strictly without following any symlink component.
+// Returns an open O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC fd on success.
+func daemonOpenVerifiedDir(dir: str, euid: u32, createIfMissing: bool, quiet: bool) -> i32 uses /io/stderr:wo {
+    var created = false
+    var opened = os.daemon_open_dir_nofollow(dir)
+    if opened.err == DaemonErrNoEnt && createIfMissing {
+        let mk = os.daemon_mkdir_mode(dir, DaemonDirMode)
+        if mk.err != 0 && mk.err != DaemonErrExists {
+            if !quiet {
+                eprintln("kuda daemon: cannot create private socket dir {} (errno {})", dir, mk.err)
+            }
+            return -1
+        }
+        created = mk.err == 0
+        opened = os.daemon_open_dir_nofollow(dir)
+    }
+    if opened.err != 0 {
+        if !quiet {
+            if opened.err == DaemonErrLoop {
+                eprintln("kuda daemon: refusing symlink in socket directory path {}", dir)
+            } else if opened.err != DaemonErrNoEnt {
+                eprintln("kuda daemon: cannot open socket directory {} (errno {})", dir, opened.err)
+            }
+        }
+        return -1
+    }
+    let dirfd = opened.val
+    var st: [5]u64
+    let fst = os.daemon_fstat(dirfd, st[..])
+    if fst.err != 0 {
+        os.daemon_close(dirfd)
+        if !quiet {
+            eprintln("kuda daemon: cannot stat socket directory {} (errno {})", dir, fst.err)
+        }
+        return -1
+    }
+    if (st[0] & DaemonModeMask) != DaemonDirKind {
+        os.daemon_close(dirfd)
+        if !quiet {
+            eprintln("kuda daemon: socket parent {} is not a directory", dir)
+        }
+        return -1
+    }
+    if st[1] != (euid as u64) {
+        os.daemon_close(dirfd)
+        if !quiet {
+            eprintln("kuda daemon: socket directory {} is not owned by current user", dir)
+        }
+        return -1
+    }
+    if created {
+        let cm = os.daemon_fchmod(dirfd, DaemonDirMode)
+        if cm.err != 0 {
+            os.daemon_close(dirfd)
+            if !quiet {
+                eprintln("kuda daemon: cannot chmod socket directory {} to 0700 (errno {})", dir, cm.err)
+            }
+            return -1
+        }
+        let fst2 = os.daemon_fstat(dirfd, st[..])
+        if fst2.err != 0 || (st[0] & DaemonGroupOtherMask) != 0u64 {
+            os.daemon_close(dirfd)
+            if !quiet {
+                eprintln("kuda daemon: failed verifying 0700 permissions on {}", dir)
+            }
+            return -1
+        }
+    } else if (st[0] & DaemonGroupOtherMask) != 0u64 {
+        os.daemon_close(dirfd)
+        if !quiet {
+            eprintln("kuda daemon: refusing socket directory {} with group/other permissions (expected 0700)", dir)
+        }
+        return -1
+    }
+    return dirfd
+}
+
+// Inspect the socket entry via newfstatat(dirfd, base, AT_SYMLINK_NOFOLLOW).
+// Returns:
+//   0 = does not exist
+//   1 = valid Unix socket owned by euid with no group/other permissions
+//  -2 = unsafe/invalid entry (symlink, non-socket, wrong owner, or bad mode)
+//  -1 = other stat error
+func daemonCheckSockEntry(dirfd: i32, base: str, euid: u32, requireExact0600: bool, quiet: bool) -> i32 uses /io/stderr:wo {
+    var st: [5]u64
+    let ls = os.daemon_lstat_at(dirfd, base, st[..])
+    if ls.err == DaemonErrNoEnt {
+        return 0
+    }
+    if ls.err != 0 {
+        if !quiet {
+            eprintln("kuda daemon: cannot lstat socket {} (errno {})", base, ls.err)
+        }
+        return -1
+    }
+    let kind = st[0] & DaemonModeMask
+    if kind != DaemonSockKind {
+        if !quiet {
+            eprintln("kuda daemon: refusing non-socket or symlink at socket path {}", base)
+        }
+        return -2
+    }
+    if st[1] != (euid as u64) {
+        if !quiet {
+            eprintln("kuda daemon: refusing socket {} owned by another user", base)
+        }
+        return -2
+    }
+    if requireExact0600 {
+        if (st[0] & DaemonPermMask) != DaemonSockMode {
+            if !quiet {
+                eprintln("kuda daemon: refusing socket {} with mode other than 0600", base)
+            }
+            return -2
+        }
+    } else if (st[0] & DaemonGroupOtherMask) != 0u64 {
+        if !quiet {
+            eprintln("kuda daemon: refusing socket {} with group/other permissions", base)
+        }
+        return -2
+    }
+    return 1
+}
+
+// Check SO_PEERCRED UID on an accepted or connected AF_UNIX socket.
+func daemonVerifyPeerUid(conn: i32, expectedUid: u32) -> bool {
+    let peer = os.daemon_peer_uid(conn)
+    if peer.err != 0 {
+        return false
+    }
+    return peer.val == expectedUid
+}
+
+func daemonReadExact(fd: i32, mut dst: []mut u8, timeoutMs: u32) -> !void {
+    var off: usize
+    while off < dst.len {
+        let n = os.daemon_read(fd, dst[off..dst.len], timeoutMs)?
+        if n == 0 {
+            fail 104 // ECONNRESET / unexpected EOF
+        }
+        off += n
+    }
+}
+
+func daemonWriteAll(fd: i32, src: []u8, timeoutMs: u32) -> !void {
+    let _n = os.daemon_write(fd, src, timeoutMs)?
+}
+
+func daemonSendFrame(fd: i32, kind: u8, payload: []u8, timeoutMs: u32) -> !void {
+    if payload.len > DaemonMaxFrameBytes {
+        fail 75 // EOVERFLOW
+    }
+    var hdr: [5]u8
+    hdr[0] = kind
+    daemonPutU32LE(hdr[..], 1, payload.len as u32)
+    daemonWriteAll(fd, hdr[..], timeoutMs)?
+    if payload.len > 0 {
+        daemonWriteAll(fd, payload, timeoutMs)?
+    }
+}
+
+func daemonSendError(fd: i32, msg: str) {
+    var b = msg.bytes()
+    if b.len > DaemonMaxFrameBytes {
+        b = b[0..DaemonMaxFrameBytes]
+    }
+    let _r = daemonSendFrame(fd, DaemonFrameError, b, DaemonIoTimeoutMs)
+}
+
+func daemonSendExit(fd: i32, code: i32) {
+    var buf: [4]u8
+    daemonPutU32LE(buf[..], 0, code as u32)
+    let _r = daemonSendFrame(fd, DaemonFrameExit, buf[..], DaemonIoTimeoutMs)
+}
+
+func daemonSendStatus(fd: i32) {
+    var buf: [92]u8
+    let pid = os.pid() as u32
+    daemonPutU32LE(buf[..], 0, pid)
+    for i in 0..32 {
+        buf[4 + i] = daemonSelfDigest[i]
+    }
+    daemonEncodeSelfId(buf[..], 36)
+    let _r = daemonSendFrame(fd, DaemonFrameStatus, buf[..], DaemonIoTimeoutMs)
+}
+
+// Re-check a slot table of forked worker PIDs to reap exits and enforce timeout.
+func daemonReapWorkers() uses /clock:ro {
+    let now = clock.mono_ns()
+    for i in 0..DaemonMaxWorkers {
+        let pid = daemonWorkerPids[i]
+        if pid == 0 {
+            continue
+        }
+        let st = os.daemon_try_wait(pid)
+        if st != 0 {
+            daemonWorkerPids[i] = 0
+            daemonWorkerStart[i] = 0u64
+            continue
+        }
+        if now >= daemonWorkerStart[i] && now - daemonWorkerStart[i] >= DaemonWorkerTimeoutNs {
+            let _k = os.daemon_kill(pid, 9)
+            let _w = os.daemon_wait_pid_timeout(pid, 2000u64)
+            daemonWorkerPids[i] = 0
+            daemonWorkerStart[i] = 0u64
+        }
+    }
+    os.daemon_wait_reap_any()
+}
+
+func daemonFreeWorkerSlot() -> usize {
+    for i in 0..DaemonMaxWorkers {
+        if daemonWorkerPids[i] == 0 {
+            return i
+        }
+    }
+    return DaemonMaxWorkers
+}
+
+func daemonDrainWorkersOnStop() uses /clock:ro {
+    let deadline = clock.mono_ns() + DaemonStopGraceMs * 1000000u64
+    while true {
+        daemonReapWorkers()
+        var active = false
+        for i in 0..DaemonMaxWorkers {
+            if daemonWorkerPids[i] != 0 {
+                active = true
+                break
+            }
+        }
+        if !active {
+            return
+        }
+        if clock.mono_ns() >= deadline {
+            for i in 0..DaemonMaxWorkers {
+                let pid = daemonWorkerPids[i]
+                if pid != 0 {
+                    let _k = os.daemon_kill(pid, 9)
+                    let _w = os.daemon_wait_pid_timeout(pid, 2000u64)
+                    daemonWorkerPids[i] = 0
+                    daemonWorkerStart[i] = 0u64
+                }
+            }
+            return
+        }
+        clock.sleep_ms(10)
+    }
+}
+
+func daemonWarmCaches() uses /env:ro, /io/stdout:wo, /io/stderr:wo {
+    if daemonWarmed {
+        return
+    }
+    daemonParentModCache = os.env("KUDA_MOD_CACHE") ?? ""
+    daemonParentXdgCache = os.env("XDG_CACHE_HOME") ?? ""
+    daemonParentHome = os.env("HOME") ?? ""
+    daemonParentReplace = os.env("KUDA_REPLACE") ?? ""
+    daemonParentJobs = os.env("KUDA_JOBS") ?? ""
+    embeddedLibrary()
+    ensureBundleIndex(libBytes())
+    daemonWarmed = true
+}
+
+func daemonValidArgBytes(s: []u8) -> bool {
+    for i in 0..s.len {
+        if s[i] == 0u8 {
+            return false
+        }
+    }
+    return true
+}
+
+// Parse a validated DaemonReqRun payload into cwd, env overrides, and argv.
+func daemonParseRunPayload(payload: []u8, cwdOut: &mut str, modOut: &mut str, xdgOut: &mut str, homeOut: &mut str, repOut: &mut str, jobsOut: &mut str, argcOut: &mut usize) -> bool {
+    if payload.len < 6 {
+        return false
+    }
+    var off: usize
+    var outUsed: usize
+    let cwdLen = daemonGetU16LE(payload, off)
+    off += 2
+    if cwdLen == 0 || cwdLen > DaemonMaxPath || cwdLen > payload.len - off {
+        return false
+    }
+    let cwdBytes = payload[off..off + cwdLen]
+    off += cwdLen
+    if cwdBytes[0] != ByteSlash || !daemonValidArgBytes(cwdBytes) {
+        return false
+    }
+    let cwdStart = outUsed
+    if !daemonAppendBytes(daemonArgBuf[..], &mut outUsed, cwdBytes) {
+        return false
+    }
+    * cwdOut = daemonArgBuf[cwdStart..outUsed].as_str()
+    if off + 2 > payload.len {
+        return false
+    }
+    let envCount = daemonGetU16LE(payload, off)
+    off += 2
+    if envCount > 5 {
+        return false
+    }
+    var seenEnv: u8
+    for _ in 0..envCount {
+        if off + 3 > payload.len {
+            return false
+        }
+        let key = payload[off]
+        let vlen = daemonGetU16LE(payload, off + 1)
+        off += 3
+        if key < 1u8 || key > 5u8 || vlen > DaemonMaxPath || vlen > payload.len - off {
+            return false
+        }
+        let bit = (1u8) << (key - 1u8)
+        if (seenEnv & bit) != 0u8 {
+            return false
+        }
+        seenEnv |= bit
+        let vb = payload[off..off + vlen]
+        off += vlen
+        if !daemonValidArgBytes(vb) {
+            return false
+        }
+        let vs = outUsed
+        if !daemonAppendBytes(daemonArgBuf[..], &mut outUsed, vb) {
+            return false
+        }
+        let val = daemonArgBuf[vs..outUsed].as_str()
+        if key == DaemonEnvModCache {
+            *modOut = val
+        } else if key == DaemonEnvXdgCache {
+            *xdgOut = val
+        } else if key == DaemonEnvHome {
+            *homeOut = val
+        } else if key == DaemonEnvReplace {
+            *repOut = val
+        } else if key == DaemonEnvJobs {
+            *jobsOut = val
+        } else {
+            return false
+        }
+    }
+    if off + 2 > payload.len {
+        return false
+    }
+    let argc = daemonGetU16LE(payload, off)
+    off += 2
+    if argc == 0 || argc > DaemonMaxArgs {
+        return false
+    }
+    for i in 0..argc {
+        if off + 2 > payload.len {
+            return false
+        }
+        let alen = daemonGetU16LE(payload, off)
+        off += 2
+        if alen > DaemonMaxPath || alen > payload.len - off {
+            return false
+        }
+        let ab = payload[off..off + alen]
+        off += alen
+        if !daemonValidArgBytes(ab) {
+            return false
+        }
+        let aStart = outUsed
+        if !daemonAppendBytes(daemonArgBuf[..], &mut outUsed, ab) {
+            return false
+        }
+        daemonArgSlices[i] = daemonArgBuf[aStart..outUsed].as_str()
+    }
+    if off != payload.len {
+        return false
+    }
+    * argcOut = argc
+    return true
+}
+
+// Run `check` inside the isolated CoW runner child using argv[0..argc].
+func daemonRunCheck(args: []str) -> i32 uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+    var json = false
+    var target = ""
+    var embeds = false
+    var i: usize = 1
+    while i < args.len {
+        let s = args[i]
+        if s == "--daemon" || s == "--no-cache" {
+            i += 1
+            continue
+        } else if s == "--json" {
+            json = true
+        } else if s == "--embed" {
+            i += 1
+            if i >= args.len {
+                problem("expected --embed name=path")
+            }
+            addAsset(args[i])
+            embeds = true
+        } else if s == "--target=browser" || s == "" || s[0] == ByteDash {
+            eprintln("kuda daemon: unsupported flag \"{}\" for check", s)
+            return 2
+        } else if target == "" {
+            target = s
+        } else {
+            eprintln("kuda daemon: check accepts a single file or directory")
+            return 2
+        }
+        i += 1
+    }
+    if target == "" {
+        eprintln("usage: kuda check [--json] [--no-cache] [--embed name=path] <file.kd|directory|kuda.toml>")
+        return 2
+    }
+    let path = commandPath(target)
+    if suffix(path, ".kd") {
+        if fs.exists(path) {
+            checking = true
+            checkJson = json
+            readSource(path)
+            checking = false
+            checkJson = false
+        } else if embeds {
+            eprintln("kudac: cannot read {}", path)
+            return 1
+        }
+        if !declaresMain(storage[0..filled]) {
+            if !fs.exists(path) {
+                eprintln("kudac: cannot read {}", path)
+                return 1
+            }
+            let scratch = image[image.len / 2..image.len]
+            var files: [1]str = [path]
+            var ends: [1]usize = [filled]
+            let h = kudac.CheckPackageIn("headers", storage[0..filled], files[0..1], ends[0..1], json, scratch)
+            if h != 0 {
+                return h
+            }
+            return kudac.CheckFile("check", storage[0..filled], path, json, scratch)
+        }
+        let status = startCheck(path, json)
+        if status != 0 {
+            return status
+        }
+        includeSource(path, 0)
+        scriptHeader(0)
+        endSource(path, 0)
+        let res = checkSources("check", true, json)
+        if res != 0 && !json {
+            mixedNote()
+        }
+        return res
+    }
+    if suffix(path, ".toml") {
+        let dir = parent(path)
+        if !fs.exists(path) {
+            return kudac.CheckManifest(path, dir, json)
+        }
+        if !fs.exists(join(dir, "/", "kuda.lock")) {
+            let srcDir = join(dir, "/", "src")
+            if fs.exists(srcDir) && dirHasKudaSource(srcDir) {
+                return checkDirectory(srcDir, "check", json)
+            }
+            if dirHasKudaSource(dir) {
+                return checkDirectory(dir, "check", json)
+            }
+        }
+        return kudac.CheckManifest(path, dir, json)
+    }
+    return checkDirectory(path, "check", json)
+}
+
+// Run native package `build` inside the isolated CoW runner child.
+// Reuses the parent's pre-warmed embedded bundle index when `!bundle`.
+func daemonRunBuild(args: []str, jobsEnv: str) -> i32 uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro, /rand:ro {
+    var list: str = ""
+    var arg: usize = 1
+    var outputAt: usize
+    var source: [UnitLimit]str
+    var n: usize
+    var timing = false
+    var cpuMode: str = ""
+    var pgoTrainSet = false
+    ringAsked()
+    while arg < args.len {
+        let s = args[arg]
+        if s == "--daemon" || s == "--target=native" {
+            arg += 1
+            continue
+        }
+        if s == "-o" {
+            arg += 1
+            if arg >= args.len {
+                problem("missing output name")
+            }
+            outputPath = commandPath(args[arg])
+            outputAt = arg
+        } else if s == "--embed" {
+            arg += 1
+            if arg >= args.len {
+                problem("expected --embed name=path")
+            }
+            addAsset(args[arg])
+        } else if s == "--bundle" {
+            arg += 1
+            if arg >= args.len {
+                problem("missing library manifest")
+            }
+            list = commandPath(args[arg])
+            bundle = true
+        } else if s == "--tables" {
+            arg += 1
+            if arg >= args.len {
+                problem("missing grammar table path")
+            }
+            tablePath = commandPath(args[arg])
+        } else if s == "--direct-display" {
+            directDisplay = true
+        } else if s.starts_with("--simd=") {
+            if s != "--simd=auto" && s != "--simd=scalar" {
+                eprintln("KD2414 {} unavailable for native package builds (expected auto or scalar)", s)
+                return 2
+            }
+            vectors = s == "--simd=auto"
+        } else if s.starts_with("--instrument=") {
+            if s != "--instrument=none" && s != "--instrument=counts" && s != "--instrument=pprof" {
+                eprintln("KD3402 unsupported {} (expected none, counts or pprof)", s)
+                return 2
+            }
+            counting = s == "--instrument=counts"
+            pprofing = s == "--instrument=pprof"
+        } else if s == "--pprof" {
+            pprofing = true
+        } else if s.starts_with("--seal") {
+            if !sealOption(s) {
+                return 2
+            }
+        } else if s.starts_with("--sign-key=") {
+            if !sealSignKeyOption(str.slice(s, 11, s.len)) {
+                return 2
+            }
+        } else if s.starts_with("--proof=") {
+            if !sealProofOption(str.slice(s, 8, s.len)) {
+                return 2
+            }
+        } else if s.starts_with("--proof-opt=") {
+            if !proofOption(s) {
+                return 2
+            }
+        } else if s.starts_with("--io=") {
+            if !ringOption(s) {
+                return 2
+            }
+        } else if s == "--direct" {
+            if !mirOption("--mir=off") {
+                return 2
+            }
+        } else if s == "--time" {
+            timing = true
+            mirParTiming = true
+        } else if s == "--diff-opt" || s.starts_with("--pgo-train=") || s == "--from-wasm" {
+            eprintln("kuda daemon: unsupported flag \"{}\" for daemon build", s)
+            return 2
+        } else if s.starts_with("--mir") {
+            if !mirOption(s) {
+                return 2
+            }
+        } else if s == "--tape" {
+            taping = true
+        } else if s.starts_with("--tape-env=") {
+            if !tapeEnvOption(s) {
+                return 2
+            }
+        } else if s == "--facts" {
+            facting = true
+        } else if s.starts_with("--pgo=") {
+            if !readProfile(str.slice(s, 6, s.len)) {
+                return 2
+            }
+        } else if s.starts_with("--cpu=") {
+            let mode = str.slice(s, 6, s.len)
+            if mode != "generic" && mode != "haswell" && mode != "native" {
+                eprintln("kuda: unsupported {} (expected --cpu=generic, --cpu=haswell or --cpu=native)", s)
+                return 2
+            }
+            cpuMode = mode
+        } else if s == "--fast-math" {
+            fastMath = true
+        } else if s == "-O0" || s == "--fast" {
+            if !mirOption("--mir=off") {
+                return 2
+            }
+        } else if s == "-O2" {
+            if !mirOption("--mir") {
+                return 2
+            }
+        } else if s.starts_with("--jobs=") {
+            if !mirParSetJobs(str.slice(s, 7, s.len), s) {
+                return 2
+            }
+        } else if s == "-j" {
+            arg += 1
+            if arg >= args.len {
+                eprintln("kuda: -j requires a positive integer worker count")
+                return 2
+            }
+            if !mirParSetJobs(args[arg], "-j") {
+                return 2
+            }
+        } else if s.starts_with("--platform=") {
+            if !setPlatform(str.slice(s, 11, s.len)) {
+                eprintln("unsupported {} for a package build (expected linux/amd64, linux/arm64, darwin/arm64, ios/arm64, ios-simulator/arm64 or windows/amd64)", s)
+                return 2
+            }
+        } else if s.starts_with("--target=") {
+            eprintln("kuda daemon: unsupported target {} (expected native)", str.slice(s, 9, s.len))
+            return 2
+        } else if s == "--no-cache" {
+            noCache = true
+        } else {
+            if s == "" || s[0] == ByteDash {
+                return unknownFlag(commandNamed("build"), s)
+            }
+            if n == source.len {
+                problem("too many source arguments")
+            }
+            source[n] = commandPath(s)
+            n += 1
+        }
+        arg += 1
+    }
+    if !mirJobsExplicit && jobsEnv != "" {
+        if !mirParSetJobs(jobsEnv, "KUDA_JOBS") {
+            return 2
+        }
+    }
+    if pgoTrainSet {
+        return 2
+    }
+    if cpuMode == "haswell" && arm64 {
+        eprintln("kuda: --cpu=haswell requires an amd64 target")
+        return 2
+    }
+    resolveCpuOption(cpuMode)
+    if outputPath == "" {
+        eprintln("kuda: a build needs -o <output>")
+        return usageNamed("build")
+    }
+    if n == 0 {
+        eprintln("kuda: a build needs a source file or a directory")
+        return usageNamed("build")
+    }
+    if counting && !optionReady("--instrument=counts") {
+        return 2
+    }
+    if !pprofReady() || !sealReady() || !ringReady() || !tapeReady() || !factsReady() {
+        return 2
+    }
+    let sealPath = join(outputPath, ".seal.json", "")
+    let factsPath = join(outputPath, ".facts.json", "")
+    let proofPath = join(outputPath, ".proof.json", "")
+    if !outputReady(outputPath) || (sealing && !sideOutputReady(sealPath)) || (facting && !sideOutputReady(factsPath)) || (sealProofPath != "" && !proofOutputReady(proofPath)) {
+        return 1
+    }
+    if sealProofPath != "" {
+        if fs.exists(outputPath) && sameFile(outputPath, sealProofPath) {
+            eprintln("kuda: cannot write {}: the build reads this file", outputPath)
+            return 1
+        }
+        if fs.exists(sealPath) && sameFile(sealPath, sealProofPath) {
+            eprintln("kuda: cannot write {}: the build reads this file", sealPath)
+            return 1
+        }
+        if fs.exists(factsPath) && sameFile(factsPath, sealProofPath) {
+            eprintln("kuda: cannot write {}: the build reads this file", factsPath)
+            return 1
+        }
+    }
+    if !staleSidesReady(outputPath, sealing, facting, sealProofPath != "") {
+        return 1
+    }
+    var tStart: u64
+    var tBundle: u64
+    var tLoad: u64
+    var tCheck: u64
+    var tCodegen: u64
+    if timing {
+        tStart = clock.mono_ns()
+    }
+    cachePrepareAux()
+    if bundle {
+        packList(list)
+    } else if !daemonWarmed || !bundleIndexed {
+        embeddedLibrary()
+    }
+    unpackRuntime()
+    if taping {
+        unpack("--tape")
+    }
+    if timing {
+        tBundle = clock.mono_ns()
+    }
+    if !beginProject(source[0]) {
+        return 2
+    }
+    for i in 0..n {
+        let path = source[i]
+        if suffix(path, ".kd") || suffix(path, ".kdm") {
+            loadSource(path)
+        } else {
+            directory(path)
+        }
+    }
+    if timing {
+        tLoad = clock.mono_ns()
+    }
+    resolve()
+    vulkanUnits()
+    linuxWindowUnits()
+    if directDisplay && (!linuxWindowUnpacked || !vulkanUnpacked || arm64) {
+        eprintln("--direct-display requires a Linux amd64 Vulkan window program")
+        return 2
+    }
+    if useManifest && kudac.FinishProject(true) != 0 {
+        return 2
+    }
+    emitAssets()
+    if !outputApart(outputPath, outputAt) || !outputApart(sealPath, outputAt) || !outputApart(factsPath, outputAt) || !outputApart(proofPath, outputAt) {
+        return 1
+    }
+    let earlyCached = cacheLookup()
+    if earlyCached != 0 {
+        if !stageFile(outputPath, image[0..earlyCached], ProgramMode) || !publishWithStale(outputPath, sealing, facting, sealProofPath != "") {
+            return 1
+        }
+        if timing {
+            let tEnd = clock.mono_ns()
+            eprintln("kuda time: bundle={}ms load={}ms check=0ms codegen=0ms emit={}ms total={}ms", (tBundle - tStart) / 1000000, (tLoad - tBundle) / 1000000, (tEnd - tLoad) / 1000000, (tEnd - tStart) / 1000000)
+        }
+        return 0
+    }
+    if !checkInputs() {
+        return 2
+    }
+    if timing {
+        tCheck = clock.mono_ns()
+    }
+    fnCacheLoadProject()
+    compile()
+    if dryBuild {
+        return 0
+    }
+    fnCacheFinish()
+    var manifest = b""
+    if sealing {
+        manifest = sealText()
+        let embedded = sealRecord(manifest)
+        if sealSignKey != "" {
+            manifest = embedded
+        }
+    } else if facting {
+        factsJson("")
+    }
+    if timing {
+        tCodegen = clock.mono_ns()
+    }
+    if !stageFile(outputPath, image[0..pc], ProgramMode) {
+        return 1
+    }
+    if sealing && !stageFile(sealPath, manifest, PaperMode) {
+        return 1
+    }
+    if facting && !stageFile(factsPath, factText[0..factSize], PaperMode) {
+        return 1
+    }
+    if sealProofPath != "" && !stageFile(proofPath, sealProofBytes[0..sealProofLen], PaperMode) {
+        return 1
+    }
+    if !publishWithStale(outputPath, sealing, facting, sealProofPath != "") {
+        return 1
+    }
+    if sealing {
+        sealNote(outputPath)
+    }
+    ringNote()
+    cacheStore(image[0..pc])
+    if timing {
+        fnCacheReport()
+        mirParReport()
+        let tEnd = clock.mono_ns()
+        eprintln("kuda time: bundle={}ms load={}ms check={}ms codegen={}ms emit={}ms total={}ms", (tBundle - tStart) / 1000000, (tLoad - tBundle) / 1000000, (tCheck - tLoad) / 1000000, (tCodegen - tCheck) / 1000000, (tEnd - tCodegen) / 1000000, (tEnd - tStart) / 1000000)
+    }
+    return 0
+}
+
+// Worker child (owns `conn`, closed `listenFd`): forks an inner runner child
+// with separate stdout/stderr pipes, multiplexes framed output back to `conn`,
+// reaps the runner with a timeout, sends FrameExit, and exits.
+func daemonWorkerMain(conn: i32, listenFd: i32, payload: []u8) uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro, /rand:ro {
+    os.daemon_close(listenFd)
+    os.daemon_ignore_sigpipe()
+    var cwd = ""
+    var modCache = daemonParentModCache
+    var xdgCache = daemonParentXdgCache
+    var home = daemonParentHome
+    var replace = daemonParentReplace
+    var jobs = daemonParentJobs
+    var argc: usize
+    if !daemonParseRunPayload(payload, &mut cwd, &mut modCache, &mut xdgCache, &mut home, &mut replace, &mut jobs, &mut argc) {
+        daemonSendError(conn, "kuda daemon: malformed request payload")
+        os.daemon_close(conn)
+        os.exit(0)
+    }
+    let cmd = daemonArgSlices[0]
+    if cmd != "check" && cmd != "build" {
+        daemonSendError(conn, "kuda daemon: unsupported command (expected check or build)")
+        os.daemon_close(conn)
+        os.exit(0)
+    }
+    let outP = os.daemon_pipe()
+    if outP.err != 0 {
+        daemonSendError(conn, "kuda daemon: cannot create stdout pipe")
+        os.daemon_close(conn)
+        os.exit(0)
+    }
+    let outR = (outP.val & 0xffffffffu64) as i32
+    let outW = (outP.val >> 32u64) as i32
+    let errP = os.daemon_pipe()
+    if errP.err != 0 {
+        os.daemon_close(outR)
+        os.daemon_close(outW)
+        daemonSendError(conn, "kuda daemon: cannot create stderr pipe")
+        os.daemon_close(conn)
+        os.exit(0)
+    }
+    let errR = (errP.val & 0xffffffffu64) as i32
+    let errW = (errP.val >> 32u64) as i32
+    let pidRes = proc.fork()
+    if pidRes.err != 0 {
+        os.daemon_close(outR)
+        os.daemon_close(outW)
+        os.daemon_close(errR)
+        os.daemon_close(errW)
+        daemonSendError(conn, "kuda daemon: cannot fork runner")
+        os.daemon_close(conn)
+        os.exit(0)
+    }
+    if pidRes.val == 0 {
+        os.daemon_close(conn)
+        os.daemon_close(outR)
+        os.daemon_close(errR)
+        let nullIn = os.daemon_open_devnull(false)
+        if nullIn.err != 0 {
+            os.daemon_close(outW)
+            os.daemon_close(errW)
+            os.exit(126)
+        }
+        let d0 = os.daemon_dup2(nullIn.val, 0)
+        let d1 = os.daemon_dup2(outW, 1)
+        let d2 = os.daemon_dup2(errW, 2)
+        if nullIn.val > 2 {
+            os.daemon_close(nullIn.val)
+        }
+        if outW > 2 {
+            os.daemon_close(outW)
+        }
+        if errW > 2 {
+            os.daemon_close(errW)
+        }
+        if d0.err != 0 || d1.err != 0 || d2.err != 0 {
+            os.exit(126)
+        }
+        let cd = os.daemon_chdir(cwd)
+        if cd.err != 0 {
+            eprintln("kuda daemon: cannot chdir to {} (errno {})", cwd, cd.err)
+            os.exit(2)
+        }
+        if modCache != daemonParentModCache || xdgCache != daemonParentXdgCache || home != daemonParentHome || replace != daemonParentReplace {
+            if !kudac.ConfigureModules(modCache, xdgCache, home, replace, markupForScan) {
+                eprintln("KD5012 module settings exceed capacity")
+                os.exit(2)
+            }
+        }
+        var rc: i32 = 2
+        if cmd == "check" {
+            rc = daemonRunCheck(daemonArgSlices[0..argc])
+        } else {
+            rc = daemonRunBuild(daemonArgSlices[0..argc], jobs)
+        }
+        os.exit(rc)
+    }
+    let runnerPid = pidRes.val
+    os.daemon_close(outW)
+    os.daemon_close(errW)
+    var outOpen = true
+    var errOpen = true
+    var sendFailed = false
+    let deadline = clock.mono_ns() + DaemonWorkerTimeoutNs
+    while outOpen || errOpen {
+        let now = clock.mono_ns()
+        if now >= deadline {
+            let _k = os.daemon_kill(runnerPid, 9)
+            let _w = os.daemon_wait_pid_timeout(runnerPid, 2000u64)
+            os.daemon_close(outR)
+            os.daemon_close(errR)
+            if !sendFailed {
+                daemonSendError(conn, "kuda daemon: request timed out")
+            }
+            os.daemon_close(conn)
+            os.exit(0)
+        }
+        let remMsU = (deadline - now) / 1000000u64 + 1u64
+        var pollMs: i32 = 250
+        if remMsU < 250u64 {
+            pollMs = remMsU as i32
+        }
+        var p1 = -1
+        var p2 = -1
+        if outOpen {
+            p1 = outR
+        }
+        if errOpen {
+            p2 = errR
+        }
+        let ready = os.daemon_poll2(p1, 1u16, p2, 1u16, pollMs)
+        if ready.err != 0 {
+            break
+        }
+        let mask = ready.val
+        if outOpen && (mask & 5) != 0 {
+            let r = os.daemon_read_fd(outR, daemonRespBuf[..])
+            if r.err != 0 || r.val == 0 {
+                outOpen = false
+            } else if !sendFailed {
+                let s = daemonSendFrame(conn, DaemonFrameStdout, daemonRespBuf[0..r.val], DaemonIoTimeoutMs)
+                if s.err != 0 {
+                    sendFailed = true
+                    break
+                }
+            }
+        }
+        if errOpen && (mask & 10) != 0 {
+            let r = os.daemon_read_fd(errR, daemonRespBuf[..])
+            if r.err != 0 || r.val == 0 {
+                errOpen = false
+            } else if !sendFailed {
+                let s = daemonSendFrame(conn, DaemonFrameStderr, daemonRespBuf[0..r.val], DaemonIoTimeoutMs)
+                if s.err != 0 {
+                    sendFailed = true
+                    break
+                }
+            }
+        }
+    }
+    os.daemon_close(outR)
+    os.daemon_close(errR)
+    if sendFailed {
+        let _k = os.daemon_kill(runnerPid, 9)
+        let _w = os.daemon_wait_pid_timeout(runnerPid, 2000u64)
+        os.daemon_close(conn)
+        os.exit(0)
+    }
+    let waited = os.daemon_wait_pid_timeout(runnerPid, 5000u64)
+    if waited.err != 0 {
+        daemonSendError(conn, "kuda daemon: runner wait failed")
+    } else {
+        daemonSendExit(conn, waited.val)
+    }
+    os.daemon_close(conn)
+    os.exit(0)
+}
+
+func daemonServeLoop(listenFd: i32, dirfd: i32, base: str, euid: u32) uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro, /rand:ro {
+    var stopping = false
+    while !stopping {
+        daemonReapWorkers()
+        let acc = os.daemon_accept_unix(listenFd, DaemonAcceptPollMs)
+        if acc.err == DaemonErrTimeout {
+            continue
+        }
+        if acc.err != 0 {
+            continue
+        }
+        let conn = acc.val
+        if !daemonVerifyPeerUid(conn, euid) {
+            os.daemon_close(conn)
+            continue
+        }
+        var hdr: [41]u8
+        let hr = daemonReadExact(conn, hdr[..], DaemonIoTimeoutMs)
+        if hr.err != 0 {
+            os.daemon_close(conn)
+            continue
+        }
+        if hdr[0] != DaemonMagic0 || hdr[1] != DaemonMagic1 || hdr[2] != DaemonMagic2 || hdr[3] != DaemonMagic3 {
+            daemonSendError(conn, "kuda daemon: invalid protocol magic")
+            os.daemon_close(conn)
+            continue
+        }
+        let kind = hdr[4]
+        let payloadLen = daemonGetU32LE(hdr[..], 37) as usize
+        if payloadLen > DaemonMaxReqPayload {
+            daemonSendError(conn, "kuda daemon: request payload exceeds limit")
+            os.daemon_close(conn)
+            continue
+        }
+        if payloadLen > 0 {
+            let pr = daemonReadExact(conn, daemonReqBuf[0..payloadLen], DaemonIoTimeoutMs)
+            if pr.err != 0 {
+                os.daemon_close(conn)
+                continue
+            }
+        }
+        if kind == DaemonReqStatus {
+            daemonSendStatus(conn)
+            daemonSendExit(conn, 0)
+            os.daemon_close(conn)
+            continue
+        }
+        if kind == DaemonReqStop {
+            daemonSendExit(conn, 0)
+            os.daemon_close(conn)
+            stopping = true
+            continue
+        }
+        if kind != DaemonReqRun && kind != DaemonReqRunFast {
+            daemonSendError(conn, "kuda daemon: unknown request kind")
+            os.daemon_close(conn)
+            continue
+        }
+        var runPayload = daemonReqBuf[0..payloadLen]
+        if kind == DaemonReqRunFast {
+            if payloadLen < DaemonSelfIdBytes {
+                daemonSendError(conn, "kuda daemon: malformed fast request payload")
+                os.daemon_close(conn)
+                continue
+            }
+            if !daemonSelfIdBytesEqual(daemonReqBuf[0..DaemonSelfIdBytes], daemonSelfId[..]) {
+                let nr = daemonSendFrame(conn, DaemonFrameNeedDigest, b"", DaemonIoTimeoutMs)
+                if nr.err != 0 {
+                    os.daemon_close(conn)
+                    continue
+                }
+                var clientDigest: [32]u8
+                let dr = daemonReadExact(conn, clientDigest[..], DaemonIoTimeoutMs)
+                if dr.err != 0 {
+                    os.daemon_close(conn)
+                    continue
+                }
+                if !daemonDigestEqual(clientDigest[..], daemonSelfDigest[..]) {
+                    daemonSendError(conn, "kuda daemon: compiler binary SHA-256 mismatch (restart daemon with \"kuda daemon stop && kuda daemon start\")")
+                    os.daemon_close(conn)
+                    continue
+                }
+            }
+            runPayload = daemonReqBuf[DaemonSelfIdBytes..payloadLen]
+        } else if !daemonDigestEqual(hdr[5..37], daemonSelfDigest[..]) {
+            daemonSendError(conn, "kuda daemon: compiler binary SHA-256 mismatch (restart daemon with \"kuda daemon stop && kuda daemon start\")")
+            os.daemon_close(conn)
+            continue
+        }
+        let slot = daemonFreeWorkerSlot()
+        if slot >= DaemonMaxWorkers {
+            daemonSendError(conn, "kuda daemon: too many active workers")
+            os.daemon_close(conn)
+            continue
+        }
+        let pidRes = proc.fork()
+        if pidRes.err != 0 {
+            daemonSendError(conn, "kuda daemon: fork failed")
+            os.daemon_close(conn)
+            continue
+        }
+        if pidRes.val == 0 {
+            daemonWorkerMain(conn, listenFd, runPayload)
+        }
+        daemonWorkerPids[slot] = pidRes.val
+        daemonWorkerStart[slot] = clock.mono_ns()
+        os.daemon_close(conn)
+    }
+    let _u = os.daemon_unlink_at(dirfd, base)
+    os.daemon_close(listenFd)
+    os.daemon_close(dirfd)
+    daemonDrainWorkersOnStop()
+    os.exit(0)
+}
+
+func daemonTryConnect(sockPath: str, euid: u32, timeoutMs: u32) -> i32 {
+    let conn = os.daemon_dial_unix(sockPath, timeoutMs)
+    if conn.err != 0 {
+        return -1 - conn.err
+    }
+    if !daemonVerifyPeerUid(conn.val, euid) {
+        os.daemon_close(conn.val)
+        return -1000
+    }
+    return conn.val
+}
+
+func daemonStartChildError(readyW: i32, msg: str) {
+    var b = msg.bytes()
+    var hdr: [1]u8
+    hdr[0] = 69u8 // 'E'
+    let _w1 = os.daemon_write_fd(readyW, hdr[..])
+    if b.len > 512 {
+        b = b[0..512]
+    }
+    if b.len > 0 {
+        let _w2 = os.daemon_write_fd(readyW, b)
+    }
+    os.daemon_close(readyW)
+    os.exit(1)
+}
+
+func daemonStart() -> i32 uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro, /rand:ro {
+    let euidRaw = os.daemon_geteuid()
+    if euidRaw < 0 {
+        eprintln("kuda daemon: unsupported platform (requires Linux amd64/arm64)")
+        return 2
+    }
+    let euid = euidRaw as u32
+    var sockBuf: [128]u8
+    var allowCreate = false
+    let sockPath = daemonResolveSockPath(sockBuf[..], &mut allowCreate)
+    if sockPath == "" {
+        return 2
+    }
+    var dir = ""
+    var base = ""
+    if !daemonSplitSockPath(sockPath, &mut dir, &mut base) {
+        eprintln("kuda daemon: invalid socket path {}", sockPath)
+        return 2
+    }
+    if !daemonEnsureSelfId() || !daemonEnsureSelfDigest() {
+        eprintln("kuda daemon: cannot compute compiler binary SHA-256")
+        return 2
+    }
+    let dirfd = daemonOpenVerifiedDir(dir, euid, allowCreate, false)
+    if dirfd < 0 {
+        return 2
+    }
+    defer os.daemon_close(dirfd)
+    let entry = daemonCheckSockEntry(dirfd, base, euid, false, false)
+    if entry == -2 || entry == -1 {
+        return 2
+    }
+    if entry == 1 {
+        let probe = daemonTryConnect(sockPath, euid, 500u32)
+        if probe >= 0 {
+            os.daemon_close(probe)
+            eprintln("kuda daemon: already running at {}", sockPath)
+            return 1
+        }
+        if probe == -1000 {
+            eprintln("kuda daemon: refusing peer UID mismatch on existing socket {}", sockPath)
+            return 2
+        }
+        let u = os.daemon_unlink_at(dirfd, base)
+        if u.err != 0 && u.err != DaemonErrNoEnt {
+            eprintln("kuda daemon: cannot remove stale socket {} (errno {})", sockPath, u.err)
+            return 1
+        }
+    }
+    let readyP = os.daemon_pipe()
+    if readyP.err != 0 {
+        eprintln("kuda daemon: cannot create readiness pipe (errno {})", readyP.err)
+        return 1
+    }
+    let readyR = (readyP.val & 0xffffffffu64) as i32
+    let readyW = (readyP.val >> 32u64) as i32
+    let pidRes = proc.fork()
+    if pidRes.err != 0 {
+        os.daemon_close(readyR)
+        os.daemon_close(readyW)
+        eprintln("kuda daemon: fork failed (errno {})", pidRes.err)
+        return 1
+    }
+    if pidRes.val == 0 {
+        os.daemon_close(readyR)
+        let _ss = os.daemon_setsid()
+        os.daemon_ignore_sigpipe()
+        daemonWarmCaches()
+        let childDirFd = daemonOpenVerifiedDir(dir, euid, false, true)
+        if childDirFd < 0 {
+            daemonStartChildError(readyW, "kuda daemon: failed re-verifying socket directory")
+        }
+        let childEntry = daemonCheckSockEntry(childDirFd, base, euid, false, true)
+        if childEntry != 0 {
+            os.daemon_close(childDirFd)
+            daemonStartChildError(readyW, "kuda daemon: socket path appeared unexpectedly or is unsafe")
+        }
+        let listenRes = os.daemon_listen_unix(sockPath)
+        if listenRes.err != 0 {
+            os.daemon_close(childDirFd)
+            daemonStartChildError(readyW, "kuda daemon: failed binding Unix socket")
+        }
+        let listenFd = listenRes.val
+        let postEntry = daemonCheckSockEntry(childDirFd, base, euid, true, true)
+        if postEntry != 1 {
+            let _u = os.daemon_unlink_at(childDirFd, base)
+            os.daemon_close(listenFd)
+            os.daemon_close(childDirFd)
+            daemonStartChildError(readyW, "kuda daemon: bound socket failed mode/owner verification")
+        }
+        let nullR = os.daemon_open_devnull(false)
+        let nullW = os.daemon_open_devnull(true)
+        if nullR.err == 0 {
+            let _d = os.daemon_dup2(nullR.val, 0)
+            if nullR.val > 2 {
+                os.daemon_close(nullR.val)
+            }
+        }
+        if nullW.err == 0 {
+            let _d1 = os.daemon_dup2(nullW.val, 1)
+            let _d2 = os.daemon_dup2(nullW.val, 2)
+            if nullW.val > 2 {
+                os.daemon_close(nullW.val)
+            }
+        }
+        var okByte: [1]u8
+        okByte[0] = 79u8 // 'O'
+        let _wo = os.daemon_write_fd(readyW, okByte[..])
+        os.daemon_close(readyW)
+        daemonServeLoop(listenFd, childDirFd, base, euid)
+    }
+    os.daemon_close(readyW)
+    var statusBuf: [513]u8
+    let p = os.daemon_poll2(readyR, 1u16, -1, 0u16, DaemonStartTimeoutMs as i32)
+    if p.err != 0 || (p.val & 5) == 0 {
+        os.daemon_close(readyR)
+        let _k = os.daemon_kill(pidRes.val, 9)
+        let _w = os.daemon_wait_pid_timeout(pidRes.val, 2000u64)
+        eprintln("kuda daemon: timed out waiting for daemon startup")
+        return 1
+    }
+    var total: usize
+    while total < statusBuf.len {
+        let r = os.daemon_read_fd(readyR, statusBuf[total..statusBuf.len])
+        if r.err != 0 || r.val == 0 {
+            break
+        }
+        total += r.val
+    }
+    os.daemon_close(readyR)
+    if total > 0 && statusBuf[0] == 79u8 {
+        println("kuda daemon: started (pid={}, socket={})", pidRes.val, sockPath)
+        return 0
+    }
+    let _w = os.daemon_wait_pid_timeout(pidRes.val, 2000u64)
+    if total > 1 && statusBuf[0] == 69u8 {
+        eprintln("{}", statusBuf[1..total].as_str())
+    } else {
+        eprintln("kuda daemon: startup failed")
+    }
+    return 1
+}
+
+func daemonSendHeader(conn: i32, kind: u8, payload: []u8) -> !void {
+    var hdr: [41]u8
+    hdr[0] = DaemonMagic0
+    hdr[1] = DaemonMagic1
+    hdr[2] = DaemonMagic2
+    hdr[3] = DaemonMagic3
+    hdr[4] = kind
+    for i in 0..32 {
+        hdr[5 + i] = daemonSelfDigest[i]
+    }
+    daemonPutU32LE(hdr[..], 37, payload.len as u32)
+    daemonWriteAll(conn, hdr[..], DaemonIoTimeoutMs)?
+    if payload.len > 0 {
+        daemonWriteAll(conn, payload, DaemonIoTimeoutMs)?
+    }
+}
+
+func daemonStreamResponse(conn: i32, statusPid: &mut u32, statusDigest: []mut u8, statusId: []mut u8, hasStatus: &mut bool) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    var hdr: [5]u8
+    while true {
+        let hr = daemonReadExact(conn, hdr[..], DaemonWorkerTimeoutMs as u32)
+        if hr.err != 0 {
+            eprintln("kuda daemon: connection lost while reading response (errno {})", hr.err)
+            return 2
+        }
+        let kind = hdr[0]
+        let length = daemonGetU32LE(hdr[..], 1) as usize
+        if length > DaemonMaxFrameBytes {
+            eprintln("kuda daemon: server sent oversized frame")
+            return 2
+        }
+        if length > 0 {
+            let pr = daemonReadExact(conn, daemonRespBuf[0..length], DaemonIoTimeoutMs)
+            if pr.err != 0 {
+                eprintln("kuda daemon: truncated response frame")
+                return 2
+            }
+        }
+        if kind == DaemonFrameStdout {
+            if length > 0 {
+                let _w = os.daemon_write_fd(1, daemonRespBuf[0..length])
+            }
+        } else if kind == DaemonFrameStderr {
+            if length > 0 {
+                let _w = os.daemon_write_fd(2, daemonRespBuf[0..length])
+            }
+        } else if kind == DaemonFrameStatus {
+            if length != DaemonStatusBytes {
+                eprintln("kuda daemon: invalid status frame")
+                return 2
+            }
+            * statusPid = daemonGetU32LE(daemonRespBuf[..], 0)
+            if statusDigest.len >= 32 {
+                for i in 0..32 {
+                    statusDigest[i] = daemonRespBuf[4 + i]
+                }
+            }
+            if statusId.len >= DaemonSelfIdBytes {
+                for i in 0..DaemonSelfIdBytes {
+                    statusId[i] = daemonRespBuf[36 + i]
+                }
+            }
+            * hasStatus = true
+        } else if kind == DaemonFrameNeedDigest {
+            if !daemonEnsureSelfDigest() {
+                eprintln("kuda daemon: cannot compute compiler binary SHA-256")
+                return 2
+            }
+            let wr = daemonWriteAll(conn, daemonSelfDigest[..], DaemonIoTimeoutMs)
+            if wr.err != 0 {
+                eprintln("kuda daemon: failed sending compiler digest (errno {})", wr.err)
+                return 2
+            }
+        } else if kind == DaemonFrameError {
+            if length > 0 {
+                eprintln("{}", daemonRespBuf[0..length].as_str())
+            } else {
+                eprintln("kuda daemon: request refused")
+            }
+            return 2
+        } else if kind == DaemonFrameExit {
+            if length != 4 {
+                eprintln("kuda daemon: invalid exit frame")
+                return 2
+            }
+            return daemonGetU32LE(daemonRespBuf[..], 0) as i32
+        } else {
+            eprintln("kuda daemon: unknown response frame kind {}", kind)
+            return 2
+        }
+    }
+    return 2
+}
+
+// Open a validated client connection to the daemon.
+// Returns:
+//   >= 0: connected socket fd
+//     -1: not running (missing or ECONNREFUSED)
+//     -2: security or validation failure (already printed)
+func daemonConnectVerified(quietMissing: bool) -> i32 uses /env:ro, /fs:ro, /io/stderr:wo {
+    let euidRaw = os.daemon_geteuid()
+    if euidRaw < 0 {
+        if !quietMissing {
+            eprintln("kuda daemon: unsupported platform (requires Linux amd64/arm64)")
+        }
+        return -2
+    }
+    let euid = euidRaw as u32
+    var sockBuf: [128]u8
+    var allowCreate = false
+    let sockPath = daemonResolveSockPath(sockBuf[..], &mut allowCreate)
+    if sockPath == "" {
+        return -2
+    }
+    var dir = ""
+    var base = ""
+    if !daemonSplitSockPath(sockPath, &mut dir, &mut base) {
+        eprintln("kuda daemon: invalid socket path {}", sockPath)
+        return -2
+    }
+    let dirfd = daemonOpenVerifiedDir(dir, euid, false, quietMissing)
+    if dirfd < 0 {
+        let probe = os.daemon_open_dir_nofollow(dir)
+        if probe.err == DaemonErrNoEnt {
+            if !quietMissing {
+                eprintln("kuda daemon: not running (socket directory {} missing)", dir)
+            }
+            return -1
+        }
+        if probe.err == 0 {
+            os.daemon_close(probe.val)
+            if quietMissing {
+                let _d = daemonOpenVerifiedDir(dir, euid, false, false)
+            }
+        } else if quietMissing {
+            let _d = daemonOpenVerifiedDir(dir, euid, false, false)
+        }
+        return -2
+    }
+    let entry = daemonCheckSockEntry(dirfd, base, euid, true, false)
+    os.daemon_close(dirfd)
+    if entry == 0 {
+        if !quietMissing {
+            eprintln("kuda daemon: not running")
+        }
+        return -1
+    }
+    if entry < 0 {
+        return -2
+    }
+    let conn = daemonTryConnect(sockPath, euid, DaemonStatusTimeoutMs)
+    if conn == -1000 {
+        eprintln("kuda daemon: refusing server with mismatched peer UID")
+        return -2
+    }
+    if conn < 0 {
+        let err = -1 - conn
+        if err == DaemonErrRefused || err == DaemonErrNoEnt {
+            if !quietMissing {
+                eprintln("kuda daemon: not running (stale socket at {})", sockPath)
+            }
+            return -1
+        }
+        eprintln("kuda daemon: connect failed (errno {})", err)
+        return -2
+    }
+    return conn
+}
+
+func daemonStatus() -> i32 uses /fs:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    let euidRaw = os.daemon_geteuid()
+    if euidRaw < 0 {
+        eprintln("kuda daemon: unsupported platform (requires Linux amd64/arm64)")
+        return 2
+    }
+    if !daemonEnsureSelfId() {
+        eprintln("kuda daemon: cannot inspect compiler executable")
+        return 2
+    }
+    let conn = daemonConnectVerified(true)
+    if conn == -1 {
+        println("kuda daemon: stopped")
+        return 1
+    }
+    if conn < 0 {
+        return 2
+    }
+    defer os.daemon_close(conn)
+    let sr = daemonSendHeader(conn, DaemonReqStatus, b"")
+    if sr.err != 0 {
+        eprintln("kuda daemon: failed sending status request")
+        return 2
+    }
+    var pid: u32
+    var digest: [32]u8
+    var statusId: [56]u8
+    var hasStatus = false
+    let rc = daemonStreamResponse(conn, &mut pid, digest[..], statusId[..], &mut hasStatus)
+    if rc != 0 || !hasStatus {
+        return 2
+    }
+    var sockBuf: [128]u8
+    var allowCreate = false
+    let sockPath = daemonResolveSockPath(sockBuf[..], &mut allowCreate)
+    var hexBuf: [64]u8
+    let hex = daemonFormatHex(digest[..], hexBuf[..])
+    var matchOk = daemonSelfIdBytesEqual(statusId[..], daemonSelfId[..])
+    if !matchOk && daemonEnsureSelfDigest() {
+        matchOk = daemonDigestEqual(digest[..], daemonSelfDigest[..])
+    }
+    println("kuda daemon: running (pid={}, socket={}, sha256={}, digest_match={})", pid, sockPath, hex, matchOk)
+    return 0
+}
+
+func daemonStop() -> i32 uses /fs:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    let euidRaw = os.daemon_geteuid()
+    if euidRaw < 0 {
+        eprintln("kuda daemon: unsupported platform (requires Linux amd64/arm64)")
+        return 2
+    }
+    let euid = euidRaw as u32
+    var sockBuf: [128]u8
+    var allowCreate = false
+    let sockPath = daemonResolveSockPath(sockBuf[..], &mut allowCreate)
+    if sockPath == "" {
+        return 2
+    }
+    var dir = ""
+    var base = ""
+    if !daemonSplitSockPath(sockPath, &mut dir, &mut base) {
+        eprintln("kuda daemon: invalid socket path {}", sockPath)
+        return 2
+    }
+    let dirfd = daemonOpenVerifiedDir(dir, euid, false, true)
+    if dirfd < 0 {
+        let probe = os.daemon_open_dir_nofollow(dir)
+        if probe.err == DaemonErrNoEnt {
+            println("kuda daemon: not running")
+            return 0
+        }
+        if probe.err == 0 {
+            os.daemon_close(probe.val)
+        }
+        let _d = daemonOpenVerifiedDir(dir, euid, false, false)
+        return 2
+    }
+    defer os.daemon_close(dirfd)
+    let entry = daemonCheckSockEntry(dirfd, base, euid, false, false)
+    if entry == 0 {
+        println("kuda daemon: not running")
+        return 0
+    }
+    if entry < 0 {
+        return 2
+    }
+    let conn = daemonTryConnect(sockPath, euid, DaemonStatusTimeoutMs)
+    if conn == -1000 {
+        eprintln("kuda daemon: refusing server with mismatched peer UID")
+        return 2
+    }
+    if conn < 0 {
+        let err = -1 - conn
+        if err == DaemonErrRefused || err == DaemonErrNoEnt {
+            let _u = os.daemon_unlink_at(dirfd, base)
+            println("kuda daemon: removed stale socket at {}", sockPath)
+            return 0
+        }
+        eprintln("kuda daemon: connect failed (errno {})", err)
+        return 2
+    }
+    let sr = daemonSendHeader(conn, DaemonReqStop, b"")
+    if sr.err != 0 {
+        os.daemon_close(conn)
+        eprintln("kuda daemon: failed sending stop request")
+        return 2
+    }
+    var pid: u32
+    var digest: [32]u8
+    var statusId: [56]u8
+    var hasStatus = false
+    let rc = daemonStreamResponse(conn, &mut pid, digest[..], statusId[..], &mut hasStatus)
+    os.daemon_close(conn)
+    if rc != 0 {
+        return rc
+    }
+    let deadline = clock.mono_ns() + DaemonStopGraceMs * 1000000u64
+    while clock.mono_ns() < deadline {
+        if daemonCheckSockEntry(dirfd, base, euid, false, true) == 0 {
+            println("kuda daemon: stopped")
+            return 0
+        }
+        clock.sleep_ms(10)
+    }
+    println("kuda daemon: stop requested")
+    return 0
+}
+
+func daemonCommand(id: usize) -> i32 uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro, /rand:ro {
+    if os.argc() != 3 {
+        return usageOf(id)
+    }
+    let sub = os.argv(2)
+    return match sub {
+        "start" => daemonStart(),
+        "stop" => daemonStop(),
+        "status" => daemonStatus(),
+        _ => usageOf(id),
+    }
+}
+
+func daemonAppendEnvEntry(mut dst: []mut u8, off: &mut usize, key: u8, name: str, count: &mut usize) -> bool uses /env:ro {
+    let val = os.env(name) ?? ""
+    if val == "" {
+        return true
+    }
+    if val.len > DaemonMaxPath || *off + 3 + val.len > dst.len {
+        return false
+    }
+    dst[*off] = key
+    daemonPutU16LE(dst, *off + 1, val.len)
+    * off += 3
+    if !daemonAppendStr(dst, off, val) {
+        return false
+    }
+    * count += 1
+    return true
+}
+
+func daemonEncodeRunPayload(cmd: str) -> usize uses /env:ro, /io/stderr:wo {
+    var cwdBuf: [4096]u8
+    let cwdRes = os.daemon_getcwd(cwdBuf[..])
+    if cwdRes.err != 0 {
+        eprintln("kuda daemon: cannot determine working directory (errno {})", cwdRes.err)
+        return 0
+    }
+    let cwd = cwdBuf[0..cwdRes.val]
+    var off: usize
+    if DaemonSelfIdBytes + 2 + cwd.len > daemonReqBuf.len {
+        return 0
+    }
+    daemonEncodeSelfId(daemonReqBuf[..], off)
+    off += DaemonSelfIdBytes
+    daemonPutU16LE(daemonReqBuf[..], off, cwd.len)
+    off += 2
+    if !daemonAppendBytes(daemonReqBuf[..], &mut off, cwd) {
+        return 0
+    }
+    let envCountOff = off
+    if off + 2 > daemonReqBuf.len {
+        return 0
+    }
+    off += 2
+    var envCount: usize
+    if !daemonAppendEnvEntry(daemonReqBuf[..], &mut off, DaemonEnvModCache, "KUDA_MOD_CACHE", &mut envCount) || !daemonAppendEnvEntry(daemonReqBuf[..], &mut off, DaemonEnvXdgCache, "XDG_CACHE_HOME", &mut envCount) || !daemonAppendEnvEntry(daemonReqBuf[..], &mut off, DaemonEnvHome, "HOME", &mut envCount) || !daemonAppendEnvEntry(daemonReqBuf[..], &mut off, DaemonEnvReplace, "KUDA_REPLACE", &mut envCount) || !daemonAppendEnvEntry(daemonReqBuf[..], &mut off, DaemonEnvJobs, "KUDA_JOBS", &mut envCount) {
+        eprintln("kuda daemon: environment settings exceed request limit")
+        return 0
+    }
+    daemonPutU16LE(daemonReqBuf[..], envCountOff, envCount)
+    let argcOff = off
+    if off + 2 > daemonReqBuf.len {
+        return 0
+    }
+    off += 2
+    var argc: usize
+    if 2 + cmd.len > daemonReqBuf.len - off {
+        return 0
+    }
+    daemonPutU16LE(daemonReqBuf[..], off, cmd.len)
+    off += 2
+    if !daemonAppendStr(daemonReqBuf[..], &mut off, cmd) {
+        return 0
+    }
+    argc += 1
+    for i in 2..os.argc() {
+        let a = os.argv(i)
+        if a == "--daemon" {
+            continue
+        }
+        if argc >= DaemonMaxArgs || a.len > DaemonMaxPath || 2 + a.len > daemonReqBuf.len - off {
+            eprintln("kuda daemon: arguments exceed request limit")
+            return 0
+        }
+        daemonPutU16LE(daemonReqBuf[..], off, a.len)
+        off += 2
+        if !daemonAppendStr(daemonReqBuf[..], &mut off, a) {
+            return 0
+        }
+        argc += 1
+    }
+    daemonPutU16LE(daemonReqBuf[..], argcOff, argc)
+    return off
+}
+
+// Intercept `kuda check` / `kuda build` after flag validation when `--daemon`
+// or `KUDA_DAEMON=1` is set. Returns -1 to proceed locally, or >= 0 exit code.
+func daemonIntercept(id: usize) -> i32 uses /fs:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    let cmd = commands[id].name
+    if cmd != "check" && cmd != "build" {
+        return -1
+    }
+    var explicitDaemon = false
+    var unsupported = false
+    var posCount: usize
+    var i: usize = 2
+    while i < os.argc() {
+        let s = os.argv(i)
+        if s == "--" && cmd == "build" {
+            break
+        }
+        if s == "--daemon" {
+            explicitDaemon = true
+        } else if cmd == "check" {
+            if s == "--target=browser" {
+                unsupported = true
+            } else if s == "--embed" {
+                i += 1
+            } else if s != "" && s[0] != ByteDash {
+                posCount += 1
+                if posCount > 1 {
+                    unsupported = true
+                }
+            }
+        } else {
+            if s == "--from-wasm" || s == "--diff-opt" || s.starts_with("--pgo-train=") || (s.starts_with("--target=") && s != "--target=native") {
+                unsupported = true
+            } else if s == "-o" || s == "-pkg" || s == "-march" || s == "--assets" || s == "--motion" || s == "--accumulate" || s == "--focus-depth" || s == "--pages" || s == "--stream-pages" || s == "--bundle" || s == "--tables" || s == "--embed" || s == "-j" {
+                i += 1
+            }
+        }
+        i += 1
+    }
+    let envDaemon = (os.env("KUDA_DAEMON") ?? "") == "1"
+    if !explicitDaemon && !envDaemon {
+        return -1
+    }
+    if unsupported {
+        if explicitDaemon {
+            eprintln("kuda: --daemon supports native check and build only")
+            return 2
+        }
+        return -1
+    }
+    if os.daemon_geteuid() < 0 {
+        if explicitDaemon {
+            eprintln("kuda: --daemon is supported only on Linux amd64/arm64")
+            return 2
+        }
+        return -1
+    }
+    if !daemonEnsureSelfId() {
+        eprintln("kuda daemon: cannot inspect compiler executable")
+        return 2
+    }
+    let conn = daemonConnectVerified(!explicitDaemon)
+    if conn == -1 {
+        if explicitDaemon {
+            return 2
+        }
+        return -1
+    }
+    if conn < 0 {
+        return 2
+    }
+    defer os.daemon_close(conn)
+    let payloadLen = daemonEncodeRunPayload(cmd)
+    if payloadLen == 0 {
+        return 2
+    }
+    let sr = daemonSendHeader(conn, DaemonReqRunFast, daemonReqBuf[0..payloadLen])
+    if sr.err != 0 {
+        eprintln("kuda daemon: failed sending request (errno {})", sr.err)
+        return 2
+    }
+    var statusPid: u32
+    var statusDigest: [32]u8
+    var statusId: [56]u8
+    var hasStatus = false
+    return daemonStreamResponse(conn, &mut statusPid, statusDigest[..], statusId[..], &mut hasStatus)
+}

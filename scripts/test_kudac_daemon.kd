@@ -1,0 +1,324 @@
+#!/usr/bin/env -S kuda run
+
+// Tests for the warm CoW fork server (`kuda daemon start|stop|status`,
+// `--daemon`, and `KUDA_DAEMON=1`) on Linux amd64/arm64.
+// Run: kuda run scripts/test_kudac_daemon.kd -- <path-to-kuda>
+import std.crypto
+
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [131072]u8
+
+var outputSize: usize
+
+var bufA: [16777216]u8
+
+var bufB: [16777216]u8
+
+var compiler: str
+
+var folder: str
+
+var cases: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func runText() -> str {
+    return cat(output[0..outputSize].as_str(), "")
+}
+
+func check(name: str, ok: bool, detail: str) uses /io/stdout:wo {
+    cases += 1
+    if ok {
+        println("PASS {}", name)
+    } else {
+        failed += 1
+        println("FAIL {}: {}", name, detail)
+    }
+}
+
+func save(rel: str, data: str) uses /fs:rw {
+    let res = fs.write_file(path(rel), data.bytes())
+    assert(res.err == 0 && res.val == data.len)
+}
+
+func mkdirMode(absPath: str, mode: usize) uses /fs:rw {
+    let res = fs.mkdir_all(absPath)
+    assert(res.err == 0)
+    let cm = fs.chmod(absPath, mode)
+    assert(cm.err == 0)
+}
+
+func readFileAll(absPath: str, mut dst: []mut u8) -> usize uses /fs:ro {
+    let f = fs.open_ro(absPath)
+    assert(f.err == 0)
+    let fd = f.val
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)
+    assert(sz.err == 0 && (sz.val as usize) <= dst.len)
+    var off: usize
+    let total = sz.val as usize
+    while off < total {
+        let r = fs.pread(fd, off as u64, dst[off..total])
+        assert(r.err == 0 && r.val > 0)
+        off += r.val
+    }
+    return total
+}
+
+func sha256Hex(data: []u8) -> str {
+    var digest: [32]u8
+    let ok = crypto.Sha256Into(data, digest[..])
+    assert(ok)
+    let digits = b"0123456789abcdef"
+    var hex: [64]u8
+    for i in 0..32 {
+        let b = digest[i] as usize
+        hex[i * 2] = digits[b >> 4]
+        hex[i * 2 + 1] = digits[b & 15]
+    }
+    return cat(hex[..].as_str(), "")
+}
+
+func envRun(sockEnv: str, extraEnv: str, arg1: str, arg2: str, arg3: str, arg4: str, arg5: str, arg6: str) -> i32 uses /proc:exec {
+    var args: [10]str
+    var n: usize
+    args[n] = sockEnv
+    n += 1
+    if extraEnv != "" {
+        args[n] = extraEnv
+        n += 1
+    }
+    args[n] = compiler
+    n += 1
+    if arg1 != "" {
+        args[n] = arg1
+        n += 1
+    }
+    if arg2 != "" {
+        args[n] = arg2
+        n += 1
+    }
+    if arg3 != "" {
+        args[n] = arg3
+        n += 1
+    }
+    if arg4 != "" {
+        args[n] = arg4
+        n += 1
+    }
+    if arg5 != "" {
+        args[n] = arg5
+        n += 1
+    }
+    if arg6 != "" {
+        args[n] = arg6
+        n += 1
+    }
+    return run("/usr/bin/env", args[0..n])
+}
+
+func medianMs(mut samples: []mut u64) -> u64 {
+    for i in 1..samples.len {
+        let key = samples[i]
+        var j = i
+        while j > 0 && samples[j - 1] > key {
+            samples[j] = samples[j - 1]
+            j -= 1
+        }
+        samples[j] = key
+    }
+    return samples[samples.len / 2] / 1000000u64
+}
+
+func main() ! uses /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    if os.darwin() || os.windows() {
+        println("SKIP test_kudac_daemon (Linux only)")
+        return
+    }
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_daemon <compiler>")
+        os.exit(2)
+    }
+    compiler = os.argv(1)
+    folder = cat("/tmp/kdd-t-", "s")
+    let _rm0 = fs.remove_all(folder)
+    let mk0 = fs.mkdir_all(folder)
+    assert(mk0.err == 0)
+    let _cm0 = fs.chmod(folder, 448)
+    let sockDir = path("rt")
+    mkdirMode(sockDir, 448)
+    let sockPath = cat(sockDir, "/kuda-daemon.sock")
+    let sockEnv = cat("KUDA_DAEMON_SOCK=", sockPath)
+    defer {
+        let _s = envRun(sockEnv, "", "daemon", "stop", "", "", "", "")
+        let _rm = fs.remove_all(folder)
+    }
+    // Prepare test sources.
+    mkdirMode(path("proj"), 493)
+    save("proj/main.kd", "pkg main\nfunc helper(x: i64) -> i64 { return x * 3 + 7 }\nfunc main() uses /io/stdout:wo { println(\"res={}\", helper(10)) }\n")
+    save("lib.kd", "pkg lib\nfunc Double(x: i64) -> i64 { return x * 2 }\n")
+    save("broken.kd", "pkg main\nfunc main() { missingFn() }\n")
+    // 1. Status when stopped.
+    let st0 = envRun(sockEnv, "", "daemon", "status", "", "", "", "")
+    let st0Txt = runText()
+    check("status_stopped", st0 == 1 && str.contains(st0Txt, "stopped"), st0Txt)
+    // 2. Explicit --daemon when stopped fails closed (exit 2).
+    let offBuild = envRun(sockEnv, "", "build", "--daemon", "-o", path("off_bin"), path("proj/main.kd"), "")
+    check("explicit_daemon_when_stopped_fails_closed", offBuild == 2 && !fs.exists(path("off_bin")), runText())
+    // 3. KUDA_DAEMON=1 falls back cleanly when daemon is stopped.
+    let fbBuild = envRun(sockEnv, "KUDA_DAEMON=1", "build", "--no-cache", "-o", path("fb_bin"), path("proj/main.kd"), "")
+    check("env_daemon_fallback_when_stopped", fbBuild == 0 && fs.exists(path("fb_bin")), runText())
+    // 4. Unsupported flag/target with --daemon fails closed (exit 2).
+    let unsup = envRun(sockEnv, "", "build", "--daemon", "--target=wasm32", path("proj/main.kd"), path("w.wasm"), "")
+    check("explicit_daemon_unsupported_target", unsup == 2, runText())
+    // 5. Start daemon and verify socket permissions 0600.
+    let startRc = envRun(sockEnv, "", "daemon", "start", "", "", "", "")
+    let startTxt = runText()
+    let modeRes = fs.mode(sockPath)
+    let modeOk = modeRes.err == 0 && (modeRes.val & 0x1ff) == 0x180
+    check("daemon_start_and_mode_0600", startRc == 0 && str.contains(startTxt, "started") && modeOk, startTxt)
+    // 6. Status when running reports digest_match=true.
+    let st1 = envRun(sockEnv, "", "daemon", "status", "", "", "", "")
+    let st1Txt = runText()
+    check("status_running_digest_match", st1 == 0 && str.contains(st1Txt, "running") && str.contains(st1Txt, "digest_match=true"), st1Txt)
+    // 7. Double-start refused cleanly.
+    let dbl = envRun(sockEnv, "", "daemon", "start", "", "", "", "")
+    let dblTxt = runText()
+    check("double_start_refused", dbl == 1 && str.contains(dblTxt, "already running"), dblTxt)
+    // 8. check --daemon vs direct CLI on main file, directory, and non-main file.
+    let cMain = envRun(sockEnv, "", "check", "--daemon", "--json", path("proj/main.kd"), "", "")
+    let cMainTxt = runText()
+    check("check_daemon_main_file", cMain == 0 && str.contains(cMainTxt, "\"ok\":true"), cMainTxt)
+    let cDir = envRun(sockEnv, "", "check", "--daemon", "--json", path("proj"), "", "")
+    let cDirTxt = runText()
+    check("check_daemon_dir", cDir == 0 && str.contains(cDirTxt, "\"ok\":true"), cDirTxt)
+    let cLib = envRun(sockEnv, "", "check", "--daemon", "--json", path("lib.kd"), "", "")
+    let cLibTxt = runText()
+    check("check_daemon_nomain_file", cLib == 0 && str.contains(cLibTxt, "\"ok\":true"), cLibTxt)
+    // 9. Error exit-code & stderr propagation parity.
+    let badDirect = envRun(sockEnv, "", "check", "--json", path("broken.kd"), "", "", "")
+    let badDirectTxt = runText()
+    let badDaemon = envRun(sockEnv, "", "check", "--daemon", "--json", path("broken.kd"), "", "")
+    let badDaemonTxt = runText()
+    check("check_daemon_error_propagation", badDirect == 1 && badDaemon == 1 && str.contains(badDirectTxt, "KD2002") && str.contains(badDaemonTxt, "KD2002"), badDaemonTxt)
+    // 10. build --daemon vs direct CLI bit-exact SHA-256 parity.
+    let outC = path("out_cold")
+    let outD = path("out_daemon")
+    let bCold = envRun(sockEnv, "", "build", "--no-cache", "-o", outC, path("proj/main.kd"), "")
+    let bColdTxt = runText()
+    let bDaemon = envRun(sockEnv, "", "build", "--daemon", "--no-cache", "-o", outD, path("proj/main.kd"))
+    let bDaemonTxt = runText()
+    var parityOk = false
+    if bCold == 0 && bDaemon == 0 {
+        let lenC = readFileAll(outC, bufA[..])
+        let lenD = readFileAll(outD, bufB[..])
+        let sumC = sha256Hex(bufA[0..lenC])
+        let sumD = sha256Hex(bufB[0..lenD])
+        parityOk = lenC == lenD && sumC == sumD
+    }
+    check("build_daemon_bit_exact_sha256_parity", parityOk, cat(bColdTxt, bDaemonTxt))
+    // Verify the compiled daemon binary executes cleanly.
+    var emptyArgs: [0]str
+    let execD = run(outD, emptyArgs[..])
+    check("build_daemon_output_executes", execD == 0 && str.contains(runText(), "res=37"), runText())
+    // 11. KUDA_DAEMON=1 works when running.
+    let outEnv = path("out_env")
+    let bEnv = envRun(sockEnv, "KUDA_DAEMON=1", "build", "--no-cache", "-o", outEnv, path("proj/main.kd"), "")
+    var envParity = false
+    if bEnv == 0 {
+        let lenC = readFileAll(outC, bufA[..])
+        let lenE = readFileAll(outEnv, bufB[..])
+        envParity = lenC == lenE && sha256Hex(bufA[0..lenC]) == sha256Hex(bufB[0..lenE])
+    }
+    check("env_daemon_build_parity", envParity, runText())
+    // 12. Broken build error propagation.
+    let badBuild = envRun(sockEnv, "", "build", "--daemon", "--no-cache", "-o", path("bad_bin"), path("broken.kd"))
+    check("build_daemon_error_propagation", badBuild == 2 && !fs.exists(path("bad_bin")) && str.contains(runText(), "KD2002"), runText())
+    // 13. Binary-digest mismatch refusal (both DaemonReqRun and DaemonReqRunFast) + oversized payload cap.
+    let pyScript = cat("import socket, struct, sys\n", cat("p = sys.argv[1]\n", cat("s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n", cat("s.connect(p)\n", cat("hdr = b'KDD1' + bytes([3]) + (b'\\xab' * 32) + struct.pack('<I', 0)\n", cat("s.sendall(hdr)\n", cat("kind, n = struct.unpack('<BI', s.recv(5))\n", cat("msg = s.recv(n).decode('utf-8', 'replace')\n", cat("s.close()\n", cat("assert kind == 4 and 'SHA-256 mismatch' in msg, (kind, msg)\n", cat("s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n", cat("s.connect(p)\n", cat("payload = b'\\xff' * 56\n", cat("s.sendall(b'KDD1' + bytes([4]) + (b'\\x00' * 32) + struct.pack('<I', len(payload)) + payload)\n", cat("kind, n = struct.unpack('<BI', s.recv(5))\n", cat("assert kind == 6 and n == 0, (kind, n)\n", cat("s.sendall(b'\\xcd' * 32)\n", cat("kind, n = struct.unpack('<BI', s.recv(5))\n", cat("msg = s.recv(n).decode('utf-8', 'replace')\n", cat("s.close()\n", cat("assert kind == 4 and 'SHA-256 mismatch' in msg, (kind, msg)\n", cat("s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n", cat("s.connect(p)\n", cat("s.sendall(b'KDD1' + bytes([3]) + (b'\\x00' * 32) + struct.pack('<I', 70000))\n", cat("kind, n = struct.unpack('<BI', s.recv(5))\n", cat("msg = s.recv(n).decode('utf-8', 'replace')\n", cat("s.close()\n", cat("assert kind == 4 and 'exceeds limit' in msg, (kind, msg)\n", "print('proto-ok')\n"))))))))))))))))))))))))))))
+    var pyArgs: [4]str = ["python3", "-c", pyScript, sockPath]
+    let pyRc = run("/usr/bin/env", pyArgs[..])
+    check("digest_mismatch_and_framing_bounds", pyRc == 0 && str.contains(runText(), "proto-ok"), runText())
+    // 14. Measure warm --daemon vs cold CLI latency (build --no-cache).
+    var coldSamples: [7]u64
+    var warmSamples: [7]u64
+    let _wc = envRun(sockEnv, "", "build", "--no-cache", "-o", path("lat_c"), path("proj/main.kd"), "")
+    let _ww = envRun(sockEnv, "", "build", "--daemon", "--no-cache", "-o", path("lat_d"), path("proj/main.kd"))
+    for i in 0..7 {
+        let t0 = clock.mono_ns()
+        let _r1 = envRun(sockEnv, "", "build", "--no-cache", "-o", path("lat_c"), path("proj/main.kd"), "")
+        coldSamples[i] = clock.mono_ns() - t0
+        let t1 = clock.mono_ns()
+        let _r2 = envRun(sockEnv, "", "build", "--daemon", "--no-cache", "-o", path("lat_d"), path("proj/main.kd"))
+        warmSamples[i] = clock.mono_ns() - t1
+    }
+    println("LATENCY build --no-cache: cold_median={}ms warm_daemon_median={}ms", medianMs(coldSamples[..]), medianMs(warmSamples[..]))
+    // 15. Stop daemon cleanly and confirm socket removed.
+    let stopRc = envRun(sockEnv, "", "daemon", "stop", "", "", "", "")
+    let stopTxt = runText()
+    check("daemon_stop_removes_socket", stopRc == 0 && str.contains(stopTxt, "stopped") && !fs.exists(sockPath), stopTxt)
+    // 16. Stale socket recovery.
+    let stalePy = "import socket, os, sys\np = sys.argv[1]\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ns.bind(p)\nos.chmod(p, 0o600)\ns.close()\n"
+    var staleArgs: [4]str = ["python3", "-c", stalePy, sockPath]
+    let staleMk = run("/usr/bin/env", staleArgs[..])
+    assert(staleMk == 0)
+    let recRc = envRun(sockEnv, "", "daemon", "start", "", "", "", "")
+    let recTxt = runText()
+    let recStop = envRun(sockEnv, "", "daemon", "stop", "", "", "", "")
+    check("stale_socket_recovery", recRc == 0 && str.contains(recTxt, "started") && recStop == 0, recTxt)
+    // 17. Symlink refusal (socket file symlink AND parent dir symlink).
+    let linkPath = cat(sockDir, "/link.sock")
+    let sl = fs.symlink("/nonexistent-target", linkPath)
+    assert(sl.err == 0)
+    let linkEnv = cat("KUDA_DAEMON_SOCK=", linkPath)
+    let slStart = envRun(linkEnv, "", "daemon", "start", "", "", "", "")
+    let slStatus = envRun(linkEnv, "", "daemon", "status", "", "", "", "")
+    let slStop = envRun(linkEnv, "", "daemon", "stop", "", "", "", "")
+    let slBuild = envRun(linkEnv, "", "build", "--daemon", "-o", path("sl_bin"), path("proj/main.kd"), "")
+    check("symlink_socket_refused", slStart == 2 && slStatus == 2 && slStop == 2 && slBuild == 2, runText())
+    let dirLink = path("dirlink")
+    let sl2 = fs.symlink(sockDir, dirLink)
+    assert(sl2.err == 0)
+    let dirLinkEnv = cat("KUDA_DAEMON_SOCK=", cat(dirLink, "/kuda-daemon.sock"))
+    let sl2Start = envRun(dirLinkEnv, "", "daemon", "start", "", "", "", "")
+    check("symlink_parent_dir_refused", sl2Start == 2, runText())
+    // 18. Unsafe parent directory mode (0755) refused.
+    let badDir = path("worlddir")
+    mkdirMode(badDir, 493)
+    let badDirEnv = cat("KUDA_DAEMON_SOCK=", cat(badDir, "/kuda-daemon.sock"))
+    let bdStart = envRun(badDirEnv, "", "daemon", "start", "", "", "", "")
+    check("unsafe_parent_dir_mode_refused", bdStart == 2, runText())
+    println("test_kudac_daemon: {}/{} passed", cases - failed, cases)
+    if failed != 0 {
+        os.exit(1)
+    }
+}
