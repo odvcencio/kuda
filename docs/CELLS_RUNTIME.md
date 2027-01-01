@@ -7,6 +7,8 @@ descriptors before setting the worker's file limit. This lets a program
 with many open files or GPU resources start a cell with a smaller
 `nofile` limit. The supervisor retains its files.
 
+Use `kuda test --cell engine` to run a package’s self-contained tests in fresh Linux cells. See [Run each test in a Linux cell](../kudac/standalone/README.md#run-each-test-in-a-linux-cell) for the supported options.
+
 ## An example
 
 This program copies a file. Save it as `copy.kd`:

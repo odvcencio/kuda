@@ -417,6 +417,16 @@ To test a package, pass its folder. The command then also reads the `*_test.kd` 
 
 `kuda test --list calc.kd` prints the tests of one file and runs nothing. `kuda test --emit-harness calc.kd` prints the source of a program that runs them.
 
+### Run each test in a Linux cell
+
+```sh
+./bin/kuda test --cell --require-tests calc.kd
+```
+
+The compiler builds and seals the test program on the host. Each test runs in a fresh `cell-run` sandbox with an empty filesystem and no network or inherited environment. The application’s `main` grants do not apply. Use this for self-contained tests such as parsers and interpreters. Tests that need host resources or dynamically linked graphics libraries require a different setup.
+
+The command fails if it cannot seal the program or start the cell. It never retries a test outside the cell. You can combine `--cell` with package discovery, `--json`, `--fn` and `--changed`. The last option uses a separate `.kuda/test-cell-digests` file.
+
 ### Run only some tests
 
 ```sh
