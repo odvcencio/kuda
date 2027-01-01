@@ -4697,6 +4697,107 @@ func photoViews(device: browser.Value) {
     return browser.Object.{ probes: probes, maximum: maximum, bands: shot.bands, rejected: bad.length }
 }
 
+// Count real render passes as well as reading pixels. The two comparison
+// renderers share the inputs, so an in-place edit cannot hide a stale key.
+func seeShadows(r: browser.Value, events: browser.Value) {
+    let device = r.device
+    r.device = browser.Object.{ queue: device.queue, createRenderBundleEncoder: device.createRenderBundleEncoder.bind(device) }
+    r.device.createCommandEncoder = || {
+        let encoder = device.createCommandEncoder()
+        let begin = encoder.beginRenderPass.bind(encoder)
+        encoder.beginRenderPass = |desc: browser.Value| {
+            if desc.label == "shadow" || desc.label.startsWith("spot") {
+                events.push(desc.label)
+            }
+            return begin(desc)
+        }
+        return encoder
+    }
+}
+
+func shadowStep(s: browser.Value, pair: browser.Value, expected: str) {
+    let events = pair.events
+    events.length = 0
+    let cached = browser.Await(scan(s, pair.cached))
+    let fresh = browser.Await(scan(s, pair.control))
+    expect(cached.every(|v: f64, i: f64| v == fresh[i]), "Reused shadow changed the image for " + expected)
+    expect(events.join(",") == expected, "Expected shadow passes " + expected + " got " + events.join(","))
+    pair.saved += pair.active - events.length
+    pair.drawn += events.length
+    return cached[512]
+}
+
+func shadowReuse(device: browser.Value) {
+    let env = browser.Global()
+    let s = fixture(device)
+    let c = s.config
+    c.environment = browser.Object.{ sky: [0, 0, 0], ground: [0, 0, 0] }
+    c.materials.set([128, 128, 255, 0])
+    c.maxLights = 2
+    c.meshes.push(panel(1.9, -1, 0.15, 1))
+    let lamp = browser.Object.{ index: 1, direction: [-2.85, 0, -1.5], angle: 41 }
+    c.spotlights = [browser.Object.{ index: 0, direction: [0, 0, -1] }, lamp]
+    s.lights = browser.New(env.Float32Array, [0, 0, -0.26, 5, 0, 2, 0, 0, 2.85, 0, -0.5, 6, 25, 0, 0, 0])
+    s.frame[63] = 1
+    let pair = browser.Object.{ cached: open(s), events: [], active: 3, saved: 0, drawn: 0 }
+    c.cacheShadows = false
+    pair.control = open(s)
+    seeShadows(pair.cached, pair.events)
+    let all = "shadow,spot0,spot1"
+    let dark = browser.Await(shadowStep(s, pair, all))
+    s.frame[12] = 0.08
+    browser.Await(shadowStep(s, pair, ""))
+    s.frame[12] = 0
+    s.lights[5] = 3
+    browser.Await(shadowStep(s, pair, ""))
+    s.frame[44] = 0.25
+    browser.Await(shadowStep(s, pair, "shadow"))
+    lamp.direction = [-2.85, 0.25, -1.5]
+    browser.Await(shadowStep(s, pair, "spot1"))
+    s.lights[3] = 6
+    browser.Await(shadowStep(s, pair, "spot0"))
+    s.lights[8] = 2.8
+    browser.Await(shadowStep(s, pair, "spot1"))
+    s.poses[28] = 7
+    let lit = browser.Await(shadowStep(s, pair, all))
+    expect(dark < 5 && lit > 100, "Moving caster left a stale shadow")
+    let full = s.lights
+    s.lights = full.subarray(0, 8)
+    pair.active = 2
+    browser.Await(shadowStep(s, pair, ""))
+    s.lights = full
+    pair.active = 3
+    browser.Await(shadowStep(s, pair, "spot1"))
+    pair.cached.beforeCull = |encoder: browser.Value| {}
+    browser.Await(shadowStep(s, pair, all))
+    pair.cached.beforeCull = null
+    browser.Await(shadowStep(s, pair, all))
+    s.frame[63] = 0
+    pair.active = 0
+    browser.Await(shadowStep(s, pair, ""))
+    s.frame[63] = 1
+    pair.active = 3
+    browser.Await(shadowStep(s, pair, all))
+    browser.Await(shadowStep(s, pair, ""))
+    scene3d.destroyScene3D(pair.cached)
+    c.cacheShadows = true
+    c.meshes[1].motionExtent = [2, 2, 2]
+    pair.cached = open(s)
+    seeShadows(pair.cached, pair.events)
+    browser.Await(shadowStep(s, pair, all))
+    browser.Await(shadowStep(s, pair, all))
+    scene3d.destroyScene3D(pair.cached)
+    scene3d.destroyScene3D(pair.control)
+    c.cacheShadows = 1
+    let rejected = browser.Try(|unused: browser.Value| {
+        scene3d.destroyScene3D(open(s))
+        return false
+    }, |err: browser.Value| true)
+    expect(rejected, "Invalid cacheShadows")
+    s.image.destroy()
+    return browser.Object.{ saved: pair.saved, drawn: pair.drawn, dark: dark, lit: lit }
+}
+
 func run() {
     let env = browser.Global()
     let adapter = browser.Await(env.navigator.gpu.requestAdapter())
@@ -4711,6 +4812,7 @@ func run() {
     report.softboxes = browser.Await(panelVisibility(device))
     report.resizePhoto = browser.Await(windowPhoto(device))
     report.photoViews = browser.Await(photoViews(device))
+    report.shadowReuse = browser.Await(shadowReuse(device))
     report.movingBox = browser.Await(boxChecks(device))
     report.skyBake = browser.Await(skyBake(device))
     report.meshRelief = browser.Await(meshRelief(device))

@@ -456,6 +456,12 @@ Keep each local light's range close to the surfaces it needs to reach. A lamp in
 
 This runs automatically with a centered perspective projection and a rigid camera. For other cameras the renderer keeps the original light lists. Fog uses the original lists at every depth. The extra masks take 9 KiB per group of 32 lights, up to 72 KiB at a capacity of 256.
 
+## Reuse shadow maps as the camera moves
+
+When you orbit a fixed subject, the sun and each active spotlight can reuse their own depth maps. Moving a light updates its map. Changing only the camera or a lamp's color leaves the maps intact. A change to any joint pose updates every active map, including shadows cast by objects outside the camera view.
+
+`scene.create` and `scene3d.createScene3D` compare poses automatically for up to 1,024 joints. For a larger static scene, set `cacheShadows: true` to allow the comparison. It keeps a copy of the last pose at 64 bytes per joint. Set `cacheShadows: false` to render fresh shadows every frame. Streamed vertices, a GPU update before culling or shared input arrays always require fresh maps. A studio backdrop that turns with the camera also changes a pose.
+
 ## Aim a spotlight
 
 The [kinetic sculpture](../examples/browser_motion/main.kd) has a warm key light above the blades and a blue light behind them. Add a spotlight before you call `scene.show`. Aim it with a direction vector. To light a particular point, subtract the lamp position from that point.
