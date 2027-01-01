@@ -715,7 +715,14 @@ let portrait = browser.Object.{ samples: 64, sampling: "sobol", denoiser: "guide
 browser.Await(render.capture(world, portrait))
 ```
 
-The default `denoiser: "range"` compares colors alone. Both accept `denoise` from 0 to 1, with 0.05 by default. Set it to 0 for an unfiltered exposure. The guided filter needs eight additional GPU bytes per pixel. One-sample captures use the range filter. A guide records one lens sample, so thin silhouettes and reflections can still blur. Use more samples or reduce `denoise` to retain more detail.
+For a final still, try `denoiser: "wavelet"`. It uses the same surfaces and estimates the remaining noise at pixel spacings of 1, 2 and 4. Each pass reads the result of the previous one. The filter runs when the preview refreshes, so a longer `interval` saves work.
+
+```kd
+let shot = browser.Object.{ samples: 64, interval: 32, sampling: "sobol", denoiser: "wavelet", denoise: 0.035 }
+browser.Await(render.capture(world, shot))
+```
+
+The default `denoiser: "range"` compares colors alone. All three modes accept `denoise` from 0 to 1, with 0.05 by default. Set it to 0 for an unfiltered exposure. The guided filter needs eight additional GPU bytes per pixel. The wavelet filter needs 40 extra bytes per pixel including the guide, about 316 MiB at 3840 by 2160. One-sample captures use the range filter. A guide records one lens sample, so thin silhouettes and reflections can still blur. Use more samples or reduce `denoise` to retain more detail.
 
 ### Photograph moving parts
 
@@ -774,7 +781,9 @@ if !trace.cancelled {
 }
 ```
 
-`trace.exr` is a Blob of uncompressed 32-bit floating-point scan lines. The B, G and R channels retain values above one. They use your scene's linear RGB space. Set the input color space in your compositor. The display exposure, denoiser, lookup table, vignette, grain and bloom only affect the preview. A sample clamp, if you request one, applies before accumulation.
+`trace.exr` is a Blob of uncompressed 32-bit floating-point scan lines. The B, G and R channels retain values above one. They use your scene's linear RGB space. Set the input color space in your compositor. With `exr: true` or `exr: "layers"`, the display exposure, denoiser, lookup table, vignette, grain and bloom only affect the preview. A sample clamp, if you request one, applies before accumulation.
+
+To save the filtered RGB instead, set `exr: "denoised"`, `denoiser: "wavelet"`, a positive `denoise` and at least two samples. The file contains the last filter pass in scene-linear light, before exposure and grading. It has three channels and omits the extra layers.
 
 A 3840 by 2160 frame takes about 95 MiB. Readback happens once after the last sample. `trace.exportMs` reports the time to read back and encode the file. Cancelled traces have no file. Revoke the object URL when you remove the link. Leave `exr` off to avoid the readback.
 
