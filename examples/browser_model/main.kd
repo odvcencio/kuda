@@ -1,0 +1,772 @@
+// A local GLB workbench. The live renderer owns its canvas. Photos and
+// inspection views stay available while the user adjusts the next shot.
+pkg main
+
+import (
+    std.camera
+    std.render
+    std.scene
+    std.scene3d
+    x.browser
+)
+
+func node(parent: browser.Value, tag: str, className: str, caption: str) -> browser.Value {
+    let el = browser.Global().document.createElement(tag)
+    el.className = className
+    if caption != "" {
+        el.textContent = caption
+    }
+    parent.appendChild(el)
+    return el
+}
+
+func button(parent: browser.Value, text: str, className: str) -> browser.Value {
+    let b = node(parent, "button", className, text)
+    b.type = "button"
+    return b
+}
+
+func group(parent: browser.Value, title: str) -> browser.Value {
+    let section = node(parent, "section", "", "")
+    node(section, "h2", "", title)
+    return section
+}
+
+func option(parent: browser.Value, label: str, value: str) {
+    node(parent, "option", "", label).value = value
+}
+
+func slider(a: browser.Value, parent: browser.Value, name: str, min: f64, max: f64, step: f64, initial: f64, unit: str) -> browser.Value {
+    let env = browser.Global()
+    let label = node(parent, "label", "", "")
+    let row = node(label, "span", "line", "")
+    node(row, "span", "", name)
+    let value = node(row, "output", "", "")
+    let input = node(label, "input", "", "")
+    input.type = "range"
+    input.setAttribute("aria-label", name)
+    input.min = min
+    input.max = max
+    input.step = step
+    input.value = initial
+    let update = || {
+        let n = input.valueAsNumber
+        let text = if unit == "EV" {
+            (if n > 0 {
+                "+"
+            } else {
+                ""
+            }
+            ) + n.toFixed(1) + " EV"
+        } else if unit == "f" {
+            "ƒ/" + env.String(n)
+        } else {
+            env.String(n) + unit
+        }
+        value.textContent = text
+        input.setAttribute("aria-valuetext", text)
+        input.style.setProperty("--at", env.String((n - min) * 100 / (max - min)) + "%")
+    }
+    input.oninput = || {
+        update()
+        adjust(a, input)
+    }
+    a.sliders.push(browser.Object.{ input: input, initial: initial, update: update })
+    update()
+    return input
+}
+
+func layout() -> browser.Value {
+    let doc = browser.Global().document
+    node(doc.head, "style", "", skin())
+    let a = browser.Object.{ sliders: [], view: 0, job: null, world: null, photo: null, showing: false, baked: null }
+    let header = node(doc.body, "header", "", "")
+    let brand = node(header, "div", "brand", "")
+    node(brand, "span", "mark", "δ&")
+    node(brand, "strong", "", "Kuda")
+    node(brand, "span", "", "Studio")
+    let file = node(header, "div", "file", "")
+    a.name = node(file, "span", "name", "")
+    a.open = button(header, "Open GLB", "")
+    a.file = node(header, "input", "", "")
+    a.file.type = "file"
+    a.file.accept = ".glb,model/gltf-binary"
+    a.file.hidden = true
+    let page = node(doc.body, "main", "", "")
+    let work = node(page, "div", "work", "")
+    let tools = node(work, "div", "stage-tools", "")
+    let modes = node(tools, "div", "modes", "")
+    let switches = node(modes, "div", "", "")
+    a.live = button(switches, "Live", "live")
+    a.still = button(switches, "Still", "")
+    a.pass = node(modes, "select", "", "")
+    a.pass.setAttribute("aria-label", "Inspection view")
+    option(a.pass, "Beauty", "beauty")
+    option(a.pass, "Albedo", "albedo")
+    option(a.pass, "Normals", "normals")
+    option(a.pass, "Depth", "depth")
+    option(a.pass, "Objects", "objects")
+    option(a.pass, "Noise", "noise")
+    a.home = button(tools, "Reset studio", "plain")
+    a.home.title = "Reset the camera and lighting"
+    a.compare = button(tools, "Split view", "plain")
+    a.split = false
+    let stage = node(work, "div", "stage", "")
+    a.frame = node(stage, "div", "frame", "")
+    a.empty = node(a.frame, "span", "empty", "")
+    a.image = node(a.frame, "canvas", "", "")
+    a.image.hidden = true
+    a.beauty = node(a.frame, "canvas", "beauty", "")
+    a.beauty.setAttribute("aria-hidden", "true")
+    a.divider = node(a.frame, "div", "divider", "")
+    a.knob = node(a.frame, "input", "wipe", "")
+    a.knob.type = "range"
+    a.knob.min = 0
+    a.knob.max = 100
+    a.knob.value = 50
+    a.knob.setAttribute("aria-label", "Beauty view width in percent")
+    let foot = node(work, "footer", "", "")
+    a.stats = node(foot, "span", "stats", "")
+    a.hint = node(foot, "span", "hint", "Drag to orbit · Scroll to zoom · Click to focus")
+    let side = node(page, "aside", "", "")
+    let lens = group(side, "Camera")
+    a.lens = slider(a, lens, "Focal length", 28, 105, 1, 61, " mm")
+    a.stop = slider(a, lens, "Aperture", 2, 32, 0.5, 18, "f")
+    a.exposure = slider(a, lens, "Exposure", -3, 3, 0.1, 0.2, "EV")
+    let panel = group(side, "Studio lighting")
+    a.angle = slider(a, panel, "Rotation", -180, 180, 1, 0, "°")
+    a.key = slider(a, panel, "Key light", 0, 200, 1, 100, "%")
+    a.bake = button(node(panel, "div", "actions", ""), "Bake indirect light", "")
+    a.illumination = node(panel, "small", "", "")
+    let photo = group(side, "Still image")
+    a.quality = node(photo, "select", "", "")
+    a.quality.setAttribute("aria-label", "Render quality")
+    option(a.quality, "768 px · 16 samples", "768")
+    option(a.quality, "1,536 px · 64 samples", "1536")
+    option(a.quality, "2,048 px · 128 samples", "2048")
+    a.quality.value = "1536"
+    a.render = button(node(photo, "div", "actions", ""), "Render still", "primary")
+    a.progress = node(photo, "progress", "", "")
+    a.progress.setAttribute("aria-label", "Progress")
+    a.message = node(photo, "small", "message", "")
+    a.save = node(photo, "div", "actions", "")
+    a.png = button(a.save, "Save PNG", "")
+    a.exr = button(a.save, "Beauty EXR", "")
+    a.exr.title = "Save the linear, filtered beauty view"
+    return a
+}
+
+func note(a: browser.Value, line: str, error: bool) {
+    a.message.setAttribute("role", if error {
+        "alert"
+    } else {
+        "status"
+    })
+    a.message.textContent = line
+    if !a.world {
+        a.empty.textContent = line
+    }
+}
+
+func wipe(a: browser.Value) {
+    let percent = a.knob.value + "%"
+    a.beauty.style.clipPath = "inset(0 calc(100% - " + percent + ") 0 0)"
+    a.divider.style.left = percent
+}
+
+func refresh(a: browser.Value) {
+    let busy = a.job != null
+    let idle = !busy && a.world != null
+    a.progress.hidden = !busy
+    a.open.disabled = busy && !a.job.loading
+    a.open.textContent = if busy && a.job.loading {
+        "Cancel"
+    } else {
+        "Open GLB"
+    }
+    a.live.disabled = !idle
+    a.still.disabled = !a.photo || busy
+    a.pass.hidden = !a.photo || !a.showing
+    a.pass.disabled = busy
+    a.home.disabled = !idle
+    a.home.hidden = a.showing
+    a.compare.hidden = !a.showing || a.pass.value == "beauty"
+    a.compare.disabled = busy
+    a.compare.setAttribute("aria-pressed", if a.split {
+        "true"
+    } else {
+        "false"
+    })
+    let hide = a.compare.hidden || !a.split
+    a.beauty.hidden = hide
+    a.knob.hidden = hide
+    a.divider.hidden = hide
+    a.save.hidden = !a.photo || !a.showing
+    a.png.disabled = busy
+    a.exr.disabled = busy
+    a.render.disabled = if busy {
+        !a.job.tracing
+    } else {
+        !idle
+    }
+    a.render.textContent = if busy && a.job.tracing {
+        "Cancel render"
+    } else {
+        "Render still"
+    }
+    a.quality.disabled = !idle
+    a.bake.disabled = if busy {
+        !a.job.baking
+    } else {
+        !idle
+    }
+    a.bake.textContent = if busy && a.job.baking {
+        "Cancel bake"
+    } else if a.baked {
+        "Clear indirect light"
+    } else {
+        "Bake indirect light"
+    }
+    a.illumination.textContent = if a.baked {
+        "Indirect light baked into the live view"
+    } else {
+        "Three softboxes · Live shadows"
+    }
+    for s in a.sliders {
+        s.input.disabled = !idle
+    }
+    let image = a.showing
+    a.live.setAttribute("aria-pressed", if image {
+        "false"
+    } else {
+        "true"
+    })
+    a.still.setAttribute("aria-pressed", if image {
+        "true"
+    } else {
+        "false"
+    })
+    if a.world {
+        a.world.canvas.inert = busy || image
+        a.world.canvas.style.visibility = if image {
+            "hidden"
+        } else {
+            "visible"
+        }
+    }
+    a.empty.hidden = a.world != null || image
+    a.image.hidden = !image
+    a.stats.textContent = if image {
+        browser.Global().String(a.photo.width) + " × " + browser.Global().String(a.photo.height) + " px · " + browser.Global().String(a.photo.samples) + " samples"
+    } else {
+        a.summary ?? ""
+    }
+    a.hint.textContent = if !hide {
+        "Drag to compare · Beauty on the left"
+    } else if image {
+        "Last render · Choose a pass to inspect it"
+    } else {
+        "Drag to orbit · Scroll to zoom · Click to focus"
+    }
+}
+
+func live(a: browser.Value) {
+    a.view += 1
+    a.showing = false
+    refresh(a)
+}
+
+func png(a: browser.Value) -> browser.Value {
+    if a.pass.value == "beauty" {
+        return a.photo.png
+    }
+    return browser.Get(a.photo.views, a.pass.value)
+}
+
+func inspect(a: browser.Value) -> browser.Value {
+    a.view += 1
+    let serial = a.view
+    let env = browser.Global()
+    let data = png(a)
+    return env.createImageBitmap(data).then(|image: browser.Value| {
+        if a.view == serial {
+            a.image.width = image.width
+            a.image.height = image.height
+            a.image.getContext("2d").drawImage(image, 0, 0)
+            if a.pass.value == "beauty" {
+                a.beauty.width = image.width
+                a.beauty.height = image.height
+                a.beauty.getContext("2d").drawImage(image, 0, 0)
+            }
+            a.image.setAttribute("aria-label", a.pass.value + " view of " + a.name.textContent)
+            a.showing = true
+            refresh(a)
+        }
+        image.close()
+    }, |err: browser.Value| {
+        if a.view == serial {
+            live(a)
+            note(a, env.String(err), true)
+        }
+    })
+}
+
+func save(a: browser.Value, file: browser.Value, suffix: str) {
+    let env = browser.Global()
+    let url = env.URL.createObjectURL(file)
+    let link = env.document.createElement("a")
+    link.href = url
+    link.download = "kuda-" + suffix
+    link.click()
+    env.setTimeout(|| env.URL.revokeObjectURL(url), 30000)
+}
+
+func start(a: browser.Value, work: browser.Value, message: str) {
+    if a.job {
+        a.job.abort.abort()
+        return
+    }
+    work.abort = browser.New(browser.Global().AbortController)
+    a.job = work
+    a.progress.removeAttribute("value")
+    note(a, message, false)
+    refresh(a)
+    let task = browser.TryAsync(|unused: browser.Value| {
+        browser.Await(work.run(work.abort.signal))
+        if work.abort.signal.aborted {
+            note(a, "Cancelled", false)
+        }
+    }, |err: browser.Value| {
+        if work.abort.signal.aborted {
+            note(a, "Cancelled", false)
+        } else {
+            note(a, browser.Global().String(err.message ?? err), true)
+        }
+    })
+    task.finally(|| {
+        a.job = null
+        refresh(a)
+    })
+}
+
+func clearLight(a: browser.Value) {
+    if a.baked {
+        let zeros = browser.New(browser.Global().Float32Array, a.baked.pixels.length)
+        scene3d.updateIrradiance(a.world.renderer, zeros, null)
+        a.baked = null
+    }
+}
+
+func turn(a: browser.Value, v: browser.Value) -> browser.Value {
+    let m = browser.Global().Math
+    let t = a.angle.valueAsNumber * m.PI / 180
+    return [m.cos(t) * v[0] + m.sin(t) * v[2], v[1], m.cos(t) * v[2] - m.sin(t) * v[0]]
+}
+
+func light(a: browser.Value) {
+    if a.baked {
+        clearLight(a)
+        note(a, "Lighting changed. Bake again to update indirect light.", false)
+    }
+    let s = a.world
+    for base in a.lights {
+        let lamp = base.lamp
+        let offset = turn(a, base.offset)
+        for i in 0..3 {
+            lamp.position[i] = s.center[i] + offset[i]
+            if lamp == a.lights[0].lamp {
+                lamp.color[i] = base.rgb[i] * a.key.valueAsNumber / 100
+            }
+        }
+        lamp.u = turn(a, base.u)
+        lamp.v = turn(a, base.v)
+    }
+}
+
+func focusCenter(w: browser.Value) {
+    let c = w.camera
+    c.focus = 0
+    let hit = scene.pick(w, camera.ray(c, 0.5, 0.5))
+    if hit && hit.object != w.floor {
+        camera.focusAt(c, hit.point)
+    }
+}
+
+func adjust(a: browser.Value, input: browser.Value) {
+    if a.job || !a.world {
+        return
+    }
+    let w = a.world
+    if input == a.angle || input == a.key {
+        light(a)
+    }
+    let rig = w.camera
+    if input == a.lens {
+        camera.dollyZoom(rig, a.lens.valueAsNumber / rig.lens)
+        focusCenter(w)
+    }
+    rig.stop = a.stop.valueAsNumber
+    rig.exposure = a.exposure.valueAsNumber
+    live(a)
+    scene.draw(w)
+}
+
+func reset(a: browser.Value) {
+    for s in a.sliders {
+        s.input.value = s.initial
+        s.update()
+    }
+    let w = a.world
+    w.camera.lens = a.lens.valueAsNumber
+    w.input.home()
+    adjust(a, a.angle)
+}
+
+func grid(box: browser.Value) -> browser.Value {
+    let r = box.radius
+    let at = box.center
+    let lo = box.min[1]
+    let hi = box.max[1]
+    return browser.Object.{ min: [at[0] - 1.8 * r, lo, at[2] - 1.8 * r], max: [at[0] + 1.8 * r, hi + 0.6 * r, at[2] + 1.8 * r], size: [33, 16, 33], fade: 1 }
+}
+
+func release(w: browser.Value) {
+    let canvas = w.options.canvas
+    scene.destroy(w)
+    canvas.remove()
+}
+
+// Keep the current view until a replacement can draw. A rejected file
+// must leave the camera, lighting and downloads intact.
+func openModel(a: browser.Value, file: browser.Value, demo: str) {
+    let env = browser.Global()
+    let canvas = node(a.frame, "canvas", "", "")
+    canvas.style.visibility = "hidden"
+    canvas.setAttribute("aria-label", "3D model. Drag to orbit, click to focus, Home to reframe.")
+    let film = browser.Object.{ temporal: browser.Object.{ settle: true }, grain: 0.001, occlusion: 1.4, bloom: 0.045, diffusion: 0.3, halation: 0.12, maxRadius: 12 }
+    let room = browser.Object.{ sky: [0.08, 0.103, 0.144], ground: [0.024, 0.03, 0.042] }
+    let opts = browser.Object.{ canvas: canvas, lens: 61, stop: 18, exposure: 0.2, environment: room, film: film, intensity: 0, shadowSide: 256, spotShadowSide: 768, studio: true, fog: 0 }
+    let w = scene.create(opts)
+    var failure = ""
+    w.onError = |err: browser.Value| {
+        failure = env.String(err.message ?? err)
+        if a.world == w {
+            a.world = null
+            canvas.remove()
+            note(a, failure, true)
+            refresh(a)
+        }
+    }
+    let work = browser.Object.{ loading: true }
+    work.run = |signal: browser.Value| {
+        let load = browser.TryAsync(|unused: browser.Value| {
+            var title = "Material sample"
+            var data: browser.Value = null
+            if file {
+                title = file.name
+                if file.size > 268435456 {
+                    browser.Throw("Choose a GLB of at most 256 MiB")
+                }
+                data = browser.Await(file.arrayBuffer())
+            } else if demo != "" {
+                let url = browser.New(env.URL, demo, env.location.href)
+                if url.origin != env.location.origin {
+                    browser.Throw("Host the sample model on this origin")
+                }
+                let response = browser.Await(env.fetch(url, browser.Object.{ signal: signal, mode: "same-origin" }))
+                if !response.ok {
+                    browser.Throw("Cannot load the sample. Open a GLB from disk.")
+                }
+                if env.Number(response.headers.get("content-length")) > 268435456 {
+                    response.body.cancel()
+                    browser.Throw("Choose a GLB of at most 256 MiB")
+                }
+                title = url.pathname.split("/").pop()
+                data = browser.Await(response.arrayBuffer())
+            }
+            if signal.aborted {
+                return
+            }
+            var summary = "Ceramic · Metal"
+            if data {
+                let model = browser.Await(scene.addGLB(w, data, null))
+                summary = model.triangles.toLocaleString("en-US") + " triangles · " + env.String(model.materials) + (if model.materials == 1 {
+                    " material"
+                } else {
+                    " materials"
+                }
+                )
+            } else {
+                scene.sphere(w, [0, 0.6, 0], 0.6, browser.Object.{ color: "#16716f", roughness: 0.21 })
+                scene.sphere(w, [0.63, 0.245, 0.49], 0.245, browser.Object.{ color: "#eeb367", roughness: 0.24, metallic: 0.87 })
+            }
+            if signal.aborted {
+                return
+            }
+            let box = scene.bounds(w)
+            room.irradiance = grid(box)
+            film.contactRadius = box.radius * 0.25
+            scene.floor(w, browser.Object.{ color: "#515360", roughness: 0.77 })
+            scene.studioLights(w, browser.Object.{ shadows: true })
+            let ready = browser.Await(scene.show(w))
+            if !ready {
+                browser.Throw(failure)
+            }
+            if signal.aborted {
+                return
+            }
+            scene.frameSubject(w, 0.82)
+            focusCenter(w)
+            opts.focus = w.camera.focus
+            opts.eye = w.camera.eye.slice()
+            opts.target = w.camera.target.slice()
+            scene.draw(w)
+            if w.closed {
+                browser.Throw(failure)
+            }
+            let bases = []
+            for lamp in w.areaLights {
+                let offset = []
+                for i in 0..3 {
+                    offset.push(lamp.position[i] - w.center[i])
+                }
+                bases.push(browser.Object.{ lamp: lamp, offset: offset, rgb: lamp.color.slice(), u: lamp.u, v: lamp.v })
+            }
+            if a.world {
+                release(a.world)
+            }
+            a.world = w
+            a.lights = bases
+            a.baked = null
+            a.photo = null
+            a.split = false
+            a.beauty.width = 1
+            a.beauty.height = 1
+            a.image.height = 1
+            a.image.width = 1
+            a.name.textContent = title
+            a.summary = summary
+            for s in a.sliders {
+                s.input.value = s.initial
+                s.update()
+            }
+            canvas.style.visibility = "visible"
+            live(a)
+            note(a, "Includes PNG, linear EXR and five inspection views.", false)
+        }, |error: browser.Value| {
+            browser.Throw(error)
+        })
+        browser.Await(load.finally(|| {
+            if a.world != w {
+                release(w)
+            }
+        }))
+    }
+    start(a, work, "Opening model…")
+}
+
+func reportProgress(a: browser.Value, done: f64, total: f64) {
+    a.progress.max = total
+    a.progress.value = done
+    let env = browser.Global()
+    note(a, env.String(done) + " / " + env.String(total) + (if a.job.tracing {
+        " samples"
+    } else {
+        " grid points"
+    }
+    ), false)
+}
+
+func bake(a: browser.Value) {
+    if a.job {
+        a.job.abort.abort()
+        return
+    }
+    live(a)
+    if a.baked {
+        clearLight(a)
+        scene.draw(a.world)
+        note(a, "Indirect light cleared", false)
+        refresh(a)
+        return
+    }
+    let s = a.world
+    let work = browser.Object.{ baking: true }
+    work.run = |signal: browser.Value| {
+        let o = browser.Object.{ signal: signal, samples: 256, bounces: 1, clamp: 12, rayBias: 0.0001 * s.radius, progress: |n: f64, total: f64| reportProgress(a, n, total) }
+        let result = browser.Await(render.bakeIrradiance(s, o))
+        if !result.cancelled {
+            a.baked = result
+            scene.draw(s)
+            note(a, "Baked in " + (result.elapsedMs / 1000).toFixed(2) + " s", false)
+        }
+    }
+    start(a, work, "Tracing indirect light…")
+}
+
+func expose(a: browser.Value) {
+    let env = browser.Global()
+    let width = env.Number(a.quality.value)
+    let count = if width == 768 {
+        16
+    } else if width == 1536 {
+        64
+    } else {
+        128
+    }
+    let s = a.world
+    let work = browser.Object.{ tracing: true }
+    work.run = |signal: browser.Value| {
+        let o = browser.Object.{ width: width, samples: count, signal: signal, interval: 4, rayBias: s.radius * 0.0001, bounces: 3, sky: s.options.environment.sky, grain: 0, bloom: 0.045, exposure: s.camera.exposure, denoiser: "wavelet", denoise: 0.025, exr: "denoised", views: ["albedo", "normals", "depth", "objects", "noise"], progress: |n: f64, total: f64| reportProgress(a, n, total) }
+        let shot = browser.Await(render.photo(s, o))
+        if !shot.cancelled {
+            a.split = false
+            a.photo = shot
+            a.pass.value = "beauty"
+            note(a, "Rendered in " + (shot.elapsedMs / 1000).toFixed(2) + " s", false)
+            browser.Await(inspect(a))
+        }
+    }
+    start(a, work, "Preparing the scene…")
+}
+
+func main() {
+    let env = browser.Global()
+    let doc = env.document
+    let a = layout()
+    a.open.onclick = || {
+        if a.job {
+            a.job.abort.abort()
+        } else {
+            a.file.click()
+        }
+    }
+    a.file.onchange = || {
+        let chosen = a.file.files[0]
+        if chosen && !a.job {
+            openModel(a, chosen, "")
+        }
+        a.file.value = ""
+    }
+    a.live.onclick = || live(a)
+    a.still.onclick = || inspect(a)
+    a.pass.onchange = || inspect(a)
+    a.compare.onclick = || {
+        a.split = !a.split
+        refresh(a)
+    }
+    a.knob.oninput = || wipe(a)
+    wipe(a)
+    a.home.onclick = || reset(a)
+    a.bake.onclick = || bake(a)
+    a.render.onclick = || expose(a)
+    a.png.onclick = || save(a, png(a), a.pass.value + ".png")
+    a.exr.onclick = || save(a, a.photo.exr, "beauty.exr")
+    doc.addEventListener("dragover", |e: browser.Value| {
+        e.preventDefault()
+        if !a.job {
+            doc.body.classList.add("dragging")
+        }
+    })
+    doc.addEventListener("dragleave", |e: browser.Value| {
+        if !e.relatedTarget {
+            doc.body.classList.remove("dragging")
+        }
+    })
+    doc.addEventListener("drop", |e: browser.Value| {
+        e.preventDefault()
+        doc.body.classList.remove("dragging")
+        let file = e.dataTransfer.files[0]
+        if !a.job && file {
+            openModel(a, file, "")
+        }
+    })
+    let sample = doc.querySelector("meta[name='kuda-model']")
+    openModel(a, null, if sample {
+        sample.content
+    } else {
+        ""
+    })
+}
+
+func skin() -> str {
+    var css = ""
+    css += "*\x7bbox-sizing:border-box}\n"
+    css += ":root\x7bcolor-scheme:dark;--gold:#efbd7d;--muted:#a4aaad;--line:#33373a;--paper:#171a1c;font:14px/1.4 \"Segoe UI\",system-ui,sans-serif;background:#0e1012;color:#f3f1ea}\n"
+    css += "body\x7bmargin:0}\n"
+    css += "button,input,select\x7bfont:inherit;color:inherit}\n"
+    css += "button,select\x7bcursor:pointer;border:1px solid #404447;border-radius:6px;background:#25292b;padding:8px 13px;font-weight:500}\n"
+    css += "button:hover:enabled,select:hover:enabled\x7bbackground:#313638;border-color:#626668}\n"
+    css += "button:disabled,select:disabled\x7bcursor:default;opacity:.46}\n"
+    css += ":focus-visible\x7boutline:2px solid var(--gold);outline-offset:3px}\n"
+    css += "[hidden]\x7bdisplay:none!important}\n"
+    css += "header,.brand,.line,.modes,.file,.actions,.modes div,.stats,footer,.stage-tools\x7bdisplay:flex;align-items:center;gap:10px}\n"
+    css += "header\x7bheight:64px;padding:0 24px;background:#151819;border-bottom:1px solid var(--line);gap:24px}\n"
+    css += ".brand\x7bfont-size:20px;font-weight:620;letter-spacing:-.05em;white-space:nowrap}\n"
+    css += ".mark\x7bfont:italic 700 24px Georgia,serif;color:var(--gold);letter-spacing:-.19em;padding-right:7px}\n"
+    css += ".brand span:last-child\x7bcolor:var(--muted);font-weight:420}\n"
+    css += ".file\x7bpadding-left:24px;border-left:1px solid #44494b;min-width:0}\n"
+    css += ".name\x7boverflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n"
+    css += "header button\x7bmargin-left:auto;white-space:nowrap}\n"
+    css += "header button::before\x7bcontent:'+';font-size:16px;margin-right:8px;color:var(--gold)}\n"
+    css += "main\x7bheight:calc(100dvh - 64px);min-height:606px;display:grid;grid-template-columns:minmax(0,1fr) 324px}\n"
+    css += ".work\x7bdisplay:flex;min-width:0;flex-direction:column;background:#0d0f11}\n"
+    css += ".stage-tools,footer\x7bjustify-content:space-between;padding:0 24px;font-size:13px}\n"
+    css += ".stage-tools\x7bheight:62px;gap:8px}\n"
+    css += ".modes\x7bgap:8px}\n"
+    css += ".modes div\x7bgap:0;padding:3px;border:1px solid #2e3235;background:#16191b;border-radius:7px}\n"
+    css += ".modes div button\x7bbackground:transparent;border-color:transparent;padding:5px 15px;border-radius:4px;color:var(--muted)}\n"
+    css += ".modes div [aria-pressed=true]\x7bbackground:#34383b;color:white;box-shadow:0 1px 3px #0004}\n"
+    css += ".modes select\x7bpadding:7px 9px;background:transparent}\n"
+    css += ".modes option\x7bbackground:#181b1d}\n"
+    css += ".live::before\x7bcontent:'';background:#8bd8b1;width:6px;height:6px;vertical-align:2px;border-radius:50%;display:inline-block;margin-right:8px}\n"
+    css += ".plain\x7bbackground:none;border-color:transparent;color:#c8cbcc;padding:7px}\n"
+    css += ".stage\x7bposition:relative;flex:1;display:grid;place-items:center;container-type:size}\n"
+    css += ".frame\x7bposition:relative;width:min(100cqh,calc(100cqw - 56px));aspect-ratio:1;background:#14181b;box-shadow:0 0 0 1px #32363a}\n"
+    css += "canvas\x7bdisplay:block;width:100%;height:100%;position:absolute;inset:0;outline-offset:1px}\n"
+    css += "canvas[tabindex]\x7bcursor:grab}\n"
+    css += "canvas:active\x7bcursor:grabbing}\n"
+    css += ".frame:before,.frame:after\x7bposition:absolute;inset:-6px;pointer-events:none;content:'';background:linear-gradient(#a3a7a9,#a3a7a9) left top/12px 1px,linear-gradient(#a3a7a9,#a3a7a9) left top/1px 12px,linear-gradient(#a3a7a9,#a3a7a9) right bottom/12px 1px,linear-gradient(#a3a7a9,#a3a7a9) right bottom/1px 12px;background-repeat:no-repeat}\n"
+    css += ".frame:after\x7btransform:scaleX(-1)}\n"
+    css += ".stats,.hint,small\x7bcolor:var(--muted);font-size:12px}\n"
+    css += "footer\x7bheight:50px;gap:16px}\n"
+    css += ".stats\x7bfont-variant-numeric:tabular-nums}\n"
+    css += "aside\x7bbackground:var(--paper);border-left:1px solid var(--line);overflow:auto;scrollbar-width:thin}\n"
+    css += "section\x7bpadding:21px 23px 23px;border-bottom:1px solid var(--line)}\n"
+    css += "section:last-child\x7bborder-bottom:0}\n"
+    css += "h2\x7bfont-size:15px;margin:0;font-weight:600;letter-spacing:-.015em}\n"
+    css += ".line\x7bjustify-content:space-between}\n"
+    css += "label\x7bdisplay:block;font-size:13px;color:#c4c8ca;margin-top:17px}\n"
+    css += "output\x7bfont:13px/1.4 ui-monospace,Consolas,monospace;color:#eee}\n"
+    css += "input[type=range]\x7bwidth:100%;margin:4px 0 0;appearance:none;height:19px;cursor:pointer;background:linear-gradient(to right,var(--gold) var(--at),#404447 var(--at)) no-repeat center/100% 3px}\n"
+    css += "input[type=range]::-webkit-slider-thumb\x7bappearance:none;background:#f2f3ef;border-radius:50%;height:12px;width:12px;box-shadow:0 1px 4px #0005}\n"
+    css += "input[type=range]::-moz-range-thumb\x7bbackground:#f2f3ef;border:none;border-radius:50%;height:12px;width:12px}\n"
+    css += "input:disabled\x7bopacity:.6;cursor:default}\n"
+    css += "section button,section select\x7bfont-size:13px;width:100%;padding:10px 12px}\n"
+    css += "section select\x7bmargin-top:16px}\n"
+    css += "section .plain\x7bwidth:auto;padding:0 4px;font-size:12px;color:var(--muted)}\n"
+    css += ".actions\x7bmargin-top:14px}\n"
+    css += "button.primary\x7bbackground:var(--gold);border-color:transparent;color:#1c160f;font-weight:650;font-size:14px}\n"
+    css += "button.primary:enabled:hover\x7bbackground:#ffcf8c}\n"
+    css += "small\x7bdisplay:block;margin-top:9px}\n"
+    css += ".message\x7bmin-height:20px;overflow-wrap:anywhere}\n"
+    css += ".message[role=alert]\x7bcolor:#ffb29b}\n"
+    css += "progress\x7bwidth:100%;height:6px;accent-color:var(--gold);display:block;margin-top:15px}\n"
+    css += "body.dragging .stage:after\x7bcontent:'Drop a GLB to open it';position:absolute;inset:14px;display:grid;place-items:center;border:1px dashed var(--gold);background:#161819df;color:var(--gold);font-size:18px;pointer-events:none}\n"
+    css += "@media(max-width:1020px)\x7bmain\x7bgrid-template-columns:minmax(0,1fr) 296px}section\x7bpadding:17px 20px}.hint\x7bdisplay:none}}\n"
+    css += "@media(max-width:740px)\x7bheader\x7bheight:54px;padding:0 14px;gap:10px}.brand\x7bfont-size:17px;gap:7px}.brand span:last-child\x7bdisplay:none}.file\x7bpadding-left:10px;font-size:12px}header button\x7bpadding:7px 9px;font-size:12px}main\x7bdisplay:block;height:auto;min-height:0}.stage\x7bflex:none;height:min(calc(100vw - 36px),70dvh)}.frame\x7bwidth:min(100cqh,calc(100cqw - 36px))}.stage-tools,footer\x7bpadding:0 14px}.stage-tools\x7bheight:56px;font-size:12px}.modes div button\x7bpadding:4px 10px}.modes select\x7bpadding:6px 3px;max-width:99px}.plain\x7bpadding:5px}footer\x7bheight:44px}aside\x7bborder-left:0;border-top:1px solid var(--line)}section\x7bpadding:18px 20px}.stats\x7bfont-size:11px}}\n"
+    css += "@media(max-height:790px) and (min-width:741px)\x7bsection\x7bpadding:14px 21px}label\x7bmargin-top:9px}section select,.actions\x7bmargin-top:11px}}\n"
+    css += "button.plain[aria-pressed=true]\x7bbackground:#39332d;color:var(--gold)}\n"
+    css += ".frame .wipe\x7bposition:absolute;inset:0;height:100%;width:100%;margin:0;cursor:ew-resize;touch-action:pan-y;background:none}\n"
+    css += ".frame .wipe::-webkit-slider-thumb\x7bheight:100%;width:1px;opacity:0}\n"
+    css += ".frame .wipe::-moz-range-thumb\x7bheight:100%;width:1px;opacity:0}\n"
+    css += ".divider\x7bposition:absolute;inset:0 auto 0 50%;width:1px;background:white;box-shadow:0 0 2px #000;pointer-events:none}\n"
+    css += ".divider:after\x7bcontent:'↔';box-shadow:0 1px 6px #0008;background:white;color:#111;position:absolute;top:50%;transform:translate(-50%,-50%);font-size:18px;line-height:30px;width:30px;border-radius:50%;text-align:center}\n"
+    css += "@media(max-width:365px)\x7b.stage-tools\x7bgap:3px}.modes\x7bgap:4px}.modes div button\x7bpadding:4px 7px}.modes select\x7bmax-width:84px}.stage-tools .plain\x7bpadding:3px}}\n"
+    css += "\n"
+    css += "@media(min-width:741px) and (max-height:669px)\x7bmain\x7bmin-height:0;height:calc(100dvh - 48px)}header\x7bheight:48px}header button\x7bpadding:3px 10px}.stage-tools\x7bheight:49px}footer\x7bheight:36px}}\n"
+    css += "@media(min-width:521px) and (max-width:740px) and (max-height:480px)\x7bmain\x7bdisplay:grid;grid-template-columns:minmax(0,1fr) 230px;height:calc(100dvh - 48px)}header\x7bheight:48px}.stage\x7bflex:1;height:auto}.stage-tools\x7bheight:48px;gap:2px}footer\x7bheight:34px}.modes div button\x7bpadding:4px 6px}.modes select\x7bmax-width:75px}.stage-tools .plain\x7bpadding:4px}.actions\x7bgap:4px}section button\x7bpadding:9px 5px}section\x7bpadding:14px}}\n"
+    css += ".empty\x7bposition:absolute;inset:14px;display:grid;place-items:center;text-align:center;color:#c4c8ca;overflow-wrap:anywhere;overflow:auto}\n"
+    css += "\n"
+    return css
+}
