@@ -1152,7 +1152,7 @@ These calls need no import. The table names the weakest row of `main` that allow
 | `os.argc() -> usize`, `os.argv(usize) -> str`, `os.exit(i32)`, `os.pid() -> usize`, `os.self_exe([]mut u8) -> str`, `os.windows() -> bool` | none |
 | `os.random([]mut u8) -> !void` | `/rand:ro` |
 | `os.env(str) -> ?str` | `/env:ro` |
-| `clock.mono_ns() -> u64`, `clock.wall_ns() -> u64`, `clock.sleep_ms(u32)` | `/clock:ro` |
+| `clock.mono_ns() -> u64`, `clock.wall_ns() -> u64`, `clock.unix_sec() -> i64`, `clock.sleep_ms(u32)` | `/clock:ro` |
 | `fs.exists(str) -> bool`, `fs.mode(str) -> !usize`, `fs.open_ro(str) -> !i32`, `fs.fsize(i32) -> !u64`, `fs.close(i32)` | `/fs:ro` |
 | `fs.read_file(arena, str) -> ![]u8`, `fs.pread(i32, u64, []mut u8) -> !usize`, `fs.read_fd(i32, []mut u8) -> !usize` | `/fs:ro` |
 | `fs.list(str, []mut u8) -> !usize`, `fs.readlink(str, []mut u8) -> !usize`, `fs.mmap_ro(str) -> ![]u8`, `fs.munmap([]u8)` | `/fs:ro` |
