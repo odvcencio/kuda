@@ -174,6 +174,23 @@ For `std.scene3d`, use `config.decals = [browser.Object.{ layer: 0, pixels: ink,
 
 The WebGPU renderer includes the paint in the main view, planar reflections and local reflection probes. Traced stills do not sample decals.
 
+## Give each instance its own label
+
+Two panels can share a mesh and a single texture layer while showing different artwork. In `std.scene3d`, give the mesh one UV rectangle for each 80-byte instance row. For a 512 × 512 atlas with two labels side by side, leave eight pixels of padding along each edge.
+
+```kd
+// Two instance rows, one set of vertices with UVs from 0 to 1.
+panels.surface = [0, 1, 1, 0]
+panels.uvRects = browser.New(browser.Global().Float32Array, [
+      8/512, 8/512, 240/512, 496/512,
+    264/512, 8/512, 240/512, 496/512,
+])
+```
+
+Each rectangle is `[u, v, width, height]` in normalized texture coordinates. Use a positive size and keep the rectangle inside the unit square. Fill the padding with the nearest edge color to reduce bleeding at smaller mip levels. The sampler wraps the whole atlas, so keep the mesh UVs in range and use unit tiling for one copy of each label.
+
+The rectangle applies to the base, material, grain and decal maps. It stays with the original row through culling, detail changes, reflections and `std.render.pack`. The packer preserves the UVs for maps the tracer supports. `scene3d.instanceUV(panels, index)` returns the offset and scale after applying the two surface tiling factors to the size. Omit `uvRects` for the full texture. Only scenes that supply rectangles allocate the extra GPU buffer, at eight bytes per instance.
+
 ## Paint a curved mesh from several views
 
 A label on the front of a curved case can overlap a drawing on the side. Bake them into one tile before creating the scene. Each surface sample takes ink from the visible drawing that faces it most directly. Turning the camera does not switch drawings or double the lettering.
