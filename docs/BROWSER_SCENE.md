@@ -174,6 +174,30 @@ For `std.scene3d`, use `config.decals = [browser.Object.{ layer: 0, pixels: ink,
 
 The WebGPU renderer includes the paint in the main view, planar reflections and local reflection probes. Traced stills do not sample decals.
 
+## Paint a curved mesh from several views
+
+A label on the front of a curved case can overlap a drawing on the side. Bake them into one tile before creating the scene. Each surface sample takes ink from the visible drawing that faces it most directly. Turning the camera does not switch drawings or double the lettering.
+
+```kd
+// A case centred on the origin, 40 cm wide, 20 cm high and 30 cm deep.
+let front = browser.Object.{
+    center: [0, 0, 0], right: [0.4, 0, 0], up: [0, 0.2, 0],
+    width: 800, height: 400, pixels: frontInk,
+}
+let side = browser.Object.{
+    center: [0, 0, 0], right: [0, 0, -0.3], up: [0, 0.2, 0],
+    width: 600, height: 400, pixels: sideInk,
+}
+let paint = openpbr.bakeDecal(mesh, 1024, [front, side])
+config.decals = [browser.Object.{ layer: 0, pixels: paint }]
+```
+
+Import `std.openpbr`. Pass a Scene3D mesh with a `Float32Array` of eight values per vertex (position XYZ, normal XYZ, UV) and triangle indices in a `Uint16Array` or `Uint32Array`. Give each painted surface its own area of the unit UV tile. Repeated or overlapping UVs cannot hold distinct marks. A face with no UV area can still block a projection.
+
+Each source image is straight-alpha sRGB RGBA8 with its first row at the top. Use `Uint8Array` or `Uint8ClampedArray`. Give `center`, `right` and `up` in the same space as the vertices. The two perpendicular vectors span the full image. Their cross product points toward the viewer. The projection has no perspective. Apply any nonuniform scale to the geometry and its inverse transpose to the normals before baking to match the finished shape.
+
+The baker tests four positions per texel against the mesh. Interpolated vertex normals choose the best visible view. The first view wins ties, even where its pixels are transparent. Keep unpainted margins around marks so they survive mip filtering. The result is a square `Uint8ClampedArray` of straight-alpha sRGB pixels. The side can be 1 to 16384. Bake once and reuse the result across instances.
+
 ## Turn a highlight with the grain
 
 A brushed dial can have a radial center and a circular rim on the same mesh. Start with a square, tileable image of the brush marks. Import `std.openpbr` and pass its RGBA8 bytes to `bakeGrain` once, before showing the scene.

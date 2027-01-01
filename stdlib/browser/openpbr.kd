@@ -239,6 +239,358 @@ func grainDirection(tensor: browser.Value, result: browser.Value, side: f64, y: 
     }
 }
 
+// Cull receiver triangles before filling UV bins, leaving every face
+// in the source depth tests. A small stamp can cover very little of a
+// large tile. Facing and all four image bounds are affine on a face.
+func decalReceiver(views: browser.Value, a: f64, b: f64, c: f64) -> bool {
+    for view in views {
+        let p = view.points
+        if p[a + 3] <= 0 && p[b + 3] <= 0 && p[c + 3] <= 0 {
+            continue
+        }
+        if p[a] < 0 && p[b] < 0 && p[c] < 0 {
+            continue
+        }
+        if p[a] >= 1 && p[b] >= 1 && p[c] >= 1 {
+            continue
+        }
+        if p[a + 1] < 0 && p[b + 1] < 0 && p[c + 1] < 0 {
+            continue
+        }
+        if p[a + 1] >= 1 && p[b + 1] >= 1 && p[c + 1] >= 1 {
+            continue
+        }
+        return true
+    }
+    return false
+}
+
+// Two affine barycentric coordinates per projected triangle. For a UV
+// chart, n counts subsamples. For a drawing, it counts visibility bins.
+func decalFace(points: browser.Value, indices: browser.Value, i: f64, n: f64) -> browser.Value {
+    let m = browser.Global().Math
+    let a = 4 * indices[3 * i]
+    let b = 4 * indices[3 * i + 1]
+    let c = 4 * indices[3 * i + 2]
+    let x = points[a]
+    let y = points[a + 1]
+    let u = points[b] - x
+    let v = points[b + 1] - y
+    let s = points[c] - x
+    let t = points[c + 1] - y
+    let area = u * t - v * s
+    let size = m.max(m.abs(u), m.abs(v), m.abs(s), m.abs(t))
+    if m.abs(area) <= 0.000000000001 * size * size {
+        return null
+    }
+    let left = m.max(0, m.floor(n * m.min(x, points[b], points[c])))
+    let top = m.max(0, m.floor(n * m.min(y, points[b + 1], points[c + 1])))
+    let right = m.min(n - 1, m.floor(n * m.max(x, points[b], points[c])))
+    let bottom = m.min(n - 1, m.floor(n * m.max(y, points[b + 1], points[c + 1])))
+    if right < left || bottom < top {
+        return null
+    }
+    return browser.Object.{ id: i, left: left, right: right, top: top, bottom: bottom, high: m.max(points[a + 2], points[b + 2], points[c + 2]), a: a, b: b, c: c, x: x, y: y, ux: t / area, uy: -s / area, vx: -v / area, vy: u / area }
+}
+
+// Put a large triangle in a shared list so storage grows linearly
+// even when many faces cover the entire drawing.
+func decalIndex(points: browser.Value, indices: browser.Value) -> browser.Value {
+    let m = browser.Global().Math
+    let n = m.min(128, m.ceil(m.sqrt(indices.length / 9)))
+    let bins = []
+    for i in 0..(n * n + 1) {
+        bins.push([])
+    }
+    for i in 0..(indices.length / 3) {
+        let tri = decalFace(points, indices, i, n)
+        if !tri {
+            continue
+        }
+        if (tri.right - tri.left + 1) * (tri.bottom - tri.top + 1) > 32 {
+            bins[n * n].push(tri)
+            continue
+        }
+        for line in tri.top..(tri.bottom + 1) {
+            for col in tri.left..(tri.right + 1) {
+                bins[line * n + col].push(tri)
+            }
+        }
+    }
+    return browser.Object.{ points: points, bins: bins, n: n }
+}
+
+// Test visibility at the exact subpixel position. Even an uncharted
+// triangle between the projector and the surface can block the ink.
+func decalHidden(map: browser.Value, x: f64, y: f64, depth: f64, skip: f64) -> bool {
+    let m = browser.Global().Math
+    let n = map.n
+    let p = map.points
+    var bin = m.floor(y * n) * n + m.floor(x * n)
+    for pass in 0..2 {
+        for tri in map.bins[bin] {
+            if tri.id == skip || tri.high <= depth + 0.00000001 {
+                continue
+            }
+            let dx = x - tri.x
+            let dy = y - tri.y
+            let u = dx * tri.ux + dy * tri.uy
+            if u < -0.0000000001 || u > 1.0000000001 {
+                continue
+            }
+            let v = dx * tri.vx + dy * tri.vy
+            if v < -0.0000000001 || u + v > 1.0000000001 {
+                continue
+            }
+            if (1 - u - v) * p[tri.a + 2] + u * p[tri.b + 2] + v * p[tri.c + 2] > depth + 0.00000001 {
+                return true
+            }
+        }
+        bin = n * n
+    }
+    return false
+}
+
+// A right-handed pair of full-span vectors describes the drawing in
+// object space. Rows run downward. Normalize depth by the longer span
+// so the visibility tolerance is independent of the unit of length.
+func decalView(vertices: browser.Value, indices: browser.Value, view: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    require(view != null, "expected a decal view")
+    let w = view.width
+    let h = view.height
+    require(env.Number.isSafeInteger(w) && w > 0 && env.Number.isSafeInteger(h) && h > 0 && env.Number.isSafeInteger(4 * w * h), "expected positive decal image dimensions")
+    let pixels = view.pixels
+    require(env.ArrayBuffer.isView(pixels) && (pixels.constructor == env.Uint8Array || pixels.constructor == env.Uint8ClampedArray) && pixels.length == 4 * w * h, "expected a matching RGBA8 decal image")
+    let o = view.center
+    let u = view.right
+    let v = view.up
+    for axis in [o, u, v] {
+        require(env.Array.isArray(axis) && axis.length == 3, "expected three-component decal center, right and up")
+        for value in axis {
+            require(env.Number.isFinite(value), "non-finite decal view")
+        }
+    }
+    let a = m.hypot(u[0], u[1], u[2])
+    let b = m.hypot(v[0], v[1], v[2])
+    require(a > 0 && b > 0 && env.Number.isFinite(a) && env.Number.isFinite(b), "expected nonzero finite decal axes")
+    let ux = u[0] / a
+    let uy = u[1] / a
+    let uz = u[2] / a
+    let vx = v[0] / b
+    let vy = v[1] / b
+    let vz = v[2] / b
+    require(m.abs(ux * vx + uy * vy + uz * vz) <= 0.000001, "expected perpendicular decal axes")
+    let nx = uy * vz - uz * vy
+    let ny = uz * vx - ux * vz
+    let nz = ux * vy - uy * vx
+    let p = browser.New(env.Float64Array, vertices.length / 2)
+    for i in 0..(vertices.length / 8) {
+        let k = 8 * i
+        let x = vertices[k] - o[0]
+        let y = vertices[k + 1] - o[1]
+        let z = vertices[k + 2] - o[2]
+        p[4 * i] = 0.5 + (x * ux + y * uy + z * uz) / a
+        p[4 * i + 1] = 0.5 - (x * vx + y * vy + z * vz) / b
+        p[4 * i + 2] = (x * nx + y * ny + z * nz) / m.max(a, b)
+        p[4 * i + 3] = vertices[k + 3] * nx + vertices[k + 4] * ny + vertices[k + 5] * nz
+        require(env.Number.isFinite(p[4 * i]) && env.Number.isFinite(p[4 * i + 1]) && env.Number.isFinite(p[4 * i + 2]), "non-finite decal projection")
+    }
+    let chart = decalIndex(p, indices)
+    chart.image = pixels
+    chart.width = w
+    chart.height = h
+    return chart
+}
+
+// Filter in linear, premultiplied color. In particular, the RGB of
+// transparent paper must not leave a fringe around the printed mark.
+func decalSample(view: browser.Value, u: f64, v: f64, linear: browser.Value, sum: browser.Value, k: f64) {
+    let m = browser.Global().Math
+    let w = view.width
+    let h = view.height
+    let data = view.image
+    let x = u * w - 0.5
+    let y = v * h - 0.5
+    let i = m.floor(x)
+    let j = m.floor(y)
+    let a = x - i
+    let b = y - j
+    for dy in 0..2 {
+        let line = w * m.min(h - 1, m.max(0, j + dy))
+        let fy = if dy == 0 {
+            1 - b
+        } else {
+            b
+        }
+        for dx in 0..2 {
+            let p = 4 * (line + m.min(w - 1, m.max(0, i + dx)))
+            let fx = if dx == 0 {
+                1 - a
+            } else {
+                a
+            }
+            let alpha = data[p + 3] * fx * fy
+            sum[k] += alpha * linear[data[p]]
+            sum[k + 1] += alpha * linear[data[p + 1]]
+            sum[k + 2] += alpha * linear[data[p + 2]]
+            sum[k + 3] += alpha
+        }
+    }
+}
+
+// Prefer the most nearly head-on visible drawing at each subsample.
+// Keep the earlier view on ties, including transparent parts of its art.
+func decalPoint(tri: browser.Value, u: f64, v: f64, views: browser.Value, linear: browser.Value, sum: browser.Value, k: f64) {
+    let a = tri.a
+    let b = tri.b
+    let c = tri.c
+    let t = 1 - u - v
+    var score = 0
+    var owner = null
+    var col = 0
+    var line = 0
+    for view in views {
+        let p = view.points
+        let cos = t * p[a + 3] + u * p[b + 3] + v * p[c + 3]
+        if cos <= score {
+            continue
+        }
+        let s = t * p[a] + u * p[b] + v * p[c]
+        let r = t * p[a + 1] + u * p[b + 1] + v * p[c + 1]
+        if s < 0 || r < 0 || s >= 1 || r >= 1 {
+            continue
+        }
+        let depth = t * p[a + 2] + u * p[b + 2] + v * p[c + 2]
+        if decalHidden(view, s, r, depth, tri.id) {
+            continue
+        }
+        score = cos
+        owner = view
+        col = s
+        line = r
+    }
+    if owner {
+        decalSample(owner, col, line, linear, sum, k)
+    }
+}
+
+// Work in bands of 64 output rows. Four bits per texel resolve
+// shared edges once. Rasterize only receivers in range of a drawing.
+func decalBand(chart: browser.Value, start: f64, end: f64, side: f64, views: browser.Value, linear: browser.Value, mask: browser.Value, sum: browser.Value, result: browser.Value) {
+    let m = browser.Global().Math
+    mask.fill(0)
+    sum.fill(0)
+    let n = side * 2
+    for tri in chart {
+        let top = m.max(start * 2, tri.top)
+        let bottom = m.min(end * 2, tri.bottom + 1)
+        for y in top..bottom {
+            let dy = (y + 0.5) / n - tri.y
+            let line = (m.floor(y * 0.5) - start) * side
+            for x in tri.left..(tri.right + 1) {
+                let dx = (x + 0.5) / n - tri.x
+                let u = dx * tri.ux + dy * tri.uy
+                if u < -0.0000000001 || u > 1.0000000001 {
+                    continue
+                }
+                let v = dx * tri.vx + dy * tri.vy
+                if v < -0.0000000001 || u + v > 1.0000000001 {
+                    continue
+                }
+                let k = line + m.floor(x * 0.5)
+                let bit = 1 << (2 * (y % 2) + x % 2)
+                if (mask[k] & bit) != 0 {
+                    continue
+                }
+                mask[k] |= bit
+                decalPoint(tri, u, v, views, linear, sum, 4 * k)
+            }
+        }
+    }
+    for i in 0..((end - start) * side) {
+        let p = 4 * i
+        if sum[p + 3] == 0 {
+            continue
+        }
+        let k = 4 * start * side + p
+        // Break half-byte ties consistently across the two triangles
+        // of a quad. Barycentric sums can straddle the tie by a few ulps.
+        result[k + 3] = m.floor(sum[p + 3] * 0.25 + 0.5000000001)
+        if result[k + 3] == 0 {
+            continue
+        }
+        for c in 0..3 {
+            let s = sum[p + c] / sum[p + 3]
+            result[k + c] = 255 * (if s <= 0.0031308 {
+                12.92 * s
+            } else {
+                1.055 * m.pow(s, 1 / 2.4) - 0.055
+            }
+            )
+        }
+    }
+}
+
+// Project unlit drawings onto a Scene3D mesh once. The UV chart must
+// be unique within the tile. Return straight-alpha sRGB RGBA8, ready
+// for a decal layer. No source images are needed after the bake.
+@export("bakeDecal")
+func bakeDecal(mesh: browser.Value, side: f64, views: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    require(env.Number.isInteger(side) && side >= 1 && side <= 16384, "expected a tile side from 1 to 16384")
+    require(mesh != null, "expected a decal mesh")
+    let v = mesh.vertices
+    let indices = mesh.indices
+    require(env.ArrayBuffer.isView(v) && v.constructor == env.Float32Array && v.length > 0 && v.length % 8 == 0, "expected Float32 xyz, normal and UV vertices")
+    require(env.ArrayBuffer.isView(indices) && (indices.constructor == env.Uint16Array || indices.constructor == env.Uint32Array) && indices.length > 0 && indices.length % 3 == 0, "expected triangle index triplets")
+    require(env.Array.isArray(views) && views.length > 0, "expected decal views")
+    for x in v {
+        require(env.Number.isFinite(x), "non-finite decal vertex")
+    }
+    for index in indices {
+        require(8 * index < v.length, "decal index out of bounds")
+    }
+    let uv = browser.New(env.Float64Array, v.length / 2)
+    for i in 0..(v.length / 8) {
+        uv[4 * i] = v[8 * i + 6]
+        uv[4 * i + 1] = v[8 * i + 7]
+    }
+    let projected = []
+    for image in views {
+        projected.push(decalView(v, indices, image))
+    }
+    let chart = []
+    for i in 0..(indices.length / 3) {
+        let tri = decalFace(uv, indices, i, side * 2)
+        if tri && decalReceiver(projected, tri.a, tri.b, tri.c) {
+            chart.push(tri)
+        }
+    }
+    let linear = browser.New(env.Float64Array, 256)
+    for i in 0..256 {
+        let s = i / 255
+        linear[i] = if s <= 0.04045 {
+            s / 12.92
+        } else {
+            m.pow((s + 0.055) / 1.055, 2.4)
+        }
+    }
+    let height = m.min(64, side)
+    let mask = browser.New(env.Uint8Array, height * side)
+    let sum = browser.New(env.Float64Array, height * side * 4)
+    let result = browser.New(env.Uint8ClampedArray, side * side * 4)
+    var start = 0
+    while start < side {
+        let end = m.min(start + height, side)
+        decalBand(chart, start, end, side, projected, linear, mask, sum, result)
+        start = end
+    }
+    return result
+}
+
 // Project a triangle patch onto a square tile. Float32 xyz positions use
 // tile widths along +U, +V and toward the viewer. The visible facet at
 // each 2x2 sample replaces normal.xy in BA. Keep RG and uncovered samples
