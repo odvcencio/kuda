@@ -675,6 +675,28 @@ Each output record in the returned `Float32Array` contains a unit vector pointin
 
 Set `radius` in mesh units. Rays stop at that distance. The default `bias` moves each origin outward along its normal by 0.001 times the radius to avoid self-shadowing. Choose a smaller bias when nearby layers are closer than this distance. Use a radius between 10⁻⁹ and 10⁹ and a bias between one millionth and one tenth of the radius. For numerical stability, keep each coordinate within 31,250,000 radii of the first mesh vertex. Use 1 to 1,024 samples per point, with 64 by default. The browser accepts up to 524,288 triangles and 1,048,576 vertices or sample points per call.
 
+## Save a PNG and a linear negative
+
+Call `render.photo` after the first draw. It uses the current camera, lights and materials. A single exposure can give you a PNG for viewing and a scene-linear OpenEXR for editing.
+
+```kuda
+let opts = browser.Object.{ samples: 64, denoiser: "wavelet", denoise: 0.035, exr: true }
+let shot = browser.Await(render.photo(world, opts))
+if !shot.cancelled {
+    let url = browser.Global().URL
+    pngLink.href = url.createObjectURL(shot.png)
+    pngLink.download = "studio.png"
+    exrLink.href = url.createObjectURL(shot.exr)
+    exrLink.download = "studio.exr"
+}
+```
+
+Here `pngLink` and `exrLink` are links on the page. Revoke the object URLs when you replace or remove them. The PNG includes the display grade. With `exr: true`, the negative keeps the original radiance. Ask for `exr: "denoised"` with an active wavelet filter to export filtered RGB, or `exr: "layers"` for the original radiance and extra channels. Leave out `exr` for a PNG alone.
+
+The default photo takes 64 Sobol samples with three bounces and guided filtering. Pass capture options to change the lens, lighting, sampling or grade. `progress` runs on the first and last samples and every 16 samples by default. Aborting the supplied `signal` cancels the shot and discards both files.
+
+The photo uses a private 8-bit RGBA or BGRA target. It leaves the live canvas at its original size. Set `width` or `height` to change the file resolution. Both dimensions must be whole pixels at the live aspect ratio. For example, set `width: 2560` on a 16 by 9 scene to get a 2560 by 1440 file. The PNG encoder needs an `OffscreenCanvas` and memory for a full image. `shot.pngMs` reports readback and encoding time. To display intermediate samples or supply a GPU target, use [`render.capture`](#trace-a-still).
+
 ## Trace a still
 
 Import `std.render` in the same browser module. After the first draw, call `render.capture(world, browser.Object.{ samples: 64, bounces: 3 })` to trace the current pose into the canvas. Wait for the returned promise before starting another capture or destroying the scene. Pause animation and camera input during capture so live frames do not overwrite the still. For a [dynamic mesh](WEB_AND_GFX3D.md#draw-opaque-scene3d-meshes-with-gpu-culling), the tracer reads the vertices, pose and lights from the same GPU snapshot. This leaves the original mesh data untouched.
