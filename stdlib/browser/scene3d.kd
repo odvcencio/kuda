@@ -786,6 +786,9 @@ func spotLighting(s: browser.Value, fog: bool) -> str {
 
 func pipelines(s: browser.Value, atlas: browser.Value) {
     let d = s.device
+    if (s.decalViews && s.decalViews.length > 1) || (s.grainViews && s.grainViews.length > 1) {
+        checkTileLimit(s)
+    }
     let work = d.createShaderModule(browser.Object.{ code: declarations(s) + culling(s) })
     var effect = "fn caustic(v: Varying, diffuse: vec3f) -> vec3f " + browser.Global().String.fromCharCode(123) + " return vec3f(0); }"
     if s.volume {
@@ -968,7 +971,7 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
             reflected.push(buf(22, s.openPBR))
         }
         if s.decals {
-            reflected.push(entry(36, s.decalMap))
+            tileInputs(reflected, s.decalViews)
         }
         if s.uvOrigins {
             reflected.push(buf(37, s.uvOrigins))
@@ -985,7 +988,7 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     if s.pbr {
         base.push(entry(12, s.materials), buf(13, s.environment))
         if s.grains {
-            base.push(entry(35, s.grainMap))
+            tileInputs(base, s.grainViews)
         }
     }
     if s.openPBR {
@@ -995,7 +998,7 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
         }
     }
     if s.decals {
-        base.push(entry(36, s.decalMap))
+        tileInputs(base, s.decalViews)
     }
     if s.probe {
         probePipelines(s, lit, streams, base, depth)
@@ -1399,8 +1402,8 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
     browser.Try(|start: browser.Value| {
         let atlas = textureArray(s, dims, "rgba8unorm-srgb", config.pixels, false, null)
         if decals {
-            let pixels = textureArray(s, [decals.side, decals.side, decals.maps.length], "rgba8unorm-srgb", decals.maps, true, null)
-            s.decalMap = pixels.createView(browser.Object.{ dimension: "2d-array" })
+            s.decalViews = tileViews(s, decals, true)
+            s.decalMap = s.decalViews[0].resource
             s.decals = decals.entries
             if decals.finishes.length > 0 {
                 s.decalFinish = decals.finishes
@@ -1410,8 +1413,8 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
             let normal = textureArray(s, dims, "rgba8unorm", config.materials, false, null)
             s.materials = normal.createView(browser.Object.{ dimension: "2d-array" })
             if grain {
-                let tiles = textureArray(s, [grain.side, grain.side, grain.maps.length], "rgba8unorm", grain.maps, false, grain.moments)
-                s.grainMap = tiles.createView(browser.Object.{ dimension: "2d-array" })
+                s.grainViews = tileViews(s, grain, false)
+                s.grainMap = s.grainViews[0].resource
                 s.grains = grain.entries
                 if grain.filters.length > 0 {
                     s.relief = grain.filters
@@ -2177,7 +2180,7 @@ func detailLayers(config: browser.Value) -> browser.Value {
     return entries
 }
 
-// Sparse high-resolution maps share one array per encoding. The color
+// Sparse maps of the same size and encoding share one array. The color
 // and grain arrays may each have a different side from the base atlas.
 // Reusing a typed array shares its texture slice and mip chain.
 func tileLayers(config: browser.Value, device: browser.Value, decals: bool) -> browser.Value {
@@ -2198,12 +2201,10 @@ func tileLayers(config: browser.Value, device: browser.Value, decals: bool) -> b
     }
     require(decals || config.materials, "grain maps need a material atlas")
     let seen = browser.New(env.Set)
-    let ids = browser.New(env.Map)
-    let maps = []
+    let sizes = browser.New(env.Map)
+    let groups = []
     let entries = []
     let finishes = []
-    let requested = []
-    var side = 0
     for item in items {
         require(item && browser.Type(item) == "object", "expected " + name + " settings")
         let layer = item.layer
@@ -2215,11 +2216,8 @@ func tileLayers(config: browser.Value, device: browser.Value, decals: bool) -> b
             item.surface
         }
         require(env.ArrayBuffer.isView(src) && (src.constructor == env.Uint8Array || src.constructor == env.Uint8ClampedArray), "expected RGBA8 " + name + " data")
-        if side == 0 {
-            side = env.Math.sqrt(src.byteLength / 4)
-            require(env.Number.isInteger(side) && side > 0 && side <= device.limits.maxTextureDimension2D, "invalid " + name + " dimensions")
-        }
-        require(src.byteLength == 4 * side * side, name + "s must have the same square dimensions")
+        let side = env.Math.sqrt(src.byteLength / 4)
+        require(env.Number.isInteger(side) && side > 0 && side <= device.limits.maxTextureDimension2D, "invalid " + name + " dimensions")
         let scale = item.repeat ?? [1, 1]
         require(scale && scale.length == 2, "expected two " + name + " repeat values")
         let x = setting(scale[0], 0.001, 65536)
@@ -2240,32 +2238,132 @@ func tileLayers(config: browser.Value, device: browser.Value, decals: bool) -> b
             }
         }
         if strength > 0 {
-            if !ids.has(src) {
-                ids.set(src, maps.length)
-                maps.push(src)
+            if !sizes.has(side) {
+                // Allow for this group, the base map and the sun shadow.
+                require(groups.length + 3 <= device.limits.maxSampledTexturesPerShaderStage, "too many texture sizes for this device")
+                let size = browser.Object.{ side: side, ids: browser.New(env.Map), maps: [], entries: [], requested: [], moments: browser.New(env.Map) }
+                sizes.set(side, size)
+                groups.push(size)
             }
-            entries.push([layer, x, y, ids.get(src), strength])
+            let group = sizes.get(side)
+            if !group.ids.has(src) {
+                group.ids.set(src, group.maps.length)
+                group.maps.push(src)
+            }
+            let index = group.ids.get(src)
+            group.entries.push([layer, x, y, index, strength])
             if filter && side > 1 && (config.mipmaps ?? true) {
-                requested.push([layer, ids.get(src)])
+                group.requested.push([layer, index])
             }
         }
     }
-    if entries.length == 0 {
+    if !groups.length {
         return null
     }
-    // One extra slice per distinct relief tile, regardless of how many
-    // materials sample it. The first ordinary layer is always slice zero.
-    let moments = browser.New(env.Map)
+    // A logical slice number spans all arrays of one encoding. Each
+    // array has its own mip chain. Keep covariance beside its source
+    // instead of padding every layer to the largest tile.
+    var first = 0
     let filters = []
-    for request in requested {
-        let index = request[1]
-        if !moments.has(index) {
-            moments.set(index, maps.length + moments.size)
+    for group in groups {
+        group.first = first
+        for p in group.entries {
+            p[3] += first
+            entries.push(p)
         }
-        filters.push([request[0], moments.get(index), 0, 0, 0])
+        let moments = group.moments
+        for request in group.requested {
+            let index = request[1]
+            if !moments.has(index) {
+                moments.set(index, group.maps.length + moments.size)
+            }
+            filters.push([request[0], first + moments.get(index), 0, 0, 0])
+        }
+        let count = group.maps.length + moments.size
+        require(count <= device.limits.maxTextureArrayLayers, "too many tile layers and relief filters at one size")
+        first += count
     }
-    require(maps.length + moments.size <= device.limits.maxTextureArrayLayers, "too many grain maps and relief filters")
-    return browser.Object.{ side: side, maps: maps, entries: entries, finishes: finishes, filters: filters, moments: moments }
+    return browser.Object.{ groups: groups, entries: entries, finishes: finishes, filters: filters }
+}
+
+// Slots 35 and 36 keep the single-size path intact. Above the shared
+// bindings for instance UVs and capture, use separate even and odd
+// slots so a reflection pass can bind only the color maps.
+func tileViews(s: browser.Value, tiles: browser.Value, ink: bool) -> browser.Value {
+    let format = if ink {
+        "rgba8unorm-srgb"
+    } else {
+        "rgba8unorm"
+    }
+    let views = []
+    let base = if ink {
+        36
+    } else {
+        35
+    }
+    for group in tiles.groups {
+        let size = [group.side, group.side, group.maps.length]
+        let image = textureArray(s, size, format, group.maps, ink, if ink {
+            null
+        } else {
+            group.moments
+        })
+        let slot = if !views.length {
+            base
+        } else {
+            base + 2 * (views.length + 1)
+        }
+        views.push(browser.Object.{ binding: slot, first: group.first, resource: image.createView(browser.Object.{ dimension: "2d-array" }) })
+    }
+    return views
+}
+
+func tileInputs(dst: browser.Value, views: browser.Value) {
+    for view in views {
+        dst.push(entry(view.binding, view.resource))
+    }
+}
+
+// Always take the gradients before selecting an array. Higher detail
+// on one object should neither blur other materials nor require an
+// atlas copy. One-size scenes sample their original array directly.
+func tileCode(views: browser.Value, name: str) -> str {
+    let env = browser.Global()
+    let first = views[0]
+    var code = "@group(0) @binding(" + env.String(first.binding) + ") var " + name + ":texture_2d_array<f32>;\n"
+    if views.length == 1 {
+        return code
+    }
+    var pick = "fn " + name + "At(i:i32,uv:vec2f,dx:vec2f,dy:vec2f)->vec4f \x7b\n"
+    for k in 1..views.length {
+        let other = views[views.length - k]
+        let offset = env.String(other.first)
+        let id = name + env.String(other.binding)
+        code += "@group(0) @binding(" + env.String(other.binding) + ") var " + id + ":texture_2d_array<f32>;\n"
+        pick += "    if i>=" + offset + " \x7breturn textureSampleGrad(" + id + ",repeatUV,uv,i-" + offset + ",dx,dy);}\n"
+    }
+    return code + pick + "    return textureSampleGrad(" + name + ",repeatUV,uv,i,dx,dy);\n}\n"
+}
+
+// Check the main view, where all the enabled texture inputs meet.
+// Probe faces, mirror passes and the tracer use subsets of this set.
+func checkTileLimit(s: browser.Value) {
+    // Albedo and the directional shadow are always present.
+    var count = 2
+    for views in [s.grainViews, s.decalViews] {
+        if views {
+            count += views.length
+        }
+    }
+    for active in [s.pbr, s.energy, s.volume, s.spots, s.mirror, s.mirror && s.mirror.water, s.probe, s.probe && s.probe.prefilter, s.lightFilter, s.screen] {
+        if active {
+            count += 1
+        }
+    }
+    if s.panorama {
+        count += 2
+    }
+    require(count <= s.device.limits.maxSampledTexturesPerShaderStage, "too many texture sizes for this scene and device")
 }
 
 func layerSwitch(name: str, layers: browser.Value) -> str {
@@ -2282,12 +2380,16 @@ func layerSwitch(name: str, layers: browser.Value) -> str {
 // color was premultiplied in linear light before making the mip chain.
 func decalShader(s: browser.Value) -> str {
     var code = layerSwitch("decalParams", s.decals)
-    code += "@group(0) @binding(36) var decals:texture_2d_array<f32>;\n"
+    code += tileCode(s.decalViews, "decals")
     code += "fn decalSample(v:LayerUV) -> vec4f \x7b\n"
     code += "    let p=decalParams(v.layer);\n"
     code += "    let dx=v.dx; let dy=v.dy;\n"
     code += "    if p.w==0. \x7b return vec4f(0.); }\n"
-    code += "    return p.w*textureSampleGrad(decals,repeatUV,v.uv*p.xy,i32(p.z),dx*p.xy,dy*p.xy);\n}\n"
+    if s.decalViews.length > 1 {
+        code += "    return p.w*decalsAt(i32(p.z),v.uv*p.xy,dx*p.xy,dy*p.xy);\n}\n"
+    } else {
+        code += "    return p.w*textureSampleGrad(decals,repeatUV,v.uv*p.xy,i32(p.z),dx*p.xy,dy*p.xy);\n}\n"
+    }
     code += "fn decalColor(base:vec3f,ink:vec4f) -> vec3f \x7b return base*(1.-ink.a)+min(ink.rgb,vec3f(ink.a)); }\n"
     if s.decalFinish {
         code += layerSwitch("decalSurface", s.decalFinish)
@@ -2303,7 +2405,7 @@ func grainShader(s: browser.Value) -> str {
     if s.relief {
         code += layerSwitch("reliefParams", s.relief)
     }
-    code += "@group(0) @binding(35) var grainMaps:texture_2d_array<f32>;\n"
+    code += tileCode(s.grainViews, "grainMaps")
     code += "struct Grain \x7b normal:vec3f, tangent:vec3f, weight:f32, variance:f32 }\n"
     code += "fn surfaceGrain(v:LayerUV, n:vec3f, source:vec3f, dx:vec3f, dy:vec3f, du:vec2f, dv:vec2f) -> Grain \x7b\n"
     code += "    let p = grainParams(v.layer);\n"
@@ -2311,7 +2413,11 @@ func grainShader(s: browser.Value) -> str {
     code += "    if (p.w<=0.) \x7breturn Grain(n,vec3f(0),1.,0.);}\n"
     code += "    let det = a.x*b.y-b.x*a.y;\n"
     code += "    if (det*det<=1e-12*dot(a,a)*dot(b,b)) \x7breturn Grain(n,vec3f(0),0.,0.);}\n"
-    code += "    let tile = textureSampleGrad(grainMaps,repeatUV,v.uv*p.xy,i32(p.z),v.dx*p.xy,v.dy*p.xy);\n"
+    if s.grainViews.length > 1 {
+        code += "    let tile = grainMapsAt(i32(p.z),v.uv*p.xy,v.dx*p.xy,v.dy*p.xy);\n"
+    } else {
+        code += "    let tile = textureSampleGrad(grainMaps,repeatUV,v.uv*p.xy,i32(p.z),v.dx*p.xy,v.dy*p.xy);\n"
+    }
     code += "    let f = clamp((tile*255.-128.)/127.,vec4f(-1),vec4f(1))*p.w;\n"
     code += "    // The dual basis also handles a mirrored or stretched chart.\n"
     code += "    let u = cross(dy,n)*a.x+cross(n,dx)*b.x;\n"
@@ -2331,7 +2437,11 @@ func grainShader(s: browser.Value) -> str {
         code += "    if (layer!=0) \x7b\n"
         code += "        // Project the covariance through the same dual basis as the\n"
         code += "        // resolved bump. Shear needs the signed cross term.\n"
-        code += "        let stats = textureSampleGrad(grainMaps,repeatUV,v.uv*p.xy,layer,v.dx*p.xy,v.dy*p.xy);\n"
+        if s.grainViews.length > 1 {
+            code += "        let stats = grainMapsAt(layer,v.uv*p.xy,v.dx*p.xy,v.dy*p.xy);\n"
+        } else {
+            code += "        let stats = textureSampleGrad(grainMaps,repeatUV,v.uv*p.xy,layer,v.dx*p.xy,v.dy*p.xy);\n"
+        }
         code += "        let sigma = stats.rg*p.w*inv;\n"
         code += "        let x = u*sigma.x; let y = w*sigma.y;\n"
         code += "        let trace = dot(x,x)+dot(y,y)+2.*dot(x,y)*(stats.b-stats.a);\n"
@@ -4790,7 +4900,7 @@ func probePipelines(s: browser.Value, module: browser.Value, streams: browser.Va
             inputs.push(buf(22, s.openPBR))
         }
         if s.decals {
-            inputs.push(entry(36, s.decalMap))
+            tileInputs(inputs, s.decalViews)
         }
         if s.uvOrigins {
             inputs.push(buf(37, s.uvOrigins))

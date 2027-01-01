@@ -473,6 +473,9 @@ func decalViews(device: browser.Value) {
     card.surface = [1, 1, 1, 3]
     c.meshes = [panel(0, -2, 2, 0), card]
     label.layer = 1
+    // The reflected badge lives in the second array. The first one
+    // covers the metal with a transparent film.
+    c.decals = [browser.Object.{ layer: 0, pixels: browser.New(env.Uint8Array, 64) }, label]
     c.probe = browser.Object.{ side: 32, center: [0, 0, 0], min: [-4, -4, -4], max: [4, 4, 4], intensity: 1, dynamic: true }
     let seen = browser.Await(drawOnce(s))
     expect(seen[512] > 190 && seen[514] < 10, "Probe missed decal pigment")
@@ -1177,6 +1180,121 @@ func layerLine(s: browser.Value, opts: browser.Value) {
     let line = browser.Await(readLine(s))
     scene3d.destroyScene3D(r)
     return line
+}
+
+// A small badge, a large paint chart and repeated copies use separate
+// arrays. Changing the order of their descriptions must not change the
+// selected pigment or the filtered highlight.
+func mixedTiles(device: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    let s = fixture(device)
+    let c = s.config
+    let inks = []
+    let slopes = []
+    c.layers = 5
+    c.mipmaps = true
+    c.pixels = browser.New(env.Uint8Array, 20)
+    c.materials = browser.New(env.Uint8Array, 20)
+    c.meshes = []
+    c.environment = browser.Object.{ sky: [0, 0, 0], ground: [0, 0, 0], sun: [1, 1, 1], sunRadius: 0 }
+    s.frame.set([0, 0, 1, 0.06], 48)
+    let colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]]
+    for layer in 0..5 {
+        let item = panel(-1.6 + 0.8 * layer, -2, 0.4, 0)
+        item.surface = [layer, 1, 1, 1]
+        c.meshes.push(item)
+        c.pixels.set([255, 255, 255, 255], 4 * layer)
+        c.materials.set([128, 128, 82, 255], 4 * layer)
+        let side = [3, 7, 4, 7, 7][layer]
+        let bytes = browser.New(env.Uint8Array, 4 * side * side)
+        let data = browser.New(env.Uint8ClampedArray, 4 * side * side)
+        if layer == 4 {
+            inks.push(browser.Object.{ layer: layer, pixels: inks[1].pixels })
+            slopes.push(browser.Object.{ layer: layer, surface: slopes[1].surface, repeat: [512, 512], filterRelief: true })
+            continue
+        }
+        for i in 0..(side * side) {
+            bytes.set(colors[layer], 4 * i)
+            data.set([128, 128, 128 + 5 * (i % side) - 14, 128 + 5 * m.floor(i / side) - 14], 4 * i)
+        }
+        inks.push(browser.Object.{ layer: layer, pixels: bytes })
+        slopes.push(browser.Object.{ layer: layer, surface: data, repeat: [512, 512], filterRelief: true })
+    }
+    c.decals = inks
+    c.grains = slopes
+    // Stay below the shoulder where the film curve mixes bright colors toward white.
+    let opts = browser.Object.{ lights: [], aperture: 0, samples: 1, bounces: 0, sky: [0, 0, 0], exposure: -2, denoise: 0, bloom: 0, vignette: 0, grain: 0 }
+    let r = open(s)
+    let first = browser.Await(scan(s, r))
+    let slice = |rows: browser.Value, layer: f64, column: f64| rows.find(|p: browser.Value| p[0] == layer)[column]
+    let dims = [r.decalViews.length, r.grainViews.length, slice(r.grains, 1, 3), slice(r.grains, 4, 3)]
+    expect(dims[0] == 3 && dims[1] == 3 && dims[2] == dims[3], "A repeated tile took another slice")
+    let stats = r.relief
+    expect(slice(stats, 1, 1) == slice(stats, 4, 1) && slice(stats, 1, 1) != slice(stats, 3, 1), "Wrong relief slice at a shared size")
+    scene3d.destroyScene3D(r)
+    let traced = browser.Await(layerLine(s, opts))
+    let samples = []
+    for i in 0..5 {
+        let channel = [0, 1, 2, 0, 1][i]
+        let ix = 4 * (25 + 51 * i)
+        samples.push([first[ix + channel], traced[ix + channel]])
+        for k in 0..3 {
+            let src = if i == 4 {
+                1
+            } else {
+                i
+            }
+            if colors[src][k] {
+                expect(first[ix + k] > 92 && traced[ix + k] > 92, "Missed a painted layer")
+            } else {
+                expect(first[ix + k] < 10 && traced[ix + k] < 10, "A color crossed tile sizes")
+            }
+        }
+    }
+    inks.reverse()
+    slopes.reverse()
+    let reversed = browser.Await(drawOnce(s))
+    let other = browser.Await(layerLine(s, opts))
+    var worst = 0
+    for k in 0..1024 {
+        worst = m.max(worst, m.abs(reversed[k] - first[k]), m.abs(traced[k] - other[k]))
+    }
+    expect(worst <= 1, "Tile order changed the image")
+    c.meshes = [panel(0, -2, 2, 0)]
+    c.meshes[0].surface = [1, 1, 1, 0]
+    c.decals = []
+    let shiny = browser.Await(drawOnce(s))
+    c.grains = [slopes[3]]
+    let single = browser.Await(drawOnce(s))
+    slopes[3].filterRelief = false
+    let flat = browser.Await(drawOnce(s))
+    expect(m.abs(shiny[512] - single[512]) <= 1 && flat[512] > shiny[512] + 5, "Lost a filtered highlight across sizes")
+    // Exceed the combined limit without exceeding either individual
+    // array budget. Inactive maps must not take a binding.
+    let limit = device.limits.maxSampledTexturesPerShaderStage
+    let count = m.ceil(limit / 2)
+    c.materials = browser.New(env.Uint8Array, 4 * count)
+    c.pixels = browser.New(env.Uint8Array, 4 * count)
+    c.layers = count
+    c.grains = []
+    for i in 0..count {
+        let size = i + 1
+        let a = browser.New(env.Uint8Array, 4 * size * size)
+        c.decals.push(browser.Object.{ layer: i, pixels: a })
+        c.grains.push(browser.Object.{ layer: i, surface: a })
+    }
+    let rejected = browser.Try(|unused: browser.Value| {
+        scene3d.destroyScene3D(open(s))
+        return false
+    }, |err: browser.Value| err.message.includes("too many texture sizes"))
+    expect(rejected, "Exceeded the texture binding limit")
+    for grain in c.grains {
+        grain.strength = 0
+    }
+    scene3d.destroyScene3D(open(s))
+    s.image.destroy()
+    return browser.Object.{ arrays: dims, rejected: rejected, colors: samples, difference: worst, highlight: [shiny[512], single[512], flat[512]] }
 }
 
 func traceLayers(device: browser.Value) {
@@ -3283,6 +3401,7 @@ func run() {
     report.background = browser.Await(backdrop(s))
     report.guided = browser.Await(guidedLight(device))
     report.paneLight = browser.Await(paneLight(device))
+    report.mixedTiles = browser.Await(mixedTiles(device))
     report.stillBands = browser.Await(stillBands(device))
     report.strata = browser.Await(strata(device))
     report.tracedFinish = browser.Await(tracedFinish(device))
