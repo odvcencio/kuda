@@ -140,6 +140,12 @@ func ivNegInf32() -> f32 {
 }
 
 func ivMin64(a: f64, b: f64) -> f64 {
+    if a != a {
+        return a
+    }
+    if b != b {
+        return b
+    }
     if a < b {
         return a
     }
@@ -147,6 +153,12 @@ func ivMin64(a: f64, b: f64) -> f64 {
 }
 
 func ivMax64(a: f64, b: f64) -> f64 {
+    if a != a {
+        return a
+    }
+    if b != b {
+        return b
+    }
     if a > b {
         return a
     }
@@ -154,6 +166,12 @@ func ivMax64(a: f64, b: f64) -> f64 {
 }
 
 func ivMin32(a: f32, b: f32) -> f32 {
+    if a != a {
+        return a
+    }
+    if b != b {
+        return b
+    }
     if a < b {
         return a
     }
@@ -161,6 +179,12 @@ func ivMin32(a: f32, b: f32) -> f32 {
 }
 
 func ivMax32(a: f32, b: f32) -> f32 {
+    if a != a {
+        return a
+    }
+    if b != b {
+        return b
+    }
     if a > b {
         return a
     }
@@ -846,6 +870,555 @@ func IvIntersect(a: Interval64, b: Interval64) -> Interval64 {
         return IvEmpty()
     }
     return Interval64.{ lo: lo, hi: hi }
+}
+
+// ---------------------------------------------------------------------------
+// Outward-rounded transcendental operations (Interval64)
+//
+// Range reductions use 159-bit (triple-double) certified IEEE-754 brackets for
+// ln(2) and pi/2 so all intermediate rounding is enclosed strictly by Interval64
+// arithmetic + provable Lagrange remainder bounds across amd64/arm64/wasm32.
+// ---------------------------------------------------------------------------
+const (
+    ivLn2P0Bits: u64 = 0x3fe62e42fefa39efu64
+    ivLn2P1Bits: u64 = 0x3c7abc9e3b39803fu64
+    ivLn2P2LoBits: u64 = 0x3907b57a079a1933u64
+    ivLn2P2HiBits: u64 = 0x3907b57a079a1934u64
+    ivPiHalfP0Bits: u64 = 0x3ff921fb54442d18u64
+    ivPiHalfP1Bits: u64 = 0x3c91a62633145c07u64
+    ivPiHalfP2LoBits: u64 = 0xb91f1976b7ed8fbcu64
+    ivPiHalfP2HiBits: u64 = 0xb91f1976b7ed8fbbu64
+    ivPiLoBits: u64 = 0x400921fb54442d18u64
+    ivSqrtHalfHi: f64 = 0.7071067811865476
+    ivExpOverflow: f64 = 709.7827128933841
+    ivExpUnderflow: f64 = -745.1332191019412
+    ivTrigMaxArg: f64 = 1.0e9
+)
+
+func ivRoundToI64(x: f64) -> i64 {
+    if x >= 0.0 {
+        return (x + 0.5) as i64
+    }
+    return (x - 0.5) as i64
+}
+
+func ivScale2Point(x: f64, k: i64) -> Interval64 {
+    if x == 0.0 || !ivIsFinite64(x) || k == 0 {
+        return IvPoint(x)
+    }
+    let d = ivDecompose64(x)
+    let te = d.exp + k
+    let maxFin = math.f64_from_bits(ivF64MaxBits)
+    let minSub = math.f64_from_bits(ivF64MinSubBits)
+    if te > 1024 {
+        if x > 0.0 {
+            return Interval64.{ lo: maxFin, hi: ivPosInf64() }
+        }
+        return Interval64.{ lo: ivNegInf64(), hi: -maxFin }
+    }
+    if te >= -1021 {
+        let v = ivLdexp64(d.frac, te)
+        if !ivIsFinite64(v) {
+            if x > 0.0 {
+                return Interval64.{ lo: maxFin, hi: ivPosInf64() }
+            }
+            return Interval64.{ lo: ivNegInf64(), hi: -maxFin }
+        }
+        return IvPoint(v)
+    }
+    if te <= -1075 {
+        if x > 0.0 {
+            return Interval64.{ lo: 0.0, hi: minSub }
+        }
+        return Interval64.{ lo: -minSub, hi: 0.0 }
+    }
+    // Subnormal range (-1074 <= te <= -1022): round outward by 1 subnormal ULP.
+    let p = ivLdexp64(d.frac, te)
+    if p == 0.0 {
+        if x > 0.0 {
+            return Interval64.{ lo: 0.0, hi: minSub }
+        }
+        return Interval64.{ lo: -minSub, hi: 0.0 }
+    }
+    return Interval64.{ lo: NextDownF64(p), hi: NextUpF64(p) }
+}
+
+func ivScale2Iv(a: Interval64, k: i64) -> Interval64 {
+    guard !IvIsEmpty(a) else {
+        return IvEmpty()
+    }
+    if k == 0 {
+        return a
+    }
+    let lo = ivScale2Point(a.lo, k).lo
+    let hi = ivScale2Point(a.hi, k).hi
+    return Interval64.{ lo: lo, hi: hi }
+}
+
+func ivSubExactProd(a: Interval64, k: f64, p: f64) -> Interval64 {
+    if k == 0.0 || p == 0.0 {
+        return a
+    }
+    let prod = k * p
+    if ivTwoProdExact(k, p, prod) {
+        let t = TwoProd64(k, p)
+        return IvSub(IvSub(a, IvPoint(t.hi)), IvPoint(t.err))
+    }
+    return IvSub(a, IvMul(IvPoint(k), IvPoint(p)))
+}
+
+func ivAbsMax64(a: Interval64) -> f64 {
+    return ivMax64(ivAbs64(a.lo), ivAbs64(a.hi))
+}
+
+func ivPowUpU32(x: f64, n: u32) -> f64 {
+    var acc = 1.0
+    var base = x
+    var e = n
+    while e > 0 {
+        if (e & 1u32) != 0 {
+            acc = MulUpF64(acc, base)
+        }
+        e >>= 1u32
+        if e > 0 {
+            base = MulUpF64(base, base)
+        }
+    }
+    return acc
+}
+
+func ivExpPoint(x: f64) -> Interval64 {
+    if x == 0.0 {
+        return IvPoint(1.0)
+    }
+    if x == ivNegInf64() {
+        return IvPoint(0.0)
+    }
+    if x == ivPosInf64() {
+        return IvPoint(ivPosInf64())
+    }
+    let maxFin = math.f64_from_bits(ivF64MaxBits)
+    let minSub = math.f64_from_bits(ivF64MinSubBits)
+    if x > ivExpOverflow {
+        return Interval64.{ lo: maxFin, hi: ivPosInf64() }
+    }
+    if x < ivExpUnderflow {
+        return Interval64.{ lo: 0.0, hi: minSub }
+    }
+    let ln2P0 = math.f64_from_bits(ivLn2P0Bits)
+    let ln2P1 = math.f64_from_bits(ivLn2P1Bits)
+    let ln2P2 = Interval64.{ lo: math.f64_from_bits(ivLn2P2LoBits), hi: math.f64_from_bits(ivLn2P2HiBits) }
+    let k = ivRoundToI64(x / ln2P0)
+    let kf = k as f64
+    let t1 = ivSubExactProd(IvPoint(x), kf, ln2P0)
+    let t2 = ivSubExactProd(t1, kf, ln2P1)
+    let r = IvSub(t2, IvMul(IvPoint(kf), ln2P2))
+    let rAbs = ivAbsMax64(r)
+    guard rAbs <= 0.5 else {
+        return Interval64.{ lo: 0.0, hi: ivPosInf64() }
+    }
+    // Horner evaluation of sum_{j=0}^{18} r^j / j!
+    var acc = IvPoint(1.0)
+    var j: i32 = 18
+    while j >= 1 {
+        acc = IvAdd(IvPoint(1.0), IvDiv(IvMul(r, acc), IvPoint(j as f64)))
+        j -= 1
+    }
+    // Remainder: sum_{j=19}^{\infty} |r|^j / j! <= 2 * |r|^19 / 19! (19! = 121645100408832000).
+    let rem = DivUpF64(MulUpF64(2.0, ivPowUpU32(rAbs, 19)), 121645100408832000.0)
+    var er = IvAdd(acc, IvRange(-rem, rem))
+    if er.lo < 0.0 {
+        er.lo = 0.0
+    }
+    return ivScale2Iv(er, k)
+}
+
+func IvExp(a: Interval64) -> Interval64 {
+    guard !IvIsEmpty(a) else {
+        return IvEmpty()
+    }
+    let lo = ivExpPoint(a.lo).lo
+    let hi = ivExpPoint(a.hi).hi
+    return Interval64.{ lo: lo, hi: hi }
+}
+
+func ivLogPoint(x: f64) -> Interval64 {
+    if x == 1.0 {
+        return IvPoint(0.0)
+    }
+    if x == 0.0 {
+        return Interval64.{ lo: ivNegInf64(), hi: ivNegInf64() }
+    }
+    if x == ivPosInf64() {
+        return IvPoint(ivPosInf64())
+    }
+    let d = ivDecompose64(x)
+    var f = d.frac
+    var e = d.exp
+    if f < ivSqrtHalfHi {
+        f *= 2.0
+        e -= 1
+    }
+    let one = IvPoint(1.0)
+    let t = IvDiv(IvSub(IvPoint(f), one), IvAdd(IvPoint(f), one))
+    let tAbs = ivAbsMax64(t)
+    guard tAbs <= 0.2 else {
+        return IvEntire()
+    }
+    let t2 = IvSqr(t)
+    var acc = IvDiv(one, IvPoint(25.0))
+    var j: i32 = 11
+    while j >= 0 {
+        acc = IvAdd(IvDiv(one, IvPoint((2 * j + 1) as f64)), IvMul(t2, acc))
+        j -= 1
+    }
+    // Remainder: 2 * |t|^27 / (27 * (1 - t^2)) <= 2 * |t|^27 / 25.0 (since 27 * 0.96 = 25.92 > 25).
+    let rem = DivUpF64(MulUpF64(2.0, ivPowUpU32(tAbs, 27)), 25.0)
+    let lnf = IvAdd(IvMul(IvMul(IvPoint(2.0), t), acc), IvRange(-rem, rem))
+    if e == 0 {
+        return lnf
+    }
+    let ln2P0 = math.f64_from_bits(ivLn2P0Bits)
+    let ln2P1 = math.f64_from_bits(ivLn2P1Bits)
+    let ln2P2 = Interval64.{ lo: math.f64_from_bits(ivLn2P2LoBits), hi: math.f64_from_bits(ivLn2P2HiBits) }
+    let ef = IvPoint(e as f64)
+    let eLn2 = IvAdd(IvAdd(IvMul(ef, IvPoint(ln2P0)), IvMul(ef, IvPoint(ln2P1))), IvMul(ef, ln2P2))
+    return IvAdd(lnf, eLn2)
+}
+
+func IvLog(a: Interval64) -> Interval64 {
+    guard !IvIsEmpty(a) && a.hi >= 0.0 else {
+        return IvEmpty()
+    }
+    if a.hi == 0.0 {
+        return Interval64.{ lo: ivNegInf64(), hi: ivNegInf64() }
+    }
+    let lo = if a.lo <= 0.0 {
+        ivNegInf64()
+    } else {
+        ivLogPoint(a.lo).lo
+    }
+    let hi = ivLogPoint(a.hi).hi
+    return Interval64.{ lo: lo, hi: hi }
+}
+
+func ivSinReduced(r: Interval64) -> Interval64 {
+    if r.lo == 0.0 && r.hi == 0.0 {
+        return IvPoint(0.0)
+    }
+    let rAbs = ivAbsMax64(r)
+    let r2 = IvSqr(r)
+    var acc = IvPoint(1.0)
+    var j: i32 = 9
+    while j >= 1 {
+        let denom = ((2 * j) * (2 * j + 1)) as f64
+        acc = IvSub(IvPoint(1.0), IvDiv(IvMul(r2, acc), IvPoint(denom)))
+        j -= 1
+    }
+    // Remainder: |r|^21 / 21! (21! = 51090942171709440000).
+    let rem = DivUpF64(ivPowUpU32(rAbs, 21), 51090942171709440000.0)
+    let out = IvAdd(IvMul(r, acc), IvRange(-rem, rem))
+    return Interval64.{ lo: ivMax64(-1.0, out.lo), hi: ivMin64(1.0, out.hi) }
+}
+
+func ivCosReduced(r: Interval64) -> Interval64 {
+    if r.lo == 0.0 && r.hi == 0.0 {
+        return IvPoint(1.0)
+    }
+    let rAbs = ivAbsMax64(r)
+    let r2 = IvSqr(r)
+    var acc = IvPoint(1.0)
+    var j: i32 = 9
+    while j >= 1 {
+        let denom = ((2 * j - 1) * (2 * j)) as f64
+        acc = IvSub(IvPoint(1.0), IvDiv(IvMul(r2, acc), IvPoint(denom)))
+        j -= 1
+    }
+    // Remainder: |r|^20 / 20! (20! = 2432902008176640000).
+    let rem = DivUpF64(ivPowUpU32(rAbs, 20), 2432902008176640000.0)
+    let out = IvAdd(acc, IvRange(-rem, rem))
+    return Interval64.{ lo: ivMax64(-1.0, out.lo), hi: ivMin64(1.0, out.hi) }
+}
+
+struct ivQuadRed {
+    ok: bool,
+    q: i64,
+    r: Interval64,
+}
+
+func ivReducePiHalf(x: f64) -> ivQuadRed {
+    if x == 0.0 {
+        return ivQuadRed.{ ok: true, q: 0, r: IvPoint(0.0) }
+    }
+    let p0 = math.f64_from_bits(ivPiHalfP0Bits)
+    let p1 = math.f64_from_bits(ivPiHalfP1Bits)
+    let p2 = Interval64.{ lo: math.f64_from_bits(ivPiHalfP2LoBits), hi: math.f64_from_bits(ivPiHalfP2HiBits) }
+    let q = ivRoundToI64(x / p0)
+    let qf = q as f64
+    let t1 = ivSubExactProd(IvPoint(x), qf, p0)
+    let t2 = ivSubExactProd(t1, qf, p1)
+    let r = IvSub(t2, IvMul(IvPoint(qf), p2))
+    if ivAbs64(r.lo) > 0.8 || ivAbs64(r.hi) > 0.8 {
+        return ivQuadRed.{ ok: false, q: 0, r: IvEntire() }
+    }
+    return ivQuadRed.{ ok: true, q: q, r: r }
+}
+
+func ivQuadMod4(q: i64) -> i64 {
+    return ((q % 4) + 4) % 4
+}
+
+func ivEvalQuad(q: i64, r: Interval64, wantCos: bool) -> Interval64 {
+    let m = ivQuadMod4(q)
+    if wantCos {
+        if m == 0 {
+            return ivCosReduced(r)
+        }
+        if m == 1 {
+            return IvNeg(ivSinReduced(r))
+        }
+        if m == 2 {
+            return IvNeg(ivCosReduced(r))
+        }
+        return ivSinReduced(r)
+    }
+    if m == 0 {
+        return ivSinReduced(r)
+    }
+    if m == 1 {
+        return ivCosReduced(r)
+    }
+    if m == 2 {
+        return IvNeg(ivSinReduced(r))
+    }
+    return IvNeg(ivCosReduced(r))
+}
+
+func ivTrigInterval(a: Interval64, wantCos: bool) -> Interval64 {
+    guard !IvIsEmpty(a) else {
+        return IvEmpty()
+    }
+    let unit = Interval64.{ lo: -1.0, hi: 1.0 }
+    if !IvIsFinite(a) {
+        return unit
+    }
+    if ivAbs64(a.lo) > ivTrigMaxArg || ivAbs64(a.hi) > ivTrigMaxArg {
+        return unit
+    }
+    let twoPiLo = 2.0 * math.f64_from_bits(ivPiLoBits)
+    if IvWidth(a) >= twoPiLo {
+        return unit
+    }
+    let red0 = ivReducePiHalf(a.lo)
+    guard red0.ok else {
+        return unit
+    }
+    let v0 = ivEvalQuad(red0.q, red0.r, wantCos)
+    if a.lo == a.hi {
+        return v0
+    }
+    let red1 = ivReducePiHalf(a.hi)
+    guard red1.ok else {
+        return unit
+    }
+    if red1.q - red0.q >= 4 {
+        return unit
+    }
+    let v1 = ivEvalQuad(red1.q, red1.r, wantCos)
+    var out = IvHull(v0, v1)
+    var q = red0.q
+    while q <= red1.q {
+        let mayContain = (q > red0.q || red0.r.lo <= 0.0) && (q < red1.q || red1.r.hi >= 0.0)
+        if mayContain {
+            let m = ivQuadMod4(q)
+            if wantCos {
+                if m == 0 {
+                    out.hi = 1.0
+                } else if m == 2 {
+                    out.lo = -1.0
+                }
+            } else {
+                if m == 1 {
+                    out.hi = 1.0
+                } else if m == 3 {
+                    out.lo = -1.0
+                }
+            }
+        }
+        q += 1
+    }
+    return Interval64.{ lo: ivMax64(-1.0, out.lo), hi: ivMin64(1.0, out.hi) }
+}
+
+func IvSin(a: Interval64) -> Interval64 {
+    return ivTrigInterval(a, false)
+}
+
+func IvCos(a: Interval64) -> Interval64 {
+    return ivTrigInterval(a, true)
+}
+
+func ivPowPosU64(x: f64, n: u64) -> Interval64 {
+    var base = IvPoint(x)
+    var acc = IvPoint(1.0)
+    var e = n
+    while e > 0 {
+        if (e & 1u64) != 0 {
+            acc = IvMul(acc, base)
+        }
+        e >>= 1u64
+        if e > 0 {
+            base = IvSqr(base)
+        }
+    }
+    // For large exact integer exponents, exp(n * log(x)) avoids the O(n)
+    // squaring width amplification while intersection preserves exactness for
+    // powers of two and small integers.
+    if n > 64u64 && n <= 9007199254740992u64 && x > 0.0 && ivIsFinite64(x) {
+        let viaLog = IvExp(IvMul(IvPoint(n as f64), ivLogPoint(x)))
+        let inter = IvIntersect(acc, viaLog)
+        if !IvIsEmpty(inter) {
+            return inter
+        }
+    }
+    return acc
+}
+
+func IvPowInt(a: Interval64, n: i64) -> Interval64 {
+    guard !IvIsEmpty(a) else {
+        return IvEmpty()
+    }
+    if n == 0 {
+        return IvPoint(1.0)
+    }
+    let neg = n < 0
+    let absN: u64 = if neg {
+        0u64 - (n as u64)
+    } else {
+        n as u64
+    }
+    let even = (absN & 1u64) == 0
+    var p: Interval64
+    if even {
+        if a.lo <= 0.0 && a.hi >= 0.0 {
+            let m = ivMax64(-a.lo, a.hi)
+            p = Interval64.{ lo: 0.0, hi: ivPowPosU64(m, absN).hi }
+        } else if a.lo >= 0.0 {
+            p = Interval64.{ lo: ivPowPosU64(a.lo, absN).lo, hi: ivPowPosU64(a.hi, absN).hi }
+        } else {
+            p = Interval64.{ lo: ivPowPosU64(-a.hi, absN).lo, hi: ivPowPosU64(-a.lo, absN).hi }
+        }
+    } else {
+        p = Interval64.{ lo: ivPowPosU64(a.lo, absN).lo, hi: ivPowPosU64(a.hi, absN).hi }
+    }
+    if neg {
+        return IvDiv(IvPoint(1.0), p)
+    }
+    return p
+}
+
+func ivPowEvenHuge(a: Interval64, bVal: f64) -> Interval64 {
+    let absA = IvAbs(a)
+    if bVal > 0.0 {
+        if absA.lo == 0.0 && absA.hi == 0.0 {
+            return IvPoint(0.0)
+        }
+        if absA.lo == 0.0 {
+            let hi = IvExp(IvMul(IvPoint(bVal), ivLogPoint(absA.hi))).hi
+            return Interval64.{ lo: 0.0, hi: hi }
+        }
+        return IvExp(IvMul(IvPoint(bVal), IvLog(absA)))
+    }
+    if absA.lo == 0.0 && absA.hi == 0.0 {
+        return Interval64.{ lo: 0.0, hi: ivPosInf64() }
+    }
+    if absA.lo == 0.0 {
+        let lo = IvExp(IvMul(IvPoint(bVal), ivLogPoint(absA.hi))).lo
+        return Interval64.{ lo: lo, hi: ivPosInf64() }
+    }
+    return IvExp(IvMul(IvPoint(bVal), IvLog(absA)))
+}
+
+func ivPowPosBase(a: Interval64, b: Interval64) -> Interval64 {
+    if a.lo == 0.0 {
+        if a.hi == 0.0 {
+            if b.lo > 0.0 {
+                return IvPoint(0.0)
+            }
+            if b.lo == 0.0 && b.hi == 0.0 {
+                return IvPoint(1.0)
+            }
+            return Interval64.{ lo: 0.0, hi: ivPosInf64() }
+        }
+        if b.lo > 0.0 {
+            let hi = IvExp(IvMul(b, ivLogPoint(a.hi))).hi
+            return Interval64.{ lo: 0.0, hi: hi }
+        }
+        if b.hi < 0.0 {
+            let lo = IvExp(IvMul(b, ivLogPoint(a.hi))).lo
+            return Interval64.{ lo: lo, hi: ivPosInf64() }
+        }
+        return Interval64.{ lo: 0.0, hi: ivPosInf64() }
+    }
+    return IvExp(IvMul(b, IvLog(a)))
+}
+
+func ivPowInfExpMag(ax: f64, posInfExp: bool) -> f64 {
+    if ax == 1.0 {
+        return 1.0
+    }
+    if (ax > 1.0) == posInfExp {
+        return ivPosInf64()
+    }
+    return 0.0
+}
+
+func ivPowInfExp(a: Interval64, posInfExp: bool) -> Interval64 {
+    let absA = IvAbs(a)
+    let v0 = ivPowInfExpMag(absA.lo, posInfExp)
+    let v1 = ivPowInfExpMag(absA.hi, posInfExp)
+    return Interval64.{ lo: ivMin64(v0, v1), hi: ivMax64(v0, v1) }
+}
+
+func IvPow(a: Interval64, b: Interval64) -> Interval64 {
+    guard !IvIsEmpty(a) && !IvIsEmpty(b) else {
+        return IvEmpty()
+    }
+    if b.lo == b.hi {
+        if !ivIsFinite64(b.lo) {
+            return ivPowInfExp(a, b.lo > 0.0)
+        }
+        if ivAbs64(b.lo) <= 9007199254740992.0 {
+            let bi = b.lo as i64
+            if (bi as f64) == b.lo {
+                return IvPowInt(a, bi)
+            }
+        } else {
+            // Every finite binary64 value with |b| > 2^53 is an exact even integer.
+            return ivPowEvenHuge(a, b.lo)
+        }
+    }
+    if a.lo >= 0.0 {
+        return ivPowPosBase(a, b)
+    }
+    // Non-integer singleton binary64 exponents are dyadic with even denominator,
+    // so negative bases have no real values; clip mixed bases to [0, a.hi] to
+    // match IvSqrt domain-clipping semantics.
+    if b.lo == b.hi {
+        if a.hi < 0.0 {
+            return IvEmpty()
+        }
+        return ivPowPosBase(Interval64.{ lo: 0.0, hi: a.hi }, b)
+    }
+    // Non-singleton exponent interval may contain integers or odd-denominator
+    // rationals: bound real values over negative bases by [-|a|^b, +|a|^b].
+    if a.hi < 0.0 {
+        let mag = ivPowPosBase(IvAbs(a), b)
+        return Interval64.{ lo: -mag.hi, hi: mag.hi }
+    }
+    let pos = ivPowPosBase(Interval64.{ lo: 0.0, hi: a.hi }, b)
+    let negMag = ivPowPosBase(Interval64.{ lo: 0.0, hi: -a.lo }, b)
+    return IvHull(pos, Interval64.{ lo: -negMag.hi, hi: negMag.hi })
 }
 
 // ---------------------------------------------------------------------------
