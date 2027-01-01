@@ -1215,7 +1215,7 @@ func mapShader(r: browser.Value) -> str {
 
 @export("printShader")
 func printShader() -> str {
-    return printCode(false, false, 1, 0, false)
+    return printCode(false, false, 1, 0, false, false)
 }
 
 // The first camera ray supplies one guide for the entire exposure.
@@ -1467,7 +1467,66 @@ func wavePasses(t: browser.Value, enc: browser.Value) {
     }
 }
 
-func printCode(graded: bool, guided: bool, bands: f64, span: f64, wave: bool) -> str {
+func glowSetup(t: browser.Value, output: browser.Value) {
+    let d = t.device
+    let env = browser.Global()
+    let m = env.Math
+    let u = env.GPUTextureUsage
+    let sampler = d.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear" })
+    var levels = 1
+    var step = 2
+    while step < t.width / 64 && levels < 7 {
+        step *= 2
+        levels += 1
+    }
+    // Round up once so every decimation is exactly 2:1. The display
+    // samples in pixel coordinates, leaving padded edges outside the crop.
+    var w = m.ceil(t.width / step) * step / 2
+    var h = m.ceil(t.height / step) * step / 2
+    let image = d.createTexture(browser.Object.{ size: [w, h], mipLevelCount: levels, format: "rgba16float", usage: u.STORAGE_BINDING + u.TEXTURE_BINDING })
+    t.buffers.push(image)
+    t.halos = []
+    let linear = browser.Object.{ binding: 6, resource: sampler }
+    var previous = null
+    for i in 0..levels {
+        let view = image.createView(browser.Object.{ baseMipLevel: i, mipLevelCount: 1 })
+        let pipe = if i == 0 {
+            t.extract
+        } else {
+            t.shrink
+        }
+        let inputs = [browser.Object.{ binding: 7, resource: view }]
+        if i == 0 {
+            for entry in output {
+                // The guide at 2 is only read in the display pass.
+                // With wavelets, 2 holds the filtered light instead.
+                if entry.binding != 2 || t.wave {
+                    inputs.push(entry)
+                }
+            }
+        } else {
+            inputs.push(browser.Object.{ binding: 5, resource: previous }, linear)
+        }
+        let group = d.createBindGroup(browser.Object.{ layout: pipe.getBindGroupLayout(0), entries: inputs })
+        t.halos.push(browser.Object.{ pipe: pipe, group: group, x: m.ceil(w / 8), y: m.ceil(h / 8) })
+        previous = view
+        w /= 2
+        h /= 2
+    }
+    output.push(browser.Object.{ binding: 5, resource: image.createView() }, linear)
+}
+
+func spreadLight(t: browser.Value, enc: browser.Value) {
+    for layer in t.halos {
+        let pass = enc.beginComputePass()
+        pass.setPipeline(layer.pipe)
+        pass.setBindGroup(0, layer.group)
+        pass.dispatchWorkgroups(layer.x, layer.y)
+        pass.end()
+    }
+}
+
+func printCode(graded: bool, guided: bool, bands: f64, span: f64, wave: bool, glare: bool) -> str {
     var code = scene3d.displayShader()
     if graded {
         code += scene3d.lutShader()
@@ -1475,10 +1534,10 @@ func printCode(graded: bool, guided: bool, bands: f64, span: f64, wave: bool) ->
     if !wave {
         code += bandLookup(bands, span)
     }
-    return code + outputShader(graded, guided, wave)
+    return code + outputShader(graded, guided, wave, glare)
 }
 
-func outputShader(graded: bool, guided: bool, wave: bool) -> str {
+func outputShader(graded: bool, guided: bool, wave: bool, glare: bool) -> str {
     let open = browser.Global().String.fromCharCode(123)
     var code = if wave {
         filmUniform() + "@group(0) @binding(2) var clean:texture_2d<u32>;\n"
@@ -1518,19 +1577,113 @@ func outputShader(graded: bool, guided: bool, wave: bool) -> str {
         code += "    return sum/total;\n"
         code += "}\n"
     }
+    if glare {
+        code += "// Extract before downsampling so isolated highlights contribute even\n"
+        code += "// between texel centers. A group filters 16 square pixels plus a\n"
+        code += "// three-pixel border. Each source is read once per tile.\n"
+        code += "@group(0) @binding(5) var halo:texture_2d<f32>;\n"
+        code += "@group(0) @binding(6) var blend:sampler;\n"
+        code += "@group(0) @binding(7) var nextHalo:texture_storage_2d<rgba16float,write>;\n"
+        code += "var<workgroup> hotTile:array<vec3f,484>;\n"
+        code += "var<workgroup> hotRows:array<vec3f,176>;\n"
+        code += "const kernel=array<f32,8>(1,7,21,35,35,21,7,1);\n"
+        code += "@compute @workgroup_size(8,8)\n"
+        code += "fn extract(@builtin(global_invocation_id) id:vec3u,\n"
+        code += "           @builtin(local_invocation_index) lane:u32) \x7b\n"
+        code += "    let local=vec2u(lane%8u,lane/8u);\n"
+        code += "    let origin=vec2i(2u*(id.xy-local))-3;\n"
+        code += "    for(var k=lane;k<484u;k+=64u)\x7b\n"
+        code += "        let c=lookup(origin+vec2i(vec2u(k%22u,k/22u)));\n"
+        code += "        let hot=smoothstep(0.8,2.8,luminance(c));\n"
+        code += "        hotTile[k]=min(vec3f(65504.),c)*hot;\n"
+        code += "    }\n"
+        code += "    workgroupBarrier();\n"
+        code += "    for(var k=lane;k<176u;k+=64u)\x7b\n"
+        code += "        let first=22u*(k/8u)+2u*(k%8u);\n"
+        code += "        var sum=vec3f(0.);\n"
+        code += "        for(var i=0u;i<8u;i++)\x7bsum+=hotTile[first+i]*kernel[i];}\n"
+        code += "        hotRows[k]=sum/128.;\n"
+        code += "    }\n"
+        code += "    workgroupBarrier();\n"
+        code += "    if any(id.xy>=textureDimensions(nextHalo)) \x7b return; }\n"
+        code += "    let first=16u*local.y+local.x;\n"
+        code += "    var sum=vec3f(0.);\n"
+        code += "    for(var i=0u;i<8u;i++)\x7bsum+=hotRows[first+8u*i]*kernel[i];}\n"
+        code += "    textureStore(nextHalo,id.xy,vec4f(sum/128.,1.));\n"
+        code += "}\n"
+        code += "// Three bilinear taps per axis implement (1,5,10,10,5,1)/32.\n"
+        code += "// Each pass reads and writes disjoint mip views.\n"
+        code += "@compute @workgroup_size(8,8)\n"
+        code += "fn shrink(@builtin(global_invocation_id) id:vec3u) \x7b\n"
+        code += "    if any(id.xy>=textureDimensions(nextHalo)) \x7b return; }\n"
+        code += "    let step=1./vec2f(textureDimensions(halo));\n"
+        code += "    let p=(2.*vec2f(id.xy)+1.)*step;\n"
+        code += "    let a=(5./3.)*step;\n"
+        code += "    var result=vec4f(0.);\n"
+        code += "    for(var j=-1;j<=1;j++)\x7b\n"
+        code += "        let dy=p+vec2f(0.,f32(j)*a.y);\n"
+        code += "        let dx=vec2f(a.x,0.);\n"
+        code += "        let sides=textureSampleLevel(halo,blend,dy+dx,0.)+textureSampleLevel(halo,blend,dy-dx,0.);\n"
+        code += "        let row=3.*sides+10.*textureSampleLevel(halo,blend,dy,0.);\n"
+        code += "        result+=select(3.,10.,j==0)*row;\n"
+        code += "    }\n"
+        code += "    textureStore(nextHalo,id.xy,result/256.);\n"
+        code += "}\n"
+        code += "// Reconstruct one scale with a cubic B-spline. Combine adjacent\n"
+        code += "// weights into one bilinear tap so a subpixel shift moves smoothly.\n"
+        code += "fn haloSample(pos:vec2f,i:u32)->vec3f \x7b\n"
+        code += "    let step=1./vec2f(textureDimensions(halo,i));\n"
+        code += "    let p=pos-.5;\n"
+        code += "    let t=fract(p);\n"
+        code += "    let a=1.-t;\n"
+        code += "    let w0=a*a*a/6.;\n"
+        code += "    let w1=(4.-6.*t*t+3.*t*t*t)/6.;\n"
+        code += "    let w3=t*t*t/6.;\n"
+        code += "    let near=w0+w1;\n"
+        code += "    let far=1.-near;\n"
+        code += "    let lo=(floor(p)+.5-w0/near)*step;\n"
+        code += "    let hi=(floor(p)+1.5+w3/far)*step;\n"
+        code += "    let x=textureSampleLevel(halo,blend,lo,f32(i)).rgb;\n"
+        code += "    let y=textureSampleLevel(halo,blend,vec2f(hi.x,lo.y),f32(i)).rgb;\n"
+        code += "    let z=textureSampleLevel(halo,blend,vec2f(lo.x,hi.y),f32(i)).rgb;\n"
+        code += "    let w=textureSampleLevel(halo,blend,hi,f32(i)).rgb;\n"
+        code += "    return mix(mix(x,y,far.x),mix(z,w,far.x),far.y);\n"
+        code += "}\n"
+        code += "fn diffusion(pos:vec2f)->vec3f \x7b\n"
+        code += "    let limit=clamp(f32(look.size.x)/64.,2.,128.);\n"
+        code += "    var result=vec3f(0.);\n"
+        code += "    var total=0.;\n"
+        code += "    var scale=2.;\n"
+        code += "    for(var i=0u;i<textureNumLevels(halo);i++)\x7b\n"
+        code += "        let weight=min(1.,sqrt(scale/limit));\n"
+        code += "        result+=haloSample(pos/scale,i)*(weight-total);\n"
+        code += "        total=weight;\n"
+        code += "        scale*=2.;\n"
+        code += "    }\n"
+        code += "    return result;\n"
+        code += "}\n"
+    } else {
+        code += "// The standalone display shader has no intermediate textures.\n"
+        code += "fn diffusion(pos:vec2f)->vec3f \x7b\n"
+        code += "    var sum=vec3f(0.);\n"
+        code += "    var total=0.;\n"
+        code += "    for(var j=-3;j<=3;j++) \x7b\n"
+        code += "        for(var i=-3;i<=3;i++) \x7b\n"
+        code += "            let c=lookup(vec2i(pos)+vec2i(i,j));\n"
+        code += "            let w=exp(-.24*f32(i*i+j*j));\n"
+        code += "            sum+=c*(w*smoothstep(.8,2.8,luminance(c)));\n"
+        code += "            total+=w;\n"
+        code += "        }\n"
+        code += "    }\n"
+        code += "    return sum/total;\n"
+        code += "}\n"
+    }
     code += "@fragment fn fs(@builtin(position) pos:vec4f) -> @location(0) vec4f " + open + "\n"
     code += "    let p = vec2i(pos.xy);\n"
     code += "    let uv = pos.xy/vec2f(look.size);\n"
     code += "    var c = filter_light(p,lookup(p));\n"
     code += "    if (look.bloom>0.0) " + open + "\n"
-    code += "        var halo = vec3f(0);\n"
-    code += "        for (var i=0u;i<16u;i++) " + open + "\n"
-    code += "            let angle = f32(i)*2.399963;\n"
-    code += "            let r = 1.0+f32(i*i)*0.166*f32(look.size.x)/1920.0;\n"
-    code += "            let q = lookup(p+vec2i(r*vec2f(sin(angle),cos(angle))));\n"
-    code += "            halo += q*smoothstep(0.8,2.8,luminance(q));\n"
-    code += "        }\n"
-    code += "        c += halo*(look.bloom/16.0);\n"
+    code += "        c+=diffusion(pos.xy)*look.bloom;\n"
     code += "    }\n"
     code += "    let k = 1.0-look.vignette*smoothstep(0.04,0.68,dot(uv-0.5,uv-0.5));\n"
     if graded {
@@ -2083,6 +2236,9 @@ func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, pack
     }
     if t.wave {
         output = bindWave(t, output)
+    }
+    if t.glare {
+        glowSetup(t, output)
     }
     if t.graded {
         output.push(browser.Object.{ binding: 10, resource: r.film.lut }, browser.Object.{ binding: 11, resource: r.film.lutSampler })
@@ -2803,7 +2959,7 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
         compute.constants.stop_angle = t.rotation
         compute.constants.stop_width = t.squeeze
     }
-    let display = d.createShaderModule(browser.Object.{ code: printCode(t.graded, t.guided, t.bands, t.width * t.rows, t.wave) })
+    let display = d.createShaderModule(browser.Object.{ code: printCode(t.graded, t.guided, t.bands, t.width * t.rows, t.wave, t.glare) })
     let vertex = browser.Object.{ module: display, entryPoint: "vs" }
     let fragment = browser.Object.{ module: display, entryPoint: "fs", targets: [browser.Object.{ format: r.format }] }
     if t.guided {
@@ -2842,9 +2998,19 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
     if t.wave {
         jobs.push(d.createComputePipelineAsync(browser.Object.{ layout: "auto", compute: resolve }))
     }
+    let displayJobs = jobs.length
+    if t.glare {
+        for entry in ["extract", "shrink"] {
+            jobs.push(d.createComputePipelineAsync(browser.Object.{ layout: "auto", compute: browser.Object.{ module: display, entryPoint: entry } }))
+        }
+    }
     let pipes = browser.Await(env.Promise.all(jobs))
+    if t.glare {
+        t.extract = pipes[displayJobs]
+        t.shrink = pipes[displayJobs + 1]
+    }
     if t.wave {
-        t.resolve = pipes[pipes.length - 1]
+        t.resolve = pipes[displayJobs - 1]
     }
     if t.motion {
         t.animate = pipes[2]
@@ -2896,6 +3062,9 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
         if show && (!t.encode || i + 1 == t.samples) {
             if t.wave {
                 wavePasses(t, enc)
+            }
+            if t.glare {
+                spreadLight(t, enc)
             }
             printFrame(t, enc)
         }
@@ -2963,6 +3132,7 @@ func shoot(world: browser.Value, options: browser.Value, encode: browser.Value) 
     check(env.Array.isArray(t.panes), "Expected an array of thin glass panes")
     t.graded = !(!(r.film && r.film.lut))
     t.settings = printSettings(t, o)
+    t.glare = t.settings[4] > 0
     t.samples = integer(o.samples ?? 32, 1, 4096)
     t.bias = if (o.rayBias ?? null) == null {
         0

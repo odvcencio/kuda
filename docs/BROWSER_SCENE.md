@@ -778,6 +778,8 @@ browser.Await(render.capture(world, shot))
 
 The default `denoiser: "range"` compares colors alone. All three modes accept `denoise` from 0 to 1, with 0.05 by default. Set it to 0 for an unfiltered exposure. The guided filter needs eight additional GPU bytes per pixel. The wavelet filter needs 40 extra bytes per pixel including the guide, about 316 MiB at 3840 by 2160. One-sample captures use the range filter. A guide records one lens sample, so thin silhouettes and reflections can still blur. Use more samples or reduce `denoise` to retain more detail.
 
+For a softer glow around bright edges, set `bloom` on `capture` or `photo`. The default is 0.13. Values from 0 to 4 scale the glow before the display curve. The renderer spreads highlights over a series of half-resolution and smaller images, using about 22 MiB of extra GPU memory for a 3840 by 2160 still. Set `bloom: 0` to skip those passes and their storage. Bloom leaves the EXR unchanged. The standalone `render.printShader()` uses a compact 7 by 7 filter with the existing two bindings.
+
 ### Photograph moving parts
 
 Use `jointSamples` when a wheel, shutter or arm moves during an exposure. Draw the middle pose first. Pass the open and closed poses in the same joint order and units you use for `renderScene3D`.
