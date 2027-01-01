@@ -38,6 +38,7 @@ const (
     ByteLowerF: u8 = 102
     ByteLowerV: u8 = 118
     ByteLowerZ: u8 = 122
+    ByteTilde: u8 = 126
     ByteDel: u8 = 127
 )
 
@@ -257,7 +258,7 @@ func isSafeVersionChar(b: u8) -> bool {
     if b >= ByteLowerA && b <= ByteLowerZ {
         return true
     }
-    return b == ByteDot || b == ByteUnderscore || b == BytePlus || b == ByteDash
+    return b == ByteDot || b == BytePlus || b == ByteDash || b == ByteTilde
 }
 
 func normalizeVersion(raw: str) -> !str {
@@ -292,7 +293,7 @@ func normalizeVersion(raw: str) -> !str {
             prevDot = false
         }
     }
-    guard ver[ver.len - 1] != ByteDot else {
+    guard ver[ver.len - 1] != ByteDot && ver[ver.len - 1] != ByteDash else {
         fail ErrInvalid
     }
     return ver
@@ -321,21 +322,42 @@ func parseTwoDigits(s: str, off: usize) -> i32 {
     return ((s[off] - ByteZero) as i32) * 10 + ((s[off + 1] - ByteZero) as i32)
 }
 
+func isLeapYear(year: i32) -> bool {
+    return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+func daysInMonth(year: i32, month: i32) -> i32 {
+    return match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if isLeapYear(year) {
+                return 29
+            }
+            return 28
+        },
+        _ => 0,
+    }
+}
+
 func isValidDate(d: str) -> bool {
     guard d.len == 10 else {
         return false
     }
+    var year: i32
     for i in 0..4 {
         guard isDigit(d[i]) else {
             return false
         }
+        year = year * 10 + ((d[i] - ByteZero) as i32)
     }
-    guard d[4] == ByteDash && d[7] == ByteDash else {
+    guard year >= 1 && d[4] == ByteDash && d[7] == ByteDash else {
         return false
     }
     let month = parseTwoDigits(d, 5)
     let day = parseTwoDigits(d, 8)
-    return month >= 1 && month <= 12 && day >= 1 && day <= 31
+    let maxDay = daysInMonth(year, month)
+    return maxDay > 0 && day >= 1 && day <= maxDay
 }
 
 func isSafePathArg(p: str) -> bool {
@@ -978,9 +1000,10 @@ func renderWingetManifests(ver: str, releaseDate: str, sums: &ReleaseChecksums, 
     // 2. Installer manifest
     sbReset(&mut textBuf)
     sbPush(&mut textBuf, "# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json\n")?
-    sbPush(&mut textBuf, "# NOTE: WinGet 1.6 only extracts .zip archives natively, not .tar.gz.\n")?
-    sbPush(&mut textBuf, "# Repackage kuda-selfhost-windows-amd64\\bin\\kuda.exe as .zip and update\n")?
-    sbPush(&mut textBuf, "# InstallerUrl/InstallerSha256 before submitting to microsoft/winget-pkgs.\n")?
+    sbPush(&mut textBuf, "# DRAFT: WinGet 1.6 only extracts .zip archives natively, not .tar.gz.\n")?
+    sbPush(&mut textBuf, "# This manifest is not directly installable until kuda-selfhost-windows-amd64\n")?
+    sbPush(&mut textBuf, "# is published as a .zip containing kuda-selfhost-windows-amd64\\bin\\kuda.exe\n")?
+    sbPush(&mut textBuf, "# and InstallerUrl/InstallerSha256 are updated to that .zip asset.\n")?
     sbPush(&mut textBuf, "PackageIdentifier: M31Labs.Kuda\nPackageVersion: ")?
     sbPush(&mut textBuf, ver)?
     sbPush(&mut textBuf, "\nInstallerType: zip\nNestedInstallerType: portable\nNestedInstallerFiles:\n")?
@@ -1241,21 +1264,32 @@ func checkFileContains(path: str, needles: []str) -> !void uses /fs:ro, /io/stde
 func verifyNegativeInputs(binPath: str, tmpOut: str) -> !void uses /fs:rw, /io/stderr:wo {
     var badPathBuf: [4096]u8
     let badPath = joinPath(badPathBuf[..], tmpOut, "should-not-exist.deb")?
-    let r1 = writeDeb(binPath, "../evil", "amd64", badPath)
-    match r1 {
-        Result.Ok(_) => {
-            eprintln("package_dist: expected invalid version rejection")
-            fail ErrProto
-        },
-        _ => {},
+    var badVersions: [4]str = ["../evil", "0.25.0-", "0.25.0_rc1", "0.25.0..1"]
+    for bv in badVersions {
+        let r = writeDeb(binPath, bv, "amd64", badPath)
+        match r {
+            Result.Ok(_) => {
+                eprintln("package_dist: expected invalid version rejection for '{}'", bv)
+                fail ErrProto
+            },
+            _ => {},
+        }
     }
-    let r2 = writeDeb(binPath, "0.25.0", "mips;rm", badPath)
-    match r2 {
+    let rArch = writeDeb(binPath, "0.25.0", "mips;rm", badPath)
+    match rArch {
         Result.Ok(_) => {
             eprintln("package_dist: expected invalid arch rejection")
             fail ErrProto
         },
         _ => {},
+    }
+    guard !isValidDate("2027-02-29") && !isValidDate("2027-04-31") && !isValidDate("2027-13-01") else {
+        eprintln("package_dist: expected invalid date rejection")
+        fail ErrProto
+    }
+    guard isValidDate("2024-02-29") && isValidDate("2027-01-01") else {
+        eprintln("package_dist: expected valid date acceptance")
+        fail ErrProto
     }
     guard !fs.exists(badPath) else {
         fail ErrProto
@@ -1335,7 +1369,9 @@ func runVerify(binPath: str, tmpOut: str) -> !i32 uses /fs:rw, /proc:exec, /io/s
     renderHomebrewFormula(V0250Version, &sums, brewPath)?
     renderWingetManifests(V0250Version, V0250ReleaseDate, &sums, manifestsDir)?
     verifyEditorsAndManifests()?
-    println("PASS editor configs (vscode, zed, neovim, helix) and packaging manifests")
+    println("PASS editor config metadata (vscode, zed, neovim, helix) and packaging manifests")
+    println("NOTE: Zed extension.toml is metadata-only (no language_server_command WASM binary).")
+    println("NOTE: WinGet 1.6 manifest is a draft referencing the .tar.gz release asset; a .zip asset is required before direct WinGet install.")
     println("package_dist --verify: PASS")
     return 0
 }

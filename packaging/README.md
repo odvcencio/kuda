@@ -42,19 +42,26 @@ kuda version
 
 ### Homebrew
 
+Current Homebrew disables installing formulae directly from filesystem paths
+(`HOMEBREW_FORBID_PACKAGES_FROM_PATHS`). Publish `packaging/homebrew/kuda.rb` to
+a tap repository (for example, `odvcencio/homebrew-kuda`) and install from the
+tap:
+
 ```sh
-brew install --formula packaging/homebrew/kuda.rb
+brew tap odvcencio/kuda
+brew install odvcencio/kuda/kuda
 kuda version
 ```
 
-### WinGet
+### WinGet (Draft)
 
 The manifests in `packaging/winget/` follow WinGet schema `1.6.0` and record the
 exact `v0.25.0` Windows release URL and SHA-256. Because WinGet `1.6.0` only
-extracts `.zip` archives natively (not `.tar.gz`), submitting to
-`microsoft/winget-pkgs` requires publishing a `.zip` repackaging containing
-`kuda-selfhost-windows-amd64\bin\kuda.exe` and updating `InstallerUrl` and
-`InstallerSha256`.
+extracts `.zip` archives natively (not `.tar.gz`), these checked-in manifests
+are **not directly installable** via `winget install --manifest packaging/winget`.
+Before submitting to `microsoft/winget-pkgs`, publish a `.zip` repackaging
+containing `kuda-selfhost-windows-amd64\bin\kuda.exe` and update `InstallerUrl`
+and `InstallerSha256` to that `.zip` asset.
 
 ### Docker (`FROM scratch`)
 
@@ -67,5 +74,12 @@ docker build -f packaging/docker/Dockerfile.scratch -t kuda:0.25.0 kuda-selfhost
 docker run --rm kuda:0.25.0 version
 ```
 
-The image contains only `/usr/bin/kuda` (no shell, libc, or CA certificates) and
-runs as `65534:65534`.
+The image contains only `/usr/bin/kuda` (no shell, libc, `/tmp`, or CA
+certificates) and runs as `65534:65534`. Because `kuda run` writes temporary
+executables under `/tmp`, mount a writable (and executable) tmpfs when running
+programs inside the container:
+
+```sh
+docker run --rm --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+  -v "$PWD/examples:/src:ro" kuda:0.25.0 run /src/hello_cell.kd
+```
