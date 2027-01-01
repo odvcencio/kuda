@@ -64,7 +64,76 @@ func gpuCadence(record: browser.Value, totals: browser.Value, first: f64, count:
     record.gpuLongIntervals = longIntervals
 }
 
+// A browser callback fits between two 120 Hz draws on a 240 Hz
+// display. Take the median so a delayed startup callback can't select the
+// wrong path. At lower rates, render straight to the canvas.
+func spareRefresh(times: browser.Value) -> bool {
+    let m = browser.Global().Math
+    if times.length < 5 {
+        return false
+    }
+    times.sort(|a: browser.Value, b: browser.Value| a - b)
+    let period = times[m.floor(times.length / 2)]
+    return period > 0 && period <= 1000 / 230
+}
+
+// The browser can composite the last completed picture while the next
+// one renders. Both submissions use one queue. A copy always precedes
+// the next overwrite, so one full-resolution texture is enough.
+func liveSurface(device: browser.Value, context: browser.Value, canvas: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let size = [canvas.width, canvas.height]
+    let image = device.createTexture(browser.Object.{ size: size, format: "bgra8unorm", usage: env.GPUTextureUsage.RENDER_ATTACHMENT + env.GPUTextureUsage.COPY_SRC })
+    let src = browser.Object.{ texture: image }
+    let surface = browser.Object.{ image: image, drawing: false, ready: false, copies: 0 }
+    // Paused camera edits and portrait samples use the canvas directly.
+    surface.getCurrentTexture = || {
+        return if surface.drawing {
+            image
+        } else {
+            context.getCurrentTexture()
+        }
+    }
+    surface.show = || {
+        let enc = device.createCommandEncoder()
+        enc.copyTextureToTexture(src, browser.Object.{ texture: context.getCurrentTexture() }, size)
+        device.queue.submit([enc.finish()])
+        surface.ready = false
+        surface.copies += 1
+    }
+    return surface
+}
+
+// This window includes the interval across each camera cut. Preserve the
+// original order until every group of 120 intervals has been considered.
+func slowestWindow(intervals: browser.Value) -> browser.Value {
+    if intervals.length < 120 {
+        return null
+    }
+    var span = 0
+    var max = 0
+    var first = 0
+    for i in 0..intervals.length {
+        span += intervals[i]
+        if i >= 120 {
+            span -= intervals[i - 120]
+        }
+        if i >= 119 && span > max {
+            max = span
+            first = i - 119
+        }
+    }
+    return browser.Object.{ first: first, ms: max, fps: 120000 / max }
+}
+
 func checkCadence() {
+    check(!spareRefresh([8.33, 8.34, 4.16, 8.33, 8.33]) && !spareRefresh([10, 10, 10, 10, 10]), "no spare callback below 120 Hz")
+    check(!spareRefresh([6.9, 6.93, 6.94, 6.95, 6.9]) && spareRefresh([4.15, 4.16, 32, 4.17, 8.32]), "incorrect presentation clock")
+    let intervals = browser.New(browser.Global().Float64Array, 122).fill(8)
+    check(!slowestWindow(intervals.subarray(0, 119)), "partial frame window")
+    intervals[120] = 48
+    let window = slowestWindow(intervals)
+    check(window.fps == 120 && window.first == 1 && window.ms == 1000 && intervals[120] == 48, "lost stall across a window boundary")
     let totals = browser.Object.{ begin: [3000000, 11000000, 18000000, 39000000], end: [10000000, 16000000, 24000000, 41000000] }
     let whole = browser.Object.{  }
     let first = browser.Object.{  }
@@ -583,7 +652,14 @@ func submit(live: browser.Value, i: browser.Value) {
             let t = live.terrain
             renderer.renderScene3D(t.renderer, t.frame, t.pose, t.lights)
         } else {
+            if live.surface {
+                live.surface.drawing = true
+            }
             market.drawMarket(live.market)
+            if live.surface {
+                live.surface.drawing = false
+                live.surface.ready = true
+            }
         }
     } else if live.path {
         drawIndirect(live.path, live.buffer.subarray(0, n))
@@ -689,6 +765,13 @@ func run() {
         browser.Await(loadModule("./check.mjs", "Build the Dock 07 GPU checks first"))
         return browser.Await(env.dockChecks)
     }
+    let port = params.has("dock") || params.has("market")
+    let play = params.has("live") && port
+    if play && !params.has("clean") && params.has("story") {
+        // Load the title, subtitle glyphs and shaded backing before the
+        // first line of dialogue needs them on the compositor thread.
+        env.document.body.classList.add("live", "preparing")
+    }
     let paced = params.has("raf")
     let target = params.has("target") && !paced
     var n = 600
@@ -715,12 +798,26 @@ func run() {
     canvas.width = 2560
     canvas.height = 1440
     let options = browser.Object.{ device: device, format: "bgra8unorm", alphaMode: "opaque" }
-    if cutCheck {
+    var staged = false
+    if play && !params.has("direct") {
+        let periods = []
+        var then = 0
+        for i in 0..10 {
+            let now = browser.Await(browser.New(env.Promise, |resolve: browser.Value| env.requestAnimationFrame(resolve)))
+            if i > 0 {
+                periods.push(now - then)
+            }
+            then = now
+        }
+        staged = spareRefresh(periods)
+    }
+    if staged {
+        options.usage = env.GPUTextureUsage.RENDER_ATTACHMENT + env.GPUTextureUsage.COPY_DST
+    } else if cutCheck {
         options.usage = env.GPUTextureUsage.RENDER_ATTACHMENT + env.GPUTextureUsage.COPY_SRC
     }
     context.configure(options)
     let live = browser.Object.{ build: browser.Array(), copy: browser.Array(), replay: browser.Array(), cpu: browser.Array(), bytes: 0, measure: false }
-    let port = params.has("dock") || params.has("market")
     let terrain = params.has("terrain")
     check(!(terrain && port), "Choose either terrain or Dock 07")
     // The wave field is a separate Wasm workload. The dock owns its
@@ -766,7 +863,13 @@ func run() {
                 model = browser.Await(nedo.loadCable(data))
             }
         }
-        live.market = browser.Await(market.setupMarketAsync(device, context, canvas, params, model))
+        if staged {
+            live.surface = liveSurface(device, context, canvas)
+        }
+        live.market = browser.Await(market.setupMarketAsync(device, live.surface ?? context, canvas, params, model))
+        if staged {
+            live.market.renderer.owned.push(live.surface.image)
+        }
         browser.Await(market.setupCamera(live.market, params))
         if gpuModel {
             browser.Await(loadPhysics())
@@ -792,6 +895,10 @@ func run() {
         if i % 3 == 2 {
             browser.Await(device.queue.onSubmittedWorkDone())
         }
+    }
+    if staged {
+        live.surface.show()
+        live.surface.copies = 0
     }
     if terrain {
         // The terrain and sun are fixed. The first draw populates the
@@ -835,8 +942,23 @@ func run() {
         } else {
             counts.market = live.market.info
         }
+        counts.staged = staged
+        counts.interrupted = false
         env.liveStats = counts
         let measure = params.has("measure")
+        let marker = if terrain {
+            "HighPass"
+        } else {
+            "Dock07"
+        }
+        let visibility = || {
+            if env.document.hidden {
+                counts.interrupted = true
+            }
+        }
+        if measure {
+            env.document.addEventListener("visibilitychange", visibility)
+        }
         let completions = []
         if measure && params.has("timings") && device.features.has("timestamp-query") {
             device.pushErrorScope("validation")
@@ -871,16 +993,25 @@ func run() {
         var ticks = 0
         var skips = 0
         let gaps = browser.Array()
+        // Give the canvas and the UI a chance to present the warm-up.
+        for i in 0..8 {
+            browser.Await(browser.New(env.Promise, |resolve: browser.Value| env.requestAnimationFrame(resolve)))
+        }
         while !lost {
             let tick = browser.Await(browser.New(env.Promise, |resolve: browser.Value| env.requestAnimationFrame(resolve)))
             if measure {
                 arrivals.push(env.performance.now() - tick)
             }
             let scene = live.scene
-            if !terrain {
+            // Update captions on the same callback as their picture.
+            if !terrain && (scene.paused || (staged && live.surface.ready)) {
                 operator.update(scene)
             }
+            if staged && live.surface.ready {
+                live.surface.show()
+            }
             if scene.paused {
+                counts.interrupted = true
                 // Redraw a held frame only while the operator is moving
                 // the camera. Do not advance the scene or rewind physics.
                 if scene.dirty {
@@ -916,6 +1047,7 @@ func run() {
             if measure {
                 if counts.callbacks == 0 {
                     startTick = tick
+                    env.performance.mark(marker + ".start")
                 } else {
                     callbacks.push(tick - previousTick)
                 }
@@ -927,6 +1059,9 @@ func run() {
             // advances animation without sending a burst of stale frames.
             let due = env.Math.floor((tick - next + 1.0) / budget) + 1
             if due > 0 {
+                if !terrain && !staged {
+                    operator.update(scene)
+                }
                 let waitStart = if measure {
                     env.performance.now()
                 } else {
@@ -1002,7 +1137,19 @@ func run() {
                 last = tick
             }
             if measure && tick - startTick >= seconds * 1000 {
+                if staged && live.surface.ready {
+                    browser.Await(browser.New(env.Promise, |resolve: browser.Value| env.requestAnimationFrame(resolve)))
+                    operator.update(scene)
+                    live.surface.show()
+                }
                 browser.Await(env.Promise.all(pendingFrames))
+                if staged {
+                    browser.Await(device.queue.onSubmittedWorkDone())
+                    counts.copies = live.surface.copies
+                    check(counts.copies == counts.submitted, "missing canvas copy")
+                }
+                env.performance.mark(marker + ".end")
+                env.document.removeEventListener("visibilitychange", visibility)
                 check(!lost && intervals.length > 0, "Device lost during refresh measurement")
                 counts.time = tick - startTick
                 counts.hz = (counts.callbacks - 1) * 1000 / counts.time
@@ -1011,6 +1158,7 @@ func run() {
                 check(completions.length == counts.submitted, "missing live completions")
                 counts.frames = counts.submitted
                 counts.completionMs = stats(completions)
+                counts.slowest120 = slowestWindow(submissions)
                 counts.submitMs = stats(submissions)
                 counts.arrivalMs = stats(arrivals)
                 counts.queueWaitMs = stats(queueWait)
@@ -1342,6 +1490,7 @@ func report(result: browser.Value) {
         output.textContent = env.JSON.stringify(result, null, 2)
     }
     if result.error {
+        env.document.body.classList.remove("preparing")
         env.document.body.classList.add("error")
     }
     env.fieldResult = result
