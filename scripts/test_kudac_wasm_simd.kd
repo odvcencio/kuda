@@ -527,6 +527,685 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     """
     let runNegNode: [4]str = ["node", "-e", negNodeJs, negWasm]
     check("wasm32 simd_neg stays scalar (zero 0xfd) and runs accurately", runCmd("/usr/bin/env", runNegNode) == 0)
+    // 4. Explicit Vec<f32, 4>, Vec<f64, 2>, Vec<i32, 4>, Vec<u32, 4> lowered to
+    //    first-class v128 (0x7b) / simd128 (0xfd), verified by opcode encoding,
+    //    Node.js execution, trap checks, and bit-exact parity with native.
+    let vecSrc = makePath(root, pathA, "explicit_vec.kd")
+    let vecWasm = makePath(root, pathB, "explicit_vec.wasm")
+    let vecCode = """
+        pkg wasmexplicitvec
+
+        struct UnalignedVec {
+            tag: u8
+            v: Vec<f32, 4>
+        }
+
+        var vf_a: [8]f32
+        var vf_b: [8]f32
+        var vf_d: [8]f32
+        var vd_a: [6]f64
+        var vd_b: [6]f64
+        var vd_d: [6]f64
+        var vi_a: [8]i32
+        var vi_b: [8]i32
+        var vi_d: [8]i32
+        var vu_a: [8]u32
+        var vu_b: [8]u32
+        var vu_d: [8]u32
+        var gv_f32: Vec<f32, 4>
+
+        @export("set_vf_a")
+        func set_vf_a(i: i32, bits: u32) {
+            if i >= 0 && i < 8 {
+                vf_a[i] = math.f32_from_bits(bits)
+            }
+        }
+
+        @export("set_vf_b")
+        func set_vf_b(i: i32, bits: u32) {
+            if i >= 0 && i < 8 {
+                vf_b[i] = math.f32_from_bits(bits)
+            }
+        }
+
+        @export("get_vf_d_bits")
+        func get_vf_d_bits(i: i32) -> u32 {
+            if i >= 0 && i < 8 {
+                return math.f32_bits(vf_d[i])
+            }
+            return 0u32
+        }
+
+        @export("set_vd_a")
+        func set_vd_a(i: i32, bits: u64) {
+            if i >= 0 && i < 6 {
+                vd_a[i] = math.f64_from_bits(bits)
+            }
+        }
+
+        @export("set_vd_b")
+        func set_vd_b(i: i32, bits: u64) {
+            if i >= 0 && i < 6 {
+                vd_b[i] = math.f64_from_bits(bits)
+            }
+        }
+
+        @export("get_vd_d_bits")
+        func get_vd_d_bits(i: i32) -> u64 {
+            if i >= 0 && i < 6 {
+                return math.f64_bits(vd_d[i])
+            }
+            return 0u64
+        }
+
+        @export("set_vi_a")
+        func set_vi_a(i: i32, v: i32) {
+            if i >= 0 && i < 8 {
+                vi_a[i] = v
+            }
+        }
+
+        @export("set_vi_b")
+        func set_vi_b(i: i32, v: i32) {
+            if i >= 0 && i < 8 {
+                vi_b[i] = v
+            }
+        }
+
+        @export("get_vi_d")
+        func get_vi_d(i: i32) -> i32 {
+            if i >= 0 && i < 8 {
+                return vi_d[i]
+            }
+            return 0
+        }
+
+        @export("set_vu_a")
+        func set_vu_a(i: i32, v: u32) {
+            if i >= 0 && i < 8 {
+                vu_a[i] = v
+            }
+        }
+
+        @export("set_vu_b")
+        func set_vu_b(i: i32, v: u32) {
+            if i >= 0 && i < 8 {
+                vu_b[i] = v
+            }
+        }
+
+        @export("get_vu_d")
+        func get_vu_d(i: i32) -> u32 {
+            if i >= 0 && i < 8 {
+                return vu_d[i]
+            }
+            return 0u32
+        }
+
+        func helper_f32_mix(a: Vec<f32, 4>, b: Vec<f32, 4>) -> Vec<f32, 4> {
+            return (a + b) * (a - b)
+        }
+
+        @export("f32_ops")
+        func f32_ops(kind: i32, off_a: i32, off_b: i32, off_d: i32) {
+            let a: Vec<f32, 4> = simd.load(vf_a[..], off_a)
+            let b: Vec<f32, 4> = simd.load(vf_b[..], off_b)
+            var out: Vec<f32, 4>
+            if kind == 0 {
+                out = a + b
+            } else if kind == 1 {
+                out = a - b
+            } else if kind == 2 {
+                out = a * b
+            } else if kind == 3 {
+                out = a / b
+            } else if kind == 4 {
+                out = simd.min(a, b)
+            } else if kind == 5 {
+                out = simd.max(a, b)
+            } else if kind == 6 {
+                out = simd.sqrt(a)
+            } else if kind == 7 {
+                let s: Vec<f32, 4> = simd.splat(vf_b[0])
+                out = a * s
+            } else if kind == 8 {
+                out = helper_f32_mix(a, b)
+            } else {
+                out = vec4f(vf_a[0], vf_a[1], vf_a[2], vf_a[3])
+            }
+            simd.store(vf_d[..], off_d, out)
+        }
+
+        @export("f32_reduce_bits")
+        func f32_reduce_bits(kind: i32, off: i32) -> u32 {
+            let a: Vec<f32, 4> = simd.load(vf_a[..], off)
+            if kind == 0 {
+                return math.f32_bits(simd.reduce_add(a))
+            } else if kind == 1 {
+                return math.f32_bits(simd.reduce_min(a))
+            }
+            return math.f32_bits(simd.reduce_max(a))
+        }
+
+        @export("f32_lane_bits")
+        func f32_lane_bits(idx: i32) -> u32 {
+            let a: Vec<f32, 4> = simd.load(vf_a[..], 0)
+            return math.f32_bits(a[idx])
+        }
+
+        @export("f32_acc_bits")
+        func f32_acc_bits(which: i32) -> u32 {
+            let a: Vec<f32, 4> = simd.load(vf_a[..], 0)
+            if which == 0 {
+                return math.f32_bits(a.x)
+            } else if which == 1 {
+                return math.f32_bits(a.y)
+            } else if which == 2 {
+                return math.f32_bits(a.z)
+            }
+            return math.f32_bits(a.w)
+        }
+
+        @export("f32_global_roundtrip")
+        func f32_global_roundtrip(i: i32) -> u32 {
+            gv_f32 = simd.load(vf_a[..], 0)
+            let s: Vec<f32, 4> = simd.splat(2.0f32)
+            let v = gv_f32 * s
+            return math.f32_bits(v[i])
+        }
+
+        @export("f32_unaligned_struct")
+        func f32_unaligned_struct(i: i32) -> u32 {
+            var box: UnalignedVec
+            box.tag = 7u8
+            box.v = simd.load(vf_a[..], 1)
+            let out = box.v + simd.splat(1.0f32)
+            return math.f32_bits(out[i])
+        }
+
+        @export("f32_short_slice_trap")
+        func f32_short_slice_trap() -> u32 {
+            let a: Vec<f32, 4> = simd.load(vf_a[0..3], 0)
+            return math.f32_bits(a.x)
+        }
+
+        @export("f64_ops")
+        func f64_ops(kind: i32, off_a: i32, off_b: i32, off_d: i32) {
+            let a: Vec<f64, 2> = simd.load(vd_a[..], off_a)
+            let b: Vec<f64, 2> = simd.load(vd_b[..], off_b)
+            var out: Vec<f64, 2>
+            if kind == 0 {
+                out = a + b
+            } else if kind == 1 {
+                out = a - b
+            } else if kind == 2 {
+                out = a * b
+            } else if kind == 3 {
+                out = a / b
+            } else if kind == 4 {
+                out = simd.min(a, b)
+            } else if kind == 5 {
+                out = simd.max(a, b)
+            } else if kind == 6 {
+                out = simd.sqrt(a)
+            } else if kind == 7 {
+                let s: Vec<f64, 2> = simd.splat(vd_b[0])
+                out = a * s
+            } else {
+                out = simd.make(vd_a[0], vd_a[1])
+            }
+            simd.store(vd_d[..], off_d, out)
+        }
+
+        @export("f64_reduce_bits")
+        func f64_reduce_bits(kind: i32, off: i32) -> u64 {
+            let a: Vec<f64, 2> = simd.load(vd_a[..], off)
+            if kind == 0 {
+                return math.f64_bits(simd.reduce_add(a))
+            } else if kind == 1 {
+                return math.f64_bits(simd.reduce_min(a))
+            }
+            return math.f64_bits(simd.reduce_max(a))
+        }
+
+        @export("f64_short_slice_trap")
+        func f64_short_slice_trap() -> u64 {
+            let a: Vec<f64, 2> = simd.load(vd_a[0..1], 0)
+            return math.f64_bits(a.x)
+        }
+
+        // Regression test: mutating row index in later argument must not redirect simd.store target.
+        var mat_row: i32
+        var mat_a: [2][4]i32
+
+        func bump_row() -> i32 {
+            mat_row = 1
+            return 0
+        }
+
+        @export("eval_order_store")
+        func eval_order_store() -> i32 {
+            mat_row = 0
+            mat_a[0][0] = 0
+            mat_a[1][0] = 0
+            simd.store(mat_a[mat_row], bump_row(), vec4i(7))
+            return mat_a[0][0] * 10 + mat_a[1][0]
+        }
+
+        @export("expected_vec_binop")
+        func expected_vec_binop() -> i32 {
+            let v: Vec<i32, 4> = simd.splat(1) + simd.splat(2)
+            return simd.reduce_add(v)
+        }
+
+        @export("vec_len_eval_trap")
+        func vec_len_eval_trap() -> u64 {
+            var arr: [1]Vec<i32, 4>
+            return arr[2].len
+        }
+
+        // Regression test: slice field with crafted huge pointer must trap in linear-memory check instead of wrapping i32.
+        struct BadSliceHolder {
+            s: []i32
+        }
+
+        @export("i32_store_crafted_check")
+        func i32_store_crafted_check(len: i32) -> i32 {
+            let holder = BadSliceHolder.{ s: vi_a[0..len] }
+            let v: Vec<i32, 4> = simd.load(holder.s, 0)
+            return v.x
+        }
+
+        @export("i32_ops")
+        func i32_ops(kind: i32, off_a: i32, off_b: i32, off_d: i32) {
+            let a: Vec<i32, 4> = simd.load(vi_a[..], off_a)
+            let b: Vec<i32, 4> = simd.load(vi_b[..], off_b)
+            var out: Vec<i32, 4>
+            if kind == 0 {
+                out = a + b
+            } else if kind == 1 {
+                out = a - b
+            } else if kind == 2 {
+                out = a * b
+            } else if kind == 3 {
+                out = simd.min(a, b)
+            } else if kind == 4 {
+                out = simd.max(a, b)
+            } else if kind == 5 {
+                let s: Vec<i32, 4> = simd.splat(vi_b[0])
+                out = a + s
+            } else {
+                out = vec4i(vi_a[0], vi_a[1], vi_a[2], vi_a[3])
+            }
+            simd.store(vi_d[..], off_d, out)
+        }
+
+        @export("i32_reduce")
+        func i32_reduce(kind: i32, off: i32) -> i32 {
+            let a: Vec<i32, 4> = simd.load(vi_a[..], off)
+            if kind == 0 {
+                return simd.reduce_add(a)
+            } else if kind == 1 {
+                return simd.reduce_min(a)
+            }
+            return simd.reduce_max(a)
+        }
+
+        @export("u32_ops")
+        func u32_ops(kind: i32, off_a: i32, off_b: i32, off_d: i32) {
+            let a: Vec<u32, 4> = simd.load(vu_a[..], off_a)
+            let b: Vec<u32, 4> = simd.load(vu_b[..], off_b)
+            var out: Vec<u32, 4>
+            if kind == 0 {
+                out = a + b
+            } else if kind == 1 {
+                out = a - b
+            } else if kind == 2 {
+                out = a * b
+            } else if kind == 3 {
+                out = simd.min(a, b)
+            } else if kind == 4 {
+                out = simd.max(a, b)
+            } else {
+                let s: Vec<u32, 4> = simd.splat(vu_b[0])
+                out = a + s
+            }
+            simd.store(vu_d[..], off_d, out)
+        }
+
+        @export("u32_reduce")
+        func u32_reduce(kind: i32, off: i32) -> u32 {
+            let a: Vec<u32, 4> = simd.load(vu_a[..], off)
+            if kind == 0 {
+                return simd.reduce_add(a)
+            } else if kind == 1 {
+                return simd.reduce_min(a)
+            }
+            return simd.reduce_max(a)
+        }
+    """
+    check("write explicit_vec.kd", save(vecSrc, vecCode))
+    let buildVec: [4]str = ["build", "--target=wasm32", vecSrc, vecWasm]
+    check("wasm32 builds explicit_vec.kd", runCmd(compiler, buildVec) == 0)
+    // Compile and run a native parity binary using the same compiler to collect
+    // exact reference outputs for arithmetic, min/max, sqrt, reductions, and unaligned loads.
+    var pathC: [320]u8
+    var pathD: [320]u8
+    let natSrc = makePath(root, pathA, "explicit_vec_nat.kd")
+    let natBin = makePath(root, pathC, "explicit_vec_nat")
+    let natCode = """
+        pkg vecnat
+
+        func main() uses /io/stdout:wo {
+            let f_a: [4]f32 = [1.0e20f32, 1.0f32, -1.0e20f32, 3.0f32]
+            let va: Vec<f32, 4> = simd.load(f_a[..], 0)
+            println("f32_radd={}", math.f32_bits(simd.reduce_add(va)))
+
+            let nan32 = math.f32_from_bits(0x7fc00123u32)
+            let p_a: [4]f32 = [nan32, 1.0f32, 0.0f32, -0.0f32]
+            let p_b: [4]f32 = [2.0f32, nan32, -0.0f32, 0.0f32]
+            let pa: Vec<f32, 4> = simd.load(p_a[..], 0)
+            let pb: Vec<f32, 4> = simd.load(p_b[..], 0)
+            let pmin = simd.min(pa, pb)
+            let pmax = simd.max(pa, pb)
+            for i in 0..4 {
+                println("f32_min{}={}", i, math.f32_bits(pmin[i]))
+                println("f32_max{}={}", i, math.f32_bits(pmax[i]))
+            }
+            println("f32_rmin_nan={}", math.f32_bits(simd.reduce_min(pa)))
+            println("f32_rmax_nan={}", math.f32_bits(simd.reduce_max(pa)))
+            println("f32_rmin_b={}", math.f32_bits(simd.reduce_min(pb)))
+            println("f32_rmax_b={}", math.f32_bits(simd.reduce_max(pb)))
+
+            let z_a: [4]f32 = [0.0f32, -0.0f32, 4.0f32, 2.25f32]
+            let z_b: [4]f32 = [2.0f32, -2.0f32, 0.5f32, 3.0f32]
+            let za: Vec<f32, 4> = simd.load(z_a[..], 0)
+            let zb: Vec<f32, 4> = simd.load(z_b[..], 0)
+            let zadd = za + zb
+            let zsub = za - zb
+            let zmul = za * zb
+            let zdiv = za / zb
+            for i in 0..4 {
+                println("f32_add{}={}", i, math.f32_bits(zadd[i]))
+                println("f32_sub{}={}", i, math.f32_bits(zsub[i]))
+                println("f32_mul{}={}", i, math.f32_bits(zmul[i]))
+                println("f32_div{}={}", i, math.f32_bits(zdiv[i]))
+                println("f32_sqrt{}={}", i, math.f32_bits(math.sqrt(z_a[i])))
+            }
+
+            let d_a: [2]f64 = [math.f64_from_bits(0x7ff8000000000042u64), 0.0f64]
+            let d_b: [2]f64 = [2.0f64, -0.0f64]
+            let da: Vec<f64, 2> = simd.load(d_a[..], 0)
+            let db: Vec<f64, 2> = simd.load(d_b[..], 0)
+            let dmin = simd.min(da, db)
+            let dmax = simd.max(da, db)
+            for i in 0..2 {
+                println("f64_min{}={}", i, math.f64_bits(dmin[i]))
+                println("f64_max{}={}", i, math.f64_bits(dmax[i]))
+            }
+            println("f64_rmin={}", math.f64_bits(simd.reduce_min(da)))
+            println("f64_rmax={}", math.f64_bits(simd.reduce_max(da)))
+            println("f64_rmin_b={}", math.f64_bits(simd.reduce_min(db)))
+            println("f64_rmax_b={}", math.f64_bits(simd.reduce_max(db)))
+
+            let ia: [4]i32 = [-2147483648, 2147483647, -1, 7]
+            let ib: [4]i32 = [1, 1, 2, -9]
+            let via: Vec<i32, 4> = simd.load(ia[..], 0)
+            let vib: Vec<i32, 4> = simd.load(ib[..], 0)
+            let iadd = via + vib
+            let isub = via - vib
+            let imul = via * vib
+            let imin = simd.min(via, vib)
+            let imax = simd.max(via, vib)
+            for i in 0..4 {
+                println("i32_add{}={}", i, iadd[i])
+                println("i32_sub{}={}", i, isub[i])
+                println("i32_mul{}={}", i, imul[i])
+                println("i32_min{}={}", i, imin[i])
+                println("i32_max{}={}", i, imax[i])
+            }
+            println("i32_radd={}", simd.reduce_add(via))
+            println("i32_rmin={}", simd.reduce_min(via))
+            println("i32_rmax={}", simd.reduce_max(via))
+
+            let ua: [4]u32 = [4294967295u32, 0u32, 7u32, 2147483648u32]
+            let ub: [4]u32 = [1u32, 1u32, 9u32, 2147483647u32]
+            let vua: Vec<u32, 4> = simd.load(ua[..], 0)
+            let vub: Vec<u32, 4> = simd.load(ub[..], 0)
+            let uadd = vua + vub
+            let usub = vua - vub
+            let umul = vua * vub
+            let umin = simd.min(vua, vub)
+            let umax = simd.max(vua, vub)
+            for i in 0..4 {
+                println("u32_add{}={}", i, uadd[i])
+                println("u32_sub{}={}", i, usub[i])
+                println("u32_mul{}={}", i, umul[i])
+                println("u32_min{}={}", i, umin[i])
+                println("u32_max{}={}", i, umax[i])
+            }
+            println("u32_radd={}", simd.reduce_add(vua))
+            println("u32_rmin={}", simd.reduce_min(vua))
+            println("u32_rmax={}", simd.reduce_max(vua))
+        }
+    """
+    check("write explicit_vec_nat.kd", save(natSrc, natCode))
+    let buildNat: [4]str = ["build", "-o", natBin, natSrc]
+    check("native builds explicit_vec_nat.kd", runCmd(compiler, buildNat) == 0)
+    let runNat: [0]str = []
+    check("native explicit_vec_nat runs", runCmd(natBin, runNat) == 0)
+    let natOutPath = makePath(root, pathD, "nat_out.txt")
+    check("save native parity output", save(natOutPath, outText()))
+    let vecNodeJs = """
+        const fs = require("fs");
+        const bytes = fs.readFileSync(process.argv[1]);
+        const refText = fs.readFileSync(process.argv[2], "utf8");
+        const ref = {};
+        for (const line of refText.trim().split(String.fromCharCode(10))) {
+            const eq = line.indexOf("=");
+            if (eq > 0) ref[line.slice(0, eq)] = line.slice(eq + 1).trim();
+        }
+        const hasSeq = (seq) => {
+            outer: for (let i = 0; i <= bytes.length - seq.length; i++) {
+                for (let j = 0; j < seq.length; j++) {
+                    if (bytes[i + j] !== seq[j]) continue outer;
+                }
+                return true;
+            }
+            return false;
+        };
+        const expected = [
+            ["v128 type", [0x7b]],
+            ["v128.load align=0", [0xfd, 0x00, 0x00, 0x00]],
+            ["v128.store align=0", [0xfd, 0x0b, 0x00, 0x00]],
+            ["v128.const", [0xfd, 0x0c]],
+            ["i8x16.shuffle", [0xfd, 0x0d]],
+            ["i32x4.splat", [0xfd, 0x11]],
+            ["f32x4.splat", [0xfd, 0x13]],
+            ["f64x2.splat", [0xfd, 0x14]],
+            ["i32x4.extract_lane", [0xfd, 0x1b]],
+            ["i32x4.replace_lane", [0xfd, 0x1c]],
+            ["f32x4.extract_lane", [0xfd, 0x1f]],
+            ["f32x4.replace_lane", [0xfd, 0x20]],
+            ["f64x2.extract_lane", [0xfd, 0x21]],
+            ["f64x2.replace_lane", [0xfd, 0x22]],
+            ["i32x4.add", [0xfd, 0xae, 0x01]],
+            ["i32x4.sub", [0xfd, 0xb1, 0x01]],
+            ["i32x4.mul", [0xfd, 0xb5, 0x01]],
+            ["i32x4.min_s", [0xfd, 0xb6, 0x01]],
+            ["i32x4.min_u", [0xfd, 0xb7, 0x01]],
+            ["i32x4.max_s", [0xfd, 0xb8, 0x01]],
+            ["i32x4.max_u", [0xfd, 0xb9, 0x01]],
+            ["f32x4.sqrt", [0xfd, 0xe3, 0x01]],
+            ["f32x4.add", [0xfd, 0xe4, 0x01]],
+            ["f32x4.sub", [0xfd, 0xe5, 0x01]],
+            ["f32x4.mul", [0xfd, 0xe6, 0x01]],
+            ["f32x4.div", [0xfd, 0xe7, 0x01]],
+            ["f32x4.pmin", [0xfd, 0xea, 0x01]],
+            ["f32x4.pmax", [0xfd, 0xeb, 0x01]],
+            ["f64x2.sqrt", [0xfd, 0xef, 0x01]],
+            ["f64x2.add", [0xfd, 0xf0, 0x01]],
+            ["f64x2.sub", [0xfd, 0xf1, 0x01]],
+            ["f64x2.mul", [0xfd, 0xf2, 0x01]],
+            ["f64x2.div", [0xfd, 0xf3, 0x01]],
+            ["f64x2.pmin", [0xfd, 0xf6, 0x01]],
+            ["f64x2.pmax", [0xfd, 0xf7, 0x01]],
+        ];
+        for (const [name, seq] of expected) {
+            if (!hasSeq(seq)) {
+                console.error("missing opcode:", name, seq);
+                process.exit(10);
+            }
+        }
+        const mod = new WebAssembly.Module(bytes);
+        if (WebAssembly.Module.imports(mod).length !== 0) {
+            console.error("unexpected imports:", WebAssembly.Module.imports(mod));
+            process.exit(1);
+        }
+        const e = new WebAssembly.Instance(mod, {}).exports;
+        const ab = new ArrayBuffer(8);
+        const dv = new DataView(ab);
+        const f2u = (x) => { dv.setFloat32(0, x, true); return dv.getUint32(0, true); };
+        const d2u = (x) => { dv.setFloat64(0, x, true); return dv.getBigUint64(0, true); };
+        const eqU32 = (label, got, want) => {
+            if ((got >>> 0) !== (want >>> 0)) {
+                console.error(label + ": got " + (got >>> 0) + " (0x" + (got >>> 0).toString(16) + ") want " + (want >>> 0) + " (0x" + (want >>> 0).toString(16) + ")");
+                process.exit(2);
+            }
+        };
+        const eqI32 = (label, got, want) => {
+            if ((got | 0) !== (want | 0)) {
+                console.error(label + ": got " + (got | 0) + " want " + (want | 0));
+                process.exit(3);
+            }
+        };
+        const eqU64 = (label, got, want) => {
+            if (BigInt.asUintN(64, got) !== BigInt.asUintN(64, want)) {
+                console.error(label + ": got 0x" + BigInt.asUintN(64, got).toString(16) + " want 0x" + BigInt.asUintN(64, want).toString(16));
+                process.exit(4);
+            }
+        };
+        const mustTrap = (label, fn) => {
+            let trapped = false;
+            try { fn(); } catch (err) { trapped = err instanceof WebAssembly.RuntimeError; }
+            if (!trapped) { console.error(label + ": expected RuntimeError trap"); process.exit(5); }
+        };
+        // f32 non-associative reduce_add
+        const ra = [1.0e20, 1.0, -1.0e20, 3.0];
+        for (let i = 0; i < 4; i++) e.set_vf_a(i, f2u(ra[i]));
+        eqU32("f32_radd", e.f32_reduce_bits(0, 0), Number(ref.f32_radd));
+        // f32 min/max & reduce_min/max with NaN payload & signed zeros
+        const pa = [0x7fc00123, f2u(1.0), f2u(0.0), f2u(-0.0)];
+        const pb = [f2u(2.0), 0x7fc00123, f2u(-0.0), f2u(0.0)];
+        for (let i = 0; i < 4; i++) { e.set_vf_a(i, pa[i]); e.set_vf_b(i, pb[i]); }
+        e.f32_ops(4, 0, 0, 0);
+        for (let i = 0; i < 4; i++) eqU32("f32_min" + i, e.get_vf_d_bits(i), Number(ref["f32_min" + i]));
+        e.f32_ops(5, 0, 0, 0);
+        for (let i = 0; i < 4; i++) eqU32("f32_max" + i, e.get_vf_d_bits(i), Number(ref["f32_max" + i]));
+        eqU32("f32_rmin_nan", e.f32_reduce_bits(1, 0), Number(ref.f32_rmin_nan));
+        eqU32("f32_rmax_nan", e.f32_reduce_bits(2, 0), Number(ref.f32_rmax_nan));
+        for (let i = 0; i < 4; i++) e.set_vf_a(i, pb[i]);
+        eqU32("f32_rmin_b", e.f32_reduce_bits(1, 0), Number(ref.f32_rmin_b));
+        eqU32("f32_rmax_b", e.f32_reduce_bits(2, 0), Number(ref.f32_rmax_b));
+        // f32 arithmetic & sqrt
+        const za = [0.0, -0.0, 4.0, 2.25];
+        const zb = [2.0, -2.0, 0.5, 3.0];
+        for (let i = 0; i < 4; i++) { e.set_vf_a(i, f2u(za[i])); e.set_vf_b(i, f2u(zb[i])); }
+        e.f32_ops(0, 0, 0, 0); for (let i = 0; i < 4; i++) eqU32("f32_add" + i, e.get_vf_d_bits(i), Number(ref["f32_add" + i]));
+        e.f32_ops(1, 0, 0, 0); for (let i = 0; i < 4; i++) eqU32("f32_sub" + i, e.get_vf_d_bits(i), Number(ref["f32_sub" + i]));
+        e.f32_ops(2, 0, 0, 0); for (let i = 0; i < 4; i++) eqU32("f32_mul" + i, e.get_vf_d_bits(i), Number(ref["f32_mul" + i]));
+        e.f32_ops(3, 0, 0, 0); for (let i = 0; i < 4; i++) eqU32("f32_div" + i, e.get_vf_d_bits(i), Number(ref["f32_div" + i]));
+        e.f32_ops(6, 0, 0, 0); for (let i = 0; i < 4; i++) eqU32("f32_sqrt" + i, e.get_vf_d_bits(i), Number(ref["f32_sqrt" + i]));
+        e.f32_ops(7, 0, 0, 0); for (let i = 0; i < 4; i++) eqU32("f32_splat" + i, e.get_vf_d_bits(i), f2u(Math.fround(za[i] * zb[0])));
+        e.f32_ops(8, 0, 0, 0); for (let i = 0; i < 4; i++) eqU32("f32_mix" + i, e.get_vf_d_bits(i), f2u(Math.fround(Math.fround(za[i] + zb[i]) * Math.fround(za[i] - zb[i]))));
+        e.f32_ops(9, 0, 0, 0); for (let i = 0; i < 4; i++) eqU32("f32_make" + i, e.get_vf_d_bits(i), f2u(za[i]));
+        for (let i = 0; i < 4; i++) {
+            eqU32("f32_lane" + i, e.f32_lane_bits(i), f2u(za[i]));
+            eqU32("f32_acc" + i, e.f32_acc_bits(i), f2u(za[i]));
+            eqU32("f32_global" + i, e.f32_global_roundtrip(i), f2u(Math.fround(za[i] * 2.0)));
+        }
+        // Unaligned load/store offsets and unaligned struct field
+        for (let i = 0; i < 8; i++) { e.set_vf_a(i, f2u(i + 1.0)); e.set_vf_b(i, f2u(10.0)); }
+        e.f32_ops(0, 1, 2, 3);
+        for (let i = 0; i < 4; i++) eqU32("f32_unaligned" + i, e.get_vf_d_bits(3 + i), f2u((1 + i + 1.0) + 10.0));
+        for (let i = 0; i < 4; i++) eqU32("f32_struct" + i, e.f32_unaligned_struct(i), f2u((1 + i + 1.0) + 1.0));
+        // f64 ops, NaN payloads, signed zeros, sqrt, reduce
+        const daBits = [0x7ff8000000000042n, d2u(0.0)];
+        const dbBits = [d2u(2.0), d2u(-0.0)];
+        for (let i = 0; i < 2; i++) { e.set_vd_a(i, daBits[i]); e.set_vd_b(i, dbBits[i]); }
+        e.f64_ops(4, 0, 0, 0); for (let i = 0; i < 2; i++) eqU64("f64_min" + i, e.get_vd_d_bits(i), BigInt(ref["f64_min" + i]));
+        e.f64_ops(5, 0, 0, 0); for (let i = 0; i < 2; i++) eqU64("f64_max" + i, e.get_vd_d_bits(i), BigInt(ref["f64_max" + i]));
+        eqU64("f64_rmin", e.f64_reduce_bits(1, 0), BigInt(ref.f64_rmin));
+        eqU64("f64_rmax", e.f64_reduce_bits(2, 0), BigInt(ref.f64_rmax));
+        for (let i = 0; i < 2; i++) e.set_vd_a(i, dbBits[i]);
+        eqU64("f64_rmin_b", e.f64_reduce_bits(1, 0), BigInt(ref.f64_rmin_b));
+        eqU64("f64_rmax_b", e.f64_reduce_bits(2, 0), BigInt(ref.f64_rmax_b));
+        const dA = [9.0, 2.25];
+        const dB = [3.0, 0.5];
+        for (let i = 0; i < 2; i++) { e.set_vd_a(i, d2u(dA[i])); e.set_vd_b(i, d2u(dB[i])); }
+        e.f64_ops(0, 0, 0, 0); for (let i = 0; i < 2; i++) eqU64("f64_add" + i, e.get_vd_d_bits(i), d2u(dA[i] + dB[i]));
+        e.f64_ops(1, 0, 0, 0); for (let i = 0; i < 2; i++) eqU64("f64_sub" + i, e.get_vd_d_bits(i), d2u(dA[i] - dB[i]));
+        e.f64_ops(2, 0, 0, 0); for (let i = 0; i < 2; i++) eqU64("f64_mul" + i, e.get_vd_d_bits(i), d2u(dA[i] * dB[i]));
+        e.f64_ops(3, 0, 0, 0); for (let i = 0; i < 2; i++) eqU64("f64_div" + i, e.get_vd_d_bits(i), d2u(dA[i] / dB[i]));
+        e.f64_ops(6, 0, 0, 0); for (let i = 0; i < 2; i++) eqU64("f64_sqrt" + i, e.get_vd_d_bits(i), d2u(Math.sqrt(dA[i])));
+        e.f64_ops(7, 0, 0, 0); for (let i = 0; i < 2; i++) eqU64("f64_splat" + i, e.get_vd_d_bits(i), d2u(dA[i] * dB[0]));
+        e.f64_ops(8, 0, 0, 0); for (let i = 0; i < 2; i++) eqU64("f64_make" + i, e.get_vd_d_bits(i), d2u(dA[i]));
+        eqU64("f64_radd", e.f64_reduce_bits(0, 0), d2u(dA[0] + dA[1]));
+        // i32 signed ops & reduce
+        const ia = [-2147483648, 2147483647, -1, 7];
+        const ib = [1, 1, 2, -9];
+        for (let i = 0; i < 4; i++) { e.set_vi_a(i, ia[i]); e.set_vi_b(i, ib[i]); }
+        e.i32_ops(0, 0, 0, 0); for (let i = 0; i < 4; i++) eqI32("i32_add" + i, e.get_vi_d(i), Number(ref["i32_add" + i]));
+        e.i32_ops(1, 0, 0, 0); for (let i = 0; i < 4; i++) eqI32("i32_sub" + i, e.get_vi_d(i), Number(ref["i32_sub" + i]));
+        e.i32_ops(2, 0, 0, 0); for (let i = 0; i < 4; i++) eqI32("i32_mul" + i, e.get_vi_d(i), Number(ref["i32_mul" + i]));
+        e.i32_ops(3, 0, 0, 0); for (let i = 0; i < 4; i++) eqI32("i32_min" + i, e.get_vi_d(i), Number(ref["i32_min" + i]));
+        e.i32_ops(4, 0, 0, 0); for (let i = 0; i < 4; i++) eqI32("i32_max" + i, e.get_vi_d(i), Number(ref["i32_max" + i]));
+        eqI32("i32_radd", e.i32_reduce(0, 0), Number(ref.i32_radd));
+        eqI32("i32_rmin", e.i32_reduce(1, 0), Number(ref.i32_rmin));
+        eqI32("i32_rmax", e.i32_reduce(2, 0), Number(ref.i32_rmax));
+        // u32 unsigned ops & reduce
+        const ua = [4294967295, 0, 7, 2147483648];
+        const ub = [1, 1, 9, 2147483647];
+        for (let i = 0; i < 4; i++) { e.set_vu_a(i, ua[i]); e.set_vu_b(i, ub[i]); }
+        e.u32_ops(0, 0, 0, 0); for (let i = 0; i < 4; i++) eqU32("u32_add" + i, e.get_vu_d(i), Number(ref["u32_add" + i]));
+        e.u32_ops(1, 0, 0, 0); for (let i = 0; i < 4; i++) eqU32("u32_sub" + i, e.get_vu_d(i), Number(ref["u32_sub" + i]));
+        e.u32_ops(2, 0, 0, 0); for (let i = 0; i < 4; i++) eqU32("u32_mul" + i, e.get_vu_d(i), Number(ref["u32_mul" + i]));
+        e.u32_ops(3, 0, 0, 0); for (let i = 0; i < 4; i++) eqU32("u32_min" + i, e.get_vu_d(i), Number(ref["u32_min" + i]));
+        e.u32_ops(4, 0, 0, 0); for (let i = 0; i < 4; i++) eqU32("u32_max" + i, e.get_vu_d(i), Number(ref["u32_max" + i]));
+        eqU32("u32_radd", e.u32_reduce(0, 0), Number(ref.u32_radd));
+        eqU32("u32_rmin", e.u32_reduce(1, 0), Number(ref.u32_rmin));
+        eqU32("u32_rmax", e.u32_reduce(2, 0), Number(ref.u32_rmax));
+        // Out-of-bounds traps for load, store, short slices, and dynamic lane index
+        mustTrap("f32_load_neg", () => e.f32_ops(0, -1, 0, 0));
+        mustTrap("f32_load_oob", () => e.f32_ops(0, 5, 0, 0));
+        mustTrap("f32_store_oob", () => e.f32_ops(0, 0, 0, 5));
+        mustTrap("f32_short_slice", () => e.f32_short_slice_trap());
+        mustTrap("f32_lane_neg", () => e.f32_lane_bits(-1));
+        mustTrap("f32_lane_oob", () => e.f32_lane_bits(4));
+        mustTrap("f64_load_oob", () => e.f64_ops(0, 5, 0, 0));
+        mustTrap("f64_short_slice", () => e.f64_short_slice_trap());
+        mustTrap("i32_load_oob", () => e.i32_ops(0, 5, 0, 0));
+        mustTrap("u32_store_oob", () => e.u32_ops(0, 0, 0, 5));
+        eqI32("eval_order_store", e.eval_order_store(), 70);
+        eqI32("expected_vec_binop", e.expected_vec_binop(), 12);
+        mustTrap("vec_len_eval_trap", () => e.vec_len_eval_trap());
+        mustTrap("slice_field_short_trap", () => e.i32_store_crafted_check(3));
+        eqI32("slice_field_ok", e.i32_store_crafted_check(4), -2147483648);
+    """
+    let runVecNode: [5]str = ["node", "-e", vecNodeJs, vecWasm, natOutPath]
+    check("wasm32 explicit_vec emits v128/0xfd opcodes, traps OOB, and matches native bit-exact", runCmd("/usr/bin/env", runVecNode) == 0)
+    // 5. Fail-closed rejection tests (KD2410 / KD2415) for unsupported shapes and ops.
+    let rejSrc = makePath(root, pathA, "reject.kd")
+    let rejWasm = makePath(root, pathB, "reject.wasm")
+    let rejNames: [21]str = ["Vec<f32, 8>", "Vec<f32, 2>", "vec16u8", "Mask<4>", "i32 div", "u32 div", "i32 sqrt", "shuffle", "neg", "f64 .z", "lane assign", "array to wrong slice", "void ctor arg", "scalar vec compound", "scalar vec return", "float vec index", "float simd.load index", "immutable vec mut", "simd.store as value", "vec to scalar cast", "dead branch bad cast"]
+    let rejCodes: [21]str = ["KD2410", "KD2410", "KD2410", "KD2410", "KD2415", "KD2415", "KD2415", "KD2415", "KD2415", "KD2410", "KD2415", "KD2415", "KD2415", "KD2415", "KD2415", "KD2415", "KD2415", "readonly binding", "KD2415", "KD2415", "KD2415"]
+    let rejSrcs: [21]str = ["pkg r\n@export(\"f\")\nfunc f(x: f32) -> f32 { let v: Vec<f32, 8> = simd.splat(x); return simd.reduce_add(v) }\n", "pkg r\n@export(\"f\")\nfunc f(x: f32) -> f32 { let v: Vec<f32, 2> = simd.splat(x); return simd.reduce_add(v) }\n", "pkg r\n@export(\"f\")\nfunc f(x: u8) -> u8 { let v = vec16u8(x); return v[0] }\n", "pkg r\n@export(\"f\")\nfunc f() -> bool { let m: Mask<4> = simd.make(true, false, true, false); return m[0] }\n", "pkg r\n@export(\"f\")\nfunc f(a: i32, b: i32) -> i32 { let x = vec4i(a); let y = vec4i(b); let z = x / y; return z.x }\n", "pkg r\n@export(\"f\")\nfunc f(a: u32, b: u32) -> u32 { let x: Vec<u32, 4> = simd.splat(a); let y: Vec<u32, 4> = simd.splat(b); let z = x / y; return z.x }\n", "pkg r\n@export(\"f\")\nfunc f(a: i32) -> i32 { let x = vec4i(a); let z = simd.sqrt(x); return z.x }\n", "pkg r\n@export(\"f\")\nfunc f(a: i32) -> i32 { let x = vec4i(a); let z = simd.shuffle(x, x, [3u8, 2u8, 1u8, 0u8]); return z.x }\n", "pkg r\n@export(\"f\")\nfunc f(a: f32) -> f32 { let x = vec4f(a); let z = -x; return z.x }\n", "pkg r\n@export(\"f\")\nfunc f(a: f64) -> f64 { let x: Vec<f64, 2> = simd.splat(a); return x.z }\n", "pkg r\n@export(\"f\")\nfunc f(a: f32) -> f32 { var x = vec4f(a); x[0] = 2.0f32; return x.x }\n", "pkg r\n@export(\"f\")\nfunc f() -> i32 { var a: [4]i32; let b: []Vec<i32, 4> = a; return b[0].x }\n", "pkg r\nfunc n() {}\n@export(\"f\")\nfunc f() -> i32 { let v = vec4i(n()); return v.x }\n", "pkg r\n@export(\"f\")\nfunc f() -> i32 { var v = vec4i(1); v *= 0; return v.x }\n", "pkg r\nfunc g() -> Vec<i32, 4> { return 0 }\n@export(\"f\")\nfunc f() -> i32 { return g().x }\n", "pkg r\n@export(\"f\")\nfunc f() -> i32 { let v = vec4i(1); return v[0.9f32] }\n", "pkg r\n@export(\"f\")\nfunc f() -> i32 { var a: [4]i32; let v: Vec<i32, 4> = simd.load(a[..], 0.9f32); return v.x }\n", "pkg r\n@export(\"f\")\nfunc f() -> i32 { let x = vec4i(1); x += vec4i(2); return x.x }\n", "pkg r\n@export(\"f\")\nfunc f() -> i32 { var a: [4]i32; return simd.store(a[..], 0, vec4i(7)) }\n", "pkg r\n@export(\"f\")\nfunc f() -> i32 { let x = vec4i(1); return x as i32 }\n", "pkg r\n@export(\"f\")\nfunc f() -> i32 { if false { let x = vec4i(1); return x as i32 }\nreturn 0 }\n"]
+    for i in 0..21 {
+        let _ = save(rejSrc, rejSrcs[i])
+        let buildRej: [4]str = ["build", "--target=wasm32", rejSrc, rejWasm]
+        let rc = runCmd(compiler, buildRej)
+        check(rejNames[i], rc != 0 && str.contains(outText(), rejCodes[i]))
+    }
     let rmCmd: [2]str = ["-rf", root]
     let _ = runCmd("/bin/rm", rmCmd)
     println("SUMMARY pass={} fail={}", passed, failed)
