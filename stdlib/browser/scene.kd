@@ -564,11 +564,9 @@ func simplify(geometry: browser.Value, radius: f64) -> browser.Value {
 // A cluster retains the original indices until its parent is complete.
 // Joining by source index lets the parent simplify across the old cut
 // without welding vertices on different UV charts or smoothing groups.
-func packRegion(b: browser.Value, faces: browser.Value) -> browser.Value {
-    let env = browser.Global()
+func indexRegion(b: browser.Value, faces: browser.Value, indices: browser.Value) -> f64 {
     let remap = b.remap
     let ids = b.ids
-    let indices = browser.New(env.Uint32Array, faces.length)
     var n = 0
     for i in 0..faces.length {
         let id = faces[i]
@@ -579,14 +577,27 @@ func packRegion(b: browser.Value, faces: browser.Value) -> browser.Value {
         }
         indices[i] = remap[id]
     }
-    let vertices = browser.New(env.Float32Array, 8 * n)
     for i in 0..n {
-        let id = ids[i]
-        remap[id] = -1
+        remap[ids[i]] = -1
+    }
+    return n
+}
+
+func regionVertices(b: browser.Value, first: f64, ids: browser.Value, n: f64) -> browser.Value {
+    let vertices = browser.New(browser.Global().Float32Array, 8 * n)
+    for i in 0..n {
+        let id = first + ids[i]
         for j in 0..8 {
             vertices[8 * i + j] = b.vertices[8 * id + j]
         }
     }
+    return vertices
+}
+
+func packRegion(b: browser.Value, faces: browser.Value) -> browser.Value {
+    let indices = browser.New(browser.Global().Uint32Array, faces.length)
+    let n = indexRegion(b, faces, indices)
+    let vertices = regionVertices(b, 0, b.ids, n)
     return browser.Object.{ vertices: vertices, indices: indices, error: 0, left: -1, right: -1 }
 }
 
@@ -846,9 +857,15 @@ func fieldRegion(b: browser.Value, first: f64, w: f64, h: f64) -> f64 {
     return b.nodes.length - 1
 }
 
-func fieldPatch(b: browser.Value, first: f64, w: f64, h: f64, step: f64) -> browser.Value {
+// Patches with the same dimensions and sample step use identical
+// triangles. Build them once and keep sample offsets relative to the
+// top-left corner. Heights and interpolation errors stay per patch.
+func fieldPattern(b: browser.Value, w: f64, h: f64, step: f64) -> browser.Value {
     let env = browser.Global()
-    let m = env.Math
+    let key = env.String(w) + "/" + h + "/" + step
+    if b.patterns.has(key) {
+        return b.patterns.get(key)
+    }
     let cols = w / step
     let rows = h / step
     // Each perimeter cell adds two fan triangles. Each boundary edge
@@ -860,10 +877,9 @@ func fieldPatch(b: browser.Value, first: f64, w: f64, h: f64, step: f64) -> brow
     }
     let faces = browser.New(env.Uint32Array, 3 * (2 * cols * rows + extra))
     var at = 0
-    var peak = 0
     for z in 0..rows {
         for x in 0..cols {
-            let a = first + step * (z * b.row + x)
+            let a = step * (z * b.row + x)
             let p = a + b.row * step
             let q = p + step
             let r = a + step
@@ -903,17 +919,34 @@ func fieldPatch(b: browser.Value, first: f64, w: f64, h: f64, step: f64) -> brow
                 faces[at + 5] = r
                 at += 6
             }
-            if step > 1 {
-                peak = m.max(peak, fieldError(b, a, step, outer))
-            }
         }
     }
     ensure(at == faces.length, "Incorrect heightfield page size")
-    let node = packRegion(b, faces)
+    let count = indexRegion(b, faces, faces)
+    let pattern = browser.Object.{ ids: b.ids.slice(0, count), indices: faces }
+    b.patterns.set(key, pattern)
+    return pattern
+}
+
+func fieldPatch(b: browser.Value, first: f64, w: f64, h: f64, step: f64) -> browser.Value {
+    let m = browser.Global().Math
+    let pattern = fieldPattern(b, w, h, step)
+    let vertices = regionVertices(b, first, pattern.ids, pattern.ids.length)
+    var error = 0
     if step > 1 {
-        node.error = m.hypot(peak, b.rounding)
+        let cols = w / step
+        let rows = h / step
+        var peak = 0
+        for z in 0..rows {
+            for x in 0..cols {
+                let a = first + step * (z * b.row + x)
+                let outer = x == 0 || x + 1 == cols || z == 0 || z + 1 == rows
+                peak = m.max(peak, fieldError(b, a, step, outer))
+            }
+        }
+        error = m.hypot(peak, b.rounding)
     }
-    return node
+    return browser.Object.{ vertices: vertices, indices: pattern.indices, left: -1, right: -1, error: error }
 }
 
 func checkClusterInput(geometry: browser.Value) {
@@ -980,6 +1013,7 @@ func clusterMesh(geometry: browser.Value, options: browser.Value) -> browser.Val
     b.remap = browser.New(env.Int32Array, n).fill(-1)
     b.ids = browser.New(env.Uint32Array, m.min(n, 6 * maxTriangles))
     if field {
+        b.patterns = browser.New(env.Map)
         b.row = m.sqrt(n)
         b.rounding = rounding
         let side = b.row - 1
@@ -1015,6 +1049,25 @@ func clusterMesh(geometry: browser.Value, options: browser.Value) -> browser.Val
     return browser.Object.{ nodes: b.nodes, overview: b.overview, pages: m.min(pages, b.nodes.length), perFrame: perFrame, errorPixels: error }
 }
 
+// A transferable buffer may occur only once in a postMessage list.
+// Leave shared index arrays in place when the tree crosses a worker.
+@export("clusterBuffers")
+func clusterBuffers(tree: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let buffers = browser.New(env.Set)
+    if tree {
+        if tree.overview {
+            buffers.add(tree.overview.vertices.buffer)
+            buffers.add(tree.overview.indices.buffer)
+        }
+        for node in tree.nodes {
+            buffers.add(node.vertices.buffer)
+            buffers.add(node.indices.buffer)
+        }
+    }
+    return env.Array.from(buffers)
+}
+
 // A dedicated Kuda module calls this once from main. Only the compact
 // input arrays cross into the worker, never a scene, device or material.
 @export("clusterWorker")
@@ -1024,16 +1077,7 @@ func clusterWorker() {
     env.onmessage = |event: browser.Value| {
         browser.Try(|unused: browser.Value| {
             let tree = clusterMesh(event.data.geometry, event.data.options)
-            let buffers = []
-            if tree {
-                if tree.overview {
-                    buffers.push(tree.overview.vertices.buffer, tree.overview.indices.buffer)
-                }
-                for node in tree.nodes {
-                    buffers.push(node.vertices.buffer, node.indices.buffer)
-                }
-            }
-            env.postMessage(browser.Object.{ tree: tree }, buffers)
+            env.postMessage(browser.Object.{ tree: tree }, clusterBuffers(tree))
         }, |error: browser.Value| {
             env.postMessage(browser.Object.{ error: env.String(error.message ?? error) })
         })

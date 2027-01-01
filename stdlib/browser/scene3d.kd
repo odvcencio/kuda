@@ -1573,6 +1573,7 @@ func pageReader(item: browser.Value) -> browser.Value {
     require(env.Number.isInteger(tree.perFrame) && tree.perFrame >= 1 && tree.perFrame <= 32, "invalid geometry upload budget")
     let tolerance = setting(tree.errorPixels, 0.01, 32768)
     let g = browser.Object.{ item: item, extent: [0, 0, 0], nodes: [], boxes: [], size: tree.pages, perFrame: tree.perFrame, tolerance: tolerance, maxVertices: 0, maxIndices: 0, hostBytes: 0 }
+    let seen = browser.New(env.Set)
     let overview = tree.overview
     if (overview ?? null) != null {
         let v = overview.vertices
@@ -1580,9 +1581,11 @@ func pageReader(item: browser.Value) -> browser.Value {
         meshShape(v, ix)
         require(ix.constructor == env.Uint32Array && v.length <= vertices.length && ix.length <= indices.length, "invalid geometry overview")
         g.overview = browser.Object.{ vertices: v, indices: ix }
+        seen.add(v)
+        seen.add(ix)
         g.hostBytes += v.byteLength + ix.byteLength
     }
-    return browser.Object.{ group: g, part: g.overview, vertices: vertices, indices: indices, nodes: nodes, used: browser.New(env.Uint8Array, nodes.length), vertex: 0, corner: 0, triangles: 0, links: 0 }
+    return browser.Object.{ group: g, seen: seen, part: g.overview, vertices: vertices, indices: indices, nodes: nodes, used: browser.New(env.Uint8Array, nodes.length), vertex: 0, corner: 0, triangles: 0, links: 0 }
 }
 
 // Both creation paths use this reader. Asynchronous setup can yield
@@ -1643,7 +1646,16 @@ func readRegion(r: browser.Value) -> browser.Value {
         // are in flight. The caller owns the immutable array contents.
         g.nodes.push(browser.Object.{ left: node.left, right: node.right, error: node.error, vertices: v, indices: ix })
         g.boxes.push(box)
-        g.hostBytes += v.byteLength + ix.byteLength
+        if !r.seen.has(v) {
+            r.seen.add(v)
+            g.hostBytes += v.byteLength
+        }
+        if r.seen.has(ix) {
+            g.sharedIndices = true
+        } else {
+            r.seen.add(ix)
+            g.hostBytes += ix.byteLength
+        }
         if i + 1 < nodes.length {
             g.maxVertices = m.max(g.maxVertices, v.length / 8)
             g.maxIndices = m.max(g.maxIndices, ix.length)
@@ -1732,6 +1744,34 @@ func pageLayout(g: browser.Value, vertices: bool, first: f64) -> browser.Value {
     return browser.Object.{ first: first, stride: stride, length: next }
 }
 
+// Page slots normally hold independent index streams. On a regular
+// grid many pages use exactly the same immutable typed array. Keep one
+// copy per pattern only if it fits in less space than the slot layout.
+func indexLayout(g: browser.Value, first: f64) -> browser.Value {
+    let plan = pageLayout(g, false, first)
+    if !g.sharedIndices {
+        return plan
+    }
+    let patterns = browser.New(browser.Global().Map)
+    let count = g.nodes.length - 1
+    var next = first
+    for i in 0..count {
+        let indices = g.nodes[i].indices
+        if !patterns.has(indices) {
+            patterns.set(indices, next)
+            next += indices.length
+            if next >= plan.length {
+                return plan
+            }
+        }
+    }
+    for i in 0..count {
+        let node = g.nodes[i]
+        node.firstIndex = patterns.get(node.indices)
+    }
+    return browser.Object.{ length: next, patterns: patterns, fixed: true }
+}
+
 func clusterBuffer(s: browser.Value, item: browser.Value, plan: browser.Value) -> browser.Value {
     let env = browser.Global()
     let u = env.GPUBufferUsage
@@ -1766,7 +1806,7 @@ func clusterBuffer(s: browser.Value, item: browser.Value, plan: browser.Value) -
         0
     }
     g.vertexLayout = pageLayout(g, true, extraV / 32 + root.vertices.length / 8)
-    g.indexLayout = pageLayout(g, false, extraI / 4 + root.indices.length)
+    g.indexLayout = indexLayout(g, extraI / 4 + root.indices.length)
     let vb = g.vertexLayout.length * 32
     let ib = g.indexLayout.length * 4
     let limit = s.device.limits.maxBufferSize
@@ -1785,6 +1825,13 @@ func clusterBuffer(s: browser.Value, item: browser.Value, plan: browser.Value) -
     g.commands = browser.New(env.Uint32Array, g.size * 5)
     g.vertices = allocate(s, vb, u.VERTEX + u.COPY_DST)
     g.indices = allocate(s, ib, u.INDEX + u.COPY_DST)
+    if g.indexLayout.fixed {
+        let patterns = g.indexLayout.patterns
+        for ix in patterns.keys() {
+            s.device.queue.writeBuffer(g.indices, 4 * patterns.get(ix), ix)
+        }
+        g.indexLayout.patterns = null
+    }
     if g.overview {
         s.device.queue.writeBuffer(g.vertices, 0, fixed.vertices)
         s.device.queue.writeBuffer(g.indices, 0, fixed.indices)
@@ -1821,7 +1868,9 @@ func uploadRegion(s: browser.Value, g: browser.Value, page: f64, index: f64) {
     }
     words[page * 5] = node.indices.length
     s.device.queue.writeBuffer(g.vertices, 32 * words[page * 5 + 3], node.vertices)
-    s.device.queue.writeBuffer(g.indices, 4 * words[page * 5 + 2], node.indices)
+    if page == 0 || !g.indexLayout.fixed {
+        s.device.queue.writeBuffer(g.indices, 4 * words[page * 5 + 2], node.indices)
+    }
     s.geometryPages.uploads += 1
 }
 
