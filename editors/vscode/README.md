@@ -8,10 +8,10 @@ This extension colours `.kd` and `.kdm` files and connects VS Code to `kuda lsp`
 2. Link the extension into your VS Code folder. On Linux or macOS, run this in the top folder of a checkout:
 
    ```sh
-   ln -s "$PWD/editors/vscode" "$HOME/.vscode/extensions/odvcencio.kuda-lang-0.1.0"
+   ln -s "$PWD/editors/vscode" "$HOME/.vscode/extensions/odvcencio.kuda-lang-0.25.0"
    ```
 
-   On Windows, copy `editors/vscode` into the extensions folder of VS Code. The extension needs a `kuda` that it can start. The release archives are for Linux; [the compiler manual](../../kudac/standalone/README.md#run-the-compiler-on-windows) says how to build a `kuda.exe`.
+   On Windows, copy `editors/vscode` into the extensions folder of VS Code. The extension needs a `kuda` that it can start. Release archives are published for Linux (`amd64`/`arm64`), macOS (`arm64`), and Windows (`amd64`); [the compiler manual](../../kudac/standalone/README.md#run-the-compiler-on-windows) also documents building `kuda.exe` from source.
 
 3. Reload the VS Code window and open the folder of a Kuda project.
 
