@@ -1,6 +1,8 @@
 #!/usr/bin/env -S kuda run
 
 // Package an independently rebuilt compiler. Run from a clean checkout.
+import std.crypto
+
 var buffer: [262144]u8
 
 var size: usize
@@ -9,7 +11,11 @@ var storage: [65536]u8
 
 var end: usize
 
-func append(a: str, b: str) -> str {
+func append(a: str, b: str) -> str uses /io/stderr:wo {
+    if a.len > storage.len - end || b.len > storage.len - end - a.len {
+        eprintln("package_selfhost_native: storage buffer exhausted")
+        os.exit(1)
+    }
     let start = end
     for i in 0..a.len {
         storage[end] = a[i]
@@ -97,8 +103,9 @@ func armCheck(dir: str, root: str, host: str) ! uses /fs:rw, /proc:exec, /io/std
 
 func main() ! uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     let both = os.argc() == 4 && os.argv(3) == "--both"
-    if os.argc() != 3 && !both {
-        eprintln("usage: package_selfhost_native compiler-elf new-output-directory [--both]")
+    let allPlatforms = os.argc() == 4 && os.argv(3) == "--all-platforms"
+    if os.argc() != 3 && !both && !allPlatforms {
+        eprintln("usage: package_selfhost_native compiler-elf new-output-directory [--both|--all-platforms]")
         fail 2
     }
     var status: [3]str = ["git", "status", "--porcelain"]
@@ -119,13 +126,330 @@ func main() ! uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     let host = append(check, "/four/program")
     var version: [2]str = [host, "version"]
     assert(str.contains(run(version), "linux/amd64"))
-    packageCompiler(dir, host, host, false)?
-    if both {
+    packageCompiler(dir, host, host, "linux/amd64", false)?
+    if both || allPlatforms {
         let arm = append(dir, "/compiler-arm64")
         var buildArm: [8]str = [host, "build", "--platform=linux/arm64", "--bundle", "kudac/standalone/native.libs", "-o", arm, "kudac/standalone"]
         run(buildArm)
-        packageCompiler(dir, arm, host, true)?
+        packageCompiler(dir, arm, host, "linux/arm64", both || hasTool("qemu-aarch64"))?
     }
+    if allPlatforms {
+        let darwin = append(dir, "/compiler-darwin-arm64")
+        var buildDarwin: [8]str = [host, "build", "--platform=darwin/arm64", "--bundle", "kudac/standalone/native.libs", "-o", darwin, "kudac/standalone"]
+        run(buildDarwin)
+        packageCompiler(dir, darwin, host, "darwin/arm64", false)?
+        let windows = append(dir, "/compiler-windows-amd64.exe")
+        var buildWin: [8]str = [host, "build", "--platform=windows/amd64", "--bundle", "kudac/standalone/native.libs", "-o", windows, "kudac/standalone"]
+        run(buildWin)
+        packageCompiler(dir, windows, host, "windows/amd64", false)?
+    }
+}
+
+func readLE(data: []u8, off: usize, width: usize) -> u64 {
+    var val: u64
+    for i in 0..width {
+        val |= (data[off + i] as u64) << ((i * 8) as u64)
+    }
+    return val
+}
+
+func readBE(data: []u8, off: usize, width: usize) -> u64 {
+    var val: u64
+    for i in 0..width {
+        val = (val << 8) | (data[off + i] as u64)
+    }
+    return val
+}
+
+func hasTool(name: str) -> bool uses /proc:exec, /io/stderr:wo {
+    var out: [1024]u8
+    var n: usize
+    var cmd: [5]str = ["/bin/sh", "-c", "command -v \"$1\" >/dev/null 2>&1", "--", name]
+    let r = proc.run("/usr/bin/env", cmd[..], b"", out[..], &mut n, 10000)
+    if r.err != 0 {
+        eprintln("package_selfhost_native: failed probing {} (error {})", name, r.err)
+        os.exit(1)
+    }
+    if r.val == 0 {
+        return true
+    }
+    if r.val == 1 || r.val == 127 {
+        return false
+    }
+    eprintln("package_selfhost_native: unexpected status {} probing {}", r.val, name)
+    os.exit(1)
+    return false
+}
+
+func armHeaderCheck(root: str) ! uses /fs:ro, /proc:exec, /io/stderr:wo {
+    let bin = append(root, "/bin/kuda")
+    let fd = fs.open_ro(bin)?
+    defer fs.close(fd)
+    var ehdr: [64]u8
+    let rd = fs.pread(fd, 0, ehdr[..])?
+    guard rd == ehdr.len && ehdr[0] == 0x7f && ehdr[1] == 69 && ehdr[2] == 76 && ehdr[3] == 70 && ehdr[4] == 2 && ehdr[5] == 1 else {
+        eprintln("linux/arm64 binary is not a little-endian ELF64 file")
+        fail 22
+    }
+    let eType = readLE(ehdr[..], 16, 2)
+    let eMachine = readLE(ehdr[..], 18, 2)
+    guard (eType == 2 || eType == 3) && eMachine == 183 else {
+        eprintln("linux/arm64 binary is not an AArch64 executable (type {}, machine {})", eType, eMachine)
+        fail 22
+    }
+    var audit: [4]str = ["LC_ALL=C", "readelf", "-hlWd", bin]
+    let headers = runView(audit)
+    assert(str.contains(headers, "AArch64"))
+    assert(!str.contains(headers, "INTERP") && !str.contains(headers, "NEEDED") && !str.contains(headers, "RWE"))
+}
+
+const (
+    MachMagic64: u64 = 0xfeedfacf
+    CpuTypeArm64: u64 = 0x0100000c
+    MhExecute: u64 = 2
+    LcMain: u64 = 0x80000028
+    LcBuildVersion: u64 = 0x32
+    PlatformMacOS: u64 = 1
+    LcCodeSignature: u64 = 0x1d
+    CsMagicEmbeddedSig: u64 = 0xfade0cc0
+    CsMagicCodeDir: u64 = 0xfade0c02
+    CsAdhocFlag: u64 = 0x2
+    CsPageSize: usize = 4096
+    CsPageShift: u64 = 12
+    CsHashSha256: u64 = 2
+    CsHashLen: usize = 32
+    CsMaxSigBytes: usize = 1048576
+    MzMagic: u64 = 0x5a4d
+    PeMagic: u64 = 0x00004550
+    MachineAmd64: u64 = 0x8664
+    Pe32PlusMagic: u64 = 0x020b
+    OptHeaderSize: u64 = 240
+    SubsystemCui: u64 = 3
+    PeScnMemExecute: u64 = 0x20000000
+)
+
+// Validate Mach-O 64-bit ARM64 macOS executable header, load commands,
+// embedded ad-hoc CodeDirectory metadata, and every 4 KiB page SHA-256 hash.
+func verifyMachO(path: str) ! uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let fd = fs.open_ro(path)?
+    defer fs.close(fd)
+    let fsize = fs.fsize(fd)?
+    guard fsize >= 4096 else {
+        eprintln("darwin/arm64 binary too small: {} bytes", fsize)
+        fail 22
+    }
+    var hdr: [4096]u8
+    let rd = fs.pread(fd, 0, hdr[..])?
+    guard rd == hdr.len else {
+        eprintln("darwin/arm64 short header read: {} bytes", rd)
+        fail 5
+    }
+    guard readLE(hdr[..], 0, 4) == MachMagic64 && readLE(hdr[..], 4, 4) == CpuTypeArm64 && readLE(hdr[..], 12, 4) == MhExecute else {
+        eprintln("darwin/arm64 invalid Mach-O 64-bit ARM64 header")
+        fail 22
+    }
+    let ncmds = readLE(hdr[..], 16, 4) as usize
+    let sizeofcmds = readLE(hdr[..], 20, 4) as usize
+    guard sizeofcmds <= hdr.len - 32 else {
+        eprintln("darwin/arm64 load commands exceed header buffer")
+        fail 22
+    }
+    let endCmds = 32 + sizeofcmds
+    var at: usize = 32
+    var foundSig = false
+    var foundMacOS = false
+    var foundMain = false
+    var entryOff: u64
+    var sigOff: u64
+    var sigSize: u64
+    for _ in 0..ncmds {
+        guard at + 8 <= endCmds else {
+            eprintln("darwin/arm64 truncated load command")
+            fail 22
+        }
+        let cmd = readLE(hdr[..], at, 4)
+        let cmdsize = readLE(hdr[..], at + 4, 4) as usize
+        guard cmdsize >= 8 && cmdsize <= endCmds - at else {
+            eprintln("darwin/arm64 invalid load command size")
+            fail 22
+        }
+        if cmd == LcBuildVersion {
+            guard cmdsize >= 24 && !foundMacOS else {
+                eprintln("darwin/arm64 invalid LC_BUILD_VERSION command")
+                fail 22
+            }
+            guard readLE(hdr[..], at + 8, 4) == PlatformMacOS else {
+                eprintln("darwin/arm64 LC_BUILD_VERSION platform is not macOS")
+                fail 22
+            }
+            foundMacOS = true
+        } else if cmd == LcMain {
+            guard cmdsize == 24 && !foundMain else {
+                eprintln("darwin/arm64 invalid LC_MAIN command")
+                fail 22
+            }
+            entryOff = readLE(hdr[..], at + 8, 8)
+            foundMain = true
+        } else if cmd == LcCodeSignature {
+            guard cmdsize == 16 && !foundSig else {
+                eprintln("darwin/arm64 invalid LC_CODE_SIGNATURE command")
+                fail 22
+            }
+            sigOff = readLE(hdr[..], at + 8, 4)
+            sigSize = readLE(hdr[..], at + 12, 4)
+            foundSig = true
+        }
+        at += cmdsize
+    }
+    guard foundMacOS && foundMain && foundSig && at == endCmds else {
+        eprintln("darwin/arm64 missing macOS LC_BUILD_VERSION, LC_MAIN, or LC_CODE_SIGNATURE")
+        fail 22
+    }
+    guard entryOff > 0 && entryOff < sigOff && sigOff > 0 && sigSize >= 120 && sigSize <= (CsMaxSigBytes as u64) && sigOff <= (fsize as u64) && sigSize == (fsize as u64) - sigOff else {
+        eprintln("darwin/arm64 invalid entry or LC_CODE_SIGNATURE bounds")
+        fail 22
+    }
+    let sigLen = sigSize as usize
+    arena sigArena(1048576) {
+        var sig = sigArena.alloc_zeroed(sigLen)
+        var got: usize
+        while got < sigLen {
+            let chunk = fs.pread(fd, (sigOff as usize) + got, sig[got..sigLen])?
+            guard chunk > 0 else {
+                eprintln("darwin/arm64 short LC_CODE_SIGNATURE read")
+                fail 5
+            }
+            got += chunk
+        }
+        let superMagic = readBE(sig[..], 0, 4)
+        let superLen = readBE(sig[..], 4, 4)
+        let blobCount = readBE(sig[..], 8, 4)
+        let blobType = readBE(sig[..], 12, 4)
+        let blobOff = readBE(sig[..], 16, 4)
+        guard superMagic == CsMagicEmbeddedSig && superLen == sigSize && blobCount == 1 && blobType == 0 && blobOff == 20 else {
+            eprintln("darwin/arm64 invalid SuperBlob header")
+            fail 22
+        }
+        let cdLen = sigLen - 20
+        let cd = sig[20..sigLen]
+        let dirMagic = readBE(cd, 0, 4)
+        let dirLen = readBE(cd, 4, 4)
+        let dirFlags = readBE(cd, 12, 4)
+        let hashOff = readBE(cd, 16, 4) as usize
+        let identOff = readBE(cd, 20, 4) as usize
+        let nSpecial = readBE(cd, 24, 4)
+        let nSlots = readBE(cd, 28, 4) as usize
+        let codeLimit = readBE(cd, 32, 4)
+        let hashSize = cd[36] as usize
+        let hashType = cd[37] as u64
+        let pageLog2 = cd[39] as u64
+        let pages = ((sigOff as usize) + CsPageSize - 1) / CsPageSize
+        guard dirMagic == CsMagicCodeDir && dirLen == (cdLen as u64) && (dirFlags & CsAdhocFlag) != 0 && nSpecial == 0 && codeLimit == sigOff && nSlots == pages && hashSize == CsHashLen && hashType == CsHashSha256 && pageLog2 == CsPageShift && identOff < cdLen && hashOff <= cdLen && pages * CsHashLen <= cdLen - hashOff && hashOff + pages * CsHashLen == cdLen else {
+            eprintln("darwin/arm64 invalid ad-hoc CodeDirectory metadata")
+            fail 22
+        }
+        var pageBuf: [4096]u8
+        var digestBuf: [32]u8
+        for p in 0..pages {
+            let start = p * CsPageSize
+            var plen = CsPageSize
+            if plen > (sigOff as usize) - start {
+                plen = (sigOff as usize) - start
+            }
+            var readTotal: usize
+            while readTotal < plen {
+                let r = fs.pread(fd, start + readTotal, pageBuf[readTotal..plen])?
+                guard r > 0 else {
+                    eprintln("darwin/arm64 short page read at page {}", p)
+                    fail 5
+                }
+                readTotal += r
+            }
+            guard crypto.Sha256Into(pageBuf[0..plen], digestBuf[..]) else {
+                eprintln("darwin/arm64 sha256 failed on page {}", p)
+                fail 22
+            }
+            let slot = hashOff + p * CsHashLen
+            for k in 0..CsHashLen {
+                guard digestBuf[k] == cd[slot + k] else {
+                    eprintln("darwin/arm64 CodeDirectory page {} hash mismatch", p)
+                    fail 22
+                }
+            }
+        }
+        println("PASS verified darwin/arm64 Mach-O 64-bit ARM64 + ad-hoc LC_CODE_SIGNATURE ({} pages, {} bytes)", pages, fsize)
+    }
+}
+
+// Validate Windows AMD64 PE32+ header, section table file ranges, executable entry
+// section coverage, and exact mapped file size.
+func verifyPE(path: str) ! uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let fd = fs.open_ro(path)?
+    defer fs.close(fd)
+    let fsize = fs.fsize(fd)?
+    guard fsize >= 512 else {
+        eprintln("windows/amd64 binary too small: {} bytes", fsize)
+        fail 22
+    }
+    var hdr: [512]u8
+    let rd = fs.pread(fd, 0, hdr[..])?
+    guard rd == hdr.len else {
+        eprintln("windows/amd64 short header read: {} bytes", rd)
+        fail 5
+    }
+    guard readLE(hdr[..], 0, 2) == MzMagic else {
+        eprintln("windows/amd64 missing MZ DOS header")
+        fail 22
+    }
+    let pe = readLE(hdr[..], 60, 4) as usize
+    guard pe <= hdr.len - (24 + 240) else {
+        eprintln("windows/amd64 PE header offset out of range")
+        fail 22
+    }
+    let opt = pe + 24
+    let nsect = readLE(hdr[..], pe + 6, 2) as usize
+    guard readLE(hdr[..], pe, 4) == PeMagic && readLE(hdr[..], pe + 4, 2) == MachineAmd64 && readLE(hdr[..], pe + 20, 2) == OptHeaderSize && readLE(hdr[..], opt, 2) == Pe32PlusMagic && readLE(hdr[..], opt + 68, 2) == SubsystemCui && nsect >= 1 && nsect * 40 <= hdr.len - (opt + 240) else {
+        eprintln("windows/amd64 invalid PE32+ header")
+        fail 22
+    }
+    let entryRva = readLE(hdr[..], opt + 16, 4)
+    let sizeOfImage = readLE(hdr[..], opt + 56, 4)
+    let sizeOfHeaders = readLE(hdr[..], opt + 60, 4)
+    guard sizeOfHeaders > 0 && sizeOfHeaders <= (fsize as u64) && sizeOfHeaders <= sizeOfImage else {
+        eprintln("windows/amd64 invalid SizeOfHeaders or SizeOfImage")
+        fail 22
+    }
+    var maxFileEnd: u64 = sizeOfHeaders
+    var foundEntry = false
+    for i in 0..nsect {
+        let sec = opt + 240 + i * 40
+        let virtSize = readLE(hdr[..], sec + 8, 4)
+        let virtAddr = readLE(hdr[..], sec + 12, 4)
+        let rawSize = readLE(hdr[..], sec + 16, 4)
+        let rawPtr = readLE(hdr[..], sec + 20, 4)
+        let chars = readLE(hdr[..], sec + 36, 4)
+        guard virtAddr <= sizeOfImage && virtSize <= sizeOfImage - virtAddr else {
+            eprintln("windows/amd64 section {} exceeds SizeOfImage", i)
+            fail 22
+        }
+        if rawSize > 0 {
+            guard rawPtr >= sizeOfHeaders && rawPtr <= (fsize as u64) && rawSize <= (fsize as u64) - rawPtr else {
+                eprintln("windows/amd64 section {} truncated or out of bounds", i)
+                fail 22
+            }
+            if rawPtr + rawSize > maxFileEnd {
+                maxFileEnd = rawPtr + rawSize
+            }
+            if (chars & PeScnMemExecute) != 0 && entryRva >= virtAddr && entryRva - virtAddr < rawSize {
+                foundEntry = true
+            }
+        }
+    }
+    guard foundEntry && maxFileEnd == (fsize as u64) else {
+        eprintln("windows/amd64 missing executable entry section or mismatched file size")
+        fail 22
+    }
+    println("PASS verified windows/amd64 PE32+ executable (MZ/PE/0x8664, {} sections, {} bytes)", nsect, fsize)
 }
 
 // Both native compilers generate the geometry, compile the same Kuda
@@ -265,13 +589,23 @@ func flushLsBatch(batch: []str, batchLen: &mut usize, mut combined: []mut u8, co
     * batchLen = 3
 }
 
-func packageCompiler(dir: str, source: str, host: str, arm: bool) ! uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+func packageCompiler(dir: str, source: str, host: str, platform: str, runQemu: bool) ! uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let storageMark = end
+    let arm = platform == "linux/arm64"
+    let darwin = platform == "darwin/arm64"
+    let windows = platform == "windows/amd64"
     var name = "kuda-selfhost-linux-amd64"
+    var binRel = "bin/kuda"
     if arm {
         name = "kuda-selfhost-linux-arm64"
+    } else if darwin {
+        name = "kuda-selfhost-darwin-arm64"
+    } else if windows {
+        name = "kuda-selfhost-windows-amd64"
+        binRel = "bin/kuda.exe"
     }
     let root = append(dir, append("/", name))
-    let compiler = append(root, "/bin/kuda")
+    let compiler = append(root, append("/", binRel))
     var install: [4]str = ["install", "-Dm755", source, compiler]
     run(install)
     // Read the same library paths as the compiler. Keep unbundled modules
@@ -403,17 +737,28 @@ func packageCompiler(dir: str, source: str, host: str, arm: bool) ! uses /fs:rw,
         save(append(root, "/REVISION"))?
         sums[count] = "README.md"
         sums[count + 1] = "REVISION"
-        sums[count + 2] = "bin/kuda"
+        sums[count + 2] = binRel
         runView(sums[0..count + 3])
         let finalBytes = fs.pwrite(fd, offset, buffer[0..size])?
         if finalBytes != size {
             fail 5
         }
     }
-    checkSelena(root, arm)
     if arm {
-        armCheck(dir, root, host)?
+        if runQemu {
+            checkSelena(root, true)
+            armCheck(dir, root, host)?
+        } else {
+            armHeaderCheck(root)?
+            println("PASS verified linux/arm64 ELF64 AArch64 static header")
+            println("NOTE qemu-aarch64 not found; skipping emulated linux/arm64 round-trip checks")
+        }
+    } else if darwin {
+        verifyMachO(compiler)?
+    } else if windows {
+        verifyPE(compiler)?
     } else {
+        checkSelena(root, false)
         var compileProbe: [8]str = ["-C", root, "PATH=", "./bin/kuda", "build", "-o", "../amd64-target", "kudac/standalone/testdata/target.kd"]
         run(compileProbe)
         var probe: [3]str = ["-C", root, "../amd64-target"]
@@ -444,4 +789,5 @@ func packageCompiler(dir: str, source: str, host: str, arm: bool) ! uses /fs:rw,
     let digest = run(sha)
     save(append(root, ".tar.gz.sha256"))?
     println("{}", digest)
+    end = storageMark
 }

@@ -9,7 +9,7 @@ Kuda's compiler is written in Kuda. A working `kuda` executable, called the **se
 | Trying a compiler edit | [Build one candidate](#try-a-compiler-edit) and run the affected tests | The new code builds and handles those cases |
 | Updating `dist/kuda` | [Run the build task](#rebuild-it-with-one-command) | Two successive builds produce identical bytes |
 | Preparing a compiler or runtime change for review | [Run the isolated bootstrap](#check-it-in-isolation) | The compiler reproduces itself with both the checkout and its embedded bundle |
-| Preparing a Linux release | [Run the packager](#check-the-release-archives) | The isolated check passes, the archive contains the inputs needed to rebuild, and the packaged test suites pass |
+| Preparing a release | [Run the packager](#check-the-release-archives) | The isolated check passes, each archive contains the inputs needed to rebuild, binary headers validate, and the packaged Linux test suites pass |
 
 ## Try a compiler edit
 
@@ -66,7 +66,7 @@ A compiler that builds an exact copy of itself has reached a **fixed point**.
 
 `--bundle` puts the files that `native.libs` lists into the compiler: the library, the grammar and the parts that go into each program. That is why `kuda` works as one file with no folder beside it.
 
-To build the compiler for another system, repeat the last `kuda build` with `--platform=linux/arm64`, `--platform=darwin/arm64` (macOS on Apple silicon) or `--platform=windows/amd64`, and another output name. Release archives exist only for Linux.
+To build the compiler for another system, repeat the last `kuda build` with `--platform=linux/arm64`, `--platform=darwin/arm64` (macOS on Apple silicon) or `--platform=windows/amd64`, and another output name. Use `--all-platforms` with the packager below to archive all four targets with verified headers and `SHA256SUMS`.
 
 ## Check it in isolation
 
@@ -99,9 +99,10 @@ Run the packager from a clean Linux/amd64 checkout. Pick a new output directory.
 seed="$(command -v kuda)"
 mkdir -p dist
 "$seed" run scripts/package_selfhost_native.kd -- "$seed" "$PWD/dist/release-check" --both
+"$seed" run scripts/package_selfhost_native.kd -- "$seed" "$PWD/dist/release-all" --all-platforms
 ```
 
-The packager runs the four stages, rebuilds from the packaged files and runs the release suites. With `--both`, it also checks that the Linux/arm64 compiler reproduces both itself and the Linux/amd64 compiler. Omit `--both` to package only Linux/amd64.
+The packager runs the four stages, rebuilds from the packaged files and runs the release suites. With `--both`, it also checks that the Linux/arm64 compiler reproduces both itself and the Linux/amd64 compiler. With `--all-platforms`, it additionally cross-builds and archives `linux/arm64` (ELF64 AArch64 header check, plus emulated round-trip checks when `qemu-aarch64` is on `PATH`), `darwin/arm64` (Mach-O 64-bit ARM64 magic and ad-hoc `LC_CODE_SIGNATURE` check), and `windows/amd64` (PE32+ `bin/kuda.exe` `MZ`/`PE\0\0`/`0x8664` check), each with `SHA256SUMS`, `.tar.gz`, and `.tar.gz.sha256`. Omit both flags to package only Linux/amd64.
 
 The compiler manual describes [this check](../kudac/standalone/README.md#verify-the-bootstrap-in-isolation) and [the release archives](../kudac/standalone/README.md#package-a-verified-compiler) in full.
 

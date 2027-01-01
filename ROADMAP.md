@@ -8,14 +8,14 @@ The pre-`v1.0` course moves Kuda through four milestones toward a frozen `v0.30.
 
 ### Milestone 1 (`v0.25.0`) — Zero rough edges & multi-OS host toolchain
 
-- **Compiler, bounds, and I/O fixes (`#609`):** resolve remaining MIR, bounds-checking, and runtime I/O issues surfaced in real workloads.
-- **Sandboxed test execution (`#620`):** add `kuda test --cell` so test suites can run inside sealed worker isolation.
-- **Linux desktop input & resize (`#560`):** add Linux gamepad support and live X11 window resize handling in the native window runtime.
-- **Embedded-asset tests:** add `kuda test --embed` so `@embed_bytes` tests run directly without manual wrapper harnesses.
-- **Full non-`main` `uses` enforcement:** close remaining capability-checking gaps beyond currently enforced declared non-`main` `uses` rows (`kudac/standalone/authority.kd`), including transitive and undeclared library/helper boundaries.
-- **Explicit `Vec<T, N>` on `wasm32` `simd128`:** lower explicit SIMD vector types directly to WebAssembly `0xfd` `simd128` instructions.
-- **Close remaining `KD2415` paper cuts:** eliminate remaining false positives and rough edges around `KD2415`.
-- **First-class native host compilers:** ship native `darwin/arm64` and `windows/amd64` host compiler releases with self-host fixed-point receipts alongside `linux/amd64`.
+- [x] **Compiler, bounds, and I/O fixes (`#609`):** resolved MIR, bounds-checking, and runtime I/O issues surfaced in real workloads.
+- [x] **Sandboxed test execution (`#620`):** added `kuda test --cell` so test suites can run inside sealed worker isolation on Linux.
+- [x] **Linux desktop input & resize (`#560`):** added Linux gamepad support and live X11 window resize handling in the native window runtime.
+- [x] **Embedded-asset tests (`#629`):** added `kuda test --embed` so `@embed_bytes` tests run directly without manual wrapper harnesses.
+- [ ] **Full non-`main` `uses` enforcement:** close remaining capability-checking gaps beyond currently enforced declared non-`main` `uses` rows (`kudac/standalone/authority.kd`), including transitive and undeclared library/helper boundaries.
+- [x] **Explicit `Vec<T, N>` on `wasm32` `simd128` (`#631`):** lowered explicit SIMD vector types directly to WebAssembly `0xfd` `simd128` instructions.
+- [ ] **Close remaining `KD2415` paper cuts:** eliminate remaining false positives and rough edges around `KD2415`.
+- [ ] **First-class native host compilers:** ship native `darwin/arm64` and `windows/amd64` host compiler releases with self-host fixed-point receipts alongside `linux/amd64` (`scripts/package_selfhost_native.kd --all-platforms` packages all four targets with verified headers and checksums; native macOS/Windows runner receipts pending).
 
 ### Milestone 2 (`v0.26.0`) — Instant builds & clean ecosystem consolidation
 
