@@ -1,0 +1,594 @@
+#!/usr/bin/env -S kuda run
+
+// Cross-platform native self-host verification driver for CI and releases.
+//
+// Runs a Stage 1 -> Stage 2 -> Stage 3 native compiler rebuild using the
+// supplied host `kuda` binary, verifies that `stage2` and `stage3` match by
+// size, SHA-256 digest, and raw bytes, writes a fixed-point receipt, compiles
+// and runs the five portable runtime probes, and runs platform-appropriate
+// native test suites.
+//
+// Usage:
+//   kuda run scripts/ci_verify_native.kd -- <host-kuda> <out-dir> [options]
+//
+// Options:
+//   --platform=<os/arch>     Override host platform auto-detection
+//                            (linux/amd64, linux/arm64, darwin/arm64, windows/amd64)
+//   --suites=<a,b,...>       Run only the listed suite basenames under scripts/
+//   --darwin-tasks-dir=<dir> Folder holding Linux/amd64 results.txt for
+//                            test_kudac_darwin_tasks on darwin/arm64
+//   --receipt=<path>         Write receipt to <path> instead of <out-dir>/fixed-point.txt
+//   --skip-probes            Skip the five kudac/standalone/testdata probes
+//   --skip-suites            Skip test suites (run fixed-point and probes only)
+//   --smoke                  Run fixed-point verification and probes only
+//                            (alias for --skip-suites)
+import std.crypto
+
+const (
+    ByteCR: u8 = 13
+    ByteLF: u8 = 10
+    ByteComma: u8 = 44
+    ByteZero: u8 = 48
+    ByteLowerA: u8 = 97
+    PathPoolBytes: usize = 65536
+    OutBufBytes: usize = 262144
+    IoChunkBytes: usize = 65536
+    ReceiptBufBytes: usize = 4096
+    BuildTimeoutMs: i32 = 300000
+    ProbeTimeoutMs: i32 = 60000
+    MaxCustomSuites: usize = 32
+    BundleManifest: str = "kudac/standalone/native.libs"
+    CompilerPkg: str = "kudac/standalone"
+)
+
+var pathPool: [PathPoolBytes]u8
+
+var pathUsed: usize
+
+var outBuf: [OutBufBytes]u8
+
+var outLen: usize
+
+var chunkA: [IoChunkBytes]u8
+
+var chunkB: [IoChunkBytes]u8
+
+var receiptBuf: [ReceiptBufBytes]u8
+
+var customSuites: [MaxCustomSuites]str
+
+var customSuiteCount: usize
+
+func failMsg(msg: str) -> i32 uses /io/stderr:wo {
+    eprintln("ci_verify_native: {}", msg)
+    return 1
+}
+
+func join2(a: str, b: str) -> str uses /io/stderr:wo {
+    if a.len > pathPool.len - pathUsed || b.len > pathPool.len - pathUsed - a.len {
+        eprintln("ci_verify_native: path pool exhausted")
+        os.exit(1)
+    }
+    let start = pathUsed
+    for i in 0..a.len {
+        pathPool[pathUsed] = a[i]
+        pathUsed += 1
+    }
+    for i in 0..b.len {
+        pathPool[pathUsed] = b[i]
+        pathUsed += 1
+    }
+    return str.from_bytes(pathPool[start..pathUsed])
+}
+
+func join3(a: str, b: str, c: str) -> str uses /io/stderr:wo {
+    return join2(join2(a, b), c)
+}
+
+func trimRightEol(s: str) -> str {
+    var n = s.len
+    while n > 0 && (s[n - 1] == ByteLF || s[n - 1] == ByteCR) {
+        n -= 1
+    }
+    return str.slice(s, 0, n)
+}
+
+func hexNibble(v: u8) -> u8 {
+    if v < 10 {
+        return ByteZero + v
+    }
+    return ByteLowerA + (v - 10)
+}
+
+func formatU64(mut dst: []mut u8, val: u64) -> str {
+    var tmp: [24]u8
+    var k: usize = tmp.len
+    var v = val
+    if v == 0 {
+        k -= 1
+        tmp[k] = ByteZero
+    } else {
+        while v > 0 {
+            k -= 1
+            tmp[k] = ByteZero + ((v % 10u64) as u8)
+            v /= 10u64
+        }
+    }
+    let n = tmp.len - k
+    assert(n <= dst.len)
+    for i in 0..n {
+        dst[i] = tmp[k + i]
+    }
+    return str.from_bytes(dst[0..n])
+}
+
+func bufAppend(mut dst: []mut u8, pos: usize, s: str) -> !usize {
+    guard s.len <= dst.len - pos else {
+        fail 28
+    }
+    for i in 0..s.len {
+        dst[pos + i] = s[i]
+    }
+    return pos + s.len
+}
+
+func sha256AndSize(path: str, mut hexOut: []mut u8) -> !u64 uses /fs:ro {
+    guard hexOut.len >= 64 else {
+        fail 22
+    }
+    let fd = fs.open_ro(path)?
+    defer fs.close(fd)
+    let expected = fs.fsize(fd)?
+    var st = crypto.Sha256State.{  }
+    crypto.Sha256Init(&mut st)
+    var off: u64
+    while true {
+        let n = fs.pread(fd, off, chunkA[..])?
+        if n == 0 {
+            break
+        }
+        crypto.Sha256Update(&mut st, chunkA[0..n])
+        off += n as u64
+    }
+    guard off == expected else {
+        fail 5
+    }
+    var dig = crypto.Sha256Digest.{  }
+    crypto.Sha256Final(&mut st, &mut dig)
+    for i in 0..32 {
+        let b = dig.bytes[i]
+        hexOut[i * 2] = hexNibble((b >> 4) & 0x0f)
+        hexOut[i * 2 + 1] = hexNibble(b & 0x0f)
+    }
+    return off
+}
+
+func filesEqual(aPath: str, bPath: str) -> !bool uses /fs:ro {
+    let fdA = fs.open_ro(aPath)?
+    defer fs.close(fdA)
+    let fdB = fs.open_ro(bPath)?
+    defer fs.close(fdB)
+    let szA = fs.fsize(fdA)?
+    let szB = fs.fsize(fdB)?
+    if szA != szB {
+        return false
+    }
+    var off: u64
+    while off < szA {
+        let nA = fs.pread(fdA, off, chunkA[..])?
+        let nB = fs.pread(fdB, off, chunkB[..])?
+        if nA == 0 || nA != nB {
+            return false
+        }
+        for i in 0..nA {
+            if chunkA[i] != chunkB[i] {
+                return false
+            }
+        }
+        off += nA as u64
+    }
+    return true
+}
+
+func runCapture(bin: str, args: []str, timeoutMs: i32) -> i32 uses /proc:exec, /io/stderr:wo {
+    outLen = 0
+    let r = proc.run(bin, args, b"", outBuf[..], &mut outLen, timeoutMs)
+    if r.err != 0 {
+        eprintln("ci_verify_native: failed to execute {} (error {})", bin, r.err)
+        return -1
+    }
+    return r.val
+}
+
+func detectPlatform(versionLine: str) -> str {
+    if versionLine.contains("linux/amd64") {
+        return "linux/amd64"
+    }
+    if versionLine.contains("linux/arm64") {
+        return "linux/arm64"
+    }
+    if versionLine.contains("darwin/arm64") {
+        return "darwin/arm64"
+    }
+    if versionLine.contains("windows/amd64") {
+        return "windows/amd64"
+    }
+    return ""
+}
+
+func isKnownPlatform(p: str) -> bool {
+    return p == "linux/amd64" || p == "linux/arm64" || p == "darwin/arm64" || p == "windows/amd64"
+}
+
+func buildSelfhost(compiler: str, outPath: str, stageName: str) -> bool uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    fs.unlink(outPath)
+    println("==> Building {} ({})", stageName, outPath)
+    let args: [7]str = ["build", "--no-cache", "--bundle", BundleManifest, "-o", outPath, CompilerPkg]
+    let rc = runCapture(compiler, args[..], BuildTimeoutMs)
+    if rc != 0 {
+        eprintln("FAIL {} build failed (exit {})", stageName, rc)
+        if outLen > 0 {
+            eprintln("{}", str.from_bytes(outBuf[0..outLen]))
+        }
+        return false
+    }
+    return true
+}
+
+func parseCustomSuites(raw: str) -> bool uses /io/stderr:wo {
+    var start: usize
+    for i in 0..raw.len + 1 {
+        if i == raw.len || raw[i] == ByteComma {
+            if i > start {
+                if customSuiteCount >= customSuites.len {
+                    eprintln("ci_verify_native: too many suites in --suites (max {})", MaxCustomSuites)
+                    return false
+                }
+                customSuites[customSuiteCount] = str.slice(raw, start, i)
+                customSuiteCount += 1
+            }
+            start = i + 1
+        }
+    }
+    if customSuiteCount == 0 {
+        eprintln("ci_verify_native: --suites requires at least one suite name")
+        return false
+    }
+    return true
+}
+
+func writeReceipt(path: str, platform: str, versionLine: str, h1: str, s1: u64, h2: str, s2: u64, h3: str, s3: u64) ! uses /fs:rw {
+    var numBuf: [24]u8
+    var pos: usize
+    pos = bufAppend(receiptBuf[..], pos, "platform=")?
+    pos = bufAppend(receiptBuf[..], pos, platform)?
+    pos = bufAppend(receiptBuf[..], pos, "\nhost_version=")?
+    pos = bufAppend(receiptBuf[..], pos, versionLine)?
+    pos = bufAppend(receiptBuf[..], pos, "\nstage1_sha256=")?
+    pos = bufAppend(receiptBuf[..], pos, h1)?
+    pos = bufAppend(receiptBuf[..], pos, "\nstage1_bytes=")?
+    pos = bufAppend(receiptBuf[..], pos, formatU64(numBuf[..], s1))?
+    pos = bufAppend(receiptBuf[..], pos, "\nstage2_sha256=")?
+    pos = bufAppend(receiptBuf[..], pos, h2)?
+    pos = bufAppend(receiptBuf[..], pos, "\nstage2_bytes=")?
+    pos = bufAppend(receiptBuf[..], pos, formatU64(numBuf[..], s2))?
+    pos = bufAppend(receiptBuf[..], pos, "\nstage3_sha256=")?
+    pos = bufAppend(receiptBuf[..], pos, h3)?
+    pos = bufAppend(receiptBuf[..], pos, "\nstage3_bytes=")?
+    pos = bufAppend(receiptBuf[..], pos, formatU64(numBuf[..], s3))?
+    pos = bufAppend(receiptBuf[..], pos, "\nfixed_point=true\n")?
+    let res = fs.write_file(path, receiptBuf[0..pos])
+    if res.err != 0 || res.val != pos {
+        fail if res.err != 0 {
+            res.err
+        } else {
+            5
+        }
+    }
+}
+
+func runProbes(stage3: str, outDir: str, exeSuffix: str) -> bool uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let probeDir = join2(outDir, "/probes")
+    let mk = fs.mkdir_all(probeDir)
+    if mk.err != 0 {
+        eprintln("FAIL cannot create {} (error {})", probeDir, mk.err)
+        return false
+    }
+    let dataFile = join2(probeDir, "/runtime-data.bin")
+    let probes: [5]str = ["target", "runtime", "libraries", "vectors", "collections"]
+    for name in probes {
+        let src = join3("kudac/standalone/testdata/", name, ".kd")
+        let bin = join3(probeDir, join2("/", name), exeSuffix)
+        fs.unlink(bin)
+        let buildArgs: [4]str = ["build", "-o", bin, src]
+        let brc = runCapture(stage3, buildArgs[..], ProbeTimeoutMs)
+        if brc != 0 {
+            eprintln("FAIL probe build {} (exit {})\n{}", name, brc, str.from_bytes(outBuf[0..outLen]))
+            return false
+        }
+        if name == "runtime" {
+            fs.unlink(dataFile)
+        }
+        var rrc: i32
+        if name == "runtime" {
+            let runArgs: [1]str = [dataFile]
+            rrc = runCapture(bin, runArgs[..], ProbeTimeoutMs)
+        } else {
+            let empty: [0]str = []
+            rrc = runCapture(bin, empty[..], ProbeTimeoutMs)
+        }
+        let actual = trimRightEol(str.from_bytes(outBuf[0..outLen]))
+        let expected = join3("native ", name, " ok")
+        if rrc != 0 || actual != expected {
+            eprintln("FAIL probe {} (exit {}, got [{}], expected [{}])", name, rrc, actual, expected)
+            return false
+        }
+        println("PASS probe {}", name)
+    }
+    return true
+}
+
+func runOneSuite(stage3: str, name: str, outDir: str, darwinTasksDir: str) -> bool uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let script = join3("scripts/", name, ".kd")
+    if !fs.exists(script) {
+        eprintln("FAIL missing suite script {}", script)
+        return false
+    }
+    println("==> Running suite {}", name)
+    var rc: i32
+    if name == "test_kudac_darwin" {
+        let progDir = join2(outDir, "/darwin-programs")
+        let mk = fs.mkdir_all(progDir)
+        if mk.err != 0 {
+            eprintln("FAIL cannot create {} (error {})", progDir, mk.err)
+            return false
+        }
+        let args: [5]str = ["run", script, "--", stage3, progDir]
+        let sp = proc.spawn(stage3, args[..])
+        if sp.err != 0 {
+            eprintln("FAIL spawning {} (error {})", name, sp.err)
+            return false
+        }
+        rc = sp.val
+    } else if name == "test_kudac_darwin_tasks" {
+        guard darwinTasksDir.len > 0 else {
+            eprintln("FAIL {} requires --darwin-tasks-dir=<dir> containing results.txt", name)
+            return false
+        }
+        let resultsPath = join2(darwinTasksDir, "/results.txt")
+        guard fs.exists(resultsPath) else {
+            eprintln("FAIL missing {} required by {}", resultsPath, name)
+            return false
+        }
+        let args: [5]str = ["run", script, "--", stage3, darwinTasksDir]
+        let sp = proc.spawn(stage3, args[..])
+        if sp.err != 0 {
+            eprintln("FAIL spawning {} (error {})", name, sp.err)
+            return false
+        }
+        rc = sp.val
+    } else {
+        let args: [4]str = ["run", script, "--", stage3]
+        let sp = proc.spawn(stage3, args[..])
+        if sp.err != 0 {
+            eprintln("FAIL spawning {} (error {})", name, sp.err)
+            return false
+        }
+        rc = sp.val
+    }
+    if rc != 0 {
+        eprintln("FAIL suite {} (exit {})", name, rc)
+        return false
+    }
+    println("PASS suite {}", name)
+    return true
+}
+
+func runDefaultSuites(stage3: str, platform: str, outDir: str, darwinTasksDir: str) -> bool uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var failed: usize
+    if platform == "linux/amd64" {
+        let suites: [7]str = ["test_kudac_cli", "test_kudac_verdict", "test_kudac_grad", "test_kudac_kernel", "test_kudac_crypto_vectors", "test_kudac_darwin", "test_kudac_windows"]
+        for name in suites {
+            if !runOneSuite(stage3, name, outDir, darwinTasksDir) {
+                failed += 1
+            }
+        }
+    } else if platform == "linux/arm64" {
+        let suites: [10]str = ["test_kudac_cli", "test_kudac_verdict", "test_kudac_grad", "test_kudac_kernel", "test_kudac_crypto_vectors", "test_kudac_codegen", "test_kudac_vector", "test_kudac_collections", "test_kudac_errors", "test_kudac_native_io"]
+        for name in suites {
+            if !runOneSuite(stage3, name, outDir, darwinTasksDir) {
+                failed += 1
+            }
+        }
+    } else if platform == "darwin/arm64" {
+        // test_kudac_cli.kd calls GNU `stat -c %a` (covered on Linux runners).
+        let suites: [5]str = ["test_kudac_darwin", "test_kudac_verdict", "test_kudac_grad", "test_kudac_kernel", "test_kudac_crypto_vectors"]
+        for name in suites {
+            if !runOneSuite(stage3, name, outDir, darwinTasksDir) {
+                failed += 1
+            }
+        }
+        if darwinTasksDir.len > 0 {
+            if !runOneSuite(stage3, "test_kudac_darwin_tasks", outDir, darwinTasksDir) {
+                failed += 1
+            }
+        } else {
+            println("NOTE skipped test_kudac_darwin_tasks (pass --darwin-tasks-dir=<dir> with Linux/amd64 results.txt)")
+        }
+    } else if platform == "windows/amd64" {
+        // test_kudac_windows.kd, test_kudac_cli.kd, and test_kudac_verdict.kd
+        // invoke POSIX tools (/usr/bin/env, /bin/sh, /bin/rm, /bin/rmdir) and
+        // are exercised on Linux runners; verify compiler self-checks and all
+        // pure-Kuda crypto vector suites natively on Windows.
+        let checkDirs: [2]str = ["kudac", "kudac/standalone"]
+        for dir in checkDirs {
+            println("==> Running kuda check {}", dir)
+            let args: [2]str = ["check", dir]
+            let rc = runCapture(stage3, args[..], ProbeTimeoutMs)
+            if rc != 0 {
+                eprintln("FAIL kuda check {} (exit {})\n{}", dir, rc, str.from_bytes(outBuf[0..outLen]))
+                failed += 1
+            } else {
+                println("PASS kuda check {}", dir)
+            }
+        }
+        if !runOneSuite(stage3, "test_kudac_crypto_vectors", outDir, darwinTasksDir) {
+            failed += 1
+        }
+    }
+    if failed != 0 {
+        eprintln("FAIL {} suite/check failure(s) on {}", failed, platform)
+        return false
+    }
+    return true
+}
+
+func usage() -> i32 uses /io/stderr:wo {
+    eprintln("usage: ci_verify_native.kd <host-kuda> <out-dir> [--platform=<os/arch>] [--suites=<a,b,...>] [--darwin-tasks-dir=<dir>] [--receipt=<path>] [--skip-probes] [--skip-suites] [--smoke]")
+    return 2
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var host: str
+    var outDir: str
+    var platformFlag: str
+    var darwinTasksDir: str
+    var receiptPath: str
+    var skipProbes = false
+    var skipSuites = false
+    for i in 1..os.argc() {
+        let arg = os.argv(i)
+        if arg.starts_with("--platform=") {
+            platformFlag = str.slice(arg, 11, arg.len)
+        } else if arg.starts_with("--suites=") {
+            if !parseCustomSuites(str.slice(arg, 9, arg.len)) {
+                return 2
+            }
+        } else if arg.starts_with("--darwin-tasks-dir=") {
+            darwinTasksDir = str.slice(arg, 19, arg.len)
+        } else if arg.starts_with("--receipt=") {
+            receiptPath = str.slice(arg, 10, arg.len)
+        } else if arg == "--skip-probes" {
+            skipProbes = true
+        } else if arg == "--skip-suites" || arg == "--smoke" {
+            skipSuites = true
+        } else if arg == "-h" || arg == "--help" {
+            return usage()
+        } else if arg.starts_with("-") || arg.len == 0 {
+            eprintln("ci_verify_native: unknown flag {}", arg)
+            return usage()
+        } else if host.len == 0 {
+            host = arg
+        } else if outDir.len == 0 {
+            outDir = arg
+        } else {
+            eprintln("ci_verify_native: unexpected argument {}", arg)
+            return usage()
+        }
+    }
+    if host.len == 0 || outDir.len == 0 {
+        return usage()
+    }
+    if !fs.exists(host) {
+        eprintln("ci_verify_native: host compiler not found: {}", host)
+        return 2
+    }
+    if darwinTasksDir.len > 0 && !fs.exists(join2(darwinTasksDir, "/results.txt")) {
+        eprintln("ci_verify_native: missing results.txt under {}", darwinTasksDir)
+        return 2
+    }
+    let verArgs: [1]str = ["version"]
+    if runCapture(host, verArgs[..], ProbeTimeoutMs) != 0 {
+        eprintln("ci_verify_native: failed to run {} version\n{}", host, str.from_bytes(outBuf[0..outLen]))
+        return 1
+    }
+    let versionLine = join2(trimRightEol(str.from_bytes(outBuf[0..outLen])), "")
+    var platform = platformFlag
+    if platform.len == 0 {
+        platform = detectPlatform(versionLine)
+    }
+    if !isKnownPlatform(platform) {
+        eprintln("ci_verify_native: unsupported or unrecognized platform '{}' from '{}'", platform, versionLine)
+        return 2
+    }
+    let mk = fs.mkdir_all(outDir)
+    if mk.err != 0 {
+        eprintln("ci_verify_native: cannot create {} (error {})", outDir, mk.err)
+        return 1
+    }
+    var exeSuffix = ""
+    if platform == "windows/amd64" {
+        exeSuffix = ".exe"
+    }
+    let stage1 = join3(outDir, "/stage1", exeSuffix)
+    let stage2 = join3(outDir, "/stage2", exeSuffix)
+    let stage3 = join3(outDir, "/stage3", exeSuffix)
+    println("ci_verify_native: host={} platform={}", versionLine, platform)
+    if !buildSelfhost(host, stage1, "stage1") {
+        return 1
+    }
+    if !buildSelfhost(stage1, stage2, "stage2") {
+        return 1
+    }
+    if !buildSelfhost(stage2, stage3, "stage3") {
+        return 1
+    }
+    var h1Buf: [64]u8
+    var h2Buf: [64]u8
+    var h3Buf: [64]u8
+    let r1 = sha256AndSize(stage1, h1Buf[..])
+    if r1.err != 0 {
+        return failMsg("failed hashing stage1")
+    }
+    let r2 = sha256AndSize(stage2, h2Buf[..])
+    if r2.err != 0 {
+        return failMsg("failed hashing stage2")
+    }
+    let r3 = sha256AndSize(stage3, h3Buf[..])
+    if r3.err != 0 {
+        return failMsg("failed hashing stage3")
+    }
+    let h1 = str.from_bytes(h1Buf[0..64])
+    let h2 = str.from_bytes(h2Buf[0..64])
+    let h3 = str.from_bytes(h3Buf[0..64])
+    println("stage1: sha256={} bytes={}", h1, r1.val)
+    println("stage2: sha256={} bytes={}", h2, r2.val)
+    println("stage3: sha256={} bytes={}", h3, r3.val)
+    if r2.val != r3.val || h2 != h3 {
+        eprintln("FAIL fixed-point mismatch on {}: stage2 ({} bytes, {}) != stage3 ({} bytes, {})", platform, r2.val, h2, r3.val, h3)
+        return 1
+    }
+    let eq = filesEqual(stage2, stage3)
+    if eq.err != 0 || !eq.val {
+        eprintln("FAIL raw byte comparison failed between stage2 and stage3 on {}", platform)
+        return 1
+    }
+    println("PASS fixed-point {} sha256={} bytes={}", platform, h3, r3.val)
+    if receiptPath.len == 0 {
+        receiptPath = join2(outDir, "/fixed-point.txt")
+    }
+    let wr = writeReceipt(receiptPath, platform, versionLine, h1, r1.val, h2, r2.val, h3, r3.val)
+    if wr.err != 0 {
+        eprintln("FAIL writing receipt {} (error {})", receiptPath, wr.err)
+        return 1
+    }
+    println("PASS wrote receipt {}", receiptPath)
+    if !skipProbes && !runProbes(stage3, outDir, exeSuffix) {
+        return 1
+    }
+    if skipSuites {
+        println("PASS ci_verify_native ({}, suites skipped)", platform)
+        return 0
+    }
+    if customSuiteCount > 0 {
+        for i in 0..customSuiteCount {
+            if !runOneSuite(stage3, customSuites[i], outDir, darwinTasksDir) {
+                return 1
+            }
+        }
+    } else if !runDefaultSuites(stage3, platform, outDir, darwinTasksDir) {
+        return 1
+    }
+    println("PASS ci_verify_native ({})", platform)
+    return 0
+}

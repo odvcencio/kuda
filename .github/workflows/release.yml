@@ -1,0 +1,204 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SEED_VERSION: v0.25.0
+  SEED_SHA256_LINUX_AMD64: 3171e80d54df8d7d850e124f67eabb8ef93334c15aabd559335209480d69a7ee
+
+jobs:
+  build-release:
+    name: Build all-platform self-host release tarballs
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install sandbox dependencies for isolated self-host verification
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Download and verify pinned seed compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="kuda-selfhost-linux-amd64.tar.gz"
+          URL="https://github.com/odvcencio/kuda/releases/download/${SEED_VERSION}/${ASSET}"
+          curl -fsSL -o "${RUNNER_TEMP}/${ASSET}" "${URL}"
+          echo "${SEED_SHA256_LINUX_AMD64}  ${RUNNER_TEMP}/${ASSET}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/seed"
+          tar -xzf "${RUNNER_TEMP}/${ASSET}" -C "${RUNNER_TEMP}/seed"
+          echo "KUDA_BIN=${RUNNER_TEMP}/seed/kuda-selfhost-linux-amd64/bin/kuda" >> "${GITHUB_ENV}"
+
+      - name: Package all platforms and generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          "${KUDA_BIN}" check kudac
+          "${KUDA_BIN}" check kudac/standalone
+          "${KUDA_BIN}" run scripts/package_selfhost_native.kd -- "${KUDA_BIN}" "${RUNNER_TEMP}/release-out" --all-platforms
+          mkdir -p "${RUNNER_TEMP}/release-assets"
+          cp "${RUNNER_TEMP}"/release-out/kuda-selfhost-*.tar.gz "${RUNNER_TEMP}/release-assets/"
+          cp "${RUNNER_TEMP}"/release-out/kuda-selfhost-*.tar.gz.sha256 "${RUNNER_TEMP}/release-assets/"
+          if [ -f scripts/package_dist.kd ]; then
+            "${RUNNER_TEMP}/release-out/check/four/program" run scripts/package_dist.kd -- "${RUNNER_TEMP}/release-out" "${RUNNER_TEMP}/release-assets"
+          fi
+          (cd "${RUNNER_TEMP}/release-assets" && sha256sum kuda-selfhost-*.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
+          sha256sum "${RUNNER_TEMP}/release-out/check/four/program" > "${RUNNER_TEMP}/release-assets/linux-amd64-stage4.sha256"
+
+      - name: Generate darwin_tasks reference results
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/darwin-tasks-results"
+          STAGE4="${RUNNER_TEMP}/release-out/check/four/program"
+          "${STAGE4}" run scripts/test_kudac_darwin_tasks.kd -- "${STAGE4}" "${RUNNER_TEMP}/darwin-tasks-results"
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/release-assets
+          retention-days: 7
+
+      - name: Upload darwin_tasks reference results
+        uses: actions/upload-artifact@v4
+        with:
+          name: darwin-tasks-results
+          path: ${{ runner.temp }}/darwin-tasks-results/results.txt
+          retention-days: 1
+
+  verify-native:
+    name: Verify native fixed-point (${{ matrix.id }})
+    needs: build-release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-arm64
+            os: ubuntu-24.04-arm
+            asset: kuda-selfhost-linux-arm64.tar.gz
+            bin_rel: kuda-selfhost-linux-arm64/bin/kuda
+            sha_cmd: sha256sum -c
+          - id: darwin-arm64
+            os: macos-14
+            asset: kuda-selfhost-darwin-arm64.tar.gz
+            bin_rel: kuda-selfhost-darwin-arm64/bin/kuda
+            sha_cmd: shasum -a 256 -c
+          - id: windows-amd64
+            os: windows-latest
+            asset: kuda-selfhost-windows-amd64.tar.gz
+            bin_rel: kuda-selfhost-windows-amd64/bin/kuda.exe
+            sha_cmd: sha256sum -c
+    steps:
+      - name: Keep LF line endings for reproducible source inputs
+        if: matrix.id == 'windows-amd64'
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Download darwin_tasks reference results
+        if: matrix.id == 'darwin-arm64'
+        uses: actions/download-artifact@v4
+        with:
+          name: darwin-tasks-results
+          path: ${{ runner.temp }}/darwin-tasks-results
+
+      - name: Verify tarball checksum and run native fixed-point check
+        shell: bash
+        env:
+          MATRIX_ID: ${{ matrix.id }}
+          ASSET: ${{ matrix.asset }}
+          BIN_REL: ${{ matrix.bin_rel }}
+          SHA_CMD: ${{ matrix.sha_cmd }}
+        run: |
+          set -euo pipefail
+          if [ "${MATRIX_ID}" = "windows-amd64" ]; then
+            TMP_DIR="$(cygpath -m "${RUNNER_TEMP}")"
+          else
+            TMP_DIR="${RUNNER_TEMP}"
+            ulimit -c 0
+          fi
+          (cd "${TMP_DIR}/release-assets" && grep "  ${ASSET}\$" SHA256SUMS | ${SHA_CMD} -)
+          mkdir -p "${TMP_DIR}/verify-bin"
+          tar -xzf "${TMP_DIR}/release-assets/${ASSET}" -C "${TMP_DIR}/verify-bin"
+          HOST_KUDA="${TMP_DIR}/verify-bin/${BIN_REL}"
+          OUT_DIR="${TMP_DIR}/verify-${MATRIX_ID}"
+          RECEIPT="${TMP_DIR}/receipt-${MATRIX_ID}/fixed-point-${MATRIX_ID}.txt"
+          mkdir -p "${TMP_DIR}/receipt-${MATRIX_ID}"
+          EXTRA=()
+          if [ "${MATRIX_ID}" = "darwin-arm64" ]; then
+            EXTRA=("--darwin-tasks-dir=${TMP_DIR}/darwin-tasks-results")
+          fi
+          "${HOST_KUDA}" run scripts/ci_verify_native.kd -- "${HOST_KUDA}" "${OUT_DIR}" --receipt="${RECEIPT}" "${EXTRA[@]}"
+
+      - name: Upload native fixed-point receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: receipt-${{ matrix.id }}
+          path: ${{ runner.temp }}/receipt-${{ matrix.id }}/fixed-point-${{ matrix.id }}.txt
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs:
+      - build-release
+      - verify-native
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Download native verification receipts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: receipt-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Verify checksums and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          (cd "${RUNNER_TEMP}/release-assets" && sha256sum -c SHA256SUMS)
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${RUNNER_TEMP}"/release-assets/* --clobber
+          else
+            gh release create "${TAG}" "${RUNNER_TEMP}"/release-assets/* --title "${TAG}" --generate-notes
+          fi
