@@ -7,15 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- Outbound-only macOS cells can resolve HTTPS host names over TCP when the sandbox denies a UDP bind.
-
-- Linux supervisors with many open files can [start cells](docs/CELLS_RUNTIME.md) with a smaller file limit. The helper releases unused descriptors before it creates the worker's pipes.
+## [0.30.0] - 2027-01-01 (RC preparation; compiler version bump and Git tag pending from `v0.24.2`)
 
 ### Added
 
-- On Linux, [`kuda test --cell`](kudac/standalone/README.md#run-each-test-in-a-linux-cell) runs each test in a fresh cell with a private filesystem containing the test executable, no project-directory grants, no network, no inherited environment, and no inherited standard input.
+- **`v0.30.0` contract freeze (`docs/SPEC.md`):** froze the release-candidate contract covering core syntax and `GLR=0` grammar (`grammar/kuda.rules`), `kuda.toml`/`kuda.lock` schemas, `KDxxxx` diagnostic code assignments, `uses /path:mode` capability grammar, `kuda-seal-1` + `--facts` + `.proof.json` receipt wire schema, and Tier-1 `std.*` modules (`std.text`, `std.json`, `std.path`, `std.collections`, `std.crypto`, `std.aead`, `std.x25519`, `std.ec`, `std.pqc`, `std.mldsa`, `std.tls`, `std.http`, `std.sci`, `std.cell`, `std.window`).
+- **Proof-carrying receipts (`#644`):** added end-to-end `--proof=<path>` on `kuda build` and `--require-proof` / `--proof <path>` on `kuda verify-receipt`, validating strict RFC 8259 `kuda verify --json` or LRAT verdict JSON, embedding `proof_sha256` inside `.kuda.seal` before optional ML-DSA-65 signing, and writing `<output>.proof.json` with `/proc/self/fd` `(dev, ino)` anti-swap checks. (Note: `<output>.proof.json` is currently renamed before `publish()`; unified 4-file atomic publication remains pending.)
+- **Static `@requires` and `@ensures` verification (`#640`):** `kuda verify` statically checks `@ensures` postconditions across reachable return paths and call-site `@requires` preconditions on top-level non-generic integer/`bool` functions within the decidable fragment (`PROVED`, `COUNTEREXAMPLE` exit `1`, or `UNPROVEN` exit `0`).
+- **RFC/NIST/FIPS/Wycheproof-derived crypto vector suites (`#636`, `#648`):** added five standalone suites (`stdlib/aead_vectors_test.kd`, `stdlib/x25519_vectors_test.kd`, `stdlib/ec_vectors_test.kd`, `stdlib/mldsa_vectors_test.kd`, `stdlib/tls_vectors_test.kd`), documented coverage in [`docs/CRYPTO_VERIFICATION.md`](docs/CRYPTO_VERIFICATION.md), and wired `scripts/test_kudac_crypto_vectors.kd` (`--require-tests`) into `scripts/run_suites.kd` and `scripts/package_selfhost_native.kd`.
+- **Reproducible flagship showcase (`#643`):** added [`bench/flagship`](bench/flagship/README.md) (`kuda run bench/flagship -- /abs/path/to/kuda`) measuring six live workloads: tiny static exe launch latency, self-hosted compiler rebuild, sealed streaming LRAT, verified bounds + freestanding `wasm32` builds, in-process crypto microbenchmarks (`std.aead`, `std.x25519`, `std.mldsa`), and Selena shader compilation.
+- **Cross-package LSP rename/references and `kuda fix` auto-remediation (`#638`):** extended `kuda fix` with conservative `KD7015` (compound ops) and `KD7019` (redundant scalar zero-init) rewrites verified with `kuda check --no-cache`, and added workspace rename/references in `kuda lsp`.
+- **Multi-OS host packaging (`#637`):** added `--all-platforms` to `scripts/package_selfhost_native.kd` to archive `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `windows/amd64` with binary header verification and `SHA256SUMS`, and fixed JSON/embed error output in `kuda test`.
+- **Explicit `Vec<T,N>` on `wasm32` `simd128` (`#631`):** lowered `Vec<f32,4>`, `Vec<f64,2>`, `Vec<i32,4>`, and `Vec<u32,4>` operations to WebAssembly `v128`/`simd128` (`0xfd`) instructions with `scripts/test_kudac_wasm_simd.kd` coverage (other vector shapes, masks, integer division, and shuffle are rejected).
+- **Embedded-asset tests (`#629`):** added repeatable `--embed name=path` on `kuda test`.
+- **Signed Unix seconds (`#635`):** added `clock.unix_sec() -> i64` under `/clock:ro` across Linux, macOS, and Windows and rejected the `clock_unix.sec` alias bypass in direct and MIR builtin dispatch (tightening unannotated non-`main` `uses` helpers deferred due to pre-existing `kudac/standalone` violations).
+- **Linux gamepad input & X11 resize (`#560`):** added Linux gamepad support and live X11 window resize handling in the native window runtime.
+- **Roadmap formalization & `std.evdev` docs sync (`#626`):** formalized the `v0.25`–`v0.30` milestone path in `ROADMAP.md` and synchronized `std.evdev` and `#577`–`#625` documentation.
+- **Browser OpenPBR & path-tracing additions (`#632`, `#633`, `#634`, `#639`, `#641`, `#646`, `#647`):** added `jointSamples` motion blur (`#632`), linear OpenEXR export (`#633`), layered OpenEXR output with per-instance object IDs (`#634`), importance-sampled HDR panorama lighting (`#639`), wavelet denoiser and `exr: "denoised"` export (`#641`), binary glTF 2.0 `scene.addGLB` loader (`#646`), and `render.photo` PNG + linear OpenEXR export from one exposure (`#647`).
+
+- On Linux, [`kuda test --cell`](kudac/standalone/README.md#run-each-test-in-a-linux-cell) (`#620`) runs each test in a fresh cell with a private filesystem containing the test executable, no project-directory grants, no network, no inherited environment, and no inherited standard input.
 - Windows supervisors can start a program with `proc.start_pipes`, exchange messages and collect its exit status.
 - [Hidden Vulkan capture](docs/SELENA_GRAPHS.md#testing-a-virtual-display) reads the centered image and margins from a direct-display swapchain. Programs can replay Linux mouse packets through the same `std.evdev` decoder as the console.
 - [Direct display](docs/SELENA_GRAPHS.md#direct-vulkan-display-on-linux) accepts an explicit Linux mouse through `KUDA_MOUSE_DEVICE`. Vulkan can require an exact GPU name.
@@ -96,6 +106,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The amd64 optimizer packs four adjacent `f32` assignments with a shared operand and builds visibility masks from four or eight comparisons. AVX2 builds can gather eight masked `f32` lanes with signed 32-bit indices. The [kernel benchmarks](bench/kernels/README.md) cover rendering, physics, audio, byte processing and quantized scoring.
 - [Scene3d](bench/scene3d/RESULTS.md) now refits the first level of the tree in each culling batch and compacts visible IDs in lane order. The `std.sci` four-bit packer, unpacker and lookup-table scorer process two codes per byte.
+- **MIR sret & runtime `kuda-le1..le16` optimizations (`#609`):** upstreamed MIR optimizations, bounds proofs, and runtime I/O primitives.
+- **Standalone compiler speedups (`#645`):** faster bundle cache check, method index, source load, and lex/norm loops in `kudac/standalone`.
+
+### Fixed
+
+- **Multi-scale diffusion bloom (`#649`):** softened browser path-traced bloom with a half-resolution mip chain (~22 MiB extra GPU memory at 3840×2160; `bloom: 0` skips those passes; leaves EXR unchanged) and a compact 7×7 filter in `render.printShader()`.
+- **All 103 release suites green (`#648`):** settled free generic receiver methods before inline eligibility in `calls.kd`/`mir_call.kd`, fixed `test_kudac_openpbr_exr`, `test_kudac_darwin`, `test_kudac_realtime`, `test_kudac_ftlc_wave2`, and `test_kudac_cache` buffers (`16 → 32 MiB`), and wired `test_kudac_crypto_vectors`.
+- **Stdlib `KD3002` borrows, header check caps & `clock.unix_sec` sync (`#642`):** resolved pre-existing `KD3002` aliasing diagnostics in `stdlib/ec.kd` and `stdlib/tls.kd` (plus wiping `c.message` in `Clear`), split header check capabilities, and synchronized `clock.unix_sec` grammar/docs.
+- **Tiny triangle visibility & `rayBias` (`#630`):** scaled parallel-ray triangle tests by edge lengths, normalized face normals by area, and added `rayBias` capture option (`1e-9` to `1000`).
+- Outbound-only macOS cells can resolve HTTPS host names over TCP when the sandbox denies a UDP bind.
+- Linux supervisors with many open files can [start cells](docs/CELLS_RUNTIME.md) with a smaller file limit. The helper releases unused descriptors before it creates the worker's pipes.
 
 ## [0.24.2] - 2026-12-30
 

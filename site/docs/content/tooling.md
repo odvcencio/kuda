@@ -33,7 +33,7 @@ The dot is the package in the folder where you are. You can also name one file. 
 | `kuda lint` | Report code that is allowed but doubtful (`--strict` adds `KD7015`–`KD7021`) |
 | `kuda test` | Run `test` blocks across a file, package, or recursively with `./...`: [Testing and profiling](/docs/testing) |
 | `kuda verify` | Look for input that breaks a rule: [Verification](/docs/verification) |
-| `kuda verify-receipt` | Verify a binary's `.kuda.seal` receipt, ML-DSA-65 signature, and `--require-facts` digest |
+| `kuda verify-receipt` | Verify a binary's `.kuda.seal` receipt, ML-DSA-65 signature, `--require-facts`, and `--require-proof` digests |
 | `kuda facts` | Print what each function costs (including `vectors` and `mir_fallback`) |
 | `kuda tape` | List a recorded run, or compare two |
 
@@ -57,6 +57,7 @@ The dot is the package in the folder where you are. You can also name one file. 
 | `kuda audit` | Check the lock file, the permissions and the versions of the modules |
 | `kuda doctor` | Show the version, the module cache and what this machine has |
 | `kuda fmt` | Print a file in the standard format |
+| `kuda fix` | Propose missing `uses` entries for `main` and conservative `KD7015`/`KD7019` rewrites (`--write` applies safely) |
 | `kuda entity`, `kuda merge`, `kuda merge-driver` | Compare and merge files by declaration |
 | `kuda font` | Inspect, check, draw, build or shrink a font |
 | `kuda grammar` | Make a parser table from grammar rules |
@@ -139,7 +140,9 @@ report.kd:10:13: KD7018 at byte 123: old is deprecated: use fresh
 
 `kuda lint` ends with status 1 when it finds something. With `KD7018` alone, it does so only under `--strict`.
 
-Run `kuda test ./...` to discover and run tests recursively across packages while respecting nested `kuda.toml` module boundaries (reported explicitly as `SKIP`, with workspace members deduplicated). Add `--require-tests` in CI to fail if a package has no test blocks.
+Run `kuda test ./...` to discover and run tests recursively across packages while respecting nested `kuda.toml` module boundaries (reported explicitly as `SKIP`, with workspace members deduplicated). Add `--require-tests` in CI to fail if the aggregate runnable test count is zero, `--cell` on Linux to run each test inside a fresh isolated cell, or repeatable `--embed name=path` to supply `@embed_bytes`/`@embed_str` assets directly.
+
+Use `scripts/package_selfhost_native.kd --all-platforms` on Linux to cross-build and archive `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `windows/amd64` host compiler packages with verified binary headers and `SHA256SUMS`.
 
 `kuda lint` looks at your own functions. Calls of deprecated functions in `std` and in other modules are reported by `kuda check .`, also as `KD7018`.
 
@@ -223,7 +226,7 @@ echo '*.kd merge=kuda' >> .gitattributes
 
 ## Editors
 
-`kuda lsp` is a language server. It shows errors and four of the lint findings (`KD7001`, `KD7003`, `KD7004` and `KD7011`) while you type, the type or the signature of the name under the cursor, the outline of a file, and the standard format. It completes names, goes to a definition, finds references and renames a declaration. Above each function it shows what the function costs, here for a `main` that prints one line:
+`kuda lsp` is a language server. It shows errors and four of the lint findings (`KD7001`, `KD7003`, `KD7004` and `KD7011`) while you type, the type or the signature of the name under the cursor, the outline of a file, and the standard format. It completes names, goes to a definition, finds workspace references, and performs cross-package symbol renames. Above each function it shows what the function costs, here for a `main` that prints one line:
 
 ```text
 code 82 B · frame 48 B · 1 call · no allocation · write
@@ -240,7 +243,7 @@ Settings for four editors are in the folder [`editors`](https://github.com/odvce
 
 For another editor, start `kuda lsp` without options and speak to it over its standard input and output. For errors, it looks at the other files of the package on the disk, so save a file to make its new names known.
 
-A rename changes every file of the package, or nothing. The server refuses it with a message if it could miss a use, for example while a file of the package has a syntax error, or when a `.kdm` file uses the name. It does not change other packages that use the name.
+For exported (capitalized) package-level symbols inside a `kuda.toml` module workspace, `references` and `rename` scan sibling packages (including qualified, aliased, and selective imports plus `*_test.kd` files), failing closed if a sibling file is unreadable or a symlink; `rename` additionally checks import collisions/shadowing and fails closed if a `.kdm` document mentions the symbol.
 
 ## Agents
 

@@ -112,7 +112,7 @@ Kuda emits native vector instructions across all three primary compute backends:
 | --- | --- | --- |
 | `linux/amd64`, `windows/amd64` | SSE2 / AVX2 (`vzeroupper` after wide loops) | Explicit `Vec<T, N>`, fixed-trip and dynamic strip-mined `for i in 0..n` loops over `f32`, `f64`, `i32`, and `u32` |
 | `linux/arm64`, `darwin/arm64` | NEON | Explicit `Vec<T, N>`, fixed-trip (`0..4`, `0..8`) and dynamic strip-mined `for i in 0..n` loops over `f32`, `f64`, `i32`, and `u32` |
-| `wasm32` | `simd128` (`0xfd`) | Elementwise `[M]f32` loops (`+`, `-`, `*`, `/`, scalar broadcasts, `math.sqrt`, in-place, scalar tail) |
+| `wasm32` | `simd128` (`0xfd`) | `Vec<f32, 4>`, `Vec<f64, 2>`, `Vec<i32, 4>`, and `Vec<u32, 4>` lowered to `v128`/`simd128`, plus elementwise `[M]f32` loops (`+`, `-`, `*`, `/`, scalar broadcasts, `math.sqrt`, in-place, scalar tail) |
 
 On `amd64` and `arm64`, `-O2` (the default optimizing MIR compiler) automatically hoists loop-invariant address calculations and strip-mines dynamic `for i in 0..n` loops when accesses are non-aliasing (exact same-offset in-place reads/writes are allowed) and no bounds check remains inside the loop. Check what vectorized with `--proof-opt=count` or inspect `vectors` and `mir_fallback` per function in `kuda build --facts`:
 
@@ -124,7 +124,7 @@ kuda build --simd=scalar -o kernel-scalar kernel.kd
 
 Flags such as `--instrument`, `--tape`, `--pprof`, and `--fast` bypass MIR optimization; `mir_fallback` names the exact reason (`direct_flag`, `direct_vector`, or the MIR refusal reason). During MIR emission, the compiler automatically runs `mirAuditEmit` (`kudac/standalone/mir_verify.kd`) to verify the emitted representation.
 
-Explicit `Vec<T, N>` types currently build on native targets; on `wasm32`, write plain elementwise `[M]f32` loops so the compiler lowers them to `simd128` (`0xfd`) instructions with a scalar tail.
+On `wasm32`, `Vec<f32, 4>`, `Vec<f64, 2>`, `Vec<i32, 4>`, and `Vec<u32, 4>` operations (`v128`) as well as plain elementwise `[M]f32` loops lower to `simd128` (`0xfd`) instructions with scalar tails where lengths are not multiples of the lane width. Other vector shapes, masks, integer division, and shuffle are rejected (`KD2410` for unsupported vector shapes).
 
 ## The same result every time
 

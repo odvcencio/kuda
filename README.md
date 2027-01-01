@@ -8,7 +8,7 @@
 
 # Kuda (`δ&` — *Delta Andromedae*)
 
-Kuda is a systems language with no garbage collector and no external toolchain. The `uses` row of `main`, such as `uses /fs:ro`, lists everything a program may touch, and the compiler refuses a program that touches more. One self-hosted pure-Kuda binary of about 15 MB (`15.7 MB` / `~15.0 MiB` on Linux/amd64) bundles the compiler, formatter, strict linter, test runner, formal verifier, fact checker, LSP/MCP servers, Selena shader compiler, and 58 embedded `std.*` modules. It builds programs for Linux, macOS, Windows, iOS, WebAssembly, the browser, and NVIDIA GPUs with zero external dependencies.
+Kuda is a systems language with no garbage collector and no external toolchain. The `uses` row of `main`, such as `uses /fs:ro`, lists everything a program may touch, and the compiler refuses a program that touches more. One self-hosted pure-Kuda binary of about 15 MB (`15.7 MB` / `~15.0 MiB` on Linux/amd64) bundles the compiler, formatter, strict linter, test runner, formal verifier, fact checker, LSP/MCP servers, Selena shader compiler, and 59 embedded `std.*` modules (plus 7 `--browser=` WebGPU modules). It builds programs for Linux, macOS, Windows, iOS, WebAssembly, the browser, and NVIDIA GPUs with zero external dependencies.
 
 The documentation site is [kuda.m31labs.dev](https://kuda.m31labs.dev).
 
@@ -90,6 +90,8 @@ $ kuda version
 kuda 0.24.2 (pure-Kuda native compiler, linux/amd64)
 ```
 
+(The compiler version string and latest Git tag are `0.24.2` until the upcoming `v0.30.0` release-candidate bump and tag land.)
+
 **From source.** Kuda is written in Kuda, so you need a working `kuda` first. In a checkout of this repository:
 
 ```sh
@@ -134,16 +136,16 @@ PASS greets politely
 tests=1 passed=1 failed=0
 ```
 
-`kuda check --json` prints the errors as JSON. `kuda fmt main.kd` prints the file in the standard format, and `kuda fmt --check main.kd` fails if the file differs from it. `kuda build -o hello .` writes the program. `kuda help` lists every command, and `kuda help build` explains one.
+`kuda check --json` prints the errors as JSON. `kuda fmt main.kd` prints the file in the standard format, and `kuda fmt --check main.kd` fails if the file differs from it. `kuda fix main.kd` proposes missing `uses` entries for `main` plus conservative `KD7015`/`KD7019` rewrites. `kuda test --cell` isolates each test in a fresh Linux cell, and `kuda test --embed name=path` passes embedded assets directly. `kuda build -o hello .` writes the program, and `scripts/package_selfhost_native.kd --all-platforms` archives all four native host targets with header checks and `SHA256SUMS`. `kuda help` lists every command, and `kuda help build` explains one.
 
 ## What ships with zero dependencies — and when to add a layer
 
 Kuda stands alone out of the box: a single `kuda` executable covers systems programming, networking, post-quantum cryptography, scientific kernels, shader compilation, desktop windows, and markup without installing a C toolchain, package ecosystem, or runtime VM.
 
-| Domain | Included in `std.*` and the `kuda` binary (58 embedded modules) |
+| Domain | Included in `std.*` and the `kuda` binary (59 embedded modules) |
 | --- | --- |
 | Systems & network | `std.fs`, `std.env`, `std.path`, `std.tar`, `std.flate`, `std.http`, `std.https`, `std.url`, `std.tls` (TLS 1.3 + ALPN + mTLS), `std.x509`, `std.mesh` (PQ UDP), `std.plan9` (9P2000.L), `std.cell` (Linux sealed cells + pinned macOS/Windows workers) |
-| Crypto & proofs | `std.crypto`, `std.sha512`, `std.aead`, `std.x25519`, `std.ec` (constant-time P-256 signing), `std.rsa`, `std.bigmod`, `std.pqc` (ML-KEM-768, SHA-3/SHAKE), `std.mldsa` (ML-DSA-65), `std.factotum`, `--seal` ML-DSA-65 receipts, `--facts`/`verify-receipt --require-facts`, `kuda verify`, LRAT proof checking |
+| Crypto & proofs | `std.crypto`, `std.sha512`, `std.aead`, `std.x25519`, `std.ec` (constant-time P-256 signing), `std.rsa`, `std.bigmod`, `std.pqc` (ML-KEM-768, SHA-3/SHAKE), `std.mldsa` (ML-DSA-65), `std.factotum`, `--seal` ML-DSA-65 receipts, `--facts`/`verify-receipt --require-facts`, proof-carrying `--proof`/`--require-proof` receipts, static `@requires`/`@ensures` in `kuda verify`, LRAT proof checking, RFC/NIST/FIPS/Wycheproof-derived crypto vector suites |
 | Science & SIMD | 3-way SIMD (`amd64` SSE2/AVX2, `arm64` NEON, `wasm32` `simd128`), `std.math`, `std.math3d`, `std.decimal`, `std.sci` (outward-rounded IEEE-754 intervals, strided views, `GradTape64` reverse-mode AD, FFT, TurboQuant) on native and zero-import `wasm32` |
 | Graphics, shaders & desktop | `std.window` (static X11 / Win32 GDI), `std.gpu` (`KFG4` coarse frame graphs), `std.selena`, `std.render` (OpenPBR/spectral path tracing, ReSTIR, SVGF, NanoVDB), `std.color` (ACES 2.0/spectral), `std.camera`, `std.mtlx`, `std.usda`, `std.scene`, `std.stage`, `std.studio`, `std.keyframes`, `std.imageqa`, `std.media`, `std.scene3d`, `std.textlayout` (i18n/BiDi/TTF/WOFF2), `--direct-display` (Linux Vulkan `VK_KHR_display` / headless), browser WebGPU modules (`stdlib/browser/*`) |
 | Web & markup | `std.web` (HTTP/1.1 framing, WebSocket, SSE, signed sessions/CSRF, 24-byte `GSXM` patches), `std.mdpp` (Markdown++ with MathML), `std.json`, `std.toml`, `std.csv`, `std.cbor`, `std.xml`, `std.base64`, `std.hex`, `std.uuid`, `std.wire`, browser `std.scene` / `std.water` |
@@ -224,7 +226,7 @@ Look up:
 - [Fonts](docs/TYPEFACES_AND_FONTS.md), and shaders in Selena: [rays](docs/SELENA_RAYS.md), [volumes](docs/SELENA_VOLUME.md), [fibers](docs/SELENA_FIBERS.md), [patches](docs/SELENA_PATCHES.md), [fractals](docs/SELENA_FRACTALS.md), [micropolygons](docs/SELENA_MICROPOLYGONS.md), [BVH](docs/SELENA_BVH.md), [ray origins](docs/SELENA_RAY_FRAMES.md), [materials](docs/SELENA_PBR.md), [brushed metal](docs/SELENA_GGX.md), [color spaces and tone mapping](docs/SELENA_COLOR.md), [sampling](docs/SELENA_SAMPLING.md), [subdivision surfaces](docs/SELENA_LIMITS.md), [pass graphs](docs/SELENA_GRAPHS.md), [path tracing](docs/SELENA_TRANSPORT.md), [PNG images](docs/SELENA_FILM.md) and [GLB models](docs/SELENA_GLB.md).
 - [Move a GoSX app to Kuda](docs/GOSX_MIGRATION.md).
 - [Effects on a finished image](docs/SELENA_POST.md) in Selena: bloom, color grading, dithering and edge smoothing.
-- [Benchmarks](BENCHMARKS.md), [changelog](CHANGELOG.md) and [roadmap](ROADMAP.md).
+- [Benchmarks](BENCHMARKS.md), [flagship showcase](bench/flagship/README.md) (`kuda run bench/flagship -- /abs/path/to/kuda`), [changelog](CHANGELOG.md) and [roadmap](ROADMAP.md).
 
 Internals:
 

@@ -7,7 +7,7 @@ This guide is the companion to [`IDIOMATIC_KUDA.md`](IDIOMATIC_KUDA.md). That gu
 Read it offline with `kuda style` or `kuda style <section>` (for example `kuda style testing` or `kuda style capabilities`).
 
 > [!NOTE]
-> Sections reflect **shipped `v0.24.2+` behavior** with the pure-Kuda native compiler (including transitive `KD4202`, `std.cell` + `std.window` + `/window:{rw,ctl}` + pinned desktop cells, ML-DSA-65 signed `--seal` receipts + `--facts`/`--require-facts`, recursive `kuda test`, and `wasm32` `simd128` + zero-import `std.sci`). Planned roadmap extensions are explicitly labeled.
+> Sections reflect **current `origin/main` / upcoming `v0.30.0` RC behavior** with the pure-Kuda native compiler (including transitive `KD4202`, `std.cell` + `std.window` + `/window:{rw,ctl}` + pinned desktop cells, optional ML-DSA-65 signed `--seal` receipts + `--facts`/`--require-facts` + `--proof`/`--require-proof`, static `@requires`/`@ensures` in `kuda verify`, recursive `kuda test --cell`/`--embed`, `kuda fix` `KD7015`/`KD7019` auto-remediation, and `wasm32` `simd128` including `Vec<f32, 4>`/`Vec<f64, 2>`/`Vec<i32, 4>`/`Vec<u32, 4>` + zero-import `std.sci`). Planned roadmap extensions are explicitly labeled.
 
 ## 1. Start with a package
 
@@ -166,7 +166,7 @@ platform/
 
 **Create a manifest when the boundary earns one.** An ordinary implementation directory does not need a `kuda.toml`. A separately shipped executable, an independently consumed library, or a component with a different permission ceiling does.
 
-In `v0.24.2+`, recursive `kuda test ./...` respects nested `kuda.toml` files as module boundaries: it does not silently cross into unrelated sub-modules, reports skipped boundaries explicitly as `SKIP`, and includes root `[workspace].members` once (deduplicated).
+In `v0.30.0+`, recursive `kuda test ./...` respects nested `kuda.toml` files as module boundaries: it does not silently cross into unrelated sub-modules, reports skipped boundaries explicitly as `SKIP`, and includes root `[workspace].members` once (deduplicated).
 
 ## 5. Name files, packages, and public APIs
 
@@ -228,13 +228,13 @@ allow = ["/fs:ro", "/io/stdout:wo", "/io/stderr:wo"]
 
 ### Zero-dependency first: concrete layer bar
 
-Kuda ships 58 embedded `std.*` modules covering networking, TLS 1.3/mTLS, post-quantum cryptography, parsers, scientific math/AD, shaders, rendering, typography, windows, and sandboxes. Hold external dependencies to a high bar:
+Kuda ships 59 embedded `std.*` modules (plus 7 `--browser=` modules) covering networking, TLS 1.3/mTLS, post-quantum cryptography, parsers, scientific math/AD, shaders, rendering, typography, windows, and sandboxes. Hold external dependencies to a high bar:
 
 - **Stay on `std.*` alone** for CLIs, APIs, parsers, crypto, protocols, scientific kernels, desktop tools, and all 3D rendering (`std.selena`, `std.render`, `std.mtlx`, `std.usda`, `std.camera`, `std.scene`, `std.scene3d`, `std.stage`, `std.studio`, `std.keyframes`, `std.color`, `std.gpu`, `std.window`, and `stdlib/browser/*`).
 - **Add [Shimu](https://github.com/odvcencio/shimu)** only when you need its web framework utilities layered on top of `std.http` and `std.web` (file-based routing, zero-alloc chunked SSR, CSRF/OAuth/session actions, single-file reactive `.kdm` / `shimu split`, KDB v1 binary patches + `optimistic.js`, reactive DAG + DeltaDB CMS/PGWire group-commit, HTTP/2 + ALPN + PQ mesh hub, `shimu verify --app`/`plan`/`release`/`replay`, and web utilities such as SEO/feeds, assetpipe/imagepipe, content, rate limiting, traps, syntax highlighting, API reference, telemetry, WebMCP, and UI components).
 - **Add [DeltaDB](https://github.com/odvcencio/deltadb)** only when embedded files and caller-owned in-memory slices are not enough and you need a multimodel persistent or distributed database (SQL transactions, KV/RESP3, vector search, full-text, PGWire v3, Raft).
 
-### What isolation means in `v0.24.2+`
+### What isolation means in `v0.30.0+`
 
 The compiler enforces three distinct boundaries:
 
@@ -252,7 +252,7 @@ Rules:
 - Use dependency `caps` or `pure` constraints where the contract warrants them.
 - Keep test-only permissions out of production policy.
 - Inspect declarations with `kuda explain --caps` and project policy with `kuda audit`.
-- Use `--seal=strict --facts --sign-key=<key>` with `kuda verify-receipt --require-signed --require-facts`, Linux `kuda cell-run`, or desktop `std.cell.SpawnPinned` when OS-enforced runtime confinement and signed provenance are required; manifest checks alone do not confine an unsealed process.
+- Use `--seal=strict --facts --proof=<verdict.json> --sign-key=<key>` with `kuda verify-receipt --require-signed --pubkey "$TRUSTED_PUBKEY" --require-facts --require-proof`, Linux `kuda cell-run`, or desktop `std.cell.SpawnPinned` when OS-enforced runtime confinement and signed proof-carrying provenance are required; manifest checks alone do not confine an unsealed process.
 
 Planned roadmap item: `[test].allow` for declaring test-only capability ceilings separate from production `[capabilities].allow`.
 
@@ -294,7 +294,7 @@ studio/
 | Wasm32 | Numeric kernels, `simd128` `[M]f32` loops, zero-import `std.sci`, explicit buffers | Host-dependent operations |
 | Selena | GPU computation, shading, bindings, pass graphs | Application orchestration |
 
-`v0.24.2+` build commands:
+`v0.30.0+` build commands:
 
 ```sh
 kuda build -o studio ./cmd/studio
@@ -313,7 +313,7 @@ Rules:
 - Check Selena bindings and pass graphs together. Batch GPU work and preserve coarse `/gpu` and `/dom` boundaries.
 - Build generated assets reproducibly. Keep generated `.js`, `.wasm`, and shader binaries out of source trees unless they are explicitly distributed artifacts.
 
-Known `v0.24.2+` limits:
+Known `v0.30.0+` limits:
 
 - `[targets].enabled` currently records intent without enforcing builds.
 - Direct Vulkan display (`--direct-display`) targets Linux/amd64 window programs only.
@@ -368,7 +368,7 @@ Rules:
 
 The native runner executes each test in a fresh process, isolating package globals. It does **not** automatically isolate external files, ports, databases, or subprocesses.
 
-`v0.24.2+` test commands:
+`v0.30.0+` test commands:
 
 ```sh
 kuda test .
@@ -381,6 +381,7 @@ kuda test --list ./...
 kuda test --json ./...
 kuda test --fn Append ./storage
 kuda test --changed ./storage
+kuda test --cell ./storage
 kuda test --embed name=path ./storage
 kuda test --require-tests ./...
 ```
@@ -478,9 +479,9 @@ Use exact claim vocabulary:
 | A block returns `COUNTEREXAMPLE` | The stated property failed in the model (with witness inputs). |
 | A protocol check passes | The checked call paths satisfy the modeled protocol. |
 
-Avoid blanket claims such as "SMT proves the system correct." The `v0.24.2+` verifier supports a defined subset of unsigned and signed integer arithmetic (`u8`–`u64`, `usize`, `i8`–`i64`, `isize`), guarded arithmetic bounds propagation (`if` guards and `!cond || expr` antecedents with compound guarded-term interning), Boolean reasoning, state machines, and modeled filesystem operations. Real storage hardware, arbitrary loops, and general concurrent execution remain outside its scope.
+Avoid blanket claims such as "SMT proves the system correct." The `v0.30.0+` verifier supports a defined subset of unsigned and signed integer arithmetic (`u8`–`u64`, `usize`, `i8`–`i64`, `isize`), static `@requires`/`@ensures` contracts on top-level non-generic integer/`bool` functions (`COUNTEREXAMPLE` exits `1`, `UNPROVEN` exits `0`), guarded arithmetic bounds propagation (`if` guards and `!cond || expr` antecedents with compound guarded-term interning), Boolean reasoning, state machines, and modeled filesystem operations. Real storage hardware, arbitrary loops, and general concurrent execution remain outside its scope.
 
-Planned roadmap items: recursive `kuda verify ./...`, block names in `kuda verify --json`, and `--require-proofs`.
+Planned roadmap items: recursive `kuda verify ./...` and broader contract coverage beyond the decidable scalar fragment.
 
 ## 11. Give every resource an owner
 
@@ -532,7 +533,7 @@ See [Idiomatic Kuda §3](IDIOMATIC_KUDA.md#3-enums-match-and-named-errors) for s
 
 ## 13. Measure performance
 
-Separate correctness tests from benchmarks. In `v0.24.2+`, `kuda test` recognizes `bench` blocks and runs them once without timing them.
+Separate correctness tests from benchmarks. In `v0.30.0+`, `kuda test` recognizes `bench` blocks and runs them once without timing them.
 
 Until a dedicated `kuda bench` runner ships, put benchmarks in standalone Kuda programs under `bench/`:
 
@@ -565,7 +566,7 @@ Planned roadmap item: `kuda bench ./...` with warmup, calibration, repeat counts
 
 - Use the repository's supported compiler version as the formatting authority.
 - Format changed `.kd` files with `kuda fmt --check <file.kd>`.
-- Run `kuda lint --strict <file.kd>` on affected files.
+- Run `kuda lint --strict <file.kd>` on affected files (use `kuda fix <file.kd>` to preview conservative `KD7015`/`KD7019` rewrites and missing `main` `uses` proposals).
 - Note what `kuda lint --strict` enforces today: `KD7001`, `KD7003`, `KD7004` (`KD7002` is **not** yet enforced by strict lint and requires separate review), unused locals `KD7010`, dead branches `KD7011`, one-spelling rules `KD7015`–`KD7019`, and test layout checks `KD7020` (`func main()` in `*_test.kd`) and `KD7021` (`verify` in `*_test.kd`).
 - Document exported behavior, resource ownership, failure modes, supported targets, and hard limits.
 - Explain *why* a surprising constraint exists; do not restate declarations in comments.

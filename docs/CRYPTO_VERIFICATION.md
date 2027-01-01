@@ -71,15 +71,15 @@ Existing companion suites under `scripts/` remain part of release verification:
 ### Algorithms Not Implemented in `std.*`
 - **AES-256-GCM (NIST SP 800-38D):** Kuda's `std.aead` and `std.tls` implement RFC 8439 `AEAD_CHACHA20_POLY1305` exclusively (`TLS_CHACHA20_POLY1305_SHA256`). No AES-256-GCM implementation exists in `std.*`, so no AES-GCM test vectors are included.
 
-### Observed Results & Pre-Existing Borrow-Checker Diagnostics
-All five suites pass under `kuda 0.24.2` (`linux/amd64`) with no `stdlib/*.kd` implementation files modified. Running `kuda check` directly on two stdlib files (or compiling tests inside the same package) reports two pre-existing `KD3002` aliasing diagnostics:
-- `stdlib/ec.kd:293`: `invert(q, w[0..n], w[0..n])` passes overlapping immutable and mutable slices of `w` (`bigmod.Power` copies input `a` into local `y` before writing `out`).
-- `stdlib/tls.kd:1314`: `handle(c, was, c.message[at..at + n])?` passes `&mut c` alongside a read slice of `c.message` (`handle` does not mutate `c.message`).
+### Observed Results & Resolved Borrow-Checker Diagnostics
+All five suites pass under `kuda test --require-tests`. Two pre-existing `KD3002` aliasing diagnostics originally observed while adding these suites were resolved in PR `#642`:
+- `stdlib/ec.kd`: copied `sw` into a separate `sm` scratch buffer before calling `invert(q, sm[0..n], w[0..n])`.
+- `stdlib/tls.kd`: copied the framed handshake slice into a stack `msg` buffer before calling `handle(c, was, msg[0..n])` (wiping `msg` afterward) and added `wipe(c.message[..])` in `Clear`.
 
-To keep implementation files unmodified, `stdlib/ec_vectors_test.kd` and `stdlib/tls_vectors_test.kd` declare external test packages (`pkg ec_vectors_test` and `pkg tls_vectors_test`) importing `std.ec` and `std.tls`.
+`stdlib/ec_vectors_test.kd` and `stdlib/tls_vectors_test.kd` remain external test packages (`pkg ec_vectors_test` and `pkg tls_vectors_test`) importing `std.ec` and `std.tls` to exercise the public API boundaries directly.
 
-### Release Integration Follow-Up
-The five new `stdlib/*_vectors_test.kd` files are currently standalone `kuda test` targets and are not yet registered in `scripts/run_suites.kd`, `scripts/package_selfhost_native.kd`, or `scripts/test_kudac_stdlib.kd`.
+### Release Integration
+All five `stdlib/*_vectors_test.kd` suites are executed by [`scripts/test_kudac_crypto_vectors.kd`](../scripts/test_kudac_crypto_vectors.kd) (`--require-tests`), which is registered in `scripts/run_suites.kd` and `scripts/package_selfhost_native.kd` as part of the 103-suite release gate (PR `#648`).
 
 ## Out of Scope for Automated KATs
 
