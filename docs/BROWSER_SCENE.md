@@ -500,7 +500,7 @@ This runs automatically with a centered perspective projection and a rigid camer
 
 ## Reuse shadow maps as the camera moves
 
-When you orbit a fixed subject, the sun and each active spotlight can reuse their own depth maps. Moving a light updates its map. Changing only the camera or a lamp's color leaves the maps intact. A change to any joint pose updates every active map, including shadows cast by objects outside the camera view.
+When you orbit a fixed subject, the sun, spotlights and shadowed area lights can reuse their depth maps. Moving a light updates its map. Changing only the camera or a lamp's color leaves the maps intact. A change to any joint pose updates every active map, including shadows cast by objects outside the camera view.
 
 `scene.create` and `scene3d.createScene3D` compare poses automatically for up to 1,024 joints. For a larger static scene, set `cacheShadows: true` to allow the comparison. It keeps a copy of the last pose at 64 bytes per joint. Set `cacheShadows: false` to render fresh shadows every frame. Streamed vertices, a GPU update before culling or shared input arrays always require fresh maps. A studio backdrop that turns with the camera also changes a pose.
 
@@ -538,12 +538,14 @@ Add the subject first. Call `scene.studioLights` before `scene.show` to place a 
 let world = scene.create(browser.Object.{ intensity: 0, lens: 61 })
 let model = browser.Await(scene.addGLB(world, bytes, null))
 scene.floor(world, "#4b5259")
-let rig = scene.studioLights(world, browser.Object.{ rotation: 0.35 })
+let rig = scene.studioLights(world, browser.Object.{ rotation: 0.35, shadows: true })
 rig.fill.color = [1.6, 1.9, 2.4]
 browser.Await(scene.show(world))
 ```
 
 The rig fits the transformed geometry at the time of the call. The floor stays out of the measurement. A curved studio floor leaves extra room behind the lights. Positions, edge lengths and ranges scale with the subject. Each light points at the center. `rotation` turns the whole rig about the Y axis in radians. Override `key`, `fill` or `rim` with a linear RGB radiance, or pass `null` for the defaults.
+
+Pass `shadows: true` to `scene.studioLights` for shadows from all three lights in the live view. To use one map, leave that option out and set `rig.key.shadow = true` before `scene.show`.
 
 The rig uses three of the 16 area light slots. Each handle is an ordinary area light that you can edit before drawing. By default these three lights stay out of the camera's view in a traced still. Set `rig.rim.cameraVisible = true` before a draw to include the rim light itself.
 
@@ -561,7 +563,11 @@ Add up to 16 area lights before `scene.show`. They share the scene's 256 light s
 
 To pick out a rounded edge on polished metal, place a long strip close to the surface. Rotate the strip until the reflection wraps around the edge. The light itself can stay outside the camera frame.
 
-The live renderer integrates the visible part of the light above the surface's horizon and approximates glossy reflections, including brushed metal and clear coat. Haze and reflection probes use the projected area at the light's center. Live area lights cast no shadows and need a separate mesh if you want the fixture in view. A traced still uses the submitted edges and radiance, tests for blockers and shows the emitter itself by default. Set `strip.cameraVisible = false` before drawing to hide it from direct camera rays. The light still illuminates the scene, casts shadows and appears in reflections. A light in the `lights` option of `render.capture` or `render.photo` accepts the same setting. As with explicit area lights in `render.capture`, the trace has no range cutoff.
+The live renderer integrates the visible part of the light above the surface's horizon and approximates glossy reflections, including brushed metal and clear coat. Haze and reflection probes use the projected area at the light's center. Use a separate mesh to show the fixture in the live view. A traced still uses the submitted edges and radiance, tests for blockers and shows the emitter itself by default. Set `strip.cameraVisible = false` before drawing to hide it from direct camera rays. The light still illuminates the scene, casts shadows and appears in reflections. A light in the `lights` option of `render.capture` or `render.photo` accepts the same setting. As with explicit area lights in `render.capture`, the trace has no range cutoff.
+
+Set `strip.shadow = true` before the first draw for a live shadow on surfaces. A wide horizontal strip softens the shadow along its width. Rotating the strip rotates that spread. This option is off by default and needs a one-sided light. Keep the option fixed while the renderer is open.
+
+Each shadowed panel uses one of eight depth maps shared with spotlights. `spotShadowSide` sets their size. The renderer looks out from the center of the panel through a 120-degree square field. The shadow fades at the edges of that field. Light still reaches the rest of the emitting side. Haze uses the panel's projected area without this shadow. A traced still checks blockers across the emitter independently of the live settings.
 
 For `scene3d.createScene3D`, supply material maps and set `areaLights` to an array of objects such as `browser.Object.{ index: 2, u: [2.4, 0, 0], v: [0, 0, 0.18] }`. Each index selects a distinct light row and cannot also select a spotlight. The row supplies the center, range and color. The radius is ignored. Omit the row from the submitted lights to disable the panel.
 

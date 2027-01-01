@@ -215,6 +215,8 @@ func aimPanels(s: browser.Value, lights: browser.Value) {
         }
         let both = o.twoSided ?? false
         require(browser.Type(both) == "boolean", "area light twoSided must be a boolean")
+        require((o.shadow ?? false) == lamp.shadow && browser.Type(o.shadow ?? false) == "boolean", "reserve area light shadows before the first draw")
+        require(!lamp.shadow || !both, "area light shadows require a one-sided emitter")
         for j in 0..3 {
             data[k + j] = setting(o.u[j], -100000000, 100000000)
             data[k + 4 + j] = setting(o.v[j], -100000000, 100000000)
@@ -252,12 +254,7 @@ func setupPanels(s: browser.Value, sources: browser.Value) {
         for other in lamps {
             require(source.index != other.index, "repeated area light index")
         }
-        if s.spots {
-            for spot in s.spots.lamps {
-                require(source.index != spot.index, "a spotlight cannot also be an area light")
-            }
-        }
-        lamps.push(browser.Object.{ index: source.index, options: source })
+        lamps.push(browser.Object.{ index: source.index, options: source, shadow: source.shadow ?? false })
     }
     s.panels = browser.Object.{ lamps: lamps, data: browser.New(env.Float32Array, 12 * lamps.length) }
     aimPanels(s, null)
@@ -587,14 +584,8 @@ func aimSpots(s: browser.Value) {
 
 func setupSpots(s: browser.Value, config: browser.Value) {
     let env = browser.Global()
-    let sources = config.spotlights
+    let sources = config.spotlights ?? []
     require(env.Array.isArray(sources) && sources.length <= 8, "expected up to eight spotlights")
-    if sources.length == 0 {
-        return
-    }
-    require(s.pbr, "spotlights need material maps")
-    let side = config.spotShadowSide ?? 512
-    require(env.Number.isInteger(side) && side > 0 && side <= s.device.limits.maxTextureDimension2D, "invalid spotlight shadow size")
     let lamps = []
     for source in sources {
         require(source && env.Number.isInteger(source.index) && source.index >= 0 && source.index < s.maxLights, "invalid spotlight index")
@@ -603,7 +594,30 @@ func setupSpots(s: browser.Value, config: browser.Value) {
         }
         lamps.push(browser.Object.{ index: source.index, options: source, name: "spot" + env.String(lamps.length) })
     }
-    s.spots = browser.Object.{ lamps: lamps, data: browser.New(env.Float32Array, 12 * lamps.length), side: side, passes: browser.Object.{  } }
+    // Append one projection per shadowed panel. The first rows remain
+    // the only cones in the submitted lighting snapshot and in fog.
+    if s.panels {
+        for i in 0..s.panels.lamps.length {
+            let panel = s.panels.lamps[i]
+            for spot in lamps {
+                require(spot.index != panel.index, "a spotlight cannot also be an area light")
+            }
+            if panel.shadow {
+                let k = 12 * i + 8
+                let axes = browser.Object.{ direction: s.panels.data.subarray(k, k + 3), angle: 120 }
+                lamps.push(browser.Object.{ index: panel.index, options: axes, name: "spot" + env.String(lamps.length) })
+            }
+        }
+    }
+    if lamps.length == 0 {
+        return
+    }
+    require(s.pbr, "spotlights need material maps")
+    require(lamps.length <= 8, "spotlights and shadowed area lights share eight shadow maps")
+    let side = config.spotShadowSide ?? 512
+    require(env.Number.isInteger(side) && side > 0 && side <= s.device.limits.maxTextureDimension2D, "invalid spotlight shadow size")
+    s.panelShadows = lamps.length > sources.length
+    s.spots = browser.Object.{ lamps: lamps, cones: sources.length, data: browser.New(env.Float32Array, 12 * lamps.length), side: side, passes: browser.Object.{  } }
     aimSpots(s)
     s.spots.submitted = s.spots.data.slice()
     let u = env.GPUBufferUsage
@@ -679,7 +693,13 @@ func spotCulling(s: browser.Value) -> str {
 // when samples fall higher up the slope than the point being shaded.
 func softSpotShader() -> str {
     var code = ""
-    code += "fn spotShadow(i:i32, uv:vec2f, d:vec3f, n:vec3f, z:f32, reach:f32, radius:f32, seed:vec2f) -> f32 \x7b\n"
+    code += "// Each unit ray covers a spot's disc or reaches an edge of the\n"
+    code += "// projected parallelogram. Reuse that shape for both shadow filters.\n"
+    code += "fn shadowRay(ray:vec2f,edges:mat2x2f,rect:bool) -> vec2f \x7b\n"
+    code += "    if rect \x7b return (edges*ray)/max(abs(ray.x),abs(ray.y)); }\n"
+    code += "    return ray;\n"
+    code += "}\n"
+    code += "fn spotShadow(i:i32, uv:vec2f, d:vec3f, n:vec3f, z:f32, reach:f32, radius:f32, seed:vec2f,edges:mat2x2f,rect:bool) -> f32 \x7b\n"
     code += "    let b = cones[i];\n"
     code += "    let size = vec2f(textureDimensions(coneDepth));\n"
     code += "    let px = 1.0/size;\n"
@@ -688,14 +708,14 @@ func softSpotShader() -> str {
     code += "    let slope = vec2f(dot(b.x.xyz,n),-dot(b.y.xyz,n))*(2.0*reach/(511.0*focal*focal*max(-dot(n,d),0.025*z)));\n"
     code += "    let bias = max(3e-7,dot(abs(slope),0.65*px));\n"
     code += "    let projected = 0.5*radius*focal;\n"
-    code += "    let search = min(24.0*px.x,projected/z);\n"
+    code += "    let search = min(select(24.0*px.x,0.14,rect),projected/z);\n"
     code += "    let theta = 6.2831853*fract(52.982*fract(dot(seed,vec2f(0.06711056,0.00583715))));\n"
     code += "    let turn = mat2x2f(-0.7373689,0.6754903,-0.6754903,-0.7373689);\n"
     code += "    var ray = vec2f(cos(theta),sin(theta));\n"
     code += "    var gap = 0.; var hits = 0.;\n"
     code += "    for (var j=0; j<=10; j++) \x7b\n"
     code += "        let r = 0.1*f32(j);\n"
-    code += "        let at = floor((uv+ray*search*r*r)*size);\n"
+    code += "        let at = floor((uv+shadowRay(ray,edges,rect)*search*r*r)*size);\n"
     code += "        ray = turn*ray;\n"
     code += "        let blocker = textureLoad(coneDepth,vec2i(at),i,0);\n"
     code += "        let dz = center-blocker+dot(slope,(at+0.5)*px-uv);\n"
@@ -709,7 +729,7 @@ func softSpotShader() -> str {
     code += "    let taps = select(12,24,span*size.x>4.0);\n"
     code += "    var sum = 0.;\n"
     code += "    for (var j=0; j<taps; j++) \x7b\n"
-    code += "        let off = ray*span*sqrt((f32(j)+0.5)/f32(taps));\n"
+    code += "        let off = shadowRay(ray,edges,rect)*span*sqrt((f32(j)+0.5)/f32(taps));\n"
     code += "        ray = turn*ray;\n"
     code += "        let at = uv+off;\n"
     code += "        let depth = center-bias+dot(slope,off);\n"
@@ -737,16 +757,45 @@ func spotLighting(s: browser.Value, fog: bool) -> str {
         code += "}\n"
     }
     code += "@group(0) @binding(32) var coneDepth: texture_depth_2d_array;\n"
-    if s.softShadows && !fog {
+    if (s.softShadows || s.panelShadows) && !fog {
         code += softSpotShader()
     }
     code += "fn lampLayer(index:u32) -> u32 \x7b\n"
     code += "    var layer = coneCount;\n"
     for i in 0..s.spots.lamps.length {
+        if fog && i >= s.spots.cones {
+            break
+        }
         let lamp = s.spots.lamps[i]
         code += "    if (index==" + env.String(lamp.index) + "u) \x7b layer=" + env.String(i) + "u; }\n"
     }
     code += "    return layer;\n}\n"
+    if s.panelShadows && !fog {
+        code += "// The panel still lights its full front hemisphere. Relax the shadow\n"
+        code += "// near the projection boundary instead of cutting the light to a cone.\n"
+        code += "fn panelVisibility(index:u32,p:Panel,delta:vec3f,reach:f32,n:vec3f,pixel:vec2f) -> f32 \x7b\n"
+        code += "    let layer = lampLayer(index);\n"
+        code += "    if layer==coneCount || f.grid.w<=0. \x7b return 1.; }\n"
+        code += "    let b = cones[layer];\n"
+        code += "    let axis = dot(delta,b.axis.xyz);\n"
+        code += "    if axis*512.<=reach \x7b return 1.; }\n"
+        code += "    let side = f32(textureDimensions(coneDepth).x);\n"
+        code += "    let texel = 2.*axis/(side*length(b.x.xyz));\n"
+        code += "    let d = delta+n*texel;\n"
+        code += "    let z = max(dot(d,b.axis.xyz),reach/512.);\n"
+        code += "    let uv = vec2f(dot(b.x.xyz,d),dot(b.y.xyz,d))*vec2f(0.5,-0.5)/z+0.5;\n"
+        code += "    let edge = 0.5-max(abs(uv.x-0.5),abs(uv.y-0.5));\n"
+        code += "    if edge<=0. \x7b return 1.; }\n"
+        code += "    // Project both half edges onto the same image plane as the depth map.\n"
+        code += "    // Factor out the larger half-length for the blocker search radius.\n"
+        code += "    let radius = 0.5*max(length(p.u.xyz),length(p.v.xyz));\n"
+        code += "    let u = vec2f(dot(b.x.xyz,p.u.xyz),-dot(b.y.xyz,p.u.xyz));\n"
+        code += "    let v = vec2f(dot(b.x.xyz,p.v.xyz),-dot(b.y.xyz,p.v.xyz));\n"
+        code += "    let edges = mat2x2f(u,v)*(0.5/(radius*length(b.x.xyz)));\n"
+        code += "    let vis = spotShadow(i32(layer),uv,d,n,z,reach,radius,pixel,edges,true);\n"
+        code += "    return mix(1.,vis,smoothstep(0.,0.08,edge));\n"
+        code += "}\n"
+    }
     if fog {
         code += "fn spotFactor(layer:u32,delta:vec3f,reach:f32) -> f32 \x7b\n"
     } else {
@@ -778,7 +827,7 @@ func spotLighting(s: browser.Value, fog: bool) -> str {
         if s.softShadows {
             code += "    let radius = lights[index].color.w;\n"
             code += "    if (radius>texel) \x7b\n"
-            code += "        return strength*spotShadow(i32(layer),uv,d,normal,z,reach,radius,pixel);\n"
+            code += "        return strength*spotShadow(i32(layer),uv,d,normal,z,reach,radius,pixel,mat2x2f(),false);\n"
             code += "    }\n"
         }
         code += "    let a = stepUV*vec2f(0.72,0.31);\n"
@@ -1390,11 +1439,11 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
         if config.probe {
             setupProbe(s, config.probe)
         }
-        if (config.spotlights ?? null) != null {
-            setupSpots(s, config)
-        }
         if (config.areaLights ?? null) != null {
             setupPanels(s, config.areaLights)
+        }
+        if (config.spotlights ?? null) != null || s.panels {
+            setupSpots(s, config)
         }
         geometry(s, config)
     }, |error: browser.Value| {
@@ -1831,8 +1880,8 @@ func readSnapshot(s: browser.Value) -> browser.Value {
     } else {
         null
     }
-    let spots = if s.spots {
-        s.spots.submitted.slice()
+    let spots = if s.spots && s.spots.cones > 0 {
+        s.spots.submitted.slice(0, 12 * s.spots.cones)
     } else {
         null
     }
@@ -2878,7 +2927,16 @@ func lighting(s: browser.Value) -> str {
             } else {
                 code += "                    let power = panelLight(panels[id],d,basis,eye,bsdf);\n"
             }
-            code += "                    hdr += power*l.color.rgb*fade*fade;\n"
+            if s.panelShadows {
+                if s.temporal {
+                    code += "                    let vis = panelVisibility(i,panels[id],-d,l.positionRadius.w,v.normal,floor(v.clip.xy)+history.sample.xy*31.);\n"
+                } else {
+                    code += "                    let vis = panelVisibility(i,panels[id],-d,l.positionRadius.w,v.normal,floor(v.clip.xy));\n"
+                }
+                code += "                    hdr += power*l.color.rgb*fade*fade*vis;\n"
+            } else {
+                code += "                    hdr += power*l.color.rgb*fade*fade;\n"
+            }
             code += "                }\n"
             code += "                continue;\n"
             code += "            }\n"
@@ -5242,7 +5300,12 @@ func reflectionProbe(s: browser.Value) -> str {
         code += "        let id = lampPanel(i);\n"
         code += "        if id!=panelCount \x7b\n"
         code += "            let dir = delta*inverseSqrt(a);\n"
-        code += "            energy += l.color.rgb*(panelPower(id,dir)*max(0.,dot(n,dir))*fall*fall/(1.+a));\n"
+        if s.panelShadows {
+            code += "            let vis = panelVisibility(i,panels[id],-delta,l.positionRadius.w,n,floor(v.clip.xy));\n"
+            code += "            energy += l.color.rgb*(vis*panelPower(id,dir)*max(0.,dot(n,dir))*fall*fall/(1.+a));\n"
+        } else {
+            code += "            energy += l.color.rgb*(panelPower(id,dir)*max(0.,dot(n,dir))*fall*fall/(1.+a));\n"
+        }
         code += "            continue;\n"
         code += "        }\n"
     }
