@@ -67,6 +67,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- [Narrow spotlights](docs/BROWSER_SCENE.md#aim-a-spotlight) stay visible in haze as the camera moves. The browser renderer finds where a view ray crosses a beam, reducing flicker between adjacent depth samples.
+
 - [Brushed surfaces](docs/BROWSER_SCENE.md#give-a-surface-a-clear-coat) keep their highlight direction in close-ups. Small UV charts could cause bright stripes across adjacent triangles in browser OpenPBR scenes.
 
 - [Browser OpenPBR materials](docs/BROWSER_SCENE.md#give-a-surface-a-clear-coat) can skip the work for rough diffuse reflection, fuzz and thin film when all three are off. This also works in scenes where neighboring objects use those effects.
