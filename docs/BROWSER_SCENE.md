@@ -170,7 +170,7 @@ Supply straight-alpha sRGB RGBA8 pixels in a square `Uint8Array` or `Uint8Clampe
 
 Set `strength` from 0 to 1 and `repeat` to two scale factors between 0.001 and 65536. They default to 1 and `[1, 1]`. Each optional `roughness` or `metallic` value ranges from 0 to 1 and replaces the corresponding base property under the ink. Omit a value to inherit it. Grain and normal detail remain visible through the paint.
 
-For `std.scene3d`, use `config.decals = [browser.Object.{ layer: 0, pixels: ink, roughness: 0.72, metallic: 0 }]`. Use at most one decal per base layer. Provide `config.materials` when setting either finish property. All decals in the scene share one side length, independent of the base and grain maps. Reusing the same typed array shares one texture slice.
+For `std.scene3d`, use `config.decals = [browser.Object.{ layer: 0, pixels: ink, roughness: 0.72, metallic: 0 }]`. Use at most one decal per base layer. Provide `config.materials` when setting either finish property. All decals in the scene share one side length, independent of the base and grain maps. Mipmaps account for the full texel area even when a level has an odd side length. Reusing the same typed array shares one texture slice.
 
 The WebGPU renderer includes the paint in the main view, planar reflections and local reflection probes. Traced stills do not sample decals.
 
@@ -190,6 +190,17 @@ The baker estimates the direction of fine ridges from local changes in RGB. A ne
 For a raised stamp, put its height mask in alpha and pass `browser.Object.{ relief: 0.5 }` as the last argument. White stands half a texel above black. A negative height engraves the mark. Without `relief`, the baker ignores alpha. Relief changes the shading normal and leaves the silhouette and shadow mesh in place.
 
 The grain tiles in a scene share one square size, independent of `textureSide`. Reuse a tile object to share GPU memory. Each repeat defaults to 1 and can range from 0.001 to 65536. Strength scales the direction and relief from 0 to 1. It defaults to 1. Zero disables the map and restores the base material.
+
+To keep a highlight broad when the camera can no longer resolve individual ridges, enable `filterRelief` on the grain map.
+
+```kuda
+let stamp = openpbr.bakeGrain(pixels, 1024, browser.Object.{ relief: 0.5 })
+let raised = browser.Object.{ surface: stamp, repeat: [4, 4], filterRelief: true }
+```
+
+Each mip level records how much the normals vary. Both ordinary and OpenPBR materials use this variation to approximate the reflection from many fine ridges with one wider highlight. The brush direction still comes from the red and green channels.
+
+The filter defaults to off. It uses one extra RGBA8 texture slice per distinct filtered tile and one extra texture read on surfaces that use it. Materials can share the slice at different strengths. The renderer skips this work for one-texel tiles, zero strength or disabled mipmaps.
 
 To author a tile directly, encode the local ridge angle θ from +U toward +V. Store `128 + 127 × confidence × (cos(2θ), sin(2θ))` in red and green. The doubled angle lets opposite ends of one ridge agree when filtered. Blue and alpha hold `128 + 127 × (normal.x, normal.y)` along +U and +V. Round each channel to a byte. Keep the tile linear.
 

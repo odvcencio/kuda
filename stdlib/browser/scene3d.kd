@@ -1278,9 +1278,9 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
     s.shadow = texture(s, [config.shadowSide, config.shadowSide], "depth24plus", t.RENDER_ATTACHMENT + t.TEXTURE_BINDING).createView()
     let dims = [side, side, config.layers]
     browser.Try(|start: browser.Value| {
-        let atlas = textureArray(s, dims, "rgba8unorm-srgb", config.pixels, false)
+        let atlas = textureArray(s, dims, "rgba8unorm-srgb", config.pixels, false, null)
         if decals {
-            let pixels = textureArray(s, [decals.side, decals.side, decals.maps.length], "rgba8unorm-srgb", decals.maps, true)
+            let pixels = textureArray(s, [decals.side, decals.side, decals.maps.length], "rgba8unorm-srgb", decals.maps, true, null)
             s.decalMap = pixels.createView(browser.Object.{ dimension: "2d-array" })
             s.decals = decals.entries
             if decals.finishes.length > 0 {
@@ -1288,12 +1288,15 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
             }
         }
         if s.pbr {
-            let normal = textureArray(s, dims, "rgba8unorm", config.materials, false)
+            let normal = textureArray(s, dims, "rgba8unorm", config.materials, false, null)
             s.materials = normal.createView(browser.Object.{ dimension: "2d-array" })
             if grain {
-                let tiles = textureArray(s, [grain.side, grain.side, grain.maps.length], "rgba8unorm", grain.maps, false)
+                let tiles = textureArray(s, [grain.side, grain.side, grain.maps.length], "rgba8unorm", grain.maps, false, grain.moments)
                 s.grainMap = tiles.createView(browser.Object.{ dimension: "2d-array" })
                 s.grains = grain.entries
+                if grain.filters.length > 0 {
+                    s.relief = grain.filters
+                }
             }
             s.environment = send(s, s.lightValues, u.UNIFORM)
             if packed {
@@ -2080,6 +2083,7 @@ func tileLayers(config: browser.Value, device: browser.Value, decals: bool) -> b
     let maps = []
     let entries = []
     let finishes = []
+    let requested = []
     var side = 0
     for item in items {
         require(item && browser.Type(item) == "object", "expected " + name + " settings")
@@ -2102,6 +2106,8 @@ func tileLayers(config: browser.Value, device: browser.Value, decals: bool) -> b
         let x = setting(scale[0], 0.001, 65536)
         let y = setting(scale[1], 0.001, 65536)
         let strength = setting(item.strength ?? 1, 0, 1)
+        let filter = !decals && (item.filterRelief ?? false)
+        require(browser.Type(filter) == "boolean", "filterRelief must be a boolean")
         if decals && ((item.roughness ?? null) != null || (item.metallic ?? null) != null) {
             require(config.materials, "decal finishes need a material atlas")
             let rough = setting(item.roughness ?? 0, 0, 1)
@@ -2120,12 +2126,27 @@ func tileLayers(config: browser.Value, device: browser.Value, decals: bool) -> b
                 maps.push(src)
             }
             entries.push([layer, x, y, ids.get(src), strength])
+            if filter && side > 1 && (config.mipmaps ?? true) {
+                requested.push([layer, ids.get(src)])
+            }
         }
     }
     if entries.length == 0 {
         return null
     }
-    return browser.Object.{ side: side, maps: maps, entries: entries, finishes: finishes }
+    // One extra slice per distinct relief tile, regardless of how many
+    // materials sample it. The first ordinary layer is always slice zero.
+    let moments = browser.New(env.Map)
+    let filters = []
+    for request in requested {
+        let index = request[1]
+        if !moments.has(index) {
+            moments.set(index, maps.length + moments.size)
+        }
+        filters.push([request[0], moments.get(index), 0, 0, 0])
+    }
+    require(maps.length + moments.size <= device.limits.maxTextureArrayLayers, "too many grain maps and relief filters")
+    return browser.Object.{ side: side, maps: maps, entries: entries, finishes: finishes, filters: filters, moments: moments }
 }
 
 func layerSwitch(name: str, layers: browser.Value) -> str {
@@ -2158,17 +2179,20 @@ func decalShader(s: browser.Value) -> str {
     return code
 }
 
-func grainShader(layers: browser.Value) -> str {
-    var code = layerSwitch("grainParams", layers)
+func grainShader(s: browser.Value) -> str {
+    var code = layerSwitch("grainParams", s.grains)
+    if s.relief {
+        code += layerSwitch("reliefParams", s.relief)
+    }
     code += "@group(0) @binding(35) var grainMaps:texture_2d_array<f32>;\n"
-    code += "struct Grain \x7b normal:vec3f, tangent:vec3f, weight:f32 }\n"
+    code += "struct Grain \x7b normal:vec3f, tangent:vec3f, weight:f32, variance:f32 }\n"
     code += "fn surfaceGrain(v:Varying, n:vec3f) -> Grain \x7b\n"
     code += "    let p = grainParams(u32(v.mat.x));\n"
     code += "    let dx = dpdx(v.pos); let dy = dpdy(v.pos);\n"
     code += "    let a = dpdx(v.uv)*p.xy; let b = dpdy(v.uv)*p.xy;\n"
-    code += "    if (p.w<=0.) \x7breturn Grain(n,vec3f(0),1.);}\n"
+    code += "    if (p.w<=0.) \x7breturn Grain(n,vec3f(0),1.,0.);}\n"
     code += "    let det = a.x*b.y-b.x*a.y;\n"
-    code += "    if (det*det<=1e-12*dot(a,a)*dot(b,b)) \x7breturn Grain(n,vec3f(0),0.);}\n"
+    code += "    if (det*det<=1e-12*dot(a,a)*dot(b,b)) \x7breturn Grain(n,vec3f(0),0.,0.);}\n"
     code += "    let tile = textureSampleGrad(grainMaps,repeatUV,v.uv*p.xy,i32(p.z),a,b);\n"
     code += "    let f = clamp((tile*255.-128.)/127.,vec4f(-1),vec4f(1))*p.w;\n"
     code += "    // The dual basis also handles a mirrored or stretched chart.\n"
@@ -2183,7 +2207,24 @@ func grainShader(layers: browser.Value) -> str {
     code += "    let axis = select(vec2f(c+f.x,f.y),vec2f(f.y,c-f.x),f.x<0.);\n"
     code += "    let tangent = cross(axis.y*u-axis.x*w,mapped);\n"
     code += "    let valid = c>.006 && dot(tangent,tangent)>1e-30;\n"
-    code += "    return Grain(mapped,select(vec3f(0),tangent,valid),select(0.,min(c,1.),valid));\n"
+    if s.relief {
+        code += "    var variance = 0.;\n"
+        code += "    let layer = i32(reliefParams(u32(v.mat.x)).x);\n"
+        code += "    if (layer!=0) \x7b\n"
+        code += "        // Project the covariance through the same dual basis as the\n"
+        code += "        // resolved bump. Shear needs the signed cross term.\n"
+        code += "        let stats = textureSampleGrad(grainMaps,repeatUV,v.uv*p.xy,layer,a,b);\n"
+        code += "        let sigma = stats.rg*p.w*inv;\n"
+        code += "        let x = u*sigma.x; let y = w*sigma.y;\n"
+        code += "        let trace = dot(x,x)+dot(y,y)+2.*dot(x,y)*(stats.b-stats.a);\n"
+        code += "        // Fit a single GGX width to unresolved slopes. Bound the extra\n"
+        code += "        // spread like the derivative filter in makeBrdf.\n"
+        code += "        variance = clamp(1.2*trace,0.,.18);\n"
+        code += "    }\n"
+    } else {
+        code += "    let variance = 0.;\n"
+    }
+    code += "    return Grain(mapped,select(vec3f(0),tangent,valid),select(0.,min(c,1.),valid),variance);\n"
     code += "}\n"
     return code
 }
@@ -2270,7 +2311,7 @@ func lighting(s: browser.Value) -> str {
         code += detailShader(s.details)
     }
     if s.grains {
-        code += grainShader(s.grains)
+        code += grainShader(s)
     }
     if s.decals {
         code += decalShader(s)
@@ -2383,7 +2424,11 @@ func lighting(s: browser.Value) -> str {
             code += "    let t = rawT*inverseSqrt(max(dot(rawT,rawT),1e-30));\n"
             code += "    let basis = transpose(mat3x3f(t,cross(n,t),n)); let eye = basis*view;\n"
             code += "    let dx = dpdx(n); let dy = dpdy(n);\n"
-            code += "    let spread = min(0.72,0.88*(dot(dx,dx)+dot(dy,dy)));\n"
+            if s.relief {
+                code += "    let spread = min(0.72,0.88*(dot(dx,dx)+dot(dy,dy))+4.*grain.variance);\n"
+            } else {
+                code += "    let spread = min(0.72,0.88*(dot(dx,dx)+dot(dy,dy)));\n"
+            }
             code += "    var bsdf = makeBrdf(n,view,albedo*p.base.w,roughness,p.surface.y);\n"
             code += "    let filmF = opDielectric(p,1.0)*p.spec.xyz;\n"
             code += "    var metalF = albedo*p.base.w;\n"
@@ -2406,12 +2451,15 @@ func lighting(s: browser.Value) -> str {
             } else {
                 "sample.a"
             }
-            code += "    let bsdf = makeBrdf(n,view,albedo,roughness," + metal + ");\n"
+            code += "    var bsdf = makeBrdf(n,view,albedo,roughness," + metal + ");\n"
             if s.panels {
                 code += "    let axis = select(vec3f(0,0,1),vec3f(0,1,0),abs(n.z)>0.9);\n"
                 code += "    let t = unit3(cross(axis,n));\n"
                 code += "    let basis = transpose(mat3x3f(t,cross(n,t),n)); let eye = basis*view;\n"
             }
+        }
+        if s.relief {
+            code += "    bsdf.alpha2 = min(1.,bsdf.alpha2+grain.variance);\n"
         }
     } else {
         code += "    let n = normalize(v.normal);\n"
@@ -3409,7 +3457,7 @@ func decalUpload(target: browser.Value, src: browser.Value, table: browser.Value
     }
 }
 
-func textureArray(s: browser.Value, size: browser.Value, format: str, pixels: browser.Value, decals: bool) -> browser.Value {
+func textureArray(s: browser.Value, size: browser.Value, format: str, pixels: browser.Value, decals: bool, moments: browser.Value) -> browser.Value {
     let d = s.device
     let env = browser.Global()
     let t = env.GPUTextureUsage
@@ -3418,7 +3466,12 @@ func textureArray(s: browser.Value, size: browser.Value, format: str, pixels: br
     if s.mips {
         count += env.Math.floor(env.Math.log2(side))
     }
-    let atlas = d.createTexture(browser.Object.{ size: size, format: format, mipLevelCount: count, usage: t.TEXTURE_BINDING + t.COPY_DST + t.RENDER_ATTACHMENT })
+    let extra = if moments {
+        moments.size
+    } else {
+        0
+    }
+    let atlas = d.createTexture(browser.Object.{ size: [side, side, size[2] + extra], format: format, mipLevelCount: count, usage: t.TEXTURE_BINDING + t.COPY_DST + t.RENDER_ATTACHMENT })
     s.owned.push(atlas)
     let layout = browser.Object.{ bytesPerRow: 4 * side, rowsPerImage: side }
     if decals {
@@ -3437,16 +3490,34 @@ func textureArray(s: browser.Value, size: browser.Value, format: str, pixels: br
         d.queue.writeTexture(browser.Object.{ texture: atlas }, pixels, layout, size)
     }
     if count > 1 {
-        let module = d.createShaderModule(browser.Object.{ code: mipShader() })
+        var code = mipShader()
+        if extra > 0 {
+            code += momentShader()
+        }
+        let module = d.createShaderModule(browser.Object.{ code: code })
         let pipe = quadPipe(d, module, "down", format)
+        var filter = null
+        if extra > 0 {
+            filter = quadPipe(d, module, "moments", format)
+        }
         let linear = d.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear" })
         let enc = d.createCommandEncoder()
         for i in 0..size[2] {
             var previous = mipView(atlas, i, 0)
+            var prior = null
+            if filter && moments.has(i) {
+                prior = mipView(atlas, moments.get(i), 0)
+            }
             for level in 1..count {
                 let next = mipView(atlas, i, level)
                 let inputs = bind(s, pipe, [entry(0, previous), entry(1, linear)])
                 fullscreen(enc, "texture pyramid", pipe, inputs, next)
+                if prior {
+                    let dst = mipView(atlas, moments.get(i), level)
+                    let group = bind(s, filter, [entry(0, previous), entry(2, prior)])
+                    fullscreen(enc, "relief variance", filter, group, dst)
+                    prior = dst
+                }
                 previous = next
             }
         }
@@ -3483,8 +3554,56 @@ func mipShader() -> str {
     code += "}\n"
     code += "@group(0) @binding(0) var src: texture_2d<f32>;\n"
     code += "@group(0) @binding(1) var linear: sampler;\n"
-    code += "@fragment fn down(v:Cover) -> @location(0) vec4f " + open + "\n"
-    code += "    return textureSampleLevel(src,linear,v.uv,0.0);\n"
+    code += "// Reducing an odd side 2m+1 to m splits a source cell on each\n"
+    code += "// side of a full cell. At destination k their widths are\n"
+    code += "// (m-k, m, k+1)/(2m+1). Even sides give two halves instead.\n"
+    code += "fn footprint(p:vec2i, side:i32) -> mat3x2f \x7b\n"
+    code += "    let m = vec2f(f32(side/2)); let odd = f32(side%2);\n"
+    code += "    let k = vec2f(p)*odd;\n"
+    code += "    return mat3x2f(m-k,m,k+odd)*(1./f32(side));\n"
+    code += "}\n"
+    code += "@fragment fn down(v:Cover) -> @location(0) vec4f \x7b\n"
+    code += "    let side = i32(textureDimensions(src).x);\n"
+    code += "    if (side%2==0) \x7breturn textureSampleLevel(src,linear,v.uv,0.0);}\n"
+    code += "    let p = vec2i(v.p.xy);\n"
+    code += "    let w = footprint(p,side);\n"
+    code += "    var mean = vec4f(0);\n"
+    code += "    for (var y=0;y<3;y++) \x7b\n"
+    code += "        for (var x=0;x<3;x++) \x7b\n"
+    code += "            mean += textureLoad(src,p*2+vec2i(x,y),0)*(w[x].x*w[y].y);\n"
+    code += "        }\n"
+    code += "    }\n"
+    code += "    return mean;\n"
+    code += "}\n"
+    return code
+}
+
+func momentShader() -> str {
+    var code = ""
+    code += "@group(0) @binding(2) var previous:texture_2d<f32>;\n"
+    code += "@fragment fn moments(v:Cover) -> @location(0) vec4f \x7b\n"
+    code += "    let side = i32(textureDimensions(src).x);\n"
+    code += "    let p = vec2i(v.p.xy); let w = footprint(p,side);\n"
+    code += "    let taps = 2+side%2;\n"
+    code += "    var mean = vec2f(0);\n"
+    code += "    var second = vec3f(0);\n"
+    code += "    for (var y=0;y<taps;y++) \x7b\n"
+    code += "        for (var x=0;x<taps;x++) \x7b\n"
+    code += "            let q = p*2+vec2i(x,y);\n"
+    code += "            let f = clamp((textureLoad(src,q,0).ba*255.-128.)/127.,vec2f(-1),vec2f(1));\n"
+    code += "            let s = textureLoad(previous,q,0);\n"
+    code += "            let weight = w[x].x*w[y].y;\n"
+    code += "            // Reconstruct E[xx], E[yy] and E[xy] before averaging.\n"
+    code += "            mean += f*weight;\n"
+    code += "            second += (vec3f(s.rg*s.rg,(s.b-s.a)*s.r*s.g)+f.xyx*f.xyy)*weight;\n"
+    code += "        }\n"
+    code += "    }\n"
+    code += "    let cov = second-mean.xyx*mean.xyy;\n"
+    code += "    let sigma = sqrt(max(vec2f(0),cov.xy));\n"
+    code += "    let corr = cov.z/max(1e-10,sigma.x*sigma.y);\n"
+    code += "    // Standard deviation retains small slopes in an 8-bit channel.\n"
+    code += "    // The zero-initialized base level represents exact samples.\n"
+    code += "    return vec4f(sigma,max(corr,0.),max(-corr,0.));\n"
     code += "}\n"
     return code
 }
