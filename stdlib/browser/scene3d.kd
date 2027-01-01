@@ -1108,7 +1108,7 @@ func depthBoundsShader() -> str {
     return code
 }
 
-func pipelines(s: browser.Value, atlas: browser.Value) {
+func pipelines(s: browser.Value, atlas: browser.Value, plan: browser.Value) {
     let d = s.device
     if s.irradiance || (s.decalViews && s.decalViews.length > 1) || (s.grainViews && s.grainViews.length > 1) {
         checkTileLimit(s)
@@ -1226,7 +1226,12 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
             let constants = objects.assign(browser.Object.{  }, fragment.constants ?? browser.Object.{  }, variant.features)
             shade = objects.assign(browser.Object.{  }, fragment, browser.Object.{ constants: constants })
         }
-        variant.pipeline = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, fragment: shade, depthStencil: test })
+        let descriptor = browser.Object.{ layout: "auto", vertex: vertex, fragment: shade, depthStencil: test }
+        if plan {
+            plan.descriptors.push(descriptor)
+        } else {
+            variant.pipeline = d.createRenderPipeline(descriptor)
+        }
     }
     let sampler = d.createSampler(browser.Object.{ addressModeU: "repeat", addressModeV: "repeat", magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", maxAnisotropy: if s.mips {
         4
@@ -1360,6 +1365,14 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
             s.mirror.backdrop = skyPipeline(s, lit, s.mirror.imageFormat, true)
         }
     }
+    if plan {
+        plan.entries = base
+    } else {
+        bindFinishes(s, base)
+    }
+}
+
+func bindFinishes(s: browser.Value, base: browser.Value) {
     // Slot 0 writes frame 0, so its material group reads frame 1.
     // A pair of groups keeps both render bundles immutable.
     if s.screen {
@@ -1695,6 +1708,40 @@ func drawBuffers(s: browser.Value, config: browser.Value) {
 
 @export("createScene3D")
 func createScene3D(device: browser.Value, context: browser.Value, config: browser.Value) -> browser.Value {
+    return allocateScene(device, context, config, null)
+}
+
+// Start all material pipelines together. Keep their shared inputs alive
+// until the device has finished compiling every variant. A rejected
+// pipeline must never expose a partially usable renderer to the caller.
+@export("createScene3DAsync")
+func createScene3DAsync(device: browser.Value, context: browser.Value, config: browser.Value) -> browser.Value {
+    var pending = null
+    return browser.TryAsync(|unused: browser.Value| {
+        if browser.Type(device.createRenderPipelineAsync) != "function" {
+            return createScene3D(device, context, config)
+        }
+        let plan = browser.Object.{ descriptors: [] }
+        let s = allocateScene(device, context, config, plan)
+        pending = s
+        // An async callback turns a synchronous device exception into a
+        // rejection as well, so all submitted jobs have a waiting handler.
+        let jobs = plan.descriptors.map(|desc: browser.Value| browser.Await(device.createRenderPipelineAsync(desc)))
+        let material = browser.Await(browser.Global().Promise.all(jobs))
+        for i in 0..s.finishes.length {
+            s.finishes[i].pipeline = material[i]
+        }
+        bindFinishes(s, plan.entries)
+        return s
+    }, |error: browser.Value| {
+        if pending {
+            destroyScene3D(pending)
+        }
+        browser.Throw(error)
+    })
+}
+
+func allocateScene(device: browser.Value, context: browser.Value, config: browser.Value, plan: browser.Value) -> browser.Value {
     let env = browser.Global()
     let u = env.GPUBufferUsage
     let t = env.GPUTextureUsage
@@ -1895,7 +1942,7 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
                 setupTemporal(s, config.film.temporal)
             }
         }
-        pipelines(s, atlas)
+        pipelines(s, atlas, plan)
         s.commands = browser.Object.{  }
         if s.hdr {
             s.film = createFilm(browser.Object.{ device: device, owned: s.owned, width: s.width, height: s.height, format: s.format, color: s.radiance, depth: s.depth, options: config.film, temporal: s.temporal })
