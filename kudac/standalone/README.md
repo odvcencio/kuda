@@ -76,7 +76,7 @@ These options of `kuda build` have no section of their own:
 
 | Option | Effect |
 |---|---|
-| `--embed <name>=<path>` | Puts a file into the program. The source reads it as `@embed_bytes("name")` or `@embed_str("name")` and never sees the path. `check` and `run` take the option too. |
+| `--embed <name>=<path>` | Puts a file into the program. The source reads it as `@embed_bytes("name")` or `@embed_str("name")` and never sees the path. `check`, `verify`, `test` and `run` take the option too (up to 256 assets, 16 MiB total; paths are relative to the working directory; `test` rejects `--embed` with `--list` or `--emit-harness` and accepts it with `--cell`). |
 | `--pprof` | Builds a program that writes a CPU profile in the pprof format when you start it with `--cpuprofile=<path>`. Read the profile with `kuda pprof top <path>` |
 | `--target=browser` | Writes JavaScript for a `.kd` file or package directory. See [Build a browser module](#build-a-browser-module) |
 | `--target=webgpu` | Writes a web page that draws a Selena graph. See [Open a graph in a browser](../../docs/SELENA_GRAPHS.md#open-a-graph-in-a-browser) |
@@ -445,7 +445,7 @@ Both options print a count first, such as `selected=1 skipped=1`.
 - A change of layout alone selects nothing.
 - A function name without `(` counts as a use of that function, also where a local variable has the same name. Such a test can run more often than it must, and never less often.
 - Every test runs if that file is missing or comes from another build of the compiler.
-- The digest covers source code and the pages of [`@mdpp_file`](#markdown-pages). If a test reads a file, the environment or the clock, use plain `kuda test`: `--changed` does not notice when such an input changes.
+- The digest covers source code, the pages of [`@mdpp_file`](#markdown-pages) (individually length-prefixed), and the names and contents of files passed with `--embed` (order-sensitive, so reordering conservatively re-runs). If a test reads a file at run time, the environment or the clock, use plain `kuda test`: `--changed` does not notice when such an input changes.
 
 ## Generate a parser table
 

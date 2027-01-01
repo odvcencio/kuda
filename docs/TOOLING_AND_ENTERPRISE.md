@@ -34,7 +34,8 @@ To run fewer tests while you work:
 - `kuda test cart.kd` runs the tests in one file of the package.
 - `kuda test ./...` (or `dir/...`) discovers packages recursively across subdirectories and workspace members.
 - `kuda test --fn Add .` runs the tests that reach the function `Add`.
-- `kuda test --changed .` runs the tests whose code changed since they last passed. It keeps its record in `.kuda/`; do not commit that folder.
+- `kuda test --changed .` runs the tests whose code, `@mdpp_file` pages, or `--embed` assets changed since they last passed. It keeps its record in `.kuda/`; do not commit that folder.
+- `kuda test --embed name=path .` embeds a named file for `@embed_bytes("name")` and `@embed_str("name")` (repeatable up to 256 assets / 16 MiB total; paths are relative to the working directory; works with `--cell`, `./...`, multi-package runs, and `--json`; rejected with `--list` and `--emit-harness`).
 
 ## Set up an editor
 
