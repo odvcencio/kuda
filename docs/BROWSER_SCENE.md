@@ -147,6 +147,33 @@ Supply a square linear RGBA8 array matching `textureSide`. Each channel is neutr
 
 With `std.scene3d`, place the detail map in a separate layer of `config.materials` and set `config.details` to an array of entries like `browser.Object.{ layer: 0, source: 1, repeat: [6, 3], strength: 0.85 }`. Each base layer can have one detail source. The live camera samples detail on visible surfaces. Mirrors, reflection probes and traced stills use the base maps.
 
+## Paint a decal on a material
+
+Give a metal case a painted band without changing the mesh or increasing the resolution of every texture. This example adds a matte diagonal stripe over the finish. The stripe follows the mesh UVs.
+
+```kuda
+let env = browser.Global()
+let side = 1024
+let ink = browser.New(env.Uint8Array, 4 * side * side)
+for y in 0..side {
+    for x in 0..side {
+        if (x + y) % side < 144 {
+            ink.set([245, 164, 47, 255], 4 * (y * side + x))
+        }
+    }
+}
+let stripe = browser.Object.{ pixels: ink, roughness: 0.72, metallic: 0 }
+scene.box(world, [0, 0.5, 0], 1, browser.Object.{ color: "#354552", metallic: 1, decal: stripe })
+```
+
+Supply straight-alpha sRGB RGBA8 pixels in a square `Uint8Array` or `Uint8ClampedArray`. Alpha controls ink coverage. At full coverage the ink keeps its own color, even on a tinted object. Transparent pixels reveal the original material. The renderer premultiplies in linear light before filtering, so colors hidden in transparent texels stay hidden at a distance.
+
+Set `strength` from 0 to 1 and `repeat` to two scale factors between 0.001 and 65536. They default to 1 and `[1, 1]`. Each optional `roughness` or `metallic` value ranges from 0 to 1 and replaces the corresponding base property under the ink. Omit a value to inherit it. Grain and normal detail remain visible through the paint.
+
+For `std.scene3d`, use `config.decals = [browser.Object.{ layer: 0, pixels: ink, roughness: 0.72, metallic: 0 }]`. Use at most one decal per base layer. Provide `config.materials` when setting either finish property. All decals in the scene share one side length, independent of the base and grain maps. Reusing the same typed array shares one texture slice.
+
+The WebGPU renderer includes the paint in the main view, planar reflections and local reflection probes. Traced stills do not sample decals.
+
 ## Turn a highlight with the grain
 
 A brushed dial can have a radial center and a circular rim on the same mesh. Start with a square, tileable image of the brush marks. Import `std.openpbr` and pass its RGBA8 bytes to `bakeGrain` once, before showing the scene.
