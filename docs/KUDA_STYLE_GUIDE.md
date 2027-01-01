@@ -7,7 +7,7 @@ This guide is the companion to [`IDIOMATIC_KUDA.md`](IDIOMATIC_KUDA.md). That gu
 Read it offline with `kuda style` or `kuda style <section>` (for example `kuda style testing` or `kuda style capabilities`).
 
 > [!NOTE]
-> Sections reflect **current `origin/main` / upcoming `v0.30.0` RC behavior** with the pure-Kuda native compiler (including transitive `KD4202`, `std.cell` + `std.window` + `/window:{rw,ctl}` + pinned desktop cells, optional ML-DSA-65 signed `--seal` receipts + `--facts`/`--require-facts` + `--proof`/`--require-proof`, static `@requires`/`@ensures` in `kuda verify`, recursive `kuda test --cell`/`--embed`, `kuda fix` `KD7015`/`KD7019` auto-remediation, and `wasm32` `simd128` including `Vec<f32, 4>`/`Vec<f64, 2>`/`Vec<i32, 4>`/`Vec<u32, 4>` + zero-import `std.sci`). Planned roadmap extensions are explicitly labeled.
+> Sections reflect **`v0.30.0` RC behavior** with the pure-Kuda native compiler (including transitive `KD4202`, `std.cell` + `std.window` + `/window:{rw,ctl}` + pinned desktop cells, optional ML-DSA-65 signed `--seal` receipts + `--facts`/`--require-facts` + `--proof`/`--require-proof`, static `@requires`/`@ensures` in `kuda verify`, recursive `kuda test --cell`/`--embed`, `kuda fix` `KD7015`/`KD7019` auto-remediation, and `wasm32` `simd128` including `Vec<f32, 4>`/`Vec<f64, 2>`/`Vec<i32, 4>`/`Vec<u32, 4>` + zero-import `std.sci`). Planned roadmap extensions are explicitly labeled.
 
 ## 1. Start with a package
 

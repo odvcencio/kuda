@@ -1377,7 +1377,7 @@ test "a line has a name and a number" {
 
 ## 9. `v0.30.0` contract freeze
 
-This section defines the `v0.30.0` release-candidate contract (compiler version strings and Git tag remain `v0.24.2` until the `v0.30.0` version bump and tag land).
+This section defines the `v0.30.0` release-candidate contract (the Git tag and GitHub Release are held pending maintainer sign-off).
 
 ### Frozen in `v0.30.0` (RC contract)
 
