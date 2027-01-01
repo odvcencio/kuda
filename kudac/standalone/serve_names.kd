@@ -313,3 +313,1705 @@ func namesLoad(path: str, open: usize, at: usize) -> usize uses /fs:rw {
     }
     return text.len
 }
+
+// --- Cross-package workspace references and rename ---
+const (
+    WsMaxDirs: usize = 256
+    WsMaxEntries: usize = 512
+    WsMaxHits: usize = 4096
+    WsMaxBindings: usize = 32
+    WsMaxImpSpans: usize = 128
+    WsMaxOtherImps: usize = 256
+    WsMaxDirectDirs: usize = 64
+    WsImpQual: u8 = 1
+    WsImpDirect: u8 = 2
+    WsImpAliased: u8 = 3
+    WsTokIdent: u8 = 1
+    WsTokStr: u8 = 2
+    WsTokSym: u8 = 3
+    WsTokOther: u8 = 4
+    WsTokEof: u8 = 5
+)
+
+struct WsSpan {
+    from: usize,
+    to: usize,
+}
+
+struct WsOtherImp {
+    from: u32,
+    to: u32,
+    isDefaultQual: bool,
+}
+
+var wsImpSpans: [WsMaxImpSpans]WsSpan
+
+var wsImpSpanCount: usize
+
+var wsOtherImps: [WsMaxOtherImps]WsOtherImp
+
+var wsOtherImpCount: usize
+
+var wsDirectDirPaths: [16384]u8
+
+var wsDirectDirFrom: [WsMaxDirectDirs]u32
+
+var wsDirectDirTo: [WsMaxDirectDirs]u32
+
+var wsDirectDirCount: usize
+
+var wsDirectDirUsed: usize
+
+var wsVisitedOpen: [128]bool
+
+var wsNameDotBuf: [4096]u8
+
+var wsNameSlashBuf: [4096]u8
+
+var wsModDotBuf: [4096]u8
+
+var wsModSlashBuf: [4096]u8
+
+var wsLinkBuf: [4096]u8
+
+var wsOtherFileBuf: [4096]u8
+
+var wsOtherPathBuf: [4096]u8
+
+var wsCheckDirBuf: [4096]u8
+
+var wsNameDotLen: usize
+
+var wsNameSlashLen: usize
+
+var wsModDotLen: usize
+
+var wsModSlashLen: usize
+
+var wsDefaultQualStr: str
+
+var wsFileHadDirect: bool
+
+struct WsEntry {
+    from: usize,
+    to: usize,
+    kind: u8,
+}
+
+struct WsHit {
+    pathFrom: u32,
+    pathTo: u32,
+    openSlot: u32,
+    line: u32,
+    startCol: u32,
+    endCol: u32,
+}
+
+struct WsBinding {
+    kind: u8,
+    from: u32,
+    to: u32,
+    aliasFrom: u32,
+    aliasTo: u32,
+}
+
+struct WsTok {
+    kind: u8,
+    from: usize,
+    to: usize,
+    line: u32,
+    col: u32,
+}
+
+var wsDirPaths: [32768]u8
+
+var wsDirFrom: [WsMaxDirs]u32
+
+var wsDirTo: [WsMaxDirs]u32
+
+var wsEntries: [WsMaxEntries]WsEntry
+
+var wsHitPaths: [65536]u8
+
+var wsHitPathsUsed: usize
+
+var wsHits: [WsMaxHits]WsHit
+
+var wsHitCount: usize
+
+var wsBindings: [WsMaxBindings]WsBinding
+
+var wsBindCount: usize
+
+var wsDocBuf: [4096]u8
+
+var wsPkgDirBuf: [4096]u8
+
+var wsRootBuf: [4096]u8
+
+var wsModBuf: [1024]u8
+
+var wsDotBuf: [4096]u8
+
+var wsSlashBuf: [4096]u8
+
+var wsQualBuf: [256]u8
+
+var wsOldBuf: [1024]u8
+
+var wsNewBuf: [1024]u8
+
+var wsFilePathBuf: [4096]u8
+
+var wsCurDirBuf: [4096]u8
+
+var wsImpPathBuf: [1024]u8
+
+var wsErrBuf: [256]u8
+
+func wsCopy(dst: []mut u8, s: str) -> usize {
+    if s.len > dst.len {
+        return dst.len + 1
+    }
+    for i, c in s {
+        dst[i] = c
+    }
+    return s.len
+}
+
+func wsOpenSlotForPath(path: str) -> usize {
+    let mark = written
+    var found: usize
+    for i in 0..128 {
+        let uri = kudac.AskOpen(i)
+        if uri == "" {
+            continue
+        }
+        let openPath = documentPath(uri)
+        if openPath == path {
+            found = i + 1
+            break
+        }
+    }
+    written = mark
+    return found
+}
+
+func wsReadFile(path: str, openSlot: usize, outLen: &mut usize) -> []u8 uses /fs:rw {
+    if openSlot != 0 {
+        if !kudac.AskKept(openSlot - 1) {
+            *outLen = restText.len
+            return restText[0..0]
+        }
+        let text = kudac.AskText(openSlot - 1)
+        * outLen = text.len
+        return text
+    }
+    let n = readInto(path, restText[0..restText.len - 1])
+    * outLen = n
+    if n == restText.len {
+        return restText[0..0]
+    }
+    return restText[0..n]
+}
+
+func wsMentions(content: []u8, word: str) -> bool {
+    var i: usize
+    while i < content.len {
+        let from = i
+        while i < content.len && lk_is_id_cont(content[i]) {
+            i += 1
+        }
+        if i > from && content[from..i].as_str() == word {
+            return true
+        }
+        if i == from {
+            i += 1
+        }
+    }
+    return false
+}
+
+// Compute the UTF-16 column advance for one byte of UTF-8 source text.
+func wsUtf16Step(b: u8) -> u32 {
+    if (b & 0xc0u8) == 0x80u8 {
+        return 0
+    }
+    if b >= 0xf0u8 {
+        return 2
+    }
+    return 1
+}
+
+// Advance a lexer cursor past whitespace and comments, tracking 0-based line
+// and UTF-16 column. Returns false on an unclosed block comment or string.
+func wsNextTok(src: []u8, pos: &mut usize, line: &mut u32, col: &mut u32, out: &mut WsTok) -> bool {
+    var i = *pos
+    var ln = *line
+    var cl = *col
+    while i < src.len {
+        let c = src[i]
+        if c == 32u8 || c == 9u8 {
+            i += 1
+            cl += 1
+            continue
+        }
+        if c == 13u8 {
+            if i + 1 < src.len && src[i + 1] == 10u8 {
+                i += 2
+            } else {
+                i += 1
+            }
+            ln += 1
+            cl = 0
+            continue
+        }
+        if c == 10u8 {
+            i += 1
+            ln += 1
+            cl = 0
+            continue
+        }
+        if c == 47u8 && i + 1 < src.len && src[i + 1] == 47u8 {
+            i += 2
+            while i < src.len && src[i] != 10u8 && src[i] != 13u8 {
+                i += 1
+            }
+            continue
+        }
+        // Kuda does not nest block comments: stop at the first `*/`.
+        if c == 47u8 && i + 1 < src.len && src[i + 1] == 42u8 {
+            i += 2
+            cl += 2
+            var closed = false
+            while i + 1 < src.len {
+                if src[i] == 13u8 {
+                    if src[i + 1] == 10u8 {
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                    ln += 1
+                    cl = 0
+                } else if src[i] == 10u8 {
+                    i += 1
+                    ln += 1
+                    cl = 0
+                } else if src[i] == 42u8 && src[i + 1] == 47u8 {
+                    i += 2
+                    cl += 2
+                    closed = true
+                    break
+                } else {
+                    cl += wsUtf16Step(src[i])
+                    i += 1
+                }
+            }
+            if !closed {
+                return false
+            }
+            continue
+        }
+        break
+    }
+    if i >= src.len {
+        *pos = i
+        * line = ln
+        * col = cl
+        * out = WsTok.{ kind: WsTokEof, from: i, to: i, line: ln, col: cl }
+        return true
+    }
+    let st = i
+    let stLn = ln
+    let stCl = cl
+    let c = src[i]
+    // Byte string / char literal prefix
+    if c == 98u8 && i + 1 < src.len && (src[i + 1] == 34u8 || src[i + 1] == 39u8) {
+        let q = src[i + 1]
+        i += 2
+        cl += 2
+        var closed = false
+        while i < src.len {
+            let ch = src[i]
+            if ch == 92u8 {
+                if i + 1 >= src.len {
+                    return false
+                }
+                i += 1
+                cl += 1
+                if src[i] == 10u8 {
+                    ln += 1
+                    cl = 0
+                } else {
+                    cl += wsUtf16Step(src[i])
+                }
+                i += 1
+                continue
+            }
+            if ch == 10u8 {
+                return false
+            }
+            cl += wsUtf16Step(ch)
+            i += 1
+            if ch == q {
+                closed = true
+                break
+            }
+        }
+        if !closed {
+            return false
+        }
+        * pos = i
+        * line = ln
+        * col = cl
+        * out = WsTok.{ kind: WsTokOther, from: st, to: i, line: stLn, col: stCl }
+        return true
+    }
+    // Multiline or regular string literal
+    if c == 34u8 {
+        if i + 2 < src.len && src[i + 1] == 34u8 && src[i + 2] == 34u8 {
+            i += 3
+            cl += 3
+            var closed = false
+            while i + 2 < src.len {
+                if src[i] == 92u8 {
+                    if i + 1 >= src.len {
+                        return false
+                    }
+                    i += 1
+                    cl += 1
+                    if src[i] == 10u8 {
+                        ln += 1
+                        cl = 0
+                    } else {
+                        cl += wsUtf16Step(src[i])
+                    }
+                    i += 1
+                    continue
+                }
+                if src[i] == 34u8 && src[i + 1] == 34u8 && src[i + 2] == 34u8 {
+                    i += 3
+                    cl += 3
+                    closed = true
+                    break
+                }
+                if src[i] == 10u8 {
+                    ln += 1
+                    cl = 0
+                } else {
+                    cl += wsUtf16Step(src[i])
+                }
+                i += 1
+            }
+            if !closed {
+                return false
+            }
+            * pos = i
+            * line = ln
+            * col = cl
+            * out = WsTok.{ kind: WsTokStr, from: st, to: i, line: stLn, col: stCl }
+            return true
+        }
+        i += 1
+        cl += 1
+        var closed = false
+        while i < src.len {
+            let ch = src[i]
+            if ch == 92u8 {
+                if i + 1 >= src.len {
+                    return false
+                }
+                i += 1
+                cl += 1
+                if src[i] == 10u8 {
+                    ln += 1
+                    cl = 0
+                } else {
+                    cl += wsUtf16Step(src[i])
+                }
+                i += 1
+                continue
+            }
+            if ch == 10u8 {
+                return false
+            }
+            cl += wsUtf16Step(ch)
+            i += 1
+            if ch == 34u8 {
+                closed = true
+                break
+            }
+        }
+        if !closed {
+            return false
+        }
+        * pos = i
+        * line = ln
+        * col = cl
+        * out = WsTok.{ kind: WsTokStr, from: st, to: i, line: stLn, col: stCl }
+        return true
+    }
+    // Char literal
+    if c == 39u8 {
+        i += 1
+        cl += 1
+        var closed = false
+        while i < src.len {
+            let ch = src[i]
+            if ch == 92u8 {
+                if i + 1 >= src.len {
+                    return false
+                }
+                i += 1
+                cl += 1
+                if src[i] == 10u8 {
+                    ln += 1
+                    cl = 0
+                } else {
+                    cl += wsUtf16Step(src[i])
+                }
+                i += 1
+                continue
+            }
+            if ch == 10u8 {
+                return false
+            }
+            cl += wsUtf16Step(ch)
+            i += 1
+            if ch == 39u8 {
+                closed = true
+                break
+            }
+        }
+        if !closed {
+            return false
+        }
+        * pos = i
+        * line = ln
+        * col = cl
+        * out = WsTok.{ kind: WsTokOther, from: st, to: i, line: stLn, col: stCl }
+        return true
+    }
+    // Identifier
+    if lk_is_id_start(c) {
+        i += 1
+        cl += 1
+        while i < src.len && lk_is_id_cont(src[i]) {
+            i += 1
+            cl += 1
+        }
+        * pos = i
+        * line = ln
+        * col = cl
+        * out = WsTok.{ kind: WsTokIdent, from: st, to: i, line: stLn, col: stCl }
+        return true
+    }
+    // Number
+    if c >= 48u8 && c <= 57u8 {
+        i += 1
+        cl += 1
+        while i < src.len && lk_is_id_cont(src[i]) {
+            i += 1
+            cl += 1
+        }
+        * pos = i
+        * line = ln
+        * col = cl
+        * out = WsTok.{ kind: WsTokOther, from: st, to: i, line: stLn, col: stCl }
+        return true
+    }
+    // Symbol (keep `...` and `..` intact so range expressions are not split into dots)
+    var w: usize = 1
+    if c == 46u8 && i + 2 < src.len && src[i + 1] == 46u8 && src[i + 2] == 46u8 {
+        w = 3
+    } else if c == 46u8 && i + 1 < src.len && src[i + 1] == 46u8 {
+        w = 2
+    }
+    cl += wsUtf16Step(c) * (w as u32)
+    i += w
+    * pos = i
+    * line = ln
+    * col = cl
+    * out = WsTok.{ kind: WsTokSym, from: st, to: i, line: stLn, col: stCl }
+    return true
+}
+
+func wsTokIs(src: []u8, tok: WsTok, s: str) -> bool {
+    return src[tok.from..tok.to].as_str() == s
+}
+
+func wsPushHit(path: str, openSlot: usize, line: u32, startCol: u32, endCol: u32) -> bool {
+    if wsHitCount >= wsHits.len {
+        return false
+    }
+    var pFrom = wsHitPathsUsed
+    if wsHitCount > 0 && wsHitPaths[wsHits[wsHitCount - 1].pathFrom as usize..wsHits[wsHitCount - 1].pathTo as usize].as_str() == path {
+        pFrom = wsHits[wsHitCount - 1].pathFrom as usize
+    } else {
+        if wsHitPathsUsed + path.len > wsHitPaths.len {
+            return false
+        }
+        for i, c in path {
+            wsHitPaths[wsHitPathsUsed + i] = c
+        }
+        wsHitPathsUsed += path.len
+    }
+    wsHits[wsHitCount] = WsHit.{ pathFrom: pFrom as u32, pathTo: (pFrom + path.len) as u32, openSlot: openSlot as u32, line: line, startCol: startCol, endCol: endCol }
+    wsHitCount += 1
+    return true
+}
+
+func wsPushBinding(kind: u8, from: usize, to: usize, aliasFrom: usize, aliasTo: usize) -> bool {
+    if wsBindCount >= wsBindings.len {
+        return false
+    }
+    wsBindings[wsBindCount] = WsBinding.{ kind: kind, from: from as u32, to: to as u32, aliasFrom: aliasFrom as u32, aliasTo: aliasTo as u32 }
+    wsBindCount += 1
+    return true
+}
+
+func wsMatchesTargetImport(impStr: str) -> bool {
+    if wsNameDotLen > 0 && impStr == wsNameDotBuf[0..wsNameDotLen].as_str() {
+        return true
+    }
+    if wsNameSlashLen > 0 && impStr == wsNameSlashBuf[0..wsNameSlashLen].as_str() {
+        return true
+    }
+    if wsModDotLen > 0 && impStr == wsModDotBuf[0..wsModDotLen].as_str() {
+        return true
+    }
+    if wsModSlashLen > 0 && impStr == wsModSlashBuf[0..wsModSlashLen].as_str() {
+        return true
+    }
+    return false
+}
+
+func wsRecordOtherImp(from: usize, to: usize, isDefault: bool) -> bool {
+    if wsOtherImpCount >= wsOtherImps.len {
+        return false
+    }
+    wsOtherImps[wsOtherImpCount] = WsOtherImp.{ from: from as u32, to: to as u32, isDefaultQual: isDefault }
+    wsOtherImpCount += 1
+    return true
+}
+
+func wsPushImpSpan(from: usize, to: usize) -> bool {
+    if wsImpSpanCount >= wsImpSpans.len {
+        return false
+    }
+    wsImpSpans[wsImpSpanCount] = WsSpan.{ from: from, to: to }
+    wsImpSpanCount += 1
+    return true
+}
+
+func wsInImpSpan(off: usize) -> bool {
+    for k in 0..wsImpSpanCount {
+        if off >= wsImpSpans[k].from && off < wsImpSpans[k].to {
+            return true
+        }
+    }
+    return false
+}
+
+// Parse whether a non-byte string literal contains an unescaped `{...}`
+// interpolation mentioning `word`.
+func wsStrInterpolates(lit: []u8, word: str) -> bool {
+    var i: usize
+    while i < lit.len {
+        let ch = lit[i]
+        if ch == 92u8 {
+            i += 2
+            continue
+        }
+        if ch == 123u8 {
+            if i + 1 < lit.len && lit[i + 1] == 123u8 {
+                i += 2
+                continue
+            }
+            let st = i + 1
+            var j = st
+            var depth: usize = 1
+            while j < lit.len && depth > 0 {
+                if lit[j] == 92u8 {
+                    j += 2
+                    continue
+                }
+                if lit[j] == 123u8 {
+                    depth += 1
+                } else if lit[j] == 125u8 {
+                    depth -= 1
+                }
+                j += 1
+            }
+            if j > st && wsMentions(lit[st..j], word) {
+                return true
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    return false
+}
+
+// Parse one import_spec starting at `first`.
+// Returns false on lex error, overflow, or collision.
+func wsParseImportSpec(src: []u8, path: str, openSlot: usize, oldName: str, newName: str, isRename: bool, defaultQual: str, pos: &mut usize, line: &mut u32, col: &mut u32, first: WsTok, outErr: &mut str) -> bool {
+    var impLen: usize
+    var tok = first
+    var isTarget = false
+    var qualFrom: usize
+    var qualTo: usize
+    var hasSelective = false
+    if tok.kind == WsTokStr {
+        let rawLen = tok.to - tok.from
+        if rawLen < 2 {
+            return true
+        }
+        if rawLen - 2 > wsImpPathBuf.len {
+            *outErr = "import path exceeds limit"
+            return false
+        }
+        impLen = rawLen - 2
+        for k in 0..impLen {
+            wsImpPathBuf[k] = src[tok.from + 1 + k]
+        }
+        let impStr = wsImpPathBuf[0..impLen].as_str()
+        isTarget = wsMatchesTargetImport(impStr)
+        // Compute last path segment for non-target default qualifier tracking.
+        var lastSeg = tok.from + 1 + impLen
+        let startSeg = tok.from + 1
+        while lastSeg > startSeg && src[lastSeg - 1] != ByteSlash && src[lastSeg - 1] != ByteDot {
+            lastSeg -= 1
+        }
+        qualFrom = lastSeg
+        qualTo = tok.from + 1 + impLen
+        // Save cursor before peeking for `.{` or `as` so we never eat the next import!
+        let savePos = *pos
+        let saveLn = *line
+        let saveCl = *col
+        var peek: WsTok
+        if !wsNextTok(src, pos, line, col, &mut peek) {
+            *outErr = "unclosed literal or comment"
+            return false
+        }
+        if peek.kind == WsTokSym && wsTokIs(src, peek, ".") {
+            var brace: WsTok
+            if !wsNextTok(src, pos, line, col, &mut brace) {
+                *outErr = "unclosed literal or comment"
+                return false
+            }
+            if brace.kind == WsTokSym && wsTokIs(src, brace, "{") {
+                hasSelective = true
+                tok = brace
+            } else {
+                *pos = savePos
+                * line = saveLn
+                * col = saveCl
+                tok = WsTok.{ kind: WsTokEof, from: 0, to: 0, line: 0, col: 0 }
+            }
+        } else if peek.kind == WsTokIdent && wsTokIs(src, peek, "as") {
+            tok = peek
+        } else {
+            *pos = savePos
+            * line = saveLn
+            * col = saveCl
+            tok = WsTok.{ kind: WsTokEof, from: 0, to: 0, line: 0, col: 0 }
+        }
+    } else if tok.kind == WsTokIdent {
+        var lastFrom = tok.from
+        var lastTo = tok.to
+        if tok.to - tok.from > wsImpPathBuf.len {
+            *outErr = "import path exceeds limit"
+            return false
+        }
+        for k in tok.from..tok.to {
+            wsImpPathBuf[impLen] = src[k]
+            impLen += 1
+        }
+        while true {
+            var next: WsTok
+            let savePos = *pos
+            let saveLn = *line
+            let saveCl = *col
+            if !wsNextTok(src, pos, line, col, &mut next) {
+                *outErr = "unclosed literal or comment"
+                return false
+            }
+            if next.kind == WsTokSym && wsTokIs(src, next, ".") {
+                var afterDot: WsTok
+                if !wsNextTok(src, pos, line, col, &mut afterDot) {
+                    *outErr = "unclosed literal or comment"
+                    return false
+                }
+                if afterDot.kind == WsTokSym && wsTokIs(src, afterDot, "{") {
+                    hasSelective = true
+                    tok = afterDot
+                    break
+                }
+                if afterDot.kind == WsTokIdent {
+                    if impLen + 1 + (afterDot.to - afterDot.from) > wsImpPathBuf.len {
+                        *outErr = "import path exceeds limit"
+                        return false
+                    }
+                    wsImpPathBuf[impLen] = ByteDot
+                    impLen += 1
+                    for k in afterDot.from..afterDot.to {
+                        wsImpPathBuf[impLen] = src[k]
+                        impLen += 1
+                    }
+                    lastFrom = afterDot.from
+                    lastTo = afterDot.to
+                    continue
+                }
+                * pos = savePos
+                * line = saveLn
+                * col = saveCl
+                tok = WsTok.{ kind: WsTokEof, from: 0, to: 0, line: 0, col: 0 }
+                break
+            }
+            * pos = savePos
+            * line = saveLn
+            * col = saveCl
+            tok = WsTok.{ kind: WsTokEof, from: 0, to: 0, line: 0, col: 0 }
+            break
+        }
+        let impStr = wsImpPathBuf[0..impLen].as_str()
+        isTarget = wsMatchesTargetImport(impStr)
+        qualFrom = lastFrom
+        qualTo = lastTo
+    } else {
+        return true
+    }
+    if hasSelective {
+        var inList = true
+        while inList {
+            var item: WsTok
+            if !wsNextTok(src, pos, line, col, &mut item) {
+                *outErr = "unclosed literal or comment"
+                return false
+            }
+            if item.kind == WsTokEof {
+                *outErr = "unclosed import list"
+                return false
+            }
+            if item.kind == WsTokSym && wsTokIs(src, item, "}") {
+                inList = false
+                break
+            }
+            if item.kind == WsTokSym && wsTokIs(src, item, ",") {
+                continue
+            }
+            if item.kind == WsTokIdent {
+                var aliasTok = WsTok.{ kind: WsTokEof, from: 0, to: 0, line: 0, col: 0 }
+                let savePos = *pos
+                let saveLn = *line
+                let saveCl = *col
+                var maybeAs: WsTok
+                if !wsNextTok(src, pos, line, col, &mut maybeAs) {
+                    *outErr = "unclosed literal or comment"
+                    return false
+                }
+                if maybeAs.kind == WsTokIdent && wsTokIs(src, maybeAs, "as") {
+                    if !wsNextTok(src, pos, line, col, &mut aliasTok) {
+                        *outErr = "unclosed literal or comment"
+                        return false
+                    }
+                } else {
+                    *pos = savePos
+                    * line = saveLn
+                    * col = saveCl
+                }
+                let boundFrom = if aliasTok.kind == WsTokIdent {
+                    aliasTok.from
+                } else {
+                    item.from
+                }
+                let boundTo = if aliasTok.kind == WsTokIdent {
+                    aliasTok.to
+                } else {
+                    item.to
+                }
+                if isTarget {
+                    let importedName = src[item.from..item.to].as_str()
+                    if isRename {
+                        if aliasTok.kind == WsTokIdent {
+                            if wsTokIs(src, aliasTok, newName) || importedName == newName {
+                                *outErr = "collision in selective import"
+                                return false
+                            }
+                        } else if importedName == newName {
+                            *outErr = "collision in selective import"
+                            return false
+                        }
+                    }
+                    if importedName == oldName {
+                        if !wsPushHit(path, openSlot, item.line, item.col, item.col + (oldName.len as u32)) {
+                            *outErr = "too many workspace references"
+                            return false
+                        }
+                        if aliasTok.kind == WsTokIdent {
+                            if !wsPushBinding(WsImpAliased, item.from, item.to, aliasTok.from, aliasTok.to) {
+                                *outErr = "too many imports"
+                                return false
+                            }
+                        } else {
+                            if !wsPushBinding(WsImpDirect, item.from, item.to, 0, 0) {
+                                *outErr = "too many imports"
+                                return false
+                            }
+                        }
+                    } else if !wsRecordOtherImp(boundFrom, boundTo, false) {
+                        *outErr = "too many imports"
+                        return false
+                    }
+                } else if !wsRecordOtherImp(boundFrom, boundTo, false) {
+                    *outErr = "too many imports"
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    // Check optional `as <alias>`
+    var useAlias = false
+    var aliasFrom: usize
+    var aliasTo: usize
+    if tok.kind == WsTokIdent && wsTokIs(src, tok, "as") {
+        var aliasTok: WsTok
+        if !wsNextTok(src, pos, line, col, &mut aliasTok) {
+            *outErr = "unclosed literal or comment"
+            return false
+        }
+        if aliasTok.kind == WsTokIdent {
+            useAlias = true
+            aliasFrom = aliasTok.from
+            aliasTo = aliasTok.to
+        }
+    } else if tok.kind == WsTokEof {
+        let savePos = *pos
+        let saveLn = *line
+        let saveCl = *col
+        var maybeAs: WsTok
+        if !wsNextTok(src, pos, line, col, &mut maybeAs) {
+            *outErr = "unclosed literal or comment"
+            return false
+        }
+        if maybeAs.kind == WsTokIdent && wsTokIs(src, maybeAs, "as") {
+            var aliasTok: WsTok
+            if !wsNextTok(src, pos, line, col, &mut aliasTok) {
+                *outErr = "unclosed literal or comment"
+                return false
+            }
+            if aliasTok.kind == WsTokIdent {
+                useAlias = true
+                aliasFrom = aliasTok.from
+                aliasTo = aliasTok.to
+            }
+        } else {
+            *pos = savePos
+            * line = saveLn
+            * col = saveCl
+        }
+    }
+    if isTarget {
+        if useAlias {
+            if !wsPushBinding(WsImpQual, aliasFrom, aliasTo, 0, 0) {
+                *outErr = "too many imports"
+                return false
+            }
+        } else if qualTo > qualFrom {
+            if !wsPushBinding(WsImpQual, qualFrom, qualTo, 0, 0) {
+                *outErr = "too many imports"
+                return false
+            }
+        } else if defaultQual.len > 0 {
+            if !wsPushBinding(WsImpQual, 0, 0, 0, 0) {
+                *outErr = "too many imports"
+                return false
+            }
+        }
+    } else if useAlias {
+        if !wsRecordOtherImp(aliasFrom, aliasTo, false) {
+            *outErr = "too many imports"
+            return false
+        }
+    } else if qualTo > qualFrom {
+        if !wsRecordOtherImp(qualFrom, qualTo, true) {
+            *outErr = "too many imports"
+            return false
+        }
+    }
+    return true
+}
+
+func wsBindingName(src: []u8, b: WsBinding, defaultQual: str) -> str {
+    if b.kind == WsImpQual && b.from == 0 && b.to == 0 {
+        return defaultQual
+    }
+    return src[b.from..b.to].as_str()
+}
+
+func wsIsDeclKeyword(w: str) -> bool {
+    return w == "let" || w == "var" || w == "const" || w == "func" || w == "struct" || w == "enum" || w == "trait" || w == "type" || w == "for" || w == "mut"
+}
+
+func wsCheckShadowing(src: []u8, hasQual: bool, hasDirect: bool, oldName: str, defaultQual: str, outErr: &mut str) -> bool {
+    var pos: usize
+    var line: u32
+    var col: u32
+    var tok: WsTok
+    var prev = WsTok.{ kind: WsTokEof, from: 0, to: 0, line: 0, col: 0 }
+    var bindTupleDepth: usize
+    var inForHeader = false
+    var inClosureBar = false
+    var afterBindKw = false
+    while true {
+        if !wsNextTok(src, &mut pos, &mut line, &mut col, &mut tok) {
+            *outErr = "unreadable syntax in workspace file"
+            return false
+        }
+        if tok.kind == WsTokEof {
+            break
+        }
+        if wsInImpSpan(tok.from) {
+            prev = tok
+            continue
+        }
+        if tok.kind == WsTokSym {
+            let s = src[tok.from..tok.to].as_str()
+            if s == "(" && afterBindKw {
+                bindTupleDepth = 1
+                afterBindKw = false
+            } else if s == "(" && bindTupleDepth > 0 {
+                bindTupleDepth += 1
+            } else if s == ")" && bindTupleDepth > 0 {
+                bindTupleDepth -= 1
+            } else if s == "{" && inForHeader {
+                inForHeader = false
+            } else if s == "|" {
+                inClosureBar = !inClosureBar
+            } else if s != "," && s != "=" {
+                afterBindKw = false
+            }
+            prev = tok
+            continue
+        }
+        if tok.kind == WsTokIdent {
+            let word = src[tok.from..tok.to].as_str()
+            let afterDot = prev.kind == WsTokSym && wsTokIs(src, prev, ".")
+            if word == "let" || word == "var" {
+                afterBindKw = true
+            } else if word == "for" && !afterDot {
+                inForHeader = true
+                afterBindKw = true
+            } else if word == "in" && inForHeader {
+                inForHeader = false
+                afterBindKw = false
+            } else if word == "mut" && !afterDot {
+                afterBindKw = true
+            } else if !afterDot {
+                var isBindingPos = false
+                if bindTupleDepth > 0 || inClosureBar || inForHeader {
+                    isBindingPos = true
+                } else if prev.kind == WsTokIdent && wsIsDeclKeyword(src[prev.from..prev.to].as_str()) {
+                    isBindingPos = true
+                } else if prev.kind == WsTokSym && (wsTokIs(src, prev, "(") || wsTokIs(src, prev, ",")) {
+                    let sp = pos
+                    let sl = line
+                    let sc = col
+                    var nxt: WsTok
+                    if wsNextTok(src, &mut pos, &mut line, &mut col, &mut nxt) && nxt.kind == WsTokSym && wsTokIs(src, nxt, ":") {
+                        isBindingPos = true
+                    }
+                    pos = sp
+                    line = sl
+                    col = sc
+                }
+                if isBindingPos {
+                    if hasDirect && word == oldName {
+                        *outErr = "symbol is shadowed or bound locally in workspace file"
+                        return false
+                    }
+                    if hasQual {
+                        for bi in 0..wsBindCount {
+                            if wsBindings[bi].kind == WsImpQual && wsBindingName(src, wsBindings[bi], defaultQual) == word {
+                                *outErr = "import qualifier is shadowed in workspace file"
+                                return false
+                            }
+                        }
+                    }
+                }
+                afterBindKw = false
+            }
+        }
+        prev = tok
+    }
+    return true
+}
+
+// Check if any top-level declaration in a sibling package file matches `name`.
+func wsFileDeclaresTop(src: []u8, name: str) -> bool {
+    var pos: usize
+    var line: u32
+    var col: u32
+    var tok: WsTok
+    var braceDepth: usize
+    var parenDepth: usize
+    var expectName = false
+    while wsNextTok(src, &mut pos, &mut line, &mut col, &mut tok) {
+        if tok.kind == WsTokEof {
+            break
+        }
+        if tok.kind == WsTokSym {
+            let s = src[tok.from..tok.to].as_str()
+            if s == "{" {
+                braceDepth += 1
+            } else if s == "}" && braceDepth > 0 {
+                braceDepth -= 1
+            } else if s == "(" {
+                parenDepth += 1
+            } else if s == ")" && parenDepth > 0 {
+                parenDepth -= 1
+            }
+            expectName = false
+            continue
+        }
+        if braceDepth == 0 && parenDepth == 0 && tok.kind == WsTokIdent {
+            let w = src[tok.from..tok.to].as_str()
+            if expectName {
+                if w == name {
+                    return true
+                }
+                expectName = false
+            } else if w == "func" || w == "struct" || w == "enum" || w == "trait" || w == "type" || w == "const" || w == "var" || w == "cap" {
+                expectName = true
+            }
+        } else {
+            expectName = false
+        }
+    }
+    return false
+}
+
+// Scan one sibling .kd file: parse its imports, resolve qualified/aliased/
+// selective references to `oldName`, and check shadowing/collision/visibility
+// safety. Returns false (with message in `outErr`) to fail closed.
+func wsScanFile(path: str, openSlot: usize, src: []u8, oldName: str, newName: str, isRename: bool, defaultQual: str, outErr: &mut str) -> bool {
+    wsFileHadDirect = false
+    if !wsMentions(src, oldName) {
+        return true
+    }
+    wsBindCount = 0
+    wsImpSpanCount = 0
+    wsOtherImpCount = 0
+    var pos: usize
+    var line: u32
+    var col: u32
+    var prev = WsTok.{ kind: WsTokEof, from: 0, to: 0, line: 0, col: 0 }
+    var inImportBlock = false
+    var impStart: usize
+    var hasDirect = false
+    var hasQual = false
+    var tok: WsTok
+    while true {
+        if !wsNextTok(src, &mut pos, &mut line, &mut col, &mut tok) {
+            *outErr = "unreadable syntax in workspace file"
+            return false
+        }
+        if tok.kind == WsTokEof {
+            break
+        }
+        if inImportBlock {
+            if tok.kind == WsTokSym && wsTokIs(src, tok, ")") {
+                inImportBlock = false
+                if !wsPushImpSpan(impStart, tok.to) {
+                    *outErr = "too many import blocks"
+                    return false
+                }
+                prev = tok
+                continue
+            }
+            if tok.kind == WsTokSym && wsTokIs(src, tok, ";") {
+                continue
+            }
+            if !wsParseImportSpec(src, path, openSlot, oldName, newName, isRename, defaultQual, &mut pos, &mut line, &mut col, tok, outErr) {
+                return false
+            }
+            prev = tok
+            continue
+        }
+        if tok.kind == WsTokIdent && wsTokIs(src, tok, "import") && !(prev.kind == WsTokSym && wsTokIs(src, prev, ".")) {
+            let startOff = tok.from
+            var spec: WsTok
+            if !wsNextTok(src, &mut pos, &mut line, &mut col, &mut spec) {
+                *outErr = "unreadable syntax in workspace file"
+                return false
+            }
+            if spec.kind == WsTokSym && wsTokIs(src, spec, "(") {
+                inImportBlock = true
+                impStart = startOff
+            } else if spec.kind != WsTokEof {
+                if !wsParseImportSpec(src, path, openSlot, oldName, newName, isRename, defaultQual, &mut pos, &mut line, &mut col, spec, outErr) {
+                    return false
+                }
+                if !wsPushImpSpan(startOff, pos) {
+                    *outErr = "too many import blocks"
+                    return false
+                }
+            }
+            prev = tok
+            continue
+        }
+        prev = tok
+    }
+    if wsBindCount == 0 {
+        return true
+    }
+    // KD5003: renaming an exported symbol referenced by a sibling package to a
+    // lowercase (unexported) name breaks external visibility.
+    if isRename && (newName.len == 0 || newName[0] < 65u8 || newName[0] > 90u8) {
+        *outErr = "cannot rename exported symbol to unexported name used by sibling package (KD5003)"
+        return false
+    }
+    for bi in 0..wsBindCount {
+        if wsBindings[bi].kind == WsImpDirect {
+            hasDirect = true
+        } else if wsBindings[bi].kind == WsImpQual {
+            hasQual = true
+        }
+    }
+    wsFileHadDirect = hasDirect
+    // Check collision between newName and any other import in the same file.
+    if isRename && hasDirect {
+        for oi in 0..wsOtherImpCount {
+            if src[wsOtherImps[oi].from as usize..wsOtherImps[oi].to as usize].as_str() == newName {
+                *outErr = "new name collides with another import in workspace file"
+                return false
+            }
+        }
+    }
+    // Refuse if any shadowing binding exists for a qualifier or selective import.
+    if !wsCheckShadowing(src, hasQual, hasDirect, oldName, defaultQual, outErr) {
+        return false
+    }
+    // Second pass over tokens outside recorded import spans.
+    pos = 0
+    line = 0
+    col = 0
+    prev = WsTok.{ kind: WsTokEof, from: 0, to: 0, line: 0, col: 0 }
+    var prevPrev = WsTok.{ kind: WsTokEof, from: 0, to: 0, line: 0, col: 0 }
+    var prevPrevPrev = WsTok.{ kind: WsTokEof, from: 0, to: 0, line: 0, col: 0 }
+    while true {
+        if !wsNextTok(src, &mut pos, &mut line, &mut col, &mut tok) {
+            *outErr = "unreadable syntax in workspace file"
+            return false
+        }
+        if tok.kind == WsTokEof {
+            break
+        }
+        if wsInImpSpan(tok.from) {
+            prevPrevPrev = prevPrev
+            prevPrev = prev
+            prev = tok
+            continue
+        }
+        // Fail closed on format string interpolations referencing oldName.
+        if tok.kind == WsTokStr && wsStrInterpolates(src[tok.from..tok.to], oldName) {
+            *outErr = "format string interpolation references symbol in workspace file"
+            return false
+        }
+        if tok.kind == WsTokIdent {
+            let word = src[tok.from..tok.to].as_str()
+            let afterDot = prev.kind == WsTokSym && wsTokIs(src, prev, ".")
+            let qualAfterDot = prevPrevPrev.kind == WsTokSym && wsTokIs(src, prevPrevPrev, ".")
+            // Qualified/aliased reference: `<qual>.<oldName>` (where `<qual>` is not after `.`).
+            if hasQual && word == oldName && afterDot && !qualAfterDot && prevPrev.kind == WsTokIdent {
+                let qual = src[prevPrev.from..prevPrev.to].as_str()
+                var matched = false
+                for bi in 0..wsBindCount {
+                    if wsBindings[bi].kind == WsImpQual && wsBindingName(src, wsBindings[bi], defaultQual) == qual {
+                        matched = true
+                        break
+                    }
+                }
+                if matched {
+                    if !wsPushHit(path, openSlot, tok.line, tok.col, tok.col + (oldName.len as u32)) {
+                        *outErr = "too many workspace references"
+                        return false
+                    }
+                }
+            }
+            // Rename collision: `<qual>.<newName>` already present in sibling file.
+            if isRename && hasQual && word == newName && afterDot && !qualAfterDot && prevPrev.kind == WsTokIdent {
+                let qual = src[prevPrev.from..prevPrev.to].as_str()
+                for bi in 0..wsBindCount {
+                    if wsBindings[bi].kind == WsImpQual && wsBindingName(src, wsBindings[bi], defaultQual) == qual {
+                        *outErr = "rename collides with existing qualified member"
+                        return false
+                    }
+                }
+            }
+            // Direct selective import: bare `<oldName>` (not after `.`).
+            if hasDirect && !afterDot {
+                if word == oldName {
+                    let sp = pos
+                    let sl = line
+                    let sc = col
+                    var after: WsTok
+                    let hasColon = wsNextTok(src, &mut pos, &mut line, &mut col, &mut after) && after.kind == WsTokSym && wsTokIs(src, after, ":")
+                    pos = sp
+                    line = sl
+                    col = sc
+                    if hasColon {
+                        if isRename {
+                            *outErr = "symbol name is used as a field or parameter label in workspace file"
+                            return false
+                        }
+                        prevPrevPrev = prevPrev
+                        prevPrev = prev
+                        prev = tok
+                        continue
+                    }
+                    if !wsPushHit(path, openSlot, tok.line, tok.col, tok.col + (oldName.len as u32)) {
+                        *outErr = "too many workspace references"
+                        return false
+                    }
+                } else if isRename && word == newName {
+                    *outErr = "new name collides with identifier in workspace file"
+                    return false
+                }
+            }
+        }
+        prevPrevPrev = prevPrev
+        prevPrev = prev
+        prev = tok
+    }
+    return true
+}
+
+func wsListSorted(dir: str, outCount: &mut usize) -> bool uses /fs:rw {
+    *outCount = 0
+    let got = fs.list(dir, namesList)
+    if got.err != 0 || got.val + 280 > namesList.len {
+        return false
+    }
+    let list = namesList[0..got.val]
+    var count: usize
+    var at: usize
+    while at < list.len {
+        let from = at + 19
+        let kind = list[at + 18]
+        at += (list[at + 16] as usize) + (list[at + 17] as usize) * 256
+        var to = from
+        while to < at && list[to] != 0 {
+            to += 1
+        }
+        let entry = list[from..to].as_str()
+        if entry == "" || entry[0] == ByteDot {
+            continue
+        }
+        if count >= wsEntries.len {
+            return false
+        }
+        var place = count
+        while place > 0 && namesAfter(list[wsEntries[place - 1].from..wsEntries[place - 1].to], list[from..to]) {
+            wsEntries[place] = wsEntries[place - 1]
+            place -= 1
+        }
+        wsEntries[place] = WsEntry.{ from: from, to: to, kind: kind }
+        count += 1
+    }
+    * outCount = count
+    return true
+}
+
+func wsFailReply(isRename: bool, first: str, mid: str, last: str) -> []u8 {
+    if isRename {
+        return kudac.AskWorkspaceFail(first, mid, last)
+    }
+    return kudac.AskWorkspaceEmpty()
+}
+
+func wsBuildPkgPath(base: str, rel: str, dstDot: []mut u8, dstSlash: []mut u8, outDotLen: &mut usize, outSlashLen: &mut usize) -> bool {
+    *outDotLen = 0
+    * outSlashLen = 0
+    if base.len == 0 {
+        return true
+    }
+    var dl: usize
+    var sl: usize
+    for i, c in base {
+        if dl >= dstDot.len || sl >= dstSlash.len {
+            return false
+        }
+        dstDot[dl] = c
+        dl += 1
+        dstSlash[sl] = c
+        sl += 1
+    }
+    if rel.len > 0 {
+        if dl >= dstDot.len || sl >= dstSlash.len {
+            return false
+        }
+        dstDot[dl] = ByteDot
+        dl += 1
+        dstSlash[sl] = ByteSlash
+        sl += 1
+        for i, c in rel {
+            if dl >= dstDot.len || sl >= dstSlash.len {
+                return false
+            }
+            if c == ByteSlash {
+                dstDot[dl] = ByteDot
+            } else {
+                dstDot[dl] = c
+            }
+            dl += 1
+            dstSlash[sl] = c
+            sl += 1
+        }
+    }
+    * outDotLen = dl
+    * outSlashLen = sl
+    return true
+}
+
+func wsRecordDirectDir(dir: str) -> bool {
+    for k in 0..wsDirectDirCount {
+        if wsDirectDirPaths[wsDirectDirFrom[k] as usize..wsDirectDirTo[k] as usize].as_str() == dir {
+            return true
+        }
+    }
+    if wsDirectDirCount >= wsDirectDirFrom.len || wsDirectDirUsed + dir.len > wsDirectDirPaths.len {
+        return false
+    }
+    for i, c in dir {
+        wsDirectDirPaths[wsDirectDirUsed + i] = c
+    }
+    wsDirectDirFrom[wsDirectDirCount] = wsDirectDirUsed as u32
+    wsDirectDirTo[wsDirectDirCount] = (wsDirectDirUsed + dir.len) as u32
+    wsDirectDirUsed += dir.len
+    wsDirectDirCount += 1
+    return true
+}
+
+func namesWorkspace(uri: str, baseAnswer: []u8) -> []u8 uses /fs:rw {
+    let isRename = kudac.AskWorkspaceIsRename()
+    if kudac.AskWorkspaceTooLong() {
+        return wsFailReply(isRename, "symbol name is too long for workspace scan", "", "")
+    }
+    let oldLen = wsCopy(wsOldBuf, kudac.AskWorkspaceOld())
+    let newLen = wsCopy(wsNewBuf, kudac.AskWorkspaceNew())
+    if oldLen > wsOldBuf.len || newLen > wsNewBuf.len {
+        return wsFailReply(isRename, "symbol name is too long for workspace scan", "", "")
+    }
+    let oldName = wsOldBuf[0..oldLen].as_str()
+    let newName = wsNewBuf[0..newLen].as_str()
+    let mark = written
+    let rawDoc = documentPath(uri)
+    if rawDoc == "" || suffix(rawDoc, ".kdm") {
+        written = mark
+        return baseAnswer
+    }
+    let docLen = wsCopy(wsDocBuf, rawDoc)
+    if docLen > wsDocBuf.len {
+        written = mark
+        return wsFailReply(isRename, "document path is too long for workspace scan", "", "")
+    }
+    let docPath = wsDocBuf[0..docLen].as_str()
+    let pkgDirLen = wsCopy(wsPkgDirBuf, parent(docPath))
+    let rawRoot = project(docPath)
+    if rawRoot == "." {
+        written = mark
+        return baseAnswer
+    }
+    let rootLen = wsCopy(wsRootBuf, rawRoot)
+    written = mark
+    if pkgDirLen > wsPkgDirBuf.len || rootLen > wsRootBuf.len {
+        return wsFailReply(isRename, "workspace path is too long", "", "")
+    }
+    let pkgDir = wsPkgDirBuf[0..pkgDirLen].as_str()
+    let root = wsRootBuf[0..rootLen].as_str()
+    // Read and parse workspace manifest.
+    let nMan = readInto(join(root, "/", "kuda.toml"), restText[0..restText.len - 1])
+    written = mark
+    if nMan == restText.len {
+        return wsFailReply(isRename, "cannot read kuda.toml, so the rename could miss a workspace use of ", oldName, "")
+    }
+    let manifest = kudac.pkg_parse_manifest(restText[0..nMan])
+    if !manifest.ok {
+        return wsFailReply(isRename, "cannot parse kuda.toml, so the rename could miss a workspace use of ", oldName, "")
+    }
+    let nameSlice = restText[manifest.name_start as usize..manifest.name_end as usize].as_str()
+    let nameLen = wsCopy(wsModBuf, nameSlice)
+    var modPathLen: usize
+    if kudac.g_pkg_module_end > kudac.g_pkg_module_start && (kudac.g_pkg_module_end as usize) <= nMan {
+        let modSlice = restText[kudac.g_pkg_module_start as usize..kudac.g_pkg_module_end as usize].as_str()
+        modPathLen = wsCopy(wsImpPathBuf, modSlice)
+        if modPathLen > wsImpPathBuf.len {
+            return wsFailReply(isRename, "module path in kuda.toml is too long", "", "")
+        }
+    }
+    if nameLen > wsModBuf.len {
+        return wsFailReply(isRename, "package name in kuda.toml is too long", "", "")
+    }
+    if nameLen == 0 && modPathLen == 0 {
+        return baseAnswer
+    }
+    // Compute declaring package import paths from both [package].name and [package].module.
+    var relStart: usize
+    if pkgDir == root {
+        relStart = pkgDir.len
+    } else if root == "/" {
+        relStart = 1
+    } else if pkgDir.starts_with(root) && pkgDir.len > root.len && pkgDir[root.len] == ByteSlash {
+        relStart = root.len + 1
+    } else {
+        return baseAnswer
+    }
+    let rel = str.slice(pkgDir, relStart, pkgDir.len)
+    if !wsBuildPkgPath(wsModBuf[0..nameLen].as_str(), rel, wsNameDotBuf, wsNameSlashBuf, &mut wsNameDotLen, &mut wsNameSlashLen) {
+        return wsFailReply(isRename, "package path is too long", "", "")
+    }
+    if !wsBuildPkgPath(wsImpPathBuf[0..modPathLen].as_str(), rel, wsModDotBuf, wsModSlashBuf, &mut wsModDotLen, &mut wsModSlashLen) {
+        return wsFailReply(isRename, "module path is too long", "", "")
+    }
+    var qSource = if rel.len > 0 {
+        rel
+    } else if nameLen > 0 {
+        wsModBuf[0..nameLen].as_str()
+    } else {
+        wsImpPathBuf[0..modPathLen].as_str()
+    }
+    var qStart = qSource.len
+    while qStart > 0 && qSource[qStart - 1] != ByteSlash && qSource[qStart - 1] != ByteDot {
+        qStart -= 1
+    }
+    let qualLen = wsCopy(wsQualBuf, str.slice(qSource, qStart, qSource.len))
+    if qualLen > wsQualBuf.len {
+        return wsFailReply(isRename, "package qualifier is too long", "", "")
+    }
+    let defaultQual = wsQualBuf[0..qualLen].as_str()
+    wsDefaultQualStr = defaultQual
+    // Walk the workspace with an explicit directory queue.
+    wsHitCount = 0
+    wsHitPathsUsed = 0
+    wsDirectDirCount = 0
+    wsDirectDirUsed = 0
+    for oi in 0..128 {
+        wsVisitedOpen[oi] = false
+    }
+    var dirHead: usize
+    var dirTail: usize = 1
+    var dirUsed: usize
+    if root.len > wsDirPaths.len {
+        return wsFailReply(isRename, "workspace path is too long", "", "")
+    }
+    for i, c in root {
+        wsDirPaths[i] = c
+    }
+    dirUsed = root.len
+    wsDirFrom[0] = 0
+    wsDirTo[0] = root.len as u32
+    while dirHead < dirTail {
+        let df = wsDirFrom[dirHead] as usize
+        let dt = wsDirTo[dirHead] as usize
+        dirHead += 1
+        let curLen = wsCopy(wsCurDirBuf, wsDirPaths[df..dt].as_str())
+        if curLen > wsCurDirBuf.len {
+            return wsFailReply(isRename, "workspace path is too long", "", "")
+        }
+        let curDir = wsCurDirBuf[0..curLen].as_str()
+        var entryCount: usize
+        if !wsListSorted(curDir, &mut entryCount) {
+            return wsFailReply(isRename, "a directory of the workspace cannot be read, so the rename could miss a use of ", oldName, "")
+        }
+        let inOwnPkg = curDir == pkgDir
+        for ei in 0..entryCount {
+            let entry = namesList[wsEntries[ei].from..wsEntries[ei].to].as_str()
+            var kind = wsEntries[ei].kind
+            let fullTmp = join(curDir, "/", entry)
+            let fullLen = wsCopy(wsFilePathBuf, fullTmp)
+            written = mark
+            if fullLen > wsFilePathBuf.len {
+                return wsFailReply(isRename, "workspace path is too long", "", "")
+            }
+            let fullPath = wsFilePathBuf[0..fullLen].as_str()
+            // No-follow symlink check for unknown/dir/link entries.
+            if kind == 10 || ((kind == 0 || kind == 4) && fs.readlink(fullPath, wsLinkBuf[..]).err != 22) {
+                return wsFailReply(isRename, "a symbolic link in the workspace could hide a use of ", oldName, "")
+            }
+            if kind == 0 {
+                var id: [2]usize
+                let idKind = fs.identity(fullPath, id)
+                if idKind == Folder {
+                    kind = 4
+                } else if idKind == Regular {
+                    kind = 8
+                } else {
+                    return wsFailReply(isRename, "an entry of the workspace cannot be inspected, so the rename could miss a use of ", oldName, "")
+                }
+            }
+            if kind == 4 {
+                if dirTail >= wsDirFrom.len || dirUsed + fullPath.len > wsDirPaths.len {
+                    return wsFailReply(isRename, "the workspace has too many directories, so the rename could miss a use of ", oldName, "")
+                }
+                for i, c in fullPath {
+                    wsDirPaths[dirUsed + i] = c
+                }
+                wsDirFrom[dirTail] = dirUsed as u32
+                wsDirTo[dirTail] = (dirUsed + fullPath.len) as u32
+                dirUsed += fullPath.len
+                dirTail += 1
+                continue
+            }
+            let isKd = suffix(entry, ".kd")
+            let isKdm = suffix(entry, ".kdm")
+            if !isKd && !isKdm {
+                continue
+            }
+            if kind != 8 {
+                continue
+            }
+            let openSlot = wsOpenSlotForPath(fullPath)
+            if openSlot != 0 {
+                wsVisitedOpen[openSlot - 1] = true
+            }
+            if inOwnPkg && isKd {
+                continue
+            }
+            var readLen: usize
+            let content = wsReadFile(fullPath, openSlot, &mut readLen)
+            if readLen == restText.len {
+                return wsFailReply(isRename, "a file of the workspace cannot be read, so the rename could miss a use of ", oldName, "")
+            }
+            if isKdm {
+                if isRename && wsMentions(content, oldName) {
+                    return wsFailReply(isRename, "a .kdm document of the workspace uses ", oldName, ", and a rename does not change it")
+                }
+                continue
+            }
+            var scanErr = ""
+            if !wsScanFile(fullPath, openSlot, content, oldName, newName, isRename, defaultQual, &mut scanErr) {
+                let reply = wsFailReply(isRename, "cannot safely update workspace for ", oldName, join(": ", scanErr, ""))
+                written = mark
+                return reply
+            }
+            if isRename && wsFileHadDirect {
+                if !wsRecordDirectDir(curDir) {
+                    return wsFailReply(isRename, "too many sibling directories with selective imports for ", oldName, "")
+                }
+            }
+        }
+    }
+    // Reconcile any open editor documents inside the workspace that were not on disk.
+    for oi in 0..128 {
+        if wsVisitedOpen[oi] {
+            continue
+        }
+        let openUri = kudac.AskOpen(oi)
+        if openUri == "" {
+            continue
+        }
+        let rawOpenPath = documentPath(openUri)
+        let opLen = wsCopy(wsFilePathBuf, rawOpenPath)
+        written = mark
+        if opLen == 0 || opLen > wsFilePathBuf.len {
+            continue
+        }
+        let opPath = wsFilePathBuf[0..opLen].as_str()
+        let inWs = opPath.starts_with(root) && (opPath.len == root.len || opPath[root.len] == ByteSlash || root == "/")
+        if !inWs {
+            continue
+        }
+        if !kudac.AskKept(oi) {
+            return wsFailReply(isRename, "an open workspace document cannot be read, so the rename could miss a use of ", oldName, "")
+        }
+        let content = kudac.AskText(oi)
+        if suffix(opPath, ".kdm") {
+            if isRename && wsMentions(content, oldName) {
+                return wsFailReply(isRename, "a .kdm document of the workspace uses ", oldName, ", and a rename does not change it")
+            }
+            continue
+        }
+        let opDir = parent(opPath)
+        if opDir == pkgDir {
+            written = mark
+            continue
+        }
+        written = mark
+        var scanErr = ""
+        if !wsScanFile(opPath, oi + 1, content, oldName, newName, isRename, defaultQual, &mut scanErr) {
+            let reply = wsFailReply(isRename, "cannot safely update workspace for ", oldName, join(": ", scanErr, ""))
+            written = mark
+            return reply
+        }
+        if isRename && wsFileHadDirect {
+            let dLen = wsCopy(wsCurDirBuf, parent(opPath))
+            written = mark
+            if dLen <= wsCurDirBuf.len && !wsRecordDirectDir(wsCurDirBuf[0..dLen].as_str()) {
+                return wsFailReply(isRename, "too many sibling directories with selective imports for ", oldName, "")
+            }
+        }
+    }
+    // For rename across selective imports, verify no other file in the importing
+    // sibling package declares `newName` at package scope (types.kd precedence).
+    if isRename {
+        for di in 0..wsDirectDirCount {
+            let dPathLen = wsCopy(wsCheckDirBuf, wsDirectDirPaths[wsDirectDirFrom[di] as usize..wsDirectDirTo[di] as usize].as_str())
+            if dPathLen > wsCheckDirBuf.len {
+                return wsFailReply(isRename, "workspace path is too long", "", "")
+            }
+            let dPath = wsCheckDirBuf[0..dPathLen].as_str()
+            var entryCount: usize
+            if !wsListSorted(dPath, &mut entryCount) {
+                return wsFailReply(isRename, "cannot verify sibling package declarations for ", newName, "")
+            }
+            for ei in 0..entryCount {
+                let entry = namesList[wsEntries[ei].from..wsEntries[ei].to].as_str()
+                if !suffix(entry, ".kd") {
+                    continue
+                }
+                let fTmp = join(dPath, "/", entry)
+                let fLen = wsCopy(wsOtherPathBuf, fTmp)
+                written = mark
+                if fLen > wsOtherPathBuf.len {
+                    return wsFailReply(isRename, "workspace path is too long", "", "")
+                }
+                let fPath = wsOtherPathBuf[0..fLen].as_str()
+                let fOpen = wsOpenSlotForPath(fPath)
+                var fRead: usize
+                let fContent = wsReadFile(fPath, fOpen, &mut fRead)
+                if fRead == restText.len {
+                    return wsFailReply(isRename, "cannot verify sibling package declarations for ", newName, "")
+                }
+                if wsFileDeclaresTop(fContent, newName) {
+                    return wsFailReply(isRename, "cannot rename to ", newName, ": importing sibling package already declares it")
+                }
+            }
+        }
+    }
+    if wsHitCount == 0 {
+        return baseAnswer
+    }
+    if !kudac.AskWorkspaceMergeBegin() {
+        return wsFailReply(isRename, "failed to merge workspace edits for ", oldName, "")
+    }
+    for hi in 0..wsHitCount {
+        let h = wsHits[hi]
+        var uri = wsHitPaths[h.pathFrom as usize..h.pathTo as usize].as_str()
+        var isOpen = false
+        if h.openSlot != 0 {
+            let openUri = kudac.AskOpen((h.openSlot - 1) as usize)
+            if openUri != "" {
+                uri = openUri
+                isOpen = true
+            }
+        }
+        if !kudac.AskWorkspaceAddHit(uri, isOpen, h.line, h.startCol, h.endCol) {
+            return wsFailReply(isRename, "the edits do not fit in one reply", "", "")
+        }
+    }
+    return kudac.AskWorkspaceFinish()
+}

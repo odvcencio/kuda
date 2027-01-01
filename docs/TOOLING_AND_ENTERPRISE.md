@@ -45,7 +45,7 @@ To run fewer tests while you work:
 code 107 B · frame 64 B · 3 calls · no allocation · write
 ```
 
-It also completes names, goes to a definition, finds references, and renames a declaration in all files of its package. Where it is not sure what a name means, it gives no answer, and it refuses a rename that could miss a use. [The compiler manual](../kudac/standalone/README.md#names) lists what is refused.
+It also completes names, goes to a definition, finds references, and renames a declaration in all files of its package. For exported (capitalized) package-level symbols inside a `kuda.toml` module workspace, `references` and `rename` also scan sibling packages (including qualified `pkg.Sym`, aliased `alias.Sym`, and selective `import mod.pkg.{Sym}` imports, as well as `*_test.kd` files), failing closed if a sibling file is unreadable, a symlink, collides/shadows, or a `.kdm` document mentions the symbol. Where it is not sure what a name means, it gives no answer, and it refuses a rename that could miss a use. [The compiler manual](../kudac/standalone/README.md#names) lists what is refused.
 
 | Editor | How |
 | --- | --- |
@@ -175,12 +175,12 @@ Run these commands with the standalone compiler. Each accepts `--json`.
 | --- | --- |
 | `kuda acid main.kd:12` | The function at line 12, its callers before inlining, and its permissions |
 | `kuda explain --caps main.kd` | Functions and the capabilities they use |
-| `kuda fix main.kd` | A proposed `uses` row for the entry point of one standalone file |
+| `kuda fix main.kd` | Proposed missing `uses` row for `main` plus conservative `KD7015` (compound ops) and `KD7019` (redundant scalar zero-init) auto-remediation |
 | `kuda pprof top -n 10 app.prof` | The ten largest samples in a CPU profile. Add `--cum` to count time in callees |
 | `kuda verify-receipt app` | Whether a Linux ELF binary and its embedded `.kuda.seal` receipt agree |
 | `kuda verify-receipt --require-signed --pubkey "$PUBKEY" --require-facts app` | Whether the ML-DSA-65 signature matches a pinned trusted key and `app.facts.json` (regular file verified by `/proc/self/fd/<fd>` `(dev, ino)` identity, 16 MiB limit) matches the embedded digest. Also supports `--require-ct` and `--require-rt`. See [the manual](../kudac/standalone/README.md#sign-and-verify-a-sealed-program). |
 
-Read the change from `kuda fix` before applying it with `kuda fix --write main.kd`. The tool checks built-in operations reachable from `main` and runs `kuda check` on the proposed edit. It refuses to broaden an existing path grant. It replaces a regular file atomically, retains its basic permissions and refuses symbolic links.
+Read the change from `kuda fix` before applying it with `kuda fix --write main.kd`. The tool checks built-in operations reachable from `main`, proposes conservative `KD7015` (`x = x <op> y` for `+`, `-`, `*`, `&`, `|`, `^` on simple identical identifier targets with single-operand precedence-safe RHS expressions, skipping multi-term expressions like `x = x * a + b`) and `KD7019` (redundant scalar zero initializers `var x: T = 0`/`0.0`/`false` with an explicit primitive scalar type annotation) rewrites while preserving comments, formatting, and idempotency, and runs `kuda check --no-cache` on the proposed edit. It refuses to broaden an existing path grant. It replaces a regular file atomically, retains its basic permissions, and refuses symbolic links.
 
 To collect a profile on Linux/amd64, build with `kuda build --pprof -o app main.kd` and start the program with `./app --cpuprofile=app.prof`.
 

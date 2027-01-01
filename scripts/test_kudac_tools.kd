@@ -508,6 +508,216 @@ func testGet() uses /proc:exec, /fs:rw, /io/stdout:wo {
     report("get rejects leading-dash version", kudaEnv(folder, cacheEnv, aDashVer) == 2, text())
 }
 
+func lspFrame(buf: []mut u8, body: str) -> str {
+    var hdr: [64]u8
+    var hn: usize
+    let pfx = "Content-Length: "
+    for i, c in pfx {
+        hdr[hn + i] = c
+    }
+    hn += pfx.len
+    var digits: [24]u8
+    var dn: usize
+    var v = body.len
+    if v == 0 {
+        digits[0] = 48u8
+        dn = 1
+    } else {
+        while v > 0 {
+            digits[dn] = (48 + (v % 10)) as u8
+            dn += 1
+            v /= 10
+        }
+    }
+    while dn > 0 {
+        dn -= 1
+        hdr[hn] = digits[dn]
+        hn += 1
+    }
+    hdr[hn] = 13u8
+    hdr[hn + 1] = 10u8
+    hdr[hn + 2] = 13u8
+    hdr[hn + 3] = 10u8
+    hn += 4
+    var n: usize
+    for i in 0..hn {
+        buf[n] = hdr[i]
+        n += 1
+    }
+    for i, c in body {
+        buf[n] = c
+        n += 1
+    }
+    return buf[0..n].as_str()
+}
+
+func testFixLint() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let f = pjoin(folder, "lint_fix.kd")
+    save(f, """
+        pkg main
+
+        var gZero: i32 = 0 // keep global comment
+        var gNonZero: i32 = 7
+
+        struct Obj {
+            x: i32,
+        }
+
+        func main() -> i32 {
+            var a: i32 = 0 // remove zero init
+            var b: u64 = 0u64
+            var c: f32 = 0.0
+            var d: f64 = 0.0f64
+            var e: bool = false
+            var nz: i32 = 1
+            var nf: f64 = 0.5
+            var nb: bool = true
+            var untyped = 0
+            let lzero: i32 = 0
+            a = a + 1 // bump a
+            a = a - 2
+            a = a * 3
+            a = a & 7
+            a = a | 4
+            a = a ^ 1
+            a = a * (nz + 1)
+            // Must NOT rewrite precedence-changing multi-term RHS or non-simple targets:
+            a = a * nz + 2
+            a = a - nz + 1
+            a = a & 7 | 1
+            a = a + nz + 1
+            let s = "a = a + 1"
+            let o = Obj.{ x: 0 }
+            var arr: [2]i32
+            arr[0] = arr[0] + 1
+            var obj = o
+            obj.x = obj.x + 1
+            if b == 0 && c == 0.0 && d == 0.0 && !e && nf > 0.0 && nb && untyped == 0 && lzero == 0 && s.len > 0 && obj.x > 0 && gZero == 0 && gNonZero == 7 {
+                return a
+            }
+            return 0
+        }
+        """)
+    assert(fs.chmod(f, 0o755).err == 0)
+    let dryArgs = ["fix", "--json", "lint_fix.kd"]
+    let dryRc = kudaIn(folder, dryArgs[..])
+    let dryOut = text()
+    report("fix lint dry-run JSON", dryRc == 0 && str.contains(dryOut, "\"applied\":false") && str.contains(dryOut, "\"rule\":\"KD7019\"") && str.contains(dryOut, "\"rule\":\"KD7015\""), dryOut)
+    let applyArgs = ["fix", "--write", "--json", "lint_fix.kd"]
+    let rc = kudaIn(folder, applyArgs[..])
+    let out = text()
+    report("fix lint --write succeeds and preserves executable mode", rc == 0 && str.contains(out, "\"applied\":true") && ((fs.mode(f) ?? 0) & 0o777) == 0o755, out)
+    var readBuf: [16384]u8
+    let fd = fs.open_ro(f)
+    assert(fd.err == 0)
+    let n = fs.pread(fd.val, 0, readBuf[..])
+    fs.close(fd.val)
+    assert(n.err == 0)
+    let body = readBuf[0..n.val].as_str()
+    report("fix lint removes KD7019 zero-inits and preserves comments", str.contains(body, "var gZero: i32 // keep global comment") && str.contains(body, "var a: i32 // remove zero init") && str.contains(body, "var b: u64\n") && str.contains(body, "var c: f32\n") && str.contains(body, "var d: f64\n") && str.contains(body, "var e: bool\n"), body)
+    report("fix lint preserves non-zero, untyped, and let declarations", str.contains(body, "var gNonZero: i32 = 7") && str.contains(body, "var nz: i32 = 1") && str.contains(body, "var nf: f64 = 0.5") && str.contains(body, "var nb: bool = true") && str.contains(body, "var untyped = 0") && str.contains(body, "let lzero: i32 = 0"), body)
+    report("fix lint rewrites safe KD7015 compound ops and preserves comments", str.contains(body, "a += 1 // bump a") && str.contains(body, "a -= 2") && str.contains(body, "a *= 3") && str.contains(body, "a &= 7") && str.contains(body, "a |= 4") && str.contains(body, "a ^= 1") && str.contains(body, "a *= (nz + 1)"), body)
+    report("fix lint skips precedence-changing RHS, strings, and non-simple targets", str.contains(body, "a = a * nz + 2") && str.contains(body, "a = a - nz + 1") && str.contains(body, "a = a & 7 | 1") && str.contains(body, "a = a + nz + 1") && str.contains(body, "let s = \"a = a + 1\"") && str.contains(body, "arr[0] = arr[0] + 1") && str.contains(body, "obj.x = obj.x + 1"), body)
+    let againRc = kudaIn(folder, applyArgs[..])
+    report("fix lint is idempotent", againRc == 0 && str.contains(text(), "\"fixes\":[]"), text())
+    let link = ["-s", "lint_fix.kd", pjoin(folder, "lint_link.kd")]
+    let linked = run("/bin/ln", link[..])
+    let viaLink = ["fix", "--write", "lint_link.kd"]
+    var lbuf: [64]u8
+    report("fix lint leaves symbolic link intact", linked == 0 && kudaIn(folder, viaLink[..]) != 0 && fs.readlink(link[2], lbuf[..]).err == 0, text())
+}
+
+func testLspWorkspace() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let ws = pjoin(folder, "ws")
+    let mk = ["mkdir", "-p", pjoin(ws, "store"), pjoin(ws, "api"), pjoin(ws, "cli"), pjoin(ws, "worker"), pjoin(ws, "pages")]
+    assert(run("/bin/mkdir", mk[1..]) == 0)
+    save(pjoin(ws, "kuda.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n")
+    save(pjoin(ws, "store/s.kd"), "pkg app.store\n\nfunc Open(n: i64) -> i64 {\n    return helper(n)\n}\n\nfunc helper(n: i64) -> i64 {\n    return n + 1\n}\n")
+    save(pjoin(ws, "api/a.kd"), "pkg app.api\nimport app.store\nfunc Run() -> i64 {\n    // store.Open(9)\n    let _s = \"store.Open(8)\"\n    return store.Open(1)\n}\n")
+    save(pjoin(ws, "cli/c.kd"), "pkg app.cli\nimport app.store as depot\nstruct Wrap { depot: Obj }\nstruct Obj { Open: i64 }\nfunc Run(w: Wrap) -> i64 {\n    let _x = w.depot.Open\n    return depot.Open(2)\n}\n")
+    save(pjoin(ws, "worker/w.kd"), "pkg app.worker\nimport app.store.{Open}\nfunc Run(b: Obj) -> i64 {\n    let _f = b.Open\n    return Open(3)\n}\n")
+    save(pjoin(ws, "worker/w_test.kd"), "pkg app.worker\nimport app.store.{Open as Load}\nfunc Run() -> i64 {\n    return Load(4)\n}\n")
+    let sUri = cat("file://", pjoin(ws, "store/s.kd"))
+    let initReq = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+    let openBody = cat(cat("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"", sUri), "\",\"languageId\":\"kuda\",\"version\":1,\"text\":\"pkg app.store\\n\\nfunc Open(n: i64) -> i64 {\\n    return helper(n)\\n}\\n\\nfunc helper(n: i64) -> i64 {\\n    return n + 1\\n}\\n\"}}}")
+    let refBody = cat(cat("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/references\",\"params\":{\"textDocument\":{\"uri\":\"", sUri), "\"},\"position\":{\"line\":2,\"character\":6},\"context\":{\"includeDeclaration\":true}}}")
+    let renBody = cat(cat("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"", sUri), "\"},\"position\":{\"line\":2,\"character\":6},\"newName\":\"Connect\"}}")
+    let unexpBody = cat(cat("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"", sUri), "\"},\"position\":{\"line\":6,\"character\":6},\"newName\":\"assist\"}}")
+    let shutBody = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"shutdown\"}"
+    let exitBody = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"
+    var f1: [2048]u8
+    var f2: [2048]u8
+    var f3: [2048]u8
+    var f4: [2048]u8
+    var f5: [2048]u8
+    var f6: [256]u8
+    var f7: [256]u8
+    var inputBuf: [16384]u8
+    var inLen: usize
+    let frames = [lspFrame(f1, initReq), lspFrame(f2, openBody), lspFrame(f3, refBody), lspFrame(f4, renBody), lspFrame(f5, unexpBody), lspFrame(f6, shutBody), lspFrame(f7, exitBody)]
+    for fr in frames {
+        for i, c in fr {
+            inputBuf[inLen + i] = c
+        }
+        inLen += fr.len
+    }
+    let lspArgs = ["lsp"]
+    outputSize = 0
+    let ran = proc.run(compiler, lspArgs[..], inputBuf[0..inLen], output, &mut outputSize, 60000)
+    let resp = text()
+    report("lsp workspace references finds qualified, aliased, and selective imports", ran.err == 0 && ran.val == 0 && str.contains(resp, "/store/s.kd") && str.contains(resp, "/api/a.kd") && str.contains(resp, "/cli/c.kd") && str.contains(resp, "/worker/w.kd") && str.contains(resp, "/worker/w_test.kd"), resp)
+    // Verify comment/string/w.depot.Open/b.Open/Load are NOT included in references or rename for Open (id 2 & id 3).
+    var id4Start = resp.len
+    let id4Needle = "\"id\":4"
+    var i4: usize
+    while i4 + id4Needle.len <= resp.len {
+        if str.slice(resp, i4, i4 + id4Needle.len) == id4Needle {
+            id4Start = i4
+            break
+        }
+        i4 += 1
+    }
+    let openResp = str.slice(resp, 0, id4Start)
+    report("lsp workspace rename skips comments, strings, fields, and aliased call site", !str.contains(openResp, "\"start\":{\"line\":3,\"character\":7}") && !str.contains(openResp, "\"start\":{\"line\":4,\"character\":14}") && !str.contains(openResp, "\"start\":{\"line\":5,\"character\":21}") && !str.contains(openResp, "\"start\":{\"line\":3,\"character\":15}") && !str.contains(openResp, "\"start\":{\"line\":3,\"character\":11}"), openResp)
+    report("lsp workspace rename emits Connect across sibling packages", str.contains(resp, "\"newText\":\"Connect\"") && str.contains(resp, "\"newText\":\"assist\""), resp)
+    // Verify rename ALSO updates all 5 files (not just references).
+    var renStart = resp.len
+    let renNeedle = "\"id\":3"
+    var ri: usize
+    while ri + renNeedle.len <= resp.len {
+        if str.slice(resp, ri, ri + renNeedle.len) == renNeedle {
+            renStart = ri
+            break
+        }
+        ri += 1
+    }
+    let renTail = str.slice(resp, renStart, resp.len)
+    report("lsp workspace rename covers store, api, cli, worker, and worker_test", str.contains(renTail, "/store/s.kd") && str.contains(renTail, "/api/a.kd") && str.contains(renTail, "/cli/c.kd") && str.contains(renTail, "/worker/w.kd") && str.contains(renTail, "/worker/w_test.kd"), renTail)
+    // Fail-closed on shadowing field/param label `Open:` in a sibling file with selective import.
+    save(pjoin(ws, "worker/w_shadow.kd"), "pkg app.worker\nimport app.store.{Open}\nstruct Box { Open: i64 }\n")
+    outputSize = 0
+    let ranShad = proc.run(compiler, lspArgs[..], inputBuf[0..inLen], output, &mut outputSize, 60000)
+    let respShad = text()
+    report("lsp workspace rename fails closed on selective-import field/param label collision", ranShad.err == 0 && ranShad.val == 0 && str.contains(respShad, "field or parameter label"), respShad)
+    fs.unlink(pjoin(ws, "worker/w_shadow.kd"))
+    // Fail-closed on .kdm mentioning Open in a sibling directory; unexported helper still succeeds!
+    save(pjoin(ws, "pages/index.kdm"), "<div>Open() helper()</div>\n")
+    outputSize = 0
+    let ranKdm = proc.run(compiler, lspArgs[..], inputBuf[0..inLen], output, &mut outputSize, 60000)
+    let respKdm = text()
+    report("lsp workspace rename fails closed on sibling .kdm reference", ranKdm.err == 0 && ranKdm.val == 0 && str.contains(respKdm, ".kdm document of the workspace uses Open") && str.contains(respKdm, "\"newText\":\"assist\""), respKdm)
+    // Remove .kdm and test fail-closed on unreadable sibling .kd file (chmod 000).
+    fs.unlink(pjoin(ws, "pages/index.kdm"))
+    let badFile = pjoin(ws, "api/unreadable.kd")
+    save(badFile, "pkg app.api\n")
+    assert(fs.chmod(badFile, 0o000).err == 0)
+    outputSize = 0
+    let ranUnr = proc.run(compiler, lspArgs[..], inputBuf[0..inLen], output, &mut outputSize, 60000)
+    let respUnr = text()
+    let _restore = fs.chmod(badFile, 0o644)
+    report("lsp workspace rename fails closed on unreadable sibling file", ranUnr.err == 0 && ranUnr.val == 0 && str.contains(respUnr, "a file of the workspace cannot be read"), respUnr)
+}
+
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     guard os.argc() == 2 else {
         eprintln("usage: test_kudac_tools path-to-compiler")
@@ -532,6 +742,8 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     testIdioms()
     testInitAndNew()
     testNativeTools()
+    testFixLint()
+    testLspWorkspace()
     testExplain()
     testExplainPackage()
     testExplainError()

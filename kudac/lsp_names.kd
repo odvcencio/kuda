@@ -139,11 +139,40 @@ func ask_fail(first: str, name: str, last: str) {
     lsp_write("\"}}")
 }
 
+// Workspace follow-up state for cross-package references and rename of
+// exported (capitalized) package-level symbols.
+var ask_ws_kind: u32
+
+var ask_ws_too_long: bool
+
+var ask_ws_old_buf: [1024]u8
+
+var ask_ws_old_len: usize
+
+var ask_ws_new_buf: [1024]u8
+
+var ask_ws_new_len: usize
+
+var ask_ws_has_any: bool
+
+var ask_ws_last_uri_buf: [4096]u8
+
+var ask_ws_last_uri_len: usize
+
+var ask_ws_last_open: bool
+
 func ask_begin(slot: u32) {
     ask_far_path = ""
     ask_folder_size = 0
     ask_partial = false
     ask_other = false
+    ask_ws_kind = 0
+    ask_ws_too_long = false
+    ask_ws_old_len = 0
+    ask_ws_new_len = 0
+    ask_ws_has_any = false
+    ask_ws_last_uri_len = 0
+    ask_ws_last_open = false
     ask_names_used = 0
     ask_file_count = 1
     ask_files[0] = AskPlace.{ start: 0, slot: slot + 1, from: 0, to: 0, platform: false, native: true }
@@ -782,6 +811,9 @@ func ask_named(blob: []u8, own: []u8, rest: []u8, kind: u32) {
         ask_place(lsp_offset(name_sym[to].at), lsp_offset(name_sym[to].end))
     } else if kind == ASK_REFERENCES {
         ask_references(s)
+        if !ask_partial && !ask_over && !lsp_full && ask_is_exported_top(s) {
+            ask_ws_record(ASK_REFERENCES, name_symbol_text(s), "")
+        }
     } else if ask_fixed(s) != "" {
         ask_nothing(kind)
     } else {
@@ -1133,6 +1165,25 @@ func ask_rename(blob: []u8, s: u32) {
         }
         ask_files[i].start += moved * passed as u32
     }
+    // Save workspace follow-up metadata before ask_read overwrites name_sym/name_src.
+    let wsExported = ask_is_exported_top(s)
+    var wsTooLong = false
+    var wsOldLen: usize
+    var wsNewLen: usize
+    if wsExported {
+        if old.len > ask_ws_old_buf.len || name.len > ask_ws_new_buf.len {
+            wsTooLong = true
+        } else {
+            for i, c in old {
+                ask_ws_old_buf[i] = c
+            }
+            wsOldLen = old.len
+            for i, c in name {
+                ask_ws_new_buf[i] = c
+            }
+            wsNewLen = name.len
+        }
+    }
     let state = ask_read(blob, ask_text[0..ask_size], LSP_NOWHERE)
     if state != ASK_OK || before != ask_digest(0, 0) {
         ask_fail(name, " would change what another name means", "")
@@ -1143,6 +1194,12 @@ func ask_rename(blob: []u8, s: u32) {
     }
     ask_raw = raw
     ask_edits(name, size, count)
+    if !lsp_full && wsExported {
+        ask_ws_kind = ASK_RENAME
+        ask_ws_too_long = wsTooLong
+        ask_ws_old_len = wsOldLen
+        ask_ws_new_len = wsNewLen
+    }
 }
 
 // Write the text with the new name into ask_text.
@@ -1662,4 +1719,212 @@ func ask_list_scope() {
             from = i + 1
         }
     }
+}
+
+// --- Cross-package workspace references and rename ---
+func ask_is_exported_top(s: u32) -> bool {
+    if !name_is_symbol(s) || ask_is_local(s) || name_sym[s].ns >= NS_MEMBER {
+        return false
+    }
+    let kind = name_sym[s].kind
+    if kind == NAME_IMPORT || kind == 0 {
+        return false
+    }
+    let word = name_symbol_text(s)
+    return word.len > 0 && word[0] >= 65 && word[0] <= 90
+}
+
+func ask_ws_record(kind: u32, oldName: str, newName: str) {
+    ask_ws_kind = kind
+    ask_ws_too_long = false
+    ask_ws_old_len = 0
+    ask_ws_new_len = 0
+    if oldName.len > ask_ws_old_buf.len || newName.len > ask_ws_new_buf.len {
+        ask_ws_too_long = true
+        return
+    }
+    for i, c in oldName {
+        ask_ws_old_buf[i] = c
+    }
+    ask_ws_old_len = oldName.len
+    for i, c in newName {
+        ask_ws_new_buf[i] = c
+    }
+    ask_ws_new_len = newName.len
+}
+
+func AskWorkspaceNeeded() -> bool {
+    return ask_ws_kind == ASK_REFERENCES || ask_ws_kind == ASK_RENAME
+}
+
+func AskWorkspaceTooLong() -> bool {
+    return ask_ws_too_long
+}
+
+func AskWorkspaceIsRename() -> bool {
+    return ask_ws_kind == ASK_RENAME
+}
+
+func AskWorkspaceOld() -> str {
+    return ask_ws_old_buf[0..ask_ws_old_len].as_str()
+}
+
+func AskWorkspaceNew() -> str {
+    return ask_ws_new_buf[0..ask_ws_new_len].as_str()
+}
+
+func AskWorkspaceFail(first: str, mid: str, last: str) -> []u8 {
+    ask_ws_kind = 0
+    lsp_clear_out()
+    ask_fail(first, mid, last)
+    lsp_commit(0)
+    return lsp_out[0..lsp_size as usize]
+}
+
+func AskWorkspaceEmpty() -> []u8 {
+    ask_ws_kind = 0
+    lsp_clear_out()
+    lsp_result()
+    lsp_write("[]}")
+    lsp_commit(0)
+    return lsp_out[0..lsp_size as usize]
+}
+
+func AskWorkspaceMergeBegin() -> bool {
+    var sep: u32
+    var found = false
+    while sep + 3 < lsp_size {
+        if lsp_out[sep] == 13 && lsp_out[sep + 1] == 10 && lsp_out[sep + 2] == 13 && lsp_out[sep + 3] == 10 {
+            found = true
+            break
+        }
+        sep += 1
+    }
+    if !found {
+        return false
+    }
+    let bodyStart = sep + 4
+    var bodyLen = lsp_size - bodyStart
+    for i in 0..bodyLen {
+        lsp_out[i] = lsp_out[bodyStart + i]
+    }
+    if ask_ws_kind == ASK_RENAME {
+        if bodyLen < 3 || lsp_out[bodyLen - 3] != 125 || lsp_out[bodyLen - 2] != 125 || lsp_out[bodyLen - 1] != 125 {
+            return false
+        }
+        bodyLen -= 3
+        ask_ws_has_any = bodyLen > 0 && lsp_out[bodyLen - 1] != 123
+    } else {
+        if bodyLen < 2 || lsp_out[bodyLen - 2] != 93 || lsp_out[bodyLen - 1] != 125 {
+            return false
+        }
+        bodyLen -= 2
+        ask_ws_has_any = bodyLen > 0 && lsp_out[bodyLen - 1] != 91
+    }
+    lsp_size = bodyLen
+    lsp_full = false
+    ask_ws_last_uri_len = 0
+    ask_ws_last_open = false
+    return true
+}
+
+func ask_ws_range(line: u32, startCol: u32, endCol: u32) {
+    lsp_write("{\"start\":{\"line\":")
+    lsp_uint(line)
+    lsp_write(",\"character\":")
+    lsp_uint(startCol)
+    lsp_write("},\"end\":{\"line\":")
+    lsp_uint(line)
+    lsp_write(",\"character\":")
+    lsp_uint(endCol)
+    lsp_write("}}")
+}
+
+func ask_ws_same_uri(uri: str, isOpenUri: bool) -> bool {
+    if isOpenUri != ask_ws_last_open || uri.len != ask_ws_last_uri_len {
+        return false
+    }
+    for i in 0..uri.len {
+        if uri[i] != ask_ws_last_uri_buf[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func AskWorkspaceAddHit(uri: str, isOpenUri: bool, line: u32, startCol: u32, endCol: u32) -> bool {
+    if lsp_full || lsp_size > lsp_reply_max - 256 {
+        return false
+    }
+    if ask_ws_kind == ASK_RENAME {
+        if !ask_ws_same_uri(uri, isOpenUri) {
+            if uri.len > ask_ws_last_uri_buf.len {
+                return false
+            }
+            if ask_ws_last_uri_len != 0 {
+                lsp_put(93)
+            }
+            if ask_ws_has_any {
+                lsp_put(ASCII_COMMA)
+            }
+            lsp_put(ASCII_QUOTE)
+            if isOpenUri {
+                lsp_text(uri.bytes())
+            } else {
+                lsp_write("file://")
+                ask_encode(uri.bytes())
+            }
+            lsp_write("\":[")
+            for i, c in uri {
+                ask_ws_last_uri_buf[i] = c
+            }
+            ask_ws_last_uri_len = uri.len
+            ask_ws_last_open = isOpenUri
+            ask_ws_has_any = true
+        } else {
+            lsp_put(ASCII_COMMA)
+        }
+        lsp_write("{\"range\":")
+        ask_ws_range(line, startCol, endCol)
+        lsp_write(",\"newText\":\"")
+        lsp_text(ask_ws_new_buf[0..ask_ws_new_len])
+        lsp_write("\"}")
+    } else {
+        if ask_ws_has_any {
+            lsp_put(ASCII_COMMA)
+        }
+        ask_ws_has_any = true
+        lsp_write("{\"uri\":\"")
+        if isOpenUri {
+            lsp_text(uri.bytes())
+        } else {
+            lsp_write("file://")
+            ask_encode(uri.bytes())
+        }
+        lsp_write("\",\"range\":")
+        ask_ws_range(line, startCol, endCol)
+        lsp_put(125)
+    }
+    return !lsp_full && lsp_size <= lsp_reply_max - 160
+}
+
+func AskWorkspaceFinish() -> []u8 {
+    let isRename = ask_ws_kind == ASK_RENAME
+    if isRename {
+        if ask_ws_last_uri_len != 0 {
+            lsp_put(93)
+        }
+        lsp_write("}}}")
+    } else {
+        lsp_write("]}")
+    }
+    ask_ws_kind = 0
+    if lsp_full || lsp_size > lsp_reply_max - 160 {
+        if isRename {
+            return AskWorkspaceFail("the edits do not fit in one reply", "", "")
+        }
+        return AskWorkspaceEmpty()
+    }
+    lsp_commit(0)
+    return lsp_out[0..lsp_size as usize]
 }
