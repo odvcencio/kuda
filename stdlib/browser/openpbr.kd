@@ -112,6 +112,133 @@ func pack(layers: browser.Value) -> browser.Value {
     return data
 }
 
+// Bake one square, repeating RGBA8 tile into a linear RGBA8 data map.
+// RG holds the confidence-weighted double angle of the ridge tangent in
+// positive U,V texel space. BA holds normal.xy. Decode each as (byte-128)/127.
+// Only a signed relief in texels treats alpha as height. Positive raises
+// opaque marks, negative cuts them in. Color never supplies height.
+@export("bakeGrain")
+func bakeGrain(pixels: browser.Value, side: f64, options: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    require(env.Number.isSafeInteger(side) && side > 0 && env.Number.isSafeInteger(4 * side * side), "expected a positive integral tile side")
+    require(env.ArrayBuffer.isView(pixels) && (pixels.constructor == env.Uint8Array || pixels.constructor == env.Uint8ClampedArray) && pixels.length == 4 * side * side, "expected one square RGBA8 tile")
+    let opts = options ?? browser.Object.{  }
+    require(browser.Type(opts) == "object" && (env.Object.getPrototypeOf(opts) == env.Object.prototype || env.Object.getPrototypeOf(opts) == null), "expected grain options")
+    var relief = 0
+    for key in env.Object.keys(opts) {
+        require(key == "relief", "unknown grain option")
+        relief = opts[key]
+        number(relief, "relief")
+    }
+    let result = browser.New(env.Uint8Array, pixels.length)
+    result.fill(128)
+    // Integrate with a separable seven-tap binomial filter. Keep only the
+    // active rows and wrap both the derivative and the integration kernel.
+    let width = 3 * side
+    let tensor = browser.New(env.Float32Array, width + 18)
+    let rows = []
+    for i in 0..7 {
+        rows.push(browser.New(env.Float32Array, width))
+    }
+    for i in 0..side + 6 {
+        let y = (i + 3 * side - 3) % side
+        grainRow(pixels, side, y, tensor, result, relief)
+        // Three wrapped tensor samples at either end, even on tiny tiles.
+        for j in 0..9 {
+            tensor[j] = tensor[9 + (3 * width - 9 + j) % width]
+            tensor[9 + width + j] = tensor[9 + j % width]
+        }
+        let current = rows[i % 7]
+        for j in 0..width {
+            current[j] = (tensor[j] + tensor[j + 18] + 6 * (tensor[j + 3] + tensor[j + 15]) + 15 * (tensor[j + 6] + tensor[j + 12]) + 20 * tensor[j + 9]) / 64
+        }
+        if i >= 6 {
+            let first = i - 6
+            let a = rows[first % 7]
+            let b = rows[(first + 1) % 7]
+            let c = rows[(first + 2) % 7]
+            let d = rows[(first + 3) % 7]
+            let e = rows[(first + 4) % 7]
+            let f = rows[(first + 5) % 7]
+            for j in 0..width {
+                tensor[j] = (a[j] + current[j] + 6 * (b[j] + f[j]) + 15 * (c[j] + e[j]) + 20 * d[j]) / 64
+            }
+            grainDirection(tensor, result, side, first)
+        }
+    }
+    return result
+}
+
+// Scharr derivatives in byte values per texel. Sum the RGB tensors, not
+// the gradients, so opposite color transitions cannot cancel each other.
+func grainRow(pixels: browser.Value, side: f64, y: f64, tensor: browser.Value, result: browser.Value, relief: f64) {
+    let m = browser.Global().Math
+    let top = 4 * side * ((y + side - 1) % side)
+    let mid = 4 * side * y
+    let bottom = 4 * side * ((y + 1) % side)
+    let channels = if relief == 0 {
+        3
+    } else {
+        4
+    }
+    for x in 0..side {
+        let left = 4 * ((x + side - 1) % side)
+        let centre = 4 * x
+        let right = 4 * ((x + 1) % side)
+        var xx = 0
+        var xy = 0
+        var yy = 0
+        for channel in 0..channels {
+            let a = pixels[bottom + right + channel] - pixels[top + left + channel]
+            let b = pixels[bottom + left + channel] - pixels[top + right + channel]
+            let du = 3 * (a - b) + 10 * (pixels[mid + right + channel] - pixels[mid + left + channel])
+            let dv = 3 * (a + b) + 10 * (pixels[bottom + centre + channel] - pixels[top + centre + channel])
+            if channel == 3 {
+                let scale = -relief / (32 * 255)
+                let nx = scale * du
+                let ny = scale * dv
+                let encode = 127 / m.sqrt(1 + nx * nx + ny * ny)
+                result[mid + centre + 2] = 128 + m.round(encode * nx)
+                result[mid + centre + 3] = 128 + m.round(encode * ny)
+            } else {
+                xx += du * du
+                xy += du * dv
+                yy += dv * dv
+            }
+        }
+        // Limit the influence of an isolated hard edge at an RMS slope of
+        // 24 codes per texel. Scharr has derivative gain 32 on a unit ramp.
+        let trace = xx + yy
+        let weight = 1 / (trace + 3 * 32 * 32 * 24 * 24)
+        let at = 9 + x * 3
+        tensor[at] = (yy - xx) * weight
+        tensor[at + 1] = -2 * xy * weight
+        tensor[at + 2] = trace * weight
+    }
+}
+
+// The tangent is perpendicular to the dominant gradient, so its double
+// angle is (yy-xx,-2xy). Dividing by the trace gives eigenvalue coherence.
+// Fade out both weak contrast and neighborhoods with competing directions.
+func grainDirection(tensor: browser.Value, result: browser.Value, side: f64, y: f64) {
+    let m = browser.Global().Math
+    for x in 0..side {
+        let a = tensor[3 * x]
+        let b = tensor[3 * x + 1]
+        let trace = tensor[3 * x + 2]
+        if trace > 0.001 {
+            let coherence = m.sqrt(a * a + b * b) / trace
+            let t = m.min(1, (trace - 0.001) / 0.032, (coherence - 0.35) / 0.48)
+            if t > 0 {
+                let encode = 127 * t * t * (3 - 2 * t) / trace
+                let at = 4 * (side * y + x)
+                result[at] = 128 + m.round(encode * a)
+                result[at + 1] = 128 + m.round(encode * b)
+            }
+        }
+    }
+}
+
 // WGSL is generated at device creation. The same evaluator is used for sun
 // and finite lights. Its inputs are unit directions in a +Z tangent frame.
 // The returned factor already includes pi and the incoming cosine.

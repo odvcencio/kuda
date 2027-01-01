@@ -860,6 +860,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     }
     if s.pbr {
         base.push(entry(12, s.materials), buf(13, s.environment))
+        if s.grains {
+            base.push(entry(35, s.grainMap))
+        }
     }
     if s.openPBR {
         base.push(buf(22, s.openPBR))
@@ -1167,6 +1170,10 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
     if (config.details ?? null) != null {
         s.details = detailLayers(config)
     }
+    var grain = null
+    if (config.grains ?? null) != null {
+        grain = grainLayers(config, device)
+    }
     var packed = null
     if (config.openPBR ?? null) != null {
         require(s.pbr && env.Array.isArray(config.openPBR) && config.openPBR.length == config.layers, "expected one OpenPBR entry per material map")
@@ -1223,6 +1230,11 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
         if s.pbr {
             let normal = textureArray(s, dims, "rgba8unorm", config.materials)
             s.materials = normal.createView(browser.Object.{ dimension: "2d-array" })
+            if grain {
+                let tiles = textureArray(s, [grain.side, grain.side, grain.maps.length], "rgba8unorm", grain.maps)
+                s.grainMap = tiles.createView(browser.Object.{ dimension: "2d-array" })
+                s.grains = grain.entries
+            }
             s.environment = send(s, s.lightValues, u.UNIFORM)
             if packed {
                 s.openPBR = send(s, packed, u.STORAGE)
@@ -1983,13 +1995,94 @@ func detailLayers(config: browser.Value) -> browser.Value {
     return entries
 }
 
-func detailShader(layers: browser.Value) -> str {
+// Grain has its own resolution. Only the layers that use a grain map
+// need a high-density texture. Repeated uses of one tile share its mips.
+func grainLayers(config: browser.Value, device: browser.Value) -> browser.Value {
     let env = browser.Global()
-    var code = "fn detailParams(layer:u32) -> vec4f \x7b\n    switch layer \x7b\n"
+    let items = config.grains
+    require(env.Array.isArray(items) && items.length <= config.layers, "expected an array of grain maps")
+    if items.length == 0 {
+        return null
+    }
+    require(config.materials, "grain maps need a material atlas")
+    let seen = browser.New(env.Set)
+    let ids = browser.New(env.Map)
+    let maps = []
+    let entries = []
+    var side = 0
+    for item in items {
+        require(item && browser.Type(item) == "object", "expected grain map settings")
+        let layer = item.layer
+        require(env.Number.isInteger(layer) && layer >= 0 && layer < config.layers && !seen.has(layer), "expected one grain map per base layer")
+        seen.add(layer)
+        let src = item.surface
+        require(env.ArrayBuffer.isView(src) && (src.constructor == env.Uint8Array || src.constructor == env.Uint8ClampedArray), "expected a linear RGBA8 grain map")
+        if side == 0 {
+            side = env.Math.sqrt(src.byteLength / 4)
+            require(env.Number.isInteger(side) && side > 0 && side <= device.limits.maxTextureDimension2D, "invalid grain map dimensions")
+        }
+        require(src.byteLength == 4 * side * side, "grain maps must have the same square dimensions")
+        let scale = item.repeat ?? [1, 1]
+        require(scale && scale.length == 2, "expected two grain repeat values")
+        let x = setting(scale[0], 0.001, 65536)
+        let y = setting(scale[1], 0.001, 65536)
+        let strength = setting(item.strength ?? 1, 0, 1)
+        if strength > 0 {
+            if !ids.has(src) {
+                ids.set(src, maps.length)
+                maps.push(src)
+            }
+            entries.push([layer, x, y, ids.get(src), strength])
+        }
+    }
+    if entries.length == 0 {
+        return null
+    }
+    return browser.Object.{ side: side, maps: maps, entries: entries }
+}
+
+func layerSwitch(name: str, layers: browser.Value) -> str {
+    let env = browser.Global()
+    var code = "fn " + name + "(layer:u32) -> vec4f \x7b\n    switch layer \x7b\n"
     for p in layers {
         code += "        case " + env.String(p[0]) + "u: \x7b return vec4f(" + p.slice(1).join(",") + "); }\n"
     }
     code += "        default: \x7b return vec4f(0); }\n    }\n}\n"
+    return code
+}
+
+func grainShader(layers: browser.Value) -> str {
+    var code = layerSwitch("grainParams", layers)
+    code += "@group(0) @binding(35) var grainMaps:texture_2d_array<f32>;\n"
+    code += "struct Grain \x7b normal:vec3f, tangent:vec3f, weight:f32 }\n"
+    code += "fn surfaceGrain(v:Varying, n:vec3f) -> Grain \x7b\n"
+    code += "    let p = grainParams(u32(v.mat.x));\n"
+    code += "    let dx = dpdx(v.pos); let dy = dpdy(v.pos);\n"
+    code += "    let a = dpdx(v.uv)*p.xy; let b = dpdy(v.uv)*p.xy;\n"
+    code += "    if (p.w<=0.) \x7breturn Grain(n,vec3f(0),1.);}\n"
+    code += "    let det = a.x*b.y-b.x*a.y;\n"
+    code += "    if (det*det<=1e-12*dot(a,a)*dot(b,b)) \x7breturn Grain(n,vec3f(0),0.);}\n"
+    code += "    let tile = textureSampleGrad(grainMaps,repeatUV,v.uv*p.xy,i32(p.z),a,b);\n"
+    code += "    let f = clamp((tile*255.-128.)/127.,vec4f(-1),vec4f(1))*p.w;\n"
+    code += "    // The dual basis also handles a mirrored or stretched chart.\n"
+    code += "    let u = cross(dy,n)*a.x+cross(n,dx)*b.x;\n"
+    code += "    let w = cross(dy,n)*a.y+cross(n,dx)*b.y;\n"
+    code += "    let inv = inverseSqrt(max(max(dot(u,u),dot(w,w)),1e-30));\n"
+    code += "    let bump = (u*f.z+w*f.w)*inv*sign(dot(cross(dx,dy),v.normal));\n"
+    code += "    let mapped = unit3(n*sqrt(max(.001,1.-dot(f.zw,f.zw)))+bump);\n"
+    code += "    // The field stores unoriented lines. Area-averaging the doubled\n"
+    code += "    // angles cancels crossed strokes and retains antiparallel strokes.\n"
+    code += "    let c = length(f.xy);\n"
+    code += "    let axis = select(vec2f(c+f.x,f.y),vec2f(f.y,c-f.x),f.x<0.);\n"
+    code += "    let tangent = cross(axis.y*u-axis.x*w,mapped);\n"
+    code += "    let valid = c>.006 && dot(tangent,tangent)>1e-30;\n"
+    code += "    return Grain(mapped,select(vec3f(0),tangent,valid),select(0.,min(c,1.),valid));\n"
+    code += "}\n"
+    return code
+}
+
+func detailShader(layers: browser.Value) -> str {
+    var code = layerSwitch("detailParams", layers)
     code += "// Signed RGBA8 detail is neutral at 128 in every channel. Scale\n"
     code += "// gradients by the detail repeat before entering divergent branches.\n"
     code += "fn microSample(v:Varying) -> vec4f \x7b\n"
@@ -2069,6 +2162,9 @@ func lighting(s: browser.Value) -> str {
     if s.details {
         code += detailShader(s.details)
     }
+    if s.grains {
+        code += grainShader(s.grains)
+    }
     if s.panels {
         code += panelLighting(layers)
     }
@@ -2115,9 +2211,17 @@ func lighting(s: browser.Value) -> str {
             code += "    let normalXY = (sample.rg*255.-128.)/127.;\n"
         }
         code += "    let view = unit3(f.eye.xyz-v.pos);\n"
-        code += "    let mapped = mappedNormal(unit3(v.normal),v.pos,v.uv,normalXY);\n"
+        if s.grains {
+            code += "    let grain = surfaceGrain(v,mappedNormal(unit3(v.normal),v.pos,v.uv,normalXY));\n"
+            code += "    let mapped = grain.normal;\n"
+        } else {
+            code += "    let mapped = mappedNormal(unit3(v.normal),v.pos,v.uv,normalXY);\n"
+        }
         if layers {
             code += "    var p = opMaterial(u32(v.mat.x),texel.rgb,sample.b,sample.a);\n"
+            if s.grains {
+                code += "    p.surface.w *= grain.weight; p.ior.w *= grain.weight;\n"
+            }
             code += "    if basicPBR \x7b p.surface.z = 0.; p.fuzz.w = 0.; p.optical.x = 0.; }\n"
             code += "    let albedo = saturate(p.base.xyz*v.tint.rgb);\n"
             code += "    p.base = vec4f(albedo,p.base.w);\n"
@@ -2145,7 +2249,12 @@ func lighting(s: browser.Value) -> str {
             // Use the same floor for choosing and normalizing the tangent.
             // At close range both derivatives can be tiny even for a
             // valid chart. A short tangent would shrink both light axes.
-            code += "    let rawT = select(cross(axis,n),cot,dot(cot,cot)>1e-30);\n"
+            if s.grains {
+                code += "    let fallback = select(cross(axis,n),cot,dot(cot,cot)>1e-30);\n"
+                code += "    let rawT = select(fallback,grain.tangent,dot(grain.tangent,grain.tangent)>1e-30);\n"
+            } else {
+                code += "    let rawT = select(cross(axis,n),cot,dot(cot,cot)>1e-30);\n"
+            }
             code += "    let t = rawT*inverseSqrt(max(dot(rawT,rawT),1e-30));\n"
             code += "    let basis = transpose(mat3x3f(t,cross(n,t),n)); let eye = basis*view;\n"
             code += "    let dx = dpdx(n); let dy = dpdy(n);\n"
@@ -3132,7 +3241,15 @@ func textureArray(s: browser.Value, size: browser.Value, format: str, pixels: br
     }
     let atlas = d.createTexture(browser.Object.{ size: size, format: format, mipLevelCount: count, usage: t.TEXTURE_BINDING + t.COPY_DST + t.RENDER_ATTACHMENT })
     s.owned.push(atlas)
-    d.queue.writeTexture(browser.Object.{ texture: atlas }, pixels, browser.Object.{ bytesPerRow: 4 * side, rowsPerImage: side }, size)
+    let layout = browser.Object.{ bytesPerRow: 4 * side, rowsPerImage: side }
+    if env.Array.isArray(pixels) {
+        // Upload independent source tiles without a second full CPU copy.
+        for i in 0..size[2] {
+            d.queue.writeTexture(browser.Object.{ texture: atlas, origin: [0, 0, i] }, pixels[i], layout, [side, side, 1])
+        }
+    } else {
+        d.queue.writeTexture(browser.Object.{ texture: atlas }, pixels, layout, size)
+    }
     if count > 1 {
         let module = d.createShaderModule(browser.Object.{ code: mipShader() })
         let pipe = quadPipe(d, module, "down", format)

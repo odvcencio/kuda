@@ -147,6 +147,27 @@ Supply a square linear RGBA8 array matching `textureSide`. Each channel is neutr
 
 With `std.scene3d`, place the detail map in a separate layer of `config.materials` and set `config.details` to an array of entries like `browser.Object.{ layer: 0, source: 1, repeat: [6, 3], strength: 0.85 }`. Each base layer can have one detail source. The live camera samples detail on visible surfaces. Mirrors, reflection probes and traced stills use the base maps.
 
+## Turn a highlight with the grain
+
+A brushed dial can have a radial center and a circular rim on the same mesh. Start with a square, tileable image of the brush marks. Import `std.openpbr` and pass its RGBA8 bytes to `bakeGrain` once, before showing the scene.
+
+```kuda
+let tile = openpbr.bakeGrain(pixels, 1024, null)
+let brass = browser.Object.{ base_metalness: 0.92, specular_roughness: 0.36, specular_roughness_anisotropy: -0.68 }
+let finish = browser.Object.{ surface: tile, repeat: [1, 1], strength: 1 }
+scene.box(world, [0, 0, 0], [2, 2, 0.08], browser.Object.{ color: "#dba767", openPBR: brass, grain: finish })
+```
+
+The baker estimates the direction of fine ridges from local changes in RGB. A negative anisotropy spreads highlights across the ridges. A positive value spreads them along the ridges. The base and coat share the direction and keep their own anisotropy values. Flat colors, crossing strokes and collapsed UV charts give little or no directional highlight.
+
+For a raised stamp, put its height mask in alpha and pass `browser.Object.{ relief: 0.5 }` as the last argument. White stands half a texel above black. A negative height engraves the mark. Without `relief`, the baker ignores alpha. Relief changes the shading normal and leaves the silhouette and shadow mesh in place.
+
+The grain tiles in a scene share one square size, independent of `textureSide`. Reuse a tile object to share GPU memory. Each repeat defaults to 1 and can range from 0.001 to 65536. Strength scales the direction and relief from 0 to 1. It defaults to 1. Zero disables the map and restores the base material.
+
+To author a tile directly, encode the local ridge angle θ from +U toward +V. Store `128 + 127 × confidence × (cos(2θ), sin(2θ))` in red and green. The doubled angle lets opposite ends of one ridge agree when filtered. Blue and alpha hold `128 + 127 × (normal.x, normal.y)` along +U and +V. Round each channel to a byte. Keep the tile linear.
+
+For `std.scene3d`, pass one entry per mapped layer in `config.grains`, such as `browser.Object.{ layer: 0, surface: tile }`. Supply `config.materials` for relief and `config.openPBR` for directional highlights. The live camera and shutter sample the tiles. Mirror and probe captures and traced stills use the base maps.
+
 ## Give windows a sense of depth
 
 Show a room behind a pane as the camera moves along a building. Set `textureSide` to 64 on the scene and give the front of the building two 64 × 64 RGBA8 maps. In this example a dark frame surrounds a warm room.

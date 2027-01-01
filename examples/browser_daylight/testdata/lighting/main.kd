@@ -264,6 +264,173 @@ func poolSamples(device: browser.Value) {
 
 // One repeat of the detail has a dark and a light half. Its normal
 // and roughness lanes can also reproduce the corresponding base map.
+// Opposing red and green transitions, plus an unrelated alpha step.
+func grainTile(du: f64, dv: f64) -> browser.Value {
+    let pixels = browser.New(browser.Global().Uint8ClampedArray, 8 * 8 * 4)
+    for y in 0..8 {
+        for x in 0..8 {
+            let i = (y * 8 + x) * 4
+            let phase = (8 + x * du + y * dv) % 4
+            pixels[i] = 255 * (phase % 2)
+            if phase >= 2 {
+                pixels[i] = 255 - pixels[i]
+            }
+            pixels[i + 1] = 255 - pixels[i]
+            pixels[i + 2] = 96
+            if x >= 4 {
+                pixels[i + 3] = 255
+            }
+        }
+    }
+    return pixels
+}
+
+func grainChecks() -> browser.Value {
+    let env = browser.Global()
+    let cases = [[0, 0, 128, 128], [1, 0, 1, 128], [0, 1, 255, 128], [1, -1, 128, 255], [1, 1, 128, 1]]
+    for item in cases {
+        let source = grainTile(item[0], item[1])
+        let saved = source.slice()
+        let map = openpbr.bakeGrain(source, 8, null)
+        expect(map.constructor == env.Uint8Array && map.length == source.length, "Invalid grain map shape")
+        for i in 0..64 {
+            let j = 4 * i
+            expect(map[j] == item[2] && map[j + 1] == item[3], "Incorrect ridge direction")
+            expect(map[j + 2] == 128 && map[j + 3] == 128, "Implicit alpha or color relief")
+        }
+        for i in 0..saved.length {
+            expect(saved[i] == source[i], "Grain bake modified the source")
+        }
+    }
+    let tile = grainTile(0, 0)
+    let raised = openpbr.bakeGrain(tile, 8, browser.Object.{ relief: 2 })
+    let cut = openpbr.bakeGrain(tile, 8, browser.Object.{ relief: -2 })
+    // A two-texel step gives slopes of +1 and -1 at opposite edges.
+    expect(raised[14] == 38 && raised[15] == 128 && raised[2] == 218 && raised[6] == 128, "Incorrect wrapped U bevel")
+    expect(cut[14] == 218 && cut[2] == 38 && cut[12] == 128 && cut[13] == 128, "Engraving or alpha isolation failed")
+    for i in 0..64 {
+        if i >= 32 {
+            tile[4 * i + 3] = 255
+        } else {
+            tile[4 * i + 3] = 0
+        }
+    }
+    let vertical = openpbr.bakeGrain(tile, 8, browser.Object.{ relief: 2 })
+    expect(vertical[99] == 38 && vertical[98] == 128 && vertical[3] == 218, "Incorrect wrapped V bevel")
+    let cross = browser.New(env.Uint8Array, 256)
+    for k in 0..8 {
+        cross[(4 * 8 + k) * 4] = 255
+        cross[(k * 8 + 4) * 4] = 255
+    }
+    let ambiguous = openpbr.bakeGrain(cross, 8, browser.Object.{  })
+    expect(ambiguous[144] == 128 && ambiguous[145] == 128 && ambiguous[128] > 200, "Failed to separate crossing from a clear ridge")
+    let single = openpbr.bakeGrain(browser.New(env.Uint8Array, [22, 51, 91, 255]), 1, browser.Object.{ relief: 2 })
+    for code in single {
+        expect(code == 128, "A single texel must stay flat")
+    }
+    let invalid = [[null, 8, null], [[], 8, null], [browser.New(env.Int8Array, 256), 8, null], [cross, 0, null], [cross, 7, null], [cross, 8.5, null], [cross, env.NaN, null], [cross, 8, true], [cross, 8, []], [cross, 8, browser.Object.{ strength: 1 }], [cross, 8, browser.Object.{ relief: env.NaN }], [cross, 8, browser.Object.{ relief: env.Infinity }], [cross, 8, browser.Object.{ relief: "1" }]]
+    for args in invalid {
+        let rejected = browser.Try(|unused: browser.Value| {
+            openpbr.bakeGrain(args[0], args[1], args[2])
+            return false
+        }, |error: browser.Value| true)
+        expect(rejected, "Accepted an invalid grain tile or option")
+    }
+    return browser.Object.{ orientations: cases.length, relief: [raised[14], cut[14], vertical[99]], rejected: invalid.length }
+}
+
+// A single draw has two brush directions. Far away, the same patches
+// share a footprint and should return the isotropic reference.
+func grainLight(device: browser.Value) {
+    let env = browser.Global()
+    let s = fixture(device)
+    let c = s.config
+    let v = c.meshes[0].vertices
+    v[14] = 1
+    v[22] = 1
+    v[23] = 1
+    v[31] = 1
+    let tile = browser.New(env.Uint8Array, 4 * 512 * 512)
+    for i in 0..(512 * 512) {
+        tile.set([if i % 512 < 256 {
+            255
+        } else {
+            1
+        }, 128, 128, 128], 4 * i)
+    }
+    let grain = browser.Object.{ layer: 0, surface: tile }
+    let bad = [true, [1], [grain, grain]]
+    for kv in [["layer", 1], ["surface", browser.New(env.Uint8Array, 12)], ["surface", browser.New(env.Float32Array, 16)], ["surface", browser.New(env.Uint8Array, 0)], ["repeat", [0, 1]], ["repeat", [1, env.NaN]], ["strength", -1], ["surface", browser.Object.{ constructor: env.Uint8Array, byteLength: 4 }]] {
+        let item = env.Object.assign(browser.Object.{  }, grain)
+        item[kv[0]] = kv[1]
+        bad.push([item])
+    }
+    for entries in bad {
+        c.grains = entries
+        let rejected = browser.Try(|unused: browser.Value| {
+            scene3d.destroyScene3D(open(s))
+            return false
+        }, |err: browser.Value| true)
+        expect(rejected, "Invalid grain map accepted")
+    }
+    let finish = browser.Object.{ specular_roughness: 0.36, base_metalness: 1, specular_roughness_anisotropy: 0.83 }
+    c.openPBR = [finish]
+    c.grains = [grain]
+    c.environment.map.pixels.fill(0)
+    s.frame.set([0, 0, 1, 0.54], 48)
+    let near = browser.Await(drawOnce(s))
+    grain.repeat = [256, 256]
+    let far = browser.Await(drawOnce(s))
+    grain.strength = 0
+    let bare = browser.Await(drawOnce(s))
+    finish.specular_roughness_anisotropy = 0
+    let even = browser.Await(drawOnce(s))
+    grain.strength = 1
+    grain.repeat = [1, 1]
+    finish.specular_roughness_anisotropy = 0.83
+    for i in 0..4 {
+        v[8 * i + 6] = 0
+        v[8 * i + 7] = 0
+    }
+    let point = browser.Await(drawOnce(s))
+    let result = []
+    for x in [56, 88, 104, 116, 139, 151, 167, 199] {
+        let k = 4 * x
+        expect(env.Math.abs(far[k] - even[k]) <= 2 && env.Math.abs(point[k] - even[k]) <= 2, "Unresolved or degenerate grain kept an arbitrary axis")
+        if x < 128 {
+            expect(env.Math.abs(near[k] - bare[k]) <= 2, "Horizontal grain moved the reference lobe")
+        }
+        result.push([x, near[k], far[k], even[k]])
+    }
+    expect(near[224] > near[796] + 100 && bare[796] > near[796] + 100, "Surface orientation did not change the lobe")
+    // Tip the normal toward the key. Mirroring U must turn it away.
+    c.openPBR = null
+    c.materials.set([128, 128, 180, 0])
+    s.frame.set([0.8, 0, 0.6, 1], 48)
+    grain.surface = browser.New(env.Uint8Array, [128, 128, 204, 128])
+    let relief = []
+    for flip in [0, 1] {
+        for i in 0..4 {
+            v[8 * i + 6] = if i == 1 || i == 2 {
+                1 - flip
+            } else {
+                flip
+            }
+            v[8 * i + 7] = if i >= 2 {
+                1
+            } else {
+                0
+            }
+        }
+        let row = browser.Await(drawOnce(s))
+        relief.push(row[512])
+    }
+    expect(relief[0] > relief[1] + 100, "Embossing did not turn with a mirrored UV chart")
+    result.push(relief)
+    s.image.destroy()
+    return result
+}
+
 func surfaceDetail(device: browser.Value) {
     let env = browser.Global()
     let s = fixture(device)
@@ -350,14 +517,17 @@ func sharedDetail(device: browser.Value) {
     let world = scene.create(browser.Object.{ device: device, canvas: canvas, textureSide: 8, shadows: false, controls: false })
     let map = browser.New(env.Uint8Array, 256)
     map.fill(128)
-    let first = browser.Object.{ detail: browser.Object.{ surface: map, repeat: [10, 7] } }
-    let other = browser.Object.{ detail: browser.Object.{ surface: map, strength: 0.42 }, openPBR: browser.Object.{ coat_weight: 0.4 } }
+    let grain = browser.Object.{ surface: openpbr.bakeGrain(grainTile(1, -1), 8, null) }
+    let first = browser.Object.{ detail: browser.Object.{ surface: map, repeat: [10, 7] }, grain: grain }
+    let other = browser.Object.{ detail: browser.Object.{ surface: map, strength: 0.42 }, grain: grain, openPBR: browser.Object.{ coat_weight: 0.4, coat_roughness_anisotropy: 0.7 } }
     scene.box(world, [-2, 0, 0], 1, first)
     scene.box(world, [0, 0, 0], 1, other)
     scene.box(world, [2, 0, 0], 1, first)
     let ready = browser.Await(scene.show(world))
     expect(ready && world.config.layers == 3, "Expected two base layers and one detail layer")
     let maps = world.config.details
+    let grains = world.renderer.grains
+    expect(grains.length == 2 && grains[0][3] == grains[1][3], "Repeated a shared grain tile")
     expect(maps.length == 2 && maps[0].layer != maps[1].layer && maps[0].source == maps[1].source, "Repeated a shared detail source")
     expect(maps[0].repeat[1] == 7 && maps[1].strength == 0.42 && world.config.openPBR.length == 3, "Lost the material settings")
     scene.destroy(world)
@@ -999,6 +1169,21 @@ func brushed(device: browser.Value) {
             let green = row[513]
             results.push([red, green])
             expect((green - red) * an > 2, "Reflection did not follow the grain")
+            if an < 0 {
+                let vertices = s.config.meshes[0].vertices
+                vertices[14] = 1
+                vertices[22] = 1
+                vertices[23] = 1
+                vertices[31] = 1
+                s.config.grains = [browser.Object.{ layer: 0, surface: openpbr.bakeGrain(grainTile(1, 0), 8, null) }]
+                let swapped = browser.Await(drawOnce(s))
+                expect(swapped[513] > swapped[512] + 2, "Environment reflection ignored a vertical grain map")
+                s.config.grains = null
+                vertices[14] = 0
+                vertices[22] = 0
+                vertices[23] = 0
+                vertices[31] = 0
+            }
             for j in 1..16 {
                 let k = 512 + j * 24
                 expect(row[k] <= row[k - 24] + 2, "Split specular highlight")
@@ -1887,6 +2072,8 @@ func run() {
     report.bounce = browser.Await(bounceCheck(device))
     report.slideRight = browser.Await(slideCard(device, 1))
     report.slideLeft = browser.Await(slideCard(device, -1))
+    report.grainBake = grainChecks()
+    report.grainLight = browser.Await(grainLight(device))
     report.detail = browser.Await(surfaceDetail(device))
     report.sharedDetail = browser.Await(sharedDetail(device))
     report.pool = browser.Await(poolSamples(device))
