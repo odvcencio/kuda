@@ -225,6 +225,8 @@ g.clusters = browser.Await(scene.clusterMeshAsync(g, budget, "./cluster.mjs"))
 
 The worker gets a copy and transfers its result back. Set `budget.signal` to an `AbortSignal` to cancel a build. Keep the input arrays unchanged until the promise settles. Treat a completed hierarchy and its arrays as immutable while in use. The renderer keeps the whole hierarchy in CPU memory for later uploads. It does not fetch parts of the mesh from a server.
 
+Terrain pages with the same grid pattern share one immutable index array. When you transfer a tree from your own worker, pass `scene.clusterBuffers(tree)` as the transfer list. It returns each backing buffer once, including the overview. The built-in `scene.clusterWorker` already does this. Transferring the buffers detaches them on the sending side.
+
 ### Stream a height map
 
 For a regular landscape, use `scene.terrain`. Here a sample is one meter from its neighbors. The 257 × 257 samples cover a square 256 meters across, centered at the origin.
@@ -263,7 +265,7 @@ Read `world.geometryPages` after `scene.show`, or `renderer.geometryPages` with 
 | `samples` | Completed batches of GPU feedback |
 | `bytes` | Bytes reserved for GPU vertices and indices, including any terrain overviews |
 | `overviewBytes` | Portion of `bytes` reserved for fixed terrain overviews |
-| `sourceBytes`, `hostBytes` | Bytes in the original mesh arrays and in the extra hierarchy arrays, respectively |
+| `sourceBytes`, `hostBytes` | Bytes in the original mesh arrays and in the extra hierarchy arrays. The hierarchy counts each shared typed array once |
 
 These byte counts exclude metadata and draw buffers. Compare `bytes` with `sourceBytes` before choosing a cache size. A small mesh can cost more to page than to keep whole. If feedback fails, `failed` becomes true and rendering continues with the current pages.
 

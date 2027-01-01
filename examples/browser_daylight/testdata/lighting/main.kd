@@ -5964,6 +5964,21 @@ func terrainOverview(device: browser.Value) {
     let r = open(s)
     let bytes = fixed.vertices.byteLength + fixed.indices.byteLength
     expect(r.geometryPages.overviewBytes == bytes && r.geometryPages.bytes > bytes && r.geometryPages.hostBytes > bytes, "Missing terrain overview storage")
+    var host = 0
+    for buffer in scene.clusterBuffers(tree) {
+        host += buffer.byteLength
+    }
+    expect(host == r.geometryPages.hostBytes, "Counted a shared pattern more than once")
+    let pages = r.paging.sets[0]
+    let offsets = browser.New(env.Map)
+    var next = fixed.indices.length + root.indices.length
+    for node in tree.nodes {
+        if node != root && !offsets.has(node.indices) {
+            offsets.set(node.indices, next)
+            next += node.indices.length
+        }
+    }
+    expect(pages.indexLayout.fixed && pages.indices.size == next * 4, "Duplicated terrain indices in the GPU cache")
     for i in 0..6 {
         scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
         browser.Await(r.paging.pending)
@@ -5980,12 +5995,43 @@ func terrainOverview(device: browser.Value) {
         }
         for j in 1..tree.pages {
             if a[5 * j + 1] > 0 {
-                expect(a[5 * j + 2] >= fixed.indices.length + root.indices.length && a[5 * j + 3] >= (fixed.vertices.length + root.vertices.length) / 8, "Camera page overlapped pinned geometry")
+                let node = tree.nodes[pages.node[j]]
+                expect(a[5 * j + 2] == offsets.get(node.indices) && a[5 * j] == node.indices.length, "Camera page used another pattern")
+                expect(a[5 * j + 3] >= (fixed.vertices.length + root.vertices.length) / 8, "Camera page overlapped pinned geometry")
             }
         }
     }
     expect(r.geometryPages.uploads > 1 && !r.geometryPages.failed, "Terrain did not refine")
+    let wanted = browser.Await(targetBytes(device, s.image))
+    let size = r.geometryPages.bytes
     scene3d.destroyScene3D(r)
+    // At three pages, keeping all patterns would cost more than two
+    // interchangeable slots. The root and overview must stay pinned.
+    tree.pages = 3
+    let small = open(s)
+    let slots = small.paging.sets[0]
+    expect(!slots.indexLayout.fixed && slots.indices.size < next * 4, "Small cache retained every index pattern")
+    for i in 0..3 {
+        scene3d.renderScene3D(small, s.frame, s.poses, s.lights)
+        browser.Await(small.paging.pending)
+    }
+    expect(small.geometryPages.resident == 3 && !small.geometryPages.failed, "Small cache did not refine")
+    scene3d.destroyScene3D(small)
+    // Distinct copies force the original independent slots. Render
+    // the same six frames to compare the actual submitted triangles.
+    tree.pages = 15
+    for node in tree.nodes {
+        node.indices = node.indices.slice()
+    }
+    let separate = open(s)
+    expect(!separate.paging.sets[0].indexLayout.fixed && separate.geometryPages.bytes > size && separate.geometryPages.hostBytes > host, "Missing separate index storage")
+    for i in 0..6 {
+        scene3d.renderScene3D(separate, s.frame, s.poses, s.lights)
+        browser.Await(separate.paging.pending)
+    }
+    let actual = browser.Await(targetBytes(device, s.image))
+    expect(actual.every(|byte: f64, at: f64| byte == wanted[at]), "Shared terrain patterns changed the rendered image")
+    scene3d.destroyScene3D(separate)
     s.image.destroy()
 }
 
