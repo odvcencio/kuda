@@ -131,6 +131,11 @@ func emitLeaf(t: browser.Value, start: f64, end: f64) {
             tri[k + j] = p[a + j]
             tri[k + j + 4] = p[b + j] - p[a + j]
             tri[k + j + 8] = p[c + j] - p[a + j]
+        }
+        if !attr {
+            continue
+        }
+        for j in 0..3 {
             attr[d + j] = p[a + j + 3]
             attr[d + j + 4] = p[b + j + 3]
             attr[d + j + 8] = p[c + j + 3]
@@ -280,6 +285,179 @@ func tree(t: browser.Value, start: f64, end: f64, depth: f64) -> f64 {
     return node
 }
 
+// Build the same binned hierarchy for stills and visibility. An unshaded
+// occluder needs positions and edges only, with no material or UV buffer.
+func newTree(total: f64, count: f64, materials: f64) -> browser.Value {
+    let env = browser.Global()
+    let t = browser.Object.{ n: 0, nodes: 0, offset: 0, depth: 0 }
+    t.vertices = browser.New(env.Float32Array, total)
+    t.order = browser.New(env.Uint32Array, count)
+    t.index = browser.New(env.Uint32Array, count * 5)
+    t.bounds = browser.New(env.Float32Array, count * 6)
+    t.box = browser.New(env.Float64Array, 6)
+    t.center = browser.New(env.Float64Array, 6)
+    t.scratch = browser.New(env.Float64Array, 6)
+    t.bins = browser.New(env.Float64Array, 64)
+    t.bvh = browser.New(env.Float32Array, count * 16)
+    t.refs = browser.New(env.Uint32Array, t.bvh.buffer)
+    t.tris = browser.New(env.Float32Array, count * 12)
+    t.triIDs = browser.New(env.Uint32Array, t.tris.buffer)
+    if materials > 0 {
+        t.attrs = browser.New(env.Float32Array, count * 16)
+        t.mats = browser.New(env.Float32Array, materials * 20)
+    }
+    return t
+}
+
+func checkMesh(geo: browser.Value) {
+    let env = browser.Global()
+    let v = geo.vertices
+    let idx = geo.indices
+    check(v.constructor == env.Float32Array && v.length % 8 == 0 && v.every(env.Number.isFinite), "Expected position, normal and texture coordinates")
+    check((idx.constructor == env.Uint32Array || idx.constructor == env.Uint16Array) && idx.length % 3 == 0 && idx.length > 0 && idx.every(|k: f64| k < v.length / 8), "Expected valid triangle indices")
+}
+
+func visibilityShader() -> str {
+    var code = kernel.source()
+    code += "\n"
+    code += "// One workgroup per receiver. Use the same low-discrepancy disk for\n"
+    code += "// neighboring vertices so a UV seam cannot split a continuous surface.\n"
+    code += "struct Receiver \x7b p:vec4f, n:vec4f }\n"
+    code += "@group(0) @binding(7) var<storage,read> receivers:array<Receiver>;\n"
+    code += "var<workgroup> visible:array<vec4f,64>;\n"
+    code += "@compute @workgroup_size(64)\n"
+    code += "fn bakeSky(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32) \x7b\n"
+    code += "    let r=receivers[group.x];\n"
+    code += "    let n=normalize(r.n.xyz);\n"
+    code += "    let count=scene_meta.spp;\n"
+    code += "    var sum=vec4f(0.);\n"
+    code += "    for(var i=lane;i<count;i+=64u) \x7b\n"
+    code += "        let xi=f32(i)+0.5;\n"
+    code += "        let w=sample_cosine(n,xi/f32(count),fract(xi*0.618033989));\n"
+    code += "        let h=intersect_bvh(r.p.xyz,w,0.,32.,true);\n"
+    code += "        if(h.truncated) \x7b sum.w= -2.*f32(count); break; }\n"
+    code += "        if(!h.hit) \x7b sum+=vec4f(w,1.); }\n"
+    code += "    }\n"
+    code += "    visible[lane]=sum;\n"
+    code += "    for(var stride=32u;stride>0u;stride>>=1u) \x7b\n"
+    code += "        workgroupBarrier();\n"
+    code += "        if(lane<stride) \x7b visible[lane]+=visible[lane+stride]; }\n"
+    code += "    }\n"
+    code += "    if(lane==0u) \x7b\n"
+    code += "        let v=visible[0];\n"
+    code += "        let bent=normalize(select(n,v.xyz,v.w>0.));\n"
+    code += "        accum_rgba[group.x]=vec4f(bent,v.w/f32(count));\n"
+    code += "    }\n"
+    code += "}\n"
+    return code
+}
+
+// Work in a common radius so the triangle determinant tolerance in the
+// shared intersection kernel has the same meaning across model units.
+func visibilityPoints(src: browser.Value, origin: browser.Value, scale: f64, lift: f64) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let out = browser.New(env.Float32Array, src.length)
+    for i in 0..(src.length / 8) {
+        let a = 8 * i
+        let length = m.hypot(src[a + 3], src[a + 4], src[a + 5])
+        check(length > 0, "Expected a nonzero receiver normal")
+        for j in 0..3 {
+            let normal = src[a + j + 3] / length
+            out[a + j] = (src[a + j] - origin[j]) * scale + normal * lift
+            out[a + 4 + j] = normal
+        }
+    }
+    check(out.every(|x: f64| m.abs(x) <= 1000000000), "Receiver extent is too large for this radius")
+    return out
+}
+
+func visibilityPass(t: browser.Value, mesh: browser.Value, o: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let d = t.device
+    let u = env.GPUBufferUsage
+    let radius = number(o.radius, 0.000000001, 1000000000)
+    let bias = number(o.bias ?? radius * 0.001, radius * 0.000001, radius * 0.1)
+    let samples = integer(o.samples ?? 64, 1, 1024)
+    let v = mesh.vertices
+    let src = o.points ?? v
+    let count = mesh.indices.length / 3
+    integer(count, 1, 524288)
+    integer(v.length / 8, 1, 1048576)
+    let n = integer(src.length / 8, 1, 1048576)
+    checkMesh(mesh)
+    check(src.constructor == env.Float32Array && src.every(env.Number.isFinite), "Expected finite visibility receivers")
+    let scale = 32 / radius
+    let points = visibilityPoints(src, v, scale, bias * scale)
+    let h = newTree(v.length, count, 0)
+    for i in 0..(v.length / 8) {
+        for j in 0..3 {
+            h.vertices[8 * i + j] = (v[8 * i + j] - v[j]) * scale
+        }
+    }
+    // Bound squared cross products as well as coordinates in f32.
+    check(h.vertices.every(|x: f64| m.abs(x) <= 1000000000), "Occluder extent is too large for this radius")
+    stage(h, mesh, 0, 0)
+    tree(h, 0, count, 0)
+    let header = browser.New(env.Uint32Array, 32)
+    header[16] = samples
+    header[20] = h.nodes
+    header[21] = count
+    let meta = upload(t, header, u.UNIFORM)
+    let boxes = upload(t, h.bvh.subarray(0, h.nodes * 8), u.STORAGE)
+    let triangles = upload(t, h.tris, u.STORAGE)
+    let input = upload(t, points, u.STORAGE)
+    let output = allocate(t, n * 16, u.STORAGE + u.COPY_SRC, false)
+    let read = allocate(t, n * 16, u.COPY_DST + u.MAP_READ, false)
+    let module = d.createShaderModule(browser.Object.{ code: visibilityShader() })
+    let pipe = browser.Await(d.createComputePipelineAsync(browser.Object.{ layout: "auto", compute: browser.Object.{ module: module, entryPoint: "bakeSky" } }))
+    // Slice both bindings on 256-byte boundaries. Limit outstanding
+    // work to about a million rays, then read all receivers in one map.
+    let batch = 16 * m.min(1024, m.floor(65536 / samples))
+    var first = 0
+    while first < n {
+        let size = m.min(batch, n - first)
+        let dst = browser.Object.{ buffer: output, offset: 16 * first, size: 16 * size }
+        let source = browser.Object.{ buffer: input, offset: 32 * first, size: 32 * size }
+        let entries = [binding(0, meta), binding(1, boxes), binding(2, triangles), browser.Object.{ binding: 6, resource: dst }, browser.Object.{ binding: 7, resource: source }]
+        let group = d.createBindGroup(browser.Object.{ layout: pipe.getBindGroupLayout(0), entries: entries })
+        let cmd = d.createCommandEncoder()
+        let pass = cmd.beginComputePass()
+        pass.setPipeline(pipe)
+        pass.setBindGroup(0, group)
+        pass.dispatchWorkgroups(size)
+        pass.end()
+        first += size
+        if first == n {
+            cmd.copyBufferToBuffer(output, 0, read, 0, n * 16)
+        }
+        d.queue.submit([cmd.finish()])
+        browser.Await(d.queue.onSubmittedWorkDone())
+    }
+    browser.Await(read.mapAsync(env.GPUMapMode.READ))
+    let data = browser.New(env.Float32Array, read.getMappedRange()).slice()
+    read.unmap()
+    for i in 0..n {
+        let p = i * 4
+        let r = m.hypot(data[p], data[p + 1], data[p + 2])
+        check(m.abs(r - 1) < 0.001 && data[p + 3] >= 0 && data[p + 3] <= 1, "Incomplete visibility trace")
+    }
+    return data
+}
+
+// Sample ambient visibility once in the mesh's local space. Each result
+// is a bent normal and the visible fraction of the cosine-weighted hemisphere.
+@export("bakeVisibility")
+func bakeVisibility(device: browser.Value, mesh: browser.Value, options: browser.Value) -> browser.Value {
+    let t = browser.Object.{ device: device, buffers: [] }
+    return visibilityPass(t, mesh, options).finally(|| {
+        for b in t.buffers {
+            b.destroy()
+        }
+    })
+}
+
 // All arrays describe a single world-space snapshot of the raster scene.
 // choose(mesh, row, joint, model) can exclude an instance with false or
 // select its low-detail geometry with "low". The model array is borrowed.
@@ -311,10 +489,7 @@ func packScene(config: browser.Value, poses: browser.Value, options: browser.Val
         }
         for geo in [shape, item.lod] {
             if geo {
-                let v = geo.vertices
-                let idx = geo.indices
-                check(v.constructor == env.Float32Array && v.length % 8 == 0 && v.every(env.Number.isFinite), "Expected position, normal and texture coordinates")
-                check((idx.constructor == env.Uint32Array || idx.constructor == env.Uint16Array) && idx.length % 3 == 0 && idx.length > 0 && idx.every(|k: f64| k < v.length / 8), "Expected valid triangle indices")
+                checkMesh(geo)
             }
         }
         for i in 0..(rows.length / 20) {
@@ -344,21 +519,7 @@ func packScene(config: browser.Value, poses: browser.Value, options: browser.Val
         }
     }
     check(count > 0, "No triangles to trace")
-    let t = browser.Object.{ n: 0, nodes: 0, offset: 0, depth: 0 }
-    t.vertices = browser.New(env.Float32Array, total)
-    t.order = browser.New(env.Uint32Array, count)
-    t.index = browser.New(env.Uint32Array, count * 5)
-    t.bounds = browser.New(env.Float32Array, count * 6)
-    t.box = browser.New(env.Float64Array, 6)
-    t.center = browser.New(env.Float64Array, 6)
-    t.scratch = browser.New(env.Float64Array, 6)
-    t.bins = browser.New(env.Float64Array, 64)
-    t.bvh = browser.New(env.Float32Array, count * 16)
-    t.refs = browser.New(env.Uint32Array, t.bvh.buffer)
-    t.tris = browser.New(env.Float32Array, count * 12)
-    t.triIDs = browser.New(env.Uint32Array, t.tris.buffer)
-    t.attrs = browser.New(env.Float32Array, count * 16)
-    t.mats = browser.New(env.Float32Array, instances.length * 20)
+    let t = newTree(total, count, instances.length)
     for i in 0..instances.length {
         let item = instances[i]
         let mat = item.material

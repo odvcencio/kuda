@@ -2322,6 +2322,79 @@ func mirrorAir(device: browser.Value) {
     return [wall[512], empty[512], wall[513]]
 }
 
+// A disk one radius across, half a radius above the receiver, covers
+// R²/(R²+h²) = 4/5 of a cosine hemisphere. Cutting the disk along X
+// should halve the occlusion and bend the result away from the rim.
+func skyDisk(scale: f64, half: bool) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let v = [0, 0, 0.5 * scale, 0, 0, 1, 0, 0]
+    let idx = []
+    let count = if half {
+        64
+    } else {
+        128
+    }
+    for i in 0..count + 1 {
+        let a = (i - 32) * m.PI / 64
+        v.push(scale * m.cos(a), scale * m.sin(a), 0.5 * scale, 0, 0, 1, 0, 0)
+        if i > 0 {
+            idx.push(0, i, i + 1)
+        }
+    }
+    return browser.Object.{ vertices: browser.New(env.Float32Array, v), indices: browser.New(env.Uint32Array, idx) }
+}
+
+func skyBake(device: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let pts = browser.New(env.Float32Array, [0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0])
+    let o = browser.Object.{ radius: 2, bias: 0.00002, samples: 1024, points: pts }
+    let mesh = skyDisk(1, false)
+    let data = browser.Await(render.bakeVisibility(device, mesh, o))
+    expect(data.length == 12 && m.abs(data[3] - 0.2) < 0.003 && data[2] > 0.999 && data[7] == 1 && data[6] < -0.999, "Disk visibility or back face")
+    for i in 0..4 {
+        expect(data[i] == data[8 + i], "Visibility changed across a UV seam")
+    }
+    let edge = browser.Await(render.bakeVisibility(device, skyDisk(1, true), o))
+    expect(m.abs(edge[3] - 0.6) < 0.003 && edge[0] < -0.3 && m.abs(edge[1]) < 0.01 && edge[2] > 0.8, "One-sided occluder")
+    let tiny = browser.Await(render.bakeVisibility(device, skyDisk(0.0001, false), browser.Object.{ radius: 0.0002, bias: 0.000000002, samples: 1024, points: pts }))
+    expect(m.abs(tiny[3] - data[3]) < 0.002, "Visibility changed with model units")
+    let short = browser.Await(render.bakeVisibility(device, mesh, browser.Object.{ radius: 0.25, points: pts }))
+    expect(short[3] == 1, "Occlusion beyond radius")
+    let flat = panel(0, 0, 1, 0)
+    let self = browser.Await(render.bakeVisibility(device, flat, browser.Object.{ radius: 1 }))
+    expect(self.length == 16 && self[3] == 1 && self[15] == 1, "Open surface shadowed itself")
+    // One more probe than a full batch. Only the last point can see
+    // over the plane. The others use the fully enclosed normal fallback.
+    let many = browser.New(env.Float32Array, 16385 * 8)
+    for i in 0..16385 {
+        many[i * 8 + 2] = -0.01
+        many[i * 8 + 5] = if i == 16384 {
+            -1
+        } else {
+            1
+        }
+    }
+    let full = browser.Await(render.bakeVisibility(device, flat, browser.Object.{ radius: 0.5, samples: 5, points: many }))
+    expect(full[2] == 1 && full[3] == 0 && full[65535] == 0 && full[65539] == 1, "Visibility batch boundary")
+    let bad = [browser.Object.{ radius: 0.000000001 }, browser.Object.{ radius: 0 }, browser.Object.{ radius: env.Infinity }, browser.Object.{ radius: 1, bias: 2 }, browser.Object.{ radius: 1, samples: 1.5 }, browser.Object.{ radius: 1, samples: 1025 }, browser.Object.{ radius: 1, points: browser.New(env.Float32Array, 8) }, browser.Object.{ radius: 1, points: pts.subarray(0, 7) }]
+    for invalid in bad {
+        let failed = browser.Await(browser.TryAsync(|unused: browser.Value| {
+            browser.Await(render.bakeVisibility(device, mesh, invalid))
+            return false
+        }, |error: browser.Value| true))
+        expect(failed, "Invalid visibility request accepted")
+    }
+    mesh.indices[0] = mesh.vertices.length / 8
+    let invalidIndex = browser.Await(browser.TryAsync(|unused: browser.Value| {
+        browser.Await(render.bakeVisibility(device, mesh, o))
+        return false
+    }, |error: browser.Value| true))
+    expect(invalidIndex && pts[5] == 2 && pts[2] == 0, "Triangle range or receiver mutation")
+    return browser.Object.{ disk: data[3], rim: edge[3], bent: edge[0], rejected: bad.length + 1 }
+}
+
 func run() {
     let env = browser.Global()
     let adapter = browser.Await(env.navigator.gpu.requestAdapter())
@@ -2329,6 +2402,7 @@ func run() {
     let s = fixture(device)
     device.pushErrorScope("validation")
     let report = browser.Object.{ rejected: validInput(s) }
+    report.skyBake = browser.Await(skyBake(device))
     report.mirrorAir = browser.Await(mirrorAir(device))
     report.height = browser.Await(heightSamples(device))
     report.overlay = browser.Await(overlays(device))

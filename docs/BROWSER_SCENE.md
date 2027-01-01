@@ -503,6 +503,23 @@ Choose 2 to 256 samples. The first exposure reserves 12 bytes per pixel for thre
 
 With `std.scene3d`, call `scene3d.exposeScene3D(renderer, samples, drawSample)` on an idle HDR renderer. The callback receives a zero-based index. Submit exactly one `scene3d.renderScene3D` call from each callback before it returns.
 
+## Bake ambient visibility on a rigid assembly
+
+Use `std.render` to shade tight spaces around bolts and overlapping panels. Trace once while loading the mesh. Keep moving parts out of the fixed assembly so they leave no shadow behind.
+
+```kuda
+let options = browser.Object.{ radius: 0.12, samples: 128 }
+let sky = browser.Await(render.bakeVisibility(device, housing, options))
+let bent = sky.subarray(4 * vertex, 4 * vertex + 3)
+let visibility = sky[4 * vertex + 3]
+```
+
+Pass a WebGPU device and a mesh with `vertices` and `indices`. Each vertex holds position XYZ, normal XYZ and UV in a `Float32Array`. Indices are 16-bit or 32-bit unsigned triangle triples. To shade a lighter mesh from a detailed one, set `options.points` to the lighter mesh's vertex array. Both arrays must share a coordinate system. The bake uses raw positions, ignores instance transforms and treats both sides of every triangle as opaque.
+
+Each output record in the returned `Float32Array` contains a unit vector pointing toward open space and the visible fraction of the cosine-weighted hemisphere, from 0 to 1. A fully enclosed point keeps its surface normal. A custom shader can sample the sky along the bent normal and multiply the incoming ambient light by visibility. The bake leaves the mesh and its materials unchanged.
+
+Set `radius` in mesh units. Rays stop at that distance. The default `bias` moves each origin outward along its normal by 0.001 times the radius to avoid self-shadowing. Choose a smaller bias when nearby layers are closer than this distance. Use a radius between 10⁻⁹ and 10⁹ and a bias between one millionth and one tenth of the radius. For numerical stability, keep each coordinate within 31,250,000 radii of the first mesh vertex. Use 1 to 1,024 samples per point, with 64 by default. The browser accepts up to 524,288 triangles and 1,048,576 vertices or sample points per call.
+
 ## Trace a still
 
 Import `std.render` in the same browser module. After the first draw, call `render.capture(world, browser.Object.{ samples: 64, bounces: 3 })` to trace the current pose into the canvas. Wait for the returned promise before starting another capture or destroying the scene. Pause animation and camera input during capture so live frames do not overwrite the still. For a [dynamic mesh](WEB_AND_GFX3D.md#draw-opaque-scene3d-meshes-with-gpu-culling), the tracer reads the vertices, pose and lights from the same GPU snapshot. This leaves the original mesh data untouched.
