@@ -1424,6 +1424,10 @@ func project(s: browser.Value, enc: browser.Value, kind: str) {
 @export("renderScene3D")
 func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value, lights: browser.Value) {
     let env = browser.Global()
+    if s.exposing {
+        require(s.sensor.drawn == s.sensor.data[0], "duplicate exposure sample")
+        s.sensor.drawn = -1
+    }
     require(!s.closed && frame.constructor == env.Float32Array && frame.length == 68 && poses.constructor == env.Float32Array && poses.length == 16 * s.joints, "invalid scene frame")
     require(lights.constructor == env.Float32Array && lights.length % 8 == 0 && lights.length <= 8 * s.maxLights && frame[61] > 0, "invalid lights or depth interval")
     if s.caustics {
@@ -1499,7 +1503,9 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
     if s.temporal {
         resolveTemporal(s, enc)
     }
-    if s.hdr {
+    if s.exposing {
+        recordExposure(s, enc, frame.subarray(16, 32))
+    } else if s.hdr {
         renderFilm(s.film, enc, s.context.getCurrentTexture().createView(), frame.subarray(16, 32))
     } else if s.post {
         fullscreen(enc, "bloom", s.post.first, s.post.read, s.post.glow)
@@ -1512,6 +1518,9 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
     if s.spots {
         // Keep the submitted angles even if the next edit fails validation.
         s.spots.submitted.set(s.spots.data)
+    }
+    if s.exposing {
+        s.sensor.drawn = s.sensor.data[0] + 1
     }
     s.drawn = true
 }
@@ -2761,8 +2770,18 @@ func beginTemporal(s: browser.Value, frame: browser.Value) {
     if h.valid {
         v[32] = h.jitter[2 * h.phase]
         v[33] = h.jitter[2 * h.phase + 1]
-        v[34] = h.weight
-        v[35] = h.shutter
+        // The shutter already samples motion. Use fresh radiance on
+        // every draw while keeping the previous depth for reflections.
+        v[34] = if s.exposing {
+            -1
+        } else {
+            h.weight
+        }
+        v[35] = if s.exposing {
+            0
+        } else {
+            h.shutter
+        }
         h.phase = (h.phase + 1) % 8
     } else {
         // Start each shot with a centered, unblurred sample.
@@ -2779,6 +2798,7 @@ func resolveTemporal(s: browser.Value, enc: browser.Value) {
         enc.copyBufferToBuffer(s.world, 0, h.previous, 0, s.world.size)
     }
     fullscreen(enc, "temporal", h.resolve, h.groups[i], h.frames[i])
+    s.film.slot = i
     s.film.read = h.reads[i]
     s.film.combine = h.combines[i]
     if h.contacts {
@@ -2794,7 +2814,7 @@ func resolveTemporal(s: browser.Value, enc: browser.Value) {
 @export("refineScene3D")
 func refineScene3D(s: browser.Value) -> bool {
     let h = s.temporal
-    if s.closed || !h || !h.settle || !h.valid || s.tracing || s.beforeCull || s.afterOpaque || h.refined >= 9 {
+    if s.closed || s.exposing || !h || !h.settle || !h.valid || s.tracing || s.beforeCull || s.afterOpaque || h.refined >= 9 {
         return false
     }
     let v = h.values
@@ -3493,7 +3513,10 @@ func createFilm(config: browser.Value) -> browser.Value {
     s.glow = texture(s, small, "rgba16float", usage).createView()
     let history = config.temporal
     let contacts = f[19] > 0 && f[7] > 0
-    let module = d.createShaderModule(browser.Object.{ code: filmShader(!(!history), contacts, scatter, !(!s.lut), tinted) })
+    s.source = filmShader(!(!history), contacts, scatter, !(!s.lut), tinted)
+    s.inputs = []
+    s.slot = 0
+    let module = d.createShaderModule(browser.Object.{ code: s.source })
     s.reduce = quadPipe(d, module, "reduce", "rgba16float")
     s.bloom = quadPipe(d, module, "highlights", "rgba16float")
     s.compose = quadPipe(d, module, "finish", config.format)
@@ -3562,6 +3585,7 @@ func createFilm(config: browser.Value) -> browser.Value {
         if s.lut {
             inputs.push(entry(10, s.lut), entry(11, filmSampler))
         }
+        s.inputs.push(inputs)
         s.combine = bind(s, s.compose, inputs)
         if history {
             history.reads.push(s.read)
@@ -3569,6 +3593,111 @@ func createFilm(config: browser.Value) -> browser.Value {
         }
     }
     return s
+}
+
+// Keep one full precision RGB sum regardless of exposure length. The
+// existing frame, light bins and depth targets are reused for every pose.
+// Compile the two extra entry points only on the first explicit exposure.
+func exposurePipelines(s: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let f = s.film
+    let d = s.device
+    let u = env.GPUBufferUsage
+    let size = 12 * s.width * s.height
+    require(size <= d.limits.maxBufferSize && size <= d.limits.maxStorageBufferBindingSize, "exposure exceeds the storage buffer limit")
+    let data = browser.New(env.Uint32Array, 4)
+    let state = browser.Object.{ data: data, groups: [], finish: [], x: env.Math.ceil(s.width / 8), y: env.Math.ceil(s.height / 8) }
+    let module = d.createShaderModule(browser.Object.{ code: f.source + exposureShader() })
+    state.add = d.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: module, entryPoint: "accumulateLight" } })
+    state.print = quadPipe(d, module, "developLight", s.format)
+    state.settings = allocate(s, data.byteLength, u.UNIFORM + u.COPY_DST)
+    let sum = allocate(s, size, u.STORAGE)
+    for resources in f.inputs {
+        // The colour grade applies once, after averaging in linear light.
+        let first = resources.filter(|item: browser.Value| item.binding != 10 && item.binding != 11)
+        first.push(buf(12, sum), buf(13, state.settings))
+        state.groups.push(bind(s, state.add, first))
+        let last = resources.slice()
+        last.push(buf(13, state.settings), buf(14, sum))
+        state.finish.push(bind(s, state.print, last))
+    }
+    return state
+}
+
+// Each callback submits one complete draw synchronously. Only the final
+// sample acquires a presentation surface. A failed sequence never carries
+// a partial sum or a motion estimate into the next one.
+@export("exposeScene3D")
+func exposeScene3D(s: browser.Value, samples: f64, draw: browser.Value) {
+    let env = browser.Global()
+    require(!s.closed && s.hdr && !s.tracing && !s.exposing, "exposure requires an idle HDR renderer")
+    require(env.Number.isInteger(samples) && samples >= 2 && samples <= 256 && browser.Type(draw) == "function", "expected two to 256 samples and a drawing callback")
+    if !s.sensor {
+        s.sensor = exposurePipelines(s)
+    }
+    let gate = s.sensor
+    gate.data[1] = samples
+    gate.drawn = 0
+    s.exposing = true
+    browser.Try(|unused: browser.Value| {
+        for i in 0..samples {
+            gate.data[0] = i
+            let result = draw(i)
+            require(!result || browser.Type(result.then) != "function", "exposure callback must be synchronous")
+            require(!s.closed && gate.drawn == i + 1, "expected one render per exposure sample")
+        }
+        // Wait until even the final callback has returned successfully
+        // before acquiring the presentation texture.
+        let out = s.device.createCommandEncoder()
+        fullscreen(out, "composite", gate.print, gate.finish[s.film.slot], s.context.getCurrentTexture().createView())
+        s.device.queue.submit([out.finish()])
+    }, |error: browser.Value| {
+        s.exposing = false
+        resetHistory(s)
+        browser.Throw(error)
+    })
+    s.exposing = false
+}
+
+func recordExposure(s: browser.Value, enc: browser.Value, projection: browser.Value) {
+    let gate = s.sensor
+    let f = s.film
+    prepareFilm(f, enc, projection)
+    s.device.queue.writeBuffer(gate.settings, 0, gate.data)
+    if gate.data[0] + 1 < gate.data[1] {
+        let pass = enc.beginComputePass(browser.Object.{ label: "exposure" })
+        pass.setPipeline(gate.add)
+        pass.setBindGroup(0, gate.groups[f.slot])
+        pass.dispatchWorkgroups(gate.x, gate.y)
+        pass.end()
+    }
+}
+
+func exposureShader() -> str {
+    var code = ""
+    code += "@group(0) @binding(12) var<storage,read_write> energy:array<f32>;\n"
+    code += "@group(0) @binding(13) var<uniform> exposure:vec4u;\n"
+    code += "@group(0) @binding(14) var<storage,read> previousEnergy:array<f32>;\n"
+    code += "@compute @workgroup_size(8,8) fn accumulateLight(@builtin(global_invocation_id) id:vec3u) \x7b\n"
+    code += "    let size = textureDimensions(scene);\n"
+    code += "    if any(id.xy>=size) \x7b return; }\n"
+    code += "    let center = vec2f(id.xy)+0.5;\n"
+    code += "    let p = Cover(vec4f(center,0.,1.),center/vec2f(size));\n"
+    code += "    let i = 3u*(id.x+size.x*id.y);\n"
+    code += "    var light = sensorLight(p);\n"
+    code += "    if exposure.x>0u \x7b\n"
+    code += "        light += vec3f(energy[i],energy[i+1u],energy[i+2u]);\n"
+    code += "    }\n"
+    code += "    energy[i] = light.x;\n"
+    code += "    energy[i+1u] = light.y;\n"
+    code += "    energy[i+2u] = light.z;\n"
+    code += "}\n"
+    code += "@fragment fn developLight(p:Cover) -> @location(0) vec4f \x7b\n"
+    code += "    let i = 3u*(u32(p.p.x)+textureDimensions(scene).x*u32(p.p.y));\n"
+    code += "    let total = vec3f(previousEnergy[i],previousEnergy[i+1u],previousEnergy[i+2u]);\n"
+    code += "    return printLight(p,(total+sensorLight(p))/f32(exposure.y));\n"
+    code += "}\n"
+    return code
 }
 
 // Set camera focus without rebuilding a pipeline or bind group.
@@ -3581,8 +3710,7 @@ func focusFilm(s: browser.Value, distance: f64, radius: f64, exposure: f64) {
     s.values[9] = r
 }
 
-@export("renderFilm")
-func renderFilm(s: browser.Value, encoder: browser.Value, dst: browser.Value, projection: browser.Value) {
+func prepareFilm(s: browser.Value, encoder: browser.Value, projection: browser.Value) {
     let f = s.values
     f[0] = projection[10]
     f[1] = projection[11]
@@ -3608,6 +3736,11 @@ func renderFilm(s: browser.Value, encoder: browser.Value, dst: browser.Value, pr
         fullscreen(encoder, "spread", s.spread, s.down, s.tail)
         fullscreen(encoder, "diffusion", s.diffuse, s.scatter, s.diffused)
     }
+}
+
+@export("renderFilm")
+func renderFilm(s: browser.Value, encoder: browser.Value, dst: browser.Value, projection: browser.Value) {
+    prepareFilm(s, encoder, projection)
     fullscreen(encoder, "composite", s.compose, s.combine, dst)
 }
 
@@ -3832,7 +3965,7 @@ func filmShader(temporal: bool, contacts: bool, scatter: bool, graded: bool, tin
     if temporal {
         code += shutterShader()
     }
-    code += "@fragment fn finish(p:Cover) -> @location(0) vec4f " + open + "\n"
+    code += "fn sensorLight(p:Cover) -> vec3f \x7b\n"
     code += "    let q = p.uv;\n"
     code += "    let px = 1.0/vec2f(textureDimensions(scene));\n"
     code += "    let z = depthAt(vec2i(p.p.xy));\n"
@@ -3855,13 +3988,19 @@ func filmShader(temporal: bool, contacts: bool, scatter: bool, graded: bool, tin
     code += "    let c = image*vis+film.grade.y*bloom(q);\n"
     code += "    let off = (q-0.5)*vec2f(1.13,1.0);\n"
     code += "    let vignette = 1.0-film.lens.w*smoothstep(0.053,0.67,dot(off,off));\n"
-    code += "    let toned = filmCurve(c*film.grade.x*film.balance.rgb*vignette,film.grade.z);\n"
+    code += "    return c*film.grade.x*film.balance.rgb*vignette;\n"
+    code += "}\n"
+    code += "fn printLight(p:Cover,light:vec3f) -> vec4f \x7b\n"
+    code += "    let toned = filmCurve(light,film.grade.z);\n"
     code += "    let noise = (noisePixel(p.p.xy)-0.5)*film.balance.w;\n"
     if graded {
         code += "    return vec4f(gradeRGB(signal(toned))+noise,1.0);\n"
     } else {
         code += "    return vec4f(signal(toned)+noise,1.0);\n"
     }
+    code += "}\n"
+    code += "@fragment fn finish(p:Cover) -> @location(0) vec4f \x7b\n"
+    code += "    return printLight(p,sensorLight(p));\n"
     code += "}\n"
     return code
 }
