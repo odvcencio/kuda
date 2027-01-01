@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [Photograph a moving subject](docs/BROWSER_SCENE.md#photograph-a-moving-subject) with `scene.expose` or `scene3d.exposeScene3D`. Browser scenes can average up to 256 full poses in linear light and present the result once.
 
+- [Browser exposures](docs/BROWSER_SCENE.md#photograph-a-moving-subject) now split large color sums into row bands. This lets an 8K exposure use the default WebGPU buffer limits while keeping full precision.
+
 - Browser scenes can [turn highlights with the grain](docs/BROWSER_SCENE.md#turn-a-highlight-with-the-grain). Bake ridge directions and optional raised or engraved details with `openpbr.bakeGrain`, then share a high-resolution tile across materials.
 
 - Browser scenes can [use an HDR panorama](docs/BROWSER_SCENE.md#light-a-scene-with-a-panorama) for lighting, reflections and traced stills. `scene.daylight` builds a sky from a sun direction. Enable soft shadows and contact shading to show where objects meet.

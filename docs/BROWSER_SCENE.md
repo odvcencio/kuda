@@ -450,7 +450,7 @@ The callback runs synchronously at the midpoint of each equal interval from zero
 
 Each pose costs a full render. Kuda averages linear light after the lens and before the display curve, color lookup and grain. It skips temporal color blending and velocity blur during exposure. A hot spark can light up a long streak even when it crosses many pixels in one frame.
 
-Choose 2 to 256 samples. The first exposure allocates a reusable 12-byte RGB sum per pixel, about 95 MiB at 3840 × 2160. It must fit the device's storage buffer binding limit. A regular draw needs no extra buffer.
+Choose 2 to 256 samples. The first exposure reserves 12 bytes per pixel for three full-precision color sums, about 95 MiB at 3840 × 2160 or 380 MiB at 7680 × 4320. Kuda splits the sums into horizontal bands when a single buffer would exceed a device limit. Lens effects still sample the full image across each boundary. The full image must fit in GPU memory and within the device’s texture dimensions. A regular draw needs no extra buffer.
 
 With `std.scene3d`, call `scene3d.exposeScene3D(renderer, samples, drawSample)` on an idle HDR renderer. The callback receives a zero-based index. Submit exactly one `scene3d.renderScene3D` call from each callback before it returns.
 

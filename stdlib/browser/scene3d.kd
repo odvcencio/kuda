@@ -3563,6 +3563,7 @@ func createFilm(config: browser.Value) -> browser.Value {
         require(env.Number.isInteger(dim) && dim > 0 && dim <= d.limits.maxTextureDimension2D, "invalid film dimensions")
     }
     let s = browser.Object.{ device: d, owned: config.owned }
+    s.sumLimit = env.Math.min(d.limits.maxStorageBufferBindingSize, d.limits.maxBufferSize)
     let opts = config.options ?? browser.Object.{  }
     let white = opts.balance ?? [1, 1, 1]
     let f = browser.New(env.Float32Array, 24)
@@ -3720,23 +3721,32 @@ func exposurePipelines(s: browser.Value) -> browser.Value {
     let f = s.film
     let d = s.device
     let u = env.GPUBufferUsage
-    let size = 12 * s.width * s.height
-    require(size <= d.limits.maxBufferSize && size <= d.limits.maxStorageBufferBindingSize, "exposure exceeds the storage buffer limit")
+    let stride = 12 * s.width
+    let rows = env.Math.floor(f.sumLimit / stride)
+    require(rows >= 1, "one exposure row exceeds the storage buffer limit")
     let data = browser.New(env.Uint32Array, 4)
-    let state = browser.Object.{ data: data, groups: [], finish: [], x: env.Math.ceil(s.width / 8), y: env.Math.ceil(s.height / 8) }
+    let state = browser.Object.{ data: data, bands: [], x: env.Math.ceil(s.width / 8) }
     let module = d.createShaderModule(browser.Object.{ code: f.source + exposureShader() })
     state.add = d.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: module, entryPoint: "accumulateLight" } })
     state.print = quadPipe(d, module, "developLight", s.format)
-    state.settings = allocate(s, data.byteLength, u.UNIFORM + u.COPY_DST)
-    let sum = allocate(s, size, u.STORAGE)
-    for resources in f.inputs {
-        // The colour grade applies once, after averaging in linear light.
-        let first = resources.filter(|item: browser.Value| item.binding != 10 && item.binding != 11)
-        first.push(buf(12, sum), buf(13, state.settings))
-        state.groups.push(bind(s, state.add, first))
-        let last = resources.slice()
-        last.push(buf(13, state.settings), buf(14, sum))
-        state.finish.push(bind(s, state.print, last))
+    // Keep all lens operations in full-image coordinates. Only the RGB
+    // accumulator is split so each binding fits the device limits.
+    var top = 0
+    while top < s.height {
+        let height = env.Math.min(rows, s.height - top)
+        let settings = allocate(s, data.byteLength, u.UNIFORM + u.COPY_DST)
+        let sum = allocate(s, height * stride, u.STORAGE)
+        let band = browser.Object.{ top: top, height: height, y: env.Math.ceil(height / 8), settings: settings, groups: [], finish: [] }
+        for resources in f.inputs {
+            let first = resources.filter(|item: browser.Value| item.binding != 10 && item.binding != 11)
+            first.push(buf(12, sum), buf(13, settings))
+            band.groups.push(bind(s, state.add, first))
+            let last = resources.slice()
+            last.push(buf(13, settings), buf(14, sum))
+            band.finish.push(bind(s, state.print, last))
+        }
+        state.bands.push(band)
+        top += height
     }
     return state
 }
@@ -3766,7 +3776,16 @@ func exposeScene3D(s: browser.Value, samples: f64, draw: browser.Value) {
         // Wait until even the final callback has returned successfully
         // before acquiring the presentation texture.
         let out = s.device.createCommandEncoder()
-        fullscreen(out, "composite", gate.print, gate.finish[s.film.slot], s.context.getCurrentTexture().createView())
+        let view = s.context.getCurrentTexture().createView()
+        let target = browser.Object.{ view: view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }
+        let pass = out.beginRenderPass(browser.Object.{ label: "composite", colorAttachments: [target] })
+        pass.setPipeline(gate.print)
+        for band in gate.bands {
+            pass.setScissorRect(0, band.top, s.width, band.height)
+            pass.setBindGroup(0, band.finish[s.film.slot])
+            pass.draw(3)
+        }
+        pass.end()
         s.device.queue.submit([out.finish()])
     }, |error: browser.Value| {
         s.exposing = false
@@ -3780,12 +3799,18 @@ func recordExposure(s: browser.Value, enc: browser.Value, projection: browser.Va
     let gate = s.sensor
     let f = s.film
     prepareFilm(f, enc, projection)
-    s.device.queue.writeBuffer(gate.settings, 0, gate.data)
+    for band in gate.bands {
+        gate.data[2] = band.top
+        gate.data[3] = band.height
+        s.device.queue.writeBuffer(band.settings, 0, gate.data)
+    }
     if gate.data[0] + 1 < gate.data[1] {
         let pass = enc.beginComputePass(browser.Object.{ label: "exposure" })
         pass.setPipeline(gate.add)
-        pass.setBindGroup(0, gate.groups[f.slot])
-        pass.dispatchWorkgroups(gate.x, gate.y)
+        for band in gate.bands {
+            pass.setBindGroup(0, band.groups[f.slot])
+            pass.dispatchWorkgroups(gate.x, band.y)
+        }
         pass.end()
     }
 }
@@ -3797,8 +3822,8 @@ func exposureShader() -> str {
     code += "@group(0) @binding(14) var<storage,read> previousEnergy:array<f32>;\n"
     code += "@compute @workgroup_size(8,8) fn accumulateLight(@builtin(global_invocation_id) id:vec3u) \x7b\n"
     code += "    let size = textureDimensions(scene);\n"
-    code += "    if any(id.xy>=size) \x7b return; }\n"
-    code += "    let center = vec2f(id.xy)+0.5;\n"
+    code += "    if id.x>=size.x || id.y>=exposure.w \x7b return; }\n"
+    code += "    let center = vec2f(id.xy+vec2u(0u,exposure.z))+0.5;\n"
     code += "    let p = Cover(vec4f(center,0.,1.),center/vec2f(size));\n"
     code += "    let i = 3u*(id.x+size.x*id.y);\n"
     code += "    var light = sensorLight(p);\n"
@@ -3810,7 +3835,7 @@ func exposureShader() -> str {
     code += "    energy[i+2u] = light.z;\n"
     code += "}\n"
     code += "@fragment fn developLight(p:Cover) -> @location(0) vec4f \x7b\n"
-    code += "    let i = 3u*(u32(p.p.x)+textureDimensions(scene).x*u32(p.p.y));\n"
+    code += "    let i = 3u*(u32(p.p.x)+textureDimensions(scene).x*(u32(p.p.y)-exposure.z));\n"
     code += "    let total = vec3f(previousEnergy[i],previousEnergy[i+1u],previousEnergy[i+2u]);\n"
     code += "    return printLight(p,(total+sensorLight(p))/f32(exposure.y));\n"
     code += "}\n"
