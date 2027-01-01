@@ -764,6 +764,102 @@ func cli_fmt_differs(raw: []u8, at: usize) -> i32 uses /io/stderr:wo {
     return 1
 }
 
+func cli_write_file_atomic(out_path: str, data: []u8) -> bool uses /fs:rw {
+    var mode: usize = 420
+    let old_mode = fs.mode(out_path)
+    if old_mode.err == 0 {
+        mode = old_mode.val & 511
+    }
+    var slash: usize = out_path.len
+    var idx: usize = out_path.len
+    while idx > 0 {
+        idx -= 1
+        if out_path[idx] == ASCII_SLASH {
+            slash = idx
+            break
+        }
+    }
+    var tmp_buf: [4096]u8
+    var base_len: usize
+    if slash < out_path.len {
+        let dir_len = slash + 1
+        if dir_len + 32 > tmp_buf.len {
+            return false
+        }
+        for i in 0..dir_len {
+            tmp_buf[i] = out_path[i]
+        }
+        base_len = dir_len
+    }
+    let tag = ".kuda-fmt-tmp-"
+    if base_len + tag.len + 16 > tmp_buf.len {
+        return false
+    }
+    for i in 0..tag.len {
+        tmp_buf[base_len + i] = tag[i]
+    }
+    base_len += tag.len
+    var fd: i32 = -1
+    var tmp_len: usize
+    var attempt: usize
+    while attempt < 64 {
+        var pos = base_len
+        var v = attempt
+        var digits: [20]u8
+        var dn: usize
+        if v == 0 {
+            digits[0] = 48
+            dn = 1
+        } else {
+            while v > 0 {
+                digits[dn] = (48 + (v % 10)) as u8
+                dn += 1
+                v /= 10
+            }
+        }
+        while dn > 0 {
+            dn -= 1
+            tmp_buf[pos] = digits[dn]
+            pos += 1
+        }
+        let candidate = tmp_buf[0..pos].as_str()
+        let opened = fs.open_excl(candidate, 384)
+        if opened.err == 0 {
+            fd = opened.val
+            tmp_len = pos
+            break
+        }
+        if opened.err != 17 {
+            return false
+        }
+        attempt += 1
+    }
+    if fd < 0 {
+        return false
+    }
+    let tmp_path = tmp_buf[0..tmp_len].as_str()
+    var written: usize
+    while written < data.len {
+        let wr = fs.write_fd(fd, data[written..data.len])
+        if wr.err != 0 || wr.val == 0 {
+            fs.close(fd)
+            fs.unlink(tmp_path)
+            return false
+        }
+        written += wr.val
+    }
+    fs.close(fd)
+    if old_mode.err == 0 {
+        let _ch = fs.chmod(tmp_path, mode)
+    }
+    let renamed = fs.rename(tmp_path, out_path)
+    if renamed.err != 0 {
+        fs.unlink(tmp_path)
+        return false
+    }
+    return true
+}
+
 func cli_fmt(blob: []u8, root: u32, src: []u8, raw: []u8, check: bool) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let n: u32 = fmt_render(blob, root, src, true)
     if fmt_overflow() {
@@ -831,8 +927,7 @@ func cli_fmt(blob: []u8, root: u32, src: []u8, raw: []u8, check: bool) -> i32 us
             }
             total += prefix
         }
-        let saved = fs.write_file(out_path, g_fmt_buf[0usize..total])
-        if saved.err != 0 || saved.val != total {
+        if !cli_write_file_atomic(out_path, g_fmt_buf[0usize..total]) {
             eprintln("{}: could not write {}", cli_program(), out_path)
             return 1
         }
@@ -3672,7 +3767,7 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     if flag || (cmd == "fmt" && arg == "-w") || (cmd == "test" && arg == "--list") {
         first += 1
     }
-    if cmd == "fmt" && cli_fmt_write && first < argc && cli_arg(first) == "--check" {
+    if cmd == "fmt" && ((cli_fmt_write && first < argc && (cli_arg(first) == "--check" || cli_arg(first) == "-")) || (flag && first < argc && cli_arg(first) == "-w")) {
         return cli_usage()
     }
     if cmd == "check" && first < argc && cli_arg(first) == "--target=browser" {
