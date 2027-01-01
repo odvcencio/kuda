@@ -1270,21 +1270,73 @@ func outputHardening() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stder
             return false
         }
     }
-    // Bundle input collision check.
-    let bundleFile = path("bundle_in.kd")
-    let bundleBody = "pkg bdummy\nfunc Ok() -> i32 { return 0 }\n"
-    let bundleList = path("bundle_list.txt")
-    if !save(bundleFile, bundleBody.bytes()) || !save(bundleList, cat("bdummy=", cat(bundleFile, "\n")).bytes()) {
+    // Unimported declared dependency kuda.toml collision check.
+    let unimpProj = path("unimp_dep_collide")
+    let unimpDep = cat(unimpProj, "/dep")
+    let mkUnimp: [2]str = ["-p", unimpDep]
+    if run("/bin/mkdir", mkUnimp[..]) != 0 {
         return false
     }
-    let bBundle: [6]str = ["build", "--bundle", bundleList, "-o", bundleFile, src]
-    let _bb = run(compiler, bBundle[..])
-    arena bbuf(4096) {
-        let keptB = fs.read_file(bbuf, bundleFile) ?? b""
-        if keptB.as_str() != bundleBody {
-            eprintln("FAIL build overwrote bundle input file")
+    let unimpToml = cat(unimpDep, "/kuda.toml")
+    if !save(cat(unimpProj, "/kuda.toml"), b"[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep = { path = \"./dep\" }\n") || !save(unimpToml, depTomlBody.bytes()) || !save(cat(unimpDep, "/dep.kd"), b"pkg dep\nfunc Val() -> i32 { return 7 }\n") || !save(cat(unimpProj, "/main.kd"), b"pkg main\nfunc main() -> i32 { return 0 }\n") {
+        return false
+    }
+    let bUnimp: [4]str = ["build", "-o", unimpToml, cat(unimpProj, "/main.kd")]
+    if run(compiler, bUnimp[..]) == 0 || !str.contains(text(), "the build reads this file") {
+        eprintln("FAIL build allowed overwriting unimported dependency kuda.toml: [{}]", text())
+        return false
+    }
+    arena ubuf(4096) {
+        let keptU = fs.read_file(ubuf, unimpToml) ?? b""
+        if keptU.as_str() != depTomlBody {
+            eprintln("FAIL unimported dependency kuda.toml contents changed")
             return false
         }
+    }
+    // Bundle input collision check using a real native bundle when run from repo root.
+    if fs.exists("kudac/standalone/native.libs") {
+        let bundleFile = path("bundle_in.kd")
+        let bundleBody = "pkg bdummy\nfunc Ok() -> i32 { return 0 }\n"
+        let bundleList = path("bundle_list.txt")
+        arena nlib(65536) {
+            let baseLibs = fs.read_file(nlib, "kudac/standalone/native.libs") ?? b""
+            if baseLibs.len == 0 {
+                return false
+            }
+            let combined = cat(baseLibs.as_str(), cat("\nbdummy=", cat(bundleFile, "\n")))
+            if !save(bundleFile, bundleBody.bytes()) || !save(bundleList, combined.bytes()) {
+                return false
+            }
+        }
+        let bBundle: [6]str = ["build", "--bundle", bundleList, "-o", bundleFile, src]
+        if run(compiler, bBundle[..]) == 0 || !str.contains(text(), "the build reads this file") {
+            eprintln("FAIL build did not refuse overwriting bundle input file: [{}]", text())
+            return false
+        }
+        arena bbuf(4096) {
+            let keptB = fs.read_file(bbuf, bundleFile) ?? b""
+            if keptB.as_str() != bundleBody {
+                eprintln("FAIL build overwrote bundle input file")
+                return false
+            }
+        }
+    }
+    // Stale sidecar backup name must never collide with absent output path .kuda-bak-<pid>-1.
+    let bakDir = cat(folder, "/bak_collision_dir")
+    let mkBak: [2]str = ["-p", bakDir]
+    if run("/bin/mkdir", mkBak[..]) != 0 {
+        return false
+    }
+    // exec preserves $$ as the compiler's os.pid().
+    let bakExec: [6]str = ["-c", "cd \"$1\" && p=.kuda-bak-$$-1 && printf old > \"$p.seal.json\" && exec \"$2\" build -o \"$p\" \"$3\"", "_", bakDir, compiler, src]
+    if run("/bin/sh", bakExec[..]) != 0 {
+        eprintln("FAIL backup collision build failed: [{}]", text())
+        return false
+    }
+    let bakCheck: [3]str = ["-c", "test -f \"$1\"/.kuda-bak-*-1 && test ! -e \"$1\"/.kuda-bak-*-1.seal.json", "_", bakDir]
+    if run("/bin/sh", bakCheck[..]) != 0 {
+        eprintln("FAIL backup cleanup removed newly published executable or kept stale sidecar")
+        return false
     }
     // Stale sidecar symlink refuses rebuild without touching existing binary.
     let keepOut = path("keep_bin")

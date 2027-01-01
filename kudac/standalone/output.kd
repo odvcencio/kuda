@@ -23,6 +23,8 @@ var stagedCount: usize
 
 var backupSeq: usize
 
+var manifestScanBuf: [65536]u8
+
 // Only a regular file (or a symlink that rename replaces without touching its
 // target) can be replaced as the primary output. A device such as /dev/null
 // would turn into a program if root built to it.
@@ -77,6 +79,140 @@ func manifestClash(path: str, dir: str) -> bool uses /fs:rw {
     return false
 }
 
+func basename(path: str) -> str {
+    let b = str.as_bytes(path)
+    var i = b.len
+    while i > 0 {
+        i -= 1
+        if b[i] == ByteSlash {
+            return b[i + 1..b.len].as_str()
+        }
+    }
+    return path
+}
+
+func targetClash(candidate: str, targets: []str) -> bool {
+    let candBase = basename(candidate)
+    for i in 0..targets.len {
+        if targets[i] != "" && (candidate == targets[i] || candBase == basename(targets[i])) {
+            return true
+        }
+    }
+    return false
+}
+
+func readManifestBytes(file: str) -> usize uses /fs:rw {
+    let opened = fs.open_ro(file)
+    if opened.err != 0 {
+        return 0
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    var n: usize
+    while n < manifestScanBuf.len {
+        let r = fs.pread(fd, n as u64, manifestScanBuf[n..manifestScanBuf.len])
+        if r.err != 0 || r.val == 0 {
+            break
+        }
+        n += r.val
+    }
+    return n
+}
+
+func queueDepDir(dir: str, rel: str, mut queue: []mut str, qTail: &mut usize) {
+    if rel == "" {
+        return
+    }
+    let full = if rel[0] == ByteSlash {
+        rel
+    } else {
+        join(dir, "/", rel)
+    }
+    for i in 0..* qTail {
+        if queue[i] == full {
+            return
+        }
+    }
+    if *qTail < queue.len {
+        queue[*qTail] = full
+        * qTail += 1
+    }
+}
+
+func scanDeclaredManifestClash(target: str, rootDir: str) -> bool uses /fs:rw {
+    if rootDir == "" {
+        return false
+    }
+    var queue: [128]str
+    var qHead: usize
+    var qTail: usize = 1
+    queue[0] = rootDir
+    while qHead < qTail {
+        let dir = queue[qHead]
+        qHead += 1
+        if manifestClash(target, dir) {
+            return true
+        }
+        let n = readManifestBytes(join(dir, "/", "kuda.toml"))
+        var p: usize
+        while p < n {
+            let lineStart = p
+            while p < n && manifestScanBuf[p] != 10u8 {
+                p += 1
+            }
+            let lineEnd = p
+            if p < n {
+                p += 1
+            }
+            var k = lineStart
+            while k < lineEnd && (manifestScanBuf[k] == 32u8 || manifestScanBuf[k] == 9u8) {
+                k += 1
+            }
+            if k < lineEnd && manifestScanBuf[k] == 35u8 {
+                continue
+            }
+            while k + 4 <= lineEnd {
+                if manifestScanBuf[k] == 112u8 && manifestScanBuf[k + 1] == 97u8 && manifestScanBuf[k + 2] == 116u8 && manifestScanBuf[k + 3] == 104u8 {
+                    let prevOk = k == lineStart || manifestScanBuf[k - 1] == 32u8 || manifestScanBuf[k - 1] == 9u8 || manifestScanBuf[k - 1] == 123u8 || manifestScanBuf[k - 1] == 44u8
+                    if prevOk {
+                        var q = k + 4
+                        while q < lineEnd && (manifestScanBuf[q] == 32u8 || manifestScanBuf[q] == 9u8) {
+                            q += 1
+                        }
+                        if q < lineEnd && manifestScanBuf[q] == ByteEqual {
+                            q += 1
+                            while q < lineEnd && (manifestScanBuf[q] == 32u8 || manifestScanBuf[q] == 9u8) {
+                                q += 1
+                            }
+                            if q < lineEnd && manifestScanBuf[q] == 34u8 {
+                                q += 1
+                                let s = q
+                                while q < lineEnd && manifestScanBuf[q] != 34u8 {
+                                    q += 1
+                                }
+                                if q < lineEnd {
+                                    let rel = manifestScanBuf[s..q].as_str()
+                                    let depFull = if rel.len > 0 && rel[0] == ByteSlash {
+                                        rel
+                                    } else {
+                                        join(dir, "/", rel)
+                                    }
+                                    if manifestClash(target, depFull) {
+                                        return true
+                                    }
+                                    queueDepDir(dir, rel, queue[..], &mut qTail)
+                                }
+                            }
+                        }
+                    }
+                }
+                k += 1
+            }
+        }
+    }
+    return false
+}
+
 // The output cannot be a file that the build has read: a source, the manifest,
 // a dependency manifest, the lock, a bundle input, or a file that another argument names.
 func outputApart(path: str, at: usize) -> bool uses /fs:rw, /io/stderr:wo {
@@ -87,7 +223,7 @@ func outputApart(path: str, at: usize) -> bool uses /fs:rw, /io/stderr:wo {
     if !fs.exists(path) {
         return true
     }
-    var clash = useManifest && manifestClash(path, baseDir)
+    var clash = useManifest && scanDeclaredManifestClash(path, baseDir)
     if useManifest {
         for i in 0..depOwnerCount {
             if manifestClash(path, kudac.ModuleDir(depOwners[i])) {
@@ -186,9 +322,8 @@ func dropStaged() uses /fs:rw, /io/stderr:wo {
     stagedCount = 0
 }
 
-func backupExisting(target: str, outName: &mut str, outHad: &mut bool) -> bool uses /fs:rw, /io/stderr:wo {
+func reserveBackupName(target: str, allTargets: []str, outName: &mut str) -> bool uses /fs:rw, /io/stderr:wo {
     *outName = ""
-    * outHad = false
     let found = fs.lkind(target)
     guard found.err == 0 else {
         eprintln("kuda: cannot inspect {} (error {})", target, found.err)
@@ -208,6 +343,10 @@ func backupExisting(target: str, outName: &mut str, outHad: &mut bool) -> bool u
         backupSeq += 1
         let stem = join(dir, "/.kuda-bak-", pidText)
         let name = join(stem, "-", numberText(backupSeq))
+        if targetClash(name, allTargets) {
+            tries += 1
+            continue
+        }
         let made = fs.create_new(name, b"", PaperMode)
         if made.err == 17 {
             tries += 1
@@ -217,14 +356,7 @@ func backupExisting(target: str, outName: &mut str, outHad: &mut bool) -> bool u
             eprintln("kuda: cannot create backup for {} (error {})", target, made.err)
             return false
         }
-        let moved = fs.rename(target, name)
-        if moved.err != 0 {
-            unlinkTempChecked(name)
-            eprintln("kuda: cannot back up {} (error {})", target, moved.err)
-            return false
-        }
         * outName = name
-        * outHad = true
         return true
     }
     eprintln("kuda: cannot reserve backup name for {}", target)
@@ -232,14 +364,16 @@ func backupExisting(target: str, outName: &mut str, outHad: &mut bool) -> bool u
 }
 
 // Publishes staged sidecars and removes stale sidecars before atomically
-// renaming the primary executable last. If any step fails, every replaced or
-// removed sidecar is restored and every newly created sidecar is removed.
+// renaming the primary executable last. All backup paths are reserved before
+// the first destructive rename, excluding all publication targets. If any step
+// fails, every replaced or removed sidecar is restored and every newly created
+// sidecar is removed.
 func publishWithStale(outputPath: str, keepSeal: bool, keepFacts: bool, keepProof: bool) -> bool uses /fs:rw, /io/stderr:wo {
     if stagedCount == 0 {
         return true
     }
     var sideBak: [4]str
-    var sideHad: [4]bool
+    var sideBacked: [4]bool
     var sideMoved: [4]bool
     var staleTargets: [3]str
     var staleCount: usize
@@ -257,19 +391,72 @@ func publishWithStale(outputPath: str, keepSeal: bool, keepFacts: bool, keepProo
             staleCount += 1
         }
     }
+    var allTargets: [7]str
+    var allCount: usize
+    for s in 0..stagedCount {
+        allTargets[allCount] = goals[s]
+        allCount += 1
+    }
+    for j in 0..staleCount {
+        allTargets[allCount] = staleTargets[j]
+        allCount += 1
+    }
     var staleBak: [3]str
-    var staleHad: [3]bool
-    var ok = true
-    var failGoal = ""
-    var failErr: i32
-    // 1. Move existing sidecars to recoverable backups before replacing them.
+    var staleBacked: [3]bool
+    // 0. Pre-reserve all backup paths before any destructive rename so spelling
+    //    buffer exhaustion or target collisions can never abort mid-commit.
     var i = stagedCount
     while i > 1 {
         i -= 1
-        if !backupExisting(goals[i], &mut sideBak[i], &mut sideHad[i]) {
+        if !reserveBackupName(goals[i], allTargets[0..allCount], &mut sideBak[i]) {
+            for k in 1..stagedCount {
+                if sideBak[k] != "" {
+                    unlinkTempChecked(sideBak[k])
+                }
+            }
+            dropStaged()
+            return false
+        }
+    }
+    for j in 0..staleCount {
+        if !reserveBackupName(staleTargets[j], allTargets[0..allCount], &mut staleBak[j]) {
+            for m in 0..j {
+                if staleBak[m] != "" {
+                    unlinkTempChecked(staleBak[m])
+                }
+            }
+            for k in 1..stagedCount {
+                if sideBak[k] != "" {
+                    unlinkTempChecked(sideBak[k])
+                }
+            }
+            dropStaged()
+            return false
+        }
+    }
+    var ok = true
+    var failGoal = ""
+    var failErr: i32
+    // 1. Move existing sidecars to pre-reserved backups before replacing them.
+    i = stagedCount
+    while i > 1 {
+        i -= 1
+        if sideBak[i] == "" {
+            continue
+        }
+        let kind = fs.lkind(goals[i])
+        if kind.err != 0 || kind.val != Regular {
             ok = false
             break
         }
+        let moved = fs.rename(goals[i], sideBak[i])
+        if moved.err != 0 {
+            failGoal = goals[i]
+            failErr = moved.err
+            ok = false
+            break
+        }
+        sideBacked[i] = true
     }
     // 2. Rename staged sidecars into place.
     if ok {
@@ -286,14 +473,26 @@ func publishWithStale(outputPath: str, keepSeal: bool, keepFacts: bool, keepProo
             sideMoved[i] = true
         }
     }
-    // 3. Move stale sidecars to backups before committing the executable so no
-    //    stale-removal failure can occur after the executable is replaced.
+    // 3. Move stale sidecars to pre-reserved backups before committing the
+    //    executable so no stale-removal failure can occur after commit.
     if ok {
         for j in 0..staleCount {
-            if !backupExisting(staleTargets[j], &mut staleBak[j], &mut staleHad[j]) {
+            if staleBak[j] == "" {
+                continue
+            }
+            let kind = fs.lkind(staleTargets[j])
+            if kind.err != 0 || kind.val != Regular {
                 ok = false
                 break
             }
+            let moved = fs.rename(staleTargets[j], staleBak[j])
+            if moved.err != 0 {
+                failGoal = staleTargets[j]
+                failErr = moved.err
+                ok = false
+                break
+            }
+            staleBacked[j] = true
         }
     }
     // 4. Rename the primary output (goals[0]) last so it remains atomic while running.
@@ -312,18 +511,20 @@ func publishWithStale(outputPath: str, keepSeal: bool, keepFacts: bool, keepProo
         var j = staleCount
         while j > 0 {
             j -= 1
-            if staleHad[j] {
+            if staleBacked[j] {
                 let r = fs.rename(staleBak[j], staleTargets[j])
                 if r.err != 0 {
                     eprintln("kuda: cannot restore {} (error {})", staleTargets[j], r.err)
                 }
+            } else if staleBak[j] != "" {
+                unlinkTempChecked(staleBak[j])
             }
         }
         var k = stagedCount
         while k > 1 {
             k -= 1
             if sideMoved[k] {
-                if sideHad[k] {
+                if sideBacked[k] {
                     let r = fs.rename(sideBak[k], goals[k])
                     if r.err != 0 {
                         eprintln("kuda: cannot restore {} (error {})", goals[k], r.err)
@@ -331,11 +532,13 @@ func publishWithStale(outputPath: str, keepSeal: bool, keepFacts: bool, keepProo
                 } else {
                     unlinkTempChecked(goals[k])
                 }
-            } else if sideHad[k] {
+            } else if sideBacked[k] {
                 let r = fs.rename(sideBak[k], goals[k])
                 if r.err != 0 {
                     eprintln("kuda: cannot restore {} (error {})", goals[k], r.err)
                 }
+            } else if sideBak[k] != "" {
+                unlinkTempChecked(sideBak[k])
             }
         }
         for s in 0..stagedCount {
@@ -348,12 +551,12 @@ func publishWithStale(outputPath: str, keepSeal: bool, keepFacts: bool, keepProo
     }
     // 5. Commit succeeded: remove backup copies.
     for k in 1..stagedCount {
-        if sideHad[k] {
+        if sideBak[k] != "" {
             unlinkTempChecked(sideBak[k])
         }
     }
     for j in 0..staleCount {
-        if staleHad[j] {
+        if staleBak[j] != "" {
             unlinkTempChecked(staleBak[j])
         }
     }
