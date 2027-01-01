@@ -636,6 +636,27 @@ browser.Await(render.capture(world, portrait))
 
 The default `denoiser: "range"` compares colors alone. Both accept `denoise` from 0 to 1, with 0.05 by default. Set it to 0 for an unfiltered exposure. The guided filter needs eight additional GPU bytes per pixel. One-sample captures use the range filter. A guide records one lens sample, so thin silhouettes and reflections can still blur. Use more samples or reduce `denoise` to retain more detail.
 
+### Capture above the live resolution
+
+Pass a single-sample 2D texture with the same aspect ratio and pixel format as the live frame. The camera keeps its framing and the live canvas stays at its original size. You own the target. Keep it alive until capture completes.
+
+```kd
+let flags = browser.Global().GPUTextureUsage
+let plate = device.createTexture(browser.Object.{
+    size: [7680, 4320],
+    format: world.renderer.format,
+    usage: flags.RENDER_ATTACHMENT + flags.COPY_SRC,
+})
+let still = browser.Object.{ target: plate, samples: 64, sampling: "sobol", interval: 64 }
+let info = browser.Await(render.capture(world, still))
+```
+
+This example assumes a 16:9 frame. Check the device texture and memory limits before choosing 8K. The exposure uses 16 bytes per pixel for the light buffer, about 506 MiB at this size. The output texture, scene and optional guides need additional memory.
+
+The renderer splits a large light buffer into horizontal bands to fit the per-binding and per-buffer limits. You can set `rowsPerBuffer` to cap the rows in a single buffer. The total memory stays the same. All bands must fit the display shader's storage binding limit. The result reports `width`, `height` and `bands`. Samples and filter taps use full-image coordinates across boundaries.
+
+### Materials in traced stills
+
 By default the tracer borrows the scene's textures for the duration of the exposure. Each hit keeps its instance UV rectangle, decal pigment and finish, fine detail and grain relief. The tracer projects a camera pixel onto the triangle to filter the extra maps. For later bounces it estimates the footprint with a wider cone.
 
 If the scene supplies `openPBR`, the tracer uses the same opaque material layers as the live view at every bounce. For example, a brushed metal panel keeps the direction of its highlights in a mirror. The tracer samples the base and coat separately from the light sources. For a smoother reflection, increase `samples`.

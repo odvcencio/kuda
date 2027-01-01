@@ -826,7 +826,7 @@ func mapShader(r: browser.Value) -> str {
 
 @export("printShader")
 func printShader() -> str {
-    return printCode(false, false)
+    return printCode(false, false, 1, 0)
 }
 
 // The first camera ray supplies one guide for the entire exposure.
@@ -908,7 +908,7 @@ func guideFilter() -> str {
     code += "    let strength = 45.*look.denoise;\n"
     code += "    let centerLevel = dot(c,c);\n"
     code += "    let exposure2 = look.exposure*look.exposure;\n"
-    code += "    let center = pixels[u32(p.y)*look.size.x+u32(p.x)];\n"
+    code += "    let center = filmPixel(u32(p.y)*look.size.x+u32(p.x));\n"
     code += "    var total = 1.;\n"
     code += "    var sum = c;\n"
     code += "    for(var y=-3;y<=3;y++)\x7b\n"
@@ -917,7 +917,7 @@ func guideFilter() -> str {
     code += "            let d2 = f32(x*x+y*y);\n"
     code += "            let q = clamp(p+vec2i(x,y),vec2i(0),vec2i(look.size)-1);\n"
     code += "            let at2 = features(q);\n"
-    code += "            let value = pixels[u32(q.y)*look.size.x+u32(q.x)];\n"
+    code += "            let value = filmPixel(u32(q.y)*look.size.x+u32(q.x));\n"
     code += "            let geom = min(48.,mismatch(at,at2,sqrt(d2)))*conf;\n"
     code += "            let delta = c-value.xyz*look.exposure;\n"
     code += "            let noise = (1.16*center.w+0.84*value.w)*exposure2;\n"
@@ -941,12 +941,12 @@ func guideFilter() -> str {
     return code
 }
 
-func printCode(graded: bool, guided: bool) -> str {
+func printCode(graded: bool, guided: bool, bands: f64, span: f64) -> str {
     var code = scene3d.displayShader()
     if graded {
         code += scene3d.lutShader()
     }
-    return code + outputShader(graded, guided)
+    return code + bandLookup(bands, span) + outputShader(graded, guided)
 }
 
 func outputShader(graded: bool, guided: bool) -> str {
@@ -968,7 +968,7 @@ func outputShader(graded: bool, guided: bool) -> str {
     code += "}\n"
     code += "fn lookup(q:vec2i) -> vec3f " + open + "\n"
     code += "    let p = vec2u(clamp(q,vec2i(0),vec2i(look.size)-1));\n"
-    code += "    return pixels[p.y*look.size.x+p.x].rgb*look.exposure;\n"
+    code += "    return filmPixel(p.y*look.size.x+p.x).rgb*look.exposure;\n"
     code += "}\n"
     if guided {
         code += guideFilter()
@@ -1155,7 +1155,79 @@ func lighting(state: browser.Value, selected: browser.Value, sun: browser.Value)
 
 // The camera is copied synchronously with the request. The two matrices
 // use the same convention as std.camera.ray, including roll and lens shift.
-func metadata(r: browser.Value, c: browser.Value, o: browser.Value) -> browser.Value {
+// A capture borrows the target and the live camera. Preserve the
+// projection, including lens shift, without resizing any live buffers.
+func layoutTarget(t: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    let r = t.renderer
+    let lim = t.device.limits
+    let dest = t.options.target ?? null
+    let side = lim.maxTextureDimension2D
+    if dest != null {
+        check(dest.format == r.format && dest.sampleCount == 1 && dest.dimension == "2d" && dest.depthOrArrayLayers == 1 && (dest.usage & env.GPUTextureUsage.RENDER_ATTACHMENT) != 0, "Expected a single-sample 2D render target matching the live format")
+    }
+    t.target = dest
+    t.width = integer(if dest {
+        dest.width
+    } else {
+        r.width
+    }, 1, side)
+    t.height = integer(if dest {
+        dest.height
+    } else {
+        r.height
+    }, 1, side)
+    check(t.width * r.height == t.height * r.width, "Capture target must match the live aspect ratio")
+    check(t.width * t.height <= 4294967295, "Capture pixel index exceeds 32 bits")
+    let capacity = m.floor(m.min(lim.maxBufferSize, lim.maxStorageBufferBindingSize) / (16 * t.width))
+    let rows = m.min(capacity, integer(t.options.rowsPerBuffer ?? t.height, 1, t.height))
+    check(rows >= 1, "One row exceeds the device buffer limit")
+    t.bands = m.ceil(t.height / rows)
+    let limit = lim.maxStorageBuffersInFragmentStage ?? lim.maxStorageBuffersPerShaderStage
+    check(t.bands <= limit, "Too many capture buffers for one display pass")
+    t.rows = m.ceil(t.height / t.bands)
+}
+
+// One invocation always uses full-frame film coordinates and RNG keys.
+// Only the storage address is relative to this dispatch's first row.
+func bandKernel(base: str) -> str {
+    let entry = base.indexOf("fn main(@builtin(global_invocation_id) gid:")
+    let guardAt = base.indexOf("scene_meta.height > arrayLength(&accum_rgba)")
+    let token = "accum_rgba[pix_idx]"
+    let first = base.indexOf(token)
+    let last = base.indexOf(token, first + token.length)
+    check(entry > 0 && entry < guardAt && guardAt < first && first < last && base.indexOf(token, last + token.length) < 0, "Missing packed image interface")
+    var code = "@group(0) @binding(38) var<uniform> strip:vec4u;\n"
+    code += base.slice(0, entry)
+    code += "fn main(@builtin(global_invocation_id) id:vec3u) \x7b\n"
+    code += "    if id.y>=strip.y \x7b return; }\n"
+    code += "    let gid=id+vec3u(0u,strip.x,0u);\n"
+    code += base.slice(base.indexOf("\n", entry), guardAt)
+    let test = "scene_meta.height"
+    code += "strip.y" + base.slice(guardAt + test.length, first)
+    let local = "accum_rgba[pix_idx-strip.x*scene_meta.width]"
+    return code + local + base.slice(first + token.length, last) + local + base.slice(last + token.length)
+}
+
+// Resolve all bands in a single display pass. Neighbors used by bloom
+// and noise reduction may be on the other side of any band boundary.
+func bandLookup(count: f64, span: f64) -> str {
+    let fmt = browser.Global().String
+    var code = ""
+    for i in 1..count {
+        code += "@group(0) @binding(" + fmt(11 + i) + ") var<storage,read> pixels" + fmt(i) + ":array<vec4f>;\n"
+    }
+    code += "fn filmPixel(i:u32)->vec4f \x7b\n"
+    for i in 1..count {
+        let index = fmt(count - i)
+        let base = fmt(span * (count - i)) + "u"
+        code += "    if i>=" + base + " \x7b return pixels" + index + "[i-" + base + "]; }\n"
+    }
+    return code + "    return pixels[i];\n}\n"
+}
+
+func metadata(t: browser.Value, c: browser.Value, o: browser.Value) -> browser.Value {
     let env = browser.Global()
     let f = browser.New(env.Float32Array, 32)
     let u = browser.New(env.Uint32Array, f.buffer)
@@ -1167,8 +1239,8 @@ func metadata(r: browser.Value, c: browser.Value, o: browser.Value) -> browser.V
     f[7] = a[21] / a[16]
     triple(f, 8, [a[0], a[4], a[8]], -1.001)
     triple(f, 12, [a[1], a[5], a[9]], -1.001)
-    u[11] = r.width
-    u[15] = r.height
+    u[11] = t.width
+    u[15] = t.height
     u[16] = 1
     u[17] = integer(o.bounces ?? 2, 0, 16)
     u[19] = integer(o.seed ?? 7421, 0, 4294967295)
@@ -1178,16 +1250,16 @@ func metadata(r: browser.Value, c: browser.Value, o: browser.Value) -> browser.V
     check(env.Number.isFinite(f[3]) && env.Number.isFinite(f[7]) && f[7] > 0, "Invalid projection")
     let shiftX = number(-a[24], -128, 128)
     let shiftY = number(-a[25], -128, 128)
-    let constants = browser.Object.{ shift_x: shiftX, shift_y: shiftY, has_detail: r.pbr, sample_limit: number(o.clamp ?? 0, 0, 1000000) }
+    let constants = browser.Object.{ shift_x: shiftX, shift_y: shiftY, has_detail: t.renderer.pbr, sample_limit: number(o.clamp ?? 0, 0, 1000000) }
     return browser.Object.{ values: f, words: u, constants: constants }
 }
 
-func printSettings(r: browser.Value, o: browser.Value) -> browser.Value {
+func printSettings(t: browser.Value, o: browser.Value) -> browser.Value {
     let env = browser.Global()
     let f = browser.New(env.Float32Array, 8)
     let u = browser.New(env.Uint32Array, f.buffer)
-    u[0] = r.width
-    u[1] = r.height
+    u[0] = t.width
+    u[1] = t.height
     f[2] = env.Math.pow(2, number(o.exposure ?? 0, -16, 16))
     f[3] = number(o.denoise ?? 0.05, 0, 1)
     f[4] = number(o.bloom ?? 0.13, 0, 4)
@@ -1249,8 +1321,6 @@ func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, pack
     for data in [packed.nodes, packed.triangles, packed.materials, lamps.data, background] {
         entries.push(binding(entries.length, upload(t, data, storage)))
     }
-    t.image = allocate(t, 16 * r.width * r.height, storage, false)
-    entries.push(binding(6, t.image))
     if t.mapped {
         entries.push(binding(7, upload(t, packed.attributes, storage)))
         entries.push(browser.Object.{ binding: 8, resource: r.albedo })
@@ -1268,12 +1338,30 @@ func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, pack
     }
     if t.guided {
         let u = env.GPUTextureUsage
-        t.guides = d.createTexture(browser.Object.{ size: [r.width, r.height], format: "rg32uint", usage: u.STORAGE_BINDING + u.TEXTURE_BINDING })
+        t.guides = d.createTexture(browser.Object.{ size: [t.width, t.height], format: "rg32uint", usage: u.STORAGE_BINDING + u.TEXTURE_BINDING })
         t.feature = t.guides.createView()
         entries.push(browser.Object.{ binding: 37, resource: t.feature })
     }
-    t.traceBindings = d.createBindGroup(browser.Object.{ layout: t.trace.getBindGroupLayout(0), entries: entries })
-    let output = [binding(0, t.image), binding(1, upload(t, t.settings, flags.UNIFORM))]
+    let output = [binding(1, upload(t, t.settings, flags.UNIFORM))]
+    t.dispatches = []
+    for i in 0..t.bands {
+        let y = t.rows * i
+        let h = env.Math.min(t.rows, t.height - y)
+        let image = allocate(t, 16 * t.width * h, storage, false)
+        let group = entries.slice()
+        group.push(binding(6, image))
+        if t.bands > 1 {
+            let bounds = browser.New(env.Uint32Array, [y, h, 0, 0])
+            group.push(binding(38, upload(t, bounds, flags.UNIFORM)))
+        }
+        let bindings = d.createBindGroup(browser.Object.{ layout: t.trace.getBindGroupLayout(0), entries: group })
+        t.dispatches.push(browser.Object.{ group: bindings, height: env.Math.ceil(h / 8) })
+        output.push(binding(if i == 0 {
+            0
+        } else {
+            11 + i
+        }, image))
+    }
     if t.guided {
         output.push(browser.Object.{ binding: 2, resource: t.feature })
     }
@@ -1285,8 +1373,8 @@ func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, pack
 
 func printFrame(t: browser.Value, enc: browser.Value) {
     let r = t.renderer
-    let texture = t.options.target ?? r.context.getCurrentTexture()
-    check(texture.width == r.width && texture.height == r.height && texture.format == r.format, "Capture target must match the live frame")
+    let texture = t.target ?? r.context.getCurrentTexture()
+    check(texture.width == t.width && texture.height == t.height && texture.format == r.format, "Capture target changed during exposure")
     let color = browser.Object.{ view: texture.createView(), loadOp: "clear", storeOp: "store" }
     let pass = enc.beginRenderPass(browser.Object.{ colorAttachments: [color] })
     pass.setPipeline(t.print)
@@ -1384,7 +1472,7 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
     let r = t.renderer
     let d = t.device
     let o = t.options
-    let info = browser.Object.{ samples: 0, cancelled: false, total: t.samples, elapsedMs: 0 }
+    let info = browser.Object.{ samples: 0, cancelled: false, total: t.samples, elapsedMs: 0, width: t.width, height: t.height, bands: t.bands }
     if cancelled(t) {
         info.cancelled = true
         return info
@@ -1402,6 +1490,9 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
     if t.guided {
         source = guideKernel(source)
     }
+    if t.bands > 1 {
+        source = bandKernel(source)
+    }
     let module = d.createShaderModule(browser.Object.{ code: source })
     let compute = browser.Object.{ module: module, entryPoint: "main" }
     if t.mapped {
@@ -1413,11 +1504,11 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
         }
         compute.constants.spotlights = 1
     }
-    let display = d.createShaderModule(browser.Object.{ code: printCode(t.graded, t.guided) })
+    let display = d.createShaderModule(browser.Object.{ code: printCode(t.graded, t.guided, t.bands, t.width * t.rows) })
     let vertex = browser.Object.{ module: display, entryPoint: "vs" }
     let fragment = browser.Object.{ module: display, entryPoint: "fs", targets: [browser.Object.{ format: r.format }] }
     if t.guided {
-        let pixel = 2 * meta.values[3] / r.height
+        let pixel = 2 * meta.values[3] / t.height
         let focus = meta.values[31]
         fragment.constants = browser.Object.{ footprint: pixel, focus: if focus > 0 {
             1 / focus
@@ -1445,8 +1536,7 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
     }
     bindTrace(t, meta, state, packed)
     let frame = meta.words.subarray(18, 19)
-    let w = env.Math.ceil(r.width / 8)
-    let h = env.Math.ceil(r.height / 8)
+    let w = env.Math.ceil(t.width / 8)
     // Update one word per sample. Only a completed sample is displayed
     // and no display filter ever feeds back into the HDR accumulation.
     for i in 0..t.samples {
@@ -1459,8 +1549,10 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
         let enc = d.createCommandEncoder()
         let pass = enc.beginComputePass()
         pass.setPipeline(t.trace)
-        pass.setBindGroup(0, t.traceBindings)
-        pass.dispatchWorkgroups(w, h)
+        for strip in t.dispatches {
+            pass.setBindGroup(0, strip.group)
+            pass.dispatchWorkgroups(w, strip.height)
+        }
         pass.end()
         let show = i == 0 || i + 1 == t.samples || (i + 1) % t.interval == 0
         if show {
@@ -1485,14 +1577,15 @@ func capture(world: browser.Value, options: browser.Value) -> browser.Value {
     check(r && r.drawn && !r.closed, "Draw a scene before tracing")
     check(!r.tracing, "A capture is already in progress")
     check(world.camera && world.config, "Expected a scene with camera and mesh data")
-    let meta = metadata(r, world.camera, o)
     let t = browser.Object.{ device: r.device, config: world.config, renderer: r, options: o, buffers: [], start: env.performance.now() }
+    layoutTarget(t)
+    let meta = metadata(t, world.camera, o)
     if !o.lights {
         t.sun = studioSun(world)
     }
     t.mapped = o.textured ?? true
     t.graded = !(!(r.film && r.film.lut))
-    t.settings = printSettings(r, o)
+    t.settings = printSettings(t, o)
     t.samples = integer(o.samples ?? 32, 1, 4096)
     let sampling = o.sampling ?? "independent"
     check(sampling == "independent" || sampling == "sobol", "Expected independent or sobol sampling")
