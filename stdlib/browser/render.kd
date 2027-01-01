@@ -1218,8 +1218,6 @@ func printShader() -> str {
     return printCode(false, false, 1, 0, false, false)
 }
 
-// The first camera ray supplies one guide for the entire exposure.
-// Both packed and textured paths evaluate the surface before this hook.
 func sampleError() -> str {
     var code = ""
     code += "// Each dispatch adds one sample. Welford's update for the trace\n"
@@ -1232,7 +1230,9 @@ func sampleError() -> str {
     return code
 }
 
-func guideKernel(base: str, guided: bool) -> str {
+// Both packed and textured paths evaluate the surface before this hook.
+// A wavelet guide can switch from the first ray to a directly visible light.
+func guideKernel(base: str, guided: bool, wave: bool) -> str {
     let insert = base.indexOf("let n = surface.normal;")
     let storeAt = base.indexOf("accum_rgba[pix_idx] =")
     let end = base.indexOf("\n}", storeAt)
@@ -1258,11 +1258,25 @@ func guideKernel(base: str, guided: bool) -> str {
     code += "    let pigment = dot(color,vec4u(1,64,4096,262144));\n"
     code += "    return vec2u(direction | (pigment<<16u),distance | (pigment>>16u));\n"
     code += "}\n"
-    code += base.slice(0, insert)
-    code += "if scene_meta.frame==0u && bounce==0u \x7b guide = captureFeatures(hit.t*dot(rd,scene_meta.cam_fwd),mat,surface.normal,emit); }\n"
+    if wave {
+        // A subpixel emitter may first appear late in the exposure.
+        // Keep its guide even if subsequent rays hit the surface behind it.
+        let hit = "if (q_hit.hit) \x7b"
+        code += "var<private> directEmitter:bool;\n"
+        code += rewrite(base.slice(0, insert), hit, hit + " if bounce==0u \x7b directEmitter=true; }", 1)
+        code += "if bounce==0u \x7b directEmitter=any(emit>vec3f(0.)); }\n"
+        code += "if bounce==0u && (scene_meta.frame==0u || directEmitter) \x7b guide=captureFeatures(hit.t*dot(rd,scene_meta.cam_fwd),mat,surface.normal,emit); }\n"
+    } else {
+        code += base.slice(0, insert)
+        code += "if scene_meta.frame==0u && bounce==0u \x7b guide = captureFeatures(hit.t*dot(rd,scene_meta.cam_fwd),mat,surface.normal,emit); }\n"
+    }
     code += "            " + base.slice(insert, storeAt)
     code += sampleError()
-    code += "if scene_meta.frame==0u \x7b\n"
+    if wave {
+        code += "if scene_meta.frame==0u || directEmitter \x7b\n"
+    } else {
+        code += "if scene_meta.frame==0u \x7b\n"
+    }
     code += "    textureStore(atlas,gid.xy,vec4u(guide,0u,0u));\n"
     code += "}\n"
     return code + base.slice(end)
@@ -1378,6 +1392,30 @@ func waveKernel(bands: f64, span: f64) -> str {
     code += "fn tap(i:i32)->f32 \x7b\n"
     code += "    return select(select(1.,4.,abs(i)==1),6.,i==0);\n"
     code += "}\n"
+    code += "// An isolated path can dominate its own variance and defeat range\n"
+    code += "// filtering. Only estimate a replacement on a supported surface. Keep\n"
+    code += "// emitters, steady reflections and silhouettes outside this test.\n"
+    code += "fn limitOutlier(p:vec2i,a:Feature,c:vec4f)->vec4f \x7b\n"
+    code += "    let power=dot(c.rgb,c.rgb);\n"
+    code += "    if spacing!=1u || a.depth<=0. || a.tone.w>.5 || a.tone.w<.04 || c.a<max(.16*power,1.e-10) \x7breturn c;}\n"
+    code += "    var sum=vec4f(0.);\n"
+    code += "    var count=0.;\n"
+    code += "    for(var y=-1;y<=1;y++)\x7b\n"
+    code += "        for(var x=-1;x<=1;x++)\x7b\n"
+    code += "            if x==0 && y==0 \x7bcontinue;}\n"
+    code += "            let q=p+vec2i(x,y);\n"
+    code += "            if any(q<vec2i(0)) || any(q>=vec2i(look.size)) \x7bcontinue;}\n"
+    code += "            let sample=readPixel(q);\n"
+    code += "            if 4.*dot(sample.rgb,sample.rgb)>=power \x7breturn c;}\n"
+    code += "            if mismatch(a,features(q),1.5)>2.0 \x7bcontinue;}\n"
+    code += "            sum+=sample;\n"
+    code += "            count+=1.;\n"
+    code += "        }\n"
+    code += "    }\n"
+    code += "    if count<4. || dot(sum.rgb,sum.rgb)<=0. \x7breturn c;}\n"
+    code += "    let local=vec4f(sum.rgb/count,sum.a/(count*count));\n"
+    code += "    return mix(c,local,smoothstep(0.,.02,look.denoise));\n"
+    code += "}\n"
     code += "// Start with the same footprint as guided filtering. Subsequent\n"
     code += "// scales use the cubic spline kernel with holes. Carry the estimated\n"
     code += "// variance in W so low noise regions need progressively less averaging.\n"
@@ -1388,7 +1426,7 @@ func waveKernel(bands: f64, span: f64) -> str {
     code += "    let a=features(p);\n"
     code += "    let coc=blurRadius(a.depth);\n"
     code += "    let conf=1./(1.+0.69*coc*coc);\n"
-    code += "    let center=readPixel(p);\n"
+    code += "    let center=limitOutlier(p,a,readPixel(p));\n"
     code += "    // A noisy neighbor must not inject variance into a converged\n"
     code += "    // light or background. Leave black samples eligible for indirect\n"
     code += "    // light since few paths may have reached a dim patch.\n"
@@ -3083,7 +3121,7 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
         source = litSkyKernel(source, t.panes.length > 0, t.stratified)
     }
     if t.guided || t.noise {
-        source = guideKernel(source, t.guided)
+        source = guideKernel(source, t.guided, t.wave)
     }
     if t.bands > 1 {
         source = bandKernel(source)
