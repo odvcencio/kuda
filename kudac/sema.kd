@@ -293,6 +293,8 @@ func sema_init_syms(blob: []u8) -> void {
     fl_bind_tuple = ast_find_sym(blob, "tuple_bind")
     fl_tuple_expr = ast_find_sym(blob, "tuple_expr")
     fl_tuple_type = ast_find_sym(blob, "tuple_type")
+    fl_grad_of_sym = ast_find_sym(blob, "grad_of_expr")
+    fl_value_and_grad_sym = ast_find_sym(blob, "value_and_grad_expr")
     fl_let_sym = ast_find_sym(blob, "let_stmt")
     fl_func_type = ast_find_sym(blob, "func_type")
     fl_func_params = ast_find_sym(blob, "func_params")
@@ -9057,6 +9059,9 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
     if sym == fl_array || sym == fl_tuple_expr {
         return fl_literal(src, n)
     }
+    if sym == fl_grad_of_sym || sym == fl_value_and_grad_sym {
+        return fl_grad_intrinsic(src, n, sym == fl_value_and_grad_sym)
+    }
     if sym == fl_int {
         fl_wide_literal(src, n)
     }
@@ -9670,6 +9675,10 @@ var fl_tuple_expr: u32
 
 var fl_tuple_type: u32
 
+var fl_grad_of_sym: u32
+
+var fl_value_and_grad_sym: u32
+
 var fl_let_sym: u32
 
 var fl_lambda: u32
@@ -9717,6 +9726,11 @@ func fl_tuple(src: []u8, pattern: u32, rhs: u32) {
             }
         } else if sym == fl_int || sym == g_sym_string_lit || sym == g_ssym_struct_literal {
             fl_diag(3304, rhs)
+        }
+    } else if v.named != 0 {
+        let namedArity = fl_grad_tuple_arity(ty_text(v.named))
+        if namedArity != 0 && size != namedArity {
+            fl_diag(3304, pattern)
         }
     }
     var name = lw_next[lw_first[pattern]]
@@ -12361,10 +12375,199 @@ func fl_contract_word(src: []u8, word: str, post: bool, single: bool) -> bool {
     return false
 }
 
-func fl_contracts(src: []u8, di: u32, n: u32) {
-    let ret = fl_text(src, fl_result)
-    if fl_attr(src, di, "grad") != AST_SYM_NONE && ((ret != "f64" && ret != "f32") || fl_child(n, g_sym_uses_clause) != 0) {
+func fl_grad_sig_ok(src: []u8, di: u32, outRet: &mut u32, outArity: &mut usize) -> bool {
+    if di == AST_SYM_NONE || ast_kind[di] != AST_DECL_FN {
+        return false
+    }
+    let ga = fl_attr(src, di, "grad")
+    if ga == AST_SYM_NONE {
+        return false
+    }
+    if fl_child(attr_node[ga], g_ssym_attr_arg) != 0 {
+        return false
+    }
+    let fnNode = ast_cst_node[di]
+    if fnNode == 0 || fl_child(fnNode, g_sym_param) != 0 || fl_child(fnNode, g_ssym_type_params) != 0 || fl_child(fnNode, g_sym_uses_clause) != 0 {
+        return false
+    }
+    let retNode = fl_after(src, fnNode, "->")
+    let ret = fl_text(src, retNode)
+    if ret != "f64" && ret != "f32" {
+        return false
+    }
+    let params = fl_child(fnNode, g_sym_param_list)
+    if params == 0 {
+        return false
+    }
+    var pCount: usize
+    var ch = lw_first[params]
+    while ch != 0 {
+        if fl_sym(ch) == g_sym_param {
+            pCount += 1
+            let pty = fl_text(src, lw_last[ch])
+            if pty != ret {
+                return false
+            }
+        }
+        ch = lw_next[ch]
+    }
+    if pCount < 1 || pCount > 8 {
+        return false
+    }
+    * outRet = retNode
+    * outArity = pCount
+    return true
+}
+
+func fl_grad_tuple_arity(text: str) -> usize {
+    if text.len < 5 || text[0] != 40 || text[text.len - 1] != 41 {
+        return 0
+    }
+    var depth: usize
+    var count: usize = 1
+    var hasInnerComma = false
+    for i in 1..text.len - 1 {
+        let c = text[i]
+        if c == 40 {
+            depth += 1
+        } else if c == 41 {
+            if depth == 0 {
+                return 0
+            }
+            depth -= 1
+        } else if c == 44 && depth == 0 {
+            hasInnerComma = true
+            count += 1
+        }
+    }
+    if depth != 0 || !hasInnerComma {
+        return 0
+    }
+    return count
+}
+
+func fl_grad_arg_ok(src: []u8, ch: u32, v: FlowValue, want: str) -> bool {
+    let got = ty_text(ty_value(src, v))
+    if got.len == 0 {
+        let sym = fl_sym(ch)
+        if sym == fl_float || sym == fl_int {
+            return true
+        }
+        if v.shape != 0 {
+            let st = fl_text(src, v.shape)
+            if st.len != 0 && st != want && (st == "f64" || st == "f32" || st == "i64" || st == "i32" || st == "u64" || st == "u32" || st == "bool" || st == "str") {
+                return false
+            }
+        }
+        return true
+    }
+    return got == want
+}
+
+func fl_grad_append(buf: []mut u8, pos: &mut usize, s: str) {
+    for i in 0..s.len {
+        if *pos < buf.len {
+            buf[*pos] = s[i]
+            * pos += 1
+        }
+    }
+}
+
+func fl_grad_tuple_type(elem: str, n: usize, outer: bool) -> u32 {
+    var buf: [128]u8
+    var p: usize
+    if outer {
+        fl_grad_append(buf[..], &mut p, "(")
+        fl_grad_append(buf[..], &mut p, elem)
+        fl_grad_append(buf[..], &mut p, ", ")
+    }
+    fl_grad_append(buf[..], &mut p, "(")
+    for i in 0..n {
+        if i != 0 {
+            fl_grad_append(buf[..], &mut p, ", ")
+        }
+        fl_grad_append(buf[..], &mut p, elem)
+    }
+    fl_grad_append(buf[..], &mut p, ")")
+    if outer {
+        fl_grad_append(buf[..], &mut p, ")")
+    }
+    return ty_intern(buf[0..p].as_str())
+}
+
+func fl_grad_intrinsic(src: []u8, n: u32, wantValue: bool) -> FlowValue {
+    var out: FlowValue
+    var argIdx: usize
+    var targetDi: u32 = AST_SYM_NONE
+    var retNode: u32
+    var arity: usize
+    var retTy: u32
+    var ok = true
+    var ch = lw_next[lw_next[lw_first[n]]]
+    while ch != 0 && ch != lw_last[n] {
+        if fl_sym(ch) == g_ssym_comma {
+            ch = lw_next[ch]
+            continue
+        }
+        if argIdx == 0 {
+            if fl_sym(ch) != g_sym_identifier {
+                ok = false
+            } else {
+                let want = fl_text(src, ch)
+                for di in 0..g_ast_decl_count {
+                    if ast_kind[di] == AST_DECL_FN && ast_src_eq(src, ast_name_start[di], ast_name_end[di], want) {
+                        targetDi = di as u32
+                        break
+                    }
+                }
+                if !fl_grad_sig_ok(src, targetDi, &mut retNode, &mut arity) {
+                    ok = false
+                } else {
+                    retTy = ty_intern(fl_text(src, retNode))
+                }
+            }
+        } else {
+            ty_expect(ch, retTy)
+            let v = fl_visit(src, ch, true)
+            if ok && retTy != 0 {
+                ty_check(retTy, ty_value(src, v), ch)
+                if !fl_grad_arg_ok(src, ch, v, fl_text(src, retNode)) {
+                    ok = false
+                }
+            }
+        }
+        argIdx += 1
+        ch = lw_next[ch]
+    }
+    if !ok || argIdx != 1 + arity {
         fl_diag(2602, n)
+        return out
+    }
+    let elem = fl_text(src, retNode)
+    if !wantValue && arity == 1 {
+        out.shape = retNode
+        out.named = retTy
+        return out
+    }
+    if !wantValue {
+        out.named = fl_grad_tuple_type(elem, arity, false)
+        return out
+    }
+    if arity == 1 {
+        out.named = fl_grad_tuple_type(elem, 2, false)
+        return out
+    }
+    out.named = fl_grad_tuple_type(elem, arity, true)
+    return out
+}
+
+func fl_contracts(src: []u8, di: u32, n: u32) {
+    if fl_attr(src, di, "grad") != AST_SYM_NONE {
+        var gradRet: u32
+        var gradArity: usize
+        if !fl_grad_sig_ok(src, di, &mut gradRet, &mut gradArity) {
+            fl_diag(2602, n)
+        }
     }
     for i in ast_attr_start[di]..ast_attr_start[di] + ast_attr_count[di] {
         let post = ast_src_eq(src, attr_name_start[i], attr_name_end[i], "ensures")

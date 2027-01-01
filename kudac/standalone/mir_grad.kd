@@ -1,0 +1,2021 @@
+pkg main
+
+// Compile-time reverse-mode SSA automatic differentiation on MIR (`@grad`).
+//
+// Each `@grad` function `func f(x0: T, ..., x_{k-1}: T) -> T` (T in {f32, f64},
+// 1 <= k <= 8, pure with zero `uses` rows) can be differentiated with:
+//   - `@grad_of(f, x0, ...)`        -> T (k == 1) or (T, ..., T) (k >= 2)
+//   - `@value_and_grad(f, x0, ...)` -> (T, T) (k == 1) or (T, (T, ..., T)) (k >= 2)
+//
+// Every `(f, wantValue)` pair synthesizes a dedicated MIR-compiled Routine whose
+// forward pass executes once with strict IEEE-754 arithmetic (no reassociation
+// or contraction) and whose reverse pass walks the acyclic primal DAG in reverse
+// topological order, failing closed with KD2602 on any unsupported construct.
+const (
+    GradMaxEntries: usize = 512
+    GradMaxInsts: usize = 4096
+    GradMaxBlocks: usize = 256
+    GradMaxArgs: usize = 8192
+    GradMaxParams: usize = 8
+)
+
+struct GradEntry {
+    primal: usize,
+    fnId: usize,
+    wantValue: bool,
+    arity: usize,
+    scalarTy: usize,
+    retTy: usize,
+    at: usize,
+}
+
+var gradMarked: [FunctionSlots]bool
+
+var gradEntries: [GradMaxEntries]GradEntry
+
+var gradEntryCount: usize
+
+var gradEntryByFn: [FunctionSlots]u16
+
+var gradActive: [FunctionSlots]bool
+
+// Snapshot of the primal function's SSA MIR during differentiation.
+var grInsts: [GradMaxInsts]Inst
+
+var grInstCount: usize
+
+var grBlocks: [GradMaxBlocks]MirBlock
+
+var grBlockCount: usize
+
+var grArgs: [GradMaxArgs]usize
+
+var grFrom: [GradMaxArgs]usize
+
+var grArgCount: usize
+
+var grOrder: [GradMaxBlocks]usize
+
+var grPlaced: usize
+
+var grRpoPos: [GradMaxBlocks]usize
+
+var grRetVal: usize
+
+var grExitBlock: usize
+
+var grRetStore: [GradMaxInsts]bool // thrifty-mode MStore into MOut holding primal return
+
+var grNeeded: [GradMaxInsts]bool // reverse-reachable from grRetVal through diff dataflow
+
+var grOrderSeen: [GradMaxBlocks]bool
+
+var grPrimalFn: usize
+
+var grPrimalArity: usize
+
+var grScalarTy: usize
+
+var grCallAt: usize
+
+var grIsMulti: bool
+
+var gradNameBuf: [16384]u8
+
+var gradNameEnd: usize
+
+// Per-primal-instruction analysis arrays.
+var grUseCount: [GradMaxInsts]usize
+
+var grParamIdx: [GradMaxInsts]u8 // 1-based parameter index, or 0
+
+var grAbsPart: [GradMaxInsts]bool // intermediate MBits/MAnd of math.abs idiom
+
+var grAbsArg: [GradMaxInsts]usize // primal float operand of math.abs idiom
+
+var grCallKind: [GradMaxInsts]u8 // builtin/nested kind for MCall
+
+var grCallTarget: [GradMaxInsts]usize // companion or nested VJP Routine
+
+var grCallResultSlot: [GradMaxInsts]usize // frame slot of nested VJP return tuple
+
+var grCallRetLoad: [GradMaxInsts]usize // for indirect-return MCall: the MLoad reading its result
+
+var grCallRetOf: [GradMaxInsts]usize // for that MLoad: the MCall producing its result
+
+var grCallFrame: [GradMaxInsts]bool // MFrame used solely as an MCall return slot
+
+// Mapping from primal block/instruction IDs into the synthesized grad MIR.
+var grFwdBlock: [GradMaxBlocks]usize
+
+var grFwdMap: [GradMaxInsts]usize
+
+var grValSlot: [GradMaxInsts]usize // frame slot + 1 for multi-block saved primal value
+
+var grAdjSlot: [GradMaxInsts]usize // frame slot + 1 for multi-block adjoint accumulator
+
+var grNeedsValSlot: [GradMaxInsts]bool // primal values read by reverse pass (floats + MPick conds)
+
+var grAdjSsa: [GradMaxInsts]usize // SSA adjoint value for single-block fast path
+
+var grParamAdjSsa: [GradMaxParams]usize // dedicated parameter adjoints for single-block fast path
+
+var grParamValSlot: [GradMaxParams]usize // frame slot + 1
+
+var grParamAdjSlot: [GradMaxParams]usize // frame slot + 1
+
+var grParamFwd: [GradMaxParams]usize // SSA value of gradFn parameter in entry block
+
+var grExecSlot: [GradMaxBlocks]usize // frame slot + 1 (1-byte/8-byte flag)
+
+var grCondSlot: [GradMaxBlocks]usize // frame slot + 1 (branch cond of primal block)
+
+var grZeroConst: usize
+
+var grOneConst: usize
+
+var grTwoConst: usize
+
+var grEntryBlock: usize
+
+var grCurBlock: usize
+
+const (
+    GCNone: u8 = 0
+    GCAbs: u8 = 1
+    GCSin: u8 = 2
+    GCCos: u8 = 3
+    GCTan: u8 = 4
+    GCExp: u8 = 5
+    GCLog: u8 = 6
+    GCTanh: u8 = 7
+    GCSqrt: u8 = 8
+    GCAsin: u8 = 9
+    GCAcos: u8 = 10
+    GCHypot: u8 = 11
+    GCNested: u8 = 12
+)
+
+func gradMark(d: usize, attrStart: usize, name: usize) {
+    gradMarked[d] = true
+}
+
+func gradEntryOf(f: usize) -> usize {
+    if f == 0 || f >= gradEntryByFn.len {
+        return 0
+    }
+    return gradEntryByFn[f] as usize
+}
+
+// Mutual-recursion edge tracker across @grad functions.
+const GradMaxEdges: usize = 512
+
+const GradReachLimit: usize = 256
+
+var grEdgeFrom: [GradMaxEdges]usize
+
+var grEdgeTo: [GradMaxEdges]usize
+
+var grEdgeCount: usize
+
+func gradRecordEdge(fromFn: usize, toFn: usize) {
+    for i in 0..grEdgeCount {
+        if grEdgeFrom[i] == fromFn && grEdgeTo[i] == toFn {
+            return
+        }
+    }
+    if grEdgeCount >= GradMaxEdges {
+        errorAt(grCallAt, "KD2602 @grad call graph exceeds cycle-check capacity")
+    }
+    grEdgeFrom[grEdgeCount] = fromFn
+    grEdgeTo[grEdgeCount] = toFn
+    grEdgeCount += 1
+}
+
+func gradCanReach(srcFn: usize, targetFn: usize) -> bool {
+    if srcFn == targetFn {
+        return true
+    }
+    var visited: [GradReachLimit]usize
+    var stack: [GradReachLimit]usize
+    var vCount: usize = 1
+    var sp: usize = 1
+    stack[0] = srcFn
+    visited[0] = srcFn
+    while sp > 0 {
+        sp -= 1
+        let cur = stack[sp]
+        for i in 0..grEdgeCount {
+            if grEdgeFrom[i] != cur {
+                continue
+            }
+            let nxt = grEdgeTo[i]
+            if nxt == targetFn {
+                return true
+            }
+            var seen = false
+            for j in 0..vCount {
+                if visited[j] == nxt {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                if vCount >= GradReachLimit || sp >= GradReachLimit {
+                    errorAt(grCallAt, "KD2602 @grad call graph exceeds reachability limit")
+                }
+                visited[vCount] = nxt
+                vCount += 1
+                stack[sp] = nxt
+                sp += 1
+            }
+        }
+    }
+    return false
+}
+
+func gradTrim(known: usize) {
+    for i in 0..gradEntryCount {
+        let f = gradEntries[i].fnId
+        if f > known {
+            if f < gradEntryByFn.len {
+                gradEntryByFn[f] = 0
+            }
+            gradEntries[i].fnId = 0
+        }
+    }
+    while gradEntryCount > 0 && gradEntries[gradEntryCount - 1].fnId == 0 {
+        gradEntryCount -= 1
+    }
+    var kept: usize
+    for i in 0..grEdgeCount {
+        if grEdgeFrom[i] <= known && grEdgeTo[i] <= known {
+            grEdgeFrom[kept] = grEdgeFrom[i]
+            grEdgeTo[kept] = grEdgeTo[i]
+            kept += 1
+        }
+    }
+    grEdgeCount = kept
+}
+
+func gradSynthName(baseName: str, wantValue: bool) -> str {
+    let suffix = if wantValue {
+        "__value_and_grad"
+    } else {
+        "__grad"
+    }
+    if baseName.len + suffix.len > gradNameBuf.len - gradNameEnd {
+        return baseName
+    }
+    let start = gradNameEnd
+    for i in 0..baseName.len {
+        gradNameBuf[gradNameEnd] = baseName[i]
+        gradNameEnd += 1
+    }
+    for i in 0..suffix.len {
+        gradNameBuf[gradNameEnd] = suffix[i]
+        gradNameEnd += 1
+    }
+    return gradNameBuf[start..gradNameEnd].as_str()
+}
+
+func gradHasUsesClause(d: usize) -> bool {
+    var i = decls[d].start
+    let end = decls[d].body
+    if end == 0 || end <= i {
+        return false
+    }
+    while i < end {
+        if tokens[i].kind == 1 && tokens[i].word == "uses" {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func gradValidateDecl(d: usize, at: usize) -> usize {
+    if d == 0 || decls[d].kind != Function {
+        errorAt(at, "KD2602 @grad target must be a function")
+    }
+    let name = tokens[decls[d].name].word
+    if !gradMarked[d] {
+        errorAt(at, join("KD2602 function ", name, " must be annotated with @grad"))
+    }
+    if decls[d].body == 0 || decls[d].receiver != 0 || isGeneric(d) {
+        errorAt(at, join("KD2602 @grad function ", name, " must be a non-generic free function with a body"))
+    }
+    if gradHasUsesClause(d) {
+        errorAt(at, join("KD2602 @grad function ", name, " must be pure (no uses rows)"))
+    }
+    let f = instance(d, noTypes)
+    let ret = funcs[f].result
+    if ret != F64 && ret != F32 {
+        errorAt(at, join("KD2602 @grad function ", name, " must return f32 or f64"))
+    }
+    if funcs[f].args < 1 || funcs[f].args > GradMaxParams {
+        errorAt(at, join("KD2602 @grad function ", name, " must take between 1 and 8 scalar parameters"))
+    }
+    for j in 0..funcs[f].args {
+        if formal[funcs[f].firstArg + j].ty != ret {
+            errorAt(at, join("KD2602 @grad function ", name, " parameters must all match return type"))
+        }
+    }
+    return f
+}
+
+func gradRetType(scalarTy: usize, arity: usize, wantValue: bool) -> usize {
+    if !wantValue && arity == 1 {
+        return scalarTy
+    }
+    var parts: [GradMaxParams]usize
+    for j in 0..arity {
+        parts[j] = scalarTy
+    }
+    if !wantValue {
+        return tupleOf(parts[0..arity])
+    }
+    if arity == 1 {
+        var pair: [2]usize = [scalarTy, scalarTy]
+        return tupleOf(pair[0..2])
+    }
+    let inner = tupleOf(parts[0..arity])
+    var outer: [2]usize = [scalarTy, inner]
+    return tupleOf(outer[0..2])
+}
+
+func gradEnsure(primalFn: usize, wantValue: bool, at: usize) -> usize {
+    for i in 0..gradEntryCount {
+        let e = gradEntries[i]
+        if e.fnId != 0 && e.primal == primalFn && e.wantValue == wantValue {
+            return e.fnId
+        }
+    }
+    if gradEntryCount >= GradMaxEntries {
+        errorAt(at, "KD2602 too many @grad instances in program")
+    }
+    if nfunc + 1 >= firstRoutine {
+        full(at, nfunc, "functions")
+    }
+    let pd = funcs[primalFn].decl
+    let arity = funcs[primalFn].args
+    let scalarTy = funcs[primalFn].result
+    let retTy = gradRetType(scalarTy, arity, wantValue)
+    if nformal + arity > formalTop {
+        full(at, nformal, "parameters")
+    }
+    if ndecl + 1 == decls.len {
+        full(at, ndecl, "declarations")
+    }
+    let nameTok = addToken(1, gradSynthName(tokens[decls[pd].name].word, wantValue), 0, 0, 0)
+    let hd = hiddenDecl(Function, nameTok)
+    decls[hd].ns = decls[pd].ns
+    decls[hd].attr = nameTok
+    decls[hd].body = 0
+    let first = nformal
+    for j in 0..arity {
+        formal[nformal] = Member.{ name: formal[funcs[primalFn].firstArg + j].name, ty: scalarTy }
+        nformal += 1
+    }
+    nfunc += 1
+    let fnId = nfunc
+    funcs[fnId] = Routine.{ decl: hd, result: retTy, args: arity, firstArg: first, from: at, by: currentFn }
+    let idx = gradEntryCount
+    gradEntries[idx] = GradEntry.{ primal: primalFn, fnId: fnId, wantValue: wantValue, arity: arity, scalarTy: scalarTy, retTy: retTy, at: at }
+    gradEntryCount += 1
+    gradEntryByFn[fnId] = (idx + 1) as u16
+    convention(fnId)
+    return fnId
+}
+
+// --- Frontend intrinsics ---
+func gradExpr(wantValue: bool) -> usize {
+    let at = pos - 1
+    needSym(SymLParen)
+    let close = tokens[pos - 1].mate
+    if tokens[pos].kind != 1 {
+        errorAt(pos, "KD2602 expected a @grad function identifier as first argument")
+    }
+    let fnTok = pos
+    let fnName = ident()
+    let d = lookup(namespace, fnName)
+    if d == 0 {
+        errorAt(fnTok, join("KD2602 unknown @grad function ", fnName, ""))
+    }
+    let primalFn = gradValidateDecl(d, fnTok)
+    let arity = funcs[primalFn].args
+    let scalarTy = funcs[primalFn].result
+    let gradFn = gradEnsure(primalFn, wantValue, at)
+    var args: [ParameterLimit]Argument
+    var ready: usize
+    if funcs[gradFn].size != 0 {
+        ready = slot(funcs[gradFn].size)
+    }
+    var n: usize
+    while takeSym(SymComma) {
+        if isSym(SymRParen) {
+            break
+        }
+        if n == arity {
+            errorAt(pos, join("KD2602 wrong number of arguments for @grad function ", fnName, ""))
+        }
+        let argAt = pos
+        let t = value(scalarTy)
+        requireType(t, scalarTy, argAt)
+        args[n] = keepArgument(gradFn, n, t, ready, close)
+        n += 1
+    }
+    needSym(SymRParen)
+    if n != arity {
+        errorAt(at, join("KD2602 wrong number of arguments for @grad function ", fnName, ""))
+    }
+    callToken = at
+    let resTy = emitCall(gradFn, args[0..n], ready)
+    callToken = 0
+    return resTy
+}
+
+func mirGradExpr(wantValue: bool) -> !Node {
+    let at = pos - 1
+    needSym(SymLParen)
+    if tokens[pos].kind != 1 {
+        errorAt(pos, "KD2602 expected a @grad function identifier as first argument")
+    }
+    let fnTok = pos
+    let fnName = ident()
+    let d = lookup(namespace, fnName)
+    if d == 0 {
+        errorAt(fnTok, join("KD2602 unknown @grad function ", fnName, ""))
+    }
+    let primalFn = gradValidateDecl(d, fnTok)
+    let arity = funcs[primalFn].args
+    let scalarTy = funcs[primalFn].result
+    let gradFn = gradEnsure(primalFn, wantValue, at)
+    var args: [GradMaxParams]Node
+    var n: usize
+    while takeSym(SymComma) {
+        if isSym(SymRParen) {
+            break
+        }
+        if n == arity {
+            errorAt(pos, join("KD2602 wrong number of arguments for @grad function ", fnName, ""))
+        }
+        let x = mirArgument(mirValue(scalarTy)?, scalarTy)?
+        args[n] = x
+        n += 1
+    }
+    needSym(SymRParen)
+    if n != arity {
+        errorAt(at, join("KD2602 wrong number of arguments for @grad function ", fnName, ""))
+    }
+    return mirCalled(gradFn, args[0..n])
+}
+
+// --- MIR building helpers for the synthesized grad function ---
+func grEmitConst(ty: usize, bits: usize) -> usize {
+    return mirLeaf(MConst, ty, bits)
+}
+
+func grEmitFloatConst(ty: usize, val: f64) -> usize {
+    if ty == F64 {
+        return grEmitConst(F64, math.f64_bits(val) as usize)
+    }
+    return grEmitConst(F32, math.f32_bits(val as f32) as usize)
+}
+
+func grEmitInst(b: usize, op: usize, ty: usize, a: usize, bb: usize, c: usize, s: usize, n: usize) -> usize {
+    let i = mirNew(op, ty)
+    if mirHalted {
+        errorAt(grCallAt, "KD2602 @grad function exceeds MIR capacity")
+    }
+    insts[i].a = a
+    insts[i].b = bb
+    insts[i].c = c
+    insts[i].s = s
+    insts[i].n = n
+    insts[i].at = grCallAt
+    mirInsert(b, blocks[b].last, i)
+    return i
+}
+
+func grEmitBin(b: usize, op: usize, ty: usize, a: usize, bb: usize) -> usize {
+    return grEmitInst(b, op, ty, a, bb, 0, 0, 0)
+}
+
+func grEmitUn(b: usize, op: usize, ty: usize, a: usize) -> usize {
+    return grEmitInst(b, op, ty, a, 0, 0, 0, 0)
+}
+
+func grEmitPick(b: usize, ty: usize, whenTrue: usize, whenFalse: usize, cond: usize) -> usize {
+    return grEmitInst(b, MPick, ty, whenTrue, whenFalse, cond, 0, 0)
+}
+
+func grEmitFcmp(b: usize, rel: usize, a: usize, bb: usize) -> usize {
+    return grEmitInst(b, MFcmp, Bool, a, bb, 0, rel, 0)
+}
+
+func grEmitConv(b: usize, toTy: usize, fromTy: usize, a: usize) -> usize {
+    return grEmitInst(b, MConv, toTy, a, 0, 0, fromTy, 0)
+}
+
+func grEmitLoadSlot(b: usize, slotPlus1: usize, ty: usize) -> usize {
+    let base = mirLeaf(MFrame, MirPtr, slotPlus1 - 1)
+    return grEmitInst(b, MLoad, ty, base, 0, 0, 0, 0)
+}
+
+func grEmitStoreSlot(b: usize, slotPlus1: usize, ty: usize, val: usize) {
+    let base = mirLeaf(MFrame, MirPtr, slotPlus1 - 1)
+    let _st = grEmitInst(b, MStore, ty, base, 0, val, 0, 0)
+}
+
+func grEmitStoreOff(b: usize, base: usize, off: usize, ty: usize, val: usize) {
+    let _st = grEmitInst(b, MStore, ty, base, 0, val, 0, off)
+}
+
+func grEmitLoadOff(b: usize, base: usize, off: usize, ty: usize) -> usize {
+    return grEmitInst(b, MLoad, ty, base, 0, 0, 0, off)
+}
+
+func grEmitJump(b: usize, target: usize) {
+    let _j = grEmitInst(b, MJump, Void, 0, 0, 0, 0, target)
+}
+
+func grEmitBranch(b: usize, cond: usize, tBlock: usize, fBlock: usize) {
+    let _br = grEmitInst(b, MBranch, Void, cond, 0, 0, fBlock, tBlock)
+}
+
+func grEmitRet(b: usize, val: usize) {
+    let _r = grEmitInst(b, MRet, Void, val, 0, 0, 0, 0)
+}
+
+func grEmitCall(b: usize, callee: usize, args: []usize, resTy: usize, callSlotPlus1: usize) -> usize {
+    if argCount + args.len >= mirArgs.len {
+        errorAt(grCallAt, "KD2602 @grad function exceeds MIR argument capacity")
+    }
+    let first = argCount
+    for x in args {
+        mirArgs[argCount] = x
+        mirFrom[argCount] = 0
+        argCount += 1
+    }
+    return grEmitInst(b, MCall, resTy, first, args.len, 0, callSlotPlus1, callee)
+}
+
+func grNewBlock() -> usize {
+    let b = mirNewBlock(0)
+    if mirHalted {
+        errorAt(grCallAt, "KD2602 @grad function exceeds MIR block capacity")
+    }
+    blocks[b].sealed = true
+    mirPlace(b)
+    return b
+}
+
+func grFloatBitsIs(x: usize, ty: usize, val: f64) -> bool {
+    if x == 0 || insts[x].op != MConst || insts[x].ty != ty {
+        return false
+    }
+    if ty == F64 {
+        return insts[x].n == (math.f64_bits(val) as usize)
+    }
+    return (insts[x].n & 0xffffffff) == (math.f32_bits(val as f32) as usize)
+}
+
+// --- Primal normalization, snapshotting & validation ---
+func grIsRetStore(i: usize) -> bool {
+    if insts[i].op != MStore || insts[i].b != 0 || insts[i].n != 0 || insts[i].ty != grScalarTy {
+        return false
+    }
+    return insts[insts[i].a].op == MOut
+}
+
+func grNormalizeSingleExit() {
+    var retBlocks: [GradMaxBlocks]usize
+    var retVals: [GradMaxBlocks]usize
+    var retCount: usize
+    for i in 0..GradMaxInsts {
+        grRetStore[i] = false
+    }
+    for k in 0..placed {
+        let b = mirOrder[k]
+        let end = blocks[b].last
+        if end != 0 && insts[end].op == MRet {
+            if retCount >= GradMaxBlocks {
+                errorAt(grCallAt, "KD2602 too many return blocks in @grad function")
+            }
+            var rv = insts[end].a
+            if rv == 0 {
+                // Handle indirect scalar return under thrifty/all-memory ABI.
+                var scan = insts[end].prev
+                while scan != 0 {
+                    if grIsRetStore(scan) {
+                        rv = insts[scan].c
+                        grRetStore[scan] = true
+                        break
+                    }
+                    scan = insts[scan].prev
+                }
+            }
+            if rv == 0 {
+                errorAt(grCallAt, "KD2602 @grad return block is missing scalar value")
+            }
+            retBlocks[retCount] = b
+            retVals[retCount] = rv
+            retCount += 1
+        }
+    }
+    if retCount == 0 {
+        errorAt(grCallAt, "KD2602 @grad function has no return path")
+    }
+    if retCount == 1 {
+        grExitBlock = retBlocks[0]
+        grRetVal = retVals[0]
+        return
+    }
+    let exitB = mirNewBlock(0)
+    if mirHalted {
+        errorAt(grCallAt, "KD2602 @grad function exceeds MIR block capacity")
+    }
+    blocks[exitB].sealed = true
+    mirPlace(exitB)
+    if argCount + retCount >= mirArgs.len {
+        errorAt(grCallAt, "KD2602 @grad function exceeds MIR argument capacity")
+    }
+    let phi = mirNew(MPhi, grScalarTy)
+    insts[phi].a = argCount
+    insts[phi].b = retCount
+    for r in 0..retCount {
+        let rb = retBlocks[r]
+        let end = blocks[rb].last
+        mirRemove(end)
+        let jmp = mirNew(MJump, Void)
+        insts[jmp].n = exitB
+        mirInsert(rb, blocks[rb].last, jmp)
+        mirArgs[argCount] = retVals[r]
+        mirFrom[argCount] = rb * 2
+        argCount += 1
+    }
+    mirInsert(exitB, 0, phi)
+    let ret = mirNew(MRet, Void)
+    insts[ret].a = phi
+    mirInsert(exitB, phi, ret)
+    grExitBlock = exitB
+    grRetVal = phi
+}
+
+func grRejectImpureRaw() {
+    let fnName = tokens[decls[funcs[grPrimalFn].decl].name].word
+    for k in 0..placed {
+        var i = blocks[mirOrder[k]].first
+        while i != 0 {
+            let op = insts[i].op
+            if op == MGlobal || op == MCopy || op == MZero || op == MFill || op == MSame || op == MMove || op == MSum || op == MAtomic || op == MResources || op == MFuncAddr || op == MCallInd || op == MCheck || op == MTrap {
+                errorAt(grCallAt, join("KD2602 @grad unsupported effect or op in ", fnName, ""))
+            }
+            if op == MStore && !grIsRetStore(i) {
+                errorAt(grCallAt, join("KD2602 @grad unsupported store in ", fnName, ""))
+            }
+            if op == MCall {
+                let callee = insts[i].n
+                let cd = funcs[callee].decl
+                let cname = tokens[decls[cd].name].word
+                let cns = decls[cd].ns
+                var retTy = insts[i].ty
+                if retTy == Void && !funcs[callee].direct {
+                    retTy = mirType(funcs[callee].result)
+                }
+                let okBuiltin = grIsAllowedBuiltin(cns, cd, cname, retTy, insts[i].b)
+                if !okBuiltin && !gradMarked[cd] {
+                    errorAt(grCallAt, join("KD2602 @grad does not support calling non-differentiable function ", cname, ""))
+                }
+            }
+            i = insts[i].next
+        }
+    }
+}
+
+func grIsAllowedBuiltin(cns: usize, cd: usize, cname: str, retTy: usize, nargs: usize) -> bool {
+    if retTy != F64 && retTy != F32 {
+        return false
+    }
+    let suffix = if retTy == F32 {
+        "_f32"
+    } else {
+        "_f64"
+    }
+    if cns == systemNS {
+        if nargs == 1 {
+            return cname == join("math_abs", suffix, "") || cname == join("math_sin", suffix, "") || cname == join("math_cos", suffix, "") || cname == join("math_tan", suffix, "") || cname == join("math_exp", suffix, "") || cname == join("math_asin", suffix, "") || cname == join("math_acos", suffix, "")
+        }
+        return nargs == 2 && cname == join("math_hypot", suffix, "")
+    }
+    if packagePath[cns] == "std.math" && nargs == 1 && !gradHasUsesClause(cd) {
+        let fsuf = if retTy == F32 {
+            "F32"
+        } else {
+            "F64"
+        }
+        return cname == join("Exp", fsuf, "") || cname == join("Log", fsuf, "") || cname == join("Tanh", fsuf, "") || cname == join("Sqrt", fsuf, "") || cname == join("Sin", fsuf, "") || cname == join("Cos", fsuf, "")
+    }
+    return false
+}
+
+func grSnapshotAndCheckDAG() {
+    for k in 0..placed {
+        mirSorted[k] = 0
+    }
+    mirEdges()
+    mirDominators()
+    if instCount >= GradMaxInsts {
+        errorAt(grCallAt, "KD2602 @grad function exceeds differentiable instruction limit")
+    }
+    if blockCount >= GradMaxBlocks || placed >= GradMaxBlocks {
+        errorAt(grCallAt, "KD2602 @grad function exceeds differentiable block limit")
+    }
+    if argCount >= GradMaxArgs {
+        errorAt(grCallAt, "KD2602 @grad function exceeds differentiable argument limit")
+    }
+    grInstCount = instCount
+    grBlockCount = blockCount
+    grArgCount = argCount
+    grPlaced = 0
+    for k in 0..blockCount + 1 {
+        grRpoPos[k] = 0
+        grOrderSeen[k] = false
+        grBlocks[k] = blocks[k]
+    }
+    for k in 0..placed {
+        let b = mirSorted[k]
+        if b == 0 || b > blockCount || mirRank[b] == 0 || grOrderSeen[b] {
+            continue
+        }
+        grOrderSeen[b] = true
+        grPlaced += 1
+        grOrder[grPlaced - 1] = b
+        grRpoPos[b] = grPlaced
+    }
+    // Reject any back-edge / cycle (loops are unsupported in @grad).
+    for k in 0..grPlaced {
+        let b = grOrder[k]
+        let myPos = grRpoPos[b]
+        for s in 0..mirExits(b) {
+            let to = mirTarget(b * 2 + s)
+            if to == 0 || grRpoPos[to] == 0 || myPos >= grRpoPos[to] {
+                errorAt(grCallAt, "KD2602 @grad does not support loops or cyclic control flow")
+            }
+        }
+    }
+    for i in 0..instCount + 1 {
+        grInsts[i] = insts[i]
+        grUseCount[i] = 0
+        grParamIdx[i] = 0
+        grAbsPart[i] = false
+        grAbsArg[i] = 0
+        grCallKind[i] = GCNone
+        grCallTarget[i] = 0
+        grCallResultSlot[i] = 0
+        grCallRetLoad[i] = 0
+        grCallRetOf[i] = 0
+        grCallFrame[i] = false
+        grFwdMap[i] = 0
+        grValSlot[i] = 0
+        grAdjSlot[i] = 0
+        grNeedsValSlot[i] = false
+        grNeeded[i] = false
+        grAdjSsa[i] = 0
+    }
+    for i in 0..argCount {
+        grArgs[i] = mirArgs[i]
+        grFrom[i] = mirFrom[i]
+    }
+    // Count uses across reachable blocks.
+    for k in 0..grPlaced {
+        var i = grBlocks[grOrder[k]].first
+        while i != 0 {
+            let op = grInsts[i].op
+            let u = mirUses(op)
+            if (u & UseA) != 0 && grInsts[i].a != 0 {
+                grUseCount[grInsts[i].a] += 1
+            }
+            if (u & UseB) != 0 && grInsts[i].b != 0 {
+                grUseCount[grInsts[i].b] += 1
+            }
+            if (u & UseC) != 0 && grInsts[i].c != 0 {
+                grUseCount[grInsts[i].c] += 1
+            }
+            if op == MPhi || op == MCall {
+                for idx in grInsts[i].a..grInsts[i].a + grInsts[i].b {
+                    if grArgs[idx] != 0 {
+                        grUseCount[grArgs[idx]] += 1
+                    }
+                }
+            }
+            i = grInsts[i].next
+        }
+    }
+    grIsMulti = grPlaced > 1
+}
+
+func grClassifyCall(i: usize) {
+    let callee = grInsts[i].n
+    let cd = funcs[callee].decl
+    let cname = tokens[decls[cd].name].word
+    let cns = decls[cd].ns
+    let nargs = grInsts[i].b
+    var retTy = grInsts[i].ty
+    if retTy == Void && !funcs[callee].direct {
+        retTy = mirType(funcs[callee].result)
+    }
+    if retTy != F64 && retTy != F32 {
+        errorAt(grCallAt, join("KD2602 @grad unsupported call return type in ", cname, ""))
+    }
+    let suffix = if retTy == F32 {
+        "_f32"
+    } else {
+        "_f64"
+    }
+    // 1. Check elementary math builtins in systemNS.
+    if cns == systemNS {
+        if nargs == 1 {
+            if cname == join("math_abs", suffix, "") {
+                grCallKind[i] = GCAbs
+                return
+            }
+            if cname == join("math_sin", suffix, "") {
+                grCallKind[i] = GCSin
+                grCallTarget[i] = routine(systemNS, join("math_cos", suffix, ""))
+                return
+            }
+            if cname == join("math_cos", suffix, "") {
+                grCallKind[i] = GCCos
+                grCallTarget[i] = routine(systemNS, join("math_sin", suffix, ""))
+                return
+            }
+            if cname == join("math_tan", suffix, "") {
+                grCallKind[i] = GCTan
+                grCallTarget[i] = routine(systemNS, join("math_cos", suffix, ""))
+                return
+            }
+            if cname == join("math_exp", suffix, "") {
+                grCallKind[i] = GCExp
+                return
+            }
+            if cname == join("math_asin", suffix, "") {
+                grCallKind[i] = GCAsin
+                return
+            }
+            if cname == join("math_acos", suffix, "") {
+                grCallKind[i] = GCAcos
+                return
+            }
+        } else if nargs == 2 && cname == join("math_hypot", suffix, "") {
+            grCallKind[i] = GCHypot
+            return
+        }
+    }
+    // 2. Authenticate std.math elementary functions (exact package + signature).
+    let fsuf = if retTy == F32 {
+        "F32"
+    } else {
+        "F64"
+    }
+    if packagePath[cns] == "std.math" && nargs == 1 && !gradHasUsesClause(cd) {
+        if cname == join("Exp", fsuf, "") {
+            grCallKind[i] = GCExp
+            return
+        }
+        if cname == join("Log", fsuf, "") {
+            grCallKind[i] = GCLog
+            return
+        }
+        if cname == join("Tanh", fsuf, "") {
+            grCallKind[i] = GCTanh
+            return
+        }
+        if cname == join("Sqrt", fsuf, "") {
+            grCallKind[i] = GCSqrt
+            return
+        }
+        if cname == join("Sin", fsuf, "") {
+            let cosDecl = lookup(cns, join("Cos", fsuf, ""))
+            if cosDecl != 0 && !gradHasUsesClause(cosDecl) {
+                let cosFn = instance(cosDecl, noTypes)
+                if funcs[cosFn].args == 1 && funcs[cosFn].result == retTy && formal[funcs[cosFn].firstArg].ty == retTy {
+                    grCallKind[i] = GCSin
+                    grCallTarget[i] = cosFn
+                    return
+                }
+            }
+        }
+        if cname == join("Cos", fsuf, "") {
+            let sinDecl = lookup(cns, join("Sin", fsuf, ""))
+            if sinDecl != 0 && !gradHasUsesClause(sinDecl) {
+                let sinFn = instance(sinDecl, noTypes)
+                if funcs[sinFn].args == 1 && funcs[sinFn].result == retTy && formal[funcs[sinFn].firstArg].ty == retTy {
+                    grCallKind[i] = GCCos
+                    grCallTarget[i] = sinFn
+                    return
+                }
+            }
+        }
+    }
+    // 3. Check nested @grad callee.
+    if gradMarked[cd] {
+        let valid = gradValidateDecl(cd, grCallAt)
+        if funcs[valid].result != retTy || funcs[valid].args != nargs {
+            errorAt(grCallAt, join("KD2602 nested @grad callee ", cname, " signature mismatch"))
+        }
+        if gradActive[valid] || gradCanReach(valid, grPrimalFn) {
+            errorAt(grCallAt, join("KD2602 recursive @grad call to ", cname, ""))
+        }
+        gradRecordEdge(grPrimalFn, valid)
+        grCallKind[i] = GCNested
+        grCallTarget[i] = gradEnsure(valid, true, grCallAt)
+        return
+    }
+    errorAt(grCallAt, join("KD2602 @grad does not support calling non-differentiable function ", cname, ""))
+}
+
+func grMatchAbsPattern(i: usize) -> bool {
+    let op = grInsts[i].op
+    let ty = grInsts[i].ty
+    if op != MBits || (ty != F64 && ty != F32) {
+        return false
+    }
+    let cleared = grInsts[i].a
+    if cleared == 0 || grInsts[cleared].op != MAnd || grUseCount[cleared] != 1 {
+        return false
+    }
+    var mask: usize = 0x7fffffffffffffff
+    var intTy = U64
+    if ty == F32 {
+        mask = 0x7fffffff
+        intTy = U32
+    }
+    if grInsts[cleared].ty != intTy {
+        return false
+    }
+    let ca = grInsts[cleared].a
+    let cb = grInsts[cleared].b
+    var bitsNode: usize
+    if grInsts[cb].op == MConst && (grInsts[cb].n & mask) == mask && (grInsts[cb].n == mask) {
+        bitsNode = ca
+    } else if grInsts[ca].op == MConst && grInsts[ca].n == mask {
+        bitsNode = cb
+    } else {
+        return false
+    }
+    if bitsNode == 0 || grInsts[bitsNode].op != MBits || grInsts[bitsNode].ty != intTy || grUseCount[bitsNode] != 1 {
+        return false
+    }
+    let x = grInsts[bitsNode].a
+    if x == 0 || grInsts[x].ty != ty {
+        return false
+    }
+    grAbsPart[cleared] = true
+    grAbsPart[bitsNode] = true
+    grAbsArg[i] = x
+    return true
+}
+
+func grMatchParamLoad(i: usize) -> usize {
+    let op = grInsts[i].op
+    if op == MParam {
+        return grInsts[i].n + 1
+    }
+    if op == MLoad && grInsts[i].b == 0 && grInsts[grInsts[i].a].op == MOut {
+        let off = grInsts[i].n
+        for j in 0..grPrimalArity {
+            let p = formal[funcs[grPrimalFn].firstArg + j]
+            if p.reg == 0 && p.offset == off && mirType(p.ty) == grInsts[i].ty {
+                return j + 1
+            }
+        }
+    }
+    return 0
+}
+
+func grValidatePrimal() {
+    let fnName = tokens[decls[funcs[grPrimalFn].decl].name].word
+    // First pass: detect math.abs idioms, parameter loads, and indirect-return math calls.
+    for k in 0..grPlaced {
+        var lastCall: [32]usize
+        var lastSlot: [32]usize
+        var lastCount: usize
+        var i = grBlocks[grOrder[k]].first
+        while i != 0 {
+            let pIdx = grMatchParamLoad(i)
+            if pIdx != 0 {
+                grParamIdx[i] = pIdx as u8
+            }
+            if grInsts[i].op == MBits && (grInsts[i].ty == F64 || grInsts[i].ty == F32) {
+                let _ok = grMatchAbsPattern(i)
+            }
+            if grInsts[i].op == MCall {
+                let callee = grInsts[i].n
+                if !funcs[callee].direct && grInsts[i].s != 0 && (funcs[callee].result == F64 || funcs[callee].result == F32) {
+                    let sOff = grInsts[i].s - 1
+                    var found = false
+                    for m in 0..lastCount {
+                        if lastSlot[m] == sOff {
+                            lastCall[m] = i
+                            found = true
+                            break
+                        }
+                    }
+                    if !found && lastCount < 32 {
+                        lastSlot[lastCount] = sOff
+                        lastCall[lastCount] = i
+                        lastCount += 1
+                    }
+                } else {
+                    lastCount = 0
+                }
+            } else if grInsts[i].op == MStore {
+                lastCount = 0
+            } else if grInsts[i].op == MLoad && grInsts[i].b == 0 && grInsts[i].n == 0 && grInsts[grInsts[i].a].op == MFrame {
+                let fr = grInsts[i].a
+                let sOff = grInsts[fr].n
+                for m in 0..lastCount {
+                    if lastSlot[m] == sOff && lastCall[m] != 0 {
+                        let c = lastCall[m]
+                        let rTy = mirType(funcs[grInsts[c].n].result)
+                        if grInsts[i].ty == rTy && grCallRetLoad[c] == 0 {
+                            grCallRetLoad[c] = i
+                            grCallRetOf[i] = c
+                            grCallFrame[fr] = true
+                            lastCall[m] = 0
+                        }
+                        break
+                    }
+                }
+            }
+            i = grInsts[i].next
+        }
+    }
+    // Second pass: verify every reachable instruction is in the differentiable fragment.
+    for k in 0..grPlaced {
+        var i = grBlocks[grOrder[k]].first
+        while i != 0 {
+            let op = grInsts[i].op
+            let ty = grInsts[i].ty
+            if grParamIdx[i] != 0 || grAbsPart[i] || grAbsArg[i] != 0 || grCallRetOf[i] != 0 || grCallFrame[i] || grRetStore[i] {
+                i = grInsts[i].next
+                continue
+            }
+            if op == MConst || op == MOut || op == MJump || op == MBranch || op == MRet {
+                i = grInsts[i].next
+                continue
+            }
+            if op == MPhi {
+                if ty != F64 && ty != F32 && ty != Bool {
+                    errorAt(grCallAt, join("KD2602 @grad unsupported phi type in ", fnName, ""))
+                }
+                i = grInsts[i].next
+                continue
+            }
+            if op == MAdd || op == MSub || op == MMul || op == MDiv || op == MNeg || op == MSqrt {
+                if ty != F64 && ty != F32 {
+                    errorAt(grCallAt, join("KD2602 @grad unsupported non-float arithmetic in ", fnName, ""))
+                }
+                i = grInsts[i].next
+                continue
+            }
+            if op == MFcmp {
+                i = grInsts[i].next
+                continue
+            }
+            if op == MAnd || op == MOr || op == MXor || op == MNot {
+                if ty != Bool {
+                    errorAt(grCallAt, join("KD2602 @grad unsupported integer bitwise op in ", fnName, ""))
+                }
+                i = grInsts[i].next
+                continue
+            }
+            if op == MPick {
+                if ty != F64 && ty != F32 && ty != Bool {
+                    errorAt(grCallAt, join("KD2602 @grad unsupported select type in ", fnName, ""))
+                }
+                if grInsts[i].c != 0 {
+                    grNeedsValSlot[grInsts[i].c] = true
+                }
+                i = grInsts[i].next
+                continue
+            }
+            if op == MConv {
+                let fromTy = grInsts[i].s
+                let isFloatToFloat = (ty == F64 || ty == F32) && (fromTy == F64 || fromTy == F32)
+                let isIntToFloat = (ty == F64 || ty == F32) && !floating(fromTy)
+                if !isFloatToFloat && !isIntToFloat {
+                    errorAt(grCallAt, join("KD2602 @grad unsupported conversion in ", fnName, ""))
+                }
+                i = grInsts[i].next
+                continue
+            }
+            if op == MCall {
+                grClassifyCall(i)
+                for idx in grInsts[i].a..grInsts[i].a + grInsts[i].b {
+                    let argTy = grInsts[grArgs[idx]].ty
+                    if argTy != F64 && argTy != F32 {
+                        errorAt(grCallAt, join("KD2602 @grad call argument must be float in ", fnName, ""))
+                    }
+                }
+                i = grInsts[i].next
+                continue
+            }
+            errorAt(grCallAt, join("KD2602 @grad unsupported instruction in ", fnName, ""))
+        }
+    }
+}
+
+// --- Adjoint accumulation helpers ---
+func grIsDiffFloat(x: usize) -> bool {
+    if x == 0 {
+        return false
+    }
+    let op = grInsts[x].op
+    if op == MConst {
+        return false
+    }
+    let ty = grInsts[x].ty
+    return ty == F64 || ty == F32
+}
+
+func grLoadPrimal(b: usize, x: usize) -> usize {
+    if grInsts[x].op == MConst {
+        return grEmitConst(grInsts[x].ty, grInsts[x].n)
+    }
+    if grParamIdx[x] != 0 {
+        let j = grParamIdx[x] as usize - 1
+        if !grIsMulti {
+            return grParamFwd[j]
+        }
+        return grEmitLoadSlot(b, grParamValSlot[j], grInsts[x].ty)
+    }
+    if !grIsMulti {
+        return grFwdMap[x]
+    }
+    return grEmitLoadSlot(b, grValSlot[x], grInsts[x].ty)
+}
+
+func grLoadAdj(b: usize, x: usize) -> usize {
+    if !grIsMulti {
+        return grAdjSsa[x]
+    }
+    if grParamIdx[x] != 0 {
+        return grEmitLoadSlot(b, grParamAdjSlot[grParamIdx[x] as usize - 1], grInsts[x].ty)
+    }
+    return grEmitLoadSlot(b, grAdjSlot[x], grInsts[x].ty)
+}
+
+func grComputeNeeded() {
+    var stack: [GradMaxInsts]usize
+    var sp: usize
+    if grIsDiffFloat(grRetVal) {
+        grNeeded[grRetVal] = true
+        stack[sp] = grRetVal
+        sp += 1
+    }
+    while sp > 0 {
+        sp -= 1
+        let x = stack[sp]
+        let op = grInsts[x].op
+        if grParamIdx[x] != 0 || op == MConst {
+            continue
+        }
+        if grAbsArg[x] != 0 {
+            let ax = grAbsArg[x]
+            if grIsDiffFloat(ax) && !grNeeded[ax] {
+                grNeeded[ax] = true
+                stack[sp] = ax
+                sp += 1
+            }
+            continue
+        }
+        if grCallRetOf[x] != 0 {
+            let c = grCallRetOf[x]
+            for idx in grInsts[c].a..grInsts[c].a + grInsts[c].b {
+                let arg = grArgs[idx]
+                if grIsDiffFloat(arg) && !grNeeded[arg] {
+                    grNeeded[arg] = true
+                    stack[sp] = arg
+                    sp += 1
+                }
+            }
+            continue
+        }
+        if op == MPhi {
+            for idx in grInsts[x].a..grInsts[x].a + grInsts[x].b {
+                let arg = grArgs[idx]
+                if grIsDiffFloat(arg) && !grNeeded[arg] {
+                    grNeeded[arg] = true
+                    stack[sp] = arg
+                    sp += 1
+                }
+            }
+            continue
+        }
+        if op == MCall {
+            for idx in grInsts[x].a..grInsts[x].a + grInsts[x].b {
+                let arg = grArgs[idx]
+                if grIsDiffFloat(arg) && !grNeeded[arg] {
+                    grNeeded[arg] = true
+                    stack[sp] = arg
+                    sp += 1
+                }
+            }
+            continue
+        }
+        if op == MAdd || op == MSub || op == MMul || op == MDiv || op == MPick {
+            let a = grInsts[x].a
+            let bb = grInsts[x].b
+            if grIsDiffFloat(a) && !grNeeded[a] {
+                grNeeded[a] = true
+                stack[sp] = a
+                sp += 1
+            }
+            if grIsDiffFloat(bb) && !grNeeded[bb] {
+                grNeeded[bb] = true
+                stack[sp] = bb
+                sp += 1
+            }
+            continue
+        }
+        if op == MNeg || op == MSqrt || op == MConv {
+            let a = grInsts[x].a
+            if grIsDiffFloat(a) && !grNeeded[a] {
+                grNeeded[a] = true
+                stack[sp] = a
+                sp += 1
+            }
+        }
+    }
+}
+
+func grAddAdj(b: usize, x: usize, contrib: usize) {
+    if !grIsDiffFloat(x) || contrib == 0 || !grNeeded[x] {
+        return
+    }
+    let ty = grInsts[x].ty
+    if !grIsMulti {
+        if grParamIdx[x] != 0 {
+            let j = grParamIdx[x] as usize - 1
+            let prev = grParamAdjSsa[j]
+            if prev == 0 {
+                grParamAdjSsa[j] = contrib
+            } else {
+                grParamAdjSsa[j] = grEmitBin(b, MAdd, ty, prev, contrib)
+            }
+            return
+        }
+        let prev = grAdjSsa[x]
+        if prev == 0 {
+            grAdjSsa[x] = contrib
+        } else {
+            grAdjSsa[x] = grEmitBin(b, MAdd, ty, prev, contrib)
+        }
+        return
+    }
+    var sp = grAdjSlot[x]
+    if grParamIdx[x] != 0 {
+        sp = grParamAdjSlot[grParamIdx[x] as usize - 1]
+    }
+    let prev = grEmitLoadSlot(b, sp, ty)
+    let sum = grEmitBin(b, MAdd, ty, prev, contrib)
+    grEmitStoreSlot(b, sp, ty, sum)
+}
+
+func grScaleAdj(b: usize, dv: usize, deriv: usize, ty: usize) -> usize {
+    if grFloatBitsIs(dv, ty, 1.0) {
+        return deriv
+    }
+    if grFloatBitsIs(deriv, ty, 1.0) {
+        return dv
+    }
+    return grEmitBin(b, MMul, ty, dv, deriv)
+}
+
+func grTypedConst(ty: usize, val: f64) -> usize {
+    return grEmitFloatConst(ty, val)
+}
+
+func grEmitEdgeTaken(b: usize, predIdx: usize, edgeSlot: usize, targetBlock: usize) -> usize {
+    let pb = grOrder[predIdx]
+    let end = grBlocks[pb].last
+    let termOp = grInsts[end].op
+    var hasExec = predIdx != 0
+    var execVal: usize
+    if hasExec {
+        execVal = grEmitLoadSlot(b, grExecSlot[predIdx], Bool)
+    }
+    if termOp == MJump {
+        if hasExec {
+            return execVal
+        }
+        return mirNumberOf(1)
+    }
+    var cond = grEmitLoadSlot(b, grCondSlot[predIdx], Bool)
+    if edgeSlot == 1 {
+        cond = grEmitBin(b, MXor, Bool, cond, mirNumberOf(1))
+    }
+    if hasExec {
+        return grEmitBin(b, MAnd, Bool, execVal, cond)
+    }
+    return cond
+}
+
+func grBlockIdxOf(b: usize) -> usize {
+    let r = grRpoPos[b]
+    if r == 0 {
+        return 0
+    }
+    return r - 1
+}
+
+// --- Reverse pass rule for one primal instruction ---
+func grEmitAbsAdj(b: usize, x: usize, dv: usize, ty: usize) {
+    if !grIsDiffFloat(x) {
+        return
+    }
+    let xv = grLoadPrimal(b, x)
+    let zero = grTypedConst(ty, 0.0)
+    let negDv = grEmitUn(b, MNeg, ty, dv)
+    let isPos = grEmitFcmp(b, 7, xv, zero) // x > 0
+    let isNeg = grEmitFcmp(b, 2, xv, zero) // x < 0
+    let negOrZero = grEmitPick(b, ty, negDv, zero, isNeg)
+    let contrib = grEmitPick(b, ty, dv, negOrZero, isPos)
+    grAddAdj(b, x, contrib)
+}
+
+func grDiffCall(b: usize, i: usize, valInst: usize, dv: usize) {
+    let kind = grCallKind[i]
+    let ty = grInsts[valInst].ty
+    let a0 = grArgs[grInsts[i].a]
+    if kind == GCAbs {
+        grEmitAbsAdj(b, a0, dv, ty)
+        return
+    }
+    if kind == GCExp {
+        let pv = grLoadPrimal(b, valInst)
+        grAddAdj(b, a0, grScaleAdj(b, dv, pv, ty))
+        return
+    }
+    if kind == GCLog {
+        let xv = grLoadPrimal(b, a0)
+        grAddAdj(b, a0, grEmitBin(b, MDiv, ty, dv, xv))
+        return
+    }
+    if kind == GCTanh {
+        let pv = grLoadPrimal(b, valInst)
+        let one = grTypedConst(ty, 1.0)
+        let sq = grEmitBin(b, MMul, ty, pv, pv)
+        let d = grEmitBin(b, MSub, ty, one, sq)
+        grAddAdj(b, a0, grScaleAdj(b, dv, d, ty))
+        return
+    }
+    if kind == GCSqrt {
+        let pv = grLoadPrimal(b, valInst)
+        let two = grTypedConst(ty, 2.0)
+        let den = grEmitBin(b, MMul, ty, two, pv)
+        grAddAdj(b, a0, grEmitBin(b, MDiv, ty, dv, den))
+        return
+    }
+    if kind == GCSin {
+        var callArgs: [1]usize = [grLoadPrimal(b, a0)]
+        let callee = grCallTarget[i]
+        var c: usize
+        if funcs[callee].direct {
+            c = grEmitCall(b, callee, callArgs[0..1], ty, 0)
+        } else {
+            let rslot = mirSlot(funcs[callee].size)
+            let _cc = grEmitCall(b, callee, callArgs[0..1], Void, rslot + 1)
+            c = grEmitLoadOff(b, mirLeaf(MFrame, MirPtr, rslot), 0, ty)
+        }
+        grAddAdj(b, a0, grScaleAdj(b, dv, c, ty))
+        return
+    }
+    if kind == GCCos {
+        var callArgs: [1]usize = [grLoadPrimal(b, a0)]
+        let callee = grCallTarget[i]
+        var s: usize
+        if funcs[callee].direct {
+            s = grEmitCall(b, callee, callArgs[0..1], ty, 0)
+        } else {
+            let rslot = mirSlot(funcs[callee].size)
+            let _cc = grEmitCall(b, callee, callArgs[0..1], Void, rslot + 1)
+            s = grEmitLoadOff(b, mirLeaf(MFrame, MirPtr, rslot), 0, ty)
+        }
+        let ns = grEmitUn(b, MNeg, ty, s)
+        grAddAdj(b, a0, grScaleAdj(b, dv, ns, ty))
+        return
+    }
+    if kind == GCTan {
+        var callArgs: [1]usize = [grLoadPrimal(b, a0)]
+        let callee = grCallTarget[i]
+        var c: usize
+        if funcs[callee].direct {
+            c = grEmitCall(b, callee, callArgs[0..1], ty, 0)
+        } else {
+            let rslot = mirSlot(funcs[callee].size)
+            let _cc = grEmitCall(b, callee, callArgs[0..1], Void, rslot + 1)
+            c = grEmitLoadOff(b, mirLeaf(MFrame, MirPtr, rslot), 0, ty)
+        }
+        let c2 = grEmitBin(b, MMul, ty, c, c)
+        grAddAdj(b, a0, grEmitBin(b, MDiv, ty, dv, c2))
+        return
+    }
+    if kind == GCAsin || kind == GCAcos {
+        let xv = grLoadPrimal(b, a0)
+        let one = grTypedConst(ty, 1.0)
+        let sq = grEmitBin(b, MMul, ty, xv, xv)
+        let diff = grEmitBin(b, MSub, ty, one, sq)
+        let rt = grEmitUn(b, MSqrt, ty, diff)
+        var num = dv
+        if kind == GCAcos {
+            num = grEmitUn(b, MNeg, ty, dv)
+        }
+        grAddAdj(b, a0, grEmitBin(b, MDiv, ty, num, rt))
+        return
+    }
+    if kind == GCHypot {
+        let a1 = grArgs[grInsts[i].a + 1]
+        let pv = grLoadPrimal(b, valInst)
+        if grIsDiffFloat(a0) {
+            let x0 = grLoadPrimal(b, a0)
+            grAddAdj(b, a0, grEmitBin(b, MDiv, ty, grScaleAdj(b, dv, x0, ty), pv))
+        }
+        if grIsDiffFloat(a1) {
+            let x1 = grLoadPrimal(b, a1)
+            grAddAdj(b, a1, grEmitBin(b, MDiv, ty, grScaleAdj(b, dv, x1, ty), pv))
+        }
+        return
+    }
+    if kind == GCNested {
+        let vjpFn = grCallTarget[i]
+        let m = grInsts[i].b
+        let baseSlot = mirLeaf(MFrame, MirPtr, grCallResultSlot[i] - 1)
+        let retTy = funcs[vjpFn].result
+        var innerOff: usize
+        if m == 1 {
+            innerOff = members[types[retTy].first + 1].offset
+            let p0 = grEmitLoadOff(b, baseSlot, innerOff, ty)
+            grAddAdj(b, a0, grScaleAdj(b, dv, p0, ty))
+        } else {
+            let innerTy = members[types[retTy].first + 1].ty
+            innerOff = members[types[retTy].first + 1].offset
+            for j in 0..m {
+                let aj = grArgs[grInsts[i].a + j]
+                if grIsDiffFloat(aj) {
+                    let off = innerOff + members[types[innerTy].first + j].offset
+                    let pj = grEmitLoadOff(b, baseSlot, off, ty)
+                    grAddAdj(b, aj, grScaleAdj(b, dv, pj, ty))
+                }
+            }
+        }
+    }
+}
+
+func grDiffInst(i: usize) {
+    let op = grInsts[i].op
+    let ty = grInsts[i].ty
+    if grParamIdx[i] != 0 || grAbsPart[i] || op == MConst || op == MOut || op == MPhi || op == MJump || op == MBranch || op == MRet || op == MFcmp || op == MAnd || op == MOr || op == MXor || op == MNot {
+        return
+    }
+    if ty != F64 && ty != F32 {
+        return
+    }
+    if !grNeeded[i] {
+        return
+    }
+    let dv = grLoadAdj(grCurBlock, i)
+    if dv == 0 {
+        return
+    }
+    var skipDiffB: usize
+    if grIsMulti {
+        let zero = grTypedConst(ty, 0.0)
+        // NEQ against 0.0 is false for +0.0/-0.0 (avoiding spurious 0/0 or 0*Inf NaN)
+        // and true for NaN (preserving genuine NaN propagation).
+        let nz = grEmitFcmp(grCurBlock, 5, dv, zero)
+        let doDiffB = grNewBlock()
+        skipDiffB = grNewBlock()
+        grEmitBranch(grCurBlock, nz, doDiffB, skipDiffB)
+        grCurBlock = doDiffB
+    }
+    let a = grInsts[i].a
+    let bb = grInsts[i].b
+    if grAbsArg[i] != 0 {
+        grEmitAbsAdj(grCurBlock, grAbsArg[i], dv, ty)
+    } else if op == MAdd {
+        grAddAdj(grCurBlock, a, dv)
+        grAddAdj(grCurBlock, bb, dv)
+    } else if op == MSub {
+        grAddAdj(grCurBlock, a, dv)
+        grAddAdj(grCurBlock, bb, grEmitUn(grCurBlock, MNeg, ty, dv))
+    } else if op == MMul {
+        if grIsDiffFloat(a) {
+            let bv = grLoadPrimal(grCurBlock, bb)
+            grAddAdj(grCurBlock, a, grScaleAdj(grCurBlock, dv, bv, ty))
+        }
+        if grIsDiffFloat(bb) {
+            let av = grLoadPrimal(grCurBlock, a)
+            grAddAdj(grCurBlock, bb, grScaleAdj(grCurBlock, dv, av, ty))
+        }
+    } else if op == MDiv {
+        let bv = grLoadPrimal(grCurBlock, bb)
+        if grIsDiffFloat(a) {
+            grAddAdj(grCurBlock, a, grEmitBin(grCurBlock, MDiv, ty, dv, bv))
+        }
+        if grIsDiffFloat(bb) {
+            let qv = grLoadPrimal(grCurBlock, i)
+            let negDv = grEmitUn(grCurBlock, MNeg, ty, dv)
+            let num = grScaleAdj(grCurBlock, negDv, qv, ty)
+            grAddAdj(grCurBlock, bb, grEmitBin(grCurBlock, MDiv, ty, num, bv))
+        }
+    } else if op == MNeg {
+        grAddAdj(grCurBlock, a, grEmitUn(grCurBlock, MNeg, ty, dv))
+    } else if op == MSqrt {
+        let sv = grLoadPrimal(grCurBlock, i)
+        let two = grTypedConst(ty, 2.0)
+        let den = grEmitBin(grCurBlock, MMul, ty, two, sv)
+        grAddAdj(grCurBlock, a, grEmitBin(grCurBlock, MDiv, ty, dv, den))
+    } else if op == MPick {
+        let cv = grLoadPrimal(grCurBlock, grInsts[i].c)
+        let zero = grTypedConst(ty, 0.0)
+        if grIsDiffFloat(a) {
+            grAddAdj(grCurBlock, a, grEmitPick(grCurBlock, ty, dv, zero, cv))
+        }
+        if grIsDiffFloat(bb) {
+            grAddAdj(grCurBlock, bb, grEmitPick(grCurBlock, ty, zero, dv, cv))
+        }
+    } else if op == MConv {
+        let fromTy = grInsts[i].s
+        if fromTy == F64 || fromTy == F32 {
+            grAddAdj(grCurBlock, a, grEmitConv(grCurBlock, fromTy, ty, dv))
+        }
+    } else if op == MCall {
+        grDiffCall(grCurBlock, i, i, dv)
+    } else if grCallRetOf[i] != 0 {
+        grDiffCall(grCurBlock, grCallRetOf[i], i, dv)
+    }
+    if skipDiffB != 0 {
+        grEmitJump(grCurBlock, skipDiffB)
+        grCurBlock = skipDiffB
+    }
+}
+
+// --- Forward pass emission ---
+func grEmitForwardInst(b: usize, i: usize, pendingPhi: bool) {
+    let op = grInsts[i].op
+    let ty = grInsts[i].ty
+    if grParamIdx[i] != 0 {
+        let j = grParamIdx[i] as usize - 1
+        grFwdMap[i] = grParamFwd[j]
+        return
+    }
+    if op == MConst {
+        grFwdMap[i] = grEmitConst(ty, grInsts[i].n)
+        return
+    }
+    if op == MOut || op == MJump || op == MBranch || op == MRet || op == MPhi || grCallFrame[i] || grCallRetOf[i] != 0 || grRetStore[i] {
+        return
+    }
+    if op == MCall {
+        let kind = grCallKind[i]
+        let m = grInsts[i].b
+        var cargs: [GradMaxParams]usize
+        for j in 0..m {
+            cargs[j] = grFwdMap[grArgs[grInsts[i].a + j]]
+        }
+        let ld = grCallRetLoad[i]
+        var resTy = ty
+        if ld != 0 {
+            resTy = grInsts[ld].ty
+        } else if resTy == Void && !funcs[grInsts[i].n].direct {
+            resTy = mirType(funcs[grInsts[i].n].result)
+        }
+        if kind == GCNested {
+            let vjpFn = grCallTarget[i]
+            let rslot = mirSlot(funcs[vjpFn].size)
+            grCallResultSlot[i] = rslot + 1
+            let _c = grEmitCall(b, vjpFn, cargs[0..m], Void, rslot + 1)
+            let base = mirLeaf(MFrame, MirPtr, rslot)
+            grFwdMap[i] = grEmitLoadOff(b, base, 0, resTy)
+        } else {
+            let callee = grInsts[i].n
+            if funcs[callee].direct {
+                grFwdMap[i] = grEmitCall(b, callee, cargs[0..m], resTy, 0)
+            } else {
+                let rslot = mirSlot(funcs[callee].size)
+                let _c = grEmitCall(b, callee, cargs[0..m], Void, rslot + 1)
+                if ld != 0 {
+                    let base = mirLeaf(MFrame, MirPtr, rslot)
+                    grFwdMap[i] = grEmitLoadOff(b, base, 0, resTy)
+                }
+            }
+        }
+        if ld != 0 {
+            grFwdMap[ld] = grFwdMap[i]
+            if grIsMulti && grIsDiffFloat(ld) {
+                grEmitStoreSlot(b, grValSlot[ld], resTy, grFwdMap[ld])
+            }
+        } else if grIsMulti && grIsDiffFloat(i) {
+            grEmitStoreSlot(b, grValSlot[i], resTy, grFwdMap[i])
+        }
+        return
+    }
+    let a = if grInsts[i].a != 0 {
+        grFwdMap[grInsts[i].a]
+    } else {
+        0
+    }
+    let bb = if grInsts[i].b != 0 && (mirUses(op) & UseB) != 0 {
+        grFwdMap[grInsts[i].b]
+    } else {
+        0
+    }
+    let c = if grInsts[i].c != 0 && (mirUses(op) & UseC) != 0 {
+        grFwdMap[grInsts[i].c]
+    } else {
+        0
+    }
+    let ni = grEmitInst(b, op, ty, a, bb, c, grInsts[i].s, grInsts[i].n)
+    grFwdMap[i] = ni
+    if grIsMulti && !grAbsPart[i] && (grIsDiffFloat(i) || grNeedsValSlot[i]) {
+        grEmitStoreSlot(b, grValSlot[i], ty, ni)
+    }
+}
+
+// --- Full synthesis & emission ---
+func mirEmitGrad(gradFn: usize) {
+    let entryIdx = gradEntryOf(gradFn)
+    let e = gradEntries[entryIdx - 1]
+    grPrimalFn = e.primal
+    grPrimalArity = e.arity
+    grScalarTy = e.scalarTy
+    grCallAt = e.at
+    let wantValue = e.wantValue
+    let retTy = e.retTy
+    let from = markState()
+    if gradActive[grPrimalFn] {
+        errorAt(grCallAt, "KD2602 recursive @grad function")
+    }
+    gradActive[grPrimalFn] = true
+    // 1. Build & clean primal SSA MIR (strict IEEE-754, no fast-math).
+    let savedMirOn = mirOn
+    let savedMirOff = mirOff
+    let savedMirShow = mirShow
+    let savedMirVerified = mirVerified
+    let savedNoExpand = ctNoExpand
+    ctNoExpand = true
+    mirOn = true
+    mirOff = false
+    mirReset(grPrimalFn)
+    mirBuild(grPrimalFn)
+    ctNoExpand = savedNoExpand
+    if mirHalted {
+        let name = tokens[decls[funcs[grPrimalFn].decl].name].word
+        errorAt(grCallAt, join("KD2602 @grad cannot differentiate ", name, join(": ", mirReason, "")))
+    }
+    mirResolveAll()
+    grRejectImpureRaw()
+    mirSimplify()
+    mirThreads()
+    mirSimplify()
+    mirAddresses()
+    mirRepeats()
+    mirDead()
+    grNormalizeSingleExit()
+    grSnapshotAndCheckDAG()
+    grValidatePrimal()
+    grComputeNeeded()
+    // 2. Synthesize fresh MIR for gradFn.
+    mirReset(gradFn)
+    mirHead = 0
+    for h in 0..mirLeafHash.len {
+        mirLeafHash[h] = 0
+    }
+    mirShow = savedMirShow
+    mirVerified = savedMirVerified
+    grEntryBlock = mirNewBlock(0)
+    blocks[grEntryBlock].sealed = true
+    mirPlace(grEntryBlock)
+    grZeroConst = grEmitFloatConst(grScalarTy, 0.0)
+    grOneConst = grEmitFloatConst(grScalarTy, 1.0)
+    grTwoConst = grEmitFloatConst(grScalarTy, 2.0)
+    let zeroF64 = grEmitFloatConst(F64, 0.0)
+    let zeroF32 = grEmitFloatConst(F32, 0.0)
+    let outPtr = mirLeaf(MOut, MirPtr, 0)
+    for j in 0..grPrimalArity {
+        let p = formal[funcs[gradFn].firstArg + j]
+        if p.reg != 0 {
+            grParamFwd[j] = mirLeaf(MParam, mirType(p.ty), j)
+        } else {
+            grParamFwd[j] = grEmitLoadOff(grEntryBlock, outPtr, p.offset, grScalarTy)
+        }
+    }
+    // Allocate frame slots for multi-block DAGs.
+    if grIsMulti {
+        for j in 0..grPrimalArity {
+            grParamValSlot[j] = mirSlot(8) + 1
+            grParamAdjSlot[j] = mirSlot(8) + 1
+            grEmitStoreSlot(grEntryBlock, grParamValSlot[j], grScalarTy, grParamFwd[j])
+            grEmitStoreSlot(grEntryBlock, grParamAdjSlot[j], grScalarTy, grZeroConst)
+        }
+        for k in 0..grPlaced {
+            if k != 0 {
+                grExecSlot[k] = mirSlot(8) + 1
+                grEmitStoreSlot(grEntryBlock, grExecSlot[k], Bool, mirNumberOf(0))
+            }
+            let pb = grOrder[k]
+            let end = grBlocks[pb].last
+            if end != 0 && grInsts[end].op == MBranch {
+                grCondSlot[k] = mirSlot(8) + 1
+                grEmitStoreSlot(grEntryBlock, grCondSlot[k], Bool, mirNumberOf(0))
+            }
+            var i = grBlocks[pb].first
+            while i != 0 {
+                if grParamIdx[i] == 0 && !grAbsPart[i] && (grIsDiffFloat(i) || grNeedsValSlot[i]) {
+                    grValSlot[i] = mirSlot(8) + 1
+                    if grIsDiffFloat(i) && grNeeded[i] {
+                        grAdjSlot[i] = mirSlot(8) + 1
+                        let z = if grInsts[i].ty == F32 {
+                            zeroF32
+                        } else {
+                            zeroF64
+                        }
+                        grEmitStoreSlot(grEntryBlock, grAdjSlot[i], grInsts[i].ty, z)
+                    }
+                }
+                i = grInsts[i].next
+            }
+        }
+        // Pre-create all forward blocks.
+        grFwdBlock[0] = grEntryBlock
+        for k in 1..grPlaced {
+            grFwdBlock[k] = grNewBlock()
+        }
+        // Insert placeholder MPhi nodes first in each forward block.
+        for k in 0..grPlaced {
+            let pb = grOrder[k]
+            let fb = grFwdBlock[k]
+            var i = grBlocks[pb].first
+            while i != 0 && grInsts[i].op == MPhi {
+                let phi = grEmitInst(fb, MPhi, grInsts[i].ty, 0, 0, 0, 0, 0)
+                grFwdMap[i] = phi
+                i = grInsts[i].next
+            }
+        }
+        // Emit forward bodies in topological order.
+        for k in 0..grPlaced {
+            let pb = grOrder[k]
+            let fb = grFwdBlock[k]
+            if k != 0 {
+                grEmitStoreSlot(fb, grExecSlot[k], Bool, mirNumberOf(1))
+            }
+            // Store phi values after all phis (preserves MIR rule 5).
+            var i = grBlocks[pb].first
+            while i != 0 && grInsts[i].op == MPhi {
+                if grIsDiffFloat(i) || grNeedsValSlot[i] {
+                    grEmitStoreSlot(fb, grValSlot[i], grInsts[i].ty, grFwdMap[i])
+                }
+                i = grInsts[i].next
+            }
+            while i != 0 {
+                grEmitForwardInst(fb, i, false)
+                i = grInsts[i].next
+            }
+            let end = grBlocks[pb].last
+            if end != 0 {
+                let termOp = grInsts[end].op
+                if termOp == MJump {
+                    let ti = grBlockIdxOf(grInsts[end].n)
+                    grEmitJump(fb, grFwdBlock[ti])
+                } else if termOp == MBranch {
+                    let cv = grFwdMap[grInsts[end].a]
+                    grEmitStoreSlot(fb, grCondSlot[k], Bool, cv)
+                    let ti = grBlockIdxOf(grInsts[end].n)
+                    let fi = grBlockIdxOf(grInsts[end].s)
+                    grEmitBranch(fb, cv, grFwdBlock[ti], grFwdBlock[fi])
+                }
+            }
+        }
+        // Populate MPhi operands now that all grFwdMap values exist.
+        for k in 0..grPlaced {
+            let pb = grOrder[k]
+            var i = grBlocks[pb].first
+            while i != 0 && grInsts[i].op == MPhi {
+                let phi = grFwdMap[i]
+                if argCount + grInsts[i].b >= mirArgs.len {
+                    errorAt(grCallAt, "KD2602 @grad function exceeds MIR argument capacity")
+                }
+                insts[phi].a = argCount
+                insts[phi].b = grInsts[i].b
+                for idx in grInsts[i].a..grInsts[i].a + grInsts[i].b {
+                    let oldEdge = grFrom[idx]
+                    let oldPred = oldEdge / 2
+                    let slotBit = oldEdge % 2
+                    let newPred = grFwdBlock[grBlockIdxOf(oldPred)]
+                    mirArgs[argCount] = grFwdMap[grArgs[idx]]
+                    mirFrom[argCount] = newPred * 2 + slotBit
+                    argCount += 1
+                }
+                i = grInsts[i].next
+            }
+        }
+        // Seed output adjoint at exit forward block.
+        let exitFb = grFwdBlock[grBlockIdxOf(grExitBlock)]
+        var primalRetVal: usize
+        if wantValue {
+            primalRetVal = grLoadPrimal(exitFb, grRetVal)
+        }
+        if grIsDiffFloat(grRetVal) {
+            if grParamIdx[grRetVal] != 0 {
+                grEmitStoreSlot(exitFb, grParamAdjSlot[grParamIdx[grRetVal] as usize - 1], grScalarTy, grOneConst)
+            } else {
+                grEmitStoreSlot(exitFb, grAdjSlot[grRetVal], grScalarTy, grOneConst)
+            }
+        }
+        var nextRev = grNewBlock()
+        grEmitJump(exitFb, nextRev)
+        // Emit reverse pass blocks in reverse topological order.
+        var rk = grPlaced
+        while rk > 0 {
+            rk -= 1
+            let pb = grOrder[rk]
+            var bodyB = nextRev
+            let afterB = grNewBlock()
+            if rk != 0 {
+                bodyB = grNewBlock()
+                let ex = grEmitLoadSlot(nextRev, grExecSlot[rk], Bool)
+                grEmitBranch(nextRev, ex, bodyB, afterB)
+            }
+            grCurBlock = bodyB
+            // Gather instructions of pb in reverse order (non-phi first).
+            var revList: [GradMaxInsts]usize
+            var rLen: usize
+            var ii = grBlocks[pb].first
+            while ii != 0 {
+                if grInsts[ii].op != MPhi {
+                    revList[rLen] = ii
+                    rLen += 1
+                }
+                ii = grInsts[ii].next
+            }
+            var j = rLen
+            while j > 0 {
+                j -= 1
+                grDiffInst(revList[j])
+            }
+            // Propagate phi adjoints along taken incoming edges only.
+            ii = grBlocks[pb].first
+            while ii != 0 && grInsts[ii].op == MPhi {
+                if grIsDiffFloat(ii) && grNeeded[ii] {
+                    let dy = grLoadAdj(grCurBlock, ii)
+                    for idx in grInsts[ii].a..grInsts[ii].a + grInsts[ii].b {
+                        let vin = grArgs[idx]
+                        if !grIsDiffFloat(vin) || !grNeeded[vin] {
+                            continue
+                        }
+                        let oldEdge = grFrom[idx]
+                        let predBlock = oldEdge / 2
+                        let edgeSlot = oldEdge % 2
+                        let predIdx = grBlockIdxOf(predBlock)
+                        let taken = grEmitEdgeTaken(grCurBlock, predIdx, edgeSlot, pb)
+                        let addB = grNewBlock()
+                        let skipB = grNewBlock()
+                        grEmitBranch(grCurBlock, taken, addB, skipB)
+                        grAddAdj(addB, vin, dy)
+                        grEmitJump(addB, skipB)
+                        grCurBlock = skipB
+                    }
+                }
+                ii = grInsts[ii].next
+            }
+            grEmitJump(grCurBlock, afterB)
+            nextRev = afterB
+        }
+        // Emit return from nextRev.
+        var grads: [GradMaxParams]usize
+        for j in 0..grPrimalArity {
+            grads[j] = grEmitLoadSlot(nextRev, grParamAdjSlot[j], grScalarTy)
+        }
+        grEmitReturnValues(nextRev, outPtr, retTy, wantValue, primalRetVal, grads[0..grPrimalArity])
+    } else {
+        // Single-block straight-line fast path: pure SSA reverse pass!
+        for j in 0..grPrimalArity {
+            grParamAdjSsa[j] = 0
+        }
+        let pb = grOrder[0]
+        grCurBlock = grEntryBlock
+        var revList: [GradMaxInsts]usize
+        var rLen: usize
+        var i = grBlocks[pb].first
+        while i != 0 {
+            grEmitForwardInst(grEntryBlock, i, false)
+            revList[rLen] = i
+            rLen += 1
+            i = grInsts[i].next
+        }
+        var primalRetVal: usize
+        if wantValue {
+            primalRetVal = grLoadPrimal(grEntryBlock, grRetVal)
+        }
+        if grIsDiffFloat(grRetVal) {
+            if grParamIdx[grRetVal] != 0 {
+                grParamAdjSsa[grParamIdx[grRetVal] as usize - 1] = grOneConst
+            } else {
+                grAdjSsa[grRetVal] = grOneConst
+            }
+        }
+        var j = rLen
+        while j > 0 {
+            j -= 1
+            grDiffInst(revList[j])
+        }
+        var grads: [GradMaxParams]usize
+        for k in 0..grPrimalArity {
+            let g = grParamAdjSsa[k]
+            if g != 0 {
+                grads[k] = g
+            } else {
+                grads[k] = grZeroConst
+            }
+        }
+        grEmitReturnValues(grCurBlock, outPtr, retTy, wantValue, primalRetVal, grads[0..grPrimalArity])
+    }
+    // 3. Optimize synthesized reverse-mode MIR and emit machine code.
+    mirImprove()
+    if mirShow && !mirHalted {
+        mirPrintFunction()
+    }
+    if mirHalted {
+        errorAt(grCallAt, join("KD2602 @grad MIR error: ", mirReason, ""))
+    }
+    mirAllocate()
+    if mirHalted {
+        errorAt(grCallAt, join("KD2602 @grad allocation error: ", mirReason, ""))
+    }
+    let savedKeepCount = mirKeepCount
+    let savedUsedRegs = mirUsedRegs
+    farJumps = false
+    tooFar = false
+    mirEmit(gradFn)
+    mirDone[gradFn] = true
+    noteFunction(gradFn, from.checks.loops)
+    faults()
+    if arm64 && tooFar && !farJumps {
+        farJumps = true
+        tooFar = false
+        mirKeepCount = savedKeepCount
+        mirUsedRegs = savedUsedRegs
+        rewindState(from)
+        mirEmit(gradFn)
+        mirDone[gradFn] = true
+        noteFunction(gradFn, from.checks.loops)
+        faults()
+    }
+    if tooFar {
+        problem("ARM64 jump out of range")
+    }
+    facts[gradFn].code += stubBytes
+    mirOn = savedMirOn
+    mirOff = savedMirOff
+    mirShow = savedMirShow
+    mirVerified = savedMirVerified
+    gradActive[grPrimalFn] = false
+}
+
+func grEmitReturnValues(b: usize, outPtr: usize, retTy: usize, wantValue: bool, primalVal: usize, grads: []usize) {
+    let arity = grads.len
+    if !wantValue && arity == 1 {
+        if funcs[mirFn].direct {
+            grEmitRet(b, grads[0])
+        } else {
+            grEmitStoreOff(b, outPtr, 0, grScalarTy, grads[0])
+            grEmitRet(b, 0)
+        }
+        return
+    }
+    if !wantValue {
+        for j in 0..arity {
+            let off = members[types[retTy].first + j].offset
+            grEmitStoreOff(b, outPtr, off, grScalarTy, grads[j])
+        }
+        grEmitRet(b, 0)
+        return
+    }
+    let vOff = members[types[retTy].first].offset
+    grEmitStoreOff(b, outPtr, vOff, grScalarTy, primalVal)
+    let gOff = members[types[retTy].first + 1].offset
+    if arity == 1 {
+        grEmitStoreOff(b, outPtr, gOff, grScalarTy, grads[0])
+    } else {
+        let innerTy = members[types[retTy].first + 1].ty
+        for j in 0..arity {
+            let off = gOff + members[types[innerTy].first + j].offset
+            grEmitStoreOff(b, outPtr, off, grScalarTy, grads[j])
+        }
+    }
+    grEmitRet(b, 0)
+}
