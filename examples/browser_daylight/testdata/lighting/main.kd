@@ -5935,6 +5935,144 @@ func wideBranch(tree: browser.Value) -> browser.Value {
     return node
 }
 
+// A future view can request pages for a mesh that is entirely outside
+// the camera. Its instructions must never produce an extra camera draw.
+func previewPages(device: browser.Value) {
+    let env = browser.Global()
+    let s = fixture(device)
+    let g = tiledSurface(96)
+    let item = panel(0, -2, 6, 0)
+    item.rows[5] = 6
+    item.vertices = g.vertices
+    item.indices = g.indices
+    item.clusters = scene.clusterMesh(g, browser.Object.{ triangles: 512, pages: 15, perFrame: 1, errorPixels: 1 })
+    s.config.meshes = [item]
+    let next = s.frame.slice()
+    s.frame[12] = 100
+    let single = open(s)
+    let disabled = browser.Try(|unused: browser.Value| {
+        scene3d.prefetchGeometry(single, next)
+        return false
+    }, |error: browser.Value| true)
+    expect(disabled, "Accepted a preview without a second page table")
+    let bytes = single.geometryPages.bytes
+    scene3d.destroyScene3D(single)
+    for bad in [-2, 1, 2.5, 1024, env.NaN, env.Infinity] {
+        s.config.prefetchPages = bad
+        let rejected = browser.Try(|unused: browser.Value| {
+            scene3d.destroyScene3D(open(s))
+            return false
+        }, |error: browser.Value| true)
+        expect(rejected, "Accepted an invalid geometry reserve")
+    }
+    s.config.prefetchPages = 14
+    let r = open(s)
+    let report = r.geometryPages
+    expect(report.bytes > bytes && report.bytes <= bytes * 2, "Unexpected prefetch allocation")
+    let absent = browser.Try(|unused: browser.Value| {
+        scene3d.activateGeometry(r)
+        return false
+    }, |error: browser.Value| true)
+    expect(absent, "Activated an unprepared view")
+    let invalid = next.slice()
+    invalid[16] = env.NaN
+    for a in [invalid, next.subarray(0, 31), []] {
+        let rejected = browser.Try(|unused: browser.Value| {
+            scene3d.prefetchGeometry(r, a)
+            return false
+        }, |error: browser.Value| true)
+        expect(rejected, "Accepted an invalid future camera")
+    }
+    scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+    browser.Await(r.paging.pending)
+    expect(report.resident == 1 && r.paging.queued.length == 0, "Unexpected hidden mesh requests")
+    scene3d.prefetchGeometry(r, next)
+    scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+    scene3d.prefetchGeometry(r, null)
+    browser.Await(r.paging.pending)
+    expect(r.paging.predicted.length == 0 && report.prefetchUploads == 0, "Stale feedback survived cancellation")
+    scene3d.prefetchGeometry(r, next)
+    for i in 0..8 {
+        let prior = report.uploads
+        scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+        browser.Await(r.paging.pending)
+        expect(report.uploads - prior <= 2, "Preloading exceeded the upload budget")
+        let args = browser.Await(drawCommands(r))
+        for j in 0..report.capacity {
+            expect(args[5 * j + 1] == 0, "Future camera added a visible draw")
+        }
+    }
+    expect(report.resident == 1 && report.prefetchUploads == 14 && !report.failed, "Future pages changed the active residency")
+    scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+    let uploads = report.uploads
+    scene3d.activateGeometry(r)
+    browser.Await(r.paging.pending)
+    expect(report.resident == 15 && report.cuts == 1 && report.uploads == uploads, "Cut failed to promote existing pages")
+    scene3d.renderScene3D(r, next, s.poses, s.lights)
+    browser.Await(r.paging.pending)
+    let args = browser.Await(drawCommands(r))
+    var children = 0
+    for j in 1..report.capacity {
+        children += args[5 * j + 1]
+    }
+    expect(children > 0 && args[1] == 0, "First visible draw missed the resident children")
+    // A second camera looking at the same geometry reuses the resident slots.
+    for i in 0..10 {
+        scene3d.renderScene3D(r, next, s.poses, s.lights)
+        browser.Await(r.paging.pending)
+    }
+    let before = browser.Await(targetBytes(device, s.image))
+    let prior = report.uploads
+    scene3d.prefetchGeometry(r, next)
+    for i in 0..4 {
+        scene3d.renderScene3D(r, next, s.poses, s.lights)
+        browser.Await(r.paging.pending)
+    }
+    expect(report.uploads == prior, "Identical views duplicated resident geometry")
+    let turn = next.slice()
+    turn[12] = 3.5
+    turn[13] = 3.5
+    scene3d.prefetchGeometry(r, turn)
+    for i in 0..12 {
+        scene3d.renderScene3D(r, next, s.poses, s.lights)
+        browser.Await(r.paging.pending)
+    }
+    let after = browser.Await(targetBytes(device, s.image))
+    expect(report.uploads > prior, "Different cameras never split their slots")
+    expect(before.every(|value: f64, i: f64| after[i] == value), "Incoming pages overwrote visible surface data")
+    scene3d.prefetchGeometry(r, null)
+    let group = r.paging.sets[0]
+    expect(group.spare.length == 7 && report.prefetchRestarts == 0, "Leaked spare page pairs on a cut or cancellation")
+    scene3d.destroyScene3D(r)
+    expect(!group.other, "Retained the incoming page table")
+    // Fill the only spare pair, then move the current camera. Its
+    // refinements must continue even while the forecast runs out of room.
+    s.config.prefetchPages = 2
+    let small = open(s)
+    let pages = small.geometryPages
+    scene3d.prefetchGeometry(small, next)
+    for i in 0..4 {
+        scene3d.renderScene3D(small, s.frame, s.poses, s.lights)
+        browser.Await(small.paging.pending)
+    }
+    expect(pages.prefetchPages == 2 && pages.prefetchUploads == 2 && pages.resident == 1, "Exceeded the spare slot bound")
+    for i in 0..14 {
+        let last = pages.uploads
+        scene3d.renderScene3D(small, next, s.poses, s.lights)
+        browser.Await(small.paging.pending)
+        expect(pages.uploads - last <= 2, "Two views exceeded the shared upload budget")
+    }
+    scene3d.prefetchGeometry(small, null)
+    expect(!pages.failed && pages.prefetchRestarts > 0 && pages.resident == pages.capacity, "The preview stalled the current view")
+    let active = small.paging.sets[0]
+    let slots = browser.New(env.Set, active.address)
+    slots.add(active.spare[0])
+    slots.add(active.spare[0] + 1)
+    expect(active.spare.length == 1 && slots.size == pages.capacity + 2, "Shared slots overlapped after a restart")
+    scene3d.destroyScene3D(small)
+    s.image.destroy()
+}
+
 func terrainOverview(device: browser.Value) {
     let env = browser.Global()
     let heights = browser.New(env.Float32Array, 65 * 65)
@@ -6773,6 +6911,7 @@ func run() {
     report.geometry = browser.Await(simpleSurface(device))
     report.geometryPages = browser.Await(testPageSurface(device))
     browser.Await(terrainOverview(device))
+    browser.Await(previewPages(device))
     browser.Await(mixedPages(device))
     browser.Await(stationaryPages(device))
     report.detailPages = browser.Await(pageChecks(device))
