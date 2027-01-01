@@ -1572,7 +1572,7 @@ func pageReader(item: browser.Value) -> browser.Value {
     require(env.Number.isInteger(tree.pages) && tree.pages >= 3 && tree.pages <= m.min(1023, nodes.length) && tree.pages % 2 == 1, "invalid geometry page count")
     require(env.Number.isInteger(tree.perFrame) && tree.perFrame >= 1 && tree.perFrame <= 32, "invalid geometry upload budget")
     let tolerance = setting(tree.errorPixels, 0.01, 32768)
-    let g = browser.Object.{ item: item, extent: [0, 0, 0], nodes: [], boxes: [], size: tree.pages, perFrame: tree.perFrame, tolerance: tolerance, maxVertices: 0, maxIndices: 0, hostBytes: 0 }
+    let g = browser.Object.{ item: item, extent: [0, 0, 0], nodes: [], boxes: [], size: tree.pages, perFrame: tree.perFrame, tolerance: tolerance, maxVertices: 0, maxIndices: 0, maxSamples: 0, hostBytes: 0 }
     let seen = browser.New(env.Set)
     let overview = tree.overview
     if (overview ?? null) != null {
@@ -1590,6 +1590,26 @@ func pageReader(item: browser.Value) -> browser.Value {
 
 // Both creation paths use this reader. Asynchronous setup can yield
 // between source chunks and pages without a second validator.
+// The source mesh was checked before its pages. Validate each sample
+// against that immutable array and bound only the positions it selects.
+func sampleBounds(v: browser.Value, first: f64, samples: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let limit = v.length / 8 - first
+    let lo = [env.Infinity, env.Infinity, env.Infinity]
+    let hi = [-env.Infinity, -env.Infinity, -env.Infinity]
+    for i in 0..samples.length {
+        let id = samples[i]
+        require(id < limit, "geometry sample exceeds source vertices")
+        let k = 8 * (first + id)
+        for j in 0..3 {
+            lo[j] = m.min(lo[j], v[k + j])
+            hi[j] = m.max(hi[j], v[k + j])
+        }
+    }
+    return browser.Object.{ lo: lo, hi: hi }
+}
+
 func readRegion(r: browser.Value) -> browser.Value {
     let env = browser.Global()
     let m = env.Math
@@ -1624,8 +1644,24 @@ func readRegion(r: browser.Value) -> browser.Value {
         let node = nodes[i]
         let v = node.vertices
         let ix = node.indices
-        require(v && ix && ix.constructor == env.Uint32Array && ix.length <= 147456 && v.length <= 1179648, "invalid geometry page")
-        let box = meshBounds(v, ix)
+        let samples = node.samples ?? null
+        let first = node.firstVertex
+        require(ix && ix.constructor == env.Uint32Array && ix.length > 0 && ix.length % 3 == 0 && ix.length <= 147456, "invalid geometry page")
+        var count = 0
+        var box = null
+        if samples != null {
+            require((v ?? null) == null && i + 1 < nodes.length && samples.constructor == env.Uint32Array && samples.length > 0 && samples.length <= 147456, "invalid geometry samples")
+            require(env.Number.isInteger(first) && first >= 0 && first < vertices.length / 8, "invalid first sample")
+            count = samples.length
+            checkTriangles(ix, count)
+            box = sampleBounds(vertices, first, samples)
+            g.source = vertices
+            g.maxSamples = m.max(g.maxSamples, count)
+        } else {
+            require(v && v.length <= 1179648, "invalid geometry page")
+            box = meshBounds(v, ix)
+            count = v.length / 8
+        }
         require(env.Number.isFinite(node.error) && node.error >= 0 && env.Number.isFinite(m.fround(node.error / g.tolerance)), "invalid geometry error")
         if node.left == -1 && node.right == -1 {
             require(node.error == 0, "a leaf must contain exact geometry")
@@ -1644,11 +1680,12 @@ func readRegion(r: browser.Value) -> browser.Value {
         }
         // Keep links and array identities fixed while asynchronous requests
         // are in flight. The caller owns the immutable array contents.
-        g.nodes.push(browser.Object.{ left: node.left, right: node.right, error: node.error, vertices: v, indices: ix })
+        g.nodes.push(browser.Object.{ left: node.left, right: node.right, error: node.error, vertices: v, indices: ix, samples: samples, firstVertex: first, vertexCount: count })
         g.boxes.push(box)
-        if !r.seen.has(v) {
-            r.seen.add(v)
-            g.hostBytes += v.byteLength
+        let data = v ?? samples
+        if !r.seen.has(data) {
+            r.seen.add(data)
+            g.hostBytes += data.byteLength
         }
         if r.seen.has(ix) {
             g.sharedIndices = true
@@ -1657,7 +1694,7 @@ func readRegion(r: browser.Value) -> browser.Value {
             g.hostBytes += ix.byteLength
         }
         if i + 1 < nodes.length {
-            g.maxVertices = m.max(g.maxVertices, v.length / 8)
+            g.maxVertices = m.max(g.maxVertices, count)
             g.maxIndices = m.max(g.maxIndices, ix.length)
         }
         return null
@@ -1707,7 +1744,7 @@ func pageLayout(g: browser.Value, vertices: bool, first: f64) -> browser.Value {
     for i in 0..count {
         let node = g.nodes[i]
         let size = if vertices {
-            node.vertices.length / 8
+            node.vertexCount
         } else {
             node.indices.length
         }
@@ -1732,9 +1769,9 @@ func pageLayout(g: browser.Value, vertices: bool, first: f64) -> browser.Value {
     if stride < high {
         for i in 0..count {
             let node = g.nodes[i]
-            if vertices && node.vertices.length / 8 > stride {
+            if vertices && node.vertexCount > stride {
                 node.baseVertex = next
-                next += node.vertices.length / 8
+                next += node.vertexCount
             } else if !vertices && node.indices.length > stride {
                 node.firstIndex = next
                 next += node.indices.length
@@ -1812,7 +1849,7 @@ func clusterBuffer(s: browser.Value, item: browser.Value, plan: browser.Value) -
     let limit = s.device.limits.maxBufferSize
     require(vb <= limit && ib <= limit && vb / 32 <= 2147483647 && ib / 4 <= 4294967295, "geometry page buffers exceed device limits")
     if !s.paging {
-        s.geometryPages = browser.Object.{ capacity: 0, resident: 0, uploads: 0, evictions: 0, samples: 0, bytes: 0, sourceBytes: 0, hostBytes: 0, overviewBytes: 0, failed: false }
+        s.geometryPages = browser.Object.{ capacity: 0, resident: 0, uploads: 0, evictions: 0, samples: 0, bytes: 0, sourceBytes: 0, hostBytes: 0, stagingBytes: 0, uploadBytes: 0, overviewBytes: 0, failed: false }
         s.paging = browser.Object.{ sets: [], report: s.geometryPages, extraIDs: 0, frame: 0, queued: [], pending: false }
     }
     let t = s.paging
@@ -1829,6 +1866,7 @@ func clusterBuffer(s: browser.Value, item: browser.Value, plan: browser.Value) -
         let patterns = g.indexLayout.patterns
         for ix in patterns.keys() {
             s.device.queue.writeBuffer(g.indices, 4 * patterns.get(ix), ix)
+            r.uploadBytes += ix.byteLength
         }
         g.indexLayout.patterns = null
     }
@@ -1838,12 +1876,14 @@ func clusterBuffer(s: browser.Value, item: browser.Value, plan: browser.Value) -
         g.commands[2] = extraI / 4
         g.commands[3] = extraV / 32
         r.overviewBytes += extraV + extraI
+        r.uploadBytes += extraV + extraI
         g.overview = null
     }
     r.capacity += g.size
     r.bytes += vb + ib
     r.sourceBytes += item.vertices.byteLength + item.indices.byteLength
     r.hostBytes += g.hostBytes
+    r.stagingBytes = env.Math.max(r.stagingBytes, 32 * g.maxSamples)
     t.sets.push(g)
     return browser.Object.{ vertices: g.vertices, indices: g.indices, extent: extent, count: fixed.indices.length, format: "uint32", pages: g }
 }
@@ -1867,9 +1907,36 @@ func uploadRegion(s: browser.Value, g: browser.Value, page: f64, index: f64) {
         words[page * 5 + 3] = node.baseVertex ?? (g.vertexLayout.first + (page - 1) * g.vertexLayout.stride)
     }
     words[page * 5] = node.indices.length
-    s.device.queue.writeBuffer(g.vertices, 32 * words[page * 5 + 3], node.vertices)
+    let offset = 32 * words[page * 5 + 3]
+    if node.samples {
+        // writeBuffer snapshots its input, so all page uploads in one
+        // renderer can gather into a single reusable block.
+        let scratch = s.paging.scratch
+        let src = g.source
+        let ids = node.samples
+        let base = node.firstVertex
+        // Copy position, normal and UV together without a temporary
+        // view or an inner loop for each eight-float vertex.
+        for i in 0..ids.length {
+            let start = (base + ids[i]) * 8
+            let k = i * 8
+            scratch[k] = src[start]
+            scratch[k + 1] = src[start + 1]
+            scratch[k + 2] = src[start + 2]
+            scratch[k + 3] = src[start + 3]
+            scratch[k + 4] = src[start + 4]
+            scratch[k + 5] = src[start + 5]
+            scratch[k + 6] = src[start + 6]
+            scratch[k + 7] = src[start + 7]
+        }
+        s.device.queue.writeBuffer(g.vertices, offset, scratch, 0, 8 * node.vertexCount)
+    } else {
+        s.device.queue.writeBuffer(g.vertices, offset, node.vertices)
+    }
+    s.geometryPages.uploadBytes += node.vertexCount * 32
     if page == 0 || !g.indexLayout.fixed {
         s.device.queue.writeBuffer(g.indices, 4 * words[page * 5 + 2], node.indices)
+        s.geometryPages.uploadBytes += node.indices.byteLength
     }
     s.geometryPages.uploads += 1
 }
@@ -1923,6 +1990,9 @@ func preparePages(s: browser.Value) {
     t.read = allocate(s, t.header, u.MAP_READ + u.COPY_DST)
     t.words = browser.New(env.Uint32Array, 12 * env.Math.min(1023, n))
     t.floats = browser.New(env.Float32Array, t.words.buffer)
+    if t.report.stagingBytes > 0 {
+        t.scratch = browser.New(env.Float32Array, t.report.stagingBytes / 4)
+    }
     for g in t.sets {
         uploadRegion(s, g, 0, g.nodes.length - 1)
         t.report.resident += 1
@@ -3177,7 +3247,9 @@ func destroyScene3D(s: browser.Value) {
     if !s.closed {
         if s.paging {
             s.paging.redraw = null
+            s.paging.scratch = null
             for g in s.paging.sets {
+                g.source = null
                 g.nodes.length = 0
                 g.boxes.length = 0
             }

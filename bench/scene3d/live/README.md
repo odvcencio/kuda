@@ -87,7 +87,7 @@ A worker generates a 1,025 × 1,025 grid with 2,097,152 triangles, 2,048 × 2,04
 
 The scheduled runs cover 600 steps, 200 per view. Add `long` for 3,600 steps or `view=1`, `view=2` or `view=3` to hold the opening pose of one view. In streamed mode, try `pages=127` to reduce the cache or `overview=128` to reduce the shadow mesh. Use an odd page count from 3 to 1,023. The overview accepts powers of two from 16 through 512, or 0 to use the root page.
 
-Compare `terrain.geometryBytes` with `terrain.sourceBytes`. These count GPU geometry buffers only. Streaming also keeps the hierarchy in CPU memory, reported separately as `terrain.geometryPages.hostBytes`. The totals in `geometryPages` include warm-up. The counters `terrain.uploads`, `terrain.evictions` and `terrain.samples` start after warm-up. Check `terrain.setupMs` for the one-time cost of generating and preparing the scene.
+Compare `terrain.geometryBytes` with `terrain.sourceBytes`. These count GPU geometry buffers only. Streaming also keeps the hierarchy in CPU memory, reported separately as `terrain.geometryPages.hostBytes`. High Pass gathers page vertices from the original grid into one buffer, measured by `terrain.geometryPages.stagingBytes`. Add `vertexCopies` to keep separate CPU vertex arrays on every page. The totals in `geometryPages` include warm-up. The counters `terrain.uploads`, `terrain.uploadBytes`, `terrain.evictions` and `terrain.samples` start after warm-up. Check `terrain.setupMs` for the one-time cost of generating and preparing the scene.
 
 ## Harmonic Wave Field
 
