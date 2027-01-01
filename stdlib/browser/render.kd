@@ -1811,6 +1811,73 @@ func glazing(base: str, mapped: bool) -> str {
     return code + tail
 }
 
+// The circular case retains the shared concentric map. A regular stop
+// is a fan of equal-area triangles. The first coordinate chooses an
+// edge and a position along it, the second chooses area from the centre.
+func stopShape(base: str) -> str {
+    let pivot = base.indexOf("fn lens_disk(")
+    let tail = base.indexOf("struct GpuSurface", pivot)
+    check(pivot > 0 && tail > pivot, "Missing thin lens interface")
+    var code = base.slice(0, tail)
+    code += "override stop_sides:f32;\n"
+    code += "override stop_angle:f32;\n"
+    code += "override stop_width:f32;\n"
+    code += "fn sampleStop(a:f32,b:f32)->vec2f \x7b\n"
+    code += "    var p:vec2f;\n"
+    code += "    if stop_sides>0. \x7b\n"
+    code += "        let t=a*stop_sides;\n"
+    code += "        let halfAngle=PI/max(3.,stop_sides);\n"
+    code += "        let edge=vec2f((2.*fract(t)-1.)*sin(halfAngle),cos(halfAngle));\n"
+    code += "        let angle=2.*halfAngle*floor(t)+stop_angle;\n"
+    code += "        let axis=vec2f(cos(angle),sin(angle));\n"
+    code += "        p=sqrt(b)*(edge.x*axis+edge.y*vec2f(-axis.y,axis.x));\n"
+    code += "    } else \x7b p=lens_disk(a,b); }\n"
+    code += "    return vec2f(p.x*stop_width,p.y);\n"
+    code += "}\n"
+    return code + rewrite(base.slice(tail), "lens_disk(lens_u, lens_v)", "sampleStop(lens_u,lens_v)", 1)
+}
+
+// Take the cameras in time order before yielding so a caller can reuse
+// one rig. Render the centre first for the feature buffer, then visit
+// the rest of the interval in bit-reversed order for progressive previews.
+func sampleCameras(t: browser.Value, meta: browser.Value) {
+    let env = browser.Global()
+    let o = t.options
+    if (o.cameraAt ?? null) == null {
+        return
+    }
+    check(browser.Type(o.cameraAt) == "function", "Expected a cameraAt callback")
+    let views = []
+    let n = t.samples
+    for i in 0..n {
+        let c = o.cameraAt((i + 0.5) / n)
+        check(c && c.eye && c.matrix, "Expected an applied camera from cameraAt")
+        let v = metadata(t, c, o)
+        check(v.constants.shift_x == meta.constants.shift_x && v.constants.shift_y == meta.constants.shift_y, "Lens shift must stay fixed during a trace")
+        views.push(v.values)
+    }
+    let mid = env.Math.floor(n / 2)
+    t.cameras = []
+    var count = 1
+    while count < n {
+        count *= 2
+    }
+    var slot = 0
+    for i in 0..count {
+        if slot < n {
+            t.cameras.push(views[(mid + slot) % n])
+        }
+        var bit = count >> 1
+        while (slot & bit) != 0 {
+            slot -= bit
+            bit = env.Math.floor(bit / 2)
+        }
+        slot += bit
+    }
+    // The display filter measures pixel footprints in the central view.
+    meta.values.set(t.cameras[0])
+}
+
 func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> browser.Value {
     let env = browser.Global()
     let clock = env.performance
@@ -1832,6 +1899,10 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
     } else {
         original
     }
+    let shaped = t.blades != 0 || t.squeeze != 1
+    if shaped {
+        source = stopShape(source)
+    }
     if t.panes.length > 0 {
         source = glazing(source, t.mapped)
     }
@@ -1852,6 +1923,14 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
         }
         compute.constants.spotlights = 1
     }
+    if shaped {
+        if !compute.constants {
+            compute.constants = browser.Object.{  }
+        }
+        compute.constants.stop_sides = t.blades
+        compute.constants.stop_angle = t.rotation
+        compute.constants.stop_width = t.squeeze
+    }
     let display = d.createShaderModule(browser.Object.{ code: printCode(t.graded, t.guided, t.bands, t.width * t.rows) })
     let vertex = browser.Object.{ module: display, entryPoint: "vs" }
     let fragment = browser.Object.{ module: display, entryPoint: "fs", targets: [browser.Object.{ format: r.format }] }
@@ -1863,7 +1942,7 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
         } else {
             0
         }, pupil: if focus > 0 {
-            0.5 * meta.values[30] / pixel
+            0.5 * meta.values[30] * env.Math.max(1, t.squeeze) / pixel
         } else {
             0
         }
@@ -1885,15 +1964,23 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
     bindTrace(t, meta, state, packed)
     let frame = meta.words.subarray(18, 19)
     let w = env.Math.ceil(t.width / 8)
-    // Update one word per sample. Only a completed sample is displayed
-    // and no display filter ever feeds back into the HDR accumulation.
+    // A fixed camera updates one word per sample. Only completed samples
+    // are displayed and the display filter never feeds back into HDR.
     for i in 0..t.samples {
         if cancelled(t) {
             info.cancelled = true
             break
         }
         frame[0] = i
-        d.queue.writeBuffer(t.uniform, 72, frame)
+        if t.cameras {
+            let v = t.cameras[i]
+            meta.values.set(v.subarray(0, 15))
+            meta.values[30] = v[30]
+            meta.values[31] = v[31]
+            d.queue.writeBuffer(t.uniform, 0, meta.words)
+        } else {
+            d.queue.writeBuffer(t.uniform, 72, frame)
+        }
         let enc = d.createCommandEncoder()
         let pass = enc.beginComputePass()
         pass.setPipeline(t.trace)
@@ -1937,6 +2024,10 @@ func capture(world: browser.Value, options: browser.Value) -> browser.Value {
     t.graded = !(!(r.film && r.film.lut))
     t.settings = printSettings(t, o)
     t.samples = integer(o.samples ?? 32, 1, 4096)
+    t.blades = integer(o.blades ?? 0, 0, 16)
+    check(t.blades == 0 || t.blades >= 3, "Expected zero or 3 to 16 aperture blades")
+    t.rotation = number(o.bladeRotation ?? 0, -1000000, 1000000) % (2 * env.Math.PI)
+    t.squeeze = number(o.squeeze ?? 1, 0.2, 4)
     let sampling = o.sampling ?? "independent"
     check(sampling == "independent" || sampling == "sobol", "Expected independent or sobol sampling")
     t.stratified = sampling == "sobol" && t.samples > 1
@@ -1958,6 +2049,7 @@ func capture(world: browser.Value, options: browser.Value) -> browser.Value {
     }
     r.tracing = true
     let operation = browser.TryAsync(|unused: browser.Value| {
+        sampleCameras(t, meta)
         let state = browser.Await(scene3d.snapshot(r))
         return browser.Await(integrate(t, meta, state))
     }, |error: browser.Value| {

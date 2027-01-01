@@ -658,6 +658,28 @@ browser.Await(render.capture(world, still))
 
 The default `sampling: "independent"` keeps the original random sequence. Both modes accept 1 to 4096 samples. With one sample the primary ray starts at the pixel center in either mode. A multi-sample Sobol exposure jitters the first ray too.
 
+### Shape the aperture and move the camera
+
+A point of light outside the focus plane takes on the shape of the aperture. Use `blades: 6` for a hexagon, or leave it at zero for a circle. Set `squeeze` below 1 for tall highlights. You can also move a second camera across a short track during one exposure.
+
+```kd
+let rig = browser.Await(camera.createCamera(browser.Object.{ eye: [0, 1, 4], target: [0, 1, 0], aspect: 16 / 9, lens: 65 }))
+let frame = browser.New(browser.Global().Float32Array, 68)
+let photo = browser.Object.{ samples: 64, aperture: 0.036, focus: 4, blades: 6, squeeze: 0.72, sampling: "sobol" }
+photo.cameraAt = |time: f64| {
+    rig.eye[0] = 0.04 * (time - 0.5)
+    camera.applyCamera(rig, frame)
+    return rig
+}
+browser.Await(render.capture(world, photo))
+```
+
+Import `std.camera` as `camera`. Use your scene's aspect ratio. The tracer calls `cameraAt` synchronously in time order before the first ray. Each sample gets the midpoint of an equal part of the shutter interval from 0 to 1. Return an applied perspective camera. The tracer copies its pose, so you can reuse one rig. Keep the lens shift equal to the main camera’s. Set `aperture` or `focus` on the capture to override that property for all samples.
+
+The scene, lights and acceleration structure stay fixed. For moving objects, use [a scene exposure](#photograph-a-moving-subject). The progressive preview starts near the middle of the camera path.
+
+The `blades` and `squeeze` options use the same ranges as the live film. Choose zero or 3 to 16 blades and a horizontal scale from 0.2 to 4. The polygon fits inside the circular pupil before scaling. Its top edge starts horizontal. Set `bladeRotation` in radians counterclockwise before the horizontal scale. The tracer averages the light over the pupil, so changing the shape keeps a uniform background at the same brightness.
+
 For a noisy still, try `denoiser: "guided"`. This display filter uses the depth, normal, color and finish of the first hit to smooth light across a surface. It estimates noise from successive samples. It relaxes the surface test where the lens blurs the image. The filter never writes back into the accumulated light.
 
 ```kd
