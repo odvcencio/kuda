@@ -9,11 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- [Photograph a moving subject](docs/BROWSER_SCENE.md#photograph-a-moving-subject) with `scene.expose` or `scene3d.exposeScene3D`. Browser scenes can average up to 256 full poses in linear light and present the result once.
-
 - [Export a textured OpenPBR material](docs/PACKAGES_AND_STDLIB.md#export-a-textured-openpbr-material) with `std.mtlx`. The MaterialX graph connects base color, metalness, specular roughness and tangent-space normal images. It can also carry occlusion and height maps.
 
 - Browser scenes can enable [temporal antialiasing and motion blur](docs/BROWSER_SCENE.md#keep-moving-edges-steady) with `film.temporal`. Call `scene3d.resetHistory` before a cut. The [kinetic sculpture](examples/browser_motion/main.kd) demonstrates both.
+
+- [Photograph a moving subject](docs/BROWSER_SCENE.md#photograph-a-moving-subject) with `scene.expose` or `scene3d.exposeScene3D`. Browser scenes can average up to 256 full poses in linear light and present the result once.
 
 - Browser scenes can [use an HDR panorama](docs/BROWSER_SCENE.md#light-a-scene-with-a-panorama) for lighting, reflections and traced stills. `scene.daylight` builds a sky from a sun direction. Enable soft shadows and contact shading to show where objects meet.
 
