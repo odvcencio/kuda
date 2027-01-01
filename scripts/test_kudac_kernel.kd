@@ -1,0 +1,634 @@
+#!/usr/bin/env -S kuda run
+
+// Test portable cross-GPU `@kernel` lowering across PTX, WGSL, Metal, and
+// binary SPIR-V 1.3, including CPU scalar reference parity on the exact same
+// `.kd` source and fail-closed rejection of invalid kernels.
+var compiler: str
+
+var tmpDir: str
+
+var passed: usize
+
+var failed: usize
+
+var outBuf: [65536]u8
+
+var outLen: usize
+
+var binBuf: [65536]u8
+
+var binLen: usize
+
+var binBuf2: [65536]u8
+
+var binLen2: usize
+
+var pathPool: [8192]u8
+
+var pathUsed: usize
+
+var procOut: [65536]u8
+
+var procLen: usize
+
+func ok(name: str, cond: bool, detail: str) uses /io/stdout:wo {
+    if cond {
+        passed += 1
+        println("PASS {}", name)
+    } else {
+        failed += 1
+        println("FAIL {}: {}", name, detail)
+    }
+}
+
+func pathJoin(a: str, b: str) -> str {
+    let start = pathUsed
+    for i in 0..a.len {
+        pathPool[pathUsed] = a[i]
+        pathUsed += 1
+    }
+    if pathUsed > start && pathPool[pathUsed - 1] != 47u8 {
+        pathPool[pathUsed] = 47u8
+        pathUsed += 1
+    }
+    for i in 0..b.len {
+        pathPool[pathUsed] = b[i]
+        pathUsed += 1
+    }
+    return pathPool[start..pathUsed].as_str()
+}
+
+func writeSrc(name: str, content: str) -> str uses /fs:rw {
+    let p = pathJoin(tmpDir, name)
+    let _w = fs.write_file(p, content.bytes())
+    return p
+}
+
+func readText(path: str) -> str uses /fs:ro {
+    outLen = 0
+    arena a(131072) {
+        let res = fs.read_file(a, path)
+        if res.err != 0 || res.val.len > outBuf.len {
+            return ""
+        }
+        for i in 0..res.val.len {
+            outBuf[i] = res.val[i]
+        }
+        outLen = res.val.len
+    }
+    return outBuf[0..outLen].as_str()
+}
+
+func readBin(path: str) -> usize uses /fs:ro {
+    binLen = 0
+    arena a(131072) {
+        let res = fs.read_file(a, path)
+        if res.err != 0 || res.val.len > binBuf.len {
+            return 0
+        }
+        for i in 0..res.val.len {
+            binBuf[i] = res.val[i]
+        }
+        binLen = res.val.len
+    }
+    return binLen
+}
+
+func readBin2(path: str) -> usize uses /fs:ro {
+    binLen2 = 0
+    arena a(131072) {
+        let res = fs.read_file(a, path)
+        if res.err != 0 || res.val.len > binBuf2.len {
+            return 0
+        }
+        for i in 0..res.val.len {
+            binBuf2[i] = res.val[i]
+        }
+        binLen2 = res.val.len
+    }
+    return binLen2
+}
+
+func binsEqual(aLen: usize, bLen: usize) -> bool {
+    if aLen != bLen {
+        return false
+    }
+    for i in 0..aLen {
+        if binBuf[i] != binBuf2[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func procText() -> str {
+    return procOut[0..procLen].as_str()
+}
+
+func runCmd(bin: str, args: []str) -> i32 uses /proc:exec {
+    let r = proc.run(bin, args, b"", procOut, &mut procLen, 60000)
+    if r.err != 0 {
+        return -1
+    }
+    return r.val
+}
+
+func u32le(off: usize) -> u32 {
+    return (binBuf[off] as u32) | ((binBuf[off + 1] as u32) << 8) | ((binBuf[off + 2] as u32) << 16) | ((binBuf[off + 3] as u32) << 24)
+}
+
+func validateSpirv(len: usize, wantEntries: u32, checkGlsl: bool) -> bool uses /io/stdout:wo {
+    if len < 20 || (len % 4) != 0 {
+        println("  spv: bad size {}", len)
+        return false
+    }
+    let words = len / 4
+    let magic = u32le(0)
+    let version = u32le(4)
+    let gen = u32le(8)
+    let bound = u32le(12)
+    let schema = u32le(16)
+    if magic != 0x07230203u32 || version != 0x00010300u32 || gen != 0x4b554441u32 || bound < 10u32 || schema != 0u32 {
+        println("  spv: bad header magic={} ver={} gen={} bound={} schema={}", magic, version, gen, bound, schema)
+        return false
+    }
+    // Logical layout section rank:
+    // 1 cap, 2 ext, 3 ext_inst_import, 4 mem_model, 5 entry, 6 exec_mode,
+    // 7 decorate, 8 types/consts/globals, 9 functions
+    var section: u32
+    var entries: u32
+    var execModes: u32
+    var hasCap = false
+    var hasExt = false
+    var hasGlsl = false
+    var hasMem = false
+    var hasArrayStride = false
+    var hasBlock = false
+    var hasOffset = false
+    var hasDescSet = false
+    var hasBinding = false
+    var hasNonWritable = false
+    var hasBuiltIn = false
+    var hasSelect = false
+    var hasFma = false
+    var hasTanh = false
+    var hasExp = false
+    var hasSqrt = false
+    var hasAbs = false
+    var hasMin = false
+    var hasMax = false
+    var hasIsNan = false
+    var hasFUnordNe = false
+    var hasReturn = false
+    var hasFnEnd = false
+    var pos: usize = 5
+    while pos < words {
+        let inst = u32le(pos * 4)
+        let wc = (inst >> 16) as usize
+        let op = inst & 0xffffu32
+        if wc == 0 || pos + wc > words {
+            println("  spv: bad wordcount {} at word {}", wc, pos)
+            return false
+        }
+        var rank: u32 = section
+        if op == 17u32 {
+            rank = 1
+            hasCap = true
+        } else if op == 10u32 {
+            rank = 2
+            hasExt = true
+        } else if op == 11u32 {
+            rank = 3
+            hasGlsl = true
+        } else if op == 14u32 {
+            rank = 4
+            hasMem = true
+        } else if op == 15u32 {
+            rank = 5
+            entries += 1
+            if wc < 4 || u32le((pos + 1) * 4) != 5u32 || u32le((pos + 2) * 4) >= bound {
+                println("  spv: bad OpEntryPoint")
+                return false
+            }
+        } else if op == 16u32 {
+            rank = 6
+            execModes += 1
+            if wc == 6 && u32le((pos + 2) * 4) == 17u32 && u32le((pos + 3) * 4) != 64u32 {
+                println("  spv: unexpected LocalSize")
+                return false
+            }
+        } else if op == 71u32 || op == 72u32 {
+            rank = 7
+            let target = u32le((pos + 1) * 4)
+            if target == 0 || target >= bound {
+                println("  spv: bad decorate target {}", target)
+                return false
+            }
+            if op == 71u32 {
+                let dec = u32le((pos + 2) * 4)
+                if dec == 6u32 && u32le((pos + 3) * 4) == 4u32 {
+                    hasArrayStride = true
+                }
+                if dec == 2u32 {
+                    hasBlock = true
+                }
+                if dec == 34u32 {
+                    hasDescSet = true
+                }
+                if dec == 33u32 {
+                    hasBinding = true
+                }
+                if dec == 24u32 {
+                    hasNonWritable = true
+                }
+                if dec == 11u32 && u32le((pos + 3) * 4) == 28u32 {
+                    hasBuiltIn = true
+                }
+            } else {
+                let dec = u32le((pos + 3) * 4)
+                if dec == 35u32 {
+                    hasOffset = true
+                }
+            }
+        } else if op == 19u32 || op == 20u32 || op == 21u32 || op == 22u32 || op == 23u32 || op == 29u32 || op == 30u32 || op == 32u32 || op == 33u32 || op == 41u32 || op == 42u32 || op == 43u32 {
+            rank = 8
+        } else if op == 59u32 {
+            if section < 8 {
+                rank = 8
+            }
+        } else if op == 54u32 {
+            rank = 9
+        } else if op == 156u32 {
+            hasIsNan = true
+        } else if op == 183u32 {
+            hasFUnordNe = true
+        } else if op == 169u32 {
+            hasSelect = true
+        } else if op == 12u32 && wc >= 6 {
+            let gop = u32le((pos + 4) * 4)
+            if gop == 4u32 {
+                hasAbs = true
+            } else if gop == 21u32 {
+                hasTanh = true
+            } else if gop == 27u32 {
+                hasExp = true
+            } else if gop == 31u32 {
+                hasSqrt = true
+            } else if gop == 37u32 {
+                hasMin = true
+            } else if gop == 40u32 {
+                hasMax = true
+            } else if gop == 50u32 {
+                hasFma = true
+            }
+        } else if op == 253u32 {
+            hasReturn = true
+        } else if op == 56u32 {
+            hasFnEnd = true
+        }
+        if rank < section {
+            println("  spv: out-of-order op {} (rank {} < {})", op, rank, section)
+            return false
+        }
+        section = rank
+        pos += wc
+    }
+    let baseOk = hasCap && hasExt && hasGlsl && hasMem && entries == wantEntries && execModes == wantEntries && hasArrayStride && hasBlock && hasOffset && hasDescSet && hasBinding && hasNonWritable && hasBuiltIn && hasReturn && hasFnEnd
+    if !baseOk {
+        println("  spv: missing core op/dec entries={}/{}", entries, wantEntries)
+        return false
+    }
+    if checkGlsl && !(hasSelect && hasFma && hasTanh && hasExp && hasSqrt && hasAbs && hasMin && hasMax && hasIsNan && hasFUnordNe) {
+        println("  spv: missing expected GLSL.std.450, select, IsNan, or FUnordNotEqual op")
+        return false
+    }
+    return true
+}
+
+func testMultiKernel() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let src = writeSrc("kernels.kd", """
+        pkg kernels
+
+        @kernel
+        func saxpy(x: []f32, y: []f32, a: f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = math.fma(a, x[i], y[i])
+            }
+        }
+
+        @kernel
+        func relu_bias(x: []f32, bias: f32, out: []mut f32) {
+            par for i in 0..out.len {
+                let v = x[i] + bias
+                out[i] = if v > 0.0f32 { v } else { 0.0f32 }
+            }
+        }
+
+        @kernel
+        func silu_tanh(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                let t = math.tanh(0.5f32 * x[i])
+                let e = math.exp(-x[i])
+                let s = math.sqrt(math.abs(x[i]) + 1.0f32)
+                out[i] = math.min(math.max(t * s / (1.0f32 + e), -10.0f32), 10.0f32)
+            }
+        }
+
+        @kernel
+        func flag_mix(x: []f32, y: []f32, mode: u32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = if mode != 0u32 && x[i] != x[i] { y[i] } else { x[i] }
+            }
+        }
+        """)
+    let ptxOut = pathJoin(tmpDir, "kernels.ptx")
+    let wgslOut = pathJoin(tmpDir, "kernels.wgsl")
+    let metalOut = pathJoin(tmpDir, "kernels.metal")
+    let spvOut = pathJoin(tmpDir, "kernels.spv")
+    let spvOutFlag = pathJoin(tmpDir, "kernels_flag.spv")
+    ok("build ptx", runCmd(compiler, ["build", "--target=ptx", src, ptxOut]) == 0, "ptx failed")
+    ok("build wgsl", runCmd(compiler, ["build", "--target=wgsl", src, wgslOut]) == 0, "wgsl failed")
+    ok("build metal", runCmd(compiler, ["build", "--target=metal", "-o", metalOut, src]) == 0, "metal -o failed")
+    ok("build spirv positional", runCmd(compiler, ["build", "--target=spirv", src, spvOut]) == 0, "spirv failed")
+    ok("build spirv -o", runCmd(compiler, ["build", "--target=spirv", "-o", spvOutFlag, src]) == 0, "spirv -o failed")
+    let ptx = readText(ptxOut)
+    ok("ptx contains all kernels and ops", ptx.starts_with(".version 6.5\n") && ptx.contains(".visible .entry saxpy(") && ptx.contains(".param .f32 scal1") && ptx.contains("fma.rn.f32") && ptx.contains(".visible .entry relu_bias(") && ptx.contains("setp.gt.f32") && ptx.contains("selp.f32") && ptx.contains(".visible .entry silu_tanh(") && ptx.contains("ex2.approx.f32") && ptx.contains("sqrt.rn.f32") && ptx.contains("abs.f32") && ptx.contains("min.f32") && ptx.contains("max.f32") && ptx.contains("setp.nan.f32") && ptx.contains("setp.neu.f32") && ptx.contains(".visible .entry flag_mix(") && ptx.contains(".param .u32 scal1"), "unexpected ptx")
+    let wgsl = readText(wgslOut)
+    ok("wgsl contains all kernels and ops", wgsl.contains("@compute @workgroup_size(64)") && wgsl.contains("fn saxpy(") && wgsl.contains("fn relu_bias(") && wgsl.contains("fn silu_tanh(") && wgsl.contains("fn flag_mix(") && wgsl.contains("var<storage, read>") && wgsl.contains("var<storage, read_write>") && wgsl.contains("var<uniform>") && wgsl.contains("@group(0)") && wgsl.contains("@group(1)") && wgsl.contains("bitcast<f32>(0x") && wgsl.contains("fma(") && wgsl.contains("select(") && wgsl.contains("tanh(") && wgsl.contains("exp(") && wgsl.contains("sqrt(") && wgsl.contains("abs(") && wgsl.contains("min(") && wgsl.contains("max(") && wgsl.contains(" != v"), "unexpected wgsl")
+    let metal = readText(metalOut)
+    ok("metal contains all kernels and ops", metal.contains("#include <metal_stdlib>") && metal.contains("kernel void saxpy(") && metal.contains("kernel void relu_bias(") && metal.contains("kernel void silu_tanh(") && metal.contains("kernel void flag_mix(") && metal.contains("device const float*") && metal.contains("device float*") && metal.contains("_Params& params [[buffer(") && metal.contains("thread_position_in_grid") && metal.contains("as_type<float>(0x") && metal.contains("fma(") && metal.contains("tanh(") && metal.contains("exp(") && metal.contains("sqrt(") && metal.contains("fabs(") && metal.contains("fmin(") && metal.contains("fmax(") && metal.contains(" != v"), "unexpected metal")
+    let spvLen = readBin(spvOut)
+    ok("spirv binary valid structure and GLSL ops", validateSpirv(spvLen, 4, true), "spirv validation failed")
+    let spvFlagLen = readBin2(spvOutFlag)
+    ok("spirv -o output matches positional byte-for-byte", binsEqual(spvLen, spvFlagLen), "spirv -o byte mismatch")
+    // Verify foo and foo_b0 do not collide with generated binding names.
+    let collideSrc = writeSrc("no_collide.kd", """
+        pkg nocollide
+        @kernel
+        func foo(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = x[i]
+            }
+        }
+        @kernel
+        func foo_b0(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = x[i] * 2.0f32
+            }
+        }
+        """)
+    ok("foo and foo_b0 wgsl no collision", runCmd(compiler, ["build", "--target=wgsl", collideSrc, pathJoin(tmpDir, "nc.wgsl")]) == 0, "wgsl failed")
+    ok("foo and foo_b0 metal no collision", runCmd(compiler, ["build", "--target=metal", collideSrc, pathJoin(tmpDir, "nc.metal")]) == 0, "metal failed")
+    ok("foo and foo_b0 spirv no collision", runCmd(compiler, ["build", "--target=spirv", collideSrc, pathJoin(tmpDir, "nc.spv")]) == 0, "spirv failed")
+}
+
+func testCpuReference() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    // Same exact `.kd` file compiles to native CPU executable AND all 4 GPU targets!
+    let src = writeSrc("cpu_ref.kd", """
+        pkg main
+
+        @kernel
+        func saxpy_cpu(x: []f32, y: []f32, a: f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = a * x[i] + y[i]
+            }
+        }
+
+        @kernel
+        func relu_cpu(x: []f32, bias: f32, out: []mut f32) {
+            par for i in 0..out.len {
+                let v = x[i] + bias
+                out[i] = if v > 0.0f32 { v } else { 0.0f32 }
+            }
+        }
+
+        @kernel
+        func act_cpu(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                let e = math.exp(-x[i])
+                let s = math.sqrt(math.abs(x[i]) + 1.0f32)
+                out[i] = math.min(math.max(s / (1.0f32 + e), 0.0f32), 4.0f32)
+            }
+        }
+
+        func main() {
+            var x: [4]f32 = [-2.0f32, 0.0f32, 1.5f32, 3.0f32]
+            var y: [4]f32 = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+            var o: [4]f32
+            saxpy_cpu(x[..], y[..], 2.0f32, o[..])
+            assert(o[0] == -3.0f32 && o[1] == 2.0f32 && o[2] == 6.0f32 && o[3] == 10.0f32)
+            relu_cpu(x[..], 0.5f32, o[..])
+            assert(o[0] == 0.0f32 && o[1] == 0.5f32 && o[2] == 2.0f32 && o[3] == 3.5f32)
+            act_cpu(x[..], o[..])
+            assert(o[0] > 0.0f32 && o[0] < 1.0f32 && o[1] == 0.5f32 && o[3] > 1.0f32 && o[3] <= 4.0f32)
+        }
+        """)
+    let binOut = pathJoin(tmpDir, "cpu_ref")
+    let ptxOut = pathJoin(tmpDir, "cpu_ref.ptx")
+    let wgslOut = pathJoin(tmpDir, "cpu_ref.wgsl")
+    let metalOut = pathJoin(tmpDir, "cpu_ref.metal")
+    let spvOut = pathJoin(tmpDir, "cpu_ref.spv")
+    ok("cpu ref native build", runCmd(compiler, ["build", "-o", binOut, src]) == 0, "native build failed")
+    ok("cpu ref native run", runCmd(binOut, []) == 0, "native run failed")
+    ok("cpu ref ptx", runCmd(compiler, ["build", "--target=ptx", src, ptxOut]) == 0, "ptx failed")
+    ok("cpu ref wgsl", runCmd(compiler, ["build", "--target=wgsl", src, wgslOut]) == 0, "wgsl failed")
+    ok("cpu ref metal", runCmd(compiler, ["build", "--target=metal", src, metalOut]) == 0, "metal failed")
+    ok("cpu ref spirv", runCmd(compiler, ["build", "--target=spirv", src, spvOut]) == 0, "spirv failed")
+    ok("cpu ref spirv valid", validateSpirv(readBin(spvOut), 3, false), "invalid spirv")
+}
+
+func testBf16AndFailures() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let bf16Src = writeSrc("bf16.kd", """
+        pkg bf16k
+        @kernel
+        func copy_bf16(x: []u16, out: []mut u16) {
+            par for i in 0..out.len {
+                let v = math.bf16_from_bits(x[i])
+                out[i] = math.bf16_bits(v * 2.0f32)
+            }
+        }
+        """)
+    let bf16Ptx = pathJoin(tmpDir, "bf16.ptx")
+    let bf16Metal = pathJoin(tmpDir, "bf16.metal")
+    let bf16Wgsl = pathJoin(tmpDir, "bf16.wgsl")
+    let bf16Spv = pathJoin(tmpDir, "bf16.spv")
+    ok("bf16 ptx succeeds", runCmd(compiler, ["build", "--target=ptx", bf16Src, bf16Ptx]) == 0, "bf16 ptx failed")
+    ok("bf16 metal succeeds", runCmd(compiler, ["build", "--target=metal", bf16Src, bf16Metal]) == 0, "bf16 metal failed")
+    ok("bf16 metal has uint16_t", readText(bf16Metal).contains("device uint16_t*"), "missing uint16_t")
+    ok("bf16 wgsl fails closed", runCmd(compiler, ["build", "--target=wgsl", bf16Src, bf16Wgsl]) != 0, "bf16 wgsl should fail")
+    ok("bf16 spirv fails closed", runCmd(compiler, ["build", "--target=spirv", bf16Src, bf16Spv]) != 0, "bf16 spirv should fail")
+    // Sentinel output file must remain intact when a build fails.
+    let sentinel = pathJoin(tmpDir, "keep.out")
+    let _sw = fs.write_file(sentinel, "KEEP".bytes())
+    let seqSrc = writeSrc("bad_seq.kd", """
+        pkg bad
+        @kernel
+        func seq(x: []f32, out: []mut f32) {
+            for i in 0..out.len {
+                out[i] = x[i]
+            }
+        }
+        """)
+    let usesSrc = writeSrc("bad_uses.kd", """
+        pkg bad
+        @kernel
+        func impure(x: []f32, out: []mut f32) uses /fs:ro {
+            par for i in 0..out.len {
+                out[i] = x[i]
+            }
+        }
+        """)
+    let opSrc = writeSrc("bad_op.kd", """
+        pkg bad
+        @kernel
+        func badop(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = math.sin(x[i])
+            }
+        }
+        """)
+    let nestedSrc = writeSrc("bad_nested.kd", """
+        pkg bad
+        @kernel
+        func nested(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                for j in 0..2 {
+                    out[i] = x[i]
+                }
+            }
+        }
+        """)
+    let argSrc = writeSrc("bad_attr.kd", """
+        pkg bad
+        @kernel(1)
+        func badattr(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = x[i]
+            }
+        }
+        """)
+    let noElseSrc = writeSrc("bad_if.kd", """
+        pkg bad
+        @kernel
+        func badif(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = if x[i] > 0.0f32 { x[i] }
+            }
+        }
+        """)
+    let emptyAttrSrc = writeSrc("bad_empty_attr.kd", """
+        pkg bad
+        @kernel()
+        func emptyattr(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = x[i]
+            }
+        }
+        """)
+    let dupAttrSrc = writeSrc("bad_dup_attr.kd", """
+        pkg bad
+        @kernel
+        @kernel
+        func dupattr(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = x[i]
+            }
+        }
+        """)
+    let compoundInExprSrc = writeSrc("bad_compound_expr.kd", """
+        pkg bad
+        @kernel
+        func badcomp(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = if true { x[i] += 1.0f32 } else { x[i] }
+            }
+        }
+        """)
+    let shadowTanhSrc = writeSrc("bad_shadow_tanh.kd", """
+        pkg bad
+        func tanh(v: f32) -> f32 {
+            return v + 1.0f32
+        }
+        @kernel
+        func use_bare_tanh(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = tanh(x[i])
+            }
+        }
+        """)
+    let qualTanhSrc = writeSrc("ok_qual_tanh.kd", """
+        pkg ok
+        func tanh(v: f32) -> f32 {
+            return v + 1.0f32
+        }
+        @kernel
+        func use_qual_tanh(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = math.tanh(x[i])
+            }
+        }
+        """)
+    let reservedLoopSrc = writeSrc("bad_loop.kd", """
+        pkg bad
+        @kernel
+        func loop(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = x[i]
+            }
+        }
+        """)
+    let reservedDunderSrc = writeSrc("bad_dunder.kd", """
+        pkg bad
+        @kernel
+        func __bad(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = x[i]
+            }
+        }
+        """)
+    let targets: [4]str = ["ptx", "wgsl", "metal", "spirv"]
+    for t in targets {
+        let flag = match t {
+            "ptx" => "--target=ptx",
+            "wgsl" => "--target=wgsl",
+            "metal" => "--target=metal",
+            _ => "--target=spirv",
+        }
+        ok("reject seq for", runCmd(compiler, ["build", flag, seqSrc, sentinel]) == 1 && procText().contains("requires pure @kernel"), t)
+        ok("reject uses /fs:ro", runCmd(compiler, ["build", flag, usesSrc, sentinel]) == 1 && procText().contains("KD2012"), t)
+        ok("reject unsupported op", runCmd(compiler, ["build", flag, opSrc, sentinel]) == 1 && procText().contains("requires pure @kernel"), t)
+        ok("reject nested loop", runCmd(compiler, ["build", flag, nestedSrc, sentinel]) == 1 && procText().contains("requires pure @kernel"), t)
+        ok("reject @kernel(1)", runCmd(compiler, ["build", flag, argSrc, sentinel]) == 1 && procText().contains("KD2011"), t)
+        ok("reject @kernel()", runCmd(compiler, ["build", flag, emptyAttrSrc, sentinel]) == 1 && procText().contains("KD2011"), t)
+        ok("reject dup @kernel", runCmd(compiler, ["build", flag, dupAttrSrc, sentinel]) == 1 && procText().contains("KD2011"), t)
+        ok("reject compound in if", runCmd(compiler, ["build", flag, compoundInExprSrc, sentinel]) == 1, t)
+        ok("reject shadowed bare tanh", runCmd(compiler, ["build", flag, shadowTanhSrc, sentinel]) == 1 && procText().contains("requires pure @kernel"), t)
+        ok("allow qualified math.tanh with user tanh", runCmd(compiler, ["build", flag, qualTanhSrc, pathJoin(tmpDir, "qt.out")]) == 0, t)
+        ok("reject reserved loop", runCmd(compiler, ["build", flag, reservedLoopSrc, sentinel]) == 1 && procText().contains("requires pure @kernel"), t)
+        ok("reject reserved __bad", runCmd(compiler, ["build", flag, reservedDunderSrc, sentinel]) == 1 && procText().contains("requires pure @kernel"), t)
+        ok("reject if without else", runCmd(compiler, ["build", flag, noElseSrc, sentinel]) == 1 && procText().contains("requires pure @kernel"), t)
+    }
+    ok("failed builds preserve existing output", readText(sentinel) == "KEEP", "output modified")
+    ok("check rejects @kernel uses /fs:ro", runCmd(compiler, ["check", usesSrc]) == 1 && procText().contains("KD2012"), "check accepted impure @kernel")
+    ok("check rejects @kernel()", runCmd(compiler, ["check", emptyAttrSrc]) == 1 && procText().contains("KD2011"), "check accepted @kernel()")
+    ok("check rejects dup @kernel", runCmd(compiler, ["check", dupAttrSrc]) == 1 && procText().contains("KD2011"), "check accepted dup @kernel")
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("usage: test_kudac_kernel <path-to-kuda>")
+        return 2
+    }
+    compiler = os.argv(1)
+    tmpDir = "/tmp/kuda-test-kernel"
+    let _rm = runCmd("/bin/rm", ["-rf", tmpDir])
+    let _mk = runCmd("/bin/mkdir", ["-p", tmpDir])
+    testMultiKernel()
+    testCpuReference()
+    testBf16AndFailures()
+    println("test_kudac_kernel: {} passed, {} failed", passed, failed)
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}
