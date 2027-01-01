@@ -80,6 +80,8 @@ var grCallAt: usize
 
 var grIsMulti: bool
 
+var grZeroGuardCond: usize
+
 var gradNameBuf: [16384]u8
 
 var gradNameEnd: usize
@@ -258,14 +260,14 @@ func gradTrim(known: usize) {
     grEdgeCount = kept
 }
 
-func gradSynthName(baseName: str, wantValue: bool) -> str {
+func gradSynthName(baseName: str, wantValue: bool, at: usize) -> str {
     let suffix = if wantValue {
         "__value_and_grad"
     } else {
         "__grad"
     }
     if baseName.len + suffix.len > gradNameBuf.len - gradNameEnd {
-        return baseName
+        errorAt(at, "KD2602 @grad synthetic name buffer full")
     }
     let start = gradNameEnd
     for i in 0..baseName.len {
@@ -367,7 +369,7 @@ func gradEnsure(primalFn: usize, wantValue: bool, at: usize) -> usize {
     if ndecl + 1 == decls.len {
         full(at, ndecl, "declarations")
     }
-    let nameTok = addToken(1, gradSynthName(tokens[decls[pd].name].word, wantValue), 0, 0, 0)
+    let nameTok = addToken(1, gradSynthName(tokens[decls[pd].name].word, wantValue, at), 0, 0, 0)
     let hd = hiddenDecl(Function, nameTok)
     decls[hd].ns = decls[pd].ns
     decls[hd].attr = nameTok
@@ -1258,21 +1260,25 @@ func grAddAdj(b: usize, x: usize, contrib: usize) {
     }
     let ty = grInsts[x].ty
     if !grIsMulti {
+        var delta = contrib
+        if grZeroGuardCond != 0 {
+            delta = grEmitPick(b, ty, contrib, grTypedConst(ty, 0.0), grZeroGuardCond)
+        }
         if grParamIdx[x] != 0 {
             let j = grParamIdx[x] as usize - 1
             let prev = grParamAdjSsa[j]
             if prev == 0 {
-                grParamAdjSsa[j] = contrib
+                grParamAdjSsa[j] = delta
             } else {
-                grParamAdjSsa[j] = grEmitBin(b, MAdd, ty, prev, contrib)
+                grParamAdjSsa[j] = grEmitBin(b, MAdd, ty, prev, delta)
             }
             return
         }
         let prev = grAdjSsa[x]
         if prev == 0 {
-            grAdjSsa[x] = contrib
+            grAdjSsa[x] = delta
         } else {
-            grAdjSsa[x] = grEmitBin(b, MAdd, ty, prev, contrib)
+            grAdjSsa[x] = grEmitBin(b, MAdd, ty, prev, delta)
         }
         return
     }
@@ -1442,11 +1448,13 @@ func grDiffCall(b: usize, i: usize, valInst: usize, dv: usize) {
         let pv = grLoadPrimal(b, valInst)
         if grIsDiffFloat(a0) {
             let x0 = grLoadPrimal(b, a0)
-            grAddAdj(b, a0, grEmitBin(b, MDiv, ty, grScaleAdj(b, dv, x0, ty), pv))
+            let ratio0 = grEmitBin(b, MDiv, ty, x0, pv)
+            grAddAdj(b, a0, grScaleAdj(b, dv, ratio0, ty))
         }
         if grIsDiffFloat(a1) {
             let x1 = grLoadPrimal(b, a1)
-            grAddAdj(b, a1, grEmitBin(b, MDiv, ty, grScaleAdj(b, dv, x1, ty), pv))
+            let ratio1 = grEmitBin(b, MDiv, ty, x1, pv)
+            grAddAdj(b, a1, grScaleAdj(b, dv, ratio1, ty))
         }
         return
     }
@@ -1475,6 +1483,13 @@ func grDiffCall(b: usize, i: usize, valInst: usize, dv: usize) {
     }
 }
 
+func grEmitAbsFloat(b: usize, v: usize, ty: usize) -> usize {
+    let zero = grTypedConst(ty, 0.0)
+    let negV = grEmitUn(b, MNeg, ty, v)
+    let isNeg = grEmitFcmp(b, 2, v, zero)
+    return grEmitPick(b, ty, negV, v, isNeg)
+}
+
 func grDiffInst(i: usize) {
     let op = grInsts[i].op
     let ty = grInsts[i].ty
@@ -1492,6 +1507,7 @@ func grDiffInst(i: usize) {
         return
     }
     var skipDiffB: usize
+    grZeroGuardCond = 0
     if grIsMulti {
         let zero = grTypedConst(ty, 0.0)
         // NEQ against 0.0 is false for +0.0/-0.0 (avoiding spurious 0/0 or 0*Inf NaN)
@@ -1501,6 +1517,13 @@ func grDiffInst(i: usize) {
         skipDiffB = grNewBlock()
         grEmitBranch(grCurBlock, nz, doDiffB, skipDiffB)
         grCurBlock = doDiffB
+    } else if grAbsArg[i] == 0 && (op == MMul || op == MDiv || op == MSqrt || op == MCall || grCallRetOf[i] != 0) {
+        if grFloatBitsIs(dv, ty, 0.0) {
+            return
+        }
+        let zero = grTypedConst(ty, 0.0)
+        // Branchless SSA zero-adjoint guard: false for +0.0/-0.0, true for NaN.
+        grZeroGuardCond = grEmitFcmp(grCurBlock, 5, dv, zero)
     }
     let a = grInsts[i].a
     let bb = grInsts[i].b
@@ -1529,8 +1552,18 @@ func grDiffInst(i: usize) {
         if grIsDiffFloat(bb) {
             let qv = grLoadPrimal(grCurBlock, i)
             let negDv = grEmitUn(grCurBlock, MNeg, ty, dv)
-            let num = grScaleAdj(grCurBlock, negDv, qv, ty)
-            grAddAdj(grCurBlock, bb, grEmitBin(grCurBlock, MDiv, ty, num, bv))
+            // Order the multiply/divide so representable derivatives avoid
+            // intermediate overflow or underflow.
+            let one = grTypedConst(ty, 1.0)
+            let absDv = grEmitAbsFloat(grCurBlock, dv, ty)
+            let absQv = grEmitAbsFloat(grCurBlock, qv, ty)
+            let absBv = grEmitAbsFloat(grCurBlock, bv, ty)
+            let bvBig = grEmitFcmp(grCurBlock, 3, absBv, one)
+            let dvBig = grEmitFcmp(grCurBlock, 3, absDv, absQv)
+            let useOrder1 = grEmitBin(grCurBlock, MXor, Bool, grEmitBin(grCurBlock, MXor, Bool, bvBig, dvBig), mirNumberOf(1))
+            let order1 = grScaleAdj(grCurBlock, grEmitBin(grCurBlock, MDiv, ty, negDv, bv), qv, ty)
+            let order2 = grScaleAdj(grCurBlock, negDv, grEmitBin(grCurBlock, MDiv, ty, qv, bv), ty)
+            grAddAdj(grCurBlock, bb, grEmitPick(grCurBlock, ty, order1, order2, useOrder1))
         }
     } else if op == MNeg {
         grAddAdj(grCurBlock, a, grEmitUn(grCurBlock, MNeg, ty, dv))
@@ -1558,6 +1591,7 @@ func grDiffInst(i: usize) {
     } else if grCallRetOf[i] != 0 {
         grDiffCall(grCurBlock, grCallRetOf[i], i, dv)
     }
+    grZeroGuardCond = 0
     if skipDiffB != 0 {
         grEmitJump(grCurBlock, skipDiffB)
         grCurBlock = skipDiffB

@@ -21,15 +21,21 @@ var goals: [4]str
 
 var stagedCount: usize
 
-// Only a regular file can be replaced. A device such as /dev/null would turn
-// into a program if root built to it.
+var backupSeq: usize
+
+// Only a regular non-symlink file can be replaced. A device such as /dev/null
+// would turn into a program if root built to it, and symlinks are refused to
+// match proofOutputReady and staleSideReady.
 func outputReady(path: str) -> bool uses /fs:rw, /io/stderr:wo {
-    var id: [2]usize
-    let kind = fs.identity(path, id)
-    if kind == 0 || kind == Regular {
+    let found = fs.lkind(path)
+    guard found.err == 0 else {
+        eprintln("kuda: cannot inspect {} (error {})", path, found.err)
+        return false
+    }
+    if found.val == 0 || found.val == Regular {
         return true
     }
-    if kind == Folder {
+    if found.val == Folder {
         eprintln("kuda: cannot write {}: it is a folder", path)
     } else {
         eprintln("kuda: cannot write {}: it is not a regular file", path)
@@ -43,16 +49,57 @@ func sameFile(a: str, b: str) -> bool uses /fs:rw {
     return fs.identity(a, x) != 0 && fs.identity(b, y) != 0 && x[0] == y[0] && x[1] == y[1]
 }
 
+func manifestClash(path: str, dir: str) -> bool uses /fs:rw {
+    if dir == "" {
+        return false
+    }
+    if sameFile(path, join(dir, "/", "kuda.toml")) || sameFile(path, join(dir, "/", "kuda.lock")) {
+        return true
+    }
+    let up = parent(dir)
+    if up != "" && up != dir {
+        if sameFile(path, join(up, "/", "kuda.toml")) || sameFile(path, join(up, "/", "kuda.lock")) {
+            return true
+        }
+    }
+    return false
+}
+
 // The output cannot be a file that the build has read: a source, the manifest,
-// the lock, or a file that another argument names.
+// a dependency manifest, the lock, a bundle input, or a file that another argument names.
 func outputApart(path: str, at: usize) -> bool uses /fs:rw, /io/stderr:wo {
+    if bundleInputOverflow {
+        eprintln("kuda: cannot verify {}: too many bundle inputs", path)
+        return false
+    }
     if !fs.exists(path) {
         return true
     }
-    var clash = useManifest && (sameFile(path, join(baseDir, "/", "kuda.toml")) || sameFile(path, join(baseDir, "/", "kuda.lock")))
-    for u in 1..unitCount + 1 {
-        if !trusted[u] && sameFile(path, unitName[u]) {
+    var clash = useManifest && manifestClash(path, baseDir)
+    if useManifest {
+        for i in 0..depOwnerCount {
+            if manifestClash(path, kudac.ModuleDir(depOwners[i])) {
+                clash = true
+            }
+        }
+    }
+    for i in 0..bundleInputCount {
+        let start = bundleInputOff[i]
+        let inputPath = bundleInputBuf[start..start + bundleInputLen[i]].as_str()
+        if sameFile(path, inputPath) {
             clash = true
+        }
+    }
+    for u in 1..unitCount + 1 {
+        if !trusted[u] {
+            if sameFile(path, unitName[u]) {
+                clash = true
+            }
+            if useManifest && unitOwner[u] != 0 && unitOwner[u] < 128 && !depOwnerSeen[unitOwner[u]] {
+                if manifestClash(path, kudac.ModuleDir(unitOwner[u])) {
+                    clash = true
+                }
+            }
         }
     }
     for i in 0..pageCount {
@@ -83,6 +130,13 @@ func outputApart(path: str, at: usize) -> bool uses /fs:rw, /io/stderr:wo {
     return !clash
 }
 
+func unlinkTempChecked(path: str) uses /fs:rw, /io/stderr:wo {
+    let removed = fs.unlink_checked(path)
+    if removed.err != 0 && removed.err != ErrnoNoEntry {
+        eprintln("kuda: cannot remove temporary file {} (error {})", path, removed.err)
+    }
+}
+
 func stageFile(path: str, data: []u8, mode: usize) -> bool uses /fs:rw, /io/stderr:wo {
     if stagedCount >= staged.len {
         eprintln("kuda: too many staged output files")
@@ -101,7 +155,7 @@ func stageFile(path: str, data: []u8, mode: usize) -> bool uses /fs:rw, /io/stde
     }
     if out.err != 0 || out.val != data.len {
         if out.err != 17 {
-            fs.unlink(name)
+            unlinkTempChecked(name)
         }
         eprintln("cannot create {} (error {})", path, out.err)
         dropStaged()
@@ -113,27 +167,192 @@ func stageFile(path: str, data: []u8, mode: usize) -> bool uses /fs:rw, /io/stde
     return true
 }
 
-func dropStaged() uses /fs:rw {
+func dropStaged() uses /fs:rw, /io/stderr:wo {
     for i in 0..stagedCount {
-        fs.unlink(staged[i])
+        unlinkTempChecked(staged[i])
     }
     stagedCount = 0
+}
+
+func backupExisting(target: str, outName: &mut str, outHad: &mut bool) -> bool uses /fs:rw, /io/stderr:wo {
+    *outName = ""
+    * outHad = false
+    let found = fs.lkind(target)
+    guard found.err == 0 else {
+        eprintln("kuda: cannot inspect {} (error {})", target, found.err)
+        return false
+    }
+    guard found.val != 0 else {
+        return true
+    }
+    guard found.val == Regular else {
+        eprintln("kuda: cannot replace {}: it is not a regular file", target)
+        return false
+    }
+    let dir = parent(target)
+    let pidText = numberText(os.pid())
+    var tries: usize
+    while tries < 100 {
+        backupSeq += 1
+        let stem = join(dir, "/.kuda-bak-", pidText)
+        let name = join(stem, "-", numberText(backupSeq))
+        let made = fs.create_new(name, b"", PaperMode)
+        if made.err == 17 {
+            tries += 1
+            continue
+        }
+        if made.err != 0 {
+            eprintln("kuda: cannot create backup for {} (error {})", target, made.err)
+            return false
+        }
+        let moved = fs.rename(target, name)
+        if moved.err != 0 {
+            unlinkTempChecked(name)
+            eprintln("kuda: cannot back up {} (error {})", target, moved.err)
+            return false
+        }
+        * outName = name
+        * outHad = true
+        return true
+    }
+    eprintln("kuda: cannot reserve backup name for {}", target)
+    return false
+}
+
+// Publishes staged sidecars and removes stale sidecars before atomically
+// renaming the primary executable last. If any step fails, every replaced or
+// removed sidecar is restored and every newly created sidecar is removed.
+func publishWithStale(outputPath: str, keepSeal: bool, keepFacts: bool, keepProof: bool) -> bool uses /fs:rw, /io/stderr:wo {
+    if stagedCount == 0 {
+        return true
+    }
+    var sideBak: [4]str
+    var sideHad: [4]bool
+    var sideMoved: [4]bool
+    var staleTargets: [3]str
+    var staleCount: usize
+    if outputPath != "" {
+        if !keepSeal {
+            staleTargets[staleCount] = join(outputPath, ".seal.json", "")
+            staleCount += 1
+        }
+        if !keepFacts {
+            staleTargets[staleCount] = join(outputPath, ".facts.json", "")
+            staleCount += 1
+        }
+        if !keepProof {
+            staleTargets[staleCount] = join(outputPath, ".proof.json", "")
+            staleCount += 1
+        }
+    }
+    var staleBak: [3]str
+    var staleHad: [3]bool
+    var ok = true
+    var failGoal = ""
+    var failErr: i32
+    // 1. Move existing sidecars to recoverable backups before replacing them.
+    var i = stagedCount
+    while i > 1 {
+        i -= 1
+        if !backupExisting(goals[i], &mut sideBak[i], &mut sideHad[i]) {
+            ok = false
+            break
+        }
+    }
+    // 2. Rename staged sidecars into place.
+    if ok {
+        i = stagedCount
+        while i > 1 {
+            i -= 1
+            let moved = fs.rename(staged[i], goals[i])
+            if moved.err != 0 {
+                failGoal = goals[i]
+                failErr = moved.err
+                ok = false
+                break
+            }
+            sideMoved[i] = true
+        }
+    }
+    // 3. Move stale sidecars to backups before committing the executable so no
+    //    stale-removal failure can occur after the executable is replaced.
+    if ok {
+        for j in 0..staleCount {
+            if !backupExisting(staleTargets[j], &mut staleBak[j], &mut staleHad[j]) {
+                ok = false
+                break
+            }
+        }
+    }
+    // 4. Rename the primary output (goals[0]) last so it remains atomic while running.
+    if ok {
+        let moved = fs.rename(staged[0], goals[0])
+        if moved.err != 0 {
+            failGoal = goals[0]
+            failErr = moved.err
+            ok = false
+        }
+    }
+    if !ok {
+        if failGoal != "" {
+            eprintln("cannot create {} (error {})", failGoal, failErr)
+        }
+        var j = staleCount
+        while j > 0 {
+            j -= 1
+            if staleHad[j] {
+                let r = fs.rename(staleBak[j], staleTargets[j])
+                if r.err != 0 {
+                    eprintln("kuda: cannot restore {} (error {})", staleTargets[j], r.err)
+                }
+            }
+        }
+        var k = stagedCount
+        while k > 1 {
+            k -= 1
+            if sideMoved[k] {
+                if sideHad[k] {
+                    let r = fs.rename(sideBak[k], goals[k])
+                    if r.err != 0 {
+                        eprintln("kuda: cannot restore {} (error {})", goals[k], r.err)
+                    }
+                } else {
+                    unlinkTempChecked(goals[k])
+                }
+            } else if sideHad[k] {
+                let r = fs.rename(sideBak[k], goals[k])
+                if r.err != 0 {
+                    eprintln("kuda: cannot restore {} (error {})", goals[k], r.err)
+                }
+            }
+        }
+        for s in 0..stagedCount {
+            if s == 0 || !sideMoved[s] {
+                unlinkTempChecked(staged[s])
+            }
+        }
+        stagedCount = 0
+        return false
+    }
+    // 5. Commit succeeded: remove backup copies.
+    for k in 1..stagedCount {
+        if sideHad[k] {
+            unlinkTempChecked(sideBak[k])
+        }
+    }
+    for j in 0..staleCount {
+        if staleHad[j] {
+            unlinkTempChecked(staleBak[j])
+        }
+    }
+    stagedCount = 0
+    return true
 }
 
 // The program was staged first and is renamed last. Until then the old one is
 // in place.
 func publish() -> bool uses /fs:rw, /io/stderr:wo {
-    while stagedCount > 0 {
-        let last = stagedCount - 1
-        let moved = fs.rename(staged[last], goals[last])
-        if moved.err != 0 {
-            eprintln("cannot create {} (error {})", goals[last], moved.err)
-            dropStaged()
-            return false
-        }
-        stagedCount = last
-    }
-    return true
+    return publishWithStale("", true, true, true)
 }
 
 func staleSideReady(path: str) -> bool uses /fs:rw, /io/stderr:wo {
@@ -343,10 +562,7 @@ func buildKernel(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /proc/fork:ctl, /cl
     if os.argv(2) == "--target=native" {
         mode = ProgramMode
     }
-    if !outputReady(path) || !outputApart(path, at) || !outputApart(join(path, ".seal.json", ""), at) || !outputApart(join(path, ".facts.json", ""), at) || !outputApart(join(path, ".proof.json", ""), at) || !staleSidesReady(path, false, false, false) || !stageFile(path, kudac.Built(), mode) || !publish() {
-        return 1
-    }
-    if !removeStaleSides(path, false, false, false) {
+    if !outputReady(path) || !outputApart(path, at) || !outputApart(join(path, ".seal.json", ""), at) || !outputApart(join(path, ".facts.json", ""), at) || !outputApart(join(path, ".proof.json", ""), at) || !staleSidesReady(path, false, false, false) || !stageFile(path, kudac.Built(), mode) || !publishWithStale(path, false, false, false) {
         return 1
     }
     return 0

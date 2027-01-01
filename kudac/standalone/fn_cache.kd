@@ -2272,6 +2272,16 @@ func fnCacheUniqueNewBytes() -> usize {
     return total
 }
 
+func fnCacheUniqueNewCount() -> usize {
+    var total: usize
+    for i in 0..FnCacheNewTableSlots {
+        if fnCacheNewSlotLen[i] != 0u32 {
+            total += 1
+        }
+    }
+    return total
+}
+
 func fnCacheKeptOldBytes() -> usize {
     if fnCacheCorruptReset || fnCacheReadLen <= FnFileHdrLen {
         return 0
@@ -2329,8 +2339,21 @@ func fnCacheFinish() uses /fs:rw, /clock:ro {
     var checksum = FnFnvOffset
     var ok = true
     let uniqueNewBytes = fnCacheUniqueNewBytes()
+    let uniqueNewCount = fnCacheUniqueNewCount()
     let keptOldBytes = fnCacheKeptOldBytes()
-    let keepOld = !fnCacheCorruptReset && keptOldBytes > 0 && FnFileHdrLen + keptOldBytes + uniqueNewBytes <= FnCacheMaxBytes
+    // Reserve space for new entries first and enforce both FnCacheMaxBytes and
+    // FnCacheTableMaxLoad (8,192 unique entries) so fnCacheIndexRead always accepts the file.
+    let oldEntryCap = if uniqueNewCount < FnCacheTableMaxLoad {
+        FnCacheTableMaxLoad - uniqueNewCount
+    } else {
+        0
+    }
+    let oldByteCap = if FnFileHdrLen + uniqueNewBytes < FnCacheMaxBytes {
+        FnCacheMaxBytes - FnFileHdrLen - uniqueNewBytes
+    } else {
+        0
+    }
+    let keepOld = !fnCacheCorruptReset && keptOldBytes > 0 && oldEntryCap > 0 && oldByteCap > 0
     // Write deduplicated old entries (latest indexed slot per key, skipped if overridden by new).
     if keepOld {
         for i in 0..FnCacheTableSlots {
@@ -2346,6 +2369,9 @@ func fnCacheFinish() uses /fs:rw, /clock:ro {
                 continue
             }
             let slice = fnCacheReadBuf[off - 4..off + (l as usize)]
+            if (entryCount as usize) >= oldEntryCap || (writePos as usize) + slice.len > FnFileHdrLen + oldByteCap {
+                continue
+            }
             let wr = fs.pwrite(fd, writePos, slice)
             if wr.err != 0 || wr.val != slice.len {
                 ok = false
@@ -2368,6 +2394,9 @@ func fnCacheFinish() uses /fs:rw, /clock:ro {
                 continue
             }
             let slice = fnCacheNewBuf[off - 4..off + (l as usize)]
+            if (entryCount as usize) >= FnCacheTableMaxLoad || (writePos as usize) + slice.len > FnCacheMaxBytes {
+                continue
+            }
             let wr = fs.pwrite(fd, writePos, slice)
             if wr.err != 0 || wr.val != slice.len {
                 ok = false
@@ -2390,14 +2419,18 @@ func fnCacheFinish() uses /fs:rw, /clock:ro {
             ok = false
         }
     }
+    // Flush delayed writeback errors portably before closing (fs.close returns void).
+    if ok && fs.fsync(fd).err != 0 {
+        ok = false
+    }
     fs.close(fd)
     if !ok {
-        fs.unlink(tmpPath)
+        let _rm = fs.unlink_checked(tmpPath)
         return
     }
     let dstPath = fnCachePathBuf[0..fnCachePathLen].as_str()
     if fs.rename(tmpPath, dstPath).err != 0 {
-        fs.unlink(tmpPath)
+        let _rm = fs.unlink_checked(tmpPath)
     }
 }
 

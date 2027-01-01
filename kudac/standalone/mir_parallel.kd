@@ -660,6 +660,9 @@ func mirParDiscover(startMark: Mark) -> bool {
     let startRights = rightCount
     let startClosures = closureCount
     let startCaptures = captureCount
+    let startGradNameEnd = gradNameEnd
+    let startTokCount = count
+    let startNdecl = ndecl
     for i in 1..startNfunc + 1 {
         mirParStartCalled[i] = called[i]
         mirParDiscovered[i] = called[i]
@@ -734,6 +737,11 @@ func mirParDiscover(startMark: Mark) -> bool {
         if totalFuncs > startNfunc {
             trimInstances(startNfunc)
             forgetClosuresOf(startNfunc)
+        }
+        if sawGrad {
+            gradNameEnd = startGradNameEnd
+            count = startTokCount
+            ndecl = startNdecl
         }
         for f in 1..startNfunc + 1 {
             funcs[f].offset = 0
@@ -820,7 +828,29 @@ func mirParDiscover(startMark: Mark) -> bool {
     return true
 }
 
-func mirParPrewarm() uses /fs:ro, /proc:exec, /proc/fork:ctl {
+const (
+    MirParWaitBudgetNs: u64 = 120000000000u64
+    MirParKillReapNs: u64 = 2000000000u64
+)
+
+func mirParWaitBounded(pid: i32, deadline: u64, exitCode: &mut i32) -> bool uses /proc:exec, /clock:ro {
+    while true {
+        let w = proc.wait_nb(pid, exitCode)
+        if w.err != 0 {
+            return false
+        }
+        if w.val {
+            return true
+        }
+        if clock.mono_ns() >= deadline {
+            return false
+        }
+        clock.sleep_ms(1)
+    }
+    return false
+}
+
+func mirParPrewarm() uses /fs:ro, /proc:exec, /proc/fork:ctl, /clock:ro {
     let waveEnd = nfunc
     mirParWaveStamp += 1u32
     if mirParWaveStamp == 0u32 {
@@ -959,18 +989,27 @@ func mirParPrewarm() uses /fs:ro, /proc:exec, /proc/fork:ctl {
         for j in 0..forked {
             let _k = proc.kill(pids[j], MirParSigKill)
         }
+        let killDeadline = clock.mono_ns() + MirParKillReapNs
         for j in 0..forked {
-            let _w = proc.wait_async(pids[j] as u64)
+            var exitCode: i32
+            let _w = mirParWaitBounded(pids[j], killDeadline, &mut exitCode)
         }
         mirParCleanup()
         return
     }
-    // Reap ALL W workers unconditionally so zero zombies can ever leak.
+    // Reap ALL W workers with a bounded deadline so a stalled worker cannot
+    // block compilation; overdue workers are killed and compiled serially.
+    let deadline = clock.mono_ns() + MirParWaitBudgetNs
     var workerOk: [MirParMaxWorkers]bool
     for w in 0..W {
-        let st = proc.wait_async(pids[w] as u64)
-        if st.err == 0 && st.val == 0 {
-            workerOk[w] = true
+        var exitCode: i32
+        if mirParWaitBounded(pids[w], deadline, &mut exitCode) {
+            if exitCode == 0 {
+                workerOk[w] = true
+            }
+        } else {
+            let _k = proc.kill(pids[w], MirParSigKill)
+            let _r = mirParWaitBounded(pids[w], clock.mono_ns() + MirParKillReapNs, &mut exitCode)
         }
     }
     mirParWorkersUsed = W
