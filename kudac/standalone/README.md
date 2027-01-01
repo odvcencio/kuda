@@ -22,7 +22,7 @@ Run it, then build it as a program:
 
 Both print `hello`. The program for Linux/amd64 has 746 bytes and needs no library.
 
-`uses /io/stdout:wo` declares a **capability**: a path and a mode that say what the program may touch, here to write to standard output. The `uses` row of `main` must cover everything that the program reaches, in its own code and in libraries. Otherwise the build stops with `KD4201`, so read that row to know what a program can touch. A row on another function can miss entries, because the compiler does not check all of them. [Section 4.1 of `docs/SPEC.md`](../../docs/SPEC.md#41-paths-and-modes) has the rules, and the rest of that file describes the language.
+`uses /io/stdout:wo` declares a **capability**: a path and a mode that say what a function may touch, here to write to standard output. Capability rows are enforced on every function, not only `main`, covering both direct runtime operations and transitive calls to other functions or function values. Otherwise the build stops with `KD4201`. [Section 4.1 of `docs/SPEC.md`](../../docs/SPEC.md#41-paths-and-modes) has the rules, and the rest of that file describes the language.
 
 The commands in this manual run in the folder of an extracted release archive, where the compiler is `bin/kuda`. Check the archive first with `sha256sum -c SHA256SUMS`. If `kuda` is on your `PATH`, write `kuda` instead of `./bin/kuda`. Paths such as `docs/SPEC.md` start at the top of the Kuda repository. The archive holds only some of those files.
 
