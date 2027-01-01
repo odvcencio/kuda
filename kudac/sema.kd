@@ -2314,6 +2314,8 @@ var safety_unary_sym: u32
 
 var safety_has_arena: bool
 
+var safety_has_threads: bool
+
 var safety_arena_limit: u64
 
 var safety_thread_limit: u64
@@ -2330,6 +2332,7 @@ func safety_budget(src: []u8, di: u32) {
     cost_has_stack[di] = false
     cost_has_steps[di] = false
     safety_has_arena = false
+    safety_has_threads = false
     safety_arena_limit = SAFETY_MAX
     safety_thread_limit = SAFETY_MAX
     for i in 0..ast_attr_count[di] {
@@ -2356,9 +2359,16 @@ func safety_budget(src: []u8, di: u32) {
             if !safety_amount_valid || ((key == "threads" || key == "steps") && amount == 0) {
                 sema_push_diag(3006, SEMA_SEV_ERROR, k.st, di)
             } else if key == "arena" {
+                if safety_has_arena {
+                    sema_push_diag(3006, SEMA_SEV_ERROR, k.st, di)
+                }
                 safety_arena_limit = amount
                 safety_has_arena = true
             } else if key == "threads" {
+                if safety_has_threads {
+                    sema_push_diag(3006, SEMA_SEV_ERROR, k.st, di)
+                }
+                safety_has_threads = true
                 safety_thread_limit = amount
             } else if key == "stack" {
                 if cost_has_stack[di] {
@@ -2456,12 +2466,40 @@ func safety_record(src: []u8, di: u32, group: usize, name: ChildSpan, mode: u32)
     safety_used += 1
 }
 
-// The first byte of an assignment target, past opening parentheses:
-// `(x) = v` stores to x.
+// The first byte of an assignment target, past opening parentheses,
+// dereference stars, whitespace, and comments: `(/* c */ *p) = v` stores to p.
 func safety_target_start(src: []u8, from: u32) -> u32 {
     var at = from as usize
-    while at < src.len && (src[at] == 40 || src[at] == 32 || src[at] == 9 || src[at] == 10 || src[at] == 13) {
-        at += 1
+    while at < src.len {
+        let b = src[at]
+        if b == 40 || b == 42 || b == 32 || b == 9 || b == 10 || b == 13 {
+            at += 1
+            continue
+        }
+        if b == 47 && at + 1 < src.len && src[at + 1] == 47 {
+            at += 2
+            while at < src.len && src[at] != 10 {
+                at += 1
+            }
+            continue
+        }
+        if b == 47 && at + 1 < src.len && src[at + 1] == 42 {
+            at += 2
+            var closed = false
+            while at + 1 < src.len {
+                if src[at] == 42 && src[at + 1] == 47 {
+                    at += 2
+                    closed = true
+                    break
+                }
+                at += 1
+            }
+            if !closed {
+                return src.len as u32
+            }
+            continue
+        }
+        break
     }
     return at as u32
 }
@@ -12574,44 +12612,88 @@ func fl_contracts(src: []u8, di: u32, n: u32) {
         if !post && !ast_src_eq(src, attr_name_start[i], attr_name_end[i], "requires") {
             continue
         }
-        let a = fl_child(attr_node[i], g_ssym_attr_arg)
-        if a == 0 {
-            fl_diag(2601, attr_node[i])
-            continue
-        }
-        let first = lw_first[a]
-        if fl_sym(first) == g_sym_string_lit {
-            let value = fl_text(src, first)
-            var j: usize = 1
-            while j + 1 < value.len {
-                let c = value[j]
-                if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
-                    let start = j
-                    j += 1
-                    while j + 1 < value.len {
-                        let b = value[j]
-                        if (b < 65 || b > 90) && (b < 97 || b > 122) && (b < 48 || b > 57) && b != 95 {
+        var a = lw_first[attr_node[i]]
+        var saw_arg = false
+        while a != 0 {
+            if fl_sym(a) != g_ssym_attr_arg {
+                a = lw_next[a]
+                continue
+            }
+            saw_arg = true
+            let first = lw_first[a]
+            if first == 0 {
+                fl_diag(2601, a)
+                a = lw_next[a]
+                continue
+            }
+            if fl_sym(first) == g_sym_string_lit {
+                if first != lw_last[a] {
+                    fl_diag(2601, a)
+                    a = lw_next[a]
+                    continue
+                }
+                let value = fl_text(src, first)
+                var j: usize = 1
+                var prev_was_as = false
+                while j + 1 < value.len {
+                    let c = value[j]
+                    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
+                        let start = j
+                        j += 1
+                        while j + 1 < value.len {
+                            let b = value[j]
+                            if (b < 65 || b > 90) && (b < 97 || b > 122) && (b < 48 || b > 57) && b != 95 {
+                                break
+                            }
+                            j += 1
+                        }
+                        let word = str.slice(value, start, j)
+                        let is_field = value[start - 1] == 46
+                        if is_field {
+                            prev_was_as = false
+                        } else if word == "as" {
+                            prev_was_as = true
+                        } else if prev_was_as {
+                            prev_was_as = false
+                            if word != "u8" && word != "u16" && word != "u32" && word != "u64" && word != "usize" && word != "i8" && word != "i16" && word != "i32" && word != "i64" && word != "isize" && word != "f32" && word != "f64" && word != "bool" {
+                                fl_diag(2601, a)
+                                break
+                            }
+                        } else if !fl_contract_word(src, word, post, j - start + 2 == value.len) {
+                            fl_diag(2601, a)
                             break
+                        }
+                    } else if c >= 48 && c <= 57 {
+                        prev_was_as = false
+                        j += 1
+                        while j + 1 < value.len {
+                            let b = value[j]
+                            if (b < 65 || b > 90) && (b < 97 || b > 122) && (b < 48 || b > 57) && b != 95 {
+                                break
+                            }
+                            j += 1
+                        }
+                    } else {
+                        if c != 32 && c != 9 && c != 10 && c != 13 {
+                            prev_was_as = false
                         }
                         j += 1
                     }
-                    if str.slice(value, start, j) == "result" && value[start - 1] != 46 && !fl_contract_word(src, "result", post, j - start + 2 == value.len) {
-                        fl_diag(2601, a)
+                }
+            } else {
+                var ch = first
+                while ch != 0 {
+                    if fl_sym(ch) == g_sym_identifier && !fl_contract_word(src, fl_text(src, ch), post, first == lw_last[a]) {
+                        fl_diag(2601, ch)
                         break
                     }
-                } else {
-                    j += 1
+                    ch = lw_next[ch]
                 }
             }
-        } else {
-            var ch = first
-            while ch != 0 {
-                if fl_sym(ch) == g_sym_identifier && !fl_contract_word(src, fl_text(src, ch), post, first == lw_last[a]) {
-                    fl_diag(2601, ch)
-                    break
-                }
-                ch = lw_next[ch]
-            }
+            a = lw_next[a]
+        }
+        if !saw_arg {
+            fl_diag(2601, attr_node[i])
         }
     }
 }
@@ -12962,6 +13044,8 @@ var tb_states: [SEMA_MAX_GLOBALS]u8
 // True while the value of another constant is read, which has its own rules.
 var tb_quiet: bool
 
+var tb_skip_divzero: bool
+
 // True while a target takes the elements. The constants of other packages have
 // a value then.
 var tb_lowering: bool
@@ -13198,14 +13282,26 @@ func tb_binary(src: []u8, n: u32, want: u32, depth: usize) -> TableValue {
     let at = lw_next[lw_first[n]]
     let op = fl_text(src, at)
     let a = tb_read(src, lw_first[n], want, depth + 1)
-    let b = tb_read(src, lw_last[n], a.kind, depth + 1)
-    let known = a.known && b.known
     if op == "&&" || op == "||" {
         v.kind = TB_BOOL
-        v.known = known
+        if a.known && ((op == "&&" && a.mag == 0) || (op == "||" && a.mag != 0)) {
+            // Still validate dead-branch operand eligibility (KD2415) while
+            // suppressing division-by-zero checks (KD2902).
+            let saved_skip = tb_skip_divzero
+            tb_skip_divzero = true
+            let _ = tb_read(src, lw_last[n], a.kind, depth + 1)
+            tb_skip_divzero = saved_skip
+            v.known = true
+            v.mag = tb_truth(a.mag != 0)
+            return v
+        }
+        let b = tb_read(src, lw_last[n], a.kind, depth + 1)
+        v.known = a.known && b.known
         v.mag = tb_truth((a.mag != 0 && b.mag != 0) || (op == "||" && (a.mag != 0 || b.mag != 0)))
         return v
     }
+    let b = tb_read(src, lw_last[n], a.kind, depth + 1)
+    let known = a.known && b.known
     if fl_compares(op) {
         v.kind = TB_BOOL
         v.known = known
@@ -13238,7 +13334,7 @@ func tb_binary(src: []u8, n: u32, want: u32, depth: usize) -> TableValue {
         return v
     }
     if (op == "/" || op == "%") && b.known && b.mag == 0 {
-        if !tb_quiet {
+        if !tb_quiet && !tb_skip_divzero {
             fl_diag(2902, at)
         }
         return v
@@ -13843,6 +13939,10 @@ var cost_peak: [AST_MAX_DECLS]u64
 
 var cost_frame: [AST_MAX_DECLS]u64
 
+var cost_arena_cur: [AST_MAX_DECLS]u64
+
+var cost_arena_peak: [AST_MAX_DECLS]u64
+
 var cost_child: [AST_MAX_DECLS]u64
 
 var cost_loop_limit: [AST_MAX_DECLS]u64
@@ -14054,6 +14154,25 @@ func cost_tree(src: []u8, di: u32, n: u32, depth: usize, prev: u32) -> u64 {
     if sym == safety_var_sym || sym == g_sym_param {
         cost_local(src, di, n)
     }
+    var arena_charge = 0u64
+    var saved_arena = 0u64
+    let is_arena = sym == safety_arena_sym
+    if is_arena {
+        let size_nd = lw_next[lw_next[lw_next[first]]]
+        var cap: u64 = 1048576u64
+        if size_nd != 0 {
+            let parsed = safety_amount(src, ChildSpan.{ sym: fl_sym(size_nd), st: lw_start[size_nd], en: lw_start[size_nd] + cst_size[size_nd] })
+            if safety_amount_valid {
+                cap = parsed
+            }
+        }
+        arena_charge = cost_align(cap, 16)
+        saved_arena = cost_arena_cur[di]
+        cost_arena_cur[di] = cost_add(cost_arena_cur[di], arena_charge)
+        if cost_arena_cur[di] > cost_arena_peak[di] {
+            cost_arena_peak[di] = cost_arena_cur[di]
+        }
+    }
     if sym == fl_bind_tuple {
         // Each name takes the frame of a `let` without a type.
         var name = first
@@ -14114,6 +14233,9 @@ func cost_tree(src: []u8, di: u32, n: u32, depth: usize, prev: u32) -> u64 {
         }
         ch = lw_next[ch]
     }
+    if is_arena {
+        cost_arena_cur[di] = saved_arena
+    }
     if loop {
         let trips = cost_trips(src, n, di, prev)
         if trips == 0 {
@@ -14134,13 +14256,15 @@ func cost_function(src: []u8, di: u32, depth: usize) {
     }
     cost_state[di] = 1
     cost_frame[di] = 16
+    cost_arena_cur[di] = 0
+    cost_arena_peak[di] = 0
     cost_child[di] = 0
     cost_loop_limit[di] = cost_amount(fl_argument(src, di, "loop_bound", ""))
     if cost_loop_limit[di] == 0 {
         cost_loop_limit[di] = SAFETY_MAX
     }
     cost_steps[di] = cost_tree(src, di, ast_cst_node[di], depth + 1, 0)
-    cost_peak[di] = cost_add(cost_align(cost_frame[di], 16), cost_child[di])
+    cost_peak[di] = cost_add(cost_add(cost_align(cost_frame[di], 16), cost_arena_peak[di]), cost_child[di])
     cost_state[di] = 2
 }
 

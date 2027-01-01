@@ -96,6 +96,27 @@ func vb_vertex(id: usize) -> usize {
 // nonnegative sums and products. Use only facts in the branch prefix.
 // A caller may explore the opposite branch after this one returns, so
 // never edit a prefix edge or cache a bound on an immutable term.
+// Guarded terms carry bounds derived under a short-circuit assumption that
+// need not hold on every branch of vb_refute. Treat them as full-domain.
+func vb_node_lo(id: usize) -> u64 {
+    let t = vb_terms[id]
+    if t.guarded {
+        if t.signed {
+            return vb_signed_min(t.limit) as u64
+        }
+        return 0
+    }
+    return t.low
+}
+
+func vb_node_hi(id: usize) -> u64 {
+    let t = vb_terms[id]
+    if t.guarded {
+        return t.limit
+    }
+    return t.high
+}
+
 func vb_arithmetic_edges(prefix: usize) -> usize {
     var zero: [32]bool
     var positive: [32]bool
@@ -104,10 +125,10 @@ func vb_arithmetic_edges(prefix: usize) -> usize {
         if vb_terms[vb_nodes[edge.to]].signed || vb_terms[vb_nodes[edge.from]].signed {
             continue
         }
-        if vb_terms[vb_nodes[edge.to]].high == 0 {
+        if vb_node_hi(vb_nodes[edge.to]) == 0 {
             zero[edge.from] = true
         }
-        if edge.strict || vb_terms[vb_nodes[edge.from]].low > 0 {
+        if edge.strict || vb_node_lo(vb_nodes[edge.from]) > 0 {
             positive[edge.to] = true
         }
     }
@@ -125,8 +146,8 @@ func vb_arithmetic_edges(prefix: usize) -> usize {
                 b = t.left
             }
             var operand = vb_size
-            var otherZero = vb_terms[b].high == 0
-            var otherPositive = vb_terms[b].low > 0
+            var otherZero = vb_node_hi(b) == 0
+            var otherPositive = vb_node_lo(b) > 0
             for j in 0..vb_size {
                 if vb_same(a, vb_nodes[j]) {
                     operand = j
@@ -140,7 +161,8 @@ func vb_arithmetic_edges(prefix: usize) -> usize {
                 continue
             }
             // x+y >= x. For a product this needs y >= 1.
-            if n < vb_edges.len && (t.kind == VBAdd || otherPositive) {
+            // Skip guarded sums/products because their non-overflow relies on an inner guard.
+            if !t.guarded && n < vb_edges.len && (t.kind == VBAdd || otherPositive) {
                 vb_edges[n] = OrderEdge.{ from: operand, to: i, strict: t.kind == VBAdd && otherPositive }
                 n += 1
             }
@@ -178,7 +200,7 @@ func vb_impossible(prefix: usize) -> bool {
         // Check the signed subgraph using signed i64 ordering only.
         for i in 0..vb_size {
             if vb_terms[vb_nodes[i]].signed {
-                vb_minimum[i] = vb_terms[vb_nodes[i]].low
+                vb_minimum[i] = vb_node_lo(vb_nodes[i])
             } else {
                 vb_minimum[i] = 0
             }
@@ -202,7 +224,7 @@ func vb_impossible(prefix: usize) -> bool {
                     }
                     floor += 1
                 }
-                if floor > (vb_terms[vb_nodes[edge.to]].high as i64) {
+                if floor > (vb_node_hi(vb_nodes[edge.to]) as i64) {
                     return true
                 }
                 if floor > (vb_minimum[edge.to] as i64) {
@@ -224,7 +246,7 @@ func vb_impossible(prefix: usize) -> bool {
         // Check the unsigned subgraph independently in u64 domain (never read u64::MAX as -1).
         for i in 0..vb_size {
             if !vb_terms[vb_nodes[i]].signed {
-                vb_minimum[i] = vb_terms[vb_nodes[i]].low
+                vb_minimum[i] = vb_node_lo(vb_nodes[i])
             }
         }
         for pass in 0..vb_size {
@@ -245,7 +267,7 @@ func vb_impossible(prefix: usize) -> bool {
                     }
                     floor += 1
                 }
-                if floor > vb_terms[vb_nodes[edge.to]].high {
+                if floor > vb_node_hi(vb_nodes[edge.to]) {
                     return true
                 }
                 if floor > vb_minimum[edge.to] {
@@ -262,7 +284,7 @@ func vb_impossible(prefix: usize) -> bool {
     }
     let count = vb_arithmetic_edges(prefix)
     for i in 0..vb_size {
-        vb_minimum[i] = vb_terms[vb_nodes[i]].low
+        vb_minimum[i] = vb_node_lo(vb_nodes[i])
     }
     for pass in 0..vb_size {
         var changed = false
@@ -279,7 +301,7 @@ func vb_impossible(prefix: usize) -> bool {
                 }
                 floor += 1
             }
-            if floor > vb_terms[vb_nodes[edge.to]].high {
+            if floor > vb_node_hi(vb_nodes[edge.to]) {
                 return true
             }
             if floor > vb_minimum[edge.to] {
@@ -296,35 +318,51 @@ func vb_impossible(prefix: usize) -> bool {
 }
 
 // Conjunctions share a pending list. Alternatives keep separate edge
-// prefixes. Never mutate a pending goal owned by a parent branch.
+// prefixes and vertex slices. Never mutate a pending goal or vertex owned
+// by a parent branch.
 func vb_refute(id: usize, want: bool, rest: usize, prefix: usize, depth: usize) -> bool {
     var count = prefix
     if depth >= vb_goals.len || vb_budget == 0 {
         return false
     }
     vb_budget -= 1
+    let saved_size = vb_size
     let x = vb_terms[id]
     if x.kind == VBNot {
-        return vb_refute(x.left, !want, rest, count, depth + 1)
+        let ok = vb_refute(x.left, !want, rest, count, depth + 1)
+        vb_size = saved_size
+        return ok
     }
     if x.kind == VBAnd || x.kind == VBOr {
         if (x.kind == VBAnd) == want {
             vb_goals[depth] = OrderGoal.{ id: x.right, want: want, rest: rest }
-            return vb_refute(x.left, want, depth, count, depth + 1)
+            let ok = vb_refute(x.left, want, depth, count, depth + 1)
+            vb_size = saved_size
+            return ok
         }
-        return vb_refute(x.left, want, rest, count, depth + 1) && vb_refute(x.right, want, rest, count, depth + 1)
+        if !vb_refute(x.left, want, rest, count, depth + 1) {
+            vb_size = saved_size
+            return false
+        }
+        vb_size = saved_size
+        let ok = vb_refute(x.right, want, rest, count, depth + 1)
+        vb_size = saved_size
+        return ok
     }
     if x.kind == VBBool {
         if (x.low != 0) != want {
+            vb_size = saved_size
             return true
         }
     } else {
         if (x.kind != VBLe && x.kind != VBLt) || count == vb_edges.len {
+            vb_size = saved_size
             return false
         }
         let a = vb_vertex(x.left)
         let b = vb_vertex(x.right)
         if a == vb_nodes.len || b == vb_nodes.len {
+            vb_size = saved_size
             return false
         }
         if want {
@@ -334,11 +372,15 @@ func vb_refute(id: usize, want: bool, rest: usize, prefix: usize, depth: usize) 
         }
         count += 1
     }
+    var ok = false
     if rest == 0 {
-        return vb_impossible(count)
+        ok = vb_impossible(count)
+    } else {
+        let goal = vb_goals[rest]
+        ok = vb_refute(goal.id, goal.want, goal.rest, count, depth + 1)
     }
-    let goal = vb_goals[rest]
-    return vb_refute(goal.id, goal.want, goal.rest, count, depth + 1)
+    vb_size = saved_size
+    return ok
 }
 
 // Parameters are evaluated in the caller, then published as one frame.

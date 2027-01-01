@@ -186,7 +186,7 @@ func vf_reset() -> void {
 
 func vf_push(code: u32, byte_off: u32) -> void {
     var reported = code
-    if vf_contracts && code == VF_KD8003 {
+    if vf_contracts && !vf_keep_kd8003 && code == VF_KD8003 {
         reported = 3204u32
     }
     if reported == VF_KD4401 {
@@ -1141,6 +1141,8 @@ var vf_divzero: u32
 
 var vf_contracts: bool
 
+var vf_keep_kd8003: bool
+
 var vf_bounds_site: [512]u32
 
 var vf_div_site: [512]u32
@@ -1367,15 +1369,238 @@ func vf_zero_divisor(kind: u8, st: u32) {
     }
 }
 
+// Return bit width (8/16/32/64) encoded by an integer literal suffix, or 0.
+func vf_lit_width(text: str) -> u64 {
+    if text.ends_with("u8") || text.ends_with("i8") {
+        return 8
+    }
+    if text.ends_with("u16") || text.ends_with("i16") {
+        return 16
+    }
+    if text.ends_with("u32") || text.ends_with("i32") {
+        return 32
+    }
+    if text.ends_with("u64") || text.ends_with("i64") || text.ends_with("usize") || text.ends_with("isize") {
+        return 64
+    }
+    return 0
+}
+
+func vf_width_mask(bits: u64) -> u64 {
+    if bits == 8 {
+        return 0xffu64
+    }
+    if bits == 16 {
+        return 0xffffu64
+    }
+    if bits == 32 {
+        return 0xffffffffu64
+    }
+    return 0xffffffffffffffffu64
+}
+
+func vf_lit_signed(text: str) -> bool {
+    return text.ends_with("i8") || text.ends_with("i16") || text.ends_with("i32") || text.ends_with("i64") || text.ends_with("isize")
+}
+
+func vf_sign_ext(val: u64, bits: u64) -> u64 {
+    if bits == 0 || bits >= 64 {
+        return val
+    }
+    let mask = vf_width_mask(bits)
+    let sign_bit = 1u64 << (bits - 1)
+    let masked = val & mask
+    if (masked & sign_bit) != 0 {
+        return masked | (~mask)
+    }
+    return masked
+}
+
+// Evaluate a constant whole-number expression using wrapping two's-complement
+// arithmetic at the inferred width (docs/SPEC.md:427). Returns false if any
+// operand is non-constant or widths conflict.
+func vf_eval_wrapping_const(src: []u8, n: u32, depth: usize, out_val: &mut u64, out_bits: &mut u64, out_signed: &mut bool) -> bool {
+    if n == 0 || depth > 32 {
+        return false
+    }
+    let sym = fl_sym(n)
+    if sym == g_vs_paren_expr || sym == g_vs_expr {
+        var ch = lw_first[n]
+        while ch != 0 {
+            if fl_sym(ch) != g_vs_comment && fl_text(src, ch) != "(" && fl_text(src, ch) != ")" {
+                return vf_eval_wrapping_const(src, ch, depth + 1, out_val, out_bits, out_signed)
+            }
+            ch = lw_next[ch]
+        }
+        return false
+    }
+    if sym == g_vs_int_lit {
+        let v = vf_literal(src, n)
+        if v.is_none() {
+            return false
+        }
+        let text = fl_text(src, n)
+        let bits = vf_lit_width(text)
+        * out_bits = bits
+        * out_signed = vf_lit_signed(text)
+        * out_val = (v ?? 0u64) & vf_width_mask(bits)
+        return true
+    }
+    if sym == g_vs_cast_expr {
+        let target = fl_text(src, lw_last[n])
+        var bits: u64
+        var dst_signed = false
+        if target == "u8" {
+            bits = 8
+        } else if target == "i8" {
+            bits = 8
+            dst_signed = true
+        } else if target == "u16" {
+            bits = 16
+        } else if target == "i16" {
+            bits = 16
+            dst_signed = true
+        } else if target == "u32" {
+            bits = 32
+        } else if target == "i32" {
+            bits = 32
+            dst_signed = true
+        } else if target == "u64" || target == "usize" {
+            bits = 64
+        } else if target == "i64" || target == "isize" {
+            bits = 64
+            dst_signed = true
+        } else {
+            return false
+        }
+        var inner_val: u64
+        var inner_bits: u64
+        var inner_signed = false
+        if !vf_eval_wrapping_const(src, lw_first[n], depth + 1, &mut inner_val, &mut inner_bits, &mut inner_signed) {
+            return false
+        }
+        var widened = inner_val
+        if inner_signed && inner_bits > 0 && inner_bits < 64 {
+            widened = vf_sign_ext(inner_val, inner_bits)
+        }
+        * out_bits = bits
+        * out_signed = dst_signed
+        * out_val = widened & vf_width_mask(bits)
+        return true
+    }
+    if sym == g_vs_unary_expr {
+        let op = fl_text(src, lw_first[n])
+        var inner_val: u64
+        var inner_bits: u64
+        var inner_signed = false
+        if !vf_eval_wrapping_const(src, lw_last[n], depth + 1, &mut inner_val, &mut inner_bits, &mut inner_signed) {
+            return false
+        }
+        let mask = vf_width_mask(inner_bits)
+        * out_bits = inner_bits
+        * out_signed = inner_signed
+        if op == "-" {
+            *out_val = (0u64 - inner_val) & mask
+            return true
+        }
+        if op == "~" {
+            *out_val = (~inner_val) & mask
+            return true
+        }
+        return false
+    }
+    if sym == g_vs_binary_expr {
+        let l_nd = lw_first[n]
+        let op = fl_text(src, lw_next[l_nd])
+        let r_nd = lw_last[n]
+        var lv: u64
+        var lb: u64
+        var ls = false
+        var rv: u64
+        var rb: u64
+        var rs = false
+        if !vf_eval_wrapping_const(src, l_nd, depth + 1, &mut lv, &mut lb, &mut ls) {
+            return false
+        }
+        if !vf_eval_wrapping_const(src, r_nd, depth + 1, &mut rv, &mut rb, &mut rs) {
+            return false
+        }
+        var bits = lb
+        var is_signed = ls
+        if bits == 0 {
+            bits = rb
+            is_signed = rs
+        } else if rb != 0 && rb != lb && op != "<<" && op != ">>" {
+            return false
+        }
+        let eff_bits = if bits == 0 {
+            64u64
+        } else {
+            bits
+        }
+        let mask = vf_width_mask(eff_bits)
+        * out_bits = bits
+        * out_signed = is_signed
+        if op == "+" {
+            *out_val = (lv + rv) & mask
+            return true
+        }
+        if op == "-" {
+            *out_val = (lv - rv) & mask
+            return true
+        }
+        if op == "*" {
+            *out_val = (lv * rv) & mask
+            return true
+        }
+        if op == "&" {
+            *out_val = (lv & rv) & mask
+            return true
+        }
+        if op == "|" {
+            *out_val = (lv | rv) & mask
+            return true
+        }
+        if op == "^" {
+            *out_val = (lv ^ rv) & mask
+            return true
+        }
+        if op == "<<" {
+            let sh = rv % eff_bits
+            * out_val = (lv << sh) & mask
+            return true
+        }
+        if op == ">>" {
+            let sh = rv % eff_bits
+            if is_signed {
+                let s_val = vf_sign_ext(lv, eff_bits) as i64
+                * out_val = ((s_val >> sh) as u64) & mask
+            } else {
+                *out_val = (lv & mask) >> sh
+            }
+            return true
+        }
+        return false
+    }
+    return false
+}
+
 func vf_binary(src: []u8, lhs: u8, rhs: u8, active: bool, probe: bool, reached: bool) -> u8 {
     let op: ChildSpan = walk_child(1)
     let st: u32 = op.st
     let en: u32 = op.en
     if ast_src_eq(src, st, en, "/") || ast_src_eq(src, st, en, "%") {
-        // The oracle also tests parameter expressions against the input
-        // environment before executing the body (including equal endpoints).
         let kind = num_kind[walk_node()]
-        var failed = vf_zero(rhs) && (active || rhs == VF_DIFFERENCE)
+        var rhs_zero = vf_zero(rhs)
+        if vf_contracts && kind == NUM_WHOLE && !rhs_zero {
+            var cv: u64
+            var cb: u64
+            var cs = false
+            if vf_eval_wrapping_const(src, lw_last[walk_node()], 0, &mut cv, &mut cb, &mut cs) && cv == 0 {
+                rhs_zero = true
+            }
+        }
+        var failed = rhs_zero && active
         if kind == NUM_FLOAT {
             failed = reached && vf_always_zero(src, lw_last[walk_node()], 0)
         }
@@ -1404,17 +1629,51 @@ func vf_binary(src: []u8, lhs: u8, rhs: u8, active: bool, probe: bool, reached: 
         }
         return VF_UNKNOWN
     }
-    if ast_src_eq(src, st, en, "*") || ast_src_eq(src, st, en, "&&") {
+    if ast_src_eq(src, st, en, "&&") {
         if lz || rz {
             return VF_ZERO
         }
         return VF_POS
     }
-    if ast_src_eq(src, st, en, "+") || ast_src_eq(src, st, en, "||") {
+    if ast_src_eq(src, st, en, "||") {
         if lz && rz {
             return VF_ZERO
         }
         return VF_POS
+    }
+    if ast_src_eq(src, st, en, "*") {
+        if lz || rz {
+            return VF_ZERO
+        }
+        if vf_contracts {
+            var cv: u64
+            var cb: u64
+            var cs = false
+            if vf_eval_wrapping_const(src, walk_node() as u32, 0, &mut cv, &mut cb, &mut cs) {
+                if cv == 0 {
+                    return VF_ZERO
+                }
+                return VF_POS
+            }
+        }
+        return VF_UNKNOWN
+    }
+    if ast_src_eq(src, st, en, "+") {
+        if lz && rz {
+            return VF_ZERO
+        }
+        if vf_contracts {
+            var cv: u64
+            var cb: u64
+            var cs = false
+            if vf_eval_wrapping_const(src, walk_node() as u32, 0, &mut cv, &mut cb, &mut cs) {
+                if cv == 0 {
+                    return VF_ZERO
+                }
+                return VF_POS
+            }
+        }
+        return VF_UNKNOWN
     }
     if !lz && !rz {
         return VF_UNKNOWN
@@ -1947,11 +2206,102 @@ func vf_vector_access(src: []u8, n: u32, at: u32) {
     }
 }
 
-func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool, constrained: bool) -> void {
+// Check whether any @requires attribute of fn_di references parameter name.
+// When fn_di is unavailable or any @requires is empty or uses escapes or
+// interpolation, conservatively treat every parameter as constrained.
+func vf_req_mentions_param(src: []u8, fn_di: u32, name: str) -> bool {
+    if fn_di >= g_ast_decl_count {
+        return true
+    }
+    let st = ast_attr_start[fn_di]
+    let cnt = ast_attr_count[fn_di]
+    for i in 0..cnt {
+        let ai = (st + i) as usize
+        if !ast_src_eq(src, attr_name_start[ai], attr_name_end[ai], "requires") {
+            continue
+        }
+        var ch = lw_first[attr_node[ai]]
+        var saw_arg = false
+        while ch != 0 {
+            if fl_sym(ch) == g_ssym_attr_arg {
+                saw_arg = true
+                let first = lw_first[ch]
+                let last = lw_last[ch]
+                if first == 0 || last == 0 {
+                    return true
+                }
+                if fl_sym(first) == g_sym_string_lit && first == last {
+                    let raw = fl_text(src, first)
+                    if raw.len < 3 || raw[0] != 34u8 || raw[raw.len - 1] != 34u8 || raw.contains("\\") || raw.contains("{") {
+                        return true
+                    }
+                    var j: usize = 1
+                    while j + 1 < raw.len {
+                        let c = raw[j]
+                        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
+                            let ws = j
+                            j += 1
+                            while j + 1 < raw.len {
+                                let b = raw[j]
+                                if (b < 65 || b > 90) && (b < 97 || b > 122) && (b < 48 || b > 57) && b != 95 {
+                                    break
+                                }
+                                j += 1
+                            }
+                            if raw[ws - 1] != 46 && str.slice(raw, ws, j) == name {
+                                return true
+                            }
+                        } else if c >= 48 && c <= 57 {
+                            j += 1
+                            while j + 1 < raw.len {
+                                let b = raw[j]
+                                if (b < 65 || b > 90) && (b < 97 || b > 122) && (b < 48 || b > 57) && b != 95 {
+                                    break
+                                }
+                                j += 1
+                            }
+                        } else {
+                            j += 1
+                        }
+                    }
+                } else {
+                    var stk: [64]u32
+                    var sp: usize = 1
+                    stk[0] = ch
+                    while sp > 0 {
+                        sp -= 1
+                        let cur = stk[sp]
+                        if lw_is_ident_sym(fl_sym(cur)) && fl_text(src, cur) == name {
+                            return true
+                        }
+                        var sub = lw_first[cur]
+                        while sub != 0 {
+                            if sp < stk.len {
+                                stk[sp] = sub
+                                sp += 1
+                            } else {
+                                return true
+                            }
+                            sub = lw_next[sub]
+                        }
+                    }
+                }
+            }
+            ch = lw_next[ch]
+        }
+        if !saw_arg {
+            return true
+        }
+    }
+    return false
+}
+
+func vf_probe_fn(src: []u8, fn_di: u32, nd: u32, off: u32, probe: bool, constrained: bool) -> void {
     vf_bindings = 0
     var raw_read: bool
     var raw_write: bool
     var active: bool = probe
+    var param_active: bool = probe
     var skip: usize
     var skip_dead: usize
     var skip_unknown_depth: usize
@@ -2071,6 +2421,7 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool, constrained: bool) -
                         if !constrained {
                             active = false
                         }
+                        param_active = false
                     }
                 }
             }
@@ -2131,8 +2482,9 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool, constrained: bool) -
                 i = 1
             }
             let ty: ChildSpan = walk_child(i + 2)
+            let pspan: ChildSpan = walk_child(i)
             value = VF_UNKNOWN
-            if !constrained {
+            if !constrained || (probe && !vf_req_mentions_param(src, fn_di, src[pspan.st..pspan.en].as_str())) {
                 value = VF_PARAM
                 if vf_starts_with(src, ty.st, ty.en, "[]") {
                     value = VF_SLICE
@@ -2141,7 +2493,7 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool, constrained: bool) -
             if vf_starts_with(src, ty.st, ty.en, "&") {
                 value = VF_REF
             }
-            vf_bind(walk_child(i), value)
+            vf_bind(pspan, value)
             continue
         }
         if sym == g_vs_var_spec {
@@ -2223,7 +2575,7 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool, constrained: bool) -
         } else if sym == g_vs_unary_expr && rhs == VF_ZERO && ast_src_eq(src, st, st + 1, "-") {
             value = VF_ZERO
         } else if sym == g_vs_binary_expr {
-            let check_div = skip_dead == 0 && ((active && skip == 0) || (constrained && skip_unknown_depth > 0 && rhs == VF_ZERO))
+            let check_div = skip_dead == 0 && (((active && skip == 0) && ((rhs != VF_PARAM && rhs != VF_DIFFERENCE) || param_active)) || (constrained && skip_unknown_depth > 0 && rhs == VF_ZERO))
             let reached = (active && skip == 0) || (constrained && skip_unknown_depth > 0)
             value = vf_binary(src, lhs, rhs, check_div, probe && !skipped && skip_dead == 0, reached)
         } else if sym == g_vs_field_expr {
@@ -2235,7 +2587,7 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool, constrained: bool) -
             }
         } else if sym == g_vs_index_expr {
             let store: bool = vf_is_assign_lhs(d, st)
-            if (!store || for_depth == 0) && active && skip == 0 && !skipped && lhs == VF_SLICE && (vf_zero(rhs) || rhs == VF_POS) {
+            if (!store || for_depth == 0) && active && (!constrained || param_active) && skip == 0 && !skipped && lhs == VF_SLICE && (vf_zero(rhs) || rhs == VF_POS) {
                 vf_out_of_range(st)
             }
         } else if sym == g_vs_unary_expr && ast_src_eq(src, st, st + 1, "&") {
@@ -2253,10 +2605,10 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool, constrained: bool) -
     }
 }
 
-func vf_verify_fn(src: []u8, fn_nd: u32, fn_st: u32, attr_flags: u32) -> void {
-    // Keep probing functions with @requires; leave their parameters unknown
-    // because the precondition may exclude the all-zero candidate.
-    vf_probe_fn(src, fn_nd, fn_st, vf_contracts, (attr_flags & 4u32) != 0)
+func vf_verify_fn(src: []u8, fn_di: u32, fn_nd: u32, fn_st: u32, attr_flags: u32) -> void {
+    // Keep probing functions with @requires; leave constrained parameters unknown
+    // because the precondition may exclude the zero candidate.
+    vf_probe_fn(src, fn_di, fn_nd, fn_st, vf_contracts, (attr_flags & 4u32) != 0)
     let is_ct: bool = (attr_flags & 1u32) != 0
     let is_np: bool = (attr_flags & 2u32) != 0
     let check_cap: bool = !vf_fn_has_uses(src, fn_nd, fn_st)
@@ -2299,7 +2651,7 @@ func vf_check_annotated_in_impl(src: []u8, item_nd: u32, item_st: u32) -> void {
         if sym == g_sym_attribute {
             aflags |= vf_node_attr_flags(src, ch, off)
         } else if sym == g_sym_fn_decl {
-            vf_verify_fn(src, ch, off, aflags)
+            vf_verify_fn(src, g_ast_decl_count, ch, off, aflags)
             return
         } else if sym != g_vs_comment && ((cst_flags[chi] as u32) & GTSV3_NODE_VISIBLE) == 0 && cst_kids_len[chi] > 0u32 {
             // Iteratively walk nested hidden `_attr_list` spine inside `annotated_item` / `impl_method`.
@@ -2354,7 +2706,7 @@ func vf_check_impl(src: []u8, impl_nd: u32, decl_st: u32) -> void {
             continue
         }
         if sym == g_sym_fn_decl {
-            vf_verify_fn(src, cur, cur_off, 0u32)
+            vf_verify_fn(src, g_ast_decl_count, cur, cur_off, 0u32)
             continue
         }
         if cur != impl_nd && sym == g_sym_block {
@@ -2380,25 +2732,22 @@ func vf_check_impl(src: []u8, impl_nd: u32, decl_st: u32) -> void {
 }
 
 func verify_module(blob: []u8, src: []u8) -> bool {
-    // The CLI already ran sema. The module API can also receive a
-    // freshly parsed tree, without the links and FSM checks blocks use.
-    for di in 0..g_ast_decl_count {
-        if ast_kind[di] != AST_DECL_VERIFY {
-            continue
+    // Run sema so division, bounds, verify blocks, and contracts all share
+    // complete semantic metadata while preserving verify_module's KD8003 code.
+    let summary = sema_check(blob, src)
+    if !summary.ok {
+        vf_reset()
+        vb_reset(blob)
+        vf_contracts = false
+        for i in 0..sema_diag_count() {
+            vf_push(sema_diag_code_at(i), sema_diag_byte_at(i))
         }
-        let summary = sema_check(blob, src)
-        if !summary.ok {
-            vf_reset()
-            vb_reset(blob)
-            vf_contracts = false
-            for i in 0..sema_diag_count() {
-                vf_push(sema_diag_code_at(i), sema_diag_byte_at(i))
-            }
-            return false
-        }
-        break
+        return false
     }
-    return vf_run(blob, src, false)
+    vf_keep_kd8003 = true
+    let ok = vf_run(blob, src, true)
+    vf_keep_kd8003 = false
+    return ok
 }
 
 // `kuda verify <file>` reports on one file of a package: the declarations that
@@ -2435,7 +2784,7 @@ func vf_run(blob: []u8, src: []u8, contracts: bool) -> bool {
         let decl_st: u32 = vf_decl_start(di)
         if kind == AST_DECL_FN {
             let flags: u32 = vf_decl_attr_flags(src, di)
-            vf_verify_fn(src, nd, decl_st, flags)
+            vf_verify_fn(src, di, nd, decl_st, flags)
         } else if kind == AST_DECL_IMPL {
             vf_check_impl(src, nd, decl_st)
         } else if kind == AST_DECL_VERIFY {
@@ -3890,10 +4239,7 @@ func vc_prove_goal(goal: usize) -> bool {
     return false
 }
 
-func vc_find_callee(src: []u8, name: str) -> u32 {
-    if vc_cur_params_overflow {
-        return g_ast_decl_count
-    }
+func vc_find_global_callee(src: []u8, name: str) -> u32 {
     var li = vc_local_len
     while li > 0 {
         li -= 1
@@ -3920,6 +4266,13 @@ func vc_find_callee(src: []u8, name: str) -> u32 {
         found = di
     }
     return found
+}
+
+func vc_find_callee(src: []u8, name: str) -> u32 {
+    if vc_cur_params_overflow {
+        return g_ast_decl_count
+    }
+    return vc_find_global_callee(src, name)
 }
 
 func vc_bind_params(src: []u8, fn_nd: u32, concrete: bool) -> bool {
@@ -4043,10 +4396,14 @@ func vc_bind_params(src: []u8, fn_nd: u32, concrete: bool) -> bool {
 func vc_assume_enclosing_reqs(src: []u8) -> bool {
     for i in 0..vc_req_n {
         if !vc_req_ok[i] {
+            vc_cur_corrupt = true
+            vc_mark_unproven()
             continue
         }
         let id = vc_parse_clause(src, vc_req_st[i], vc_req_en[i], false, 0, false)
         if id == 0 {
+            vc_cur_corrupt = true
+            vc_mark_unproven()
             continue
         }
         if !vc_push_path(id) {
@@ -4489,12 +4846,19 @@ func vc_record_call_status(site: u32, status: u8, proved_inc: usize) {
 func vc_mark_calls_unproven(src: []u8, n: u32, depth: usize) {
     if n == 0 || depth > 64 {
         vc_cur_corrupt = true
+        if n != 0 && vc_any_req && !vc_replaying {
+            vc_record_call_status(lw_start[n], VC_STATUS_UNPROVEN, 0)
+        }
         return
     }
     if fl_sym(n) == g_vs_call_expr {
         let head = lw_first[n]
         if head != 0 && lw_is_ident_sym(fl_sym(head)) {
-            let callee_di = vc_find_callee(src, fl_text(src, head))
+            let callee_di = if vc_cur_params_overflow {
+                vc_find_global_callee(src, fl_text(src, head))
+            } else {
+                vc_find_callee(src, fl_text(src, head))
+            }
             if callee_di != g_ast_decl_count && vc_fn_has_req[callee_di] != 0 {
                 vc_record_call_status(lw_start[n], VC_STATUS_UNPROVEN, 0)
             }
@@ -4513,6 +4877,15 @@ func vc_check_call(src: []u8, call_nd: u32) {
     if head == 0 || !lw_is_ident_sym(fl_sym(head)) {
         if vc_replaying {
             vc_replay_unmodeled = true
+        }
+        return
+    }
+    if vc_cur_params_overflow {
+        let maybe_di = vc_find_global_callee(src, fl_text(src, head))
+        if vc_replaying {
+            vc_replay_unmodeled = true
+        } else if maybe_di != g_ast_decl_count && vc_fn_has_req[maybe_di] != 0 {
+            vc_record_call_status(site, VC_STATUS_UNPROVEN, 0)
         }
         return
     }
@@ -4765,13 +5138,22 @@ func vc_invalidate_subtree(src: []u8, n: u32, depth: usize) {
     }
 }
 
+func vc_exhaust_depth(site: u32) {
+    vc_cur_corrupt = true
+    vc_mark_unproven()
+    if vc_replaying {
+        vc_replay_unmodeled = true
+    } else if vc_any_req {
+        vc_record_call_status(site, VC_STATUS_UNPROVEN, 0)
+    }
+}
+
 func vc_scan_expr(src: []u8, n: u32, depth: usize) {
     if n == 0 || vc_replay_done || vc_replay_unmodeled {
         return
     }
     if depth > VC_MAX_DEPTH {
-        vc_cur_corrupt = true
-        vc_mark_unproven()
+        vc_exhaust_depth(lw_start[n])
         return
     }
     let sym = fl_sym(n)
@@ -4917,7 +5299,9 @@ func vc_scan_expr(src: []u8, n: u32, depth: usize) {
             vc_replay_unmodeled = true
             return
         }
-        let base = fl_base(src, lw_last[n])
+        let target = lw_last[n]
+        vc_scan_expr(src, target, depth + 1)
+        let base = fl_base(src, target)
         if base != 0 && lw_is_ident_sym(fl_sym(base)) {
             vc_invalidate_local(fl_text(src, base))
         }
@@ -5091,8 +5475,7 @@ func vc_check_return(src: []u8, ret_nd: u32) {
 
 func vc_walk_if(src: []u8, n: u32, depth: usize) -> bool {
     if depth > VC_MAX_DEPTH {
-        vc_cur_corrupt = true
-        vc_mark_unproven()
+        vc_exhaust_depth(lw_start[n])
         return false
     }
     let cond = lw_next[lw_first[n]]
@@ -5290,8 +5673,7 @@ func vc_walk_stmt(src: []u8, n: u32, depth: usize) -> bool {
         return false
     }
     if depth > VC_MAX_DEPTH {
-        vc_cur_corrupt = true
-        vc_mark_unproven()
+        vc_exhaust_depth(lw_start[n])
         return false
     }
     let kind = fl_sym(n)
@@ -5605,8 +5987,28 @@ func vc_walk_stmt(src: []u8, n: u32, depth: usize) -> bool {
     }
     if kind == g_vs_arena || kind == vb_rfork {
         let body = lw_last[n]
+        var ch = lw_first[n]
+        while ch != 0 && ch != body {
+            vc_scan_expr(src, ch, depth + 1)
+            if vc_replay_done || vc_replay_unmodeled {
+                return false
+            }
+            ch = lw_next[ch]
+        }
         if body != 0 && fl_sym(body) == g_sym_block {
-            return vc_walk_block(src, body, depth + 1)
+            let saved_arena_len = vc_local_len
+            if kind == g_vs_arena {
+                let aname = lw_next[lw_first[n]]
+                if aname != 0 && lw_is_ident_sym(fl_sym(aname)) {
+                    vc_bind_local(fl_text(src, aname), 0)
+                }
+            }
+            let exited = vc_walk_block(src, body, depth + 1)
+            vc_local_len = saved_arena_len
+            return exited
+        }
+        if body != 0 {
+            vc_scan_expr(src, body, depth + 1)
         }
         return false
     }
@@ -5642,8 +6044,7 @@ func vc_walk_stmt(src: []u8, n: u32, depth: usize) -> bool {
 
 func vc_walk_block(src: []u8, body: u32, depth: usize) -> bool {
     if depth > VC_MAX_DEPTH {
-        vc_cur_corrupt = true
-        vc_mark_unproven()
+        vc_exhaust_depth(lw_start[body])
         return false
     }
     let saved_len = vc_local_len
@@ -5711,6 +6112,23 @@ func vc_verify_fn(src: []u8, di: u32) {
         var empty: [8]u64
         for ci in 0..vc_ens_n {
             vc_push_result(vc_ens_site[ci], "UNPROVEN", "ensures_unproven", 0, 0, 0, empty[..])
+        }
+        if vc_ens_overflow {
+            vc_push_result(ast_name_start[di], "UNPROVEN", "ensures_unproven", 0, 0, 0, empty[..])
+        }
+        if vc_req_overflow {
+            vc_push_result(ast_name_start[di], "UNPROVEN", "requires_unproven", 0, 0, 0, empty[..])
+        }
+        if vc_req_overflow || vc_ens_overflow {
+            vc_reset_solver()
+            vc_all_param_count = 0
+            vc_cur_params_overflow = false
+            vc_cur_corrupt = true
+            vc_mark_unproven()
+            vc_mark_calls_unproven(src, body, 0)
+            for i in 0..vc_call_n {
+                vc_push_result(vc_call_site[i], "UNPROVEN", "requires_unproven", 0, 0, 0, empty[..])
+            }
         }
         return
     }
