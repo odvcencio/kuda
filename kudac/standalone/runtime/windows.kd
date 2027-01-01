@@ -1001,43 +1001,65 @@ func proc_spawn(bin: str, args: []str) -> !i32 {
     return winStatus(child)?
 }
 
+// Slot table for async children: winAsyncHandles holds 0 (free), -1 (reserved
+// before winStart), or the native HANDLE; winAsyncToken publishes a
+// generation-tagged ID so stale or repeated waits cannot claim a recycled slot.
 var winAsyncHandles: [256]i64
+
+var winAsyncToken: [256]i64
+
+var winAsyncGen: [256]u32
 
 func proc_spawn_async(bin: str, args: []str) -> !u64 {
     if bin.len == 0 {
         fail 22
     }
-    let child = winStart(bin, args, winHandle(0), winHandle(1), winHandle(2))?
-    let h = child as i64
-    if h == 0 {
-        CloseHandle(child)
-        fail 22
-    }
+    var slot = winAsyncHandles.len
     for i in 0..winAsyncHandles.len {
-        if atomic.load_i64(&winAsyncHandles[i]) == 0 && atomic.cas_i64(&mut winAsyncHandles[i], 0, h) {
-            return child as u64
-        }
-    }
-    CloseHandle(child)
-    fail 24
-}
-
-func proc_wait_async(handle: u64) -> !i32 {
-    if handle == 0 || (handle as i64) == 0 {
-        fail 22
-    }
-    let want = handle as i64
-    var claimed = false
-    for i in 0..winAsyncHandles.len {
-        if atomic.load_i64(&winAsyncHandles[i]) == want && atomic.cas_i64(&mut winAsyncHandles[i], want, 0) {
-            claimed = true
+        if atomic.load_i64(&winAsyncHandles[i]) == 0 && atomic.cas_i64(&mut winAsyncHandles[i], 0, -1) {
+            slot = i
             break
         }
     }
-    if !claimed {
+    if slot == winAsyncHandles.len {
+        fail 24
+    }
+    let started = winStart(bin, args, winHandle(0), winHandle(1), winHandle(2))
+    if started.err != 0 {
+        atomic.store_i64(&mut winAsyncHandles[slot], 0)
+        fail started.err
+    }
+    let child = started.val
+    if child == 0 {
+        atomic.store_i64(&mut winAsyncHandles[slot], 0)
         fail 22
     }
-    let child = handle as usize
+    var gen = winAsyncGen[slot] + 1
+    if gen == 0 {
+        gen = 1
+    }
+    winAsyncGen[slot] = gen
+    let token = ((slot as u64) + 1) | ((gen as u64) << 32)
+    atomic.store_i64(&mut winAsyncHandles[slot], child as i64)
+    atomic.store_i64(&mut winAsyncToken[slot], token as i64)
+    return token
+}
+
+func proc_wait_async(handle: u64) -> !i32 {
+    let slotPlusOne = handle & 0xffffffff
+    let gen = handle >> 32
+    if slotPlusOne == 0 || slotPlusOne > (winAsyncHandles.len as u64) || gen == 0 {
+        fail 22
+    }
+    let slot = (slotPlusOne - 1) as usize
+    if !atomic.cas_i64(&mut winAsyncToken[slot], handle as i64, 0) {
+        fail 22
+    }
+    let child = atomic.load_i64(&winAsyncHandles[slot]) as usize
+    atomic.store_i64(&mut winAsyncHandles[slot], 0)
+    if child == 0 {
+        fail 22
+    }
     let w = WaitForSingleObject(child, 0xffffffff) as u32
     if w != 0 {
         let err = winError()
