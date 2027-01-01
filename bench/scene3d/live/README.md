@@ -1,20 +1,61 @@
-# Measure the Harmonic Wave Field at 1440p
+# Dock 07 at 1440p
 
-Build from the repository root with a standalone Kuda compiler. Serve the output directory on localhost with a static server that serves WebAssembly and JavaScript modules.
+Run the preview from the Kuda source root with a standalone compiler on your path.
 
 ```sh
-mkdir -p dist/field
-dist/kuda build --target=wasm32 site/scene/classic/client.kd dist/field/client.wasm
-dist/kuda build --target=browser bench/scene3d/live/main.kd dist/field/field.mjs
-cp bench/scene3d/live/index.html site/public/gpu.js dist/field/
-python3 -m http.server 8000 --bind 127.0.0.1 --directory dist/field
+KUDA_BIN="$(command -v kuda)" kuda run bench/scene3d/live/preview
 ```
 
-Open [the field](http://127.0.0.1:8000/) in a foreground WebGPU tab. The default path uses the classic site's lit mesh shader and KGPU player. The camera orbits 9,216 animated prisms, a beacon and a ring. The client tests groups of eight prisms and then individual cells against the frustum before animation. It uploads only the populated prefix of a persistent instance buffer. Both the color and depth attachments are 2560 × 1440 regardless of CSS size. The interactive site's smaller presets keep their existing controls.
+Open [Dock 07](http://localhost:3131/) in a foreground browser tab with WebGPU. The first visit builds the station, materials and crowd. No checkpoint, downloaded models or neighboring checkout are needed for this run. The preview binds to loopback and serves the files it built in `dist/dock07` along with the HTML and the site's GPU player. Add `-- --port 33131` to change the port or `-- --check` to compile without starting the server.
 
-## Choose a rendering path
+## Watch or explore
 
-Use [the GPU path at 120 Hz for 30 seconds](http://127.0.0.1:8000/?gpu&target&long) to test sustained throughput. Use [browser pacing](http://127.0.0.1:8000/?gpu&raf) to check refresh cadence. Remove `gpu` to compare with WebAssembly culling and KGPU replay. Both paths require WebGPU.
+The opening sequence follows a courier through the station for 54 seconds. Press **K** for the camera guide, **H** for frame statistics or **F** for fullscreen. Tap a surface to pull focus, drag to orbit, scroll to dolly and press **Space** to hold the action. **P** traces a still of the current view. This can take much longer than a live frame.
+
+Press **G** or open [free flight](http://localhost:3131/?dock&live&caustics&varied&seed=413). Move with **W A S D**, use **Q E** for height and hold **Shift** for speed. Press **Enter** when an encounter appears, then **Esc** to return. **L** follows the courier again. Use a fixed `seed` when comparing runs.
+
+## Measure the scene
+
+| Run | What to read |
+| --- | --- |
+| [WebGPU checks](http://localhost:3131/?check) | Look for `passed` after the GPU readbacks and motion checks. |
+| [Six-second live sample](http://localhost:3131/?dock&story&live&measure&sample&seed=413&caustics&gpuBudgetMs=6.5&varied) | Compare animation callback frequency (`hz`) with submitted frames per second (`fps`). Remove `sample` for 54 seconds. |
+| [Full 120 Hz schedule](http://localhost:3131/?dock&story&target&timings&seed=413&caustics&gpuBudgetMs=6.5&varied) | Inspect `deadlines`, `scheduledMs`, `gpuSpanMs` and `shots` across all 6,480 steps. |
+| [Short fixed-detail run](http://localhost:3131/?dock&target&timings&seed=413&caustics&varied) | Measure 600 steps with the authored detail thresholds. |
+
+Results appear in the page and in `window.fieldResult`. In live mode, `window.liveStats` updates during playback. The render target stays at 2560 × 1440 even in a smaller window. The renderer draws rigid joints, clustered lights, a directional shadow map, wet reflections and depth of field. The count in `market.triangles` describes all instances before culling. The benchmark excludes scene setup and the first 60 frames.
+
+- `caustics` adds volumetric light integration. `varied` varies five material layers across the station. Compare with `noPages` to disable caching for that variation.
+- `gpuBudgetMs=6.5` lets the renderer increase geometric detail when GPU time permits. Check `market.timing.available` on devices without timestamp queries.
+- `gpuSpanMs` measures time between the first and last measured GPU passes. `completionMs` also includes CPU work, queued work and callback delay. The scheduled run submits one frame per step. A browser can present fewer frames than it completes.
+
+## Optional local inputs
+
+To replace the generated walnut with a Tatami bake, append `-- --tatami PREFIX` to the preview command. Supply `PREFIX_albedo.rgba8` and `PREFIX_surface.rgba8`, each 128 × 128 pixels with four bytes per pixel. The compiler embeds those maps in the local build. `market.tatami` records which tile was used.
+
+For the physics comparison, put a Shimu checkout next to Kuda and supply your own 93,056-byte Eos NeDO v4 checkpoint. The preview builds the three Shimu browser modules from Kuda and serves the checkpoint directly from its original path. Keep the checkpoint out of source control.
+
+```sh
+KUDA_BIN="$(command -v kuda)" kuda run bench/scene3d/live/preview -- --nedo path/to/eos-nedo-v4-32-q8.mll
+```
+
+Open the [GPU physics run](http://localhost:3131/?dock&story&seed=413&caustics&varied&gpuBudgetMs=6.5&physics=nedo&target&timings). Replace `physics=nedo` with `nedo` to run just the CPU cable predictor. It computes a cold-start step across four frames and accepts descent directions for the spring energy. All three GPU modes require the checkpoint because they share the cable simulation.
+
+The GPU modes drive a cable and its moving light with a 16³ wind grid and 64 independent pairs of frictionless contacts. They generate fresh inputs each frame, so this exercises one advection and projection step and one contact solve per frame. It excludes collision detection and long-term fluid evolution. The cable uses GPU NeDO every fourth animation step with interpolation between samples. The renderer runs these commands before culling and reads the resulting poses and light positions directly.
+
+- `physics=nedo` adds a learned pressure correction and refines two projected Gauss–Seidel sweeps.
+- `physics=direct` uses weighted Jacobi and an exact two-contact solve.
+- `physics=coarse` adds a conventional coarse pressure correction to the direct mode.
+
+Use `iterations=12` to change the default eight pressure sweeps. The short benchmark reports `physicsMs` when timestamp queries are supported. After timing, the page reports the final RMS velocity divergence, RMS projected contact residual and number of refined pairs. Compare errors as well as time.
+
+## Harmonic Wave Field
+
+Open [the field](http://localhost:3131/?field) in a foreground WebGPU tab. The default path uses the classic site's lit mesh shader and KGPU player. The camera orbits 9,216 animated prisms, a beacon and a ring. The client tests groups of eight prisms and then individual cells against the frustum before animation. It uploads only the populated prefix of a persistent instance buffer. Both the color and depth attachments are 2560 × 1440 regardless of CSS size. The interactive site's smaller presets keep their existing controls.
+
+### Choose a rendering path
+
+Use [the GPU path at 120 Hz for 30 seconds](http://localhost:3131/?gpu&target&long) to test sustained throughput. Use [browser pacing](http://localhost:3131/?gpu&raf) to check refresh cadence. Remove `gpu` to compare with WebAssembly culling and KGPU replay. Both paths require WebGPU.
 
 The `gpu` option reads the same meshes and lit shader from the initial KGPU packet. The browser creates persistent buffers and pipelines for the field. Each step uploads 416 bytes of camera, time, beacon and ring data. A compute pass rejects cells outside the frustum, animates visible prisms and writes their matrices, colors and indirect instance count. The following render pass consumes those buffers directly. This path assumes opaque geometry. Atomic appends can reorder instances.
 
@@ -22,13 +63,15 @@ After timing, the GPU path reads back the last draw arguments and matches every 
 
 ## Read the measurements
 
-Each run warms up for 60 frames, then measures 600 animation steps with at most three submissions outstanding. Time advances by 1/120 second per step. The clock includes draining the last GPU submissions. Add `long` to measure 3,600 steps without timestamp queries. Results appear below the canvas and in `window.fieldResult`.
+Each run warms up for 60 frames, then measures 600 animation steps with at most three submissions outstanding. Time advances by 1/120 second per step. The clock includes draining the last GPU submissions. Add `long` for 3,600 steps or `soak` for 14,400 steps (two minutes at 120 Hz). Append `&timings` for GPU timestamps on these longer runs. Results appear below the canvas and in `window.fieldResult`.
 
 | URL suffix | What it measures |
 | --- | --- |
-| `/` | Uncapped completed work per second. A browser can composite several submissions together. |
+| `/?field` | Uncapped completed work per second. A browser can composite several submissions together. |
 | `/?target` | A 120 Hz timer schedule. `deadlines` counts completion callbacks received by each frame's scheduled end and within 1/120 second of starting it. Late timer wakes and queue delays count against the frame. |
 | `/?raf` | One submission per animation callback. `intervalMs` includes browser pacing. A 60 Hz browser will usually report about 16.7 ms. |
+
+In target mode, the browser wakes a little early and yields with `MessageChannel` or `scheduler.yield` until the scheduled start. Append `&timer` to compare with the original rounded-up timeout. `preciseTimer` records which ran. `wakeMs` measures the delay from scheduled start to CPU start. `scheduledMs` measures the delay from scheduled start to the GPU completion callback. `longestMissRun` counts the longest stretch of consecutive missed deadlines. Inspect `p999` and `max` for rare stalls.
 
 `buildMs` covers CPU frame preparation, including encoding and checksum on the KGPU path. `copyMs` covers the WebAssembly bulk copy. `replayMs` covers uploads and submission on the CPU, including decoding when using KGPU. `cpuMs` combines those stages. `completionMs` extends from CPU start to the queue completion callback, which can wait for other work on the browser thread. With timestamp queries, `renderMs` measures GPU render pass execution and `computeMs` times the optional compute pass. These measurements overlap. `bytes` is mean KGPU packet size or the control upload size in GPU mode. Each timing reports percentiles and the number of samples within 8.33 ms.
 

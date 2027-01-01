@@ -1,0 +1,340 @@
+// Build the browser modules and serve just this run's files on loopback.
+// The optional checkpoint is read in place and never copied into dist.
+pkg preview
+
+import (
+    std.http
+    std.text
+)
+
+const (
+    Out: str = "dist/dock07"
+    Base: str = "bench/scene3d/live"
+    Shimu: str = "../shimu/web/scene3d/browser"
+    Module: str = "text/javascript; charset=utf-8"
+    Wasm: str = "application/wasm"
+    Headers: str = "Cache-Control: no-store\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; img-src 'self' data:; base-uri 'none'\r\n"
+)
+
+struct Entry {
+    url: str,
+    mime: str,
+    file: str,
+}
+
+struct Site {
+    routes: [48]Entry,
+    count: usize,
+    host: str,
+    addr: str,
+    compiler: str,
+}
+
+struct Options {
+    port: u64,
+    model: str,
+    tile: str,
+    check: bool,
+}
+
+var messages: [65536]u8
+
+var paths: [48][192]u8
+
+var urls: [48][96]u8
+
+func run(compiler: str, args: []str) -> bool uses /proc:exec, /io/stderr:wo {
+    var n: usize
+    let r = proc.run(compiler, args, b"", messages, &mut n, 120000)
+    guard r.err == 0 && r.val == 0 else {
+        eprintln("{} failed (errno {}, status {}) {}", compiler, r.err, r.val, messages[..n].as_str())
+        return false
+    }
+    return true
+}
+
+func add(site: &mut Site, url: str, path: str, mime: str) -> bool uses /fs:ro {
+    guard site.count < site.routes.len && url.len > 0 && path.len > 0 && fs.exists(path) else {
+        return false
+    }
+    site.routes[site.count] = Entry.{ url: url, file: path, mime: mime }
+    site.count += 1
+    return true
+}
+
+func compile(site: &mut Site, src: str, name: str, mode: str, mime: str) -> bool uses /proc:exec, /fs:ro, /io/stderr:wo {
+    guard src.len > 0 && site.count < site.routes.len else {
+        return false
+    }
+    let out = format(paths[site.count], "{Out}/{name}") ?? ""
+    let url = format(urls[site.count], "/{name}") ?? ""
+    let args = ["build", mode, src, out]
+    guard out.len > 0 && run(site.compiler, args) else {
+        eprintln("Could not build {}", src)
+        return false
+    }
+    return add(site, url, out, mime)
+}
+
+func module(site: &mut Site, dir: str, source: str, name: str) -> bool uses /proc:exec, /fs:ro, /io/stderr:wo {
+    var src: [256]u8
+    var file: [96]u8
+    let path = format(src, "{dir}/{source}.kd") ?? ""
+    let target = format(file, "{name}.mjs") ?? ""
+    return compile(site, path, target, "--target=browser", Module)
+}
+
+func sized(path: str, bytes: u64) -> bool uses /fs:ro {
+    let fd = fs.open_ro(path) ?? -1
+    if fd < 0 {
+        return false
+    }
+    defer fs.close(fd)
+    return (fs.fsize(fd) ?? 0) == bytes
+}
+
+func inlay(site: &mut Site, prefix: str) -> bool uses /proc:exec, /fs:ro, /io/stderr:wo {
+    if prefix.len == 0 {
+        return module(site, Base, "inlay", "inlay")
+    }
+    var a: [4096]u8
+    var b: [4096]u8
+    let color = format(a, "albedo={prefix}_albedo.rgba8") ?? ""
+    let surface = format(b, "surface={prefix}_surface.rgba8") ?? ""
+    if color.len < 8 || surface.len < 9 || !sized(color[7..color.len], 65536) || !sized(surface[8..surface.len], 65536) {
+        eprintln("Supply the prefix of two 128 by 128 RGBA8 maps")
+        return false
+    }
+    let out = "dist/dock07/inlay.mjs"
+    let args = ["build", "--target=browser", "--embed", color, "--embed", surface, "bench/scene3d/live/baked.kd", out]
+    return run(site.compiler, args) && add(site, "/inlay.mjs", out, Module)
+}
+
+func shimuPhysics(site: &mut Site) -> bool uses /proc:exec, /fs:ro, /io/stderr:wo {
+    let gpu = "dist/dock07/nedo_gpu.mjs"
+    let solver = "dist/dock07/solver.mjs"
+    let network = ["build", "--target=browser", "--embed", "network=../shimu/web/scene3d/shaders/nedo.wgsl", "../shimu/web/scene3d/browser/nedo_gpu.kd", gpu]
+    let solve = ["build", "--target=browser", "--embed", "fluid=../shimu/web/scene3d/shaders/nedo_fluid.wgsl", "--embed", "pairs=../shimu/web/scene3d/shaders/nedo_pairs.wgsl", "../shimu/web/scene3d/browser/nedo_solvers_gpu.kd", solver]
+    return module(site, Shimu, "nedo", "nedo_graph") && run(site.compiler, network) && add(site, "/nedo_gpu.mjs", gpu, Module) && run(site.compiler, solve) && add(site, "/solver.mjs", solver, Module)
+}
+
+func build(site: &mut Site, opts: &Options) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    guard fs.mkdir_all(Out).err == 0 && add(site, "/", "bench/scene3d/live/index.html", "text/html; charset=utf-8") && add(site, "/gpu.js", "site/public/gpu.js", Module) else {
+        eprintln("Run from the Kuda source root")
+        return false
+    }
+    if opts.model.len > 0 {
+        guard sized(opts.model, 93056) && add(site, "/eos-nedo-v4-32-q8.mll", opts.model, "application/octet-stream") else {
+            eprintln("Expected a 93056-byte Eos NeDO v4 checkpoint")
+            return false
+        }
+        guard shimuPhysics(site) else {
+            eprintln("Optional physics needs a sibling Shimu checkout")
+            return false
+        }
+        let physics = ["physics", "graph_gpu", "viscosity"]
+        for name in physics {
+            if !module(site, Base, name, name) {
+                return false
+            }
+        }
+    }
+    if !compile(site, "stdlib/browser/rig.kd", "rig.wasm", "--target=wasm32", Wasm) || !compile(site, "site/scene/classic/client.kd", "client.wasm", "--target=wasm32", Wasm) {
+        return false
+    }
+    let shared = ["camera", "scene3d", "water"]
+    for name in shared {
+        if !module(site, "stdlib/browser", name, name) {
+            return false
+        }
+    }
+    if !module(site, "stdlib/browser", "render", "transport") || !inlay(site, opts.tile) {
+        return false
+    }
+    let dock = ["cafe", "check", "controls", "couriers", "direction", "dock", "geometry", "lift", "liquid", "market", "nedo", "patina", "pour", "runoff", "shift", "shipyard", "story", "surveyor", "tea", "walnut"]
+    for name in dock {
+        if !module(site, Base, name, name) {
+            return false
+        }
+    }
+    return module(site, Base, "main", "field")
+}
+
+func local(site: &Site, req: &http.Request) -> bool {
+    let host = req.Host().as_str()
+    if host != site.host && host != site.addr {
+        return false
+    }
+    let origin = req.Header(b"Origin").as_str()
+    if origin.len > 0 && (!origin.starts_with("http://") || origin[7..origin.len] != host) {
+        return false
+    }
+    let source = req.Header(b"Sec-Fetch-Site").as_str()
+    return source.len == 0 || source == "none" || source == "same-origin" || req.Header(b"Sec-Fetch-Mode").as_str() == "navigate"
+}
+
+func transfer(fd: i32, file: i32, t: &mut http.FileTransfer) -> bool uses /net:rw, /fs:ro {
+    var scratch: [32768]u8
+    let sockets = [fd]
+    let writable = [4u16]
+    var events: [1]u16
+    while !http.FileDone(t) {
+        let n = http.PumpFile(t, fd, file, scratch[..])
+        if n < 0 {
+            return false
+        }
+        if n == 0 {
+            let ready = net.poll(sockets[..], writable[..], events[..], 5000) ?? 0
+            if ready == 0 || (events[0] & 4) == 0 {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func respond(fd: i32, site: &Site, req: &http.Request) uses /net:rw, /fs:ro {
+    let res = http.NewResponse(fd, req)
+    if !local(site, req) {
+        res.Forbidden(b"Local preview only\n")
+        return
+    }
+    if !req.IsGet() {
+        res.MethodNotAllowed(b"GET, HEAD")
+        return
+    }
+    if req.Is(.Get, b"/") && req.QueryString().len == 0 {
+        res.Redirect(302, b"/?dock&caustics&story&live&seed=413&gpuBudgetMs=6.5&varied")
+        return
+    }
+    for i in 0..site.count {
+        let e = site.routes[i]
+        if req.Is(.Get, e.url.bytes()) {
+            let file = fs.open_ro(e.file) ?? -1
+            if file < 0 {
+                break
+            }
+            defer fs.close(file)
+            let size = fs.fsize(file) ?? 0
+            var t: http.FileTransfer
+            if size == 0 || size > 0xffffffffu64 || !http.BeginFile(&mut t, req, size as usize, e.mime.bytes(), Headers.bytes()) {
+                res.InternalError(b"Cannot send file\n")
+                return
+            }
+            transfer(fd, file, &mut t)
+            return
+        }
+    }
+    res.NotFound(b"Not found\n")
+}
+
+func worker(listener: i32, site: &Site) uses /net:rw, /fs:ro, /clock:ro {
+    var input: [16384]u8
+    while true {
+        let fd = net.accept(listener) ?? -1
+        if fd < 0 {
+            return
+        }
+        match http.ReceiveUntil(fd, input[..], http.After(5000)) {
+            Result.Ok(req) => respond(fd, site, &req),
+            http.RequestErr.Malformed => {
+                http.WriteText(fd, 400, b"Bad request\n")
+            },
+            http.ReceiveErr.TooLarge => {
+                http.WriteText(fd, 413, b"Request too large\n")
+            },
+            _ => {},
+        }
+        net.close(fd)
+    }
+}
+
+func parse(opts: &mut Options) -> bool {
+    opts.port = 3131
+    var i: usize = 1
+    while i < os.argc() {
+        let arg = os.argv(i)
+        i += 1
+        if arg == "--check" {
+            opts.check = true
+            continue
+        }
+        if i == os.argc() {
+            return false
+        }
+        let value = os.argv(i)
+        i += 1
+        if value.len == 0 {
+            return false
+        }
+        if arg == "--port" {
+            opts.port = text.ParseUint(value.bytes()) ?? 0
+        } else if arg == "--nedo" {
+            opts.model = value
+        } else if arg == "--tatami" {
+            opts.tile = value
+        } else {
+            return false
+        }
+    }
+    return opts.port > 0 && opts.port <= 65535
+}
+
+@budget(threads = 8)
+func main() -> i32 uses /net:rw, /proc:exec, /env:ro, /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var opts: Options
+    guard parse(&mut opts) else {
+        eprintln("kuda run bench/scene3d/live/preview -- [--port N] [--check] [--nedo MODEL] [--tatami PREFIX]")
+        return 2
+    }
+    let port = opts.port
+    var address: [32]u8
+    var host: [32]u8
+    var site: Site
+    site.compiler = os.env("KUDA_BIN") ?? "kuda"
+    site.addr = format(address, "127.0.0.1:{port}") ?? ""
+    site.host = format(host, "localhost:{port}") ?? ""
+    if !build(&mut site, &opts) {
+        return 1
+    }
+    if opts.check {
+        println("Dock 07 built {} routes", site.count)
+        return 0
+    }
+    let listener = http.Bind(site.addr)
+    if listener.err != 0 {
+        eprintln("Cannot bind {}.", site.addr)
+        return 1
+    }
+    let socket = listener.val
+    defer socket.Close()
+    println("Listening on http://{}/ with {} routes", site.host, site.count)
+    // Page requests can overlap one another and the initial HTML load.
+    par {
+        {
+            worker(socket.fd, &site)
+        }
+        {
+            worker(socket.fd, &site)
+        }
+        {
+            worker(socket.fd, &site)
+        }
+        {
+            worker(socket.fd, &site)
+        }
+        {
+            worker(socket.fd, &site)
+        }
+        {
+            worker(socket.fd, &site)
+        }
+        {
+            worker(socket.fd, &site)
+        }
+        {
+            worker(socket.fd, &site)
+        }
+    }
+    return 1
+}

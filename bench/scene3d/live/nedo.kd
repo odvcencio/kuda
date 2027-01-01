@@ -1,0 +1,231 @@
+// Eos NeDO v4, 32 channels, one cold-start step on a uniform chain.
+// Keep the optional checkpoint external. Only decode the pinned model.
+pkg nedo
+
+import x.browser
+
+func floats(n: f64) -> browser.Value {
+    return browser.New(browser.Global().Float32Array, n)
+}
+
+func require(ok: bool, message: str) {
+    if !ok {
+        browser.Throw(browser.New(browser.Global().Error, message))
+    }
+}
+
+func decode(data: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let utf = browser.New(env.TextDecoder)
+    let view = browser.New(env.DataView, data)
+    let blocks = browser.Object.{  }
+    for i in 0..7 {
+        let p = 24 + 64 * i
+        let key = utf.decode(browser.New(env.Uint8Array, data, p, 4))
+        blocks[key] = browser.New(env.Uint8Array, data, view.getUint32(p + 4, true), view.getUint32(p + 12, true))
+    }
+    let meta = env.JSON.parse(utf.decode(blocks.XWGT))
+    let names = browser.Array()
+    let table = blocks.STRG.byteOffset
+    var p = table + 4
+    let count = view.getUint32(table, true)
+    for i in 0..count {
+        let n = view.getUint32(p, true)
+        names.push(utf.decode(browser.New(env.Uint8Array, data, p + 4, n)))
+        p += 4 + n
+    }
+    let tensors = browser.Object.{  }
+    let base = blocks.TNSR.byteOffset
+    p = base + 4
+    let total = view.getUint32(base, true)
+    for i in 0..total {
+        let name = names[view.getUint32(p, true)]
+        let kind = view.getUint8(p + 4)
+        let rank = view.getUint32(p + 5, true)
+        let rows = view.getUint32(p + 9, true)
+        p += 9 + rank * 8
+        let start = base + view.getUint32(p, true)
+        let bytes = view.getUint32(p + 8, true)
+        p += 20
+        if kind == 10 {
+            tensors[name] = browser.New(env.Float32Array, data, start, bytes / 4)
+        } else {
+            let raw = browser.New(env.Int8Array, data, start, bytes)
+            let a = floats(bytes)
+            let scales = meta.tensor_row_scales[name]
+            let width = bytes / rows
+            for r in 0..rows {
+                var scale = meta.tensor_scales[name]
+                if scales {
+                    scale = scales[r]
+                }
+                for c in 0..width {
+                    let j = r * width + c
+                    a[j] = scale * raw[j]
+                }
+            }
+            tensors[name] = a
+        }
+    }
+    return tensors
+}
+
+func network(t: browser.Value, prefix: str) -> browser.Value {
+    return browser.Object.{ w: t[prefix + ".w1"], b: t[prefix + ".b1"], out: t[prefix + ".w2"], bias: t[prefix + ".b2"], gain: t[prefix + ".ln.weight"], shift: t[prefix + ".ln.bias"] }
+}
+
+@export("loadCable")
+func loadCable(buffer: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    require(buffer.byteLength == 93056, "expected eos-nedo-v4-32-q8.mll")
+    let data = buffer.slice(0)
+    let sha = browser.Await(env.crypto.subtle.digest("SHA-256", data))
+    var hash = ""
+    for byte in browser.New(env.Uint8Array, sha) {
+        hash += byte.toString(16).padStart(2, "0")
+    }
+    require(hash == "3434c7a7f01e6bb87ba499ed09a5ba8169afc10fcf6ddb18b840ab32bd84f74e", "unexpected NeDO checkpoint")
+    let t = decode(data)
+    let layers = browser.Array()
+    for prefix in ["agg", "agg.1", "agg.2", "agg.3"] {
+        layers.push(network(t, prefix))
+    }
+    let s = browser.Object.{ encoder: network(t, "enc"), layers: layers, direction: network(t, "dir"), scale: network(t, "scale"), hidden: floats(128), features: floats(31), message: floats(96), avg: floats(32), a: floats(352), b: floats(352), head: floats(5), step: floats(33) }
+    // Independent float64 evaluation of the center node. Check tensor
+    // order, Q8 scales and both heads before entering the animation loop.
+    let test = floats(33)
+    for i in 3..30 {
+        test[i] = env.Math.sin(i * 0.78) * 0.1
+    }
+    let dx = predictCable(s, test)
+    require(env.Math.abs(dx[15] - 0.06283276) < 0.00001 && env.Math.abs(dx[16] + 0.03455775) < 0.00001 && env.Math.abs(dx[17] + 0.0913259) < 0.00001, "unexpected NeDO reference displacement")
+    return s
+}
+
+func dot(w: browser.Value, p: f64, x: browser.Value, n: f64) -> f64 {
+    var v = 0.0
+    let groups = browser.Global().Math.floor(n / 4)
+    for group in 0..groups {
+        let j = group * 4
+        v += w[p + j] * x[j] + w[p + j + 1] * x[j + 1] + w[p + j + 2] * x[j + 2] + w[p + j + 3] * x[j + 3]
+    }
+    let tail = groups * 4
+    for j in tail..n {
+        v += w[p + j] * x[j]
+    }
+    return v
+}
+
+// Layer normalization consumes the scratch input. The encoder skips it.
+func forward(net: browser.Value, x: browser.Value, width: f64, hidden: browser.Value, dst: browser.Value, offset: f64) {
+    let m = browser.Global().Math
+    if net.gain {
+        var mean = 0.0
+        for j in 0..width {
+            mean += x[j]
+        }
+        mean /= width
+        var variance = 0.0
+        for j in 0..width {
+            let d = x[j] - mean
+            variance += d * d
+        }
+        let inv = 1 / m.sqrt(variance / width + 0.00001)
+        for j in 0..width {
+            x[j] = (x[j] - mean) * inv * net.gain[j] + net.shift[j]
+        }
+    }
+    let n = net.b.length
+    for j in 0..n {
+        let v = net.b[j] + dot(net.w, j * width, x, width)
+        hidden[j] = 0.5 * v * (1 + m.tanh(0.79788456 * (v + 0.044715 * v * v * v)))
+    }
+    for j in 0..net.bias.length {
+        dst[offset + j] = net.bias[j] + dot(net.out, j * n, hidden, n)
+    }
+}
+
+func pool(x: browser.Value, mean: browser.Value) {
+    mean.fill(0)
+    for i in 0..11 {
+        for j in 0..32 {
+            mean[j] += x[32 * i + j] / 11
+        }
+    }
+}
+
+// The chain has equal edge weights, unit diagonal curvature and pinned
+// endpoints. History slots and centered log curvature start at zero.
+@export("predictCable")
+func predictCable(s: browser.Value, gradient: browser.Value) -> browser.Value {
+    for phase in 0..4 {
+        advanceCable(s, gradient, phase)
+    }
+    return s.step
+}
+
+// A 30 Hz prediction has four residual layers. Run one per 120 Hz
+// submission, ping-ponging two buffers. The gradient stays fixed until
+// the fourth layer has finished both output heads.
+@export("advanceCable")
+func advanceCable(s: browser.Value, gradient: browser.Value, phase: f64) {
+    let m = browser.Global().Math
+    var a = s.a
+    var b = s.b
+    if phase % 2 == 1 {
+        a = s.b
+        b = s.a
+    }
+    if phase == 0 {
+        require(gradient.length == 33, "expected 11 XYZ gradients")
+        let rms = m.sqrt(dot(gradient, 0, gradient, 33) / 33) + 0.00000001
+        require(browser.Global().Number.isFinite(rms), "invalid cable gradient")
+        s.rms = rms
+        for i in 0..11 {
+            for j in 0..3 {
+                let v = gradient[3 * i + j] / rms
+                s.features[j] = v
+                s.features[27 + j] = v
+            }
+            forward(s.encoder, s.features, 31, s.hidden, a, 32 * i)
+        }
+    }
+    let layer = s.layers[phase]
+    pool(a, s.avg)
+    for i in 0..11 {
+        let left = 32 * m.abs(i - 1)
+        let right = 32 * (10 - m.abs(9 - i))
+        for j in 0..32 {
+            let nb = (a[left + j] + a[right + j]) * 0.5
+            s.message[j] = nb
+            s.message[32 + j] = a[32 * i + j] - nb
+            s.message[64 + j] = s.avg[j]
+        }
+        forward(layer, s.message, 96, s.hidden, b, 32 * i)
+        for j in 0..32 {
+            b[32 * i + j] += a[32 * i + j]
+        }
+    }
+    if phase == 3 {
+        heads(s, b, gradient)
+    }
+}
+
+func heads(s: browser.Value, a: browser.Value, gradient: browser.Value) {
+    let m = browser.Global().Math
+    let rms = s.rms
+    pool(a, s.avg)
+    forward(s.scale, s.avg, 32, s.hidden, s.head, 0)
+    let scale = 0.25 * m.exp(m.max(-0.5, m.min(0.5, s.head[0])))
+    for i in 1..10 {
+        for j in 0..32 {
+            s.message[j] = a[32 * i + j]
+        }
+        forward(s.direction, s.message, 32, s.hidden, s.head, 0)
+        let local = scale * rms * m.exp(m.max(-2, m.min(2, s.head[3])))
+        let alpha = 0.5 / (1 + m.exp(-m.max(-12, m.min(12, s.head[4]))))
+        for j in 0..3 {
+            s.step[3 * i + j] = local * s.head[j] - alpha * gradient[3 * i + j]
+        }
+    }
+}

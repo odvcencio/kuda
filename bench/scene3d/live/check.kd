@@ -1,0 +1,608 @@
+// Run after building scene3d.mjs. The same mesh is submitted twice with
+// different poses to check that the indirect counter resets each time.
+pkg check
+
+import (
+    x.browser
+    "./scene3d.mjs" as renderer
+    "./market.mjs" as market
+    "./tea.mjs" as tea
+    "./liquid.mjs" as liquid
+    "./runoff.mjs" as runoff
+)
+
+func expect(ok: browser.Value, message: str) {
+    if !ok {
+        browser.Throw(browser.New(browser.Global().Error, message))
+    }
+}
+
+func inspect(device: browser.Value, scene: browser.Value, id: browser.Value) {
+    let env = browser.Global()
+    let buf = device.createBuffer(browser.Object.{ size: 32, usage: env.GPUBufferUsage.COPY_DST + env.GPUBufferUsage.MAP_READ })
+    let enc = device.createCommandEncoder()
+    enc.copyBufferToBuffer(scene.args, 0, buf, 0, 20)
+    enc.copyBufferToBuffer(scene.visible, 0, buf, 20, 4)
+    let center = 144 + 4 * 16 + 8
+    enc.copyBufferToBuffer(scene.masks, 4 * center, buf, 24, 4)
+    enc.copyBufferToBuffer(scene.masks, 4 * (center + 10 * 144), buf, 28, 4)
+    device.queue.submit([enc.finish()])
+    browser.Await(buf.mapAsync(env.GPUMapMode.READ))
+    let w = browser.New(env.Uint32Array, buf.getMappedRange())
+    expect(w[0] == 3 && w[1] == 1 && w[5] == id, "wrong indirect count or visible ID")
+    expect(w[6] == 1 && w[7] == 0, "incorrect cluster masks")
+    buf.unmap()
+    buf.destroy()
+}
+
+// Two draws share the same instance ID range. Validate both sides of the
+// screen-space switch, the third light bank and a real color readback.
+func inspectDetail(device: browser.Value, scene: browser.Value, texture: browser.Value, low: f64) {
+    let env = browser.Global()
+    let buf = device.createBuffer(browser.Object.{ size: 512, usage: env.GPUBufferUsage.COPY_DST + env.GPUBufferUsage.MAP_READ })
+    let enc = device.createCommandEncoder()
+    enc.copyBufferToBuffer(scene.args, 0, buf, 0, 40)
+    enc.copyBufferToBuffer(scene.visible, 0, buf, 40, 16)
+    let center = 144 + 4 * 16 + 8
+    for i in 0..3 {
+        enc.copyBufferToBuffer(scene.masks, 4 * (2304 * i + center), buf, 56 + i * 4, 4)
+    }
+    enc.copyTextureToBuffer(browser.Object.{ texture: texture, origin: [128, 128] }, browser.Object.{ buffer: buf, offset: 256, bytesPerRow: 256 }, [1, 1])
+    device.queue.submit([enc.finish()])
+    browser.Await(buf.mapAsync(env.GPUMapMode.READ))
+    let raw = buf.getMappedRange()
+    let w = browser.New(env.Uint32Array, raw)
+    let u = browser.New(env.Uint8Array, raw)
+    expect(w[0] == 3 && w[5] == 6 && w[1] == 1 - low && w[6] == low, "wrong detail draw or stale instance count")
+    expect(w[10 + 2 * low] == low, "wrong compacted detail ID")
+    expect(w[14] == 1 && w[15] == 0 && w[16] == 1, "incorrect light bank")
+    expect(u[259] == 255 && u[258] > u[256] && u[258] > 24, "expected a warm lit pixel")
+    buf.unmap()
+    buf.destroy()
+}
+
+func detailCheck(device: browser.Value, config: browser.Value, frame: browser.Value, poses: browser.Value) {
+    let env = browser.Global()
+    let t = env.GPUTextureUsage
+    let texture = device.createTexture(browser.Object.{ size: [256, 256], format: config.format, usage: t.RENDER_ATTACHMENT + t.COPY_SRC })
+    let context = browser.Object.{ getCurrentTexture: || texture }
+    let mesh = config.meshes[0]
+    mesh.lod = browser.Object.{ vertices: mesh.vertices, indices: browser.New(env.Uint16Array, [0, 1, 2, 0, 1, 2]), radius: 28 }
+    config.materials = browser.New(env.Uint8Array, [128, 128, 145, 7])
+    config.maxLights = 65
+    config.prepass = true
+    config.haze = 0.02
+    config.film = browser.Object.{ focus: 2, blur: 3, blades: 6 }
+    config.reflection = browser.Object.{ height: -1 }
+    config.probe = browser.Object.{ side: 32, dynamic: true }
+    let scene = renderer.createScene3D(device, context, config)
+    let lights = browser.New(env.Float32Array, 65 * 8)
+    for k in 0..65 {
+        let x = if k == 0 || k == 64 {
+            0
+        } else {
+            120
+        }
+        lights.set([x, 0, -1.8, 0.6, 1, 1, 1, 0.12], k * 8)
+    }
+    for i in 0..3 {
+        let low = i % 2
+        poses[12] = 20 * low
+        poses[28] = 20 * (1 - low)
+        poses[30] = -6
+        if i == 2 {
+            renderer.refreshProbe(scene)
+        }
+        renderer.renderScene3D(scene, frame, poses, lights)
+        browser.Await(inspectDetail(device, scene, texture, low))
+        let snapshot = browser.Await(renderer.snapshot(scene))
+        expect(snapshot.poses.length == poses.length && snapshot.poses[28] == poses[28] && snapshot.lights.length == lights.length && snapshot.lights[512 + 5] == 1, "stale GPU snapshot")
+        let samples = browser.Await(env.Promise.all([renderer.depthAt(scene, 0.5, 0.5), renderer.depthAt(scene, 1, 1)]))
+        expect(env.Math.abs(samples[0] - (2 + 6 * low)) < 0.0002 && samples[1] == 0, "incorrect focus sample")
+    }
+    renderer.destroyScene3D(scene)
+    config.maxLights = 257
+    let badCount = browser.Try(|start: browser.Value| {
+        renderer.createScene3D(device, context, config)
+        return false
+    }, |err: browser.Value| err.message == "invalid light capacity")
+    expect(badCount, "oversized light table accepted")
+    config.maxLights = 65
+    config.materials = browser.New(env.Uint8Array, 3)
+    let badMap = browser.Try(|start: browser.Value| {
+        renderer.createScene3D(device, context, config)
+        return false
+    }, |err: browser.Value| err.message == "invalid normal, roughness and metallic map array")
+    expect(badMap, "truncated surface map accepted")
+    texture.destroy()
+}
+
+// Verify the receiver in actual browser arithmetic at four times
+// the solver rate. Revisit subframes in a different order.
+func checkReturn() -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let oil = liquid.create()
+    let b = oil.well
+    let states = []
+    let air = []
+    var prior = 0
+    var lastTick = 0
+    var airborne = 0
+    var discrepancy = 0
+    var previous = 0
+    var amount = 0
+    var highest = 0
+    var crest = 0
+    var sideways = 0
+    var drift = 0
+    var conservation = 0
+    var count = 0
+    var arrival = -1
+    var peak = 0
+    for i in 0..3025 {
+        let instant = 10 + i / 480
+        liquid.advance(oil, instant)
+        // Cross-check the drawing clock against the independently
+        // queued parcels, including the frame that starts delivery.
+        if lastTick != oil.tick {
+            prior = airborne
+            airborne = 0
+            for parcel in oil.delivery {
+                airborne += parcel
+            }
+            lastTick = oil.tick
+        }
+        let expected = airborne + (oil.tick - oil.sample) * (prior - airborne)
+        discrepancy = m.max(discrepancy, m.abs(expected - oil.airborne))
+        expect(oil.airborne >= 0 && oil.airborne <= oil.total && discrepancy < 0.0000000001, "airborne volume disagrees with the delivery queue")
+        air.push(oil.airborne)
+        let d = b.data
+        let h = d[1]
+        let radius = d[0]
+        states.push(d.slice())
+        expect(d.every(env.Number.isFinite) && b.h.every(env.Number.isFinite), "nonfinite wave state")
+        expect(b.held >= 0 && b.drained >= previous && b.drained <= oil.total + 0.00000000001, "invalid pump state")
+        let error = m.abs(b.drained + b.held - oil.received)
+        conservation = m.max(conservation, error)
+        let v = 0.035334
+        let check = m.PI * h * (v * v + v * radius + radius * radius) / 3
+        let mass = b.held + (oil.tick - oil.sample) * (b.before - b.held)
+        drift = m.max(drift, m.abs(check - mass))
+        previous = b.drained
+        if oil.received > 0 {
+            if arrival < 0 {
+                arrival = instant
+            }
+            highest = m.max(highest, h)
+            if b.held > amount {
+                amount = b.held
+                peak = instant
+            }
+            count += 1
+        } else {
+            expect(m.abs(h) < 0.0000001, "premature surge")
+        }
+        for j in 0..33 {
+            let p = 4 + 4 * j
+            let stretch = m.hypot(d[p + 1], d[p + 2])
+            crest = m.max(crest, m.abs(d[p]) + stretch)
+            sideways = m.max(sideways, stretch)
+            expect(radius < 0.084 && h + m.abs(d[p]) + stretch < 0.054, "overfill")
+        }
+    }
+    let residue = b.held
+    expect(crest > 0.001 && crest < 0.016 && sideways > 0.0002 && sideways < 0.008, "unphysical relief")
+    expect(residue < 0.000000005 && m.abs(oil.received - oil.total) < 0.00000000001, "incomplete discharge")
+    expect(conservation < 0.0000000001 && drift < 0.000000001, "volume discrepancy")
+    var replay = 0
+    for i in 0..73 {
+        let k = (i * 1259 + 1597) % 3025
+        liquid.advance(oil, 10 + k / 480)
+        expect(air[k] == oil.airborne, "airborne oil changed on seek")
+        for j in 0..b.data.length {
+            expect(states[k][j] == b.data[j], "nonrepeatable receiver")
+            replay += 1
+        }
+    }
+    return browser.Object.{ passed: true, poses: states.length, wet: count, replay: replay, totalML: oil.total * 1000000, arrived: arrival, peak: peak, retainedML: amount * 1000000, heightMM: highest * 1000, crestMM: crest * 1000, transverseMM: sideways * 1000, residueML: residue * 1000000, driftML: drift * 1000000, errorML: conservation * 1000000, airborneErrorML: discrepancy * 1000000 }
+}
+
+// Test the tail in motion, including a rewind through breakup. The last
+// frame must deliver all of the measured oil to the siphon.
+func checkDrops(s: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    let t = s.tea
+    let first = 16 * t.drip
+    let left = browser.New(env.Float64Array, 4)
+    let last = browser.New(env.Float64Array, 4)
+    let samples = browser.New(env.Uint32Array, 4)
+    var anchor = null
+    for step in 1704..1825 {
+        market.prepareMarket(s, step)
+        let pose = s.pose
+        var volume = 0
+        for i in 0..4 {
+            let p = first + 16 * i
+            if pose[p] > 0 {
+                let ml = m.PI / 6 * pose[p] * pose[p + 5] * pose[p + 10] * 1000000
+                volume += ml
+                let y = pose[p + 13]
+                if left[i] > 0 && ml <= left[i] + 0.000001 && ml > 0.01 && y > 1.178 {
+                    expect(y < last[i], "detached oil did not fall")
+                    samples[i] += 1
+                }
+                last[i] = y
+                left[i] = ml
+            }
+        }
+        expect(m.abs(volume - t.status.beadML) < 0.00001 && volume <= t.status.inFlightML + 0.00001, "detached volume counted twice")
+        if step == 1756 {
+            anchor = pose.slice(first, first + 64)
+        }
+    }
+    expect(samples.every(|n: f64| n >= 8), "missing oil beads")
+    expect(t.status.inFlightML < 0.00001 && t.status.beadML == 0, "beads failed to land")
+    market.prepareMarket(s, 1756)
+    for i in 0..64 {
+        expect(anchor[i] == s.pose[first + i], "different drop after seeking")
+    }
+}
+
+// Check the same staged scene, including the independently animated cup,
+// with no weights or scene assets required. No readback in the live loop.
+// A malformed local transform can take a whole row of scenery out
+// of the indirect pass without a WebGPU validation error.
+func checkAssembly(s: browser.Value) {
+    let finite = browser.Global().Number.isFinite
+    for mesh in s.meshes {
+        expect(mesh.rows.length == 20 * mesh.joints.length && mesh.rows.every(finite), "invalid instance data")
+        expect(mesh.vertices.length % 8 == 0 && mesh.vertices.every(finite), "invalid mesh vertices")
+        expect(mesh.indices.length % 3 == 0 && mesh.indices.every(|i: browser.Value| i * 8 < mesh.vertices.length), "invalid mesh index")
+        if mesh.lod {
+            let far = mesh.lod
+            expect(far.vertices.every(finite) && far.indices.every(|i: browser.Value| i * 8 < far.vertices.length), "invalid distant mesh")
+        }
+    }
+}
+
+// A steering command must never move the centre of curvature or carry
+// the diaphragm through its retaining ring.
+func checkOptics(s: browser.Value) -> f64 {
+    let m = browser.Global().Math
+    let a = s.pose
+    var maxTurn = 0
+    for eye in s.sensors {
+        let p = 16 * eye.head
+        let q = 16 * eye.id
+        var dot = 0
+        var unit = 0
+        var length = 0
+        for k in 0..3 {
+            let anchor = a[p + 12 + k] + eye.x * a[p + k] + eye.y * a[p + 4 + k] + eye.z * a[p + 8 + k]
+            expect(m.abs(a[q + 12 + k] - anchor) < 0.00001, "optical centre detached")
+            dot += a[p + 8 + k] * a[q + 8 + k]
+            unit += a[p + 8 + k] * a[p + 8 + k]
+            length += a[q + 8 + k] * a[q + 8 + k]
+        }
+        expect(m.abs(unit - length) < 0.00001 && dot > 0.993 * unit, "optical stop exceeded")
+        maxTurn = m.max(maxTurn, 1 - dot / unit)
+    }
+    return maxTurn
+}
+
+// Exercise the history at two presentation rates and across seeks.
+// Both streams sample the same physical instant 0.5 seconds in the past.
+func checkVapor(s: browser.Value) {
+    let env = browser.Global()
+    let t = s.tea
+    let v = t.vapor
+    let m = env.Math
+    let start = m.round(120 * t.visits[0].start)
+    let finish = start + 120 * 11
+    expect(s.renderer.overlayReadsDepth && v && s.info.steam == 4, "missing heat sources")
+    for stride in [1, 3] {
+        var i = finish - 120
+        var prior = v.current.slice()
+        while i <= finish {
+            market.prepareMarket(s, i)
+            if i == finish - 60 {
+                prior = v.current.slice()
+            }
+            i += stride
+        }
+        expect(v.data.every(env.Number.isFinite) && v.current[3] > 0.8 && v.current[7] == 0, "cold cup or early funnel vapor")
+        var delta = 0
+        for k in 0..3 {
+            let offset = 4 + 30 * 8 + k
+            let past = v.data[offset] + v.data[0] * (v.data[offset - 8] - v.data[offset])
+            expect(m.abs(past - prior[k]) < 0.00005, "vapor forgot the release point")
+            delta += m.abs(v.current[k] - past)
+        }
+        expect(delta > 0.045, "vapor followed the lifted cup")
+    }
+    market.prepareMarket(s, start + 13 * 120 + 60)
+    expect(t.status.received > 0 && v.current[7] > 0 && v.current[3] > 0, "missing hot intake")
+    market.prepareMarket(s, start + 15 * 120)
+    expect(v.current[3] == 0 && v.current[7] > 0, "reversed heat transfer")
+    market.prepareMarket(s, start + 17 * 120)
+    expect(v.current[3] == 0 && v.current[7] == 0, "vapor emitted after the collar closed")
+    market.prepareMarket(s, start + 6 * 120)
+    for i in 0..52 {
+        expect(v.data[7 + 8 * i] > 0.95 && v.data[11 + 8 * i] == 0, "stale vapor after a seek")
+    }
+}
+
+// Plant a single boot on the real water grid. Repeated exposures and
+// seeks must never add a second impulse or leave an old splash visible.
+func footTick(test: browser.Value, tick: f64, x: f64, height: f64) {
+    let device = test.runoff.device
+    test.pose[188] = x
+    test.pose[189] = height
+    test.frame[66] = tick / 120
+    let enc = device.createCommandEncoder()
+    runoff.encode(test, enc)
+    device.queue.submit([enc.finish()])
+}
+
+func bootSpray(s: browser.Value) {
+    let env = browser.Global()
+    let water = s.runoff
+    let spray = water.spray
+    let stats = water.stats
+    let test = browser.Object.{ pose: browser.New(env.Float32Array, 13 * 16), frame: s.frame.slice(), walkers: 1, stride: s.stride, runoff: water }
+    let base = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0.088, 2, 1]
+    test.pose.set(base, 11 * 16)
+    test.pose.set(base, 12 * 16)
+    let count = stats.spray
+    let first = stats.landings
+    let ticks = stats.ticks
+    footTick(test, 4800, 1, 0.098)
+    expect(!spray.ready && stats.spray == count, "Created a splash at the camera cut")
+    footTick(test, 4801, 1, 0.088)
+    let speed = spray.data[3]
+    expect(spray.ready && speed > 1 && speed <= 1.241, "Missing water displacement at the boot")
+    expect(spray.data[0] == 1 && spray.data[1] == 2 && spray.data[11] == 0, "Splash detached from the left foot")
+    footTick(test, 4801, 1, 0.088)
+    footTick(test, 4805, 1, 0.088)
+    expect(stats.ticks == ticks + 6 && stats.landings == first + 1 && stats.spray == count + 1, "Replayed a landing or skipped the intervening wave steps")
+    footTick(test, 4700, 1, 0.088)
+    expect(!spray.ready && spray.data[3] == 0 && stats.spray == count + 1, "A rewind kept the old splash")
+    footTick(test, 4701, 4, 0.099)
+    footTick(test, 4702, 4, 0.088)
+    expect(!spray.ready && stats.landings == first + 1, "A dry foot disturbed the water grid")
+    footTick(test, 4703, 1, 0.091)
+    footTick(test, 4704, 1, 0.089)
+    expect(spray.ready && spray.data[3] < speed && stats.spray == count + 2, "Approach speed did not change the splash")
+    for i in 1..11 {
+        footTick(test, 4704 + 5 * i, 1, 0.089)
+    }
+    expect(!spray.ready && stats.spray == count + 2 && stats.overflow == 0, "Splash outlived its last droplet")
+    browser.Await(water.device.queue.onSubmittedWorkDone())
+    return stats.spray - count
+}
+
+func checkTea(device: browser.Value, context: browser.Value, canvas: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    let params = browser.New(env.URLSearchParams, "dock&view=9&seed=413")
+    let s = market.setupMarket(device, context, canvas, params, false)
+    browser.Await(market.setupCamera(s, params))
+    let t = s.tea
+    let a = s.pose
+    let cp = 16 * t.first
+    let tray = 16 * (s.stride * t.vendor + 8)
+    let jet = 16 * t.jet
+    let funnel = 16 * t.funnel
+    let seen = browser.New(env.Set)
+    checkAssembly(s)
+    expect(s.sensors.length >= t.visits.length + 1, "missing inspection lenses")
+    for v in t.visits {
+        expect(!seen.has(v.id) && v.id < s.walkers, "expected a distinct visiting courier")
+        seen.add(v.id)
+        let fore = 16 * (v.id * s.stride + 7)
+        let hand = 16 * v.palm
+        var prior = 1
+        for sec in [0, 3.8, 5.7, 7.76, 9.56, 10.17, 10.59, 11.5, 12.35, 12.75, 13.45, 14.11, 14.76, 15.77, 16.22, 17.45, 19.2] {
+            market.prepareMarket(s, m.ceil((sec + v.start) * 120))
+            expect(s.info.tea.id == v.id && a.every(env.Number.isFinite), "unexpected guest or nonfinite pose")
+            let turn = checkOptics(s)
+            if sec == 13.45 {
+                expect(turn > 0.001, "lenses missed the pour")
+            }
+            if sec > 3 && sec < 10 {
+                expect(tea.dialogue(t) >= 0 && t.status.open == 0, "revealed the oil before the conversation ended")
+            }
+            if sec < 10 || sec >= 16.22 {
+                expect(m.abs(a[cp + 12] - a[tray + 12] + 0.344 * a[tray + 4]) < 0.00001 && m.abs(a[cp + 13] - a[tray + 13] - 0.15) < 0.00001 && m.abs(a[cp + 14] - a[tray + 14] + 0.344 * a[tray + 6]) < 0.00001, "cup missed tray")
+            }
+            if sec >= 10.17 && sec <= 16.22 {
+                for k in 0..3 {
+                    let hinge = a[fore + 12 + k] - 0.285 * a[fore + 4 + k]
+                    let wrist = a[hand + 12 + k] - 0.097 * a[hand + k] - 0.075 * a[hand + 4 + k] + 0.047 * a[hand + 8 + k]
+                    expect(m.abs(hinge - wrist) < 0.00001, "wrist detached from arm")
+                    let handle = a[cp + 12 + k] - 0.17 * a[cp + k]
+                    for side in 0..2 {
+                        let jaw = hand + 16 * (1 + side)
+                        let offset = (1 - 2 * side) * 0.0105
+                        let pad = a[jaw + 12 + k] + offset * a[jaw + 8 + k]
+                        let edge = handle + offset * a[cp + 8 + k]
+                        expect(m.abs(pad - edge) < 0.00001, "grip separated from handle")
+                    }
+                }
+            }
+            if sec >= 12.75 && sec <= 14.11 {
+                let mesh = t.fluid
+                let oil = mesh.vertices
+                expect(tea.dialogue(t) < 0 && t.status.open == 1 && t.flowing && t.status.sheet > 0.081, "missing broad pour")
+                expect(oil.every(env.Number.isFinite), "invalid oil mesh")
+                let p = 8 * t.slice
+                let tip = 8 * (t.slice + 28 * 21)
+                let width = m.hypot(oil[p] - oil[p + 80], oil[p + 1] - oil[p + 81], oil[p + 2] - oil[p + 82])
+                expect(m.abs(width - t.status.sheet) < 0.00002, "oil missed the rim chord")
+                for k in 0..3 {
+                    let pool = a[funnel + 12 + k] - 0.014 * a[funnel + 4 + k]
+                    let center = a[jet + 12 + k] + (oil[tip + k] + oil[tip + 80 + k]) * 0.5
+                    expect(m.abs(center - pool) < 0.00002, "stream missed funnel")
+                }
+            }
+            let status = t.status
+            let pump = status.retainedML + status.drainedML - status.received * status.volumeML
+            expect(m.abs(pump) < 0.000001 && status.retainedML >= 0 && status.drainedML >= 0, "siphon ledger diverged")
+            let balance = status.volumeML * (1 - status.cup - status.received) - status.inFlightML
+            expect(m.abs(balance) < 0.00001, "oil volume changed in flight")
+            expect(t.status.cup <= prior, "cup refilled during service")
+            prior = t.status.cup
+        }
+        expect(t.status.cup == 0 && m.abs(t.status.received - 1) < 0.000001 && t.status.open == 0, "incomplete oil transfer")
+        for sec in [30.87, 32.98, 35.67, 38.5] {
+            market.prepareMarket(s, m.round((sec + v.start) * 120))
+            expect(t.height == t.poses[v.id].floor && a.every(env.Number.isFinite), "courier missed the platform")
+        }
+    }
+    checkVapor(s)
+    checkDrops(s)
+    market.prepareMarket(s, 1600)
+    let invalid = t.fluid.vertices.slice()
+    invalid[0] = 0.812
+    let reject = browser.Try(|start: browser.Value| {
+        renderer.updateVertices(s.renderer, t.fluid, invalid)
+        return false
+    }, |error: browser.Value| error.message == "invalid vertex or motion extent exceeded")
+    expect(reject, "out-of-bounds vertex update accepted")
+    market.drawMarket(s)
+    let buf = renderer.vertexBuffer(s.renderer, t.fluid)
+    let cpu = t.fluid.vertices[0]
+    let moved = browser.New(env.Float32Array, [if cpu > 0 {
+        -0.042
+    } else {
+        0.042
+    }
+    ])
+    device.queue.writeBuffer(buf, 0, moved)
+    let shot = browser.Await(renderer.snapshot(s.renderer))
+    expect(shot.streams.size == 2 && shot.lights.length == s.lights.length, "unexpected stream or light count")
+    let b = t.oil.well
+    let basin = shot.streams.get(t.basin)
+    expect(basin && basin.length == 9673 * 8 && b.held > 0 && b.drained > 0, "missing retained oil")
+    var ripple = 0
+    for i in 0..6145 {
+        let p = i * 8
+        let y = basin[p + 1]
+        let nx = basin[p + 3]
+        let ny = basin[p + 4]
+        let nz = basin[p + 5]
+        let norm = nx * nx + ny * ny + nz * nz
+        expect(y >= 0 && y < 0.055 && ny > 0 && m.abs(norm - 1) < 0.00001, "invalid oil free surface")
+        ripple = m.max(ripple, m.abs(y - b.data[1]))
+    }
+    expect(ripple > 0.0015 && ripple < 0.014, "lost the impact wave")
+    var domes = 0
+    for i in 6145..9673 {
+        let p = i * 8
+        let x = basin[p]
+        let z = basin[p + 2]
+        let y = basin[p + 1]
+        let nx = basin[p + 3]
+        let ny = basin[p + 4]
+        let nz = basin[p + 5]
+        expect(m.abs(nx * nx + ny * ny + nz * nz - 1) < 0.00001, "invalid air pocket normal")
+        if (i - 6145) % 49 == 0 && y > 0 {
+            let r = m.hypot(x, z)
+            expect(r > 0.002 && r < b.data[0] && y < 0.055, "air pocket detached")
+            domes += 1
+        }
+    }
+    expect(domes > 0 && domes <= 72, "no air at impact")
+    let stream = shot.streams.get(t.fluid)
+    expect(stream[0] == moved[0] && stream.length == t.fluid.vertices.length && t.fluid.vertices[0] == cpu, "snapshot missed GPU write")
+    device.queue.writeBuffer(buf, 0, invalid)
+    let out = browser.Await(browser.TryAsync(|start: browser.Value| {
+        browser.Await(renderer.snapshot(s.renderer))
+        return false
+    }, |error: browser.Value| error.message == "invalid vertex or motion extent exceeded"))
+    expect(out && stream[0] == moved[0], "invalid GPU deformation accepted")
+    let w = s.story
+    w.mode = "encounter"
+    w.event = "diner"
+    w.finish = 0
+    s.glass = 1.24
+    let eye = s.cam.eye.slice()
+    let lens = s.cam.lens
+    market.prepareMarket(s, 1601)
+    expect(w.mode == "roam" && w.blend >= 0 && m.abs(lens - s.cam.lens) < 0.001, "expired encounter jumped at the lens")
+    for axis in 0..3 {
+        expect(m.abs(eye[axis] - s.cam.eye[axis]) < 0.0001, "expired encounter jumped in space")
+    }
+    market.prepareMarket(s, 1690)
+    expect(w.blend < 0, "return never finished")
+    let splashes = browser.Await(bootSpray(s))
+    renderer.destroyScene3D(s.renderer)
+    return browser.Object.{ count: seen.size, splashes: splashes }
+}
+
+func run() {
+    let env = browser.Global()
+    let adapter = browser.Await(env.navigator.gpu.requestAdapter())
+    let device = browser.Await(adapter.requestDevice())
+    device.pushErrorScope("validation")
+    let canvas = env.document.querySelector("canvas")
+    canvas.width = 256
+    canvas.height = 256
+    let context = canvas.getContext("webgpu")
+    context.configure(browser.Object.{ device: device, format: "bgra8unorm" })
+    let verts = browser.New(env.Float32Array, [-1, -1, 0, 0, 0, 1, 0, 0, 1, -1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 1])
+    let identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+    let rows = browser.New(env.Float32Array, 40)
+    for i in 0..2 {
+        rows.set(identity, 20 * i)
+        rows.set([0, 0, -2, 1, 1, 1, 1, 1], 20 * i + 12)
+    }
+    let mesh = browser.Object.{ vertices: verts, indices: browser.New(env.Uint16Array, [0, 1, 2]), rows: rows, joints: [0, 1], surface: [0, 1, 1, 0] }
+    let config = browser.Object.{ width: 256, height: 256, format: "bgra8unorm", shadowSide: 256, jointCount: 2, meshes: [mesh], layers: 1, textureSide: 1, pixels: browser.New(env.Uint8Array, [255, 120, 40, 255]) }
+    mesh.joints[1] = 2
+    let rejected = browser.Try(|start: browser.Value| {
+        renderer.createScene3D(device, context, config)
+        return false
+    }, |err: browser.Value| err.message == "invalid pose index")
+    expect(rejected, "out-of-range joint accepted")
+    mesh.joints[1] = 1
+    let scene = renderer.createScene3D(device, context, config)
+    let frame = browser.New(env.Float32Array, 68)
+    frame.set(identity)
+    frame.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1.01, -1, 0, 0, -0.101, 0], 16)
+    frame.set(identity, 32)
+    frame[42] = -0.1
+    frame.set([0, 0, 1, 1], 48)
+    frame.set([0.1, 1, 0, 1], 60)
+    let poses = browser.New(env.Float32Array, 32)
+    let lights = browser.New(env.Float32Array, [0, 0, -1.8, 0.6, 1, 1, 1, 0])
+    for i in 0..2 {
+        poses.set(identity)
+        poses.set(identity, 16)
+        poses[12 + (1 - i) * 16] = 20
+        renderer.renderScene3D(scene, frame, poses, lights)
+        browser.Await(inspect(device, scene, i))
+    }
+    renderer.destroyScene3D(scene)
+    renderer.destroyScene3D(scene)
+    browser.Await(detailCheck(device, config, frame, poses))
+    let visits = browser.Await(checkTea(device, context, canvas))
+    let error = browser.Await(device.popErrorScope())
+    if error {
+        browser.Throw(error)
+    }
+    return browser.Object.{ passed: true, samples: 5, depthSamples: 6, snapshots: 4, invalidStreams: 1, lightBanks: 3, lodSwitches: 2, captures: 2, teaVisits: visits.count, splashes: visits.splashes, receiver: checkReturn() }
+}
+
+func main() {
+    let env = browser.Global()
+    env.dockChecks = run().then(|result: browser.Value| {
+        env.fieldResult = result
+        return result
+    }).catch(|error: browser.Value| {
+        env.fieldResult = browser.Object.{ error: env.String(error) }
+        return env.fieldResult
+    })
+}
