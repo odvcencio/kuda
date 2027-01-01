@@ -1696,6 +1696,37 @@ func children() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     return true
 }
 
+// The target address of an ADRP (rd != 31) followed by either ADD or an
+// integer unsigned-offset LDR/STR using the same base register, or 0.
+func pcRelTarget(at: usize) -> usize {
+    let adrp = little(at, 4)
+    let pg = page(at)
+    if pg == 0 {
+        return 0
+    }
+    let rd = adrp & 31
+    if rd == 31 {
+        return 0
+    }
+    let ins = little(at + 4, 4)
+    let rn = (ins >> 5) & 31
+    if rn != rd {
+        return 0
+    }
+    // ADD (immediate, 64-bit, unshifted or shifted by 12).
+    if (ins & 0xffc00000) == 0x91000000 {
+        return pg + ((ins >> 10) & 4095)
+    }
+    // Integer unsigned scaled immediate STR/LDR only (bit 26 == 0, bits [23:22] in {00, 01}).
+    // Excludes SIMD loads/stores, prefetches, and sign-extending loads.
+    if (ins & 0x3f800000) == 0x39000000 {
+        let scale = (ins >> 30) & 3
+        let imm = ((ins >> 10) & 4095) << scale
+        return pg + imm
+    }
+    return 0
+}
+
 // A slice and a reference pass two distinct package addresses across a
 // call. They must follow the image when the loader moves it.
 func mirGlobals() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
@@ -1733,23 +1764,25 @@ func mirGlobals() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo 
             return false
         }
         // The entry loads the start of BSS. Look beyond it for both
-        // ADRP/ADD address pairs, regardless of register assignment.
+        // PC-relative ADRP+ADD or ADRP+LDR/STR address pairs, verifying they
+        // span beyond a single element of `values` (`values[101]` vs `marker`).
         let base = pair(entry)
-        var first: usize
-        var distinct = false
+        var minAddr: usize
+        var maxAddr: usize
         var at = codeStart
         while at + 8 <= codeStart + codeSize {
-            let address = pair(at)
+            let address = pcRelTarget(at)
             if address > base && address < dataAt + dataSize {
-                if first == 0 {
-                    first = address
-                } else if address != first {
-                    distinct = true
+                if minAddr == 0 || address < minAddr {
+                    minAddr = address
+                }
+                if address > maxAddr {
+                    maxAddr = address
                 }
             }
             at += 4
         }
-        if base < dataAt || !distinct {
+        if base < dataAt || minAddr == 0 || maxAddr - minAddr < 512 {
             eprintln("FAIL missing PC-relative package addresses in {}", name)
             return false
         }

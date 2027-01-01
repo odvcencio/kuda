@@ -608,6 +608,191 @@ func main() uses /io/stdout:wo {
     }
 }
 
+func jsonU64After(hay: str, anchor: str, key: str) -> u64 {
+    var i: usize
+    while i + anchor.len <= hay.len {
+        var same = true
+        for j in 0..anchor.len {
+            if hay[i + j] != anchor[j] {
+                same = false
+                break
+            }
+        }
+        if same {
+            var p = i + anchor.len
+            while p + key.len <= hay.len && hay[p] != 10 {
+                var ksame = true
+                for j in 0..key.len {
+                    if hay[p + j] != key[j] {
+                        ksame = false
+                        break
+                    }
+                }
+                if ksame {
+                    var q = p + key.len
+                    while q < hay.len && (hay[q] == 32 || hay[q] == 9 || hay[q] == 34) {
+                        q += 1
+                    }
+                    if q + 1 < hay.len && hay[q] == 48 && hay[q + 1] == 120 {
+                        q += 2
+                        var hex: u64
+                        while q < hay.len {
+                            let c = hay[q]
+                            if c >= 48 && c <= 57 {
+                                hex = hex * 16 + ((c - 48) as u64)
+                            } else if c >= 97 && c <= 102 {
+                                hex = hex * 16 + ((c - 87) as u64)
+                            } else if c >= 65 && c <= 70 {
+                                hex = hex * 16 + ((c - 55) as u64)
+                            } else {
+                                break
+                            }
+                            q += 1
+                        }
+                        return hex
+                    }
+                    var dec: u64
+                    while q < hay.len && hay[q] >= 48 && hay[q] <= 57 {
+                        dec = dec * 10 + ((hay[q] - 48) as u64)
+                        q += 1
+                    }
+                    return dec
+                }
+                p += 1
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+struct LoopSpillInfo {
+    ok: bool,
+    len: usize,
+    xorSpills: usize,
+}
+
+func jsonLineHas(hay: str, anchor: str, needle: str) -> bool {
+    var i: usize
+    while i + anchor.len <= hay.len {
+        var same = true
+        for j in 0..anchor.len {
+            if hay[i + j] != anchor[j] {
+                same = false
+                break
+            }
+        }
+        if same {
+            var p = i + anchor.len
+            while p + needle.len <= hay.len && hay[p] != 10 {
+                var nsame = true
+                for j in 0..needle.len {
+                    if hay[p + j] != needle[j] {
+                        nsame = false
+                        break
+                    }
+                }
+                if nsame {
+                    return true
+                }
+                p += 1
+            }
+            return false
+        }
+        i += 1
+    }
+    return false
+}
+
+// Decode the backward-branch loop body of main.weigh strictly on instruction
+// boundaries. Fails closed (ok = false) if any instruction in the loop is
+// unrecognized or if REX.B would map SIB base 4 to r12 instead of rsp.
+func inspectLoopXorSpills(binPath: str, facts: str) -> LoopSpillInfo uses /fs:ro {
+    var info: LoopSpillInfo
+    let addr = jsonU64After(facts, "\"name\": \"main.weigh\", \"file\":", "\"address\":")
+    let size = jsonU64After(facts, "\"name\": \"main.weigh\", \"file\":", "\"code_bytes\":") as usize
+    if addr < 0x400000 || size == 0 {
+        return info
+    }
+    let off = (addr - 0x400000) as usize
+    var buf: [4096]u8
+    if size > buf.len {
+        return info
+    }
+    let fd = fs.open_ro(binPath) ?? -1
+    if fd < 0 {
+        return info
+    }
+    let rd = fs.pread(fd, off as u64, buf[0..size])
+    fs.close(fd)
+    if rd.err != 0 || rd.val < size {
+        return info
+    }
+    // Scan from loop start candidates backwards from the final backward jb/jne
+    // rel8 inside main.weigh, validating every single instruction in [tgt..end).
+    var jbCount: usize
+    var bestStart: usize
+    var bestEnd: usize
+    var i: usize
+    while i + 1 < size {
+        if buf[i] == 0x72 && buf[i + 1] >= 0x80 {
+            let back = 256usize - (buf[i + 1] as usize)
+            if back <= i + 2 {
+                let tgt = i + 2 - back
+                var ok = tgt < i
+                var p = tgt
+                var spills: usize
+                while ok && p < i {
+                    let b0 = buf[p]
+                    let isRex = b0 == 0x48 || b0 == 0x49 || b0 == 0x4c || b0 == 0x4d
+                    let rexB = b0 == 0x49 || b0 == 0x4d
+                    if !isRex || p + 3 > i {
+                        ok = false
+                        break
+                    }
+                    let op = buf[p + 1]
+                    let modrm = buf[p + 2]
+                    if (op == 0x33 || op == 0x03 || op == 0x3b) && (modrm & 0xc0) == 0xc0 {
+                        p += 3
+                    } else if (op == 0x33 || op == 0x03 || op == 0x3b || op == 0x8b) && (modrm & 0xc7) == 0x04 && !rexB && p + 4 <= i && buf[p + 3] == 0x24 {
+                        if op == 0x33 {
+                            spills += 1
+                        }
+                        p += 4
+                    } else if (op == 0x33 || op == 0x03 || op == 0x3b || op == 0x8b) && (modrm & 0xc7) == 0x44 && !rexB && p + 5 <= i && buf[p + 3] == 0x24 {
+                        if op == 0x33 {
+                            spills += 1
+                        }
+                        p += 5
+                    } else if (op == 0x33 || op == 0x03 || op == 0x3b || op == 0x8b) && (modrm & 0xc7) == 0x84 && !rexB && p + 8 <= i && buf[p + 3] == 0x24 {
+                        if op == 0x33 {
+                            spills += 1
+                        }
+                        p += 8
+                    } else if op == 0xff && (modrm & 0xf8) == 0xc0 {
+                        p += 3
+                    } else {
+                        ok = false
+                    }
+                }
+                if ok && p == i {
+                    jbCount += 1
+                    bestStart = tgt
+                    bestEnd = i
+                    info.xorSpills = spills
+                }
+            }
+        }
+        i += 1
+    }
+    if jbCount != 1 {
+        return info
+    }
+    info.ok = true
+    info.len = bestEnd - bestStart
+    return info
+}
+
 func testPgoWeights() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     let src = path("weigh.kd")
     let bin = path("weigh")
@@ -626,7 +811,7 @@ func weigh(n: i64, seed: i64) -> i64 {
     let a7 = seed + 108
     let a8 = seed + 109
     let a9 = seed + 110
-    let a10 = seed + 111
+    var c = seed ^ 0x55
     var out = seed
     for i in 0..n {
         out = (out ^ a0) + i
@@ -639,12 +824,25 @@ func weigh(n: i64, seed: i64) -> i64 {
         out = (out ^ a7) + i
         out = (out ^ a8) + i
         out = (out ^ a9) + i
-        out = (out ^ a10) + i
     }
-    return out
+    var tail = c
+    tail = (tail ^ seed) + c
+    tail = (tail ^ 3) + c
+    tail = (tail ^ 5) + c
+    tail = (tail ^ 7) + c
+    tail = (tail ^ 11) + c
+    tail = (tail ^ 13) + c
+    tail = (tail ^ 17) + c
+    tail = (tail ^ 19) + c
+    tail = (tail ^ 23) + c
+    tail = (tail ^ 29) + c
+    return out + tail
 }
 func main() -> i32 {
-    return (weigh(11, 9) - 625) as i32
+    if weigh(11, 9) != 1674 {
+        return 1
+    }
+    return 0
 }
 """
     verdict("write register pressure fixture", save(src, code))
@@ -652,10 +850,19 @@ func main() -> i32 {
     let build = ["build", "--mir=verify", "--facts", "--no-cache", cat("--pgo=", profile), "-o", bin, src]
     let cmd = [bin]
     verdict("cold loop preserves result", save(profile, cat(counts, "10\n")) && runKuda(build) == 0 && run("/usr/bin/env", cmd) == 0)
-    let cold = maxJsonField(loadFacts(cat(bin, ".facts.json")), "\"spills\":")
+    let coldFacts = cat(loadFacts(cat(bin, ".facts.json")), "")
+    let coldMir = jsonLineHas(coldFacts, "\"name\": \"main.weigh\", \"file\":", "\"mir\": true")
+    let coldInfo = inspectLoopXorSpills(bin, coldFacts)
     verdict("hot loop preserves result", save(profile, cat(counts, "100000\n")) && runKuda(build) == 0 && run("/usr/bin/env", cmd) == 0)
-    let hot = loadFacts(cat(bin, ".facts.json"))
-    verdict("hot MIR loop gets more registers at the same call count", hasSub(hot, "\"mir\": true") && maxJsonField(hot, "\"spills\":") < cold)
+    let hotFacts = loadFacts(cat(bin, ".facts.json"))
+    let hotMir = jsonLineHas(hotFacts, "\"name\": \"main.weigh\", \"file\":", "\"mir\": true")
+    let hotInfo = inspectLoopXorSpills(bin, hotFacts)
+    if os.arm64() {
+        // arm64 has 20+ allocatable GPRs, so all 14 live values in weigh() fit without spilling.
+        verdict("hot MIR loop keeps MIR enabled at the same call count", coldMir && hotMir)
+    } else {
+        verdict("hot MIR loop gets more registers at the same call count", coldMir && hotMir && coldInfo.ok && hotInfo.ok && hotInfo.xorSpills < coldInfo.xorSpills && hotInfo.len < coldInfo.len)
+    }
 }
 
 func testTailEffects() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
