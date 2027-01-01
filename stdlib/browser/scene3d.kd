@@ -849,6 +849,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
         if s.openPBR {
             reflected.push(buf(22, s.openPBR))
         }
+        if s.decals {
+            reflected.push(entry(36, s.decalMap))
+        }
         s.mirror.group = bind(s, s.mirror.pipe, reflected)
         s.mirror.image = texture(s, dims, reflectedFormat, t.RENDER_ATTACHMENT + t.TEXTURE_BINDING).createView()
         s.mirror.depth = texture(s, dims, "depth24plus", t.RENDER_ATTACHMENT).createView()
@@ -869,6 +872,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
         if s.energy {
             base.push(entry(29, s.energy), entry(30, d.createSampler(browser.Object.{ minFilter: "linear", magFilter: "linear" })))
         }
+    }
+    if s.decals {
+        base.push(entry(36, s.decalMap))
     }
     if s.probe {
         probePipelines(s, lit, streams, base, depth)
@@ -1172,7 +1178,11 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
     }
     var grain = null
     if (config.grains ?? null) != null {
-        grain = grainLayers(config, device)
+        grain = tileLayers(config, device, false)
+    }
+    var decals = null
+    if (config.decals ?? null) != null {
+        decals = tileLayers(config, device, true)
     }
     var packed = null
     if (config.openPBR ?? null) != null {
@@ -1226,12 +1236,20 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
     s.shadow = texture(s, [config.shadowSide, config.shadowSide], "depth24plus", t.RENDER_ATTACHMENT + t.TEXTURE_BINDING).createView()
     let dims = [side, side, config.layers]
     browser.Try(|start: browser.Value| {
-        let atlas = textureArray(s, dims, "rgba8unorm-srgb", config.pixels)
+        let atlas = textureArray(s, dims, "rgba8unorm-srgb", config.pixels, false)
+        if decals {
+            let pixels = textureArray(s, [decals.side, decals.side, decals.maps.length], "rgba8unorm-srgb", decals.maps, true)
+            s.decalMap = pixels.createView(browser.Object.{ dimension: "2d-array" })
+            s.decals = decals.entries
+            if decals.finishes.length > 0 {
+                s.decalFinish = decals.finishes
+            }
+        }
         if s.pbr {
-            let normal = textureArray(s, dims, "rgba8unorm", config.materials)
+            let normal = textureArray(s, dims, "rgba8unorm", config.materials, false)
             s.materials = normal.createView(browser.Object.{ dimension: "2d-array" })
             if grain {
-                let tiles = textureArray(s, [grain.side, grain.side, grain.maps.length], "rgba8unorm", grain.maps)
+                let tiles = textureArray(s, [grain.side, grain.side, grain.maps.length], "rgba8unorm", grain.maps, false)
                 s.grainMap = tiles.createView(browser.Object.{ dimension: "2d-array" })
                 s.grains = grain.entries
             }
@@ -1995,38 +2013,65 @@ func detailLayers(config: browser.Value) -> browser.Value {
     return entries
 }
 
-// Grain has its own resolution. Only the layers that use a grain map
-// need a high-density texture. Repeated uses of one tile share its mips.
-func grainLayers(config: browser.Value, device: browser.Value) -> browser.Value {
+// Sparse high-resolution maps share one array per encoding. The color
+// and grain arrays may each have a different side from the base atlas.
+// Reusing a typed array shares its texture slice and mip chain.
+func tileLayers(config: browser.Value, device: browser.Value, decals: bool) -> browser.Value {
     let env = browser.Global()
-    let items = config.grains
-    require(env.Array.isArray(items) && items.length <= config.layers, "expected an array of grain maps")
+    let items = if decals {
+        config.decals
+    } else {
+        config.grains
+    }
+    let name = if decals {
+        "decal"
+    } else {
+        "grain map"
+    }
+    require(env.Array.isArray(items) && items.length <= config.layers, "expected an array of " + name + "s")
     if items.length == 0 {
         return null
     }
-    require(config.materials, "grain maps need a material atlas")
+    require(decals || config.materials, "grain maps need a material atlas")
     let seen = browser.New(env.Set)
     let ids = browser.New(env.Map)
     let maps = []
     let entries = []
+    let finishes = []
     var side = 0
     for item in items {
-        require(item && browser.Type(item) == "object", "expected grain map settings")
+        require(item && browser.Type(item) == "object", "expected " + name + " settings")
         let layer = item.layer
-        require(env.Number.isInteger(layer) && layer >= 0 && layer < config.layers && !seen.has(layer), "expected one grain map per base layer")
+        require(env.Number.isInteger(layer) && layer >= 0 && layer < config.layers && !seen.has(layer), "expected one " + name + " per base layer")
         seen.add(layer)
-        let src = item.surface
-        require(env.ArrayBuffer.isView(src) && (src.constructor == env.Uint8Array || src.constructor == env.Uint8ClampedArray), "expected a linear RGBA8 grain map")
+        let src = if decals {
+            item.pixels
+        } else {
+            item.surface
+        }
+        require(env.ArrayBuffer.isView(src) && (src.constructor == env.Uint8Array || src.constructor == env.Uint8ClampedArray), "expected RGBA8 " + name + " data")
         if side == 0 {
             side = env.Math.sqrt(src.byteLength / 4)
-            require(env.Number.isInteger(side) && side > 0 && side <= device.limits.maxTextureDimension2D, "invalid grain map dimensions")
+            require(env.Number.isInteger(side) && side > 0 && side <= device.limits.maxTextureDimension2D, "invalid " + name + " dimensions")
         }
-        require(src.byteLength == 4 * side * side, "grain maps must have the same square dimensions")
+        require(src.byteLength == 4 * side * side, name + "s must have the same square dimensions")
         let scale = item.repeat ?? [1, 1]
-        require(scale && scale.length == 2, "expected two grain repeat values")
+        require(scale && scale.length == 2, "expected two " + name + " repeat values")
         let x = setting(scale[0], 0.001, 65536)
         let y = setting(scale[1], 0.001, 65536)
         let strength = setting(item.strength ?? 1, 0, 1)
+        if decals && ((item.roughness ?? null) != null || (item.metallic ?? null) != null) {
+            require(config.materials, "decal finishes need a material atlas")
+            let rough = setting(item.roughness ?? 0, 0, 1)
+            let metal = setting(item.metallic ?? 0, 0, 1)
+            if strength > 0 {
+                // Each channel is independently optional. Zero is a
+                // requested finish, never the sentinel for "inherit".
+                let setRough = env.Number((item.roughness ?? null) != null)
+                let setMetal = env.Number((item.metallic ?? null) != null)
+                finishes.push([layer, rough, metal, setRough, setMetal])
+            }
+        }
         if strength > 0 {
             if !ids.has(src) {
                 ids.set(src, maps.length)
@@ -2038,7 +2083,7 @@ func grainLayers(config: browser.Value, device: browser.Value) -> browser.Value 
     if entries.length == 0 {
         return null
     }
-    return browser.Object.{ side: side, maps: maps, entries: entries }
+    return browser.Object.{ side: side, maps: maps, entries: entries, finishes: finishes }
 }
 
 func layerSwitch(name: str, layers: browser.Value) -> str {
@@ -2048,6 +2093,26 @@ func layerSwitch(name: str, layers: browser.Value) -> str {
         code += "        case " + env.String(p[0]) + "u: \x7b return vec4f(" + p.slice(1).join(",") + "); }\n"
     }
     code += "        default: \x7b return vec4f(0); }\n    }\n}\n"
+    return code
+}
+
+// Screen derivatives must be taken before branching on a layer. The
+// color was premultiplied in linear light before making the mip chain.
+func decalShader(s: browser.Value) -> str {
+    var code = layerSwitch("decalParams", s.decals)
+    code += "@group(0) @binding(36) var decals:texture_2d_array<f32>;\n"
+    code += "fn decalSample(v:Varying) -> vec4f \x7b\n"
+    code += "    let p=decalParams(u32(v.mat.x));\n"
+    code += "    let dx=dpdx(v.uv); let dy=dpdy(v.uv);\n"
+    code += "    if p.w==0. \x7b return vec4f(0.); }\n"
+    code += "    return p.w*textureSampleGrad(decals,repeatUV,v.uv*p.xy,i32(p.z),dx*p.xy,dy*p.xy);\n}\n"
+    code += "fn decalColor(base:vec3f,ink:vec4f) -> vec3f \x7b return base*(1.-ink.a)+min(ink.rgb,vec3f(ink.a)); }\n"
+    if s.decalFinish {
+        code += layerSwitch("decalSurface", s.decalFinish)
+        code += "fn decalFinish(v:Varying,base:vec2f,alpha:f32) -> vec2f \x7b\n"
+        code += "    let p=decalSurface(u32(v.mat.x));\n"
+        code += "    return mix(base,p.xy,alpha*p.zw);\n}\n"
+    }
     return code
 }
 
@@ -2165,6 +2230,9 @@ func lighting(s: browser.Value) -> str {
     if s.grains {
         code += grainShader(s.grains)
     }
+    if s.decals {
+        code += decalShader(s)
+    }
     if s.panels {
         code += panelLighting(layers)
     }
@@ -2198,8 +2266,11 @@ func lighting(s: browser.Value) -> str {
     } else {
         code += "    let texel = colorMap;\n"
     }
+    if s.decals {
+        code += "    let ink = decalSample(v);\n"
+    }
     if !layers {
-        code += "    let albedo = texel.rgb * v.tint.rgb;\n"
+        code += "    let albedo = " + basePigment(s, "texel.rgb * v.tint.rgb") + ";\n"
     }
     if pbr {
         if s.details {
@@ -2223,10 +2294,22 @@ func lighting(s: browser.Value) -> str {
                 code += "    p.surface.w *= grain.weight; p.ior.w *= grain.weight;\n"
             }
             code += "    if basicPBR \x7b p.surface.z = 0.; p.fuzz.w = 0.; p.optical.x = 0.; }\n"
-            code += "    let albedo = saturate(p.base.xyz*v.tint.rgb);\n"
+            code += "    let albedo = " + basePigment(s, "saturate(p.base.xyz*v.tint.rgb)") + ";\n"
             code += "    p.base = vec4f(albedo,p.base.w);\n"
-            code += "    let roughness = p.surface.x*(1.-0.48*saturate(v.tint.w));\n"
+            if s.decalFinish {
+                code += "    let finish = decalFinish(v,vec2f(p.surface.x*(1.-0.48*saturate(v.tint.w)),p.surface.y),ink.a);\n"
+                code += "    let roughness = finish.x; p.surface.y = finish.y;\n"
+            } else {
+                code += "    let roughness = p.surface.x*(1.-0.48*saturate(v.tint.w));\n"
+            }
             code += "    p.surface.x = roughness;\n"
+        } else if s.decalFinish {
+            code += "    let finish = decalFinish(v,vec2f(sample.b*(1.-0.48*saturate(v.tint.w)),sample.a),ink.a);\n"
+            if s.lightFilter {
+                code += "    let roughness = finish.x;\n"
+            } else {
+                code += "    let roughness = clamp(finish.x,0.055,1.0);\n"
+            }
         } else if s.lightFilter {
             code += "    let roughness = sample.b*(1.-0.48*saturate(v.tint.w));\n"
         } else {
@@ -2276,7 +2359,12 @@ func lighting(s: browser.Value) -> str {
                 code += "        bsdf.diffuse = mix(bsdf.diffuse,p.fuzz.xyz,fiber); bsdf.f0 *= 1.-fiber;\n    }\n"
             }
         } else {
-            code += "    let bsdf = makeBrdf(n,view,albedo,roughness,sample.a);\n"
+            let metal = if s.decalFinish {
+                "finish.y"
+            } else {
+                "sample.a"
+            }
+            code += "    let bsdf = makeBrdf(n,view,albedo,roughness," + metal + ");\n"
             if s.panels {
                 code += "    let axis = select(vec3f(0,0,1),vec3f(0,1,0),abs(n.z)>0.9);\n"
                 code += "    let t = unit3(cross(axis,n));\n"
@@ -2725,6 +2813,13 @@ func waterShader() -> str {
     return code
 }
 
+func basePigment(s: browser.Value, source: str) -> str {
+    if s.decals {
+        return "decalColor(" + source + ",ink)"
+    }
+    return source
+}
+
 // Secondary views see the same base color and emissive layers. Keep
 // reflections nonrecursive even when a probe looks into a mirror.
 func secondaryColor(s: browser.Value, eye: str) -> str {
@@ -2732,12 +2827,16 @@ func secondaryColor(s: browser.Value, eye: str) -> str {
     if s.interiors {
         sample = "facade(v," + eye + ")"
     }
-    if !s.openPBR {
-        return "    let albedo = " + sample + ".rgb*v.tint.rgb;\n    let glow = albedo*v.mat.y;\n"
+    var code = ""
+    if s.decals {
+        code += "    let ink = decalSample(v);\n"
     }
-    var code = "    let texel = " + sample + ";\n"
+    if !s.openPBR {
+        return code + "    let albedo = " + basePigment(s, sample + ".rgb*v.tint.rgb") + ";\n    let glow = albedo*v.mat.y;\n"
+    }
+    code += "    let texel = " + sample + ";\n"
     code += "    let p = opMaterial(u32(v.mat.x),texel.rgb,1.,0.);\n"
-    code += "    let base = saturate(p.base.xyz*v.tint.rgb);\n"
+    code += "    let base = " + basePigment(s, "saturate(p.base.xyz*v.tint.rgb)") + ";\n"
     code += "    let albedo = base*p.base.w;\n"
     code += "    let glow = base*v.mat.y+p.emission.xyz*p.emission.w;\n"
     return code
@@ -3230,7 +3329,45 @@ func mipView(atlas: browser.Value, layer: f64, level: f64) -> browser.Value {
     return atlas.createView(browser.Object.{ dimension: "2d", baseMipLevel: level, mipLevelCount: 1, baseArrayLayer: layer, arrayLayerCount: 1 })
 }
 
-func textureArray(s: browser.Value, size: browser.Value, format: str, pixels: browser.Value) -> browser.Value {
+// Decode sRGB, scale by linear coverage, then encode for the sRGB atlas.
+// One table covers every input byte pair. Reuse a single staging tile
+// so transparent texels never contribute their hidden RGB to a mip.
+func decalLookup() -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let table = browser.New(env.Uint8Array, 65536)
+    for color in 0..256 {
+        let x = color / 255
+        let channel = if x <= 0.04045 {
+            x / 12.92
+        } else {
+            m.pow((x + 0.055) / 1.055, 2.4)
+        }
+        for alpha in 1..256 {
+            let y = channel * alpha / 255
+            let scaled = if y <= 0.0031308 {
+                12.92 * y
+            } else {
+                1.055 * m.pow(y, 1 / 2.4) - 0.055
+            }
+            table[alpha * 256 + color] = m.round(scaled * 255)
+        }
+    }
+    return table
+}
+
+func decalUpload(target: browser.Value, src: browser.Value, table: browser.Value) {
+    for i in 0..(src.length / 4) {
+        let k = i * 4
+        let base = src[k + 3] * 256
+        target[k] = table[base + src[k]]
+        target[k + 1] = table[base + src[k + 1]]
+        target[k + 2] = table[base + src[k + 2]]
+        target[k + 3] = src[k + 3]
+    }
+}
+
+func textureArray(s: browser.Value, size: browser.Value, format: str, pixels: browser.Value, decals: bool) -> browser.Value {
     let d = s.device
     let env = browser.Global()
     let t = env.GPUTextureUsage
@@ -3242,7 +3379,14 @@ func textureArray(s: browser.Value, size: browser.Value, format: str, pixels: br
     let atlas = d.createTexture(browser.Object.{ size: size, format: format, mipLevelCount: count, usage: t.TEXTURE_BINDING + t.COPY_DST + t.RENDER_ATTACHMENT })
     s.owned.push(atlas)
     let layout = browser.Object.{ bytesPerRow: 4 * side, rowsPerImage: side }
-    if env.Array.isArray(pixels) {
+    if decals {
+        let table = decalLookup()
+        let tmp = browser.New(env.Uint8Array, side * side * 4)
+        for i in 0..size[2] {
+            decalUpload(tmp, pixels[i], table)
+            d.queue.writeTexture(browser.Object.{ texture: atlas, origin: [0, 0, i] }, tmp, layout, [side, side, 1])
+        }
+    } else if env.Array.isArray(pixels) {
         // Upload independent source tiles without a second full CPU copy.
         for i in 0..size[2] {
             d.queue.writeTexture(browser.Object.{ texture: atlas, origin: [0, 0, i] }, pixels[i], layout, [side, side, 1])
@@ -4342,6 +4486,9 @@ func probePipelines(s: browser.Value, module: browser.Value, streams: browser.Va
         }
         if s.openPBR {
             inputs.push(buf(22, s.openPBR))
+        }
+        if s.decals {
+            inputs.push(entry(36, s.decalMap))
         }
         let group = bind(s, p.render, inputs)
         let item = browser.Object.{ view: mipView(p.texture, face, 0), group: group, levels: [] }
