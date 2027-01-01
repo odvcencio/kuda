@@ -213,6 +213,8 @@ extern "windows" func CreateFileW(path: usize, access: usize, share: usize, sa: 
 
 extern "windows" func CloseHandle(handle: usize) -> usize;
 
+extern "windows" func DeviceIoControl(handle: usize, code: usize, inBuf: usize, inSize: usize, outBuf: usize, outSize: usize, returned: usize, overlapped: usize) -> usize;
+
 extern "windows" func GetFileSizeEx(file: usize, out: usize) -> usize;
 
 extern "windows" func GetFileAttributesW(path: usize) -> usize;
@@ -835,6 +837,163 @@ func sys_5(n: usize, fd: usize, stat: usize, c: usize, d: usize, e: usize, f: us
         }
     }
     return 0
+}
+
+func winU16LE(data: []u8, off: usize) -> u32 {
+    return (data[off] as u32) | ((data[off + 1] as u32) << 8)
+}
+
+func winU32LE(data: []u8, off: usize) -> u32 {
+    return (data[off] as u32) | ((data[off + 1] as u32) << 8) | ((data[off + 2] as u32) << 16) | ((data[off + 3] as u32) << 24)
+}
+
+func winAsciiAlpha(c: u32) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+// readlink(2) via Win32 reparse-point inspection.
+// Returns -EINVAL (-22) for non-reparse existing paths, -ENOENT (-2) for
+// missing paths, -ERANGE (-34) if the UTF-8 target does not fit in buf,
+// -EOPNOTSUPP (-95) for unsupported reparse tags, and -EIO (-5) for malformed
+// reparse data or invalid UTF-16 so fail-closed callers never treat a bad or
+// unrecognized reparse point as a regular file.
+func sys_89(n: usize, path: usize, buf: usize, size: usize, d: usize, e: usize, f: usize) -> i64 {
+    if path == 0 || buf == 0 || size == 0 {
+        return -22
+    }
+    var pathLen: usize
+    while pathLen < 4096 && readByte(path + pathLen) != 0 {
+        pathLen += 1
+    }
+    if pathLen == 0 {
+        return -22
+    }
+    if pathLen == 4096 {
+        return -36
+    }
+    var wide: [4096]u16
+    let widePtr = (&wide[0]) as usize
+    // MB_ERR_INVALID_CHARS (8) rejects malformed UTF-8 input paths.
+    let wn = MultiByteToWideChar(65001, 8, path, pathLen, widePtr, wide.len - 1) & 0xffffffff
+    if wn == 0 || wn >= wide.len {
+        return -22
+    }
+    for i in 0..wn {
+        if wide[i] == 47 {
+            wide[i] = 92
+        }
+    }
+    wide[wn] = 0
+    if wn > 259 && !(wide[0] == 92 && wide[1] == 92 && (wide[2] == 63 || wide[2] == 46) && wide[3] == 92) {
+        return -36
+    }
+    let attr = GetFileAttributesW(widePtr) as u32
+    if attr == 0xffffffff {
+        return 0 - (winError() as i64)
+    }
+    // FILE_ATTRIBUTE_REPARSE_POINT (0x0400)
+    if (attr & 0x0400) == 0 {
+        return -22
+    }
+    // access=0 (FSCTL_GET_REPARSE_POINT uses FILE_ANY_ACCESS), SHARE_ALL (7),
+    // OPEN_EXISTING (3), FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT (0x02200000).
+    let handle = CreateFileW(widePtr, 0, 7, 0, 3, 0x02200000, 0)
+    if handle == 0xffffffffffffffff {
+        return 0 - (winError() as i64)
+    }
+    defer CloseHandle(handle)
+    // MAXIMUM_REPARSE_DATA_BUFFER_SIZE = 16384
+    var rbuf: [16384]u8
+    var returned: u32
+    // FSCTL_GET_REPARSE_POINT = 0x000900a8
+    let ok = DeviceIoControl(handle, 0x000900a8, 0, 0, (&rbuf[0]) as usize, rbuf.len, (&returned) as usize, 0)
+    if (ok as u32) == 0 {
+        let code = GetLastError() as u32
+        if code == 4390 {
+            // ERROR_NOT_A_REPARSE_POINT (race between GetFileAttributesW and CreateFileW)
+            return -22
+        }
+        if code == 234 || code == 122 {
+            // ERROR_MORE_DATA / ERROR_INSUFFICIENT_BUFFER
+            return -34
+        }
+        return 0 - (winErr(code) as i64)
+    }
+    let gotBytes = returned as usize
+    if gotBytes < 8 || gotBytes > rbuf.len {
+        return -5
+    }
+    let tag = winU32LE(rbuf[..], 0)
+    let dataLen = winU16LE(rbuf[..], 4) as usize
+    if dataLen > gotBytes - 8 {
+        return -5
+    }
+    let payloadEnd = 8 + dataLen
+    var pathOff: usize
+    var isRelative = false
+    if tag == 0xa000000cu32 {
+        // IO_REPARSE_TAG_SYMLINK: header fields occupy bytes 8..20.
+        if dataLen < 12 {
+            return -5
+        }
+        isRelative = (winU32LE(rbuf[..], 16) & 1u32) != 0
+        pathOff = 20
+    } else if tag == 0xa0000003u32 {
+        // IO_REPARSE_TAG_MOUNT_POINT: header fields occupy bytes 8..16.
+        if dataLen < 8 {
+            return -5
+        }
+        pathOff = 16
+    } else {
+        // Unknown reparse point: fail closed instead of returning EINVAL.
+        return -95
+    }
+    let avail = payloadEnd - pathOff
+    let subOff = winU16LE(rbuf[..], 8) as usize
+    let subLen = winU16LE(rbuf[..], 10) as usize
+    let printOff = winU16LE(rbuf[..], 12) as usize
+    let printLen = winU16LE(rbuf[..], 14) as usize
+    if subLen == 0 || (subOff & 1) != 0 || (subLen & 1) != 0 || subOff > avail || subLen > avail - subOff {
+        return -5
+    }
+    if printLen > 0 && ((printOff & 1) != 0 || (printLen & 1) != 0 || printOff > avail || printLen > avail - printOff) {
+        return -5
+    }
+    var subStart = pathOff + subOff
+    var units = subLen / 2
+    for u in 0..units {
+        if winU16LE(rbuf[..], subStart + u * 2) == 0 {
+            return -5
+        }
+    }
+    // Strip the \??\ NT object prefix on absolute drive and UNC paths only.
+    if !isRelative && units >= 4 && winU16LE(rbuf[..], subStart) == 92 && winU16LE(rbuf[..], subStart + 2) == 63 && winU16LE(rbuf[..], subStart + 4) == 63 && winU16LE(rbuf[..], subStart + 6) == 92 {
+        if units >= 6 && winAsciiAlpha(winU16LE(rbuf[..], subStart + 8)) && winU16LE(rbuf[..], subStart + 10) == 58 && (units == 6 || winU16LE(rbuf[..], subStart + 12) == 92) {
+            subStart += 8
+            units -= 4
+        } else if units >= 8 && (winU16LE(rbuf[..], subStart + 8) == 85 || winU16LE(rbuf[..], subStart + 8) == 117) && (winU16LE(rbuf[..], subStart + 10) == 78 || winU16LE(rbuf[..], subStart + 10) == 110) && (winU16LE(rbuf[..], subStart + 12) == 67 || winU16LE(rbuf[..], subStart + 12) == 99) && winU16LE(rbuf[..], subStart + 14) == 92 {
+            // Rewrite \??\UNC\server\share -> \\server\share in our local buffer.
+            subStart += 12
+            units -= 6
+            rbuf[subStart] = 92
+            rbuf[subStart + 1] = 0
+        }
+    }
+    // WC_ERR_INVALID_CHARS (0x80) rejects unpaired UTF-16 surrogates.
+    let wideSrc = (&rbuf[subStart]) as usize
+    let needed = WideCharToMultiByte(65001, 0x80, wideSrc, units, 0, 0, 0, 0) & 0xffffffff
+    if needed == 0 {
+        return -5
+    }
+    if needed > size {
+        return -34
+    }
+    // Pass needed (<= 24576) rather than size so cbMultiByte never wraps negative.
+    let written = WideCharToMultiByte(65001, 0x80, wideSrc, units, buf, needed, 0, 0) & 0xffffffff
+    if written == 0 || written != needed {
+        return -5
+    }
+    return written as i64
 }
 
 // Child processes. Windows has no fork, so proc.run, proc.spawn and proc.exec

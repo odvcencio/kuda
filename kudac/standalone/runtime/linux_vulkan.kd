@@ -7,10 +7,114 @@ const (
     VK_LOCAL_ERROR_DEVICE_LOST: i32 = -4
     VK_LOCAL_ACCESS_HOST_READ_BIT: u32 = 0x00002000
     VK_LOCAL_PIPELINE_STAGE_HOST_BIT: u32 = 0x00004000
+    VK_LOCAL_BUFFER_USAGE_UNIFORM_BUFFER_BIT: u32 = 0x00000010
+    VK_LOCAL_DESCRIPTOR_TYPE_UNIFORM_BUFFER: u32 = 6
+    VK_LOCAL_PROP_OFF_MAX_UNIFORM_BUFFER_RANGE: usize = 320
     VK_LOCAL_PROP_OFF_MAX_STORAGE_BUFFER_RANGE: usize = 324
+    VK_LOCAL_PROP_OFF_MAX_BOUND_DESCRIPTOR_SETS: usize = 360
+    VK_LOCAL_PROP_OFF_MAX_PER_STAGE_UNIFORM_BUFFERS: usize = 368
     VK_LOCAL_PROP_OFF_MAX_PER_STAGE_STORAGE_BUFFERS: usize = 372
     VK_LOCAL_PROP_OFF_MAX_COMPUTE_WORK_GROUP_COUNT_X: usize = 516
+    VK_LOCAL_MAX_UNIFORM_BYTES: usize = 65536
 )
+
+func vkEntryMatches(spv: []u8, startByte: usize, endByte: usize, entry: str) -> bool {
+    let eb = entry.bytes()
+    if startByte + eb.len >= endByte {
+        return false
+    }
+    for i in 0..eb.len {
+        if spv[startByte + i] != eb[i] {
+            return false
+        }
+    }
+    return spv[startByte + eb.len] == 0
+}
+
+// Validate portable DescriptorSet 0 layout and optional Uniform params binding
+// at slot S (= storageCount) to match emit_kernel.kd's SPIR-V ABI.
+// Returns 0 when valid, 1 on descriptor/ABI mismatch, 4 on malformed SPIR-V.
+func vkCheckSpirvDescriptors(spv: []u8, entry: str, storageCount: usize, hasParams: bool) -> i32 {
+    let words = spv.len / 4
+    var entryFnId: u32
+    var uniIds: [32]u32
+    var uniBindings: [32]u32
+    var uniHasBinding: [32]bool
+    var uniCount: usize
+    var uniOverflow = false
+    var pos: usize = 5
+    while pos < words {
+        let inst = vkGetU32(spv, pos * 4)
+        let wc = (inst >> 16) as usize
+        let op = inst & 0xffffu32
+        if wc == 0 || pos + wc > words {
+            return 4
+        }
+        if op == 15u32 && wc >= 4 && vkGetU32(spv, (pos + 1) * 4) == 5u32 {
+            // OpEntryPoint GLCompute %fn "name" ...
+            if vkEntryMatches(spv, (pos + 3) * 4, (pos + wc) * 4, entry) {
+                entryFnId = vkGetU32(spv, (pos + 2) * 4)
+            }
+        } else if op == 71u32 && wc >= 4 && vkGetU32(spv, (pos + 2) * 4) == 34u32 {
+            // OpDecorate %var DescriptorSet N — portable ABI allows only set 0.
+            if vkGetU32(spv, (pos + 3) * 4) != 0u32 {
+                return 1
+            }
+        } else if op == 59u32 && wc >= 4 && vkGetU32(spv, (pos + 3) * 4) == 2u32 {
+            // OpVariable %ptr %id Uniform
+            if uniCount < uniIds.len {
+                uniIds[uniCount] = vkGetU32(spv, (pos + 2) * 4)
+                uniCount += 1
+            } else {
+                uniOverflow = true
+            }
+        }
+        pos += wc
+    }
+    if uniOverflow {
+        return 1
+    }
+    if hasParams && uniCount == 0 {
+        return 1
+    }
+    if uniCount == 0 {
+        return 0
+    }
+    // Pass 2: collect Binding decorations for Uniform variables and check
+    // references inside the target entry-point function body.
+    var curFn: u32
+    pos = 5
+    while pos < words {
+        let inst = vkGetU32(spv, pos * 4)
+        let wc = (inst >> 16) as usize
+        let op = inst & 0xffffu32
+        if op == 71u32 && wc >= 4 && vkGetU32(spv, (pos + 2) * 4) == 33u32 {
+            let tid = vkGetU32(spv, (pos + 1) * 4)
+            let bind = vkGetU32(spv, (pos + 3) * 4)
+            for i in 0..uniCount {
+                if uniIds[i] == tid {
+                    uniBindings[i] = bind
+                    uniHasBinding[i] = true
+                }
+            }
+        } else if op == 54u32 && wc >= 3 {
+            curFn = vkGetU32(spv, (pos + 2) * 4)
+        } else if op == 56u32 {
+            curFn = 0
+        } else if entryFnId != 0 && curFn == entryFnId && (op == 61u32 || op == 62u32 || op == 65u32 || op == 66u32) && wc >= 4 {
+            let ptrId = vkGetU32(spv, (pos + 3) * 4)
+            for i in 0..uniCount {
+                if uniIds[i] == ptrId {
+                    if !hasParams || !uniHasBinding[i] || uniBindings[i] != (storageCount as u32) {
+                        return 1
+                    }
+                }
+            }
+        }
+        pos += wc
+    }
+    return 0
+}
 
 func vkShapeValid(bytes: usize, stride: usize) -> bool {
     if stride != 4 && stride != 8 && stride != 16 && stride != 48 && stride != 64 {
@@ -167,19 +271,12 @@ func vkDestroyBuffers(procs: &VkProcs, device: usize, buffers: []usize, memories
     }
 }
 
-func vkCreateStorageBuffer(procs: &VkProcs, device: usize, memProps: []u8, src: []u8, size: usize, present: bool, readback: bool, outBuf: &mut usize, outMem: &mut usize, outMap: &mut usize) -> bool {
+func vkCreateBufferWithUsage(procs: &VkProcs, device: usize, memProps: []u8, src: []u8, size: usize, usage: u32, deviceLocal: bool, readback: bool, outBuf: &mut usize, outMem: &mut usize, outMap: &mut usize) -> bool {
     var bci: [56]u8
     vkZero(bci[..])
     vkPutU32(bci[..], 0, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
     vkPutU64(bci[..], 24, size as u64)
-    vkPutU32(bci[..], 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | (if present {
-        1u32
-    } else if readback {
-        VK_BUFFER_USAGE_TRANSFER_DST_BIT
-    } else {
-        0u32
-    }
-    ))
+    vkPutU32(bci[..], 32, usage)
     vkPutU32(bci[..], 36, VK_SHARING_MODE_EXCLUSIVE)
     var handle: [8]u8
     vkZero(handle[..])
@@ -194,7 +291,7 @@ func vkCreateStorageBuffer(procs: &VkProcs, device: usize, memProps: []u8, src: 
     vkCall3(procs.getBufferMemoryRequirements, device, buf, (&req[0]) as usize)
     let allocSize = vkGetU64(req[..], 0)
     let typeBits = vkGetU32(req[..], 16)
-    let required = if present {
+    let required = if deviceLocal {
         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
     } else {
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
@@ -219,7 +316,7 @@ func vkCreateStorageBuffer(procs: &VkProcs, device: usize, memProps: []u8, src: 
     if rcBind != VK_SUCCESS {
         return false
     }
-    if present {
+    if deviceLocal {
         return true
     }
     vkZero(handle[..])
@@ -238,8 +335,28 @@ func vkCreateStorageBuffer(procs: &VkProcs, device: usize, memProps: []u8, src: 
     return true
 }
 
+func vkCreateStorageBuffer(procs: &VkProcs, device: usize, memProps: []u8, src: []u8, size: usize, present: bool, readback: bool, outBuf: &mut usize, outMem: &mut usize, outMap: &mut usize) -> bool {
+    let usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | (if present {
+        1u32
+    } else if readback {
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT
+    } else {
+        0u32
+    }
+    )
+    return vkCreateBufferWithUsage(procs, device, memProps, src, size, usage, present, readback, outBuf, outMem, outMap)
+}
+
+func vkCreateUniformBuffer(procs: &VkProcs, device: usize, memProps: []u8, src: []u8, outBuf: &mut usize, outMem: &mut usize, outMap: &mut usize) -> bool {
+    return vkCreateBufferWithUsage(procs, device, memProps, src, src.len, VK_LOCAL_BUFFER_USAGE_UNIFORM_BUFFER_BIT, false, false, outBuf, outMem, outMap)
+}
+
 func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, strides: []usize, groups: usize, width: usize, repeats: usize) -> i32 {
     return vkDispatch(spv, entry, inputs, out, strides, groups, width, repeats, false, 0)
+}
+
+func gpu_dispatch_spirv_params(spv: []u8, entry: str, inputs: [][]u8, params: []u8, mut out: []mut u8, strides: []usize, groups: usize, width: usize, repeats: usize) -> i32 {
+    return vkDispatchWithParams(spv, entry, inputs, params, out, strides, groups, width, repeats, false, 0)
 }
 
 func gpu_present_spirv(spv: []u8, entry: str, inputs: [][]u8, strides: []usize, groups: usize, width: usize) -> i32 {
@@ -255,6 +372,18 @@ func gpu_present_capture_spirv(spv: []u8, entry: str, inputs: [][]u8, strides: [
 }
 
 func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, strides: []usize, groups: usize, width: usize, repeats: usize, present: bool, columns: usize) -> i32 {
+    var emptyParams: [0]u8
+    return vkDispatchWithParams(spv, entry, inputs, emptyParams[..], out, strides, groups, width, repeats, present, columns)
+}
+
+func vkDispatchWithParams(spv: []u8, entry: str, inputs: [][]u8, params: []u8, mut out: []mut u8, strides: []usize, groups: usize, width: usize, repeats: usize, present: bool, columns: usize) -> i32 {
+    let hasParams = params.len > 0
+    if present && hasParams {
+        return 1
+    }
+    if hasParams && (params.len < 4 || (params.len & 3) != 0 || params.len > VK_LOCAL_MAX_UNIFORM_BYTES) {
+        return 1
+    }
     var display: VkDisplay
     var outputSize = out.len
     if present {
@@ -293,6 +422,11 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
     if entryPtr.err != 0 {
         return 1
     }
+    let bindingCount = inputs.len + 1
+    let descRc = vkCheckSpirvDescriptors(spv, entry, bindingCount, hasParams)
+    if descRc != 0 {
+        return descRc
+    }
     let gipa = vkGetProcAddrSlot()
     if gipa == 0 {
         return 2
@@ -303,6 +437,9 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
     var chosenPhys: usize
     var chosenQueue: i32 = -1
     var chosenMaxGroupsX: u32
+    var chosenMaxBoundDescSets: u32 = 1
+    var chosenMaxUniformBufs: u32
+    var chosenMaxUniformRange: u32
     var chosenMaxStorageBufs: u32
     var chosenMaxStorageRange: u32
     var handle: [8]u8
@@ -431,7 +568,10 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
                 chosenPhys = phys
                 chosenQueue = qf
                 bestScore = score
+                chosenMaxUniformRange = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_UNIFORM_BUFFER_RANGE)
                 chosenMaxStorageRange = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_STORAGE_BUFFER_RANGE)
+                chosenMaxBoundDescSets = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_BOUND_DESCRIPTOR_SETS)
+                chosenMaxUniformBufs = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_PER_STAGE_UNIFORM_BUFFERS)
                 chosenMaxStorageBufs = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_PER_STAGE_STORAGE_BUFFERS)
                 chosenMaxGroupsX = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_COMPUTE_WORK_GROUP_COUNT_X)
             }
@@ -441,8 +581,16 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
         }
     }
     // Validate dispatch, descriptor count, and buffer sizes against device limits.
-    let bindingCount = inputs.len + 1
-    if groups > (chosenMaxGroupsX as usize) || bindingCount > (chosenMaxStorageBufs as usize) {
+    let totalBindings = bindingCount + (if hasParams {
+        1
+    } else {
+        0
+    }
+    )
+    if groups > (chosenMaxGroupsX as usize) || bindingCount > (chosenMaxStorageBufs as usize) || chosenMaxBoundDescSets < 1 {
+        return 1
+    }
+    if hasParams && (chosenMaxUniformBufs < 1 || params.len > (chosenMaxUniformRange as usize)) {
         return 1
     }
     if outputSize > (chosenMaxStorageRange as usize) {
@@ -527,20 +675,26 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
             vkCall3(procs.destroyShaderModule, device, shaderMod, 0)
         }
     }
-    // Descriptor set layout (binding 0..bindingCount-1 storage buffers).
-    var bindings: [192]u8 // 8 * 24 bytes
+    // Descriptor set layout: storage buffers at 0..bindingCount-1 and
+    // optional scalar uniform params buffer at slot bindingCount (S).
+    var bindings: [216]u8 // 9 * 24 bytes
     vkZero(bindings[..])
-    for i in 0..bindingCount {
+    for i in 0..totalBindings {
         let off = i * 24
+        let isUniform = hasParams && i == bindingCount
         vkPutU32(bindings[..], off, i as u32)
-        vkPutU32(bindings[..], off + 4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        vkPutU32(bindings[..], off + 4, if isUniform {
+            VK_LOCAL_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+        } else {
+            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+        })
         vkPutU32(bindings[..], off + 8, 1)
         vkPutU32(bindings[..], off + 12, VK_SHADER_STAGE_COMPUTE_BIT)
     }
     var dslci: [32]u8
     vkZero(dslci[..])
     vkPutU32(dslci[..], 0, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO)
-    vkPutU32(dslci[..], 20, bindingCount as u32)
+    vkPutU32(dslci[..], 20, totalBindings as u32)
     vkPutU64(dslci[..], 24, ((&bindings[0]) as usize) as u64)
     vkZero(handle[..])
     let rcDsl = vkCall4(procs.createDescriptorSetLayout, device, (&dslci[0]) as usize, 0, (&handle[0]) as usize) as i32
@@ -592,18 +746,19 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
             vkCall3(procs.destroyPipeline, device, pipeline, 0)
         }
     }
-    // The output is the last shader binding. An extra host-visible
-    // buffer receives the virtual monitor only when capture is enabled.
-    // It is never bound to a shader descriptor.
-    var buffers: [9]usize
-    var memories: [9]usize
-    var mapped: [9]usize
+    // The output is the last storage binding (inputs.len). When scalar params
+    // are supplied, the uniform buffer sits at slot bindingCount (S). An extra
+    // host-visible buffer receives the virtual monitor only when capture is enabled.
+    var buffers: [10]usize
+    var memories: [10]usize
+    var mapped: [10]usize
+    let captureSlot = totalBindings
     let allocated = if display.capture {
-        bindingCount + 1
+        totalBindings + 1
     } else {
-        bindingCount
+        totalBindings
     }
-    var sizes: [8]u64
+    var sizes: [9]u64
     defer {
         if canDestroy {
             vkDestroyBuffers(&procs, device, buffers[..allocated], memories[..allocated], mapped[..allocated])
@@ -624,19 +779,32 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
             return 6
         }
     }
-    if display.capture && !vkCreateStorageBuffer(&procs, device, memProps[..], b"", out.len, false, true, &mut buffers[bindingCount], &mut memories[bindingCount], &mut mapped[bindingCount]) {
+    if hasParams {
+        sizes[bindingCount] = params.len as u64
+        if !vkCreateUniformBuffer(&procs, device, memProps[..], params, &mut buffers[bindingCount], &mut memories[bindingCount], &mut mapped[bindingCount]) {
+            return 6
+        }
+    }
+    if display.capture && !vkCreateStorageBuffer(&procs, device, memProps[..], b"", out.len, false, true, &mut buffers[captureSlot], &mut memories[captureSlot], &mut mapped[captureSlot]) {
         return 6
     }
     // Descriptor pool + set allocation + writes.
-    var poolSize: [8]u8
-    vkPutU32(poolSize[..], 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-    vkPutU32(poolSize[..], 4, bindingCount as u32)
+    var poolSizes: [16]u8
+    vkZero(poolSizes[..])
+    vkPutU32(poolSizes[..], 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+    vkPutU32(poolSizes[..], 4, bindingCount as u32)
+    var poolSizeCount: u32 = 1
+    if hasParams {
+        vkPutU32(poolSizes[..], 8, VK_LOCAL_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+        vkPutU32(poolSizes[..], 12, 1)
+        poolSizeCount = 2
+    }
     var dpci: [40]u8
     vkZero(dpci[..])
     vkPutU32(dpci[..], 0, VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO)
     vkPutU32(dpci[..], 20, 1)
-    vkPutU32(dpci[..], 24, 1)
-    vkPutU64(dpci[..], 32, ((&poolSize[0]) as usize) as u64)
+    vkPutU32(dpci[..], 24, poolSizeCount)
+    vkPutU64(dpci[..], 32, ((&poolSizes[0]) as usize) as u64)
     vkZero(handle[..])
     let rcDp = vkCall4(procs.createDescriptorPool, device, (&dpci[0]) as usize, 0, (&handle[0]) as usize) as i32
     if rcDp != VK_SUCCESS {
@@ -660,11 +828,12 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
         return 7
     }
     let descSet = vkGetU64(handle[..], 0) as usize
-    var bufInfos: [192]u8 // 8 * 24 bytes
-    var writes: [512]u8 // 8 * 64 bytes
+    var bufInfos: [216]u8 // 9 * 24 bytes
+    var writes: [576]u8 // 9 * 64 bytes
     vkZero(bufInfos[..])
     vkZero(writes[..])
-    for i in 0..bindingCount {
+    for i in 0..totalBindings {
+        let isUniform = hasParams && i == bindingCount
         let biOff = i * 24
         vkPutU64(bufInfos[..], biOff, buffers[i] as u64)
         vkPutU64(bufInfos[..], biOff + 8, 0)
@@ -674,10 +843,14 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
         vkPutU64(writes[..], wOff + 16, descSet as u64)
         vkPutU32(writes[..], wOff + 24, i as u32)
         vkPutU32(writes[..], wOff + 32, 1)
-        vkPutU32(writes[..], wOff + 36, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        vkPutU32(writes[..], wOff + 36, if isUniform {
+            VK_LOCAL_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+        } else {
+            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+        })
         vkPutU64(writes[..], wOff + 48, ((&bufInfos[biOff]) as usize) as u64)
     }
-    vkCall5(procs.updateDescriptorSets, device, bindingCount, (&writes[0]) as usize, 0, 0)
+    vkCall5(procs.updateDescriptorSets, device, totalBindings, (&writes[0]) as usize, 0, 0)
     // Command pool + primary command buffer.
     var cmdPoolInfo: [24]u8
     vkZero(cmdPoolInfo[..])
@@ -733,7 +906,7 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
         guard vkDisplayAcquire(&mut display, chosenPhys, device, procs.getDeviceProcAddr) else {
             return 10
         }
-        vkDisplayCopy(&display, &procs, cmdBuf, buffers[inputs.len], buffers[bindingCount])
+        vkDisplayCopy(&display, &procs, cmdBuf, buffers[inputs.len], buffers[captureSlot])
     } else {
         // Explicit compute -> host barrier so final shader writes are available and
         // visible to host readback (required even for coherent memory).
@@ -791,7 +964,11 @@ func vkDispatch(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, stride
         }
     }
     // Copy output back only after confirmed completion.
-    let outPtr = mapped[allocated - 1]
+    let outPtr = if display.capture {
+        mapped[captureSlot]
+    } else {
+        mapped[inputs.len]
+    }
     let result = borrow(outPtr, out.len).bytes()
     for i in 0..out.len {
         out[i] = result[i]
