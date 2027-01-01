@@ -65,7 +65,7 @@ nope: no such file
 
 Three things to notice:
 
-- **Capabilities.** `uses /fs:ro` says that the program reads files. Take it out of `main` or `Lines` and `kuda check` stops with `KD4201 … required capability is missing from uses`. The row of `main` is the complete list, libraries included. The row of another function can miss an entry: see [the specification](docs/SPEC.md#41-paths-and-modes).
+- **Capabilities.** `uses /fs:ro` says that a function reads files. Take it out of `main` or `Lines` (or any helper that reaches it) and `kuda check` stops with `KD4201 … required capability is missing from uses`. Capability rows are enforced on every function, not only `main`: see [the specification](docs/SPEC.md#41-paths-and-modes).
 - **Typed errors.** `usize ! CountErr` is a count or one of two errors. Leave out an arm of the `match` and `kuda check` stops with `KD3201 … match does not cover every error case`.
 - **No garbage collector.** The file is mapped into memory, and `defer` unmaps it when the function returns. `kuda build -o count count.kd` makes a static program of about 5 KB.
 
