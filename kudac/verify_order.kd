@@ -96,6 +96,27 @@ func vb_vertex(id: usize) -> usize {
 // nonnegative sums and products. Use only facts in the branch prefix.
 // A caller may explore the opposite branch after this one returns, so
 // never edit a prefix edge or cache a bound on an immutable term.
+// Guarded terms carry bounds derived under a short-circuit assumption that
+// need not hold on every branch of vb_refute. Treat them as full-domain.
+func vb_node_lo(id: usize) -> u64 {
+    let t = vb_terms[id]
+    if t.guarded {
+        if t.signed {
+            return vb_signed_min(t.limit) as u64
+        }
+        return 0
+    }
+    return t.low
+}
+
+func vb_node_hi(id: usize) -> u64 {
+    let t = vb_terms[id]
+    if t.guarded {
+        return t.limit
+    }
+    return t.high
+}
+
 func vb_arithmetic_edges(prefix: usize) -> usize {
     var zero: [32]bool
     var positive: [32]bool
@@ -104,17 +125,17 @@ func vb_arithmetic_edges(prefix: usize) -> usize {
         if vb_terms[vb_nodes[edge.to]].signed || vb_terms[vb_nodes[edge.from]].signed {
             continue
         }
-        if vb_terms[vb_nodes[edge.to]].high == 0 {
+        if vb_node_hi(vb_nodes[edge.to]) == 0 {
             zero[edge.from] = true
         }
-        if edge.strict || vb_terms[vb_nodes[edge.from]].low > 0 {
+        if edge.strict || vb_node_lo(vb_nodes[edge.from]) > 0 {
             positive[edge.to] = true
         }
     }
     var n = prefix
     for i in 0..vb_size {
         let t = vb_terms[vb_nodes[i]]
-        if t.signed || (t.kind != VBAdd && t.kind != VBProduct) {
+        if t.signed || t.guarded || (t.kind != VBAdd && t.kind != VBProduct) {
             continue
         }
         for side in 0..2 {
@@ -125,8 +146,8 @@ func vb_arithmetic_edges(prefix: usize) -> usize {
                 b = t.left
             }
             var operand = vb_size
-            var otherZero = vb_terms[b].high == 0
-            var otherPositive = vb_terms[b].low > 0
+            var otherZero = vb_node_hi(b) == 0
+            var otherPositive = vb_node_lo(b) > 0
             for j in 0..vb_size {
                 if vb_same(a, vb_nodes[j]) {
                     operand = j
@@ -178,7 +199,7 @@ func vb_impossible(prefix: usize) -> bool {
         // Check the signed subgraph using signed i64 ordering only.
         for i in 0..vb_size {
             if vb_terms[vb_nodes[i]].signed {
-                vb_minimum[i] = vb_terms[vb_nodes[i]].low
+                vb_minimum[i] = vb_node_lo(vb_nodes[i])
             } else {
                 vb_minimum[i] = 0
             }
@@ -202,7 +223,7 @@ func vb_impossible(prefix: usize) -> bool {
                     }
                     floor += 1
                 }
-                if floor > (vb_terms[vb_nodes[edge.to]].high as i64) {
+                if floor > (vb_node_hi(vb_nodes[edge.to]) as i64) {
                     return true
                 }
                 if floor > (vb_minimum[edge.to] as i64) {
@@ -224,7 +245,7 @@ func vb_impossible(prefix: usize) -> bool {
         // Check the unsigned subgraph independently in u64 domain (never read u64::MAX as -1).
         for i in 0..vb_size {
             if !vb_terms[vb_nodes[i]].signed {
-                vb_minimum[i] = vb_terms[vb_nodes[i]].low
+                vb_minimum[i] = vb_node_lo(vb_nodes[i])
             }
         }
         for pass in 0..vb_size {
@@ -245,7 +266,7 @@ func vb_impossible(prefix: usize) -> bool {
                     }
                     floor += 1
                 }
-                if floor > vb_terms[vb_nodes[edge.to]].high {
+                if floor > vb_node_hi(vb_nodes[edge.to]) {
                     return true
                 }
                 if floor > vb_minimum[edge.to] {
@@ -262,7 +283,7 @@ func vb_impossible(prefix: usize) -> bool {
     }
     let count = vb_arithmetic_edges(prefix)
     for i in 0..vb_size {
-        vb_minimum[i] = vb_terms[vb_nodes[i]].low
+        vb_minimum[i] = vb_node_lo(vb_nodes[i])
     }
     for pass in 0..vb_size {
         var changed = false
@@ -279,7 +300,7 @@ func vb_impossible(prefix: usize) -> bool {
                 }
                 floor += 1
             }
-            if floor > vb_terms[vb_nodes[edge.to]].high {
+            if floor > vb_node_hi(vb_nodes[edge.to]) {
                 return true
             }
             if floor > vb_minimum[edge.to] {
@@ -359,95 +380,6 @@ func vb_refute(id: usize, want: bool, rest: usize, prefix: usize, depth: usize) 
     }
     vb_size = saved_size
     return ok
-}
-
-// Guarded terms capture interval bounds that only hold under an enclosing
-// short-circuit assumption. Never trust vb_refute across disjunctions or
-// negated conjunctions that reach such a term.
-func vb_has_guarded_in_disj(root: usize, neg_init: bool) -> bool {
-    if root == 0 || root > vb_used {
-        return false
-    }
-    var seen_pos: [1024]bool
-    var seen_neg: [1024]bool
-    var seen_disj: [1024]bool
-    var stk_id: [1024]usize
-    var stk_neg: [1024]bool
-    var stk_disj: [1024]bool
-    stk_id[0] = root
-    stk_neg[0] = neg_init
-    stk_disj[0] = false
-    if neg_init {
-        seen_neg[root] = true
-    } else {
-        seen_pos[root] = true
-    }
-    var sp: usize = 1
-    while sp > 0 {
-        sp -= 1
-        let id = stk_id[sp]
-        let neg = stk_neg[sp]
-        let in_disj = stk_disj[sp]
-        let t = vb_terms[id]
-        if in_disj && vb_numeric(id) && t.guarded {
-            return true
-        }
-        if t.kind == VBNumber || t.kind == VBBool {
-            continue
-        }
-        var cneg = neg
-        var cdisj = in_disj
-        if t.kind == VBNot {
-            cneg = !neg
-        } else if (t.kind == VBOr && !neg) || (t.kind == VBAnd && neg) {
-            cdisj = true
-        }
-        if t.left != 0 && t.left <= vb_used && sp < stk_id.len {
-            let already = if cdisj {
-                seen_disj[t.left]
-            } else if cneg {
-                seen_neg[t.left]
-            } else {
-                seen_pos[t.left]
-            }
-            if !already {
-                if cdisj {
-                    seen_disj[t.left] = true
-                } else if cneg {
-                    seen_neg[t.left] = true
-                } else {
-                    seen_pos[t.left] = true
-                }
-                stk_id[sp] = t.left
-                stk_neg[sp] = cneg
-                stk_disj[sp] = cdisj
-                sp += 1
-            }
-        }
-        if t.right != 0 && t.right <= vb_used && sp < stk_id.len {
-            let already = if cdisj {
-                seen_disj[t.right]
-            } else if cneg {
-                seen_neg[t.right]
-            } else {
-                seen_pos[t.right]
-            }
-            if !already {
-                if cdisj {
-                    seen_disj[t.right] = true
-                } else if cneg {
-                    seen_neg[t.right] = true
-                } else {
-                    seen_pos[t.right] = true
-                }
-                stk_id[sp] = t.right
-                stk_neg[sp] = cneg
-                stk_disj[sp] = cdisj
-                sp += 1
-            }
-        }
-    }
-    return false
 }
 
 // Parameters are evaluated in the caller, then published as one frame.

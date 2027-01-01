@@ -2485,19 +2485,16 @@ func safety_target_start(src: []u8, from: u32) -> u32 {
         }
         if b == 47 && at + 1 < src.len && src[at + 1] == 42 {
             at += 2
-            var depth: usize = 1
-            while at + 1 < src.len && depth > 0 {
-                if src[at] == 47 && src[at + 1] == 42 {
-                    depth += 1
+            var closed = false
+            while at + 1 < src.len {
+                if src[at] == 42 && src[at + 1] == 47 {
                     at += 2
-                } else if src[at] == 42 && src[at + 1] == 47 {
-                    depth -= 1
-                    at += 2
-                } else {
-                    at += 1
+                    closed = true
+                    break
                 }
+                at += 1
             }
-            if depth > 0 {
+            if !closed {
                 return src.len as u32
             }
             continue
@@ -13286,6 +13283,12 @@ func tb_binary(src: []u8, n: u32, want: u32, depth: usize) -> TableValue {
     if op == "&&" || op == "||" {
         v.kind = TB_BOOL
         if a.known && ((op == "&&" && a.mag == 0) || (op == "||" && a.mag != 0)) {
+            // Still validate dead-branch operand eligibility (KD2415) while
+            // suppressing division-by-zero checks (KD2902).
+            let saved_quiet = tb_quiet
+            tb_quiet = true
+            let _ = tb_read(src, lw_last[n], a.kind, depth + 1)
+            tb_quiet = saved_quiet
             v.known = true
             v.mag = tb_truth(a.mag != 0)
             return v
@@ -13363,29 +13366,19 @@ func tb_binary(src: []u8, n: u32, want: u32, depth: usize) -> TableValue {
     } else if op == "%" {
         mag = a.mag % b.mag
     } else if op == "<<" {
-        var width = (a.kind & 255) as u64
-        if width == 0 || width > 64 {
-            width = 64
-        }
-        let sh = b.mag % width
-        lost = b.neg
-        if !lost {
-            mag = a.mag << sh
-            lost = (mag >> sh) != a.mag
+        lost = b.neg || (b.mag > 63 && a.mag != 0)
+        if !lost && b.mag < 64 {
+            mag = a.mag << b.mag
+            lost = (mag >> b.mag) != a.mag
         }
     } else if op == ">>" {
-        var width = (a.kind & 255) as u64
-        if width == 0 || width > 64 {
-            width = 64
-        }
-        let sh = b.mag % width
         lost = b.neg
-        if !lost {
-            mag = a.mag >> sh
-            // Round down, as a shift of the bits does.
-            if a.neg && (mag << sh) != a.mag {
-                mag += 1
-            }
+        if b.mag < 64 {
+            mag = a.mag >> b.mag
+        }
+        // Round down, as a shift of the bits does.
+        if a.neg && (b.mag > 63 || (mag << b.mag) != a.mag) {
+            mag += 1
         }
     } else if fl_bitwise(op) {
         mag = tb_mix(op, tb_pattern(a), tb_pattern(b))
@@ -13944,6 +13937,10 @@ var cost_peak: [AST_MAX_DECLS]u64
 
 var cost_frame: [AST_MAX_DECLS]u64
 
+var cost_arena_cur: [AST_MAX_DECLS]u64
+
+var cost_arena_peak: [AST_MAX_DECLS]u64
+
 var cost_child: [AST_MAX_DECLS]u64
 
 var cost_loop_limit: [AST_MAX_DECLS]u64
@@ -14155,7 +14152,10 @@ func cost_tree(src: []u8, di: u32, n: u32, depth: usize, prev: u32) -> u64 {
     if sym == safety_var_sym || sym == g_sym_param {
         cost_local(src, di, n)
     }
-    if sym == safety_arena_sym {
+    var arena_charge = 0u64
+    var saved_arena = 0u64
+    let is_arena = sym == safety_arena_sym
+    if is_arena {
         let size_nd = lw_next[lw_next[lw_next[first]]]
         var cap: u64 = 1048576u64
         if size_nd != 0 {
@@ -14164,7 +14164,12 @@ func cost_tree(src: []u8, di: u32, n: u32, depth: usize, prev: u32) -> u64 {
                 cap = parsed
             }
         }
-        cost_frame[di] = cost_add(cost_frame[di], cost_align(cap, 16))
+        arena_charge = cost_align(cap, 16)
+        saved_arena = cost_arena_cur[di]
+        cost_arena_cur[di] = cost_add(cost_arena_cur[di], arena_charge)
+        if cost_arena_cur[di] > cost_arena_peak[di] {
+            cost_arena_peak[di] = cost_arena_cur[di]
+        }
     }
     if sym == fl_bind_tuple {
         // Each name takes the frame of a `let` without a type.
@@ -14226,6 +14231,9 @@ func cost_tree(src: []u8, di: u32, n: u32, depth: usize, prev: u32) -> u64 {
         }
         ch = lw_next[ch]
     }
+    if is_arena {
+        cost_arena_cur[di] = saved_arena
+    }
     if loop {
         let trips = cost_trips(src, n, di, prev)
         if trips == 0 {
@@ -14246,13 +14254,15 @@ func cost_function(src: []u8, di: u32, depth: usize) {
     }
     cost_state[di] = 1
     cost_frame[di] = 16
+    cost_arena_cur[di] = 0
+    cost_arena_peak[di] = 0
     cost_child[di] = 0
     cost_loop_limit[di] = cost_amount(fl_argument(src, di, "loop_bound", ""))
     if cost_loop_limit[di] == 0 {
         cost_loop_limit[di] = SAFETY_MAX
     }
     cost_steps[di] = cost_tree(src, di, ast_cst_node[di], depth + 1, 0)
-    cost_peak[di] = cost_add(cost_align(cost_frame[di], 16), cost_child[di])
+    cost_peak[di] = cost_add(cost_add(cost_align(cost_frame[di], 16), cost_arena_peak[di]), cost_child[di])
     cost_state[di] = 2
 }
 

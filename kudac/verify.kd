@@ -186,7 +186,7 @@ func vf_reset() -> void {
 
 func vf_push(code: u32, byte_off: u32) -> void {
     var reported = code
-    if vf_contracts && code == VF_KD8003 {
+    if vf_contracts && !vf_keep_kd8003 && code == VF_KD8003 {
         reported = 3204u32
     }
     if reported == VF_KD4401 {
@@ -1141,6 +1141,8 @@ var vf_divzero: u32
 
 var vf_contracts: bool
 
+var vf_keep_kd8003: bool
+
 var vf_bounds_site: [512]u32
 
 var vf_div_site: [512]u32
@@ -1397,10 +1399,27 @@ func vf_width_mask(bits: u64) -> u64 {
     return 0xffffffffffffffffu64
 }
 
+func vf_lit_signed(text: str) -> bool {
+    return text.ends_with("i8") || text.ends_with("i16") || text.ends_with("i32") || text.ends_with("i64") || text.ends_with("isize")
+}
+
+func vf_sign_ext(val: u64, bits: u64) -> u64 {
+    if bits == 0 || bits >= 64 {
+        return val
+    }
+    let mask = vf_width_mask(bits)
+    let sign_bit = 1u64 << (bits - 1)
+    let masked = val & mask
+    if (masked & sign_bit) != 0 {
+        return masked | (~mask)
+    }
+    return masked
+}
+
 // Evaluate a constant whole-number expression using wrapping two's-complement
 // arithmetic at the inferred width (docs/SPEC.md:427). Returns false if any
 // operand is non-constant or widths conflict.
-func vf_eval_wrapping_const(src: []u8, n: u32, depth: usize, out_val: &mut u64, out_bits: &mut u64) -> bool {
+func vf_eval_wrapping_const(src: []u8, n: u32, depth: usize, out_val: &mut u64, out_bits: &mut u64, out_signed: &mut bool) -> bool {
     if n == 0 || depth > 32 {
         return false
     }
@@ -1409,7 +1428,7 @@ func vf_eval_wrapping_const(src: []u8, n: u32, depth: usize, out_val: &mut u64, 
         var ch = lw_first[n]
         while ch != 0 {
             if fl_sym(ch) != g_vs_comment && fl_text(src, ch) != "(" && fl_text(src, ch) != ")" {
-                return vf_eval_wrapping_const(src, ch, depth + 1, out_val, out_bits)
+                return vf_eval_wrapping_const(src, ch, depth + 1, out_val, out_bits, out_signed)
             }
             ch = lw_next[ch]
         }
@@ -1420,43 +1439,66 @@ func vf_eval_wrapping_const(src: []u8, n: u32, depth: usize, out_val: &mut u64, 
         if v.is_none() {
             return false
         }
-        let bits = vf_lit_width(fl_text(src, n))
+        let text = fl_text(src, n)
+        let bits = vf_lit_width(text)
         * out_bits = bits
+        * out_signed = vf_lit_signed(text)
         * out_val = (v ?? 0u64) & vf_width_mask(bits)
         return true
     }
     if sym == g_vs_cast_expr {
         let target = fl_text(src, lw_last[n])
         var bits: u64
-        if target == "u8" || target == "i8" {
+        var dst_signed = false
+        if target == "u8" {
             bits = 8
-        } else if target == "u16" || target == "i16" {
+        } else if target == "i8" {
+            bits = 8
+            dst_signed = true
+        } else if target == "u16" {
             bits = 16
-        } else if target == "u32" || target == "i32" {
+        } else if target == "i16" {
+            bits = 16
+            dst_signed = true
+        } else if target == "u32" {
             bits = 32
-        } else if target == "u64" || target == "i64" || target == "usize" || target == "isize" {
+        } else if target == "i32" {
+            bits = 32
+            dst_signed = true
+        } else if target == "u64" || target == "usize" {
             bits = 64
+        } else if target == "i64" || target == "isize" {
+            bits = 64
+            dst_signed = true
         } else {
             return false
         }
         var inner_val: u64
         var inner_bits: u64
-        if !vf_eval_wrapping_const(src, lw_first[n], depth + 1, &mut inner_val, &mut inner_bits) {
+        var inner_signed = false
+        if !vf_eval_wrapping_const(src, lw_first[n], depth + 1, &mut inner_val, &mut inner_bits, &mut inner_signed) {
             return false
         }
+        var widened = inner_val
+        if inner_signed && inner_bits > 0 && inner_bits < 64 {
+            widened = vf_sign_ext(inner_val, inner_bits)
+        }
         * out_bits = bits
-        * out_val = inner_val & vf_width_mask(bits)
+        * out_signed = dst_signed
+        * out_val = widened & vf_width_mask(bits)
         return true
     }
     if sym == g_vs_unary_expr {
         let op = fl_text(src, lw_first[n])
         var inner_val: u64
         var inner_bits: u64
-        if !vf_eval_wrapping_const(src, lw_last[n], depth + 1, &mut inner_val, &mut inner_bits) {
+        var inner_signed = false
+        if !vf_eval_wrapping_const(src, lw_last[n], depth + 1, &mut inner_val, &mut inner_bits, &mut inner_signed) {
             return false
         }
         let mask = vf_width_mask(inner_bits)
         * out_bits = inner_bits
+        * out_signed = inner_signed
         if op == "-" {
             *out_val = (0u64 - inner_val) & mask
             return true
@@ -1473,17 +1515,21 @@ func vf_eval_wrapping_const(src: []u8, n: u32, depth: usize, out_val: &mut u64, 
         let r_nd = lw_last[n]
         var lv: u64
         var lb: u64
+        var ls = false
         var rv: u64
         var rb: u64
-        if !vf_eval_wrapping_const(src, l_nd, depth + 1, &mut lv, &mut lb) {
+        var rs = false
+        if !vf_eval_wrapping_const(src, l_nd, depth + 1, &mut lv, &mut lb, &mut ls) {
             return false
         }
-        if !vf_eval_wrapping_const(src, r_nd, depth + 1, &mut rv, &mut rb) {
+        if !vf_eval_wrapping_const(src, r_nd, depth + 1, &mut rv, &mut rb, &mut rs) {
             return false
         }
         var bits = lb
+        var is_signed = ls
         if bits == 0 {
             bits = rb
+            is_signed = rs
         } else if rb != 0 && rb != lb && op != "<<" && op != ">>" {
             return false
         }
@@ -1494,6 +1540,7 @@ func vf_eval_wrapping_const(src: []u8, n: u32, depth: usize, out_val: &mut u64, 
         }
         let mask = vf_width_mask(eff_bits)
         * out_bits = bits
+        * out_signed = is_signed
         if op == "+" {
             *out_val = (lv + rv) & mask
             return true
@@ -1525,7 +1572,12 @@ func vf_eval_wrapping_const(src: []u8, n: u32, depth: usize, out_val: &mut u64, 
         }
         if op == ">>" {
             let sh = rv % eff_bits
-            * out_val = (lv & mask) >> sh
+            if is_signed {
+                let s_val = vf_sign_ext(lv, eff_bits) as i64
+                * out_val = ((s_val >> sh) as u64) & mask
+            } else {
+                *out_val = (lv & mask) >> sh
+            }
             return true
         }
         return false
@@ -1543,7 +1595,8 @@ func vf_binary(src: []u8, lhs: u8, rhs: u8, active: bool, probe: bool, reached: 
         if vf_contracts && kind == NUM_WHOLE && !rhs_zero {
             var cv: u64
             var cb: u64
-            if vf_eval_wrapping_const(src, lw_last[walk_node()], 0, &mut cv, &mut cb) && cv == 0 {
+            var cs = false
+            if vf_eval_wrapping_const(src, lw_last[walk_node()], 0, &mut cv, &mut cb, &mut cs) && cv == 0 {
                 rhs_zero = true
             }
         }
@@ -1595,7 +1648,8 @@ func vf_binary(src: []u8, lhs: u8, rhs: u8, active: bool, probe: bool, reached: 
         if vf_contracts {
             var cv: u64
             var cb: u64
-            if vf_eval_wrapping_const(src, walk_node() as u32, 0, &mut cv, &mut cb) {
+            var cs = false
+            if vf_eval_wrapping_const(src, walk_node() as u32, 0, &mut cv, &mut cb, &mut cs) {
                 if cv == 0 {
                     return VF_ZERO
                 }
@@ -1611,7 +1665,8 @@ func vf_binary(src: []u8, lhs: u8, rhs: u8, active: bool, probe: bool, reached: 
         if vf_contracts {
             var cv: u64
             var cb: u64
-            if vf_eval_wrapping_const(src, walk_node() as u32, 0, &mut cv, &mut cb) {
+            var cs = false
+            if vf_eval_wrapping_const(src, walk_node() as u32, 0, &mut cv, &mut cb, &mut cs) {
                 if cv == 0 {
                     return VF_ZERO
                 }
@@ -2532,7 +2587,7 @@ func vf_probe_fn(src: []u8, fn_di: u32, nd: u32, off: u32, probe: bool, constrai
             }
         } else if sym == g_vs_index_expr {
             let store: bool = vf_is_assign_lhs(d, st)
-            if (!store || for_depth == 0) && active && skip == 0 && !skipped && lhs == VF_SLICE && (vf_zero(rhs) || rhs == VF_POS) {
+            if (!store || for_depth == 0) && active && (!constrained || param_active) && skip == 0 && !skipped && lhs == VF_SLICE && (vf_zero(rhs) || rhs == VF_POS) {
                 vf_out_of_range(st)
             }
         } else if sym == g_vs_unary_expr && ast_src_eq(src, st, st + 1, "&") {
@@ -2677,46 +2732,21 @@ func vf_check_impl(src: []u8, impl_nd: u32, decl_st: u32) -> void {
 }
 
 func verify_module(blob: []u8, src: []u8) -> bool {
-    // The CLI already ran sema. The module API can also receive a
-    // freshly parsed tree, without the links and FSM checks blocks use.
-    var has_verify = false
-    var has_contracts = false
-    for di in 0..g_ast_decl_count {
-        if ast_kind[di] == AST_DECL_VERIFY {
-            has_verify = true
-        } else if ast_kind[di] == AST_DECL_FN {
-            let st = ast_attr_start[di]
-            let cnt = ast_attr_count[di]
-            for i in 0..cnt {
-                let ai = (st + i) as usize
-                if ast_src_eq(src, attr_name_start[ai], attr_name_end[ai], "requires") || ast_src_eq(src, attr_name_start[ai], attr_name_end[ai], "ensures") {
-                    has_contracts = true
-                    break
-                }
-            }
+    // Run sema so division, bounds, verify blocks, and contracts all share
+    // complete semantic metadata while preserving verify_module's KD8003 code.
+    let summary = sema_check(blob, src)
+    if !summary.ok {
+        vf_reset()
+        vb_reset(blob)
+        vf_contracts = false
+        for i in 0..sema_diag_count() {
+            vf_push(sema_diag_code_at(i), sema_diag_byte_at(i))
         }
-        if has_verify && has_contracts {
-            break
-        }
+        return false
     }
-    if has_verify || has_contracts {
-        let summary = sema_check(blob, src)
-        if !summary.ok {
-            vf_reset()
-            vb_reset(blob)
-            vf_contracts = false
-            for i in 0..sema_diag_count() {
-                vf_push(sema_diag_code_at(i), sema_diag_byte_at(i))
-            }
-            return false
-        }
-    }
-    // Keep vf_run's historical KD8003 numbering, and execute contract checks too.
-    let ok = vf_run(blob, src, false)
-    if has_contracts {
-        vc_run(blob, src)
-        return ok && !g_vf_overflow && vb_failed == 0 && vb_incomplete == 0
-    }
+    vf_keep_kd8003 = true
+    let ok = vf_run(blob, src, true)
+    vf_keep_kd8003 = false
     return ok
 }
 
@@ -5108,18 +5138,22 @@ func vc_invalidate_subtree(src: []u8, n: u32, depth: usize) {
     }
 }
 
+func vc_exhaust_depth(site: u32) {
+    vc_cur_corrupt = true
+    vc_mark_unproven()
+    if vc_replaying {
+        vc_replay_unmodeled = true
+    } else if vc_any_req {
+        vc_record_call_status(site, VC_STATUS_UNPROVEN, 0)
+    }
+}
+
 func vc_scan_expr(src: []u8, n: u32, depth: usize) {
     if n == 0 || vc_replay_done || vc_replay_unmodeled {
         return
     }
     if depth > VC_MAX_DEPTH {
-        vc_cur_corrupt = true
-        vc_mark_unproven()
-        if vc_replaying {
-            vc_replay_unmodeled = true
-        } else if vc_any_req {
-            vc_record_call_status(lw_start[n], VC_STATUS_UNPROVEN, 0)
-        }
+        vc_exhaust_depth(lw_start[n])
         return
     }
     let sym = fl_sym(n)
@@ -5265,7 +5299,9 @@ func vc_scan_expr(src: []u8, n: u32, depth: usize) {
             vc_replay_unmodeled = true
             return
         }
-        let base = fl_base(src, lw_last[n])
+        let target = lw_last[n]
+        vc_scan_expr(src, target, depth + 1)
+        let base = fl_base(src, target)
         if base != 0 && lw_is_ident_sym(fl_sym(base)) {
             vc_invalidate_local(fl_text(src, base))
         }
@@ -5439,8 +5475,7 @@ func vc_check_return(src: []u8, ret_nd: u32) {
 
 func vc_walk_if(src: []u8, n: u32, depth: usize) -> bool {
     if depth > VC_MAX_DEPTH {
-        vc_cur_corrupt = true
-        vc_mark_unproven()
+        vc_exhaust_depth(lw_start[n])
         return false
     }
     let cond = lw_next[lw_first[n]]
@@ -5638,8 +5673,7 @@ func vc_walk_stmt(src: []u8, n: u32, depth: usize) -> bool {
         return false
     }
     if depth > VC_MAX_DEPTH {
-        vc_cur_corrupt = true
-        vc_mark_unproven()
+        vc_exhaust_depth(lw_start[n])
         return false
     }
     let kind = fl_sym(n)
@@ -6010,13 +6044,7 @@ func vc_walk_stmt(src: []u8, n: u32, depth: usize) -> bool {
 
 func vc_walk_block(src: []u8, body: u32, depth: usize) -> bool {
     if depth > VC_MAX_DEPTH {
-        vc_cur_corrupt = true
-        vc_mark_unproven()
-        if vc_replaying {
-            vc_replay_unmodeled = true
-        } else if vc_any_req {
-            vc_record_call_status(lw_start[body], VC_STATUS_UNPROVEN, 0)
-        }
+        vc_exhaust_depth(lw_start[body])
         return false
     }
     let saved_len = vc_local_len
@@ -6092,6 +6120,9 @@ func vc_verify_fn(src: []u8, di: u32) {
             vc_push_result(ast_name_start[di], "UNPROVEN", "requires_unproven", 0, 0, 0, empty[..])
         }
         if vc_req_overflow || vc_ens_overflow {
+            vc_reset_solver()
+            vc_all_param_count = 0
+            vc_cur_params_overflow = false
             vc_cur_corrupt = true
             vc_mark_unproven()
             vc_mark_calls_unproven(src, body, 0)
