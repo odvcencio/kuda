@@ -3,6 +3,7 @@
 pkg preview
 
 import (
+    std.fs as files
     std.http
     std.text
 )
@@ -28,6 +29,8 @@ struct Site {
     host: str,
     addr: str,
     compiler: str,
+    out: str,
+    publish: bool,
 }
 
 struct Options {
@@ -36,6 +39,7 @@ struct Options {
     tile: str,
     terrain: bool,
     check: bool,
+    publish: bool,
 }
 
 var messages: [65536]u8
@@ -63,12 +67,21 @@ func add(site: &mut Site, url: str, path: str, mime: str) -> bool uses /fs:ro {
     return true
 }
 
-func compile(site: &mut Site, src: str, name: str, mode: str, mime: str) -> bool uses /proc:exec, /fs:ro, /io/stderr:wo {
+func compile(site: &mut Site, src: str, name: str, mode: str, mime: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
     guard src.len > 0 && site.count < site.routes.len else {
         return false
     }
-    let out = format(paths[site.count], "{Out}/{name}") ?? ""
+    let dir = site.out
+    let out = format(paths[site.count], "{dir}/{name}") ?? ""
     let url = format(urls[site.count], "/{name}") ?? ""
+    if site.publish && mode == "--target=browser" {
+        let args = ["build", mode, "--compact", src, out]
+        guard out.len > 0 && run(site.compiler, args) && prepareModule(out) else {
+            eprintln("Cannot publish {}", src)
+            return false
+        }
+        return add(site, url, out, mime)
+    }
     let args = ["build", mode, src, out]
     guard out.len > 0 && run(site.compiler, args) else {
         eprintln("Could not build {}", src)
@@ -77,7 +90,7 @@ func compile(site: &mut Site, src: str, name: str, mode: str, mime: str) -> bool
     return add(site, url, out, mime)
 }
 
-func module(site: &mut Site, dir: str, source: str, name: str) -> bool uses /proc:exec, /fs:ro, /io/stderr:wo {
+func module(site: &mut Site, dir: str, source: str, name: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
     var src: [256]u8
     var file: [96]u8
     let path = format(src, "{dir}/{source}.kd") ?? ""
@@ -94,7 +107,7 @@ func sized(path: str, bytes: u64) -> bool uses /fs:ro {
     return (fs.fsize(fd) ?? 0) == bytes
 }
 
-func inlay(site: &mut Site, prefix: str) -> bool uses /proc:exec, /fs:ro, /io/stderr:wo {
+func inlay(site: &mut Site, prefix: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
     if prefix.len == 0 {
         return module(site, Base, "inlay", "inlay")
     }
@@ -111,7 +124,7 @@ func inlay(site: &mut Site, prefix: str) -> bool uses /proc:exec, /fs:ro, /io/st
     return run(site.compiler, args) && add(site, "/inlay.mjs", out, Module)
 }
 
-func shimuPhysics(site: &mut Site) -> bool uses /proc:exec, /fs:ro, /io/stderr:wo {
+func shimuPhysics(site: &mut Site) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
     let gpu = "dist/dock07/nedo_gpu.mjs"
     let solver = "dist/dock07/solver.mjs"
     let network = ["build", "--target=browser", "--embed", "network=../shimu/web/scene3d/shaders/nedo.wgsl", "../shimu/web/scene3d/browser/nedo_gpu.kd", gpu]
@@ -120,8 +133,12 @@ func shimuPhysics(site: &mut Site) -> bool uses /proc:exec, /fs:ro, /io/stderr:w
 }
 
 func build(site: &mut Site, opts: &Options) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
-    guard fs.mkdir_all(Out).err == 0 && add(site, "/", "bench/scene3d/live/index.html", "text/html; charset=utf-8") && add(site, "/gpu.js", "site/public/gpu.js", Module) else {
+    guard fs.mkdir_all(site.out).err == 0 && add(site, "/", "bench/scene3d/live/index.html", "text/html; charset=utf-8") && add(site, "/gpu.js", "site/public/gpu.js", Module) else {
         eprintln("Run from the Kuda source root")
+        return false
+    }
+    if opts.publish && (!publicPlayer("bench/scene3d/live/index.html") || !publicPlayer("site/public/gpu.js")) {
+        eprintln("Check the public player for missing files, comments or source maps")
         return false
     }
     if opts.model.len > 0 {
@@ -256,6 +273,12 @@ func worker(listener: i32, site: &Site) uses /net:rw, /fs:ro, /clock:ro {
 
 func parse(opts: &mut Options) -> bool {
     opts.port = 3131
+    if os.argc() == 2 && os.argv(1) == "--site" {
+        opts.publish = true
+        opts.check = true
+        opts.terrain = true
+        return true
+    }
     var i: usize = 1
     while i < os.argc() {
         let arg = os.argv(i)
@@ -293,18 +316,42 @@ func parse(opts: &mut Options) -> bool {
 func main() -> i32 uses /net:rw, /proc:exec, /env:ro, /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     var opts: Options
     guard parse(&mut opts) else {
-        eprintln("kuda run bench/scene3d/live/preview -- [--port N] [--check] [--terrain] [--nedo MODEL] [--tatami PREFIX]")
+        eprintln("kuda run bench/scene3d/live/preview -- [--port N] [--check] [--terrain] [--nedo MODEL] [--tatami PREFIX]\n       kuda run bench/scene3d/live/preview -- --site")
         return 2
     }
     let port = opts.port
     var address: [32]u8
     var host: [32]u8
     var site: Site
+    site.publish = opts.publish
+    site.out = if opts.publish {
+        "site/dist/bench"
+    } else {
+        Out
+    }
     site.compiler = os.env("KUDA_BIN") ?? "kuda"
     site.addr = format(address, "127.0.0.1:{port}") ?? ""
     site.host = format(host, "localhost:{port}") ?? ""
     if !build(&mut site, &opts) {
         return 1
+    }
+    if opts.publish {
+        var source: [96]u8
+        var target: [96]u8
+        let filesToCopy = ["index.html", "dock-07.webp", "high-pass.webp"]
+        for name in filesToCopy {
+            let src = if name == "index.html" {
+                "bench/scene3d/live/index.html"
+            } else {
+                format(source[..], "site/benchmark/{name}") ?? ""
+            }
+            let dst = format(target[..], "site/dist/bench/{name}") ?? ""
+            let page = files.CopyFile(src, dst)
+            if page.err != 0 || page.val == 0 {
+                eprintln("Cannot copy {}", name)
+                return 1
+            }
+        }
     }
     if opts.check {
         println("Dock 07 built {} routes", site.count)

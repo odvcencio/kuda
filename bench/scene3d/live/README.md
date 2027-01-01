@@ -1,6 +1,6 @@
 # WebGPU benchmarks at 1440p
 
-Explore [Dock 07](#watch-or-explore) or [fly over High Pass](#fly-over-high-pass). Both scenes generate their geometry and materials locally.
+[Run Dock 07 and High Pass in the browser](https://kuda.m31labs.dev/benchmarks) or build them locally. Both scenes generate their geometry and materials on your device. The website runs without external checkpoints or texture files.
 
 Run the preview from the Kuda source root with a standalone compiler on your path.
 

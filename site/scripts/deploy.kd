@@ -6,6 +6,13 @@
 //   kuda run scripts/deploy.kd -- --dry-run
 //   kuda run scripts/deploy.kd -- --build-only
 //   kuda run scripts/deploy.kd
+pkg deploy
+
+import (
+    std.fs as files
+    "github.com/odvcencio/kuda/site/benchmark"
+)
+
 func runStep(label: str, bin: str, args: []str, dryRun: bool) -> i32 uses /proc:exec, /io/stdout:wo {
     println("==> {}", label)
     if dryRun {
@@ -102,23 +109,121 @@ func buildKnight(bin: str, dryRun: bool) -> bool uses /proc:exec, /fs:rw, /io/st
     return ready
 }
 
+func buildBenchmark(bin: str, dryRun: bool) -> bool uses /proc:exec, /fs:ro, /io/stdout:wo {
+    var path: [4096]u8
+    let tool = if bin.starts_with("/") {
+        bin
+    } else {
+        format(path[..], "site/{bin}") ?? ""
+    }
+    let args = ["-C", "..", tool, "run", "bench/scene3d/live/preview", "--", "--site"]
+    guard tool != "" && runStep("Build Dock 07 and High Pass", "/usr/bin/env", args[..], dryRun) == 0 else {
+        return false
+    }
+    if !dryRun {
+        for name in benchmark.Assets {
+            let asset = format(path[..], "dist/bench/{name}") ?? ""
+            if !files.IsRegular(asset) {
+                println("Missing benchmark asset {}", name)
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func copyAsset(root: str, source: str, dest: str) -> bool uses /fs:rw, /io/stdout:wo {
+    var buf: [4096]u8
+    let path = format(buf[..], "{root}/{dest}") ?? ""
+    let copied = files.CopyFile(source, path)
+    if copied.err != 0 || copied.val == 0 {
+        println("Cannot stage {}", source)
+        return false
+    }
+    return true
+}
+
+func stageSite(root: str, bin: str, benchOnly: bool) -> bool uses /fs:rw, /proc:exec, /io/stdout:wo {
+    let args = ["-m", "700", "--", root]
+    guard root != "" && runStep("Create site context", "/bin/mkdir", args[..], false) == 0 else {
+        return false
+    }
+    var buf: [4096]u8
+    let dirs = ["bin", "dist/selena", "dist/bench", "public", "assets/brand"]
+    for dir in dirs {
+        let path = format(buf[..], "{root}/{dir}") ?? ""
+        if path == "" || fs.mkdir_all(path).err != 0 {
+            return false
+        }
+    }
+    if !copyAsset(root, "Dockerfile", "Dockerfile") || !copyAsset(root, "public/gpu.js", "public/gpu.js") {
+        return false
+    }
+    for name in benchmark.Assets {
+        let path = format(buf[..], "dist/bench/{name}") ?? ""
+        if !copyAsset(root, path, path) {
+            return false
+        }
+    }
+    if benchOnly {
+        return copyAsset(root, "dist/kuda-bench", "kuda-bench") && copyAsset(root, "../assets/brand/kuda-favicon.svg", "assets/brand/kuda-favicon.svg") && copyAsset(root, "../assets/brand/kuda-mark-transparent-dark.svg", "assets/brand/kuda-mark-transparent-dark.svg")
+    }
+    if !copyAsset(root, "dist/kuda-site", "kuda-site") || !copyAsset(root, bin, "bin/kuda") {
+        return false
+    }
+    let built = ["api.catalog", "classic.mjs", "prism.mjs", "client.wasm", "highlight.wasm", "selena/index.html", "selena/wide.html", "selena/knight.html", "selena/geometry.bin"]
+    for name in built {
+        let path = format(buf[..], "dist/{name}") ?? ""
+        if !copyAsset(root, path, path) {
+            return false
+        }
+    }
+    let public = ["app.css", "parallax.webp"]
+    for name in public {
+        let path = format(buf[..], "public/{name}") ?? ""
+        if !copyAsset(root, path, path) {
+            return false
+        }
+    }
+    let brand = format(buf[..], "{root}/assets/brand") ?? ""
+    return brand != "" && files.CopyTree("../assets/brand", brand).err == 0
+}
+
 func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo {
     var dryRun = false
     var buildOnly = false
     let argc = os.argc()
-    for i in 1..argc {
-        if os.argv(i) == "--dry-run" {
+    var context: str = ""
+    let benchOnly = argc == 3 && os.argv(1) == "--stage-benchmarks"
+    if argc == 3 && (os.argv(1) == "--stage" || benchOnly) && os.argv(2) != "" {
+        context = os.argv(2)
+    } else if argc > 1 {
+        if argc != 2 {
+            println("Use --dry-run, --build-only, --stage DIR or --stage-benchmarks DIR")
+            return 2
+        }
+        if os.argv(1) == "--dry-run" {
             dryRun = true
-        } else if os.argv(i) == "--build-only" {
+        } else if os.argv(1) == "--build-only" {
             buildOnly = true
         } else {
-            println("Unknown argument {}", os.argv(i))
+            println("Unknown argument {}", os.argv(1))
             return 2
         }
     }
     var kudaBin: str = os.env("KUDA_BIN") ?? ""
     if kudaBin.len == 0 {
         kudaBin = "../dist/kuda"
+    }
+    if benchOnly {
+        let serve = ["build", "--no-cache", "-o", "dist/kuda-bench", "benchmark/serve"]
+        if !buildBenchmark(kudaBin, false) || runStep("Build benchmark server", kudaBin, serve[..], false) != 0 {
+            return 4
+        }
+        if !stageSite(context, kudaBin, true) {
+            return 5
+        }
+        return 0
     }
     var siteImage: str = os.env("KUDA_SITE_IMAGE") ?? ""
     if siteImage.len == 0 {
@@ -151,7 +256,7 @@ func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo {
     if runStep("Build static kuda-site binary", kudaBin, binArgs[..], dryRun) != 0 {
         return 2
     }
-    if !buildSelena(kudaBin, dryRun) || !buildKnight(kudaBin, dryRun) {
+    if !buildSelena(kudaBin, dryRun) || !buildKnight(kudaBin, dryRun) || !buildBenchmark(kudaBin, dryRun) {
         return 4
     }
     var wasmArgs: [4]str = ["build", "--target=wasm32", "scene/classic/client.kd", "dist/client.wasm"]
@@ -173,43 +278,26 @@ func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo {
     if buildOnly {
         return 0
     }
-    var stageArgs: [6]str = ["-p", "/tmp/kuda-site-docker-ctx/bin", "/tmp/kuda-site-docker-ctx/dist", "/tmp/kuda-site-docker-ctx/public", "/tmp/kuda-site-docker-ctx/assets/brand", "/tmp/kuda-site-docker-ctx"]
-    if runStep("Stage Docker context dirs", "/bin/mkdir", stageArgs[..], dryRun) != 0 {
+    if context != "" {
+        return if stageSite(context, kudaBin, false) {
+            0
+        } else {
+            5
+        }
+    }
+    var path: [4096]u8
+    let tmp = os.env("TMPDIR") ?? "/tmp"
+    let pid = os.pid()
+    let stage = format(path[..], "{tmp}/kuda-site-{pid}") ?? ""
+    if !dryRun && !stageSite(stage, kudaBin, false) {
         return 5
     }
-    var cpSiteArgs: [2]str = ["dist/kuda-site", "/tmp/kuda-site-docker-ctx/kuda-site"]
-    if runStep("Copy kuda-site binary", "/bin/cp", cpSiteArgs[..], dryRun) != 0 {
-        return 5
+    defer {
+        if !dryRun {
+            let _ = files.RemoveAll(stage)
+        }
     }
-    var cpKudaArgs: [2]str = [kudaBin, "/tmp/kuda-site-docker-ctx/bin/kuda"]
-    if runStep("Copy kuda compiler", "/bin/cp", cpKudaArgs[..], dryRun) != 0 {
-        return 5
-    }
-    let cpPages = ["-a", "dist/selena", "dist/api.catalog", "/tmp/kuda-site-docker-ctx/dist/"]
-    if runStep("Copy Selena players and geometry", "/bin/cp", cpPages[..], dryRun) != 0 {
-        return 5
-    }
-    let cpHost = ["dist/classic.mjs", "dist/prism.mjs", "/tmp/kuda-site-docker-ctx/dist/"]
-    if runStep("Copy both Kuda browser modules", "/bin/cp", cpHost[..], dryRun) != 0 {
-        return 5
-    }
-    var cpWasmArgs: [2]str = ["dist/client.wasm", "/tmp/kuda-site-docker-ctx/dist/client.wasm"]
-    if runStep("Copy client.wasm", "/bin/cp", cpWasmArgs[..], dryRun) != 0 {
-        return 5
-    }
-    var cpHlWasmArgs: [2]str = ["dist/highlight.wasm", "/tmp/kuda-site-docker-ctx/dist/highlight.wasm"]
-    if runStep("Copy highlight.wasm", "/bin/cp", cpHlWasmArgs[..], dryRun) != 0 {
-        return 5
-    }
-    var cpPubArgs: [3]str = ["-a", "public/.", "/tmp/kuda-site-docker-ctx/public"]
-    if runStep("Copy public assets", "/bin/cp", cpPubArgs[..], dryRun) != 0 {
-        return 5
-    }
-    var cpBrandArgs: [3]str = ["-a", "../assets/brand/.", "/tmp/kuda-site-docker-ctx/assets/brand"]
-    if runStep("Copy canonical brand assets", "/bin/cp", cpBrandArgs[..], dryRun) != 0 {
-        return 5
-    }
-    var dockerBuildArgs: [6]str = ["build", "-t", siteImage, "-f", "Dockerfile", "/tmp/kuda-site-docker-ctx"]
+    let dockerBuildArgs = ["build", "-t", siteImage, stage]
     if runStep("Build container image", "/usr/bin/docker", dockerBuildArgs[..], dryRun) != 0 {
         return 6
     }
