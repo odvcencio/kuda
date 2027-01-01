@@ -1215,17 +1215,15 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
         s.priming = bind(s, s.prime, bindings)
         test = browser.Object.{ format: "depth24plus", depthCompare: "equal", depthWriteEnabled: false }
     }
-    // The full pipeline handles diffuse roughness, thin film and fuzz.
-    // Uniform scenes still create a single shading pipeline.
+    // Only compile groups that this scene uses.
     let objects = browser.Global().Object
-    if s.basicPBR && !s.fullPBR {
-        fragment.constants = objects.assign(fragment.constants ?? browser.Object.{  }, browser.Object.{ basicPBR: 1 })
-    }
-    s.pipeline = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, fragment: fragment, depthStencil: test })
-    if s.basicPBR && s.fullPBR {
-        let constants = objects.assign(browser.Object.{  }, fragment.constants ?? browser.Object.{  }, browser.Object.{ basicPBR: 1 })
-        let basic = objects.assign(browser.Object.{  }, fragment, browser.Object.{ constants: constants })
-        s.basicPipeline = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, fragment: basic, depthStencil: test })
+    for variant in s.finishes {
+        var shade = fragment
+        if s.openPBR {
+            let constants = objects.assign(browser.Object.{  }, fragment.constants ?? browser.Object.{  }, variant.features)
+            shade = objects.assign(browser.Object.{  }, fragment, browser.Object.{ constants: constants })
+        }
+        variant.pipeline = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, fragment: shade, depthStencil: test })
     }
     let sampler = d.createSampler(browser.Object.{ addressModeU: "repeat", addressModeV: "repeat", magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", maxAnisotropy: if s.mips {
         4
@@ -1363,16 +1361,18 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     // A pair of groups keeps both render bundles immutable.
     if s.screen {
         let alternate = base.concat([entry(33, s.temporal.frames[0])])
-        s.altGroup = bind(s, s.pipeline, alternate)
-        if s.basicPipeline {
-            s.basicAltGroup = bind(s, s.basicPipeline, alternate)
+        for variant in s.finishes {
+            variant.altGroup = bind(s, variant.pipeline, alternate)
         }
+        s.altGroup = s.finishes[0].altGroup
         base.push(entry(33, s.temporal.frames[1]))
     }
-    s.group = bind(s, s.pipeline, base)
-    if s.basicPipeline {
-        s.basicGroup = bind(s, s.basicPipeline, base)
+    for variant in s.finishes {
+        variant.group = bind(s, variant.pipeline, base)
     }
+    // Keep the first material group as the default for the scene pass.
+    s.pipeline = s.finishes[0].pipeline
+    s.group = s.finishes[0].group
 }
 
 // Dynamic meshes keep their index buffer and a conservative local bound.
@@ -1448,11 +1448,52 @@ func instanceUV(item: browser.Value, index: f64) -> browser.Value {
     return [u, v, w * item.surface[1], h * item.surface[2]]
 }
 
+// Split on thin film, then fuzz, then rough diffuse. A group can omit
+// a layer only if none of its meshes use it. Clear coat follows the
+// same rule without adding a fifth pipeline.
+func finishVariant(variants: browser.Value, active: browser.Value, material: browser.Value) -> browser.Value {
+    let film = (material.thin_film_weight ?? 0) > 0
+    let diffuse = (material.base_diffuse_roughness ?? 0) > 0
+    let fuzz = (material.fuzz_weight ?? 0) > 0
+    let coat = (material.coat_weight ?? 0) > 0
+    let key = if film {
+        3
+    } else if fuzz {
+        2
+    } else if diffuse {
+        1
+    } else {
+        0
+    }
+    if !variants[key] {
+        let fresh = browser.Object.{ features: browser.Object.{ withFilm: 0, roughDiffuse: 0, withFuzz: 0, withCoat: 0 } }
+        variants[key] = fresh
+        active.push(fresh)
+    }
+    let used = variants[key].features
+    if film {
+        used.withFilm = 1
+    }
+    if diffuse {
+        used.roughDiffuse = 1
+    }
+    if fuzz {
+        used.withFuzz = 1
+    }
+    if coat {
+        used.withCoat = 1
+    }
+    return variants[key]
+}
+
 // Each draw owns a fixed range of source and compacted instance IDs.
 // The GPU writes instanceCount. No indirect first-instance feature is needed.
 func geometry(s: browser.Value, config: browser.Value) {
     let env = browser.Global()
     let u = env.GPUBufferUsage
+    let variants = []
+    let plain = browser.Object.{  }
+    s.finishes = []
     var n = 0
     for item in config.meshes {
         require(item.rows.constructor == env.Float32Array && item.rows.length > 0 && item.rows.length % 20 == 0, "expected 80-byte instance rows")
@@ -1510,19 +1551,16 @@ func geometry(s: browser.Value, config: browser.Value) {
             }
         }
         require(item.surface.length == 4 && env.Number.isInteger(item.surface[0]) && item.surface[0] >= 0 && item.surface[0] < config.layers, "invalid texture layer")
-        // The layer index is fixed for all instances, including the
-        // alternate mesh. Material maps can still vary per fragment.
-        if config.openPBR {
-            let material = config.openPBR[item.surface[0]]
-            mesh.basicPBR = (material.base_diffuse_roughness ?? 0) == 0 && (material.fuzz_weight ?? 0) == 0 && (material.thin_film_weight ?? 0) == 0
-            if mesh.low {
-                mesh.low.basicPBR = mesh.basicPBR
-            }
-            if mesh.basicPBR {
-                s.basicPBR = true
-            } else {
-                s.fullPBR = true
-            }
+        // Material indices are fixed for every instance, including the
+        // alternate mesh. Keep just one set of constants per group.
+        let material = if config.openPBR {
+            config.openPBR[item.surface[0]]
+        } else {
+            plain
+        }
+        mesh.finish = finishVariant(variants, s.finishes, material)
+        if mesh.low {
+            mesh.low.finish = mesh.finish
         }
         let atlas = (item.uvRects ?? null) != null
         for i in 0..mesh.instances {
@@ -1974,12 +2012,12 @@ func projectPart(s: browser.Value, enc: browser.Value, kind: str, base: browser.
             }
             var next = pipeline
             var inputs = group
-            if kind == "scene" && s.basicPipeline && mesh.basicPBR {
-                next = s.basicPipeline
+            if kind == "scene" && mesh.finish.pipeline != pipeline {
+                next = mesh.finish.pipeline
                 inputs = if key == "alternate" {
-                    s.basicAltGroup
+                    mesh.finish.altGroup
                 } else {
-                    s.basicGroup
+                    mesh.finish.group
                 }
             }
             if next != active {
@@ -3477,7 +3515,8 @@ func lighting(s: browser.Value) -> str {
         code += openpbr.shader()
     }
     if layers {
-        code += "override basicPBR:bool = false;\n"
+        code += "override withFilm:bool = true;\noverride roughDiffuse:bool = true;\n"
+        code += "override withFuzz:bool = true;\noverride withCoat:bool = true;\n"
     }
     if mirror && mirror.water {
         code += waterShader()
@@ -3585,7 +3624,10 @@ func lighting(s: browser.Value) -> str {
             if s.grains {
                 code += "    p.surface.w *= grain.weight; p.ior.w *= grain.weight;\n"
             }
-            code += "    if basicPBR \x7b p.surface.z = 0.; p.fuzz.w = 0.; p.optical.x = 0.; }\n"
+            code += "    if !roughDiffuse \x7b p.surface.z = 0.; }\n"
+            code += "    if !withFuzz \x7b p.fuzz.w = 0.; }\n"
+            code += "    if !withFilm \x7b p.optical.x = 0.; }\n"
+            code += "    if !withCoat \x7b p.coat.w = 0.; }\n"
             code += "    let albedo = " + basePigment(s, "saturate(p.base.xyz*v.tint.rgb)") + ";\n"
             code += "    p.base = vec4f(albedo,p.base.w);\n"
             if s.decalFinish {
