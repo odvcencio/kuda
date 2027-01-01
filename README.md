@@ -8,7 +8,7 @@
 
 # Kuda (`δ&` — *Delta Andromedae*)
 
-Kuda is a systems language with no garbage collector and no external toolchain. The `uses` row of `main`, such as `uses /fs:ro`, lists everything a program may touch, and the compiler refuses a program that touches more. One self-hosted pure-Kuda binary of about 15 MB (`15.7 MB` / `~15.0 MiB` on Linux/amd64) bundles the compiler, formatter, strict linter, test runner, formal verifier, fact checker, LSP/MCP servers, Selena shader compiler, and 59 embedded `std.*` modules (plus 7 `--browser=` WebGPU modules). It builds programs for Linux, macOS, Windows, iOS, WebAssembly, the browser, and NVIDIA GPUs with zero external dependencies.
+Kuda is a systems language with no garbage collector and no external toolchain. The `uses` row of `main`, such as `uses /fs:ro`, lists everything a program may touch, and the compiler refuses a program that touches more. One self-hosted pure-Kuda binary of about 17 MB (`16.9 MB` / `~16.1 MiB` on Linux/amd64) bundles the compiler, formatter, strict linter, test runner, formal verifier, fact checker, LSP/MCP servers, Selena shader compiler, and 59 embedded `std.*` modules (plus 7 `--browser=` WebGPU modules). It builds programs for Linux, macOS, Windows, iOS, WebAssembly, the browser, and NVIDIA GPUs with zero external dependencies.
 
 The documentation site is [kuda.m31labs.dev](https://kuda.m31labs.dev).
 
@@ -87,10 +87,10 @@ install -D -m 755 bin/kuda "$HOME/.local/bin/kuda"
 
 ```text
 $ kuda version
-kuda 0.24.2 (pure-Kuda native compiler, linux/amd64)
+kuda 0.30.0 (pure-Kuda native compiler, linux/amd64)
 ```
 
-(The compiler version string and latest Git tag are `0.24.2` until the upcoming `v0.30.0` release-candidate bump and tag land.)
+(The `v0.30.0` Git tag and GitHub Release are held pending maintainer sign-off.)
 
 **From source.** Kuda is written in Kuda, so you need a working `kuda` first. In a checkout of this repository:
 
