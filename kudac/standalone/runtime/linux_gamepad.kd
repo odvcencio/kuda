@@ -3,9 +3,33 @@ pkg system
 // Linux joydev exposes calibrated axes and initial state on open. Query its
 // mappings instead of assuming a particular USB driver's button ordering.
 const (
-    LinuxPadAxes: usize = 0x80406a32 // JSIOCGAXMAP
-    LinuxPadButtons: usize = 0x84006a34 // JSIOCGBTNMAP
-    LinuxPadRetry: u64 = 500000000
+    LinuxPadAxesIoctl: usize = 0x80406a32 // JSIOCGAXMAP
+    LinuxPadButtonsIoctl: usize = 0x84006a34 // JSIOCGBTNMAP
+    LinuxPadAxesBytes: i64 = 64
+    LinuxPadButtonsBytes: i64 = 1024
+    LinuxPadOpenFlags: usize = 0x20800 // O_NONBLOCK | O_NOFOLLOW
+    LinuxPadRetryNs: u64 = 500000000
+    LinuxPadEventBytes: usize = 8
+    LinuxPadMaxBatches: usize = 8
+    LinuxPadErrAgain: i64 = -11
+    LinuxPadErrIntr: i64 = -4
+    LinuxPadEventButton: u8 = 1u8
+    LinuxPadEventAxis: u8 = 2u8
+    LinuxPadEventTypeMask: u8 = 127u8
+    LinuxPadBtnTL2: u16 = 0x138
+    LinuxPadBtnTR2: u16 = 0x139
+    LinuxPadAbsX: u8 = 0
+    LinuxPadAbsY: u8 = 1
+    LinuxPadAbsZ: u8 = 2
+    LinuxPadAbsRX: u8 = 3
+    LinuxPadAbsRY: u8 = 4
+    LinuxPadAbsRZ: u8 = 5
+    LinuxPadAbsGas: u8 = 9
+    LinuxPadAbsBrake: u8 = 10
+    LinuxPadAbsHat0X: u8 = 16
+    LinuxPadAbsHat0Y: u8 = 17
+    LinuxPadAbsHat2X: u8 = 20
+    LinuxPadAbsHat2Y: u8 = 21
 )
 
 var linuxPadPacket: [512]u8
@@ -24,6 +48,10 @@ var linuxPadHatX: i32
 
 var linuxPadHatY: i32
 
+var linuxPadAnalogLeft: bool
+
+var linuxPadAnalogRight: bool
+
 func linuxPadClose() {
     if linuxPadFD >= 0 {
         fs_close(linuxPadFD)
@@ -32,6 +60,8 @@ func linuxPadClose() {
     linuxPadRetryAt = 0
     linuxPadHatX = 0
     linuxPadHatY = 0
+    linuxPadAnalogLeft = false
+    linuxPadAnalogRight = false
     for i in 0..linuxPadState.len {
         linuxPadState[i] = 0
     }
@@ -42,15 +72,15 @@ func linuxPadConnect() -> bool {
     if now < linuxPadRetryAt {
         return false
     }
-    linuxPadRetryAt = now + LinuxPadRetry
+    linuxPadRetryAt = now + LinuxPadRetryNs
     let devices = ["/dev/input/js0", "/dev/input/js1", "/dev/input/js2", "/dev/input/js3"]
     for i in 0..devices.len {
-        let device = open(devices[i], 2048, 0) // O_NONBLOCK
+        let device = open(devices[i], LinuxPadOpenFlags, 0)
         if device.err != 0 {
             continue
         }
         let fd = device.val as usize
-        if sys(16, fd, LinuxPadAxes, (&linuxPadAxes[0]) as usize, 0, 0, 0) == 0 && sys(16, fd, LinuxPadButtons, (&linuxPadButtons[0]) as usize, 0, 0, 0) == 0 {
+        if sys(16, fd, LinuxPadAxesIoctl, (&linuxPadAxes[0]) as usize, 0, 0, 0) == LinuxPadAxesBytes && sys(16, fd, LinuxPadButtonsIoctl, (&linuxPadButtons[0]) as usize, 0, 0, 0) == LinuxPadButtonsBytes {
             linuxPadFD = device.val
             return true
         }
@@ -80,65 +110,84 @@ func linuxPadMask(code: u16) -> i32 {
     }
 }
 
+func linuxPadHat(value: i32) -> i32 {
+    if value < 0 {
+        return 1
+    }
+    if value > 0 {
+        return 2
+    }
+    return 0
+}
+
+func linuxPadInvertY(value: i32) -> i32 {
+    // Up is positive in XInput. Saturate the asymmetric endpoint.
+    if value == -32768 {
+        return 32767
+    }
+    return 0 - value
+}
+
 func linuxPadEvent(kind: u8, index: usize, value: i32) {
     // JS_EVENT_INIT (0x80) carries the same payload as a live change.
-    let event = kind & 127u8
-    if event == 1u8 && index < linuxPadButtons.len {
+    let event = kind & LinuxPadEventTypeMask
+    if event == LinuxPadEventButton && index < linuxPadButtons.len {
         let code = linuxPadButtons[index]
-        if code == 0x138 || code == 0x139 {
-            linuxPadState[1 + (code - 0x138) as usize] = if value != 0 {
-                255
-            } else {
-                0
+        if code == LinuxPadBtnTL2 {
+            if !linuxPadAnalogLeft {
+                linuxPadState[1] = if value != 0 {
+                    255
+                } else {
+                    0
+                }
+            }
+        } else if code == LinuxPadBtnTR2 {
+            if !linuxPadAnalogRight {
+                linuxPadState[2] = if value != 0 {
+                    255
+                } else {
+                    0
+                }
             }
         } else if value != 0 {
             linuxPadState[0] |= linuxPadMask(code)
         } else {
             linuxPadState[0] &= ~linuxPadMask(code)
         }
-    } else if event == 2u8 && index < linuxPadAxes.len {
-        let axis = linuxPadAxes[index]
-        if axis == 16 || axis == 17 {
-            let hat = if value < 0 {
-                1
-            } else if value > 0 {
-                2
-            } else {
-                0
-            }
-            if axis == 16 {
-                linuxPadHatX = hat << 2
-            } else {
-                linuxPadHatY = hat
-            }
-        } else if axis == 2 || axis == 5 || axis == 9 || axis == 10 {
-            // ABS_Z/RZ or ABS_BRAKE/GAS. Convert signed joydev to a byte.
-            let trigger = (value + 32768) >> 8
-            if axis == 2 || axis == 10 {
-                linuxPadState[1] = trigger
-            } else {
-                linuxPadState[2] = trigger
-            }
-        } else if axis == 0 || axis == 3 {
-            let x = if axis == 0 {
-                3
-            } else {
-                5
-            }
-            linuxPadState[x] = value
-        } else if axis == 1 || axis == 4 {
-            // Up is positive in XInput. Saturate the asymmetric endpoint.
-            let y = if axis == 1 {
-                4
-            } else {
-                6
-            }
-            linuxPadState[y] = if value == -32768 {
-                32767
-            } else {
-                0 - value
-            }
-        }
+        return
+    }
+    if event != LinuxPadEventAxis || index >= linuxPadAxes.len {
+        return
+    }
+    let axis = linuxPadAxes[index]
+    match axis {
+        LinuxPadAbsHat0X => {
+            linuxPadHatX = linuxPadHat(value) << 2
+        },
+        LinuxPadAbsHat0Y => {
+            linuxPadHatY = linuxPadHat(value)
+        },
+        LinuxPadAbsZ | LinuxPadAbsBrake | LinuxPadAbsHat2Y => {
+            linuxPadAnalogLeft = true
+            linuxPadState[1] = (value + 32768) >> 8
+        },
+        LinuxPadAbsRZ | LinuxPadAbsGas | LinuxPadAbsHat2X => {
+            linuxPadAnalogRight = true
+            linuxPadState[2] = (value + 32768) >> 8
+        },
+        LinuxPadAbsX => {
+            linuxPadState[3] = value
+        },
+        LinuxPadAbsY => {
+            linuxPadState[4] = linuxPadInvertY(value)
+        },
+        LinuxPadAbsRX => {
+            linuxPadState[5] = value
+        },
+        LinuxPadAbsRY => {
+            linuxPadState[6] = linuxPadInvertY(value)
+        },
+        _ => {},
     }
 }
 
@@ -147,20 +196,20 @@ func linuxPadPoll(mut input: []mut i32) {
         return
     }
     // Bound the drain even when a device continuously produces events.
-    for batch in 0..8 {
+    for batch in 0..LinuxPadMaxBatches {
         let n = sys(0, linuxPadFD as usize, (&linuxPadPacket[0]) as usize, linuxPadPacket.len, 0, 0, 0)
-        if n == -11 {
+        if n == LinuxPadErrAgain {
             break
         }
-        if n == -4 {
+        if n == LinuxPadErrIntr {
             continue
         }
-        if n <= 0 || n % 8 != 0 {
+        if n <= 0 || (n as usize) % LinuxPadEventBytes != 0 {
             linuxPadClose()
             return
         }
-        for i in 0..(n as usize) / 8 {
-            let offset = i * 8
+        for i in 0..(n as usize) / LinuxPadEventBytes {
+            let offset = i * LinuxPadEventBytes
             let value = ((linuxPadPacket[offset + 4] as u16) | ((linuxPadPacket[offset + 5] as u16) << 8u16)) as i16
             linuxPadEvent(linuxPadPacket[offset + 6], linuxPadPacket[offset + 7] as usize, value as i32)
         }
