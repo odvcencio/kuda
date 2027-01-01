@@ -222,6 +222,28 @@ Supply a square linear RGBA8 array matching `textureSide`. Each channel is neutr
 
 With `std.scene3d`, place the detail map in a separate layer of `config.materials` and set `config.details` to an array of entries like `browser.Object.{ layer: 0, source: 1, repeat: [6, 3], strength: 0.85 }`. Each base layer can have one detail source. The live camera and textured stills sample the detail map. Planar mirrors and reflection probes use the base maps.
 
+### Vary a repeated surface
+
+Set `detail.seed` to break up visible rows of dents, flecks or pores. Start with a seamless tile. Kuda blends translated copies of it, keeping the normal directions in the same UV frame. A given seed produces the same pattern as the camera moves.
+
+```kuda
+let copper = browser.Object.{
+    color: "#c77d4f",
+    metallic: 0.86,
+    roughness: 0.36,
+    detail: browser.Object.{ surface: pores, repeat: [24, 8], strength: 0.6, seed: 91267 },
+}
+let world = scene.create(browser.Object.{ textureSide: 128 })
+scene.sphere(world, [0, 1, 0], 1, copper)
+scene.show(world)
+```
+
+Here `pores` is a 128 × 128 detail map in the format above. Choose an integer seed from 0 to 4,294,967,295. Seeded maps need whole repeats, with at most 65,536 texels per axis after repetition. The pattern wraps at the edge of the base texture. Leave the seed unset for features that must line up, such as machined grooves.
+
+For a close-up that covers much of the screen, try adding `detailPages: browser.Object.{ capacity: 64, perFrame: 4 }` to `scene.create`. The GPU remembers 128 × 128 patches of seeded detail and fills up to four requested patches per frame. Until a patch arrives, the shader computes the same texels directly. Traced photos always compute them directly. No CPU readback or texture downloads are needed.
+
+The cache is off by default. An empty settings object uses the values above. Set `capacity` from 1 to 256 and `perFrame` from 1 to the smaller of 32 and `capacity`. Each slot costs about 65 KiB including its filtering border. All seeded materials share the pool. Their combined layout can cover up to 262,144 virtual pages. The cache adds scheduling work and may cost more than direct shading for small objects or fast cuts. With `std.scene3d`, use the same settings on `config.detailPages` and set `seed` on each chosen entry in `config.details`.
+
 ## Paint a decal on a material
 
 Give a metal case a painted band without changing the mesh or increasing the resolution of every texture. This example adds a matte diagonal stripe over the finish. The stripe follows the mesh UVs.
