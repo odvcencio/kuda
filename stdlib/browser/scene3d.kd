@@ -1759,6 +1759,9 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
             setupSpots(s, config)
         }
         geometry(s, config)
+        if (config.gpuBudgetMs ?? null) != null {
+            prepareBudget(s, config.gpuBudgetMs)
+        }
     }, |error: browser.Value| {
         destroyScene3D(s)
         browser.Throw(error)
@@ -2104,6 +2107,100 @@ func reusableShadows(s: browser.Value, frame: browser.Value, poses: browser.Valu
     }
 }
 
+// Bracket the submitted scene, including optional simulation, shadow and
+// film passes. A busy readback skips new samples, never the user's frame.
+func prepareBudget(s: browser.Value, target: f64) {
+    let env = browser.Global()
+    let d = s.device
+    let u = env.GPUBufferUsage
+    let report = browser.Object.{ targetMs: setting(target, 0.1, 1000), available: d.features.has("timestamp-query"), gpuMs: null, samples: 0, radiusScale: 1 }
+    s.timing = report
+    if !report.available {
+        return
+    }
+    let b = browser.Object.{ report: report, index: 0, pending: false, step: 8, hold: 0, checkDrop: false, limit: 0.8 * target }
+    b.start = browser.Object.{ label: "begin frame", timestampWrites: browser.Object.{ beginningOfPassWriteIndex: 0 } }
+    b.stop = browser.Object.{ label: "end frame", timestampWrites: browser.Object.{ endOfPassWriteIndex: 1 } }
+    b.queries = d.createQuerySet(browser.Object.{ type: "timestamp", count: 8 })
+    s.owned.push(b.queries)
+    b.start.timestampWrites.querySet = b.queries
+    b.stop.timestampWrites.querySet = b.queries
+    b.resolve = allocate(s, 64, u.QUERY_RESOLVE + u.COPY_SRC)
+    b.read = allocate(s, 64, u.MAP_READ + u.COPY_DST)
+    b.values = browser.New(env.Float64Array, 4)
+    if s.stableDetail {
+        b.frame = browser.New(env.Float32Array, 68)
+    }
+    s.budget = b
+}
+
+// A missed budget restores the author's full simplification allowance.
+// After that, require a cheaper view before trying more detail again.
+// Tightening the radius gradually avoids oscillation near a transition.
+func adaptDetail(b: browser.Value) {
+    let ms = b.report.gpuMs
+    let target = b.report.targetMs
+    if ms > target {
+        if b.step < 8 {
+            b.checkDrop = true
+        }
+        b.step = 8
+        b.hold = 2
+    } else if b.hold > 0 {
+        if b.checkDrop {
+            // A sub-tick result can round to zero. Never lock recovery at zero.
+            if ms > 0 {
+                b.limit = browser.Global().Math.min(0.8 * target, 0.9 * ms)
+            }
+            b.checkDrop = false
+        }
+        b.hold -= 1
+    } else if b.step > 0 && ms < b.limit {
+        b.limit = 0.8 * target
+        b.step -= 1
+    }
+    b.report.radiusScale = b.step / 8
+}
+
+func readBudget(s: browser.Value) {
+    let env = browser.Global()
+    let b = s.budget
+    b.index = 0
+    b.pending = b.read.mapAsync(env.GPUMapMode.READ).then(|unused: browser.Value| {
+        if s.closed {
+            return
+        }
+        let pairs = browser.New(env.BigUint64Array, b.read.getMappedRange())
+        var count = 0
+        for i in 0..4 {
+            let delta = env.Number(pairs[2 * i + 1] - pairs[2 * i])
+            if delta >= 0 && delta < 10000000000 {
+                b.values[count] = delta / 1000000
+                count += 1
+            }
+        }
+        b.read.unmap()
+        b.pending = false
+        if count >= 3 {
+            // Nearest-rank 75th percentile ignores isolated timing spikes.
+            b.values.subarray(0, count).sort()
+            b.report.gpuMs = b.values[env.Math.ceil(count * 0.75) - 1]
+            b.report.samples += count
+            if b.frame {
+                adaptDetail(b)
+            }
+        }
+    }, |error: browser.Value| {
+        b.pending = false
+        if s.closed {
+            return
+        }
+        b.report.available = false
+        b.step = 8
+        b.report.radiusScale = 1
+    })
+}
+
 @export("renderScene3D")
 func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value, lights: browser.Value) {
     let env = browser.Global()
@@ -2135,7 +2232,21 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
         beginTemporal(s, frame)
     }
     let reuse = reusableShadows(s, frame, poses, lights)
-    d.queue.writeBuffer(s.frame, 0, frame)
+    let b = s.budget
+    let measure = b && b.report.available && !b.pending && !s.exposing && !s.tracing
+    if b && b.frame {
+        // Camera padding is private to this upload. Leave the caller's
+        // 68-float frame and its 3D camera position intact.
+        b.frame.set(frame)
+        b.frame[55] = if s.exposing {
+            0
+        } else {
+            b.step / 8
+        }
+        d.queue.writeBuffer(s.frame, 0, b.frame)
+    } else {
+        d.queue.writeBuffer(s.frame, 0, frame)
+    }
     d.queue.writeBuffer(s.poses, 0, poses)
     if s.panels {
         d.queue.writeBuffer(s.panels.axes, 0, s.panels.data)
@@ -2147,6 +2258,10 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
         d.queue.writeBuffer(s.lights, 0, lights)
     }
     let enc = d.createCommandEncoder()
+    if measure {
+        b.start.timestampWrites.beginningOfPassWriteIndex = b.index
+        enc.beginComputePass(b.start).end()
+    }
     if s.pool {
         updatePool(s.pool, enc)
     }
@@ -2213,7 +2328,21 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
         fullscreen(enc, "bloom", s.post.first, s.post.read, s.post.glow)
         fullscreen(enc, "composite", s.post.last, s.post.join, s.context.getCurrentTexture().createView())
     }
+    if measure {
+        b.stop.timestampWrites.endOfPassWriteIndex = b.index + 1
+        enc.beginComputePass(b.stop).end()
+        if b.index == 6 {
+            enc.resolveQuerySet(b.queries, 0, 8, b.resolve, 0)
+            enc.copyBufferToBuffer(b.resolve, 0, b.read, 0, 64)
+        }
+    }
     d.queue.submit([enc.finish()])
+    if measure {
+        b.index += 2
+        if b.index == 8 {
+            readBudget(s)
+        }
+    }
     if s.shadowKey {
         s.shadowKey.valid = true
     }
@@ -2466,7 +2595,11 @@ func culling(s: browser.Value) -> str {
         // before reducing it again. Never postpone a closer view.
         code += "            let history=arrayLength(&ids)-arrayLength(&objects)+id.x;\n"
         code += "            let stable=(src.refs.w&4u)!=0u;\n"
-        code += "            let limit=src.bounds.w*select(1.,.875,stable && ids[history]==1u);\n"
+        if s.budget {
+            code += "            let limit=src.bounds.w*select(1.,f.eye.w,stable)*select(1.,.875,stable && ids[history]==1u);\n"
+        } else {
+            code += "            let limit=src.bounds.w*select(1.,.875,stable && ids[history]==1u);\n"
+        }
         code += "            if max(projected.x,projected.y)<limit*(p.w-r.w) " + open + "\n"
     } else {
         code += "            if (max(projected.x,projected.y)<src.bounds.w*(p.w-r.w)) " + open + "\n"

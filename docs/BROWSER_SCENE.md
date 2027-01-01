@@ -182,6 +182,22 @@ The second argument is a radius in pixels from 1 to 32768. The camera uses the s
 
 `scene.simplify` runs on the CPU. It contracts short edges while preserving open boundaries and the two sides of split UV and normal seams. It returns `null` if it can't cut at least 10% of the triangles. Both meshes use memory, so start with dense objects repeated across the scene. Check the change in motion, especially on small glossy objects and fine patterns. Leave `g.lod` unset to keep the original at every distance.
 
+### Spend spare GPU time on geometry
+
+Set a GPU time target before `scene.show` to keep more detail in lighter views.
+
+```kuda
+let world = scene.create(browser.Object.{ gpuBudgetMs: 6.5 })
+```
+
+Choose a target in milliseconds from 0.1 to 1,000. Leave room for the browser and other work. For instance, 120 Hz gives the whole frame 8.33 ms. A GPU target of 6.5 ms reserves some of that time. The renderer keeps submitting frames at the application's pace.
+
+The renderer measures groups of four GPU frames. It uses the third shortest time to ignore one isolated spike. Under light load it gradually shrinks the switching radius of meshes made by `scene.simplify`. A missed target restores the full radius. The controller waits for a cheaper view before retrying a costly increase in detail. It never exceeds the radius you chose. Resolution, materials, lighting and shadows stay fixed. The low-level `std.scene3d` setting is `config.gpuBudgetMs`. Set `lod.stable: true` to include an authored alternate mesh in this policy.
+
+Read `world.timing` after showing the scene, or `renderer.timing` with `std.scene3d`. It reports `targetMs`, `available`, `samples`, `gpuMs` (initially `null`) and `radiusScale` (0 keeps the original, 1 permits the full switching radius). Read it again after a resize. The measurement covers the scene's GPU passes. It excludes CPU work and presentation. The renderer keeps drawing while a readback is pending, so some frames go unmeasured.
+
+This setting is off by default. Kuda requests WebGPU's `timestamp-query` feature when available. If you supply a device, request that feature when creating it. Without it, `available` is false and meshes use their original switching radius.
+
 ## Choose how it looks
 
 | Setting | Meaning |
