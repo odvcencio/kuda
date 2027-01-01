@@ -1061,6 +1061,139 @@ func proofReceipts() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:
         eprintln("FAIL receipt without proof_sha256 passed --require-proof: [{}]", text())
         return false
     }
+    // Confirm no staged temp files remain after atomic 4-file publish.
+    let lsFolder: [2]str = ["-a", folder]
+    if run("/bin/ls", lsFolder[..]) != 0 || str.contains(text(), ".kuda-build-") || str.contains(text(), ".kuda-proof-") {
+        eprintln("FAIL stray staged temp file left in {}: [{}]", folder, text())
+        return false
+    }
+    // Passing --proof=<out>.proof.json must fail cleanly without clobbering the input file.
+    let selfProofBin = path("self_proof_app")
+    let selfProofPath = cat(selfProofBin, ".proof.json")
+    let selfProofBody = "{\"verdict\":\"VERIFIED UNSAT\",\"ok\":true}\n"
+    if !save(selfProofPath, selfProofBody.bytes()) {
+        return false
+    }
+    let selfProofBuild: [6]str = ["build", mode(), cat("--proof=", selfProofPath), "-o", selfProofBin, src]
+    if run(compiler, selfProofBuild[..]) == 0 || !str.contains(text(), "the build reads this file") {
+        eprintln("FAIL build accepted --proof targeting <output>.proof.json: [{}]", text())
+        return false
+    }
+    if fs.exists(selfProofBin) {
+        eprintln("FAIL self-proof collision created output binary")
+        return false
+    }
+    arena spbuf(4096) {
+        let kept = fs.read_file(spbuf, selfProofPath) ?? b""
+        if kept.as_str() != selfProofBody {
+            eprintln("FAIL self-proof collision clobbered input proof file")
+            return false
+        }
+    }
+    // Rebuilding the same output path with --target=wasm32 removes stale .proof.json
+    // and fails closed if .proof.json is a symlink or a directory.
+    let wasmSrc = path("stale_wasm.kd")
+    let wasmOut = path("stale_wasm_app")
+    let wasmProof = cat(wasmOut, ".proof.json")
+    let wasmSeal = cat(wasmOut, ".seal.json")
+    let wasmFacts = cat(wasmOut, ".facts.json")
+    if !save(wasmSrc, b"pkg stalewasm\n@export(\"f\")\nfunc f() -> i32 { return 7 }\nfunc main() -> i32 { return 0 }\n") {
+        return false
+    }
+    let seedWasmBuild: [7]str = ["build", mode(), "--facts", cat("--proof=", lratPath), "-o", wasmOut, wasmSrc]
+    if run(compiler, seedWasmBuild[..]) != 0 || !fs.exists(wasmProof) || !fs.exists(wasmSeal) || !fs.exists(wasmFacts) {
+        eprintln("FAIL seeding sealed wasm target build: [{}]", text())
+        return false
+    }
+    let wasmBuild: [5]str = ["build", "--target=wasm32", "-o", wasmOut, wasmSrc]
+    if run(compiler, wasmBuild[..]) != 0 || fs.exists(wasmProof) || fs.exists(wasmSeal) || fs.exists(wasmFacts) {
+        eprintln("FAIL --target=wasm32 did not remove stale sidecars: [{}]", text())
+        return false
+    }
+    arena wmagic(16384) {
+        let gotWasm = fs.read_file(wmagic, wasmOut) ?? b""
+        if gotWasm.len < 4 || gotWasm[0] != 0u8 || gotWasm[1] != 97u8 || gotWasm[2] != 115u8 || gotWasm[3] != 109u8 {
+            eprintln("FAIL --target=wasm32 output missing WebAssembly magic header")
+            return false
+        }
+    }
+    // Single-file wasm32 input named <output>.proof.json must not be deleted as stale.
+    let sideInputOut = path("side_input_wasm")
+    let sideInputSrc = cat(sideInputOut, ".proof.json")
+    let sideInputBody = "pkg sideinput\n@export(\"f\")\nfunc f() -> i32 { return 9 }\n"
+    if !save(sideInputSrc, sideInputBody.bytes()) {
+        return false
+    }
+    let sideInputBuild: [5]str = ["build", "--target=wasm32", "-o", sideInputOut, sideInputSrc]
+    if run(compiler, sideInputBuild[..]) == 0 || !str.contains(text(), "the build reads this file") {
+        eprintln("FAIL --target=wasm32 accepted input named <output>.proof.json: [{}]", text())
+        return false
+    }
+    arena sibuf(4096) {
+        let keptSideIn = fs.read_file(sibuf, sideInputSrc) ?? b""
+        if keptSideIn.as_str() != sideInputBody {
+            eprintln("FAIL --target=wasm32 modified or deleted input <output>.proof.json")
+            return false
+        }
+    }
+    // Embedded asset named <output>.proof.json must not be deleted as stale.
+    let embedInputOut = path("embed_input_app")
+    let embedInputAsset = cat(embedInputOut, ".proof.json")
+    let embedInputBody = "asset-bytes"
+    if !save(embedInputAsset, embedInputBody.bytes()) {
+        return false
+    }
+    let embedInputBuild: [6]str = ["build", "--embed", cat("data=", embedInputAsset), "-o", embedInputOut, wasmSrc]
+    if run(compiler, embedInputBuild[..]) == 0 || !str.contains(text(), "the build reads this file") {
+        eprintln("FAIL build accepted --embed asset named <output>.proof.json: [{}]", text())
+        return false
+    }
+    arena eibuf(4096) {
+        let keptEmbedIn = fs.read_file(eibuf, embedInputAsset) ?? b""
+        if keptEmbedIn.as_str() != embedInputBody {
+            eprintln("FAIL build modified or deleted --embed asset <output>.proof.json")
+            return false
+        }
+    }
+    let wasmSentinel = b"keep-wasm-bytes"
+    if !save(wasmOut, wasmSentinel) {
+        return false
+    }
+    let lnWasmProof: [3]str = ["-s", lratPath, wasmProof]
+    if run("/bin/ln", lnWasmProof[..]) != 0 {
+        return false
+    }
+    if run(compiler, wasmBuild[..]) == 0 || !str.contains(text(), "not a regular file") {
+        eprintln("FAIL --target=wasm32 did not refuse symlink .proof.json: [{}]", text())
+        return false
+    }
+    arena wpbuf(4096) {
+        let keptWasm = fs.read_file(wpbuf, wasmOut) ?? b""
+        if keptWasm.as_str() != wasmSentinel.as_str() {
+            eprintln("FAIL --target=wasm32 modified output when stale .proof.json was a symlink")
+            return false
+        }
+    }
+    fs.unlink(wasmProof)
+    let mkWasmDir: [2]str = ["-p", wasmProof]
+    if run("/bin/mkdir", mkWasmDir[..]) != 0 {
+        return false
+    }
+    if run(compiler, wasmBuild[..]) == 0 || !str.contains(text(), "not a regular file") {
+        eprintln("FAIL --target=wasm32 did not refuse directory .proof.json: [{}]", text())
+        return false
+    }
+    let rmWasmDir: [2]str = ["-rf", wasmProof]
+    if run("/bin/rm", rmWasmDir[..]) != 0 {
+        return false
+    }
+    arena wpbuf2(4096) {
+        let keptWasm2 = fs.read_file(wpbuf2, wasmOut) ?? b""
+        if keptWasm2.as_str() != wasmSentinel.as_str() {
+            eprintln("FAIL --target=wasm32 modified output when stale .proof.json was a directory")
+            return false
+        }
+    }
     // --proof without --seal is refused.
     let noSeal: [5]str = ["build", cat("--proof=", lratPath), "-o", path("noseal_app"), src]
     if run(compiler, noSeal[..]) != 2 || !str.contains(text(), "--proof needs --seal") {
