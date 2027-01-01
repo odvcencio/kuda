@@ -188,6 +188,241 @@ func texture(s: browser.Value, size: browser.Value, format: str, usage: browser.
     return t
 }
 
+// Full world-space edges, centered on the indexed light. Keep the world
+// normal and area beside them so the fog and probe need no per-pixel cross.
+func aimPanels(s: browser.Value, lights: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    let data = s.panels.data
+    for i in 0..s.panels.lamps.length {
+        let lamp = s.panels.lamps[i]
+        let o = lamp.options
+        let row = 8 * lamp.index
+        if lights && row < lights.length {
+            for channel in 0..3 {
+                setting(lights[row + channel], -100000000, 100000000)
+                setting(lights[row + 4 + channel], 0, 100000000)
+            }
+            setting(lights[row + 3], 0.00001, 100000000)
+        }
+        let k = 12 * i
+        require(o.u && o.u.length == 3 && o.v && o.v.length == 3, "expected two area light edges")
+        let both = o.twoSided ?? false
+        require(browser.Type(both) == "boolean", "area light twoSided must be a boolean")
+        for j in 0..3 {
+            data[k + j] = setting(o.u[j], -100000000, 100000000)
+            data[k + 4 + j] = setting(o.v[j], -100000000, 100000000)
+        }
+        let x = data[k + 1] * data[k + 6] - data[k + 2] * data[k + 5]
+        let y = data[k + 2] * data[k + 4] - data[k] * data[k + 6]
+        let z = data[k] * data[k + 5] - data[k + 1] * data[k + 4]
+        let area = m.hypot(x, y, z)
+        let size = m.hypot(data[k], data[k + 1], data[k + 2]) * m.hypot(data[k + 4], data[k + 5], data[k + 6])
+        require(area >= 0.000001 && area <= 100000000 && area > 0.00001 * size, "invalid or collinear area light edges")
+        data[k + 3] = lamp.index
+        data[k + 7] = if both {
+            1
+        } else {
+            0
+        }
+        data[k + 8] = x / area
+        data[k + 9] = y / area
+        data[k + 10] = z / area
+        data[k + 11] = area
+    }
+}
+
+func setupPanels(s: browser.Value, sources: browser.Value) {
+    let env = browser.Global()
+    require(env.Array.isArray(sources) && sources.length <= 16, "expected up to sixteen area lights")
+    if sources.length == 0 {
+        return
+    }
+    require(s.pbr, "area lights need material maps")
+    let lamps = []
+    for source in sources {
+        require(source && env.Number.isInteger(source.index) && source.index >= 0 && source.index < s.maxLights, "invalid area light index")
+        for other in lamps {
+            require(source.index != other.index, "repeated area light index")
+        }
+        if s.spots {
+            for spot in s.spots.lamps {
+                require(source.index != spot.index, "a spotlight cannot also be an area light")
+            }
+        }
+        lamps.push(browser.Object.{ index: source.index, options: source })
+    }
+    s.panels = browser.Object.{ lamps: lamps, data: browser.New(env.Float32Array, 12 * lamps.length) }
+    aimPanels(s, null)
+    s.panels.submitted = s.panels.data.slice()
+    let u = env.GPUBufferUsage
+    s.panels.axes = allocate(s, s.panels.data.byteLength, u.UNIFORM + u.COPY_DST)
+}
+
+func panelProjection(s: browser.Value) -> str {
+    let env = browser.Global()
+    var code = "struct Panel \x7b u:vec4f, v:vec4f, axis:vec4f }\n"
+    code += "const panelCount = " + env.String(s.panels.lamps.length) + "u;\n"
+    code += "@group(0) @binding(34) var<uniform> panels:array<Panel,panelCount>;\n"
+    code += "fn lampPanel(index:u32) -> u32 \x7b\n"
+    let lamps = s.panels.lamps
+    let start = lamps[0].index
+    var ordered = true
+    for i in 1..lamps.length {
+        if lamps[i].index != start + i {
+            ordered = false
+        }
+    }
+    if ordered {
+        code += "    return min(index-" + env.String(start) + "u,panelCount);\n}\n"
+    } else {
+        code += "    var id = panelCount;\n"
+        for i in 0..lamps.length {
+            code += "    if index==" + env.String(lamps[i].index) + "u \x7b id=" + env.String(i) + "u; }\n"
+        }
+        code += "    return id;\n}\n"
+    }
+    // Cheap projected power for low-resolution fog cells and cube probes.
+    code += "fn panelPower(id:u32,dir:vec3f) -> f32 \x7b\n"
+    code += "    let p = panels[id]; let c = -dot(p.axis.xyz,dir);\n"
+    code += "    return select(max(0.,c),abs(c),p.v.w>0.)*p.axis.w*0.318309886;\n}\n"
+    return code
+}
+
+func panelLighting(layers: browser.Value) -> str {
+    var code = ""
+    code += "struct PanelRays \x7b a:vec3f, b:vec3f, c:vec3f, d:vec3f, e:vec3f, fifth:bool }\n"
+    code += "fn panelHorizon(a:vec3f,b:vec3f) -> vec3f \x7b\n"
+    code += "    return vec3f(a.xy+(b.xy-a.xy)*(a.z/(a.z-b.z)),0.);\n"
+    code += "}\n"
+    // Begin at the highest corner. Only the two intermediate corners
+    // need classifying to clip a parallelogram to the visible hemisphere.
+    code += "fn panelClip(top:vec3f,u:vec3f,v:vec3f) -> PanelRays \x7b\n"
+    code += "    var b = top+u;\n"
+    code += "    var c = b+v;\n"
+    code += "    var d = top+v;\n"
+    code += "    var e = top;\n"
+    code += "    var extra = false;\n"
+    code += "    if c.z<0. \x7b\n"
+    code += "        if b.z>0. && d.z>0. \x7b\n"
+    code += "            e = d;\n"
+    code += "            d = panelHorizon(d,c);\n"
+    code += "            c = panelHorizon(b,c);\n"
+    code += "            extra = true;\n"
+    code += "        } else if b.z>0. \x7b\n"
+    code += "            c = panelHorizon(b,c);\n"
+    code += "            d = panelHorizon(top,d);\n"
+    code += "        } else if d.z>0. \x7b\n"
+    code += "            b = panelHorizon(top,b);\n"
+    code += "            c = panelHorizon(d,c);\n"
+    code += "        } else \x7b\n"
+    code += "            b = panelHorizon(top,b);\n"
+    code += "            c = panelHorizon(top,d);\n"
+    code += "            d = c;\n"
+    code += "        }\n"
+    code += "    }\n"
+    code += "    return PanelRays(unit3(top),unit3(b),unit3(c),unit3(d),unit3(e),extra);\n"
+    code += "}\n"
+    // Vector area on the unit sphere. Fit theta/sin(theta) for the acute
+    // angle at t = (1-cos(k*pi/4))/2, k=0..4. The relative error is under
+    // 0.000002. Use the supplementary angle for a wider arc.
+    code += "fn panelArc(a:vec3f,b:vec3f) -> vec3f \x7b\n"
+    code += "    let p = cross(a,b);\n"
+    code += "    let c = dot(a,b);\n"
+    code += "    let t = 1.-abs(c);\n"
+    code += "    let f = (1.+t*(-0.37938458+t*0.01002895))/(1.+t*(-0.71271048+t*0.11419115));\n"
+    code += "    let angle = select(f,3.14159265*inverseSqrt(max(1e-24,dot(p,p)))-f,c<0.);\n"
+    code += "    return p*angle;\n"
+    code += "}\n"
+    code += "fn panelIrradiance(r:PanelRays) -> vec3f \x7b\n"
+    code += "    var sum = panelArc(r.a,r.b)+panelArc(r.b,r.c)+panelArc(r.c,r.d)+panelArc(r.d,r.e);\n"
+    code += "    if r.fifth \x7b sum += panelArc(r.e,r.a); }\n"
+    code += "    return sum*(sign(sum.z)*0.159154943);\n"
+    code += "}\n"
+    // A straight emitter edge becomes a curve between half vectors.
+    // Split at the midpoint and at the closest direction to the mirror
+    // ray. The extra arc shrinks to zero as it passes either endpoint.
+    code += "fn panelBend(a:vec3f,b:vec3f,h:vec3f,k:vec3f,v:vec3f,scale:vec3f) -> vec3f \x7b\n"
+    code += "    let mirror = vec3f(-v.xy,v.z);\n"
+    code += "    let edge = unit3(cross(a,b));\n"
+    code += "    let q = unit3(mirror-edge*dot(edge,mirror));\n"
+    code += "    let mid = unit3(a+b);\n"
+    code += "    let point = select(mid,q,dot(q,a+b)>1.+dot(a,b));\n"
+    code += "    let right = dot(point,b)>dot(point,a);\n"
+    code += "    let s = unit3((select(point,mid,right)+v)*scale);\n"
+    code += "    let t = unit3((select(mid,point,right)+v)*scale);\n"
+    code += "    return panelArc(h,s)+panelArc(s,t)+panelArc(t,k);\n"
+    code += "}\n"
+    // Transform the half vectors into isotropic GGX slope space. The
+    // projected area now integrates D(h) * h.z. Approximate the curved
+    // edges with arcs, retaining the entire signed vector area.
+    code += "fn panelSpecular(r:PanelRays,v:vec3f,l:vec3f,area:f32,alpha:vec2f) -> f32 \x7b\n"
+    code += "    let scale = vec3f(1./alpha,1.);\n"
+    code += "    let a = unit3((v+r.a)*scale);\n"
+    code += "    let b = unit3((v+r.b)*scale);\n"
+    code += "    let c = unit3((v+r.c)*scale);\n"
+    code += "    let d = unit3((v+r.d)*scale);\n"
+    code += "    var e = a;\n"
+    code += "    if r.fifth \x7b e = unit3((v+r.e)*scale); }\n"
+    code += "    var sum = panelBend(r.a,r.b,a,b,v,scale)+panelBend(r.b,r.c,b,c,v,scale);\n"
+    code += "    sum += panelBend(r.c,r.d,c,d,v,scale)+panelBend(r.d,r.e,d,e,v,scale);\n"
+    code += "    if r.fifth \x7b sum += panelBend(r.e,r.a,e,a,v,scale); }\n"
+    // The signed vector area integrates the reflection Jacobian.
+    // Widening the beam lowers its mean cosine. For an off-axis
+    // highlight the projected half-vector also pulls the effective
+    // incident direction toward the horizon. Limit this correction
+    // for thin lights and for contours very close to the horizon.
+    code += "    let hv = vec3f(sum.xy*alpha,sum.z);\n"
+    code += "    let projected = dot(v,hv);\n"
+    code += "    let weight = abs(projected)*.159154943;\n"
+    code += "    let reflected = hv*(2.*projected/max(1e-18,dot(hv,hv)))-v;\n"
+    code += "    let pull = 1.6*min(0.,reflected.z-l.z);\n"
+    code += "    let width = .5*(alpha.x+alpha.y);\n"
+    code += "    let z = max(.45*l.z,l.z*(1.-.5*width*area)+pull);\n"
+    // Evaluate masking along the reflected azimuth. The width term
+    // preserves the isotropic limit as the effective cosine changes.
+    code += "    let scaled = reflected.xy*alpha;\n"
+    code += "    let side = sqrt(max(1e-8,dot(scaled,scaled)+width*width*(reflected.z*reflected.z-z*z)+z*z));\n"
+    code += "    let mask = z*length(vec3f(v.xy*alpha,v.z))+v.z*side;\n"
+    code += "    return saturate(weight*2.*z/max(1e-9,mask));\n"
+    code += "}\n"
+    if layers {
+        code += "fn panelLight(panel:Panel,delta:vec3f,basis:mat3x3f,eye:vec3f,p:OpenPBR,spread:f32) -> vec3f \x7b\n"
+    } else {
+        code += "fn panelLight(panel:Panel,delta:vec3f,basis:mat3x3f,eye:vec3f,b:Brdf) -> vec3f \x7b\n"
+    }
+    code += "    let side = -dot(panel.axis.xyz,delta);\n"
+    code += "    if eye.z<=0. || select(side,abs(side),panel.v.w>0.)<=0. \x7b return vec3f(0.); }\n"
+    code += "    let x = basis*panel.u.xyz;\n"
+    code += "    let y = basis*panel.v.xyz;\n"
+    code += "    let u = select(x,-x,x.z>0.);\n"
+    code += "    let v = select(y,-y,y.z>0.);\n"
+    code += "    let top = basis*delta-0.5*(u+v);\n"
+    code += "    if top.z<=0. \x7b return vec3f(0.); }\n"
+    code += "    let r = panelClip(top,u,v);\n"
+    code += "    let irradiance = panelIrradiance(r);\n"
+    code += "    if irradiance.z<=1e-9 \x7b return vec3f(0.); }\n"
+    code += "    let l = irradiance*inverseSqrt(dot(irradiance,irradiance));\n"
+    if layers {
+        code += "    let a = opAlpha(p.surface.x,p.surface.w,spread);\n"
+        code += "    let spec = panelSpecular(r,eye,l,dot(l,irradiance),a);\n"
+        code += "    var coat = 0.;\n"
+        code += "    if p.coat.w>0. \x7b\n"
+        code += "        coat = panelSpecular(r,eye,l,dot(l,irradiance),opAlpha(p.ior.z,p.ior.w,spread));\n"
+        code += "    }\n"
+        code += "    return opResponse(p,eye,l,spread,vec2f(spec,coat)/irradiance.z)*irradiance.z;\n"
+        code += "}\n"
+    } else {
+        code += "    let a = vec2f(sqrt(max(b.alpha2,0.00024)));\n"
+        code += "    let spec = panelSpecular(r,eye,l,dot(l,irradiance),a);\n"
+        code += "    let h = unit3(eye+l);\n"
+        code += "    let fr = b.f0+(1.-b.f0)*fifth(1.-saturate(dot(eye,h)));\n"
+        code += "    return b.diffuse*(1.-fr)*irradiance.z+fr*spec;\n"
+        code += "}\n"
+    }
+    return code
+}
+
 // A spotlight selects a row of the ordinary clustered light buffer. Keep
 // positions and ranges there so GPU light animation still happens before
 // culling. Upload all orientations in one small uniform write.
@@ -553,6 +788,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     s.albedo = atlas.createView(browser.Object.{ dimension: "2d-array" })
     s.filter = sampler
     base.push(entry(4, s.albedo), entry(5, sampler), entry(6, s.shadow), entry(7, pcf))
+    if s.panels {
+        base.push(buf(34, s.panels.axes))
+    }
     if s.spots {
         spotInputs(s, base)
     }
@@ -566,6 +804,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
         let resources = [buf(0, s.frame), entry(4, s.shadow), entry(2, pcf), entry(3, volume)]
         if s.haze > 0 {
             resources.push(buf(1, s.lights), buf(5, s.masks))
+            if s.panels {
+                resources.push(buf(34, s.panels.axes))
+            }
             if s.spots {
                 spotInputs(s, resources)
             }
@@ -954,6 +1195,9 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
         if (config.spotlights ?? null) != null {
             setupSpots(s, config)
         }
+        if (config.areaLights ?? null) != null {
+            setupPanels(s, config.areaLights)
+        }
         geometry(s, config)
     }, |error: browser.Value| {
         destroyScene3D(s)
@@ -1185,6 +1429,9 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
     if s.caustics {
         require(env.Number.isFinite(frame[66]) && env.Number.isFinite(frame[67]) && frame[67] >= 0 && frame[49] >= 0.1, "invalid caustic time, strength or sun elevation")
     }
+    if s.panels {
+        aimPanels(s, lights)
+    }
     if s.spots {
         aimSpots(s)
     }
@@ -1202,6 +1449,9 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
     }
     d.queue.writeBuffer(s.frame, 0, frame)
     d.queue.writeBuffer(s.poses, 0, poses)
+    if s.panels {
+        d.queue.writeBuffer(s.panels.axes, 0, s.panels.data)
+    }
     if s.spots {
         d.queue.writeBuffer(s.spots.axes, 0, s.spots.data)
     }
@@ -1256,6 +1506,9 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
         fullscreen(enc, "composite", s.post.last, s.post.join, s.context.getCurrentTexture().createView())
     }
     d.queue.submit([enc.finish()])
+    if s.panels {
+        s.panels.submitted.set(s.panels.data)
+    }
     if s.spots {
         // Keep the submitted angles even if the next edit fails validation.
         s.spots.submitted.set(s.spots.data)
@@ -1275,6 +1528,11 @@ func readSnapshot(s: browser.Value) -> browser.Value {
     let a = 16 * s.joints
     let b = 8 * s.lightCount
     let copies = []
+    let panels = if s.panels {
+        s.panels.submitted.slice()
+    } else {
+        null
+    }
     let spots = if s.spots {
         s.spots.submitted.slice()
     } else {
@@ -1308,7 +1566,7 @@ func readSnapshot(s: browser.Value) -> browser.Value {
             validateStream(copy.mesh, vertices)
             streams.set(copy.item, vertices)
         }
-        return browser.Object.{ poses: values.subarray(0, a), lights: values.subarray(a, a + b), spots: spots, streams: streams }
+        return browser.Object.{ poses: values.subarray(0, a), lights: values.subarray(a, a + b), spots: spots, panels: panels, streams: streams }
     }).finally(|| dst.destroy())
 }
 
@@ -1392,6 +1650,9 @@ func declarations(s: browser.Value) -> str {
     code += "struct Light " + open + " positionRadius: vec4f, color: vec4f }\n"
     code += "@group(0) @binding(0) var<uniform> f: Frame;\n"
     code += "@group(0) @binding(1) var<storage, read> lights: array<Light>;\n"
+    if s.panels {
+        code += panelProjection(s)
+    }
     if s.spots {
         code += spotProjection(s)
     }
@@ -1799,6 +2060,9 @@ func lighting(s: browser.Value) -> str {
     if s.details {
         code += detailShader(s.details)
     }
+    if s.panels {
+        code += panelLighting(layers)
+    }
     if s.spots {
         code += spotLighting(s, false)
     }
@@ -1895,6 +2159,11 @@ func lighting(s: browser.Value) -> str {
             }
         } else {
             code += "    let bsdf = makeBrdf(n,view,albedo,roughness,sample.a);\n"
+            if s.panels {
+                code += "    let axis = select(vec3f(0,0,1),vec3f(0,1,0),abs(n.z)>0.9);\n"
+                code += "    let t = unit3(cross(axis,n));\n"
+                code += "    let basis = transpose(mat3x3f(t,cross(n,t),n)); let eye = basis*view;\n"
+            }
         }
     } else {
         code += "    let n = normalize(v.normal);\n"
@@ -1952,6 +2221,22 @@ func lighting(s: browser.Value) -> str {
         code += "            let d = l.positionRadius.xyz-v.pos;\n"
         code += "            let d2 = max(dot(d,d),0.0001);\n"
         code += "            let r2 = l.positionRadius.w*l.positionRadius.w;\n"
+        if s.panels {
+            code += "            let id = lampPanel(i);\n"
+            code += "            if id!=panelCount \x7b\n"
+            code += "                let dist2 = dot(d,d);\n"
+            code += "                if dist2<r2 \x7b\n"
+            code += "                    let fade = 1.-dist2/r2;\n"
+            if layers {
+                code += "                    let power = panelLight(panels[id],d,basis,eye,p,spread);\n"
+            } else {
+                code += "                    let power = panelLight(panels[id],d,basis,eye,bsdf);\n"
+            }
+            code += "                    hdr += power*l.color.rgb*fade*fade;\n"
+            code += "                }\n"
+            code += "                continue;\n"
+            code += "            }\n"
+        }
         code += "            if (d2<r2 && dot(d,n)>0.0) " + open + "\n"
         code += "                let w = 1.0-d2/r2;\n"
         if s.spots {
@@ -2169,7 +2454,14 @@ func integration(s: browser.Value, caustics: bool, haze: bool) -> str {
         code += "                let cosTheta = dot(d,dir)*inverseSqrt(d2);\n"
         code += "                let phase = 1.0 - 0.48*cosTheta;\n"
         code += "                let taper = (1.0 - d2/r2)/phase;\n"
-        code += "                incoming += l.color.rgb*(0.1924*taper*taper/(0.28+d2));\n"
+        if s.panels {
+            code += "                let id = lampPanel(i);\n"
+            code += "                var power = 1.;\n"
+            code += "                if id!=panelCount \x7b power = panelPower(id,d*inverseSqrt(d2)); }\n"
+            code += "                incoming += l.color.rgb*(power*0.1924*taper*taper/(0.28+d2));\n"
+        } else {
+            code += "                incoming += l.color.rgb*(0.1924*taper*taper/(0.28+d2));\n"
+        }
         code += "            }\n"
         code += "        }\n"
         code += "    }\n"
@@ -3757,6 +4049,9 @@ func probePipelines(s: browser.Value, module: browser.Value, streams: browser.Va
         words.set(axes[face], 4)
         let b = send(s, words, env.GPUBufferUsage.UNIFORM)
         let inputs = [base[0], base[1], base[3], base[4], base[5], buf(13, s.environment), buf(17, b)]
+        if s.panels {
+            inputs.push(buf(34, s.panels.axes))
+        }
         if s.spots {
             inputs.push(base[7])
             spotInputs(s, inputs)
@@ -3851,6 +4146,14 @@ func reflectionProbe(s: browser.Value) -> str {
     code += "        let delta = l.positionRadius.xyz-v.pos;\n"
     code += "        let a = max(0.000001,dot(delta,delta));\n"
     code += "        let fall = max(0.0,1.0-a/(l.positionRadius.w*l.positionRadius.w));\n"
+    if s.panels {
+        code += "        let id = lampPanel(i);\n"
+        code += "        if id!=panelCount \x7b\n"
+        code += "            let dir = delta*inverseSqrt(a);\n"
+        code += "            energy += l.color.rgb*(panelPower(id,dir)*max(0.,dot(n,dir))*fall*fall/(1.+a));\n"
+        code += "            continue;\n"
+        code += "        }\n"
+    }
     if s.spots {
         code += "        if (fall>0.0 && dot(n,delta)>0.0) \x7b\n"
         code += "            let vis = spotFactor(i,-delta,l.positionRadius.w,n,floor(v.clip.xy));\n"

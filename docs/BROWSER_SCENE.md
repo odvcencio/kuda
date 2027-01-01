@@ -282,6 +282,22 @@ Up to eight of the scene's lights can be spotlights. Each active spotlight adds 
 
 For `scene3d.createScene3D`, use material maps and set `spotlights` to an array of objects such as `browser.Object.{ index: 0, direction: [0, -1, 0], angle: 54 }`. Each index selects a distinct row in the light buffer. Leave that row out of the frame to turn the lamp off. The renderer reads its position, range, color and radius from the same eight values as a point light.
 
+## Light a surface with a strip
+
+Place a ceiling light above a polished object. Its long edge stretches the highlight across the finish.
+
+```kuda
+let strip = scene.areaLight(world, [0, 3, 0], [2.4, 0, 0], [0, 0, 0.18], [6, 4, 2], 6)
+```
+
+The arguments after `world` give the center, two full edge vectors in world space, linear RGB radiance and range. Here the light is 2.4 units wide and 0.18 units deep. The cross product of the edges points down. Swap the vectors to light the other side, or set `strip.twoSided = true`. You can change `position`, `u`, `v`, `color` and `range` before each draw. Keep the edges nonzero and nonparallel.
+
+Add up to 16 area lights before `scene.show`. They share the scene's 256 light slots. The live renderer fades the contribution to zero at the specified distance from the center. Give a long strip enough range to reach the surface below both ends. Moving a light closer or making it larger increases the energy on that surface.
+
+The live renderer integrates the visible part of the light above the surface's horizon and approximates glossy reflections, including brushed metal and clear coat. Haze and reflection probes use the projected area at the light's center. Live area lights cast no shadows and need a separate mesh if you want the fixture in view. A traced still uses the submitted edges and radiance, tests for blockers and shows the emitter itself. As with explicit area lights in `render.capture`, the trace has no range cutoff.
+
+For `scene3d.createScene3D`, supply material maps and set `areaLights` to an array of objects such as `browser.Object.{ index: 2, u: [2.4, 0, 0], v: [0, 0, 0.18] }`. Each index selects a distinct light row and cannot also select a spotlight. The row supplies the center, range and color. The radius is ignored. Omit the row from the submitted lights to disable the panel.
+
 ## Soften bright reflections
 
 Try a little diffusion on a metal edge or a bright lamp against a dark wall. The [studio camera](../examples/browser_studio/main.kd) uses these settings to soften reflections on the brass trim.
