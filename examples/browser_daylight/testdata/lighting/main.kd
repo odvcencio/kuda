@@ -3705,6 +3705,107 @@ func linearLight(device: browser.Value) {
     return browser.Object.{ bytes: bytes.length, sky: rgb(0), patch: rgb(120), offsets: offsets, mismatches: mismatches, same: same }
 }
 
+// Verify every channel across awkward scan-line boundaries. The panel
+// covers the middle half of the image in front of a bright sky.
+func compositeFrame(device: browser.Value) {
+    let env = browser.Global()
+    let s = fixture(device)
+    s.config.environment = browser.Object.{  }
+    let target = s.config.meshes[0]
+    target.joints[0] = 1
+    target.rows[5] = 1
+    target.rows.set([1, 0.25, 0.0625], 16)
+    target.surface[3] = 8
+    let r = open(s)
+    let c = browser.Object.{ matrix: s.frame, eye: [0, 0, 0], distance: 2, lens: 35, stop: 8 }
+    let world = browser.Object.{ renderer: r, camera: c, config: s.config }
+    scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+    let o = browser.Object.{ exr: "layers", textured: false, samples: 1, aperture: 0, lights: [], bounces: 0, sky: [0.03125, 0.125, 4], rowsPerBuffer: 43 }
+    var labels = 0
+    o.objectID = |mesh: browser.Value, row: f64, joint: f64| {
+        expect(mesh == target && row == 0 && joint == 1, "Unexpected ID callback arguments")
+        labels += 1
+        return 16777215
+    }
+    let info = browser.Await(render.capture(world, o))
+    let file = info.exr
+    let v = browser.New(env.DataView, browser.Await(file.arrayBuffer()))
+    let names = ["B", "G", "N.X", "N.Y", "N.Z", "R", "Z", "albedo.B", "albedo.G", "albedo.R", "objectID"]
+    var at = 28
+    for name in names {
+        for ch in 0..name.length {
+            expect(v.getUint8(at) == name.charCodeAt(ch), "OpenEXR channel name")
+            at += 1
+        }
+        expect(v.getUint8(at) == 0 && v.getUint32(at + 1, true) == 2, "OpenEXR channel type")
+        at += 17
+    }
+    let start = 491 + 8 * 256
+    let stride = 8 + 44 * 256
+    expect(labels == 1 && info.bands == 6 && file.size == start + stride * 256, "Layer header")
+    var mismatches = 0
+    var maxZ = 0
+    for y in 0..256 {
+        let k = start + y * stride
+        expect(v.getUint32(491 + 8 * y, true) == k && v.getUint32(k, true) == y && v.getUint32(k + 4, true) == stride - 8, "Layer offset")
+        let hit = y >= 64 && y < 192
+        let pixel = if hit {
+            [0.5, 2, 0, 0, 1, 8, 2, 0.0625, 0.25, 1, 16777215]
+        } else {
+            [4, 0.125, 0, 0, 0, 0.03125, 0, 0, 0, 0, 0]
+        }
+        for i in 0..11 {
+            for x in 0..256 {
+                let value = v.getFloat32(k + 8 + 1024 * i + 4 * x, true)
+                if i == 6 && hit {
+                    maxZ = env.Math.max(maxZ, env.Math.abs(value - 2))
+                } else if value != pixel[i] {
+                    mismatches += 1
+                }
+            }
+        }
+    }
+    expect(mismatches == 0 && maxZ < 0.000001, "Unexpected OpenEXR layers")
+    // Use an off-centre camera and a sliding card behind a thin sheet.
+    // They line up only at the first shutter sample. The last sample
+    // puts the right edge of the card beyond the centre.
+    let left = s.poses.slice()
+    let right = s.poses.slice()
+    left[28] = -4
+    right[28] = 4
+    o.objectID = null
+    o.samples = 5
+    o.denoiser = "guided"
+    o.textured = true
+    o.jointSamples = [left, right]
+    o.cameraAt = |time: f64| {
+        return browser.Object.{ matrix: s.frame, eye: [time - 0.5, 0, 0], distance: 2 }
+    }
+    o.panes = [browser.Object.{ mesh: panel(0, -1, 2, 0), ior: 1.5 }]
+    let second = browser.Await(render.capture(world, o))
+    let data = browser.New(env.DataView, browser.Await(second.exr.arrayBuffer()))
+    let line = start + 128 * stride + 8
+    let id = data.getFloat32(line + 10240 + 512, true)
+    let normal = data.getFloat32(line + 4096 + 512, true)
+    let blue = data.getFloat32(line + 7168 + 512, true)
+    expect(id == 2 && normal > 0.99 && blue > 0.06 && blue < 0.065 && data.getFloat32(line + 10240 + 1000, true) == 2, "Layer pose, normal or mapped albedo behind glass")
+    var rejected = 0
+    for invalid in [0, -1, 16777216, 1.1, env.NaN] {
+        o.objectID = |mesh: browser.Value, i: f64, joint: f64| invalid
+        let refused = browser.Await(browser.TryAsync(|unused: browser.Value| {
+            browser.Await(render.capture(world, o))
+            return false
+        }, |err: browser.Value| true))
+        if refused && !r.tracing {
+            rejected += 1
+        }
+    }
+    expect(rejected == 5, "Object ID range")
+    scene3d.destroyScene3D(r)
+    s.image.destroy()
+    return browser.Object.{ bytes: file.size, maxZ: maxZ, mismatches: mismatches, id: id, normal: normal, blue: blue, rejected: rejected }
+}
+
 func run() {
     let env = browser.Global()
     let adapter = browser.Await(env.navigator.gpu.requestAdapter())
@@ -3717,6 +3818,7 @@ func run() {
     report.meshRelief = browser.Await(meshRelief(device))
     report.optics = browser.Await(traceOptics(device))
     report.smallParts = browser.Await(fineParts(device))
+    report.layers = browser.Await(compositeFrame(device))
     report.linear = browser.Await(linearLight(device))
     report.motion = browser.Await(shutterMotion(device))
     report.mirrorAir = browser.Await(mirrorAir(device))
