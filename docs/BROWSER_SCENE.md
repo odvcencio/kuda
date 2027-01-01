@@ -408,6 +408,32 @@ For nearby reflections, pass a `probe` with a `center` inside its `min` and `max
 
 Browser `render.capture` inherits the environment map. Pass `environment` or `sky` to the capture to override it. Traced rays see the map even if the live view hides the backdrop.
 
+## Give a room directional bounce light
+
+A moving subject can pick up color from a wall outside the camera view. Supply an irradiance grid in `environment`. Each point describes the light a white diffuse surface would return when it faces each of six directions. Here a warm wall lights surfaces facing positive X.
+
+```kd
+let samples = browser.New(browser.Global().Float32Array, 4 * 3 * 4 * 18)
+for i in 0..48 {
+    samples.set([0.38, 0.12, 0.045], 18 * i)
+}
+let room = browser.Object.{
+    min: [-3, 0, -3], max: [3, 4, 3], size: [4, 3, 4],
+    pixels: samples, fade: 0.5,
+}
+let world = scene.create(browser.Object.{
+    canvas: canvas, environment: browser.Object.{ irradiance: room },
+})
+```
+
+Place 2 to 64 grid points along each world axis, including both ends. X varies fastest, followed by Y and Z. For each point, store six linear RGB triples in the order +X, −X, +Y, −Y, +Z, −Z. The values are local diffuse irradiance divided by π. Leave out direct lamps and unobstructed sky. Use a `Float32Array` of finite nonnegative values. An optional second `Float32Array`, `occlusion`, holds six fractions per point in the same order. A one blocks the distant diffuse contribution from that direction. A zero leaves it unchanged.
+
+`strength` scales the local color from 0 to 16, with 1 as the default. Both the original and scaled channels must fit in half precision, up to 65504. `fade` softens the transition to the surrounding light over the outer half cell by default. Set it to zero for a hard boundary or increase it up to half the smallest axis span in cells.
+
+Leave the arrays out for an empty grid. After the first draw, call `scene3d.updateIrradiance(world.renderer, samples, occlusion)` with both arrays, or pass `null` for the last argument. The update keeps the new arrays on the writable room object so they survive a resize. Draw again to see the change.
+
+The live material shader interpolates in space, then blends directions using the squared components of the surface normal. The GPU texture uses 48 bytes per grid point. Put grid points on the same side of a wall as the subject. Interpolation across a thin wall can leak light. The grid affects diffuse lighting in the main live view. Traced photos evaluate the geometry and lights independently.
+
 ## Give a surface a clear coat
 
 Use `openPBR` on a material for a second set of highlights over the base. Reuse the same material object to share a texture layer across many objects. Try the [three finishes example](../examples/browser_openpbr/main.kd) to compare lacquer, brushed copper and velvet under the same lights.
