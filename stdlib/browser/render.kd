@@ -1806,7 +1806,11 @@ func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, pack
     for i in 0..t.bands {
         let y = t.rows * i
         let h = env.Math.min(t.rows, t.height - y)
-        let image = allocate(t, 16 * t.width * h, storage, false)
+        let image = allocate(t, 16 * t.width * h, if t.exr {
+            storage + flags.COPY_SRC
+        } else {
+            storage
+        }, false)
         let group = entries.slice()
         group.push(binding(6, image))
         if t.bands > 1 {
@@ -1814,7 +1818,7 @@ func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, pack
             group.push(binding(38, upload(t, bounds, flags.UNIFORM)))
         }
         let bindings = d.createBindGroup(browser.Object.{ layout: t.trace.getBindGroupLayout(0), entries: group })
-        t.dispatches.push(browser.Object.{ group: bindings, height: env.Math.ceil(h / 8) })
+        t.dispatches.push(browser.Object.{ group: bindings, image: image, rows: h, height: env.Math.ceil(h / 8) })
         output.push(binding(if i == 0 {
             0
         } else {
@@ -1828,6 +1832,135 @@ func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, pack
         output.push(browser.Object.{ binding: 10, resource: r.film.lut }, browser.Object.{ binding: 11, resource: r.film.lutSampler })
     }
     t.displayBindings = d.createBindGroup(browser.Object.{ layout: t.print.getBindGroupLayout(0), entries: output })
+}
+
+// Match std.selena's single-part, uncompressed OpenEXR layout. Use
+// FLOAT rather than quantizing an HDR exposure a second time. Store
+// offsets as two little-endian words so large files keep their high bits.
+func exrHeader(w: f64, h: f64) -> browser.Value {
+    let env = browser.Global()
+    let bytes = browser.New(env.Uint8Array, 313 + h * 8)
+    let view = browser.New(env.DataView, bytes.buffer)
+    var pos = 0
+    let word = |value: f64| {
+        view.setUint32(pos, value, true)
+        pos += 4
+    }
+    let name = |s: str| {
+        for j in 0..s.length {
+            bytes[pos] = s.charCodeAt(j)
+            pos += 1
+        }
+        pos += 1
+    }
+    let attr = |label: str, kind: str, size: f64| {
+        name(label)
+        name(kind)
+        word(size)
+    }
+    word(20000630)
+    word(2)
+    attr("channels", "chlist", 55)
+    for channel in ["B", "G", "R"] {
+        name(channel)
+        word(2)
+        word(0)
+        word(1)
+        word(1)
+    }
+    pos += 1
+    attr("compression", "compression", 1)
+    pos += 1
+    for window in ["dataWindow", "displayWindow"] {
+        attr(window, "box2i", 16)
+        word(0)
+        word(0)
+        word(w - 1)
+        word(h - 1)
+    }
+    attr("lineOrder", "lineOrder", 1)
+    pos += 1
+    attr("pixelAspectRatio", "float", 4)
+    view.setFloat32(pos, 1, true)
+    pos += 4
+    attr("screenWindowCenter", "v2f", 8)
+    pos += 8
+    attr("screenWindowWidth", "float", 4)
+    view.setFloat32(pos, 1, true)
+    pos += 5
+    for row in 0..h {
+        let at = bytes.length + (8 + 12 * w) * row
+        word(at)
+        word(env.Math.floor(at / 4294967296))
+    }
+    check(pos == bytes.length, "OpenEXR header size")
+    return bytes
+}
+
+// Preserve exactly the linear RGB mean. The fourth accumulation word
+// holds a filter statistic or a sample count. Neither is coverage.
+func exrRows(pixels: browser.Value, first: f64, rows: f64, width: f64) -> browser.Value {
+    let env = browser.Global()
+    let line = width * 12
+    let out = browser.New(env.Uint8Array, (line + 8) * rows)
+    let view = browser.New(env.DataView, out.buffer)
+    var pos = 0
+    for row in 0..rows {
+        view.setUint32(pos, first + row, true)
+        view.setUint32(pos + 4, line, true)
+        pos += 8
+        for c in [2, 1, 0] {
+            let start = row * width * 4 + c
+            for x in 0..width {
+                let v = pixels[start + x * 4]
+                if !env.Number.isFinite(v) {
+                    browser.Throw(browser.New(env.Error, "Nonfinite trace radiance"))
+                }
+                view.setFloat32(pos, v, true)
+                pos += 4
+            }
+        }
+    }
+    return out
+}
+
+// Read the final accumulation in blocks of at most 8 MiB. A Blob owns
+// each completed block before the staging buffer is unmapped and reused.
+func linearFile(t: browser.Value) {
+    let env = browser.Global()
+    let u = env.GPUBufferUsage
+    let d = t.device
+    let m = env.Math
+    let w = t.width
+    let stride = w * 16
+    let step = m.min(t.rows, m.max(1, m.floor(8388608 / stride)))
+    let read = allocate(t, step * stride, u.MAP_READ + u.COPY_DST, false)
+    let pieces = [exrHeader(w, t.height)]
+    var row = 0
+    for strip in t.dispatches {
+        var at = 0
+        while at < strip.rows {
+            if cancelled(t) {
+                return null
+            }
+            let n = m.min(step, strip.rows - at)
+            let bytes = n * stride
+            let enc = d.createCommandEncoder()
+            enc.copyBufferToBuffer(strip.image, at * stride, read, 0, bytes)
+            d.queue.submit([enc.finish()])
+            browser.Await(read.mapAsync(env.GPUMapMode.READ, 0, bytes))
+            let pixels = browser.New(env.Float32Array, read.getMappedRange(0, bytes))
+            pieces.push(browser.New(env.Blob, [exrRows(pixels, row, n, w)]))
+            read.unmap()
+            row += n
+            at += n
+        }
+    }
+    check(row == t.height, "Incomplete OpenEXR frame")
+    if cancelled(t) {
+        return null
+    }
+    return browser.New(env.Blob, pieces, browser.Object.{ type: "image/x-exr" })
 }
 
 func printFrame(t: browser.Value, enc: browser.Value) {
@@ -2254,6 +2387,17 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
             o.progress(info.samples, t.samples)
         }
     }
+    if t.exr && !info.cancelled {
+        let startRead = clock.now()
+        let file = browser.Await(linearFile(t))
+        if file {
+            info.exr = file
+            info.exportMs = clock.now() - startRead
+            info.elapsedMs = clock.now() - t.start
+        } else {
+            info.cancelled = true
+        }
+    }
     return info
 }
 
@@ -2271,6 +2415,8 @@ func capture(world: browser.Value, options: browser.Value) -> browser.Value {
     if !o.lights {
         t.sun = studioSun(world)
     }
+    t.exr = o.exr ?? false
+    check(browser.Type(t.exr) == "boolean", "Expected a boolean exr option")
     t.mapped = o.textured ?? true
     t.panes = o.panes ?? []
     check(env.Array.isArray(t.panes), "Expected an array of thin glass panes")

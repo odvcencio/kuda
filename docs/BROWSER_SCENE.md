@@ -735,6 +735,27 @@ This example assumes a 16:9 frame. Check the device texture and memory limits be
 
 The renderer splits a large light buffer into horizontal bands to fit the per-binding and per-buffer limits. You can set `rowsPerBuffer` to cap the rows in a single buffer. The total memory stays the same. All bands must fit the display shader's storage binding limit. The result reports `width`, `height` and `bands`. Samples and filter taps use full-image coordinates across boundaries.
 
+### Save a linear OpenEXR
+
+Set `exr: true` to keep a linear RGB image for compositing alongside the displayed preview. This example attaches a download link to the page.
+
+```kd
+let photo = browser.Object.{ samples: 128, sampling: "sobol", exr: true }
+let trace = browser.Await(render.capture(world, photo))
+if !trace.cancelled {
+    let env = browser.Global()
+    let save = env.document.createElement("a")
+    save.href = env.URL.createObjectURL(trace.exr)
+    save.download = "frame.exr"
+    save.textContent = "Download linear frame"
+    env.document.body.append(save)
+}
+```
+
+`trace.exr` is a Blob of uncompressed 32-bit floating-point scan lines. The B, G and R channels retain values above one. They use your scene's linear RGB space. Set the input color space in your compositor. The display exposure, denoiser, lookup table, vignette, grain and bloom only affect the preview. A sample clamp, if you request one, applies before accumulation.
+
+A 3840 by 2160 frame takes about 95 MiB. Readback happens once after the last sample. `trace.exportMs` reports the time to read back and encode the file. Cancelled traces have no file. Revoke the object URL when you remove the link. Leave `exr` off to avoid the readback.
+
 ### Materials in traced stills
 
 By default the tracer borrows the scene's textures for the duration of the exposure. Each hit keeps its instance UV rectangle, decal pigment and finish, fine detail and grain relief. The tracer projects a camera pixel onto the triangle to filter the extra maps. For later bounces it estimates the footprint with a wider cone.
