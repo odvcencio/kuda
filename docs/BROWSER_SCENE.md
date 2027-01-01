@@ -482,6 +482,23 @@ Up to eight of the scene's lights can be spotlights. Each active spotlight adds 
 
 For `scene3d.createScene3D`, use material maps and set `spotlights` to an array of objects such as `browser.Object.{ index: 0, direction: [0, -1, 0], angle: 54 }`. Each index selects a distinct row in the light buffer. Leave that row out of the frame to turn the lamp off. The renderer reads its position, range, color and radius from the same eight values as a point light.
 
+## Fit three lights to a model
+
+Add the subject first. Call `scene.studioLights` before `scene.show` to place a broad key light, a narrower fill and a cool rim light. Use `intensity: 0` to turn off the sun for this setup.
+
+```kuda
+let world = scene.create(browser.Object.{ intensity: 0, lens: 61 })
+let model = browser.Await(scene.addGLB(world, bytes, null))
+scene.floor(world, "#4b5259")
+let rig = scene.studioLights(world, browser.Object.{ rotation: 0.35 })
+rig.fill.color = [1.6, 1.9, 2.4]
+browser.Await(scene.show(world))
+```
+
+The rig fits the transformed geometry at the time of the call. The floor stays out of the measurement. A curved studio floor leaves extra room behind the lights. Positions, edge lengths and ranges scale with the subject. Each light points at the center. `rotation` turns the whole rig about the Y axis in radians. Override `key`, `fill` or `rim` with a linear RGB radiance, or pass `null` for the defaults.
+
+The rig uses three of the 16 area light slots. Each handle is an ordinary area light that you can edit before drawing. By default these three lights stay out of the camera's view in a traced still. Set `rig.rim.cameraVisible = true` before a draw to include the rim light itself.
+
 ## Light a surface with a strip
 
 Place a ceiling light above a polished object. Its long edge stretches the highlight across the finish.
@@ -496,7 +513,7 @@ Add up to 16 area lights before `scene.show`. They share the scene's 256 light s
 
 To pick out a rounded edge on polished metal, place a long strip close to the surface. Rotate the strip until the reflection wraps around the edge. The light itself can stay outside the camera frame.
 
-The live renderer integrates the visible part of the light above the surface's horizon and approximates glossy reflections, including brushed metal and clear coat. Haze and reflection probes use the projected area at the light's center. Live area lights cast no shadows and need a separate mesh if you want the fixture in view. A traced still uses the submitted edges and radiance, tests for blockers and shows the emitter itself. As with explicit area lights in `render.capture`, the trace has no range cutoff.
+The live renderer integrates the visible part of the light above the surface's horizon and approximates glossy reflections, including brushed metal and clear coat. Haze and reflection probes use the projected area at the light's center. Live area lights cast no shadows and need a separate mesh if you want the fixture in view. A traced still uses the submitted edges and radiance, tests for blockers and shows the emitter itself by default. Set `strip.cameraVisible = false` before drawing to hide it from direct camera rays. The light still illuminates the scene, casts shadows and appears in reflections. A light in the `lights` option of `render.capture` or `render.photo` accepts the same setting. As with explicit area lights in `render.capture`, the trace has no range cutoff.
 
 For `scene3d.createScene3D`, supply material maps and set `areaLights` to an array of objects such as `browser.Object.{ index: 2, u: [2.4, 0, 0], v: [0, 0, 0.18] }`. Each index selects a distinct light row and cannot also select a spotlight. The row supplies the center, range and color. The radius is ignored. Omit the row from the submitted lights to disable the panel.
 
