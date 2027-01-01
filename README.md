@@ -203,6 +203,18 @@ kuda run examples/selena/transport -- render studio --draft --size 160 200 --sam
 
 `examples/selena/graph/scene.sel` is a [pass graph](docs/SELENA_GRAPHS.md) with a compute shader, an indirect mesh draw and HDR effects. With `import std.selena`, a program can also [compile a shader in memory](docs/PACKAGES_AND_STDLIB.md#compile-a-shader-with-stdselena) or [shape a subdivision surface](docs/SELENA_LIMITS.md).
 
+## Run a WebGPU scene at 1440p
+
+Follow a courier through [Dock 07](bench/scene3d/live/README.md) or press **G** to explore the station. Run this from the Kuda source root with `kuda` on your path.
+
+```sh
+KUDA_BIN="$(command -v kuda)" kuda run bench/scene3d/live/preview
+```
+
+Open [localhost:3131](http://localhost:3131/) in a browser with WebGPU. Press **H** for frame statistics. Kuda generates the scene locally.
+
+For a two-million-triangle mountain flight, follow the [High Pass setup](bench/scene3d/live/README.md#fly-over-high-pass). It uses a compiler built from this checkout.
+
 ## Where to read next
 
 Learn:
