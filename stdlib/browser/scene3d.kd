@@ -803,6 +803,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     if s.temporal {
         effect += "\n" + velocityShader()
     }
+    if s.details || s.grains || s.decals {
+        s.layerCode = layerShader(s)
+    }
     let lit = d.createShaderModule(browser.Object.{ code: declarations(s) + lighting(s) + effect })
     let lists = s.drawLists
     let ranges = browser.Object.{  }
@@ -2280,16 +2283,16 @@ func layerSwitch(name: str, layers: browser.Value) -> str {
 func decalShader(s: browser.Value) -> str {
     var code = layerSwitch("decalParams", s.decals)
     code += "@group(0) @binding(36) var decals:texture_2d_array<f32>;\n"
-    code += "fn decalSample(v:Varying) -> vec4f \x7b\n"
-    code += "    let p=decalParams(u32(v.mat.x));\n"
-    code += "    let dx=dpdx(v.uv); let dy=dpdy(v.uv);\n"
+    code += "fn decalSample(v:LayerUV) -> vec4f \x7b\n"
+    code += "    let p=decalParams(v.layer);\n"
+    code += "    let dx=v.dx; let dy=v.dy;\n"
     code += "    if p.w==0. \x7b return vec4f(0.); }\n"
     code += "    return p.w*textureSampleGrad(decals,repeatUV,v.uv*p.xy,i32(p.z),dx*p.xy,dy*p.xy);\n}\n"
     code += "fn decalColor(base:vec3f,ink:vec4f) -> vec3f \x7b return base*(1.-ink.a)+min(ink.rgb,vec3f(ink.a)); }\n"
     if s.decalFinish {
         code += layerSwitch("decalSurface", s.decalFinish)
-        code += "fn decalFinish(v:Varying,base:vec2f,alpha:f32) -> vec2f \x7b\n"
-        code += "    let p=decalSurface(u32(v.mat.x));\n"
+        code += "fn decalFinish(v:LayerUV,base:vec2f,alpha:f32) -> vec2f \x7b\n"
+        code += "    let p=decalSurface(v.layer);\n"
         code += "    return mix(base,p.xy,alpha*p.zw);\n}\n"
     }
     return code
@@ -2302,20 +2305,19 @@ func grainShader(s: browser.Value) -> str {
     }
     code += "@group(0) @binding(35) var grainMaps:texture_2d_array<f32>;\n"
     code += "struct Grain \x7b normal:vec3f, tangent:vec3f, weight:f32, variance:f32 }\n"
-    code += "fn surfaceGrain(v:Varying, n:vec3f) -> Grain \x7b\n"
-    code += "    let p = grainParams(u32(v.mat.x));\n"
-    code += "    let dx = dpdx(v.pos); let dy = dpdy(v.pos);\n"
-    code += "    let a = dpdx(v.uv)*p.xy; let b = dpdy(v.uv)*p.xy;\n"
+    code += "fn surfaceGrain(v:LayerUV, n:vec3f, source:vec3f, dx:vec3f, dy:vec3f, du:vec2f, dv:vec2f) -> Grain \x7b\n"
+    code += "    let p = grainParams(v.layer);\n"
+    code += "    let a = du*p.xy; let b = dv*p.xy;\n"
     code += "    if (p.w<=0.) \x7breturn Grain(n,vec3f(0),1.,0.);}\n"
     code += "    let det = a.x*b.y-b.x*a.y;\n"
     code += "    if (det*det<=1e-12*dot(a,a)*dot(b,b)) \x7breturn Grain(n,vec3f(0),0.,0.);}\n"
-    code += "    let tile = textureSampleGrad(grainMaps,repeatUV,v.uv*p.xy,i32(p.z),a,b);\n"
+    code += "    let tile = textureSampleGrad(grainMaps,repeatUV,v.uv*p.xy,i32(p.z),v.dx*p.xy,v.dy*p.xy);\n"
     code += "    let f = clamp((tile*255.-128.)/127.,vec4f(-1),vec4f(1))*p.w;\n"
     code += "    // The dual basis also handles a mirrored or stretched chart.\n"
     code += "    let u = cross(dy,n)*a.x+cross(n,dx)*b.x;\n"
     code += "    let w = cross(dy,n)*a.y+cross(n,dx)*b.y;\n"
     code += "    let inv = inverseSqrt(max(max(dot(u,u),dot(w,w)),1e-30));\n"
-    code += "    let bump = (u*f.z+w*f.w)*inv*sign(dot(cross(dx,dy),v.normal));\n"
+    code += "    let bump = (u*f.z+w*f.w)*inv*sign(dot(cross(dx,dy),source));\n"
     code += "    let mapped = unit3(n*sqrt(max(.001,1.-dot(f.zw,f.zw)))+bump);\n"
     code += "    // The field stores unoriented lines. Area-averaging the doubled\n"
     code += "    // angles cancels crossed strokes and retains antiparallel strokes.\n"
@@ -2325,11 +2327,11 @@ func grainShader(s: browser.Value) -> str {
     code += "    let valid = c>.006 && dot(tangent,tangent)>1e-30;\n"
     if s.relief {
         code += "    var variance = 0.;\n"
-        code += "    let layer = i32(reliefParams(u32(v.mat.x)).x);\n"
+        code += "    let layer = i32(reliefParams(v.layer).x);\n"
         code += "    if (layer!=0) \x7b\n"
         code += "        // Project the covariance through the same dual basis as the\n"
         code += "        // resolved bump. Shear needs the signed cross term.\n"
-        code += "        let stats = textureSampleGrad(grainMaps,repeatUV,v.uv*p.xy,layer,a,b);\n"
+        code += "        let stats = textureSampleGrad(grainMaps,repeatUV,v.uv*p.xy,layer,v.dx*p.xy,v.dy*p.xy);\n"
         code += "        let sigma = stats.rg*p.w*inv;\n"
         code += "        let x = u*sigma.x; let y = w*sigma.y;\n"
         code += "        let trace = dot(x,x)+dot(y,y)+2.*dot(x,y)*(stats.b-stats.a);\n"
@@ -2349,16 +2351,16 @@ func detailShader(layers: browser.Value) -> str {
     var code = layerSwitch("detailParams", layers)
     code += "// Signed RGBA8 detail is neutral at 128 in every channel. Scale\n"
     code += "// gradients by the detail repeat before entering divergent branches.\n"
-    code += "fn microSample(v:Varying) -> vec4f \x7b\n"
-    code += "    let p = detailParams(u32(v.mat.x));\n"
+    code += "fn microSample(v:LayerUV, maps:texture_2d_array<f32>) -> vec4f \x7b\n"
+    code += "    let p = detailParams(v.layer);\n"
     code += "    let uv = v.uv*p.xy;\n"
-    code += "    let a = dpdx(v.uv)*p.xy;\n"
-    code += "    let b = dpdy(v.uv)*p.xy;\n"
+    code += "    let a = v.dx*p.xy;\n"
+    code += "    let b = v.dy*p.xy;\n"
     code += "    if (p.w<=0.) \x7breturn vec4f(0);}\n"
-    code += "    let spans = vec2f(length(a),length(b))*f32(textureDimensions(materials).x);\n"
+    code += "    let spans = vec2f(length(a),length(b))*f32(textureDimensions(maps).x);\n"
     code += "    let footprint = max(min(spans.x,spans.y),.25*max(spans.x,spans.y));\n"
     code += "    if (footprint>=2.5) \x7breturn vec4f(0);}\n"
-    code += "    let sample = textureSampleGrad(materials,repeatUV,uv,i32(p.z),a,b);\n"
+    code += "    let sample = textureSampleGrad(maps,repeatUV,uv,i32(p.z),a,b);\n"
     code += "    let gain = p.w*(1.-smoothstep(.7,2.5,footprint));\n"
     code += "    return clamp((sample*255.-128.)/127.,vec4f(-1),vec4f(1))*gain;\n"
     code += "}\n"
@@ -2372,6 +2374,23 @@ func detailShader(layers: browser.Value) -> str {
     code += "    let n = t*(dot(t,u)/t.z)-u;\n"
     code += "    return normalize(vec3f(n.xy,max(.001,n.z))).xy;\n"
     code += "}\n"
+    return code
+}
+
+// Both raster and traced views sample the same layers. The fragment
+// shader supplies screen derivatives. The tracer projects a pixel onto
+// the hit triangle and supplies the two UV gradients explicitly.
+func layerShader(s: browser.Value) -> str {
+    var code = "struct LayerUV \x7b layer:u32, uv:vec2f, dx:vec2f, dy:vec2f }\n"
+    if s.details {
+        code += detailShader(s.details)
+    }
+    if s.grains {
+        code += grainShader(s)
+    }
+    if s.decals {
+        code += decalShader(s)
+    }
     return code
 }
 
@@ -2426,14 +2445,9 @@ func lighting(s: browser.Value) -> str {
     if s.interiors {
         code += windowShader(s.interiors)
     }
-    if s.details {
-        code += detailShader(s.details)
-    }
-    if s.grains {
-        code += grainShader(s)
-    }
-    if s.decals {
-        code += decalShader(s)
+    if s.layerCode {
+        code += s.layerCode
+        code += "fn layerUV(v:Varying) -> LayerUV \x7b return LayerUV(u32(v.mat.x),v.uv,dpdx(v.uv),dpdy(v.uv)); }\n"
     }
     if s.panels {
         code += panelLighting(layers)
@@ -2467,14 +2481,17 @@ func lighting(s: browser.Value) -> str {
     } else {
         code += "    let colorMap = textureSample(atlas,repeatUV,v.uv,i32(v.mat.x));\n"
     }
+    if s.layerCode {
+        code += "    let chart = layerUV(v);\n"
+    }
     if s.details {
-        code += "    let detail = microSample(v);\n"
+        code += "    let detail = microSample(chart,materials);\n"
         code += "    let texel = vec4f(saturate(colorMap.rgb*(1.+detail.a)),colorMap.a);\n"
     } else {
         code += "    let texel = colorMap;\n"
     }
     if s.decals {
-        code += "    let ink = decalSample(v);\n"
+        code += "    let ink = decalSample(chart);\n"
     }
     if !layers {
         code += "    let albedo = " + basePigment(s, "texel.rgb * v.tint.rgb") + ";\n"
@@ -2490,7 +2507,7 @@ func lighting(s: browser.Value) -> str {
         }
         code += "    let view = unit3(f.eye.xyz-v.pos);\n"
         if s.grains {
-            code += "    let grain = surfaceGrain(v,mappedNormal(unit3(v.normal),v.pos,v.uv,normalXY));\n"
+            code += "    let grain = surfaceGrain(chart,mappedNormal(unit3(v.normal),v.pos,v.uv,normalXY),v.normal,dpdx(v.pos),dpdy(v.pos),chart.dx,chart.dy);\n"
             code += "    let mapped = grain.normal;\n"
         } else {
             code += "    let mapped = mappedNormal(unit3(v.normal),v.pos,v.uv,normalXY);\n"
@@ -2504,14 +2521,14 @@ func lighting(s: browser.Value) -> str {
             code += "    let albedo = " + basePigment(s, "saturate(p.base.xyz*v.tint.rgb)") + ";\n"
             code += "    p.base = vec4f(albedo,p.base.w);\n"
             if s.decalFinish {
-                code += "    let finish = decalFinish(v,vec2f(p.surface.x*(1.-0.48*saturate(v.tint.w)),p.surface.y),ink.a);\n"
+                code += "    let finish = decalFinish(chart,vec2f(p.surface.x*(1.-0.48*saturate(v.tint.w)),p.surface.y),ink.a);\n"
                 code += "    let roughness = finish.x; p.surface.y = finish.y;\n"
             } else {
                 code += "    let roughness = p.surface.x*(1.-0.48*saturate(v.tint.w));\n"
             }
             code += "    p.surface.x = roughness;\n"
         } else if s.decalFinish {
-            code += "    let finish = decalFinish(v,vec2f(sample.b*(1.-0.48*saturate(v.tint.w)),sample.a),ink.a);\n"
+            code += "    let finish = decalFinish(chart,vec2f(sample.b*(1.-0.48*saturate(v.tint.w)),sample.a),ink.a);\n"
             if s.lightFilter {
                 code += "    let roughness = finish.x;\n"
             } else {
@@ -3043,7 +3060,7 @@ func secondaryColor(s: browser.Value, eye: str) -> str {
     }
     var code = ""
     if s.decals {
-        code += "    let ink = decalSample(v);\n"
+        code += "    let ink = decalSample(layerUV(v));\n"
     }
     if !s.openPBR {
         return code + "    let albedo = " + basePigment(s, sample + ".rgb*v.tint.rgb") + ";\n    let glow = albedo*v.mat.y;\n"

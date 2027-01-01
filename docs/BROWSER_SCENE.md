@@ -145,7 +145,7 @@ Supply a square linear RGBA8 array matching `textureSide`. Each channel is neutr
 
 `detail.repeat` counts repeats along each axis of the base texture. It defaults to `[8, 8]` and each value can range from 0.001 to 65536. Set `strength` from 0 to 1, with 1 as the default. Materials using the same detail array share one texture layer.
 
-With `std.scene3d`, place the detail map in a separate layer of `config.materials` and set `config.details` to an array of entries like `browser.Object.{ layer: 0, source: 1, repeat: [6, 3], strength: 0.85 }`. Each base layer can have one detail source. The live camera samples detail on visible surfaces. Mirrors, reflection probes and traced stills use the base maps.
+With `std.scene3d`, place the detail map in a separate layer of `config.materials` and set `config.details` to an array of entries like `browser.Object.{ layer: 0, source: 1, repeat: [6, 3], strength: 0.85 }`. Each base layer can have one detail source. The live camera and textured stills sample the detail map. Planar mirrors and reflection probes use the base maps.
 
 ## Paint a decal on a material
 
@@ -172,7 +172,7 @@ Set `strength` from 0 to 1 and `repeat` to two scale factors between 0.001 and 6
 
 For `std.scene3d`, use `config.decals = [browser.Object.{ layer: 0, pixels: ink, roughness: 0.72, metallic: 0 }]`. Use at most one decal per base layer. Provide `config.materials` when setting either finish property. All decals in the scene share one side length, independent of the base and grain maps. Mipmaps account for the full texel area even when a level has an odd side length. Reusing the same typed array shares one texture slice.
 
-The WebGPU renderer includes the paint in the main view, planar reflections and local reflection probes. Traced stills do not sample decals.
+Paint appears in the main view, planar reflections, local reflection probes and textured stills. In a traced still, it also colors emission from the painted surface and reflections seen after a bounce.
 
 ## Give each instance its own label
 
@@ -245,7 +245,7 @@ The filter defaults to off. It uses one extra RGBA8 texture slice per distinct f
 
 To author a tile directly, encode the local ridge angle θ from +U toward +V. Store `128 + 127 × confidence × (cos(2θ), sin(2θ))` in red and green. The doubled angle lets opposite ends of one ridge agree when filtered. Blue and alpha hold `128 + 127 × (normal.x, normal.y)` along +U and +V. Round each channel to a byte. Keep the tile linear.
 
-For `std.scene3d`, pass one entry per mapped layer in `config.grains`, such as `browser.Object.{ layer: 0, surface: tile }`. Supply `config.materials` for relief and `config.openPBR` for directional highlights. The live camera and shutter sample the tiles. Mirror and probe captures and traced stills use the base maps.
+For `std.scene3d`, pass one entry per mapped layer in `config.grains`, such as `browser.Object.{ layer: 0, surface: tile }`. Supply `config.materials` for relief and `config.openPBR` for directional highlights. The live camera and shutter sample the tiles. Textured stills use their relief and optional variance filter. Directional highlights from the grain field require the live OpenPBR shader. Planar mirrors and local probes use the base maps.
 
 ## Bake relief from triangles
 
@@ -600,5 +600,9 @@ Set `radius` in mesh units. Rays stop at that distance. The default `bias` moves
 Import `std.render` in the same browser module. After the first draw, call `render.capture(world, browser.Object.{ samples: 64, bounces: 3 })` to trace the current pose into the canvas. Wait for the returned promise before starting another capture or destroying the scene. Pause animation and camera input during capture so live frames do not overwrite the still. For a [dynamic mesh](WEB_AND_GFX3D.md#draw-opaque-scene3d-meshes-with-gpu-culling), the tracer reads the vertices, pose and lights from the same GPU snapshot. This leaves the original mesh data untouched.
 
 The renderer takes 32 samples and allows two bounces by default. It copies the point lights and approximates the studio sun with a distant square light. Pass `lights` to replace both with your own point or area lights. It uses the camera's focus distance and aperture. Set `aperture: 0` for a pinhole. More samples reduce noise and take longer.
+
+By default the tracer borrows the scene's textures for the duration of the exposure. Each hit keeps its instance UV rectangle, decal pigment and finish, fine detail and grain relief. The tracer projects a camera pixel onto the triangle to filter the extra maps. For later bounces it estimates the footprint with a wider cone. The tracer uses an isotropic material model, so a brushed finish can look different under the same light.
+
+Set `textured: false` to trace the packed materials alone. This omits texture maps, smooth vertex normals and the lens shift correction. Use a centered lens in this mode.
 
 For explicit buffer ownership, per-instance rows or custom frame scheduling, use [the lower-level renderer](WEB_AND_GFX3D.md#draw-opaque-scene3d-meshes-with-gpu-culling) through `import std.scene3d`.
