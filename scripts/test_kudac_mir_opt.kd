@@ -509,6 +509,74 @@ func testSettledAndAlias() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo
     let pfBuild: [6]str = ["build", "--no-cache", cat("--pgo=", pfCnt), "-o", pfBin, pfSrc]
     let pfDBuild: [6]str = ["build", "--no-cache", "--direct", "-o", pfDir, pfSrc]
     verdict("pgo: 0.15 turns/call executed loop builds with heat floor (MIR == DIR)", pfOk1 && pfRun && pfSaved && run(compiler, pfBuild[..]) == 0 && run(compiler, pfDBuild[..]) == 0 && run(pfBin, empty[0..0]) == 0 && text() == "0\n")
+    // Regression 15 (positive): strided arr[i * 6 + 5] under `if i < 100` eliminates check.index.
+    let stPosBody = "pkg main\n\nfunc readStride(arr: [600]u32, i: usize) -> u32 {\n    if i < 100usize {\n        return arr[i * 6usize + 5usize]\n    }\n    return 0u32\n}\n\nfunc main() uses /io/stdout:wo {\n    var arr: [600]u32\n    arr[11usize] = 42u32\n    println(\"{}\", readStride(arr, os.argc()))\n}\n"
+    let spSrc = path("stride_pos.kd")
+    let spMir = path("stride_pos_mir")
+    let spDir = path("stride_pos_dir")
+    let _ = save(spSrc, stPosBody)
+    let spMArgs: [7]str = ["build", "--no-cache", "--mir=print", "--mir=verify", "-o", spMir, spSrc]
+    let spDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", spDir, spSrc]
+    let spRcMir = run(compiler, spMArgs[..])
+    let spFn = extractFunc(keep(), "func main.readStride(")
+    let spRcDir = run(compiler, spDArgs[..])
+    verdict("stride-check: arr[i*6+5] under i<100 eliminates check.index (MIR == DIR)", spRcMir == 0 && spRcDir == 0 && countSub(spFn, "check.index") == 0 && run(spMir, empty[0..0]) == 0 && keep() == "42\n" && run(spDir, empty[0..0]) == 0 && text() == "42\n")
+    // Regression 16 (negative): overflowing x * 6 under x < 2^62 MUST keep check.index and trap.
+    let stOvBody = "pkg main\n\nfunc readOv(arr: [16]u32, x: usize) -> u32 {\n    if x < 0x4000000000000000usize {\n        return arr[x * 6usize]\n    }\n    return 0u32\n}\n\nfunc main() {\n    var arr: [16]u32\n    let x: usize = 0x3000000000000000usize\n    let _ = readOv(arr, x)\n}\n"
+    let soSrc = path("stride_ov.kd")
+    let soMir = path("stride_ov_mir")
+    let soDir = path("stride_ov_dir")
+    let _ = save(soSrc, stOvBody)
+    let soMArgs: [7]str = ["build", "--no-cache", "--mir=print", "--mir=verify", "-o", soMir, soSrc]
+    let soDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", soDir, soSrc]
+    let soRcMir = run(compiler, soMArgs[..])
+    let soFn = extractFunc(keep(), "func main.readOv(")
+    let soRcDir = run(compiler, soDArgs[..])
+    verdict("stride-check: overflowing x*6 under x<2^62 keeps check.index and traps", soRcMir == 0 && soRcDir == 0 && countSub(soFn, "check.index") >= 1 && run(soMir, empty[0..0]) == 70 && run(soDir, empty[0..0]) == 70)
+    // Regression 17 (negative): signed `if i < 10i64` MUST NOT eliminate check.index.
+    let stSgnBody = "pkg main\n\nfunc readSgn(arr: [16]u32, i: i64) -> u32 {\n    if i < 10i64 {\n        return arr[i as usize]\n    }\n    return 0u32\n}\n\nfunc main() {\n    var arr: [16]u32\n    let i: i64 = 0i64 - 1i64\n    let _ = readSgn(arr, i)\n}\n"
+    let ssSrc = path("stride_sgn.kd")
+    let ssMir = path("stride_sgn_mir")
+    let ssDir = path("stride_sgn_dir")
+    let _ = save(ssSrc, stSgnBody)
+    let ssMArgs: [7]str = ["build", "--no-cache", "--mir=print", "--mir=verify", "-o", ssMir, ssSrc]
+    let ssDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", ssDir, ssSrc]
+    let ssRcMir = run(compiler, ssMArgs[..])
+    let ssFn = extractFunc(keep(), "func main.readSgn(")
+    let ssRcDir = run(compiler, ssDArgs[..])
+    verdict("stride-check: signed i<10 keeps check.index and traps on -1", ssRcMir == 0 && ssRcDir == 0 && countSub(ssFn, "check.index") >= 1 && run(ssMir, empty[0..0]) == 70 && run(ssDir, empty[0..0]) == 70)
+    // Regression 18 (negative): gLen == 0 guard must not underflow; out-of-range check still traps.
+    let stZeroBody = "pkg main\n\nfunc readZero(arr: [16]u32, x: usize) -> u32 {\n    if x < 0usize {\n        return arr[x * 6usize]\n    }\n    return arr[x * 6usize]\n}\n\nfunc main() {\n    var arr: [16]u32\n    let _ = readZero(arr, 3usize)\n}\n"
+    let szSrc = path("stride_zero.kd")
+    let szMir = path("stride_zero_mir")
+    let szDir = path("stride_zero_dir")
+    let _ = save(szSrc, stZeroBody)
+    let szMArgs: [6]str = ["build", "--no-cache", "--mir=verify", "-o", szMir, szSrc]
+    let szDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", szDir, szSrc]
+    verdict("stride-check: x<0 guard safe (no underflow) and traps on x=3", run(compiler, szMArgs[..]) == 0 && run(compiler, szDArgs[..]) == 0 && run(szMir, empty[0..0]) == 70 && run(szDir, empty[0..0]) == 70)
+    // Regression 19 (positive): dominating MCheck(i, 100) + MShl/MConv eliminates arr[(i as usize) << 2] check.
+    let stShlBody = "pkg main\n\nfunc readDomShift(idx: [100]u32, arr: [400]u32, i: u32) -> u32 {\n    let a = idx[i as usize]\n    let b = arr[(i as usize) << 2]\n    return a + b\n}\n\nfunc readDomStride(idx: [100]u32, arr: [600]u32, i: usize) -> u32 {\n    let a = idx[i]\n    let b = arr[i * 6usize + 5usize]\n    return a + b\n}\n\nfunc main() uses /io/stdout:wo {\n    var idx: [100]u32\n    var a4: [400]u32\n    var a6: [600]u32\n    idx[1] = 10u32\n    a4[4] = 20u32\n    a6[11] = 30u32\n    let i = os.argc()\n    println(\"{} {}\", readDomShift(idx, a4, i as u32), readDomStride(idx, a6, i))\n}\n"
+    let shSrc = path("stride_dom.kd")
+    let shMir = path("stride_dom_mir")
+    let shDir = path("stride_dom_dir")
+    let _ = save(shSrc, stShlBody)
+    let shMArgs: [7]str = ["build", "--no-cache", "--mir=print", "--mir=verify", "-o", shMir, shSrc]
+    let shDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", shDir, shSrc]
+    let shRcMir = run(compiler, shMArgs[..])
+    let shText = keep()
+    let shFn1 = extractFunc(shText, "func main.readDomShift(")
+    let shFn2 = extractFunc(shText, "func main.readDomStride(")
+    let shRcDir = run(compiler, shDArgs[..])
+    verdict("stride-check: dominating MCheck eliminates shift and strided checks (MIR == DIR)", shRcMir == 0 && shRcDir == 0 && countSub(shFn1, "check.index") == 1 && countSub(shFn2, "check.index") == 1 && run(shMir, empty[0..0]) == 0 && keep() == "30 40\n" && run(shDir, empty[0..0]) == 0 && text() == "30 40\n")
+    // Regression 20 (negative): multi-predecessor join MUST NOT inherit branch bound.
+    let stJoinBody = "pkg main\n\nfunc readJoin(arr: [16]u32, x: usize, flag: bool) -> u32 {\n    var v: u32 = 0u32\n    if flag {\n        if x < 2usize {\n            v = arr[x * 6usize]\n        }\n    }\n    return v + arr[x * 6usize]\n}\n\nfunc main() {\n    var arr: [16]u32\n    let _ = readJoin(arr, 3usize, false)\n}\n"
+    let sjSrc = path("stride_join.kd")
+    let sjMir = path("stride_join_mir")
+    let sjDir = path("stride_join_dir")
+    let _ = save(sjSrc, stJoinBody)
+    let sjMArgs: [6]str = ["build", "--no-cache", "--mir=verify", "-o", sjMir, sjSrc]
+    let sjDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", sjDir, sjSrc]
+    verdict("stride-check: multi-pred join does not inherit branch bound and traps", run(compiler, sjMArgs[..]) == 0 && run(compiler, sjDArgs[..]) == 0 && run(sjMir, empty[0..0]) == 70 && run(sjDir, empty[0..0]) == 70)
 }
 
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {

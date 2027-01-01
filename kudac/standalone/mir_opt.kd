@@ -1120,19 +1120,29 @@ func mirKnownMask(x: usize, depth: usize) -> bool {
 }
 
 // Conservative unsigned upper bound (value <= mirUbVal, depth <= 6).
-func mirUpperBound(x: usize, depth: usize) -> bool {
+// When boundVar != 0, treats boundVar (if unsigned) as <= boundMax.
+func mirUpperBoundWith(x: usize, depth: usize, boundVar: usize, boundMax: usize) -> bool {
     if depth > 6 || x == 0 {
         return false
     }
     let op = insts[x].op
     let ty = insts[x].ty
+    if boundVar != 0 && x == boundVar && mirIsUnsignedInt(ty) {
+        let tyMax = mirUnsignedMax(ty)
+        var m = boundMax
+        if tyMax < m {
+            m = tyMax
+        }
+        mirUbVal = m
+        return true
+    }
     if op == MAdd && mirIsUnsignedInt(ty) {
         let tyMax = mirUnsignedMax(ty)
         let a = insts[x].a
         let b = insts[x].b
         if insts[b].op == MConst {
             let c = insts[b].n & tyMax
-            if mirUpperBound(a, depth + 1) && mirUbVal <= tyMax - c {
+            if mirUpperBoundWith(a, depth + 1, boundVar, boundMax) && mirUbVal <= tyMax - c {
                 mirUbVal += c
                 return true
             }
@@ -1140,26 +1150,82 @@ func mirUpperBound(x: usize, depth: usize) -> bool {
         }
         if insts[a].op == MConst {
             let c = insts[a].n & tyMax
-            if mirUpperBound(b, depth + 1) && mirUbVal <= tyMax - c {
+            if mirUpperBoundWith(b, depth + 1, boundVar, boundMax) && mirUbVal <= tyMax - c {
                 mirUbVal += c
                 return true
             }
             return false
         }
-        if mirUpperBound(a, depth + 1) {
+        if mirUpperBoundWith(a, depth + 1, boundVar, boundMax) {
             let ua = mirUbVal
-            if mirUpperBound(b, depth + 1) && ua <= tyMax - mirUbVal {
+            if mirUpperBoundWith(b, depth + 1, boundVar, boundMax) && ua <= tyMax - mirUbVal {
                 mirUbVal += ua
                 return true
             }
         }
         return false
     }
+    if op == MMul && mirIsUnsignedInt(ty) {
+        let tyMax = mirUnsignedMax(ty)
+        let a = insts[x].a
+        let b = insts[x].b
+        if insts[b].op == MConst {
+            let c = insts[b].n & tyMax
+            if c == 0 {
+                mirUbVal = 0
+                return true
+            }
+            if mirUpperBoundWith(a, depth + 1, boundVar, boundMax) && mirUbVal <= tyMax / c {
+                mirUbVal *= c
+                return true
+            }
+            return false
+        }
+        if insts[a].op == MConst {
+            let c = insts[a].n & tyMax
+            if c == 0 {
+                mirUbVal = 0
+                return true
+            }
+            if mirUpperBoundWith(b, depth + 1, boundVar, boundMax) && mirUbVal <= tyMax / c {
+                mirUbVal *= c
+                return true
+            }
+            return false
+        }
+        return false
+    }
+    if op == MShl && mirIsUnsignedInt(ty) && insts[x].b != 0 && insts[insts[x].b].op == MConst {
+        let tyMax = mirUnsignedMax(ty)
+        let k = insts[insts[x].b].n
+        let bits = mirBytes(ty) * 8
+        if k < 64 && k < bits && mirUpperBoundWith(insts[x].a, depth + 1, boundVar, boundMax) && mirUbVal <= (tyMax >> k) {
+            mirUbVal = (mirUbVal << k) & tyMax
+            return true
+        }
+        return false
+    }
+    if op == MConv && mirIsUnsignedInt(ty) && mirIsUnsignedInt(insts[x].s) {
+        let tyMax = mirUnsignedMax(ty)
+        var m = mirUnsignedMax(insts[x].s)
+        if tyMax < m {
+            m = tyMax
+        }
+        if mirUpperBoundWith(insts[x].a, depth + 1, boundVar, boundMax) && mirUbVal < m {
+            m = mirUbVal
+        }
+        mirUbVal = m
+        return true
+    }
     if mirKnownMask(x, depth) {
         mirUbVal = mirMaskVal
         return true
     }
     return false
+}
+
+func mirUpperBound(x: usize, depth: usize) -> bool {
+    return mirUpperBoundWith(x, depth, 0, 0)
 }
 
 // A check that cannot fail is removed.
@@ -3090,10 +3156,20 @@ func mirGuardImpliesCheck(guardIdx: usize, chkIdx: usize) -> bool {
 }
 
 func mirImpliedByBlockChecks(b: usize, stopAt: usize, chkIdx: usize, chkLen: usize) -> bool {
+    let constLen = chkLen != 0 && insts[chkLen].op == MConst
     var g = blocks[b].first
     while g != 0 && g != stopAt {
-        if insts[g].op == MCheck && insts[g].s == IndexFault && insts[g].b == chkLen && mirGuardImpliesCheck(insts[g].a, chkIdx) {
-            return true
+        if insts[g].op == MCheck && insts[g].s == IndexFault {
+            let gIdx = insts[g].a
+            let gLen = insts[g].b
+            if gLen == chkLen && mirGuardImpliesCheck(gIdx, chkIdx) {
+                return true
+            }
+            if constLen && gIdx != 0 && gLen != 0 && insts[gLen].op == MConst && insts[gLen].n > 0 && mirIsUnsignedInt(insts[gIdx].ty) {
+                if mirUpperBoundWith(chkIdx, 0, gIdx, insts[gLen].n - 1) && mirUbVal < insts[chkLen].n {
+                    return true
+                }
+            }
         }
         g = insts[g].next
     }
@@ -3155,9 +3231,17 @@ func mirBranchChecks() {
                                     gIdx = insts[cmp].b
                                     gLen = insts[cmp].a
                                 }
-                                if gIdx != 0 && gLen == chkLen && mirGuardImpliesCheck(gIdx, chkIdx) {
-                                    implied = true
-                                    break
+                                if gIdx != 0 {
+                                    if gLen == chkLen && mirGuardImpliesCheck(gIdx, chkIdx) {
+                                        implied = true
+                                        break
+                                    }
+                                    if chkLen != 0 && insts[chkLen].op == MConst && gLen != 0 && insts[gLen].op == MConst && insts[gLen].n > 0 && mirIsUnsignedInt(insts[gIdx].ty) {
+                                        if mirUpperBoundWith(chkIdx, 0, gIdx, insts[gLen].n - 1) && mirUbVal < insts[chkLen].n {
+                                            implied = true
+                                            break
+                                        }
+                                    }
                                 }
                             }
                         }
