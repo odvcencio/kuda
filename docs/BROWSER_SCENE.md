@@ -256,6 +256,8 @@ scene.show(world)
 
 Here `pores` is a 128 × 128 detail map in the format above. Choose an integer seed from 0 to 4,294,967,295. Seeded maps need whole repeats, with at most 65,536 texels per axis after repetition. The pattern wraps at the edge of the base texture. Leave the seed unset for features that must line up, such as machined grooves.
 
+At a grazing angle, one pixel can cover several rows of a texture while still resolving adjacent columns. The live renderer and tracer use the source mipmaps to filter along the longer direction. This keeps detail like wood grain visible on a receding surface. Seeded detail still fades when both directions become too fine. If you disable mipmaps, it fades as soon as either direction becomes too fine.
+
 For a close-up that covers much of the screen, try adding `detailPages: browser.Object.{ capacity: 64, perFrame: 4 }` to `scene.create`. The GPU remembers 128 × 128 patches of seeded detail and fills up to four requested patches per frame. Until a patch arrives, the shader computes the same texels directly. Traced photos always compute them directly. No CPU readback or texture downloads are needed.
 
 The cache is off by default. An empty settings object uses the values above. Set `capacity` from 1 to 256 and `perFrame` from 1 to the smaller of 32 and `capacity`. Each slot costs about 65 KiB including its filtering border. All seeded materials share the pool. Their combined layout can cover up to 262,144 virtual pages. The cache adds scheduling work and may cost more than direct shading for small objects or fast cuts. With `std.scene3d`, use the same settings on `config.detailPages` and set `seed` on each chosen entry in `config.details`.
