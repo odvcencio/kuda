@@ -1,0 +1,225 @@
+// FIPS 204 ML-DSA-65 known-answer tests, deterministic sign/verify round-trips,
+// length/hint rejection, single-bit tamper checks, and domain/context separation.
+pkg std.mldsa
+
+import std.pqc
+
+func hexNibble(c: u8) -> u8 {
+    if c >= 48 && c <= 57 {
+        return c - 48
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55
+    }
+    assert(false, "invalid hex digit")
+    return 0
+}
+
+func decodeHex(s: str, mut out: []mut u8) {
+    assert(s.len == out.len * 2)
+    for i in 0..out.len {
+        out[i] = (hexNibble(s[i * 2]) << 4) | hexNibble(s[i * 2 + 1])
+    }
+}
+
+func eqHex(data: []u8, wantHex: str) -> bool {
+    guard data.len * 2 == wantHex.len else {
+        return false
+    }
+    for i in 0..data.len {
+        let want = (hexNibble(wantHex[i * 2]) << 4) | hexNibble(wantHex[i * 2 + 1])
+        if data[i] != want {
+            return false
+        }
+    }
+    return true
+}
+
+func allZero(b: []u8) -> bool {
+    for x in b {
+        if x != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+test "FIPS 204 ACVP ML-DSA-65 KeyGen_internal tcId=26 KAT" {
+    var xi: [32]u8
+    var pk: [1952]u8
+    var sk: [4032]u8
+    var st: [25]u64
+    var digest: [32]u8
+    decodeHex("89fa68c4fb91ef4b99881feec9c101b9b58387d20ac49067fcd0948ee63abdf7", xi[..])
+    assert(MlDsa65KeyGenInternal(xi[..], pk[..], sk[..]))
+    pqc.Sha3256Oneshot(pk[..], st[..], st[..], digest[..])
+    assert(eqHex(digest[..], "d353e49a2d72452586aa17f6fb6d1679ba77baf1d8dd7664f619725674f97bb2"))
+    pqc.Sha3256Oneshot(sk[..], st[..], st[..], digest[..])
+    assert(eqHex(digest[..], "01b0c5a73f46a76a7e0a606647804ed74d7a89c2f75b50c328a5b45a5c5136a1"))
+}
+
+test "ML-DSA-65 deterministic sign/verify round-trips and domain/context separation" {
+    var xi: [32]u8
+    var rnd: [32]u8
+    var pk: [1952]u8
+    var sk: [4032]u8
+    var sig1: [3309]u8
+    var sig2: [3309]u8
+    decodeHex("89fa68c4fb91ef4b99881feec9c101b9b58387d20ac49067fcd0948ee63abdf7", xi[..])
+    assert(MlDsa65KeyGenInternal(xi[..], pk[..], sk[..]))
+    // Internal deterministic sign/verify.
+    assert(MlDsa65SignInternal(sk[..], b"fips204-internal-msg", rnd[..], sig1[..]))
+    assert(MlDsa65SignInternal(sk[..], b"fips204-internal-msg", rnd[..], sig2[..]))
+    assert(sig1[..] == sig2[..])
+    assert(MlDsa65VerifyInternal(pk[..], b"fips204-internal-msg", sig1[..]))
+    // External pure signature must be deterministic, match internal signing of
+    // 0x00 || len(ctx) || ctx || message (FIPS 204 Algorithms 2-3), and NOT
+    // verify under internal API with the unprefixed message (domain separation).
+    let ctxEmpty = b""
+    assert(MlDsa65SignDeterministic(sk[..], b"fips204-internal-msg", ctxEmpty, sig2[..]))
+    var sig3: [3309]u8
+    assert(MlDsa65SignDeterministic(sk[..], b"fips204-internal-msg", ctxEmpty, sig3[..]))
+    assert(sig2[..] == sig3[..])
+    assert(MlDsa65Verify(pk[..], b"fips204-internal-msg", ctxEmpty, sig2[..]))
+    assert(!MlDsa65VerifyInternal(pk[..], b"fips204-internal-msg", sig2[..]))
+    assert(!MlDsa65Verify(pk[..], b"fips204-internal-msg", ctxEmpty, sig1[..]))
+    var prefixed: [22]u8
+    prefixed[0] = 0x00
+    prefixed[1] = 0x00
+    let innerMsg = b"fips204-internal-msg"
+    for i in 0..innerMsg.len {
+        prefixed[2 + i] = innerMsg[i]
+    }
+    assert(MlDsa65SignInternal(sk[..], prefixed[..], rnd[..], sig3[..]))
+    assert(sig2[..] == sig3[..])
+    // Context string separation (including empty vs non-empty and max 255-byte context).
+    var maxCtx: [255]u8
+    for i in 0..255 {
+        maxCtx[i] = i as u8
+    }
+    assert(MlDsa65SignDeterministic(sk[..], b"ctx-test", b"alpha", sig1[..]))
+    assert(MlDsa65Verify(pk[..], b"ctx-test", b"alpha", sig1[..]))
+    assert(!MlDsa65Verify(pk[..], b"ctx-test", b"alphb", sig1[..]))
+    assert(!MlDsa65Verify(pk[..], b"ctx-test", b"", sig1[..]))
+    assert(MlDsa65SignDeterministic(sk[..], b"ctx-test", maxCtx[..], sig2[..]))
+    assert(MlDsa65Verify(pk[..], b"ctx-test", maxCtx[..], sig2[..]))
+    maxCtx[254] ^= 0x01
+    assert(!MlDsa65Verify(pk[..], b"ctx-test", maxCtx[..], sig2[..]))
+    // Empty message round-trip.
+    assert(MlDsa65SignDeterministic(sk[..], b"", b"empty-msg-ctx", sig1[..]))
+    assert(MlDsa65Verify(pk[..], b"", b"empty-msg-ctx", sig1[..]))
+}
+
+test "ML-DSA-65 single-bit flips across message, signature, and public key" {
+    var xi: [32]u8
+    var pk: [1952]u8
+    var sk: [4032]u8
+    var sig: [3309]u8
+    var badSig: [3309]u8
+    var badPk: [1952]u8
+    decodeHex("89fa68c4fb91ef4b99881feec9c101b9b58387d20ac49067fcd0948ee63abdf7", xi[..])
+    assert(MlDsa65KeyGenInternal(xi[..], pk[..], sk[..]))
+    var msg: [32]u8
+    for i in 0..32 {
+        msg[i] = (0x30 + i) as u8
+    }
+    assert(MlDsa65SignDeterministic(sk[..], msg[..], b"kuda-mldsa-kat", sig[..]))
+    assert(MlDsa65Verify(pk[..], msg[..], b"kuda-mldsa-kat", sig[..]))
+    // Single-bit flip in message.
+    var badMsg = msg
+    for i in 0..32 {
+        badMsg = msg
+        badMsg[i] ^= (1 << ((i % 8) as u8))
+        assert(!MlDsa65Verify(pk[..], badMsg[..], b"kuda-mldsa-kat", sig[..]))
+    }
+    // Single-bit flips across c_tilde (0..48), z (48..3248), and hint region (3248..3309).
+    let sigOffsets: [12]usize = [0, 15, 47, 48, 255, 688, 1328, 1968, 2608, 3247, 3248, 3308]
+    for off in sigOffsets {
+        badSig = sig
+        badSig[off] ^= 0x01
+        assert(!MlDsa65Verify(pk[..], msg[..], b"kuda-mldsa-kat", badSig[..]))
+    }
+    // Single-bit flips across rho (0..32) and t1 (32..1952) in public key.
+    let pkOffsets: [8]usize = [0, 15, 31, 32, 352, 992, 1632, 1951]
+    for off in pkOffsets {
+        badPk = pk
+        badPk[off] ^= 0x01
+        assert(!MlDsa65Verify(badPk[..], msg[..], b"kuda-mldsa-kat", sig[..]))
+    }
+}
+
+test "ML-DSA-65 length rejection and malformed HintBitUnpack fail closed" {
+    var xi: [32]u8
+    var rnd: [32]u8
+    var pk: [1952]u8
+    var sk: [4032]u8
+    var sig: [3309]u8
+    var intSig: [3309]u8
+    var badSig: [3309]u8
+    decodeHex("89fa68c4fb91ef4b99881feec9c101b9b58387d20ac49067fcd0948ee63abdf7", xi[..])
+    assert(MlDsa65KeyGenInternal(xi[..], pk[..], sk[..]))
+    assert(MlDsa65SignDeterministic(sk[..], b"guard-test", b"", sig[..]))
+    assert(MlDsa65Verify(pk[..], b"guard-test", b"", sig[..]))
+    assert(MlDsa65SignInternal(sk[..], b"guard-test", rnd[..], intSig[..]))
+    assert(MlDsa65VerifyInternal(pk[..], b"guard-test", intSig[..]))
+    // Oversized context (> 255) must fail closed and zero all bytes of sig_out.
+    var bigCtx: [256]u8
+    for i in 0..badSig.len {
+        badSig[i] = 0xff
+    }
+    assert(!MlDsa65SignDeterministic(sk[..], b"guard-test", bigCtx[..], badSig[..]))
+    assert(allZero(badSig[..]))
+    assert(!MlDsa65Verify(pk[..], b"guard-test", bigCtx[..], sig[..]))
+    // Wrong key / seed / rnd / signature lengths.
+    assert(!MlDsa65KeyGenInternal(xi[0..31], pk[..], sk[..]))
+    assert(!MlDsa65KeyGenInternal(xi[..], pk[0..1951], sk[..]))
+    assert(!MlDsa65KeyGenInternal(xi[..], pk[..], sk[0..4031]))
+    assert(!MlDsa65SignInternal(sk[0..4031], b"m", rnd[..], badSig[..]))
+    assert(!MlDsa65SignInternal(sk[..], b"m", rnd[0..31], badSig[..]))
+    assert(!MlDsa65SignInternal(sk[..], b"m", rnd[..], badSig[0..3308]))
+    assert(!MlDsa65Verify(pk[0..1951], b"guard-test", b"", sig[..]))
+    assert(!MlDsa65Verify(pk[..], b"guard-test", b"", sig[0..3308]))
+    assert(!MlDsa65VerifyInternal(pk[0..1951], b"guard-test", intSig[..]))
+    assert(!MlDsa65VerifyInternal(pk[..], b"guard-test", intSig[0..3308]))
+    // Direct FIPS 204 Algorithm 21 HintBitUnpack unit tests (isolated from Verify).
+    var hOut: [1536]u8
+    var rawHint: [61]u8
+    // Valid empty hint.
+    assert(hint_bit_unpack(rawHint[..], hOut[..]))
+    // Valid strictly increasing hint indices for polynomial 0.
+    rawHint[0] = 3
+    rawHint[1] = 17
+    rawHint[55] = 2
+    for i in 1..6 {
+        rawHint[55 + i] = 2
+    }
+    assert(hint_bit_unpack(rawHint[..], hOut[..]))
+    assert(hOut[3] == 1 && hOut[17] == 1)
+    // Duplicate / non-monotonic index rejected.
+    rawHint[1] = 3
+    assert(!hint_bit_unpack(rawHint[..], hOut[..]))
+    // Decreasing cumulative count rejected.
+    rawHint[1] = 17
+    rawHint[56] = 1
+    assert(!hint_bit_unpack(rawHint[..], hOut[..]))
+    // Cumulative count > omega (55) rejected.
+    rawHint[55] = 56
+    assert(!hint_bit_unpack(rawHint[..], hOut[..]))
+    // Guaranteed nonzero trailing padding byte rejected.
+    for i in 0..61 {
+        rawHint[i] = 0
+    }
+    rawHint[0] = 5
+    rawHint[55] = 1
+    for i in 1..6 {
+        rawHint[55 + i] = 1
+    }
+    assert(hint_bit_unpack(rawHint[..], hOut[..]))
+    rawHint[1] = 1
+    assert(!hint_bit_unpack(rawHint[..], hOut[..]))
+    // Short hint slice rejected.
+    assert(!hint_bit_unpack(rawHint[0..60], hOut[..]))
+}
