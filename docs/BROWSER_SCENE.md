@@ -256,6 +256,8 @@ To reduce CPU memory, set `reuseVertices: true` in the options for `scene.cluste
 
 Run [High Pass](../bench/scene3d/live/README.md#fly-over-high-pass) to compare a streamed two-million-triangle range with the resident mesh. The benchmark reports GPU geometry bytes, page transfers and frame times along the same three camera moves.
 
+With the preview running, open the [camera cut check](http://localhost:3131/?terrain&check). It counts pixels that change while loading ahead and after each cut. Compare [the same shots without prefetching](http://localhost:3131/?terrain&check&prefetch=0).
+
 ### Load geometry before a camera cut
 
 If you know where the next shot starts, use `std.scene3d` to prepare that view while the current one still draws. Set `prefetchPages: 96` in the renderer configuration. This reserves up to 96 additional slots per clustered mesh. Choose an even count from 0 to 1,022. Each mesh caps its reserve at `pages - 1`. The default of 0 disables prefetching.
