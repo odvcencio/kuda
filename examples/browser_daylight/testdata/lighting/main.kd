@@ -4973,6 +4973,79 @@ func fieldCheck(device: browser.Value) {
     return browser.Object.{ first: cold[512], directions: dirs, bands: bands, sky: [bright[512], dull[512]], edge: faded[260], depth: [near[514], far[514]], errors: errors }
 }
 
+func traceGrid(device: browser.Value) {
+    let env = browser.Global()
+    let s = fixture(device)
+    let c = s.config
+    let black = [0, 0, 0]
+    let box = browser.Object.{ min: [-1, -1, -2], max: [1, 1, -1.8], size: [9, 8, 8], fade: 0 }
+    c.environment = browser.Object.{ sky: black, ground: black, irradiance: box }
+    c.materials.set([128, 128, 255, 0])
+    let wall = panel(0, 0.5, 2.5, 1)
+    wall.rows.set([1, 0.1, 0.01], 16)
+    wall.surface[3] = 1
+    c.meshes.push(wall)
+    let r = open(s)
+    let world = browser.Object.{ config: c, renderer: r }
+    let before = browser.Await(scan(s, r))
+    let steps = []
+    let o = browser.Object.{ samples: 512, bounces: 0, lights: [], sky: black, progress: |done: f64, total: f64| {
+        steps.push(done)
+    } }
+    let info = browser.Await(render.bakeIrradiance(world, o))
+    let hot = browser.Await(scan(s, r))
+    let center = (3 * 9 + 4) * 18
+    let data = env.Array.from(info.pixels.slice(center + 12, center + 18))
+    let mask = env.Array.from(info.occlusion.slice(center / 3 + 4, center / 3 + 6))
+    let count = steps.length
+    expect(!info.cancelled && count == 2 && info.points == 576 && info.pixels.length == 10368 && info.occlusion.length == 3456, "Incomplete directional bake")
+    expect(before[512] == 0 && hot[512] > 120 && hot[513] > 35 && hot[514] < 30, "Missing off-camera radiance")
+    expect(data[0] > 0.45 && data[0] < 0.55 && data[3] == 0 && mask[1] == 0 && env.Math.abs(data[0] - mask[0]) < 0.0001, "Wrong hemisphere, normalization or visibility")
+    s.poses[28] = 100
+    let still = browser.Await(scan(s, r))
+    let control = browser.New(env.AbortController)
+    let abort = env.Object.assign(browser.Object.{  }, o)
+    abort.signal = control.signal
+    abort.progress = |done: f64, total: f64| {
+        control.abort()
+    }
+    let stopped = browser.Await(render.bakeIrradiance(world, abort))
+    let keep = browser.Await(scan(s, r))
+    expect(stopped.cancelled && !stopped.pixels && !r.tracing && info.pixels == box.pixels && keep[512] == hot[512], "Cancelled bake changed the volume")
+    let cold = browser.Await(render.bakeIrradiance(world, o))
+    let after = browser.Await(scan(s, r))
+    expect(still[512] == hot[512] && stopped.points < stopped.total && !cold.cancelled && after[512] < 3, "Moving a wall affected the wrong bake")
+    scene3d.destroyScene3D(r)
+    wall.surface[3] = 0
+    c.openPBR = [browser.Object.{ specular_roughness: 0.8 }]
+    let layered = open(s)
+    s.poses[28] = 0
+    scene3d.renderScene3D(layered, s.frame, s.poses, s.lights)
+    world.renderer = layered
+    o.lights = [browser.Object.{ position: [0, 0, -0.5], color: [12, 12, 12] }]
+    o.bounces = 1
+    let reflected = browser.Await(render.bakeIrradiance(world, o))
+    let red = browser.Await(scan(s, layered))
+    expect(reflected.triangles == 4 && red[512] > 120 && red[512] > red[513] * 2 && red[513] > red[514], "Missed bounced light from a non-emissive wall")
+    // A miss may never add the environment a second time. With no
+    // secondary ray the opaque wall only occludes, even under a bright sky.
+    o.lights = []
+    o.bounces = 0
+    o.sky = [10, 10, 10]
+    o.samples = 128
+    let masked = browser.Await(render.bakeIrradiance(world, o))
+    expect(masked.pixels.every(|v: f64| v == 0) && masked.occlusion[4] > 0, "Counted sky as local light")
+    let invalid = browser.Await(browser.TryAsync(|unused: browser.Value| {
+        o.samples = 2
+        browser.Await(render.bakeIrradiance(world, o))
+        return false
+    }, |err: browser.Value| true))
+    expect(invalid && !layered.tracing && box.pixels == masked.pixels, "Bad ray count changed the grid")
+    scene3d.destroyScene3D(layered)
+    s.image.destroy()
+    return browser.Object.{ direct: [before[512], hot[512], hot[513], hot[514], still[512], keep[512], after[512]], light: data, mask: mask, steps: count, partial: stopped.points, points: cold.points, echo: env.Array.from(red.slice(512, 515)), triangles: reflected.triangles }
+}
+
 func run() {
     let env = browser.Global()
     let adapter = browser.Await(env.navigator.gpu.requestAdapter())
@@ -4990,6 +5063,7 @@ func run() {
     report.shadowReuse = browser.Await(shadowReuse(device))
     report.waveSpikes = browser.Await(waveSpikes(device))
     report.fieldCheck = browser.Await(fieldCheck(device))
+    report.traceGrid = browser.Await(traceGrid(device))
     report.movingBox = browser.Await(boxChecks(device))
     report.skyBake = browser.Await(skyBake(device))
     report.meshRelief = browser.Await(meshRelief(device))

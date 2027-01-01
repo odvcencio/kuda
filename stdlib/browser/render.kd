@@ -2188,13 +2188,11 @@ func uploadSky(t: browser.Value, rgb: browser.Value, flags: f64, w: f64, h: f64)
     return b
 }
 
-func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, packed: browser.Value) {
+func traceInputs(t: browser.Value, f: browser.Value, packed: browser.Value) -> browser.Value {
     let r = t.renderer
-    let d = t.device
     let env = browser.Global()
     let flags = env.GPUBufferUsage
     let lamps = t.lamps
-    let f = meta.words
     f[20] = packed.nodes.length / 8
     f[21] = packed.count
     f[22] = packed.materials.length / 20
@@ -2253,6 +2251,17 @@ func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, pack
             }
         }
     }
+    return entries
+}
+
+func bindTrace(t: browser.Value, meta: browser.Value, packed: browser.Value) {
+    let r = t.renderer
+    let d = t.device
+    let env = browser.Global()
+    let flags = env.GPUBufferUsage
+    let f = meta.words
+    let entries = traceInputs(t, f, packed)
+    let storage = flags.STORAGE
     if t.guided {
         let u = env.GPUTextureUsage
         t.guides = d.createTexture(browser.Object.{ size: [t.width, t.height], format: "rg32uint", usage: u.STORAGE_BINDING + u.TEXTURE_BINDING })
@@ -3222,7 +3231,7 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
         t.target = d.createTexture(browser.Object.{ size: [t.width, t.height], format: r.format, usage: use.RENDER_ATTACHMENT + use.COPY_SRC })
         t.buffers.push(t.target)
     }
-    bindTrace(t, meta, state, packed)
+    bindTrace(t, meta, packed)
     let frame = meta.words.subarray(18, 19)
     let w = env.Math.ceil(t.width / 8)
     // A fixed camera updates one word per sample. Only completed samples
@@ -3306,6 +3315,235 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
     return info
 }
 
+func gridShader(base: str) -> str {
+    // Keep the tracer's surface response, texture filtering, MIS and
+    // light sampling. Replace only the camera and film integration.
+    let head = base.indexOf("@compute @workgroup_size(8, 8, 1)")
+    let start = base.indexOf("var thru = vec3<f32>", head)
+    let stop = base.indexOf("sample_sum = sample_sum +", start)
+    let write = base.indexOf("accum_rgba[pix_idx] =", stop)
+    let tail = base.indexOf("\n}", write)
+    check(head > 0 && head < start && start < stop && stop < write && write < tail, "Missing grid tracing interface")
+    var path = base.slice(start, stop)
+    // First-ray misses and analytical panels are already accounted for
+    // by the rasterizer. Count only surfaces in the local light field.
+    path = rewrite(path, "if (hit.truncated) \x7b", "if (hit.truncated) \x7b atomicStore(&overflow,1u);", 1)
+    let stopAt = "let tri_t_max = select(FAR_T, hit.t, hit.hit);"
+    path = rewrite(path, stopAt, "if bounce==0u \x7b if !hit.hit \x7b break; } covered=1.; }\n            " + stopAt, 1)
+    let panel = "if (l_count > 0u) \x7b\n                let q_hit"
+    path = rewrite(path, panel, "if (bounce>0u && l_count>0u) \x7b\n                let q_hit", 1)
+    // A sphere ray has the angular footprint of a secondary ray.
+    path = rewrite(path, "evaluate_surface(hit, mat, rd, bounce)", "evaluate_surface(hit, mat, rd, bounce+1u)", 1)
+    path = rewrite(path, "load_env(rd)", "gridSky(rd)", 1)
+    var code = base.slice(0, head)
+    code += "fn gridSky(d:vec3f)->vec3f \x7b\n"
+    code += "    if scene_meta.env_flags!=0u \x7breturn load_env(d);}\n"
+    code += "    return mix(scene_meta.cam_up,scene_meta.env_color,saturate(.5+.5*d.y));\n"
+    code += "}\n"
+    code += "// One workgroup covers one grid point. Share each sphere ray among\n"
+    code += "// three facing lobes. Normalize by the actual cosine sum per lobe,\n"
+    code += "// so a constant environment stays constant even for small ray counts.\n"
+    code += "var<workgroup> lobes:array<vec4f,384>;\n"
+    code += "var<workgroup> mass:array<f32,384>;\n"
+    code += "var<workgroup> overflow:atomic<u32>;\n"
+    code += "\n"
+    code += "@compute @workgroup_size(64)\n"
+    code += "fn bakeGrid(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32) \x7b\n"
+    code += "    let size=vec2u(scene_meta.width,scene_meta.height);\n"
+    code += "    let index=scene_meta.frame+id.x;\n"
+    code += "    let yz=index/size.x;\n"
+    code += "    let coord=vec3u(index%size.x,yz%size.y,yz/size.y);\n"
+    code += "    let origin=scene_meta.cam_pos+vec3f(coord)*scene_meta.cam_fwd;\n"
+    code += "    let spp=scene_meta.spp;\n"
+    code += "    let l_count=min(scene_meta.light_count,arrayLength(&lights));\n"
+    code += "    let m_count=min(scene_meta.mat_count,arrayLength(&materials));\n"
+    code += "    let turn=f32(gs_hash(scene_meta.seed)>>8u)/16777216.;\n"
+    code += "    var value:array<vec4f,6>;\n"
+    code += "    var normalizer:array<f32,6>;\n"
+    code += "    for(var i=lane;i<spp;i+=64u) \x7b\n"
+    code += "        let u=f32(i)+.5;\n"
+    code += "        let y=1.-2.*u/f32(spp);\n"
+    code += "        let radius=sqrt(max(0.,1.-y*y));\n"
+    code += "        let phi=TWO_PI*fract(u*.618033989+turn);\n"
+    code += "        let wi0=vec3f(radius*cos(phi),y,radius*sin(phi));\n"
+    code += "        var rng=gs_hash(scene_meta.seed^(index*0x85ebca6bu)^(i*0xc2b2ae35u));\n"
+    code += "        var ro=origin;\n"
+    code += "        var rd=wi0;\n"
+    code += "        var covered=0.;\n"
+    code += path
+    code += "        let sample=vec4f(finish_sample(max(rad,vec3f(0.))),covered);\n"
+    code += "        for(var k=0u;k<3u;k++) \x7b\n"
+    code += "            let face=k*2u+select(0u,1u,wi0[k]<0.);\n"
+    code += "            let cosine=abs(wi0[k]);\n"
+    code += "            value[face]+=cosine*sample;\n"
+    code += "            normalizer[face]+=cosine;\n"
+    code += "        }\n"
+    code += "    }\n"
+    code += "    for(var j=0u;j<6u;j++) \x7b\n"
+    code += "        let slot=j*64u+lane;\n"
+    code += "        lobes[slot]=value[j];\n"
+    code += "        mass[slot]=normalizer[j];\n"
+    code += "    }\n"
+    code += "    for(var stride=32u;stride>0u;stride>>=1u) \x7b\n"
+    code += "        workgroupBarrier();\n"
+    code += "        if lane<stride \x7b\n"
+    code += "            for(var j=0u;j<6u;j++) \x7b\n"
+    code += "                let dst=j*64u+lane;\n"
+    code += "                lobes[dst]+=lobes[dst+stride];\n"
+    code += "                mass[dst]+=mass[dst+stride];\n"
+    code += "            }\n"
+    code += "        }\n"
+    code += "    }\n"
+    code += "    workgroupBarrier();\n"
+    code += "    if lane<6u \x7b\n"
+    code += "        let rgbMask=lobes[64u*lane]/mass[64u*lane];\n"
+    code += "        let bad=atomicLoad(&overflow)!=0u;\n"
+    code += "        accum_rgba[6u*id.x+lane]=select(rgbMask,vec4f(0,0,0,-1),bad);\n"
+    code += "    }\n"
+    code += "}\n"
+    return code + base.slice(tail + 2)
+}
+
+// Grid samples see the same world textures, material response and
+// shadow casters as a still. Trace opaque geometry from one GPU snapshot.
+func traceIrradiance(t: browser.Value, state: browser.Value) {
+    let env = browser.Global()
+    let d = t.device
+    let m = env.Math
+    let o = t.options
+    let r = t.renderer
+    let g = r.irradiance
+    let size = g.size
+    let total = size[0] * size[1] * size[2]
+    let rays = integer(o.samples ?? 256, 64, 4096)
+    let info = browser.Object.{ cancelled: true, points: 0, total: total, samples: rays }
+    if cancelled(t) {
+        return info
+    }
+    let f = browser.New(env.Float32Array, 32)
+    let words = browser.New(env.Uint32Array, f.buffer)
+    f.set(g.origin)
+    f.set(g.step, 4)
+    // Match the average solid angle of a sphere sample for mip selection.
+    f[3] = 0.72 * size[1] / m.sqrt(rays)
+    f[7] = size[0] / size[1]
+    words[11] = size[0]
+    words[15] = size[1]
+    words[16] = rays
+    words[17] = integer(o.bounces ?? 1, 0, 8)
+    words[19] = integer(o.seed ?? 7421, 0, 4294967295)
+    // These rays have no camera. Use the up vector for ground color.
+    triple(f, 12, o.sky ?? r.lightValues.subarray(4, 7), 0)
+    triple(f, 24, o.sky ?? r.lightValues.subarray(0, 3), 0)
+    t.lamps = lighting(state, o.lights, t.sun)
+    let params = browser.Object.{ has_detail: r.pbr, sample_limit: number(o.clamp ?? 0, 0, 1000000) }
+    if !o.lights && state.spots {
+        params.spotlights = 1
+    }
+    if (o.rayBias ?? null) != null {
+        params.BIAS = number(o.rayBias, 0.000000001, 1000)
+        params.RAY_MIN = 0.5 * params.BIAS
+    }
+    let packed = packScene(t.config, state.poses, o, state.streams, [], null)
+    info.triangles = packed.count
+    let shader = d.createShaderModule(browser.Object.{ code: gridShader(texturedKernel(r)) })
+    let compute = browser.Object.{ module: shader, entryPoint: "bakeGrid", constants: params }
+    let pipe = browser.Await(d.createComputePipelineAsync(browser.Object.{ layout: "auto", compute: compute }))
+    if cancelled(t) {
+        return info
+    }
+    let entries = traceInputs(t, words, packed)
+    let u = env.GPUBufferUsage
+    // Bound each dispatch and readback independently of volume dimensions.
+    let step = m.min(total, m.floor(262144 / rays))
+    let result = allocate(t, 96 * step, u.STORAGE + u.COPY_SRC, false)
+    let readback = allocate(t, 96 * step, u.MAP_READ + u.COPY_DST, false)
+    entries.push(binding(6, result))
+    let group = d.createBindGroup(browser.Object.{ layout: pipe.getBindGroupLayout(0), entries: entries })
+    let pixels = browser.New(env.Float32Array, total * 18)
+    let occlusion = browser.New(env.Float32Array, total * 6)
+    let offset = words.subarray(18, 19)
+    var done = 0
+    while done < total {
+        if cancelled(t) {
+            return info
+        }
+        let n = m.min(total - done, step)
+        offset[0] = done
+        d.queue.writeBuffer(t.uniform, 72, offset)
+        let enc = d.createCommandEncoder()
+        let pass = enc.beginComputePass(browser.Object.{ label: "bake irradiance" })
+        pass.setPipeline(pipe)
+        pass.setBindGroup(0, group)
+        pass.dispatchWorkgroups(n)
+        pass.end()
+        enc.copyBufferToBuffer(result, 0, readback, 0, n * 96)
+        d.queue.submit([enc.finish()])
+        browser.Await(readback.mapAsync(env.GPUMapMode.READ, 0, n * 96))
+        let data = browser.New(env.Float32Array, readback.getMappedRange(0, n * 96))
+        for i in 0..(6 * n) {
+            let k = 6 * done + i
+            check(data[4 * i + 3] >= 0, "Irradiance ray traversal overflow")
+            occlusion[k] = m.min(data[4 * i + 3], 1)
+            for j in 0..3 {
+                pixels[3 * k + j] = data[4 * i + j]
+            }
+        }
+        readback.unmap()
+        done += n
+        info.points = done
+        if o.progress && !cancelled(t) {
+            o.progress(done, total)
+        }
+    }
+    if !cancelled(t) {
+        scene3d.updateIrradiance(r, pixels, occlusion)
+        info.pixels = pixels
+        info.occlusion = occlusion
+        info.elapsedMs = env.performance.now() - t.start
+        info.cancelled = false
+    }
+    return info
+}
+
+@export("bakeIrradiance")
+func bakeIrradiance(world: browser.Value, options: browser.Value) -> browser.Value {
+    let r = world.renderer
+    let o = options ?? browser.Object.{  }
+    check(r && r.drawn && !r.closed && r.irradiance && world.config, "Draw a scene with an irradiance grid before baking")
+    check(!r.tracing && !r.exposing, "A capture is already in progress")
+    let t = browser.Object.{ device: r.device, config: world.config, renderer: r, options: o, buffers: [], mapped: true, start: browser.Global().performance.now() }
+    if !o.lights {
+        t.sun = studioSun(world)
+    }
+    r.tracing = true
+    let operation = browser.TryAsync(|unused: browser.Value| {
+        let state = browser.Await(scene3d.snapshot(r))
+        return browser.Await(traceIrradiance(t, state))
+    }, |error: browser.Value| {
+        browser.Throw(error)
+    })
+    return operation.finally(|| releaseTrace(t))
+}
+
+func releaseTrace(t: browser.Value) {
+    let r = t.renderer
+    r.tracing = false
+    if t.guides {
+        t.guides.destroy()
+    }
+    for b in t.buffers {
+        b.destroy()
+    }
+    let redraw = r.resizeAfterTrace
+    if redraw {
+        r.resizeAfterTrace = null
+        if !r.closed {
+            redraw()
+        }
+    }
+}
+
 @export("capture")
 func capture(world: browser.Value, options: browser.Value) -> browser.Value {
     return shoot(world, options, null)
@@ -3387,22 +3625,7 @@ func shoot(world: browser.Value, options: browser.Value, encode: browser.Value) 
     }, |error: browser.Value| {
         browser.Throw(error)
     })
-    return operation.finally(|| {
-        r.tracing = false
-        if t.guides {
-            t.guides.destroy()
-        }
-        for b in t.buffers {
-            b.destroy()
-        }
-        let redraw = r.resizeAfterTrace
-        if redraw {
-            r.resizeAfterTrace = null
-            if !r.closed {
-                redraw()
-            }
-        }
-    })
+    return operation.finally(|| releaseTrace(t))
 }
 
 // Copy only the completed display frame. WebGPU pads each row to

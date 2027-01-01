@@ -434,6 +434,22 @@ Leave the arrays out for an empty grid. After the first draw, call `scene3d.upda
 
 The live material shader interpolates in space, then blends directions using the squared components of the surface normal. The GPU texture uses 48 bytes per grid point. Put grid points on the same side of a wall as the subject. Interpolation across a thin wall can leak light. The grid affects diffuse lighting in the main live view. Traced photos evaluate the geometry and lights independently.
 
+### Bake the light from the current scene
+
+Start with the same `room` object and omit `pixels`. After the first draw, a bake traces light at each grid point. The next live draw uses the result.
+
+```kd
+let settings = browser.Object.{ samples: 256, bounces: 1, seed: 7421 }
+let baked = browser.Await(render.bakeIrradiance(world, settings))
+if !baked.cancelled {
+    scene.draw(world)
+}
+```
+
+The bake reads one snapshot of the geometry, poses and lights. It uses the scene's material textures, lights and panorama or sky. Like a still, it accepts `choose`, `limit`, `lights`, `environment`, `sky`, `rayBias` and `clamp`. Use `choose` to leave moving props out of a static bake. Keep `samples` between 64 and 4096 per point. Each sphere ray contributes to the three directions it faces. At `bounces: 0`, the first surface can emit or reflect direct light. Each additional bounce allows another path segment, up to eight. A ray that goes straight to the sky contributes no local light.
+
+The returned `pixels` and `occlusion` arrays have the layout above. The renderer installs the complete result in one update. Moving the camera or an object leaves it in place. Bake again when a wall or light changes. A `progress(done, total)` callback reports completed grid points. Aborting the supplied `signal` keeps the previous lighting and returns a cancelled result without arrays. Wait for a bake to finish before starting another bake or a photo.
+
 ## Give a surface a clear coat
 
 Use `openPBR` on a material for a second set of highlights over the base. Reuse the same material object to share a texture layer across many objects. Try the [three finishes example](../examples/browser_openpbr/main.kd) to compare lacquer, brushed copper and velvet under the same lights.
