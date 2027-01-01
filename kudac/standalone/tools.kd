@@ -4466,13 +4466,787 @@ func verifyReceiptCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/std
 }
 
 // --- kuda fix [--write] [--json] <file.kd> ---
-// Collect the operations the native checker rejects at the entry point.
-// Never infer permissions from names in source text.
+// Collects missing uses clauses the native checker rejects at main, and applies
+// conservative KD7015 (compound assignment) and KD7019 (redundant scalar zero
+// initializer) rewrites while preserving comments, formatting, file modes, and
+// symlink safety.
 var fx_collect: bool
 
 var fx_rights: [64]usize
 
 var fx_count: usize
+
+const (
+    FxMaxTokens: usize = 16384
+    FxMaxEdits: usize = 512
+    FxTokIdent: u8 = 1
+    FxTokInt: u8 = 2
+    FxTokFloat: u8 = 3
+    FxTokStr: u8 = 4
+    FxTokChar: u8 = 5
+    FxTokNewline: u8 = 6
+    FxTokSym: u8 = 7
+    FxTokComment: u8 = 8
+)
+
+struct FxTok {
+    kind: u8,
+    from: u32,
+    to: u32,
+    line: u32,
+}
+
+struct FxEdit {
+    from: usize,
+    to: usize,
+    line: usize,
+    rule: str,
+    repl: str,
+}
+
+var fx_toks: [FxMaxTokens]FxTok
+
+var fx_tok_count: usize
+
+var fx_edits: [FxMaxEdits]FxEdit
+
+var fx_edit_count: usize
+
+func fx_id_start(c: u8) -> bool {
+    return (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || c == 95u8
+}
+
+func fx_id_cont(c: u8) -> bool {
+    return fx_id_start(c) || (c >= 48u8 && c <= 57u8)
+}
+
+func fx_is_digit(c: u8) -> bool {
+    return c >= 48u8 && c <= 57u8
+}
+
+func fx_tok_text(src: []u8, idx: usize) -> str {
+    return src[fx_toks[idx].from as usize..fx_toks[idx].to as usize].as_str()
+}
+
+func fx_push_tok(kind: u8, from: usize, to: usize, line: u32) -> bool {
+    if fx_tok_count >= fx_toks.len {
+        return false
+    }
+    fx_toks[fx_tok_count] = FxTok.{ kind: kind, from: from as u32, to: to as u32, line: line }
+    fx_tok_count += 1
+    return true
+}
+
+func fx_push_edit(from: usize, to: usize, line: usize, rule: str, repl: str) -> bool {
+    if fx_edit_count >= fx_edits.len {
+        return false
+    }
+    fx_edits[fx_edit_count] = FxEdit.{ from: from, to: to, line: line, rule: rule, repl: repl }
+    fx_edit_count += 1
+    return true
+}
+
+func fx_lint_tokenize(src: []u8) -> bool {
+    fx_tok_count = 0
+    var i: usize
+    var line: u32 = 1
+    while i < src.len {
+        let c = src[i]
+        if c == 32u8 || c == 9u8 || c == 13u8 {
+            i += 1
+            continue
+        }
+        if c == 10u8 {
+            if !fx_push_tok(FxTokNewline, i, i + 1, line) {
+                return false
+            }
+            i += 1
+            line += 1
+            continue
+        }
+        // Line comment //
+        if c == 47u8 && i + 1 < src.len && src[i + 1] == 47u8 {
+            let st = i
+            i += 2
+            while i < src.len && src[i] != 10u8 {
+                i += 1
+            }
+            if !fx_push_tok(FxTokComment, st, i, line) {
+                return false
+            }
+            continue
+        }
+        // Block comment /* ... */ (Kuda does not nest block comments).
+        if c == 47u8 && i + 1 < src.len && src[i + 1] == 42u8 {
+            let st = i
+            let stLine = line
+            i += 2
+            var closed = false
+            while i + 1 < src.len {
+                if src[i] == 10u8 {
+                    line += 1
+                    i += 1
+                } else if src[i] == 42u8 && src[i + 1] == 47u8 {
+                    i += 2
+                    closed = true
+                    break
+                } else {
+                    i += 1
+                }
+            }
+            if !closed || !fx_push_tok(FxTokComment, st, i, stLine) {
+                return false
+            }
+            continue
+        }
+        // Byte string / byte char literal prefix
+        if c == 98u8 && i + 1 < src.len && (src[i + 1] == 34u8 || src[i + 1] == 39u8) {
+            let st = i
+            let stLine = line
+            let q = src[i + 1]
+            i += 2
+            var closed = false
+            while i < src.len {
+                let ch = src[i]
+                if ch == 92u8 {
+                    if i + 1 >= src.len {
+                        return false
+                    }
+                    if src[i + 1] == 10u8 {
+                        line += 1
+                    }
+                    i += 2
+                    continue
+                }
+                if ch == 10u8 {
+                    return false
+                }
+                i += 1
+                if ch == q {
+                    closed = true
+                    break
+                }
+            }
+            let kind = if q == 34u8 {
+                FxTokStr
+            } else {
+                FxTokChar
+            }
+            if !closed || !fx_push_tok(kind, st, i, stLine) {
+                return false
+            }
+            continue
+        }
+        // Multiline string """...""" or regular string "..."
+        if c == 34u8 {
+            let st = i
+            let stLine = line
+            if i + 2 < src.len && src[i + 1] == 34u8 && src[i + 2] == 34u8 {
+                i += 3
+                var closed = false
+                while i + 2 < src.len {
+                    if src[i] == 92u8 {
+                        if i + 1 >= src.len {
+                            return false
+                        }
+                        if src[i + 1] == 10u8 {
+                            line += 1
+                        }
+                        i += 2
+                        continue
+                    }
+                    if src[i] == 34u8 && src[i + 1] == 34u8 && src[i + 2] == 34u8 {
+                        i += 3
+                        closed = true
+                        break
+                    }
+                    if src[i] == 10u8 {
+                        line += 1
+                    }
+                    i += 1
+                }
+                if !closed || !fx_push_tok(FxTokStr, st, i, stLine) {
+                    return false
+                }
+                continue
+            }
+            i += 1
+            var closed = false
+            while i < src.len {
+                let ch = src[i]
+                if ch == 92u8 {
+                    if i + 1 >= src.len {
+                        return false
+                    }
+                    if src[i + 1] == 10u8 {
+                        line += 1
+                    }
+                    i += 2
+                    continue
+                }
+                if ch == 10u8 {
+                    return false
+                }
+                i += 1
+                if ch == 34u8 {
+                    closed = true
+                    break
+                }
+            }
+            if !closed || !fx_push_tok(FxTokStr, st, i, stLine) {
+                return false
+            }
+            continue
+        }
+        // Char literal '...'
+        if c == 39u8 {
+            let st = i
+            let stLine = line
+            i += 1
+            var closed = false
+            while i < src.len {
+                let ch = src[i]
+                if ch == 92u8 {
+                    if i + 1 >= src.len {
+                        return false
+                    }
+                    if src[i + 1] == 10u8 {
+                        line += 1
+                    }
+                    i += 2
+                    continue
+                }
+                if ch == 10u8 {
+                    return false
+                }
+                i += 1
+                if ch == 39u8 {
+                    closed = true
+                    break
+                }
+            }
+            if !closed || !fx_push_tok(FxTokChar, st, i, stLine) {
+                return false
+            }
+            continue
+        }
+        // Identifier
+        if fx_id_start(c) {
+            let st = i
+            i += 1
+            while i < src.len && fx_id_cont(src[i]) {
+                i += 1
+            }
+            if !fx_push_tok(FxTokIdent, st, i, line) {
+                return false
+            }
+            continue
+        }
+        // Number literal
+        if fx_is_digit(c) {
+            let st = i
+            var isFloat = false
+            if c == 48u8 && i + 1 < src.len && (src[i + 1] == 120u8 || src[i + 1] == 88u8 || src[i + 1] == 98u8 || src[i + 1] == 66u8 || src[i + 1] == 111u8 || src[i + 1] == 79u8) {
+                i += 2
+                while i < src.len && (fx_id_cont(src[i])) {
+                    i += 1
+                }
+            } else {
+                i += 1
+                while i < src.len && (fx_is_digit(src[i]) || src[i] == 95u8) {
+                    i += 1
+                }
+                if i + 1 < src.len && src[i] == 46u8 && fx_is_digit(src[i + 1]) {
+                    isFloat = true
+                    i += 1
+                    while i < src.len && (fx_is_digit(src[i]) || src[i] == 95u8) {
+                        i += 1
+                    }
+                }
+                if i < src.len && (src[i] == 101u8 || src[i] == 69u8) {
+                    isFloat = true
+                    i += 1
+                    if i < src.len && (src[i] == 43u8 || src[i] == 45u8) {
+                        i += 1
+                    }
+                    while i < src.len && (fx_is_digit(src[i]) || src[i] == 95u8) {
+                        i += 1
+                    }
+                }
+                let sufStart = i
+                while i < src.len && fx_id_cont(src[i]) {
+                    i += 1
+                }
+                if i > sufStart {
+                    let suf = src[sufStart..i].as_str()
+                    if suf == "f32" || suf == "f64" {
+                        isFloat = true
+                    }
+                }
+            }
+            let kind = if isFloat {
+                FxTokFloat
+            } else {
+                FxTokInt
+            }
+            if !fx_push_tok(kind, st, i, line) {
+                return false
+            }
+            continue
+        }
+        // Symbols (longest match first)
+        let st = i
+        var w: usize = 1
+        if i + 2 < src.len {
+            let s3 = src[i..i + 3].as_str()
+            if s3 == "<<=" || s3 == ">>=" || s3 == "..." {
+                w = 3
+            }
+        }
+        if w == 1 && i + 1 < src.len {
+            let s2 = src[i..i + 2].as_str()
+            if s2 == "+=" || s2 == "-=" || s2 == "*=" || s2 == "/=" || s2 == "%=" || s2 == "&=" || s2 == "|=" || s2 == "^=" || s2 == "==" || s2 == "!=" || s2 == "<=" || s2 == ">=" || s2 == "&&" || s2 == "||" || s2 == "<<" || s2 == ">>" || s2 == "->" || s2 == "=>" || s2 == ":=" || s2 == "::" || s2 == ".." || s2 == ".{" {
+                w = 2
+            }
+        }
+        i += w
+        if !fx_push_tok(FxTokSym, st, i, line) {
+            return false
+        }
+    }
+    return true
+}
+
+func fx_is_keyword(w: str) -> bool {
+    let kws = "|alt|arena|as|break|cap|chan|const|continue|defer|else|enum|errdefer|extern|fail|false|for|func|guard|if|impl|import|in|let|linear|match|module|mut|none|par|pkg|return|rfork|struct|test|trait|true|type|uses|var|verify|while|"
+    if w.len == 0 || w.len > 10 {
+        return false
+    }
+    var buf: [16]u8
+    buf[0] = 124u8
+    for i, c in w {
+        buf[1 + i] = c
+    }
+    buf[1 + w.len] = 124u8
+    return str.contains(kws, buf[0..w.len + 2].as_str())
+}
+
+func fx_is_scalar_type(w: str) -> bool {
+    return w == "u8" || w == "u16" || w == "u32" || w == "u64" || w == "u128" || w == "i8" || w == "i16" || w == "i32" || w == "i64" || w == "i128" || w == "usize" || w == "isize" || w == "f32" || w == "f64" || w == "bool"
+}
+
+func fx_is_zero_for_type(ty: str, lit: str) -> bool {
+    if ty == "bool" {
+        return lit == "false"
+    }
+    if ty == "f32" {
+        return lit == "0" || lit == "0.0" || lit == "0f32" || lit == "0.0f32"
+    }
+    if ty == "f64" {
+        return lit == "0" || lit == "0.0" || lit == "0f64" || lit == "0.0f64"
+    }
+    if lit == "0" {
+        return true
+    }
+    if lit.len == ty.len + 1 && lit[0] == 48u8 && str.slice(lit, 1, lit.len) == ty {
+        return true
+    }
+    return false
+}
+
+func fx_compound_eq(op: str) -> str {
+    if op == "+" {
+        return "+="
+    }
+    if op == "-" {
+        return "-="
+    }
+    if op == "*" {
+        return "*="
+    }
+    if op == "&" {
+        return "&="
+    }
+    if op == "|" {
+        return "|="
+    }
+    if op == "^" {
+        return "^="
+    }
+    return ""
+}
+
+func fx_is_cont_token(src: []u8, idx: usize) -> bool {
+    let k = fx_toks[idx].kind
+    if k == FxTokIdent {
+        return fx_tok_text(src, idx) == "as"
+    }
+    if k != FxTokSym {
+        return false
+    }
+    let t = fx_tok_text(src, idx)
+    return t == "+" || t == "-" || t == "*" || t == "/" || t == "%" || t == "&" || t == "|" || t == "^" || t == "<<" || t == ">>" || t == "&&" || t == "||" || t == "==" || t == "!=" || t == "<" || t == "<=" || t == ">" || t == ">=" || t == "." || t == ".{" || t == ".." || t == "..." || t == "?" || t == ":" || t == ","
+}
+
+func fx_is_stmt_end(src: []u8, idx: usize) -> bool {
+    var j = idx
+    while j < fx_tok_count && fx_toks[j].kind == FxTokComment {
+        j += 1
+    }
+    if j >= fx_tok_count {
+        return true
+    }
+    let k = fx_toks[j].kind
+    if k == FxTokNewline {
+        // Kuda continues an expression if the next non-blank/comment line starts
+        // with a binary or postfix operator (e.g. `x = x * 2\n+ 1`).
+        var nxt = j + 1
+        while nxt < fx_tok_count && (fx_toks[nxt].kind == FxTokNewline || fx_toks[nxt].kind == FxTokComment) {
+            nxt += 1
+        }
+        if nxt < fx_tok_count && fx_is_cont_token(src, nxt) {
+            return false
+        }
+        return true
+    }
+    if k == FxTokSym {
+        let t = fx_tok_text(src, j)
+        return t == ";" || t == "}"
+    }
+    return false
+}
+
+func fx_no_comment_or_nl(lo: usize, hi: usize) -> bool {
+    var k = lo
+    while k <= hi && k < fx_tok_count {
+        if fx_toks[k].kind == FxTokComment || fx_toks[k].kind == FxTokNewline {
+            return false
+        }
+        k += 1
+    }
+    return true
+}
+
+func fx_skip_balanced(src: []u8, openIdx: usize, openSym: str, closeSym: str) -> usize {
+    var depth: usize = 1
+    var j = openIdx + 1
+    while j < fx_tok_count && depth > 0 {
+        if fx_toks[j].kind == FxTokSym {
+            let t = fx_tok_text(src, j)
+            if t == openSym {
+                depth += 1
+            } else if t == closeSym {
+                depth -= 1
+                if depth == 0 {
+                    return j + 1
+                }
+            }
+        }
+        j += 1
+    }
+    return 0
+}
+
+// Consume one precedence-safe RHS operand (no depth-0 binary operators).
+// Returns the index right after the operand, or 0 if not simple/safe.
+func fx_consume_simple_operand(src: []u8, start: usize) -> usize {
+    var j = start
+    var unaryCount: usize
+    while j < fx_tok_count && fx_toks[j].kind == FxTokSym {
+        let t = fx_tok_text(src, j)
+        if (t == "-" || t == "!" || t == "~" || t == "*" || t == "&") && unaryCount < 4 {
+            j += 1
+            unaryCount += 1
+        } else {
+            break
+        }
+    }
+    if j >= fx_tok_count {
+        return 0
+    }
+    let pk = fx_toks[j].kind
+    if pk == FxTokInt || pk == FxTokFloat || pk == FxTokChar || pk == FxTokStr {
+        j += 1
+    } else if pk == FxTokIdent {
+        let w = fx_tok_text(src, j)
+        if fx_is_keyword(w) && w != "true" && w != "false" && w != "none" {
+            return 0
+        }
+        j += 1
+    } else if pk == FxTokSym && fx_tok_text(src, j) == "(" {
+        j = fx_skip_balanced(src, j, "(", ")")
+        if j == 0 {
+            return 0
+        }
+    } else {
+        return 0
+    }
+    // Optional postfix chain: .field, [idx], (args)
+    while j < fx_tok_count && fx_toks[j].kind == FxTokSym {
+        let t = fx_tok_text(src, j)
+        if t == "." && j + 1 < fx_tok_count && fx_toks[j + 1].kind == FxTokIdent {
+            j += 2
+        } else if t == "(" {
+            j = fx_skip_balanced(src, j, "(", ")")
+            if j == 0 {
+                return 0
+            }
+        } else if t == "[" {
+            j = fx_skip_balanced(src, j, "[", "]")
+            if j == 0 {
+                return 0
+            }
+        } else {
+            break
+        }
+    }
+    // Optional scalar cast: `as T` binds tighter than + - * & | ^.
+    if j + 1 < fx_tok_count && fx_toks[j].kind == FxTokIdent && fx_tok_text(src, j) == "as" && fx_toks[j + 1].kind == FxTokIdent && fx_is_scalar_type(fx_tok_text(src, j + 1)) {
+        j += 2
+    }
+    return j
+}
+
+func fx_lint_collect(src: []u8) -> bool {
+    fx_edit_count = 0
+    if !fx_lint_tokenize(src) {
+        return false
+    }
+    var braceDepth: usize
+    var parenDepth: usize
+    var bracketDepth: usize
+    var atStmtStart = true
+    var prevContinues = false
+    var i: usize
+    while i < fx_tok_count {
+        let k = fx_toks[i].kind
+        if k == FxTokComment {
+            i += 1
+            continue
+        }
+        if k == FxTokNewline {
+            atStmtStart = !prevContinues
+            i += 1
+            continue
+        }
+        if k == FxTokSym {
+            let t = fx_tok_text(src, i)
+            if t == "{" {
+                braceDepth += 1
+                atStmtStart = true
+                prevContinues = false
+            } else if t == ".{" {
+                braceDepth += 1
+                atStmtStart = false
+                prevContinues = false
+            } else if t == "}" {
+                if braceDepth > 0 {
+                    braceDepth -= 1
+                }
+                atStmtStart = true
+                prevContinues = false
+            } else if t == ";" {
+                atStmtStart = true
+                prevContinues = false
+            } else if t == "(" {
+                parenDepth += 1
+                atStmtStart = false
+                prevContinues = true
+            } else if t == ")" {
+                if parenDepth > 0 {
+                    parenDepth -= 1
+                }
+                atStmtStart = false
+                prevContinues = false
+            } else if t == "[" {
+                bracketDepth += 1
+                atStmtStart = false
+                prevContinues = true
+            } else if t == "]" {
+                if bracketDepth > 0 {
+                    bracketDepth -= 1
+                }
+                atStmtStart = false
+                prevContinues = false
+            } else {
+                atStmtStart = false
+                prevContinues = fx_is_cont_token(src, i) || t == "=" || t == "+=" || t == "-=" || t == "*=" || t == "/=" || t == "%=" || t == "&=" || t == "|=" || t == "^=" || t == "<<=" || t == ">>=" || t == ":=" || t == "=>" || t == "->" || t == "!" || t == "~"
+            }
+            i += 1
+            continue
+        }
+        if atStmtStart && !prevContinues && parenDepth == 0 && bracketDepth == 0 && k == FxTokIdent {
+            let word = fx_tok_text(src, i)
+            // KD7019: var x: T = 0 / 0.0 / false with explicit primitive scalar type.
+            if word == "var" && i + 5 < fx_tok_count && fx_no_comment_or_nl(i, i + 5) {
+                let nameTok = fx_toks[i + 1]
+                let colonTok = fx_toks[i + 2]
+                let tyTok = fx_toks[i + 3]
+                let eqTok = fx_toks[i + 4]
+                let litTok = fx_toks[i + 5]
+                if nameTok.kind == FxTokIdent && fx_tok_text(src, i + 1) != "_" && !fx_is_keyword(fx_tok_text(src, i + 1)) && colonTok.kind == FxTokSym && fx_tok_text(src, i + 2) == ":" && tyTok.kind == FxTokIdent && fx_is_scalar_type(fx_tok_text(src, i + 3)) && eqTok.kind == FxTokSym && fx_tok_text(src, i + 4) == "=" && (litTok.kind == FxTokInt || litTok.kind == FxTokFloat || (litTok.kind == FxTokIdent && fx_tok_text(src, i + 5) == "false")) && fx_is_zero_for_type(fx_tok_text(src, i + 3), fx_tok_text(src, i + 5)) && fx_is_stmt_end(src, i + 6) {
+                    if !fx_push_edit(tyTok.to as usize, litTok.to as usize, fx_toks[i].line as usize, "KD7019", "") {
+                        return false
+                    }
+                    atStmtStart = false
+                    prevContinues = false
+                    i += 6
+                    continue
+                }
+            }
+            // KD7015: x = x <op> <simple_rhs> -> x <op>= <simple_rhs>.
+            if braceDepth > 0 && word != "_" && !fx_is_keyword(word) && i + 4 < fx_tok_count && fx_no_comment_or_nl(i, i + 4) {
+                let eqTok = fx_toks[i + 1]
+                let rhsSame = fx_toks[i + 2]
+                let opTok = fx_toks[i + 3]
+                let opEq = if opTok.kind == FxTokSym {
+                    fx_compound_eq(fx_tok_text(src, i + 3))
+                } else {
+                    ""
+                }
+                if eqTok.kind == FxTokSym && fx_tok_text(src, i + 1) == "=" && rhsSame.kind == FxTokIdent && fx_tok_text(src, i + 2) == word && opEq != "" {
+                    let after = fx_consume_simple_operand(src, i + 4)
+                    if after != 0 && fx_is_stmt_end(src, after) {
+                        if !fx_push_edit(eqTok.from as usize, opTok.to as usize, fx_toks[i].line as usize, "KD7015", opEq) {
+                            return false
+                        }
+                        atStmtStart = false
+                        prevContinues = false
+                        i = after
+                        continue
+                    }
+                }
+            }
+        }
+        atStmtStart = false
+        prevContinues = k == FxTokIdent && fx_tok_text(src, i) == "as"
+        i += 1
+    }
+    return true
+}
+
+// Apply non-overlapping lint edits onto src -> tl_out (returning total length,
+// or tl_out.len + 1 on overflow). Optional extra `uses` insertion at main
+// header offset `usesAt` is merged cleanly in the same forward pass.
+func fx_build_patched(src: []u8, usesAt: usize, usesText: str) -> usize {
+    var size: usize
+    var pos: usize
+    var usesDone = usesText.len == 0
+    for i in 0..fx_edit_count {
+        let e = fx_edits[i]
+        if !usesDone && usesAt <= e.from {
+            if usesAt < pos || size + (usesAt - pos) + usesText.len > tl_out.len {
+                return tl_out.len + 1
+            }
+            size = tl_put_bytes(tl_out, size, src[pos..usesAt])
+            size = tl_put(tl_out, size, usesText)
+            pos = usesAt
+            usesDone = true
+        }
+        if e.from < pos || e.to > src.len || size + (e.from - pos) + e.repl.len > tl_out.len {
+            return tl_out.len + 1
+        }
+        size = tl_put_bytes(tl_out, size, src[pos..e.from])
+        size = tl_put(tl_out, size, e.repl)
+        pos = e.to
+    }
+    if !usesDone {
+        if usesAt < pos || usesAt > src.len || size + (usesAt - pos) + usesText.len > tl_out.len {
+            return tl_out.len + 1
+        }
+        size = tl_put_bytes(tl_out, size, src[pos..usesAt])
+        size = tl_put(tl_out, size, usesText)
+        pos = usesAt
+    }
+    if size + (src.len - pos) > tl_out.len {
+        return tl_out.len + 1
+    }
+    return tl_put_bytes(tl_out, size, src[pos..src.len])
+}
+
+// Extract the Nth line (1-indexed) from bytes without allocating or truncating.
+func fx_line_slice(data: []u8, lineNo: usize) -> str {
+    var cur: usize = 1
+    var lo: usize
+    while cur < lineNo && lo < data.len {
+        if data[lo] == 10u8 {
+            cur += 1
+        }
+        lo += 1
+    }
+    var hi = lo
+    while hi < data.len && data[hi] != 10u8 {
+        hi += 1
+    }
+    return data[lo..hi].as_str()
+}
+
+// Verify that `path` still refers to the same regular file (dev, ino) with the
+// exact same byte contents before publishing staged edits.
+func fx_file_unchanged(path: str, origId: [2]usize, expected: []u8) -> bool uses /fs:rw {
+    var nowId: [2]usize
+    if fs.identity(path, nowId) != Regular || nowId[0] != origId[0] || nowId[1] != origId[1] {
+        return false
+    }
+    let fd = fs.open_ro(path)
+    if fd.err != 0 {
+        return false
+    }
+    defer fs.close(fd.val)
+    let sz = fs.fsize(fd.val)
+    if sz.err != 0 || sz.val != expected.len {
+        return false
+    }
+    var chunk: [4096]u8
+    var off: usize
+    while off < expected.len {
+        var want = expected.len - off
+        if want > chunk.len {
+            want = chunk.len
+        }
+        let r = fs.pread(fd.val, off, chunk[0..want])
+        if r.err != 0 || r.val != want {
+            return false
+        }
+        for i in 0..want {
+            if chunk[i] != expected[off + i] {
+                return false
+            }
+        }
+        off += want
+    }
+    return true
+}
+
+func fx_emit_lint_diff(src: []u8, patched: []u8, skipLine: usize, json: bool, firstPrinted: &mut bool) uses /io/stdout:wo {
+    var lastLine: usize
+    for i in 0..fx_edit_count {
+        let e = fx_edits[i]
+        if e.line == skipLine || e.line == lastLine {
+            continue
+        }
+        lastLine = e.line
+        let oldLine = fx_line_slice(src, e.line)
+        let newLine = fx_line_slice(patched, e.line)
+        if json {
+            if *firstPrinted {
+                print(",")
+            }
+            * firstPrinted = true
+            print("{\"rule\":")
+            tl_print_json_str(e.rule)
+            print(",\"line\":{},\"old_line\":", e.line)
+            tl_print_json_str(oldLine)
+            print(",\"new_line\":")
+            tl_print_json_str(newLine)
+            print("}")
+        } else {
+            println("@@ -{},1 +{},1 @@ {}", e.line, e.line, e.rule)
+            println("-{}", oldLine)
+            println("+{}", newLine)
+        }
+    }
+}
 
 func fx_missing(resource: str, access: str) {
     let op = rightNumber(resource, access, true)
@@ -4544,8 +5318,9 @@ func fixCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/s
         return usageOf(cmd)
     }
     let mode = fs.mode(path)
+    var origId: [2]usize
     var link: [4096]u8
-    if mode.err != 0 || (mode.val & 0o170000) != 0o100000 || (writeMode && fs.readlink(path, link[..]).err != 22) {
+    if mode.err != 0 || (mode.val & 0o170000) != 0o100000 || (writeMode && fs.readlink(path, link[..]).err != 22) || fs.identity(path, origId) != Regular {
         eprintln("kuda fix: expected a regular .kd file, got {}", path)
         return 2
     }
@@ -4560,63 +5335,74 @@ func fixCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/s
     compile()
     fx_collect = false
     let d = lookup(root, "main")
-    if d == 0 || decls[d].kind != Function || decls[d].body == 0 || tokens[decls[d].name].unit != tl_acid_find_unit(path) {
-        eprintln("kuda fix: name the .kd file containing main")
-        return 2
-    }
-    let row = rowOfDecl(d)
-    let first = tl_decl_uses_start(d)
-    for i in 0..fx_count {
-        let want = rights[fx_rights[i]].path
-        for j in 0..rows[row].count {
-            let have = rights[rowRight[rows[row].first + j]].path
-            if pathCovers(have, want) || pathCovers(want, have) {
-                eprintln("kuda fix: {} needs {}. Refusing to widen {} automatically.", path, rightText(fx_rights[i]), have)
-                return 1
-            }
-        }
-    }
-    let prev = decls[d].body - 1
-    let line = tokens[prev].line
-    let unit = tokens[prev].unit
-    let end = tokens[prev].to - inputStart[unit]
+    let hasMain = d != 0 && decls[d].kind == Function && decls[d].body != 0 && tokens[decls[d].name].unit == tl_acid_find_unit(path)
     let rd = tl_read_file_into(path, tl_buf)
-    if rd.err != 0 || end > rd.val {
+    if rd.err != 0 {
         eprintln("kuda fix: cannot read {} or file is too large", path)
         return 2
     }
     let src = tl_buf[0..rd.val]
-    if src.as_str() != storage[inputStart[unit]..inputEnd[unit]].as_str() {
-        eprintln("kuda fix: source changed while checking {}", path)
+    if !fx_lint_collect(src) {
+        eprintln("kuda fix: cannot safely analyze {} (syntax error or limit exceeded)", path)
         return 2
     }
-    var size: usize
-    var added: usize
-    var lo = end
-    var hi = end
-    if fx_count != 0 {
-        size = tl_put_bytes(tl_out, 0, src[0..end])
+    var line: usize
+    var end: usize
+    var usesBuf: [4096]u8
+    var usesLen: usize
+    if hasMain {
+        let row = rowOfDecl(d)
+        let first = tl_decl_uses_start(d)
         for i in 0..fx_count {
-            let sep = if first == 0 && i == 0 {
-                " uses "
-            } else {
-                ", "
+            let want = rights[fx_rights[i]].path
+            for j in 0..rows[row].count {
+                let have = rights[rowRight[rows[row].first + j]].path
+                if pathCovers(have, want) || pathCovers(want, have) {
+                    eprintln("kuda fix: {} needs {}. Refusing to widen {} automatically.", path, rightText(fx_rights[i]), have)
+                    return 1
+                }
             }
-            let text = rightText(fx_rights[i])
-            if rd.val + added + sep.len + text.len > tl_out.len {
-                eprintln("kuda fix: patched file exceeds capacity")
-                return 2
+        }
+        let prev = decls[d].body - 1
+        line = tokens[prev].line
+        let unit = tokens[prev].unit
+        end = tokens[prev].to - inputStart[unit]
+        if end > rd.val {
+            eprintln("kuda fix: cannot read {} or file is too large", path)
+            return 2
+        }
+        if src.as_str() != storage[inputStart[unit]..inputEnd[unit]].as_str() {
+            eprintln("kuda fix: source changed while checking {}", path)
+            return 2
+        }
+        if fx_count != 0 {
+            for i in 0..fx_count {
+                let sep = if first == 0 && i == 0 {
+                    " uses "
+                } else {
+                    ", "
+                }
+                let text = rightText(fx_rights[i])
+                if usesLen + sep.len + text.len > usesBuf.len {
+                    eprintln("kuda fix: patched file exceeds capacity")
+                    return 2
+                }
+                usesLen = tl_put(usesBuf, usesLen, sep)
+                usesLen = tl_put(usesBuf, usesLen, text)
             }
-            size = tl_put(tl_out, size, sep)
-            size = tl_put(tl_out, size, text)
-            added += sep.len + text.len
         }
-        size = tl_put_bytes(tl_out, size, src[end..])
-        while lo > 0 && src[lo - 1] != 10u8 {
-            lo -= 1
-        }
-        while hi < src.len && src[hi] != 10u8 {
-            hi += 1
+    }
+    let totalFixes = if fx_count != 0 {
+        fx_edit_count + 1
+    } else {
+        fx_edit_count
+    }
+    var size: usize
+    if totalFixes != 0 {
+        size = fx_build_patched(src, end, usesBuf[0..usesLen].as_str())
+        if size > tl_out.len {
+            eprintln("kuda fix: patched file exceeds capacity")
+            return 2
         }
         if !fx_validate(path, tl_out[0..size]) {
             eprintln("kuda fix: cannot confirm a complete repair for {}", path)
@@ -4627,20 +5413,33 @@ func fixCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/s
             if !stageFile(path, tl_out[0..size], bits) {
                 return 1
             }
-            if fs.chmod(staged[stagedCount - 1], bits).err != 0 || fs.readlink(path, link[..]).err != 22 {
+            if fs.chmod(staged[stagedCount - 1], bits).err != 0 || fs.readlink(path, link[..]).err != 22 || !fx_file_unchanged(path, origId, src) {
                 dropStaged()
-                return 1
+                eprintln("kuda fix: source changed while validating {}", path)
+                return 2
             }
             if !publish() {
                 return 1
             }
         }
     }
+    let patched = if totalFixes != 0 {
+        tl_out[0..size]
+    } else {
+        src
+    }
+    let skipLine = if fx_count != 0 {
+        line
+    } else {
+        0
+    }
     if json {
         print("{\"file\":")
         tl_print_json_str(path)
-        print(",\"ok\":true,\"applied\":{},\"fixes\":[", writeMode && fx_count != 0)
+        print(",\"ok\":true,\"applied\":{},\"fixes\":[", writeMode && totalFixes != 0)
+        var firstPrinted = false
         if fx_count != 0 {
+            firstPrinted = true
             print("{\"function\":\"main\",\"line\":{},\"missing\":[", line)
             for i in 0..fx_count {
                 if i != 0 {
@@ -4649,22 +5448,27 @@ func fixCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/s
                 tl_print_json_str(rightText(fx_rights[i]))
             }
             print("],\"old_line\":")
-            tl_print_json_str(src[lo..hi].as_str())
+            tl_print_json_str(fx_line_slice(src, line))
             print(",\"new_line\":")
-            tl_print_json_str(tl_out[lo..hi + added].as_str())
+            tl_print_json_str(fx_line_slice(patched, line))
             print("}")
         }
+        fx_emit_lint_diff(src, patched, skipLine, true, &mut firstPrinted)
         println("]}")
-    } else if fx_count == 0 {
-        println("kuda fix: no missing capabilities in {}", path)
+    } else if totalFixes == 0 {
+        println("kuda fix: no fixes in {}", path)
     } else {
         println("--- a/{}", path)
         println("+++ b/{}", path)
-        println("@@ -{},1 +{},1 @@", line, line)
-        println("-{}", src[lo..hi].as_str())
-        println("+{}", tl_out[lo..hi + added].as_str())
+        if fx_count != 0 {
+            println("@@ -{},1 +{},1 @@", line, line)
+            println("-{}", fx_line_slice(src, line))
+            println("+{}", fx_line_slice(patched, line))
+        }
+        var dummy = false
+        fx_emit_lint_diff(src, patched, skipLine, false, &mut dummy)
         if writeMode {
-            println("kuda fix: applied 1 fix to {}", path)
+            println("kuda fix: applied {} fix(es) to {}", totalFixes, path)
         }
     }
     return 0
