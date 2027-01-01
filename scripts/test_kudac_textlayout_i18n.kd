@@ -63,7 +63,6 @@ func build_test_fonts() {
     var box_pts: [4]textlayout.FontPoint = [textlayout.FontPoint.{ x: 50i16, y: 0i16, on_curve: true }, textlayout.FontPoint.{ x: 50i16, y: 600i16, on_curve: true }, textlayout.FontPoint.{ x: 450i16, y: 600i16, on_curve: true }, textlayout.FontPoint.{ x: 450i16, y: 0i16, on_curve: true }]
     var mark_pts: [4]textlayout.FontPoint = [textlayout.FontPoint.{ x: 100i16, y: 620i16, on_curve: true }, textlayout.FontPoint.{ x: 100i16, y: 720i16, on_curve: true }, textlayout.FontPoint.{ x: 220i16, y: 720i16, on_curve: true }, textlayout.FontPoint.{ x: 220i16, y: 620i16, on_curve: true }]
     var c1: [1]textlayout.FontContour = [textlayout.FontContour.{ start: 0u16, count: 4u16 }]
-
     // Primary font: .notdef, space, ASCII letters/digits/brackets, combining acute.
     textlayout.DocInit(&mut doc_primary, "TestPrimary", "Regular", dna)
     assert(textlayout.SetGlyphOutline(&mut doc_primary, 0u32, 500u16, box_pts, c1) == textlayout.KF_OK)
@@ -89,7 +88,6 @@ func build_test_fonts() {
     let enc_p = textlayout.EncodeTTF(&doc_primary, ttf_primary)
     assert(enc_p.err == textlayout.KF_OK && enc_p.len > 100)
     primary_len = enc_p.len
-
     // Fallback font: .notdef, Arabic base letters + presentation forms + Lam-Alef + tashkeel + CJK.
     textlayout.DocInit(&mut doc_fallback, "TestFallback", "Regular", dna)
     assert(textlayout.SetGlyphOutline(&mut doc_fallback, 0u32, 500u16, box_pts, c1) == textlayout.KF_OK)
@@ -104,7 +102,6 @@ func build_test_fonts() {
     let enc_f = textlayout.EncodeTTF(&doc_fallback, ttf_fallback)
     assert(enc_f.err == textlayout.KF_OK && enc_f.len > 100)
     fallback_len = enc_f.len
-
     // Concatenate into a single font_blob for FontChainEntry.
     i = 0
     while i < primary_len {
@@ -119,6 +116,77 @@ func build_test_fonts() {
     font_blob_len = primary_len + fallback_len
 }
 
+var collection: [131104]u8
+
+func put_face(offset: usize, data: []u8) {
+    for i in 0..data.len {
+        collection[offset + i] = data[i]
+    }
+    let tables = textlayout.read_u16_be(data, 4) as usize
+    for i in 0..tables {
+        let p = 12 + i * 16 + 8
+        let absolute = textlayout.read_u32_be(data, p) + (offset as u32)
+        assert(textlayout.kf_wr_u32(collection, offset + p, absolute))
+    }
+}
+
+func test_collection() uses /io/stdout:wo, /io/stderr:wo {
+    let primary = ttf_primary[..primary_len]
+    check("single face zero", textlayout.ParseFontFace(primary, 0).err == 0)
+    check("single face index", textlayout.ParseFontFace(primary, 1).err == textlayout.TL_ERR_TTC)
+    let second = 32 + primary_len
+    assert(textlayout.kf_wr_u32(collection, 0, 0x74746366u32))
+    assert(textlayout.kf_wr_u32(collection, 4, 0x00010000u32))
+    assert(textlayout.kf_wr_u32(collection, 8, 2u32))
+    assert(textlayout.kf_wr_u32(collection, 12, 32u32))
+    assert(textlayout.kf_wr_u32(collection, 16, second as u32))
+    put_face(32, primary)
+    put_face(second, ttf_fallback[..fallback_len])
+    let bytes = collection[..second + fallback_len]
+    check("implicit face refused", textlayout.ParseFont(bytes).err == textlayout.TL_ERR_TTC)
+    let a = textlayout.ParseFontFace(bytes, 0)
+    check("collection Latin", a.err == 0 && textlayout.LookupGlyph(&a.face, bytes, 65u32) != 0)
+    assert(textlayout.kf_wr_u32(collection, 4, 0x00020000u32))
+    let b = textlayout.ParseFontFace(bytes, 1)
+    check("collection CJK", b.err == 0 && textlayout.LookupGlyph(&b.face, bytes, 0x4e2du32) != 0)
+    check("bad index", textlayout.ParseFontFace(bytes, 2).err == textlayout.TL_ERR_TTC)
+    check("short header", textlayout.ParseFontFace(bytes[..11], 0).err == textlayout.TL_ERR_TRUNCATED)
+    check("short offsets", textlayout.ParseFontFace(bytes[..19], 0).err == textlayout.TL_ERR_TTC)
+    check("short directory", textlayout.ParseFontFace(bytes[..second + 12], 1).err == textlayout.TL_ERR_TABLE_DIR)
+    check("short tables", textlayout.ParseFontFace(bytes[..second + fallback_len / 2], 1).err == textlayout.TL_ERR_TABLE_OOB)
+    assert(textlayout.kf_wr_u32(collection, 16, 0xffffffffu32))
+    check("bad offset", textlayout.ParseFontFace(bytes, 1).err == textlayout.TL_ERR_TTC)
+    assert(textlayout.kf_wr_u32(collection, 16, 20u32))
+    check("inside v2 header", textlayout.ParseFontFace(bytes, 1).err == textlayout.TL_ERR_TTC)
+    // Shared table before face 1's directory is allowed (reuse face 0's `head` offset).
+    assert(textlayout.kf_wr_u32(collection, 16, second as u32))
+    let f0_head_off = textlayout.read_u32_be(collection, 32 + 12 + 8)
+    let f1_saved_off = textlayout.read_u32_be(collection, second + 12 + 8)
+    assert(textlayout.kf_wr_u32(collection, second + 12 + 8, f0_head_off))
+    check("shared table before dir", textlayout.ParseFontFace(bytes, 1).err == 0)
+    // Table overlapping collection header or selected directory is rejected.
+    assert(textlayout.kf_wr_u32(collection, second + 12 + 8, 0u32))
+    check("table overlaps header", textlayout.ParseFontFace(bytes, 1).err == textlayout.TL_ERR_TABLE_OOB)
+    assert(textlayout.kf_wr_u32(collection, second + 12 + 8, second as u32))
+    check("table overlaps dir", textlayout.ParseFontFace(bytes, 1).err == textlayout.TL_ERR_TABLE_OOB)
+    assert(textlayout.kf_wr_u32(collection, second + 12 + 8, f1_saved_off))
+    // Invalid sfntVersion on selected face is rejected.
+    let saved_sfnt = textlayout.read_u32_be(collection, second)
+    assert(textlayout.kf_wr_u32(collection, second, 0xdeadbeefu32))
+    check("bad face sfnt", textlayout.ParseFontFace(bytes, 1).err == textlayout.TL_ERR_TABLE_DIR)
+    assert(textlayout.kf_wr_u32(collection, second, saved_sfnt))
+    // Unsupported TTC version, zero numFonts, extreme numFonts, and max-width index.
+    assert(textlayout.kf_wr_u32(collection, 4, 0x00030000u32))
+    check("bad ttc version", textlayout.ParseFontFace(bytes, 0).err == textlayout.TL_ERR_TTC)
+    assert(textlayout.kf_wr_u32(collection, 4, 0x00010000u32))
+    assert(textlayout.kf_wr_u32(collection, 8, 0u32))
+    check("zero numFonts", textlayout.ParseFontFace(bytes, 0).err == textlayout.TL_ERR_TTC)
+    assert(textlayout.kf_wr_u32(collection, 8, 0xffffffffu32))
+    check("extreme numFonts", textlayout.ParseFontFace(bytes, 0).err == textlayout.TL_ERR_TTC)
+    assert(textlayout.kf_wr_u32(collection, 8, 2u32))
+    check("max index", textlayout.ParseFontFace(bytes, 0xffffffffffffffff as usize).err == textlayout.TL_ERR_TTC)
+}
+
 func test_locale_and_plural() uses /io/stdout:wo, /io/stderr:wo {
     let en = textlayout.ParseLocale(b"en-US")
     let ar = textlayout.ParseLocale(b"ar-EG")
@@ -126,18 +194,15 @@ func test_locale_and_plural() uses /io/stdout:wo, /io/stderr:wo {
     let fr = textlayout.ParseLocale(b"fr-FR")
     let ja = textlayout.ParseLocale(b"ja-JP")
     let ru = textlayout.ParseLocale(b"ru-RU")
-
     check("locale-valid-en", en.valid)
     check("locale-valid-ar", ar.valid)
     check("locale-dir-en-ltr", textlayout.LocaleDefaultDirection(&en) == textlayout.DIR_LTR)
     check("locale-dir-ar-rtl", textlayout.LocaleDefaultDirection(&ar) == textlayout.DIR_RTL)
     check("locale-dir-he-rtl", textlayout.LocaleDefaultDirection(&he) == textlayout.DIR_RTL)
     check("locale-dir-ja-ltr", textlayout.LocaleDefaultDirection(&ja) == textlayout.DIR_LTR)
-
     check("locale-ot-tag-en", textlayout.LocaleOpenTypeLangTag(&en) != 0u32)
     check("locale-ot-tag-ar", textlayout.LocaleOpenTypeLangTag(&ar) != 0u32)
     check("locale-ot-tag-ja", textlayout.LocaleOpenTypeLangTag(&ja) != 0u32)
-
     // Plural rules: en (1=one, 0/2=other), fr (0/1=one, 2=other),
     // ar (0=zero, 1=one, 2=two, 3=few, 11=many, 100=other),
     // ja (all=other), ru (1=one, 2=few, 5=many, 11=many, 21=one, 22=few).
@@ -161,7 +226,6 @@ func test_locale_and_plural() uses /io/stdout:wo, /io/stderr:wo {
     check("plural-ru-11", textlayout.SelectPlural(&ru, 11i64) == textlayout.PLURAL_MANY)
     check("plural-ru-21", textlayout.SelectPlural(&ru, 21i64) == textlayout.PLURAL_ONE)
     check("plural-ru-22", textlayout.SelectPlural(&ru, 22i64) == textlayout.PLURAL_FEW)
-
     // Bidi isolate wrapping: LRI/RLI/FSI ... PDI (U+2069 = E2 81 A9).
     let n_iso = textlayout.FormatBidiIsolated(b"abc", textlayout.DIR_RTL, iso_buf)
     check("bidi-isolate-nonempty", n_iso > 3 && n_iso <= iso_buf.len)
@@ -176,7 +240,6 @@ func test_scripts() uses /io/stdout:wo, /io/stderr:wo {
     check("script-hiragana", textlayout.CodepointScript(0x3042u32) == textlayout.SCRIPT_HIRAGANA)
     check("script-ot-latin", textlayout.ScriptOpenTypeTag(textlayout.SCRIPT_LATIN) == 0x6c61746eu32)
     check("script-ot-arab", textlayout.ScriptOpenTypeTag(textlayout.SCRIPT_ARABIC) == 0x61726162u32)
-
     // Mixed text with paired parentheses inheriting surrounding script:
     // "A(b)" (Latin) + "α" (Greek) + "ب" (Arabic) + "中" (Han) + "あ" (Hiragana)
     let sample = b"A(b)\xce\xb1\xd8\xa8\xe4\xb8\xad\xe3\x81\x82"
@@ -205,7 +268,6 @@ func test_properties_and_graphemes() uses /io/stdout:wo, /io/stderr:wo {
     // EastAsianWidth: 2 = Wide/Fullwidth, 1 = Ambiguous, 0 = Narrow/Neutral.
     check("prop-eaw-han-wide", textlayout.EastAsianWidth(0x4e2du32) == 2)
     check("prop-eaw-ascii-narrow", textlayout.EastAsianWidth(0x0041u32) == 0)
-
     // Combining accent: "e" + U+0301 (CC 81) is 1 grapheme cluster of 3 bytes.
     let comb = b"e\xcc\x81x"
     let gr_comb = textlayout.SegmentGraphemes(comb, grapheme_spans)
@@ -213,24 +275,20 @@ func test_properties_and_graphemes() uses /io/stdout:wo, /io/stderr:wo {
     check("grapheme-comb-span0", grapheme_spans[0].byte_start == 0 && grapheme_spans[0].byte_end == 3 && grapheme_spans[0].rune_count == 2)
     check("grapheme-comb-next", textlayout.NextGraphemeEnd(comb, 0) == 3)
     check("grapheme-comb-prev", textlayout.PrevGraphemeStart(comb, 3) == 0)
-
     // CRLF stays together as a single grapheme cluster.
     let crlf = b"a\r\nb"
     let gr_crlf = textlayout.SegmentGraphemes(crlf, grapheme_spans)
     check("grapheme-crlf-count", gr_crlf == 3)
     check("grapheme-crlf-span1", grapheme_spans[1].byte_start == 1 && grapheme_spans[1].byte_end == 3)
-
     // ZWJ emoji sequence: U+1F468 ZWJ U+1F4BB -> 1 grapheme cluster (11 bytes).
     let zwj = b"\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x92\xbb!"
     let gr_zwj = textlayout.SegmentGraphemes(zwj, grapheme_spans)
     check("grapheme-zwj-count", gr_zwj == 2)
     check("grapheme-zwj-span0", grapheme_spans[0].byte_start == 0 && grapheme_spans[0].byte_end == 11)
-
     // Hangul L + V -> 1 grapheme cluster (U+1100 + U+1161).
     let hangul = b"\xe1\x84\x80\xe1\x85\xa1"
     let gr_h = textlayout.SegmentGraphemes(hangul, grapheme_spans)
     check("grapheme-hangul-count", gr_h == 1)
-
     // Regional indicator pair (US flag): U+1F1FA U+1F1F8 -> 1 grapheme cluster (8 bytes).
     let flag = b"\xf0\x9f\x87\xba\xf0\x9f\x87\xb8a"
     let gr_f = textlayout.SegmentGraphemes(flag, grapheme_spans)
@@ -246,28 +304,23 @@ func test_bidi_and_arabic() uses /io/stdout:wo, /io/stderr:wo {
     check("bidi-mirror-paren", textlayout.BidiMirrorCodepoint(0x0028u32) == 0x0029u32)
     check("bidi-mirror-rparen", textlayout.BidiMirrorCodepoint(0x0029u32) == 0x0028u32)
     check("bidi-mirror-letter-id", textlayout.BidiMirrorCodepoint(0x0041u32) == 0x0041u32)
-
     // Pure LTR paragraph.
     let b_ltr = textlayout.ResolveBidiParagraph(b"Hello 123", textlayout.DIR_LTR, bidi_runs)
     check("bidi-ltr-ok", b_ltr.run_count >= 1 && (bidi_runs[0].level & 1u8) == 0u8)
-
     // Pure RTL paragraph.
     let rtl_txt = b"\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7"
     let b_rtl = textlayout.ResolveBidiParagraph(rtl_txt, textlayout.DIR_RTL, bidi_runs)
     check("bidi-rtl-ok", b_rtl.run_count >= 1 && (bidi_runs[0].level & 1u8) == 1u8)
-
     // Mixed LTR + RTL + digits.
     let mixed_txt = b"ab \xd8\xa8 12"
     let b_mix = textlayout.ResolveBidiParagraph(mixed_txt, textlayout.DIR_LTR, bidi_runs)
     check("bidi-mixed-ok", b_mix.run_count >= 2)
     let vo_n = textlayout.ReorderBidiRunsVisual(bidi_runs, b_mix.run_count, visual_order)
     check("bidi-visual-count", vo_n == b_mix.run_count)
-
     // Isolate LRI/RLI/FSI..PDI (U+2067 = E2 81 A7, U+2069 = E2 81 A9).
     let iso_txt = b"A \xe2\x81\xa7\xd8\xa8\xe2\x81\xa9 Z"
     let b_iso = textlayout.ResolveBidiParagraph(iso_txt, textlayout.DIR_LTR, bidi_runs)
     check("bidi-isolate-ok", b_iso.run_count >= 2)
-
     // Arabic joining: Beh (U+0628) + transparent Fatha (U+064E) + Beh + Beh.
     check("arab-join-beh-dual", textlayout.ArabicJoinType(0x0628u32) == textlayout.JOIN_DUAL)
     check("arab-join-alef-right", textlayout.ArabicJoinType(0x0627u32) == textlayout.JOIN_RIGHT)
@@ -278,14 +331,12 @@ func test_bidi_and_arabic() uses /io/stdout:wo, /io/stderr:wo {
     check("arab-form-beh-fin", textlayout.ArabicPresentationForm(0x0628u32, textlayout.FORM_FINAL) == 0xfe90u32)
     check("arab-lam-alef-iso", textlayout.ArabicLamAlefForm(0x0627u32, false) == 0xfefbu32)
     check("arab-lam-alef-fin", textlayout.ArabicLamAlefForm(0x0627u32, true) == 0xfefcu32)
-
     let arab_seq = b"\xd8\xa8\xd9\x8e\xd8\xa8\xd8\xa8"
     let an = textlayout.ResolveArabicJoining(arab_seq, arabic_forms)
     check("arab-resolve-len", an == 4)
     check("arab-resolve-init", arabic_forms[0] == textlayout.FORM_INITIAL)
     check("arab-resolve-med", arabic_forms[2] == textlayout.FORM_MEDIAL)
     check("arab-resolve-fin", arabic_forms[3] == textlayout.FORM_FINAL)
-
     // Lam + Alef joining forms.
     let la_seq = b"\xd9\x84\xd8\xa7"
     let ln = textlayout.ResolveArabicJoining(la_seq, arabic_forms)
@@ -300,13 +351,11 @@ func test_linebreak_i18n() uses /io/stdout:wo, /io/stderr:wo {
     check("kinsoku-start-small-tsu", textlayout.IsLineStartProhibited(0x3063u32))
     check("kinsoku-end-open-quote", textlayout.IsLineEndProhibited(0x300cu32))
     check("kinsoku-end-yen", textlayout.IsLineEndProhibited(0xffe5u32))
-
     let opts = textlayout.PrepareOptions.{ white_space: textlayout.WS_NORMAL, tab_size: 8 }
     // NBSP (C2 A0), NNBSP (E2 80 AF), U+2060 (E2 81 A0), U+2011 (E2 80 91) stay in 1 word token.
     let nbsp_s = b"a\xc2\xa0b\xe2\x80\xafc\xe2\x81\xa0d\xe2\x80\x91e"
     let pr1 = textlayout.PrepareTokens(nbsp_s, opts, tokens)
     check("tok-nbsp-single", pr1.err == textlayout.TL_OK && pr1.token_count == 1)
-
     // CJK characters produce breakable tokens.
     let cjk_s = b"\xe4\xb8\xad\xe4\xb8\xad\xe4\xb8\xad"
     let pr2 = textlayout.PrepareTokens(cjk_s, opts, tokens)
@@ -318,33 +367,27 @@ func test_shaping_present_and_caret() uses /io/stdout:wo, /io/stderr:wo {
     let f_res = textlayout.ParseFont(font_blob[primary_len..font_blob_len])
     check("parse-primary-ok", p_res.err == textlayout.TL_OK)
     check("parse-fallback-ok", f_res.err == textlayout.TL_OK)
-
     var chain: [2]textlayout.FontChainEntry = [textlayout.FontChainEntry.{ face: p_res.face, data_off: 0, data_len: primary_len }, textlayout.FontChainEntry.{ face: f_res.face, data_off: primary_len, data_len: fallback_len }]
-
     // Fallback glyph resolution.
     let m_lat = textlayout.ResolveFallbackGlyph(chain, font_blob[0..font_blob_len], 0x0041u32)
     let m_ara = textlayout.ResolveFallbackGlyph(chain, font_blob[0..font_blob_len], 0x0628u32)
     check("fallback-latin-primary", m_lat.face_idx == 0 && m_lat.gid > 0u16)
     check("fallback-arabic-secondary", m_ara.face_idx == 1 && m_ara.gid > 0u16)
-
     // ShapeTextI18n with Arabic joining + zero-width mark (U+064E = D9 8E) + mirroring.
     let shape_opts = textlayout.ShapeI18nOptions.{ locale_tag: b"ar", base_dir: textlayout.DIR_RTL, apply_ligatures: true, apply_kerning: true, shape_arabic: true, mirror_bidi: true }
     let ar_txt = b"(\xd8\xa8\xd9\x8e\xd8\xa8)"
     let sr = textlayout.ShapeTextI18n(chain, font_blob[0..font_blob_len], ar_txt, shape_opts, shaped_out)
     check("shape-i18n-ok", sr.status == textlayout.TL_OK && sr.glyph_count >= 4)
-
     // PresentParagraph: horizontal LTR.
     let ltr_txt = b"Hello World"
     let p_ltr = textlayout.PresentOptions.{ font_size: 16.0, line_height: 20.0, max_extent: 400.0, writing_mode: textlayout.WM_HORIZONTAL_TB, align: textlayout.ALIGN_START, base_dir: textlayout.DIR_LTR, letter_spacing: 0.0, word_spacing: 0.0, apply_ligatures: true, apply_kerning: true, shape_arabic: true, mirror_bidi: true }
     let res_ltr = textlayout.PresentParagraph(chain, font_blob[0..font_blob_len], ltr_txt, p_ltr, shaped_scratch, pres_glyphs, pres_lines)
     check("present-ltr-ok", res_ltr.status == textlayout.TL_OK && res_ltr.glyph_count > 0 && res_ltr.line_count == 1)
-
     // HitTestPoint & CaretForByteOffset in LTR.
     let ht_ltr = textlayout.HitTestPoint(ltr_txt, pres_glyphs, res_ltr.glyph_count, pres_lines, res_ltr.line_count, textlayout.WM_HORIZONTAL_TB, 2.0, 5.0)
     check("hit-ltr-start", ht_ltr.valid && ht_ltr.byte_offset == 0)
     let c_ltr = textlayout.CaretForByteOffset(ltr_txt, pres_glyphs, res_ltr.glyph_count, pres_lines, res_ltr.line_count, textlayout.WM_HORIZONTAL_TB, 20.0, textlayout.DIR_LTR, 5)
     check("caret-ltr-valid", c_ltr.height >= 16.0 && c_ltr.x >= 0.0)
-
     // Caret snaps to grapheme boundary inside combining sequence ("e" + U+0301 + "x").
     let comb_txt = b"e\xcc\x81x"
     let res_comb = textlayout.PresentParagraph(chain, font_blob[0..font_blob_len], comb_txt, p_ltr, shaped_scratch, pres_glyphs, pres_lines)
@@ -352,7 +395,6 @@ func test_shaping_present_and_caret() uses /io/stdout:wo, /io/stderr:wo {
     let c_mid = textlayout.CaretForByteOffset(comb_txt, pres_glyphs, res_comb.glyph_count, pres_lines, res_comb.line_count, textlayout.WM_HORIZONTAL_TB, 20.0, textlayout.DIR_LTR, 1)
     let c_end = textlayout.CaretForByteOffset(comb_txt, pres_glyphs, res_comb.glyph_count, pres_lines, res_comb.line_count, textlayout.WM_HORIZONTAL_TB, 20.0, textlayout.DIR_LTR, 3)
     check("caret-comb-snaps", c_mid.byte_offset == 0 || c_mid.byte_offset == 3 || c_mid.x == c_end.x)
-
     // PresentParagraph: horizontal RTL + mixed BiDi + ALIGN_JUSTIFY.
     let rtl_txt = b"\xd8\xa8\xd8\xa8\xd8\xa8 \xd8\xa8\xd8\xa8\xd8\xa8 \xd8\xa8\xd8\xa8\xd8\xa8"
     let p_rtl = textlayout.PresentOptions.{ font_size: 16.0, line_height: 20.0, max_extent: 200.0, writing_mode: textlayout.WM_HORIZONTAL_TB, align: textlayout.ALIGN_JUSTIFY, base_dir: textlayout.DIR_RTL, letter_spacing: 0.0, word_spacing: 0.0, apply_ligatures: true, apply_kerning: true, shape_arabic: true, mirror_bidi: true }
@@ -360,12 +402,10 @@ func test_shaping_present_and_caret() uses /io/stdout:wo, /io/stderr:wo {
     check("present-rtl-justify-ok", res_rtl.status == textlayout.TL_OK && res_rtl.glyph_count > 0 && res_rtl.line_count >= 1)
     let c_rtl = textlayout.CaretForByteOffset(rtl_txt, pres_glyphs, res_rtl.glyph_count, pres_lines, res_rtl.line_count, textlayout.WM_HORIZONTAL_TB, 20.0, textlayout.DIR_RTL, 0)
     check("caret-rtl-valid", c_rtl.height >= 16.0)
-
     let bidi_txt = b"Hi \xd8\xa8\xd8\xa8 42"
     let p_bidi = textlayout.PresentOptions.{ font_size: 16.0, line_height: 20.0, max_extent: 300.0, writing_mode: textlayout.WM_HORIZONTAL_TB, align: textlayout.ALIGN_START, base_dir: textlayout.DIR_LTR, letter_spacing: 0.0, word_spacing: 0.0, apply_ligatures: true, apply_kerning: true, shape_arabic: true, mirror_bidi: true }
     let res_bidi = textlayout.PresentParagraph(chain, font_blob[0..font_blob_len], bidi_txt, p_bidi, shaped_scratch, pres_glyphs, pres_lines)
     check("present-bidi-ok", res_bidi.status == textlayout.TL_OK && res_bidi.glyph_count >= 5)
-
     // PresentParagraph: vertical RL and vertical LR.
     let v_txt = b"\xe4\xb8\xad\xe4\xb8\xad\xe4\xb8\xad"
     let p_vrl = textlayout.PresentOptions.{ font_size: 16.0, line_height: 22.0, max_extent: 200.0, writing_mode: textlayout.WM_VERTICAL_RL, align: textlayout.ALIGN_START, base_dir: textlayout.DIR_TTB, letter_spacing: 0.0, word_spacing: 0.0, apply_ligatures: false, apply_kerning: false, shape_arabic: false, mirror_bidi: false }
@@ -373,7 +413,6 @@ func test_shaping_present_and_caret() uses /io/stdout:wo, /io/stderr:wo {
     check("present-vrl-ok", res_vrl.status == textlayout.TL_OK && res_vrl.glyph_count == 3 && res_vrl.line_count >= 1)
     let c_vrl = textlayout.CaretForByteOffset(v_txt, pres_glyphs, res_vrl.glyph_count, pres_lines, res_vrl.line_count, textlayout.WM_VERTICAL_RL, 22.0, textlayout.DIR_TTB, 0)
     check("caret-vrl-valid", c_vrl.width > 0.0 || c_vrl.height > 0.0)
-
     let p_vlr = textlayout.PresentOptions.{ font_size: 16.0, line_height: 22.0, max_extent: 200.0, writing_mode: textlayout.WM_VERTICAL_LR, align: textlayout.ALIGN_START, base_dir: textlayout.DIR_TTB, letter_spacing: 0.0, word_spacing: 0.0, apply_ligatures: false, apply_kerning: false, shape_arabic: false, mirror_bidi: false }
     let res_vlr = textlayout.PresentParagraph(chain, font_blob[0..font_blob_len], v_txt, p_vlr, shaped_scratch, pres_glyphs, pres_lines)
     check("present-vlr-ok", res_vlr.status == textlayout.TL_OK && res_vlr.glyph_count == 3 && res_vlr.line_count >= 1)
@@ -383,6 +422,7 @@ func test_shaping_present_and_caret() uses /io/stdout:wo, /io/stderr:wo {
 
 func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
     build_test_fonts()
+    test_collection()
     test_locale_and_plural()
     test_scripts()
     test_properties_and_graphemes()

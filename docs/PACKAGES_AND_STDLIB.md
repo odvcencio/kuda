@@ -299,7 +299,7 @@ For RFC 7301 ALPN with `std.tls`:
 | `std.selena` | compile shaders to WGSL and Metal; build and measure shapes | `CompileShader(source: str, material: str, result: &mut ShaderOutput) -> bool` |
 | [`std.mtlx`](#export-a-textured-openpbr-material) | read constant OpenPBR parameters and write constant or textured MaterialX surfaces | `MtlxExportOpenPBRTextures(name, label, &surface, &maps, out)` |
 | `std.scene3d` | write the data of 3D scenes and frames | `SceneEncodeFrameV2(mut state: []mut u8, packet: []u8, mut b: []mut u8) -> u32` |
-| `std.textlayout` | shape text (incl. i18n/BiDi/Arabic), break lines, present paragraphs, draw glyphs, and read/author/subset/encode fonts (`.kdfont`, TTF, WOFF1, WOFF2, Brotli) | `ParseFont(data: []u8) -> FontParseResult`, `EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult` |
+| `std.textlayout` | shape text (incl. i18n/BiDi/Arabic), break lines, present paragraphs, draw glyphs, and read/author/subset/encode fonts (`.kdfont`, TTF, TTC, WOFF1, WOFF2, Brotli). Keep the original file for glyph calls. Use index zero for a standalone font or a zero-based collection index. | `ParseFont(data: []u8) -> FontParseResult`, `ParseFontFace(data: []u8, index: usize) -> FontParseResult`, `EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult` |
 | `std.media` | sound codecs, bit readers, PCM mixing and pixel helpers | `ReadBits(data: []u8, start_bit: usize, n: usize) -> u32` |
 | `std.sci` | tensor indexes, signal processing, statistics, dual numbers, outward-rounded intervals, strided views, reverse-mode AD tape, and TurboQuant primitives (2/3/4-bit packing, FWHT, QJL sign dot, ADC LUT) | `Pack4bit(indices: []u8, mut dst: []mut u8) -> usize` |
 
