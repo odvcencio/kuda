@@ -1181,7 +1181,7 @@ func pipelines(s: browser.Value, atlas: browser.Value, plan: browser.Value) {
     if s.temporal {
         effect += "\n" + velocityShader()
     }
-    if s.details || s.grains || s.decals {
+    if s.details || s.triplanar || s.grains || s.decals {
         s.layerCode = layerShader(s, false)
     }
     let lit = d.createShaderModule(browser.Object.{ code: declarations(s) + lighting(s) + effect })
@@ -3500,6 +3500,19 @@ func detailLayers(s: browser.Value, config: browser.Value) -> browser.Value {
         }
         require(item.layer != item.source && !seen.has(item.layer), "expected one detail source per base layer")
         seen.add(item.layer)
+        let worldSize = item.worldSize ?? null
+        if worldSize != null {
+            require((item.repeat ?? null) == null && (item.seed ?? null) == null, "world detail cannot repeat or shuffle UV tiles")
+            let size = setting(worldSize, 0.0001, 1000000)
+            let gain = setting(item.strength ?? 1, 0, 1)
+            if gain > 0 {
+                if !s.triplanar {
+                    s.triplanar = []
+                }
+                s.triplanar.push([item.layer, 1 / size, 0, item.source, gain])
+            }
+            continue
+        }
         let scale = item.repeat ?? [8, 8]
         require(scale && scale.length == 2, "expected two detail repeat values")
         let x = setting(scale[0], 0.001, 65536)
@@ -4191,10 +4204,45 @@ func detailShader(s: browser.Value, cached: bool) -> str {
 // Both raster and traced views sample the same layers. The fragment
 // shader supplies screen derivatives. The tracer projects a pixel onto
 // the hit triangle and supplies the two UV gradients explicitly.
+func worldShader(s: browser.Value) -> str {
+    var code = layerSwitch("worldParams", s.triplanar)
+    code += "struct WorldDetail \x7b normal:vec3f, finish:vec2f }\n"
+    code += "fn worldTile(maps:texture_2d_array<f32>, layer:i32, pos:vec2f, dx:vec2f, dy:vec2f) -> vec4f \x7b\n"
+    code += "    let raw=textureSampleGrad(maps,repeatUV,pos,layer,dx,dy);\n"
+    code += "    var relief=clamp((raw*255.-128.)/127.,vec4f(-1),vec4f(1));\n"
+    code += "    if textureNumLevels(maps)==1u \x7b\n"
+    code += "        let span=max(length(dx),length(dy))*f32(textureDimensions(maps).x);\n"
+    code += "        relief*=1.-smoothstep(.7,2.5,span);\n"
+    code += "    }\n"
+    code += "    // Convert tangent normals to bounded slopes before blending.\n"
+    code += "    let z=sqrt(max(.04,1.-dot(relief.xy,relief.xy)));\n"
+    code += "    return vec4f(relief.xy/z,relief.zw);\n"
+    code += "}\n"
+    code += "fn worldDetail(layer:u32, maps:texture_2d_array<f32>, pos:vec3f, n:vec3f, dx:vec3f, dy:vec3f) -> WorldDetail \x7b\n"
+    code += "    let p=worldParams(layer);\n"
+    code += "    if p.w==0. \x7breturn WorldDetail(n,vec2f(0));}\n"
+    code += "    let uv=pos*p.x; let a=dx*p.x; let b=dy*p.x;\n"
+    code += "    let w=n*n;\n"
+    code += "    let weight=(w*w)*(p.w/max(1e-10,dot(w,w)));\n"
+    code += "    let u=worldTile(maps,i32(p.z),uv.zy,a.zy,b.zy)*weight.x;\n"
+    code += "    let v=worldTile(maps,i32(p.z),uv.xz,a.xz,b.xz)*weight.y;\n"
+    code += "    let t=worldTile(maps,i32(p.z),uv.xy,a.xy,b.xy)*weight.z;\n"
+    code += "    // Rotate the three slopes into world space. Project their sum\n"
+    code += "    // into the tangent plane so a neutral map preserves the base.\n"
+    code += "    let slope=vec3f(v.x+t.x,u.y+t.y,u.x+v.y);\n"
+    code += "    let normal=normalize(n+(slope-n*dot(slope,n)));\n"
+    code += "    return WorldDetail(normal,u.zw+v.zw+t.zw);\n"
+    code += "}\n"
+    return code
+}
+
 func layerShader(s: browser.Value, cached: bool) -> str {
     var code = "struct LayerUV \x7b layer:u32, uv:vec2f, dx:vec2f, dy:vec2f }\n"
     if s.details {
         code += detailShader(s, cached)
+    }
+    if s.triplanar {
+        code += worldShader(s)
     }
     if s.grains {
         code += grainShader(s)
@@ -4324,6 +4372,27 @@ func lighting(s: browser.Value) -> str {
         } else {
             code += "    let detail = microSample(chart,materials);\n"
         }
+    }
+    if pbr {
+        code += "    var sample = textureSample(materials,repeatUV,v.uv,i32(v.mat.x));\n"
+        if s.details {
+            code += "    let normalXY = reorient((sample.rg*255.-128.)/127.,detail.rg);\n"
+            code += "    sample.b = saturate(sample.b+detail.b);\n"
+        } else {
+            code += "    let normalXY = (sample.rg*255.-128.)/127.;\n"
+        }
+        code += "    var shading = mappedNormal(unit3(v.normal),v.pos,v.uv,normalXY);\n"
+    }
+    if s.triplanar {
+        code += "    let field = worldDetail(chart.layer,materials,v.pos,shading,dpdx(v.pos),dpdy(v.pos));\n"
+        code += "    shading = field.normal;\n"
+        code += "    sample.b = saturate(sample.b+field.finish.x);\n"
+    }
+    if s.triplanar && s.details {
+        code += "    let texel = vec4f(saturate(colorMap.rgb*(1.+detail.a+field.finish.y)),colorMap.a);\n"
+    } else if s.triplanar {
+        code += "    let texel = vec4f(saturate(colorMap.rgb*(1.+field.finish.y)),colorMap.a);\n"
+    } else if s.details {
         code += "    let texel = vec4f(saturate(colorMap.rgb*(1.+detail.a)),colorMap.a);\n"
     } else {
         code += "    let texel = colorMap;\n"
@@ -4335,20 +4404,12 @@ func lighting(s: browser.Value) -> str {
         code += "    let albedo = " + basePigment(s, "texel.rgb * v.tint.rgb") + ";\n"
     }
     if pbr {
-        if s.details {
-            code += "    let baseMap = textureSample(materials,repeatUV,v.uv,i32(v.mat.x));\n"
-            code += "    let normalXY = reorient((baseMap.rg*255.-128.)/127.,detail.rg);\n"
-            code += "    let sample = vec4f(baseMap.rg,saturate(baseMap.b+detail.b),baseMap.a);\n"
-        } else {
-            code += "    let sample = textureSample(materials,repeatUV,v.uv,i32(v.mat.x));\n"
-            code += "    let normalXY = (sample.rg*255.-128.)/127.;\n"
-        }
         code += "    let view = unit3(f.eye.xyz-v.pos);\n"
         if s.grains {
-            code += "    let grain = surfaceGrain(chart,mappedNormal(unit3(v.normal),v.pos,v.uv,normalXY),v.normal,dpdx(v.pos),dpdy(v.pos),chart.dx,chart.dy);\n"
+            code += "    let grain = surfaceGrain(chart,shading,v.normal,dpdx(v.pos),dpdy(v.pos),chart.dx,chart.dy);\n"
             code += "    let mapped = grain.normal;\n"
         } else {
-            code += "    let mapped = mappedNormal(unit3(v.normal),v.pos,v.uv,normalXY);\n"
+            code += "    let mapped = shading;\n"
         }
         if layers {
             code += "    var p = opMaterial(u32(v.mat.x),texel.rgb,sample.b,sample.a);\n"
