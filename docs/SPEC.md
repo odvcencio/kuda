@@ -1125,7 +1125,7 @@ An attribute stands before a declaration. The compiler ignores a name that it do
 
 **Contracts.** A condition can be quoted, which allows `&&` and `||`: `@requires("lo <= hi && x >= 0")`. `kuda verify` statically checks `@requires` preconditions at call sites and `@ensures` postconditions across reachable return paths on top-level non-generic functions over integer types (`u8`–`u64`, `usize`, `i8`–`i64`, `isize`) and `bool`, returning `PROVED`, `COUNTEREXAMPLE` (exit status 1), or `UNPROVEN` (exit status 0) outside the decidable fragment (division, loops, `match`, references, generics, `impl` methods, arbitrary calls). `kuda verify` also reports a division of integers whose divisor can be zero with `COUNTEREXAMPLE`; `@requires(d != 0)` settles it. It reports a division of floats when the divisor is known to be zero at that point, including `x / 0.0` and `x / d` inside `if d == 0.0`. If it does not know the type, as for a type parameter `T`, it reports `UNPROVEN`. `kuda check`, `kuda build`, and the running program do not enforce contracts. Use `guard` or `assert` where a wrong value must stop the work.
 
-**Automatic derivatives.** `@grad` is accepted on a function. The function `name_grad` that it should add is not built yet.
+**Automatic derivatives.** `@grad` marks pure scalar functions (`f32` or `f64`, arity `1..8`, no `uses` rows; `KD2602` otherwise). `@grad_of(f, x0, ...)` and `@value_and_grad(f, x0, ...)` lower reverse-mode SSA automatic differentiation on MIR (strict IEEE-754 without fast-math reassociation, zero heap allocation, and `@realtime(alloc = 0)` compatible; constructs outside the differentiable fragment fail closed with `KD2602`).
 
 **Units.** A value with the stated type `Duration`, `Bytes` or `Money` works in `+`, `-` and comparisons with a value of the same type. Any other operator on it is refused (`KD2101`), also a multiplication by a number. Take the number out first: `(d as i64 * 2) as Duration`. Literals and constants can be multiplied and divided: `64KiB * 4` is a size, and `64KiB / 1KiB` is 64.
 
@@ -1395,6 +1395,6 @@ Changes to these surfaces after `v0.30.0` require explicit compatibility notes o
 These areas continue to change in `v0.x` releases and are held outside the frozen contract:
 
 - **3D, studio, and browser scene APIs:** `std.render`, `std.scene3d`, `std.studio`, and `stdlib/browser/*`.
-- **Differentiable and cross-GPU lowering:** MIR-lowered `@grad` and portable cross-GPU `@kernel` beyond PTX and Selena.
+- **Differentiable and cross-GPU lowering:** MIR-lowered `@grad` (`@grad_of`/`@value_and_grad`, shipped for pure scalar `f32`/`f64` functions on `linux/amd64` with `arm64`/Windows/macOS runtime verification pending) and portable cross-GPU `@kernel` (`--target=ptx|wgsl|metal|spirv`, real GPU dispatch parity pending).
 - **Remaining compiler-internal capability rollout:** tightening unannotated non-`main` `uses` boundaries across remaining compiler-internal helper functions.
 - **`v1.0.0` hold criteria:** Kuda remains `v0.x.y` until it has sustained external users, production reliability across its target platforms, and explicit maintainer sign-off.
