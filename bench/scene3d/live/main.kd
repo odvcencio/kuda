@@ -34,6 +34,90 @@ func stats(values: browser.Value) -> browser.Value {
     return browser.Object.{ p50: values[env.Math.ceil(n * 0.5) - 1], p95: values[env.Math.ceil(n * 0.95) - 1], p99: values[env.Math.ceil(n * 0.99) - 1], p999: values[env.Math.ceil(n * 0.999) - 1], max: values[n - 1], within: within }
 }
 
+// The GPU clock and the browser clock need not share an origin. Only
+// subtract timestamps from the same clock. Attribute the interval over a
+// camera cut to the incoming shot, so each interval appears exactly once.
+func gpuCadence(record: browser.Value, totals: browser.Value, first: f64, count: f64) {
+    let env = browser.Global()
+    let start = env.Math.max(1, first)
+    let stop = first + count
+    record.gpuIntervals = env.Math.max(0, stop - start)
+    if start >= stop {
+        return
+    }
+    let steps = []
+    let gaps = []
+    var longIntervals = 0
+    for i in start..stop {
+        let end = totals.end[i - 1]
+        let elapsed = (totals.end[i] - end) / 1000000
+        let gap = (totals.begin[i] - end) / 1000000
+        check(env.Number.isFinite(elapsed) && elapsed >= 0 && env.Number.isFinite(gap), "invalid frame timestamps")
+        steps.push(elapsed)
+        gaps.push(gap)
+        if elapsed > 2 * 1000 / 120 {
+            longIntervals += 1
+        }
+    }
+    record.gpuIntervalMs = stats(steps)
+    record.gpuGapMs = stats(gaps)
+    record.gpuLongIntervals = longIntervals
+}
+
+func checkCadence() {
+    let totals = browser.Object.{ begin: [3000000, 11000000, 18000000, 39000000], end: [10000000, 16000000, 24000000, 41000000] }
+    let whole = browser.Object.{  }
+    let first = browser.Object.{  }
+    let second = browser.Object.{  }
+    gpuCadence(whole, totals, 0, 4)
+    gpuCadence(first, totals, 0, 1)
+    gpuCadence(second, totals, 1, 3)
+    check(whole.gpuIntervals == 3 && whole.gpuIntervalMs.p50 == 8 && whole.gpuIntervalMs.max == 17, "invalid GPU cadence")
+    check(whole.gpuGapMs.p50 == 2 && whole.gpuGapMs.max == 15 && whole.gpuLongIntervals == 1, "invalid GPU gap count")
+    check(!first.gpuIntervals && second.gpuIntervals == 3 && second.gpuLongIntervals == 1 && second.gpuIntervalMs.p50 == 8, "missing interval across a camera cut")
+}
+
+// A live run can pause, skip solver steps or redraw a held pose. Time
+// only the encoder submitted by drawMarket for a new animation frame.
+// Two empty passes bracket all its work, including the optional solvers.
+// The animation loop never waits for query readback.
+func liveTimer(device: browser.Value) -> browser.Value {
+    let timer = browser.Object.{ index: 0, set: [], armed: false, live: true }
+    let make = device.createCommandEncoder
+    device.createCommandEncoder = |options: browser.Value| {
+        let encoder = make.call(device, options)
+        if !timer.armed {
+            return encoder
+        }
+        timer.armed = false
+        let slot = timer.index % 2048
+        if slot == 0 {
+            timer.set.push(device.createQuerySet(browser.Object.{ type: "timestamp", count: 2048 }))
+        }
+        let page = timer.set[timer.set.length - 1]
+        let start = browser.Object.{ querySet: page, beginningOfPassWriteIndex: slot }
+        let stop = browser.Object.{ querySet: page, endOfPassWriteIndex: slot + 1 }
+        encoder.beginComputePass(browser.Object.{ timestampWrites: start }).end()
+        let finish = encoder.finish.bind(encoder)
+        encoder.finish = |desc: browser.Value| {
+            encoder.beginComputePass(browser.Object.{ timestampWrites: stop }).end()
+            timer.index += 2
+            return finish(desc)
+        }
+        return encoder
+    }
+    timer.restore = || {
+        device.createCommandEncoder = make
+    }
+    return timer
+}
+
+func observed(queue: browser.Value, samples: browser.Value, start: f64, index: f64) -> browser.Value {
+    return queue.onSubmittedWorkDone().then(|unused: browser.Value| {
+        samples[index] = browser.Global().performance.now() - start
+    })
+}
+
 // Instrument only this benchmark's device. Read timestamps once, after
 // the timed queue drain. Track separate query sets for shadow and color.
 // Timestamp writes address one page at a time. Resolve pages after
@@ -232,7 +316,9 @@ func resolveTimes(device: browser.Value, meter: browser.Value, result: browser.V
         totals.end[i] = env.Math.max(totals.end[i], env.Number(stamps[2 * i + 1]))
         samples.push(ns / 1000000)
     }
-    if meter.reduce == true {
+    if meter.live {
+        result.gpuSpanMs = stats(samples)
+    } else if meter.reduce == true {
         passStats(result, shots, totals, "reduceMs", samples)
     } else if meter.contact == true {
         passStats(result, shots, totals, "contactMs", samples)
@@ -488,6 +574,9 @@ func submit(live: browser.Value, i: browser.Value) {
     }
     let copied = clock.now()
     if live.market {
+        if live.timer {
+            live.timer.armed = true
+        }
         market.drawMarket(live.market)
     } else if live.path {
         drawIndirect(live.path, live.buffer.subarray(0, n))
@@ -582,6 +671,7 @@ func run() {
     let canvas = env.document.querySelector("canvas")
     let params = browser.New(env.URLSearchParams, env.location.search)
     if params.has("check") {
+        checkCadence()
         browser.Await(loadModule("./check.mjs", "Build the Dock 07 GPU checks first"))
         return browser.Await(env.dockChecks)
     }
@@ -701,6 +791,11 @@ func run() {
         let counts = browser.Object.{ submitted: 0, callbacks: 0, skipped: 0, gapSlots: 0, gaps: 0, time: 0, fps: 0, hz: 0, market: live.market.info }
         env.liveStats = counts
         let measure = params.has("measure")
+        let completions = []
+        if measure && params.has("timings") && device.features.has("timestamp-query") {
+            device.pushErrorScope("validation")
+            live.timer = liveTimer(device)
+        }
         let seconds = if params.has("sample") {
             6
         } else if params.has("soak") {
@@ -814,6 +909,11 @@ func run() {
                     let offset = tick - next - (due - 1) * budget
                     live.poseTime = step / 120 + offset / 1000
                 }
+                let started = if measure {
+                    env.performance.now()
+                } else {
+                    0
+                }
                 submit(live, step)
                 if measure {
                     let sent = env.performance.now()
@@ -831,7 +931,11 @@ func run() {
                     }
                     lastSend = sent
                 }
-                pendingFrames.push(device.queue.onSubmittedWorkDone())
+                if measure {
+                    pendingFrames.push(observed(device.queue, completions, started, counts.submitted))
+                } else {
+                    pendingFrames.push(device.queue.onSubmittedWorkDone())
+                }
                 step += 1
                 next += budget * due
                 if measure {
@@ -850,12 +954,15 @@ func run() {
                 last = tick
             }
             if measure && tick - startTick >= seconds * 1000 {
-                browser.Await(device.queue.onSubmittedWorkDone())
+                browser.Await(env.Promise.all(pendingFrames))
                 check(!lost && intervals.length > 0, "Device lost during refresh measurement")
                 counts.time = tick - startTick
                 counts.hz = (counts.callbacks - 1) * 1000 / counts.time
                 counts.fps = (counts.submitted - 1) * 1000 / (lastSend - firstSend)
                 counts.callbackDrawFps = (counts.submitted - 1) * 1000 / (previousDraw - startTick)
+                check(completions.length == counts.submitted, "missing live completions")
+                counts.frames = counts.submitted
+                counts.completionMs = stats(completions)
                 counts.submitMs = stats(submissions)
                 counts.arrivalMs = stats(arrivals)
                 counts.queueWaitMs = stats(queueWait)
@@ -871,6 +978,16 @@ func run() {
                 counts.height = canvas.height
                 counts.raf = true
                 counts.adapter = adapter.info.architecture
+                if live.timer {
+                    live.timer.restore()
+                    let stamps = browser.Object.{ begin: browser.New(env.Float64Array, counts.frames).fill(env.Number.POSITIVE_INFINITY), end: browser.New(env.Float64Array, counts.frames) }
+                    browser.Await(resolveTimes(device, live.timer, counts, [], stamps))
+                    let fault = browser.Await(device.popErrorScope())
+                    if fault {
+                        browser.Throw(fault.message)
+                    }
+                    gpuCadence(counts, stamps, 0, counts.frames)
+                }
                 if live.market.physics {
                     browser.Await(env.marketPhysics.verify(live.market))
                 }
@@ -1113,10 +1230,16 @@ func run() {
             span[i] = (totals.end[i] - totals.begin[i]) / 1000000
             check(span[i] >= 0, "invalid GPU span")
             if target && !onTime(schedule.finish[i]) {
-                misses.push(browser.Object.{ frame: i, wakeMs: schedule.wake[i], cpuMs: live.cpu[i], gpuPassMs: totals.pass[i], gpuSpanMs: span[i], completionMs: latency[i], scheduledMs: schedule.finish[i] })
+                misses.push(browser.Object.{ frame: i, wakeMs: schedule.wake[i], cpuMs: live.cpu[i], gpuPassMs: totals.pass[i], gpuSpanMs: span[i], gpuIntervalMs: if i == 0 {
+                    null
+                } else {
+                    (totals.end[i] - totals.end[i - 1]) / 1000000
+                }, completionMs: latency[i], scheduledMs: schedule.finish[i] })
             }
         }
+        gpuCadence(result, totals, 0, n)
         for group in live.shots {
+            gpuCadence(group, totals, group.first, group.frames)
             group.gpuPassMs = stats(env.Array.from(totals.pass.subarray(group.first, group.first + group.frames)))
             group.gpuSpanMs = stats(env.Array.from(span.subarray(group.first, group.first + group.frames)))
         }
