@@ -3,6 +3,7 @@
 pkg render
 
 import (
+    std.openpbr
     std.render.kernel as kernel
     std.scene3d
     x.browser
@@ -545,8 +546,7 @@ func packScene(config: browser.Value, poses: browser.Value, options: browser.Val
     return browser.Object.{ nodes: t.bvh.subarray(0, t.nodes * 8), triangles: t.tris, attributes: t.attrs, materials: t.mats, depth: t.depth, count: t.n }
 }
 
-// The packed kernel ends with a default, untextured surface. Preserve
-// the complete sampling and transport loop, changing only this extension.
+// Return the texture-mapped variant without optional scene layers.
 @export("mappedShader")
 func mappedShader() -> str {
     return texturedKernel(null)
@@ -556,7 +556,94 @@ func texturedKernel(r: browser.Value) -> str {
     let base = kernel.source()
     let hook = base.indexOf("// Default packed surface")
     check(hook > 0, "Missing packed surface interface")
+    if r && r.openPBR {
+        // Reuse the shared ray loop, visibility and MIS. Replace the
+        // packed reflection functions and their half-vector sampler
+        // together so their sampling densities always agree.
+        let first = base.indexOf("fn eval_openpbr_brdf(")
+        let basis = base.indexOf("fn make_tangent(")
+        let ggx = base.indexOf("fn sample_ggx_half(")
+        let rest = base.indexOf("fn default_mat(")
+        check(first > 0 && first < basis && basis < ggx && ggx < rest && rest < hook, "Missing packed reflection interfaces")
+        return base.slice(0, first) + openpbr.shader() + layerResponse() + base.slice(basis, ggx) + layerSampler() + base.slice(rest, hook) + mapShader(r)
+    }
     return base.slice(0, hook) + mapShader(r)
+}
+
+func layerResponse() -> str {
+    var code = ""
+    code += "// The packed transport evaluates one active hit at a time. Keep\n"
+    code += "// its material and tangent frame private to this shader invocation.\n"
+    code += "struct TracedLayer \x7b\n"
+    code += "    p: OpenPBR,\n"
+    code += "    frame: mat3x3f,\n"
+    code += "    view: vec3f,\n"
+    code += "    baseAxes: vec2f,\n"
+    code += "    coatAxes: vec2f,\n"
+    code += "    spread: f32,\n"
+    code += "    mixCoat: f32,\n"
+    code += "}\n"
+    code += "var<private> rayLayer: TracedLayer;\n"
+    code += "fn setLayer(p:OpenPBR, n:vec3f, view:vec3f, raw:vec3f, spread:f32, m:GpuMat) \x7b\n"
+    code += "    let projected = raw - n*dot(n,raw);\n"
+    code += "    let fallback = select(vec3f(0,0,1),vec3f(0,1,0),abs(n.z)>0.9);\n"
+    code += "    let axis = select(cross(fallback,n),projected,dot(projected,projected)>1e-30);\n"
+    code += "    let t = normalize(axis);\n"
+    code += "    let basis = transpose(mat3x3f(t,cross(n,t),n));\n"
+    code += "    let w = lobe_probs(m);\n"
+    code += "    rayLayer = TracedLayer(p,basis,basis*view,\n"
+    code += "        opAlpha(p.surface.x,p.surface.w,spread),\n"
+    code += "        opAlpha(p.ior.z,p.ior.w,spread),spread,w.x/max(1e-6,w.x+w.z));\n"
+    code += "}\n"
+    code += "// The live response is pi times the BRDF. Light integration and\n"
+    code += "// the projected-area cosine belong to the transport loop.\n"
+    code += "fn eval_openpbr_brdf(m:GpuMat,n:vec3f,wo:vec3f,wi:vec3f) -> vec3f \x7b\n"
+    code += "    let l = rayLayer.frame*wi;\n"
+    code += "    return opResponse(rayLayer.p,rayLayer.view,l,rayLayer.spread,vec2f(-1.))/PI;\n"
+    code += "}\n"
+    code += "// The half-vector Jacobian cancels the view dot half term in the\n"
+    code += "// distribution of visible normals. This is a density in light space.\n"
+    code += "fn visiblePdf(v:vec3f, h:vec3f, a:vec2f) -> f32 \x7b\n"
+    code += "    let q = vec3f(h.xy/a,h.z);\n"
+    code += "    let d = dot(q,q);\n"
+    code += "    let projected = v.z + length(vec3f(v.xy*a,v.z));\n"
+    code += "    return 1./(2.*PI*a.x*a.y*d*d*projected);\n"
+    code += "}\n"
+    code += "fn eval_openpbr_pdf(m:GpuMat,n:vec3f,wo:vec3f,wi:vec3f) -> f32 \x7b\n"
+    code += "    let v = rayLayer.view;\n"
+    code += "    let l = rayLayer.frame*wi;\n"
+    code += "    if v.z<=0. || l.z<=0. \x7breturn 0.;}\n"
+    code += "    let h = normalize(v+l);\n"
+    code += "    let probs = lobe_probs(m);\n"
+    code += "    return probs.x*visiblePdf(v,h,rayLayer.coatAxes)\n"
+    code += "         + probs.z*visiblePdf(v,h,rayLayer.baseAxes) + probs.w*l.z/PI;\n"
+    code += "}\n"
+    return code
+}
+
+func layerSampler() -> str {
+    var code = ""
+    code += "// Dupuy and Benyoub, Sampling Visible GGX Normals with Spherical Caps.\n"
+    code += "// The transport loop calls this function for both glossy proposals.\n"
+    code += "// Draw from their conditional mixture using the two directional samples.\n"
+    code += "// The unconditional mixture is evaluated by eval_openpbr_pdf.\n"
+    code += "fn sample_ggx_half(n:vec3f,alpha:f32,u1:f32,u2:f32) -> vec3f \x7b\n"
+    code += "    let w = rayLayer.mixCoat;\n"
+    code += "    var a = rayLayer.baseAxes;\n"
+    code += "    var u = (u1-w)/(1.-w);\n"
+    code += "    if u1<w \x7b\n"
+    code += "        a = rayLayer.coatAxes;\n"
+    code += "        u = u1/w;\n"
+    code += "    }\n"
+    code += "    let v = normalize(vec3f(a*rayLayer.view.xy,rayLayer.view.z));\n"
+    code += "    let z = 1.-min(u,.99999994)*(1.+v.z);\n"
+    code += "    let ring = sqrt(max(0.,1.-z*z));\n"
+    code += "    let phi = TWO_PI*u2;\n"
+    code += "    let h = v + vec3f(ring*cos(phi),ring*sin(phi),z);\n"
+    code += "    let m = vec3f(h.xy*a,max(h.z,1e-12));\n"
+    code += "    return transpose(rayLayer.frame)*normalize(m);\n"
+    code += "}\n"
+    return code
 }
 
 func layerFootprint() -> str {
@@ -644,9 +731,16 @@ func mapShader(r: browser.Value) -> str {
     } else {
         code += "    let texel = base_tex;\n"
     }
-    code += "    var pigment = base.base_color_metallic.rgb*texel;\n"
-    code += "    var glow = base.emission_color_lum.rgb*texel;\n"
-    code += "    var finish = vec2f(surface_tex.b*base.specular_color_roughness.w,surface_tex.a);\n"
+    if r && r.openPBR {
+        code += "    var p = opMaterial(u32(d.layer),texel,surface_tex.b,surface_tex.a);\n"
+        code += "    var pigment = saturate(base.base_color_metallic.rgb*p.base.xyz);\n"
+        code += "    var glow = pigment;\n"
+        code += "    var finish = vec2f(p.surface.x*base.specular_color_roughness.w,p.surface.y);\n"
+    } else {
+        code += "    var pigment = base.base_color_metallic.rgb*texel;\n"
+        code += "    var glow = base.emission_color_lum.rgb*texel;\n"
+        code += "    var finish = vec2f(surface_tex.b*base.specular_color_roughness.w,surface_tex.a);\n"
+    }
     if r && r.decals {
         code += "    let ink = decalSample(chart);\n"
         code += "    pigment = decalColor(pigment,ink);\n"
@@ -657,7 +751,16 @@ func mapShader(r: browser.Value) -> str {
     }
     code += "    var mat = base;\n"
     code += "    mat.base_color_metallic = vec4f(pigment,finish.y);\n"
-    code += "    mat.emission_color_lum = vec4f(glow,base.emission_color_lum.w);\n"
+    if r && r.openPBR {
+        code += "    p.base = vec4f(pigment,p.base.w);\n"
+        code += "    p.surface.x = finish.x;\n"
+        code += "    p.surface.y = finish.y;\n"
+        code += "    mat.coat_trans_sss = vec4f(p.coat.w,p.ior.z,0.,0.);\n"
+        code += "    let radiance = glow*base.emission_color_lum.w+p.emission.xyz*p.emission.w;\n"
+        code += "    mat.emission_color_lum = vec4f(radiance,1.);\n"
+    } else {
+        code += "    mat.emission_color_lum = vec4f(glow,base.emission_color_lum.w);\n"
+    }
     code += "    var normal = d.a*(1.0-hit.u-hit.v)+d.b*hit.u+d.c*hit.v;\n"
     code += "    if (dot(normal,normal)<1e-12) " + open + "\n"
     code += "        normal = hit.normal;\n"
@@ -686,7 +789,7 @@ func mapShader(r: browser.Value) -> str {
         // triangle edges. Keep the texture gradients independent.
         code += "    let g = surfaceGrain(chart,normal,smooth_n,tri.e1,tri.e2,s,t);\n"
         code += "    normal = g.normal;\n"
-        if r.relief {
+        if r.relief && !r.openPBR {
             code += "    let alpha = finish.x*finish.x;\n"
             code += "    finish.x = sqrt(sqrt(alpha*alpha+g.variance));\n"
         }
@@ -694,7 +797,22 @@ func mapShader(r: browser.Value) -> str {
     code += "    let rough = clamp(finish.x,0.055,1.);\n"
     code += "    mat.specular_color_roughness = vec4f(base.specular_color_roughness.rgb,rough);\n"
     code += "    normal = select(-normal,normal,dot(hit.normal,normal)>=0.0);\n"
-    code += "    return GpuSurface(mat,select(hit.normal,normal,dot(-ray,normal)>0.0001));\n"
+    code += "    normal = select(hit.normal,normal,dot(-ray,normal)>0.0001);\n"
+    if r && r.openPBR {
+        code += "    var u = cross(tri.e2,normal)*s.x+cross(normal,tri.e1)*t.x;\n"
+        if r.grains {
+            code += "    if dot(g.tangent,g.tangent)>1e-30 \x7b u = g.tangent; }\n"
+            code += "    p.surface.w *= g.weight;\n"
+            code += "    p.ior.w *= g.weight;\n"
+        }
+        let spread = if r.relief {
+            "min(.72,4.*g.variance)"
+        } else {
+            "0."
+        }
+        code += "    setLayer(p,normal,-ray,u," + spread + ",mat);\n"
+    }
+    code += "    return GpuSurface(mat,normal);\n"
     code += "}\n"
     code += "fn finish_sample(rad: vec3f) -> vec3f " + open + "\n"
     code += "    let peak = max(rad.r,max(rad.g,rad.b));\n"
@@ -1022,6 +1140,9 @@ func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, pack
         entries.push(browser.Object.{ binding: 8, resource: r.albedo })
         entries.push(browser.Object.{ binding: 9, resource: r.materials ?? r.albedo })
         entries.push(browser.Object.{ binding: 10, resource: r.filter })
+        if r.openPBR {
+            entries.push(binding(22, r.openPBR))
+        }
         if r.grains {
             entries.push(browser.Object.{ binding: 35, resource: r.grainMap })
         }
