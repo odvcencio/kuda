@@ -834,8 +834,245 @@ func damage() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     return true
 }
 
+func proofReceipts() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let keyPath = path("release.key")
+    let keygenArgs: [5]str = ["mod", "keygen", "--out", keyPath, "--json"]
+    if run(compiler, keygenArgs[..]) != 0 {
+        eprintln("FAIL mod keygen: [{}]", text())
+        return false
+    }
+    let pkPrefix = "\"pubkey\":\""
+    let keyOut = text()
+    var pkStart: usize = keyOut.len
+    if keyOut.len >= pkPrefix.len {
+        for i in 0..keyOut.len - pkPrefix.len + 1 {
+            if str.slice(keyOut, i, i + pkPrefix.len) == pkPrefix {
+                pkStart = i + pkPrefix.len
+                break
+            }
+        }
+    }
+    var pkEnd = pkStart
+    while pkEnd < keyOut.len && keyOut[pkEnd] != 34u8 {
+        pkEnd += 1
+    }
+    let pubkey = cat(str.slice(keyOut, pkStart, pkEnd), "")
+    if pubkey.len != 3904 {
+        eprintln("FAIL unexpected pubkey len {}: [{}]", pubkey.len, keyOut)
+        return false
+    }
+    let wrongKeyPath = path("wrong.key")
+    let wrongKeygenArgs: [5]str = ["mod", "keygen", "--out", wrongKeyPath, "--json"]
+    if run(compiler, wrongKeygenArgs[..]) != 0 {
+        eprintln("FAIL wrong mod keygen: [{}]", text())
+        return false
+    }
+    let wkOut = text()
+    var wpkStart: usize = wkOut.len
+    if wkOut.len >= pkPrefix.len {
+        for i in 0..wkOut.len - pkPrefix.len + 1 {
+            if str.slice(wkOut, i, i + pkPrefix.len) == pkPrefix {
+                wpkStart = i + pkPrefix.len
+                break
+            }
+        }
+    }
+    var wpkEnd = wpkStart
+    while wpkEnd < wkOut.len && wkOut[wpkEnd] != 34u8 {
+        wpkEnd += 1
+    }
+    let wrongPubkey = cat(str.slice(wkOut, wpkStart, wpkEnd), "")
+    let src = path("proved_app.kd")
+    let bin = path("proved_app")
+    let proofSrc = path("input.proof.json")
+    let goodVerify = "pkg proved\nverify \"add comm\"(a: u8, b: u8) {\n    verify.invariant((a as u64) + (b as u64) == (b as u64) + (a as u64), \"comm\")\n}\nfunc main() uses /io/stdout:wo { println(\"ok\") }\n"
+    if !save(src, goodVerify.bytes()) {
+        return false
+    }
+    let verifyArgs: [3]str = ["verify", "--json", src]
+    if run(compiler, verifyArgs[..]) != 0 || !save(proofSrc, output[0..outputSize]) {
+        eprintln("FAIL generating proof json: [{}]", text())
+        return false
+    }
+    // End-to-end signed sealed build with --facts + --proof.
+    let buildArgs: [10]str = ["build", mode(), "--facts", cat("--sign-key=", keyPath), cat("--proof=", proofSrc), "-o", bin, src, "", ""]
+    if run(compiler, buildArgs[0..8]) != 0 {
+        eprintln("FAIL signed sealed proof build: [{}]", text())
+        return false
+    }
+    if !fs.exists(cat(bin, ".proof.json")) || !fs.exists(cat(bin, ".facts.json")) || !fs.exists(cat(bin, ".seal.json")) {
+        eprintln("FAIL expected .proof.json, .facts.json, .seal.json sidecars")
+        return false
+    }
+    let vrOk: [8]str = ["verify-receipt", "--pubkey", pubkey, "--require-signed", "--require-facts", "--require-proof", "--json", bin]
+    if run(compiler, vrOk[..]) != 0 || !str.contains(text(), "\"valid\":true") || !str.contains(text(), "\"proof_verified\":true") || !str.contains(text(), "\"facts_verified\":true") || !str.contains(text(), "\"sig_valid\":true") {
+        eprintln("FAIL verify-receipt signed+facts+proof: [{}]", text())
+        return false
+    }
+    // Verify custom --proof path.
+    let vrCustom: [10]str = ["verify-receipt", "--pubkey", pubkey, "--require-signed", "--require-facts", "--require-proof", "--proof", proofSrc, "--json", bin]
+    if run(compiler, vrCustom[..]) != 0 || !str.contains(text(), "\"proof_verified\":true") {
+        eprintln("FAIL verify-receipt custom --proof: [{}]", text())
+        return false
+    }
+    // Wrong pubkey rejected with --require-signed --require-proof.
+    let vrWrongPk: [7]str = ["verify-receipt", "--pubkey", wrongPubkey, "--require-signed", "--require-proof", "--json", bin]
+    if run(compiler, vrWrongPk[..]) == 0 || !str.contains(text(), "\"valid\":false") {
+        eprintln("FAIL wrong pubkey accepted: [{}]", text())
+        return false
+    }
+    // Tamper 1 byte in .proof.json -> rejected.
+    let binProof = cat(bin, ".proof.json")
+    arena pbuf(16384) {
+        let orig = fs.read_file(pbuf, binProof) ?? b""
+        if orig.len == 0 {
+            return false
+        }
+        var tampered: [16384]u8
+        for i in 0..orig.len {
+            tampered[i] = orig[i]
+        }
+        tampered[orig.len - 1] = 32u8
+        if !save(binProof, tampered[0..orig.len]) {
+            return false
+        }
+        let vrTamper: [5]str = ["verify-receipt", "--require-proof", "--json", bin, ""]
+        if run(compiler, vrTamper[0..4]) == 0 || !str.contains(text(), "\"valid\":false") {
+            eprintln("FAIL 1-byte tampered .proof.json accepted: [{}]", text())
+            return false
+        }
+        // Symlink .proof.json rejected.
+        fs.unlink(binProof)
+        let vrMiss: [5]str = ["verify-receipt", "--require-proof", "--json", bin, ""]
+        if run(compiler, vrMiss[0..4]) == 0 || !str.contains(text(), "\"valid\":false") {
+            eprintln("FAIL missing .proof.json accepted: [{}]", text())
+            return false
+        }
+        let lnArgs: [3]str = ["-s", proofSrc, binProof]
+        if run("/bin/ln", lnArgs[..]) != 0 || run(compiler, vrMiss[0..4]) == 0 || !str.contains(text(), "\"valid\":false") {
+            eprintln("FAIL symlink .proof.json accepted: [{}]", text())
+            return false
+        }
+        fs.unlink(binProof)
+        if !save(binProof, orig) {
+            return false
+        }
+    }
+    // Reject bad proof JSONs at build time (isolated cases covering verdict, lint report, duplicates, escapes, numbers, trailing bytes, trailing comma).
+    let badProofs: [14]str = ["{\"ok\":false,\"count\":0,\"overflow\":false,\"c4401\":0,\"c8003\":0,\"c4301\":0,\"codes\":[],\"contracts\":[]}", "{\"ok\":true,\"count\":0,\"overflow\":false,\"c4401\":0,\"c8003\":0,\"c4301\":0,\"codes\":[],\"contracts\":[],\"verify_blocks\":[{\"status\":\"COUNTEREXAMPLE\",\"proved\":0,\"reason\":\"\"}]}", "{\"ok\":true,\"count\":0,\"overflow\":false,\"c4401\":0,\"c8003\":0,\"c4301\":0,\"codes\":[],\"contracts\":[],\"verify_blocks\":[{\"status\":\"UNPROVEN\",\"proved\":0,\"reason\":\"\"}]}", "{\"ok\":false,\"msg\":\"\\\"ok\\\":true\",\"count\":0,\"overflow\":false,\"c4401\":0,\"c8003\":0,\"c4301\":0,\"codes\":[],\"contracts\":[]}", "{\"ok\":true,\"ok\":true,\"count\":0,\"overflow\":false,\"c4401\":0,\"c8003\":0,\"c4301\":0,\"codes\":[],\"contracts\":[]}", "{\"ok\":true,\"\\u006fk\":true,\"count\":0,\"overflow\":false,\"c4401\":0,\"c8003\":0,\"c4301\":0,\"codes\":[],\"contracts\":[]}", "{\"ok\":true,\"count\":0,\"overflow\":false,\"c4401\":0,\"c8003\":0,\"c4301\":0,\"codes\":[],\"contracts\":[],\"verify_blocks\":[{\"status\":\"PROVED\",\"status\":\"PROVED\"}]}", "{\"ok\":true,\"count\":0,\"overflow\":false,\"c4401\":0,\"c8003\":0,\"c4301\":0,\"codes\":[],\"contracts\":[],\"A\":1,\"\\u0041\":1}", "{\"ok\":true,\"count\":0,\"overflow\":false,\"findings\":[]}", "{\"ok\":true}", "{\"ok\":true,\"count\":0,\"overflow\":false,\"c4401\":0,\"c8003\":0,\"c4301\":0,\"codes\":[],\"contracts\":[]} trailing", "{\"ok\":true,\"count\":0,\"overflow\":false,\"c4401\":0,\"c8003\":0,\"c4301\":0,\"codes\":[],\"contracts\":[],\"x\":01}", "{\"ok\":true,\"count\":0,\"overflow\":false,\"c4401\":0,\"c8003\":0,\"c4301\":0,\"codes\":[],\"contracts\":[],\"x\":\"\\uD800\"}", "{\"ok\":true,\"count\":0,\"overflow\":false,\"c4401\":0,\"c8003\":0,\"c4301\":0,\"codes\":[],\"contracts\":[],}"]
+    let badPath = path("bad.proof.json")
+    for i in 0..badProofs.len {
+        if !save(badPath, badProofs[i].bytes()) {
+            return false
+        }
+        let badBuild: [7]str = ["build", mode(), cat("--proof=", badPath), "-o", path("bad_app"), src, ""]
+        if run(compiler, badBuild[0..6]) == 0 {
+            eprintln("FAIL build accepted bad proof {}: {}", i, badProofs[i])
+            return false
+        }
+        if i >= 4 && i <= 7 && !str.contains(text(), "duplicate key") {
+            eprintln("FAIL duplicate-key fixture {} failed for unexpected reason: [{}]", i, text())
+            return false
+        }
+    }
+    // Reject colliding --proof input with <output>.facts.json and <output>.seal.json.
+    let collideFacts: [7]str = ["build", mode(), "--facts", cat("--proof=", cat(bin, ".facts.json")), "-o", bin, src]
+    if run(compiler, collideFacts[..]) == 0 {
+        eprintln("FAIL build accepted --proof colliding with .facts.json")
+        return false
+    }
+    let collideSeal: [6]str = ["build", mode(), cat("--proof=", cat(bin, ".seal.json")), "-o", bin, src]
+    if run(compiler, collideSeal[..]) == 0 {
+        eprintln("FAIL build accepted --proof colliding with .seal.json")
+        return false
+    }
+    // Reject --proof consuming another flag like --json.
+    let flagConsume: [4]str = ["verify-receipt", "--proof", "--json", bin]
+    if run(compiler, flagConsume[..]) != 2 {
+        eprintln("FAIL verify-receipt --proof --json did not return usage error 2: [{}]", text())
+        return false
+    }
+    // Build a 65-deep nested array inside valid verify JSON cleanly.
+    var deepArr: [256]u8
+    let dHead = "{\"ok\":true,\"count\":0,\"overflow\":false,\"c4401\":0,\"c8003\":0,\"c4301\":0,\"codes\":[],\"contracts\":[],\"d\":"
+    var dp: usize
+    for i in 0..dHead.len {
+        deepArr[dp] = dHead[i]
+        dp += 1
+    }
+    for _k in 0..65 {
+        deepArr[dp] = 91u8
+        dp += 1
+    }
+    for _k in 0..65 {
+        deepArr[dp] = 93u8
+        dp += 1
+    }
+    deepArr[dp] = 125u8
+    dp += 1
+    if !save(badPath, deepArr[0..dp]) {
+        return false
+    }
+    let deepBuild: [6]str = ["build", mode(), cat("--proof=", badPath), "-o", path("bad_app"), src]
+    if run(compiler, deepBuild[..]) == 0 || !str.contains(text(), "nesting depth") {
+        eprintln("FAIL deep nesting not rejected properly: [{}]", text())
+        return false
+    }
+    // Reject symlink passed to --proof= at build time.
+    let linkProof = path("link.proof.json")
+    let lnIn: [3]str = ["-s", proofSrc, linkProof]
+    if run("/bin/ln", lnIn[..]) != 0 {
+        return false
+    }
+    let symBuild: [6]str = ["build", mode(), cat("--proof=", linkProof), "-o", path("sym_app"), src]
+    if run(compiler, symBuild[..]) == 0 {
+        eprintln("FAIL build accepted symlink --proof=")
+        return false
+    }
+    // Unsigned sealed build with LRAT verdict JSON works without --require-signed, rejected with --require-signed.
+    let lratPath = path("lrat.proof.json")
+    if !save(lratPath, b"{\"verdict\":\"VERIFIED UNSAT\",\"ok\":true}\n") {
+        return false
+    }
+    let lratBin = path("lrat_app")
+    let lratBuild: [6]str = ["build", mode(), cat("--proof=", lratPath), "-o", lratBin, src]
+    if run(compiler, lratBuild[..]) != 0 {
+        eprintln("FAIL LRAT proof build: [{}]", text())
+        return false
+    }
+    let vrLrat: [4]str = ["verify-receipt", "--require-proof", "--json", lratBin]
+    if run(compiler, vrLrat[..]) != 0 || !str.contains(text(), "\"proof_verified\":true") {
+        eprintln("FAIL verify-receipt LRAT unsigned: [{}]", text())
+        return false
+    }
+    let vrUnsigned: [5]str = ["verify-receipt", "--require-signed", "--require-proof", "--json", lratBin]
+    if run(compiler, vrUnsigned[..]) == 0 || !str.contains(text(), "\"valid\":false") {
+        eprintln("FAIL unsigned receipt passed --require-signed --require-proof: [{}]", text())
+        return false
+    }
+    // Rebuilding without --proof removes stale .proof.json.
+    let plainSeal: [5]str = ["build", mode(), "-o", lratBin, src]
+    if run(compiler, plainSeal[..]) != 0 || fs.exists(cat(lratBin, ".proof.json")) {
+        eprintln("FAIL stale .proof.json was not removed on rebuild without --proof")
+        return false
+    }
+    let vrNoDigest: [4]str = ["verify-receipt", "--require-proof", "--json", lratBin]
+    if run(compiler, vrNoDigest[..]) == 0 || !str.contains(text(), "\"valid\":false") {
+        eprintln("FAIL receipt without proof_sha256 passed --require-proof: [{}]", text())
+        return false
+    }
+    // --proof without --seal is refused.
+    let noSeal: [5]str = ["build", cat("--proof=", lratPath), "-o", path("noseal_app"), src]
+    if run(compiler, noSeal[..]) != 2 || !str.contains(text(), "--proof needs --seal") {
+        eprintln("FAIL --proof without --seal not refused: [{}]", text())
+        return false
+    }
+    println("PASS proof-carrying receipts (--proof, --require-proof, tamper/spoof/dup/trailing/symlink/unsigned checks)")
+    return true
+}
+
 func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    return probe() && basics() && options() && arm64Seal() && sealV2() && programs() && network() && children() && damage()
+    return probe() && basics() && options() && arm64Seal() && sealV2() && programs() && network() && children() && damage() && proofReceipts()
 }
 
 func strictScheduler() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {

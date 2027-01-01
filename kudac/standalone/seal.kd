@@ -9,6 +9,12 @@ var sealing: bool
 
 var sealSignKey: str
 
+var sealProofPath: str
+
+var sealProofLen: usize
+
+var sealProofShaHex: [64]u8
+
 var seccompOnly: bool
 
 var strictSeal: bool
@@ -759,13 +765,851 @@ func sealSignKeyOption(path: str) -> bool uses /io/stderr:wo {
     return true
 }
 
-func sealReady() -> bool uses /fs:ro, /io/stderr:wo {
+func sealProofOption(path: str) -> bool uses /io/stderr:wo {
+    if path == "" {
+        eprintln("--proof: missing proof file path")
+        return false
+    }
+    if sealProofPath != "" {
+        eprintln("--proof: specify at most one proof file")
+        return false
+    }
+    sealProofPath = path
+    return true
+}
+
+const (
+    SealProofPrefix: str = ",\n  \"proof_sha256\": \""
+    ProofMaxBytes: usize = 4194304
+    ProofJsonMaxDepth: usize = 64
+    ProofJsonMaxKeys: usize = 4096
+    ProofJsonMaxKeyBytes: usize = 131072
+    ProofJsonMaxDecoded: usize = 64
+    ProofFrameObj: u8 = 1
+    ProofFrameArr: u8 = 2
+    ProofStateEmpty: u8 = 0
+    ProofStateNext: u8 = 1
+    ProofStateCommaOrEnd: u8 = 2
+    ProofRoleRoot: u8 = 1
+    ProofRoleCodesArr: u8 = 2
+    ProofRoleLocationsArr: u8 = 3
+    ProofRoleContractsArr: u8 = 4
+    ProofRoleVerifyBlocksArr: u8 = 5
+    ProofRoleStatusObj: u8 = 6
+    ProofRoleOther: u8 = 7
+    ProofKeyNone: u8 = 0
+    ProofKeyOther: u8 = 1
+    ProofKeyOk: u8 = 2
+    ProofKeyVerdict: u8 = 3
+    ProofKeyStatus: u8 = 4
+    ProofKeyOverflow: u8 = 5
+    ProofKeyCount: u8 = 6
+    ProofKeyC4401: u8 = 7
+    ProofKeyC8003: u8 = 8
+    ProofKeyC4301: u8 = 9
+    ProofKeyCodes: u8 = 10
+    ProofKeyLocations: u8 = 11
+    ProofKeyContracts: u8 = 12
+    ProofKeyVerifyBlocks: u8 = 13
+)
+
+struct ProofJsonFrame {
+    kind: u8,
+    state: u8,
+    role: u8,
+    pendingKey: u8,
+    keyBase: usize,
+    bufBase: usize,
+}
+
+var sealProofBytes: [ProofMaxBytes]u8
+
+var proofKeyBuf: [ProofJsonMaxKeyBytes]u8
+
+var proofKeyOff: [ProofJsonMaxKeys]u32
+
+var proofKeyLen: [ProofJsonMaxKeys]u32
+
+var proofFrames: [ProofJsonMaxDepth]ProofJsonFrame
+
+var proofValBuf: [ProofJsonMaxDecoded]u8
+
+func proofJsonIsWs(b: u8) -> bool {
+    return b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+func proofJsonSkipWs(data: []u8, pos: &mut usize) {
+    while *pos < data.len && proofJsonIsWs(data[*pos]) {
+        *pos += 1
+    }
+}
+
+func proofJsonHexVal(b: u8) -> i32 {
+    if b >= ByteZero && b <= ByteNine {
+        return (b - ByteZero) as i32
+    }
+    if b >= ByteLowerA && b <= ByteLowerF {
+        return (b - ByteLowerA + 10u8) as i32
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return (b - 55u8) as i32
+    }
+    return -1
+}
+
+func proofJsonReadU4(data: []u8, at: usize) -> i32 {
+    if at + 4 > data.len {
+        return -1
+    }
+    var val: i32
+    for i in 0..4 {
+        let d = proofJsonHexVal(data[at + i])
+        if d < 0 {
+            return -1
+        }
+        val = (val << 4) | d
+    }
+    return val
+}
+
+func proofJsonEmitByte(b: u8, capture: bool, mut dst: []mut u8, dstStart: usize, dstMax: usize, outLen: &mut usize, tooLong: &mut bool) {
+    if !capture {
+        return
+    }
+    if *outLen >= dstMax || dstStart + *outLen >= dst.len {
+        *tooLong = true
+        return
+    }
+    dst[dstStart + *outLen] = b
+    * outLen += 1
+}
+
+func proofJsonEmitUtf8(cp: u32, capture: bool, mut dst: []mut u8, dstStart: usize, dstMax: usize, outLen: &mut usize, tooLong: &mut bool) {
+    if cp < 0x80u32 {
+        proofJsonEmitByte(cp as u8, capture, dst, dstStart, dstMax, outLen, tooLong)
+    } else if cp < 0x800u32 {
+        proofJsonEmitByte((0xC0u32 | (cp >> 6u32)) as u8, capture, dst, dstStart, dstMax, outLen, tooLong)
+        proofJsonEmitByte((0x80u32 | (cp & 0x3Fu32)) as u8, capture, dst, dstStart, dstMax, outLen, tooLong)
+    } else if cp < 0x10000u32 {
+        proofJsonEmitByte((0xE0u32 | (cp >> 12u32)) as u8, capture, dst, dstStart, dstMax, outLen, tooLong)
+        proofJsonEmitByte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)) as u8, capture, dst, dstStart, dstMax, outLen, tooLong)
+        proofJsonEmitByte((0x80u32 | (cp & 0x3Fu32)) as u8, capture, dst, dstStart, dstMax, outLen, tooLong)
+    } else {
+        proofJsonEmitByte((0xF0u32 | (cp >> 18u32)) as u8, capture, dst, dstStart, dstMax, outLen, tooLong)
+        proofJsonEmitByte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)) as u8, capture, dst, dstStart, dstMax, outLen, tooLong)
+        proofJsonEmitByte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)) as u8, capture, dst, dstStart, dstMax, outLen, tooLong)
+        proofJsonEmitByte((0x80u32 | (cp & 0x3Fu32)) as u8, capture, dst, dstStart, dstMax, outLen, tooLong)
+    }
+}
+
+func proofJsonParseString(data: []u8, pos: &mut usize, capture: bool, mut dst: []mut u8, dstStart: usize, dstMax: usize, outLen: &mut usize, tooLong: &mut bool) -> str {
+    *outLen = 0
+    * tooLong = false
+    guard *pos < data.len && data[*pos] == ByteQuote else {
+        return "expected JSON string in proof artifact"
+    }
+    * pos += 1
+    while *pos < data.len {
+        let b = data[*pos]
+        if b < 0x20u8 {
+            return "unescaped control character in proof JSON string"
+        }
+        if b == ByteQuote {
+            *pos += 1
+            return ""
+        }
+        if b == ByteBackslash {
+            *pos += 1
+            if *pos >= data.len {
+                return "unterminated escape in proof JSON string"
+            }
+            let esc = data[*pos]
+            * pos += 1
+            if esc == ByteQuote || esc == ByteBackslash || esc == ByteSlash {
+                proofJsonEmitByte(esc, capture, dst, dstStart, dstMax, outLen, tooLong)
+            } else if esc == 98u8 {
+                proofJsonEmitByte(8u8, capture, dst, dstStart, dstMax, outLen, tooLong)
+            } else if esc == 102u8 {
+                proofJsonEmitByte(12u8, capture, dst, dstStart, dstMax, outLen, tooLong)
+            } else if esc == 110u8 {
+                proofJsonEmitByte(10u8, capture, dst, dstStart, dstMax, outLen, tooLong)
+            } else if esc == 114u8 {
+                proofJsonEmitByte(13u8, capture, dst, dstStart, dstMax, outLen, tooLong)
+            } else if esc == 116u8 {
+                proofJsonEmitByte(9u8, capture, dst, dstStart, dstMax, outLen, tooLong)
+            } else if esc == 117u8 {
+                let u1 = proofJsonReadU4(data, *pos)
+                if u1 < 0 {
+                    return "invalid \\u escape in proof JSON string"
+                }
+                * pos += 4
+                if u1 >= 0xDC00 && u1 <= 0xDFFF {
+                    return "lone low surrogate in proof JSON string"
+                }
+                var cp: u32 = u1 as u32
+                if u1 >= 0xD800 && u1 <= 0xDBFF {
+                    if *pos + 6 > data.len || data[*pos] != ByteBackslash || data[*pos + 1] != 117u8 {
+                        return "lone high surrogate in proof JSON string"
+                    }
+                    let u2 = proofJsonReadU4(data, *pos + 2)
+                    if u2 < 0xDC00 || u2 > 0xDFFF {
+                        return "invalid low surrogate in proof JSON string"
+                    }
+                    * pos += 6
+                    cp = 0x10000u32 + (((u1 - 0xD800) as u32) << 10u32) + ((u2 - 0xDC00) as u32)
+                }
+                proofJsonEmitUtf8(cp, capture, dst, dstStart, dstMax, outLen, tooLong)
+            } else {
+                return "invalid escape sequence in proof JSON string"
+            }
+        } else if b < 0x80u8 {
+            proofJsonEmitByte(b, capture, dst, dstStart, dstMax, outLen, tooLong)
+            * pos += 1
+        } else if b >= 0xC2u8 && b <= 0xDFu8 {
+            if *pos + 2 > data.len {
+                return "truncated UTF-8 sequence in proof JSON string"
+            }
+            let b1 = data[*pos + 1]
+            if b1 < 0x80u8 || b1 > 0xBFu8 {
+                return "invalid UTF-8 sequence in proof JSON string"
+            }
+            proofJsonEmitByte(b, capture, dst, dstStart, dstMax, outLen, tooLong)
+            proofJsonEmitByte(b1, capture, dst, dstStart, dstMax, outLen, tooLong)
+            * pos += 2
+        } else if b >= 0xE0u8 && b <= 0xEFu8 {
+            if *pos + 3 > data.len {
+                return "truncated UTF-8 sequence in proof JSON string"
+            }
+            let b1 = data[*pos + 1]
+            let b2 = data[*pos + 2]
+            if b2 < 0x80u8 || b2 > 0xBFu8 {
+                return "invalid UTF-8 sequence in proof JSON string"
+            }
+            if b == 0xE0u8 && (b1 < 0xA0u8 || b1 > 0xBFu8) {
+                return "overlong UTF-8 sequence in proof JSON string"
+            } else if b == 0xEDu8 && (b1 < 0x80u8 || b1 > 0x9Fu8) {
+                return "UTF-8 surrogate code point in proof JSON string"
+            } else if b1 < 0x80u8 || b1 > 0xBFu8 {
+                return "invalid UTF-8 sequence in proof JSON string"
+            }
+            proofJsonEmitByte(b, capture, dst, dstStart, dstMax, outLen, tooLong)
+            proofJsonEmitByte(b1, capture, dst, dstStart, dstMax, outLen, tooLong)
+            proofJsonEmitByte(b2, capture, dst, dstStart, dstMax, outLen, tooLong)
+            * pos += 3
+        } else if b >= 0xF0u8 && b <= 0xF4u8 {
+            if *pos + 4 > data.len {
+                return "truncated UTF-8 sequence in proof JSON string"
+            }
+            let b1 = data[*pos + 1]
+            let b2 = data[*pos + 2]
+            let b3 = data[*pos + 3]
+            if b2 < 0x80u8 || b2 > 0xBFu8 || b3 < 0x80u8 || b3 > 0xBFu8 {
+                return "invalid UTF-8 sequence in proof JSON string"
+            }
+            if b == 0xF0u8 && (b1 < 0x90u8 || b1 > 0xBFu8) {
+                return "overlong UTF-8 sequence in proof JSON string"
+            } else if b == 0xF4u8 && (b1 < 0x80u8 || b1 > 0x8Fu8) {
+                return "UTF-8 code point out of range in proof JSON string"
+            } else if b1 < 0x80u8 || b1 > 0xBFu8 {
+                return "invalid UTF-8 sequence in proof JSON string"
+            }
+            proofJsonEmitByte(b, capture, dst, dstStart, dstMax, outLen, tooLong)
+            proofJsonEmitByte(b1, capture, dst, dstStart, dstMax, outLen, tooLong)
+            proofJsonEmitByte(b2, capture, dst, dstStart, dstMax, outLen, tooLong)
+            proofJsonEmitByte(b3, capture, dst, dstStart, dstMax, outLen, tooLong)
+            * pos += 4
+        } else {
+            return "invalid UTF-8 byte in proof JSON string"
+        }
+    }
+    return "unterminated string in proof JSON"
+}
+
+func proofJsonParseNumber(data: []u8, pos: &mut usize, rawStart: &mut usize, rawEnd: &mut usize) -> str {
+    *rawStart = *pos
+    if *pos < data.len && data[*pos] == 45u8 {
+        *pos += 1
+    }
+    guard *pos < data.len else {
+        return "invalid number in proof JSON"
+    }
+    if data[*pos] == ByteZero {
+        *pos += 1
+        if *pos < data.len && data[*pos] >= ByteZero && data[*pos] <= ByteNine {
+            return "leading zero in proof JSON number"
+        }
+    } else if data[*pos] >= 49u8 && data[*pos] <= ByteNine {
+        while *pos < data.len && data[*pos] >= ByteZero && data[*pos] <= ByteNine {
+            *pos += 1
+        }
+    } else {
+        return "invalid number in proof JSON"
+    }
+    if *pos < data.len && data[*pos] == 46u8 {
+        *pos += 1
+        guard *pos < data.len && data[*pos] >= ByteZero && data[*pos] <= ByteNine else {
+            return "invalid fraction in proof JSON number"
+        }
+        while *pos < data.len && data[*pos] >= ByteZero && data[*pos] <= ByteNine {
+            *pos += 1
+        }
+    }
+    if *pos < data.len && (data[*pos] == 101u8 || data[*pos] == 69u8) {
+        *pos += 1
+        if *pos < data.len && (data[*pos] == 43u8 || data[*pos] == 45u8) {
+            *pos += 1
+        }
+        guard *pos < data.len && data[*pos] >= ByteZero && data[*pos] <= ByteNine else {
+            return "invalid exponent in proof JSON number"
+        }
+        while *pos < data.len && data[*pos] >= ByteZero && data[*pos] <= ByteNine {
+            *pos += 1
+        }
+    }
+    * rawEnd = *pos
+    return ""
+}
+
+func proofJsonMatchLit(data: []u8, pos: &mut usize, lit: str) -> bool {
+    if *pos + lit.len > data.len {
+        return false
+    }
+    for i in 0..lit.len {
+        if data[*pos + i] != lit[i] {
+            return false
+        }
+    }
+    * pos += lit.len
+    return true
+}
+
+func proofKeyDup(base: usize, count: usize, start: usize, length: usize) -> bool {
+    for i in base..count {
+        if proofKeyLen[i] as usize != length {
+            continue
+        }
+        let prev = proofKeyOff[i] as usize
+        var eq = true
+        for j in 0..length {
+            if proofKeyBuf[prev + j] != proofKeyBuf[start + j] {
+                eq = false
+                break
+            }
+        }
+        if eq {
+            return true
+        }
+    }
+    return false
+}
+
+func proofKeyTag(role: u8, key: str) -> u8 {
+    if role == ProofRoleRoot {
+        if key == "ok" {
+            return ProofKeyOk
+        }
+        if key == "verdict" {
+            return ProofKeyVerdict
+        }
+        if key == "status" {
+            return ProofKeyStatus
+        }
+        if key == "overflow" {
+            return ProofKeyOverflow
+        }
+        if key == "count" {
+            return ProofKeyCount
+        }
+        if key == "c4401" {
+            return ProofKeyC4401
+        }
+        if key == "c8003" {
+            return ProofKeyC8003
+        }
+        if key == "c4301" {
+            return ProofKeyC4301
+        }
+        if key == "codes" {
+            return ProofKeyCodes
+        }
+        if key == "locations" {
+            return ProofKeyLocations
+        }
+        if key == "contracts" {
+            return ProofKeyContracts
+        }
+        if key == "verify_blocks" {
+            return ProofKeyVerifyBlocks
+        }
+    } else if role == ProofRoleStatusObj {
+        if key == "status" {
+            return ProofKeyStatus
+        }
+    }
+    return ProofKeyOther
+}
+
+func proofJsonValidate(data: []u8) -> str {
+    guard data.len > 0 else {
+        return "empty proof JSON file"
+    }
+    var pos: usize
+    proofJsonSkipWs(data, &mut pos)
+    guard pos < data.len && data[pos] == 123u8 else {
+        return "proof JSON root must be an object"
+    }
+    pos += 1
+    var keyCount: usize
+    var bufUsed: usize
+    var top: usize = 1
+    proofFrames[0] = ProofJsonFrame.{ kind: ProofFrameObj, state: ProofStateEmpty, role: ProofRoleRoot, pendingKey: ProofKeyNone, keyBase: 0, bufBase: 0 }
+    var rootHasOk = false
+    var rootOkVal = false
+    var rootHasVerdict = false
+    var rootVerdictOk = false
+    var rootHasOverflow = false
+    var rootHasCount = false
+    var rootHasC4401 = false
+    var rootHasC8003 = false
+    var rootHasC4301 = false
+    var rootHasCodes = false
+    var rootHasContracts = false
+    var curStatusHas = false
+    var curStatusProved = false
+    while top > 0 {
+        let fi = top - 1
+        proofJsonSkipWs(data, &mut pos)
+        if pos >= data.len {
+            return "unexpected end of proof JSON"
+        }
+        let b = data[pos]
+        if proofFrames[fi].kind == ProofFrameObj {
+            if proofFrames[fi].state == ProofStateEmpty && b == 125u8 {
+                pos += 1
+                let role = proofFrames[fi].role
+                if role == ProofRoleStatusObj && (!curStatusHas || !curStatusProved) {
+                    return "proof JSON block/contract entry missing PROVED status"
+                }
+                keyCount = proofFrames[fi].keyBase
+                bufUsed = proofFrames[fi].bufBase
+                top -= 1
+                if top > 0 {
+                    proofFrames[top - 1].state = ProofStateCommaOrEnd
+                }
+                continue
+            }
+            if proofFrames[fi].state == ProofStateCommaOrEnd {
+                if b == 44u8 {
+                    pos += 1
+                    proofFrames[fi].state = ProofStateNext
+                    continue
+                }
+                if b == 125u8 {
+                    pos += 1
+                    let role = proofFrames[fi].role
+                    if role == ProofRoleStatusObj && (!curStatusHas || !curStatusProved) {
+                        return "proof JSON block/contract entry missing PROVED status"
+                    }
+                    keyCount = proofFrames[fi].keyBase
+                    bufUsed = proofFrames[fi].bufBase
+                    top -= 1
+                    if top > 0 {
+                        proofFrames[top - 1].state = ProofStateCommaOrEnd
+                    }
+                    continue
+                }
+                return "expected ',' or '}' in proof JSON object"
+            }
+            guard b == ByteQuote else {
+                return "expected object key string in proof JSON"
+            }
+            if keyCount >= ProofJsonMaxKeys {
+                return "proof JSON exceeds maximum object key count"
+            }
+            let keyStart = bufUsed
+            var kLen: usize
+            var kTooLong = false
+            let kErr = proofJsonParseString(data, &mut pos, true, proofKeyBuf[..], keyStart, ProofJsonMaxKeyBytes - bufUsed, &mut kLen, &mut kTooLong)
+            if kErr != "" {
+                return kErr
+            }
+            if kTooLong {
+                return "proof JSON object key buffer exceeded"
+            }
+            if proofKeyDup(proofFrames[fi].keyBase, keyCount, keyStart, kLen) {
+                return "duplicate key in proof JSON object"
+            }
+            proofKeyOff[keyCount] = keyStart as u32
+            proofKeyLen[keyCount] = kLen as u32
+            keyCount += 1
+            bufUsed += kLen
+            proofFrames[fi].pendingKey = proofKeyTag(proofFrames[fi].role, proofKeyBuf[keyStart..keyStart + kLen].as_str())
+            proofJsonSkipWs(data, &mut pos)
+            guard pos < data.len && data[pos] == ByteColon else {
+                return "expected ':' after key in proof JSON object"
+            }
+            pos += 1
+            proofJsonSkipWs(data, &mut pos)
+            guard pos < data.len else {
+                return "unexpected end of proof JSON value"
+            }
+        } else {
+            if proofFrames[fi].state == ProofStateEmpty && b == ByteRBracket {
+                pos += 1
+                top -= 1
+                if top > 0 {
+                    proofFrames[top - 1].state = ProofStateCommaOrEnd
+                }
+                continue
+            }
+            if proofFrames[fi].state == ProofStateCommaOrEnd {
+                if b == 44u8 {
+                    pos += 1
+                    proofFrames[fi].state = ProofStateNext
+                    continue
+                }
+                if b == ByteRBracket {
+                    pos += 1
+                    top -= 1
+                    if top > 0 {
+                        proofFrames[top - 1].state = ProofStateCommaOrEnd
+                    }
+                    continue
+                }
+                return "expected ',' or ']' in proof JSON array"
+            }
+            if proofFrames[fi].role == ProofRoleCodesArr {
+                return "proof JSON codes array must be empty"
+            }
+            if proofFrames[fi].role == ProofRoleLocationsArr {
+                return "proof JSON locations array must be empty"
+            }
+        }
+        // Parse value at current pos.
+        let pRole = proofFrames[fi].role
+        let pKey = if proofFrames[fi].kind == ProofFrameObj {
+            proofFrames[fi].pendingKey
+        } else {
+            ProofKeyNone
+        }
+        let vb = data[pos]
+        if pRole == ProofRoleContractsArr || pRole == ProofRoleVerifyBlocksArr {
+            guard vb == 123u8 else {
+                return "proof JSON block/contract entry must be an object"
+            }
+        }
+        if pRole == ProofRoleRoot {
+            if pKey == ProofKeyOk {
+                guard vb == 116u8 && proofJsonMatchLit(data, &mut pos, "true") else {
+                    return "proof JSON verdict is not ok=true"
+                }
+                rootHasOk = true
+                rootOkVal = true
+                proofFrames[fi].state = ProofStateCommaOrEnd
+                continue
+            }
+            if pKey == ProofKeyOverflow {
+                guard vb == 102u8 && proofJsonMatchLit(data, &mut pos, "false") else {
+                    return "proof JSON reports overflow"
+                }
+                rootHasOverflow = true
+                proofFrames[fi].state = ProofStateCommaOrEnd
+                continue
+            }
+            if pKey == ProofKeyCount || pKey == ProofKeyC4401 || pKey == ProofKeyC8003 || pKey == ProofKeyC4301 {
+                var rs: usize
+                var re: usize
+                let nErr = proofJsonParseNumber(data, &mut pos, &mut rs, &mut re)
+                if nErr != "" {
+                    return nErr
+                }
+                guard re - rs == 1 && data[rs] == ByteZero else {
+                    return "proof JSON reports non-zero error/finding count"
+                }
+                if pKey == ProofKeyCount {
+                    rootHasCount = true
+                } else if pKey == ProofKeyC4401 {
+                    rootHasC4401 = true
+                } else if pKey == ProofKeyC8003 {
+                    rootHasC8003 = true
+                } else if pKey == ProofKeyC4301 {
+                    rootHasC4301 = true
+                }
+                proofFrames[fi].state = ProofStateCommaOrEnd
+                continue
+            }
+            if pKey == ProofKeyCodes || pKey == ProofKeyLocations || pKey == ProofKeyContracts || pKey == ProofKeyVerifyBlocks {
+                guard vb == 91u8 else {
+                    return "proof JSON array field must be an array"
+                }
+                guard top < ProofJsonMaxDepth else {
+                    return "proof JSON nesting depth limit exceeded"
+                }
+                pos += 1
+                var arrRole = ProofRoleOther
+                if pKey == ProofKeyCodes {
+                    rootHasCodes = true
+                    arrRole = ProofRoleCodesArr
+                } else if pKey == ProofKeyLocations {
+                    arrRole = ProofRoleLocationsArr
+                } else if pKey == ProofKeyContracts {
+                    rootHasContracts = true
+                    arrRole = ProofRoleContractsArr
+                } else if pKey == ProofKeyVerifyBlocks {
+                    arrRole = ProofRoleVerifyBlocksArr
+                }
+                proofFrames[top] = ProofJsonFrame.{ kind: ProofFrameArr, state: ProofStateEmpty, role: arrRole, pendingKey: ProofKeyNone, keyBase: keyCount, bufBase: bufUsed }
+                top += 1
+                continue
+            }
+            if pKey == ProofKeyVerdict {
+                var vLen: usize
+                var vTooLong = false
+                let sErr = proofJsonParseString(data, &mut pos, true, proofValBuf[..], 0, ProofJsonMaxDecoded, &mut vLen, &mut vTooLong)
+                if sErr != "" {
+                    return sErr
+                }
+                let vs = if vTooLong {
+                    ""
+                } else {
+                    proofValBuf[0..vLen].as_str()
+                }
+                guard vs == "VERIFIED" || vs == "VERIFIED UNSAT" else {
+                    return "proof JSON verdict is not VERIFIED"
+                }
+                rootHasVerdict = true
+                rootVerdictOk = true
+                proofFrames[fi].state = ProofStateCommaOrEnd
+                continue
+            }
+            if pKey == ProofKeyStatus {
+                var vLen: usize
+                var vTooLong = false
+                let sErr = proofJsonParseString(data, &mut pos, true, proofValBuf[..], 0, ProofJsonMaxDecoded, &mut vLen, &mut vTooLong)
+                if sErr != "" {
+                    return sErr
+                }
+                let vs = if vTooLong {
+                    ""
+                } else {
+                    proofValBuf[0..vLen].as_str()
+                }
+                guard vs == "PROVED" || vs == "VERIFIED" || vs == "VERIFIED UNSAT" else {
+                    return "proof JSON status is not passing"
+                }
+                proofFrames[fi].state = ProofStateCommaOrEnd
+                continue
+            }
+        }
+        if pRole == ProofRoleStatusObj && pKey == ProofKeyStatus {
+            var vLen: usize
+            var vTooLong = false
+            let sErr = proofJsonParseString(data, &mut pos, true, proofValBuf[..], 0, ProofJsonMaxDecoded, &mut vLen, &mut vTooLong)
+            if sErr != "" {
+                return sErr
+            }
+            let vs = if vTooLong {
+                ""
+            } else {
+                proofValBuf[0..vLen].as_str()
+            }
+            guard vs == "PROVED" else {
+                return "proof JSON block/contract status is not PROVED"
+            }
+            curStatusHas = true
+            curStatusProved = true
+            proofFrames[fi].state = ProofStateCommaOrEnd
+            continue
+        }
+        // Generic JSON value.
+        if vb == 123u8 {
+            guard top < ProofJsonMaxDepth else {
+                return "proof JSON nesting depth limit exceeded"
+            }
+            pos += 1
+            var childRole = ProofRoleOther
+            if pRole == ProofRoleContractsArr || pRole == ProofRoleVerifyBlocksArr {
+                childRole = ProofRoleStatusObj
+                curStatusHas = false
+                curStatusProved = false
+            }
+            proofFrames[top] = ProofJsonFrame.{ kind: ProofFrameObj, state: ProofStateEmpty, role: childRole, pendingKey: ProofKeyNone, keyBase: keyCount, bufBase: bufUsed }
+            top += 1
+        } else if vb == 91u8 {
+            guard top < ProofJsonMaxDepth else {
+                return "proof JSON nesting depth limit exceeded"
+            }
+            pos += 1
+            proofFrames[top] = ProofJsonFrame.{ kind: ProofFrameArr, state: ProofStateEmpty, role: ProofRoleOther, pendingKey: ProofKeyNone, keyBase: keyCount, bufBase: bufUsed }
+            top += 1
+        } else if vb == ByteQuote {
+            var dLen: usize
+            var dTooLong = false
+            let sErr = proofJsonParseString(data, &mut pos, false, proofValBuf[..], 0, 0, &mut dLen, &mut dTooLong)
+            if sErr != "" {
+                return sErr
+            }
+            proofFrames[fi].state = ProofStateCommaOrEnd
+        } else if vb == 116u8 {
+            guard proofJsonMatchLit(data, &mut pos, "true") else {
+                return "invalid literal in proof JSON"
+            }
+            proofFrames[fi].state = ProofStateCommaOrEnd
+        } else if vb == 102u8 {
+            guard proofJsonMatchLit(data, &mut pos, "false") else {
+                return "invalid literal in proof JSON"
+            }
+            proofFrames[fi].state = ProofStateCommaOrEnd
+        } else if vb == 110u8 {
+            guard proofJsonMatchLit(data, &mut pos, "null") else {
+                return "invalid literal in proof JSON"
+            }
+            proofFrames[fi].state = ProofStateCommaOrEnd
+        } else if vb == 45u8 || (vb >= ByteZero && vb <= ByteNine) {
+            var rs: usize
+            var re: usize
+            let nErr = proofJsonParseNumber(data, &mut pos, &mut rs, &mut re)
+            if nErr != "" {
+                return nErr
+            }
+            proofFrames[fi].state = ProofStateCommaOrEnd
+        } else {
+            return "unexpected byte in proof JSON"
+        }
+    }
+    proofJsonSkipWs(data, &mut pos)
+    guard pos == data.len else {
+        return "trailing bytes after proof JSON object"
+    }
+    if rootHasVerdict {
+        guard rootVerdictOk else {
+            return "proof JSON verdict is not VERIFIED"
+        }
+        return ""
+    }
+    guard rootHasOk && rootOkVal && rootHasCount && rootHasOverflow && rootHasC4401 && rootHasC8003 && rootHasC4301 && rootHasCodes && rootHasContracts else {
+        return "proof JSON missing required kuda verify or LRAT verdict fields"
+    }
+    return ""
+}
+
+func proofHexEqual(a: []u8, b: str) -> bool {
+    guard a.len == 64 && b.len == 64 else {
+        return false
+    }
+    var diff: u8
+    for i in 0..64 {
+        diff |= a[i] ^ b[i]
+    }
+    return diff == 0u8
+}
+
+// Open a proof artifact strictly: regular non-symlink file, stable (dev, ino)
+// identity across open, bounded size, and exact EOF. Returns "" on success.
+func readProofFileStrict(path: str, lenOut: &mut usize) -> str uses /fs:rw {
+    *lenOut = 0
+    let kind = fs.lkind(path)
+    guard kind.err == 0 && kind.val == Regular else {
+        return "proof file missing, unreadable, or not a regular file (symlinks refused)"
+    }
+    let opened = fs.open_ro(path)
+    guard opened.err == 0 else {
+        return "cannot open proof file"
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    let held = join("/proc/self/fd/", numberText(fd as usize), "")
+    var fdId: [2]usize
+    guard fs.identity(held, fdId) == Regular else {
+        return "proof file descriptor is not a regular file"
+    }
+    let after = fs.lkind(path)
+    var pathId: [2]usize
+    guard after.err == 0 && after.val == Regular && fs.identity(path, pathId) == Regular && pathId[0] == fdId[0] && pathId[1] == fdId[1] else {
+        return "proof file changed while opening"
+    }
+    let size = fs.fsize(fd)
+    guard size.err == 0 && size.val > 0 else {
+        return "proof file is empty or unreadable"
+    }
+    if size.val > ProofMaxBytes {
+        return "proof file exceeds 4 MiB limit"
+    }
+    let n = size.val as usize
+    guard readAt(fd, 0, sealProofBytes[..n]) else {
+        return "cannot read full proof file"
+    }
+    var extra: [1]u8
+    let end = fs.pread(fd, size.val, extra)
+    guard end.err == 0 && end.val == 0 else {
+        return "proof file changed size while reading"
+    }
+    * lenOut = n
+    return ""
+}
+
+func loadAndValidateProofFile(path: str, lenOut: &mut usize, mut hexOut: []mut u8) -> bool uses /fs:rw, /io/stderr:wo {
+    let rErr = readProofFileStrict(path, lenOut)
+    if rErr != "" {
+        eprintln("--proof: {}: {}", path, rErr)
+        return false
+    }
+    let vErr = proofJsonValidate(sealProofBytes[..* lenOut])
+    if vErr != "" {
+        eprintln("--proof: {}: {}", path, vErr)
+        return false
+    }
+    if !hashDataHex(sealProofBytes[..* lenOut], hexOut) {
+        eprintln("--proof: {}: cannot compute SHA-256", path)
+        return false
+    }
+    return true
+}
+
+func proofOutputReady(path: str) -> bool uses /fs:rw, /io/stderr:wo {
+    let found = fs.lkind(path)
+    guard found.err == 0 else {
+        eprintln("kuda: cannot inspect {} (error {})", path, found.err)
+        return false
+    }
+    guard found.val == 0 || found.val == Regular else {
+        eprintln("kuda: cannot write {}: it is not a regular file", path)
+        return false
+    }
+    return true
+}
+
+func stageProofTemp(proofPath: str, data: []u8) -> str uses /fs:rw, /io/stderr:wo {
+    let head = join(parent(proofPath), "/.kuda-proof-", numberText(os.pid()))
+    var name = head
+    var n: usize
+    var out = fs.create_new(name, data, PaperMode)
+    while out.err == 17 && n < 100 {
+        n += 1
+        name = join(head, "-", numberText(n))
+        out = fs.create_new(name, data, PaperMode)
+    }
+    if out.err != 0 || out.val != data.len {
+        if out.err != 17 {
+            fs.unlink(name)
+        }
+        eprintln("cannot create {} (error {})", proofPath, out.err)
+        return ""
+    }
+    return name
+}
+
+func sealReady() -> bool uses /fs:rw, /io/stderr:wo {
     if (tightened || explicitSealPaths) && !sealing {
         eprintln("--seal-deny, --seal-ro and --seal-rw need --seal")
         return false
     }
     if sealSignKey != "" && !sealing {
         eprintln("--sign-key needs --seal or --seal=strict")
+        return false
+    }
+    if sealProofPath != "" && !sealing {
+        eprintln("--proof needs --seal or --seal=strict")
         return false
     }
     if seccompOnly && explicitSealPaths {
@@ -779,6 +1623,9 @@ func sealReady() -> bool uses /fs:ro, /io/stderr:wo {
         return false
     }
     if sealSignKey != "" && !mod_load_keyfile(sealSignKey) {
+        return false
+    }
+    if sealProofPath != "" && !loadAndValidateProofFile(sealProofPath, &mut sealProofLen, sealProofShaHex[..]) {
         return false
     }
     return true
@@ -1564,6 +2411,11 @@ func sealText() -> []u8 {
         appendText(",\n  \"tape\": \"built with --tape: system_calls includes recorder_calls, which the recorder makes itself\",\n  \"recorder_calls\": [")
         appendCalls(own[0..own.len])
         appendText("]")
+    }
+    if sealProofPath != "" {
+        appendText(SealProofPrefix)
+        appendText(sealProofShaHex[..].as_str())
+        appendByte(ByteQuote)
     }
     if facting {
         appendSealFacts(written - start)

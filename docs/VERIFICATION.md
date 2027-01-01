@@ -290,14 +290,19 @@ The [LRAT example](../examples/lrat/README.md) checks a certificate from a SAT s
 
 In `examples/lrat`, failed steps roll back partial state before returning: `insert` (`examples/lrat/check.kd`) decrements `occurrences` and returns already-attached literal blocks and the clause slot when the block pool runs out, and `readClause` (`examples/lrat/main.kd`) restores `cursor` and `depth` when it rejects a duplicate or tautological literal.
 
-## Signed builds, facts, and receipts
+## Signed builds, facts, proofs, and receipts
 
-Build with `--seal=strict --facts --sign-key=release.key` to embed an ML-DSA-65 signed `.kuda.seal` receipt bound to the SHA-256 digest of `<binary>.facts.json`. Then check both the signature and the report with:
+Generate a proof verdict JSON with `kuda verify --json` (or an LRAT verdict JSON with top-level `"verdict": "VERIFIED"` / `"VERIFIED UNSAT"`), then bind it together with the facts report into an ML-DSA-65 signed `.kuda.seal` receipt:
 
 ```sh
-kuda verify-receipt --require-signed --pubkey "$TRUSTED_PUBLIC_KEY" --require-facts ./app
+kuda verify --json ./app.kd > app.verify.json
+kuda build --seal=strict --facts --proof=app.verify.json --sign-key=release.key -o ./app ./app.kd
+kuda verify-receipt --require-signed --pubkey "$TRUSTED_PUBLIC_KEY" --require-facts --require-proof ./app
 ```
 
+Pass `--proof <path>` to `kuda verify-receipt` to check an artifact stored outside `<binary>.proof.json`, and `--json` for machine-readable output (`proof_sha256`, `proof_verified`).
+
+- **Proof binding and strict verdict validation.** `--proof=<path>` reads the regular non-symlink proof file on Linux (4 MiB limit, `/proc/self/fd` `(dev, ino)` anti-swap check across open — same host procfs requirement as `--require-facts`), parses it with a strict RFC 8259 JSON parser (rejecting duplicate keys including escape-decoded duplicates, trailing bytes, invalid UTF-8/escapes, and excessive nesting), and requires a passing verdict: either a complete `kuda verify --json` object (`"ok": true`, `"count": 0`, `"overflow": false`, `"c4401": 0`, `"c8003": 0`, `"c4301": 0`, `"codes": []`, `"contracts": []` or objects strictly `"PROVED"`, optional empty `"locations"`, and optional `"verify_blocks"` entries strictly `"PROVED"` — so `kuda lint --json` reports are rejected), or an explicit LRAT verdict object (`"verdict": "VERIFIED"` or `"VERIFIED UNSAT"`, with `"ok": true` if present). It embeds `"proof_sha256":"<64-hex>"` in `.kuda.seal` before ML-DSA-65 signing and writes `<output>.proof.json` atomically beside the executable. Reusing an existing `<output>.proof.json` as `--proof` input is supported (it is read and validated before atomic replacement), while colliding with `<output>`, `<output>.seal.json`, or `<output>.facts.json` is refused. Package builds (`kuda build -o <output> ...`) remove any stale `<output>.proof.json` when rebuilt without `--proof`. Note: `proof_verified` establishes that the supplied verdict artifact matches the receipt digest and passes the verdict checks; it does not independently prove that the verdict was generated from the executable's source.
 - **Facts binding and anti-swap check.** `--require-facts` opens `<binary>.facts.json` beside the executable, confirms that `/proc/self/fd/<fd>` matches the re-checked path's `(dev, ino)` identity (refusing symlinks and race swaps), checks every byte against the embedded digest, and prints an explicit stderr diagnostic when the file exceeds the 16 MiB (`16777216`-byte) limit.
 - **MIR fallback provenance.** For any function where `mir` is `false`, `--facts` emits `mir_fallback` naming the reason (`direct_flag`, `direct_vector`, `"a stack limit or an assertion of the program"`, or the MIR refusal/halt reason with ASCII control bytes replaced by spaces).
 - **Post-emit MIR audit.** After emitting each MIR function, the internal `mirAuditEmit` pass (`kudac/standalone/mir_verify.kd`) runs automatically to verify function-index validity and reachable block PC bounds inside `[startPC, endPC]`. (This check is always on; there is no separate CLI flag.)
@@ -307,7 +312,7 @@ kuda verify-receipt --require-signed --pubkey "$TRUSTED_PUBLIC_KEY" --require-fa
 | --- | --- |
 | Does an invariant inside a `verify` block hold for all inputs in the supported fragment? | **Proved** (`PROVED` / `COUNTEREXAMPLE` / `UNPROVEN`; `UNPROVEN` exits `1`) |
 | Do `@requires`/`@ensures` on top-level non-generic integer/`bool` functions hold within the decidable fragment? | **Statically verified by `kuda verify`** (`PROVED` / `COUNTEREXAMPLE` / `UNPROVEN`; `COUNTEREXAMPLE` exits `1`, `UNPROVEN` exits `0`) |
-| Do types, error handling, transitive `KD4202` capabilities, `@constant_time` static/machine-code rules, `mirAuditEmit` bounds, and seal/facts digests match? | **Checked** |
+| Do types, error handling, transitive `KD4202` capabilities, `@constant_time` static/machine-code rules, `mirAuditEmit` bounds, and seal/facts/proof digests match? | **Checked** |
 | Do `@requires`/`@ensures` outside the decidable fragment (division, loops, `match`, refs, generics, `impl` methods, runtime calls), `@constant_time` wall-clock timing, or arbitrary code outside `verify` blocks hold? | **Unchecked** |
 
 For numerical proofs in Kuda itself, [`stdlib/sci_interval.kd`](../stdlib/sci_interval.kd) provides outward-rounded IEEE-754 interval enclosures (`Interval64` and `Interval32`) built from bit-exact `NextUp`/`NextDown` steps and error-free transformations (`TwoSum64`, `TwoProd64`). Directed rounding runs purely on IEEE-754 bit patterns without mutating CPU rounding-mode state, so enclosures are identical across `amd64`, `arm64`, and `wasm32`.
