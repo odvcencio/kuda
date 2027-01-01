@@ -53,6 +53,8 @@ var mirParActiveWorkers: usize
 
 var mirParActiveWaveId: u64
 
+var mirParActiveWaveNfunc: usize
+
 var mirParMaps: [MirParMaxWorkers][]mut u8
 
 var mirParMapValid: [MirParMaxWorkers]bool
@@ -250,10 +252,13 @@ func mirParModeAllowed() -> bool {
     if !mirOn || mirOff || wholeLibrary || factsOnly || dryBuild || dynamicELF {
         return false
     }
-    if arm64 || darwin || windows || ios {
+    // Windows has no MIR emitter yet (mirRefuses); iOS stays fail-closed.
+    if windows || ios {
         return false
     }
-    if os.arm64() || os.darwin() || os.windows() {
+    // Fork/memfd IPC is verified on Linux hosts (amd64 and arm64).
+    // Darwin host fork/shm remains fail-closed until verified on macOS hardware.
+    if os.darwin() || os.windows() {
         return false
     }
     if sealing || taping || pprofing || counting || testing || facting || mirParDiffOpt {
@@ -355,7 +360,7 @@ func mirParFnEligible(f: usize) -> bool {
     return mirRefuses(f) == ""
 }
 
-func mirParKeyFor(f: usize, waveId: u64, mut outKey: []mut u8) {
+func mirParKeyFor(f: usize, waveId: u64, waveNfunc: usize, mut outKey: []mut u8) {
     outKey[0] = 75u8 // 'K'
     outKey[1] = 68u8 // 'D'
     outKey[2] = 80u8 // 'P'
@@ -366,7 +371,7 @@ func mirParKeyFor(f: usize, waveId: u64, mut outKey: []mut u8) {
     outKey[7] = 0u8
     fnPutU64(outKey, 8, waveId)
     fnPutU64(outKey, 16, f as u64)
-    fnPutU64(outKey, 24, nfunc as u64)
+    fnPutU64(outKey, 24, waveNfunc as u64)
 }
 
 func mirParAcceptCaptured(f: usize, from: Mark) uses /io/stderr:wo, /io/stdout:wo {
@@ -400,7 +405,45 @@ func mirParWriteRecord(mut dst: []mut u8, writePos: usize, f: usize, status: u8,
     return writePos + MirParRecHdrBytes + blob.len
 }
 
-func mirParRestoreAfterWorkerFn(f: usize, waveFrom: Mark, waveNfunc: usize, waveClosures: usize, waveCaptures: usize, waveScopedCalls: usize, waveRights: usize, savedFn: Routine, savedFact: Fact, savedReach: usize, savedWaits: usize, savedSF: usize, savedOF: usize, savedSM: usize, savedSS: usize, savedSE: usize, savedMirDone: bool, savedMirWhy: str, savedMirFallback: str, savedValued: bool, savedIndirect: bool, savedDynStack: usize, savedNeeded: []usize) -> bool uses /io/stderr:wo, /io/stdout:wo {
+func mirParRollbackTexts(startTextCount: usize, startLibraryText: usize) {
+    if textCount == startTextCount && libraryText == startLibraryText {
+        return
+    }
+    for id in startTextCount + 1..textCount + 1 {
+        texts[id] = Text.{  }
+    }
+    textCount = startTextCount
+    libraryText = startLibraryText
+    for h in 0..textBuckets.len {
+        textBuckets[h] = 0
+    }
+    for id in 1..startTextCount + 1 {
+        if id == startLibraryText {
+            continue
+        }
+        let data = texts[id].data.bytes()
+        var h = data.len
+        for c in data {
+            h = h * 131 + (c as usize)
+        }
+        h &= 8191
+        texts[id].next = textBuckets[h]
+        textBuckets[h] = id
+    }
+}
+
+func mirParRollbackImports(startImportCount: usize) {
+    if importCount == startImportCount {
+        return
+    }
+    for i in startImportCount..importCount {
+        importName[i] = ""
+        importLib[i] = 0
+    }
+    importCount = startImportCount
+}
+
+func mirParRestoreAfterWorkerFn(f: usize, waveFrom: Mark, waveNfunc: usize, waveClosures: usize, waveCaptures: usize, waveScopedCalls: usize, waveRights: usize, waveTextCount: usize, waveLibraryText: usize, waveImportCount: usize, savedFn: Routine, savedFact: Fact, savedReach: usize, savedWaits: usize, savedSF: usize, savedOF: usize, savedSM: usize, savedSS: usize, savedSE: usize, savedMirDone: bool, savedMirWhy: str, savedMirFallback: str, savedValued: bool, savedIndirect: bool, savedDynStack: usize, savedNeeded: []usize) -> bool uses /io/stderr:wo, /io/stdout:wo {
     let mutFatal = rightCount != waveRights || mirParCalledUndoOverflow
     var u = mirParCalledUndoLen
     while u > 0 {
@@ -440,6 +483,12 @@ func mirParRestoreAfterWorkerFn(f: usize, waveFrom: Mark, waveNfunc: usize, wave
     closureCount = waveClosures
     captureCount = waveCaptures
     scopedCallCount = waveScopedCalls
+    if arm64 {
+        mirParRollbackTexts(waveTextCount, waveLibraryText)
+    }
+    if darwin {
+        mirParRollbackImports(waveImportCount)
+    }
     rewindState(waveFrom)
     funcs[f] = savedFn
     facts[f] = savedFact
@@ -483,6 +532,9 @@ func mirParWorkerRun(w: usize, W: usize, candCount: usize, waveId: u64, useRealK
     let waveScopedCalls = scopedCallCount
     let waveRights = rightCount
     let waveBss = bss
+    let waveTextCount = textCount
+    let waveLibraryText = libraryText
+    let waveImportCount = importCount
     var writePos = MirParStreamHdrBytes
     for idx in 0..candCount {
         if mirParCandCacheHit[idx] {
@@ -503,7 +555,7 @@ func mirParWorkerRun(w: usize, W: usize, candCount: usize, waveId: u64, useRealK
                 fnCacheCurKey[k] = mirParCandKey[kbase + k]
             }
         } else {
-            mirParKeyFor(f, waveId, fnCacheCurKey[..])
+            mirParKeyFor(f, waveId, waveNfunc, fnCacheCurKey[..])
         }
         let savedFn = funcs[f]
         let savedFact = facts[f]
@@ -532,6 +584,8 @@ func mirParWorkerRun(w: usize, W: usize, candCount: usize, waveId: u64, useRealK
         fnCacheSavedBss = waveBss
         fnCacheSavedScopedCalls = waveScopedCalls
         fnCacheSavedRights = waveRights
+        fnCacheSavedTextCount = waveTextCount
+        fnCacheSavedImportCount = waveImportCount
         fnCacheTrackCalled = true
         fnCacheCalledCount = 0
         fnCacheCalledOverflow = false
@@ -555,7 +609,7 @@ func mirParWorkerRun(w: usize, W: usize, candCount: usize, waveId: u64, useRealK
         } else {
             writePos = mirParWriteRecord(outBuf, writePos, f, MirParStatusFallback, b"")
         }
-        let canContinue = mirParRestoreAfterWorkerFn(f, waveFrom, waveNfunc, waveClosures, waveCaptures, waveScopedCalls, waveRights, savedFn, savedFact, savedReach, savedWaits, savedSF, savedOF, savedSM, savedSS, savedSE, savedMirDone, savedMirWhy, savedMirFallback, savedValued, savedIndirect, savedDynStack, savedNeeded[..])
+        let canContinue = mirParRestoreAfterWorkerFn(f, waveFrom, waveNfunc, waveClosures, waveCaptures, waveScopedCalls, waveRights, waveTextCount, waveLibraryText, waveImportCount, savedFn, savedFact, savedReach, savedWaits, savedSF, savedOF, savedSM, savedSS, savedSE, savedMirDone, savedMirWhy, savedMirFallback, savedValued, savedIndirect, savedDynStack, savedNeeded[..])
         if !canContinue {
             break
         }
@@ -565,7 +619,7 @@ func mirParWorkerRun(w: usize, W: usize, candCount: usize, waveId: u64, useRealK
     os.exit(0)
 }
 
-func mirParValidateWorkerStream(w: usize, W: usize, waveId: u64, useRealKey: bool, data: []u8) {
+func mirParValidateWorkerStream(w: usize, W: usize, waveId: u64, waveEnd: usize, useRealKey: bool, data: []u8) {
     if data.len < MirParStreamHdrBytes {
         return
     }
@@ -623,7 +677,7 @@ func mirParValidateWorkerStream(w: usize, W: usize, waveId: u64, useRealKey: boo
                     expectedKey[k] = mirParCandKey[kbase + k]
                 }
             } else {
-                mirParKeyFor(fnIdx, waveId, expectedKey[..])
+                mirParKeyFor(fnIdx, waveId, waveEnd, expectedKey[..])
             }
             mirParAllowAbsTok = true
             let valid = fnBlobValidate(data[posAt..posAt + blobLen], expectedKey[..])
@@ -663,6 +717,9 @@ func mirParDiscover(startMark: Mark) -> bool uses /io/stderr:wo, /io/stdout:wo {
     let startGradNameEnd = gradNameEnd
     let startTokCount = count
     let startNdecl = ndecl
+    let startTextCount = textCount
+    let startLibraryText = libraryText
+    let startImportCount = importCount
     for i in 1..startNfunc + 1 {
         mirParStartCalled[i] = called[i]
         mirParDiscovered[i] = called[i]
@@ -708,6 +765,21 @@ func mirParDiscover(startMark: Mark) -> bool uses /io/stderr:wo, /io/stdout:wo {
                         mirParDiscoveredBad[f] = true
                     }
                     rewindState(startMark)
+                } else if arm64 && d != 0 {
+                    // Bodyless ARM64/Darwin runtime entries (e.g. `sys`) call helper
+                    // routines (`armLinux`, `armFiles`, `darwinCall`); discover them
+                    // here so `nfunc` and reachability stay identical to serial emission.
+                    stubFn = f
+                    resetPlan()
+                    farJumps = false
+                    tooFar = false
+                    probed = false
+                    mirStamp += 1
+                    suppressEmit = true
+                    emitFunction(f)
+                    suppressEmit = false
+                    mirParDiscoveredBad[f] = true
+                    rewindState(startMark)
                 }
                 funcs[f].offset = 1
                 changed = true
@@ -729,11 +801,19 @@ func mirParDiscover(startMark: Mark) -> bool uses /io/stderr:wo, /io/stdout:wo {
     rewindState(startMark)
     forgetStubs(startMark.pc)
     scopedCallCount = startScoped
+    if darwin {
+        // Always restore Darwin libSystem import slots so LC_DYLD_CHAINED_FIXUPS
+        // slot order matches serial emission bit-for-bit.
+        mirParRollbackImports(startImportCount)
+    }
     // Fail closed to exact serial emission when closures or @grad routines are present,
     // or when the rights table grew while .kfc caching is active.
     // Roll back newly instantiated functions & closures completely so serial probing
     // and gradient/math instantiation order match --jobs=1 bit-for-bit.
     if sawClosure || sawGrad || (fnCacheActive && rightCount != startRights) {
+        if arm64 {
+            mirParRollbackTexts(startTextCount, startLibraryText)
+        }
         if totalFuncs > startNfunc {
             trimInstances(startNfunc)
             forgetClosuresOf(startNfunc)
@@ -1019,11 +1099,12 @@ func mirParPrewarm() uses /fs:ro, /proc:exec, /proc/fork:ctl, /clock:ro, /io/std
     mirParWorkersUsed = W
     mirParActiveWorkers = W
     mirParActiveWaveId = waveId
+    mirParActiveWaveNfunc = waveEnd
     mirParUseRealKey = useRealKey
     mirParDispatched = missCount
     for w in 0..W {
         if workerOk[w] {
-            mirParValidateWorkerStream(w, W, waveId, useRealKey, mirParMaps[w])
+            mirParValidateWorkerStream(w, W, waveId, waveEnd, useRealKey, mirParMaps[w])
         }
     }
     mirParActive = true
@@ -1064,7 +1145,7 @@ func mirParTrySplice(f: usize) -> bool uses /io/stderr:wo, /io/stdout:wo {
                 expectedKey[k] = mirParCandKey[kbase + k]
             }
         } else {
-            mirParKeyFor(f, mirParActiveWaveId, expectedKey[..])
+            mirParKeyFor(f, mirParActiveWaveId, mirParActiveWaveNfunc, expectedKey[..])
         }
         stubFn = f
         mirParAllowAbsTok = true

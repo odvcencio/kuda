@@ -264,6 +264,33 @@ func writeLargeProgram(rel: str, editFn: usize, editDelta: u64, leafMul: u64, st
     saveBytes(rel, srcBuf[0..p])
 }
 
+func countKfcFiles(cacheRel: str) -> usize uses /fs:ro {
+    let dir = path(cat(cacheRel, "/fn-v1"))
+    var list: [65536]u8
+    let r = fs.list(dir, list[..])
+    if r.err != 0 {
+        return 0
+    }
+    var n: usize
+    var p: usize
+    while p + 19 < r.val {
+        let width = (list[p + 16] as usize) + (list[p + 17] as usize) * 256
+        if width < 20 || width > r.val - p {
+            break
+        }
+        var end = p + 19
+        while end < p + width && list[end] != 0u8 {
+            end += 1
+        }
+        let name = list[p + 19..end].as_str()
+        p += width
+        if name.ends_with(".kfc") && !name.starts_with(".") {
+            n += 1
+        }
+    }
+    return n
+}
+
 func findKfcPath(cacheRel: str) -> str uses /fs:ro {
     let dir = path(cat(cacheRel, "/fn-v1"))
     var list: [65536]u8
@@ -534,6 +561,69 @@ func main() -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr
     let rcCap2 = kudaBuild("cache", "app_cap2", "proj/main.kd", timeArgs[..])
     let cap2Log = runText()
     report("8192 unique-entry cap enforced on rewrite", rcCap == 0 && rcCap2 == 0 && capEntries == 8192u32 && parseU64After(cap2Log, "hits=") > 0u64, cap2Log)
+    // 14. Multi-OS .kfc per-function cache parity & cross-target isolation
+    let targets: [4]str = ["linux/amd64", "linux/arm64", "darwin/arm64", "windows/amd64"]
+    var amdKfcPath = ""
+    mkdir("cache_multi")
+    for ti in 0..4 {
+        let plat = targets[ti]
+        let platFlag = cat("--platform=", plat)
+        let platArgs: [2]str = [platFlag, "--time"]
+        let platNoCache: [2]str = [platFlag, "--no-cache"]
+        let tag = u64Text(ti as u64)
+        // Cold build into shared cache_multi directory
+        writeLargeProgram("proj/main.kd", 0, 0u64, 7u64, true, 42u64, 5)
+        let tc0 = clock.mono_ns()
+        let rcMCold = kudaBuild("cache_multi", cat("m_cold_", tag), "proj/main.kd", platArgs[..])
+        let dtMCold = (clock.mono_ns() - tc0) / 1000000u64
+        let mColdLog = runText()
+        // Warm 1-function edit rebuild
+        writeLargeProgram("proj/main.kd", 50, 77u64, 7u64, true, 42u64, 5)
+        let tw0 = clock.mono_ns()
+        let rcMWarm = kudaBuild("cache_multi", cat("m_warm_", tag), "proj/main.kd", platArgs[..])
+        let dtMWarm = (clock.mono_ns() - tw0) / 1000000u64
+        let mWarmLog = runText()
+        let rcMRef = kudaBuild("cache_multi", cat("m_ref_", tag), "proj/main.kd", platNoCache[..])
+        let mShaWarm = fileSha256(cat("m_warm_", tag), bufA[..])
+        let mShaRef = fileSha256(cat("m_ref_", tag), bufB[..])
+        let mHits = parseU64After(mWarmLog, "fn-cache: hits=")
+        let mMiss = parseU64After(mWarmLog, "misses=")
+        let mColdMiss = parseU64After(mColdLog, "misses=")
+        println("fn-cache multi-os {}: cold={}ms (misses={}) warm={}ms (hits={} misses={}) parity={}", plat, dtMCold, mColdMiss, dtMWarm, mHits, mMiss, mShaWarm == mShaRef)
+        if plat == "windows/amd64" {
+            // windows/amd64 stays fail-closed until mir.kd adds a Windows MIR emitter.
+            report(cat(plat, " fail-closed parity vs --no-cache"), rcMCold == 0 && rcMWarm == 0 && rcMRef == 0 && findSub(mWarmLog, "fn-cache:") == mWarmLog.len && mShaWarm == mShaRef, mWarmLog)
+        } else {
+            report(cat(plat, " cold/warm .kfc parity vs --no-cache"), rcMCold == 0 && rcMWarm == 0 && rcMRef == 0 && mColdMiss > 100u64 && mHits > 90u64 && mMiss >= 1u64 && mShaWarm == mShaRef, mWarmLog)
+        }
+        // Remember linux/amd64 .kfc path for cross-target poisoning check.
+        if ti == 0 {
+            amdKfcPath = findKfcPath("cache_multi")
+        }
+    }
+    // 3 distinct .kfc files exist in shared cache_multi/fn-v1 (amd64, arm64, darwin).
+    let kfcCount = countKfcFiles("cache_multi")
+    report("shared cache isolates target .kfc files (3 distinct)", kfcCount == 3, u64Text(kfcCount as u64))
+    // Cross-target poisoning: overwrite linux/arm64 cache file with linux/amd64 .kfc bytes
+    // and edit one function so the whole-program .bin/.sha cache misses and .kfc is consulted.
+    mkdir("cache_poison")
+    let armFlag: [2]str = ["--platform=linux/arm64", "--time"]
+    let armNoCache: [2]str = ["--platform=linux/arm64", "--no-cache"]
+    writeLargeProgram("proj/main.kd", 50, 88u64, 7u64, true, 42u64, 5)
+    let rcPInit = kudaBuild("cache_poison", "p_init", "proj/main.kd", armFlag[..])
+    let armKfcPath = findKfcPath("cache_poison")
+    assert(rcPInit == 0 && armKfcPath != "" && amdKfcPath != "")
+    let amdKfcLen = readAll(amdKfcPath, bufA[..])
+    assert(amdKfcLen > 64)
+    let wrP = fs.write_file(armKfcPath, bufA[0..amdKfcLen])
+    assert(wrP.err == 0 && wrP.val == amdKfcLen)
+    writeLargeProgram("proj/main.kd", 51, 91u64, 7u64, true, 42u64, 5)
+    let rcPArm = kudaBuild("cache_poison", "p_arm", "proj/main.kd", armFlag[..])
+    let pArmLog = runText()
+    let rcPRef = kudaBuild("cache_poison", "p_ref", "proj/main.kd", armNoCache[..])
+    let shaPArm = fileSha256("p_arm", bufA[..])
+    let shaPRef = fileSha256("p_ref", bufB[..])
+    report("cross-target poisoned .kfc rejected cleanly bit-for-bit", rcPArm == 0 && rcPRef == 0 && findSub(pArmLog, "fn-cache: hits=0 ") != pArmLog.len && parseU64After(pArmLog, "misses=") > 100u64 && shaPArm == shaPRef, pArmLog)
     // Cleanup
     let cleanup: [3]str = ["-rf", "--", folder]
     let cleaned = run("/bin/rm", cleanup)
