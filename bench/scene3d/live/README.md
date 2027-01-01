@@ -19,7 +19,7 @@ Press **G** or open [free flight](http://localhost:3131/?dock&live&caustics&vari
 | Run | What to read |
 | --- | --- |
 | [WebGPU checks](http://localhost:3131/?check) | Look for `passed` after the GPU readbacks and motion checks. |
-| [Six-second live sample](http://localhost:3131/?dock&story&live&measure&sample&seed=413&caustics&gpuBudgetMs=6.5&varied) | Compare animation callback frequency (`hz`) with submitted frames per second (`fps`). Remove `sample` for 54 seconds. |
+| [Six-second live sample](http://localhost:3131/?dock&story&live&measure&sample&timings&seed=413&caustics&gpuBudgetMs=6.5&varied) | Compare animation callback frequency (`hz`) with submitted frames per second (`fps`). Remove `sample` for 54 seconds. |
 | [Full 120 Hz schedule](http://localhost:3131/?dock&story&target&timings&seed=413&caustics&gpuBudgetMs=6.5&varied) | Inspect `deadlines`, `scheduledMs`, `gpuSpanMs` and `shots` across all 6,480 steps. |
 | [Short fixed-detail run](http://localhost:3131/?dock&target&timings&seed=413&caustics&varied) | Measure 600 steps with the authored detail thresholds. |
 
@@ -28,6 +28,21 @@ Results appear in the page and in `window.fieldResult`. In live mode, `window.li
 - `caustics` adds volumetric light integration. `varied` varies five material layers across the station. Compare with `noPages` to disable caching for that variation.
 - `gpuBudgetMs=6.5` lets the renderer increase geometric detail when GPU time permits. Check `market.timing.available` on devices without timestamp queries.
 - `gpuSpanMs` measures time between the first and last measured GPU passes. `completionMs` also includes CPU work, queued work and callback delay. The scheduled run submits one frame per step. A browser can present fewer frames than it completes.
+
+### Check frame pacing
+
+Start with the live sample. If the callback frequency is 60 Hz, the live loop can submit at most 60 frames per second. Compare `callbackMs` with `submitMs` and `queueWaitMs` to see whether the browser offered more frames than the scene could submit. The scheduled run measures a separate 120 Hz workload. Neither run measures physical display refresh.
+
+Add `timings` to a live measurement to collect GPU timestamps where supported. This adds two empty timestamp passes per submitted frame and reads them back once after the run. Paused redraws and skipped simulation steps do not count as new frames. Without GPU timestamps, the browser still reports `completionMs` and the callback and submission intervals.
+
+| Measurement | What it includes |
+| --- | --- |
+| `gpuIntervalMs` | Time from the previous frame’s last measured GPU pass to the current frame’s last pass. |
+| `gpuGapMs` | Time from the previous frame’s last measured pass to the current frame’s first pass. This can include presentation, other work and waiting for the next callback. |
+| `gpuIntervals` | One fewer than the frame count for a whole run. In the scheduled run the incoming shot owns the interval across a camera cut. |
+| `gpuLongIntervals` | Number of intervals longer than two 120 Hz periods (about 16.67 ms). Expect many of these on displays near 60 Hz. |
+
+For example, a GPU span of 5 ms followed by 12 ms before the next frame starts leaves room to investigate the browser schedule. Check `scheduledMs` and `deadlines` alongside the GPU times. An average of 120 submissions per second can include late completions.
 
 ## Optional local inputs
 
