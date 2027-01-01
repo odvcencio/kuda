@@ -959,6 +959,123 @@ func testExportDirSymlinks() -> !void uses /fs:rw, /io/stdout:wo {
     println("PASS ExportDirSymlinks (root leaf, file/dir/dangling/long-target symlinks, partial walk, readdir filter, post-walk swap)")
 }
 
+func testExportDirHardening() -> !void uses /fs:rw, /io/stdout:wo, /proc:exec {
+    let pid = os.pid()
+    var dir_buf: [128]u8
+    var n = appendBytes(dir_buf, 0, b"/tmp/kuda-plan9-hard-")
+    n = appendUint(dir_buf, n, pid)
+    let root = dir_buf[0..n].as_str()
+    var big_dir_buf: [160]u8
+    let big_dir = joinPath(big_dir_buf, root, b"/bigdir")
+    var f_buf: [192]u8
+    let keep_file = joinPath(f_buf, root, b"/keep.txt")
+    var fifo_buf: [192]u8
+    let fifo_path = joinPath(fifo_buf, root, b"/pipe.fifo")
+    fs.mkdir_all(big_dir)?
+    let _wk = fs.write_file(keep_file, b"initial-data")?
+    defer {
+        fs.unlink(fifo_path)
+        fs.unlink(keep_file)
+        let _rb = fs.remove_all(root)
+    }
+    var st: plan9.ExportDirState
+    plan9.ExportDirInit(&mut st)
+    var req: [4096]u8
+    var resp: [4096]u8
+    // TVERSION with msize < 256 must be rejected instead of raised.
+    let tv_small = plan9.EncodeTversion(req, plan9.P9_NOTAG, 128, plan9.P9_PROTO_9P2000L.bytes())?
+    let rtv_small = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tv_small], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtv_small])? == plan9.P9_EINVAL)
+    // Negotiate valid version + attach.
+    let tv = plan9.EncodeTversion(req, plan9.P9_NOTAG, 8192, plan9.P9_PROTO_9P2000L.bytes())?
+    let _rtv = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tv], resp)?
+    let ta = plan9.EncodeTattach(req, 1, 1, plan9.P9_NOFID, b"kuda", b"", 0)?
+    let _rta = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..ta], resp)?
+    // TFLUSH with truncated payload must return P9_EINVAL.
+    let bad_flush: [7]u8 = [7u8, 0u8, 0u8, 0u8, plan9.P9_TFLUSH, 2u8, 0u8]
+    let rtf = plan9.ExportDirHandleFrame(root, false, &mut st, bad_flush[..], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtf])? == plan9.P9_EINVAL)
+    // TLCREATE without O_TRUNC preserves existing file bytes; O_EXCL fails with EEXIST.
+    let tlc_keep = plan9.EncodeTlcreate(req, 3, 1, b"keep.txt", plan9.P9_DOTL_RDWR, 0o644, 0)?
+    let rtlc_keep = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tlc_keep], resp)?
+    let _qlc = plan9.DecodeRlcreate(resp[0..rtlc_keep])?
+    let tr_keep = plan9.EncodeTread(req, 4, 1, 0, 64)?
+    let rtr_keep = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tr_keep], resp)?
+    assert(plan9.DecodeRread(resp[0..rtr_keep])?.as_str() == "initial-data")
+    // Re-attach root fid 2 for further tests.
+    let ta2 = plan9.EncodeTattach(req, 5, 2, plan9.P9_NOFID, b"kuda", b"", 0)?
+    let _rta2 = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..ta2], resp)?
+    let tlc_excl = plan9.EncodeTlcreate(req, 6, 2, b"keep.txt", plan9.P9_DOTL_RDWR | plan9.P9_DOTL_EXCL, 0o644, 0)?
+    let rtlc_excl = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tlc_excl], resp)?
+    assert(plan9.DecodeRlerror(resp[0..rtlc_excl])? == plan9.P9_EEXIST)
+    // TLOPEN with O_APPEND makes TWRITE append instead of overwriting offset 0.
+    let kw: [1]str = ["keep.txt"]
+    let tw_k = plan9.EncodeTwalk(req, 7, 2, 3, kw[..])?
+    let _rtw_k = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tw_k], resp)?
+    let tlo_app = plan9.EncodeTlopen(req, 8, 3, plan9.P9_DOTL_WRONLY | plan9.P9_DOTL_APPEND)?
+    let _rtlo_app = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tlo_app], resp)?
+    let twr_app = plan9.EncodeTwrite(req, 9, 3, 0, b"+tail")?
+    let rtwr_app = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..twr_app], resp)?
+    assert(plan9.DecodeRwrite(resp[0..rtwr_app])? == 5)
+    let tr_app = plan9.EncodeTread(req, 10, 3, 0, 64)?
+    let rtr_app = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tr_app], resp)?
+    assert(plan9.DecodeRread(resp[0..rtr_app])?.as_str() == "initial-data+tail")
+    // TLCREATE with O_TRUNC truncates existing file bytes.
+    let tlc_tr = plan9.EncodeTlcreate(req, 11, 2, b"keep.txt", plan9.P9_DOTL_RDWR | plan9.P9_DOTL_TRUNC, 0o644, 0)?
+    let rtlc_tr = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tlc_tr], resp)?
+    let _qtr = plan9.DecodeRlcreate(resp[0..rtlc_tr])?
+    let tr_tr = plan9.EncodeTread(req, 12, 2, 0, 64)?
+    let rtr_tr = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tr_tr], resp)?
+    assert(plan9.DecodeRread(resp[0..rtr_tr])?.len == 0)
+    // Re-attach root fid 4 and test TGETATTR on FIFO (must not block).
+    let ta4 = plan9.EncodeTattach(req, 13, 4, plan9.P9_NOFID, b"kuda", b"", 0)?
+    let _rta4 = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..ta4], resp)?
+    var out_buf: [256]u8
+    var out_len: usize
+    let mkfifo_args: [1]str = [fifo_path]
+    let mkr = proc.run("/usr/bin/mkfifo", mkfifo_args[..], b"", out_buf, &mut out_len, 3000)
+    if mkr.err == 0 && mkr.val == 0 {
+        let fw: [1]str = ["pipe.fifo"]
+        let tw_f = plan9.EncodeTwalk(req, 14, 4, 5, fw[..])?
+        let _rtw_f = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tw_f], resp)?
+        let tga_f = plan9.EncodeTgetattr(req, 15, 5, plan9.P9_GETATTR_BASIC)?
+        let rtga_f = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tga_f], resp)?
+        let fattr = plan9.DecodeRgetattr(resp[0..rtga_f])?
+        assert((fattr.mode & 0o170000u32) == 0o010000u32)
+    }
+    // TREADDIR on a directory larger than 16 KiB (450 files with ~40-byte names).
+    let target_files: usize = 450
+    var entry_buf: [256]u8
+    for i in 0..target_files {
+        var ep = appendBytes(entry_buf, 0, big_dir.bytes())
+        ep = appendBytes(entry_buf, ep, b"/entry_with_long_name_for_overflow_")
+        ep = appendUint(entry_buf, ep, i)
+        let efd = fs.open_new(entry_buf[0..ep].as_str())?
+        fs.close(efd)
+    }
+    let bd_segs: [1]str = ["bigdir"]
+    let tw_bd = plan9.EncodeTwalk(req, 16, 4, 6, bd_segs[..])?
+    let _rtw_bd = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..tw_bd], resp)?
+    var off: u64
+    var seen_total: usize
+    while true {
+        let trd = plan9.EncodeTreaddir(req, 17, 6, off, 2048)?
+        let rtrd = plan9.ExportDirHandleFrame(root, false, &mut st, req[0..trd], resp)?
+        let ddata = plan9.DecodeRreaddir(resp[0..rtrd])?
+        if ddata.len == 0 {
+            break
+        }
+        var dpos: usize
+        while dpos < ddata.len {
+            let ent = plan9.ReadDirent(ddata, dpos, &mut dpos)?
+            off = ent.offset
+            seen_total += 1
+        }
+    }
+    assert(seen_total == target_files)
+    println("PASS ExportDirHardening (TVERSION min, TFLUSH decode, TLCREATE no-trunc/EXCL/TRUNC, O_APPEND, FIFO TGETATTR, >16KiB TREADDIR)")
+}
+
 func main() -> !i32 uses /io/stdout:wo, /net:rw, /clock:ro, /fs:rw, /proc:exec {
     if os.argc() < 2 {
         println("usage: test_std_plan9.kd <path-to-kuda>")
@@ -970,6 +1087,7 @@ func main() -> !i32 uses /io/stdout:wo, /net:rw, /clock:ro, /fs:rw, /proc:exec {
     testFidTable()?
     testExportDir()?
     testExportDirSymlinks()?
+    testExportDirHardening()?
     testLiveTransports()?
     testVerifyElfSeal(kuda_bin)?
     println("ALL std.plan9 TESTS PASS")

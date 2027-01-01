@@ -1980,8 +1980,23 @@ struct ClientResp {
 struct clientBodySpec {
     hasLen: bool,
     length: u64,
+    chunked: bool,
     valid: bool,
 }
+
+const (
+    CLIENT_MAX_INFO_RESPONSES: usize = 8
+    CLIENT_MAX_CHUNK_EXT: usize = 4096
+    CLIENT_MAX_TRAILER_BYTES: usize = 16384
+    CLIENT_MAX_TRAILER_LINE: usize = 4096
+    CLIENT_MAX_PATH_BYTES: usize = 4096
+    CLIENT_MAX_TMP_TRIES: usize = 16
+    ERR_EXIST: i32 = 17
+    ERR_NAMETOOLONG: i32 = 36
+    ERR_PROTO: i32 = 71
+)
+
+var tmpDownloadSeq: u64
 
 func validClientMethod(method: []u8) -> bool {
     guard method.len > 0 else {
@@ -2126,17 +2141,262 @@ func parseStatusCode(wire: []u8) -> u16 {
 
 func parseClientBodySpec(headers: []u8, hdrEnd: usize, method: []u8, status: u16) -> clientBodySpec {
     if eqBytes(method, b"HEAD") || status == 204 || status == 304 || (status >= 100 && status < 200) {
-        return clientBodySpec.{ hasLen: true, length: 0u64, valid: true }
+        return clientBodySpec.{ hasLen: true, length: 0u64, chunked: false, valid: true }
     }
-    let clHdr = ResponseHeader(headers, hdrEnd, b"Content-Length")
-    if clHdr.is_none() {
-        return clientBodySpec.{ hasLen: false, length: 0u64, valid: true }
+    var sawCL = false
+    var sawTE = false
+    var chunked = false
+    var length: u64
+    // Skip status line.
+    var pos = findByte(headers[0..hdrEnd], 0, B_LF)
+    if pos >= hdrEnd {
+        return clientBodySpec.{ hasLen: false, length: 0u64, chunked: false, valid: true }
     }
-    let parsed = parseU64(clHdr ?? b"")
-    if parsed.is_none() {
-        return clientBodySpec.{ hasLen: false, length: 0u64, valid: false }
+    pos += 1
+    while pos < hdrEnd {
+        let lf = findByte(headers[0..hdrEnd], pos, B_LF)
+        var end = lf
+        if end > pos && headers[end - 1] == B_CR {
+            end -= 1
+        }
+        if end == pos {
+            break
+        }
+        let line = headers[pos..end]
+        let colon = findByte(line, 0, B_COLON)
+        if colon > 0 && colon < line.len {
+            let name = line[0..colon]
+            let val = trimOWS(line[colon + 1..line.len])
+            if eqFold(name, b"content-length") {
+                if sawCL || !SafeValue(val) {
+                    return clientBodySpec.{ hasLen: false, length: 0u64, chunked: false, valid: false }
+                }
+                let parsed = parseU64(val)
+                if parsed.is_none() {
+                    return clientBodySpec.{ hasLen: false, length: 0u64, chunked: false, valid: false }
+                }
+                sawCL = true
+                length = parsed ?? 0u64
+            } else if eqFold(name, b"transfer-encoding") {
+                if sawTE || !eqFold(val, b"chunked") {
+                    return clientBodySpec.{ hasLen: false, length: 0u64, chunked: false, valid: false }
+                }
+                sawTE = true
+                chunked = true
+            }
+        }
+        if lf >= hdrEnd {
+            break
+        }
+        pos = lf + 1
     }
-    return clientBodySpec.{ hasLen: true, length: parsed ?? 0u64, valid: true }
+    if sawCL && sawTE {
+        return clientBodySpec.{ hasLen: false, length: 0u64, chunked: false, valid: false }
+    }
+    if chunked {
+        return clientBodySpec.{ hasLen: false, length: 0u64, chunked: true, valid: true }
+    }
+    if sawCL {
+        return clientBodySpec.{ hasLen: true, length: length, chunked: false, valid: true }
+    }
+    return clientBodySpec.{ hasLen: false, length: 0u64, chunked: false, valid: true }
+}
+
+func clientReadFinalHead(fd: i32, mut buf: []mut u8, maxHdr: usize, timeoutMs: i32, outHdrEnd: &mut usize, outHave: &mut usize, outStatus: &mut u16) -> void ! (ReceiveErr | Errno) uses /net:rw {
+    var have: usize
+    var infoCount: usize
+    while true {
+        var hdrEnd = findHeaderEnd(buf[0..have])
+        while hdrEnd == BAD {
+            if have >= maxHdr {
+                fail ReceiveErr.TooLarge
+            }
+            let got = net.read_timeout(fd, buf[have..maxHdr], timeoutMs)
+            if got.err == ERR_TIMEDOUT {
+                fail ReceiveErr.Timeout
+            }
+            if got.err != 0 {
+                fail got.err
+            }
+            if got.val == 0 {
+                fail ReceiveErr.Closed
+            }
+            have += got.val
+            hdrEnd = findHeaderEnd(buf[0..have])
+        }
+        let status = parseStatusCode(buf[0..hdrEnd])
+        if status == 0 {
+            fail ERR_PROTO
+        }
+        if status >= 100 && status < 200 && status != 101 {
+            infoCount += 1
+            if infoCount > CLIENT_MAX_INFO_RESPONSES {
+                fail ERR_PROTO
+            }
+            let rem = have - hdrEnd
+            for i in 0..rem {
+                buf[i] = buf[hdrEnd + i]
+            }
+            have = rem
+            continue
+        }
+        * outHdrEnd = hdrEnd
+        * outHave = have
+        * outStatus = status
+        return
+    }
+}
+
+struct clientChunkDec {
+    // 0=size hex, 1=ext, 2=size LF, 3=data, 4=data CR, 5=data LF,
+    // 6=trailer line, 7=final LF, 8=trailer LF, 9=done
+    state: i32,
+    hexDigits: usize,
+    chunkRem: u64,
+    extLen: usize,
+    lineLen: usize,
+    trailerTotal: usize,
+    atLineStart: bool,
+}
+
+func clientHexDigit(b: u8) -> i32 {
+    if b >= B_0 && b <= B_9 {
+        return (b - B_0) as i32
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 87u8) as i32
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return (b - 55u8) as i32
+    }
+    return -1
+}
+
+// clientChunkFeed advances the chunk decoder over src[0..src.len], returning the
+// decoded payload chunk slice in (*outStart..*outEnd) relative to src if any, or
+// setting *consumed to the number of wire bytes consumed up to that payload run.
+func (d: &mut clientChunkDec) stepByte(b: u8) -> void ! Errno {
+    if d.state == 0 {
+        if b == B_CR && d.hexDigits > 0 {
+            d.state = 2
+            return
+        }
+        if b == 59u8 && d.hexDigits > 0 {
+            d.extLen = 0
+            d.state = 1
+            return
+        }
+        let v = clientHexDigit(b)
+        if v < 0 || d.hexDigits >= 15 {
+            fail ERR_PROTO
+        }
+        d.chunkRem = d.chunkRem * 16u64 + (v as u64)
+        d.hexDigits += 1
+        return
+    }
+    if d.state == 1 {
+        if b == B_CR {
+            d.state = 2
+            return
+        }
+        if b == B_LF || d.extLen >= CLIENT_MAX_CHUNK_EXT {
+            fail ERR_PROTO
+        }
+        d.extLen += 1
+        return
+    }
+    if d.state == 2 {
+        if b != B_LF {
+            fail ERR_PROTO
+        }
+        d.hexDigits = 0
+        if d.chunkRem == 0u64 {
+            d.atLineStart = true
+            d.lineLen = 0
+            d.state = 6
+        } else {
+            d.state = 3
+        }
+        return
+    }
+    if d.state == 4 {
+        if b != B_CR {
+            fail ERR_PROTO
+        }
+        d.state = 5
+        return
+    }
+    if d.state == 5 {
+        if b != B_LF {
+            fail ERR_PROTO
+        }
+        d.state = 0
+        d.hexDigits = 0
+        d.chunkRem = 0u64
+        return
+    }
+    if d.state == 6 {
+        if d.atLineStart && b == B_CR {
+            d.state = 7
+            return
+        }
+        if b == B_CR {
+            d.state = 8
+            return
+        }
+        if b == B_LF || d.lineLen >= CLIENT_MAX_TRAILER_LINE || d.trailerTotal >= CLIENT_MAX_TRAILER_BYTES {
+            fail ERR_PROTO
+        }
+        d.atLineStart = false
+        d.lineLen += 1
+        d.trailerTotal += 1
+        return
+    }
+    if d.state == 7 {
+        if b != B_LF {
+            fail ERR_PROTO
+        }
+        d.state = 9
+        return
+    }
+    if d.state == 8 {
+        if b != B_LF {
+            fail ERR_PROTO
+        }
+        d.atLineStart = true
+        d.lineLen = 0
+        d.state = 6
+        return
+    }
+    fail ERR_PROTO
+}
+
+func openTempDownload(outPath: str, mut tmpBuf: []mut u8, outLen: &mut usize) -> i32 ! Errno uses /fs:rw {
+    let raw = outPath.bytes()
+    if raw.len == 0 || raw.len > CLIENT_MAX_PATH_BYTES - 48 {
+        fail ERR_NAMETOOLONG
+    }
+    let pid = os.pid()
+    for _try in 0..CLIENT_MAX_TMP_TRIES {
+        tmpDownloadSeq += 1u64
+        var n = putBytes(tmpBuf, 0, raw)
+        n = putBytes(tmpBuf, n, b".kuda-tmp-")
+        n = fmtU64(tmpBuf, n, pid as u64)
+        n = putByte(tmpBuf, n, 45u8)
+        n = fmtU64(tmpBuf, n, tmpDownloadSeq)
+        if n >= BAD || n > tmpBuf.len {
+            fail ERR_NAMETOOLONG
+        }
+        let opened = fs.open_new(tmpBuf[0..n].as_str())
+        if opened.err == 0 {
+            *outLen = n
+            return opened.val
+        }
+        if opened.err != ERR_EXIST {
+            fail opened.err
+        }
+    }
+    fail ERR_EXIST
 }
 
 func writeFileAll(fd: i32, off: u64, data: []u8) -> u64 ! Errno uses /fs:rw {
@@ -2153,8 +2413,63 @@ func writeFileAll(fd: i32, off: u64, data: []u8) -> u64 ! Errno uses /fs:rw {
     return cur
 }
 
+func writeChunkedToFile(fd: i32, outFd: i32, initial: []u8, timeoutMs: i32) -> void ! (ReceiveErr | Errno) uses /net:rw, /fs:rw {
+    var dec: clientChunkDec
+    var written: u64
+    var pos: usize
+    while dec.state != 9 && pos < initial.len {
+        if dec.state == 3 {
+            var take = initial.len - pos
+            if take as u64 > dec.chunkRem {
+                take = dec.chunkRem as usize
+            }
+            written = writeFileAll(outFd, written, initial[pos..pos + take])?
+            pos += take
+            dec.chunkRem -= take as u64
+            if dec.chunkRem == 0u64 {
+                dec.state = 4
+            }
+        } else {
+            dec.stepByte(initial[pos])?
+            pos += 1
+        }
+    }
+    var buf: [32768]u8
+    while dec.state != 9 {
+        let got = net.read_timeout(fd, buf[..], timeoutMs)
+        if got.err == ERR_TIMEDOUT {
+            fail ReceiveErr.Timeout
+        }
+        if got.err != 0 {
+            fail got.err
+        }
+        if got.val == 0 {
+            fail ReceiveErr.Closed
+        }
+        var i: usize
+        while dec.state != 9 && i < got.val {
+            if dec.state == 3 {
+                var take = got.val - i
+                if take as u64 > dec.chunkRem {
+                    take = dec.chunkRem as usize
+                }
+                written = writeFileAll(outFd, written, buf[i..i + take])?
+                i += take
+                dec.chunkRem -= take as u64
+                if dec.chunkRem == 0u64 {
+                    dec.state = 4
+                }
+            } else {
+                dec.stepByte(buf[i])?
+                i += 1
+            }
+        }
+    }
+}
+
 // Do sends a plain HTTP/1.1 request over TCP and reads the full response into
-// respBuf, respecting Content-Length when present or EOF on Connection: close.
+// respBuf, skipping 1xx informational responses, decoding chunked transfer
+// encoding, respecting Content-Length, and failing on EOF-delimited truncation.
 func Do(addr: str, method: []u8, path: []u8, extraHeaders: []u8, reqBody: []u8, mut respBuf: []mut u8, timeoutMs: i32) -> ClientResp ! (ReceiveErr | Errno) uses /net:rw {
     var headBuf: [4096]u8
     let headLen = formatClientReq(headBuf[..], addr, method, path, extraHeaders, reqBody.len)?
@@ -2169,31 +2484,82 @@ func Do(addr: str, method: []u8, path: []u8, extraHeaders: []u8, reqBody: []u8, 
     defer net.close(fd)
     let _sent = clientSendReq(fd, headBuf[0..headLen], reqBody, timeoutMs)?
     var have: usize
-    var hdrEnd: usize = BAD
-    while hdrEnd == BAD {
-        if have >= respBuf.len {
-            fail ReceiveErr.TooLarge
-        }
-        let got = net.read_timeout(fd, respBuf[have..respBuf.len], timeoutMs)
-        if got.err == ERR_TIMEDOUT {
-            fail ReceiveErr.Timeout
-        }
-        if got.err != 0 {
-            fail got.err
-        }
-        if got.val == 0 {
-            fail ReceiveErr.Closed
-        }
-        have += got.val
-        hdrEnd = findHeaderEnd(respBuf[0..have])
-    }
-    let status = parseStatusCode(respBuf[0..hdrEnd])
-    if status == 0 {
-        fail 71
-    }
+    var hdrEnd: usize
+    var status: u16
+    clientReadFinalHead(fd, respBuf, respBuf.len, timeoutMs, &mut hdrEnd, &mut have, &mut status)?
     let spec = parseClientBodySpec(respBuf[0..hdrEnd], hdrEnd, method, status)
     if !spec.valid {
-        fail 71
+        fail ERR_PROTO
+    }
+    if spec.chunked {
+        var dec: clientChunkDec
+        var rpos = hdrEnd
+        var rend = have
+        var wpos = hdrEnd
+        var probe: [1]u8
+        while dec.state != 9 {
+            if rpos == rend {
+                rpos = wpos
+                rend = wpos
+                if rend < respBuf.len {
+                    let got = net.read_timeout(fd, respBuf[rend..respBuf.len], timeoutMs)
+                    if got.err == ERR_TIMEDOUT {
+                        fail ReceiveErr.Timeout
+                    }
+                    if got.err != 0 {
+                        fail got.err
+                    }
+                    if got.val == 0 {
+                        fail ReceiveErr.Closed
+                    }
+                    rend += got.val
+                } else {
+                    let got = net.read_timeout(fd, probe[..], timeoutMs)
+                    if got.err == ERR_TIMEDOUT {
+                        fail ReceiveErr.Timeout
+                    }
+                    if got.err != 0 {
+                        fail got.err
+                    }
+                    if got.val == 0 {
+                        fail ReceiveErr.Closed
+                    }
+                    if dec.state == 3 {
+                        fail ReceiveErr.TooLarge
+                    }
+                    dec.stepByte(probe[0])?
+                    continue
+                }
+            }
+            while dec.state != 9 && rpos < rend {
+                if dec.state == 3 {
+                    let remBuf = respBuf.len - wpos
+                    if remBuf == 0 {
+                        fail ReceiveErr.TooLarge
+                    }
+                    var take = rend - rpos
+                    if take as u64 > dec.chunkRem {
+                        take = dec.chunkRem as usize
+                    }
+                    if take > remBuf {
+                        fail ReceiveErr.TooLarge
+                    }
+                    for i in 0..take {
+                        respBuf[wpos + i] = respBuf[rpos + i]
+                    }
+                    wpos += take
+                    rpos += take
+                    dec.chunkRem -= take as u64
+                    if dec.chunkRem == 0u64 {
+                        dec.state = 4
+                    }
+                } else {
+                    dec.stepByte(respBuf[rpos])?
+                    rpos += 1
+                }
+            }
+        }
+        return ClientResp.{ status: status, headerEnd: hdrEnd, body: respBuf[hdrEnd..wpos], raw: respBuf[0..wpos] }
     }
     if spec.hasLen {
         if spec.length > (respBuf.len - hdrEnd) as u64 {
@@ -2224,16 +2590,29 @@ func Do(addr: str, method: []u8, path: []u8, extraHeaders: []u8, reqBody: []u8, 
             fail got.err
         }
         if got.val == 0 {
-            break
+            return ClientResp.{ status: status, headerEnd: hdrEnd, body: respBuf[hdrEnd..have], raw: respBuf[0..have] }
         }
         have += got.val
+    }
+    // Buffer filled without seeing EOF: probe for one more byte so truncation never looks like success.
+    var probe: [1]u8
+    let extra = net.read_timeout(fd, probe[..], timeoutMs)
+    if extra.err == ERR_TIMEDOUT {
+        fail ReceiveErr.Timeout
+    }
+    if extra.err != 0 {
+        fail extra.err
+    }
+    if extra.val > 0 {
+        fail ReceiveErr.TooLarge
     }
     return ClientResp.{ status: status, headerEnd: hdrEnd, body: respBuf[hdrEnd..have], raw: respBuf[0..have] }
 }
 
-// DoToFile sends a plain HTTP/1.1 request over TCP, reads the response headers
-// into hdrBuf (capped at MAX_REQ_BYTES), and streams the response body directly
-// into outPath in 32 KiB chunks without buffering the body in RAM.
+// DoToFile sends a plain HTTP/1.1 request over TCP, skips 1xx informational
+// responses, reads final response headers into hdrBuf (capped at MAX_REQ_BYTES),
+// decodes chunked transfer encoding, and atomically replaces outPath via a
+// sibling temporary file, fsync, and rename.
 func DoToFile(addr: str, method: []u8, path: []u8, extraHeaders: []u8, reqBody: []u8, outPath: str, mut hdrBuf: []mut u8, timeoutMs: i32) -> ClientResp ! (ReceiveErr | Errno) uses /net:rw, /fs:rw {
     var headBuf: [4096]u8
     let headLen = formatClientReq(headBuf[..], addr, method, path, extraHeaders, reqBody.len)?
@@ -2252,69 +2631,70 @@ func DoToFile(addr: str, method: []u8, path: []u8, extraHeaders: []u8, reqBody: 
         hdrLimit = MAX_REQ_BYTES
     }
     var have: usize
-    var hdrEnd: usize = BAD
-    while hdrEnd == BAD {
-        if have >= hdrLimit {
-            fail ReceiveErr.TooLarge
-        }
-        let got = net.read_timeout(fd, hdrBuf[have..hdrLimit], timeoutMs)
-        if got.err == ERR_TIMEDOUT {
-            fail ReceiveErr.Timeout
-        }
-        if got.err != 0 {
-            fail got.err
-        }
-        if got.val == 0 {
-            fail ReceiveErr.Closed
-        }
-        have += got.val
-        hdrEnd = findHeaderEnd(hdrBuf[0..have])
-    }
-    let status = parseStatusCode(hdrBuf[0..hdrEnd])
-    if status == 0 {
-        fail 71
-    }
+    var hdrEnd: usize
+    var status: u16
+    clientReadFinalHead(fd, hdrBuf, hdrLimit, timeoutMs, &mut hdrEnd, &mut have, &mut status)?
     let spec = parseClientBodySpec(hdrBuf[0..hdrEnd], hdrEnd, method, status)
     if !spec.valid {
-        fail 71
+        fail ERR_PROTO
     }
-    let outFd = fs.open_rw(outPath)?
-    defer fs.close(outFd)
-    fs.truncate(outFd, 0)?
-    var written: u64
-    if have > hdrEnd {
-        var initEnd = have
-        if spec.hasLen && ((initEnd - hdrEnd) as u64) > spec.length {
-            initEnd = hdrEnd + (spec.length as usize)
+    var tmpBuf: [4096]u8
+    var tmpLen: usize
+    let tmpFd = openTempDownload(outPath, tmpBuf[..], &mut tmpLen)?
+    let tmpPath = tmpBuf[0..tmpLen].as_str()
+    var fdOpen = true
+    var renamed = false
+    defer {
+        if fdOpen {
+            fs.close(tmpFd)
         }
-        if initEnd > hdrEnd {
-            written = writeFileAll(outFd, written, hdrBuf[hdrEnd..initEnd])?
+        if !renamed {
+            fs.unlink(tmpPath)
         }
     }
-    var chunk: [32768]u8
-    while !spec.hasLen || written < spec.length {
-        var want = chunk.len
-        if spec.hasLen {
-            let rem = spec.length - written
-            if rem < want as u64 {
-                want = rem as usize
+    if spec.chunked {
+        writeChunkedToFile(fd, tmpFd, hdrBuf[hdrEnd..have], timeoutMs)?
+    } else {
+        var written: u64
+        if have > hdrEnd {
+            var initEnd = have
+            if spec.hasLen && ((initEnd - hdrEnd) as u64) > spec.length {
+                initEnd = hdrEnd + (spec.length as usize)
+            }
+            if initEnd > hdrEnd {
+                written = writeFileAll(tmpFd, written, hdrBuf[hdrEnd..initEnd])?
             }
         }
-        let got = net.read_timeout(fd, chunk[0..want], timeoutMs)
-        if got.err == ERR_TIMEDOUT {
-            fail ReceiveErr.Timeout
-        }
-        if got.err != 0 {
-            fail got.err
-        }
-        if got.val == 0 {
-            if spec.hasLen && written < spec.length {
-                fail ReceiveErr.Closed
+        var chunk: [32768]u8
+        while !spec.hasLen || written < spec.length {
+            var want = chunk.len
+            if spec.hasLen {
+                let rem = spec.length - written
+                if rem < want as u64 {
+                    want = rem as usize
+                }
             }
-            break
+            let got = net.read_timeout(fd, chunk[0..want], timeoutMs)
+            if got.err == ERR_TIMEDOUT {
+                fail ReceiveErr.Timeout
+            }
+            if got.err != 0 {
+                fail got.err
+            }
+            if got.val == 0 {
+                if spec.hasLen && written < spec.length {
+                    fail ReceiveErr.Closed
+                }
+                break
+            }
+            written = writeFileAll(tmpFd, written, chunk[0..got.val])?
         }
-        written = writeFileAll(outFd, written, chunk[0..got.val])?
     }
+    fs.fsync(tmpFd)?
+    fs.close(tmpFd)
+    fdOpen = false
+    fs.rename(tmpPath, outPath)?
+    renamed = true
     return ClientResp.{ status: status, headerEnd: hdrEnd, body: b"", raw: hdrBuf[0..hdrEnd] }
 }
 

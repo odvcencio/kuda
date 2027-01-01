@@ -161,6 +161,167 @@ func testDoToFile() -> !void uses /net:rw, /fs:rw, /io/stdout:wo {
     println("PASS http.DoToFile streamed {} bytes", size)
 }
 
+func writeRawAll(fd: i32, data: []u8) -> bool uses /net:rw {
+    var off: usize
+    while off < data.len {
+        let w = net.write_timeout(fd, data[off..data.len], 3000)
+        if w.err != 0 || w.val == 0 {
+            return false
+        }
+        off += w.val
+    }
+    return true
+}
+
+func testClientHardening() -> !void uses /net:rw, /fs:rw, /io/stdout:wo {
+    let l = http.Bind("127.0.0.1:0")?
+    defer l.Close()
+    var addrBuf: [32]u8
+    let port = l.LocalPort()?
+    let addr = format(addrBuf[..], "127.0.0.1:{port}") ?? ""
+    // 1. EOF-delimited truncation detection (buffer filled before EOF -> TooLarge).
+    var truncGotTooLarge = false
+    par {
+        {
+            let fd = match l.AcceptClient(3000) {
+                Result.Ok(c) => c,
+                _ => -1,
+            }
+            if fd >= 0 {
+                defer net.close(fd)
+                var reqBuf: [1024]u8
+                let _r = http.Receive(fd, reqBuf[..], 3000)
+                let _w = writeRawAll(fd, b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n0123456789abcdef")
+            }
+        }
+        {
+            // Head is 38 bytes; buffer of 44 fits only 6 of 16 body bytes.
+            var smallBuf: [44]u8
+            truncGotTooLarge = match http.Do(addr, b"GET", b"/eof-trunc", b"", b"", smallBuf[..], 3000) {
+                http.ReceiveErr.TooLarge => true,
+                _ => false,
+            }
+        }
+    }
+    assert(truncGotTooLarge)
+    // Exact fit on EOF succeeds.
+    var exactFitOk = false
+    par {
+        {
+            let fd = match l.AcceptClient(3000) {
+                Result.Ok(c) => c,
+                _ => -1,
+            }
+            if fd >= 0 {
+                defer net.close(fd)
+                var reqBuf: [1024]u8
+                let _r = http.Receive(fd, reqBuf[..], 3000)
+                let _w = writeRawAll(fd, b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n012345")
+            }
+        }
+        {
+            var exactBuf: [44]u8
+            match http.Do(addr, b"GET", b"/eof-exact", b"", b"", exactBuf[..], 3000) {
+                Result.Ok(r) => {
+                    exactFitOk = r.status == 200 && r.body.as_str() == "012345"
+                },
+                _ => {},
+            }
+        }
+    }
+    assert(exactFitOk)
+    // 2. Informational 100 + 103 skipped + chunked decode (with extension & trailer) in http.Do.
+    var chunkDoOk = false
+    par {
+        {
+            let fd = match l.AcceptClient(3000) {
+                Result.Ok(c) => c,
+                _ => -1,
+            }
+            if fd >= 0 {
+                defer net.close(fd)
+                var reqBuf: [1024]u8
+                let _r = http.Receive(fd, reqBuf[..], 3000)
+                let _w = writeRawAll(fd, b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Kind: ch\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n")
+            }
+        }
+        {
+            var respBuf: [1024]u8
+            match http.Do(addr, b"GET", b"/chunked", b"", b"", respBuf[..], 3000) {
+                Result.Ok(r) => {
+                    let kind = http.ResponseHeader(r.raw, r.headerEnd, b"x-kind") ?? b""
+                    chunkDoOk = r.status == 200 && kind.as_str() == "ch" && r.body.as_str() == "hello world"
+                },
+                _ => {},
+            }
+        }
+    }
+    assert(chunkDoOk)
+    // 3. DoToFile chunked + 103 skip + atomic failure preserves existing file.
+    var pathBuf: [96]u8
+    let pid = os.pid()
+    let outPath = format(pathBuf[..], "/tmp/kuda-http-atomic-{pid}.bin") ?? "/tmp/kuda-http-atomic.bin"
+    defer fs.unlink(outPath)
+    let _ws = fs.write_file(outPath, b"KEEP-EXISTING")?
+    var failedTrunc = false
+    par {
+        {
+            let fd = match l.AcceptClient(3000) {
+                Result.Ok(c) => c,
+                _ => -1,
+            }
+            if fd >= 0 {
+                defer net.close(fd)
+                var reqBuf: [1024]u8
+                let _r = http.Receive(fd, reqBuf[..], 3000)
+                let _w = writeRawAll(fd, b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
+            }
+        }
+        {
+            var hdrBuf: [1024]u8
+            failedTrunc = match http.DoToFile(addr, b"GET", b"/short", b"", b"", outPath, hdrBuf[..], 3000) {
+                http.ReceiveErr.Closed => true,
+                _ => false,
+            }
+        }
+    }
+    assert(failedTrunc)
+    arena checkOld(4096) {
+        let kept = fs.read_file(checkOld, outPath)?
+        assert(kept.as_str() == "KEEP-EXISTING")
+    }
+    var fileChunkOk = false
+    par {
+        {
+            let fd = match l.AcceptClient(3000) {
+                Result.Ok(c) => c,
+                _ => -1,
+            }
+            if fd >= 0 {
+                defer net.close(fd)
+                var reqBuf: [1024]u8
+                let _r = http.Receive(fd, reqBuf[..], 3000)
+                let _w = writeRawAll(fd, b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\natomic-\r\n7\r\nchunked\r\n0\r\n\r\n")
+            }
+        }
+        {
+            var hdrBuf: [1024]u8
+            match http.DoToFile(addr, b"GET", b"/chunked-file", b"", b"", outPath, hdrBuf[..], 3000) {
+                Result.Ok(r) => {
+                    fileChunkOk = r.status == 200
+                },
+                _ => {},
+            }
+        }
+    }
+    assert(fileChunkOk)
+    arena checkNew(4096) {
+        let replaced = fs.read_file(checkNew, outPath)?
+        assert(replaced.as_str() == "atomic-chunked")
+    }
+    println("PASS http client hardening (EOF truncation, 100/103 skip, chunked Do/DoToFile, atomic replace)")
+}
+
 func testCellLimit() -> !void uses /proc:exec, /io/stdout:wo {
     // RLIMIT_CORE = 4: clamping core dump limit to 0 is safe and non-destructive.
     proc.cell_limit(4, 0)?
@@ -177,6 +338,11 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /io/stdout:wo {
     if s.err != 0 {
         println("FAIL testDoToFile err={}", s.err)
         return s.err
+    }
+    let h = testClientHardening()
+    if h.err != 0 {
+        println("FAIL testClientHardening err={}", h.err)
+        return h.err
     }
     let c = testCellLimit()
     if c.err != 0 {
