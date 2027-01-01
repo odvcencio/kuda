@@ -2442,6 +2442,9 @@ func vf_run(blob: []u8, src: []u8, contracts: bool) -> bool {
             vb_block(src, nd)
         }
     }
+    if contracts {
+        vc_run(blob, src)
+    }
     return g_vf_count == 0 && !g_vf_overflow && vf_bounds == 0 && vf_divzero == 0 && vf_undecided == 0 && vb_failed == 0 && vb_incomplete == 0
 }
 
@@ -2485,4 +2488,3313 @@ func verify_c8003() -> u32 {
 
 func verify_c4301() -> u32 {
     return g_vf_c4301
+}
+
+// =========================================================================
+// Sound static verification of @requires / @ensures contracts.
+// Reuses the BlockValue / vb_refute / vb_finite solver fragment:
+//   - Integer types u8..u64, usize, i8..i64, isize and bool.
+//   - Comparisons (==, !=, <, <=, >, >=), logic (!, &&, ||),
+//     overflow-checked +, -, *, unary -, integer widening casts,
+//     let/var bindings, assignments, if/else, else-if, and guard.
+//   - Anything outside this fragment (/, %, loops, match, calls in values,
+//     field/index ops, floats, refs, generics, overflow, exhausted tables)
+//     reports UNPROVEN and never produces a false PROVED verdict.
+//   - COUNTEREXAMPLE is emitted only after concrete replay confirms that
+//     all enclosing @requires clauses hold, execution reaches the target
+//     site with no overflow, and the target contract evaluates to false.
+//   - Contract UNPROVEN is emitted to vb_results without incrementing
+//     vb_incomplete so existing packages with unmodeled @ensures keep
+//     exiting 0; COUNTEREXAMPLE increments vb_failed and exits 1.
+// =========================================================================
+const (
+    VC_MAX_CLAUSES: usize = 16
+    VC_MAX_PARAMS: usize = 16
+    VC_MAX_LOCALS: usize = 64
+    VC_MAX_PATH: usize = 32
+    VC_MAX_CALL_SITES: usize = 64
+    VC_MAX_DEPTH: usize = 32
+    VC_STATUS_PROVED: u8 = 1
+    VC_STATUS_COUNTEREXAMPLE: u8 = 2
+    VC_STATUS_UNPROVEN: u8 = 3
+    VC_TGT_NONE: u8 = 0
+    VC_TGT_ENSURES: u8 = 1
+    VC_TGT_CALL: u8 = 2
+)
+
+var vc_fn_has_req: [AST_MAX_DECLS]u8
+
+var vc_any_req: bool
+
+var vc_any_ens: bool
+
+// Cached CST symbol IDs for contract walker
+var vc_loop_sym: u32
+
+var vc_defer_sym: u32
+
+var vc_errdefer_sym: u32
+
+var vc_break_sym: u32
+
+var vc_continue_sym: u32
+
+var vc_lambda_sym: u32
+
+// Current function metadata
+var vc_cur_di: u32
+
+var vc_cur_fn_node: u32
+
+var vc_cur_body: u32
+
+var vc_cur_generic: bool
+
+var vc_cur_all_scalar: bool
+
+var vc_cur_signed_mask: u8
+
+// Entry parameter bindings (immutable, never shadowed by locals)
+var vc_param_name: [16]str
+
+var vc_param_id: [16]usize
+
+var vc_param_arg_id: [16]usize
+
+var vc_param_limit: [16]u64
+
+var vc_param_signed: [16]bool
+
+var vc_param_is_bool: [16]bool
+
+var vc_param_count: usize
+
+// All declared parameter names (including non-scalar) for callee shadowing
+var vc_all_param_name: [16]str
+
+var vc_all_param_count: usize
+
+var vc_cur_params_overflow: bool
+
+// Declared function return type (for width-preserving result coercion)
+var vc_cur_ret_limit: u64
+
+var vc_cur_ret_signed: bool
+
+var vc_cur_ret_is_bool: bool
+
+var vc_cur_ret_known: bool
+
+// Track terms created under short-circuit assumptions (must not leak across
+// disjunctions in verify_order.kd's shared vb_nodes table).
+var vc_in_branch_assume: usize
+
+var vc_local_guarded: [1024]bool
+
+// Tracks whether the current function hit an incomplete traversal or table
+// exhaustion (must downgrade both @ensures AND call-site @requires proofs).
+var vc_cur_corrupt: bool
+
+// Isolated callee formal bindings for call-site @requires checking
+var vc_callee_name: [16]str
+
+var vc_callee_id: [16]usize
+
+var vc_callee_count: usize
+
+var vc_use_callee: bool
+
+// Enclosing function clauses
+var vc_req_st: [16]u32
+
+var vc_req_en: [16]u32
+
+var vc_req_site: [16]u32
+
+var vc_req_ok: [16]bool
+
+var vc_req_n: usize
+
+var vc_req_overflow: bool
+
+var vc_ens_st: [16]u32
+
+var vc_ens_en: [16]u32
+
+var vc_ens_site: [16]u32
+
+var vc_ens_ok: [16]bool
+
+var vc_ens_n: usize
+
+var vc_ens_overflow: bool
+
+var vc_ens_status: [16]u8
+
+var vc_ens_wit: [16][8]u64
+
+var vc_ens_wit_arity: [16]usize
+
+var vc_ens_saw_return: bool
+
+// Per-function call-site aggregate results (keyed by call byte offset)
+var vc_call_site: [64]u32
+
+var vc_call_status: [64]u8
+
+var vc_call_proved: [64]usize
+
+var vc_call_wit: [64][8]u64
+
+var vc_call_wit_arity: [64]usize
+
+var vc_call_n: usize
+
+// Local variable bindings (searched backwards for shadowing)
+var vc_local_name: [64]str
+
+var vc_local_id: [64]usize
+
+var vc_local_limit: [64]u64
+
+var vc_local_signed: [64]bool
+
+var vc_local_is_bool: [64]bool
+
+var vc_local_known_type: [64]bool
+
+var vc_local_len: usize
+
+// Active path condition formulas (for implication checks)
+var vc_path: [32]usize
+
+var vc_path_n: usize
+
+// Contract expression parser cursor
+var vc_pos: u32
+
+var vc_end: u32
+
+var vc_allow_result: bool
+
+var vc_result_id: usize
+
+// Replay control state
+var vc_replaying: bool
+
+var vc_replay_unmodeled: bool
+
+var vc_replay_done: bool
+
+var vc_witness_hit: bool
+
+var vc_target_kind: u8
+
+var vc_target_site: u32
+
+var vc_target_clause: usize
+
+var vc_target_callee: u32
+
+var vc_replay_vals: [8]u64
+
+var vc_replay_arity: usize
+
+// Temp witness buffer
+var vc_tmp_wit: [8]u64
+
+var vc_tmp_arity: usize
+
+var vc_saved_model: [8]u64
+
+var vc_saved_has_model: bool
+
+func vc_init_syms(blob: []u8) {
+    vc_loop_sym = ast_find_sym(blob, "loop_stmt")
+    vc_defer_sym = ast_find_sym(blob, "defer_stmt")
+    vc_errdefer_sym = ast_find_sym(blob, "errdefer_stmt")
+    vc_break_sym = ast_find_sym(blob, "break_stmt")
+    vc_continue_sym = ast_find_sym(blob, "continue_stmt")
+    vc_lambda_sym = ast_find_sym(blob, "lambda_expr")
+}
+
+func vc_has_receiver(src: []u8, fn_nd: u32) -> bool {
+    let first = lw_first[fn_nd]
+    if first == 0 {
+        return false
+    }
+    var cur = first
+    while cur != 0 && fl_text(src, cur) != "func" {
+        cur = lw_next[cur]
+    }
+    if cur == 0 {
+        return false
+    }
+    return fl_text(src, lw_next[cur]) == "("
+}
+
+func vc_is_ws(c: u8) -> bool {
+    return c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+func vc_is_ident_start(c: u8) -> bool {
+    return (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+func vc_is_ident_cont(c: u8) -> bool {
+    return vc_is_ident_start(c) || (c >= 48u8 && c <= 57u8)
+}
+
+func vc_skip_ws(src: []u8) {
+    while vc_pos < vc_end && (vc_pos as usize) < src.len && vc_is_ws(src[vc_pos as usize]) {
+        vc_pos += 1
+    }
+}
+
+func vc_match_tok(src: []u8, tok: str) -> bool {
+    vc_skip_ws(src)
+    let avail = vc_end - vc_pos
+    if (avail as usize) < tok.len {
+        return false
+    }
+    for i in 0..tok.len {
+        if src[(vc_pos as usize) + i] != tok[i] {
+            return false
+        }
+    }
+    // Prevent prefix collisions on operators.
+    if tok == "<" && (avail > 1 && (src[(vc_pos + 1) as usize] == 61u8 || src[(vc_pos + 1) as usize] == 60u8)) {
+        return false
+    }
+    if tok == ">" && (avail > 1 && (src[(vc_pos + 1) as usize] == 61u8 || src[(vc_pos + 1) as usize] == 62u8)) {
+        return false
+    }
+    if tok == "!" && avail > 1 && src[(vc_pos + 1) as usize] == 61u8 {
+        return false
+    }
+    if tok == "=" && avail > 1 && src[(vc_pos + 1) as usize] == 61u8 {
+        return false
+    }
+    if tok == "&" && avail > 1 && src[(vc_pos + 1) as usize] == 38u8 {
+        return false
+    }
+    if tok == "|" && avail > 1 && src[(vc_pos + 1) as usize] == 124u8 {
+        return false
+    }
+    vc_pos += tok.len as u32
+    return true
+}
+
+func vc_match_kw(src: []u8, kw: str) -> bool {
+    vc_skip_ws(src)
+    let avail = vc_end - vc_pos
+    if (avail as usize) < kw.len {
+        return false
+    }
+    for i in 0..kw.len {
+        if src[(vc_pos as usize) + i] != kw[i] {
+            return false
+        }
+    }
+    let after = vc_pos + (kw.len as u32)
+    if after < vc_end && vc_is_ident_cont(src[after as usize]) {
+        return false
+    }
+    vc_pos = after
+    return true
+}
+
+func vc_lookup_contract_name(name: str) -> usize {
+    if vc_use_callee {
+        for i in 0..vc_callee_count {
+            if vc_callee_name[i] == name {
+                return vc_callee_id[i]
+            }
+        }
+        return 0
+    }
+    if vc_allow_result && name == "result" {
+        return vc_result_id
+    }
+    for i in 0..vc_param_count {
+        if vc_param_name[i] == name {
+            return vc_param_id[i]
+        }
+    }
+    return 0
+}
+
+func vc_lookup_body_name(name: str) -> usize {
+    var i = vc_local_len
+    while i > 0 {
+        i -= 1
+        if vc_local_name[i] == name {
+            return vc_local_id[i]
+        }
+    }
+    for j in 0..vc_param_count {
+        if vc_param_name[j] == name {
+            return vc_param_id[j]
+        }
+    }
+    return 0
+}
+
+func vc_invalidate_local(name: str) {
+    var i = vc_local_len
+    while i > 0 {
+        i -= 1
+        if vc_local_name[i] == name {
+            vc_local_id[i] = 0
+            return
+        }
+    }
+}
+
+func vc_bind_local_typed(name: str, id: usize, lim: u64, is_signed: bool, is_bool: bool, known_type: bool) {
+    if vc_local_len >= VC_MAX_LOCALS {
+        vc_cur_corrupt = true
+        vc_mark_unproven()
+        if vc_replaying {
+            vc_replay_unmodeled = true
+        }
+        return
+    }
+    vc_local_name[vc_local_len] = name
+    vc_local_id[vc_local_len] = id
+    vc_local_limit[vc_local_len] = lim
+    vc_local_signed[vc_local_len] = is_signed
+    vc_local_is_bool[vc_local_len] = is_bool
+    vc_local_known_type[vc_local_len] = known_type
+    vc_local_len += 1
+}
+
+func vc_bind_local(name: str, id: usize) {
+    vc_bind_local_typed(name, id, 0, false, false, false)
+}
+
+func vc_set_local(name: str, id: usize) {
+    var i = vc_local_len
+    while i > 0 {
+        i -= 1
+        if vc_local_name[i] == name {
+            vc_local_id[i] = id
+            return
+        }
+    }
+}
+
+func vc_mark_unproven() {
+    if vc_replaying {
+        vc_replay_unmodeled = true
+        return
+    }
+    for ci in 0..vc_ens_n {
+        if vc_ens_status[ci] != VC_STATUS_COUNTEREXAMPLE {
+            vc_ens_status[ci] = VC_STATUS_UNPROVEN
+        }
+    }
+}
+
+func vc_coerce_to_type(id: usize, lim: u64, want_signed: bool, is_bool: bool) -> usize {
+    if id == 0 {
+        return 0
+    }
+    if is_bool {
+        if !vb_formula(id) {
+            return 0
+        }
+        return id
+    }
+    if lim == 0 || !vb_numeric(id) {
+        return 0
+    }
+    var out = id
+    if !want_signed && vb_terms[out].lit && (vb_terms[out].low as i64) >= 0 && vb_terms[out].low <= lim {
+        out = vb_widen(vb_fixed(VBNumber, vb_terms[out].low), lim)
+    } else if want_signed && vb_terms[out].lit && (vb_terms[out].low as i64) >= vb_signed_min(lim) && (vb_terms[out].low as i64) <= (lim as i64) {
+        out = vb_signed_fixed(vb_terms[out].low as i64, lim)
+    } else if vb_terms[out].signed != want_signed {
+        return 0
+    } else {
+        out = vb_widen(out, lim)
+    }
+    if out == 0 || vb_terms[out].signed != want_signed || vb_terms[out].limit != lim {
+        return 0
+    }
+    if vb_terms[out].lit {
+        var fixed = vb_terms[out]
+        fixed.lit = false
+        out = vb_new(fixed)
+    }
+    return out
+}
+
+func vc_mark_new_branch_guarded(prev_used: usize) {
+    if vc_in_branch_assume == 0 {
+        return
+    }
+    var k = prev_used + 1
+    while k <= vb_used && k < vc_local_guarded.len {
+        let t = vb_terms[k]
+        if vb_numeric(k) && (t.guarded || t.low != t.high) {
+            vc_local_guarded[k] = true
+        }
+        k += 1
+    }
+}
+
+// Mark a returned term (even if interned/reused from an earlier scope) when
+// evaluated under a short-circuit branch assumption so verify_order.kd cannot
+// leak its guarded bounds across disjunction alternatives.
+func vc_mark_if_guarded(id: usize) {
+    if vc_in_branch_assume == 0 || id == 0 || id >= vc_local_guarded.len {
+        return
+    }
+    let t = vb_terms[id]
+    if vb_numeric(id) && t.guarded {
+        vc_local_guarded[id] = true
+    }
+}
+
+func vc_has_guarded_in_disj(root: usize, neg_init: bool) -> bool {
+    if root == 0 || root > vb_used {
+        return false
+    }
+    var seen_pos: [1024]bool
+    var seen_neg: [1024]bool
+    var seen_disj: [1024]bool
+    var stk_id: [1024]usize
+    var stk_neg: [1024]bool
+    var stk_disj: [1024]bool
+    stk_id[0] = root
+    stk_neg[0] = neg_init
+    stk_disj[0] = false
+    if neg_init {
+        seen_neg[root] = true
+    } else {
+        seen_pos[root] = true
+    }
+    var sp: usize = 1
+    while sp > 0 {
+        sp -= 1
+        let id = stk_id[sp]
+        let neg = stk_neg[sp]
+        let in_disj = stk_disj[sp]
+        if id < vc_local_guarded.len && vc_local_guarded[id] {
+            return true
+        }
+        let t = vb_terms[id]
+        if in_disj && vb_numeric(id) && t.guarded {
+            return true
+        }
+        if t.kind == VBNumber || t.kind == VBBool {
+            continue
+        }
+        var cneg = neg
+        var cdisj = in_disj
+        if t.kind == VBNot {
+            cneg = !neg
+        } else if (t.kind == VBOr && !neg) || (t.kind == VBAnd && neg) {
+            cdisj = true
+        }
+        if t.left != 0 && t.left <= vb_used && sp < stk_id.len {
+            let already = if cdisj {
+                seen_disj[t.left]
+            } else if cneg {
+                seen_neg[t.left]
+            } else {
+                seen_pos[t.left]
+            }
+            if !already {
+                if cdisj {
+                    seen_disj[t.left] = true
+                } else if cneg {
+                    seen_neg[t.left] = true
+                } else {
+                    seen_pos[t.left] = true
+                }
+                stk_id[sp] = t.left
+                stk_neg[sp] = cneg
+                stk_disj[sp] = cdisj
+                sp += 1
+            }
+        }
+        if t.right != 0 && t.right <= vb_used && sp < stk_id.len {
+            let already = if cdisj {
+                seen_disj[t.right]
+            } else if cneg {
+                seen_neg[t.right]
+            } else {
+                seen_pos[t.right]
+            }
+            if !already {
+                if cdisj {
+                    seen_disj[t.right] = true
+                } else if cneg {
+                    seen_neg[t.right] = true
+                } else {
+                    seen_pos[t.right] = true
+                }
+                stk_id[sp] = t.right
+                stk_neg[sp] = cneg
+                stk_disj[sp] = cdisj
+                sp += 1
+            }
+        }
+    }
+    return false
+}
+
+func vc_subtree_has_return(n: u32, depth: usize) -> bool {
+    if n == 0 || depth > 64 {
+        return true
+    }
+    if fl_sym(n) == g_vs_return_stmt {
+        return true
+    }
+    var ch = lw_first[n]
+    while ch != 0 {
+        if vc_subtree_has_return(ch, depth + 1) {
+            return true
+        }
+        ch = lw_next[ch]
+    }
+    return false
+}
+
+func vc_parse_ret_type(src: []u8, fn_nd: u32) {
+    vc_cur_ret_known = false
+    vc_cur_ret_limit = 0
+    vc_cur_ret_signed = false
+    vc_cur_ret_is_bool = false
+    let arrow = fl_after(src, fn_nd, "->")
+    if arrow == 0 {
+        return
+    }
+    let next = lw_next[arrow]
+    if next != 0 && fl_sym(next) != g_sym_block && fl_sym(next) != g_sym_uses_clause && fl_text(src, next) != "!" {
+        return
+    }
+    let ty = fl_text(src, arrow)
+    if ty == "bool" {
+        vc_cur_ret_is_bool = true
+        vc_cur_ret_known = true
+        return
+    }
+    let ulim = vb_limit(ty)
+    if ulim != 0 {
+        vc_cur_ret_limit = ulim
+        vc_cur_ret_signed = false
+        vc_cur_ret_known = true
+        return
+    }
+    let slim = vb_signed_limit(ty)
+    if slim != 0 {
+        vc_cur_ret_limit = slim
+        vc_cur_ret_signed = true
+        vc_cur_ret_known = true
+    }
+}
+
+func vc_digit_val(c: u8, base: u64) -> u64 {
+    var d: u64 = 99
+    if c >= 48u8 && c <= 57u8 {
+        d = (c - 48u8) as u64
+    } else if c >= 97u8 && c <= 102u8 {
+        d = (c - 87u8) as u64
+    } else if c >= 65u8 && c <= 70u8 {
+        d = (c - 55u8) as u64
+    }
+    if d >= base {
+        return 99
+    }
+    return d
+}
+
+func vc_parse_int(src: []u8, neg: bool) -> usize {
+    vc_skip_ws(src)
+    let st = vc_pos
+    if st >= vc_end || src[st as usize] < 48u8 || src[st as usize] > 57u8 {
+        return 0
+    }
+    var base: u64 = 10
+    if src[st as usize] == 48u8 && st + 1 < vc_end {
+        let nxt = src[(st + 1) as usize]
+        if nxt == 120u8 || nxt == 88u8 {
+            base = 16
+            vc_pos += 2
+        } else if nxt == 98u8 || nxt == 66u8 {
+            base = 2
+            vc_pos += 2
+        } else if nxt == 111u8 || nxt == 79u8 {
+            base = 8
+            vc_pos += 2
+        }
+    }
+    var val: u64
+    var digits: usize
+    while vc_pos < vc_end {
+        let c = src[vc_pos as usize]
+        if c == 95u8 {
+            vc_pos += 1
+            continue
+        }
+        let d = vc_digit_val(c, base)
+        if d == 99 {
+            break
+        }
+        if val > (VBMax - d) / base {
+            return 0
+        }
+        val = val * base + d
+        digits += 1
+        vc_pos += 1
+    }
+    if digits == 0 {
+        return 0
+    }
+    // Reject float exponents / decimal points.
+    if vc_pos < vc_end {
+        let c = src[vc_pos as usize]
+        if c == 46u8 || c == 102u8 {
+            return 0
+        }
+    }
+    // Parse optional integer suffix.
+    var sfx_st = vc_pos
+    while vc_pos < vc_end && vc_is_ident_cont(src[vc_pos as usize]) {
+        vc_pos += 1
+    }
+    let has_sfx = vc_pos > sfx_st
+    var sfx: str = ""
+    if has_sfx {
+        sfx = src[sfx_st..vc_pos].as_str()
+    }
+    let max_i64_u: u64 = 9223372036854775807u64
+    let min_i64_mag: u64 = 9223372036854775808u64
+    if neg {
+        var lim = max_i64_u
+        if has_sfx {
+            lim = vb_signed_limit(sfx)
+            if lim == 0 {
+                return 0
+            }
+        }
+        if val > lim + 1u64 {
+            return 0
+        }
+        if val == min_i64_mag {
+            let i64_min: i64 = (0i64 - 9223372036854775807i64) - 1i64
+            return vb_signed_fixed(i64_min, lim)
+        }
+        return vb_signed_fixed(0i64 - (val as i64), lim)
+    }
+    if has_sfx {
+        let ulim = vb_limit(sfx)
+        if ulim != 0 {
+            if val > ulim {
+                return 0
+            }
+            return vb_widen(vb_fixed(VBNumber, val), ulim)
+        }
+        let slim = vb_signed_limit(sfx)
+        if slim != 0 {
+            if val > slim {
+                return 0
+            }
+            return vb_signed_fixed(val as i64, slim)
+        }
+        return 0
+    }
+    if val <= max_i64_u {
+        return vb_new(BlockValue.{ kind: VBNumber, low: val, high: val, limit: max_i64_u, signed: true, lit: true })
+    }
+    return vb_fixed(VBNumber, val)
+}
+
+func vc_parse_primary(src: []u8, depth: usize) -> usize {
+    if depth > VC_MAX_DEPTH || vb_budget == 0 {
+        return 0
+    }
+    vb_budget -= 1
+    vc_skip_ws(src)
+    if vc_match_tok(src, "(") {
+        let inner = vc_parse_or(src, depth + 1)
+        if inner == 0 || !vc_match_tok(src, ")") {
+            return 0
+        }
+        return inner
+    }
+    if vc_match_kw(src, "true") {
+        return vb_bool(true)
+    }
+    if vc_match_kw(src, "false") {
+        return vb_bool(false)
+    }
+    if vc_pos < vc_end && src[vc_pos as usize] >= 48u8 && src[vc_pos as usize] <= 57u8 {
+        return vc_parse_int(src, false)
+    }
+    if vc_pos < vc_end && vc_is_ident_start(src[vc_pos as usize]) {
+        let st = vc_pos
+        vc_pos += 1
+        while vc_pos < vc_end && vc_is_ident_cont(src[vc_pos as usize]) {
+            vc_pos += 1
+        }
+        let name = src[st..vc_pos].as_str()
+        // Reject calls, field access, indexing inside contract expressions.
+        vc_skip_ws(src)
+        if vc_pos < vc_end {
+            let nxt = src[vc_pos as usize]
+            if nxt == 40u8 || nxt == 46u8 || nxt == 91u8 {
+                return 0
+            }
+        }
+        return vc_lookup_contract_name(name)
+    }
+    return 0
+}
+
+func vc_parse_unary(src: []u8, depth: usize) -> usize {
+    if depth > VC_MAX_DEPTH || vb_budget == 0 {
+        return 0
+    }
+    vc_skip_ws(src)
+    if vc_match_tok(src, "!") {
+        let arg = vc_parse_unary(src, depth + 1)
+        if arg == 0 || !vb_formula(arg) {
+            return 0
+        }
+        if vb_terms[arg].kind != VBBool {
+            return vb_logic(VBNot, arg, 0)
+        }
+        return vb_bool(vb_terms[arg].low == 0)
+    }
+    if vc_match_tok(src, "-") {
+        vc_skip_ws(src)
+        if vc_pos < vc_end && src[vc_pos as usize] >= 48u8 && src[vc_pos as usize] <= 57u8 {
+            return vc_parse_int(src, true)
+        }
+        let arg = vc_parse_unary(src, depth + 1)
+        if arg == 0 || !vb_numeric(arg) {
+            return 0
+        }
+        let av = vb_effective(arg)
+        if !av.signed {
+            return 0
+        }
+        let min_lim = vb_signed_min(av.limit)
+        let a_lo = av.low as i64
+        let a_hi = av.high as i64
+        if a_lo <= min_lim {
+            return 0
+        }
+        return vb_new(BlockValue.{ kind: VBNumber, low: (0i64 - a_hi) as u64, high: (0i64 - a_lo) as u64, limit: av.limit, signed: true })
+    }
+    return vc_parse_primary(src, depth + 1)
+}
+
+func vc_apply_cast(id: usize, target: str) -> usize {
+    if id == 0 {
+        return 0
+    }
+    if vb_terms[id].lit && (vb_terms[id].low as i64) >= 0 {
+        let ulim = vb_limit(target)
+        if ulim != 0 && vb_terms[id].low <= ulim {
+            return vb_widen(vb_fixed(VBNumber, vb_terms[id].low), ulim)
+        }
+    }
+    if vb_terms[id].signed {
+        let widened = vb_widen(id, vb_signed_limit(target))
+        if widened != 0 && vb_terms[widened].lit {
+            var fixed = vb_terms[widened]
+            fixed.lit = false
+            return vb_new(fixed)
+        }
+        return widened
+    }
+    return vb_widen(id, vb_limit(target))
+}
+
+func vc_parse_cast(src: []u8, depth: usize) -> usize {
+    var left = vc_parse_unary(src, depth + 1)
+    if left == 0 {
+        return 0
+    }
+    while vc_match_kw(src, "as") {
+        vc_skip_ws(src)
+        let st = vc_pos
+        while vc_pos < vc_end && vc_is_ident_cont(src[vc_pos as usize]) {
+            vc_pos += 1
+        }
+        if vc_pos == st {
+            return 0
+        }
+        left = vc_apply_cast(left, src[st..vc_pos].as_str())
+        if left == 0 {
+            return 0
+        }
+    }
+    return left
+}
+
+func vc_parse_mul(src: []u8, depth: usize) -> usize {
+    var left = vc_parse_cast(src, depth + 1)
+    if left == 0 {
+        return 0
+    }
+    while vc_match_tok(src, "*") {
+        let right = vc_parse_cast(src, depth + 1)
+        if right == 0 {
+            return 0
+        }
+        left = vb_arithmetic("*", left, right)
+        if left == 0 {
+            return 0
+        }
+    }
+    return left
+}
+
+func vc_parse_add(src: []u8, depth: usize) -> usize {
+    var left = vc_parse_mul(src, depth + 1)
+    if left == 0 {
+        return 0
+    }
+    while true {
+        if vc_match_tok(src, "+") {
+            let right = vc_parse_mul(src, depth + 1)
+            if right == 0 {
+                return 0
+            }
+            left = vb_arithmetic("+", left, right)
+        } else if vc_match_tok(src, "-") {
+            let right = vc_parse_mul(src, depth + 1)
+            if right == 0 {
+                return 0
+            }
+            left = vb_arithmetic("-", left, right)
+        } else {
+            break
+        }
+        if left == 0 {
+            return 0
+        }
+    }
+    return left
+}
+
+func vc_parse_rel(src: []u8, depth: usize) -> usize {
+    var left = vc_parse_add(src, depth + 1)
+    if left == 0 {
+        return 0
+    }
+    while true {
+        var op: str = ""
+        if vc_match_tok(src, "<=") {
+            op = "<="
+        } else if vc_match_tok(src, ">=") {
+            op = ">="
+        } else if vc_match_tok(src, "<") {
+            op = "<"
+        } else if vc_match_tok(src, ">") {
+            op = ">"
+        } else {
+            break
+        }
+        let right = vc_parse_add(src, depth + 1)
+        if right == 0 {
+            return 0
+        }
+        left = vb_arithmetic(op, left, right)
+        if left == 0 {
+            return 0
+        }
+    }
+    return left
+}
+
+func vc_parse_eq(src: []u8, depth: usize) -> usize {
+    var left = vc_parse_rel(src, depth + 1)
+    if left == 0 {
+        return 0
+    }
+    while true {
+        var neg = false
+        if vc_match_tok(src, "==") {
+            neg = false
+        } else if vc_match_tok(src, "!=") {
+            neg = true
+        } else {
+            break
+        }
+        let right = vc_parse_rel(src, depth + 1)
+        if right == 0 {
+            return 0
+        }
+        if vb_formula(left) {
+            left = vb_equivalent(left, right, neg)
+        } else if neg {
+            left = vb_arithmetic("!=", left, right)
+        } else {
+            left = vb_arithmetic("==", left, right)
+        }
+        if left == 0 {
+            return 0
+        }
+    }
+    return left
+}
+
+func vc_parse_and(src: []u8, depth: usize) -> usize {
+    var left = vc_parse_eq(src, depth + 1)
+    if left == 0 {
+        return 0
+    }
+    while vc_match_tok(src, "&&") {
+        if !vb_formula(left) {
+            return 0
+        }
+        let known = vb_terms[left].kind == VBBool
+        if known && vb_terms[left].low == 0 {
+            // Keep consuming remaining && operands so `false && b && c` stays valid.
+            let saved_a = vb_assume_n
+            let prev_used = vb_used
+            vc_in_branch_assume += 1
+            let _ = vc_parse_eq(src, depth + 1)
+            vc_mark_new_branch_guarded(prev_used)
+            vc_in_branch_assume -= 1
+            vb_assume_n = saved_a
+            continue
+        }
+        let saved_a = vb_assume_n
+        let prev_used = vb_used
+        if !known {
+            if !vb_assume_formula(left, true, 0) {
+                vb_assume_n = saved_a
+                return vb_bool(false)
+            }
+        }
+        vc_in_branch_assume += 1
+        let right = vc_parse_eq(src, depth + 1)
+        vc_mark_new_branch_guarded(prev_used)
+        vc_in_branch_assume -= 1
+        vb_assume_n = saved_a
+        if right == 0 || !vb_formula(right) {
+            return 0
+        }
+        if known {
+            left = right
+        } else if vb_terms[right].kind == VBBool {
+            if vb_terms[right].low == 0 {
+                left = vb_bool(false)
+            }
+        } else {
+            left = vb_logic(VBAnd, left, right)
+        }
+        if left == 0 {
+            return 0
+        }
+    }
+    return left
+}
+
+func vc_parse_or(src: []u8, depth: usize) -> usize {
+    var left = vc_parse_and(src, depth + 1)
+    if left == 0 {
+        return 0
+    }
+    while vc_match_tok(src, "||") {
+        if !vb_formula(left) {
+            return 0
+        }
+        let known = vb_terms[left].kind == VBBool
+        if known && vb_terms[left].low == 1 {
+            let saved_a = vb_assume_n
+            let prev_used = vb_used
+            vc_in_branch_assume += 1
+            let _ = vc_parse_and(src, depth + 1)
+            vc_mark_new_branch_guarded(prev_used)
+            vc_in_branch_assume -= 1
+            vb_assume_n = saved_a
+            continue
+        }
+        let saved_a = vb_assume_n
+        let prev_used = vb_used
+        if !known {
+            if !vb_assume_formula(left, false, 0) {
+                vb_assume_n = saved_a
+                return vb_bool(true)
+            }
+        }
+        vc_in_branch_assume += 1
+        let right = vc_parse_and(src, depth + 1)
+        vc_mark_new_branch_guarded(prev_used)
+        vc_in_branch_assume -= 1
+        vb_assume_n = saved_a
+        if right == 0 || !vb_formula(right) {
+            return 0
+        }
+        if known {
+            left = right
+        } else if vb_terms[right].kind == VBBool {
+            if vb_terms[right].low == 1 {
+                left = vb_bool(true)
+            }
+        } else {
+            left = vb_logic(VBOr, left, right)
+        }
+        if left == 0 {
+            return 0
+        }
+    }
+    return left
+}
+
+func vc_parse_clause(src: []u8, st: u32, en: u32, allow_res: bool, res_id: usize, use_callee: bool) -> usize {
+    if en <= st || (en as usize) > src.len {
+        return 0
+    }
+    vc_pos = st
+    vc_end = en
+    vc_allow_result = allow_res
+    vc_result_id = res_id
+    vc_use_callee = use_callee
+    let id = vc_parse_or(src, 0)
+    vc_skip_ws(src)
+    if id == 0 || vc_pos != vc_end || !vb_formula(id) {
+        return 0
+    }
+    return id
+}
+
+func vc_extract_clauses(src: []u8, di: u32, want_post: bool, out_st: []mut u32, out_en: []mut u32, out_site: []mut u32, out_ok: []mut bool, out_ovf: &mut bool) -> usize {
+    var count: usize
+    * out_ovf = false
+    if g_ssym_attr_arg == 4294967295 {
+        return 0
+    }
+    let st = ast_attr_start[di]
+    let cnt = ast_attr_count[di]
+    for i in 0..cnt {
+        let ai = (st + i) as usize
+        let is_post = ast_src_eq(src, attr_name_start[ai], attr_name_end[ai], "ensures")
+        if is_post != want_post {
+            continue
+        }
+        if !want_post && !ast_src_eq(src, attr_name_start[ai], attr_name_end[ai], "requires") {
+            continue
+        }
+        let attr_nd = attr_node[ai]
+        var ch = lw_first[attr_nd]
+        var saw_arg = false
+        while ch != 0 {
+            if fl_sym(ch) == g_ssym_attr_arg {
+                saw_arg = true
+                if count >= out_st.len {
+                    *out_ovf = true
+                    break
+                }
+                let first = lw_first[ch]
+                let last = lw_last[ch]
+                var cst: u32
+                var cen: u32
+                var ok = true
+                if first == 0 || last == 0 {
+                    ok = false
+                } else if fl_sym(first) == g_sym_string_lit && first == last {
+                    let raw = fl_text(src, first)
+                    if raw.len < 3 || raw[0] != 34u8 || raw[raw.len - 1] != 34u8 || raw.contains("\\") || raw.contains("{") {
+                        ok = false
+                    } else {
+                        cst = lw_start[first] + 1
+                        cen = lw_start[first] + cst_size[first] - 1
+                    }
+                } else {
+                    cst = lw_start[first]
+                    cen = lw_start[last] + cst_size[last]
+                }
+                out_st[count] = cst
+                out_en[count] = cen
+                out_site[count] = attr_name_start[ai]
+                out_ok[count] = ok && cen > cst
+                count += 1
+            }
+            ch = lw_next[ch]
+        }
+        if !saw_arg {
+            if count < out_st.len {
+                out_st[count] = 0
+                out_en[count] = 0
+                out_site[count] = attr_name_start[ai]
+                out_ok[count] = false
+                count += 1
+            } else {
+                *out_ovf = true
+            }
+        }
+    }
+    return count
+}
+
+func vc_eval_expr(src: []u8, n: u32, depth: usize) -> usize {
+    if n == 0 || depth >= VC_MAX_DEPTH || vb_budget == 0 {
+        return 0
+    }
+    vb_budget -= 1
+    let kind = fl_sym(n)
+    let first = lw_first[n]
+    let last = lw_last[n]
+    if kind == fl_paren {
+        return vc_eval_expr(src, lw_next[first], depth + 1)
+    }
+    if kind == g_vs_int_lit {
+        let text = fl_text(src, n)
+        let is_signed_lit = text.contains("i") && !text.ends_with("usize")
+        let v = vf_literal(src, n)
+        if v.is_none() {
+            return 0
+        }
+        let raw_val = v ?? 0u64
+        if is_signed_lit {
+            for i in 0..text.len {
+                if text[i] == 105u8 {
+                    let lim = vb_signed_limit(text.bytes()[i..].as_str())
+                    if lim == 0 || raw_val > lim {
+                        return 0
+                    }
+                    return vb_signed_fixed(raw_val as i64, lim)
+                }
+            }
+            return 0
+        }
+        if text.contains("u") {
+            let num = vb_fixed(VBNumber, raw_val)
+            for i in 0..text.len {
+                if text[i] == 117u8 {
+                    let ulim = vb_limit(text.bytes()[i..].as_str())
+                    if ulim == 0 || raw_val > ulim {
+                        return 0
+                    }
+                    return vb_widen(num, ulim)
+                }
+            }
+            return 0
+        }
+        if raw_val <= 9223372036854775807u64 {
+            return vb_new(BlockValue.{ kind: VBNumber, low: raw_val, high: raw_val, limit: 9223372036854775807u64, signed: true, lit: true })
+        }
+        return vb_fixed(VBNumber, raw_val)
+    }
+    let txt = fl_text(src, n)
+    if txt == "true" {
+        return vb_bool(true)
+    }
+    if txt == "false" {
+        return vb_bool(false)
+    }
+    if lw_is_ident_sym(kind) {
+        return vc_lookup_body_name(txt)
+    }
+    if kind == g_vs_cast_expr {
+        let x = vc_eval_expr(src, first, depth + 1)
+        return vc_apply_cast(x, fl_text(src, last))
+    }
+    if kind == g_vs_unary_expr && fl_text(src, first) == "-" {
+        if fl_sym(last) == g_vs_int_lit {
+            let text = fl_text(src, last)
+            let v = vf_literal(src, last)
+            if v.is_none() {
+                return 0
+            }
+            let mag = v ?? 0u64
+            let max_i64_u: u64 = 9223372036854775807u64
+            let min_i64_mag: u64 = 9223372036854775808u64
+            var lim = max_i64_u
+            if text.contains("i") && !text.ends_with("isize") {
+                for i in 0..text.len {
+                    if text[i] == 105u8 {
+                        lim = vb_signed_limit(text.bytes()[i..].as_str())
+                        break
+                    }
+                }
+            } else if text.contains("u") {
+                return 0
+            }
+            if lim == 0 || mag > lim + 1u64 {
+                return 0
+            }
+            if mag == min_i64_mag {
+                let i64_min: i64 = (0i64 - 9223372036854775807i64) - 1i64
+                return vb_signed_fixed(i64_min, lim)
+            }
+            return vb_signed_fixed(0i64 - (mag as i64), lim)
+        }
+        let arg = vc_eval_expr(src, last, depth + 1)
+        if arg == 0 || !vb_numeric(arg) {
+            return 0
+        }
+        let av = vb_effective(arg)
+        if !av.signed {
+            return 0
+        }
+        let min_lim = vb_signed_min(av.limit)
+        let a_lo = av.low as i64
+        let a_hi = av.high as i64
+        if a_lo <= min_lim {
+            return 0
+        }
+        return vb_new(BlockValue.{ kind: VBNumber, low: (0i64 - a_hi) as u64, high: (0i64 - a_lo) as u64, limit: av.limit, signed: true })
+    }
+    if kind == g_vs_unary_expr && fl_text(src, first) == "!" {
+        let arg = vc_eval_expr(src, last, depth + 1)
+        if arg == 0 || !vb_formula(arg) {
+            return 0
+        }
+        if vb_terms[arg].kind != VBBool {
+            return vb_logic(VBNot, arg, 0)
+        }
+        return vb_bool(vb_terms[arg].low == 0)
+    }
+    if kind == fl_binary {
+        let left = vc_eval_expr(src, first, depth + 1)
+        if left == 0 {
+            return 0
+        }
+        let op = fl_text(src, lw_next[first])
+        if op == "&&" || op == "||" {
+            if !vb_formula(left) {
+                return 0
+            }
+            let known = vb_terms[left].kind == VBBool
+            if known && ((op == "&&" && vb_terms[left].low == 0) || (op == "||" && vb_terms[left].low == 1)) {
+                return left
+            }
+            let saved_a = vb_assume_n
+            let prev_used = vb_used
+            if !known {
+                if !vb_assume_formula(left, op == "&&", 0) {
+                    vb_assume_n = saved_a
+                    return vb_bool(op == "||")
+                }
+            }
+            vc_in_branch_assume += 1
+            let second = vc_eval_expr(src, last, depth + 1)
+            vc_mark_new_branch_guarded(prev_used)
+            vc_in_branch_assume -= 1
+            vb_assume_n = saved_a
+            if second == 0 || !vb_formula(second) {
+                return 0
+            }
+            if known {
+                return second
+            }
+            if vb_terms[second].kind == VBBool {
+                if op == "||" && vb_terms[second].low == 1 {
+                    return vb_bool(true)
+                }
+                if op == "&&" && vb_terms[second].low == 0 {
+                    return vb_bool(false)
+                }
+                return left
+            }
+            if op == "&&" {
+                return vb_logic(VBAnd, left, second)
+            }
+            return vb_logic(VBOr, left, second)
+        }
+        if op != "==" && op != "!=" && op != "<" && op != "<=" && op != ">" && op != ">=" && op != "+" && op != "-" && op != "*" {
+            return 0
+        }
+        let right = vc_eval_expr(src, last, depth + 1)
+        if right == 0 {
+            return 0
+        }
+        if (op == "==" || op == "!=") && vb_formula(left) {
+            return vb_equivalent(left, right, op == "!=")
+        }
+        let res = vb_arithmetic(op, left, right)
+        vc_mark_if_guarded(res)
+        return res
+    }
+    return 0
+}
+
+func vc_push_path(f: usize) -> bool {
+    if f == 0 || vc_path_n >= VC_MAX_PATH {
+        return false
+    }
+    vc_path[vc_path_n] = f
+    vc_path_n += 1
+    return true
+}
+
+func vc_build_implication(goal: usize) -> usize {
+    if goal == 0 || !vb_formula(goal) {
+        return 0
+    }
+    var imp = goal
+    var i = vc_path_n
+    while i > 0 {
+        i -= 1
+        let ant = vc_path[i]
+        if ant == 0 || !vb_formula(ant) {
+            continue
+        }
+        let neg = vb_logic(VBNot, ant, 0)
+        if neg == 0 {
+            return 0
+        }
+        imp = vb_logic(VBOr, neg, imp)
+        if imp == 0 {
+            return 0
+        }
+    }
+    return imp
+}
+
+func vc_prove_goal(goal: usize) -> bool {
+    if goal == 0 || !vb_formula(goal) {
+        return false
+    }
+    if vb_terms[goal].kind == VBBool && vb_terms[goal].low == 1 {
+        return true
+    }
+    let imp = vc_build_implication(goal)
+    if imp == 0 {
+        return false
+    }
+    var unsafe_disj = vc_has_guarded_in_disj(goal, true)
+    if !unsafe_disj {
+        for i in 0..vc_path_n {
+            if vc_has_guarded_in_disj(vc_path[i], false) {
+                unsafe_disj = true
+                break
+            }
+        }
+    }
+    vb_size = 0
+    vb_has_model = false
+    if !unsafe_disj && vb_refute(imp, false, 0, 0, 1) {
+        return true
+    }
+    if unsafe_disj {
+        // Trigger vb_has_model without trusting vb_refute across disjunctions.
+        vb_size = 0
+        vb_has_model = false
+        let _ = vb_refute(imp, false, 0, 0, 1)
+    }
+    if vb_finite(imp) {
+        return true
+    }
+    return false
+}
+
+func vc_find_callee(src: []u8, name: str) -> u32 {
+    if vc_cur_params_overflow {
+        return g_ast_decl_count
+    }
+    var li = vc_local_len
+    while li > 0 {
+        li -= 1
+        if vc_local_name[li] == name {
+            return g_ast_decl_count
+        }
+    }
+    for pi in 0..vc_all_param_count {
+        if vc_all_param_name[pi] == name {
+            return g_ast_decl_count
+        }
+    }
+    var found = g_ast_decl_count
+    for di in 0..g_ast_decl_count {
+        if ast_kind[di] != AST_DECL_FN || vc_has_receiver(src, ast_cst_node[di]) {
+            continue
+        }
+        if !ast_src_eq(src, ast_name_start[di], ast_name_end[di], name) {
+            continue
+        }
+        if found != g_ast_decl_count {
+            return g_ast_decl_count
+        }
+        found = di
+    }
+    return found
+}
+
+func vc_bind_params(src: []u8, fn_nd: u32, concrete: bool) -> bool {
+    vc_param_count = 0
+    vc_all_param_count = 0
+    vc_cur_params_overflow = false
+    vc_cur_all_scalar = true
+    vc_cur_signed_mask = 0
+    vb_parameters = 0
+    let params = fl_child(fn_nd, g_sym_param_list)
+    if params == 0 {
+        return true
+    }
+    var p = lw_first[params]
+    while p != 0 {
+        if fl_sym(p) == g_vs_param {
+            var id_nd = lw_first[p]
+            if fl_text(src, id_nd) == "mut" {
+                id_nd = lw_next[id_nd]
+            }
+            if lw_is_ident_sym(fl_sym(id_nd)) {
+                if vc_all_param_count >= VC_MAX_PARAMS {
+                    vc_cur_params_overflow = true
+                    vc_cur_all_scalar = false
+                    return false
+                }
+                vc_all_param_name[vc_all_param_count] = fl_text(src, id_nd)
+                vc_all_param_count += 1
+            } else {
+                vc_cur_params_overflow = true
+            }
+            if vc_param_count >= VC_MAX_PARAMS {
+                vc_cur_all_scalar = false
+                return false
+            }
+            let colon = lw_next[id_nd]
+            let ty_nd = lw_next[colon]
+            if !lw_is_ident_sym(fl_sym(id_nd)) || fl_text(src, colon) != ":" || ty_nd == 0 || lw_next[ty_nd] != 0 {
+                vc_cur_all_scalar = false
+                if lw_is_ident_sym(fl_sym(id_nd)) {
+                    vc_bind_local_typed(fl_text(src, id_nd), 0, 0, false, false, false)
+                }
+                p = lw_next[p]
+                continue
+            }
+            let pname = fl_text(src, id_nd)
+            for j in 0..vc_param_count {
+                if vc_param_name[j] == pname {
+                    vc_cur_all_scalar = false
+                    return false
+                }
+            }
+            let ty = fl_text(src, ty_nd)
+            var is_bool = ty == "bool"
+            var is_signed = false
+            var lim = vb_limit(ty)
+            if lim == 0 && !is_bool {
+                lim = vb_signed_limit(ty)
+                if lim != 0 {
+                    is_signed = true
+                }
+            }
+            if is_bool {
+                lim = 1
+            }
+            if lim == 0 {
+                vc_cur_all_scalar = false
+                vc_bind_local_typed(pname, 0, 0, false, false, false)
+                p = lw_next[p]
+                continue
+            }
+            var lo: u64
+            var hi = lim
+            if is_signed {
+                lo = vb_signed_min(lim) as u64
+                if vc_param_count < 8 {
+                    vc_cur_signed_mask |= (1u8 << (vc_param_count as u8))
+                }
+            }
+            if concrete {
+                if vc_param_count >= vc_replay_arity {
+                    return false
+                }
+                lo = vc_replay_vals[vc_param_count]
+                hi = lo
+            }
+            let raw_id = vb_new(BlockValue.{ kind: VBNumber, low: lo, high: hi, limit: lim, signed: is_signed })
+            if raw_id == 0 {
+                return false
+            }
+            var val_id = raw_id
+            if is_bool {
+                val_id = vb_arithmetic(">=", raw_id, vb_fixed(VBNumber, 1))
+                if val_id == 0 {
+                    return false
+                }
+            }
+            let idx = vc_param_count
+            vc_param_name[idx] = pname
+            vc_param_id[idx] = val_id
+            vc_param_arg_id[idx] = raw_id
+            vc_param_limit[idx] = lim
+            vc_param_signed[idx] = is_signed
+            vc_param_is_bool[idx] = is_bool
+            vc_bind_local_typed(pname, val_id, lim, is_signed, is_bool, true)
+            if vb_parameters < vb_arg_terms.len {
+                vb_arg_terms[vb_parameters] = raw_id
+            }
+            vb_parameters += 1
+            vc_param_count += 1
+        }
+        p = lw_next[p]
+    }
+    if !vc_cur_all_scalar {
+        // Prevent vb_finite from enumerating an incomplete parameter list.
+        vb_parameters = vb_arg_terms.len + 1
+    }
+    return true
+}
+
+func vc_assume_enclosing_reqs(src: []u8) -> bool {
+    for i in 0..vc_req_n {
+        if !vc_req_ok[i] {
+            continue
+        }
+        let id = vc_parse_clause(src, vc_req_st[i], vc_req_en[i], false, 0, false)
+        if id == 0 {
+            continue
+        }
+        if !vc_push_path(id) {
+            return true
+        }
+        if !vb_assume_formula(id, true, 0) {
+            return false
+        }
+    }
+    return true
+}
+
+func vc_reset_solver() {
+    vb_replay = false
+    vb_level = 0
+    vb_pure = true
+    vb_used = 0
+    vb_assume_n = 0
+    vb_guard_left = 0
+    vb_guard_right = 0
+    vb_in_general_guard = false
+    vb_budget = 8192
+    vb_has_model = false
+    vc_local_len = 0
+    vc_path_n = 0
+    vc_use_callee = false
+    vc_allow_result = false
+    vc_result_id = 0
+    vc_in_branch_assume = 0
+    for i in 0..vc_local_guarded.len {
+        vc_local_guarded[i] = false
+    }
+}
+
+func vc_replay_try(src: []u8, vals: []u64, arity: usize) -> bool {
+    let saved_replaying = vc_replaying
+    vc_reset_solver()
+    vc_replaying = true
+    vc_replay_unmodeled = false
+    vc_replay_done = false
+    vc_witness_hit = false
+    vc_replay_arity = arity
+    for j in 0..arity {
+        vc_replay_vals[j] = vals[j]
+    }
+    if !vc_bind_params(src, vc_cur_fn_node, true) {
+        vc_replaying = saved_replaying
+        return false
+    }
+    // Every enclosing @requires clause must concretely evaluate to true.
+    for i in 0..vc_req_n {
+        if !vc_req_ok[i] {
+            vc_replaying = saved_replaying
+            return false
+        }
+        let id = vc_parse_clause(src, vc_req_st[i], vc_req_en[i], false, 0, false)
+        if id == 0 || vb_terms[id].kind != VBBool || vb_terms[id].low != 1 {
+            vc_replaying = saved_replaying
+            return false
+        }
+    }
+    let _ = vc_walk_block(src, vc_cur_body, 0)
+    let hit = vc_witness_hit && !vc_replay_unmodeled
+    vc_replaying = saved_replaying
+    if hit {
+        vc_tmp_arity = arity
+        for j in 0..arity {
+            vc_tmp_wit[j] = vals[j]
+        }
+        return true
+    }
+    return false
+}
+
+func vc_find_witness(src: []u8, target_kind: u8, target_site: u32, target_clause: usize, target_callee: u32) -> bool {
+    vc_tmp_arity = 0
+    if !vc_cur_all_scalar || vc_param_count > vb_sample.len {
+        return false
+    }
+    let arity = vc_param_count
+    // Save domain bounds, constants, and solver model before overwriting vb_terms.
+    var limits: [8]u64
+    var signed_f: [8]bool
+    var bool_f: [8]bool
+    for j in 0..arity {
+        limits[j] = vc_param_limit[j]
+        signed_f[j] = vc_param_signed[j]
+        bool_f[j] = vc_param_is_bool[j]
+    }
+    var has_model = vc_saved_has_model
+    var model: [8]u64
+    for j in 0..arity {
+        model[j] = vc_saved_model[j]
+    }
+    var consts: [24]u64
+    var c_n: usize
+    for i in 1..vb_used + 1 {
+        let t = vb_terms[i]
+        if !vb_numeric(i) || t.low != t.high {
+            continue
+        }
+        var seen = false
+        for k in 0..c_n {
+            if consts[k] == t.low {
+                seen = true
+                break
+            }
+        }
+        if !seen && c_n < consts.len {
+            consts[c_n] = t.low
+            c_n += 1
+        }
+    }
+    // Save symbolic state we'll restore after witness search.
+    let saved_replaying = vc_replaying
+    let saved_replay_unmodeled = vc_replay_unmodeled
+    let saved_replay_done = vc_replay_done
+    let saved_witness_hit = vc_witness_hit
+    let saved_tk = vc_target_kind
+    let saved_ts = vc_target_site
+    let saved_tc = vc_target_clause
+    let saved_tcal = vc_target_callee
+    let saved_in_branch = vc_in_branch_assume
+    let saved_corrupt = vc_cur_corrupt
+    vc_target_kind = target_kind
+    vc_target_site = target_site
+    vc_target_clause = target_clause
+    vc_target_callee = target_callee
+    // Snapshot live symbolic locals/params/path/assumes/terms.
+    var saved_terms_n = vb_used
+    var saved_all_param_n = vc_all_param_count
+    var saved_all_param_names: [16]str
+    for j in 0..saved_all_param_n {
+        saved_all_param_names[j] = vc_all_param_name[j]
+    }
+    var saved_params_ovf = vc_cur_params_overflow
+    var saved_params: [16]usize
+    var saved_param_args: [16]usize
+    for j in 0..vc_param_count {
+        saved_params[j] = vc_param_id[j]
+        saved_param_args[j] = vc_param_arg_id[j]
+    }
+    var saved_locals_n = vc_local_len
+    var saved_local_names: [64]str
+    var saved_local_ids: [64]usize
+    var saved_local_lims: [64]u64
+    var saved_local_sigs: [64]bool
+    var saved_local_bools: [64]bool
+    var saved_local_known: [64]bool
+    for j in 0..saved_locals_n {
+        saved_local_names[j] = vc_local_name[j]
+        saved_local_ids[j] = vc_local_id[j]
+        saved_local_lims[j] = vc_local_limit[j]
+        saved_local_sigs[j] = vc_local_signed[j]
+        saved_local_bools[j] = vc_local_is_bool[j]
+        saved_local_known[j] = vc_local_known_type[j]
+    }
+    var saved_branch_guarded: [1024]bool
+    for j in 1..saved_terms_n + 1 {
+        saved_branch_guarded[j] = vc_local_guarded[j]
+    }
+    var saved_path_n = vc_path_n
+    var saved_paths: [32]usize
+    for j in 0..saved_path_n {
+        saved_paths[j] = vc_path[j]
+    }
+    var saved_assume_n = vb_assume_n
+    var saved_aid: [16]usize
+    var saved_alo: [16]u64
+    var saved_ahi: [16]u64
+    var saved_asig: [16]bool
+    for j in 0..saved_assume_n {
+        saved_aid[j] = vb_assume_id[j]
+        saved_alo[j] = vb_assume_lo[j]
+        saved_ahi[j] = vb_assume_hi[j]
+        saved_asig[j] = vb_assume_signed[j]
+    }
+    var saved_vb_terms: [1024]BlockValue
+    for j in 1..saved_terms_n + 1 {
+        saved_vb_terms[j] = vb_terms[j]
+    }
+    var saved_vb_params = vb_parameters
+    var saved_vb_arg_terms: [8]usize
+    for j in 0..vb_arg_terms.len {
+        saved_vb_arg_terms[j] = vb_arg_terms[j]
+    }
+    var saved_budget = vb_budget
+    var found = false
+    var sample: [8]u64
+    var trials: usize = 128
+    // 1. Try solver's proposed model first.
+    if has_model && trials > 0 {
+        trials -= 1
+        found = vc_replay_try(src, model[..], arity)
+    }
+    // 2. Try all-zero (covers 0-arg functions too).
+    if !found && trials > 0 {
+        for j in 0..arity {
+            sample[j] = 0
+        }
+        trials -= 1
+        found = vc_replay_try(src, sample[..], arity)
+    }
+    // 3. Try min/max corners for up to 6 params.
+    if !found && arity > 0 && arity <= 6 {
+        let corners: usize = 1 << arity
+        for bits in 0..corners {
+            if trials == 0 {
+                break
+            }
+            for j in 0..arity {
+                if signed_f[j] {
+                    sample[j] = vb_signed_min(limits[j]) as u64
+                } else {
+                    sample[j] = 0
+                }
+                if ((bits >> j) & 1) != 0 {
+                    sample[j] = limits[j]
+                }
+            }
+            trials -= 1
+            if vc_replay_try(src, sample[..], arity) {
+                found = true
+                break
+            }
+        }
+    }
+    // 4. Probe signed 0, -1, 1 around both zero and solver model.
+    if !found && arity > 0 {
+        let probes: [3]i64 = [0, -1, 1]
+        for j in 0..arity {
+            if !signed_f[j] || found || trials == 0 {
+                continue
+            }
+            for pv in probes {
+                if trials == 0 || found {
+                    break
+                }
+                for k in 0..arity {
+                    sample[k] = 0
+                }
+                sample[j] = pv as u64
+                trials -= 1
+                if vc_replay_try(src, sample[..], arity) {
+                    found = true
+                    break
+                }
+                if has_model && trials > 0 {
+                    for k in 0..arity {
+                        sample[k] = model[k]
+                    }
+                    sample[j] = pv as u64
+                    trials -= 1
+                    if vc_replay_try(src, sample[..], arity) {
+                        found = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    // 5. Vary one input at a time around constants (v, v-1, v+1).
+    if !found && arity > 0 {
+        for base_mode in 0..2 {
+            if found || (base_mode == 1 && !has_model) {
+                break
+            }
+            for ci in 0..c_n {
+                if found || trials == 0 {
+                    break
+                }
+                let v = consts[ci]
+                for j in 0..arity {
+                    if found || trials == 0 || bool_f[j] {
+                        continue
+                    }
+                    for k in 0..arity {
+                        if base_mode == 1 {
+                            sample[k] = model[k]
+                        } else {
+                            sample[k] = 0
+                        }
+                    }
+                    if signed_f[j] {
+                        let sv = v as i64
+                        let smin = vb_signed_min(limits[j])
+                        let smax = limits[j] as i64
+                        if sv >= smin && sv <= smax {
+                            if trials > 0 {
+                                sample[j] = sv as u64
+                                trials -= 1
+                                if vc_replay_try(src, sample[..], arity) {
+                                    found = true
+                                    break
+                                }
+                            }
+                            if sv > smin && trials > 0 {
+                                sample[j] = (sv - 1) as u64
+                                trials -= 1
+                                if vc_replay_try(src, sample[..], arity) {
+                                    found = true
+                                    break
+                                }
+                            }
+                            if sv < smax && trials > 0 {
+                                sample[j] = (sv + 1) as u64
+                                trials -= 1
+                                if vc_replay_try(src, sample[..], arity) {
+                                    found = true
+                                    break
+                                }
+                            }
+                        }
+                    } else if v <= limits[j] {
+                        if trials > 0 {
+                            sample[j] = v
+                            trials -= 1
+                            if vc_replay_try(src, sample[..], arity) {
+                                found = true
+                                break
+                            }
+                        }
+                        if v > 0 && trials > 0 {
+                            sample[j] = v - 1
+                            trials -= 1
+                            if vc_replay_try(src, sample[..], arity) {
+                                found = true
+                                break
+                            }
+                        }
+                        if v < limits[j] && trials > 0 {
+                            sample[j] = v + 1
+                            trials -= 1
+                            if vc_replay_try(src, sample[..], arity) {
+                                found = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Restore symbolic state completely.
+    vc_replaying = saved_replaying
+    vc_replay_unmodeled = saved_replay_unmodeled
+    vc_replay_done = saved_replay_done
+    vc_witness_hit = saved_witness_hit
+    vc_target_kind = saved_tk
+    vc_target_site = saved_ts
+    vc_target_clause = saved_tc
+    vc_target_callee = saved_tcal
+    vc_in_branch_assume = saved_in_branch
+    vc_cur_corrupt = saved_corrupt
+    vb_used = saved_terms_n
+    for j in 1..saved_terms_n + 1 {
+        vb_terms[j] = saved_vb_terms[j]
+        vc_local_guarded[j] = saved_branch_guarded[j]
+    }
+    for j in saved_terms_n + 1..vc_local_guarded.len {
+        vc_local_guarded[j] = false
+    }
+    vc_all_param_count = saved_all_param_n
+    for j in 0..saved_all_param_n {
+        vc_all_param_name[j] = saved_all_param_names[j]
+    }
+    vc_cur_params_overflow = saved_params_ovf
+    vc_param_count = arity
+    for j in 0..arity {
+        vc_param_id[j] = saved_params[j]
+        vc_param_arg_id[j] = saved_param_args[j]
+    }
+    vc_local_len = saved_locals_n
+    for j in 0..saved_locals_n {
+        vc_local_name[j] = saved_local_names[j]
+        vc_local_id[j] = saved_local_ids[j]
+        vc_local_limit[j] = saved_local_lims[j]
+        vc_local_signed[j] = saved_local_sigs[j]
+        vc_local_is_bool[j] = saved_local_bools[j]
+        vc_local_known_type[j] = saved_local_known[j]
+    }
+    vc_path_n = saved_path_n
+    for j in 0..saved_path_n {
+        vc_path[j] = saved_paths[j]
+    }
+    vb_assume_n = saved_assume_n
+    for j in 0..saved_assume_n {
+        vb_assume_id[j] = saved_aid[j]
+        vb_assume_lo[j] = saved_alo[j]
+        vb_assume_hi[j] = saved_ahi[j]
+        vb_assume_signed[j] = saved_asig[j]
+    }
+    vb_parameters = saved_vb_params
+    for j in 0..vb_arg_terms.len {
+        vb_arg_terms[j] = saved_vb_arg_terms[j]
+    }
+    vb_budget = saved_budget
+    vb_replay = false
+    vb_pure = true
+    vb_level = 0
+    return found
+}
+
+func vc_record_call_status(site: u32, status: u8, proved_inc: usize) {
+    var eff = status
+    if vc_cur_corrupt && eff == VC_STATUS_PROVED {
+        eff = VC_STATUS_UNPROVEN
+    }
+    var idx = vc_call_n
+    for i in 0..vc_call_n {
+        if vc_call_site[i] == site {
+            idx = i
+            break
+        }
+    }
+    if idx == vc_call_n {
+        if vc_call_n >= VC_MAX_CALL_SITES {
+            g_vf_overflow = true
+            return
+        }
+        vc_call_site[idx] = site
+        vc_call_status[idx] = VC_STATUS_PROVED
+        vc_call_proved[idx] = 0
+        vc_call_wit_arity[idx] = 0
+        vc_call_n += 1
+    }
+    if eff == VC_STATUS_COUNTEREXAMPLE {
+        vc_call_status[idx] = VC_STATUS_COUNTEREXAMPLE
+        vc_call_wit_arity[idx] = vc_tmp_arity
+        for j in 0..vc_tmp_arity {
+            vc_call_wit[idx][j] = vc_tmp_wit[j]
+        }
+    } else if eff == VC_STATUS_UNPROVEN && vc_call_status[idx] != VC_STATUS_COUNTEREXAMPLE {
+        vc_call_status[idx] = VC_STATUS_UNPROVEN
+    } else if eff == VC_STATUS_PROVED {
+        vc_call_proved[idx] += proved_inc
+    }
+}
+
+func vc_mark_calls_unproven(src: []u8, n: u32, depth: usize) {
+    if n == 0 || depth > 64 {
+        vc_cur_corrupt = true
+        return
+    }
+    if fl_sym(n) == g_vs_call_expr {
+        let head = lw_first[n]
+        if head != 0 && lw_is_ident_sym(fl_sym(head)) {
+            let callee_di = vc_find_callee(src, fl_text(src, head))
+            if callee_di != g_ast_decl_count && vc_fn_has_req[callee_di] != 0 {
+                vc_record_call_status(lw_start[n], VC_STATUS_UNPROVEN, 0)
+            }
+        }
+    }
+    var ch = lw_first[n]
+    while ch != 0 {
+        vc_mark_calls_unproven(src, ch, depth + 1)
+        ch = lw_next[ch]
+    }
+}
+
+func vc_check_call(src: []u8, call_nd: u32) {
+    let site = lw_start[call_nd]
+    let head = lw_first[call_nd]
+    if head == 0 || !lw_is_ident_sym(fl_sym(head)) {
+        if vc_replaying {
+            vc_replay_unmodeled = true
+        }
+        return
+    }
+    let callee_di = vc_find_callee(src, fl_text(src, head))
+    if vc_replaying && (vc_target_kind != VC_TGT_CALL || vc_target_site != site || callee_di != vc_target_callee) {
+        // Any executed call other than our target call could panic, fail, or mutate.
+        vc_replay_unmodeled = true
+        return
+    }
+    if callee_di == g_ast_decl_count || vc_fn_has_req[callee_di] == 0 {
+        if vc_replaying {
+            vc_replay_unmodeled = true
+        }
+        return
+    }
+    let callee_fn = ast_cst_node[callee_di]
+    if fl_child(callee_fn, g_ssym_type_params) != 0 {
+        if !vc_replaying {
+            vc_record_call_status(site, VC_STATUS_UNPROVEN, 0)
+        }
+        return
+    }
+    // Extract callee's @requires clauses.
+    var creq_st: [16]u32
+    var creq_en: [16]u32
+    var creq_site: [16]u32
+    var creq_ok: [16]bool
+    var creq_ovf = false
+    let creq_n = vc_extract_clauses(src, callee_di, false, creq_st[..], creq_en[..], creq_site[..], creq_ok[..], &mut creq_ovf)
+    if creq_n == 0 {
+        return
+    }
+    if creq_ovf {
+        if !vc_replaying {
+            vc_record_call_status(site, VC_STATUS_UNPROVEN, 0)
+        }
+        return
+    }
+    // Bind callee formal parameters to evaluated caller actual arguments.
+    let saved_callee_count = vc_callee_count
+    var saved_cname: [16]str
+    var saved_cid: [16]usize
+    for j in 0..saved_callee_count {
+        saved_cname[j] = vc_callee_name[j]
+        saved_cid[j] = vc_callee_id[j]
+    }
+    vc_callee_count = 0
+    let cparams = fl_child(callee_fn, g_sym_param_list)
+    var p: u32
+    if cparams != 0 {
+        p = lw_first[cparams]
+    }
+    var arg = lw_next[lw_next[head]]
+    let end = lw_last[call_nd]
+    var mismatch = false
+    var all_args_eval = true
+    while p != 0 {
+        if fl_sym(p) == g_vs_param {
+            if vc_callee_count >= VC_MAX_PARAMS || arg == 0 || arg == end {
+                mismatch = true
+                break
+            }
+            var id_nd = lw_first[p]
+            if fl_text(src, id_nd) == "mut" {
+                id_nd = lw_next[id_nd]
+            }
+            let colon = lw_next[id_nd]
+            let ty_nd = lw_next[colon]
+            if !lw_is_ident_sym(fl_sym(id_nd)) || fl_text(src, colon) != ":" || ty_nd == 0 || lw_next[ty_nd] != 0 {
+                all_args_eval = false
+                vc_callee_name[vc_callee_count] = fl_text(src, id_nd)
+                vc_callee_id[vc_callee_count] = 0
+                vc_callee_count += 1
+            } else {
+                let formal = fl_text(src, id_nd)
+                for j in 0..vc_callee_count {
+                    if vc_callee_name[j] == formal {
+                        mismatch = true
+                    }
+                }
+                let ty = fl_text(src, ty_nd)
+                var actual = vc_eval_expr(src, arg, 0)
+                if actual == 0 {
+                    all_args_eval = false
+                } else if ty == "bool" {
+                    actual = vc_coerce_to_type(actual, 1, false, true)
+                    if actual == 0 {
+                        all_args_eval = false
+                    }
+                } else {
+                    var ulim = vb_limit(ty)
+                    var want_signed = false
+                    if ulim == 0 {
+                        ulim = vb_signed_limit(ty)
+                        want_signed = ulim != 0
+                    }
+                    actual = vc_coerce_to_type(actual, ulim, want_signed, false)
+                    if actual == 0 {
+                        all_args_eval = false
+                    }
+                }
+                vc_callee_name[vc_callee_count] = formal
+                vc_callee_id[vc_callee_count] = actual
+                vc_callee_count += 1
+            }
+            arg = lw_next[arg]
+            if arg != end && fl_text(src, arg) == "," {
+                arg = lw_next[arg]
+            }
+        }
+        p = lw_next[p]
+    }
+    if mismatch || (arg != 0 && arg != end) {
+        if vc_replaying {
+            vc_replay_unmodeled = true
+        } else {
+            vc_record_call_status(site, VC_STATUS_UNPROVEN, 0)
+        }
+        vc_callee_count = saved_callee_count
+        for j in 0..saved_callee_count {
+            vc_callee_name[j] = saved_cname[j]
+            vc_callee_id[j] = saved_cid[j]
+        }
+        return
+    }
+    if vc_replaying {
+        if vc_target_kind == VC_TGT_CALL && vc_target_site == site && vc_target_callee == callee_di && vc_target_clause < creq_n {
+            if all_args_eval && creq_ok[vc_target_clause] {
+                let goal = vc_parse_clause(src, creq_st[vc_target_clause], creq_en[vc_target_clause], false, 0, true)
+                if goal != 0 && vb_terms[goal].kind == VBBool && vb_terms[goal].low == 0 {
+                    vc_witness_hit = true
+                } else if goal == 0 || vb_terms[goal].kind != VBBool {
+                    vc_replay_unmodeled = true
+                }
+            } else {
+                vc_replay_unmodeled = true
+            }
+            vc_replay_done = true
+        } else {
+            vc_replay_unmodeled = true
+        }
+        vc_callee_count = saved_callee_count
+        for j in 0..saved_callee_count {
+            vc_callee_name[j] = saved_cname[j]
+            vc_callee_id[j] = saved_cid[j]
+        }
+        return
+    }
+    for ri in 0..creq_n {
+        if !creq_ok[ri] {
+            vc_record_call_status(site, VC_STATUS_UNPROVEN, 0)
+            continue
+        }
+        let goal = vc_parse_clause(src, creq_st[ri], creq_en[ri], false, 0, true)
+        if vc_prove_goal(goal) {
+            vc_record_call_status(site, VC_STATUS_PROVED, 1)
+        } else {
+            vc_saved_has_model = vb_has_model
+            for j in 0..vb_model.len {
+                vc_saved_model[j] = vb_model[j]
+            }
+            // Restore callee table around recursive witness search!
+            let cur_cc = vc_callee_count
+            var cur_cn: [16]str
+            var cur_ci: [16]usize
+            for j in 0..cur_cc {
+                cur_cn[j] = vc_callee_name[j]
+                cur_ci[j] = vc_callee_id[j]
+            }
+            let hit = vc_find_witness(src, VC_TGT_CALL, site, ri, callee_di)
+            vc_callee_count = cur_cc
+            for j in 0..cur_cc {
+                vc_callee_name[j] = cur_cn[j]
+                vc_callee_id[j] = cur_ci[j]
+            }
+            if hit {
+                vc_record_call_status(site, VC_STATUS_COUNTEREXAMPLE, 0)
+            } else {
+                vc_record_call_status(site, VC_STATUS_UNPROVEN, 0)
+            }
+        }
+    }
+    vc_callee_count = saved_callee_count
+    for j in 0..saved_callee_count {
+        vc_callee_name[j] = saved_cname[j]
+        vc_callee_id[j] = saved_cid[j]
+    }
+}
+
+func vc_shadow_pattern_idents(src: []u8, n: u32, depth: usize) {
+    if n == 0 || depth > 32 {
+        return
+    }
+    if lw_is_ident_sym(fl_sym(n)) {
+        vc_bind_local(fl_text(src, n), 0)
+        return
+    }
+    var ch = lw_first[n]
+    while ch != 0 {
+        vc_shadow_pattern_idents(src, ch, depth + 1)
+        ch = lw_next[ch]
+    }
+}
+
+func vc_invalidate_and_shadow_pattern(src: []u8, n: u32, depth: usize) {
+    let eq = fl_after(src, n, "=")
+    if eq != 0 {
+        vc_scan_expr(src, eq, depth + 1)
+    }
+    var ch = lw_first[n]
+    while ch != 0 && fl_text(src, ch) != "=" {
+        if fl_sym(ch) == g_vs_var_spec {
+            let vval = fl_after(src, ch, "=")
+            if vval != 0 {
+                vc_scan_expr(src, vval, depth + 1)
+            }
+            let vname = lw_first[ch]
+            if vname != 0 && lw_is_ident_sym(fl_sym(vname)) {
+                vc_bind_local(fl_text(src, vname), 0)
+            }
+        } else if fl_text(src, ch) != "let" && fl_text(src, ch) != "var" {
+            vc_shadow_pattern_idents(src, ch, 0)
+        }
+        ch = lw_next[ch]
+    }
+}
+
+func vc_invalidate_subtree(src: []u8, n: u32, depth: usize) {
+    if n == 0 || depth > 64 {
+        return
+    }
+    let sym = fl_sym(n)
+    if sym == g_vs_assign_stmt {
+        let lhs = lw_first[n]
+        if lhs != 0 && lw_is_ident_sym(fl_sym(lhs)) {
+            vc_invalidate_local(fl_text(src, lhs))
+        } else if lhs != 0 {
+            vc_invalidate_local(fl_text(src, fl_base(src, lhs)))
+        }
+    } else if vf_lends(src, n) {
+        let base = fl_base(src, lw_last[n])
+        if base != 0 && lw_is_ident_sym(fl_sym(base)) {
+            vc_invalidate_local(fl_text(src, base))
+        }
+    }
+    var ch = lw_first[n]
+    while ch != 0 {
+        vc_invalidate_subtree(src, ch, depth + 1)
+        ch = lw_next[ch]
+    }
+}
+
+func vc_scan_expr(src: []u8, n: u32, depth: usize) {
+    if n == 0 || vc_replay_done || vc_replay_unmodeled {
+        return
+    }
+    if depth > VC_MAX_DEPTH {
+        vc_cur_corrupt = true
+        vc_mark_unproven()
+        return
+    }
+    let sym = fl_sym(n)
+    if sym == vc_lambda_sym {
+        // Lambda creation does not execute its body immediately and introduces
+        // its own parameter frame. Do not scan it as inline caller code.
+        if vc_replaying {
+            return
+        }
+        vc_invalidate_subtree(src, n, 0)
+        return
+    }
+    if sym == fl_binary {
+        let first = lw_first[n]
+        let op = fl_text(src, lw_next[first])
+        let last = lw_last[n]
+        if vc_replaying && (op == "/" || op == "%") {
+            vc_replay_unmodeled = true
+            return
+        }
+        if op == "&&" || op == "||" {
+            vc_scan_expr(src, first, depth + 1)
+            if vc_replay_done || vc_replay_unmodeled {
+                return
+            }
+            let l_id = vc_eval_expr(src, first, 0)
+            if vc_replaying {
+                if l_id == 0 || vb_terms[l_id].kind != VBBool {
+                    vc_replay_unmodeled = true
+                    return
+                }
+                if (op == "&&" && vb_terms[l_id].low == 0) || (op == "||" && vb_terms[l_id].low == 1) {
+                    return
+                }
+                vc_scan_expr(src, last, depth + 1)
+                return
+            }
+            let saved_a = vb_assume_n
+            let saved_p = vc_path_n
+            let saved_len = vc_local_len
+            let prev_used = vb_used
+            var before: [64]usize
+            var before_ok: [64]bool
+            var before_lo: [64]u64
+            var before_hi: [64]u64
+            var before_lim: [64]u64
+            var before_sig: [64]bool
+            for i in 0..saved_len {
+                before[i] = vc_local_id[i]
+                var lo: u64
+                var hi: u64
+                var lim: u64
+                var sig = false
+                before_ok[i] = vc_term_bounds(before[i], &mut lo, &mut hi, &mut lim, &mut sig)
+                before_lo[i] = lo
+                before_hi[i] = hi
+                before_lim[i] = lim
+                before_sig[i] = sig
+            }
+            if l_id != 0 && vb_formula(l_id) {
+                let l_known = vb_terms[l_id].kind == VBBool
+                var assume_val = op == "&&"
+                var path_f = l_id
+                if !assume_val {
+                    path_f = vb_logic(VBNot, l_id, 0)
+                }
+                if !vc_push_path(path_f) {
+                    vb_assume_n = saved_a
+                    vc_path_n = saved_p
+                    vc_scan_expr(src, last, depth + 1)
+                    if !l_known || (op == "&&" && vb_terms[l_id].low == 0) || (op == "||" && vb_terms[l_id].low == 1) {
+                        for i in 0..saved_len {
+                            var lo: u64
+                            var hi: u64
+                            var lim: u64
+                            var sig = false
+                            let aok = vc_term_bounds(vc_local_id[i], &mut lo, &mut hi, &mut lim, &mut sig)
+                            vc_local_id[i] = vc_join_var(before[i], before_ok[i], before_lo[i], before_hi[i], before_lim[i], before_sig[i], vc_local_id[i], aok, lo, hi, lim, sig)
+                        }
+                    }
+                    return
+                }
+                let feasible = vb_assume_formula(l_id, assume_val, 0)
+                if !feasible {
+                    vb_assume_n = saved_a
+                    vc_path_n = saved_p
+                    return
+                }
+                vc_in_branch_assume += 1
+                vc_scan_expr(src, last, depth + 1)
+                vc_mark_new_branch_guarded(prev_used)
+                vc_in_branch_assume -= 1
+                vb_assume_n = saved_a
+                vc_path_n = saved_p
+                if !l_known {
+                    for i in 0..saved_len {
+                        var lo: u64
+                        var hi: u64
+                        var lim: u64
+                        var sig = false
+                        let aok = vc_term_bounds(vc_local_id[i], &mut lo, &mut hi, &mut lim, &mut sig)
+                        vc_local_id[i] = vc_join_var(before[i], before_ok[i], before_lo[i], before_hi[i], before_lim[i], before_sig[i], vc_local_id[i], aok, lo, hi, lim, sig)
+                    }
+                }
+                return
+            }
+            vc_scan_expr(src, last, depth + 1)
+            vb_assume_n = saved_a
+            vc_path_n = saved_p
+            for i in 0..saved_len {
+                var lo: u64
+                var hi: u64
+                var lim: u64
+                var sig = false
+                let aok = vc_term_bounds(vc_local_id[i], &mut lo, &mut hi, &mut lim, &mut sig)
+                vc_local_id[i] = vc_join_var(before[i], before_ok[i], before_lo[i], before_hi[i], before_lim[i], before_sig[i], vc_local_id[i], aok, lo, hi, lim, sig)
+            }
+            return
+        }
+    }
+    if sym == g_vs_call_expr {
+        let head = lw_first[n]
+        let end = lw_last[n]
+        var ch = lw_next[lw_next[head]]
+        while ch != 0 && ch != end {
+            if fl_text(src, ch) != "," {
+                vc_scan_expr(src, ch, depth + 1)
+                if vc_replay_done || vc_replay_unmodeled {
+                    return
+                }
+            }
+            ch = lw_next[ch]
+        }
+        vc_check_call(src, n)
+        return
+    }
+    if vc_replaying && (sym == g_vs_index_expr || sym == g_ssym_field_expr || sym == g_vs_try || sym == g_vs_chan) {
+        vc_replay_unmodeled = true
+        return
+    }
+    if vf_lends(src, n) {
+        if vc_replaying {
+            vc_replay_unmodeled = true
+            return
+        }
+        let base = fl_base(src, lw_last[n])
+        if base != 0 && lw_is_ident_sym(fl_sym(base)) {
+            vc_invalidate_local(fl_text(src, base))
+        }
+        return
+    }
+    if sym == fl_if {
+        if vc_replaying {
+            vc_replay_unmodeled = true
+            return
+        }
+        let _ = vc_walk_if(src, n, depth + 1)
+        return
+    }
+    if sym == g_vs_match_expr {
+        if vc_replaying {
+            vc_replay_unmodeled = true
+            return
+        }
+        if vc_subtree_has_return(n, 0) {
+            vc_mark_unproven()
+        }
+        vc_invalidate_subtree(src, n, 0)
+        var ch = lw_first[n]
+        while ch != 0 {
+            if fl_sym(ch) == g_sym_block {
+                vc_mark_calls_unproven(src, ch, 0)
+            } else {
+                vc_scan_expr(src, ch, depth + 1)
+            }
+            ch = lw_next[ch]
+        }
+        return
+    }
+    if sym == g_sym_block {
+        if vc_replaying {
+            vc_replay_unmodeled = true
+            return
+        }
+        if vc_subtree_has_return(n, 0) {
+            vc_mark_unproven()
+        }
+        vc_mark_calls_unproven(src, n, 0)
+        vc_invalidate_subtree(src, n, 0)
+        return
+    }
+    var ch = lw_first[n]
+    while ch != 0 {
+        vc_scan_expr(src, ch, depth + 1)
+        if vc_replay_done || vc_replay_unmodeled {
+            return
+        }
+        ch = lw_next[ch]
+    }
+}
+
+func vc_term_bounds(id: usize, out_lo: &mut u64, out_hi: &mut u64, out_lim: &mut u64, out_sig: &mut bool) -> bool {
+    if id == 0 || !vb_numeric(id) {
+        return false
+    }
+    let e = vb_effective(id)
+    * out_lo = e.low
+    * out_hi = e.high
+    * out_lim = e.limit
+    * out_sig = e.signed
+    return true
+}
+
+func vc_join_var(then_id: usize, then_ok: bool, then_lo: u64, then_hi: u64, then_lim: u64, then_sig: bool, else_id: usize, else_ok: bool, else_lo: u64, else_hi: u64, else_lim: u64, else_sig: bool) -> usize {
+    if then_id == 0 || else_id == 0 {
+        return 0
+    }
+    if vb_same(then_id, else_id) {
+        return then_id
+    }
+    if !then_ok || !else_ok || then_lim != else_lim || then_sig != else_sig {
+        return 0
+    }
+    var lo = then_lo
+    var hi = then_hi
+    if then_sig {
+        if (else_lo as i64) < (lo as i64) {
+            lo = else_lo
+        }
+        if (else_hi as i64) > (hi as i64) {
+            hi = else_hi
+        }
+    } else {
+        if else_lo < lo {
+            lo = else_lo
+        }
+        if else_hi > hi {
+            hi = else_hi
+        }
+    }
+    return vb_new(BlockValue.{ kind: VBNumber, low: lo, high: hi, limit: then_lim, signed: then_sig })
+}
+
+func vc_check_return(src: []u8, ret_nd: u32) {
+    let first = lw_first[ret_nd]
+    let expr = lw_next[first]
+    let has_expr = expr != 0 && fl_text(src, expr) != ";"
+    if has_expr {
+        vc_scan_expr(src, expr, 0)
+        if vc_replay_done || vc_replay_unmodeled {
+            return
+        }
+    }
+    if vc_ens_n == 0 {
+        return
+    }
+    if !vc_replaying {
+        vc_ens_saw_return = true
+    }
+    var res_id: usize
+    if has_expr {
+        res_id = vc_eval_expr(src, expr, 0)
+        if res_id != 0 {
+            if vc_cur_ret_known {
+                res_id = vc_coerce_to_type(res_id, vc_cur_ret_limit, vc_cur_ret_signed, vc_cur_ret_is_bool)
+            } else if vb_numeric(res_id) {
+                // Refuse numeric returns whose declared destination width is unknown
+                // (prevents bypassing narrowing/overflow checks).
+                res_id = 0
+            }
+        }
+    }
+    if vc_replaying {
+        if vc_target_kind == VC_TGT_ENSURES && vc_target_clause < vc_ens_n {
+            if res_id == 0 || !vc_ens_ok[vc_target_clause] {
+                vc_replay_unmodeled = true
+                return
+            }
+            let goal = vc_parse_clause(src, vc_ens_st[vc_target_clause], vc_ens_en[vc_target_clause], true, res_id, false)
+            if goal == 0 || vb_terms[goal].kind != VBBool {
+                vc_replay_unmodeled = true
+                return
+            }
+            if vb_terms[goal].low == 0 {
+                vc_witness_hit = true
+            }
+            vc_replay_done = true
+        }
+        return
+    }
+    for ci in 0..vc_ens_n {
+        if !vc_ens_ok[ci] || res_id == 0 {
+            if vc_ens_status[ci] != VC_STATUS_COUNTEREXAMPLE {
+                vc_ens_status[ci] = VC_STATUS_UNPROVEN
+            }
+            continue
+        }
+        let goal = vc_parse_clause(src, vc_ens_st[ci], vc_ens_en[ci], true, res_id, false)
+        if vc_prove_goal(goal) {
+            continue
+        }
+        vc_saved_has_model = vb_has_model
+        for j in 0..vb_model.len {
+            vc_saved_model[j] = vb_model[j]
+        }
+        if vc_find_witness(src, VC_TGT_ENSURES, lw_start[ret_nd], ci, vc_cur_di) {
+            vc_ens_status[ci] = VC_STATUS_COUNTEREXAMPLE
+            vc_ens_wit_arity[ci] = vc_tmp_arity
+            for j in 0..vc_tmp_arity {
+                vc_ens_wit[ci][j] = vc_tmp_wit[j]
+            }
+        } else if vc_ens_status[ci] != VC_STATUS_COUNTEREXAMPLE {
+            vc_ens_status[ci] = VC_STATUS_UNPROVEN
+        }
+    }
+}
+
+func vc_walk_if(src: []u8, n: u32, depth: usize) -> bool {
+    if depth > VC_MAX_DEPTH {
+        vc_cur_corrupt = true
+        vc_mark_unproven()
+        return false
+    }
+    let cond = lw_next[lw_first[n]]
+    let body = lw_next[cond]
+    if cond == 0 || body == 0 || fl_sym(body) != g_sym_block {
+        vc_mark_unproven()
+        return false
+    }
+    vc_scan_expr(src, cond, depth + 1)
+    if vc_replay_done || vc_replay_unmodeled {
+        return false
+    }
+    let cond_id = vc_eval_expr(src, cond, 0)
+    let has_else = body != lw_last[n]
+    var els: u32
+    if has_else {
+        let kw = lw_next[body]
+        if fl_text(src, kw) == "else" {
+            els = lw_next[kw]
+        }
+    }
+    if vc_replaying {
+        if cond_id == 0 || vb_terms[cond_id].kind != VBBool {
+            vc_replay_unmodeled = true
+            return false
+        }
+        if vb_terms[cond_id].low != 0 {
+            return vc_walk_block(src, body, depth + 1)
+        }
+        if els != 0 {
+            if fl_sym(els) == fl_if {
+                return vc_walk_if(src, els, depth + 1)
+            }
+            if fl_sym(els) == g_sym_block {
+                return vc_walk_block(src, els, depth + 1)
+            }
+            vc_replay_unmodeled = true
+        }
+        return false
+    }
+    let known = cond_id != 0 && vb_terms[cond_id].kind == VBBool
+    if known && vb_terms[cond_id].low != 0 {
+        return vc_walk_block(src, body, depth + 1)
+    }
+    if known && vb_terms[cond_id].low == 0 {
+        if els != 0 {
+            if fl_sym(els) == fl_if {
+                return vc_walk_if(src, els, depth + 1)
+            }
+            if fl_sym(els) == g_sym_block {
+                return vc_walk_block(src, els, depth + 1)
+            }
+        }
+        return false
+    }
+    let saved_len = vc_local_len
+    let saved_a = vb_assume_n
+    let saved_p = vc_path_n
+    var before: [64]usize
+    for i in 0..saved_len {
+        before[i] = vc_local_id[i]
+    }
+    var then_exit = false
+    var then_feasible = true
+    var then_ids: [64]usize
+    var then_ok: [64]bool
+    var then_lo: [64]u64
+    var then_hi: [64]u64
+    var then_lim: [64]u64
+    var then_sig: [64]bool
+    if cond_id != 0 && vb_formula(cond_id) {
+        if vc_push_path(cond_id) {
+            then_feasible = vb_assume_formula(cond_id, true, 0)
+        }
+    }
+    if then_feasible {
+        then_exit = vc_walk_block(src, body, depth + 1)
+    } else {
+        then_exit = true
+    }
+    for i in 0..saved_len {
+        then_ids[i] = vc_local_id[i]
+        var lo: u64
+        var hi: u64
+        var lim: u64
+        var sig = false
+        then_ok[i] = vc_term_bounds(then_ids[i], &mut lo, &mut hi, &mut lim, &mut sig)
+        then_lo[i] = lo
+        then_hi[i] = hi
+        then_lim[i] = lim
+        then_sig[i] = sig
+    }
+    let then_a = vb_assume_n
+    let then_p = vc_path_n
+    var then_aid: [16]usize
+    var then_alo: [16]u64
+    var then_ahi: [16]u64
+    var then_asig: [16]bool
+    for i in 0..then_a {
+        then_aid[i] = vb_assume_id[i]
+        then_alo[i] = vb_assume_lo[i]
+        then_ahi[i] = vb_assume_hi[i]
+        then_asig[i] = vb_assume_signed[i]
+    }
+    var then_paths: [32]usize
+    for i in 0..then_p {
+        then_paths[i] = vc_path[i]
+    }
+    vc_local_len = saved_len
+    for i in 0..saved_len {
+        vc_local_id[i] = before[i]
+    }
+    vb_assume_n = saved_a
+    vc_path_n = saved_p
+    var else_exit = false
+    var else_feasible = true
+    var not_cond: usize
+    if cond_id != 0 && vb_formula(cond_id) {
+        not_cond = vb_logic(VBNot, cond_id, 0)
+        if vc_push_path(not_cond) {
+            else_feasible = vb_assume_formula(cond_id, false, 0)
+        }
+    }
+    if else_feasible && els != 0 {
+        if fl_sym(els) == fl_if {
+            else_exit = vc_walk_if(src, els, depth + 1)
+        } else if fl_sym(els) == g_sym_block {
+            else_exit = vc_walk_block(src, els, depth + 1)
+        }
+    } else if !else_feasible {
+        else_exit = true
+    }
+    var else_ids: [64]usize
+    var else_ok: [64]bool
+    var else_lo: [64]u64
+    var else_hi: [64]u64
+    var else_lim: [64]u64
+    var else_sig: [64]bool
+    for i in 0..saved_len {
+        else_ids[i] = vc_local_id[i]
+        var lo: u64
+        var hi: u64
+        var lim: u64
+        var sig = false
+        else_ok[i] = vc_term_bounds(else_ids[i], &mut lo, &mut hi, &mut lim, &mut sig)
+        else_lo[i] = lo
+        else_hi[i] = hi
+        else_lim[i] = lim
+        else_sig[i] = sig
+    }
+    if then_exit && else_exit {
+        vc_local_len = saved_len
+        vb_assume_n = saved_a
+        vc_path_n = saved_p
+        return true
+    }
+    if then_exit && !else_exit {
+        // Preserve else's full post-state (including inner else-if fallthrough
+        // conditions such as `!(x > hi)` in `if x < lo { return } else if x > hi { return }`).
+        vc_local_len = saved_len
+        for i in 0..saved_len {
+            vc_local_id[i] = else_ids[i]
+        }
+        return false
+    }
+    if !then_exit && else_exit {
+        vc_local_len = saved_len
+        for i in 0..saved_len {
+            vc_local_id[i] = then_ids[i]
+        }
+        vb_assume_n = then_a
+        for i in 0..then_a {
+            vb_assume_id[i] = then_aid[i]
+            vb_assume_lo[i] = then_alo[i]
+            vb_assume_hi[i] = then_ahi[i]
+            vb_assume_signed[i] = then_asig[i]
+        }
+        vc_path_n = then_p
+        for i in 0..then_p {
+            vc_path[i] = then_paths[i]
+        }
+        return false
+    }
+    vc_local_len = saved_len
+    vb_assume_n = saved_a
+    vc_path_n = saved_p
+    for i in 0..saved_len {
+        vc_local_id[i] = vc_join_var(then_ids[i], then_ok[i], then_lo[i], then_hi[i], then_lim[i], then_sig[i], else_ids[i], else_ok[i], else_lo[i], else_hi[i], else_lim[i], else_sig[i])
+    }
+    return false
+}
+
+func vc_walk_stmt(src: []u8, n: u32, depth: usize) -> bool {
+    if vc_replay_done || vc_replay_unmodeled {
+        return false
+    }
+    if depth > VC_MAX_DEPTH {
+        vc_cur_corrupt = true
+        vc_mark_unproven()
+        return false
+    }
+    let kind = fl_sym(n)
+    if kind == g_vs_let_stmt || kind == g_vs_var_stmt {
+        let spec = fl_child(n, g_vs_var_spec)
+        if spec == 0 || lw_next[spec] != 0 {
+            if vc_replaying {
+                vc_replay_unmodeled = true
+                return false
+            }
+            vc_invalidate_and_shadow_pattern(src, n, depth + 1)
+            return false
+        }
+        let name_nd = lw_first[spec]
+        if !lw_is_ident_sym(fl_sym(name_nd)) {
+            if vc_replaying {
+                vc_replay_unmodeled = true
+            }
+            return false
+        }
+        let val_nd = fl_after(src, spec, "=")
+        var id: usize
+        if val_nd != 0 {
+            vc_scan_expr(src, val_nd, depth + 1)
+            if vc_replay_done || vc_replay_unmodeled {
+                return false
+            }
+            id = vc_eval_expr(src, val_nd, 0)
+        }
+        let ty_nd = fl_after(src, spec, ":")
+        var decl_lim: u64
+        var decl_sig = false
+        var decl_bool = false
+        var decl_known = false
+        if ty_nd != 0 {
+            let ty = fl_text(src, ty_nd)
+            if ty == "bool" {
+                decl_bool = true
+                decl_lim = 1
+                decl_known = true
+            } else {
+                let ulim = vb_limit(ty)
+                if ulim != 0 {
+                    decl_lim = ulim
+                    decl_sig = false
+                    decl_known = true
+                } else {
+                    let slim = vb_signed_limit(ty)
+                    if slim != 0 {
+                        decl_lim = slim
+                        decl_sig = true
+                        decl_known = true
+                    }
+                }
+            }
+        }
+        if val_nd == 0 && decl_known {
+            if decl_bool {
+                id = vb_bool(false)
+            } else if decl_sig {
+                id = vb_signed_fixed(0, decl_lim)
+            } else {
+                id = vb_widen(vb_fixed(VBNumber, 0), decl_lim)
+            }
+        }
+        if vc_replaying && id == 0 {
+            vc_replay_unmodeled = true
+            return false
+        }
+        if id != 0 && decl_known {
+            id = vc_coerce_to_type(id, decl_lim, decl_sig, decl_bool)
+        } else if id != 0 && ty_nd != 0 {
+            id = 0
+        }
+        if id != 0 && vb_terms[id].lit {
+            var fixed = vb_terms[id]
+            fixed.lit = false
+            id = vb_new(fixed)
+        }
+        if id != 0 && !decl_known {
+            if vb_formula(id) {
+                decl_bool = true
+                decl_lim = 1
+                decl_known = true
+            } else if vb_numeric(id) {
+                decl_lim = vb_terms[id].limit
+                decl_sig = vb_terms[id].signed
+                decl_known = true
+            }
+        }
+        if vc_replaying && id == 0 {
+            vc_replay_unmodeled = true
+            return false
+        }
+        vc_bind_local_typed(fl_text(src, name_nd), id, decl_lim, decl_sig, decl_bool, decl_known)
+        return false
+    }
+    if kind == g_vs_assign_stmt {
+        let lhs = lw_first[n]
+        let op_nd = lw_next[lhs]
+        let rhs = lw_next[op_nd]
+        if lhs != 0 && !lw_is_ident_sym(fl_sym(lhs)) {
+            if vc_replaying {
+                vc_replay_unmodeled = true
+                return false
+            }
+            vc_scan_expr(src, lhs, depth + 1)
+        }
+        if rhs != 0 {
+            vc_scan_expr(src, rhs, depth + 1)
+            if vc_replay_done || vc_replay_unmodeled {
+                return false
+            }
+        }
+        if lhs != 0 && lw_is_ident_sym(fl_sym(lhs)) {
+            let name = fl_text(src, lhs)
+            let op = fl_text(src, op_nd)
+            // Coerce assigned value to the destination variable's declared type
+            // so e.g. `var x: u8 = 0; x = 255; x += 1` keeps u8 width & overflow checks.
+            var slot = vc_local_len
+            var li = vc_local_len
+            while li > 0 {
+                li -= 1
+                if vc_local_name[li] == name {
+                    slot = li
+                    break
+                }
+            }
+            var next_id: usize
+            if slot < vc_local_len && vc_local_known_type[slot] {
+                if op == "=" {
+                    next_id = vc_coerce_to_type(vc_eval_expr(src, rhs, 0), vc_local_limit[slot], vc_local_signed[slot], vc_local_is_bool[slot])
+                } else if op == "+=" || op == "-=" || op == "*=" {
+                    let cur_id = vc_local_id[slot]
+                    let r_id = vc_coerce_to_type(vc_eval_expr(src, rhs, 0), vc_local_limit[slot], vc_local_signed[slot], vc_local_is_bool[slot])
+                    next_id = 0
+                    if cur_id != 0 && r_id != 0 {
+                        if op == "+=" {
+                            next_id = vb_arithmetic("+", cur_id, r_id)
+                        } else if op == "-=" {
+                            next_id = vb_arithmetic("-", cur_id, r_id)
+                        } else {
+                            next_id = vb_arithmetic("*", cur_id, r_id)
+                        }
+                    }
+                }
+            } else {
+                next_id = 0
+            }
+            if next_id != 0 && vb_terms[next_id].lit {
+                var fixed = vb_terms[next_id]
+                fixed.lit = false
+                next_id = vb_new(fixed)
+            }
+            if vc_replaying && next_id == 0 {
+                vc_replay_unmodeled = true
+                return false
+            }
+            vc_set_local(name, next_id)
+        } else if lhs != 0 {
+            vc_invalidate_local(fl_text(src, fl_base(src, lhs)))
+        }
+        return false
+    }
+    if kind == fl_if {
+        return vc_walk_if(src, n, depth + 1)
+    }
+    if kind == g_vs_guard {
+        let cond = lw_next[lw_first[n]]
+        let body = lw_last[n]
+        vc_scan_expr(src, cond, depth + 1)
+        if vc_replay_done || vc_replay_unmodeled {
+            return false
+        }
+        let cond_id = vc_eval_expr(src, cond, 0)
+        if vc_replaying {
+            if cond_id == 0 || vb_terms[cond_id].kind != VBBool {
+                vc_replay_unmodeled = true
+                return false
+            }
+            if vb_terms[cond_id].low == 0 {
+                return vc_walk_block(src, body, depth + 1)
+            }
+            return false
+        }
+        let saved_len = vc_local_len
+        let saved_a = vb_assume_n
+        let saved_p = vc_path_n
+        var before: [64]usize
+        var before_ok: [64]bool
+        var before_lo: [64]u64
+        var before_hi: [64]u64
+        var before_lim: [64]u64
+        var before_sig: [64]bool
+        for i in 0..saved_len {
+            before[i] = vc_local_id[i]
+            var lo: u64
+            var hi: u64
+            var lim: u64
+            var sig = false
+            before_ok[i] = vc_term_bounds(before[i], &mut lo, &mut hi, &mut lim, &mut sig)
+            before_lo[i] = lo
+            before_hi[i] = hi
+            before_lim[i] = lim
+            before_sig[i] = sig
+        }
+        var else_feasible = true
+        var else_exited = false
+        if cond_id != 0 && vb_formula(cond_id) {
+            if vc_push_path(vb_logic(VBNot, cond_id, 0)) {
+                else_feasible = vb_assume_formula(cond_id, false, 0)
+            }
+        }
+        if else_feasible {
+            else_exited = vc_walk_block(src, body, depth + 1)
+        } else {
+            else_exited = true
+        }
+        var else_ids: [64]usize
+        var else_ok: [64]bool
+        var else_lo: [64]u64
+        var else_hi: [64]u64
+        var else_lim: [64]u64
+        var else_sig: [64]bool
+        for i in 0..saved_len {
+            else_ids[i] = vc_local_id[i]
+            var lo: u64
+            var hi: u64
+            var lim: u64
+            var sig = false
+            else_ok[i] = vc_term_bounds(else_ids[i], &mut lo, &mut hi, &mut lim, &mut sig)
+            else_lo[i] = lo
+            else_hi[i] = hi
+            else_lim[i] = lim
+            else_sig[i] = sig
+        }
+        vc_local_len = saved_len
+        vb_assume_n = saved_a
+        vc_path_n = saved_p
+        if else_exited {
+            for i in 0..saved_len {
+                vc_local_id[i] = before[i]
+            }
+            if cond_id != 0 && vb_formula(cond_id) {
+                if vc_push_path(cond_id) {
+                    if !vb_assume_formula(cond_id, true, 0) {
+                        return true
+                    }
+                }
+            }
+        } else {
+            // In Kuda a guard's else block may fall through (docs/SPEC.md:240).
+            // Do not assume cond holds after a non-exiting else block.
+            for i in 0..saved_len {
+                vc_local_id[i] = vc_join_var(before[i], before_ok[i], before_lo[i], before_hi[i], before_lim[i], before_sig[i], else_ids[i], else_ok[i], else_lo[i], else_hi[i], else_lim[i], else_sig[i])
+            }
+        }
+        return false
+    }
+    if kind == g_vs_return_stmt {
+        vc_check_return(src, n)
+        return true
+    }
+    if kind == g_vs_fail_stmt {
+        let expr = lw_next[lw_first[n]]
+        if expr != 0 && fl_text(src, expr) != ";" {
+            vc_scan_expr(src, expr, depth + 1)
+        }
+        return true
+    }
+    if kind == vc_break_sym || kind == vc_continue_sym {
+        return true
+    }
+    if kind == g_vs_for_stmt || kind == g_vs_while_stmt || kind == vc_loop_sym || kind == fl_par_for {
+        if vc_replaying {
+            vc_replay_unmodeled = true
+            return false
+        }
+        vc_invalidate_subtree(src, n, 0)
+        // Scan loop header expressions (range/cond) before binding loop variables
+        // so `for x in 0..x` resolves the outer `x` in the range bound.
+        var ch = lw_first[n]
+        while ch != 0 {
+            if fl_sym(ch) != g_sym_block {
+                vc_scan_expr(src, ch, depth + 1)
+            }
+            ch = lw_next[ch]
+        }
+        let saved_loop_len = vc_local_len
+        let saved_loop_a = vb_assume_n
+        let saved_loop_p = vc_path_n
+        if kind == g_vs_for_stmt {
+            var part = lw_next[lw_first[n]]
+            while part != 0 && fl_text(src, part) != "in" {
+                vc_shadow_pattern_idents(src, part, 0)
+                part = lw_next[part]
+            }
+        }
+        ch = lw_first[n]
+        while ch != 0 {
+            if fl_sym(ch) == g_sym_block {
+                let _ = vc_walk_block(src, ch, depth + 1)
+            }
+            ch = lw_next[ch]
+        }
+        vc_local_len = saved_loop_len
+        vb_assume_n = saved_loop_a
+        vc_path_n = saved_loop_p
+        vc_invalidate_subtree(src, n, 0)
+        return false
+    }
+    if kind == g_vs_arena || kind == vb_rfork {
+        let body = lw_last[n]
+        if body != 0 && fl_sym(body) == g_sym_block {
+            return vc_walk_block(src, body, depth + 1)
+        }
+        return false
+    }
+    if kind == vc_defer_sym || kind == vc_errdefer_sym {
+        if vc_replaying {
+            vc_replay_unmodeled = true
+            return false
+        }
+        // Deferred blocks/expressions execute at scope exit, not inline here.
+        // Do not apply deferred writes prematurely; mark any returns/calls
+        // inside them unproven and invalidate mutated bindings.
+        if vc_subtree_has_return(n, 0) {
+            vc_mark_unproven()
+        }
+        vc_mark_calls_unproven(src, n, 0)
+        vc_invalidate_subtree(src, n, 0)
+        return false
+    }
+    if kind == fl_expr_stmt {
+        vc_scan_expr(src, lw_first[n], depth + 1)
+        return false
+    }
+    if kind == g_sym_block {
+        return vc_walk_block(src, n, depth + 1)
+    }
+    if vc_replaying {
+        vc_replay_unmodeled = true
+    }
+    vc_invalidate_subtree(src, n, 0)
+    vc_scan_expr(src, n, depth + 1)
+    return false
+}
+
+func vc_walk_block(src: []u8, body: u32, depth: usize) -> bool {
+    if depth > VC_MAX_DEPTH {
+        vc_cur_corrupt = true
+        vc_mark_unproven()
+        return false
+    }
+    let saved_len = vc_local_len
+    var n = lw_next[lw_first[body]]
+    let end = lw_last[body]
+    var exited = false
+    while n != 0 && n != end {
+        if vc_replay_done || vc_replay_unmodeled {
+            vc_local_len = saved_len
+            return false
+        }
+        if fl_text(src, n) == ";" {
+            n = lw_next[n]
+            continue
+        }
+        if vc_walk_stmt(src, n, depth + 1) {
+            exited = true
+            break
+        }
+        n = lw_next[n]
+    }
+    vc_local_len = saved_len
+    return exited
+}
+
+func vc_push_result(site: u32, status: str, reason: str, proved: usize, arity: usize, signed_mask: u8, witness: []u64) {
+    if vb_count >= vb_results.len {
+        g_vf_overflow = true
+        return
+    }
+    if status == "COUNTEREXAMPLE" {
+        vb_failed += 1
+    }
+    let copy_n = if arity <= vb_sample.len {
+        arity
+    } else {
+        0
+    }
+    for j in 0..copy_n {
+        vb_inputs[vb_count * vb_sample.len + j] = witness[j]
+    }
+    vb_results[vb_count] = BlockResult.{ site: site, status: status, reason: reason, proved: proved, arity: copy_n, signed_mask: signed_mask }
+    vb_count += 1
+}
+
+func vc_verify_fn(src: []u8, di: u32) {
+    let fn_nd = ast_cst_node[di]
+    let body = fl_child(fn_nd, g_sym_block)
+    if body == 0 {
+        return
+    }
+    vc_cur_di = di
+    vc_cur_fn_node = fn_nd
+    vc_cur_body = body
+    vc_cur_generic = fl_child(fn_nd, g_ssym_type_params) != 0
+    vc_req_n = vc_extract_clauses(src, di, false, vc_req_st[..], vc_req_en[..], vc_req_site[..], vc_req_ok[..], &mut vc_req_overflow)
+    vc_ens_n = vc_extract_clauses(src, di, true, vc_ens_st[..], vc_ens_en[..], vc_ens_site[..], vc_ens_ok[..], &mut vc_ens_overflow)
+    vc_call_n = 0
+    vc_ens_saw_return = false
+    for ci in 0..vc_ens_n {
+        vc_ens_status[ci] = VC_STATUS_PROVED
+        vc_ens_wit_arity[ci] = 0
+    }
+    if vc_cur_generic || vc_req_overflow || vc_ens_overflow {
+        var empty: [8]u64
+        for ci in 0..vc_ens_n {
+            vc_push_result(vc_ens_site[ci], "UNPROVEN", "ensures_unproven", 0, 0, 0, empty[..])
+        }
+        return
+    }
+    vc_replaying = false
+    vc_replay_done = false
+    vc_replay_unmodeled = false
+    vc_witness_hit = false
+    vc_cur_corrupt = false
+    vc_target_kind = VC_TGT_NONE
+    vc_reset_solver()
+    vc_parse_ret_type(src, fn_nd)
+    let bound_ok = vc_bind_params(src, fn_nd, false)
+    if !bound_ok {
+        vc_cur_corrupt = true
+        vc_mark_unproven()
+    }
+    let feasible = vc_assume_enclosing_reqs(src)
+    var exited = false
+    if feasible {
+        exited = vc_walk_block(src, body, 0)
+    } else {
+        exited = true
+    }
+    // Emit @ensures verdicts (one per clause).
+    var empty: [8]u64
+    for ci in 0..vc_ens_n {
+        var st = vc_ens_status[ci]
+        if !exited && st == VC_STATUS_PROVED {
+            st = VC_STATUS_UNPROVEN
+        }
+        if st == VC_STATUS_COUNTEREXAMPLE {
+            vc_push_result(vc_ens_site[ci], "COUNTEREXAMPLE", "ensures_violated", 0, vc_ens_wit_arity[ci], vc_cur_signed_mask, vc_ens_wit[ci][..])
+        } else if st == VC_STATUS_UNPROVEN {
+            vc_push_result(vc_ens_site[ci], "UNPROVEN", "ensures_unproven", 0, 0, 0, empty[..])
+        } else {
+            vc_push_result(vc_ens_site[ci], "PROVED", "ensures_proved", 1, 0, 0, empty[..])
+        }
+    }
+    // Emit call-site @requires verdicts (one per call site).
+    for i in 0..vc_call_n {
+        var st = vc_call_status[i]
+        if vc_cur_corrupt && st == VC_STATUS_PROVED {
+            st = VC_STATUS_UNPROVEN
+        }
+        if st == VC_STATUS_COUNTEREXAMPLE {
+            vc_push_result(vc_call_site[i], "COUNTEREXAMPLE", "requires_violated", 0, vc_call_wit_arity[i], vc_cur_signed_mask, vc_call_wit[i][..])
+        } else if st == VC_STATUS_UNPROVEN {
+            vc_push_result(vc_call_site[i], "UNPROVEN", "requires_unproven", 0, 0, 0, empty[..])
+        } else {
+            vc_push_result(vc_call_site[i], "PROVED", "requires_proved", vc_call_proved[i], 0, 0, empty[..])
+        }
+    }
+}
+
+func vc_run(blob: []u8, src: []u8) {
+    vc_init_syms(blob)
+    vc_any_req = false
+    vc_any_ens = false
+    for di in 0..g_ast_decl_count {
+        vc_fn_has_req[di] = 0
+        if ast_kind[di] != AST_DECL_FN || vc_has_receiver(src, ast_cst_node[di]) {
+            continue
+        }
+        let st = ast_attr_start[di]
+        let cnt = ast_attr_count[di]
+        for i in 0..cnt {
+            let ai = (st + i) as usize
+            if ast_src_eq(src, attr_name_start[ai], attr_name_end[ai], "requires") {
+                vc_fn_has_req[di] = 1
+                vc_any_req = true
+            } else if ast_src_eq(src, attr_name_start[ai], attr_name_end[ai], "ensures") {
+                vc_any_ens = true
+            }
+        }
+    }
+    if !vc_any_req && !vc_any_ens {
+        return
+    }
+    for di in 0..g_ast_decl_count {
+        if vf_outside(ast_start[di]) || ast_kind[di] != AST_DECL_FN {
+            continue
+        }
+        if vc_any_req || vc_fn_has_req[di] != 0 || ast_attr_count[di] != 0 {
+            vc_verify_fn(src, di)
+        }
+    }
 }
