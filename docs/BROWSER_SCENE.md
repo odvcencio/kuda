@@ -362,6 +362,8 @@ The arguments after `world` give the center, two full edge vectors in world spac
 
 Add up to 16 area lights before `scene.show`. They share the scene's 256 light slots. The live renderer fades the contribution to zero at the specified distance from the center. Give a long strip enough range to reach the surface below both ends. Moving a light closer or making it larger increases the energy on that surface.
 
+To pick out a rounded edge on polished metal, place a long strip close to the surface. Rotate the strip until the reflection wraps around the edge. The light itself can stay outside the camera frame.
+
 The live renderer integrates the visible part of the light above the surface's horizon and approximates glossy reflections, including brushed metal and clear coat. Haze and reflection probes use the projected area at the light's center. Live area lights cast no shadows and need a separate mesh if you want the fixture in view. A traced still uses the submitted edges and radiance, tests for blockers and shows the emitter itself. As with explicit area lights in `render.capture`, the trace has no range cutoff.
 
 For `scene3d.createScene3D`, supply material maps and set `areaLights` to an array of objects such as `browser.Object.{ index: 2, u: [2.4, 0, 0], v: [0, 0, 0.18] }`. Each index selects a distinct light row and cannot also select a spotlight. The row supplies the center, range and color. The radius is ignored. Omit the row from the submitted lights to disable the panel.

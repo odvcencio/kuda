@@ -79,6 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Reflections of [strip lights](docs/BROWSER_SCENE.md#light-a-surface-with-a-strip) on polished materials keep more of their brightness near the ends of a close light. The live browser renderer now follows the curved outline of the reflected panel.
+
 - [Narrow spotlights](docs/BROWSER_SCENE.md#aim-a-spotlight) stay visible in haze as the camera moves. The browser renderer finds where a view ray crosses a beam, reducing flicker between adjacent depth samples.
 
 - [Brushed surfaces](docs/BROWSER_SCENE.md#give-a-surface-a-clear-coat) keep their highlight direction in close-ups. Small UV charts could cause bright stripes across adjacent triangles in browser OpenPBR scenes.
