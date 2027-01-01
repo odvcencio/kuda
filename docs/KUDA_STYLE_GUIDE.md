@@ -381,6 +381,7 @@ kuda test --list ./...
 kuda test --json ./...
 kuda test --fn Append ./storage
 kuda test --changed ./storage
+kuda test --embed name=path ./storage
 kuda test --require-tests ./...
 ```
 
@@ -388,7 +389,7 @@ Exit codes: `0` when all selected tests pass, `1` when any test fails, `2` on in
 
 Use `--changed` only for local iteration; it cannot detect changes to external fixtures or services.
 
-Planned roadmap items: `--jobs <N>`, `--timeout <dur>`, `--target=wasm32|browser`, `--embed`, unified single-inventory `--list`/`--emit-harness`, and runner-managed `testing.TempDir()`.
+Planned roadmap items: `--jobs <N>`, `--timeout <dur>`, `--target=wasm32|browser`, unified single-inventory `--list`/`--emit-harness`, and runner-managed `testing.TempDir()`.
 
 ## 9. Test systems and external boundaries
 
