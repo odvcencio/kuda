@@ -37,6 +37,7 @@ const (
     LSP_NOWHERE: u32 = 4294967295
     LSP_SLOTS: u32 = 128
     LSP_SLOT_SIZE: u32 = 262144
+    LSP_ID_MAX_WIRE: u32 = 4096
 )
 
 // The slabs hold the largest sizes. The active limits belong to the host,
@@ -574,12 +575,36 @@ func lsp_result() {
     lsp_write(",\"result\":")
 }
 
+func lsp_id_wire_len() -> u32 {
+    let tag: u32 = lsp_type[LSP_ID]
+    if tag == 0 || tag == 110u32 {
+        return 4u32
+    }
+    let v: []u8 = lsp_get(LSP_ID)
+    if tag != 34u32 {
+        return v.len as u32
+    }
+    var n: u32 = 2u32
+    for b in v {
+        if b == ASCII_QUOTE || b == ASCII_BSLASH || b == ASCII_NL || b == ASCII_CR || b == ASCII_TAB || b == 8u8 || b == 12u8 {
+            n += 2u32
+        } else if b < ASCII_SP {
+            n += 6u32
+        } else {
+            n += 1u32
+        }
+    }
+    return n
+}
+
 func lsp_error(code: u32) {
     lsp_begin()
     lsp_write(",\"error\":{\"code\":-")
     lsp_uint(code)
     if code == 32700u32 {
         lsp_write(",\"message\":\"Parse error\"}}")
+    } else if code == 32600u32 {
+        lsp_write(",\"message\":\"Invalid Request\"}}")
     } else if code == 32601u32 {
         lsp_write(",\"message\":\"Method not found\"}}")
     } else {
@@ -644,6 +669,10 @@ var lsp_bad_header: bool
 
 var lsp_recover: bool
 
+var lsp_recover_bol: bool
+
+var lsp_recover_cr: bool
+
 var lsp_shutdown: bool
 
 var lsp_exit: bool
@@ -707,6 +736,8 @@ func lsp_reset() {
     lsp_header_tail = 0u32
     lsp_bad_header = false
     lsp_recover = false
+    lsp_recover_bol = false
+    lsp_recover_cr = false
     lsp_shutdown = false
     lsp_exit = false
     lsp_lenses = false
@@ -823,11 +854,11 @@ func lsp_commit(start: u32) {
     if lsp_size == start && !lsp_full {
         return
     }
-    if lsp_full || lsp_size > lsp_reply_max - 160u32 {
+    if lsp_full || lsp_size > lsp_reply_max - 27u32 {
         lsp_size = start
         lsp_failed = true
         lsp_full = false
-        if start > lsp_reply_max - 132u32 {
+        if start > lsp_reply_max - 120u32 {
             return
         }
         lsp_error(32602u32)
@@ -836,6 +867,11 @@ func lsp_commit(start: u32) {
             lsp_full = false
             lsp_type[LSP_ID] = 0u32
             lsp_error(32602u32)
+            if lsp_full || lsp_size > lsp_reply_max - 27u32 {
+                lsp_size = start
+                lsp_full = false
+                return
+            }
         }
     }
     let n: u32 = lsp_size - start
@@ -859,20 +895,48 @@ func lsp_commit(start: u32) {
 }
 
 func lsp_read_header(b: u8) {
-    // Without a valid length, skip stray payload bytes until the
-    // next length field. Preserve partial matches across feed calls.
+    // Without a valid length, skip stray payload bytes until a Content-Length
+    // header at a CRLF line boundary (or immediately after the bad header).
     if lsp_recover {
         let key: str = "content-length:"
+        if lsp_have == 0u32 {
+            if lsp_recover_bol && (b | 32u8) == key[0] {
+                lsp_frame[0] = b
+                lsp_have = 1u32
+                lsp_recover_bol = false
+                lsp_recover_cr = false
+            } else if b == ASCII_CR {
+                lsp_recover_cr = true
+                lsp_recover_bol = false
+            } else if b == ASCII_NL && lsp_recover_cr {
+                lsp_recover_bol = true
+                lsp_recover_cr = false
+            } else {
+                lsp_recover_cr = false
+                lsp_recover_bol = false
+            }
+            return
+        }
         if (b | 32u8) != key[lsp_have] {
             lsp_have = 0u32
-            if (b | 32u8) != key[0] {
-                return
+            if b == ASCII_CR {
+                lsp_recover_cr = true
+                lsp_recover_bol = false
+            } else if b == ASCII_NL && lsp_recover_cr {
+                lsp_recover_bol = true
+                lsp_recover_cr = false
+            } else {
+                lsp_recover_cr = false
+                lsp_recover_bol = false
             }
+            return
         }
         lsp_frame[lsp_have] = b
         lsp_have += 1
         if lsp_have == (key.len as u32) {
             lsp_recover = false
+            lsp_recover_bol = false
+            lsp_recover_cr = false
         }
         return
     }
@@ -893,6 +957,8 @@ func lsp_read_header(b: u8) {
     lsp_have = 0u32
     if lsp_need == 0 || lsp_need > lsp_message_max {
         lsp_recover = lsp_need == 0
+        lsp_recover_bol = lsp_recover
+        lsp_recover_cr = false
         lsp_drop = lsp_need
         lsp_need = 0u32
         let start: u32 = lsp_size
@@ -1239,11 +1305,11 @@ func lsp_message(code: u32) {
         if text == "" {
             lsp_write("Kuda diagnostic; see the code")
         } else {
-            lsp_write(text)
+            lsp_text(text.bytes())
         }
         if lsp_note != "" {
             lsp_write(": ")
-            lsp_write(lsp_note)
+            lsp_text(lsp_note.bytes())
         }
     }
 }
@@ -1384,6 +1450,14 @@ func lsp_kdm_diagnostics(raw: []u8) {
         lsp_text(msg.bytes())
         lsp_write("\"}")
     }
+    if kdm_diag_overflow {
+        if more {
+            lsp_put(ASCII_COMMA)
+        }
+        lsp_write("{\"range\":")
+        lsp_range(raw, 0u32, 0u32)
+        lsp_write(",\"source\":\"kudac\",\"severity\":1,\"code\":\"KD6000\",\"message\":\"KDM diagnostics exceed server capacity\"}")
+    }
 }
 
 func lsp_query_kdm(raw: []u8, hover: bool, format: bool) {
@@ -1407,6 +1481,11 @@ func lsp_query_kdm(raw: []u8, hover: bool, format: bool) {
         return
     }
     kdm_analyze(raw)
+    if kdm_sym_overflow && !hover {
+        lsp_failed = true
+        lsp_write("[]}")
+        return
+    }
     if hover {
         let pos: u32 = lsp_cursor(raw)
         var found: u32 = kdm_sym_count
@@ -1726,6 +1805,11 @@ func lsp_query(blob: []u8, raw: []u8, hover: bool, format: bool) {
     lsp_lines(raw)
     lsp_index(raw, src)
     let pr: ParseResult = gtsv3_parse(blob, src)
+    if (!pr.ok || gtsv3_error_count() > 0u32) && g_full != 0 {
+        lsp_failed = true
+        lsp_error(32602u32)
+        return
+    }
     lsp_result()
     if !pr.ok || gtsv3_error_count() > 0u32 {
         if hover {
@@ -1768,6 +1852,10 @@ func lsp_check(blob: []u8, uri: []u8, slot: u32) {
 
 func lsp_document(blob: []u8, body: []u8) {
     if lsp_lenses && lsp_is(LSP_METHOD, "textDocument/didSave") {
+        if lsp_type[LSP_ID] != 0u32 {
+            lsp_error(32600u32)
+            return
+        }
         lsp_saved()
         return
     }
@@ -1778,20 +1866,30 @@ func lsp_document(blob: []u8, body: []u8) {
     let closing: bool = lsp_is(LSP_METHOD, "textDocument/didClose")
     let ask: u32 = ask_kind_of()
     if !opening && !change && !closing && ask == 0 && !format && !lens && !lsp_is(LSP_METHOD, "textDocument/documentSymbol") {
-        if lsp_type[LSP_ID] != 0 {
+        if lsp_type[LSP_ID] != 0u32 {
             lsp_error(32601u32)
         }
         return
     }
+    let is_notif: bool = opening || change || closing
+    if is_notif && lsp_type[LSP_ID] != 0u32 {
+        lsp_error(32600u32)
+        return
+    }
+    let can_reply: bool = lsp_type[LSP_ID] != 0u32
     if lsp_type[LSP_URI] != 34u32 || lsp_hi[LSP_URI] == lsp_lo[LSP_URI] {
-        lsp_error(32602u32)
+        if can_reply {
+            lsp_error(32602u32)
+        }
         return
     }
     let uri: []u8 = lsp_get(LSP_URI)
     var slot: u32 = lsp_doc(uri, opening)
     if opening {
         if lsp_type[LSP_TEXT] != 34u32 {
-            lsp_error(32602u32)
+            if can_reply {
+                lsp_error(32602u32)
+            }
             return
         }
         if uri.len > 1024usize {
@@ -1806,13 +1904,17 @@ func lsp_document(blob: []u8, body: []u8) {
             lsp_uri_lengths[slot] = 0u32
         }
     } else if slot >= LSP_SLOTS || (change && (lsp_type[LSP_CHANGES] != 91u32 || !lsp_edit(body, slot))) {
-        lsp_error(32602u32)
+        if can_reply {
+            lsp_error(32602u32)
+        }
     } else if change {
         lsp_check(blob, uri, slot)
     } else if ask > ASK_HOVER && (lsp_lost[slot] || lsp_is_kdm(uri)) {
         lsp_no_names(ask, lsp_lost[slot])
     } else if lsp_lost[slot] {
-        lsp_error(32602u32)
+        if can_reply {
+            lsp_error(32602u32)
+        }
     } else if lens {
         lsp_lens_slot = slot + 1
     } else if lsp_is_kdm(uri) {
@@ -1851,15 +1953,22 @@ func lsp_dispatch(blob: []u8, body: []u8) {
     if !lsp_parse(body, LSP_ROOT) {
         lsp_type[LSP_ID] = 0u32
         lsp_error(32700u32)
+    } else if lsp_type[LSP_ID] != 0u32 && lsp_id_wire_len() > LSP_ID_MAX_WIRE {
+        lsp_type[LSP_ID] = 0u32
+        lsp_failed = true
+        lsp_error(32600u32)
     } else if !lsp_is(LSP_VERSION, "2.0") || lsp_type[LSP_METHOD] != 34u32 {
-        lsp_error(32602u32)
+        lsp_error(32600u32)
     } else if lsp_is(LSP_METHOD, "exit") {
         lsp_exit = true
     } else if lsp_shutdown {
-        if lsp_type[LSP_ID] != 0 {
-            lsp_error(32602u32)
+        if lsp_type[LSP_ID] != 0u32 {
+            lsp_error(32600u32)
         }
     } else if lsp_is(LSP_METHOD, "initialize") {
+        if lsp_type[LSP_ID] == 0u32 {
+            return
+        }
         lsp_result()
         lsp_write("{\"capabilities\":{\"textDocumentSync\":")
         lsp_uint(lsp_sync)
@@ -1871,10 +1980,17 @@ func lsp_dispatch(blob: []u8, body: []u8) {
         lsp_write("},")
         lsp_write("\"serverInfo\":{\"name\":\"kudac-lsp\",\"version\":\"0.25.0\"}}}")
     } else if lsp_is(LSP_METHOD, "shutdown") {
+        if lsp_type[LSP_ID] == 0u32 {
+            return
+        }
         lsp_shutdown = true
         lsp_result()
         lsp_write("null}")
-    } else if !lsp_is(LSP_METHOD, "initialized") {
+    } else if lsp_is(LSP_METHOD, "initialized") {
+        if lsp_type[LSP_ID] != 0u32 {
+            lsp_error(32600u32)
+        }
+    } else {
         lsp_document(blob, body)
     }
 }

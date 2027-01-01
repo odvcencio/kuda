@@ -299,14 +299,20 @@ func cli_lint(blob: []u8, src: []u8, raw: []u8, json: bool) -> i32 uses /io/stdo
     }
     // The checker finds the receiver type of a method call. Only the lint
     // findings count here, so its own diagnostics are not printed.
+    var sema_ovf: bool
     if lint_needs_types(src) {
         let _types = sema_check(blob, src)
+        sema_ovf = g_sema_overflow
     }
     if lint_deprecated(src) > 0 && cli_strict {
         ls.ok = false
     }
+    let overflow = lint_overflow() || sema_ovf
+    if overflow {
+        ls.ok = false
+    }
     if json {
-        print("{\"ok\":{},\"count\":{},\"overflow\":{},\"findings\":[", ls.ok, lint_count(), lint_overflow())
+        print("{\"ok\":{},\"count\":{},\"overflow\":{},\"findings\":[", ls.ok, lint_count(), overflow)
     }
     var i: u32
     while i < lint_count() {
@@ -337,10 +343,10 @@ func cli_lint(blob: []u8, src: []u8, raw: []u8, json: bool) -> i32 uses /io/stdo
     if json {
         println("]}")
     }
-    if lint_overflow() {
+    if overflow {
         eprintln("{}: lint overflow", cli_program())
     }
-    if !ls.ok || lint_overflow() {
+    if !ls.ok || overflow {
         return 1
     }
     if !json && cli_lint_path == "" {
@@ -764,10 +770,30 @@ func cli_fmt_differs(raw: []u8, at: usize) -> i32 uses /io/stderr:wo {
     return 1
 }
 
+func cli_write_stdout(data: []u8) -> bool uses /fs:rw {
+    var written: usize
+    while written < data.len {
+        let wr = fs.write_fd(1, data[written..data.len])
+        if wr.err != 0 || wr.val == 0 {
+            return false
+        }
+        written += wr.val
+    }
+    return true
+}
+
 func cli_write_file_atomic(out_path: str, data: []u8) -> bool uses /fs:rw {
+    var link_probe: [16]u8
+    let lr = fs.readlink(out_path, link_probe[..])
+    if lr.err != 22 && lr.err != 2 {
+        return false
+    }
     var mode: usize = 420
     let old_mode = fs.mode(out_path)
     if old_mode.err == 0 {
+        if (old_mode.val & 0o170000) != 0o100000 {
+            return false
+        }
         mode = old_mode.val & 511
     }
     var slash: usize = out_path.len
@@ -843,18 +869,27 @@ func cli_write_file_atomic(out_path: str, data: []u8) -> bool uses /fs:rw {
         let wr = fs.write_fd(fd, data[written..data.len])
         if wr.err != 0 || wr.val == 0 {
             fs.close(fd)
-            fs.unlink(tmp_path)
+            let _rm = fs.unlink_checked(tmp_path)
             return false
         }
         written += wr.val
     }
+    let synced = fs.fsync(fd)
     fs.close(fd)
+    if synced.err != 0 {
+        let _rm = fs.unlink_checked(tmp_path)
+        return false
+    }
     if old_mode.err == 0 {
-        let _ch = fs.chmod(tmp_path, mode)
+        let ch = fs.chmod(tmp_path, mode)
+        if ch.err != 0 {
+            let _rm = fs.unlink_checked(tmp_path)
+            return false
+        }
     }
     let renamed = fs.rename(tmp_path, out_path)
     if renamed.err != 0 {
-        fs.unlink(tmp_path)
+        let _rm = fs.unlink_checked(tmp_path)
         return false
     }
     return true
@@ -933,14 +968,26 @@ func cli_fmt(blob: []u8, root: u32, src: []u8, raw: []u8, check: bool) -> i32 us
         }
     } else {
         if has_shebang {
-            print(str.from_bytes(raw[0usize..shebang_end]))
+            if !cli_write_stdout(raw[0usize..shebang_end]) {
+                eprintln("{}: write error on stdout", cli_program())
+                return 1
+            }
             if n > 0u32 {
-                print("\n\n")
+                if !cli_write_stdout(b"\n\n") {
+                    eprintln("{}: write error on stdout", cli_program())
+                    return 1
+                }
             } else {
-                print("\n")
+                if !cli_write_stdout(b"\n") {
+                    eprintln("{}: write error on stdout", cli_program())
+                    return 1
+                }
             }
         }
-        print(str.from_bytes(g_fmt_buf[0usize..(n as usize)]))
+        if !cli_write_stdout(g_fmt_buf[0usize..(n as usize)]) {
+            eprintln("{}: write error on stdout", cli_program())
+            return 1
+        }
     }
     return 0
 }
@@ -990,6 +1037,8 @@ func cli_kernel_supported(backend: str) -> bool {
 
 var cli_gopkg_dir_mode: bool
 
+var cli_gopkg_has_o: bool
+
 var cli_gopkg_path_buf: [1024]u8
 
 func cli_ends_with_go(s: str) -> bool {
@@ -1030,8 +1079,7 @@ func cli_write_gopkg_file(dir: str, pkg: str, suffix: str, n: u32) -> !i32 uses 
     }
     let out_path = cli_gopkg_path_buf[0..p].as_str()
     let data = ir_out_buf[0usize..(n as usize)]
-    let wrote = fs.write_file(out_path, data)?
-    if wrote != (n as usize) {
+    if !cli_write_file_atomic(out_path, data) {
         return 2
     }
     return 0
@@ -1174,7 +1222,7 @@ func cli_build(backend: str, blob: []u8, raw: []u8, src: []u8, path: str) -> !i3
 }
 
 func cli_write_kernel(backend: str, path: str, n: u32) -> !i32 uses /fs:rw, /io/stderr:wo {
-    if cli_shipped {
+    if cli_shipped && !(backend == "gopkg" && cli_gopkg_has_o) {
         cli_built = n as usize
         return 0
     }
@@ -1187,6 +1235,11 @@ func cli_write_kernel(backend: str, path: str, n: u32) -> !i32 uses /fs:rw, /io/
             return 2
         }
         wrote = result.val
+    } else if backend == "gopkg" && cli_gopkg_has_o {
+        if !cli_write_file_atomic(path, data) {
+            return 2
+        }
+        wrote = n as usize
     } else {
         wrote = fs.write_file(path, data)?
     }
@@ -1518,15 +1571,16 @@ func cli_browser(blob: []u8, raw: []u8, src: []u8, out: str, json: bool, decls: 
         return 2
     }
     let written = fs.write_fd(created.val, data)
+    let synced = fs.fsync(created.val)
     fs.close(created.val)
-    if written.err != 0 || written.val != data.len {
-        fs.unlink(tmp_path)
+    if written.err != 0 || written.val != data.len || synced.err != 0 {
+        let _rm = fs.unlink_checked(tmp_path)
         eprintln("kudac: cannot write {}", out)
         return 2
     }
     let moved = fs.rename(tmp_path, out)
     if moved.err != 0 {
-        fs.unlink(tmp_path)
+        let _rm = fs.unlink_checked(tmp_path)
         eprintln("kudac: cannot write {}", out)
         return 2
     }
@@ -1670,8 +1724,8 @@ func PackageFits(name: str, size: usize, limit: usize, json: bool) -> bool uses 
 
 func cli_file_size(path: str) -> !usize uses /fs:ro {
     let fd = fs.open_ro(path)?
+    defer fs.close(fd)
     let size = fs.fsize(fd)?
-    fs.close(fd)
     return size as usize
 }
 
@@ -3874,6 +3928,7 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     var input_index = first
     var output_index = first + 1
     cli_gopkg_dir_mode = false
+    cli_gopkg_has_o = false
     gopkg_set_pkg("")
     gopkg_set_march("")
     if backend == "gopkg" && cmd == "build" {
@@ -3912,6 +3967,7 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
                 }
                 pos_out = p_arg
                 has_o = true
+                cli_gopkg_has_o = true
                 cli_gopkg_dir_mode = !cli_ends_with_go(cli_arg(p_arg))
             } else if s.len > 0 && s[0] == 45u8 {
                 return cli_usage()

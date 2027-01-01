@@ -79,6 +79,8 @@ var kdm_sym_name_end: [256]u32
 
 var kdm_sym_count: u32
 
+var kdm_sym_overflow: bool
+
 var kdm_tag_start: [128]u32
 
 var kdm_tag_end: [128]u32
@@ -281,6 +283,7 @@ func kdm_reset() {
     kdm_error_count = 0
     kdm_warn_count = 0
     kdm_sym_count = 0
+    kdm_sym_overflow = false
     kdm_tag_depth = 0
     kdm_brace_depth = 0
     kdm_css_len = 0
@@ -310,6 +313,10 @@ func kdm_add_diag(code: u32, sev: u32, start: u32, end: u32, msg: str) {
         kdm_diag_end[idx] = end
     }
     let moff = kdm_diag_msg_used
+    if msg.len > (KDM_MAX_MSG - moff) as usize {
+        kdm_diag_overflow = true
+        return
+    }
     var mlen: u32
     while (mlen as usize) < msg.len && moff + mlen < KDM_MAX_MSG {
         kdm_diag_msg_buf[(moff + mlen) as usize] = msg[mlen as usize]
@@ -335,6 +342,7 @@ func kdm_diag_message(i: u32) -> str {
 
 func kdm_add_sym(kind: u32, start: u32, end: u32, name_start: u32, name_end: u32) {
     if kdm_sym_count >= KDM_MAX_SYMS {
+        kdm_sym_overflow = true
         return
     }
     let idx = kdm_sym_count as usize
@@ -691,6 +699,8 @@ func kdm_push_brace(kind: u8) {
     if kdm_brace_depth < KDM_MAX_BRACES {
         kdm_brace_kind[kdm_brace_depth as usize] = kind
         kdm_brace_depth += 1
+    } else {
+        kdm_diag_overflow = true
     }
 }
 
@@ -1012,6 +1022,7 @@ func kdm_analyze(raw: []u8) {
                 var is_http_equiv_refresh = false
                 var has_srcdoc = false
                 var self_close = false
+                var closed_tag = false
                 // Parse attributes until '>'
                 while p < n {
                     while p < n && kdm_is_ws(raw[p as usize]) {
@@ -1019,14 +1030,17 @@ func kdm_analyze(raw: []u8) {
                     }
                     if p >= n {
                         kdm_add_diag(6000, KDM_SEV_ERROR, ts, n, "unclosed tag")
+                        closed_tag = true
                         break
                     }
                     if raw[p as usize] == KDM_CH_GT {
                         p += 1
+                        closed_tag = true
                         break
                     }
                     if raw[p as usize] == ASCII_SLASH && p + 1 < n && raw[(p + 1) as usize] == KDM_CH_GT {
                         self_close = true
+                        closed_tag = true
                         p += 2
                         break
                     }
@@ -1096,6 +1110,9 @@ func kdm_analyze(raw: []u8) {
                         }
                     }
                 }
+                if !closed_tag {
+                    kdm_add_diag(6000, KDM_SEV_ERROR, ts, n, "unclosed tag")
+                }
                 if is_iframe && has_srcdoc {
                     kdm_add_diag(6002, KDM_SEV_ERROR, ts, p, "<iframe srcdoc> is forbidden in .kdm")
                 }
@@ -1144,6 +1161,8 @@ func kdm_analyze(raw: []u8) {
                         kdm_tag_has_content[idx] = false
                         kdm_tag_is_button[idx] = is_button
                         kdm_tag_depth += 1
+                    } else {
+                        kdm_diag_overflow = true
                     }
                 }
                 i = p
@@ -1208,6 +1227,9 @@ func kdm_analyze(raw: []u8) {
                     while i < n && raw[i as usize] != KDM_CH_LBRACE {
                         i += 1
                     }
+                    if i >= n {
+                        kdm_add_diag(6000, KDM_SEV_ERROR, sym_start, n, "component declaration missing body '{'")
+                    }
                     if pending_island && !kdm_header_has_cap(raw, hdr_start, i) {
                         kdm_add_diag(6006, KDM_SEV_ERROR, sym_start, ne, "@island component must declare uses /dom/<name>:rw")
                     }
@@ -1246,7 +1268,7 @@ func kdm_analyze(raw: []u8) {
                 after_func_kw = true
                 continue
             }
-            if in_comp && kdm_brace_depth == comp_depth {
+            if in_comp && kdm_tag_depth == 0 && kdm_brace_depth == comp_depth {
                 if kdm_eq(raw, ws, we, "signal") || kdm_eq(raw, ws, we, "derived") {
                     var kind = KDM_SYM_SIGNAL
                     if kdm_eq(raw, ws, we, "derived") {
@@ -1342,50 +1364,100 @@ func kdm_norm_line(raw: []u8, st: u32, en: u32, in_style: bool) -> u32 {
         return n
     }
     var i = st
+    var in_hdr = false
+    var in_for_hdr = false
+    var key_braces: u32
+    var line_tags: u32
     while i < en && (n as usize) < kdm_line_tmp.len {
         let b = raw[i as usize]
+        if key_braces > 0 {
+            if b == KDM_CH_LBRACE {
+                key_braces += 1
+            } else if b == KDM_CH_RBRACE {
+                key_braces -= 1
+                if key_braces == 0 && i + 1 < en && raw[(i + 1) as usize] == KDM_CH_LBRACE {
+                    if (n as usize) + 2 > kdm_line_tmp.len {
+                        kdm_fmt_overflow_flag = true
+                        break
+                    }
+                    kdm_line_tmp[n as usize] = b
+                    n += 1
+                    kdm_line_tmp[n as usize] = ASCII_SP
+                    n += 1
+                    in_hdr = false
+                    in_for_hdr = false
+                    i += 1
+                    continue
+                }
+            }
+            kdm_line_tmp[n as usize] = b
+            n += 1
+            i += 1
+            continue
+        }
+        // Track closing tags on the same line so literal text inside <p>...</p> is untouched.
+        if b == KDM_CH_LT && i + 1 < en && raw[(i + 1) as usize] == ASCII_SLASH {
+            if line_tags > 0 {
+                line_tags -= 1
+            }
+        }
         // Directive spacing: @if(, @else if(, @for(, @match(
-        if b == KDM_CH_AT && (kdm_starts_ci(raw, i, en, "@if(") || kdm_starts_ci(raw, i, en, "@for(") || kdm_starts_ci(raw, i, en, "@match(")) {
+        if line_tags == 0 && b == KDM_CH_AT && (kdm_starts_ci(raw, i, en, "@if(") || kdm_starts_ci(raw, i, en, "@for(") || kdm_starts_ci(raw, i, en, "@match(")) {
             var kw_len: u32 = 3
             if kdm_starts_ci(raw, i, en, "@for(") {
                 kw_len = 4
+                in_for_hdr = true
             } else if kdm_starts_ci(raw, i, en, "@match(") {
                 kw_len = 6
             }
-            for k in 0..kw_len {
-                if (n as usize) < kdm_line_tmp.len {
-                    kdm_line_tmp[n as usize] = raw[(i + k) as usize]
-                    n += 1
-                }
+            if (n as usize) + (kw_len as usize) + 1 > kdm_line_tmp.len {
+                kdm_fmt_overflow_flag = true
+                break
             }
-            if (n as usize) < kdm_line_tmp.len {
-                kdm_line_tmp[n as usize] = ASCII_SP
+            for k in 0..kw_len {
+                kdm_line_tmp[n as usize] = raw[(i + k) as usize]
                 n += 1
             }
+            kdm_line_tmp[n as usize] = ASCII_SP
+            n += 1
+            in_hdr = true
             i += kw_len
             continue
         }
-        if b == KDM_CH_AT && kdm_starts_ci(raw, i, en, "@else{") {
+        if line_tags == 0 && b == KDM_CH_AT && kdm_starts_ci(raw, i, en, "@else{") {
             let txt = "@else {"
+            if (n as usize) + txt.len > kdm_line_tmp.len {
+                kdm_fmt_overflow_flag = true
+                break
+            }
             for k in 0..txt.len {
-                if (n as usize) < kdm_line_tmp.len {
-                    kdm_line_tmp[n as usize] = txt[k]
-                    n += 1
-                }
+                kdm_line_tmp[n as usize] = txt[k]
+                n += 1
             }
             i += 6
             continue
         }
-        if b == KDM_CH_AT && kdm_starts_ci(raw, i, en, "@else if(") {
+        if line_tags == 0 && b == KDM_CH_AT && kdm_starts_ci(raw, i, en, "@else if(") {
             let txt = "@else if ("
-            for k in 0..txt.len {
-                if (n as usize) < kdm_line_tmp.len {
-                    kdm_line_tmp[n as usize] = txt[k]
-                    n += 1
-                }
+            if (n as usize) + txt.len > kdm_line_tmp.len {
+                kdm_fmt_overflow_flag = true
+                break
             }
+            for k in 0..txt.len {
+                kdm_line_tmp[n as usize] = txt[k]
+                n += 1
+            }
+            in_hdr = true
             i += 9
             continue
+        }
+        if line_tags == 0 && b == KDM_CH_AT && (kdm_starts_ci(raw, i, en, "@if ") || kdm_starts_ci(raw, i, en, "@match ") || kdm_starts_ci(raw, i, en, "@else if ")) {
+            in_hdr = true
+        } else if line_tags == 0 && b == KDM_CH_AT && kdm_starts_ci(raw, i, en, "@for ") {
+            in_hdr = true
+            in_for_hdr = true
+        } else if line_tags == 0 && (i == st || kdm_is_hws(raw[(i - 1) as usize])) && (kdm_starts_ci(raw, i, en, "component ") || kdm_starts_ci(raw, i, en, "func ")) {
+            in_hdr = true
         }
         // Normalize single-line opening/self-closing HTML/component tag spacing
         if b == KDM_CH_LT && i + 1 < en && kdm_is_alpha(raw[(i + 1) as usize]) {
@@ -1536,50 +1608,84 @@ func kdm_norm_line(raw: []u8, st: u32, en: u32, in_style: bool) -> u32 {
                 } else {
                     kdm_fmt_overflow_flag = true
                 }
+                if !(gt > i + 1 && raw[(gt - 1) as usize] == ASCII_SLASH) && !kdm_is_void_tag(raw, i + 1, p) {
+                    line_tags += 1
+                }
                 i = gt + 1
                 continue
             }
         }
-        // Normalize "){" -> ") {" and "}{" -> "} {" outside quotes in directives/headers
-        if b == ASCII_RPAREN && i + 1 < en && raw[(i + 1) as usize] == KDM_CH_LBRACE {
+        // Normalize "){" -> ") {", "}@" -> "} @", ")key=" -> ") key=", "}{" -> "} {"
+        // only in directive/declaration headers outside literal markup text and quotes.
+        if in_hdr && b == ASCII_RPAREN && i + 1 < en && raw[(i + 1) as usize] == KDM_CH_LBRACE {
+            if (n as usize) + 2 > kdm_line_tmp.len {
+                kdm_fmt_overflow_flag = true
+                break
+            }
             kdm_line_tmp[n as usize] = b
             n += 1
-            if (n as usize) < kdm_line_tmp.len {
-                kdm_line_tmp[n as usize] = ASCII_SP
-                n += 1
-            }
+            kdm_line_tmp[n as usize] = ASCII_SP
+            n += 1
+            in_hdr = false
+            in_for_hdr = false
             i += 1
             continue
         }
-        if b == KDM_CH_RBRACE && i + 1 < en && raw[(i + 1) as usize] == KDM_CH_AT {
-            kdm_line_tmp[n as usize] = b
-            n += 1
-            if (n as usize) < kdm_line_tmp.len {
-                kdm_line_tmp[n as usize] = ASCII_SP
+        if in_for_hdr && kdm_starts_ci(raw, i, en, "key={") {
+            let txt = "key={"
+            if (n as usize) + txt.len > kdm_line_tmp.len {
+                kdm_fmt_overflow_flag = true
+                break
+            }
+            for k in 0..txt.len {
+                kdm_line_tmp[n as usize] = txt[k]
                 n += 1
             }
+            key_braces = 1
+            in_for_hdr = false
+            i += 5
+            continue
+        }
+        if line_tags == 0 && b == KDM_CH_RBRACE && i + 1 < en && raw[(i + 1) as usize] == KDM_CH_AT && kdm_starts_ci(raw, i + 1, en, "@else") {
+            if (n as usize) + 2 > kdm_line_tmp.len {
+                kdm_fmt_overflow_flag = true
+                break
+            }
+            kdm_line_tmp[n as usize] = b
+            n += 1
+            kdm_line_tmp[n as usize] = ASCII_SP
+            n += 1
             i += 1
             continue
         }
-        if b == ASCII_RPAREN && i + 1 < en && kdm_starts_ci(raw, i + 1, en, "key=") {
+        if in_for_hdr && b == ASCII_RPAREN && i + 1 < en && kdm_starts_ci(raw, i + 1, en, "key=") {
+            if (n as usize) + 2 > kdm_line_tmp.len {
+                kdm_fmt_overflow_flag = true
+                break
+            }
             kdm_line_tmp[n as usize] = b
             n += 1
-            if (n as usize) < kdm_line_tmp.len {
-                kdm_line_tmp[n as usize] = ASCII_SP
-                n += 1
-            }
+            kdm_line_tmp[n as usize] = ASCII_SP
+            n += 1
             i += 1
             continue
         }
-        if b == KDM_CH_RBRACE && i + 1 < en && raw[(i + 1) as usize] == KDM_CH_LBRACE {
+        if in_hdr && b == KDM_CH_RBRACE && i + 1 < en && raw[(i + 1) as usize] == KDM_CH_LBRACE {
+            if (n as usize) + 2 > kdm_line_tmp.len {
+                kdm_fmt_overflow_flag = true
+                break
+            }
             kdm_line_tmp[n as usize] = b
             n += 1
-            if (n as usize) < kdm_line_tmp.len {
-                kdm_line_tmp[n as usize] = ASCII_SP
-                n += 1
-            }
+            kdm_line_tmp[n as usize] = ASCII_SP
+            n += 1
+            in_hdr = false
+            in_for_hdr = false
             i += 1
             continue
+        }
+        if b == KDM_CH_LBRACE && in_hdr && !in_for_hdr {
+            in_hdr = false
         }
         // Preserve strings verbatim
         if b == ASCII_QUOTE || b == KDM_CH_SQUOTE {
@@ -1906,19 +2012,24 @@ func kdm_cli_fmt(raw: []u8, check: bool) -> i32 uses /fs:rw, /io/stdout:wo, /io/
         return 0
     }
     if n > 0 {
-        print("{}", kdm_fmt_buf[0..n as usize].as_str())
+        if !cli_write_stdout(kdm_fmt_buf[0..n as usize]) {
+            eprintln("{}: write error on stdout", cli_program())
+            return 1
+        }
     }
     return 0
 }
 
 func kdm_cli_lint(raw: []u8, json: bool, strict: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    cli_reset_position()
     kdm_analyze(raw)
-    var ok = kdm_error_count == 0 && !kdm_diag_overflow
+    let overflow = kdm_diag_overflow || kdm_css_overflow || kdm_sym_overflow
+    var ok = kdm_error_count == 0 && !overflow
     if strict && kdm_warn_count > 0 {
         ok = false
     }
     if json {
-        print("{\"ok\":{},\"count\":{},\"overflow\":{},\"findings\":[", ok, kdm_diag_count, kdm_diag_overflow)
+        print("{\"ok\":{},\"count\":{},\"overflow\":{},\"findings\":[", ok, kdm_diag_count, overflow)
     }
     for i in 0..kdm_diag_count {
         let code = kdm_diag_code[i as usize]
@@ -1951,7 +2062,7 @@ func kdm_cli_lint(raw: []u8, json: bool, strict: bool) -> i32 uses /io/stdout:wo
     if json {
         println("]}")
     }
-    if kdm_diag_overflow {
+    if overflow {
         eprintln("{}: lint overflow", cli_program())
     }
     if !ok {
@@ -2073,6 +2184,10 @@ func KdmWebBuild(target: str, outDir: str) -> i32 uses /fs:rw, /io/stdout:wo, /i
             eprintln("{}:{}:{}: KD{} at byte {}: {}: {}", p.file, p.line, p.column, code, p.offset, level, msg)
         }
         if kdm_error_count > 0 || kdm_diag_overflow {
+            return 1
+        }
+        if kdm_sym_overflow {
+            eprintln("kuda web-build: {} exceeds {} symbol limit", target, KDM_MAX_SYMS)
             return 1
         }
         if kdm_css_overflow {

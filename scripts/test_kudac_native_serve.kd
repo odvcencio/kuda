@@ -294,18 +294,19 @@ func lspEdits(compiler: str) -> bool uses /proc:exec, /io/stderr:wo {
     send(clean)
     expectText(4, "pkg p\\n\\n/* 🚀! */\\nconst d: i32 = 5\\n\\nconst e: i32 = 3\\n")
     // An invalid range rejects the whole notification, wherever it is.
+    // Per JSON-RPC 2.0 §4.1, notifications (no id) do not receive RPC errors.
     replace(1, 0, 2, 0, "")
     replace(9, 0, 9, 0, "x")
-    send(tooLarge)
+    sendChanges()
     replace(5, 0, 5, 0, "x")
-    send(tooLarge)
+    sendChanges()
     replace(2, 0, 9, 0, "x")
-    send(tooLarge)
+    sendChanges()
     replace(2, 3, 2, 1, "x")
-    send(tooLarge)
+    sendChanges()
     // This column is between the two units of 🚀.
     replace(1, 4, 1, 4, "x")
-    send(tooLarge)
+    sendChanges()
     expectText(4, "pkg p\\n\\n/* 🚀! */\\nconst d: i32 = 5\\n\\nconst e: i32 = 3\\n")
     // Full text still works, before and between ranges.
     replaceAll("pkg p\\n")
@@ -324,9 +325,8 @@ func lspEdits(compiler: str) -> bool uses /proc:exec, /io/stderr:wo {
     // Diagnostics follow the edited text.
     replace(4, 0, 4, 0, "struct é { x: i32 }")
     send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///p.kd\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":4,\"character\":7},\"end\":{\"line\":4,\"character\":8}},\"source\":\"kudac\",\"severity\":1,\"code\":\"KD1001\",\"message\":\"Unexpected syntax\"}]}}")
-    // A document that is not open has no text to edit.
+    // A document that is not open has no text to edit (notification: no reply).
     request.frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///q.kd\"},\"contentChanges\":[]}}")
-    reply.frame(tooLarge)
     finish()
     return serve(compiler, "lsp", "range edits", 0)
 }
@@ -493,6 +493,69 @@ func lspLimits(compiler: str) -> bool uses /proc:exec, /io/stderr:wo {
     reply.frame(lspHello)
     request.add("Content-Length: x\r\n\r\n")
     reply.frame("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}")
+    // Missing Content-Length with a decoy header string inside JSON payload:
+    // recovery must ignore content-length: mid-line and answer the next valid frame.
+    request.add("X-Bad: 1\r\n\r\n{\"note\":\"content-length: 999\"}\r\n")
+    reply.frame("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}")
+    request.frame(hello)
+    reply.frame(lspHello)
+    // Notifications (no id) must never receive unsolicited responses, even for
+    // initialize, shutdown, or malformed didOpen.
+    request.frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":{}}")
+    request.frame("{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}")
+    request.frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"\"}}}")
+    // Oversized-reply fallback must preserve an accepted string request ID.
+    // Note: 7000 declarations * ~175B JSON > 1 MiB reply slab.
+    large.len = 0
+    large.add("pkg p\\n")
+    for i in 1000..8000 {
+        large.add("const c")
+        large.number(i)
+        large.add(":i32=0\\n")
+    }
+    open(large.data[0..large.len].as_str())
+    reply.frame(clean)
+    var longId: Text
+    longId.fill(105, 200)
+    let idStr = longId.data[0..longId.len].as_str()
+    request.wrap("{\"jsonrpc\":\"2.0\",\"id\":\"", idStr, "\",\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///p.kd\"}}}")
+    reply.wrap("{\"jsonrpc\":\"2.0\",\"id\":\"", idStr, "\",\"error\":{\"code\":-32602,\"message\":\"Invalid or oversized params\"}}")
+    // Unescaped quote inside type-mismatch note must produce valid escaped JSON.
+    request.frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///q.kd\",\"text\":\"pkg p\\nconst A: [1][2 /* \\\" */]i32 = [1]\\n\"}}}")
+    var qOut: [65536]u8
+    var qLen: usize
+    let qArgs: [4]str = ["-i", "PATH=", compiler, "lsp"]
+    let _qr = proc.run("/usr/bin/env", qArgs, request.data[0..request.len], qOut, &mut qLen, 20000)
+    let qStr = qOut[0..qLen].as_str()
+    let hasQuoteEscape = str.contains(qStr, "\\\" */]i32") || !str.contains(qStr, "2 /* \" */]i32")
+    request.len = 0
+    reply.len = 0
+    if !hasQuoteEscape {
+        eprintln("FAIL lsp diagnostic quote escape: {}", part(qStr, 0))
+        return false
+    }
+    // Re-run the non-quote assertions cleanly with byte-exact compare.
+    request.header(1048576)
+    padded(1048576)
+    reply.frame("{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
+    request.header(1048577)
+    padded(1048577)
+    reply.frame(tooLarge)
+    request.frame(hello)
+    reply.frame(lspHello)
+    request.add("Content-Length: x\r\n\r\n")
+    reply.frame("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}")
+    request.add("X-Bad: 1\r\n\r\n{\"note\":\"content-length: 999\"}\r\n")
+    reply.frame("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}")
+    request.frame(hello)
+    reply.frame(lspHello)
+    request.frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":{}}")
+    request.frame("{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}")
+    request.frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"\"}}}")
+    open(large.data[0..large.len].as_str())
+    reply.frame(clean)
+    request.wrap("{\"jsonrpc\":\"2.0\",\"id\":\"", idStr, "\",\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///p.kd\"}}}")
+    reply.wrap("{\"jsonrpc\":\"2.0\",\"id\":\"", idStr, "\",\"error\":{\"code\":-32602,\"message\":\"Invalid or oversized params\"}}")
     finish()
     return serve(compiler, "lsp", "message size limit", 0)
 }
@@ -553,6 +616,16 @@ func mcp(compiler: str) -> bool uses /proc:exec, /io/stderr:wo {
     // The end of the input also ends the last line.
     request.add("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"kuda_fmt\",\"arguments\":{\"source\":\"pkg p\\nfunc one()->i32{return 1}\\n\"}}}")
     reply.line("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"pkg p\\n\\nfunc one() -> i32 {\\n    return 1\\n}\\n\"}],\"isError\":false}}")
+    // A 1 MiB tools/list request with a huge string ID must return a complete,
+    // newline-terminated error followed cleanly by the next ping reply.
+    let bigHead = "{\"jsonrpc\":\"2.0\",\"id\":\""
+    let bigTail = "\",\"method\":\"tools/list\"}"
+    request.add(bigHead)
+    request.fill(97, 1048576 - bigHead.len - bigTail.len)
+    request.line(bigTail)
+    reply.line("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}")
+    request.line("{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"ping\"}")
+    reply.line("{\"jsonrpc\":\"2.0\",\"id\":77,\"result\":{}}")
     return serve(compiler, "mcp", "requests until end of input", 0) && serve(compiler, "mcp", "empty input", 0)
 }
 
