@@ -223,38 +223,334 @@ func metalExecuteWithParams(queue: usize, pipeline: usize, buffers: []usize, cou
     return 0
 }
 
-func gpu_dispatch(source: str, entry: str, inputs: [][]u8, mut out: []mut u8, strides: []usize, groups: usize, width: usize, repeats: usize) -> i32 {
-    var emptyParams: [0]u8
-    return gpu_dispatch_params(source, entry, inputs, emptyParams[..], out, strides, groups, width, repeats)
+func metalIsIdent(c: u8) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
 }
 
-func gpu_dispatch_params(source: str, entry: str, inputs: [][]u8, params: []u8, mut out: []mut u8, strides: []usize, groups: usize, width: usize, repeats: usize) -> i32 {
-    if source.len == 0 || entry.len == 0 || inputs.len > 7 || strides.len != inputs.len + 1 {
+func metalIsSpace(c: u8) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13
+}
+
+func metalBytesEq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func metalScalarSize(ty: []u8) -> usize {
+    if metalBytesEq(ty, b"float") || metalBytesEq(ty, b"uint") || metalBytesEq(ty, b"int") || metalBytesEq(ty, b"half2") || metalBytesEq(ty, b"uint32_t") || metalBytesEq(ty, b"int32_t") {
+        return 4
+    }
+    if metalBytesEq(ty, b"half") || metalBytesEq(ty, b"short") || metalBytesEq(ty, b"ushort") || metalBytesEq(ty, b"uint16_t") || metalBytesEq(ty, b"int16_t") || metalBytesEq(ty, b"bfloat") {
+        return 2
+    }
+    if metalBytesEq(ty, b"char") || metalBytesEq(ty, b"uchar") || metalBytesEq(ty, b"int8_t") || metalBytesEq(ty, b"uint8_t") || metalBytesEq(ty, b"bool") {
         return 1
+    }
+    if metalBytesEq(ty, b"double") || metalBytesEq(ty, b"long") || metalBytesEq(ty, b"ulong") || metalBytesEq(ty, b"int64_t") || metalBytesEq(ty, b"uint64_t") || metalBytesEq(ty, b"float2") || metalBytesEq(ty, b"uint2") || metalBytesEq(ty, b"int2") {
+        return 8
+    }
+    if metalBytesEq(ty, b"float3") || metalBytesEq(ty, b"uint3") || metalBytesEq(ty, b"int3") || metalBytesEq(ty, b"float4") || metalBytesEq(ty, b"uint4") || metalBytesEq(ty, b"int4") {
+        return 16
+    }
+    return 0
+}
+
+func metalFindWord(src: []u8, start: usize, end: usize, word: []u8) -> i64 {
+    if word.len == 0 || start + word.len > end {
+        return -1
+    }
+    var i = start
+    while i + word.len <= end {
+        if metalBytesEq(src[i..i + word.len], word) {
+            let leftOk = i == 0 || !metalIsIdent(src[i - 1])
+            let rightOk = i + word.len == end || !metalIsIdent(src[i + word.len])
+            if leftOk && rightOk {
+                return i as i64
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Compute the packed MSL struct byte size for a _Params struct matching emit_kernel.kd.
+// Returns 0 if the struct definition is missing or contains an unsupported field type.
+func metalStructMinBytes(src: []u8, name: []u8) -> usize {
+    var pos: usize
+    while pos < src.len {
+        let hit = metalFindWord(src, pos, src.len, b"struct")
+        if hit < 0 {
+            return 0
+        }
+        var p = (hit as usize) + 6
+        while p < src.len && metalIsSpace(src[p]) {
+            p += 1
+        }
+        let nStart = p
+        while p < src.len && metalIsIdent(src[p]) {
+            p += 1
+        }
+        if metalBytesEq(src[nStart..p], name) {
+            while p < src.len && metalIsSpace(src[p]) {
+                p += 1
+            }
+            if p < src.len && src[p] == 123 {
+                p += 1
+                var size: usize
+                var maxAlign: usize = 1
+                while p < src.len {
+                    while p < src.len && metalIsSpace(src[p]) {
+                        p += 1
+                    }
+                    if p >= src.len {
+                        return 0
+                    }
+                    if src[p] == 125 {
+                        if maxAlign > 1 {
+                            size = (size + maxAlign - 1) & (0 - maxAlign)
+                        }
+                        return size
+                    }
+                    let tStart = p
+                    while p < src.len && metalIsIdent(src[p]) {
+                        p += 1
+                    }
+                    let fsz = metalScalarSize(src[tStart..p])
+                    if fsz == 0 {
+                        return 0
+                    }
+                    if fsz > maxAlign {
+                        maxAlign = fsz
+                    }
+                    size = (size + fsz - 1) & (0 - fsz)
+                    size += fsz
+                    while p < src.len && src[p] != 59 && src[p] != 125 {
+                        p += 1
+                    }
+                    if p >= src.len || src[p] != 59 {
+                        return 0
+                    }
+                    p += 1
+                }
+                return 0
+            }
+        }
+        pos = p + 1
+    }
+    return 0
+}
+
+// Validate that the selected kernel entry's [[buffer(2S)]] _Params binding
+// matches paramsLen (rejecting missing, spurious, or truncated param blocks).
+func metalCheckParamsSize(source: str, entry: str, bufferCount: usize, paramsLen: usize) -> bool {
+    let src = source.bytes()
+    let eb = entry.bytes()
+    var pos: usize
+    var paramStart: usize
+    var paramEnd: usize
+    var found = false
+    while pos < src.len {
+        let hit = metalFindWord(src, pos, src.len, b"kernel")
+        if hit < 0 {
+            break
+        }
+        var p = (hit as usize) + 6
+        while p < src.len && metalIsSpace(src[p]) {
+            p += 1
+        }
+        if p + 4 <= src.len && metalBytesEq(src[p..p + 4], b"void") && p + 4 < src.len && !metalIsIdent(src[p + 4]) {
+            p += 4
+            while p < src.len && metalIsSpace(src[p]) {
+                p += 1
+            }
+            let nStart = p
+            while p < src.len && metalIsIdent(src[p]) {
+                p += 1
+            }
+            if metalBytesEq(src[nStart..p], eb) {
+                while p < src.len && metalIsSpace(src[p]) {
+                    p += 1
+                }
+                if p < src.len && src[p] == 40 {
+                    paramStart = p + 1
+                    var depth: usize = 1
+                    var q = p + 1
+                    while q < src.len && depth > 0 {
+                        if src[q] == 40 {
+                            depth += 1
+                        } else if src[q] == 41 {
+                            depth -= 1
+                        }
+                        q += 1
+                    }
+                    if depth == 0 {
+                        paramEnd = q - 1
+                        found = true
+                    }
+                    break
+                }
+            }
+        }
+        pos = p + 1
+    }
+    if !found {
+        return paramsLen == 0
+    }
+    var tagBuf: [16]u8
+    let prefix = b"[[buffer("
+    var tn: usize
+    for c in prefix {
+        tagBuf[tn] = c
+        tn += 1
+    }
+    let slot = bufferCount * 2
+    if slot >= 10 {
+        tagBuf[tn] = (48 + (slot / 10)) as u8
+        tn += 1
+    }
+    tagBuf[tn] = (48 + (slot % 10)) as u8
+    tn += 1
+    tagBuf[tn] = 93
+    tn += 1
+    tagBuf[tn] = 93
+    tn += 1
+    let tag = tagBuf[..tn]
+    var s = paramStart
+    var rawHit: i64 = -1
+    while s + tag.len <= paramEnd {
+        if metalBytesEq(src[s..s + tag.len], tag) {
+            rawHit = s as i64
+            break
+        }
+        s += 1
+    }
+    if rawHit < 0 {
+        return paramsLen == 0
+    }
+    if paramsLen == 0 {
+        return false
+    }
+    var declStart = rawHit as usize
+    while declStart > paramStart && src[declStart - 1] != 44 {
+        declStart -= 1
+    }
+    var amp = rawHit as usize
+    while amp > declStart && src[amp] != 38 && src[amp] != 42 {
+        amp -= 1
+    }
+    if src[amp] != 38 && src[amp] != 42 {
+        return false
+    }
+    while amp > declStart && metalIsSpace(src[amp - 1]) {
+        amp -= 1
+    }
+    var tStart = amp
+    while tStart > declStart && metalIsIdent(src[tStart - 1]) {
+        tStart -= 1
+    }
+    let need = metalStructMinBytes(src, src[tStart..amp])
+    return need > 0 && paramsLen >= need
+}
+
+func metalValidateDispatch(source: str, entry: str, inputs: [][]u8, params: []u8, out: []u8, strides: []usize, groups: usize, width: usize, repeats: usize) -> bool {
+    if source.len == 0 || entry.len == 0 || inputs.len > 7 || strides.len != inputs.len + 1 {
+        return false
     }
     if params.len > 0 && (params.len < 4 || (params.len & 3) != 0 || params.len > 4096) {
-        return 1
+        return false
     }
     if groups == 0 || groups > 0xffffffff || width == 0 || width > 1024 || repeats == 0 || repeats > 65535 {
-        return 1
+        return false
     }
     if !metalShape(out.len, strides[inputs.len]) {
-        return 1
+        return false
     }
     for i in 0..inputs.len {
         if !metalShape(inputs[i].len, strides[i]) {
-            return 1
+            return false
         }
     }
     for c in source {
         if c == 0 {
-            return 1
+            return false
         }
     }
     for c in entry {
         if c == 0 {
-            return 1
+            return false
         }
+    }
+    return metalCheckParamsSize(source, entry, strides.len, params.len)
+}
+
+func gpu_dispatch(source: str, entry: str, inputs: [][]u8, mut out: []mut u8, strides: []usize, groups: usize, width: usize, repeats: usize) -> i32 {
+    var emptyParams: [0]u8
+    if !metalValidateDispatch(source, entry, inputs, emptyParams[..], out, strides, groups, width, repeats) {
+        return 1
+    }
+    // Keep Metal calls directly inside gpu_dispatch so @realtime diagnostics
+    // report `... -> system.gpu_dispatch` without an extra wrapper frame.
+    let release = metalMethod("release")
+    let drain = metalMethod("drain")
+    if release == 0 || drain == 0 {
+        return 3
+    }
+    let pool = metalGet(metalType("NSAutoreleasePool"), "new", 0, 0, 0)
+    if pool == 0 {
+        return 3
+    }
+    defer metalSend(pool, drain, 0, 0, 0)
+    let device = metalDevice()
+    if device == 0 {
+        return 3
+    }
+    defer metalSend(device, release, 0, 0, 0)
+    let queue = metalGet(device, "newCommandQueue", 0, 0, 0)
+    if queue == 0 {
+        return 3
+    }
+    defer metalSend(queue, release, 0, 0, 0)
+    let library = metalLibrary(device, source, release)
+    if library == 0 {
+        return 4
+    }
+    defer metalSend(library, release, 0, 0, 0)
+    let pipeline = metalPipeline(device, library, entry, release)
+    if pipeline == 0 {
+        return 5
+    }
+    defer metalSend(pipeline, release, 0, 0, 0)
+    if width > metalGet(pipeline, "maxTotalThreadsPerThreadgroup", 0, 0, 0) {
+        return 5
+    }
+    var buffers: [8]usize
+    var counts: [8]u32
+    defer metalBuffersFree(buffers[..strides.len], release)
+    let data = metalUpload(device, inputs, out, strides, buffers[..strides.len], counts[..strides.len])
+    if data == 0 {
+        return 6
+    }
+    let rc = metalExecuteWithParams(queue, pipeline, buffers[..strides.len], counts[..strides.len], emptyParams[..], groups, width, repeats)
+    if rc != 0 {
+        return rc
+    }
+    let result = borrow(data, out.len).bytes()
+    for i in 0..out.len {
+        out[i] = result[i]
+    }
+    return 0
+}
+
+func gpu_dispatch_params(source: str, entry: str, inputs: [][]u8, params: []u8, mut out: []mut u8, strides: []usize, groups: usize, width: usize, repeats: usize) -> i32 {
+    if !metalValidateDispatch(source, entry, inputs, params, out, strides, groups, width, repeats) {
+        return 1
     }
     let release = metalMethod("release")
     let drain = metalMethod("drain")

@@ -31,17 +31,103 @@ func vkEntryMatches(spv: []u8, startByte: usize, endByte: usize, entry: str) -> 
     return spv[startByte + eb.len] == 0
 }
 
-// Validate portable DescriptorSet 0 layout and optional Uniform params binding
-// at slot S (= storageCount) to match emit_kernel.kd's SPIR-V ABI.
+func vkSpirvTypeLookup(ids: []u32, bytes: []usize, count: usize, tid: u32) -> usize {
+    for i in 0..count {
+        if ids[i] == tid {
+            return bytes[i]
+        }
+    }
+    return 0
+}
+
+func vkSpirvFindU32(ids: []u32, count: usize, tid: u32) -> i32 {
+    for i in 0..count {
+        if ids[i] == tid {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+// Compute the minimum required byte extent of a Uniform Block OpTypeStruct
+// from its OpMemberDecorate Offset values and member scalar/vector sizes.
+func vkSpirvStructMinBytes(spv: []u8, words: usize, structId: u32, typeIds: []u32, typeBytes: []usize, typeCount: usize) -> usize {
+    var memberTypes: [64]u32
+    var memberCount: usize
+    var memberOffs: [64]usize
+    var memberHasOff: [64]bool
+    var pos: usize = 5
+    while pos < words {
+        let inst = vkGetU32(spv, pos * 4)
+        let wc = (inst >> 16) as usize
+        let op = inst & 0xffffu32
+        if wc == 0 || pos + wc > words {
+            return 0
+        }
+        if op == 30u32 && wc >= 2 && vkGetU32(spv, (pos + 1) * 4) == structId {
+            // OpTypeStruct %id member0 member1 ...
+            var m: usize
+            while 2 + m < wc && m < memberTypes.len {
+                memberTypes[m] = vkGetU32(spv, (pos + 2 + m) * 4)
+                m += 1
+            }
+            memberCount = m
+        } else if op == 72u32 && wc >= 5 && vkGetU32(spv, (pos + 1) * 4) == structId && vkGetU32(spv, (pos + 3) * 4) == 35u32 {
+            // OpMemberDecorate %struct member Offset byteOff
+            let idx = vkGetU32(spv, (pos + 2) * 4) as usize
+            if idx < memberOffs.len {
+                memberOffs[idx] = vkGetU32(spv, (pos + 4) * 4) as usize
+                memberHasOff[idx] = true
+            }
+        }
+        pos += wc
+    }
+    var minBytes: usize
+    for m in 0..memberCount {
+        if memberHasOff[m] {
+            let sz = vkSpirvTypeLookup(typeIds, typeBytes, typeCount, memberTypes[m])
+            let end = memberOffs[m] + sz
+            if end > minBytes {
+                minBytes = end
+            }
+        }
+    }
+    return minBytes
+}
+
+// Validate portable DescriptorSet 0 layout and optional Uniform Block params
+// binding at slot S (= storageCount) for the selected entry point and any
+// helper functions reachable via OpFunctionCall. Correctly classifies SPIR-V
+// 1.0 Uniform+BufferBlock variables as storage buffers (not uniform buffers)
+// and enforces paramsLen >= the reflected Uniform Block struct extent.
 // Returns 0 when valid, 1 on descriptor/ABI mismatch, 4 on malformed SPIR-V.
-func vkCheckSpirvDescriptors(spv: []u8, entry: str, storageCount: usize, hasParams: bool) -> i32 {
+func vkCheckSpirvDescriptors(spv: []u8, entry: str, storageCount: usize, paramsLen: usize) -> i32 {
+    let hasParams = paramsLen > 0
     let words = spv.len / 4
     var entryFnId: u32
-    var uniIds: [32]u32
-    var uniBindings: [32]u32
-    var uniHasBinding: [32]bool
-    var uniCount: usize
-    var uniOverflow = false
+    var varIds: [160]u32
+    var varClass: [160]u32
+    var varPtrTy: [160]u32
+    var varBinding: [160]u32
+    var varHasBinding: [160]bool
+    var varSet: [160]u32
+    var varHasSet: [160]bool
+    var varIsUniBlock: [160]bool
+    var varMinBytes: [160]usize
+    var varCount: usize
+    var ptrIds: [64]u32
+    var ptrPointee: [64]u32
+    var ptrCount: usize
+    var blockIds: [64]u32
+    var blockCount: usize
+    var bufBlockIds: [64]u32
+    var bufBlockCount: usize
+    var typeIds: [128]u32
+    var typeBytes: [128]usize
+    var typeCount: usize
+    var overflow = false
+    // Pass 1: find entry point, scalar/vector type sizes, Uniform pointers,
+    // Block/BufferBlock struct decorations, and StorageBuffer/Uniform variables.
     var pos: usize = 5
     while pos < words {
         let inst = vkGetU32(spv, pos * 4)
@@ -55,63 +141,201 @@ func vkCheckSpirvDescriptors(spv: []u8, entry: str, storageCount: usize, hasPara
             if vkEntryMatches(spv, (pos + 3) * 4, (pos + wc) * 4, entry) {
                 entryFnId = vkGetU32(spv, (pos + 2) * 4)
             }
-        } else if op == 71u32 && wc >= 4 && vkGetU32(spv, (pos + 2) * 4) == 34u32 {
-            // OpDecorate %var DescriptorSet N — portable ABI allows only set 0.
-            if vkGetU32(spv, (pos + 3) * 4) != 0u32 {
-                return 1
+        } else if op == 71u32 && wc >= 3 {
+            let dec = vkGetU32(spv, (pos + 2) * 4)
+            let tid = vkGetU32(spv, (pos + 1) * 4)
+            if dec == 2u32 {
+                // OpDecorate %struct Block
+                if blockCount < blockIds.len {
+                    blockIds[blockCount] = tid
+                    blockCount += 1
+                }
+            } else if dec == 3u32 {
+                // OpDecorate %struct BufferBlock (SPIR-V 1.0 storage buffer)
+                if bufBlockCount < bufBlockIds.len {
+                    bufBlockIds[bufBlockCount] = tid
+                    bufBlockCount += 1
+                }
             }
-        } else if op == 59u32 && wc >= 4 && vkGetU32(spv, (pos + 3) * 4) == 2u32 {
-            // OpVariable %ptr %id Uniform
-            if uniCount < uniIds.len {
-                uniIds[uniCount] = vkGetU32(spv, (pos + 2) * 4)
-                uniCount += 1
+        } else if op == 21u32 && wc >= 4 {
+            // OpTypeInt %id width signedness
+            let width = vkGetU32(spv, (pos + 2) * 4) as usize
+            if typeCount < typeIds.len && width >= 8 && (width & 7) == 0 {
+                typeIds[typeCount] = vkGetU32(spv, (pos + 1) * 4)
+                typeBytes[typeCount] = width / 8
+                typeCount += 1
+            }
+        } else if op == 22u32 && wc >= 3 {
+            // OpTypeFloat %id width
+            let width = vkGetU32(spv, (pos + 2) * 4) as usize
+            if typeCount < typeIds.len && width >= 8 && (width & 7) == 0 {
+                typeIds[typeCount] = vkGetU32(spv, (pos + 1) * 4)
+                typeBytes[typeCount] = width / 8
+                typeCount += 1
+            }
+        } else if op == 23u32 && wc >= 4 {
+            // OpTypeVector %id compType compCount
+            let elemSz = vkSpirvTypeLookup(typeIds[..], typeBytes[..], typeCount, vkGetU32(spv, (pos + 2) * 4))
+            let compCnt = vkGetU32(spv, (pos + 3) * 4) as usize
+            if typeCount < typeIds.len && elemSz > 0 && compCnt > 0 {
+                typeIds[typeCount] = vkGetU32(spv, (pos + 1) * 4)
+                typeBytes[typeCount] = elemSz * compCnt
+                typeCount += 1
+            }
+        } else if op == 32u32 && wc >= 4 && vkGetU32(spv, (pos + 2) * 4) == 2u32 {
+            // OpTypePointer %id Uniform %pointee
+            if ptrCount < ptrIds.len {
+                ptrIds[ptrCount] = vkGetU32(spv, (pos + 1) * 4)
+                ptrPointee[ptrCount] = vkGetU32(spv, (pos + 3) * 4)
+                ptrCount += 1
             } else {
-                uniOverflow = true
+                overflow = true
+            }
+        } else if op == 59u32 && wc >= 4 {
+            let sc = vkGetU32(spv, (pos + 3) * 4)
+            if sc == 2u32 || sc == 12u32 {
+                if varCount < varIds.len {
+                    varPtrTy[varCount] = vkGetU32(spv, (pos + 1) * 4)
+                    varIds[varCount] = vkGetU32(spv, (pos + 2) * 4)
+                    varClass[varCount] = sc
+                    varCount += 1
+                } else {
+                    overflow = true
+                }
             }
         }
         pos += wc
     }
-    if uniOverflow {
+    if overflow {
         return 1
     }
-    if hasParams && uniCount == 0 {
-        return 1
+    // Classify each Uniform variable: BufferBlock => SSBO, Block => real Uniform buffer.
+    var anyUniBlock = false
+    for i in 0..varCount {
+        if varClass[i] == 2u32 {
+            let pi = vkSpirvFindU32(ptrIds[..], ptrCount, varPtrTy[i])
+            if pi >= 0 {
+                let pointee = ptrPointee[pi as usize]
+                let isBufBlock = vkSpirvFindU32(bufBlockIds[..], bufBlockCount, pointee) >= 0
+                let isBlock = vkSpirvFindU32(blockIds[..], blockCount, pointee) >= 0
+                if isBlock && !isBufBlock {
+                    varIsUniBlock[i] = true
+                    varMinBytes[i] = vkSpirvStructMinBytes(spv, words, pointee, typeIds[..], typeBytes[..], typeCount)
+                    anyUniBlock = true
+                }
+            }
+        }
     }
-    if uniCount == 0 {
-        return 0
-    }
-    // Pass 2: collect Binding decorations for Uniform variables and check
-    // references inside the target entry-point function body.
-    var curFn: u32
+    // Pass 2: attach DescriptorSet and Binding decorations to tracked variables.
     pos = 5
     while pos < words {
         let inst = vkGetU32(spv, pos * 4)
         let wc = (inst >> 16) as usize
         let op = inst & 0xffffu32
-        if op == 71u32 && wc >= 4 && vkGetU32(spv, (pos + 2) * 4) == 33u32 {
-            let tid = vkGetU32(spv, (pos + 1) * 4)
-            let bind = vkGetU32(spv, (pos + 3) * 4)
-            for i in 0..uniCount {
-                if uniIds[i] == tid {
-                    uniBindings[i] = bind
-                    uniHasBinding[i] = true
-                }
-            }
-        } else if op == 54u32 && wc >= 3 {
-            curFn = vkGetU32(spv, (pos + 2) * 4)
-        } else if op == 56u32 {
-            curFn = 0
-        } else if entryFnId != 0 && curFn == entryFnId && (op == 61u32 || op == 62u32 || op == 65u32 || op == 66u32) && wc >= 4 {
-            let ptrId = vkGetU32(spv, (pos + 3) * 4)
-            for i in 0..uniCount {
-                if uniIds[i] == ptrId {
-                    if !hasParams || !uniHasBinding[i] || uniBindings[i] != (storageCount as u32) {
-                        return 1
+        if op == 71u32 && wc >= 4 {
+            let dec = vkGetU32(spv, (pos + 2) * 4)
+            if dec == 33u32 || dec == 34u32 {
+                let vi = vkSpirvFindU32(varIds[..], varCount, vkGetU32(spv, (pos + 1) * 4))
+                if vi >= 0 {
+                    let val = vkGetU32(spv, (pos + 3) * 4)
+                    if dec == 33u32 {
+                        varBinding[vi as usize] = val
+                        varHasBinding[vi as usize] = true
+                    } else {
+                        varSet[vi as usize] = val
+                        varHasSet[vi as usize] = true
                     }
                 }
             }
         }
         pos += wc
+    }
+    if hasParams && !anyUniBlock {
+        return 1
+    }
+    if entryFnId == 0 {
+        return 0
+    }
+    // Pass 3: BFS over OpFunctionCall starting at entryFnId and validate only
+    // descriptors statically reachable from the selected entry point.
+    var work: [64]u32
+    var seen: [64]u32
+    var head: usize
+    var tail: usize
+    var seenCount: usize = 1
+    work[0] = entryFnId
+    seen[0] = entryFnId
+    tail = 1
+    var usedUni = false
+    while head < tail {
+        let targetFn = work[head]
+        head += 1
+        var curFn: u32
+        pos = 5
+        while pos < words {
+            let inst = vkGetU32(spv, pos * 4)
+            let wc = (inst >> 16) as usize
+            let op = inst & 0xffffu32
+            if op == 54u32 && wc >= 3 {
+                curFn = vkGetU32(spv, (pos + 2) * 4)
+            } else if op == 56u32 {
+                curFn = 0
+            } else if curFn == targetFn {
+                if op == 57u32 && wc >= 4 {
+                    // OpFunctionCall %ret %res %callee args...
+                    let callee = vkGetU32(spv, (pos + 3) * 4)
+                    if vkSpirvFindU32(seen[..], seenCount, callee) < 0 {
+                        if seenCount >= seen.len {
+                            return 1
+                        }
+                        seen[seenCount] = callee
+                        seenCount += 1
+                        work[tail] = callee
+                        tail += 1
+                    }
+                    var ai: usize = 4
+                    while ai < wc {
+                        let vi = vkSpirvFindU32(varIds[..], varCount, vkGetU32(spv, (pos + ai) * 4))
+                        if vi >= 0 {
+                            let idx = vi as usize
+                            if varHasSet[idx] && varSet[idx] != 0u32 {
+                                return 1
+                            }
+                            if varIsUniBlock[idx] {
+                                usedUni = true
+                                if !hasParams || !varHasBinding[idx] || varBinding[idx] != (storageCount as u32) || paramsLen < varMinBytes[idx] {
+                                    return 1
+                                }
+                            }
+                        }
+                        ai += 1
+                    }
+                } else if (op == 61u32 || op == 62u32 || op == 65u32 || op == 66u32 || op == 83u32) && wc >= 4 {
+                    let refId = if op == 62u32 {
+                        vkGetU32(spv, (pos + 1) * 4)
+                    } else {
+                        vkGetU32(spv, (pos + 3) * 4)
+                    }
+                    let vi = vkSpirvFindU32(varIds[..], varCount, refId)
+                    if vi >= 0 {
+                        let idx = vi as usize
+                        if varHasSet[idx] && varSet[idx] != 0u32 {
+                            return 1
+                        }
+                        if varIsUniBlock[idx] {
+                            usedUni = true
+                            if !hasParams || !varHasBinding[idx] || varBinding[idx] != (storageCount as u32) || paramsLen < varMinBytes[idx] {
+                                return 1
+                            }
+                        }
+                    }
+                }
+            }
+            pos += wc
+        }
+    }
+    if hasParams && !usedUni {
+        return 1
     }
     return 0
 }
@@ -423,7 +647,7 @@ func vkDispatchWithParams(spv: []u8, entry: str, inputs: [][]u8, params: []u8, m
         return 1
     }
     let bindingCount = inputs.len + 1
-    let descRc = vkCheckSpirvDescriptors(spv, entry, bindingCount, hasParams)
+    let descRc = vkCheckSpirvDescriptors(spv, entry, bindingCount, params.len)
     if descRc != 0 {
         return descRc
     }

@@ -908,6 +908,10 @@ func sys_89(n: usize, path: usize, buf: usize, size: usize, d: usize, e: usize, 
     // FSCTL_GET_REPARSE_POINT = 0x000900a8
     let ok = DeviceIoControl(handle, 0x000900a8, 0, 0, (&rbuf[0]) as usize, rbuf.len, (&returned) as usize, 0)
     if (ok as u32) == 0 {
+        // Reserve -EINVAL (-22) strictly for confirmed non-reparse results so
+        // fail-closed callers (std.plan9, tools) never treat FSCTL errors such
+        // as ERROR_INVALID_FUNCTION (1) or ERROR_INVALID_PARAMETER (87) as
+        // ordinary files.
         let code = GetLastError() as u32
         if code == 4390 {
             // ERROR_NOT_A_REPARSE_POINT (race between GetFileAttributesW and CreateFileW)
@@ -917,7 +921,19 @@ func sys_89(n: usize, path: usize, buf: usize, size: usize, d: usize, e: usize, 
             // ERROR_MORE_DATA / ERROR_INSUFFICIENT_BUFFER
             return -34
         }
-        return 0 - (winErr(code) as i64)
+        if code == 1 || code == 50 {
+            // ERROR_INVALID_FUNCTION / ERROR_NOT_SUPPORTED
+            return -95
+        }
+        if code == 5 || code == 32 || code == 33 {
+            // ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
+            return -13
+        }
+        if code == 2 || code == 3 {
+            // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+            return -2
+        }
+        return -5
     }
     let gotBytes = returned as usize
     if gotBytes < 8 || gotBytes > rbuf.len {
@@ -966,17 +982,30 @@ func sys_89(n: usize, path: usize, buf: usize, size: usize, d: usize, e: usize, 
             return -5
         }
     }
-    // Strip the \??\ NT object prefix on absolute drive and UNC paths only.
+    // Strip the \??\ NT object prefix on absolute drive, UNC, and Volume GUID paths.
     if !isRelative && units >= 4 && winU16LE(rbuf[..], subStart) == 92 && winU16LE(rbuf[..], subStart + 2) == 63 && winU16LE(rbuf[..], subStart + 4) == 63 && winU16LE(rbuf[..], subStart + 6) == 92 {
         if units >= 6 && winAsciiAlpha(winU16LE(rbuf[..], subStart + 8)) && winU16LE(rbuf[..], subStart + 10) == 58 && (units == 6 || winU16LE(rbuf[..], subStart + 12) == 92) {
             subStart += 8
             units -= 4
-        } else if units >= 8 && (winU16LE(rbuf[..], subStart + 8) == 85 || winU16LE(rbuf[..], subStart + 8) == 117) && (winU16LE(rbuf[..], subStart + 10) == 78 || winU16LE(rbuf[..], subStart + 10) == 110) && (winU16LE(rbuf[..], subStart + 12) == 67 || winU16LE(rbuf[..], subStart + 12) == 99) && winU16LE(rbuf[..], subStart + 14) == 92 {
+        } else if units >= 8 && (winU16LE(rbuf[..], subStart + 8) | 32u32) == 117u32 && (winU16LE(rbuf[..], subStart + 10) | 32u32) == 110u32 && (winU16LE(rbuf[..], subStart + 12) | 32u32) == 99u32 && winU16LE(rbuf[..], subStart + 14) == 92 {
             // Rewrite \??\UNC\server\share -> \\server\share in our local buffer.
             subStart += 12
             units -= 6
             rbuf[subStart] = 92
             rbuf[subStart + 1] = 0
+        } else if units >= 12 && (winU16LE(rbuf[..], subStart + 8) | 32u32) == 118u32 && (winU16LE(rbuf[..], subStart + 10) | 32u32) == 111u32 && (winU16LE(rbuf[..], subStart + 12) | 32u32) == 108u32 && (winU16LE(rbuf[..], subStart + 14) | 32u32) == 117u32 && (winU16LE(rbuf[..], subStart + 16) | 32u32) == 109u32 && (winU16LE(rbuf[..], subStart + 18) | 32u32) == 101u32 && winU16LE(rbuf[..], subStart + 20) == 123u32 {
+            // Rewrite \??\Volume{guid}\ -> \\?\Volume{guid}\ in our local buffer.
+            var hasClose = false
+            for g in 11..units {
+                if winU16LE(rbuf[..], subStart + g * 2) == 125u32 {
+                    hasClose = true
+                    break
+                }
+            }
+            if hasClose {
+                rbuf[subStart + 2] = 92
+                rbuf[subStart + 3] = 0
+            }
         }
     }
     // WC_ERR_INVALID_CHARS (0x80) rejects unpaired UTF-16 surrogates.
