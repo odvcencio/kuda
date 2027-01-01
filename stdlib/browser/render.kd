@@ -51,7 +51,7 @@ func model(out: browser.Value, rows: browser.Value, k: f64, poses: browser.Value
 
 // Inverse transpose via the cofactor matrix. Normalize before storing so
 // the three normals have equal weight during barycentric interpolation.
-func transform(dst: browser.Value, a: browser.Value, src: browser.Value, uv: browser.Value) {
+func transform(dst: browser.Value, a: browser.Value, item: browser.Value, key: f64) {
     let m = browser.Global().Math
     let r = a[5] * a[10] - a[6] * a[9]
     let s = a[6] * a[8] - a[4] * a[10]
@@ -63,7 +63,15 @@ func transform(dst: browser.Value, a: browser.Value, src: browser.Value, uv: bro
     let h = a[2] * a[4] - a[0] * a[6]
     let b = a[0] * a[5] - a[1] * a[4]
     let sign = m.sign(a[0] * r + a[1] * s + a[2] * t)
-    check(sign == 1 || sign == -1, "Cannot trace a singular instance")
+    if sign != 1 && sign != -1 {
+        let part = "Cannot trace a singular instance at joint " + item.joint + ", row " + (item.row / 20)
+        if key >= 0 {
+            browser.Throw(browser.New(browser.Global().Error, part + ", shutter key " + key))
+        }
+        browser.Throw(browser.New(browser.Global().Error, part))
+    }
+    let src = item.shape.vertices
+    let uv = item.uv
     for i in 0..(src.length / 8) {
         let k = i * 8
         let x = src[k]
@@ -140,6 +148,16 @@ func emitLeaf(t: browser.Value, start: f64, end: f64) {
             attr[d + j] = p[a + j + 3]
             attr[d + j + 4] = p[b + j + 3]
             attr[d + j + 8] = p[c + j + 3]
+        }
+        if t.motion && t.motion.offset[mat] >= 0 {
+            let tracks = t.motion
+            let h = 4 * tracks.n
+            let skip = tracks.base[mat]
+            tracks.records[h] = i
+            tracks.records[h + 1] = a / 8 - skip
+            tracks.records[h + 2] = b / 8 - skip
+            tracks.records[h + 3] = c / 8 - skip
+            tracks.n += 1
         }
         t.triIDs[k + 3] = mat
         t.triIDs[k + 7] = mat
@@ -658,15 +676,113 @@ func bakeMeshRelief(device: browser.Value, source: browser.Value, target: browse
     })
 }
 
+// Take a copy before the first asynchronous read. The drawing thread
+// can then reuse its pose buffers while the exposure is in flight.
+func shutterPoses(t: browser.Value, samples: browser.Value) {
+    let env = browser.Global()
+    var n = t.renderer.joints * 16
+    let selected = t.options.shutterJoints
+    if (selected ?? null) != null {
+        check(env.Array.isArray(selected) && selected.length > 0 && selected.length <= t.renderer.joints, "Expected a list of shutter joints")
+        t.slots = browser.New(env.Map)
+        for i in 0..selected.length {
+            let j = integer(selected[i], 0, t.renderer.joints - 1)
+            check(!t.slots.has(j), "Repeated shutter joint")
+            t.slots.set(j, i)
+        }
+        n = selected.length * 16
+    }
+    check(env.Array.isArray(samples) && samples.length >= 2 && samples.length <= 16, "Expected two to sixteen shutter poses")
+    check(4 * n * samples.length <= t.device.limits.maxStorageBufferBindingSize, "Shutter matrices exceed device capacity")
+    t.keys = []
+    for pose in samples {
+        check(pose && pose.constructor == env.Float32Array && pose.length == n && pose.every(env.Number.isFinite), "Expected one finite matrix per joint at each shutter time")
+        t.keys.push(pose.slice())
+    }
+}
+
+// A swept tree only needs key vertices from joints which actually move.
+// Rows and UVs stay with the centre pose. Keep one compact vertex stream
+// per key and a scatter table in leaf order for the compute pass.
+func movingParts(shutter: browser.Value, instances: browser.Value) -> browser.Value {
+    let keys = shutter.keys
+    let env = browser.Global()
+    let active = browser.New(env.Set)
+    let start = keys[0]
+    for step in 1..keys.length {
+        let pose = keys[step]
+        for i in 0..start.length {
+            if start[i] != pose[i] {
+                active.add(env.Math.floor(i / 16))
+            }
+        }
+    }
+    var stride = 0
+    var faces = 0
+    let offset = []
+    for item in instances {
+        // Leave other joints on the renderer snapshot. In particular,
+        // a compute pass can own joints that have no CPU transforms.
+        item.slot = if shutter.slots {
+            shutter.slots.get(item.joint) ?? -1
+        } else {
+            item.joint
+        }
+        if active.has(item.slot) {
+            offset.push(stride)
+            stride += item.shape.vertices.length
+            faces += item.shape.indices.length / 3
+        } else {
+            offset.push(-1)
+        }
+    }
+    if faces == 0 {
+        return null
+    }
+    let bytes = keys.length * stride * 4
+    let d = shutter.device
+    check(bytes <= d.limits.maxStorageBufferBindingSize && bytes <= d.limits.maxBufferSize, "Moving geometry exceeds device capacity. Use fewer shutter poses or lower mesh detail")
+    return browser.Object.{ offset: offset, base: [], stride: stride, count: keys.length, faces: faces, n: 0, points: browser.New(env.Float32Array, bytes / 4), records: browser.New(env.Uint32Array, faces * 4) }
+}
+
+// Linear interpolation keeps every point inside the union of the key
+// bounds, even when a triangle crosses several spatial bins. A middle
+// key can extend past both shutter endpoints.
+func sweep(t: browser.Value, i: f64, start: f64, item: browser.Value, keys: browser.Value, a: browser.Value) {
+    let m = browser.Global().Math
+    let track = t.motion
+    let geo = item.shape
+    let size = geo.vertices.length
+    let at = track.offset[i]
+    track.base[i] = (t.offset - at) / 8
+    track.points.set(t.vertices.subarray(t.offset, t.offset + size), at)
+    for step in 1..keys.length {
+        let slot = at + track.stride * step
+        let p = track.points.subarray(slot, slot + size)
+        model(a, item.material.rows, item.row, keys[step], item.slot * 16)
+        transform(p, a, item, step)
+        for j in 0..(geo.indices.length / 3) {
+            let k = (start + j) * 6
+            let x = 8 * geo.indices[3 * j]
+            let y = 8 * geo.indices[3 * j + 1]
+            let z = 8 * geo.indices[3 * j + 2]
+            for h in 0..3 {
+                t.bounds[k + h] = m.min(t.bounds[k + h], p[x + h], p[y + h], p[z + h])
+                t.bounds[k + h + 3] = m.max(t.bounds[k + h + 3], p[x + h], p[y + h], p[z + h])
+            }
+        }
+    }
+}
+
 // All arrays describe a single world-space snapshot of the raster scene.
 // choose(mesh, row, joint, model) can exclude an instance with false or
 // select its low-detail geometry with "low". The model array is borrowed.
 @export("pack")
 func pack(config: browser.Value, poses: browser.Value, options: browser.Value) -> browser.Value {
-    return packScene(config, poses, options, null, [])
+    return packScene(config, poses, options, null, [], null)
 }
 
-func packScene(config: browser.Value, poses: browser.Value, options: browser.Value, streams: browser.Value, extra: browser.Value) -> browser.Value {
+func packScene(config: browser.Value, poses: browser.Value, options: browser.Value, streams: browser.Value, extra: browser.Value, shutter: browser.Value) -> browser.Value {
     let env = browser.Global()
     let o = options ?? browser.Object.{  }
     let max = integer(o.limit ?? 524288, 1, 1048576)
@@ -749,6 +865,11 @@ func packScene(config: browser.Value, poses: browser.Value, options: browser.Val
     }
     check(count > 0, "No triangles to trace")
     let t = newTree(total, count, instances.length)
+    var anchor = null
+    if shutter && shutter.keys {
+        t.motion = movingParts(shutter, instances)
+        anchor = shutter.keys[0]
+    }
     for i in 0..instances.length {
         let item = instances[i]
         let mat = item.material
@@ -765,17 +886,34 @@ func packScene(config: browser.Value, poses: browser.Value, options: browser.Val
             let emit = env.Math.max(0, mat.surface[3])
             t.mats.set([color[k], color[k + 1], color[k + 2], 0, 1, 1, 1, 1 - 0.48 * gloss, 1, 1, 1, 1.5, color[k], color[k + 1], color[k + 2], emit, 0.35 * gloss, 0.18, 0, 0], i * 20)
         }
-        model(a, mat.rows, item.row, poses, item.joint * 16)
-        transform(t.vertices.subarray(t.offset), a, geo.vertices, item.uv)
+        let start = t.n
+        let part = t.vertices.subarray(t.offset)
+        if anchor && item.slot >= 0 {
+            model(a, mat.rows, item.row, anchor, item.slot * 16)
+            transform(part, a, item, 0)
+        } else {
+            model(a, mat.rows, item.row, poses, item.joint * 16)
+            transform(part, a, item, -1)
+        }
         stage(t, geo, i, if item.glass {
             0
         } else {
             mat.surface[0]
         })
+        if t.motion && t.motion.offset[i] >= 0 {
+            sweep(t, i, start, item, shutter.keys, a)
+        }
         t.offset += geo.vertices.length
+    }
+    if t.motion {
+        check(t.motion.points.every(env.Number.isFinite), "Nonfinite shutter geometry")
     }
     check(t.vertices.every(env.Number.isFinite) && t.mats.every(env.Number.isFinite), "Nonfinite transformed geometry")
     tree(t, 0, count, 0)
+    if t.motion {
+        check(t.motion.n == t.motion.faces, "Incomplete motion table")
+        shutter.motion = t.motion
+    }
     return browser.Object.{ nodes: t.bvh.subarray(0, t.nodes * 8), triangles: t.tris, attributes: t.attrs, materials: t.mats, depth: t.depth, count: t.n }
 }
 
@@ -1525,6 +1663,75 @@ func binding(index: f64, buf: browser.Value) -> browser.Value {
     return browser.Object.{ binding: index, resource: browser.Object.{ buffer: buf } }
 }
 
+// No extra motion bindings or vertex interpolation in the ray loop.
+// Refit just the moving faces before tracing all bands of this sample.
+func motionKernel() -> str {
+    var code = ""
+    code += "struct Key \x7b first:u32, second:u32, weight:f32 }\n"
+    code += "struct Point \x7b p:vec4f, n:vec4f }\n"
+    code += "struct Row \x7b xyz:vec3f, word:u32 }\n"
+    code += "@group(0) @binding(0) var<uniform> shutter:Key;\n"
+    code += "@group(0) @binding(1) var<storage,read> poses:array<Point>;\n"
+    code += "@group(0) @binding(2) var<storage,read> faces:array<vec4u>;\n"
+    code += "@group(0) @binding(3) var<storage,read_write> tri:array<Row>;\n"
+    code += "@group(0) @binding(4) var<storage,read_write> detail:array<Row>;\n"
+    code += "fn sample_point(i:u32)->Point \x7b\n"
+    code += "    let a = poses[shutter.first+i];\n"
+    code += "    let b = poses[shutter.second+i];\n"
+    code += "    return Point(mix(a.p,b.p,shutter.weight),mix(a.n,b.n,shutter.weight));\n"
+    code += "}\n"
+    code += "fn normal(p:Point)->vec3f \x7b\n"
+    code += "    let n = vec3f(p.p.w,p.n.xy);\n"
+    code += "    return n*inverseSqrt(max(dot(n,n),1e-20));\n"
+    code += "}\n"
+    code += "@compute @workgroup_size(128)\n"
+    code += "fn main(@builtin(global_invocation_id) id:vec3u) \x7b\n"
+    code += "    if (id.x>=arrayLength(&faces)) \x7breturn;}\n"
+    code += "    let f = faces[id.x];\n"
+    code += "    let a = sample_point(f.y);\n"
+    code += "    let b = sample_point(f.z);\n"
+    code += "    let c = sample_point(f.w);\n"
+    code += "    // Preserve material IDs and chart coordinates in the fourth column.\n"
+    code += "    tri[3u*f.x].xyz = a.p.xyz;\n"
+    code += "    tri[3u*f.x+1u].xyz = b.p.xyz-a.p.xyz;\n"
+    code += "    tri[3u*f.x+2u].xyz = c.p.xyz-a.p.xyz;\n"
+    code += "    detail[4u*f.x].xyz = normal(a);\n"
+    code += "    detail[4u*f.x+1u].xyz = normal(b);\n"
+    code += "    detail[4u*f.x+2u].xyz = normal(c);\n"
+    code += "}\n"
+    return code
+}
+
+func bindMotion(t: browser.Value, motion: browser.Value, triangles: browser.Value, details: browser.Value) {
+    let env = browser.Global()
+    let u = env.GPUBufferUsage
+    let d = t.device
+    let key = browser.New(env.Float32Array, 4)
+    let words = browser.New(env.Uint32Array, key.buffer)
+    let params = allocate(t, 16, u.UNIFORM + u.COPY_DST, false)
+    let entries = [binding(0, params), binding(1, upload(t, motion.points, u.STORAGE)), binding(2, upload(t, motion.records, u.STORAGE)), binding(3, triangles), binding(4, details)]
+    let group = d.createBindGroup(browser.Object.{ layout: t.animate.getBindGroupLayout(0), entries: entries })
+    let blocks = env.Math.ceil(motion.faces / 128)
+    let stride = motion.stride / 8
+    let steps = motion.count - 1
+    return browser.Object.{ key: key, words: words, params: params, group: group, stride: stride, steps: steps, blocks: blocks }
+}
+
+func moveFaces(t: browser.Value, encoder: browser.Value, time: f64) {
+    let move = t.move
+    let pos = time * move.steps
+    let i = browser.Global().Math.floor(pos)
+    move.words[0] = i * move.stride
+    move.words[1] = (i + 1) * move.stride
+    move.key[2] = pos - i
+    t.device.queue.writeBuffer(move.params, 0, move.key)
+    let pass = encoder.beginComputePass()
+    pass.setPipeline(t.animate)
+    pass.setBindGroup(0, move.group)
+    pass.dispatchWorkgroups(move.blocks)
+    pass.end()
+}
+
 func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, packed: browser.Value) {
     let r = t.renderer
     let d = t.device
@@ -1554,8 +1761,17 @@ func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, pack
     for data in [packed.nodes, packed.triangles, packed.materials, lamps.data, background] {
         entries.push(binding(entries.length, upload(t, data, storage)))
     }
+    if t.mapped || t.motion {
+        let details = upload(t, packed.attributes, storage)
+        if t.motion {
+            t.move = bindMotion(t, t.motion, entries[2].resource.buffer, details)
+            t.motion = null
+        }
+        if t.mapped {
+            entries.push(binding(7, details))
+        }
+    }
     if t.mapped {
-        entries.push(binding(7, upload(t, packed.attributes, storage)))
         entries.push(browser.Object.{ binding: 8, resource: r.albedo })
         entries.push(browser.Object.{ binding: 9, resource: r.materials ?? r.albedo })
         entries.push(browser.Object.{ binding: 10, resource: r.filter })
@@ -1843,13 +2059,23 @@ func stopShape(base: str) -> str {
 func sampleCameras(t: browser.Value, meta: browser.Value) {
     let env = browser.Global()
     let o = t.options
-    if (o.cameraAt ?? null) == null {
+    let movingCamera = (o.cameraAt ?? null) != null
+    if (o.jointSamples ?? null) != null {
+        shutterPoses(t, o.jointSamples)
+    }
+    check(t.keys || (o.shutterJoints ?? null) == null, "Provide poses for the shutter joints")
+    if !movingCamera && !t.keys {
         return
     }
-    check(browser.Type(o.cameraAt) == "function", "Expected a cameraAt callback")
+    check(!movingCamera || browser.Type(o.cameraAt) == "function", "Expected a cameraAt callback")
     let views = []
     let n = t.samples
-    for i in 0..n {
+    let viewsToApply = if movingCamera {
+        n
+    } else {
+        0
+    }
+    for i in 0..viewsToApply {
         let c = o.cameraAt((i + 0.5) / n)
         check(c && c.eye && c.matrix, "Expected an applied camera from cameraAt")
         let v = metadata(t, c, o)
@@ -1857,6 +2083,7 @@ func sampleCameras(t: browser.Value, meta: browser.Value) {
         views.push(v.values)
     }
     let mid = env.Math.floor(n / 2)
+    t.times = []
     t.cameras = []
     var count = 1
     while count < n {
@@ -1865,7 +2092,11 @@ func sampleCameras(t: browser.Value, meta: browser.Value) {
     var slot = 0
     for i in 0..count {
         if slot < n {
-            t.cameras.push(views[(mid + slot) % n])
+            let pick = (mid + slot) % n
+            t.times.push((pick + 0.5) / n)
+            if movingCamera {
+                t.cameras.push(views[pick])
+            }
         }
         var bit = count >> 1
         while (slot & bit) != 0 {
@@ -1875,7 +2106,11 @@ func sampleCameras(t: browser.Value, meta: browser.Value) {
         slot += bit
     }
     // The display filter measures pixel footprints in the central view.
-    meta.values.set(t.cameras[0])
+    if movingCamera {
+        meta.values.set(t.cameras[0])
+    } else {
+        t.cameras = null
+    }
 }
 
 func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> browser.Value {
@@ -1956,12 +2191,20 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
         }
     }
     let start = clock.now()
-    let packed = packScene(t.config, state.poses, o, state.streams, t.panes)
+    let packed = packScene(t.config, state.poses, o, state.streams, t.panes, t)
+    t.keys = null
     info.packMs = clock.now() - start
     info.triangles = packed.count
     info.nodes = packed.nodes.length / 8
     info.depth = packed.depth
-    let pipes = browser.Await(env.Promise.all([d.createComputePipelineAsync(browser.Object.{ layout: "auto", compute: compute }), d.createRenderPipelineAsync(browser.Object.{ layout: "auto", vertex: vertex, fragment: fragment })]))
+    let jobs = [d.createComputePipelineAsync(browser.Object.{ layout: "auto", compute: compute }), d.createRenderPipelineAsync(browser.Object.{ layout: "auto", vertex: vertex, fragment: fragment })]
+    if t.motion {
+        let shader = d.createShaderModule(browser.Object.{ code: motionKernel() })
+        jobs.push(d.createComputePipelineAsync(browser.Object.{ layout: "auto", compute: browser.Object.{ module: shader, entryPoint: "main" } }))
+        info.movingTriangles = t.motion.faces
+    }
+    let pipes = browser.Await(env.Promise.all(jobs))
+    t.animate = pipes[2]
     t.trace = pipes[0]
     t.print = pipes[1]
     if cancelled(t) {
@@ -1989,6 +2232,9 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
             d.queue.writeBuffer(t.uniform, 72, frame)
         }
         let enc = d.createCommandEncoder()
+        if t.move {
+            moveFaces(t, enc, t.times[i])
+        }
         let pass = enc.beginComputePass()
         pass.setPipeline(t.trace)
         for strip in t.dispatches {
