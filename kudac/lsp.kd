@@ -37,7 +37,7 @@ const (
     LSP_NOWHERE: u32 = 4294967295
     LSP_SLOTS: u32 = 128
     LSP_SLOT_SIZE: u32 = 262144
-    LSP_ID_MAX_WIRE: u32 = 4096
+    LSP_ID_MAX_WIRE: u32 = 65536
 )
 
 // The slabs hold the largest sizes. The active limits belong to the host,
@@ -673,6 +673,10 @@ var lsp_recover_bol: bool
 
 var lsp_recover_cr: bool
 
+var lsp_recover_in_str: bool
+
+var lsp_recover_esc: bool
+
 var lsp_shutdown: bool
 
 var lsp_exit: bool
@@ -738,6 +742,8 @@ func lsp_reset() {
     lsp_recover = false
     lsp_recover_bol = false
     lsp_recover_cr = false
+    lsp_recover_in_str = false
+    lsp_recover_esc = false
     lsp_shutdown = false
     lsp_exit = false
     lsp_lenses = false
@@ -896,14 +902,39 @@ func lsp_commit(start: u32) {
 
 func lsp_read_header(b: u8) {
     // Without a valid length, skip stray payload bytes until a Content-Length
-    // header at a CRLF line boundary (or immediately after the bad header).
+    // header immediately after the bad header, after a CRLF boundary, or
+    // after a closing brace outside JSON strings.
     if lsp_recover {
         let key: str = "content-length:"
         if lsp_have == 0u32 {
-            if lsp_recover_bol && (b | 32u8) == key[0] {
+            if !lsp_recover_in_str && lsp_recover_bol && (b | 32u8) == key[0] {
                 lsp_frame[0] = b
                 lsp_have = 1u32
                 lsp_recover_bol = false
+                lsp_recover_cr = false
+            } else if lsp_recover_in_str {
+                if lsp_recover_esc {
+                    lsp_recover_esc = false
+                } else if b == ASCII_BSLASH {
+                    lsp_recover_esc = true
+                } else if b == ASCII_QUOTE {
+                    lsp_recover_in_str = false
+                } else if b == ASCII_CR {
+                    lsp_recover_cr = true
+                } else if b == ASCII_NL && lsp_recover_cr {
+                    lsp_recover_in_str = false
+                    lsp_recover_bol = true
+                    lsp_recover_cr = false
+                } else {
+                    lsp_recover_cr = false
+                }
+            } else if b == ASCII_QUOTE {
+                lsp_recover_in_str = true
+                lsp_recover_esc = false
+                lsp_recover_bol = false
+                lsp_recover_cr = false
+            } else if b == 125u8 {
+                lsp_recover_bol = true
                 lsp_recover_cr = false
             } else if b == ASCII_CR {
                 lsp_recover_cr = true
@@ -919,7 +950,15 @@ func lsp_read_header(b: u8) {
         }
         if (b | 32u8) != key[lsp_have] {
             lsp_have = 0u32
-            if b == ASCII_CR {
+            if b == ASCII_QUOTE {
+                lsp_recover_in_str = true
+                lsp_recover_esc = false
+                lsp_recover_bol = false
+                lsp_recover_cr = false
+            } else if b == 125u8 {
+                lsp_recover_bol = true
+                lsp_recover_cr = false
+            } else if b == ASCII_CR {
                 lsp_recover_cr = true
                 lsp_recover_bol = false
             } else if b == ASCII_NL && lsp_recover_cr {
@@ -937,6 +976,8 @@ func lsp_read_header(b: u8) {
             lsp_recover = false
             lsp_recover_bol = false
             lsp_recover_cr = false
+            lsp_recover_in_str = false
+            lsp_recover_esc = false
         }
         return
     }
@@ -959,6 +1000,8 @@ func lsp_read_header(b: u8) {
         lsp_recover = lsp_need == 0
         lsp_recover_bol = lsp_recover
         lsp_recover_cr = false
+        lsp_recover_in_str = false
+        lsp_recover_esc = false
         lsp_drop = lsp_need
         lsp_need = 0u32
         let start: u32 = lsp_size
@@ -1450,20 +1493,20 @@ func lsp_kdm_diagnostics(raw: []u8) {
         lsp_text(msg.bytes())
         lsp_write("\"}")
     }
-    if kdm_diag_overflow {
+    if kdm_diag_overflow || kdm_sym_overflow {
         if more {
             lsp_put(ASCII_COMMA)
         }
         lsp_write("{\"range\":")
         lsp_range(raw, 0u32, 0u32)
-        lsp_write(",\"source\":\"kudac\",\"severity\":1,\"code\":\"KD6000\",\"message\":\"KDM diagnostics exceed server capacity\"}")
+        lsp_write(",\"source\":\"kudac\",\"severity\":1,\"code\":\"KD6000\",\"message\":\"KDM diagnostics or symbols exceed server capacity\"}")
     }
 }
 
 func lsp_query_kdm(raw: []u8, hover: bool, format: bool) {
     lsp_lines(raw)
-    lsp_result()
     if format {
+        lsp_result()
         let n = kdm_format(raw)
         if kdm_fmt_overflow() {
             lsp_failed = true
@@ -1483,9 +1526,10 @@ func lsp_query_kdm(raw: []u8, hover: bool, format: bool) {
     kdm_analyze(raw)
     if kdm_sym_overflow && !hover {
         lsp_failed = true
-        lsp_write("[]}")
+        lsp_error(32602u32)
         return
     }
+    lsp_result()
     if hover {
         let pos: u32 = lsp_cursor(raw)
         var found: u32 = kdm_sym_count
@@ -1909,6 +1953,8 @@ func lsp_document(blob: []u8, body: []u8) {
         }
     } else if change {
         lsp_check(blob, uri, slot)
+    } else if !can_reply {
+        return
     } else if ask > ASK_HOVER && (lsp_lost[slot] || lsp_is_kdm(uri)) {
         lsp_no_names(ask, lsp_lost[slot])
     } else if lsp_lost[slot] {
