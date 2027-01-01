@@ -534,6 +534,21 @@ When you orbit a fixed subject, the sun, spotlights and shadowed area lights can
 
 `scene.create` and `scene3d.createScene3D` compare poses automatically for up to 1,024 joints. For a larger static scene, set `cacheShadows: true` to allow the comparison. It keeps a copy of the last pose at 64 bytes per joint. Set `cacheShadows: false` to render fresh shadows every frame. Streamed vertices, a GPU update before culling or shared input arrays always require fresh maps. A studio backdrop that turns with the camera also changes a pose.
 
+### Move one caster through a fixed set
+
+For a large set with a few moving parts, mark the moving objects before `scene.show`.
+
+```kuda
+let ball = scene.sphere(world, [0, 1, 0], 0.25, "#eeb367")
+ball.dynamicShadow = true
+```
+
+When the ball moves, Kuda copies the depth from the fixed set and draws the ball into that copy. The previous shadow disappears even if the ball leaves the light. Moving an unmarked object rebuilds the fixed depth. Changing a light's projection rebuilds only its own map. A camera move alone still reuses the combined result.
+
+In `std.scene3d`, set `dynamicShadow: true` on a mesh to mark all its instances. A joint shared with an unmarked mesh still invalidates the fixed set. Use separate meshes if only a few instances move.
+
+This option needs both moving and fixed casters and the shadow cache. It keeps one extra depth texture per shadow map. Measure the cost on your scene. For simple sets or very large shadow maps, copying the texture can cost more than drawing the set again.
+
 ## Aim a spotlight
 
 The [kinetic sculpture](../examples/browser_motion/main.kd) has a warm key light above the blades and a blue light behind them. Add a spotlight before you call `scene.show`. Aim it with a direction vector. To light a particular point, subtract the lamp position from that point.

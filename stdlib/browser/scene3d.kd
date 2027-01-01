@@ -582,6 +582,50 @@ func aimSpots(s: browser.Value) {
     }
 }
 
+// A movement hint never exempts a transform from validation. It only
+// picks which casters to draw over the saved depth when the rest match.
+func shadowPartition(s: browser.Value, config: browser.Value) {
+    var moving = false
+    var fixed = false
+    var streamed = false
+    for item in config.meshes {
+        let dynamic = item.dynamicShadow ?? false
+        require(browser.Type(dynamic) == "boolean", "dynamicShadow must be a boolean")
+        if dynamic {
+            moving = true
+        } else {
+            fixed = true
+        }
+        if (item.motionExtent ?? null) != null {
+            streamed = true
+        }
+    }
+    if moving && fixed && s.cacheShadows && !streamed {
+        s.fixedCasters = browser.New(browser.Global().Uint8Array, s.joints)
+    }
+}
+
+func shadowBase(s: browser.Value, map: browser.Value, index: f64) -> browser.Value {
+    let u = browser.Global().GPUTextureUsage
+    let size = [map.width, map.height, 1]
+    let base = texture(s, size, "depth24plus", u.RENDER_ATTACHMENT + u.COPY_SRC)
+    let source = browser.Object.{ texture: base }
+    let target = browser.Object.{ texture: map, origin: [0, 0, index] }
+    return browser.Object.{ view: base.createView(), source: source, target: target, extent: size }
+}
+
+func drawShadows(s: browser.Value, enc: browser.Value, kind: str, base: browser.Value, bit: f64) {
+    if !base || !s.shadowKey {
+        project(s, enc, kind)
+        return
+    }
+    if (s.shadowKey.baseMask & bit) == 0 {
+        projectPart(s, enc, kind, base.view, false)
+    }
+    enc.copyTextureToTexture(base.source, base.target, base.extent)
+    projectPart(s, enc, kind, null, true)
+}
+
 func setupSpots(s: browser.Value, config: browser.Value) {
     let env = browser.Global()
     let sources = config.spotlights ?? []
@@ -623,11 +667,19 @@ func setupSpots(s: browser.Value, config: browser.Value) {
     let u = env.GPUBufferUsage
     s.spots.axes = allocate(s, s.spots.data.byteLength, u.UNIFORM + u.COPY_DST)
     let t = env.GPUTextureUsage
-    let map = texture(s, [side, side, lamps.length], "depth24plus", t.TEXTURE_BINDING + t.RENDER_ATTACHMENT)
+    let copy = if s.fixedCasters {
+        t.COPY_DST
+    } else {
+        0
+    }
+    let map = texture(s, [side, side, lamps.length], "depth24plus", t.TEXTURE_BINDING + t.RENDER_ATTACHMENT + copy)
     s.spots.map = map.createView(browser.Object.{ dimension: "2d-array" })
     for i in 0..lamps.length {
         let lamp = lamps[i]
         lamp.view = map.createView(browser.Object.{ dimension: "2d", baseArrayLayer: i, arrayLayerCount: 1 })
+        if s.fixedCasters {
+            lamp.base = shadowBase(s, map, i)
+        }
         s.spots.passes[lamp.name] = lamp
     }
 }
@@ -1198,6 +1250,7 @@ func geometry(s: browser.Value, config: browser.Value) {
         if dynamic {
             trackVertices(s, item, mesh)
         }
+        mesh.dynamicShadow = item.dynamicShadow ?? false
         mesh.first = index
         mesh.offset = nCapture
         mesh.instances = item.rows.length / 20
@@ -1254,6 +1307,9 @@ func geometry(s: browser.Value, config: browser.Value) {
                 let joint = item.joints[i]
                 require(env.Number.isInteger(joint) && joint >= 0 && joint < config.jointCount, "invalid pose index")
                 refs[p + 30] = joint
+            }
+            if s.fixedCasters && !mesh.dynamicShadow {
+                s.fixedCasters[refs[p + 30]] = 1
             }
             if item.motionExtent {
                 refs[p + 31] = 1
@@ -1442,6 +1498,7 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
         if (config.areaLights ?? null) != null {
             setupPanels(s, config.areaLights)
         }
+        shadowPartition(s, config)
         if (config.spotlights ?? null) != null || s.panels {
             setupSpots(s, config)
         }
@@ -1463,7 +1520,16 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
     s.masks = allocate(s, 16 * 9 * 16 * 4 * s.banks * maskSets, u.STORAGE + u.COPY_SRC)
     let depthUsage = t.RENDER_ATTACHMENT + t.TEXTURE_BINDING
     s.depth = texture(s, [s.width, s.height], "depth24plus", depthUsage).createView()
-    s.shadow = texture(s, [config.shadowSide, config.shadowSide], "depth24plus", t.RENDER_ATTACHMENT + t.TEXTURE_BINDING).createView()
+    let copy = if s.fixedCasters {
+        t.COPY_DST
+    } else {
+        0
+    }
+    let sunMap = texture(s, [config.shadowSide, config.shadowSide], "depth24plus", depthUsage + copy)
+    if s.fixedCasters {
+        s.sunBase = shadowBase(s, sunMap, 0)
+    }
+    s.shadow = sunMap.createView()
     let dims = [side, side, config.layers]
     browser.Try(|start: browser.Value| {
         let atlas = textureArray(s, dims, "rgba8unorm-srgb", config.pixels, false, null)
@@ -1541,6 +1607,10 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
 }
 
 func project(s: browser.Value, enc: browser.Value, kind: str) {
+    projectPart(s, enc, kind, null, false)
+}
+
+func projectPart(s: browser.Value, enc: browser.Value, kind: str, base: browser.Value, moving: bool) {
     let targets = browser.Array()
     var view = s.shadow
     var group = s.casters
@@ -1572,11 +1642,22 @@ func project(s: browser.Value, enc: browser.Value, kind: str) {
             targets.push(browser.Object.{ view: s.temporal.velocity, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 0] })
         }
     }
-    let z = browser.Object.{ view: view, depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 1 }
-    let pass = enc.beginRenderPass(browser.Object.{ label: kind, colorAttachments: targets, depthStencilAttachment: z })
+    var passName = kind
+    if base {
+        passName = kind + "-fixed"
+        view = base
+    } else if moving {
+        passName = kind + "-moving"
+    }
+    let z = browser.Object.{ view: view, depthLoadOp: if moving {
+        "load"
+    } else {
+        "clear"
+    }, depthStoreOp: "store", depthClearValue: 1 }
+    let pass = enc.beginRenderPass(browser.Object.{ label: passName, colorAttachments: targets, depthStencilAttachment: z })
     // Bindings and indirect offsets never move. A render bundle records
     // those stable draws once. Instance IDs, counts and poses stay live.
-    var key = kind
+    var key = passName
     if s.screen && kind == "scene" && s.temporal.slot == 1 {
         group = s.altGroup
         key = "alternate"
@@ -1624,6 +1705,9 @@ func project(s: browser.Value, enc: browser.Value, kind: str) {
         for i in 0..s.meshes.length {
             let mesh = s.meshes[i]
             if kind != "scene" && mesh.secondary {
+                continue
+            }
+            if (base && mesh.dynamicShadow) || (moving && !mesh.dynamicShadow) {
                 continue
             }
             var next = pipeline
@@ -1714,13 +1798,23 @@ func reusableShadows(s: browser.Value, frame: browser.Value, poses: browser.Valu
     }
     let key = s.shadowKey
     let fixed = key.valid && sameShadowInput(key.poses, 0, poses, 0, poses.length)
+    var stationary = fixed
+    if !fixed && s.fixedCasters && key.valid {
+        stationary = true
+        for i in 0..s.joints {
+            if s.fixedCasters[i] != 0 && !sameShadowInput(key.poses, 16 * i, poses, 16 * i, 16) {
+                stationary = false
+                break
+            }
+        }
+    }
     // An exception during encoding must not validate unsubmitted maps.
     key.valid = false
     if !fixed {
         key.poses.set(poses)
     }
     var reuse = 0
-    if fixed && sameShadowInput(key.sun, 0, frame, 32, 16) {
+    if stationary && sameShadowInput(key.sun, 0, frame, 32, 16) {
         reuse = 1
     } else {
         key.sun.set(frame.subarray(32, 48))
@@ -1735,7 +1829,7 @@ func reusableShadows(s: browser.Value, frame: browser.Value, poses: browser.Valu
             // spotVP uses the light position and range. Color and emitter
             // radius are shading inputs only.
             let first = 8 * index
-            if fixed && index < key.lights && sameShadowInput(key.sources, 4 * i, lights, first, 4) && sameShadowInput(spots.submitted, 12 * i, spots.data, 12 * i, 12) {
+            if stationary && index < key.lights && sameShadowInput(key.sources, 4 * i, lights, first, 4) && sameShadowInput(spots.submitted, 12 * i, spots.data, 12 * i, 12) {
                 reuse |= (2 << i)
             } else {
                 key.sources.set(lights.subarray(first, first + 4), 4 * i)
@@ -1743,7 +1837,12 @@ func reusableShadows(s: browser.Value, frame: browser.Value, poses: browser.Valu
         }
         key.lights = s.lightCount
     }
-    return reuse
+    key.baseMask = reuse
+    return if fixed {
+        reuse
+    } else {
+        0
+    }
 }
 
 @export("renderScene3D")
@@ -1804,13 +1903,13 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
     work.end()
     if frame[63] > 0 {
         if (reuse & 1) == 0 {
-            project(s, enc, "shadow")
+            drawShadows(s, enc, "shadow", s.sunBase, 1)
         }
         if s.spots {
             for i in 0..s.spots.lamps.length {
                 let lamp = s.spots.lamps[i]
                 if lamp.index < s.lightCount && (reuse & (2 << i)) == 0 {
-                    project(s, enc, lamp.name)
+                    drawShadows(s, enc, lamp.name, lamp.base, 2 << i)
                 }
             }
         }
