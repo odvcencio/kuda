@@ -1,0 +1,552 @@
+#!/usr/bin/env -S kuda run
+
+// Test suite for Track 5B-2: MIR-lowered @grad reverse-mode SSA autodiff.
+//
+//   kuda run scripts/test_kudac_grad.kd -- /abs/path/to/kuda
+//
+// Exercises:
+//   - 1-arg through 6-arg @grad functions in both f64 and f32
+//   - polynomials, rational functions, math.sqrt, math.abs, math.sin/cos/exp/tan
+//   - nested @grad calls (1-arg and multi-arg)
+//   - if/else ReLU, LeakyReLU, Huber, guarded sqrt, short-circuit &&
+//   - @value_and_grad sharing the primal forward pass
+//   - central finite-difference parity (< 1e-8 for f64, < 1e-3 for f32)
+//   - agreement with std.sci.GradTape64
+//   - outward-rounded std.sci.Interval64 enclosure verification
+//   - @realtime(max_stack = 4KiB, alloc = 0) with kuda facts reporting zero alloc
+//   - --mir=verify validation of synthesized derivative MIR
+//   - fail-closed KD2602 diagnostics for invalid @grad signatures and bodies
+var compiler: str
+
+var outBuf: [131072]u8
+
+var outLen: usize
+
+var pathBuf: [256]u8
+
+var passed: usize
+
+func runCmd(args: []str) -> i32 uses /proc:exec {
+    outLen = 0
+    let r = proc.run(compiler, args, b"", outBuf, &mut outLen, 60000)
+    if r.err != 0 {
+        return -1
+    }
+    return r.val
+}
+
+func runBin(bin: str) -> i32 uses /proc:exec {
+    outLen = 0
+    var empty: [0]str
+    let r = proc.run(bin, empty, b"", outBuf, &mut outLen, 60000)
+    if r.err != 0 {
+        return -1
+    }
+    return r.val
+}
+
+func output() -> str {
+    return outBuf[0..outLen].as_str()
+}
+
+func writeFile(path: str, text: str) ! uses /fs:rw {
+    fs.unlink(path)
+    let r = fs.write_file(path, text.bytes())
+    if r.err != 0 {
+        fail r.err
+    }
+}
+
+func removeFile(path: str) uses /fs:rw {
+    fs.unlink(path)
+}
+
+func expectPass(name: str, ok: bool, detail: str) uses /io/stdout:wo, /io/stderr:wo {
+    if !ok {
+        eprintln("FAIL {}: {}", name, detail)
+        os.exit(1)
+    }
+    passed += 1
+    println("PASS {}", name)
+}
+
+func expectKD2602(name: str, src: str, mode: str) ! uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let path = "/tmp/kuda_grad_neg.kd"
+    let bin = "/tmp/kuda_grad_neg"
+    writeFile(path, src)?
+    defer removeFile(path)
+    defer removeFile(bin)
+    if mode == "check" || mode == "both" {
+        var checkArgs: [2]str = ["check", path]
+        let st = runCmd(checkArgs)
+        let out = output()
+        expectPass(name, st != 0 && str.contains(out, "KD2602"), out)
+    }
+    if mode == "build" || mode == "both" {
+        var buildArgs: [4]str = ["build", "-o", bin, path]
+        let st = runCmd(buildArgs)
+        let out = output()
+        expectPass(name, st != 0 && str.contains(out, "KD2602"), out)
+    }
+}
+
+const positiveProgram: str = """
+pkg app
+
+import std.sci
+
+func abs64(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+func abs32(x: f32) -> f32 {
+    if x < 0.0f32 {
+        return -x
+    }
+    return x
+}
+
+@grad
+func const_fn(x: f64) -> f64 {
+    return 42.0
+}
+
+@grad
+func id_fn(x: f64) -> f64 {
+    return x
+}
+
+@grad
+func poly1_f64(x: f64) -> f64 {
+    return x * x * x - 2.0 * x + 1.0
+}
+
+@grad
+func poly1_f32(x: f32) -> f32 {
+    return x * x * x - 2.0f32 * x + 1.0f32
+}
+
+@grad
+func rational_f64(x: f64, y: f64) -> f64 {
+    return (x * x + y) / (x + y * y + 1.0)
+}
+
+@grad
+func rational_f32(x: f32, y: f32) -> f32 {
+    return (x * x + y) / (x + y * y + 1.0f32)
+}
+
+@grad
+func sqrt_f64(x: f64) -> f64 {
+    return math.sqrt(x * x + 3.0)
+}
+
+@grad
+func sqrt_f32(x: f32) -> f32 {
+    return math.sqrt(x * x + 3.0f32)
+}
+
+@grad
+func abs_f64(x: f64) -> f64 {
+    return math.abs(x - 1.5) * 3.0 + 0.5 * x
+}
+
+@grad
+func abs_f32(x: f32) -> f32 {
+    return math.abs(x - 1.5f32) * 3.0f32 + 0.5f32 * x
+}
+
+@grad
+func elem_trig_exp_f64(x: f64) -> f64 {
+    return math.sin(x) * math.exp(-0.25 * x) + math.cos(2.0 * x) + math.tan(0.3 * x)
+}
+
+@grad
+func elem_trig_exp_f32(x: f32) -> f32 {
+    return math.sin(x) * math.exp(-0.25f32 * x) + math.cos(2.0f32 * x)
+}
+
+@grad
+func helper_g(u: f64) -> f64 {
+    return u * u + 2.0 * u
+}
+
+@grad
+func helper_pair(a: f64, b: f64) -> f64 {
+    return a * b + a * a
+}
+
+@grad
+func nested_f64(x: f64, y: f64) -> f64 {
+    return helper_g(x + y) + helper_pair(x, y * 2.0)
+}
+
+@grad
+func relu_f64(x: f64) -> f64 {
+    if x > 0.0 {
+        return x
+    } else {
+        return 0.0
+    }
+}
+
+@grad
+func leaky_f64(x: f64) -> f64 {
+    if x > 0.0 {
+        return x
+    }
+    return 0.01 * x
+}
+
+@grad
+func huber_f64(x: f64, d: f64) -> f64 {
+    let ax = math.abs(x)
+    if ax <= d {
+        return 0.5 * x * x
+    } else {
+        return d * (ax - 0.5 * d)
+    }
+}
+
+@grad
+func guarded_sqrt_f64(x: f64) -> f64 {
+    if x > 0.0 {
+        return math.sqrt(x)
+    } else {
+        return 0.0
+    }
+}
+
+@grad
+func window_f64(x: f64) -> f64 {
+    if x > 0.0 && x < 2.0 {
+        return x * x
+    }
+    return 3.0 * x
+}
+
+@grad
+func poly3_f64(a: f64, b: f64, c: f64) -> f64 {
+    return a * b * c + a * a - b / (c + 2.0)
+}
+
+@grad
+func poly4_f64(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    return (a + b) * (c - d) + a * d * d
+}
+
+@grad
+func poly5_f64(a: f64, b: f64, c: f64, d: f64, e: f64) -> f64 {
+    return a * b + b * c + c * d + d * e + e * a
+}
+
+@grad
+func poly6_f64(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> f64 {
+    return a * b + c * d + e * f + a * f - b * e
+}
+
+@grad
+func poly6_f32(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> f32 {
+    return a * b + c * d + e * f + a * f - b * e
+}
+
+@grad
+func cast_f64(x: f64) -> f64 {
+    let y = (x as f32) * 2.0f32
+    return (y as f64) + x * x
+}
+
+@grad
+func div_self_f64(x: f64) -> f64 {
+    return x / x + x
+}
+
+@grad
+func sub_self_f64(x: f64) -> f64 {
+    return (x - x) + 3.0 * x
+}
+
+@grad
+func pred_sqrt_f64(x: f64) -> f64 {
+    if math.sqrt(x * x) < 1.0 {
+        return x
+    }
+    return -x
+}
+
+@grad
+func mat_bool_f64(x: f64) -> f64 {
+    let hit = x > 0.0 && x < 2.0
+    if hit {
+        return x * x
+    }
+    return 3.0 * x
+}
+
+@grad
+func unused_sin_f64(x: f64) -> f64 {
+    let _unused = math.sin(x)
+    return 2.0 * x
+}
+
+@grad
+func poly7_f64(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64) -> f64 {
+    return a * b + c * d + e * f + g * a
+}
+
+@grad
+func poly8_f64(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, hh: f64) -> f64 {
+    return a * b + c * d + e * f + g * hh + a * hh
+}
+
+@realtime(max_stack = 4KiB, alloc = 0)
+func rt_eval_grad(x: f64) -> f64 {
+    return @grad_of(poly1_f64, x)
+}
+
+func check64(name: str, got: f64, want: f64, tol: f64) uses /io/stdout:wo {
+    if !(abs64(got - want) <= tol) {
+        println("MISMATCH {}: got={} want={}", name, got, want)
+        os.exit(1)
+    }
+}
+
+func check32(name: str, got: f32, want: f32, tol: f32) uses /io/stdout:wo {
+    if !(abs32(got - want) <= tol) {
+        println("MISMATCH {}: got={} want={}", name, got, want)
+        os.exit(1)
+    }
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    let h: f64 = 1.0e-6
+    let h32: f32 = 1.0e-3f32
+
+    // 1. Constant and identity
+    let (cv, cg) = @value_and_grad(const_fn, 3.0)
+    check64("const val", cv, 42.0, 1.0e-12)
+    check64("const grad", cg, 0.0, 1.0e-12)
+    let (iv, ig) = @value_and_grad(id_fn, 7.25)
+    check64("id val", iv, 7.25, 1.0e-12)
+    check64("id grad", ig, 1.0, 1.0e-12)
+
+    // 2. 1-arg f64 & f32 + @realtime
+    let x1 = 2.3
+    let fd1 = (poly1_f64(x1 + h) - poly1_f64(x1 - h)) / (2.0 * h)
+    check64("poly1 f64 rt", rt_eval_grad(x1), fd1, 1.0e-8)
+    let (p1v, p1g) = @value_and_grad(poly1_f64, x1)
+    check64("poly1 val", p1v, poly1_f64(x1), 1.0e-12)
+    check64("poly1 grad", p1g, fd1, 1.0e-8)
+    let x1f = 2.3f32
+    let fd1f = (poly1_f32(x1f + h32) - poly1_f32(x1f - h32)) / (2.0f32 * h32)
+    check32("poly1 f32", @grad_of(poly1_f32, x1f), fd1f, 1.0e-3f32)
+
+    // 3. Rational 2-arg f64 & f32
+    let rx = 1.7
+    let ry = 0.8
+    let (rv, rg) = @value_and_grad(rational_f64, rx, ry)
+    let (rgx, rgy) = rg
+    check64("rat val", rv, rational_f64(rx, ry), 1.0e-12)
+    check64("rat gx", rgx, (rational_f64(rx + h, ry) - rational_f64(rx - h, ry)) / (2.0 * h), 1.0e-8)
+    check64("rat gy", rgy, (rational_f64(rx, ry + h) - rational_f64(rx, ry - h)) / (2.0 * h), 1.0e-8)
+    let rxf = 1.7f32
+    let ryf = 0.8f32
+    let (rgxf, rgyf) = @grad_of(rational_f32, rxf, ryf)
+    check32("rat f32 gx", rgxf, (rational_f32(rxf + h32, ryf) - rational_f32(rxf - h32, ryf)) / (2.0f32 * h32), 1.0e-3f32)
+    check32("rat f32 gy", rgyf, (rational_f32(rxf, ryf + h32) - rational_f32(rxf, ryf - h32)) / (2.0f32 * h32), 1.0e-3f32)
+
+    // 4. sqrt & abs (f64 & f32)
+    let sx = 1.25
+    check64("sqrt f64", @grad_of(sqrt_f64, sx), (sqrt_f64(sx + h) - sqrt_f64(sx - h)) / (2.0 * h), 1.0e-8)
+    check32("sqrt f32", @grad_of(sqrt_f32, 1.25f32), (sqrt_f32(1.25f32 + h32) - sqrt_f32(1.25f32 - h32)) / (2.0f32 * h32), 1.0e-3f32)
+    check64("abs f64 pos", @grad_of(abs_f64, 3.0), 3.5, 1.0e-12)
+    check64("abs f64 neg", @grad_of(abs_f64, 0.2), -2.5, 1.0e-12)
+    check64("abs f64 kink", @grad_of(abs_f64, 1.5), 0.5, 1.0e-12)
+    check32("abs f32 neg", @grad_of(abs_f32, 0.2f32), -2.5f32, 1.0e-5f32)
+
+    // 5. Elementary math builtins (sin, cos, exp, tan)
+    let ex = 0.7
+    check64("elem f64", @grad_of(elem_trig_exp_f64, ex), (elem_trig_exp_f64(ex + h) - elem_trig_exp_f64(ex - h)) / (2.0 * h), 1.0e-8)
+    check32("elem f32", @grad_of(elem_trig_exp_f32, 0.7f32), (elem_trig_exp_f32(0.7f32 + h32) - elem_trig_exp_f32(0.7f32 - h32)) / (2.0f32 * h32), 1.0e-3f32)
+
+    // 6. Nested @grad calls
+    let nx = 1.4
+    let ny = -0.6
+    let (ngx, ngy) = @grad_of(nested_f64, nx, ny)
+    check64("nested gx", ngx, (nested_f64(nx + h, ny) - nested_f64(nx - h, ny)) / (2.0 * h), 1.0e-8)
+    check64("nested gy", ngy, (nested_f64(nx, ny + h) - nested_f64(nx, ny - h)) / (2.0 * h), 1.0e-8)
+
+    // 7. Branching if/else (ReLU, LeakyReLU, Huber, guarded sqrt, short-circuit &&)
+    check64("relu pos", @grad_of(relu_f64, 2.0), 1.0, 1.0e-12)
+    check64("relu neg", @grad_of(relu_f64, -2.0), 0.0, 1.0e-12)
+    check64("leaky pos", @grad_of(leaky_f64, 2.0), 1.0, 1.0e-12)
+    check64("leaky neg", @grad_of(leaky_f64, -2.0), 0.01, 1.0e-12)
+    let (h1x, h1d) = @grad_of(huber_f64, 0.4, 1.0)
+    check64("huber in x", h1x, 0.4, 1.0e-12)
+    check64("huber in d", h1d, 0.0, 1.0e-12)
+    let (h2x, h2d) = @grad_of(huber_f64, -2.5, 1.0)
+    check64("huber out x", h2x, -1.0, 1.0e-12)
+    check64("huber out d", h2d, 1.5, 1.0e-12)
+    // Guarded sqrt MUST NOT produce NaN on the false branch.
+    let (gs0v, gs0g) = @value_and_grad(guarded_sqrt_f64, -3.0)
+    check64("guarded sqrt neg v", gs0v, 0.0, 1.0e-12)
+    check64("guarded sqrt neg g", gs0g, 0.0, 1.0e-12)
+    check64("guarded sqrt pos g", @grad_of(guarded_sqrt_f64, 4.0), 0.25, 1.0e-12)
+    check64("window in", @grad_of(window_f64, 1.25), 2.5, 1.0e-12)
+    check64("window out", @grad_of(window_f64, 3.0), 3.0, 1.0e-12)
+
+    // 8. 3-arg, 4-arg, 5-arg, 6-arg (tests register + memory ABI on amd64!)
+    let (g3a, g3b, g3c) = @grad_of(poly3_f64, 1.2, 2.3, 0.5)
+    check64("p3 a", g3a, (poly3_f64(1.2 + h, 2.3, 0.5) - poly3_f64(1.2 - h, 2.3, 0.5)) / (2.0 * h), 1.0e-8)
+    check64("p3 b", g3b, (poly3_f64(1.2, 2.3 + h, 0.5) - poly3_f64(1.2, 2.3 - h, 0.5)) / (2.0 * h), 1.0e-8)
+    check64("p3 c", g3c, (poly3_f64(1.2, 2.3, 0.5 + h) - poly3_f64(1.2, 2.3, 0.5 - h)) / (2.0 * h), 1.0e-8)
+
+    let (g4a, g4b, g4c, g4d) = @grad_of(poly4_f64, 1.1, -0.5, 2.2, 0.9)
+    check64("p4 a", g4a, (poly4_f64(1.1 + h, -0.5, 2.2, 0.9) - poly4_f64(1.1 - h, -0.5, 2.2, 0.9)) / (2.0 * h), 1.0e-8)
+    check64("p4 b", g4b, (poly4_f64(1.1, -0.5 + h, 2.2, 0.9) - poly4_f64(1.1, -0.5 - h, 2.2, 0.9)) / (2.0 * h), 1.0e-8)
+    check64("p4 c", g4c, (poly4_f64(1.1, -0.5, 2.2 + h, 0.9) - poly4_f64(1.1, -0.5, 2.2 - h, 0.9)) / (2.0 * h), 1.0e-8)
+    check64("p4 d", g4d, (poly4_f64(1.1, -0.5, 2.2, 0.9 + h) - poly4_f64(1.1, -0.5, 2.2, 0.9 - h)) / (2.0 * h), 1.0e-8)
+
+    let (g5a, g5b, g5c, g5d, g5e) = @grad_of(poly5_f64, 1.0, 2.0, 3.0, 4.0, 5.0)
+    check64("p5 a", g5a, 7.0, 1.0e-12)
+    check64("p5 b", g5b, 4.0, 1.0e-12)
+    check64("p5 c", g5c, 6.0, 1.0e-12)
+    check64("p5 d", g5d, 8.0, 1.0e-12)
+    check64("p5 e", g5e, 5.0, 1.0e-12)
+
+    let (p6v, p6g) = @value_and_grad(poly6_f64, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+    let (g6a, g6b, g6c, g6d, g6e, g6f) = p6g
+    check64("p6 val", p6v, 40.0, 1.0e-12)
+    check64("p6 a", g6a, 8.0, 1.0e-12)
+    check64("p6 b", g6b, -4.0, 1.0e-12)
+    check64("p6 c", g6c, 4.0, 1.0e-12)
+    check64("p6 d", g6d, 3.0, 1.0e-12)
+    check64("p6 e", g6e, 4.0, 1.0e-12)
+    check64("p6 f", g6f, 6.0, 1.0e-12)
+
+    let (g6af, g6bf, g6cf, g6df, g6ef, g6ff) = @grad_of(poly6_f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32)
+    check32("p6f a", g6af, 8.0f32, 1.0e-5f32)
+    check32("p6f b", g6bf, -4.0f32, 1.0e-5f32)
+    check32("p6f c", g6cf, 4.0f32, 1.0e-5f32)
+    check32("p6f d", g6df, 3.0f32, 1.0e-5f32)
+    check32("p6f e", g6ef, 4.0f32, 1.0e-5f32)
+    check32("p6f f", g6ff, 6.0f32, 1.0e-5f32)
+
+    // 9. Float cast, self-cancellation fan-out, predicate-only sqrt, materialized bool, unused sin
+    check64("cast f64", @grad_of(cast_f64, 1.5), 5.0, 1.0e-6)
+    check64("div self", @grad_of(div_self_f64, 3.0), 1.0, 1.0e-12)
+    check64("sub self", @grad_of(sub_self_f64, 3.0), 3.0, 1.0e-12)
+    check64("pred sqrt at 0", @grad_of(pred_sqrt_f64, 0.0), 1.0, 1.0e-12)
+    check64("pred sqrt outer", @grad_of(pred_sqrt_f64, 2.0), -1.0, 1.0e-12)
+    check64("mat bool in", @grad_of(mat_bool_f64, 1.5), 3.0, 1.0e-12)
+    check64("mat bool out", @grad_of(mat_bool_f64, 3.0), 3.0, 1.0e-12)
+    check64("unused sin", @grad_of(unused_sin_f64, 1.2), 2.0, 1.0e-12)
+
+    // 9b. 7-arg and 8-arg (full amd64 reg+mem ABI and arm64 8-reg limit)
+    let (g7a, g7b, g7c, g7d, g7e, g7f, g7g) = @grad_of(poly7_f64, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0)
+    check64("p7 a", g7a, 9.0, 1.0e-12)
+    check64("p7 b", g7b, 1.0, 1.0e-12)
+    check64("p7 c", g7c, 4.0, 1.0e-12)
+    check64("p7 d", g7d, 3.0, 1.0e-12)
+    check64("p7 e", g7e, 6.0, 1.0e-12)
+    check64("p7 f", g7f, 5.0, 1.0e-12)
+    check64("p7 g", g7g, 1.0, 1.0e-12)
+
+    let (g8a, g8b, g8c, g8d, g8e, g8f, g8g, g8h) = @grad_of(poly8_f64, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0)
+    check64("p8 a", g8a, 10.0, 1.0e-12)
+    check64("p8 b", g8b, 1.0, 1.0e-12)
+    check64("p8 c", g8c, 4.0, 1.0e-12)
+    check64("p8 d", g8d, 3.0, 1.0e-12)
+    check64("p8 e", g8e, 6.0, 1.0e-12)
+    check64("p8 f", g8f, 5.0, 1.0e-12)
+    check64("p8 g", g8g, 8.0, 1.0e-12)
+    check64("p8 h", g8h, 8.0, 1.0e-12)
+
+    // 10. Parity with std.sci.GradTape64
+    var tape: sci.GradTape64
+    sci.TapeInit(&mut tape)
+    let tx = sci.TapeVar(&mut tape, rx)
+    let ty = sci.TapeVar(&mut tape, ry)
+    let txx = sci.TapeMul(&mut tape, tx, tx)
+    let tnum = sci.TapeAdd(&mut tape, txx, ty)
+    let tyy = sci.TapeMul(&mut tape, ty, ty)
+    let tone = sci.TapeConst(&mut tape, 1.0)
+    let tden = sci.TapeAdd(&mut tape, sci.TapeAdd(&mut tape, tx, tyy), tone)
+    let tout = sci.TapeDiv(&mut tape, tnum, tden)
+    sci.TapeBackward(&mut tape, tout)
+    check64("tape parity val", rv, tape.val[tout], 1.0e-12)
+    check64("tape parity gx", rgx, tape.grad[tx], 1.0e-12)
+    check64("tape parity gy", rgy, tape.grad[ty], 1.0e-12)
+
+    // 11. Outward-rounded std.sci.Interval64 enclosure check for poly1(x) and poly1'(x)
+    let ix = sci.IvPoint(x1)
+    let i2 = sci.IvPoint(2.0)
+    let i3 = sci.IvPoint(3.0)
+    let i1 = sci.IvPoint(1.0)
+    let ix2 = sci.IvMul(ix, ix)
+    let iVal = sci.IvAdd(sci.IvSub(sci.IvMul(ix2, ix), sci.IvMul(i2, ix)), i1)
+    let iDer = sci.IvSub(sci.IvMul(i3, ix2), i2)
+    if !sci.IvContains(iVal, p1v) || !sci.IvContains(iDer, p1g) {
+        println("INTERVAL ENCLOSURE FAILED")
+        os.exit(1)
+    }
+
+    println("GRAD_POSITIVE_OK")
+    return 0
+}
+"""
+
+func main() ! uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_grad /abs/path/to/kuda")
+        fail 2
+    }
+    compiler = os.argv(1)
+    // Positive end-to-end suite with check, --mir=verify build, run, and facts.
+    let posPath = "/tmp/kuda_grad_pos.kd"
+    let posBin = "/tmp/kuda_grad_pos"
+    writeFile(posPath, positiveProgram)?
+    defer removeFile(posPath)
+    defer removeFile(posBin)
+    var checkArgs: [2]str = ["check", posPath]
+    let cst = runCmd(checkArgs)
+    expectPass("check positive suite", cst == 0, output())
+    var buildArgs: [5]str = ["build", "--mir=verify", "-o", posBin, posPath]
+    let bst = runCmd(buildArgs)
+    expectPass("build --mir=verify positive suite", bst == 0, output())
+    let rst = runBin(posBin)
+    expectPass("run positive suite", rst == 0 && str.contains(output(), "GRAD_POSITIVE_OK"), output())
+    var factsArgs: [3]str = ["facts", "--json", posPath]
+    let fst = runCmd(factsArgs)
+    let fout = output()
+    expectPass("facts reports zero alloc for @realtime grad caller", fst == 0 && str.contains(fout, "rt_eval_grad") && str.contains(fout, "poly1_f64__grad") && str.contains(fout, "\"allocates\": false") && !str.contains(fout, "\"allocates\": true") && !str.contains(fout, "\"uses_arena\": true"), fout)
+    // Fail-closed KD2602 diagnostics.
+    expectKD2602("@grad with args", "pkg app\n@grad(foo)\nfunc f(x: f64) -> f64 { return x }\n", "both")?
+    expectKD2602("impure @grad with uses", "pkg app\n@grad\nfunc f(x: f64) -> f64 uses /io/stdout:wo { return x }\n", "check")?
+    expectKD2602("non-float @grad return", "pkg app\n@grad\nfunc f(x: i64) -> i64 { return x }\n", "check")?
+    expectKD2602("mismatched @grad param types", "pkg app\n@grad\nfunc f(x: f64, y: f32) -> f64 { return x }\n", "check")?
+    expectKD2602("zero-arg @grad", "pkg app\n@grad\nfunc f() -> f64 { return 1.0 }\n", "check")?
+    expectKD2602("nine-arg @grad", "pkg app\n@grad\nfunc f(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64, i: f64) -> f64 { return a }\n", "check")?
+    expectKD2602("non-@grad callee in @grad_of", "pkg app\nfunc plain(x: f64) -> f64 { return x * x }\nfunc main() -> i32 { let _d = @grad_of(plain, 2.0); return 0 }\n", "both")?
+    expectKD2602("wrong arity in @grad_of", "pkg app\n@grad\nfunc f(x: f64, y: f64) -> f64 { return x + y }\nfunc main() -> i32 { let _d = @grad_of(f, 2.0); return 0 }\n", "both")?
+    expectKD2602("loop inside @grad", "pkg app\n@grad\nfunc f(x: f64) -> f64 {\n    var s = x\n    for i in 0..3 { s = s + x }\n    return s\n}\nfunc main() -> i32 { let _d = @grad_of(f, 2.0); return 0 }\n", "build")?
+    expectKD2602("non-diff call inside @grad", "pkg app\nfunc helper(x: f64) -> f64 { return math.floor(x) }\n@grad\nfunc f(x: f64) -> f64 { return helper(x) }\nfunc main() -> i32 { let _d = @grad_of(f, 2.0); return 0 }\n", "build")?
+    expectKD2602("inlinable non-@grad callee", "pkg app\nfunc helper(x: f64) -> f64 { return x * x }\n@grad\nfunc f(x: f64) -> f64 { return helper(x) }\nfunc main() -> i32 { let _d = @grad_of(f, 2.0); return 0 }\n", "build")?
+    expectKD2602("non-inlined non-@grad callee", "pkg app\n@inline(never)\nfunc helper(x: f64) -> f64 { return x * x }\n@grad\nfunc f(x: f64) -> f64 { return helper(x) }\nfunc main() -> i32 { let _d = @grad_of(f, 2.0); return 0 }\n", "build")?
+    expectKD2602("user ExpF64 impersonation", "pkg app\n@inline(never)\nfunc ExpF64(x: f64) -> f64 { return x * x }\n@grad\nfunc f(x: f64) -> f64 { return ExpF64(x) }\nfunc main() -> i32 { let _d = @grad_of(f, 3.0); return 0 }\n", "build")?
+    expectKD2602("global read inside @grad", "pkg app\nvar g: f64 = 2.0\n@grad\nfunc f(x: f64) -> f64 { return x * g }\nfunc main() -> i32 { let _d = @grad_of(f, 2.0); return 0 }\n", "build")?
+    expectKD2602("unused global read inside @grad", "pkg app\nvar g: f64 = 2.0\n@grad\nfunc f(x: f64) -> f64 {\n    let _u = g\n    return x\n}\nfunc main() -> i32 { let _d = @grad_of(f, 2.0); return 0 }\n", "build")?
+    expectKD2602("recursive @grad", "pkg app\n@grad\nfunc f(x: f64) -> f64 {\n    if x <= 0.0 { return 0.0 }\n    return f(x - 1.0)\n}\nfunc main() -> i32 { let _d = @grad_of(f, 2.0); return 0 }\n", "build")?
+    expectKD2602("mutually recursive @grad", "pkg app\n@grad\nfunc a(x: f64) -> f64 {\n    if x <= 0.0 { return 0.0 }\n    return b(x - 1.0)\n}\n@grad\nfunc b(x: f64) -> f64 {\n    if x <= 0.0 { return 0.0 }\n    return a(x - 1.0)\n}\nfunc main() -> i32 { let _d = @grad_of(a, 2.0); return 0 }\n", "build")?
+    // Wrong tuple destructuring arity must fail check with KD3304.
+    let badTuplePath = "/tmp/kuda_grad_bad_tuple.kd"
+    writeFile(badTuplePath, "pkg app\n@grad\nfunc f(x: f64) -> f64 { return x * x }\nfunc main() -> i32 {\n    let (a, b, c) = @value_and_grad(f, 3.0)\n    return 0\n}\n")?
+    defer removeFile(badTuplePath)
+    var btArgs: [2]str = ["check", badTuplePath]
+    let btSt = runCmd(btArgs)
+    expectPass("wrong tuple destructuring arity rejected", btSt != 0 && str.contains(output(), "KD3304"), output())
+    println("test_kudac_grad: {} checks passed", passed)
+}
