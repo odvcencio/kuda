@@ -1003,7 +1003,7 @@ func lw_type(src: []u8, n: u32, depth: u32) -> u32 {
         }
         return lw_bad()
     }
-    if lw_native && (cst_sym[n] as u32) == lw_s_generic_type {
+    if (lw_native || lw_wasm_records) && (cst_sym[n] as u32) == lw_s_generic_type {
         return lw_vector_type(src, n, depth)
     }
     if lw_native && (cst_sym[n] as u32) == lw_s_ref_type {
@@ -1242,14 +1242,30 @@ func lw_temp(t: u32, ex: u32) -> u32 {
     return mir_expr_local(t, id)
 }
 
+func lw_is_int_scalar(t: u32) -> bool {
+    let r = mir_ty_repr(t)
+    return r == IR_TY_I8 || r == IR_TY_I16 || r == IR_TY_I32 || r == IR_TY_I64 || r == IR_TY_U8 || r == IR_TY_U16 || r == IR_TY_U32 || r == IR_TY_U64
+}
+
+func lw_is_num_scalar(t: u32) -> bool {
+    return lw_is_int_scalar(t) || mir_ty_float(t)
+}
+
 func lw_cast(ex: u32, t: u32) -> u32 {
     if ex == IR_NONE || t == IR_NONE || mir_ex_ty(ex) == t {
         return ex
     }
-    if mir_ty_kind(t) == IR_TY_SLICE && mir_ty_kind(mir_ex_ty(ex)) == IR_TY_ARRAY {
+    let from = mir_ex_ty(ex)
+    if mir_ty_kind(t) == IR_TY_SLICE && mir_ty_kind(from) == IR_TY_ARRAY {
+        if lw_wasm_records && mir_ty_elem(t) != mir_ty_elem(from) {
+            return lw_bad_at(lw_error_site, "KD2415 array-to-slice element type mismatch")
+        }
         return ex
     }
-    if mir_ty_kind(t) == IR_TY_GRANT || mir_ty_kind(mir_ex_ty(ex)) == IR_TY_GRANT || mir_ty_kind(t) == IR_TY_REF || mir_ty_kind(mir_ex_ty(ex)) == IR_TY_REF {
+    if lw_wasm_records && (mir_ty_kind(t) == IR_TY_VEC || mir_ty_kind(from) == IR_TY_VEC) {
+        return lw_bad_at(lw_error_site, "KD2415 unsupported wasm32 simd128 cast")
+    }
+    if mir_ty_kind(t) == IR_TY_GRANT || mir_ty_kind(from) == IR_TY_GRANT || mir_ty_kind(t) == IR_TY_REF || mir_ty_kind(from) == IR_TY_REF {
         return lw_bad()
     }
     if mir_wide(t) || mir_wide(mir_ex_ty(ex)) {
@@ -1509,10 +1525,12 @@ func lw_call(src: []u8, n: u32, depth: u32, propagate: bool, want: u32) -> u32 {
             }
         }
     }
-    if lw_native && !propagate {
+    if (lw_native || lw_wasm_records) && !propagate {
         if lw_eq(src, lw_first[name], "simd") || lw_eq(src, name, "vec4f") || lw_eq(src, name, "vec4i") || lw_eq(src, name, "vec16u8") {
             return lw_simd(src, n, want, depth)
         }
+    }
+    if lw_native && !propagate {
         if lw_eq(src, name, "assert") && lw_next[ch] == lw_last[n] {
             let v = lw_expr(src, ch, IR_TY_BOOL, depth + 1)
             let fault = lw_fault(src, n, "assertion failed: ", lw_start[ch], lw_start[ch] + cst_size[ch])
@@ -2263,7 +2281,11 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
     }
     if sym == lw_s_cast_expr {
         let ex: u32 = lw_expr(src, a, IR_NONE, d)
-        return lw_cast(ex, lw_type(src, z, 0u32))
+        let dst_ty = lw_type(src, z, 0u32)
+        if lw_wasm_records && (mir_ty_kind(mir_ex_ty(ex)) == IR_TY_VEC || mir_ty_kind(dst_ty) == IR_TY_VEC) && mir_ex_ty(ex) != dst_ty {
+            return lw_bad_at(lw_start[n], "KD2415 unsupported wasm32 simd128 cast")
+        }
+        return lw_cast(ex, dst_ty)
     }
     if sym == lw_s_unary_expr {
         let ex: u32 = lw_expr(src, z, want, d)
@@ -2281,6 +2303,9 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
         }
         if mir_ty_kind(mir_ex_ty(ex)) == IR_TY_GRANT || mir_ty_kind(mir_ex_ty(ex)) == IR_TY_REF {
             return lw_bad()
+        }
+        if lw_wasm_records && mir_ty_kind(mir_ex_ty(ex)) == IR_TY_VEC {
+            return lw_bad_at(lw_start[a], "KD2415 unsupported wasm32 simd128 unary op")
         }
         if lw_eq(src, a, "!") {
             return mir_expr_unop(IR_TY_BOOL, IR_UOP_NOT, ex)
@@ -2322,7 +2347,7 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
         }
         let op: u32 = lw_bin_op(src, lw_start[b], lw_start[b] + cst_size[b])
         var hint = IR_NONE
-        if op < IR_OP_EQ && (mir_ty_float(want) || mir_wide(want)) {
+        if op < IR_OP_EQ && (mir_ty_float(want) || mir_wide(want) || (lw_wasm_records && mir_ty_kind(want) == IR_TY_VEC)) {
             hint = want
         }
         var left: u32 = lw_expr(src, a, hint, d)
@@ -2334,6 +2359,27 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
         var right: u32 = lw_expr(src, z, right_hint, d)
         let prep: u32 = lw_pop()
         let logic: bool = op == IR_OP_LAND || op == IR_OP_LOR
+        if lw_wasm_records && (mir_ex_ty(left) == IR_TY_VOID || mir_ex_ty(right) == IR_TY_VOID) {
+            return lw_bad_at(lw_start[b], "KD2415 void operand in binary expression")
+        }
+        if lw_wasm_records && (mir_ty_kind(mir_ex_ty(left)) == IR_TY_VEC || mir_ty_kind(mir_ex_ty(right)) == IR_TY_VEC) {
+            if mir_ty_kind(mir_ex_ty(left)) != IR_TY_VEC || mir_ex_ty(left) != mir_ex_ty(right) {
+                return lw_bad_at(lw_start[b], "KD2415 mismatched wasm32 simd128 operand types")
+            }
+            let vt = mir_ex_ty(left)
+            if !lw_wasm_vec_ok(vt) {
+                return lw_bad_at(lw_start[b], "KD2410 unsupported wasm32 simd128 vector shape")
+            }
+            let ok_op = op == IR_OP_ADD || op == IR_OP_SUB || op == IR_OP_MUL || (op == IR_OP_DIV && mir_ty_float(mir_ty_elem(vt)))
+            if !ok_op {
+                return lw_bad_at(lw_start[b], "KD2415 unsupported wasm32 simd128 binary op")
+            }
+            if prep != IR_NONE {
+                left = lw_temp(vt, left)
+                lw_append(prep)
+            }
+            return mir_expr_binop(vt, op, left, right)
+        }
         if prep != IR_NONE {
             if logic {
                 let flag: u32 = lw_temp(IR_TY_BOOL, left)
@@ -2354,6 +2400,20 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
             return lw_bad()
         }
         if mir_ty_kind(mir_ex_ty(left)) == IR_TY_VEC {
+            if lw_wasm_records {
+                let vt = mir_ex_ty(left)
+                if !lw_wasm_vec_ok(vt) {
+                    return lw_bad_at(lw_start[b], "KD2410 unsupported wasm32 simd128 vector shape")
+                }
+                if vt != mir_ex_ty(right) {
+                    return lw_bad_at(lw_start[b], "KD2415 mismatched wasm32 simd128 operand types")
+                }
+                let ok_op = op == IR_OP_ADD || op == IR_OP_SUB || op == IR_OP_MUL || (op == IR_OP_DIV && mir_ty_float(mir_ty_elem(vt)))
+                if !ok_op {
+                    return lw_bad_at(lw_start[b], "KD2415 unsupported wasm32 simd128 binary op")
+                }
+                return mir_expr_binop(vt, op, left, right)
+            }
             return lw_vec_binary(op, left, right)
         }
         var t: u32 = mir_ex_ty(left)
@@ -2468,6 +2528,29 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
             obj_ty = mir_ex_ty(obj)
         }
         if mir_ty_kind(obj_ty) == IR_TY_VEC {
+            if lw_wasm_records {
+                if !lw_wasm_vec_ok(obj_ty) {
+                    return lw_bad_at(lw_start[z], "KD2410 unsupported wasm32 simd128 vector shape")
+                }
+                if lw_eq(src, z, "len") {
+                    let _keep = lw_temp(obj_ty, obj)
+                    return mir_expr_int(IR_TY_U64, mir_ty_len(obj_ty) as i64)
+                }
+                var lane: u32 = IR_NONE
+                if lw_eq(src, z, "x") {
+                    lane = 0u32
+                } else if lw_eq(src, z, "y") {
+                    lane = 1u32
+                } else if lw_eq(src, z, "z") {
+                    lane = 2u32
+                } else if lw_eq(src, z, "w") {
+                    lane = 3u32
+                }
+                if lane == IR_NONE || lane >= mir_ty_len(obj_ty) {
+                    return lw_bad_at(lw_start[z], "KD2410 invalid wasm32 simd128 lane accessor")
+                }
+                return mir_expr_node(IR_EXPR_VEC_LANE, mir_ty_elem(obj_ty), obj, lane)
+            }
             if lw_eq(src, z, "x") {
                 return lw_lane(obj, 0)
             }
@@ -2523,6 +2606,9 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
     if sym == lw_s_index_expr {
         let obj: u32 = lw_expr(src, a, IR_NONE, d)
         let ix: u32 = lw_expr(src, lw_next[b], IR_NONE, d)
+        if lw_wasm_records && mir_ty_kind(mir_ex_ty(obj)) == IR_TY_VEC && !lw_is_int_scalar(mir_ex_ty(ix)) {
+            return lw_bad_at(lw_start[lw_next[b]], "KD2415 vector lane index must be an integer")
+        }
         return mir_expr_index(mir_ty_elem(mir_ex_ty(obj)), obj, ix, 0u8)
     }
     if sym == lw_s_struct_literal || sym == lw_s_array_literal {
@@ -3006,7 +3092,7 @@ func lw_wasm_readonly(ex: u32) -> bool {
     let local: u32 = mir_expr_lhs(base)
     // Slice locals and immutable bindings preserve readonly view semantics.
     let kind: u32 = mir_ty_kind(mir_loc_ty(local))
-    return (kind == IR_TY_REF || kind == IR_TY_SLICE || kind == IR_TY_ARRAY || kind == IR_TY_STRUCT) && !lw_mutable[local]
+    return (kind == IR_TY_REF || kind == IR_TY_SLICE || kind == IR_TY_ARRAY || kind == IR_TY_STRUCT || kind == IR_TY_VEC) && !lw_mutable[local]
 }
 
 func lw_local_binding(src: []u8, n: u32, depth: u32, mutable: bool) {
@@ -3028,8 +3114,19 @@ func lw_local_binding(src: []u8, n: u32, depth: u32, mutable: bool) {
     var v = IR_NONE
     if init != 0 {
         v = lw_expr(src, init, t, depth)
+        if lw_wasm_records && mir_ex_ty(v) == IR_TY_VOID {
+            lw_error_at(lw_start[init], "KD2415 cannot bind void expression")
+            return
+        }
         if t == IR_NONE {
             t = mir_ex_ty(v)
+        } else if lw_wasm_records && (mir_ty_kind(t) == IR_TY_VEC || mir_ty_kind(mir_ex_ty(v)) == IR_TY_VEC) && mir_ex_ty(v) != t {
+            lw_error_at(lw_start[init], "KD2415 mismatched wasm32 simd128 initializer type")
+            return
+        }
+        if lw_wasm_records && t == IR_TY_VOID {
+            lw_error_at(lw_start[n], "KD2415 cannot bind void value")
+            return
         }
     } else if t == IR_NONE || mir_ty_kind(t) == IR_TY_REF {
         lw_error()
@@ -3149,6 +3246,18 @@ func lw_stmt(src: []u8, n: u32, dst: u32, depth: u32) {
         }
         let op: u32 = lw_compound_op(src, lw_start[b], lw_start[b] + cst_size[b])
         let val: u32 = lw_expr(src, lw_next[b], t, d)
+        if lw_wasm_records && mir_ex_ty(val) == IR_TY_VOID {
+            lw_error_at(lw_start[lw_next[b]], "KD2415 cannot assign void expression")
+            return
+        }
+        if lw_wasm_records && (mir_ty_kind(t) == IR_TY_VEC || mir_ty_kind(mir_ex_ty(val)) == IR_TY_VEC) && mir_ex_ty(val) != t {
+            lw_error_at(lw_start[n], "KD2415 mismatched wasm32 simd128 assignment type")
+            return
+        }
+        if lw_wasm_records && mir_ty_kind(t) == IR_TY_VEC && !lw_writable(place) {
+            lw_error_at(lw_start[n], "KD2415 cannot mutate immutable vector binding")
+            return
+        }
         // Writable slice locals cannot take aliases from readonly storage.
         if mir_ty_kind(t) == IR_TY_SLICE && lw_writable(place) && lw_readonly(val) {
             lw_error_at(lw_start[lw_next[b]], "writable slice cannot alias readonly storage")
@@ -3156,6 +3265,13 @@ func lw_stmt(src: []u8, n: u32, dst: u32, depth: u32) {
         }
         var v: u32 = lw_cast(val, t)
         if op != 0 {
+            if lw_wasm_records && mir_ty_kind(t) == IR_TY_VEC {
+                let ok_op = op == IR_OP_ADD || op == IR_OP_SUB || op == IR_OP_MUL || (op == IR_OP_DIV && mir_ty_float(mir_ty_elem(t)))
+                if !lw_wasm_vec_ok(t) || mir_ex_ty(val) != t || !ok_op {
+                    lw_error_at(lw_start[n], "KD2415 unsupported wasm32 simd128 compound op")
+                    return
+                }
+            }
             v = mir_expr_binop(t, op, place, v)
         }
         let k: u32 = mir_expr_kind(place)
@@ -3166,8 +3282,16 @@ func lw_stmt(src: []u8, n: u32, dst: u32, depth: u32) {
         } else if k == IR_EXPR_FIELD || k == IR_EXPR_DEREF {
             lw_simple(IR_STMT_FIELD_SET, place, v)
         } else if k == IR_EXPR_INDEX {
+            if lw_wasm_records && mir_ty_kind(mir_ex_ty(mir_expr_lhs(place))) == IR_TY_VEC {
+                lw_error_at(lw_start[n], "KD2415 unsupported wasm32 simd128 lane mutation")
+                return
+            }
             lw_simple(IR_STMT_INDEX_SET, place, v)
         } else {
+            if lw_wasm_records && k == IR_EXPR_VEC_LANE {
+                lw_error_at(lw_start[n], "KD2415 unsupported wasm32 simd128 lane mutation")
+                return
+            }
             lw_error()
         }
     } else if (lw_host || lw_wasm_records) && sym == lw_s_guard_stmt {
@@ -3208,6 +3332,14 @@ func lw_stmt(src: []u8, n: u32, dst: u32, depth: u32) {
             if t == IR_TY_VOID {
                 lw_simple(IR_STMT_EXPR, IR_NONE, ex)
             } else {
+                if lw_wasm_records && mir_ex_ty(ex) == IR_TY_VOID {
+                    lw_error_at(lw_start[b], "KD2415 cannot return void expression")
+                    return
+                }
+                if lw_wasm_records && (mir_ty_kind(t) == IR_TY_VEC || mir_ty_kind(mir_ex_ty(ex)) == IR_TY_VEC) && mir_ex_ty(ex) != t {
+                    lw_error_at(lw_start[b], "KD2415 mismatched wasm32 simd128 return type")
+                    return
+                }
                 v = lw_cast(ex, t)
                 if mir_ty_kind(t) == IR_TY_GRANT && mir_expr_kind(v) == IR_EXPR_LOCAL {
                     lw_grant_state[mir_expr_lhs(v)] = 2u8
@@ -3832,7 +3964,7 @@ func lw_parameter(src: []u8, ch: u32) {
     if local != IR_NONE {
         let first_tok = lw_first[ch]
         let tk = mir_ty_kind(t)
-        let leading_mut = (tk == IR_TY_STRUCT || tk == IR_TY_ARRAY) && first_tok != 0 && first_tok != name_node && lw_eq(src, first_tok, "mut")
+        let leading_mut = (tk == IR_TY_STRUCT || tk == IR_TY_ARRAY || tk == IR_TY_VEC) && first_tok != 0 && first_tok != name_node && lw_eq(src, first_tok, "mut")
         lw_mutable[local] = leading_mut || lw_after(src, type_node, "mut") != 0
         // The caller can pass a table that is a constant.
         if lw_target == "gopkg" && tk == IR_TY_SLICE && !lw_mutable[local] {
@@ -5242,9 +5374,26 @@ func lw_trace(message: u32) {
 
 // Portable vectors have contiguous scalar storage. Lower all lanes in
 // increasing order, keeping the same rounding points as scalar MIR.
+func lw_wasm_vec_elem_ok(elem: u32, count: u32) -> bool {
+    return (elem == IR_TY_F32 && count == 4u32) || (elem == IR_TY_F64 && count == 2u32) || (elem == IR_TY_I32 && count == 4u32) || (elem == IR_TY_U32 && count == 4u32)
+}
+
+func lw_wasm_vec_ok(t: u32) -> bool {
+    if mir_ty_kind(t) != IR_TY_VEC {
+        return false
+    }
+    return lw_wasm_vec_elem_ok(mir_ty_elem(t), mir_ty_len(t))
+}
+
 func lw_vector(elem: u32, count: u32) -> u32 {
     if count < 2 || count > 64 || (count & (count - 1)) != 0 || elem == IR_TY_VOID || elem > IR_TY_I16 || elem == IR_TY_SLICE || mir_ty_size(elem) * count > 64 {
+        if lw_wasm_records {
+            return lw_bad_at(lw_error_site, "KD2410 unsupported wasm32 simd128 vector shape")
+        }
         return lw_bad()
+    }
+    if lw_wasm_records && !lw_wasm_vec_elem_ok(elem, count) {
+        return lw_bad_at(lw_error_site, "KD2410 unsupported wasm32 simd128 vector shape")
     }
     return lw_sequence(IR_TY_VEC, elem, count)
 }
@@ -5256,18 +5405,35 @@ func lw_vector_type(src: []u8, n: u32, depth: u32) -> u32 {
     if lw_eq(src, name, "Vec") {
         elem = lw_type(src, lanes, depth + 1)
         if elem == IR_TY_BOOL {
+            if lw_wasm_records {
+                return lw_bad_at(lw_start[n], "KD2410 unsupported wasm32 simd128 vector element type")
+            }
             return lw_bad()
         }
         lanes = lw_next[lw_next[lanes]]
     } else if !lw_eq(src, name, "Mask") {
+        if lw_wasm_records {
+            return lw_bad_at(lw_start[n], "KD2410 unsupported wasm32 generic type")
+        }
         return lw_bad()
+    } else if lw_wasm_records {
+        return lw_bad_at(lw_start[n], "KD2410 unsupported wasm32 Mask<N> vector shape")
     }
     if lw_next[lanes] != lw_last[n] {
+        if lw_wasm_records {
+            return lw_bad_at(lw_start[n], "KD2410 unsupported wasm32 simd128 vector shape")
+        }
         return lw_bad()
     }
     let count = mir_expr_ival(lw_eval(src, lanes, IR_TY_U64))
     if count < 2 || count > 64 {
+        if lw_wasm_records {
+            return lw_bad_at(lw_start[n], "KD2410 unsupported wasm32 simd128 vector lane count")
+        }
         return lw_bad()
+    }
+    if lw_wasm_records && !lw_wasm_vec_elem_ok(elem, count as u32) {
+        return lw_bad_at(lw_start[n], "KD2410 unsupported wasm32 simd128 vector shape")
     }
     return lw_vector(elem, count as u32)
 }
@@ -5486,6 +5652,9 @@ func lw_simd(src: []u8, n: u32, hint: u32, depth: u32) -> u32 {
     let m = lw_method(n)
     var ty = hint
     let legacy = lw_eq(src, name, "vec4f") || lw_eq(src, name, "vec4i") || lw_eq(src, name, "vec16u8")
+    if lw_wasm_records && lw_eq(src, name, "vec16u8") {
+        return lw_bad_at(lw_start[n], "KD2410 unsupported wasm32 simd128 vector shape (vec16u8)")
+    }
     if lw_eq(src, name, "vec4f") {
         ty = lw_vector(IR_TY_F32, 4)
     }
@@ -5496,6 +5665,7 @@ func lw_simd(src: []u8, n: u32, hint: u32, depth: u32) -> u32 {
         ty = lw_vector(IR_TY_U8, 16)
     }
     let ctor = legacy || lw_eq(src, m, "make") || lw_eq(src, m, "splat")
+    let load_op = lw_eq(src, m, "load")
     let store = lw_eq(src, m, "store") || lw_eq(src, m, "store_masked") || lw_eq(src, m, "scatter")
     var args: [64]u32
     var count: u32
@@ -5503,9 +5673,15 @@ func lw_simd(src: []u8, n: u32, hint: u32, depth: u32) -> u32 {
     while ch != 0 && ch != lw_last[n] {
         if !lw_eq(src, ch, ",") {
             if count >= 64 {
+                if lw_wasm_records {
+                    return lw_bad_at(lw_start[ch], "KD2415 too many arguments in wasm32 simd128 call")
+                }
                 return lw_bad()
             }
             if count == 2 && lw_eq(src, m, "shuffle") {
+                if lw_wasm_records {
+                    return lw_bad_at(lw_start[n], "KD2415 unsupported wasm32 simd128 operation (shuffle)")
+                }
                 if lw_next[ch] != lw_last[n] {
                     return lw_bad()
                 }
@@ -5523,17 +5699,39 @@ func lw_simd(src: []u8, n: u32, hint: u32, depth: u32) -> u32 {
             }
             let ex = lw_expr(src, ch, expected, depth + 1)
             if count == 0 && store && !lw_writable(ex) {
+                if lw_wasm_records {
+                    return lw_bad_at(lw_start[ch], "KD2415 simd.store target is not writable")
+                }
                 return lw_bad()
             }
+            let ex_ty = mir_ex_ty(ex)
+            if lw_wasm_records {
+                if ex_ty == IR_TY_VOID {
+                    return lw_bad_at(lw_start[ch], "KD2415 void argument in wasm32 simd128 call")
+                }
+                if ctor && !lw_is_num_scalar(ex_ty) {
+                    return lw_bad_at(lw_start[ch], "KD2415 vector constructor argument must be a numeric scalar")
+                }
+                if (load_op || store) && count == 1 && !lw_is_int_scalar(ex_ty) {
+                    return lw_bad_at(lw_start[ch], "KD2415 vector memory index must be an integer")
+                }
+            }
             args[count] = ex
-            if mir_ty_kind(mir_ex_ty(ex)) != IR_TY_ARRAY {
-                args[count] = lw_temp(mir_ex_ty(ex), ex)
+            if mir_ty_kind(ex_ty) != IR_TY_ARRAY {
+                args[count] = lw_temp(ex_ty, ex)
+            } else if lw_wasm_records && count == 0 && (load_op || store) {
+                // Capture the array base and length now so later arguments cannot redirect the access.
+                let view_ty = lw_sequence(IR_TY_SLICE, mir_ty_elem(ex_ty), 0u32)
+                args[count] = lw_temp(view_ty, ex)
             }
             count += 1
         }
         ch = lw_next[ch]
     }
     if count == 0 {
+        if lw_wasm_records {
+            return lw_bad_at(lw_start[n], "KD2415 wasm32 simd128 call requires arguments")
+        }
         return lw_bad()
     }
     let a = args[0]
@@ -5542,6 +5740,28 @@ func lw_simd(src: []u8, n: u32, hint: u32, depth: u32) -> u32 {
         b = args[1]
     }
     if ctor {
+        if lw_wasm_records {
+            if !lw_wasm_vec_ok(ty) {
+                return lw_bad_at(lw_start[n], "KD2410 unsupported wasm32 simd128 vector shape")
+            }
+            let lanes = mir_ty_len(ty)
+            let splat = lw_eq(src, m, "splat") || (legacy && count == 1)
+            if (splat && count != 1) || (!splat && count != lanes) {
+                return lw_bad_at(lw_start[n], "KD2410 wrong lane count for wasm32 simd128 constructor")
+            }
+            if splat {
+                return mir_expr_node(IR_EXPR_VEC_SPLAT, ty, a, 0u32)
+            }
+            let out = lw_temp(ty, mir_expr_node(IR_EXPR_ZERO, ty, IR_NONE, 0u32))
+            for i in 0..lanes {
+                let rep = mir_expr_node(IR_EXPR_VEC_REPLACE, ty, out, i)
+                if rep != IR_NONE {
+                    ir_ex_rhs[rep] = lw_cast(args[i], mir_ty_elem(ty))
+                }
+                lw_simple(IR_STMT_SET, mir_expr_lhs(out), rep)
+            }
+            return out
+        }
         let lanes = mir_ty_len(ty)
         let splat = lw_eq(src, m, "splat") || (legacy && count == 1)
         if mir_ty_kind(ty) != IR_TY_VEC || (splat && count != 1) || (!splat && count != lanes) {
@@ -5556,6 +5776,90 @@ func lw_simd(src: []u8, n: u32, hint: u32, depth: u32) -> u32 {
             }
         }
         return out
+    }
+    if lw_wasm_records {
+        if lw_eq(src, m, "load") {
+            if count != 2 {
+                return lw_bad_at(lw_start[n], "KD2415 simd.load requires (data, index)")
+            }
+            if !lw_wasm_vec_ok(ty) {
+                return lw_bad_at(lw_start[n], "KD2410 unsupported wasm32 simd128 vector shape")
+            }
+            let data = args[0]
+            let dk = mir_ty_kind(mir_ex_ty(data))
+            if (dk != IR_TY_ARRAY && dk != IR_TY_SLICE) || mir_ty_elem(mir_ex_ty(data)) != mir_ty_elem(ty) {
+                return lw_bad_at(lw_start[n], "KD2415 simd.load element type mismatch")
+            }
+            let ld = mir_expr_node(IR_EXPR_VEC_LOAD, ty, data, 0u32)
+            if ld != IR_NONE {
+                ir_ex_rhs[ld] = args[1]
+            }
+            return ld
+        }
+        if lw_eq(src, m, "store") {
+            if count != 3 {
+                return lw_bad_at(lw_start[n], "KD2415 simd.store requires (data, index, value)")
+            }
+            let data = args[0]
+            let val = args[2]
+            let vty = mir_ex_ty(val)
+            if !lw_wasm_vec_ok(vty) {
+                return lw_bad_at(lw_start[n], "KD2410 unsupported wasm32 simd128 vector shape")
+            }
+            let dk = mir_ty_kind(mir_ex_ty(data))
+            if (dk != IR_TY_ARRAY && dk != IR_TY_SLICE) || mir_ty_elem(mir_ex_ty(data)) != mir_ty_elem(vty) {
+                return lw_bad_at(lw_start[n], "KD2415 simd.store element type mismatch")
+            }
+            let _st = lw_emit(IR_STMT_VEC_STORE, data, val, args[1], IR_NONE)
+            return mir_expr_node(IR_EXPR_NONE, IR_TY_VOID, IR_NONE, 0u32)
+        }
+        if lw_eq(src, m, "reduce_add") || lw_eq(src, m, "reduce_min") || lw_eq(src, m, "reduce_max") {
+            if count != 1 {
+                return lw_bad_at(lw_start[n], "KD2415 simd reduce requires one vector argument")
+            }
+            let vty = mir_ex_ty(a)
+            if !lw_wasm_vec_ok(vty) {
+                return lw_bad_at(lw_start[n], "KD2410 unsupported wasm32 simd128 vector shape")
+            }
+            var rop = IR_VEC_REDUCE_ADD
+            if lw_eq(src, m, "reduce_min") {
+                rop = IR_VEC_REDUCE_MIN
+            } else if lw_eq(src, m, "reduce_max") {
+                rop = IR_VEC_REDUCE_MAX
+            }
+            return mir_expr_node(IR_EXPR_VEC_REDUCE, mir_ty_elem(vty), a, rop)
+        }
+        if lw_eq(src, m, "sqrt") {
+            if count != 1 {
+                return lw_bad_at(lw_start[n], "KD2415 simd.sqrt requires one vector argument")
+            }
+            let vty = mir_ex_ty(a)
+            if !lw_wasm_vec_ok(vty) {
+                return lw_bad_at(lw_start[n], "KD2410 unsupported wasm32 simd128 vector shape")
+            }
+            if !mir_ty_float(mir_ty_elem(vty)) {
+                return lw_bad_at(lw_start[n], "KD2415 simd.sqrt requires floating-point vector lanes")
+            }
+            return mir_expr_unop(vty, IR_VEC_OP_SQRT, a)
+        }
+        if lw_eq(src, m, "min") || lw_eq(src, m, "max") {
+            if count != 2 {
+                return lw_bad_at(lw_start[n], "KD2415 simd min/max requires two vector arguments")
+            }
+            let vty = mir_ex_ty(a)
+            if !lw_wasm_vec_ok(vty) {
+                return lw_bad_at(lw_start[n], "KD2410 unsupported wasm32 simd128 vector shape")
+            }
+            if mir_ex_ty(b) != vty {
+                return lw_bad_at(lw_start[n], "KD2415 simd min/max operand type mismatch")
+            }
+            var mop = IR_VEC_OP_MIN
+            if lw_eq(src, m, "max") {
+                mop = IR_VEC_OP_MAX
+            }
+            return mir_expr_binop(vty, mop, a, b)
+        }
+        return lw_bad_at(lw_start[n], "KD2415 unsupported wasm32 simd128 operation")
     }
     if lw_eq(src, m, "load") || lw_eq(src, m, "store") || lw_eq(src, m, "store_masked") || lw_eq(src, m, "load_masked") || lw_eq(src, m, "gather") || lw_eq(src, m, "scatter") {
         return lw_vec_memory(src, m, args, count, ty)
