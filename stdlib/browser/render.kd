@@ -1215,7 +1215,7 @@ func mapShader(r: browser.Value) -> str {
 
 @export("printShader")
 func printShader() -> str {
-    return printCode(false, false, 1, 0)
+    return printCode(false, false, 1, 0, false)
 }
 
 // The first camera ray supplies one guide for the entire exposure.
@@ -1259,7 +1259,7 @@ func guideKernel(base: str) -> str {
     return code + base.slice(end)
 }
 
-func guideFilter() -> str {
+func guideFeatures() -> str {
     var code = ""
     code += "@group(0) @binding(2) var guide: texture_2d<u32>;\n"
     code += "override footprint: f32;\n"
@@ -1290,6 +1290,11 @@ func guideFilter() -> str {
     code += "    let inverse = select(0.,1./max(d,1.e-6),d>0.);\n"
     code += "    return pupil*abs(inverse-focus);\n"
     code += "}\n"
+    return code
+}
+
+func guideFilter() -> str {
+    var code = guideFeatures()
     code += "fn filter_light(p:vec2i,c:vec3f) -> vec3f \x7b\n"
     code += "    let at = features(p);\n"
     code += "    let coc = blurRadius(at.depth);\n"
@@ -1330,15 +1335,7 @@ func guideFilter() -> str {
     return code
 }
 
-func printCode(graded: bool, guided: bool, bands: f64, span: f64) -> str {
-    var code = scene3d.displayShader()
-    if graded {
-        code += scene3d.lutShader()
-    }
-    return code + bandLookup(bands, span) + outputShader(graded, guided)
-}
-
-func outputShader(graded: bool, guided: bool) -> str {
+func filmUniform() -> str {
     let open = browser.Global().String.fromCharCode(123)
     var code = ""
     code += "struct Output " + open + "\n"
@@ -1350,18 +1347,158 @@ func outputShader(graded: bool, guided: bool) -> str {
     code += "    saturation:f32,\n"
     code += "    grain:f32,\n"
     code += "}\n"
-    code += "@group(0) @binding(0) var<storage,read> pixels:array<vec4f>;\n"
     code += "@group(0) @binding(1) var<uniform> look:Output;\n"
+    return code
+}
+
+func filmBindings() -> str {
+    return filmUniform() + "@group(0) @binding(0) var<storage,read> pixels:array<vec4f>;\n"
+}
+
+// The first scale sees the unfiltered film. Subsequent scales only
+// read the previous estimate. Never touch the running radiance mean.
+func waveKernel(bands: f64, span: f64) -> str {
+    var code = filmBindings() + bandLookup(bands, span) + guideFeatures()
+    code += "@group(0) @binding(3) var previous:texture_2d<u32>;\n"
+    code += "@group(0) @binding(4) var filtered:texture_storage_2d<rgba32uint,write>;\n"
+    code += "@group(0) @binding(5) var<uniform> spacing:u32;\n"
+    code += "fn readPixel(p:vec2i)->vec4f \x7b\n"
+    code += "    if spacing==1u \x7breturn filmPixel(u32(p.y)*look.size.x+u32(p.x));}\n"
+    code += "    return bitcast<vec4f>(textureLoad(previous,p,0));\n"
+    code += "}\n"
+    code += "fn tap(i:i32)->f32 \x7b\n"
+    code += "    return select(select(1.,4.,abs(i)==1),6.,i==0);\n"
+    code += "}\n"
+    code += "// Start with the same footprint as guided filtering. Subsequent\n"
+    code += "// scales use the cubic spline kernel with holes. Carry the estimated\n"
+    code += "// variance in W so low noise regions need progressively less averaging.\n"
+    code += "@compute @workgroup_size(8,8)\n"
+    code += "fn resolve(@builtin(global_invocation_id) id:vec3u) \x7b\n"
+    code += "    if any(id.xy>=look.size) \x7breturn;}\n"
+    code += "    let p=vec2i(id.xy);\n"
+    code += "    let a=features(p);\n"
+    code += "    let coc=blurRadius(a.depth);\n"
+    code += "    let conf=1./(1.+0.69*coc*coc);\n"
+    code += "    let center=readPixel(p);\n"
+    code += "    // A noisy neighbor must not inject variance into a converged\n"
+    code += "    // light or background. Leave black samples eligible for indirect\n"
+    code += "    // light since few paths may have reached a dim patch.\n"
+    code += "    let l=dot(center.rgb,center.rgb);\n"
+    code += "    if center.a<=1.e-10*l && (l>0. || a.depth==0. || a.tone.w>.5) \x7b\n"
+    code += "        textureStore(filtered,p,bitcast<vec4u>(center));\n"
+    code += "        return;\n"
+    code += "    }\n"
+    code += "    let scale=f32(spacing);\n"
+    code += "    let first=spacing==1u;\n"
+    code += "    let radius=select(2i,3i,first);\n"
+    code += "    let strength=52.*look.denoise;\n"
+    code += "    let own=select(36.,1.,first);\n"
+    code += "    var weight=own;\n"
+    code += "    var sum=weight*center.rgb;\n"
+    code += "    var residual=weight*weight*center.a;\n"
+    code += "    for(var j=-radius;j<=radius;j++) \x7b\n"
+    code += "        for(var i=-radius;i<=radius;i++) \x7b\n"
+    code += "            if i==0 && j==0 \x7bcontinue;}\n"
+    code += "            let q=p+vec2i(i,j)*i32(spacing);\n"
+    code += "            if any(q<vec2i(0)) || any(q>=vec2i(look.size)) \x7bcontinue;}\n"
+    code += "            let other=readPixel(q);\n"
+    code += "            let variance=center.a+other.a;\n"
+    code += "            if variance<=1e-20 \x7bcontinue;}\n"
+    code += "            let b=features(q);\n"
+    code += "            let d2=f32(i*i+j*j);\n"
+    code += "            let geom=conf*min(48.,mismatch(a,b,scale*sqrt(d2)));\n"
+    code += "            let delta=other.rgb-center.rgb;\n"
+    code += "            let gap=dot(delta,delta);\n"
+    code += "            let r=dot(other.rgb,other.rgb);\n"
+    code += "            let threshold=1.e-8+look.denoise*(.4+5.*max(l,r));\n"
+    code += "            let noise=select(variance,1.16*center.a+0.84*other.a,first);\n"
+    code += "            let extra=min(noise*4.,0.65*min(l,r))*conf*exp(-10.*geom);\n"
+    code += "            let confidence=(min(l,r)+1.e-8)/(noise+min(l,r)+1.e-8);\n"
+    code += "            let range=max(gap/threshold,(gap-0.72*noise)/(1.e-8+(noise+extra)*strength));\n"
+    code += "            let window=select(tap(i)*tap(j),exp(-.12*d2),first);\n"
+    code += "            // Prefer local detail at high signal-to-noise ratios.\n"
+    code += "            let guardEdge=select(0.21,0.39,first)*d2*confidence;\n"
+    code += "            let w=window*exp(-range-geom-guardEdge);\n"
+    code += "            weight+=w;\n"
+    code += "            sum+=other.rgb*w;\n"
+    code += "            residual+=other.a*w*w;\n"
+    code += "        }\n"
+    code += "    }\n"
+    code += "    let value=select(vec4f(sum/weight,residual/(weight*weight)),center,weight==own);\n"
+    code += "    textureStore(filtered,p,bitcast<vec4u>(value));\n"
+    code += "}\n"
+    return code
+}
+
+func bindWave(t: browser.Value, entries: browser.Value) -> browser.Value {
+    let d = t.device
+    let env = browser.Global()
+    let u = env.GPUTextureUsage
+    let textures = []
+    let views = []
+    // Bit-preserving loads work without float32-filterable or a sampler.
+    for i in 0..2 {
+        let texture = d.createTexture(browser.Object.{ size: [t.width, t.height], format: "rgba32uint", usage: u.TEXTURE_BINDING + u.STORAGE_BINDING + u.COPY_SRC })
+        t.buffers.push(texture)
+        textures.push(texture)
+        views.push(texture.createView())
+    }
+    t.waveGroups = []
+    var index = 0
+    for spacing in [1, 2, 4] {
+        let input = entries.slice()
+        let step = browser.New(env.Uint32Array, [spacing])
+        input.push(browser.Object.{ binding: 3, resource: views[1 - index] }, browser.Object.{ binding: 4, resource: views[index] }, binding(5, upload(t, step, env.GPUBufferUsage.UNIFORM)))
+        t.waveGroups.push(d.createBindGroup(browser.Object.{ layout: t.resolve.getBindGroupLayout(0), entries: input }))
+        index = 1 - index
+    }
+    t.clean = textures[1 - index]
+    return [entries[0], browser.Object.{ binding: 2, resource: views[1 - index] }]
+}
+
+func wavePasses(t: browser.Value, enc: browser.Value) {
+    let m = browser.Global().Math
+    for group in t.waveGroups {
+        let pass = enc.beginComputePass()
+        pass.setPipeline(t.resolve)
+        pass.setBindGroup(0, group)
+        pass.dispatchWorkgroups(m.ceil(t.width / 8), m.ceil(t.height / 8))
+        pass.end()
+    }
+}
+
+func printCode(graded: bool, guided: bool, bands: f64, span: f64, wave: bool) -> str {
+    var code = scene3d.displayShader()
+    if graded {
+        code += scene3d.lutShader()
+    }
+    if !wave {
+        code += bandLookup(bands, span)
+    }
+    return code + outputShader(graded, guided, wave)
+}
+
+func outputShader(graded: bool, guided: bool, wave: bool) -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = if wave {
+        filmUniform() + "@group(0) @binding(2) var clean:texture_2d<u32>;\n"
+    } else {
+        filmBindings()
+    }
     code += "@vertex fn vs(@builtin(vertex_index) i:u32) -> @builtin(position) vec4f " + open + "\n"
     code += "    return vec4f(vec2f(f32(i&1u),f32(i>>1u))*4.0-1.0,0,1);\n"
     code += "}\n"
     code += "fn lookup(q:vec2i) -> vec3f " + open + "\n"
     code += "    let p = vec2u(clamp(q,vec2i(0),vec2i(look.size)-1));\n"
-    code += "    return filmPixel(p.y*look.size.x+p.x).rgb*look.exposure;\n"
-    code += "}\n"
-    if guided {
-        code += guideFilter()
+    if wave {
+        code += "    return bitcast<vec4f>(textureLoad(clean,p,0)).rgb*look.exposure;\n}\n"
+        code += "fn filter_light(p:vec2i,c:vec3f)->vec3f \x7breturn c;}\n"
     } else {
+        code += "    return filmPixel(p.y*look.size.x+p.x).rgb*look.exposure;\n}\n"
+    }
+    if guided && !wave {
+        code += guideFilter()
+    } else if !wave {
         code += "// A display-only range filter. Further samples always integrate raw HDR.\n"
         code += "fn filter_light(p:vec2i, c:vec3f) -> vec3f " + open + "\n"
         code += "    if (look.denoise<=0.0) " + open + " return c; }\n"
@@ -1904,12 +2041,12 @@ func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, pack
     if t.layers {
         t.reference = f.slice()
     }
-    let output = [binding(1, upload(t, t.settings, flags.UNIFORM))]
+    var output = [binding(1, upload(t, t.settings, flags.UNIFORM))]
     t.dispatches = []
     for i in 0..t.bands {
         let y = t.rows * i
         let h = env.Math.min(t.rows, t.height - y)
-        let image = allocate(t, 16 * t.width * h, if t.exr {
+        let image = allocate(t, 16 * t.width * h, if t.exr && !t.denoised {
             storage + flags.COPY_SRC
         } else {
             storage
@@ -1933,6 +2070,9 @@ func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, pack
     }
     if t.guided {
         output.push(browser.Object.{ binding: 2, resource: t.feature })
+    }
+    if t.wave {
+        output = bindWave(t, output)
     }
     if t.graded {
         output.push(browser.Object.{ binding: 10, resource: r.film.lut }, browser.Object.{ binding: 11, resource: r.film.lutSampler })
@@ -2074,7 +2214,7 @@ func exrHeader(w: f64, h: f64, channels: browser.Value) -> browser.Value {
 
 // Preserve exactly the linear RGB mean. The fourth accumulation word
 // holds a filter statistic or a sample count. Neither is coverage.
-func exrRows(pixels: browser.Value, first: f64, rows: f64, width: f64, sources: browser.Value) -> browser.Value {
+func exrRows(pixels: browser.Value, first: f64, rows: f64, width: f64, sources: browser.Value, rowWords: f64) -> browser.Value {
     let env = browser.Global()
     let line = width * 4 * sources.length
     let out = browser.New(env.Uint8Array, (line + 8) * rows)
@@ -2097,7 +2237,11 @@ func exrRows(pixels: browser.Value, first: f64, rows: f64, width: f64, sources: 
             } else {
                 4 * width * rows + c - 4
             }
-            let start = row * width * pitch + base
+            let start = if c < 4 {
+                row * rowWords + base
+            } else {
+                row * width * pitch + base
+            }
             for x in 0..width {
                 let v = pixels[start + x * pitch]
                 if !env.Number.isFinite(v) {
@@ -2119,7 +2263,13 @@ func linearFile(t: browser.Value) {
     let d = t.device
     let m = env.Math
     let w = t.width
-    let stride = w * 16
+    // Texture readback pads each row to 256 bytes. Accumulation
+    // buffers have no padding.
+    let stride = if t.denoised {
+        m.ceil(w / 16) * 256
+    } else {
+        w * 16
+    }
     let copies = if t.layers {
         3
     } else {
@@ -2152,14 +2302,18 @@ func linearFile(t: browser.Value) {
             let n = m.min(step, strip.rows - at)
             let bytes = n * stride
             let enc = d.createCommandEncoder()
-            enc.copyBufferToBuffer(strip.image, at * stride, read, 0, bytes)
+            if t.denoised {
+                enc.copyTextureToBuffer(browser.Object.{ texture: t.clean, origin: [0, row] }, browser.Object.{ buffer: read, bytesPerRow: stride }, [w, n])
+            } else {
+                enc.copyBufferToBuffer(strip.image, at * stride, read, 0, bytes)
+            }
             if t.layers {
                 layerRows(t, enc, read, row, n, bytes)
             }
             d.queue.submit([enc.finish()])
             browser.Await(read.mapAsync(env.GPUMapMode.READ, 0, bytes * copies))
             let pixels = browser.New(env.Float32Array, read.getMappedRange(0, bytes * copies))
-            pieces.push(browser.New(env.Blob, [exrRows(pixels, row, n, w, sources)]))
+            pieces.push(browser.New(env.Blob, [exrRows(pixels, row, n, w, sources, stride / 4)]))
             read.unmap()
             row += n
             at += n
@@ -2639,7 +2793,7 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
         compute.constants.stop_angle = t.rotation
         compute.constants.stop_width = t.squeeze
     }
-    let display = d.createShaderModule(browser.Object.{ code: printCode(t.graded, t.guided, t.bands, t.width * t.rows) })
+    let display = d.createShaderModule(browser.Object.{ code: printCode(t.graded, t.guided, t.bands, t.width * t.rows, t.wave) })
     let vertex = browser.Object.{ module: display, entryPoint: "vs" }
     let fragment = browser.Object.{ module: display, entryPoint: "fs", targets: [browser.Object.{ format: r.format }] }
     if t.guided {
@@ -2656,6 +2810,12 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
         }
         }
     }
+    var resolve = null
+    if t.wave {
+        let waveSource = d.createShaderModule(browser.Object.{ code: waveKernel(t.bands, t.width * t.rows) })
+        resolve = browser.Object.{ module: waveSource, entryPoint: "resolve", constants: fragment.constants }
+        fragment.constants = browser.Object.{  }
+    }
     let start = clock.now()
     let packed = packScene(t.config, state.poses, o, state.streams, t.panes, t)
     t.keys = null
@@ -2669,8 +2829,16 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
         jobs.push(d.createComputePipelineAsync(browser.Object.{ layout: "auto", compute: browser.Object.{ module: shader, entryPoint: "main" } }))
         info.movingTriangles = t.motion.faces
     }
+    if t.wave {
+        jobs.push(d.createComputePipelineAsync(browser.Object.{ layout: "auto", compute: resolve }))
+    }
     let pipes = browser.Await(env.Promise.all(jobs))
-    t.animate = pipes[2]
+    if t.wave {
+        t.resolve = pipes[pipes.length - 1]
+    }
+    if t.motion {
+        t.animate = pipes[2]
+    }
     t.trace = pipes[0]
     t.print = pipes[1]
     if cancelled(t) {
@@ -2710,6 +2878,9 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
         pass.end()
         let show = i == 0 || i + 1 == t.samples || (i + 1) % t.interval == 0
         if show {
+            if t.wave {
+                wavePasses(t, enc)
+            }
             printFrame(t, enc)
         }
         d.queue.submit([enc.finish()])
@@ -2750,7 +2921,8 @@ func capture(world: browser.Value, options: browser.Value) -> browser.Value {
     }
     t.exr = o.exr ?? false
     t.layers = t.exr == "layers"
-    check(browser.Type(t.exr) == "boolean" || t.layers, "Expected exr to be a boolean or layers")
+    t.denoised = t.exr == "denoised"
+    check(browser.Type(t.exr) == "boolean" || t.layers || t.denoised, "Expected exr to be a boolean, layers or denoised")
     t.objectID = o.objectID ?? null
     check(t.objectID == null || (t.layers && browser.Type(t.objectID) == "function"), "Expected an objectID callback for layered OpenEXR")
     t.mapped = o.textured ?? true
@@ -2775,8 +2947,10 @@ func capture(world: browser.Value, options: browser.Value) -> browser.Value {
     check(lightSampling == "bsdf" || lightSampling == "importance", "Expected bsdf or importance sampling for the environment")
     t.importance = lightSampling == "importance"
     let denoiser = o.denoiser ?? "range"
-    check(denoiser == "range" || denoiser == "guided", "Expected range or guided denoiser")
-    t.guided = denoiser == "guided" && t.samples > 1 && t.settings[3] > 0
+    check(denoiser == "range" || denoiser == "guided" || denoiser == "wavelet", "Expected range, guided or wavelet denoiser")
+    t.guided = denoiser != "range" && t.samples > 1 && t.settings[3] > 0
+    t.wave = t.guided && denoiser == "wavelet"
+    check(!t.denoised || t.wave, "Denoised OpenEXR needs a wavelet filter with positive denoise and multiple samples")
     t.interval = integer(o.interval ?? 4, 1, 4096)
     if !t.mapped {
         check(meta.constants.shift_x == 0 && meta.constants.shift_y == 0, "Lens shift requires the textured kernel")

@@ -1564,7 +1564,7 @@ func strata(device: browser.Value) {
 
 // The broad area light gives neighboring points nearly the same
 // irradiance. Compare short exposures to an independent, longer one.
-func guidedLight(device: browser.Value) {
+func guidedLight(device: browser.Value, report: browser.Value) {
     let s = fixture(device)
     let c = s.config
     let m = browser.Global().Math
@@ -1572,6 +1572,7 @@ func guidedLight(device: browser.Value) {
     let lamp = browser.Object.{ position: [0.035, 0, 0.085], u: [6, 0, 0], v: [0, 6, 0], color: [0.112, 0.112, 0.112], twoSided: true }
     let o = browser.Object.{ lights: [lamp], aperture: 0, bounces: 1, sky: [0, 0, 0], bloom: 0, vignette: 0, grain: 0 }
     let results = []
+    let waves = []
     for finish in [[232, 0], [96, 209], [0, 255]] {
         c.materials[2] = finish[0]
         c.materials[3] = finish[1]
@@ -1595,6 +1596,16 @@ func guidedLight(device: browser.Value) {
         let short = browser.Await(layerLine(s, o))
         o.interval = 1
         let live = browser.Await(layerLine(s, o))
+        o.denoiser = "wavelet"
+        o.rowsPerBuffer = 39
+        let split = browser.Await(layerLine(s, o))
+        o.rowsPerBuffer = null
+        o.interval = 256
+        let resolved = browser.Await(layerLine(s, o))
+        expect(resolved.every(|value: f64, i: f64| value == split[i]), "Band boundaries or refresh changed the wavelet filter")
+        o.denoiser = "guided"
+        o.interval = 1
+        var smooth = 0.0
         var noisy = 0.0
         var rangeError = 0.0
         var clean = 0.0
@@ -1605,8 +1616,11 @@ func guidedLight(device: browser.Value) {
             noisy += m.abs(raw[k] - truth[k])
             rangeError += m.abs(baseline[k] - truth[k])
             clean += m.abs(short[k] - truth[k])
+            smooth += m.abs(resolved[k] - truth[k])
         }
         expect(noisy > 200 && clean < 0.6 * noisy, "No reduction in lighting noise")
+        expect(smooth < 0.9 * clean, "Wavelet filter did not reduce the error on a uniform surface")
+        waves.push(smooth)
         results.push([noisy, rangeError, clean])
     }
     // A one-pixel emissive stroke should stay sharp, even at the
@@ -1619,6 +1633,11 @@ func guidedLight(device: browser.Value) {
     c.meshes[0].surface[3] = 0.25
     let thin = browser.Await(layerLine(s, o))
     expect(thin[508] == 0 && thin[512] > 130 && thin[516] == 0, "Guidance blurred a narrow emitter")
+    o.denoiser = "wavelet"
+    let stroke = browser.Await(layerLine(s, o))
+    expect(stroke[508] == 0 && stroke[512] == thin[512] && stroke[516] == 0, "Wavelet filter blurred a narrow emitter")
+    report.wavelet = browser.Object.{ errors: waves, line: [stroke[508], stroke[512], stroke[516]] }
+    o.denoiser = "guided"
     o.samples = 1
     let single = browser.Await(layerLine(s, o))
     o.denoiser = "range"
@@ -1633,6 +1652,14 @@ func guidedLight(device: browser.Value) {
         return false
     }, |error: browser.Value| true)
     expect(rejected && !r.tracing, "Accepted invalid denoiser")
+    for bad in [browser.Object.{ denoiser: "guided" }, browser.Object.{ denoiser: "wavelet", samples: 1 }, browser.Object.{ denoiser: "wavelet", denoise: 0 }] {
+        bad.exr = "denoised"
+        let invalid = browser.Try(|unused: browser.Value| {
+            render.capture(world, bad)
+            return false
+        }, |error: browser.Value| true)
+        expect(invalid && !r.tracing, "Accepted filtered OpenEXR without an active wavelet filter")
+    }
     scene3d.destroyScene3D(r)
     s.image.destroy()
     return browser.Object.{ errors: results, line: [thin[508], thin[512], thin[516]] }
@@ -3694,6 +3721,39 @@ func linearLight(device: browser.Value) {
     let again = browser.New(env.Uint8Array, browser.Await(whole.exr.arrayBuffer()))
     let same = bytes.length == again.length && bytes.every(|x: f64, i: f64| x == again[i])
     expect(same, "The display grade or trace bands changed the negative")
+    o.denoiser = "wavelet"
+    let original = browser.Await(render.capture(world, o))
+    let negative = browser.New(env.Uint8Array, browser.Await(original.exr.arrayBuffer()))
+    expect(negative.length == bytes.length && bytes.every(|x: f64, i: f64| x == negative[i]), "Wavelet preview changed the original radiance")
+    // Filtered texture readback pads a 129-pixel row to 144 pixels.
+    // Test every pixel except the two antialiased rows, including
+    // both sides of the emitter and the last partial band.
+    o.rowsPerBuffer = 37
+    o.exr = "denoised"
+    o.target = device.createTexture(browser.Object.{ size: [129, 129], format: r.format, usage: env.GPUTextureUsage.RENDER_ATTACHMENT })
+    let filtered = browser.Await(render.capture(world, o))
+    o.target.destroy()
+    o.target = null
+    let linear = browser.New(env.DataView, browser.Await(filtered.exr.arrayBuffer()))
+    let lineSpan = 8 + 12 * 129
+    let dataOffset = 313 + 8 * 129
+    expect(linear.byteLength == dataOffset + lineSpan * 129 && filtered.bands == 4, "Wavelet OpenEXR layout")
+    for y in 0..129 {
+        if y == 32 || y == 96 {
+            continue
+        }
+        let rgbRow = if y < 32 || y >= 96 {
+            [4, 0.125, 0.03125]
+        } else {
+            [0.5, 2, 8]
+        }
+        for channel in 0..3 {
+            let start = dataOffset + y * lineSpan + 8 + channel * 4 * 129
+            for x in 0..129 {
+                expect(linear.getFloat32(start + x * 4, true) == rgbRow[channel], "Filtered EXR crossed a padded row or applied the grade")
+            }
+        }
+    }
     o.exr = "false"
     let rejected = browser.Await(browser.TryAsync(|unused: browser.Value| {
         browser.Await(render.capture(world, o))
@@ -4003,7 +4063,7 @@ func run() {
     report.furnace = browser.Await(furnace(s))
     report.lobes = browser.Await(lobe(s))
     report.background = browser.Await(backdrop(s))
-    report.guided = browser.Await(guidedLight(device))
+    report.guided = browser.Await(guidedLight(device, report))
     report.paneLight = browser.Await(paneLight(device))
     report.mixedTiles = browser.Await(mixedTiles(device))
     report.stillBands = browser.Await(stillBands(device))
