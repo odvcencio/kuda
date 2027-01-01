@@ -1315,6 +1315,9 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
     }
     s.hdr = !(!config.film)
     s.pbr = !(!config.materials)
+    // Bound the automatic pose snapshot to 64 KiB. Larger rigs can opt in.
+    s.cacheShadows = config.cacheShadows ?? (s.joints <= 1024)
+    require(browser.Type(s.cacheShadows) == "boolean", "cacheShadows must be a boolean")
     s.overlayReadsDepth = config.overlayReadsDepth ?? false
     require(browser.Type(s.overlayReadsDepth) == "boolean", "overlayReadsDepth must be a boolean")
     let environment = config.environment ?? browser.Object.{  }
@@ -1626,6 +1629,68 @@ func project(s: browser.Value, enc: browser.Value, kind: str) {
     }
 }
 
+// A camera change does not affect a light's depth map. Keep the last
+// submitted light projections and every caster transform, including
+// offscreen objects. Never infer a hit from array identity or a hash.
+func sameShadowInput(a: browser.Value, start: f64, b: browser.Value, offset: f64, length: f64) -> bool {
+    for i in 0..length {
+        if a[start + i] != b[offset + i] {
+            return false
+        }
+    }
+    return true
+}
+
+// Bit zero is sunlight. Bits one through eight correspond to spot layers.
+// Simulations and shared memory can change geometry after the host check.
+func reusableShadows(s: browser.Value, frame: browser.Value, poses: browser.Value, lights: browser.Value) -> f64 {
+    let env = browser.Global()
+    if !s.cacheShadows || !(frame[63] > 0) || s.beforeCull || s.streams || poses.buffer.constructor != env.ArrayBuffer || frame.buffer.constructor != env.ArrayBuffer || lights.buffer.constructor != env.ArrayBuffer {
+        s.shadowKey = null
+        return 0
+    }
+    if !s.shadowKey {
+        let count = if s.spots {
+            s.spots.lamps.length
+        } else {
+            0
+        }
+        s.shadowKey = browser.Object.{ valid: false, poses: browser.New(env.Float32Array, poses.length), sun: browser.New(env.Float32Array, 16), sources: browser.New(env.Float32Array, 4 * count) }
+    }
+    let key = s.shadowKey
+    let fixed = key.valid && sameShadowInput(key.poses, 0, poses, 0, poses.length)
+    // An exception during encoding must not validate unsubmitted maps.
+    key.valid = false
+    if !fixed {
+        key.poses.set(poses)
+    }
+    var reuse = 0
+    if fixed && sameShadowInput(key.sun, 0, frame, 32, 16) {
+        reuse = 1
+    } else {
+        key.sun.set(frame.subarray(32, 48))
+    }
+    if s.spots {
+        let spots = s.spots
+        for i in 0..spots.lamps.length {
+            let index = spots.lamps[i].index
+            if index >= s.lightCount {
+                continue
+            }
+            // spotVP uses the light position and range. Color and emitter
+            // radius are shading inputs only.
+            let first = 8 * index
+            if fixed && index < key.lights && sameShadowInput(key.sources, 4 * i, lights, first, 4) && sameShadowInput(spots.submitted, 12 * i, spots.data, 12 * i, 12) {
+                reuse |= (2 << i)
+            } else {
+                key.sources.set(lights.subarray(first, first + 4), 4 * i)
+            }
+        }
+        key.lights = s.lightCount
+    }
+    return reuse
+}
+
 @export("renderScene3D")
 func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value, lights: browser.Value) {
     let env = browser.Global()
@@ -1656,6 +1721,7 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
     if s.temporal {
         beginTemporal(s, frame)
     }
+    let reuse = reusableShadows(s, frame, poses, lights)
     d.queue.writeBuffer(s.frame, 0, frame)
     d.queue.writeBuffer(s.poses, 0, poses)
     if s.panels {
@@ -1682,10 +1748,13 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
     work.dispatchWorkgroups(36 * s.banks)
     work.end()
     if frame[63] > 0 {
-        project(s, enc, "shadow")
+        if (reuse & 1) == 0 {
+            project(s, enc, "shadow")
+        }
         if s.spots {
-            for lamp in s.spots.lamps {
-                if lamp.index < s.lightCount {
+            for i in 0..s.spots.lamps.length {
+                let lamp = s.spots.lamps[i]
+                if lamp.index < s.lightCount && (reuse & (2 << i)) == 0 {
                     project(s, enc, lamp.name)
                 }
             }
@@ -1717,6 +1786,9 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
         fullscreen(enc, "composite", s.post.last, s.post.join, s.context.getCurrentTexture().createView())
     }
     d.queue.submit([enc.finish()])
+    if s.shadowKey {
+        s.shadowKey.valid = true
+    }
     if s.panels {
         s.panels.submitted.set(s.panels.data)
         s.panels.submittedHidden = s.panels.hidden
