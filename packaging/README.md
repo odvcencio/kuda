@@ -76,10 +76,10 @@ docker run --rm kuda:0.25.0 version
 
 The image contains only `/usr/bin/kuda` (no shell, libc, `/tmp`, or CA
 certificates) and runs as `65534:65534`. Because `kuda run` writes temporary
-executables under `/tmp`, mount a writable (and executable) tmpfs when running
-programs inside the container:
+executables under `/tmp` (and Docker defaults `--tmpfs` to `noexec`), mount a
+writable, executable tmpfs when running programs inside the container:
 
 ```sh
-docker run --rm --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+docker run --rm --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 \
   -v "$PWD/examples:/src:ro" kuda:0.25.0 run /src/hello_cell.kd
 ```
