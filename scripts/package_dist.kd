@@ -1,0 +1,1503 @@
+#!/usr/bin/env -S kuda run
+
+// Pure-Kuda distribution packager and verifier (zero shell, zero Go).
+//
+// Modes:
+//   kuda run scripts/package_dist.kd -- --version <ver> --dist <dir> --out <out-dir> [--release-date YYYY-MM-DD]
+//   kuda run scripts/package_dist.kd -- --verify <kuda-bin> <tmp-out>
+import (
+    std.crypto
+    std.flate
+    std.fs as stdfs
+    std.tar
+)
+
+const (
+    ByteNul: u8 = 0
+    ByteTab: u8 = 9
+    ByteLF: u8 = 10
+    ByteCR: u8 = 13
+    ByteSpace: u8 = 32
+    ByteQuote: u8 = 34
+    ByteStar: u8 = 42
+    BytePlus: u8 = 43
+    ByteDash: u8 = 45
+    ByteDot: u8 = 46
+    ByteSlash: u8 = 47
+    ByteZero: u8 = 48
+    ByteFive: u8 = 53
+    ByteSeven: u8 = 55
+    ByteNine: u8 = 57
+    ByteUpperA: u8 = 65
+    ByteUpperF: u8 = 70
+    ByteUpperZ: u8 = 90
+    ByteBackslash: u8 = 92
+    ByteUnderscore: u8 = 95
+    ByteBacktick: u8 = 96
+    ByteLowerA: u8 = 97
+    ByteLowerF: u8 = 102
+    ByteLowerV: u8 = 118
+    ByteLowerZ: u8 = 122
+    ByteTilde: u8 = 126
+    ByteDel: u8 = 127
+)
+
+const (
+    TarBlock: usize = 512
+    ArHdrSize: usize = 60
+    GzipHdrSize: usize = 10
+    GzipTrailerSize: usize = 8
+    GzipBlockHdrSize: usize = 5
+    GzipMaxStored: usize = 65535
+    IoBufSize: usize = 65536
+    MaxBinBytes: u64 = 268435456
+    MaxTarBytes: u64 = 1073741824
+    MaxSumsBytes: usize = 65536
+    MaxManifestBytes: usize = 65536
+    ModeDirExec: u32 = 0o0755
+    ModeFileExec: u32 = 0o0755
+    ModeFilePlain: u32 = 0o0644
+    ModeChmodExec: usize = 0o755
+    Crc32IeeePoly: u32 = 0xedb88320
+    ErrInvalid: i32 = 22
+    ErrIo: i32 = 5
+    ErrNoSpace: i32 = 28
+    ErrExist: i32 = 17
+    ErrProto: i32 = 71
+)
+
+const (
+    RepoBaseUrl: str = "https://github.com/odvcencio/kuda/releases/download/v"
+    TarLinuxAmd64: str = "kuda-selfhost-linux-amd64.tar.gz"
+    TarLinuxArm64: str = "kuda-selfhost-linux-arm64.tar.gz"
+    TarDarwinArm64: str = "kuda-selfhost-darwin-arm64.tar.gz"
+    TarWindowsAmd64: str = "kuda-selfhost-windows-amd64.tar.gz"
+    EntryLinuxAmd64: str = "kuda-selfhost-linux-amd64/bin/kuda"
+    EntryLinuxArm64: str = "kuda-selfhost-linux-arm64/bin/kuda"
+    V0250Version: str = "0.25.0"
+    V0250ReleaseDate: str = "2027-01-01"
+    V0250ShaLinuxAmd64: str = "3171e80d54df8d7d850e124f67eabb8ef93334c15aabd559335209480d69a7ee"
+    V0250ShaLinuxArm64: str = "14441d073c61e2082228e458d227632a2dc1e633efabe3d62ff61f86344040ff"
+    V0250ShaDarwinArm64: str = "93c86e6ff53eaab5a6d2d5f1dfa25e0e02b2615cfd2d5123fc41c96775a3a07e"
+    V0250ShaWindowsAmd64: str = "166f85e80be3a38ff5cac6319b14576c73782afff452d32bf458bea02bf025a3"
+)
+
+struct ReleaseChecksums {
+    linuxAmd64: [64]u8,
+    linuxArm64: [64]u8,
+    darwinArm64: [64]u8,
+    windowsAmd64: [64]u8,
+    hasLinuxAmd64: bool,
+    hasLinuxArm64: bool,
+    hasDarwinArm64: bool,
+    hasWindowsAmd64: bool,
+}
+
+struct GzipStream {
+    fd: i32,
+    offset: u64,
+    startOffset: u64,
+    expectedBytes: u64,
+    crc: u32,
+    totalIn: u64,
+    bufLen: usize,
+    buf: [65535]u8,
+}
+
+struct StrBuf {
+    data: [65536]u8,
+    len: usize,
+}
+
+// Large decoder state lives at package scope to keep stack frames small.
+var gzReader: flate.Reader
+
+var tarReader: tar.Reader
+
+var ioBuf: [65536]u8
+
+var gzStream: GzipStream
+
+var crcTable: [256]u32
+
+var crcReady: bool
+
+var textBuf: StrBuf
+
+var controlBuf: [4096]u8
+
+var toolOut: [131072]u8
+
+// ── Byte & validation helpers ────────────────────────────────────────────────
+func initCrc32() {
+    if crcReady {
+        return
+    }
+    for i in 0..256 {
+        var c = i as u32
+        for _ in 0..8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ Crc32IeeePoly
+            } else {
+                c >>= 1
+            }
+        }
+        crcTable[i] = c
+    }
+    crcReady = true
+}
+
+func crc32Update(crc: u32, data: []u8) -> u32 {
+    initCrc32()
+    var c = crc
+    for b in data {
+        c = (c >> 8) ^ crcTable[((c ^ (b as u32)) & 255) as usize]
+    }
+    return c
+}
+
+func sbReset(sb: &mut StrBuf) {
+    sb.len = 0
+}
+
+func sbPushBytes(sb: &mut StrBuf, src: []u8) -> !void {
+    guard src.len <= sb.data.len - sb.len else {
+        fail ErrNoSpace
+    }
+    for i in 0..src.len {
+        sb.data[sb.len + i] = src[i]
+    }
+    sb.len += src.len
+}
+
+func sbPush(sb: &mut StrBuf, s: str) -> !void {
+    sbPushBytes(sb, s.bytes())?
+}
+
+func sbPushUpperHex(sb: &mut StrBuf, src: []u8) -> !void {
+    guard src.len <= sb.data.len - sb.len else {
+        fail ErrNoSpace
+    }
+    for i in 0..src.len {
+        var b = src[i]
+        if b >= ByteLowerA && b <= ByteLowerF {
+            b -= 32
+        }
+        sb.data[sb.len + i] = b
+    }
+    sb.len += src.len
+}
+
+func sbStr(sb: &StrBuf) -> str {
+    return str.from_bytes(sb.data[0..sb.len])
+}
+
+func join2(dst: []mut u8, a: str, b: str) -> !str {
+    guard a.len <= dst.len && b.len <= dst.len - a.len else {
+        fail ErrNoSpace
+    }
+    for i in 0..a.len {
+        dst[i] = a[i]
+    }
+    for i in 0..b.len {
+        dst[a.len + i] = b[i]
+    }
+    return str.from_bytes(dst[0..a.len + b.len])
+}
+
+func join3(dst: []mut u8, a: str, b: str, c: str) -> !str {
+    guard a.len <= dst.len && b.len <= dst.len - a.len && c.len <= dst.len - a.len - b.len else {
+        fail ErrNoSpace
+    }
+    var n: usize
+    for i in 0..a.len {
+        dst[n + i] = a[i]
+    }
+    n += a.len
+    for i in 0..b.len {
+        dst[n + i] = b[i]
+    }
+    n += b.len
+    for i in 0..c.len {
+        dst[n + i] = c[i]
+    }
+    n += c.len
+    return str.from_bytes(dst[0..n])
+}
+
+func joinPath(dst: []mut u8, dir: str, name: str) -> !str {
+    guard dir.len > 0 && name.len > 0 else {
+        fail ErrInvalid
+    }
+    var dirLen = dir.len
+    while dirLen > 1 && dir[dirLen - 1] == ByteSlash {
+        dirLen -= 1
+    }
+    let trimmed = str.slice(dir, 0, dirLen)
+    if trimmed == "/" {
+        return join2(dst, "/", name)
+    }
+    return join3(dst, trimmed, "/", name)
+}
+
+func isDigit(b: u8) -> bool {
+    return b >= ByteZero && b <= ByteNine
+}
+
+func isLowerHex(b: u8) -> bool {
+    return isDigit(b) || (b >= ByteLowerA && b <= ByteLowerF)
+}
+
+func isSafeVersionChar(b: u8) -> bool {
+    if isDigit(b) {
+        return true
+    }
+    if b >= ByteUpperA && b <= ByteUpperZ {
+        return true
+    }
+    if b >= ByteLowerA && b <= ByteLowerZ {
+        return true
+    }
+    return b == ByteDot || b == BytePlus || b == ByteDash
+}
+
+func normalizeVersion(raw: str) -> !str {
+    guard raw.len > 0 else {
+        fail ErrInvalid
+    }
+    var ver = raw
+    if ver[0] == ByteLowerV {
+        guard ver.len > 1 else {
+            fail ErrInvalid
+        }
+        ver = str.slice(ver, 1, ver.len)
+    }
+    guard ver.len >= 1 && ver.len <= 64 else {
+        fail ErrInvalid
+    }
+    guard isDigit(ver[0]) else {
+        fail ErrInvalid
+    }
+    var prevDot = false
+    for i in 0..ver.len {
+        let b = ver[i]
+        guard isSafeVersionChar(b) else {
+            fail ErrInvalid
+        }
+        if b == ByteDot {
+            guard !prevDot else {
+                fail ErrInvalid
+            }
+            prevDot = true
+        } else {
+            prevDot = false
+        }
+    }
+    guard ver[ver.len - 1] != ByteDot && ver[ver.len - 1] != ByteDash else {
+        fail ErrInvalid
+    }
+    return ver
+}
+
+func isValidArch(arch: str) -> bool {
+    return arch == "amd64" || arch == "arm64"
+}
+
+func isValidHex64(s: []u8) -> bool {
+    if s.len != 64 {
+        return false
+    }
+    for b in s {
+        if !isLowerHex(b) {
+            return false
+        }
+    }
+    return true
+}
+
+func parseTwoDigits(s: str, off: usize) -> i32 {
+    if off + 2 > s.len || !isDigit(s[off]) || !isDigit(s[off + 1]) {
+        return -1
+    }
+    return ((s[off] - ByteZero) as i32) * 10 + ((s[off + 1] - ByteZero) as i32)
+}
+
+func isLeapYear(year: i32) -> bool {
+    return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+func daysInMonth(year: i32, month: i32) -> i32 {
+    return match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if isLeapYear(year) {
+                return 29
+            }
+            return 28
+        },
+        _ => 0,
+    }
+}
+
+func isValidDate(d: str) -> bool {
+    guard d.len == 10 else {
+        return false
+    }
+    var year: i32
+    for i in 0..4 {
+        guard isDigit(d[i]) else {
+            return false
+        }
+        year = year * 10 + ((d[i] - ByteZero) as i32)
+    }
+    guard year >= 1 && d[4] == ByteDash && d[7] == ByteDash else {
+        return false
+    }
+    let month = parseTwoDigits(d, 5)
+    let day = parseTwoDigits(d, 8)
+    let maxDay = daysInMonth(year, month)
+    return maxDay > 0 && day >= 1 && day <= maxDay
+}
+
+func isSafePathArg(p: str) -> bool {
+    guard p.len > 0 else {
+        return false
+    }
+    for b in p {
+        if b == ByteNul || b < ByteSpace || b == ByteDel {
+            return false
+        }
+    }
+    return true
+}
+
+func hexNibble(v: u8) -> u8 {
+    if v < 10 {
+        return ByteZero + v
+    }
+    return ByteLowerA + (v - 10)
+}
+
+func writeAll(fd: i32, off: u64, data: []u8) -> !u64 uses /fs:rw {
+    var pos: usize
+    var cur = off
+    while pos < data.len {
+        let n = fs.pwrite(fd, cur, data[pos..data.len])?
+        guard n > 0 else {
+            fail ErrIo
+        }
+        pos += n
+        cur += n as u64
+    }
+    return cur
+}
+
+func writeZeros(fd: i32, off: u64, count: u64) -> !u64 uses /fs:rw {
+    var zeros: [512]u8
+    var rem = count
+    var cur = off
+    while rem > 0 {
+        var n: usize = zeros.len
+        if (n as u64) > rem {
+            n = rem as usize
+        }
+        cur = writeAll(fd, cur, zeros[0..n])?
+        rem -= n as u64
+    }
+    return cur
+}
+
+func ceil512(n: u64) -> u64 {
+    let rem = n & 511
+    if rem == 0 {
+        return n
+    }
+    return n + (512 - rem)
+}
+
+func gzipStoredSize(uncompressed: u64) -> u64 {
+    var blocks: u64 = 1
+    if uncompressed > 0 {
+        blocks = (uncompressed + (GzipMaxStored as u64) - 1) / (GzipMaxStored as u64)
+    }
+    return (GzipHdrSize as u64) + blocks * (GzipBlockHdrSize as u64) + uncompressed + (GzipTrailerSize as u64)
+}
+
+func writeLe16(dst: []mut u8, off: usize, v: u32) {
+    dst[off] = (v & 255) as u8
+    dst[off + 1] = ((v >> 8) & 255) as u8
+}
+
+func writeLe32(dst: []mut u8, off: usize, v: u32) {
+    dst[off] = (v & 255) as u8
+    dst[off + 1] = ((v >> 8) & 255) as u8
+    dst[off + 2] = ((v >> 16) & 255) as u8
+    dst[off + 3] = ((v >> 24) & 255) as u8
+}
+
+func copyBytes(dst: []mut u8, off: usize, src: []u8) {
+    for i in 0..src.len {
+        dst[off + i] = src[i]
+    }
+}
+
+func fillSpaces(dst: []mut u8, off: usize, len: usize) {
+    for i in 0..len {
+        dst[off + i] = ByteSpace
+    }
+}
+
+func formatOctal(dst: []mut u8, off: usize, width: usize, val: u64) -> !void {
+    guard width >= 2 else {
+        fail ErrInvalid
+    }
+    let digits = width - 1
+    var v = val
+    var i = digits
+    while i > 0 {
+        i -= 1
+        dst[off + i] = ByteZero + ((v & 7) as u8)
+        v >>= 3
+    }
+    guard v == 0 else {
+        fail ErrInvalid
+    }
+    dst[off + digits] = ByteNul
+}
+
+func formatDecLeft(dst: []mut u8, off: usize, width: usize, val: u64) -> !void {
+    fillSpaces(dst, off, width)
+    var tmp: [24]u8
+    var n: usize
+    var v = val
+    if v == 0 {
+        tmp[0] = ByteZero
+        n = 1
+    } else {
+        while v > 0 {
+            tmp[n] = ByteZero + ((v % 10) as u8)
+            v /= 10
+            n += 1
+        }
+    }
+    guard n <= width else {
+        fail ErrInvalid
+    }
+    for i in 0..n {
+        dst[off + i] = tmp[n - 1 - i]
+    }
+}
+
+// ── Streaming RFC 1952 gzip writer (RFC 1951 stored blocks) ──────────────────
+func gzBegin(gs: &mut GzipStream, fd: i32, off: u64, expectedUncompressed: u64) -> !void uses /fs:rw {
+    gs.fd = fd
+    gs.offset = off
+    gs.startOffset = off
+    gs.expectedBytes = gzipStoredSize(expectedUncompressed)
+    gs.crc = 0xffffffff
+    gs.totalIn = 0
+    gs.bufLen = 0
+    // RFC 1952 header: ID1, ID2, CM=DEFLATE(8), FLG=0, MTIME=0, XFL=0, OS=Unix(3).
+    var hdr: [10]u8 = [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03]
+    gs.offset = writeAll(gs.fd, gs.offset, hdr[..])?
+}
+
+func gzFlushBlock(gs: &mut GzipStream, isFinal: bool) -> !void uses /fs:rw {
+    var bh: [5]u8
+    if isFinal {
+        bh[0] = 1
+    } else {
+        bh[0] = 0
+    }
+    let n = gs.bufLen as u32
+    writeLe16(bh[..], 1, n)
+    writeLe16(bh[..], 3, n ^ 0xffff)
+    gs.offset = writeAll(gs.fd, gs.offset, bh[..])?
+    if gs.bufLen > 0 {
+        gs.offset = writeAll(gs.fd, gs.offset, gs.buf[0..gs.bufLen])?
+    }
+    gs.bufLen = 0
+}
+
+func gzWrite(gs: &mut GzipStream, data: []u8) -> !void uses /fs:rw {
+    var pos: usize
+    while pos < data.len {
+        if gs.bufLen == GzipMaxStored {
+            gzFlushBlock(gs, false)?
+        }
+        var take = GzipMaxStored - gs.bufLen
+        if take > data.len - pos {
+            take = data.len - pos
+        }
+        let slice = data[pos..pos + take]
+        for i in 0..take {
+            gs.buf[gs.bufLen + i] = slice[i]
+        }
+        gs.bufLen += take
+        gs.crc = crc32Update(gs.crc, slice)
+        gs.totalIn += take as u64
+        pos += take
+    }
+}
+
+func gzWriteZeros(gs: &mut GzipStream, count: u64) -> !void uses /fs:rw {
+    var zeros: [512]u8
+    var rem = count
+    while rem > 0 {
+        var n: usize = zeros.len
+        if (n as u64) > rem {
+            n = rem as usize
+        }
+        gzWrite(gs, zeros[0..n])?
+        rem -= n as u64
+    }
+}
+
+func gzFinish(gs: &mut GzipStream) -> !u64 uses /fs:rw {
+    gzFlushBlock(gs, true)?
+    var trailer: [8]u8
+    writeLe32(trailer[..], 0, gs.crc ^ 0xffffffff)
+    writeLe32(trailer[..], 4, (gs.totalIn & 0xffffffff) as u32)
+    gs.offset = writeAll(gs.fd, gs.offset, trailer[..])?
+    let written = gs.offset - gs.startOffset
+    guard written == gs.expectedBytes else {
+        fail ErrProto
+    }
+    return gs.offset
+}
+
+// ── POSIX ustar & GNU ar writers (Debian .deb format) ────────────────────────
+func writeTarHeader(gs: &mut GzipStream, name: str, mode: u32, size: u64, isDir: bool) -> !void uses /fs:rw {
+    let nameBytes = name.bytes()
+    guard nameBytes.len > 0 && nameBytes.len <= 100 else {
+        fail ErrInvalid
+    }
+    for b in nameBytes {
+        guard b != ByteNul else {
+            fail ErrInvalid
+        }
+    }
+    var hdr: [512]u8
+    copyBytes(hdr[..], 0, nameBytes)
+    formatOctal(hdr[..], 100, 8, mode as u64)?
+    formatOctal(hdr[..], 108, 8, 0)?
+    formatOctal(hdr[..], 116, 8, 0)?
+    formatOctal(hdr[..], 124, 12, size)?
+    formatOctal(hdr[..], 136, 12, 0)?
+    fillSpaces(hdr[..], 148, 8)
+    if isDir {
+        hdr[156] = ByteFive
+    } else {
+        hdr[156] = ByteZero
+    }
+    copyBytes(hdr[..], 257, b"ustar\x0000")
+    copyBytes(hdr[..], 265, b"root")
+    copyBytes(hdr[..], 297, b"root")
+    formatOctal(hdr[..], 329, 8, 0)?
+    formatOctal(hdr[..], 337, 8, 0)?
+    var sum: u64
+    for b in hdr {
+        sum += b as u64
+    }
+    formatOctal(hdr[..], 148, 7, sum)?
+    hdr[155] = ByteSpace
+    gzWrite(gs, hdr[..])?
+}
+
+func writeArHeader(fd: i32, off: u64, name: str, memberSize: u64) -> !u64 uses /fs:rw {
+    let nb = name.bytes()
+    guard nb.len > 0 && nb.len <= 16 else {
+        fail ErrInvalid
+    }
+    var hdr: [60]u8
+    fillSpaces(hdr[..], 0, 58)
+    copyBytes(hdr[..], 0, nb)
+    formatDecLeft(hdr[..], 16, 12, 0)?
+    formatDecLeft(hdr[..], 28, 6, 0)?
+    formatDecLeft(hdr[..], 34, 6, 0)?
+    copyBytes(hdr[..], 40, b"100644")
+    formatDecLeft(hdr[..], 48, 10, memberSize)?
+    hdr[58] = ByteBacktick
+    hdr[59] = ByteLF
+    return writeAll(fd, off, hdr[..])
+}
+
+func buildControlText(out: []mut u8, ver: str, arch: str, binSize: u64) -> ![]u8 {
+    let installedKiB = (binSize + 1023) / 1024
+    let rendered = format(out, "Package: kuda\nVersion: {ver}\nSection: devel\nPriority: optional\nArchitecture: {arch}\nMaintainer: M31 Labs <kuda@m31labs.dev>\nInstalled-Size: {installedKiB}\nHomepage: https://github.com/odvcencio/kuda\nDescription: Kuda native compiler, formatter, checker, and LSP server\n Kuda is a self-hosted, zero-dependency native systems programming language\n with static capability tracking, built-in verification, formatting, and an\n embedded LSP server.\n")
+    let text = rendered ?? ""
+    guard text.len > 0 else {
+        fail ErrNoSpace
+    }
+    return text.bytes()
+}
+
+func writeDeb(binPath: str, rawVer: str, arch: str, outDebPath: str) -> !u64 uses /fs:rw, /io/stderr:wo {
+    let ver = normalizeVersion(rawVer)?
+    guard isValidArch(arch) else {
+        eprintln("package_dist: unsupported deb architecture '{}'", arch)
+        fail ErrInvalid
+    }
+    guard isSafePathArg(binPath) && isSafePathArg(outDebPath) else {
+        fail ErrInvalid
+    }
+    guard stdfs.IsRegular(binPath) else {
+        eprintln("package_dist: binary is not a regular file: {}", binPath)
+        fail ErrInvalid
+    }
+    let inFd = fs.open_ro(binPath)?
+    defer fs.close(inFd)
+    let binSize = fs.fsize(inFd)?
+    guard binSize > 0 && binSize <= MaxBinBytes else {
+        eprintln("package_dist: invalid binary size {} for {}", binSize, binPath)
+        fail ErrInvalid
+    }
+    let control = buildControlText(controlBuf[..], ver, arch, binSize)?
+    let controlLen = control.len as u64
+    let controlPad = ceil512(controlLen) - controlLen
+    let controlTarSize = (TarBlock as u64) + controlLen + controlPad + (TarBlock as u64) * 2
+    let controlGzSize = gzipStoredSize(controlTarSize)
+    let dataPad = ceil512(binSize) - binSize
+    let dataTarSize = (TarBlock as u64) * 3 + binSize + dataPad + (TarBlock as u64) * 2
+    let dataGzSize = gzipStoredSize(dataTarSize)
+    fs.unlink(outDebPath)
+    let outFd = fs.open_new(outDebPath)?
+    defer fs.close(outFd)
+    errdefer fs.unlink(outDebPath)
+    var off: u64
+    off = writeAll(outFd, off, b"!<arch>\n")?
+    // 1. debian-binary
+    off = writeArHeader(outFd, off, "debian-binary", 4)?
+    off = writeAll(outFd, off, b"2.0\n")?
+    // 2. control.tar.gz
+    off = writeArHeader(outFd, off, "control.tar.gz", controlGzSize)?
+    gzBegin(&mut gzStream, outFd, off, controlTarSize)?
+    writeTarHeader(&mut gzStream, "control", ModeFilePlain, controlLen, false)?
+    gzWrite(&mut gzStream, control)?
+    gzWriteZeros(&mut gzStream, controlPad + (TarBlock as u64) * 2)?
+    off = gzFinish(&mut gzStream)?
+    if (controlGzSize & 1) != 0 {
+        off = writeAll(outFd, off, b"\n")?
+    }
+    // 3. data.tar.gz (usr/, usr/bin/, usr/bin/kuda mode 0755)
+    off = writeArHeader(outFd, off, "data.tar.gz", dataGzSize)?
+    gzBegin(&mut gzStream, outFd, off, dataTarSize)?
+    writeTarHeader(&mut gzStream, "usr/", ModeDirExec, 0, true)?
+    writeTarHeader(&mut gzStream, "usr/bin/", ModeDirExec, 0, true)?
+    writeTarHeader(&mut gzStream, "usr/bin/kuda", ModeFileExec, binSize, false)?
+    var readOff: u64
+    while readOff < binSize {
+        var want: usize = ioBuf.len
+        if (want as u64) > binSize - readOff {
+            want = (binSize - readOff) as usize
+        }
+        let n = fs.pread(inFd, readOff, ioBuf[0..want])?
+        guard n > 0 else {
+            fail ErrIo
+        }
+        gzWrite(&mut gzStream, ioBuf[0..n])?
+        readOff += n as u64
+    }
+    gzWriteZeros(&mut gzStream, dataPad + (TarBlock as u64) * 2)?
+    off = gzFinish(&mut gzStream)?
+    if (dataGzSize & 1) != 0 {
+        off = writeAll(outFd, off, b"\n")?
+    }
+    return off
+}
+
+// ── SHA256SUMS parsing & verification ────────────────────────────────────────
+func copyDigest(dst: []mut u8, src: []u8) -> !void {
+    guard src.len == 64 && dst.len >= 64 else {
+        fail ErrInvalid
+    }
+    for i in 0..64 {
+        dst[i] = src[i]
+    }
+}
+
+func parseSha256Sums(path: str, sums: &mut ReleaseChecksums) -> !void uses /fs:ro, /io/stderr:wo {
+    var raw: [65536]u8
+    let n = stdfs.ReadFileAll(path, raw[..])?
+    guard n > 0 && n <= MaxSumsBytes else {
+        eprintln("package_dist: empty or oversized SHA256SUMS: {}", path)
+        fail ErrInvalid
+    }
+    var st: usize
+    var i: usize
+    while i <= n {
+        if i == n || raw[i] == ByteLF {
+            var en = i
+            if en > st && raw[en - 1] == ByteCR {
+                en -= 1
+            }
+            if en > st {
+                let line = raw[st..en]
+                guard line.len >= 67 && isValidHex64(line[0..64]) else {
+                    eprintln("package_dist: malformed line in SHA256SUMS")
+                    fail ErrInvalid
+                }
+                guard line[64] == ByteSpace && (line[65] == ByteSpace || line[65] == ByteStar) else {
+                    eprintln("package_dist: invalid separator in SHA256SUMS")
+                    fail ErrInvalid
+                }
+                let digest = line[0..64]
+                let name = str.from_bytes(line[66..line.len])
+                if name == TarLinuxAmd64 {
+                    guard !sums.hasLinuxAmd64 else {
+                        fail ErrInvalid
+                    }
+                    copyDigest(sums.linuxAmd64[..], digest)?
+                    sums.hasLinuxAmd64 = true
+                } else if name == TarLinuxArm64 {
+                    guard !sums.hasLinuxArm64 else {
+                        fail ErrInvalid
+                    }
+                    copyDigest(sums.linuxArm64[..], digest)?
+                    sums.hasLinuxArm64 = true
+                } else if name == TarDarwinArm64 {
+                    guard !sums.hasDarwinArm64 else {
+                        fail ErrInvalid
+                    }
+                    copyDigest(sums.darwinArm64[..], digest)?
+                    sums.hasDarwinArm64 = true
+                } else if name == TarWindowsAmd64 {
+                    guard !sums.hasWindowsAmd64 else {
+                        fail ErrInvalid
+                    }
+                    copyDigest(sums.windowsAmd64[..], digest)?
+                    sums.hasWindowsAmd64 = true
+                }
+            }
+            st = i + 1
+        }
+        i += 1
+    }
+    guard sums.hasLinuxAmd64 && sums.hasLinuxArm64 && sums.hasDarwinArm64 && sums.hasWindowsAmd64 else {
+        eprintln("package_dist: SHA256SUMS missing one or more required release tarballs")
+        fail ErrInvalid
+    }
+}
+
+func sha256FileHex(path: str, outHex: []mut u8) -> !void uses /fs:ro {
+    guard outHex.len >= 64 else {
+        fail ErrInvalid
+    }
+    let fd = fs.open_ro(path)?
+    defer fs.close(fd)
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    var off: u64
+    while true {
+        let n = fs.pread(fd, off, ioBuf[..])?
+        if n == 0 {
+            break
+        }
+        crypto.Sha256Update(&mut st, ioBuf[0..n])
+        off += n as u64
+    }
+    var digest: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut digest)
+    for i in 0..32 {
+        outHex[i * 2] = hexNibble(digest.bytes[i] >> 4)
+        outHex[i * 2 + 1] = hexNibble(digest.bytes[i] & 15)
+    }
+}
+
+func verifyTarballSha256(path: str, expected: []u8) -> !void uses /fs:ro, /io/stderr:wo {
+    guard stdfs.IsRegular(path) else {
+        eprintln("package_dist: missing release tarball: {}", path)
+        fail ErrInvalid
+    }
+    var got: [64]u8
+    sha256FileHex(path, got[..])?
+    var diff: u8
+    for i in 0..64 {
+        diff |= got[i] ^ expected[i]
+    }
+    guard diff == 0 else {
+        eprintln("package_dist: SHA-256 mismatch for {}", path)
+        eprintln("  expected: {}", str.from_bytes(expected))
+        eprintln("  got:      {}", str.from_bytes(got[..]))
+        fail ErrProto
+    }
+}
+
+// ── Safe streaming .tar.gz binary extractor (std.flate + std.tar) ────────────
+func feedTarChunk(chunk: []u8, expectedEntry: str, outFd: i32, found: &mut bool, writing: &mut bool, expectedSize: &mut u64, written: &mut u64) -> !void uses /fs:rw, /io/stderr:wo {
+    var at: usize
+    while at < chunk.len {
+        let stepRes = tar.Next(&mut tarReader, chunk[at..chunk.len])
+        match stepRes {
+            Result.Ok(step) => {
+                if step.event == tar.Event.Entry {
+                    *writing = false
+                    let entryPath = str.from_bytes(tar.Path(&tarReader))
+                    if entryPath == expectedEntry {
+                        guard tarReader.kind == tar.Kind.File else {
+                            eprintln("package_dist: expected regular file for {}", expectedEntry)
+                            fail ErrProto
+                        }
+                        guard !*found else {
+                            eprintln("package_dist: duplicate tar entry for {}", expectedEntry)
+                            fail ErrProto
+                        }
+                        guard tarReader.size > 0 && tarReader.size <= MaxBinBytes else {
+                            eprintln("package_dist: invalid entry size {} for {}", tarReader.size, expectedEntry)
+                            fail ErrProto
+                        }
+                        * found = true
+                        * writing = true
+                        * expectedSize = tarReader.size
+                        * written = 0
+                    }
+                } else if step.event == tar.Event.Data {
+                    if *writing {
+                        guard step.used <= chunk.len - at else {
+                            fail ErrProto
+                        }
+                        guard *written + (step.used as u64) <= *expectedSize else {
+                            fail ErrProto
+                        }
+                        let _nextOff = writeAll(outFd, *written, chunk[at..at + step.used])?
+                        * written += step.used as u64
+                    }
+                }
+                guard step.used > 0 || step.event == tar.Event.More || step.event == tar.Event.End else {
+                    fail ErrProto
+                }
+                at += step.used
+            },
+            _ => {
+                eprintln("package_dist: tar error: {}", tar.Reason(stepRes))
+                fail ErrProto
+            },
+        }
+    }
+}
+
+func extractBinFromTarGz(tarGzPath: str, expectedEntry: str, outBinPath: str) -> !u64 uses /fs:rw, /io/stderr:wo {
+    let inFd = fs.open_ro(tarGzPath)?
+    defer fs.close(inFd)
+    fs.unlink(outBinPath)
+    let outFd = fs.open_new(outBinPath)?
+    defer fs.close(outFd)
+    errdefer fs.unlink(outBinPath)
+    flate.StartGzip(&mut gzReader)
+    tar.Start(&mut tarReader)
+    var off: u64
+    var totalInflated: u64
+    var found = false
+    var writing = false
+    var expectedSize: u64
+    var written: u64
+    while true {
+        let rd = fs.pread(inFd, off, ioBuf[..])?
+        off += rd as u64
+        let part = ioBuf[0..rd]
+        var at: usize
+        while true {
+            let usedRes = flate.Next(&mut gzReader, part[at..part.len])
+            match usedRes {
+                Result.Ok(used) => {
+                    at += used
+                },
+                _ => {
+                    eprintln("package_dist: gzip error in {}: {}", tarGzPath, flate.Reason(usedRes))
+                    fail ErrProto
+                },
+            }
+            let out = flate.Output(&gzReader)
+            if out.len > 0 {
+                guard totalInflated + (out.len as u64) <= MaxTarBytes else {
+                    eprintln("package_dist: decompressed archive exceeds {} byte cap", MaxTarBytes)
+                    fail ErrProto
+                }
+                totalInflated += out.len as u64
+                feedTarChunk(out, expectedEntry, outFd, &mut found, &mut writing, &mut expectedSize, &mut written)?
+            }
+            if out.len == 0 && at == part.len {
+                break
+            }
+        }
+        if rd == 0 {
+            break
+        }
+    }
+    match flate.Finish(&gzReader) {
+        Result.Ok(_) => {},
+        _ => {
+            eprintln("package_dist: truncated or corrupt gzip stream: {}", tarGzPath)
+            fail ErrProto
+        },
+    }
+    match tar.Finish(&tarReader) {
+        Result.Ok(_) => {},
+        _ => {
+            eprintln("package_dist: truncated or corrupt tar stream: {}", tarGzPath)
+            fail ErrProto
+        },
+    }
+    guard found && written == expectedSize else {
+        eprintln("package_dist: entry '{}' not found or incomplete in {}", expectedEntry, tarGzPath)
+        fail ErrProto
+    }
+    fs.chmod(outBinPath, ModeChmodExec)?
+    return written
+}
+
+// ── Manifest renderers (Homebrew & WinGet 1.6) ───────────────────────────────
+func writeFileSafe(path: str, data: []u8) -> !void uses /fs:rw {
+    fs.unlink(path)
+    let fd = fs.open_new(path)?
+    defer fs.close(fd)
+    errdefer fs.unlink(path)
+    let _end = writeAll(fd, 0, data)?
+}
+
+func renderHomebrewFormula(ver: str, sums: &ReleaseChecksums, outPath: str) -> !void uses /fs:rw {
+    sbReset(&mut textBuf)
+    sbPush(&mut textBuf, "class Kuda < Formula\n")?
+    sbPush(&mut textBuf, "  desc \"Pure-Kuda native systems programming language compiler, checker, formatter, and LSP server\"\n")?
+    sbPush(&mut textBuf, "  homepage \"https://github.com/odvcencio/kuda\"\n")?
+    sbPush(&mut textBuf, "  version \"")?
+    sbPush(&mut textBuf, ver)?
+    sbPush(&mut textBuf, "\"\n")?
+    sbPush(&mut textBuf, "  license \"MIT\"\n\n")?
+    sbPush(&mut textBuf, "  on_macos do\n    on_arm do\n      url \"")?
+    sbPush(&mut textBuf, RepoBaseUrl)?
+    sbPush(&mut textBuf, ver)?
+    sbPush(&mut textBuf, "/kuda-selfhost-darwin-arm64.tar.gz\"\n      sha256 \"")?
+    sbPushBytes(&mut textBuf, sums.darwinArm64[..])?
+    sbPush(&mut textBuf, "\"\n    end\n  end\n\n")?
+    sbPush(&mut textBuf, "  on_linux do\n    on_arm do\n      url \"")?
+    sbPush(&mut textBuf, RepoBaseUrl)?
+    sbPush(&mut textBuf, ver)?
+    sbPush(&mut textBuf, "/kuda-selfhost-linux-arm64.tar.gz\"\n      sha256 \"")?
+    sbPushBytes(&mut textBuf, sums.linuxArm64[..])?
+    sbPush(&mut textBuf, "\"\n    end\n\n    on_intel do\n      url \"")?
+    sbPush(&mut textBuf, RepoBaseUrl)?
+    sbPush(&mut textBuf, ver)?
+    sbPush(&mut textBuf, "/kuda-selfhost-linux-amd64.tar.gz\"\n      sha256 \"")?
+    sbPushBytes(&mut textBuf, sums.linuxAmd64[..])?
+    sbPush(&mut textBuf, "\"\n    end\n  end\n\n")?
+    sbPush(&mut textBuf, "  def install\n    bin.install \"bin/kuda\"\n  end\n\n")?
+    sbPush(&mut textBuf, "  test do\n    assert_match version.to_s, shell_output(\"#{bin}/kuda version\")\n  end\nend\n")?
+    writeFileSafe(outPath, textBuf.data[0..textBuf.len])?
+}
+
+func renderWingetManifests(ver: str, releaseDate: str, sums: &ReleaseChecksums, outDir: str) -> !void uses /fs:rw {
+    var pathBuf: [4096]u8
+    // 1. Version manifest
+    sbReset(&mut textBuf)
+    sbPush(&mut textBuf, "# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.6.0.schema.json\n")?
+    sbPush(&mut textBuf, "PackageIdentifier: M31Labs.Kuda\nPackageVersion: ")?
+    sbPush(&mut textBuf, ver)?
+    sbPush(&mut textBuf, "\nDefaultLocale: en-US\nManifestType: version\nManifestVersion: 1.6.0\n")?
+    let verPath = joinPath(pathBuf[..], outDir, "M31Labs.Kuda.yaml")?
+    writeFileSafe(verPath, textBuf.data[0..textBuf.len])?
+    // 2. Installer manifest
+    sbReset(&mut textBuf)
+    sbPush(&mut textBuf, "# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json\n")?
+    sbPush(&mut textBuf, "# DRAFT: WinGet 1.6 only extracts .zip archives natively, not .tar.gz.\n")?
+    sbPush(&mut textBuf, "# This manifest is not directly installable until kuda-selfhost-windows-amd64\n")?
+    sbPush(&mut textBuf, "# is published as a .zip containing kuda-selfhost-windows-amd64\\bin\\kuda.exe\n")?
+    sbPush(&mut textBuf, "# and InstallerUrl/InstallerSha256 are updated to that .zip asset.\n")?
+    sbPush(&mut textBuf, "PackageIdentifier: M31Labs.Kuda\nPackageVersion: ")?
+    sbPush(&mut textBuf, ver)?
+    sbPush(&mut textBuf, "\nInstallerType: zip\nNestedInstallerType: portable\nNestedInstallerFiles:\n")?
+    sbPush(&mut textBuf, "  - RelativeFilePath: kuda-selfhost-windows-amd64\\bin\\kuda.exe\n")?
+    sbPush(&mut textBuf, "    PortableCommandAlias: kuda\nUpgradeBehavior: install\n")?
+    if releaseDate.len > 0 {
+        sbPush(&mut textBuf, "ReleaseDate: ")?
+        sbPush(&mut textBuf, releaseDate)?
+        sbPush(&mut textBuf, "\n")?
+    }
+    sbPush(&mut textBuf, "Installers:\n  - Architecture: x64\n    InstallerUrl: ")?
+    sbPush(&mut textBuf, RepoBaseUrl)?
+    sbPush(&mut textBuf, ver)?
+    sbPush(&mut textBuf, "/kuda-selfhost-windows-amd64.tar.gz\n    InstallerSha256: ")?
+    sbPushUpperHex(&mut textBuf, sums.windowsAmd64[..])?
+    sbPush(&mut textBuf, "\nManifestType: installer\nManifestVersion: 1.6.0\n")?
+    let instPath = joinPath(pathBuf[..], outDir, "M31Labs.Kuda.installer.yaml")?
+    writeFileSafe(instPath, textBuf.data[0..textBuf.len])?
+    // 3. Default locale manifest
+    sbReset(&mut textBuf)
+    sbPush(&mut textBuf, "# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json\n")?
+    sbPush(&mut textBuf, "PackageIdentifier: M31Labs.Kuda\nPackageVersion: ")?
+    sbPush(&mut textBuf, ver)?
+    sbPush(&mut textBuf, "\nPackageLocale: en-US\nPublisher: M31 Labs\n")?
+    sbPush(&mut textBuf, "PublisherUrl: https://github.com/odvcencio/kuda\n")?
+    sbPush(&mut textBuf, "PublisherSupportUrl: https://github.com/odvcencio/kuda/issues\n")?
+    sbPush(&mut textBuf, "Author: Odvcencio\nPackageName: Kuda\n")?
+    sbPush(&mut textBuf, "PackageUrl: https://github.com/odvcencio/kuda\n")?
+    sbPush(&mut textBuf, "License: MIT\nLicenseUrl: https://github.com/odvcencio/kuda/blob/main/LICENSE\n")?
+    sbPush(&mut textBuf, "Copyright: Copyright (c) 2026 M31 Labs / Odvcencio\n")?
+    sbPush(&mut textBuf, "ShortDescription: Pure-Kuda native systems programming language compiler, checker, formatter, and LSP server.\n")?
+    sbPush(&mut textBuf, "Description: Kuda is a self-hosted, zero-dependency native systems programming language with static capability tracking, built-in verification, formatting, and an embedded LSP server.\n")?
+    sbPush(&mut textBuf, "Moniker: kuda\nTags:\n  - compiler\n  - kuda\n  - language\n  - lsp\n  - programming-language\n")?
+    sbPush(&mut textBuf, "ReleaseNotesUrl: https://github.com/odvcencio/kuda/releases/tag/v")?
+    sbPush(&mut textBuf, ver)?
+    sbPush(&mut textBuf, "\nManifestType: defaultLocale\nManifestVersion: 1.6.0\n")?
+    let locPath = joinPath(pathBuf[..], outDir, "M31Labs.Kuda.locale.en-US.yaml")?
+    writeFileSafe(locPath, textBuf.data[0..textBuf.len])?
+}
+
+// ── Pure-Kuda .deb structural verifier ───────────────────────────────────────
+func trimRightSpaces(s: []u8) -> str {
+    var en = s.len
+    while en > 0 && s[en - 1] == ByteSpace {
+        en -= 1
+    }
+    return str.from_bytes(s[0..en])
+}
+
+func parseDecField(s: []u8) -> !u64 {
+    var en = s.len
+    while en > 0 && s[en - 1] == ByteSpace {
+        en -= 1
+    }
+    guard en > 0 else {
+        fail ErrInvalid
+    }
+    var val: u64
+    for i in 0..en {
+        let b = s[i]
+        guard isDigit(b) else {
+            fail ErrInvalid
+        }
+        val = val * 10 + ((b - ByteZero) as u64)
+    }
+    return val
+}
+
+func inspectTarGzMember(fd: i32, startOff: u64, size: u64, wantControl: bool, wantBinSize: u64, ver: str, arch: str) -> !void uses /fs:ro, /io/stderr:wo {
+    flate.StartGzip(&mut gzReader)
+    tar.Start(&mut tarReader)
+    var rel: u64
+    var found = false
+    var inTarget = false
+    var entryBytes: u64
+    var ctrlLen: usize
+    while rel < size {
+        var want: usize = ioBuf.len
+        if (want as u64) > size - rel {
+            want = (size - rel) as usize
+        }
+        let rd = fs.pread(fd, startOff + rel, ioBuf[0..want])?
+        guard rd > 0 else {
+            fail ErrProto
+        }
+        rel += rd as u64
+        let part = ioBuf[0..rd]
+        var at: usize
+        while true {
+            let usedRes = flate.Next(&mut gzReader, part[at..part.len])
+            match usedRes {
+                Result.Ok(used) => {
+                    at += used
+                },
+                _ => {
+                    eprintln("package_dist: deb gzip verify error: {}", flate.Reason(usedRes))
+                    fail ErrProto
+                },
+            }
+            let out = flate.Output(&gzReader)
+            var tat: usize
+            while tat < out.len {
+                let stepRes = tar.Next(&mut tarReader, out[tat..out.len])
+                match stepRes {
+                    Result.Ok(step) => {
+                        if step.event == tar.Event.Entry {
+                            inTarget = false
+                            let p = str.from_bytes(tar.Path(&tarReader))
+                            if wantControl && p == "control" {
+                                guard tarReader.kind == tar.Kind.File && !tarReader.executable else {
+                                    fail ErrProto
+                                }
+                                found = true
+                                inTarget = true
+                                entryBytes = 0
+                                ctrlLen = 0
+                            } else if !wantControl && p == "usr/bin/kuda" {
+                                guard tarReader.kind == tar.Kind.File && tarReader.executable && tarReader.size == wantBinSize else {
+                                    eprintln("package_dist: invalid usr/bin/kuda metadata in data.tar.gz")
+                                    fail ErrProto
+                                }
+                                found = true
+                                inTarget = true
+                                entryBytes = 0
+                            }
+                        } else if step.event == tar.Event.Data && inTarget {
+                            entryBytes += step.used as u64
+                            if wantControl {
+                                guard step.used <= controlBuf.len - ctrlLen else {
+                                    fail ErrProto
+                                }
+                                copyBytes(controlBuf[..], ctrlLen, out[tat..tat + step.used])
+                                ctrlLen += step.used
+                            }
+                        }
+                        tat += step.used
+                    },
+                    _ => {
+                        eprintln("package_dist: deb tar verify error: {}", tar.Reason(stepRes))
+                        fail ErrProto
+                    },
+                }
+            }
+            if out.len == 0 && at == part.len {
+                break
+            }
+        }
+    }
+    match flate.Finish(&gzReader) {
+        Result.Ok(_) => {},
+        _ => {
+            fail ErrProto
+        },
+    }
+    match tar.Finish(&tarReader) {
+        Result.Ok(_) => {},
+        _ => {
+            fail ErrProto
+        },
+    }
+    guard found else {
+        fail ErrProto
+    }
+    if wantControl {
+        let ctrl = str.from_bytes(controlBuf[0..ctrlLen])
+        guard str.contains(ctrl, "Package: kuda\n") else {
+            fail ErrProto
+        }
+        var expectVerBuf: [128]u8
+        let expectVer = join3(expectVerBuf[..], "Version: ", ver, "\n")?
+        guard str.contains(ctrl, expectVer) else {
+            fail ErrProto
+        }
+        var expectArchBuf: [64]u8
+        let expectArch = join3(expectArchBuf[..], "Architecture: ", arch, "\n")?
+        guard str.contains(ctrl, expectArch) else {
+            fail ErrProto
+        }
+    } else {
+        guard entryBytes == wantBinSize else {
+            fail ErrProto
+        }
+    }
+}
+
+func verifyDebSelf(debPath: str, expectedBinSize: u64, ver: str, arch: str) -> !void uses /fs:ro, /io/stderr:wo {
+    let fd = fs.open_ro(debPath)?
+    defer fs.close(fd)
+    let totalSize = fs.fsize(fd)?
+    var magic: [8]u8
+    guard fs.pread(fd, 0, magic[..])? == 8 && magic[..] == b"!<arch>\n" else {
+        fail ErrProto
+    }
+    var off: u64 = 8
+    var hdr: [60]u8
+    for idx in 0..3 {
+        guard fs.pread(fd, off, hdr[..])? == 60 else {
+            fail ErrProto
+        }
+        guard hdr[58] == ByteBacktick && hdr[59] == ByteLF else {
+            fail ErrProto
+        }
+        let name = trimRightSpaces(hdr[0..16])
+        let size = parseDecField(hdr[48..58])?
+        let dataOff = off + 60
+        guard dataOff + size <= totalSize else {
+            fail ErrProto
+        }
+        if idx == 0 {
+            guard name == "debian-binary" && size == 4 else {
+                fail ErrProto
+            }
+            var db: [4]u8
+            guard fs.pread(fd, dataOff, db[..])? == 4 && db[..] == b"2.0\n" else {
+                fail ErrProto
+            }
+        } else if idx == 1 {
+            guard name == "control.tar.gz" else {
+                fail ErrProto
+            }
+            inspectTarGzMember(fd, dataOff, size, true, expectedBinSize, ver, arch)?
+        } else {
+            guard name == "data.tar.gz" else {
+                fail ErrProto
+            }
+            inspectTarGzMember(fd, dataOff, size, false, expectedBinSize, ver, arch)?
+        }
+        off = dataOff + size
+        if (size & 1) != 0 {
+            off += 1
+        }
+    }
+    guard off == totalSize else {
+        fail ErrProto
+    }
+}
+
+func runTool(args: []str, outLen: &mut usize) -> i32 uses /proc:exec {
+    let res = proc.run("/usr/bin/env", args, b"", toolOut[..], outLen, 60000)
+    if res.err != 0 {
+        return res.err
+    }
+    return res.val
+}
+
+func checkFileContains(path: str, needles: []str) -> !void uses /fs:ro, /io/stderr:wo {
+    var raw: [65536]u8
+    let n = stdfs.ReadFileAll(path, raw[..])?
+    let text = str.from_bytes(raw[0..n])
+    for needle in needles {
+        guard str.contains(text, needle) else {
+            eprintln("package_dist: {} missing expected substring: {}", path, needle)
+            fail ErrProto
+        }
+    }
+}
+
+func verifyNegativeInputs(binPath: str, tmpOut: str) -> !void uses /fs:rw, /io/stderr:wo {
+    var badPathBuf: [4096]u8
+    let badPath = joinPath(badPathBuf[..], tmpOut, "should-not-exist.deb")?
+    var badVersions: [5]str = ["../evil", "0.25.0-", "0.25.0_rc1", "0.25.0..1", "0.25.0~rc1"]
+    for bv in badVersions {
+        let r = writeDeb(binPath, bv, "amd64", badPath)
+        match r {
+            Result.Ok(_) => {
+                eprintln("package_dist: expected invalid version rejection for '{}'", bv)
+                fail ErrProto
+            },
+            _ => {},
+        }
+    }
+    let rArch = writeDeb(binPath, "0.25.0", "mips;rm", badPath)
+    match rArch {
+        Result.Ok(_) => {
+            eprintln("package_dist: expected invalid arch rejection")
+            fail ErrProto
+        },
+        _ => {},
+    }
+    guard !isValidDate("2027-02-29") && !isValidDate("2027-04-31") && !isValidDate("2027-13-01") else {
+        eprintln("package_dist: expected invalid date rejection")
+        fail ErrProto
+    }
+    guard isValidDate("2024-02-29") && isValidDate("2027-01-01") else {
+        eprintln("package_dist: expected valid date acceptance")
+        fail ErrProto
+    }
+    guard !fs.exists(badPath) else {
+        fail ErrProto
+    }
+}
+
+func verifyEditorsAndManifests() -> !void uses /fs:ro, /io/stderr:wo {
+    var vscodeNeedles: [6]str = ["\"version\": \"0.25.0\"", "\"kuda.lsp.command\"", "\"default\": \"kuda\"", "\"kuda.lsp.args\"", "\"lsp\"", "\".kd\""]
+    checkFileContains("editors/vscode/package.json", vscodeNeedles[..])?
+    var zedNeedles: [4]str = ["version = \"0.25.0\"", "command = \"kuda\"", "args = [\"lsp\"]", "Kuda Markup"]
+    checkFileContains("editors/zed/extension.toml", zedNeedles[..])?
+    var nvimNeedles: [3]str = ["cmd = { \"kuda\", \"lsp\" }", "filetypes = { \"kuda\", \"kdm\" }", "kd = \"kuda\""]
+    checkFileContains("editors/neovim/kuda.lua", nvimNeedles[..])?
+    var helixNeedles: [4]str = ["command = \"kuda\"", "args = [\"lsp\"]", "file-types = [\"kd\"]", "file-types = [\"kdm\"]"]
+    checkFileContains("editors/helix/languages.toml", helixNeedles[..])?
+    var debTmplNeedles: [3]str = ["Package: kuda", "{{VERSION}}", "{{ARCH}}"]
+    checkFileContains("packaging/debian/control.tmpl", debTmplNeedles[..])?
+    var dockerNeedles: [3]str = ["FROM scratch", "COPY bin/kuda /usr/bin/kuda", "ENTRYPOINT [\"/usr/bin/kuda\"]"]
+    checkFileContains("packaging/docker/Dockerfile.scratch", dockerNeedles[..])?
+    var brewNeedles: [4]str = ["version \"0.25.0\"", V0250ShaDarwinArm64, V0250ShaLinuxArm64, V0250ShaLinuxAmd64]
+    checkFileContains("packaging/homebrew/kuda.rb", brewNeedles[..])?
+    var winVerNeedles: [3]str = ["PackageIdentifier: M31Labs.Kuda", "PackageVersion: 0.25.0", "ManifestVersion: 1.6.0"]
+    checkFileContains("packaging/winget/M31Labs.Kuda.yaml", winVerNeedles[..])?
+    var winInstNeedles: [4]str = ["PackageVersion: 0.25.0", "ManifestVersion: 1.6.0", "kuda-selfhost-windows-amd64.tar.gz", "166F85E80BE3A38FF5CAC6319B14576C73782AFFF452D32BF458BEA02BF025A3"]
+    checkFileContains("packaging/winget/M31Labs.Kuda.installer.yaml", winInstNeedles[..])?
+    var winLocNeedles: [3]str = ["PackageVersion: 0.25.0", "ManifestVersion: 1.6.0", "License: MIT"]
+    checkFileContains("packaging/winget/M31Labs.Kuda.locale.en-US.yaml", winLocNeedles[..])?
+}
+
+func runVerify(binPath: str, tmpOut: str) -> !i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    guard isSafePathArg(binPath) && isSafePathArg(tmpOut) else {
+        eprintln("package_dist: invalid path argument")
+        return 2
+    }
+    fs.mkdir_all(tmpOut)?
+    let binSize = stdfs.FileSize(binPath)?
+    var debPathBuf: [4096]u8
+    let debPath = joinPath(debPathBuf[..], tmpOut, "kuda_0.25.0_amd64.deb")?
+    let debBytes = writeDeb(binPath, V0250Version, "amd64", debPath)?
+    println("built {} ({} bytes from {} byte binary)", debPath, debBytes, binSize)
+    verifyDebSelf(debPath, binSize, V0250Version, "amd64")?
+    println("PASS pure-Kuda ar/ustar/gzip self-check")
+    var outLen: usize
+    var infoArgs: [3]str = ["dpkg-deb", "--info", debPath]
+    let infoRc = runTool(infoArgs[..], &mut outLen)
+    guard infoRc == 0 else {
+        eprintln("package_dist: dpkg-deb --info failed (rc={})", infoRc)
+        eprintln("{}", str.from_bytes(toolOut[0..outLen]))
+        return 1
+    }
+    println("{}", str.from_bytes(toolOut[0..outLen]))
+    outLen = 0
+    var listArgs: [3]str = ["dpkg-deb", "--contents", debPath]
+    let listRc = runTool(listArgs[..], &mut outLen)
+    guard listRc == 0 else {
+        eprintln("package_dist: dpkg-deb --contents failed (rc={})", listRc)
+        eprintln("{}", str.from_bytes(toolOut[0..outLen]))
+        return 1
+    }
+    let contentsText = str.from_bytes(toolOut[0..outLen])
+    print("{}", contentsText)
+    guard str.contains(contentsText, "usr/bin/kuda") && str.contains(contentsText, "-rwxr-xr-x") else {
+        eprintln("package_dist: dpkg-deb --contents missing executable usr/bin/kuda")
+        return 1
+    }
+    verifyNegativeInputs(binPath, tmpOut)?
+    var manifestsBuf: [4096]u8
+    let manifestsDir = joinPath(manifestsBuf[..], tmpOut, "manifests")?
+    fs.mkdir_all(manifestsDir)?
+    var sums: ReleaseChecksums
+    copyDigest(sums.linuxAmd64[..], V0250ShaLinuxAmd64.bytes())?
+    copyDigest(sums.linuxArm64[..], V0250ShaLinuxArm64.bytes())?
+    copyDigest(sums.darwinArm64[..], V0250ShaDarwinArm64.bytes())?
+    copyDigest(sums.windowsAmd64[..], V0250ShaWindowsAmd64.bytes())?
+    var brewBuf: [4096]u8
+    let brewPath = joinPath(brewBuf[..], manifestsDir, "kuda.rb")?
+    renderHomebrewFormula(V0250Version, &sums, brewPath)?
+    renderWingetManifests(V0250Version, V0250ReleaseDate, &sums, manifestsDir)?
+    verifyEditorsAndManifests()?
+    println("PASS editor config metadata (vscode, zed, neovim, helix) and packaging manifests")
+    println("NOTE: Zed extension.toml is metadata-only (no language_server_command WASM binary).")
+    println("NOTE: WinGet 1.6 manifest is a draft referencing the .tar.gz release asset; a .zip asset is required before direct WinGet install.")
+    println("package_dist --verify: PASS")
+    return 0
+}
+
+func runPackage(rawVer: str, distDir: str, outDir: str, releaseDate: str) -> !i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let ver = normalizeVersion(rawVer)?
+    guard isSafePathArg(distDir) && isSafePathArg(outDir) else {
+        eprintln("package_dist: invalid directory argument")
+        return 2
+    }
+    if releaseDate.len > 0 {
+        guard isValidDate(releaseDate) else {
+            eprintln("package_dist: invalid --release-date (expected YYYY-MM-DD)")
+            return 2
+        }
+    }
+    var p1: [4096]u8
+    let sumsPath = joinPath(p1[..], distDir, "SHA256SUMS")?
+    var sums: ReleaseChecksums
+    parseSha256Sums(sumsPath, &mut sums)?
+    let amdTar = joinPath(p1[..], distDir, TarLinuxAmd64)?
+    verifyTarballSha256(amdTar, sums.linuxAmd64[..])?
+    var p2: [4096]u8
+    let armTar = joinPath(p2[..], distDir, TarLinuxArm64)?
+    verifyTarballSha256(armTar, sums.linuxArm64[..])?
+    var p3: [4096]u8
+    let macTar = joinPath(p3[..], distDir, TarDarwinArm64)?
+    verifyTarballSha256(macTar, sums.darwinArm64[..])?
+    var p4: [4096]u8
+    let winTar = joinPath(p4[..], distDir, TarWindowsAmd64)?
+    verifyTarballSha256(winTar, sums.windowsAmd64[..])?
+    fs.mkdir_all(outDir)?
+    var tmpBuf: [4096]u8
+    var debBuf: [4096]u8
+    // linux/amd64 .deb
+    let tmpAmd = joinPath(tmpBuf[..], outDir, ".kuda-bin-amd64.tmp")?
+    let _szAmd = extractBinFromTarGz(amdTar, EntryLinuxAmd64, tmpAmd)?
+    defer fs.unlink(tmpAmd)
+    let debAmdName = format(debBuf[..], "kuda_{ver}_amd64.deb") ?? ""
+    guard debAmdName.len > 0 else {
+        fail ErrNoSpace
+    }
+    var debPathAmdBuf: [4096]u8
+    let debAmdPath = joinPath(debPathAmdBuf[..], outDir, debAmdName)?
+    let amdDebBytes = writeDeb(tmpAmd, ver, "amd64", debAmdPath)?
+    println("wrote {} ({} bytes)", debAmdPath, amdDebBytes)
+    // linux/arm64 .deb
+    var tmpArmBuf: [4096]u8
+    let tmpArm = joinPath(tmpArmBuf[..], outDir, ".kuda-bin-arm64.tmp")?
+    let _szArm = extractBinFromTarGz(armTar, EntryLinuxArm64, tmpArm)?
+    defer fs.unlink(tmpArm)
+    var debArmNameBuf: [256]u8
+    let debArmName = format(debArmNameBuf[..], "kuda_{ver}_arm64.deb") ?? ""
+    guard debArmName.len > 0 else {
+        fail ErrNoSpace
+    }
+    var debPathArmBuf: [4096]u8
+    let debArmPath = joinPath(debPathArmBuf[..], outDir, debArmName)?
+    let armDebBytes = writeDeb(tmpArm, ver, "arm64", debArmPath)?
+    println("wrote {} ({} bytes)", debArmPath, armDebBytes)
+    // Rendered Homebrew & WinGet manifests
+    var brewBuf: [4096]u8
+    let brewPath = joinPath(brewBuf[..], outDir, "kuda.rb")?
+    renderHomebrewFormula(ver, &sums, brewPath)?
+    println("wrote {}", brewPath)
+    renderWingetManifests(ver, releaseDate, &sums, outDir)?
+    println("wrote WinGet 1.6 manifests in {}", outDir)
+    return 0
+}
+
+func usage() uses /io/stderr:wo {
+    eprintln("usage:")
+    eprintln("  kuda run scripts/package_dist.kd -- --version <ver> --dist <dir> --out <out-dir> [--release-date YYYY-MM-DD]")
+    eprintln("  kuda run scripts/package_dist.kd -- --verify <kuda-bin> <tmp-out>")
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let argc = os.argc()
+    if argc == 4 && os.argv(1) == "--verify" {
+        let res = runVerify(os.argv(2), os.argv(3))
+        match res {
+            Result.Ok(rc) => {
+                return rc
+            },
+            _ => {
+                eprintln("package_dist --verify failed")
+                return 1
+            },
+        }
+    }
+    var ver: str
+    var distDir: str
+    var outDir: str
+    var releaseDate: str
+    var i: usize = 1
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--version" && i + 1 < argc {
+            ver = os.argv(i + 1)
+            i += 2
+        } else if arg == "--dist" && i + 1 < argc {
+            distDir = os.argv(i + 1)
+            i += 2
+        } else if arg == "--out" && i + 1 < argc {
+            outDir = os.argv(i + 1)
+            i += 2
+        } else if arg == "--release-date" && i + 1 < argc {
+            releaseDate = os.argv(i + 1)
+            i += 2
+        } else {
+            usage()
+            return 2
+        }
+    }
+    if ver.len == 0 || distDir.len == 0 || outDir.len == 0 {
+        usage()
+        return 2
+    }
+    let res = runPackage(ver, distDir, outDir, releaseDate)
+    match res {
+        Result.Ok(rc) => {
+            return rc
+        },
+        _ => {
+            eprintln("package_dist failed")
+            return 1
+        },
+    }
+}
