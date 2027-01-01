@@ -225,7 +225,19 @@ g.clusters = browser.Await(scene.clusterMeshAsync(g, budget, "./cluster.mjs"))
 
 The worker gets a copy and transfers its result back. Set `budget.signal` to an `AbortSignal` to cancel a build. Keep the input arrays unchanged until the promise settles. Treat a completed hierarchy and its arrays as immutable while in use. The renderer keeps the whole hierarchy in CPU memory for later uploads. It does not fetch parts of the mesh from a server.
 
-Read `world.geometryPages` after `scene.show`, or `renderer.geometryPages` with `std.scene3d`. It reports the number of slots (`capacity`), resident pages, uploads including the root, evictions and completed feedback samples. `bytes` counts GPU vertex and index buffers, `sourceBytes` counts the original mesh arrays and `hostBytes` counts the extra hierarchy arrays. These figures exclude metadata and draw buffers. Compare them before choosing a cache size. A small mesh can cost more to page than to keep whole. If feedback fails, `failed` becomes true and rendering continues with the current pages.
+### Check the cache size
+
+Read `world.geometryPages` after `scene.show`, or `renderer.geometryPages` with `std.scene3d`. The report is present only if the scene has clustered meshes. Read it again after a resize.
+
+| Field | What it counts |
+| --- | --- |
+| `capacity`, `resident` | Slots reserved across all clustered meshes and slots currently filled |
+| `uploads`, `evictions` | Pages sent to the GPU, including each root, and pages replaced |
+| `samples` | Completed batches of GPU feedback |
+| `bytes` | Bytes reserved for GPU vertices and indices |
+| `sourceBytes`, `hostBytes` | Bytes in the original mesh arrays and in the extra hierarchy arrays, respectively |
+
+These byte counts exclude metadata and draw buffers. Compare `bytes` with `sourceBytes` before choosing a cache size. A small mesh can cost more to page than to keep whole. If feedback fails, `failed` becomes true and rendering continues with the current pages.
 
 ### Spend spare GPU time on geometry
 
@@ -239,7 +251,7 @@ Choose a target in milliseconds from 0.1 to 1,000. Leave room for the browser an
 
 The renderer measures groups of four GPU frames. It uses the third shortest time to ignore one isolated spike. Under light load it gradually shrinks the switching radius of meshes made by `scene.simplify`. A missed target restores the full radius. The controller waits for a cheaper view before retrying a costly increase in detail. For clustered meshes it scales the pixel threshold down to as little as one eighth of `errorPixels` when time permits. It never exceeds the radius you chose. Resolution, materials, lighting and shadows stay fixed. The low-level `std.scene3d` setting is `config.gpuBudgetMs`. Set `lod.stable: true` to include an authored alternate mesh in this policy.
 
-Read `world.timing` after showing the scene, or `renderer.timing` with `std.scene3d`. It reports `targetMs`, `available`, `samples`, `gpuMs` (initially `null`) and `radiusScale` (0 keeps the original, 1 permits the full switching radius). Read it again after a resize. The measurement covers the scene's GPU passes. It excludes CPU work and presentation. The renderer keeps drawing while a readback is pending, so some frames go unmeasured.
+Read `world.timing` after showing the scene, or `renderer.timing` with `std.scene3d`. It reports `targetMs`, `available`, `samples`, `gpuMs` (initially `null`) and `radiusScale`. For a two-level mesh, 0 keeps the original and 1 permits the full switching radius. For a clustered mesh, the multiplier on `errorPixels` is the larger of `radiusScale` and 0.125. Read it again after a resize. The measurement covers the scene's GPU passes. It excludes CPU work and presentation. The renderer keeps drawing while a readback is pending, so some frames go unmeasured.
 
 This setting is off by default. Kuda requests WebGPU's `timestamp-query` feature when available. If you supply a device, request that feature when creating it. Without it, `available` is false and meshes use their original switching radius.
 
@@ -1198,11 +1210,3 @@ The index of refraction `ior` ranges from 1 to 3 and defaults to 1.5. The two fa
 Use this model when the two faces are close together and locally parallel. It omits the lateral shift through a thick slab and the focusing effect of a solid lens.
 
 For explicit buffer ownership, per-instance rows or custom frame scheduling, use [the lower-level renderer](WEB_AND_GFX3D.md#draw-opaque-scene3d-meshes-with-gpu-culling) through `import std.scene3d`.
-
-## Test geometry and controls without a display
-
-With Node on the path, run the [browser-target checks](../examples/browser_scene/testdata/scene/scene_test.kd) from the Kuda source root. They exercise geometry and camera math without requesting a device.
-
-```sh
-kuda test --target=browser examples/browser_scene/testdata/scene
-```
