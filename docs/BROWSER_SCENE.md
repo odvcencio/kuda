@@ -256,16 +256,36 @@ To reduce CPU memory, set `reuseVertices: true` in the options for `scene.cluste
 
 Run [High Pass](../bench/scene3d/live/README.md#fly-over-high-pass) to compare a streamed two-million-triangle range with the resident mesh. The benchmark reports GPU geometry bytes, page transfers and frame times along the same three camera moves.
 
+### Load geometry before a camera cut
+
+If you know where the next shot starts, use `std.scene3d` to prepare that view while the current one still draws. Set `prefetchPages: 96` in the renderer configuration. This reserves up to 96 additional slots per clustered mesh. Choose an even count from 0 to 1,022. Each mesh caps its reserve at `pages - 1`. The default of 0 disables prefetching.
+
+```kuda
+// Once before the cut, while you keep rendering the current camera.
+camera.applyCamera(nextCamera, nextFrame)
+scene3d.prefetchGeometry(renderer, nextFrame)
+
+// At the cut, before drawing the first frame of the next shot.
+scene3d.activateGeometry(renderer)
+scene3d.resetHistory(renderer)
+```
+
+The renderer copies the view and projection matrices from the first 32 floats of the frame. It uses the current viewport and object transforms. The two views share a page until one replaces it. Only the current view draws. It gets first use of each mesh’s `perFrame` upload budget.
+
+Activation promotes the pages that have arrived without waiting for the GPU. If the reserve fills, the current shot can still refine and the next shot may need more uploads after the cut. Passing a new frame replaces the prediction. Call `scene3d.prefetchGeometry(renderer, null)` to cancel it.
+
 ### Check the cache size
 
 Read `world.geometryPages` after `scene.show`, or `renderer.geometryPages` with `std.scene3d`. The report is present only if the scene has clustered meshes. Read it again after a resize.
 
 | Field | What it counts |
 | --- | --- |
-| `capacity`, `resident` | Slots reserved across all clustered meshes and slots currently filled |
-| `uploads`, `evictions` | Pages sent to the GPU, including each root, and pages replaced |
+| `capacity`, `resident` | Slots in the current view across all clustered meshes and slots currently filled |
+| `uploads`, `evictions` | Pages sent to the GPU, including roots and prefetches, and pages replaced in the current view |
+| `prefetchPages`, `prefetchUploads` | Extra slots reserved across all clustered meshes and uploads for the next view, when enabled |
+| `cuts`, `prefetchRestarts` | Predictions activated and times a mesh restarted a prediction to free space for the current view |
 | `samples` | Completed batches of GPU feedback |
-| `bytes` | Bytes reserved for GPU vertices and indices, including any terrain overviews |
+| `bytes` | Bytes reserved for GPU vertices and indices, including terrain overviews and prefetch slots |
 | `overviewBytes` | Portion of `bytes` reserved for fixed terrain overviews |
 | `stagingBytes` | CPU bytes reserved for the largest page that reads from the source grid. All meshes in one renderer share this buffer. |
 | `uploadBytes` | Total vertex and index bytes sent to the GPU, including the overview, the root and any shared index patterns |
