@@ -1,0 +1,1068 @@
+pkg main
+
+// Parallel per-function MIR codegen (`--jobs=<N>`, `-j <N>`, `KUDA_JOBS=<N>`).
+//
+// Reuses `fn_cache.kd`'s relocatable `KDFN1` blob API (`fnBlobCapture`,
+// `fnBlobValidate`, `fnBlobApplyWithKey`) across forked Linux CoW worker
+// processes communicating through sparse anonymous `memfd_create` + `MAP_SHARED`
+// buffers (zero pipe deadlock, zero temp files on disk).
+//
+// Architecture:
+// Before `emitCalled(1)` begins, a single pre-compile wave partitions all
+// currently eligible functions in `1..nfunc` round-robin across `W` forked
+// Linux CoW workers. Each worker compiles its slice into relocatable `KDFN1`
+// blobs inside its private `memfd` mapping and exits immediately via `os.exit`.
+// After reaping every worker and strictly validating every stream (framing,
+// ownership, uniqueness, `KDFN1` bounds, non-overlap, checksum, key), the
+// parent runs the exact canonical `emitCalled(1)` traversal, splicing validated
+// blobs via `mirParTrySplice(f)` in exact serial order and falling back to
+// serial `function(f)` for any ineligible, uncached, side-table-mutating, or
+// failed candidate (and for any newly discovered generics with `f > waveEnd`).
+//
+// Determinism invariant:
+// Workers never mutate parent state or `.kfc` caches. Only functions actually
+// reached and spliced by the parent are committed to `image[]` or `.kfc`.
+const (
+    MirParMaxWorkers: usize = 16
+    MirParMinExplicitEligible: usize = 4
+    MirParMinAutoFuncs: usize = 64
+    MirParWorkerBufBytes: usize = 16777216
+    MirParStreamHdrBytes: usize = 8
+    MirParRecHdrBytes: usize = 9
+    MirParStatusOk: u8 = 1u8
+    MirParStatusFallback: u8 = 2u8
+    MirParNoWorker: u8 = 255u8
+    MirParSigKill: i32 = 9
+    MirParLitBufBytes: usize = 4194304
+    MirParCalledUndoCap: usize = 4096
+)
+
+var mirJobs: usize
+
+var mirJobsExplicit: bool
+
+var mirParWorkerMode: bool
+
+var mirParAllowAbsTok: bool
+
+var mirParActive: bool
+
+var mirParUseRealKey: bool
+
+var mirParActiveWorkers: usize
+
+var mirParActiveWaveId: u64
+
+var mirParMaps: [MirParMaxWorkers][]mut u8
+
+var mirParMapValid: [MirParMaxWorkers]bool
+
+var mirParDispatched: usize
+
+var mirParSpliced: usize
+
+var mirParFallbacks: usize
+
+var mirParWorkersUsed: usize
+
+var mirParWallNs: u64
+
+var mirParTiming: bool
+
+var mirParDiffOpt: bool
+
+var mirParWaveStamp: u32
+
+var mirParWaveSeq: u64
+
+var mirParStageSeq: u32
+
+// Per-wave candidate metadata (indexed by 0..candCount).
+var mirParCandFn: [FunctionSlots]usize
+
+var mirParCandDispatch: [FunctionSlots]u32
+
+var mirParCandWorker: [FunctionSlots]u8
+
+var mirParCandOff: [FunctionSlots]u32
+
+var mirParCandLen: [FunctionSlots]u32
+
+var mirParCandKey: [FunctionSlots * FnKeyLen]u8
+
+var mirParCandKeyValid: [FunctionSlots]bool
+
+var mirParCandCacheHit: [FunctionSlots]bool
+
+var mirParStartCalled: [FunctionSlots]bool
+
+var mirParDiscovered: [FunctionSlots]bool
+
+var mirParDiscoveredBad: [FunctionSlots]bool
+
+// O(1) lookup from function index f -> candidate index.
+var mirParFnToCand: [FunctionSlots]u32
+
+var mirParFnStamp: [FunctionSlots]u32
+
+// Per-worker validation staging (ensures corrupt tail rejects whole worker).
+var mirParStageCand: [FunctionSlots]u32
+
+var mirParStageOff: [FunctionSlots]u32
+
+var mirParStageLen: [FunctionSlots]u32
+
+var mirParStageStamp: [FunctionSlots]u32
+
+// Worker capture scratch state (used only inside forked child processes).
+var mirParOutReady: bool
+
+var mirParOutLen: usize
+
+var mirParOutBuf: [FnBlobMaxBytes]u8
+
+// Parent-owned storage for literals first interned from IPC blobs (outlives unmap).
+var mirParLitBuf: [MirParLitBufBytes]u8
+
+var mirParLitLen: usize
+
+// Worker-only undo journal for called[] false->true transitions between candidates.
+var mirParCalledUndo: [MirParCalledUndoCap]usize
+
+var mirParCalledUndoLen: usize
+
+var mirParCalledUndoOverflow: bool
+
+// --- CLI & env parsing ---
+func mirParParseJobs(raw: str) -> usize {
+    if raw.len == 0 {
+        return 0
+    }
+    var n: usize
+    for i in 0..raw.len {
+        let c = raw[i]
+        if c < ByteZero || c > ByteNine {
+            return 0
+        }
+        let d = (c - ByteZero) as usize
+        if n > 1000000 {
+            n = MirParMaxWorkers
+            continue
+        }
+        n = n * 10 + d
+    }
+    if n == 0 {
+        return 0
+    }
+    if n > MirParMaxWorkers {
+        return MirParMaxWorkers
+    }
+    return n
+}
+
+func mirParSetJobs(raw: str, flag: str) -> bool uses /io/stderr:wo {
+    let n = mirParParseJobs(raw)
+    if n == 0 {
+        eprintln("kuda: invalid {} value \"{}\" (expected positive integer)", flag, raw)
+        return false
+    }
+    mirJobs = n
+    mirJobsExplicit = true
+    return true
+}
+
+func mirParResolveEnv() -> bool uses /env:ro, /io/stderr:wo {
+    if mirJobsExplicit {
+        return true
+    }
+    let envVal = os.env("KUDA_JOBS")
+    if envVal == none {
+        return true
+    }
+    let val = envVal ?? ""
+    let n = mirParParseJobs(val)
+    if n == 0 {
+        eprintln("kuda: invalid KUDA_JOBS value \"{}\" (expected positive integer)", val)
+        return false
+    }
+    mirJobs = n
+    mirJobsExplicit = true
+    return true
+}
+
+func mirParNoteCalled(f: usize) {
+    if !mirParWorkerMode || mirParCalledUndoOverflow {
+        return
+    }
+    if mirParCalledUndoLen >= mirParCalledUndo.len {
+        mirParCalledUndoOverflow = true
+        return
+    }
+    mirParCalledUndo[mirParCalledUndoLen] = f
+    mirParCalledUndoLen += 1
+}
+
+func mirParInternCopy(data: []u8) -> usize {
+    let existing = internExisting(data)
+    if existing != 0 {
+        return existing
+    }
+    let start = mirParLitLen
+    for i in 0..data.len {
+        mirParLitBuf[start + i] = data[i]
+    }
+    mirParLitLen = start + data.len
+    return intern(mirParLitBuf[start..mirParLitLen])
+}
+
+func mirParResetStats() {
+    mirParCleanup()
+    mirParDispatched = 0
+    mirParSpliced = 0
+    mirParFallbacks = 0
+    mirParWorkersUsed = 0
+    mirParWallNs = 0u64
+    mirParWorkerMode = false
+    mirParLitLen = 0
+}
+
+func mirParCleanup() {
+    mirParActive = false
+    mirParUseRealKey = false
+    for w in 0..MirParMaxWorkers {
+        if mirParMapValid[w] {
+            mirParUnmap(mirParMaps[w])
+            mirParMapValid[w] = false
+        }
+    }
+    mirParActiveWorkers = 0
+}
+
+func mirParDisable() {
+    mirParCleanup()
+    mirParWorkerMode = false
+    mirParAllowAbsTok = false
+    mirParOutReady = false
+    mirParOutLen = 0
+}
+
+func mirParModeAllowed() -> bool {
+    if !mirOn || mirOff || wholeLibrary || factsOnly || dryBuild || dynamicELF {
+        return false
+    }
+    if arm64 || darwin || windows || ios {
+        return false
+    }
+    if os.arm64() || os.darwin() || os.windows() {
+        return false
+    }
+    if sealing || taping || pprofing || counting || testing || facting || mirParDiffOpt {
+        return false
+    }
+    if ctHasUserAttr || ctNoExpand || tracingProtocol != 0 || protocolCount != 0 {
+        return false
+    }
+    if asserting || realtimed {
+        return false
+    }
+    if mirNote || mirShow || mirVerified || mirPath != "" {
+        return false
+    }
+    if parentFrame || tapeFrames || thrifty || budgetsHeld {
+        return false
+    }
+    return true
+}
+
+func mirParCpuCount() -> usize uses /fs:ro {
+    var buf: [8192]u8
+    let fd = fs.open_ro("/proc/self/status") ?? -1
+    if fd < 0 {
+        return 1
+    }
+    defer fs.close(fd)
+    let n = fs.read_fd(fd, buf[..]) ?? 0
+    let text = buf[0..n].as_str()
+    let key = "Cpus_allowed:"
+    let at = str.index_of(text, key)
+    if at < 0 {
+        return 1
+    }
+    var i = (at as usize) + key.len
+    var count: usize
+    while i < n && buf[i] != ByteNewline {
+        let c = buf[i]
+        var x: u8
+        if c >= ByteZero && c <= ByteNine {
+            x = c - ByteZero
+        } else if c >= ByteLowerA && c <= 102u8 {
+            x = c - 87u8
+        } else if c >= ByteUpperA && c <= 70u8 {
+            x = c - 55u8
+        }
+        while x != 0u8 {
+            count += (x & 1u8) as usize
+            x >>= 1u8
+        }
+        i += 1
+    }
+    if count == 0 {
+        return 1
+    }
+    return count
+}
+
+func mirParChooseWorkers(eligibleCount: usize) -> usize uses /fs:ro {
+    if !mirParModeAllowed() {
+        return 1
+    }
+    if mirJobsExplicit {
+        if mirJobs <= 1 || eligibleCount < MirParMinExplicitEligible {
+            return 1
+        }
+        if mirJobs < eligibleCount {
+            return mirJobs
+        }
+        return eligibleCount
+    }
+    if nfunc < MirParMinAutoFuncs || eligibleCount < MirParMinExplicitEligible {
+        return 1
+    }
+    var w = mirParCpuCount()
+    if w > 4 {
+        w = 4
+    }
+    if w < 1 {
+        w = 1
+    }
+    if w > eligibleCount {
+        return eligibleCount
+    }
+    return w
+}
+
+func mirParFnEligible(f: usize) -> bool {
+    if f == 0 || f >= firstRoutine || f > nfunc {
+        return false
+    }
+    let d = funcs[f].decl
+    if d == 0 || decls[d].body == 0 || gradEntryOf(f) != 0 || closureOf[f] != 0 {
+        return false
+    }
+    if valued[f] || indirectCall[f] || dynamicStack[f] != 0 || constantTimeAt(d) != 0 {
+        return false
+    }
+    return mirRefuses(f) == ""
+}
+
+func mirParKeyFor(f: usize, waveId: u64, mut outKey: []mut u8) {
+    outKey[0] = 75u8 // 'K'
+    outKey[1] = 68u8 // 'D'
+    outKey[2] = 80u8 // 'P'
+    outKey[3] = 65u8 // 'A'
+    outKey[4] = 82u8 // 'R'
+    outKey[5] = 48u8 // '0'
+    outKey[6] = 49u8 // '1'
+    outKey[7] = 0u8
+    fnPutU64(outKey, 8, waveId)
+    fnPutU64(outKey, 16, f as u64)
+    fnPutU64(outKey, 24, nfunc as u64)
+}
+
+func mirParAcceptCaptured(f: usize, from: Mark) {
+    let blen = fnBlobCapture(f, from, fnCacheCurKey[..], mirParOutBuf[..])
+    if blen == 0 || blen > FnBlobMaxBytes {
+        return
+    }
+    mirParOutLen = blen
+    mirParOutReady = true
+}
+
+func mirParWriteRecord(mut dst: []mut u8, writePos: usize, f: usize, status: u8, blob: []u8) -> usize {
+    if writePos > dst.len || MirParRecHdrBytes > dst.len - writePos {
+        return writePos
+    }
+    if blob.len > dst.len - writePos - MirParRecHdrBytes {
+        if status == MirParStatusOk {
+            fnPutU32(dst, writePos, f as u32)
+            fnPutU8(dst, writePos + 4, MirParStatusFallback)
+            fnPutU32(dst, writePos + 5, 0u32)
+            return writePos + MirParRecHdrBytes
+        }
+        return writePos
+    }
+    fnPutU32(dst, writePos, f as u32)
+    fnPutU8(dst, writePos + 4, status)
+    fnPutU32(dst, writePos + 5, blob.len as u32)
+    for i in 0..blob.len {
+        dst[writePos + MirParRecHdrBytes + i] = blob[i]
+    }
+    return writePos + MirParRecHdrBytes + blob.len
+}
+
+func mirParRestoreAfterWorkerFn(f: usize, waveFrom: Mark, waveNfunc: usize, waveClosures: usize, waveCaptures: usize, waveScopedCalls: usize, waveRights: usize, savedFn: Routine, savedFact: Fact, savedReach: usize, savedWaits: usize, savedSF: usize, savedOF: usize, savedSM: usize, savedSS: usize, savedSE: usize, savedMirDone: bool, savedMirWhy: str, savedMirFallback: str, savedValued: bool, savedIndirect: bool, savedDynStack: usize, savedNeeded: []usize) -> bool {
+    let mutFatal = rightCount != waveRights || mirParCalledUndoOverflow
+    var u = mirParCalledUndoLen
+    while u > 0 {
+        u -= 1
+        let cf = mirParCalledUndo[u]
+        if cf < called.len {
+            called[cf] = false
+        }
+    }
+    mirParCalledUndoLen = 0
+    mirParCalledUndoOverflow = false
+    if nfunc > waveNfunc {
+        let oldNfunc = nfunc
+        trimInstances(waveNfunc)
+        forgetClosuresOf(waveNfunc)
+        for i in waveNfunc + 1..oldNfunc + 1 {
+            funcs[i] = Routine.{  }
+            called[i] = false
+            stackState[i] = 0
+            facts[i] = Fact.{  }
+            ownReach[i] = 0
+            waits[i] = 0
+            valued[i] = false
+            indirectCall[i] = false
+            closureOf[i] = 0
+            dynamicStack[i] = 0
+            for k in 0..RightWords {
+                needed[i * RightWords + k] = 0
+            }
+        }
+        nfunc = waveNfunc
+        nformal = funcs[waveNfunc].firstArg + funcs[waveNfunc].args
+        if fnNameIndexed > waveNfunc {
+            fnCacheEnsureSymbolIndex()
+        }
+    }
+    closureCount = waveClosures
+    captureCount = waveCaptures
+    scopedCallCount = waveScopedCalls
+    rewindState(waveFrom)
+    funcs[f] = savedFn
+    facts[f] = savedFact
+    ownReach[f] = savedReach
+    waits[f] = savedWaits
+    stackFrame[f] = savedSF
+    ownFrame[f] = savedOF
+    savedMask[f] = savedSM
+    stackStart[f] = savedSS
+    stackEnd[f] = savedSE
+    mirDone[f] = savedMirDone
+    mirWhy[f] = savedMirWhy
+    mirFallback[f] = savedMirFallback
+    valued[f] = savedValued
+    indirectCall[f] = savedIndirect
+    dynamicStack[f] = savedDynStack
+    for k in 0..RightWords {
+        needed[f * RightWords + k] = savedNeeded[k]
+    }
+    probed = false
+    suppressEmit = false
+    mirHalted = false
+    fnBlobCapturing = false
+    fnBlobDirty = false
+    fnCacheTrackCalled = false
+    fnCacheCurKeyValid = false
+    mirParOutReady = false
+    mirParOutLen = 0
+    return !mutFatal
+}
+
+func mirParWorkerRun(w: usize, W: usize, candCount: usize, waveId: u64, useRealKey: bool, mut outBuf: []mut u8) {
+    // Workers must never read/write `.kfc` cache files.
+    fnCacheActive = false
+    fnCacheLoaded = false
+    mirParWorkerMode = true
+    let waveFrom = markState()
+    let waveNfunc = nfunc
+    let waveClosures = closureCount
+    let waveCaptures = captureCount
+    let waveScopedCalls = scopedCallCount
+    let waveRights = rightCount
+    let waveBss = bss
+    var writePos = MirParStreamHdrBytes
+    for idx in 0..candCount {
+        if mirParCandCacheHit[idx] {
+            continue
+        }
+        let disp = mirParCandDispatch[idx] as usize
+        if disp % W != w {
+            continue
+        }
+        let f = mirParCandFn[idx]
+        if useRealKey {
+            if !mirParCandKeyValid[idx] {
+                writePos = mirParWriteRecord(outBuf, writePos, f, MirParStatusFallback, b"")
+                continue
+            }
+            let kbase = idx * FnKeyLen
+            for k in 0..FnKeyLen {
+                fnCacheCurKey[k] = mirParCandKey[kbase + k]
+            }
+        } else {
+            mirParKeyFor(f, waveId, fnCacheCurKey[..])
+        }
+        let savedFn = funcs[f]
+        let savedFact = facts[f]
+        let savedReach = ownReach[f]
+        let savedWaits = waits[f]
+        let savedSF = stackFrame[f]
+        let savedOF = ownFrame[f]
+        let savedSM = savedMask[f]
+        let savedSS = stackStart[f]
+        let savedSE = stackEnd[f]
+        let savedMirDone = mirDone[f]
+        let savedMirWhy = mirWhy[f]
+        let savedMirFallback = mirFallback[f]
+        let savedValued = valued[f]
+        let savedIndirect = indirectCall[f]
+        let savedDynStack = dynamicStack[f]
+        var savedNeeded: [RightWords]usize
+        for k in 0..RightWords {
+            savedNeeded[k] = needed[f * RightWords + k]
+        }
+        mirParCalledUndoLen = 0
+        mirParCalledUndoOverflow = false
+        fnCacheCurKeyValid = true
+        fnCacheSavedNfunc = waveNfunc
+        fnCacheSavedClosures = waveClosures
+        fnCacheSavedBss = waveBss
+        fnCacheSavedScopedCalls = waveScopedCalls
+        fnCacheSavedRights = waveRights
+        fnCacheTrackCalled = true
+        fnCacheCalledCount = 0
+        fnCacheCalledOverflow = false
+        mirParOutReady = false
+        mirParOutLen = 0
+        stubFn = f
+        resetPlan()
+        farJumps = false
+        tooFar = false
+        probed = false
+        mirStamp += 1
+        suppressEmit = true
+        emitFunction(f)
+        suppressEmit = false
+        var ok = false
+        if !probed {
+            ok = mirFunction(f, waveFrom) && mirParOutReady && mirParOutLen > 0
+        }
+        if ok && !mirParCalledUndoOverflow && outBuf.len > writePos && outBuf.len - writePos >= MirParRecHdrBytes && mirParOutLen <= outBuf.len - writePos - MirParRecHdrBytes {
+            writePos = mirParWriteRecord(outBuf, writePos, f, MirParStatusOk, mirParOutBuf[0..mirParOutLen])
+        } else {
+            writePos = mirParWriteRecord(outBuf, writePos, f, MirParStatusFallback, b"")
+        }
+        let canContinue = mirParRestoreAfterWorkerFn(f, waveFrom, waveNfunc, waveClosures, waveCaptures, waveScopedCalls, waveRights, savedFn, savedFact, savedReach, savedWaits, savedSF, savedOF, savedSM, savedSS, savedSE, savedMirDone, savedMirWhy, savedMirFallback, savedValued, savedIndirect, savedDynStack, savedNeeded[..])
+        if !canContinue {
+            break
+        }
+    }
+    fnPutU64(outBuf, 0, (writePos - MirParStreamHdrBytes) as u64)
+    mirParUnmap(outBuf)
+    os.exit(0)
+}
+
+func mirParValidateWorkerStream(w: usize, W: usize, waveId: u64, useRealKey: bool, data: []u8) {
+    if data.len < MirParStreamHdrBytes {
+        return
+    }
+    let payloadLen = fnGetU64(data, 0) as usize
+    if payloadLen > data.len - MirParStreamHdrBytes {
+        return
+    }
+    mirParStageSeq += 1u32
+    if mirParStageSeq == 0u32 {
+        for i in 0..FunctionSlots {
+            mirParStageStamp[i] = 0u32
+        }
+        mirParStageSeq = 1u32
+    }
+    let endAt = MirParStreamHdrBytes + payloadLen
+    var posAt = MirParStreamHdrBytes
+    var staged: usize
+    var expectedKey: [FnKeyLen]u8
+    while posAt < endAt {
+        if MirParRecHdrBytes > endAt - posAt {
+            return
+        }
+        let fnIdx = fnGetU32(data, posAt) as usize
+        let status = data[posAt + 4]
+        let blobLen = fnGetU32(data, posAt + 5) as usize
+        posAt += MirParRecHdrBytes
+        if blobLen > endAt - posAt {
+            return
+        }
+        if fnIdx == 0 || fnIdx >= FunctionSlots || mirParFnStamp[fnIdx] != mirParWaveStamp {
+            return
+        }
+        let candIdx = mirParFnToCand[fnIdx] as usize
+        if mirParCandCacheHit[candIdx] || ((mirParCandDispatch[candIdx] as usize) % W) != w {
+            return
+        }
+        if mirParCandWorker[candIdx] != MirParNoWorker || mirParStageStamp[candIdx] == mirParStageSeq {
+            return
+        }
+        mirParStageStamp[candIdx] = mirParStageSeq
+        if status == MirParStatusFallback {
+            if blobLen != 0 {
+                return
+            }
+        } else if status == MirParStatusOk {
+            if blobLen < FnBlobHdrLen || blobLen > FnBlobMaxBytes {
+                return
+            }
+            if useRealKey {
+                if !mirParCandKeyValid[candIdx] {
+                    return
+                }
+                let kbase = candIdx * FnKeyLen
+                for k in 0..FnKeyLen {
+                    expectedKey[k] = mirParCandKey[kbase + k]
+                }
+            } else {
+                mirParKeyFor(fnIdx, waveId, expectedKey[..])
+            }
+            mirParAllowAbsTok = true
+            let valid = fnBlobValidate(data[posAt..posAt + blobLen], expectedKey[..])
+            mirParAllowAbsTok = false
+            if !valid {
+                return
+            }
+            if staged >= mirParStageCand.len {
+                return
+            }
+            mirParStageCand[staged] = candIdx as u32
+            mirParStageOff[staged] = posAt as u32
+            mirParStageLen[staged] = blobLen as u32
+            staged += 1
+        } else {
+            return
+        }
+        posAt += blobLen
+    }
+    if posAt != endAt {
+        return
+    }
+    for s in 0..staged {
+        let candIdx = mirParStageCand[s] as usize
+        mirParCandWorker[candIdx] = w as u8
+        mirParCandOff[candIdx] = mirParStageOff[s]
+        mirParCandLen[candIdx] = mirParStageLen[s]
+    }
+}
+
+func mirParDiscover(startMark: Mark) -> bool {
+    let startNfunc = nfunc
+    let startScoped = scopedCallCount
+    let startRights = rightCount
+    let startClosures = closureCount
+    let startCaptures = captureCount
+    for i in 1..startNfunc + 1 {
+        mirParStartCalled[i] = called[i]
+        mirParDiscovered[i] = called[i]
+        mirParDiscoveredBad[i] = false
+    }
+    var prevNfunc = startNfunc
+    var sawGrad = false
+    var changed = true
+    while changed {
+        changed = false
+        var f: usize = 1
+        while f <= nfunc {
+            while prevNfunc < nfunc {
+                prevNfunc += 1
+                mirParStartCalled[prevNfunc] = false
+                mirParDiscovered[prevNfunc] = false
+                mirParDiscoveredBad[prevNfunc] = false
+            }
+            if called[f] && funcs[f].offset == 0 {
+                mirParDiscovered[f] = true
+                let d = funcs[f].decl
+                if gradEntryOf(f) != 0 {
+                    sawGrad = true
+                    break
+                }
+                if d != 0 && decls[d].body != 0 {
+                    stubFn = f
+                    resetPlan()
+                    farJumps = false
+                    tooFar = false
+                    probed = false
+                    mirStamp += 1
+                    suppressEmit = true
+                    emitFunction(f)
+                    if probed {
+                        probed = false
+                        resetPlan()
+                        rewindState(startMark)
+                        emitFunction(f)
+                    }
+                    suppressEmit = false
+                    if valued[f] || indirectCall[f] || dynamicStack[f] != 0 || closureOf[f] != 0 || constantTimeAt(d) != 0 {
+                        mirParDiscoveredBad[f] = true
+                    }
+                    rewindState(startMark)
+                }
+                funcs[f].offset = 1
+                changed = true
+            }
+            f += 1
+        }
+        if sawGrad {
+            break
+        }
+    }
+    while prevNfunc < nfunc {
+        prevNfunc += 1
+        mirParStartCalled[prevNfunc] = false
+        mirParDiscovered[prevNfunc] = called[prevNfunc]
+        mirParDiscoveredBad[prevNfunc] = false
+    }
+    let totalFuncs = nfunc
+    let sawClosure = closureCount != startClosures
+    rewindState(startMark)
+    forgetStubs(startMark.pc)
+    scopedCallCount = startScoped
+    // Fail closed to exact serial emission when closures or @grad routines are present,
+    // or when the rights table grew while .kfc caching is active.
+    // Roll back newly instantiated functions & closures completely so serial probing
+    // and gradient/math instantiation order match --jobs=1 bit-for-bit.
+    if sawClosure || sawGrad || (fnCacheActive && rightCount != startRights) {
+        if totalFuncs > startNfunc {
+            trimInstances(startNfunc)
+            forgetClosuresOf(startNfunc)
+        }
+        for f in 1..startNfunc + 1 {
+            funcs[f].offset = 0
+            called[f] = mirParStartCalled[f]
+            stackState[f] = 0
+            facts[f] = Fact.{  }
+            ownReach[f] = 0
+            waits[f] = 0
+            stackFrame[f] = 0
+            ownFrame[f] = 0
+            savedMask[f] = 0
+            stackStart[f] = 0
+            stackEnd[f] = 0
+            mirDone[f] = false
+            mirWhy[f] = ""
+            mirFallback[f] = ""
+            valued[f] = false
+            indirectCall[f] = false
+            dynamicStack[f] = 0
+            for k in 0..RightWords {
+                needed[f * RightWords + k] = 0
+            }
+        }
+        for f in startNfunc + 1..totalFuncs + 1 {
+            funcs[f] = Routine.{  }
+            called[f] = false
+            stackState[f] = 0
+            facts[f] = Fact.{  }
+            ownReach[f] = 0
+            waits[f] = 0
+            stackFrame[f] = 0
+            ownFrame[f] = 0
+            savedMask[f] = 0
+            stackStart[f] = 0
+            stackEnd[f] = 0
+            mirDone[f] = false
+            mirWhy[f] = ""
+            mirFallback[f] = ""
+            valued[f] = false
+            indirectCall[f] = false
+            closureOf[f] = 0
+            dynamicStack[f] = 0
+            for k in 0..RightWords {
+                needed[f * RightWords + k] = 0
+            }
+        }
+        for c in startClosures + 1..closureCount + 1 {
+            closures[c] = Closure.{  }
+        }
+        closureCount = startClosures
+        captureCount = startCaptures
+        nfunc = startNfunc
+        nformal = funcs[startNfunc].firstArg + funcs[startNfunc].args
+        probed = false
+        suppressEmit = false
+        mirHalted = false
+        return false
+    }
+    for f in 1..totalFuncs + 1 {
+        funcs[f].offset = 0
+        called[f] = mirParStartCalled[f]
+        stackState[f] = 0
+        facts[f] = Fact.{  }
+        ownReach[f] = 0
+        waits[f] = 0
+        stackFrame[f] = 0
+        ownFrame[f] = 0
+        savedMask[f] = 0
+        stackStart[f] = 0
+        stackEnd[f] = 0
+        mirDone[f] = false
+        mirWhy[f] = ""
+        mirFallback[f] = ""
+        valued[f] = false
+        indirectCall[f] = false
+        dynamicStack[f] = 0
+        for k in 0..RightWords {
+            needed[f * RightWords + k] = 0
+        }
+    }
+    probed = false
+    suppressEmit = false
+    mirHalted = false
+    return true
+}
+
+func mirParPrewarm() uses /fs:ro, /proc:exec, /proc/fork:ctl {
+    let waveEnd = nfunc
+    mirParWaveStamp += 1u32
+    if mirParWaveStamp == 0u32 {
+        for i in 0..FunctionSlots {
+            mirParFnStamp[i] = 0u32
+        }
+        mirParWaveStamp = 1u32
+    }
+    mirParWaveSeq += 1u64
+    let waveId = mirParWaveSeq
+    var candCount: usize
+    for f in 1..waveEnd + 1 {
+        if mirParDiscovered[f] && !mirParDiscoveredBad[f] && funcs[f].offset == 0 && mirParFnEligible(f) {
+            mirParCandFn[candCount] = f
+            mirParCandWorker[candCount] = MirParNoWorker
+            mirParCandOff[candCount] = 0u32
+            mirParCandLen[candCount] = 0u32
+            mirParCandKeyValid[candCount] = false
+            mirParCandCacheHit[candCount] = false
+            mirParFnToCand[f] = candCount as u32
+            mirParFnStamp[f] = mirParWaveStamp
+            candCount += 1
+        }
+    }
+    let useRealKey = fnCacheActive
+    var missCount = candCount
+    if useRealKey && candCount >= MirParMinExplicitEligible {
+        missCount = 0
+        var keyBuf: [FnKeyLen]u8
+        for idx in 0..candCount {
+            let f = mirParCandFn[idx]
+            if fnCacheComputeFuncKey(f, keyBuf[..]) {
+                mirParCandKeyValid[idx] = true
+                let kbase = idx * FnKeyLen
+                for k in 0..FnKeyLen {
+                    mirParCandKey[kbase + k] = keyBuf[k]
+                }
+                var hOff: usize
+                var hLen: usize
+                if fnCacheTryLookupRead(keyBuf[..], &mut hOff, &mut hLen) {
+                    mirParCandCacheHit[idx] = true
+                    continue
+                }
+            }
+            mirParCandDispatch[idx] = missCount as u32
+            missCount += 1
+        }
+    } else {
+        for idx in 0..candCount {
+            mirParCandDispatch[idx] = idx as u32
+        }
+    }
+    let W = mirParChooseWorkers(missCount)
+    if W < 2 {
+        return
+    }
+    // Allocate W sparse anonymous memfds + MAP_SHARED views.
+    var fds: [MirParMaxWorkers]i32
+    var allocOk = true
+    for w in 0..W {
+        fds[w] = -1
+        mirParMapValid[w] = false
+    }
+    for w in 0..W {
+        let fRes = mirParShmCreate(MirParWorkerBufBytes)
+        if fRes.err != 0 {
+            allocOk = false
+            break
+        }
+        fds[w] = fRes.val
+        let mRes = mirParMapShared(fds[w], MirParWorkerBufBytes)
+        if mRes.err != 0 {
+            mirParShmClose(fds[w])
+            fds[w] = -1
+            allocOk = false
+            break
+        }
+        mirParMaps[w] = mRes.val
+        mirParMapValid[w] = true
+    }
+    if !allocOk {
+        for w in 0..W {
+            if mirParMapValid[w] {
+                mirParUnmap(mirParMaps[w])
+                mirParMapValid[w] = false
+            }
+            if fds[w] >= 0 {
+                mirParShmClose(fds[w])
+                fds[w] = -1
+            }
+        }
+        return
+    }
+    // Keep symbol index synchronized; only update fnCacheBaseRightCount when !fnCacheActive.
+    if !fnCacheActive {
+        fnCacheEnsureSymbolIndex()
+    } else {
+        fnNameIndexed = 0
+        for i in 0..FnNameSlots {
+            fnNameHead[i] = 0u32
+        }
+        fnCacheSyncFuncIndex()
+    }
+    var pids: [MirParMaxWorkers]i32
+    var forked: usize
+    var forkOk = true
+    for w in 0..W {
+        let pRes = mirParFork()
+        if pRes.err != 0 {
+            forkOk = false
+            break
+        }
+        let pid = pRes.val
+        if pid == 0 {
+            for j in 0..W {
+                if fds[j] >= 0 {
+                    mirParShmClose(fds[j])
+                }
+                if j != w && mirParMapValid[j] {
+                    mirParUnmap(mirParMaps[j])
+                }
+            }
+            mirParWorkerRun(w, W, candCount, waveId, useRealKey, mirParMaps[w])
+        }
+        pids[w] = pid
+        forked += 1
+    }
+    // Parent no longer needs the memfds; MAP_SHARED views remain valid.
+    for w in 0..W {
+        if fds[w] >= 0 {
+            mirParShmClose(fds[w])
+            fds[w] = -1
+        }
+    }
+    if !forkOk {
+        for j in 0..forked {
+            let _k = proc.kill(pids[j], MirParSigKill)
+        }
+        for j in 0..forked {
+            let _w = proc.wait_async(pids[j] as u64)
+        }
+        mirParCleanup()
+        return
+    }
+    // Reap ALL W workers unconditionally so zero zombies can ever leak.
+    var workerOk: [MirParMaxWorkers]bool
+    for w in 0..W {
+        let st = proc.wait_async(pids[w] as u64)
+        if st.err == 0 && st.val == 0 {
+            workerOk[w] = true
+        }
+    }
+    mirParWorkersUsed = W
+    mirParActiveWorkers = W
+    mirParActiveWaveId = waveId
+    mirParUseRealKey = useRealKey
+    mirParDispatched = missCount
+    for w in 0..W {
+        if workerOk[w] {
+            mirParValidateWorkerStream(w, W, waveId, useRealKey, mirParMaps[w])
+        }
+    }
+    mirParActive = true
+}
+
+func mirParTrySplice(f: usize) -> bool {
+    if !mirParActive || f == 0 || f >= FunctionSlots || mirParFnStamp[f] != mirParWaveStamp {
+        return false
+    }
+    if f >= firstRoutine || gradEntryOf(f) != 0 || valued[f] || indirectCall[f] || closureOf[f] != 0 || dynamicStack[f] != 0 {
+        return false
+    }
+    let idx = mirParFnToCand[f] as usize
+    var expectedKey: [FnKeyLen]u8
+    if mirParUseRealKey && mirParCandCacheHit[idx] && mirParCandKeyValid[idx] {
+        let kbase = idx * FnKeyLen
+        for k in 0..FnKeyLen {
+            expectedKey[k] = mirParCandKey[kbase + k]
+        }
+        var hOff: usize
+        var hLen: usize
+        if fnCacheTryLookupRead(expectedKey[..], &mut hOff, &mut hLen) {
+            stubFn = f
+            if fnBlobApplyWithKey(f, fnCacheReadBuf[hOff..hOff + hLen], expectedKey[..]) {
+                fnCacheHits += 1
+                return true
+            }
+        }
+        return false
+    }
+    let w = mirParCandWorker[idx] as usize
+    if w < mirParActiveWorkers && mirParMapValid[w] {
+        let bOff = mirParCandOff[idx] as usize
+        let bLen = mirParCandLen[idx] as usize
+        if mirParUseRealKey {
+            let kbase = idx * FnKeyLen
+            for k in 0..FnKeyLen {
+                expectedKey[k] = mirParCandKey[kbase + k]
+            }
+        } else {
+            mirParKeyFor(f, mirParActiveWaveId, expectedKey[..])
+        }
+        stubFn = f
+        mirParAllowAbsTok = true
+        let applied = fnBlobApplyWithKey(f, mirParMaps[w][bOff..bOff + bLen], expectedKey[..])
+        mirParAllowAbsTok = false
+        if applied {
+            if mirParUseRealKey && mirParCandKeyValid[idx] {
+                fnCacheMisses += 1
+                let _stored = fnCacheStoreRawBlob(mirParMaps[w][bOff..bOff + bLen])
+            }
+            mirParSpliced += 1
+            return true
+        }
+    }
+    mirParFallbacks += 1
+    return false
+}
+
+func mirParEmitCalled(first: usize) uses /fs:ro, /proc:exec, /proc/fork:ctl, /clock:ro {
+    if !mirParModeAllowed() || (mirJobsExplicit && mirJobs <= 1) {
+        emitCalled(first)
+        return
+    }
+    var t0: u64
+    if mirParTiming {
+        t0 = clock.mono_ns()
+    }
+    let startMark = markState()
+    if mirParDiscover(startMark) {
+        mirParPrewarm()
+    }
+    emitCalled(first)
+    mirParCleanup()
+    if mirParTiming {
+        mirParWallNs += clock.mono_ns() - t0
+    }
+}
+
+func mirParReport() uses /io/stderr:wo {
+    if mirParDispatched == 0 {
+        return
+    }
+    eprintln("mir-parallel: workers={} dispatched={} spliced={} fallback={} wall={}ms", mirParWorkersUsed, mirParDispatched, mirParSpliced, mirParFallbacks, mirParWallNs / 1000000u64)
+}

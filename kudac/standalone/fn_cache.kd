@@ -46,6 +46,7 @@ const (
     // KDFN1 flags
     FnFlagMirDone: u32 = 1u32
     FnFlagArm64: u32 = 2u32
+    FnFlagAbsTok: u32 = 4u32
     // PC-relative branch fixup targets
     FnRelTrap: u8 = 0u8
     FnRelOverflowAt: u8 = 1u8
@@ -60,6 +61,7 @@ const (
     FnInstArm64Branch: u8 = 1u8
     FnTokOwnBody: u8 = 0u8
     FnTokNone: u8 = 2u8
+    FnTokAbsolute: u8 = 3u8
     FnFnvOffset: u64 = 14695981039346656037u64
     FnFnvPrime: u64 = 1099511628211u64
     FnMaxCodeLen: u32 = 16777216u32
@@ -381,6 +383,7 @@ func fnCacheDisable() {
     fnBlobDirty = true
     fnCacheCurKeyValid = false
     fnCacheTrackCalled = false
+    mirParWorkerMode = false
 }
 
 // --- Canonical naming (collision-checked, includes full ABI & error sets) ---
@@ -1108,6 +1111,41 @@ func fnCheckFaultTokenValid(tok: usize, kind: usize, ownBody: usize, ownMate: us
     return true
 }
 
+func fnCheckAbsFaultTokenValid(tok: usize, kind: usize) -> bool {
+    if tok == 0 || tok >= count {
+        return false
+    }
+    if kind == AssertFault {
+        if tok + 1 >= count {
+            return false
+        }
+        let open = tok + 1
+        return tokens[open].word == "(" && tokens[open].mate > open && tokens[open].mate < count
+    }
+    if kind >= TextFault {
+        if tok + 2 >= count {
+            return false
+        }
+        let w = tokens[tok].word
+        if w != "assert" && w != "expect" && w != "panic" {
+            return false
+        }
+        let tokUnit = tokens[tok].unit
+        var i = tok + 2
+        while i < count && tokens[i].unit == tokUnit {
+            if tokens[i].kind == 3 && (w != "assert" || mark(i - 1) == ",") {
+                return true
+            }
+            if tokens[i].mate > i && tokens[i].mate < count {
+                i = tokens[i].mate
+            }
+            i += 1
+        }
+        return false
+    }
+    return true
+}
+
 // Capture a relocatable KDFN1 blob for function f right after noteFunction()
 // and right before faults(). Returns encoded length, or 0 if ineligible.
 func fnBlobCapture(f: usize, from: Mark, keySha: []u8, mut out: []mut u8) -> usize {
@@ -1142,6 +1180,7 @@ func fnBlobCapture(f: usize, from: Mark, keySha: []u8, mut out: []mut u8) -> usi
         return 0
     }
     let ownMate = tokens[ownBody].mate
+    var usedAbsTok = false
     var at = FnBlobHdrLen
     // 0. needed[f] rights words (RightWords * 8 bytes)
     if at + RightWords * 8 > out.len {
@@ -1263,6 +1302,13 @@ func fnBlobCapture(f: usize, from: Mark, keySha: []u8, mut out: []mut u8) -> usi
                 return 0
             }
             relTok = (chk.token - ownBody) as u32
+        } else if mirParWorkerMode && chk.token < count {
+            // Same-process parallel IPC shares the immutable tokens[] table
+            // across CoW workers. Tagged with FnFlagAbsTok so `.kfc` never
+            // stores or accepts absolute token indices.
+            tokOwner = FnTokAbsolute
+            relTok = chk.token as u32
+            usedAbsTok = true
         } else {
             // Check originated in an expanded helper body; skip caching safely.
             return 0
@@ -1306,6 +1352,9 @@ func fnBlobCapture(f: usize, from: Mark, keySha: []u8, mut out: []mut u8) -> usi
     var flags = FnFlagMirDone
     if arm64 {
         flags |= FnFlagArm64
+    }
+    if usedAbsTok {
+        flags |= FnFlagAbsTok
     }
     fnPutU32(out, 68, flags)
     let fc = facts[f]
@@ -1359,7 +1408,10 @@ func fnBlobValidate(blob: []u8, expectedKey: []u8) -> bool {
     let nEdges = fnGetU32(blob, 64) as usize
     let flags = fnGetU32(blob, 68)
     let payloadLen = fnGetU64(blob, 280)
-    if (flags & FnFlagMirDone) == 0u32 || (flags & ~(FnFlagMirDone | FnFlagArm64)) != 0u32 {
+    if (flags & FnFlagMirDone) == 0u32 || (flags & ~(FnFlagMirDone | FnFlagArm64 | FnFlagAbsTok)) != 0u32 {
+        return false
+    }
+    if (flags & FnFlagAbsTok) != 0u32 && !mirParAllowAbsTok {
         return false
     }
     if ((flags & FnFlagArm64) != 0u32) != arm64 {
@@ -1457,11 +1509,17 @@ func fnBlobValidate(blob: []u8, expectedKey: []u8) -> bool {
         let rel = fnGetU32(blob, at) as usize
         let kind = blob[at + 4] as usize
         let owner = blob[at + 5]
-        if rel + 4 > codeLen || kind > PanicFault || (owner != FnTokOwnBody && owner != FnTokNone) {
+        if rel + 4 > codeLen || kind > PanicFault || (owner != FnTokOwnBody && owner != FnTokNone && !(owner == FnTokAbsolute && (flags & FnFlagAbsTok) != 0u32 && mirParAllowAbsTok)) {
             return false
         }
         if !arm64 && fnGetU32(blob, codeOff + rel) != 0u32 {
             return false
+        }
+        if owner == FnTokAbsolute {
+            let absTok = fnGetU32(blob, at + 6) as usize
+            if !fnCheckAbsFaultTokenValid(absTok, kind) {
+                return false
+            }
         }
         fnRelocStart[nRelocs] = rel as u32
         fnRelocEnd[nRelocs] = (rel + 4) as u32
@@ -1493,8 +1551,11 @@ func fnBlobValidate(blob: []u8, expectedKey: []u8) -> bool {
 // True zero-partial-mutation: preflight resolves only already-instantiated
 // functions (never calls instance()), checks all capacities including texts[],
 // and validates fault tokens & jump encoding before touching any compiler state.
-func fnBlobApply(f: usize, blob: []u8) -> bool {
-    if !fnBlobValidate(blob, fnCacheCurKey[..]) {
+func fnBlobApplyWithKey(f: usize, blob: []u8, expectedKey: []u8) -> bool {
+    if f == 0 || f >= firstRoutine || gradEntryOf(f) != 0 || valued[f] || indirectCall[f] || closureOf[f] != 0 || dynamicStack[f] != 0 {
+        return false
+    }
+    if !fnBlobValidate(blob, expectedKey) {
         return false
     }
     let codeLen = fnGetU32(blob, 40) as usize
@@ -1545,6 +1606,7 @@ func fnBlobApply(f: usize, blob: []u8) -> bool {
         fnApplyLinkFn[i] = callee
         at += 6 + nlen
     }
+    var ipcLitBytesNeeded: usize
     for i in 0..nTexts {
         fnApplyTextOff[i] = fnGetU32(blob, at)
         fnApplyTextDisp[i] = fnGetU32(blob, at + 4)
@@ -1553,7 +1615,14 @@ func fnBlobApply(f: usize, blob: []u8) -> bool {
             return false
         }
         let llen = fnGetU32(blob, at + 9) as usize
-        fnApplyTextLitOff[i] = (at + 13) as u32
+        let lo = at + 13
+        if mirParAllowAbsTok && internExisting(blob[lo..lo + llen]) == 0 {
+            if llen > mirParLitBuf.len - mirParLitLen || ipcLitBytesNeeded > mirParLitBuf.len - mirParLitLen - llen {
+                return false
+            }
+            ipcLitBytesNeeded += llen
+        }
+        fnApplyTextLitOff[i] = lo as u32
         fnApplyTextLitLen[i] = llen as u32
         at += 13 + llen
     }
@@ -1615,6 +1684,11 @@ func fnBlobApply(f: usize, blob: []u8) -> bool {
                 return false
             }
             fnApplyCheckTok[i] = 0
+        } else if owner == FnTokAbsolute {
+            if !mirParAllowAbsTok || !fnCheckAbsFaultTokenValid(relTok, ckind as usize) {
+                return false
+            }
+            fnApplyCheckTok[i] = relTok
         } else if relTok <= ownSpan {
             let tok = ownBody + relTok
             if !fnCheckFaultTokenValid(tok, ckind as usize, ownBody, ownMate) {
@@ -1666,11 +1740,17 @@ func fnBlobApply(f: usize, blob: []u8) -> bool {
         links += 1
     }
     stackEnd[f] = links
-    // Text/rodata refs (intern restores exact referenced[] order for writeTexts)
+    // Text/rodata refs (intern restores exact referenced[] order for writeTexts).
+    // For same-process IPC blobs, copy newly interned literals into parent-owned
+    // memory before worker mappings are unmapped.
     for i in 0..nTexts {
         let lo = fnApplyTextLitOff[i] as usize
         let llen = fnApplyTextLitLen[i] as usize
-        let tid = intern(blob[lo..lo + llen])
+        let tid = if mirParAllowAbsTok {
+            mirParInternCopy(blob[lo..lo + llen])
+        } else {
+            intern(blob[lo..lo + llen])
+        }
         referenced[references] = Reference.{ from: basePC + (fnApplyTextOff[i] as usize), text: tid, disp: fnApplyTextDisp[i] as usize }
         references += 1
     }
@@ -1729,6 +1809,10 @@ func fnBlobApply(f: usize, blob: []u8) -> bool {
     leavePC = 0
     currentFn = 0
     return true
+}
+
+func fnBlobApply(f: usize, blob: []u8) -> bool {
+    return fnBlobApplyWithKey(f, blob, fnCacheCurKey[..])
 }
 
 // --- Hash table helpers for .kfc index (load-factor capped at 0.5) ---
@@ -1956,6 +2040,10 @@ func fnCacheLoadProject() uses /fs:ro, /clock:ro {
             ok = false
             break
         }
+        if (fnGetU32(fnCacheReadBuf[..], posAt + 68) & FnFlagAbsTok) != 0u32 {
+            ok = false
+            break
+        }
         if !fnCacheIndexRead(posAt as u32, elen as u32) {
             ok = false
             break
@@ -1972,6 +2060,52 @@ func fnCacheLoadProject() uses /fs:ro, /clock:ro {
     fnCacheLoadNs = clock.mono_ns() - t0
 }
 
+func fnCacheEnsureSymbolIndex() {
+    fnNameIndexed = 0
+    for i in 0..FnNameSlots {
+        fnNameHead[i] = 0u32
+    }
+    fnCacheSyncFuncIndex()
+    fnCacheBaseRightCount = rightCount
+}
+
+func fnCacheTryLookupRead(key: []u8, outOff: &mut usize, outLen: &mut usize) -> bool {
+    if !fnCacheActive {
+        return false
+    }
+    let slot = fnCacheFindRead(key)
+    if slot >= FnCacheTableSlots {
+        return false
+    }
+    * outOff = fnCacheSlotOff[slot] as usize
+    * outLen = fnCacheSlotLen[slot] as usize
+    return true
+}
+
+func fnCacheStoreRawBlob(blob: []u8) -> bool {
+    if !fnCacheActive || fnCacheNewIndexFull {
+        return false
+    }
+    if blob.len < FnBlobHdrLen || blob.len > FnBlobMaxBytes || 4 + blob.len > fnCacheNewBuf.len - fnCacheNewLen {
+        return false
+    }
+    // Never persist same-process absolute-token blobs to `.kfc` disk cache.
+    if (fnGetU32(blob, 68) & FnFlagAbsTok) != 0u32 {
+        return false
+    }
+    let off = fnCacheNewLen
+    fnPutU32(fnCacheNewBuf[..], off, blob.len as u32)
+    for i in 0..blob.len {
+        fnCacheNewBuf[off + 4 + i] = blob[i]
+    }
+    if !fnCacheIndexNew((off + 4) as u32, blob.len as u32) {
+        return false
+    }
+    fnCacheNewLen += 4 + blob.len
+    fnCacheNewCount += 1u32
+    return true
+}
+
 // Pure in-memory initialization called from emitFunctions() before emitCalled(1).
 func fnCacheBegin() {
     fnCacheActive = false
@@ -1983,12 +2117,8 @@ func fnCacheBegin() {
     if !fnCacheLoaded || !mirOn || !fnCacheModeAllowed() {
         return
     }
-    for i in 0..FnNameSlots {
-        fnNameHead[i] = 0u32
-    }
-    fnCacheSyncFuncIndex()
+    fnCacheEnsureSymbolIndex()
     fnCacheBuildInlineIndex()
-    fnCacheBaseRightCount = rightCount
     if !fnCacheComputeLayoutHash() {
         return
     }
@@ -2038,7 +2168,7 @@ func fnCacheStartCapture(f: usize, from: Mark) {
     fnBlobPcRelCount = 0
     fnBlobFromPC = from.pc
     fnBlobCurFn = f
-    if !fnCacheActive || !fnCacheCurKeyValid || ctNoExpand || f == 0 {
+    if (!fnCacheActive && !mirParWorkerMode) || !fnCacheCurKeyValid || ctNoExpand || f == 0 {
         return
     }
     fnBlobCapturing = true
@@ -2075,11 +2205,44 @@ func fnCacheNotePcRel(at: usize, dest: usize, instKind: u8) {
     fnBlobPcRelCount += 1
 }
 
+func fnCacheSideTablesClean(f: usize, from: Mark) -> bool {
+    // Reject any function that mutated non-relocatable global side tables,
+    // rights allocation, scoped capability checks, or reachability via dead calls.
+    if bss != from.bss || bss != fnCacheSavedBss || assetsLink != from.assets || siteCount != from.sites || places != from.places || branchCount != from.branches || notes != from.notes || conversionCount != from.conversions || throughCount != from.throughs || nfunc != fnCacheSavedNfunc || closureCount != fnCacheSavedClosures || scopedCallCount != fnCacheSavedScopedCalls || rightCount != fnCacheSavedRights {
+        return false
+    }
+    if rightCount != fnCacheBaseRightCount {
+        for i in 0..RightWords {
+            if needed[f * RightWords + i] != 0 {
+                return false
+            }
+        }
+    }
+    if probed || valued[f] || indirectCall[f] || closureOf[f] != 0 || dynamicStack[f] != 0 || parentFrame {
+        return false
+    }
+    if !fnCacheCalledAllPresent(from.links, from.values) {
+        return false
+    }
+    return true
+}
+
 // Called right after noteFunction(f, ...) and right before faults() in mirFunction().
 func fnCacheCaptureBeforeFaults(f: usize, from: Mark) {
     let wasCapturing = fnBlobCapturing
     fnBlobCapturing = false
     fnCacheTrackCalled = false
+    if mirParWorkerMode {
+        if !wasCapturing || !fnCacheCurKeyValid || fnBlobDirty || f != fnBlobCurFn {
+            return
+        }
+        fnCacheCurKeyValid = false
+        if !fnCacheSideTablesClean(f, from) {
+            return
+        }
+        mirParAcceptCaptured(f, from)
+        return
+    }
     if !fnCacheActive || !wasCapturing || !fnCacheCurKeyValid || fnBlobDirty || f != fnBlobCurFn {
         return
     }
@@ -2087,38 +2250,14 @@ func fnCacheCaptureBeforeFaults(f: usize, from: Mark) {
     if fnCacheNewIndexFull {
         return
     }
-    // Reject any function that mutated non-relocatable global side tables,
-    // rights allocation, scoped capability checks, or reachability via dead calls.
-    if bss != from.bss || bss != fnCacheSavedBss || assetsLink != from.assets || siteCount != from.sites || places != from.places || branchCount != from.branches || notes != from.notes || conversionCount != from.conversions || throughCount != from.throughs || nfunc != fnCacheSavedNfunc || closureCount != fnCacheSavedClosures || scopedCallCount != fnCacheSavedScopedCalls || rightCount != fnCacheSavedRights {
-        return
-    }
-    if rightCount != fnCacheBaseRightCount {
-        for i in 0..RightWords {
-            if needed[f * RightWords + i] != 0 {
-                return
-            }
-        }
-    }
-    if probed || valued[f] || indirectCall[f] || closureOf[f] != 0 || dynamicStack[f] != 0 || parentFrame {
-        return
-    }
-    if !fnCacheCalledAllPresent(from.links, from.values) {
+    if !fnCacheSideTablesClean(f, from) {
         return
     }
     let blen = fnBlobCapture(f, from, fnCacheCurKey[..], fnCacheTmpBlob[..])
     if blen == 0 || blen > FnBlobMaxBytes || 4 + blen > fnCacheNewBuf.len - fnCacheNewLen {
         return
     }
-    let off = fnCacheNewLen
-    fnPutU32(fnCacheNewBuf[..], off, blen as u32)
-    for i in 0..blen {
-        fnCacheNewBuf[off + 4 + i] = fnCacheTmpBlob[i]
-    }
-    if !fnCacheIndexNew((off + 4) as u32, blen as u32) {
-        return
-    }
-    fnCacheNewLen += 4 + blen
-    fnCacheNewCount += 1u32
+    fnCacheStoreRawBlob(fnCacheTmpBlob[0..blen])
 }
 
 // Compute exact deduplicated byte size (old unique non-overridden + new unique).
@@ -2144,6 +2283,9 @@ func fnCacheKeptOldBytes() -> usize {
             continue
         }
         let off = fnCacheSlotOff[i] as usize
+        if off + FnBlobHdrLen > fnCacheReadLen || (fnGetU32(fnCacheReadBuf[..], off + 68) & FnFlagAbsTok) != 0u32 {
+            continue
+        }
         if fnCacheFindNew(fnCacheReadBuf[off + 8..off + 40]) >= FnCacheNewTableSlots {
             total += 4 + (l as usize)
         }
@@ -2197,7 +2339,7 @@ func fnCacheFinish() uses /fs:rw, /clock:ro {
                 continue
             }
             let off = fnCacheSlotOff[i] as usize
-            if off < 4 || off + (l as usize) > fnCacheReadLen {
+            if off < 4 || off + (l as usize) > fnCacheReadLen || (fnGetU32(fnCacheReadBuf[..], off + 68) & FnFlagAbsTok) != 0u32 {
                 continue
             }
             if fnCacheFindNew(fnCacheReadBuf[off + 8..off + 40]) < FnCacheNewTableSlots {
