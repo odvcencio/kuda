@@ -182,6 +182,63 @@ The second argument is a radius in pixels from 1 to 32768. The camera uses the s
 
 `scene.simplify` runs on the CPU. It contracts short edges while preserving open boundaries and the two sides of split UV and normal seams. It returns `null` if it can't cut at least 10% of the triangles. Both meshes use memory, so start with dense objects repeated across the scene. Check the change in motion, especially on small glossy objects and fine patterns. Leave `g.lod` unset to keep the original at every distance.
 
+### Stream a large mesh into a fixed GPU cache
+
+For a landscape or a scan that fills the view, give each region its own level of detail. Set this once on the shared geometry before calling `scene.show`.
+
+```kuda
+let g = terrain.geometry
+let budget = browser.Object.{ triangles: 1024, pages: 31, perFrame: 2, errorPixels: 4 }
+g.clusters = scene.clusterMesh(g, budget)
+```
+
+The builder groups nearby triangles and simplifies pairs of regions. It preserves open edges and split UV and normal seams so a coarse region can meet a finer one. It returns `null` for a mesh that already fits in one leaf or cannot be reduced enough. In that case the renderer uses the original mesh. Choose either `clusters` or `lod` per mesh. Instances can move and rotate. Meshes with streaming vertex updates (`motionExtent`) need the regular path.
+
+The GPU always has a coarse version of the whole object. On each draw it tests each instance’s regions against the camera frustum and requests more detail where projected error is largest. It draws the parent until both children arrive. This keeps the surface covered on a camera cut. A full cache can leave some visible regions above the requested error. Shadows, probes and planar reflections use the stable root. Offline tracing uses the original vertices.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `triangles` | 1024 | Maximum triangles per leaf, from 64 to 16384. A parent may need more triangles to preserve its border. |
+| `pages` | 31 | Odd number from 3 to 1023, including the pinned root. The renderer reserves at most one slot per tree node. |
+| `perFrame` | 2 | Maximum sibling pairs uploaded per mesh per frame, from 1 to 32. |
+| `errorPixels` | 4 | Projected vertex travel that triggers refinement, from 0.01 to 32768 pixels. Smaller values request finer detail. |
+
+For larger inputs, move the build to a dedicated worker. Save this entry point as `cluster.kd` and compile it with `kuda build --target=browser cluster.kd cluster.mjs`.
+
+```kuda
+pkg main
+
+import (
+    std.scene
+)
+
+func main() {
+    scene.clusterWorker()
+}
+```
+
+Serve the module from the same origin as the page. Replace the synchronous call in an async browser function with this one.
+
+```kuda
+g.clusters = browser.Await(scene.clusterMeshAsync(g, budget, "./cluster.mjs"))
+```
+
+The worker gets a copy and transfers its result back. Set `budget.signal` to an `AbortSignal` to cancel a build. Keep the input arrays unchanged until the promise settles. Treat a completed hierarchy and its arrays as immutable while in use. The renderer keeps the whole hierarchy in CPU memory for later uploads. It does not fetch parts of the mesh from a server.
+
+### Check the cache size
+
+Read `world.geometryPages` after `scene.show`, or `renderer.geometryPages` with `std.scene3d`. The report is present only if the scene has clustered meshes. Read it again after a resize.
+
+| Field | What it counts |
+| --- | --- |
+| `capacity`, `resident` | Slots reserved across all clustered meshes and slots currently filled |
+| `uploads`, `evictions` | Pages sent to the GPU, including each root, and pages replaced |
+| `samples` | Completed batches of GPU feedback |
+| `bytes` | Bytes reserved for GPU vertices and indices |
+| `sourceBytes`, `hostBytes` | Bytes in the original mesh arrays and in the extra hierarchy arrays, respectively |
+
+These byte counts exclude metadata and draw buffers. Compare `bytes` with `sourceBytes` before choosing a cache size. A small mesh can cost more to page than to keep whole. If feedback fails, `failed` becomes true and rendering continues with the current pages.
+
 ### Spend spare GPU time on geometry
 
 Set a GPU time target before `scene.show` to keep more detail in lighter views.
@@ -192,9 +249,9 @@ let world = scene.create(browser.Object.{ gpuBudgetMs: 6.5 })
 
 Choose a target in milliseconds from 0.1 to 1,000. Leave room for the browser and other work. For instance, 120 Hz gives the whole frame 8.33 ms. A GPU target of 6.5 ms reserves some of that time. The renderer keeps submitting frames at the application's pace.
 
-The renderer measures groups of four GPU frames. It uses the third shortest time to ignore one isolated spike. Under light load it gradually shrinks the switching radius of meshes made by `scene.simplify`. A missed target restores the full radius. The controller waits for a cheaper view before retrying a costly increase in detail. It never exceeds the radius you chose. Resolution, materials, lighting and shadows stay fixed. The low-level `std.scene3d` setting is `config.gpuBudgetMs`. Set `lod.stable: true` to include an authored alternate mesh in this policy.
+The renderer measures groups of four GPU frames. It uses the third shortest time to ignore one isolated spike. Under light load it gradually shrinks the switching radius of meshes made by `scene.simplify`. A missed target restores the full radius. The controller waits for a cheaper view before retrying a costly increase in detail. For clustered meshes it scales the pixel threshold down to as little as one eighth of `errorPixels` when time permits. It never exceeds the radius you chose. Resolution, materials, lighting and shadows stay fixed. The low-level `std.scene3d` setting is `config.gpuBudgetMs`. Set `lod.stable: true` to include an authored alternate mesh in this policy.
 
-Read `world.timing` after showing the scene, or `renderer.timing` with `std.scene3d`. It reports `targetMs`, `available`, `samples`, `gpuMs` (initially `null`) and `radiusScale` (0 keeps the original, 1 permits the full switching radius). Read it again after a resize. The measurement covers the scene's GPU passes. It excludes CPU work and presentation. The renderer keeps drawing while a readback is pending, so some frames go unmeasured.
+Read `world.timing` after showing the scene, or `renderer.timing` with `std.scene3d`. It reports `targetMs`, `available`, `samples`, `gpuMs` (initially `null`) and `radiusScale`. For a two-level mesh, 0 keeps the original and 1 permits the full switching radius. For a clustered mesh, the multiplier on `errorPixels` is the larger of `radiusScale` and 0.125. Read it again after a resize. The measurement covers the scene's GPU passes. It excludes CPU work and presentation. The renderer keeps drawing while a readback is pending, so some frames go unmeasured.
 
 This setting is off by default. Kuda requests WebGPU's `timestamp-query` feature when available. If you supply a device, request that feature when creating it. Without it, `available` is false and meshes use their original switching radius.
 

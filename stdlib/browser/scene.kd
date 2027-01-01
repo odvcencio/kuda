@@ -271,16 +271,34 @@ func ringTable(w: browser.Value) {
 // Keep the shared edge's two opposite vertices and no other common
 // neighbors. Otherwise an edge collapse can pinch the surface together.
 func commonLink(w: browser.Value, i: f64, j: f64) -> bool {
-    var shared = 0
+    let ix = w.faces
+    var first = -1
+    var second = -1
     var corner = w.head[j]
+    var count = 0
     while corner >= 0 {
-        let b = w.faces[corner - corner % 3 + (corner + 1) % 3]
-        if w.stamp[b] == i + 1 {
-            shared += 1
+        let p = corner - corner % 3
+        // A target may sit on the fixed boundary of a cluster. Check both
+        // neighbors since the last boundary edge has no outgoing half.
+        for k in 1..3 {
+            let b = ix[p + (corner + k) % 3]
+            if w.stamp[b] == i + 1 && b != first && b != second {
+                if first < 0 {
+                    first = b
+                } else if second < 0 {
+                    second = b
+                } else {
+                    return false
+                }
+            }
         }
         corner = w.next[corner]
+        count += 1
+        if count > 32 {
+            return false
+        }
     }
-    return shared == 2
+    return second >= 0
 }
 
 // Test the triangles that survive when vertex i moves to j. Narrow
@@ -361,6 +379,9 @@ func contractEdge(w: browser.Value, i: f64) -> bool {
         cursor = w.next[cursor]
     }
     let left = w.limit - w.travel[i]
+    if left <= 0 {
+        return false
+    }
     let cost = left * left
     var best = 2 * cost
     var picked = 0
@@ -369,7 +390,9 @@ func contractEdge(w: browser.Value, i: f64) -> bool {
     while cursor >= 0 {
         let j = ix[cursor - cursor % 3 + (cursor + 1) % 3]
         cursor = w.next[cursor]
-        if w.open[j] != 0 {
+        // Only interior vertices move. A page may contract onto its
+        // fixed border, never along it or across to the next cluster.
+        if w.goal == 0 && w.open[j] != 0 {
             continue
         }
         let p = 8 * j
@@ -414,7 +437,7 @@ func contractRound(w: browser.Value) -> f64 {
     var cuts = 0
     for i in 0..w.n {
         w.target[i] = i
-        if w.open[i] == 0 && w.used[i] == 0 && contractEdge(w, i) {
+        if w.count - 6 * cuts > w.goal && w.open[i] == 0 && w.used[i] == 0 && contractEdge(w, i) {
             cuts += 1
         }
     }
@@ -435,6 +458,41 @@ func contractRound(w: browser.Value) -> f64 {
         w.count = n
     }
     return cuts
+}
+
+func contract(v: browser.Value, ix: browser.Value, limit: f64, goal: f64) -> browser.Value {
+    let env = browser.Global()
+    let n = v.length / 8
+    let m = env.Math
+    let w = browser.Object.{ n: n, v: v, limit: limit, goal: goal, count: ix.length, faces: ix.slice() }
+    w.head = browser.New(env.Int32Array, n)
+    w.next = browser.New(env.Int32Array, ix.length)
+    w.link = browser.New(env.Uint32Array, n)
+    w.stamp = browser.New(env.Uint32Array, n)
+    w.target = browser.New(env.Uint32Array, n)
+    w.travel = browser.New(env.Float64Array, n)
+    w.open = browser.New(env.Uint8Array, n)
+    w.used = browser.New(env.Uint8Array, n)
+    // The two-level simplifier uses its original fixed travel limit.
+    // On a hierarchy start with short edges, then admit longer ones
+    // only as the local sampling density falls.
+    let rounds = if goal > 0 {
+        32
+    } else {
+        12
+    }
+    for pass in 0..rounds {
+        if w.count <= goal {
+            break
+        }
+        if goal > 0 {
+            w.limit = limit * m.pow(1.5, m.floor(pass / 4)) / 256
+        }
+        if contractRound(w) == 0 && goal == 0 {
+            break
+        }
+    }
+    return w
 }
 
 // Return a second indexed mesh for the camera. The original vertices
@@ -469,20 +527,7 @@ func simplify(geometry: browser.Value, radius: f64) -> browser.Value {
     if span == 0 || ix.length < 24 {
         return null
     }
-    let w = browser.Object.{ n: n, v: v, limit: span / (2 * radius), count: ix.length, faces: ix.slice() }
-    w.head = browser.New(env.Int32Array, n)
-    w.next = browser.New(env.Int32Array, ix.length)
-    w.link = browser.New(env.Uint32Array, n)
-    w.stamp = browser.New(env.Uint32Array, n)
-    w.target = browser.New(env.Uint32Array, n)
-    w.travel = browser.New(env.Float64Array, n)
-    w.open = browser.New(env.Uint8Array, n)
-    w.used = browser.New(env.Uint8Array, n)
-    for pass in 0..12 {
-        if contractRound(w) == 0 {
-            break
-        }
-    }
+    let w = contract(v, ix, span / (2 * radius), 0)
     // Keep the original alone when the second copy would save little.
     if w.count == 0 || w.count > ix.length * 0.9 {
         return null
@@ -514,6 +559,310 @@ func simplify(geometry: browser.Value, radius: f64) -> browser.Value {
         indices[i] = map[w.faces[i]]
     }
     return browser.Object.{ vertices: vertices, indices: indices, radius: radius, cameraOnly: true, stable: true }
+}
+
+// A cluster retains the original indices until its parent is complete.
+// Joining by source index lets the parent simplify across the old cut
+// without welding vertices on different UV charts or smoothing groups.
+func packRegion(b: browser.Value, faces: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let remap = b.remap
+    let ids = b.ids
+    let indices = browser.New(env.Uint32Array, faces.length)
+    var n = 0
+    for i in 0..faces.length {
+        let id = faces[i]
+        if remap[id] < 0 {
+            ids[n] = id
+            remap[id] = n
+            n += 1
+        }
+        indices[i] = remap[id]
+    }
+    let vertices = browser.New(env.Float32Array, 8 * n)
+    for i in 0..n {
+        let id = ids[i]
+        remap[id] = -1
+        for j in 0..8 {
+            vertices[8 * i + j] = b.vertices[8 * id + j]
+        }
+    }
+    return browser.Object.{ vertices: vertices, indices: indices, error: 0, left: -1, right: -1 }
+}
+
+// Split along the longest span of triangle centroids. Fall back to an
+// equal split when all centroids coincide or a single outlier dominates.
+func divideRegion(b: browser.Value, first: f64, end: f64) -> f64 {
+    let m = browser.Global().Math
+    let centers = b.centers
+    let order = b.order
+    let k0 = 3 * order[first]
+    let lo = [centers[k0], centers[k0 + 1], centers[k0 + 2]]
+    let hi = lo.slice()
+    for i in first..end {
+        let k = 3 * order[i]
+        for a in 0..3 {
+            lo[a] = m.min(lo[a], centers[k + a])
+            hi[a] = m.max(hi[a], centers[k + a])
+        }
+    }
+    var axis = 0
+    for a in 1..3 {
+        if hi[a] - lo[a] > hi[axis] - lo[axis] {
+            axis = a
+        }
+    }
+    let midpoint = (hi[axis] + lo[axis]) * 0.5
+    var p = first
+    for i in first..end {
+        if centers[3 * order[i] + axis] < midpoint {
+            let tmp = order[p]
+            order[p] = order[i]
+            order[i] = tmp
+            p += 1
+        }
+    }
+    if m.min(p - first, end - p) * 4 < end - first {
+        return m.floor((first + end) / 2)
+    }
+    return p
+}
+
+func buildRegion(b: browser.Value, first: f64, end: f64) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let n = end - first
+    var faces = null
+    var node = null
+    if n <= b.size {
+        faces = browser.New(env.Uint32Array, n * 3)
+        for i in 0..n {
+            let start = 3 * b.order[first + i]
+            for k in 0..3 {
+                faces[3 * i + k] = b.indices[start + k]
+            }
+        }
+        node = packRegion(b, faces)
+    } else {
+        let middle = divideRegion(b, first, end)
+        let left = buildRegion(b, first, middle)
+        if !left {
+            return null
+        }
+        let right = buildRegion(b, middle, end)
+        if !right {
+            return null
+        }
+        let count = left.faces.length + right.faces.length
+        faces = browser.New(env.Uint32Array, count)
+        faces.set(left.faces)
+        faces.set(right.faces, left.faces.length)
+        node = packRegion(b, faces)
+        let w = contract(node.vertices, node.indices, b.span * 2, m.min(3 * b.size, m.floor(count / 6) * 3))
+        // Bound the size of every page even when almost all edges
+        // belong to seams. An unsuitable mesh stays on the normal path.
+        if w.count == 0 || w.count > 3 * b.maxTriangles {
+            return null
+        }
+        var travel = 0
+        if w.count < count {
+            for i in 0..w.count {
+                let j = w.faces[i]
+                travel = m.max(travel, w.travel[j])
+                faces[i] = b.ids[j]
+            }
+            faces = faces.subarray(0, w.count)
+            node = packRegion(b, faces)
+        }
+        node.left = left.index
+        node.right = right.index
+        node.error = travel + m.max(b.nodes[left.index].error, b.nodes[right.index].error)
+    }
+    let index = b.nodes.length
+    b.nodes.push(node)
+    return browser.Object.{ faces: faces, index: index }
+}
+
+func checkClusterInput(geometry: browser.Value) {
+    let env = browser.Global()
+    ensure(geometry, "Expected a mesh to cluster")
+    let vertices = geometry.vertices
+    let indices = geometry.indices
+    ensure(vertices && vertices.constructor == env.Float32Array && vertices.length > 0 && vertices.length % 8 == 0 && vertices.length <= MaxVertices * 8, "Expected position, normal and UV vertices")
+    ensure(indices && (indices.constructor == env.Uint16Array || indices.constructor == env.Uint32Array) && indices.length > 0 && indices.length % 3 == 0 && indices.length <= MaxIndices, "Expected triangle indices")
+}
+
+// Build a reusable binary hierarchy in source space. Keep the exact
+// geometry for tracing and use only resident pages in the rasterizer.
+@export("clusterMesh")
+func clusterMesh(geometry: browser.Value, options: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let o = options ?? browser.Object.{  }
+    let size = o.triangles ?? 1024
+    let pages = o.pages ?? 31
+    let perFrame = o.perFrame ?? 2
+    let error = o.errorPixels ?? 4
+    ensure(env.Number.isInteger(size) && size >= 64 && size <= 16384, "Expected 64 to 16384 triangles per leaf")
+    ensure(env.Number.isInteger(pages) && pages >= 3 && pages <= 1023 && pages % 2 == 1, "Expected an odd page count from 3 to 1023")
+    ensure(env.Number.isInteger(perFrame) && perFrame >= 1 && perFrame <= 32, "Expected 1 to 32 sibling pairs per frame")
+    ensure(finite(error) && error >= 0.01 && error <= 32768, "Expected a positive pixel error")
+    checkClusterInput(geometry)
+    let vertices = geometry.vertices
+    let indices = geometry.indices
+    let total = indices.length / 3
+    let n = vertices.length / 8
+    let lo = [vertices[0], vertices[1], vertices[2]]
+    let hi = lo.slice()
+    for i in 0..vertices.length {
+        ensure(env.Number.isFinite(vertices[i]), "Expected finite vertices")
+        let a = i % 8
+        if a < 3 {
+            lo[a] = m.min(lo[a], vertices[i])
+            hi[a] = m.max(hi[a], vertices[i])
+        }
+    }
+    for id in indices {
+        ensure(id < n, "Triangle index exceeds vertex count")
+    }
+    let span = m.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])
+    if total <= size || span == 0 {
+        return null
+    }
+    // A wide open surface retains every boundary edge. Reserve space
+    // proportional to its perimeter even when leaves are very small.
+    let maxTriangles = m.max(3 * size, m.ceil(4 * m.sqrt(total)))
+    let b = browser.Object.{ vertices: vertices, indices: indices, span: span, size: size, maxTriangles: maxTriangles, nodes: [] }
+    b.order = browser.New(env.Uint32Array, total)
+    b.centers = browser.New(env.Float64Array, indices.length)
+    b.remap = browser.New(env.Int32Array, n).fill(-1)
+    b.ids = browser.New(env.Uint32Array, m.min(n, 6 * maxTriangles))
+    for i in 0..total {
+        b.order[i] = i
+        let a = indices[3 * i] * 8
+        let c = indices[3 * i + 1] * 8
+        let d = indices[3 * i + 2] * 8
+        for j in 0..3 {
+            b.centers[3 * i + j] = vertices[a + j] + vertices[c + j] + vertices[d + j]
+        }
+    }
+    let tree = buildRegion(b, 0, total)
+    if !tree || tree.faces.length > indices.length * 0.9 {
+        return null
+    }
+    return browser.Object.{ nodes: b.nodes, pages: m.min(pages, b.nodes.length), perFrame: perFrame, errorPixels: error }
+}
+
+// A dedicated Kuda module calls this once from main. Only the compact
+// input arrays cross into the worker, never a scene, device or material.
+@export("clusterWorker")
+func clusterWorker() {
+    let env = browser.Global()
+    ensure(!env.document && browser.Type(env.postMessage) == "function", "Expected a dedicated geometry worker")
+    env.onmessage = |event: browser.Value| {
+        browser.Try(|unused: browser.Value| {
+            let tree = clusterMesh(event.data.geometry, event.data.options)
+            let buffers = []
+            if tree {
+                for node in tree.nodes {
+                    buffers.push(node.vertices.buffer, node.indices.buffer)
+                }
+            }
+            env.postMessage(browser.Object.{ tree: tree }, buffers)
+        }, |error: browser.Value| {
+            env.postMessage(browser.Object.{ error: env.String(error.message ?? error) })
+        })
+    }
+}
+
+// Transfer a snapshot. The caller may keep using the original for a
+// preview or a later ray trace, including when the operation is cancelled.
+@export("clusterMeshAsync")
+func clusterMeshAsync(geometry: browser.Value, options: browser.Value, moduleURL: str) {
+    let env = browser.Global()
+    let o = options ?? browser.Object.{  }
+    let signal = o.signal
+    ensure(!signal || (browser.Type(signal.addEventListener) == "function" && browser.Type(signal.removeEventListener) == "function"), "Expected an abort signal")
+    if signal && signal.aborted {
+        browser.Throw(signal.reason)
+    }
+    checkClusterInput(geometry)
+    let url = browser.New(env.URL, moduleURL, env.location.href)
+    ensure(url.origin == env.location.origin && (url.protocol == "https:" || url.protocol == "http:"), "Expected a same-origin geometry worker")
+    let opts = browser.Object.{ triangles: o.triangles, pages: o.pages, perFrame: o.perFrame, errorPixels: o.errorPixels }
+    let vertices = browser.New(env.Float32Array, geometry.vertices.length)
+    let indices = browser.New(geometry.indices.constructor, geometry.indices.length)
+    let input = browser.Object.{ vertices: vertices, indices: indices }
+    // A single copy of a large survey can itself exceed a frame. Yield
+    // between bursts so input and cancellation can still take effect.
+    var start = env.performance.now()
+    for part in [geometry.vertices, geometry.indices] {
+        let dst = if part == geometry.vertices {
+            vertices
+        } else {
+            indices
+        }
+        var offset = 0
+        while offset < part.length {
+            let end = env.Math.min(part.length, offset + 262144)
+            dst.set(part.subarray(offset, end), offset)
+            offset = end
+            if env.performance.now() - start >= 2 {
+                // A background task lets timer and input callbacks run first.
+                if env.scheduler && browser.Type(env.scheduler.postTask) == "function" {
+                    browser.Await(env.scheduler.postTask(|| true, browser.Object.{ priority: "background" }))
+                } else {
+                    browser.Await(browser.New(env.Promise, |resume: browser.Value| env.setTimeout(resume, 0)))
+                }
+                if signal && signal.aborted {
+                    browser.Throw(signal.reason)
+                }
+                start = env.performance.now()
+            }
+        }
+        ensure(dst.length == offset, "Mesh changed during geometry transfer")
+    }
+    return browser.New(env.Promise, |resolve: browser.Value, reject: browser.Value| {
+        let worker = browser.New(env.Worker, url, browser.Object.{ type: "module" })
+        let cancel = || {
+            worker.terminate()
+            reject(signal.reason)
+        }
+        let stop = || {
+            worker.terminate()
+            if signal {
+                signal.removeEventListener("abort", cancel)
+            }
+        }
+        let workerError = |event: browser.Value| {
+            stop()
+            reject(browser.New(env.Error, event.message ?? "Geometry worker failed"))
+        }
+        worker.onmessageerror = workerError
+        worker.onerror = workerError
+        worker.onmessage = |event: browser.Value| {
+            stop()
+            let data = event.data
+            if data && !data.error && env.Object.hasOwn(data, "tree") && (data.tree == null || (data.tree && env.Array.isArray(data.tree.nodes))) {
+                resolve(data.tree)
+            } else {
+                reject(browser.New(env.Error, if data && data.error {
+                    data.error
+                } else {
+                    "Invalid geometry worker response"
+                }))
+            }
+        }
+        browser.Try(|unused: browser.Value| {
+            if signal {
+                signal.addEventListener("abort", cancel, browser.Object.{ once: true })
+            }
+            worker.postMessage(browser.Object.{ geometry: input, options: opts }, [vertices.buffer, indices.buffer])
+        }, |error: browser.Value| {
+            stop()
+            reject(error)
+        })
+    })
 }
 
 // A studio sweep is flat beneath the subject, then joins a vertical
@@ -1292,6 +1641,9 @@ func buildScene(s: browser.Value) -> browser.Value {
             if g.lod {
                 group.lod = g.lod
             }
+            if g.clusters {
+                group.clusters = g.clusters
+            }
             list.set(key, group)
             meshes.push(group)
         }
@@ -1406,6 +1758,20 @@ func useRenderer(s: browser.Value, renderer: browser.Value) {
     if s.renderer.timing {
         s.timing = s.renderer.timing
     }
+    if renderer.paging {
+        s.geometryPages = renderer.geometryPages
+        renderer.paging.redraw = |changed: bool| {
+            // Both exposure and offline capture cancel static refinement.
+            // A readback finishing later must leave their image alone.
+            if s.refining && !s.closed && s.renderer == renderer && !renderer.tracing && !renderer.exposing {
+                s.refining = changed || (renderer.temporal && renderer.temporal.settle)
+                s.pageUpdate = changed
+                if s.refining {
+                    schedule(s)
+                }
+            }
+        }
+    }
     // Resizing replaces the renderer. Keep the caller's pre-draw GPU
     // work attached to the scene clock and the new command encoder.
     if s.onEncode {
@@ -1461,9 +1827,15 @@ func draw(s: browser.Value) {
         s.values[k + 7] = range(lamp.radius, 0, 1000000)
     }
     scene3d.renderScene3D(r, frame, s.poses, s.values)
-    if !r.exposing && !s.onTick && !s.onEncode && r.temporal && r.temporal.settle {
-        s.refining = true
-        schedule(s)
+    if !r.exposing && !s.onTick && !s.onEncode {
+        if r.paging && r.paging.pending {
+            // Wait for the current cut before accumulating stationary taps.
+            s.refining = true
+            s.pageUpdate = false
+        } else if r.temporal && r.temporal.settle {
+            s.refining = true
+            schedule(s)
+        }
     }
 }
 
@@ -1582,7 +1954,10 @@ func schedule(s: browser.Value) {
                     resize(s)
                 }
             }
-            if s.refining && !s.onTick && !s.onEncode {
+            if s.refining && !s.pageUpdate && !s.onTick && !s.onEncode {
+                if s.renderer.paging && s.renderer.paging.pending {
+                    return
+                }
                 s.refining = scene3d.refineScene3D(s.renderer)
                 if s.refining {
                     schedule(s)

@@ -56,23 +56,64 @@ func uploadMesh(device: browser.Value, owned: browser.Value, vertices: browser.V
     return meshBuffers(device, owned, vertices, indices, false)
 }
 
+// A streamed mesh validates the source and every page when it opens.
+// Compute tight page bounds in the same pass over each vertex array.
+func meshShape(vertices: browser.Value, indices: browser.Value) {
+    let env = browser.Global()
+    require(vertices && vertices.constructor == env.Float32Array && vertices.length > 0 && vertices.length % 8 == 0, "invalid scene vertices")
+    require(indices && (indices.constructor == env.Uint16Array || indices.constructor == env.Uint32Array) && indices.length > 0 && indices.length % 3 == 0, "invalid triangle indices")
+}
+
+func vertexBounds(vertices: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    var x0 = vertices[0]
+    var y0 = vertices[1]
+    var z0 = vertices[2]
+    var x1 = x0
+    var y1 = y0
+    var z1 = z0
+    let n = vertices.length / 8
+    for i in 0..n {
+        let k = 8 * i
+        let x = vertices[k]
+        let y = vertices[k + 1]
+        let z = vertices[k + 2]
+        x0 = m.min(x0, x)
+        y0 = m.min(y0, y)
+        z0 = m.min(z0, z)
+        x1 = m.max(x1, x)
+        y1 = m.max(y1, y)
+        z1 = m.max(z1, z)
+        // All eight components are float32. Their sum fits in a finite
+        // double exactly when each term is finite.
+        require(env.Number.isFinite(x + y + z + vertices[k + 3] + vertices[k + 4] + vertices[k + 5] + vertices[k + 6] + vertices[k + 7]), "nonfinite vertex")
+    }
+    return browser.Object.{ lo: [x0, y0, z0], hi: [x1, y1, z1] }
+}
+
+func checkTriangles(indices: browser.Value, n: f64) {
+    for i in 0..indices.length {
+        require(indices[i] < n, "mesh index exceeds vertex count")
+    }
+}
+
+func meshBounds(vertices: browser.Value, indices: browser.Value) -> browser.Value {
+    meshShape(vertices, indices)
+    checkTriangles(indices, vertices.length / 8)
+    return vertexBounds(vertices)
+}
+
+func meshExtent(vertices: browser.Value, indices: browser.Value) -> browser.Value {
+    let m = browser.Global().Math
+    let box = meshBounds(vertices, indices)
+    return [m.max(-box.lo[0], box.hi[0]), m.max(-box.lo[1], box.hi[1]), m.max(-box.lo[2], box.hi[2])]
+}
+
 func meshBuffers(device: browser.Value, owned: browser.Value, vertices: browser.Value, indices: browser.Value, dynamic: bool) -> browser.Value {
     let env = browser.Global()
     let s = browser.Object.{ device: device, owned: owned }
-    require(vertices.constructor == env.Float32Array && vertices.length > 0 && vertices.length % 8 == 0, "invalid scene vertices")
-    require((indices.constructor == env.Uint16Array || indices.constructor == env.Uint32Array) && indices.length > 0 && indices.length % 3 == 0, "invalid triangle indices")
-    let m = env.Math
-    let extent = [0, 0, 0]
-    for i in 0..vertices.length {
-        require(env.Number.isFinite(vertices[i]), "nonfinite vertex")
-        let axis = i % 8
-        if axis < 3 {
-            extent[axis] = m.max(extent[axis], m.abs(vertices[i]))
-        }
-    }
-    for i in indices {
-        require(i < vertices.length / 8, "mesh index exceeds vertex count")
-    }
+    let extent = meshExtent(vertices, indices)
     let flags = env.GPUBufferUsage
     var usage = flags.VERTEX
     if dynamic {
@@ -982,6 +1023,9 @@ func prepareOcclusion(s: browser.Value, work: browser.Value, vertex: browser.Val
         return browser.Object.{ pipe: pipe, group: bind(s, pipe, inputs), x: x, y: y }
     }
     let view = [buf(0, s.frame), buf(3, s.source), buf(5, s.world), buf(6, s.visible), buf(7, s.args)]
+    if s.paging {
+        view.push(buf(10, s.paging.buffer))
+    }
     let reduce = [entry(8, s.depth), buf(9, tiles)]
     let groups = m.ceil(s.n / 64)
     z.steps = [stage("depthTiles", reduce, w, h), stage("coarseTiles", reduce, m.ceil(w / 32), m.ceil(h / 32)), stage("fillView", view.concat(reduce), groups, 1)]
@@ -1150,6 +1194,9 @@ func pipelines(s: browser.Value, atlas: browser.Value, plan: browser.Value) {
     let inputs = [buf(0, s.frame), buf(3, s.source), buf(4, s.poses), buf(5, s.world), buf(6, s.visible), buf(7, s.args)]
     if s.spots {
         inputs.push(buf(1, s.lights), buf(31, s.spots.axes))
+    }
+    if s.paging {
+        inputs.push(buf(10, s.paging.buffer))
     }
     s.inputs = bind(s, s.prepare, inputs)
     if s.hiz && s.hiz.boxes {
@@ -1502,9 +1549,378 @@ func finishVariant(variants: browser.Value, active: browser.Value, material: bro
     return variants[key]
 }
 
+// Each cache keeps page zero for the root. Every split adds two siblings
+// together. A camera cut can therefore fall back to any resident ancestor
+// without waiting for a readback or exposing a hole in the surface.
+func pageReader(item: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let tree = item.clusters
+    let nodes = tree.nodes
+    let vertices = item.vertices
+    let indices = item.indices
+    meshShape(vertices, indices)
+    require(!item.lod && (item.motionExtent ?? null) == null, "cluster pages need a rigid mesh without a second LOD")
+    require(env.Array.isArray(nodes) && nodes.length >= 3 && nodes.length <= 524287 && nodes.length % 2 == 1, "invalid geometry tree")
+    require(env.Number.isInteger(tree.pages) && tree.pages >= 3 && tree.pages <= m.min(1023, nodes.length) && tree.pages % 2 == 1, "invalid geometry page count")
+    require(env.Number.isInteger(tree.perFrame) && tree.perFrame >= 1 && tree.perFrame <= 32, "invalid geometry upload budget")
+    let tolerance = setting(tree.errorPixels, 0.01, 32768)
+    let g = browser.Object.{ item: item, extent: [0, 0, 0], nodes: [], boxes: [], size: tree.pages, perFrame: tree.perFrame, tolerance: tolerance, vertexStride: 0, indexStride: 0, hostBytes: 0 }
+    return browser.Object.{ group: g, vertices: vertices, indices: indices, nodes: nodes, used: browser.New(env.Uint8Array, nodes.length), vertex: 0, corner: 0, triangles: 0, links: 0 }
+}
+
+// Both creation paths use this reader. Asynchronous setup can yield
+// between source chunks and pages without a second validator.
+func readRegion(r: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let g = r.group
+    let vertices = r.vertices
+    let indices = r.indices
+    let nodes = r.nodes
+    let i = g.nodes.length
+    if r.vertex < vertices.length {
+        let end = m.min(vertices.length, r.vertex + 262144)
+        let bounds = vertexBounds(vertices.subarray(r.vertex, end))
+        for a in 0..3 {
+            g.extent[a] = m.max(g.extent[a], -bounds.lo[a], bounds.hi[a])
+        }
+        r.vertex = end
+        return null
+    }
+    if r.corner < indices.length {
+        let end = m.min(indices.length, r.corner + 262144)
+        checkTriangles(indices.subarray(r.corner, end), vertices.length / 8)
+        r.corner = end
+        return null
+    }
+    if i < nodes.length {
+        let node = nodes[i]
+        let v = node.vertices
+        let ix = node.indices
+        require(v && ix && ix.constructor == env.Uint32Array && ix.length <= 147456 && v.length <= 1179648, "invalid geometry page")
+        let box = meshBounds(v, ix)
+        require(env.Number.isFinite(node.error) && node.error >= 0 && env.Number.isFinite(m.fround(node.error / g.tolerance)), "invalid geometry error")
+        if node.left == -1 && node.right == -1 {
+            require(node.error == 0, "a leaf must contain exact geometry")
+            r.triangles += ix.length / 3
+        } else {
+            r.links += 2
+            for child in [node.left, node.right] {
+                require(env.Number.isInteger(child) && child >= 0 && child < i && r.used[child] == 0, "invalid geometry branch")
+                require(g.nodes[child].error <= node.error, "nonmonotone geometry error")
+                r.used[child] = 1
+                for a in 0..3 {
+                    box.lo[a] = m.min(box.lo[a], g.boxes[child].lo[a])
+                    box.hi[a] = m.max(box.hi[a], g.boxes[child].hi[a])
+                }
+            }
+        }
+        // Keep links and array identities fixed while asynchronous requests
+        // are in flight. The caller owns the immutable array contents.
+        g.nodes.push(browser.Object.{ left: node.left, right: node.right, error: node.error, vertices: v, indices: ix })
+        g.boxes.push(box)
+        g.hostBytes += v.byteLength + ix.byteLength
+        if i + 1 < nodes.length {
+            g.vertexStride = m.max(g.vertexStride, v.length / 8)
+            g.indexStride = m.max(g.indexStride, ix.length)
+        }
+        return null
+    }
+    // Every link targets a unique earlier node, so n-1 links cover
+    // exactly the nonroot nodes of one connected tree.
+    require(r.links == nodes.length - 1, "disconnected geometry tree")
+    require(3 * r.triangles == indices.length, "geometry tree does not cover the source")
+    return g
+}
+
+func readGeometry(item: browser.Value) {
+    let env = browser.Global()
+    let reader = pageReader(item)
+    var start = env.performance.now()
+    while true {
+        let ready = readRegion(reader)
+        if ready {
+            return ready
+        }
+        if env.performance.now() - start >= 2 {
+            // A background task lets timer and input callbacks run first.
+            if env.scheduler && browser.Type(env.scheduler.postTask) == "function" {
+                browser.Await(env.scheduler.postTask(|| true, browser.Object.{ priority: "background" }))
+            } else {
+                browser.Await(browser.New(env.Promise, |resume: browser.Value| env.setTimeout(resume, 0)))
+            }
+            start = env.performance.now()
+        }
+    }
+}
+
+func clusterBuffer(s: browser.Value, item: browser.Value, plan: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let u = env.GPUBufferUsage
+    var g = null
+    if plan {
+        g = plan.pages.pop()
+        require(g && g.item == item, "Geometry changed during setup")
+    } else {
+        let reader = pageReader(item)
+        while !g {
+            g = readRegion(reader)
+        }
+    }
+    g.item = null
+    let extent = g.extent
+    let last = g.nodes.length - 1
+    let root = g.nodes[last]
+    for a in 0..3 {
+        extent[a] = env.Math.max(extent[a], env.Math.abs(g.boxes[last].lo[a]), env.Math.abs(g.boxes[last].hi[a]))
+    }
+    let vb = root.vertices.byteLength + (g.size - 1) * g.vertexStride * 32
+    let ib = root.indices.byteLength + (g.size - 1) * g.indexStride * 4
+    let limit = s.device.limits.maxBufferSize
+    require(vb <= limit && ib <= limit && vb / 32 <= 2147483647 && ib / 4 <= 4294967295, "geometry page buffers exceed device limits")
+    if !s.paging {
+        s.geometryPages = browser.Object.{ capacity: 0, resident: 0, uploads: 0, evictions: 0, samples: 0, bytes: 0, sourceBytes: 0, hostBytes: 0, failed: false }
+        s.paging = browser.Object.{ sets: [], report: s.geometryPages, extraIDs: 0, frame: 0, queued: [], pending: false }
+    }
+    let t = s.paging
+    let r = t.report
+    g.base = r.capacity
+    g.slot = s.meshes.length
+    g.owner = browser.New(env.Int32Array, g.size).fill(-1)
+    g.node = browser.New(env.Int32Array, g.size).fill(-1)
+    g.child = browser.New(env.Uint32Array, g.size)
+    g.commands = browser.New(env.Uint32Array, g.size * 5)
+    g.vertices = allocate(s, vb, u.VERTEX + u.COPY_DST)
+    g.indices = allocate(s, ib, u.INDEX + u.COPY_DST)
+    for p in 1..g.size {
+        g.commands[p * 5 + 2] = root.indices.length + (p - 1) * g.indexStride
+        g.commands[p * 5 + 3] = root.vertices.length / 8 + (p - 1) * g.vertexStride
+    }
+    r.capacity += g.size
+    r.bytes += vb + ib
+    r.sourceBytes += item.vertices.byteLength + item.indices.byteLength
+    r.hostBytes += g.hostBytes
+    t.sets.push(g)
+    return browser.Object.{ vertices: g.vertices, indices: g.indices, extent: extent, count: root.indices.length, format: "uint32", pages: g }
+}
+
+// Record a fixed indirect command for each physical page. The primary
+// command also supplies a stable mesh to shadow, probe and mirror passes.
+func pageSlots(s: browser.Value, mesh: browser.Value) {
+    for i in 1..mesh.pages.size {
+        s.meshes.push(browser.Object.{ secondary: true, page: true, occluder: mesh.occluder, finish: mesh.finish, instances: mesh.instances, vertices: mesh.vertices, indices: mesh.indices, count: 0, format: mesh.format })
+    }
+    s.paging.extraIDs += mesh.instances * (mesh.pages.size - 1)
+}
+
+func uploadRegion(s: browser.Value, g: browser.Value, page: f64, index: f64) {
+    let node = g.nodes[index]
+    let words = g.commands
+    g.node[page] = index
+    g.child[page] = 0
+    words[page * 5] = node.indices.length
+    s.device.queue.writeBuffer(g.vertices, 32 * words[page * 5 + 3], node.vertices)
+    s.device.queue.writeBuffer(g.indices, 4 * words[page * 5 + 2], node.indices)
+    s.geometryPages.uploads += 1
+}
+
+// Each entry links to the next region after its entire subtree. Walking
+// a cut takes constant shader storage even at maximum resident depth.
+func linkRegions(s: browser.Value, g: browser.Value) {
+    let t = s.paging
+    let data = t.floats
+    let words = t.words
+    let m = browser.Global().Math
+    var page = 0
+    words[9] = 0
+    while true {
+        let k = 12 * page
+        let node = g.node[page]
+        let box = g.boxes[node]
+        for a in 0..3 {
+            let center = m.fround((box.lo[a] + box.hi[a]) * 0.5)
+            data[k + a] = center
+            data[k + 4 + a] = m.max(center - box.lo[a], box.hi[a] - center)
+        }
+        data[k + 3] = g.nodes[node].error / g.tolerance
+        words[k + 7] = g.child[page]
+        words[k + 8] = s.meshes[g.slot + page].first
+        let next = words[k + 9]
+        let child = g.child[page]
+        if child > 0 {
+            words[child * 12 + 9] = child + 1
+            words[(child + 1) * 12 + 9] = next
+            page = child
+        } else if next > 0 {
+            page = next
+        } else {
+            break
+        }
+    }
+    s.device.queue.writeBuffer(t.buffer, t.header + 48 * g.base, words, 0, 12 * g.size)
+    s.device.queue.writeBuffer(s.initial, g.slot * 20, g.commands)
+}
+
+func preparePages(s: browser.Value) {
+    let env = browser.Global()
+    let u = env.GPUBufferUsage
+    let t = s.paging
+    let n = t.report.capacity
+    t.header = 16 * env.Math.ceil(n / 4)
+    let size = t.header + n * 48
+    require(size <= s.device.limits.maxStorageBufferBindingSize, "geometry page table exceeds storage limit")
+    t.buffer = allocate(s, size, u.STORAGE + u.COPY_DST + u.COPY_SRC)
+    t.read = allocate(s, t.header, u.MAP_READ + u.COPY_DST)
+    t.words = browser.New(env.Uint32Array, 12 * env.Math.min(1023, n))
+    t.floats = browser.New(env.Float32Array, t.words.buffer)
+    for g in t.sets {
+        uploadRegion(s, g, 0, g.nodes.length - 1)
+        t.report.resident += 1
+        linkRegions(s, g)
+    }
+}
+
+// Rank requests across all instances of the same mesh. Replace only a
+// terminal sibling pair, and only for a materially larger projected error.
+func pageJobs(g: browser.Value, scores: browser.Value, jobs: browser.Value) {
+    let env = browser.Global()
+    let priorities = scores.subarray(g.base, g.base + g.size)
+    let wanted = []
+    let victims = []
+    for p in 0..g.size {
+        if g.node[p] >= 0 && g.child[p] == 0 && priorities[p] > 0 {
+            wanted.push(p)
+        }
+        if p % 2 == 1 && g.child[p] == 0 && g.child[p + 1] == 0 {
+            victims.push(p)
+        }
+    }
+    if wanted.length == 0 || victims.length == 0 {
+        return
+    }
+    let cost = |p: f64| {
+        if g.owner[p] < 0 {
+            return -1
+        }
+        return env.Math.max(priorities[g.owner[p]], priorities[p], priorities[p + 1])
+    }
+    wanted.sort(|a: f64, b: f64| priorities[b] - priorities[a])
+    victims.sort(|a: f64, b: f64| cost(a) - cost(b))
+    let splits = []
+    var i = 0
+    for p in wanted {
+        if i == victims.length || i == g.perFrame || priorities[p] <= 1.25 * cost(victims[i]) {
+            break
+        }
+        // A promoted child must not itself be evicted by a later job.
+        // Processing in descending order and charging both child scores
+        // above guarantees that no pending request can displace it.
+        let page = victims[i]
+        splits.push(browser.Object.{ parent: p, first: page })
+        i += 1
+    }
+    if i > 0 {
+        jobs.push(browser.Object.{ group: g, splits: splits })
+    }
+}
+
+func applyPages(s: browser.Value) {
+    let t = s.paging
+    for job in t.queued {
+        let g = job.group
+        for pair in job.splits {
+            let old = g.owner[pair.first]
+            if old >= 0 {
+                g.child[old] = 0
+                t.report.evictions += 2
+            } else {
+                t.report.resident += 2
+            }
+            let parent = g.nodes[g.node[pair.parent]]
+            uploadRegion(s, g, pair.first, parent.left)
+            uploadRegion(s, g, pair.first + 1, parent.right)
+            g.owner[pair.first] = pair.parent
+            g.child[pair.parent] = pair.first
+        }
+        linkRegions(s, g)
+    }
+    t.queued.length = 0
+}
+
+// Never wait on a readback in the draw loop. Apply recommendations only
+// on the next full submission, leaving stationary taps and snapshots alone.
+func readPages(s: browser.Value) {
+    let env = browser.Global()
+    let t = s.paging
+    let frame = t.frame
+    t.pending = t.read.mapAsync(env.GPUMapMode.READ).then(|unused: browser.Value| {
+        if s.closed {
+            return
+        }
+        let scores = browser.New(env.Float32Array, t.read.getMappedRange())
+        for g in t.sets {
+            pageJobs(g, scores, t.queued)
+        }
+        t.read.unmap()
+        t.pending = false
+        t.report.samples += 1
+        if t.redraw {
+            t.redraw(t.queued.length > 0 || frame != t.frame)
+        }
+    }, |error: browser.Value| {
+        t.pending = false
+        if !s.closed {
+            t.report.failed = true
+            if t.redraw {
+                t.redraw(false)
+            }
+        }
+    })
+}
+
+func pageShader(s: browser.Value) -> str {
+    let env = browser.Global()
+    var code = "struct Region \x7b center:vec3f, error:f32, extent:vec3f, child:u32, first:u32, after:u32 }\n"
+    code += "struct Hierarchy \x7b demand:array<atomic<u32>," + env.String(s.paging.header / 4) + ">, nodes:array<Region> }\n"
+    code += "@group(0) @binding(10) var<storage,read_write> tree:Hierarchy;\n"
+    code += "fn emitRegions(id:u32,src:Source,clip:mat4x4f) \x7b\n"
+    code += "    let root=(src.refs.w>>3u)-1u;\n"
+    code += "    let slope=abs(clip[0])+abs(clip[1])+abs(clip[2]);\n"
+    code += "    let pixels=vec2f(8.,4.5)/f.size.xy;\n"
+    if s.budget {
+        code += "    let tolerance=max(0.125,f.eye.w);\n"
+    } else {
+        code += "    let tolerance=1.;\n"
+    }
+    code += "    var page=0u;\n"
+    code += "    loop \x7b\n"
+    code += "        let region=tree.nodes[root+page];\n"
+    code += "        let p=clip*vec4f(region.center,1);\n"
+    code += "        let r=clipRadius(clip,region.extent);\n"
+    code += "        let pad=1e-5*(abs(p)+r+vec4f(1));\n"
+    code += "        if !outside(p,r+pad) \x7b\n"
+    code += "            let near=max(1e-6,p.w-r.w);\n"
+    code += "            let ndc=min(vec2f(1),(abs(p.xy)+r.xy)/near);\n"
+    code += "            let span=(slope.xy+ndc*slope.w)*pixels;\n"
+    code += "            let error=region.error*max(span.x,span.y)/near;\n"
+    code += "            if error>tolerance \x7b\n"
+    code += "                atomicMax(&tree.demand[root+page],bitcast<u32>(min(error,1e30)));\n"
+    code += "                if region.child!=0u \x7bpage=region.child;continue;}\n"
+    code += "            }\n"
+    code += "            let dst=atomicAdd(&draws[src.refs.x+page].count,1u);\n"
+    code += "            ids[region.first+dst]=id;\n"
+    code += "        }\n"
+    code += "        if region.after==0u \x7bbreak;}\n"
+    code += "        page=region.after;\n"
+    code += "    }\n"
+    code += "}\n"
+    return code
+}
+
 // Each draw owns a fixed range of source and compacted instance IDs.
 // The GPU writes instanceCount. No indirect first-instance feature is needed.
-func geometry(s: browser.Value, config: browser.Value) {
+func geometry(s: browser.Value, config: browser.Value, plan: browser.Value) {
     let env = browser.Global()
     let u = env.GPUBufferUsage
     let variants = []
@@ -1530,7 +1946,11 @@ func geometry(s: browser.Value, config: browser.Value) {
     var blockers = 0
     for item in config.meshes {
         let dynamic = (item.motionExtent ?? null) != null
-        let mesh = meshBuffers(s.device, s.owned, item.vertices, item.indices, dynamic)
+        let mesh = if item.clusters {
+            clusterBuffer(s, item, plan)
+        } else {
+            meshBuffers(s.device, s.owned, item.vertices, item.indices, dynamic)
+        }
         if dynamic {
             trackVertices(s, item, mesh)
         }
@@ -1547,6 +1967,7 @@ func geometry(s: browser.Value, config: browser.Value) {
         s.meshes.push(mesh)
         var threshold = 0
         if item.lod {
+            s.hasAlternate = true
             let low = uploadMesh(s.device, s.owned, item.lod.vertices, item.lod.indices)
             threshold = setting(item.lod.radius, 0.01, 32768)
             low.first = mesh.first + n
@@ -1577,6 +1998,9 @@ func geometry(s: browser.Value, config: browser.Value) {
         mesh.finish = finishVariant(variants, s.finishes, material)
         if mesh.low {
             mesh.low.finish = mesh.finish
+        }
+        if mesh.pages {
+            pageSlots(s, mesh)
         }
         let atlas = (item.uvRects ?? null) != null
         for i in 0..mesh.instances {
@@ -1614,6 +2038,9 @@ func geometry(s: browser.Value, config: browser.Value) {
             if mesh.low && mesh.low.stable {
                 refs[p + 31] |= 4
             }
+            if mesh.pages {
+                refs[p + 31] |= (mesh.pages.base + 1) << 3
+            }
             if captured && item.reflect != false && (s.probe.dynamic || (!item.motionExtent && refs[p + 30] == 0)) {
                 captured[nCapture] = index
                 nCapture += 1
@@ -1649,7 +2076,7 @@ func drawBuffers(s: browser.Value, config: browser.Value) {
     let env = browser.Global()
     let u = env.GPUBufferUsage
     let slots = s.meshes.length
-    let levels = if slots > config.meshes.length {
+    let levels = if s.hasAlternate {
         2
     } else {
         1
@@ -1668,6 +2095,16 @@ func drawBuffers(s: browser.Value, config: browser.Value) {
     }
     let drawBytes = 20 * slots * passes.length
     var idBytes = 4 * s.n * (levels + passes.length - 1)
+    if s.paging {
+        var next = idBytes / 4
+        for mesh in s.meshes {
+            if mesh.page {
+                mesh.first = next
+                next += mesh.instances
+            }
+        }
+        idBytes += 4 * s.paging.extraIDs
+    }
     // Append the last camera choice after every view's ID range.
     if s.stableDetail {
         idBytes += 4 * s.n
@@ -1704,6 +2141,9 @@ func drawBuffers(s: browser.Value, config: browser.Value) {
     s.initial = send(s, args, u.COPY_SRC)
     s.args = allocate(s, args.byteLength, u.INDIRECT + u.STORAGE + u.COPY_DST + u.COPY_SRC)
     s.visible = allocate(s, idBytes, u.STORAGE + u.VERTEX + u.COPY_SRC)
+    if s.paging {
+        preparePages(s)
+    }
 }
 
 @export("createScene3D")
@@ -1721,7 +2161,13 @@ func createScene3DAsync(device: browser.Value, context: browser.Value, config: b
         if browser.Type(device.createRenderPipelineAsync) != "function" {
             return createScene3D(device, context, config)
         }
-        let plan = browser.Object.{ descriptors: [] }
+        let plan = browser.Object.{ descriptors: [], pages: [] }
+        for item in config.meshes {
+            if item.clusters {
+                plan.pages.push(browser.Await(readGeometry(item)))
+            }
+        }
+        plan.pages.reverse()
         let s = allocateScene(device, context, config, plan)
         pending = s
         // An async callback turns a synchronous device exception into a
@@ -1846,7 +2292,7 @@ func allocateScene(device: browser.Value, context: browser.Value, config: browse
         if (config.spotlights ?? null) != null || s.panels {
             setupSpots(s, config)
         }
-        geometry(s, config)
+        geometry(s, config, plan)
         if (config.gpuBudgetMs ?? null) != null {
             prepareBudget(s, config.gpuBudgetMs)
         }
@@ -2216,7 +2662,7 @@ func prepareBudget(s: browser.Value, target: f64) {
     b.resolve = allocate(s, 64, u.QUERY_RESOLVE + u.COPY_SRC)
     b.read = allocate(s, 64, u.MAP_READ + u.COPY_DST)
     b.values = browser.New(env.Float64Array, 4)
-    if s.stableDetail {
+    if s.stableDetail || s.paging {
         b.frame = browser.New(env.Float32Array, 68)
     }
     s.budget = b
@@ -2320,6 +2766,12 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
         beginTemporal(s, frame)
     }
     let reuse = reusableShadows(s, frame, poses, lights)
+    let t = s.paging
+    let collect = t && !t.pending && !t.report.failed && !s.exposing && !s.tracing
+    if t && !s.exposing && !s.tracing {
+        t.frame += 1
+        applyPages(s)
+    }
     let b = s.budget
     let measure = b && b.report.available && !b.pending && !s.exposing && !s.tracing
     if b && b.frame {
@@ -2349,6 +2801,9 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
     if measure {
         b.start.timestampWrites.beginningOfPassWriteIndex = b.index
         enc.beginComputePass(b.start).end()
+    }
+    if collect {
+        enc.clearBuffer(t.buffer, 0, t.header)
     }
     if s.pool {
         updatePool(s.pool, enc)
@@ -2424,7 +2879,13 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
             enc.copyBufferToBuffer(b.resolve, 0, b.read, 0, 64)
         }
     }
+    if collect {
+        enc.copyBufferToBuffer(t.buffer, 0, t.read, 0, t.header)
+    }
     d.queue.submit([enc.finish()])
+    if collect {
+        readPages(s)
+    }
     if measure {
         b.index += 2
         if b.index == 8 {
@@ -2565,6 +3026,15 @@ func depthShader() -> str {
 @export("destroyScene3D")
 func destroyScene3D(s: browser.Value) {
     if !s.closed {
+        if s.paging {
+            s.paging.redraw = null
+            for g in s.paging.sets {
+                g.nodes.length = 0
+                g.boxes.length = 0
+            }
+            s.paging.sets.length = 0
+            s.paging.queued.length = 0
+        }
         if s.streams {
             s.streams.clear()
         }
@@ -2607,6 +3077,9 @@ func culling(s: browser.Value) -> str {
     code += "@group(0) @binding(5) var<storage, read_write> world: array<Row>;\n"
     code += "@group(0) @binding(6) var<storage, read_write> ids: array<u32>;\n"
     code += "@group(0) @binding(7) var<storage, read_write> draws: array<Draw>;\n"
+    if s.paging {
+        code += pageShader(s)
+    }
     // Slot zero belongs to the camera. An omitted pass compiles out.
     if s.hiz {
         code += "override occlude:bool=true;\n"
@@ -2670,6 +3143,9 @@ func culling(s: browser.Value) -> str {
     }
     code += "    let r = clipRadius(clip,src.bounds.xyz);\n"
     code += "    if (!outside(clip[3],r)) " + open + "\n"
+    if s.paging {
+        code += "        if (src.refs.w>>3u)!=0u \x7bemitRegions(id.x,src,clip);return;}\n"
+    }
     // A low-detail draw owns the matching range in the second half of
     // the ID buffer. Exactly one atomic append per surviving instance.
     code += "        var level = 0u;\n"
