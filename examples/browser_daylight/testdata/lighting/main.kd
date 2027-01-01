@@ -3806,6 +3806,155 @@ func compositeFrame(device: browser.Value) {
     return browser.Object.{ bytes: file.size, maxZ: maxZ, mismatches: mismatches, id: id, normal: normal, blue: blue, rejected: rejected }
 }
 
+// Read scene-linear pixel statistics, before the display filter.
+func skyMeter(world: browser.Value, options: browser.Value) {
+    let info = browser.Await(render.capture(world, options))
+    let env = browser.Global()
+    let v = browser.New(env.DataView, browser.Await(info.exr.arrayBuffer()))
+    let m = env.Math
+    var total = 0
+    var sq = 0
+    var hi = 0
+    var count = 0
+    for y in 64..192 {
+        let start = 313 + 8 * 256 + y * (8 + 12 * 256) + 8 + 2048
+        for x in 64..192 {
+            let red = v.getFloat32(start + 4 * x, true)
+            total += red
+            sq += red * red
+            hi = m.max(hi, red)
+            count += 1
+        }
+    }
+    let mean = total / count
+    let deviation = m.sqrt(m.max(0, sq / count - mean * mean))
+    return browser.Object.{ mean: mean, sd: deviation, peak: hi }
+}
+
+// Direct quadrature of the tent reconstructed from the one bright
+// texel. For a white surface viewed head-on at roughness one, the GGX
+// distribution is 1/pi. The Smith term cancels the incident cosine in
+// the denominator, leaving F/(2*pi*(1+cosine)) plus diffuse.
+func skyReference() -> f64 {
+    let m = browser.Global().Math
+    let step = m.PI / 32
+    var total = 0
+    for row in 0..128 {
+        let y = (row + 0.5) / 64 - 1
+        let theta = (12.5 + y) * step
+        let st = m.sin(theta)
+        for col in 0..128 {
+            let x = (col + 0.5) / 64 - 1
+            let phi = (46.5 + x) * step - m.PI
+            let z = st * m.sin(phi)
+            let half = m.sqrt((1 + z) / 2)
+            let f = 0.04 + 0.96 * m.pow(1 - half, 5)
+            let brdf = (0.96 + 0.5 * f / (1 + z)) / m.PI
+            total += 320 * (1 - m.abs(x)) * (1 - m.abs(y)) * z * brdf * st
+        }
+    }
+    return total * step * step / 4096
+}
+
+// At this corner the tent crosses the panorama seam and touches a
+// pole. Integrate the forward-facing half directly in longitude and
+// latitude, including the half-texel clamped cap.
+func cornerReference() -> f64 {
+    let m = browser.Global().Math
+    let step = m.PI / 4
+    var total = 0
+    for i in 0..192 {
+        let v = (i + 0.5) / 128
+        let st = m.sin(v * step)
+        let vertical = m.min(1, 1.5 - v)
+        for j in 0..192 {
+            let u = (j + 0.5) / 128
+            let z = st * m.sin(u * step)
+            let half = m.sqrt((1 + z) / 2)
+            let f = 0.04 + 0.96 * m.pow(1 - half, 5)
+            let brdf = (0.96 + 0.5 * f / (1 + z)) / m.PI
+            total += 32 * (1 - m.abs(u - 0.5)) * vertical * z * brdf * st
+        }
+    }
+    return total * step * step / 16384
+}
+
+// Keep the central patch nearly at normal incidence. Trace linear
+// values so a display clamp cannot hide outliers or double counting.
+func skySampling(device: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    let s = fixture(device)
+    s.config.environment = browser.Object.{  }
+    s.frame[16] = 8
+    s.frame[21] = 8
+    s.config.materials[2] = 255
+    s.config.materials[3] = 0
+    let r = open(s)
+    let c = browser.Object.{ matrix: s.frame, eye: [0, 0, 0], distance: 2, lens: 35, stop: 8 }
+    let world = browser.Object.{ renderer: r, camera: c, config: s.config }
+    scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+    let map = browser.Object.{ width: 64, height: 32, pixels: browser.New(env.Float32Array, 64 * 32 * 3) }
+    let k = (12 * 64 + 46) * 3
+    map.pixels.set([320, 80, 32], k)
+    let o = browser.Object.{ environment: map, lights: [], exr: true, samples: 32, interval: 1024, aperture: 0, bounces: 1, textured: false, denoise: 0, sampling: "sobol", seed: 414 }
+    let before = browser.Await(skyMeter(world, o))
+    o.environmentSampling = "importance"
+    let after = browser.Await(skyMeter(world, o))
+    let reference = skyReference()
+    expect(m.abs(after.mean - reference) < 0.01 && after.sd * 100 < before.sd, "Sun energy or variance")
+    // The sheet sits behind the camera. Only lighting paths cross it.
+    let shield = panel(0, 2, 12, 0)
+    shield.rows[5] = 12
+    o.panes = [browser.Object.{ mesh: shield, ior: 1, tint: [0.25, 1, 1] }]
+    let glass = browser.Await(skyMeter(world, o))
+    expect(m.abs(glass.mean - 0.25 * after.mean) < 0.005, "Panorama through a tinted sheet")
+    o.panes = []
+    s.config.meshes.push(shield)
+    let blocked = browser.Await(skyMeter(world, o))
+    s.config.meshes.pop()
+    expect(blocked.peak == 0, "Panorama ignored a shadow")
+    o.sampling = "independent"
+    o.textured = true
+    o.rowsPerBuffer = 44
+    let mapped = browser.Await(skyMeter(world, o))
+    expect(m.abs(mapped.mean - reference) < 0.025, "Mapped panorama")
+    map.pixels.fill(1)
+    o.environmentSampling = "bsdf"
+    let flat = browser.Await(skyMeter(world, o))
+    o.environmentSampling = "importance"
+    o.environment = browser.Object.{ width: 1, height: 1, pixels: browser.New(env.Float32Array, [1, 1, 1]) }
+    let one = browser.Await(skyMeter(world, o))
+    expect(m.abs(one.mean - flat.mean) < 0.01, "Constant sky counted twice")
+    o.environment = browser.Object.{ width: 521, height: 267, pixels: browser.New(env.Float32Array, 521 * 267 * 3) }
+    let black = browser.Await(skyMeter(world, o))
+    expect(black.peak == 0, "An empty panorama emitted light")
+    let corner = browser.Object.{ width: 8, height: 4, pixels: browser.New(env.Float32Array, 8 * 4 * 3) }
+    corner.pixels.set([32, 32, 32], 21)
+    o.environment = corner
+    o.textured = false
+    o.sampling = "sobol"
+    let pole = browser.Await(skyMeter(world, o))
+    let predicted = cornerReference()
+    expect(m.abs(pole.mean - predicted) < 0.008, "Panorama seam or pole energy")
+    var rejected = 0
+    for invalid in ["auto", "importance"] {
+        o.environment = null
+        o.environmentSampling = invalid
+        let refused = browser.Await(browser.TryAsync(|unused: browser.Value| {
+            browser.Await(render.capture(world, o))
+            return false
+        }, |err: browser.Value| true))
+        if refused && !r.tracing {
+            rejected += 1
+        }
+    }
+    expect(rejected == 2, "Invalid panorama sampler")
+    scene3d.destroyScene3D(r)
+    s.image.destroy()
+    return browser.Object.{ reference: reference, before: before, after: after, glass: glass.mean, mapped: mapped.mean, flat: flat.mean, one: one.mean, corner: pole.mean, predicted: predicted, rejected: rejected }
+}
+
 func run() {
     let env = browser.Global()
     let adapter = browser.Await(env.navigator.gpu.requestAdapter())
@@ -3818,6 +3967,7 @@ func run() {
     report.meshRelief = browser.Await(meshRelief(device))
     report.optics = browser.Await(traceOptics(device))
     report.smallParts = browser.Await(fineParts(device))
+    report.skySampling = browser.Await(skySampling(device))
     report.layers = browser.Await(compositeFrame(device))
     report.linear = browser.Await(linearLight(device))
     report.motion = browser.Await(shutterMotion(device))

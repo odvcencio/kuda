@@ -1750,6 +1750,86 @@ func moveFaces(t: browser.Value, encoder: browser.Value, time: f64) {
     pass.end()
 }
 
+// Combine bright panorama pixels into a bounded grid. The first CDF
+// selects a row by solid angle and luminance, the remaining CDFs select
+// longitude within a row. The GPU reconstructs each texel's tent.
+func skyDistribution(width: f64, height: f64, rgb: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let w = m.min(width, 512)
+    let h = m.min(height, 256)
+    let bins = browser.New(env.Float64Array, w * h)
+    let columns = browser.New(env.Uint32Array, width)
+    for x in 0..width {
+        columns[x] = m.floor((x + 0.5) * w / width)
+    }
+    for y in 0..height {
+        let offset = w * m.floor((y + 0.5) * h / height)
+        let area = m.cos(m.PI * y / height) - m.cos(m.PI * (y + 1) / height)
+        for x in 0..width {
+            let k = 3 * (y * width + x)
+            let lum = 0.2126 * m.max(0, rgb[k]) + 0.7152 * m.max(0, rgb[k + 1]) + 0.0722 * m.max(0, rgb[k + 2])
+            bins[offset + columns[x]] += lum * area
+        }
+    }
+    let base = h + 1
+    let out = browser.New(env.Float32Array, base + h * (w + 1))
+    let rows = browser.New(env.Float64Array, h)
+    var total = 0
+    for y in 0..h {
+        let start = y * w
+        var sum = 0
+        for x in 0..w {
+            sum += bins[start + x]
+        }
+        rows[y] = sum
+        total += sum
+        // A zero interval has no probability. The BSDF estimator still
+        // covers energy lost when tiny intervals round away in f32.
+        let begin = base + y * (w + 1)
+        var running = 0
+        for x in 1..w {
+            running += bins[start + x - 1]
+            out[begin + x] = if sum > 0 {
+                running / sum
+            } else {
+                x / w
+            }
+        }
+        out[begin + w] = 1
+    }
+    var running = 0
+    for y in 0..(h + 1) {
+        let up = m.cos(m.PI * y / h)
+        let flat = 0.5 * (1 - up)
+        out[y] = if total > 0 {
+            running / total
+        } else {
+            flat
+        }
+        if y < h {
+            running += rows[y]
+        }
+    }
+    out[h] = 1
+    return out
+}
+
+// Keep the RGB data at the front of the existing environment binding.
+// Copy it directly into the mapped buffer to avoid a second panorama.
+func uploadSky(t: browser.Value, rgb: browser.Value, flags: f64, w: f64, h: f64) -> browser.Value {
+    if !t.importance {
+        return upload(t, rgb, flags)
+    }
+    let table = skyDistribution(w, h, rgb)
+    let b = allocate(t, rgb.byteLength + table.byteLength, flags, true)
+    let mapped = browser.New(browser.Global().Float32Array, b.getMappedRange())
+    mapped.set(rgb)
+    mapped.set(table, rgb.length)
+    b.unmap()
+    return b
+}
+
 func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, packed: browser.Value) {
     let r = t.renderer
     let d = t.device
@@ -1765,6 +1845,7 @@ func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, pack
     if r.panorama && browser.Type(sky) == "undefined" && browser.Type(t.options.sky) == "undefined" {
         sky = r.panorama.map
     }
+    check(!t.importance || sky, "Importance sampling requires a panorama")
     var background = browser.New(env.Float32Array, 3)
     if sky {
         f[27] = integer(sky.width, 1, 8192)
@@ -1776,9 +1857,10 @@ func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, pack
     let storage = flags.STORAGE
     t.uniform = upload(t, f, flags.UNIFORM + flags.COPY_DST)
     let entries = [binding(0, t.uniform)]
-    for data in [packed.nodes, packed.triangles, packed.materials, lamps.data, background] {
+    for data in [packed.nodes, packed.triangles, packed.materials, lamps.data] {
         entries.push(binding(entries.length, upload(t, data, storage)))
     }
+    entries.push(binding(5, uploadSky(t, background, storage, f[27], f[28])))
     if t.mapped || t.motion {
         let details = upload(t, packed.attributes, storage)
         if t.motion {
@@ -2373,6 +2455,124 @@ func sampleCameras(t: browser.Value, meta: browser.Value) {
     }
 }
 
+// Pair the panorama proposal with the tracer's continuation ray.
+// A sky hit after a camera or singular event gets its full weight.
+func litSkyKernel(base: str, glass: bool, sobol: bool) -> str {
+    let at = "let s_ro = hp + hit.normal * BIAS;"
+    var code = ""
+    code += "// Select a row and column, then remap each residual inside its tent.\n"
+    code += "fn cellOf(start:u32,size:u32,r:f32)->u32 \x7b\n"
+    code += "    var lo=0u;\n"
+    code += "    var hi=size;\n"
+    code += "    while hi>lo+1u \x7b\n"
+    code += "        let mid=(lo+hi)>>1u;\n"
+    code += "        if env_rgb[start+mid]<=r \x7blo=mid;} else \x7bhi=mid;}\n"
+    code += "    }\n"
+    code += "    return lo;\n"
+    code += "}\n"
+    code += "fn massAt(i:u32)->f32 \x7b\n"
+    code += "    return env_rgb[i+1u]-env_rgb[i];\n"
+    code += "}\n"
+    code += "// Each pixel's bilinear footprint is a product of two tents.\n"
+    code += "// The inverse CDF takes a residual in [0,1] and returns [-1,1].\n"
+    code += "fn tentOffset(u:f32)->f32 \x7b\n"
+    code += "    let t=1.-sqrt(2.*min(u,1.-u));\n"
+    code += "    return select(-t,t,u>=.5);\n"
+    code += "}\n"
+    code += "fn skyMass(base:u32,w:u32,h:u32,y:u32,x:u32,next:u32,f:f32)->f32 \x7b\n"
+    code += "    let row=base+h+1u+y*(w+1u);\n"
+    code += "    return massAt(base+y)*mix(massAt(row+x),massAt(row+next),f);\n"
+    code += "}\n"
+    code += "// Sum every overlapping footprint, including wrap and pole clamping.\n"
+    code += "// Read differences of the rounded CDF knots used in the search.\n"
+    code += "fn directionDensity(uv:vec2f,s:f32)->f32 \x7b\n"
+    code += "    let w=min(scene_meta.env_width,512u);\n"
+    code += "    let h=min(scene_meta.env_height,256u);\n"
+    code += "    let base=3u*scene_meta.env_width*scene_meta.env_height;\n"
+    code += "    let a=fract(uv.x)*f32(w)-.5;\n"
+    code += "    let b=clamp(uv.y*f32(h)-.5,0.,f32(h-1u));\n"
+    code += "    let x=select(u32(max(a,0.)),w-1u,a<0.);\n"
+    code += "    let y=u32(b);\n"
+    code += "    let next=(x+1u)%w;\n"
+    code += "    let top=skyMass(base,w,h,y,x,next,fract(a));\n"
+    code += "    let bottom=skyMass(base,w,h,min(y+1u,h-1u),x,next,fract(a));\n"
+    code += "    return mix(top,bottom,fract(b))*f32(w*h)/(TWO_PI*PI*max(s,1e-7));\n"
+    code += "}\n"
+    code += "fn skySample(u:f32,v:f32)->vec4f \x7b\n"
+    code += "    let w=min(scene_meta.env_width,512u);\n"
+    code += "    let h=min(scene_meta.env_height,256u);\n"
+    code += "    let base=3u*scene_meta.env_width*scene_meta.env_height;\n"
+    code += "    let y=cellOf(base,h,v);\n"
+    code += "    let row=base+y;\n"
+    code += "    let start=base+h+1u+y*(w+1u);\n"
+    code += "    let x=cellOf(start,w,u);\n"
+    code += "    let col=start+x;\n"
+    code += "    let fx=tentOffset(clamp((u-env_rgb[col])/massAt(col),0.,1.));\n"
+    code += "    let fy=tentOffset(clamp((v-env_rgb[row])/massAt(row),0.,1.));\n"
+    code += "    let a=(f32(x)+.5+fx)/f32(w);\n"
+    code += "    let b=abs((f32(y)+.5+fy)/f32(h));\n"
+    code += "    let uv=vec2f(a,min(b,2.-b));\n"
+    code += "    let phi=(uv.x-.5)*TWO_PI;\n"
+    code += "    let theta=uv.y*PI;\n"
+    code += "    let s=max(0.,sin(theta));\n"
+    code += "    return vec4f(s*cos(phi),cos(theta),s*sin(phi),directionDensity(uv,s));\n"
+    code += "}\n"
+    code += "fn skyPdf(dir:vec3f)->f32 \x7b\n"
+    code += "    let s=length(dir.xz);\n"
+    code += "    let uv=vec2f(atan2(dir.z,select(1.,dir.x,s>0.))/TWO_PI+.5,atan2(s,dir.y)/PI);\n"
+    code += "    return directionDensity(uv,s);\n"
+    code += "}\n"
+    if glass {
+        code += "fn skyVisibility(ro:vec3f,wi:vec3f)->vec3f \x7breturn visibilityThroughGlass(ro,wi,FAR_T,0xffffffffu);}\n"
+    } else {
+        code += "fn skyVisibility(ro:vec3f,wi:vec3f)->vec3f \x7breturn vec3f(select(0.,1.,shadow_visible(ro,wi,RAY_MIN,FAR_T,0u,false)));}\n"
+    }
+    // Keep the camera, lamp picks and continuation directions on their
+    // original stream when the environment sampler is switched on.
+    if sobol {
+        code += "fn skyPair(state:u32,bounce:u32)->vec2f \x7b\n"
+        code += "    return sobolPoint(scene_meta.frame,gs_hash(streamKey+0x517cc1b7u+bounce*0x9e3779b9u)).xy;\n"
+        code += "}\n"
+    } else {
+        code += "fn skyPair(state:u32,bounce:u32)->vec2f \x7b\n"
+        code += "    var r=gs_hash(state+0x517cc1b7u+bounce*0x9e3779b9u);\n"
+        code += "    let u=gs_rand(&r);\n"
+        code += "    let v=gs_rand(&r);\n"
+        code += "    return vec2f(u,v);\n"
+        code += "}\n"
+    }
+    let defs = code
+    code = at + "\n            "
+    code += "// Match the existing path length. Only combine light and BSDF\n"
+    code += "            // estimates where the BSDF could have continued to the sky.\n"
+    code += "            if bounce<scene_meta.max_bounces \x7b\n"
+    code += "                let pair=skyPair(rng,bounce);\n"
+    code += "                let envLight=skySample(pair.x,pair.y);\n"
+    code += "                let skyDir=envLight.xyz;\n"
+    code += "                let cosLight=dot(n,skyDir);\n"
+    code += "                if cosLight>0. && envLight.w>0. \x7b\n"
+    code += "                    let incoming=load_env(skyDir);\n"
+    code += "                    if any(incoming>vec3f(0)) \x7b\n"
+    code += "                        let vis=skyVisibility(s_ro,skyDir);\n"
+    code += "                        if any(vis>vec3f(0)) \x7b\n"
+    code += "                            let other=eval_openpbr_pdf(mat,n,wo,skyDir);\n"
+    code += "                            let weight=power_heuristic(envLight.w,other);\n"
+    code += "                            let brdf=eval_openpbr_brdf(mat,n,wo,skyDir);\n"
+    code += "                            rad+=thru*brdf*incoming*vis*(cosLight*weight/envLight.w);\n"
+    code += "                        }\n"
+    code += "                    }\n"
+    code += "                }\n"
+    code += "            }\n"
+    let body = rewrite(base, at, code, 1)
+    code = ""
+    code += "var skyWeight=1.;\n"
+    code += "                if bounce>0u && !prev_was_delta \x7b\n"
+    code += "                    skyWeight=power_heuristic(prev_bsdf_pdf,skyPdf(rd));\n"
+    code += "                }\n"
+    code += "                rad+=thru*load_env(rd)*skyWeight;\n"
+    return rewrite(body, "rad = rad + thru * load_env(rd);", code, 1) + "\n" + defs
+}
+
 func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> browser.Value {
     let env = browser.Global()
     let clock = env.performance
@@ -2400,6 +2600,9 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
     }
     if t.panes.length > 0 {
         source = glazing(source, t.mapped)
+    }
+    if t.importance {
+        source = litSkyKernel(source, t.panes.length > 0, t.stratified)
     }
     if t.guided {
         source = guideKernel(source)
@@ -2568,6 +2771,9 @@ func capture(world: browser.Value, options: browser.Value) -> browser.Value {
     let sampling = o.sampling ?? "independent"
     check(sampling == "independent" || sampling == "sobol", "Expected independent or sobol sampling")
     t.stratified = sampling == "sobol" && t.samples > 1
+    let lightSampling = o.environmentSampling ?? "bsdf"
+    check(lightSampling == "bsdf" || lightSampling == "importance", "Expected bsdf or importance sampling for the environment")
+    t.importance = lightSampling == "importance"
     let denoiser = o.denoiser ?? "range"
     check(denoiser == "range" || denoiser == "guided", "Expected range or guided denoiser")
     t.guided = denoiser == "guided" && t.samples > 1 && t.settings[3] > 0
