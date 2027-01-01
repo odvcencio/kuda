@@ -528,6 +528,19 @@ Keep each local light's range close to the surfaces it needs to reach. A lamp in
 
 This runs automatically with a centered perspective projection and a rigid camera. For other cameras the renderer keeps the original light lists. Fog uses the original lists at every depth. The extra masks take 9 KiB per group of 32 lights, up to 72 KiB at a capacity of 256.
 
+## Skip models hidden behind walls
+
+On a dense set, mark a few large opaque surfaces before `scene.show`. Use simple walls, floors or buildings that often cover expensive geometry.
+
+```kd
+let wall = scene.box(world, [0, 2, -3], [8, 4, 0.15], "#797470")
+wall.occluder = true
+```
+
+Kuda draws the marked surfaces into the current camera's depth buffer. It checks each remaining instance against the farthest depth in every tile it touches. A gap keeps the instance visible. Moving a wall or cutting to another camera takes effect on that frame. Shadows and reflections still use their own views. With `std.scene3d`, mark all instances in one mesh with `occluder: true`.
+
+This saves the geometry and shading work of hidden models. It costs an extra depth pass for marked surfaces and a GPU reduction. Try it with a moving camera and measure both clear and obstructed views. Leave it off for sparse or open sets. The default path also runs when all or none of the meshes are marked.
+
 ## Reuse shadow maps as the camera moves
 
 When you orbit a fixed subject, the sun, spotlights and shadowed area lights can reuse their depth maps. Moving a light updates its map. Changing only the camera or a lamp's color leaves the maps intact. A change to any joint pose updates every active map, including shadows cast by objects outside the camera view.

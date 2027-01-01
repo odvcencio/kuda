@@ -893,6 +893,221 @@ func spotLighting(s: browser.Value, fog: bool) -> str {
     return code
 }
 
+// When a handful of walls are all outside the view, skip even the
+// depth pass. This test can only select the original full camera path.
+// All decisions that remove geometry still happen on the GPU.
+func blockBounds(dst: browser.Value, src: browser.Value, mat: browser.Value, p: f64) {
+    let m = browser.Global().Math
+    for i in 0..4 {
+        let j = p + i
+        let a = mat[j]
+        let b = mat[j + 4]
+        let c = mat[j + 8]
+        let d = mat[j + 12]
+        dst[i] = a * src[0] + b * src[1] + c * src[2] + d * src[3]
+        dst[i + 4] = m.abs(a) * src[4] + m.abs(b) * src[5] + m.abs(c) * src[6] + m.abs(d) * src[7]
+    }
+}
+
+func blockList(source: browser.Value, refs: browser.Value, n: f64) -> browser.Value {
+    let z = browser.Object.{ boxes: [], a: [], b: [] }
+    for i in 0..n {
+        let p = 32 * i
+        if (refs[p + 31] & 2) != 0 {
+            if z.boxes.length >= 8 {
+                return browser.Object.{  }
+            }
+            let box = browser.Object.{ bounds: [], joint: 16 * refs[p + 30] }
+            blockBounds(box.bounds, [0, 0, 0, 1, source[p + 24], source[p + 25], source[p + 26], 0], source, p)
+            z.boxes.push(box)
+        }
+    }
+    return z
+}
+
+func skipOcclusion(s: browser.Value, frame: browser.Value, poses: browser.Value) -> bool {
+    let z = s.hiz
+    if !z.boxes || s.beforeCull {
+        return false
+    }
+    let m = browser.Global().Math
+    let p = z.a
+    for box in z.boxes {
+        blockBounds(p, box.bounds, poses, box.joint)
+        blockBounds(z.b, p, frame, 0)
+        blockBounds(p, z.b, frame, 16)
+        let w = p[3] + p[7]
+        if m.abs(p[0]) <= w + p[4] && m.abs(p[1]) <= w + p[5] && p[2] >= -p[6] && p[2] <= w + p[6] {
+            return false
+        }
+    }
+    return true
+}
+
+// Record the same LOD and vertex program as the final opaque pass.
+// Occluders are re-drawn in the final pass to preserve depth ties and
+// draw order. Their count should be small relative to the hidden set.
+func prepareOcclusion(s: browser.Value, work: browser.Value, vertex: browser.Value, depth: browser.Value) {
+    let env = browser.Global()
+    let d = s.device
+    let m = env.Math
+    let z = s.hiz
+    let w = m.ceil(s.width / 16)
+    let h = m.ceil(s.height / 16)
+    let count = w * h + m.ceil(w / 4) * m.ceil(h / 4)
+    let tiles = allocate(s, count * 4, env.GPUBufferUsage.STORAGE)
+    let blockers = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, depthStencil: depth })
+    let entries = [buf(0, s.frame), buf(3, s.world)]
+    if s.temporal {
+        temporalInputs(s, entries)
+    }
+    if s.uvOrigins {
+        entries.push(buf(37, s.uvOrigins))
+    }
+    let bundle = d.createRenderBundleEncoder(browser.Object.{ colorFormats: [], depthStencilFormat: "depth24plus" })
+    bundle.setPipeline(blockers)
+    bundle.setBindGroup(0, bind(s, blockers, entries))
+    for i in 0..s.meshes.length {
+        let mesh = s.meshes[i]
+        if mesh.occluder {
+            bundle.setVertexBuffer(0, mesh.vertices)
+            bundle.setVertexBuffer(1, s.visible, mesh.first * 4, mesh.instances * 4)
+            bundle.setIndexBuffer(mesh.indices, mesh.format)
+            bundle.drawIndexedIndirect(s.args, i * 20)
+        }
+    }
+    z.bundle = [bundle.finish()]
+    let stage = |name: str, inputs: browser.Value, x: f64, y: f64| {
+        let pipe = d.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: work, entryPoint: name } })
+        return browser.Object.{ pipe: pipe, group: bind(s, pipe, inputs), x: x, y: y }
+    }
+    let view = [buf(0, s.frame), buf(3, s.source), buf(5, s.world), buf(6, s.visible), buf(7, s.args)]
+    let reduce = [entry(8, s.depth), buf(9, tiles)]
+    let groups = m.ceil(s.n / 64)
+    z.steps = [stage("depthTiles", reduce, w, h), stage("coarseTiles", reduce, m.ceil(w / 32), m.ceil(h / 32)), stage("fillView", view.concat(reduce), groups, 1)]
+    if s.temporal && s.temporal.settle {
+        z.restore = stage("fullView", view, groups, 1)
+    }
+}
+
+func testOccluders(s: browser.Value, enc: browser.Value) {
+    let depth = browser.Object.{ view: s.depth, depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 1 }
+    let raster = enc.beginRenderPass(browser.Object.{ label: "occluders", colorAttachments: [], depthStencilAttachment: depth })
+    raster.executeBundles(s.hiz.bundle)
+    raster.end()
+    let work = enc.beginComputePass(browser.Object.{ label: "camera occlusion" })
+    for step in s.hiz.steps {
+        work.setPipeline(step.pipe)
+        work.setBindGroup(0, step.group)
+        work.dispatchWorkgroups(step.x, step.y)
+    }
+    work.end()
+}
+
+func depthBoundsShader() -> str {
+    var code = ""
+    code += "// Read the exact occluder samples for this camera, including jitter.\n"
+    code += "// The farthest depth in a tile wins. A single uncovered pixel therefore\n"
+    code += "// keeps any geometry that overlaps its tile.\n"
+    code += "@group(0) @binding(8) var blockerDepth:texture_depth_2d;\n"
+    code += "@group(0) @binding(9) var<storage,read_write> furthest:array<f32>;\n"
+    code += "var<workgroup> depths:array<f32,64>;\n"
+    code += "\n"
+    code += "fn depthSize()->vec2u \x7b\n"
+    code += "    return (textureDimensions(blockerDepth)+15u)/16u;\n"
+    code += "}\n"
+    code += "fn screenZ(p:vec2u,last:vec2u)->f32 \x7b\n"
+    code += "    return textureLoad(blockerDepth,vec2i(min(p,last)),0);\n"
+    code += "}\n"
+    code += "@compute @workgroup_size(8,8)\n"
+    code += "fn depthTiles(@builtin(global_invocation_id) id:vec3u,\n"
+    code += "              @builtin(workgroup_id) tile:vec3u,\n"
+    code += "              @builtin(local_invocation_index) lane:u32) \x7b\n"
+    code += "    let p=id.xy*2u;\n"
+    code += "    let last=textureDimensions(blockerDepth)-1u;\n"
+    code += "    let a=max(screenZ(p,last),screenZ(p+vec2u(1,0),last));\n"
+    code += "    let b=max(screenZ(p+vec2u(0,1),last),screenZ(p+1u,last));\n"
+    code += "    depths[lane]=max(a,b);\n"
+    code += "    workgroupBarrier();\n"
+    code += "    for(var step=16u;step>0u;step/=4u) \x7b\n"
+    code += "        if lane<step \x7b\n"
+    code += "            let hi=max(depths[lane],depths[lane+step]);\n"
+    code += "            let lo=max(depths[lane+step*2u],depths[lane+step*3u]);\n"
+    code += "            depths[lane]=max(hi,lo);\n"
+    code += "        }\n"
+    code += "        workgroupBarrier();\n"
+    code += "    }\n"
+    code += "    if lane==0u \x7bfurthest[tile.y*depthSize().x+tile.x]=depths[0];}\n"
+    code += "}\n"
+    code += "@compute @workgroup_size(8,8)\n"
+    code += "fn coarseTiles(@builtin(global_invocation_id) id:vec3u) \x7b\n"
+    code += "    let fine=depthSize();\n"
+    code += "    let size=(fine+3u)/4u;\n"
+    code += "    if any(id.xy>=size) \x7breturn;}\n"
+    code += "    var z=0.;\n"
+    code += "    let a=id.xy*4u;\n"
+    code += "    let end=min(fine,a+4u);\n"
+    code += "    for(var y=a.y;y<end.y;y++) \x7b\n"
+    code += "        for(var x=a.x;x<end.x;x++) \x7bz=max(z,furthest[y*fine.x+x]);}\n"
+    code += "    }\n"
+    code += "    furthest[fine.x*fine.y+id.y*size.x+id.x]=z;\n"
+    code += "}\n"
+    code += "\n"
+    code += "fn behindDepth(clip:mat4x4f,bounds:vec3f)->bool \x7b\n"
+    code += "    let p=clip[3];\n"
+    code += "    let r=clipRadius(clip,bounds);\n"
+    code += "    let pad=1.e-5*(abs(p)+r+vec4f(1.));\n"
+    code += "    if p.w<=r.w+pad.w || p.z<=r.z+pad.z \x7breturn false;}\n"
+    code += "    let ndc=p.xy/p.w;\n"
+    code += "    let span=(r.xy+pad.xy+abs(ndc)*(r.w+pad.w))/(p.w-r.w-pad.w);\n"
+    code += "    let size=vec2f(textureDimensions(blockerDepth));\n"
+    code += "    let center=(vec2f(.5)+ndc*vec2f(.5,-.5))*size;\n"
+    code += "    // Include a full pixel for sample jitter and raster edge rounding.\n"
+    code += "    let extent=span*.5*size+1.;\n"
+    code += "    let limit=size-1.;\n"
+    code += "    var low=vec2u(clamp(center-extent,vec2f(0.),limit))/16u;\n"
+    code += "    var high=vec2u(clamp(center+extent,vec2f(0.),limit))/16u;\n"
+    code += "    let fine=depthSize();\n"
+    code += "    var stride=fine.x;\n"
+    code += "    var first=0u;\n"
+    code += "    if any(high-low>=vec2u(4)) \x7b\n"
+    code += "        low/=4u;\n"
+    code += "        high/=4u;\n"
+    code += "        first=fine.x*fine.y;\n"
+    code += "        stride=(stride+3u)/4u;\n"
+    code += "        if any(high-low>=vec2u(12)) \x7breturn false;}\n"
+    code += "    }\n"
+    code += "    var z=0.;\n"
+    code += "    for(var y=low.y;y<=high.y;y++) \x7b\n"
+    code += "        for(var x=low.x;x<=high.x;x++) \x7b\n"
+    code += "            z=max(z,furthest[first+y*stride+x]);\n"
+    code += "            if z>=1. \x7breturn false;}\n"
+    code += "        }\n"
+    code += "    }\n"
+    code += "    // Pull z_clip > z * w_clip back into object space. Bounding Z and\n"
+    code += "    // W separately loses their correlation under perspective projection.\n"
+    code += "    let plane=vec4f(0,0,1,-z)*clip;\n"
+    code += "    return plane.w>dot(abs(plane.xyz),bounds)+pad.z+pad.w;\n"
+    code += "}\n"
+    code += "\n"
+    code += "@compute @workgroup_size(64)\n"
+    code += "fn fillView(@builtin(global_invocation_id) id:vec3u) \x7b\n"
+    code += "    if id.x>=arrayLength(&objects) \x7breturn;}\n"
+    code += "    let src=objects[id.x];\n"
+    code += "    if (src.refs.w&2u)!=0u \x7breturn;}\n"
+    code += "    let clip=f.projection*f.view*world[id.x].model;\n"
+    code += "    if outside(clip[3],clipRadius(clip,src.bounds.xyz)) \x7breturn;}\n"
+    code += "    if !behindDepth(clip,src.bounds.xyz) \x7b appendCamera(id,src,clip); }\n"
+    code += "}\n"
+    code += "\n"
+    code += "@compute @workgroup_size(64)\n"
+    code += "fn fullView(@builtin(global_invocation_id) id:vec3u) \x7b\n"
+    code += "    if id.x>=arrayLength(&objects) \x7breturn;}\n"
+    code += "    appendCamera(id,objects[id.x],f.projection*f.view*world[id.x].model);\n"
+    code += "}\n"
+    return code
+}
+
 func pipelines(s: browser.Value, atlas: browser.Value) {
     let d = s.device
     if s.irradiance || (s.decalViews && s.decalViews.length > 1) || (s.grainViews && s.grainViews.length > 1) {
@@ -937,6 +1152,11 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
         inputs.push(buf(1, s.lights), buf(31, s.spots.axes))
     }
     s.inputs = bind(s, s.prepare, inputs)
+    if s.hiz && s.hiz.boxes {
+        ranges.occlude = 0
+        s.hiz.all = d.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: work, entryPoint: "prepare", constants: ranges } })
+        s.hiz.inputs = bind(s, s.hiz.all, inputs)
+    }
     s.bins = bind(s, s.cluster, [buf(0, s.frame), buf(1, s.lights), buf(2, s.masks)])
     let ids = browser.Object.{ arrayStride: 4, stepMode: "instance", attributes: [attr(3, 0, "uint32")] }
     let streams = [meshLayout(), ids]
@@ -973,6 +1193,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     }
     if s.screen {
         fragment.constants = browser.Global().Object.assign(fragment.constants ?? browser.Object.{  }, s.screen)
+    }
+    if s.hiz {
+        prepareOcclusion(s, work, vertex, depth)
     }
     // Dense scenes can spend more time shading hidden fragments than
     // projecting the same geometry twice. A depth prepass uses the same
@@ -1244,6 +1467,7 @@ func geometry(s: browser.Value, config: browser.Value) {
         captured = browser.New(env.Uint32Array, n)
     }
     var index = 0
+    var blockers = 0
     for item in config.meshes {
         let dynamic = (item.motionExtent ?? null) != null
         let mesh = meshBuffers(s.device, s.owned, item.vertices, item.indices, dynamic)
@@ -1251,6 +1475,11 @@ func geometry(s: browser.Value, config: browser.Value) {
             trackVertices(s, item, mesh)
         }
         mesh.dynamicShadow = item.dynamicShadow ?? false
+        mesh.occluder = item.occluder ?? false
+        require(browser.Type(mesh.occluder) == "boolean", "occluder must be a boolean")
+        if mesh.occluder {
+            blockers += 1
+        }
         mesh.first = index
         mesh.offset = nCapture
         mesh.instances = item.rows.length / 20
@@ -1263,6 +1492,7 @@ func geometry(s: browser.Value, config: browser.Value) {
             low.first = mesh.first + n
             low.instances = mesh.instances
             low.secondary = true
+            low.occluder = mesh.occluder
             mesh.low = low
             s.meshes.push(low)
             for axis in 0..3 {
@@ -1314,6 +1544,9 @@ func geometry(s: browser.Value, config: browser.Value) {
             if item.motionExtent {
                 refs[p + 31] = 1
             }
+            if mesh.occluder {
+                refs[p + 31] |= 2
+            }
             if captured && item.reflect != false && (s.probe.dynamic || (!item.motionExtent && refs[p + 30] == 0)) {
                 captured[nCapture] = index
                 nCapture += 1
@@ -1326,6 +1559,9 @@ func geometry(s: browser.Value, config: browser.Value) {
         s.probe.ids = send(s, captured.subarray(0, nCapture), u.VERTEX)
     }
     s.n = n
+    if blockers > 0 && blockers < config.meshes.length {
+        s.hiz = blockList(source, refs, n)
+    }
     s.source = send(s, source, u.STORAGE)
     if offsets {
         s.uvOrigins = send(s, offsets, u.STORAGE)
@@ -1894,8 +2130,17 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
     }
     enc.copyBufferToBuffer(s.initial, 0, s.args, 0, s.args.size)
     let work = enc.beginComputePass(browser.Object.{  })
-    work.setPipeline(s.prepare)
-    work.setBindGroup(0, s.inputs)
+    if s.hiz && skipOcclusion(s, frame, poses) {
+        s.hiz.active = false
+        work.setPipeline(s.hiz.all)
+        work.setBindGroup(0, s.hiz.inputs)
+    } else {
+        if s.hiz {
+            s.hiz.active = true
+        }
+        work.setPipeline(s.prepare)
+        work.setBindGroup(0, s.inputs)
+    }
     work.dispatchWorkgroups(env.Math.ceil(s.n / 64))
     work.setPipeline(s.cluster)
     work.setBindGroup(0, s.bins)
@@ -1926,6 +2171,9 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
     }
     if s.mirror {
         project(s, enc, "reflection")
+    }
+    if s.hiz && s.hiz.active {
+        testOccluders(s, enc)
     }
     project(s, enc, "scene")
     if s.temporal {
@@ -2117,6 +2365,9 @@ func culling(s: browser.Value) -> str {
     code += "@group(0) @binding(6) var<storage, read_write> ids: array<u32>;\n"
     code += "@group(0) @binding(7) var<storage, read_write> draws: array<Draw>;\n"
     // Slot zero belongs to the camera. An omitted pass compiles out.
+    if s.hiz {
+        code += "override occlude:bool=true;\n"
+    }
     code += "override shadowSlot: u32 = 0u;\n"
     code += "override shadowFirst: u32 = 0u;\n"
     code += "override reflectionSlot: u32 = 0u;\n"
@@ -2168,7 +2419,12 @@ func culling(s: browser.Value) -> str {
     code += "            appendView(vp*mirror,src.bounds.xyz,src.refs.xy,id.x,reflectionSlot,reflectionFirst);\n"
     code += "        }\n"
     code += "    }\n"
-    code += "    let clip = vp * m;\n"
+    if s.hiz {
+        code += "    if !occlude || (src.refs.w&2u)!=0u " + open + " appendCamera(id,src,vp*m); }\n}\n"
+        code += "fn appendCamera(id:vec3u,src:Source,clip:mat4x4f) " + open + "\n"
+    } else {
+        code += "    let clip = vp * m;\n"
+    }
     code += "    let r = clipRadius(clip,src.bounds.xyz);\n"
     code += "    if (!outside(clip[3],r)) " + open + "\n"
     // A low-detail draw owns the matching range in the second half of
@@ -2187,6 +2443,9 @@ func culling(s: browser.Value) -> str {
     code += "    }\n"
     code += "}\n"
     code += "\n"
+    if s.hiz {
+        code += depthBoundsShader()
+    }
     if s.banks > 1 {
         // The boxes below assume a centered perspective lens and a rigid
         // camera. The Gram matrix tolerance admits rounded unit axes.
@@ -3641,6 +3900,17 @@ func refineScene3D(s: browser.Value) -> bool {
     let d = s.device
     d.queue.writeBuffer(h.uniform, 0, v)
     let enc = d.createCommandEncoder()
+    if s.hiz && s.hiz.active && h.refined == 1 {
+        // The nine still taps use different pixel offsets. Rebuild the full
+        // camera list once so newly exposed edges survive every tap.
+        enc.copyBufferToBuffer(s.initial, 0, s.args, 0, s.meshes.length * 20)
+        let step = s.hiz.restore
+        let work = enc.beginComputePass(browser.Object.{  })
+        work.setPipeline(step.pipe)
+        work.setBindGroup(0, step.group)
+        work.dispatchWorkgroups(step.x)
+        work.end()
+    }
     project(s, enc, "scene")
     resolveTemporal(s, enc)
     renderFilm(s.film, enc, s.context.getCurrentTexture().createView(), v.subarray(16, 32))
@@ -3679,7 +3949,7 @@ func velocityShader() -> str {
     code += "    let old = history.view * prior[v.id].model * vec4f(v.pos,1);\n"
     code += "    let prev = history.projection * old;\n"
     code += "    // A changing vertex stream has no previous local position.\n"
-    code += "    let dynamic = sources[32u*v.id+31u] != 0u;\n"
+    code += "    let dynamic = (sources[32u*v.id+31u]&1u) != 0u;\n"
     code += "    let depth = select(abs(old.z),-1.0,dynamic || prev.w<=1e-6);\n"
     code += "    let shift = history.sample.xy * history.size.zw * vec2f(2,-2);\n"
     code += "    let clip = basic.clip + vec4f(shift*basic.clip.w,0,0);\n"

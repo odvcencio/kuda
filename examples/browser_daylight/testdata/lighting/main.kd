@@ -5429,6 +5429,133 @@ func movingShadows(device: browser.Value) {
     return [dark, bright, again, pair.drawn]
 }
 
+func drawCounts(r: browser.Value) {
+    let env = browser.Global()
+    let device = r.device
+    let bytes = r.args.size
+    let buf = device.createBuffer(browser.Object.{ size: bytes, usage: env.GPUBufferUsage.COPY_DST + env.GPUBufferUsage.MAP_READ })
+    let enc = device.createCommandEncoder()
+    enc.copyBufferToBuffer(r.args, 0, buf, 0, bytes)
+    device.queue.submit([enc.finish()])
+    browser.Await(buf.mapAsync(env.GPUMapMode.READ))
+    let args = browser.New(env.Uint32Array, buf.getMappedRange())
+    let counts = []
+    for i in 0..bytes / 20 {
+        counts.push(args[i * 5 + 1])
+    }
+    buf.unmap()
+    buf.destroy()
+    return counts
+}
+
+func checkVisibility(s: browser.Value, p: browser.Value, expected: str) {
+    let row = browser.Await(scan(s, p.test))
+    let args = browser.Await(drawCounts(p.test))
+    let ref = browser.Await(scan(s, p.ref))
+    for i in 0..row.length {
+        expect(row[i] == ref[i], "Occlusion changed the image at " + browser.Global().String(i))
+    }
+    expect(args.join(",") == expected, "Expected " + expected + " visible, got " + args.join(","))
+    return row[512]
+}
+
+func cameraOcclusion(device: browser.Value) {
+    let s = fixture(device)
+    let c = s.config
+    let rear = panel(0, -2, 0.24, 0)
+    rear.rows[5] = 0.24
+    rear.rows[16] = 0
+    rear.surface[3] = 1
+    let wall = panel(0, -1, 0.8, 1)
+    wall.rows[5] = 0.8
+    wall.rows[17] = 0
+    wall.surface[3] = 1
+    wall.occluder = true
+    c.environment = browser.Object.{ sky: [0, 0, 0], ground: [0, 0, 0] }
+    c.meshes = [rear, wall]
+    s.frame[42] = -0.25
+    s.frame[63] = 1
+    let pair = browser.Object.{ test: open(s) }
+    wall.occluder = false
+    pair.ref = open(s)
+    let hidden = browser.Await(checkVisibility(s, pair, "0,1,1,1"))
+    s.poses[28] = 0.77
+    let edge = browser.Await(checkVisibility(s, pair, "1,1,1,1"))
+    s.poses[28] = 1.5
+    let shown = browser.Await(checkVisibility(s, pair, "1,1,1,1"))
+    s.poses[28] = 3
+    browser.Await(checkVisibility(s, pair, "1,0,1,0"))
+    expect(!pair.test.hiz.active, "Offscreen wall cost a depth pass")
+    pair.test.beforeCull = |encoder: browser.Value| {}
+    browser.Await(checkVisibility(s, pair, "1,0,1,0"))
+    expect(pair.test.hiz.active, "Stale CPU pose used before GPU updates")
+    pair.test.beforeCull = null
+    s.poses[28] = 0
+    browser.Await(checkVisibility(s, pair, "0,1,1,1"))
+    s.frame[12] = 1.6
+    browser.Await(checkVisibility(s, pair, "1,1,1,1"))
+    s.frame[12] = 0
+    s.poses[14] = 1.5
+    browser.Await(checkVisibility(s, pair, "1,1,1,1"))
+    s.poses[14] = 0
+    scene3d.destroyScene3D(pair.ref)
+    scene3d.destroyScene3D(pair.test)
+    expect(hidden > 100 && shown < 10, "The wall should uncover the back panel")
+    // The back card is visible through a one-pixel opening. Slide
+    // one of the two walls by one pixel to close the opening.
+    let left = panel(-0.5, -1, 0.5, 0)
+    let right = panel(0.5078125, -1, 0.5, 1)
+    left.occluder = true
+    right.occluder = true
+    c.meshes = [rear, left, right]
+    let slit = browser.Object.{ test: open(s) }
+    left.occluder = false
+    right.occluder = false
+    slit.ref = open(s)
+    browser.Await(checkVisibility(s, slit, "1,1,1,1,1,1"))
+    s.poses[28] = -0.0078125
+    browser.Await(checkVisibility(s, slit, "0,1,1,1,1,1"))
+    s.poses[28] = 0
+    scene3d.destroyScene3D(slit.ref)
+    scene3d.destroyScene3D(slit.test)
+    c.meshes = [rear, wall]
+    // Exercise the low detail slots on both meshes, atlas offsets,
+    // motion data, a second depth pass and the nine quiet samples.
+    let env = browser.Global()
+    for card in c.meshes {
+        card.lod = browser.Object.{ vertices: card.vertices, indices: card.indices, radius: 900 }
+    }
+    wall.uvRects = browser.New(env.Float32Array, [0, 0, 1, 1])
+    c.film = browser.Object.{ temporal: browser.Object.{ settle: true }, bloom: 0, grain: 0, vignette: 0, occlusion: 0 }
+    c.prepass = true
+    wall.occluder = true
+    let detailed = open(s)
+    wall.occluder = false
+    let full = open(s)
+    let pair2 = browser.Object.{ test: detailed, ref: full }
+    browser.Await(checkVisibility(s, pair2, "0,0,0,1,1,0,1,0"))
+    s.poses[28] = 1.5
+    browser.Await(checkVisibility(s, pair2, "0,1,0,1,1,0,1,0"))
+    s.poses[28] = 0
+    browser.Await(checkVisibility(s, pair2, "0,0,0,1,1,0,1,0"))
+    for i in 0..9 {
+        scene3d.refineScene3D(detailed)
+        scene3d.refineScene3D(full)
+    }
+    let final = browser.Await(drawCounts(detailed))
+    expect(final.join(",") == "0,1,0,1,1,0,1,0", "Stationary taps reused a jittered result")
+    scene3d.destroyScene3D(full)
+    scene3d.destroyScene3D(detailed)
+    wall.occluder = 1
+    let invalid = browser.Try(|unused: browser.Value| {
+        scene3d.destroyScene3D(open(s))
+        return false
+    }, |error: browser.Value| true)
+    expect(invalid, "Invalid occluder flag")
+    s.image.destroy()
+    return [hidden, edge, shown]
+}
+
 func run() {
     let env = browser.Global()
     let adapter = browser.Await(env.navigator.gpu.requestAdapter())
@@ -5445,6 +5572,7 @@ func run() {
     report.photoViews = browser.Await(photoViews(device))
     report.shadowReuse = browser.Await(shadowReuse(device))
     report.movingShadows = browser.Await(movingShadows(device))
+    report.occlusion = browser.Await(cameraOcclusion(device))
     report.waveSpikes = browser.Await(waveSpikes(device))
     report.fieldCheck = browser.Await(fieldCheck(device))
     report.traceGrid = browser.Await(traceGrid(device))
