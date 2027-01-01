@@ -870,6 +870,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
             blank.targets.push(browser.Object.{ format: "rgba16float", writeMask: 0 })
             temporalInputs(s, bindings)
         }
+        if s.uvOrigins {
+            bindings.push(buf(37, s.uvOrigins))
+        }
         s.prime = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, fragment: blank, depthStencil: depth })
         s.priming = bind(s, s.prime, bindings)
         test = browser.Object.{ format: "depth24plus", depthCompare: "equal", depthWriteEnabled: false }
@@ -897,6 +900,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     s.albedo = atlas.createView(browser.Object.{ dimension: "2d-array" })
     s.filter = sampler
     base.push(entry(4, s.albedo), entry(5, sampler), entry(6, s.shadow), entry(7, pcf))
+    if s.uvOrigins {
+        base.push(buf(37, s.uvOrigins))
+    }
     if s.panels {
         base.push(buf(34, s.panels.axes))
     }
@@ -960,6 +966,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
         }
         if s.decals {
             reflected.push(entry(36, s.decalMap))
+        }
+        if s.uvOrigins {
+            reflected.push(buf(37, s.uvOrigins))
         }
         s.mirror.group = bind(s, s.mirror.pipe, reflected)
         s.mirror.image = texture(s, dims, reflectedFormat, t.RENDER_ATTACHMENT + t.TEXTURE_BINDING).createView()
@@ -1072,6 +1081,29 @@ func vertexBuffer(s: browser.Value, item: browser.Value) -> browser.Value {
     return s.streams.get(item).vertices
 }
 
+// Resolve the affine UV transform once, before the camera, shadows
+// and reflections compact their instance lists in different orders.
+// The result is [origin U, origin V, scale U, scale V].
+@export("instanceUV")
+func instanceUV(item: browser.Value, index: f64) -> browser.Value {
+    let env = browser.Global()
+    let count = item.rows.length / 20
+    require(env.Number.isInteger(index) && index >= 0 && index < count, "invalid UV instance index")
+    let rects = item.uvRects ?? null
+    if rects == null {
+        return [0, 0, item.surface[1], item.surface[2]]
+    }
+    require(env.ArrayBuffer.isView(rects) && rects.constructor == env.Float32Array && rects.length == count * 4, "expected one Float32 UV rectangle per instance")
+    let k = index * 4
+    let u = rects[k]
+    let v = rects[k + 1]
+    let w = rects[k + 2]
+    let h = rects[k + 3]
+    // Allow one float32 rounding error when two fractions sum to one.
+    require(u >= 0 && v >= 0 && u < 1 && v < 1 && w > 0 && h > 0 && w <= 1 && h <= 1 && u + w <= 1.00000012 && v + h <= 1.00000012, "invalid instance UV rectangle")
+    return [u, v, w * item.surface[1], h * item.surface[2]]
+}
+
 // Each draw owns a fixed range of source and compacted instance IDs.
 // The GPU writes instanceCount. No indirect first-instance feature is needed.
 func geometry(s: browser.Value, config: browser.Value) {
@@ -1083,6 +1115,9 @@ func geometry(s: browser.Value, config: browser.Value) {
         n += item.rows.length / 20
     }
     require(n > 0 && n * 128 <= s.device.limits.maxStorageBufferBindingSize && env.Math.ceil(n / 64) <= s.device.limits.maxComputeWorkgroupsPerDimension, "invalid scene size")
+    // Per-instance scale already fits the surface row. Allocate only
+    // the two extra floats for the offset when the scene uses an atlas.
+    var offsets = null
     let source = browser.New(env.Float32Array, n * 32)
     let refs = browser.New(env.Uint32Array, source.buffer)
     var captured = null
@@ -1130,10 +1165,21 @@ func geometry(s: browser.Value, config: browser.Value) {
                 s.fullPBR = true
             }
         }
+        let atlas = (item.uvRects ?? null) != null
         for i in 0..mesh.instances {
             let p = 32 * index
             source.set(item.rows.subarray(20 * i, 20 * i + 20), p)
             source.set(item.surface, p + 20)
+            if atlas {
+                let uv = instanceUV(item, i)
+                if !offsets {
+                    offsets = browser.New(env.Float32Array, n * 2)
+                }
+                offsets[2 * index] = uv[0]
+                offsets[2 * index + 1] = uv[1]
+                source[p + 21] = uv[2]
+                source[p + 22] = uv[3]
+            }
             source.set(mesh.extent, p + 24)
             source[p + 27] = threshold
             refs[p + 28] = slot
@@ -1159,6 +1205,9 @@ func geometry(s: browser.Value, config: browser.Value) {
     }
     s.n = n
     s.source = send(s, source, u.STORAGE)
+    if offsets {
+        s.uvOrigins = send(s, offsets, u.STORAGE)
+    }
     let use = if config.film && config.film.temporal {
         u.STORAGE + u.COPY_SRC
     } else {
@@ -2356,6 +2405,9 @@ func lighting(s: browser.Value) -> str {
     }
     code += "@group(0) @binding(2) var<storage, read> clusters: array<u32>;\n"
     code += "@group(0) @binding(3) var<storage, read> world: array<Row>;\n"
+    if s.uvOrigins {
+        code += "@group(0) @binding(37) var<storage,read> uvOrigins: array<vec2f>;\n"
+    }
     code += "@group(0) @binding(4) var atlas: texture_2d_array<f32>;\n"
     code += "@group(0) @binding(5) var repeatUV: sampler;\n"
     code += "@group(0) @binding(6) var depthMap: texture_depth_2d;\n"
@@ -2399,7 +2451,12 @@ func lighting(s: browser.Value) -> str {
     code += "    let b = mat3x3f(m[0].xyz,m[1].xyz,m[2].xyz);\n"
     code += "    let len = vec3f(dot(b[0],b[0]),dot(b[1],b[1]),dot(b[2],b[2]));\n"
     code += "    let normal = normalize(b*(v.normal/max(len,vec3f(1e-10))));\n"
-    code += "    return Varying(f.projection * f.view * p,p.xyz,normal,v.uv*item.surface.yz,item.tint,item.surface.xw);\n"
+    let offsetUV = if s.uvOrigins {
+        "+uvOrigins[v.id]"
+    } else {
+        ""
+    }
+    code += "    return Varying(f.projection * f.view * p,p.xyz,normal,v.uv*item.surface.yz" + offsetUV + ",item.tint,item.surface.xw);\n"
     code += "}\n"
     code += "@vertex fn surface(v: Vertex) -> Varying " + open + " return transform(v); }\n"
     code += "@fragment fn prime() " + open + " }\n"
@@ -4717,6 +4774,9 @@ func probePipelines(s: browser.Value, module: browser.Value, streams: browser.Va
         }
         if s.decals {
             inputs.push(entry(36, s.decalMap))
+        }
+        if s.uvOrigins {
+            inputs.push(buf(37, s.uvOrigins))
         }
         let group = bind(s, p.render, inputs)
         let item = browser.Object.{ view: mipView(p.texture, face, 0), group: group, levels: [] }
