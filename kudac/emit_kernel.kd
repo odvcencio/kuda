@@ -14,6 +14,7 @@ const (
     KMaxConsts: u32 = 128
     KMaxSpvHead: u32 = 64
     KMaxSpvEntry: u32 = 256
+    KMaxSpvExec: u32 = 128
     KMaxSpvDec: u32 = 1024
     KMaxSpvTypes: u32 = 1024
     KMaxSpvBody: u32 = 4096
@@ -108,6 +109,7 @@ const (
     SpvOpLogicalOr: u32 = 166
     SpvOpLogicalAnd: u32 = 167
     SpvOpLogicalNot: u32 = 168
+    SpvOpIsNan: u32 = 156
     SpvOpSelect: u32 = 169
     SpvOpIEqual: u32 = 170
     SpvOpINotEqual: u32 = 171
@@ -117,6 +119,7 @@ const (
     SpvOpULessThanEqual: u32 = 178
     SpvOpFOrdEqual: u32 = 180
     SpvOpFOrdNotEqual: u32 = 182
+    SpvOpFUnordNotEqual: u32 = 183
     SpvOpFOrdLessThan: u32 = 184
     SpvOpFOrdGreaterThan: u32 = 186
     SpvOpFOrdLessThanEqual: u32 = 188
@@ -227,6 +230,8 @@ var kw_store_node: u32
 
 var kw_uses_tanh: bool
 
+var kw_uses_bare_tanh: bool
+
 var kw_uses_bf16: bool
 
 // SPIR-V scratch sections (guarantee strict logical section order).
@@ -237,6 +242,10 @@ var spv_head_len: u32
 var spv_entry: [256]u32
 
 var spv_entry_len: u32
+
+var spv_exec: [128]u32
+
+var spv_exec_len: u32
 
 var spv_dec: [1024]u32
 
@@ -274,6 +283,7 @@ func km_reset_work() {
     kw_node_count = 0
     kw_store_node = IR_NONE
     kw_uses_tanh = false
+    kw_uses_bare_tanh = false
     kw_uses_bf16 = false
     km_local_count = 0
 }
@@ -419,7 +429,10 @@ func km_push_node(op: u8, ty: u8, a: u32, b: u32, c: u32) -> u32 {
 }
 
 func km_reserved_name(name: str) -> bool {
-    return name == "_" || name == "params" || name == "gid" || name == "kernel" || name == "device" || name == "constant" || name == "thread" || name == "uniform" || name == "storage" || name == "select" || name == "fn" || name == "func" || name == "let" || name == "var" || name == "const" || name == "struct" || name == "return" || name == "if" || name == "else" || name == "for" || name == "while" || name == "void" || name == "bool" || name == "f32" || name == "u32" || name == "float" || name == "uint" || name == "vec3"
+    if name.len == 0 || name.starts_with("__") || name.starts_with("kuda_k") {
+        return true
+    }
+    return name == "_" || name == "params" || name == "gid" || name == "idx" || name == "kernel" || name == "device" || name == "constant" || name == "thread" || name == "uniform" || name == "storage" || name == "select" || name == "fn" || name == "func" || name == "let" || name == "var" || name == "const" || name == "struct" || name == "return" || name == "if" || name == "else" || name == "for" || name == "while" || name == "loop" || name == "switch" || name == "case" || name == "default" || name == "break" || name == "continue" || name == "discard" || name == "override" || name == "alias" || name == "module" || name == "align" || name == "enable" || name == "requires" || name == "diagnostic" || name == "true" || name == "false" || name == "null" || name == "void" || name == "bool" || name == "f16" || name == "f32" || name == "f64" || name == "i32" || name == "u32" || name == "int" || name == "uint" || name == "long" || name == "short" || name == "char" || name == "float" || name == "double" || name == "half" || name == "vec2" || name == "vec3" || name == "vec4" || name == "mat2" || name == "mat3" || name == "mat4" || name == "array" || name == "ptr" || name == "sampler" || name == "texture" || name == "private" || name == "workgroup" || name == "function" || name == "read" || name == "write" || name == "read_write" || name == "auto" || name == "register" || name == "static" || name == "extern" || name == "inline" || name == "typedef" || name == "namespace" || name == "using" || name == "class" || name == "union" || name == "enum" || name == "template" || name == "typename"
 }
 
 func km_has_kernel_attr(src: []u8, di: u32) -> bool {
@@ -729,6 +742,7 @@ func km_math_call(src: []u8, n: u32, depth: u32) -> u32 {
             return IR_NONE
         }
         kw_uses_tanh = true
+        kw_uses_bare_tanh = true
         return km_push_node(KETanh, KTyF32, x, 0, 0)
     }
     return IR_NONE
@@ -857,19 +871,12 @@ func km_parse_expr(src: []u8, n: u32, depth: u32) -> u32 {
         }
         return km_push_node(KESelect, KTyF32, cond, t_val, f_val)
     }
-    if kind != lw_s_binary_expr && kind != lw_s_assign_stmt {
+    if kind != lw_s_binary_expr {
         return IR_NONE
     }
     let lhs_n = lw_first[n]
-    var op = fl_text(src, lw_next[lhs_n])
-    var rhs_n = lw_last[n]
-    if kind == lw_s_assign_stmt {
-        if op != "+=" && op != "-=" && op != "*=" && op != "/=" {
-            return IR_NONE
-        }
-        op = str.slice(op, 0, 1)
-        rhs_n = lw_next[lw_next[lhs_n]]
-    }
+    let op = fl_text(src, lw_next[lhs_n])
+    let rhs_n = lw_last[n]
     let l = km_parse_expr(src, lhs_n, depth + 1)
     let r = km_parse_expr(src, rhs_n, depth + 1)
     if l == IR_NONE || r == IR_NONE {
@@ -988,21 +995,41 @@ func km_parse_body(src: []u8, block: u32) -> bool {
     if fl_sym(store) != lw_s_assign_stmt || lw_next[store] != lw_last[body] || km_index(src, lw_first[store]) != kw_out_param {
         return false
     }
-    var rhs_node: u32 = store
     if lw_eq(src, lw_next[lw_first[store]], "=") {
-        rhs_node = lw_after(src, store, "=")
-    } else if kw_out_bf16 {
-        return false
-    }
-    if kw_out_bf16 {
-        let arg = km_parse_bf16_store_arg(src, rhs_node)
-        if arg == 0 {
+        let rhs_node = lw_after(src, store, "=")
+        if kw_out_bf16 {
+            let arg = km_parse_bf16_store_arg(src, rhs_node)
+            if arg == 0 {
+                return false
+            }
+            kw_uses_bf16 = true
+            kw_store_node = km_parse_expr(src, arg, 1)
+        } else {
+            kw_store_node = km_parse_expr(src, rhs_node, 0)
+        }
+    } else {
+        if kw_out_bf16 {
             return false
         }
-        kw_uses_bf16 = true
-        kw_store_node = km_parse_expr(src, arg, 1)
-    } else {
-        kw_store_node = km_parse_expr(src, rhs_node, 0)
+        let op = fl_text(src, lw_next[lw_first[store]])
+        var k: u8
+        if op == "+=" {
+            k = KEAdd
+        } else if op == "-=" {
+            k = KESub
+        } else if op == "*=" {
+            k = KEMul
+        } else if op == "/=" {
+            k = KEDiv
+        } else {
+            return false
+        }
+        let lhs_v = km_push_node(KELoadSlice, KTyF32, kw_out_param, 0, 0)
+        let rhs_v = km_parse_expr(src, lw_next[lw_next[lw_first[store]]], 0)
+        if lhs_v == IR_NONE || rhs_v == IR_NONE || kw_nodes[rhs_v].ty != KTyF32 {
+            return false
+        }
+        kw_store_node = km_push_node(k, KTyF32, lhs_v, rhs_v, 0)
     }
     if kw_store_node == IR_NONE || kw_nodes[kw_store_node].ty != KTyF32 {
         return false
@@ -1020,8 +1047,17 @@ func km_parse_module(blob: []u8, src: []u8, allow_bf16: bool) -> bool {
     km_shadows_tanh = false
     var any_kernel = false
     for di in 0..g_ast_decl_count {
-        if ast_kind[di] == AST_DECL_FN && km_has_kernel_attr(src, di) {
-            any_kernel = true
+        if ast_kind[di] == AST_DECL_FN {
+            let fn0 = ast_cst_node[di]
+            if fn0 != 0 {
+                let name0 = lw_next[lw_first[fn0]]
+                if fl_sym(name0) == g_sym_identifier && lw_eq(src, name0, "tanh") {
+                    km_shadows_tanh = true
+                }
+            }
+            if km_has_kernel_attr(src, di) {
+                any_kernel = true
+            }
         }
     }
     if !any_kernel && g_ast_attr_count != 0 {
@@ -1070,7 +1106,7 @@ func km_parse_module(blob: []u8, src: []u8, allow_bf16: bool) -> bool {
         if !km_parse_body(src, block) {
             return false
         }
-        if kw_uses_tanh && km_shadows_tanh {
+        if kw_uses_bare_tanh && km_shadows_tanh {
             return false
         }
         km_save_work(km_kernel_count)
@@ -1132,7 +1168,7 @@ func km_emit_ptx(src: []u8) -> u32 {
             }
         }
         km_put("    .param .u32 elements\n)\n{\n")
-        km_put("    .reg .pred %done;\n    .reg .u32 %n, %block, %width, %thread;\n")
+        km_put("    .reg .pred %done, %knan;\n    .reg .u32 %n, %block, %width, %thread;\n")
         km_put("    .reg .u64 %i, %size, %offset, %addr<")
         km_u32(KMaxParams)
         km_put(">;\n    .reg .f32 %vf<")
@@ -1255,7 +1291,11 @@ func km_emit_ptx(src: []u8) -> u32 {
                     if nd.op == KEEq {
                         km_put("eq")
                     } else if nd.op == KENe {
-                        km_put("ne")
+                        if aty == KTyF32 {
+                            km_put("neu")
+                        } else {
+                            km_put("ne")
+                        }
                     } else if nd.op == KELt {
                         km_put("lt")
                     } else if nd.op == KELe {
@@ -1313,16 +1353,29 @@ func km_emit_ptx(src: []u8) -> u32 {
                 km_id(", %vf", nd.a)
                 km_put(";\n")
                 km_ptx_tanh(ni)
-            } else if nd.op == KEMin {
-                km_id("    min.f32 %vf", ni)
+            } else if nd.op == KEMin || nd.op == KEMax {
+                if nd.op == KEMin {
+                    km_id("    min.f32 %vf", ni)
+                } else {
+                    km_id("    max.f32 %vf", ni)
+                }
                 km_id(", %vf", nd.a)
                 km_id(", %vf", nd.b)
                 km_put(";\n")
-            } else if nd.op == KEMax {
-                km_id("    max.f32 %vf", ni)
-                km_id(", %vf", nd.a)
+                km_id("    setp.nan.f32 %knan, %vf", nd.b)
                 km_id(", %vf", nd.b)
                 km_put(";\n")
+                km_id("    selp.f32 %vf", ni)
+                km_id(", %vf", nd.b)
+                km_id(", %vf", ni)
+                km_put(", %knan;\n")
+                km_id("    setp.nan.f32 %knan, %vf", nd.a)
+                km_id(", %vf", nd.a)
+                km_put(";\n")
+                km_id("    selp.f32 %vf", ni)
+                km_id(", %vf", nd.a)
+                km_id(", %vf", ni)
+                km_put(", %knan;\n")
             } else if nd.op == KEFma {
                 km_id("    fma.rn.f32 %vf", ni)
                 km_id(", %vf", nd.a)
@@ -1365,6 +1418,8 @@ func km_wgsl_ty(ty: u8) -> str {
     return "bool"
 }
 
+// Each kernel receives its own @group(k) / DescriptorSet k binding space.
+// Modules with more than 4 kernels require raising WebGPU maxBindGroups.
 func km_emit_wgsl(src: []u8) -> u32 {
     km_len = 0
     km_err = false
@@ -1374,8 +1429,7 @@ func km_emit_wgsl(src: []u8) -> u32 {
         if ki > 0 {
             km_put("\n")
         }
-        km_put("struct ")
-        km_put(kname)
+        km_id("struct kuda_k", ki)
         km_put("_Params {\n    elements: u32,\n")
         for i in 0..kw_param_count {
             let k = kw_param_kind[i]
@@ -1400,26 +1454,44 @@ func km_emit_wgsl(src: []u8) -> u32 {
             } else {
                 km_put(") var<storage, read> ")
             }
-            km_put(kname)
+            km_id("kuda_k", ki)
             km_id("_b", kw_param_slot[i])
             km_put(": array<f32>;\n")
         }
         km_id("@group(", ki)
         km_id(") @binding(", kw_slice_count)
-        km_put(") var<uniform> ")
-        km_put(kname)
-        km_put("_params: ")
-        km_put(kname)
+        km_id(") var<uniform> kuda_k", ki)
+        km_id("_params: kuda_k", ki)
         km_put("_Params;\n\n")
         km_put("@compute @workgroup_size(64)\nfn ")
         km_put(kname)
         km_put("(@builtin(global_invocation_id) gid: vec3<u32>) {\n")
-        km_put("    if (gid.x >= ")
-        km_put(kname)
+        km_id("    if (gid.x >= kuda_k", ki)
         km_put("_params.elements) {\n        return;\n    }\n")
         km_put("    let idx: u32 = gid.x;\n")
         for ni in 0..kw_node_count {
             let nd = kw_nodes[ni]
+            if nd.op == KEMin || nd.op == KEMax {
+                km_id("    let v", ni)
+                km_put("_t: f32 = ")
+                if nd.op == KEMin {
+                    km_id("min(v", nd.a)
+                } else {
+                    km_id("max(v", nd.a)
+                }
+                km_id(", v", nd.b)
+                km_put(");\n")
+                km_id("    let v", ni)
+                km_id(": f32 = select(select(v", ni)
+                km_id("_t, v", nd.b)
+                km_id(", v", nd.b)
+                km_id(" != v", nd.b)
+                km_id("), v", nd.a)
+                km_id(", v", nd.a)
+                km_id(" != v", nd.a)
+                km_put(");\n")
+                continue
+            }
             km_id("    let v", ni)
             km_put(": ")
             km_put(km_wgsl_ty(nd.ty))
@@ -1438,10 +1510,10 @@ func km_emit_wgsl(src: []u8) -> u32 {
                     km_put("false")
                 }
             } else if nd.op == KEParamScalar {
-                km_put(kname)
+                km_id("kuda_k", ki)
                 km_id("_params.p", kw_param_slot[nd.a])
             } else if nd.op == KELoadSlice {
-                km_put(kname)
+                km_id("kuda_k", ki)
                 km_id("_b", kw_param_slot[nd.a])
                 km_put("[idx]")
             } else if nd.op == KENeg {
@@ -1502,14 +1574,6 @@ func km_emit_wgsl(src: []u8) -> u32 {
             } else if nd.op == KETanh {
                 km_id("tanh(v", nd.a)
                 km_put(")")
-            } else if nd.op == KEMin {
-                km_id("min(v", nd.a)
-                km_id(", v", nd.b)
-                km_put(")")
-            } else if nd.op == KEMax {
-                km_id("max(v", nd.a)
-                km_id(", v", nd.b)
-                km_put(")")
             } else if nd.op == KEFma {
                 km_id("fma(v", nd.a)
                 km_id(", v", nd.b)
@@ -1518,8 +1582,7 @@ func km_emit_wgsl(src: []u8) -> u32 {
             }
             km_put(";\n")
         }
-        km_put("    ")
-        km_put(kname)
+        km_id("    kuda_k", ki)
         km_id("_b", kw_param_slot[kw_out_param])
         km_id("[idx] = v", kw_store_node)
         km_put(";\n}\n")
@@ -1548,8 +1611,7 @@ func km_emit_metal(src: []u8) -> u32 {
     for ki in 0..km_kernel_count {
         km_load_work(ki)
         let kname = fl_text(src, kw_name_node)
-        km_put("\nstruct ")
-        km_put(kname)
+        km_id("\nstruct kuda_k", ki)
         km_put("_Params {\n    uint elements;\n")
         for i in 0..kw_param_count {
             let k = kw_param_kind[i]
@@ -1582,8 +1644,7 @@ func km_emit_metal(src: []u8) -> u32 {
             km_id(" [[buffer(", kw_param_slot[i])
             km_put(")]],\n")
         }
-        km_put("    constant ")
-        km_put(kname)
+        km_id("    constant kuda_k", ki)
         km_put("_Params& params [[buffer(")
         km_u32(kw_slice_count)
         km_put(")]],\n    uint gid [[thread_position_in_grid]])\n{\n")
@@ -1675,13 +1736,25 @@ func km_emit_metal(src: []u8) -> u32 {
                 km_id("tanh(v", nd.a)
                 km_put(")")
             } else if nd.op == KEMin {
-                km_id("fmin(v", nd.a)
+                km_id("(v", nd.a)
+                km_id(" != v", nd.a)
+                km_id(" ? v", nd.a)
+                km_id(" : (v", nd.b)
+                km_id(" != v", nd.b)
+                km_id(" ? v", nd.b)
+                km_id(" : fmin(v", nd.a)
                 km_id(", v", nd.b)
-                km_put(")")
+                km_put(")))")
             } else if nd.op == KEMax {
-                km_id("fmax(v", nd.a)
+                km_id("(v", nd.a)
+                km_id(" != v", nd.a)
+                km_id(" ? v", nd.a)
+                km_id(" : (v", nd.b)
+                km_id(" != v", nd.b)
+                km_id(" ? v", nd.b)
+                km_id(" : fmax(v", nd.a)
                 km_id(", v", nd.b)
-                km_put(")")
+                km_put(")))")
             } else if nd.op == KEFma {
                 km_id("fma(v", nd.a)
                 km_id(", v", nd.b)
@@ -1734,6 +1807,15 @@ func spv_entry_w(w: u32) {
     }
     spv_entry[spv_entry_len] = w
     spv_entry_len += 1
+}
+
+func spv_exec_w(w: u32) {
+    if spv_exec_len >= KMaxSpvExec {
+        km_err = true
+        return
+    }
+    spv_exec[spv_exec_len] = w
+    spv_exec_len += 1
 }
 
 func spv_dec_w(w: u32) {
@@ -1875,6 +1957,7 @@ func km_emit_spirv(src: []u8) -> u32 {
     km_err = false
     spv_head_len = 0
     spv_entry_len = 0
+    spv_exec_len = 0
     spv_dec_len = 0
     spv_types_len = 0
     spv_body_len = 0
@@ -1980,12 +2063,12 @@ func km_emit_spirv(src: []u8) -> u32 {
         spv_entry_w(fn_id)
         spv_pack_str(1, kname)
         spv_entry_w(v_gl_gid)
-        spv_entry_w(spv_op(SpvOpExecutionMode, 6))
-        spv_entry_w(fn_id)
-        spv_entry_w(SpvExecModeLocalSize)
-        spv_entry_w(64)
-        spv_entry_w(1)
-        spv_entry_w(1)
+        spv_exec_w(spv_op(SpvOpExecutionMode, 6))
+        spv_exec_w(fn_id)
+        spv_exec_w(SpvExecModeLocalSize)
+        spv_exec_w(64)
+        spv_exec_w(1)
+        spv_exec_w(1)
         // Uniform params struct for this kernel
         let t_params = spv_id()
         spv_dec_flag(t_params, SpvDecBlock)
@@ -2170,7 +2253,7 @@ func km_emit_spirv(src: []u8) -> u32 {
                 var opc = SpvOpFOrdEqual
                 if aty == KTyF32 {
                     if nd.op == KENe {
-                        opc = SpvOpFOrdNotEqual
+                        opc = SpvOpFUnordNotEqual
                     } else if nd.op == KELt {
                         opc = SpvOpFOrdLessThan
                     } else if nd.op == KELe {
@@ -2241,13 +2324,37 @@ func km_emit_spirv(src: []u8) -> u32 {
                 if nd.op == KEMax {
                     gop = SpvGlslFMax
                 }
+                let raw_mm = spv_id()
+                let nan_b = spv_id()
+                let sel_b = spv_id()
+                let nan_a = spv_id()
                 spv_body_w(spv_op(SpvOpExtInst, 7))
                 spv_body_w(t_f32)
-                spv_body_w(res)
+                spv_body_w(raw_mm)
                 spv_body_w(glsl_id)
                 spv_body_w(gop)
                 spv_body_w(spv_node_id[nd.a])
                 spv_body_w(spv_node_id[nd.b])
+                spv_body_w(spv_op(SpvOpIsNan, 4))
+                spv_body_w(t_bool)
+                spv_body_w(nan_b)
+                spv_body_w(spv_node_id[nd.b])
+                spv_body_w(spv_op(SpvOpSelect, 6))
+                spv_body_w(t_f32)
+                spv_body_w(sel_b)
+                spv_body_w(nan_b)
+                spv_body_w(spv_node_id[nd.b])
+                spv_body_w(raw_mm)
+                spv_body_w(spv_op(SpvOpIsNan, 4))
+                spv_body_w(t_bool)
+                spv_body_w(nan_a)
+                spv_body_w(spv_node_id[nd.a])
+                spv_body_w(spv_op(SpvOpSelect, 6))
+                spv_body_w(t_f32)
+                spv_body_w(res)
+                spv_body_w(nan_a)
+                spv_body_w(spv_node_id[nd.a])
+                spv_body_w(sel_b)
             } else if nd.op == KEFma {
                 spv_body_w(spv_op(SpvOpExtInst, 8))
                 spv_body_w(t_f32)
@@ -2286,6 +2393,9 @@ func km_emit_spirv(src: []u8) -> u32 {
     }
     for i in 0..spv_entry_len {
         spv_put_u32_le(spv_entry[i])
+    }
+    for i in 0..spv_exec_len {
+        spv_put_u32_le(spv_exec[i])
     }
     for i in 0..spv_dec_len {
         spv_put_u32_le(spv_dec[i])
