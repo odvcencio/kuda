@@ -1317,3 +1317,844 @@ func show(s: browser.Value) -> browser.Value {
         return null
     })
 }
+
+// Load a self-contained binary glTF scene without following URIs.
+const (
+    Magic = 0x46546c67
+    JsonChunk = 0x4e4f534a
+    BinChunk = 0x004e4942
+    UByte = 5121
+    UShort = 5123
+    UInt = 5125
+    Float = 5126
+    MaxVertices = 4194304
+    MaxIndices = 12582912
+    MaxNodes = 65536
+    MaxPixels = 16777216
+    MaxTexels = 67108864
+    MaxBytes = 268435456
+)
+
+func glbRequire(ok: browser.Value, why: str) {
+    if !ok {
+        ensure(false, "GLB " + why)
+    }
+}
+
+func glbIndex(n: f64, limit: f64) -> f64 {
+    glbRequire(browser.Global().Number.isInteger(n) && n >= 0 && n < limit, "index or size out of range")
+    return n
+}
+
+func glbFinite(n: f64) -> f64 {
+    glbRequire(finite(n), "expected a finite number")
+    return n
+}
+
+func glbUnit(n: f64) -> f64 {
+    glbRequire(glbFinite(n) >= 0 && n <= 1, "material factor outside [0, 1]")
+    return n
+}
+
+func glbArray(a: browser.Value) -> browser.Value {
+    glbRequire(browser.Global().Array.isArray(a), "expected an array")
+    return a
+}
+
+func glbElement(a: browser.Value, i: f64) -> browser.Value {
+    let list = glbArray(a)
+    let x = list[glbIndex(i, list.length)]
+    glbRequire(x && browser.Type(x) == "object" && !browser.Global().Array.isArray(x), "expected an object")
+    return x
+}
+
+func glbNumbers(input: browser.Value, n: f64) -> browser.Value {
+    let v = glbArray(input)
+    glbRequire(v.length == n, "incorrect vector size")
+    for x in v {
+        glbFinite(x)
+    }
+    return v
+}
+
+// Read offsets relative to the caller's slice. Only the embedded
+// binary buffer is addressable. Padding is outside its byte range.
+func glbDocument(input: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    glbRequire(input && (input.constructor == env.ArrayBuffer || input.constructor == env.Uint8Array), "expected ArrayBuffer or Uint8Array")
+    let data = if input.constructor == env.ArrayBuffer {
+        browser.New(env.Uint8Array, input)
+    } else {
+        input
+    }
+    let n = data.byteLength
+    glbRequire(n >= 28 && n <= MaxBytes && n % 4 == 0, "invalid container size")
+    let v = browser.New(env.DataView, data.buffer, data.byteOffset, n)
+    glbRequire(v.getUint32(0, true) == Magic && v.getUint32(4, true) == 2 && v.getUint32(8, true) == n, "invalid glTF 2.0 header")
+    let size = v.getUint32(12, true)
+    glbRequire(v.getUint32(16, true) == JsonChunk && size > 0 && size <= 16777216 && size % 4 == 0 && size <= n - 28, "invalid JSON chunk")
+    let decoder = browser.New(env.TextDecoder, "utf-8", browser.Object.{ fatal: true })
+    let doc = env.JSON.parse(decoder.decode(data.subarray(20, 20 + size)))
+    glbRequire(doc && doc.asset && doc.asset.version == "2.0" && (doc.asset.minVersion ?? "2.0") == "2.0", "expected glTF 2.0")
+    for feature in glbArray(doc.extensionsRequired ?? []) {
+        glbRequire(feature == "KHR_materials_clearcoat" || feature == "KHR_materials_emissive_strength" || feature == "KHR_materials_ior" || feature == "KHR_texture_transform", "unsupported required extension")
+    }
+    glbRequire(glbArray(doc.animations ?? []).length == 0 && glbArray(doc.skins ?? []).length == 0, "expected a static model")
+    glbRequire(glbArray(doc.buffers).length == 1 && glbArray(doc.nodes).length <= MaxNodes, "expected one buffer and a bounded node tree")
+    let buffer = glbElement(doc.buffers, 0)
+    let p = 20 + size
+    let length = v.getUint32(p, true)
+    glbRequire(v.getUint32(p + 4, true) == BinChunk && length % 4 == 0 && length <= n - p - 8, "invalid binary chunk")
+    let used = glbIndex(buffer.byteLength, length + 1)
+    glbRequire(used > 0 && length - used <= 3 && (buffer.uri ?? null) == null, "expected one embedded binary buffer")
+    var cursor = p + 8 + length
+    while cursor < n {
+        glbRequire(n - cursor >= 8, "truncated extension chunk")
+        let bytes = v.getUint32(cursor, true)
+        let kind = v.getUint32(cursor + 4, true)
+        glbRequire(kind != BinChunk && kind != JsonChunk && bytes % 4 == 0 && bytes <= n - cursor - 8, "invalid extension chunk")
+        cursor += 8 + bytes
+    }
+    for image in glbArray(doc.images ?? []) {
+        glbRequire(image && (image.uri ?? null) == null, "external images are unsupported")
+    }
+    let bin = data.subarray(p + 8, p + 8 + used)
+    return browser.Object.{ doc: doc, bin: bin, view: browser.New(env.DataView, bin.buffer, bin.byteOffset, used) }
+}
+
+func glbRegion(g: browser.Value, i: f64) -> browser.Value {
+    let v = glbElement(g.doc.bufferViews, i)
+    let n = g.bin.length
+    let start = glbIndex(v.byteOffset ?? 0, n)
+    let count = glbIndex(v.byteLength, n - start + 1)
+    glbRequire(v.buffer == 0 && count > 0, "invalid buffer view")
+    return browser.Object.{ start: start, length: count, stride: v.byteStride }
+}
+
+// Access only the declared span. A strided final element needs its
+// components, not a full extra stride after the end of the view.
+func glbStream(g: browser.Value, id: f64, shape: str) -> browser.Value {
+    let a = glbElement(g.doc.accessors, id)
+    glbRequire((a.sparse ?? null) == null && a.type == shape, "unsupported sparse accessor or shape")
+    glbRequire(browser.Type(a.normalized ?? false) == "boolean", "invalid accessor normalization")
+    let v = glbRegion(g, a.bufferView)
+    let c = a.componentType
+    let scalar = shape == "SCALAR"
+    if scalar {
+        glbRequire((c == UByte || c == UShort || c == UInt) && !a.normalized && (v.stride ?? null) == null, "expected unsigned triangle indices")
+    } else {
+        let uv = shape == "VEC2" && (c == UByte || c == UShort) && a.normalized == true
+        glbRequire((c == Float && !a.normalized) || uv, "unsupported vertex component type")
+    }
+    let bytes = if c == UByte {
+        1
+    } else if c == UShort {
+        2
+    } else {
+        4
+    }
+    let lanes = if scalar {
+        1
+    } else if shape == "VEC2" {
+        2
+    } else if shape == "VEC3" {
+        3
+    } else {
+        4
+    }
+    let size = bytes * lanes
+    let local = glbIndex(a.byteOffset ?? 0, v.length)
+    let start = v.start + local
+    let stride = glbIndex(v.stride ?? size, 253)
+    let count = glbIndex(a.count, MaxIndices + 1)
+    glbRequire(count > 0 && stride >= size && local % bytes == 0 && start % bytes == 0 && stride % bytes == 0, "invalid accessor alignment")
+    if !scalar {
+        glbRequire(start % 4 == 0 && stride % 4 == 0 && local % 4 == 0, "misaligned vertex data")
+    }
+    glbRequire(local + (count - 1) * stride + size <= v.length, "accessor exceeds its view")
+    return browser.Object.{ start: start, stride: stride, count: count, component: c, bytes: bytes }
+}
+
+func glbValue(view: browser.Value, source: browser.Value, i: f64, j: f64) -> f64 {
+    let p = source.start + i * source.stride + j * source.bytes
+    let c = source.component
+    if c == Float {
+        return glbFinite(view.getFloat32(p, true))
+    }
+    if c == UInt {
+        return view.getUint32(p, true)
+    }
+    if c == UShort {
+        return view.getUint16(p, true)
+    }
+    return view.getUint8(p)
+}
+
+// Column-major transforms, with the glTF quaternion ordered X Y Z W.
+func glbNodeMatrix(node: browser.Value) -> browser.Value {
+    if (node.matrix ?? null) != null {
+        glbRequire((node.scale ?? node.rotation ?? node.translation ?? null) == null, "matrix and TRS cannot be combined")
+        let a = glbNumbers(node.matrix, 16)
+        glbRequire(a[3] == 0 && a[7] == 0 && a[11] == 0 && a[15] == 1, "expected an affine transform")
+        return a
+    }
+    let t = glbNumbers(node.translation ?? [0, 0, 0], 3)
+    let s = glbNumbers(node.scale ?? [1, 1, 1], 3)
+    let q = glbNumbers(node.rotation ?? [0, 0, 0, 1], 4)
+    let x = q[0]
+    let y = q[1]
+    let z = q[2]
+    let w = q[3]
+    let norm = x * x + y * y + z * z + w * w
+    glbRequire(browser.Global().Math.abs(norm - 1) < 0.001, "expected a unit quaternion")
+    let k = 2 / norm
+    return [s[0] * (1 - k * (y * y + z * z)), s[0] * k * (x * y + z * w), s[0] * k * (x * z - y * w), 0, s[1] * k * (x * y - z * w), s[1] * (1 - k * (x * x + z * z)), s[1] * k * (y * z + x * w), 0, s[2] * k * (x * z + y * w), s[2] * k * (y * z - x * w), s[2] * (1 - k * (x * x + y * y)), 0, t[0], t[1], t[2], 1]
+}
+
+func glbMultiply(a: browser.Value, b: browser.Value) -> browser.Value {
+    let out = browser.New(browser.Global().Float64Array, 16)
+    for j in 0..4 {
+        let k = j * 4
+        for i in 0..4 {
+            out[k + i] = glbFinite(a[i] * b[k] + a[4 + i] * b[k + 1] + a[8 + i] * b[k + 2] + a[12 + i] * b[k + 3])
+        }
+    }
+    return out
+}
+
+// Cofactors give inverse-transpose directions up to a common scale.
+// Bake the linear part once and keep translation on the scene object.
+func glbNormalBasis(a: browser.Value) -> browser.Value {
+    let b = browser.New(browser.Global().Float64Array, 9)
+    for i in 0..3 {
+        let j = (i + 1) % 3 * 4
+        let k = (i + 2) % 3 * 4
+        b[i * 3] = a[j + 1] * a[k + 2] - a[j + 2] * a[k + 1]
+        b[i * 3 + 1] = a[j + 2] * a[k] - a[j] * a[k + 2]
+        b[i * 3 + 2] = a[j] * a[k + 1] - a[j + 1] * a[k]
+    }
+    let det = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    glbRequire(det != 0, "singular node transform")
+    if det < 0 {
+        for i in 0..9 {
+            b[i] = -b[i]
+        }
+    }
+    return browser.Object.{ matrix: b, reverse: det < 0 }
+}
+
+func glbWriteNormal(dst: browser.Value, k: f64, x: f64, y: f64, z: f64) {
+    let len = browser.Global().Math.sqrt(x * x + y * y + z * z)
+    glbRequire(len > 0 && browser.Global().Number.isFinite(len), "zero or nonfinite normal")
+    dst[k + 3] = x / len
+    dst[k + 4] = y / len
+    dst[k + 5] = z / len
+}
+
+func glbFlatNormals(src: browser.Value, ids: browser.Value) -> browser.Value {
+    let out = browser.New(browser.Global().Float32Array, 8 * ids.length)
+    for i in 0..ids.length {
+        let j = 8 * ids[i]
+        let k = 8 * i
+        for c in 0..8 {
+            out[k + c] = src[j + c]
+        }
+        ids[i] = i
+        if i % 3 == 2 {
+            let a = k - 16
+            let dx = out[a + 8] - out[a]
+            let dy = out[a + 9] - out[a + 1]
+            let dz = out[a + 10] - out[a + 2]
+            let ex = out[k] - out[a]
+            let ey = out[k + 1] - out[a + 1]
+            let ez = out[k + 2] - out[a + 2]
+            for h in 0..3 {
+                glbWriteNormal(out, a + h * 8, dy * ez - dz * ey, dz * ex - dx * ez, dx * ey - dy * ex)
+            }
+        }
+    }
+    return out
+}
+
+func glbGeometry(g: browser.Value, p: browser.Value, a: browser.Value, slot: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let attrs = p.attributes
+    glbRequire(attrs && (p.mode ?? 4) == 4 && (p.targets ?? null) == null, "expected static triangle primitives")
+    glbRequire((attrs.COLOR_0 ?? attrs.WEIGHTS_0 ?? attrs.JOINTS_0 ?? null) == null, "unsupported vertex colors or skinning")
+    let pos = glbStream(g, attrs.POSITION, "VEC3")
+    let normal = if (attrs.NORMAL ?? null) != null {
+        glbStream(g, attrs.NORMAL, "VEC3")
+    } else {
+        null
+    }
+    let chart = slot.chart
+    let coord = if chart {
+        attrs["TEXCOORD_" + chart[0]]
+    } else {
+        attrs.TEXCOORD_0
+    }
+    let uv = if (coord ?? null) != null {
+        glbStream(g, coord, "VEC2")
+    } else {
+        null
+    }
+    let indexed = if (p.indices ?? null) != null {
+        glbStream(g, p.indices, "SCALAR")
+    } else {
+        null
+    }
+    glbRequire(!chart || uv, "missing texture coordinates")
+    glbRequire((!uv || uv.count == pos.count) && (!normal || normal.count == pos.count), "attribute count mismatch")
+    if normal && (attrs.TANGENT ?? null) != null {
+        let tangent = glbStream(g, attrs.TANGENT, "VEC4")
+        glbRequire(tangent.count == pos.count, "invalid tangent attribute")
+    }
+    let n = if indexed {
+        indexed.count
+    } else {
+        pos.count
+    }
+    g.vertices += env.Math.max(pos.count, if normal {
+        0
+    } else {
+        n
+    })
+    g.indices += n
+    glbRequire(n % 3 == 0 && g.indices <= MaxIndices && pos.count <= MaxVertices && g.vertices <= MaxVertices, "invalid or oversized triangle mesh")
+    let basis = glbNormalBasis(a)
+    let b = basis.matrix
+    let data = g.view
+    let divisor = if uv && uv.component == UByte {
+        255
+    } else if uv && uv.component == UShort {
+        65535
+    } else {
+        1
+    }
+    let dst = browser.New(env.Float32Array, pos.count * 8)
+    for i in 0..pos.count {
+        let k = i * 8
+        let x = glbValue(data, pos, i, 0)
+        let y = glbValue(data, pos, i, 1)
+        let z = glbValue(data, pos, i, 2)
+        for j in 0..3 {
+            dst[k + j] = glbFinite(a[j] * x + a[4 + j] * y + a[8 + j] * z)
+        }
+        if normal {
+            let nx = glbValue(data, normal, i, 0)
+            let ny = glbValue(data, normal, i, 1)
+            let nz = glbValue(data, normal, i, 2)
+            glbWriteNormal(dst, k, b[0] * nx + b[3] * ny + b[6] * nz, b[1] * nx + b[4] * ny + b[7] * nz, b[2] * nx + b[5] * ny + b[8] * nz)
+        }
+        if uv {
+            let u = glbValue(data, uv, i, 0) / divisor
+            let v = glbValue(data, uv, i, 1) / divisor
+            if chart {
+                dst[k + 6] = glbFinite(chart[1] * u + chart[2] * v + chart[3])
+                dst[k + 7] = glbFinite(chart[4] * u + chart[5] * v + chart[6])
+            } else {
+                dst[k + 6] = u
+                dst[k + 7] = v
+            }
+        }
+    }
+    let count = if normal {
+        pos.count
+    } else {
+        n
+    }
+    let ids = if count <= 65536 && pos.count <= 65536 {
+        browser.New(env.Uint16Array, n)
+    } else {
+        browser.New(env.Uint32Array, n)
+    }
+    let forbidden = if !indexed {
+        -1
+    } else if indexed.component == UByte {
+        255
+    } else if indexed.component == UShort {
+        65535
+    } else {
+        4294967295
+    }
+    for i in 0..n {
+        let id = if indexed {
+            glbIndex(glbValue(data, indexed, i, 0), pos.count)
+        } else {
+            i
+        }
+        glbRequire(id != forbidden, "reserved triangle index")
+        let k = if basis.reverse {
+            i + 2 - 2 * (i % 3)
+        } else {
+            i
+        }
+        ids[k] = id
+    }
+    let vertices = if normal {
+        dst
+    } else {
+        glbFlatNormals(dst, ids)
+    }
+    return browser.Object.{ vertices: vertices, indices: ids }
+}
+
+// Read dimensions before asking the browser to allocate decoded pixels.
+func glbImageSize(bytes: browser.Value, kind: str) -> browser.Value {
+    let env = browser.Global()
+    let n = bytes.length
+    let v = browser.New(env.DataView, bytes.buffer, bytes.byteOffset, n)
+    if kind == "image/png" {
+        glbRequire(n >= 33 && v.getUint32(0) == 0x89504e47 && v.getUint32(4) == 0x0d0a1a0a && v.getUint32(8) == 13 && v.getUint32(12) == 0x49484452, "invalid PNG header")
+        return [v.getUint32(16), v.getUint32(20)]
+    }
+    glbRequire(kind == "image/jpeg" && n > 4 && v.getUint16(0) == 0xffd8, "expected embedded PNG or JPEG")
+    var i = 2
+    while i + 4 <= n {
+        glbRequire(bytes[i] == 255, "invalid JPEG marker")
+        i += 1
+        while i < n && bytes[i] == 255 {
+            i += 1
+        }
+        glbRequire(i + 3 <= n, "truncated JPEG marker")
+        let mark = bytes[i]
+        let size = v.getUint16(i + 1)
+        glbRequire(size >= 2 && size <= n - i - 1 && mark != 218, "invalid JPEG segment")
+        if mark == 192 || mark == 193 || mark == 194 {
+            glbRequire(size >= 8, "truncated JPEG frame")
+            return [v.getUint16(i + 6), v.getUint16(i + 4)]
+        }
+        i += 1 + size
+    }
+    glbRequire(false, "missing JPEG dimensions")
+    return null
+}
+
+// A scene vertex has a single UV pair. All sampled maps must agree
+// on which coordinates to use and how to transform them.
+func glbChart(slot: browser.Value, ref: browser.Value) {
+    let ext = ref.extensions ?? browser.Object.{  }
+    let transform = ext.KHR_texture_transform ?? browser.Object.{  }
+    let id = glbIndex(transform.texCoord ?? ref.texCoord ?? 0, MaxNodes)
+    let offset = glbNumbers(transform.offset ?? [0, 0], 2)
+    let scale = glbNumbers(transform.scale ?? [1, 1], 2)
+    let rotation = glbFinite(transform.rotation ?? 0)
+    let m = browser.Global().Math
+    let cs = m.cos(rotation)
+    let sn = m.sin(rotation)
+    let uv = [id, cs * scale[0], -sn * scale[1], offset[0], sn * scale[0], cs * scale[1], offset[1]]
+    if slot.chart {
+        for i in 0..7 {
+            glbRequire(uv[i] == slot.chart[i], "material requires more than one UV set or transform")
+        }
+    }
+    slot.chart = uv
+}
+
+func glbTexture(g: browser.Value, slot: browser.Value, ref: browser.Value) -> browser.Value {
+    if (ref ?? null) == null {
+        return null
+    }
+    glbChart(slot, ref)
+    let t = glbElement(g.doc.textures, ref.index)
+    if (t.sampler ?? null) != null {
+        let sampler = glbElement(g.doc.samplers, t.sampler)
+        glbRequire((sampler.wrapS ?? 10497) == 10497 && (sampler.wrapT ?? 10497) == 10497, "expected repeating textures")
+    }
+    let source = glbElement(g.doc.images, t.source)
+    if g.images.has(t.source) {
+        return g.images.get(t.source)
+    }
+    let v = glbRegion(g, source.bufferView)
+    glbRequire((v.stride ?? null) == null, "strided image")
+    let bytes = g.bin.subarray(v.start, v.start + v.length)
+    let side = glbImageSize(bytes, source.mimeType)
+    glbRequire(side[0] > 0 && side[1] > 0 && side[0] <= 8192 && side[1] <= 8192 && side[0] * side[1] <= MaxPixels, "image exceeds pixel limit")
+    let env = browser.Global()
+    g.compressed += bytes.length
+    glbRequire(g.compressed <= MaxBytes, "oversized embedded images")
+    let file = browser.New(env.Blob, [bytes], browser.Object.{ type: source.mimeType })
+    let image = browser.Object.{ file: file, width: side[0], height: side[1] }
+    g.images.set(t.source, image)
+    g.side = env.Math.max(g.side, side[0], side[1])
+    return image
+}
+
+// Preserve constant lobes as OpenPBR layers for both live and
+// traced views. A map on the coat requires a separate material lane.
+func glbLayers(spec: browser.Value, paint: browser.Value) {
+    let ext = spec.extensions ?? browser.Object.{  }
+    let top = ext.KHR_materials_clearcoat
+    let optical = ext.KHR_materials_ior
+    let glow = glbNumbers(spec.emissiveFactor ?? [0, 0, 0], 3)
+    let gain = ext.KHR_materials_emissive_strength ?? browser.Object.{  }
+    let strength = glbFinite(gain.emissiveStrength ?? 1)
+    glbRequire(strength >= 0, "negative emission strength")
+    let layer = browser.Object.{  }
+    if optical {
+        layer.specular_ior = glbFinite(optical.ior ?? 1.5)
+        glbRequire(layer.specular_ior >= 1, "expected a finite IOR of at least one")
+    }
+    if top {
+        glbRequire((top.clearcoatTexture ?? top.clearcoatRoughnessTexture ?? top.clearcoatNormalTexture ?? null) == null, "unsupported clearcoat map")
+        layer.coat_weight = glbUnit(top.clearcoatFactor ?? 0)
+        layer.coat_roughness = glbUnit(top.clearcoatRoughnessFactor ?? 0)
+        layer.coat_ior = 1.5
+    }
+    if glow[0] != 0 || glow[1] != 0 || glow[2] != 0 {
+        layer.emission_color = [glbUnit(glow[0]), glbUnit(glow[1]), glbUnit(glow[2])]
+        layer.emission_luminance = strength
+    }
+    if optical || top || layer.emission_color {
+        paint.openPBR = layer
+    }
+}
+
+func glbMaterial(g: browser.Value, id: f64) -> browser.Value {
+    if g.materials.has(id) {
+        return g.materials.get(id)
+    }
+    let spec = if id < 0 {
+        browser.Object.{  }
+    } else {
+        glbElement(g.doc.materials, id)
+    }
+    glbRequire((spec.alphaMode ?? "OPAQUE") == "OPAQUE" && (spec.emissiveTexture ?? null) == null, "expected opaque materials without emission maps")
+    let p = spec.pbrMetallicRoughness ?? browser.Object.{  }
+    let base = glbNumbers(p.baseColorFactor ?? [1, 1, 1, 1], 4)
+    glbUnit(base[3])
+    let paint = browser.Object.{ color: [glbUnit(base[0]), glbUnit(base[1]), glbUnit(base[2])], roughness: glbUnit(p.roughnessFactor ?? 1), metallic: glbUnit(p.metallicFactor ?? 1) }
+    glbLayers(spec, paint)
+    let slot = browser.Object.{ paint: paint, chart: null }
+    slot.rgb = glbTexture(g, slot, p.baseColorTexture)
+    slot.orm = glbTexture(g, slot, p.metallicRoughnessTexture)
+    slot.bump = glbTexture(g, slot, spec.normalTexture)
+    if slot.rgb {
+        slot.rgb.color = true
+    }
+    if slot.orm {
+        slot.orm.linear = true
+    }
+    if slot.bump {
+        slot.bump.linear = true
+    }
+    slot.scale = if slot.bump {
+        glbFinite(spec.normalTexture.scale ?? 1)
+    } else {
+        1
+    }
+    g.materials.set(id, slot)
+    return slot
+}
+
+// Match scene3d's linear surface layout. Normal X and Y are signed
+// around 128. Blue carries roughness and alpha carries metalness.
+func glbSurface(slot: browser.Value, side: f64) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let paint = slot.paint
+    let out = browser.New(env.Uint8Array, side * side * 4)
+    for i in 0..(side * side) {
+        let k = i * 4
+        out[k] = 128
+        out[k + 1] = 128
+        if slot.bump {
+            let src = slot.bump.pixels
+            let x = (src[k] - 127.5) * slot.scale
+            let y = (src[k + 1] - 127.5) * slot.scale
+            let z = src[k + 2] - 127.5
+            let len = m.sqrt(x * x + y * y + z * z)
+            if len > 0 {
+                out[k] = 128 + m.round(127 * x / len)
+                out[k + 1] = 128 + m.round(127 * y / len)
+            }
+        }
+        let rough = if slot.orm {
+            slot.orm.pixels[k + 1]
+        } else {
+            255
+        }
+        let metal = if slot.orm {
+            slot.orm.pixels[k + 2]
+        } else {
+            255
+        }
+        out[k + 2] = m.round(rough * paint.roughness)
+        out[k + 3] = m.round(metal * paint.metallic)
+    }
+    return out
+}
+
+// Request the decoder's native byte order. Converting a transparent
+// PNG to canvas RGBA premultiplies it, which can erase nonzero RGB
+// even though the material is opaque and must ignore source alpha.
+func glbPngPixels(img: browser.Value, frame: browser.Value) {
+    let env = browser.Global()
+    let f = frame.format
+    let blue = f == "BGRA" || f == "BGRX"
+    glbRequire(blue || f == "RGBA" || f == "RGBX", "expected 8-bit PNG channels")
+    glbRequire(frame.codedWidth == img.width && frame.codedHeight == img.height, "wrong PNG dimensions")
+    let raw = browser.New(env.Uint8Array, 4 * img.width * img.height)
+    let layout = browser.Await(frame.copyTo(raw))
+    glbRequire(layout.length == 1 && layout[0].offset == 0 && layout[0].stride == 4 * img.width, "unexpected PNG row layout")
+    for i in 0..(img.width * img.height) {
+        let k = i * 4
+        if blue {
+            let red = raw[k + 2]
+            raw[k + 2] = raw[k]
+            raw[k] = red
+        }
+        raw[k + 3] = 255
+    }
+    return raw
+}
+
+func glbPngFrame(img: browser.Value, decoder: browser.Value) {
+    let decoded = browser.Await(decoder.decode())
+    let frame = decoded.image
+    return browser.Await(glbPngPixels(img, frame).finally(|| frame.close()))
+}
+
+func glbImagePixels(img: browser.Value) {
+    let env = browser.Global()
+    let file = img.file
+    if file.type == "image/png" && env.ImageDecoder && browser.Await(env.ImageDecoder.isTypeSupported(file.type)) {
+        let bytes = browser.Await(file.arrayBuffer())
+        let decoder = browser.New(env.ImageDecoder, browser.Object.{ type: file.type, data: bytes, colorSpaceConversion: "none", preferAnimation: false })
+        return browser.Await(glbPngFrame(img, decoder).finally(|| decoder.close()))
+    }
+    let canvas = browser.New(env.OffscreenCanvas, img.width, img.height)
+    let ctx = canvas.getContext("2d", browser.Object.{ willReadFrequently: true })
+    glbRequire(ctx, "image decoder unavailable")
+    let decoded = browser.Await(env.createImageBitmap(file, browser.Object.{ colorSpaceConversion: "none", premultiplyAlpha: "none", imageOrientation: "from-image" }))
+    if decoded.width != img.width || decoded.height != img.height {
+        decoded.close()
+        glbRequire(false, "image dimensions changed during decode")
+    }
+    ctx.drawImage(decoded, 0, 0)
+    decoded.close()
+    let data = browser.New(env.Uint8Array, ctx.getImageData(0, 0, img.width, img.height).data.buffer)
+    if file.type == "image/png" {
+        for i in 0..(img.width * img.height) {
+            glbRequire(data[4 * i + 3] == 255, "PNG with alpha requires ImageDecoder")
+        }
+    }
+    return data
+}
+
+// Resample a repeating map at texel centers. For reduction each
+// destination interval covers all intersecting source texels.
+func glbTaps(src: f64, dst: f64) -> browser.Value {
+    let m = browser.Global().Math
+    let ratio = src / dst
+    let rows = []
+    for i in 0..dst {
+        let weights = []
+        if ratio <= 1 {
+            let center = (i + 0.5) * ratio - 0.5
+            let j = m.floor(center)
+            let t = center - j
+            weights.push((j + src) % src, 1 - t)
+            if t > 0 {
+                weights.push((j + 1) % src, t)
+            }
+        } else {
+            let lo = i * ratio
+            let hi = (i + 1) * ratio
+            for j in m.floor(lo)..m.min(src, m.ceil(hi)) {
+                weights.push(j, (m.min(j + 1, hi) - m.max(j, lo)) / ratio)
+            }
+        }
+        rows.push(weights)
+    }
+    return rows
+}
+
+func glbChannel(intensity: f64, srgb: bool) -> f64 {
+    let m = browser.Global().Math
+    if !srgb {
+        return m.round(intensity)
+    }
+    if intensity <= 0.0031308 {
+        return m.round(intensity * 12.92 * 255)
+    }
+    return m.min(255, m.round((1.055 * m.pow(intensity, 1 / 2.4) - 0.055) * 255))
+}
+
+// Average albedo in linear light. The same file can also supply data
+// channels, which use the original values without an sRGB transfer.
+func glbResizeMap(raw: browser.Value, img: browser.Value, side: f64, srgb: bool) -> browser.Value {
+    if img.width == side && img.height == side {
+        return raw
+    }
+    let env = browser.Global()
+    let m = env.Math
+    let xWeights = glbTaps(img.width, side)
+    let yWeights = glbTaps(img.height, side)
+    let scale = browser.New(env.Float64Array, 256)
+    for i in 0..256 {
+        let v = i / 255
+        scale[i] = if !srgb {
+            i
+        } else if v <= 0.04045 {
+            v / 12.92
+        } else {
+            m.pow((v + 0.055) / 1.055, 2.4)
+        }
+    }
+    let out = browser.New(env.Uint8Array, 4 * side * side)
+    for y in 0..side {
+        let ys = yWeights[y]
+        for x in 0..side {
+            let xs = xWeights[x]
+            var r = 0.0
+            var g = 0.0
+            var b = 0.0
+            for i in 0..(ys.length / 2) {
+                let base = ys[2 * i] * img.width
+                for j in 0..(xs.length / 2) {
+                    let k = (base + xs[2 * j]) * 4
+                    let w = ys[2 * i + 1] * xs[2 * j + 1]
+                    r += scale[raw[k]] * w
+                    g += scale[raw[k + 1]] * w
+                    b += scale[raw[k + 2]] * w
+                }
+            }
+            let k = (y * side + x) * 4
+            out[k] = glbChannel(r, srgb)
+            out[k + 1] = glbChannel(g, srgb)
+            out[k + 2] = glbChannel(b, srgb)
+            out[k + 3] = 255
+        }
+    }
+    return out
+}
+
+func glbDecodeMaps(g: browser.Value, side: f64) {
+    var count = g.materials.size
+    for img in g.images.values() {
+        count += 1
+        if img.color && img.linear && (img.width != side || img.height != side) {
+            count += 1
+        }
+    }
+    glbRequire(side * side * count <= MaxTexels, "texture set exceeds pixel limit")
+    for img in g.images.values() {
+        let raw = browser.Await(glbImagePixels(img))
+        img.file = null
+        if img.color {
+            img.albedo = glbResizeMap(raw, img, side, true)
+        }
+        if img.linear {
+            img.pixels = glbResizeMap(raw, img, side, false)
+        }
+    }
+    for slot in g.materials.values() {
+        if slot.rgb {
+            slot.paint.pixels = slot.rgb.albedo
+        }
+        if slot.bump || slot.orm {
+            slot.paint.surface = glbSurface(slot, side)
+        }
+    }
+}
+
+// Build a detached set first. A failed accessor or decode leaves the
+// caller's object list and texture atlas settings unchanged.
+func glbAppendNode(g: browser.Value, node: browser.Value, a: browser.Value, id: f64) {
+    let source = glbElement(g.doc.meshes, node.mesh)
+    let list = glbArray(source.primitives)
+    glbRequire(list.length > 0 && list.length + g.pending.objects.length <= MaxNodes, "invalid primitive count")
+    let env = browser.Global()
+    let key = a.subarray(0, 12).join(",")
+    for i in 0..list.length {
+        let primitive = glbElement(list, i)
+        let label = if (primitive.material ?? null) == null {
+            -1
+        } else {
+            glbIndex(primitive.material, glbArray(g.doc.materials).length)
+        }
+        let slot = glbMaterial(g, label)
+        if !g.cache.has(primitive) {
+            g.cache.set(primitive, browser.New(env.Map))
+        }
+        let cache = g.cache.get(primitive)
+        if !cache.has(key) {
+            cache.set(key, glbGeometry(g, primitive, a, slot))
+        }
+        let shape = cache.get(key)
+        g.triangles += shape.indices.length / 3
+        glbRequire(g.triangles <= MaxIndices / 3, "too many instanced triangles")
+        let part = item(g.pending, shape, [a[12], a[13], a[14]], [1, 1, 1], slot.paint)
+        part.name = node.name ?? source.name ?? ""
+        part.node = id
+        part.primitive = i
+        glbRequire(browser.Type(part.name) == "string", "expected a node name")
+    }
+}
+
+func glbAssemble(g: browser.Value, number: f64) {
+    let env = browser.Global()
+    let roots = glbArray(glbElement(g.doc.scenes, number).nodes)
+    let nodes = glbArray(g.doc.nodes)
+    let stack = []
+    let seen = browser.New(env.Set)
+    let identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+    glbRequire(roots.length <= nodes.length, "invalid roots")
+    for i in 0..roots.length {
+        stack.push([roots[roots.length - i - 1], identity])
+    }
+    while stack.length > 0 {
+        let visit = stack.pop()
+        let id = visit[0]
+        let node = glbElement(nodes, id)
+        glbRequire(!seen.has(id), "cycle or node with multiple parents")
+        seen.add(id)
+        glbRequire((node.skin ?? null) == null && (node.weights ?? null) == null, "animated node")
+        let world = glbMultiply(visit[1], glbNodeMatrix(node))
+        if (node.mesh ?? null) != null {
+            glbAppendNode(g, node, world, id)
+        }
+        let children = glbArray(node.children ?? [])
+        glbRequire(stack.length + seen.size + children.length <= nodes.length, "repeated node or invalid children")
+        for i in 0..children.length {
+            stack.push([children[children.length - i - 1], world])
+        }
+    }
+    glbRequire(g.pending.objects.length > 0, "scene has no mesh primitives")
+}
+
+// Add an embedded glTF scene. The returned objects are ordinary
+// std.scene handles and can be picked, moved, or given new materials.
+@export("addGLB")
+func addGLB(world: browser.Value, input: browser.Value, options: browser.Value) {
+    let env = browser.Global()
+    let opts = options ?? browser.Object.{  }
+    glbRequire(world && !world.started && !world.closed, "add the model before showing the scene")
+    let g = glbDocument(input)
+    g.pending = create(null)
+    g.compressed = 0
+    g.cache = browser.New(env.Map)
+    g.images = browser.New(env.Map)
+    g.materials = browser.New(env.Map)
+    g.side = 0
+    g.vertices = 0
+    g.indices = 0
+    g.triangles = 0
+    glbAssemble(g, opts.scene ?? g.doc.scene ?? 0)
+    let side = world.options.textureSide ?? env.Math.min(2048, env.Math.max(1, g.side))
+    if g.images.size > 0 {
+        glbRequire(glbIndex(side, 4097) > 0, "invalid textureSide")
+        browser.Await(glbDecodeMaps(g, side))
+        glbRequire((world.options.textureSide ?? side) == side, "texture size changed during loading")
+    }
+    glbRequire(!world.started && !world.closed, "scene closed or started during loading")
+    if g.images.size > 0 {
+        world.options.textureSide = side
+    }
+    let items = g.pending.objects
+    for obj in items {
+        world.objects.push(obj)
+    }
+    return browser.Object.{ objects: items, triangles: g.triangles, images: g.images.size, materials: g.materials.size }
+}

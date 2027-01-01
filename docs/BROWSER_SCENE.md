@@ -94,6 +94,38 @@ The coordinates and `feather` are in metres. Each minimum must be below its maxi
 
 With `std.scene3d`, set `config.caustics = true`, set `config.causticBounds` to the same box and supply the intensity in `frame[67]`. Leave the bounds out for an unbounded effect. The pattern uses the renderer’s traveling waves. It runs independently of any `std.water` simulation.
 
+## Open a binary glTF model
+
+Give `scene.addGLB` the bytes of a self-contained [glTF 2.0](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html) file. The example takes a file from a browser file picker. You can also pass a `Uint8Array` or the `ArrayBuffer` from your own request.
+
+```kuda
+import (
+    std.scene
+    x.browser
+)
+
+func preview(file: browser.Value) {
+    let world = scene.create(browser.Object.{ studio: true, controls: true })
+    let data = browser.Await(file.arrayBuffer())
+    let model = browser.Await(scene.addGLB(world, data, null))
+    browser.Global().console.log(model.triangles, model.materials, model.images)
+    scene.floor(world, "#434448")
+    return browser.Await(scene.show(world))
+}
+```
+
+Call `addGLB` before `show`. The last argument can be `browser.Object.{ scene: 1 }` to choose a scene by its zero-based index. Otherwise Kuda uses the file's default scene or the first one. The loader makes no network requests. A failed read or decode leaves the scene and its texture size unchanged.
+
+Each entry in `model.objects` is a regular scene object. It has the source `name`, `node` index and `primitive` index. Kuda combines parent transforms, bakes scale and rotation into the mesh, and leaves translation in `position`. Instances with the same orientation and scale share geometry. Replacing one object's material is local to that object. Editing a shared material affects all its users. The triangle count includes instances.
+
+The loader reads static, opaque triangle meshes with one embedded binary buffer. It accepts interleaved positions, normals, unsigned indices and floating-point or normalized integer UVs. It creates flat normals when the file omits them. Kuda derives the tangent frame from the UVs. It uses the scene's filtering and face handling. Authored tangents, ambient occlusion maps, cameras and lights do not transfer.
+
+Embed PNG or JPEG textures. When resizing, Kuda averages base color in linear light and stores it as sRGB. Normal, roughness and metalness use the raw channels. The maps must repeat and share one UV set and one texture transform. On browsers without PNG support in `ImageDecoder`, use opaque PNGs. Canvas conversion can lose RGB under transparent pixels, so the loader rejects those images.
+
+Kuda maps constant clearcoat, index of refraction and emission strength to OpenPBR. It accepts `KHR_texture_transform`, `KHR_materials_clearcoat`, `KHR_materials_ior` with an index of at least one and `KHR_materials_emissive_strength`. The loader rejects other required extensions, skins, animation, sparse accessors, morph targets, vertex colors, transparent materials, emission maps and textured coats.
+
+Choose `textureSide` on the world before loading multiple files. Otherwise the first textured import sets it to the largest image dimension up to 2048. The loader resizes maps to that square. The largest supported side is 4096. A file can hold up to 256 MiB. Each source image can have up to 16,777,216 pixels. Each import allows 4,194,304 vertices and the same number of triangles including instances. Device limits also apply when you show the scene.
+
 ## Bring your own mesh
 
 Each vertex contains position XYZ, normal XYZ and UV. Indices form counterclockwise triangles. Use number arrays or typed arrays. Kuda copies them and checks the indices before choosing 16 or 32 bits.
