@@ -712,7 +712,7 @@ Here `pngLink` and `exrLink` are links on the page. Revoke the object URLs when 
 
 The default photo takes 64 Sobol samples with three bounces and guided filtering. Pass capture options to change the lens, lighting, sampling or grade. `progress` runs on the first and last samples and every 16 samples by default. Aborting the supplied `signal` cancels the shot and discards both files.
 
-The photo uses a private 8-bit RGBA or BGRA target. It leaves the live canvas at its original size. Set `width` or `height` to change the file resolution. Both dimensions must be whole pixels at the live aspect ratio. For example, set `width: 2560` on a 16 by 9 scene to get a 2560 by 1440 file. The PNG encoder needs an `OffscreenCanvas` and memory for a full image. `shot.pngMs` reports readback and encoding time. To display intermediate samples or supply a GPU target, use [`render.capture`](#trace-a-still).
+The photo uses a private 8-bit RGBA or BGRA target. It leaves the live canvas at its original size. If the browser resizes the canvas during an exposure, the scene keeps the original textures until the exposure finishes or is cancelled. It then applies the latest size on the next visible frame. Set `width` or `height` to change the file resolution. Both dimensions must be whole pixels at the live aspect ratio. For example, set `width: 2560` on a 16 by 9 scene to get a 2560 by 1440 file. The PNG encoder needs an `OffscreenCanvas` and memory for a full image. `shot.pngMs` reports readback and encoding time. To display intermediate samples or supply a GPU target, use [`render.capture`](#trace-a-still).
 
 ## Trace a still
 
