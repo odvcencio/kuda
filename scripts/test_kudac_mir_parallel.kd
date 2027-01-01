@@ -1,0 +1,487 @@
+#!/usr/bin/env -S kuda run
+
+// Tests for Track 5C: parallel per-function MIR codegen (`--jobs=<N>`, `-j <N>`, `KUDA_JOBS=<N>`).
+// Run: kuda run scripts/test_kudac_mir_parallel.kd -- <path-to-kuda>
+import std.crypto
+
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [262144]u8
+
+var outputSize: usize
+
+var bufA: [33554432]u8
+
+var srcBuf: [524288]u8
+
+var compiler: str
+
+var folder: str
+
+var cases: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 180000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func runEnv(bin: str, args: []str, env: []str) -> i32 uses /fs:rw, /proc:exec, /clock:ro {
+    let log = path("env-run.log")
+    fs.unlink(log)
+    let pidRes = proc.start(bin, args, env, "", "", log, log)
+    if pidRes.err != 0 {
+        return -pidRes.err
+    }
+    let pid = pidRes.val
+    var status: i32
+    let deadline = clock.mono_ns() + 180000000000u64
+    while clock.mono_ns() < deadline {
+        let w = proc.wait_nb(pid, &mut status)
+        if w.err != 0 {
+            return -w.err
+        }
+        if w.val {
+            outputSize = 0
+            let fd = fs.open_ro(log)
+            if fd.err == 0 {
+                let n = fs.read_fd(fd.val, output[..])
+                if n.err == 0 {
+                    outputSize = n.val
+                }
+                fs.close(fd.val)
+            }
+            return status
+        }
+        clock.sleep_ms(10)
+    }
+    let _k = proc.kill(pid, 9)
+    let _w = proc.wait_async(pid as u64)
+    return -110
+}
+
+func runText() -> str {
+    return cat(output[0..outputSize].as_str(), "")
+}
+
+func readAll(p: str, mut dst: []mut u8) -> usize uses /fs:ro {
+    let f = fs.open_ro(p)
+    assert(f.err == 0)
+    let fd = f.val
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)
+    assert(sz.err == 0 && sz.val <= (dst.len as u64))
+    let total = sz.val as usize
+    var off: usize
+    while off < total {
+        let r = fs.pread(fd, off as u64, dst[off..total])
+        assert(r.err == 0 && r.val > 0)
+        off += r.val
+    }
+    return total
+}
+
+func hexDigit(v: u8) -> u8 {
+    let d = v & 15u8
+    if d < 10u8 {
+        return 48u8 + d
+    }
+    return 87u8 + d
+}
+
+func sha256Hex(data: []u8) -> str {
+    var digest = crypto.Sha256Digest.{  }
+    crypto.Sha256Oneshot(data, &mut digest)
+    var hex: [64]u8
+    for i in 0..32 {
+        hex[i * 2] = hexDigit(digest.bytes[i] >> 4u8)
+        hex[i * 2 + 1] = hexDigit(digest.bytes[i])
+    }
+    return cat(hex[..].as_str(), "")
+}
+
+func fileSha256(rel: str) -> str uses /fs:ro {
+    let n = readAll(path(rel), bufA[..])
+    return sha256Hex(bufA[0..n])
+}
+
+func parseFieldAfter(text: str, key: str) -> usize {
+    let at = str.index_of(text, key)
+    if at < 0 {
+        return 0
+    }
+    var i = (at as usize) + key.len
+    var val: usize
+    var saw = false
+    while i < text.len {
+        let c = text[i]
+        if c < 48u8 || c > 57u8 {
+            break
+        }
+        saw = true
+        val = val * 10 + ((c - 48u8) as usize)
+        i += 1
+    }
+    if !saw {
+        return 0
+    }
+    return val
+}
+
+func removeWholeProgCache(cacheDir: str) uses /fs:rw {
+    var listBuf: [65536]u8
+    let listed = fs.list(cacheDir, listBuf[..])
+    if listed.err != 0 {
+        return
+    }
+    var p: usize
+    while p < listed.val {
+        if listed.val - p < 20 {
+            break
+        }
+        let reclen = (listBuf[p + 16] as usize) + (listBuf[p + 17] as usize) * 256
+        if reclen < 20 || reclen > listed.val - p {
+            break
+        }
+        var ne = p + 19
+        while ne < p + reclen && listBuf[ne] != 0u8 {
+            ne += 1
+        }
+        let name = listBuf[p + 19..ne].as_str()
+        p += reclen
+        if str.ends_with(name, ".bin") || str.ends_with(name, ".sha") {
+            fs.unlink(cat(cacheDir, cat("/", name)))
+        }
+    }
+}
+
+func expect(ok: bool, name: str, detail: str) uses /io/stdout:wo {
+    cases += 1
+    if ok {
+        println("PASS {}", name)
+    } else {
+        failed += 1
+        println("FAIL {}: {}", name, detail)
+    }
+}
+
+func appendSrc(mut pos: usize, s: str) -> usize {
+    for i, c in s {
+        srcBuf[pos + i] = c
+    }
+    return pos + s.len
+}
+
+func appendNum(mut pos: usize, v: usize) -> usize {
+    var digits: [24]u8
+    var n: usize
+    var x = v
+    if x == 0 {
+        digits[0] = 48u8
+        n = 1
+    } else {
+        while x > 0 {
+            digits[n] = (48u8 + ((x % 10) as u8))
+            n += 1
+            x /= 10
+        }
+    }
+    while n > 0 {
+        n -= 1
+        srcBuf[pos] = digits[n]
+        pos += 1
+    }
+    return pos
+}
+
+// Generate a rights-stable 120-function program exercising:
+// - MIR integer/branch/loop functions
+// - struct ops, globals, strings/rodata refs
+// - cross-function calls & tiny inlineable helpers (exercises FnFlagAbsTok)
+// - zero closures/@grad so parallel workers splice >100 functions AND .kfc replays!
+func generateBigProgram(rel: str) uses /fs:rw {
+    var p: usize
+    p = appendSrc(p, "pkg main\n\n")
+    p = appendSrc(p, "struct Pair { a: i64, b: i64 }\n\n")
+    p = appendSrc(p, "var gSeed: i64 = 17\n\n")
+    p = appendSrc(p, "func tinyCheck(arr: []i64, idx: usize) -> i64 {\n    return arr[idx]\n}\n\n")
+    p = appendSrc(p, "func leafAdd(x: i64, y: i64) -> i64 {\n    return x + y\n}\n\n")
+    p = appendSrc(p, "func labelOf(i: i64) -> str {\n    if (i & 3) == 0 { return \"alpha\" }\n    if (i & 3) == 1 { return \"beta\" }\n    if (i & 3) == 2 { return \"gamma\" }\n    return \"delta\"\n}\n\n")
+    for i in 0..116 {
+        p = appendSrc(p, "func fn_")
+        p = appendNum(p, i)
+        p = appendSrc(p, "(x: i64) -> i64 {\n")
+        p = appendSrc(p, "    var pair = Pair.{ a: x + ")
+        p = appendNum(p, i + 1)
+        p = appendSrc(p, ", b: gSeed }\n")
+        p = appendSrc(p, "    var arr: [4]i64 = [pair.a, pair.b, x ^ ")
+        p = appendNum(p, i * 3 + 5)
+        p = appendSrc(p, ", pair.a + pair.b]\n")
+        if i < 56 {
+            p = appendSrc(p, "    var acc = tinyCheck(arr[..], (x & 3) as usize)\n")
+        } else {
+            p = appendSrc(p, "    var acc = leafAdd(pair.a, pair.b)\n")
+        }
+        p = appendSrc(p, "    var k: i64 = 0\n")
+        p = appendSrc(p, "    while k < 3 {\n")
+        p = appendSrc(p, "        acc = leafAdd(acc, pair.a + k)\n")
+        p = appendSrc(p, "        if (acc & 1) == 0 {\n")
+        p = appendSrc(p, "            acc += labelOf(acc).len as i64\n")
+        p = appendSrc(p, "        } else {\n")
+        p = appendSrc(p, "            acc -= ")
+        p = appendNum(p, (i % 7) + 1)
+        p = appendSrc(p, "\n        }\n")
+        p = appendSrc(p, "        k += 1\n")
+        p = appendSrc(p, "    }\n")
+        if i > 0 {
+            p = appendSrc(p, "    acc ^= fn_")
+            p = appendNum(p, i - 1)
+            p = appendSrc(p, "(x & 15) & 31\n")
+        }
+        p = appendSrc(p, "    return acc\n}\n\n")
+    }
+    p = appendSrc(p, "func main() -> i32 {\n")
+    p = appendSrc(p, "    var total: i64\n")
+    for i in 0..116 {
+        p = appendSrc(p, "    total += fn_")
+        p = appendNum(p, i)
+        p = appendSrc(p, "(")
+        p = appendNum(p, i + 3)
+        p = appendSrc(p, ")\n")
+    }
+    p = appendSrc(p, "    var out = total % 199\n")
+    p = appendSrc(p, "    if out < 0 { out += 199 }\n")
+    p = appendSrc(p, "    return out as i32\n}\n")
+    let res = fs.write_file(path(rel), srcBuf[0..p])
+    assert(res.err == 0 && res.val == p)
+}
+
+// Edge-case determinism fixture covering Astra findings #1 & #2:
+// - closure calling an @inline(never) helper exclusively from inside the closure body
+// - nested @grad functions followed by independent non-inlined calls
+func generateEdgeProgram(rel: str) uses /fs:rw {
+    var p: usize
+    p = appendSrc(p, "pkg main\n\n")
+    p = appendSrc(p, "@inline(never)\nfunc closureOnly(x: i64) -> i64 {\n    return x * 3 + 5\n}\n\n")
+    p = appendSrc(p, "@inline(never)\nfunc afterGrad(x: i64) -> i64 {\n    return (x ^ 19) + 7\n}\n\n")
+    p = appendSrc(p, "func applyFn(f: &func(i64) -> i64, v: i64) -> i64 {\n    return f(v)\n}\n\n")
+    p = appendSrc(p, "@grad\nfunc innerPoly(x: f64) -> f64 {\n    return x * x + 2.0 * x\n}\n\n")
+    p = appendSrc(p, "@grad\nfunc outerPoly(x: f64) -> f64 {\n    return x * 3.0 + innerPoly(x)\n}\n\n")
+    p = appendSrc(p, "func runGrad(x: f64) -> f64 {\n    return @grad_of(outerPoly, x)\n}\n\n")
+    for i in 0..16 {
+        p = appendSrc(p, "func h_")
+        p = appendNum(p, i)
+        p = appendSrc(p, "(x: i64) -> i64 {\n    return afterGrad(x + ")
+        p = appendNum(p, i + 1)
+        p = appendSrc(p, ")\n}\n\n")
+    }
+    p = appendSrc(p, "func main() -> i32 {\n")
+    p = appendSrc(p, "    var total = applyFn(|x: i64| closureOnly(x + 2), 9)\n")
+    p = appendSrc(p, "    let g = runGrad(2.0)\n")
+    p = appendSrc(p, "    total += (g * 10.0) as i64\n")
+    for i in 0..16 {
+        p = appendSrc(p, "    total += h_")
+        p = appendNum(p, i)
+        p = appendSrc(p, "(")
+        p = appendNum(p, i)
+        p = appendSrc(p, ")\n")
+    }
+    p = appendSrc(p, "    var out = total % 199\n")
+    p = appendSrc(p, "    if out < 0 { out += 199 }\n")
+    p = appendSrc(p, "    return out as i32\n}\n")
+    let res = fs.write_file(path(rel), srcBuf[0..p])
+    assert(res.err == 0 && res.val == p)
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_mir_parallel.kd <compiler>")
+        return 2
+    }
+    compiler = os.argv(1)
+    folder = cat("/tmp/kuda-mirpar-test-", "")
+    var pidBuf: [24]u8
+    var pid = os.pid()
+    var pn: usize
+    if pid == 0 {
+        pidBuf[0] = 48u8
+        pn = 1
+    } else {
+        var tmp: [24]u8
+        var tn: usize
+        while pid > 0 {
+            tmp[tn] = (48u8 + ((pid % 10) as u8))
+            tn += 1
+            pid /= 10
+        }
+        while tn > 0 {
+            tn -= 1
+            pidBuf[pn] = tmp[tn]
+            pn += 1
+        }
+    }
+    folder = cat(folder, pidBuf[0..pn].as_str())
+    let _rm = fs.remove_all(folder)
+    assert(fs.mkdir_all(folder).err == 0)
+    defer {
+        let _d = fs.remove_all(folder)
+    }
+    generateBigProgram("big120.kd")
+    generateEdgeProgram("edges.kd")
+    let bigSrc = path("big120.kd")
+    let edgeSrc = path("edges.kd")
+    let cacheDir = path("cache")
+    assert(fs.mkdir_all(cacheDir).err == 0)
+    let r0: [0]str = []
+    // 1. Serial baseline (--no-cache --jobs=1)
+    let a1: [7]str = ["build", "--no-cache", "--time", "--jobs=1", "-o", path("big-j1"), bigSrc]
+    let rc1 = run(compiler, a1[..])
+    expect(rc1 == 0, "big120 builds with --jobs=1", runText())
+    if rc1 != 0 {
+        return 1
+    }
+    let sha1 = fileSha256("big-j1")
+    let exit1 = run(path("big-j1"), r0[..])
+    expect(exit1 >= 0 && exit1 < 199, "big-j1 executes cleanly", runText())
+    // 2. --jobs=2 with positive splice count
+    let a2: [7]str = ["build", "--no-cache", "--time", "--jobs=2", "-o", path("big-j2"), bigSrc]
+    let rc2 = run(compiler, a2[..])
+    let log2 = runText()
+    expect(rc2 == 0 && str.contains(log2, "mir-parallel: workers=2") && parseFieldAfter(log2, "spliced=") >= 100, "big120 splices >=100 fns across 2 workers", log2)
+    expect(fileSha256("big-j2") == sha1, "big120 --jobs=2 SHA-256 matches --jobs=1", "")
+    // 3. --jobs=4 with positive splice count
+    let a4: [7]str = ["build", "--no-cache", "--time", "--jobs=4", "-o", path("big-j4"), bigSrc]
+    let rc4 = run(compiler, a4[..])
+    let log4 = runText()
+    expect(rc4 == 0 && str.contains(log4, "mir-parallel: workers=4") && parseFieldAfter(log4, "spliced=") >= 100, "big120 splices >=100 fns across 4 workers", log4)
+    expect(fileSha256("big-j4") == sha1, "big120 --jobs=4 SHA-256 matches --jobs=1", "")
+    expect(run(path("big-j4"), r0[..]) == exit1, "big-j4 exit code matches big-j1", "")
+    // 4. Automatic mode (no --jobs, no KUDA_JOBS) enables parallel workers for >= 64 fns
+    let aAuto: [6]str = ["build", "--no-cache", "--time", "-o", path("big-auto"), bigSrc]
+    let rcAuto = run(compiler, aAuto[..])
+    let logAuto = runText()
+    expect(rcAuto == 0 && str.contains(logAuto, "mir-parallel: workers=") && parseFieldAfter(logAuto, "spliced=") >= 100, "big120 auto mode splices >=100 fns", logAuto)
+    expect(fileSha256("big-auto") == sha1, "big120 auto mode SHA-256 matches --jobs=1", "")
+    // 5. -j 4 short flag
+    let aj4: [8]str = ["build", "--no-cache", "--time", "-j", "4", "-o", path("big-dashj4"), bigSrc]
+    let rcj4 = run(compiler, aj4[..])
+    let logj4 = runText()
+    expect(rcj4 == 0 && str.contains(logj4, "mir-parallel: workers=4") && parseFieldAfter(logj4, "spliced=") >= 100, "big120 -j 4 splices >=100 fns", logj4)
+    expect(fileSha256("big-dashj4") == sha1, "big120 -j 4 SHA-256 matches --jobs=1", "")
+    // 6. Clamping --jobs=99 -> 16
+    let a99: [7]str = ["build", "--no-cache", "--time", "--jobs=99", "-o", path("big-j99"), bigSrc]
+    let rc99 = run(compiler, a99[..])
+    let log99 = runText()
+    expect(rc99 == 0 && str.contains(log99, "mir-parallel: workers=16") && parseFieldAfter(log99, "spliced=") >= 100, "big120 clamps --jobs=99 to 16 and splices >=100", log99)
+    expect(fileSha256("big-j99") == sha1, "big120 --jobs=99 SHA-256 matches --jobs=1", "")
+    // 7. KUDA_JOBS=4 env var and --jobs=1 override
+    let env4: [2]str = [cat("KUDA_CACHE_DIR=", cacheDir), "KUDA_JOBS=4"]
+    let ae4: [6]str = ["build", "--no-cache", "--time", "-o", path("big-env4"), bigSrc]
+    let rce4 = runEnv(compiler, ae4[..], env4[..])
+    let loge4 = runText()
+    expect(rce4 == 0 && str.contains(loge4, "mir-parallel: workers=4") && parseFieldAfter(loge4, "spliced=") >= 100, "KUDA_JOBS=4 splices >=100 fns", loge4)
+    expect(fileSha256("big-env4") == sha1, "big120 KUDA_JOBS=4 SHA-256 matches --jobs=1", "")
+    let ae1: [7]str = ["build", "--no-cache", "--time", "--jobs=1", "-o", path("big-env-ovr"), bigSrc]
+    let rce1 = runEnv(compiler, ae1[..], env4[..])
+    let loge1 = runText()
+    expect(rce1 == 0 && !str.contains(loge1, "mir-parallel:"), "--jobs=1 overrides KUDA_JOBS=4", loge1)
+    expect(fileSha256("big-env-ovr") == sha1, "big120 --jobs=1 override matches baseline", "")
+    // 8. --direct and --facts disable parallel MIR codegen
+    let aDir: [8]str = ["build", "--no-cache", "--direct", "--time", "--jobs=4", "-o", path("big-dir"), bigSrc]
+    let rcDir = run(compiler, aDir[..])
+    let logDir = runText()
+    expect(rcDir == 0 && !str.contains(logDir, "mir-parallel:"), "--direct disables mir-parallel", logDir)
+    let aFacts: [8]str = ["build", "--no-cache", "--facts", "--time", "--jobs=4", "-o", path("big-facts"), bigSrc]
+    let rcFacts = run(compiler, aFacts[..])
+    let logFacts = runText()
+    expect(rcFacts == 0 && !str.contains(logFacts, "mir-parallel:"), "--facts disables mir-parallel", logFacts)
+    // 9. --jobs=4 with .kfc cache enabled (cold populates .kfc, whole-program hit with --jobs=1, real .kfc replay!)
+    let envCache: [1]str = [cat("KUDA_CACHE_DIR=", cacheDir)]
+    let ac4: [6]str = ["build", "--time", "--jobs=4", "-o", path("big-c4"), bigSrc]
+    let rcc4 = runEnv(compiler, ac4[..], envCache[..])
+    let logc4 = runText()
+    expect(rcc4 == 0 && str.contains(logc4, "mir-parallel: workers=4") && parseFieldAfter(logc4, "spliced=") >= 100, "big120 --jobs=4 + .kfc cold splices >=100 fns", logc4)
+    expect(fileSha256("big-c4") == sha1, "big120 --jobs=4 + .kfc cold matches --jobs=1 --no-cache", "")
+    let ac1: [6]str = ["build", "--time", "--jobs=1", "-o", path("big-c1"), bigSrc]
+    let rcc1 = runEnv(compiler, ac1[..], envCache[..])
+    let logc1 = runText()
+    expect(rcc1 == 0 && str.contains(logc1, "check=0ms codegen=0ms"), "--jobs=1 hits whole-program cache populated by --jobs=4", logc1)
+    expect(fileSha256("big-c1") == sha1, "big120 whole-program cache hit matches baseline", "")
+    // Remove ONLY whole-program .bin/.sha so the next build proves real .kfc replay!
+    removeWholeProgCache(cacheDir)
+    let ac4Warm: [6]str = ["build", "--time", "--jobs=4", "-o", path("big-c4-warm"), bigSrc]
+    let rcc4Warm = runEnv(compiler, ac4Warm[..], envCache[..])
+    let logc4Warm = runText()
+    expect(rcc4Warm == 0 && parseFieldAfter(logc4Warm, "hits=") >= 50, "big120 --jobs=4 replays >=50 .kfc hits after .bin/.sha removal", logc4Warm)
+    expect(fileSha256("big-c4-warm") == sha1, "big120 --jobs=4 .kfc warm matches baseline", "")
+    // 10. Closure + nested @grad edge cases match serial compilation bit-for-bit
+    let e1: [7]str = ["build", "--no-cache", "--time", "--jobs=1", "-o", path("edge-j1"), edgeSrc]
+    let rceg1 = run(compiler, e1[..])
+    expect(rceg1 == 0, "edge fixture builds with --jobs=1", runText())
+    let eSha1 = fileSha256("edge-j1")
+    let eExit1 = run(path("edge-j1"), r0[..])
+    let e4: [7]str = ["build", "--no-cache", "--time", "--jobs=4", "-o", path("edge-j4"), edgeSrc]
+    let rceg4 = run(compiler, e4[..])
+    let eLog4 = runText()
+    expect(rceg4 == 0 && !str.contains(eLog4, "mir-parallel:"), "edge fixture fails closed to serial cleanly", eLog4)
+    expect(fileSha256("edge-j4") == eSha1, "edge fixture --jobs=4 SHA-256 matches --jobs=1", "")
+    expect(run(path("edge-j4"), r0[..]) == eExit1, "edge fixture exit code matches serial", "")
+    // 11. Invalid CLI flags & KUDA_JOBS (including explicit empty KUDA_JOBS="") exit 2
+    let bad0: [6]str = ["build", "--no-cache", "--jobs=0", "-o", path("bad"), bigSrc]
+    expect(run(compiler, bad0[..]) == 2, "--jobs=0 exits 2", runText())
+    let badAbc: [6]str = ["build", "--no-cache", "--jobs=abc", "-o", path("bad"), bigSrc]
+    expect(run(compiler, badAbc[..]) == 2, "--jobs=abc exits 2", runText())
+    let badNeg: [6]str = ["build", "--no-cache", "--jobs=-2", "-o", path("bad"), bigSrc]
+    expect(run(compiler, badNeg[..]) == 2, "--jobs=-2 exits 2", runText())
+    let badJ: [7]str = ["build", "--no-cache", "-j", "0", "-o", path("bad"), bigSrc]
+    expect(run(compiler, badJ[..]) == 2, "-j 0 exits 2", runText())
+    let envBad0: [1]str = ["KUDA_JOBS=0"]
+    let aeBad: [5]str = ["build", "--no-cache", "-o", path("bad"), bigSrc]
+    expect(runEnv(compiler, aeBad[..], envBad0[..]) == 2, "KUDA_JOBS=0 exits 2", runText())
+    let envBadAbc: [1]str = ["KUDA_JOBS=abc"]
+    expect(runEnv(compiler, aeBad[..], envBadAbc[..]) == 2, "KUDA_JOBS=abc exits 2", runText())
+    let envBadEmpty: [1]str = ["KUDA_JOBS="]
+    expect(runEnv(compiler, aeBad[..], envBadEmpty[..]) == 2, "KUDA_JOBS= empty exits 2", runText())
+    // 12. Full kudac/standalone self-compile determinism & high splice count
+    if fs.exists("kudac/standalone") {
+        let s1: [7]str = ["build", "--no-cache", "--time", "--jobs=1", "-o", path("self-j1"), "kudac/standalone"]
+        expect(run(compiler, s1[..]) == 0, "self-compile --jobs=1 succeeds", runText())
+        let sSha1 = fileSha256("self-j1")
+        let s4: [7]str = ["build", "--no-cache", "--time", "--jobs=4", "-o", path("self-j4"), "kudac/standalone"]
+        let rcs4 = run(compiler, s4[..])
+        let logs4 = runText()
+        expect(rcs4 == 0 && str.contains(logs4, "mir-parallel: workers=4") && parseFieldAfter(logs4, "spliced=") >= 4000, "self-compile splices >=4000 fns across 4 workers", logs4)
+        let sSha4 = fileSha256("self-j4")
+        expect(sSha4 == sSha1, "self-compile --jobs=4 SHA-256 matches --jobs=1", cat(sSha4, cat(" != ", sSha1)))
+    }
+    println("mir_parallel suite: {} passed, {} failed", cases - failed, failed)
+    return if failed == 0 {
+        0
+    } else {
+        1
+    }
+}
