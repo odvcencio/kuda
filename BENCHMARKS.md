@@ -15,25 +15,25 @@ kuda run bench/flagship -- /abs/path/to/kuda --json
 
 See [bench/flagship/README.md](bench/flagship/README.md) for methodology, pass criteria, and limits. Pass the same compiler binary to both `kuda run` and `-- /abs/path/to/kuda` so the in-process crypto benchmarks match the reported compiler version and digest.
 
-Measured on commit `d8fd6da3` with `kuda 0.25.0 (pure-Kuda native compiler, linux/amd64)` (`sha256:6d96b84bb2a7ba3577624377172d882c142aea928f379c2d3966bfae77cae0f2`, `17,605,837` bytes), `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`, `Intel(R) Core(TM) Ultra 9 285` (concurrent background load present):
+Measured on commit `53e94128` with `kuda 0.25.0 (pure-Kuda native compiler, linux/amd64)` (`sha256:3e7d0b9f6fb815bf91f2d0e26242e6406d71246eda451f826977f18ed6cb790f`, `17,739,543` bytes), `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`, `Intel(R) Core(TM) Ultra 9 285` (concurrent background load present):
 
 | # | Workload | Measurement | Artifact / Verification | Status |
 | --- | --- | --- | --- | --- |
-| 1 | Tiny static exe & warm-cache launch | 212.85 us median (152.53–382.07 us, w=3, n=25) | 730 B ELF, 8.02 ms build median (n=3), checksum `0x79645822833efea0` | PASS |
-| 2 | Self-hosted compiler (`kudac/standalone`) | 2868.9 ms compile (single run) | 17605837 B binary (startup `version` OK=true) | PASS |
-| 3 | Sealed streaming LRAT (`examples/lrat`) | 13352 B ELF (< 200 KiB: true) | 23.0 ms build median (n=3), facts 23108 B, seal 1789 B, receipt OK=true, valid exit 0, invalid exit 1 | PASS |
-| 4a | Verified bounds (`examples/sci_interval_ad`) | verify PROVED: true (1 inv) | auto 12812 B / scalar 12748 B (parity=true), `kernel.wasm` 11039 B (sections=true, imports=0, exports=4) | PASS |
+| 1 | Tiny static exe & warm-cache launch | 176.48 us median (141.20–257.64 us, w=3, n=25) | 730 B ELF, 9.25 ms build median (n=3), checksum `0x79645822833efea0` | PASS |
+| 2 | Self-hosted compiler (`kudac/standalone`) | 2312.0 ms compile (single run) | 17739543 B binary (startup `version` OK=true) | PASS |
+| 3 | Sealed streaming LRAT (`examples/lrat`) | 13352 B ELF (< 200 KiB: true) | 21.1 ms build median (n=3), facts 23108 B, seal 1789 B, receipt OK=true, valid exit 0, invalid exit 1 | PASS |
+| 4a | Verified bounds (`examples/sci_interval_ad`) | verify PROVED: true (1 inv) | auto 13892 B / scalar 13828 B (parity=true), `kernel.wasm` 12371 B (sections=true, imports=0, exports=4) | PASS |
 | 4b | Verified bounds & builds (`examples/verified_simd`) | verify PROVED: true (2 inv) | auto 2862 B / scalar 2929 B, `simd.wasm` 2824 B (sections=true, imports=0, exports=7) | PASS |
-| 5a | `std.aead` ChaCha20-Poly1305 (16 KiB, n=512) | Seal 263.00 MB/s / Open 251.39 MB/s | round-trip OK=true, checksum `0xcc44a955258a1412` | PASS |
-| 5b | `std.x25519` key exchange (n=128, distinct=128) | 1710.2 ops/s (74.84 ms total) | agreement verified, checksum `0xc6c93de449600d72` | PASS |
-| 5c | `std.mldsa` ML-DSA-65 (n=16) | Sign 719.94 ops/s / Verify 4377.09 ops/s / derived Sign+Verify 618.25 ops/s | checksum `0x8e00c42a1ffbbcbc` | PASS |
-| 6 | Selena shader (`examples/selena/transport/path.sel`) | 5.3 ms compile median (n=3) | 100209 B total (WGSL 32095 B, Metal 34497 B, plan 33617 B, valid=true) | PASS |
+| 5a | `std.aead` ChaCha20-Poly1305 (16 KiB, n=512) | Seal 256.22 MB/s / Open 237.98 MB/s | round-trip OK=true, checksum `0xcc44a955258a1412` | PASS |
+| 5b | `std.x25519` key exchange (n=128, distinct=128) | 1627.4 ops/s (78.65 ms total) | agreement verified, checksum `0xc6c93de449600d72` | PASS |
+| 5c | `std.mldsa` ML-DSA-65 (n=16) | Sign 723.47 ops/s / Verify 4719.69 ops/s / derived Sign+Verify 627.31 ops/s | checksum `0x8e00c42a1ffbbcbc` | PASS |
+| 6 | Selena shader (`examples/selena/transport/path.sel`) | 5.5 ms compile median (n=3) | 100209 B total (WGSL 32095 B, Metal 34497 B, plan 33617 B, valid=true) | PASS |
 
-Parallel MIR codegen (`--no-cache --time --jobs=<N>`, single run per mode on `kudac/standalone`):
+Parallel MIR codegen (`--no-cache --time --jobs=<N>`, single run per mode on `kudac/standalone`; all three outputs match `sha256:3e7d0b9f6fb815bf91f2d0e26242e6406d71246eda451f826977f18ed6cb790f`):
 
-- `--jobs=1`: `codegen=1120ms`, `total=2469ms`
-- `--jobs=4`: `codegen=960ms`, `total=2277ms` (`workers=4 dispatched=5825 spliced=5687 fallback=138 wall=879ms`)
-- `--jobs=8`: `codegen=922ms`, `total=2395ms` (`workers=8 dispatched=5825 spliced=5687 fallback=138 wall=826ms`)
+- `--jobs=1`: `codegen=1235ms`, `total=2669ms`
+- `--jobs=4`: `codegen=1096ms`, `total=2499ms` (`workers=4 dispatched=5867 spliced=5728 fallback=139 wall=1020ms`)
+- `--jobs=8`: `codegen=984ms`, `total=2525ms` (`workers=8 dispatched=5867 spliced=5728 fallback=139 wall=855ms`)
 
 Notes:
 

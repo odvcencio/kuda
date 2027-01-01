@@ -1377,7 +1377,7 @@ test "a line has a name and a number" {
 
 ## 9. Release-candidate contract baseline (targeting `v0.30.0`)
 
-This section defines the stabilized contract baseline established in `v0.25.0` ahead of the planned `v0.30.0` release-candidate freeze (the `v0.25.0` Git tag and GitHub Release are held pending maintainer sign-off).
+This section defines the stabilized contract baseline established in `v0.25.0` ahead of the planned `v0.30.0` release-candidate freeze.
 
 ### Stabilized baseline (frozen at `v0.30.0` RC)
 
