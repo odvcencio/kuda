@@ -50,7 +50,7 @@ test "One visible view owns a point, including its transparent pixels" {
     }
 }
 
-test "An uncharted lip hides a decal from the front but allows the side view" {
+func overhang() -> browser.Value {
     let env = browser.Global()
     let mesh = decalQuad()
     let v = browser.New(env.Float32Array, 64)
@@ -62,6 +62,11 @@ test "An uncharted lip hides a decal from the front but allows the side view" {
     }
     mesh.vertices = v
     mesh.indices = browser.New(env.Uint32Array, [0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7])
+    return mesh
+}
+
+test "An uncharted lip hides a decal from the front but allows the side view" {
+    let mesh = overhang()
     let front = drawing(255, 0)
     let side = drawing(0, 255)
     side.right = [1, 0, -1]
@@ -116,4 +121,139 @@ test "Bad meshes and projection frames fail before the bake" {
         }, |error: browser.Value| true)
         assert(rejected)
     }
+}
+
+test "One drawing owns paint and surface across bands" {
+    let env = browser.Global()
+    let mesh = decalQuad()
+    let first = drawing(255, 0)
+    let second = drawing(0, 255)
+    first.surface = browser.New(env.Uint8Array, [255, 128, 152, 128])
+    second.surface = browser.New(env.Uint8ClampedArray, [1, 128, 128, 86])
+    first.right = [0.5, 0, 0]
+    first.center[0] = 0.25
+    let bake = openpbr.bakeDecalLayers(mesh, 130, [first, second], null)
+    let art = openpbr.bakeDecal(mesh, 130, [first, second])
+    for i in 0..16900 {
+        let start = 4 * i
+        let owned = i % 130 < 65
+        let source = if owned {
+            first
+        } else {
+            second
+        }
+        for k in 0..4 {
+            assert(bake.pixels[start + k] == art[start + k] && bake.pixels[start + k] == source.pixels[k])
+            assert(bake.surface[start + k] == source.surface[k])
+        }
+    }
+}
+
+test "Mirrored and rotated charts carry the physical slope and brush" {
+    let env = browser.Global()
+    let mesh = decalQuad()
+    let src = drawing(0, 255)
+    src.surface = browser.New(env.Uint8Array, [255, 128, 199, 128])
+    let v = mesh.vertices
+    for i in 0..4 {
+        v[i * 8 + 6] = 1 - v[i * 8 + 6]
+    }
+    let mirror = openpbr.bakeDecalLayers(mesh, 1, [src], null).surface
+    assert(mirror[0] == 255 && mirror[1] == 128 && mirror[2] == 57 && mirror[3] == 128)
+    for i in 0..4 {
+        v[8 * i + 6] = v[8 * i + 1]
+        v[8 * i + 7] = v[8 * i]
+    }
+    let turn = openpbr.bakeDecalLayers(mesh, 1, [src], null).surface
+    assert(turn[0] == 1 && turn[1] == 128 && turn[2] == 128 && turn[3] == 199)
+    // Twice the physical length per V unit requires twice the
+    // coefficient on V in the shader's normalized reciprocal basis.
+    for i in 0..4 {
+        v[8 * i] *= 2
+    }
+    src.right = [2, 0, 0]
+    src.center[0] = 1
+    let stretch = openpbr.bakeDecalLayers(mesh, 1, [src], null).surface
+    let m = env.Math
+    let expected = 128 + m.round(127 * 142 / m.sqrt(142 * 142 + 127 * 127 - 71 * 71))
+    assert(stretch[0] == 1 && stretch[2] == 128 && stretch[3] == expected)
+}
+
+test "Only ink coverage changes a copied grain tile" {
+    let env = browser.Global()
+    let mesh = decalQuad()
+    let src = drawing(0, 255)
+    let base = browser.New(env.Uint8Array, [160, 28, 128, 128])
+    src.width = 2
+    src.pixels = browser.New(env.Uint8Array, [255, 0, 0, 255, 0, 0, 255, 0])
+    src.surface = browser.New(env.Uint8Array, [128, 228, 170, 108, 1, 255, 220, 198])
+    let part = openpbr.bakeDecalLayers(mesh, 1, [src], base)
+    assert(part.pixels[0] == 255 && part.pixels[2] == 0 && part.pixels[3] == 128)
+    // The 45-degree stroke in the two-by-one image has a 1:2 axis
+    // in the square tile. Its doubled angle is (-0.6,0.8). Blend
+    // that at half coverage with the original (32,-100) vector.
+    assert(part.surface[0] == 114 && part.surface[1] == 118 && part.surface[2] == 149 && part.surface[3] == 118)
+    assert(base[0] == 160 && base[1] == 28 && base[2] == 128 && base[3] == 128)
+    let blank = drawing(0, 0)
+    let kept = openpbr.bakeDecalLayers(mesh, 1, [blank, src], base)
+    for c in 0..4 {
+        assert(kept.surface[c] == base[c])
+    }
+    let bad = [browser.New(env.Uint8Array, 3), browser.New(env.Float32Array, 4), [0, 1, 2, 3], browser.Object.{ constructor: env.Uint8Array, length: 4 }]
+    for bytes in bad {
+        for twin in [true, false] {
+            let view = drawing(255, 255)
+            if twin {
+                view.surface = bytes
+            }
+            let rejected = browser.Try(|unused: browser.Value| {
+                openpbr.bakeDecalLayers(mesh, 1, [view], if twin {
+                    base
+                } else {
+                    bytes
+                })
+                return false
+            }, |error: browser.Value| true)
+            assert(rejected)
+        }
+    }
+}
+
+test "A rectangular grain image wraps at its own edges" {
+    let env = browser.Global()
+    let src = browser.New(env.Uint8Array, 4 * 3 * 8)
+    for i in 0..24 {
+        if i >= 12 {
+            src[i * 4] = 255
+            src[i * 4 + 3] = 255
+        }
+    }
+    let out = openpbr.bakeGrain(src, 3, browser.Object.{ height: 8, relief: 2 })
+    assert(out.length == 96 && out[3] == 218 && out[39] == 38 && out[63] == 128 && out[95] == 218)
+    for i in 0..24 {
+        assert(out[4 * i] == 255 && out[4 * i + 1] == 128 && out[4 * i + 2] == 128)
+    }
+    for height in [0, -1, 3, 8.5, "8", null, env.NaN] {
+        let rejected = browser.Try(|unused: browser.Value| {
+            openpbr.bakeGrain(src, 3, browser.Object.{ height: height })
+            return false
+        }, |error: browser.Value| true)
+        assert(rejected)
+    }
+}
+
+test "An occluding lip selects the side's slope with its color" {
+    let env = browser.Global()
+    let mesh = overhang()
+    let front = drawing(255, 0)
+    front.surface = browser.New(env.Uint8Array, [255, 128, 128, 104])
+    let side = drawing(0, 255)
+    side.right = [1, 0, -1]
+    side.surface = browser.New(env.Uint8Array, [1, 128, 204, 128])
+    let pair = openpbr.bakeDecalLayers(mesh, 2, [front, side], null)
+    // A slope across the side view is foreshortened by 1/sqrt(2).
+    let m = env.Math
+    let n = 128 + m.round(127 * 76 / m.sqrt(2 * 127 * 127 - 76 * 76))
+    assert(pair.pixels[1] == 255 && pair.surface[0] == 1 && pair.surface[2] == n && pair.surface[3] == 128)
+    assert(pair.pixels[4] == 255 && pair.surface[4] == 255 && pair.surface[6] == 128 && pair.surface[7] == 104)
 }

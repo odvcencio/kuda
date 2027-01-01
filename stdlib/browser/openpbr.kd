@@ -112,7 +112,13 @@ func pack(layers: browser.Value) -> browser.Value {
     return data
 }
 
-// Bake one square, repeating RGBA8 tile into a linear RGBA8 data map.
+func rgbaBytes(pixels: browser.Value, bytes: f64) -> bool {
+    let env = browser.Global()
+    return env.ArrayBuffer.isView(pixels) && (pixels.constructor == env.Uint8Array || pixels.constructor == env.Uint8ClampedArray) && pixels.length == bytes
+}
+
+// Bake a repeating RGBA8 image into a linear data map. Rectangular
+// source views set height separately and pass their width as side.
 // RG holds the confidence-weighted double angle of the ridge tangent in
 // positive U,V texel space. BA holds normal.xy. Decode each as (byte-128)/127.
 // Only a signed relief in texels treats alpha as height. Positive raises
@@ -120,16 +126,21 @@ func pack(layers: browser.Value) -> browser.Value {
 @export("bakeGrain")
 func bakeGrain(pixels: browser.Value, side: f64, options: browser.Value) -> browser.Value {
     let env = browser.Global()
-    require(env.Number.isSafeInteger(side) && side > 0 && env.Number.isSafeInteger(4 * side * side), "expected a positive integral tile side")
-    require(env.ArrayBuffer.isView(pixels) && (pixels.constructor == env.Uint8Array || pixels.constructor == env.Uint8ClampedArray) && pixels.length == 4 * side * side, "expected one square RGBA8 tile")
     let opts = options ?? browser.Object.{  }
     require(browser.Type(opts) == "object" && (env.Object.getPrototypeOf(opts) == env.Object.prototype || env.Object.getPrototypeOf(opts) == null), "expected grain options")
     var relief = 0
+    var height = side
     for key in env.Object.keys(opts) {
-        require(key == "relief", "unknown grain option")
-        relief = opts[key]
-        number(relief, "relief")
+        if key == "height" {
+            height = opts[key]
+        } else {
+            require(key == "relief", "unknown grain option")
+            relief = opts[key]
+            number(relief, "relief")
+        }
     }
+    require(env.Number.isSafeInteger(side) && side > 0 && env.Number.isSafeInteger(height) && height > 0 && env.Number.isSafeInteger(4 * side * height), "expected positive integral grain dimensions")
+    require(rgbaBytes(pixels, 4 * side * height), "expected a matching RGBA8 grain source")
     let result = browser.New(env.Uint8Array, pixels.length)
     result.fill(128)
     // Integrate with a separable seven-tap binomial filter. Keep only the
@@ -140,9 +151,9 @@ func bakeGrain(pixels: browser.Value, side: f64, options: browser.Value) -> brow
     for i in 0..7 {
         rows.push(browser.New(env.Float32Array, width))
     }
-    for i in 0..side + 6 {
-        let y = (i + 3 * side - 3) % side
-        grainRow(pixels, side, y, tensor, result, relief)
+    for i in 0..height + 6 {
+        let y = (i + 3 * height - 3) % height
+        grainRow(pixels, side, height, y, tensor, result, relief)
         // Three wrapped tensor samples at either end, even on tiny tiles.
         for j in 0..9 {
             tensor[j] = tensor[9 + (3 * width - 9 + j) % width]
@@ -171,11 +182,11 @@ func bakeGrain(pixels: browser.Value, side: f64, options: browser.Value) -> brow
 
 // Scharr derivatives in byte values per texel. Sum the RGB tensors, not
 // the gradients, so opposite color transitions cannot cancel each other.
-func grainRow(pixels: browser.Value, side: f64, y: f64, tensor: browser.Value, result: browser.Value, relief: f64) {
+func grainRow(pixels: browser.Value, side: f64, height: f64, y: f64, tensor: browser.Value, result: browser.Value, relief: f64) {
     let m = browser.Global().Math
-    let top = 4 * side * ((y + side - 1) % side)
+    let top = 4 * side * ((y + height - 1) % height)
     let mid = 4 * side * y
-    let bottom = 4 * side * ((y + 1) % side)
+    let bottom = 4 * side * ((y + 1) % height)
     let channels = if relief == 0 {
         3
     } else {
@@ -362,7 +373,7 @@ func decalView(vertices: browser.Value, indices: browser.Value, view: browser.Va
     let h = view.height
     require(env.Number.isSafeInteger(w) && w > 0 && env.Number.isSafeInteger(h) && h > 0 && env.Number.isSafeInteger(4 * w * h), "expected positive decal image dimensions")
     let pixels = view.pixels
-    require(env.ArrayBuffer.isView(pixels) && (pixels.constructor == env.Uint8Array || pixels.constructor == env.Uint8ClampedArray) && pixels.length == 4 * w * h, "expected a matching RGBA8 decal image")
+    require(rgbaBytes(pixels, 4 * w * h), "expected a matching RGBA8 decal image")
     let o = view.center
     let u = view.right
     let v = view.up
@@ -398,19 +409,115 @@ func decalView(vertices: browser.Value, indices: browser.Value, view: browser.Va
         require(env.Number.isFinite(p[4 * i]) && env.Number.isFinite(p[4 * i + 1]) && env.Number.isFinite(p[4 * i + 2]), "non-finite decal projection")
     }
     let chart = decalIndex(p, indices)
+    chart.spanX = a
+    chart.spanY = b
     chart.image = pixels
     chart.width = w
     chart.height = h
     return chart
 }
 
+// A grain tile uses the two UV gradients divided by the length of
+// the longer one. Recover that length to carry physical slopes across
+// stretched and mirrored texture charts.
+func grainScale(tri: browser.Value, vertices: browser.Value) -> f64 {
+    let m = browser.Global().Math
+    let a = 2 * tri.a
+    let b = 2 * tri.b
+    let c = 2 * tri.c
+    let bx = vertices[b] - vertices[a]
+    let by = vertices[b + 1] - vertices[a + 1]
+    let bz = vertices[b + 2] - vertices[a + 2]
+    let cx = vertices[c] - vertices[a]
+    let cy = vertices[c + 1] - vertices[a + 1]
+    let cz = vertices[c + 2] - vertices[a + 2]
+    let ux = bx * tri.ux + cx * tri.vx
+    let uy = by * tri.ux + cy * tri.vx
+    let uz = bz * tri.ux + cz * tri.vx
+    let vx = bx * tri.uy + cx * tri.vy
+    let vy = by * tri.uy + cy * tri.vy
+    let vz = bz * tri.uy + cz * tri.vy
+    let longest = m.max(m.hypot(ux, uy, uz), m.hypot(vx, vy, vz))
+    let area = m.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+    if area <= 0.000000000001 * longest * longest {
+        return 0
+    }
+    return longest / area
+}
+
+// A stroke is a direction in image pixels. Transform it by the inverse
+// of the UV-to-image map. A slope is a gradient in physical units, so
+// it follows the transpose instead. Both use the drawing's down axis.
+func transferGrain(view: browser.Value, tri: browser.Value, weights: browser.Value, k: f64, a: f64, x: f64, y: f64, nx: f64, ny: f64) {
+    let m = browser.Global().Math
+    let p = view.points
+    let s = p[tri.b] - p[tri.a]
+    let t = p[tri.c] - p[tri.a]
+    let j00 = s * tri.ux + t * tri.vx
+    let j01 = s * tri.uy + t * tri.vy
+    let u = p[tri.b + 1] - p[tri.a + 1]
+    let v = p[tri.c + 1] - p[tri.a + 1]
+    let j10 = u * tri.ux + v * tri.vx
+    let j11 = u * tri.uy + v * tri.vy
+    let det = j00 * j11 - j10 * j01
+    if det * det <= 0.000000000001 * (j00 * j00 + j10 * j10) * (j01 * j01 + j11 * j11) {
+        return
+    }
+    let r = m.hypot(x, y)
+    var red = 0.0
+    var green = 0.0
+    if r > 0 {
+        // Halve the doubled angle without losing vertical strokes.
+        let dx = if x < 0 {
+            y
+        } else {
+            r + x
+        }
+        let dy = if x < 0 {
+            r - x
+        } else {
+            y
+        }
+        let du = j11 * view.height * dx - j01 * view.width * dy
+        let dv = j00 * view.width * dy - j10 * view.height * dx
+        let len2 = du * du + dv * dv
+        if len2 > 0 {
+            let strength = m.min(127, r / a)
+            red = strength * (du * du - dv * dv) / len2
+            green = strength * 2 * du * dv / len2
+        }
+    }
+    let tx = nx / a
+    let ty = ny / a
+    let hu = tri.grainScale * (j00 * view.spanX * tx + j10 * view.spanY * ty)
+    let hv = tri.grainScale * (j01 * view.spanX * tx + j11 * view.spanY * ty)
+    // Match the grain shader's lower bound on the squared Z component.
+    let z2 = m.max(0.001 * 127 * 127, 127 * 127 - tx * tx - ty * ty)
+    let inv = 127 / m.sqrt(hu * hu + hv * hv + z2)
+    // Accumulate changes from the original tile. Missing views,
+    // transparent pixels and uncovered subsamples keep their substrate.
+    let dest = weights.offset + k
+    let src = weights.surface
+    let delta = weights.delta
+    delta[k] += a * (128 + red - src[dest])
+    delta[k + 1] += a * (128 + green - src[dest + 1])
+    delta[k + 2] += a * (128 + hu * inv - src[dest + 2])
+    delta[k + 3] += a * (128 + hv * inv - src[dest + 3])
+}
+
 // Filter in linear, premultiplied color. In particular, the RGB of
 // transparent paper must not leave a fringe around the printed mark.
-func decalSample(view: browser.Value, u: f64, v: f64, linear: browser.Value, sum: browser.Value, k: f64) {
+func decalSample(view: browser.Value, u: f64, v: f64, linear: browser.Value, sum: browser.Value, k: f64, tri: browser.Value, weights: browser.Value) {
     let m = browser.Global().Math
     let w = view.width
     let h = view.height
     let data = view.image
+    let detail = view.surface
+    var amount = 0.0
+    var red = 0.0
+    var green = 0.0
+    var nx = 0.0
+    var ny = 0.0
     let x = u * w - 0.5
     let y = v * h - 0.5
     let i = m.floor(x)
@@ -436,13 +543,23 @@ func decalSample(view: browser.Value, u: f64, v: f64, linear: browser.Value, sum
             sum[k + 1] += alpha * linear[data[p + 1]]
             sum[k + 2] += alpha * linear[data[p + 2]]
             sum[k + 3] += alpha
+            if detail {
+                amount += alpha
+                red += alpha * (detail[p] - 128)
+                green += alpha * (detail[p + 1] - 128)
+                nx += alpha * (detail[p + 2] - 128)
+                ny += alpha * (detail[p + 3] - 128)
+            }
         }
+    }
+    if amount > 0 && tri.grainScale > 0 {
+        transferGrain(view, tri, weights, k, amount, red, green, nx, ny)
     }
 }
 
 // Prefer the most nearly head-on visible drawing at each subsample.
 // Keep the earlier view on ties, including transparent parts of its art.
-func decalPoint(tri: browser.Value, u: f64, v: f64, views: browser.Value, linear: browser.Value, sum: browser.Value, k: f64) {
+func decalPoint(tri: browser.Value, u: f64, v: f64, views: browser.Value, linear: browser.Value, sum: browser.Value, k: f64, weights: browser.Value) {
     let a = tri.a
     let b = tri.b
     let c = tri.c
@@ -472,14 +589,18 @@ func decalPoint(tri: browser.Value, u: f64, v: f64, views: browser.Value, linear
         line = r
     }
     if owner {
-        decalSample(owner, col, line, linear, sum, k)
+        decalSample(owner, col, line, linear, sum, k, tri, weights)
     }
 }
 
 // Work in bands of 64 output rows. Four bits per texel resolve
 // shared edges once. Rasterize only receivers in range of a drawing.
-func decalBand(chart: browser.Value, start: f64, end: f64, side: f64, views: browser.Value, linear: browser.Value, mask: browser.Value, sum: browser.Value, result: browser.Value) {
+func decalBand(chart: browser.Value, start: f64, end: f64, side: f64, views: browser.Value, linear: browser.Value, mask: browser.Value, sum: browser.Value, result: browser.Value, weights: browser.Value) {
     let m = browser.Global().Math
+    if weights {
+        weights.offset = start * side * 4
+        weights.delta.fill(0)
+    }
     mask.fill(0)
     sum.fill(0)
     let n = side * 2
@@ -505,7 +626,7 @@ func decalBand(chart: browser.Value, start: f64, end: f64, side: f64, views: bro
                     continue
                 }
                 mask[k] |= bit
-                decalPoint(tri, u, v, views, linear, sum, 4 * k)
+                decalPoint(tri, u, v, views, linear, sum, 4 * k, weights)
             }
         }
     }
@@ -520,6 +641,11 @@ func decalBand(chart: browser.Value, start: f64, end: f64, side: f64, views: bro
         result[k + 3] = m.floor(sum[p + 3] * 0.25 + 0.5000000001)
         if result[k + 3] == 0 {
             continue
+        }
+        if weights {
+            for channel in 0..4 {
+                weights.surface[k + channel] += weights.delta[p + channel] / (4 * 255)
+            }
         }
         for c in 0..3 {
             let s = sum[p + c] / sum[p + 3]
@@ -538,10 +664,27 @@ func decalBand(chart: browser.Value, start: f64, end: f64, side: f64, views: bro
 // for a decal layer. No source images are needed after the bake.
 @export("bakeDecal")
 func bakeDecal(mesh: browser.Value, side: f64, views: browser.Value) -> browser.Value {
+    return projectDecal(mesh, side, views, null)
+}
+
+// Attach a grain tile to any drawing through view.surface. Share the
+// projection and visibility decision for color, brush direction and
+// relief. Return both tiles and leave the input grain map untouched.
+@export("bakeDecalLayers")
+func bakeDecalLayers(mesh: browser.Value, side: f64, views: browser.Value, grain: browser.Value) -> browser.Value {
+    let layers = browser.Object.{ base: grain ?? null }
+    let pixels = projectDecal(mesh, side, views, layers)
+    return browser.Object.{ pixels: pixels, surface: layers.surface }
+}
+
+func projectDecal(mesh: browser.Value, side: f64, views: browser.Value, weights: browser.Value) -> browser.Value {
     let env = browser.Global()
     let m = env.Math
     require(env.Number.isInteger(side) && side >= 1 && side <= 16384, "expected a tile side from 1 to 16384")
     require(mesh != null, "expected a decal mesh")
+    if weights {
+        require(weights.base == null || rgbaBytes(weights.base, 4 * side * side), "expected one matching RGBA8 grain map")
+    }
     let v = mesh.vertices
     let indices = mesh.indices
     require(env.ArrayBuffer.isView(v) && v.constructor == env.Float32Array && v.length > 0 && v.length % 8 == 0, "expected Float32 xyz, normal and UV vertices")
@@ -560,12 +703,21 @@ func bakeDecal(mesh: browser.Value, side: f64, views: browser.Value) -> browser.
     }
     let projected = []
     for image in views {
-        projected.push(decalView(v, indices, image))
+        let source = decalView(v, indices, image)
+        if weights && (image.surface ?? null) != null {
+            let bytes = image.surface
+            require(rgbaBytes(bytes, image.pixels.length), "expected a matching RGBA8 decal surface")
+            source.surface = bytes
+        }
+        projected.push(source)
     }
     let chart = []
     for i in 0..(indices.length / 3) {
         let tri = decalFace(uv, indices, i, side * 2)
         if tri && decalReceiver(projected, tri.a, tri.b, tri.c) {
+            if weights {
+                tri.grainScale = grainScale(tri, v)
+            }
             chart.push(tri)
         }
     }
@@ -579,13 +731,24 @@ func bakeDecal(mesh: browser.Value, side: f64, views: browser.Value) -> browser.
         }
     }
     let height = m.min(64, side)
+    if weights {
+        let bytes = 4 * side * side
+        let base = weights.base
+        weights.surface = browser.New(env.Uint8ClampedArray, bytes)
+        if base {
+            weights.surface.set(base)
+        } else {
+            weights.surface.fill(128)
+        }
+        weights.delta = browser.New(env.Float64Array, height * side * 4)
+    }
     let mask = browser.New(env.Uint8Array, height * side)
     let sum = browser.New(env.Float64Array, height * side * 4)
     let result = browser.New(env.Uint8ClampedArray, side * side * 4)
     var start = 0
     while start < side {
         let end = m.min(start + height, side)
-        decalBand(chart, start, end, side, projected, linear, mask, sum, result)
+        decalBand(chart, start, end, side, projected, linear, mask, sum, result, weights)
         start = end
     }
     return result
@@ -604,7 +767,7 @@ func bakeRelief(vertices: browser.Value, indices: browser.Value, side: f64, grai
     require(env.ArrayBuffer.isView(indices) && (indices.constructor == env.Uint16Array || indices.constructor == env.Uint32Array) && indices.length > 0 && indices.length % 3 == 0, "expected triangle index triplets")
     let bytes = 4 * side * side
     let base = grain ?? null
-    require(base == null || (env.ArrayBuffer.isView(base) && (base.constructor == env.Uint8Array || base.constructor == env.Uint8ClampedArray) && base.length == bytes), "expected one matching RGBA8 grain map")
+    require(base == null || rgbaBytes(base, bytes), "expected one matching RGBA8 grain map")
     for value in vertices {
         require(env.Number.isFinite(value), "non-finite relief vertex")
     }

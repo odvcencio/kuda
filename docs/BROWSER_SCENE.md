@@ -215,6 +215,23 @@ Each source image is straight-alpha sRGB RGBA8 with its first row at the top. Us
 
 The baker tests four positions per texel against the mesh. Interpolated vertex normals choose the best visible view. The first view wins ties, even where its pixels are transparent. Keep unpainted margins around marks so they survive mip filtering. The result is a square `Uint8ClampedArray` of straight-alpha sRGB pixels. The side can be 1 to 16384. Bake once and reuse the result across instances.
 
+### Give a drawing relief
+
+For a raised label, pair the color with a surface map of the same size. This example uses a separate RGBA8 image for the front of the case. Its RGB strokes set the brush direction. Its alpha values set height, with 255 one source pixel above 0.
+
+```kd
+front.surface = openpbr.bakeGrain(frontProfile, front.width, browser.Object.{
+    height: front.height, relief: 1,
+})
+let labels = openpbr.bakeDecalLayers(mesh, 1024, [front, side], null)
+config.decals = [browser.Object.{ layer: 0, pixels: labels.pixels }]
+config.grains = [browser.Object.{ layer: 0, surface: labels.surface, filterRelief: true }]
+```
+
+`bakeDecalLayers` picks the same drawing for color and surface at each sample. Only the color image's alpha controls coverage. For a brushed background, pass its square grain tile in place of `null`. The baker copies it and keeps the surface wherever the chosen drawing is transparent or has no surface map. A null background starts flat.
+
+Use the [grain format](#turn-a-highlight-with-the-grain) for each source surface. Positive X points right and positive Y points down. The baker rotates the strokes and transforms the slope into the mesh's UV chart, including stretched and mirrored faces. For a rectangular source, set `height` in the `bakeGrain` options and pass the width as the second argument. Keep the pixels square in physical space when deriving height from alpha. The finished tiles for Scene3D are always square.
+
 ## Turn a highlight with the grain
 
 A brushed dial can have a radial center and a circular rim on the same mesh. Start with a square, tileable image of the brush marks. Import `std.openpbr` and pass its RGBA8 bytes to `bakeGrain` once, before showing the scene.
