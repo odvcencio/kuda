@@ -276,6 +276,8 @@ For light near the ground, start with `haze: 0.03`. To keep beams visible higher
 
 `density` ranges from 0 to 1. Set it to zero to disable the haze. A height profile requires `halfHeight` between 0.00001 and 100,000,000 scene units. The optional `base` defaults to 0 and can range from −100,000,000 to 100,000,000. A number alone keeps the original base of 0.48 and half-height of about 2.39 units.
 
+For a moving searchlight, try a 14-degree cone with `softness` set to 0.5. The renderer samples the part of each depth interval inside the beam. This keeps narrow beams visible as they move through the haze. Very thin objects can still cast a broken shadow if the shadow map misses them. Increase `spotShadowSide` to give the shadow more detail.
+
 Up to eight of the scene's lights can be spotlights. Each active spotlight adds one depth pass when shadows are on. The `spotShadowSide` scene option sets the shadow map width and height in pixels, both 512 by default. A traced still uses the submitted light positions and cones unless you supply a separate light list.
 
 For `scene3d.createScene3D`, use material maps and set `spotlights` to an array of objects such as `browser.Object.{ index: 0, direction: [0, -1, 0], angle: 54 }`. Each index selects a distinct row in the light buffer. Leave that row out of the frame to turn the lamp off. The renderer reads its position, range, color and radius from the same eight values as a point light.

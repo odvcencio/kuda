@@ -388,13 +388,20 @@ func spotLighting(s: browser.Value, fog: bool) -> str {
     if s.softShadows && !fog {
         code += softSpotShader()
     }
-    code += "fn spotFactor(index:u32, delta:vec3f, reach:f32, normal:vec3f, pixel:vec2f) -> f32 \x7b\n"
+    code += "fn lampLayer(index:u32) -> u32 \x7b\n"
     code += "    var layer = coneCount;\n"
     for i in 0..s.spots.lamps.length {
         let lamp = s.spots.lamps[i]
         code += "    if (index==" + env.String(lamp.index) + "u) \x7b layer=" + env.String(i) + "u; }\n"
     }
-    code += "    if (layer==coneCount) \x7b return 1.0; }\n"
+    code += "    return layer;\n}\n"
+    if fog {
+        code += "fn spotFactor(layer:u32,delta:vec3f,reach:f32) -> f32 \x7b\n"
+    } else {
+        code += "fn spotFactor(index:u32, delta:vec3f, reach:f32, normal:vec3f, pixel:vec2f) -> f32 \x7b\n"
+        code += "    let layer = lampLayer(index);\n"
+        code += "    if (layer==coneCount) \x7b return 1.0; }\n"
+    }
     code += "    let b = cones[layer];\n"
     code += "    let len2 = max(1e-16,dot(delta,delta));\n"
     code += "    let axis = dot(delta,b.axis.xyz);\n"
@@ -2056,6 +2063,77 @@ func lighting(s: browser.Value) -> str {
     return code
 }
 
+// Clip one view-ray interval to the forward half of a circular cone.
+// The volume has 32 intervals, each half a unit deep in view space.
+// Looking only at the midpoint misses thin beams between slices.
+// p is the interval midpoint relative to the lamp. d is a unit vector
+// pointing away from the eye. h is half the interval length on that ray.
+func coneMist() -> str {
+    var code = ""
+    code += "fn fogSpan(b:Cone, p:vec3f, d:vec3f, h:f32) -> vec2f \x7b\n"
+    code += "    let z = dot(p,b.axis.xyz);\n"
+    code += "    let slope = dot(d,b.axis.xyz);\n"
+    code += "    if (z+h*abs(slope)<=0.) \x7b return vec2f(0); }\n"
+    // Inside the cone, k*dot(p+t*d,p+t*d) <= (z+t*slope)^2 with
+    // z+t*slope positive. Solve a*t*t+2*m*t+c <= 0 on [-h,h].
+    code += "    let k = b.x.w*b.x.w;\n"
+    code += "    let a = k-slope*slope;\n"
+    code += "    let m = k*dot(p,d)-z*slope;\n"
+    code += "    let c = k*dot(p,p)-z*z;\n"
+    code += "    var lo = -h;\n"
+    code += "    var hi = h;\n"
+    code += "    if (abs(a)<1e-6) \x7b\n"
+    code += "        if (abs(m)<1e-8) \x7b\n"
+    code += "            if (c>0.) \x7b return vec2f(0); }\n"
+    code += "        } else if (m>0.) \x7b\n"
+    code += "            hi = min(h,-.5*c/m);\n"
+    code += "        } else \x7b\n"
+    code += "            lo = max(-h,-.5*c/m);\n"
+    code += "        }\n"
+    code += "    } else \x7b\n"
+    // Use the perpendicular distance to the ray to avoid subtracting
+    // nearly equal terms along the cone axis. Get the root nearer zero
+    // from the product of the two roots.
+    code += "        let normal = cross(p,d);\n"
+    code += "        let offset = dot(normal,b.axis.xyz);\n"
+    code += "        let disc = k*((1.-k)*dot(normal,normal)-offset*offset);\n"
+    code += "        if (disc<0.) \x7b return vec2f(0); }\n"
+    code += "        let root = -m-select(-sqrt(disc),sqrt(disc),m>=0.);\n"
+    code += "        let x = root/a;\n"
+    code += "        let y = c/select(root,1.,root==0.);\n"
+    code += "        if (a>0.) \x7b\n"
+    code += "            lo = max(-h,min(x,y));\n"
+    code += "            hi = min(h,max(x,y));\n"
+    code += "        } else if (slope>0.) \x7b\n"
+    code += "            lo = max(-h,max(x,y));\n"
+    code += "        } else \x7b\n"
+    code += "            hi = min(h,min(x,y));\n"
+    code += "        }\n"
+    code += "    }\n"
+    code += "    if (hi<=lo || z+slope*.5*(lo+hi)<=0.) \x7b return vec2f(0); }\n"
+    code += "    return vec2f(.5*(lo+hi),.5*(hi-lo));\n"
+    code += "}\n"
+    code += "fn shaft(layer:u32, p:vec3f, dir:vec3f, reach:f32, halfStep:f32) -> f32 \x7b\n"
+    code += "    let span = fogSpan(cones[layer],p,dir,halfStep);\n"
+    code += "    if (span.y<=0.) \x7b return 0.; }\n"
+    // Four-point Gauss-Legendre integration over only the lit span.
+    // The caller multiplies by the full step length, so return its mean.
+    code += "    let weights = vec4f(.34785485,.65214515,.65214515,.34785485);\n"
+    code += "    let offsets = vec4f(-.86113631,-.33998104,.33998104,.86113631);\n"
+    code += "    var total = 0.;\n"
+    code += "    for (var k = 0u;k<4u;k++) \x7b\n"
+    code += "        let delta = p+dir*(span.x+span.y*offsets[k]);\n"
+    code += "        let d2 = max(dot(delta,delta),.00001);\n"
+    code += "        let fade = max(0.,1.-d2/(reach*reach));\n"
+    code += "        let phase = 1.+.48*dot(delta,dir)*inverseSqrt(d2);\n"
+    code += "        let amount = spotFactor(layer,delta,reach);\n"
+    code += "        total += weights[k]*fade*fade*amount/(phase*phase*(.28+d2));\n"
+    code += "    }\n"
+    code += "    return .5*total*span.y/halfStep;\n"
+    code += "}\n"
+    return code
+}
+
 func integration(s: browser.Value, caustics: bool, haze: bool) -> str {
     let open = browser.Global().String.fromCharCode(123)
     var code = ""
@@ -2067,7 +2145,7 @@ func integration(s: browser.Value, caustics: bool, haze: bool) -> str {
         code += "// Use the surface pass's view-space light grid. Each sample integrates\n"
         code += "// only the lights that touch its tile and depth slice. The phase is a\n"
         code += "// normalized Schlick approximation with moderate forward scattering.\n"
-        code += "fn localMist(p:vec3f, dir:vec3f, index:u32) -> vec3f " + open + "\n"
+        code += "fn localMist(p:vec3f, dir:vec3f, index:u32, halfStep:f32) -> vec3f " + open + "\n"
         code += "    var incoming = vec3f(0);\n"
         code += "    for (var b = 0u; b<lightBanks; b++) " + open + "\n"
         code += "        var mask = bins[index+b*2304u];\n"
@@ -2078,16 +2156,20 @@ func integration(s: browser.Value, caustics: bool, haze: bool) -> str {
         code += "            let d = l.positionRadius.xyz-p;\n"
         code += "            let d2 = max(dot(d,d),1e-5);\n"
         code += "            let r2 = l.positionRadius.w*l.positionRadius.w;\n"
+        if s.spots {
+            code += "            let layer = lampLayer(i);\n"
+            code += "            if layer!=coneCount \x7b\n"
+            code += "                if (l.positionRadius.w>0. && d2<(l.positionRadius.w+halfStep)*(l.positionRadius.w+halfStep)) \x7b\n"
+            code += "                    incoming += l.color.rgb*(0.1924*shaft(layer,-d,dir,l.positionRadius.w,halfStep));\n"
+            code += "                }\n"
+            code += "                continue;\n"
+            code += "            }\n"
+        }
         code += "            if (d2<r2) " + open + "\n"
         code += "                let cosTheta = dot(d,dir)*inverseSqrt(d2);\n"
         code += "                let phase = 1.0 - 0.48*cosTheta;\n"
         code += "                let taper = (1.0 - d2/r2)/phase;\n"
-        if s.spots {
-            code += "                let amount = spotFactor(i,-d,l.positionRadius.w,vec3f(0),vec2f(0));\n"
-            code += "                incoming += l.color.rgb*(0.1924*amount*taper*taper/(0.28+d2));\n"
-        } else {
-            code += "                incoming += l.color.rgb*(0.1924*taper*taper/(0.28+d2));\n"
-        }
+        code += "                incoming += l.color.rgb*(0.1924*taper*taper/(0.28+d2));\n"
         code += "            }\n"
         code += "        }\n"
         code += "    }\n"
@@ -2098,6 +2180,7 @@ func integration(s: browser.Value, caustics: bool, haze: bool) -> str {
     code += "@group(0) @binding(2) var pcf: sampler_comparison;\n"
     if haze && s.spots {
         code += spotLighting(s, true)
+        code += coneMist()
     }
     code += "@group(0) @binding(3) var volume: texture_storage_3d<rgba16float,write>;\n"
     code += "@compute @workgroup_size(8, 8)\n"
@@ -2131,7 +2214,7 @@ func integration(s: browser.Value, caustics: bool, haze: bool) -> str {
     if haze {
         code += "        let slice = u32(clamp((t-f.grid.x)/f.grid.y,0.0,15.0));\n"
         code += "        let shafts = vec3f(0.07,0.126,0.194)*visibility*f.sun.w;\n"
-        code += "        let li = localMist(p,dir,tile+144u*slice)+shafts;\n"
+        code += "        let li = localMist(p,dir,tile+144u*slice,0.25*rayLength)+shafts;\n"
         code += "        let falloff = exp(-hazeDecay*max(0.0,p.y-hazeBase));\n"
         code += "        fog += li*(density*falloff*ds);\n"
     }
