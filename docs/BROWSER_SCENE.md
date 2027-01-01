@@ -756,6 +756,33 @@ if !trace.cancelled {
 
 A 3840 by 2160 frame takes about 95 MiB. Readback happens once after the last sample. `trace.exportMs` reports the time to read back and encode the file. Cancelled traces have no file. Revoke the object URL when you remove the link. Leave `exr` off to avoid the readback.
 
+### Separate the subject from the background
+
+Choose `exr: "layers"` for a single OpenEXR that carries linear RGB and eight more float channels. Give a prop the same ID in each frame so you can select it as it moves.
+
+```kd
+let shot = browser.Object.{ samples: 64, exr: "layers" }
+shot.objectID = |mesh: browser.Value, row: f64, joint: f64| {
+    if joint == 4 || joint == 5 { return 8 }
+    return 1
+}
+let trace = browser.Await(render.capture(world, shot))
+```
+
+| Channels | Value |
+|---|---|
+| B, G, R | Linear color integrated over the aperture and shutter |
+| Z | Distance along the camera's forward axis, in world units |
+| N.X, N.Y, N.Z | World-space shading normal |
+| albedo.B, albedo.G, albedo.R | Linear base color before lighting |
+| objectID | Positive integer for the selected instance |
+
+The extra channels describe the first opaque surface under the pixel center. A pinhole ray passes through thin sheets and ignores analytical lights. Misses give zero in all eight channels. The camera and geometry use the sample nearest the middle of the shutter, choosing the later sample in a tie. This keeps edges sharp for selection. The mask does not include reflections, blur or partial pixel coverage.
+
+By default each ID is the joint index plus one. The optional callback receives the source mesh, zero-based instance row and joint index. Return an integer from 1 through 16777215. The tracer calls it once for each selected instance, including thin panes. Use `objectID` only with `exr: "layers"`.
+
+A 3840 by 2160 file takes about 348 MiB. The extra pass runs once after the exposure and shares the same scene buffers. It reads the film back in blocks of at most 8 MiB.
+
 ### Materials in traced stills
 
 By default the tracer borrows the scene's textures for the duration of the exposure. Each hit keeps its instance UV rectangle, decal pigment and finish, fine detail and grain relief. The tracer projects a camera pixel onto the triangle to filter the extra maps. For later bounces it estimates the footprint with a wider cone.

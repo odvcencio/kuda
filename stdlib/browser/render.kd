@@ -160,7 +160,11 @@ func emitLeaf(t: browser.Value, start: f64, end: f64) {
             tracks.n += 1
         }
         t.triIDs[k + 3] = mat
-        t.triIDs[k + 7] = mat
+        t.triIDs[k + 7] = if t.ids {
+            t.ids[mat]
+        } else {
+            mat
+        }
         t.triIDs[k + 11] = if t.mats[mat * 20 + 15] > 0 {
             3
         } else {
@@ -865,6 +869,20 @@ func packScene(config: browser.Value, poses: browser.Value, options: browser.Val
     }
     check(count > 0, "No triangles to trace")
     let t = newTree(total, count, instances.length)
+    if shutter && shutter.layers {
+        t.ids = browser.New(env.Uint32Array, instances.length)
+        for i in 0..instances.length {
+            let item = instances[i]
+            let label = if shutter.objectID {
+                shutter.objectID(item.material, item.row / 20, item.joint)
+            } else {
+                item.joint + 1
+            }
+            // Zero means no hit. Reserve only IDs a FLOAT channel
+            // can represent exactly, independent of the material index.
+            t.ids[i] = integer(label, 1, 16777215)
+        }
+    }
     var anchor = null
     if shutter && shutter.keys {
         t.motion = movingParts(shutter, instances)
@@ -1801,6 +1819,9 @@ func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, pack
         t.feature = t.guides.createView()
         entries.push(browser.Object.{ binding: 37, resource: t.feature })
     }
+    if t.layers {
+        t.reference = f.slice()
+    }
     let output = [binding(1, upload(t, t.settings, flags.UNIFORM))]
     t.dispatches = []
     for i in 0..t.bands {
@@ -1816,6 +1837,9 @@ func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, pack
         if t.bands > 1 {
             let bounds = browser.New(env.Uint32Array, [y, h, 0, 0])
             group.push(binding(38, upload(t, bounds, flags.UNIFORM)))
+        }
+        if t.layers && i == 0 {
+            t.layerEntries = env.Array.from(group)
         }
         let bindings = d.createBindGroup(browser.Object.{ layout: t.trace.getBindGroupLayout(0), entries: group })
         t.dispatches.push(browser.Object.{ group: bindings, image: image, rows: h, height: env.Math.ceil(h / 8) })
@@ -1834,12 +1858,81 @@ func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, pack
     t.displayBindings = d.createBindGroup(browser.Object.{ layout: t.print.getBindGroupLayout(0), entries: output })
 }
 
+// Run one centre ray after the last radiance sample. The capture never
+// reaches frame 0xffffffff. Reuse the trace pipeline, scene and materials
+// with a separate output buffer. Its row bounds replace spp and bounces.
+func layerKernel(base: str, banded: bool, glass: bool) -> str {
+    let arg = if banded {
+        "id"
+    } else {
+        "gid"
+    }
+    let entry = base.indexOf("fn main(@builtin(global_invocation_id) " + arg + ":")
+    let at = base.indexOf("\n", entry)
+    check(entry > 0 && at > entry, "Missing trace entry point")
+    var code = base.slice(0, at)
+    code += "\n    if scene_meta.frame==0xffffffffu \x7b writeLayers(" + arg + "); return; }"
+    code += base.slice(at) + "\n"
+    code += "fn writeLayers(id:vec3u) \x7b\n"
+    code += "    if id.x>=scene_meta.width || id.y>=scene_meta.spp \x7breturn;}\n"
+    code += "    let i=2u*(id.y*scene_meta.width+id.x);\n"
+    code += "    accum_rgba[i]=vec4f(0.);\n"
+    code += "    accum_rgba[i+1u]=vec4f(0.);\n"
+    code += "    let y=id.y+scene_meta.max_bounces;\n"
+    code += "    let shift=optical_shift();\n"
+    code += "    let u=((f32(id.x)+.5)/f32(scene_meta.width))*2.-1.-shift.x;\n"
+    code += "    let v=1.-((f32(y)+.5)/f32(scene_meta.height))*2.-shift.y;\n"
+    code += "    let rd=normalize(scene_meta.cam_fwd+scene_meta.cam_right*(u*scene_meta.aspect*scene_meta.tan_half_fov)+scene_meta.cam_up*(v*scene_meta.tan_half_fov));\n"
+    code += "    let ro=scene_meta.cam_pos;\n"
+    code += "    var start=RAY_MIN;\n"
+    code += "    for(var pane=0u;pane<=16u;pane++)\x7b\n"
+    code += "        let hit=intersect_bvh(ro,rd,start,FAR_T,false);\n"
+    code += "        if !hit.hit || hit.truncated \x7breturn;}\n"
+    code += "        let mat=materials[hit.mat_idx];\n"
+    if glass {
+        code += "        if mat.coat_trans_sss.z>0. \x7bstart=afterSheet(hit.t); continue;}\n"
+    }
+    code += "        let surface=evaluate_surface(hit,mat,rd,0u);\n"
+    code += "        let depth=hit.t*dot(rd,scene_meta.cam_fwd);\n"
+    code += "        accum_rgba[i]=vec4f(depth,surface.normal);\n"
+    code += "        accum_rgba[i+1u]=vec4f(surface.material.base_color_metallic.rgb,f32(hit.object_id));\n"
+    code += "        return;\n"
+    code += "    }\n"
+    code += "}\n"
+    return code
+}
+
+// Trace each group of rows into a reusable pair of float4s per pixel.
+// The first sample is the one nearest mid-shutter. Restore that pose
+// once, even when the film needs more than one transfer.
+func layerRows(t: browser.Value, enc: browser.Value, read: browser.Value, row: f64, n: f64, bytes: f64) {
+    let d = t.device
+    if row == 0 && t.move {
+        moveFaces(t, enc, t.times[0])
+    }
+    t.reference[16] = n
+    t.reference[17] = row
+    t.reference[18] = 4294967295
+    d.queue.writeBuffer(t.uniform, 0, t.reference)
+    let pass = enc.beginComputePass()
+    pass.setPipeline(t.trace)
+    pass.setBindGroup(0, t.layerGroup)
+    let m = browser.Global().Math
+    pass.dispatchWorkgroups(m.ceil(t.width / 8), m.ceil(n / 8))
+    pass.end()
+    enc.copyBufferToBuffer(t.planes, 0, read, bytes, 2 * bytes)
+}
+
 // Match std.selena's single-part, uncompressed OpenEXR layout. Use
 // FLOAT rather than quantizing an HDR exposure a second time. Store
 // offsets as two little-endian words so large files keep their high bits.
-func exrHeader(w: f64, h: f64) -> browser.Value {
+func exrHeader(w: f64, h: f64, channels: browser.Value) -> browser.Value {
     let env = browser.Global()
-    let bytes = browser.New(env.Uint8Array, 313 + h * 8)
+    var list = 1
+    for channel in channels {
+        list += 17 + channel.length
+    }
+    let bytes = browser.New(env.Uint8Array, 258 + list + h * 8)
     let view = browser.New(env.DataView, bytes.buffer)
     var pos = 0
     let word = |value: f64| {
@@ -1860,8 +1953,8 @@ func exrHeader(w: f64, h: f64) -> browser.Value {
     }
     word(20000630)
     word(2)
-    attr("channels", "chlist", 55)
-    for channel in ["B", "G", "R"] {
+    attr("channels", "chlist", list)
+    for channel in channels {
         name(channel)
         word(2)
         word(0)
@@ -1889,7 +1982,7 @@ func exrHeader(w: f64, h: f64) -> browser.Value {
     view.setFloat32(pos, 1, true)
     pos += 5
     for row in 0..h {
-        let at = bytes.length + (8 + 12 * w) * row
+        let at = bytes.length + (8 + 4 * w * channels.length) * row
         word(at)
         word(env.Math.floor(at / 4294967296))
     }
@@ -1899,9 +1992,9 @@ func exrHeader(w: f64, h: f64) -> browser.Value {
 
 // Preserve exactly the linear RGB mean. The fourth accumulation word
 // holds a filter statistic or a sample count. Neither is coverage.
-func exrRows(pixels: browser.Value, first: f64, rows: f64, width: f64) -> browser.Value {
+func exrRows(pixels: browser.Value, first: f64, rows: f64, width: f64, sources: browser.Value) -> browser.Value {
     let env = browser.Global()
-    let line = width * 12
+    let line = width * 4 * sources.length
     let out = browser.New(env.Uint8Array, (line + 8) * rows)
     let view = browser.New(env.DataView, out.buffer)
     var pos = 0
@@ -1909,12 +2002,24 @@ func exrRows(pixels: browser.Value, first: f64, rows: f64, width: f64) -> browse
         view.setUint32(pos, first + row, true)
         view.setUint32(pos + 4, line, true)
         pos += 8
-        for c in [2, 1, 0] {
-            let start = row * width * 4 + c
+        // The mapped range holds the radiance buffer first and any eight
+        // auxiliary floats per pixel immediately after the image.
+        for c in sources {
+            let pitch = if c < 4 {
+                4
+            } else {
+                8
+            }
+            let base = if c < 4 {
+                c
+            } else {
+                4 * width * rows + c - 4
+            }
+            let start = row * width * pitch + base
             for x in 0..width {
-                let v = pixels[start + x * 4]
+                let v = pixels[start + x * pitch]
                 if !env.Number.isFinite(v) {
-                    browser.Throw(browser.New(env.Error, "Nonfinite trace radiance"))
+                    browser.Throw(browser.New(env.Error, "Nonfinite trace channel"))
                 }
                 view.setFloat32(pos, v, true)
                 pos += 4
@@ -1933,9 +2038,28 @@ func linearFile(t: browser.Value) {
     let m = env.Math
     let w = t.width
     let stride = w * 16
-    let step = m.min(t.rows, m.max(1, m.floor(8388608 / stride)))
-    let read = allocate(t, step * stride, u.MAP_READ + u.COPY_DST, false)
-    let pieces = [exrHeader(w, t.height)]
+    let copies = if t.layers {
+        3
+    } else {
+        1
+    }
+    let step = m.min(t.rows, m.max(1, m.floor(8388608 / (stride * copies))))
+    let read = allocate(t, step * stride * copies, u.MAP_READ + u.COPY_DST, false)
+    var names = ["B", "G", "R"]
+    var sources = [2, 1, 0]
+    if t.layers {
+        names = ["B", "G", "N.X", "N.Y", "N.Z", "R", "Z", "albedo.B", "albedo.G", "albedo.R", "objectID"]
+        sources = [2, 1, 5, 6, 7, 0, 4, 10, 9, 8, 11]
+        t.planes = allocate(t, 2 * step * stride, u.STORAGE + u.COPY_SRC, false)
+        let entries = t.layerEntries
+        for i in 0..entries.length {
+            if entries[i].binding == 6 {
+                entries[i] = binding(6, t.planes)
+            }
+        }
+        t.layerGroup = d.createBindGroup(browser.Object.{ layout: t.trace.getBindGroupLayout(0), entries: entries })
+    }
+    let pieces = [exrHeader(w, t.height, names)]
     var row = 0
     for strip in t.dispatches {
         var at = 0
@@ -1947,10 +2071,13 @@ func linearFile(t: browser.Value) {
             let bytes = n * stride
             let enc = d.createCommandEncoder()
             enc.copyBufferToBuffer(strip.image, at * stride, read, 0, bytes)
+            if t.layers {
+                layerRows(t, enc, read, row, n, bytes)
+            }
             d.queue.submit([enc.finish()])
-            browser.Await(read.mapAsync(env.GPUMapMode.READ, 0, bytes))
-            let pixels = browser.New(env.Float32Array, read.getMappedRange(0, bytes))
-            pieces.push(browser.New(env.Blob, [exrRows(pixels, row, n, w)]))
+            browser.Await(read.mapAsync(env.GPUMapMode.READ, 0, bytes * copies))
+            let pixels = browser.New(env.Float32Array, read.getMappedRange(0, bytes * copies))
+            pieces.push(browser.New(env.Blob, [exrRows(pixels, row, n, w, sources)]))
             read.unmap()
             row += n
             at += n
@@ -2280,6 +2407,9 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
     if t.bands > 1 {
         source = bandKernel(source)
     }
+    if t.layers {
+        source = layerKernel(source, t.bands > 1, t.panes.length > 0)
+    }
     let module = d.createShaderModule(browser.Object.{ code: source })
     let compute = browser.Object.{ module: module, entryPoint: "main" }
     if t.mapped {
@@ -2416,7 +2546,10 @@ func capture(world: browser.Value, options: browser.Value) -> browser.Value {
         t.sun = studioSun(world)
     }
     t.exr = o.exr ?? false
-    check(browser.Type(t.exr) == "boolean", "Expected a boolean exr option")
+    t.layers = t.exr == "layers"
+    check(browser.Type(t.exr) == "boolean" || t.layers, "Expected exr to be a boolean or layers")
+    t.objectID = o.objectID ?? null
+    check(t.objectID == null || (t.layers && browser.Type(t.objectID) == "function"), "Expected an objectID callback for layered OpenEXR")
     t.mapped = o.textured ?? true
     t.panes = o.panes ?? []
     check(env.Array.isArray(t.panes), "Expected an array of thin glass panes")
