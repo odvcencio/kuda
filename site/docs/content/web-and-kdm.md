@@ -42,8 +42,8 @@ func answer(client: i32) uses /net:rw {
 }
 
 func main() -> !void uses /net:rw, /io/stdout:wo {
-    let server = http.Bind("127.0.0.1:8080")?
-    println("open http://127.0.0.1:8080")
+    let server = http.Bind("127.0.0.1:3131")?
+    println("open http://127.0.0.1:3131")
     while true {
         let client = net.accept(server.fd)
         if client.err == 0 {
@@ -61,7 +61,7 @@ kuda build -o server server.kd
 In a second terminal:
 
 ```sh
-curl 'http://127.0.0.1:8080/hello?name=<b>Mia'
+curl 'http://127.0.0.1:3131/hello?name=<b>Mia'
 ```
 
 ```text

@@ -6,6 +6,7 @@ The [Kuda site](https://kuda.m31labs.dev) runs on `std.http` with [Shimu](https:
 
 | Route | Build input |
 | --- | --- |
+| `/benchmarks`, `/bench/` | [WebGPU benchmark controls and player](../bench/scene3d/live/README.md) |
 | `/docs`, `/docs/<slug>` | 46 chapters across 7 groups in `docs/docs.kd` (42 Markdown++ chapters in `docs/content/` plus 4 embedded references) |
 | `/docs/search?q=<term>` | Server-rendered unified search across all 46 handbook chapters and all loaded `/api` packages & symbols |
 | `/docs/spec` | The language specification in [docs/SPEC.md](../docs/SPEC.md) |
@@ -13,7 +14,7 @@ The [Kuda site](https://kuda.m31labs.dev) runs on `std.http` with [Shimu](https:
 | `/docs/idioms` | The same [guide](../docs/IDIOMATIC_KUDA.md) as `kuda idioms` and `kuda api idioms` |
 | `/docs/style` | The same [project-level style guide](../docs/KUDA_STYLE_GUIDE.md) as `kuda style` and `kuda api style` |
 | `/api`, `/api/std.selena` | `kuda doc --json` on the standard and extension libraries bundled by [native.libs](../kudac/standalone/native.libs) |
-| `/sitemap.xml`, `/robots.txt` | Dynamically emitted XML sitemap covering `/`, `/docs`, all 46 chapters, `/api`, all loaded packages, `/playground`, `/scene3d`, and `/scene3d/classic` |
+| `/sitemap.xml`, `/robots.txt` | Dynamically emitted XML sitemap covering `/`, `/docs`, all 46 chapters, `/api`, all loaded packages, `/playground`, `/benchmarks`, `/scene3d`, and `/scene3d/classic` |
 
 Run `kuda run scripts/language.kd` in this directory to regenerate the four embedded references. Rebuild the server to pick up their contents. To refresh library declarations, run `kuda run scripts/reference.kd` and restart the server. Both commands run as part of the full build below.
 
@@ -49,6 +50,7 @@ These rules keep the samples correct:
 | `../examples/selena/stream/`, `server/selena.kd` | The Parallax WebGPU graph, geometry generator, camera and HTTP range handler |
 | `scene/classic/client.kd`, `scene/host.kd` | WebAssembly frame writer and Kuda browser host for the four classic KGPU scenes |
 | `scene/highlight.kd` | WebAssembly syntax highlighter for the playground |
+| `benchmark/` | WebGPU runs, results links, thumbnails and the list of files served under `/bench/` |
 | `public/` | The style sheet and the KGPU v2 player |
 | `../assets/brand/` | The logos. The site has no copy of its own |
 | `scripts/deploy.kd`, `Dockerfile`, `k8s/` | Deployment |
@@ -125,14 +127,16 @@ at the repository root. Then run these commands from `site/` on Linux.
 export KUDA_BIN="$PWD/../dist/kuda"
 "$KUDA_BIN" get
 "$KUDA_BIN" run scripts/deploy.kd -- --build-only
-KUDA_SITE_ADDR=127.0.0.1:8080 ./dist/kuda-site
+./dist/kuda-site
 ```
 
 `kuda get` uses Git to load the pinned Shimu revision. The build embeds the site
 mark, compiles the server and generates the browser modules and scenes.
-`--build-only` stops before container staging and deployment.
+`--build-only` stops before container staging and deployment. Use
+`--stage DIR` to build the container inputs in a new directory without
+publishing them.
 
-Without `KUDA_SITE_ADDR` the server listens on `0.0.0.0:8080`. `GET /healthz` and `GET /readyz` answer `ok`.
+Without `KUDA_SITE_ADDR` the server listens on `127.0.0.1:3131`. `GET /healthz` and `GET /readyz` answer `ok`.
 
 Run `kuda test docs` and `kuda test scripts/language.kd` to check the chapter registry and generated references.
 
@@ -147,13 +151,41 @@ Open `/scene3d/classic` for the four original WebAssembly demos. Run
 transfer tests. See the [graph guide](../docs/SELENA_GRAPHS.md) for
 the WebGPU browser checks.
 
+## Run the WebGPU benchmarks
+
+Open `/benchmarks` in a WebGPU browser. Select **Watch scene** to play
+without a timer. Select 6 seconds for a quick check, 54 seconds for a full
+pass or 2 minutes to look for stalls. The two scenes render at 2560 × 1440
+at every window size. Save the JSON after a run to compare timings.
+
+To serve just the benchmarks, run these commands from `site/` with
+`KUDA_BIN` set as above. Choose a directory that does not exist yet.
+
+```sh
+"$KUDA_BIN" run scripts/deploy.kd -- --stage-benchmarks dist/webgpu
+docker build --target benchmarks -t kuda-bench dist/webgpu
+docker run --rm -p 127.0.0.1:3131:8080 kuda-bench
+```
+
+The standalone target serves the same two routes as the site. It needs
+neither the compiler nor a model file at runtime. To share a host with
+an existing Kuda site, route `/benchmarks` and `/bench/` to the benchmark
+server. Both use the site's `/gpu.js` and brand assets.
+
+To refresh only the player, run
+`kuda run bench/scene3d/live/preview -- --site` from the repository root.
+The compact modules go in `site/dist/bench`. Add new player files to
+[`benchmark/assets.kd`](benchmark/assets.kd) so the server and the
+container build use the same list. The public build takes no optional
+models or texture inputs.
+
 ## Settings
 
 | Variable | What it does |
 | --- | --- |
 | `KUDA_SESSION_SECRET` | The key for signed sessions. It needs 32 bytes, and only the first 32 count. With a shorter key or none, the server makes a random one, and a restart ends all sessions |
 | `KUDA_COOKIE_SECURE` | `1` sends cookies only over HTTPS. Set it behind TLS |
-| `KUDA_SITE_ADDR` | The address to listen on, for example `127.0.0.1:8080`. Without it, `0.0.0.0:8080` |
+| `KUDA_SITE_ADDR` | The local default is `127.0.0.1:3131`. The container sets `0.0.0.0:8080` |
 | `KUDA_BIN` | The compiler for the playground. Without it, the server uses `/app/bin/kuda`, and then `/usr/local/bin/kuda` |
 
 `scripts/deploy.kd` reads `KUDA_BIN`, `KUDA_SITE_IMAGE`, `KUDA_SITE_NS` and `KUDA_SITE_HEALTHZ`. With `--dry-run` it only prints its steps.
