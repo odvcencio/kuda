@@ -231,20 +231,36 @@ Native windowing and desktop GPU presentation use `/window:rw` (and `/gpu:rw` fo
 | `window.paste_text(out: []mut u8) -> usize` | copy the text of the clipboard |
 | `window.close()` | close the window |
 
-`window.poll` needs at least 269 values, and at least 271 for a pen:
+`window.poll` needs at least 269 values, at least 271 for a pen, at least 273 for direct-display wheel/cursor events, and at least 279 for optional X11 window controls:
 
 | Element | Value |
 |---|---|
-| 0 to 255 | 1 for a key that is down, by its Windows key code |
+| 0 to 255 | 1 for a key that is down, by Windows virtual key code or X11 keycode |
 | 256, 257 | the window has the focus; the last character |
 | 258, 259, 260 | pointer X, Y and buttons. For a pen: bit 0 is contact, bit 1 the button on its side, bit 5 the eraser |
 | 261 to 268 | a game controller: connected, buttons, two triggers, two sticks |
 | 269 | pressure of the pen, from 0 to 1024; a pen without a sensor reports 1024 |
 | 270 | 2 while a pen touches |
+| 271 | vertical scroll wheel ticks (positive up; direct-display Linux) |
+| 272 | 1 when the caller should draw a cursor (direct-display Linux) |
+| 273, 274 | X11 client width and height expected by `window.present` |
+| 275 | X11 repaint flag (1 after an exposure or resize) |
+| 276, 277 | X11 startup screen width and height |
+| 278 | X11 control flags (bit 0 accepts resizes up to 4096 px/axis; bit 1 toggles fullscreen and clears after one request) |
+
+On Windows and Linux with X11, element 261 is 1 when a controller is connected and the window has focus. Otherwise elements 261 through 268 are zero. Element 262 holds the XInput button mask. Elements 263 and 264 report the left and right triggers from 0 to 255. Elements 265 through 268 report left X, left Y, right X and right Y as signed 16-bit values. Right and up are positive. Apply any game-specific deadzone after polling.
+
+If you import `std.window`, `Window.Poll` puts the same values in `WindowEvent.gamepad`. Read `connected`, `buttons`, `left_trigger`, `right_trigger`, `left_x`, `left_y`, `right_x` and `right_y` on that value.
+
+Linux with X11 uses the first readable joystick with axis and button mappings from `/dev/input/js0` through `js3` (opened with `O_NONBLOCK | O_NOFOLLOW`). The kernel's joydev driver calibrates the axes. Direct-display polling leaves elements 261 through 268 zero. While focused, a window without a controller checks for a device every 500 ms. Closing the window releases the device.
 
 `window.caption` returns false if no window is open, or if the title is empty, longer than 4,095 bytes or not valid UTF-8. A Windows program with `par`, `chan` or `alt` cannot use it (`KD2415`). The same holds for `net.wss_dial` and the calls that go with it, which [send messages over a secure WebSocket](../kudac/standalone/README.md#send-binary-messages-from-a-windows-window).
 
 Call `window.paste_text` only after the user asked to paste. It works while the window has the focus. It returns the number of bytes in UTF-8, or 0 when there is no text or `out` is too short for all of it.
+
+On Linux with X11, pass at least 279 integers to `window.poll` for optional window controls. Set element 278 before polling. Bit 0 lets the pixel buffer follow resizes up to 4096 pixels on each axis. Bit 1 asks the window manager to toggle fullscreen and clears after one request. A window manager that supports `_NET_WM_STATE_FULLSCREEN` applies the change asynchronously. No keyboard shortcut is reserved.
+
+Elements 273 and 274 report the width and height in pixels that `window.present` expects. Element 275 is 1 after an exposure or resize. Elements 276 and 277 report the startup X11 screen dimensions. With bit 0 clear, a window keeps its last presentation size.
 
 `window.accelerate`, `mesh`, `scene`, `draw`, `blit`, `flip`, `finish`, `drop` and `readback` draw in 3D through the graphics driver. The comments in [`windows.kd`](../kudac/standalone/runtime/windows.kd) describe their arguments.
 
