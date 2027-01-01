@@ -683,6 +683,239 @@ func buildRegion(b: browser.Value, first: f64, end: f64) -> browser.Value {
     return browser.Object.{ faces: faces, index: index }
 }
 
+// A square, row-major height map has one more sample than cell on both
+// axes. Use a power of two cells so that every level lands on samples.
+func fieldSize(count: f64, spacing: f64) -> f64 {
+    let env = browser.Global()
+    let side = env.Math.sqrt(count) - 1
+    ensure(env.Number.isInteger(side) && side > 0 && (side & (side - 1)) == 0 && count <= MaxVertices, "Expected (2^k + 1) squared height samples")
+    ensure(finite(spacing) && spacing > 0 && env.Math.fround(spacing) >= env.Math.pow(2, -126) && finite(side * spacing), "Expected positive heightfield spacing")
+    return side
+}
+
+// Heights and spacing share the same units. The grid is centered at the
+// origin, with columns along +X, rows along +Z and its front face up.
+@export("heightfield")
+func heightfield(heights: browser.Value, spacing: f64) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    ensure(heights && heights.constructor == env.Float32Array, "Expected Float32Array heights")
+    let side = fieldSize(heights.length, spacing)
+    let row = side + 1
+    let vertices = browser.New(env.Float32Array, 8 * heights.length)
+    let indices = browser.New(env.Uint32Array, 6 * side * side)
+    for z in 0..row {
+        for x in 0..row {
+            let i = z * row + x
+            let y = heights[i]
+            ensure(env.Number.isFinite(y), "Expected finite height samples")
+            // Use one-sided differences on the four outer edges.
+            let a = m.max(x - 1, 0)
+            let b = m.min(x + 1, side)
+            let c = m.max(z - 1, 0)
+            let d = m.min(z + 1, side)
+            let dx = (heights[z * row + a] - heights[z * row + b]) / (b - a)
+            let dz = (heights[c * row + x] - heights[d * row + x]) / (d - c)
+            let length = m.sqrt(dx * dx + dz * dz + spacing * spacing)
+            let k = 8 * i
+            vertices[k] = (x - side * 0.5) * spacing
+            vertices[k + 1] = y
+            vertices[k + 2] = (z - side * 0.5) * spacing
+            vertices[k + 3] = dx / length
+            vertices[k + 4] = spacing / length
+            vertices[k + 5] = dz / length
+            vertices[k + 6] = x / side
+            vertices[k + 7] = z / side
+            if x < side && z < side {
+                let p = 6 * (z * side + x)
+                indices[p] = i
+                indices[p + 1] = i + row
+                indices[p + 2] = i + row + 1
+                indices[p + 3] = i
+                indices[p + 4] = i + row + 1
+                indices[p + 5] = i + 1
+            }
+        }
+    }
+    return browser.Object.{ vertices: vertices, indices: indices, heightSpacing: spacing }
+}
+
+// Add a generated grid to a scene without copying the mesh buffers.
+@export("terrain")
+func terrain(s: browser.Value, heights: browser.Value, spacing: f64, material: browser.Value) -> browser.Value {
+    return item(s, heightfield(heights, spacing), [0, 0, 0], [1, 1, 1], material)
+}
+
+// Check the lattice before replacing any triangles. A hole, a different
+// diagonal or a modified chart invalidates the regular-grid construction.
+func checkField(v: browser.Value, ix: browser.Value, spacing: f64) -> f64 {
+    let side = fieldSize(v.length / 8, spacing)
+    let m = browser.Global().Math
+    let row = side + 1
+    ensure(ix.length == 6 * side * side, "Incomplete heightfield")
+    var rounding = 0
+    for z in 0..row {
+        let pz = (z - side * 0.5) * spacing
+        rounding = m.max(rounding, m.abs(m.fround(pz) - pz))
+        for x in 0..row {
+            let i = z * row + x
+            let k = 8 * i
+            ensure(v[k] == m.fround((x - side * 0.5) * spacing) && v[k + 2] == m.fround(pz) && v[k + 6] == x / side && v[k + 7] == z / side, "Invalid heightfield lattice")
+            if x < side && z < side {
+                let a = 6 * (z * side + x)
+                ensure(ix[a] == i && ix[a + 1] == i + row && ix[a + 2] == i + row + 1 && ix[a + 3] == i && ix[a + 4] == i + row + 1 && ix[a + 5] == i + 1, "Invalid heightfield triangles")
+            }
+        }
+    }
+    // Both the fine and coarse meshes interpolate rounded coordinates.
+    return 2 * m.SQRT2 * rounding
+}
+
+// A boundary cell keeps every original edge sample along the outside
+// of the page. Point its triangles at the center sample, on the same
+// diagonal as the two coarse triangles. Inside edges stay unsplit.
+func fieldFan(faces: browser.Value, cursor: f64, corner: f64, delta: f64, center: f64, steps: f64) -> f64 {
+    var at = cursor
+    var i = corner
+    for j in 0..steps {
+        faces[at] = i
+        i += delta
+        faces[at + 1] = i
+        faces[at + 2] = center
+        at += 3
+    }
+    return at
+}
+
+// Both the full surface and every fan triangle stay on their own side
+// of the coarse diagonal in grid space. Subtract the plane on each side.
+// Every interpolated residual lies between the source extrema there,
+// so the residual range bounds even a crossing between two fine edges.
+func fieldError(b: browser.Value, corner: f64, step: f64, fan: bool) -> f64 {
+    let v = b.vertices
+    let m = browser.Global().Math
+    let a = v[8 * corner + 1]
+    let left = v[8 * (corner + step * b.row) + 1] - a
+    let right = v[8 * (corner + step) + 1] - a
+    let diagonal = v[8 * (corner + step * (b.row + 1)) + 1] - a
+    var lo = 0
+    var hi = 0
+    for z in 0..(step + 1) {
+        let start = corner + z * b.row
+        for x in 0..(step + 1) {
+            let line = if x < z {
+                (z - x) * left + x * diagonal
+            } else {
+                (x - z) * right + z * diagonal
+            }
+            let residual = v[8 * (start + x) + 1] - a - line / step
+            lo = m.min(lo, residual)
+            hi = m.max(hi, residual)
+        }
+    }
+    if fan {
+        return hi - lo
+    }
+    return m.max(-lo, hi)
+}
+
+func fieldRegion(b: browser.Value, first: f64, w: f64, h: f64) -> f64 {
+    let m = browser.Global().Math
+    var left = -1
+    var right = -1
+    var error = 0
+    var step = 1
+    if 2 * w * h > b.size {
+        if w >= h {
+            left = fieldRegion(b, first, w / 2, h)
+            right = fieldRegion(b, first + w / 2, w / 2, h)
+        } else {
+            left = fieldRegion(b, first, w, h / 2)
+            right = fieldRegion(b, first + b.row * h / 2, w, h / 2)
+        }
+        error = m.max(b.nodes[left].error, b.nodes[right].error)
+        while 2 * w * h > b.size * step * step {
+            step *= 2
+        }
+    }
+    let node = fieldPatch(b, first, w, h, step)
+    node.left = left
+    node.right = right
+    node.error = m.max(error, node.error)
+    b.nodes.push(node)
+    return b.nodes.length - 1
+}
+
+func fieldPatch(b: browser.Value, first: f64, w: f64, h: f64, step: f64) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let cols = w / step
+    let rows = h / step
+    // Each perimeter cell adds two fan triangles. Each boundary edge
+    // contributes another step-1 triangles. Interior cells need just two.
+    let extra = if step == 1 {
+        0
+    } else {
+        4 * (cols + rows - 2) + 2 * (cols + rows) * (step - 1)
+    }
+    let faces = browser.New(env.Uint32Array, 3 * (2 * cols * rows + extra))
+    var at = 0
+    var peak = 0
+    for z in 0..rows {
+        for x in 0..cols {
+            let a = first + step * (z * b.row + x)
+            let p = a + b.row * step
+            let q = p + step
+            let r = a + step
+            let outer = step > 1 && (x == 0 || x + 1 == cols || z == 0 || z + 1 == rows)
+            if outer {
+                let center = (a + q) / 2
+                let l = if x == 0 {
+                    step
+                } else {
+                    1
+                }
+                let d = if z + 1 == rows {
+                    step
+                } else {
+                    1
+                }
+                let u = if z == 0 {
+                    step
+                } else {
+                    1
+                }
+                let t = if x + 1 == cols {
+                    step
+                } else {
+                    1
+                }
+                at = fieldFan(faces, at, a, (p - a) / l, center, l)
+                at = fieldFan(faces, at, p, step / d, center, d)
+                at = fieldFan(faces, at, q, (r - q) / t, center, t)
+                at = fieldFan(faces, at, r, -step / u, center, u)
+            } else {
+                faces[at] = a
+                faces[at + 1] = p
+                faces[at + 2] = q
+                faces[at + 3] = a
+                faces[at + 4] = q
+                faces[at + 5] = r
+                at += 6
+            }
+            if step > 1 {
+                peak = m.max(peak, fieldError(b, a, step, outer))
+            }
+        }
+    }
+    ensure(at == faces.length, "Incorrect heightfield page size")
+    let node = packRegion(b, faces)
+    if step > 1 {
+        node.error = m.hypot(peak, b.rounding)
+    }
+    return node
+}
+
 func checkClusterInput(geometry: browser.Value) {
     let env = browser.Global()
     ensure(geometry, "Expected a mesh to cluster")
@@ -726,6 +959,17 @@ func clusterMesh(geometry: browser.Value, options: browser.Value) -> browser.Val
         ensure(id < n, "Triangle index exceeds vertex count")
     }
     let span = m.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])
+    let spacing = geometry.heightSpacing
+    let field = (spacing ?? null) != null
+    let cells = o.overview ?? 256
+    if field {
+        ensure(env.Number.isInteger(cells) && (cells == 0 || (cells >= 16 && cells <= 512 && (cells & (cells - 1)) == 0)), "Expected 0 or a power of two from 16 to 512 for the terrain overview")
+    }
+    let rounding = if field {
+        checkField(vertices, indices, spacing)
+    } else {
+        0
+    }
     if total <= size || span == 0 {
         return null
     }
@@ -733,24 +977,42 @@ func clusterMesh(geometry: browser.Value, options: browser.Value) -> browser.Val
     // proportional to its perimeter even when leaves are very small.
     let maxTriangles = m.max(3 * size, m.ceil(4 * m.sqrt(total)))
     let b = browser.Object.{ vertices: vertices, indices: indices, span: span, size: size, maxTriangles: maxTriangles, nodes: [] }
-    b.order = browser.New(env.Uint32Array, total)
-    b.centers = browser.New(env.Float64Array, indices.length)
     b.remap = browser.New(env.Int32Array, n).fill(-1)
     b.ids = browser.New(env.Uint32Array, m.min(n, 6 * maxTriangles))
-    for i in 0..total {
-        b.order[i] = i
-        let a = indices[3 * i] * 8
-        let c = indices[3 * i + 1] * 8
-        let d = indices[3 * i + 2] * 8
-        for j in 0..3 {
-            b.centers[3 * i + j] = vertices[a + j] + vertices[c + j] + vertices[d + j]
+    if field {
+        b.row = m.sqrt(n)
+        b.rounding = rounding
+        let side = b.row - 1
+        fieldRegion(b, 0, side, side)
+        // Shadow maps, probes and mirrors see the whole range. Keep a
+        // continuous intermediate surface independent of camera paging.
+        let target = m.min(cells, side / 2)
+        if target * target * 2 > b.nodes[b.nodes.length - 1].indices.length / 3 {
+            // Grid corners, boundary fan centers and edge samples.
+            let needed = (target + 1) * (target + 1) + 4 * side
+            if needed > b.ids.length {
+                b.ids = browser.New(env.Uint32Array, m.min(n, needed))
+            }
+            b.overview = fieldPatch(b, 0, side, side, side / target)
+        }
+    } else {
+        b.order = browser.New(env.Uint32Array, total)
+        b.centers = browser.New(env.Float64Array, indices.length)
+        for i in 0..total {
+            b.order[i] = i
+            let a = indices[3 * i] * 8
+            let c = indices[3 * i + 1] * 8
+            let d = indices[3 * i + 2] * 8
+            for j in 0..3 {
+                b.centers[3 * i + j] = vertices[a + j] + vertices[c + j] + vertices[d + j]
+            }
+        }
+        let tree = buildRegion(b, 0, total)
+        if !tree || tree.faces.length > indices.length * 0.9 {
+            return null
         }
     }
-    let tree = buildRegion(b, 0, total)
-    if !tree || tree.faces.length > indices.length * 0.9 {
-        return null
-    }
-    return browser.Object.{ nodes: b.nodes, pages: m.min(pages, b.nodes.length), perFrame: perFrame, errorPixels: error }
+    return browser.Object.{ nodes: b.nodes, overview: b.overview, pages: m.min(pages, b.nodes.length), perFrame: perFrame, errorPixels: error }
 }
 
 // A dedicated Kuda module calls this once from main. Only the compact
@@ -764,6 +1026,9 @@ func clusterWorker() {
             let tree = clusterMesh(event.data.geometry, event.data.options)
             let buffers = []
             if tree {
+                if tree.overview {
+                    buffers.push(tree.overview.vertices.buffer, tree.overview.indices.buffer)
+                }
                 for node in tree.nodes {
                     buffers.push(node.vertices.buffer, node.indices.buffer)
                 }
@@ -789,10 +1054,10 @@ func clusterMeshAsync(geometry: browser.Value, options: browser.Value, moduleURL
     checkClusterInput(geometry)
     let url = browser.New(env.URL, moduleURL, env.location.href)
     ensure(url.origin == env.location.origin && (url.protocol == "https:" || url.protocol == "http:"), "Expected a same-origin geometry worker")
-    let opts = browser.Object.{ triangles: o.triangles, pages: o.pages, perFrame: o.perFrame, errorPixels: o.errorPixels }
+    let opts = browser.Object.{ triangles: o.triangles, pages: o.pages, perFrame: o.perFrame, errorPixels: o.errorPixels, overview: o.overview }
     let vertices = browser.New(env.Float32Array, geometry.vertices.length)
     let indices = browser.New(geometry.indices.constructor, geometry.indices.length)
-    let input = browser.Object.{ vertices: vertices, indices: indices }
+    let input = browser.Object.{ vertices: vertices, indices: indices, heightSpacing: geometry.heightSpacing }
     // A single copy of a large survey can itself exceed a frame. Yield
     // between bursts so input and cancellation can still take effect.
     var start = env.performance.now()

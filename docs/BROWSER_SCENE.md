@@ -194,7 +194,7 @@ g.clusters = scene.clusterMesh(g, budget)
 
 The builder groups nearby triangles and simplifies pairs of regions. It preserves open edges and split UV and normal seams so a coarse region can meet a finer one. It returns `null` for a mesh that already fits in one leaf or cannot be reduced enough. In that case the renderer uses the original mesh. Choose either `clusters` or `lod` per mesh. Instances can move and rotate. Meshes with streaming vertex updates (`motionExtent`) need the regular path.
 
-The GPU always has a coarse version of the whole object. On each draw it tests each instance’s regions against the camera frustum and requests more detail where projected error is largest. It draws the parent until both children arrive. This keeps the surface covered on a camera cut. A full cache can leave some visible regions above the requested error. Shadows, probes and planar reflections use the stable root. Offline tracing uses the original vertices.
+The GPU always has a coarse version of the whole object. On each draw it tests each instance’s regions against the camera frustum and requests more detail where projected error is largest. It draws the parent until both children arrive. This keeps the surface covered on a camera cut. A full cache can leave some visible regions above the requested error. Shadows, probes and planar reflections use the stable root unless a height map provides a finer overview. Offline tracing uses the original vertices.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -225,6 +225,31 @@ g.clusters = browser.Await(scene.clusterMeshAsync(g, budget, "./cluster.mjs"))
 
 The worker gets a copy and transfers its result back. Set `budget.signal` to an `AbortSignal` to cancel a build. Keep the input arrays unchanged until the promise settles. Treat a completed hierarchy and its arrays as immutable while in use. The renderer keeps the whole hierarchy in CPU memory for later uploads. It does not fetch parts of the mesh from a server.
 
+### Stream a height map
+
+For a regular landscape, use `scene.terrain`. Here a sample is one meter from its neighbors. The 257 × 257 samples cover a square 256 meters across, centered at the origin.
+
+```kuda
+let env = browser.Global()
+let heights = browser.New(env.Float32Array, 257 * 257)
+for row in 0..257 {
+    for col in 0..257 {
+        heights[row * 257 + col] = 12 * env.Math.sin(col / 24) * env.Math.cos(row / 30)
+    }
+}
+let ridge = scene.terrain(world, heights, 1, "#b7aa98")
+let g = ridge.geometry
+g.clusters = scene.clusterMesh(g, browser.Object.{ pages: 63, overview: 128 })
+```
+
+For direct use with `std.scene3d`, `scene.heightfield(heights, spacing)` returns the same geometry without adding an object. It includes positions, smooth normals, UVs, indices and `heightSpacing`. Pass that geometry to either cluster builder. The worker example above also works for terrain.
+
+Use a square, row-major `Float32Array` of finite heights with 2, 3, 5, 9, 17, 33, 65, 129, 257, 513 or 1025 samples per side. Columns go along +X, rows along +Z and height along +Y. The spacing is positive and uses the same unit as height. Generate the mesh again after editing heights so the normals follow the surface.
+
+The builder samples the interior at successively wider intervals and keeps every sample along each page edge. A coarse page can meet the original triangles without opening a crack. It checks the lattice, UVs and triangle order before using this method. For a mesh with holes or a different chart, pass only `vertices` and `indices` to the general builder.
+
+Shadows, probes and planar reflections use a fixed overview so they can retain ridges that the coarsest camera page misses. Set `overview` to the desired number of cells per side, a power of two from 16 through 512. The default is 256. The builder caps this at half the original cell count and skips the extra mesh when the root already has comparable detail. Set `overview: 0` to keep only the root for those views.
+
 ### Check the cache size
 
 Read `world.geometryPages` after `scene.show`, or `renderer.geometryPages` with `std.scene3d`. The report is present only if the scene has clustered meshes. Read it again after a resize.
@@ -234,7 +259,8 @@ Read `world.geometryPages` after `scene.show`, or `renderer.geometryPages` with 
 | `capacity`, `resident` | Slots reserved across all clustered meshes and slots currently filled |
 | `uploads`, `evictions` | Pages sent to the GPU, including each root, and pages replaced |
 | `samples` | Completed batches of GPU feedback |
-| `bytes` | Bytes reserved for GPU vertices and indices |
+| `bytes` | Bytes reserved for GPU vertices and indices, including any terrain overviews |
+| `overviewBytes` | Portion of `bytes` reserved for fixed terrain overviews |
 | `sourceBytes`, `hostBytes` | Bytes in the original mesh arrays and in the extra hierarchy arrays, respectively |
 
 These byte counts exclude metadata and draw buffers. Compare `bytes` with `sourceBytes` before choosing a cache size. A small mesh can cost more to page than to keep whole. If feedback fails, `failed` becomes true and rendering continues with the current pages.
