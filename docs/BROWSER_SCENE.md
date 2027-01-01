@@ -325,6 +325,19 @@ Supply a square linear RGBA8 array matching `textureSide`. Each channel is neutr
 
 With `std.scene3d`, place the detail map in a separate layer of `config.materials` and set `config.details` to an array of entries like `browser.Object.{ layer: 0, source: 1, repeat: [6, 3], strength: 0.85 }`. Each base layer can have one detail source. The live camera and textured stills sample the detail map. Planar mirrors and reflection probes use the base maps.
 
+### Keep detail the same size on floors and cliffs
+
+Set `worldSize` to the width of a square tile in world units. The renderer samples the tile along three axes and blends the results using the surface normal. This triplanar mapping keeps texture scale on a steep wall even if the UV chart is stretched or missing.
+
+```kuda
+let detail = browser.Object.{ surface: stone, worldSize: 2, strength: 0.6 }
+scene.terrain(world, heights, 0.25, browser.Object.{ color: "#827a71", detail: detail })
+```
+
+Here `stone` is a seamless linear RGBA8 map matching the scene's `textureSide`. Its normal channels tilt the surface toward increasing texture coordinates. The X-facing projection uses Z and Y, the Y-facing projection uses X and Z, and the Z-facing projection uses X and Y. Roughness and brightness use the same blend. The base material still uses the mesh UVs.
+
+Choose `worldSize` from 0.0001 through 1,000,000. It fixes the pattern to the world. A moving object slides through the texture. Use `repeat` for detail that travels with the object. Omit both `repeat` and `seed` on a projected layer. With `std.scene3d`, set `worldSize` on the matching `config.details` entry. The live camera and textured stills each sample the three projections.
+
 ### Vary a repeated surface
 
 Set `detail.seed` to break up visible rows of dents, flecks or pores. Start with a seamless tile. Kuda blends translated copies of it, keeping the normal directions in the same UV frame. A given seed produces the same pattern as the camera moves.
