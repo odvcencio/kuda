@@ -5725,23 +5725,279 @@ func localGrid(device: browser.Value) {
     return errors
 }
 
-// Two adjacent charts have separate UVs on the common edge. Every
-// exposed vertex stays fixed when the interior contracts.
-func simpleSurface(device: browser.Value) {
+// Two texture charts meet at x = 0 but share no vertices there.
+func tiledSurface(size: f64) -> browser.Value {
     let env = browser.Global()
-    let vertices = []
-    let indices = []
+    let stride = size / 2 + 1
+    let v = browser.New(env.Float32Array, stride * (size + 1) * 16)
+    let ix = browser.New(env.Uint32Array, size * size * 6)
     for strip in 0..2 {
-        for y in 0..=20 {
-            for x in 0..=10 {
-                let i = vertices.length / 8
-                vertices.push(x / 10 + strip - 1, y / 10 - 1, 0, 0, 0, 1, x / 10, y / 20)
-                if x < 10 && y < 20 {
-                    indices.push(i, i + 1, i + 12, i, i + 12, i + 11)
+        for y in 0..=size {
+            for x in 0..stride {
+                let i = (strip * (size + 1) + y) * stride + x
+                let a = x * 2 / size
+                let b = y / size
+                v.set([a + strip - 1, b * 2 - 1, 0, 0, 0, 1, a, b], 8 * i)
+                if x < stride - 1 && y < size {
+                    let k = ((strip * size + y) * size / 2 + x) * 6
+                    ix.set([i, i + 1, i + stride + 1, i, i + stride + 1, i + stride], k)
                 }
             }
         }
     }
+    return browser.Object.{ vertices: v, indices: ix }
+}
+
+func pageEdges(root: browser.Value) -> f64 {
+    let env = browser.Global()
+    let v = root.vertices
+    let ix = root.indices
+    var edges = 0
+    var area = 0
+    for i in 0..v.length / 8 {
+        let u = v[8 * i + 6]
+        let t = v[8 * i + 7]
+        if u == 0 || u == 1 || t == 0 || t == 1 {
+            edges += 1
+        }
+    }
+    for i in 0..ix.length / 3 {
+        let a = 8 * ix[3 * i]
+        let b = 8 * ix[3 * i + 1]
+        let c = 8 * ix[3 * i + 2]
+        let xy = (v[b] - v[a]) * (v[c + 1] - v[a + 1]) - (v[c] - v[a]) * (v[b + 1] - v[a + 1])
+        let uv = (v[b + 6] - v[a + 6]) * (v[c + 7] - v[a + 7]) - (v[c + 6] - v[a + 6]) * (v[b + 7] - v[a + 7])
+        expect(xy > 0 && uv > 0, "Fold in simplified geometry")
+        area += xy * 0.5
+    }
+    expect(env.Math.abs(area - 4) < 0.00001, "Lost projected area")
+    return edges
+}
+
+func checkPages(item: browser.Value, s: browser.Value, tree: browser.Value) {
+    let env = browser.Global()
+    let root = tree.nodes[tree.nodes.length - 1]
+    let original = root.left
+    for left in [root.right, tree.nodes.length, -1, 0.5] {
+        root.left = left
+        let rejected = browser.Try(|unused: browser.Value| {
+            scene3d.destroyScene3D(open(s))
+            return false
+        }, |error: browser.Value| true)
+        expect(rejected, "Accepted invalid page links")
+    }
+    root.left = original
+    let small = panel(0, -2, 1, 0)
+    expect(scene.clusterMesh(small, null) == null, "Clustered a single quad")
+    for o in [browser.Object.{ perFrame: 0 }, browser.Object.{ pages: 4 }, browser.Object.{ triangles: 32 }, browser.Object.{ errorPixels: env.Number.NaN }] {
+        let rejected = browser.Try(|unused: browser.Value| {
+            scene.clusterMesh(small, o)
+            return false
+        }, |error: browser.Value| true)
+        expect(rejected, "Accepted invalid geometry budget")
+    }
+    item.lod = small
+    let bad = browser.Try(|unused: browser.Value| {
+        scene3d.destroyScene3D(open(s))
+        return false
+    }, |error: browser.Value| true)
+    expect(bad, "Combined pages with a second detail mesh")
+    item.lod = null
+}
+
+func testPageSurface(device: browser.Value) {
+    let s = fixture(device)
+    s.frame[42] = -0.2
+    s.frame[63] = 1
+    let g = tiledSurface(96)
+    let item = panel(0, -2, 6, 0)
+    item.rows[5] = 6
+    item.vertices = g.vertices
+    item.indices = g.indices
+    item.surface[3] = 1
+    s.config.meshes = [item]
+    s.config.prepass = true
+    let ref = open(s)
+    let tree = scene.clusterMesh(g, browser.Object.{ triangles: 512, pages: 15, perFrame: 1, errorPixels: 1 })
+    expect(tree, "No hierarchy")
+    item.clusters = tree
+    checkPages(item, s, tree)
+    let r = open(s)
+    let root = tree.nodes[tree.nodes.length - 1]
+    let roots = root.indices.length
+    expect(pageEdges(root) == 576, "Dropped a chart or outer edge")
+    let report = r.geometryPages
+    expect(report.bytes < report.sourceBytes && report.resident == 1 && report.uploads == 1, "Unbounded geometry allocation")
+    let cuts = []
+    var previous = report.uploads
+    for x in [3.5, -3.5, 3.5, 0] {
+        s.poses[12] = x
+        s.poses[13] = if x == 0 {
+            0
+        } else {
+            3.5
+        }
+        scene3d.renderScene3D(ref, s.frame, s.poses, s.lights)
+        let wanted = browser.Await(targetBytes(device, s.image))
+        expect(wanted[4 * (128 * 256 + 128)] > 64, "Reference surface missing")
+        let series = []
+        cuts.push(series)
+        for i in 0..12 {
+            scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+            browser.Await(r.paging.pending)
+            let seen = browser.Await(targetBytes(device, s.image))
+            let a = browser.Await(drawCommands(r))
+            var triangles = 0
+            for j in 0..tree.pages {
+                triangles += a[5 * j] * a[5 * j + 1] / 3
+            }
+            expect(a[tree.pages * 5] == roots && a[tree.pages * 5 + 1] == 1, "Lost shadow root")
+            for j in 1..tree.pages {
+                expect(a[(tree.pages + j) * 5 + 1] == 0, "Shadow pass emitted a child")
+            }
+            series.push(triangles)
+            expect(report.uploads - previous <= 2, "Upload budget exceeded")
+            previous = report.uploads
+            expect(seen.every(|value: f64, index: f64| value == wanted[index]), "Hole in a partially resident surface")
+        }
+    }
+    expect(cuts[0][0] * 3 == roots && cuts[0][11] > cuts[0][0] && cuts[0][11] == cuts[2][11], "Unstable cut after returning to a view")
+    expect(!report.failed && report.evictions > 0 && report.resident == tree.pages && report.samples == 48, "Missing geometry feedback")
+    scene3d.destroyScene3D(r)
+    scene3d.destroyScene3D(ref)
+    s.image.destroy()
+    return [roots / 3, report.uploads, report.evictions]
+}
+
+// One instanced mesh, one unrelated mesh sharing its hierarchy, and
+// an ordinary two-level draw use independent ID and command ranges.
+func mixedPages(device: browser.Value) {
+    let env = browser.Global()
+    let g = tiledSurface(48)
+    let tree = scene.clusterMesh(g, browser.Object.{ triangles: 256, pages: 7, perFrame: 2, errorPixels: 1 })
+    let front = panel(-0.55, -2, 0.45, 0)
+    let far = panel(0.55, -2, 0.45, 1)
+    front.vertices = g.vertices
+    front.indices = g.indices
+    front.clusters = tree
+    front.rows[5] = 0.52
+    far.rows[5] = 0.52
+    let rows2 = browser.New(env.Float32Array, 40)
+    rows2.set(front.rows)
+    rows2.set(far.rows, 20)
+    front.rows = rows2
+    front.joints = [0, 1]
+    front.occluder = true
+    let patch = panel(0, -3, 0.62, 0)
+    patch.rows[5] = 0.62
+    patch.rows[13] = -1.65
+    patch.vertices = g.vertices
+    patch.indices = g.indices
+    patch.clusters = tree
+    let simple = panel(0, -2, 0.02, 0)
+    simple.rows[5] = 0.02
+    simple.lod = browser.Object.{ vertices: simple.vertices, indices: simple.indices, stable: true, cameraOnly: true, radius: 400 }
+    let s = fixture(device)
+    s.frame[42] = -0.2
+    s.frame[63] = 1
+    let c = s.config
+    c.meshes = [front, simple, patch]
+    c.gpuBudgetMs = 8
+    c.prepass = true
+    c.reflection = browser.Object.{ height: 0, scale: 1 }
+    c.film = browser.Object.{ temporal: browser.Object.{ settle: true }, bloom: 0, grain: 0, vignette: 0, occlusion: 0 }
+    let r = open(s)
+    let report = r.geometryPages
+    scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+    let pending = r.paging.pending
+    scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+    expect(pending && pending == r.paging.pending, "Reused geometry readback")
+    browser.Await(pending)
+    for i in 0..3 {
+        scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+        browser.Await(r.paging.pending)
+    }
+    for x in [0, 6, 0] {
+        s.poses[28] = x
+        scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+        browser.Await(r.paging.pending)
+        let commands = browser.Await(drawCommands(r))
+        let visible = if x == 0 {
+            2
+        } else {
+            1
+        }
+        for i in 0..16 {
+            let cameras = if i >= 3 && i <= 6 {
+                visible
+            } else if i == 8 || i >= 12 {
+                1
+            } else {
+                0
+            }
+            let secondary = if i == 0 {
+                visible
+            } else if i == 7 {
+                1
+            } else {
+                0
+            }
+            expect(commands[5 * i + 1] == cameras && commands[5 * (16 + i) + 1] == secondary && commands[5 * (32 + i) + 1] == secondary, "Wrong per-view command range")
+        }
+    }
+    let prior = report.uploads
+    for i in 0..9 {
+        scene3d.refineScene3D(r)
+    }
+    expect(report.uploads == prior && r.hiz.active, "Stationary tap changed the resident pages or skipped occlusion")
+    scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+    let last = r.paging.pending
+    scene3d.destroyScene3D(r)
+    browser.Await(last)
+    s.image.destroy()
+    expect(report.resident == 14 && report.uploads == 14 && !report.failed, "Meshes shared a page table or lost pending feedback")
+}
+
+func stationaryPages(device: browser.Value) {
+    let env = browser.Global()
+    let canvas = env.document.createElement("canvas")
+    canvas.width = 128
+    canvas.height = 128
+    let film = browser.Object.{ temporal: browser.Object.{ settle: true } }
+    let world = scene.create(browser.Object.{ device: device, canvas: canvas, pixelRatio: 1, controls: false, textureSide: 8, shadows: false, film: film })
+    let source = tiledSurface(48)
+    let obj = scene.mesh(world, source.vertices, source.indices, "#8f541a")
+    let g = obj.geometry
+    g.clusters = scene.clusterMesh(g, browser.Object.{ triangles: 256, pages: 7, perFrame: 1, errorPixels: 0.01 })
+    let openWorld = browser.Await(scene.show(world))
+    expect(openWorld && world.geometryPages && world.geometryPages.resident == 1, "Missing initial resident cut")
+    let r = world.renderer
+    let pending = r.paging.pending
+    scene.expose(world, 2, |u: f64| {
+        obj.rotation[1] = 0.1 * u
+    })
+    browser.Await(pending)
+    browser.Await(nextFrame())
+    expect(!world.refining && world.pending == null && world.geometryPages.resident == 1 && r.temporal.refined == 0, "Late feedback replaced the exposure")
+    scene.draw(world)
+    for i in 0..24 {
+        browser.Await(r.paging.pending)
+        browser.Await(nextFrame())
+        if !world.refining {
+            break
+        }
+    }
+    expect(world.geometryPages.resident == 7 && world.pending == null && !world.refining && r.temporal.refined == 9, "Stationary page requests or temporal taps did not settle")
+    scene.destroy(world)
+}
+
+// Two adjacent charts have separate UVs on the common edge. Every
+// exposed vertex stays fixed when the interior contracts.
+func simpleSurface(device: browser.Value) {
+    let env = browser.Global()
+    let source = tiledSurface(20)
+    let vertices = source.vertices
+    let indices = source.indices
     let canvas = env.document.createElement("canvas")
     canvas.width = 128
     canvas.height = 128
@@ -5751,27 +6007,9 @@ func simpleSurface(device: browser.Value) {
     let low = scene.simplify(g, 8)
     expect(low && low.indices.length < indices.length * 0.9 && low.cameraOnly && low.stable && low.radius == 8, "Flat mesh stayed at full detail")
     expect(g.indices.length == indices.length && g.vertices.length == vertices.length && g.vertices.every(|val: f64, key: f64| val == env.Math.fround(vertices[key])) && g.indices.every(|v: f64, i: f64| v == indices[i]), "Simplification mutated input")
-    let v = low.vertices
     let ix = low.indices
-    var edges = 0
-    var area = 0
-    for i in 0..v.length / 8 {
-        let x = v[i * 8 + 6]
-        let y = v[i * 8 + 7]
-        if x == 0 || x == 1 || y == 0 || y == 1 {
-            edges += 1
-        }
-    }
-    for i in 0..ix.length / 3 {
-        let a = ix[3 * i] * 8
-        let b = ix[3 * i + 1] * 8
-        let c = ix[3 * i + 2] * 8
-        let xy = (v[b] - v[a]) * (v[c + 1] - v[a + 1]) - (v[c] - v[a]) * (v[b + 1] - v[a + 1])
-        let uv = (v[b + 6] - v[a + 6]) * (v[c + 7] - v[a + 7]) - (v[c + 6] - v[a + 6]) * (v[b + 7] - v[a + 7])
-        expect(xy > 0 && uv > 0, "Fold in simplified geometry")
-        area += xy * 0.5
-    }
-    expect(edges == 120 && env.Math.abs(area - 4) < 0.00001, "Lost seam or open boundary")
+    let edges = pageEdges(low)
+    expect(edges == 120, "Lost seam or open boundary")
     expect(scene.simplify(g, 128) == null, "An edge outside the budget collapsed")
     for radius in [0, 32769, env.Number.NaN] {
         let invalid = browser.Try(|unused: browser.Value| {
@@ -6264,6 +6502,9 @@ func run() {
     report.occlusion = browser.Await(cameraOcclusion(device))
     report.focusGrid = browser.Await(localGrid(device))
     report.geometry = browser.Await(simpleSurface(device))
+    report.geometryPages = browser.Await(testPageSurface(device))
+    browser.Await(mixedPages(device))
+    browser.Await(stationaryPages(device))
     report.detailPages = browser.Await(pageChecks(device))
     report.stackedPages = browser.Await(stackedPages(device))
     report.budget = browser.Await(budgetChecks(device))
