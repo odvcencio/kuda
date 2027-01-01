@@ -22,6 +22,7 @@ const (
     MCP_MESSAGE_MAX: u32 = 1048576
     MCP_SOURCE_MAX: u32 = 262144
     MCP_REPLY_MAX: u32 = 1048576
+    MCP_ID_MAX_WIRE: u32 = 65536
 )
 
 var mcp_data: [MCP_MESSAGE_MAX]u8
@@ -506,12 +507,36 @@ func mcp_result() {
     mcp_write(",\"result\":")
 }
 
+func mcp_id_wire_len() -> u32 {
+    let tag: u32 = mcp_type[MCP_ID]
+    if tag == 0 || tag == 110u32 {
+        return 4u32
+    }
+    let v: []u8 = mcp_get(MCP_ID)
+    if tag != 34u32 {
+        return v.len as u32
+    }
+    var n: u32 = 2u32
+    for b in v {
+        if b == ASCII_QUOTE || b == ASCII_BSLASH || b == ASCII_NL || b == ASCII_CR || b == ASCII_TAB || b == 8u8 || b == 12u8 {
+            n += 2u32
+        } else if b < ASCII_SP {
+            n += 6u32
+        } else {
+            n += 1u32
+        }
+    }
+    return n
+}
+
 func mcp_error(code: u32) {
     mcp_begin()
     mcp_write(",\"error\":{\"code\":-")
     mcp_uint(code)
     if code == 32700u32 {
         mcp_write(",\"message\":\"Parse error\"}}")
+    } else if code == 32600u32 {
+        mcp_write(",\"message\":\"Invalid Request\"}}")
     } else if code == 32601u32 {
         mcp_write(",\"message\":\"Method not found\"}}")
     } else {
@@ -691,7 +716,11 @@ func mcp_check(blob: []u8, src: []u8, parsed: bool, built: bool) -> bool {
     mcp_uint(errors)
     mcp_write(",\"diagnostics\":[")
     if !built {
-        mcp_finding(1001u32, mcp_syntax_offset(src))
+        if !parsed && g_full != 0 {
+            mcp_finding(1000u32, 0u32)
+        } else {
+            mcp_finding(1001u32, mcp_syntax_offset(src))
+        }
     } else {
         var i: u32
         while i < sema_diag_count() {
@@ -702,21 +731,27 @@ func mcp_check(blob: []u8, src: []u8, parsed: bool, built: bool) -> bool {
             i += 1
         }
     }
-    mcp_write("]}")
+    mcp_put(93u8)
+    if built && g_sema_overflow {
+        mcp_write(",\"overflow\":true")
+    }
+    mcp_put(125u8)
     return ok
 }
 
 func mcp_lint(blob: []u8, src: []u8, built: bool) -> bool {
     var summary: LintSummary
+    var cap_ovf: bool
     if built {
         summary = lint_module(blob, src)
     } else {
         lint_reset()
+        cap_ovf = g_full != 0
     }
     mcp_write("{\"ok\":")
-    mcp_bool(summary.ok)
+    mcp_bool(summary.ok && !cap_ovf)
     mcp_write(",\"overflow\":")
-    mcp_bool(lint_overflow())
+    mcp_bool(lint_overflow() || cap_ovf)
     mcp_write(",\"finding_count\":")
     mcp_uint(summary.finding_count)
     mcp_write(",\"kd7001_count\":")
@@ -784,16 +819,18 @@ func mcp_blocks() {
 
 func mcp_verify(blob: []u8, src: []u8, built: bool) -> bool {
     var ok: bool
+    var cap_ovf: bool
     if built {
         ok = verify_module(blob, src)
     } else {
         vf_reset()
         vb_reset(blob)
+        cap_ovf = g_full != 0
     }
     mcp_write("{\"ok\":")
-    mcp_bool(ok)
+    mcp_bool(ok && !cap_ovf)
     mcp_write(",\"overflow\":")
-    mcp_bool(verify_overflow())
+    mcp_bool(verify_overflow() || cap_ovf)
     mcp_write(",\"count\":")
     mcp_uint(verify_count())
     mcp_write(",\"ct_checked\":")
@@ -925,6 +962,10 @@ func mcp_call(blob: []u8) {
         return
     }
     if mcp_is(MCP_NAME, "kuda_api") {
+        if (mcp_type[MCP_TOPIC] != 0u32 && mcp_type[MCP_TOPIC] != 34u32) || (mcp_type[MCP_QUERY] != 0u32 && mcp_type[MCP_QUERY] != 34u32) {
+            mcp_error(32602u32)
+            return
+        }
         mcp_result()
         mcp_write("{\"content\":[{\"type\":\"text\",\"text\":\"")
         let start: u32 = mcp_size
@@ -951,7 +992,7 @@ func mcp_call(blob: []u8) {
         return
     }
     if !format && !mcp_is(MCP_NAME, "kuda_check") && !mcp_is(MCP_NAME, "kuda_lint") && !mcp_is(MCP_NAME, "kuda_verify") && !mcp_is(MCP_NAME, "kuda_symbols") {
-        mcp_error(32601u32)
+        mcp_error(32602u32)
         return
     }
     if mcp_type[MCP_SOURCE] != 34u32 {
@@ -1003,9 +1044,22 @@ func mcp_handle_line(blob: []u8, line: []u8) -> u32 {
     if !mcp_parse(line, MCP_ROOT) {
         mcp_type[MCP_ID] = 0u32
         mcp_error(32700u32)
+    } else if mcp_type[MCP_ID] == 110u32 {
+        mcp_type[MCP_ID] = 0u32
+        mcp_error(32600u32)
+    } else if mcp_type[MCP_ID] != 0u32 && mcp_id_wire_len() > MCP_ID_MAX_WIRE {
+        mcp_type[MCP_ID] = 0u32
+        mcp_failed = true
+        mcp_error(32600u32)
     } else if !mcp_is(MCP_VERSION, "2.0") || mcp_type[MCP_METHOD] != 34u32 {
-        mcp_error(32602u32)
-    } else if mcp_is(MCP_METHOD, "notifications/initialized") || mcp_type[MCP_ID] == 0 {
+        mcp_error(32600u32)
+    } else if mcp_is(MCP_METHOD, "notifications/initialized") {
+        if mcp_type[MCP_ID] != 0u32 {
+            mcp_error(32600u32)
+        } else {
+            return 0u32
+        }
+    } else if mcp_type[MCP_ID] == 0 {
         return 0u32
     } else if mcp_is(MCP_METHOD, "initialize") {
         mcp_result()
@@ -1030,6 +1084,13 @@ func mcp_handle_line(blob: []u8, line: []u8) -> u32 {
         mcp_failed = true
         mcp_error(32602u32)
         mcp_put(ASCII_NL)
+        if mcp_full {
+            mcp_size = 0u32
+            mcp_full = false
+            mcp_type[MCP_ID] = 0u32
+            mcp_error(32602u32)
+            mcp_put(ASCII_NL)
+        }
     }
     return mcp_size
 }
