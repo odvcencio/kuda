@@ -252,6 +252,8 @@ The builder samples the interior at successively wider intervals and keeps every
 
 Shadows, probes and planar reflections use a fixed overview so they can retain ridges that the coarsest camera page misses. Set `overview` to the desired number of cells per side, a power of two from 16 through 512. The default is 256. The builder caps this at half the original cell count and skips the extra mesh when the root already has comparable detail. Set `overview: 0` to keep only the root for those views.
 
+To reduce CPU memory, set `reuseVertices: true` in the options for `scene.clusterMesh` or `scene.clusterMeshAsync` on a heightfield. The root and overview keep their vertices. Child pages refer to the original grid by sample offset. Keep that grid unchanged while the renderer uses it. As pages arrive, the renderer gathers their vertices into one reusable staging buffer. This adds CPU work on uploads. Leave the option off to store a separate vertex array on each page.
+
 Run [High Pass](../bench/scene3d/live/README.md#fly-over-high-pass) to compare a streamed two-million-triangle range with the resident mesh. The benchmark reports GPU geometry bytes, page transfers and frame times along the same three camera moves.
 
 ### Check the cache size
@@ -265,6 +267,8 @@ Read `world.geometryPages` after `scene.show`, or `renderer.geometryPages` with 
 | `samples` | Completed batches of GPU feedback |
 | `bytes` | Bytes reserved for GPU vertices and indices, including any terrain overviews |
 | `overviewBytes` | Portion of `bytes` reserved for fixed terrain overviews |
+| `stagingBytes` | CPU bytes reserved for the largest page that reads from the source grid. All meshes in one renderer share this buffer. |
+| `uploadBytes` | Total vertex and index bytes sent to the GPU, including the overview, the root and any shared index patterns |
 | `sourceBytes`, `hostBytes` | Bytes in the original mesh arrays and in the extra hierarchy arrays. The hierarchy counts each shared typed array once |
 
 These byte counts exclude metadata and draw buffers. Compare `bytes` with `sourceBytes` before choosing a cache size. A small mesh can cost more to page than to keep whole. If feedback fails, `failed` becomes true and rendering continues with the current pages.
