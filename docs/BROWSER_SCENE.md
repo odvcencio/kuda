@@ -482,6 +482,29 @@ Use a pipeline with one color target in `r.colorFormat`, depth format `depth24pl
 
 The option defaults to false. Enabling it puts the hook in a pass with read-only depth. With temporal filtering on, the hook reuses the existing overlay pass. The renderer keeps the same depth texture and color target in either case. Rebuild the bind group if you recreate the renderer.
 
+## Ground a moving part with a contact shadow
+
+If a boot lifts at the heel, use the boot's current pose to shade the floor. Add `scene3d.occlusionShader()` to your own WGSL source once. It provides `boxOcclusion(point, normal, halfSize)` with no texture or buffer bindings. It works in fragment and compute shaders.
+
+```kuda
+let code = scene3d.occlusionShader() + floorShader
+let module = device.createShaderModule(browser.Object.{ code: code })
+```
+
+In `floorShader`, express the shaded point and surface normal in the box's local axes. Here `axes` is an orthonormal rotation from the box to the world. Keep the half dimensions in the same units as the point, including any object scale.
+
+```wgsl
+let local = transpose(axes);
+let p = local * (worldPosition - center);
+let n = local * worldNormal;
+let blocked = boxOcclusion(p, n, vec3f(0.10, 0.07, 0.15));
+let fill = ambient * (1.0 - blocked);
+```
+
+The result is the fraction of cosine-weighted ambient light that the box blocks, between 0 and 1. Faces crossing the horizon contribute only their visible portions. A receiver inside the box is fully occluded. A zero normal or a nonpositive half size returns zero.
+
+For a crowd, draw a small floor patch around each foot in `afterOpaque` and fade the shadow at the patch edge. Overlapping boxes can block the same directions, so adding their fractions can make the ground too dark. Use [mesh visibility](#bake-ambient-visibility-on-a-rigid-assembly) for rigid geometry that can share one bake.
+
 ## Smooth edges when the camera stops
 
 Try the [studio camera](../examples/browser_studio/main.kd). Drag to rotate it, then release. Watch the edge of the lens and the thin markings around it.
