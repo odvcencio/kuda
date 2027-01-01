@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- On Linux, [`kuda test --cell`](kudac/standalone/README.md#run-each-test-in-a-linux-cell) runs each test in a fresh cell with a private filesystem containing the test executable, no project-directory grants, no network, no inherited environment, and no inherited standard input.
 - Windows supervisors can start a program with `proc.start_pipes`, exchange messages and collect its exit status.
 - [Hidden Vulkan capture](docs/SELENA_GRAPHS.md#testing-a-virtual-display) reads the centered image and margins from a direct-display swapchain. Programs can replay Linux mouse packets through the same `std.evdev` decoder as the console.
 - [Direct display](docs/SELENA_GRAPHS.md#direct-vulkan-display-on-linux) accepts an explicit Linux mouse through `KUDA_MOUSE_DEVICE`. Vulkan can require an exact GPU name.
@@ -32,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [Browser exposures](docs/BROWSER_SCENE.md#photograph-a-moving-subject) now split large color sums into row bands. This lets an 8K exposure use the default WebGPU buffer limits while keeping full precision.
 
 - Browser scenes can [turn highlights with the grain](docs/BROWSER_SCENE.md#turn-a-highlight-with-the-grain). Bake ridge directions and optional raised or engraved details with `openpbr.bakeGrain`, then share a high-resolution tile across materials.
+
+- [Paint decals on browser materials](docs/BROWSER_SCENE.md#paint-a-decal-on-a-material) with `material.decal` or `config.decals`. Set color, coverage, roughness and metallic response at a separate resolution from the base maps.
 
 - [Bake relief from triangles](docs/BROWSER_SCENE.md#bake-relief-from-triangles) with `openpbr.bakeRelief`. Transfer fine facet normals to a grain tile without adding those triangles to the live scene.
 
@@ -76,6 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [`std.camera`](docs/CAMERA.md) frames subjects, moves a rig, projects points and casts picking rays. The packed `std.render` path tracer can now focus a thin lens on the CPU and GPU. A zero aperture or focus distance keeps the pinhole camera.
 
 ### Changed
+
+- Reflections of [strip lights](docs/BROWSER_SCENE.md#light-a-surface-with-a-strip) on polished materials keep more of their brightness near the ends of a close light. The live browser renderer now follows the curved outline of the reflected panel.
 
 - [Narrow spotlights](docs/BROWSER_SCENE.md#aim-a-spotlight) stay visible in haze as the camera moves. The browser renderer finds where a view ray crosses a beam, reducing flicker between adjacent depth samples.
 

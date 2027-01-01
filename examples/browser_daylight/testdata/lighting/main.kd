@@ -341,6 +341,347 @@ func grainChecks() -> browser.Value {
 
 // A single draw has two brush directions. Far away, the same patches
 // share a footprint and should return the isotropic reference.
+// The green hidden under clear ink must never reach the image. A
+// minified half-red tile should match the same coverage in one pixel.
+func decalLight(device: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    let s = fixture(device)
+    let c = s.config
+    let src = browser.New(env.Uint8ClampedArray, 4 * 512 * 512)
+    for i in 0..(512 * 512) {
+        let key = 4 * i
+        if i % 512 < 256 {
+            src[key] = 255
+            src[key + 3] = 255
+        } else {
+            src[key + 1] = 255
+        }
+    }
+    let ink = browser.Object.{ layer: 0, pixels: src }
+    let bad = [true, [null], [ink, ink]]
+    for kv in [["layer", 1], ["pixels", []], ["pixels", browser.New(env.Uint8Array, 12)], ["pixels", browser.New(env.Float32Array, 4)], ["repeat", [0, 1]], ["strength", 1.3], ["roughness", env.NaN], ["metallic", -1]] {
+        let item = env.Object.assign(browser.Object.{  }, ink)
+        item[kv[0]] = kv[1]
+        bad.push([item])
+    }
+    for entries in bad {
+        c.decals = entries
+        let rejected = browser.Try(|unused: browser.Value| {
+            scene3d.destroyScene3D(open(s))
+            return false
+        }, |err: browser.Value| true)
+        expect(rejected, "Invalid decal accepted")
+    }
+    c.decals = [ink]
+    c.meshes[0].rows.set([0, 0, 1], 16)
+    let near = browser.Await(drawOnce(s))
+    let a = 64 * 4
+    let b = 192 * 4
+    expect(near[a] > 120 && near[a + 2] < 10 && near[b + 2] > 120 && near[b] < 10, "Missed the decal or tinted the ink")
+    ink.repeat = [256, 256]
+    let far = browser.Await(drawOnce(s))
+    expect(src[4 * 511 + 1] == 255 && src[4 * 511 + 3] == 0, "Modified the straight-alpha source")
+    ink.repeat = [1, 1]
+    ink.pixels = browser.New(env.Uint8Array, [255, 0, 0, 128])
+    let half = browser.Await(drawOnce(s))
+    expect(far[a] > 80 && m.abs(far[a] - far[a + 2]) <= 3 && far[a + 1] < 5, "Hidden color leaked through decal mips")
+    for i in 0..3 {
+        expect(m.abs(far[a + i] - half[a + i]) <= 3, "Incorrect decal premultiplication")
+    }
+    // A single red column covers a third of a 3 by 3 tile. Every
+    // column must contribute, including after an even 6 to 3 step.
+    ink.repeat = [512, 512]
+    ink.pixels = browser.New(env.Uint8Array, [255, 0, 0, 85])
+    let third = browser.Await(drawOnce(s))
+    for side in [3, 6] {
+        let tile = browser.New(env.Uint8Array, 4 * side * side)
+        for y in 0..side {
+            for x in 0..(side / 3) {
+                tile.set([255, 0, 0, 255], 4 * (y * side + x))
+            }
+        }
+        ink.pixels = tile
+        let odd = browser.Await(drawOnce(s))
+        for i in 0..3 {
+            expect(m.abs(odd[a + i] - third[a + i]) <= 3, "Missed an edge texel in an odd mip level")
+        }
+    }
+    ink.repeat = [1, 1]
+    ink.strength = 0
+    let off = browser.Await(drawOnce(s))
+    expect(off[a] == near[b] && off[a + 2] == near[b + 2], "Disabled decal still visible")
+    // Compare opaque ink against a uniform material with the same
+    // physical properties, including overrides in the OpenPBR table.
+    c.environment.map.pixels.fill(0)
+    s.frame[51] = 0.75
+    ink.strength = 1
+    ink.roughness = 0.6
+    ink.metallic = 0
+    ink.pixels = browser.New(env.Uint8Array, [255, 0, 0, 255])
+    let results = []
+    for layered in [false, true] {
+        c.decals = [ink]
+        c.meshes[0].rows.set([0, 0, 1], 16)
+        c.materials.set([128, 128, 38, 255])
+        if layered {
+            c.openPBR = [browser.Object.{ base_color: [0, 1, 0], specular_roughness: 0.2, base_metalness: 1 }]
+        }
+        let label = browser.Await(drawOnce(s))
+        c.decals = []
+        c.materials.set([128, 128, 153, 0])
+        c.meshes[0].rows.set([1, 0, 0], 16)
+        if layered {
+            c.openPBR = [browser.Object.{ base_color: [1, 0, 0], specular_roughness: 0.6, base_metalness: 0 }]
+        }
+        let reference = browser.Await(drawOnce(s))
+        for x in [48, 107, 128, 164, 228] {
+            for channel in 0..3 {
+                let k = 4 * x + channel
+                expect(m.abs(label[k] - reference[k]) <= 2, "Decal and reference finish differ")
+            }
+        }
+        results.push([label[a], reference[a], label[512], reference[512]])
+    }
+    s.image.destroy()
+    return browser.Object.{ rejected: bad.length, near: [near[a], near[b + 2]], mip: env.Array.from(far.subarray(a, a + 3)), half: env.Array.from(half.subarray(a, a + 3)), finishes: results }
+}
+
+// A black card should reflect red only because of the decal. Keep the
+// mirror pipeline live alongside the six secondary views of the probe.
+func decalViews(device: browser.Value) {
+    let s = fixture(device)
+    let env = browser.Global()
+    let c = s.config
+    let label = browser.Object.{ layer: 0, pixels: browser.New(env.Uint8Array, [255, 0, 0, 255]) }
+    c.decals = [label]
+    let map = c.environment.map
+    c.environment = browser.Object.{  }
+    c.materials = null
+    c.meshes[0].rows.set([0, 0, 0], 16)
+    c.meshes[0].surface[3] = 1
+    let plain = browser.Await(drawOnce(s))
+    expect(plain[512] > 100 && plain[513] < 10, "Missing decal on unlit geometry")
+    c.reflection = browser.Object.{ height: -3, scale: 1 }
+    c.environment.map = map
+    map.pixels.set([0, 0, 1])
+    c.layers = 2
+    c.pixels = browser.New(env.Uint8Array, [255, 255, 255, 255, 0, 0, 0, 255])
+    c.materials = browser.New(env.Uint8Array, [128, 128, 0, 255, 128, 128, 128, 0])
+    c.openPBR = [browser.Object.{  }, browser.Object.{  }]
+    let card = panel(0, 2, 1, 1)
+    card.surface = [1, 1, 1, 3]
+    c.meshes = [panel(0, -2, 2, 0), card]
+    label.layer = 1
+    // The reflected badge lives in the second array. The first one
+    // covers the metal with a transparent film.
+    c.decals = [browser.Object.{ layer: 0, pixels: browser.New(env.Uint8Array, 64) }, label]
+    c.probe = browser.Object.{ side: 32, center: [0, 0, 0], min: [-4, -4, -4], max: [4, 4, 4], intensity: 1, dynamic: true }
+    let seen = browser.Await(drawOnce(s))
+    expect(seen[512] > 190 && seen[514] < 10, "Probe missed decal pigment")
+    s.image.destroy()
+    return [plain[512], seen[512], seen[514]]
+}
+
+// The hidden first panel and the two detail levels must not change
+// which rectangle belongs to each instance in the compacted draw.
+func atlasViews(device: browser.Value) {
+    let env = browser.Global()
+    let s = fixture(device)
+    let c = s.config
+    let plate = panel(-1, -2, 1, 0)
+    let positions = browser.New(env.Float32Array, 60)
+    positions.set(panel(100, -2, 1, 0).rows)
+    positions.set(plate.rows, 20)
+    positions.set(panel(1, -2, 1, 1).rows, 40)
+    plate.rows = positions
+    plate.joints = [0, 0, 1]
+    plate.surface = [0, 1, 1, 1]
+    plate.lod = browser.Object.{ vertices: plate.vertices, indices: plate.indices, radius: 1 }
+    c.meshes = [plate]
+    c.materials = null
+    c.environment = browser.Object.{  }
+    c.prepass = true
+    // Red above green, with a blue column to the right.
+    let pixels = browser.New(env.Uint8Array, 64 * 64 * 4)
+    for i in 0..(64 * 64) {
+        let channel = if i % 64 >= 32 {
+            2
+        } else if i >= 2048 {
+            1
+        } else {
+            0
+        }
+        pixels[4 * i + channel] = 255
+        pixels[4 * i + 3] = 255
+    }
+    c.decals = [browser.Object.{ layer: 0, pixels: pixels }]
+    let boxes = browser.New(env.Float32Array, [0, 0, 0.5, 0.5, 0, 0.5, 0.5, 0.5, 0.5, 0, 0.5, 1])
+    let base = scene3d.instanceUV(plate, 2)
+    expect(base.join(",") == "0,0,1,1", "Missing identity UVs")
+    plate.uvRects = boxes
+    plate.surface = [0, 2, 0.25, 1]
+    let mapped = scene3d.instanceUV(plate, 1)
+    expect(mapped.join(",") == "0,0.5,1,0.125", "UV origin was scaled with tiling")
+    plate.surface = [0, 1, 1, 1]
+    for index in [-1, 0.5, 3] {
+        let rejected = browser.Try(|unused: browser.Value| {
+            scene3d.instanceUV(plate, index)
+            return false
+        }, |error: browser.Value| true)
+        expect(rejected, "Invalid UV instance index")
+    }
+    let bad = [true, boxes.slice(1), browser.New(env.Uint8Array, 12)]
+    for pair in [[0, -0.1], [4, 0.7], [6, 0], [9, env.NaN], [11, env.Infinity], [11, 1.01]] {
+        let values = boxes.slice()
+        values[pair[0]] = pair[1]
+        bad.push(values)
+    }
+    for value in bad {
+        plate.uvRects = value
+        let rejected = browser.Try(|unused: browser.Value| {
+            scene3d.destroyScene3D(open(s))
+            return false
+        }, |error: browser.Value| true)
+        expect(rejected, "Invalid instance atlas")
+        let trace = browser.Try(|unused: browser.Value| {
+            render.pack(c, s.poses, null)
+            return false
+        }, |error: browser.Value| true)
+        expect(trace, "Invalid instance atlas on the traced path")
+    }
+    plate.uvRects = boxes
+    let near = browser.Await(drawOnce(s))
+    plate.lod.radius = 4096
+    let low = browser.Await(drawOnce(s))
+    for line in [near, low] {
+        expect(line[257] > 100 && line[256] < 10 && line[258] < 10, "Left rectangle changed after culling")
+        expect(line[770] > 100 && line[768] < 10 && line[769] < 10, "Right rectangle changed after culling")
+    }
+    let packed = render.pack(c, s.poses, browser.Object.{ choose: |item: browser.Value, index: f64, joint: f64, a: browser.Value| {
+        if index == 1 {
+            return "low"
+        }
+        return false
+    } })
+    let uv = packed.attributes
+    expect(packed.count == 2 && uv[7] == 0 && uv[11] == 0.5 && uv[14] == 0.5 && uv[15] == 1, "Traced UVs lost their origin or size")
+    // Capture the same atlas through the mirror and the six probe faces.
+    // Leave the extra mesh without rectangles to exercise identity UVs.
+    let extra = panel(0, 2, 1, 0)
+    c.meshes.push(extra)
+    c.materials = browser.New(env.Uint8Array, [128, 128, 0, 255])
+    c.openPBR = [browser.Object.{  }]
+    c.reflection = browser.Object.{ height: -3, scale: 1 }
+    c.probe = browser.Object.{ side: 32, center: [0, 0, 0], min: [-4, -4, -4], max: [4, 4, 4], intensity: 1, dynamic: true }
+    c.film = browser.Object.{ temporal: true, grain: 0, bloom: 0, vignette: 0, occlusion: 0 }
+    let line = browser.Await(drawOnce(s))
+    expect(line[257] > line[256] + 60 && line[770] > line[768] + 60, "Temporal atlas changed a label")
+    // A card behind the camera should still turn the reflection green.
+    // Without the origin, its centre falls in the red quadrant.
+    let card = panel(0, 2, 1, 1)
+    card.surface = [0, 1, 1, 3]
+    card.uvRects = boxes.slice(4, 8)
+    let glass = panel(0, -2, 2, 0)
+    glass.surface[0] = 1
+    c.film = null
+    c.meshes = [glass, card]
+    c.layers = 2
+    c.openPBR = [browser.Object.{  }, browser.Object.{  }]
+    c.pixels = browser.New(env.Uint8Array, [0, 0, 0, 255, 255, 255, 255, 255])
+    c.materials = browser.New(env.Uint8Array, [128, 128, 128, 0, 128, 128, 0, 255])
+    c.environment = browser.Object.{ map: browser.Object.{ width: 1, height: 1, pixels: browser.New(env.Float32Array, [0, 0, 1]) }, mapSide: 32 }
+    let captured = browser.Await(drawOnce(s))
+    expect(captured[513] > 190 && captured[512] < 10 && captured[514] < 10, "Probe lost the atlas origin")
+    // Tilt the view down to see the same card in a flat mirror.
+    c.probe = null
+    c.environment = browser.Object.{ sky: [0, 0, 0], ground: [0, 0, 0] }
+    c.materials.set([128, 128, 0, 0], 4)
+    c.pixels.set([0, 0, 0, 255], 4)
+    c.reflection.height = 0
+    let wall = panel(0, -4, 6, 0)
+    wall.surface = card.surface
+    wall.uvRects = card.uvRects
+    let floor = panel(0, 0, 5, 1)
+    floor.surface[0] = 1
+    c.meshes = [wall, floor]
+    s.poses[13] = 1
+    s.poses.set([1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, -2, 1], 16)
+    s.frame[13] = -1
+    s.frame[25] = -0.5
+    s.frame[53] = 1
+    let reflected = browser.Await(drawOnce(s))
+    expect(reflected[513] > reflected[512] + 20 && reflected[513] > reflected[514] + 20, "Mirror lost the atlas origin")
+    s.image.destroy()
+    return browser.Object.{ rejected: bad.length, green: near[257], blue: low[770], traced: packed.count, probe: captured[513], mirror: reflected[513] }
+}
+
+// A complete 7 by 7 tile projects into one pixel. Its two encoded
+// components each have zero mean and a standard deviation of 10/127.
+// Check the resulting lobe against a flat panel of known roughness.
+func reliefFilter(device: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    let s = fixture(device)
+    let c = s.config
+    c.environment = browser.Object.{ sky: [0, 0, 0], ground: [0, 0, 0], sun: [1, 1, 1], sunRadius: 0 }
+    s.frame.set([0, 0, 1, 0.06], 48)
+    let tile = browser.New(env.Uint8Array, 4 * 49)
+    for y in 0..7 {
+        for x in 0..7 {
+            tile.set([128, 128, 113 + 5 * x, 113 + 5 * y], 4 * (7 * y + x))
+        }
+    }
+    let grain = browser.Object.{ layer: 0, surface: tile, repeat: [512, 512] }
+    c.grains = [grain]
+    let result = []
+    for layered in [false, true] {
+        if layered {
+            c.openPBR = [browser.Object.{  }]
+        }
+        c.materials.set([128, 128, 82, 255])
+        grain.filterRelief = false
+        grain.strength = 1
+        let bare = browser.Await(drawOnce(s))
+        for strength in [1, 0.5] {
+            grain.filterRelief = true
+            grain.strength = strength
+            c.materials[2] = 82
+            let actual = browser.Await(drawOnce(s))
+            grain.strength = 0
+            let target = m.pow(82 / 255, 4) + 2.4 * m.pow(strength * 10 / 127, 2)
+            c.materials[2] = m.round(255 * m.pow(target, 0.25))
+            let ref = browser.Await(drawOnce(s))
+            for x in [32, 75, 128, 180, 223] {
+                expect(m.abs(actual[4 * x] - ref[4 * x]) <= 3, "Filtered relief changed the expected highlight")
+            }
+            expect(bare[512] > actual[512] + 5, "Minification polished away the relief")
+            result.push([bare[512], actual[512], ref[512]])
+        }
+    }
+    // Positive and negative correlations have different widths on
+    // a sheared chart, even at identical component variances.
+    let v = c.meshes[0].vertices
+    v[15] = 1
+    v[23] = 2
+    c.materials[2] = 82
+    grain.strength = 1
+    for sign in [1, -1] {
+        for i in 0..49 {
+            tile[4 * i + 3] = 128 + sign * (tile[4 * i + 2] - 128)
+        }
+        let row = browser.Await(drawOnce(s))
+        result.push(row[512])
+    }
+    expect(result[5] > result[4] + 15, "Lost the sign of relief covariance")
+    c.mipmaps = false
+    let noMips = open(s)
+    expect(!noMips.relief, "Allocated spreads for a single mip")
+    scene3d.destroyScene3D(noMips)
+    s.image.destroy()
+    return result
+}
+
 func grainLight(device: browser.Value) {
     let env = browser.Global()
     let s = fixture(device)
@@ -360,7 +701,7 @@ func grainLight(device: browser.Value) {
     }
     let grain = browser.Object.{ layer: 0, surface: tile }
     let bad = [true, [1], [grain, grain]]
-    for kv in [["layer", 1], ["surface", browser.New(env.Uint8Array, 12)], ["surface", browser.New(env.Float32Array, 16)], ["surface", browser.New(env.Uint8Array, 0)], ["repeat", [0, 1]], ["repeat", [1, env.NaN]], ["strength", -1], ["surface", browser.Object.{ constructor: env.Uint8Array, byteLength: 4 }]] {
+    for kv in [["layer", 1], ["surface", browser.New(env.Uint8Array, 12)], ["surface", browser.New(env.Float32Array, 16)], ["surface", browser.New(env.Uint8Array, 0)], ["repeat", [0, 1]], ["repeat", [1, env.NaN]], ["strength", -1], ["filterRelief", 1], ["surface", browser.Object.{ constructor: env.Uint8Array, byteLength: 4 }]] {
         let item = env.Object.assign(browser.Object.{  }, grain)
         item[kv[0]] = kv[1]
         bad.push([item])
@@ -603,9 +944,10 @@ func sharedDetail(device: browser.Value) {
     let world = scene.create(browser.Object.{ device: device, canvas: canvas, textureSide: 8, shadows: false, controls: false })
     let map = browser.New(env.Uint8Array, 256)
     map.fill(128)
-    let grain = browser.Object.{ surface: openpbr.bakeGrain(grainTile(1, -1), 8, null) }
-    let first = browser.Object.{ detail: browser.Object.{ surface: map, repeat: [10, 7] }, grain: grain }
-    let other = browser.Object.{ detail: browser.Object.{ surface: map, strength: 0.42 }, grain: grain, openPBR: browser.Object.{ coat_weight: 0.4, coat_roughness_anisotropy: 0.7 } }
+    let grain = browser.Object.{ surface: openpbr.bakeGrain(grainTile(1, -1), 8, null), filterRelief: true }
+    let decal = browser.Object.{ pixels: browser.New(env.Uint8Array, [112, 44, 6, 119]), metallic: 0.4 }
+    let first = browser.Object.{ detail: browser.Object.{ surface: map, repeat: [10, 7] }, grain: grain, decal: decal }
+    let other = browser.Object.{ detail: browser.Object.{ surface: map, strength: 0.42 }, grain: grain, decal: decal, openPBR: browser.Object.{ coat_weight: 0.4, coat_roughness_anisotropy: 0.7 } }
     scene.box(world, [-2, 0, 0], 1, first)
     scene.box(world, [0, 0, 0], 1, other)
     scene.box(world, [2, 0, 0], 1, first)
@@ -613,6 +955,10 @@ func sharedDetail(device: browser.Value) {
     expect(ready && world.config.layers == 3, "Expected two base layers and one detail layer")
     let maps = world.config.details
     let grains = world.renderer.grains
+    let filters = world.renderer.relief
+    expect(filters && filters.length == 2 && filters[0][1] == filters[1][1] && filters[0][1] == 1, "Lost or repeated a relief filter")
+    let decals = world.renderer.decals
+    expect(decals.length == 2 && decals[0][3] == decals[1][3] && world.config.decals[1].metallic == 0.4, "Lost or repeated a shared decal")
     expect(grains.length == 2 && grains[0][3] == grains[1][3], "Repeated a shared grain tile")
     expect(maps.length == 2 && maps[0].layer != maps[1].layer && maps[0].source == maps[1].source, "Repeated a shared detail source")
     expect(maps[0].repeat[1] == 7 && maps[1].strength == 0.42 && world.config.openPBR.length == 3, "Lost the material settings")
@@ -821,6 +1167,632 @@ func backdrop(s: browser.Value) {
     s.poses[12] = 0
     s.config.environment.background = true
     return row.slice(512, 515)
+}
+
+// Trace an actual exposure so validation also covers the optional
+// resources on the compute pipeline, including the borrowed sampler.
+func layerLine(s: browser.Value, opts: browser.Value) {
+    let r = open(s)
+    let camera = browser.Object.{ eye: [0, 0, 0], matrix: s.frame, lens: 35, stop: 8, distance: 2 }
+    let world = browser.Object.{ renderer: r, camera: camera, config: s.config }
+    scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+    browser.Await(render.capture(world, opts))
+    let line = browser.Await(readLine(s))
+    scene3d.destroyScene3D(r)
+    return line
+}
+
+// A small badge, a large paint chart and repeated copies use separate
+// arrays. Changing the order of their descriptions must not change the
+// selected pigment or the filtered highlight.
+func mixedTiles(device: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    let s = fixture(device)
+    let c = s.config
+    let inks = []
+    let slopes = []
+    c.layers = 5
+    c.mipmaps = true
+    c.pixels = browser.New(env.Uint8Array, 20)
+    c.materials = browser.New(env.Uint8Array, 20)
+    c.meshes = []
+    c.environment = browser.Object.{ sky: [0, 0, 0], ground: [0, 0, 0], sun: [1, 1, 1], sunRadius: 0 }
+    s.frame.set([0, 0, 1, 0.06], 48)
+    let colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]]
+    for layer in 0..5 {
+        let item = panel(-1.6 + 0.8 * layer, -2, 0.4, 0)
+        item.surface = [layer, 1, 1, 1]
+        c.meshes.push(item)
+        c.pixels.set([255, 255, 255, 255], 4 * layer)
+        c.materials.set([128, 128, 82, 255], 4 * layer)
+        let side = [3, 7, 4, 7, 7][layer]
+        let bytes = browser.New(env.Uint8Array, 4 * side * side)
+        let data = browser.New(env.Uint8ClampedArray, 4 * side * side)
+        if layer == 4 {
+            inks.push(browser.Object.{ layer: layer, pixels: inks[1].pixels })
+            slopes.push(browser.Object.{ layer: layer, surface: slopes[1].surface, repeat: [512, 512], filterRelief: true })
+            continue
+        }
+        for i in 0..(side * side) {
+            bytes.set(colors[layer], 4 * i)
+            data.set([128, 128, 128 + 5 * (i % side) - 14, 128 + 5 * m.floor(i / side) - 14], 4 * i)
+        }
+        inks.push(browser.Object.{ layer: layer, pixels: bytes })
+        slopes.push(browser.Object.{ layer: layer, surface: data, repeat: [512, 512], filterRelief: true })
+    }
+    c.decals = inks
+    c.grains = slopes
+    // Stay below the shoulder where the film curve mixes bright colors toward white.
+    let opts = browser.Object.{ lights: [], aperture: 0, samples: 1, bounces: 0, sky: [0, 0, 0], exposure: -2, denoise: 0, bloom: 0, vignette: 0, grain: 0 }
+    let r = open(s)
+    let first = browser.Await(scan(s, r))
+    let slice = |rows: browser.Value, layer: f64, column: f64| rows.find(|p: browser.Value| p[0] == layer)[column]
+    let dims = [r.decalViews.length, r.grainViews.length, slice(r.grains, 1, 3), slice(r.grains, 4, 3)]
+    expect(dims[0] == 3 && dims[1] == 3 && dims[2] == dims[3], "A repeated tile took another slice")
+    let stats = r.relief
+    expect(slice(stats, 1, 1) == slice(stats, 4, 1) && slice(stats, 1, 1) != slice(stats, 3, 1), "Wrong relief slice at a shared size")
+    scene3d.destroyScene3D(r)
+    let traced = browser.Await(layerLine(s, opts))
+    let samples = []
+    for i in 0..5 {
+        let channel = [0, 1, 2, 0, 1][i]
+        let ix = 4 * (25 + 51 * i)
+        samples.push([first[ix + channel], traced[ix + channel]])
+        for k in 0..3 {
+            let src = if i == 4 {
+                1
+            } else {
+                i
+            }
+            if colors[src][k] {
+                expect(first[ix + k] > 92 && traced[ix + k] > 92, "Missed a painted layer")
+            } else {
+                expect(first[ix + k] < 10 && traced[ix + k] < 10, "A color crossed tile sizes")
+            }
+        }
+    }
+    inks.reverse()
+    slopes.reverse()
+    let reversed = browser.Await(drawOnce(s))
+    let other = browser.Await(layerLine(s, opts))
+    var worst = 0
+    for k in 0..1024 {
+        worst = m.max(worst, m.abs(reversed[k] - first[k]), m.abs(traced[k] - other[k]))
+    }
+    expect(worst <= 1, "Tile order changed the image")
+    c.meshes = [panel(0, -2, 2, 0)]
+    c.meshes[0].surface = [1, 1, 1, 0]
+    c.decals = []
+    let shiny = browser.Await(drawOnce(s))
+    c.grains = [slopes[3]]
+    let single = browser.Await(drawOnce(s))
+    slopes[3].filterRelief = false
+    let flat = browser.Await(drawOnce(s))
+    expect(m.abs(shiny[512] - single[512]) <= 1 && flat[512] > shiny[512] + 5, "Lost a filtered highlight across sizes")
+    // Exceed the combined limit without exceeding either individual
+    // array budget. Inactive maps must not take a binding.
+    let limit = device.limits.maxSampledTexturesPerShaderStage
+    let count = m.ceil(limit / 2)
+    c.materials = browser.New(env.Uint8Array, 4 * count)
+    c.pixels = browser.New(env.Uint8Array, 4 * count)
+    c.layers = count
+    c.grains = []
+    for i in 0..count {
+        let size = i + 1
+        let a = browser.New(env.Uint8Array, 4 * size * size)
+        c.decals.push(browser.Object.{ layer: i, pixels: a })
+        c.grains.push(browser.Object.{ layer: i, surface: a })
+    }
+    let rejected = browser.Try(|unused: browser.Value| {
+        scene3d.destroyScene3D(open(s))
+        return false
+    }, |err: browser.Value| err.message.includes("too many texture sizes"))
+    expect(rejected, "Exceeded the texture binding limit")
+    for grain in c.grains {
+        grain.strength = 0
+    }
+    scene3d.destroyScene3D(open(s))
+    s.image.destroy()
+    return browser.Object.{ arrays: dims, rejected: rejected, colors: samples, difference: worst, highlight: [shiny[512], single[512], flat[512]] }
+}
+
+func traceLayers(device: browser.Value) {
+    let s = fixture(device)
+    let env = browser.Global()
+    let c = s.config
+    let opts = browser.Object.{ lights: [], aperture: 0, samples: 1, bounces: 0, sky: [0, 0, 0], denoise: 0, bloom: 0, vignette: 0, grain: 0 }
+    c.environment = browser.Object.{  }
+    c.mipmaps = true
+    let item = c.meshes[0]
+    item.rows.set([0, 0, 0], 16)
+    item.surface[3] = 1
+    item.uvRects = browser.New(env.Float32Array, [0.5, 0, 0.5, 1])
+    let ink = browser.Object.{ layer: 0, pixels: browser.New(env.Uint8Array, 16 * 16 * 4) }
+    for i in 0..256 {
+        ink.pixels[4 * i + env.Number(i % 16 >= 8)] = 255
+        ink.pixels[4 * i + 3] = 255
+    }
+    c.decals = [ink]
+    c.materials = null
+    let green = browser.Await(layerLine(s, opts))
+    opts.textured = false
+    let raw = browser.Await(layerLine(s, opts))
+    opts.textured = true
+    // Outside the primary view, the same emissive ink reaches the
+    // lens by a single reflection in a polished sheet.
+    let mirror = panel(0, -2, 2, 0)
+    mirror.surface = [1, 1, 1, 0]
+    item.rows[14] = 2
+    c.meshes = [mirror, item]
+    c.layers = 2
+    c.pixels = browser.New(env.Uint8Array, [255, 255, 255, 255, 255, 255, 255, 255])
+    c.materials = browser.New(env.Uint8Array, [128, 128, 200, 0, 128, 128, 14, 255])
+    opts.bounces = 1
+    opts.samples = 8
+    let reflected = browser.Await(layerLine(s, opts))
+    opts.bounces = 0
+    opts.samples = 1
+    item.rows[14] = -2
+    c.meshes = [item]
+    // One odd-sided tile per pixel. The central texel is green.
+    // Its eight red neighbours are transparent.
+    item.uvRects = null
+    ink.pixels = browser.New(env.Uint8Array, 36)
+    for i in 0..9 {
+        ink.pixels[4 * i] = 255
+    }
+    ink.pixels.set([0, 255, 0, 255], 16)
+    ink.repeat = [256, 256]
+    let filtered = browser.Await(layerLine(s, opts))
+    ink.repeat = [1, 1]
+    ink.strength = 1 / 9
+    ink.pixels = browser.New(env.Uint8Array, [0, 255, 0, 255])
+    let reference = browser.Await(layerLine(s, opts))
+    c.materials.set([128, 128, 128, 43], 4)
+    c.details = [browser.Object.{ layer: 0, source: 1, repeat: [8, 8] }]
+    c.decals = null
+    item.rows.set([1, 1, 1], 16)
+    let dim = browser.Await(layerLine(s, opts))
+    c.materials[7] = 128
+    let bright = browser.Await(layerLine(s, opts))
+    // A polished metallic overlay should match an equivalent base finish.
+    item.surface[3] = 0
+    opts.lights = [browser.Object.{ position: [0, 0, -1], color: [0.05, 0.05, 0.05] }]
+    ink.pixels.fill(255)
+    ink.strength = 1
+    ink.metallic = 1
+    ink.roughness = 90 / 255
+    c.decals = [ink]
+    let finish = browser.Await(layerLine(s, opts))
+    c.decals = null
+    c.materials.set([90, 255], 2)
+    let metal = browser.Await(layerLine(s, opts))
+    c.materials.set([200, 0], 2)
+    let matte = browser.Await(layerLine(s, opts))
+    // A sloping grain turns the specular lobe to one side. Mirror
+    // the chart to flip it without moving either lamp or camera.
+    let marks = browser.New(env.Uint8Array, 4 * 16)
+    for i in 0..16 {
+        marks.set([128, 128, 153, 128], 4 * i)
+    }
+    let grain = browser.Object.{ layer: 0, surface: marks, filterRelief: true }
+    c.grains = [grain]
+    c.decals = [ink]
+    let right = browser.Await(layerLine(s, opts))
+    item.surface[1] = -1
+    let left = browser.Await(layerLine(s, opts))
+    item.surface[1] = 0
+    let collapsed = browser.Await(layerLine(s, opts))
+    // The same stamp at subpixel scale has zero mean slope. Its
+    // variance still widens the highlight by a predictable amount.
+    c.details = null
+    c.decals = null
+    item.surface[1] = 1
+    c.materials.set([82, 255], 2)
+    let tile = browser.New(env.Uint8Array, 4 * 49)
+    for i in 0..49 {
+        tile.set([128, 128, 113 + 5 * (i % 7), 113 + 5 * env.Math.floor(i / 7)], 4 * i)
+    }
+    grain.surface = tile
+    grain.repeat = [512, 512]
+    let relief = browser.Await(layerLine(s, opts))
+    grain.filterRelief = false
+    let smooth = browser.Await(layerLine(s, opts))
+    c.grains = null
+    c.materials[2] = env.Math.round(255 * env.Math.pow(env.Math.pow(82 / 255, 4) + 2.4 * env.Math.pow(10 / 127, 2), 0.25))
+    let expected = browser.Await(layerLine(s, opts))
+    let m = env.Math
+    expect(green[513] > green[512] + 140 && raw[513] == 0, "Ink must cover the black emissive surface only in textured mode")
+    expect(reflected[513] > reflected[512] + 110, "Secondary rays lost the decal")
+    expect(filtered[512] == 0 && m.abs(filtered[513] - reference[513]) <= 3 && reference[513] > 60, "Wrong ink footprint or transparent color in the mip chain")
+    expect(bright[512] > dim[512] + 35, "Traced detail lost its brightness channel")
+    for x in [448, 512, 572] {
+        expect(m.abs(finish[x] - metal[x]) <= 2 && m.abs(collapsed[x] - metal[x]) <= 2, "Wrong decal finish or degenerate relief frame")
+    }
+    expect(metal[512] > matte[512] + 70, "Missing metallic highlight")
+    expect(right[448] > right[572] + 80 && left[572] > left[448] + 80, "Relief did not follow the mirrored chart")
+    // The variance tile stores each deviation in one byte. Allow for
+    // its quantization and that of the matching reference roughness.
+    expect(smooth[512] > relief[512] + 25 && m.abs(expected[512] - relief[512]) <= 8, "Relief variance did not broaden the highlight")
+    s.image.destroy()
+    return browser.Object.{ ink: green[513], reflection: reflected[513], mip: [filtered[513], reference[513]], detail: [dim[512], bright[512]], finish: [finish[512], metal[512], matte[512]], mirrored: [right[448], left[572]], rough: [smooth[512], relief[512], expected[512]] }
+}
+
+func meanRed(row: browser.Value) -> f64 {
+    var total = 0.0
+    for i in 120..136 {
+        total += row[4 * i]
+    }
+    return total / 16
+}
+
+func tracedFinish(device: browser.Value) {
+    let env = browser.Global()
+    let s = fixture(device)
+    let c = s.config
+    let m = env.Math
+    c.environment = browser.Object.{  }
+    // At normal incidence and unit distance the Lambertian factor
+    // cancels a point intensity of pi. Compare it to direct emission.
+    let lamp = browser.Object.{ position: [0, 0, -1], color: [m.PI, m.PI, m.PI] }
+    let o = browser.Object.{ lights: [], aperture: 0, samples: 4, bounces: 0, sky: [0, 0, 0], denoise: 0, bloom: 0, vignette: 0, grain: 0 }
+    let p = browser.Object.{ base_color: [0, 1, 0], base_weight: 0.75, base_metalness: 0, specular_weight: 0, emission_color: [0, 1, 0], emission_luminance: 0.75 }
+    c.openPBR = [p]
+    let glow = browser.Await(layerLine(s, o))
+    p.emission_luminance = 0
+    o.lights = [lamp]
+    let matte = browser.Await(layerLine(s, o))
+    expect(glow[513] > 180 && m.abs(glow[513] - matte[513]) < 3 && matte[512] < 5 && matte[514] < 5, "Traced base color, weight or emission changed")
+    p.base_weight = 0
+    let blank = browser.Await(layerLine(s, o))
+    p.coat_weight = 1
+    p.coat_roughness = 0.37
+    lamp.color = [1, 1, 1]
+    let clear = browser.Await(layerLine(s, o))
+    expect(blank[512] < 5 && clear[512] > 100, "Traced coat failed to reflect the point light")
+    p.coat_weight = 0
+    p.specular_weight = 1
+    p.specular_roughness = 0.31
+    let glass = browser.Await(layerLine(s, o))
+    p.thin_film_weight = 1
+    p.thin_film_thickness = 430
+    p.thin_film_ior = 1.37
+    let film = browser.Await(layerLine(s, o))
+    expect(m.abs(glass[512] - glass[514]) < 3 && film[512] > film[514] + 45, "Traced film lost interference color")
+    let metal = browser.Object.{ base_metalness: 1, specular_roughness: 0.32, specular_roughness_anisotropy: 0.8 }
+    c.openPBR = [metal]
+    lamp.color = [0.13, 0.13, 0.13]
+    lamp.position = [0.4, 0, -1]
+    let across = browser.Await(layerLine(s, o))
+    lamp.position = [0, 0.4, -1]
+    let along = browser.Await(layerLine(s, o))
+    c.grains = [browser.Object.{ layer: 0, surface: browser.New(env.Uint8Array, [1, 128, 128, 128]) }]
+    let turned = browser.Await(layerLine(s, o))
+    expect(across[512] > along[512] + 90 && m.abs(turned[512] - across[512]) < 28, "Traced highlight failed to follow the grain")
+    c.grains = null
+    // A white conductor under a uniform sky reflects the incident
+    // radiance. Compare through the same display curve as a unit emitter.
+    o.lights = []
+    c.meshes[0].surface[3] = 1
+    let white = browser.Await(layerLine(s, o))
+    c.meshes[0].surface[3] = 0
+    o.sky = [1, 1, 1]
+    o.bounces = 1
+    o.samples = 128
+    let smooth = browser.Await(layerLine(s, o))
+    metal.specular_roughness = 0.76
+    metal.specular_roughness_anisotropy = -0.62
+    let rough = browser.Await(layerLine(s, o))
+    expect(meanRed(white) > 180 && m.abs(meanRed(white) - meanRed(smooth)) < 8 && m.abs(meanRed(white) - meanRed(rough)) < 12, "Traced conductor changed furnace brightness")
+    // A narrow area light behind the lens can be reached by both
+    // lamp and material samples. Compare against lamp integration alone.
+    let strip = browser.Object.{ position: [0.1, 0, 0.25], u: [1.9, 0, 0], v: [0, 0.16, 0], twoSided: true, color: [0.75, 0.75, 0.75] }
+    o.sky = [0, 0, 0]
+    o.lights = [strip]
+    metal.specular_roughness = 0.31
+    metal.specular_roughness_anisotropy = 0.85
+    metal.coat_weight = 0.83
+    metal.coat_roughness = 0.23
+    metal.coat_roughness_anisotropy = -0.53
+    o.bounces = 0
+    let direct = browser.Await(layerLine(s, o))
+    o.bounces = 1
+    let mixed = browser.Await(layerLine(s, o))
+    expect(meanRed(direct) > 120 && meanRed(direct) < 215 && m.abs(meanRed(direct) - meanRed(mixed)) < 7, "Light and material sampling disagreed on the strip")
+    s.image.destroy()
+    return browser.Object.{ green: [glow[513], matte[513], matte[512], matte[514]], coat: [blank[512], clear[512]], dielectric: [glass[512], film[512], film[513], film[514]], axis: [across[512], along[512], turned[512]], furnace: [meanRed(white), meanRed(smooth), meanRed(rough)], balance: [meanRed(direct), meanRed(mixed)] }
+}
+
+// The projection at Z=-2 spans four world units across the target.
+// Clip a uniform emitter to one corner cell of the center pixel and
+// compare it with a full emitter reduced by that coverage.
+func strata(device: browser.Value) {
+    let s = fixture(device)
+    let c = s.config
+    c.environment = browser.Object.{  }
+    c.openPBR = [browser.Object.{  }]
+    let opts = browser.Object.{ lights: [], aperture: 0, samples: 1, bounces: 0, sky: [0, 0, 0], denoise: 0, bloom: 0, vignette: 0, grain: 0 }
+    let rows = c.meshes[0].rows
+    let unit = 4.0 / 256
+    let values = []
+    for rec in [[2, 2], [4, 4], [8, 2], [1, 16]] {
+        let n = rec[0] * rec[1]
+        rows[12] = 0
+        rows[13] = 0
+        c.meshes[0].surface[3] = 1 / n
+        opts.textured = true
+        opts.sampling = "independent"
+        opts.samples = 1
+        let reference = browser.Await(layerLine(s, opts))
+        opts.sampling = "sobol"
+        opts.samples = n
+        rows[12] = -2 + unit / rec[0]
+        rows[13] = 2 - unit / rec[1]
+        c.meshes[0].surface[3] = 1
+        opts.seed = 17 + n
+        let lit = browser.Await(layerLine(s, opts))
+        opts.textured = false
+        opts.seed = 983721
+        let packed = browser.Await(layerLine(s, opts))
+        expect(reference[512] > 40 && lit[512] == reference[512] && packed[512] == reference[512], "Sobol missed a subpixel cell or sampled it twice")
+        values.push([n, reference[512], lit[512], packed[512]])
+    }
+    // Replaying a partial sequence with a different display interval
+    // must leave the same exposure.
+    opts.textured = true
+    opts.samples = 7
+    opts.interval = 1
+    rows[12] = 0
+    rows[13] = 2 - 0.42 * unit
+    let a = browser.Await(layerLine(s, opts))
+    opts.interval = 7
+    let b = browser.Await(layerLine(s, opts))
+    opts.seed = 1
+    let other = browser.Await(layerLine(s, opts))
+    var changed = 0
+    for i in 8..248 {
+        expect(a[4 * i] == b[4 * i], "Sobol sequence depended on display interval")
+        if a[4 * i] != other[4 * i] {
+            changed += 1
+        }
+    }
+    expect(changed > 12, "Sobol ignored the seed")
+    s.image.destroy()
+    return browser.Object.{ coverage: values, changed: changed }
+}
+
+// The broad area light gives neighboring points nearly the same
+// irradiance. Compare short exposures to an independent, longer one.
+func guidedLight(device: browser.Value) {
+    let s = fixture(device)
+    let c = s.config
+    let m = browser.Global().Math
+    c.environment = browser.Object.{  }
+    let lamp = browser.Object.{ position: [0.035, 0, 0.085], u: [6, 0, 0], v: [0, 6, 0], color: [0.112, 0.112, 0.112], twoSided: true }
+    let o = browser.Object.{ lights: [lamp], aperture: 0, bounces: 1, sky: [0, 0, 0], bloom: 0, vignette: 0, grain: 0 }
+    let results = []
+    for finish in [[232, 0], [96, 209], [0, 255]] {
+        c.materials[2] = finish[0]
+        c.materials[3] = finish[1]
+        o.samples = 256
+        o.interval = 256
+        o.sampling = "sobol"
+        o.seed = 7421
+        o.denoise = 0
+        o.denoiser = "range"
+        let truth = browser.Await(layerLine(s, o))
+        o.samples = 8
+        o.seed = 74993
+        o.sampling = "independent"
+        let raw = browser.Await(layerLine(s, o))
+        o.denoise = 0.05
+        let baseline = browser.Await(layerLine(s, o))
+        o.denoiser = "guided"
+        o.denoise = 0
+        let off = browser.Await(layerLine(s, o))
+        o.denoise = 0.05
+        let short = browser.Await(layerLine(s, o))
+        o.interval = 1
+        let live = browser.Await(layerLine(s, o))
+        var noisy = 0.0
+        var rangeError = 0.0
+        var clean = 0.0
+        for i in 24..232 {
+            let k = i * 4
+            expect(raw[k] == off[k], "Disabled guided filter changed radiance")
+            expect(live[k] == short[k], "Refresh changed guided accumulation")
+            noisy += m.abs(raw[k] - truth[k])
+            rangeError += m.abs(baseline[k] - truth[k])
+            clean += m.abs(short[k] - truth[k])
+        }
+        expect(noisy > 200 && clean < 0.6 * noisy, "No reduction in lighting noise")
+        results.push([noisy, rangeError, clean])
+    }
+    // A one-pixel emissive stroke should stay sharp, even at the
+    // maximum smoothing strength. Exercise the packed path as well.
+    o.textured = false
+    o.lights = []
+    o.denoise = 1
+    o.sampling = "sobol"
+    c.meshes = [panel(1.0 / 128, -2, 1.0 / 128, 0)]
+    c.meshes[0].surface[3] = 0.25
+    let thin = browser.Await(layerLine(s, o))
+    expect(thin[508] == 0 && thin[512] > 130 && thin[516] == 0, "Guidance blurred a narrow emitter")
+    o.samples = 1
+    let single = browser.Await(layerLine(s, o))
+    o.denoiser = "range"
+    let legacy = browser.Await(layerLine(s, o))
+    expect(single.every(|value: f64, i: f64| value == legacy[i]), "Single sample changed with guidance")
+    let r = open(s)
+    let camera = browser.Object.{ eye: [0, 0, 0], matrix: s.frame, lens: 35, stop: 8, distance: 2 }
+    let world = browser.Object.{ renderer: r, camera: camera, config: c }
+    scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+    let rejected = browser.Try(|unused: browser.Value| {
+        render.capture(world, browser.Object.{ denoiser: "unknown" })
+        return false
+    }, |error: browser.Value| true)
+    expect(rejected && !r.tracing, "Accepted invalid denoiser")
+    scene3d.destroyScene3D(r)
+    s.image.destroy()
+    return browser.Object.{ errors: results, line: [thin[508], thin[512], thin[516]] }
+}
+
+func targetBytes(d: browser.Value, image: browser.Value) {
+    let env = browser.Global()
+    let flags = env.GPUBufferUsage
+    let bytes = image.width * 4
+    let b = d.createBuffer(browser.Object.{ size: bytes * image.height, usage: flags.COPY_DST + flags.MAP_READ })
+    let enc = d.createCommandEncoder()
+    enc.copyTextureToBuffer(browser.Object.{ texture: image }, browser.Object.{ buffer: b, bytesPerRow: bytes }, [image.width, image.height])
+    d.queue.submit([enc.finish()])
+    browser.Await(b.mapAsync(env.GPUMapMode.READ))
+    let data = browser.New(env.Uint8Array, b.getMappedRange()).slice()
+    b.unmap()
+    b.destroy()
+    return data
+}
+
+// At Z=-2 these two emitting edges straddle rows 107 and 214.
+// Both boundaries cut through an 8-row compute workgroup. Pixel keys,
+// guides and off-center display taps must agree with a single buffer.
+func stillBands(device: browser.Value) {
+    let env = browser.Global()
+    let s = fixture(device)
+    let c = s.config
+    let usage = env.GPUTextureUsage
+    let target = device.createTexture(browser.Object.{ size: [320, 320], format: c.format, usage: usage.RENDER_ATTACHMENT + usage.COPY_SRC })
+    c.environment = browser.Object.{  }
+    let top = panel(0, -2, 2, 0)
+    top.rows[13] = 2.668
+    top.surface[3] = 4
+    let base = panel(0, -2, 2, 0)
+    base.rows[13] = -2.672
+    base.surface[3] = 0.35
+    c.meshes = [top, base]
+    let r = open(s)
+    let camera = browser.Object.{ eye: [0, 0, 0], matrix: s.frame, lens: 35, stop: 8, distance: 2 }
+    let world = browser.Object.{ renderer: r, camera: camera, config: c }
+    scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+    let before = browser.Await(readLine(s))
+    let o = browser.Object.{ target: target, lights: [], samples: 8, interval: 8, bounces: 0, sky: [0.001, 0.002, 0.003], vignette: 0, grain: 0, bloom: 0.35, sampling: "sobol", denoiser: "guided" }
+    let full = browser.Await(render.capture(world, o))
+    let a = browser.Await(targetBytes(device, target))
+    o.rowsPerBuffer = 128
+    let split = browser.Await(render.capture(world, o))
+    let b = browser.Await(targetBytes(device, target))
+    expect(full.bands == 1 && split.bands == 3 && split.width == 320 && split.height == 320 && split.samples == 8, "Wrong capture dimensions")
+    let after = browser.Await(readLine(s))
+    expect(r.width == 256 && r.height == 256 && before.every(|value: f64, i: f64| value == after[i]), "Capture changed the live frame")
+    var different = 0
+    for i in 0..a.length {
+        if a[i] != b[i] {
+            different += 1
+        }
+    }
+    let stripe = [a[4 * (104 * 320 + 160)], a[4 * (160 * 320 + 160)], a[4 * (218 * 320 + 160)]]
+    expect(stripe[0] > 230 && stripe[1] < 16 && stripe[2] > 120 && stripe[2] < 210, "Missing emitting bands")
+    expect(different == 0, "Band boundary changed one or more output bytes")
+    let wrong = device.createTexture(browser.Object.{ size: [320, 256], format: c.format, usage: usage.RENDER_ATTACHMENT })
+    let format = device.createTexture(browser.Object.{ size: [256, 256], format: "bgra8unorm", usage: usage.RENDER_ATTACHMENT })
+    let source = device.createTexture(browser.Object.{ size: [256, 256], format: c.format, usage: usage.TEXTURE_BINDING })
+    let multi = device.createTexture(browser.Object.{ size: [256, 256], format: c.format, sampleCount: 4, usage: usage.RENDER_ATTACHMENT })
+    var rejected = 0
+    for bad in [browser.Object.{ target: wrong }, browser.Object.{ target: format }, browser.Object.{ target: source }, browser.Object.{ target: multi }, browser.Object.{ rowsPerBuffer: 1 }, browser.Object.{ rowsPerBuffer: 0 }, browser.Object.{ rowsPerBuffer: 1.5 }] {
+        let stopped = browser.Try(|unused: browser.Value| {
+            render.capture(world, bad)
+            return false
+        }, |error: browser.Value| true)
+        if stopped {
+            rejected += 1
+        }
+    }
+    expect(rejected == 7 && !r.tracing, "Accepted an invalid capture target or buffer height")
+    scene3d.destroyScene3D(r)
+    wrong.destroy()
+    format.destroy()
+    source.destroy()
+    multi.destroy()
+    target.destroy()
+    s.image.destroy()
+    return browser.Object.{ bands: split.bands, different: different, bytes: a.length, stripe: stripe, rejected: rejected }
+}
+
+// At normal incidence an index of 1.5 reflects 4% per interface.
+// Both interfaces together return 1/13 and transmit 12/13.
+func paneLight(device: browser.Value) {
+    let s = fixture(device)
+    let c = s.config
+    let m = browser.Global().Math
+    c.environment = browser.Object.{  }
+    c.materials[2] = 216
+    c.materials[3] = 0
+    let window = browser.Object.{ mesh: panel(0, -1, 2, 0), ior: 1.5 }
+    let o = browser.Object.{ panes: [window], lights: [], aperture: 0, samples: 256, interval: 256, bounces: 1, sky: [0, 0, 0], denoise: 0, bloom: 0, vignette: 0, grain: 0, sampling: "sobol" }
+    let target = c.meshes[0]
+    target.surface[3] = 0.25
+    let seen = browser.Await(layerLine(s, o))
+    o.panes = []
+    target.surface[3] = 0.25 * 12 / 13
+    o.samples = 1
+    let expected = browser.Await(layerLine(s, o))
+    target.surface[3] = 0.25 / 13
+    let returned = browser.Await(layerLine(s, o))
+    expect(expected[512] > 120 && m.abs(seen[512] - expected[512]) <= 2, "Wrong sheet transmission")
+    // A lamp behind the camera can only appear in reflection.
+    target.rows[12] = 9
+    o.lights = [browser.Object.{ position: [0, 0, 0.25], u: [0.5, 0, 0], v: [0, 0.5, 0], twoSided: true, color: [0.25, 0.25, 0.25] }]
+    o.samples = 256
+    o.panes = [window]
+    o.textured = false
+    let reflected = browser.Await(layerLine(s, o))
+    o.bounces = 0
+    o.samples = 1
+    let cut = browser.Await(layerLine(s, o))
+    expect(returned[512] > 12 && m.abs(reflected[512] - returned[512]) <= 2 && cut[512] == 0, "Wrong sheet reflection")
+    // A colored sheet filters a point light once along the shadow
+    // ray and again on the way back to the camera.
+    target.rows[12] = 0
+    target.surface[3] = 0
+    o.textured = true
+    window.ior = 1
+    window.tint = [0.5, 1, 0.75]
+    let lamp = browser.Object.{ position: [0.5, 0, 0.25], color: [4, 4, 4] }
+    o.lights = [lamp]
+    let light = browser.Await(layerLine(s, o))
+    lamp.color = [1, 4, 2.25]
+    o.panes = []
+    let tinted = browser.Await(layerLine(s, o))
+    lamp.color = [4, 4, 4]
+    // Place an opaque blocker behind the sheet along the shadow ray.
+    let second = browser.Object.{ mesh: panel(0, -1.4, 2, 0), ior: 1 }
+    o.panes = [second, window]
+    let both = browser.Await(layerLine(s, o))
+    c.meshes.push(panel(0.276, -0.75, 0.052, 0))
+    let blocked = browser.Await(layerLine(s, o))
+    for i in 512..515 {
+        expect(tinted[i] > 40 && m.abs(light[i] - tinted[i]) <= 1 && light[i] == both[i], "Wrong glass filtering")
+    }
+    expect(blocked[513] == 0, "Glass hid an opaque shadow caster")
+    let r = open(s)
+    let camera = browser.Object.{ eye: [0, 0, 0], matrix: s.frame, lens: 35, stop: 8, distance: 2 }
+    let world = browser.Object.{ renderer: r, camera: camera, config: c }
+    scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+    var rejected = 0
+    for invalid in [[browser.Object.{  }], [browser.Object.{ mesh: window.mesh, ior: 0.9 }], [browser.Object.{ mesh: window.mesh, ior: 3.1 }], [browser.Object.{ mesh: window.mesh, tint: [0, 1] }], [browser.Object.{ mesh: window.mesh, tint: [0, 1, 1.1] }]] {
+        o.panes = invalid
+        let stopped = browser.TryAsync(|unused: browser.Value| {
+            browser.Await(render.capture(world, o))
+            return false
+        }, |error: browser.Value| true)
+        if browser.Await(stopped) && !r.tracing {
+            rejected += 1
+        }
+    }
+    expect(rejected == 5, "Invalid pane accepted or capture left busy")
+    scene3d.destroyScene3D(r)
+    s.image.destroy()
+    return browser.Object.{ through: [seen[512], expected[512]], mirror: [reflected[512], returned[512], cut[512]], attenuation: [light[512], light[513], light[514]], lamp: [tinted[512], tinted[513], tinted[514]], stack: [both[512], both[513], both[514]], blocked: blocked[513], rejected: rejected }
 }
 
 func tracedSky(s: browser.Value) {
@@ -1383,14 +2355,20 @@ func stripHighlights(device: browser.Value) {
         bar.u = [2.3, 0, 0]
         bar.v = [0, -0.3, 0]
         let long = browser.Await(scan(s, r))
+        s.lights[2] = -1.9
+        let close = browser.Await(scan(s, r))
+        s.lights[2] = -1.15
         bar.u = [0, 2.3, 0]
         bar.v = [0.3, 0, 0]
         let short = browser.Await(scan(s, r))
         expect(long[408] > 210 && short[408] < 20 && env.Math.abs(long[512] - short[512]) <= 1, "Polished highlight lost its orientation")
         if layered {
             expect(env.Math.abs(short[484] - 207) <= 5, "Curved highlight edge lost energy")
+            // Quadrature over the 2.3 by 0.3 strip, 0.1 above the mirror,
+            // gives 76.61 red at both shoulders (x = 57 and 198).
+            expect(env.Math.abs(close[228] - 77) <= 3 && env.Math.abs(close[792] - 77) <= 3, "Close strip lost its highlight shoulders")
         }
-        readings.push([long[408], short[408], short[484]])
+        readings.push([long[408], short[408], short[484], close[228], close[792]])
         scene3d.destroyScene3D(r)
     }
     s.image.destroy()
@@ -2193,6 +3171,193 @@ func mirrorAir(device: browser.Value) {
     return [wall[512], empty[512], wall[513]]
 }
 
+// Count cosine-distributed directions that hit the box. This reference
+// intersects rays with three slabs, independent of the polygon integral.
+func boxHits(m: browser.Value, p: browser.Value, axis: browser.Value, h: browser.Value, count: f64) -> f64 {
+    let length = m.hypot(axis[0], axis[1], axis[2])
+    let x = axis[0] / length
+    let y = axis[1] / length
+    let z = axis[2] / length
+    let d = m.hypot(x, y)
+    let a = if d == 0 {
+        1
+    } else {
+        y / d
+    }
+    let b = if d == 0 {
+        0
+    } else {
+        -x / d
+    }
+    var hits = 0
+    for i in 0..count {
+        let r = (i + 0.5) / count
+        let t = 2.399963229728653 * i
+        let u = m.sqrt(r) * m.cos(t)
+        let v = m.sqrt(r) * m.sin(t)
+        let w = m.sqrt(1 - r)
+        let dx = 1 / (u * a - v * z * b + w * x)
+        let dy = 1 / (u * b + v * z * a + w * y)
+        let dz = 1 / (v * (x * b - y * a) + w * z)
+        let x0 = (-h[0] - p[0]) * dx
+        let x1 = (h[0] - p[0]) * dx
+        let y0 = (-h[1] - p[1]) * dy
+        let y1 = (h[1] - p[1]) * dy
+        let z0 = (-h[2] - p[2]) * dz
+        let z1 = (h[2] - p[2]) * dz
+        let begin = m.max(0, m.min(x0, x1), m.min(y0, y1), m.min(z0, z1))
+        let end = m.min(m.max(x0, x1), m.max(y0, y1), m.max(z0, z1))
+        if begin < end {
+            hits += 1
+        }
+    }
+    return hits / count
+}
+
+func evaluateBoxes(d: browser.Value, probes: browser.Value) {
+    let env = browser.Global()
+    let u = env.GPUBufferUsage
+    var code = scene3d.occlusionShader()
+    code += "struct Sample \x7b p:vec4f, n:vec4f, h:vec4f }\n"
+    code += "@group(0) @binding(0) var<storage,read_write> result:array<f32>;\n"
+    code += "@group(0) @binding(1) var<storage,read> data:array<Sample>;\n"
+    code += "@compute @workgroup_size(64) fn test(@builtin(global_invocation_id) id:vec3u) \x7b\n"
+    code += "    if id.x>=arrayLength(&result) \x7b return; }\n"
+    code += "    let s = data[id.x];\n"
+    code += "    result[id.x] = boxOcclusion(s.p.xyz,s.n.xyz,s.h.xyz);\n"
+    code += "}\n"
+    let shader = d.createShaderModule(browser.Object.{ code: code })
+    let pipeline = d.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: shader, entryPoint: "test" } })
+    let bytes = probes.length * 4
+    let data = browser.New(env.Float32Array, 12 * probes.length)
+    for i in 0..probes.length {
+        for j in 0..3 {
+            data.set(probes[i][j], 12 * i + 4 * j)
+        }
+    }
+    let src = d.createBuffer(browser.Object.{ size: data.byteLength, usage: u.STORAGE + u.COPY_DST })
+    d.queue.writeBuffer(src, 0, data)
+    let gpu = d.createBuffer(browser.Object.{ size: bytes, usage: u.STORAGE + u.COPY_SRC })
+    let cpu = d.createBuffer(browser.Object.{ size: bytes, usage: u.MAP_READ + u.COPY_DST })
+    let slots = [browser.Object.{ binding: 0, resource: browser.Object.{ buffer: gpu } }, browser.Object.{ binding: 1, resource: browser.Object.{ buffer: src } }]
+    let group = d.createBindGroup(browser.Object.{ layout: pipeline.getBindGroupLayout(0), entries: slots })
+    let encoder = d.createCommandEncoder()
+    let pass = encoder.beginComputePass()
+    pass.setPipeline(pipeline)
+    pass.setBindGroup(0, group)
+    pass.dispatchWorkgroups(env.Math.ceil(probes.length / 64))
+    pass.end()
+    encoder.copyBufferToBuffer(gpu, 0, cpu, 0, bytes)
+    d.queue.submit([encoder.finish()])
+    browser.Await(cpu.mapAsync(env.GPUMapMode.READ))
+    let result = browser.New(env.Float32Array, cpu.getMappedRange()).slice()
+    cpu.unmap()
+    cpu.destroy()
+    gpu.destroy()
+    src.destroy()
+    return result
+}
+
+func boxChecks(d: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    let h = [1, 1, 1]
+    let straight = 4 / m.PI * m.atan(1 / m.SQRT2) / m.SQRT2
+    let probes = [[[0, 2, 0], [0, -1, 0], h, straight], [[0, -2, 0], [0, 1, 0], h, straight], [[0, 0, -0.000002], [0, 0, 4], [0.000001, 0.000001, 0.000001], straight], [[2000000, 0, 0], [-2, 0, 0], [1000000, 1000000, 1000000], straight], [[0, 2, 0], [0, 1, 0], h, 0], [[0, 0, 0], [0, 1, 0], h, 1], [[1, 0, 0], [0, 0, 1], h, 0.5], [[1, 1, 0], [0, 0, 1], h, 0.25], [[1, 1, 1], [0, 0, -1], h, 0.25], [[1, -1, 1], [1, 0, 0], h, 0], [[2, 0, 0], [-1, 0, 0], [0, 1, 1], 0], [[0, 0, 0], [0, 0, 0], h, 0]]
+    let count = probes.length
+    for i in 0..24 {
+        let p = [1.011 * m.sin(0.831 * i), 0.562 * m.cos(0.219 * i), 0.438 * m.sin(0.723 * i)]
+        let n = [-0.91 * p[0] + m.cos(0.73 * i), -p[1] + m.sin(1.59 * i), -p[2] + m.sin(1.113 * i)]
+        let size = [0.451, 0.176, 0.304]
+        probes.push([p, n, size, boxHits(m, p, n, size, 32768)])
+    }
+    let actual = browser.Await(evaluateBoxes(d, probes))
+    var peak = 0
+    for index in 0..actual.length {
+        let diff = m.abs(actual[index] - probes[index][3])
+        if index < count {
+            expect(diff < 0.00005, "Incorrect box solid angle at " + index)
+        } else {
+            peak = m.max(peak, diff)
+        }
+    }
+    expect(peak < 0.001, "Box occlusion differs from ray count")
+    return browser.Object.{ square: actual[0], worst: peak }
+}
+
+// A disk one radius across, half a radius above the receiver, covers
+// R²/(R²+h²) = 4/5 of a cosine hemisphere. Cutting the disk along X
+// should halve the occlusion and bend the result away from the rim.
+func skyDisk(scale: f64, half: bool) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let v = [0, 0, 0.5 * scale, 0, 0, 1, 0, 0]
+    let idx = []
+    let count = if half {
+        64
+    } else {
+        128
+    }
+    for i in 0..count + 1 {
+        let a = (i - 32) * m.PI / 64
+        v.push(scale * m.cos(a), scale * m.sin(a), 0.5 * scale, 0, 0, 1, 0, 0)
+        if i > 0 {
+            idx.push(0, i, i + 1)
+        }
+    }
+    return browser.Object.{ vertices: browser.New(env.Float32Array, v), indices: browser.New(env.Uint32Array, idx) }
+}
+
+func skyBake(device: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let pts = browser.New(env.Float32Array, [0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0])
+    let o = browser.Object.{ radius: 2, bias: 0.00002, samples: 1024, points: pts }
+    let mesh = skyDisk(1, false)
+    let data = browser.Await(render.bakeVisibility(device, mesh, o))
+    expect(data.length == 12 && m.abs(data[3] - 0.2) < 0.003 && data[2] > 0.999 && data[7] == 1 && data[6] < -0.999, "Disk visibility or back face")
+    for i in 0..4 {
+        expect(data[i] == data[8 + i], "Visibility changed across a UV seam")
+    }
+    let edge = browser.Await(render.bakeVisibility(device, skyDisk(1, true), o))
+    expect(m.abs(edge[3] - 0.6) < 0.003 && edge[0] < -0.3 && m.abs(edge[1]) < 0.01 && edge[2] > 0.8, "One-sided occluder")
+    let tiny = browser.Await(render.bakeVisibility(device, skyDisk(0.0001, false), browser.Object.{ radius: 0.0002, bias: 0.000000002, samples: 1024, points: pts }))
+    expect(m.abs(tiny[3] - data[3]) < 0.002, "Visibility changed with model units")
+    let short = browser.Await(render.bakeVisibility(device, mesh, browser.Object.{ radius: 0.25, points: pts }))
+    expect(short[3] == 1, "Occlusion beyond radius")
+    let flat = panel(0, 0, 1, 0)
+    let self = browser.Await(render.bakeVisibility(device, flat, browser.Object.{ radius: 1 }))
+    expect(self.length == 16 && self[3] == 1 && self[15] == 1, "Open surface shadowed itself")
+    // One more probe than a full batch. Only the last point can see
+    // over the plane. The others use the fully enclosed normal fallback.
+    let many = browser.New(env.Float32Array, 16385 * 8)
+    for i in 0..16385 {
+        many[i * 8 + 2] = -0.01
+        many[i * 8 + 5] = if i == 16384 {
+            -1
+        } else {
+            1
+        }
+    }
+    let full = browser.Await(render.bakeVisibility(device, flat, browser.Object.{ radius: 0.5, samples: 5, points: many }))
+    expect(full[2] == 1 && full[3] == 0 && full[65535] == 0 && full[65539] == 1, "Visibility batch boundary")
+    let bad = [browser.Object.{ radius: 0.000000001 }, browser.Object.{ radius: 0 }, browser.Object.{ radius: env.Infinity }, browser.Object.{ radius: 1, bias: 2 }, browser.Object.{ radius: 1, samples: 1.5 }, browser.Object.{ radius: 1, samples: 1025 }, browser.Object.{ radius: 1, points: browser.New(env.Float32Array, 8) }, browser.Object.{ radius: 1, points: pts.subarray(0, 7) }]
+    for invalid in bad {
+        let failed = browser.Await(browser.TryAsync(|unused: browser.Value| {
+            browser.Await(render.bakeVisibility(device, mesh, invalid))
+            return false
+        }, |error: browser.Value| true))
+        expect(failed, "Invalid visibility request accepted")
+    }
+    mesh.indices[0] = mesh.vertices.length / 8
+    let invalidIndex = browser.Await(browser.TryAsync(|unused: browser.Value| {
+        browser.Await(render.bakeVisibility(device, mesh, o))
+        return false
+    }, |error: browser.Value| true))
+    expect(invalidIndex && pts[5] == 2 && pts[2] == 0, "Triangle range or receiver mutation")
+    return browser.Object.{ disk: data[3], rim: edge[3], bent: edge[0], rejected: bad.length + 1 }
+}
+
 func run() {
     let env = browser.Global()
     let adapter = browser.Await(env.navigator.gpu.requestAdapter())
@@ -2200,6 +3365,8 @@ func run() {
     let s = fixture(device)
     device.pushErrorScope("validation")
     let report = browser.Object.{ rejected: validInput(s) }
+    report.movingBox = browser.Await(boxChecks(device))
+    report.skyBake = browser.Await(skyBake(device))
     report.mirrorAir = browser.Await(mirrorAir(device))
     report.height = browser.Await(heightSamples(device))
     report.overlay = browser.Await(overlays(device))
@@ -2210,6 +3377,10 @@ func run() {
     report.grainBake = grainChecks()
     report.relief = reliefChecks()
     report.grainLight = browser.Await(grainLight(device))
+    report.reliefFilter = browser.Await(reliefFilter(device))
+    report.decal = browser.Await(decalLight(device))
+    report.decalViews = browser.Await(decalViews(device))
+    report.instanceAtlas = browser.Await(atlasViews(device))
     report.detail = browser.Await(surfaceDetail(device))
     report.sharedDetail = browser.Await(sharedDetail(device))
     report.pool = browser.Await(poolSamples(device))
@@ -2228,6 +3399,13 @@ func run() {
     report.furnace = browser.Await(furnace(s))
     report.lobes = browser.Await(lobe(s))
     report.background = browser.Await(backdrop(s))
+    report.guided = browser.Await(guidedLight(device))
+    report.paneLight = browser.Await(paneLight(device))
+    report.mixedTiles = browser.Await(mixedTiles(device))
+    report.stillBands = browser.Await(stillBands(device))
+    report.strata = browser.Await(strata(device))
+    report.tracedFinish = browser.Await(tracedFinish(device))
+    report.traceLayers = browser.Await(traceLayers(device))
     report.still = browser.Await(tracedSky(s))
     report.probe = browser.Await(probe(s))
     report.penumbra = browser.Await(shadow(s))

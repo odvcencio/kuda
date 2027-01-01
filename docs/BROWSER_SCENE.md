@@ -145,7 +145,104 @@ Supply a square linear RGBA8 array matching `textureSide`. Each channel is neutr
 
 `detail.repeat` counts repeats along each axis of the base texture. It defaults to `[8, 8]` and each value can range from 0.001 to 65536. Set `strength` from 0 to 1, with 1 as the default. Materials using the same detail array share one texture layer.
 
-With `std.scene3d`, place the detail map in a separate layer of `config.materials` and set `config.details` to an array of entries like `browser.Object.{ layer: 0, source: 1, repeat: [6, 3], strength: 0.85 }`. Each base layer can have one detail source. The live camera samples detail on visible surfaces. Mirrors, reflection probes and traced stills use the base maps.
+With `std.scene3d`, place the detail map in a separate layer of `config.materials` and set `config.details` to an array of entries like `browser.Object.{ layer: 0, source: 1, repeat: [6, 3], strength: 0.85 }`. Each base layer can have one detail source. The live camera and textured stills sample the detail map. Planar mirrors and reflection probes use the base maps.
+
+## Paint a decal on a material
+
+Give a metal case a painted band without changing the mesh or increasing the resolution of every texture. This example adds a matte diagonal stripe over the finish. The stripe follows the mesh UVs.
+
+```kuda
+let env = browser.Global()
+let side = 1024
+let ink = browser.New(env.Uint8Array, 4 * side * side)
+for y in 0..side {
+    for x in 0..side {
+        if (x + y) % side < 144 {
+            ink.set([245, 164, 47, 255], 4 * (y * side + x))
+        }
+    }
+}
+let stripe = browser.Object.{ pixels: ink, roughness: 0.72, metallic: 0 }
+scene.box(world, [0, 0.5, 0], 1, browser.Object.{ color: "#354552", metallic: 1, decal: stripe })
+```
+
+Supply straight-alpha sRGB RGBA8 pixels in a square `Uint8Array` or `Uint8ClampedArray`. Alpha controls ink coverage. At full coverage the ink keeps its own color, even on a tinted object. Transparent pixels reveal the original material. The renderer premultiplies in linear light before filtering, so colors hidden in transparent texels stay hidden at a distance.
+
+Set `strength` from 0 to 1 and `repeat` to two scale factors between 0.001 and 65536. They default to 1 and `[1, 1]`. Each optional `roughness` or `metallic` value ranges from 0 to 1 and replaces the corresponding base property under the ink. Omit a value to inherit it. Grain and normal detail remain visible through the paint.
+
+For `std.scene3d`, use `config.decals = [browser.Object.{ layer: 0, pixels: ink, roughness: 0.72, metallic: 0 }]`. Use at most one decal per base layer. Provide `config.materials` when setting either finish property. Decals can have different side lengths, independent of the base and grain maps. Mipmaps account for the full texel area even when a level has an odd side length. Reusing the same typed array shares one texture slice.
+
+Give a close-up object a larger tile without enlarging every texture. Here two badges share one 128 × 128 image. A sign uses its own 1024 × 1024 image.
+
+```kd
+config.decals = [
+    browser.Object.{ layer: 0, pixels: badge },
+    browser.Object.{ layer: 1, pixels: sign },
+    browser.Object.{ layer: 2, pixels: badge },
+]
+```
+
+This example uses two texture bindings and two image slices. Each distinct side length among active decals costs one sampled texture binding. Grain maps count separately by size. Setting `strength` to 0 skips the allocation. Other features like shadows and reflections share the device’s `maxSampledTexturesPerShaderStage` limit. If you reach it, group images into fewer sizes or [pack several labels](#give-each-instance-its-own-label).
+
+Paint appears in the main view, planar reflections, local reflection probes and textured stills. In a traced still, it also colors emission from the painted surface and reflections seen after a bounce.
+
+## Give each instance its own label
+
+Two panels can share a mesh and a single texture layer while showing different artwork. In `std.scene3d`, give the mesh one UV rectangle for each 80-byte instance row. For a 512 × 512 atlas with two labels side by side, leave eight pixels of padding along each edge.
+
+```kd
+// Two instance rows, one set of vertices with UVs from 0 to 1.
+panels.surface = [0, 1, 1, 0]
+panels.uvRects = browser.New(browser.Global().Float32Array, [
+      8/512, 8/512, 240/512, 496/512,
+    264/512, 8/512, 240/512, 496/512,
+])
+```
+
+Each rectangle is `[u, v, width, height]` in normalized texture coordinates. Use a positive size and keep the rectangle inside the unit square. Fill the padding with the nearest edge color to reduce bleeding at smaller mip levels. The sampler wraps the whole atlas, so keep the mesh UVs in range and use unit tiling for one copy of each label.
+
+The rectangle applies to the base, material, grain and decal maps. It stays with the original row through culling, detail changes, reflections and `std.render.pack`. The packer preserves the UVs for maps the tracer supports. `scene3d.instanceUV(panels, index)` returns the offset and scale after applying the two surface tiling factors to the size. Omit `uvRects` for the full texture. Only scenes that supply rectangles allocate the extra GPU buffer, at eight bytes per instance.
+
+## Paint a curved mesh from several views
+
+A label on the front of a curved case can overlap a drawing on the side. Bake them into one tile before creating the scene. Each surface sample takes ink from the visible drawing that faces it most directly. Turning the camera does not switch drawings or double the lettering.
+
+```kd
+// A case centred on the origin, 40 cm wide, 20 cm high and 30 cm deep.
+let front = browser.Object.{
+    center: [0, 0, 0], right: [0.4, 0, 0], up: [0, 0.2, 0],
+    width: 800, height: 400, pixels: frontInk,
+}
+let side = browser.Object.{
+    center: [0, 0, 0], right: [0, 0, -0.3], up: [0, 0.2, 0],
+    width: 600, height: 400, pixels: sideInk,
+}
+let paint = openpbr.bakeDecal(mesh, 1024, [front, side])
+config.decals = [browser.Object.{ layer: 0, pixels: paint }]
+```
+
+Import `std.openpbr`. Pass a Scene3D mesh with a `Float32Array` of eight values per vertex (position XYZ, normal XYZ, UV) and triangle indices in a `Uint16Array` or `Uint32Array`. Give each painted surface its own area of the unit UV tile. Repeated or overlapping UVs cannot hold distinct marks. A face with no UV area can still block a projection.
+
+Each source image is straight-alpha sRGB RGBA8 with its first row at the top. Use `Uint8Array` or `Uint8ClampedArray`. Give `center`, `right` and `up` in the same space as the vertices. The two perpendicular vectors span the full image. Their cross product points toward the viewer. The projection has no perspective. Apply any nonuniform scale to the geometry and its inverse transpose to the normals before baking to match the finished shape.
+
+The baker tests four positions per texel against the mesh. Interpolated vertex normals choose the best visible view. The first view wins ties, even where its pixels are transparent. Keep unpainted margins around marks so they survive mip filtering. The result is a square `Uint8ClampedArray` of straight-alpha sRGB pixels. The side can be 1 to 16384. Bake once and reuse the result across instances.
+
+### Give a drawing relief
+
+For a raised label, pair the color with a surface map of the same size. This example uses a separate RGBA8 image for the front of the case. Its RGB strokes set the brush direction. Its alpha values set height, with 255 one source pixel above 0.
+
+```kd
+front.surface = openpbr.bakeGrain(frontProfile, front.width, browser.Object.{
+    height: front.height, relief: 1,
+})
+let labels = openpbr.bakeDecalLayers(mesh, 1024, [front, side], null)
+config.decals = [browser.Object.{ layer: 0, pixels: labels.pixels }]
+config.grains = [browser.Object.{ layer: 0, surface: labels.surface, filterRelief: true }]
+```
+
+`bakeDecalLayers` picks the same drawing for color and surface at each sample. Only the color image's alpha controls coverage. For a brushed background, pass its square grain tile in place of `null`. The baker copies it and keeps the surface wherever the chosen drawing is transparent or has no surface map. A null background starts flat.
+
+Use the [grain format](#turn-a-highlight-with-the-grain) for each source surface. Positive X points right and positive Y points down. The baker rotates the strokes and transforms the slope into the mesh's UV chart, including stretched and mirrored faces. For a rectangular source, set `height` in the `bakeGrain` options and pass the width as the second argument. Keep the pixels square in physical space when deriving height from alpha. The finished tiles for Scene3D are always square.
 
 ## Turn a highlight with the grain
 
@@ -162,11 +259,22 @@ The baker estimates the direction of fine ridges from local changes in RGB. A ne
 
 For a raised stamp, put its height mask in alpha and pass `browser.Object.{ relief: 0.5 }` as the last argument. White stands half a texel above black. A negative height engraves the mark. Without `relief`, the baker ignores alpha. Relief changes the shading normal and leaves the silhouette and shadow mesh in place.
 
-The grain tiles in a scene share one square size, independent of `textureSide`. Reuse a tile object to share GPU memory. Each repeat defaults to 1 and can range from 0.001 to 65536. Strength scales the direction and relief from 0 to 1. It defaults to 1. Zero disables the map and restores the base material.
+Grain tiles must be square. Their side lengths can differ from each other and from `textureSide`. Reuse a tile object to share GPU memory. Each repeat defaults to 1 and can range from 0.001 to 65536. Strength scales the direction and relief from 0 to 1. It defaults to 1. Zero disables the map and restores the base material.
+
+To keep a highlight broad when the camera can no longer resolve individual ridges, enable `filterRelief` on the grain map.
+
+```kuda
+let stamp = openpbr.bakeGrain(pixels, 1024, browser.Object.{ relief: 0.5 })
+let raised = browser.Object.{ surface: stamp, repeat: [4, 4], filterRelief: true }
+```
+
+Each mip level records how much the normals vary. Both ordinary and OpenPBR materials use this variation to approximate the reflection from many fine ridges with one wider highlight. The brush direction still comes from the red and green channels.
+
+The filter defaults to off. It uses one extra RGBA8 texture slice per distinct filtered tile and one extra texture read on surfaces that use it. Materials can share the slice at different strengths. The renderer skips this work for one-texel tiles, zero strength or disabled mipmaps.
 
 To author a tile directly, encode the local ridge angle θ from +U toward +V. Store `128 + 127 × confidence × (cos(2θ), sin(2θ))` in red and green. The doubled angle lets opposite ends of one ridge agree when filtered. Blue and alpha hold `128 + 127 × (normal.x, normal.y)` along +U and +V. Round each channel to a byte. Keep the tile linear.
 
-For `std.scene3d`, pass one entry per mapped layer in `config.grains`, such as `browser.Object.{ layer: 0, surface: tile }`. Supply `config.materials` for relief and `config.openPBR` for directional highlights. The live camera and shutter sample the tiles. Mirror and probe captures and traced stills use the base maps.
+For `std.scene3d`, pass one entry per mapped layer in `config.grains`, such as `browser.Object.{ layer: 0, surface: tile }`. Supply `config.materials` for relief and `config.openPBR` for directional highlights. The live camera, shutter and textured stills follow the same brush direction and relief. Planar mirrors and local probes use the base maps.
 
 ## Bake relief from triangles
 
@@ -335,6 +443,8 @@ The arguments after `world` give the center, two full edge vectors in world spac
 
 Add up to 16 area lights before `scene.show`. They share the scene's 256 light slots. The live renderer fades the contribution to zero at the specified distance from the center. Give a long strip enough range to reach the surface below both ends. Moving a light closer or making it larger increases the energy on that surface.
 
+To pick out a rounded edge on polished metal, place a long strip close to the surface. Rotate the strip until the reflection wraps around the edge. The light itself can stay outside the camera frame.
+
 The live renderer integrates the visible part of the light above the surface's horizon and approximates glossy reflections, including brushed metal and clear coat. Haze and reflection probes use the projected area at the light's center. Live area lights cast no shadows and need a separate mesh if you want the fixture in view. A traced still uses the submitted edges and radiance, tests for blockers and shows the emitter itself. As with explicit area lights in `render.capture`, the trace has no range cutoff.
 
 For `scene3d.createScene3D`, supply material maps and set `areaLights` to an array of objects such as `browser.Object.{ index: 2, u: [2.4, 0, 0], v: [0, 0, 0.18] }`. Each index selects a distinct light row and cannot also select a spotlight. The row supplies the center, range and color. The radius is ignored. Omit the row from the submitted lights to disable the panel.
@@ -442,6 +552,29 @@ Use a pipeline with one color target in `r.colorFormat`, depth format `depth24pl
 
 The option defaults to false. Enabling it puts the hook in a pass with read-only depth. With temporal filtering on, the hook reuses the existing overlay pass. The renderer keeps the same depth texture and color target in either case. Rebuild the bind group if you recreate the renderer.
 
+## Ground a moving part with a contact shadow
+
+If a boot lifts at the heel, use the boot's current pose to shade the floor. Add `scene3d.occlusionShader()` to your own WGSL source once. It provides `boxOcclusion(point, normal, halfSize)` with no texture or buffer bindings. It works in fragment and compute shaders.
+
+```kuda
+let code = scene3d.occlusionShader() + floorShader
+let module = device.createShaderModule(browser.Object.{ code: code })
+```
+
+In `floorShader`, express the shaded point and surface normal in the box's local axes. Here `axes` is an orthonormal rotation from the box to the world. Keep the half dimensions in the same units as the point, including any object scale.
+
+```wgsl
+let local = transpose(axes);
+let p = local * (worldPosition - center);
+let n = local * worldNormal;
+let blocked = boxOcclusion(p, n, vec3f(0.10, 0.07, 0.15));
+let fill = ambient * (1.0 - blocked);
+```
+
+The result is the fraction of cosine-weighted ambient light that the box blocks, between 0 and 1. Faces crossing the horizon contribute only their visible portions. A receiver inside the box is fully occluded. A zero normal or a nonpositive half size returns zero.
+
+For a crowd, draw a small floor patch around each foot in `afterOpaque` and fade the shadow at the patch edge. Overlapping boxes can block the same directions, so adding their fractions can make the ground too dark. Use [mesh visibility](#bake-ambient-visibility-on-a-rigid-assembly) for rigid geometry that can share one bake.
+
 ## Smooth edges when the camera stops
 
 Try the [studio camera](../examples/browser_studio/main.kd). Drag to rotate it, then release. Watch the edge of the lens and the thin markings around it.
@@ -474,10 +607,88 @@ Choose 2 to 256 samples. The first exposure reserves 12 bytes per pixel for thre
 
 With `std.scene3d`, call `scene3d.exposeScene3D(renderer, samples, drawSample)` on an idle HDR renderer. The callback receives a zero-based index. Submit exactly one `scene3d.renderScene3D` call from each callback before it returns.
 
+## Bake ambient visibility on a rigid assembly
+
+Use `std.render` to shade tight spaces around bolts and overlapping panels. Trace once while loading the mesh. Keep moving parts out of the fixed assembly so they leave no shadow behind.
+
+```kuda
+let options = browser.Object.{ radius: 0.12, samples: 128 }
+let sky = browser.Await(render.bakeVisibility(device, housing, options))
+let bent = sky.subarray(4 * vertex, 4 * vertex + 3)
+let visibility = sky[4 * vertex + 3]
+```
+
+Pass a WebGPU device and a mesh with `vertices` and `indices`. Each vertex holds position XYZ, normal XYZ and UV in a `Float32Array`. Indices are 16-bit or 32-bit unsigned triangle triples. To shade a lighter mesh from a detailed one, set `options.points` to the lighter mesh's vertex array. Both arrays must share a coordinate system. The bake uses raw positions, ignores instance transforms and treats both sides of every triangle as opaque.
+
+Each output record in the returned `Float32Array` contains a unit vector pointing toward open space and the visible fraction of the cosine-weighted hemisphere, from 0 to 1. A fully enclosed point keeps its surface normal. A custom shader can sample the sky along the bent normal and multiply the incoming ambient light by visibility. The bake leaves the mesh and its materials unchanged.
+
+Set `radius` in mesh units. Rays stop at that distance. The default `bias` moves each origin outward along its normal by 0.001 times the radius to avoid self-shadowing. Choose a smaller bias when nearby layers are closer than this distance. Use a radius between 10⁻⁹ and 10⁹ and a bias between one millionth and one tenth of the radius. For numerical stability, keep each coordinate within 31,250,000 radii of the first mesh vertex. Use 1 to 1,024 samples per point, with 64 by default. The browser accepts up to 524,288 triangles and 1,048,576 vertices or sample points per call.
+
 ## Trace a still
 
 Import `std.render` in the same browser module. After the first draw, call `render.capture(world, browser.Object.{ samples: 64, bounces: 3 })` to trace the current pose into the canvas. Wait for the returned promise before starting another capture or destroying the scene. Pause animation and camera input during capture so live frames do not overwrite the still. For a [dynamic mesh](WEB_AND_GFX3D.md#draw-opaque-scene3d-meshes-with-gpu-culling), the tracer reads the vertices, pose and lights from the same GPU snapshot. This leaves the original mesh data untouched.
 
 The renderer takes 32 samples and allows two bounces by default. It copies the point lights and approximates the studio sun with a distant square light. Pass `lights` to replace both with your own point or area lights. It uses the camera's focus distance and aperture. Set `aperture: 0` for a pinhole. More samples reduce noise and take longer.
+
+For a still with fine edges or shallow focus, try a scrambled Sobol sequence. It spreads samples across each pixel, the lens and the lights. Powers of two give the most even coverage. A fixed `seed` repeats the sequence.
+
+```kd
+let still = browser.Object.{ samples: 64, bounces: 2, sampling: "sobol", seed: 42 }
+browser.Await(render.capture(world, still))
+```
+
+The default `sampling: "independent"` keeps the original random sequence. Both modes accept 1 to 4096 samples. With one sample the primary ray starts at the pixel center in either mode. A multi-sample Sobol exposure jitters the first ray too.
+
+For a noisy still, try `denoiser: "guided"`. This display filter uses the depth, normal, color and finish of the first hit to smooth light across a surface. It estimates noise from successive samples. It relaxes the surface test where the lens blurs the image. The filter never writes back into the accumulated light.
+
+```kd
+let portrait = browser.Object.{ samples: 64, sampling: "sobol", denoiser: "guided", denoise: 0.05 }
+browser.Await(render.capture(world, portrait))
+```
+
+The default `denoiser: "range"` compares colors alone. Both accept `denoise` from 0 to 1, with 0.05 by default. Set it to 0 for an unfiltered exposure. The guided filter needs eight additional GPU bytes per pixel. One-sample captures use the range filter. A guide records one lens sample, so thin silhouettes and reflections can still blur. Use more samples or reduce `denoise` to retain more detail.
+
+### Capture above the live resolution
+
+Pass a single-sample 2D texture with the same aspect ratio and pixel format as the live frame. The camera keeps its framing and the live canvas stays at its original size. You own the target. Keep it alive until capture completes.
+
+```kd
+let flags = browser.Global().GPUTextureUsage
+let plate = device.createTexture(browser.Object.{
+    size: [7680, 4320],
+    format: world.renderer.format,
+    usage: flags.RENDER_ATTACHMENT + flags.COPY_SRC,
+})
+let still = browser.Object.{ target: plate, samples: 64, sampling: "sobol", interval: 64 }
+let info = browser.Await(render.capture(world, still))
+```
+
+This example assumes a 16:9 frame. Check the device texture and memory limits before choosing 8K. The exposure uses 16 bytes per pixel for the light buffer, about 506 MiB at this size. The output texture, scene and optional guides need additional memory.
+
+The renderer splits a large light buffer into horizontal bands to fit the per-binding and per-buffer limits. You can set `rowsPerBuffer` to cap the rows in a single buffer. The total memory stays the same. All bands must fit the display shader's storage binding limit. The result reports `width`, `height` and `bands`. Samples and filter taps use full-image coordinates across boundaries.
+
+### Materials in traced stills
+
+By default the tracer borrows the scene's textures for the duration of the exposure. Each hit keeps its instance UV rectangle, decal pigment and finish, fine detail and grain relief. The tracer projects a camera pixel onto the triangle to filter the extra maps. For later bounces it estimates the footprint with a wider cone.
+
+If the scene supplies `openPBR`, the tracer uses the same opaque material layers as the live view at every bounce. For example, a brushed metal panel keeps the direction of its highlights in a mirror. The tracer samples the base and coat separately from the light sources. For a smoother reflection, increase `samples`.
+
+Set `textured: false` to trace the packed materials alone. This omits OpenPBR layers, texture maps, smooth vertex normals and the lens shift correction. Use a centered lens in this mode.
+
+### Add a thin glass cover to a still
+
+Use `panes` for clear windows or protective covers drawn in a separate transparent pass. Supply one surface per sheet. Leave it out of the opaque meshes.
+
+```kd
+let glass = browser.Object.{ mesh: cover, ior: 1.5, tint: [0.96, 0.99, 1] }
+let still = browser.Object.{ panes: [glass], samples: 128, bounces: 2, sampling: "sobol" }
+browser.Await(render.capture(world, still))
+```
+
+Each pane's `mesh` uses the usual indexed vertices, instance rows and optional joints. The geometry follows the captured pose. The same `choose` callback and triangle limit apply. Color comes from the pane, so you can omit the mesh's material layer. The textured path uses smooth vertex normals. The packed path uses triangle normals.
+
+The index of refraction `ior` ranges from 1 to 3 and defaults to 1.5. The two faces of an ideal sheet determine how much light reflects. A reflection consumes a bounce. Transmitted rays continue straight through and pick up the linear RGB `tint` once per crossing. Tint channels range from 0 to 1 and default to white. Direct light through the pane picks up the same transmission, including tint. After 16 transmissions, another sheet blocks the path.
+
+Use this model when the two faces are close together and locally parallel. It omits the lateral shift through a thick slab and the focusing effect of a solid lens.
 
 For explicit buffer ownership, per-instance rows or custom frame scheduling, use [the lower-level renderer](WEB_AND_GFX3D.md#draw-opaque-scene3d-meshes-with-gpu-culling) through `import std.scene3d`.

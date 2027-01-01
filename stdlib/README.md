@@ -1,6 +1,6 @@
 # The standard library
 
-This folder holds the 58 embedded `std.*` modules. The compiler has them inside, so a program needs no files from here: write `import std.text` and call `text.Find`. The [`x/`](../x) directory is reserved strictly for experimental incubator modules (graduated packages such as `web`, `media`, `mdpp`, `scene3d`, `textlayout`, `font`, and `turboquant` now live under `std.*`). Browser target builds (`--target=browser`) also supply `x.browser` and browser-specific implementations of `std.scene`, `std.water`, `std.camera`, `std.render`, and `std.scene3d` from `stdlib/browser/`.
+This folder holds embedded `std.*` modules, with **59 `std.*` modules** registered in `kudac/standalone/native.libs` (including `std.evdev`, whose source lives at `kudac/standalone/runtime/pointer/pointer.kd`), plus compiler-linked `std.text`, `std.sort`, and `std.crypto`. The compiler has them inside, so a program needs no files from here: write `import std.text` and call `text.Find`. The [`x/`](../x) directory is reserved strictly for experimental incubator modules (graduated packages such as `web`, `media`, `mdpp`, `scene3d`, `textlayout`, `font`, and `turboquant` now live under `std.*`). Browser target builds (`--target=browser`) also supply `x.browser` and browser-specific implementations of `std.scene`, `std.water`, `std.camera`, `std.render`, and `std.scene3d` from `stdlib/browser/`.
 
 To look something up:
 
@@ -82,6 +82,7 @@ To look something up:
 | --- | --- |
 | `std.cell` | Sealed Linux worker supervisor (`VerifySeal`, `Spawn`, `Probe`), `memfd` shared memory, length-prefixed IPC framing, and pinned macOS arm64 (`sandbox-exec`) / Windows amd64 (AppContainer + job object) workers (`SpawnPinned`) |
 | `std.window` | Thin cross-platform native window surface (`Open`, `Present`, `Poll`, `SetTitle`, `Close`) backed by pure-Kuda static X11, Win32 GDI, Linux Vulkan XCB / `--direct-display` (`VK_KHR_display` or headless), and Windows `window.overlay` |
+| `std.evdev` | Pure zero-capability Linux `input_event` mouse packet decoder (`ConsoleMouse`, `MousePacket`) for direct-display console input and virtual mouse replay (lives in `kudac/standalone/runtime/pointer/pointer.kd`) |
 | `std.gpu` | Backend-independent coarse `/gpu` frame-graph packets (`KFG4`), layout/alignment helpers, fixed-capacity resource lease tracker, N-slot round-robin frame bump ring, domain-separated LRU cache, and deterministic in-memory GPU host simulator |
 | `std.color` | CIE 1931 2-degree colorimetry, chromaticity-derived color-space matrices, hero-wavelength spectral transport, Abbe-Cauchy dispersion, smooth sigmoid RGB-to-spectrum upsampling, and ACES 2.0-style JMh/Hellwig Output Transform reference with 3D LUT baking |
 | `std.imageqa` | Perceptual rendering QA metrics: exact CIEDE2000, 11×11 Gaussian SSIM, high-pass luminance contrast ratio, worst-tile localization, luma percentile stats, and combined pass/fail reporting |

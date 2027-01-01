@@ -404,7 +404,7 @@ tests=2 passed=1 failed=1
 
 - A test passes only if it runs to its end. A failed `assert`, an index out of range, a crash, an error that leaves the test, and any call of `os.exit` are failures.
 - Each test runs in its own process, with fresh package variables. A failure does not stop the later tests.
-- There is no time limit. A test that never ends stops the run.
+- There is no per-test time limit when running one target. A test that never ends stops the run. Discovery and `--json` mode apply a 300-second timeout per package.
 - A test needs no `uses` list. It can call any function of its package and of the packages it imports.
 - `verify.invariant(condition, "message")` works like `assert` inside a test.
 - `kuda test` prints a note when it skips `verify` blocks or `func test_name()` functions. It ignores `@skip`, and it does not build `expect`, suites, tables, properties or benchmarks.
@@ -417,6 +417,18 @@ To test a package, pass its folder. The command then also reads the `*_test.kd` 
 
 `kuda test --list calc.kd` prints the tests of one file and runs nothing. `kuda test --emit-harness calc.kd` prints the source of a program that runs them.
 
+### Run each test in a Linux cell
+
+```sh
+./bin/kuda test --cell --require-tests calc.kd
+```
+
+The `calc.kd` example above contains one failing assertion, so this command exits with status 1.
+
+The compiler builds and seals the test program on the host. Each test runs in a fresh `cell-run` sandbox with a private filesystem containing the test executable, no project-directory grants, no network, no inherited environment, and no inherited standard input. The application’s `main` grants do not apply. Use this for self-contained tests such as parsers and interpreters. Tests that need host resources or dynamically linked graphics libraries require a different setup.
+
+The sandbox requires user namespaces and Landlock ABI 3 (Linux 6.2); see [Kernels with less](#kernels-with-less). The command fails if it cannot seal the program or start the cell (status 2 for a launcher setup failure). It never retries a test outside the cell. You can combine `--cell` with package discovery, `--json`, `--fn` and `--changed`. The last option uses a separate `.kuda/test-cell-digests` file. `--cell` cannot be combined with `--list` or `--emit-harness`.
+
 ### Run only some tests
 
 ```sh
@@ -428,7 +440,7 @@ Both options print a count first, such as `selected=1 skipped=1`.
 
 `--fn Name` runs the tests that reach the function `Name`, directly or through other functions. Write `Type.Name` for the method of one type and `pkg.Name` for a function of an imported package of your project. An unknown name has status 2. The selection goes by the name of a method and not by its receiver, so a call of `x.Push()` selects the tests for every method named `Push`.
 
-`--changed` runs the tests whose code differs from the last time they passed. It keeps one line for each test in `.kuda/test-digests`, beside the tested file or inside the tested folder. A line is a digest of the test and of every function, type, constant and package variable that it reaches, also in imported packages of your project. Do not commit `.kuda/`.
+`--changed` runs the tests whose code differs from the last time they passed. It keeps one line for each test in `.kuda/test-digests` (or `.kuda/test-cell-digests` with `--cell`), beside the tested file or inside the tested folder. A line is a digest of the test and of every function, type, constant and package variable that it reaches, also in imported packages of your project. Do not commit `.kuda/`.
 
 - A change of layout alone selects nothing.
 - A function name without `(` counts as a use of that function, also where a local variable has the same name. Such a test can run more often than it must, and never less often.

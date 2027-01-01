@@ -19,10 +19,10 @@ Kuda renders natively across Linux, macOS, and Windows with zero CGo, zero `dlop
 
 - `window.Open(title, width, height, visible)` — opens a window (`1..4096` per axis, `title.len <= 1024`)
 - `w.Present(pixels)` — presents a top-down `[]u32` buffer of `PackRgb(r, g, b)` words
-- `w.Poll(&mut ev)` — populates `WindowEvent { focused, key_char, pointer_x, pointer_y, buttons, keys: [256]bool }`
+- `w.Poll(&mut ev)` — populates `WindowEvent { focused, key_char, pointer_x, pointer_y, buttons, wheel_y, draw_cursor, keys: [256]bool }`
 - `w.SetTitle(title)`, `w.Wait(ms)` (capped at 100 ms), `w.Close()`
 
-Low-level `window.poll(raw)` accepts at least 269 `i32` slots (271 for pen pressure and contact), covering keys `0..255`, focus (`256`), last character (`257`), pointer X/Y/buttons (`258..260`), game controller (`261..268`), pen pressure `0..1024` (`269`), and pen contact (`270`). `window.paste_text(out)` copies UTF-8 clipboard text after explicit user paste.
+Low-level `window.poll(raw)` accepts at least 269 `i32` slots on Linux (273 enables direct-display `wheel_y` and `draw_cursor`) and at least 271 slots on Windows to include pen pressure and contact (`std.window.Poll` passes 269 slots on Windows, omitting pen data): keys `0..255`, focus (`256`), last character (`257`), pointer X/Y/buttons (`258..260`), game controller (`261..268`), pen pressure `0..1024` (`269`), pen contact (`270`), vertical wheel delta (`271`), and cursor-visibility flag (`272`). `window.paste_text(out)` copies UTF-8 clipboard text after explicit user paste.
 
 ## Linux Vulkan presentation and `--direct-display`
 
@@ -38,6 +38,10 @@ kuda build --direct-display -o viewer viewer.kd
 ```
 
 Visible windows attach to a `VK_KHR_display` plane/mode on the foreground Linux virtual console (Ctrl+Q ends polling; always close the window to restore the terminal). Hidden windows use `VK_EXT_headless_surface` without claiming a physical monitor. Unlike X11 mode, `--direct-display` retains the Vulkan device, surface, and swapchain between frames with per-image presentation semaphores.
+
+- **Direct console mouse (`KUDA_MOUSE_DEVICE`):** set `KUDA_MOUSE_DEVICE=/dev/input/eventN` on a foreground console to read a relative Linux evdev mouse (checks relative X/Y axes and left button; hidden windows never open a mouse). When `WindowEvent.draw_cursor` is true, draw a cursor at `(pointer_x, pointer_y)`.
+- **Adapter pinning (`KUDA_VULKAN_DEVICE`):** set `KUDA_VULKAN_DEVICE=gpu` to exclude software adapters, or `KUDA_VULKAN_DEVICE=gpu:<exact name>` to require one specific Vulkan device on Linux dispatch and presentation paths.
+- **Virtual display capture & replay ([`std.evdev`](/api/std.evdev)):** on a hidden `--direct-display` window, `gpu.present_capture_spirv(spv, entry, inputs, strides, groups, width, columns, pixels)` copies the centered frame plus black margins from a BGRA8 headless swapchain (requiring `/gpu:rw`, `/window:rw`, and transfer support in both directions; ordinary presentation stays on the device). For headless input replay, feed 24-byte little-endian Linux `input_event` packets to the zero-capability `evdev.MousePacket(&mut mouse, packet, width, height, &mut wheel)` decoder, which publishes motion and buttons together on `SYN_REPORT` and returns `true` on button edges or `SYN_DROPPED`.
 
 ## macOS Metal `GraphSession` lifecycle
 
@@ -128,6 +132,10 @@ defer cell.Close(&mut worker.val)
 ```
 
 Communicate over framed pipes using `WriteFrame` / `ReadFrame` in the supervisor and `ReadFrameStdio` / `WriteFrameStdio` in the worker. See [Cells and sealing](/docs/cells-and-sealing) for Linux `rfork` / seccomp sealing and full `std.cell` lifecycle details.
+
+- **Linux helper descriptor cleanup:** before applying a worker's `nofile` limit, the Linux cell helper closes unrelated supervisor descriptors starting at fd 3 (keeping standard descriptors `0..2`, its own pipes, and the shared-memory fd) so supervisors holding many open files or GPU resources can still spawn cells with a smaller file limit.
+- **Windows supervisor pipes & local Unix sockets:** `proc.start_pipes` launches unisolated child processes on `windows/amd64` with stdin/stdout pipes for supervisor message exchange (accepting empty environment lists and empty working directories only; non-empty values fail with error `38`), with exit status collected via `proc.wait_nb`. Windows programs can also host local Unix stream sockets in parallel tasks (used by Factotum services).
+- **Cell DNS-over-TCP fallback:** outbound-only `std.https` clients in sandboxes that deny UDP bind automatically fall back to TCP DNS against the same resolver, keeping the same question/answer validation and bounded timeouts.
 
 ## Related chapters
 
