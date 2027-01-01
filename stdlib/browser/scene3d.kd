@@ -1572,7 +1572,7 @@ func pageReader(item: browser.Value) -> browser.Value {
     require(env.Number.isInteger(tree.pages) && tree.pages >= 3 && tree.pages <= m.min(1023, nodes.length) && tree.pages % 2 == 1, "invalid geometry page count")
     require(env.Number.isInteger(tree.perFrame) && tree.perFrame >= 1 && tree.perFrame <= 32, "invalid geometry upload budget")
     let tolerance = setting(tree.errorPixels, 0.01, 32768)
-    let g = browser.Object.{ item: item, extent: [0, 0, 0], nodes: [], boxes: [], size: tree.pages, perFrame: tree.perFrame, tolerance: tolerance, vertexStride: 0, indexStride: 0, hostBytes: 0 }
+    let g = browser.Object.{ item: item, extent: [0, 0, 0], nodes: [], boxes: [], size: tree.pages, perFrame: tree.perFrame, tolerance: tolerance, maxVertices: 0, maxIndices: 0, hostBytes: 0 }
     return browser.Object.{ group: g, vertices: vertices, indices: indices, nodes: nodes, used: browser.New(env.Uint8Array, nodes.length), vertex: 0, corner: 0, triangles: 0, links: 0 }
 }
 
@@ -1629,8 +1629,8 @@ func readRegion(r: browser.Value) -> browser.Value {
         g.boxes.push(box)
         g.hostBytes += v.byteLength + ix.byteLength
         if i + 1 < nodes.length {
-            g.vertexStride = m.max(g.vertexStride, v.length / 8)
-            g.indexStride = m.max(g.indexStride, ix.length)
+            g.maxVertices = m.max(g.maxVertices, v.length / 8)
+            g.maxIndices = m.max(g.maxIndices, ix.length)
         }
         return null
     }
@@ -1662,6 +1662,60 @@ func readGeometry(item: browser.Value) {
     }
 }
 
+// Giving every slot the size of the largest branch can make a few
+// long borders dominate the cache. Try each size as the common stride.
+// Larger nodes get their own range, addressed only while resident.
+// The maximum stride is always a candidate, so this cannot use more
+// space than uniform allocation. Run independently for both buffers.
+func pageLayout(g: browser.Value, vertices: bool, first: f64) -> browser.Value {
+    let count = g.nodes.length - 1
+    let slots = g.size - 1
+    let high = if vertices {
+        g.maxVertices
+    } else {
+        g.maxIndices
+    }
+    let sizes = browser.New(browser.Global().Uint32Array, high + 1)
+    for i in 0..count {
+        let node = g.nodes[i]
+        let size = if vertices {
+            node.vertices.length / 8
+        } else {
+            node.indices.length
+        }
+        sizes[size] += 1
+    }
+    var stride = high
+    var best = slots * high
+    var extra = 0
+    var candidate = high
+    while candidate > 0 && extra < best {
+        if sizes[candidate] > 0 {
+            let cost = extra + slots * candidate
+            if cost < best {
+                stride = candidate
+                best = cost
+            }
+            extra += sizes[candidate] * candidate
+        }
+        candidate -= 1
+    }
+    var next = first + slots * stride
+    if stride < high {
+        for i in 0..count {
+            let node = g.nodes[i]
+            if vertices && node.vertices.length / 8 > stride {
+                node.baseVertex = next
+                next += node.vertices.length / 8
+            } else if !vertices && node.indices.length > stride {
+                node.firstIndex = next
+                next += node.indices.length
+            }
+        }
+    }
+    return browser.Object.{ first: first, stride: stride, length: next }
+}
+
 func clusterBuffer(s: browser.Value, item: browser.Value, plan: browser.Value) -> browser.Value {
     let env = browser.Global()
     let u = env.GPUBufferUsage
@@ -1682,8 +1736,10 @@ func clusterBuffer(s: browser.Value, item: browser.Value, plan: browser.Value) -
     for a in 0..3 {
         extent[a] = env.Math.max(extent[a], env.Math.abs(g.boxes[last].lo[a]), env.Math.abs(g.boxes[last].hi[a]))
     }
-    let vb = root.vertices.byteLength + (g.size - 1) * g.vertexStride * 32
-    let ib = root.indices.byteLength + (g.size - 1) * g.indexStride * 4
+    g.vertexLayout = pageLayout(g, true, root.vertices.length / 8)
+    g.indexLayout = pageLayout(g, false, root.indices.length)
+    let vb = g.vertexLayout.length * 32
+    let ib = g.indexLayout.length * 4
     let limit = s.device.limits.maxBufferSize
     require(vb <= limit && ib <= limit && vb / 32 <= 2147483647 && ib / 4 <= 4294967295, "geometry page buffers exceed device limits")
     if !s.paging {
@@ -1700,10 +1756,6 @@ func clusterBuffer(s: browser.Value, item: browser.Value, plan: browser.Value) -
     g.commands = browser.New(env.Uint32Array, g.size * 5)
     g.vertices = allocate(s, vb, u.VERTEX + u.COPY_DST)
     g.indices = allocate(s, ib, u.INDEX + u.COPY_DST)
-    for p in 1..g.size {
-        g.commands[p * 5 + 2] = root.indices.length + (p - 1) * g.indexStride
-        g.commands[p * 5 + 3] = root.vertices.length / 8 + (p - 1) * g.vertexStride
-    }
     r.capacity += g.size
     r.bytes += vb + ib
     r.sourceBytes += item.vertices.byteLength + item.indices.byteLength
@@ -1726,6 +1778,10 @@ func uploadRegion(s: browser.Value, g: browser.Value, page: f64, index: f64) {
     let words = g.commands
     g.node[page] = index
     g.child[page] = 0
+    if page > 0 {
+        words[page * 5 + 2] = node.firstIndex ?? (g.indexLayout.first + (page - 1) * g.indexLayout.stride)
+        words[page * 5 + 3] = node.baseVertex ?? (g.vertexLayout.first + (page - 1) * g.vertexLayout.stride)
+    }
     words[page * 5] = node.indices.length
     s.device.queue.writeBuffer(g.vertices, 32 * words[page * 5 + 3], node.vertices)
     s.device.queue.writeBuffer(g.indices, 4 * words[page * 5 + 2], node.indices)
