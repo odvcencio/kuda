@@ -340,11 +340,11 @@ func withdraw(balance: u64, amount: u64) -> u64 {
 }
 ```
 
-:::warning
-The compiler checks that a contract makes sense, for example that it names real parameters (`KD2601`). It does not check that callers respect `@requires` or that the function keeps `@ensures`, neither when you build nor when the program runs. Use `guard` or `assert` for a rule that must hold, and a `verify` block for one that you want to prove.
-:::
+`kuda verify` statically checks `@ensures` postconditions across reachable return paths and call-site `@requires` preconditions on top-level non-generic functions over integer types (`u8`–`u64`, `usize`, `i8`–`i64`, `isize`) and `bool`. It reports `PROVED`, `COUNTEREXAMPLE` (exit status `1`), or `UNPROVEN` (exit status `0`) when a contract or path leaves the decidable fragment (division, remainder, loops, `match`, references, generics, `impl` methods, or arbitrary calls). Unlike contracts, an `UNPROVEN` `verify` block still exits `1`.
 
-`kuda verify` takes `@requires` as true. With `@requires(b != 0)` it no longer reports `a / b` as a division by zero, even if a caller passes 0.
+:::warning
+`kuda check` and `kuda build` check contract names and types (`KD2601`), but do not enforce `@requires` or `@ensures` at compile time or run time. Only `kuda verify` checks them statically within the decidable fragment above. Use `guard` or `assert` for a rule that must hold at run time.
+:::
 
 On a generic type, `@requires(N >= 1)` is checked at each use (`KD2906`).
 
@@ -401,18 +401,21 @@ main.publish line 12, state 0, event set.shown=n: forbidden transition
 
 A protocol can also describe tasks that share a lock, and require that each task gets back to its start. [The compiler's manual](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#check-handler-protocols) explains the format.
 
-## Signed build receipts, facts, and LRAT proofs
+## Signed build receipts, facts, proofs, and LRAT
 
-Build with `--seal=strict --facts` to embed a seal record, sign the receipt (ML-DSA-65), write `<binary>.facts.json`, and bind its SHA-256 digest into the receipt:
+Generate a passing `kuda verify --json` report (or an LRAT verdict JSON with `"verdict": "VERIFIED"` / `"VERIFIED UNSAT"`), then build with `--seal=strict --facts --proof=<verdict.json> --sign-key=<key>` to bind both the facts report and the proof verdict digest into the ML-DSA-65 signed `.kuda.seal` receipt:
 
 ```sh
-kuda build --seal=strict --facts -o app .
-kuda verify-receipt --require-signed --pubkey "$TRUSTED_PUBLIC_KEY" --require-facts ./app
+kuda verify --json ./app.kd > app.verify.json
+kuda build --seal=strict --facts --proof=app.verify.json --sign-key="$SIGNING_KEY" -o app .
+kuda verify-receipt --require-signed --pubkey "$TRUSTED_PUBLIC_KEY" --require-facts --require-proof ./app
 ```
 
-`--require-facts` opens `<binary>.facts.json`, refuses symbolic links or races (checking `/proc/self/fd/<fd>` `(dev, ino)` identity), enforces the 16 MiB size cap, and verifies every byte against `facts_sha256`. For any function where `mir` is `false`, `--facts` emits `mir_fallback` naming the reason (`direct_flag`, `direct_vector`, `"a stack limit or an assertion of the program"`, or the MIR refusal reason).
+- `--require-facts` opens `<binary>.facts.json`, refuses symbolic links or races (checking `/proc/self/fd/<fd>` `(dev, ino)` identity), enforces the 16 MiB size cap, and verifies every byte against `facts_sha256`.
+- `--require-proof` (or `--proof <path>` for a detached file) validates the proof verdict file against `proof_sha256` embedded in `.kuda.seal`, using the same `/proc/self/fd/<fd>` anti-swap check (4 MiB cap) and strict RFC 8259 JSON parsing. It establishes that the supplied verdict matches the receipt digest and reports a passing verdict; it does not independently prove that the verdict was generated from the executable's source.
+- For any function where `mir` is `false`, `--facts` emits `mir_fallback` naming the reason (`direct_flag`, `direct_vector`, `"a stack limit or an assertion of the program"`, or the MIR refusal reason).
 
-For independent unsatisfiability checking, [`examples/lrat`](https://github.com/odvcencio/kuda/blob/main/examples/lrat) is a sealed, pure-Kuda LRAT proof checker that accepts a DIMACS CNF formula and a solver certificate on standard input, deriving the empty clause before accepting.
+For independent unsatisfiability checking, [`examples/lrat`](https://github.com/odvcencio/kuda/tree/main/examples/lrat) is a sealed, pure-Kuda LRAT proof checker that accepts a DIMACS CNF formula and a solver certificate on standard input, deriving the empty clause before accepting.
 
 ## Use it in a script
 

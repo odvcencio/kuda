@@ -6,7 +6,7 @@ Kuda is built for programs that should ship as one small, predictable, auditable
 
 ## Zero dependencies first — when to add Shimu or DeltaDB
 
-The bundled standard library covers far more than a minimal C runtime: HTTP/1.1 and HTTPS with TLS 1.3, JSON/CSV/TOML/XML/CBOR, SQL-free wire framing, post-quantum cryptography (`std.pqc`, `std.mldsa`), `std.mdpp` Markdown++ rendering, `std.textlayout` font authoring and i18n/BiDi shaping, `std.sci` intervals/AD/TurboQuant, `std.window` desktop surfaces, `std.gpu` render graphs, `std.selena` shaders, `std.render` path tracing, `std.camera`, `std.color`, `std.mtlx`, `std.usda`, and `std.stage`. Before pulling in an external package, check `/docs/stdlib` and `/api` — most tools and services need nothing beyond `std.*`.
+The bundled standard library ships 59 registered `std.*` modules (plus compiler-linked `std.text`, `std.sort`, and `std.crypto`, and 7 `--browser=` WebGPU modules) covering far more than a minimal C runtime: HTTP/1.1 and HTTPS with TLS 1.3, JSON/CSV/TOML/XML/CBOR, SQL-free wire framing, post-quantum cryptography (`std.pqc`, `std.mldsa`) checked by internal RFC/NIST/FIPS/Wycheproof-derived vector suites, `std.mdpp` Markdown++ rendering, `std.textlayout` font authoring and i18n/BiDi shaping, `std.sci` intervals/AD/TurboQuant, `std.window` desktop surfaces, `std.gpu` render graphs, `std.selena` shaders, `std.render` path tracing, `std.camera`, `std.color`, `std.mtlx`, `std.usda`, and `std.stage`. Before pulling in an external package, check `/docs/stdlib` and `/api` — most tools and services need nothing beyond `std.*`.
 
 Add an external layer only when you need what a single compiler and stdlib intentionally do not own:
 
@@ -92,7 +92,8 @@ functions=4 code=405 file=754 data=578904 stack=208
 | `@deterministic` | The build refuses the shortcuts of `@fastmath`, in that function and in those it calls |
 | `@constant_time` | The build checks branches, indexing, mutable-memory aliases, and variable-latency division on secret arguments |
 | `kuda verify` | A search for indexes out of range, zero divisors, and broken `verify` invariants |
-| `--seal --facts` + `verify-receipt` | Kernel syscall/Landlock sealing, ML-DSA-65 signed receipts, and SHA-256-bound `.facts.json` verification |
+| `--seal --facts --proof` + `verify-receipt` | Kernel syscall/Landlock sealing, ML-DSA-65 signed receipts, SHA-256-bound `.facts.json` and `.proof.json` verification |
+| Release & flagship verification | 103-suite release runner (`scripts/run_suites.kd`, including `test_kudac_crypto_vectors`), stage-2/3/4 self-host fixed-point gate (`scripts/package_selfhost_native.kd`), and the one-command `bench/flagship` showcase (`kuda run bench/flagship -- /abs/path/to/kuda`) |
 
 [Verification](/docs/verification) shows each of them in a program.
 
@@ -103,8 +104,8 @@ The same compiler builds static native executables for Linux, Windows, macOS, an
 ## What you give up
 
 - **Explicit memory sizing.** There is no general garbage-collected heap. You choose a size for arrays and arenas before filling them, and fixed buffers fail closed when full.
-- **Target subsets.** Native programs support closures, enums with data, and explicit `Vec<T, N>` types. `wasm32` supports elementwise `simd128` loops and zero-import `std.sci`, but not `str` values, tuples, or explicit `Vec<T, N>` types yet. A build that meets a gap stops at the exact line (`KD2415`).
-- **Young ecosystem & independent review.** The standard library is self-contained and broad, while third-party packages are still growing. Nobody outside the project has audited the built-in TLS client; install `git` so `kuda get` uses your system TLS stack.
+- **Target subsets.** Native programs support closures, enums with data, and explicit `Vec<T, N>` types. `wasm32` supports `Vec<f32, 4>`, `Vec<f64, 2>`, `Vec<i32, 4>`, and `Vec<u32, 4>` (`v128`/`simd128`) operations, elementwise `simd128` loops, and zero-import `std.sci`, but not other vector shapes (`KD2410`), vector masks, integer vector division, shuffle, `str` values, or tuples yet. Unsupported constructs stop the build at the exact line (typically `KD2415`, or `KD2410` for unsupported vector shapes).
+- **Young ecosystem & independent review.** The standard library is self-contained and broad, while third-party packages are still growing. Kuda runs automated RFC/NIST/FIPS/Wycheproof-derived known-answer suites, but nobody outside the project has performed a third-party human cryptographic audit of `std.tls` or the other crypto modules; install `git` so `kuda get` uses your system TLS stack.
 - **Strict verification caveats.** `kuda verify` counterexamples are real bugs; `verify passed` means the search found none under its model. Runtime bounds checks stay in place unless elided.
 
 ## When Kuda fits

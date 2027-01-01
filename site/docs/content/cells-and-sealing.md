@@ -120,11 +120,12 @@ Keep three operational limits in mind:
 
 ## ML-DSA-65 signed receipts and `verify-receipt`
 
-Attach post-quantum ML-DSA-65 provenance and measured facts (`--facts`) during the build so deployers can verify binaries against a pinned public key before running them:
+Attach post-quantum ML-DSA-65 provenance, measured facts (`--facts`), and an optional proof verdict (`--proof`, either `kuda verify --json` or an LRAT `"VERIFIED"` / `"VERIFIED UNSAT"` JSON) during the build so deployers can verify every artifact offline against a pinned public key before running the binary:
 
 ```sh
-kuda build --seal=strict --facts --sign-key="$SIGNING_KEY" -o service service.kd
-kuda verify-receipt --require-signed --pubkey "$TRUSTED_PUBKEY" --require-facts service
+kuda verify --json service.kd > service.verify.json
+kuda build --seal=strict --facts --proof=service.verify.json --sign-key="$SIGNING_KEY" -o service service.kd
+kuda verify-receipt --require-signed --pubkey "$TRUSTED_PUBKEY" --require-facts --require-proof service
 ```
 
 `kuda verify-receipt` checks that:
@@ -132,8 +133,9 @@ kuda verify-receipt --require-signed --pubkey "$TRUSTED_PUBKEY" --require-facts 
 - The ELF binary and its embedded `.kuda.seal` receipt agree.
 - With `--require-signed --pubkey`, the ML-DSA-65 signature verifies against the pinned trusted key (without `--pubkey`, it checks against an embedded key or reports unsigned state, which does not authenticate the signer).
 - With `--require-facts`, `service.facts.json` (verified as a regular file via `/proc/self/fd/<fd>` `(dev, ino)` identity, 16 MiB cap) matches the digest embedded in the receipt.
+- With `--require-proof` (or `--proof <path>`), `service.proof.json` (verified as a regular file via `/proc/self/fd/<fd>` `(dev, ino)` identity, 4 MiB cap) passes strict RFC 8259 JSON verdict checks and matches `proof_sha256` embedded in the receipt. This confirms the supplied verdict matches the signed digest and passed; it does not independently prove that the verdict was generated from the executable's source.
 - Optional `--require-ct` and `--require-rt` flags require at least one annotated `@constant_time` or `@realtime` function in the binary.
-- `--json` emits machine-readable output (recursive call graphs report `"unbounded"` for `max_stack_bytes`).
+- `--json` emits machine-readable output (`proof_sha256`, `proof_verified`; recursive call graphs report `"unbounded"` for `max_stack_bytes`).
 
 For an end-to-end LRAT proof checker built with `--seal=strict --facts`, see [`examples/lrat/README.md`](https://github.com/odvcencio/kuda/blob/main/examples/lrat/README.md).
 

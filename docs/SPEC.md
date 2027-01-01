@@ -1105,8 +1105,8 @@ An attribute stands before a declaration. The compiler ignores a name that it do
 
 | Attribute | Meaning | Checked by |
 |---|---|---|
-| `@requires(d != 0)` | what a caller must ensure | `kuda verify`; a wrong name or type gives `KD2601` |
-| `@ensures(result >= 0)` | what the function promises | names and types only (`KD2601`) |
+| `@requires(d != 0)` | what a caller must ensure | `kuda verify` (top-level non-generic integer/`bool` fragment; `COUNTEREXAMPLE` exits 1, `UNPROVEN` exits 0); wrong name or type gives `KD2601` |
+| `@ensures(result >= 0)` | what the function promises | `kuda verify` (same decidable fragment; `COUNTEREXAMPLE` exits 1, `UNPROVEN` exits 0); wrong name or type gives `KD2601` |
 | `@assert_fact(code_bytes <= 64)` | a cost of the finished function | build (`KD3403`) |
 | `@realtime(max_stack = 4KiB, alloc = 0)` | no blocking call, arena, print or recursion | build (`KD3405`, `KD8003`) |
 | `@no_panic` | no operation that can stop the program | check (`KD3204`) |
@@ -1123,7 +1123,7 @@ An attribute stands before a declaration. The compiler ignores a name that it do
 | `@banked` | two copies of a package variable, see [the manual](../kudac/standalone/README.md#keep-two-copies-of-a-package-variable) | nothing |
 | `@export("name")` | the name of a function in a WebAssembly or browser module; in a Go file, `double_it` names the wrapper `DoubleIt` | nothing |
 
-**Contracts.** A condition can be quoted, which allows `&&` and `||`: `@requires("lo <= hi && x >= 0")`. `kuda verify` reports a division of integers whose divisor can be zero with `COUNTEREXAMPLE`; `@requires(d != 0)` settles it. It reports a division of floats when the divisor is known to be zero at that point, including `x / 0.0` and `x / d` inside `if d == 0.0`. If it does not know the type, as for a type parameter `T`, it reports `UNPROVEN`. The program does not test a contract when it runs, and `kuda verify` does not prove `@ensures`. Use `guard` or `assert` where a wrong value must stop the work.
+**Contracts.** A condition can be quoted, which allows `&&` and `||`: `@requires("lo <= hi && x >= 0")`. `kuda verify` statically checks `@requires` preconditions at call sites and `@ensures` postconditions across reachable return paths on top-level non-generic functions over integer types (`u8`–`u64`, `usize`, `i8`–`i64`, `isize`) and `bool`, returning `PROVED`, `COUNTEREXAMPLE` (exit status 1), or `UNPROVEN` (exit status 0) outside the decidable fragment (division, loops, `match`, references, generics, `impl` methods, arbitrary calls). `kuda verify` also reports a division of integers whose divisor can be zero with `COUNTEREXAMPLE`; `@requires(d != 0)` settles it. It reports a division of floats when the divisor is known to be zero at that point, including `x / 0.0` and `x / d` inside `if d == 0.0`. If it does not know the type, as for a type parameter `T`, it reports `UNPROVEN`. `kuda check`, `kuda build`, and the running program do not enforce contracts. Use `guard` or `assert` where a wrong value must stop the work.
 
 **Automatic derivatives.** `@grad` is accepted on a function. The function `name_grad` that it should add is not built yet.
 
@@ -1372,3 +1372,29 @@ test "a line has a name and a number" {
     }
 }
 ```
+
+---
+
+## 9. `v0.30.0` contract freeze
+
+This section defines the `v0.30.0` release-candidate contract (compiler version strings and Git tag remain `v0.24.2` until the `v0.30.0` version bump and tag land).
+
+### Frozen in `v0.30.0` (RC contract)
+
+Changes to these surfaces after `v0.30.0` require explicit compatibility notes or a major contract bump:
+
+- **Core syntax and `GLR=0` grammar:** the language constructs in Sections 2–5 and the canonical parser productions in `grammar/kuda.rules` (`conflicts=0`).
+- **Project manifest and lockfile schemas:** `kuda.toml` and `kuda.lock`, including `[capabilities] allow` ceilings and `[package.tests]` SHA-256 digests.
+- **Diagnostic code assignments:** `KDxxxx` identifiers documented by `kuda explain-error <KDxxxx>`.
+- **Capability grammar:** `uses /path:mode` syntax and mode ordering (`none < stat < ro, wo < rw < ctl`, plus `exec`).
+- **Receipt wire schema:** `.seal.json` (`"format": "kuda-seal-1"`, including `platform`, `main_uses`, `operations`, `file_writes`, optional `landlock_paths`, `system_calls`, and `seal_deny`), `--facts` reports (`<binary>.facts.json` bound by `facts_sha256`), raw supplied verdict files (`<binary>.proof.json` bound by `proof_sha256`), and the embedded `.kuda.seal` receipt (optionally ML-DSA-65 signed with `signer_pubkey` and `seal_signature`; when `--sign-key` is supplied, the signed receipt is also written to `.seal.json`). `kuda verify-receipt` reads the embedded `.kuda.seal` receipt plus the optional facts and proof files (it does not read the external `.seal.json`).
+- **Tier-1 `std.*` core modules:** `std.text`, `std.json`, `std.path`, `std.collections`, `std.crypto`, `std.aead`, `std.x25519`, `std.ec`, `std.pqc`, `std.mldsa`, `std.tls`, `std.http`, `std.sci`, `std.cell`, and `std.window`.
+
+### Evolving (outside the `v1.0.0` stability guarantee)
+
+These areas continue to change in `v0.x` releases and are held outside the frozen contract:
+
+- **3D, studio, and browser scene APIs:** `std.render`, `std.scene3d`, `std.studio`, and `stdlib/browser/*`.
+- **Differentiable and cross-GPU lowering:** MIR-lowered `@grad` and portable cross-GPU `@kernel` beyond PTX and Selena.
+- **Remaining compiler-internal capability rollout:** tightening unannotated non-`main` `uses` boundaries across remaining compiler-internal helper functions.
+- **`v1.0.0` hold criteria:** Kuda remains `v0.x.y` until it has sustained external users, production reliability across its target platforms, and explicit maintainer sign-off.
