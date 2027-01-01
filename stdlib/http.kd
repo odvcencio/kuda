@@ -1989,7 +1989,6 @@ const (
     CLIENT_MAX_CHUNK_EXT: usize = 4096
     CLIENT_MAX_TRAILER_BYTES: usize = 16384
     CLIENT_MAX_TRAILER_LINE: usize = 4096
-    CLIENT_MAX_PATH_BYTES: usize = 4096
     CLIENT_MAX_TMP_TRIES: usize = 16
     ERR_EXIST: i32 = 17
     ERR_NAMETOOLONG: i32 = 36
@@ -2139,6 +2138,18 @@ func parseStatusCode(wire: []u8) -> u16 {
     return code
 }
 
+func trimOWS(s: []u8) -> []u8 {
+    var st: usize
+    var en = s.len
+    while st < en && (s[st] == B_SPACE || s[st] == B_TAB) {
+        st += 1
+    }
+    while en > st && (s[en - 1] == B_SPACE || s[en - 1] == B_TAB) {
+        en -= 1
+    }
+    return s[st..en]
+}
+
 func parseClientBodySpec(headers: []u8, hdrEnd: usize, method: []u8, status: u16) -> clientBodySpec {
     if eqBytes(method, b"HEAD") || status == 204 || status == 304 || (status >= 100 && status < 200) {
         return clientBodySpec.{ hasLen: true, length: 0u64, chunked: false, valid: true }
@@ -2249,7 +2260,7 @@ func clientReadFinalHead(fd: i32, mut buf: []mut u8, maxHdr: usize, timeoutMs: i
 
 struct clientChunkDec {
     // 0=size hex, 1=ext, 2=size LF, 3=data, 4=data CR, 5=data LF,
-    // 6=trailer line, 7=final LF, 8=trailer LF, 9=done
+    // 6=trailer line, 7=final LF, 8=trailer LF, 9=done, 10=size BWS
     state: i32,
     hexDigits: usize,
     chunkRem: u64,
@@ -2281,17 +2292,37 @@ func (d: &mut clientChunkDec) stepByte(b: u8) -> void ! Errno {
             d.state = 2
             return
         }
+        if (b == B_SPACE || b == B_TAB) && d.hexDigits > 0 {
+            d.extLen = 0
+            d.state = 10
+            return
+        }
         if b == 59u8 && d.hexDigits > 0 {
             d.extLen = 0
             d.state = 1
             return
         }
         let v = clientHexDigit(b)
-        if v < 0 || d.hexDigits >= 15 {
+        if v < 0 || d.chunkRem > 0x07ffffffffffffffu64 {
             fail ERR_PROTO
         }
         d.chunkRem = d.chunkRem * 16u64 + (v as u64)
         d.hexDigits += 1
+        return
+    }
+    if d.state == 10 {
+        if b == B_CR {
+            d.state = 2
+            return
+        }
+        if b == 59u8 {
+            d.state = 1
+            return
+        }
+        if (b != B_SPACE && b != B_TAB) || d.extLen >= CLIENT_MAX_CHUNK_EXT {
+            fail ERR_PROTO
+        }
+        d.extLen += 1
         return
     }
     if d.state == 1 {
@@ -2373,13 +2404,27 @@ func (d: &mut clientChunkDec) stepByte(b: u8) -> void ! Errno {
 
 func openTempDownload(outPath: str, mut tmpBuf: []mut u8, outLen: &mut usize) -> i32 ! Errno uses /fs:rw {
     let raw = outPath.bytes()
-    if raw.len == 0 || raw.len > CLIENT_MAX_PATH_BYTES - 48 {
+    if raw.len == 0 {
+        fail ERR_NAMETOOLONG
+    }
+    // Keep only the directory prefix so long valid basenames (up to NAME_MAX)
+    // never push the sibling temp filename past NAME_MAX.
+    var dirEnd: usize
+    for i in 0..raw.len {
+        if raw[i] == 47u8 {
+            dirEnd = i + 1
+        }
+    }
+    if dirEnd > tmpBuf.len || tmpBuf.len - dirEnd < 48 {
         fail ERR_NAMETOOLONG
     }
     let pid = os.pid()
     for _try in 0..CLIENT_MAX_TMP_TRIES {
         tmpDownloadSeq += 1u64
-        var n = putBytes(tmpBuf, 0, raw)
+        var n: usize
+        if dirEnd > 0 {
+            n = putBytes(tmpBuf, 0, raw[0..dirEnd])
+        }
         n = putBytes(tmpBuf, n, b".kuda-tmp-")
         n = fmtU64(tmpBuf, n, pid as u64)
         n = putByte(tmpBuf, n, 45u8)
