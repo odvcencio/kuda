@@ -2447,7 +2447,7 @@ Two system calls are allowed, because they read a number and return:
 
 | Allowed | Used by |
 |---|---|
-| `clock_gettime` | `clock.mono_ns`, `clock.wall_ns` |
+| `clock_gettime` | `clock.mono_ns`, `clock.wall_ns`, `clock.unix_sec` (Linux; Windows uses `GetSystemTimeAsFileTime`, which is also allowed; macOS uses `mac_gettimeofday`, which is not currently in `readsDarwin`) |
 | `getpid` | `os.pid` |
 
 Every other system call counts as blocking, because it can wait for a device, another process or a lock in the kernel. That includes all calls for files, processes, signals, the network and threads. The list of allowed calls is the function `neverWaits` in `kudac/standalone/realtime.kd`; a call that is not in it is refused.
@@ -4029,7 +4029,7 @@ It does these steps, and stops at the first one that fails:
 
 With `qemu-aarch64` on the `PATH`, the tests also run arm64 programs. Without it, they only check the headers of the arm64 files.
 
-`--both` after the output folder also makes the archive with the compiler for Linux/arm64, and needs `qemu-aarch64`. The arm64 compiler must reproduce itself and the amd64 compiler. The task `release` of `build.kd` uses `--both`.
+`--both` after the output folder also makes the archive with the compiler for Linux/arm64, and needs `qemu-aarch64`. The arm64 compiler must reproduce itself and the amd64 compiler. The task `release` of `build.kd` uses `--both`. `--all-platforms` additionally packages the cross-compiled `darwin/arm64` and `windows/amd64` compiler archives without executing them on Linux, and runs `linux/arm64` tests when `qemu-aarch64` is available.
 
 ## Scope and trust
 
