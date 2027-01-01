@@ -2409,6 +2409,120 @@ func mirrorAir(device: browser.Value) {
     return [wall[512], empty[512], wall[513]]
 }
 
+// Count cosine-distributed directions that hit the box. This reference
+// intersects rays with three slabs, independent of the polygon integral.
+func boxHits(m: browser.Value, p: browser.Value, axis: browser.Value, h: browser.Value, count: f64) -> f64 {
+    let length = m.hypot(axis[0], axis[1], axis[2])
+    let x = axis[0] / length
+    let y = axis[1] / length
+    let z = axis[2] / length
+    let d = m.hypot(x, y)
+    let a = if d == 0 {
+        1
+    } else {
+        y / d
+    }
+    let b = if d == 0 {
+        0
+    } else {
+        -x / d
+    }
+    var hits = 0
+    for i in 0..count {
+        let r = (i + 0.5) / count
+        let t = 2.399963229728653 * i
+        let u = m.sqrt(r) * m.cos(t)
+        let v = m.sqrt(r) * m.sin(t)
+        let w = m.sqrt(1 - r)
+        let dx = 1 / (u * a - v * z * b + w * x)
+        let dy = 1 / (u * b + v * z * a + w * y)
+        let dz = 1 / (v * (x * b - y * a) + w * z)
+        let x0 = (-h[0] - p[0]) * dx
+        let x1 = (h[0] - p[0]) * dx
+        let y0 = (-h[1] - p[1]) * dy
+        let y1 = (h[1] - p[1]) * dy
+        let z0 = (-h[2] - p[2]) * dz
+        let z1 = (h[2] - p[2]) * dz
+        let begin = m.max(0, m.min(x0, x1), m.min(y0, y1), m.min(z0, z1))
+        let end = m.min(m.max(x0, x1), m.max(y0, y1), m.max(z0, z1))
+        if begin < end {
+            hits += 1
+        }
+    }
+    return hits / count
+}
+
+func evaluateBoxes(d: browser.Value, probes: browser.Value) {
+    let env = browser.Global()
+    let u = env.GPUBufferUsage
+    var code = scene3d.occlusionShader()
+    code += "struct Sample \x7b p:vec4f, n:vec4f, h:vec4f }\n"
+    code += "@group(0) @binding(0) var<storage,read_write> result:array<f32>;\n"
+    code += "@group(0) @binding(1) var<storage,read> data:array<Sample>;\n"
+    code += "@compute @workgroup_size(64) fn test(@builtin(global_invocation_id) id:vec3u) \x7b\n"
+    code += "    if id.x>=arrayLength(&result) \x7b return; }\n"
+    code += "    let s = data[id.x];\n"
+    code += "    result[id.x] = boxOcclusion(s.p.xyz,s.n.xyz,s.h.xyz);\n"
+    code += "}\n"
+    let shader = d.createShaderModule(browser.Object.{ code: code })
+    let pipeline = d.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: shader, entryPoint: "test" } })
+    let bytes = probes.length * 4
+    let data = browser.New(env.Float32Array, 12 * probes.length)
+    for i in 0..probes.length {
+        for j in 0..3 {
+            data.set(probes[i][j], 12 * i + 4 * j)
+        }
+    }
+    let src = d.createBuffer(browser.Object.{ size: data.byteLength, usage: u.STORAGE + u.COPY_DST })
+    d.queue.writeBuffer(src, 0, data)
+    let gpu = d.createBuffer(browser.Object.{ size: bytes, usage: u.STORAGE + u.COPY_SRC })
+    let cpu = d.createBuffer(browser.Object.{ size: bytes, usage: u.MAP_READ + u.COPY_DST })
+    let slots = [browser.Object.{ binding: 0, resource: browser.Object.{ buffer: gpu } }, browser.Object.{ binding: 1, resource: browser.Object.{ buffer: src } }]
+    let group = d.createBindGroup(browser.Object.{ layout: pipeline.getBindGroupLayout(0), entries: slots })
+    let encoder = d.createCommandEncoder()
+    let pass = encoder.beginComputePass()
+    pass.setPipeline(pipeline)
+    pass.setBindGroup(0, group)
+    pass.dispatchWorkgroups(env.Math.ceil(probes.length / 64))
+    pass.end()
+    encoder.copyBufferToBuffer(gpu, 0, cpu, 0, bytes)
+    d.queue.submit([encoder.finish()])
+    browser.Await(cpu.mapAsync(env.GPUMapMode.READ))
+    let result = browser.New(env.Float32Array, cpu.getMappedRange()).slice()
+    cpu.unmap()
+    cpu.destroy()
+    gpu.destroy()
+    src.destroy()
+    return result
+}
+
+func boxChecks(d: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    let h = [1, 1, 1]
+    let straight = 4 / m.PI * m.atan(1 / m.SQRT2) / m.SQRT2
+    let probes = [[[0, 2, 0], [0, -1, 0], h, straight], [[0, -2, 0], [0, 1, 0], h, straight], [[0, 0, -0.000002], [0, 0, 4], [0.000001, 0.000001, 0.000001], straight], [[2000000, 0, 0], [-2, 0, 0], [1000000, 1000000, 1000000], straight], [[0, 2, 0], [0, 1, 0], h, 0], [[0, 0, 0], [0, 1, 0], h, 1], [[1, 0, 0], [0, 0, 1], h, 0.5], [[1, 1, 0], [0, 0, 1], h, 0.25], [[1, 1, 1], [0, 0, -1], h, 0.25], [[1, -1, 1], [1, 0, 0], h, 0], [[2, 0, 0], [-1, 0, 0], [0, 1, 1], 0], [[0, 0, 0], [0, 0, 0], h, 0]]
+    let count = probes.length
+    for i in 0..24 {
+        let p = [1.011 * m.sin(0.831 * i), 0.562 * m.cos(0.219 * i), 0.438 * m.sin(0.723 * i)]
+        let n = [-0.91 * p[0] + m.cos(0.73 * i), -p[1] + m.sin(1.59 * i), -p[2] + m.sin(1.113 * i)]
+        let size = [0.451, 0.176, 0.304]
+        probes.push([p, n, size, boxHits(m, p, n, size, 32768)])
+    }
+    let actual = browser.Await(evaluateBoxes(d, probes))
+    var peak = 0
+    for index in 0..actual.length {
+        let diff = m.abs(actual[index] - probes[index][3])
+        if index < count {
+            expect(diff < 0.00005, "Incorrect box solid angle at " + index)
+        } else {
+            peak = m.max(peak, diff)
+        }
+    }
+    expect(peak < 0.001, "Box occlusion differs from ray count")
+    return browser.Object.{ square: actual[0], worst: peak }
+}
+
 // A disk one radius across, half a radius above the receiver, covers
 // R²/(R²+h²) = 4/5 of a cosine hemisphere. Cutting the disk along X
 // should halve the occlusion and bend the result away from the rim.
@@ -2489,6 +2603,7 @@ func run() {
     let s = fixture(device)
     device.pushErrorScope("validation")
     let report = browser.Object.{ rejected: validInput(s) }
+    report.movingBox = browser.Await(boxChecks(device))
     report.skyBake = browser.Await(skyBake(device))
     report.mirrorAir = browser.Await(mirrorAir(device))
     report.height = browser.Await(heightSamples(device))
