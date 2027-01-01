@@ -4861,6 +4861,118 @@ func waveSpikes(device: browser.Value) {
     return browser.Object.{ light: line, peaks: peaks }
 }
 
+// Move the normal and the receiver independently in a colored volume.
+func fieldCheck(device: browser.Value) {
+    let env = browser.Global()
+    let s = fixture(device)
+    let c = s.config
+    let black = [0, 0, 0]
+    let box = browser.Object.{ min: [-1, -1, -3], max: [1, 1, -1], size: [3, 2, 2], fade: 0 }
+    c.environment = browser.Object.{ sky: black, ground: black, irradiance: box }
+    c.materials.set([128, 128, 255, 0])
+    let colors = browser.New(env.Float32Array, 12 * 18)
+    for i in 0..12 {
+        colors[18 * i] = 0.64
+        colors[18 * i + 4] = 0.64
+        colors[18 * i + 14] = 0.64
+    }
+    let r = open(s)
+    let cold = browser.Await(scan(s, r))
+    scene3d.updateIrradiance(r, colors, null)
+    expect(cold[512] == 0 && cold[513] == 0 && cold[514] == 0, "Uninitialized grid supplied light")
+    let dirs = []
+    for x in [-0.8, 0.0, 0.8] {
+        let z = env.Math.sqrt(1 - x * x)
+        s.poses.set([z, 0, -x, 0, 0, 1, 0, 0, x, 0, z, 0, 2 * x, 0, 2 * z - 2, 1])
+        let row = browser.Await(scan(s, r))
+        dirs.push(env.Array.from(row.slice(512, 515)))
+    }
+    expect(dirs[0][1] > 130 && dirs[0][0] == 0 && dirs[2][0] > 130 && dirs[2][1] == 0, "Signed axis blend")
+    expect(dirs[1][2] > 150 && dirs[1][2] > dirs[0][2] + 40 && env.Math.abs(dirs[0][2] - dirs[2][2]) <= 3, "Directional response")
+    s.poses.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+    colors.fill(0)
+    for i in 0..12 {
+        let t = (i % 3) / 2
+        colors.set([1 - t, 0, t], 18 * i + 12)
+    }
+    scene3d.updateIrradiance(r, colors, null)
+    let across = browser.Await(scan(s, r))
+    let bands = []
+    for x in [32, 80, 128, 176, 224] {
+        bands.push(env.Array.from(across.slice(4 * x, 4 * x + 3)))
+    }
+    expect(bands[0][0] == 0 && bands[4][2] == 0, "Irradiance outside bounds")
+    expect(bands[1][0] > bands[2][0] + 20 && bands[3][2] > bands[2][2] + 20 && env.Math.abs(bands[2][0] - bands[2][2]) <= 3, "Grid interpolation")
+    // Move the camera along Y and slide the receiver along Z. Neither
+    // change should shift the origin of the volume.
+    let depth = browser.New(env.Float32Array, colors.length)
+    for j in 0..12 {
+        depth[18 * j + 12] = env.Math.floor(j / 3) % 2
+        depth[18 * j + 14] = env.Math.floor(j / 6)
+    }
+    scene3d.updateIrradiance(r, depth, null)
+    s.poses[14] = 0.8
+    s.frame[13] = 0.8
+    let near = browser.Await(scan(s, r))
+    s.poses[14] = -0.8
+    s.frame[13] = -0.8
+    let far = browser.Await(scan(s, r))
+    expect(near[514] > far[514] + 60 && near[512] + 60 < far[512], "Expected the Y and Z slices to interpolate independently")
+    s.frame[13] = 0
+    s.poses[14] = 0
+    scene3d.updateIrradiance(r, colors, null)
+    scene3d.destroyScene3D(r)
+    let reloaded = browser.Await(drawOnce(s))
+    expect(across.every(|v: f64, i: f64| v == reloaded[i]), "Recreated scene lost irradiance")
+    box.fade = 0.5
+    let faded = browser.Await(drawOnce(s))
+    expect(faded[260] < 80 && faded[512] == across[512], "Expected a smooth transition at the grid boundary")
+    c.materials[3] = 255
+    let metal = browser.Await(drawOnce(s))
+    expect(metal[512] < 4 && metal[514] < 4, "Diffuse light on pure metal")
+    c.materials[3] = 0
+    let blank = browser.New(env.Float32Array, 12 * 18)
+    let ambient = browser.New(env.Float32Array, [0.4, 0.4, 0.4])
+    c.environment.map = browser.Object.{ width: 1, height: 1, pixels: ambient }
+    c.environment.mapSide = 32
+    c.openPBR = [browser.Object.{ specular_roughness: 0.84 }]
+    let coat = open(s)
+    scene3d.updateIrradiance(coat, blank, null)
+    let bright = browser.Await(scan(s, coat))
+    let blocked = browser.New(env.Float32Array, 12 * 6)
+    blocked.fill(1)
+    scene3d.updateIrradiance(coat, blank, blocked)
+    let dull = browser.Await(scan(s, coat))
+    expect(bright[512] > 120 && dull[512] < 35 && dull[512] > 0, "Occlusion should remove the sky diffuse term and leave the reflection")
+    let bad = blank.slice()
+    bad[bad.length - 1] = env.NaN
+    let badMask = blocked.slice()
+    badMask[0] = 1.01
+    var errors = 0
+    for pair in [[bad, null], [colors.subarray(0, 12), null], [colors, badMask], [colors, blocked.subarray(1)]] {
+        let rejected = browser.Try(|unused: browser.Value| {
+            scene3d.updateIrradiance(coat, pair[0], pair[1])
+            return false
+        }, |err: browser.Value| true)
+        expect(rejected, "Invalid irradiance data")
+        errors += 1
+    }
+    let after = browser.Await(scan(s, coat))
+    expect(dull.every(|v: f64, i: f64| v == after[i]), "Rejected irradiance changed the frame")
+    scene3d.destroyScene3D(coat)
+    for dimensions in [[1, 2, 2], [65, 2, 2], [3.5, 2, 2], [3, 2]] {
+        box.size = dimensions
+        let rejected = browser.Try(|unused: browser.Value| {
+            scene3d.destroyScene3D(open(s))
+            return false
+        }, |err: browser.Value| true)
+        expect(rejected, "Invalid grid dimensions")
+        errors += 1
+    }
+    s.image.destroy()
+    return browser.Object.{ first: cold[512], directions: dirs, bands: bands, sky: [bright[512], dull[512]], edge: faded[260], depth: [near[514], far[514]], errors: errors }
+}
+
 func run() {
     let env = browser.Global()
     let adapter = browser.Await(env.navigator.gpu.requestAdapter())
@@ -4877,6 +4989,7 @@ func run() {
     report.photoViews = browser.Await(photoViews(device))
     report.shadowReuse = browser.Await(shadowReuse(device))
     report.waveSpikes = browser.Await(waveSpikes(device))
+    report.fieldCheck = browser.Await(fieldCheck(device))
     report.movingBox = browser.Await(boxChecks(device))
     report.skyBake = browser.Await(skyBake(device))
     report.meshRelief = browser.Await(meshRelief(device))

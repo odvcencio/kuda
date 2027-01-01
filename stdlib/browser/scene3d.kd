@@ -794,7 +794,7 @@ func spotLighting(s: browser.Value, fog: bool) -> str {
 
 func pipelines(s: browser.Value, atlas: browser.Value) {
     let d = s.device
-    if (s.decalViews && s.decalViews.length > 1) || (s.grainViews && s.grainViews.length > 1) {
+    if s.irradiance || (s.decalViews && s.decalViews.length > 1) || (s.grainViews && s.grainViews.length > 1) {
         checkTileLimit(s)
     }
     let work = d.createShaderModule(browser.Object.{ code: declarations(s) + culling(s) })
@@ -1010,6 +1010,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     }
     if s.probe {
         probePipelines(s, lit, streams, base, depth)
+    }
+    if s.irradiance {
+        base.push(entry(38, s.irradiance.view))
     }
     if s.temporal {
         temporalInputs(s, base)
@@ -1381,6 +1384,9 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
         require(env.Number.isInteger(dim) && dim > 0 && dim <= device.limits.maxTextureDimension2D, "invalid attachment dimensions")
     }
     browser.Try(|start: browser.Value| {
+        if (environment.irradiance ?? null) != null {
+            setupIrradiance(s, environment.irradiance)
+        }
         if config.probe {
             setupProbe(s, config.probe)
         }
@@ -2441,7 +2447,7 @@ func checkTileLimit(s: browser.Value) {
             count += views.length
         }
     }
-    for active in [s.pbr, s.energy, s.volume, s.spots, s.mirror, s.mirror && s.mirror.water, s.probe, s.probe && s.probe.prefilter, s.lightFilter, s.screen] {
+    for active in [s.pbr, s.energy, s.volume, s.spots, s.mirror, s.mirror && s.mirror.water, s.probe, s.probe && s.probe.prefilter, s.lightFilter, s.screen, s.irradiance] {
         if active {
             count += 1
         }
@@ -2602,7 +2608,10 @@ func lighting(s: browser.Value) -> str {
         code += heightAirShader()
     }
     if pbr {
-        code += materialShader() + mappedLights()
+        code += materialShader() + mappedLights(!(!s.irradiance))
+        if s.irradiance {
+            code += irradianceShader()
+        }
         if s.softShadows {
             code += penumbraShader(!(!s.temporal))
         }
@@ -2837,6 +2846,10 @@ func lighting(s: browser.Value) -> str {
             code += "    var hdr = indirect(bsdf,v.pos);\n"
         } else {
             code += "    var hdr = skylight(bsdf,env.sky.rgb,env.ground.rgb);\n"
+            if s.irradiance {
+                code += "    let ambient=mix(env.ground.rgb,env.sky.rgb,bsdf.n.y*.5+.5);\n"
+                code += "    hdr+=bsdf.diffuse*bounceDelta(v.pos,bsdf.n,ambient);\n"
+            }
         }
         if layers {
             code += "    hdr += p.emission.xyz*p.emission.w;\n"
@@ -3863,6 +3876,137 @@ func textureArray(s: browser.Value, size: browser.Value, format: str, pixels: br
     return atlas
 }
 
+// Input runs in X, then Y, then Z. Each point holds six RGB triples
+// facing +X, -X, +Y, -Y, +Z, -Z, with optional blocked fractions.
+func setupIrradiance(s: browser.Value, field: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    require(s.pbr && field.size && field.size.length == 3 && field.min && field.min.length == 3 && field.max && field.max.length == 3, "expected material maps, grid dimensions and bounds")
+    let size = []
+    let shape = browser.New(env.Float32Array, 20)
+    shape.set(s.lightValues)
+    let step = browser.New(env.Float32Array, 3)
+    var margin = 32
+    for i in 0..3 {
+        let k = field.size[i]
+        require(env.Number.isInteger(k) && k >= 2 && k <= 64, "expected 2 to 64 irradiance samples on each axis")
+        size.push(k)
+        margin = m.min(margin, (k - 1) / 2)
+        let low = m.fround(setting(field.min[i], -100000000, 100000000))
+        let high = m.fround(setting(field.max[i], -100000000, 100000000))
+        let span = high - low
+        require(span >= 0.000001, "invalid irradiance bounds")
+        shape[12 + i] = low
+        step[i] = span / (k - 1)
+        shape[16 + i] = 1 / span
+    }
+    let fade = setting(field.fade ?? 0.5, 0, margin)
+    shape[15] = setting(field.strength ?? 1, 0, 16)
+    shape[19] = if fade > 0 {
+        setting(1 / fade, 0, 1000000)
+    } else {
+        0
+    }
+    let extent = [6 * size[0], size[1], size[2]]
+    let t = env.GPUTextureUsage
+    let map = s.device.createTexture(browser.Object.{ dimension: "3d", size: extent, format: "rgba16float", usage: t.TEXTURE_BINDING + t.COPY_DST })
+    s.owned.push(map)
+    s.lightValues = shape
+    s.irradiance = browser.Object.{ size: size, extent: extent, origin: shape.subarray(12, 15), step: step, map: map, view: map.createView(), source: field }
+    if (field.pixels ?? null) != null || (field.occlusion ?? null) != null {
+        uploadIrradiance(s, field.pixels, field.occlusion)
+    }
+}
+
+func uploadIrradiance(s: browser.Value, pixels: browser.Value, occlusion: browser.Value) {
+    let env = browser.Global()
+    let grid = s.irradiance
+    let width = grid.size[0]
+    let rows = grid.size[1] * grid.size[2]
+    let faces = width * rows * 6
+    let maximum = 65504 / env.Math.max(1, s.lightValues[15])
+    require(pixels && pixels.constructor == env.Float32Array && pixels.length == 3 * faces, "expected six RGB triples per irradiance sample")
+    require((occlusion ?? null) == null || (occlusion.constructor == env.Float32Array && occlusion.length == faces), "expected six blocked fractions per irradiance sample")
+    // WebGPU accepts half bits even in browsers without Float16Array.
+    let nativeHalf = browser.Type(env.Float16Array) == "function"
+    let data = browser.New(env.Float16Array ?? env.Uint16Array, 4 * faces)
+    for row in 0..rows {
+        for x in 0..width {
+            let point = 6 * (row * width + x)
+            for side in 0..6 {
+                let k = point + side
+                let dest = 4 * ((row * 6 + side) * width + x)
+                for j in 0..3 {
+                    let value = setting(pixels[3 * k + j], 0, maximum)
+                    data[dest + j] = if nativeHalf {
+                        value
+                    } else {
+                        halfChannel(value)
+                    }
+                }
+                if occlusion {
+                    let value = setting(occlusion[k], 0, 1)
+                    data[dest + 3] = if nativeHalf {
+                        value
+                    } else {
+                        halfChannel(value)
+                    }
+                }
+            }
+        }
+    }
+    s.device.queue.writeTexture(browser.Object.{ texture: grid.map }, data, browser.Object.{ bytesPerRow: 48 * width, rowsPerImage: grid.size[1] }, grid.extent)
+}
+
+// Keep the same texture and bind groups across edits. Retain the new
+// arrays on the scene's field so they survive a canvas resize.
+@export("updateIrradiance")
+func updateIrradiance(s: browser.Value, pixels: browser.Value, occlusion: browser.Value) {
+    require(!s.closed && s.irradiance, "expected a live scene with an irradiance grid")
+    let objects = browser.Global().Object
+    let field = s.irradiance.source
+    for key in ["pixels", "occlusion"] {
+        let desc = objects.getOwnPropertyDescriptor(field, key)
+        require(if desc {
+            desc.writable
+        } else {
+            objects.isExtensible(field)
+        }, "expected a writable irradiance grid")
+    }
+    uploadIrradiance(s, pixels, occlusion)
+    field.pixels = pixels
+    field.occlusion = occlusion ?? null
+    resetHistory(s)
+}
+
+func irradianceShader() -> str {
+    var code = ""
+    code += "// Six disjoint slabs share one 3D texture. Interpolate in space at\n"
+    code += "// texel centers inside each slab before blending the three facing lobes.\n"
+    code += "@group(0) @binding(38) var irradianceMap:texture_3d<f32>;\n"
+    code += "fn bounceDelta(pos:vec3f,n:vec3f,sky:vec3f)->vec3f \x7b\n"
+    code += "    let uvw=(pos-env.origin.xyz)*env.scale.xyz;\n"
+    code += "    if any(uvw<vec3f(-1.e-6)) || any(uvw>vec3f(1.000001)) \x7breturn vec3f(0.);}\n"
+    code += "    let extent=vec3f(textureDimensions(irradianceMap));\n"
+    code += "    let cells=extent/vec3f(6.,1.,1.)-1.;\n"
+    code += "    let edge=min(uvw,1.-uvw)*cells;\n"
+    code += "    let fade=min(edge.x,min(edge.y,edge.z))*env.scale.w;\n"
+    code += "    let mixVolume=select(1.,smoothstep(0.,1.,fade),env.scale.w>0.);\n"
+    code += "    let p=saturate(uvw)*cells+.5;\n"
+    code += "    let slab=vec3f(0.,2.,4.)+select(vec3f(1.),vec3f(0.),n>=vec3f(0.));\n"
+    code += "    let column=p.x+slab*(cells.x+1.);\n"
+    code += "    let x=textureSampleLevel(irradianceMap,repeatUV,vec3f(column.x,p.yz)/extent,0.);\n"
+    code += "    let y=textureSampleLevel(irradianceMap,repeatUV,vec3f(column.y,p.yz)/extent,0.);\n"
+    code += "    let z=textureSampleLevel(irradianceMap,repeatUV,vec3f(column.z,p.yz)/extent,0.);\n"
+    code += "    let w=n*n;\n"
+    code += "    let incoming=w.x*x+w.y*y+w.z*z;\n"
+    code += "    // RGB is incident diffuse light divided by pi. Alpha removes the\n"
+    code += "    // fraction of distant diffuse light blocked by nearby geometry.\n"
+    code += "    return mixVolume*(incoming.rgb*env.origin.w-sky*saturate(incoming.a));\n"
+    code += "}\n"
+    return code
+}
+
 func lightingValues(config: browser.Value) -> browser.Value {
     let env = browser.Global()
     let options = config.environment ?? browser.Object.{  }
@@ -4018,12 +4162,15 @@ func materialShader() -> str {
     return code
 }
 
-func mappedLights() -> str {
+func mappedLights(grid: bool) -> str {
     let open = browser.Global().String.fromCharCode(123)
     var code = ""
     code += "@group(0) @binding(12) var materials: texture_2d_array<f32>;\n"
     code += "struct Lighting " + open + "\n"
     code += "    sky: vec4f, ground: vec4f, sun: vec4f,\n"
+    if grid {
+        code += "    origin:vec4f, scale:vec4f,\n"
+    }
     code += "}\n"
     code += "@group(0) @binding(13) var<uniform> env: Lighting;\n"
     code += "fn filteredShadow(uv:vec2f, z:f32) -> f32 " + open + "\n"
@@ -4141,8 +4288,8 @@ func colorLut(side: f64, transform: browser.Value) -> browser.Value {
     return browser.Object.{ side: n, pixels: rgb }
 }
 
-// A display channel is a nonnegative finite number no larger than one.
-// Pack it for a filterable rgba16float texture without requiring the
+// Pack a nonnegative finite channel up to 65504 for a filterable
+// rgba16float texture without requiring the
 // browser's optional Float16Array or WebGPU shader-f16 support.
 func halfChannel(x: f64) -> f64 {
     let m = browser.Global().Math
@@ -5682,6 +5829,9 @@ func indirectShader(s: browser.Value) -> str {
         code += "    var value = spec*single+matte*(multi+b.diffuse*saturate(1.-single-multi));\n"
     } else {
         code += "    var value = gloss*single+matte*(multi+b.diffuse*saturate(1.-single-multi));\n"
+    }
+    if s.irradiance {
+        code += "    value+=b.diffuse*saturate(1.-single-multi)*bounceDelta(pos,b.n,matte);\n"
     }
     if s.openPBR {
         code += "    if p.coat.w>0. \x7b\n"
