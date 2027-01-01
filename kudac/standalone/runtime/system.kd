@@ -1333,7 +1333,7 @@ func armLinux(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usi
         id = 49
     } // chdir
     else if n == 91 {
-        id = 53
+        id = 52
     } // fchmod
     else if n == 95 {
         id = 166
@@ -1347,6 +1347,9 @@ func armLinux(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usi
     else if n == 108 {
         id = 177
     } // getegid
+    else if n == 109 {
+        id = 154
+    } // setpgid
     else if n == 112 {
         id = 157
     } // setsid
@@ -2077,11 +2080,53 @@ func daemonExitStatus(status: i32) -> i32 {
     return (status >> 8) & 255
 }
 
+func daemonParseProcUid(data: []u8) -> i64 {
+    let key = b"Uid:"
+    var i: usize
+    while i + key.len < data.len {
+        let lineStart = i == 0 || data[i - 1] == 10u8
+        if lineStart && data[i] == key[0] && data[i + 1] == key[1] && data[i + 2] == key[2] && data[i + 3] == key[3] {
+            var p = i + key.len
+            // Skip whitespace to real UID, skip real UID, skip whitespace to effective UID.
+            while p < data.len && (data[p] == 32u8 || data[p] == 9u8) {
+                p += 1
+            }
+            while p < data.len && data[p] >= 48u8 && data[p] <= 57u8 {
+                p += 1
+            }
+            while p < data.len && (data[p] == 32u8 || data[p] == 9u8) {
+                p += 1
+            }
+            if p >= data.len || data[p] < 48u8 || data[p] > 57u8 {
+                return -1
+            }
+            var uid: i64
+            while p < data.len && data[p] >= 48u8 && data[p] <= 57u8 {
+                uid = uid * 10 + ((data[p] - 48u8) as i64)
+                p += 1
+            }
+            return uid
+        }
+        i += 1
+    }
+    return -1
+}
+
 func os_daemon_geteuid() -> i64 {
     if os_darwin() || os_windows() {
         return -1
     }
-    return sys(107, 0, 0, 0, 0, 0, 0)
+    let fd = open("/proc/self/status", 0, 0)
+    if fd.err != 0 {
+        return -1
+    }
+    defer fs_close(fd.val)
+    var buf: [4096]u8
+    let r = fs_read_fd(fd.val, buf[..])
+    if r.err != 0 || r.val == 0 {
+        return -1
+    }
+    return daemonParseProcUid(buf[0..r.val])
 }
 
 func os_daemon_getcwd(mut buf: []mut u8) -> !usize {
@@ -2091,14 +2136,12 @@ func os_daemon_getcwd(mut buf: []mut u8) -> !usize {
     if buf.len == 0 {
         fail 22
     }
-    let rc = sys(79, (&buf[0]) as usize, buf.len, 0, 0, 0, 0)
-    check(rc)?
-    var n: usize
-    while n < buf.len && buf[n] != 0u8 {
-        n += 1
-    }
-    if n == 0 {
-        fail 22
+    var pbuf: [32]u8
+    let p = copyPath("/proc/self/cwd", pbuf)?
+    let rc = sys(89, p, (&buf[0]) as usize, buf.len, 0, 0, 0)
+    let n = check(rc)? as usize
+    if n == 0 || n >= buf.len {
+        fail 36 // ENAMETOOLONG
     }
     return n
 }
@@ -2132,7 +2175,9 @@ func os_daemon_fchmod(fd: i32, mode: usize) -> !void {
     if os_darwin() || os_windows() {
         fail 38
     }
-    check(sys(91, fd as usize, mode, 0, 0, 0, 0))?
+    var _unused = fd
+    var _unused2 = mode
+    fail 38
 }
 
 func os_daemon_fstat(fd: i32, mut out: []mut u64) -> !void {
@@ -2512,16 +2557,7 @@ func os_daemon_poll2(fd1: i32, ev1: u16, fd2: i32, ev2: u16, timeout_ms: i32) ->
 }
 
 func os_daemon_ignore_sigpipe() {
-    if os_darwin() || os_windows() {
-        return
-    }
-    var act: [4]u64
-    // SIG_IGN = 1
-    act[0] = 1u64
-    act[1] = 0u64
-    act[2] = 0u64
-    act[3] = 0u64
-    sys(13, 13, (&act[0]) as usize, 0, 8, 0, 0)
+    // Every daemon socket send passes MSG_NOSIGNAL (0x4000).
 }
 
 func os_daemon_try_wait(pid: i32) -> i32 {
@@ -2603,6 +2639,46 @@ func os_daemon_kill(pid: i32, sig: i32) -> !void {
         fail 22
     }
     check(sys(62, pid as usize, sig as usize, 0, 0, 0, 0))?
+}
+
+func os_daemon_setpgid(pid: i32, pgid: i32) -> !void {
+    if os_darwin() || os_windows() {
+        fail 38
+    }
+    if pid < 0 || pgid < 0 {
+        fail 22
+    }
+    check(sys(109, pid as usize, pgid as usize, 0, 0, 0, 0))?
+}
+
+func os_daemon_kill_group(pgid: i32, sig: i32) -> !void {
+    if os_darwin() || os_windows() {
+        fail 38
+    }
+    if pgid <= 0 {
+        fail 22
+    }
+    let target = (0 - (pgid as i64)) as usize
+    check(sys(62, target, sig as usize, 0, 0, 0, 0))?
+}
+
+func os_daemon_get_umask() -> usize {
+    if os_darwin() || os_windows() {
+        return 0x12
+    }
+    let old = sys(95, 0x3f, 0, 0, 0, 0, 0)
+    if old < 0 {
+        return 0x12
+    }
+    sys(95, old as usize, 0, 0, 0, 0, 0)
+    return (old as usize) & 0x1ff
+}
+
+func os_daemon_set_umask(mask: usize) {
+    if os_darwin() || os_windows() {
+        return
+    }
+    sys(95, mask & 0x1ff, 0, 0, 0, 0, 0)
 }
 
 func os_daemon_close(fd: i32) {
