@@ -1,0 +1,426 @@
+// High Pass exercises the geometry cache with a deterministic mountain
+// range. Generate the mesh, normal map and material on a local worker.
+pkg terrain
+
+import (
+    std.scene
+    "./scene3d.mjs" as scene3d
+    "./camera.mjs" as camera
+    x.browser
+)
+
+// Keep the same mountain range as the sampling grid changes.
+func lattice() -> browser.Value {
+    let env = browser.Global()
+    let values = browser.New(env.Float32Array, 65536)
+    var seed = 6179
+    for i in 0..65536 {
+        seed = (seed * 1664525 + 1013904223) % 4294967296
+        values[i] = seed / 2147483648 - 1
+    }
+    return values
+}
+
+func rock(grid: browser.Value, x: f64, z: f64) -> f64 {
+    let m = browser.Global().Math
+    let i = m.floor(x)
+    let j = m.floor(z)
+    let u = x - i
+    let v = z - j
+    let s = u * u * (3 - 2 * u)
+    let t = v * v * (3 - 2 * v)
+    let row = j * 256
+    let a = grid[(row + i) & 65535]
+    let b = grid[(row + i + 1) & 65535]
+    let c = grid[(row + i + 256) & 65535]
+    let d = grid[(row + i + 257) & 65535]
+    return (1 - t) * (a + s * (b - a)) + t * (c + s * (d - c))
+}
+
+func plateau(x: f64) -> f64 {
+    return browser.Global().Math.min(1, browser.Global().Math.max(0, x))
+}
+
+func bend(z: f64) -> f64 {
+    let m = browser.Global().Math
+    return 8 * m.sin(z * 0.076) + 9 * m.sin(z * 0.043)
+}
+
+func elevation(grid: browser.Value, x: f64, z: f64) -> f64 {
+    let m = browser.Global().Math
+    let across = m.abs(x - bend(z))
+    let upland = plateau(across / 23 + 0.11 * rock(grid, x / 9, z / 9) - 0.11)
+    let bank = 1 - m.exp(-across / 8)
+    let shear = rock(grid, x / 13, z / 13) * 1.8
+    var a = (x + shear + 34) * 0.025
+    var b = (z + shear + 24) * 0.031
+    var height = 0
+    var weight = 1
+    var step = 1
+    for octave in 0..8 {
+        let crest = 1 - m.abs(rock(grid, a, b))
+        let ridge = crest * crest * weight
+        height += step * ridge
+        weight = 0.18 + 0.82 * plateau(ridge * 1.75)
+        step *= 0.475
+        let u = a
+        a = 1.64 * a + 1.23 * b + 9.18
+        b = 1.64 * b - 1.23 * u + 14.62
+    }
+    let rise = plateau((-z - 4) / 55)
+    let r = m.max(upland, rise)
+    let raw = bank * 1.85 + (2.2 + r * 13) * height + 5.4 * r + 3 * rise - 2.3
+    return raw + 0.6 * rock(grid, x * 0.45, z * 0.21) * r
+}
+
+// Filter a grid of heights into one normal per texel. Split the
+// diagonal across both slopes so a cell has no preferred direction.
+func mountainMaterial(mesh: browser.Value, heights: browser.Value, size: f64, side: f64) {
+    let env = browser.Global()
+    let m = env.Math
+    let grid = lattice()
+    let v = mesh.vertices
+    let rgb = browser.New(env.Uint8ClampedArray, side * side * 8)
+    let map = browser.New(env.Uint8ClampedArray, side * side * 8)
+    let row = side + 1
+    let step = 200 / side
+    let ratio = side / size
+    for z in 0..side {
+        let p = (z + 0.5) * step - 100
+        for x in 0..side {
+            let u = (x + 0.5) * step - 100
+            let k = 4 * (z * side + x)
+            let id = z * row + x
+            let a = heights[id]
+            let b = heights[id + 1]
+            let c = heights[id + row]
+            let d = heights[id + row + 1]
+            let h = 0.25 * (a + b + c + d)
+            let dx = (b + d) - (a + c)
+            let dz = (c + d) - (a + b)
+            let inv = 1 / m.sqrt(dx * dx + dz * dz + 4 * step * step)
+            let up = step * 2 * inv
+            let grit = rock(grid, u * 5, p * 5)
+            let vein = rock(grid, u * 0.67 + p * 0.44, (h + u * 0.16) * 1.8 + grit * 0.37)
+            let stratum = 0.36 * vein + 0.31 * grit + 0.33 * rock(grid, u * 0.46 - p * 0.18, p * 0.4 + u * 0.28)
+            var lee = 0
+            var accumulated = 0
+            var radius = ratio
+            while radius <= ratio * 64 {
+                if x >= radius && x + radius < side && z >= radius && z + radius < side {
+                    let div = radius * step
+                    let ii = id + row + 1
+                    let w = heights[id - radius] + heights[ii + radius]
+                    let t = heights[id - radius * row] + heights[ii + radius * row]
+                    let pocket = (0.25 * (w + t) - h) * up / div
+                    lee += pocket
+                    accumulated += m.max(0, pocket)
+                }
+                radius *= 2
+            }
+            let cover = plateau(0.39 * (h - 14 + 4 * rock(grid, u * 0.2, p * 0.22)) + 0.8 * up + lee * 0.52 + stratum * 0.38)
+            let snow = cover * plateau(4.5 * (up - 0.35) + lee * 0.4 + stratum * 0.55)
+            let rockTone = 80 + stratum * 36 + grit * 13 + 12 * plateau((h - 5) * 0.2)
+            let ice = 216 + stratum * 15
+            let ao = m.max(0.32, 1 / (1 + 0.71 * accumulated))
+            rgb[k] = ao * (rockTone * (1 - snow) + ice * snow)
+            rgb[k + 1] = ao * ((rockTone - 2) * (1 - snow) + (ice + 10) * snow)
+            rgb[k + 2] = ao * ((rockTone - 6) * (1 - snow) + (ice + 25) * snow)
+            rgb[k + 3] = 255
+            map[k] = 128 + 127 * dx * inv
+            map[k + 1] = 128 + 127 * dz * inv
+            map[k + 2] = 207 - 25 * snow + 17 * grit
+            map[k + 3] = 0
+        }
+    }
+    // The material carries the complete normal field on an XZ chart.
+    // Keep one up vector for every level so the GPU applies it once.
+    for i in 0..v.length / 8 {
+        v[8 * i + 3] = 0
+        v[8 * i + 4] = 1
+        v[8 * i + 5] = 0
+    }
+    mesh.colors = browser.New(env.Uint8Array, rgb.buffer)
+    mesh.polish = browser.New(env.Uint8Array, map.buffer)
+}
+
+func buildRange(size: f64, side: f64) -> browser.Value {
+    let env = browser.Global()
+    let grid = lattice()
+    let row = side + 1
+    let step = 200 / side
+    let heights = browser.New(env.Float32Array, row * row)
+    let ratio = side / size
+    let samples = browser.New(env.Float32Array, (size + 1) * (size + 1))
+    for z in 0..row {
+        for x in 0..row {
+            let h = elevation(grid, x * step - 100, z * step - 100)
+            heights[z * row + x] = h
+            if z % ratio == 0 && x % ratio == 0 {
+                samples[(z / ratio) * (size + 1) + x / ratio] = h
+            }
+        }
+    }
+    let mesh = scene.heightfield(samples, 200 / size)
+    mountainMaterial(mesh, heights, size, side)
+    shale(side, mesh.polish.subarray(4 * side * side))
+    return mesh
+}
+
+// Periodic noise is sampled in world space. Use centered differences
+// across the wrap so the tile repeats without a normal seam.
+func shale(side: f64, dst: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    let rng = lattice()
+    let relief = browser.New(env.Float32Array, side * side)
+    var cells = 16
+    var amp = 1
+    var seed = 98
+    while cells <= side {
+        let mask = cells - 1
+        for y in 0..side {
+            let py = y * cells / side
+            let j = m.floor(py)
+            let a = py - j
+            let row = (j * 1279 + seed) & 65535
+            let next = (((j + 1) & mask) * 1279 + seed) & 65535
+            let v = a * a * (3 - 2 * a)
+            for x in 0..side {
+                let px = x * cells / side
+                let i = m.floor(px)
+                let b = px - i
+                let u = b * b * (3 - 2 * b)
+                let k = (i + 1) & mask
+                let lo = (1 - u) * rng[(row + i) & 65535] + u * rng[(row + k) & 65535]
+                let hi = (1 - u) * rng[(next + i) & 65535] + u * rng[(next + k) & 65535]
+                let e = lo + v * (hi - lo)
+                relief[y * side + x] += amp * (0.65 * e + 0.35 * m.abs(e))
+            }
+        }
+        seed += 15623
+        cells *= 2
+        amp *= 0.648
+    }
+    for y in 0..side {
+        let prev = ((y + side - 1) % side) * side
+        let next = ((y + 1) % side) * side
+        for x in 0..side {
+            let i = y * side + x
+            let k = i * 4
+            let h = relief[i]
+            let left = relief[y * side + (x + side - 1) % side]
+            let right = relief[y * side + (x + 1) % side]
+            let up = relief[prev + x]
+            let down = relief[next + x]
+            let dx = (left - right) * 2.1
+            let dy = (up - down) * 2.1
+            let inv = 127 / m.sqrt(1 + dx * dx + dy * dy)
+            dst[k] = 128 + inv * dx
+            dst[k + 1] = 128 + inv * dy
+            dst[k + 2] = 128 + 33 * h
+            dst[k + 3] = m.min(255, m.max(0, 128 + 72 * h + 185 * (h - 0.25 * (left + right + up + down))))
+        }
+    }
+}
+
+func sunFrame(dir: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let frame = browser.New(env.Float32Array, 68)
+    let scale = m.hypot(dir[0], dir[1], dir[2])
+    let z = [dir[0] / scale, dir[1] / scale, dir[2] / scale]
+    let length = m.hypot(z[0], z[2])
+    let x = [z[2] / length, 0, -z[0] / length]
+    let y = [z[1] * x[2], z[2] * x[0] - z[0] * x[2], -z[1] * x[0]]
+    for i in 0..3 {
+        frame[32 + 4 * i] = x[i] / 146
+        frame[33 + 4 * i] = y[i] / 72
+        frame[34 + 4 * i] = -z[i] / 360
+        frame[48 + i] = z[i]
+    }
+    frame[45] = -0.19
+    frame[46] = 0.5
+    frame[47] = 1
+    frame[51] = 6.8
+    frame.set([0.45, 0.58, 0.84, 0.0011, 0.1, 320, 0, 1], 56)
+    return frame
+}
+
+// Source and page arrays cross the worker boundary once. Keep their
+// backing stores on the main thread for the life of the renderer.
+func prepare(options: browser.Value) {
+    let env = browser.Global()
+    let start = env.performance.now()
+    let data = buildRange(1024, 2048)
+    let built = env.performance.now()
+    let buffers = [data.vertices.buffer, data.indices.buffer, data.colors.buffer, data.polish.buffer]
+    if !options.resident {
+        let tree = scene.clusterMesh(data, browser.Object.{ triangles: 2048, pages: options.pages, perFrame: 8, errorPixels: 4, overview: options.overview })
+        if !tree {
+            browser.Throw(browser.New(env.Error, "Terrain hierarchy is missing"))
+        }
+        data.clusters = tree
+        for node in tree.nodes {
+            buffers.push(node.vertices.buffer, node.indices.buffer)
+        }
+        if tree.overview {
+            buffers.push(tree.overview.vertices.buffer, tree.overview.indices.buffer)
+        }
+    }
+    data.generationMs = built - start
+    data.hierarchyMs = env.performance.now() - built
+    env.postMessage(data, buffers)
+}
+
+func generate(options: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    return browser.New(env.Promise, |resolve: browser.Value, reject: browser.Value| {
+        let worker = browser.New(env.Worker, "./terrain.mjs", browser.Object.{ type: "module" })
+        let failed = |event: browser.Value| {
+            worker.terminate()
+            reject(browser.New(env.Error, event.message ?? "Terrain worker failed"))
+        }
+        worker.onmessageerror = failed
+        worker.onerror = failed
+        worker.onmessage = |event: browser.Value| {
+            worker.terminate()
+            if event.data.error {
+                reject(browser.New(env.Error, event.data.error))
+            } else {
+                resolve(event.data)
+            }
+        }
+        worker.postMessage(options)
+    })
+}
+
+func flight(params: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    // Count steps to keep the cuts on exact frame boundaries. A 54 s
+    // live measurement covers two laps. A 30 s long run covers one.
+    let length = if params.has("live") {
+        1080
+    } else if params.has("long") || params.has("soak") {
+        1200
+    } else {
+        200
+    }
+    let shots = [["The saddle", [17, 27, 66, 0, 18, -10, 46], [11, 26, 63, -2, 18, -11, 46]], ["East face", [-14, 31, 36, 22, 21, -39, 31], [-18, 32, 33, 24, 21, -39, 33]], ["Divide", [22, 39, 65, -12, 14, -23, 38], [27, 41, 61, -9, 16, -25, 39]]]
+    let fixed = env.Number(params.get("view") ?? 0)
+    if !env.Number.isInteger(fixed) || fixed < 0 || fixed > shots.length {
+        browser.Throw(browser.New(env.Error, "Choose a terrain view from 1 to 3"))
+    }
+    return browser.Object.{ length: length, shots: shots, fixed: fixed }
+}
+
+func sample(state: browser.Value, step: f64, poseTime: browser.Value) -> f64 {
+    let m = browser.Global().Math
+    let r = state.renderer
+    let rig = state.rig
+    let frame = state.frame
+    let info = state.info
+    let length = state.route.length
+    let shots = state.route.shots
+    let fixed = state.route.fixed
+    let position = if (poseTime ?? null) == null {
+        step
+    } else {
+        poseTime * 120
+    }
+    let t = m.max(0, position - 60) / length
+    let index = if fixed > 0 {
+        fixed - 1
+    } else {
+        m.floor(t) % shots.length
+    }
+    let shot = shots[index]
+    let u = if fixed > 0 {
+        0
+    } else {
+        t - m.floor(t)
+    }
+    let a = shot[1]
+    let b = shot[2]
+    if info.shot != shot[0] {
+        info.shot = shot[0]
+        scene3d.resetHistory(r)
+    }
+    for i in 0..3 {
+        rig.eye[i] = a[i] + u * (b[i] - a[i])
+        rig.target[i] = a[i + 3] + u * (b[i + 3] - a[i + 3])
+    }
+    rig.lens = a[6] + u * (b[6] - a[6])
+    camera.applyCamera(rig, frame)
+    frame[66] = poseTime ?? (step / 120)
+    return frame.byteLength + state.pose.byteLength
+}
+
+func setup(device: browser.Value, context: browser.Value, canvas: browser.Value, params: browser.Value) {
+    let env = browser.Global()
+    let status = env.document.querySelector("pre")
+    let options = browser.Object.{ resident: params.has("resident"), pages: env.Number(params.get("pages") ?? 255), overview: env.Number(params.get("overview") ?? 256) }
+    let route = flight(params)
+    let start = env.performance.now()
+    status.textContent = "High Pass · Generating 2,097,152 triangles…"
+    let data = browser.Await(generate(options))
+    let done = env.performance.now()
+    status.textContent = "High Pass · Preparing WebGPU…"
+    let unit = browser.New(env.Float32Array, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+    let rows = browser.New(env.Float32Array, 20)
+    rows.set(unit)
+    rows.set([1, 1, 1, 0], 16)
+    let plain = browser.Object.{ vertices: data.vertices, indices: data.indices, clusters: data.clusters, rows: rows, joints: [0], surface: [0, 1, 1, 0] }
+    let sun = [-0.7, 0.4, -0.45]
+    let sky = scene.daylight(browser.Object.{ width: 512, sun: sun, brightness: 1, ground: [0.28, 0.38, 0.55], turbidity: 2.1, disc: true })
+    let light = browser.Object.{ map: sky, softShadows: true, sunRadius: 0.006, sun: [1.1, 0.84, 0.62] }
+    let film = browser.Object.{ exposure: -0.53, focus: 68, blur: 0, occlusion: 0.85, contactRadius: 0.6, grain: 0.004, bloom: 0.12, vignette: 0.21, saturation: 1.0, temporal: browser.Object.{  } }
+    let haze = browser.Object.{ density: 0.005, base: 4, halfHeight: 7 }
+    let detail = browser.Object.{ layer: 0, source: 1, worldSize: 21, strength: 0.68 }
+    let cfg = browser.Object.{ width: canvas.width, height: canvas.height, format: "bgra8unorm", meshes: [plain], maxLights: 1, layers: 2, shadowSide: 2048, cacheShadows: true, jointCount: 1, textureSide: 2048, pixels: data.colors, materials: data.polish, details: [detail], environment: light, film: film, prepass: true, haze: haze }
+    let r = browser.Await(scene3d.createScene3DAsync(device, context, cfg))
+    let frame = sunFrame(sun)
+    let rig = browser.Await(camera.createCamera(browser.Object.{ eye: [15, 27, 66], target: [0, 18, -10], near: 0.1, far: 320, lens: 46, stop: 11 }))
+    let sourceBytes = data.vertices.byteLength + data.indices.byteLength
+    let info = browser.Object.{ triangles: data.indices.length / 3, resident: options.resident, sourceBytes: sourceBytes, geometryBytes: sourceBytes, geometryPages: r.geometryPages ?? null, textureSide: 2048, shadowSide: 2048, postprocess: true, hdr: true, haze: haze.density, generationMs: data.generationMs, hierarchyMs: data.hierarchyMs, workerMs: done - start, setupMs: env.performance.now() - start }
+    if r.geometryPages {
+        info.geometryBytes = r.geometryPages.bytes
+    }
+    return browser.Object.{ renderer: r, rig: rig, frame: frame, pose: unit, lights: browser.New(env.Float32Array, 0), route: route, info: info }
+}
+
+func settle(state: browser.Value) {
+    let env = browser.Global()
+    let r = state.renderer
+    let info = state.info
+    if r.paging && r.paging.pending {
+        browser.Await(r.paging.pending)
+    }
+    if r.geometryPages {
+        if r.geometryPages.failed || r.geometryPages.samples == 0 || r.geometryPages.uploads < 3 {
+            browser.Throw(browser.New(env.Error, "No terrain pages reached the GPU"))
+        }
+        if !info.warm {
+            info.warm = env.Object.assign(browser.Object.{  }, r.geometryPages)
+        } else {
+            info.uploads = r.geometryPages.uploads - info.warm.uploads
+            info.evictions = r.geometryPages.evictions - info.warm.evictions
+            info.samples = r.geometryPages.samples - info.warm.samples
+        }
+    }
+}
+
+func main() {
+    let env = browser.Global()
+    if env.document {
+        env.highPass = browser.Object.{ setup: setup, sample: sample, settle: settle }
+    } else {
+        env.onmessage = |event: browser.Value| {
+            browser.Try(|unused: browser.Value| {
+                prepare(event.data)
+            }, |err: browser.Value| {
+                env.postMessage(browser.Object.{ error: env.String(err.message ?? err) })
+            })
+        }
+    }
+}

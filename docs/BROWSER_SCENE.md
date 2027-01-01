@@ -250,6 +250,8 @@ The builder samples the interior at successively wider intervals and keeps every
 
 Shadows, probes and planar reflections use a fixed overview so they can retain ridges that the coarsest camera page misses. Set `overview` to the desired number of cells per side, a power of two from 16 through 512. The default is 256. The builder caps this at half the original cell count and skips the extra mesh when the root already has comparable detail. Set `overview: 0` to keep only the root for those views.
 
+Run [High Pass](../bench/scene3d/live/README.md#fly-over-high-pass) to compare a streamed two-million-triangle range with the resident mesh. The benchmark reports GPU geometry bytes, page transfers and frame times along the same three camera moves.
+
 ### Check the cache size
 
 Read `world.geometryPages` after `scene.show`, or `renderer.geometryPages` with `std.scene3d`. The report is present only if the scene has clustered meshes. Read it again after a resize.

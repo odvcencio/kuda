@@ -1,4 +1,6 @@
-# Dock 07 at 1440p
+# WebGPU benchmarks at 1440p
+
+Explore [Dock 07](#watch-or-explore) or [fly over High Pass](#fly-over-high-pass). Both scenes generate their geometry and materials locally.
 
 Run the preview from the Kuda source root with a standalone compiler on your path.
 
@@ -63,6 +65,29 @@ The GPU modes drive a cable and its moving light with a 16³ wind grid and 64 in
 - `physics=coarse` adds a conventional coarse pressure correction to the direct mode.
 
 Use `iterations=12` to change the default eight pressure sweeps. The short benchmark reports `physicsMs` when timestamp queries are supported. After timing, the page reports the final RMS velocity divergence, RMS projected contact residual and number of refined pairs. Compare errors as well as time.
+
+## Fly over High Pass
+
+Use the Kuda compiler built from this checkout so it includes `std.scene.heightfield`. If you already built the compiler, run just the second command.
+
+```sh
+KUDA_BIN="$(command -v kuda)" kuda run build.kd -- build
+KUDA_BIN="$PWD/dist/kuda" dist/kuda run bench/scene3d/live/preview -- --terrain
+```
+
+Open [High Pass](http://localhost:3131/?terrain&live) to fly through three views. Press **H** for statistics or **F** for fullscreen. The preview still serves Dock 07 at the root. Both scenes run at 2560 × 1440.
+
+A worker generates a 1,025 × 1,025 grid with 2,097,152 triangles, 2,048 × 2,048 material maps and the [geometry hierarchy](../../../docs/BROWSER_SCENE.md#check-the-cache-size). The renderer uses world-space detail, a fixed overview for shadows, height fog and temporal filtering. It resets the filter at each cut.
+
+| Run | What changes |
+| --- | --- |
+| [Streamed](http://localhost:3131/?terrain&target&timings) | The camera draws from a cache of 255 geometry pages. The GPU requests more detail as the view moves. |
+| [Resident](http://localhost:3131/?terrain&resident&target&timings) | The full mesh stays on the GPU and casts shadows. The cameras, lighting and materials stay the same. |
+| [Live measurement](http://localhost:3131/?terrain&live&measure&timings) | Follow browser callbacks for 54 seconds. Add `sample` to stop after six seconds. |
+
+The scheduled runs cover 600 steps, 200 per view. Add `long` for 3,600 steps or `view=1`, `view=2` or `view=3` to hold the opening pose of one view. In streamed mode, try `pages=127` to reduce the cache or `overview=128` to reduce the shadow mesh. Use an odd page count from 3 to 1,023. The overview accepts powers of two from 16 through 512, or 0 to use the root page.
+
+Compare `terrain.geometryBytes` with `terrain.sourceBytes`. These count GPU geometry buffers only. Streaming also keeps the hierarchy in CPU memory, reported separately as `terrain.geometryPages.hostBytes`. The totals in `geometryPages` include warm-up. The counters `terrain.uploads`, `terrain.evictions` and `terrain.samples` start after warm-up. Check `terrain.setupMs` for the one-time cost of generating and preparing the scene.
 
 ## Harmonic Wave Field
 
