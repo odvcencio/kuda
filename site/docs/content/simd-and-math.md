@@ -104,15 +104,27 @@ A load or a store outside the slice stops the program, as an index does. `kuda v
 | `KD2413` | `sat_add` or `sat_sub` on floating-point numbers |
 | `KD2414` | `--simd` names something that this build does not have |
 
-## Turn vector instructions off
+## 3-way SIMD and loop vectorization
 
-The compiler uses SSE2 on amd64 and NEON on arm64. To compare with plain instructions, build with `--simd=scalar`. The results are the same.
+Kuda emits native vector instructions across all three primary compute backends:
+
+| Target | Vector instructions | What vectorizes |
+| --- | --- | --- |
+| `linux/amd64`, `windows/amd64` | SSE2 / AVX2 (`vzeroupper` after wide loops) | Explicit `Vec<T, N>`, fixed-trip and dynamic strip-mined `for i in 0..n` loops over `f32`, `f64`, `i32`, and `u32` |
+| `linux/arm64`, `darwin/arm64` | NEON | Explicit `Vec<T, N>`, fixed-trip (`0..4`, `0..8`) and dynamic strip-mined `for i in 0..n` loops over `f32`, `f64`, `i32`, and `u32` |
+| `wasm32` | `simd128` (`0xfd`) | Elementwise `[M]f32` loops (`+`, `-`, `*`, `/`, scalar broadcasts, `math.sqrt`, in-place, scalar tail) |
+
+On `amd64` and `arm64`, `-O2` (the default optimizing MIR compiler) automatically hoists loop-invariant address calculations and strip-mines dynamic `for i in 0..n` loops when accesses are non-aliasing (exact same-offset in-place reads/writes are allowed) and no bounds check remains inside the loop. Check what vectorized with `--proof-opt=count` or inspect `vectors` and `mir_fallback` per function in `kuda build --facts`:
 
 ```sh
-kuda build --simd=scalar -o kernel kernel.kd
+kuda build --facts -o kernel kernel.kd
+kuda build --proof-opt=count -o kernel kernel.kd
+kuda build --simd=scalar -o kernel-scalar kernel.kd
 ```
 
-Vectors build for native programs. The target `wasm32` does not take them, so write a plain loop there.
+Flags such as `--instrument`, `--tape`, `--pprof`, and `--fast` bypass MIR optimization; `mir_fallback` names the exact reason (`direct_flag`, `direct_vector`, or the MIR refusal reason). During MIR emission, the compiler automatically runs `mirAuditEmit` (`kudac/standalone/mir_verify.kd`) to verify the emitted representation.
+
+Explicit `Vec<T, N>` types currently build on native targets; on `wasm32`, write plain elementwise `[M]f32` loops so the compiler lowers them to `simd128` (`0xfd`) instructions with a scalar tail.
 
 ## The same result every time
 
@@ -181,9 +193,9 @@ The module has no arcsine and no arccosine: use the built-in ones. There is no p
 `FmaF64`, `SinPiF64`, `CosPiF64`, `SinTurnsF64` and their `F32` forms are in the source of `std.math`, but do not build yet (`KD2415`).
 :::
 
-## Statistics, signals and matrices
+## Statistics, signals, intervals and autodiff
 
-`std.sci` works on slices that you own, so it allocates nothing:
+`std.sci` works on slices that you own, so it allocates nothing and compiles for both native targets and zero-import `wasm32`:
 
 ```kuda
 pkg main
@@ -200,6 +212,10 @@ func main() uses /io/stdout:wo {
     if sci.FFT(re[..], im[..]) {
         println("spectrum {} {}", re[0], re[3])
     }
+
+    let iv = sci.IvRange(1.0, 2.0)
+    let sq = sci.IvSqrt(iv)
+    println("interval sqrt [1,2] -> [{:.6}, {:.6}]", sq.lo, sq.hi)
 }
 ```
 
@@ -207,6 +223,14 @@ func main() uses /io/stdout:wo {
 mean 5.000000
 deviation 2.683282
 spectrum 1.000000 1.000000
+interval sqrt [1,2] -> [1.000000, 1.414214]
 ```
 
-It has sums that lose little precision, mean, variance, median and quantiles, dot products, FFT and its inverse, convolution, resampling, and small vectors. The [standard library](/docs/stdlib) chapter lists every function.
+Beyond Kahan/Neumaier sums, Welford variance, quantiles, dot products, FFT/IFFT, convolution, and resampling, `std.sci` includes:
+
+- **Outward-rounded intervals (`Interval64`, `Interval32`)**: IEEE-style directed rounding helpers (`AddDownF64`/`AddUpF64`, `MulDownF64`/`MulUpF64`, `DivDownF64`/`DivUpF64`, `SqrtDownF64`/`SqrtUpF64`), error-free transforms (`TwoSum64`, `TwoProd64`), and `Iv*`/`Iv32*` interval arithmetic.
+- **Strided views (`View2DF64`, `View2DF32`, `View3DF64`)**: Bounds-checked indexing, transpose, slicing, and `View2DMatMul` without copying backing buffers.
+- **Reverse-mode AD (`GradTape64`)**: Caller-owned tape (`TapeInit`, `TapeVar`, `TapeConst`, `TapeAdd`, `TapeSub`, `TapeMul`, `TapeDiv`, `TapeSqrt`, `TapeSqr`, `TapeRelu`, `TapeDot`, `TapeBackward`) for exact gradients without heap allocation.
+- **TurboQuant primitives** (formerly `x.turboquant`): `FwhtInplaceF32`, `Pack2bit`/`Pack3bit`/`Pack4bit`, `Unpack*`, `QjlSignDotU64`, and `AdcScoreLut4bit` for compact vector search.
+
+The [standard library](/docs/stdlib#stdsci) chapter and [`/api/std.sci`](/api/std.sci) list every function.

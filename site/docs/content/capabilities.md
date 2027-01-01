@@ -50,7 +50,7 @@ The rows of other functions tell you less:
 | `/env` | Environment variables: `os.env` |
 | `/rand` | Random bytes from the system: `os.random` |
 | `/factotum` | A program that keeps secret keys for others: `factotum.*`, which `std.factotum` uses |
-| `/window`, `/audio`, `/gpu` | A window, sound and the graphics processor: `window.*`, `audio.*`, `gpu.*` |
+| `/window`, `/audio`, `/gpu` | Windows, sound, and GPU resources: `/window:rw`, `/window:ctl`, `/audio`, `/gpu:rw`, `/gpu:ctl` |
 | `/unsafe/raw` | To follow a raw pointer |
 
 `print` and `println` need `/io/stdout:wo`. `eprint` and `eprintln` need `/io/stderr:wo`. Only the last message of a program that stops by itself needs no permission, for example after a false `assert`, a `panic` or an index out of range.
@@ -113,9 +113,9 @@ Without `--seal`, the part after `/fs` is only a promise between functions. The 
 allow = ["/fs:ro", "/clock:ro", "/proc:exec"]
 ```
 
-A function outside this list is refused with `KD4202`. An empty list allows nothing, and a project without the list has no limit. That makes a new permission visible in a review: it changes `kuda.toml`.
+A function outside this list — including **transitive** capabilities reached through imported packages and dependencies — is refused with `KD4202`. An empty list allows nothing, and a project without the list has no limit. That makes every new permission visible in review: it changes `kuda.toml`.
 
-The list does not know all paths yet. In a project with a list, a function with a path below `/fs`, such as `/fs/etc:ro`, or with `/window`, `/audio` or `/gpu` is refused, also when the list names that path.
+The allowlist recognizes `/window:rw`, `/window:ctl`, and `/gpu:ctl` in addition to `/fs`, `/net`, `/proc`, `/io`, `/clock`, `/env`, `/rand`, and `/factotum`. Check the `capabilities` section of `kuda style` (`/docs/style#6-keep-dependencies-and-capabilities-local`) for keeping dependency allowlists least-privilege.
 
 ## Start another program
 
@@ -168,6 +168,8 @@ The build writes the list to `hello.seal.json`. Unless `main` declares `/fs` or 
 ```sh
 kuda cell-run --ro ./data ./report
 ```
+
+From Kuda code, [`std.cell`](/api/std.cell) supervises both Linux sealed workers (`Spawn`, `VerifySeal`, `Probe`, shared memory) and **pinned desktop cells** on macOS arm64 and Windows amd64 (`SpawnPinned` compares the worker executable against trusted bytes embedded with `@embed_bytes`, launching under `sandbox-exec` on macOS or an AppContainer single-process job object on Windows). See [CELLS_RUNTIME.md](https://github.com/odvcencio/kuda/blob/main/docs/CELLS_RUNTIME.md) for the exact isolation boundaries.
 
 :::warning
 A seal checks which calls a program makes, not their arguments. A program with plain `/fs:ro` may open every file that its user can read. Name a folder on `main`, or use `cell-run`, to limit the folders.

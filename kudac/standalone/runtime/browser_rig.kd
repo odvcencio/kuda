@@ -1,0 +1,122 @@
+pkg kudac
+
+// Match the package order of a direct wasm32 build of rig.kd.
+const (
+    RigMath3D: u32 = 1
+    RigMath: u32 = 2
+    RigCamera: u32 = 3
+    RigAngles: u32 = 4
+)
+
+// The browser linker has no native program or native instance table.
+// Collect references in the four bundled sources only. Retaining a
+// same-named symbol is conservative. The regular Wasm linker still
+// resolves the exact package, type and body for each call.
+func browser_rig_references(blob: []u8, raw: []u8, root: bool) -> bool {
+    let src = asi_normalize(raw)
+    if asi_overflow() {
+        return false
+    }
+    let parsed = gtsv3_parse(blob, src)
+    if !parsed.ok || parsed.error_count != 0 || !ast_build(blob, parsed.root, src).ok {
+        return false
+    }
+    var scanned: [AST_MAX_DECLS]bool
+    var changed = true
+    while changed {
+        changed = false
+        for i in 0..g_ast_decl_count {
+            if scanned[i] {
+                continue
+            }
+            if !root && ast_kind[i] != AST_DECL_CONST && ast_kind[i] != AST_DECL_GLOBAL && !lw_link_needed(src, i) {
+                continue
+            }
+            scanned[i] = true
+            changed = true
+            walk_begin(ast_cst_node[i], sema_compute_cst_decl_start(i))
+            while walk_next() {
+                let node = walk_node()
+                if walk_leaving || !lw_is_ident_sym(cst_sym[node] as u32) {
+                    continue
+                }
+                let key = lw_hash_span(src, walk_start(), walk_start() + cst_size[node])
+                var slot: usize
+                while slot < lw_selection_count && lw_selection[slot] != key {
+                    slot += 1
+                }
+                if slot == lw_selection_count {
+                    if slot == lw_selection.len {
+                        return false
+                    }
+                    lw_selection[slot] = key
+                    lw_selection_count += 1
+                }
+            }
+            if walk_overflow {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func browser_rig_unit(name: str, raw: []u8, owner: u32) -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    WasmLinkUnit(owner)
+    lw_selected = owner != 0
+    if owner == 0 && !WasmLinkBind(0, "camera", RigCamera) {
+        return false
+    }
+    if owner == RigCamera && !WasmLinkBind(0, "math", RigMath) {
+        return false
+    }
+    if (owner == 0 || owner == RigCamera) && !WasmLinkBind(0, "math3d", RigMath3D) {
+        return false
+    }
+    let names: [1]str = [name]
+    let ends: [1]usize = [raw.len]
+    return CheckPackage("wasm32", raw, names[..], ends[..], false) == 0
+}
+
+// Run after browser import planning, before the first module is emitted.
+// The Wasm and browser backends share a syntax tree and output buffer.
+func browser_rig() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let rig = @embed_bytes("--browser=stdlib/browser/rig.kd")
+    let camera = @embed_bytes("std.camera=stdlib/camera.kd")
+    let matrices = @embed_bytes("std.math3d=stdlib/math3d.kd")
+    let math = @embed_bytes("std.math=stdlib/math.kd")
+    let blob = cli_builtin_grammar()
+    if gtsv3_load(blob) != 0 {
+        return false
+    }
+    ast_init_syms(blob)
+    lw_init_syms(blob)
+    WasmAngles(@embed_bytes("kudac/standalone/runtime/math_angles.kd"))
+    WasmLinkBegin(RigAngles)
+    defer {
+        lw_selected = false
+        lw_selection_count = 0
+        lower_units_reset()
+    }
+    lw_selected = true
+    lw_selection_count = 0
+    if !browser_rig_references(blob, rig, true) || !browser_rig_references(blob, camera, false) || !browser_rig_references(blob, matrices, false) || !browser_rig_references(blob, math, false) {
+        return false
+    }
+    let saved = cli_built
+    defer {
+        cli_built = saved
+    }
+    if !browser_rig_unit("std.math3d", matrices, RigMath3D) || !browser_rig_unit("std.math", math, RigMath) || !browser_rig_unit("std.camera", camera, RigCamera) || !browser_rig_unit("rig.kd", rig, 0) {
+        return false
+    }
+    let data = Built()
+    if data.len < 8 || data.len > br_rig.len || data[0] != 0 || data[1..4].as_str() != "asm" {
+        return false
+    }
+    for i in 0..data.len {
+        br_rig[i] = data[i]
+    }
+    br_rig_len = data.len
+    return true
+}

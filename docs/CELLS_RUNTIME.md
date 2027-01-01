@@ -1,6 +1,13 @@
 # Run a program in a sandbox
 
-`kuda cell-run` starts a Kuda program in a sandbox on Linux/amd64. You write no policy: the program can use what its `main` declares after `uses`, and nothing else. This page shows one program from the source to the sandbox. The [compiler manual](../kudac/standalone/README.md) has the full rules.
+`kuda cell-run` starts a Kuda program in a sandbox on Linux/amd64. You write no policy: the program can use what its `main` declares after `uses`, and nothing else. This page shows one program from the source to the sandbox. From Kuda code, [`std.cell`](PACKAGES_AND_STDLIB.md#files-and-data-formats) supervises both Linux sealed workers (`Spawn`, `VerifySeal`, `Probe`, `ShmCreate`, `ShmAttach`) and [pinned desktop workers](#pinned-desktop-workers) (`SpawnPinned` on macOS arm64 and Windows amd64). The [compiler manual](../kudac/standalone/README.md) has the full rules.
+
+On Linux, the helper that starts a worker closes unrelated supervisor
+descriptors before setting the worker's file limit. This lets a program
+with many open files or GPU resources start a cell with a smaller
+`nofile` limit. The supervisor retains its files.
+
+Use `kuda test --cell engine` on Linux/amd64 to run a package’s self-contained tests in fresh cells (arm64 also has `cell-run` support in code). See [Run each test in a Linux cell](../kudac/standalone/README.md#run-each-test-in-a-linux-cell) for the supported options.
 
 ## An example
 
@@ -69,6 +76,8 @@ func main() -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
 | `/env:ro` | The environment of the command. Without it, the environment is empty. |
 | `/io/stdin:ro` | The standard input of the command. Without it, the input is empty. |
 
+In `kuda.toml`, `[capabilities] allow` also recognizes `/window:rw`, `/window:ctl`, `/gpu:rw`, and `/gpu:ctl` (`kudac/pkg.kd`, enforced transitively by `KD4202`). `kuda cell-run` does not mount X11 or GPU devices; Linux `--direct-display` builds (which require both `/window:rw` and `/gpu:rw`) talk directly to `VK_KHR_display` or `VK_EXT_headless_surface` without a desktop server.
+
 A flag never gives more than the program declares. If you name a folder that the program has no right to, nothing starts:
 
 ```text
@@ -84,7 +93,7 @@ A program built with `--seal` protects itself also when you start it directly. T
 
 The seal looks at the number of a system call, not at its arguments. A sealed program that may open files can open any file that you can read. The sandbox closes that gap.
 
-If the program always works in the same folders, you can also name them in the build. This is newer than v0.20.0. `--seal-ro` names a folder or file that it may read, `--seal-rw` one that it may also change, and you can repeat both. Each path must be absolute:
+If the program always works in the same folders, you can also name them in the build. `--seal-ro` names a folder or file that it may read, `--seal-rw` one that it may also change, and you can repeat both. Each path must be absolute:
 
 ```sh
 kuda build --seal --seal-ro="$PWD/in" --seal-rw="$PWD/out" -o copy copy.kd
@@ -114,3 +123,63 @@ The sandbox needs user namespaces and version 3 of Landlock, the part of Linux t
 ## The earlier `cell-run`
 
 The Go-based compiler, now retired, had another command with this name. It took a source file and used the separate `cells` project. Nothing of it is left in this repository. Its measurements are in [Benchmarks](../BENCHMARKS.md).
+
+## Pinned desktop workers
+
+On macOS arm64 and Windows amd64, compile the worker first. Embed the
+trusted image into its supervisor so a changed worker fails the comparison
+before launch. For example, build the Windows supervisor with these commands.
+
+```sh
+kuda build --platform=windows/amd64 -o worker.exe worker.kd
+kuda build --platform=windows/amd64 --embed worker=worker.exe -o supervisor.exe supervisor.kd
+```
+
+Give the supervisor a trusted, absolute path to the installed worker.
+
+```kuda
+var config: cell.CellConfig
+config.binary_path = path
+config.shm_fd = -1
+var worker = cell.SpawnPinned(config, @embed_bytes("worker"))
+guard worker.err == 0 else { return 1 }
+defer cell.Close(&mut worker.val)
+```
+
+The supervisor needs `/fs:ro` and `/proc:exec`. Use `WriteFrame` and
+`ReadFrame` on the returned pipes. Workers use `ReadFrameStdio` and
+`WriteFrameStdio`. A successful spawn starts the platform launcher. Use
+an application handshake to confirm that the worker initialized.
+
+- On macOS the launcher uses `posix_spawn`, an empty environment, two
+  explicit pipe actions and a deny-by-default `sandbox-exec` profile. It
+  allows the worker image, system libraries, system queries and a read
+  of the root directory itself. Launch requires the system sandbox utility.
+- On Windows each launch creates an AppContainer profile. Its job limits
+  it to one process and ends it when the last job handle closes. Normal
+  teardown removes the profile. The startup block includes only the
+  application data, profile, Windows and system drive directory variables.
+  Install on a local drive. Windows can still grant access to resources
+  shared with all application packages.
+- `allow_net` enables outbound IP on macOS or the Windows internetClient
+  capability. Workers cannot request extra arguments, filesystem grants,
+  shared memory, inherited environment, Linux resource limits or weaker
+  isolation. Unsupported configurations fail before launch.
+
+A Windows supervisor running a local service can use
+`net.listen("unix:service.sock")` with or without parallel tasks. Use a
+private working directory. Kuda Factotum clients take an absolute local
+drive path. A Windows worker's `internetClient` grant does not request a
+loopback exemption.
+
+The supervisor trusts its embedded bytes and the installation directory.
+Keep both executables outside directories writable by untrusted users.
+The comparison and OS launch use separate path operations. There is no
+protection against replacement by a concurrent writer between those steps.
+Linux `Spawn`, `VerifySeal`, `Probe` and `cell-run` keep their ELF and
+namespace contracts.
+
+To check a desktop host, build `scripts/testdata/desktop_cell.kd` for it,
+then run that program with the absolute path of a nonempty private test
+file. The supervisor checks its own access first. The worker must fail
+both the file read and the connection to the supervisor's loopback listener.

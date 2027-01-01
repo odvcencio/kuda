@@ -6,7 +6,7 @@ This page shows how to serve a web page, run Kuda code in a browser and draw a 3
 - **The library `std`**, with the HTTP server `std.http`, plus `std.web` (sessions, WebSocket, safe HTML), `std.scene3d` (3D frames), and `std.textlayout` (fonts and text layout). [PACKAGES_AND_STDLIB.md](PACKAGES_AND_STDLIB.md) lists all of them.
 - **The Kuda website in [`site/`](../site)**, a complete server in Kuda, with the WebGPU player `gpu.js`.
 
-The web framework and the larger 3D engine are in a separate project, [Shimu](#build-a-larger-app-with-shimu).
+Kuda includes the [WebGPU scene builder](BROWSER_SCENE.md), camera controls and renderer. [Shimu](#build-a-larger-app-with-shimu) adds the web framework.
 
 | You want to | Use |
 |---|---|
@@ -14,6 +14,7 @@ The web framework and the larger 3D engine are in a separate project, [Shimu](#b
 | Run a numeric function in the browser | [`--target=wasm32`](#compile-a-numeric-function-to-webassembly) |
 | Get a page that loads a WebAssembly module | [`kuda web-build`](#create-a-page-with-kuda-web-build) |
 | Handle clicks and change the page | [`--target=browser`](#write-browser-code-in-kuda) |
+| Build a lit scene with orbit controls | [`std.scene` in the browser](BROWSER_SCENE.md) |
 | Draw triangles and meshes | [`std.scene3d`](#draw-a-3d-scene) |
 | Present a live GPU graph | [WebGPU with Selena](SELENA_GRAPHS.md#open-a-graph-in-a-browser) |
 | Write shaders | [Selena](#write-shaders) |
@@ -84,7 +85,7 @@ func main() -> void ! (http.AcceptErr | Errno) uses /net:rw, /io/stdout:wo {
    <!doctype html><title>Kuda</title><h1>Hello, &lt;b&gt;Ada&lt;/b&gt;</h1>
    ```
 
-This server handles one request at a time over HTTP/1.1. Kuda has no TLS server: `std.tls` and `std.https` are clients. Put a proxy that ends TLS in front of a public server.
+This server handles one request at a time over HTTP/1.1. `std.http` itself speaks plain HTTP/1.1; pair it with `std.tls` (which implements TLS 1.3 client and server with `Accept`, `AcceptMtls`, `OfferAlpn`, and hybrid post-quantum `X25519MLKEM768`) or put a proxy that ends TLS in front of a public server.
 
 In a checkout of this repository, `kuda doc stdlib/http.kd` lists the calls of `std.http`. [Send a file over HTTP](PACKAGES_AND_STDLIB.md#send-a-file-over-http) shows how to answer with a file. The library `std.web` ([source](../stdlib/web.kd)) has parts that a larger server needs:
 
@@ -106,7 +107,7 @@ pkg wave
 
 // Write a sine wave into out and return its peak.
 func Fill(mut out: []mut f32, step: f32) -> f32 {
-    var peak: f32 = 0.0
+    var peak: f32
     for i in 0..out.len {
         let v = math.sin(i as f32 * step)
         out[i] = v
@@ -182,7 +183,7 @@ WebAssembly allows up to 16 MiB for global storage, including padding to eight-b
 pkg main
 
 func main() -> i32 {
-    var total: i32 = 0
+    var total: i32
     for i in 1..11 {
         total += i * i
     }
@@ -212,7 +213,7 @@ With `--scene3d` the page also gets an 800 by 600 canvas and a WebGPU device, an
 
 ## Write browser code in Kuda
 
-`--target=browser` compiles one Kuda file to one JavaScript file. The package `x.browser` gives access to every object of the page.
+`--target=browser` compiles a Kuda file or package directory to one JavaScript file. The package `x.browser` gives access to every object of the page.
 
 ```kuda-browser
 pkg counter
@@ -319,7 +320,73 @@ kuda build --target=browser counter.kd counter.js
 kuda build --target=browser view.kd view.js
 ```
 
-Serve both files together. Load the entry with `<script type="module" src="./view.js"></script>`. Local module paths start with `./`, `../` or a single `/`. The browser resolves them relative to the emitted file or the site root. It checks exports when loading the modules. The compiler does not bundle dependencies. Import aliases are read only.
+Serve both files together. Load the entry with `<script type="module" src="./view.js"></script>`. Local module paths start with `./`, `../` or a single `/`. The browser resolves them relative to the emitted file or the site root. It checks exports when loading the modules. Quoted imports remain ES imports in the generated module. Import aliases are read only.
+
+### Build a browser package
+
+A directory build includes the visible `.kd` files in that folder in filename order. All must name the same package. Test files ending in `_test.kd` belong to `kuda test`. Passing a file still selects only that file.
+
+For example, set `name = "app"` in the `[package]` section of `kuda.toml`. Save these files next to that manifest.
+
+`math/scale.kd` provides a helper for other packages in the project.
+
+```kuda-browser
+pkg math
+func Scale(x: f64) -> f64 { return x * 2 }
+```
+
+`view/prepare.kd` imports the helper by its Kuda package name.
+
+```kuda-browser
+pkg view
+import app.math
+func prepare(x: f64) -> f64 { return math.Scale(x) + 1 }
+```
+
+`view/api.kd` exports an async operation. It calls its sibling directly.
+
+```kuda-browser
+pkg view
+import x.browser
+@export("resolve")
+func Resolve(x: f64) -> browser.Value {
+    return browser.Await(browser.Global().Promise.resolve(prepare(x)))
+}
+```
+
+```sh
+kuda check --target=browser --json view
+kuda build --target=browser --compact -o view.mjs view
+```
+
+`await resolve(4)` returns `9` after you import `resolve` from `./view.mjs`. Only the entry package publishes ES exports or starts `main`. Kuda imports link at build time and can call capitalized functions and read capitalized constants. Use `import app.math as ops` to rename a package. Choose distinct aliases for different packages in a directory.
+
+The linker follows local dotted imports inside the same project, including projects with a `src/` directory. It checks the project lock when present. It rejects cycles, imports across a nested manifest, access outside the parent of an `internal` package, and references to missing members. External Kuda dependencies and selective imports are unsupported. Browser-relative JavaScript imports still resolve beside the emitted module.
+
+### Link a 3D scene or camera
+
+With `--target=browser`, import `std.scene` to assemble a scene, `std.scene3d` for the WebGPU renderer, `std.water` for ripples or `std.camera` for the camera adapter. The compiler bundles these modules. A single file can use them offline without a project manifest. Call the names each module publishes with `@export`, such as `scene.create(null)` and `scene3d.meshLayout()`. The linker omits unused functions in the bundled modules. Only the entry file's own exports appear in the JavaScript API.
+
+Save this as `rig.kd` to create a camera with default settings.
+
+```kuda-browser
+pkg web
+import x.browser
+import std.camera
+
+@export("createRig")
+func CreateRig() -> browser.Value {
+    return browser.Await(camera.createCamera(null))
+}
+```
+
+```sh
+kuda build --target=browser rig.kd rig.mjs
+```
+
+The installed compiler builds the camera's WebAssembly code from bundled Kuda sources and includes it in `rig.mjs`. The camera needs no separate file or network request. Calls to `scene.show` also include the camera. Using only `scene.create` omits the rig.
+
+To use a custom camera module, pass `browser.Object.{ source: "custom.wasm" }` instead of `null`. The URL resolves relative to the page. To supply its bytes directly, pass `browser.Object.{ source: @embed_bytes("custom") }` and add `--embed custom=custom.wasm` to the build. `@embed_bytes` returns a JavaScript `Uint8Array` and preserves every byte. The encoded bytes count toward the module's 1 MiB output limit. A custom source takes precedence over the bundled default.
 
 ### Make the JavaScript smaller
 
@@ -333,7 +400,7 @@ kuda build --target=browser --compact counter.kd counter.js
 
 To ship text such as WGSL with the module, write `@export("SHADER")` above `const Shader: str = @embed_str("paint")`. Run `kuda build --target=browser --embed paint=paint.wgsl paint.kd paint.mjs`. Pass the same `--embed` arguments to `check`. The compiler quotes the UTF-8 content and preserves line breaks. Embedded files together can occupy up to 1 MiB and the emitted module must also fit in 1 MiB.
 
-Compile one file at a time. Import `x.browser` to use browser operations. A library can omit `main` if it exports a function or a constant. A file with `func main()` calls it once on load. A file with no module imports and no exports becomes a classic script, and any other file becomes an ES module.
+Import `x.browser` to use browser operations. A library can omit `main` if it exports a function or a constant. An entry package with `func main()` calls it once on load. An entry with only the browser host and no exports becomes a classic script. Load builds with imports or exports as ES modules.
 
 | Part | What works |
 |---|---|
@@ -383,8 +450,11 @@ Use this target for events and page changes. Put the numeric work in a `wasm32` 
 ## Draw a 3D scene
 
 For a full WebGPU example, [build the language site](../site/README.md#build)
-and open `/scene3d`. The Shimu server streams the mesh pages requested by
-the [Selena graph](SELENA_GRAPHS.md#focus-a-still-in-webgpu). Its motion
+and open `/scene3d`. `kuda.m31labs.dev` uses Shimu for its web-framework
+layer (routing, SSR, SEO, syntax highlighting, auth/CSRF, rate limiting,
+API search, and static files), while Kuda renders the 3D scenes (Parallax,
+Knight, and classic WebGPU) and serves the mesh pages requested by the
+[Selena graph](SELENA_GRAPHS.md#focus-a-still-in-webgpu). Its motion
 file runs in WebAssembly. Only its HTML player pages opt into same-origin
 framing with `std.http.BeginEmbeddedHTMLFile`.
 
@@ -587,6 +657,68 @@ In the packet, bit 31 of the texture width marks an ID in place of the pixels. I
 - The player checks the size, the padding and the CRC32C of a frame before it uses the GPU.
 - `reset(epoch)` drops all GPU resources. `close()` frees them and ends the player.
 
+### Draw opaque scene3d meshes with GPU culling
+
+Import `std.scene3d as renderer` in a browser module. The compiler includes the [renderer](../stdlib/browser/scene3d.kd) in the output. For a camera and lighting setup you can use straight away, start with [your first WebGPU scene](BROWSER_SCENE.md).
+
+1. Configure a WebGPU canvas and call `renderer.createScene3D(device, context, config)`. Set `width`, `height`, `format`, `shadowSide`, `jointCount`, `meshes`, `textureSide`, `layers` and `pixels`. Supply tightly packed square RGBA8 sRGB layers. Recreate the renderer after resizing or changing capacity.
+2. Call `renderer.renderScene3D(scene, frame, poses, lights)` once per step. The renderer updates transforms, culls instances, bins point lights, draws a directional shadow map and issues indexed indirect draws. Off-camera objects still cast shadows. Use opaque geometry because GPU compaction can reorder instances.
+3. Call `renderer.destroyScene3D(scene)` when done. The caller owns the canvas and device.
+
+Each mesh takes `vertices` as eight floats per vertex (position, normal, UV), triangle `indices` as Uint16Array or Uint32Array and `rows` as 20 floats per instance (column-major affine matrix and tint). Set `surface` to four numbers for texture layer, U repeat, V repeat and emission. Optional `joints` assign one pose index per instance. Use slot zero for identity. The final basis must have orthogonal columns. A joint can move a rigid body part or an entire object.
+
+To deform a mesh, supply `motionExtent` with three finite bounds on absolute local X, Y and Z. Include the starting vertices and all future positions. Use a single resolution for this mesh. Call `renderer.updateVertices(scene, mesh, vertices)` with the original mesh object and a Float32Array of the same length. Kuda checks every value and bound before uploading the buffer.
+
+For a GPU simulation, `renderer.vertexBuffer(scene, mesh)` returns the same storage and vertex buffer. Encode writes in `scene.beforeCull`, which receives the command encoder. Your shader must respect the bounds. GPU writes leave the CPU copy unchanged. The renderer owns the buffer and frees it when you call `destroyScene3D`.
+
+For an export, call `browser.Await(renderer.snapshot(scene))` after drawing. The snapshot contains `poses`, `lights` and a `streams` map. Read `snapshot.streams.get(mesh)` with the mesh object you passed to the renderer. This Float32Array holds the GPU vertices for that frame, including changes made in `beforeCull`. Kuda copies all three parts in one submission and checks the vertices against the original bounds. The snapshot must fit in one GPU buffer. Take snapshots on demand to avoid waiting for a readback on every frame.
+
+The renderer checks the shadow and reflection views separately. To draw every eligible instance in either pass, set `cullShadows` or `cullReflections` to `false` when creating the scene.
+
+For an opaque KGPU v2 mesh setup, use `renderer.sceneMeshes(gpu.decodeKGPU(packet))` to import geometry, transforms and tints. Supply textures and lighting separately. This imports full snapshots with 64- or 80-byte rows. Use the existing KGPU player for deltas, custom shaders or transparency.
+
+Use Float32Array for floating-point buffers. The pose palette holds one column-major world matrix per joint. Each light uses eight floats for world XYZ, positive range, linear RGB intensity and source radius. Use zero radius for a point source. The 16 × 9 × 16 grid of view-space clusters supports 32 lights by default. Set `config.maxLights` to an integer from 1 through 256 to change the capacity.
+
+| Frame floats | Meaning |
+| --- | --- |
+| 0–47 | View, perspective projection and orthographic light view-projection matrices. The camera looks down negative Z. Use WebGPU depth 0–1. |
+| 48–51 | Unit vector toward the directional light and intensity |
+| 52–55 | World camera position and padding |
+| 56–59 | Linear fog color and density |
+| 60–63 | Near distance, depth slice width (far minus near divided by 16), reserved light count, shadow enable (0 or 1) |
+| 64–65 | Renderer scratch space |
+| 66–67 | Time in seconds and nonnegative caustic strength when enabled |
+
+Set `config.caustics = true` before creating the renderer to enable animated volumetric caustics. Start with strength 1. Use a symmetric perspective projection, a rigid camera transform and a direction toward the sun with Y at least 0.1. The scene uses Y up. Leave the option off to omit the extra compute pass and 3D texture.
+
+This effect approximates a rippling horizontal refractor with three waves. The GPU integrates single scattering and directional shadow visibility every half world unit along 160 × 90 rays. Each opaque surface samples the accumulated light up to its depth, capped at 16 units. Direct caustic highlights use the same wave field at the surface and fade over distances 20–32. The model assumes a uniform medium throughout the view. It does not trace photons, infer water boundaries or shade empty sky pixels.
+
+### Simulate ripples on a reflecting plane
+
+For an interactive example, [add a water field to a scene](BROWSER_SCENE.md#make-a-tap-disturb-a-reflection). Browser builds include `std.water`. The GPU integrates a damped, linear shallow-water wave equation on a rectangular grid with closed edges. Each impact moves water between cells. This model assumes a fixed mean depth and a single height per point. It cannot represent overhangs, breaking waves or spray.
+
+Call `water.create(device, options)` once. Coordinates, radii and depths use metres.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `width`, `height` | 256, 768 | Cell counts along X and Z. Each must be an integer of at least two. Both grids must fit the device limits. |
+| `x`, `z` | 0, 0 | Minimum corner of the patch. The first cell centre is half a cell inside it. |
+| `cell`, `depth` | 0.028, 0.018 | Cell spacing and mean water depth. |
+| `hz`, `damping` | 120, 1.6 | Fixed steps per second and exponential amplitude decay rate per second. Use zero damping to omit that decay. |
+
+Creation rejects unstable settings. Keep `9.81 * depth / (cell * hz)²` below 0.5. If a smaller cell or greater depth takes you over this limit, raise the tick rate.
+
+Choose one clock for each field.
+
+- With a scene clock, call `water.drop(field, x, z, radius, height)` for each contact, then `water.advance(field, encoder, elapsedSeconds)` once per draw. Use elapsed seconds starting at zero. Repeated draws in a tick keep the queued contacts for the next tick. After a pause, the field advances at most 12 ticks and applies queued contacts on the last one. A full queue makes `drop` return `false`.
+- With a simulation clock, call `water.step(field, encoder, impacts)` once per tick. Supply a `Float32Array` of up to 128 consecutive X, Z, radius and signed height tuples. An empty array advances the waves. Submit the command buffer before the next call because the field reuses its upload buffer.
+
+Both paths resolve small contacts across at least 1.5 cells of radius. Heights are relative to the resting plane. The public height is limited to one depth above or below it.
+
+For `std.scene3d`, set `config.reflection` to `browser.Object.{ height: 0, water: field, strength: 1 }` and supply material maps. The field and renderer must use the same device. Upward-facing smooth surfaces at that height use wave slopes to change lighting and reflections. Strength ranges from 0 to 8. The plane's geometry and the volumetric caustics are independent of the field.
+
+Custom shaders can sample `field.view`, an RGBA16Float texture that stays bound across ticks. Its channels hold the X and Z slopes, height in metres and vertical speed in metres per second. Map world XZ through `field.bounds`, which contains the minimum X, minimum Z and the two spans. Call `water.destroy(field)` when the last renderer using it has stopped.
+
 ## Write shaders
 
 Selena is the shader language of Kuda. `kuda selena` compiles a `.sel` file to WGSL for browsers and to Metal for Apple devices.
@@ -625,17 +757,39 @@ If a file has several materials, choose one with `--material <name>`. A Kuda pro
 
 For CUDA kernels, use `--target=ptx`, which [NATIVE.md](NATIVE.md) describes.
 
+## Recent 3D and desktop capabilities
+
+The browser and native 3D stacks share the same material, camera, and rendering concepts:
+
+| Capability | Where to look |
+| --- | --- |
+| Local browser package linking, `@embed_bytes`, and auto-bundled `std.scene`, `std.scene3d`, `std.camera`, `std.render` | [Build a browser package](#build-a-browser-package), [Link a 3D scene or camera](#link-a-3d-scene-or-camera) |
+| Browser OpenPBR surface layers (`std.openpbr`: coat, fuzz, anisotropy, thin film; opaque pass rejects transmission, subsurface, and non-unit opacity) | [`examples/browser_openpbr`](../examples/browser_openpbr/main.kd), [BROWSER_SCENE.md](BROWSER_SCENE.md#give-a-surface-a-clear-coat) |
+| Temporal antialiasing and motion blur (`film.temporal`, `scene3d.resetHistory`, ~24 extra B/px GPU memory) | [`examples/browser_motion`](../examples/browser_motion/main.kd), [BROWSER_SCENE.md](BROWSER_SCENE.md#keep-moving-edges-steady) |
+| GPU shallow-water reflections (`std.water`, damped linear wave equation, CFL check `9.81 * depth / (cell * hz)² < 0.5`) | [`examples/browser_water`](../examples/browser_water/main.kd), [Simulate ripples on a reflecting plane](#simulate-ripples-on-a-reflecting-plane) |
+| GPU vertex snapshot tracing (`renderer.snapshot(scene)` reads GPU vertices, poses, and lights for `render.capture` without touching CPU buffers) | [Draw opaque scene3d meshes with GPU culling](#draw-opaque-scene3d-meshes-with-gpu-culling) |
+| Thin-lens camera defocus in CPU and GPU path tracers (`std.camera`; zero aperture or focus keeps pinhole) | [CAMERA.md](CAMERA.md) |
+| MaterialX 1.39 textured OpenPBR export (`std.mtlx.MtlxExportOpenPBRTextures`) | [PACKAGES_AND_STDLIB.md](PACKAGES_AND_STDLIB.md#export-a-textured-openpbr-material) |
+| Native desktop parity: Linux Vulkan/XCB (`gpu.present_spirv`) & `--direct-display` (`VK_KHR_display` / `VK_EXT_headless_surface`), macOS Metal (`OpenWindowGraph`), Windows (`window.overlay`) | [NATIVE.md](NATIVE.md#windows-on-a-screen), [SELENA_GRAPHS.md](SELENA_GRAPHS.md#direct-vulkan-display-on-linux) |
+
 ## Build a larger app with Shimu
 
-[Shimu](https://github.com/odvcencio/shimu) is a web framework written in Kuda, in its own repository. It adds file routes, layouts, forms, sessions, live updates and a second 3D renderer.
+Pure Kuda already covers self-contained servers, browsers, WebAssembly modules, and the entire 3D rendering stack with zero external dependencies. [Shimu](https://github.com/odvcencio/shimu) is a separate pure-Kuda web framework layered on top of `std.http` and `std.web` when you want routing, SSR, reactive `.kdm` tooling, and web utilities instead of wiring those primitives yourself.
+
+| Layer | Pure Kuda (`std.*` / `x.browser`) | Shimu (`github.com/odvcencio/shimu`) |
+| --- | --- | --- |
+| HTTP & transport | `std.http` (HTTP/1.1), `std.tls` (TLS 1.3 / mTLS / ALPN / PQ), `std.web` (WS, SSE, CSRF/session helpers) | File-based routing, zero-alloc chunked SSR, CSRF/OAuth/session actions (`web/auth`, `web/action`, `web/oauth`), HTTP/2 + ALPN (`net/tls_server`), PQ mesh hub (`web/mesh_hub`) |
+| Markup & reactivity | `.kdm` server-rendered HTML ([KUDA_MARKUP.md](KUDA_MARKUP.md)), `x.browser` ES modules | `shimu split` 7-artifact SMT-verified reactive `.kdm` (`@query`, `@derive`, `@action`, `@live`, `@optimistic`), KDB v1 binary DOM patches + `optimistic.js` (2,501 B) |
+| Data & persistence | Caller-owned buffers, `std.json`/`toml`/`csv`/`xml`/`cbor`, optional DeltaDB client | Reactive DAG (`web/graph`), DeltaDB CMS, atomic PGWire v3 group-commit |
+| Web utilities | Minimal primitives in `std.web` and `std.http` | SEO/feeds, assetpipe/imagepipe, content, rate limiting, traps, syntax highlighting, API reference, telemetry, WebMCP, UI components |
+| 3D rendering | Owned entirely by Kuda: `std.selena`, `std.render`, `std.mtlx`, `std.usda`, `std.camera`, `std.scene`, `std.scene3d` (KGPU v2 + `gpu.js`), `std.stage`, `std.studio`, `std.keyframes`, `std.color`, `std.gpu`, `std.window`, `stdlib/browser/*` (`std.water`, `std.openpbr`) | Not provided by Shimu — call Kuda directly |
+| App ops | `kuda check`, `test`, `verify`, `build --seal --facts`, `verify-receipt` | `shimu verify --app`, `shimu plan`, `shimu release` (receipts + CycloneDX SBOM), `shimu replay` |
 
 ```sh
 shimu new nightwatch --template dashboard --name nightwatch
 ```
 
-The other templates are `fullstack`, `game` and `api`. In a `game` project, the folder `client/` becomes a `wasm32` module.
-
-The renderer of Shimu (`web/scene3d/gpu.mjs`) reads its own frame format, KST1. It does not read KGPU frames, and `gpu.js` does not read KST1 frames.
+The five web templates are `api`, `fullstack`, `dashboard`, `slides`, and `reactive`. In `reactive`, `shimu split` compiles `.kdm` components into capability-gated server, browser, and WASM artifacts. `kuda.m31labs.dev` uses Shimu for its web-framework layer (routing, SSR, SEO, syntax highlighting, auth/CSRF, rate limiting, API search, and static files), while Kuda renders the 3D scenes (Parallax, Knight, and classic WebGPU).
 
 ## What this repository no longer has
 

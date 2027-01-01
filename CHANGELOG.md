@@ -7,7 +7,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Outbound-only macOS cells can resolve HTTPS host names over TCP when the sandbox denies a UDP bind.
+
+- Linux supervisors with many open files can [start cells](docs/CELLS_RUNTIME.md) with a smaller file limit. The helper releases unused descriptors before it creates the worker's pipes.
+
+### Added
+
+- On Linux, [`kuda test --cell`](kudac/standalone/README.md#run-each-test-in-a-linux-cell) runs each test in a fresh cell with a private filesystem containing the test executable, no project-directory grants, no network, no inherited environment, and no inherited standard input.
+- Windows supervisors can start a program with `proc.start_pipes`, exchange messages and collect its exit status.
+- [Hidden Vulkan capture](docs/SELENA_GRAPHS.md#testing-a-virtual-display) reads the centered image and margins from a direct-display swapchain. Programs can replay Linux mouse packets through the same `std.evdev` decoder as the console.
+- [Direct display](docs/SELENA_GRAPHS.md#direct-vulkan-display-on-linux) accepts an explicit Linux mouse through `KUDA_MOUSE_DEVICE`. Vulkan can require an exact GPU name.
+- Windows programs can host a local Unix stream socket in parallel tasks, including a [Factotum service](docs/CELLS_RUNTIME.md#pinned-desktop-workers).
+
+- [Direct Vulkan display](docs/SELENA_GRAPHS.md#direct-vulkan-display-on-linux) on Linux amd64 with `--direct-display`, including headless presentation.
+- [Pinned desktop cells](docs/CELLS_RUNTIME.md#pinned-desktop-workers) on macOS arm64 and Windows amd64 with framed pipes and optional outbound network. Windows Factotum clients can connect to local Unix-domain sockets.
+
+- [Export a textured OpenPBR material](docs/PACKAGES_AND_STDLIB.md#export-a-textured-openpbr-material) with `std.mtlx`. The MaterialX graph connects base color, metalness, specular roughness and tangent-space normal images. It can also carry occlusion and height maps.
+
+- Browser scenes can enable [temporal antialiasing and motion blur](docs/BROWSER_SCENE.md#keep-moving-edges-steady) with `film.temporal`. Call `scene3d.resetHistory` before a cut. The [kinetic sculpture](examples/browser_motion/main.kd) demonstrates both.
+
+- [Photograph a moving subject](docs/BROWSER_SCENE.md#photograph-a-moving-subject) with `scene.expose` or `scene3d.exposeScene3D`. Browser scenes can average up to 256 full poses in linear light and present the result once.
+
+- [Browser exposures](docs/BROWSER_SCENE.md#photograph-a-moving-subject) now split large color sums into row bands. This lets an 8K exposure use the default WebGPU buffer limits while keeping full precision.
+
+- Browser scenes can [turn highlights with the grain](docs/BROWSER_SCENE.md#turn-a-highlight-with-the-grain). Bake ridge directions and optional raised or engraved details with `openpbr.bakeGrain`, then share a high-resolution tile across materials.
+
+- [Paint decals on browser materials](docs/BROWSER_SCENE.md#paint-a-decal-on-a-material) with `material.decal` or `config.decals`. Set color, coverage, roughness and metallic response at a separate resolution from the base maps.
+
+- [Bake relief from triangles](docs/BROWSER_SCENE.md#bake-relief-from-triangles) with `openpbr.bakeRelief`. Transfer fine facet normals to a grain tile without adding those triangles to the live scene.
+
+- Browser scenes can [use an HDR panorama](docs/BROWSER_SCENE.md#light-a-scene-with-a-panorama) for lighting, reflections and traced stills. `scene.daylight` builds a sky from a sun direction. Enable soft shadows and contact shading to show where objects meet.
+
+- Set `film.temporal.settle` to [smooth stationary views](docs/BROWSER_SCENE.md#smooth-edges-when-the-camera-stops) with nine samples. Once the picture settles, the browser scene stops drawing until the next input or resize.
+
+- Browser scenes can enable [GPU filtering for the OpenPBR energy table](docs/BROWSER_SCENE.md#give-a-surface-a-clear-coat) with `environment.filteredEnergy`. Custom pipelines can use `openpbr.filteredShader()`.
+
+- Reflections from panoramas and filtered probes now follow the grain of [brushed metal and clear coats](docs/BROWSER_SCENE.md#give-a-surface-a-clear-coat) in browser scenes.
+
+- Browser scenes can [soften bright reflections](docs/BROWSER_SCENE.md#soften-bright-reflections) with `film.diffusion` and give the halo a warm edge with `film.halation`.
+
+- [Light a surface with a strip](docs/BROWSER_SCENE.md#light-a-surface-with-a-strip) using `scene.areaLight`. Live browser scenes and traced stills share the same light center, edges and radiance.
+
+- [Aim up to eight spotlights](docs/BROWSER_SCENE.md#aim-a-spotlight) with `scene.spotlight`. Set `haze` to a density or a height profile to control how high the beams stay visible. The beams cast shadows on surfaces and in haze. Increase the lamp radius with soft shadows on to soften the edge of a cast shadow.
+
+- Browser overlays can [read scene depth](docs/BROWSER_SCENE.md#fade-a-particle-against-a-solid-surface) with `overlayReadsDepth` to fade particles at a surface or stop a volume at a wall.
+
+- Browser scenes can [keep fog close to the ground](docs/BROWSER_SCENE.md#keep-fog-close-to-the-ground) with `environment.heightFog`. The renderer accounts for height in direct views and planar reflections.
+
+- [Grade browser scenes and traced stills](docs/BROWSER_SCENE.md#grade-colors-with-a-3d-lookup-table) with a shared 3D lookup table. Build one with `scene3d.colorLut` or pass your own samples in `film.lut`.
+
+- [Show rooms through windows](docs/BROWSER_SCENE.md#give-windows-a-sense-of-depth) with `material.interior` on browser scenes. The room shifts with the viewpoint while the frame stays fixed.
+
+- Use `film.temporal.reflections` to [reflect nearby objects on polished surfaces](docs/BROWSER_SCENE.md#reflect-nearby-objects-on-polished-surfaces). The browser renderer reuses the previous HDR frame and falls back to the environment at the edges of the view.
+
+- Set [`causticBounds`](docs/BROWSER_SCENE.md#keep-caustics-inside-a-pool) to confine caustic light on surfaces and in the air to a world-space box in browser scenes.
+
+- Use [`material.detail`](docs/BROWSER_SCENE.md#add-fine-surface-detail) to add small grooves, fibers or pores over a browser scene material. Several materials can share a detail layer and use different repeat counts.
+
+- Let a bright wall [tint nearby contact shadows](docs/BROWSER_SCENE.md#light-a-scene-with-a-panorama) in browser scenes with `film.contactBounce`.
+
+- [`std.water`](docs/WEB_AND_GFX3D.md#simulate-ripples-on-a-reflecting-plane) simulates shallow waves on the GPU in browser builds. The [interactive example](examples/browser_water/main.kd) uses the new `std.scene` draw hook to turn a tap into ripples in a reflection.
+
+- [Native desktop graphics](docs/SELENA_GRAPHS.md#native-graphics-outside-the-metal-graph) can present Vulkan compute output directly on Linux amd64, blend indexed overlays on Windows amd64 and deliver pointer and keyboard events to Metal windows on Apple silicon.
+
+- A Kuda browser project can now link local packages, embed binary assets and import `std.camera`, `std.scene`, `std.scene3d` and `std.render`. Follow [Build an interactive scene](docs/BROWSER_SCENE.md) to frame and light a scene in a single module.
+
+- [Sample the aperture across several draws](docs/CAMERA.md#sample-the-aperture-across-several-draws) with `camera.ApertureSample` or the browser's `camera.applyApertureSample`. The camera keeps the focus plane fixed while near and far objects move across it.
+
+- [`std.camera`](docs/CAMERA.md) frames subjects, moves a rig, projects points and casts picking rays. The packed `std.render` path tracer can now focus a thin lens on the CPU and GPU. A zero aperture or focus distance keeps the pinhole camera.
+
 ### Changed
+
+- Reflections of [strip lights](docs/BROWSER_SCENE.md#light-a-surface-with-a-strip) on polished materials keep more of their brightness near the ends of a close light. The live browser renderer now follows the curved outline of the reflected panel.
+
+- [Narrow spotlights](docs/BROWSER_SCENE.md#aim-a-spotlight) stay visible in haze as the camera moves. The browser renderer finds where a view ray crosses a beam, reducing flicker between adjacent depth samples.
+
+- [Brushed surfaces](docs/BROWSER_SCENE.md#give-a-surface-a-clear-coat) keep their highlight direction in close-ups. Small UV charts could cause bright stripes across adjacent triangles in browser OpenPBR scenes.
+
+- [Browser OpenPBR materials](docs/BROWSER_SCENE.md#give-a-surface-a-clear-coat) can skip the work for rough diffuse reflection, fuzz and thin film when all three are off. This also works in scenes where neighboring objects use those effects.
+
+- The browser renderer groups depth reads for [reflections on polished surfaces](docs/BROWSER_SCENE.md#reflect-nearby-objects-on-polished-surfaces). It keeps the same search distances, first crossing and five refinement steps.
+
+- [Browser scenes with more than 32 light slots](docs/BROWSER_SCENE.md#light-a-close-subject) can skip more distant lights when shading nearby surfaces. Camera and light data stay the same.
+
+- Browser `std.render.capture` now uses the vertices last drawn on the GPU. `std.scene3d.snapshot` includes the dynamic vertex data beside the poses and lights.
 
 - The amd64 optimizer packs four adjacent `f32` assignments with a shared operand and builds visibility masks from four or eight comparisons. AVX2 builds can gather eight masked `f32` lanes with signed 32-bit indices. The [kernel benchmarks](bench/kernels/README.md) cover rendering, physics, audio, byte processing and quantized scoring.
 - [Scene3d](bench/scene3d/RESULTS.md) now refits the first level of the tree in each culling batch and compacts visible IDs in lane order. The `std.sci` four-bit packer, unpacker and lookup-table scorer process two codes per byte.

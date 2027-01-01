@@ -41,6 +41,10 @@ var mirDeath: [MirInsts]usize
 
 var mirGain: [MirInsts]usize
 
+var mirCrossesCall: [MirInsts]bool
+
+var mirCrossesCopy: [MirInsts]bool
+
 var mirUseCount: [MirInsts]usize
 
 var mirWish: [MirInsts]usize // a value whose register would save a move
@@ -260,6 +264,7 @@ func mirSplit() {
             if blocks[b].depth <= blocks[to].depth {
                 blocks[n].heat = blocks[b].heat
             }
+            blocks[n].cold = blocks[b].cold || blocks[to].cold
             let jump = mirNew(MJump, Void)
             insts[jump].n = to
             mirInsert(n, 0, jump)
@@ -405,6 +410,9 @@ func mirNumberUses() {
 
 // --- Intervals ---
 func mirWeight(b: usize) -> usize {
+    if blocks[b].cold {
+        return 0
+    }
     if blocks[b].heat != 0 {
         return blocks[b].heat as usize
     }
@@ -462,6 +470,24 @@ func mirIntervals() {
     }
 }
 
+// Check whether a call/atomic or long copy falls strictly inside [lo, hi]
+// (or through block end when liveOut is true).
+func mirRangeEvent(lo: usize, hi: usize, liveOut: bool, callHit: &mut bool, copyHit: &mut bool) {
+    let loIdx = (lo + 1) / 2
+    var hiCall = hi / 2
+    var hiCopy = hi / 2 + 1 - hi % 2
+    if liveOut {
+        hiCall = (hi + 1) / 2
+        hiCopy = (hi + 1) / 2
+    }
+    if mirCallsTo[hiCall] > mirCallsTo[loIdx] {
+        *callHit = true
+    }
+    if mirCopiesTo[hiCopy] > mirCopiesTo[loIdx] {
+        *copyHit = true
+    }
+}
+
 // The last position that reads value x, along every path to its uses.
 func mirInterval(x: usize) {
     let home = insts[x].block
@@ -471,6 +497,10 @@ func mirInterval(x: usize) {
     }
     var to = from + 1
     var gain = mirWeight(home)
+    var callHit = false
+    var copyHit = false
+    var homeLiveOut = false
+    var maxHomeUse = from
     var u = mirFirstUse[x]
     while u != 0 {
         var i = mirUseList[u].inst
@@ -489,6 +519,15 @@ func mirInterval(x: usize) {
         gain += mirWeight(b)
         if at > to {
             to = at
+        }
+        if b == home {
+            if edge != 0 {
+                homeLiveOut = true
+            } else if at > maxHomeUse {
+                maxHomeUse = at
+            }
+        } else {
+            mirRangeEvent(mirBlockFrom[b], at, edge != 0, &mut callHit, &mut copyHit)
         }
         // The value is live from the start of b, and at the end of each
         // block before it.
@@ -513,17 +552,29 @@ func mirInterval(x: usize) {
                 if mirBlockTo[p] > to {
                     to = mirBlockTo[p]
                 }
-                if p != home && blocks[p].seen != x {
-                    mirStack[n] = p
-                    n += 1
+                if p == home {
+                    homeLiveOut = true
+                } else {
+                    mirRangeEvent(mirBlockFrom[p], mirBlockTo[p], true, &mut callHit, &mut copyHit)
+                    if blocks[p].seen != x {
+                        mirStack[n] = p
+                        n += 1
+                    }
                 }
                 e = edgeLink[e - 1]
             }
         }
     }
+    if homeLiveOut {
+        mirRangeEvent(from, mirBlockTo[home], true, &mut callHit, &mut copyHit)
+    } else {
+        mirRangeEvent(from, maxHomeUse, false, &mut callHit, &mut copyHit)
+    }
     mirBirth[x] = from
     mirDeath[x] = to
     mirGain[x] = gain
+    mirCrossesCall[x] = callHit
+    mirCrossesCopy[x] = copyHit
 }
 
 // --- Linear scan ---
@@ -639,9 +690,7 @@ func mirFpLess(x: usize, y: usize) -> bool {
 // Allocate caller-saved FP registers (xmm3..xmm15 / v3..v7,v16..v23).
 // Values live across a call spill to a slot; vector ops only use scratch 0..2.
 func mirFpPick(x: usize) -> bool {
-    let from = mirBirth[x]
-    let to = mirDeath[x]
-    if mirCallsTo[to / 2] > mirCallsTo[(from + 1) / 2] {
+    if mirCrossesCall[x] {
         return false
     }
     let hint = mirFpHinted(x)
@@ -674,18 +723,14 @@ func mirFpPick(x: usize) -> bool {
     return true
 }
 
-// The registers that value x cannot have, because something in its interval
-// changes them.
+// The registers that value x cannot have, because something on a live CFG path
+// of x changes them.
 func mirBarred(x: usize) -> usize {
-    let from = mirBirth[x]
-    let to = mirDeath[x]
     var set: usize
-    // An event at position p touches the values that live before and after
-    // it. A long copy also needs its own operands elsewhere.
-    if mirCallsTo[to / 2] > mirCallsTo[(from + 1) / 2] {
+    if mirCrossesCall[x] {
         set |= mirLoseMask
     }
-    if mirCopiesTo[to / 2 + 1 - to % 2] > mirCopiesTo[(from + 1) / 2] {
+    if mirCrossesCopy[x] {
         set |= mirCopies
     }
     return set

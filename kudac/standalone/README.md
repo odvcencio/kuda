@@ -78,7 +78,7 @@ These options of `kuda build` have no section of their own:
 |---|---|
 | `--embed <name>=<path>` | Puts a file into the program. The source reads it as `@embed_bytes("name")` or `@embed_str("name")` and never sees the path. `check` and `run` take the option too. |
 | `--pprof` | Builds a program that writes a CPU profile in the pprof format when you start it with `--cpuprofile=<path>`. Read the profile with `kuda pprof top <path>` |
-| `--target=browser` | Writes JavaScript for a file that imports `x.browser`. See [Build a browser module](#build-a-browser-module) |
+| `--target=browser` | Writes JavaScript for a `.kd` file or package directory. See [Build a browser module](#build-a-browser-module) |
 | `--target=webgpu` | Writes a web page that draws a Selena graph. See [Open a graph in a browser](../../docs/SELENA_GRAPHS.md#open-a-graph-in-a-browser) |
 | `--target=gopkg` | Writes a Go package that a Go program can import. See `docs/GO_INTEROP.md` |
 
@@ -404,7 +404,7 @@ tests=2 passed=1 failed=1
 
 - A test passes only if it runs to its end. A failed `assert`, an index out of range, a crash, an error that leaves the test, and any call of `os.exit` are failures.
 - Each test runs in its own process, with fresh package variables. A failure does not stop the later tests.
-- There is no time limit. A test that never ends stops the run.
+- There is no per-test time limit when running one target. A test that never ends stops the run. Discovery and `--json` mode apply a 300-second timeout per package.
 - A test needs no `uses` list. It can call any function of its package and of the packages it imports.
 - `verify.invariant(condition, "message")` works like `assert` inside a test.
 - `kuda test` prints a note when it skips `verify` blocks or `func test_name()` functions. It ignores `@skip`, and it does not build `expect`, suites, tables, properties or benchmarks.
@@ -417,6 +417,18 @@ To test a package, pass its folder. The command then also reads the `*_test.kd` 
 
 `kuda test --list calc.kd` prints the tests of one file and runs nothing. `kuda test --emit-harness calc.kd` prints the source of a program that runs them.
 
+### Run each test in a Linux cell
+
+```sh
+./bin/kuda test --cell --require-tests calc.kd
+```
+
+The `calc.kd` example above contains one failing assertion, so this command exits with status 1.
+
+The compiler builds and seals the test program on the host. Each test runs in a fresh `cell-run` sandbox with a private filesystem containing the test executable, no project-directory grants, no network, no inherited environment, and no inherited standard input. The application’s `main` grants do not apply. Use this for self-contained tests such as parsers and interpreters. Tests that need host resources or dynamically linked graphics libraries require a different setup.
+
+The sandbox requires user namespaces and Landlock ABI 3 (Linux 6.2); see [Kernels with less](#kernels-with-less). The command fails if it cannot seal the program or start the cell (status 2 for a launcher setup failure). It never retries a test outside the cell. You can combine `--cell` with package discovery, `--json`, `--fn` and `--changed`. The last option uses a separate `.kuda/test-cell-digests` file. `--cell` cannot be combined with `--list` or `--emit-harness`.
+
 ### Run only some tests
 
 ```sh
@@ -428,7 +440,7 @@ Both options print a count first, such as `selected=1 skipped=1`.
 
 `--fn Name` runs the tests that reach the function `Name`, directly or through other functions. Write `Type.Name` for the method of one type and `pkg.Name` for a function of an imported package of your project. An unknown name has status 2. The selection goes by the name of a method and not by its receiver, so a call of `x.Push()` selects the tests for every method named `Push`.
 
-`--changed` runs the tests whose code differs from the last time they passed. It keeps one line for each test in `.kuda/test-digests`, beside the tested file or inside the tested folder. A line is a digest of the test and of every function, type, constant and package variable that it reaches, also in imported packages of your project. Do not commit `.kuda/`.
+`--changed` runs the tests whose code differs from the last time they passed. It keeps one line for each test in `.kuda/test-digests` (or `.kuda/test-cell-digests` with `--cell`), beside the tested file or inside the tested folder. A line is a digest of the test and of every function, type, constant and package variable that it reaches, also in imported packages of your project. Do not commit `.kuda/`.
 
 - A change of layout alone selects nothing.
 - A function name without `(` counts as a use of that function, also where a local variable has the same name. Such a test can run more often than it must, and never less often.
@@ -1037,7 +1049,9 @@ Three functions help a program that runs on several systems:
 - `proc.run` keeps the input of the child in the folder for temporary files. Windows deletes that file when the last program closes it.
 - The child gets three standard streams, and no file or connection that this program opened. If the processor stops it, the status is the one of Linux, such as 139 after a stack overflow.
 
-`proc.fork`, `proc.start`, `proc.start_pipes` and the calls that go with them fail with error 38.
+`proc.start_pipes` starts an ordinary child with separate stdin and stdout pipes. Pass an empty environment list and an empty working directory to inherit both. Other values return error 38. Close both pipe ends and collect the exit status with `proc.wait_nb`, or stop the child with `proc.cell_kill_wait`. Serialize process launches and waits in the supervisor. For an isolated worker use `std.cell.SpawnPinned`.
+
+`proc.fork` and `proc.start` fail with error 38.
 
 #### Tasks on Windows
 
@@ -3318,7 +3332,7 @@ func main() -> i32 { return down(0) as i32 }
 
 ## Build a browser module
 
-`--target=browser` writes one JavaScript module from a file that imports `x.browser`. `check` reports the same errors and writes nothing:
+`--target=browser` writes JavaScript from a `.kd` file or a directory. `check` runs the same compiler passes without writing an output file.
 
 ```sh
 ./bin/kuda check --target=browser view.kd
@@ -3360,7 +3374,11 @@ func main() {
 | `browser.Invoke(item, "close", ...)` | A call of a method that may be missing |
 | `browser.Try(run, recover)`, `browser.TryAsync(run, recover)`, `browser.Throw(error)` | `try`, `catch` and `throw` |
 
-[The language of the browser target](../../docs/WEB_AND_GFX3D.md#the-language-of-the-browser-target) lists the functions, and says how `defer`, `@embed_str` and exported constants work.
+[The language of the browser target](../../docs/WEB_AND_GFX3D.md#the-language-of-the-browser-target) lists the functions and describes `defer`, `@embed_str` and exported constants.
+
+Browser builds can [link a 3D scene or camera](../../docs/WEB_AND_GFX3D.md#link-a-3d-scene-or-camera) using `import std.scene`, `import std.scene3d`, `import std.water` or `import std.camera`. The compiler includes the camera WebAssembly module automatically when the program uses `scene.show` or `camera.createCamera`. You only need to serve the emitted JavaScript module alongside your page.
+
+For a package, run `kuda build --target=browser -o view.mjs view`. Kuda reads the visible `.kd` files in `view` in filename order and skips `_test.kd` files. With a project named `app`, `import app.math` links the local `math` package. Only the entry package publishes ES exports. See [Build a browser package](../../docs/WEB_AND_GFX3D.md#build-a-browser-package) for a complete example.
 
 The output runs in strict mode and calls `main` when present. Use `import "./view.js" as view` for a local ES module and `@export("render")` on a function to publish it. A library with exports can omit `main`. Load an ES module with `<script type="module">`. See [the two-file example](../../docs/WEB_AND_GFX3D.md#import-and-export-es-modules).
 
@@ -3945,7 +3963,7 @@ A `*_test.kd` file can be a program of its own, with `pkg main` and a `main`:
 - A changed test that you do not name stops no build. `kuda lock --verify` and `kuda audit` report it.
 - `uses` in the lock leaves out the capabilities of the tests. The program itself can use only what `[capabilities]` in `kuda.toml` allows (`KD4202`).
 
-Some commands do not read the lock, for tests or for any other source: `check` of one file without a `main`, and a build of one file with `--target=wasm32`, `--target=browser` or `--target=gopkg`.
+A native `check` of one file without a `main` and a single-file build with `--target=wasm32` or `--target=gopkg` skip the lock. Browser builds check the lock for a directory or a file that imports local Kuda packages.
 
 A lock without `[package.tests]`, for example one from v0.20.0, stays valid, but a build that names a `*_test.kd` file stops with `KD5010` until you run `kuda lock`. The other way round does not work: if the lock has the table, `build`, `run`, `check` and `test` of v0.20.0 stop with `KD5010`.
 
@@ -4252,7 +4270,7 @@ The first suite covers the typed functions of the eleven modules above. The seco
 
 ## Fetch a file over HTTPS
 
-`std.https` fetches one file with TLS 1.3 and checks the certificate of the server. It is written in Kuda and starts no other program.
+`std.https` fetches one file with TLS 1.3 and checks the certificate of the server. It is written in Kuda and starts no other program. If a sandbox denies a UDP bind, DNS uses TCP to the same resolver. The resolver must accept TCP on its DNS port.
 
 **Nobody outside this project has reviewed this code.** It passes the published test vectors and the cases below, but that is not an audit. Do not use it where a mistake in TLS would do serious harm.
 
@@ -6100,7 +6118,7 @@ func main() -> !i32 uses /proc:exec, /fs:rw, /clock:ro, /io/stdout:wo {
 
 #### On Windows
 
-[`proc.run`, `proc.spawn` and `proc.exec`](#build-for-windows) work on Windows. The runtime there has none of the process functions of this section, and no `fs.chmod`, `fs.mode`, `fs.rmdir`, `fs.remove_all`, `fs.symlink` and `fs.readlink`. The program builds, and such a call fails with error 38. `clock.sleep_ms` waits in a program [with tasks](#tasks-on-windows), and returns at once in one without.
+[`proc.run`, `proc.spawn`, `proc.exec` and `proc.start_pipes`](#build-for-windows) work on Windows. Use `proc.wait_nb` to collect a pipe child's exit status. Windows lacks `proc.fork`, `proc.start`, `fs.chmod`, `fs.mode`, `fs.rmdir`, `fs.remove_all`, `fs.symlink` and `fs.readlink`. The program builds, and such a call fails with error 38. `clock.sleep_ms` waits even in a program without tasks.
 
 ## Select native source files by target
 

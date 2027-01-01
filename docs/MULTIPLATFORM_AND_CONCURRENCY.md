@@ -15,14 +15,20 @@ kuda build --platform=windows/amd64 -o hello.exe examples/hello_cell.kd
 
 Without `--platform`, the program is for the system that the compiler runs on.
 
-| Platform | Output | Not available |
-| --- | --- | --- |
-| `linux/amd64` | A static program | nothing |
-| `linux/arm64` | A static program | `--io=uring`, `--pprof`. v0.20.0 also refuses `--seal`. |
-| `darwin/arm64` | A program for macOS 12 or later on Apple silicon | `--seal`, `--io=uring`, `--pprof`, `--instrument=counts`. A `--tape` program can replay but not record. |
-| `windows/amd64` | A 64-bit console program | `--seal`, `--io=uring`, `--pprof`, `--instrument=counts`, `--tape`, `--facts` |
+| Platform | Output | Desktop graphics & cells | Not available |
+| --- | --- | --- | --- |
+| `linux/amd64` | A static program | `std.window` (static X11), Vulkan/XCB (`gpu.present_spirv`), `--direct-display` (`VK_KHR_display` / `VK_EXT_headless_surface`), `std.cell` / `cell-run` | nothing |
+| `linux/arm64` | A static program | `std.window`, `std.cell` (cross-built `--seal` emitted; verify on Arm hardware) | `--io=uring`, `--pprof` |
+| `darwin/arm64` | A program for macOS 12 or later on Apple silicon | Metal `OpenWindowGraph`, `PollDesktopWindow`, pinned `sandbox-exec` cells (`std.cell.SpawnPinned`) | `--seal`, `--io=uring`, `--pprof`, `--instrument=counts`; `--tape` replays only |
+| `windows/amd64` | A 64-bit console program | Win32 GDI `std.window`, `window.overlay`, AppContainer + job pinned cells (`std.cell.SpawnPinned`) | `--seal`, `--io=uring`, `--pprof`, `--instrument=counts`, `--tape`, `--facts` |
+
+Package capability allowlists (`[capabilities] allow` in `kuda.toml`) recognize `/window:rw`, `/window:ctl`, `/gpu:rw`, and `/gpu:ctl` alongside filesystem, network, and process paths (`kudac/pkg.kd`), enforced transitively (`KD4202`).
 
 A Windows program can also [open a window and draw in it](NATIVE.md#windows-on-a-screen), and [send messages over a secure WebSocket](../kudac/standalone/README.md#send-binary-messages-from-a-windows-window).
+
+On macOS, an outbound network cell can use the DNS client in `std.https`. When the sandbox denies a UDP bind, the client connects to the same resolver over TCP. The cell needs no permission to serve incoming connections.
+
+On Windows, `proc.start_pipes` lets a supervisor exchange messages with a child through standard input and output. Pass an empty environment list and an empty working directory. The child inherits both. For a sandboxed worker use [pinned desktop cells](CELLS_RUNTIME.md#pinned-desktop-workers).
 
 When a program or an option does not fit the platform, the build stops and names it:
 
@@ -51,17 +57,17 @@ The [compiler manual](../kudac/standalone/README.md) lists the small differences
 | `kuda build --target=browser page.kd page.js` | A JavaScript file that works with the page | [Web pages and 3D graphics](WEB_AND_GFX3D.md) |
 | `kuda build --target=gopkg dot.kd dot.go` | A Go source file of numeric functions | [Kuda from Go](GO_INTEROP.md) |
 | `kuda build --target=ptx maps.kd maps.ptx` | Kernels for NVIDIA GPUs | [Native code](NATIVE.md) |
-| `kuda build --target=webgpu -o scene.html scene.sel` | An HTML page that runs a graph of Selena shaders. Newer than v0.20.0. | [Selena graphs](SELENA_GRAPHS.md#open-a-graph-in-a-browser) |
+| `kuda build --target=webgpu -o scene.html scene.sel` | An HTML page that runs a graph of Selena shaders | [Selena graphs](SELENA_GRAPHS.md#open-a-graph-in-a-browser) |
 
 ## Run tasks at the same time
 
-`par` starts one task for each block in it, and ends when all of them have ended. No task can outlive its `par`. A channel, `chan<T>(size)`, carries values between tasks. The same source works on Linux, macOS and Windows. v0.20.0 does not build it for Windows, and no version builds it for iOS.
+`par` starts one task for each block in it, and ends when all of them have ended. No task can outlive its `par`. A channel, `chan<T>(size)`, carries values between tasks. The same source works on Linux, macOS and Windows; iOS does not support `par`, `chan`, or `alt`.
 
 ```kuda
 pkg main
 
 func sum(from: i64, to: i64, out: chan<i64>) {
-    var total: i64 = 0
+    var total: i64
     for i in from..to {
         total += i
     }
@@ -95,7 +101,7 @@ Two tasks may not write the same variable. The compiler refuses this with `KD300
 pkg main
 
 func main() uses /io/stdout:wo {
-    var hits: i64 = 0
+    var hits: i64
     par {
         {
             atomic.add_i64(&mut hits, 1)

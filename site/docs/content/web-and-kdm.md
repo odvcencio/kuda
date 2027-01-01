@@ -241,7 +241,7 @@ func main() {
 }
 ```
 
-The same target can catch errors, import other JavaScript modules and export functions to them. [The reference for web pages](https://github.com/odvcencio/kuda/blob/main/docs/WEB_AND_GFX3D.md#the-language-of-the-browser-target) lists every call and what the target does not support.
+The same target can catch errors, import other JavaScript modules, export functions with `@export("name")`, embed binary data with `@embed_bytes`, and **link local package directories** into one browser module. Importing `std.scene`, `std.scene3d`, `std.camera`, or `std.render` in a browser package automatically bundles those modules (including the camera WebAssembly runtime) up to the 1 MiB emitted-file limit. [The reference for web pages](https://github.com/odvcencio/kuda/blob/main/docs/WEB_AND_GFX3D.md#the-language-of-the-browser-target) lists every call and what the target does not support.
 
 To send `page.js` and your HTML from the server, embed them with `--embed`. [Markdown and documentation](/docs/markdown-and-docs) shows how.
 
@@ -249,17 +249,27 @@ For heavy math in the page, build a WebAssembly module instead. [Compilation tar
 
 ## Shimu, the web framework
 
-[Shimu](https://shimu.m31labs.dev) builds on [`std.http`](/api/std.http). It adds file-based routes, HTML components, signed forms, live updates and 3D scenes. Follow the [Shimu setup guide](https://shimu.m31labs.dev/docs/getting-started) to install the `shimu` command. Then create an observing log.
+Kuda's bundled `std.*` modules already give you a zero-dependency foundation for HTTP servers, TLS clients and servers, session/CSRF signing, Markdown++, and the complete 3D rendering stack. Kuda owns 3D rendering entirely — Selena shaders, WebGPU/Vulkan/Metal pass graphs, OpenPBR, path tracing, MaterialX, USD, and desktop windows all ship in `std.*`. Add [Shimu](https://shimu.m31labs.dev) when you want web framework utilities layered on top:
+
+| Capability | Kuda `std.*` (zero deps) | Shimu (web framework utilities) |
+| --- | --- | --- |
+| HTTP & sessions | `std.http`, `std.https`, `std.tls` (TLS 1.3 client/server, `AcceptMtls`, `OfferAlpn`, PQ `X25519MLKEM768`), `std.web` (HTTP, WS, SSE, signed cookies/CSRF, GSXM patches) | File-based routing (`app/`), chunked SSR, CSRF/OAuth/session actions, static `ETag`/precompressed serving, graceful `Lifecycle` drain, native HTTP/2/ALPN/PQ mesh hub (`net/tls_server`, `web/mesh_hub`) |
+| Reactive UI & `.kdm` | Compiler-checked `.kdm` components (`Render*` / `@stream` `Write*`) — see [Kuda Markup](/docs/kuda-markup) | `shimu split` compiling single-file reactive `.kdm` (`@query`, `@derive`, `@action`, `@live`, `@optimistic`) into 7 capability-gated artifacts with SMT-proved escape/leak/binding guards |
+| Live updates & offline sync | `std.web` GSXM binary patch codec | KDB v1 wire patches (`web/kdb`) and local-first optimistic reconciliation (`optimistic.js`) |
+| Data & CMS | `std.json`, `std.toml`, `std.csv`, `std.xml`, `std.cbor`, `std.fs` | Reactive DAG engine (`pages/graph_gen.kd`, atomic PGWire v3 group-commit into [DeltaDB](https://github.com/odvcencio/deltadb)), DeltaDB CMS (`web/cms`), stale-while-revalidate `query.Loader` |
+| Web utilities & DX | `std.mdpp`, `std.textlayout`, `std.http` | SEO/feeds, assetpipe, imagepipe, content, ratelimit, highlight, apiref, telemetry, WebMCP, and UI components |
+| Tooling & verification | `kuda check`, `lint`, `test`, `verify`, `--seal`, `--facts`, `verify-receipt` | `shimu verify --app` (with `--facts` zero-alloc enforcement), `shimu plan`, `shimu release` (reproducible receipts + CycloneDX SBOM), `shimu replay` (`SHRP` deterministic replay) |
+
+Follow the [Shimu setup guide](https://shimu.m31labs.dev/docs/getting-started) to install the `shimu` command and scaffold a web application template (such as `api`, `fullstack`, `dashboard`, `slides`, or `reactive`):
 
 ```sh
 shimu new nightwatch --template dashboard --name nightwatch
-cd nightwatch
-shimu dev
+shimu new taskboard --template reactive --name taskboard
 ```
 
-Start with [routes and server rendering](https://shimu.m31labs.dev/docs/routing-ssr) or [Kuda Markup components](https://shimu.m31labs.dev/docs/kdm-components). For graphics, follow [Shimu’s Selena walkthrough](https://shimu.m31labs.dev/docs/selena-graph) or open [Parallax](/scene3d) to see Shimu serve a live geometry stream.
+Start with [routes and server rendering](https://shimu.m31labs.dev/docs/routing-ssr) or [Kuda Markup components](https://shimu.m31labs.dev/docs/kdm-components). For zero-dependency verifiable HTTP/JSON services, walk through the [Services cookbook](/docs/cookbook-services). For 3D rendering, cameras, and Selena shaders (owned directly by Kuda with zero external dependencies), see [3D scenes](/docs/scene3d) and the [3D & Selena cookbook](/docs/cookbook-3d-selena).
 
-The Kuda website uses Shimu too. The [page templates](https://github.com/odvcencio/kuda/blob/main/site/pages/views.kdm) define the navigation and examples. The [reference renderer](https://github.com/odvcencio/kuda/blob/main/site/pages/reference.kd) writes the index, search results and chapter contents to one HTTP response.
+The Kuda website itself runs on `std.http` and Shimu. Its [page templates](https://github.com/odvcencio/kuda/blob/main/site/pages/views.kdm) define the navigation and examples, and the [reference renderer](https://github.com/odvcencio/kuda/blob/main/site/pages/reference.kd) writes the index, search results, and chapter contents in one HTTP response.
 
 ## Kuda Markup
 
@@ -304,4 +314,4 @@ Give `kuda run`, `kuda check` and `kuda build` the folder, not one file. A value
 
 To stream a large page directly into an HTTP response, mark the component `@stream`. The compiler generates `WriteCard`, which takes a chunk writer, the slot and your parameters. See [buffer and streaming renders](https://github.com/odvcencio/kuda/blob/main/docs/KUDA_MARKUP.md#dual-rendering-buffer-and-streaming).
 
-The compiler refuses markup that could run foreign code, such as `<script>` or `onclick="..."`: [Diagnostics](/docs/diagnostics) lists the codes. The [Kuda Markup reference](https://github.com/odvcencio/kuda/blob/main/docs/KUDA_MARKUP.md) describes the language.
+The compiler refuses markup that could run foreign code, such as `<script>` or `onclick="..."`: [Diagnostics](/docs/diagnostics) lists the codes. For the full guide to props, `@stream`, slots, escaping, scoped styles, and compiler diagnostics, read [Kuda Markup (`.kdm`)](/docs/kuda-markup) (or the repository [reference](https://github.com/odvcencio/kuda/blob/main/docs/KUDA_MARKUP.md)).

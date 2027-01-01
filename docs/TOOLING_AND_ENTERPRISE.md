@@ -21,9 +21,9 @@ kuda build --facts -o app .
 | Command | It answers |
 | --- | --- |
 | `kuda fmt --check` | Is the file in the standard format? |
-| `kuda lint` | Is there code that is probably a mistake? [Design rules](ARCHITECTURE_INVARIANTS.md) lists the findings. |
+| `kuda lint --strict` | Is there code that is probably a mistake or violates style/layout rules? Includes `KD7019` (redundant scalar `var x: T = 0`/`0.0`/`false`), `KD7020` (`func main()` in `*_test.kd`), and `KD7021` (`verify` block in `*_test.kd`). [Design rules](ARCHITECTURE_INVARIANTS.md) lists the findings. |
 | `kuda check` | Does the project compile? It writes no program. |
-| `kuda test` | Do the `test` blocks pass? |
+| `kuda test` | Do the `test` blocks pass? Use `./...` or `dir/...` to discover and test packages recursively. |
 | `kuda verify` | Do the `verify` blocks hold? [Verification](VERIFICATION.md) explains them. |
 | `kuda build --facts` | It writes the program, and `app.facts.json` with the cost of each function |
 
@@ -32,6 +32,7 @@ kuda build --facts -o app .
 To run fewer tests while you work:
 
 - `kuda test cart.kd` runs the tests in one file of the package.
+- `kuda test ./...` (or `dir/...`) discovers packages recursively across subdirectories and workspace members.
 - `kuda test --fn Add .` runs the tests that reach the function `Add`.
 - `kuda test --changed .` runs the tests whose code changed since they last passed. It keeps its record in `.kuda/`; do not commit that folder.
 
@@ -75,7 +76,8 @@ Most agents take a command to start. Use `kuda` with the argument `mcp`. The ser
 | You want to know | Command |
 | --- | --- |
 | What an error code means | `kuda explain-error KD4201` |
-| How to write idiomatic code | `kuda idioms` |
+| How to write idiomatic code | `kuda idioms` (`--json`, optional section) |
+| What the project-level style guide requires | `kuda style` (`--json`, optional section) |
 | What the reference says about a word | `kuda api arena` |
 | What a file offers to others | `kuda doc main.kd` |
 | How structs lie in memory, and which permissions a file or a package declares | `kuda explain main.kd`, `kuda explain .` |
@@ -160,8 +162,8 @@ KUDA_REPLAY=run.tape ./count
 
 ## Know what you ship
 
-- **Same input, same program.** Two builds of the same source with the same compiler give the same bytes. The compiler itself is checked this way, see [How the compiler builds itself](SELF_HOSTING.md).
-- **A list of permissions.** `kuda build --seal` writes `<program>.seal.json` with the capabilities and system calls of the program, and the kernel enforces them. See [The sandbox](CELLS_RUNTIME.md).
+- **Same input, same program, fast rebuilds.** Two builds of the same source with the same compiler give the same bytes. `kuda build` caches compiled outputs under `CacheDomain = "kuda-build-cache-v3"` (`kudac/standalone/cache.kd`), normalizing comments and whitespace while preserving line structure (up to 256 MiB / 512 programs; pass `--no-cache` to bypass). The compiler itself is checked byte-for-byte; see [How the compiler builds itself](SELF_HOSTING.md).
+- **Signed seals and bound facts.** `kuda build --seal=strict --facts --sign-key=release.key` embeds an ML-DSA-65 signed `.kuda.seal` receipt bound to `<program>.facts.json` (and writes `<program>.seal.json`), and the kernel enforces the sealed capabilities. See [The sandbox](CELLS_RUNTIME.md) and [Verification](VERIFICATION.md#signed-builds-facts-and-receipts).
 - **Locked sources.** If the project has a `kuda.lock`, `check` and `build` stop with `KD5010` when a source file changed, `.kd` or `.kdm`. `kuda lock .` writes the file, `kuda lock --verify .` compares it with the sources, and `kuda audit .` also reports dependencies that need more than the manifest allows. The compiler manual shows [how to work with a lockfile](../kudac/standalone/README.md#write-and-check-a-lockfile).
 
 ## Inspect a program
@@ -175,7 +177,7 @@ Run these commands with the standalone compiler. Each accepts `--json`.
 | `kuda fix main.kd` | A proposed `uses` row for the entry point of one standalone file |
 | `kuda pprof top -n 10 app.prof` | The ten largest samples in a CPU profile. Add `--cum` to count time in callees |
 | `kuda verify-receipt app` | Whether a Linux ELF binary and its embedded `.kuda.seal` receipt agree |
-| `kuda verify-receipt --require-facts app` | Whether `app.facts.json` also matches the digest in a build with `--seal --facts`. To verify the publisher, [pin a trusted key](../kudac/standalone/README.md#sign-and-verify-a-sealed-program). |
+| `kuda verify-receipt --require-signed --pubkey "$PUBKEY" --require-facts app` | Whether the ML-DSA-65 signature matches a pinned trusted key and `app.facts.json` (regular file verified by `/proc/self/fd/<fd>` `(dev, ino)` identity, 16 MiB limit) matches the embedded digest. Also supports `--require-ct` and `--require-rt`. See [the manual](../kudac/standalone/README.md#sign-and-verify-a-sealed-program). |
 
 Read the change from `kuda fix` before applying it with `kuda fix --write main.kd`. The tool checks built-in operations reachable from `main` and runs `kuda check` on the proposed edit. It refuses to broaden an existing path grant. It replaces a regular file atomically, retains its basic permissions and refuses symbolic links.
 
@@ -236,4 +238,4 @@ Verification rejects build scripts, ambient initialization and declared `/unsafe
 
 ## Earlier commands
 
-The last release with `bootstrap`, `emit-c23-parser`, `eval`, `k8s`, `resume` and `task` was v0.15.1. The earlier compiler also emitted SLSA and CycloneDX receipts. Its source is at the Git tag `bootstrap-go-archive`.
+Retired Stage-0 Go commands (`bootstrap`, `emit-c23-parser`, `eval`, `k8s`, `resume`, `task`, and SLSA/CycloneDX emission) are preserved only at Git tag `bootstrap-go-archive`.

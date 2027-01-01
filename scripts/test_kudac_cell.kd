@@ -237,6 +237,69 @@ func supported() -> bool uses /proc:exec, /io/stdout:wo {
     return false
 }
 
+func unsupportedTestCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let source = "pkg nohost\ntest \"must not run on host\" { assert(false) }\n"
+    guard save("nohost.kd", source.bytes()) else {
+        report("write unsupported test file", false)
+        return
+    }
+    let status = shell("\"$0\" test --cell nohost.kd")
+    let clear = str.contains(text(), "lacks Landlock") || str.contains(text(), "cannot make namespaces")
+    report("test --cell fails closed when cell startup is unavailable", status == 2 && clear && !str.contains(text(), "PASS"))
+}
+
+func testCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let source = """
+        pkg isolated
+        func helper() -> i32 { return 21 }
+        func main() uses /fs:rw, /net:rw, /env:ro, /io/stdin:ro {}
+        test "separate root" { assert(!fs.exists("isolated.kd")) }
+        test "no env" { assert((os.env("KUDA_CELL_SENTINEL") ?? "unset") == "unset") }
+        test "no stdin" {
+            arena buf(16) {
+                assert(io.read_stdin(buf).len == 0)
+            }
+        }
+        test "uses helper" { assert(helper() + 21 == 42) }
+        """
+    guard save("isolated.kd", source.bytes()) else {
+        report("write the test file", false)
+        return
+    }
+    let isolatedRun = "mkdir -p tmp_cell && printf secret | KUDA_CELL_SENTINEL=host TMPDIR=\"$PWD/tmp_cell\" \"$0\" test --cell --require-tests isolated.kd"
+    let expectedIsolated = "PASS separate root\nPASS no env\nPASS no stdin\nPASS uses helper\ntests=4 passed=4 failed=0\n"
+    report("cell isolates fs, env, stdin and ignores main grants", gives(shell(isolatedRun), 0, expectedIsolated))
+    report("no leftover temporary image after passing cell run", shell("ls tmp_cell/kuda-run-* 2>/dev/null") != 0)
+    let netServer = """
+        pkg netprobe
+        func main() -> !i32 uses /net/tcp:rw, /net:stat, /io/stdout:wo {
+            let s = net.listen("127.0.0.1:0")?
+            println("{}", net.local_port(s)?)
+            let p = net.accept_timeout(s, 15000)?
+            net.close(p)
+            return 0
+        }
+        """
+    if build("netprobe", netServer, "") {
+        let netTest = "rm -f netprobe.port && ./netprobe > netprobe.port & srv=$!; for i in 1 2 3 4 5 6 7 8 9 10 20; do [ -s netprobe.port ] && break; sleep 0.05; done; port=$(cat netprobe.port); rc=1; if [ -n \"$port\" ]; then printf 'pkg netiso\nfunc main() uses /net:rw {}\ntest \"blocked\" { let fd = net.dial(\"127.0.0.1:%s\"); assert(fd.err != 0) }\n' \"$port\" > netiso.kd; \"$0\" test --cell netiso.kd; rc=$?; fi; kill $srv 2>/dev/null; wait $srv 2>/dev/null; exit $rc"
+        report("cell blocks access to a live host loopback listener", shell(netTest) == 0 && str.contains(text(), "PASS blocked"))
+    }
+    report("package json forwards --cell", shell("\"$0\" test --cell --json isolated.kd") == 0 && str.contains(text(), "\"tests_passed\":4"))
+    report("--fn works with --cell", gives(shell("\"$0\" test --cell --fn helper isolated.kd"), 0, "selected=1 skipped=3\nPASS uses helper\ntests=1 passed=1 failed=0\n"))
+    let failure = "pkg failing\ntest \"first\" {assert(false)}\ntest \"exit71\" {os.exit(71)}\ntest \"second\" {assert(true)}\n"
+    let failRun = "TMPDIR=\"$PWD/tmp_cell\" \"$0\" test --cell failing.kd"
+    report("a failure or exit 71 exits 1 and does not skip the next cell", save("failing.kd", failure.bytes()) && shell(failRun) == 1 && str.contains(text(), "FAIL exit71") && str.contains(text(), "PASS second") && str.contains(text(), "tests=3 passed=1 failed=2"))
+    report("no leftover temporary image after failing cell run", shell("ls tmp_cell/kuda-run-* 2>/dev/null") != 0)
+    let disc = "mkdir -p sub/a sub/b && printf 'pkg a\ntest \"ok\" { assert(true) }\n' > sub/a/a_test.kd && printf 'pkg b\ntest \"ok\" { assert(true) }\n' > sub/b/b_test.kd"
+    report("recursive discovery forwards --cell", shell(cat(disc, " && \"$0\" test --cell --json ./sub/...")) == 0 && str.contains(text(), "\"packages\":2") && str.contains(text(), "\"tests_passed\":2"))
+    let changedSetup = "mkdir -p chg && printf 'pkg chg\ntest \"only\" { assert(true) }\n' > chg/chg.kd"
+    report("--changed creates separate test-cell-digests", shell(cat(changedSetup, " && \"$0\" test --cell --changed chg/chg.kd")) == 0 && str.contains(text(), "created chg/.kuda/test-cell-digests") && shell("test ! -e chg/.kuda/test-digests") == 0)
+    report("--changed skips unchanged cell test on second run", shell("\"$0\" test --cell --changed chg/chg.kd") == 0 && str.contains(text(), "selected=0 skipped=1"))
+    report("--changed reruns cell test after source change", shell("printf 'pkg chg\ntest \"only\" { assert(1 + 1 == 2) }\n' > chg/chg.kd && \"$0\" test --cell --changed chg/chg.kd") == 0 && str.contains(text(), "selected=1 skipped=0"))
+    let failChanged = "printf 'pkg chg\ntest \"only\" { assert(false) }\n' > chg/chg.kd"
+    report("--changed keeps failing cell test eligible", shell(cat(failChanged, " && \"$0\" test --cell --changed chg/chg.kd")) == 1 && shell("\"$0\" test --cell --changed chg/chg.kd") == 1 && str.contains(text(), "selected=1 skipped=0"))
+}
+
 func fileCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
     // Nothing without a folder. Error 2 and false: the program does not even
     // learn that the file exists.
@@ -460,12 +523,15 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if ready {
         usageCases()
         if supported() {
+            testCases()
             recordCases()
             fileCases()
             processCases()
             inputCases()
             networkCases()
             weakerCases()
+        } else {
+            unsupportedTestCases()
         }
     }
     let cleanup: [3]str = ["-rf", "--", folder]

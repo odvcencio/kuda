@@ -1,6 +1,6 @@
 # The standard library
 
-This folder holds the `std` modules. The compiler has them inside, so a program needs no files from here: write `import std.text` and call `text.Find`. The [`x/`](../x) directory is reserved strictly for experimental incubator modules (such as `x.browser` for `--target=browser`).
+This folder holds embedded `std.*` modules, with **59 `std.*` modules** registered in `kudac/standalone/native.libs` (including `std.evdev`, whose source lives at `kudac/standalone/runtime/pointer/pointer.kd`), plus compiler-linked `std.text`, `std.sort`, and `std.crypto`. The compiler has them inside, so a program needs no files from here: write `import std.text` and call `text.Find`. The [`x/`](../x) directory is reserved strictly for experimental incubator modules (graduated packages such as `web`, `media`, `mdpp`, `scene3d`, `textlayout`, `font`, and `turboquant` now live under `std.*`). Browser target builds (`--target=browser`) also supply `x.browser` and browser-specific implementations of `std.scene`, `std.water`, `std.camera`, `std.render`, and `std.scene3d` from `stdlib/browser/`.
 
 To look something up:
 
@@ -36,7 +36,8 @@ To look something up:
 | `std.sort` | Sorts and searches slices, with a comparison of your own if you need one |
 | `std.math` | Floating-point functions with the same result on every platform |
 | `std.math3d` | 3D vectors and matrices, and fixed-point numbers for physics |
-| `std.sci` | Tensor indexes, signal processing, statistics, dual numbers, and TurboQuant primitives (FWHT, 2/3/4-bit packing, QJL sign dot, ADC LUT scoring) |
+| [`std.camera`](../docs/CAMERA.md) | Frame a subject, move a camera, set focus and exposure, project points and cast picking rays |
+| `std.sci` | Outward-rounded IEEE-754 intervals (`Interval64`, `Interval32`), checked zero-alloc strided views, fixed-capacity `GradTape64` reverse-mode AD, tensor indexes, FFT/signal processing, statistics, dual numbers, and TurboQuant primitives (FWHT, 2/3/4-bit packing, QJL sign dot, ADC LUT scoring); also available with zero imports on `--target=wasm32` |
 | `std.decimal` | Exact amounts of money |
 | `std.time` | Dates and times in UTC, years 0000 to 9999 |
 
@@ -75,13 +76,22 @@ To look something up:
 
 `std.rsa` and `std.bigmod` take time that depends on their input. Use them with public values only, never with a private key. In `std.ec` only `SignDeterministic` and `PublicKey` are for private keys: no branch, index, loop count or division in them depends on the key or on the nonce. Both work on P-256 only and refuse P-384. Before they return they write zeros over the stack that they used (about 8.4 KB of stack). They do not clear your own copies of the key, the registers or the stacks of other threads.
 
-### Graphics, animation and tasks
+### Graphics, rendering, animation and tasks
 
 | Module | What it does |
 | --- | --- |
-| `std.cell` | Programmatic Linux sealed-cell supervisor (`VerifySeal`, `Spawn`, `Probe`), `memfd` shared memory, and length-prefixed IPC framing |
-| `std.window` | Thin cross-platform native window surface (`Open`, `Present`, `Poll`, `SetTitle`, `Close`) backed by pure-Kuda Linux X11 and Win32 GDI |
-| `std.scene` | Describes a 3D scene in layers and resolves them |
+| `std.cell` | Sealed Linux worker supervisor (`VerifySeal`, `Spawn`, `Probe`), `memfd` shared memory, length-prefixed IPC framing, and pinned macOS arm64 (`sandbox-exec`) / Windows amd64 (AppContainer + job object) workers (`SpawnPinned`) |
+| `std.window` | Thin cross-platform native window surface (`Open`, `Present`, `Poll`, `SetTitle`, `Close`) backed by pure-Kuda static X11, Win32 GDI, Linux Vulkan XCB / `--direct-display` (`VK_KHR_display` or headless), and Windows `window.overlay` |
+| `std.evdev` | Pure zero-capability Linux `input_event` mouse packet decoder (`ConsoleMouse`, `MousePacket`) for direct-display console input and virtual mouse replay (lives in `kudac/standalone/runtime/pointer/pointer.kd`) |
+| `std.gpu` | Backend-independent coarse `/gpu` frame-graph packets (`KFG4`), layout/alignment helpers, fixed-capacity resource lease tracker, N-slot round-robin frame bump ring, domain-separated LRU cache, and deterministic in-memory GPU host simulator |
+| `std.color` | CIE 1931 2-degree colorimetry, chromaticity-derived color-space matrices, hero-wavelength spectral transport, Abbe-Cauchy dispersion, smooth sigmoid RGB-to-spectrum upsampling, and ACES 2.0-style JMh/Hellwig Output Transform reference with 3D LUT baking |
+| `std.imageqa` | Perceptual rendering QA metrics: exact CIEDE2000, 11×11 Gaussian SSIM, high-pass luminance contrast ratio, worst-tile localization, luma percentile stats, and combined pass/fail reporting |
+| `std.mtlx` | MaterialX 1.39.4 XML ↔ OpenPBR 1.1.1 (`std.selena.OpenPBRParams`) interchange with zero heap allocation, including textured OpenPBR material export, built on `std.xml` |
+| `std.usda` | OpenUSD ASCII (`#usda 1.0`) subset ↔ `std.stage` interchange into caller-owned zero-allocation buffers |
+| `std.stage` | Layered non-destructive USD-style scene stage and programmatic `--set` control engine, resolved iteratively into caller-owned storage, plus stage timing |
+| `std.studio` | Unified programmable studio CLI session, calibrated multi-material hero shot dispatcher, live A/B QA film comparison, JSON take persistence, and MCP bridge |
+| `std.render` | Zero-allocation CGI production rendering pipeline: OpenPBR/spectral path tracer, ReSTIR DI/GI, SVGF denoiser, SD-tree path guiding, NanoVDB volumetric transport, HDRI/Nishita sky environment maps, differentiable inverse renderer, distributed tile farm (`KTJ1`), and packed GPU/CPU `std430` scene compiler and tracer |
+| `std.scene` | Describes a 3D scene in layers and resolves them (browser builds select the WebGPU OpenPBR builder in `stdlib/browser/scene.kd`) |
 | `std.scene3d` | Standalone 3D scene packets (KSCN) and KGPU v2 WebGPU command stream encoding |
 | `std.selena` | Compiles shaders, builds solids and meshes, and runs [compute, draw and post passes on Metal](../docs/SELENA_GRAPHS.md#run-a-graph-on-metal). |
 | `std.textlayout` | OpenType/TrueType parsing, i18n/BiDi/Arabic shaping, grapheme/line breaking, paragraph presentation, hit-testing/caret geometry, SDF/MSDF glyph rasterization, shelf atlas, and `.kdfont` font authoring/TTF/WOFF1/WOFF2/Brotli codecs |
@@ -89,6 +99,8 @@ To look something up:
 | `std.space` | Positions and directions whose type names their space, so two spaces cannot be mixed |
 | `std.keyframes` | Values that change over time: straight lines between points, easing curves, springs, and conversions between milliseconds, frames and beats |
 | `std.task` | Checks the frames of task journals, and adds up slices as a tree |
+
+On `--target=browser`, the compiler also maps `std.water` (`stdlib/browser/water.kd`, GPU shallow-water reflection field) and browser-specific `std.scene`, `std.scene3d`, `std.camera`, `std.render`, `std.openpbr`, and `std.rig` modules into the linked ES module.
 
 ## How a library function reports failure
 

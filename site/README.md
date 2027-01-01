@@ -1,17 +1,21 @@
 # The Kuda website
 
-The [Kuda site](https://kuda.m31labs.dev) runs on `std.http` and [Shimu](https://github.com/odvcencio/shimu). Open `/docs` to read a program line by line, try it in the playground or look up a language rule. Use `/api?q=TrimAscii` to jump from a search result to a declaration in `std.text`.
+The [Kuda site](https://kuda.m31labs.dev) runs on `std.http` with [Shimu](https://github.com/odvcencio/shimu) (`v0.11.0`) powering the web framework layer (API catalog/search, SEO head metadata, syntax highlighting, auth/CSRF, rate limiting, and static file serving). Kuda itself owns all 3D rendering, Selena shaders, and WebGPU/native GPU scenes with zero external dependencies. Open `/docs` to browse all 46 handbook chapters across 7 groups, use `/docs/search` to search both guides and API symbols without JavaScript, try snippets in the playground, or inspect `/sitemap.xml` and `/robots.txt`. Use `/api?q=TrimAscii` to jump from a search result to a declaration in `std.text`.
 
 ## Where the reference comes from
 
 | Route | Build input |
 | --- | --- |
+| `/docs`, `/docs/<slug>` | 46 chapters across 7 groups in `docs/docs.kd` (42 Markdown++ chapters in `docs/content/` plus 4 embedded references) |
+| `/docs/search?q=<term>` | Server-rendered unified search across all 46 handbook chapters and all loaded `/api` packages & symbols |
 | `/docs/spec` | The language specification in [docs/SPEC.md](../docs/SPEC.md) |
 | `/docs/grammar` | The EBNF summary from the specification and the parser productions in [grammar/kuda.rules](../grammar/kuda.rules) |
-| `/docs/idioms` | The same [guide](../docs/IDIOMATIC_KUDA.md) as `kuda api idioms` |
+| `/docs/idioms` | The same [guide](../docs/IDIOMATIC_KUDA.md) as `kuda idioms` and `kuda api idioms` |
+| `/docs/style` | The same [project-level style guide](../docs/KUDA_STYLE_GUIDE.md) as `kuda style` and `kuda api style` |
 | `/api`, `/api/std.selena` | `kuda doc --json` on the standard and extension libraries bundled by [native.libs](../kudac/standalone/native.libs) |
+| `/sitemap.xml`, `/robots.txt` | Dynamically emitted XML sitemap covering `/`, `/docs`, all 46 chapters, `/api`, all loaded packages, `/playground`, `/scene3d`, and `/scene3d/classic` |
 
-Run `kuda run scripts/language.kd` in this directory to regenerate the three embedded references. Rebuild the server to pick up their contents. To refresh library declarations, run `kuda run scripts/reference.kd` and restart the server. Both commands run as part of the full build below.
+Run `kuda run scripts/language.kd` in this directory to regenerate the four embedded references. Rebuild the server to pick up their contents. To refresh library declarations, run `kuda run scripts/reference.kd` and restart the server. Both commands run as part of the full build below.
 
 The API generator writes `dist/api.catalog`. Keep this file next to the other files in `dist/` when packaging the site. Shimu reads it once at startup. Search and navigation work without browser scripts. Package descriptions live in `scripts/reference.kd`. Edit the comments on declarations in their source files to update the API prose.
 
@@ -39,8 +43,8 @@ These rules keep the samples correct:
 | --- | --- |
 | `main.kd`, `server/server.kd` | The program and its pages |
 | `server/exec.kd` | The playground: which command it runs, and what it refuses |
-| `pages/views.kdm`, `pages/render.kd` | The text and the HTML of the landing page, the playground and the 3D page |
-| `docs/docs.kd`, `docs/content/`, `pages/reference.kd` | The guide registry, articles, search and package views |
+| `pages/views.kdm`, `pages/render.kd` | The text, SEO head metadata (`shimu/web/seo`), sitemap/robots, and HTML of the landing page, playground and 3D pages |
+| `docs/docs.kd`, `docs/content/`, `pages/reference.kd` | The 46-chapter / 7-group guide registry, articles, unified Docs+API search, mobile drawer, and package views |
 | `presets/presets.kd` | The sample programs of the playground |
 | `../examples/selena/stream/`, `server/selena.kd` | The Parallax WebGPU graph, geometry generator, camera and HTTP range handler |
 | `scene/classic/client.kd`, `scene/host.kd` | WebAssembly frame writer and Kuda browser host for the four classic KGPU scenes |
@@ -167,4 +171,4 @@ The playground runs the real compiler on text from strangers. These limits are i
 
 **The last rule only compares text. It is not a sandbox.** The container protects the machine: `k8s/deployment.yaml` runs the server without root, without extra rights, and with a file system that it cannot change except `/tmp`. `k8s/network-policy.yaml` forbids connections from the server to other machines. `scripts/deploy.kd` applies only `deployment.yaml`, so apply the other files in `k8s/` yourself.
 
-The button for WebAssembly builds only what the `wasm32` target accepts: numeric functions without host operations such as `println`. Of the nine samples, "Real-time math, also for WebAssembly" is the one that builds.
+The button for WebAssembly builds only what the `wasm32` target accepts: numeric functions without host operations such as `println`. The sample list tracks `presets/presets.kd`; check the current presets for which samples build for WebAssembly.

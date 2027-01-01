@@ -176,7 +176,7 @@ Write one of these before a function or a type. If it is false, the command stop
 
 `@no_panic` accepts a division after a `guard` that excludes zero. It refuses every `xs[i]`, also after a check of the length. Use `for x in xs` in such a function.
 
-`check` and `build` look for `@constant_time` at the functions that the program uses, also in their machine code, and track secret writes through local mutable aliases (`&mut v`, `&mut buf[0]`, `&mut s.x`, slice aliases, and parenthesized deref writes `(*q).x`). `verify` reads the source of every function in the package. For each function where `constant_time` is `true` (outside `--instrument` and `--tape` builds), `--facts` records `ct_scope` as `arch=<arch>,checks=no_var_div+no_secret_branch+no_secret_index+no_indirect_call`. **No command measures that the code takes the same time for each secret.**
+`check` and `build` look for `@constant_time` at the functions that the program uses, also in their machine code, and track secret writes through local mutable aliases (`&mut v`, `&mut buf[0]`, `&mut s.x`, slice aliases, and parenthesized deref writes `(*q).x`). `verify` reads the source of every function in the package. For each function where `constant_time` is `true` (outside `--instrument` and `--tape` builds), `--facts` records `ct_scope` as `arch=<arch>,checks=no_var_div+no_secret_branch+no_secret_index+no_indirect_call`. Transitive `KD4202` capability allowlist checks also apply across all imported packages (including `/window:rw` and `/window:ctl` in `kudac/pkg.kd`). **No command measures that the code takes the same time for each secret.**
 
 `@budget(steps)` counts statements. A loop with bounds that the compiler cannot see needs `@loop_bound(n)`, which it takes on trust.
 
@@ -270,11 +270,28 @@ When a test fails, you see the line and the condition, and the command ends with
 
 ## Check a proof from another program
 
-The [LRAT example](../examples/lrat/README.md) checks a certificate from a SAT solver. The caller supplies the formula and streams the proof through standard input. A successful run means the checker derived a contradiction for that formula. A rejected proof leaves the question open.
+The [LRAT example](../examples/lrat/README.md) checks a certificate from a SAT solver (text LRAT or CaDiCaL binary LRAT, strict subset). The caller supplies the formula and streams the proof through standard input. A successful run means the checker derived a contradiction for that formula. A rejected proof leaves the question open.
 
-Build with `--seal=strict --facts` and use `kuda verify-receipt --require-facts` to check that the published measurements belong to this executable. The verifier opens the facts file, confirms that `/proc/self/fd/<fd>` matches the re-checked path's `(dev, ino)` identity (preventing symlink or race swaps), and prints an explicit stderr diagnostic when the file exceeds the 16 MiB (`16777216`-byte) limit. For any function where `mir` is `false`, `--facts` emits `mir_fallback` naming the reason (`direct_flag`, `direct_vector`, `"a stack limit or an assertion of the program"`, or the MIR refusal/halt reason with ASCII control bytes replaced by spaces). The receipt and the proof answer different questions. The receipt identifies the build and its checks. The proof concerns the input formula.
+In `examples/lrat`, failed steps roll back partial state before returning: `insert` (`examples/lrat/check.kd`) decrements `occurrences` and returns already-attached literal blocks and the clause slot when the block pool runs out, and `readClause` (`examples/lrat/main.kd`) restores `cursor` and `depth` when it rejects a duplicate or tautological literal.
 
-In `examples/lrat`, failed steps roll back partial state before returning: `insert` decrements `occurrences` and returns already-attached literal blocks and the clause slot when the block pool runs out, and `readClause` restores `cursor` and `depth` when it rejects a duplicate or tautological literal.
+## Signed builds, facts, and receipts
+
+Build with `--seal=strict --facts --sign-key=release.key` to embed an ML-DSA-65 signed `.kuda.seal` receipt bound to the SHA-256 digest of `<binary>.facts.json`. Then check both the signature and the report with:
+
+```sh
+kuda verify-receipt --require-signed --pubkey "$TRUSTED_PUBLIC_KEY" --require-facts ./app
+```
+
+- **Facts binding and anti-swap check.** `--require-facts` opens `<binary>.facts.json` beside the executable, confirms that `/proc/self/fd/<fd>` matches the re-checked path's `(dev, ino)` identity (refusing symlinks and race swaps), checks every byte against the embedded digest, and prints an explicit stderr diagnostic when the file exceeds the 16 MiB (`16777216`-byte) limit.
+- **MIR fallback provenance.** For any function where `mir` is `false`, `--facts` emits `mir_fallback` naming the reason (`direct_flag`, `direct_vector`, `"a stack limit or an assertion of the program"`, or the MIR refusal/halt reason with ASCII control bytes replaced by spaces).
+- **Post-emit MIR audit.** After emitting each MIR function, the internal `mirAuditEmit` pass (`kudac/standalone/mir_verify.kd`) runs automatically to verify function-index validity and reachable block PC bounds inside `[startPC, endPC]`. (This check is always on; there is no separate CLI flag.)
+- **Scope honesty.** The receipt, the facts report, and an LRAT proof answer different questions:
+
+| Question | Status |
+| --- | --- |
+| Does an invariant inside a `verify` block hold for all inputs in the supported fragment? | **Proved** (`PROVED` / `COUNTEREXAMPLE` / `UNPROVEN`) |
+| Do types, error handling, transitive `KD4202` capabilities, `@constant_time` static/machine-code rules, `mirAuditEmit` bounds, and seal/facts digests match? | **Checked** |
+| Do `@requires`/`@ensures` on functions hold, does `@constant_time` run in equal wall-clock time, or does code outside `verify` blocks call functions at the right moment? | **Unchecked** |
 
 For numerical proofs in Kuda itself, [`stdlib/sci_interval.kd`](../stdlib/sci_interval.kd) provides outward-rounded IEEE-754 interval enclosures (`Interval64` and `Interval32`) built from bit-exact `NextUp`/`NextDown` steps and error-free transformations (`TwoSum64`, `TwoProd64`). Directed rounding runs purely on IEEE-754 bit patterns without mutating CPU rounding-mode state, so enclosures are identical across `amd64`, `arm64`, and `wasm32`.
 

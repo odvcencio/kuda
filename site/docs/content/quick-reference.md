@@ -2,7 +2,7 @@
 
 [[toc]]
 
-Look up a form here, check the [grammar](/docs/grammar) for its alternatives, or read the [language specification](/docs/spec) for the full rule. The [language tour](/docs/tour) introduces the pieces one at a time.
+Look up a form here, check the [grammar](/docs/grammar) for its alternatives, read the [language specification](/docs/spec) for the full rule, or browse the [style guide](/docs/style) (`kuda style`) and [idiomatic Kuda](/docs/idioms) (`kuda idioms`). The [language tour](/docs/tour) introduces the pieces one at a time.
 
 This small program combines a constant, an enum, a struct and a method.
 
@@ -123,7 +123,7 @@ An assignment statement uses `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`
 | `&T`, `&mut T` | A reference to one value |
 | `?T` | A value or `none` |
 | `(A, B)` | Use `let (a, b) = pair` to unpack a tuple |
-| `func(T) -> R` | A [function](/docs/closures-and-iterators) as a value |
+| `func(T) -> R` | A [function](/docs/closures-and-iterators) or closure (`\|x: T\| expr`, zero-arg `\|\| expr`) as a value |
 | `T ! E` | A result or an error of the enum `E` |
 | `!T` | A result or an error number of the system |
 | `Vec<T, N>`, `Mask<N>` | [Vectors](/docs/simd-and-math) |

@@ -32,7 +32,9 @@ On amd64, `-O2` can also strip-mine dynamic `for i in 0..n` loops over the same 
 
 On arm64, `-O2` has full NEON parity with amd64 for `f32`, `f64`, `i32` and `u32`: fixed-trip `for i in 0..4` and `for i in 0..8` loops (4-byte lanes as one or two 4-lane NEON halves) and `for i in 0..2` and `for i in 0..4` loops (`f64` as one or two 2-lane `.2d` halves), including native integer multiplication (`mul.4s`), plus dynamic strip-mined `for i in 0..n` loops with scalar epilogues. Ordered min/max uses `fcmgt` and `bsl` so ties and unordered (`NaN`) inputs keep the second operand, matching scalar semantics. Register allocation stays strictly within caller-saved `v3..v7` and `v16..v23`.
 
-On both amd64 and arm64, `-O2` lowers `math.sqrt`, `math.sin`, `math.cos`, `math.tan`, `math.exp`, `math.atan2`, `math.hypot`, `math.asin`, `math.acos` and bit-exact `math.copysign` directly in MIR (zero `math` fallbacks remain). After emitting each MIR function, `mirAuditEmit` checks monotonic `pc` and block-entry bounds for every reachable block.
+On `wasm32`, `--target=wasm32` completes 3-way SIMD parity (`amd64` SSE2/AVX2, `arm64` NEON, `wasm32` `simd128` with prefix `0xfd`): elementwise `[M]f32` loops (`+`, `-`, `*`, `/`, scalar broadcasts, `math.sqrt`, in-place updates, and scalar tails) lower directly to 128-bit WebAssembly vector instructions without external imports.
+
+On both amd64 and arm64, `-O2` lowers `math.sqrt`, `math.sin`, `math.cos`, `math.tan`, `math.exp`, `math.atan2`, `math.hypot`, `math.asin`, `math.acos` and bit-exact `math.copysign` directly in MIR (zero `math` fallbacks remain). After emitting each MIR function, the internal `mirAuditEmit` pass (`kudac/standalone/mir_verify.kd`) runs automatically to verify that `endPC >= startPC`, the function index is in range, and every reachable block's `pc` stays inside `[startPC, endPC]`. (This check is always on; it is not gated by a CLI flag.)
 
 On both amd64 and arm64, loop-invariant `MAddr` address calculations are hoisted once before the vector parts or strip-mined loop. The compiler keeps the scalar loop when it cannot rule out dependencies between lanes, when a bounds check remains in the loop or when a packed value would spill. Use `--proof-opt=count` for the total number of loops with vector code, or inspect `vectors` and `mir_fallback` in the `--facts` output for each function.
 
@@ -212,7 +214,12 @@ It prints `hello` and exits with 9, because `revoke` also ends every handle that
 
 ## Windows on a screen
 
-`window.*` calls need `/window:rw`. The native window backend supports Windows and Linux with X11. Platform-specific features are described below.
+Native windowing and desktop GPU presentation use `/window:rw` (and `/gpu:rw` for Vulkan/Metal shaders):
+
+- **Linux (`linux/amd64`)**: `std.window` speaks core X11 wire protocol directly over `/tmp/.X11-unix/X<display>` (reading `MIT-MAGIC-COOKIE-1` from `XAUTHORITY`/`~/.Xauthority` when present) with zero CGo and zero `dlopen`. For GPU shaders, `gpu.present_spirv` presents a compute dispatch through an XCB Vulkan swapchain (`libxcb` is linked only when window APIs are used). For kiosk or console setups without a desktop display server, `kuda build --direct-display` selects the direct Vulkan display runtime: visible windows use `VK_KHR_display` on a foreground Linux virtual console (Ctrl+Q ends polling; closing restores the terminal), and hidden windows use `VK_EXT_headless_surface`.
+- **macOS (`darwin/arm64`)**: Selena graphs present natively on Metal via `OpenWindowGraph`, `SubmitGraph`, and `ResizeGraph`, and `PollDesktopWindow` reports absolute pointer position, scroll wheel, and key/button events alongside the original poll formats. See [SELENA_GRAPHS.md](SELENA_GRAPHS.md#run-a-graph-on-metal).
+- **Windows (`windows/amd64`)**: `std.window` uses Win32 GDI for XRGB8888 pixel buffers, and `window.overlay(vertices, indices)` blends indexed triangles over an accelerated 3D scene. Low-level `window.*` calls below also draw directly on `windows/amd64`.
+- **Pinned desktop cells**: On `darwin/arm64` and `windows/amd64`, `std.cell.SpawnPinned` launches sandboxed worker processes (`sandbox-exec` on macOS, AppContainer + one-process job object on Windows) verified against trusted embedded bytes. See [Pinned desktop workers](CELLS_RUNTIME.md#pinned-desktop-workers).
 
 | Call | Meaning |
 |---|---|
@@ -224,7 +231,7 @@ It prints `hello` and exits with 9, because `revoke` also ends every handle that
 | `window.paste_text(out: []mut u8) -> usize` | copy the text of the clipboard |
 | `window.close()` | close the window |
 
-`window.poll` needs at least 269 values, and at least 271 for a pen:
+`window.poll` needs at least 269 values, at least 271 for a pen, at least 273 for direct-display wheel/cursor events, and at least 279 for optional X11 window controls:
 
 | Element | Value |
 |---|---|
@@ -234,6 +241,12 @@ It prints `hello` and exits with 9, because `revoke` also ends every handle that
 | 261 to 268 | a game controller: connected, buttons, two triggers, two sticks |
 | 269 | pressure of the pen, from 0 to 1024; a pen without a sensor reports 1024 |
 | 270 | 2 while a pen touches |
+| 271 | vertical scroll wheel ticks (positive up; direct-display Linux) |
+| 272 | 1 when the caller should draw a cursor (direct-display Linux) |
+| 273, 274 | X11 client width and height expected by `window.present` |
+| 275 | X11 repaint flag (1 after an exposure or resize) |
+| 276, 277 | X11 screen width and height |
+| 278 | X11 control flags (bit 0 accepts resizes up to 4096 px/axis; bit 1 toggles fullscreen and clears after one request) |
 
 On Windows and Linux, element 261 is 1 when a controller is connected and the window has focus. Otherwise elements 261 through 268 are zero. Element 262 holds the XInput button mask. Elements 263 and 264 report the left and right triggers from 0 to 255. Elements 265 through 268 report left X, left Y, right X and right Y as signed 16-bit values. Right and up are positive. Apply any game-specific deadzone after polling.
 
@@ -245,9 +258,9 @@ Linux uses the first readable joystick with axis and button mappings from `/dev/
 
 Call `window.paste_text` only after the user asked to paste. It works while the window has the focus. It returns the number of bytes in UTF-8, or 0 when there is no text or `out` is too short for all of it.
 
-On Linux with X11, pass at least 277 integers to `window.poll` for optional window controls. Set element 276 before polling. Bit 0 lets the pixel buffer follow resizes up to 4096 pixels on each axis. Bit 1 asks the window manager to toggle fullscreen and clears after one request. A window manager that supports `_NET_WM_STATE_FULLSCREEN` applies the change asynchronously. No keyboard shortcut is reserved.
+On Linux with X11, pass at least 279 integers to `window.poll` for optional window controls. Set element 278 before polling. Bit 0 lets the pixel buffer follow resizes up to 4096 pixels on each axis. Bit 1 asks the window manager to toggle fullscreen and clears after one request. A window manager that supports `_NET_WM_STATE_FULLSCREEN` applies the change asynchronously. No keyboard shortcut is reserved.
 
-Elements 271 and 272 report the width and height in pixels that `window.present` expects. Element 273 is 1 after an exposure or resize. Elements 274 and 275 report the X11 screen dimensions. With bit 0 clear, a window keeps its last presentation size.
+Elements 273 and 274 report the width and height in pixels that `window.present` expects. Element 275 is 1 after an exposure or resize. Elements 276 and 277 report the X11 screen dimensions. With bit 0 clear, a window keeps its last presentation size.
 
 `window.accelerate`, `mesh`, `scene`, `draw`, `blit`, `flip`, `finish`, `drop` and `readback` draw in 3D through the graphics driver. The comments in [`windows.kd`](../kudac/standalone/runtime/windows.kd) describe their arguments.
 
@@ -295,7 +308,8 @@ The module exports `Twice` and imports nothing. A folder also works: `kuda build
 - Top-level functions in the root package become exports. Put `@export("counter_step")` above `func Step` to expose only `counter_step` to the browser. Kuda code still calls `Step`. The alias must be a unique ASCII identifier. Methods and functions from imported packages stay internal.
 - Call a method on a local or global struct or a borrowed one. Write it as `func (p: &Point) Sum() -> i64`: the target refuses methods of an `impl` block. A method with an `&mut T` receiver needs writable storage. A `guard` can return early.
 - A function can return a typed optional such as `?usize`. Use `some(0usize)` or `none` and check `.is_some()` or `.is_none()` before reading `.val`. With `lookup(id) ?? fallback()`, the module calls `lookup` once and calls `fallback` only for `none`.
-- Link numeric and byte helpers from `std.text`, `std.math`, `std.web`, pure `std.json`, and `std.sci` from either a single file or a folder (including selective imports, value-producing `if`/`else` expressions, and `T ! E` / `void ! E` / errno `-> !T` error-union lowering). For example, `text.Put` writes a byte literal into a mutable slice. Other library modules and local package imports from a single file do not link. Printing, files, `str` values and host calls are refused.
+- Link numeric and byte helpers from `std.text`, `std.math`, `std.web`, pure `std.json`, and `std.sci` (including `Interval64`/`Interval32`, `View2DF64`/`View2DF32`/`View3DF64`, `GradTape64`, `Dual64`, `DotF64`, `HypotF64`, and TurboQuant) from either a single file or a folder (including selective imports, `as` aliases, value-producing `if`/`else` expressions, and `T ! E` / `void ! E` / errno `-> !T` error-union lowering). For example, `text.Put` writes a byte literal into a mutable slice. Other library modules and local package imports from a single file do not link. Printing, files, `str` values and host calls are refused.
+- Elementwise `[M]f32` loops (`+`, `-`, `*`, `/`, scalar broadcasts, `math.sqrt`, in-place updates, with scalar tail) lower to WebAssembly `simd128` (`0xfd` prefix) with zero imports.
 - A slice parameter becomes two `i32` values: the offset in bytes and the number of elements. A function that returns a slice has these two values as its results. JavaScript gets them as an array, such as `[16, 4]`.
 - A `&T` or `&mut T` parameter for a struct becomes one `i32` offset. A reference to a number is refused.
 - A `b"..."` literal can be passed as a `[]u8`.
@@ -650,4 +664,4 @@ The script checks the amd64 compiler in an isolated file system, runs the arm64 
 
 Each archive has `bin/kuda`, the sources, the examples, the license, `REVISION` and `SHA256SUMS`. A checksum shows that a file arrived whole. It does not show who made it, so compare it with one from a source that you trust. The [compiler manual](../kudac/standalone/README.md) describes the single steps.
 
-Archives of v0.15.1 and older are different: they rebuild `bin/kudac` with `kuda bootstrap`, which no later release has. To rebuild a current compiler, see [the manual](../kudac/standalone/README.md#rebuild-the-compiler-from-the-archive).
+See [the compiler manual](../kudac/standalone/README.md#rebuild-the-compiler-from-the-archive) to rebuild the current self-hosted compiler from an archive. (Pre-self-host archives through v0.15.1 are kept at Git tag `bootstrap-go-archive`.)

@@ -43,11 +43,17 @@ struct MetalWindowInput {
     arrowX: i32,
     arrowY: i32,
     plusMinus: i32,
+    key: u32,
+    scalar: u32,
+    modifiers: u32,
 }
 
 const (
     MetalLeftMouseDown: usize = 1
     MetalLeftMouseUp: usize = 2
+    MetalMouseMoved: usize = 5
+    MetalDesktopWords: usize = 14
+    MetalShiftKey: usize = 1 << 17
     MetalLeftMouseDragged: usize = 6
     MetalKeyDown: usize = 10
     MetalScrollWheel: usize = 22
@@ -302,6 +308,9 @@ func metalWindowCreate(w: &mut MetalDisplay, title: str, width: usize, height: u
     if view == 0 || w.layer == 0 || w.device == 0 || !metalSet(w.window, "setTitle:", text) {
         return false
     }
+    guard metalSet(w.window, "setAcceptsMouseMovedEvents:", 1) else {
+        return false
+    }
     if !metalSet(w.layer, "setDevice:", w.device) || !metalSet(w.layer, "setPixelFormat:", MetalBGRA8Unorm) || !metalSet(w.layer, "setFramebufferOnly:", 1) || !metalSet(w.layer, "setAllowsNextDrawableTimeout:", 1) {
         return false
     }
@@ -422,7 +431,7 @@ func metalWindowPointer(w: &mut MetalDisplay, input: &mut MetalWindowInput, even
         if inside && metalGet(event, "clickCount", 0, 0, 0) == 2 {
             input.flags |= 64
         }
-    } else if w.dragging {
+    } else if w.dragging && kind != MetalMouseMoved {
         input.dragX += x - w.pointerX
         input.dragY += w.pointerY - y
         if kind == MetalLeftMouseUp {
@@ -433,10 +442,32 @@ func metalWindowPointer(w: &mut MetalDisplay, input: &mut MetalWindowInput, even
     w.pointerY = y
 }
 
+// AppKit uses UTF-16. Decode a single scalar for the desktop event,
+// including a surrogate pair. Multi-character composition needs a text
+// input client and must not leak a truncated prefix to a command binding.
+func metalDesktopKey(input: &mut MetalWindowInput, event: usize, key: usize, modifiers: usize) {
+    input.key = (key + 1) as u32
+    input.modifiers = ((modifiers & (MetalShiftKey | MetalControlKey | MetalOptionKey | MetalCommandKey)) >> 17) as u32
+    let chars = metalGet(event, "characters", 0, 0, 0)
+    let n = metalGet(chars, "length", 0, 0, 0)
+    guard n == 1 || n == 2 else {
+        return
+    }
+    let a = (metalGet(chars, "characterAtIndex:", 0, 0, 0) & 65535) as u32
+    if n == 1 && (a < 0xd800 || a > 0xdfff) {
+        input.scalar = a
+    } else if n == 2 && a >= 0xd800 && a <= 0xdbff {
+        let b = (metalGet(chars, "characterAtIndex:", 1, 0, 0) & 65535) as u32
+        if b >= 0xdc00 && b <= 0xdfff {
+            input.scalar = 0x10000u32 + (a - 0xd800) * 1024 + b - 0xdc00
+        }
+    }
+}
+
 // Keep each poll bounded even while the pointer is moving. Red-button
 // closes arrive through sendEvent. Escape, Cmd-W and Cmd-Q request a
 // graceful close instead of terminating the process with GPU work live.
-func metalWindowEvents(w: &mut MetalDisplay, input: &mut MetalWindowInput, extended: bool) -> bool {
+func metalWindowEvents(w: &mut MetalDisplay, input: &mut MetalWindowInput, extended: bool, desktop: bool) -> bool {
     let next = metalMethod("nextEventMatchingMask:untilDate:inMode:dequeue:")
     let past = metalGet(metalType("NSDate"), "distantPast", 0, 0, 0)
     let app = metalApplication
@@ -453,16 +484,25 @@ func metalWindowEvents(w: &mut MetalDisplay, input: &mut MetalWindowInput, exten
             let key = metalGet(event, "keyCode", 0, 0, 0) & 65535
             let modifiers = metalGet(event, "modifierFlags", 0, 0, 0)
             let command = (modifiers & MetalCommandKey) != 0
-            if key == 53 || (command && (key == 13 || key == 12)) {
+            if (!desktop && (key == 53 || (command && key == 13))) || (command && key == 12) {
                 metalSet(w.window, "close", 0)
                 w.closed = true
                 return true
             }
+            if desktop {
+                metalDesktopKey(input, event, key, modifiers)
+                break
+            }
             if extended && (modifiers & (MetalCommandKey | MetalControlKey | MetalOptionKey)) == 0 && metalWindowKey(input, key, (metalGet(event, "isARepeat", 0, 0, 0) & 255) != 0) {
                 continue
             }
-        } else if extended && (kind == MetalLeftMouseDown || kind == MetalLeftMouseUp || kind == MetalLeftMouseDragged || kind == MetalScrollWheel) && metalGet(event, "window", 0, 0, 0) == w.window {
+        } else if extended && (kind == MetalLeftMouseDown || kind == MetalLeftMouseUp || kind == MetalLeftMouseDragged || kind == MetalScrollWheel || (desktop && kind == MetalMouseMoved)) && metalGet(event, "window", 0, 0, 0) == w.window {
             metalWindowPointer(w, input, event, kind)
+            if desktop && (kind == MetalLeftMouseDown || kind == MetalLeftMouseUp) {
+                // Keep both edges of a fast click, even in a slow frame.
+                metalSet(app, "sendEvent:", event)
+                break
+            }
         }
         metalSet(app, "sendEvent:", event)
     }
@@ -475,7 +515,8 @@ func metalWindowEvents(w: &mut MetalDisplay, input: &mut MetalWindowInput, exten
 }
 
 func window_graph_poll(handle: usize, mut state: []mut u32) -> i32 {
-    let extended = state.len == 9
+    let desktop = state.len == MetalDesktopWords
+    let extended = state.len == 9 || desktop
     if state.len != 3 && !extended {
         return 1
     }
@@ -489,7 +530,7 @@ func window_graph_poll(handle: usize, mut state: []mut u32) -> i32 {
     }
     defer metalSet(pool, "drain", 0)
     var input: MetalWindowInput
-    if !metalDisplay.closed && !metalWindowEvents(&mut metalDisplay, &mut input, extended) {
+    if !metalDisplay.closed && !metalWindowEvents(&mut metalDisplay, &mut input, extended, desktop) {
         return 16
     }
     var flags: u32
@@ -513,6 +554,16 @@ func window_graph_poll(handle: usize, mut state: []mut u32) -> i32 {
         state[6] = input.arrowX as u32
         state[7] = input.arrowY as u32
         state[8] = input.plusMinus as u32
+    }
+    if desktop {
+        state[9] = metalDisplay.pointerX as u32
+        state[10] = (metalDisplay.height as i32 - 1 - metalDisplay.pointerY) as u32
+        state[11] = input.key
+        state[12] = input.scalar
+        state[13] = input.modifiers
+        if metalDisplay.dragging {
+            state[13] |= 16
+        }
     }
     state[0] = metalDisplay.width as u32
     state[1] = metalDisplay.height as u32

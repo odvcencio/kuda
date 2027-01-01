@@ -8,7 +8,7 @@
 
 # Kuda (`δ&` — *Delta Andromedae*)
 
-Kuda is a systems language with no garbage collector. The `uses` row of `main`, such as `uses /fs:ro`, lists everything a program may touch, and the compiler refuses a program that touches more. The compiler is one static program of about 11 MB that runs on Linux. It builds programs for Linux, macOS, Windows, iOS, WebAssembly, the browser and NVIDIA GPUs, and needs no other toolchain. It also compiles shaders written in Selena, the shader language of Kuda.
+Kuda is a systems language with no garbage collector and no external toolchain. The `uses` row of `main`, such as `uses /fs:ro`, lists everything a program may touch, and the compiler refuses a program that touches more. One self-hosted pure-Kuda binary of about 15 MB (`15.7 MB` / `~15.0 MiB` on Linux/amd64) bundles the compiler, formatter, strict linter, test runner, formal verifier, fact checker, LSP/MCP servers, Selena shader compiler, and 58 embedded `std.*` modules. It builds programs for Linux, macOS, Windows, iOS, WebAssembly, the browser, and NVIDIA GPUs with zero external dependencies.
 
 The documentation site is [kuda.m31labs.dev](https://kuda.m31labs.dev).
 
@@ -136,17 +136,40 @@ tests=1 passed=1 failed=0
 
 `kuda check --json` prints the errors as JSON. `kuda fmt main.kd` prints the file in the standard format, and `kuda fmt --check main.kd` fails if the file differs from it. `kuda build -o hello .` writes the program. `kuda help` lists every command, and `kuda help build` explains one.
 
+## What ships with zero dependencies — and when to add a layer
+
+Kuda stands alone out of the box: a single `kuda` executable covers systems programming, networking, post-quantum cryptography, scientific kernels, shader compilation, desktop windows, and markup without installing a C toolchain, package ecosystem, or runtime VM.
+
+| Domain | Included in `std.*` and the `kuda` binary (58 embedded modules) |
+| --- | --- |
+| Systems & network | `std.fs`, `std.env`, `std.path`, `std.tar`, `std.flate`, `std.http`, `std.https`, `std.url`, `std.tls` (TLS 1.3 + ALPN + mTLS), `std.x509`, `std.mesh` (PQ UDP), `std.plan9` (9P2000.L), `std.cell` (Linux sealed cells + pinned macOS/Windows workers) |
+| Crypto & proofs | `std.crypto`, `std.sha512`, `std.aead`, `std.x25519`, `std.ec` (constant-time P-256 signing), `std.rsa`, `std.bigmod`, `std.pqc` (ML-KEM-768, SHA-3/SHAKE), `std.mldsa` (ML-DSA-65), `std.factotum`, `--seal` ML-DSA-65 receipts, `--facts`/`verify-receipt --require-facts`, `kuda verify`, LRAT proof checking |
+| Science & SIMD | 3-way SIMD (`amd64` SSE2/AVX2, `arm64` NEON, `wasm32` `simd128`), `std.math`, `std.math3d`, `std.decimal`, `std.sci` (outward-rounded IEEE-754 intervals, strided views, `GradTape64` reverse-mode AD, FFT, TurboQuant) on native and zero-import `wasm32` |
+| Graphics, shaders & desktop | `std.window` (static X11 / Win32 GDI), `std.gpu` (`KFG4` coarse frame graphs), `std.selena`, `std.render` (OpenPBR/spectral path tracing, ReSTIR, SVGF, NanoVDB), `std.color` (ACES 2.0/spectral), `std.camera`, `std.mtlx`, `std.usda`, `std.scene`, `std.stage`, `std.studio`, `std.keyframes`, `std.imageqa`, `std.media`, `std.scene3d`, `std.textlayout` (i18n/BiDi/TTF/WOFF2), `--direct-display` (Linux Vulkan `VK_KHR_display` / headless), browser WebGPU modules (`stdlib/browser/*`) |
+| Web & markup | `std.web` (HTTP/1.1 framing, WebSocket, SSE, signed sessions/CSRF, 24-byte `GSXM` patches), `std.mdpp` (Markdown++ with MathML), `std.json`, `std.toml`, `std.csv`, `std.cbor`, `std.xml`, `std.base64`, `std.hex`, `std.uuid`, `std.wire`, browser `std.scene` / `std.water` |
+
+### Kuda `std.*` vs. Shimu (and DeltaDB)
+
+Set a high bar for external dependencies: add one only when it contributes a substantial, concrete architectural layer on top of `std.*`.
+
+| Need | Use | Why |
+| --- | --- | --- |
+| CLIs, daemons, parsers, crypto, protocols, numerical kernels, `wasm32` modules, desktop tools, and all 3D rendering (Selena shaders, path tracing, OpenPBR/MaterialX/OpenUSD, browser WebGPU scenes) | **Kuda `std.*` alone** | Zero external dependencies, one static binary, minimal capability surface. |
+| File-based routing, zero-alloc chunked SSR, single-file reactive `.kdm` (`shimu split` into 7 capability-gated SMT-verified artifacts), CSRF/OAuth/session actions (`web/auth`, `web/action`, `web/oauth`), KDB v1 binary DOM patches + `optimistic.js`, reactive DAG + DeltaDB CMS/PGWire group-commit, HTTP/2 + ALPN + PQ mesh hub, `shimu verify --app`/`plan`/`release`/`replay`, or web utilities (SEO/feeds, assetpipe/imagepipe, content, rate limiting, traps, syntax highlighting, API reference, telemetry, WebMCP, UI components) | **[Shimu](https://github.com/odvcencio/shimu)** | Web framework and reactive UI layer built on top of Kuda's `std.http` and `std.web`. Kuda owns 3D rendering entirely. |
+| Multimodel persistent or distributed state (SQL transactions, KV/RESP3, vector search, full-text, PGWire v3, Raft) | **[DeltaDB](https://github.com/odvcencio/deltadb)** | Full database engine when embedded files and caller-owned in-memory slices are not enough. |
+
 ## What it builds for
 
 | Build with | You get |
 | --- | --- |
 | `kuda build -o app .` | A static Linux/amd64 program |
 | `--platform=linux/arm64` | A static Linux/arm64 program |
-| `--platform=darwin/arm64` | A macOS program for Apple silicon |
-| `--platform=windows/amd64` | A Windows program |
+| `--platform=darwin/arm64` | A macOS program for Apple silicon (including Metal graphs and pinned desktop cells) |
+| `--platform=windows/amd64` | A Windows program (including Win32 GDI windows, triangle overlays, and AppContainer desktop cells) |
 | `--platform=ios/arm64` | The program inside an iOS app. `ios-simulator/arm64` is for the simulator. |
-| `--target=wasm32` | A WebAssembly module of numeric functions |
-| `--target=browser` | A JavaScript file that works with the page |
+| `--direct-display` | A Linux/amd64 window program presenting through Vulkan `VK_KHR_display` or headless surface with no desktop display server |
+| `--target=wasm32` | A WebAssembly module with `simd128` elementwise `[M]f32` loops and zero-import `std.sci` |
+| `--target=browser` | A JavaScript ES module that links local packages, embeds assets, and compiles `std.scene` / `std.water` OpenPBR WebGPU scenes |
 | `--target=gopkg` | A Go source file of numeric functions. In `main`, `-o <folder>` writes a package with assembly for amd64 and arm64. |
 | `--target=ptx` | Kernels for NVIDIA GPUs |
 | `--target=webgpu` | One HTML page that runs a [Selena pass graph](docs/SELENA_GRAPHS.md) with WebGPU. |
@@ -187,7 +210,7 @@ Learn:
 - [Kuda Style Guide](docs/KUDA_STYLE_GUIDE.md): package layout, testing, verification, capabilities, and release checks. `kuda style` prints it.
 - [Packages and the standard library](docs/PACKAGES_AND_STDLIB.md): projects, imports and dependencies.
 - [Platforms and concurrency](docs/MULTIPLATFORM_AND_CONCURRENCY.md): cross-builds, `par` and channels.
-- [Web pages and 3D graphics](docs/WEB_AND_GFX3D.md) and [Kuda markup](docs/KUDA_MARKUP.md).
+- [Web pages and 3D graphics](docs/WEB_AND_GFX3D.md), [browser OpenPBR scenes](docs/BROWSER_SCENE.md), [cameras and thin-lens focus](docs/CAMERA.md), and [Kuda markup](docs/KUDA_MARKUP.md).
 
 Look up:
 
@@ -210,8 +233,10 @@ Internals:
 
 ## Built with Kuda
 
-- [Shimu](https://github.com/odvcencio/shimu): a web framework with HTTP, WebSocket, server-sent events and WebGPU scenes. Its site is [shimu.m31labs.dev](https://shimu.m31labs.dev).
-- [DeltaDB](https://github.com/odvcencio/deltadb): a database server with SQL transactions, the RESP3 protocol and vector storage.
+- [Shimu](https://github.com/odvcencio/shimu): a web framework and reactive `.kdm` layer built on top of Kuda's `std.http` and `std.web` (routing, zero-alloc chunked SSR, CSRF/OAuth/session actions, KDB v1 live patches, HTTP/2 + ALPN + PQ mesh hub, verification/release tooling, and web utilities). Its site is [shimu.m31labs.dev](https://shimu.m31labs.dev).
+- [DeltaDB](https://github.com/odvcencio/deltadb): a multimodel database engine with SQL transactions, KV/RESP3, vector storage, full-text search, PGWire v3, and Raft.
+
+`kuda.m31labs.dev` itself uses Shimu for its web-framework layer (routing, SSR, SEO, syntax highlighting, auth/CSRF, rate limiting, API search, and static files), while Kuda renders the 3D scenes (Parallax, Knight, and classic WebGPU).
 
 ## Repository layout
 

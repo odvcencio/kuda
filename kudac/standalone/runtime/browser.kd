@@ -1,0 +1,498 @@
+pkg kudac
+
+type BrowserProjectDir = func(str) -> str uses /fs:rw, /io/stdout:wo, /io/stderr:wo
+
+var browser_project_dir: BrowserProjectDir
+
+var browser_root: str
+
+var browser_output_id: [2]usize
+
+var browser_existing_output: bool
+
+func browser_overwrites(path: str) -> bool uses /fs:rw {
+    var id: [2]usize
+    return browser_existing_output && fs.identity(path, id) == 8 && id[0] == browser_output_id[0] && id[1] == browser_output_id[1]
+}
+
+func browser_import_error(edge: BrowserEdge, json: bool, why: str) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    let p = edge.site
+    if json {
+        print("{\"ok\":false,\"stage\":\"browser\",\"errors\":1,\"decls\":0,\"codes\":[],\"message\":\"{}\",\"locations\":[", why)
+        cli_position_json(p)
+        println("]}")
+    } else {
+        eprintln("{}:{}:{}: browser: {} ({})", p.file, p.line, p.column, why, edge.spelling)
+    }
+    return 1
+}
+
+// A browser standard module comes only from the compiler's own bundle.
+// Never fall back to a native module or search the host's source tree.
+func browser_standard(name: str) -> []u8 {
+    return match name {
+        "std.scene3d" => @embed_bytes("--browser=stdlib/browser/scene3d.kd"),
+        "std.water" => @embed_bytes("--browser=stdlib/browser/water.kd"),
+        "std.openpbr" => @embed_bytes("--browser=stdlib/browser/openpbr.kd"),
+        "std.camera" => @embed_bytes("--browser=stdlib/browser/camera.kd"),
+        "std.scene" => @embed_bytes("--browser=stdlib/browser/scene.kd"),
+        "std.render" => @embed_bytes("--browser=stdlib/browser/render.kd"),
+        "std.render.kernel" => @embed_bytes("std.render=stdlib/render/gpu_kernel.kd"),
+        _ => b"",
+    }
+}
+
+func browser_resolve(i: usize, json: bool) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let edge = br_edges[i]
+    let name = edge.spelling
+    if br_standard(name) {
+        for j in 1..br_units_len {
+            if br_units[j].builtin && br_units[j].path == name {
+                br_edges[i].target = j
+                return 0
+            }
+        }
+        if br_units_len == br_units.len {
+            return browser_import_error(edge, json, "browser package capacity exceeded")
+        }
+        br_units[br_units_len] = BrowserUnit.{ path: name, builtin: true }
+        br_edges[i].target = br_units_len
+        br_units_len += 1
+        return 0
+    }
+    if br_units[edge.owner].builtin || name.starts_with("std.") {
+        return browser_import_error(edge, json, "unsupported browser standard library import")
+    }
+    let root = ModuleName(0)
+    if root == "" || !name.starts_with(root) || name.len <= root.len || name[root.len] != 46 {
+        return browser_import_error(edge, json, "expected a local package in this browser project")
+    }
+    var path = browser_root
+    let first = root.len + 1
+    var start = first
+    var leaf = ""
+    for k in first..name.len + 1 {
+        if k < name.len && name[k] != 46 {
+            continue
+        }
+        leaf = str.slice(name, start, k)
+        if leaf == "" || !ValidImport(leaf) {
+            return browser_import_error(edge, json, "KD5003 invalid browser package name")
+        }
+        if leaf == "internal" && path != browser_root {
+            let prefix = cli_join(path, "/", "")
+            let owner = br_units[edge.owner].path
+            if prefix == "" || (owner != path && !owner.starts_with(prefix)) {
+                return browser_import_error(edge, json, "KD5004 import outside internal package parent")
+            }
+        }
+        path = cli_join(path, "/", leaf)
+        let manifest = cli_join(path, "/kuda.toml", "")
+        if path == "" || manifest == "" || fs.exists(manifest) {
+            return browser_import_error(edge, json, "KD5003 expected a package inside this browser project")
+        }
+        if (fs.lkind(path) ?? 0usize) != 4 {
+            return browser_import_error(edge, json, "KD5003 cannot find local browser package")
+        }
+        start = k + 1
+    }
+    var target: usize
+    while target < br_units_len && !cli_source_eq(path, br_units[target].path) {
+        target += 1
+    }
+    if target == 0 || target == edge.owner {
+        return browser_import_error(edge, json, "KD5001 cyclic Kuda browser import")
+    }
+    if target == br_units_len {
+        if br_units_len == br_units.len {
+            return browser_import_error(edge, json, "browser package capacity exceeded")
+        }
+        br_units[target] = BrowserUnit.{ path: path, expected: leaf, directory: true }
+        br_units_len += 1
+    }
+    br_edges[i].target = target
+    return 0
+}
+
+// Keep the exact source checked during import discovery. No dependency
+// can change between that check and emission. The package scanner's byte
+// storage is otherwise idle in the browser driver.
+var browser_paths: [NativeUnitLimit]str
+
+var browser_ends: [NativeUnitLimit]usize
+
+var browser_path_count: usize
+
+var browser_size: usize
+
+func browser_before(a: str, b: str) -> bool {
+    for i in 0..a.len {
+        if i >= b.len {
+            return false
+        }
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    return a.len < b.len
+}
+
+func browser_files(dir: str) -> !bool uses /fs:ro {
+    var buf: [65536]u8
+    let size = fs.list(dir, buf)?
+    let first = browser_path_count
+    var at: usize
+    while at < size {
+        if size - at < 20 {
+            return false
+        }
+        let width = (buf[at + 16] as usize) + (buf[at + 17] as usize) * 256
+        if width < 20 || width > size - at {
+            return false
+        }
+        let kind = buf[at + 18]
+        let start = at + 19
+        at += width
+        var end = start
+        while end < at && buf[end] != 0 {
+            end += 1
+        }
+        let name = buf[start..end].as_str()
+        if buf[start] == 46 || !name.ends_with(".kd") || name.ends_with("_test.kd") || kind == 4 {
+            continue
+        }
+        if kind != 8 || browser_path_count == browser_paths.len {
+            return false
+        }
+        let path = cli_join(dir, "/", name)
+        if path == "" {
+            return false
+        }
+        var i = browser_path_count
+        while i > first && browser_before(path, browser_paths[i - 1]) {
+            browser_paths[i] = browser_paths[i - 1]
+            i -= 1
+        }
+        browser_paths[i] = path
+        browser_path_count += 1
+    }
+    return browser_path_count > first
+}
+
+func browser_read(path: str, newline: bool) -> !bool uses /fs:ro {
+    let fd = fs.open_ro(path)?
+    defer fs.close(fd)
+    let size = fs.fsize(fd)?
+    if size > (scan_buffer.len - browser_size) as u64 {
+        return false
+    }
+    let end = browser_size + (size as usize)
+    var offset = 0u64
+    while browser_size < end {
+        let n = fs.pread(fd, offset, scan_buffer[browser_size..end])?
+        if n == 0 {
+            return false
+        }
+        browser_size += n
+        offset += n as u64
+    }
+    if newline {
+        if browser_size == scan_buffer.len {
+            return false
+        }
+        scan_buffer[browser_size] = 10
+        browser_size += 1
+    }
+    return true
+}
+
+func browser_load(blob: []u8, json: bool) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let unit = br_units[br_owner]
+    let first = browser_path_count
+    let start = browser_size
+    if unit.builtin {
+        let data = browser_standard(unit.path)
+        if data.len == 0 || data.len > scan_buffer.len - start || data.len > PACKAGE_MAX {
+            return cli_report(json, "missing or oversized browser standard library module", 1, 0)
+        }
+        for i in 0..data.len {
+            scan_buffer[start + i] = data[i]
+        }
+        browser_size += data.len
+        br_units[br_owner].start = start
+        br_units[br_owner].end = browser_size
+        return 0
+    }
+    if unit.directory {
+        let ok = browser_files(unit.path) ?? false
+        if !ok {
+            eprintln("{}: expected a readable browser package with regular .kd files", unit.path)
+            return cli_report(json, "browser package", 1, 0)
+        }
+    } else {
+        if browser_path_count == browser_paths.len {
+            return cli_report(json, "browser file capacity", 1, 0)
+        }
+        browser_paths[first] = unit.path
+        browser_path_count += 1
+    }
+    for i in first..browser_path_count {
+        let path = browser_paths[i]
+        if browser_overwrites(path) {
+            eprintln("{}: the browser build reads this file", path)
+            return 2
+        }
+        let mode = fs.mode(path)
+        if mode.err != 0 || (mode.val & 0xf000) != 0x8000 || !(browser_read(path, unit.directory) ?? false) {
+            eprintln("{}: cannot read Kuda browser source or graph exceeds capacity", path)
+            return cli_report(json, "browser source", 1, 0)
+        }
+        browser_ends[i] = browser_size - start
+    }
+    let raw = scan_buffer[start..browser_size]
+    if !PackageFits(unit.path, raw.len, PACKAGE_MAX as usize, json) {
+        return 1
+    }
+    br_units[br_owner].first = first
+    br_units[br_owner].last = browser_path_count
+    br_units[br_owner].start = start
+    br_units[br_owner].end = browser_size
+    if unit.directory {
+        if unit.expected != "" && package_name(raw, "") != unit.expected {
+            eprintln("{}: KD5003 expected pkg {}", browser_paths[first], unit.expected)
+            return cli_report(json, "browser package name", 1, 0)
+        }
+        return check_package_blob("headers", raw, browser_paths[first..browser_path_count], browser_ends[first..browser_path_count], json, g_asi_buf[..], blob)
+    }
+    return 0
+}
+
+func browser_compile_unit(cmd: str, json: bool, blob: []u8, out: str) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let unit = br_units[br_owner]
+    cli_input_path = unit.path
+    cli_unit_count = 0
+    if unit.directory {
+        for i in unit.first..unit.last {
+            cli_unit_names[cli_unit_count] = browser_paths[i]
+            cli_unit_ends[cli_unit_count] = browser_ends[i]
+            cli_unit_count += 1
+        }
+    }
+    return cli_source(cmd, "browser", json, blob, scan_buffer[unit.start..unit.end], out)
+}
+
+func browser_project(cmd: str, json: bool, blob: []u8, input: str, out: str) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return browser_graph(cmd, json, blob, input, out, b"")
+}
+
+// Test declarations have already been checked against the real package's
+// lock. Keep their generated wrapper in memory so it resolves imports in
+// that same project instead of in the test runner's scratch directory.
+func BrowserTestModule(input: str, src: []u8, out: str, assets: []str, names: []str, ends: []usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let blob = cli_builtin_grammar()
+    if gtsv3_load(blob) != 0 || src.len == 0 || src.len > PACKAGE_MAX {
+        return cli_report(false, "browser test input or grammar", 1, 0)
+    }
+    br_asset_count = 0
+    br_compact = false
+    if names.len > browser_paths.len || names.len != ends.len {
+        return cli_report(false, "browser test files", 1, 0)
+    }
+    browser_path_count = names.len
+    for i in 0..names.len {
+        browser_paths[i] = names[i]
+        browser_ends[i] = ends[i]
+    }
+    for spec in assets {
+        if !br_asset_spec(spec) {
+            return cli_report(false, "browser test asset", 1, 0)
+        }
+    }
+    return browser_graph("build", false, blob, input, out, src)
+}
+
+func browser_graph(cmd: str, json: bool, blob: []u8, input: str, out: str, generated: []u8) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if generated.len == 0 {
+        browser_path_count = 0
+    }
+    browser_size = 0
+    br_units_len = 1
+    br_members_len = 0
+    br_requested_len = 0
+    br_edges_len = 0
+    let mode = fs.mode(input)
+    let directory = mode.err == 0 && (mode.val & 0xf000) == 0x4000
+    if !directory && !cli_ends_with_kd(input) {
+        eprintln("{}: browser requires a .kd file or package directory", cli_program())
+        return 2
+    }
+    br_units[0] = BrowserUnit.{ path: input, directory: directory, last: browser_path_count }
+    browser_existing_output = out != "" && out != "/dev/stdout" && fs.identity(out, browser_output_id) == 8
+    for i in 0..br_asset_count {
+        if browser_overwrites(br_assets[i].path) {
+            eprintln("{}: browser output would overwrite an embedded asset", out)
+            return 2
+        }
+    }
+    let root = browser_project_dir(input)
+    let manifest = cli_join(root, "/kuda.toml", "")
+    let lock = cli_join(root, "/kuda.lock", "")
+    if manifest == "" || lock == "" || browser_overwrites(manifest) || browser_overwrites(lock) {
+        eprintln("{}: cannot use browser project metadata as output", out)
+        return 2
+    }
+    br_with_project = directory && generated.len == 0 && fs.exists(manifest)
+    var project = br_with_project
+    br_owner = 0
+    br_collect = true
+    br_plan = false
+    while br_owner < br_units_len {
+        if br_owner == 0 && generated.len != 0 {
+            for i in 0..generated.len {
+                scan_buffer[i] = generated[i]
+            }
+            browser_size = generated.len
+            br_units[0].end = generated.len
+        } else {
+            let loaded = browser_load(blob, json)
+            if loaded != 0 {
+                return loaded
+            }
+        }
+        let first_edge = br_edges_len
+        let checked = browser_compile_unit(cmd, json, blob, out)
+        if checked != 0 || !br_collect {
+            return checked
+        }
+        if br_owner == 0 {
+            for i in 0..br_edges_len {
+                if !br_standard(br_edges[i].spelling) {
+                    project = true
+                }
+            }
+        }
+        if br_owner == 0 && project {
+            if !fs.exists(manifest) {
+                if br_edges_len == 0 {
+                    return cli_report(json, "missing browser manifest", 1, 0)
+                }
+                return browser_import_error(br_edges[0], json, "local browser imports require kuda.toml")
+            }
+            if generated.len == 0 && BeginProject(root, root, true) != 0 {
+                return cli_report(json, "browser manifest", 1, 0)
+            }
+            browser_root = ModuleDir(0)
+            if browser_root == "" {
+                return cli_report(json, "browser project capacity", 1, 0)
+            }
+        }
+        let unit = br_units[br_owner]
+        var start = unit.start
+        for i in unit.first..unit.last {
+            if !project || (br_owner == 0 && generated.len != 0) {
+                break
+            }
+            let end = unit.start + browser_ends[i]
+            var limit = end
+            if unit.directory {
+                limit -= 1
+            }
+            let raw = scan_buffer[start..limit]
+            if !CheckSourceBytes(browser_paths[i], raw) {
+                eprintln("{}: KD5010 unlisted or modified locked browser source", browser_paths[i])
+                return cli_report(json, "browser source lock", 1, 0)
+            }
+            IncludeSource(0, browser_paths[i], raw)
+            start = end
+        }
+        for i in first_edge..br_edges_len {
+            let rc = browser_resolve(i, json)
+            if rc != 0 {
+                return rc
+            }
+        }
+        br_owner += 1
+    }
+    if project && FinishProject(true) != 0 {
+        return cli_report(json, "browser project policy", 1, 0)
+    }
+    // Put dependencies first. The root is the last unit, and the only
+    // one allowed to write the output.
+    br_collect = false
+    var order: [128]usize
+    var pending = br_units_len
+    while pending > 0 {
+        let previous = pending
+        var i = br_units_len
+        while i > 0 {
+            i -= 1
+            if br_units[i].ready {
+                continue
+            }
+            var blocked = false
+            for j in 0..br_edges_len {
+                if br_edges[j].owner == i && !br_units[br_edges[j].target].ready {
+                    blocked = true
+                    break
+                }
+            }
+            if blocked {
+                continue
+            }
+            order[br_units_len - pending] = i
+            br_units[i].ready = true
+            pending -= 1
+        }
+        if pending == previous {
+            for j in 0..br_edges_len {
+                if !br_units[br_edges[j].owner].ready && !br_units[br_edges[j].target].ready {
+                    return browser_import_error(br_edges[j], json, "KD5001 cyclic Kuda browser imports")
+                }
+            }
+            return cli_report(json, "cyclic Kuda browser imports", 1, 0)
+        }
+    }
+    // Propagate requests down the graph before emitting dependencies.
+    // A bundled library with no imports needs no extra pass. For example,
+    // importing scene.create alone need not pull in the WebGPU shaders.
+    br_plan = true
+    var left = br_units_len
+    while left > 0 {
+        left -= 1
+        br_owner = order[left]
+        if br_units[br_owner].builtin {
+            for j in 0..br_edges_len {
+                if br_edges[j].owner == br_owner {
+                    let code = browser_compile_unit(cmd, json, blob, out)
+                    if code != 0 {
+                        return code
+                    }
+                    break
+                }
+            }
+        }
+    }
+    br_plan = false
+    br_rig_len = 0
+    for i in 0..br_requested_len {
+        let use = br_requested[i]
+        if use.module == "std.camera" && use.name == "createCamera" {
+            if !browser_rig() {
+                return cli_report(json, "browser camera rig", 1, 0)
+            }
+            break
+        }
+    }
+    br_used = 0
+    for i in 0..br_units_len {
+        br_owner = order[i]
+        let code = browser_compile_unit(cmd, json, blob, out)
+        if code != 0 {
+            return code
+        }
+        if br_units[br_owner].builtin && br_units[br_owner].path == "std.camera" && br_rig_len != 0 {
+            return cli_report(json, "browser camera missing default rig", 1, 0)
+        }
+    }
+    return 0
+}

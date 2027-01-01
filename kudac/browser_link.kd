@@ -1,0 +1,290 @@
+pkg kudac
+
+// Local Kuda modules share one output buffer. Each has a separate syntax
+// tree, symbol table and JS prefix. Keep only stable names, not syntax
+// nodes or views of the normalizer, when switching packages.
+struct BrowserUnit {
+    path: str,
+    expected: str,
+    directory: bool,
+    builtin: bool,
+    first: usize,
+    last: usize,
+    start: usize,
+    end: usize,
+    ready: bool,
+}
+
+struct BrowserEdge {
+    owner: usize,
+    target: usize,
+    spelling: str,
+    alias: str,
+    site: CliPosition,
+}
+
+struct BrowserMember {
+    owner: usize,
+    name: str,
+    binding: str,
+    slot: usize,
+    function: bool,
+    arity: usize,
+}
+
+var br_units: [128]BrowserUnit
+
+var br_edges: [BrBindings]BrowserEdge
+
+var br_members: [BrBindings]BrowserMember
+
+var br_units_len: usize
+
+var br_edges_len: usize
+
+var br_members_len: usize
+
+var br_collect: bool
+
+var br_plan: bool
+
+var br_with_project: bool
+
+var br_owner: usize
+
+var br_target: [BrBindings]usize
+
+var br_import_spec: [BrBindings]u32
+
+var br_import_file: [BrBindings]usize
+
+var br_file: usize
+
+var br_host_file: usize
+
+struct BrowserUse {
+    module: str,
+    name: str,
+}
+
+var br_requested: [BrBindings]BrowserUse
+
+var br_requested_len: usize
+
+var br_live: [BrBindings]bool
+
+var br_visited: [BrBindings]bool
+
+func br_standard(name: str) -> bool {
+    return name == "std.water" || name == "std.openpbr" || name == "std.scene3d" || name == "std.camera" || name == "std.scene" || name == "std.render" || name == "std.render.kernel"
+}
+
+func br_collect_import(raw: []u8, src: []u8, spec: u32) {
+    let path = lw_first[spec]
+    if fl_sym(path) == lw_s_string_literal || lw_eq(src, path, "x.browser") {
+        return
+    }
+    if fl_sym(path) != g_sym_import_path || fl_after(src, path, ".{") != 0 {
+        br_fail(spec, "expected a local Kuda package import")
+        return
+    }
+    let spelling = cli_join(fl_text(src, path), "", "")
+    if spelling == "" || br_edges_len == br_edges.len {
+        br_fail(spec, "browser import capacity exceeded")
+        return
+    }
+    let site = cli_position(raw, cli_offset(raw, src, lw_start[path]))
+    var alias = fl_after(src, spec, "as")
+    if alias == 0 {
+        alias = lw_last[path]
+    }
+    let local = cli_join(fl_text(src, alias), "", "")
+    if local == "" {
+        br_fail(spec, "expected a browser import name")
+        return
+    }
+    br_edges[br_edges_len] = BrowserEdge.{ owner: br_owner, spelling: spelling, alias: local, site: site }
+    br_edges_len += 1
+}
+
+func br_collect_units(raw: []u8, src: []u8, spec: u32) -> bool {
+    let first = br_edges_len
+    for i in 0..g_ast_decl_count {
+        if ast_kind[i] != AST_DECL_IMPORT {
+            continue
+        }
+        let node = ast_cst_node[i]
+        if !ast_index_visible(i, sema_compute_cst_decl_start(i)) {
+            br_fail(node, "cannot index browser import")
+            return false
+        }
+        var part = fl_child(node, spec)
+        while part != 0 && br_error == "" {
+            if fl_sym(part) == spec {
+                br_collect_import(raw, src, part)
+            }
+            part = lw_next[part]
+        }
+    }
+    if br_units[br_owner].builtin {
+        return br_error == ""
+    }
+    for i in first..br_edges_len {
+        if br_standard(br_edges[i].spelling) {
+            for d in 0..g_ast_decl_count {
+                if ast_kind[d] == AST_DECL_FN || ast_kind[d] == AST_DECL_CONST {
+                    if !ast_index_visible(d, sema_compute_cst_decl_start(d)) {
+                        br_fail(ast_cst_node[d], "cannot index browser references")
+                        return false
+                    }
+                    br_scan_bindings(src, ast_cst_node[d], first, 0)
+                }
+            }
+            break
+        }
+    }
+    return br_error == ""
+}
+
+func br_request(n: u32, module: str, name: str) {
+    for i in 0..br_requested_len {
+        if br_requested[i].module == module && br_requested[i].name == name {
+            return
+        }
+    }
+    let saved = cli_join(name, "", "")
+    if saved == "" || br_requested_len == br_requested.len {
+        br_fail(n, "too many browser standard library references")
+        return
+    }
+    br_requested[br_requested_len] = BrowserUse.{ module: module, name: saved }
+    br_requested_len += 1
+}
+
+// While discovering imports, remember qualified uses including references
+// passed as callbacks. During emission use the same tree walk to keep every
+// transitive function a bundled module may call. Constants always run.
+func br_scan_bindings(src: []u8, n: u32, first: usize, depth: u32) {
+    if br_error != "" || !br_enter(n, depth) {
+        return
+    }
+    if br_collect || br_plan {
+        if fl_sym(n) == lw_s_field_expr && lw_is_ident_sym(fl_sym(lw_first[n])) {
+            let alias = fl_text(src, lw_first[n])
+            for i in first..br_edges_len {
+                let edge = br_edges[i]
+                if edge.owner == br_owner && alias == edge.alias && br_standard(edge.spelling) {
+                    br_request(n, edge.spelling, fl_text(src, lw_last[n]))
+                }
+            }
+        }
+    }
+    if !br_collect && lw_is_ident_sym(fl_sym(n)) {
+        let slot = br_find(src, fl_text(src, n))
+        if slot < br_count && br_function[slot] {
+            br_live[slot] = true
+        }
+    }
+    var child = lw_first[n]
+    while child != 0 && br_error == "" {
+        br_scan_bindings(src, child, first, depth + 1)
+        child = lw_next[child]
+    }
+}
+
+func br_reachable(src: []u8) {
+    for i in 0..br_count {
+        br_live[i] = false
+        br_visited[i] = false
+    }
+    for i in 0..br_exports {
+        for j in 0..br_requested_len {
+            let use = br_requested[j]
+            if use.module == br_units[br_owner].path && use.name == br_export_names[i] {
+                let slot = br_find(src, fl_text(src, br_export_nodes[i]))
+                if slot < br_count {
+                    br_live[slot] = true
+                }
+            }
+        }
+    }
+    for i in 0..g_ast_decl_count {
+        if ast_kind[i] == AST_DECL_CONST {
+            br_scan_bindings(src, ast_cst_node[i], 0, 0)
+        }
+    }
+    var changed = true
+    while changed && br_error == "" {
+        changed = false
+        for i in 0..g_ast_decl_count {
+            if ast_kind[i] == AST_DECL_FN {
+                let n = ast_cst_node[i]
+                let slot = br_find(src, fl_text(src, lw_next[lw_first[n]]))
+                if slot < br_count && br_live[slot] && !br_visited[slot] {
+                    br_visited[slot] = true
+                    br_scan_bindings(src, lw_last[n], 0, 0)
+                    changed = true
+                }
+            }
+        }
+    }
+}
+
+func br_publish(src: []u8) {
+    for slot in 0..br_count {
+        if br_namespace[slot] || (br_units[br_owner].builtin && br_function[slot] && !br_live[slot]) {
+            continue
+        }
+        let n = br_symbols[slot]
+        let ident = br_identifier(src, n)
+        var public = ident
+        if br_units[br_owner].builtin {
+            public = ""
+            for i in 0..br_exports {
+                if n == br_export_nodes[i] {
+                    public = br_export_names[i]
+                    break
+                }
+            }
+        } else if ident != "" && (ident[0] < 65 || ident[0] > 90) {
+            continue
+        }
+        if public == "" {
+            continue
+        }
+        let name = cli_join(public, "", "")
+        let binding = cli_join(ident, "", "")
+        if name == "" || binding == "" || br_members_len == br_members.len {
+            br_fail(n, "browser module bindings exceed capacity")
+            return
+        }
+        br_members[br_members_len] = BrowserMember.{ owner: br_owner, name: name, binding: binding, slot: slot, function: br_function[slot], arity: br_arity[slot] }
+        br_members_len += 1
+    }
+}
+
+func br_member(src: []u8, n: u32) -> usize {
+    if br_edges_len == 0 || fl_sym(n) != lw_s_field_expr || !lw_is_ident_sym(fl_sym(lw_first[n])) {
+        return br_members_len
+    }
+    let slot = br_find(src, fl_text(src, lw_first[n]))
+    if slot == br_count || br_target[slot] == 0 {
+        return br_members_len
+    }
+    let name = br_identifier(src, lw_last[n])
+    for i in 0..br_members_len {
+        if br_members[i].owner == br_target[slot] && br_members[i].name == name {
+            return i
+        }
+    }
+    br_fail(lw_last[n], "unknown member of imported Kuda browser module")
+    return br_members_len
+}
+
+func br_prefix(owner: usize) {
+    if owner != 0 {
+        br_put("$")
+        br_short_name(owner - 1)
+        br_put("_")
+    }
+}

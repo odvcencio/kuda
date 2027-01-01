@@ -322,6 +322,9 @@ func sys_83(n: usize, path: usize, mode: usize, c: usize, d: usize, e: usize, f:
 
 // pipe2. There is one caller, and it wants both ends closed on exec.
 func sys_293(n: usize, ends: usize, flags: usize, c: usize, d: usize, e: usize, f: usize) -> i64 {
+    if (flags & 0x4000) != 0 {
+        return -38
+    }
     let rc = mac_pipe(ends)
     if rc == -1 {
         return linuxResult(rc)
@@ -914,4 +917,85 @@ func factotum_close(fd: i32) {
     if fd >= 0 {
         let _ignored = mac_close(fd as usize)
     }
+}
+
+// Desktop cells always start behind an OS policy. POSIX_SPAWN_CLOEXEC_DEFAULT
+// limits inheritance to explicit file actions. The profile parameter is
+// passed as data, never interpolated into the policy.
+extern "linux" func mac_posix_spawn(pid: usize, path: usize, actions: usize, attr: usize, argv: usize, envp: usize) -> i32;
+
+extern "linux" func mac_posix_spawnattr_init(attr: usize) -> i32;
+
+extern "linux" func mac_posix_spawnattr_setflags(attr: usize, flags: usize) -> i32;
+
+extern "linux" func mac_posix_spawnattr_destroy(attr: usize) -> i32;
+
+extern "linux" func mac_posix_spawn_file_actions_init(actions: usize) -> i32;
+
+extern "linux" func mac_posix_spawn_file_actions_adddup2(actions: usize, fd: usize, target: usize) -> i32;
+
+extern "linux" func mac_posix_spawn_file_actions_destroy(actions: usize) -> i32;
+
+func proc_cell_spawn_pipes(path: str, name: str, args: []str, flags: usize, mem_bytes: u64, cpu_secs: u64, nofile: u64, shm_fd: i32, ro_paths: []str, rw_paths: []str, stdin_w: &mut i32, stdout_r: &mut i32) -> !i32 {
+    guard path.len > 1 && path[0] == 47 && flags <= 1 && args.len == 0 && ro_paths.len == 0 && rw_paths.len == 0 && shm_fd < 0 && mem_bytes == 0 && cpu_secs == 0 && nofile == 0 else {
+        fail 22
+    }
+    let policy = "(version 1)(deny default)(allow process-exec (literal (param \"WORKER\")))(allow file-read* file-map-executable (literal (param \"WORKER\")) (subpath \"/usr/lib\") (subpath \"/System/Library\"))(allow file-read-data (require-all (literal \"/\") (vnode-type DIRECTORY)))(allow sysctl-read)"
+    var param: [4096]u8
+    var profile: [1024]u8
+    var c: Command
+    commandArg(&mut c, "/usr/bin/sandbox-exec")?
+    commandArg(&mut c, "-D")?
+    let binding = format(param[..], "WORKER={}", path) ?? ""
+    guard binding.len > path.len else {
+        fail 36
+    }
+    commandArg(&mut c, binding)?
+    commandArg(&mut c, "-p")?
+    if flags == 1 {
+        let network = format(profile[..], "{}(allow network-outbound (remote ip \"*:*\") )", policy) ?? ""
+        guard network.len > policy.len else {
+            fail 22
+        }
+        commandArg(&mut c, network)?
+    } else {
+        commandArg(&mut c, policy)?
+    }
+    commandArg(&mut c, path)?
+    var input: [2]i32
+    var output: [2]i32
+    check(sys(293, (&input[0]) as usize, 524288, 0, 0, 0, 0))?
+    defer fs_close(input[0])
+    errdefer fs_close(input[1])
+    // F_SETNOSIGPIPE makes an exited worker an IPC error for the parent.
+    guard mac_fcntl(input[1] as usize, 73, 1) == 0 else {
+        fail 5
+    }
+    check(sys(293, (&output[0]) as usize, 524288, 0, 0, 0, 0))?
+    defer fs_close(output[1])
+    errdefer fs_close(output[0])
+    var actions: usize
+    var attr: usize
+    let fileActions = (&actions) as usize
+    let attributes = (&attr) as usize
+    guard mac_posix_spawn_file_actions_init(fileActions) == 0 else {
+        fail 5
+    }
+    defer mac_posix_spawn_file_actions_destroy(fileActions)
+    guard mac_posix_spawnattr_init(attributes) == 0 else {
+        fail 5
+    }
+    defer mac_posix_spawnattr_destroy(attributes)
+    guard mac_posix_spawnattr_setflags(attributes, 0x4000) == 0 && mac_posix_spawn_file_actions_adddup2(fileActions, input[0] as usize, 0) == 0 && mac_posix_spawn_file_actions_adddup2(fileActions, output[1] as usize, 1) == 0 else {
+        fail 5
+    }
+    var pid: i32
+    var empty: usize
+    let rc = mac_posix_spawn((&pid) as usize, c.argv[0], fileActions, attributes, (&c.argv[0]) as usize, (&empty) as usize)
+    guard rc == 0 && pid > 0 else {
+        fail 5
+    }
+    * stdin_w = input[1]
+    * stdout_r = output[0]
+    return pid
 }

@@ -2,7 +2,21 @@
 
 [[toc]]
 
-Kuda is for programs that should be small, predictable and easy to check: command-line tools, servers, numeric code and graphics. This chapter shows what you get, what you give up, and when another language is the better choice.
+Kuda is built for programs that should ship as one small, predictable, auditable static binary with zero third-party dependencies: servers, command-line tools, scientific kernels, games, and 3D renderers. This chapter shows what Kuda gives you out of the box, what it costs you, when to add higher layers such as Shimu or DeltaDB, and when another language is the better choice.
+
+## Zero dependencies first — when to add Shimu or DeltaDB
+
+The bundled standard library covers far more than a minimal C runtime: HTTP/1.1 and HTTPS with TLS 1.3, JSON/CSV/TOML/XML/CBOR, SQL-free wire framing, post-quantum cryptography (`std.pqc`, `std.mldsa`), `std.mdpp` Markdown++ rendering, `std.textlayout` font authoring and i18n/BiDi shaping, `std.sci` intervals/AD/TurboQuant, `std.window` desktop surfaces, `std.gpu` render graphs, `std.selena` shaders, `std.render` path tracing, `std.camera`, `std.color`, `std.mtlx`, `std.usda`, and `std.stage`. Before pulling in an external package, check `/docs/stdlib` and `/api` — most tools and services need nothing beyond `std.*`.
+
+Add an external layer only when you need what a single compiler and stdlib intentionally do not own:
+
+| Layer | Add it when you need |
+| --- | --- |
+| Kuda `std.*` (zero deps) | Static CLIs, HTTP/HTTPS APIs, binary codecs, crypto/PQC, math/SIMD, desktop windows, Selena/WebGPU shaders, path tracing, and USD/MaterialX interchange |
+| [Shimu](https://github.com/odvcencio/shimu) | Web framework utilities on top of `std.http` and `std.web`: file-based routing, chunked SSR, reactive `.kdm` / `shimu split`, CSRF/OAuth/sessions, KDB v1 + `optimistic.js`, reactive DAG + DeltaDB CMS/PGWire group-commit, HTTP/2/ALPN/PQ mesh hub, `shimu verify --app`/`plan`/`release`/`replay`, SEO/feeds/assetpipe/imagepipe/content/ratelimit/highlight/apiref/telemetry/WebMCP/UI components |
+| [DeltaDB](https://github.com/odvcencio/deltadb) | Persistent, replicated, multi-model storage (KV/relational/vector/graph) accessed over RESP or PGWire v3 with atomic group-commit |
+
+Kuda owns the entire compiler, standard library, and 3D rendering stack (Selena shaders, WebGPU/Vulkan/Metal render graphs, path tracing, OpenPBR, MaterialX, USD, and desktop windows) with zero external dependencies. You keep one language from server to browser to WebAssembly, without Node, npm, or Go anywhere in the build.
 
 ## You can see what a function may do
 
@@ -76,23 +90,25 @@ functions=4 code=405 file=754 data=578904 stack=208
 | `@budget(stack = 4KiB)` | The build refuses a function that can use more stack |
 | `@wire(size = 24)` | The build refuses a struct that does not have exactly that size |
 | `@deterministic` | The build refuses the shortcuts of `@fastmath`, in that function and in those it calls |
-| `kuda verify` | A search for indexes out of range, zero divisors and broken invariants |
+| `@constant_time` | The build checks branches, indexing, mutable-memory aliases, and variable-latency division on secret arguments |
+| `kuda verify` | A search for indexes out of range, zero divisors, and broken `verify` invariants |
+| `--seal --facts` + `verify-receipt` | Kernel syscall/Landlock sealing, ML-DSA-65 signed receipts, and SHA-256-bound `.facts.json` verification |
 
 [Verification](/docs/verification) shows each of them in a program.
 
 ## One language, several places to run
 
-The same compiler builds programs for Linux, Windows, macOS and iOS, WebAssembly modules, Go source, GPU code for NVIDIA cards and JavaScript for a page. Native programs can use the most of the language, and the others take smaller pieces of it. [Compilation targets](/docs/targets) says what fits where.
+The same compiler builds static native executables for Linux, Windows, macOS, and iOS; WebAssembly modules with `simd128` elementwise float loops; JavaScript modules for browser pages via `x.browser`; Go packages; NVIDIA PTX kernels; and standalone WebGPU HTML graphs. Native programs can use desktop Vulkan/Metal/direct Linux display (`--direct-display`) and pinned desktop worker cells (`std.cell`). [Compilation targets](/docs/targets) says what fits where.
 
 ## What you give up
 
-- **Kuda is young.** Native programs have function values, closures and enums with data, but WebAssembly modules and Go source do not. Iterator chains and 128-bit integers build only in a [form of the compiler for single files](/docs/closures-and-iterators). A build that meets such a gap stops at the line. In a native build the code is `KD2415`.
-- **The library is small.** It covers HTTP, JSON, cryptography, math and more, but you will write things that other languages have ready.
-- **Some code has had no outside review.** Nobody outside the project has reviewed the TLS client.
-- **You decide about memory.** There is no general heap. You choose a size for an array or an arena before you fill it.
+- **Explicit memory sizing.** There is no general garbage-collected heap. You choose a size for arrays and arenas before filling them, and fixed buffers fail closed when full.
+- **Target subsets.** Native programs support closures, enums with data, and explicit `Vec<T, N>` types. `wasm32` supports elementwise `simd128` loops and zero-import `std.sci`, but not `str` values, tuples, or explicit `Vec<T, N>` types yet. A build that meets a gap stops at the exact line (`KD2415`).
+- **Young ecosystem & independent review.** The standard library is self-contained and broad, while third-party packages are still growing. Nobody outside the project has audited the built-in TLS client; install `git` so `kuda get` uses your system TLS stack.
+- **Strict verification caveats.** `kuda verify` counterexamples are real bugs; `verify passed` means the search found none under its model. Runtime bounds checks stay in place unless elided.
 
 ## When Kuda fits
 
-Choose Kuda for a small tool or server that you want to copy as one file, for code whose permissions somebody will audit, or for math that must run without pauses.
+Choose Kuda for a small tool, server, renderer, or numeric kernel that you want to copy as one static file, for code whose permissions and signed build receipts somebody will audit, or for real-time math that must run without GC pauses.
 
-Choose something else when you need a large ecosystem of libraries, a mature debugger, or an interface that will not change.
+Choose something else when you need a massive third-party package registry, a mature interactive GUI debugger, or a frozen ecosystem ABI.

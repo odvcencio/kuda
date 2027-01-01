@@ -785,6 +785,16 @@ arrow and zoom key repeats in steps. Right and down are positive.
 Skip minimized frames. The current limits are one window and eight sessions
 per process, and 2,048 pixels per axis, subject to `maxSide`.
 
+Desktop tools can use `selena.PollDesktopWindow(&mut display)` in place of
+`PollGraphWindow`. The result carries absolute pointer coordinates in
+drawable pixels from the top left, the current left button state, and at
+most one key press or button transition per poll. Read wheel deltas from
+`display.scrollY`. A key press includes its macOS key code, modifiers
+and one Unicode scalar when available. Multi-scalar text composition
+requires a separate text input client. Escape and Command-W go to the
+application in this mode. Command-Q still requests a graceful close.
+The original three-word and nine-word poll formats keep their behavior.
+
 When the drawable size changes, stop submitting, collect every ticket
 and call `selena.ResizeGraph(&session, display.width, display.height)`.
 Use the latest values from `PollGraphWindow`. For an offscreen graph,
@@ -970,3 +980,106 @@ and portable tests do not.
 ```sh
 kuda test examples/selena/graph_tests
 ```
+
+## Native graphics outside the Metal graph
+
+On Linux amd64, open a fixed-size window with `std.window.Open` and call
+`gpu.present_spirv(spv, entry, inputs, strides, groups, width)` to present
+one compute dispatch. Declare both `/gpu:rw` and `/window:rw`. The bindings
+follow `gpu.dispatch_spirv`. The final stride must be four. Write every
+output pixel as one top-down XRGB word. Kuda sizes this buffer from its
+own window and copies it to an opaque BGRA Vulkan swapchain on the device.
+The call waits for the queue and releases the swapchain before returning.
+Use it for event-driven updates. It currently creates a new device and
+pipeline per submission. Captures still use `gpu.dispatch_spirv`.
+
+A Linux Vulkan program that also loads the native window runtime links
+`libxcb.so.1` to connect to the same local X11 display. Compute-only
+programs still require only the Vulkan loader. Zero means success.
+Codes 1 through 8 follow the compute API. A surface error returns 9,
+swapchain setup or acquisition returns 10, and presentation returns 11.
+Other targets return 2. Close the window when finished.
+
+On Windows amd64, call `window.accelerate()` on an open window before
+using `window.overlay(vertices, indices)`. Supply six floats per vertex
+in red, green, blue, alpha, x, y order and three unsigned 16-bit indices
+per triangle. Use straight color and alpha in the range 0 to 1 and pixel
+coordinates from the top left. The GPU blends in submission order and
+restores the previous mesh state. Both slices can be reused on return.
+The command needs `/window:rw` and returns false for an invalid batch
+or an unavailable context. Read the back buffer before `window.flip()`
+only when a capture is needed.
+
+## Direct Vulkan display on Linux
+
+Use `kuda build --direct-display -o viewer viewer.kd` for a Linux amd64
+application that uses both `/window:rw` and `/gpu:rw`. Its only direct
+graphics dependency is the Vulkan loader. The option selects a different
+window runtime at build time. It never contacts a desktop display server.
+
+Call `std.window.Open` and present with `gpu.present_spirv`. A visible
+window needs the foreground Linux virtual console on standard input and
+a driver exposing a usable `VK_KHR_display` plane and mode. Kuda centers
+the requested image on a mode large enough to contain it. The console
+accepts keyboard input. Ctrl+Q ends polling. Always close the window
+to restore the terminal. A hidden window uses `VK_EXT_headless_surface`
+and never takes a physical screen. Unsupported drivers return an error.
+
+The runtime keeps the Vulkan device, surface and swapchain between
+successful frames and releases them at window close. It waits for each
+submission and uses a separate presentation semaphore for each image.
+The software pixel-buffer `Window.Present` API is unavailable in this mode.
+
+To use a mouse, pass a readable Linux evdev node when you start the app.
+
+```sh
+KUDA_MOUSE_DEVICE=/dev/input/event7 ./viewer
+```
+
+Choose the relative mouse for your seat. Only a foreground console opens
+the named device. Kuda checks for relative X and Y axes and a left button.
+An invalid or inaccessible device fails window startup. Unset the variable
+for keyboard-only input. A hidden window never opens a mouse.
+
+When `WindowEvent.draw_cursor` is true, draw a cursor at `pointer_x` and
+`pointer_y` after the rest of the scene. Bits 0, 1 and 2 of `buttons` hold
+the left, right and middle buttons. Positive `wheel_y` ticks scroll up.
+Unplugging the device cancels held buttons and hides the cursor.
+
+Use `KUDA_VULKAN_DEVICE=gpu` to exclude software devices. To verify a
+particular adapter, set `KUDA_VULKAN_DEVICE` to `gpu:` followed by the
+exact Vulkan device name. A missing name or unmatched device fails the
+submission. This applies to the Linux Vulkan dispatch and presentation
+paths.
+
+### Testing a virtual display
+
+Build with `--direct-display` on Linux amd64 and open a hidden window.
+For example, open a 640 × 480 window, reserve `800 * 600 * 4` bytes in
+`pixels` and submit your shader with the same inputs as `gpu.present_spirv`.
+
+```kuda
+let rc = gpu.present_capture_spirv(spv, "main", inputs, strides, groups, width, 800, pixels[..])
+```
+
+The last two arguments specify the monitor width in pixels and its
+top-down BGRA8 buffer. Kuda derives the height from the buffer length.
+Both dimensions must fit the window and be at most 4096. Use a fixed
+size and presentation method until you close the window. The shader
+writes only the 640 × 480 image in this example. Vulkan centers it on
+black and copies the full swapchain image before presentation. Read the
+buffer only if the call returns zero. The call requires `/gpu:rw`,
+`/window:rw` and a headless surface supporting transfers in both directions.
+Ordinary presentation keeps its image on the device.
+
+For a virtual mouse, import `std.evdev`. Initialize a `ConsoleMouse` at the
+window center and a wheel accumulator at zero for each poll. Feed one
+24-byte little-endian Linux input event to
+`evdev.MousePacket(&mut mouse, packet, width, height, &mut wheel)` at a
+time. Width and height refer to the window, excluding the margins. Reject
+errors. Motion becomes visible on a sync report. Stop on a true result
+to deliver a button edge or a lost report before consuming more events.
+The decoder has no device access. A test can exchange packets and images
+with a sealed cell without opening a console or changing system input.
+This tests presentation up to the swapchain. Physical display planes and
+input hardware require separate checks.

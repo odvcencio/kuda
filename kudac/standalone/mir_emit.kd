@@ -17,6 +17,10 @@ var mirPC: [MirBlocks]usize
 
 var mirSaved: usize
 
+var mirEpiWait: usize
+
+var mirShareEpi: bool
+
 // The registers that the allocator can give away. The others are scratch: rax,
 // rcx and rdx, or on arm64 x0 to x3, x16 and x17, which the functions of
 // arm64_operand.kd use, too. The worker of a program with parallel code stays
@@ -590,8 +594,11 @@ func mirInvoked(i: usize) {
             at += 1
         }
     }
+    if funcs[f].size != 0 && insts[i].s == 0 {
+        mirAddMove(mirWhere(insts[i].c), 7)
+    }
     mirShuffle()
-    if funcs[f].size != 0 {
+    if funcs[f].size != 0 && insts[i].s != 0 {
         loadAddress(7, mirSlotAt(insts[i].s - 1))
     }
     callFunction(f)
@@ -921,8 +928,20 @@ func mirOne(i: usize, next: usize) {
         if insts[i].a != 0 {
             mirFetch(0, insts[i].a)
         }
-        mirSaveAll(true)
-        leaveFrame()
+        if mirShareEpi {
+            if next == 0 {
+                here(mirEpiWait)
+                mirEpiWait = 0
+                mirSaveAll(true)
+                leaveFrame()
+            } else {
+                settle()
+                mirEpiWait = joined(jump(0), mirEpiWait)
+            }
+        } else {
+            mirSaveAll(true)
+            leaveFrame()
+        }
     } else if op == MTrap {
         if insts[i].a != 0 && arm64 {
             mirFetch(0, insts[i].a)
@@ -969,9 +988,11 @@ func mirEmit(f: usize) {
     }
     mirSaved = mirPeak
     var size = mirPeak
+    var savedCount: usize
     for r in 3..31 {
         if ((mirUsedRegs >> r) & 1) != 0 && mirIsKept(r) {
             size += 8
+            savedCount += 1
         }
     }
     shape = Shape.{ exact: true, size: size, lowered: size, leaf: !invokes }
@@ -1004,6 +1025,7 @@ func mirEmit(f: usize) {
     // The next block that gets code, for each position.
     var k = placed
     var next: usize
+    var retCount: usize
     while k > 0 {
         k -= 1
         let b = mirOrder[k]
@@ -1011,9 +1033,15 @@ func mirEmit(f: usize) {
         if mirLanding(b) == b && !mirStops(b) {
             blocks[b].seen = 1
             next = b
+            let end = blocks[b].last
+            if end != 0 && insts[end].op == MRet {
+                retCount += 1
+            }
         }
     }
     let startPC = pc
+    mirEpiWait = 0
+    mirShareEpi = retCount >= 2 && (savedCount != 0 || shape.lowered >= 128 || (arm64 && shape.lowered != 0))
     for j in 0..placed {
         let b = mirOrder[j]
         if blocks[b].seen == 0 {
@@ -1048,6 +1076,12 @@ func mirEmit(f: usize) {
             }
             i = insts[i].next
         }
+    }
+    if mirEpiWait != 0 {
+        here(mirEpiWait)
+        mirEpiWait = 0
+        mirSaveAll(true)
+        leaveFrame()
     }
     let endPC = pc
     mirAuditEmit(f, startPC, endPC)

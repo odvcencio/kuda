@@ -7,7 +7,7 @@ This guide is the companion to [`IDIOMATIC_KUDA.md`](IDIOMATIC_KUDA.md). That gu
 Read it offline with `kuda style` or `kuda style <section>` (for example `kuda style testing` or `kuda style capabilities`).
 
 > [!NOTE]
-> Sections distinguish **behavior implemented for `v0.24.0`** (this release branch) from **planned roadmap items**. Every shipped command works with the pure-Kuda native compiler; planned extensions are explicitly labeled.
+> Sections reflect **shipped `v0.24.2+` behavior** with the pure-Kuda native compiler (including transitive `KD4202`, `std.cell` + `std.window` + `/window:{rw,ctl}` + pinned desktop cells, ML-DSA-65 signed `--seal` receipts + `--facts`/`--require-facts`, recursive `kuda test`, and `wasm32` `simd128` + zero-import `std.sci`). Planned roadmap extensions are explicitly labeled.
 
 ## 1. Start with a package
 
@@ -166,7 +166,7 @@ platform/
 
 **Create a manifest when the boundary earns one.** An ordinary implementation directory does not need a `kuda.toml`. A separately shipped executable, an independently consumed library, or a component with a different permission ceiling does.
 
-In `v0.24.0`, recursive `kuda test ./...` respects nested `kuda.toml` files as module boundaries: it does not silently cross into unrelated sub-modules, reports skipped boundaries explicitly as `SKIP`, and includes root `[workspace].members` once (deduplicated).
+In `v0.24.2+`, recursive `kuda test ./...` respects nested `kuda.toml` files as module boundaries: it does not silently cross into unrelated sub-modules, reports skipped boundaries explicitly as `SKIP`, and includes root `[workspace].members` once (deduplicated).
 
 ## 5. Name files, packages, and public APIs
 
@@ -226,12 +226,20 @@ codec = { path = "../.." }
 allow = ["/fs:ro", "/io/stdout:wo", "/io/stderr:wo"]
 ```
 
-### What isolation means in `v0.24.0`
+### Zero-dependency first: concrete layer bar
 
-The current compiler has three distinct behaviors:
+Kuda ships 58 embedded `std.*` modules covering networking, TLS 1.3/mTLS, post-quantum cryptography, parsers, scientific math/AD, shaders, rendering, typography, windows, and sandboxes. Hold external dependencies to a high bar:
 
-1. Native builds collect capabilities only from the sources actually loaded through the import graph.
-2. Manifest inspection and lock generation walk a broader source tree and stop at nested `kuda.toml` files.
+- **Stay on `std.*` alone** for CLIs, APIs, parsers, crypto, protocols, scientific kernels, desktop tools, and all 3D rendering (`std.selena`, `std.render`, `std.mtlx`, `std.usda`, `std.camera`, `std.scene`, `std.scene3d`, `std.stage`, `std.studio`, `std.keyframes`, `std.color`, `std.gpu`, `std.window`, and `stdlib/browser/*`).
+- **Add [Shimu](https://github.com/odvcencio/shimu)** only when you need its web framework utilities layered on top of `std.http` and `std.web` (file-based routing, zero-alloc chunked SSR, CSRF/OAuth/session actions, single-file reactive `.kdm` / `shimu split`, KDB v1 binary patches + `optimistic.js`, reactive DAG + DeltaDB CMS/PGWire group-commit, HTTP/2 + ALPN + PQ mesh hub, `shimu verify --app`/`plan`/`release`/`replay`, and web utilities such as SEO/feeds, assetpipe/imagepipe, content, rate limiting, traps, syntax highlighting, API reference, telemetry, WebMCP, and UI components).
+- **Add [DeltaDB](https://github.com/odvcencio/deltadb)** only when embedded files and caller-owned in-memory slices are not enough and you need a multimodel persistent or distributed database (SQL transactions, KV/RESP3, vector search, full-text, PGWire v3, Raft).
+
+### What isolation means in `v0.24.2+`
+
+The compiler enforces three distinct boundaries:
+
+1. Native builds collect capabilities transitively from the sources actually loaded through the import graph and enforce the root `[capabilities].allow` ceiling (`KD4202`), including `/window:{rw,ctl}` and `/gpu:{rw,ctl}`.
+2. Manifest inspection (`kuda check kuda.toml`, `kuda audit`) and lock generation walk the module source tree, enforce transitive `KD4202`, and stop at nested `kuda.toml` files.
 3. The root project's `allow` limits the build. A dependency's own `allow` does not impose its ceiling on its consumers.
 
 Because of (1), importing a pure subpackage does not automatically inherit every capability listed in a repository's root manifest. Sub-manifests still give you clean isolation for command builds, dependency declarations, audits, and lock ownership.
@@ -239,12 +247,12 @@ Because of (1), importing a pure subpackage does not automatically inherit every
 Rules:
 
 - Declare `allow` explicitly. An omitted ceiling is unrestricted; `allow = []` permits no recognized capabilities.
-- Give each executable the smallest ceiling its imported code requires.
-- Separate privileged adapters (filesystem, network, process, GPU) from pure computation.
+- Give each executable the smallest ceiling its imported code requires (for example `/fs:ro`, `/window:rw`, `/gpu:rw`).
+- Separate privileged adapters (filesystem, network, process, window, GPU) from pure computation.
 - Use dependency `caps` or `pure` constraints where the contract warrants them.
 - Keep test-only permissions out of production policy.
 - Inspect declarations with `kuda explain --caps` and project policy with `kuda audit`.
-- Use sealing or `kuda cell-run` when OS-enforced runtime confinement is required; manifest checks alone do not confine an unsealed process.
+- Use `--seal=strict --facts --sign-key=<key>` with `kuda verify-receipt --require-signed --require-facts`, Linux `kuda cell-run`, or desktop `std.cell.SpawnPinned` when OS-enforced runtime confinement and signed provenance are required; manifest checks alone do not confine an unsealed process.
 
 Planned roadmap item: `[test].allow` for declaring test-only capability ceilings separate from production `[capabilities].allow`.
 
@@ -283,31 +291,32 @@ studio/
 | --- | --- | --- |
 | Native | Files, sockets, processes, devices, application lifecycle | Browser object access |
 | Browser | DOM, browser events, worklets, JS integration | Native filesystem and process calls |
-| Wasm32 | Numeric kernels, explicit buffers, portable computation | Host-dependent operations |
+| Wasm32 | Numeric kernels, `simd128` `[M]f32` loops, zero-import `std.sci`, explicit buffers | Host-dependent operations |
 | Selena | GPU computation, shading, bindings, pass graphs | Application orchestration |
 
-`v0.24.0` build commands:
+`v0.24.2+` build commands:
 
 ```sh
 kuda build -o studio ./cmd/studio
-kuda build --target=browser -o editor.js web/editor/main.kd
+kuda build --direct-display -o viewer ./cmd/viewer
+kuda build --target=browser -o editor.mjs web/editor/main.kd
 kuda build --target=wasm32 -o geometry.wasm ./wasm/geometry
 kuda selena --check shaders/scene.sel
 ```
 
 Rules:
 
-- Share pure algorithms where all intended targets support them.
-- Keep `x.browser` confined to browser entry points and adapters.
+- Share pure algorithms where all intended targets support them (including `std.sci` on native and zero-import `wasm32`).
+- Keep `x.browser` confined to browser entry points and adapters; browser builds can link local packages, embed binary assets, and import `std.scene`, `std.water`, `std.camera`, `std.render`, and `std.scene3d`.
 - Give Wasm modules a small, documented export surface with explicit buffer sizes, offsets, numeric widths, and ownership.
 - Do not assume `usize` has the same width on native (64-bit) and Wasm32 (32-bit).
 - Check Selena bindings and pass graphs together. Batch GPU work and preserve coarse `/gpu` and `/dom` boundaries.
 - Build generated assets reproducibly. Keep generated `.js`, `.wasm`, and shader binaries out of source trees unless they are explicitly distributed artifacts.
 
-Known `v0.24.0` limits:
+Known `v0.24.2+` limits:
 
 - `[targets].enabled` currently records intent without enforcing builds.
-- The browser backend currently takes a single input file (`web/editor/main.kd`).
+- Direct Vulkan display (`--direct-display`) targets Linux/amd64 window programs only.
 
 ## 8. Put tests beside the code (testing)
 
@@ -359,7 +368,7 @@ Rules:
 
 The native runner executes each test in a fresh process, isolating package globals. It does **not** automatically isolate external files, ports, databases, or subprocesses.
 
-`v0.24.0` test commands:
+`v0.24.2+` test commands:
 
 ```sh
 kuda test .
@@ -468,7 +477,7 @@ Use exact claim vocabulary:
 | A block returns `COUNTEREXAMPLE` | The stated property failed in the model (with witness inputs). |
 | A protocol check passes | The checked call paths satisfy the modeled protocol. |
 
-Avoid blanket claims such as "SMT proves the system correct." The `v0.24.0` verifier supports a defined subset of unsigned and signed integer arithmetic (`u8`–`u64`, `usize`, `i8`–`i64`, `isize`), guarded arithmetic bounds propagation (`if` guards and `!cond || expr` antecedents), Boolean reasoning, state machines, and modeled filesystem operations. Real storage hardware, arbitrary loops, and general concurrent execution remain outside its scope.
+Avoid blanket claims such as "SMT proves the system correct." The `v0.24.2+` verifier supports a defined subset of unsigned and signed integer arithmetic (`u8`–`u64`, `usize`, `i8`–`i64`, `isize`), guarded arithmetic bounds propagation (`if` guards and `!cond || expr` antecedents with compound guarded-term interning), Boolean reasoning, state machines, and modeled filesystem operations. Real storage hardware, arbitrary loops, and general concurrent execution remain outside its scope.
 
 Planned roadmap items: recursive `kuda verify ./...`, block names in `kuda verify --json`, and `--require-proofs`.
 
@@ -522,7 +531,7 @@ See [Idiomatic Kuda §3](IDIOMATIC_KUDA.md#3-enums-match-and-named-errors) for s
 
 ## 13. Measure performance
 
-Separate correctness tests from benchmarks. In `v0.24.0`, `kuda test` recognizes `bench` blocks and runs them once without timing them.
+Separate correctness tests from benchmarks. In `v0.24.2+`, `kuda test` recognizes `bench` blocks and runs them once without timing them.
 
 Until a dedicated `kuda bench` runner ships, put benchmarks in standalone Kuda programs under `bench/`:
 

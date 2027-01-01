@@ -1,0 +1,1319 @@
+// An orbitable WebGPU scene. Assemble the geometry before acquiring a device.
+pkg scene
+
+import (
+    std.scene3d
+    std.camera
+    x.browser
+)
+
+@export("create")
+func create(options: browser.Value) -> browser.Value {
+    let opts = options ?? browser.Object.{  }
+    return browser.Object.{ options: opts, objects: [], lights: [], boxes: browser.New(browser.Global().Map), closed: false, elapsed: 0, pending: null, last: null, onTick: opts.onTick, onEncode: opts.onEncode, onPointer: opts.onPointer, onPick: opts.onPick, onError: opts.onError }
+}
+
+func ensure(ok: browser.Value, message: str) {
+    if !ok {
+        browser.Throw(browser.New(browser.Global().Error, message))
+    }
+}
+
+func finite(x: f64) -> bool {
+    let env = browser.Global()
+    return env.Number.isFinite(x) && env.Number.isFinite(env.Math.fround(x))
+}
+
+func range(x: f64, low: f64, high: f64) -> f64 {
+    ensure(finite(x) && x >= low && x <= high, "Scene parameter is outside its range")
+    return x
+}
+
+func vector(p: browser.Value) -> browser.Value {
+    ensure(p && p.length == 3 && finite(p[0]) && finite(p[1]) && finite(p[2]), "Expected three finite coordinates")
+    return p
+}
+
+func linearColor(color: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    if browser.Type(color) != "string" {
+        let rgb = vector(color)
+        for x in rgb {
+            range(x, 0, 1)
+        }
+        return rgb
+    }
+    ensure(color.length == 7 && color[0] == "#", "Use #rrggbb or linear [r, g, b]")
+    let rgb = []
+    for i in 0..3 {
+        let pair = color.slice(1 + 2 * i, 3 + 2 * i)
+        let byte = env.Number("0x" + pair)
+        ensure(finite(byte), "Invalid hexadecimal color")
+        let x = byte / 255
+        rgb.push(if x <= 0.04045 {
+            x / 12.92
+        } else {
+            env.Math.pow((x + 0.055) / 1.055, 2.4)
+        })
+    }
+    return rgb
+}
+
+func item(s: browser.Value, geometry: browser.Value, pos: browser.Value, scale: browser.Value, material: browser.Value) -> browser.Value {
+    ensure(!s.started && !s.closed, "Add objects before showing the scene")
+    let m = if browser.Type(material) == "string" {
+        browser.Object.{ color: material }
+    } else {
+        material ?? browser.Object.{  }
+    }
+    let obj = browser.Object.{ geometry: geometry, position: browser.Global().Array.from(vector(pos)), scale: browser.Global().Array.from(vector(scale)), rotation: [0, 0, 0], material: m }
+    s.objects.push(obj)
+    return obj
+}
+
+// Each face shares its seam positions and normals with the next face.
+// Project the patch onto a rounded inner box to catch the sun along edges.
+func cube(side: browser.Value, bevel: f64) -> browser.Value {
+    let env = browser.Global()
+    let math = env.Math
+    let half = [side[0] / 2, side[1] / 2, side[2] / 2]
+    let radius = bevel * math.min(side[0], side[1], side[2])
+    let verts = []
+    let indices = []
+    for face in 0..6 {
+        let n = face % 3
+        let u = (n + 1) % 3
+        let v = (n + 2) % 3
+        let sign = if face < 3 {
+            1
+        } else {
+            -1
+        }
+        let steps = if radius > 0 {
+            7
+        } else {
+            1
+        }
+        for row in 0..=steps {
+            for col in 0..=steps {
+                let p = [0, 0, 0]
+                let normal = [0, 0, 0]
+                p[n] = half[n] * sign
+                normal[n] = sign
+                p[u] = sign * edge(half[u], radius, col, steps)
+                p[v] = edge(half[v], radius, row, steps)
+                let x = 0.5 + p[u] * sign / side[u]
+                let y = 0.5 + p[v] / side[v]
+                if radius > 0 {
+                    for j in 0..3 {
+                        let limit = half[j] - radius
+                        let inner = math.max(-limit, math.min(limit, p[j]))
+                        normal[j] = p[j] - inner
+                        p[j] = inner
+                    }
+                    let len = math.hypot(normal[0], normal[1], normal[2])
+                    for j in 0..3 {
+                        normal[j] /= len
+                        p[j] += radius * normal[j]
+                    }
+                }
+                let k = verts.length / 8
+                verts.push(p[0], p[1], p[2], normal[0], normal[1], normal[2], x, y)
+                if row < steps && col < steps {
+                    let b = k + steps + 1
+                    indices.push(k, k + 1, b, b, k + 1, b + 1)
+                }
+            }
+        }
+    }
+    return browser.Object.{ vertices: browser.New(env.Float32Array, verts), indices: browser.New(env.Uint16Array, indices) }
+}
+
+func edge(half: f64, radius: f64, index: f64, steps: f64) -> f64 {
+    if steps == 1 {
+        return if index == 0 {
+            -half
+        } else {
+            half
+        }
+    }
+    if index < 4 {
+        return -half + radius * index / 3
+    }
+    return half - radius * (7 - index) / 3
+}
+
+@export("box")
+func box(s: browser.Value, center: browser.Value, size: browser.Value, material: browser.Value) -> browser.Value {
+    let side = if browser.Type(size) == "number" {
+        [size, size, size]
+    } else {
+        vector(size)
+    }
+    for x in side {
+        ensure(finite(x) && x > 0, "Box dimensions must be positive")
+    }
+    let bevel = range(browser.Get(material, "bevel") ?? 0.055, 0, 0.49)
+    let key = [side[0], side[1], side[2], bevel].join("/")
+    if !s.boxes.has(key) {
+        s.boxes.set(key, cube(side, bevel))
+    }
+    return item(s, s.boxes.get(key), center, [1, 1, 1], material)
+}
+
+func ball() -> browser.Value {
+    let env = browser.Global()
+    let math = env.Math
+    let verts = []
+    let indices = []
+    for row in 0..=32 {
+        let v = row / 32
+        let y = math.cos(v * math.PI)
+        let r = math.sin(v * math.PI)
+        for col in 0..=64 {
+            let u = col / 64
+            let x = r * math.cos(2 * math.PI * u)
+            let z = r * math.sin(2 * math.PI * u)
+            let i = verts.length / 8
+            verts.push(x, y, z, x, y, z, u, v)
+            if row < 32 && col < 64 {
+                if row > 0 {
+                    indices.push(i, i + 1, i + 65)
+                }
+                if row < 31 {
+                    indices.push(i + 65, i + 1, i + 66)
+                }
+            }
+        }
+    }
+    return browser.Object.{ vertices: browser.New(env.Float32Array, verts), indices: browser.New(env.Uint16Array, indices) }
+}
+
+@export("sphere")
+func sphere(s: browser.Value, center: browser.Value, radius: f64, material: browser.Value) -> browser.Value {
+    ensure(finite(radius) && radius > 0, "Sphere radius must be positive")
+    if !s.unitSphere {
+        s.unitSphere = ball()
+    }
+    return item(s, s.unitSphere, center, [radius, radius, radius], material)
+}
+
+// Ordinary number arrays are accepted too. Check indices before conversion
+// so negative, fractional or oversized values cannot silently wrap.
+@export("mesh")
+func mesh(s: browser.Value, vertices: browser.Value, indices: browser.Value, material: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    ensure(vertices && vertices.length > 0 && vertices.length % 8 == 0 && indices && indices.length > 0 && indices.length % 3 == 0, "Expected XYZ, normal, UV and triangle indices")
+    for value in vertices {
+        ensure(finite(value), "Vertex values must fit a finite float")
+    }
+    for i in indices {
+        ensure(env.Number.isInteger(i) && i >= 0 && i < vertices.length / 8, "Triangle index exceeds vertex count")
+    }
+    let v = browser.New(env.Float32Array, vertices)
+    let ix = if vertices.length <= 65536 * 8 {
+        browser.New(env.Uint16Array, indices)
+    } else {
+        browser.New(env.Uint32Array, indices)
+    }
+    return item(s, browser.Object.{ vertices: v, indices: ix }, [0, 0, 0], [1, 1, 1], material)
+}
+
+// A studio sweep is flat beneath the subject, then joins a vertical
+// backdrop along a quarter circle. Its normals are continuous at both
+// joins, so the directional light falls off without a hard horizon.
+func sweep(s: browser.Value, material: browser.Value) -> browser.Value {
+    let m = browser.Global().Math
+    let v = [-48, 0, 48, 0, 1, 0, 0, 1, 48, 0, 48, 0, 1, 0, 1, 1]
+    let ix = []
+    for i in 0..=33 {
+        let angle = m.min(i, 32) * m.PI / 64
+        let c = m.cos(angle)
+        let n = m.sin(angle)
+        let y = if i == 33 {
+            48
+        } else {
+            2.75 * (1 - c)
+        }
+        let z = -1.75 - 2.75 * n
+        let t = if i == 33 {
+            0
+        } else {
+            0.5 - angle * 2.75 / 96
+        }
+        v.push(-48, y, z, 0, c, n, 0, t, 48, y, z, 0, c, n, 1, t)
+        let k = i * 2
+        ix.push(k, k + 1, k + 2, k + 2, k + 1, k + 3)
+    }
+    return mesh(s, v, ix, material)
+}
+
+@export("floor")
+func floor(s: browser.Value, material: browser.Value) -> browser.Value {
+    ensure(!s.floor, "Scene already has a floor")
+    let mat = material ?? "#515867"
+    let mapped = browser.Get(mat, "pixels") || browser.Get(mat, "surface") || browser.Get(mat, "detail") || browser.Get(mat, "grain")
+    s.studio = s.options.studio ?? !mapped
+    if s.studio {
+        s.floor = sweep(s, mat)
+    } else {
+        s.floor = mesh(s, [-1, 0, -1, 0, 1, 0, 0, 0, 1, 0, -1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, -1, 0, 1, 0, 1, 0, 0, 1], [0, 2, 1, 0, 3, 2], mat)
+    }
+    return s.floor
+}
+
+@export("light")
+func light(s: browser.Value, position: browser.Value, color: browser.Value, reach: f64) -> browser.Value {
+    ensure(!s.started && !s.closed && s.lights.length < 256, "Add up to 256 lights before showing the scene")
+    let source = browser.Object.{ position: vector(position), color: vector(color), range: reach, radius: 0.08 }
+    s.lights.push(source)
+    return source
+}
+
+// Edges span the full emitting surface. Their cross product points
+// toward the lit side. Edit either vector before drawing to turn the lamp.
+@export("areaLight")
+func areaLight(s: browser.Value, position: browser.Value, u: browser.Value, v: browser.Value, color: browser.Value, reach: f64) -> browser.Value {
+    ensure(!s.areaLights || s.areaLights.length < 16, "Add up to sixteen area lights")
+    let x = vector(u)
+    let y = vector(v)
+    let m = browser.Global().Math
+    let area = m.hypot(x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0])
+    range(area, 0.000001, 100000000)
+    let lamp = light(s, position, color, range(reach, 0.00001, 1000000))
+    lamp.index = s.lights.length - 1
+    lamp.u = x
+    lamp.v = y
+    lamp.twoSided = false
+    lamp.radius = 0
+    if !s.areaLights {
+        s.areaLights = []
+    }
+    s.areaLights.push(lamp)
+    return lamp
+}
+
+// The angle is the full opening of the cone in degrees. The returned
+// light has the same position, color, range and radius as a point light.
+// Change its direction, angle or softness before the next draw to aim it.
+@export("spotlight")
+func spotlight(s: browser.Value, position: browser.Value, direction: browser.Value, color: browser.Value, reach: f64, angle: f64) -> browser.Value {
+    ensure(!s.spotlights || s.spotlights.length < 8, "Add up to eight spotlights")
+    let v = vector(direction)
+    ensure(v[0] != 0 || v[1] != 0 || v[2] != 0, "Aim the spotlight along a nonzero direction")
+    let aperture = range(angle, 2, 165)
+    let source = light(s, position, color, reach)
+    source.index = s.lights.length - 1
+    source.direction = v
+    source.angle = aperture
+    source.softness = 0.28
+    if !s.spotlights {
+        s.spotlights = []
+    }
+    s.spotlights.push(source)
+    return source
+}
+
+// XYZ Euler angles in radians. Scale the columns after rotation to keep
+// them orthogonal, as required by scene3d's normal transform.
+func pose(obj: browser.Value, out: browser.Value, k: f64) {
+    let m = browser.Global().Math
+    let t = vector(obj.position)
+    let s = vector(obj.scale)
+    let r = vector(obj.rotation)
+    ensure(s[0] > 0 && s[1] > 0 && s[2] > 0, "Scale components must be positive")
+    let cx = m.cos(r[0])
+    let sx = m.sin(r[0])
+    let cy = m.cos(r[1])
+    let sy = m.sin(r[1])
+    let cz = m.cos(r[2])
+    let sz = m.sin(r[2])
+    out[k] = cy * cz * s[0]
+    out[k + 1] = cy * sz * s[0]
+    out[k + 2] = -sy * s[0]
+    out[k + 4] = (sy * sx * cz - cx * sz) * s[1]
+    out[k + 5] = (sy * sx * sz + cx * cz) * s[1]
+    out[k + 6] = cy * sx * s[1]
+    out[k + 8] = (sy * cx * cz + sx * sz) * s[2]
+    out[k + 9] = (sy * cx * sz - sx * cz) * s[2]
+    out[k + 10] = cy * cx * s[2]
+    out[k + 12] = t[0]
+    out[k + 13] = t[1]
+    out[k + 14] = t[2]
+    out[k + 15] = 1
+}
+
+// Intersect the actual triangles under a pointer. Transform the ray
+// once per object, keeping its parameter in metres even for unequal
+// scale components. No GPU readback or canvas is required.
+@export("pick")
+func pick(s: browser.Value, ray: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    ensure(!s.closed, "Cannot pick a closed scene")
+    let m = env.Math
+    let origin = vector(ray.origin)
+    let dir = vector(ray.direction)
+    let length = m.hypot(dir[0], dir[1], dir[2])
+    ensure(length > 0, "Cannot pick along a zero vector")
+    let near = ray.near ?? 0
+    var limit = ray.far ?? env.Infinity
+    ensure(near >= 0 && limit > near, "Invalid ray interval")
+    let a = browser.New(env.Float64Array, 16)
+    let r = browser.New(env.Float64Array, 6)
+    var hit = null
+    for obj in s.objects {
+        if obj.pickable == false {
+            continue
+        }
+        pose(obj, a, 0)
+        for axis in 0..3 {
+            let k = axis * 4
+            let inv = 1 / (obj.scale[axis] * obj.scale[axis])
+            r[axis] = (a[k] * (origin[0] - a[12]) + a[k + 1] * (origin[1] - a[13]) + a[k + 2] * (origin[2] - a[14])) * inv
+            r[axis + 3] = (a[k] * dir[0] + a[k + 1] * dir[1] + a[k + 2] * dir[2]) * inv / length
+        }
+        let data = obj.geometry.vertices
+        let ix = obj.geometry.indices
+        for face in 0..(ix.length / 3) {
+            let i = ix[face * 3] * 8
+            let j = ix[face * 3 + 1] * 8
+            let k = ix[face * 3 + 2] * 8
+            let ax = data[j] - data[i]
+            let ay = data[j + 1] - data[i + 1]
+            let az = data[j + 2] - data[i + 2]
+            let bx = data[k] - data[i]
+            let by = data[k + 1] - data[i + 1]
+            let bz = data[k + 2] - data[i + 2]
+            let px = r[4] * bz - r[5] * by
+            let py = r[5] * bx - r[3] * bz
+            let pz = r[3] * by - r[4] * bx
+            let det = ax * px + ay * py + az * pz
+            if det == 0 {
+                continue
+            }
+            let x = r[0] - data[i]
+            let y = r[1] - data[i + 1]
+            let z = r[2] - data[i + 2]
+            let u = (x * px + y * py + z * pz) / det
+            if u < 0 || u > 1 {
+                continue
+            }
+            let qx = y * az - z * ay
+            let qy = z * ax - x * az
+            let qz = x * ay - y * ax
+            let v = (r[3] * qx + r[4] * qy + r[5] * qz) / det
+            if v < 0 || u + v > 1 {
+                continue
+            }
+            let t = (bx * qx + by * qy + bz * qz) / det
+            if t < near || t >= limit {
+                continue
+            }
+            limit = t
+            let point = []
+            let uv = []
+            for axis in 0..3 {
+                point.push(origin[axis] + t * dir[axis] / length)
+            }
+            for attr in 6..8 {
+                uv.push((1 - u - v) * data[i + attr] + u * data[j + attr] + v * data[k + attr])
+            }
+            hit = browser.Object.{ object: obj, triangle: face, distance: t, point: point, uv: uv, weights: [1 - u - v, u, v] }
+        }
+    }
+    return hit
+}
+
+// Fit the actual transformed geometry. A large shadow receiver should
+// never decide how small the subject looks in frame.
+@export("bounds")
+func bounds(s: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    ensure(!s.closed, "Cannot measure a closed scene")
+    let m = env.Math
+    let lo = [env.Infinity, env.Infinity, env.Infinity]
+    let hi = [-env.Infinity, -env.Infinity, -env.Infinity]
+    let a = browser.New(env.Float32Array, 16)
+    for i in 0..s.objects.length {
+        let o = s.objects[i]
+        if o == s.floor {
+            continue
+        }
+        let v = o.geometry.vertices
+        pose(o, a, 0)
+        for j in 0..v.length / 8 {
+            let n = j * 8
+            for d in 0..3 {
+                let r = d
+                let x = a[r] * v[n] + a[r + 4] * v[n + 1] + a[r + 8] * v[n + 2] + a[r + 12]
+                lo[d] = m.min(lo[d], x)
+                hi[d] = m.max(hi[d], x)
+            }
+        }
+    }
+    let center = []
+    for d in 0..3 {
+        center.push((lo[d] + hi[d]) * 0.5)
+    }
+    let radius = m.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) * 0.5
+    ensure(finite(radius) && radius > 0, "Add visible geometry before showing the scene")
+    return browser.Object.{ min: lo, max: hi, center: center, radius: radius }
+}
+
+func fit(s: browser.Value) {
+    let boxBounds = bounds(s)
+    s.center = boxBounds.center
+    s.radius = boxBounds.radius
+    if s.floor {
+        s.floor.position = [s.center[0], s.options.floorY ?? boxBounds.min[1], s.center[2]]
+        if s.studio {
+            s.floor.scale = [s.radius, s.radius, s.radius]
+        } else {
+            let half = s.radius * 48
+            s.floor.scale = [half, 1, half]
+        }
+    }
+}
+
+func fittedDistance(s: browser.Value, aspect: f64) -> f64 {
+    let o = s.options
+    let m = browser.Global().Math
+    let slope = 2 * (o.lens ?? 35) * m.max(1, aspect) / (o.sensor ?? 36)
+    return m.max(0.1, s.radius * m.hypot(1, 1.09 * slope))
+}
+
+func cameraOptions(s: browser.Value, aspect: f64) -> browser.Value {
+    let env = browser.Global()
+    let o = s.options
+    let opts = env.Object.assign(browser.Object.{  }, o)
+    opts.aspect = aspect
+    opts.target = o.target ?? s.center
+    opts.near = o.near ?? env.Math.max(0.001, s.radius * 0.01)
+    let distance = fittedDistance(s, aspect)
+    opts.far = o.far ?? env.Math.max(500, distance + 50 * s.radius)
+    if !o.eye {
+        let scale = distance / env.Math.hypot(0.44, 0.38, 1)
+        let t = opts.target
+        opts.eye = [t[0] + 0.44 * scale, t[1] + 0.38 * scale, t[2] + scale]
+    }
+    return opts
+}
+
+func dot(a: browser.Value, b: browser.Value) -> f64 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+func sunDirection(o: browser.Value) -> browser.Value {
+    let m = browser.Global().Math
+    let dir = vector(o.sun ?? [-0.56, 0.86, 0.43])
+    // Normalize the ratios so even subnormal input retains its direction.
+    let scale = m.max(m.abs(dir[0]), m.abs(dir[1]), m.abs(dir[2]))
+    ensure(scale > 0, "Sun direction cannot be zero")
+    let x = dir[0] / scale
+    let y = dir[1] / scale
+    let z = dir[2] / scale
+    let len = m.hypot(x, y, z)
+    return [x / len, y / len, z / len]
+}
+
+// The same single-scattering model as std.render.EvalPhysicalSky, at
+// sea level. Distances are in km, extinction coefficients in inverse km.
+// radius2 is the scatterer's squared distance from the planet center.
+// along is its position dotted with the direction toward the sun.
+func skyTransmission(s: browser.Value, radius2: f64, along: f64, air: f64, mist: f64, ozone: f64) {
+    let m = browser.Global().Math
+    if along < 0 && along * along > radius2 - s.planet * s.planet {
+        s.trans.fill(0)
+        return
+    }
+    let step = (m.sqrt(along * along + s.top * s.top - radius2) - along) / 6
+    var r = air
+    var a = mist
+    var o = ozone
+    for i in 0..6 {
+        let t = step * (i + 0.5)
+        let h = m.max(0, m.sqrt(radius2 + t * (2 * along + t)) - s.planet)
+        r += step * m.exp(-h / 8)
+        a += step * m.exp(-h / 1.2)
+        o += step * m.max(0, 1 - m.abs(h - 25) / 15)
+    }
+    for c in 0..3 {
+        s.trans[c] = m.exp(-s.ray[c] * r - s.extinction * a - s.ozone[c] * o)
+    }
+}
+
+// View optical depth is constant across a latitude. At each midpoint
+// tabulate the slowly varying source terms in the cosine of the relative
+// azimuth. Evaluate the sharp forward scattering separately at every texel.
+func skyBands(s: browser.Value, y: f64, span: f64) {
+    let m = browser.Global().Math
+    let b = s.planet * y
+    let step = (m.sqrt(b * b + s.top * s.top - s.planet * s.planet) - b) / 12
+    var air = 0.0
+    var mist = 0.0
+    var ozone = 0.0
+    s.table.fill(0)
+    for i in 0..12 {
+        let t = (i + 0.5) * step
+        let r2 = s.planet * s.planet + t * (2 * b + t)
+        let h = m.max(0, m.sqrt(r2) - s.planet)
+        let dr = step * m.exp(-h / 8)
+        let da = step * m.exp(-h / 1.2)
+        let dz = step * m.max(0, 1 - m.abs(h - 25) / 15)
+        for j in 0..s.bins + 1 {
+            let mu = y * s.vertical + span * (2 * j / s.bins - 1)
+            skyTransmission(s, r2, s.planet * s.vertical + t * mu, air + dr * 0.5, mist + da * 0.5, ozone + dz * 0.5)
+            for c in 0..3 {
+                s.table[j * 6 + c] += dr * s.ray[c] * s.trans[c]
+                s.table[j * 6 + 3 + c] += da * s.mie * s.trans[c]
+            }
+        }
+        air += dr
+        mist += da
+        ozone += dz
+    }
+    if s.disc {
+        for c in 0..3 {
+            s.trans[c] = m.exp(-s.ray[c] * air - s.extinction * mist - s.ozone[c] * ozone)
+        }
+    }
+}
+
+// Integrate the solar disc in solid angle. A tiny sun between pixel
+// centers must still contribute, including when it straddles the seam.
+func skyDisc(s: browser.Value, row: f64) {
+    let m = browser.Global().Math
+    let top = m.cos(row * s.step)
+    let bottom = m.cos((row + 1) * s.step)
+    let high = m.min(top, m.sin(m.min(m.PI / 2, s.elevation + s.radius)))
+    let low = m.max(0, bottom, m.sin(s.elevation - s.radius))
+    if high <= low {
+        return
+    }
+    let center = s.azimuth / s.step + s.width / 2
+    let cosSun = m.cos(s.radius)
+    let sinSun = m.sin(s.radius)
+    let dy = (high - low) / 8
+    for i in 0..8 {
+        let y = low + dy * (i + 0.5)
+        let span = s.horizontal * m.sqrt(m.max(0, 1 - y * y))
+        let rim = (cosSun - y * s.vertical) / m.max(0.000000000000001, span)
+        let half = m.acos(m.max(-1, m.min(1, rim))) / s.step
+        let left = center - half
+        let right = center + half
+        for x in m.floor(left)..m.ceil(right) {
+            let start = m.max(left, x)
+            let end = m.min(right, x + 1)
+            let mu = y * s.vertical + span * m.cos(((start + end) * 0.5 - center) * s.step)
+            let limb = 0.4 + 0.6 * m.sqrt(m.max(0, 1 - m.max(0, 1 - mu * mu) / (sinSun * sinSun)))
+            let gain = s.power * 25 * limb * (end - start) * dy / (top - bottom)
+            let k = 3 * (row * s.width + (x + s.width) % s.width)
+            for c in 0..3 {
+                s.pixels[k + c] += gain * s.trans[c]
+            }
+        }
+    }
+}
+
+// Bake once and share the linear RGB panorama between the live scene and
+// a traced still. Keep the disc off when a separate sun lights the scene.
+@export("daylight")
+func daylight(options: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let o = options ?? browser.Object.{  }
+    let width = o.width ?? 512
+    ensure(env.Number.isInteger(width) && width >= 16 && width <= 4096 && width % 2 == 0, "Daylight width must be even and between 16 and 4096")
+    let height = width / 2
+    let sun = sunDirection(o)
+    let ground = linearColor(o.ground ?? [0.25, 0.23, 0.20])
+    let power = 20 * range(o.brightness ?? 1, 0, 64)
+    let mie = 0.001998 * range(o.turbidity ?? 2, 1, 20)
+    let ozone = range(o.ozone ?? 1, 0, 10)
+    let radius = range(o.sunRadius ?? 0.004651, 0.0001, 0.5)
+    let disc = o.disc ?? false
+    ensure(browser.Type(disc) == "boolean", "Daylight disc must be a boolean")
+    let step = m.PI / height
+    let pixels = browser.New(env.Float32Array, 3 * width * height)
+    let image = browser.Object.{ width: width, height: height, pixels: pixels }
+    if power == 0 {
+        return image
+    }
+    let bins = 32
+    let s = browser.Object.{ planet: 6360, top: 6460, ray: [0.005802, 0.013558, 0.0331], mie: mie, extinction: 1.11 * mie, ozone: [0.00065 * ozone, 0.001881 * ozone, 0.000085 * ozone], power: power, vertical: sun[1], horizontal: m.hypot(sun[0], sun[2]), azimuth: m.atan2(sun[2], sun[0]), elevation: m.asin(sun[1]), radius: radius, disc: disc, step: step, width: width, pixels: pixels, trans: browser.New(env.Float64Array, 3), bins: bins, table: browser.New(env.Float64Array, 6 * (bins + 1)) }
+    // Lambertian ground bounce, smoothly joined to the sky at the horizon.
+    skyTransmission(s, s.planet * s.planet, s.planet * sun[1], 0, 0, 0)
+    // Keep the few rows under the disc for the live camera. The rest of
+    // the engine consumes the integrated pixels, including the traced still.
+    if disc && s.elevation + radius > 0 {
+        let from = m.max(0, m.floor((m.PI / 2 - s.elevation - radius) / step))
+        let end = m.min(m.ceil(height / 2), m.ceil((m.PI / 2 - s.elevation + radius) / step))
+        let strip = browser.New(env.Float32Array, (end - from) * 3 * width)
+        let color = [25 * power * s.trans[0], 25 * power * s.trans[1], 25 * power * s.trans[2]]
+        image.solarDisc = browser.Object.{ direction: sun, radius: radius, color: color, start: from, sky: strip }
+    }
+    let ambient = 0.08 * m.min(1, m.max(0, sun[1] + 0.15))
+    let tint = [0.65, 0.85, 1.15]
+    let bounce = browser.New(env.Float32Array, 3 * width)
+    let directions = browser.New(env.Float64Array, width)
+    for x in 0..width {
+        directions[x] = m.cos((x + 0.5) * step - m.PI - s.azimuth)
+        for c in 0..3 {
+            bounce[3 * x + c] = power * ground[c] * (m.max(0, sun[1]) * s.trans[c] + ambient * tint[c]) / m.PI
+        }
+    }
+    let g = 0.76
+    for row in 0..height {
+        let y = m.cos((row + 0.5) * step)
+        let index = row * 3 * width
+        if y <= -0.04 {
+            pixels.set(bounce, index)
+            continue
+        }
+        let t = m.min(1, 1 + y / 0.04)
+        let weight = t * t * (3 - 2 * t)
+        let up = m.max(0, y)
+        let span = s.horizontal * m.sqrt(m.max(0, 1 - up * up))
+        skyBands(s, up, span)
+        for x in 0..width {
+            let mu = up * sun[1] + span * directions[x]
+            let r = 3 * (1 + mu * mu) / (16 * m.PI)
+            let d = 1 + g * g - 2 * g * mu
+            let a = (1 - g * g) / (4 * m.PI * d * m.sqrt(d))
+            let slot = (directions[x] + 1) * bins * 0.5
+            let base = m.min(bins - 1, m.floor(slot))
+            let f = slot - base
+            for c in 0..3 {
+                let k = base * 6 + c
+                let p = (1 - f) * s.table[k] + f * s.table[k + 6]
+                let q = (1 - f) * s.table[k + 3] + f * s.table[k + 9]
+                pixels[index + 3 * x + c] = power * weight * (r * p + a * q) + (1 - weight) * bounce[c]
+            }
+        }
+        if image.solarDisc {
+            let discData = image.solarDisc
+            let offset = (row - discData.start) * 3 * width
+            if offset >= 0 && offset < discData.sky.length {
+                discData.sky.set(pixels.subarray(index, index + 3 * width), offset)
+            }
+            skyDisc(s, row)
+        }
+    }
+    return image
+}
+
+// A right-handed light camera. Put the subject at shadow depth 0.5,
+// with enough room for the surface below it to receive the whole shadow.
+func sunlight(s: browser.Value) {
+    let m = browser.Global().Math
+    let f = s.frame
+    let o = s.options
+    let z = sunDirection(o)
+    let horizontal = m.hypot(z[0], z[2])
+    let x = if horizontal > 0.00001 {
+        [z[2] / horizontal, 0, -z[0] / horizontal]
+    } else {
+        [1, 0, 0]
+    }
+    let y = [z[1] * x[2], z[2] * x[0] - z[0] * x[2], -z[1] * x[0]]
+    let span = 1.25 * s.radius
+    let depth = 6 * s.radius
+    for i in 0..3 {
+        f[32 + 4 * i] = x[i] / span
+        f[33 + 4 * i] = y[i] / span
+        f[34 + 4 * i] = -z[i] / depth
+        f[48 + i] = z[i]
+    }
+    f[44] = -dot(x, s.center) / span
+    f[45] = -dot(y, s.center) / span
+    f[46] = 0.5 + dot(z, s.center) / depth
+    f[47] = 1
+    f[67] = range(o.caustics ?? 0, 0, 16)
+    ensure(f[67] == 0 || z[1] >= 0.1, "Caustics need a sun above the horizon")
+    f[51] = range(o.intensity ?? 3.8, 0, 4096)
+    f.set(vector(o.background ?? [0.074, 0.103, 0.16]), 56)
+    f[59] = range(o.fog ?? (0.013 / s.radius), 0, 1000000)
+    f[63] = if o.shadows == false {
+        0
+    } else {
+        1
+    }
+}
+
+func addLayer(s: browser.Value, material: browser.Value) -> f64 {
+    let env = browser.Global()
+    let layered = (material.openPBR ?? null) != null
+    let rough = env.Math.round(range(material.roughness ?? (if layered {
+        0.3
+    } else {
+        0.34
+    }
+    ), 0, 1) * 255)
+    let metal = env.Math.round(range(material.metallic ?? 0, 0, 1) * 255)
+    let surface = material.surface ?? material.materials
+    let hasRooms = (material.interior ?? null) != null
+    let hasDetail = (material.detail ?? null) != null
+    let hasGrain = (material.grain ?? null) != null
+    let hasDecal = (material.decal ?? null) != null
+    let plain = !layered && !material.pixels && !surface && !hasRooms && !hasDetail && !hasGrain && !hasDecal
+    let id = if plain {
+        rough * 256 + metal
+    } else {
+        material
+    }
+    if s.plain.has(id) {
+        return s.plain.get(id)
+    }
+    let layer = s.atlas.length
+    ensure(layer < s.device.limits.maxTextureArrayLayers, "Scene has too many distinct materials")
+    s.plain.set(id, layer)
+    s.atlas.push(browser.Object.{ pixels: material.pixels, surface: surface, rough: rough, metal: metal, openPBR: material.openPBR })
+    if hasRooms {
+        let interior = material.interior
+        ensure(material.pixels && interior && interior.pixels, "Expected RGBA8 maps for the window and its interior")
+        let back = s.atlas.length
+        ensure(back < s.device.limits.maxTextureArrayLayers, "Scene has too many distinct materials")
+        s.atlas.push(browser.Object.{ pixels: interior.pixels, rough: 255, metal: 0 })
+        s.interiors.push(browser.Object.{ front: layer, back: back, rows: interior.rows, columns: interior.columns, depth: interior.depth })
+    }
+    if hasDetail {
+        let detail = material.detail
+        ensure(detail && detail.surface, "Expected a linear RGBA8 detail map")
+        if !s.detailIds.has(detail.surface) {
+            ensure(s.atlas.length < s.device.limits.maxTextureArrayLayers, "Scene has too many distinct materials")
+            s.detailIds.set(detail.surface, s.atlas.length)
+            s.atlas.push(browser.Object.{ surface: detail.surface, rough: 128, metal: 128 })
+        }
+        s.details.push(browser.Object.{ layer: layer, source: s.detailIds.get(detail.surface), repeat: detail.repeat, strength: detail.strength })
+    }
+    if hasDecal {
+        let decal = material.decal
+        ensure(decal && decal.pixels, "Expected a decal with RGBA8 pixels")
+        s.decals.push(browser.Object.{ layer: layer, pixels: decal.pixels, repeat: decal.repeat, strength: decal.strength, roughness: decal.roughness, metallic: decal.metallic })
+    }
+    if hasGrain {
+        let grain = material.grain
+        ensure(grain && grain.surface, "Expected a linear RGBA8 grain map")
+        s.grains.push(browser.Object.{ layer: layer, surface: grain.surface, repeat: grain.repeat, strength: grain.strength, filterRelief: grain.filterRelief })
+    }
+    return layer
+}
+
+func layerData(dst: browser.Value, offset: f64, bytes: f64, src: browser.Value, fill: browser.Value) {
+    let env = browser.Global()
+    if src {
+        ensure((src.constructor == env.Uint8Array || src.constructor == env.Uint8ClampedArray) && src.length == bytes, "Expected a square RGBA8 material map")
+        dst.set(src, offset)
+        return
+    }
+    for j in 0..bytes / 4 {
+        dst.set(fill, offset + 4 * j)
+    }
+}
+
+func buildScene(s: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let o = s.options
+    let side = o.textureSide ?? 1
+    ensure(env.Number.isInteger(side) && side >= 1 && side <= s.device.limits.maxTextureDimension2D, "Invalid texture side")
+    let meshes = []
+    let groups = browser.New(env.Map)
+    s.atlas = []
+    s.interiors = []
+    s.details = []
+    s.grains = []
+    s.decals = []
+    s.detailIds = browser.New(env.Map)
+    s.plain = browser.New(env.Map)
+    for i in 0..s.objects.length {
+        let obj = s.objects[i]
+        let g = obj.geometry
+        let mat = obj.material
+        let color = linearColor(mat.color ?? (if mat.openPBR {
+            "#ffffff"
+        } else {
+            "#e3e7ef"
+        }
+        ))
+        let layer = addLayer(s, mat)
+        let repeat = mat.repeat ?? [1, 1]
+        ensure(finite(repeat[0]) && finite(repeat[1]), "Expected two texture repeat values")
+        let surface = [layer, repeat[0], repeat[1], range(mat.emission ?? 0, 0, 4096)]
+        if !groups.has(g) {
+            groups.set(g, browser.New(env.Map))
+        }
+        let key = surface.join("/")
+        let list = groups.get(g)
+        if !list.has(key) {
+            let group = browser.Object.{ vertices: g.vertices, indices: g.indices, rows: [], joints: [], surface: surface }
+            list.set(key, group)
+            meshes.push(group)
+        }
+        let group = list.get(key)
+        group.joints.push(i)
+        group.rows.push(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, color[0], color[1], color[2], range(mat.gloss ?? 0, 0, 1))
+    }
+    for group in meshes {
+        group.rows = browser.New(env.Float32Array, group.rows)
+    }
+    let bytes = 4 * side * side
+    let size = bytes * s.atlas.length
+    ensure(size <= s.device.limits.maxBufferSize, "Texture array exceeds the device buffer limit")
+    let pixels = browser.New(env.Uint8Array, size)
+    let materials = browser.New(env.Uint8Array, size)
+    let properties = []
+    var layered = false
+    for i in 0..s.atlas.length {
+        let layer = s.atlas[i]
+        if (layer.openPBR ?? null) != null {
+            layered = true
+        }
+        properties.push(layer.openPBR ?? browser.Object.{  })
+        layerData(pixels, bytes * i, bytes, layer.pixels, [255, 255, 255, 255])
+        layerData(materials, bytes * i, bytes, layer.surface, [128, 128, layer.rough, layer.metal])
+    }
+    let shadow = if o.shadows == false {
+        1
+    } else {
+        o.shadowSide ?? 2048
+    }
+    let config = browser.Object.{ meshes: meshes, textureSide: side, layers: s.atlas.length, pixels: pixels, materials: materials, environment: o.environment, prepass: o.prepass, caustics: s.frame[67] > 0, causticBounds: o.causticBounds, haze: o.haze, reflection: o.reflection, probe: o.probe, film: o.film ?? browser.Object.{  }, jointCount: s.objects.length, maxLights: env.Math.max(1, s.lights.length), shadowSide: shadow, format: s.format }
+    if s.areaLights {
+        config.areaLights = s.areaLights
+    }
+    if s.spotlights {
+        config.spotlights = s.spotlights
+        config.spotShadowSide = if o.shadows == false {
+            1
+        } else {
+            o.spotShadowSide
+        }
+    }
+    if s.interiors.length > 0 {
+        config.interiors = s.interiors
+    }
+    if s.details.length > 0 {
+        config.details = s.details
+    }
+    if s.decals.length > 0 {
+        config.decals = s.decals
+    }
+    if s.grains.length > 0 {
+        config.grains = s.grains
+    }
+    if layered {
+        config.openPBR = properties
+    }
+    return config
+}
+
+func dimensions(s: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let canvas = s.canvas
+    let ratio = range(s.options.pixelRatio ?? m.min(2, env.devicePixelRatio || 1), 0.1, 8)
+    let width = m.max(1, canvas.clientWidth || canvas.width)
+    let height = m.max(1, canvas.clientHeight || canvas.height)
+    let scale = m.min(ratio, s.device.limits.maxTextureDimension2D / m.max(width, height))
+    return [m.max(1, m.round(width * scale)), m.max(1, m.round(height * scale))]
+}
+
+func resize(s: browser.Value) {
+    let size = dimensions(s)
+    let c = s.config
+    if c.width == size[0] && c.height == size[1] {
+        return
+    }
+    let rig = s.camera
+    let aspect = size[0] / size[1]
+    if s.renderer {
+        if !s.options.eye && !s.options.target {
+            camera.orbit(rig, 0, 0, fittedDistance(s, aspect) / fittedDistance(s, rig.aspect))
+        }
+        scene3d.destroyScene3D(s.renderer)
+        s.renderer = null
+    }
+    rig.aspect = aspect
+    c.width = size[0]
+    c.height = size[1]
+    s.canvas.width = c.width
+    s.canvas.height = c.height
+    s.renderer = scene3d.createScene3D(s.device, s.context, c)
+    // Resizing replaces the renderer. Keep the caller's pre-draw GPU
+    // work attached to the scene clock and the new command encoder.
+    if s.onEncode {
+        s.renderer.beforeCull = |encoder: browser.Value| s.onEncode(encoder, s.elapsed)
+    }
+}
+
+// Pose a complete frame at each shutter midpoint. Leave the scene clock
+// and animation loop to the caller. A queued static refinement would
+// otherwise replace the developed image with a single sharp pose.
+@export("expose")
+func expose(s: browser.Value, samples: f64, poseAt: browser.Value) {
+    ensure(s.ready && !s.closed && browser.Type(poseAt) == "function", "Expected an open scene and a pose callback")
+    scene3d.exposeScene3D(s.renderer, samples, |index: f64| {
+        let result = poseAt((index + 0.5) / samples)
+        ensure(!result || browser.Type(result.then) != "function", "Exposure poses must be synchronous")
+        draw(s)
+    })
+    if s.refining {
+        s.refining = false
+        if s.pending != null && !s.resized {
+            browser.Global().cancelAnimationFrame(s.pending)
+            s.pending = null
+        }
+    }
+}
+
+@export("draw")
+func draw(s: browser.Value) {
+    ensure(s.ready && !s.closed, "Cannot draw outside the scene lifetime")
+    let rig = s.camera
+    let frame = s.frame
+    if s.studio {
+        s.floor.rotation[1] = browser.Global().Math.atan2(rig.eye[0] - s.center[0], rig.eye[2] - s.center[2])
+    }
+    camera.applyCamera(rig, frame)
+    let r = s.renderer
+    if r.film {
+        scene3d.focusFilm(r.film, rig.distance, rig.coc * r.width, rig.exposure)
+    }
+    frame[66] = s.elapsed
+    frame[60] = rig.near
+    frame[61] = (rig.far - rig.near) / 16
+    for i in 0..s.objects.length {
+        pose(s.objects[i], s.poses, i * 16)
+    }
+    for i in 0..s.lights.length {
+        let lamp = s.lights[i]
+        let k = 8 * i
+        s.values.set(vector(lamp.position), k)
+        s.values[k + 3] = range(lamp.range, 0.00001, 1000000)
+        s.values.set(vector(lamp.color), k + 4)
+        s.values[k + 7] = range(lamp.radius, 0, 1000000)
+    }
+    scene3d.renderScene3D(r, frame, s.poses, s.values)
+    if !r.exposing && !s.onTick && !s.onEncode && r.temporal && r.temporal.settle {
+        s.refining = true
+        schedule(s)
+    }
+}
+
+@export("destroy")
+func destroy(s: browser.Value) {
+    if s.closed {
+        return
+    }
+    let env = browser.Global()
+    s.closed = true
+    s.ready = false
+    s.refining = false
+    if s.pending != null {
+        env.cancelAnimationFrame(s.pending)
+        s.pending = null
+    }
+    if s.events {
+        s.events.abort()
+        if s.input {
+            s.input.disconnect()
+            s.input = null
+        }
+    }
+    if s.observer {
+        s.observer.disconnect()
+    }
+    if s.renderer {
+        scene3d.destroyScene3D(s.renderer)
+    }
+    if s.configured {
+        s.context.unconfigure()
+    }
+    if s.watch {
+        s.watch.world = null
+    }
+    if s.device && !s.options.device {
+        s.device.destroy()
+    }
+    if s.created {
+        s.canvas.remove()
+    }
+    s.renderer = null
+    s.config = null
+    s.device = null
+    s.camera = null
+    s.poses = null
+    s.values = null
+    s.atlas = null
+    s.interiors = null
+    s.details = null
+    s.grains = null
+    s.decals = null
+    s.detailIds = null
+    s.unitSphere = null
+    s.floor = null
+    s.boxes.clear()
+    s.objects.length = 0
+    s.lights.length = 0
+    if s.areaLights {
+        s.areaLights.length = 0
+    }
+    if s.spotlights {
+        s.spotlights.length = 0
+    }
+}
+
+func failed(s: browser.Value, error: browser.Value) {
+    if s.closed {
+        return
+    }
+    destroy(s)
+    if s.onError {
+        s.onError(error)
+    } else {
+        let env = browser.Global()
+        let line = env.document.createElement("p")
+        line.setAttribute("role", "alert")
+        line.textContent = browser.Get(error, "message") ?? env.String(error)
+        env.document.body.appendChild(line)
+    }
+}
+
+// Let input replace a queued stationary sample, even when the next
+// animation frame already has a callback.
+func request(s: browser.Value) {
+    s.refining = false
+    schedule(s)
+}
+
+// The animation clock ignores time spent in a hidden tab and never
+// jumps after a long stall.
+func schedule(s: browser.Value) {
+    let env = browser.Global()
+    if !s.ready || s.closed || s.pending != null || env.document.hidden {
+        return
+    }
+    s.pending = env.requestAnimationFrame(|now: f64| {
+        s.pending = null
+        browser.Try(|unused: browser.Value| {
+            if s.closed || env.document.hidden {
+                return
+            }
+            if s.resized {
+                s.refining = false
+                s.resized = false
+                resize(s)
+            }
+            if s.refining && !s.onTick && !s.onEncode {
+                s.refining = scene3d.refineScene3D(s.renderer)
+                if s.refining {
+                    schedule(s)
+                }
+                return
+            }
+            s.refining = false
+            if s.onTick {
+                let dt = if s.last == null {
+                    0
+                } else {
+                    env.Math.max(0, env.Math.min(0.1, (now - s.last) / 1000))
+                }
+                s.last = now
+                s.elapsed += dt
+                s.onTick(s.elapsed, dt)
+            }
+            if !s.closed {
+                draw(s)
+                if s.onTick {
+                    request(s)
+                }
+            }
+        }, |error: browser.Value| {
+            failed(s, error)
+        })
+    })
+}
+
+func listen(s: browser.Value, target: browser.Value, name: str, fn: browser.Value) {
+    target.addEventListener(name, fn, browser.Object.{ signal: s.events.signal, passive: false })
+}
+
+// Only constrain interactive motion. An app can still set its own view.
+func moved(s: browser.Value) {
+    if s.floor {
+        let rig = s.camera
+        let limit = s.floor.position[1] + 1.5 * rig.near
+        if rig.eye[1] < limit {
+            rig.eye[1] = limit
+        }
+    }
+    request(s)
+}
+
+func controls(s: browser.Value) {
+    let env = browser.Global()
+    let canvas = s.canvas
+    s.events = browser.New(env.AbortController)
+    let error = |err: browser.Value| failed(s, err)
+    if !s.options.device {
+        listen(s, s.device, "uncapturederror", |e: browser.Value| failed(s, e.error))
+    }
+    let o = browser.Object.{ enabled: s.options.controls != false, onError: error, onChange: || moved(s) }
+    o.home = || {
+        let rig = s.camera
+        let opts = cameraOptions(s, rig.aspect)
+        rig.eye = env.Array.from(opts.eye)
+        rig.target = env.Array.from(opts.target)
+        rig.focus = opts.focus ?? 0
+    }
+    o.onPointer = |event: browser.Value, u: f64, v: f64| {
+        if s.onPointer {
+            let handled = s.onPointer(event, camera.ray(s.camera, u, v))
+            request(s)
+            return handled != false && !s.closed
+        }
+        return true
+    }
+    o.onTap = |u: f64, v: f64, event: browser.Value| {
+        if !s.onPick && s.options.tapFocus == false {
+            return
+        }
+        let hit = pick(s, camera.ray(s.camera, u, v))
+        if s.onPick && s.onPick(hit, event) == false {
+            request(s)
+            return
+        }
+        if !s.closed && s.options.tapFocus != false {
+            if hit {
+                camera.focusAt(s.camera, hit.point)
+            } else {
+                s.camera.focus = 0
+            }
+        }
+        request(s)
+    }
+    o.focus = |factor: f64| {
+        let c = s.camera
+        c.focus = env.Math.max(c.lens * 0.0011, env.Math.min(c.far, (if c.focus > 0 {
+            c.focus
+        } else {
+            c.distance
+        }
+        ) * factor))
+    }
+    s.input = camera.controls(canvas, s.camera, o)
+    listen(s, env.document, "visibilitychange", |e: browser.Value| {
+        s.last = null
+        if env.document.hidden {
+            s.input.clear()
+            if s.pending != null {
+                env.cancelAnimationFrame(s.pending)
+                s.pending = null
+            }
+        } else {
+            request(s)
+        }
+    })
+    listen(s, env, "pagehide", |e: browser.Value| {
+        if !e.persisted {
+            destroy(s)
+        }
+    })
+    let resized = |e: browser.Value| {
+        s.resized = true
+        request(s)
+    }
+    listen(s, env, "resize", resized)
+    if env.ResizeObserver {
+        // The first observation also fires for the size we just drew.
+        // It must not restart refinement after a capture took the canvas.
+        s.observer = browser.New(env.ResizeObserver, |entries: browser.Value| {
+            if !s.closed && !s.resized {
+                let size = dimensions(s)
+                if size[0] != s.config.width || size[1] != s.config.height {
+                    resized(entries)
+                }
+            }
+        })
+        s.observer.observe(canvas)
+    }
+}
+
+// A supplied device can outlive the scene. Its lost promise must not
+// retain the scene or its buffers after destroy.
+func watchDevice(device: browser.Value, watch: browser.Value) {
+    device.lost.then(|info: browser.Value| {
+        if watch.world {
+            failed(watch.world, browser.New(browser.Global().Error, info.message || "WebGPU device lost"))
+        }
+    })
+}
+
+func attach(s: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let o = s.options
+    ensure(env.navigator.gpu, "WebGPU is unavailable. Use a secure page or localhost and a browser with WebGPU enabled.")
+    s.poses = browser.New(env.Float32Array, 16 * s.objects.length)
+    s.values = browser.New(env.Float32Array, 8 * s.lights.length)
+    s.frame = browser.New(env.Float32Array, 68)
+    fit(s)
+    sunlight(s)
+    s.canvas = o.canvas
+    if !s.canvas {
+        let canvas = env.document.createElement("canvas")
+        canvas.style.cssText = "position:fixed;inset:0;width:100%;height:100%;display:block"
+        canvas.setAttribute("aria-label", o.label ?? "3D scene. Drag or use arrow keys to orbit. Scroll to zoom. Tap to focus. Home resets the view.")
+        env.document.body.appendChild(canvas)
+        s.canvas = canvas
+        s.created = true
+    }
+    if o.device {
+        s.device = o.device
+    } else {
+        let adapter = browser.Await(env.navigator.gpu.requestAdapter())
+        ensure(adapter, "No WebGPU adapter is available")
+        ensure(!s.closed, "Scene was closed while starting")
+        let device = browser.Await(adapter.requestDevice())
+        if s.closed {
+            device.destroy()
+            return null
+        }
+        s.device = device
+    }
+    s.watch = browser.Object.{ world: s }
+    watchDevice(s.device, s.watch)
+    let size = dimensions(s)
+    let rig = browser.Await(camera.createCamera(cameraOptions(s, size[0] / size[1])))
+    if s.closed {
+        return null
+    }
+    s.camera = rig
+    s.context = s.canvas.getContext("webgpu")
+    ensure(s.context, "The canvas needs an unused WebGPU context")
+    s.format = env.navigator.gpu.getPreferredCanvasFormat()
+    s.config = buildScene(s)
+    s.context.configure(browser.Object.{ device: s.device, format: s.format, alphaMode: "opaque" })
+    s.configured = true
+    resize(s)
+    controls(s)
+    s.ready = true
+    draw(s)
+    if s.onTick {
+        request(s)
+    }
+    return s
+}
+
+// Resolve to the ready scene, or null after reporting the startup error.
+// No animation loop runs until a tick callback is supplied.
+@export("show")
+func show(s: browser.Value) -> browser.Value {
+    ensure(!s.started && !s.closed, "A scene can only be shown once")
+    s.started = true
+    return browser.TryAsync(|unused: browser.Value| {
+        return browser.Await(attach(s))
+    }, |error: browser.Value| {
+        failed(s, error)
+        return null
+    })
+}
