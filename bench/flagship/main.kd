@@ -1,0 +1,1622 @@
+// Reproducible 1-command flagship benchmark & proof showcase for Kuda.
+//
+// Usage (from the repository root on Linux):
+//   kuda run bench/flagship -- /abs/path/to/kuda [--json]
+//
+// Builds, verifies, seals, and measures 6 live workloads from this checkout:
+//   1. Tiny static executable & warm-cache process launch latency
+//   2. Self-hosted compiler build speed & binary size (startup check)
+//   3. Sealed streaming LRAT proof checker (< 200 KiB target + receipt check)
+//   4. Verified bounds proofs & native/WASM32 builds (sci_interval_ad + verified_simd)
+//   5. Zero-dep crypto throughput in-process (std.aead, std.x25519, std.mldsa)
+//   6. Zero-dep Selena shader compilation (WGSL + Metal + validated plan.json)
+//
+// Correctness is enforced by guards and comparisons; result checksums ensure
+// timed kernels produce observable values that cannot be dead-code eliminated.
+// Temporary artifacts are created via std.fs.TempDir (under /tmp/) and cleaned
+// up via defer on every ordinary return path; cleanup failures fail the run.
+pkg flagship
+
+import (
+    std.aead
+    std.fs as stdfs
+    std.json
+    std.mldsa
+    std.x25519
+)
+
+const (
+    ByteSpace: u8 = 32
+    ByteTab: u8 = 9
+    ByteLF: u8 = 10
+    ByteCR: u8 = 13
+    ByteSlash: u8 = 47
+    ByteDash: u8 = 45
+    ByteColon: u8 = 58
+    ByteZero: u8 = 48
+    ByteLowerX: u8 = 120
+    NSPerUS: u64 = 1000
+    NSPerMS: u64 = 1000000
+    NSPerSec: f64 = 1000000000.0
+    BytesPerMB: f64 = 1000000.0
+    TinyWarmups: usize = 3
+    TinySamples: usize = 25
+    BuildSamples: usize = 3
+    LratMaxBytes: u64 = 204800 // 200 KiB
+    AeadPayloadBytes: usize = 16384
+    AeadBufBytes: usize = 16384 + 16
+    AeadWarmups: usize = 8
+    AeadIters: usize = 512
+    X25519Warmups: usize = 4
+    X25519Iters: usize = 128
+    MlDsaWarmups: usize = 1
+    MlDsaIters: usize = 16
+    TimeoutFastMS: i32 = 10000
+    TimeoutBuildMS: i32 = 180000
+    TimeoutSelfHostMS: i32 = 300000
+    WasmSecType: u8 = 1
+    WasmSecImport: u8 = 2
+    WasmSecFunc: u8 = 3
+    WasmSecExport: u8 = 7
+    WasmSecCode: u8 = 10
+    HelloSource: str = "pkg hello\n\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"hello\")\n    return 0\n}\n"
+    HelloWant: str = "hello\n"
+    LratFormula: str = "c exclude all four assignments\np cnf 2 4\n1 2 0\n1 -2 0\n-1 2 0\n-1 -2 0\n"
+    LratValidProof: str = "5 1 0 1 2 0\n6 0 5 3 4 0\n"
+    LratInvalidProof: str = "5 1 0 1 2 0\n6 0 5 3 0\n"
+    LratWant: str = "VERIFIED UNSAT\n"
+    CryptoExecMode: str = "in-process (compiled by outer kuda run compiler)"
+)
+
+struct HostInfo {
+    compiler_version: str,
+    compiler_sha256: str,
+    compiler_bytes: u64,
+    os_kernel: str,
+    cpu_model: str,
+}
+
+struct TinyResult {
+    ok: bool,
+    err: str,
+    compile_median_ms: f64,
+    compile_min_ms: f64,
+    compile_max_ms: f64,
+    compile_samples: usize,
+    elf_bytes: u64,
+    launch_warmups: usize,
+    launch_samples: usize,
+    launch_median_us: f64,
+    launch_min_us: f64,
+    launch_max_us: f64,
+    checksum: u64,
+}
+
+struct SelfHostResult {
+    ok: bool,
+    err: str,
+    compile_ms: f64,
+    compile_samples: usize,
+    binary_bytes: u64,
+    startup_version_ok: bool,
+}
+
+struct LratResult {
+    ok: bool,
+    err: str,
+    compile_median_ms: f64,
+    compile_min_ms: f64,
+    compile_max_ms: f64,
+    compile_samples: usize,
+    binary_bytes: u64,
+    facts_bytes: u64,
+    seal_bytes: u64,
+    under_200kib: bool,
+    receipt_ok: bool,
+    valid_exit: i32,
+    invalid_exit: i32,
+}
+
+struct VerifyCheck {
+    ok: bool,
+    proved_count: u64,
+}
+
+struct SimdResult {
+    ok: bool,
+    err: str,
+    sci_verify_ok: bool,
+    sci_proved_invariants: u64,
+    sci_auto_bytes: u64,
+    sci_scalar_bytes: u64,
+    sci_wasm_bytes: u64,
+    sci_wasm_valid_sections: bool,
+    sci_wasm_imports: u64,
+    sci_wasm_exports: u64,
+    sci_parity_ok: bool,
+    simd_verify_ok: bool,
+    simd_proved_invariants: u64,
+    simd_auto_bytes: u64,
+    simd_scalar_bytes: u64,
+    simd_wasm_bytes: u64,
+    simd_wasm_valid_sections: bool,
+    simd_wasm_imports: u64,
+    simd_wasm_exports: u64,
+}
+
+struct CryptoResult {
+    ok: bool,
+    err: str,
+    execution_mode: str,
+    aead_payload_bytes: usize,
+    aead_iters: usize,
+    aead_seal_ms: f64,
+    aead_open_ms: f64,
+    aead_seal_mbs: f64,
+    aead_open_mbs: f64,
+    aead_roundtrip_ok: bool,
+    aead_checksum: u64,
+    x25519_iters: usize,
+    x25519_distinct_scalars: usize,
+    x25519_ms: f64,
+    x25519_ops_s: f64,
+    x25519_checksum: u64,
+    mldsa_iters: usize,
+    mldsa_sign_ms: f64,
+    mldsa_verify_ms: f64,
+    mldsa_sign_ops_s: f64,
+    mldsa_verify_ops_s: f64,
+    mldsa_derived_pair_ops_s: f64,
+    mldsa_checksum: u64,
+}
+
+struct SelenaResult {
+    ok: bool,
+    err: str,
+    compile_median_ms: f64,
+    compile_min_ms: f64,
+    compile_max_ms: f64,
+    compile_samples: usize,
+    wgsl_bytes: u64,
+    metal_bytes: u64,
+    plan_bytes: u64,
+    total_bytes: u64,
+    outputs_valid: bool,
+}
+
+struct Report {
+    host: HostInfo,
+    tiny: TinyResult,
+    self_host: SelfHostResult,
+    lrat: LratResult,
+    sci_simd: SimdResult,
+    crypto: CryptoResult,
+    selena: SelenaResult,
+    all_passed: bool,
+}
+
+// Reusable scratch buffers (zero heap allocation).
+var cmdOut: [65536]u8
+
+var cmdOutAlt: [65536]u8
+
+var fileBuf: [65536]u8
+
+var cpuInfoBuf: [65536]u8
+
+var tmpDirBuf: [256]u8
+
+var pathBuf0: [512]u8
+
+var pathBuf1: [512]u8
+
+var pathBuf2: [512]u8
+
+var pathBuf3: [512]u8
+
+var shaBuf: [64]u8
+
+var versionBuf: [256]u8
+
+var osBuf: [256]u8
+
+var cpuBuf: [256]u8
+
+var jsonBuf: [65536]u8
+
+// Crypto microbenchmark buffers.
+var aeadKey: [32]u8
+
+var aeadNonce: [12]u8
+
+var aeadAad: [16]u8
+
+var aeadPlain: [AeadPayloadBytes]u8
+
+var aeadWork: [AeadBufBytes]u8
+
+var aeadTags: [AeadIters][16]u8
+
+var xAlicePriv: [32]u8
+
+var xBobPriv: [32]u8
+
+var xAlicePub: [32]u8
+
+var xBobPub: [32]u8
+
+var xSharedA: [32]u8
+
+var xSharedB: [32]u8
+
+var xWorkPriv: [32]u8
+
+var xWorkOut: [32]u8
+
+var dsaSeed: [32]u8
+
+var dsaPk: [1952]u8
+
+var dsaSk: [4032]u8
+
+var dsaMsg: [64]u8
+
+var dsaCtx: [8]u8
+
+var dsaSigs: [MlDsaIters][3309]u8
+
+var dsaWarmSig: [3309]u8
+
+func trimBytes(src: []u8) -> []u8 {
+    var st: usize
+    var en = src.len
+    while st < en && (src[st] == ByteSpace || src[st] == ByteTab || src[st] == ByteLF || src[st] == ByteCR) {
+        st += 1
+    }
+    while en > st && (src[en - 1] == ByteSpace || src[en - 1] == ByteTab || src[en - 1] == ByteLF || src[en - 1] == ByteCR) {
+        en -= 1
+    }
+    return src[st..en]
+}
+
+func copyInto(dst: []mut u8, src: []u8) -> ?str {
+    guard src.len <= dst.len else {
+        return none
+    }
+    for i in 0..src.len {
+        dst[i] = src[i]
+    }
+    return some(str.from_bytes(dst[0..src.len]))
+}
+
+func joinPath(dst: []mut u8, dir: str, name: str) -> ?str {
+    guard dir.len + 1 + name.len <= dst.len else {
+        return none
+    }
+    var n: usize
+    for i in 0..dir.len {
+        dst[n] = dir[i]
+        n += 1
+    }
+    dst[n] = ByteSlash
+    n += 1
+    for i in 0..name.len {
+        dst[n] = name[i]
+        n += 1
+    }
+    return some(str.from_bytes(dst[0..n]))
+}
+
+func appendSuffix(dst: []mut u8, base: str, suffix: str) -> ?str {
+    guard base.len + suffix.len <= dst.len else {
+        return none
+    }
+    var n: usize
+    for i in 0..base.len {
+        dst[n] = base[i]
+        n += 1
+    }
+    for i in 0..suffix.len {
+        dst[n] = suffix[i]
+        n += 1
+    }
+    return some(str.from_bytes(dst[0..n]))
+}
+
+func runCmd(bin: str, args: []str, input: []u8, out: []mut u8, outLen: &mut usize, timeoutMS: i32) -> i32 uses /proc:exec {
+    *outLen = 0
+    let res = proc.run(bin, args, input, out, outLen, timeoutMS)
+    if res.err != 0 {
+        return -res.err
+    }
+    return res.val
+}
+
+func writeStdoutAll(data: []u8) -> bool uses /fs:rw {
+    var off: usize
+    while off < data.len {
+        let wr = fs.write_fd(1, data[off..data.len])
+        if wr.err != 0 || wr.val == 0 {
+            return false
+        }
+        off += wr.val
+    }
+    return true
+}
+
+func bytesEqual(a: []u8, b: []u8) -> bool {
+    guard a.len == b.len else {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func sortU64(vals: []mut u64) {
+    var i: usize = 1
+    while i < vals.len {
+        let key = vals[i]
+        var j = i
+        while j > 0 && vals[j - 1] > key {
+            vals[j] = vals[j - 1]
+            j -= 1
+        }
+        vals[j] = key
+        i += 1
+    }
+}
+
+func nsToMS(ns: u64) -> f64 {
+    return (ns as f64) / (NSPerMS as f64)
+}
+
+func nsToUS(ns: u64) -> f64 {
+    return (ns as f64) / (NSPerUS as f64)
+}
+
+func mixChecksum(acc: u64, v: u64) -> u64 {
+    return ((acc << 7) | (acc >> 57)) ^ (v + 0x9e3779b97f4a7c15u64)
+}
+
+func checkRepoRoot() -> bool uses /fs:ro {
+    return fs.exists("kudac/standalone/native.libs") && fs.exists("examples/lrat/main.kd") && fs.exists("examples/sci_interval_ad/kuda.toml") && fs.exists("examples/sci_interval_ad/kernel.kd") && fs.exists("examples/verified_simd/kuda.toml") && fs.exists("examples/selena/transport/path.sel")
+}
+
+func readFileBounded(path: str, mut dst: []mut u8) -> usize uses /fs:ro {
+    let fd = fs.open_ro(path)
+    guard fd.err == 0 else {
+        return 0
+    }
+    defer fs.close(fd.val)
+    var total: usize
+    while total < dst.len {
+        let rd = fs.pread(fd.val, total as u64, dst[total..dst.len])
+        if rd.err != 0 || rd.val == 0 {
+            break
+        }
+        total += rd.val
+    }
+    return total
+}
+
+func readCpuModel() -> str uses /fs:ro {
+    let rd = readFileBounded("/proc/cpuinfo", cpuInfoBuf[..])
+    if rd == 0 {
+        return "unknown"
+    }
+    let data = cpuInfoBuf[0..rd]
+    let needle = b"model name"
+    var st: usize
+    var i: usize
+    while i <= data.len {
+        if i == data.len || data[i] == ByteLF {
+            let line = data[st..i]
+            if line.len >= needle.len && bytesEqual(line[0..needle.len], needle) {
+                var colon: usize = needle.len
+                while colon < line.len && line[colon] != ByteColon {
+                    colon += 1
+                }
+                if colon + 1 < line.len {
+                    let val = trimBytes(line[colon + 1..line.len])
+                    let copied = copyInto(cpuBuf[..], val)
+                    if copied.is_some() {
+                        return copied.unwrap_or("unknown")
+                    }
+                }
+            }
+            st = i + 1
+        }
+        i += 1
+    }
+    return "unknown"
+}
+
+func collectHostInfo(compiler: str) -> ?HostInfo uses /fs:ro, /proc:exec, /io/stderr:wo {
+    let shaRes = stdfs.Sha256File(compiler, shaBuf[..])
+    guard shaRes.err == 0 && shaRes.val == 64 else {
+        eprintln("error: failed to hash compiler (errno={})", shaRes.err)
+        return none
+    }
+    let sizeRes = stdfs.FileSize(compiler)
+    guard sizeRes.err == 0 else {
+        eprintln("error: failed to stat compiler (errno={})", sizeRes.err)
+        return none
+    }
+    var n: usize
+    let vArgs: [1]str = ["version"]
+    let vrc = runCmd(compiler, vArgs[..], b"", cmdOut[..], &mut n, TimeoutFastMS)
+    guard vrc == 0 && n > 0 else {
+        eprintln("error: `<kuda> version` failed (rc={})", vrc)
+        return none
+    }
+    let vOpt = copyInto(versionBuf[..], trimBytes(cmdOut[0..n]))
+    guard vOpt.is_some() else {
+        eprintln("error: compiler version output exceeded buffer")
+        return none
+    }
+    var osText: str = "unknown"
+    let uArgs: [2]str = ["uname", "-srm"]
+    var un: usize
+    let urc = runCmd("/usr/bin/env", uArgs[..], b"", cmdOut[..], &mut un, TimeoutFastMS)
+    if urc == 0 && un > 0 {
+        let uOpt = copyInto(osBuf[..], trimBytes(cmdOut[0..un]))
+        if uOpt.is_some() {
+            osText = uOpt.unwrap_or("unknown")
+        }
+    }
+    return some(HostInfo.{ compiler_version: vOpt.unwrap_or("unknown"), compiler_sha256: str.from_bytes(shaBuf[0..64]), compiler_bytes: sizeRes.val, os_kernel: osText, cpu_model: readCpuModel() })
+}
+
+func readLEB128U32(data: []u8, pos: usize, nextPos: &mut usize) -> ?u64 {
+    var result: u64
+    var shift: u64
+    var idx = pos
+    while idx < data.len && shift <= 28 {
+        let b = data[idx]
+        idx += 1
+        result |= ((b & 0x7f) as u64) << shift
+        if (b & 0x80) == 0 {
+            *nextPos = idx
+            return some(result)
+        }
+        shift += 7
+    }
+    return none
+}
+
+struct WasmInspect {
+    valid_sections: bool,
+    size: u64,
+    imports: u64,
+    exports: u64,
+}
+
+func inspectWasm(path: str) -> WasmInspect uses /fs:ro {
+    var bad = WasmInspect.{  }
+    let rd = stdfs.ReadFileAll(path, fileBuf[..])
+    guard rd.err == 0 && rd.val >= 8 else {
+        return bad
+    }
+    let data = fileBuf[0..rd.val]
+    guard data[0] == 0x00u8 && data[1] == 0x61u8 && data[2] == 0x73u8 && data[3] == 0x6du8 && data[4] == 0x01u8 && data[5] == 0x00u8 && data[6] == 0x00u8 && data[7] == 0x00u8 else {
+        return bad
+    }
+    var pos: usize = 8
+    var imports: u64
+    var exports: u64
+    var hasType: bool
+    var hasFunc: bool
+    var hasExport: bool
+    var hasCode: bool
+    while pos < data.len {
+        let sid = data[pos]
+        pos += 1
+        var afterLen: usize
+        let slenOpt = readLEB128U32(data, pos, &mut afterLen)
+        guard slenOpt.is_some() else {
+            return bad
+        }
+        let slen = slenOpt.unwrap_or(0) as usize
+        pos = afterLen
+        guard pos + slen <= data.len else {
+            return bad
+        }
+        let payload = data[pos..pos + slen]
+        if sid == WasmSecType {
+            hasType = slen > 0
+        } else if sid == WasmSecImport {
+            var afterCnt: usize
+            let cntOpt = readLEB128U32(payload, 0, &mut afterCnt)
+            guard cntOpt.is_some() else {
+                return bad
+            }
+            imports = cntOpt.unwrap_or(0)
+        } else if sid == WasmSecFunc {
+            hasFunc = slen > 0
+        } else if sid == WasmSecExport {
+            var afterCnt: usize
+            let cntOpt = readLEB128U32(payload, 0, &mut afterCnt)
+            guard cntOpt.is_some() else {
+                return bad
+            }
+            exports = cntOpt.unwrap_or(0)
+            hasExport = exports > 0
+        } else if sid == WasmSecCode {
+            hasCode = slen > 0
+        }
+        pos += slen
+    }
+    let validSections = hasType && hasFunc && hasExport && hasCode
+    return WasmInspect.{ valid_sections: validSections, size: rd.val as u64, imports: imports, exports: exports }
+}
+
+func jsonBoolField(data: []u8, key: []u8) -> bool {
+    let sp = json.Field(data, key)
+    var start: usize
+    var found: bool
+    match sp {
+        Result.Ok(s) => {
+            start = s.start
+            found = true
+        },
+        Result.Err(_) => {
+            return false
+        },
+    }
+    guard found else {
+        return false
+    }
+    let b = json.ReadBool(data, start)
+    match b {
+        Result.Ok(v) => {
+            return v.val
+        },
+        Result.Err(_) => {
+            return false
+        },
+    }
+}
+
+func jsonFieldRaw(data: []u8, key: []u8) -> ?[]u8 {
+    let sp = json.Field(data, key)
+    match sp {
+        Result.Ok(s) => {
+            return some(data[s.start..s.end])
+        },
+        Result.Err(_) => {
+            return none
+        },
+    }
+}
+
+func jsonReadU64Slice(raw: []u8) -> ?u64 {
+    let r = json.ReadU64(raw)
+    match r {
+        Result.Ok(v) => {
+            return some(v)
+        },
+        Result.Err(_) => {
+            return none
+        },
+    }
+}
+
+func parseVerifyJson(data: []u8) -> VerifyCheck {
+    var bad = VerifyCheck.{  }
+    guard jsonBoolField(data, b"ok") else {
+        return bad
+    }
+    let arrOpt = jsonFieldRaw(data, b"verify_blocks")
+    guard arrOpt.is_some() else {
+        return bad
+    }
+    let itRes = json.NewArrIter(arrOpt.unwrap_or(b""))
+    var it: json.ArrIter
+    match itRes {
+        Result.Ok(x) => {
+            it = x
+        },
+        Result.Err(_) => {
+            return bad
+        },
+    }
+    var totalProved: u64
+    var sawBlock: bool
+    while true {
+        let eRes = it.Next()
+        var elem: []u8
+        match eRes {
+            Result.Ok(e) => {
+                elem = e
+            },
+            Result.Err(_) => {
+                return bad
+            },
+        }
+        if elem.len == 0 {
+            break
+        }
+        sawBlock = true
+        let statusOpt = jsonFieldRaw(elem, b"status")
+        guard statusOpt.is_some() && bytesEqual(statusOpt.unwrap_or(b""), b"\"PROVED\"") else {
+            return bad
+        }
+        let cntRawOpt = jsonFieldRaw(elem, b"proved")
+        guard cntRawOpt.is_some() else {
+            return bad
+        }
+        let cntOpt = jsonReadU64Slice(cntRawOpt.unwrap_or(b""))
+        guard cntOpt.is_some() else {
+            return bad
+        }
+        totalProved += cntOpt.unwrap_or(0)
+    }
+    return VerifyCheck.{ ok: sawBlock && totalProved > 0, proved_count: totalProved }
+}
+
+func validateSelenaOutputs(wgslPath: str, metalPath: str, planPath: str) -> bool uses /fs:ro {
+    let wgslN = readFileBounded(wgslPath, fileBuf[..])
+    guard wgslN > 0 && str.contains(str.from_bytes(fileBuf[0..wgslN]), "@compute") else {
+        return false
+    }
+    let metalN = readFileBounded(metalPath, fileBuf[..])
+    guard metalN > 0 && str.contains(str.from_bytes(fileBuf[0..metalN]), "kernel ") else {
+        return false
+    }
+    let planN = readFileBounded(planPath, fileBuf[..])
+    guard planN > 0 else {
+        return false
+    }
+    let plan = fileBuf[0..planN]
+    let schemaOpt = jsonFieldRaw(plan, b"schema")
+    let schemaOK = schemaOpt.is_some() && bytesEqual(schemaOpt.unwrap_or(b""), b"\"selena.kuda.v1\"")
+    let hasCompute = jsonFieldRaw(plan, b"compute").is_some()
+    let hasLayout = jsonFieldRaw(plan, b"layout").is_some()
+    return schemaOK && hasCompute && hasLayout
+}
+
+func runTiny(compiler: str, tmpDir: str) -> TinyResult uses /fs:rw, /proc:exec, /clock:ro, /io/stderr:wo {
+    var res = TinyResult.{ ok: false, err: "" }
+    let srcOpt = joinPath(pathBuf0[..], tmpDir, "hello.kd")
+    let binOpt = joinPath(pathBuf1[..], tmpDir, "hello")
+    guard srcOpt.is_some() && binOpt.is_some() else {
+        res.err = "path buffer overflow"
+        return res
+    }
+    let src = srcOpt.unwrap_or("")
+    let bin = binOpt.unwrap_or("")
+    let wr = fs.write_file(src, HelloSource.bytes())
+    guard wr.err == 0 && wr.val == HelloSource.len else {
+        res.err = "failed to write hello.kd"
+        return res
+    }
+    var n: usize
+    let buildArgs: [5]str = ["build", "--no-cache", "-o", bin, src]
+    var buildTimes: [BuildSamples]u64
+    for i in 0..BuildSamples {
+        let t0 = clock.mono_ns()
+        let brc = runCmd(compiler, buildArgs[..], b"", cmdOut[..], &mut n, TimeoutBuildMS)
+        let t1 = clock.mono_ns()
+        guard brc == 0 else {
+            eprintln("error: hello build failed (rc={}): {}", brc, str.from_bytes(cmdOut[0..n]))
+            res.err = "hello build failed"
+            return res
+        }
+        buildTimes[i] = t1 - t0
+    }
+    sortU64(buildTimes[..])
+    let sizeRes = stdfs.FileSize(bin)
+    guard sizeRes.err == 0 && sizeRes.val > 0 else {
+        res.err = "failed to stat hello binary"
+        return res
+    }
+    let emptyArgs: [0]str = []
+    var checksum: u64 = 0x517cc1b727220a95u64
+    for _w in 0..TinyWarmups {
+        let rc = runCmd(bin, emptyArgs[..], b"", cmdOut[..], &mut n, TimeoutFastMS)
+        guard rc == 0 && bytesEqual(cmdOut[0..n], HelloWant.bytes()) else {
+            res.err = "hello warmup execution failed"
+            return res
+        }
+        checksum = mixChecksum(checksum, n as u64)
+    }
+    var samples: [TinySamples]u64
+    for i in 0..TinySamples {
+        let s0 = clock.mono_ns()
+        let rc = runCmd(bin, emptyArgs[..], b"", cmdOut[..], &mut n, TimeoutFastMS)
+        let s1 = clock.mono_ns()
+        guard rc == 0 && bytesEqual(cmdOut[0..n], HelloWant.bytes()) else {
+            res.err = "hello timed execution failed"
+            return res
+        }
+        samples[i] = s1 - s0
+        checksum = mixChecksum(checksum, (cmdOut[0] as u64) + (n as u64) + (i as u64))
+    }
+    sortU64(samples[..])
+    res.compile_median_ms = nsToMS(buildTimes[BuildSamples / 2])
+    res.compile_min_ms = nsToMS(buildTimes[0])
+    res.compile_max_ms = nsToMS(buildTimes[BuildSamples - 1])
+    res.compile_samples = BuildSamples
+    res.elf_bytes = sizeRes.val
+    res.launch_warmups = TinyWarmups
+    res.launch_samples = TinySamples
+    res.launch_median_us = nsToUS(samples[TinySamples / 2])
+    res.launch_min_us = nsToUS(samples[0])
+    res.launch_max_us = nsToUS(samples[TinySamples - 1])
+    res.checksum = checksum
+    res.ok = true
+    return res
+}
+
+func runSelfHost(compiler: str, tmpDir: str) -> SelfHostResult uses /fs:ro, /proc:exec, /clock:ro, /io/stderr:wo {
+    var res = SelfHostResult.{ ok: false, err: "", compile_samples: 1 }
+    let binOpt = joinPath(pathBuf0[..], tmpDir, "kuda-self")
+    guard binOpt.is_some() else {
+        res.err = "path buffer overflow"
+        return res
+    }
+    let bin = binOpt.unwrap_or("")
+    var n: usize
+    let buildArgs: [7]str = ["build", "--no-cache", "--bundle", "kudac/standalone/native.libs", "-o", bin, "kudac/standalone"]
+    let t0 = clock.mono_ns()
+    let brc = runCmd(compiler, buildArgs[..], b"", cmdOut[..], &mut n, TimeoutSelfHostMS)
+    let t1 = clock.mono_ns()
+    guard brc == 0 else {
+        eprintln("error: self-host build failed (rc={}): {}", brc, str.from_bytes(cmdOut[0..n]))
+        res.err = "self-host build failed"
+        return res
+    }
+    let sizeRes = stdfs.FileSize(bin)
+    guard sizeRes.err == 0 && sizeRes.val > 0 else {
+        res.err = "failed to stat rebuilt compiler"
+        return res
+    }
+    let vArgs: [1]str = ["version"]
+    let vrc = runCmd(bin, vArgs[..], b"", cmdOut[..], &mut n, TimeoutFastMS)
+    let versionOK = vrc == 0 && str.contains(str.from_bytes(cmdOut[0..n]), "kuda ")
+    res.compile_ms = nsToMS(t1 - t0)
+    res.binary_bytes = sizeRes.val
+    res.startup_version_ok = versionOK
+    if !versionOK {
+        res.err = "rebuilt compiler startup version check failed"
+        return res
+    }
+    res.ok = true
+    return res
+}
+
+func runLrat(compiler: str, tmpDir: str) -> LratResult uses /fs:rw, /proc:exec, /clock:ro, /io/stderr:wo {
+    var res = LratResult.{ ok: false, err: "" }
+    let binOpt = joinPath(pathBuf0[..], tmpDir, "lrat")
+    let cnfOpt = joinPath(pathBuf1[..], tmpDir, "four.cnf")
+    guard binOpt.is_some() && cnfOpt.is_some() else {
+        res.err = "path buffer overflow"
+        return res
+    }
+    let bin = binOpt.unwrap_or("")
+    let cnf = cnfOpt.unwrap_or("")
+    let factsOpt = appendSuffix(pathBuf2[..], bin, ".facts.json")
+    let sealOpt = appendSuffix(pathBuf3[..], bin, ".seal.json")
+    guard factsOpt.is_some() && sealOpt.is_some() else {
+        res.err = "sidecar path overflow"
+        return res
+    }
+    var n: usize
+    let buildArgs: [7]str = ["build", "--no-cache", "--seal=strict", "--facts", "-o", bin, "examples/lrat"]
+    var buildTimes: [BuildSamples]u64
+    for i in 0..BuildSamples {
+        let t0 = clock.mono_ns()
+        let brc = runCmd(compiler, buildArgs[..], b"", cmdOut[..], &mut n, TimeoutBuildMS)
+        let t1 = clock.mono_ns()
+        guard brc == 0 else {
+            eprintln("error: lrat build failed (rc={}): {}", brc, str.from_bytes(cmdOut[0..n]))
+            res.err = "lrat build failed"
+            return res
+        }
+        buildTimes[i] = t1 - t0
+    }
+    sortU64(buildTimes[..])
+    res.compile_median_ms = nsToMS(buildTimes[BuildSamples / 2])
+    res.compile_min_ms = nsToMS(buildTimes[0])
+    res.compile_max_ms = nsToMS(buildTimes[BuildSamples - 1])
+    res.compile_samples = BuildSamples
+    let sizeBin = stdfs.FileSize(bin)
+    let sizeFacts = stdfs.FileSize(factsOpt.unwrap_or(""))
+    let sizeSeal = stdfs.FileSize(sealOpt.unwrap_or(""))
+    guard sizeBin.err == 0 && sizeFacts.err == 0 && sizeSeal.err == 0 else {
+        res.err = "failed to stat lrat artifacts"
+        return res
+    }
+    res.binary_bytes = sizeBin.val
+    res.facts_bytes = sizeFacts.val
+    res.seal_bytes = sizeSeal.val
+    res.under_200kib = sizeBin.val < LratMaxBytes
+    let verifyArgs: [4]str = ["verify-receipt", "--require-facts", "--require-rt", bin]
+    let vrc = runCmd(compiler, verifyArgs[..], b"", cmdOut[..], &mut n, TimeoutFastMS)
+    let vOut = str.from_bytes(cmdOut[0..n])
+    res.receipt_ok = vrc == 0 && str.contains(vOut, "valid: true") && str.contains(vOut, "facts_verified: true") && str.contains(vOut, "\"realtime_verified\": true")
+    let wr = fs.write_file(cnf, LratFormula.bytes())
+    guard wr.err == 0 && wr.val == LratFormula.len else {
+        res.err = "failed to write four.cnf"
+        return res
+    }
+    let runArgs: [1]str = [cnf]
+    res.valid_exit = runCmd(bin, runArgs[..], LratValidProof.bytes(), cmdOut[..], &mut n, TimeoutFastMS)
+    let validMatch = bytesEqual(cmdOut[0..n], LratWant.bytes())
+    res.invalid_exit = runCmd(bin, runArgs[..], LratInvalidProof.bytes(), cmdOut[..], &mut n, TimeoutFastMS)
+    let invalidClean = !str.contains(str.from_bytes(cmdOut[0..n]), "VERIFIED")
+    if !res.under_200kib {
+        res.err = "lrat binary exceeds 200 KiB target"
+    } else if !res.receipt_ok {
+        res.err = "lrat receipt verification failed"
+    } else if res.valid_exit != 0 || !validMatch {
+        res.err = "lrat valid proof check failed"
+    } else if res.invalid_exit != 1 || !invalidClean {
+        res.err = "lrat invalid proof was not rejected with exit 1"
+    } else {
+        res.ok = true
+    }
+    return res
+}
+
+func runVerifyAndSimd(compiler: str, tmpDir: str) -> SimdResult uses /fs:ro, /proc:exec, /io/stderr:wo {
+    var res = SimdResult.{ ok: false, err: "" }
+    var n: usize
+    let vSciArgs: [3]str = ["verify", "--json", "examples/sci_interval_ad"]
+    let vSciRC = runCmd(compiler, vSciArgs[..], b"", cmdOut[..], &mut n, TimeoutBuildMS)
+    let sciV = parseVerifyJson(cmdOut[0..n])
+    res.sci_verify_ok = vSciRC == 0 && sciV.ok
+    res.sci_proved_invariants = sciV.proved_count
+    if !res.sci_verify_ok {
+        res.err = "verify examples/sci_interval_ad failed"
+        return res
+    }
+    let vSimdArgs: [3]str = ["verify", "--json", "examples/verified_simd"]
+    let vSimdRC = runCmd(compiler, vSimdArgs[..], b"", cmdOut[..], &mut n, TimeoutBuildMS)
+    let simdV = parseVerifyJson(cmdOut[0..n])
+    res.simd_verify_ok = vSimdRC == 0 && simdV.ok
+    res.simd_proved_invariants = simdV.proved_count
+    if !res.simd_verify_ok {
+        res.err = "verify examples/verified_simd failed"
+        return res
+    }
+    let sciAutoOpt = joinPath(pathBuf0[..], tmpDir, "sci_auto")
+    let sciScalarOpt = joinPath(pathBuf1[..], tmpDir, "sci_scalar")
+    let sciWasmOpt = joinPath(pathBuf2[..], tmpDir, "sci_kernel.wasm")
+    guard sciAutoOpt.is_some() && sciScalarOpt.is_some() && sciWasmOpt.is_some() else {
+        res.err = "sci path overflow"
+        return res
+    }
+    let sciAuto = sciAutoOpt.unwrap_or("")
+    let sciScalar = sciScalarOpt.unwrap_or("")
+    let sciWasm = sciWasmOpt.unwrap_or("")
+    let bSciAuto: [6]str = ["build", "--no-cache", "--simd=auto", "-o", sciAuto, "examples/sci_interval_ad"]
+    guard runCmd(compiler, bSciAuto[..], b"", cmdOut[..], &mut n, TimeoutBuildMS) == 0 else {
+        res.err = "sci_interval_ad --simd=auto build failed"
+        return res
+    }
+    let bSciScalar: [6]str = ["build", "--no-cache", "--simd=scalar", "-o", sciScalar, "examples/sci_interval_ad"]
+    guard runCmd(compiler, bSciScalar[..], b"", cmdOut[..], &mut n, TimeoutBuildMS) == 0 else {
+        res.err = "sci_interval_ad --simd=scalar build failed"
+        return res
+    }
+    let bSciWasm: [5]str = ["build", "--target=wasm32", "-o", sciWasm, "examples/sci_interval_ad/kernel.kd"]
+    guard runCmd(compiler, bSciWasm[..], b"", cmdOut[..], &mut n, TimeoutBuildMS) == 0 else {
+        res.err = "sci_interval_ad/kernel.kd wasm32 build failed"
+        return res
+    }
+    let emptyArgs: [0]str = []
+    var nAuto: usize
+    var nScalar: usize
+    guard runCmd(sciAuto, emptyArgs[..], b"", cmdOut[..], &mut nAuto, TimeoutFastMS) == 0 else {
+        res.err = "sci_auto execution failed"
+        return res
+    }
+    guard runCmd(sciScalar, emptyArgs[..], b"", cmdOutAlt[..], &mut nScalar, TimeoutFastMS) == 0 else {
+        res.err = "sci_scalar execution failed"
+        return res
+    }
+    res.sci_parity_ok = nAuto > 0 && bytesEqual(cmdOut[0..nAuto], cmdOutAlt[0..nScalar]) && str.contains(str.from_bytes(cmdOut[0..nAuto]), "contains(5.0)=true")
+    let sSciAuto = stdfs.FileSize(sciAuto)
+    let sSciScalar = stdfs.FileSize(sciScalar)
+    guard sSciAuto.err == 0 && sSciScalar.err == 0 else {
+        res.err = "failed to stat sci binaries"
+        return res
+    }
+    res.sci_auto_bytes = sSciAuto.val
+    res.sci_scalar_bytes = sSciScalar.val
+    let sciWasmInfo = inspectWasm(sciWasm)
+    res.sci_wasm_valid_sections = sciWasmInfo.valid_sections
+    res.sci_wasm_bytes = sciWasmInfo.size
+    res.sci_wasm_imports = sciWasmInfo.imports
+    res.sci_wasm_exports = sciWasmInfo.exports
+    let simdAutoOpt = joinPath(pathBuf0[..], tmpDir, "simd_auto")
+    let simdScalarOpt = joinPath(pathBuf1[..], tmpDir, "simd_scalar")
+    let simdWasmOpt = joinPath(pathBuf2[..], tmpDir, "simd.wasm")
+    guard simdAutoOpt.is_some() && simdScalarOpt.is_some() && simdWasmOpt.is_some() else {
+        res.err = "verified_simd path overflow"
+        return res
+    }
+    let simdAuto = simdAutoOpt.unwrap_or("")
+    let simdScalar = simdScalarOpt.unwrap_or("")
+    let simdWasm = simdWasmOpt.unwrap_or("")
+    let bSimdAuto: [6]str = ["build", "--no-cache", "--simd=auto", "-o", simdAuto, "examples/verified_simd"]
+    guard runCmd(compiler, bSimdAuto[..], b"", cmdOut[..], &mut n, TimeoutBuildMS) == 0 else {
+        res.err = "verified_simd --simd=auto build failed"
+        return res
+    }
+    let bSimdScalar: [6]str = ["build", "--no-cache", "--simd=scalar", "-o", simdScalar, "examples/verified_simd"]
+    guard runCmd(compiler, bSimdScalar[..], b"", cmdOut[..], &mut n, TimeoutBuildMS) == 0 else {
+        res.err = "verified_simd --simd=scalar build failed"
+        return res
+    }
+    let bSimdWasm: [5]str = ["build", "--target=wasm32", "-o", simdWasm, "examples/verified_simd"]
+    guard runCmd(compiler, bSimdWasm[..], b"", cmdOut[..], &mut n, TimeoutBuildMS) == 0 else {
+        res.err = "verified_simd wasm32 build failed"
+        return res
+    }
+    guard runCmd(simdAuto, emptyArgs[..], b"", cmdOut[..], &mut n, TimeoutFastMS) == 0 else {
+        res.err = "simd_auto execution failed"
+        return res
+    }
+    guard runCmd(simdScalar, emptyArgs[..], b"", cmdOut[..], &mut n, TimeoutFastMS) == 0 else {
+        res.err = "simd_scalar execution failed"
+        return res
+    }
+    let sSimdAuto = stdfs.FileSize(simdAuto)
+    let sSimdScalar = stdfs.FileSize(simdScalar)
+    guard sSimdAuto.err == 0 && sSimdScalar.err == 0 else {
+        res.err = "failed to stat verified_simd binaries"
+        return res
+    }
+    res.simd_auto_bytes = sSimdAuto.val
+    res.simd_scalar_bytes = sSimdScalar.val
+    let simdWasmInfo = inspectWasm(simdWasm)
+    res.simd_wasm_valid_sections = simdWasmInfo.valid_sections
+    res.simd_wasm_bytes = simdWasmInfo.size
+    res.simd_wasm_imports = simdWasmInfo.imports
+    res.simd_wasm_exports = simdWasmInfo.exports
+    if !res.sci_parity_ok {
+        res.err = "sci_interval_ad auto vs scalar output mismatch"
+    } else if !res.sci_wasm_valid_sections || res.sci_wasm_imports != 0 {
+        res.err = "sci_kernel.wasm failed zero-import structural check"
+    } else if !res.simd_wasm_valid_sections || res.simd_wasm_imports != 0 {
+        res.err = "simd.wasm failed zero-import structural check"
+    } else {
+        res.ok = true
+    }
+    return res
+}
+
+func setNonceCounter(nonce: []mut u8, counter: u64) {
+    nonce[0] = (counter & 0xff) as u8
+    nonce[1] = ((counter >> 8) & 0xff) as u8
+    nonce[2] = ((counter >> 16) & 0xff) as u8
+    nonce[3] = ((counter >> 24) & 0xff) as u8
+    nonce[4] = ((counter >> 32) & 0xff) as u8
+    nonce[5] = ((counter >> 40) & 0xff) as u8
+    nonce[6] = ((counter >> 48) & 0xff) as u8
+    nonce[7] = ((counter >> 56) & 0xff) as u8
+}
+
+func runCrypto() -> CryptoResult uses /clock:ro {
+    var res = CryptoResult.{ ok: false, err: "", execution_mode: CryptoExecMode }
+    // Deterministic synthetic inputs for AEAD (ChaCha20-Poly1305, 16 KiB payload).
+    for i in 0..aeadKey.len {
+        aeadKey[i] = ((i * 37 + 11) & 0xff) as u8
+    }
+    for i in 0..aeadNonce.len {
+        aeadNonce[i] = ((i * 19 + 5) & 0xff) as u8
+    }
+    for i in 0..aeadAad.len {
+        aeadAad[i] = ((i * 53 + 7) & 0xff) as u8
+    }
+    for i in 0..AeadPayloadBytes {
+        aeadPlain[i] = ((i * 13 + (i >> 8) * 7 + 3) & 0xff) as u8
+        aeadWork[i] = aeadPlain[i]
+    }
+    for i in 0..16 {
+        aeadWork[AeadPayloadBytes + i] = 0
+    }
+    var aeadSum: u64 = 0x243f6a8885a308d3u64
+    for w in 0..AeadWarmups {
+        setNonceCounter(aeadNonce[..], (w + 1) as u64)
+        guard aead.Seal(aeadKey[..], aeadNonce[..], aeadAad[..], aeadWork[..]) else {
+            res.err = "aead warmup Seal failed"
+            return res
+        }
+        guard aead.Open(aeadKey[..], aeadNonce[..], aeadAad[..], aeadWork[..]) else {
+            res.err = "aead warmup Open failed"
+            return res
+        }
+        guard bytesEqual(aeadWork[0..AeadPayloadBytes], aeadPlain[..]) else {
+            res.err = "aead warmup round-trip mismatch"
+            return res
+        }
+        aeadSum = mixChecksum(aeadSum, aeadWork[0] as u64)
+    }
+    let aeadS0 = clock.mono_ns()
+    for i in 0..AeadIters {
+        setNonceCounter(aeadNonce[..], (1000 + i) as u64)
+        guard aead.Seal(aeadKey[..], aeadNonce[..], aeadAad[..], aeadWork[..]) else {
+            res.err = "aead Seal failed"
+            return res
+        }
+        for j in 0..16 {
+            aeadTags[i][j] = aeadWork[AeadPayloadBytes + j]
+        }
+        aeadSum = mixChecksum(aeadSum, (aeadWork[AeadPayloadBytes] as u64) ^ ((aeadWork[0] as u64) << 8))
+    }
+    let aeadS1 = clock.mono_ns()
+    let aeadO0 = clock.mono_ns()
+    for k in 0..AeadIters {
+        let i = AeadIters - 1 - k
+        setNonceCounter(aeadNonce[..], (1000 + i) as u64)
+        for j in 0..16 {
+            aeadWork[AeadPayloadBytes + j] = aeadTags[i][j]
+        }
+        guard aead.Open(aeadKey[..], aeadNonce[..], aeadAad[..], aeadWork[..]) else {
+            res.err = "aead Open failed"
+            return res
+        }
+        aeadSum = mixChecksum(aeadSum, (aeadWork[0] as u64) ^ ((aeadWork[AeadPayloadBytes - 1] as u64) << 8))
+    }
+    let aeadO1 = clock.mono_ns()
+    let aeadRoundTripOK = bytesEqual(aeadWork[0..AeadPayloadBytes], aeadPlain[..])
+    let sealNS = aeadS1 - aeadS0
+    let openNS = aeadO1 - aeadO0
+    guard aeadRoundTripOK && sealNS > 0 && openNS > 0 else {
+        res.err = "aead final round-trip or timing failed"
+        return res
+    }
+    let totalAeadBytes = (AeadPayloadBytes * AeadIters) as f64
+    // Deterministic synthetic keys for X25519 (varying unclamped byte 1).
+    for i in 0..32 {
+        xAlicePriv[i] = ((i * 29 + 17) & 0xff) as u8
+        xBobPriv[i] = ((i * 41 + 93) & 0xff) as u8
+        xWorkPriv[i] = xAlicePriv[i]
+    }
+    guard x25519.Public(xAlicePub[..], xAlicePriv[..]) && x25519.Public(xBobPub[..], xBobPriv[..]) else {
+        res.err = "x25519 Public failed"
+        return res
+    }
+    guard x25519.Shared(xSharedA[..], xAlicePriv[..], xBobPub[..]) && x25519.Shared(xSharedB[..], xBobPriv[..], xAlicePub[..]) && bytesEqual(xSharedA[..], xSharedB[..]) else {
+        res.err = "x25519 agreement check failed"
+        return res
+    }
+    var xSum: u64 = 0x13198a2e03707344u64
+    for w in 0..X25519Warmups {
+        xWorkPriv[1] = xAlicePriv[1] ^ ((w + 1) as u8)
+        guard x25519.Shared(xWorkOut[..], xWorkPriv[..], xBobPub[..]) else {
+            res.err = "x25519 warmup Shared failed"
+            return res
+        }
+        xSum = mixChecksum(xSum, xWorkOut[0] as u64)
+    }
+    let x0 = clock.mono_ns()
+    for i in 0..X25519Iters {
+        xWorkPriv[1] = xAlicePriv[1] ^ (i as u8)
+        xWorkPriv[2] = xAlicePriv[2] ^ ((i >> 8) as u8)
+        guard x25519.Shared(xWorkOut[..], xWorkPriv[..], xBobPub[..]) else {
+            res.err = "x25519 Shared failed"
+            return res
+        }
+        xSum = mixChecksum(xSum, (xWorkOut[0] as u64) | ((xWorkOut[15] as u64) << 8) | ((xWorkOut[31] as u64) << 16))
+    }
+    let x1 = clock.mono_ns()
+    let xNS = x1 - x0
+    guard xNS > 0 else {
+        res.err = "x25519 elapsed time was zero"
+        return res
+    }
+    // Deterministic synthetic seed for ML-DSA-65 (FIPS 204).
+    for i in 0..32 {
+        dsaSeed[i] = ((i * 17 + 0x5a) & 0xff) as u8
+    }
+    for i in 0..dsaMsg.len {
+        dsaMsg[i] = ((i * 11 + 3) & 0xff) as u8
+    }
+    for i in 0..dsaCtx.len {
+        dsaCtx[i] = (65 + i) as u8
+    }
+    guard mldsa.MlDsa65KeyGenInternal(dsaSeed[..], dsaPk[..], dsaSk[..]) else {
+        res.err = "ML-DSA-65 KeyGen failed"
+        return res
+    }
+    var dsaSum: u64 = 0xa4093822299f31d0u64
+    for _w in 0..MlDsaWarmups {
+        guard mldsa.MlDsa65SignDeterministic(dsaSk[..], dsaMsg[..], dsaCtx[..], dsaWarmSig[..]) else {
+            res.err = "ML-DSA-65 warmup Sign failed"
+            return res
+        }
+        let warmOK = mldsa.MlDsa65Verify(dsaPk[..], dsaMsg[..], dsaCtx[..], dsaWarmSig[..])
+        guard warmOK else {
+            res.err = "ML-DSA-65 warmup Verify failed"
+            return res
+        }
+        dsaSum = mixChecksum(dsaSum, (dsaWarmSig[0] as u64) | 0x100u64)
+    }
+    let dS0 = clock.mono_ns()
+    for i in 0..MlDsaIters {
+        dsaMsg[0] = (i & 0xff) as u8
+        dsaMsg[1] = ((i * 7 + 3) & 0xff) as u8
+        guard mldsa.MlDsa65SignDeterministic(dsaSk[..], dsaMsg[..], dsaCtx[..], dsaSigs[i][..]) else {
+            res.err = "ML-DSA-65 Sign failed"
+            return res
+        }
+        dsaSum = mixChecksum(dsaSum, (dsaSigs[i][0] as u64) | ((dsaSigs[i][16] as u64) << 8))
+    }
+    let dS1 = clock.mono_ns()
+    let dV0 = clock.mono_ns()
+    for i in 0..MlDsaIters {
+        dsaMsg[0] = (i & 0xff) as u8
+        dsaMsg[1] = ((i * 7 + 3) & 0xff) as u8
+        let vOK = mldsa.MlDsa65Verify(dsaPk[..], dsaMsg[..], dsaCtx[..], dsaSigs[i][..])
+        guard vOK else {
+            res.err = "ML-DSA-65 Verify failed"
+            return res
+        }
+        var verdictBit: u64
+        if vOK {
+            verdictBit = 1
+        }
+        dsaSum = mixChecksum(dsaSum, (verdictBit << 8) | ((i as u64) + 1))
+    }
+    let dV1 = clock.mono_ns()
+    let dSignNS = dS1 - dS0
+    let dVerNS = dV1 - dV0
+    guard dSignNS > 0 && dVerNS > 0 else {
+        res.err = "ML-DSA-65 elapsed time was zero"
+        return res
+    }
+    res.aead_payload_bytes = AeadPayloadBytes
+    res.aead_iters = AeadIters
+    res.aead_seal_ms = nsToMS(sealNS)
+    res.aead_open_ms = nsToMS(openNS)
+    res.aead_seal_mbs = (totalAeadBytes / BytesPerMB) / ((sealNS as f64) / NSPerSec)
+    res.aead_open_mbs = (totalAeadBytes / BytesPerMB) / ((openNS as f64) / NSPerSec)
+    res.aead_roundtrip_ok = aeadRoundTripOK
+    res.aead_checksum = aeadSum
+    res.x25519_iters = X25519Iters
+    res.x25519_distinct_scalars = X25519Iters
+    res.x25519_ms = nsToMS(xNS)
+    res.x25519_ops_s = (X25519Iters as f64) / ((xNS as f64) / NSPerSec)
+    res.x25519_checksum = xSum
+    res.mldsa_iters = MlDsaIters
+    res.mldsa_sign_ms = nsToMS(dSignNS)
+    res.mldsa_verify_ms = nsToMS(dVerNS)
+    res.mldsa_sign_ops_s = (MlDsaIters as f64) / ((dSignNS as f64) / NSPerSec)
+    res.mldsa_verify_ops_s = (MlDsaIters as f64) / ((dVerNS as f64) / NSPerSec)
+    res.mldsa_derived_pair_ops_s = (MlDsaIters as f64) / (((dSignNS + dVerNS) as f64) / NSPerSec)
+    res.mldsa_checksum = dsaSum
+    res.ok = true
+    return res
+}
+
+func runSelena(compiler: str, tmpDir: str) -> SelenaResult uses /fs:rw, /proc:exec, /clock:ro, /io/stderr:wo {
+    var res = SelenaResult.{ ok: false, err: "" }
+    let outOpt = joinPath(pathBuf0[..], tmpDir, "selena_out")
+    guard outOpt.is_some() else {
+        res.err = "selena path overflow"
+        return res
+    }
+    let outDir = outOpt.unwrap_or("")
+    let wgslOpt = joinPath(pathBuf1[..], outDir, "compute.wgsl")
+    let metalOpt = joinPath(pathBuf2[..], outDir, "compute.metal")
+    let planOpt = joinPath(pathBuf3[..], outDir, "plan.json")
+    guard wgslOpt.is_some() && metalOpt.is_some() && planOpt.is_some() else {
+        res.err = "selena artifact path overflow"
+        return res
+    }
+    let wgslPath = wgslOpt.unwrap_or("")
+    let metalPath = metalOpt.unwrap_or("")
+    let planPath = planOpt.unwrap_or("")
+    var n: usize
+    let buildArgs: [4]str = ["build", "-o", outDir, "examples/selena/transport/path.sel"]
+    var buildTimes: [BuildSamples]u64
+    for i in 0..BuildSamples {
+        if stdfs.IsDir(outDir) {
+            let rm = stdfs.RemoveAll(outDir)
+            guard rm.err == 0 else {
+                res.err = "failed to reset selena output dir"
+                return res
+            }
+        }
+        let t0 = clock.mono_ns()
+        let brc = runCmd(compiler, buildArgs[..], b"", cmdOut[..], &mut n, TimeoutBuildMS)
+        let t1 = clock.mono_ns()
+        guard brc == 0 else {
+            eprintln("error: selena build failed (rc={}): {}", brc, str.from_bytes(cmdOut[0..n]))
+            res.err = "selena build failed"
+            return res
+        }
+        buildTimes[i] = t1 - t0
+    }
+    sortU64(buildTimes[..])
+    res.compile_median_ms = nsToMS(buildTimes[BuildSamples / 2])
+    res.compile_min_ms = nsToMS(buildTimes[0])
+    res.compile_max_ms = nsToMS(buildTimes[BuildSamples - 1])
+    res.compile_samples = BuildSamples
+    let wgsl = stdfs.FileSize(wgslPath)
+    let metal = stdfs.FileSize(metalPath)
+    let plan = stdfs.FileSize(planPath)
+    guard wgsl.err == 0 && metal.err == 0 && plan.err == 0 && wgsl.val > 0 && metal.val > 0 && plan.val > 0 else {
+        res.err = "selena outputs missing or empty"
+        return res
+    }
+    res.wgsl_bytes = wgsl.val
+    res.metal_bytes = metal.val
+    res.plan_bytes = plan.val
+    res.total_bytes = wgsl.val + metal.val + plan.val
+    res.outputs_valid = validateSelenaOutputs(wgslPath, metalPath, planPath)
+    if !res.outputs_valid {
+        res.err = "selena output validation failed"
+        return res
+    }
+    res.ok = true
+    return res
+}
+
+func statusText(ok: bool) -> str {
+    if ok {
+        return "PASS"
+    }
+    return "FAIL"
+}
+
+func emitMarkdown(r: &Report) uses /io/stdout:wo {
+    let shaPrefix = str.slice(r.host.compiler_sha256, 0, 12)
+    println("# Kuda Flagship Showcase Results")
+    println("")
+    println("- Compiler: `{}` (`sha256:{}...`, {} bytes)", r.host.compiler_version, shaPrefix, r.host.compiler_bytes)
+    println("- Host: `{}` | CPU: `{}`", r.host.os_kernel, r.host.cpu_model)
+    println("- Overall: `{}`", statusText(r.all_passed))
+    println("")
+    println("| # | Workload | Measurement | Artifact / Verification | Status |")
+    println("| --- | --- | --- | --- | --- |")
+    println("| 1 | Tiny static exe & warm-cache launch | {:.2} us median ({:.2}–{:.2} us, w={}, n={}) | {} B ELF, {:.2} ms build median (n={}), checksum `{:#x}` | {} |", r.tiny.launch_median_us, r.tiny.launch_min_us, r.tiny.launch_max_us, r.tiny.launch_warmups, r.tiny.launch_samples, r.tiny.elf_bytes, r.tiny.compile_median_ms, r.tiny.compile_samples, r.tiny.checksum, statusText(r.tiny.ok))
+    println("| 2 | Self-hosted compiler (`kudac/standalone`) | {:.1} ms compile (single run) | {} B binary (startup `version` OK={}) | {} |", r.self_host.compile_ms, r.self_host.binary_bytes, r.self_host.startup_version_ok, statusText(r.self_host.ok))
+    println("| 3 | Sealed streaming LRAT (`examples/lrat`) | {} B ELF (< 200 KiB: {}) | {:.1} ms build median (n={}), facts {} B, seal {} B, receipt OK={}, valid exit {}, invalid exit {} | {} |", r.lrat.binary_bytes, r.lrat.under_200kib, r.lrat.compile_median_ms, r.lrat.compile_samples, r.lrat.facts_bytes, r.lrat.seal_bytes, r.lrat.receipt_ok, r.lrat.valid_exit, r.lrat.invalid_exit, statusText(r.lrat.ok))
+    println("| 4a | Verified bounds (`examples/sci_interval_ad`) | verify PROVED: {} ({} inv) | auto {} B / scalar {} B (parity={}), `kernel.wasm` {} B (sections={}, imports={}, exports={}) | {} |", r.sci_simd.sci_verify_ok, r.sci_simd.sci_proved_invariants, r.sci_simd.sci_auto_bytes, r.sci_simd.sci_scalar_bytes, r.sci_simd.sci_parity_ok, r.sci_simd.sci_wasm_bytes, r.sci_simd.sci_wasm_valid_sections, r.sci_simd.sci_wasm_imports, r.sci_simd.sci_wasm_exports, statusText(r.sci_simd.sci_verify_ok && r.sci_simd.sci_parity_ok && r.sci_simd.sci_wasm_valid_sections && r.sci_simd.sci_wasm_imports == 0))
+    println("| 4b | Verified bounds & builds (`examples/verified_simd`) | verify PROVED: {} ({} inv) | auto {} B / scalar {} B, `simd.wasm` {} B (sections={}, imports={}, exports={}) | {} |", r.sci_simd.simd_verify_ok, r.sci_simd.simd_proved_invariants, r.sci_simd.simd_auto_bytes, r.sci_simd.simd_scalar_bytes, r.sci_simd.simd_wasm_bytes, r.sci_simd.simd_wasm_valid_sections, r.sci_simd.simd_wasm_imports, r.sci_simd.simd_wasm_exports, statusText(r.sci_simd.simd_verify_ok && r.sci_simd.simd_wasm_valid_sections && r.sci_simd.simd_wasm_imports == 0))
+    println("| 5a | `std.aead` ChaCha20-Poly1305 ({} KiB, n={}) | Seal {:.2} MB/s / Open {:.2} MB/s | round-trip OK={}, checksum `{:#x}` | {} |", r.crypto.aead_payload_bytes / 1024, r.crypto.aead_iters, r.crypto.aead_seal_mbs, r.crypto.aead_open_mbs, r.crypto.aead_roundtrip_ok, r.crypto.aead_checksum, statusText(r.crypto.aead_roundtrip_ok))
+    println("| 5b | `std.x25519` key exchange (n={}, distinct={}) | {:.1} ops/s ({:.2} ms total) | agreement verified, checksum `{:#x}` | {} |", r.crypto.x25519_iters, r.crypto.x25519_distinct_scalars, r.crypto.x25519_ops_s, r.crypto.x25519_ms, r.crypto.x25519_checksum, statusText(r.crypto.ok))
+    println("| 5c | `std.mldsa` ML-DSA-65 (n={}) | Sign {:.2} ops/s / Verify {:.2} ops/s / derived Sign+Verify {:.2} ops/s | checksum `{:#x}` | {} |", r.crypto.mldsa_iters, r.crypto.mldsa_sign_ops_s, r.crypto.mldsa_verify_ops_s, r.crypto.mldsa_derived_pair_ops_s, r.crypto.mldsa_checksum, statusText(r.crypto.ok))
+    println("| 6 | Selena shader (`examples/selena/transport/path.sel`) | {:.1} ms compile median (n={}) | {} B total (WGSL {} B, Metal {} B, plan {} B, valid={}) | {} |", r.selena.compile_median_ms, r.selena.compile_samples, r.selena.total_bytes, r.selena.wgsl_bytes, r.selena.metal_bytes, r.selena.plan_bytes, r.selena.outputs_valid, statusText(r.selena.ok))
+    println("")
+    println("Notes:")
+    println("- Workload 1 reports warm-cache subprocess launch latency measured across `proc.run` (includes fork/exec/pipe/wait and the Linux runtime's wait polling).")
+    println("- Workload 4 proves transpose-index bounds (`sci_interval_ad`) and SIMD batch-window bounds (`verified_simd`), not numerical correctness. WASM32 artifacts are structurally checked (magic, Type/Func/Export/Code sections, 0 imports) and are not executed in a WASM runtime.")
+    println("- Workload 5 runs {}. Invoke `kuda run bench/flagship -- <same-kuda>` so crypto provenance matches the compiler metadata.", r.crypto.execution_mode)
+    println("- `std.aead` uses decimal MB/s (`10^6` B/s) with a 16 B tag side array so `Open` verifies every tag in reverse. `std.mldsa` Sign+Verify is derived from separate Sign and Verify batches.")
+    println("- Host detection reads `/proc/cpuinfo` and `/usr/bin/env uname -srm`; temporary files use `std.fs.TempDir` under `/tmp/`.")
+}
+
+func hexU64(dst: []mut u8, val: u64) -> str {
+    let digits = b"0123456789abcdef"
+    dst[0] = ByteZero
+    dst[1] = ByteLowerX
+    for i in 0..16 {
+        let shift = ((15 - i) * 4) as u64
+        dst[2 + i] = digits[((val >> shift) & 0x0f) as usize]
+    }
+    return str.from_bytes(dst[0..18])
+}
+
+func emitJson(r: &Report) -> bool uses /fs:rw, /io/stderr:wo {
+    var w = json.JsonInit(jsonBuf.len)
+    var hexTmp: [18]u8
+    json.ObjBegin(&mut w, jsonBuf[..])
+    json.Key(&mut w, jsonBuf[..], b"all_passed")
+    json.BoolVal(&mut w, jsonBuf[..], r.all_passed)
+    json.Key(&mut w, jsonBuf[..], b"host")
+    json.ObjBegin(&mut w, jsonBuf[..])
+    json.Key(&mut w, jsonBuf[..], b"compiler_version")
+    json.StrVal(&mut w, jsonBuf[..], r.host.compiler_version.bytes())
+    json.Key(&mut w, jsonBuf[..], b"compiler_sha256")
+    json.StrVal(&mut w, jsonBuf[..], r.host.compiler_sha256.bytes())
+    json.Key(&mut w, jsonBuf[..], b"compiler_bytes")
+    json.U64Val(&mut w, jsonBuf[..], r.host.compiler_bytes)
+    json.Key(&mut w, jsonBuf[..], b"os_kernel")
+    json.StrVal(&mut w, jsonBuf[..], r.host.os_kernel.bytes())
+    json.Key(&mut w, jsonBuf[..], b"cpu_model")
+    json.StrVal(&mut w, jsonBuf[..], r.host.cpu_model.bytes())
+    json.ObjEnd(&mut w, jsonBuf[..])
+    json.Key(&mut w, jsonBuf[..], b"workloads")
+    json.ObjBegin(&mut w, jsonBuf[..])
+    json.Key(&mut w, jsonBuf[..], b"tiny_static_hello")
+    json.ObjBegin(&mut w, jsonBuf[..])
+    json.Key(&mut w, jsonBuf[..], b"ok")
+    json.BoolVal(&mut w, jsonBuf[..], r.tiny.ok)
+    json.Key(&mut w, jsonBuf[..], b"error")
+    json.StrVal(&mut w, jsonBuf[..], r.tiny.err.bytes())
+    json.Key(&mut w, jsonBuf[..], b"compile_median_ms")
+    json.F64Val(&mut w, jsonBuf[..], r.tiny.compile_median_ms)
+    json.Key(&mut w, jsonBuf[..], b"compile_min_ms")
+    json.F64Val(&mut w, jsonBuf[..], r.tiny.compile_min_ms)
+    json.Key(&mut w, jsonBuf[..], b"compile_max_ms")
+    json.F64Val(&mut w, jsonBuf[..], r.tiny.compile_max_ms)
+    json.Key(&mut w, jsonBuf[..], b"compile_samples")
+    json.U64Val(&mut w, jsonBuf[..], r.tiny.compile_samples as u64)
+    json.Key(&mut w, jsonBuf[..], b"elf_bytes")
+    json.U64Val(&mut w, jsonBuf[..], r.tiny.elf_bytes)
+    json.Key(&mut w, jsonBuf[..], b"launch_warmups")
+    json.U64Val(&mut w, jsonBuf[..], r.tiny.launch_warmups as u64)
+    json.Key(&mut w, jsonBuf[..], b"launch_samples")
+    json.U64Val(&mut w, jsonBuf[..], r.tiny.launch_samples as u64)
+    json.Key(&mut w, jsonBuf[..], b"launch_median_us")
+    json.F64Val(&mut w, jsonBuf[..], r.tiny.launch_median_us)
+    json.Key(&mut w, jsonBuf[..], b"launch_min_us")
+    json.F64Val(&mut w, jsonBuf[..], r.tiny.launch_min_us)
+    json.Key(&mut w, jsonBuf[..], b"launch_max_us")
+    json.F64Val(&mut w, jsonBuf[..], r.tiny.launch_max_us)
+    json.Key(&mut w, jsonBuf[..], b"checksum")
+    json.StrVal(&mut w, jsonBuf[..], hexU64(hexTmp[..], r.tiny.checksum).bytes())
+    json.ObjEnd(&mut w, jsonBuf[..])
+    json.Key(&mut w, jsonBuf[..], b"self_host_compile")
+    json.ObjBegin(&mut w, jsonBuf[..])
+    json.Key(&mut w, jsonBuf[..], b"ok")
+    json.BoolVal(&mut w, jsonBuf[..], r.self_host.ok)
+    json.Key(&mut w, jsonBuf[..], b"error")
+    json.StrVal(&mut w, jsonBuf[..], r.self_host.err.bytes())
+    json.Key(&mut w, jsonBuf[..], b"compile_ms")
+    json.F64Val(&mut w, jsonBuf[..], r.self_host.compile_ms)
+    json.Key(&mut w, jsonBuf[..], b"compile_samples")
+    json.U64Val(&mut w, jsonBuf[..], r.self_host.compile_samples as u64)
+    json.Key(&mut w, jsonBuf[..], b"binary_bytes")
+    json.U64Val(&mut w, jsonBuf[..], r.self_host.binary_bytes)
+    json.Key(&mut w, jsonBuf[..], b"startup_version_ok")
+    json.BoolVal(&mut w, jsonBuf[..], r.self_host.startup_version_ok)
+    json.ObjEnd(&mut w, jsonBuf[..])
+    json.Key(&mut w, jsonBuf[..], b"lrat_sealed")
+    json.ObjBegin(&mut w, jsonBuf[..])
+    json.Key(&mut w, jsonBuf[..], b"ok")
+    json.BoolVal(&mut w, jsonBuf[..], r.lrat.ok)
+    json.Key(&mut w, jsonBuf[..], b"error")
+    json.StrVal(&mut w, jsonBuf[..], r.lrat.err.bytes())
+    json.Key(&mut w, jsonBuf[..], b"compile_median_ms")
+    json.F64Val(&mut w, jsonBuf[..], r.lrat.compile_median_ms)
+    json.Key(&mut w, jsonBuf[..], b"compile_min_ms")
+    json.F64Val(&mut w, jsonBuf[..], r.lrat.compile_min_ms)
+    json.Key(&mut w, jsonBuf[..], b"compile_max_ms")
+    json.F64Val(&mut w, jsonBuf[..], r.lrat.compile_max_ms)
+    json.Key(&mut w, jsonBuf[..], b"compile_samples")
+    json.U64Val(&mut w, jsonBuf[..], r.lrat.compile_samples as u64)
+    json.Key(&mut w, jsonBuf[..], b"binary_bytes")
+    json.U64Val(&mut w, jsonBuf[..], r.lrat.binary_bytes)
+    json.Key(&mut w, jsonBuf[..], b"facts_bytes")
+    json.U64Val(&mut w, jsonBuf[..], r.lrat.facts_bytes)
+    json.Key(&mut w, jsonBuf[..], b"seal_bytes")
+    json.U64Val(&mut w, jsonBuf[..], r.lrat.seal_bytes)
+    json.Key(&mut w, jsonBuf[..], b"under_200kib")
+    json.BoolVal(&mut w, jsonBuf[..], r.lrat.under_200kib)
+    json.Key(&mut w, jsonBuf[..], b"receipt_ok")
+    json.BoolVal(&mut w, jsonBuf[..], r.lrat.receipt_ok)
+    json.Key(&mut w, jsonBuf[..], b"valid_exit")
+    json.I64Val(&mut w, jsonBuf[..], r.lrat.valid_exit as i64)
+    json.Key(&mut w, jsonBuf[..], b"invalid_exit")
+    json.I64Val(&mut w, jsonBuf[..], r.lrat.invalid_exit as i64)
+    json.ObjEnd(&mut w, jsonBuf[..])
+    json.Key(&mut w, jsonBuf[..], b"verified_bounds_and_builds")
+    json.ObjBegin(&mut w, jsonBuf[..])
+    json.Key(&mut w, jsonBuf[..], b"ok")
+    json.BoolVal(&mut w, jsonBuf[..], r.sci_simd.ok)
+    json.Key(&mut w, jsonBuf[..], b"error")
+    json.StrVal(&mut w, jsonBuf[..], r.sci_simd.err.bytes())
+    json.Key(&mut w, jsonBuf[..], b"sci_verify_ok")
+    json.BoolVal(&mut w, jsonBuf[..], r.sci_simd.sci_verify_ok)
+    json.Key(&mut w, jsonBuf[..], b"sci_proved_invariants")
+    json.U64Val(&mut w, jsonBuf[..], r.sci_simd.sci_proved_invariants)
+    json.Key(&mut w, jsonBuf[..], b"sci_auto_bytes")
+    json.U64Val(&mut w, jsonBuf[..], r.sci_simd.sci_auto_bytes)
+    json.Key(&mut w, jsonBuf[..], b"sci_scalar_bytes")
+    json.U64Val(&mut w, jsonBuf[..], r.sci_simd.sci_scalar_bytes)
+    json.Key(&mut w, jsonBuf[..], b"sci_wasm_bytes")
+    json.U64Val(&mut w, jsonBuf[..], r.sci_simd.sci_wasm_bytes)
+    json.Key(&mut w, jsonBuf[..], b"sci_wasm_valid_sections")
+    json.BoolVal(&mut w, jsonBuf[..], r.sci_simd.sci_wasm_valid_sections)
+    json.Key(&mut w, jsonBuf[..], b"sci_wasm_imports")
+    json.U64Val(&mut w, jsonBuf[..], r.sci_simd.sci_wasm_imports)
+    json.Key(&mut w, jsonBuf[..], b"sci_wasm_exports")
+    json.U64Val(&mut w, jsonBuf[..], r.sci_simd.sci_wasm_exports)
+    json.Key(&mut w, jsonBuf[..], b"sci_parity_ok")
+    json.BoolVal(&mut w, jsonBuf[..], r.sci_simd.sci_parity_ok)
+    json.Key(&mut w, jsonBuf[..], b"simd_verify_ok")
+    json.BoolVal(&mut w, jsonBuf[..], r.sci_simd.simd_verify_ok)
+    json.Key(&mut w, jsonBuf[..], b"simd_proved_invariants")
+    json.U64Val(&mut w, jsonBuf[..], r.sci_simd.simd_proved_invariants)
+    json.Key(&mut w, jsonBuf[..], b"simd_auto_bytes")
+    json.U64Val(&mut w, jsonBuf[..], r.sci_simd.simd_auto_bytes)
+    json.Key(&mut w, jsonBuf[..], b"simd_scalar_bytes")
+    json.U64Val(&mut w, jsonBuf[..], r.sci_simd.simd_scalar_bytes)
+    json.Key(&mut w, jsonBuf[..], b"simd_wasm_bytes")
+    json.U64Val(&mut w, jsonBuf[..], r.sci_simd.simd_wasm_bytes)
+    json.Key(&mut w, jsonBuf[..], b"simd_wasm_valid_sections")
+    json.BoolVal(&mut w, jsonBuf[..], r.sci_simd.simd_wasm_valid_sections)
+    json.Key(&mut w, jsonBuf[..], b"simd_wasm_imports")
+    json.U64Val(&mut w, jsonBuf[..], r.sci_simd.simd_wasm_imports)
+    json.Key(&mut w, jsonBuf[..], b"simd_wasm_exports")
+    json.U64Val(&mut w, jsonBuf[..], r.sci_simd.simd_wasm_exports)
+    json.ObjEnd(&mut w, jsonBuf[..])
+    json.Key(&mut w, jsonBuf[..], b"crypto_throughput")
+    json.ObjBegin(&mut w, jsonBuf[..])
+    json.Key(&mut w, jsonBuf[..], b"ok")
+    json.BoolVal(&mut w, jsonBuf[..], r.crypto.ok)
+    json.Key(&mut w, jsonBuf[..], b"error")
+    json.StrVal(&mut w, jsonBuf[..], r.crypto.err.bytes())
+    json.Key(&mut w, jsonBuf[..], b"execution_mode")
+    json.StrVal(&mut w, jsonBuf[..], r.crypto.execution_mode.bytes())
+    json.Key(&mut w, jsonBuf[..], b"aead_payload_bytes")
+    json.U64Val(&mut w, jsonBuf[..], r.crypto.aead_payload_bytes as u64)
+    json.Key(&mut w, jsonBuf[..], b"aead_iters")
+    json.U64Val(&mut w, jsonBuf[..], r.crypto.aead_iters as u64)
+    json.Key(&mut w, jsonBuf[..], b"aead_seal_ms")
+    json.F64Val(&mut w, jsonBuf[..], r.crypto.aead_seal_ms)
+    json.Key(&mut w, jsonBuf[..], b"aead_open_ms")
+    json.F64Val(&mut w, jsonBuf[..], r.crypto.aead_open_ms)
+    json.Key(&mut w, jsonBuf[..], b"aead_seal_mbs")
+    json.F64Val(&mut w, jsonBuf[..], r.crypto.aead_seal_mbs)
+    json.Key(&mut w, jsonBuf[..], b"aead_open_mbs")
+    json.F64Val(&mut w, jsonBuf[..], r.crypto.aead_open_mbs)
+    json.Key(&mut w, jsonBuf[..], b"aead_roundtrip_ok")
+    json.BoolVal(&mut w, jsonBuf[..], r.crypto.aead_roundtrip_ok)
+    json.Key(&mut w, jsonBuf[..], b"aead_checksum")
+    json.StrVal(&mut w, jsonBuf[..], hexU64(hexTmp[..], r.crypto.aead_checksum).bytes())
+    json.Key(&mut w, jsonBuf[..], b"x25519_iters")
+    json.U64Val(&mut w, jsonBuf[..], r.crypto.x25519_iters as u64)
+    json.Key(&mut w, jsonBuf[..], b"x25519_distinct_scalars")
+    json.U64Val(&mut w, jsonBuf[..], r.crypto.x25519_distinct_scalars as u64)
+    json.Key(&mut w, jsonBuf[..], b"x25519_ms")
+    json.F64Val(&mut w, jsonBuf[..], r.crypto.x25519_ms)
+    json.Key(&mut w, jsonBuf[..], b"x25519_ops_s")
+    json.F64Val(&mut w, jsonBuf[..], r.crypto.x25519_ops_s)
+    json.Key(&mut w, jsonBuf[..], b"x25519_checksum")
+    json.StrVal(&mut w, jsonBuf[..], hexU64(hexTmp[..], r.crypto.x25519_checksum).bytes())
+    json.Key(&mut w, jsonBuf[..], b"mldsa_iters")
+    json.U64Val(&mut w, jsonBuf[..], r.crypto.mldsa_iters as u64)
+    json.Key(&mut w, jsonBuf[..], b"mldsa_sign_ms")
+    json.F64Val(&mut w, jsonBuf[..], r.crypto.mldsa_sign_ms)
+    json.Key(&mut w, jsonBuf[..], b"mldsa_verify_ms")
+    json.F64Val(&mut w, jsonBuf[..], r.crypto.mldsa_verify_ms)
+    json.Key(&mut w, jsonBuf[..], b"mldsa_sign_ops_s")
+    json.F64Val(&mut w, jsonBuf[..], r.crypto.mldsa_sign_ops_s)
+    json.Key(&mut w, jsonBuf[..], b"mldsa_verify_ops_s")
+    json.F64Val(&mut w, jsonBuf[..], r.crypto.mldsa_verify_ops_s)
+    json.Key(&mut w, jsonBuf[..], b"mldsa_derived_pair_ops_s")
+    json.F64Val(&mut w, jsonBuf[..], r.crypto.mldsa_derived_pair_ops_s)
+    json.Key(&mut w, jsonBuf[..], b"mldsa_checksum")
+    json.StrVal(&mut w, jsonBuf[..], hexU64(hexTmp[..], r.crypto.mldsa_checksum).bytes())
+    json.ObjEnd(&mut w, jsonBuf[..])
+    json.Key(&mut w, jsonBuf[..], b"selena_compile")
+    json.ObjBegin(&mut w, jsonBuf[..])
+    json.Key(&mut w, jsonBuf[..], b"ok")
+    json.BoolVal(&mut w, jsonBuf[..], r.selena.ok)
+    json.Key(&mut w, jsonBuf[..], b"error")
+    json.StrVal(&mut w, jsonBuf[..], r.selena.err.bytes())
+    json.Key(&mut w, jsonBuf[..], b"compile_median_ms")
+    json.F64Val(&mut w, jsonBuf[..], r.selena.compile_median_ms)
+    json.Key(&mut w, jsonBuf[..], b"compile_min_ms")
+    json.F64Val(&mut w, jsonBuf[..], r.selena.compile_min_ms)
+    json.Key(&mut w, jsonBuf[..], b"compile_max_ms")
+    json.F64Val(&mut w, jsonBuf[..], r.selena.compile_max_ms)
+    json.Key(&mut w, jsonBuf[..], b"compile_samples")
+    json.U64Val(&mut w, jsonBuf[..], r.selena.compile_samples as u64)
+    json.Key(&mut w, jsonBuf[..], b"wgsl_bytes")
+    json.U64Val(&mut w, jsonBuf[..], r.selena.wgsl_bytes)
+    json.Key(&mut w, jsonBuf[..], b"metal_bytes")
+    json.U64Val(&mut w, jsonBuf[..], r.selena.metal_bytes)
+    json.Key(&mut w, jsonBuf[..], b"plan_bytes")
+    json.U64Val(&mut w, jsonBuf[..], r.selena.plan_bytes)
+    json.Key(&mut w, jsonBuf[..], b"total_bytes")
+    json.U64Val(&mut w, jsonBuf[..], r.selena.total_bytes)
+    json.Key(&mut w, jsonBuf[..], b"outputs_valid")
+    json.BoolVal(&mut w, jsonBuf[..], r.selena.outputs_valid)
+    json.ObjEnd(&mut w, jsonBuf[..])
+    json.ObjEnd(&mut w, jsonBuf[..])
+    json.ObjEnd(&mut w, jsonBuf[..])
+    let txt = json.JsonText(&w, jsonBuf[..])
+    match txt {
+        Result.Ok(bytes) => {
+            if !writeStdoutAll(bytes) || !writeStdoutAll(b"\n") {
+                eprintln("error: failed to write JSON output to stdout")
+                return false
+            }
+            return true
+        },
+        Result.Err(_) => {
+            eprintln("error: JSON encoding failed")
+            return false
+        },
+    }
+}
+
+func cleanupTempDirIfNeeded(dir: str, done: bool) uses /fs:rw, /io/stderr:wo {
+    if !done {
+        let rm = stdfs.RemoveAll(dir)
+        if rm.err != 0 {
+            eprintln("warning: failed to remove temp dir {} (errno={})", dir, rm.err)
+        }
+    }
+}
+
+func runAll(compiler: str, wantJson: bool) -> i32 uses /fs:rw, /rand:ro, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    guard checkRepoRoot() else {
+        eprintln("error: run from the root of a Kuda repository checkout")
+        return 2
+    }
+    guard compiler.len > 0 && compiler[0] == ByteSlash else {
+        eprintln("error: compiler path must be absolute: {}", compiler)
+        return 2
+    }
+    guard stdfs.IsExecutable(compiler) else {
+        eprintln("error: compiler is not executable: {}", compiler)
+        return 2
+    }
+    let hostOpt = collectHostInfo(compiler)
+    guard hostOpt.is_some() else {
+        return 1
+    }
+    let tmpRes = stdfs.TempDir("kuda-flagship-", tmpDirBuf[..])
+    guard tmpRes.err == 0 else {
+        eprintln("error: failed to create temp directory (errno={})", tmpRes.err)
+        return 1
+    }
+    let tmpDir = tmpRes.val
+    var cleanupDone: bool
+    var cleanupOK: bool
+    defer cleanupTempDirIfNeeded(tmpDir, cleanupDone)
+    let tiny = runTiny(compiler, tmpDir)
+    let selfHost = runSelfHost(compiler, tmpDir)
+    let lrat = runLrat(compiler, tmpDir)
+    let sciSimd = runVerifyAndSimd(compiler, tmpDir)
+    let crypto = runCrypto()
+    let selena = runSelena(compiler, tmpDir)
+    let report = Report.{ host: hostOpt.unwrap_or(HostInfo.{  }), tiny: tiny, self_host: selfHost, lrat: lrat, sci_simd: sciSimd, crypto: crypto, selena: selena, all_passed: tiny.ok && selfHost.ok && lrat.ok && sciSimd.ok && crypto.ok && selena.ok }
+    var outputOK = true
+    if wantJson {
+        outputOK = emitJson(&report)
+    } else {
+        emitMarkdown(&report)
+    }
+    let rm = stdfs.RemoveAll(tmpDir)
+    cleanupDone = true
+    cleanupOK = rm.err == 0
+    if !cleanupOK {
+        eprintln("error: failed to remove temp dir {} (errno={})", tmpDir, rm.err)
+    }
+    if !report.all_passed || !outputOK || !cleanupOK {
+        return 1
+    }
+    return 0
+}
+
+func main() -> i32 uses /fs:rw, /rand:ro, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var compiler: str
+    var wantJson: bool
+    let argc = os.argc()
+    for i in 1..argc {
+        let arg = os.argv(i)
+        if arg == "--json" {
+            wantJson = true
+        } else if arg.len > 0 && arg[0] == ByteDash {
+            eprintln("usage: kuda run bench/flagship -- /abs/path/to/kuda [--json]")
+            eprintln("error: unknown flag: {}", arg)
+            return 2
+        } else if compiler.len == 0 {
+            compiler = arg
+        } else {
+            eprintln("usage: kuda run bench/flagship -- /abs/path/to/kuda [--json]")
+            eprintln("error: unexpected extra argument: {}", arg)
+            return 2
+        }
+    }
+    if compiler.len == 0 {
+        eprintln("usage: kuda run bench/flagship -- /abs/path/to/kuda [--json]")
+        return 2
+    }
+    return runAll(compiler, wantJson)
+}
