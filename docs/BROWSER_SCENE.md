@@ -663,4 +663,20 @@ If the scene supplies `openPBR`, the tracer uses the same opaque material layers
 
 Set `textured: false` to trace the packed materials alone. This omits OpenPBR layers, texture maps, smooth vertex normals and the lens shift correction. Use a centered lens in this mode.
 
+### Add a thin glass cover to a still
+
+Use `panes` for clear windows or protective covers drawn in a separate transparent pass. Supply one surface per sheet. Leave it out of the opaque meshes.
+
+```kd
+let glass = browser.Object.{ mesh: cover, ior: 1.5, tint: [0.96, 0.99, 1] }
+let still = browser.Object.{ panes: [glass], samples: 128, bounces: 2, sampling: "sobol" }
+browser.Await(render.capture(world, still))
+```
+
+Each pane's `mesh` uses the usual indexed vertices, instance rows and optional joints. The geometry follows the captured pose. The same `choose` callback and triangle limit apply. Color comes from the pane, so you can omit the mesh's material layer. The textured path uses smooth vertex normals. The packed path uses triangle normals.
+
+The index of refraction `ior` ranges from 1 to 3 and defaults to 1.5. The two faces of an ideal sheet determine how much light reflects. A reflection consumes a bounce. Transmitted rays continue straight through and pick up the linear RGB `tint` once per crossing. Tint channels range from 0 to 1 and default to white. Direct light through the pane picks up the same transmission, including tint. After 16 transmissions, another sheet blocks the path.
+
+Use this model when the two faces are close together and locally parallel. It omits the lateral shift through a thick slab and the focusing effect of a solid lens.
+
 For explicit buffer ownership, per-instance rows or custom frame scheduling, use [the lower-level renderer](WEB_AND_GFX3D.md#draw-opaque-scene3d-meshes-with-gpu-culling) through `import std.scene3d`.
