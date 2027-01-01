@@ -168,6 +168,26 @@ To author a tile directly, encode the local ridge angle θ from +U toward +V. St
 
 For `std.scene3d`, pass one entry per mapped layer in `config.grains`, such as `browser.Object.{ layer: 0, surface: tile }`. Supply `config.materials` for relief and `config.openPBR` for directional highlights. The live camera and shutter sample the tiles. Mirror and probe captures and traced stills use the base maps.
 
+## Bake relief from triangles
+
+Use `openpbr.bakeRelief` for details that already have a shape, such as a rolled edge, a pressed mark or threads crossing in a fabric. This example adds a narrow raised ridge to the grain tile above.
+
+```kuda
+let env = browser.Global()
+let patch = browser.New(env.Float32Array, [
+    0.42, 0, 0, 0.5, 0, 0.03, 0.58, 0, 0,
+    0.42, 1, 0, 0.5, 1, 0.03, 0.58, 1, 0,
+])
+let faces = browser.New(env.Uint16Array, [0, 1, 3, 3, 1, 4, 1, 2, 4, 4, 2, 5])
+let ribbed = openpbr.bakeRelief(patch, faces, 1024, tile)
+```
+
+Use `ribbed` as `grain.surface`. Each vertex is a triplet of U, V and height, measured in tile widths. The square extends from 0 to 1 on both axes. Heights increase toward the viewer. Pass triangle indices as a `Uint16Array` or `Uint32Array`. The tile side is an integer from 1 to 16384.
+
+The baker projects the triangles straight onto the tile and samples four points per texel. It takes the normal from the highest face at each point. Either winding works. The first triangle wins an exact tie. Faces with zero projected area contribute nothing. Copy a face across a tile edge if it should wrap.
+
+The result is a new linear RGBA8 array. It keeps the input grain directions and any uncovered relief. Pass `null` as the last argument to start with a flat tile without a preferred direction. The baker uses up to 64 rows of scratch space in addition to the output. Bake once and reuse the result across frames.
+
 ## Give windows a sense of depth
 
 Show a room behind a pane as the camera moves along a building. Set `textureSide` to 64 on the scene and give the front of the building two 64 × 64 RGBA8 maps. In this example a dark frame surrounds a warm room.

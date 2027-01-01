@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Browser scenes can [turn highlights with the grain](docs/BROWSER_SCENE.md#turn-a-highlight-with-the-grain). Bake ridge directions and optional raised or engraved details with `openpbr.bakeGrain`, then share a high-resolution tile across materials.
 
+- [Bake relief from triangles](docs/BROWSER_SCENE.md#bake-relief-from-triangles) with `openpbr.bakeRelief`. Transfer fine facet normals to a grain tile without adding those triangles to the live scene.
+
 - Browser scenes can [use an HDR panorama](docs/BROWSER_SCENE.md#light-a-scene-with-a-panorama) for lighting, reflections and traced stills. `scene.daylight` builds a sky from a sun direction. Enable soft shadows and contact shading to show where objects meet.
 
 - Set `film.temporal.settle` to [smooth stationary views](docs/BROWSER_SCENE.md#smooth-edges-when-the-camera-stops) with nine samples. Once the picture settles, the browser scene stops drawing until the next input or resize.
