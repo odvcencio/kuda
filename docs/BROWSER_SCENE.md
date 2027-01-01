@@ -213,6 +213,10 @@ This setting is off by default. Kuda requests WebGPU's `timestamp-query` feature
 
 Add objects, materials and lights before showing the scene. `scene.show(world)` returns a promise for the ready scene or `null` after an error. Assign `world.onError` to handle errors yourself. Otherwise Kuda shows a message on the page. Call `scene.destroy(world)` when removing the scene. It releases GPU resources and event handlers, and preserves a caller-supplied canvas or device.
 
+At startup, `scene.show` asks WebGPU to compile the material pipelines together. It waits for the whole set before the first draw. If you destroy the world while it loads, the promise resolves to `null` and the scene stays closed.
+
+If you manage your own WebGPU device and canvas, use `let renderer = browser.Await(scene3d.createScene3DAsync(device, context, config))` with `std.scene3d`. It accepts the same config as `scene3d.createScene3D` and rejects on a material compilation error. The synchronous function remains available. Both paths use the same material and texture bindings.
+
 ## Add fine surface detail
 
 Use a second texture scale to put fine grooves over a painted surface. The grooves follow the base UVs as the object turns. They fade as the camera moves away.

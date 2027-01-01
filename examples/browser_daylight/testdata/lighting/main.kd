@@ -2152,6 +2152,81 @@ func contactColor(device: browser.Value) {
     return browser.Object.{ rejected: rejected, samples: samples }
 }
 
+// Forward to a real device but observe the material compilation boundary.
+// Check cleanup on both a synchronous device error and a rejected build.
+func compileDevice(device: browser.Value) -> browser.Value {
+    let d = browser.Object.{ queue: device.queue, limits: device.limits, features: device.features }
+    for name in ["createShaderModule", "createCommandEncoder", "createRenderBundleEncoder", "createComputePipeline", "createRenderPipeline", "createSampler", "createBindGroup", "createBuffer", "createTexture"] {
+        d[name] = device[name].bind(device)
+    }
+    return d
+}
+
+func failedMaterials(device: browser.Value) {
+    let env = browser.Global()
+    let s = fixture(device)
+    let d = compileDevice(device)
+    let c = s.config
+    // Device wrappers without the asynchronous entry point keep working.
+    let r = browser.Await(scene3d.createScene3DAsync(d, s.context, c))
+    expect(r.group && r.pipeline, "Missing synchronous material fallback")
+    scene3d.destroyScene3D(r)
+    let counts = browser.Object.{ created: 0, closed: 0 }
+    d.createBuffer = |desc: browser.Value| {
+        let b = device.createBuffer(desc)
+        counts.created += 1
+        let close = b.destroy.bind(b)
+        b.destroy = || {
+            counts.closed += 1
+            close()
+        }
+        return b
+    }
+    let reason = browser.New(env.Error, "material failed")
+    for sync in [false, true] {
+        d.createRenderPipelineAsync = |desc: browser.Value| {
+            if sync {
+                browser.Throw(reason)
+            }
+            return env.Promise.reject(reason)
+        }
+        let failed = browser.Await(browser.TryAsync(|unused: browser.Value| {
+            let renderer = browser.Await(scene3d.createScene3DAsync(d, s.context, c))
+            scene3d.destroyScene3D(renderer)
+            return false
+        }, |err: browser.Value| err == reason))
+        expect(failed && counts.created > 0 && counts.created == counts.closed, "Failed compilation leaked resources or lost the device error")
+    }
+    s.image.destroy()
+}
+
+// Close after the compiler has taken the work but before the promise
+// settles. A closed world must not start drawing or report an error.
+func closeDuringBuild(device: browser.Value) {
+    let env = browser.Global()
+    let canvas = env.document.createElement("canvas")
+    canvas.width = 128
+    canvas.height = 128
+    let errors = []
+    let w = scene.create(browser.Object.{ device: device, canvas: canvas, controls: false, onError: |err: browser.Value| errors.push(err) })
+    scene.box(w, [0, 0, 0], 1, "#fefefe")
+    let saved = env.Object.getOwnPropertyDescriptor(device, "createRenderPipelineAsync")
+    let start = device.createRenderPipelineAsync.bind(device)
+    device.createRenderPipelineAsync = |desc: browser.Value| {
+        let job = start(desc)
+        scene.destroy(w)
+        return job
+    }
+    let shown = browser.Await(scene.show(w).finally(|| {
+        if saved {
+            env.Object.defineProperty(device, "createRenderPipelineAsync", saved)
+        } else {
+            env.Reflect.deleteProperty(device, "createRenderPipelineAsync")
+        }
+    }))
+    expect(!shown && w.closed && !w.ready && !w.renderer && errors.length == 0, "Closed scene resumed while compiling")
+}
+
 // Alternate materials with and without a thin film, fuzz or diffuse
 // roughness. Check both reflection histories and the lower detail mesh.
 func mixedFinishes(device: browser.Value, report: browser.Value) {
@@ -2178,6 +2253,18 @@ func mixedFinishes(device: browser.Value, report: browser.Value) {
         c.meshes.push(face)
     }
     let mixed = open(s)
+    let d = compileDevice(device)
+    let started = []
+    d.createRenderPipelineAsync = |desc: browser.Value| {
+        started.push(desc)
+        return env.Promise.resolve().then(|unused: browser.Value| {
+            expect(started.length == 4, "Material pipelines compiled in sequence")
+            return device.createRenderPipelineAsync(desc)
+        })
+    }
+    let parallel = browser.Await(scene3d.createScene3DAsync(d, s.context, c))
+    report.parallelMaterials = started.length
+    expect(parallel.finishes.length == 4 && started.length == 4, "Expected one async job per material group")
     expect(mixed.finishes.length == 4, "Expected one pipeline per used finish group")
     let routes = [0, 0, 1, 0, 2, 0, 3]
     for i in 0..7 {
@@ -2204,6 +2291,8 @@ func mixedFinishes(device: browser.Value, report: browser.Value) {
     var worst = 0
     for tick in 0..2 {
         let a = browser.Await(scan(s, mixed))
+        let ready = browser.Await(scan(s, parallel))
+        expect(a.every(|v: f64, i: f64| v == ready[i]), "Parallel compilation changed material output")
         let b = browser.Await(scan(s, all))
         for x in [28, 68, 108, 148, 188, 228] {
             let offset = 4 * x
@@ -2214,8 +2303,11 @@ func mixedFinishes(device: browser.Value, report: browser.Value) {
         }
     }
     expect(worst <= 2, "A mixed material changed color")
+    scene3d.destroyScene3D(parallel)
     scene3d.destroyScene3D(mixed)
     scene3d.destroyScene3D(all)
+    browser.Await(failedMaterials(device))
+    browser.Await(closeDuringBuild(device))
     s.image.destroy()
     return worst
 }
