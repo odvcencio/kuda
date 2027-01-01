@@ -1,0 +1,2267 @@
+pkg main
+
+import kudac
+
+// Content-addressed per-function machine-code cache (`KDFN1` relocatable blobs
+// inside a single indexed project file `$KUDA_CACHE/fn-v1/<project-hash>.kfc`).
+//
+// Design goals:
+// 1. Reusable `KDFN1` blob API (`fnBlobCapture`, `fnBlobValidate`, `fnBlobApply`)
+//    so Track 5C (`--jobs=<N>` parallel MIR codegen) can share the exact same
+//    capture/splice path.
+// 2. Strict fail-closed soundness: any missing metadata, mutated global side table,
+//    unresolved/ambiguous callee, bounds/overlap/placeholder mismatch, or checksum
+//    error silently falls back to fresh compilation with zero partial mutation.
+// 3. Single `fs.open_ro` + bulk read per build, open-addressed hash table lookup,
+//    deduplicated atomic temp-file + rename write only when new blobs were captured.
+const (
+    FnCacheMaxBytes: usize = 33554432
+    FnCacheNewMaxBytes: usize = 16777216
+    FnBlobMaxBytes: usize = 4194304
+    FnBlobHdrLen: usize = 296
+    FnFileHdrLen: usize = 32
+    FnFileVersion: u32 = 1
+    FnCacheTableSlots: usize = 16384
+    FnCacheTableMask: usize = 16383
+    FnCacheTableMaxLoad: usize = 8192
+    FnCacheNewTableSlots: usize = 8192
+    FnCacheNewTableMask: usize = 8191
+    FnCacheNewTableMaxLoad: usize = 4096
+    FnNameSlots: usize = 65536
+    FnNameMask: usize = 65535
+    FnInlineSlots: usize = 16384
+    FnInlineMask: usize = 16383
+    FnKeyLen: usize = 32
+    FnMaxPcRels: usize = 4096
+    FnMaxLinks: usize = 8192
+    FnMaxTextRefs: usize = 4096
+    FnMaxValueRefs: usize = 2048
+    FnMaxChecks: usize = 4096
+    FnMaxEdges: usize = 8192
+    FnMaxRelocsTotal: usize = 16384
+    FnMaxInlineDeps: usize = 512
+    FnMaxCalledTrack: usize = 128
+    FnCacheDomain: str = "kuda-fn-cache-v2"
+    FnCacheProjectDomain: str = "kuda-fn-project-v2"
+    // KDFN1 flags
+    FnFlagMirDone: u32 = 1u32
+    FnFlagArm64: u32 = 2u32
+    // PC-relative branch fixup targets
+    FnRelTrap: u8 = 0u8
+    FnRelOverflowAt: u8 = 1u8
+    FnRelOverflowPC: u8 = 2u8
+    // Relocation kinds
+    FnRefAmd64Abs: u8 = 0u8
+    FnRefArm64Text: u8 = 1u8
+    FnValAmd64Abs: u8 = 0u8
+    FnValWinRip: u8 = 1u8
+    FnValArm64Adrp: u8 = 2u8
+    FnInstAmd64Rel32: u8 = 0u8
+    FnInstArm64Branch: u8 = 1u8
+    FnTokOwnBody: u8 = 0u8
+    FnTokNone: u8 = 2u8
+    FnFnvOffset: u64 = 14695981039346656037u64
+    FnFnvPrime: u64 = 1099511628211u64
+    FnMaxCodeLen: u32 = 16777216u32
+)
+
+// --- File & runtime state ---
+var fnCacheLoaded: bool
+
+var fnCacheActive: bool
+
+var fnCacheCorruptReset: bool
+
+var fnCacheDirBuf: [CachePathLimit]u8
+
+var fnCacheDirLen: usize
+
+var fnCachePathBuf: [CachePathLimit]u8
+
+var fnCachePathLen: usize
+
+var fnCacheTmpBuf: [CachePathLimit]u8
+
+var fnCacheProjHex: [CacheKeyHexLen]u8
+
+var fnCacheReadBuf: [FnCacheMaxBytes]u8
+
+var fnCacheReadLen: usize
+
+var fnCacheReadCount: usize
+
+var fnCacheReadIndexFull: bool
+
+var fnCacheNewBuf: [FnCacheNewMaxBytes]u8
+
+var fnCacheNewLen: usize
+
+var fnCacheNewCount: u32
+
+var fnCacheNewIndexCount: usize
+
+var fnCacheNewIndexFull: bool
+
+var fnCacheTmpBlob: [FnBlobMaxBytes]u8
+
+var fnCacheHits: usize
+
+var fnCacheMisses: usize
+
+var fnCacheLoadNs: u64
+
+var fnCacheLayoutSha: [FnKeyLen]u8
+
+var fnCacheBaseRightCount: usize
+
+// Open-addressed index over entries inside fnCacheReadBuf.
+var fnCacheSlotHash: [FnCacheTableSlots]u64
+
+var fnCacheSlotOff: [FnCacheTableSlots]u32
+
+var fnCacheSlotLen: [FnCacheTableSlots]u32
+
+// Open-addressed index over newly captured entries inside fnCacheNewBuf.
+var fnCacheNewSlotHash: [FnCacheNewTableSlots]u64
+
+var fnCacheNewSlotOff: [FnCacheNewTableSlots]u32
+
+var fnCacheNewSlotLen: [FnCacheNewTableSlots]u32
+
+// --- Per-build symbol & inline dependency tables ---
+var fnNameHead: [FnNameSlots]u32
+
+var fnNameNext: [FunctionSlots]u32
+
+var fnNameIndexed: usize
+
+var fnInlineHead: [FnInlineSlots]u32
+
+var fnInlineNext: [declarationSlots]u32
+
+var fnInlineSeen: [declarationSlots]u32
+
+var fnInlineStamp: u32
+
+var fnInlineQueue: [FnMaxInlineDeps]usize
+
+var fnInlineDeps: [FnMaxInlineDeps]usize
+
+var fnInlineDepsCount: usize
+
+var fnCanonBuf: [4096]u8
+
+var fnCanonBuf2: [4096]u8
+
+// --- Per-function capture state ---
+var fnBlobCapturing: bool
+
+var fnBlobDirty: bool
+
+var fnBlobFromPC: usize
+
+var fnBlobCurFn: usize
+
+var fnCacheCurKeyValid: bool
+
+var fnCacheCurKey: [FnKeyLen]u8
+
+var fnCacheSavedNfunc: usize
+
+var fnCacheSavedClosures: usize
+
+var fnCacheSavedBss: usize
+
+var fnCacheSavedScopedCalls: usize
+
+var fnCacheSavedRights: usize
+
+var fnCacheTrackCalled: bool
+
+var fnCacheCalledOverflow: bool
+
+var fnCacheCalledList: [FnMaxCalledTrack]usize
+
+var fnCacheCalledCount: usize
+
+var fnBlobPcRelOff: [FnMaxPcRels]u32
+
+var fnBlobPcRelTarget: [FnMaxPcRels]u8
+
+var fnBlobPcRelInst: [FnMaxPcRels]u8
+
+var fnBlobPcRelCount: usize
+
+// --- Scratch arrays for validation & atomic zero-partial-mutation apply ---
+var fnRelocStart: [FnMaxRelocsTotal]u32
+
+var fnRelocEnd: [FnMaxRelocsTotal]u32
+
+var fnApplyLinkOff: [FnMaxLinks]u32
+
+var fnApplyLinkFn: [FnMaxLinks]usize
+
+var fnApplyTextOff: [FnMaxTextRefs]u32
+
+var fnApplyTextDisp: [FnMaxTextRefs]u32
+
+var fnApplyTextKind: [FnMaxTextRefs]u8
+
+var fnApplyTextLitOff: [FnMaxTextRefs]u32
+
+var fnApplyTextLitLen: [FnMaxTextRefs]u32
+
+var fnApplyValOff: [FnMaxValueRefs]u32
+
+var fnApplyValKind: [FnMaxValueRefs]u8
+
+var fnApplyValFn: [FnMaxValueRefs]usize
+
+var fnApplyPcRelOff: [FnMaxPcRels]u32
+
+var fnApplyPcRelTarget: [FnMaxPcRels]u8
+
+var fnApplyPcRelInst: [FnMaxPcRels]u8
+
+var fnApplyCheckFrom: [FnMaxChecks]u32
+
+var fnApplyCheckTok: [FnMaxChecks]usize
+
+var fnApplyCheckKind: [FnMaxChecks]u8
+
+var fnApplyEdgeFrom: [FnMaxEdges]usize
+
+var fnApplyEdgeTo: [FnMaxEdges]usize
+
+// --- Binary helpers (little-endian) ---
+func fnPutU8(mut dst: []mut u8, off: usize, v: u8) {
+    dst[off] = v
+}
+
+func fnPutU16(mut dst: []mut u8, off: usize, v: u16) {
+    dst[off] = (v & 255u16) as u8
+    dst[off + 1] = ((v >> 8u16) & 255u16) as u8
+}
+
+func fnPutU32(mut dst: []mut u8, off: usize, v: u32) {
+    dst[off] = (v & 255u32) as u8
+    dst[off + 1] = ((v >> 8u32) & 255u32) as u8
+    dst[off + 2] = ((v >> 16u32) & 255u32) as u8
+    dst[off + 3] = ((v >> 24u32) & 255u32) as u8
+}
+
+func fnPutU64(mut dst: []mut u8, off: usize, v: u64) {
+    dst[off] = (v & 255u64) as u8
+    dst[off + 1] = ((v >> 8u64) & 255u64) as u8
+    dst[off + 2] = ((v >> 16u64) & 255u64) as u8
+    dst[off + 3] = ((v >> 24u64) & 255u64) as u8
+    dst[off + 4] = ((v >> 32u64) & 255u64) as u8
+    dst[off + 5] = ((v >> 40u64) & 255u64) as u8
+    dst[off + 6] = ((v >> 48u64) & 255u64) as u8
+    dst[off + 7] = ((v >> 56u64) & 255u64) as u8
+}
+
+func fnGetU16(src: []u8, off: usize) -> u16 {
+    return (src[off] as u16) | ((src[off + 1] as u16) << 8u16)
+}
+
+func fnGetU32(src: []u8, off: usize) -> u32 {
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+}
+
+func fnGetU64(src: []u8, off: usize) -> u64 {
+    return (src[off] as u64) | ((src[off + 1] as u64) << 8u64) | ((src[off + 2] as u64) << 16u64) | ((src[off + 3] as u64) << 24u64) | ((src[off + 4] as u64) << 32u64) | ((src[off + 5] as u64) << 40u64) | ((src[off + 6] as u64) << 48u64) | ((src[off + 7] as u64) << 56u64)
+}
+
+func fnFnv64Update(seed: u64, data: []u8) -> u64 {
+    var h = seed
+    for i in 0..data.len {
+        h ^= (data[i] as u64)
+        h *= FnFnvPrime
+    }
+    return h
+}
+
+func fnFnv64(data: []u8) -> u64 {
+    return fnFnv64Update(FnFnvOffset, data)
+}
+
+func fnHashKey64(key: []u8) -> u64 {
+    let h = fnGetU64(key, 0)
+    if h == 0u64 {
+        return 1u64
+    }
+    return h
+}
+
+func fnKeysEqual(a: []u8, b: []u8) -> bool {
+    if a.len < FnKeyLen || b.len < FnKeyLen {
+        return false
+    }
+    var diff: u8
+    for i in 0..FnKeyLen {
+        diff |= (a[i] ^ b[i])
+    }
+    return diff == 0u8
+}
+
+func fnExtractSha(mut dst: []mut u8) {
+    for i in 0..8 {
+        let w = kudac.pkg_sha_word(i as u32)
+        dst[i * 4] = ((w >> 24u32) & 255u32) as u8
+        dst[i * 4 + 1] = ((w >> 16u32) & 255u32) as u8
+        dst[i * 4 + 2] = ((w >> 8u32) & 255u32) as u8
+        dst[i * 4 + 3] = (w & 255u32) as u8
+    }
+}
+
+func fnHasMagicKdfn(data: []u8) -> bool {
+    return data.len >= 8 && data[0] == 75u8 && data[1] == 68u8 && data[2] == 70u8 && data[3] == 78u8 && data[4] == 49u8 && data[5] == 0u8 && data[6] == 0u8 && data[7] == 0u8
+}
+
+func fnWriteMagicKdfn(mut dst: []mut u8) {
+    dst[0] = 75u8 // 'K'
+    dst[1] = 68u8 // 'D'
+    dst[2] = 70u8 // 'F'
+    dst[3] = 78u8 // 'N'
+    dst[4] = 49u8 // '1'
+    dst[5] = 0u8
+    dst[6] = 0u8
+    dst[7] = 0u8
+}
+
+func fnHasMagicKdfc(data: []u8) -> bool {
+    return data.len >= 8 && data[0] == 75u8 && data[1] == 68u8 && data[2] == 70u8 && data[3] == 67u8 && data[4] == 49u8 && data[5] == 0u8 && data[6] == 0u8 && data[7] == 0u8
+}
+
+func fnWriteMagicKdfc(mut dst: []mut u8) {
+    dst[0] = 75u8 // 'K'
+    dst[1] = 68u8 // 'D'
+    dst[2] = 70u8 // 'F'
+    dst[3] = 67u8 // 'C'
+    dst[4] = 49u8 // '1'
+    dst[5] = 0u8
+    dst[6] = 0u8
+    dst[7] = 0u8
+}
+
+// --- Eligibility ---
+func fnCacheModeAllowed() -> bool {
+    if !cacheReady || !cacheSelfReady || cacheDirLen == 0 {
+        return false
+    }
+    if mirOff || wholeLibrary || factsOnly || dryBuild || dynamicELF {
+        return false
+    }
+    if taping || counting || testing || pprofing || sealing || facting || asserting || realtimed || ctHasUserAttr || ctNoExpand {
+        return false
+    }
+    if tracingProtocol != 0 || protocolCount != 0 {
+        return false
+    }
+    // Native arm64/darwin/windows/ios replay stays fail-closed until their
+    // PC-relative ADRP/LDR and ABI reloc fixups are verified on target hosts.
+    if arm64 || darwin || windows || ios {
+        return false
+    }
+    return true
+}
+
+// Called when emitAgain() abandons a MIR pass (e.g. mirGiveUp / thrifty).
+// Discards all captures from the abandoned pass so fnCacheFinish never writes them.
+func fnCacheDisable() {
+    fnCacheLoaded = false
+    fnCacheActive = false
+    fnCacheCorruptReset = false
+    fnCacheNewLen = 0
+    fnCacheNewCount = 0u32
+    fnCacheNewIndexCount = 0
+    fnCacheNewIndexFull = false
+    fnBlobCapturing = false
+    fnBlobDirty = true
+    fnCacheCurKeyValid = false
+    fnCacheTrackCalled = false
+}
+
+// --- Canonical naming (collision-checked, includes full ABI & error sets) ---
+func fnAppendTypeIdentity(t: usize, mut dst: []mut u8, at: usize) -> usize {
+    var numBuf: [24]u8
+    var n = cacheAppend(dst, at, diffU64Text(t as u64, numBuf[..]))
+    if t != 0 && t <= ntype && types[t].kind == Result {
+        n = cacheAppend(dst, n, "!")
+        n = cacheAppend(dst, n, diffU64Text(types[t].length as u64, numBuf[..]))
+    }
+    return n
+}
+
+func fnCacheFormatCanon(f: usize, mut dst: []mut u8) -> usize {
+    if f == 0 || f >= firstRoutine || f > nfunc {
+        return 0
+    }
+    let d = funcs[f].decl
+    if d == 0 || d > ndecl || decls[d].name == 0 {
+        return 0
+    }
+    let savedWritten = written
+    appendName(f)
+    let rawLen = written - savedWritten
+    let ns = decls[d].ns
+    let ppath = packagePath[ns]
+    var n: usize
+    var idBuf: [24]u8
+    if ppath != "" {
+        n = cacheAppend(dst, 0, ppath)
+    } else {
+        n = cacheAppend(dst, 0, "#")
+        n = cacheAppend(dst, n, diffU64Text(ns as u64, idBuf[..]))
+    }
+    n = cacheAppend(dst, n, ":")
+    if n > dst.len || rawLen > dst.len - n {
+        written = savedWritten
+        return 0
+    }
+    for i in 0..rawLen {
+        dst[n + i] = spellings[savedWritten + i]
+    }
+    written = savedWritten
+    n += rawLen
+    // Append structural signature identity (result, error sets, arg types, directness)
+    // so generic instantiations with same short names or different error sets stay distinct.
+    n = cacheAppend(dst, n, "|")
+    if funcs[f].direct {
+        n = cacheAppend(dst, n, "D")
+    } else {
+        n = cacheAppend(dst, n, "B")
+    }
+    n = fnAppendTypeIdentity(funcs[f].result, dst, n)
+    for j in 0..funcs[f].args {
+        n = cacheAppend(dst, n, ",")
+        n = fnAppendTypeIdentity(formal[funcs[f].firstArg + j].ty, dst, n)
+    }
+    if n > dst.len {
+        return 0
+    }
+    return n
+}
+
+func fnCacheIndexFunc(f: usize) {
+    let n = fnCacheFormatCanon(f, fnCanonBuf[..])
+    if n == 0 {
+        return
+    }
+    let slot = (fnFnv64(fnCanonBuf[0..n]) as usize) & FnNameMask
+    fnNameNext[f] = fnNameHead[slot]
+    fnNameHead[slot] = f as u32
+}
+
+func fnCacheSyncFuncIndex() {
+    while fnNameIndexed < nfunc {
+        fnNameIndexed += 1
+        fnCacheIndexFunc(fnNameIndexed)
+    }
+}
+
+// Strict lookup: returns 0 if unresolved OR if multiple distinct functions match.
+func fnCacheLookupFunc(name: []u8) -> usize {
+    fnCacheSyncFuncIndex()
+    let slot = (fnFnv64(name) as usize) & FnNameMask
+    var f = fnNameHead[slot] as usize
+    var found: usize
+    while f != 0 {
+        let n = fnCacheFormatCanon(f, fnCanonBuf2[..])
+        if n == name.len && fnCanonBuf2[0..n].as_str() == name.as_str() {
+            if found != 0 && found != f {
+                // Ambiguous canonical name: fail closed.
+                return 0
+            }
+            found = f
+        }
+        f = fnNameNext[f] as usize
+    }
+    return found
+}
+
+// --- Direct-pass called[] transition tracking (guarantees bit-exact reachability) ---
+func fnCacheNoteCalled(f: usize) {
+    if !fnCacheTrackCalled || fnCacheCalledOverflow {
+        return
+    }
+    for i in 0..fnCacheCalledCount {
+        if fnCacheCalledList[i] == f {
+            return
+        }
+    }
+    if fnCacheCalledCount >= fnCacheCalledList.len {
+        fnCacheCalledOverflow = true
+        return
+    }
+    fnCacheCalledList[fnCacheCalledCount] = f
+    fnCacheCalledCount += 1
+}
+
+func fnCacheCalledAllPresent(fromLinks: usize, fromVals: usize) -> bool {
+    if fnCacheCalledOverflow {
+        return false
+    }
+    for i in 0..fnCacheCalledCount {
+        let target = fnCacheCalledList[i]
+        var found = false
+        for j in fromLinks..links {
+            if linkTo[j] == target {
+                found = true
+                break
+            }
+        }
+        if !found {
+            for j in fromVals..valueCount {
+                if valueTo[j] == target {
+                    found = true
+                    break
+                }
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    return true
+}
+
+// --- Inlineable callee dependency tracking ---
+// Matches expand.kd:expandable() conservatively, including selective import
+// aliases, so editing an inlined helper (or its parameters/signature/body)
+// always invalidates every transitive caller.
+func fnCacheIsInlineCandidate(d: usize) -> bool {
+    if d == 0 || decls[d].kind != Function || decls[d].body == 0 || decls[d].start == 0 {
+        return false
+    }
+    if inlineHint[d] == 2 || decls[d].hasStack || decls[d].stackBound != 0 || decls[d].diskLimit != 0 {
+        return false
+    }
+    if asserted(d) || tokens[decls[d].start].word == "<" {
+        return false
+    }
+    if bodyKind[d] == 2 {
+        return false
+    }
+    let open = decls[d].body
+    let mate = tokens[open].mate
+    if mate <= open {
+        return false
+    }
+    let size = mate - open - 1
+    if inlineHint[d] == 1 {
+        return size <= HotBody
+    }
+    if measureCount != 0 && size <= HotBody {
+        return true
+    }
+    if size <= TinyLeaf {
+        return true
+    }
+    if mark(open + 1) == "return" && size <= ReturnBody {
+        return true
+    }
+    if size <= RecursiveBody && hasSelfCall(d) {
+        return true
+    }
+    return false
+}
+
+func fnCacheBuildInlineIndex() {
+    for i in 0..FnInlineSlots {
+        fnInlineHead[i] = 0u32
+    }
+    for d in 1..ndecl + 1 {
+        fnInlineNext[d] = 0u32
+        if !fnCacheIsInlineCandidate(d) {
+            continue
+        }
+        let slot = (fnFnv64(tokens[decls[d].name].word.bytes()) as usize) & FnInlineMask
+        fnInlineNext[d] = fnInlineHead[slot]
+        fnInlineHead[slot] = d as u32
+    }
+}
+
+func fnCacheUnitImportsNs(unit: usize, ns: usize) -> bool {
+    var edge = importHead[unit]
+    while edge != 0 {
+        if imported[edge].target == ns {
+            return true
+        }
+        edge = imported[edge].next
+    }
+    return false
+}
+
+func fnCacheEnqueueInlineDep(cand: usize, mut qTail: usize) -> usize {
+    if fnInlineSeen[cand] == fnInlineStamp {
+        return qTail
+    }
+    fnInlineSeen[cand] = fnInlineStamp
+    if fnInlineDepsCount >= fnInlineDeps.len || qTail >= fnInlineQueue.len {
+        return fnInlineQueue.len + 1
+    }
+    fnInlineDeps[fnInlineDepsCount] = cand
+    fnInlineDepsCount += 1
+    fnInlineQueue[qTail] = cand
+    return qTail + 1
+}
+
+// Collect all transitively inlineable callee decls reachable from rootDecl's body,
+// resolving both direct/method spellings and selective import aliases (`import p.{A as B}`).
+func fnCacheCollectInlineDeps(rootDecl: usize) -> bool {
+    fnInlineStamp += 1
+    if fnInlineStamp == 0u32 {
+        for i in 1..ndecl + 1 {
+            fnInlineSeen[i] = 0u32
+        }
+        fnInlineStamp = 1u32
+    }
+    fnInlineSeen[rootDecl] = fnInlineStamp
+    fnInlineDepsCount = 0
+    var qHead: usize
+    var qTail: usize
+    fnInlineQueue[qTail] = rootDecl
+    qTail += 1
+    while qHead < qTail {
+        let cur = fnInlineQueue[qHead]
+        qHead += 1
+        let open = decls[cur].body
+        let mate = tokens[open].mate
+        let curNs = decls[cur].ns
+        let curUnit = tokens[open].unit
+        var i = open + 1
+        while i < mate {
+            if tokens[i].kind == 1 && i + 1 < mate && mark(i + 1) == "(" {
+                let w = tokens[i].word
+                let sym = tokenSym[i]
+                // Check selective import aliases bound in curUnit.
+                var sel = selectHead[curUnit]
+                while sel != 0 {
+                    if selected[sel].sym == sym {
+                        let targetDecl = lookupDeclSym(selected[sel].target, tokenSym[selected[sel].at])
+                        if targetDecl != 0 && fnCacheIsInlineCandidate(targetDecl) {
+                            qTail = fnCacheEnqueueInlineDep(targetDecl, qTail)
+                            if qTail > fnInlineQueue.len {
+                                return false
+                            }
+                        }
+                    }
+                    sel = selected[sel].next
+                }
+                // Check same-package, method/block, and imported-package candidates by name.
+                let slot = (fnFnv64(w.bytes()) as usize) & FnInlineMask
+                var cand = fnInlineHead[slot] as usize
+                while cand != 0 {
+                    if fnInlineSeen[cand] != fnInlineStamp && tokens[decls[cand].name].word == w {
+                        let cNs = decls[cand].ns
+                        if cNs == curNs || decls[cand].receiver != 0 || inBlock(cand) || fnCacheUnitImportsNs(curUnit, cNs) {
+                            qTail = fnCacheEnqueueInlineDep(cand, qTail)
+                            if qTail > fnInlineQueue.len {
+                                return false
+                            }
+                        }
+                    }
+                    cand = fnInlineNext[cand] as usize
+                }
+            }
+            i += 1
+        }
+    }
+    // Sort deterministically by decl id (insertion sort; small count).
+    for i in 1..fnInlineDepsCount {
+        let key = fnInlineDeps[i]
+        var j = i
+        while j > 0 && fnInlineDeps[j - 1] > key {
+            fnInlineDeps[j] = fnInlineDeps[j - 1]
+            j -= 1
+        }
+        fnInlineDeps[j] = key
+    }
+    return true
+}
+
+// --- Whole-program layout & per-function key hashing ---
+func fnCacheHashTokenSpan(startTok: usize, endTok: usize) {
+    if startTok == 0 || endTok <= startTok || startTok >= count || endTok > count {
+        cachePutU64(0u64)
+        return
+    }
+    let fromByte = tokens[startTok].from
+    let toByte = tokens[endTok - 1].to
+    if toByte < fromByte || toByte > storage.len {
+        cachePutU64(0u64)
+        return
+    }
+    cachePutNormalizedKuda(storage[fromByte..toByte])
+}
+
+func fnCacheHashDeclSlice(d: usize) {
+    fnCacheHashTokenSpan(decls[d].initial, decls[d].body)
+}
+
+func fnCacheHashDeclHeader(d: usize) {
+    var startTok = decls[d].start
+    if decls[d].attr != 0 && (startTok == 0 || decls[d].attr < startTok) {
+        startTok = decls[d].attr
+    }
+    if startTok == 0 {
+        startTok = decls[d].name
+    }
+    let endTok = decls[d].body
+    if startTok != 0 && endTok > startTok {
+        fnCacheHashTokenSpan(startTok, endTok)
+    } else if startTok != 0 {
+        cachePutU64(1u64)
+        cachePutStr(tokens[startTok].word)
+    } else {
+        cachePutU64(0u64)
+    }
+}
+
+func fnCacheHashBody(open: usize) {
+    if open == 0 || open >= count {
+        cachePutU64(0u64)
+        return
+    }
+    let mate = tokens[open].mate
+    if mate < open || mate >= count {
+        cachePutU64(0u64)
+        return
+    }
+    cachePutU64(tokens[open].line as u64)
+    cachePutU64(tokens[open].unit as u64)
+    let fromByte = tokens[open].from
+    let toByte = tokens[mate].to
+    if toByte < fromByte || toByte > storage.len {
+        cachePutU64(0u64)
+        return
+    }
+    cachePutNormalizedKuda(storage[fromByte..toByte])
+}
+
+func fnCacheComputeLayoutHash() -> bool {
+    kudac.pkg_sha256_init()
+    cachePutStr(FnCacheDomain)
+    cachePutBytes(cacheSelfShaHex[..])
+    for i in 0..cacheSelfMix.len {
+        cachePutU64(cacheSelfMix[i])
+    }
+    // Target and codegen flags
+    cachePutStr(platformName())
+    cachePutBool(arm64)
+    cachePutBool(darwin)
+    cachePutBool(windows)
+    cachePutBool(ios)
+    cachePutBool(dynamicELF)
+    cachePutBool(parallel)
+    cachePutU64(threads as u64)
+    cachePutBool(cpuAvx2)
+    cachePutBool(cpuFma)
+    cachePutBool(fastMath)
+    cachePutBool(vectors)
+    cachePutBool(proofs)
+    cachePutBool(mirOn)
+    cachePutBool(mirOff)
+    cachePutBool(thrifty)
+    cachePutBool(ringing)
+    cachePutBool(sealing)
+    cachePutBool(testing)
+    cachePutBool(parentFrame)
+    cachePutBool(tapeFrames)
+    cachePutU64(Base as u64)
+    cachePutU64(Data as u64)
+    cachePutU64(CodeStart as u64)
+    cachePutU64(measureCount as u64)
+    // Embedded assets & rendered Markdown pages
+    cachePutU64(publicCount as u64)
+    for i in 0..publicCount {
+        cachePutStr(publicAssets[i].name)
+        cachePutBytes(publicAssets[i].data)
+    }
+    cachePutU64(pageCount as u64)
+    for i in 0..pageCount {
+        cachePutStr(pages[i].path)
+        cachePutBytes(pageBytes[pages[i].start..pages[i].end])
+    }
+    // Project/unit names and ALL per-unit import & selective alias bindings
+    cachePutBool(useManifest)
+    cachePutStr(baseDir)
+    cachePutU64(npkg as u64)
+    for i in 1..npkg + 1 {
+        cachePutStr(packagePath[i])
+        cachePutStr(tokens[packages[i]].word)
+    }
+    cachePutU64(unitCount as u64)
+    for u in 1..unitCount + 1 {
+        cachePutBool(trusted[u])
+        cachePutU64(module[u] as u64)
+        cachePutStr(sourceName(u))
+        var edge = importHead[u]
+        while edge != 0 {
+            cachePutStr(imported[edge].name)
+            cachePutU64(imported[edge].target as u64)
+            edge = imported[edge].next
+        }
+        cachePutU64(0u64)
+        var sel = selectHead[u]
+        while sel != 0 {
+            cachePutStr(selected[sel].local)
+            cachePutU64(selected[sel].sym as u64)
+            cachePutU64(selected[sel].target as u64)
+            cachePutStr(tokens[selected[sel].at].word)
+            sel = selected[sel].next
+        }
+        cachePutU64(0u64)
+    }
+    // Rights table (needed[] bit indices depend on right order)
+    cachePutU64(rightCount as u64)
+    for i in 0..rightCount {
+        cachePutStr(rights[i].path)
+        cachePutStr(rights[i].mode)
+        cachePutBool(rights[i].operation)
+    }
+    // Declarations: globals (addresses/types/initializers), constants, enums,
+    // records/unions/aliases/traits (including generic definitions), and full
+    // function declaration headers (parameter names, types, receivers, attrs).
+    cachePutU64(ndecl as u64)
+    for d in 1..ndecl + 1 {
+        let dk = decls[d].kind
+        cachePutU64(decls[d].ns as u64)
+        if decls[d].name != 0 {
+            cachePutStr(tokens[decls[d].name].word)
+        } else {
+            cachePutU64(0u64)
+        }
+        cachePutU64(dk as u64)
+        cachePutU64(decls[d].ty as u64)
+        cachePutU64(decls[d].address as u64)
+        cachePutBool(decls[d].owned)
+        cachePutBool(decls[d].isExternC)
+        cachePutBool(decls[d].hasStack)
+        cachePutU64(decls[d].stackLimit as u64)
+        cachePutU64(decls[d].stackBound as u64)
+        cachePutU64(decls[d].diskLimit as u64)
+        cachePutU64(decls[d].threadLimit as u64)
+        cachePutU64(inlineHint[d] as u64)
+        cachePutBool(decls[d].receiver != 0)
+        let isTrusted = decls[d].name != 0 && trusted[tokens[decls[d].name].unit]
+        if !isTrusted {
+            if dk == Constant || dk == Global {
+                fnCacheHashDeclSlice(d)
+            } else if dk == Enum || dk == Record || dk == Union || dk == Trait {
+                fnCacheHashDeclHeader(d)
+                if decls[d].body != 0 {
+                    fnCacheHashBody(decls[d].body)
+                }
+            } else if dk == Alias {
+                fnCacheHashDeclHeader(d)
+                if decls[d].initial != 0 && decls[d].body > decls[d].initial {
+                    fnCacheHashDeclSlice(d)
+                }
+            } else if dk == Function {
+                fnCacheHashDeclHeader(d)
+            }
+        }
+    }
+    // Types, struct members (0..nmember!), defaults, field attrs, cases, error sets, signatures
+    cachePutU64(ntype as u64)
+    for t in 1..ntype + 1 {
+        cachePutU64(types[t].kind as u64)
+        cachePutU64(types[t].size as u64)
+        cachePutU64(types[t].alignment as u64)
+        cachePutU64(types[t].elem as u64)
+        cachePutU64(types[t].length as u64)
+        cachePutU64(types[t].decl as u64)
+        cachePutU64(types[t].first as u64)
+        cachePutU64(types[t].fields as u64)
+    }
+    cachePutU64(nmember as u64)
+    for m in 0..nmember {
+        if members[m].name != 0 {
+            cachePutStr(tokens[members[m].name].word)
+        } else {
+            cachePutU64(0u64)
+        }
+        cachePutU64(members[m].ty as u64)
+        cachePutU64(members[m].offset as u64)
+        cachePutU64(members[m].reg as u64)
+        if defaults[m] != 0 && defaults[m] < count {
+            cachePutU64(tokens[defaults[m]].kind as u64)
+            cachePutStr(tokens[defaults[m]].word)
+        } else {
+            cachePutU64(0u64)
+        }
+        if fieldAttrs[m] != 0 && fieldAttrs[m] < count {
+            cachePutStr(tokens[fieldAttrs[m]].word)
+        } else {
+            cachePutU64(0u64)
+        }
+    }
+    cachePutU64(ncase as u64)
+    for c in 0..ncase {
+        if cases[c].label != 0 {
+            cachePutStr(tokens[cases[c].label].word)
+        } else {
+            cachePutU64(0u64)
+        }
+        cachePutU64(cases[c].number as u64)
+        cachePutU64(cases[c].first as u64)
+        cachePutU64(cases[c].count as u64)
+    }
+    cachePutU64(errorSetCount as u64)
+    for e in 1..errorSetCount {
+        cachePutU64(errorSets[e].first as u64)
+        cachePutU64(errorSets[e].count as u64)
+        cachePutU64(errorSets[e].data as u64)
+        cachePutBool(errorSets[e].errno)
+    }
+    cachePutU64(memberCount as u64)
+    for e in 0..memberCount {
+        cachePutU64(errorMembers[e] as u64)
+    }
+    cachePutU64(signatureCount as u64)
+    for s in 1..signatureCount {
+        cachePutU64(signatures[s].first as u64)
+        cachePutU64(signatures[s].count as u64)
+        cachePutU64(signatures[s].result as u64)
+        cachePutU64(signatures[s].row as u64)
+    }
+    cachePutU64(partCount as u64)
+    for p in 0..partCount {
+        cachePutU64(signaturePart[p] as u64)
+    }
+    // Pre-emit function signatures (entries created by declarations/entryRoutine)
+    cachePutU64(nfunc as u64)
+    for f in 1..nfunc + 1 {
+        let cnameLen = fnCacheFormatCanon(f, fnCanonBuf[..])
+        cachePutBytes(fnCanonBuf[0..cnameLen])
+        cachePutU64(funcs[f].result as u64)
+        cachePutU64(funcs[f].args as u64)
+        cachePutU64(funcs[f].size as u64)
+        cachePutBool(funcs[f].direct)
+        for j in 0..funcs[f].args {
+            let m = formal[funcs[f].firstArg + j]
+            cachePutU64(m.ty as u64)
+            cachePutU64(m.offset as u64)
+            cachePutU64(m.reg as u64)
+        }
+    }
+    if !kudac.pkg_sha256_final() {
+        return false
+    }
+    fnExtractSha(fnCacheLayoutSha[..])
+    return true
+}
+
+func fnCacheComputeFuncKey(f: usize, mut outKey: []mut u8) -> bool {
+    if f == 0 || f >= firstRoutine || f > nfunc {
+        return false
+    }
+    let d = funcs[f].decl
+    if d == 0 || ctNoExpand || constantTimeAt(d) != 0 {
+        return false
+    }
+    if decls[d].body == 0 || gradEntryOf(f) != 0 || closureOf[f] != 0 || valued[f] || indirectCall[f] || dynamicStack[f] != 0 {
+        return false
+    }
+    if mirRefuses(f) != "" {
+        return false
+    }
+    let cnameLen = fnCacheFormatCanon(f, fnCanonBuf[..])
+    if cnameLen == 0 {
+        return false
+    }
+    if !fnCacheCollectInlineDeps(d) {
+        return false
+    }
+    kudac.pkg_sha256_init()
+    kudac.pkg_sha256_update(fnCacheLayoutSha[..])
+    cachePutBytes(fnCanonBuf[0..cnameLen])
+    // Function signature and generic type arguments
+    cachePutU64(funcs[f].result as u64)
+    cachePutU64(funcs[f].args as u64)
+    cachePutU64(funcs[f].size as u64)
+    cachePutBool(funcs[f].direct)
+    cachePutU64(funcs[f].kinds as u64)
+    for k in 0..funcs[f].kinds {
+        cachePutU64(argumentList[funcs[f].generic + k] as u64)
+    }
+    for j in 0..funcs[f].args {
+        let m = formal[funcs[f].firstArg + j]
+        cachePutU64(m.ty as u64)
+        cachePutU64(m.offset as u64)
+        cachePutU64(m.reg as u64)
+    }
+    // Function declaration header (attrs, receiver, param names/types, return type) & body
+    fnCacheHashDeclHeader(d)
+    fnCacheHashBody(decls[d].body)
+    // All transitively inlineable callee headers (param names/sigs) & bodies (sorted by decl id)
+    cachePutU64(fnInlineDepsCount as u64)
+    for i in 0..fnInlineDepsCount {
+        let dep = fnInlineDeps[i]
+        cachePutU64(decls[dep].ns as u64)
+        cachePutStr(tokens[decls[dep].name].word)
+        cachePutU64(inlineHint[dep] as u64)
+        fnCacheHashDeclHeader(dep)
+        fnCacheHashBody(decls[dep].body)
+    }
+    if !kudac.pkg_sha256_final() {
+        return false
+    }
+    fnExtractSha(outKey)
+    return true
+}
+
+// --- KDFN1 Relocatable Function Blob API (reusable by Track 5C) ---
+// Header layout (296 bytes, little-endian):
+//   0..8     magic "KDFN1\0\0\0"
+//   8..40    keySha[32]
+//   40..44   codeLen: u32
+//   44..48   linkCount: u32
+//   48..52   textRefCount: u32
+//   52..56   valueRefCount: u32
+//   56..60   pcRelCount: u32
+//   60..64   checkCount: u32
+//   64..68   edgeCount: u32
+//   68..72   flags: u32 (only FnFlagMirDone | FnFlagArm64)
+//   72..200  facts[16 x u64]
+//   200..208 stackFrame: u64
+//   208..216 ownFrame: u64
+//   216..224 savedMask: u64
+//   224..264 checkTally deltas [5 x u64]
+//   264..280 mirStats [4 x u32]
+//   280..288 payloadLen: u64
+//   288..296 fnv64Checksum: u64 (over bytes 0..288 and payload)
+func fnBlobChecksum(blob: []u8) -> u64 {
+    var h = FnFnvOffset
+    h = fnFnv64Update(h, blob[0..288])
+    if blob.len > FnBlobHdrLen {
+        h = fnFnv64Update(h, blob[FnBlobHdrLen..blob.len])
+    }
+    return h
+}
+
+// Verify all relocation intervals [start, end) are non-overlapping (O(N log N) sort).
+func fnRelocsDisjoint(n: usize) -> bool {
+    if n <= 1 {
+        return true
+    }
+    // Simple insertion sort for small n, shell sort for large n.
+    var gap = n / 2
+    while gap > 0 {
+        var i = gap
+        while i < n {
+            let s = fnRelocStart[i]
+            let e = fnRelocEnd[i]
+            var j = i
+            while j >= gap && fnRelocStart[j - gap] > s {
+                fnRelocStart[j] = fnRelocStart[j - gap]
+                fnRelocEnd[j] = fnRelocEnd[j - gap]
+                j -= gap
+            }
+            fnRelocStart[j] = s
+            fnRelocEnd[j] = e
+            i += 1
+        }
+        gap /= 2
+    }
+    for i in 1..n {
+        if fnRelocStart[i] < fnRelocEnd[i - 1] {
+            return false
+        }
+    }
+    return true
+}
+
+// Validate a fault token's syntax precondition so fault()/conditionText()/faultWords()
+// cannot walk off the end of tokens[].
+func fnCheckFaultTokenValid(tok: usize, kind: usize, ownBody: usize, ownMate: usize) -> bool {
+    if kind == AssertFault {
+        if tok == 0 || tok < ownBody || tok + 1 >= ownMate {
+            return false
+        }
+        let open = tok + 1
+        return tokens[open].word == "(" && tokens[open].mate > open && tokens[open].mate <= ownMate
+    }
+    if kind >= TextFault {
+        if tok == 0 || tok < ownBody || tok + 2 >= ownMate {
+            return false
+        }
+        let w = tokens[tok].word
+        if w != "assert" && w != "expect" && w != "panic" {
+            return false
+        }
+        var i = tok + 2
+        while i <= ownMate {
+            if tokens[i].kind == 3 && (w != "assert" || mark(i - 1) == ",") {
+                return true
+            }
+            if tokens[i].mate > i && tokens[i].mate <= ownMate {
+                i = tokens[i].mate
+            }
+            i += 1
+        }
+        return false
+    }
+    return true
+}
+
+// Capture a relocatable KDFN1 blob for function f right after noteFunction()
+// and right before faults(). Returns encoded length, or 0 if ineligible.
+func fnBlobCapture(f: usize, from: Mark, keySha: []u8, mut out: []mut u8) -> usize {
+    if keySha.len < FnKeyLen || out.len < FnBlobHdrLen + RightWords * 8 {
+        return 0
+    }
+    if pc < from.pc || links < from.links || references < from.references || valueCount < from.values || edgeCount < from.edges {
+        return 0
+    }
+    if fnBlobDirty || !mirDone[f] || f == 0 || f >= firstRoutine || valued[f] || indirectCall[f] {
+        return 0
+    }
+    let codeLen = pc - from.pc
+    if codeLen == 0 || codeLen > (FnMaxCodeLen as usize) {
+        return 0
+    }
+    let nLinks = links - from.links
+    let nTexts = references - from.references
+    let nVals = valueCount - from.values
+    let nPcRels = fnBlobPcRelCount
+    let nChecks = checked
+    let nEdges = edgeCount - from.edges
+    if nLinks > FnMaxLinks || nTexts > FnMaxTextRefs || nVals > FnMaxValueRefs || nPcRels > FnMaxPcRels || nChecks > FnMaxChecks || nEdges > FnMaxEdges {
+        return 0
+    }
+    if nLinks + nTexts + nVals + nPcRels + nChecks > FnMaxRelocsTotal {
+        return 0
+    }
+    let d = funcs[f].decl
+    let ownBody = decls[d].body
+    if ownBody == 0 || tokens[ownBody].mate < ownBody {
+        return 0
+    }
+    let ownMate = tokens[ownBody].mate
+    var at = FnBlobHdrLen
+    // 0. needed[f] rights words (RightWords * 8 bytes)
+    if at + RightWords * 8 > out.len {
+        return 0
+    }
+    for i in 0..RightWords {
+        fnPutU64(out, at, needed[f * RightWords + i] as u64)
+        at += 8
+    }
+    // 1. Raw machine code bytes
+    if codeLen > out.len - at {
+        return 0
+    }
+    for i in 0..codeLen {
+        out[at + i] = image[from.pc + i]
+    }
+    at += codeLen
+    // 2. Call links (verify single-site 0 placeholder for safe single-site fix)
+    for j in from.links..links {
+        let rel = linkAt[j] - from.pc
+        if linkAt[j] < from.pc || rel + 4 > codeLen {
+            return 0
+        }
+        if !arm64 && fnGetU32(image[..], linkAt[j]) != 0u32 {
+            return 0
+        }
+        let cnameLen = fnCacheFormatCanon(linkTo[j], fnCanonBuf[..])
+        if cnameLen == 0 || cnameLen > 65535 || 6 + cnameLen > out.len - at {
+            return 0
+        }
+        fnPutU32(out, at, rel as u32)
+        fnPutU16(out, at + 4, cnameLen as u16)
+        for k in 0..cnameLen {
+            out[at + 6 + k] = fnCanonBuf[k]
+        }
+        at += 6 + cnameLen
+    }
+    // 3. Text/rodata refs (amd64 & arm64 descriptor kind)
+    for j in from.references..references {
+        let r = referenced[j]
+        if r.from < from.pc || r.from - from.pc + 4 > codeLen || r.text == 0 || r.text > textCount {
+            return 0
+        }
+        let lit = texts[r.text].data.bytes()
+        if 13 + lit.len > out.len - at {
+            return 0
+        }
+        fnPutU32(out, at, (r.from - from.pc) as u32)
+        fnPutU32(out, at + 4, r.disp as u32)
+        var rkind = FnRefAmd64Abs
+        if arm64 {
+            rkind = FnRefArm64Text
+        }
+        fnPutU8(out, at + 8, rkind)
+        fnPutU32(out, at + 9, lit.len as u32)
+        for k in 0..lit.len {
+            out[at + 13 + k] = lit[k]
+        }
+        at += 13 + lit.len
+    }
+    // 4. Value/func-addr refs
+    for j in from.values..valueCount {
+        var width: usize = 4
+        if arm64 {
+            width = 8
+        }
+        if valueAt[j] < from.pc || valueAt[j] - from.pc + width > codeLen {
+            return 0
+        }
+        let cnameLen = fnCacheFormatCanon(valueTo[j], fnCanonBuf[..])
+        if cnameLen == 0 || cnameLen > 65535 || 7 + cnameLen > out.len - at {
+            return 0
+        }
+        fnPutU32(out, at, (valueAt[j] - from.pc) as u32)
+        var vkind = FnValAmd64Abs
+        if windows {
+            vkind = FnValWinRip
+        } else if arm64 {
+            vkind = FnValArm64Adrp
+        }
+        fnPutU8(out, at + 4, vkind)
+        fnPutU16(out, at + 5, cnameLen as u16)
+        for k in 0..cnameLen {
+            out[at + 7 + k] = fnCanonBuf[k]
+        }
+        at += 7 + cnameLen
+    }
+    // 5. PC-relative external branch fixups (trapPC/overflowAt/overflowPC)
+    for j in 0..nPcRels {
+        if fnBlobPcRelOff[j] as usize + 4 > codeLen || 6 > out.len - at {
+            return 0
+        }
+        fnPutU32(out, at, fnBlobPcRelOff[j])
+        fnPutU8(out, at + 4, fnBlobPcRelTarget[j])
+        fnPutU8(out, at + 5, fnBlobPcRelInst[j])
+        at += 6
+    }
+    // 6. Fault check records (verify single-site 0 placeholder & valid token)
+    for j in 0..nChecks {
+        let chk = checks[j]
+        if chk.from < from.pc || chk.from - from.pc + 4 > codeLen || 10 > out.len - at {
+            return 0
+        }
+        if chk.kind > PanicFault {
+            return 0
+        }
+        if !arm64 && fnGetU32(image[..], chk.from) != 0u32 {
+            return 0
+        }
+        var tokOwner = FnTokOwnBody
+        var relTok: u32
+        if chk.token == 0 {
+            if chk.kind >= AssertFault && chk.kind != StackFault && chk.kind != ErrorFault {
+                return 0
+            }
+            tokOwner = FnTokNone
+        } else if chk.token >= ownBody && chk.token <= ownMate {
+            if !fnCheckFaultTokenValid(chk.token, chk.kind, ownBody, ownMate) {
+                return 0
+            }
+            relTok = (chk.token - ownBody) as u32
+        } else {
+            // Check originated in an expanded helper body; skip caching safely.
+            return 0
+        }
+        fnPutU32(out, at, (chk.from - from.pc) as u32)
+        fnPutU8(out, at + 4, chk.kind as u8)
+        fnPutU8(out, at + 5, tokOwner)
+        fnPutU32(out, at + 6, relTok)
+        at += 10
+    }
+    // 7. Call-graph edges (facts/realtime/constant_time)
+    for j in from.edges + 1..edgeCount + 1 {
+        let efLen = fnCacheFormatCanon(edges[j].from, fnCanonBuf[..])
+        let etLen = fnCacheFormatCanon(edges[j].to, fnCanonBuf2[..])
+        if efLen == 0 || etLen == 0 || efLen > 65535 || etLen > 65535 || 4 + efLen + etLen > out.len - at {
+            return 0
+        }
+        fnPutU16(out, at, efLen as u16)
+        for k in 0..efLen {
+            out[at + 2 + k] = fnCanonBuf[k]
+        }
+        at += 2 + efLen
+        fnPutU16(out, at, etLen as u16)
+        for k in 0..etLen {
+            out[at + 2 + k] = fnCanonBuf2[k]
+        }
+        at += 2 + etLen
+    }
+    // Write fixed header
+    fnWriteMagicKdfn(out)
+    for i in 0..FnKeyLen {
+        out[8 + i] = keySha[i]
+    }
+    fnPutU32(out, 40, codeLen as u32)
+    fnPutU32(out, 44, nLinks as u32)
+    fnPutU32(out, 48, nTexts as u32)
+    fnPutU32(out, 52, nVals as u32)
+    fnPutU32(out, 56, nPcRels as u32)
+    fnPutU32(out, 60, nChecks as u32)
+    fnPutU32(out, 64, nEdges as u32)
+    var flags = FnFlagMirDone
+    if arm64 {
+        flags |= FnFlagArm64
+    }
+    fnPutU32(out, 68, flags)
+    let fc = facts[f]
+    fnPutU64(out, 72, fc.code as u64)
+    fnPutU64(out, 80, fc.bounds as u64)
+    fnPutU64(out, 88, fc.divisions as u64)
+    fnPutU64(out, 96, fc.asserts as u64)
+    fnPutU64(out, 104, fc.numbers as u64)
+    fnPutU64(out, 112, fc.loops as u64)
+    fnPutU64(out, 120, fc.callees as u64)
+    fnPutU64(out, 128, fc.stack as u64)
+    fnPutU64(out, 136, fc.reach as u64)
+    fnPutU64(out, 144, fc.given as u64)
+    fnPutU64(out, 152, fc.values as u64)
+    fnPutU64(out, 160, fc.spills as u64)
+    fnPutU64(out, 168, fc.div_magic as u64)
+    fnPutU64(out, 176, fc.cold_blocks as u64)
+    fnPutU64(out, 184, fc.tco as u64)
+    fnPutU64(out, 192, fc.vectors as u64)
+    fnPutU64(out, 200, stackFrame[f] as u64)
+    fnPutU64(out, 208, ownFrame[f] as u64)
+    fnPutU64(out, 216, savedMask[f] as u64)
+    fnPutU64(out, 224, (checkTally.index - from.checks.index) as u64)
+    fnPutU64(out, 232, (checkTally.division - from.checks.division) as u64)
+    fnPutU64(out, 240, (checkTally.indexKept - from.checks.indexKept) as u64)
+    fnPutU64(out, 248, (checkTally.divisionKept - from.checks.divisionKept) as u64)
+    fnPutU64(out, 256, (checkTally.loops - from.checks.loops) as u64)
+    fnPutU32(out, 264, mirSpillCount as u32)
+    fnPutU32(out, 268, mirDivMagic as u32)
+    fnPutU32(out, 272, mirColdCount as u32)
+    fnPutU32(out, 276, mirTailCallCount as u32)
+    fnPutU64(out, 280, (at - FnBlobHdrLen) as u64)
+    fnPutU64(out, 288, fnBlobChecksum(out[0..at]))
+    return at
+}
+
+// Strictly validate KDFN1 header, key, bounds, flags, placeholders, non-overlap, and checksum.
+func fnBlobValidate(blob: []u8, expectedKey: []u8) -> bool {
+    if blob.len < FnBlobHdrLen + RightWords * 8 || !fnHasMagicKdfn(blob) {
+        return false
+    }
+    if expectedKey.len >= FnKeyLen && !fnKeysEqual(blob[8..40], expectedKey) {
+        return false
+    }
+    let codeLen = fnGetU32(blob, 40) as usize
+    let nLinks = fnGetU32(blob, 44) as usize
+    let nTexts = fnGetU32(blob, 48) as usize
+    let nVals = fnGetU32(blob, 52) as usize
+    let nPcRels = fnGetU32(blob, 56) as usize
+    let nChecks = fnGetU32(blob, 60) as usize
+    let nEdges = fnGetU32(blob, 64) as usize
+    let flags = fnGetU32(blob, 68)
+    let payloadLen = fnGetU64(blob, 280)
+    if (flags & FnFlagMirDone) == 0u32 || (flags & ~(FnFlagMirDone | FnFlagArm64)) != 0u32 {
+        return false
+    }
+    if ((flags & FnFlagArm64) != 0u32) != arm64 {
+        return false
+    }
+    if codeLen == 0 || codeLen > (FnMaxCodeLen as usize) || nLinks > FnMaxLinks || nTexts > FnMaxTextRefs || nVals > FnMaxValueRefs || nPcRels > FnMaxPcRels || nChecks > FnMaxChecks || nEdges > FnMaxEdges {
+        return false
+    }
+    if nLinks + nTexts + nVals + nPcRels + nChecks > FnMaxRelocsTotal {
+        return false
+    }
+    if payloadLen != ((blob.len - FnBlobHdrLen) as u64) {
+        return false
+    }
+    let wantSum = fnGetU64(blob, 288)
+    if fnBlobChecksum(blob) != wantSum {
+        return false
+    }
+    let codeOff = FnBlobHdrLen + RightWords * 8
+    if codeLen > blob.len - codeOff {
+        return false
+    }
+    var at = codeOff + codeLen
+    var nRelocs: usize
+    for _ in 0..nLinks {
+        if 6 > blob.len - at {
+            return false
+        }
+        let rel = fnGetU32(blob, at) as usize
+        let nlen = fnGetU16(blob, at + 4) as usize
+        if rel + 4 > codeLen || nlen == 0 || 6 + nlen > blob.len - at {
+            return false
+        }
+        if !arm64 && fnGetU32(blob, codeOff + rel) != 0u32 {
+            return false
+        }
+        fnRelocStart[nRelocs] = rel as u32
+        fnRelocEnd[nRelocs] = (rel + 4) as u32
+        nRelocs += 1
+        at += 6 + nlen
+    }
+    for _ in 0..nTexts {
+        if 13 > blob.len - at {
+            return false
+        }
+        let rel = fnGetU32(blob, at) as usize
+        let rkind = blob[at + 8]
+        let llen = fnGetU32(blob, at + 9) as usize
+        if rel + 4 > codeLen || rkind > FnRefArm64Text || 13 + llen > blob.len - at {
+            return false
+        }
+        fnRelocStart[nRelocs] = rel as u32
+        fnRelocEnd[nRelocs] = (rel + 4) as u32
+        nRelocs += 1
+        at += 13 + llen
+    }
+    for _ in 0..nVals {
+        if 7 > blob.len - at {
+            return false
+        }
+        let rel = fnGetU32(blob, at) as usize
+        let vkind = blob[at + 4]
+        let nlen = fnGetU16(blob, at + 5) as usize
+        var width: usize = 4
+        if arm64 {
+            width = 8
+        }
+        if rel + width > codeLen || vkind > FnValArm64Adrp || nlen == 0 || 7 + nlen > blob.len - at {
+            return false
+        }
+        fnRelocStart[nRelocs] = rel as u32
+        fnRelocEnd[nRelocs] = (rel + width) as u32
+        nRelocs += 1
+        at += 7 + nlen
+    }
+    for _ in 0..nPcRels {
+        if 6 > blob.len - at {
+            return false
+        }
+        let rel = fnGetU32(blob, at) as usize
+        let target = blob[at + 4]
+        let ikind = blob[at + 5]
+        if rel + 4 > codeLen || target > FnRelOverflowPC || ikind > FnInstArm64Branch {
+            return false
+        }
+        fnRelocStart[nRelocs] = rel as u32
+        fnRelocEnd[nRelocs] = (rel + 4) as u32
+        nRelocs += 1
+        at += 6
+    }
+    for _ in 0..nChecks {
+        if 10 > blob.len - at {
+            return false
+        }
+        let rel = fnGetU32(blob, at) as usize
+        let kind = blob[at + 4] as usize
+        let owner = blob[at + 5]
+        if rel + 4 > codeLen || kind > PanicFault || (owner != FnTokOwnBody && owner != FnTokNone) {
+            return false
+        }
+        if !arm64 && fnGetU32(blob, codeOff + rel) != 0u32 {
+            return false
+        }
+        fnRelocStart[nRelocs] = rel as u32
+        fnRelocEnd[nRelocs] = (rel + 4) as u32
+        nRelocs += 1
+        at += 10
+    }
+    if !fnRelocsDisjoint(nRelocs) {
+        return false
+    }
+    for _ in 0..nEdges {
+        if 2 > blob.len - at {
+            return false
+        }
+        let efLen = fnGetU16(blob, at) as usize
+        if efLen == 0 || 2 + efLen + 2 > blob.len - at {
+            return false
+        }
+        at += 2 + efLen
+        let etLen = fnGetU16(blob, at) as usize
+        if etLen == 0 || 2 + etLen > blob.len - at {
+            return false
+        }
+        at += 2 + etLen
+    }
+    return at == blob.len
+}
+
+// Apply a validated KDFN1 blob for function f at current pc.
+// True zero-partial-mutation: preflight resolves only already-instantiated
+// functions (never calls instance()), checks all capacities including texts[],
+// and validates fault tokens & jump encoding before touching any compiler state.
+func fnBlobApply(f: usize, blob: []u8) -> bool {
+    if !fnBlobValidate(blob, fnCacheCurKey[..]) {
+        return false
+    }
+    let codeLen = fnGetU32(blob, 40) as usize
+    let nLinks = fnGetU32(blob, 44) as usize
+    let nTexts = fnGetU32(blob, 48) as usize
+    let nVals = fnGetU32(blob, 52) as usize
+    let nPcRels = fnGetU32(blob, 56) as usize
+    let nChecks = fnGetU32(blob, 60) as usize
+    let nEdges = fnGetU32(blob, 64) as usize
+    // Check ALL global table capacities upfront so commit cannot trap/fail.
+    if pc > image.len || codeLen > image.len - pc {
+        return false
+    }
+    if nLinks > linkAt.len - links || nTexts > referenced.len - references || nVals > valueAt.len - valueCount {
+        return false
+    }
+    if nTexts >= texts.len - textCount {
+        return false
+    }
+    if nChecks > checks.len || nEdges >= edges.len - edgeCount {
+        return false
+    }
+    let rightsOff = FnBlobHdrLen
+    // Guard rights stability if any non-zero needed[] bit is present.
+    if rightCount != fnCacheBaseRightCount {
+        for i in 0..RightWords {
+            if fnGetU64(blob, rightsOff + i * 8) != 0u64 {
+                return false
+            }
+        }
+    }
+    let ownBody = decls[funcs[f].decl].body
+    if ownBody == 0 || tokens[ownBody].mate < ownBody {
+        return false
+    }
+    let ownMate = tokens[ownBody].mate
+    let ownSpan = ownMate - ownBody
+    let codeOff = rightsOff + RightWords * 8
+    var at = codeOff + codeLen
+    // Single pure lookup-only preflight phase (zero mutations).
+    for i in 0..nLinks {
+        fnApplyLinkOff[i] = fnGetU32(blob, at)
+        let nlen = fnGetU16(blob, at + 4) as usize
+        let callee = fnCacheLookupFunc(blob[at + 6..at + 6 + nlen])
+        if callee == 0 {
+            return false
+        }
+        fnApplyLinkFn[i] = callee
+        at += 6 + nlen
+    }
+    for i in 0..nTexts {
+        fnApplyTextOff[i] = fnGetU32(blob, at)
+        fnApplyTextDisp[i] = fnGetU32(blob, at + 4)
+        fnApplyTextKind[i] = blob[at + 8]
+        if arm64 || fnApplyTextKind[i] != FnRefAmd64Abs {
+            return false
+        }
+        let llen = fnGetU32(blob, at + 9) as usize
+        fnApplyTextLitOff[i] = (at + 13) as u32
+        fnApplyTextLitLen[i] = llen as u32
+        at += 13 + llen
+    }
+    for i in 0..nVals {
+        fnApplyValOff[i] = fnGetU32(blob, at)
+        fnApplyValKind[i] = blob[at + 4]
+        if arm64 || windows || fnApplyValKind[i] != FnValAmd64Abs {
+            return false
+        }
+        let nlen = fnGetU16(blob, at + 5) as usize
+        let target = fnCacheLookupFunc(blob[at + 7..at + 7 + nlen])
+        if target == 0 {
+            return false
+        }
+        fnApplyValFn[i] = target
+        at += 7 + nlen
+    }
+    let basePC = pc
+    for i in 0..nPcRels {
+        let rel = fnGetU32(blob, at)
+        let targetKind = blob[at + 4]
+        let instKind = blob[at + 5]
+        if arm64 || instKind != FnInstAmd64Rel32 {
+            return false
+        }
+        var dest = trapPC
+        if targetKind == FnRelOverflowAt {
+            if overflowAt == 0 {
+                return false
+            }
+            dest = overflowAt
+        } else if targetKind == FnRelOverflowPC {
+            if overflowPC == 0 {
+                return false
+            }
+            dest = overflowPC
+        }
+        // If an unconditional near jmp (0xe9) would now fit in a 2-byte short jmp (0xeb),
+        // fall back to fresh compile so output stays bit-for-bit identical.
+        if (rel as usize) >= 1 && blob[codeOff + (rel as usize) - 1] == 0xe9u8 {
+            let instPC = basePC + (rel as usize) - 1
+            if dest <= instPC && instPC - dest <= 126 {
+                return false
+            }
+        }
+        fnApplyPcRelOff[i] = rel
+        fnApplyPcRelTarget[i] = targetKind
+        fnApplyPcRelInst[i] = instKind
+        at += 6
+    }
+    for i in 0..nChecks {
+        fnApplyCheckFrom[i] = fnGetU32(blob, at)
+        let ckind = blob[at + 4]
+        let owner = blob[at + 5]
+        let relTok = fnGetU32(blob, at + 6) as usize
+        fnApplyCheckKind[i] = ckind
+        if owner == FnTokNone {
+            if (ckind as usize) >= AssertFault && (ckind as usize) != StackFault && (ckind as usize) != ErrorFault {
+                return false
+            }
+            fnApplyCheckTok[i] = 0
+        } else if relTok <= ownSpan {
+            let tok = ownBody + relTok
+            if !fnCheckFaultTokenValid(tok, ckind as usize, ownBody, ownMate) {
+                return false
+            }
+            fnApplyCheckTok[i] = tok
+        } else {
+            return false
+        }
+        at += 10
+    }
+    for i in 0..nEdges {
+        let efLen = fnGetU16(blob, at) as usize
+        let ef = fnCacheLookupFunc(blob[at + 2..at + 2 + efLen])
+        at += 2 + efLen
+        let etLen = fnGetU16(blob, at) as usize
+        let et = fnCacheLookupFunc(blob[at + 2..at + 2 + etLen])
+        at += 2 + etLen
+        if ef == 0 || et == 0 {
+            return false
+        }
+        fnApplyEdgeFrom[i] = ef
+        fnApplyEdgeTo[i] = et
+    }
+    // Commit phase (infallible after preflight).
+    for i in 0..codeLen {
+        image[basePC + i] = blob[codeOff + i]
+    }
+    pc = basePC + codeLen
+    funcs[f].offset = basePC
+    // Patch PC-relative jumps (trapPC, overflowAt, overflowPC)
+    for i in 0..nPcRels {
+        let fixAt = basePC + (fnApplyPcRelOff[i] as usize)
+        var dest = trapPC
+        if fnApplyPcRelTarget[i] == FnRelOverflowAt {
+            dest = overflowAt
+        } else if fnApplyPcRelTarget[i] == FnRelOverflowPC {
+            dest = overflowPC
+        }
+        patch(fixAt, dest - fixAt - 4, 4)
+    }
+    // Call links
+    stackStart[f] = links
+    for i in 0..nLinks {
+        let callee = fnApplyLinkFn[i]
+        called[callee] = true
+        linkAt[links] = basePC + (fnApplyLinkOff[i] as usize)
+        linkTo[links] = callee
+        links += 1
+    }
+    stackEnd[f] = links
+    // Text/rodata refs (intern restores exact referenced[] order for writeTexts)
+    for i in 0..nTexts {
+        let lo = fnApplyTextLitOff[i] as usize
+        let llen = fnApplyTextLitLen[i] as usize
+        let tid = intern(blob[lo..lo + llen])
+        referenced[references] = Reference.{ from: basePC + (fnApplyTextOff[i] as usize), text: tid, disp: fnApplyTextDisp[i] as usize }
+        references += 1
+    }
+    // Value/func-addr refs
+    for i in 0..nVals {
+        let target = fnApplyValFn[i]
+        called[target] = true
+        valueAt[valueCount] = basePC + (fnApplyValOff[i] as usize)
+        valueTo[valueCount] = target
+        valueCount += 1
+    }
+    // Call-graph edges
+    for i in 0..nEdges {
+        edgeCount += 1
+        edges[edgeCount].from = fnApplyEdgeFrom[i]
+        edges[edgeCount].to = fnApplyEdgeTo[i]
+    }
+    // Rights words
+    for i in 0..RightWords {
+        needed[f * RightWords + i] = fnGetU64(blob, rightsOff + i * 8) as usize
+    }
+    // Facts & frame metadata
+    facts[f] = Fact.{ code: fnGetU64(blob, 72) as usize, bounds: fnGetU64(blob, 80) as usize, divisions: fnGetU64(blob, 88) as usize, asserts: fnGetU64(blob, 96) as usize, numbers: fnGetU64(blob, 104) as usize, loops: fnGetU64(blob, 112) as usize, callees: fnGetU64(blob, 120) as usize, stack: fnGetU64(blob, 128) as usize, reach: fnGetU64(blob, 136) as usize, given: fnGetU64(blob, 144) as usize, values: fnGetU64(blob, 152) as usize, open: false, mir: true, spills: fnGetU64(blob, 160) as usize, div_magic: fnGetU64(blob, 168) as usize, cold_blocks: fnGetU64(blob, 176) as usize, tco: fnGetU64(blob, 184) as usize, vectors: fnGetU64(blob, 192) as usize }
+    ownReach[f] = facts[f].reach
+    indirectCall[f] = false
+    valued[f] = false
+    stackFrame[f] = fnGetU64(blob, 200) as usize
+    ownFrame[f] = fnGetU64(blob, 208) as usize
+    savedMask[f] = fnGetU64(blob, 216) as usize
+    checkTally.index += fnGetU64(blob, 224) as usize
+    checkTally.division += fnGetU64(blob, 232) as usize
+    checkTally.indexKept += fnGetU64(blob, 240) as usize
+    checkTally.divisionKept += fnGetU64(blob, 248) as usize
+    checkTally.loops += fnGetU64(blob, 256) as usize
+    mirSpillCount = fnGetU32(blob, 264) as usize
+    mirDivMagic = fnGetU32(blob, 268) as usize
+    mirColdCount = fnGetU32(blob, 272) as usize
+    mirTailCallCount = fnGetU32(blob, 276) as usize
+    mirDone[f] = true
+    mirWhy[f] = ""
+    mirFallback[f] = ""
+    ctAuditMachine(f)
+    // Replay fault checks & stubs so recentToken/recentStub/reporters/stubBytes match exactly
+    checked = nChecks
+    for i in 0..nChecks {
+        checks[i] = Check.{ from: basePC + (fnApplyCheckFrom[i] as usize), token: fnApplyCheckTok[i], kind: fnApplyCheckKind[i] as usize, scope: 0 }
+    }
+    stubBytes = 0
+    stubFn = f
+    faults()
+    facts[f].code += stubBytes
+    sumEnd = 0
+    pend.kind = Settled
+    place = false
+    labelPC = 0
+    leavePC = 0
+    currentFn = 0
+    return true
+}
+
+// --- Hash table helpers for .kfc index (load-factor capped at 0.5) ---
+func fnCacheResetTables() {
+    fnCacheReadCount = 0
+    fnCacheReadIndexFull = false
+    fnCacheNewIndexCount = 0
+    fnCacheNewIndexFull = false
+    for i in 0..FnCacheTableSlots {
+        fnCacheSlotHash[i] = 0u64
+        fnCacheSlotOff[i] = 0u32
+        fnCacheSlotLen[i] = 0u32
+    }
+    for i in 0..FnCacheNewTableSlots {
+        fnCacheNewSlotHash[i] = 0u64
+        fnCacheNewSlotOff[i] = 0u32
+        fnCacheNewSlotLen[i] = 0u32
+    }
+}
+
+func fnCacheIndexRead(off: u32, length: u32) -> bool {
+    let start = off as usize
+    let end = start + (length as usize)
+    if end > fnCacheReadLen || (length as usize) < FnBlobHdrLen {
+        return false
+    }
+    let h = fnHashKey64(fnCacheReadBuf[start + 8..start + 40])
+    var slot = (h as usize) & FnCacheTableMask
+    for _ in 0..FnCacheTableSlots {
+        if fnCacheSlotLen[slot] == 0u32 {
+            if fnCacheReadCount >= FnCacheTableMaxLoad {
+                fnCacheReadIndexFull = true
+                return false
+            }
+            fnCacheSlotHash[slot] = h
+            fnCacheSlotOff[slot] = off
+            fnCacheSlotLen[slot] = length
+            fnCacheReadCount += 1
+            return true
+        }
+        let existing = fnCacheSlotOff[slot] as usize
+        if fnCacheSlotHash[slot] == h && fnKeysEqual(fnCacheReadBuf[existing + 8..existing + 40], fnCacheReadBuf[start + 8..start + 40]) {
+            fnCacheSlotOff[slot] = off
+            fnCacheSlotLen[slot] = length
+            return true
+        }
+        slot = (slot + 1) & FnCacheTableMask
+    }
+    fnCacheReadIndexFull = true
+    return false
+}
+
+func fnCacheIndexNew(off: u32, length: u32) -> bool {
+    let start = off as usize
+    let h = fnHashKey64(fnCacheNewBuf[start + 8..start + 40])
+    var slot = (h as usize) & FnCacheNewTableMask
+    for _ in 0..FnCacheNewTableSlots {
+        if fnCacheNewSlotLen[slot] == 0u32 {
+            if fnCacheNewIndexCount >= FnCacheNewTableMaxLoad {
+                fnCacheNewIndexFull = true
+                return false
+            }
+            fnCacheNewSlotHash[slot] = h
+            fnCacheNewSlotOff[slot] = off
+            fnCacheNewSlotLen[slot] = length
+            fnCacheNewIndexCount += 1
+            return true
+        }
+        let existing = fnCacheNewSlotOff[slot] as usize
+        if fnCacheNewSlotHash[slot] == h && fnKeysEqual(fnCacheNewBuf[existing + 8..existing + 40], fnCacheNewBuf[start + 8..start + 40]) {
+            fnCacheNewSlotOff[slot] = off
+            fnCacheNewSlotLen[slot] = length
+            return true
+        }
+        slot = (slot + 1) & FnCacheNewTableMask
+    }
+    fnCacheNewIndexFull = true
+    return false
+}
+
+func fnCacheFindRead(key: []u8) -> usize {
+    let h = fnHashKey64(key)
+    var slot = (h as usize) & FnCacheTableMask
+    for _ in 0..FnCacheTableSlots {
+        let l = fnCacheSlotLen[slot]
+        if l == 0u32 {
+            return FnCacheMaxBytes
+        }
+        if fnCacheSlotHash[slot] == h {
+            let off = fnCacheSlotOff[slot] as usize
+            if fnKeysEqual(fnCacheReadBuf[off + 8..off + 40], key) {
+                return slot
+            }
+        }
+        slot = (slot + 1) & FnCacheTableMask
+    }
+    return FnCacheMaxBytes
+}
+
+func fnCacheFindNew(key: []u8) -> usize {
+    let h = fnHashKey64(key)
+    var slot = (h as usize) & FnCacheNewTableMask
+    for _ in 0..FnCacheNewTableSlots {
+        let l = fnCacheNewSlotLen[slot]
+        if l == 0u32 {
+            return FnCacheNewMaxBytes
+        }
+        if fnCacheNewSlotHash[slot] == h {
+            let off = fnCacheNewSlotOff[slot] as usize
+            if fnKeysEqual(fnCacheNewBuf[off + 8..off + 40], key) {
+                return slot
+            }
+        }
+        slot = (slot + 1) & FnCacheNewTableMask
+    }
+    return FnCacheNewMaxBytes
+}
+
+// --- Project cache path & I/O ---
+func fnCacheBuildProjectPath() -> bool {
+    let dir = cacheDirBuf[0..cacheDirLen].as_str()
+    var n = cacheAppend(fnCacheDirBuf[..], 0, dir)
+    n = cacheAppend(fnCacheDirBuf[..], n, "/fn-v1")
+    if n + CacheKeyHexLen + 16 >= CachePathLimit {
+        return false
+    }
+    fnCacheDirLen = n
+    kudac.pkg_sha256_init()
+    cachePutStr(FnCacheProjectDomain)
+    cachePutBytes(cacheSelfShaHex[..])
+    cachePutStr(platformName())
+    cachePutBool(useManifest)
+    cachePutStr(baseDir)
+    cachePutU64(unitCount as u64)
+    for u in 1..unitCount + 1 {
+        if !trusted[u] {
+            cachePutStr(unitName[u])
+        }
+    }
+    if !kudac.pkg_sha256_final() {
+        return false
+    }
+    cacheFormatSha(fnCacheProjHex[..])
+    var p = cacheAppend(fnCachePathBuf[..], 0, fnCacheDirBuf[0..fnCacheDirLen].as_str())
+    p = cacheAppend(fnCachePathBuf[..], p, "/")
+    p = cacheAppend(fnCachePathBuf[..], p, fnCacheProjHex[0..CacheKeyHexLen].as_str())
+    p = cacheAppend(fnCachePathBuf[..], p, ".kfc")
+    if p >= CachePathLimit {
+        return false
+    }
+    fnCachePathLen = p
+    return true
+}
+
+// Load the single indexed .kfc file in one open_ro + bulk read before compile().
+func fnCacheLoadProject() uses /fs:ro, /clock:ro {
+    fnCacheLoaded = false
+    fnCacheActive = false
+    fnCacheCorruptReset = false
+    fnCacheReadLen = 0
+    fnCacheNewLen = 0
+    fnCacheNewCount = 0u32
+    fnCacheHits = 0
+    fnCacheMisses = 0
+    fnCacheLoadNs = 0u64
+    if !fnCacheModeAllowed() {
+        return
+    }
+    if !fnCacheBuildProjectPath() {
+        return
+    }
+    fnCacheResetTables()
+    fnCacheLoaded = true
+    let t0 = clock.mono_ns()
+    let path = fnCachePathBuf[0..fnCachePathLen].as_str()
+    let opened = fs.open_ro(path)
+    if opened.err != 0 {
+        fnCacheLoadNs = clock.mono_ns() - t0
+        return
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    let szRes = fs.fsize(fd)
+    if szRes.err != 0 || szRes.val < (FnFileHdrLen as u64) || szRes.val > (FnCacheMaxBytes as u64) {
+        fnCacheCorruptReset = true
+        fnCacheLoadNs = clock.mono_ns() - t0
+        return
+    }
+    let total = szRes.val as usize
+    var off: usize
+    while off < total {
+        let r = fs.pread(fd, off as u64, fnCacheReadBuf[off..total])
+        if r.err != 0 || r.val == 0 {
+            fnCacheCorruptReset = true
+            fnCacheLoadNs = clock.mono_ns() - t0
+            return
+        }
+        off += r.val
+    }
+    if !fnHasMagicKdfc(fnCacheReadBuf[0..FnFileHdrLen]) {
+        fnCacheCorruptReset = true
+        fnCacheLoadNs = clock.mono_ns() - t0
+        return
+    }
+    let ver = fnGetU32(fnCacheReadBuf[..], 8)
+    let entryCount = fnGetU32(fnCacheReadBuf[..], 12)
+    let hdrTotal = fnGetU64(fnCacheReadBuf[..], 16)
+    let hdrSum = fnGetU64(fnCacheReadBuf[..], 24)
+    if ver != FnFileVersion || hdrTotal != (total as u64) || fnFnv64(fnCacheReadBuf[FnFileHdrLen..total]) != hdrSum {
+        fnCacheCorruptReset = true
+        fnCacheLoadNs = clock.mono_ns() - t0
+        return
+    }
+    fnCacheReadLen = total
+    var posAt = FnFileHdrLen
+    var ok = true
+    for _ in 0..(entryCount as usize) {
+        if 4 > total - posAt {
+            ok = false
+            break
+        }
+        let elen = fnGetU32(fnCacheReadBuf[..], posAt) as usize
+        posAt += 4
+        if elen < FnBlobHdrLen || elen > FnBlobMaxBytes || elen > total - posAt || !fnHasMagicKdfn(fnCacheReadBuf[posAt..posAt + elen]) {
+            ok = false
+            break
+        }
+        if !fnCacheIndexRead(posAt as u32, elen as u32) {
+            ok = false
+            break
+        }
+        posAt += elen
+    }
+    if !ok || posAt != total {
+        fnCacheResetTables()
+        fnCacheReadLen = 0
+        fnCacheCorruptReset = true
+        fnCacheLoadNs = clock.mono_ns() - t0
+        return
+    }
+    fnCacheLoadNs = clock.mono_ns() - t0
+}
+
+// Pure in-memory initialization called from emitFunctions() before emitCalled(1).
+func fnCacheBegin() {
+    fnCacheActive = false
+    fnBlobCapturing = false
+    fnBlobDirty = false
+    fnCacheCurKeyValid = false
+    fnCacheTrackCalled = false
+    fnNameIndexed = 0
+    if !fnCacheLoaded || !mirOn || !fnCacheModeAllowed() {
+        return
+    }
+    for i in 0..FnNameSlots {
+        fnNameHead[i] = 0u32
+    }
+    fnCacheSyncFuncIndex()
+    fnCacheBuildInlineIndex()
+    fnCacheBaseRightCount = rightCount
+    if !fnCacheComputeLayoutHash() {
+        return
+    }
+    fnCacheActive = true
+}
+
+// Try to satisfy function f from the loaded .kfc cache.
+// On MISS, records the computed key and arms called[] transition tracking.
+func fnCacheTryApply(f: usize) -> bool {
+    fnCacheCurKeyValid = false
+    fnBlobCapturing = false
+    fnBlobDirty = false
+    fnCacheTrackCalled = false
+    fnCacheCalledCount = 0
+    fnCacheCalledOverflow = false
+    fnCacheSavedNfunc = nfunc
+    fnCacheSavedClosures = closureCount
+    fnCacheSavedBss = bss
+    fnCacheSavedScopedCalls = scopedCallCount
+    fnCacheSavedRights = rightCount
+    if !fnCacheActive || !mirOn || ctNoExpand {
+        return false
+    }
+    if !fnCacheComputeFuncKey(f, fnCacheCurKey[..]) {
+        return false
+    }
+    fnCacheCurKeyValid = true
+    let slot = fnCacheFindRead(fnCacheCurKey[..])
+    if slot < FnCacheTableSlots {
+        let off = fnCacheSlotOff[slot] as usize
+        let length = fnCacheSlotLen[slot] as usize
+        if fnBlobApply(f, fnCacheReadBuf[off..off + length]) {
+            fnCacheHits += 1
+            fnCacheCurKeyValid = false
+            return true
+        }
+    }
+    fnCacheMisses += 1
+    fnCacheTrackCalled = true
+    return false
+}
+
+// Capture hooks around mirEmit(f) (pure in-memory).
+func fnCacheStartCapture(f: usize, from: Mark) {
+    fnBlobCapturing = false
+    fnBlobDirty = false
+    fnBlobPcRelCount = 0
+    fnBlobFromPC = from.pc
+    fnBlobCurFn = f
+    if !fnCacheActive || !fnCacheCurKeyValid || ctNoExpand || f == 0 {
+        return
+    }
+    fnBlobCapturing = true
+}
+
+func fnCacheMarkDirty() {
+    if fnBlobCapturing {
+        fnBlobDirty = true
+    }
+}
+
+func fnCacheNotePcRel(at: usize, dest: usize, instKind: u8) {
+    if !fnBlobCapturing || fnBlobDirty || at < fnBlobFromPC {
+        return
+    }
+    var target: u8
+    if dest == trapPC {
+        target = FnRelTrap
+    } else if overflowAt != 0 && dest == overflowAt {
+        target = FnRelOverflowAt
+    } else if overflowPC != 0 && dest == overflowPC {
+        target = FnRelOverflowPC
+    } else {
+        fnBlobDirty = true
+        return
+    }
+    if fnBlobPcRelCount >= FnMaxPcRels {
+        fnBlobDirty = true
+        return
+    }
+    fnBlobPcRelOff[fnBlobPcRelCount] = (at - fnBlobFromPC) as u32
+    fnBlobPcRelTarget[fnBlobPcRelCount] = target
+    fnBlobPcRelInst[fnBlobPcRelCount] = instKind
+    fnBlobPcRelCount += 1
+}
+
+// Called right after noteFunction(f, ...) and right before faults() in mirFunction().
+func fnCacheCaptureBeforeFaults(f: usize, from: Mark) {
+    let wasCapturing = fnBlobCapturing
+    fnBlobCapturing = false
+    fnCacheTrackCalled = false
+    if !fnCacheActive || !wasCapturing || !fnCacheCurKeyValid || fnBlobDirty || f != fnBlobCurFn {
+        return
+    }
+    fnCacheCurKeyValid = false
+    if fnCacheNewIndexFull {
+        return
+    }
+    // Reject any function that mutated non-relocatable global side tables,
+    // rights allocation, scoped capability checks, or reachability via dead calls.
+    if bss != from.bss || bss != fnCacheSavedBss || assetsLink != from.assets || siteCount != from.sites || places != from.places || branchCount != from.branches || notes != from.notes || conversionCount != from.conversions || throughCount != from.throughs || nfunc != fnCacheSavedNfunc || closureCount != fnCacheSavedClosures || scopedCallCount != fnCacheSavedScopedCalls || rightCount != fnCacheSavedRights {
+        return
+    }
+    if rightCount != fnCacheBaseRightCount {
+        for i in 0..RightWords {
+            if needed[f * RightWords + i] != 0 {
+                return
+            }
+        }
+    }
+    if probed || valued[f] || indirectCall[f] || closureOf[f] != 0 || dynamicStack[f] != 0 || parentFrame {
+        return
+    }
+    if !fnCacheCalledAllPresent(from.links, from.values) {
+        return
+    }
+    let blen = fnBlobCapture(f, from, fnCacheCurKey[..], fnCacheTmpBlob[..])
+    if blen == 0 || blen > FnBlobMaxBytes || 4 + blen > fnCacheNewBuf.len - fnCacheNewLen {
+        return
+    }
+    let off = fnCacheNewLen
+    fnPutU32(fnCacheNewBuf[..], off, blen as u32)
+    for i in 0..blen {
+        fnCacheNewBuf[off + 4 + i] = fnCacheTmpBlob[i]
+    }
+    if !fnCacheIndexNew((off + 4) as u32, blen as u32) {
+        return
+    }
+    fnCacheNewLen += 4 + blen
+    fnCacheNewCount += 1u32
+}
+
+// Compute exact deduplicated byte size (old unique non-overridden + new unique).
+func fnCacheUniqueNewBytes() -> usize {
+    var total: usize
+    for i in 0..FnCacheNewTableSlots {
+        let l = fnCacheNewSlotLen[i]
+        if l != 0u32 {
+            total += 4 + (l as usize)
+        }
+    }
+    return total
+}
+
+func fnCacheKeptOldBytes() -> usize {
+    if fnCacheCorruptReset || fnCacheReadLen <= FnFileHdrLen {
+        return 0
+    }
+    var total: usize
+    for i in 0..FnCacheTableSlots {
+        let l = fnCacheSlotLen[i]
+        if l == 0u32 {
+            continue
+        }
+        let off = fnCacheSlotOff[i] as usize
+        if fnCacheFindNew(fnCacheReadBuf[off + 8..off + 40]) >= FnCacheNewTableSlots {
+            total += 4 + (l as usize)
+        }
+    }
+    return total
+}
+
+// Atomically write the deduplicated .kfc project file if any new blobs were captured.
+func fnCacheFinish() uses /fs:rw, /clock:ro {
+    if !fnCacheLoaded || fnCachePathLen == 0 || fnCacheDirLen == 0 {
+        return
+    }
+    if fnCacheNewCount == 0u32 && !fnCacheCorruptReset {
+        return
+    }
+    let dir = fnCacheDirBuf[0..fnCacheDirLen].as_str()
+    if fs.mkdir_all(dir).err != 0 {
+        return
+    }
+    var pidBuf: [24]u8
+    var nsBuf: [24]u8
+    var tn = cacheAppend(fnCacheTmpBuf[..], 0, dir)
+    tn = cacheAppend(fnCacheTmpBuf[..], tn, "/.tmp-")
+    tn = cacheAppend(fnCacheTmpBuf[..], tn, diffU64Text(os.pid() as u64, pidBuf[..]))
+    tn = cacheAppend(fnCacheTmpBuf[..], tn, "-")
+    tn = cacheAppend(fnCacheTmpBuf[..], tn, diffU64Text(clock.mono_ns(), nsBuf[..]))
+    tn = cacheAppend(fnCacheTmpBuf[..], tn, "-")
+    tn = cacheAppend(fnCacheTmpBuf[..], tn, fnCacheProjHex[0..CacheKeyHexLen].as_str())
+    tn = cacheAppend(fnCacheTmpBuf[..], tn, ".kfc")
+    if tn >= CachePathLimit {
+        return
+    }
+    let tmpPath = fnCacheTmpBuf[0..tn].as_str()
+    let opened = fs.open_excl(tmpPath, PaperMode)
+    if opened.err != 0 {
+        return
+    }
+    let fd = opened.val
+    var writePos = FnFileHdrLen as u64
+    var entryCount: u32
+    var checksum = FnFnvOffset
+    var ok = true
+    let uniqueNewBytes = fnCacheUniqueNewBytes()
+    let keptOldBytes = fnCacheKeptOldBytes()
+    let keepOld = !fnCacheCorruptReset && keptOldBytes > 0 && FnFileHdrLen + keptOldBytes + uniqueNewBytes <= FnCacheMaxBytes
+    // Write deduplicated old entries (latest indexed slot per key, skipped if overridden by new).
+    if keepOld {
+        for i in 0..FnCacheTableSlots {
+            let l = fnCacheSlotLen[i]
+            if l == 0u32 {
+                continue
+            }
+            let off = fnCacheSlotOff[i] as usize
+            if off < 4 || off + (l as usize) > fnCacheReadLen {
+                continue
+            }
+            if fnCacheFindNew(fnCacheReadBuf[off + 8..off + 40]) < FnCacheNewTableSlots {
+                continue
+            }
+            let slice = fnCacheReadBuf[off - 4..off + (l as usize)]
+            let wr = fs.pwrite(fd, writePos, slice)
+            if wr.err != 0 || wr.val != slice.len {
+                ok = false
+                break
+            }
+            checksum = fnFnv64Update(checksum, slice)
+            writePos += slice.len as u64
+            entryCount += 1u32
+        }
+    }
+    // Write each newly captured unique key exactly once.
+    if ok {
+        for i in 0..FnCacheNewTableSlots {
+            let l = fnCacheNewSlotLen[i]
+            if l == 0u32 {
+                continue
+            }
+            let off = fnCacheNewSlotOff[i] as usize
+            if off < 4 || off + (l as usize) > fnCacheNewLen {
+                continue
+            }
+            let slice = fnCacheNewBuf[off - 4..off + (l as usize)]
+            let wr = fs.pwrite(fd, writePos, slice)
+            if wr.err != 0 || wr.val != slice.len {
+                ok = false
+                break
+            }
+            checksum = fnFnv64Update(checksum, slice)
+            writePos += slice.len as u64
+            entryCount += 1u32
+        }
+    }
+    var hdr: [FnFileHdrLen]u8
+    fnWriteMagicKdfc(hdr[..])
+    fnPutU32(hdr[..], 8, FnFileVersion)
+    fnPutU32(hdr[..], 12, entryCount)
+    fnPutU64(hdr[..], 16, writePos)
+    fnPutU64(hdr[..], 24, checksum)
+    if ok {
+        let wh = fs.pwrite(fd, 0u64, hdr[..])
+        if wh.err != 0 || wh.val != FnFileHdrLen {
+            ok = false
+        }
+    }
+    fs.close(fd)
+    if !ok {
+        fs.unlink(tmpPath)
+        return
+    }
+    let dstPath = fnCachePathBuf[0..fnCachePathLen].as_str()
+    if fs.rename(tmpPath, dstPath).err != 0 {
+        fs.unlink(tmpPath)
+    }
+}
+
+func fnCacheReport() uses /io/stderr:wo {
+    if !fnCacheLoaded {
+        return
+    }
+    eprintln("fn-cache: hits={} misses={} load={}ms", fnCacheHits, fnCacheMisses, fnCacheLoadNs / 1000000u64)
+}
