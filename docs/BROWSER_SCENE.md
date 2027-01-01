@@ -94,6 +94,23 @@ The coordinates and `feather` are in metres. Each minimum must be below its maxi
 
 With `std.scene3d`, set `config.caustics = true`, set `config.causticBounds` to the same box and supply the intensity in `frame[67]`. Leave the bounds out for an unbounded effect. The pattern uses the renderer’s traveling waves. It runs independently of any `std.water` simulation.
 
+## Inspect a model in Kuda Studio
+
+[Build the studio example](../examples/browser_model/main.kd) with the same [HTML page and server](#run-the-example). From the repository root, run
+
+```sh
+kuda build --target=browser examples/browser_model/main.kd app.mjs
+```
+
+The page starts with two material samples. Choose **Open GLB** or drop a [supported GLB](#open-a-binary-gltf-model) on the page. The file stays in your browser. To open a model from the same origin on startup, add `<meta name="kuda-model" content="./model.glb">` before the module script.
+
+1. Orbit the model, click to focus and adjust the lens. Rotate the lights to check highlights along the silhouette.
+2. Choose **Bake indirect light** to preview reflected light in the live view. Changing the lights clears the bake. Stills trace their own light paths.
+3. Choose **Render still**. Switch to **Normals** and choose **Split view** to compare the surface directions with the finished image. Drag the divider or focus it and use the arrow keys.
+4. **Save PNG** saves the selected [inspection view](#inspect-a-photo) or the beauty image. **Beauty EXR** always saves the filtered, linear RGB of the beauty image. The divider only changes what you see on screen.
+
+You can return to **Live** and adjust the next shot while keeping the previous still. The page holds one still at a time. Save it before completing a new render or opening another model.
+
 ## Open a binary glTF model
 
 Give `scene.addGLB` the bytes of a self-contained [glTF 2.0](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html) file. The example takes a file from a browser file picker. You can also pass a `Uint8Array` or the `ArrayBuffer` from your own request.
