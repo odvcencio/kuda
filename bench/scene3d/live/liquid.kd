@@ -1,0 +1,509 @@
+// Reduced free-surface solver for a moving cup. Distances in metres,
+// time in seconds, volumes in cubic metres. No readback or frame-rate
+// dependent timestep. Seeking back replays the same short stroke.
+pkg liquid
+
+import x.browser
+
+const (
+    Hz = 120
+    Cells = 32
+    Substeps = 5
+    RestRadius = 0.035334
+    Flare = 0.981909
+    Layers = 40
+    Rim = 0.076
+    Lip = 0.082
+    Gravity = 9.81
+    Start = 10
+    History = 64
+    // Capillary breakup of the last two millilitres. This changes only
+    // the surface representation. The delivery queue still owns the mass.
+    Breakup = 0.000002
+)
+
+func ramp(start: f64, end: f64, t: f64) -> f64 {
+    let m = browser.Global().Math
+    let a = m.min(1, m.max(0, (t - start) / (end - start)))
+    return a * a * (3 - 2 * a)
+}
+
+// One hand trajectory for both the arm and the moving vessel. Positive
+// offset is towards the bowl. Turn the handle through the fingers during
+// pronation, settle, then ease back out of the pour.
+func stroke(w: browser.Value, d: f64) {
+    let m = browser.Global().Math
+    let up = ramp(10.107, 11.13, d) * (1 - ramp(15.33, 16.21, d))
+    let carry = ramp(10.318, 11.481, d) * (1 - ramp(15.222, 16.127, d))
+    let aim = ramp(11.346, 12.27, d)
+    let twist = ramp(12.109, 14.573, d)
+    let recover = 1 - ramp(14.923, 15.708, d)
+    let steady = ramp(10.93, 11.46, d) * (1 - ramp(14.68, 15.353, d))
+    let lift = 0.219 * aim + 1.603 * twist + 0.028 * m.sin(6.78 * d) * twist
+    let check = 0.087 * ramp(14.56, 14.754, d) * (1 - ramp(14.779, 14.959, d))
+    let tilt = (lift + check) * recover
+    let reach = (0.039 + 0.038 * ramp(11.31, 12.46, d)) * recover
+    let arc = Lip * m.sin(tilt) + Rim * m.cos(tilt)
+    w.yaw = 0.997 + (0.257 + 0.091 * m.sin(d * 1.853)) * steady - 0.13 * ramp(13.504, 14.856, d)
+    w.angle = tilt
+    // Roll the loop out to the side, away from the visor. Most of
+    // the roll happens with the cup upright, before the liquid tips.
+    let turn = ramp(10.24, 11.752, d) * (1 - ramp(15.109, 16.087, d))
+    w.wrist = w.yaw * (1 - turn) + (-0.074 + 0.115 * twist) * turn
+    w.up = up
+    w.carry = carry
+    w.distance = reach + arc + 0.0018 * m.sin(9.5 * d) * steady
+    w.offset = 0.138 * (1 - carry) - w.distance * carry
+    w.y = 1.509 + 0.038 * up + 0.076 * (up - carry) + 0.037 * carry * (1 - carry) * 4 + 0.044 * m.sin(tilt) + 0.008 * m.cos(3.74 * d) * steady
+    w.radius = arc
+}
+
+// Split the tail at equal volume intervals, even when a solver step
+// crosses an interval boundary. Combine launch conditions by volume.
+func releaseBeads(w: browser.Value, amount: f64, arrival: f64, vertical: f64) {
+    let m = browser.Global().Math
+    if w.breakAt < 0 {
+        w.breakAt = w.tick
+        w.residue = w.remaining
+    }
+    let part = w.residue / 4
+    for i in 0..4 {
+        let b = w.beads[i]
+        let upper = m.min(w.remaining, (4 - i) * part)
+        let lower = m.max(w.remaining - amount, (3 - i) * part)
+        let v = upper - lower
+        if v <= 0 {
+            continue
+        }
+        let blend = v / (v + b.volume)
+        let prior = 1 - blend
+        let reach = w.radius - w.distance
+        if b.volume == 0 {
+            b.start = 0
+            b.finish = 0
+            b.x = 0
+            b.y = 0
+            b.z = 0
+        }
+        b.start = b.start * prior + w.tick * blend
+        b.finish = b.finish * prior + (w.tick + w.fall * Hz) * blend
+        b.x = b.x * prior + reach * m.sin(w.yaw) * blend
+        b.y = b.y * prior + vertical * blend
+        b.z = b.z * prior + reach * m.cos(w.yaw) * blend
+        b.volume += v
+        b.air += v
+        b.due[arrival] += v
+    }
+}
+
+// Integral of the area of a circular segment cut at p. Average over
+// the thickness of a slice near upright, where midpoint quadrature
+// otherwise makes the mirror jump an entire layer at a time.
+func segment(m: browser.Value, p: f64, r: f64) -> f64 {
+    if p >= r {
+        return 0
+    }
+    if p <= -r {
+        return p * m.PI * r * r
+    }
+    let side = m.sqrt(r * r - p * p)
+    return p * r * r * m.acos(p / r) - (2 * r * r + p * p) * side / 3
+}
+
+// Integrate submerged circular segments through horizontal slices
+// of the turned interior, in cup coordinates. The free plane is normal
+// to effective gravity lagged by the first damped sloshing mode.
+func volume(w: browser.Value, h: f64, st: f64, ct: f64) -> f64 {
+    let m = browser.Global().Math
+    let sin = m.max(0.000001, m.abs(st))
+    let half = m.max(0, 1 - sin / 0.16) * 0.5 * w.du * m.abs(ct) / sin
+    var v = 0
+    for i in 0..Layers {
+        let y = w.u[i]
+        let r = w.r[i]
+        let p = (y * ct - h) / sin
+        if p <= -r - half {
+            v += m.PI * r * r
+        } else if half > 0.000001 && p < r + half {
+            v += (segment(m, p + half, r) - segment(m, p - half, r)) / (2 * half)
+        } else if p < r {
+            v += r * r * m.acos(m.max(-1, p / r)) - p * m.sqrt(m.max(0, r * r - p * p))
+        }
+    }
+    return v * w.du
+}
+
+// The wet well drains through the return line. Separate the volume
+// waiting in the brass cone from the oil that has passed the pump.
+// Surface relief redistributes the waiting oil and never enters the
+// ledger a second time.
+func returnLine(env: browser.Value) -> browser.Value {
+    let count = 3 * (Cells + 1)
+    return browser.Object.{ h: browser.New(env.Float64Array, count), prev: browser.New(env.Float64Array, count), v: browser.New(env.Float64Array, count), p: browser.New(env.Float64Array, count), head: browser.New(env.Float64Array, count), data: browser.New(env.Float32Array, (Cells + 2 + 24) * 4) }
+}
+
+func clearWell(b: browser.Value) {
+    b.h.fill(0)
+    b.prev.fill(0)
+    b.v.fill(0)
+    b.data.fill(0)
+    b.packets = 0
+    b.held = 0
+    b.before = 0
+    b.drained = 0
+    b.radius = RestRadius
+    b.peak = 0
+}
+
+// The conical inside face has r = RestRadius + Flare * y. Invert its
+// arrival analytically so even very small arrivals raise the same mirror.
+func waterline(m: browser.Value, held: f64) -> f64 {
+    return m.cbrt(RestRadius * RestRadius * RestRadius + held * (3 * Flare / m.PI))
+}
+
+// Solve the shallow water wave equation in polar coordinates. Keep
+// the mean and both components of the first angular harmonic. A jet
+// arriving obliquely drives the advancing and receding sides unequally.
+// All samples use the same fixed clock, also for reverse camera seeks.
+func receive(w: browser.Value, arrival: f64) {
+    let b = w.well
+    let m = browser.Global().Math
+    b.before = b.held
+    if w.received == 0 {
+        return
+    }
+    // Linear pump with 89 ms residence time. An exact update with the
+    // arriving parcel at mid-step prevents underflow on the last bead.
+    let half = m.exp(-0.5 / (Hz * 0.089))
+    b.held = (half * b.held + arrival) * half
+    let discharged = b.before + arrival - b.held
+    b.drained += discharged
+    b.peak = m.max(b.peak, b.held)
+    b.radius = waterline(m, b.held)
+    b.prev.set(b.h)
+    let dr = b.radius / Cells
+    let dt = 1 / (Hz * Substeps)
+    let inv = dt / (dr * dr)
+    let speed2 = Gravity * (0.0058 + 0.23 * (b.radius - RestRadius) / Flare)
+    // Momentum flux sets the size and depth of the dimple. The small
+    // pulses are the same material waves as on the falling sheet.
+    let age = w.tick / Hz - w.fall
+    let pulse = 0.056 * m.sin(24 * age) + 0.037 * m.sin(39 * age)
+    let rate = m.max(0, w.impact)
+    let head = m.sqrt(m.min(1.65, rate * 913))
+    let width = 0.004 + 0.0073 * head * (1 + pulse)
+    let impulse = 0.0049 * head * (1 - 2 * pulse) + 0.00065 * m.min(1.4, arrival * Hz * 1100)
+    let yaw = w.yaw + 0.34 * m.sin(13 * age) + 0.13 * m.sin(37 * age)
+    let dx = m.sin(yaw)
+    let dz = m.cos(yaw)
+    // The air pockets leave the oil balance unchanged.
+    // Emit a cluster every
+    // 42 mL of arriving oil. Keep the fractional crossing time
+    // so a slow shutter sees the same births as a 120 Hz display.
+    if arrival > 0 {
+        let packetVolume = 0.000042
+        let prior = w.received - arrival
+        var packet = b.packets + 1
+        while packet * packetVolume <= w.received {
+            let fraction = m.min(1, m.max(0, (packet * packetVolume - prior) / arrival))
+            let n = 4 * (Cells + 2 + (packet - 1) % 24)
+            b.data[n] = (w.tick - 1 + fraction) / Hz
+            b.data[n + 1] = yaw + packet * 2.399963 + 0.334 * m.sin(packet * 2.175)
+            b.data[n + 2] = width
+            b.data[n + 3] = packet
+            b.packets = packet
+            packet += 1
+        }
+    }
+    for i in 0..(Cells + 1) {
+        let u = i * dr / width
+        let central = m.exp(-0.82 * u * u)
+        let crest = m.exp(-4.96 * (u - 1.39) * (u - 1.39))
+        let tail = m.exp(-3.4 * (u - 2.12) * (u - 2.12))
+        let force = impulse * (central - 0.384 * crest + 0.11 * tail)
+        let slope = impulse * u * (0.58 * central - 0.24 * crest + 0.069 * tail)
+        b.p[i * 3] = force
+        b.p[i * 3 + 1] = dx * slope
+        b.p[i * 3 + 2] = dz * slope
+    }
+    let v = b.v
+    let h = b.h
+    let headMap = b.head
+    for k in 0..Substeps {
+        // Add viscosity to the pressure head. All velocities update
+        // from the same spatial slice. Courant number stays below 0.42.
+        for j in 0..h.length {
+            headMap[j] = speed2 * (h[j] + b.p[j]) + 0.0000114 * v[j]
+        }
+        // The mean is even at the origin. The other modes vanish there.
+        v[0] = (v[0] + 4 * inv * (headMap[3] - headMap[0])) * (1 - 16 * dt)
+        h[0] += dt * v[0]
+        for i in 1..(Cells + 1) {
+            let inner = 1 - 0.5 / i
+            let outer = 1 + 0.5 / i
+            let drag = 1 - dt * (16 + 37 * ramp(0.69, 1, i / Cells))
+            let j = 3 * i
+            let next = if i == Cells {
+                j - 3
+            } else {
+                j + 3
+            }
+            for l in 0..3 {
+                let c = headMap[j + l]
+                let radial = inner * (headMap[j - 3 + l] - c) + outer * (headMap[next + l] - c)
+                let angular = if l == 0 {
+                    0
+                } else {
+                    c / (i * i)
+                }
+                v[j + l] = (v[j + l] + inv * (radial - angular)) * drag
+                h[j + l] += dt * v[j + l]
+            }
+        }
+    }
+}
+
+// Use exactly the same interpolation bracket as the ribbon. Strip
+// numerical drift from the area-weighted mean before reconstruction.
+func presentWell(w: browser.Value, back: f64) {
+    let m = browser.Global().Math
+    let b = w.well
+    let data = b.data
+    let held = b.held + back * (b.before - b.held)
+    let r = waterline(m, held)
+    data[0] = r
+    data[1] = (r - RestRadius) / Flare
+    data[2] = w.sample / Hz
+    data[3] = m.min(1, w.inflow * 950)
+    var offset = 0
+    for i in 0..(Cells + 1) {
+        let k = 4 + 4 * i
+        for j in 0..3 {
+            let n = 3 * i + j
+            data[k + j] = b.h[n] + back * (b.prev[n] - b.h[n])
+        }
+        // Trapezoidal radial area, with no flux across the outer wall.
+        offset += data[k] * (if i == Cells {
+            0.5 * i
+        } else {
+            i
+        }
+        )
+    }
+    offset *= 2 / (Cells * Cells)
+    for i in 0..(Cells + 1) {
+        data[4 + 4 * i] -= offset
+    }
+}
+
+func reset(w: browser.Value) {
+    clearWell(w.well)
+    w.tick = 0
+    w.sample = 0
+    w.remaining = w.total
+    w.received = 0
+    w.priorAir = 0
+    w.airborne = 0
+    w.impact = 0
+    w.priorImpact = 0
+    w.slope = 0
+    w.velocity = 0
+    w.h = 0.061
+    w.priorH = w.h
+    w.priorSlope = 0
+    w.depth = 0
+    w.first = -1
+    w.last = -1
+    w.peak = 0
+    w.breakAt = -1
+    w.residue = 0
+    for b in w.beads {
+        b.volume = 0
+        b.air = 0
+        b.due.fill(0)
+    }
+    w.span = 0
+    w.fall = 0.26
+    w.height.fill(0)
+    w.width.fill(0)
+    w.flux.fill(0)
+    w.delivery.fill(0)
+    stroke(w, Start)
+    w.x1 = w.offset
+    w.x0 = w.offset
+    w.y1 = w.y
+    w.y0 = w.y
+    w.a1 = 0
+    w.a0 = 0
+}
+
+@export("create")
+func create() -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let w = browser.Object.{ du: (Lip + 0.0647) / Layers, receiver: 1.171 }
+    w.well = returnLine(env)
+    w.u = []
+    w.r = []
+    for i in 0..Layers {
+        let u = (i + 0.5) * w.du - 0.0647
+        w.u.push(u)
+        w.r.push(m.min(Rim, 3.807 * (u + 0.0647), 0.0495 + 0.249 * (u + 0.0515), 0.0661 + 0.154 * (u - 0.0156)))
+    }
+    w.height = browser.New(env.Float64Array, History)
+    w.width = browser.New(env.Float64Array, History)
+    w.flux = browser.New(env.Float64Array, History)
+    w.delivery = browser.New(env.Float64Array, History)
+    // Keep launch conditions in the funnel frame. Turning the hand
+    // while a parcel is in flight must never steer that parcel.
+    w.landing = browser.New(env.Float64Array, History)
+    w.pitch = browser.New(env.Float64Array, History)
+    w.heading = browser.New(env.Float64Array, History)
+    w.range = browser.New(env.Float64Array, History)
+    w.altitude = browser.New(env.Float64Array, History)
+    w.beads = []
+    for i in 0..4 {
+        w.beads.push(browser.Object.{ due: browser.New(env.Float64Array, History) })
+    }
+    w.total = volume(w, 0.061, 0, 1)
+    reset(w)
+    return w
+}
+
+func slosh(w: browser.Value) {
+    let m = browser.Global().Math
+    let ax = (w.offset - 2 * w.x1 + w.x0) * Hz * Hz
+    let ay = (w.y - 2 * w.y1 + w.y0) * Hz * Hz
+    let alpha = (w.angle - 2 * w.a1 + w.a0) * Hz * Hz
+    w.x0 = w.x1
+    w.x1 = w.offset
+    w.y0 = w.y1
+    w.y1 = w.y
+    w.a0 = w.a1
+    w.a1 = w.angle
+    let slope = m.atan2(-ax + 0.039 * alpha, m.max(2, Gravity + ay))
+    let wave = 1.841 / Rim
+    let depth = 0.126 * w.remaining / w.total
+    let omega = m.sqrt(Gravity * wave * m.tanh(wave * m.max(0.018, depth)))
+    let drive = m.max(-0.164, m.min(0.164, slope))
+    w.velocity += (omega * omega * (drive - w.slope) - 0.417 * omega * w.velocity) / Hz
+    w.slope += w.velocity / Hz
+}
+
+// Integrate discharge across the circular rim. The local weir head
+// sets the exit speed. Limit each flux by the oil actually available,
+// then queue that parcel for delivery at its ballistic arrival time.
+func step(w: browser.Value) {
+    let m = browser.Global().Math
+    w.tick += 1
+    let d = Start + w.tick / Hz
+    stroke(w, d)
+    w.priorH = w.h
+    w.priorSlope = w.slope
+    // Snapshot the volume in transit before making this tick's
+    // delivery and release. Presentation never writes the ledger.
+    w.priorAir = m.max(0, w.total - w.remaining - w.received)
+    slosh(w)
+    let slot = w.tick % History
+    // Drive the receiver's surface from arriving oil. The short decay
+    // lets a ripple outlive the last bead without changing its mass.
+    w.priorImpact = w.impact
+    w.impact += 0.158 * (w.delivery[slot] * Hz - w.impact)
+    w.received += w.delivery[slot]
+    receive(w, w.delivery[slot])
+    w.delivery[slot] = 0
+    if w.breakAt >= 0 {
+        for b in w.beads {
+            b.air = m.max(0, b.air - b.due[slot])
+            b.due[slot] = 0
+        }
+    }
+    let a = w.angle + w.slope
+    let st = m.sin(a)
+    let ct = m.cos(a)
+    var lo = -0.145
+    var hi = 0.145
+    for i in 0..17 {
+        let mid = (lo + hi) / 2
+        if volume(w, mid, st, ct) < w.remaining {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let h = (lo + hi) / 2
+    w.h = h
+    let head = m.max(0, h - (Lip * ct - Rim * st))
+    let reach = m.max(0, (Lip * ct - h) / m.max(st, 0.00001))
+    var width = m.sqrt(m.max(0, Rim * Rim - reach * reach))
+    var flux = 0
+    if st > 0 && width > 0 && w.remaining > 0 {
+        for i in 0..16 {
+            let p = width * (i + 0.5) / 16
+            let depth = m.max(0, h - Lip * ct + st * m.sqrt(Rim * Rim - p * p))
+            flux += depth * m.sqrt(2 * Gravity * depth)
+        }
+        // Contracted flow over the rolled ceramic lip, including
+        // viscous losses. Integrate both halves of the wetted arc.
+        flux *= 0.443 * width / 8
+    }
+    let amount = m.min(w.remaining, flux / Hz)
+    let radius = if w.remaining <= Breakup {
+        Rim
+    } else {
+        Rim - 0.5 * (Rim - m.min(Rim, reach))
+    }
+    let vertical = w.y - w.receiver + Lip * m.cos(w.angle) - radius * m.sin(w.angle)
+    let release = m.sqrt(2 * Gravity * head) * 0.596
+    let fall = (m.sqrt(release * release + 2 * Gravity * vertical) - release) / Gravity
+    w.fall = fall
+    if amount > 0 {
+        let arrival = (w.tick + m.max(1, m.round(fall * Hz))) % History
+        w.delivery[arrival] += amount
+        if w.remaining <= Breakup {
+            releaseBeads(w, amount, arrival, vertical)
+        }
+        w.remaining -= amount
+        if w.first < 0 {
+            w.first = w.tick
+        }
+        w.last = w.tick
+        w.peak = m.max(w.peak, amount * Hz)
+    } else {
+        width = 0
+    }
+    w.width[slot] = width
+    w.height[slot] = head
+    w.flux[slot] = amount * Hz
+    w.landing[slot] = w.tick + fall * Hz
+    w.pitch[slot] = w.angle
+    w.heading[slot] = w.yaw
+    w.range[slot] = w.distance
+    w.altitude[slot] = w.y - w.receiver
+    w.depth = head
+    w.span = width
+}
+
+@export("advance")
+func advance(w: browser.Value, d: f64) {
+    let m = browser.Global().Math
+    let sample = m.max(0, m.min(756, (d - Start) * Hz))
+    let target = m.ceil(sample - 0.0000001)
+    if w.tick > target {
+        reset(w)
+    }
+    for i in w.tick..target {
+        step(w)
+    }
+    // The fixed-step state stays at the upper bracket. Presentation
+    // interpolates only the surface and poses, even on a reverse seek.
+    w.sample = m.min(target, sample)
+    let back = target - w.sample
+    let air = m.max(0, w.total - w.remaining - w.received)
+    w.airborne = air + back * (w.priorAir - air)
+    w.inflow = w.impact + back * (w.priorImpact - w.impact)
+    w.surfaceH = w.h + back * (w.priorH - w.h)
+    w.surfaceSlope = w.slope + back * (w.priorSlope - w.slope)
+    presentWell(w, back)
+    stroke(w, Start + w.sample / Hz)
+}

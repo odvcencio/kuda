@@ -3,6 +3,10 @@ pkg field
 import (
     x.browser
     "/gpu.js" as gpu
+    "./scene3d.mjs" as renderer
+    "./market.mjs" as market
+    "./controls.mjs" as operator
+    "./nedo.mjs" as nedo
 )
 
 func check(ok: browser.Value, message: str) {
@@ -11,32 +15,182 @@ func check(ok: browser.Value, message: str) {
     }
 }
 
+// At an exact boundary a subtraction of two absolute millisecond
+// timestamps can add a few picoseconds. Use one rule for both reports.
+func onTime(delta: f64) -> bool {
+    return delta <= 1000 / 120 + 0.00000001
+}
+
 func stats(values: browser.Value) -> browser.Value {
     let env = browser.Global()
     let n = values.length
     values.sort(|a: browser.Value, b: browser.Value| a - b)
     var within = 0
     for v in values {
-        if v <= 1000 / 120 {
+        if onTime(v) {
             within += 1
         }
     }
-    return browser.Object.{ p50: values[env.Math.ceil(n * 0.5) - 1], p95: values[env.Math.ceil(n * 0.95) - 1], p99: values[env.Math.ceil(n * 0.99) - 1], within: within }
+    return browser.Object.{ p50: values[env.Math.ceil(n * 0.5) - 1], p95: values[env.Math.ceil(n * 0.95) - 1], p99: values[env.Math.ceil(n * 0.99) - 1], p999: values[env.Math.ceil(n * 0.999) - 1], max: values[n - 1], within: within }
 }
 
 // Instrument only this benchmark's device. Read timestamps once, after
-// the timed queue drain. The player emits one render pass per field.
-func timestamps(device: browser.Value, n: browser.Value) -> browser.Value {
+// the timed queue drain. Track separate query sets for shadow and color.
+// Timestamp writes address one page at a time. Resolve pages after
+// the last submission, with a 16 KiB aligned stride between them.
+func pages(device: browser.Value, n: f64) -> browser.Value {
+    let m = browser.Global().Math
+    let sets = []
+    for i in 0..m.ceil(n / 1024) {
+        sets.push(device.createQuerySet(browser.Object.{ type: "timestamp", count: m.min(2048, 2 * n - 2048 * i) }))
+    }
+    return sets
+}
+
+func shotStats(live: browser.Value, times: browser.Value, latency: browser.Value, start: browser.Value, target: bool) {
+    for i in 0..live.shots.length {
+        let group = live.shots[i]
+        let a = group.first
+        let b = if i + 1 < live.shots.length {
+            live.shots[i + 1].first
+        } else {
+            live.cpu.length
+        }
+        group.frames = b - a
+        group.cpuMs = stats(live.cpu.slice(a, b))
+        group.completionMs = stats(latency.slice(a, b))
+        if target {
+            group.scheduledMs = stats(times.finish.slice(a, b))
+            group.wakeMs = stats(times.wake.slice(a, b))
+            group.deadlines = times.deadlines[b - 1] - (if a > 0 {
+                times.deadlines[a - 1]
+            } else {
+                0
+            }
+            )
+        }
+        if i == 0 {
+            group.startMs = live.firstWake - start
+        }
+    }
+}
+
+func passStats(result: browser.Value, shots: browser.Value, totals: browser.Value, name: str, samples: browser.Value) {
+    for i in 0..samples.length {
+        totals.pass[i] += samples[i]
+    }
+    for group in shots {
+        group[name] = stats(samples.slice(group.first, group.first + group.frames))
+    }
+    result[name] = stats(samples)
+}
+
+func timestamps(device: browser.Value, n: browser.Value, scene: browser.Value) -> browser.Value {
     let meter = browser.Object.{ index: 0 }
     if device.features.has("timestamp-query") {
-        meter.set = device.createQuerySet(browser.Object.{ type: "timestamp", count: 2 * n })
+        meter.set = pages(device, n)
+        if scene {
+            meter.work = browser.Object.{ index: 0, compute: true, set: pages(device, n) }
+            if scene.renderer.pool {
+                meter.tiles = browser.Object.{ index: 0, tiles: true, set: pages(device, n) }
+            }
+            if scene.renderer.temporal {
+                meter.temporal = browser.Object.{ index: 0, temporal: true, set: pages(device, n) }
+                if scene.renderer.afterOpaque {
+                    meter.overlay = browser.Object.{ index: 0, overlay: true, set: pages(device, n) }
+                }
+            }
+            if scene.runoff {
+                meter.water = browser.Object.{ index: 0, water: true, set: pages(device, n) }
+            }
+            if scene.physics || (scene.tea && scene.tea.runBasin) {
+                meter.physics = browser.Object.{ index: 0, simulation: true, set: pages(device, n) }
+                if scene.physics && scene.physics.profileOil {
+                    meter.oil = browser.Object.{ index: 0, active: [], set: pages(device, n) }
+                }
+            }
+            if scene.info.hdr {
+                meter.reduce = browser.Object.{ index: 0, reduce: true, set: pages(device, n) }
+                if scene.renderer.film.horizon {
+                    meter.contact = browser.Object.{ index: 0, contact: true, set: pages(device, n) }
+                }
+            }
+            if scene.info.postprocess {
+                meter.bloom = browser.Object.{ index: 0, bloom: true, set: pages(device, n) }
+                if scene.renderer.film && scene.renderer.film.diffused {
+                    meter.spread = browser.Object.{ index: 0, spread: true, set: pages(device, n) }
+                    meter.diffusion = browser.Object.{ index: 0, diffusion: true, set: pages(device, n) }
+                }
+                meter.composite = browser.Object.{ index: 0, composite: true, set: pages(device, n) }
+            }
+            if scene.info.reflections {
+                meter.mirror = browser.Object.{ index: 0, reflection: true, set: pages(device, n) }
+            }
+            if scene.info.caustics || scene.info.haze > 0 {
+                meter.volume = browser.Object.{ index: 0, scattering: true, set: pages(device, n) }
+            }
+            if scene.info.shadow > 0 {
+                meter.shadow = browser.Object.{ index: 0, depthOnly: true, set: pages(device, n) }
+                if scene.renderer.spots {
+                    meter.spots = browser.Object.{  }
+                    for lamp in scene.renderer.spots.lamps {
+                        if lamp.index < scene.info.lights {
+                            meter.spots[lamp.name] = browser.Object.{ index: 0, lamp: lamp.name, set: pages(device, n) }
+                        }
+                    }
+                }
+            }
+        }
         let create = device.createCommandEncoder.bind(device)
         device.createCommandEncoder = |options: browser.Value| {
             let encoder = create(options)
+            if scene {
+                let dispatch = encoder.beginComputePass.bind(encoder)
+                encoder.beginComputePass = |desc: browser.Value| {
+                    if desc.label == "physics" {
+                        mark(meter.physics, desc)
+                    } else if desc.label == "oil" || desc.label == "idleOil" {
+                        meter.oil.active.push(desc.label == "oil")
+                        mark(meter.oil, desc)
+                    } else if desc.label == "detail pages" {
+                        mark(meter.tiles, desc)
+                    } else if desc.label == "water" {
+                        mark(meter.water, desc)
+                    } else if desc.label == "caustics" {
+                        mark(meter.volume, desc)
+                    } else if desc.label != "environment convolution" && desc.label != "begin frame" && desc.label != "end frame" {
+                        mark(meter.work, desc)
+                    }
+                    return dispatch(desc)
+                }
+            }
             let begin = encoder.beginRenderPass.bind(encoder)
             encoder.beginRenderPass = |desc: browser.Value| {
-                desc.timestampWrites = browser.Object.{ querySet: meter.set, beginningOfPassWriteIndex: meter.index, endOfPassWriteIndex: meter.index + 1 }
-                meter.index += 2
+                if desc.label == "temporal" {
+                    mark(meter.temporal, desc)
+                } else if desc.label == "overlay" {
+                    mark(meter.overlay, desc)
+                } else if desc.label == "reduce" {
+                    mark(meter.reduce, desc)
+                } else if desc.label == "contact" {
+                    mark(meter.contact, desc)
+                } else if desc.label == "bloom" {
+                    mark(meter.bloom, desc)
+                } else if desc.label == "spread" {
+                    mark(meter.spread, desc)
+                } else if desc.label == "diffusion" {
+                    mark(meter.diffusion, desc)
+                } else if desc.label == "composite" {
+                    mark(meter.composite, desc)
+                } else if desc.label == "reflection" {
+                    mark(meter.mirror, desc)
+                } else if meter.spots && meter.spots[desc.label] {
+                    mark(meter.spots[desc.label], desc)
+                } else if desc.colorAttachments.length == 0 {
+                    mark(meter.shadow, desc)
+                } else if desc.label != "probe" && desc.label != "roughness" {
+                    mark(meter, desc)
+                }
                 return begin(desc)
             }
             return encoder
@@ -45,14 +199,27 @@ func timestamps(device: browser.Value, n: browser.Value) -> browser.Value {
     return meter
 }
 
-func resolveTimes(device: browser.Value, meter: browser.Value, result: browser.Value) {
+func mark(timer: browser.Value, desc: browser.Value) {
+    let index = timer.index % 2048
+    if index == 0 {
+        timer.writes = browser.Object.{ querySet: timer.set[browser.Global().Math.floor(timer.index / 2048)] }
+    }
+    timer.writes.beginningOfPassWriteIndex = index
+    timer.writes.endOfPassWriteIndex = index + 1
+    desc.timestampWrites = timer.writes
+    timer.index += 2
+}
+
+func resolveTimes(device: browser.Value, meter: browser.Value, result: browser.Value, shots: browser.Value, totals: browser.Value) {
     let env = browser.Global()
     let size = meter.index * 8
     check(meter.index == result.frames * 2, "unexpected pass count")
     let tmp = device.createBuffer(browser.Object.{ size: size, usage: env.GPUBufferUsage.QUERY_RESOLVE + env.GPUBufferUsage.COPY_SRC })
     let out = device.createBuffer(browser.Object.{ size: size, usage: env.GPUBufferUsage.MAP_READ + env.GPUBufferUsage.COPY_DST })
     let enc = device.createCommandEncoder()
-    enc.resolveQuerySet(meter.set, 0, meter.index, tmp, 0)
+    for i in 0..meter.set.length {
+        enc.resolveQuerySet(meter.set[i], 0, env.Math.min(2048, meter.index - 2048 * i), tmp, 16384 * i)
+    }
     enc.copyBufferToBuffer(tmp, 0, out, 0, size)
     device.queue.submit([enc.finish()])
     browser.Await(out.mapAsync(env.GPUMapMode.READ))
@@ -61,17 +228,63 @@ func resolveTimes(device: browser.Value, meter: browser.Value, result: browser.V
     for i in 0..result.frames {
         let ns = env.Number(stamps[2 * i + 1] - stamps[2 * i])
         check(ns >= 0, "invalid timestamp pair")
+        totals.begin[i] = env.Math.min(totals.begin[i], env.Number(stamps[2 * i]))
+        totals.end[i] = env.Math.max(totals.end[i], env.Number(stamps[2 * i + 1]))
         samples.push(ns / 1000000)
     }
-    if meter.compute {
-        result.computeMs = stats(samples)
+    if meter.reduce == true {
+        passStats(result, shots, totals, "reduceMs", samples)
+    } else if meter.contact == true {
+        passStats(result, shots, totals, "contactMs", samples)
+    } else if meter.bloom == true {
+        passStats(result, shots, totals, "bloomMs", samples)
+    } else if meter.spread == true {
+        passStats(result, shots, totals, "spreadMs", samples)
+    } else if meter.diffusion == true {
+        passStats(result, shots, totals, "diffusionMs", samples)
+    } else if meter.composite == true {
+        passStats(result, shots, totals, "compositeMs", samples)
+    } else if meter.reflection {
+        passStats(result, shots, totals, "reflectionMs", samples)
+    } else if meter.simulation {
+        passStats(result, shots, totals, "physicsMs", samples)
+    } else if meter.active {
+        let flowing = []
+        for i in 0..samples.length {
+            if meter.active[i] {
+                flowing.push(samples[i])
+            }
+        }
+        if flowing.length > 0 {
+            result.oilActiveMs = stats(flowing)
+            result.oilActiveFrames = flowing.length
+        }
+        passStats(result, shots, totals, "oilPassMs", samples)
+    } else if meter.temporal == true {
+        passStats(result, shots, totals, "temporalMs", samples)
+    } else if meter.overlay == true {
+        passStats(result, shots, totals, "overlayMs", samples)
+    } else if meter.tiles == true {
+        passStats(result, shots, totals, "tileMs", samples)
+    } else if meter.water == true {
+        passStats(result, shots, totals, "waterMs", samples)
+    } else if meter.scattering {
+        passStats(result, shots, totals, "volumeMs", samples)
+    } else if meter.lamp {
+        passStats(result, shots, totals, meter.lamp + "Ms", samples)
+    } else if meter.depthOnly {
+        passStats(result, shots, totals, "shadowMs", samples)
+    } else if meter.compute {
+        passStats(result, shots, totals, "computeMs", samples)
     } else {
-        result.renderMs = stats(samples)
+        passStats(result, shots, totals, "renderMs", samples)
     }
     out.unmap()
     out.destroy()
     tmp.destroy()
-    meter.set.destroy()
+    for page in meter.set {
+        page.destroy()
+    }
 }
 
 // The field is opaque. Atomic compaction can emit the visible rows in
@@ -130,21 +343,17 @@ func indirect(live: browser.Value, device: browser.Value, context: browser.Value
     let n = live.ex.scene_field(0)
     check(n > 0 && live.ex.scene_copy_frame(live.base, n) == n, "missing mesh setup")
     let setup = gpu.decodeKGPU(live.buffer.subarray(0, n))
-    let geo = browser.New(env.Map)
+    let source = renderer.sceneMeshes(setup)
+    let owned = browser.Array()
+    let meshes = browser.Array()
     var shader = null
     for record in setup.records {
         if record.op == 17 {
             shader = device.createShaderModule(browser.Object.{ code: browser.New(env.TextDecoder).decode(record.data) })
         }
-        if record.op == 48 {
-            geo.set(record.w[0], record.data)
-        }
     }
-    let meshes = browser.Array()
-    for i in 0..3 {
-        let v = geo.get(0x10051 + i)
-        let idx = geo.get(0x10091 + i)
-        meshes.push(browser.Object.{ vertices: upload(device, v, usage.VERTEX), indices: upload(device, idx, usage.INDEX), count: idx.length / 2 })
+    for item in source {
+        meshes.push(renderer.uploadMesh(device, owned, item.vertices, item.indices))
     }
     let controls = device.createBuffer(browser.Object.{ size: 416, usage: usage.UNIFORM + usage.VERTEX + usage.COPY_DST })
     let rows = device.createBuffer(browser.Object.{ size: 9216 * 80, usage: usage.STORAGE + usage.VERTEX + usage.COPY_SRC })
@@ -152,7 +361,7 @@ func indirect(live: browser.Value, device: browser.Value, context: browser.Value
     let program = device.createShaderModule(browser.Object.{ code: waveShader() })
     let compute = device.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: program, entryPoint: "wave" } })
     let storage = device.createBindGroup(browser.Object.{ layout: compute.getBindGroupLayout(0), entries: [binding(0, controls, 256), binding(1, rows, 9216 * 80), binding(2, args, 20)] })
-    let verts = browser.Object.{ arrayStride: 32, stepMode: "vertex", attributes: [attribute(0, 0, "float32x3"), attribute(1, 12, "float32x3"), attribute(2, 24, "float32x2")] }
+    let verts = renderer.meshLayout()
     let attrs = browser.Array()
     for i in 0..5 {
         attrs.push(attribute(i + 3, 16 * i, "float32x4"))
@@ -180,8 +389,7 @@ func drawIndirect(path: browser.Value, input: browser.Value) {
     let desc = browser.Object.{  }
     if path.timer {
         let timer = path.timer
-        desc.timestampWrites = browser.Object.{ querySet: timer.set, beginningOfPassWriteIndex: timer.index, endOfPassWriteIndex: timer.index + 1 }
-        timer.index += 2
+        mark(timer, desc)
     }
     let work = enc.beginComputePass(desc)
     work.setPipeline(path.compute)
@@ -262,28 +470,41 @@ func submit(live: browser.Value, i: browser.Value) {
     let ex = live.ex
     let start = clock.now()
     var n = 0
-    if live.path {
+    if live.market {
+        n = market.sampleMarket(live.market, i, live.poseTime ?? (i / 120))
+        if live.market.physics {
+            browser.Global().marketPhysics.prepare(live.market.physics, i)
+            n += 16
+        }
+    } else if live.path {
         n = ex.scene_field_inputs(i, live.base, 416)
     } else {
         n = ex.scene_field(i)
     }
     let built = clock.now()
-    check(n > 0 && n <= live.buffer.length, "invalid frame")
-    if !live.path {
+    check(n > 0 && (live.market || n <= live.buffer.length), "invalid frame")
+    if !live.path && !live.market {
         check(ex.scene_copy_frame(live.base, n) == n, "truncated packet")
     }
     let copied = clock.now()
-    if live.path {
+    if live.market {
+        market.drawMarket(live.market)
+    } else if live.path {
         drawIndirect(live.path, live.buffer.subarray(0, n))
     } else {
         check(live.player.replay(live.buffer.subarray(0, n)) == n, "KGPU replay failed")
     }
     let sent = clock.now()
+    var solve = 0
+    if live.market && live.market.model {
+        market.advanceMarket(live.market, i)
+        solve = clock.now() - sent
+    }
     if live.measure {
-        live.build.push(built - start)
+        live.build.push(built - start + solve)
         live.copy.push(copied - built)
         live.replay.push(sent - copied)
-        live.cpu.push(sent - start)
+        live.cpu.push(sent - start + solve)
         live.bytes += n
     }
 }
@@ -291,11 +512,67 @@ func submit(live: browser.Value, i: browser.Value) {
 func completed(queue: browser.Value, start: browser.Value, samples: browser.Value, schedule: browser.Value, index: browser.Value) -> browser.Value {
     return queue.onSubmittedWorkDone().then(|unused: browser.Value| {
         let now = browser.Global().performance.now()
-        samples.push(now - start)
+        samples[index] = now - start
+        let offset = now - (schedule.start + index * 1000 / 120)
+        schedule.finish[index] = browser.Global().Math.max(offset, samples[index])
         // Charge late timer wake-ups to this frame. An early wake-up
         // must not give any frame more than one budget of CPU + GPU work.
-        if now <= schedule.start + (index + 1) * 1000 / 120 && now - start <= 1000 / 120 {
+        if onTime(schedule.finish[index]) {
             schedule.met += 1
+            schedule.streak = 0
+        } else {
+            schedule.streak += 1
+            schedule.worst = browser.Global().Math.max(schedule.streak, schedule.worst)
+        }
+        schedule.deadlines[index] = schedule.met
+    })
+}
+
+// Keep checks and the Shimu physics dependency off the default path.
+func loadModule(src: str, message: str) {
+    let env = browser.Global()
+    let tag = env.document.createElement("script")
+    tag.type = "module"
+    tag.src = src
+    browser.Await(browser.New(env.Promise, |resolve: browser.Value, reject: browser.Value| {
+        tag.onload = resolve
+        tag.onerror = |error: browser.Value| reject(browser.New(env.Error, message))
+        env.document.head.appendChild(tag)
+    }))
+}
+
+func loadPhysics() {
+    let env = browser.Global()
+    browser.Await(loadModule("./physics.mjs", "Build the optional Shimu physics modules first"))
+    check(env.marketPhysics, "GPU physics unavailable")
+}
+
+// Install camera input only in the interactive preview.
+func liveControls(s: browser.Value, params: browser.Value) {
+    let env = browser.Global()
+    let doc = env.document
+    doc.title = "Meridian · Dock 07 · Kuda scene3d"
+    doc.body.className = "live"
+    if params.has("hud") {
+        doc.body.classList.add("hud")
+    }
+    let canvas = doc.querySelector("canvas")
+    operator.connect(s, canvas, params)
+    let fullscreen = |e: browser.Value| {
+        if doc.fullscreenElement {
+            doc.exitFullscreen()
+        } else if doc.fullscreenEnabled {
+            doc.documentElement.requestFullscreen()
+        }
+    }
+    canvas.addEventListener("dblclick", fullscreen)
+    doc.addEventListener("keydown", |e: browser.Value| {
+        if !e.repeat && !e.altKey && !e.ctrlKey && !e.metaKey {
+            if e.code == "KeyH" {
+                doc.body.classList.toggle("hud")
+            } else if e.code == "KeyF" {
+                fullscreen(e)
+            }
         }
     })
 }
@@ -304,17 +581,25 @@ func run() {
     let env = browser.Global()
     let canvas = env.document.querySelector("canvas")
     let params = browser.New(env.URLSearchParams, env.location.search)
+    if params.has("check") {
+        browser.Await(loadModule("./check.mjs", "Build the Dock 07 GPU checks first"))
+        return browser.Await(env.dockChecks)
+    }
     let paced = params.has("raf")
     let target = params.has("target") && !paced
     var n = 600
-    if params.has("long") {
+    if params.has("soak") {
+        n = 14400
+    } else if params.has("long") {
         n = 3600
+    } else if params.has("story") && !params.has("live") && !params.has("sample") {
+        n = 6480
     }
     env.document.querySelector("pre").textContent = "Measuring " + n + " frames…"
     let adapter = browser.Await(env.navigator.gpu.requestAdapter())
     check(adapter, "WebGPU adapter unavailable")
     let features = browser.Array()
-    if n == 600 && adapter.features.has("timestamp-query") {
+    if (n == 600 || params.has("story") || params.has("timings") || params.has("gpuBudgetMs")) && adapter.features.has("timestamp-query") {
         features.push("timestamp-query")
     }
     let device = browser.Await(adapter.requestDevice(browser.Object.{ requiredFeatures: features }))
@@ -326,17 +611,58 @@ func run() {
     canvas.width = 2560
     canvas.height = 1440
     context.configure(browser.Object.{ device: device, format: "bgra8unorm", alphaMode: "opaque" })
-    let source = browser.Await(env.fetch("client.wasm"))
-    let module = browser.Await(env.WebAssembly.compile(browser.Await(source.arrayBuffer())))
-    let instance = browser.Await(env.WebAssembly.instantiate(module, browser.Object.{  }))
-    let ex = instance.exports
-    let base = ex.memory.grow(13) * 65536
-    ex.scene_set_surface(canvas.width, canvas.height)
-    let player = gpu.createGPUPlayer(browser.Object.{ gpuDevice: device, gpuContext: context, gpuFormat: "bgra8unorm" })
-    let live = browser.Object.{ ex: ex, player: player, base: base, buffer: browser.New(env.Uint8Array, ex.memory.buffer, base), build: browser.Array(), copy: browser.Array(), replay: browser.Array(), cpu: browser.Array(), bytes: 0, measure: false }
+    let live = browser.Object.{ build: browser.Array(), copy: browser.Array(), replay: browser.Array(), cpu: browser.Array(), bytes: 0, measure: false }
+    let port = params.has("dock") || params.has("market")
+    // The wave field is a separate Wasm workload. The dock owns its
+    // mesh buffers and never has to boot a field client to draw a frame.
+    if !port {
+        let source = browser.Await(env.fetch("client.wasm"))
+        check(source.ok, "could not load the wave field")
+        let module = browser.Await(env.WebAssembly.compile(browser.Await(source.arrayBuffer())))
+        let instance = browser.Await(env.WebAssembly.instantiate(module, browser.Object.{  }))
+        let ex = instance.exports
+        live.ex = ex
+        live.base = ex.memory.grow(13) * 65536
+        live.buffer = browser.New(env.Uint8Array, ex.memory.buffer, live.base)
+        ex.scene_set_surface(canvas.width, canvas.height)
+        if !params.has("gpu") {
+            live.player = gpu.createGPUPlayer(browser.Object.{ gpuDevice: device, gpuContext: context, gpuFormat: "bgra8unorm" })
+        }
+    }
     device.pushErrorScope("validation")
-    if params.has("gpu") {
+    if port {
+        var model = false
+        var gpuModel = false
+        if params.has("nedo") || params.has("physics") {
+            let weights = browser.Await(env.fetch("eos-nedo-v4-32-q8.mll"))
+            check(weights.ok, "Start the preview with --nedo MODEL to enable the optional checkpoint")
+            let data = browser.Await(weights.arrayBuffer())
+            if params.has("physics") {
+                gpuModel = data
+                model = true
+            } else {
+                model = browser.Await(nedo.loadCable(data))
+            }
+        }
+        live.market = browser.Await(market.setupMarketAsync(device, context, canvas, params, model))
+        browser.Await(market.setupCamera(live.market, params))
+        if gpuModel {
+            browser.Await(loadPhysics())
+            browser.Await(env.marketPhysics.setup(live.market, params, gpuModel))
+        }
+    } else if params.has("gpu") {
         live.path = indirect(live, device, context, canvas)
+    }
+    // Allocate and exercise the query pages before starting the clock.
+    // Reuse the first page only after the warm-up queue has drained.
+    let interactive = params.has("live") && live.market
+    let meter = if interactive {
+        null
+    } else {
+        timestamps(device, n, live.market)
+    }
+    if live.path && meter && meter.set {
+        live.path.timer = browser.Object.{ index: 0, compute: true, set: pages(device, n) }
     }
     for i in 0..60 {
         submit(live, i)
@@ -344,16 +670,280 @@ func run() {
             browser.Await(device.queue.onSubmittedWorkDone())
         }
     }
-    let meter = timestamps(device, n)
-    if live.path && meter.set {
-        live.path.timer = browser.Object.{ index: 0, compute: true, set: device.createQuerySet(browser.Object.{ type: "timestamp", count: 2 * n }) }
+    if meter && meter.set {
+        meter.index = 0
+        for pass in env.Object.values(meter) {
+            if pass && pass.set {
+                pass.index = 0
+                if pass.active {
+                    pass.active.length = 0
+                }
+            }
+        }
+        if meter.spots {
+            for pass in env.Object.values(meter.spots) {
+                pass.index = 0
+            }
+        }
+        if live.path && live.path.timer {
+            live.path.timer.index = 0
+        }
     }
+    if interactive {
+        let validation = browser.Await(device.popErrorScope())
+        if validation {
+            browser.Throw(validation.message)
+        }
+        liveControls(live.market, params)
+        let status = env.document.querySelector("pre")
+        let pendingFrames = browser.Array()
+        let budget = 1000 / 120
+        let counts = browser.Object.{ submitted: 0, callbacks: 0, skipped: 0, gapSlots: 0, gaps: 0, time: 0, fps: 0, hz: 0, market: live.market.info }
+        env.liveStats = counts
+        let measure = params.has("measure")
+        let seconds = if params.has("sample") {
+            6
+        } else if params.has("soak") {
+            120
+        } else {
+            54
+        }
+        let intervals = []
+        let callbacks = []
+        let arrivals = []
+        let queueWait = []
+        let submissions = []
+        let smooth = !params.has("fixedMotion")
+        let poses = []
+        let errors = []
+        var lastPose = 0
+        var lastSend = 0
+        var firstSend = 0
+        var startTick = 0
+        var previousDraw = 0
+        var previousTick = 0
+        var step = 60
+        var since = 0
+        var next = 0
+        var last = 0
+        var draws = 0
+        var ticks = 0
+        var skips = 0
+        let gaps = browser.Array()
+        while !lost {
+            let tick = browser.Await(browser.New(env.Promise, |resolve: browser.Value| env.requestAnimationFrame(resolve)))
+            if measure {
+                arrivals.push(env.performance.now() - tick)
+            }
+            let scene = live.market
+            operator.update(scene)
+            if scene.paused {
+                // Redraw a held frame only while the operator is moving
+                // the camera. Do not advance the scene or rewind physics.
+                if scene.dirty {
+                    if pendingFrames.length == 2 {
+                        browser.Await(pendingFrames.shift())
+                    }
+                    market.redraw(scene)
+                    pendingFrames.push(device.queue.onSubmittedWorkDone())
+                    scene.dirty = false
+                }
+                counts.paused = true
+                next = 0
+                continue
+            }
+            counts.paused = false
+            scene.dirty = false
+            if next == 0 || tick - next > 50 {
+                if next != 0 {
+                    counts.gaps += 1
+                    counts.gapSlots += env.Math.floor((tick - next + 1.0) / budget)
+                }
+                since = tick
+                next = tick
+                last = 0
+                draws = 0
+                ticks = 0
+                skips = 0
+                gaps.length = 0
+            }
+            if tick > since {
+                ticks += 1
+            }
+            if measure {
+                if counts.callbacks == 0 {
+                    startTick = tick
+                } else {
+                    callbacks.push(tick - previousTick)
+                }
+                previousTick = tick
+            }
+            counts.callbacks += 1
+            // Compare with the original deadline, allowing for small clock
+            // jitter. At 240 Hz, draw on alternate callbacks. A late tick
+            // advances animation without sending a burst of stale frames.
+            let due = env.Math.floor((tick - next + 1.0) / budget) + 1
+            if due > 0 {
+                let waitStart = if measure {
+                    env.performance.now()
+                } else {
+                    0
+                }
+                if pendingFrames.length == 2 {
+                    browser.Await(pendingFrames.shift())
+                }
+                if measure {
+                    queueWait.push(env.performance.now() - waitStart)
+                }
+                if due > 1 {
+                    skips += due - 1
+                    counts.skipped += due - 1
+                    for j in 1..due {
+                        if live.market.model {
+                            market.prepareMarket(live.market, step)
+                            market.advanceMarket(live.market, step)
+                        }
+                        step += 1
+                    }
+                }
+                // Quantizing a 100 Hz display to solver steps gives
+                // four short camera moves followed by one double move.
+                // Keep the discrete solve and the missed-slot accounting.
+                // Offset just the sampled pose from the last due boundary.
+                if smooth {
+                    let offset = tick - next - (due - 1) * budget
+                    live.poseTime = step / 120 + offset / 1000
+                }
+                submit(live, step)
+                if measure {
+                    let sent = env.performance.now()
+                    let pose = scene.frame[66] * 1000
+                    if last > 0 {
+                        let delta = pose - lastPose
+                        poses.push(delta)
+                        errors.push(env.Math.abs(delta - (tick - last)))
+                    }
+                    lastPose = pose
+                    if counts.submitted > 0 {
+                        submissions.push(sent - lastSend)
+                    } else {
+                        firstSend = sent
+                    }
+                    lastSend = sent
+                }
+                pendingFrames.push(device.queue.onSubmittedWorkDone())
+                step += 1
+                next += budget * due
+                if measure {
+                    if counts.submitted > 0 {
+                        intervals.push(tick - previousDraw)
+                    }
+                    previousDraw = tick
+                }
+                counts.submitted += 1
+                if tick > since {
+                    draws += 1
+                }
+                if last > 0 {
+                    gaps.push(tick - last)
+                }
+                last = tick
+            }
+            if measure && tick - startTick >= seconds * 1000 {
+                browser.Await(device.queue.onSubmittedWorkDone())
+                check(!lost && intervals.length > 0, "Device lost during refresh measurement")
+                counts.time = tick - startTick
+                counts.hz = (counts.callbacks - 1) * 1000 / counts.time
+                counts.fps = (counts.submitted - 1) * 1000 / (lastSend - firstSend)
+                counts.callbackDrawFps = (counts.submitted - 1) * 1000 / (previousDraw - startTick)
+                counts.submitMs = stats(submissions)
+                counts.arrivalMs = stats(arrivals)
+                counts.queueWaitMs = stats(queueWait)
+                counts.smoothMotion = smooth
+                if poses.length > 0 {
+                    counts.poseIntervalMs = stats(poses)
+                    counts.poseErrorMs = stats(errors)
+                }
+                counts.missedSlots = counts.skipped + counts.gapSlots
+                counts.intervalMs = stats(intervals)
+                counts.callbackMs = stats(callbacks)
+                counts.width = canvas.width
+                counts.height = canvas.height
+                counts.raf = true
+                counts.adapter = adapter.info.architecture
+                if live.market.physics {
+                    browser.Await(env.marketPhysics.verify(live.market))
+                }
+                return counts
+            }
+            let span = tick - since
+            if span >= 1000 && gaps.length > 0 {
+                counts.time += span
+                counts.fps = draws * 1000 / span
+                counts.hz = ticks * 1000 / span
+                counts.intervalMs = stats(gaps)
+                counts.recentSkipped = skips
+                let timing = live.market.info.timing
+                var detailLine = ""
+                if timing {
+                    detailLine = if !timing.available {
+                        "GPU timing unavailable · fixed detail\n"
+                    } else if timing.samples > 0 {
+                        timing.gpuMs.toFixed(2) + " ms GPU   ·   " + timing.targetMs.toFixed(2) + " ms target\n"
+                    } else {
+                        "Measuring GPU time…\n"
+                    }
+                }
+                status.textContent = "Meridian · Dock 07   /   Kuda scene3d\n2560 × 1440   ·   " + counts.fps.toFixed(1) + " fps submitted\n" + counts.hz.toFixed(1) + " Hz callbacks   ·   " + counts.intervalMs.p99.toFixed(2) + " ms p99\n" + skips + " missed slots   ·   " + live.market.info.actors + " couriers\n" + detailLine + "K camera guide    C reel    F fullscreen    H hide"
+                since = tick
+                draws = 0
+                ticks = 0
+                skips = 0
+                gaps.length = 0
+            }
+        }
+        browser.Throw("WebGPU device lost")
+    }
+    live.shots = []
+    let totals = browser.Object.{ pass: browser.New(env.Float64Array, n), begin: browser.New(env.Float64Array, n).fill(env.Number.POSITIVE_INFINITY), end: browser.New(env.Float64Array, n) }
     live.measure = true
     let pending = browser.Array()
     let intervals = browser.Array()
     let latency = browser.Array()
+    // A rounded-up timer spends part of the frame budget before the
+    // CPU can start. Wake just ahead of the boundary, then yield to the
+    // browser until that absolute instant. Never submit a frame early.
+    let posted = target && !params.has("timer") && params.get("clock") != "yield" && browser.Type(env.MessageChannel) == "function"
+    let channel = if posted {
+        browser.New(env.MessageChannel)
+    } else {
+        null
+    }
+    if channel {
+        channel.turns = 0
+        channel.busy = 0
+        channel.port1.onmessage = || {
+            channel.turns += 1
+            if env.performance.now() < channel.due {
+                channel.port2.postMessage(0)
+            } else {
+                channel.busy += env.performance.now() - channel.from
+                channel.done(0)
+            }
+        }
+    }
+    let precise = target && !params.has("timer") && (posted || (env.scheduler && browser.Type(env.scheduler.yield) == "function"))
+    // Wake before the release instant, then yield in small turns so GPU
+    // callbacks still run. The lead affects only the coarse timer.
+    let lead = env.Number(params.get("lead") ?? (if posted {
+        "2.5"
+    } else {
+        "0.5"
+    }
+    ))
+    check(env.Number.isFinite(lead) && lead >= 0 && lead <= 3, "timer lead must be in [0, 3] ms")
     let start = env.performance.now()
-    let schedule = browser.Object.{ start: start, met: 0 }
+    let schedule = browser.Object.{ start: start, met: 0, deadlines: browser.New(env.Uint32Array, n), wake: browser.Array(), finish: browser.Array(), streak: 0, worst: 0 }
     var last = start
     for i in 0..n {
         if pending.length == 3 {
@@ -366,36 +956,180 @@ func run() {
             last = now
         }
         if target {
-            let wait = start + i * 1000 / 120 - env.performance.now()
-            if wait > 0 {
+            let due = start + i * 1000 / 120
+            let wait = due - env.performance.now()
+            if precise {
+                let delay = env.Math.floor(wait - lead)
+                if delay > 0 {
+                    browser.Await(browser.New(env.Promise, |resolve: browser.Value| env.setTimeout(resolve, delay)))
+                }
+                if channel && env.performance.now() < due {
+                    browser.Await(browser.New(env.Promise, |resolve: browser.Value| {
+                        channel.from = env.performance.now()
+                        channel.due = due
+                        channel.done = resolve
+                        channel.port2.postMessage(0)
+                    }))
+                } else if !channel {
+                    while env.performance.now() < due {
+                        browser.Await(env.scheduler.yield())
+                    }
+                }
+            } else if wait > 0 {
                 browser.Await(browser.New(env.Promise, |resolve: browser.Value| env.setTimeout(resolve, env.Math.ceil(wait))))
             }
         }
         let before = env.performance.now()
+        if target {
+            schedule.wake.push(before - (start + i * 1000 / 120))
+        }
         submit(live, i + 60)
+        if i == 0 {
+            live.firstWake = before
+        }
+        if live.market && live.market.info.shot && live.currentShot != live.market.info.shot {
+            live.currentShot = live.market.info.shot
+            live.shots.push(browser.Object.{ name: live.currentShot, first: i })
+        }
         pending.push(completed(device.queue, before, latency, schedule, i))
+    }
+    if channel {
+        channel.port1.close()
+        channel.port2.close()
     }
     browser.Await(env.Promise.all(pending))
     let elapsed = env.performance.now() - start
-    let result = browser.Object.{ adapter: adapter.info.architecture, width: canvas.width, height: canvas.height, frames: n, indirect: params.has("gpu"), raf: paced, target: target, completionMs: stats(latency), elapsedMs: elapsed, fps: n * 1000 / elapsed, bytes: live.bytes / n, buildMs: stats(live.build), copyMs: stats(live.copy), replayMs: stats(live.replay), cpuMs: stats(live.cpu) }
+    // Report a failed submission before trying to validate its physics
+    // state or resolve queries from the corresponding frame.
+    let fault = browser.Await(device.popErrorScope())
+    if fault {
+        browser.Throw(fault.message)
+    }
+    device.pushErrorScope("validation")
+    shotStats(live, schedule, latency, start, target)
+    let result = browser.Object.{ shots: live.shots, adapter: adapter.info.architecture, width: canvas.width, height: canvas.height, frames: n, indirect: params.has("gpu") || port, raf: paced, target: target, completionMs: stats(latency.slice()), elapsedMs: elapsed, fps: n * 1000 / elapsed, bytes: live.bytes / n, buildMs: stats(live.build), copyMs: stats(live.copy), replayMs: stats(live.replay), cpuMs: stats(live.cpu.slice()) }
     if target {
         result.deadlines = schedule.met
+        result.preciseTimer = precise == true
+        result.timerSource = if posted {
+            "message"
+        } else if precise {
+            "yield"
+        } else {
+            "timeout"
+        }
+        result.timerLeadMs = if precise {
+            lead
+        } else {
+            null
+        }
+        if channel {
+            // Wall time while reposting messages includes work by other
+            // callbacks. It is an upper bound on time spent by the pump.
+            result.channelMsPerFrame = channel.busy / n
+            result.turnsPerFrame = channel.turns / n
+        }
+        result.wakeMs = stats(schedule.wake.slice())
+        result.scheduledMs = stats(schedule.finish.slice())
+        check(result.scheduledMs.within == result.deadlines, "inconsistent deadline counts")
+        result.longestMissRun = schedule.worst
     }
     if paced {
         result.intervalMs = stats(intervals)
     }
     if meter.set {
-        browser.Await(resolveTimes(device, meter, result))
+        browser.Await(resolveTimes(device, meter, result, live.shots, totals))
+    }
+    if live.market {
+        result.market = live.market.info
+        if live.market.physics {
+            browser.Await(env.marketPhysics.verify(live.market))
+            if meter.physics {
+                browser.Await(resolveTimes(device, meter.physics, result, live.shots, totals))
+                if meter.oil {
+                    browser.Await(resolveTimes(device, meter.oil, result, live.shots, totals))
+                }
+            }
+        }
+        if live.market.model || live.market.physics {
+            check(result.market.predictions == (n + 60) / 4 && result.market.accepted > 0 && result.market.peak > 0.01, "NeDO cable did not move")
+        }
+        if meter.temporal {
+            browser.Await(resolveTimes(device, meter.temporal, result, live.shots, totals))
+        }
+        if meter.overlay {
+            browser.Await(resolveTimes(device, meter.overlay, result, live.shots, totals))
+        }
+        if meter.tiles {
+            browser.Await(resolveTimes(device, meter.tiles, result, live.shots, totals))
+        }
+        if meter.water {
+            browser.Await(resolveTimes(device, meter.water, result, live.shots, totals))
+        }
+        if meter.reduce {
+            browser.Await(resolveTimes(device, meter.reduce, result, live.shots, totals))
+        }
+        if meter.contact {
+            browser.Await(resolveTimes(device, meter.contact, result, live.shots, totals))
+        }
+        if meter.composite {
+            browser.Await(resolveTimes(device, meter.bloom, result, live.shots, totals))
+            if meter.diffusion {
+                browser.Await(resolveTimes(device, meter.spread, result, live.shots, totals))
+                browser.Await(resolveTimes(device, meter.diffusion, result, live.shots, totals))
+            }
+            browser.Await(resolveTimes(device, meter.composite, result, live.shots, totals))
+        }
+        if meter.mirror {
+            browser.Await(resolveTimes(device, meter.mirror, result, live.shots, totals))
+        }
+        if meter.volume {
+            browser.Await(resolveTimes(device, meter.volume, result, live.shots, totals))
+        }
+        if meter.shadow {
+            browser.Await(resolveTimes(device, meter.shadow, result, live.shots, totals))
+            if meter.spots {
+                for pass in env.Object.values(meter.spots) {
+                    browser.Await(resolveTimes(device, pass, result, live.shots, totals))
+                }
+            }
+        }
+        if meter.work {
+            browser.Await(resolveTimes(device, meter.work, result, live.shots, totals))
+        }
     }
     if live.path {
         if live.path.timer {
-            browser.Await(resolveTimes(device, live.path.timer, result))
+            browser.Await(resolveTimes(device, live.path.timer, result, live.shots, totals))
         }
         browser.Await(verifyField(live, n + 59, result))
     }
+    if meter.set {
+        // A sum of GPU pass durations excludes resolve and present.
+        // Each pass is timed separately even on long camera routes.
+        let span = browser.New(env.Float64Array, n)
+        let misses = browser.Array()
+        for i in 0..n {
+            span[i] = (totals.end[i] - totals.begin[i]) / 1000000
+            check(span[i] >= 0, "invalid GPU span")
+            if target && !onTime(schedule.finish[i]) {
+                misses.push(browser.Object.{ frame: i, wakeMs: schedule.wake[i], cpuMs: live.cpu[i], gpuPassMs: totals.pass[i], gpuSpanMs: span[i], completionMs: latency[i], scheduledMs: schedule.finish[i] })
+            }
+        }
+        for group in live.shots {
+            group.gpuPassMs = stats(env.Array.from(totals.pass.subarray(group.first, group.first + group.frames)))
+            group.gpuSpanMs = stats(env.Array.from(span.subarray(group.first, group.first + group.frames)))
+        }
+        result.gpuPassMs = stats(env.Array.from(totals.pass))
+        result.gpuSpanMs = stats(env.Array.from(span))
+        if target {
+            misses.sort(|a: browser.Value, b: browser.Value| b.scheduledMs - a.scheduledMs)
+            result.slowestMisses = misses.slice(0, 16)
+        }
+    }
     let error = browser.Await(device.popErrorScope())
     if error {
-        browser.Throw(error)
+        browser.Throw(error.message)
     }
     check(!lost, "device lost")
     return result
@@ -404,6 +1138,9 @@ func run() {
 func report(result: browser.Value) {
     let env = browser.Global()
     env.document.querySelector("pre").textContent = env.JSON.stringify(result, null, 2)
+    if result.error {
+        env.document.body.classList.add("error")
+    }
     env.fieldResult = result
 }
 

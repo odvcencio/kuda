@@ -1,0 +1,402 @@
+// The shared std.camera controls produce relative inputs. Keep those
+// offsets separate from the base shot so an operator can steer a moving rig.
+pkg controls
+
+import (
+    x.browser
+    "./camera.mjs" as lens
+    "./scene3d.mjs" as renderer
+    "./tea.mjs" as tea
+    "./story.mjs" as story
+)
+
+func clamp(x: f64, low: f64, high: f64) -> f64 {
+    let m = browser.Global().Math
+    return m.max(low, m.min(high, x))
+}
+
+func reset(s: browser.Value) {
+    s.panX = 0
+    s.panY = 0
+    s.truck = 0
+    s.pedestal = 0
+    s.zoom = 1
+    s.glass = 1
+    s.aperture = 1
+    s.exposure = -0.24
+    s.roll = 0
+    s.shift = 0
+    s.focusM = 0
+    s.pull = null
+    s.token += 1
+    s.dirty = true
+}
+
+func focus(s: browser.Value, distance: f64) {
+    s.token += 1
+    let to = clamp(distance, 0.2, s.cam.far)
+    s.pull = browser.Object.{ from: s.cam.distance, to: to, start: browser.Global().performance.now() }
+    s.dirty = true
+}
+
+func pick(s: browser.Value, u: f64, v: f64) {
+    let env = browser.Global()
+    s.token += 1
+    let token = s.token
+    renderer.depthAt(s.renderer, u, v).then(|distance: f64| {
+        if token == s.token {
+            if distance > 0 {
+                focus(s, distance)
+            } else {
+                s.pull = null
+                s.focusM = 0
+                s.dirty = true
+            }
+            let ring = env.document.querySelector("#reticle")
+            if ring {
+                let r = s.canvas.getBoundingClientRect()
+                ring.style.left = (r.left + u * r.width) + "px"
+                ring.style.top = (r.top + v * r.height) + "px"
+                ring.animate([browser.Object.{ opacity: 0.95, scale: "1.45" }, browser.Object.{ opacity: 0.95, scale: "1", offset: 0.35 }, browser.Object.{ opacity: 0, scale: "1" }], 750)
+            }
+        }
+    }).catch(|err: browser.Value| env.console.error(err))
+}
+
+// Only a held frame can be photographed. Starting a new shot or moving
+// the lens cancels a pending trace and restores the live raster pass.
+func requestPortrait(s: browser.Value) {
+    if s.job || s.photograph || s.pendingPortrait {
+        if s.job {
+            s.job.aborted = true
+        }
+        s.photograph = false
+        s.pendingPortrait = false
+        s.dirty = true
+        return
+    }
+    s.paused = true
+    if s.physics {
+        s.physics.paused = true
+    }
+    s.pendingPortrait = true
+}
+
+func tracePortrait(s: browser.Value, job: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    if !env.marketPortrait {
+        let node = env.document.createElement("script")
+        node.type = "module"
+        node.src = "./geometry.mjs"
+        browser.Await(browser.New(env.Promise, |ok: browser.Value, fail: browser.Value| {
+            node.onload = ok
+            node.onerror = |error: browser.Value| fail(browser.New(env.Error, "Build geometry.mjs and transport.mjs to use the still camera"))
+            env.document.head.appendChild(node)
+        }))
+    }
+    if job.aborted {
+        return null
+    }
+    let progress = |count: f64, total: f64| {
+        if s.progress {
+            s.progress.textContent = "Developing  " + count + " / " + total
+        }
+    }
+    return browser.Await(env.marketPortrait(s, job, s.samples, progress))
+}
+
+func updatePortrait(s: browser.Value) {
+    if !s.paused || s.dirty {
+        if s.job {
+            s.job.aborted = true
+        }
+        s.photograph = false
+    }
+    if !s.paused {
+        s.pendingPortrait = false
+    }
+    if !s.pendingPortrait || s.job || s.dirty {
+        return
+    }
+    s.pendingPortrait = false
+    let job = browser.Object.{ aborted: false }
+    s.job = job
+    s.info.portrait = null
+    if s.progress {
+        s.progress.textContent = "Preparing still"
+    }
+    tracePortrait(s, job).then(|result: browser.Value| {
+        if s.progress {
+            s.progress.textContent = ""
+        }
+        if !job.aborted && result && !result.cancelled {
+            s.photograph = true
+            s.info.portrait = result
+        } else {
+            s.dirty = true
+        }
+    }).catch(|error: browser.Value| {
+        s.info.portrait = browser.Object.{ error: browser.Global().String(error) }
+        if s.progress {
+            s.progress.textContent = s.info.portrait.error
+        }
+        s.dirty = true
+    }).finally(|| {
+        s.job = null
+    })
+}
+
+func operate(s: browser.Value, code: str) -> bool {
+    let env = browser.Global()
+    if s.cam && story.operate(s, code) {
+        reset(s)
+        return true
+    }
+    if code.startsWith("Digit") && code != "Digit0" {
+        s.angle = env.Number(code[5]) - 1
+        s.reel = false
+        reset(s)
+    } else if code == "KeyT" && s.tea {
+        s.tea.origin = s.frame[66]
+        s.angle = 8
+        s.reel = false
+        s.paused = false
+        if s.physics {
+            s.physics.paused = false
+        }
+        reset(s)
+    } else if (code == "KeyV" || code == "KeyS") && s.tea {
+        s.captions = !s.captions
+    } else if code == "KeyP" && s.cam {
+        requestPortrait(s)
+        return true
+    } else if code == "KeyC" {
+        if s.reel {
+            s.angle = s.info.view - 1
+        }
+        s.reel = !s.reel
+        reset(s)
+    } else if code == "KeyK" || code == "Slash" {
+        env.document.body.classList.toggle("guide")
+    } else if code == "Space" {
+        s.paused = !s.paused
+        if s.physics {
+            s.physics.paused = s.paused
+        }
+    } else if !s.cam {
+        return false
+    } else if code == "KeyR" {
+        reset(s)
+    } else if code == "Digit0" {
+        s.focusM = 0
+        s.pull = null
+        s.token += 1
+    } else if code == "BracketLeft" || code == "BracketRight" {
+        s.aperture = clamp(s.aperture * (if code == "BracketLeft" {
+            0.84089642
+        } else {
+            1.18920712
+        }
+        ), 0.52, 5.5)
+    } else if code == "Comma" || code == "Period" {
+        s.exposure = clamp(s.exposure + (if code == "Comma" {
+            -0.25
+        } else {
+            0.25
+        }
+        ), -4, 4)
+    } else if code == "KeyQ" || code == "KeyE" {
+        s.roll += (if code == "KeyQ" {
+            -0.034906585
+        } else {
+            0.034906585
+        }
+        )
+    } else if code == "KeyZ" || code == "KeyX" {
+        s.glass = clamp(s.glass * (if code == "KeyZ" {
+            0.92592593
+        } else {
+            1.08
+        }
+        ), 0.5, 2.1)
+    } else if code == "KeyI" || code == "KeyO" {
+        s.shift = clamp(s.shift + (if code == "KeyI" {
+            0.04
+        } else {
+            -0.04
+        }
+        ), -0.72, 0.72)
+    } else {
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+@export("connect")
+func connect(s: browser.Value, canvas: browser.Value, params: browser.Value) {
+    let env = browser.Global()
+    let doc = env.document
+    s.canvas = canvas
+    s.token = 0
+    s.paused = false
+    s.names = ["Concourse", "Street", "Crane", "Courier", "Dolly zoom", "Focus pull", "Optics", "Wet deck", "Night Shift Diner"]
+    s.readout = doc.querySelector("#lens")
+    s.speaker = doc.querySelector("#speaker")
+    s.dialogue = doc.querySelector("#dialogue")
+    s.captions = !params.has("clean")
+    s.title = if s.captions {
+        doc.querySelector("#title")
+    } else {
+        null
+    }
+    s.titleAlpha = 0
+    s.line = -1
+    s.progress = doc.querySelector("#progress")
+    let n = env.Number(params.get("samples"))
+    s.samples = if env.Number.isInteger(n) && n > 0 && n <= 4096 {
+        n
+    } else {
+        32
+    }
+    if params.has("guide") {
+        doc.body.classList.add("guide")
+    }
+    canvas.setAttribute("aria-label", "Meridian · Dock 07. Press K for the camera guide. G to fly, WASD to move, Q and E to change height. Enter for nearby scenes. L starts Last Lift. Drag to look, scroll to dolly, shift-drag to pan, tap to focus. Space pauses the scene.")
+    if s.cam {
+        reset(s)
+        story.connect(s)
+        if params.has("portrait") {
+            requestPortrait(s)
+        }
+        let o = browser.Object.{  }
+        o.home = || {
+            story.operate(s, "KeyR")
+            reset(s)
+        }
+        o.onChange = || {
+            s.dirty = true
+        }
+        o.orbit = |x: f64, y: f64, z: f64| {
+            if s.story.mode == "roam" {
+                story.look(s, x, y, z)
+                return
+            }
+            s.panX += x
+            s.panY = clamp(s.panY + y, -1.4, 1.4)
+            s.zoom = clamp(s.zoom * z, 0.19, 3.2)
+        }
+        o.pan = |dx: f64, dy: f64| {
+            if s.story.mode == "roam" {
+                let m = env.Math
+                let w = s.story
+                w.x = clamp(w.x + dx * m.cos(w.yaw), -8192, 8192)
+                w.y = clamp(w.y + dy, 0.185, 400)
+                w.z = clamp(w.z + dx * m.sin(w.yaw), -8192, 8192)
+                return
+            }
+            s.truck = clamp(s.truck + dx, -16, 16)
+            s.pedestal = clamp(s.pedestal + dy, -9, 9)
+        }
+        o.onTap = |u: f64, v: f64| pick(s, u, v)
+        o.focus = |factor: f64| {
+            let base = if s.pull {
+                s.pull.to
+            } else {
+                s.cam.distance
+            }
+            focus(s, base * factor)
+        }
+        s.input = lens.controls(canvas, s.cam, o)
+    }
+    doc.addEventListener("keydown", |e: browser.Value| {
+        if !e.ctrlKey && !e.metaKey && !e.altKey && s.cam && story.movement(s, e.code) {
+            e.preventDefault()
+            return
+        }
+        if e.altKey || e.ctrlKey || e.metaKey || (e.repeat && (e.code == "Enter" || e.code == "KeyG" || e.code == "KeyV" || e.code == "KeyL" || e.code == "Space" || e.code == "KeyC" || e.code == "KeyP" || e.code == "KeyT" || e.code == "KeyS" || e.code == "KeyK" || e.code == "Slash")) {
+            return
+        }
+        if operate(s, e.code) {
+            e.preventDefault()
+        }
+    })
+}
+
+@export("update")
+func update(s: browser.Value) {
+    let env = browser.Global()
+    let now = env.performance.now()
+    if s.story {
+        story.prompt(s)
+    }
+    if s.title && s.tea {
+        let d = s.tea.time
+        let m = env.Math
+        let alpha = if s.story.mode == "story" {
+            m.max(0, m.min(1, (d + 7.45) * 2.1, (-4.42 - d) * 1.65))
+        } else {
+            0
+        }
+        if alpha != s.titleAlpha {
+            s.titleAlpha = alpha
+            s.title.style.opacity = alpha
+        }
+    }
+    if s.tea && s.dialogue && s.speaker {
+        let film = s.story.mode == "story" || (s.story.mode == "encounter" && s.story.event == "visit")
+        let listen = s.info.view == 9 && s.story.mode == "rig"
+        let line = if (listen || film) && s.captions {
+            tea.dialogue(s.tea)
+        } else {
+            -1
+        }
+        if line != s.line {
+            s.line = line
+            if line < 0 {
+                s.dialogue.textContent = ""
+                s.speaker.textContent = ""
+            } else {
+                let guest = s.tea.visitor
+                s.speaker.textContent = if line == 0 || line == 2 {
+                    s.crew[s.tea.vendor].name
+                } else {
+                    s.crew[guest.id].name
+                }
+                s.dialogue.textContent = s.tea.lines[guest.line][line]
+            }
+        }
+    }
+    if s.pull {
+        let t = (now - s.pull.start) / 365
+        lens.rackFocus(s.cam, s.pull.from, s.pull.to, t)
+        s.focusM = s.cam.focus
+        if t >= 1 {
+            s.pull = null
+        }
+        s.dirty = true
+    }
+    if s.pendingPortrait || s.job || s.photograph {
+        updatePortrait(s)
+    }
+    if !s.cam || !s.readout || !env.document.body.classList.contains("guide") || (!s.dirty && now < s.readoutAt) {
+        return
+    }
+    let state = if s.photograph {
+        "Portrait"
+    } else if s.paused {
+        "Still"
+    } else if s.reel {
+        "Reel"
+    } else {
+        "Live"
+    }
+    let c = s.cam
+    let label = if s.story.mode == "rig" {
+        s.info.view + "   " + s.names[s.info.view - 1]
+    } else {
+        s.info.shot
+    }
+    s.readout.textContent = state + "   /   " + label + "\n" + c.lens.toFixed(0) + " mm    ƒ/" + c.stop.toFixed(1) + "    " + c.distance.toFixed(2) + " m    " + s.exposure.toFixed(2) + " EV"
+    s.readoutAt = now + 100
+}

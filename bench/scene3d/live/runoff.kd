@@ -1,0 +1,350 @@
+// A fixed patch of shallow water on the central deck. The rain streak,
+// contact and first splash all use the same world position and clock.
+pkg runoff
+
+import (
+    x.browser
+    "./water.mjs" as water
+)
+
+const (
+    Drops: f64 = 336
+    Pairs: f64 = 128
+    Rate: f64 = 120
+)
+
+// Match the integer sequence in the rain vertex shader. Its operations
+// fit in u32, so large world coordinates do not move the impact points.
+func sample(i: f64, n: f64) -> f64 {
+    let p = (i * 1237 + n * 1021 + 71) % 4093
+    return (47 * p * p + 211 * p + 6631) % 4093
+}
+
+@export("setup")
+func setup(s: browser.Value, device: browser.Value, config: browser.Value) {
+    let env = browser.Global()
+    let field = water.create(device, browser.Object.{ width: 256, height: 768, x: -3.584, z: -10.752, cell: 0.028, depth: 0.018, hz: Rate, damping: 1.43 })
+    let buffer = browser.New(env.Float32Array, Pairs * 4)
+    let views = []
+    for i in 0..=Pairs {
+        views.push(buffer.subarray(0, i * 4))
+    }
+    let rain = browser.New(env.Float64Array, Drops * 5)
+    for i in 0..Drops {
+        let period = 54 + sample(i, 0) % 43
+        rain[i * 5] = period
+        rain[i * 5 + 1] = sample(i, 1) % period
+        rain[i * 5 + 2] = sample(i, 2) / 4093 * 6.63 - 3.315
+        rain[i * 5 + 3] = sample(i, 3) / 4093 * 20.8 - 10.4
+        rain[i * 5 + 4] = sample(i, 4) / 4093
+    }
+    let impact = browser.Object.{ ticks: 0, drops: 0, landings: 0, overflow: 0, cells: field.width * field.height }
+    s.runoff = browser.Object.{ field: field, device: device, rain: rain, feet: browser.New(env.Uint8Array, 2 * s.walkers), buffer: buffer, views: views, stats: impact, tick: -1 }
+    config.reflection.water = field
+    config.reflection.strength = 2.43
+}
+
+func push(r: browser.Value, x: f64, z: f64, radius: f64, delta: f64) {
+    if r.count >= Pairs {
+        r.stats.overflow += 1
+        return
+    }
+    let at = r.count * 4
+    r.buffer[at] = x
+    r.buffer[at + 1] = z
+    r.buffer[at + 2] = radius
+    r.buffer[at + 3] = delta
+    r.count += 1
+}
+
+// Hold the two horizontal boot axes with the touchdown point. The water
+// stays behind as the boot rises. Sample the reflection probe in the
+// same linear space as the rest of the wet deck.
+func resource(index: f64, value: browser.Value) -> browser.Value {
+    return browser.Object.{ binding: index, resource: browser.Object.{ buffer: value } }
+}
+
+@export("prepareSpray")
+func prepareSpray(s: browser.Value, target: browser.Value, depth: browser.Value) {
+    let r = s.runoff
+    let scene = s.renderer
+    let d = scene.device
+    let env = browser.Global()
+    let count = 2 * s.walkers
+    let data = browser.New(env.Float32Array, count * 8)
+    let upload = d.createBuffer(browser.Object.{ label: "Wet footprints", size: data.byteLength, usage: env.GPUBufferUsage.STORAGE + env.GPUBufferUsage.COPY_DST })
+    scene.owned.push(upload)
+    let bindings = [resource(0, scene.frame), resource(1, upload)]
+    if scene.probe {
+        let probe = scene.probe
+        let cube = if probe.prefilter {
+            probe.filtered.specular
+        } else {
+            probe.texture.createView(browser.Object.{ dimension: "cube" })
+        }
+        let filter = d.createSampler(browser.Object.{ minFilter: "linear", magFilter: "linear", mipmapFilter: "linear" })
+        bindings.push(browser.Object.{ binding: 2, resource: cube }, browser.Object.{ binding: 3, resource: filter })
+    }
+    let module = d.createShaderModule(browser.Object.{ code: sprayShader(!(!scene.probe)) })
+    let pipeline = d.createRenderPipeline(browser.Object.{ label: "Water at boot edges", layout: "auto", vertex: browser.Object.{ module: module, entryPoint: "motion" }, fragment: browser.Object.{ module: module, entryPoint: "light", targets: [target] }, primitive: browser.Object.{ topology: "triangle-strip" }, depthStencil: depth })
+    let group = d.createBindGroup(browser.Object.{ layout: pipeline.getBindGroupLayout(0), entries: bindings })
+    r.spray = browser.Object.{ data: data, upload: upload, group: group, pipeline: pipeline, count: count, previous: browser.New(env.Float32Array, count), ready: false, dirty: false, started: -1 }
+    r.stats.spray = 0
+}
+
+@export("drawSpray")
+func drawSpray(r: browser.Value, pass: browser.Value) {
+    let spray = r.spray
+    if !spray || !spray.ready {
+        return
+    }
+    pass.setPipeline(spray.pipeline)
+    pass.setBindGroup(0, spray.group)
+    pass.draw(130, spray.count)
+    pass.draw(4, spray.count * 48, 0, spray.count)
+}
+
+// Use the actual approach speed. Planting a teleported foot after
+// a cut must never look like a hammer blow.
+func strike(r: browser.Value, pose: browser.Value, at: f64, leg: f64, time: f64) {
+    let spray = r.spray
+    let m = browser.Global().Math
+    let dt = time - spray.started
+    if dt <= 0 || dt > 0.05 {
+        return
+    }
+    let speed = (spray.previous[leg] - pose[at + 13]) / dt
+    if speed <= 0.035 {
+        return
+    }
+    let data = spray.data
+    let p = 8 * leg
+    data[p] = pose[at + 12]
+    data[p + 1] = pose[at + 14]
+    data[p + 2] = time
+    data[p + 3] = m.min(1.24, m.sqrt(speed * 1.18))
+    data[p + 4] = pose[at]
+    data[p + 5] = pose[at + 2]
+    data[p + 6] = pose[at + 8]
+    data[p + 7] = pose[at + 10]
+    spray.dirty = true
+    spray.ready = true
+    spray.last = time
+    r.stats.spray += 1
+}
+
+func sprayShader(probe: bool) -> str {
+    var code = ""
+    code += "struct Frame \x7b\n"
+    code += "    view:mat4x4f, projection:mat4x4f, lightVP:mat4x4f,\n"
+    code += "    sun:vec4f, eye:vec4f, fog:vec4f, grid:vec4f, size:vec4f,\n"
+    code += "}\n"
+    code += "struct Step \x7b center:vec2f, time:f32, speed:f32, side:vec2f, fore:vec2f }\n"
+    code += "@group(0) @binding(0) var<uniform> f:Frame;\n"
+    code += "@group(0) @binding(1) var<storage,read> steps:array<Step>;\n"
+    code += "struct Splash \x7b\n"
+    code += "    @builtin(position) clip:vec4f,\n"
+    code += "    @location(0) view:vec3f,\n"
+    code += "    @location(1) normal:vec3f,\n"
+    code += "    @location(2) uv:vec2f,\n"
+    code += "    @location(3) alpha:f32,\n"
+    code += "    @location(4) @interpolate(flat) bead:u32,\n"
+    code += "}\n"
+    code += "fn hash(id:u32)->f32 \x7b\n"
+    code += "    var x=id*747796405u+2891336453u;\n"
+    code += "    x=((x>>((x>>28u)+4u))^x)*277803737u;\n"
+    code += "    return f32((x>>22u)^x)*2.3283064e-10;\n"
+    code += "}\n"
+    code += "@vertex fn motion(@builtin(vertex_index) vertex:u32,@builtin(instance_index) id:u32)->Splash \x7b\n"
+    code += "    let count=arrayLength(&steps);\n"
+    code += "    let bead=id>=count;\n"
+    code += "    let leg=id%count;\n"
+    code += "    let step=steps[leg];\n"
+    code += "    let age=f.size.z-step.time;\n"
+    code += "    let gone=Splash(vec4f(0.,0.,-1.,1.),vec3f(0),vec3f(0),vec2f(0),0.,0u);\n"
+    // The fastest droplet rises at 1.84 m/s. Allow for the heel-to-toe
+    // roll (12 ms), delayed breakup (18 ms) and full ballistic arc.
+    code += "    if step.speed<.01 || age<0. || age>.412 \x7b return gone; }\n"
+    code += "    let dist=length(vec2f(step.center.x,step.center.y)-f.eye.xz);\n"
+    code += "    if dist>9. \x7breturn gone;}\n"
+    code += "    let phase=step.time*9.7+f32(leg)*3.13;\n"
+    code += "    let k=id/count;\n"
+    code += "    let grain=leg*1877u+k*401u+u32(step.time*120.)*31u;\n"
+    code += "    var a=f32((vertex>>1u)%64u)*.09817477;\n"
+    code += "    if bead \x7ba=(f32(k)-hash(grain))*0.13089969;}\n"
+    code += "    let side=sin(a);\n"
+    code += "    let fore=cos(a);\n"
+    code += "    // Rounded heel, broad square toe. Scale with the courier.\n"
+    code += "    let rim=step.side*(sign(side)*sqrt(abs(side))*.107)+step.fore*(.047+sign(fore)*sqrt(abs(fore))*.178);\n"
+    code += "    let outward=normalize(step.side*side+step.fore*fore);\n"
+    code += "    let fan=.54+.24*sin(7.*a+phase)+.14*cos(13.*a-phase)+.08*sin(21.*a+2.*phase);\n"
+    code += "    let t=max(0.,age-(.5+.5*fore)*.012);\n"
+    code += "    let strength=step.speed*(.83+.17*side*side);\n"
+    code += "    let lift=strength*(.34+.6*fan);\n"
+    code += "    let run=strength*(.425+.56*fan);\n"
+    code += "    let range=(1.-smoothstep(3.8,9.,dist));\n"
+    code += "    var pos=step.center+rim;\n"
+    code += "    if !bead \x7b\n"
+    code += "        let top=f32(vertex&1u);\n"
+    code += "        let head=max(0.,t*(lift-4.905*t));\n"
+    code += "        pos+=outward*(.002+run*t*(.25+.75*top));\n"
+    code += "        let point=vec3f(pos.x,-.003+top*head,pos.y);\n"
+    code += "        let n=normalize(vec3f(-outward.x,.5+top*(.58+.47*fan),-outward.y));\n"
+    code += "        let alpha=.78*range*smoothstep(0.,.0045,head)*(.55+.45*fan);\n"
+    code += "        return Splash(f.projection*f.view*vec4f(point,1.),point-f.eye.xyz,n,vec2f(fan,top),alpha,0u);\n"
+    code += "    }\n"
+    code += "    // The tips break up at different instants. Ballistic flight ends\n"
+    code += "    // on the water plane. Only the motion blur is camera dependent.\n"
+    code += "    let q=hash(grain+1u);\n"
+    code += "    let h=hash(grain+2u);\n"
+    code += "    let delay=q*.018;\n"
+    code += "    let dt=t-delay;\n"
+    code += "    let vy=lift*(.95+.57*q)+.066;\n"
+    code += "    let y=dt*(vy-4.905*dt);\n"
+    code += "    if dt<=0. || y<=0. \x7breturn gone;}\n"
+    code += "    let v=outward*run*(.69+.91*h);\n"
+    code += "    pos+=outward*(.003+run*delay)+dt*v;\n"
+    code += "    let point=vec3f(pos.x,y-.003,pos.y);\n"
+    code += "    let uv=vec2f(f32(vertex&1u),f32(vertex>>1u))*2.-1.;\n"
+    code += "    let eye=f.view*vec4f(point,1.);\n"
+    code += "    let speed=(f.view*vec4f(v.x,vy-9.81*dt,v.y,0.)).xy;\n"
+    code += "    let tangent=normalize(speed+vec2f(.000001));\n"
+    code += "    let radius=(.00136+.00225*hash(grain+3u))*(.65+.35*strength);\n"
+    code += "    let stretch=.0023*length(speed);\n"
+    code += "    let edge=radius*uv.x*vec2f(tangent.y,-tangent.x)+(radius+stretch)*uv.y*tangent;\n"
+    code += "    let alpha=range*smoothstep(.0,.007,y)*radius/(radius+.33*stretch);\n"
+    code += "    return Splash(f.projection*vec4f(eye.xy+edge,eye.z,1.),point-f.eye.xyz,vec3f(tangent,0.),uv,alpha,1u);\n"
+    code += "}\n"
+    if probe {
+        code += "@group(0) @binding(2) var room:texture_cube<f32>;\n"
+        code += "@group(0) @binding(3) var glassFilter:sampler;\n"
+        code += "fn reflected(ray:vec3f) -> vec3f \x7breturn textureSampleLevel(room,glassFilter,ray,1.75).rgb;}\n"
+    } else {
+        code += "fn reflected(ray:vec3f) -> vec3f \x7b return mix(vec3f(.021,.035,.041),vec3f(.41,.65,.97),.5+.5*ray.y); }\n"
+    }
+    code += "@fragment fn light(v:Splash) -> @location(0) vec4f \x7b\n"
+    code += "    var alpha=v.alpha;\n"
+    code += "    var n=v.normal;\n"
+    code += "    var tint=.08;\n"
+    code += "    if v.bead==1u \x7b\n"
+    code += "        let r=dot(v.uv,v.uv);\n"
+    code += "        alpha*=1.-smoothstep(.64,1.,r);\n"
+    code += "        let t=v.normal.xy;\n"
+    code += "        let dir=vec3f(vec2f(t.y,-t.x)*v.uv.x+t*v.uv.y,sqrt(max(.0,1.-r)));\n"
+    code += "        n=transpose(mat3x3f(f.view[0].xyz,f.view[1].xyz,f.view[2].xyz))*dir;\n"
+    code += "        tint=.22;\n"
+    code += "    } else \x7b\n"
+    code += "        alpha*=mix(.24,.79,smoothstep(.06,.94,v.uv.y));\n"
+    code += "        alpha+=.38*smoothstep(.8,1.,v.uv.y)*v.alpha;\n"
+    code += "    }\n"
+    code += "    if alpha<.002 \x7bdiscard;}\n"
+    code += "    let view=normalize(v.view);\n"
+    code += "    let m=normalize(n);\n"
+    code += "    let ray=reflect(view,m);\n"
+    code += "    let edge=1.-abs(dot(view,m));\n"
+    code += "    let fresnel=.021+.979*edge*edge*edge*edge*edge;\n"
+    code += "    let glass=mix(vec3f(.028,.067,.086),reflected(ray),clamp(tint+fresnel,0.,1.));\n"
+    code += "    let steel=pow(max(0.,dot(ray,normalize(vec3f(-.43,.64,.53)))),96.);\n"
+    code += "    let lamp=pow(max(0.,dot(ray,normalize(vec3f(.68,.69,-.29)))),64.);\n"
+    code += "    let glow=1.45*glass+vec3f(.038,.092,.14)*fresnel+steel*vec3f(3.,4.8,6.15)+lamp*vec3f(5.85,3.45,1.335);\n"
+    code += "    return vec4f(glow*alpha,alpha);\n"
+    code += "}\n"
+    return code
+}
+
+// Trigger on a boot returning to stance. Heel and toe move the water
+// outwards. A foot planted at start or held still contributes no energy.
+func footsteps(r: browser.Value, s: browser.Value) {
+    let pose = s.pose
+    let m = browser.Global().Math
+    for i in 0..s.walkers {
+        for k in 0..2 {
+            let at = 16 * (1 + s.stride * i + 10 + k)
+            let x = pose[at + 12]
+            let y = pose[at + 13]
+            let z = pose[at + 14]
+            let leg = 2 * i + k
+            let scale2 = pose[at] * pose[at] + pose[at + 2] * pose[at + 2]
+            let down = scale2 > 0.01 && y > 0 && y * y <= 0.00819 * scale2
+            if down && r.feet[leg] == 1 && m.abs(x) < 3.417 && m.abs(z) < 10.55 {
+                let dx = pose[at + 8]
+                let dz = pose[at + 10]
+                push(r, x - 0.056 * dx, z - 0.056 * dz, 0.134, -0.0093)
+                push(r, x + 0.126 * dx, z + 0.126 * dz, 0.11, -0.0069)
+                r.stats.landings += 1
+                if r.spray {
+                    strike(r, pose, at, leg, s.frame[66])
+                }
+            }
+            if r.spray {
+                r.spray.previous[leg] = y
+            }
+            r.feet[leg] = if y < 0.33 && !down {
+                1
+            } else {
+                0
+            }
+        }
+    }
+}
+
+func advance(r: browser.Value, enc: browser.Value, tick: f64) {
+    let rain = r.rain
+    for i in 0..Drops {
+        let p = i * 5
+        if (tick + rain[p + 1]) % rain[p] == 0 {
+            let size = rain[p + 4]
+            push(r, rain[p + 2], rain[p + 3], 0.048 + 0.027 * size, -0.00144 - 0.00276 * size)
+            r.stats.drops += 1
+        }
+    }
+    water.step(r.field, enc, r.views[r.count])
+    r.tick = tick
+    r.stats.ticks += 1
+    r.count = 0
+}
+
+@export("encode")
+func encode(s: browser.Value, enc: browser.Value) {
+    let r = s.runoff
+    let tick = browser.Global().Math.round(s.frame[66] * Rate)
+    if tick == r.tick {
+        return
+    }
+    // On slower displays, advance the fixed clock for missed frames.
+    // A seek starts from the current surface without replaying the world.
+    r.count = 0
+    if r.tick >= 0 && tick > r.tick + 1 && tick <= r.tick + 6 {
+        for i in (r.tick + 1)..tick {
+            let prior = r.device.createCommandEncoder()
+            advance(r, prior, i)
+            r.device.queue.submit([prior.finish()])
+        }
+    }
+    let spray = r.spray
+    if tick < r.tick || tick > r.tick + 6 {
+        r.feet.fill(0)
+        if spray {
+            spray.data.fill(0)
+            spray.ready = false
+            spray.started = -1
+        }
+    }
+    footsteps(r, s)
+    if spray {
+        if spray.ready && s.frame[66] - spray.last > 0.412 {
+            spray.ready = false
+        }
+        spray.started = s.frame[66]
+        if spray.dirty {
+            r.device.queue.writeBuffer(spray.upload, 0, spray.data)
+            spray.dirty = false
+        }
+    }
+    advance(r, enc, tick)
+}
+
+@export("destroy")
+func destroy(s: browser.Value) {
+    water.destroy(s.runoff.field)
+}

@@ -1,0 +1,439 @@
+// Device-resident wind, two-contact impacts and cable animation.
+// The renderer consumes both joint and light buffers in the same submission.
+pkg physics
+
+import (
+    x.browser
+    "./nedo_graph.mjs" as graph
+    "./nedo_gpu.mjs" as gpu
+    "./solver.mjs" as solver
+    "./graph_gpu.mjs" as predictor
+    "./scene3d.mjs" as scene3d
+    "./viscosity.mjs" as viscosity
+)
+
+func kernel(s: browser.Value, module: browser.Value, name: str, slots: browser.Value, buffers: browser.Value) -> browser.Value {
+    let pipeline = s.device.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: module, entryPoint: name } })
+    let entries = browser.Array()
+    for i in 0..slots.length {
+        entries.push(browser.Object.{ binding: slots[i], resource: browser.Object.{ buffer: buffers[i] } })
+    }
+    let bind = s.device.createBindGroup(browser.Object.{ layout: pipeline.getBindGroupLayout(0), entries: entries })
+    return browser.Object.{ pipeline: pipeline, group: bind }
+}
+
+func dispatch(pass: browser.Value, k: browser.Value, count: f64) {
+    pass.setPipeline(k.pipeline)
+    pass.setBindGroup(0, k.group)
+    pass.dispatchWorkgroups(count)
+}
+
+// Use the same sequence of pressure projections and contact refinements as
+// the standard solvers. Only the small coarse-grid predictors are changed.
+func runStage(pass: browser.Value, pipeline: browser.Value, groups: f64) {
+    pass.setPipeline(pipeline)
+    pass.dispatchWorkgroups(groups)
+}
+
+func project(s: browser.Value, pass: browser.Value) {
+    let wind = s.wind
+    let pairs = s.impacts
+    if !s.pressure || s.pressure.mode == "reference" {
+        solver.encodeFluidGPU(wind, pass, s.iterations)
+    } else {
+        if wind.closed {
+            browser.Throw("closed pressure solver")
+        }
+        let k = wind.kernels
+        let count = wind.cells / 128
+        pass.setBindGroup(0, wind.groups[0])
+        runStage(pass, k.advect, count)
+        runStage(pass, k.divergence, count)
+        for i in 0..s.iterations {
+            pass.setBindGroup(0, wind.groups[i % 2])
+            runStage(pass, k.jacobi, count)
+        }
+        let last = wind.groups[s.iterations % 2]
+        pass.setBindGroup(0, last)
+        runStage(pass, k.restrictGrid, wind.cells / 64)
+        predictor.encode(s.pressure, pass)
+        pass.setBindGroup(0, last)
+        runStage(pass, k.prolong, count)
+        runStage(pass, k.fit, 1)
+        runStage(pass, k.project, count)
+    }
+    if !s.contacts || s.contacts.mode == "reference" {
+        solver.encodeContactPairsGPU(pairs, pass)
+    } else {
+        if pairs.closed {
+            browser.Throw("closed contact solver")
+        }
+        let groups = browser.Global().Math.ceil(pairs.count / 64)
+        pass.setBindGroup(0, pairs.group)
+        runStage(pass, pairs.kernels.solve, groups)
+        predictor.encode(s.contacts, pass)
+        pass.setBindGroup(0, pairs.group)
+        runStage(pass, pairs.kernels.refine, groups)
+    }
+}
+
+func encode(s: browser.Value, enc: browser.Value) {
+    if s.profileOil {
+        let t = s.liquid.tea
+        let name = if t.wet && t.flowing {
+            "oil"
+        } else {
+            "idleOil"
+        }
+        let sheet = enc.beginComputePass(browser.Object.{ label: name })
+        viscosity.encode(s.liquid, sheet)
+        sheet.end()
+    }
+    let pass = enc.beginComputePass(browser.Object.{ label: "physics" })
+    if s.liquid && !s.profileOil {
+        viscosity.encode(s.liquid, pass)
+    }
+    if s.paused {
+        dispatch(pass, s.animate, 1)
+        pass.end()
+        return
+    }
+    dispatch(pass, s.drive, 32)
+    project(s, pass)
+    if s.polish {
+        dispatch(pass, s.polish, 1)
+    }
+    if s.sample != s.prior {
+        dispatch(pass, s.residual, 1)
+        predictor.encode(s.tether, pass)
+        dispatch(pass, s.accept, 1)
+        s.prior = s.sample
+    }
+    dispatch(pass, s.animate, 1)
+    pass.end()
+}
+
+@export("setupPhysics")
+func setup(scene: browser.Value, params: browser.Value, weights: browser.Value) {
+    let env = browser.Global()
+    let renderer = scene.renderer
+    let device = renderer.device
+    let usage = env.GPUBufferUsage
+    let alg = params.get("physics")
+    let neural = alg == "nedo"
+    var mode = "none"
+    var passes = 0
+    let model = browser.Await(graph.loadNedo(weights))
+    let net = gpu.createNedoGPU(device, model)
+    var host = false
+    if neural {
+        mode = "nedo"
+        host = net
+        passes = 2
+    } else if alg == "coarse" {
+        mode = "coarse"
+    } else if alg != "direct" {
+        browser.Throw("choose physics=nedo, coarse or direct")
+    }
+    var iterations = 8
+    if params.has("iterations") {
+        iterations = env.Number(params.get("iterations"))
+    }
+    if !env.Number.isSafeInteger(iterations) || iterations < 1 || iterations > 1024 {
+        browser.Throw("invalid pressure solve")
+    }
+    let s = browser.Object.{ device: device, prior: -1, iterations: iterations, params: browser.New(env.Uint32Array, 4) }
+    s.time = browser.New(env.Float32Array, s.params.buffer)
+    s.params[1] = scene.anchor
+    s.params[2] = 256
+    if scene.lights.length > 0 {
+        s.params[2] = scene.bulb
+    }
+    s.wind = solver.createFluidGPU(device, host, 16, 0.1, mode)
+    s.impacts = solver.createContactPairsGPU(device, host, 64, passes)
+    let chain = graph.createNedoGraph(model, [0, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 20], [1, 0, 2, 1, 3, 2, 4, 3, 5, 4, 6, 5, 7, 6, 8, 7, 9, 8, 10, 9], [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    s.cable = gpu.bindNedoGPU(net, chain)
+    let route = params.get("network")
+    s.pressure = predictor.prepare(s.wind.graph, route)
+    s.contacts = predictor.prepare(s.impacts.graph, route)
+    s.tether = predictor.prepare(s.cable, route)
+    scene.info.network = browser.Object.{ cable: s.tether.mode, pressure: if s.pressure {
+        s.pressure.mode
+    } else {
+        mode
+    }, contacts: if s.contacts {
+        s.contacts.mode
+    } else {
+        "direct"
+    }
+    }
+    s.uniform = device.createBuffer(browser.Object.{ size: 16, usage: usage.UNIFORM + usage.COPY_DST })
+    s.state = device.createBuffer(browser.Object.{ size: 368, usage: usage.STORAGE + usage.COPY_SRC })
+    let shader = device.createShaderModule(browser.Object.{ code: cableShader() })
+    renderer.owned.push(s.uniform, s.state, browser.Object.{ destroy: || {
+        solver.destroySolverGPU(s.wind)
+        solver.destroySolverGPU(s.impacts)
+        gpu.destroyNedoGPU(s.cable)
+        gpu.destroyNedoGPU(net)
+    } })
+    if neural && !params.has("rawcontacts") {
+        s.baseline = device.createBuffer(browser.Object.{ size: 256, usage: usage.STORAGE + usage.COPY_SRC })
+        renderer.owned.push(s.baseline)
+        s.polish = kernel(s, shader, "polish", [7, 8, 9], [s.impacts.pairs, s.impacts.solution, s.baseline])
+    }
+    s.drive = kernel(s, shader, "drive", [0, 6, 7], [s.uniform, s.wind.velocity, s.impacts.pairs])
+    s.residual = kernel(s, shader, "residual", [0, 1, 2, 6, 7], [s.uniform, s.state, s.cable.gradient, s.wind.flow, s.impacts.solution])
+    s.accept = kernel(s, shader, "acceptStep", [1, 2, 3, 6, 7], [s.state, s.cable.gradient, s.cable.step, s.wind.flow, s.impacts.solution])
+    s.animate = kernel(s, shader, "animate", [0, 1, 4, 5], [s.uniform, s.state, renderer.poses, renderer.lights])
+    if scene.tea {
+        let enabled = neural && !params.has("directOil")
+        let mesh = scene3d.vertexBuffer(renderer, scene.tea.fluid)
+        s.liquid = viscosity.build(device, net, scene.tea, mesh, enabled, params.get("oilNetwork"))
+        s.profileOil = params.has("profileOil") && !params.has("live")
+        for resource in s.liquid.owned {
+            renderer.owned.push(resource)
+        }
+        scene.info.oilSolver = if enabled {
+            "nedo"
+        } else {
+            "direct"
+        }
+    }
+    let before = renderer.beforeCull
+    renderer.beforeCull = |enc: browser.Value| {
+        if before {
+            before(enc)
+        }
+        encode(s, enc)
+    }
+    scene.physics = s
+    scene.model = false
+    scene.info.physics = alg
+    scene.info.pressureIterations = iterations
+}
+
+@export("preparePhysics")
+func prepare(s: browser.Value, i: f64) {
+    s.sample = browser.Global().Math.floor(i / 4)
+    s.time[0] = i / 120
+    s.params[3] = i % 4
+    s.device.queue.writeBuffer(s.uniform, 0, s.params)
+}
+
+// Inspect real solver outputs once after draining the timed submissions.
+@export("verifyPhysics")
+func verify(scene: browser.Value) {
+    let env = browser.Global()
+    let s = scene.physics
+    let d = s.device
+    let usage = env.GPUBufferUsage
+    let out = d.createBuffer(browser.Object.{ size: 16 + 1024 + 65536 + 256, usage: usage.MAP_READ + usage.COPY_DST })
+    let enc = d.createCommandEncoder()
+    enc.copyBufferToBuffer(s.state, 0, out, 0, 16)
+    enc.copyBufferToBuffer(s.impacts.solution, 0, out, 16, 1024)
+    enc.copyBufferToBuffer(s.wind.flow, 0, out, 1040, 65536)
+    if s.polish {
+        enc.copyBufferToBuffer(s.baseline, 0, out, 66576, 256)
+    }
+    d.queue.submit([enc.finish()])
+    browser.Await(out.mapAsync(env.GPUMapMode.READ))
+    let data = out.getMappedRange()
+    let counts = browser.New(env.Uint32Array, data)
+    let a = browser.New(env.Float32Array, data)
+    let info = scene.info
+    info.predictions = counts[0]
+    info.accepted = counts[1]
+    info.peak = a[2]
+    var contacts = 0.0
+    var refined = 0
+    for i in 0..64 {
+        contacts += a[4 * i + 6]
+        refined += a[4 * i + 7]
+    }
+    info.contactRms = env.Math.sqrt(contacts / 128)
+    info.refinedPairs = refined
+    if s.polish {
+        var prior = 0.0
+        var corrected = 0
+        for i in 0..64 {
+            let before = a[16644 + i]
+            prior += before
+            if a[4 * i + 6] < before {
+                corrected += 1
+            }
+        }
+        info.initialContactRms = env.Math.sqrt(prior / 128)
+        info.correctedPairs = corrected
+        if !env.Number.isFinite(prior) || contacts > prior || info.contactRms > 0.000001 {
+            out.unmap()
+            out.destroy()
+            browser.Throw("contact correction failed to converge")
+        }
+    }
+    var norm = 0.0
+    for i in 0..4096 {
+        var stride = 1
+        var div = 0.0
+        for j in 0..3 {
+            var prev = i - stride
+            if env.Math.floor(i / stride) % 16 == 0 {
+                prev += 16 * stride
+            }
+            div += a[260 + i * 4 + j] - a[260 + prev * 4 + j]
+            stride *= 16
+        }
+        norm += div * div
+    }
+    info.divergenceRms = env.Math.sqrt(norm / 4096)
+    let valid = env.Number.isFinite(a[3] + info.divergenceRms + info.contactRms + info.peak)
+    out.unmap()
+    out.destroy()
+    if s.tether.audit {
+        let cable = browser.Await(predictor.verify(s.tether))
+        let paired = browser.Await(predictor.verify(s.contacts))
+        let pressure = browser.Await(predictor.verify(s.pressure))
+        info.parity = browser.Object.{ cable: cable, contacts: paired, pressure: pressure }
+    }
+    if s.liquid {
+        info.oilSolve = browser.Await(viscosity.verify(s.liquid))
+    }
+    if !valid || info.peak < 0.01 || info.accepted == 0 || norm <= 0 {
+        browser.Throw("invalid GPU physics result")
+    }
+}
+
+func main() {
+    let env = browser.Global()
+    env.marketPhysics = browser.Object.{ setup: setup, prepare: prepare, verify: verify }
+}
+
+func cableShader() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "struct State " + open + "\n"
+    code += "    attempts: u32, accepted: u32, peak: f32, feedback: f32,\n"
+    code += "    offset: array<vec4f,11>, previous: array<vec4f,11>\n"
+    code += "}\n"
+    code += "struct Params " + open + " time: f32, anchor: u32, light: u32, phase: u32 }\n"
+    code += "@group(0) @binding(0) var<uniform> cfg: Params;\n"
+    code += "@group(0) @binding(1) var<storage,read_write> state: State;\n"
+    code += "@group(0) @binding(2) var<storage,read_write> gradient: array<f32>;\n"
+    code += "@group(0) @binding(3) var<storage,read_write> step: array<f32>;\n"
+    code += "@group(0) @binding(4) var<storage,read_write> pose: array<mat4x4f>;\n"
+    code += "@group(0) @binding(5) var<storage,read_write> lights: array<f32>;\n"
+    code += "@group(0) @binding(6) var<storage,read_write> field: array<vec4f>;\n"
+    code += "@group(0) @binding(7) var<storage,read_write> contacts: array<vec4f>;\n"
+    code += "\n"
+    code += "@group(0) @binding(8) var<storage,read_write> impulses: array<vec4f>;\n"
+    code += "@group(0) @binding(9) var<storage,read_write> baseline: array<f32>;\n"
+    code += "\n"
+    code += "// A learned search direction can lower energy yet leave visible slip.\n"
+    code += "// Solve the remaining coupled increment on the current active set.\n"
+    code += "@compute @workgroup_size(64)\n"
+    code += "fn polish(@builtin(global_invocation_id) id:vec3u) " + open + "\n"
+    code += "    let i = id.x;\n"
+    code += "    if (i >= arrayLength(&impulses)) " + open + " return; }\n"
+    code += "    let prior = impulses[i];\n"
+    code += "    baseline[i] = prior.z;\n"
+    code += "    if (prior.z <= 1e-14) " + open + " return; }\n"
+    code += "    let a = contacts[4u*i].xyz;\n"
+    code += "    let rhs = contacts[4u*i+1u].xy;\n"
+    code += "    let residual = rhs + a.xy*prior.xy + a.z*prior.yx;\n"
+    code += "    let det = a.x*a.y-a.z*a.z;\n"
+    code += "    var next = prior.xy + (a.z*residual.yx-a.yx*residual)/det;\n"
+    code += "    if (any(next<vec2f(0))) " + open + "\n"
+    code += "        let single = max(vec2f(0),-rhs/a.xy);\n"
+    code += "        next = select(vec2f(0,single.y),vec2f(single.x,0),rhs.y+a.z*single.x>=0.0);\n"
+    code += "    }\n"
+    code += "    let r = min(next,(rhs+a.xy*next+a.z*next.yx)/a.xy);\n"
+    code += "    let err = dot(r,r);\n"
+    code += "    if (err<prior.z) " + open + " impulses[i] = vec4f(next,err,prior.w); }\n"
+    code += "}\n"
+    // Time-varying periodic wind and independent two-contact stacks.
+    // Each pair has off-center normal impulses with an arm of 0.1 units.
+    code += "@compute @workgroup_size(128)\n"
+    code += "fn drive(@builtin(global_invocation_id) id: vec3u) " + open + "\n"
+    code += "    let i = id.x;\n"
+    code += "    let k = vec3f(f32(3u*i))+vec3f(0,1,2);\n"
+    code += "    let v = cos(k*0.57+cfg.time)+0.65*sin(k*1.217-0.7*cfg.time);\n"
+    code += "    field[i] = vec4f(v,0);\n"
+    code += "    if (i < 64u) " + open + "\n"
+    code += "        let t = cfg.time+f32(i);\n"
+    code += "        contacts[4u*i] = vec4f(1.01,2.02,-0.99,0);\n"
+    code += "        contacts[4u*i+1u] = vec4f(-1.0+0.15*sin(t*0.46),0.07*cos(t*0.24),0,0);\n"
+    code += "        contacts[4u*i+2u] = vec4f(0,1,0,0);\n"
+    code += "        contacts[4u*i+3u] = vec4f(0,1,0,0);\n"
+    code += "    }\n"
+    code += "}\n"
+    code += "\n"
+    code += "@compute @workgroup_size(16)\n"
+    code += "fn residual(@builtin(local_invocation_index) j: u32) " + open + "\n"
+    code += "    if (j == 0u || j >= 10u) " + open + " return; }\n"
+    code += "    let a = state.offset[j].yz;\n"
+    code += "    let neighbors = state.offset[j-1u].yz+state.offset[j+1u].yz;\n"
+    code += "    let phase = f32(j);\n"
+    code += "    let t = cfg.time-f32(cfg.phase)/120.0;\n"
+    code += "    let envelope = sin(phase*0.314159265);\n"
+    code += "    let force = vec2f(0.038*sin(t*3.5+phase*0.51),0.14*cos(t*2.7+phase*0.28));\n"
+    code += "    let gust = field[2048u+37u*j].yz*0.022;\n"
+    code += "    let shock = vec2f(0.035*(contacts[j].x-2.0),0.0);\n"
+    code += "    let g = a-0.32*neighbors-envelope*(force+gust+shock);\n"
+    code += "    gradient[3u*j+1u] = g.x;\n"
+    code += "    gradient[3u*j+2u] = g.y;\n"
+    code += "}\n"
+    code += "\n"
+    code += "fn delta(j: u32) -> vec2f " + open + "\n"
+    code += "    return vec2f(step[3u*j+1u],step[3u*j+2u]);\n"
+    code += "}\n"
+    code += "\n"
+    code += "@compute @workgroup_size(1)\n"
+    code += "fn acceptStep() " + open + "\n"
+    code += "    var slope = 0.0;\n"
+    code += "    var curvature = 0.0;\n"
+    code += "    for (var j = 1u; j < 10u; j++) " + open + "\n"
+    code += "        let d = delta(j);\n"
+    code += "        slope += dot(d,vec2f(gradient[3u*j+1u],gradient[3u*j+2u]));\n"
+    code += "        curvature += dot(d,d-0.32*(delta(j-1u)+delta(j+1u)));\n"
+    code += "    }\n"
+    code += "    state.attempts++;\n"
+    code += "    var rate = 0.0;\n"
+    code += "    if (slope < 0 && curvature > 0) " + open + "\n"
+    code += "        rate = min(1.0,-slope/curvature);\n"
+    code += "        state.accepted++;\n"
+    code += "    }\n"
+    code += "    for (var j = 1u; j < 10u; j++) " + open + "\n"
+    code += "        let old = state.offset[j];\n"
+    code += "        state.previous[j] = old;\n"
+    code += "        let next = clamp(old.yz+rate*delta(j),vec2f(-0.55),vec2f(0.55));\n"
+    code += "        state.offset[j] = vec4f(0,next,0);\n"
+    code += "    }\n"
+    code += "    state.peak = max(state.peak,length(state.offset[5].yz));\n"
+    code += "    state.feedback = field[2233].z+contacts[5].x;\n"
+    code += "}\n"
+    code += "\n"
+    code += "fn sampleJoint(j: u32) -> vec3f " + open + "\n"
+    code += "    return mix(state.previous[j].xyz,state.offset[j].xyz,f32(cfg.phase+1u)*0.25);\n"
+    code += "}\n"
+    code += "\n"
+    code += "@compute @workgroup_size(16)\n"
+    code += "fn animate(@builtin(local_invocation_index) j: u32) " + open + "\n"
+    code += "    if (j > 10u) " + open + " return; }\n"
+    code += "    let a = sampleJoint(j);\n"
+    code += "    pose[cfg.anchor+j] = mat4x4f(vec4f(1,0,0,0),vec4f(0,1,0,0),vec4f(0,0,1,0),vec4f(a,1));\n"
+    code += "    if (j == 5u && cfg.light < 256u) " + open + "\n"
+    code += "        lights[cfg.light+1u] = 3.82+a.y;\n"
+    code += "        lights[cfg.light+2u] = 1.0+a.z;\n"
+    code += "    }\n"
+    code += "    if (j < 10u) " + open + "\n"
+    code += "        let b = sampleJoint(j+1u);\n"
+    code += "        let mid = (f32(j)-4.5)*0.73;\n"
+    code += "        let h = 4.51+0.08*(mid*mid+0.365*0.365);\n"
+    code += "        let d = vec3f(0.73,0.16*mid*0.73,0)+b-a;\n"
+    code += "        let x = normalize(cross(vec3f(0,1,0),d));\n"
+    code += "        let y = normalize(cross(d,x));\n"
+    code += "        let pos = vec3f(mid,h,1)+0.5*(a+b);\n"
+    code += "        pose[cfg.anchor+11u+j] = mat4x4f(vec4f(x,0),vec4f(y,0),vec4f(d+0.01*normalize(d),0),vec4f(pos,1));\n"
+    code += "    }\n"
+    code += "}\n"
+    return code
+}

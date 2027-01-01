@@ -1,0 +1,1191 @@
+// A free surface clipped against the cup profile and a falling viscous
+// sheet. Build the topology once. Only the 32-byte vertices change.
+pkg pour
+
+import x.browser
+
+const (
+    Sides = 20
+    Steps = 28
+    Pool = 16
+    Rim = 0.076
+    Lip = 0.082
+    Hz = 120
+    HalfGravity = 4.905
+)
+
+func ramp(a: f64, b: f64, x: f64) -> f64 {
+    let m = browser.Global().Math
+    let t = m.max(0, m.min(1, (x - a) / (b - a)))
+    return t * t * (3 - 2 * t)
+}
+
+func grid(mesh: browser.Value, base: f64, rows: f64, invert: bool) {
+    for i in 0..rows {
+        for j in 0..Sides {
+            let k = base + i * (Sides + 1) + j
+            let r = k + Sides + 1
+            if invert {
+                mesh.indices.push(k, r, k + 1, k + 1, r, r + 1)
+            } else {
+                mesh.indices.push(k, k + 1, r, k + 1, r + 1, r)
+            }
+        }
+    }
+}
+
+// A single fan and 63 annuli. Adjacent sectors share vertices,
+// including at the seam. The vertex buffer stays on the device.
+func bowl(s: browser.Value, t: browser.Value, layer: f64) {
+    let mesh = s.batch(s, layer, 1, 1, 0.027)
+    mesh.gloss = 0.982
+    mesh.reflect = false
+    mesh.motionExtent = [0.094, 0.072, 0.094]
+    t.basin = mesh
+    for i in 0..(1 + 64 * 96 + 72 * 49) {
+        mesh.vertices.push(0, 0, 0, 0, 1, 0, 0, 0)
+    }
+    for i in 0..64 {
+        for j in 0..96 {
+            let a = 1 + 96 * i + j
+            let b = 1 + 96 * i + (j + 1) % 96
+            if i == 0 {
+                mesh.indices.push(0, b, a)
+            } else {
+                mesh.indices.push(a - 96, b - 96, a, b - 96, b, a)
+            }
+        }
+    }
+    // Three attached caps per pocket. Share a pole vertex and
+    // wrap each twelve-sided ring. No new material or draw call.
+    for k in 0..72 {
+        let base = 1 + 64 * 96 + k * 49
+        for i in 0..4 {
+            for j in 0..12 {
+                let a = base + 1 + 12 * i + j
+                let b = base + 1 + 12 * i + (j + 1) % 12
+                if i == 0 {
+                    mesh.indices.push(base, b, a)
+                } else {
+                    mesh.indices.push(a - 12, b - 12, a, b - 12, b, a)
+                }
+            }
+        }
+    }
+    s.attach(mesh, t.spill, 0, 0, 0, 1, 1, 1, [1, 1, 1], 0, 0)
+}
+
+// The opaque mesh already supplies depth and motion. Carry the same
+// optical surface across the launch chord and the first thirteen intervals
+// of the falling sheet. The destination keeps its original alpha.
+func setupPool(s: browser.Value) {
+    let r = s.renderer
+    let t = s.tea
+    let d = r.device
+    let mesh = r.streams.get(t.fluid)
+    let count = Pool * Sides * 6
+    let turning = count + 13 * Sides * 6
+    if mesh.instances != 1 || mesh.count < turning || t.slice != (Pool + 1) * (Sides + 1) {
+        browser.Throw("invalid cup surface layout")
+    }
+    let sky = !(!r.panorama)
+    let module = d.createShaderModule(browser.Object.{ label: "Oil against porcelain", code: poolCode(sky, r.hdr, !(!r.temporal)) })
+    let attrib = [browser.Object.{ shaderLocation: 0, offset: 0, format: "float32x3" }, browser.Object.{ shaderLocation: 1, offset: 12, format: "float32x3" }]
+    let layout = browser.Object.{ arrayStride: 32, attributes: attrib }
+    let vertex = browser.Object.{ module: module, entryPoint: "waterline", constants: browser.Object.{ cupJoint: t.first, poolRow: mesh.first }, buffers: [layout] }
+    let color = browser.Object.{ operation: "add", srcFactor: "one", dstFactor: "one-minus-src-alpha" }
+    let alpha = browser.Object.{ operation: "add", srcFactor: "zero", dstFactor: "one" }
+    let target = browser.Object.{ format: r.colorFormat, blend: browser.Object.{ color: color, alpha: alpha } }
+    let fragment = browser.Object.{ module: module, entryPoint: "oil", targets: [target] }
+    let read = browser.Object.{ format: "depth24plus", depthWriteEnabled: false, depthCompare: "equal" }
+    let pipe = d.createRenderPipeline(browser.Object.{ label: "Cup optics", layout: "auto", vertex: vertex, fragment: fragment, depthStencil: read })
+    let entries = [browser.Object.{ binding: 0, resource: browser.Object.{ buffer: r.frame } }, browser.Object.{ binding: 1, resource: browser.Object.{ buffer: r.world } }, browser.Object.{ binding: 2, resource: browser.Object.{ buffer: r.poses } }]
+    if sky {
+        entries.push(browser.Object.{ binding: 3, resource: r.panorama.specular }, browser.Object.{ binding: 4, resource: r.lightFilter.sampler })
+    }
+    if r.temporal {
+        entries.push(browser.Object.{ binding: 5, resource: browser.Object.{ buffer: r.temporal.uniform } })
+    }
+    entries.push(browser.Object.{ binding: 6, resource: browser.Object.{ buffer: r.lights } })
+    let group = d.createBindGroup(browser.Object.{ layout: pipe.getBindGroupLayout(0), entries: entries })
+    t.drawPool = |pass: browser.Value| {
+        if t.wet && t.oil.remaining > 0 {
+            pass.setPipeline(pipe)
+            pass.setBindGroup(0, group)
+            pass.setVertexBuffer(0, mesh.vertices)
+            pass.setIndexBuffer(mesh.indices, mesh.format)
+            // The pool owns one fixed world row. Pass the active lamp
+            // joint as the instance ID so a change of visitor needs no
+            // new uniform buffer or readback. Match couriers.head.
+            let id = t.visitor.id
+            let crew = s.crew[id]
+            let kind = id % 5
+            let lamp = (kind == 2 || kind == 3) && crew.habit != "headset" && crew.job != "dispatch"
+            let head = if lamp {
+                2 + 12 * id
+            } else {
+                0
+            }
+            let draw = if t.flowing && t.oil.breakAt < 0 {
+                turning
+            } else {
+                count
+            }
+            pass.drawIndexed(draw, 1, 0, 0, head)
+        }
+    }
+}
+
+func poolCode(sky: bool, hdr: bool, temporal: bool) -> str {
+    var code = ""
+    code += "struct Frame \x7b view:mat4x4f, projection:mat4x4f, lightVP:mat4x4f, sun:vec4f, eye:vec4f, fog:vec4f, grid:vec4f, size:vec4f }\n"
+    code += "struct Row \x7b model:mat4x4f, tint:vec4f, surface:vec4f }\n"
+    code += "struct Skin \x7b\n"
+    code += "    @builtin(position) clip:vec4f,\n"
+    code += "    @location(0) p:vec3f, @location(1) eye:vec3f, @location(2) n:vec3f,\n"
+    code += "    @location(3) worldEye:vec3f, @location(4) worldN:vec3f,\n"
+    code += "    @location(5) @interpolate(flat) up:vec3f,\n"
+    code += "    @location(6) light:vec4f, @location(7) @interpolate(flat) bar:vec3f,\n"
+    code += "    @location(8) sheen:vec4f,\n"
+    code += "}\n"
+    code += "@group(0) @binding(0) var<uniform> f: Frame;\n"
+    code += "@group(0) @binding(1) var<storage, read> world: array<Row>;\n"
+    code += "@group(0) @binding(2) var<storage, read> poses: array<mat4x4f>;\n"
+    code += "struct Lamp \x7b sphere:vec4f, color:vec4f }\n"
+    code += "@group(0) @binding(6) var<storage, read> lights: array<Lamp>;\n"
+    if temporal {
+        code += "struct History \x7b view:mat4x4f, projection:mat4x4f, sample:vec4f, size:vec4f }\n"
+        code += "@group(0) @binding(5) var<uniform> history: History;\n"
+    }
+    code += "override cupJoint:u32=0u;\n"
+    code += "override poolRow:u32=0u;\n"
+    // Integrate soft lamp lobes over at most 420 vertices, before the
+    // camera magnifies the ripples. The light radius sets the spread.
+    code += "fn practicals(p:vec3f,ray:vec3f) -> vec3f \x7b\n"
+    code += "    var lit = vec3f(0);\n"
+    code += "    for(var i=0u; i<u32(f.grid.z); i++) \x7b\n"
+    code += "        let l = lights[i];\n"
+    code += "        let d = l.sphere.xyz-p;\n"
+    code += "        let d2 = max(.002,dot(d,d));\n"
+    code += "        let r2 = l.sphere.w*l.sphere.w;\n"
+    code += "        if d2>=r2 || d.y<=0. \x7b continue; }\n"
+    code += "        let radius = max(.08,l.color.w);\n"
+    code += "        let width = .006+.48*radius*radius/(d2+.04);\n"
+    code += "        let cone = max(.0,1.-dot(ray,d)*inverseSqrt(d2));\n"
+    code += "        let lobe = width/(width+cone);\n"
+    code += "        let taper = (1.-d2/r2)*smoothstep(0.,.11,d.y);\n"
+    code += "        lit += l.color.rgb*(lobe*lobe*taper*taper/(.48+d2));\n"
+    code += "    }\n"
+    code += "    return lit/(1.+.31*lit);\n"
+    code += "}\n"
+    code += "@vertex fn waterline(@location(0) pos:vec3f, @location(1) normal:vec3f, @builtin(instance_index) id:u32, @builtin(vertex_index) index:u32) -> Skin \x7b\n"
+    code += "    let m = world[poolRow].model;\n"
+    code += "    let p = m * vec4f(pos,1);\n"
+    code += "    let cup = poses[cupJoint];\n"
+    code += "    let local = transpose(mat3x3f(cup[0].xyz,cup[1].xyz,cup[2].xyz));\n"
+    code += "    let eye = f.eye.xyz-p.xyz;\n"
+    code += "    let basic = f.projection * f.view * p;\n"
+    if temporal {
+        // Match the tracked surface pass even when the film jitters
+        // subpixel samples during accumulation or a moving camera take.
+        code += "    let shift = history.sample.xy * history.size.zw * vec2f(2,-2);\n"
+        code += "    let clip = basic + vec4f(shift*basic.w,0,0);\n"
+    } else {
+        code += "    let clip = basic;\n"
+    }
+    code += "    let head = poses[id];\n"
+    code += "    let h = select(.178,.210,id%36u==14u);\n"
+    code += "    let light = (head*vec4f(0,h,.226,1)).xyz-p.xyz;\n"
+    code += "    let strength = select(0.,1.,id>0u);\n"
+    code += "    let ring = max(0.,f32(index/21u)-17.);\n"
+    code += "    var sheen = vec3f(0);\n"
+    code += "    if ring < 3. \x7b sheen = practicals(p.xyz,reflect(-normalize(eye),normal))*(1.-smoothstep(0.,3.,ring)); }\n"
+    code += "    return Skin(clip,local*pos,local*eye,local*normal,eye,normal,local*vec3f(0,1,0),vec4f(light,strength),head[0].xyz,vec4f(sheen,ring));\n"
+    code += "}\n"
+    // Exit of a ray from one interior cone. Choose the stable quadratic
+    // root at grazing incidence. The nearest wall of the three tapers wins.
+    code += "fn path(p:vec3f,d:vec3f,r:f32,k:f32) -> f32 \x7b\n"
+    code += "    let a = dot(d.xz,d.xz)-k*k*d.y*d.y;\n"
+    code += "    let b = dot(p.xz,d.xz)-k*r*d.y;\n"
+    code += "    let c = min(dot(p.xz,p.xz)-r*r,0.);\n"
+    code += "    let det = b*b-a*c;\n"
+    code += "    let q = sqrt(max(det,0.));\n"
+    code += "    let root = select((q-b)/max(a,1e-7),-c/max(q+b,1e-7),b>0.);\n"
+    code += "    return select(.24,clamp(root,0.,.24),det>=0. && (a>0. || b>0.));\n"
+    code += "}\n"
+    // Soft submillimetre caps cling to the moving contact line. The
+    // shadow, thin bright edge and pin-sized catchlight share one footprint.
+    code += "fn cap(base:vec3f,p:vec2f,r:f32,px:f32) -> vec3f \x7b\n"
+    code += "    let a = p/r;\n"
+    code += "    let h = .64*px/r;\n"
+    code += "    let rr = length(a);\n"
+    code += "    let cover = (1.-smoothstep(1.-h,1.+h,rr))*min(1.,1./(h*h));\n"
+    code += "    let glint = 1.-smoothstep(.1-h,.28+h,length(a-vec2f(-.37,.44)));\n"
+    code += "    let edge = smoothstep(.48-h,.92+h,rr)*saturate(.46-.62*a.y);\n"
+    code += "    return mix(base,base*.29+vec3f(.68,.49,.26)*(glint+.26*edge),cover);\n"
+    code += "}\n"
+    if sky {
+        code += "@group(0) @binding(3) var hall: texture_cube<f32>;\n"
+        code += "@group(0) @binding(4) var hallSampler: sampler;\n"
+    }
+    code += "@fragment fn oil(v:Skin) -> @location(0) vec4f \x7b\n"
+    code += "    let p = v.p;\n"
+    code += "    let n = normalize(v.n);\n"
+    code += "    let eye = normalize(v.eye);\n"
+    code += "    let ray = reflect(-eye,n);\n"
+    code += "    let into = refract(-eye,n,1./1.47);\n"
+    code += "    let rise = max(.0,.082-p.y);\n"
+    code += "    let px = max(.00001,length(fwidth(p))*.7071);\n"
+    code += "    let foot = (.04901/.013202)*(p.y+.064722);\n"
+    code += "    let body = .04901+(.01690/.067137)*(p.y+.05152);\n"
+    code += "    let mouth = .06591+(.010309/.064883)*(p.y-.015617);\n"
+    code += "    let radius = min(min(foot,body),mouth);\n"
+    code += "    let gap = max(.0,radius-length(p.xz));\n"
+    code += "    let dist = min(path(p,into,foot,.04901/.013202),min(path(p,into,body,.01690/.067137),path(p,into,mouth,.010309/.064883)));\n"
+    code += "    // Single pass from the submerged porcelain through absorbing oil.\n"
+    code += "    let beer = exp(-vec3f(44.,70.,156.)*dist);\n"
+    code += "    let wash = .24+.76*smoothstep(-.066,.069,p.y+into.y*dist);\n"
+    code += "    let line = smoothstep(.0,.0012+px,gap);\n"
+    code += "    let bodyLight = vec3f(.69,.51,.27)*wash*(.22+.78*line);\n"
+    code += "    var tint = mix(vec3f(.028,.0108,.0039),bodyLight,beer);\n"
+    code += "    // The opening and the rolled gold rim are reflected together.\n"
+    code += "    // Homogeneous projection keeps the lip finite for grazing rays.\n"
+    code += "    let x = max(0.,ray.y);\n"
+    code += "    let rim = length(p.xz*x+ray.xz*rise)-.0785*x;\n"
+    code += "    let blur = .0018+.126*rise+.73*px;\n"
+    code += "    let wall = smoothstep(-blur,blur,rim);\n"
+    code += "    let roll = rim/(blur+.0019*x);\n"
+    code += "    let rail = 1./(1.+roll*roll*2.1);\n"
+    code += "    let outRay = reflect(-normalize(v.worldEye),normalize(v.worldN));\n"
+    if sky {
+        code += "    let room = textureSampleLevel(hall,hallSampler,outRay,1.16).rgb;\n"
+    } else {
+        code += "    let room = mix(vec3f(.081,.058,.053),vec3f(.14,.221,.38),saturate(.56*outRay.y+.5));\n"
+    }
+    code += "    let lamp = saturate(.39+f.sun.w*.78);\n"
+    code += "    let inside = mix(vec3f(.29,.39,.43),vec3f(1.25,.92,.55),saturate(.45+.73*outRay.z));\n"
+    code += "    let brass = vec3f(2.1,1.22,.43)*(.20+.80*saturate(.52+1.4*outRay.x));\n"
+    // Skimming rays meet the oil-darkened porcelain just above the
+    // contact line. Only higher parts of the glaze see the full room.
+    code += "    let travelWall = min(path(p,ray,foot,.04901/.013202),min(path(p,ray,body,.01690/.067137),path(p,ray,mouth,.010309/.064883)));\n"
+    code += "    let nv = saturate(dot(n,eye));\n"
+    code += "    let exposed = smoothstep(.002,.046,travelWall*nv);\n"
+    code += "    let ivory = mix(vec3f(.108,.049,.021),inside*lamp,exposed);\n"
+    code += "    let reflection = mix(room*1.24,ivory,wall)+brass*lamp*rail*(.24+.76*exposed);\n"
+    // Project the visitor's actual recessed work light onto the oil.
+    // Roughness merges the guards into one soft highlight at this scale.
+    code += "    let travel = max(0.,dot(outRay,v.light.xyz));\n"
+    code += "    let hit = outRay*travel-v.light.xyz;\n"
+    code += "    let along = clamp(dot(hit,v.bar)/max(.01,dot(v.bar,v.bar)),-.058,.058);\n"
+    code += "    let off = hit-along*v.bar;\n"
+    code += "    let spread = .0105+.102*travel;\n"
+    code += "    let d2 = dot(off,off)/(spread*spread);\n"
+    code += "    let strip = v.light.w*(1.-.78*wall)*(.029/spread)*(.85*exp(-d2)+.23*exp(-.16*d2));\n"
+    code += "    let gleam = (v.sheen.xyz*1.55+vec3f(4.2,3.1,1.72)*strip)*(.18+.82*smoothstep(.015,.36,nv));\n"
+    code += "    let f0 = 1.-nv;\n"
+    code += "    let fr = .0362+.9638*f0*f0*f0*f0*f0;\n"
+    code += "    tint = mix(tint,reflection+gleam,fr);\n"
+    code += "    if gap<.008 && p.y>-.035 && px<.0014 \x7b\n"
+    code += "        let a = vec2f(-.8,-.6);\n"
+    code += "        let b = vec2f(.96,-.28);\n"
+    code += "        let ca = vec2f(dot(p.xz,vec2f(-a.y,a.x)),gap);\n"
+    code += "        let cb = vec2f(dot(p.xz,vec2f(-b.y,b.x)),gap);\n"
+    code += "        var trapped = tint;\n"
+    code += "        if dot(p.xz,a)>0. \x7b\n"
+    code += "            let u = ca-vec2f(.006*v.up.z,.0033-.0014*v.up.x);\n"
+    code += "            trapped = cap(trapped,u,.00051,px);\n"
+    code += "            trapped = cap(trapped,u-vec2f(.00104,-.00072),.00025,px);\n"
+    code += "            trapped = cap(trapped,u-vec2f(-.00151,.00045),.00015,px);\n"
+    code += "        }\n"
+    code += "        if dot(p.xz,b)>0. \x7b\n"
+    code += "            let u = cb-vec2f(.003*v.up.z,.0029+.0007*v.up.z);\n"
+    code += "            trapped = cap(trapped,u,.00036,px);\n"
+    code += "            trapped = cap(trapped,u-vec2f(.00117,.00091),.00020,px);\n"
+    code += "        }\n"
+    code += "        tint = mix(tint,trapped,(1.-smoothstep(.00057,.0014,px))*smoothstep(-.035,-.021,p.y));\n"
+    code += "    }\n"
+    // The ray leaves the ceramic at the pour. Let the hot bevel show
+    // through the shallow sides and carry the room over the bend. The
+    // final ring returns smoothly to the stream's own moving material.
+    code += "    let thin = exp(-vec3f(128.,195.,270.)*gap)*(1.-smoothstep(1.,8.,v.sheen.w));\n"
+    code += "    let over = (1.-smoothstep(0.,.026-.012*thin.r,rise))*smoothstep(.02,.11,1.-v.up.y);\n"
+    code += "    let sheet = max(over,smoothstep(0.,1.,v.sheen.w));\n"
+    code += "    let amber = mix(vec3f(.067,.015,.005),vec3f(.167,.056,.017),thin);\n"
+    code += "    let reflected = room*1.36 + gleam + brass*lamp*thin.r*(.21+.35*rail);\n"
+    code += "    tint = mix(tint,mix(amber,reflected,fr),sheet);\n"
+    // Let the underlying material carry the practicals as the oil
+    // clears the rim. Stay opaque where the two meshes share normals.
+    code += "    let reveal = (1.-.048*smoothstep(.7,5.7,v.sheen.w))*(1.-smoothstep(6.,13.,v.sheen.w));\n"
+    code += "    let alpha = mix(.902+.044*(1.-smoothstep(.003,.027,gap)),1.,sheet)*reveal;\n"
+    if !hdr {
+        code += "    tint = sqrt(max(tint/(1.+tint),vec3f(0)));\n"
+    }
+    code += "    return vec4f(tint*alpha,alpha);\n"
+    code += "}\n"
+    return code
+}
+
+@export("setupReturn")
+func setupReturn(s: browser.Value, vertices: browser.Value) {
+    let env = browser.Global()
+    let t = s.tea
+    let r = s.renderer
+    let d = r.device
+    let usage = env.GPUBufferUsage
+    let data = t.oil.well.data
+    if data.byteLength != 928 || vertices.size != 9673 * 32 || (vertices.usage & usage.STORAGE) == 0 {
+        browser.Throw("invalid return surface layout")
+    }
+    if s.weather {
+        setupPool(s)
+    }
+    let u = d.createBuffer(browser.Object.{ size: data.byteLength, usage: usage.UNIFORM + usage.COPY_DST })
+    r.owned.push(u)
+    let module = d.createShaderModule(browser.Object.{ label: "Siphon return", code: surfaceCode() })
+    let pipe = d.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: module, entryPoint: "mirror" } })
+    let rows = [browser.Object.{ binding: 0, resource: browser.Object.{ buffer: u } }, browser.Object.{ binding: 1, resource: browser.Object.{ buffer: vertices } }]
+    let group = d.createBindGroup(browser.Object.{ layout: pipe.getBindGroupLayout(0), entries: rows })
+    t.runBasin = |pass: browser.Value| {
+        if t.wet && t.returning {
+            d.queue.writeBuffer(u, 0, data)
+            pass.setPipeline(pipe)
+            pass.setBindGroup(0, group)
+            pass.dispatchWorkgroups(152)
+        }
+    }
+    // Reuse the simulation pass whenever it is installed. A preview
+    // without the solver still gets a single timed simulation pass.
+    let before = r.beforeCull
+    r.beforeCull = |enc: browser.Value| {
+        if before {
+            before(enc)
+        }
+        if !s.physics {
+            let pass = enc.beginComputePass(browser.Object.{ label: "physics" })
+            t.runBasin(pass)
+            pass.end()
+        }
+    }
+}
+
+func surfaceCode() -> str {
+    var code = ""
+    code += "// The first record carries the waterline radius, elevation, time and\n"
+    code += "// flux. Then 33 rings (mean and two dipole coefficients) and 24 air pockets.\n"
+    code += "@group(0) @binding(0) var<uniform> bands: array<vec4f,58>;\n"
+    code += "@group(0) @binding(1) var<storage,read_write> vertices: array<f32>;\n"
+    code += "\n"
+    code += "fn ring(i: i32) -> vec3f \x7b\n"
+    code += "    if i < 0 \x7b return bands[2].xyz*vec3f(1,-1,-1); }\n"
+    code += "    return bands[1+min(32,i)].xyz;\n"
+    code += "}\n"
+    code += "\n"
+    code += "// C1 cubic between pressure rings. Mirroring the center sample with\n"
+    code += "// odd transverse modes gives the same tangent in every radial slice.\n"
+    code += "fn profile(t: f32)->vec3f \x7b\n"
+    code += "    let x=clamp(t,0.,1.)*32.;\n"
+    code += "    let i=i32(x);\n"
+    code += "    let f=fract(x);\n"
+    code += "    let a=ring(i-1);\n"
+    code += "    let b=ring(i);\n"
+    code += "    let c=ring(i+1);\n"
+    code += "    let d=ring(i+2);\n"
+    code += "    return b+0.5*f*((c-a)+f*((2.*a-5.*b+4.*c-d)+f*(3.*(b-c)+d-a)));\n"
+    code += "}\n"
+    code += "\n"
+    code += "fn relief(r: f32, axis: vec2f) -> f32 \x7b\n"
+    code += "    let head = bands[0];\n"
+    code += "    let u=r/head.x;\n"
+    code += "    let capillary=0.00132*exp(min(0.,(r-head.x-0.00112)*523.));\n"
+    code += "    let level=head.y;\n"
+    code += "    let mask=1.-smoothstep(0.78,1.,u);\n"
+    code += "    var h=dot(profile(u),vec3f(1.,axis));\n"
+    code += "    // Short lobes on the outflow shoulder break up the reflected\n"
+    code += "    // line. They follow the stronger pressure pulses down the jet.\n"
+    code += "    let a=axis.x*axis.x-axis.y*axis.y;\n"
+    code += "    let b=2.*axis.x*axis.y;\n"
+    code += "    let q=vec2f(a*axis.x-b*axis.y,a*axis.y+b*axis.x);\n"
+    code += "    let radius=0.0064+0.0108*sqrt(head.w);\n"
+    code += "    let t=(r-radius)/0.0053;\n"
+    code += "    let phase=21.*head.z-248.*r;\n"
+    code += "    h+=0.00051*head.w*exp(-t*t)*dot(q,vec2f(cos(phase),sin(phase)))*smoothstep(0.,0.008,r);\n"
+    code += "    return level+mask*max(h,-level)+capillary;\n"
+    code += "}\n"
+    code += "\n"
+    code += "fn elevation(p: vec2f) -> f32 \x7b\n"
+    code += "    let radius=length(p);\n"
+    code += "    return relief(radius,p/max(1e-8,radius));\n"
+    code += "}\n"
+    code += "\n"
+    code += "// Advection is in receiver coordinates. Each pocket starts at the\n"
+    code += "// jet shoulder and travels with the outgoing surface flow. A small\n"
+    code += "// crown melts last as the dome ruptures near the brass wall.\n"
+    code += "fn seeded(id:u32)->f32 \x7b\n"
+    code += "    var h = id * 0x9e3779b9u;\n"
+    code += "    h = (h ^ (h>>16u)) * 0x85ebca6bu;\n"
+    code += "    return f32((h ^ (h>>13u)) & 65535u)/65536.;\n"
+    code += "}\n"
+    code += "fn bubble(i:u32) \x7b\n"
+    code += "    let at = i*8u;\n"
+    code += "    let k = (i-6145u)/49u;\n"
+    code += "    let pocket = bands[34u+k/3u];\n"
+    code += "    let index = (i-6145u)%49u;\n"
+    code += "    let seed = u32(pocket.w)*19u+(k%3u)*5u;\n"
+    code += "    let member = f32(k%3u);\n"
+    code += "    let unit=seeded(seed+3u);\n"
+    code += "    let ttl = .134+.26*seeded(seed+2u)+select(.0,.112,member==0.);\n"
+    code += "    let age = bands[0].z-pocket.x-member*(0.006+unit*.005);\n"
+    code += "    if pocket.w<.5 || age<=0. || age>=ttl \x7b\n"
+    code += "        vertices[at]=0.; vertices[at+1u]=0.; vertices[at+2u]=0.;\n"
+    code += "        vertices[at+3u]=0.; vertices[at+4u]=1.; vertices[at+5u]=0.;\n"
+    code += "        vertices[at+6u]=0.; vertices[at+7u]=0.;\n"
+    code += "        return;\n"
+    code += "    }\n"
+    code += "    let onset = smoothstep(0.,.013,age);\n"
+    code += "    let life = 1.-smoothstep(ttl-.011,ttl,age);\n"
+    code += "    let phase = pocket.y + age*(.8+unit*.28)+select(-1.,1.,member==1.)*member*(.046+.029*unit);\n"
+    code += "    let axis=vec2f(cos(phase),sin(phase));\n"
+    code += "    let radial = 1.-exp(-age*(3.6+unit*1.58));\n"
+    code += "    let foot = mix(min(bands[0].x*.6,pocket.z*(1.37+.15*unit)),bands[0].x*(.79+.126*unit),radial);\n"
+    code += "    let size = (.00046+.00084*unit)*select(.58,1.,member==0.)*onset*life;\n"
+    code += "    let angle=f32((max(1u,index)-1u)%12u)*0.523598776;\n"
+    code += "    let side=vec2f(cos(angle),sin(angle));\n"
+    code += "    let ring=(max(1u,index)-1u)/12u;\n"
+    code += "    // A shallow lens with a small collar. The bottom vertices return\n"
+    code += "    // to the surface tangent just below the surrounding oil.\n"
+    code += "    var pos=vec3f(.49,.351,.28);\n"
+    code += "    if ring==1u \x7bpos=vec3f(.84,.194,.66);}\n"
+    code += "    if ring==2u \x7bpos=vec3f(1.024,.034,.85);}\n"
+    code += "    if ring==3u \x7bpos=vec3f(1.294,-.055,.018);}\n"
+    code += "    if index==0u \x7bpos=vec3f(0.,.42,0.);}\n"
+    code += "    pos.y *= .79+.23*unit;\n"
+    code += "    let uv=foot*axis+size*pos.x*side;\n"
+    code += "    let y=elevation(uv)+size*pos.y;\n"
+    code += "    let slope=vec2f(.00028,0.);\n"
+    code += "    let dx=elevation(uv+slope)-elevation(uv-slope);\n"
+    code += "    let dz=elevation(uv+slope.yx)-elevation(uv-slope.yx);\n"
+    code += "    let n=normalize(vec3f(side.x*pos.z,1.,side.y*pos.z)-vec3f(dx,0.,dz)/.00056);\n"
+    code += "    vertices[at]=uv.x; vertices[at+1u]=y; vertices[at+2u]=uv.y;\n"
+    code += "    vertices[at+3u]=n.x; vertices[at+4u]=n.y; vertices[at+5u]=n.z;\n"
+    code += "    vertices[at+6u]=.42+unit*.06+side.x*pos.x*.021;\n"
+    code += "    vertices[at+7u]=.26+side.y*pos.x*.021;\n"
+    code += "}\n"
+    code += "\n"
+    code += "@compute @workgroup_size(64)\n"
+    code += "fn mirror(@builtin(global_invocation_id) gid:vec3u)\x7b\n"
+    code += "    let i=gid.x;\n"
+    code += "    if i>=9673u \x7b return; }\n"
+    code += "    if i>=6145u \x7b bubble(i); return; }\n"
+    code += "    let belt=(max(1u,i)-1u)/96u+1u;\n"
+    code += "    let j=(max(1u,i)-1u)%96u;\n"
+    code += "    let phi=f32(j)*(6.28318530718/96.);\n"
+    code += "    let axis=vec2f(cos(phi),sin(phi));\n"
+    code += "    let step=(bands[0].x+0.00223)/64.;\n"
+    code += "    let radius=select(step*f32(belt),0.,i==0u);\n"
+    code += "    let p=radius*axis;\n"
+    code += "    let height=relief(radius,axis);\n"
+    code += "    let delta=vec2f(0.00022,0.);\n"
+    code += "    let nx=elevation(p-delta)-elevation(p+delta);\n"
+    code += "    let nz=elevation(p-delta.yx)-elevation(p+delta.yx);\n"
+    code += "    let normal=normalize(vec3f(nx,2.*delta.x,nz));\n"
+    code += "    let at=i*8u;\n"
+    code += "    vertices[at]=p.x;\n"
+    code += "    vertices[at+1u]=height;\n"
+    code += "    vertices[at+2u]=p.y;\n"
+    code += "    vertices[at+3u]=normal.x;\n"
+    code += "    vertices[at+4u]=normal.y;\n"
+    code += "    vertices[at+5u]=normal.z;\n"
+    code += "    vertices[at+6u]=0.389+0.84*p.x+0.174*p.y;\n"
+    code += "    vertices[at+7u]=0.245+0.51*p.y-0.2*p.x;\n"
+    code += "}\n"
+    return code
+}
+
+@export("build")
+func build(s: browser.Value, t: browser.Value, layer: f64) {
+    let m = browser.Global().Math
+    let mesh = s.batch(s, layer, 1, 1, 0.047)
+    mesh.gloss = 0.976
+    mesh.reflect = false
+    mesh.motionExtent = [0.36, 0.62, 0.36]
+    t.fluid = mesh
+    bowl(s, t, layer)
+    t.cs = []
+    t.sn = []
+    t.rows = []
+    t.cross = []
+    t.crossWeight = []
+    t.footRows = []
+    t.chords = []
+    t.slice = (Sides + 1) * (Pool + 1)
+    t.relief = browser.New(browser.Global().Float64Array, t.slice)
+    t.wet = false
+    for j in 0..(Sides + 1) {
+        let angle = 2 * m.PI * (j % Sides) / Sides
+        t.cs.push(m.cos(angle))
+        t.sn.push(m.sin(angle))
+        // Pack two columns into each arc of the top of the sheet.
+        // This resolves the wall film without widening the live buffer.
+        t.cross.push(-m.cos(m.PI * j / Sides))
+    }
+    for j in 0..(Sides + 1) {
+        t.crossWeight.push(t.cross[m.min(Sides, j + 1)] - t.cross[m.max(0, j - 1)])
+    }
+    // The viscosity pass measures the polygon itself. For this many
+    // sides a circular area estimate loses 1.64% of the free jet.
+    t.sectionArea = 0.5 * Sides * t.sn[1]
+    for i in 0..(Pool + 1) {
+        t.rows.push(0.5 - 0.5 * m.cos(i * m.PI / Pool))
+        t.footRows.push(0.5 - 0.5 * m.cos(m.max(0, i - 3) * m.PI / (Pool - 3)))
+        t.chords.push(0)
+    }
+    for i in 0..((Pool + 2 + Steps) * (Sides + 1)) {
+        mesh.vertices.push(0, 0, 0, 0, 1, 0, 0, 0)
+    }
+    grid(mesh, 0, Pool, true)
+    grid(mesh, t.slice, Steps, false)
+    s.attach(mesh, t.jet, 0, 0, 0, 1, 1, 1, [1, 1, 1], 0, 0)
+}
+
+// Shade the actual folds and contact line. Differences use the two
+// adjacent samples on each side of the seam. A collapsed end uses the
+// cap normal the builder supplied instead.
+func normals(a: browser.Value, first: f64, rows: f64, closed: bool) {
+    let m = browser.Global().Math
+    let stride = 8 * (Sides + 1)
+    let sign = if closed {
+        1
+    } else {
+        -1
+    }
+    for i in 0..(rows + 1) {
+        let base = first * 8 + i * stride
+        let back = if i == 0 {
+            0
+        } else {
+            stride
+        }
+        let next = if i == rows {
+            0
+        } else {
+            stride
+        }
+        for j in 0..(Sides + 1) {
+            let k = base + 8 * j
+            let left = if j > 0 {
+                k - 8
+            } else if closed {
+                k + 8 * (Sides - 1)
+            } else {
+                k
+            }
+            let right = if j < Sides {
+                k + 8
+            } else if closed {
+                k - 8 * (Sides - 1)
+            } else {
+                k
+            }
+            let px = a[right] - a[left]
+            let py = a[right + 1] - a[left + 1]
+            let pz = a[right + 2] - a[left + 2]
+            let qx = a[k + next] - a[k - back]
+            let qy = a[k + next + 1] - a[k - back + 1]
+            let qz = a[k + next + 2] - a[k - back + 2]
+            let nx = py * qz - pz * qy
+            let ny = pz * qx - px * qz
+            let nz = px * qy - py * qx
+            let length2 = nx * nx + ny * ny + nz * nz
+            if length2 > 0.0000000000000000000001 {
+                let scale = sign / m.sqrt(length2)
+                a[k + 3] = nx * scale
+                a[k + 4] = ny * scale
+                a[k + 5] = nz * scale
+            }
+        }
+    }
+}
+
+// Give the straight spans between vertices room to intersect the glaze.
+// The rolled rim and the steep taper into the foot need more coverage.
+func underlap(st: f64, u: f64) -> f64 {
+    return 0.00047 * ramp(0.31, 0.83, st) + 0.00087 * ramp(0.074, 0.08, u) + 0.00072 * (1 - ramp(-0.05152, -0.037, u))
+}
+
+// The inside face of tea.porcelain, scaled to metres.
+func porcelain(m: browser.Value, u: f64) -> f64 {
+    return m.min(0.0761, 3.7123 * (u + 0.064722), 0.04901 + 0.251735 * (u + 0.05152), 0.06591 + 0.158885 * (u - 0.015617))
+}
+
+// In the plane of the tilt, q is distance towards the bowl and h is
+// vertical height. Rotating back gives a height u and radius v in the cup.
+func chord(m: browser.Value, q: f64, h: f64, st: f64, ct: f64) -> f64 {
+    let u = q * st + h * ct
+    let v = q * ct - h * st
+    if u < -0.0647 || u > Lip + 0.0001 {
+        return -1
+    }
+    let r = porcelain(m, u) + underlap(st, u)
+    return r * r - v * v
+}
+
+// A closed end collapses to one point. Get its tangent from the next
+// chord, so all copies share the same highlight around the curved wall.
+func pole(a: browser.Value, row: f64, adjacent: f64) {
+    let m = browser.Global().Math
+    let tip = row * (Sides + 1) * 8
+    let left = adjacent * (Sides + 1) * 8
+    let right = left + 8 * Sides
+    let mid = left + 4 * Sides
+    let ux = a[right] - a[left]
+    let uy = a[right + 1] - a[left + 1]
+    let uz = a[right + 2] - a[left + 2]
+    let vx = a[mid] - a[tip]
+    let vy = a[mid + 1] - a[tip + 1]
+    let vz = a[mid + 2] - a[tip + 2]
+    let nx = uy * vz - uz * vy
+    let ny = uz * vx - ux * vz
+    let nz = ux * vy - uy * vx
+    let mag = nx * nx + ny * ny + nz * nz
+    if mag < 0.0000000000000000000001 {
+        return
+    }
+    let scale = m.sign(ny) / m.sqrt(mag)
+    for i in 0..(Sides + 1) {
+        let j = tip + i * 8
+        a[j + 3] = nx * scale
+        a[j + 4] = ny * scale
+        a[j + 5] = nz * scale
+    }
+}
+
+// Clip the upper surface to the near and far wall. At the tipping
+// point the front edge is a chord of the opening. It becomes the full
+// width of the ribbon, even viewed directly into the cup.
+func pool(t: browser.Value, st: f64, ct: f64, dx: f64, dz: f64, h: f64, front: f64, wide: f64) {
+    let m = browser.Global().Math
+    let a = t.fluid.vertices
+    let w = t.oil
+    if w.remaining <= 0 {
+        a.fill(0, 0, t.slice * 8)
+        return
+    }
+    var edgeQ = front
+    if wide <= 0 {
+        var near = 0.127
+        edgeQ = 0
+        for k in 0..13 {
+            let q = (near + edgeQ) * 0.5
+            if chord(m, q, h, st, ct) >= 0 {
+                edgeQ = q
+            } else {
+                near = q
+            }
+        }
+    }
+    var far = edgeQ
+    var back = -0.124
+    for k in 0..18 {
+        let q = (back + far) * 0.5
+        if chord(m, q, h, st, ct) >= 0 {
+            far = q
+        } else {
+            back = q
+        }
+    }
+    let tilt = m.sin(w.surfaceSlope)
+    let lift = m.cos(w.surfaceSlope)
+    let axis = st * lift - ct * tilt
+    let radial = ct * lift + st * tilt
+    let wet = ramp(0, 0.000048, w.remaining)
+    let span = edgeQ - far
+    let middle = (edgeQ + far) * 0.5
+    // As the rear wall drains, the waterline crosses the corner of
+    // the foot. Pin one row to that break in slope and cluster three
+    // chords on the steep taper. Ease them in before it is exposed.
+    let low = far * st + h * ct
+    let focus = 1 - ramp(-0.05152, -0.024, low)
+    let foot = m.min(1, m.max(0.00021, (-0.05152 - low) / m.max(0.000001, st * span)))
+    for i in 0..(Pool + 1) {
+        let v = if i < 3 {
+            foot * i * i / 9
+        } else {
+            foot + (1 - foot) * t.footRows[i]
+        }
+        t.chords[i] = t.rows[i] + focus * (v - t.rows[i])
+    }
+    // The plane already carries the solver's damped first mode. Restore
+    // only its curvature. A contact time of order sqrt(2 mm / g) lets
+    // the shoulder lag the moving centre and relax with the same mode.
+    let slope = tilt / m.sqrt(1 + 105 * tilt * tilt)
+    let lag = 0.016 * w.velocity / m.sqrt(1 + 0.32 * w.velocity * w.velocity)
+    // The second azimuthal mode bends the reflected rim as the surge
+    // rolls back off the wall. Use the resolved displacement along
+    // the pour and 75 ms of heading history across it. Both are
+    // continuous on subframes and independent of presentation rate.
+    let turn = w.yaw - history(m, w.heading, m.max(1, w.sample - 9))
+    let broad = ramp(0.12, 0.8, ct)
+    let bend = 0.00077 * slope / m.sqrt(0.00072 + slope * slope)
+    let shear = 0.00058 * turn / m.sqrt(0.00027 + turn * turn)
+    let drift = 0.037 * st + 0.062 * tilt + 0.19 * lag
+    let lipH = Lip * ct - m.sqrt(m.max(0, Rim * Rim - wide * wide)) * st
+    let seal = if wide > 0 {
+        lipH - h
+    } else {
+        0
+    }
+    // As the cup turns horizontal the shoulder rolls over towards
+    // the stream. Ease it in as the wall collar releases. Its height
+    // vanishes at the chord and the displaced volume stays in the pool.
+    let release = wet * ramp(0.009, 0.054, wide) * (1 - ramp(0.04, 0.49, ct))
+    var raised = 0
+    var support = 0
+    var rolled = 0
+    for i in 0..(Pool + 1) {
+        let v = t.chords[i]
+        let q = edgeQ - span * (1 - v)
+        let plane = h + seal * ramp(0.79, 1, v)
+        let rad2 = m.max(0, chord(m, q, plane, st, ct))
+        let width = if i == Pool {
+            wide
+        } else if i == 0 {
+            0
+        } else {
+            m.sqrt(rad2)
+        }
+        let up = q * st + plane * ct
+        let along = q * ct - plane * st
+        let radius = m.sqrt(rad2 + along * along)
+        let inv = 1 / m.max(0.001, radius)
+        // Release progressively at the open arc. Every second vertex on
+        // the last chord coincides with an upper vertex of the ribbon.
+        let free = if i == Pool && wide > 0 {
+            0
+        } else {
+            wet * ramp(0, 0.005, Lip - up)
+        }
+        let rise = 0.00194
+        let u = up + rise
+        // Project the raised contact back onto the flared porcelain,
+        // allowing half a millimetre for the chord between columns.
+        let wall = porcelain(m, u) + underlap(st, up)
+        let extension = m.min(0.0012, wall - radius + 0.00047) * inv
+        let collar = free * ramp(0.17, 0.78, ct) * ramp(-0.05, -0.032, up)
+        let reach = rise * axis + along * extension * radial
+        let height = rise * radial - along * extension * axis
+        let x = q * lift - plane * tilt
+        let y = plane * lift + q * tilt
+        let ends = if i == 0 || i == Pool {
+            0
+        } else {
+            1
+        }
+        let offset = q - middle
+        let scale = 1 / m.max(0.000001, rad2 + offset * offset)
+        let weight = width * (t.chords[m.min(Pool, i + 1)] - t.chords[m.max(0, i - 1)])
+        let run = span * (1 - v)
+        let turnHeight = if release > 0 && run < 0.08 {
+            0.32 * release * run * m.exp(-145 * run) / m.max(0.000001, rad2)
+        } else {
+            0
+        }
+        for j in 0..(Sides + 1) {
+            let n = (i * (Sides + 1) + j) * 8
+            let p = t.cross[j] * width
+            let gap = m.max(0, rad2 - p * p)
+            // The squared radial gap divided by twice the local radius
+            // is distance from the wall to first order. Capillary length
+            // is 2 mm. Its effect falls below a micron by the inner disk.
+            let contact = collar * m.exp(-250 * gap * inv)
+            let interior = gap * scale
+            let r2 = 1 - interior
+            // J1(1.841 r)/(r J1(1.841)) - 1, factored to pin the edge.
+            let shape = 0.582 - r2 * (0.0885 - 0.0064 * r2)
+            let mode = free * interior
+            let wave = offset * mode * (shape * slope - lag * (1 - 3 * r2))
+            let quad = (offset * offset - p * p) * bend + 2 * offset * p * shear
+            let roll = mode * ends * broad * ((1 - 3.18 * r2) * quad * scale + shear * (0.53 - r2 * (2.91 - 3.23 * r2)))
+            let relief = wave + height * contact + ends * gap * turnHeight
+            let region = weight * t.crossWeight[j]
+            raised += relief * region
+            rolled += roll * region
+            support += mode * region
+            t.relief[n / 8] = mode
+            let b = x + reach * contact
+            let side = p * (1 + extension * contact)
+            a[n] = dx * b + dz * side
+            a[n + 1] = y + relief + roll
+            a[n + 2] = dz * b - dx * side
+            a[n + 3] = -dx * tilt
+            a[n + 4] = lift
+            a[n + 5] = -dz * tilt
+            // Project a broad copper sheen onto the oil plane. Using
+            // a full texture repeat per chord pinches the reflections
+            // into a moving grid where the pool meets the ceramic.
+            a[n + 6] = 0.375 + 0.36 * p - 0.064 * (q - drift)
+            a[n + 7] = 0.5 - 0.53 * p - 0.045 * (q - drift)
+        }
+    }
+    // Redistribute the collar over the interior using the same chord
+    // quadrature. The wall and the launch edge carry zero correction.
+    if support > 0.0000001 {
+        let mean = raised / support
+        let center = mean + rolled / support
+        for i in 0..t.slice {
+            let shift = if i <= Sides || i >= Pool * (Sides + 1) {
+                mean
+            } else {
+                center
+            }
+            a[8 * i + 1] -= shift * t.relief[i]
+        }
+    }
+    normals(a, 0, Pool, false)
+    pole(a, 0, 1)
+    if wide == 0 {
+        pole(a, Pool, Pool - 1)
+    }
+}
+
+func rollNormal(a: browser.Value, k: f64, source: f64, mix: f64) {
+    let m = browser.Global().Math
+    let x = a[k + 3] + (a[source + 3] - a[k + 3]) * mix
+    let y = a[k + 4] + (a[source + 4] - a[k + 4]) * mix
+    let z = a[k + 5] + (a[source + 5] - a[k + 5]) * mix
+    let len2 = x * x + y * y + z * z
+    if len2 > 0.000001 {
+        let scale = 1 / m.sqrt(len2)
+        a[k + 3] = x * scale
+        a[k + 4] = y * scale
+        a[k + 5] = z * scale
+    }
+}
+
+// The full pool chord meets the upper half of a closed sheet. Ease
+// between the measured tangents over the bend. More head in the
+// middle carries the roll farther out over the lip than at the tips.
+// Keep the positions and release times sent to viscosity unchanged.
+func joinLip(t: browser.Value) {
+    let m = browser.Global().Math
+    let a = t.fluid.vertices
+    let first = t.slice * 8
+    let flow = ramp(0.023, 0.109, t.status.sheet)
+    let stride = 8 * (Sides + 1)
+    for i in 0..(Sides / 2 + 1) {
+        let q = first - 8 * (2 * i + 1)
+        let r = first + 8 * i
+        let head = 1 - t.cs[i] * t.cs[i]
+        rollNormal(a, r, q, 0.5 + flow * head * (0.65 * head - 0.31))
+        if head > 0 {
+            for j in 1..4 {
+                let k = r + stride * j
+                let dx = a[k] - a[r]
+                let dy = a[k + 1] - a[r + 1]
+                let dz = a[k + 2] - a[r + 2]
+                let arc = m.sqrt(dx * dx + dy * dy + dz * dz)
+                let u = m.min(1, arc / (0.009 + 0.015 * head))
+                // Keep a finite rotation through the chord and ease
+                // out where the falling arc takes over.
+                rollNormal(a, k, r, flow * head * (1 - u) * (1 - u * u))
+            }
+        }
+        for k in 0..6 {
+            a[q + k] = a[r + k]
+        }
+        if i == 0 {
+            for k in 3..6 {
+                a[r + Sides * 8 + k] = a[r + k]
+            }
+        } else {
+            let j = Sides - 2 * i
+            let fraction = (t.cross[j + 1] - t.cross[j]) / (t.cross[j + 2] - t.cross[j])
+            for k in 0..6 {
+                a[q + 8 + k] = a[q + k] + fraction * (a[q + 16 + k] - a[q + k])
+            }
+            let v = q + 11
+            let inv = 1 / m.sqrt(m.max(0.000001, a[v] * a[v] + a[v + 1] * a[v + 1] + a[v + 2] * a[v + 2]))
+            a[v] *= inv
+            a[v + 1] *= inv
+            a[v + 2] *= inv
+        }
+    }
+    // Spread the turn across the last few millimetres of the pool.
+    // At the ends it dies away where the film still hugs the glaze.
+    for j in 1..Sides {
+        let across = 1 - t.cross[j] * t.cross[j]
+        let strength = flow * across * (0.72 + 0.12 * (1 - across))
+        let q = first - stride + j * 8
+        for i in 1..3 {
+            let k = q - stride * i
+            let dx = a[k] - a[q]
+            let dy = a[k + 1] - a[q + 1]
+            let dz = a[k + 2] - a[q + 2]
+            let f = strength / (1 + 47000 * (dx * dx + dy * dy + dz * dz))
+            rollNormal(a, k, q, f)
+        }
+    }
+}
+
+// Fractional release times interpolate adjacent solver parcels.
+func history(m: browser.Value, table: browser.Value, tick: f64) -> f64 {
+    let n = m.floor(tick)
+    let slot = n % table.length
+    return table[slot] + (table[(slot + 1) % table.length] - table[slot]) * (tick - n)
+}
+
+// Find the release that reaches the funnel now. Adjacent parcels can
+// have different flight times as the cup tips and the head changes.
+func oldest(m: browser.Value, oil: browser.Value, end: f64) -> f64 {
+    let first = m.max(oil.first - 1, oil.tick - oil.landing.length + 1)
+    if oil.first < 0 || end <= first {
+        return end
+    }
+    var latest = end
+    var arrival = history(m, oil.landing, latest)
+    if arrival <= oil.sample {
+        return end
+    }
+    for i in 0..oil.landing.length {
+        let tick = m.ceil(latest) - 1
+        let prior = oil.landing[tick % oil.landing.length]
+        if prior <= oil.sample {
+            return tick + (latest - tick) * (oil.sample - prior) / (arrival - prior)
+        }
+        if tick == first {
+            break
+        }
+        latest = tick
+        arrival = prior
+    }
+    return first
+}
+
+// Follow material released at each earlier wrist pose. In receiver
+// coordinates horizontal speed is constant and gravity bends the jet.
+// Only the contact region touches the rolled lip.
+func ribbon(t: browser.Value, dx: f64, dz: f64, distance: f64, height: f64) -> f64 {
+    let m = browser.Global().Math
+    let a = t.fluid.vertices
+    let oil = t.oil
+    let tick = oil.sample
+    let end = if oil.breakAt < 0 {
+        m.min(oil.last, tick)
+    } else {
+        oil.breakAt - 1
+    }
+    let start = oldest(m, oil, end)
+    t.flowing = end - start > 1
+    if end <= start {
+        a.fill(0, t.slice * 8)
+        return 0
+    }
+    // First seal the thin end of the detached sheet. Its two wet
+    // edges gather more slowly than the film closes through its depth.
+    let pinch = ramp(0, 1.5, tick - end)
+    let gather = ramp(0, 5.5, tick - end)
+    let tx = dx * distance
+    let tz = dz * distance
+    let liveSin = m.sin(oil.angle)
+    let liveCos = m.cos(oil.angle)
+    for i in 0..(Steps + 1) {
+        let r = i / Steps
+        let time = end - (end - start) * r * (0.55 + 0.45 * r)
+        let flight = history(m, oil.landing, time) - time
+        let u = m.min(1, (tick - time) / flight)
+        let duration = flight / Hz
+        var rx = dx
+        var rz = dz
+        var pitch = oil.angle
+        var range = distance
+        var altitude = height
+        var w = t.status.sheet * 0.5
+        if i > 0 || tick > end {
+            let heading = history(m, oil.heading, time)
+            rx = m.sin(heading)
+            rz = m.cos(heading)
+            pitch = history(m, oil.pitch, time)
+            range = history(m, oil.range, time)
+            altitude = history(m, oil.altitude, time)
+            w = history(m, oil.width, time)
+        }
+        let st = m.sin(pitch)
+        let ct = m.cos(pitch)
+        let volume = history(m, oil.flux, time)
+        let rimV = m.sqrt(m.max(0, Rim * Rim - w * w))
+        let v = (Rim + rimV) * 0.5
+        let x0 = Lip * st + v * ct
+        let y0 = Lip * ct - v * st
+        let along = range - x0
+        let fall = altitude + y0
+        let gravity = HalfGravity * duration * duration
+        let q = -along * (1 - u)
+        let h = (1 - u) * (fall + u * gravity) - height
+        let down = fall + (2 * u - 1) * gravity
+        let inv = 1 / m.max(0.0001, m.sqrt(along * along + down * down))
+        let speed = m.max(0.058, 1 / (inv * duration))
+        // Exchange width for depth as the sheet gathers into a thread.
+        // The moving ridges keep the cross-sectional area Q / speed.
+        let area = m.max(0, volume) / (t.sectionArea * speed)
+        let radius = m.sqrt(area)
+        let age = time / Hz
+        let pulse = 0.056 * m.sin(24 * age) + 0.037 * m.sin(39 * age)
+        let neck = m.min(1, u / 0.414)
+        let throat = neck * (0.7 + neck * (1.6 - 1.3 * neck))
+        let breadth = w + (radius * (1 + pulse) - w) * throat
+        let endWeight = m.max(0, 1 - i / 2)
+        let sideScale = 1 - gather * endWeight
+        let depthScale = 1 - pinch * endWeight
+        let width = breadth * sideScale
+        let depth = area * depthScale / m.max(0.00001, breadth)
+        let entry = ramp(0, 0.178, u)
+        let film = 0.0012 * ramp(0, 0.004, along * u)
+        let contact = 1 - ramp(0.29, 0.39, u)
+        let cushion = m.min(0.0044, 0.0014 + 0.35 * depth) * ramp(0, 0.01, along * u)
+        let travel = m.max(0, along * u)
+        let slip = Rim + 0.0104 * travel / (0.0042 + travel)
+        // With less head at the two edges, the middle of the sheet
+        // carries farther over the rim. Taper this transverse curvature
+        // to zero at both the pool and the free jet.
+        let bend = (Rim - rimV) * st * entry * (1 - entry) * (1.24 + pulse)
+        for j in 0..(Sides + 1) {
+            let k = 8 * (t.slice + i * (Sides + 1) + j)
+            let cs = t.cs[j]
+            let sn = t.sn[j]
+            let p = cs * width
+            var b = q + sn * depth * down * inv * entry
+            var y = h + sn * depth * along * inv * entry
+            if entry < 1 {
+                // Upper edge shares the surface chord. The underside
+                // follows the whole wetted arc, then clears the bezel.
+                let arc = m.sqrt(m.max(0, Rim * Rim - w * w * cs * cs))
+                let side = if sn < 0 {
+                    0.5 + 0.5 * depthScale
+                } else {
+                    0.5 - 0.5 * depthScale
+                }
+                let lipV = rimV + (arc - rimV) * side
+                let fold = ((lipV - v) * (1 - entry) + bend * cs * cs) * sideScale
+                b += fold * ct
+                y -= fold * st
+            }
+            var x = tx + rx * b + rz * p
+            var z = tz + rz * b - rx * p
+            // The parcel leaves at its historical pose but strikes the
+            // present rim. Pressing both faces onto that same tangent
+            // collapses the section. Retain a thin layer under the arc
+            // and allow the oil above it to turn over the wet shoulder.
+            if contact > 0 && i > 0 {
+                let ahead = x * dx + z * dz
+                let lateral = x * dz - z * dx
+                let radial = ahead * liveCos - y * liveSin
+                let rim = m.sqrt(radial * radial + lateral * lateral)
+                let axial = ahead * liveSin + y * liveCos - Lip
+                // The underside advances across the wetted land before
+                // it can curl away. Gathering a wide section too early
+                // would draw the middle of this film back under itself.
+                // Only the tangential component changes here.
+                if sn < -0.58 && rim < slip && radial > 0 {
+                    let run = m.sqrt(m.max(0, slip * slip - lateral * lateral)) - radial
+                    let alongLip = run * ramp(0.58, 0.91, -sn) * contact
+                    x += dx * alongLip * liveCos
+                    y -= alongLip * liveSin
+                    z += dz * alongLip * liveCos
+                }
+                let scale = if sn < 0 {
+                    0.43 * film
+                } else {
+                    cushion
+                }
+                let gap = film + sn * scale - axial
+                let smooth = 0.5 * (gap + m.sqrt(gap * gap + 0.16 * film * film))
+                // With a shallow pour the outer face has farther to
+                // travel before it falls. Stagger release through the
+                // thickness so the underside stays inside the bend.
+                // The implicit solve can transport each section by up
+                // to a quarter of its spacing. Hold support a little
+                // past the metal to leave space for that displacement
+                // and for the chord spanning each pair of samples.
+                let edge = 0.099 + 0.008 * m.max(0, sn)
+                let wrap = smooth * (1 - ramp(0.087, edge, rim)) * contact
+                x += dx * wrap * liveSin
+                y += wrap * liveCos
+                z += dz * wrap * liveSin
+            }
+            a[k] = x
+            a[k + 1] = y
+            a[k + 2] = z
+            a[k + 3] = -rx * along * inv
+            a[k + 4] = down * inv
+            a[k + 5] = -rz * along * inv
+            a[k + 6] = j / Sides
+            // One texture repeat per quarter second of release time.
+            // The viscosity pass uses the same clock to recover ring age.
+            a[k + 7] = -4 * time / Hz
+        }
+    }
+    normals(a, t.slice, Steps, true)
+    if tick == end && oil.breakAt < 0 && oil.remaining > 0 && t.status.sheet > 0 {
+        joinLip(t)
+    }
+    return history(m, oil.flux, start)
+}
+
+@export("update")
+func update(s: browser.Value, t: browser.Value, x: f64, y: f64, z: f64, yaw: f64, angle: f64, distance: f64, height: f64) {
+    let m = browser.Global().Math
+    let dx = m.sin(yaw)
+    let dz = m.cos(yaw)
+    let oil = t.oil
+    let tilt = angle + oil.surfaceSlope
+    let st = m.sin(tilt)
+    let ct = m.cos(tilt)
+    let v = m.min(Rim, m.max(0, (Lip * ct - oil.surfaceH) / m.max(st, 0.00001)))
+    let w = if oil.remaining > 0 && st > 0 {
+        m.sqrt(m.max(0, Rim * Rim - v * v))
+    } else {
+        0
+    }
+    let front = Lip * st + v * ct
+    t.wet = true
+    t.status.sheet = w * 2
+    t.status.fall = oil.fall
+    let pose = s.transform
+    pose(s.pose, t.jet * 16, x, y, z, 0, 0, 1, 1, 1)
+    pool(t, st, ct, dx, dz, oil.surfaceH, front, w)
+    ribbon(t, dx, dz, distance, height)
+    // Anchor to the actual throat after deployment. Interpolate the
+    // pressure and retained volume at the same instant as the jet.
+    if t.returning {
+        let fp = 16 * t.funnel
+        let dst = 16 * t.spill
+        s.pose.copyWithin(dst, fp, fp + 16)
+        for i in 0..3 {
+            s.pose[dst + 12 + i] -= 0.014 * s.pose[dst + 4 + i]
+        }
+    } else {
+        pose(s.pose, t.spill * 16, 0, -200, 0, 0, 0, 0, 0, 0)
+    }
+    // Travel along the ballistic arc of each detached volume. The
+    // diameter compensates for elongation so a stretching bead retains
+    // the same volume. No additional liquid is added to the jet.
+    let tx = x + dx * distance
+    let ty = y - height
+    let tz = z + dz * distance
+    t.status.beadML = 0
+    for i in 0..4 {
+        let b = oil.beads[i]
+        let id = (t.drip + i) * 16
+        if b.air > 0.000000000001 && oil.sample >= b.start {
+            let u = m.min(1, (oil.sample - b.start) / (b.finish - b.start))
+            let lateral = 1 - u
+            let duration = (b.finish - b.start) / Hz
+            let vertical = lateral * (b.y + HalfGravity * u * duration * duration)
+            let stretch = 1 + 0.83 * m.exp(-4 * u) + 0.15 * m.sin(16 * u) * m.exp(-1.8 * u)
+            let diameter = m.pow(6 * b.air / (m.PI * stretch), 1 / 3)
+            pose(s.pose, id, tx + b.x * lateral, ty + vertical, tz + b.z * lateral, 0, 0, diameter, diameter * stretch, diameter)
+            t.status.beadML += b.air * 1000000
+        } else {
+            pose(s.pose, id, 0, -200, 0, 0, 0, 0, 0, 0)
+        }
+    }
+}

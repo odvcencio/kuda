@@ -1,0 +1,568 @@
+// Implicit viscosity on the material rings of a time-dependent free jet.
+// The CPU supplies a new ballistic sheet for every sample. No previous
+// solution enters the next one, including when the camera scrubs in time.
+pkg viscosity
+
+import (
+    x.browser
+    "./nedo_gpu.mjs" as gpu
+    "./graph_gpu.mjs" as predictor
+)
+
+const (
+    Rings = 29
+    Sides = 20
+    MetricBytes = 48
+    AuditBytes = 16
+)
+
+func allocate(s: browser.Value, size: f64, usage: browser.Value) -> browser.Value {
+    let b = s.device.createBuffer(browser.Object.{ size: size, usage: usage })
+    s.owned.push(b)
+    return b
+}
+
+func chain(net: browser.Value) -> browser.Value {
+    let rows = [0]
+    let neighbors = browser.Array()
+    let pins = browser.Array()
+    for i in 0..Rings {
+        if i > 0 {
+            neighbors.push(i - 1)
+        }
+        if i + 1 < Rings {
+            neighbors.push(i + 1)
+        }
+        rows.push(neighbors.length)
+        let pinned = if i == 0 || i + 1 == Rings {
+            1
+        } else {
+            0
+        }
+        pins.push(pinned)
+    }
+    return gpu.bindNedoGPU(net, browser.Object.{ model: net.model, count: Rings, rows: rows, neighbors: neighbors, fixed: pins })
+}
+
+func kernel(s: browser.Value, module: browser.Value, name: str, constants: browser.Value, slots: browser.Value) -> browser.Value {
+    let device = s.device
+    let stage = browser.Object.{ module: module, entryPoint: name, constants: constants }
+    let pipeline = device.createComputePipeline(browser.Object.{ layout: "auto", compute: stage })
+    let entries = browser.Array()
+    for i in slots {
+        entries.push(browser.Object.{ binding: i, resource: browser.Object.{ buffer: s.buffers[i] } })
+    }
+    let group = device.createBindGroup(browser.Object.{ layout: pipeline.getBindGroupLayout(0), entries: entries })
+    return browser.Object.{ pipeline: pipeline, group: group }
+}
+
+@export("build")
+func build(device: browser.Value, net: browser.Value, t: browser.Value, buffer: browser.Value, neural: bool, network: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let u = env.GPUBufferUsage
+    let flags = u.STORAGE + u.VERTEX + u.COPY_DST
+    let size = (t.slice + Rings * (Sides + 1)) * 32
+    if !env.Number.isSafeInteger(t.slice) || t.slice < 0 || buffer.size != size || (buffer.usage & flags) != flags || size > device.limits.maxStorageBufferBindingSize {
+        browser.Throw(browser.New(env.Error, "expected a writable sheet vertex buffer"))
+    }
+    if neural && (!net || net.device != device) {
+        browser.Throw(browser.New(env.Error, "expected a NeDO model on the sheet device"))
+    }
+    let s = browser.Object.{ device: device, tea: t, owned: browser.Array(), network: "direct" }
+    if neural {
+        let mode = network ?? "fused"
+        if mode != "reference" && mode != "fused" && mode != "parity" {
+            browser.Throw("expected fused, reference or parity oil network")
+        }
+        s.network = mode
+    }
+    browser.Try(|start: browser.Value| {
+        s.metrics = allocate(s, MetricBytes, u.STORAGE + u.COPY_SRC)
+        let cells = allocate(s, Rings * 32, u.STORAGE)
+        var gradient = null
+        var step = null
+        if neural {
+            s.graph = chain(net)
+            s.predictor = predictor.prepare(s.graph, s.network)
+            s.network = s.predictor.mode
+            s.audit = s.predictor.audit
+            gradient = s.graph.gradient
+            step = s.graph.step
+        } else {
+            gradient = allocate(s, Rings * 12, u.STORAGE)
+            step = allocate(s, Rings * 12, u.STORAGE)
+        }
+        s.buffers = [buffer, cells, gradient, step, s.metrics]
+        let module = device.createShaderModule(browser.Object.{ label: "Sheet viscosity", code: shader() })
+        let limit = t.fluid.motionExtent
+        let bounds = browser.Object.{ firstRing: t.slice, maxX: limit[0], maxY: limit[1], maxZ: limit[2] }
+        s.gather = kernel(s, module, "gather", bounds, [0, 1, 2])
+        let options = browser.Object.{ firstRing: t.slice, useNedo: neural }
+        s.solve = kernel(s, module, "solve", options, [0, 1, 2, 3, 4])
+        if t.matchJet {
+            let control = allocate(s, 128, u.STORAGE + u.COPY_DST)
+            let input = browser.Object.{ device: device, buffers: [buffer, control] }
+            let correction = device.createShaderModule(browser.Object.{ label: "Airborne oil volume", code: volumeShader() })
+            s.balance = kernel(input, correction, "adjust", browser.Object.{ firstRing: t.slice }, [0, 1])
+            s.balance.data = browser.New(env.Float32Array, 32)
+            s.balance.control = control
+            s.balance.prepare = |out: browser.Value| jetTargets(t, out)
+        }
+    }, |error: browser.Value| {
+        if s.graph {
+            gpu.destroyNedoGPU(s.graph)
+        }
+        for b in s.owned {
+            b.destroy()
+        }
+        browser.Throw(error)
+    })
+    if s.graph {
+        for b in s.graph.owned {
+            s.owned.push(b)
+        }
+    }
+    return s
+}
+
+func dispatch(pass: browser.Value, k: browser.Value) {
+    pass.setPipeline(k.pipeline)
+    pass.setBindGroup(0, k.group)
+    pass.dispatchWorkgroups(1)
+}
+
+@export("encode")
+func encode(s: browser.Value, pass: browser.Value) {
+    let t = s.tea
+    if t.runBasin {
+        t.runBasin(pass)
+    }
+    if !t.wet || !t.flowing {
+        return
+    }
+    if !browser.Global().Number.isFinite(t.status.fall) || t.status.fall <= 0 {
+        browser.Throw("invalid sheet flight time")
+    }
+    dispatch(pass, s.gather)
+    if s.graph {
+        predictor.encode(s.predictor, pass)
+    }
+    dispatch(pass, s.solve)
+    if s.balance && s.balance.prepare(s.balance.data) {
+        s.device.queue.writeBuffer(s.balance.control, 0, s.balance.data)
+        dispatch(pass, s.balance)
+    }
+}
+
+func ease(x: f64) -> f64 {
+    let m = browser.Global().Math
+    let u = m.max(0, m.min(1, x))
+    return u * u * (3 - 2 * u)
+}
+
+// The jet's material clock and landing table identify sections that
+// have cleared the contact model. Pin both ends even before the first
+// parcel lands. Fade out before the last two millilitres form beads.
+func jetTargets(t: browser.Value, out: browser.Value) -> bool {
+    let w = t.oil
+    if !t.flowing || w.breakAt >= 0 || w.last < w.sample || w.remaining <= 0.000002 {
+        return false
+    }
+    let m = browser.Global().Math
+    let a = t.fluid.vertices
+    let n = w.landing.length
+    out.fill(0)
+    for i in 1..28 {
+        let release = -30 * a[8 * (t.slice + 21 * i) + 7]
+        let k = m.floor(release)
+        let low = w.landing[k % n]
+        let due = low + (w.landing[(k + 1) % n] - low) * (release - k)
+        let age = (w.sample - release) / m.max(1, due - release)
+        let exit = ease((age - 0.39) / 0.145)
+        let tip = ease((1 - m.max(age, i / 28)) / 0.17)
+        out[i] = exit * tip
+    }
+    let remaining = w.remaining + (w.tick - w.sample) * w.flux[w.tick % n] / 120
+    out[29] = w.airborne
+    out[30] = ease((remaining - 0.000002) / 0.000008)
+    return out[29] > 0
+}
+
+// One workgroup reads the solved sheet, then changes the drawing only.
+// For each pair of rings the signed volume is a cubic in a single
+// dilation. The caps of adjacent cells cancel. Use the actual fan
+// vertices at the two contacts and the centre of each free section.
+func volumeShader() -> str {
+    var code = ""
+    code += "override firstRing: u32;\n"
+    code += "@group(0) @binding(0) var<storage,read_write> vertices: array<f32>;\n"
+    code += "@group(0) @binding(1) var<storage,read> control: array<f32>;\n"
+    code += "var<workgroup> points: array<vec3f,580>;\n"
+    code += "var<workgroup> centers: array<vec4f,29>;\n"
+    code += "var<workgroup> terms: array<vec4f,32>;\n"
+    code += "fn readVec(at:u32) -> vec3f \x7b\n"
+    code += "    return vec3f(vertices[at],vertices[at+1u],vertices[at+2u]);\n"
+    code += "}\n"
+    code += "@compute @workgroup_size(32) fn adjust(@builtin(local_invocation_index) i:u32) \x7b\n"
+    code += "    let base=8u*(firstRing+21u*i);\n"
+    code += "    let j=20u*i;\n"
+    code += "    if i<29u \x7b\n"
+    code += "        var mean=vec3f(0);\n"
+    code += "        for (var k=0u; k<20u; k++) \x7b\n"
+    code += "            let p=readVec(base+8u*k);\n"
+    code += "            points[j+k]=p;\n"
+    code += "            mean+=p;\n"
+    code += "        }\n"
+    code += "        centers[i]=vec4f(select(.05*mean,points[j],i==0u||i==28u),control[i]);\n"
+    code += "    }\n"
+    code += "    workgroupBarrier();\n"
+    code += "    var poly=vec4f(0);\n"
+    code += "    if i<28u \x7b\n"
+    code += "        let left=centers[i]; let right=centers[i+1u];\n"
+    code += "        let span=right.xyz-left.xyz;\n"
+    code += "        var a=points[j]-left.xyz; var b=points[j+20u]-right.xyz;\n"
+    code += "        var aa=0.; var bb=0.; var ab=0.; var aab=0.; var abb=0.;\n"
+    code += "        for (var k=1u; k<=20u; k++) \x7b\n"
+    code += "            let idx=j+k%20u;\n"
+    code += "            let c=points[idx]-left.xyz; let d=points[idx+20u]-right.xyz;\n"
+    code += "            let ac=cross(a,c); let bd=cross(b,d);\n"
+    code += "            aa+=dot(ac,span); bb+=dot(bd,span); ab+=dot(cross(b-d,c),span);\n"
+    code += "            aab+=dot(ac,b); abb-=dot(bd,c);\n"
+    code += "            a=c; b=d;\n"
+    code += "        }\n"
+    code += "        let l=left.w; let r=right.w;\n"
+    code += "        let x=aa+aab; let y=bb+abb;\n"
+    code += "        poly.x=x+y+ab;\n"
+    code += "        poly.y=(2.*x+ab+abb)*l+(2.*y+ab+aab)*r;\n"
+    code += "        poly.z=x*l*l+y*r*r+(ab+2.*(aab+abb))*l*r;\n"
+    code += "        poly.w=l*r*(aab*l+abb*r);\n"
+    code += "    }\n"
+    code += "    terms[i]=poly;\n"
+    code += "    workgroupBarrier();\n"
+    code += "    if i<8u \x7b terms[i]+=terms[i+8u]+terms[i+16u]+terms[i+24u]; }\n"
+    code += "    workgroupBarrier();\n"
+    code += "    if i==0u \x7b\n"
+    code += "        let a=terms[0]+terms[1]+terms[2]+terms[3];\n"
+    code += "        let b=terms[4]+terms[5]+terms[6]+terms[7];\n"
+    code += "        let p=(a+b)*sign(a.x+b.x);\n"
+    code += "        let delta=6.*control[29]-p.x;\n"
+    code += "        var shift=0.;\n"
+    code += "        for (var k=0u; k<4u; k++) \x7b\n"
+    code += "            let err=delta-shift*(p.y+shift*(p.z+shift*p.w));\n"
+    code += "            let slope=p.y+shift*(2.*p.z+3.*shift*p.w);\n"
+    code += "            if slope>1e-9 \x7b shift=clamp(shift+err/slope,-.48,.48); }\n"
+    code += "        }\n"
+    code += "        terms[0].x=control[30]*shift;\n"
+    code += "    }\n"
+    code += "    workgroupBarrier();\n"
+    code += "    if i==0u||i>=28u \x7b return; }\n"
+    code += "    let gain=terms[0].x;\n"
+    code += "    let center=centers[i];\n"
+    code += "    let extra=gain*center.w;\n"
+    code += "    if abs(extra)<1e-7 \x7b return; }\n"
+    // Transform the old normals by the inverse transpose of the
+    // section's radial scale and the change in its axial derivative.
+    code += "    let l=centers[i-1u]; let r=centers[i+1u];\n"
+    code += "    let axis=cross(points[j]-points[j+10u],points[j+5u]-points[j+15u]);\n"
+    code += "    for (var k=0u; k<=20u; k++) \x7b\n"
+    code += "        let idx=j+k%20u; let at=base+8u*k;\n"
+    code += "        let p=points[idx]; let q=p+extra*(p-center.xyz);\n"
+    code += "        let prev=points[idx-20u]; let next=points[idx+20u];\n"
+    code += "        let bend=gain*(r.w*(next-r.xyz)-l.w*(prev-l.xyz));\n"
+    code += "        let span=next-prev; let denom=dot(axis,span+bend);\n"
+    code += "        vertices[at]=q.x; vertices[at+1u]=q.y; vertices[at+2u]=q.z;\n"
+    code += "        if abs(denom)>1e-12 \x7b\n"
+    code += "            let n=readVec(at+3u);\n"
+    code += "            let adjusted=n-axis*(dot(n,bend-extra*span)/denom);\n"
+    code += "            let normal=adjusted*inverseSqrt(max(1e-12,dot(adjusted,adjusted)));\n"
+    code += "            vertices[at+3u]=normal.x; vertices[at+4u]=normal.y; vertices[at+5u]=normal.z;\n"
+    code += "        }\n"
+    code += "    }\n"
+    code += "}\n"
+    return code
+}
+
+// A single readback after the timed submissions. Residuals are RMS
+// per-tick velocity changes multiplied by the 120 Hz timestep, in metres.
+// maxDisplacement is the actual drift after transport along the jet.
+@export("verify")
+func verify(s: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let u = env.GPUBufferUsage
+    let extra = if s.audit {
+        AuditBytes
+    } else {
+        0
+    }
+    let out = s.device.createBuffer(browser.Object.{ size: MetricBytes + extra, usage: u.COPY_DST + u.MAP_READ })
+    let enc = s.device.createCommandEncoder()
+    enc.copyBufferToBuffer(s.metrics, 0, out, 0, MetricBytes)
+    if s.audit {
+        enc.copyBufferToBuffer(s.audit, 0, out, MetricBytes, AuditBytes)
+    }
+    s.device.queue.submit([enc.finish()])
+    return out.mapAsync(env.GPUMapMode.READ).then(|ready: browser.Value| {
+        let data = out.getMappedRange()
+        let n = browser.New(env.Uint32Array, data)
+        let a = browser.New(env.Float32Array, data)
+        let m = env.Math
+        let scale = 1 / m.max(1, n[0] * (Rings - 2) * 3)
+        let result = browser.Object.{ frames: n[0], attempts: n[1], accepted: n[2], malformed: n[3], initialRms: m.sqrt(a[4] * scale), seedRms: m.sqrt(a[5] * scale), finalRms: m.sqrt(a[6] * scale), maxDisplacement: a[7], sweeps: n[8], seedSolved: n[9], limitedRings: n[10], unconverged: n[11] }
+        if !env.Number.isFinite(result.initialRms + result.seedRms + result.finalRms + result.maxDisplacement) || a[5] > a[4] || a[6] > a[4] || n[2] + n[3] > n[1] || n[1] > n[0] || n[8] > 8 * n[0] || n[9] > n[2] || n[11] > n[0] {
+            browser.Throw("invalid sheet solver metrics")
+        }
+        result.network = s.network
+        if s.audit {
+            result.parity = predictor.readComparison(data, MetricBytes, result.attempts * Rings * 3)
+        }
+        return result
+    }).finally(|| out.destroy())
+}
+
+func shader() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "override firstRing: u32;\n"
+    code += "override maxX: f32;\n"
+    code += "override maxY: f32;\n"
+    code += "override maxZ: f32;\n"
+    code += "override useNedo: bool;\n"
+    code += "struct Cell " + open + "\n"
+    code += "    center: vec3f, bound: f32, weights: vec2f, age: f32, quadrature: f32,\n"
+    code += "}\n"
+    code += "struct Metrics " + open + "\n"
+    code += "    frames: u32, attempts: u32, accepted: u32, malformed: u32,\n"
+    code += "    initial: f32, seeded: f32, finalSum: f32, peak: atomic<u32>,\n"
+    code += "    sweeps: u32, seedSolved: u32, limitedRings: atomic<u32>, unconverged: u32,\n"
+    code += "}\n"
+    code += "@group(0) @binding(0) var<storage,read_write> vertices: array<f32>;\n"
+    code += "@group(0) @binding(1) var<storage,read_write> cells: array<Cell>;\n"
+    code += "@group(0) @binding(2) var<storage,read_write> gradient: array<f32>;\n"
+    code += "@group(0) @binding(3) var<storage,read> proposal: array<f32>;\n"
+    code += "@group(0) @binding(4) var<storage,read_write> metrics: Metrics;\n"
+    code += "var<workgroup> scratch: array<vec4f,32>;\n"
+    code += "var<workgroup> a: array<vec3f,32>;\n"
+    code += "var<workgroup> b: array<vec3f,32>;\n"
+    code += "\n"
+    code += "fn point(k: u32) -> vec3f " + open + "\n"
+    code += "    return vec3f(vertices[k],vertices[k+1u],vertices[k+2u]);\n"
+    code += "}\n"
+    code += "\n"
+    // Reconstruct advected velocity from the release clock in UV.y.
+    // Each repeat is 250 ms, independent of later changes in wrist pose.
+    code += "@compute @workgroup_size(32)\n"
+    code += "fn gather(@builtin(local_invocation_index) i: u32) " + open + "\n"
+    code += "    let j = min(i,28u);\n"
+    code += "    let lo = max(j,1u)-1u;\n"
+    code += "    let hi = min(j+1u,28u);\n"
+    code += "    let base = 8u*(firstRing+21u*j);\n"
+    code += "    var center = vec3f(0);\n"
+    code += "    var room = vec3f(maxX,maxY,maxZ);\n"
+    // The area vector of the actual section includes the flattened lip.
+    // Use a local origin to avoid cancellation on the thin tail.
+    code += "    let origin = point(base);\n"
+    code += "    var previous = vec3f(0);\n"
+    code += "    var area = vec3f(0);\n"
+    code += "    for (var side=0u; side<20u; side++) " + open + "\n"
+    code += "        let p = point(base+8u*side);\n"
+    code += "        area += cross(previous,p-origin);\n"
+    code += "        previous = p-origin;\n"
+    code += "        center += p;\n"
+    code += "        room = min(room,vec3f(maxX,maxY,maxZ)-abs(p));\n"
+    code += "    }\n"
+    code += "    center *= 0.05;\n"
+    code += "    scratch[i] = vec4f(center,vertices[base+7u]);\n"
+    code += "    b[i].x = max(1e-8,0.5*length(area));\n"
+    code += "    workgroupBarrier();\n"
+    code += "\n"
+    // Differentiate the quadratic through three release samples. One-sided
+    // endpoint velocities use the same two intervals as their neighbors.
+    code += "    let mid = clamp(j,1u,27u);\n"
+    code += "    let l = scratch[mid-1u];\n"
+    code += "    let m = scratch[mid];\n"
+    code += "    let r = scratch[mid+1u];\n"
+    code += "    let seconds = 0.25;\n"
+    code += "    let dt = max(vec2f(1e-7),seconds*vec2f(m.w-l.w,r.w-m.w));\n"
+    code += "    let u = dt.x/(dt.x+dt.y);\n"
+    code += "    let blend = select(select(u,2.0-u,j==28u),-u,j==0u);\n"
+    code += "    let tick = 1.0/120.0;\n"
+    code += "    a[i] = tick*mix((m.xyz-l.xyz)/dt.x,(r.xyz-m.xyz)/dt.y,blend);\n"
+    code += "    workgroupBarrier();\n"
+    code += "    if (i>28u) " + open + " return; }\n"
+    code += "\n"
+    // Backward Euler on a variable-area filament. The harmonic mean
+    // transmits equal and opposite viscous forces through each face.
+    code += "    let spacing = vec2f(length(center-scratch[lo].xyz),length(scratch[hi].xyz-center));\n"
+    code += "    let h = max(spacing,vec2f(0.0045));\n"
+    code += "    let viscosity = 0.0012;\n"
+    code += "    var k = vec2f(0);\n"
+    code += "    if (i>0u && i<28u) " + open + "\n"
+    code += "        let neighbors = vec2f(b[lo].x,b[hi].x);\n"
+    code += "        let ratio = (2.0*neighbors)/(neighbors+vec2f(b[i].x));\n"
+    code += "        k = ratio*(2.0*viscosity*tick/(h.x+h.y))/h;\n"
+    code += "    }\n"
+    code += "    let gap = 0.24*min(spacing.x,spacing.y);\n"
+    code += "    let clearance = min(room.x,min(room.y,room.z));\n"
+    code += "    let age = max(0.0,(scratch[i].w-scratch[0].w)*seconds);\n"
+    code += "    let width = 0.5*(scratch[hi].w-scratch[lo].w)*seconds;\n"
+    code += "    cells[i] = Cell(center,max(0.0,min(gap,clearance)),k,age,width/(tick*tick));\n"
+    code += "    let g = k.x*(a[i]-a[lo])+k.y*(a[i]-a[hi]);\n"
+    code += "    gradient[3u*i] = g.x;\n"
+    code += "    gradient[3u*i+1u] = g.y;\n"
+    code += "    gradient[3u*i+2u] = g.z;\n"
+    code += "}\n"
+    code += "\n"
+    // All lanes see the same residual before deciding whether to iterate.
+    code += "fn sum(i: u32, v: vec4f) -> vec4f " + open + "\n"
+    code += "    scratch[i] = v;\n"
+    code += "    workgroupBarrier();\n"
+    code += "    if (i<8u) " + open + "\n"
+    code += "        scratch[i] += scratch[i+8u]+scratch[i+16u]+scratch[i+24u];\n"
+    code += "    }\n"
+    code += "    workgroupBarrier();\n"
+    code += "    if (i==0u) " + open + "\n"
+    code += "        let lhs = (scratch[0]+scratch[1])+(scratch[2]+scratch[3]);\n"
+    code += "        let rhs = (scratch[4]+scratch[5])+(scratch[6]+scratch[7]);\n"
+    code += "        scratch[0] = lhs+rhs;\n"
+    code += "    }\n"
+    code += "    return workgroupUniformLoad(&scratch[0]);\n"
+    code += "}\n"
+    code += "\n"
+    code += "fn applyA(k: vec2f, x: vec3f, prev: vec3f, next: vec3f) -> vec3f " + open + "\n"
+    code += "    return x+k.x*(x-prev)+k.y*(x-next);\n"
+    code += "}\n"
+    code += "\n"
+    // Exclude NaN, infinity and metre-scale steps before doing arithmetic.
+    code += "fn sane(v: vec3f) -> bool " + open + "\n"
+    code += "    return all((bitcast<vec3u>(v)&vec3u(0x7fffffffu)) < vec3u(bitcast<u32>(1.0)));\n"
+    code += "}\n"
+    code += "\n"
+    code += "fn bound(v: vec3f, radius: f32) -> vec3f " + open + "\n"
+    code += "    return v*min(1.0,radius/max(length(v),1e-15));\n"
+    code += "}\n"
+    code += "\n"
+    code += "@compute @workgroup_size(32)\n"
+    code += "fn solve(@builtin(local_invocation_index) i: u32) " + open + "\n"
+    code += "    let j = min(i,28u);\n"
+    code += "    let lo = max(j,1u)-1u;\n"
+    code += "    let hi = min(j+1u,28u);\n"
+    code += "    let cell = cells[j];\n"
+    code += "    let k = cell.weights;\n"
+    code += "    let idx = 3u*j;\n"
+    code += "    let g = vec3f(gradient[idx],gradient[idx+1u],gradient[idx+2u]);\n"
+    code += "    let initial = dot(g,g);\n"
+    code += "    var totals: vec4f;\n"
+    code += "    var seed = vec3f(0);\n"
+    code += "    var accepted = false;\n"
+    code += "    var malformed = false;\n"
+    code += "\n"
+    // Fit a single positive rate, rejecting the entire proposal if any
+    // coordinate is invalid or the actual system residual fails to drop.
+    code += "    if (useNedo) " + open + "\n"
+    code += "        let d = vec3f(proposal[idx],proposal[idx+1u],proposal[idx+2u]);\n"
+    code += "        let ok = sane(d) && ((i>0u && i<28u) || all(d==vec3f(0)));\n"
+    code += "        a[i] = select(vec3f(0),d,ok);\n"
+    code += "        workgroupBarrier();\n"
+    code += "        let ad = applyA(k,a[i],a[lo],a[hi]);\n"
+    code += "        let fit = sum(i,vec4f(dot(g,ad),dot(ad,ad),initial,select(1.0,0.0,ok)));\n"
+    code += "        let rate = clamp(-fit.x/max(fit.y,1e-30),0.0,4.0);\n"
+    code += "        b[i] = bound(rate*a[i],cell.bound);\n"
+    code += "        workgroupBarrier();\n"
+    code += "        let r = g+applyA(k,b[i],b[lo],b[hi]);\n"
+    code += "        let trial = sum(i,vec4f(dot(r,r),0,0,0)).x;\n"
+    code += "        malformed = fit.w>0.0;\n"
+    code += "        accepted = !malformed && trial<fit.z*0.99999;\n"
+    code += "        seed = select(vec3f(0),b[i],accepted);\n"
+    code += "        let seeded = select(fit.z,trial,accepted);\n"
+    code += "        totals = vec4f(fit.z,seeded,seeded,0);\n"
+    code += "    } else " + open + "\n"
+    code += "        totals = sum(i,vec4f(initial,initial,initial,0));\n"
+    code += "    }\n"
+    code += "\n"
+    // Chebyshev acceleration for Jacobi on the dominant tridiagonal
+    // matrix. Both starts may stop at zero sweeps or after each pair.
+    // Require <= 0.25 micrometres RMS and a tenfold residual reduction.
+    code += "    let goal = min(totals.x*0.01,81.0*0.00000025*0.00000025);\n"
+    code += "    let inv = 1.0/(1.0+k.x+k.y);\n"
+    code += "    var sweeps = 0u;\n"
+    code += "    var omega = 1.0;\n"
+    code += "    a[i] = seed;\n"
+    code += "    b[i] = vec3f(0);\n"
+    code += "    loop " + open + "\n"
+    code += "        if (sweeps>=8u || totals.z<=goal || totals.w>0.0) " + open + " break; }\n"
+    code += "        workgroupBarrier();\n"
+    code += "        let next = inv*(k.x*a[lo]+k.y*a[hi]-g);\n"
+    code += "        b[i] = mix(b[i],next,omega);\n"
+    code += "        workgroupBarrier();\n"
+    code += "        omega = 1.0/(1.0-select(0.0625,0.125,sweeps==0u)*omega);\n"
+    code += "        let other = inv*(k.x*b[lo]+k.y*b[hi]-g);\n"
+    code += "        a[i] = mix(a[i],other,omega);\n"
+    code += "        workgroupBarrier();\n"
+    code += "        omega = 1.0/(1.0-0.0625*omega);\n"
+    code += "        let r = g+applyA(k,a[i],a[lo],a[hi]);\n"
+    code += "        let check = sum(i,vec4f(0,0,dot(r,r),select(1.0,0.0,sane(a[i]))));\n"
+    code += "        totals = vec4f(totals.xy,check.zw);\n"
+    code += "        sweeps += 2u;\n"
+    code += "    }\n"
+    code += "    let keep = totals.w==0.0 && totals.z<totals.x;\n"
+    code += "    if (i==0u) " + open + "\n"
+    code += "        metrics.frames++;\n"
+    code += "        metrics.attempts += u32(useNedo);\n"
+    code += "        metrics.accepted += u32(accepted);\n"
+    code += "        metrics.malformed += u32(malformed);\n"
+    code += "        metrics.initial += totals.x;\n"
+    code += "        metrics.seeded += totals.y;\n"
+    code += "        metrics.finalSum += select(totals.x,totals.z,keep);\n"
+    code += "        metrics.sweeps += sweeps;\n"
+    code += "        metrics.seedSolved += u32(accepted && sweeps==0u);\n"
+    code += "        metrics.unconverged += u32(totals.z>goal || totals.w>0.0);\n"
+    code += "    }\n"
+    code += "    if (!keep) " + open + " return; }\n"
+    code += "\n"
+    // Each upload resets the ballistic positions. Reconstruct accumulated
+    // drift using the current flight's viscous acceleration profile.
+    // Integrate d²x/dt² = a with zero drift at both contacts. The kernel
+    // below is the Dirichlet Green function on the sampled flight interval.
+    code += "    scratch[i] = vec4f(a[i]*cell.quadrature,cell.age);\n"
+    code += "    workgroupBarrier();\n"
+    code += "    let duration = max(1e-7,scratch[28].w);\n"
+    code += "    var drift = vec3f(0);\n"
+    code += "    for (var q=1u; q<28u; q++) " + open + "\n"
+    code += "        let parcel = scratch[q];\n"
+    code += "        let early = min(parcel.w,cell.age);\n"
+    code += "        let late = max(parcel.w,cell.age);\n"
+    code += "        drift -= parcel.xyz*(early*(duration-late));\n"
+    code += "    }\n"
+    code += "    drift /= duration;\n"
+    code += "    b[i] = bound(drift,cell.bound);\n"
+    code += "    workgroupBarrier();\n"
+    code += "    if (i==0u || i>=28u) " + open + " return; }\n"
+    code += "    if (length(drift)>cell.bound) " + open + " atomicAdd(&metrics.limitedRings,1u); }\n"
+    code += "\n"
+    // A common translation preserves ring area and the duplicate seam.
+    // Use the inverse transpose of the axial shear for the old normals.
+    code += "    let axis = cells[hi].center-cells[lo].center;\n"
+    code += "    let bend = b[hi]-b[lo];\n"
+    code += "    let denom = dot(axis,axis+bend);\n"
+    code += "    var peak = 0.0;\n"
+    code += "    for (var side=0u; side<=20u; side++) " + open + "\n"
+    code += "        let at = 8u*(firstRing+21u*i+side);\n"
+    code += "        let p = point(at);\n"
+    code += "        let q = p+b[i];\n"
+    code += "        vertices[at] = q.x;\n"
+    code += "        vertices[at+1u] = q.y;\n"
+    code += "        vertices[at+2u] = q.z;\n"
+    code += "        peak = max(peak,length(q-p));\n"
+    code += "        if (denom>1e-12) " + open + "\n"
+    code += "            let n = point(at+3u);\n"
+    code += "            let adjusted = n-axis*(dot(bend,n)/denom);\n"
+    code += "            let normal = adjusted*inverseSqrt(max(1e-12,dot(adjusted,adjusted)));\n"
+    code += "            vertices[at+3u] = normal.x;\n"
+    code += "            vertices[at+4u] = normal.y;\n"
+    code += "            vertices[at+5u] = normal.z;\n"
+    code += "        }\n"
+    code += "    }\n"
+    code += "    atomicMax(&metrics.peak,bitcast<u32>(peak));\n"
+    code += "}\n"
+    return code
+}

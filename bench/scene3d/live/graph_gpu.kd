@@ -1,0 +1,404 @@
+// NeDO v4 inference on small 32-channel graphs. Use the original bound
+// graph and its checkpoint, CSR rows, pins, gradients and output buffer.
+pkg graphGPU
+
+import (
+    x.browser
+    "./nedo_gpu.mjs" as gpu
+)
+
+const AuditBytes = 16
+
+func require(ok: browser.Value, message: str) {
+    if !ok {
+        browser.Throw(browser.New(browser.Global().Error, message))
+    }
+}
+
+// Each checkpoint owns its existing GPU layout. Reuse one shader and
+// the corresponding pipelines across all graphs on that checkpoint.
+func kernels(host: browser.Value, pooled: bool) -> browser.Value {
+    let d = host.device
+    if !host.graphGPU32 {
+        let layout = d.createPipelineLayout(browser.Object.{ bindGroupLayouts: [host.layout] })
+        let module = d.createShaderModule(browser.Object.{ label: "Small graph NeDO", code: graphShader() })
+        let stage = browser.Object.{ module: module, entryPoint: "encodeGraph" }
+        let encoder = d.createComputePipeline(browser.Object.{ layout: layout, compute: stage })
+        host.graphGPU32 = browser.Object.{ layout: layout, module: module, encode: encoder }
+    }
+    let cache = host.graphGPU32
+    let key = if pooled {
+        "pooled"
+    } else {
+        "fused"
+    }
+    if !cache[key] {
+        let params = browser.Object.{ sharedPool: pooled }
+        let stages = browser.Object.{ encode: cache.encode }
+        for name in ["aggregate", "finish"] {
+            let stage = browser.Object.{ module: cache.module, entryPoint: name, constants: params }
+            stages[name] = d.createComputePipeline(browser.Object.{ layout: cache.layout, compute: stage })
+        }
+        if pooled {
+            stages.pool = host.kernels.pool
+        }
+        cache[key] = stages
+    }
+    return cache[key]
+}
+
+func validator(p: browser.Value) {
+    let graph = p.graph
+    let d = graph.device
+    let u = browser.Global().GPUBufferUsage
+    let module = d.createShaderModule(browser.Object.{ label: "NeDO proposal comparison", code: parityShader() })
+    p.audit = d.createBuffer(browser.Object.{ size: AuditBytes + graph.count * 12, usage: u.STORAGE + u.COPY_SRC })
+    graph.owned.push(p.audit)
+    let predicted = browser.Object.{ binding: 0, resource: browser.Object.{ buffer: graph.step } }
+    let audit = browser.Object.{ binding: 1, resource: browser.Object.{ buffer: p.audit } }
+    for name in ["saveReference", "compareSteps"] {
+        let stage = browser.Object.{ module: module, entryPoint: name }
+        let pipe = d.createComputePipeline(browser.Object.{ layout: "auto", compute: stage })
+        let group = d.createBindGroup(browser.Object.{ layout: pipe.getBindGroupLayout(0), entries: [predicted, audit] })
+        p[name] = browser.Object.{ pipe: pipe, group: group }
+    }
+    p.blocks = browser.Global().Math.ceil(graph.count * 3 / 128)
+}
+
+// A solver with no graph has no predictor. Unsupported models and graph
+// sizes retain the full network. Validation always needs both routes.
+@export("prepare")
+func prepare(graph: browser.Value, mode: browser.Value) -> browser.Value {
+    if !graph {
+        return null
+    }
+    require(!graph.closed && !graph.host.closed, "closed NeDO graph")
+    let choice = mode ?? "auto"
+    let parity = choice == "parity" || choice == "poolParity"
+    require(parity || choice == "auto" || choice == "fused" || choice == "pooled" || choice == "reference", "unknown graph prediction mode")
+    let p = browser.Object.{ graph: graph, mode: "reference", calls: 0 }
+    if choice == "reference" || graph.host.model.width != 32 || graph.count > 128 {
+        require(!parity, "comparison needs a 32-channel graph of at most 128 nodes")
+        return p
+    }
+    p.mode = if choice == "auto" {
+        "fused"
+    } else {
+        choice
+    }
+    p.stages = kernels(graph.host, p.mode == "pooled" || p.mode == "poolParity")
+    if parity {
+        validator(p)
+    }
+    return p
+}
+
+func dispatch(pass: browser.Value, k: browser.Value, groups: f64) {
+    pass.setPipeline(k.pipe)
+    pass.setBindGroup(0, k.group)
+    pass.dispatchWorkgroups(groups)
+}
+
+// A graph layer consumes the previous layer's pooled features. The
+// fused route computes them in each workgroup. The pooled route uses
+// the existing single-workgroup kernel once per distinct input grid.
+@export("encode")
+func encode(p: browser.Value, pass: browser.Value) {
+    require(p && !p.graph.closed && !p.graph.host.closed, "missing or closed NeDO graph")
+    let graph = p.graph
+    let k = p.stages
+    if !k {
+        gpu.encodeNedo(graph, pass)
+        return
+    }
+    if p.audit {
+        gpu.encodeNedo(graph, pass)
+        dispatch(pass, p.saveReference, p.blocks)
+    }
+    pass.setPipeline(k.encode)
+    pass.setBindGroup(0, graph.groups[0])
+    pass.dispatchWorkgroups(graph.count)
+    for i in 0..5 {
+        if i > 0 {
+            pass.setBindGroup(0, graph.groups[i % 4])
+        }
+        if k.pool {
+            pass.setPipeline(k.pool)
+            pass.dispatchWorkgroups(1)
+        }
+        if i == 4 {
+            pass.setPipeline(k.finish)
+        } else if i == 0 || k.pool {
+            pass.setPipeline(k.aggregate)
+        }
+        pass.dispatchWorkgroups(graph.count)
+    }
+    if p.audit {
+        dispatch(pass, p.compareSteps, 1)
+        p.calls += 1
+    }
+}
+
+// Read the header alone or from an existing batched diagnostic readback.
+@export("readComparison")
+func readComparison(data: browser.Value, offset: f64, expected: f64) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let n = browser.New(env.Uint32Array, data, offset, 4)
+    let a = browser.New(env.Float32Array, data, offset, 4)
+    require(n[0] == expected && n[1] <= n[0] && env.Number.isFinite(a[2] + a[3]), "invalid or incomplete NeDO comparison")
+    return browser.Object.{ compared: n[0], differentBits: n[1], maxAbs: a[2], rms: m.sqrt(a[3] / m.max(1, n[0])) }
+}
+
+@export("verify")
+func verify(p: browser.Value) -> browser.Value {
+    if !p || !p.audit {
+        return null
+    }
+    require(!p.graph.closed && !p.graph.host.closed, "closed NeDO graph")
+    let env = browser.Global()
+    let d = p.graph.device
+    let u = env.GPUBufferUsage
+    let expected = p.calls * p.graph.count * 3
+    let out = d.createBuffer(browser.Object.{ size: AuditBytes, usage: u.COPY_DST + u.MAP_READ })
+    let enc = d.createCommandEncoder()
+    enc.copyBufferToBuffer(p.audit, 0, out, 0, AuditBytes)
+    d.queue.submit([enc.finish()])
+    return out.mapAsync(env.GPUMapMode.READ).then(|ready: browser.Value| {
+        return readComparison(out.getMappedRange(), 0, expected)
+    }).finally(|| out.destroy())
+}
+
+func graphShader() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "struct Plan " + open + "\n"
+    code += "    count: u32, h: u32, edges: u32, limit: f32,\n"
+    code += "    encoder: u32, layer: u32, direction: u32, scale: u32,\n"
+    code += "}\n"
+    code += "@group(0) @binding(0) var<uniform> cfg: Plan;\n"
+    code += "@group(0) @binding(1) var<storage,read> w: array<f32>;\n"
+    code += "@group(0) @binding(2) var<storage,read> csr: array<u32>;\n"
+    code += "@group(0) @binding(3) var<storage,read_write> gradient: array<f32>;\n"
+    code += "@group(0) @binding(4) var<storage,read_write> src: array<f32>;\n"
+    code += "@group(0) @binding(5) var<storage,read_write> dst: array<f32>;\n"
+    code += "@group(0) @binding(6) var<storage,read_write> aux: array<f32>;\n"
+    code += "@group(0) @binding(7) var<storage,read_write> stepXYZ: array<f32>;\n"
+    code += "override sharedPool: bool = false;\n"
+    code += "var<workgroup> sums: array<vec2f,32>;\n"
+    code += "var<workgroup> x: array<f32,96>;\n"
+    code += "var<workgroup> hidden: array<f32,128>;\n"
+    code += "var<workgroup> head: array<f32,6>;\n"
+    code += "\n"
+    // Preserve the 128-lane reduction tree. Each thread folds the first
+    // two levels before the other 32 partial sums enter shared memory.
+    code += "fn total(lane: u32, value: vec2f) -> vec2f " + open + "\n"
+    code += "    if (lane<32u) " + open + " sums[lane] = value; }\n"
+    code += "    workgroupBarrier();\n"
+    code += "    if (lane<8u) " + open + "\n"
+    code += "        sums[lane] = (sums[lane]+sums[lane+16u])+(sums[lane+8u]+sums[lane+24u]);\n"
+    code += "    }\n"
+    code += "    workgroupBarrier();\n"
+    code += "    if (lane==0u) " + open + "\n"
+    code += "        let even = (sums[0]+sums[4])+(sums[2]+sums[6]);\n"
+    code += "        let odd = (sums[1]+sums[5])+(sums[3]+sums[7]);\n"
+    code += "        sums[0] = even+odd;\n"
+    code += "    }\n"
+    code += "    return workgroupUniformLoad(&sums[0]);\n"
+    code += "}\n"
+    code += "\n"
+    code += "fn folded(lane: u32, v: vec3f) -> f32 " + open + "\n"
+    code += "    return total(lane,vec2f((v.x+v.z)+v.y,0)).x;\n"
+    code += "}\n"
+    code += "\n"
+    code += "fn pooled(channel: u32) -> f32 " + open + "\n"
+    code += "    if (sharedPool) " + open + " return aux[1u+channel]; }\n"
+    code += "    var v = 0.0;\n"
+    code += "    var i = 0u;\n"
+    code += "    for (; i+4u<=cfg.count; i+=4u) " + open + "\n"
+    code += "        let j = i*32u+channel;\n"
+    code += "        v += src[j];\n"
+    code += "        v += src[j+32u];\n"
+    code += "        v += src[j+64u];\n"
+    code += "        v += src[j+96u];\n"
+    code += "    }\n"
+    code += "    for (; i<cfg.count; i++) " + open + " v += src[i*32u+channel]; }\n"
+    code += "    return v/f32(cfg.count);\n"
+    code += "}\n"
+    code += "\n"
+    code += "fn lanePower(lane: u32) -> f32 " + open + "\n"
+    code += "    var q = 0.0;\n"
+    code += "    for (var j=lane; j<3u*cfg.count; j+=128u) " + open + "\n"
+    code += "        let v = gradient[j];\n"
+    code += "        q += v*v;\n"
+    code += "    }\n"
+    code += "    return q;\n"
+    code += "}\n"
+    code += "\n"
+    code += "fn gelu(v: f32) -> f32 " + open + "\n"
+    code += "    return 0.5*v*(1.0+tanh(0.79788456*(v+0.044715*v*v*v)));\n"
+    code += "}\n"
+    code += "\n"
+    // The checkpoint is already transposed by output channel. Unroll
+    // contiguous inputs in fours without reordering the accumulated FMAs.
+    code += "fn activate(base: u32, start: u32, col: u32, n: u32, width: u32) -> f32 " + open + "\n"
+    code += "    var v = w[base+n*width+col];\n"
+    code += "    for (var k=0u; k<n; k+=4u) " + open + "\n"
+    code += "        let j = base+k*width+col;\n"
+    code += "        v = fma(x[start+k],w[j],v);\n"
+    code += "        v = fma(x[start+k+1u],w[j+width],v);\n"
+    code += "        v = fma(x[start+k+2u],w[j+2u*width],v);\n"
+    code += "        v = fma(x[start+k+3u],w[j+3u*width],v);\n"
+    code += "    }\n"
+    code += "    return gelu(v);\n"
+    code += "}\n"
+    code += "\n"
+    code += "fn linear(base: u32, start: u32, col: u32, n: u32, width: u32) -> f32 " + open + "\n"
+    code += "    var v = w[base+n*width+col];\n"
+    code += "    for (var k=0u; k<n; k+=4u) " + open + "\n"
+    code += "        let j = base+k*width+col;\n"
+    code += "        v = fma(hidden[start+k],w[j],v);\n"
+    code += "        v = fma(hidden[start+k+1u],w[j+width],v);\n"
+    code += "        v = fma(hidden[start+k+2u],w[j+2u*width],v);\n"
+    code += "        v = fma(hidden[start+k+3u],w[j+3u*width],v);\n"
+    code += "    }\n"
+    code += "    return v;\n"
+    code += "}\n"
+    code += "\n"
+    code += "@compute @workgroup_size(32)\n"
+    code += "fn encodeGraph(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) lane: u32) " + open + "\n"
+    code += "    let a = lanePower(lane)+lanePower(lane+64u);\n"
+    code += "    let b = lanePower(lane+32u)+lanePower(lane+96u);\n"
+    code += "    let rms = sqrt(total(lane,vec2f(a+b,0)).x/f32(3u*cfg.count))+1e-8;\n"
+    code += "    if (id.x==0u && lane==0u) " + open + " aux[0] = rms; }\n"
+    code += "\n"
+    // A cold start populates channels 0..2 and 27..29 with the same
+    // normalized residual. History and centered log diagonal are zero.
+    code += "    let p = 3u*id.x;\n"
+    code += "    let input = vec3f(gradient[p],gradient[p+1u],gradient[p+2u])/rms;\n"
+    code += "    let j = cfg.encoder+lane;\n"
+    code += "    var v = w[j+31u*32u];\n"
+    code += "    v = fma(input.x,w[j],v);\n"
+    code += "    v = fma(input.y,w[j+32u],v);\n"
+    code += "    v = fma(input.z,w[j+64u],v);\n"
+    code += "    v = fma(input.x,w[j+27u*32u],v);\n"
+    code += "    v = fma(input.y,w[j+28u*32u],v);\n"
+    code += "    v = fma(input.z,w[j+29u*32u],v);\n"
+    code += "    hidden[lane] = gelu(v);\n"
+    code += "    workgroupBarrier();\n"
+    code += "    src[32u*id.x+lane] = linear(cfg.encoder+32u*32u,0u,lane,32u,32u);\n"
+    code += "}\n"
+    code += "\n"
+    // One workgroup per node. Keep CSR summation in the order supplied
+    // by the graph, including isolated nodes and repeated neighbors.
+    code += "@compute @workgroup_size(128)\n"
+    code += "fn aggregate(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) lane: u32) " + open + "\n"
+    code += "    let i = id.x;\n"
+    code += "    let base = cfg.layer;\n"
+    code += "    var features = vec3f(0);\n"
+    code += "    if (lane<32u) " + open + "\n"
+    code += "        let center = src[32u*i+lane];\n"
+    code += "        let first = csr[i];\n"
+    code += "        let end = csr[i+1u];\n"
+    code += "        var neighbors = center;\n"
+    code += "        if (end>first) " + open + "\n"
+    code += "            var value = 0.0;\n"
+    code += "            for (var j=first; j<end; j++) " + open + "\n"
+    code += "                let node = csr[cfg.count+1u+j];\n"
+    code += "                value += src[32u*node+lane];\n"
+    code += "            }\n"
+    code += "            neighbors = value/f32(end-first);\n"
+    code += "        }\n"
+    code += "        features = vec3f(neighbors,center-neighbors,pooled(lane));\n"
+    code += "    }\n"
+    code += "    let mean = folded(lane,features)/f32(3u*cfg.h);\n"
+    code += "    let d = features-vec3f(mean);\n"
+    code += "    let inv = inverseSqrt(folded(lane,d*d)/f32(3u*cfg.h)+1e-5);\n"
+    code += "    if (lane<32u) " + open + "\n"
+    code += "        let j = base+lane;\n"
+    code += "        x[lane] = d.x*inv*w[j]+w[j+96u];\n"
+    code += "        x[lane+32u] = d.y*inv*w[j+32u]+w[j+128u];\n"
+    code += "        x[lane+64u] = d.z*inv*w[j+64u]+w[j+160u];\n"
+    code += "    }\n"
+    code += "    workgroupBarrier();\n"
+    code += "    hidden[lane] = activate(base+192u,0u,lane,96u,128u);\n"
+    code += "    workgroupBarrier();\n"
+    code += "    if (lane<32u) " + open + "\n"
+    code += "        let j = 32u*i+lane;\n"
+    code += "        let mat = base+192u+96u*128u+128u;\n"
+    code += "        dst[j] = src[j]+linear(mat,0u,lane,128u,32u);\n"
+    code += "    }\n"
+    code += "}\n"
+    code += "\n"
+    // Evaluate local and pooled heads together. Sharing their reductions
+    // removes another pool dispatch and lets the same group apply its step.
+    code += "@compute @workgroup_size(64)\n"
+    code += "fn finish(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) lane: u32) " + open + "\n"
+    code += "    let i = id.x;\n"
+    code += "    var features = vec2f(0);\n"
+    code += "    if (lane<32u) " + open + " features = vec2f(src[i*32u+lane],pooled(lane)); }\n"
+    code += "    let d = features-total(lane,features)/f32(cfg.h);\n"
+    code += "    let inv = inverseSqrt(total(lane,d*d)/f32(cfg.h)+vec2f(1e-5));\n"
+    code += "    if (lane<32u) " + open + "\n"
+    code += "        let j = cfg.direction+lane;\n"
+    code += "        let k = cfg.scale+lane;\n"
+    code += "        x[lane] = d.x*inv.x*w[j]+w[j+32u];\n"
+    code += "        x[lane+32u] = d.y*inv.y*w[k]+w[k+32u];\n"
+    code += "    }\n"
+    code += "    workgroupBarrier();\n"
+    code += "    let base = select(cfg.direction,cfg.scale,lane>=32u);\n"
+    code += "    hidden[lane] = activate(base+64u,lane&32u,lane&31u,32u,32u);\n"
+    code += "    workgroupBarrier();\n"
+    code += "    let mat = 64u+32u*32u+32u;\n"
+    code += "    if (lane<5u) " + open + " head[lane] = linear(cfg.direction+mat,0u,lane,32u,5u); }\n"
+    code += "    if (lane==5u) " + open + " head[5] = linear(cfg.scale+mat,32u,0u,32u,1u); }\n"
+    code += "    workgroupBarrier();\n"
+    code += "    if (lane<3u) " + open + "\n"
+    code += "        let scale = 0.25*exp(clamp(head[5],-0.5,0.5));\n"
+    code += "        let local = scale*aux[0]*exp(clamp(head[3],-cfg.limit,cfg.limit));\n"
+    code += "        let alpha = 0.5/(1.0+exp(-clamp(head[4],-12.0,12.0)));\n"
+    code += "        let j = 3u*i+lane;\n"
+    code += "        let pinned = csr[cfg.count+1u+cfg.edges+i]!=0u || aux[0]==1e-8;\n"
+    code += "        stepXYZ[j] = select(local*head[lane]-alpha*gradient[j],0.0,pinned);\n"
+    code += "    }\n"
+    code += "}\n"
+    return code
+}
+
+func parityShader() -> str {
+    let open = browser.Global().String.fromCharCode(123)
+    var code = ""
+    code += "\n"
+    // Capture raw network outputs before line search or refinement. This
+    // diagnostic path runs both networks on the same GPU-resident gradient.
+    code += "struct Comparison " + open + "\n"
+    code += "    count: u32, different: u32, peak: f32, sumSq: f32,\n"
+    code += "    reference: array<f32>,\n"
+    code += "}\n"
+    code += "@group(0) @binding(0) var<storage,read> proposal: array<f32>;\n"
+    code += "@group(0) @binding(1) var<storage,read_write> audit: Comparison;\n"
+    code += "@compute @workgroup_size(128)\n"
+    code += "fn saveReference(@builtin(global_invocation_id) id: vec3u) " + open + "\n"
+    code += "    let i = id.x;\n"
+    code += "    if (i<arrayLength(&proposal)) " + open + " audit.reference[i] = proposal[i]; }\n"
+    code += "}\n"
+    code += "@compute @workgroup_size(1)\n"
+    code += "fn compareSteps() " + open + "\n"
+    code += "    var mismatch = 0u;\n"
+    code += "    var peak = 0.0;\n"
+    code += "    var sq = 0.0;\n"
+    code += "    for (var j=0u; j<arrayLength(&proposal); j++) " + open + "\n"
+    code += "        let v = proposal[j];\n"
+    code += "        let expected = audit.reference[j];\n"
+    code += "        mismatch += u32(bitcast<u32>(v)!=bitcast<u32>(expected));\n"
+    code += "        let error = abs(v-expected);\n"
+    code += "        peak = max(peak,error);\n"
+    code += "        sq += error*error;\n"
+    code += "    }\n"
+    code += "    audit.count += arrayLength(&proposal);\n"
+    code += "    audit.different += mismatch;\n"
+    code += "    audit.peak = max(audit.peak,peak);\n"
+    code += "    audit.sumSq += sq;\n"
+    code += "}\n"
+    return code
+}
