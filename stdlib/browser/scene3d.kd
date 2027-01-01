@@ -3015,9 +3015,9 @@ func lighting(s: browser.Value) -> str {
         code += heightAirShader()
     }
     if pbr {
-        code += materialShader() + mappedLights(!(!s.irradiance))
+        code += materialShader() + mappedLights(s.irradiance)
         if s.irradiance {
-            code += irradianceShader()
+            code += irradianceShader(s.irradiance.focused)
         }
         if s.softShadows {
             code += penumbraShader(!(!s.temporal))
@@ -4303,6 +4303,26 @@ func textureArray(s: browser.Value, size: browser.Value, format: str, pixels: br
     return atlas
 }
 
+// Keep the fine cells in the same texture as the rest of the room.
+// Before and after each focal interval, split the remaining cells in
+// proportion to distance. Both sides need at least one transition cell.
+func focusAxis(shape: browser.Value, focus: browser.Value, i: f64, k: f64, low: f64, high: f64) {
+    let m = browser.Global().Math
+    let inner = focus.size[i]
+    require(browser.Global().Number.isInteger(inner) && inner >= 2 && inner <= k - 2, "expected at least two inside and two outside irradiance samples")
+    let a = m.fround(setting(focus.min[i], low, high))
+    let b = m.fround(setting(focus.max[i], low, high))
+    require(a - low >= 0.000001 && b - a >= 0.000001 && high - b >= 0.000001, "expected a focus strictly inside the irradiance grid")
+    let sides = k - inner
+    let left = m.max(1, m.min(sides - 1, m.round(sides * (a - low) / (a - low + high - b))))
+    shape[20 + i] = a
+    shape[24 + i] = b
+    shape[28 + i] = left
+    shape[32 + i] = left + inner - 1
+    shape[36 + i] = high
+    shape[40 + i] = k - 1
+}
+
 // Input runs in X, then Y, then Z. Each point holds six RGB triples
 // facing +X, -X, +Y, -Y, +Z, -Z, with optional blocked fractions.
 func setupIrradiance(s: browser.Value, field: browser.Value) {
@@ -4310,7 +4330,16 @@ func setupIrradiance(s: browser.Value, field: browser.Value) {
     let m = env.Math
     require(s.pbr && field.size && field.size.length == 3 && field.min && field.min.length == 3 && field.max && field.max.length == 3, "expected material maps, grid dimensions and bounds")
     let size = []
-    let shape = browser.New(env.Float32Array, 20)
+    let focus = field.focus ?? null
+    let focused = focus != null
+    if focused {
+        require(focus && focus.size && focus.size.length == 3 && focus.min && focus.min.length == 3 && focus.max && focus.max.length == 3, "expected focus size and bounds")
+    }
+    let shape = browser.New(env.Float32Array, if focused {
+        44
+    } else {
+        20
+    })
     shape.set(s.lightValues)
     let step = browser.New(env.Float32Array, 3)
     var margin = 32
@@ -4326,6 +4355,9 @@ func setupIrradiance(s: browser.Value, field: browser.Value) {
         shape[12 + i] = low
         step[i] = span / (k - 1)
         shape[16 + i] = 1 / span
+        if focused {
+            focusAxis(shape, focus, i, k, low, high)
+        }
     }
     let fade = setting(field.fade ?? 0.5, 0, margin)
     shape[15] = setting(field.strength ?? 1, 0, 16)
@@ -4339,7 +4371,7 @@ func setupIrradiance(s: browser.Value, field: browser.Value) {
     let map = s.device.createTexture(browser.Object.{ dimension: "3d", size: extent, format: "rgba16float", usage: t.TEXTURE_BINDING + t.COPY_DST })
     s.owned.push(map)
     s.lightValues = shape
-    s.irradiance = browser.Object.{ size: size, extent: extent, origin: shape.subarray(12, 15), step: step, map: map, view: map.createView(), source: field }
+    s.irradiance = browser.Object.{ size: size, extent: extent, origin: shape.subarray(12, 15), step: step, map: map, view: map.createView(), source: field, focused: focused }
     if (field.pixels ?? null) != null || (field.occlusion ?? null) != null {
         uploadIrradiance(s, field.pixels, field.occlusion)
     }
@@ -4406,7 +4438,7 @@ func updateIrradiance(s: browser.Value, pixels: browser.Value, occlusion: browse
     resetHistory(s)
 }
 
-func irradianceShader() -> str {
+func irradianceShader(focused: bool) -> str {
     var code = ""
     code += "// Six disjoint slabs share one 3D texture. Interpolate in space at\n"
     code += "// texel centers inside each slab before blending the three facing lobes.\n"
@@ -4416,10 +4448,21 @@ func irradianceShader() -> str {
     code += "    if any(uvw<vec3f(-1.e-6)) || any(uvw>vec3f(1.000001)) \x7breturn vec3f(0.);}\n"
     code += "    let extent=vec3f(textureDimensions(irradianceMap));\n"
     code += "    let cells=extent/vec3f(6.,1.,1.)-1.;\n"
-    code += "    let edge=min(uvw,1.-uvw)*cells;\n"
+    if focused {
+        code += "    // Invert the three linear intervals on each axis. Coordinates\n"
+        code += "    // remain continuous at both transitions, with a single 3D lookup.\n"
+        code += "    let left=saturate((pos-env.origin.xyz)/(env.nearLow.xyz-env.origin.xyz));\n"
+        code += "    let core=saturate((pos-env.nearLow.xyz)/(env.nearHigh.xyz-env.nearLow.xyz));\n"
+        code += "    let right=saturate((pos-env.nearHigh.xyz)/(env.farHigh.xyz-env.nearHigh.xyz));\n"
+        code += "    let cell=left*env.lowCell.xyz+core*(env.highCell.xyz-env.lowCell.xyz)+right*(cells-env.highCell.xyz);\n"
+        code += "    let edge=min(cell,cells-cell);\n"
+    } else {
+        code += "    let cell=saturate(uvw)*cells;\n"
+        code += "    let edge=min(uvw,1.-uvw)*cells;\n"
+    }
     code += "    let fade=min(edge.x,min(edge.y,edge.z))*env.scale.w;\n"
     code += "    let mixVolume=select(1.,smoothstep(0.,1.,fade),env.scale.w>0.);\n"
-    code += "    let p=saturate(uvw)*cells+.5;\n"
+    code += "    let p=clamp(cell,vec3f(0.),cells)+.5;\n"
     code += "    let slab=vec3f(0.,2.,4.)+select(vec3f(1.),vec3f(0.),n>=vec3f(0.));\n"
     code += "    let column=p.x+slab*(cells.x+1.);\n"
     code += "    let x=textureSampleLevel(irradianceMap,repeatUV,vec3f(column.x,p.yz)/extent,0.);\n"
@@ -4589,7 +4632,7 @@ func materialShader() -> str {
     return code
 }
 
-func mappedLights(grid: bool) -> str {
+func mappedLights(grid: browser.Value) -> str {
     let open = browser.Global().String.fromCharCode(123)
     var code = ""
     code += "@group(0) @binding(12) var materials: texture_2d_array<f32>;\n"
@@ -4597,6 +4640,9 @@ func mappedLights(grid: bool) -> str {
     code += "    sky: vec4f, ground: vec4f, sun: vec4f,\n"
     if grid {
         code += "    origin:vec4f, scale:vec4f,\n"
+        if grid.focused {
+            code += "    nearLow:vec4f, nearHigh:vec4f, lowCell:vec4f, highCell:vec4f, farHigh:vec4f, lastCell:vec4f,\n"
+        }
     }
     code += "}\n"
     code += "@group(0) @binding(13) var<uniform> env: Lighting;\n"

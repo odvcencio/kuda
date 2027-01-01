@@ -480,6 +480,23 @@ The bake reads one snapshot of the geometry, poses and lights. It uses the scene
 
 The returned `pixels` and `occlusion` arrays have the layout above. The renderer installs the complete result in one update. Moving the camera or an object leaves it in place. Bake again when a wall or light changes. A `progress(done, total)` callback reports completed grid points. Aborting the supplied `signal` keeps the previous lighting and returns a cancelled result without arrays. Wait for a bake to finish before starting another bake or a photo.
 
+### Concentrate bounce light around the subject
+
+Set `focus` on the grid before showing the scene when a small area needs more detail than its surroundings. These bounds reserve 13 of the 17 X and Z samples for the workbench, and 9 of the 11 Y samples.
+
+```kd
+let room = browser.Object.{
+    min: [-6, -1, -6], max: [6, 4, 6], size: [17, 11, 17],
+    focus: browser.Object.{
+        min: [-1, 0.6, -1], max: [1, 1.6, 1], size: [13, 9, 13],
+    },
+}
+```
+
+Bake as usual. Both layouts trace 3,179 points and use one 3D texture. The outer cells get wider, so check the edges of your shot too. The focus stays in world space as the camera moves. Keep moving subjects out of the static bake with `choose`. A fine grid can still sample the inside of a thin shell.
+
+Each focus interval must sit strictly inside the room. Reserve at least two samples inside and two outside on every axis. The inner samples include both ends of the focus interval. For a custom field, split the remaining samples in proportion to the outside distances. Round the count on the low side to the nearest integer, leaving at least one point per side. Space each interval evenly and store each boundary once. `fade` still counts cells from the room boundary.
+
 ## Give a surface a clear coat
 
 Use `openPBR` on a material for a second set of highlights over the base. Reuse the same material object to share a texture layer across many objects. Try the [three finishes example](../examples/browser_openpbr/main.kd) to compare lacquer, brushed copper and velvet under the same lights.
