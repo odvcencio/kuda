@@ -358,6 +358,227 @@ func testVectorMirRoundtrip(src: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /i
     verdict("vector: --mir=check rejects a move without its setup", lone.len != 0 && save(badFile, lone) && run(compiler, loneArgs[..]) == 1 && countSub(text(), ": rule 2: a vector move without its setup") == 1)
 }
 
+func testSettledAndAlias() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    // Regression 1: u8(255) as i8 -> usize is -1 (OOB) and must still trap against [256]u8.
+    let convBody = "pkg main\n\nfunc readSigned(arr: []u8, x: u8) -> u8 {\n    let idx = (x as i8) as usize\n    return arr[idx]\n}\n\nfunc main() {\n    var a: [256]u8\n    let _ = readSigned(a, 255u8)\n}\n"
+    let convSrc = path("settled_conv.kd")
+    let convMir = path("settled_conv_mir")
+    let convDir = path("settled_conv_dir")
+    let _ = save(convSrc, convBody)
+    let bm: [5]str = ["build", "--no-cache", "--mir=verify", "-o", convMir]
+    let bmAll: [6]str = [bm[0], bm[1], bm[2], bm[3], bm[4], convSrc]
+    let bdAll: [6]str = ["build", "--no-cache", "--direct", "-o", convDir, convSrc]
+    verdict("settled: signed-conv builds with --mir=verify and --direct", run(compiler, bmAll[..]) == 0 && run(compiler, bdAll[..]) == 0)
+    var empty: [1]str
+    let rMir = run(convMir, empty[0..0])
+    let rDir = run(convDir, empty[0..0])
+    verdict("settled: u8(255) as i8 traps IndexFault on [256]u8 (MIR == DIR)", rMir == 70 && rDir == 70)
+    // Regression 2: mutating a frame-backed struct through a &mut reference must not be GVN'd across the call.
+    let aliasBody = "pkg main\n\nstruct Pair {\n    a: u32,\n    b: u32,\n}\n\nfunc bump(mut p: &mut Pair) {\n    p.a = 42u32\n    p.b = 99u32\n}\n\nfunc main() uses /io/stdout:wo {\n    var p = Pair.{ a: 1u32, b: 2u32 }\n    let before = p.a + p.b\n    bump(&mut p)\n    let after = p.a + p.b\n    println(\"{} {}\", before, after)\n}\n"
+    let alSrc = path("alias_frame.kd")
+    let alMir = path("alias_frame_mir")
+    let alDir = path("alias_frame_dir")
+    let _ = save(alSrc, aliasBody)
+    let amAll: [6]str = ["build", "--no-cache", "--mir=verify", "-o", alMir, alSrc]
+    let adAll: [6]str = ["build", "--no-cache", "--direct", "-o", alDir, alSrc]
+    verdict("alias: frame &mut builds with --mir=verify and --direct", run(compiler, amAll[..]) == 0 && run(compiler, adAll[..]) == 0)
+    let mr = run(alMir, empty[0..0])
+    let mo = cat(text(), "")
+    let dr = run(alDir, empty[0..0])
+    let do_ = cat(text(), "")
+    verdict("alias: frame &mut reload matches --direct (3 141)", mr == 0 && dr == 0 && mo == "3 141\n" && do_ == "3 141\n")
+    // Regression 3 (positive): (((h & 1023) ^ 1) << 2) + 3 <= 4095 < 4096 eliminates check.index.
+    let maskPosBody = "pkg main\n\nvar tbl: [4096]u32\n\nfunc peekAos(h: usize) -> u32 {\n    let s = ((h & 1023usize) ^ 1usize) << 2\n    return tbl[s + 3usize]\n}\n\nfunc main() uses /io/stdout:wo {\n    tbl[3] = 77u32\n    tbl[7] = 88u32\n    let h = os.argc()\n    println(\"{} {}\", peekAos(h - 1), peekAos(h))\n}\n"
+    let mpSrc = path("mask_pos.kd")
+    let mpBin = path("mask_pos_mir")
+    let _ = save(mpSrc, maskPosBody)
+    let mpArgs: [6]str = ["build", "--no-cache", "--mir=print", "-o", mpBin, mpSrc]
+    let mpOk = run(compiler, mpArgs[..]) == 0
+    let mpMir = cat(text(), "")
+    verdict("mask: (((h & 1023) ^ 1) << 2) + 3 < 4096 eliminates check.index", mpOk && countSub(mpMir, "mask_pos.kd") == 0 && run(mpBin, empty[0..0]) == 0 && text() == "88 77\n")
+    // Regression 4 (negative): ((h & 1023) << 2) + 4 == 4096 on h=1023 must trap.
+    let maskNegBody = "pkg main\n\nvar tbl: [4096]u32\n\nfunc badAos(h: usize) -> u32 {\n    let s = (h & 1023usize) << 2\n    return tbl[s + 4usize]\n}\n\nfunc main() {\n    let _ = badAos(1023usize)\n}\n"
+    let mnSrc = path("mask_neg.kd")
+    let mnMir = path("mask_neg_mir")
+    let mnDir = path("mask_neg_dir")
+    let _ = save(mnSrc, maskNegBody)
+    let mnMArgs: [6]str = ["build", "--no-cache", "--mir=verify", "-o", mnMir, mnSrc]
+    let mnDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", mnDir, mnSrc]
+    verdict("mask: ((h & 1023) << 2) + 4 traps on h=1023 (MIR == DIR)", run(compiler, mnMArgs[..]) == 0 && run(compiler, mnDArgs[..]) == 0 && run(mnMir, empty[0..0]) == 70 && run(mnDir, empty[0..0]) == 70)
+    // Regression 5 (negative): unsigned add-wrap must keep check.index and trap.
+    let wrapNegBody = "pkg main\n\nvar tbl: [16]u32\n\nfunc badAddWrap(x: usize) -> u32 {\n    let maxu: usize = 0xffffffffffffffffusize\n    let i = (x & 15usize) + maxu\n    return tbl[i]\n}\n\nfunc main() {\n    let _ = badAddWrap(0usize)\n}\n"
+    let wnSrc = path("wrap_neg.kd")
+    let wnMir = path("wrap_neg_mir")
+    let wnDir = path("wrap_neg_dir")
+    let _ = save(wnSrc, wrapNegBody)
+    let wnMArgs: [6]str = ["build", "--no-cache", "--mir=verify", "-o", wnMir, wnSrc]
+    let wnDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", wnDir, wnSrc]
+    verdict("mask: add-wrap keeps check.index and traps (MIR == DIR)", run(compiler, wnMArgs[..]) == 0 && run(compiler, wnDArgs[..]) == 0 && run(wnMir, empty[0..0]) == 70 && run(wnDir, empty[0..0]) == 70)
+    // Regression 6 (positive): @inline(always) guard wi + 3 < s.len (wi = (id as usize) * 4, id: u32) removes all 4 checks.
+    let bcPosBody = "pkg main\n\n@inline(always)\nfunc readQuad(s: []u32, id: u32) -> u32 {\n    let wi = (id as usize) * 4\n    guard wi + 3 < s.len else {\n        return 0u32\n    }\n    return s[wi] ^ s[wi + 1] ^ s[wi + 2] ^ s[wi + 3]\n}\n\nfunc main() uses /io/stdout:wo {\n    var buf: [16]u32\n    buf[4] = 1u32\n    buf[5] = 2u32\n    buf[6] = 4u32\n    buf[7] = 8u32\n    let id = (os.argc() as u32)\n    println(\"{}\", readQuad(buf, id))\n}\n"
+    let bpSrc = path("bc_pos.kd")
+    let bpBin = path("bc_pos_mir")
+    let _ = save(bpSrc, bcPosBody)
+    let bpArgs: [6]str = ["build", "--no-cache", "--mir=print", "-o", bpBin, bpSrc]
+    let bpOk = run(compiler, bpArgs[..]) == 0
+    let bpMir = cat(text(), "")
+    verdict("branch: guard wi + 3 < s.len removes all 4 checks", bpOk && countSub(bpMir, "bc_pos.kd") == 0 && run(bpBin, empty[0..0]) == 0 && text() == "15\n")
+    // Regression 7 (positive): dominating if idx < s.len removes check in inlined callee.
+    let bcInlBody = "pkg main\n\n@inline(always)\nfunc atUnchecked(s: []u32, idx: usize) -> u32 {\n    return s[idx]\n}\n\nfunc safeGet(s: []u32, idx: usize) -> u32 {\n    if idx < s.len {\n        return atUnchecked(s, idx)\n    }\n    return 0u32\n}\n\nfunc main() uses /io/stdout:wo {\n    var buf: [8]u32\n    buf[1] = 55u32\n    println(\"{}\", safeGet(buf, os.argc()))\n}\n"
+    let biSrc = path("bc_inl.kd")
+    let biBin = path("bc_inl_mir")
+    let _ = save(biSrc, bcInlBody)
+    let biArgs: [6]str = ["build", "--no-cache", "--mir=print", "-o", biBin, biSrc]
+    let biOk = run(compiler, biArgs[..]) == 0
+    let biMir = cat(text(), "")
+    verdict("branch: if idx < s.len removes check in inlined callee", biOk && countSub(biMir, "bc_inl.kd") == 0 && run(biBin, empty[0..0]) == 0 && text() == "55\n")
+    // Regression 8 (negative): guard x + 3 < s.len with arbitrary x: usize (u64::MAX) MUST keep check and trap.
+    let bcWrapBody = "pkg main\n\nfunc readWrap(s: []u32, x: usize) -> u32 {\n    guard x + 3 < s.len else {\n        return 0u32\n    }\n    return s[x]\n}\n\nfunc main() {\n    var buf: [8]u32\n    let x: usize = 0xffffffffffffffffusize\n    let _ = readWrap(buf, x)\n}\n"
+    let bwSrc = path("bc_wrap.kd")
+    let bwMir = path("bc_wrap_mir")
+    let bwDir = path("bc_wrap_dir")
+    let _ = save(bwSrc, bcWrapBody)
+    let bwMArgs: [6]str = ["build", "--no-cache", "--mir=verify", "-o", bwMir, bwSrc]
+    let bwDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", bwDir, bwSrc]
+    verdict("branch: guard x + 3 < s.len keeps check on wrapping x: usize (MIR == DIR)", run(compiler, bwMArgs[..]) == 0 && run(compiler, bwDArgs[..]) == 0 && run(bwMir, empty[0..0]) == 70 && run(bwDir, empty[0..0]) == 70)
+    // Regression 9 (negative): merge block after if idx < s.len MUST keep check and trap.
+    let bcMrgBody = "pkg main\n\nfunc badMerge(s: []u32, idx: usize) -> u32 {\n    var acc: u32 = 0u32\n    if idx < s.len {\n        acc = 1u32\n    }\n    return acc + s[idx]\n}\n\nfunc main() {\n    var buf: [4]u32\n    let _ = badMerge(buf, 9usize)\n}\n"
+    let bmSrc = path("bc_mrg.kd")
+    let bmMir = path("bc_mrg_mir")
+    let bmDir = path("bc_mrg_dir")
+    let _ = save(bmSrc, bcMrgBody)
+    let bmMArgs: [6]str = ["build", "--no-cache", "--mir=verify", "-o", bmMir, bmSrc]
+    let bmDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", bmDir, bmSrc]
+    verdict("branch: merge block after if idx < s.len keeps check and traps (MIR == DIR)", run(compiler, bmMArgs[..]) == 0 && run(compiler, bmDArgs[..]) == 0 && run(bmMir, empty[0..0]) == 70 && run(bmDir, empty[0..0]) == 70)
+    // Regression 10 (PGO mirLoopWeight 8x scaling): 1-turn/call loop under --pgo builds cleanly and matches --direct.
+    let pgoBody = "pkg main\n\nfunc spin(n: usize) -> usize {\n    var s: usize\n    for i in 0..n {\n        s += i\n    }\n    return s\n}\n\nfunc main() uses /io/stdout:wo {\n    var tot: usize\n    for k in 0..10 {\n        tot += spin(1)\n    }\n    println(\"{}\", tot)\n}\n"
+    let pgSrc = path("pgo_loop.kd")
+    let pgCnt = path("pgo_loop.counts")
+    let pgBin = path("pgo_loop_pgo")
+    let pgDir = path("pgo_loop_dir")
+    let _ = save(pgSrc, pgoBody)
+    let pgProf: [5]str = ["build", "--no-cache", "--instrument=counts", "-o", pgBin]
+    let pgProfAll: [6]str = [pgProf[0], pgProf[1], pgProf[2], pgProf[3], pgProf[4], pgSrc]
+    let pgOk1 = run(compiler, pgProfAll[..]) == 0
+    let pgRun = run(pgBin, empty[0..0]) == 0
+    let pgOut = cat(text(), "")
+    let pgSaved = save(pgCnt, pgOut)
+    let pgBuild: [6]str = ["build", "--no-cache", cat("--pgo=", pgCnt), "-o", pgBin, pgSrc]
+    let pgDBuild: [6]str = ["build", "--no-cache", "--direct", "-o", pgDir, pgSrc]
+    verdict("pgo: 1-turn/call loop weight scales cleanly (MIR == DIR)", pgOk1 && pgRun && pgSaved && run(compiler, pgBuild[..]) == 0 && run(compiler, pgDBuild[..]) == 0 && run(pgBin, empty[0..0]) == 0 && text() == "0\n")
+    // Regression 11 (positive): dominating MCheck(wi + 3, s.len) in block A eliminates MCheck(wi..wi+2, s.len) in dominated block B across if + store.
+    let dmPosBody = "pkg main\n\nfunc domCheck(mut s: []mut u32, id: u32, flag: bool) -> u32 {\n    let wi = (id as usize) * 4\n    var acc = s[wi + 3]\n    if flag {\n        s[wi + 3] = acc + 1u32\n    }\n    acc += s[wi] + s[wi + 1] + s[wi + 2]\n    return acc\n}\n\nfunc main() uses /io/stdout:wo {\n    var buf: [16]u32\n    buf[4] = 1u32\n    buf[5] = 2u32\n    buf[6] = 4u32\n    buf[7] = 8u32\n    let id = (os.argc() as u32)\n    println(\"{}\", domCheck(buf, id, id != 0u32))\n}\n"
+    let dpSrc = path("dom_pos.kd")
+    let dpBin = path("dom_pos_mir")
+    let _ = save(dpSrc, dmPosBody)
+    let dpArgs: [6]str = ["build", "--no-cache", "--mir=print", "-o", dpBin, dpSrc]
+    let dpOk = run(compiler, dpArgs[..]) == 0
+    let dpMir = cat(text(), "")
+    // Only the initial s[wi + 3] check should remain (countSub == 1).
+    verdict("dom-check: MCheck(wi+3, len) eliminates wi..wi+2 across branch+store", dpOk && countSub(dpMir, "dom_pos.kd") == 1 && run(dpBin, empty[0..0]) == 0 && text() == "15\n")
+    // Regression 12 (negative): dominating MCheck(x + 3, s.len) with unbounded x: usize (u64::MAX) MUST keep MCheck(x, s.len) and trap.
+    let dmWrapBody = "pkg main\n\nfunc domWrap(s: []u32, x: usize, flag: bool) -> u32 {\n    var v = s[x + 3]\n    if flag {\n        v += 1u32\n    }\n    return v + s[x]\n}\n\nfunc main() {\n    var buf: [8]u32\n    let x: usize = 0xffffffffffffffffusize\n    let _ = domWrap(buf, x, true)\n}\n"
+    let dwSrc = path("dom_wrap.kd")
+    let dwMir = path("dom_wrap_mir")
+    let dwDir = path("dom_wrap_dir")
+    let _ = save(dwSrc, dmWrapBody)
+    let dwMArgs: [6]str = ["build", "--no-cache", "--mir=verify", "-o", dwMir, dwSrc]
+    let dwDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", dwDir, dwSrc]
+    verdict("dom-check: MCheck(x+3, len) keeps MCheck(x, len) on wrapping x: usize", run(compiler, dwMArgs[..]) == 0 && run(compiler, dwDArgs[..]) == 0 && run(dwMir, empty[0..0]) == 70 && run(dwDir, empty[0..0]) == 70)
+    // Regression 13 (negative): MCheck(idx, s.len) only in then-arm MUST NOT eliminate MCheck(idx, s.len) in merge block.
+    let dmNdomBody = "pkg main\n\nfunc nonDom(s: []u32, idx: usize, flag: bool) -> u32 {\n    var v: u32 = 0u32\n    if flag {\n        v = s[idx]\n    }\n    return v + s[idx]\n}\n\nfunc main() {\n    var buf: [4]u32\n    let _ = nonDom(buf, 9usize, false)\n}\n"
+    let dnSrc = path("dom_ndom.kd")
+    let dnMir = path("dom_ndom_mir")
+    let dnDir = path("dom_ndom_dir")
+    let _ = save(dnSrc, dmNdomBody)
+    let dnMArgs: [6]str = ["build", "--no-cache", "--mir=verify", "-o", dnMir, dnSrc]
+    let dnDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", dnDir, dnSrc]
+    verdict("dom-check: non-dominating then-arm MCheck keeps merge check and traps", run(compiler, dnMArgs[..]) == 0 && run(compiler, dnDArgs[..]) == 0 && run(dnMir, empty[0..0]) == 70 && run(dnDir, empty[0..0]) == 70)
+    // Regression 14 (PGO low-frequency executed loop heat floor == 2): 0.15 turns/call loop under --pgo builds & matches --direct.
+    let pfBody = "pkg main\n\nfunc rareLoop(n: usize, hit: bool) -> usize {\n    var s: usize\n    if hit {\n        for i in 0..n {\n            s += i\n        }\n    }\n    return s\n}\n\nfunc main() uses /io/stdout:wo {\n    var tot: usize\n    for k in 0..20 {\n        tot += rareLoop(1, k < 3)\n    }\n    println(\"{}\", tot)\n}\n"
+    let pfSrc = path("pgo_floor.kd")
+    let pfCnt = path("pgo_floor.counts")
+    let pfBin = path("pgo_floor_pgo")
+    let pfDir = path("pgo_floor_dir")
+    let _ = save(pfSrc, pfBody)
+    let pfProf: [6]str = ["build", "--no-cache", "--instrument=counts", "-o", pfBin, pfSrc]
+    let pfOk1 = run(compiler, pfProf[..]) == 0
+    let pfRun = run(pfBin, empty[0..0]) == 0
+    let pfOut = cat(text(), "")
+    let pfSaved = save(pfCnt, pfOut)
+    let pfBuild: [6]str = ["build", "--no-cache", cat("--pgo=", pfCnt), "-o", pfBin, pfSrc]
+    let pfDBuild: [6]str = ["build", "--no-cache", "--direct", "-o", pfDir, pfSrc]
+    verdict("pgo: 0.15 turns/call executed loop builds with heat floor (MIR == DIR)", pfOk1 && pfRun && pfSaved && run(compiler, pfBuild[..]) == 0 && run(compiler, pfDBuild[..]) == 0 && run(pfBin, empty[0..0]) == 0 && text() == "0\n")
+    // Regression 15 (positive): strided arr[i * 6 + 5] under `if i < 100` eliminates check.index.
+    let stPosBody = "pkg main\n\nfunc readStride(arr: [600]u32, i: usize) -> u32 {\n    if i < 100usize {\n        return arr[i * 6usize + 5usize]\n    }\n    return 0u32\n}\n\nfunc main() uses /io/stdout:wo {\n    var arr: [600]u32\n    arr[11usize] = 42u32\n    println(\"{}\", readStride(arr, os.argc()))\n}\n"
+    let spSrc = path("stride_pos.kd")
+    let spMir = path("stride_pos_mir")
+    let spDir = path("stride_pos_dir")
+    let _ = save(spSrc, stPosBody)
+    let spMArgs: [7]str = ["build", "--no-cache", "--mir=print", "--mir=verify", "-o", spMir, spSrc]
+    let spDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", spDir, spSrc]
+    let spRcMir = run(compiler, spMArgs[..])
+    let spFn = extractFunc(keep(), "func main.readStride(")
+    let spRcDir = run(compiler, spDArgs[..])
+    verdict("stride-check: arr[i*6+5] under i<100 eliminates check.index (MIR == DIR)", spRcMir == 0 && spRcDir == 0 && countSub(spFn, "check.index") == 0 && run(spMir, empty[0..0]) == 0 && keep() == "42\n" && run(spDir, empty[0..0]) == 0 && text() == "42\n")
+    // Regression 16 (negative): overflowing x * 6 under x < 2^62 MUST keep check.index and trap.
+    let stOvBody = "pkg main\n\nfunc readOv(arr: [16]u32, x: usize) -> u32 {\n    if x < 0x4000000000000000usize {\n        return arr[x * 6usize]\n    }\n    return 0u32\n}\n\nfunc main() {\n    var arr: [16]u32\n    let x: usize = 0x3000000000000000usize\n    let _ = readOv(arr, x)\n}\n"
+    let soSrc = path("stride_ov.kd")
+    let soMir = path("stride_ov_mir")
+    let soDir = path("stride_ov_dir")
+    let _ = save(soSrc, stOvBody)
+    let soMArgs: [7]str = ["build", "--no-cache", "--mir=print", "--mir=verify", "-o", soMir, soSrc]
+    let soDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", soDir, soSrc]
+    let soRcMir = run(compiler, soMArgs[..])
+    let soFn = extractFunc(keep(), "func main.readOv(")
+    let soRcDir = run(compiler, soDArgs[..])
+    verdict("stride-check: overflowing x*6 under x<2^62 keeps check.index and traps", soRcMir == 0 && soRcDir == 0 && countSub(soFn, "check.index") >= 1 && run(soMir, empty[0..0]) == 70 && run(soDir, empty[0..0]) == 70)
+    // Regression 17 (negative): signed `if i < 10i64` MUST NOT eliminate check.index.
+    let stSgnBody = "pkg main\n\nfunc readSgn(arr: [16]u32, i: i64) -> u32 {\n    if i < 10i64 {\n        return arr[i as usize]\n    }\n    return 0u32\n}\n\nfunc main() {\n    var arr: [16]u32\n    let i: i64 = 0i64 - 1i64\n    let _ = readSgn(arr, i)\n}\n"
+    let ssSrc = path("stride_sgn.kd")
+    let ssMir = path("stride_sgn_mir")
+    let ssDir = path("stride_sgn_dir")
+    let _ = save(ssSrc, stSgnBody)
+    let ssMArgs: [7]str = ["build", "--no-cache", "--mir=print", "--mir=verify", "-o", ssMir, ssSrc]
+    let ssDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", ssDir, ssSrc]
+    let ssRcMir = run(compiler, ssMArgs[..])
+    let ssFn = extractFunc(keep(), "func main.readSgn(")
+    let ssRcDir = run(compiler, ssDArgs[..])
+    verdict("stride-check: signed i<10 keeps check.index and traps on -1", ssRcMir == 0 && ssRcDir == 0 && countSub(ssFn, "check.index") >= 1 && run(ssMir, empty[0..0]) == 70 && run(ssDir, empty[0..0]) == 70)
+    // Regression 18 (negative): gLen == 0 guard must not underflow; out-of-range check still traps.
+    let stZeroBody = "pkg main\n\nfunc readZero(arr: [16]u32, x: usize) -> u32 {\n    if x < 0usize {\n        return arr[x * 6usize]\n    }\n    return arr[x * 6usize]\n}\n\nfunc main() {\n    var arr: [16]u32\n    let _ = readZero(arr, 3usize)\n}\n"
+    let szSrc = path("stride_zero.kd")
+    let szMir = path("stride_zero_mir")
+    let szDir = path("stride_zero_dir")
+    let _ = save(szSrc, stZeroBody)
+    let szMArgs: [6]str = ["build", "--no-cache", "--mir=verify", "-o", szMir, szSrc]
+    let szDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", szDir, szSrc]
+    verdict("stride-check: x<0 guard safe (no underflow) and traps on x=3", run(compiler, szMArgs[..]) == 0 && run(compiler, szDArgs[..]) == 0 && run(szMir, empty[0..0]) == 70 && run(szDir, empty[0..0]) == 70)
+    // Regression 19 (positive): dominating MCheck(i, 100) + MShl/MConv eliminates arr[(i as usize) << 2] check.
+    let stShlBody = "pkg main\n\nfunc readDomShift(idx: [100]u32, arr: [400]u32, i: u32) -> u32 {\n    let a = idx[i as usize]\n    let b = arr[(i as usize) << 2]\n    return a + b\n}\n\nfunc readDomStride(idx: [100]u32, arr: [600]u32, i: usize) -> u32 {\n    let a = idx[i]\n    let b = arr[i * 6usize + 5usize]\n    return a + b\n}\n\nfunc main() uses /io/stdout:wo {\n    var idx: [100]u32\n    var a4: [400]u32\n    var a6: [600]u32\n    idx[1] = 10u32\n    a4[4] = 20u32\n    a6[11] = 30u32\n    let i = os.argc()\n    println(\"{} {}\", readDomShift(idx, a4, i as u32), readDomStride(idx, a6, i))\n}\n"
+    let shSrc = path("stride_dom.kd")
+    let shMir = path("stride_dom_mir")
+    let shDir = path("stride_dom_dir")
+    let _ = save(shSrc, stShlBody)
+    let shMArgs: [7]str = ["build", "--no-cache", "--mir=print", "--mir=verify", "-o", shMir, shSrc]
+    let shDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", shDir, shSrc]
+    let shRcMir = run(compiler, shMArgs[..])
+    let shText = keep()
+    let shFn1 = extractFunc(shText, "func main.readDomShift(")
+    let shFn2 = extractFunc(shText, "func main.readDomStride(")
+    let shRcDir = run(compiler, shDArgs[..])
+    verdict("stride-check: dominating MCheck eliminates shift and strided checks (MIR == DIR)", shRcMir == 0 && shRcDir == 0 && countSub(shFn1, "check.index") == 1 && countSub(shFn2, "check.index") == 1 && run(shMir, empty[0..0]) == 0 && keep() == "30 40\n" && run(shDir, empty[0..0]) == 0 && text() == "30 40\n")
+    // Regression 20 (negative): multi-predecessor join MUST NOT inherit branch bound.
+    let stJoinBody = "pkg main\n\nfunc readJoin(arr: [16]u32, x: usize, flag: bool) -> u32 {\n    var v: u32 = 0u32\n    if flag {\n        if x < 2usize {\n            v = arr[x * 6usize]\n        }\n    }\n    return v + arr[x * 6usize]\n}\n\nfunc main() {\n    var arr: [16]u32\n    let _ = readJoin(arr, 3usize, false)\n}\n"
+    let sjSrc = path("stride_join.kd")
+    let sjMir = path("stride_join_mir")
+    let sjDir = path("stride_join_dir")
+    let _ = save(sjSrc, stJoinBody)
+    let sjMArgs: [6]str = ["build", "--no-cache", "--mir=verify", "-o", sjMir, sjSrc]
+    let sjDArgs: [6]str = ["build", "--no-cache", "--direct", "-o", sjDir, sjSrc]
+    verdict("stride-check: multi-pred join does not inherit branch bound and traps", run(compiler, sjMArgs[..]) == 0 && run(compiler, sjDArgs[..]) == 0 && run(sjMir, empty[0..0]) == 70 && run(sjDir, empty[0..0]) == 70)
+}
+
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if os.argc() < 2 {
         eprintln("usage: test_kudac_mir_opt <compiler>")
@@ -374,6 +595,7 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     testStrengthAndIdentities()
     testFloatPreservation()
     testVectorLoops()
+    testSettledAndAlias()
     let cleanup: [3]str = ["-rf", "--", folder]
     let _ = run("/bin/rm", cleanup[..])
     println("{} passed, {} failed", passed, failed)

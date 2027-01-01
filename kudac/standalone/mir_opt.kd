@@ -37,6 +37,29 @@ func mirImprove() {
     }
     mirDead()
     mirVerifyAfter("loops")
+    let prevChanged = mirChanged
+    mirChanged = false
+    mirCombineLE()
+    mirVerifyAfter("combine_le")
+    mirBranchChecks()
+    mirVerifyAfter("branch_checks")
+    mirCoalesceChecks()
+    mirVerifyAfter("coalesce_checks")
+    if mirChanged {
+        mirDead()
+        mirVerifyAfter("dead_after_le")
+    }
+    mirChanged = prevChanged || mirChanged
+    mirForwardSret()
+    mirVerifyAfter("sret")
+    let copyPrev = mirChanged
+    mirChanged = false
+    mirCombineCopy()
+    if mirChanged {
+        mirDead()
+    }
+    mirChanged = copyPrev || mirChanged
+    mirVerifyAfter("copy_combine")
     mirOutlineCold()
     mirVerifyAfter("outline")
 }
@@ -871,6 +894,35 @@ func mirSameNumber(i: usize) -> usize {
         insts[i].s = insts[x].s
         mirChanged = true
     }
+    // Masking to the destination's low bytes before unsigned narrowing is redundant.
+    if insts[x].op == MAnd && !floating(ty) && !signed(ty) {
+        let sz = mirBytes(ty)
+        var mask: usize
+        if sz == 1 {
+            mask = 0xff
+        } else if sz == 2 {
+            mask = 0xffff
+        } else if sz == 4 {
+            mask = 0xffffffff
+        }
+        if mask != 0 {
+            var y: usize
+            if insts[insts[x].b].op == MConst && insts[insts[x].b].n == mask {
+                y = insts[x].a
+            } else if insts[insts[x].a].op == MConst && insts[insts[x].a].n == mask {
+                y = insts[x].b
+            }
+            if y != 0 && !floating(insts[y].ty) {
+                if mirGives(y, ty) {
+                    return y
+                }
+                insts[i].a = y
+                insts[i].s = insts[y].ty
+                mirChanged = true
+                return 0
+            }
+        }
+    }
     return 0
 }
 
@@ -931,22 +983,273 @@ func mirChosen(i: usize) -> usize {
     return 0
 }
 
+func mirUnsignedMax(ty: usize) -> usize {
+    if ty == Bool {
+        return 1
+    }
+    let w = mirBytes(ty)
+    if w == 1 {
+        return 255
+    }
+    if w == 2 {
+        return 65535
+    }
+    if w == 4 {
+        return 0xffffffff
+    }
+    return 0 - 1
+}
+
+var mirMaskVal: usize
+
+var mirUbVal: usize
+
+func mirIsUnsignedInt(ty: usize) -> bool {
+    return ty == Bool || (integer(ty) && !signed(ty))
+}
+
+// Conservative bitmask where every 0 bit is proven 0 (unsigned only, depth <= 6).
+func mirKnownMask(x: usize, depth: usize) -> bool {
+    if depth > 6 || x == 0 {
+        return false
+    }
+    let op = insts[x].op
+    let ty = insts[x].ty
+    if op == MConst {
+        if !mirIsUnsignedInt(ty) {
+            return false
+        }
+        mirMaskVal = insts[x].n & mirUnsignedMax(ty)
+        return true
+    }
+    if !mirIsUnsignedInt(ty) {
+        return false
+    }
+    let tyMax = mirUnsignedMax(ty)
+    if op == MAnd {
+        let a = insts[x].a
+        let b = insts[x].b
+        if insts[b].op == MConst {
+            var m = insts[b].n & tyMax
+            if mirKnownMask(a, depth + 1) {
+                m &= mirMaskVal
+            }
+            mirMaskVal = m
+            return true
+        }
+        if insts[a].op == MConst {
+            var m = insts[a].n & tyMax
+            if mirKnownMask(b, depth + 1) {
+                m &= mirMaskVal
+            }
+            mirMaskVal = m
+            return true
+        }
+        if mirKnownMask(a, depth + 1) {
+            let ma = mirMaskVal
+            if mirKnownMask(b, depth + 1) {
+                mirMaskVal = ma & mirMaskVal & tyMax
+            } else {
+                mirMaskVal = ma & tyMax
+            }
+            return true
+        }
+        if mirKnownMask(b, depth + 1) {
+            mirMaskVal &= tyMax
+            return true
+        }
+        return false
+    }
+    if op == MConv {
+        let fromTy = insts[x].s
+        if !mirIsUnsignedInt(fromTy) {
+            return false
+        }
+        var m = mirUnsignedMax(fromTy)
+        if tyMax < m {
+            m = tyMax
+        }
+        if mirKnownMask(insts[x].a, depth + 1) {
+            m &= mirMaskVal
+        }
+        mirMaskVal = m
+        return true
+    }
+    if op == MOr || op == MXor {
+        if !mirKnownMask(insts[x].a, depth + 1) {
+            return false
+        }
+        let ma = mirMaskVal
+        if insts[insts[x].b].op == MConst {
+            mirMaskVal = (ma | insts[insts[x].b].n) & tyMax
+            return true
+        }
+        if mirKnownMask(insts[x].b, depth + 1) {
+            mirMaskVal = (ma | mirMaskVal) & tyMax
+            return true
+        }
+        return false
+    }
+    if op == MShl && insts[insts[x].b].op == MConst {
+        let k = insts[insts[x].b].n
+        let bits = mirBytes(ty) * 8
+        if k < 64 && k < bits && mirKnownMask(insts[x].a, depth + 1) {
+            let ma = mirMaskVal
+            if ((ma << k) >> k) == ma {
+                mirMaskVal = (ma << k) & tyMax
+                return true
+            }
+        }
+        return false
+    }
+    if op == MShr && insts[insts[x].b].op == MConst {
+        let k = insts[insts[x].b].n
+        let bits = mirBytes(ty) * 8
+        if k < 64 && k < bits {
+            var ma = tyMax
+            if mirKnownMask(insts[x].a, depth + 1) {
+                ma = mirMaskVal
+            }
+            mirMaskVal = ma >> k
+            return true
+        }
+        return false
+    }
+    if mirBytes(ty) <= 4 {
+        mirMaskVal = tyMax
+        return true
+    }
+    return false
+}
+
+// Conservative unsigned upper bound (value <= mirUbVal, depth <= 6).
+// When boundVar != 0, treats boundVar (if unsigned) as <= boundMax.
+func mirUpperBoundWith(x: usize, depth: usize, boundVar: usize, boundMax: usize) -> bool {
+    if depth > 6 || x == 0 {
+        return false
+    }
+    let op = insts[x].op
+    let ty = insts[x].ty
+    if boundVar != 0 && x == boundVar && mirIsUnsignedInt(ty) {
+        let tyMax = mirUnsignedMax(ty)
+        var m = boundMax
+        if tyMax < m {
+            m = tyMax
+        }
+        mirUbVal = m
+        return true
+    }
+    if op == MAdd && mirIsUnsignedInt(ty) {
+        let tyMax = mirUnsignedMax(ty)
+        let a = insts[x].a
+        let b = insts[x].b
+        if insts[b].op == MConst {
+            let c = insts[b].n & tyMax
+            if mirUpperBoundWith(a, depth + 1, boundVar, boundMax) && mirUbVal <= tyMax - c {
+                mirUbVal += c
+                return true
+            }
+            return false
+        }
+        if insts[a].op == MConst {
+            let c = insts[a].n & tyMax
+            if mirUpperBoundWith(b, depth + 1, boundVar, boundMax) && mirUbVal <= tyMax - c {
+                mirUbVal += c
+                return true
+            }
+            return false
+        }
+        if mirUpperBoundWith(a, depth + 1, boundVar, boundMax) {
+            let ua = mirUbVal
+            if mirUpperBoundWith(b, depth + 1, boundVar, boundMax) && ua <= tyMax - mirUbVal {
+                mirUbVal += ua
+                return true
+            }
+        }
+        return false
+    }
+    if op == MMul && mirIsUnsignedInt(ty) {
+        let tyMax = mirUnsignedMax(ty)
+        let a = insts[x].a
+        let b = insts[x].b
+        if insts[b].op == MConst {
+            let c = insts[b].n & tyMax
+            if c == 0 {
+                mirUbVal = 0
+                return true
+            }
+            if mirUpperBoundWith(a, depth + 1, boundVar, boundMax) && mirUbVal <= tyMax / c {
+                mirUbVal *= c
+                return true
+            }
+            return false
+        }
+        if insts[a].op == MConst {
+            let c = insts[a].n & tyMax
+            if c == 0 {
+                mirUbVal = 0
+                return true
+            }
+            if mirUpperBoundWith(b, depth + 1, boundVar, boundMax) && mirUbVal <= tyMax / c {
+                mirUbVal *= c
+                return true
+            }
+            return false
+        }
+        return false
+    }
+    if op == MShl && mirIsUnsignedInt(ty) && insts[x].b != 0 && insts[insts[x].b].op == MConst {
+        let tyMax = mirUnsignedMax(ty)
+        let k = insts[insts[x].b].n
+        let bits = mirBytes(ty) * 8
+        if k < 64 && k < bits && mirUpperBoundWith(insts[x].a, depth + 1, boundVar, boundMax) && mirUbVal <= (tyMax >> k) {
+            mirUbVal = (mirUbVal << k) & tyMax
+            return true
+        }
+        return false
+    }
+    if op == MConv && mirIsUnsignedInt(ty) && mirIsUnsignedInt(insts[x].s) {
+        let tyMax = mirUnsignedMax(ty)
+        var m = mirUnsignedMax(insts[x].s)
+        if tyMax < m {
+            m = tyMax
+        }
+        if mirUpperBoundWith(insts[x].a, depth + 1, boundVar, boundMax) && mirUbVal < m {
+            m = mirUbVal
+        }
+        mirUbVal = m
+        return true
+    }
+    if mirKnownMask(x, depth) {
+        mirUbVal = mirMaskVal
+        return true
+    }
+    return false
+}
+
+func mirUpperBound(x: usize, depth: usize) -> bool {
+    return mirUpperBoundWith(x, depth, 0, 0)
+}
+
 // A check that cannot fail is removed.
 func mirSettled(i: usize) -> usize {
     let a = insts[i].a
     let b = insts[i].b
-    if insts[a].op != MConst {
-        return 0
-    }
-    let n = insts[a].n
     let kind = insts[i].s
     var sure = false
-    if kind == DivideFault {
-        sure = n != 0
-    } else if insts[b].op == MConst {
-        sure = n < insts[b].n || kind == SliceFault && n == insts[b].n
-    } else {
-        sure = kind == SliceFault && n == 0
+    if insts[a].op == MConst {
+        let n = insts[a].n
+        if kind == DivideFault {
+            sure = n != 0
+        } else if insts[b].op == MConst {
+            sure = n < insts[b].n || kind == SliceFault && n == insts[b].n
+        } else {
+            sure = kind == SliceFault && n == 0
+        }
+    } else if kind == IndexFault && insts[b].op == MConst {
+        if mirUpperBound(a, 0) && mirUbVal < insts[b].n {
+            sure = true
+        }
     }
     if sure {
         mirRemove(i)
@@ -1354,6 +1657,126 @@ var mirState: [MirInsts]usize // the state of memory that a load read
 
 var mirStateOut: [MirBlocks]usize
 
+var mirFrameStateOut: [MirBlocks]usize
+
+var mirGlobalStateOut: [MirBlocks]usize
+
+var mirMinEscapedFrame: usize
+
+var mirGlobalEscaped: bool
+
+const (
+    MirMemGen: usize = 0
+    MirMemFrame: usize = 1
+    MirMemGlobal: usize = 2
+)
+
+// Compute conservative minimum escaped MFrame offset (any access at or above
+// this offset may alias escaped pointers) and whether any MGlobal address
+// escapes within this function (global writes stay conservative vs mem).
+func mirAnalyzeAlias() {
+    mirMinEscapedFrame = 0 - 1
+    mirGlobalEscaped = false
+    for k in 0..placed {
+        var i = blocks[mirOrder[k]].first
+        while i != 0 {
+            let op = insts[i].op
+            let u = mirUses(op)
+            if (u & UseA) != 0 {
+                let x = insts[i].a
+                if x != 0 {
+                    let xop = insts[x].op
+                    if xop == MFrame {
+                        if !((op == MLoad || op == MStore) && insts[i].b == 0) {
+                            if insts[x].n < mirMinEscapedFrame {
+                                mirMinEscapedFrame = insts[x].n
+                            }
+                        }
+                    } else if xop == MGlobal {
+                        if !((op == MLoad || op == MStore) && insts[i].b == 0) {
+                            mirGlobalEscaped = true
+                        }
+                    }
+                }
+            }
+            if (u & UseB) != 0 {
+                let x = insts[i].b
+                if x != 0 {
+                    if insts[x].op == MFrame && insts[x].n < mirMinEscapedFrame {
+                        mirMinEscapedFrame = insts[x].n
+                    } else if insts[x].op == MGlobal {
+                        mirGlobalEscaped = true
+                    }
+                }
+            }
+            if (u & UseC) != 0 {
+                let x = insts[i].c
+                if x != 0 {
+                    if insts[x].op == MFrame && insts[x].n < mirMinEscapedFrame {
+                        mirMinEscapedFrame = insts[x].n
+                    } else if insts[x].op == MGlobal {
+                        mirGlobalEscaped = true
+                    }
+                }
+            }
+            if (u & UseList) != 0 {
+                for ak in insts[i].a..insts[i].a + insts[i].b {
+                    let x = mirArgs[ak]
+                    if x != 0 {
+                        if insts[x].op == MFrame && insts[x].n < mirMinEscapedFrame {
+                            mirMinEscapedFrame = insts[x].n
+                        } else if insts[x].op == MGlobal {
+                            mirGlobalEscaped = true
+                        }
+                    }
+                }
+            }
+            if op == MCall && insts[i].s != 0 {
+                let sOff = insts[i].s - 1
+                if sOff < mirMinEscapedFrame {
+                    mirMinEscapedFrame = sOff
+                }
+            } else if op == MCallInd && insts[i].n != 0 {
+                mirMinEscapedFrame = 0
+            }
+            if op == MPhi {
+                for ak in insts[i].a..insts[i].a + insts[i].b {
+                    let x = mirArgs[ak]
+                    if x != 0 {
+                        if insts[x].op == MFrame && insts[x].n < mirMinEscapedFrame {
+                            mirMinEscapedFrame = insts[x].n
+                        } else if insts[x].op == MGlobal {
+                            mirGlobalEscaped = true
+                        }
+                    }
+                }
+            }
+            i = insts[i].next
+        }
+    }
+}
+
+func mirMemClass(i: usize) -> usize {
+    let op = insts[i].op
+    if op == MLoad || op == MStore {
+        if insts[i].b == 0 && insts[i].a != 0 {
+            let base = insts[i].a
+            let bop = insts[base].op
+            if bop == MFrame {
+                let lo = insts[base].n + insts[i].n
+                let w = mirBytes(insts[i].ty)
+                let hi = lo + w
+                if w != 0 && lo >= insts[base].n && hi >= lo && hi <= mirMinEscapedFrame {
+                    return MirMemFrame
+                }
+            } else if bop == MGlobal && !mirGlobalEscaped {
+                return MirMemGlobal
+            }
+        }
+    }
+    return MirMemGen
+}
+
 var mirGvnOrder: [MirInsts]u16
 
 var mirGvnTop: usize
@@ -1413,6 +1836,7 @@ func mirGvnPop(mark: usize) {
 // Walks the dominator tree in preorder so mirTable holds only dominating values.
 func mirRepeats() {
     mirDominators()
+    mirAnalyzeAlias()
     mirGvnTop = 0
     // Rebuild dominator-tree child lists from immediate dominators (mirDominators consumes them).
     for k in 0..placed {
@@ -1420,6 +1844,8 @@ func mirRepeats() {
         mirDomChild[b] = 0
         mirDomNext[b] = 0
         mirStateOut[b] = 0
+        mirFrameStateOut[b] = 0
+        mirGlobalStateOut[b] = 0
     }
     var k = placed
     while k > 0 {
@@ -1443,10 +1869,19 @@ func mirRepeats() {
             entering = false
             mirGvnMark[b] = mirGvnTop
             states += 1
-            var now = states
+            var nowMem = states
+            states += 1
+            var nowFrame = states
+            states += 1
+            var nowGlobal = states
             let e = blocks[b].preds
-            if e != 0 && edgeLink[e - 1] == 0 && mirStateOut[(e - 1) / 2] != 0 {
-                now = mirStateOut[(e - 1) / 2]
+            if e != 0 && edgeLink[e - 1] == 0 {
+                let pred = (e - 1) / 2
+                if mirStateOut[pred] != 0 {
+                    nowMem = mirStateOut[pred]
+                    nowFrame = mirFrameStateOut[pred]
+                    nowGlobal = mirGlobalStateOut[pred]
+                }
             }
             var i = blocks[b].first
             while i != 0 {
@@ -1454,13 +1889,56 @@ func mirRepeats() {
                 mirResolve(i)
                 let op = insts[i].op
                 if mirWrites(op) {
-                    states += 1
-                    now = states
                     if op == MStore {
-                        mirRemember(i, now)
+                        let cls = mirMemClass(i)
+                        if cls == MirMemFrame {
+                            states += 1
+                            nowFrame = states
+                            mirRemember(i, nowFrame)
+                        } else if cls == MirMemGlobal {
+                            states += 1
+                            nowGlobal = states
+                            states += 1
+                            nowMem = states
+                            mirRemember(i, nowGlobal)
+                        } else {
+                            states += 1
+                            nowMem = states
+                            states += 1
+                            nowGlobal = states
+                            mirRemember(i, nowMem)
+                        }
+                    } else if op == MCall || op == MCallInd || op == MAtomic {
+                        // Calls and atomics cannot touch non-escaped MFrame slots;
+                        // bump nowFrame too whenever a call writes an sret buffer.
+                        states += 1
+                        nowMem = states
+                        states += 1
+                        nowGlobal = states
+                        if (op == MCall && (insts[i].s != 0 || insts[i].c != 0)) || (op == MCallInd && insts[i].n != 0) {
+                            states += 1
+                            nowFrame = states
+                        }
+                    } else {
+                        // MCopy/MZero/MFill/MMove: invalidate all 3 classes conservatively.
+                        states += 1
+                        nowMem = states
+                        states += 1
+                        nowFrame = states
+                        states += 1
+                        nowGlobal = states
                     }
                 } else if op > MPhi && op != MFrame && (op < MCheck || op == MCheck && proofs) {
-                    let old = mirEarlier(i, now)
+                    var readState = nowMem
+                    if op == MLoad {
+                        let cls = mirMemClass(i)
+                        if cls == MirMemFrame {
+                            readState = nowFrame
+                        } else if cls == MirMemGlobal {
+                            readState = nowGlobal
+                        }
+                    }
+                    let old = mirEarlier(i, readState)
                     if old != 0 {
                         if op != MCheck {
                             mirForward[i] = old
@@ -1471,7 +1949,9 @@ func mirRepeats() {
                 }
                 i = next
             }
-            mirStateOut[b] = now
+            mirStateOut[b] = nowMem
+            mirFrameStateOut[b] = nowFrame
+            mirGlobalStateOut[b] = nowGlobal
         }
         let child = mirNextExit[b]
         if child != 0 {
@@ -2026,21 +2506,1334 @@ func mirDead() {
     }
 }
 
+// --- Little-endian byte load/store combining ---
+// Folds W contiguous U8 loads (or two U32 loads) combined via MShl + MOr, and
+// W contiguous U8 stores fed by MShr/MAnd/MConv from a single integer value,
+// into one MLoad/MStore with overflow-safe bounds checking.
+struct MirLePart {
+    ok: bool,
+    load: usize,
+    base: usize,
+    idx: usize,
+    off: usize,
+    shift: usize,
+}
+
+func mirUnwrapLeLoad(x: usize, wantTy: usize, block: usize) -> usize {
+    var cur = x
+    if cur != 0 && insts[cur].op == MConv && !floating(insts[cur].s) && !signed(insts[cur].ty) {
+        cur = insts[cur].a
+    }
+    if cur == 0 || insts[cur].block != block || insts[cur].op != MLoad || insts[cur].ty != wantTy || insts[cur].s != 0 {
+        return 0
+    }
+    return cur
+}
+
+func mirLeTerm(x: usize, rootTy: usize, wantTy: usize, block: usize) -> MirLePart {
+    var sh: usize
+    var src = x
+    if insts[x].op == MShl && insts[x].ty == rootTy && insts[insts[x].b].op == MConst {
+        sh = insts[insts[x].b].n
+        if sh >= mirBytes(rootTy) * 8 || (sh % (mirBytes(wantTy) * 8)) != 0 {
+            return MirLePart.{  }
+        }
+        src = insts[x].a
+    }
+    let ld = mirUnwrapLeLoad(src, wantTy, block)
+    if ld == 0 {
+        return MirLePart.{  }
+    }
+    return MirLePart.{ ok: true, load: ld, base: insts[ld].a, idx: insts[ld].b, off: insts[ld].n, shift: sh }
+}
+
+func mirCollectLeOr(node: usize, rootTy: usize, wantTy: usize, block: usize, mut parts: []mut MirLePart, count: &mut usize) -> bool {
+    if insts[node].op == MOr && insts[node].ty == rootTy && insts[node].block == block {
+        if *count >= parts.len {
+            return false
+        }
+        return mirCollectLeOr(insts[node].a, rootTy, wantTy, block, parts, count) && mirCollectLeOr(insts[node].b, rootTy, wantTy, block, parts, count)
+    }
+    if *count >= parts.len {
+        return false
+    }
+    let p = mirLeTerm(node, rootTy, wantTy, block)
+    if !p.ok {
+        return false
+    }
+    parts[*count] = p
+    * count += 1
+    return true
+}
+
+func mirBlockPos(b: usize, target: usize) -> usize {
+    var pos: usize = 1
+    var cur = blocks[b].first
+    while cur != 0 {
+        if cur == target {
+            return pos
+        }
+        pos += 1
+        cur = insts[cur].next
+    }
+    return 0
+}
+
+func mirHasWriteBetween(first: usize, last: usize) -> bool {
+    var cur = first
+    while cur != 0 && cur != last {
+        if mirWrites(insts[cur].op) {
+            return true
+        }
+        cur = insts[cur].next
+    }
+    return false
+}
+
+func mirCheckMatchesAddr(chk: usize, idx: usize, absOff: usize) -> bool {
+    if insts[chk].op != MCheck {
+        return false
+    }
+    let a = insts[chk].a
+    if idx == 0 {
+        return insts[a].op == MConst && insts[a].n == absOff
+    }
+    if absOff == 0 {
+        return a == idx
+    }
+    if insts[a].op == MAdd && mirBytes(insts[a].ty) == 8 {
+        if insts[a].a == idx && insts[insts[a].b].op == MConst && insts[insts[a].b].n == absOff {
+            return true
+        }
+        if insts[a].b == idx && insts[insts[a].a].op == MConst && insts[insts[a].a].n == absOff {
+            return true
+        }
+    }
+    return false
+}
+
+func mirFoldLeChecks(b: usize, idx: usize, minOff: usize, width: usize, limitInst: usize) {
+    if width < 2 {
+        return
+    }
+    var chks: [8]usize
+    var found: usize
+    var lenInst: usize
+    var fault: usize
+    var cur = blocks[b].first
+    while cur != 0 && cur != limitInst {
+        if insts[cur].op == MCheck && insts[cur].s == IndexFault {
+            for k in 0..width {
+                if chks[k] == 0 && mirCheckMatchesAddr(cur, idx, minOff + k) {
+                    if found == 0 {
+                        lenInst = insts[cur].b
+                        fault = insts[cur].s
+                    } else if insts[cur].b != lenInst || insts[cur].s != fault {
+                        return
+                    }
+                    chks[k] = cur
+                    found += 1
+                    break
+                }
+            }
+        }
+        cur = insts[cur].next
+    }
+    if found != width {
+        return
+    }
+    // Require no intervening writes/calls between the earliest and latest check
+    // so hoisting the upper-bound guard to chks[0] preserves trap semantics.
+    var firstChk: usize
+    var lastChk: usize
+    var pFirst: usize = 0 - 1
+    var pLast: usize
+    for k in 0..width {
+        let p = mirBlockPos(b, chks[k])
+        if p == 0 {
+            return
+        }
+        if p < pFirst {
+            pFirst = p
+            firstChk = chks[k]
+        }
+        if p > pLast {
+            pLast = p
+            lastChk = chks[k]
+        }
+    }
+    if mirHasWriteBetween(firstChk, lastChk) {
+        return
+    }
+    if idx == 0 {
+        // Constant offset with verified no-wrap: chks[width-1] implies all k < width.
+        for k in 0..width - 1 {
+            mirRemove(chks[k])
+        }
+        mirChanged = true
+        return
+    }
+    // Dynamic index: keep chks[0] (a0 < len) and check (width - 1) < (len - a0),
+    // which is strictly wrap-proof for all (a0, len) in [0, 2^64 - 1]^2.
+    let a0 = insts[chks[0]].a
+    let at = insts[chks[0]].at
+    let rem = mirNew(MSub, U64)
+    if mirHalted {
+        return
+    }
+    insts[rem].a = lenInst
+    insts[rem].b = a0
+    mirInsert(b, chks[0], rem)
+    let wm1 = mirNew(MConst, U64)
+    if mirHalted {
+        return
+    }
+    insts[wm1].n = width - 1
+    mirInsert(b, rem, wm1)
+    let hiChk = mirNew(MCheck, Void)
+    if mirHalted {
+        return
+    }
+    insts[hiChk].a = wm1
+    insts[hiChk].b = rem
+    insts[hiChk].s = fault
+    insts[hiChk].at = at
+    mirInsert(b, wm1, hiChk)
+    for k in 1..width {
+        mirRemove(chks[k])
+    }
+    mirChanged = true
+}
+
+func mirTryCombineLeLoad(b: usize, root: usize, rootTy: usize, wantTy: usize) -> bool {
+    let totalW = mirBytes(rootTy)
+    let elemW = mirBytes(wantTy)
+    if elemW == 0 || totalW < elemW * 2 {
+        return false
+    }
+    let need = totalW / elemW
+    var parts: [8]MirLePart
+    var count: usize
+    if !mirCollectLeOr(root, rootTy, wantTy, b, parts[..], &mut count) || count != need {
+        return false
+    }
+    let base = parts[0].base
+    let idx = parts[0].idx
+    var minOff = parts[0].off
+    var pFirst: usize = 0 - 1
+    var firstLoad: usize
+    for k in 0..count {
+        if parts[k].base != base || parts[k].idx != idx {
+            return false
+        }
+        if parts[k].off < minOff {
+            minOff = parts[k].off
+        }
+        let p = mirBlockPos(b, parts[k].load)
+        if p == 0 {
+            return false
+        }
+        if p < pFirst {
+            pFirst = p
+            firstLoad = parts[k].load
+        }
+    }
+    // Check non-negative offset, no overflow on minOff + totalW - 1, and signed32 displacement range.
+    if (minOff >> 63) != 0 || minOff > (0 - 1) - (totalW - 1) || !signed32(minOff) || !signed32(minOff + totalW - 1) {
+        return false
+    }
+    var seen: usize
+    for k in 0..count {
+        let delta = parts[k].off - minOff
+        if delta >= totalW || (delta % elemW) != 0 || parts[k].shift != delta * 8 {
+            return false
+        }
+        let bit = 1 << (delta / elemW)
+        if (seen & bit) != 0 {
+            return false
+        }
+        seen |= bit
+    }
+    if seen != (1 << count) - 1 {
+        return false
+    }
+    // Aliasing barrier: no writes/calls/atomics between first load and root.
+    if mirHasWriteBetween(firstLoad, root) {
+        return false
+    }
+    if elemW == 1 {
+        mirFoldLeChecks(b, idx, minOff, totalW, root)
+    }
+    // Rewrite root MOr into single wide MLoad(rootTy, base, idx, s=0, n=minOff).
+    insts[root].op = MLoad
+    insts[root].ty = rootTy
+    insts[root].a = base
+    insts[root].b = idx
+    insts[root].c = 0
+    insts[root].s = 0
+    insts[root].n = minOff
+    mirChanged = true
+    return true
+}
+
+func mirExtractLeStoreByte(val: usize, srcVal: &mut usize, outShift: &mut usize) -> bool {
+    var cur = val
+    if cur != 0 && insts[cur].op == MConv && insts[cur].ty == Byte && !floating(insts[cur].s) {
+        cur = insts[cur].a
+    }
+    if cur != 0 && insts[cur].op == MAnd {
+        if insts[insts[cur].b].op == MConst && insts[insts[cur].b].n == 0xff {
+            cur = insts[cur].a
+        } else if insts[insts[cur].a].op == MConst && insts[insts[cur].a].n == 0xff {
+            cur = insts[cur].b
+        }
+    }
+    if cur == 0 || floating(insts[cur].ty) {
+        return false
+    }
+    var sh: usize
+    if insts[cur].op == MShr && insts[insts[cur].b].op == MConst {
+        sh = insts[insts[cur].b].n
+        if sh != 0 && sh != 8 && sh != 16 && sh != 24 && sh != 32 && sh != 40 && sh != 48 && sh != 56 {
+            return false
+        }
+        cur = insts[cur].a
+    }
+    if cur == 0 || floating(insts[cur].ty) {
+        return false
+    }
+    if *srcVal == 0 {
+        *srcVal = cur
+    } else if *srcVal != cur {
+        return false
+    }
+    * outShift = sh
+    return true
+}
+
+func mirTryCombineLeStores(b: usize, first: usize, width: usize) -> usize {
+    if insts[first].op != MStore || insts[first].ty != Byte || insts[first].s != 0 {
+        return 0
+    }
+    let base = insts[first].a
+    let idx = insts[first].b
+    let minOff = insts[first].n
+    if (minOff >> 63) != 0 || minOff > (0 - 1) - (width - 1) || !signed32(minOff) || !signed32(minOff + width - 1) {
+        return 0
+    }
+    var srcVal: usize
+    var sh0: usize
+    if !mirExtractLeStoreByte(insts[first].c, &mut srcVal, &mut sh0) || sh0 != 0 {
+        return 0
+    }
+    if mirBytes(insts[srcVal].ty) < width {
+        return 0
+    }
+    var stores: [8]usize
+    stores[0] = first
+    var found: usize = 1
+    var cur = insts[first].next
+    while cur != 0 && found < width {
+        let op = insts[cur].op
+        if op == MStore {
+            if insts[cur].ty != Byte || insts[cur].s != 0 || insts[cur].a != base || insts[cur].b != idx || insts[cur].n != minOff + found {
+                return 0
+            }
+            var sh: usize
+            if !mirExtractLeStoreByte(insts[cur].c, &mut srcVal, &mut sh) || sh != found * 8 {
+                return 0
+            }
+            stores[found] = cur
+            found += 1
+        } else if op == MLoad || op == MCopy || op == MMove || op == MZero || op == MFill || op == MSum || op == MSame || op == MCall || op == MCallInd || op == MAtomic || op == MResources || mirEnds(op) {
+            return 0
+        }
+        cur = insts[cur].next
+    }
+    if found != width {
+        return 0
+    }
+    let storeTy = match width {
+        2 => U16,
+        4 => U32,
+        _ => U64,
+    }
+    let lastStore = stores[width - 1]
+    insts[lastStore].ty = storeTy
+    insts[lastStore].a = base
+    insts[lastStore].b = idx
+    insts[lastStore].c = srcVal
+    insts[lastStore].s = 0
+    insts[lastStore].n = minOff
+    for k in 0..width - 1 {
+        mirRemove(stores[k])
+    }
+    // Remove stores[0..width-2] first so they do not trip mirHasWriteBetween
+    // when folding the matching byte checks into a single wrap-proof guard.
+    mirFoldLeChecks(b, idx, minOff, width, lastStore)
+    mirChanged = true
+    return lastStore
+}
+
+func mirCombineLE() {
+    var pass: usize
+    while pass < 2 {
+        var didAny = false
+        let prevChanged = mirChanged
+        mirChanged = false
+        for k in 0..placed {
+            let b = mirOrder[k]
+            var i = blocks[b].first
+            while i != 0 {
+                let op = insts[i].op
+                let ty = insts[i].ty
+                if op == MOr && (ty == U16 || ty == U32 || ty == U64) {
+                    if mirTryCombineLeLoad(b, i, ty, Byte) {
+                        didAny = true
+                    } else if ty == U64 && mirTryCombineLeLoad(b, i, U64, U32) {
+                        didAny = true
+                    }
+                    i = insts[i].next
+                } else if op == MStore && ty == Byte && insts[i].s == 0 {
+                    var last = mirTryCombineLeStores(b, i, 8)
+                    if last == 0 {
+                        last = mirTryCombineLeStores(b, i, 4)
+                    }
+                    if last == 0 {
+                        last = mirTryCombineLeStores(b, i, 2)
+                    }
+                    if last != 0 {
+                        didAny = true
+                        i = insts[last].next
+                    } else {
+                        i = insts[i].next
+                    }
+                } else {
+                    i = insts[i].next
+                }
+            }
+        }
+        if didAny {
+            mirDead()
+            pass += 1
+        } else {
+            mirChanged = prevChanged
+            break
+        }
+        mirChanged = prevChanged || didAny
+    }
+}
+
+// --- Same-block contiguous bounds-check coalescing ---
+// Merges same-block MChecks sharing (baseIdx, lenInst, fault) whose covered
+// byte offsets form a contiguous range [minLo..maxHi] (width <= 64, no
+// intervening writes/calls/traps/terminators) into the single wrap-proof
+// guard: a_min < len && (maxHi - minLo) < (len - a_min) (or maxHi < len for
+// constant offsets).
+struct MirChkInfo {
+    inst: usize,
+    base: usize, // 0 for constant index
+    len: usize,
+    fault: usize,
+    lo: usize,
+    hi: usize,
+    isBase: bool, // true for MCheck(a, len), false for MCheck(w, len - a)
+}
+
+func mirParseAddrOff(a: usize, outBase: &mut usize, outOff: &mut usize) -> bool {
+    if insts[a].op == MConst {
+        if (insts[a].n >> 63) != 0 {
+            return false
+        }
+        * outBase = 0
+        * outOff = insts[a].n
+        return true
+    }
+    if insts[a].op == MAdd && mirBytes(insts[a].ty) == 8 {
+        if insts[insts[a].b].op == MConst && insts[insts[a].b].n <= 65535 {
+            *outBase = insts[a].a
+            * outOff = insts[insts[a].b].n
+            return true
+        }
+        if insts[insts[a].a].op == MConst && insts[insts[a].a].n <= 65535 {
+            *outBase = insts[a].b
+            * outOff = insts[insts[a].a].n
+            return true
+        }
+    }
+    * outBase = a
+    * outOff = 0
+    return true
+}
+
+func mirParseCheck(chk: usize, out: &mut MirChkInfo) -> bool {
+    // Only IndexFault checks `a < b` (DivideFault checks `a != 0`; SliceFault checks `a <= b`).
+    if insts[chk].op != MCheck || insts[chk].s != IndexFault {
+        return false
+    }
+    let a = insts[chk].a
+    let b = insts[chk].b
+    let fault = insts[chk].s
+    if insts[a].op == MConst && insts[b].op == MSub && mirBytes(insts[b].ty) == 8 {
+        let w = insts[a].n
+        if w <= 63 {
+            var base: usize
+            var off: usize
+            if mirParseAddrOff(insts[b].b, &mut base, &mut off) && base != 0 && off <= 65535 {
+                *out = MirChkInfo.{ inst: chk, base: base, len: insts[b].a, fault: fault, lo: off, hi: off + w, isBase: false }
+                return true
+            }
+        }
+    }
+    var base: usize
+    var off: usize
+    if !mirParseAddrOff(a, &mut base, &mut off) {
+        return false
+    }
+    * out = MirChkInfo.{ inst: chk, base: base, len: b, fault: fault, lo: off, hi: off, isBase: true }
+    return true
+}
+
+func mirCoalesceSegment(b: usize, seg: []MirChkInfo, count: usize) {
+    var used: [32]bool
+    for i in 0..count {
+        if used[i] || seg[i].base == 0 {
+            // Constant checks: coalesce sharing (len, fault) to the largest offset.
+            if !used[i] && seg[i].base == 0 {
+                var best = i
+                var nGrp: usize = 1
+                used[i] = true
+                for j in i + 1..count {
+                    if !used[j] && seg[j].base == 0 && seg[j].len == seg[i].len && seg[j].fault == seg[i].fault {
+                        used[j] = true
+                        nGrp += 1
+                        if seg[j].hi > seg[best].hi {
+                            best = j
+                        }
+                    }
+                }
+                if nGrp >= 2 {
+                    let bestInst = seg[best].inst
+                    let bestA = insts[bestInst].a
+                    let bestAt = insts[bestInst].at
+                    insts[seg[i].inst].a = bestA
+                    insts[seg[i].inst].at = bestAt
+                    for j in i + 1..count {
+                        if used[j] && seg[j].base == 0 && seg[j].len == seg[i].len && seg[j].fault == seg[i].fault {
+                            mirRemove(seg[j].inst)
+                        }
+                    }
+                    mirChanged = true
+                }
+            }
+            continue
+        }
+        var minLo = seg[i].lo
+        var maxHi = seg[i].hi
+        var hasMinBase = seg[i].isBase
+        var minBaseIdx = i
+        var nGrp: usize = 1
+        var grp: [32]usize
+        grp[0] = i
+        used[i] = true
+        for j in i + 1..count {
+            if used[j] || seg[j].base != seg[i].base || seg[j].len != seg[i].len || seg[j].fault != seg[i].fault {
+                continue
+            }
+            if seg[j].lo < minLo {
+                minLo = seg[j].lo
+                hasMinBase = seg[j].isBase
+                minBaseIdx = j
+            } else if seg[j].lo == minLo && seg[j].isBase {
+                hasMinBase = true
+                minBaseIdx = j
+            }
+            if seg[j].hi > maxHi {
+                maxHi = seg[j].hi
+            }
+            grp[nGrp] = j
+            nGrp += 1
+            used[j] = true
+        }
+        if nGrp < 2 || !hasMinBase || maxHi < minLo || maxHi - minLo >= 64 {
+            continue
+        }
+        // Only coalesce when the anchor check (a_min < len) is the earliest check
+        // in the group (so a_min is guaranteed to dominate the rewrite point),
+        // and when every byte in [minLo..maxHi] is covered (exact equivalence).
+        let span = maxHi - minLo
+        if span == 0 {
+            continue
+        }
+        if seg[minBaseIdx].inst != seg[i].inst {
+            continue
+        }
+        var baseMask: usize
+        for g in 0..nGrp {
+            let e = seg[grp[g]]
+            if e.isBase && e.lo >= minLo && e.lo <= maxHi {
+                baseMask |= 1 << (e.lo - minLo)
+            }
+        }
+        var mask: usize
+        for g in 0..nGrp {
+            let e = seg[grp[g]]
+            if e.lo < minLo || e.hi > maxHi {
+                continue
+            }
+            // Only count a remaining-bytes guard MCheck(w, len - a) when a < len
+            // was also explicitly checked at the same offset (rules out wrap).
+            if !e.isBase && (baseMask & (1 << (e.lo - minLo))) == 0 {
+                continue
+            }
+            var k = e.lo - minLo
+            let endK = e.hi - minLo
+            while k <= endK && k < 64 {
+                mask |= 1 << k
+                k += 1
+            }
+        }
+        var wantMask: usize = 0 - 1
+        if span < 63 {
+            wantMask = (1 << (span + 1)) - 1
+        }
+        if mask != wantMask {
+            continue
+        }
+        // Already minimal if exactly 2 checks: MCheck(a_min, len) and MCheck(span, len - a_min).
+        if nGrp == 2 && !seg[grp[1]].isBase && seg[grp[1]].lo == minLo && seg[grp[1]].hi == maxHi {
+            continue
+        }
+        let anchor = seg[i].inst
+        let aMin = insts[anchor].a
+        let lenInst = seg[i].len
+        let fault = seg[i].fault
+        let at = insts[anchor].at
+        let rem = mirNew(MSub, U64)
+        if mirHalted {
+            return
+        }
+        insts[rem].a = lenInst
+        insts[rem].b = aMin
+        mirInsert(b, anchor, rem)
+        let wm = mirNew(MConst, U64)
+        if mirHalted {
+            return
+        }
+        insts[wm].n = span
+        mirInsert(b, rem, wm)
+        let hiChk = mirNew(MCheck, Void)
+        if mirHalted {
+            return
+        }
+        insts[hiChk].a = wm
+        insts[hiChk].b = rem
+        insts[hiChk].s = fault
+        insts[hiChk].at = at
+        mirInsert(b, wm, hiChk)
+        for g in 1..nGrp {
+            mirRemove(seg[grp[g]].inst)
+        }
+        mirChanged = true
+    }
+}
+
+// --- Dominating-branch bounds check elimination ---
+// True when unsigned guard (guardIdx < len) proves (chkIdx < len).
+func mirGuardImpliesCheck(guardIdx: usize, chkIdx: usize) -> bool {
+    if guardIdx == chkIdx {
+        return true
+    }
+    var gBase: usize
+    var gOff: usize
+    var cBase: usize
+    var cOff: usize
+    if !mirParseAddrOff(guardIdx, &mut gBase, &mut gOff) || !mirParseAddrOff(chkIdx, &mut cBase, &mut cOff) {
+        return false
+    }
+    if gBase == 0 || gOff == 0 || cBase != gBase || cOff > gOff {
+        return false
+    }
+    let maxU: usize = 0 - 1
+    return mirUpperBound(gBase, 0) && mirUbVal <= maxU - gOff
+}
+
+func mirImpliedByBlockChecks(b: usize, stopAt: usize, chkIdx: usize, chkLen: usize) -> bool {
+    let constLen = chkLen != 0 && insts[chkLen].op == MConst
+    var g = blocks[b].first
+    while g != 0 && g != stopAt {
+        if insts[g].op == MCheck && insts[g].s == IndexFault {
+            let gIdx = insts[g].a
+            let gLen = insts[g].b
+            if gLen == chkLen && mirGuardImpliesCheck(gIdx, chkIdx) {
+                return true
+            }
+            if constLen && gIdx != 0 && gLen != 0 && insts[gLen].op == MConst && insts[gLen].n > 0 && mirIsUnsignedInt(insts[gIdx].ty) {
+                if mirUpperBoundWith(chkIdx, 0, gIdx, insts[gLen].n - 1) && mirUbVal < insts[chkLen].n {
+                    return true
+                }
+            }
+        }
+        g = insts[g].next
+    }
+    return false
+}
+
+// Eliminate IndexFault checks implied by an earlier surviving IndexFault MCheck
+// in the same block or a strictly dominating block, or by a dominating
+// single-predecessor unsigned comparison branch (e.g. `guard wi + 3 < s.len`).
+func mirBranchChecks() {
+    if placed == 0 {
+        return
+    }
+    mirEdges()
+    mirDominators()
+    for k in 0..placed {
+        let b = mirOrder[k]
+        var i = blocks[b].first
+        while i != 0 {
+            let next = insts[i].next
+            if insts[i].op == MCheck && insts[i].s == IndexFault {
+                let chkIdx = insts[i].a
+                let chkLen = insts[i].b
+                var implied = mirImpliedByBlockChecks(b, i, chkIdx, chkLen)
+                var cur = b
+                var steps: usize
+                while !implied && steps < 16 {
+                    steps += 1
+                    let p = blocks[cur].above
+                    if p == 0 || p == cur {
+                        break
+                    }
+                    if mirImpliedByBlockChecks(p, 0, chkIdx, chkLen) {
+                        implied = true
+                        break
+                    }
+                    // Extract branch fact ONLY across a single-predecessor edge.
+                    let e = blocks[cur].preds
+                    if e != 0 && edgeLink[e - 1] == 0 && (e - 1) / 2 == p {
+                        let end = blocks[p].last
+                        if end != 0 && insts[end].op == MBranch && insts[end].n != insts[end].s {
+                            let isTrue = cur == insts[end].n
+                            let isFalse = cur == insts[end].s
+                            let cmp = insts[end].a
+                            if (isTrue || isFalse) && cmp != 0 && insts[cmp].op == MCmp {
+                                let rel = insts[cmp].s
+                                var gIdx: usize
+                                var gLen: usize
+                                if isTrue && rel == 2 {
+                                    gIdx = insts[cmp].a
+                                    gLen = insts[cmp].b
+                                } else if isTrue && rel == 7 {
+                                    gIdx = insts[cmp].b
+                                    gLen = insts[cmp].a
+                                } else if isFalse && rel == 3 {
+                                    gIdx = insts[cmp].a
+                                    gLen = insts[cmp].b
+                                } else if isFalse && rel == 6 {
+                                    gIdx = insts[cmp].b
+                                    gLen = insts[cmp].a
+                                }
+                                if gIdx != 0 {
+                                    if gLen == chkLen && mirGuardImpliesCheck(gIdx, chkIdx) {
+                                        implied = true
+                                        break
+                                    }
+                                    if chkLen != 0 && insts[chkLen].op == MConst && gLen != 0 && insts[gLen].op == MConst && insts[gLen].n > 0 && mirIsUnsignedInt(insts[gIdx].ty) {
+                                        if mirUpperBoundWith(chkIdx, 0, gIdx, insts[gLen].n - 1) && mirUbVal < insts[chkLen].n {
+                                            implied = true
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    cur = p
+                }
+                if implied {
+                    mirRemove(i)
+                    mirChanged = true
+                }
+            }
+            i = next
+        }
+    }
+}
+
+func mirCoalesceChecks() {
+    var seg: [32]MirChkInfo
+    for k in 0..placed {
+        let b = mirOrder[k]
+        var count: usize
+        var cur = blocks[b].first
+        while cur != 0 {
+            let op = insts[cur].op
+            if op == MCheck {
+                var info: MirChkInfo
+                if mirParseCheck(cur, &mut info) {
+                    if count == seg.len {
+                        mirCoalesceSegment(b, seg[..], count)
+                        count = 0
+                    }
+                    seg[count] = info
+                    count += 1
+                }
+            } else if mirWrites(op) || op == MTrap || mirEnds(op) {
+                if count >= 2 {
+                    mirCoalesceSegment(b, seg[..], count)
+                }
+                count = 0
+            }
+            cur = insts[cur].next
+        }
+        if count >= 2 {
+            mirCoalesceSegment(b, seg[..], count)
+        }
+    }
+}
+
+// --- Direct sret forwarding ---
+// When a function returns a local MFrame slot solely via
+// MCopy(MOut, MFrame(slotOff), sz); MRet, redirect its MStore/MZero writes
+// straight to MOut and drop the copy (eliminates stack temp and STLF bounce).
+func mirSretWriteOk(i: usize, slotOff: usize, sz: usize) -> bool {
+    let op = insts[i].op
+    if op == MStore && insts[i].b == 0 && insts[insts[i].a].op == MFrame {
+        let baseOff = insts[insts[i].a].n
+        let off = insts[i].n
+        let w = mirBytes(insts[i].ty)
+        return baseOff == slotOff && off + w >= off && off + w <= sz
+    }
+    if op == MZero && insts[insts[i].a].op == MFrame {
+        return insts[insts[i].a].n == slotOff && insts[i].n <= sz
+    }
+    return false
+}
+
+func mirRefOverlapsSlot(x: usize, slotOff: usize, sz: usize) -> bool {
+    return x != 0 && insts[x].op == MFrame && insts[x].n < slotOff + sz
+}
+
+func mirSretCallOk(call: usize, cp: usize, slotOff: usize, sz: usize) -> bool {
+    if call == 0 || call != insts[cp].prev || insts[call].op != MCall {
+        return false
+    }
+    let f = insts[call].n
+    if f == 0 || f > nfunc || funcs[f].direct || insts[call].c != 0 || insts[call].s != slotOff + 1 {
+        return false
+    }
+    if types[funcs[f].result].size != sz || funcs[f].size != align(sz, 8) {
+        return false
+    }
+    // Require only non-pointer register-passed scalar arguments so mirPass
+    // never needs insts[call].s and the callee cannot receive a pointer
+    // aliasing MOut.
+    for j in 0..funcs[f].args {
+        let p = formal[funcs[f].firstArg + j]
+        if p.reg == 0 || (p.ty > F64 && types[p.ty].kind != Enum) {
+            return false
+        }
+    }
+    return true
+}
+
+func mirTryForwardSret(out: usize, slotOff: usize, sz: usize) -> bool {
+    if out == 0 || insts[out].op != MOut || insts[out].block != 1 || sz == 0 || slotOff + sz < slotOff {
+        return false
+    }
+    var isQual: [MirBlocks]bool
+    var qualCall: [MirBlocks]usize
+    var copies: [64]usize
+    var nCopies: usize
+    for k in 0..placed {
+        let bk = mirOrder[k]
+        let end = blocks[bk].last
+        if end == 0 || insts[end].op != MRet {
+            continue
+        }
+        let cp = insts[end].prev
+        if cp == 0 || insts[cp].op != MCopy {
+            continue
+        }
+        if insts[cp].a == out && insts[cp].b != 0 && insts[insts[cp].b].op == MFrame && insts[insts[cp].b].n == slotOff && insts[cp].n == sz {
+            if nCopies == copies.len {
+                return false
+            }
+            isQual[bk] = true
+            let prev = insts[cp].prev
+            if mirSretCallOk(prev, cp, slotOff, sz) {
+                qualCall[bk] = prev
+            }
+            copies[nCopies] = cp
+            nCopies += 1
+        }
+    }
+    if nCopies == 0 {
+        return false
+    }
+    // Whole-function escape and overlap check on [slotOff, slotOff + sz).
+    let slotEnd = slotOff + sz
+    for k in 0..placed {
+        let bk = mirOrder[k]
+        var i = blocks[bk].first
+        var seenWrite = false
+        var qualCopy: usize
+        if isQual[bk] {
+            qualCopy = insts[blocks[bk].last].prev
+        }
+        while i != 0 {
+            if i == qualCopy {
+                break
+            }
+            let op = insts[i].op
+            if isQual[bk] && i == qualCall[bk] {
+                if seenWrite {
+                    return false
+                }
+                for ak in insts[i].a..insts[i].a + insts[i].b {
+                    if mirRefOverlapsSlot(mirArgs[ak], slotOff, sz) {
+                        return false
+                    }
+                }
+                seenWrite = true
+                i = insts[i].next
+                continue
+            }
+            if op == MStore && insts[i].b == 0 && insts[insts[i].a].op == MFrame {
+                if insts[i].c == out || mirRefOverlapsSlot(insts[i].c, slotOff, sz) {
+                    return false
+                }
+                let baseOff = insts[i].n
+                let w = mirBytes(insts[i].ty)
+                let lo = insts[insts[i].a].n + baseOff
+                let hi = lo + w
+                if hi < lo {
+                    return false
+                }
+                if lo < slotEnd && hi > slotOff {
+                    if !isQual[bk] || !mirSretWriteOk(i, slotOff, sz) {
+                        return false
+                    }
+                    seenWrite = true
+                } else if seenWrite {
+                    return false
+                }
+            } else if op == MZero && insts[insts[i].a].op == MFrame {
+                let lo = insts[insts[i].a].n
+                let hi = lo + insts[i].n
+                if hi < lo {
+                    return false
+                }
+                if lo < slotEnd && hi > slotOff {
+                    if !isQual[bk] || !mirSretWriteOk(i, slotOff, sz) {
+                        return false
+                    }
+                    seenWrite = true
+                } else if seenWrite {
+                    return false
+                }
+            } else if op == MLoad && insts[i].b == 0 && insts[insts[i].a].op == MFrame {
+                if seenWrite {
+                    return false
+                }
+                let lo = insts[insts[i].a].n + insts[i].n
+                let hi = lo + mirBytes(insts[i].ty)
+                if hi < lo || (lo < slotEnd && hi > slotOff) {
+                    return false
+                }
+            } else {
+                // Reject any write/read/call that could alias MOut once writing begins.
+                if seenWrite && (op == MLoad || mirWrites(op) || op == MTrap || op == MSame || op == MSum) {
+                    return false
+                }
+                let u = mirUses(op)
+                if (u & UseA) != 0 && (insts[i].a == out || mirRefOverlapsSlot(insts[i].a, slotOff, sz)) {
+                    return false
+                }
+                if (u & UseB) != 0 && (insts[i].b == out || mirRefOverlapsSlot(insts[i].b, slotOff, sz)) {
+                    return false
+                }
+                if (u & UseC) != 0 && (insts[i].c == out || mirRefOverlapsSlot(insts[i].c, slotOff, sz)) {
+                    return false
+                }
+                if (u & UseList) != 0 {
+                    for ak in insts[i].a..insts[i].a + insts[i].b {
+                        if mirArgs[ak] == out || mirRefOverlapsSlot(mirArgs[ak], slotOff, sz) {
+                            return false
+                        }
+                    }
+                }
+                if op == MCall && insts[i].s != 0 {
+                    let lo = insts[i].s - 1
+                    let fsz = funcs[insts[i].n].size
+                    if lo + fsz < lo || (lo < slotEnd && lo + fsz > slotOff) {
+                        return false
+                    }
+                }
+                if op == MCallInd && insts[i].n != 0 {
+                    return false
+                }
+            }
+            i = insts[i].next
+        }
+    }
+    // Rewrite qualifying writes directly to MOut and remove the MCopy.
+    for k in 0..placed {
+        let bk = mirOrder[k]
+        if !isQual[bk] {
+            continue
+        }
+        let cp = insts[blocks[bk].last].prev
+        if qualCall[bk] != 0 {
+            insts[qualCall[bk]].s = 0
+            insts[qualCall[bk]].c = out
+        } else {
+            var i = blocks[bk].first
+            while i != 0 && i != cp {
+                if mirSretWriteOk(i, slotOff, sz) {
+                    insts[i].a = out
+                }
+                i = insts[i].next
+            }
+        }
+        mirRemove(cp)
+    }
+    mirChanged = true
+    return true
+}
+
+func mirForwardSret() {
+    var doneSlots: [16]usize
+    var doneCount: usize
+    for k in 0..placed {
+        let bk = mirOrder[k]
+        let end = blocks[bk].last
+        if end == 0 || insts[end].op != MRet {
+            continue
+        }
+        let cp = insts[end].prev
+        if cp == 0 || insts[cp].op != MCopy {
+            continue
+        }
+        let out = insts[cp].a
+        let frame = insts[cp].b
+        if insts[out].op != MOut || insts[frame].op != MFrame {
+            continue
+        }
+        let slotOff = insts[frame].n
+        var skip = false
+        for j in 0..doneCount {
+            if doneSlots[j] == slotOff {
+                skip = true
+            }
+        }
+        if skip {
+            continue
+        }
+        if doneCount < doneSlots.len {
+            doneSlots[doneCount] = slotOff
+            doneCount += 1
+        }
+        mirTryForwardSret(out, slotOff, insts[cp].n)
+    }
+}
+
+// Provably disjoint pairs for multi-chunk MCopy (12/24/32 B).
+func mirCopyDisjoint(dstBase: usize, dstIdx: usize, dstMin: usize, srcBase: usize, srcIdx: usize, srcMin: usize, span: usize) -> bool {
+    if dstBase == 0 || srcBase == 0 {
+        return false
+    }
+    let dop = insts[dstBase].op
+    let sop = insts[srcBase].op
+    if dop == MFrame && sop == MFrame && dstIdx == 0 && srcIdx == 0 {
+        let dLo = insts[dstBase].n + dstMin
+        let dHi = dLo + span
+        let sLo = insts[srcBase].n + srcMin
+        let sHi = sLo + span
+        return dLo >= insts[dstBase].n && dHi >= dLo && sLo >= insts[srcBase].n && sHi >= sLo && (dHi <= sLo || sHi <= dLo)
+    }
+    if dop == MFrame && (sop == MGlobal || sop == MText) {
+        return true
+    }
+    if dop == MOut && (sop == MFrame || sop == MText) {
+        return true
+    }
+    return false
+}
+
+// --- Field-by-field load/store coalescing into MCopy ---
+// Collapses strictly adjacent MStore runs that copy contiguous fields from one
+// base/index/scale into one base/index/scale (for example sret-forwarded
+// exprStoreGet: 6 scalar loads + 2 spills + 6 scalar stores -> 16B MCopy).
+func mirCopyRunOk(b: usize, first: usize, maxLen: usize) -> usize {
+    let op0 = insts[first].op
+    if op0 != MStore {
+        return 0
+    }
+    let dstBase = insts[first].a
+    let dstIdx = insts[first].b
+    let dstScale = insts[first].s
+    let v0 = insts[first].c
+    if v0 == 0 || insts[v0].op != MLoad || insts[v0].block != b {
+        return 0
+    }
+    let srcBase = insts[v0].a
+    let srcIdx = insts[v0].b
+    let srcScale = insts[v0].s
+    var dstMin = insts[first].n
+    var srcMin = insts[v0].n
+    var count: usize
+    var st = first
+    while st != 0 && insts[st].op == MStore && count < 16 {
+        if insts[st].a != dstBase || insts[st].b != dstIdx || insts[st].s != dstScale {
+            break
+        }
+        let v = insts[st].c
+        if v == 0 || insts[v].op != MLoad || insts[v].block != b {
+            break
+        }
+        if insts[v].a != srcBase || insts[v].b != srcIdx || insts[v].s != srcScale {
+            break
+        }
+        let w = mirBytes(insts[st].ty)
+        if w == 0 || w > 8 || mirBytes(insts[v].ty) != w {
+            break
+        }
+        if insts[st].n < dstMin {
+            dstMin = insts[st].n
+        }
+        if insts[v].n < srcMin {
+            srcMin = insts[v].n
+        }
+        count += 1
+        st = insts[st].next
+    }
+    if count < 2 {
+        return 0
+    }
+    // Check lockstep contiguous coverage with zero overlap and no gaps.
+    var mask: usize
+    var span: usize
+    var earliest = first
+    var cur = first
+    for idx in 0..count {
+        let v = insts[cur].c
+        let w = mirBytes(insts[cur].ty)
+        let dRel = insts[cur].n - dstMin
+        let sRel = insts[v].n - srcMin
+        if dRel != sRel || dRel + w > maxLen || dRel + w < dRel {
+            return 0
+        }
+        var byteBits: usize = 0 - 1
+        if w < 64 {
+            byteBits = (1 << w) - 1
+        }
+        let bits = byteBits << dRel
+        if (mask & bits) != 0 {
+            return 0
+        }
+        mask |= bits
+        if dRel + w > span {
+            span = dRel + w
+        }
+        if mirBlockPos(b, v) < mirBlockPos(b, earliest) {
+            earliest = v
+        }
+        cur = insts[cur].next
+    }
+    if span != 8 && span != 16 {
+        if !((span == 12 || span == 24 || span == 32) && mirCopyDisjoint(dstBase, dstIdx, dstMin, srcBase, srcIdx, srcMin, span)) {
+            return 0
+        }
+    }
+    var fullMask: usize = 0 - 1
+    if span < 64 {
+        fullMask = (1 << span) - 1
+    }
+    if mask != fullMask {
+        return 0
+    }
+    // Ensure every MLoad precedes first and no write sits between earliest and first.
+    if mirHasWriteBetween(insts[earliest].next, first) {
+        return 0
+    }
+    // Confirm all loads truly precede first (mirBlockPos strictly less).
+    let firstPos = mirBlockPos(b, first)
+    cur = first
+    for idx in 0..count {
+        if mirBlockPos(b, insts[cur].c) >= firstPos {
+            return 0
+        }
+        cur = insts[cur].next
+    }
+    return count
+}
+
+func mirCombineCopy() {
+    for k in 0..placed {
+        let b = mirOrder[k]
+        var i = blocks[b].first
+        while i != 0 {
+            let count = mirCopyRunOk(b, i, 32)
+            if count == 0 {
+                i = insts[i].next
+                continue
+            }
+            let dstBase = insts[i].a
+            let dstIdx = insts[i].b
+            let dstScale = insts[i].s
+            let v0 = insts[i].c
+            let srcBase = insts[v0].a
+            let srcIdx = insts[v0].b
+            let srcScale = insts[v0].s
+            var dstMin = insts[i].n
+            var srcMin = insts[v0].n
+            var span: usize
+            var cur = i
+            for idx in 0..count {
+                let v = insts[cur].c
+                if insts[cur].n < dstMin {
+                    dstMin = insts[cur].n
+                }
+                if insts[v].n < srcMin {
+                    srcMin = insts[v].n
+                }
+                cur = insts[cur].next
+            }
+            cur = i
+            for idx in 0..count {
+                let endOff = (insts[cur].n - dstMin) + mirBytes(insts[cur].ty)
+                if endOff > span {
+                    span = endOff
+                }
+                cur = insts[cur].next
+            }
+            let prev = insts[i].prev
+            var insAfter = prev
+            var dstAddr = dstBase
+            if dstIdx != 0 || dstScale != 0 || dstMin != 0 {
+                dstAddr = mirNew(MAddr, MirPtr)
+                insts[dstAddr].a = dstBase
+                insts[dstAddr].b = dstIdx
+                insts[dstAddr].s = dstScale
+                insts[dstAddr].n = dstMin
+                insts[dstAddr].at = insts[i].at
+                mirInsert(b, insAfter, dstAddr)
+                insAfter = dstAddr
+            }
+            var srcAddr = srcBase
+            if srcIdx != 0 || srcScale != 0 || srcMin != 0 {
+                srcAddr = mirNew(MAddr, MirPtr)
+                insts[srcAddr].a = srcBase
+                insts[srcAddr].b = srcIdx
+                insts[srcAddr].s = srcScale
+                insts[srcAddr].n = srcMin
+                insts[srcAddr].at = insts[i].at
+                mirInsert(b, insAfter, srcAddr)
+                insAfter = srcAddr
+            }
+            let cp = mirNew(MCopy, Void)
+            insts[cp].a = dstAddr
+            insts[cp].b = srcAddr
+            insts[cp].n = span
+            insts[cp].at = insts[i].at
+            mirInsert(b, insAfter, cp)
+            let after = cur
+            cur = i
+            for idx in 0..count {
+                let nxt = insts[cur].next
+                mirRemove(cur)
+                cur = nxt
+            }
+            mirChanged = true
+            i = after
+        }
+    }
+}
+
 // --- Cold-block outlining ---
-// Stably partition mirOrder so all non-entry trap blocks sit after hot blocks,
+// Stably partition mirOrder so all non-entry cold blocks sit after hot blocks,
 // keeping the entry block first and relative order preserved within each group.
+// Seeds: MTrap terminators, profile-proven zero-entry loops (blocks[b].cold),
+// and (when profiled) blocks containing a call to a zero-count callee,
+// closed backwards over MJump/MBranch blocks whose successors are all cold.
 func mirOutlineCold() {
     if placed <= 1 {
         mirColdCount = 0
         return
     }
-    var hot: usize
-    var cold: usize
     let entry = mirOrder[0]
     for k in 0..placed {
         let b = mirOrder[k]
+        blocks[b].seen = 0
+        if b == entry {
+            continue
+        }
         let end = blocks[b].last
-        if b != entry && end != 0 && insts[end].op == MTrap {
+        if (end != 0 && insts[end].op == MTrap) || blocks[b].cold {
+            blocks[b].seen = 1
+            continue
+        }
+        if profiled && measureCount != 0 {
+            var ci = blocks[b].first
+            while ci != 0 {
+                if insts[ci].op == MCall {
+                    let callee = insts[ci].n
+                    if callee != 0 && callee < funcs.len && !hiddenRoutine(callee) {
+                        let d = funcs[callee].decl
+                        if d != 0 && decls[d].name != 0 {
+                            let savedFn = currentFn
+                            currentFn = callee
+                            let cnt = measured(0, 0, decls[d].name)
+                            currentFn = savedFn
+                            if cnt == 1 {
+                                blocks[b].seen = 1
+                                break
+                            }
+                        }
+                    }
+                }
+                ci = insts[ci].next
+            }
+        }
+    }
+    var changed = true
+    var passes: usize
+    while changed && passes < placed {
+        changed = false
+        passes += 1
+        for k in 0..placed {
+            let b = mirOrder[k]
+            if b == entry || blocks[b].seen != 0 {
+                continue
+            }
+            let end = blocks[b].last
+            if end == 0 {
+                continue
+            }
+            let op = insts[end].op
+            if op == MJump {
+                let t = insts[end].n
+                if t != 0 && t <= blockCount && blocks[t].seen != 0 {
+                    blocks[b].seen = 1
+                    changed = true
+                }
+            } else if op == MBranch {
+                let y = insts[end].n
+                let n = insts[end].s
+                if y != 0 && y <= blockCount && n != 0 && n <= blockCount && blocks[y].seen != 0 && blocks[n].seen != 0 {
+                    blocks[b].seen = 1
+                    changed = true
+                }
+            }
+        }
+    }
+    var hot: usize
+    var cold: usize
+    for k in 0..placed {
+        let b = mirOrder[k]
+        if blocks[b].seen != 0 {
             mirStack[cold] = b
             cold += 1
         } else {
