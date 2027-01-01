@@ -126,6 +126,19 @@ Kuda maps constant clearcoat, index of refraction and emission strength to OpenP
 
 Choose `textureSide` on the world before loading multiple files. Otherwise the first textured import sets it to the largest image dimension up to 2048. The loader resizes maps to that square. The largest supported side is 4096. A file can hold up to 256 MiB. Each source image can have up to 16,777,216 pixels. Each import allows 4,194,304 vertices and the same number of triangles including instances. Device limits also apply when you show the scene.
 
+## Frame the subject for a still
+
+After `scene.show`, move the camera to fit the current pose. For an 8% margin on each side, use 84% of the width or height.
+
+```kuda
+scene.frameSubject(world, 0.84)
+scene.draw(world)
+```
+
+Choose a fraction greater than zero and at most one. The camera keeps its viewing direction, roll, lens and shift. It centers the shot between the side planes and focuses halfway between the nearest and farthest subject depths. The fit uses the current viewport and transformed, indexed triangles. It ignores the optional floor and unused vertices.
+
+The near clip plane or the minimum focus distance can leave a wider margin. If the subject would cross the far clip plane, the call fails and keeps the camera pose. The fit visits the triangle indices once. Call it when framing a shot or after changing the model.
+
 ## Bring your own mesh
 
 Each vertex contains position XYZ, normal XYZ and UV. Indices form counterclockwise triangles. Use number arrays or typed arrays. Kuda copies them and checks the indices before choosing 16 or 32 bits.
