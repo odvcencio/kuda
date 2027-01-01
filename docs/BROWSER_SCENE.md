@@ -170,7 +170,19 @@ Supply straight-alpha sRGB RGBA8 pixels in a square `Uint8Array` or `Uint8Clampe
 
 Set `strength` from 0 to 1 and `repeat` to two scale factors between 0.001 and 65536. They default to 1 and `[1, 1]`. Each optional `roughness` or `metallic` value ranges from 0 to 1 and replaces the corresponding base property under the ink. Omit a value to inherit it. Grain and normal detail remain visible through the paint.
 
-For `std.scene3d`, use `config.decals = [browser.Object.{ layer: 0, pixels: ink, roughness: 0.72, metallic: 0 }]`. Use at most one decal per base layer. Provide `config.materials` when setting either finish property. All decals in the scene share one side length, independent of the base and grain maps. Mipmaps account for the full texel area even when a level has an odd side length. Reusing the same typed array shares one texture slice.
+For `std.scene3d`, use `config.decals = [browser.Object.{ layer: 0, pixels: ink, roughness: 0.72, metallic: 0 }]`. Use at most one decal per base layer. Provide `config.materials` when setting either finish property. Decals can have different side lengths, independent of the base and grain maps. Mipmaps account for the full texel area even when a level has an odd side length. Reusing the same typed array shares one texture slice.
+
+Give a close-up object a larger tile without enlarging every texture. Here two badges share one 128 × 128 image. A sign uses its own 1024 × 1024 image.
+
+```kd
+config.decals = [
+    browser.Object.{ layer: 0, pixels: badge },
+    browser.Object.{ layer: 1, pixels: sign },
+    browser.Object.{ layer: 2, pixels: badge },
+]
+```
+
+This example uses two texture bindings and two image slices. Each distinct side length among active decals costs one sampled texture binding. Grain maps count separately by size. Setting `strength` to 0 skips the allocation. Other features like shadows and reflections share the device’s `maxSampledTexturesPerShaderStage` limit. If you reach it, group images into fewer sizes or [pack several labels](#give-each-instance-its-own-label).
 
 Paint appears in the main view, planar reflections, local reflection probes and textured stills. In a traced still, it also colors emission from the painted surface and reflections seen after a bounce.
 
@@ -247,7 +259,7 @@ The baker estimates the direction of fine ridges from local changes in RGB. A ne
 
 For a raised stamp, put its height mask in alpha and pass `browser.Object.{ relief: 0.5 }` as the last argument. White stands half a texel above black. A negative height engraves the mark. Without `relief`, the baker ignores alpha. Relief changes the shading normal and leaves the silhouette and shadow mesh in place.
 
-The grain tiles in a scene share one square size, independent of `textureSide`. Reuse a tile object to share GPU memory. Each repeat defaults to 1 and can range from 0.001 to 65536. Strength scales the direction and relief from 0 to 1. It defaults to 1. Zero disables the map and restores the base material.
+Grain tiles must be square. Their side lengths can differ from each other and from `textureSide`. Reuse a tile object to share GPU memory. Each repeat defaults to 1 and can range from 0.001 to 65536. Strength scales the direction and relief from 0 to 1. It defaults to 1. Zero disables the map and restores the base material.
 
 To keep a highlight broad when the camera can no longer resolve individual ridges, enable `filterRelief` on the grain map.
 
