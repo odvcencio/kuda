@@ -1896,7 +1896,6 @@ func lighting(state: browser.Value, selected: browser.Value, sun: browser.Value)
 // projection, including lens shift, without resizing any live buffers.
 func layoutTarget(t: browser.Value) {
     let env = browser.Global()
-    let m = env.Math
     let r = t.renderer
     let lim = t.device.limits
     let dest = t.options.target ?? null
@@ -1927,7 +1926,17 @@ func layoutTarget(t: browser.Value) {
     }
     check(t.width * r.height == t.height * r.width, "Capture target must match the live aspect ratio")
     check(t.width * t.height <= 4294967295, "Capture pixel index exceeds 32 bits")
-    let capacity = m.floor(m.min(lim.maxBufferSize, lim.maxStorageBufferBindingSize) / (16 * t.width))
+}
+
+func layoutBands(t: browser.Value) {
+    let m = browser.Global().Math
+    let lim = t.device.limits
+    t.bytesPerPixel = if t.lighting {
+        32
+    } else {
+        16
+    }
+    let capacity = m.floor(m.min(lim.maxBufferSize, lim.maxStorageBufferBindingSize) / (t.bytesPerPixel * t.width))
     let rows = m.min(capacity, integer(t.options.rowsPerBuffer ?? t.height, 1, t.height))
     check(rows >= 1, "One row exceeds the device buffer limit")
     t.bands = m.ceil(t.height / rows)
@@ -2276,7 +2285,7 @@ func bindTrace(t: browser.Value, meta: browser.Value, packed: browser.Value) {
     for i in 0..t.bands {
         let y = t.rows * i
         let h = env.Math.min(t.rows, t.height - y)
-        let image = allocate(t, 16 * t.width * h, if (t.exr && !t.denoised) || t.noise {
+        let image = allocate(t, t.bytesPerPixel * t.width * h, if (t.exr && !t.denoised) || t.noise || t.lighting {
             storage + flags.COPY_SRC
         } else {
             storage
@@ -2445,9 +2454,21 @@ func exrHeader(w: f64, h: f64, channels: browser.Value) -> browser.Value {
     return bytes
 }
 
+// A light layer uses a second tightly packed float4 plane. Derive direct
+// light from the original mean so even clamped paths still recompose.
+func lightValue(pixels: browser.Value, p: f64, q: f64, indirect: bool) -> f64 {
+    let total = pixels[p]
+    let bounce = browser.Global().Math.min(total, pixels[q])
+    return if indirect {
+        bounce
+    } else {
+        total - bounce
+    }
+}
+
 // Preserve exactly the linear RGB mean. The fourth accumulation word
 // holds a filter statistic or a sample count. Neither is coverage.
-func exrRows(pixels: browser.Value, first: f64, rows: f64, width: f64, sources: browser.Value, rowWords: f64) -> browser.Value {
+func exrRows(pixels: browser.Value, first: f64, rows: f64, width: f64, sources: browser.Value, rowWords: f64, bounce: f64) -> browser.Value {
     let env = browser.Global()
     let line = width * 4 * sources.length
     let out = browser.New(env.Uint8Array, (line + 8) * rows)
@@ -2457,26 +2478,28 @@ func exrRows(pixels: browser.Value, first: f64, rows: f64, width: f64, sources: 
         view.setUint32(pos, first + row, true)
         view.setUint32(pos + 4, line, true)
         pos += 8
-        // The mapped range holds the radiance buffer first and any eight
-        // auxiliary floats per pixel immediately after the image.
+        // Sources 0..3 are beauty, 4..11 are surface data, 12..14 are
+        // direct light and 16..18 are indirect light. Only the filtered
+        // beauty can have padded rows.
         for c in sources {
-            let pitch = if c < 4 {
-                4
-            } else {
+            let layer = c >= 4 && c < 12
+            let pitch = if layer {
                 8
-            }
-            let base = if c < 4 {
-                c
             } else {
-                4 * width * rows + c - 4
+                4
             }
-            let start = if c < 4 {
-                row * rowWords + base
+            let start = if layer {
+                4 * width * rows + c - 4 + row * width * pitch
             } else {
-                row * width * pitch + base
+                row * rowWords + c % 4
             }
             for x in 0..width {
-                let v = pixels[start + x * pitch]
+                let at = start + x * pitch
+                let v = if c >= 12 {
+                    lightValue(pixels, at, bounce + at, c >= 16)
+                } else {
+                    pixels[at]
+                }
                 if !env.Number.isFinite(v) {
                     browser.Throw(browser.New(env.Error, "Nonfinite trace channel"))
                 }
@@ -2492,8 +2515,8 @@ func exrRows(pixels: browser.Value, first: f64, rows: f64, width: f64, sources: 
 // Noise uses the relative standard error of the original color samples.
 func planViews(t: browser.Value, requested: browser.Value, focus: f64) {
     let env = browser.Global()
-    check(t.encode && env.Array.isArray(requested) && requested.length > 0 && requested.length <= 5, "Expected one to five photo views")
-    let names = ["albedo", "normals", "depth", "objects", "noise"]
+    check(t.encode && env.Array.isArray(requested) && requested.length > 0 && requested.length <= 7, "Expected one to seven photo views")
+    let names = ["albedo", "normals", "depth", "objects", "noise", "direct", "indirect"]
     t.inspect = []
     t.midDepth = env.Math.max(focus, 0.000001)
     for i in 0..requested.length {
@@ -2505,6 +2528,8 @@ func planViews(t: browser.Value, requested: browser.Value, focus: f64) {
         }
         if key == "noise" {
             t.noise = true
+        } else if key == "direct" || key == "indirect" {
+            t.lighting = true
         } else {
             t.layers = true
         }
@@ -2520,7 +2545,7 @@ func albedoByte(x: f64) -> f64 {
 
 // One block covers full-width rows. Use the shared readback before
 // unmapping it. The texture copy can have padding, the layers never do.
-func viewRows(t: browser.Value, pixels: browser.Value, first: f64, n: f64, words: f64, raw: f64) {
+func viewRows(t: browser.Value, pixels: browser.Value, first: f64, n: f64, words: f64, raw: f64, bounce: f64) {
     let m = browser.Global().Math
     let side = t.width
     for view in t.inspect {
@@ -2541,6 +2566,13 @@ func viewRows(t: browser.Value, pixels: browser.Value, first: f64, n: f64, words
                 dst[k] = 255 * (u - 1)
                 dst[k + 1] = 255 * m.min(u, (4 - u) * 0.5)
                 dst[k + 2] = 255 * m.min(u, 2 - u)
+                continue
+            }
+            if view.key == "direct" || view.key == "indirect" {
+                for j in 0..3 {
+                    let x = lightValue(pixels, raw + k + j, bounce + k + j, view.key == "indirect") * t.settings[2]
+                    dst[k + j] = albedoByte(x / (1 + x))
+                }
                 continue
             }
             let a = words + 8 * i
@@ -2593,7 +2625,11 @@ func readFiles(t: browser.Value) {
     } else {
         1
     }
-    if t.denoised && t.noise {
+    let rawFilm = t.noise || t.lighting || (t.exr && !t.denoised)
+    if t.denoised && rawFilm {
+        copies += 1
+    }
+    if t.lighting {
         copies += 1
     }
     let result = browser.Object.{  }
@@ -2610,8 +2646,16 @@ func readFiles(t: browser.Value) {
     var names = ["B", "G", "R"]
     var sources = [2, 1, 0]
     if t.exr == "layers" {
-        names = ["B", "G", "N.X", "N.Y", "N.Z", "R", "Z", "albedo.B", "albedo.G", "albedo.R", "objectID"]
-        sources = [2, 1, 5, 6, 7, 0, 4, 10, 9, 8, 11]
+        names = ["B", "G", "N.X", "N.Y", "N.Z", "R", "Z", "albedo.B", "albedo.G", "albedo.R"]
+        sources = [2, 1, 5, 6, 7, 0, 4, 10, 9, 8]
+    }
+    if t.lightLayers {
+        names.push("direct.B", "direct.G", "direct.R", "indirect.B", "indirect.G", "indirect.R")
+        sources.push(14, 13, 12, 18, 17, 16)
+    }
+    if t.exr == "layers" {
+        names.push("objectID")
+        sources.push(11)
     }
     if t.layers {
         t.planes = allocate(t, 2 * step * stride, u.STORAGE + u.COPY_SRC, false)
@@ -2638,11 +2682,19 @@ func readFiles(t: browser.Value) {
             let bytes = n * stride
             let enc = d.createCommandEncoder()
             var raw = 0
+            let bounce = bytes * (copies - 1)
             if t.denoised {
                 enc.copyTextureToBuffer(browser.Object.{ texture: t.clean, origin: [0, row] }, browser.Object.{ buffer: read, bytesPerRow: stride }, [w, n])
-                raw = bytes * (copies - 1)
+                raw = if t.lighting {
+                    bounce - bytes
+                } else {
+                    bounce
+                }
             }
-            if t.noise || (t.exr && !t.denoised) {
+            if t.lighting {
+                enc.copyBufferToBuffer(strip.image, (strip.rows + at) * w * 16, read, bounce, n * w * 16)
+            }
+            if rawFilm {
                 enc.copyBufferToBuffer(strip.image, at * w * 16, read, raw, n * w * 16)
             }
             if t.layers {
@@ -2652,10 +2704,10 @@ func readFiles(t: browser.Value) {
             browser.Await(read.mapAsync(env.GPUMapMode.READ, 0, bytes * copies))
             let pixels = browser.New(env.Float32Array, read.getMappedRange(0, bytes * copies))
             if t.exr {
-                pieces.push(browser.New(env.Blob, [exrRows(pixels, row, n, w, sources, stride / 4)]))
+                pieces.push(browser.New(env.Blob, [exrRows(pixels, row, n, w, sources, stride / 4, bounce / 4)]))
             }
             if t.inspect {
-                viewRows(t, pixels, row, n, bytes / 4, raw / 4)
+                viewRows(t, pixels, row, n, bytes / 4, raw / 4, bounce / 4)
             }
             read.unmap()
             row += n
@@ -3094,6 +3146,47 @@ func litSkyKernel(base: str, glass: bool, sobol: bool) -> str {
     return rewrite(body, "rad = rad + thru * load_env(rd);", code, 1) + "\n" + defs
 }
 
+// Keep sky, emissive surfaces and sampled lights on the same side of
+// the split. Up to the emission at the second hit, a path has scattered
+// at most once. The next direct-light estimate is already indirect.
+// Passing straight through a thin pane does not count as scattering.
+func splitLighting(base: str, banded: bool, glass: bool) -> str {
+    let sum = "var sample_sum = vec3<f32>(0.0);"
+    var body = rewrite(base, sum, sum + " var bounced = vec3f(0.);", 1)
+    let begin = "var rad = vec3<f32>(0.0);"
+    body = rewrite(body, begin, begin + " var direct = vec3f(0.); var secondary=false;", 1)
+    let cutoff = " if bounce==1u \x7b direct=rad; secondary=true; }"
+    let emit = "rad = rad + thru * emit;"
+    body = rewrite(body, emit, emit + cutoff, 1)
+    if glass {
+        let reflect = "prev_was_delta=true;"
+        body = rewrite(body, reflect, reflect + cutoff, 1)
+    }
+    // Apply the sample limit to the whole path before dividing it.
+    // The original exposure and random stream remain untouched.
+    let end = "sample_sum = sample_sum + finish_sample(max(rad, vec3<f32>(0.0)));"
+    var code = ""
+    code += "if secondary \x7b\n"
+    code += "            let total=max(rad,vec3f(0.));\n"
+    code += "            let share=clamp((total-direct)/max(total,vec3f(1.e-30)),vec3f(0.),vec3f(1.));\n"
+    code += "            bounced+=finish_sample(total)*share;\n"
+    code += "        }\n"
+    body = rewrite(body, end, code + end, 1)
+    // The second half of each band shares the existing storage binding.
+    let capacity = "arrayLength(&accum_rgba) / scene_meta.width"
+    body = rewrite(body, capacity, "arrayLength(&accum_rgba) / 2u / scene_meta.width", 1)
+    let row = if banded {
+        "pix_idx-strip.x*scene_meta.width"
+    } else {
+        "pix_idx"
+    }
+    let weight = "let inv_w = 1.0 / (prev_w + 1.0);"
+    code = weight + "\n    let aux=arrayLength(&accum_rgba)/2u+" + row + ";\n"
+    code += "    let meanBounce=(accum_rgba[aux].rgb*prev_w+bounced/f32(spp))*inv_w;\n"
+    code += "    accum_rgba[aux]=vec4f(meanBounce,0.);\n"
+    return rewrite(body, weight, code, 1)
+}
+
 func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> browser.Value {
     let env = browser.Global()
     let clock = env.performance
@@ -3134,6 +3227,9 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
     }
     if t.bands > 1 {
         source = bandKernel(source)
+    }
+    if t.lighting {
+        source = splitLighting(source, t.bands > 1, t.panes.length > 0)
     }
     if t.layers {
         source = layerKernel(source, t.bands > 1, t.panes.length > 0)
@@ -3567,6 +3663,9 @@ func shoot(world: browser.Value, options: browser.Value, encode: browser.Value) 
     t.layers = t.exr == "layers"
     t.denoised = t.exr == "denoised"
     check(browser.Type(t.exr) == "boolean" || t.layers || t.denoised, "Expected exr to be a boolean, layers or denoised")
+    t.lightLayers = o.lightLayers ?? false
+    check(browser.Type(t.lightLayers) == "boolean" && (!t.lightLayers || (t.exr && !t.denoised)), "Light layers need an unfiltered OpenEXR")
+    t.lighting = t.lightLayers
     if (o.views ?? null) != null {
         planViews(t, o.views, if meta.values[31] > 0 {
             meta.values[31]
@@ -3574,6 +3673,7 @@ func shoot(world: browser.Value, options: browser.Value, encode: browser.Value) 
             world.camera.distance ?? 1
         })
     }
+    layoutBands(t)
     t.objectID = o.objectID ?? null
     check(t.objectID == null || ((t.exr == "layers" || t.labels) && browser.Type(t.objectID) == "function"), "Expected an objectID callback for the objects view or a layered OpenEXR")
     t.mapped = o.textured ?? true
