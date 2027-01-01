@@ -1375,13 +1375,13 @@ test "a line has a name and a number" {
 
 ---
 
-## 9. `v0.30.0` contract freeze
+## 9. Release-candidate contract baseline (targeting `v0.30.0`)
 
-This section defines the `v0.30.0` release-candidate contract (the Git tag and GitHub Release are held pending maintainer sign-off).
+This section defines the stabilized contract baseline established in `v0.25.0` ahead of the planned `v0.30.0` release-candidate freeze (the `v0.25.0` Git tag and GitHub Release are held pending maintainer sign-off).
 
-### Frozen in `v0.30.0` (RC contract)
+### Stabilized baseline (frozen at `v0.30.0` RC)
 
-Changes to these surfaces after `v0.30.0` require explicit compatibility notes or a major contract bump:
+Changes to these surfaces after the `v0.30.0` freeze will require explicit compatibility notes or a major contract bump:
 
 - **Core syntax and `GLR=0` grammar:** the language constructs in Sections 2–5 and the canonical parser productions in `grammar/kuda.rules` (`conflicts=0`).
 - **Project manifest and lockfile schemas:** `kuda.toml` and `kuda.lock`, including `[capabilities] allow` ceilings and `[package.tests]` SHA-256 digests.

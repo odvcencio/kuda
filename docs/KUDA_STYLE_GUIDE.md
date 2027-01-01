@@ -7,7 +7,7 @@ This guide is the companion to [`IDIOMATIC_KUDA.md`](IDIOMATIC_KUDA.md). That gu
 Read it offline with `kuda style` or `kuda style <section>` (for example `kuda style testing` or `kuda style capabilities`).
 
 > [!NOTE]
-> Sections reflect **`v0.30.0` RC behavior** with the pure-Kuda native compiler (including transitive `KD4202`, `std.cell` + `std.window` + `/window:{rw,ctl}` + pinned desktop cells, optional ML-DSA-65 signed `--seal` receipts + `--facts`/`--require-facts` + `--proof`/`--require-proof`, static `@requires`/`@ensures` in `kuda verify`, recursive `kuda test --cell`/`--embed`, `kuda fix` `KD7015`/`KD7019` auto-remediation, and `wasm32` `simd128` including `Vec<f32, 4>`/`Vec<f64, 2>`/`Vec<i32, 4>`/`Vec<u32, 4>` + zero-import `std.sci`). Planned roadmap extensions are explicitly labeled.
+> Sections reflect **`v0.25.0` behavior** with the pure-Kuda native compiler (including transitive `KD4202`, `std.cell` + `std.window` + `/window:{rw,ctl}` + pinned desktop cells, optional ML-DSA-65 signed `--seal` receipts + `--facts`/`--require-facts` + `--proof`/`--require-proof`, static `@requires`/`@ensures` in `kuda verify`, recursive `kuda test --cell`/`--embed`, `kuda fix` `KD7015`/`KD7019` auto-remediation, and `wasm32` `simd128` including `Vec<f32, 4>`/`Vec<f64, 2>`/`Vec<i32, 4>`/`Vec<u32, 4>` + zero-import `std.sci`). Planned roadmap extensions are explicitly labeled.
 
 ## 1. Start with a package
 
@@ -166,7 +166,7 @@ platform/
 
 **Create a manifest when the boundary earns one.** An ordinary implementation directory does not need a `kuda.toml`. A separately shipped executable, an independently consumed library, or a component with a different permission ceiling does.
 
-In `v0.30.0+`, recursive `kuda test ./...` respects nested `kuda.toml` files as module boundaries: it does not silently cross into unrelated sub-modules, reports skipped boundaries explicitly as `SKIP`, and includes root `[workspace].members` once (deduplicated).
+In `v0.25.0+`, recursive `kuda test ./...` respects nested `kuda.toml` files as module boundaries: it does not silently cross into unrelated sub-modules, reports skipped boundaries explicitly as `SKIP`, and includes root `[workspace].members` once (deduplicated).
 
 ## 5. Name files, packages, and public APIs
 
@@ -234,7 +234,7 @@ Kuda ships 59 embedded `std.*` modules (plus 7 `--browser=` modules) covering ne
 - **Add [Shimu](https://github.com/odvcencio/shimu)** only when you need its web framework utilities layered on top of `std.http` and `std.web` (file-based routing, zero-alloc chunked SSR, CSRF/OAuth/session actions, single-file reactive `.kdm` / `shimu split`, KDB v1 binary patches + `optimistic.js`, reactive DAG + DeltaDB CMS/PGWire group-commit, HTTP/2 + ALPN + PQ mesh hub, `shimu verify --app`/`plan`/`release`/`replay`, and web utilities such as SEO/feeds, assetpipe/imagepipe, content, rate limiting, traps, syntax highlighting, API reference, telemetry, WebMCP, and UI components).
 - **Add [DeltaDB](https://github.com/odvcencio/deltadb)** only when embedded files and caller-owned in-memory slices are not enough and you need a multimodel persistent or distributed database (SQL transactions, KV/RESP3, vector search, full-text, PGWire v3, Raft).
 
-### What isolation means in `v0.30.0+`
+### What isolation means in `v0.25.0+`
 
 The compiler enforces three distinct boundaries:
 
@@ -294,7 +294,7 @@ studio/
 | Wasm32 | Numeric kernels, `simd128` `[M]f32` loops, zero-import `std.sci`, explicit buffers | Host-dependent operations |
 | Selena | GPU computation, shading, bindings, pass graphs | Application orchestration |
 
-`v0.30.0+` build commands:
+`v0.25.0+` build commands:
 
 ```sh
 kuda build -o studio ./cmd/studio
@@ -313,7 +313,7 @@ Rules:
 - Check Selena bindings and pass graphs together. Batch GPU work and preserve coarse `/gpu` and `/dom` boundaries.
 - Build generated assets reproducibly. Keep generated `.js`, `.wasm`, and shader binaries out of source trees unless they are explicitly distributed artifacts.
 
-Known `v0.30.0+` limits:
+Known `v0.25.0+` limits:
 
 - `[targets].enabled` currently records intent without enforcing builds.
 - Direct Vulkan display (`--direct-display`) targets Linux/amd64 window programs only.
@@ -368,7 +368,7 @@ Rules:
 
 The native runner executes each test in a fresh process, isolating package globals. It does **not** automatically isolate external files, ports, databases, or subprocesses.
 
-`v0.30.0+` test commands:
+`v0.25.0+` test commands:
 
 ```sh
 kuda test .
@@ -479,7 +479,7 @@ Use exact claim vocabulary:
 | A block returns `COUNTEREXAMPLE` | The stated property failed in the model (with witness inputs). |
 | A protocol check passes | The checked call paths satisfy the modeled protocol. |
 
-Avoid blanket claims such as "SMT proves the system correct." The `v0.30.0+` verifier supports a defined subset of unsigned and signed integer arithmetic (`u8`–`u64`, `usize`, `i8`–`i64`, `isize`), static `@requires`/`@ensures` contracts on top-level non-generic integer/`bool` functions (`COUNTEREXAMPLE` exits `1`, `UNPROVEN` exits `0`), guarded arithmetic bounds propagation (`if` guards and `!cond || expr` antecedents with compound guarded-term interning), Boolean reasoning, state machines, and modeled filesystem operations. Real storage hardware, arbitrary loops, and general concurrent execution remain outside its scope.
+Avoid blanket claims such as "SMT proves the system correct." The `v0.25.0+` verifier supports a defined subset of unsigned and signed integer arithmetic (`u8`–`u64`, `usize`, `i8`–`i64`, `isize`), static `@requires`/`@ensures` contracts on top-level non-generic integer/`bool` functions (`COUNTEREXAMPLE` exits `1`, `UNPROVEN` exits `0`), guarded arithmetic bounds propagation (`if` guards and `!cond || expr` antecedents with compound guarded-term interning), Boolean reasoning, state machines, and modeled filesystem operations. Real storage hardware, arbitrary loops, and general concurrent execution remain outside its scope.
 
 Planned roadmap items: recursive `kuda verify ./...` and broader contract coverage beyond the decidable scalar fragment.
 
@@ -533,7 +533,7 @@ See [Idiomatic Kuda §3](IDIOMATIC_KUDA.md#3-enums-match-and-named-errors) for s
 
 ## 13. Measure performance
 
-Separate correctness tests from benchmarks. In `v0.30.0+`, `kuda test` recognizes `bench` blocks and runs them once without timing them.
+Separate correctness tests from benchmarks. In `v0.25.0+`, `kuda test` recognizes `bench` blocks and runs them once without timing them.
 
 Until a dedicated `kuda bench` runner ships, put benchmarks in standalone Kuda programs under `bench/`:
 
