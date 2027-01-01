@@ -459,6 +459,205 @@ func bakeVisibility(device: browser.Value, mesh: browser.Value, options: browser
     })
 }
 
+// Render the receiving chart at twice the tile resolution. One ray
+// per covered sample sees the outer face of a matching detailed part.
+func transferShader() -> str {
+    // A shared edge can round outside both triangles. Give only the
+    // transfer rays a small barycentric margin and clamp the weights
+    // before interpolation so steep edges cannot extrapolate normals.
+    var code = kernel.source()
+    code = rewrite(code, "u < 0.0 || u > 1.0", "u < -1e-6 || u > 1.000001", 1)
+    code = rewrite(code, "v < 0.0 || (u + v) > 1.0", "v < -1e-6 || u + v > 1.000001", 1)
+    code += "\n"
+    code += "struct ReliefVertex \x7b\n"
+    code += "    @builtin(position) at:vec4f,\n"
+    code += "    @location(0) p:vec3f,\n"
+    code += "    @location(1) n:vec3f,\n"
+    code += "}\n"
+    code += "struct ReliefFace \x7b a:vec4f, b:vec4f, c:vec4f, uv:vec4f }\n"
+    code += "@group(0) @binding(7) var<storage,read> reliefFaces:array<ReliefFace>;\n"
+    code += "\n"
+    code += "@vertex fn layOut(@location(0) p:vec3f, @location(1) n:vec3f,\n"
+    code += "                  @location(2) uv:vec2f) -> ReliefVertex \x7b\n"
+    code += "    let row = uv.y*f32(scene_meta.width) - f32(scene_meta.frame);\n"
+    code += "    let pos = vec4f(2.*uv.x-1.,1.-2.*row/f32(scene_meta.height),0.,1.);\n"
+    code += "    return ReliefVertex(pos,p,n);\n"
+    code += "}\n"
+    code += "\n"
+    code += "@fragment fn transfer(v:ReliefVertex) -> @location(0) vec4f \x7b\n"
+    code += "    let dx = dpdx(v.p);\n"
+    code += "    let dy = dpdy(v.p);\n"
+    code += "    let miss = vec4f(0.,0.,1.,0.);\n"
+    code += "    if dot(v.n,v.n)<1e-12 \x7breturn miss;}\n"
+    code += "    let n = normalize(v.n);\n"
+    code += "    let hit = intersect_bvh(v.p+32.*n,-n,0.,64.,false);\n"
+    code += "    if hit.truncated \x7breturn vec4f(0.,0.,0.,1.);}\n"
+    code += "    if !hit.hit \x7breturn miss;}\n"
+    code += "    let f = reliefFaces[hit.tri_idx];\n"
+    code += "    let w = max(vec3f(0.),vec3f(1.-hit.u-hit.v,hit.u,hit.v));\n"
+    code += "    let high = w.x*f.a.xyz + w.y*f.b.xyz + w.z*f.c.xyz;\n"
+    code += "    let z = dot(n,high);\n"
+    code += "    if z<=0. \x7breturn miss;}\n"
+    code += "    // Invert surfaceGrain's two scaled UV gradients, also on sheared\n"
+    code += "    // and mirrored faces. The receiving normal can be smooth.\n"
+    code += "    let area = abs(dot(n,cross(dx,dy)));\n"
+    code += "    let span = max(length(cross(dx,n)),length(cross(dy,n)));\n"
+    code += "    if area<=1e-8*span*span \x7breturn miss;}\n"
+    code += "    let tilt = high-z*n;\n"
+    code += "    let xy = vec2f(dot(dx,tilt),dot(dy,tilt))*(span/area);\n"
+    code += "    let slope = normalize(vec3f(xy,z)).xy;\n"
+    code += "    return vec4f((128.+127.*slope)/255.,1.,1.);\n"
+    code += "}\n"
+    return code
+}
+
+func reliefVertices(src: browser.Value, origin: browser.Value, scale: f64) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let out = src.slice()
+    for i in 0..(src.length / 8) {
+        let a = i * 8
+        let length = m.hypot(src[a + 3], src[a + 4], src[a + 5])
+        check(length > 0, "Expected a nonzero relief normal")
+        for j in 0..3 {
+            out[a + j] = (src[a + j] - origin[j]) * scale
+            out[a + j + 3] = src[a + j + 3] / length
+        }
+    }
+    check(out.every(|x: f64| m.abs(x) <= 1000000000), "Relief extent is too large for this radius")
+    return out
+}
+
+// Blue marks receiver coverage and alpha marks hits. Every missed
+// ray keeps its share of the old slope, including at the chart edges.
+func resolveRelief(result: browser.Value, tile: browser.Value, stride: f64, first: f64, rows: f64) {
+    let w = result.side
+    let surface = result.surface
+    var covered = 0
+    var hits = 0
+    for y in 0..rows {
+        for x in 0..w {
+            let base = 2 * stride * y + 8 * x
+            let k = 4 * ((first + y) * w + x)
+            let a = surface[k + 2]
+            let b = surface[k + 3]
+            var u = 4 * a
+            var v = 4 * b
+            for lane in 0..4 {
+                let p = base + 4 * (lane % 2) + stride * (lane >> 1)
+                if tile[p + 2] == 0 {
+                    check(tile[p + 3] == 0, "Incomplete relief trace")
+                    continue
+                }
+                covered += 1
+                if tile[p + 3] > 0 {
+                    hits += 1
+                    u += tile[p] - a
+                    v += tile[p + 1] - b
+                }
+            }
+            surface[k + 2] = (u + 2) >> 2
+            surface[k + 3] = (v + 2) >> 2
+        }
+    }
+    result.covered += covered
+    result.hits += hits
+}
+
+func transferPass(t: browser.Value, source: browser.Value, target: browser.Value, o: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let d = t.device
+    let m = env.Math
+    let u = env.GPUBufferUsage
+    let radius = number(o.radius, 0.000000001, 1000000000)
+    let side = integer(o.side, 1, m.min(8192, m.floor(d.limits.maxTextureDimension2D / 2)))
+    let length = side * side * 4
+    let grain = o.grain ?? null
+    if grain != null {
+        check((grain.constructor == env.Uint8Array || grain.constructor == env.Uint8ClampedArray) && grain.length == length, "Expected a square grain tile")
+    }
+    for mesh in [source, target] {
+        integer(mesh.vertices.length / 8, 1, 1048576)
+        integer(mesh.indices.length / 3, 1, 524288)
+        checkMesh(mesh)
+    }
+    let scale = 32 / radius
+    let count = source.indices.length / 3
+    let vertices = reliefVertices(target.vertices, source.vertices, scale)
+    let h = newTree(0, count, 1)
+    h.vertices = reliefVertices(source.vertices, source.vertices, scale)
+    stage(h, source, 0, 0)
+    tree(h, 0, count, 0)
+    // The chart is sampled on a 2 x 2 grid. Keep the scratch tile
+    // at most 1,048,576 rays and bind the same tree for every band.
+    let rowCount = m.min(side, m.floor(262144 / side))
+    let width = side * 2
+    let height = rowCount * 2
+    let pitch = 256 * m.ceil(width * 4 / 256)
+    let header = browser.New(env.Uint32Array, 32)
+    header[11] = width
+    header[15] = height
+    header[20] = h.nodes
+    header[21] = count
+    let meta = allocate(t, header.byteLength, u.UNIFORM + u.COPY_DST, false)
+    let boxes = upload(t, h.bvh.subarray(0, h.nodes * 8), u.STORAGE)
+    let triangles = upload(t, h.tris, u.STORAGE)
+    let attributes = upload(t, h.attrs, u.STORAGE)
+    let buffer = upload(t, vertices, u.VERTEX)
+    let index = upload(t, browser.New(env.Uint32Array, target.indices), u.INDEX)
+    let read = allocate(t, pitch * height, u.COPY_DST + u.MAP_READ, false)
+    let flags = env.GPUTextureUsage
+    let tile = d.createTexture(browser.Object.{ size: [width, height], format: "rgba8unorm", usage: flags.RENDER_ATTACHMENT + flags.COPY_SRC })
+    t.buffers.push(tile)
+    // Snapshot the substrate and the draw count before yielding.
+    let indexCount = target.indices.length
+    let surface = browser.New(env.Uint8Array, length)
+    if grain != null {
+        surface.set(grain)
+    } else {
+        surface.fill(128)
+    }
+    let module = d.createShaderModule(browser.Object.{ code: transferShader() })
+    let format = browser.Object.{ arrayStride: 32, attributes: [browser.Object.{ shaderLocation: 0, offset: 0, format: "float32x3" }, browser.Object.{ shaderLocation: 1, offset: 12, format: "float32x3" }, browser.Object.{ shaderLocation: 2, offset: 24, format: "float32x2" }] }
+    let pipe = browser.Await(d.createRenderPipelineAsync(browser.Object.{ layout: "auto", vertex: browser.Object.{ module: module, entryPoint: "layOut", buffers: [format] }, fragment: browser.Object.{ module: module, entryPoint: "transfer", targets: [browser.Object.{ format: "rgba8unorm" }] } }))
+    let group = d.createBindGroup(browser.Object.{ layout: pipe.getBindGroupLayout(0), entries: [binding(0, meta), binding(1, boxes), binding(2, triangles), binding(7, attributes)] })
+    let view = tile.createView()
+    let result = browser.Object.{ side: side, surface: surface, covered: 0, hits: 0 }
+    var first = 0
+    while first < side {
+        let rows = m.min(rowCount, side - first)
+        header[18] = first * 2
+        d.queue.writeBuffer(meta, 0, header)
+        let cmd = d.createCommandEncoder()
+        let pass = cmd.beginRenderPass(browser.Object.{ colorAttachments: [browser.Object.{ view: view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 0] }] })
+        pass.setPipeline(pipe)
+        pass.setBindGroup(0, group)
+        pass.setVertexBuffer(0, buffer)
+        pass.setIndexBuffer(index, "uint32")
+        pass.drawIndexed(indexCount)
+        pass.end()
+        cmd.copyTextureToBuffer(browser.Object.{ texture: tile }, browser.Object.{ buffer: read, bytesPerRow: pitch }, [width, 2 * rows])
+        d.queue.submit([cmd.finish()])
+        browser.Await(read.mapAsync(env.GPUMapMode.READ))
+        resolveRelief(result, browser.New(env.Uint8Array, read.getMappedRange()), pitch, first, rows)
+        read.unmap()
+        first += rows
+    }
+    return result
+}
+
+// Project the detailed mesh onto a unique UV chart in the same space.
+// The returned grain tile works with both the live and traced shaders.
+@export("bakeMeshRelief")
+func bakeMeshRelief(device: browser.Value, source: browser.Value, target: browser.Value, options: browser.Value) -> browser.Value {
+    let t = browser.Object.{ device: device, buffers: [] }
+    return transferPass(t, source, target, options).finally(|| {
+        for buffer in t.buffers {
+            buffer.destroy()
+        }
+    })
+}
+
 // All arrays describe a single world-space snapshot of the raster scene.
 // choose(mesh, row, joint, model) can exclude an instance with false or
 // select its low-detail geometry with "low". The model array is borrowed.

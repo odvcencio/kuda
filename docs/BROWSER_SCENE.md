@@ -296,6 +296,25 @@ The baker projects the triangles straight onto the tile and samples four points 
 
 The result is a new linear RGBA8 array. It keeps the input grain directions and any uncovered relief. Pass `null` as the last argument to start with a flat tile without a preferred direction. The baker uses up to 64 rows of scratch space in addition to the output. Bake once and reuse the result across frames.
 
+## Transfer relief to a lighter mesh
+
+Use `std.render` to keep small cuts and rounded shoulders when you simplify a mesh. This example traces a detailed metal sleeve onto a lighter one and keeps the brush direction from a grain tile.
+
+```kuda
+let options = browser.Object.{ side: 1024, radius: 0.003, grain: brushed }
+let baked = browser.Await(render.bakeMeshRelief(device, detailed, sleeve, options))
+let finish = browser.Object.{ layer: 0, surface: baked.surface, filterRelief: true }
+config.grains = [finish]
+```
+
+Pass two meshes in the same coordinate system. Both use the [visibility mesh format](#bake-ambient-visibility-on-a-rigid-assembly) with nonzero vertex normals. Give the receiving mesh a unique UV chart in the unit square. The detailed mesh can have a different topology and needs no UV chart. The two UV slots per vertex still occupy space in the buffer.
+
+Choose `radius` in mesh units. For a model in metres, 0.003 searches 3 mm on either side of the receiver. Each sample starts one radius outside the receiving surface and travels inward along its normal. The first hit supplies an interpolated normal. A miss or a normal facing away leaves the underlying grain intact. Bake nearby parts separately if one could hide the other.
+
+The result holds a new linear RGBA8 grain tile. Red and green keep the original brush direction. Blue and alpha encode the new relief in the receiving chart. Omit `grain` to start with neutral bytes. The baker takes four samples per texel. Compare `hits` with `covered` to see how many samples inside the chart found a usable surface. Outside the chart the tile stays unchanged.
+
+Each mesh can have up to 1,048,576 vertices and 524,288 triangles. Choose a positive integer `side` up to 8192 and at most half the device’s `maxTextureDimension2D`. The baker works in bands so its scratch texture holds at most 1,048,576 samples. Only the light mesh and its grain tile are needed at draw time.
+
 ## Give windows a sense of depth
 
 Show a room behind a pane as the camera moves along a building. Set `textureSide` to 64 on the scene and give the front of the building two 64 × 64 RGBA8 maps. In this example a dark frame surrounds a warm room.
