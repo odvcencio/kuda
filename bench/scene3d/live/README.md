@@ -33,6 +33,8 @@ Results appear in the page and in `window.fieldResult`. In live mode, `window.li
 
 ### Check frame pacing
 
+At the end of a live measurement, select **Save JSON** for the raw timings, **Run again** to repeat the same settings or **Watch scene** for untimed playback. The report calls out interrupted runs. Keep the tab visible and avoid pausing or switching apps during a measurement.
+
 Start with the live sample. If the callback frequency is 60 Hz, the live loop can submit at most 60 frames per second. Compare `callbackMs` with `submitMs` and `queueWaitMs` to see whether the browser offered more frames than the scene could submit. The scheduled run measures a separate 120 Hz workload. Neither run measures physical display refresh.
 
 On fast displays, Dock 07 can separate rendering from presentation. At startup it samples nine callback intervals. If the median is at most 4.35 ms (about 230 Hz or faster), it draws into one extra 2560 × 1440 texture and copies the result to the canvas on the next callback. The captions change with the image. This uses another 14.1 MiB and can add a refresh of latency. Add `direct` to render to the canvas immediately. Repeat the run after moving between displays.
