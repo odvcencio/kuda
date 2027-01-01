@@ -1573,7 +1573,16 @@ func pageReader(item: browser.Value) -> browser.Value {
     require(env.Number.isInteger(tree.perFrame) && tree.perFrame >= 1 && tree.perFrame <= 32, "invalid geometry upload budget")
     let tolerance = setting(tree.errorPixels, 0.01, 32768)
     let g = browser.Object.{ item: item, extent: [0, 0, 0], nodes: [], boxes: [], size: tree.pages, perFrame: tree.perFrame, tolerance: tolerance, maxVertices: 0, maxIndices: 0, hostBytes: 0 }
-    return browser.Object.{ group: g, vertices: vertices, indices: indices, nodes: nodes, used: browser.New(env.Uint8Array, nodes.length), vertex: 0, corner: 0, triangles: 0, links: 0 }
+    let overview = tree.overview
+    if (overview ?? null) != null {
+        let v = overview.vertices
+        let ix = overview.indices
+        meshShape(v, ix)
+        require(ix.constructor == env.Uint32Array && v.length <= vertices.length && ix.length <= indices.length, "invalid geometry overview")
+        g.overview = browser.Object.{ vertices: v, indices: ix }
+        g.hostBytes += v.byteLength + ix.byteLength
+    }
+    return browser.Object.{ group: g, part: g.overview, vertices: vertices, indices: indices, nodes: nodes, used: browser.New(env.Uint8Array, nodes.length), vertex: 0, corner: 0, triangles: 0, links: 0 }
 }
 
 // Both creation paths use this reader. Asynchronous setup can yield
@@ -1582,8 +1591,9 @@ func readRegion(r: browser.Value) -> browser.Value {
     let env = browser.Global()
     let m = env.Math
     let g = r.group
-    let vertices = r.vertices
-    let indices = r.indices
+    let part = r.part ?? r
+    let vertices = part.vertices
+    let indices = part.indices
     let nodes = r.nodes
     let i = g.nodes.length
     if r.vertex < vertices.length {
@@ -1599,6 +1609,12 @@ func readRegion(r: browser.Value) -> browser.Value {
         let end = m.min(indices.length, r.corner + 262144)
         checkTriangles(indices.subarray(r.corner, end), vertices.length / 8)
         r.corner = end
+        return null
+    }
+    if r.part {
+        r.part = null
+        r.vertex = 0
+        r.corner = 0
         return null
     }
     if i < nodes.length {
@@ -1736,14 +1752,27 @@ func clusterBuffer(s: browser.Value, item: browser.Value, plan: browser.Value) -
     for a in 0..3 {
         extent[a] = env.Math.max(extent[a], env.Math.abs(g.boxes[last].lo[a]), env.Math.abs(g.boxes[last].hi[a]))
     }
-    g.vertexLayout = pageLayout(g, true, root.vertices.length / 8)
-    g.indexLayout = pageLayout(g, false, root.indices.length)
+    // Shadow, probe and mirror passes start at offset zero. Only the
+    // camera skips the optional overview and visits resident pages.
+    let fixed = g.overview ?? root
+    let extraV = if g.overview {
+        fixed.vertices.byteLength
+    } else {
+        0
+    }
+    let extraI = if g.overview {
+        fixed.indices.byteLength
+    } else {
+        0
+    }
+    g.vertexLayout = pageLayout(g, true, extraV / 32 + root.vertices.length / 8)
+    g.indexLayout = pageLayout(g, false, extraI / 4 + root.indices.length)
     let vb = g.vertexLayout.length * 32
     let ib = g.indexLayout.length * 4
     let limit = s.device.limits.maxBufferSize
     require(vb <= limit && ib <= limit && vb / 32 <= 2147483647 && ib / 4 <= 4294967295, "geometry page buffers exceed device limits")
     if !s.paging {
-        s.geometryPages = browser.Object.{ capacity: 0, resident: 0, uploads: 0, evictions: 0, samples: 0, bytes: 0, sourceBytes: 0, hostBytes: 0, failed: false }
+        s.geometryPages = browser.Object.{ capacity: 0, resident: 0, uploads: 0, evictions: 0, samples: 0, bytes: 0, sourceBytes: 0, hostBytes: 0, overviewBytes: 0, failed: false }
         s.paging = browser.Object.{ sets: [], report: s.geometryPages, extraIDs: 0, frame: 0, queued: [], pending: false }
     }
     let t = s.paging
@@ -1756,12 +1785,20 @@ func clusterBuffer(s: browser.Value, item: browser.Value, plan: browser.Value) -
     g.commands = browser.New(env.Uint32Array, g.size * 5)
     g.vertices = allocate(s, vb, u.VERTEX + u.COPY_DST)
     g.indices = allocate(s, ib, u.INDEX + u.COPY_DST)
+    if g.overview {
+        s.device.queue.writeBuffer(g.vertices, 0, fixed.vertices)
+        s.device.queue.writeBuffer(g.indices, 0, fixed.indices)
+        g.commands[2] = extraI / 4
+        g.commands[3] = extraV / 32
+        r.overviewBytes += extraV + extraI
+        g.overview = null
+    }
     r.capacity += g.size
     r.bytes += vb + ib
     r.sourceBytes += item.vertices.byteLength + item.indices.byteLength
     r.hostBytes += g.hostBytes
     t.sets.push(g)
-    return browser.Object.{ vertices: g.vertices, indices: g.indices, extent: extent, count: root.indices.length, format: "uint32", pages: g }
+    return browser.Object.{ vertices: g.vertices, indices: g.indices, extent: extent, count: fixed.indices.length, format: "uint32", pages: g }
 }
 
 // Record a fixed indirect command for each physical page. The primary
