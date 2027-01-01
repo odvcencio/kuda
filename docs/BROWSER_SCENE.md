@@ -254,7 +254,7 @@ Shadows, probes and planar reflections use a fixed overview so they can retain r
 
 To reduce CPU memory, set `reuseVertices: true` in the options for `scene.clusterMesh` or `scene.clusterMeshAsync` on a heightfield. The root and overview keep their vertices. Child pages refer to the original grid by sample offset. Keep that grid unchanged while the renderer uses it. As pages arrive, the renderer gathers their vertices into one reusable staging buffer. This adds CPU work on uploads. Leave the option off to store a separate vertex array on each page.
 
-Run [High Pass](../bench/scene3d/live/README.md#fly-over-high-pass) to compare a streamed two-million-triangle range with the resident mesh. The benchmark reports GPU geometry bytes, page transfers and frame times along the same three camera moves.
+[Run High Pass in the browser](https://kuda.m31labs.dev/benchmarks) to see the terrain stream in as the camera moves. Save the JSON to inspect GPU geometry bytes, page transfers and frame times. The [local preview](../bench/scene3d/live/README.md#fly-over-high-pass) lets you compare the same three shots with all two million triangles resident.
 
 With the preview running, open the [camera cut check](http://localhost:3131/?terrain&check). It counts pixels that change while loading ahead and after each cut. Compare [the same shots without prefetching](http://localhost:3131/?terrain&check&prefetch=0).
 

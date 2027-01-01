@@ -203,13 +203,15 @@ kuda run examples/selena/transport -- render studio --draft --size 160 200 --sam
 
 ## Run a WebGPU scene at 1440p
 
-Follow a courier through [Dock 07](bench/scene3d/live/README.md) or press **G** to explore the station. Run this from the Kuda source root with `kuda` on your path.
+[Open Dock 07 and High Pass in your browser](https://kuda.m31labs.dev/benchmarks). Choose **Watch scene** or time a run and save the results as JSON. Both scenes render at 2560 × 1440.
+
+To run [Dock 07](bench/scene3d/live/README.md) locally, start the preview from the Kuda source root with `kuda` on your path.
 
 ```sh
 KUDA_BIN="$(command -v kuda)" kuda run bench/scene3d/live/preview
 ```
 
-Open [localhost:3131](http://localhost:3131/) in a browser with WebGPU. Press **H** for frame statistics. Kuda generates the scene locally.
+Open [localhost:3131](http://localhost:3131/) in a browser with WebGPU. Follow the courier or press **G** to explore the station. Press **H** for frame statistics.
 
 For a two-million-triangle mountain flight, follow the [High Pass setup](bench/scene3d/live/README.md#fly-over-high-pass). It uses a compiler built from this checkout.
 
