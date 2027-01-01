@@ -239,6 +239,130 @@ func grainDirection(tensor: browser.Value, result: browser.Value, side: f64, y: 
     }
 }
 
+// Project a triangle patch onto a square tile. Float32 xyz positions use
+// tile widths along +U, +V and toward the viewer. The visible facet at
+// each 2x2 sample replaces normal.xy in BA. Keep RG and uncovered samples
+// from the optional grain map. A missing map starts with all bytes at 128.
+@export("bakeRelief")
+func bakeRelief(vertices: browser.Value, indices: browser.Value, side: f64, grain: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    require(env.Number.isInteger(side) && side >= 1 && side <= 16384, "expected a tile side from 1 to 16384")
+    require(env.ArrayBuffer.isView(vertices) && vertices.constructor == env.Float32Array && vertices.length > 0 && vertices.length % 3 == 0, "expected packed Float32 xyz vertices")
+    require(env.ArrayBuffer.isView(indices) && (indices.constructor == env.Uint16Array || indices.constructor == env.Uint32Array) && indices.length > 0 && indices.length % 3 == 0, "expected triangle index triplets")
+    let bytes = 4 * side * side
+    let base = grain ?? null
+    require(base == null || (env.ArrayBuffer.isView(base) && (base.constructor == env.Uint8Array || base.constructor == env.Uint8ClampedArray) && base.length == bytes), "expected one matching RGBA8 grain map")
+    for value in vertices {
+        require(env.Number.isFinite(value), "non-finite relief vertex")
+    }
+    for index in indices {
+        require(3 * index < vertices.length, "relief index out of bounds")
+    }
+    let result = browser.New(env.Uint8Array, bytes)
+    if base {
+        result.set(base)
+    } else {
+        result.fill(128)
+    }
+    // Revisit triangles in bands of 64 output rows. Four double-precision
+    // depths and four byte pairs per texel cost 2560 bytes per column.
+    let width = 2 * side
+    let sites = width * m.min(width, 128)
+    let depth = browser.New(env.Float64Array, sites)
+    let normals = browser.New(env.Uint8Array, 2 * sites)
+    for band in 0..m.ceil(side / 64) {
+        let start = 128 * band
+        let end = m.min(start + 128, width)
+        depth.fill(-env.Infinity)
+        reliefBand(vertices, indices, width, start, end, depth, normals)
+        for y in start / 2..end / 2 {
+            for x in 0..side {
+                let at = 4 * (side * y + x)
+                let first = (2 * y - start) * width + 2 * x
+                var u = 0
+                var v = 0
+                for s in 0..4 {
+                    let k = first + s % 2 + m.floor(s / 2) * width
+                    if depth[k] > -env.Infinity {
+                        u += normals[2 * k] - result[at + 2]
+                        v += normals[2 * k + 1] - result[at + 3]
+                    }
+                }
+                result[at + 2] += m.round(u / 4)
+                result[at + 3] += m.round(v / 4)
+            }
+        }
+    }
+    return result
+}
+
+func reliefBand(vertices: browser.Value, indices: browser.Value, width: f64, start: f64, end: f64, depth: browser.Value, normals: browser.Value) {
+    let m = browser.Global().Math
+    let step = 1 / width
+    let tolerance = 0.000000000001
+    for tri in 0..indices.length / 3 {
+        let a = 3 * indices[3 * tri]
+        let b = 3 * indices[3 * tri + 1]
+        let c = 3 * indices[3 * tri + 2]
+        let ay = vertices[a + 1]
+        let by = vertices[b + 1]
+        let cy = vertices[c + 1]
+        let top = m.max(start, m.ceil(width * m.min(ay, by, cy) - 0.5))
+        let bottom = m.min(end, m.floor(width * m.max(ay, by, cy) - 0.5) + 1)
+        if bottom <= top {
+            continue
+        }
+        let ax = vertices[a]
+        let bx = vertices[b]
+        let cx = vertices[c]
+        let left = m.max(0, m.ceil(width * m.min(ax, bx, cx) - 0.5))
+        let right = m.min(width, m.floor(width * m.max(ax, bx, cx) - 0.5) + 1)
+        if right <= left {
+            continue
+        }
+        let ex = bx - ax
+        let ey = by - ay
+        let fx = cx - ax
+        let fy = cy - ay
+        let det = ex * fy - ey * fx
+        // A relative area test skips collapsed silhouettes without deleting
+        // small, well-shaped facets. Orient both windings toward the viewer.
+        let span = m.max(m.abs(ex), m.abs(ey), m.abs(fx), m.abs(fy))
+        if m.abs(det) <= tolerance * span * span {
+            continue
+        }
+        let az = vertices[a + 2]
+        let ez = vertices[b + 2] - az
+        let fz = vertices[c + 2] - az
+        let nx = ey * fz - ez * fy
+        let ny = ez * fx - ex * fz
+        let scale = 127 * m.sign(det) / m.sqrt(nx * nx + ny * ny + det * det)
+        let u = 128 + m.round(nx * scale)
+        let v = 128 + m.round(ny * scale)
+        let inv = 1 / det
+        for y in top..bottom {
+            let dy = (y + 0.5) * step - ay
+            let line = (y - start) * width
+            for x in left..right {
+                let dx = (x + 0.5) * step - ax
+                let r = (dx * fy - dy * fx) * inv
+                let s = (dy * ex - dx * ey) * inv
+                if r >= -tolerance && s >= -tolerance && r + s <= 1 + tolerance {
+                    let z = az + r * ez + s * fz
+                    let k = line + x
+                    // First triangle in index order wins an exact depth tie.
+                    if z > depth[k] {
+                        depth[k] = z
+                        normals[2 * k] = u
+                        normals[2 * k + 1] = v
+                    }
+                }
+            }
+        }
+    }
+}
+
 // WGSL is generated at device creation. The same evaluator is used for sun
 // and finite lights. Its inputs are unit directions in a +Z tangent frame.
 // The returned factor already includes pi and the incoming cosine.

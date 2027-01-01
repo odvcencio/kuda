@@ -407,7 +407,8 @@ func grainLight(device: browser.Value) {
     c.openPBR = null
     c.materials.set([128, 128, 180, 0])
     s.frame.set([0.8, 0, 0.6, 1], 48)
-    grain.surface = browser.New(env.Uint8Array, [128, 128, 204, 128])
+    let bevel = browser.New(env.Float32Array, [0, 0, 0.75, 1, 0, 0, 1, 1, 0, 0, 1, 0.75])
+    grain.surface = openpbr.bakeRelief(bevel, browser.New(env.Uint16Array, [0, 1, 2, 0, 2, 3]), 8, null)
     let relief = []
     for flip in [0, 1] {
         for i in 0..4 {
@@ -429,6 +430,91 @@ func grainLight(device: browser.Value) {
     result.push(relief)
     s.image.destroy()
     return result
+}
+
+// Translate a straight bevel through a pixel. The encoded normal
+// measures coverage against the exact edge at each of 16 positions.
+func reliefEdge(indices: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    var centre = 0
+    var sampled = 0
+    for i in 0..16 {
+        let w = (i + 0.5) / 16
+        let h = 0.75 * w
+        let mesh = browser.New(env.Float32Array, [0, 0, 0, w, 0, h, w, 1, h, 0, 1, 0])
+        let map = openpbr.bakeRelief(mesh, indices, 1, null)
+        let coverage = (128 - map[2]) / 76
+        let pixel = if w > 0.5 {
+            1
+        } else {
+            0
+        }
+        centre += (pixel - w) * (pixel - w)
+        sampled += (coverage - w) * (coverage - w)
+    }
+    expect(centre == 340 / 256 && sampled == 84 / 256, "Unexpected bevel coverage error")
+    return [env.Math.sqrt(centre / 16), env.Math.sqrt(sampled / 16)]
+}
+
+func reliefChecks() -> browser.Value {
+    let env = browser.Global()
+    let quad = browser.New(env.Uint16Array, [0, 1, 2, 0, 2, 3])
+    let back = browser.New(env.Uint32Array, [2, 1, 0, 3, 2, 0])
+    let ramp = browser.New(env.Float32Array, [0, 0, -1, 1, 0, -0.25, 1, 1, -0.25, 0, 1, -1])
+    // The plane z = 0.75u - 1 has normal (-0.6,0,0.8). Cover a band
+    // boundary, the shared diagonal and both windings at negative depth.
+    for triangles in [quad, back] {
+        let map = openpbr.bakeRelief(ramp, triangles, 65, null)
+        expect(map.constructor == env.Uint8Array && map.length == 65 * 65 * 4, "Invalid relief result type or size")
+        for i in 0..65 * 65 {
+            let j = 4 * i
+            expect(map[j] == 128 && map[j + 1] == 128 && map[j + 2] == 52 && map[j + 3] == 128, "Incorrect relief winding or a crack in the ramp")
+        }
+    }
+    let raised = browser.New(env.Float32Array, 24)
+    raised.set(ramp)
+    raised.set([0.25, 0.25, 1, 0.75, 0.25, 1, 0.75, 0.75, 0.625, 0.25, 0.75, 0.625], 12)
+    let grain = browser.New(env.Uint8ClampedArray, 64)
+    for i in 0..16 {
+        grain.set([40 + i, 210 - i, 77, 191], 4 * i)
+    }
+    let both = browser.New(env.Uint16Array, [4, 6, 5, 4, 7, 6, 0, 1, 2, 0, 2, 3])
+    let near = openpbr.bakeRelief(raised, both, 4, grain)
+    let frame = browser.New(env.Uint16Array, [0, 1, 4, 1, 4, 5, 1, 2, 5, 2, 5, 6, 2, 3, 6, 3, 6, 7, 3, 0, 7, 0, 7, 4])
+    let hole = openpbr.bakeRelief(raised, frame, 4, grain)
+    for i in 0..16 {
+        let j = i * 4
+        expect(near[j] == 40 + i && near[j + 1] == 210 - i && grain[j + 2] == 77 && grain[j + 3] == 191, "Modified the tangent field or source map")
+        if i == 5 || i == 6 || i == 9 || i == 10 {
+            expect(near[j + 2] == 128 && near[j + 3] == 204, "Far facet overwrote the closer surface")
+            expect(hole[j + 2] == 77 && hole[j + 3] == 191, "Filled the aperture in a frame")
+        } else {
+            expect(near[j + 2] == 52 && near[j + 3] == 128, "Incorrect outer facet")
+        }
+    }
+    // The planes agree at u=0.25. The other half is closer to the ramp.
+    raised.set([0, 0, -0.625, 1, 0, -1.375, 1, 1, -1.375, 0, 1, -0.625], 12)
+    let reversed = browser.New(env.Uint16Array, [0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6])
+    let tied = openpbr.bakeRelief(raised, both, 1, null)
+    let first = openpbr.bakeRelief(raised, reversed, 1, null)
+    expect(tied[2] == 128 && first[2] == 52, "Depth ties did not preserve triangle order")
+    let d = 1 / 1048576
+    let a = 0.25 - d
+    let b = a + 4 * d
+    let tiny = browser.New(env.Float32Array, [a, a, 0, b, a, 3 * d, a, b, 0, a, a, 8])
+    let hit = openpbr.bakeRelief(tiny, browser.New(env.Uint16Array, [0, 1, 3, 1, 1, 1, 0, 1, 2]), 1, null)
+    expect(hit[2] == 109 && hit[3] == 128, "Lost a tiny facet or drew a collapsed face")
+    let nan = ramp.slice()
+    nan[2] = env.NaN
+    let invalid = [[null, quad, 4, null], [ramp, null, 4, null], [[], quad, 4, null], [nan, quad, 4, null], [ramp.slice(1), quad, 4, null], [ramp, quad.slice(1), 4, null], [ramp, browser.New(env.Uint32Array, [0, 1, 4]), 4, null], [ramp, quad, 0, null], [ramp, quad, 1.5, null], [ramp, quad, 16385, null], [ramp, quad, 1, grain], [ramp, quad, 4, true]]
+    for args in invalid {
+        let rejected = browser.Try(|unused: browser.Value| {
+            openpbr.bakeRelief(args[0], args[1], args[2], args[3])
+            return false
+        }, |error: browser.Value| true)
+        expect(rejected, "Accepted invalid relief data")
+    }
+    return browser.Object.{ bevel: [near[22], near[23]], tiny: hit[2], tie: [tied[2], first[2]], rms: reliefEdge(quad), rejected: invalid.length }
 }
 
 func surfaceDetail(device: browser.Value) {
@@ -2122,6 +2208,7 @@ func run() {
     report.slideRight = browser.Await(slideCard(device, 1))
     report.slideLeft = browser.Await(slideCard(device, -1))
     report.grainBake = grainChecks()
+    report.relief = reliefChecks()
     report.grainLight = browser.Await(grainLight(device))
     report.detail = browser.Await(surfaceDetail(device))
     report.sharedDetail = browser.Await(sharedDetail(device))
