@@ -389,6 +389,25 @@ func decalLight(device: browser.Value) {
     for i in 0..3 {
         expect(m.abs(far[a + i] - half[a + i]) <= 3, "Incorrect decal premultiplication")
     }
+    // A single red column covers a third of a 3 by 3 tile. Every
+    // column must contribute, including after an even 6 to 3 step.
+    ink.repeat = [512, 512]
+    ink.pixels = browser.New(env.Uint8Array, [255, 0, 0, 85])
+    let third = browser.Await(drawOnce(s))
+    for side in [3, 6] {
+        let tile = browser.New(env.Uint8Array, 4 * side * side)
+        for y in 0..side {
+            for x in 0..(side / 3) {
+                tile.set([255, 0, 0, 255], 4 * (y * side + x))
+            }
+        }
+        ink.pixels = tile
+        let odd = browser.Await(drawOnce(s))
+        for i in 0..3 {
+            expect(m.abs(odd[a + i] - third[a + i]) <= 3, "Missed an edge texel in an odd mip level")
+        }
+    }
+    ink.repeat = [1, 1]
     ink.strength = 0
     let off = browser.Await(drawOnce(s))
     expect(off[a] == near[b] && off[a + 2] == near[b + 2], "Disabled decal still visible")
@@ -461,6 +480,72 @@ func decalViews(device: browser.Value) {
     return [plain[512], seen[512], seen[514]]
 }
 
+// A complete 7 by 7 tile projects into one pixel. Its two encoded
+// components each have zero mean and a standard deviation of 10/127.
+// Check the resulting lobe against a flat panel of known roughness.
+func reliefFilter(device: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    let s = fixture(device)
+    let c = s.config
+    c.environment = browser.Object.{ sky: [0, 0, 0], ground: [0, 0, 0], sun: [1, 1, 1], sunRadius: 0 }
+    s.frame.set([0, 0, 1, 0.06], 48)
+    let tile = browser.New(env.Uint8Array, 4 * 49)
+    for y in 0..7 {
+        for x in 0..7 {
+            tile.set([128, 128, 113 + 5 * x, 113 + 5 * y], 4 * (7 * y + x))
+        }
+    }
+    let grain = browser.Object.{ layer: 0, surface: tile, repeat: [512, 512] }
+    c.grains = [grain]
+    let result = []
+    for layered in [false, true] {
+        if layered {
+            c.openPBR = [browser.Object.{  }]
+        }
+        c.materials.set([128, 128, 82, 255])
+        grain.filterRelief = false
+        grain.strength = 1
+        let bare = browser.Await(drawOnce(s))
+        for strength in [1, 0.5] {
+            grain.filterRelief = true
+            grain.strength = strength
+            c.materials[2] = 82
+            let actual = browser.Await(drawOnce(s))
+            grain.strength = 0
+            let target = m.pow(82 / 255, 4) + 2.4 * m.pow(strength * 10 / 127, 2)
+            c.materials[2] = m.round(255 * m.pow(target, 0.25))
+            let ref = browser.Await(drawOnce(s))
+            for x in [32, 75, 128, 180, 223] {
+                expect(m.abs(actual[4 * x] - ref[4 * x]) <= 3, "Filtered relief changed the expected highlight")
+            }
+            expect(bare[512] > actual[512] + 5, "Minification polished away the relief")
+            result.push([bare[512], actual[512], ref[512]])
+        }
+    }
+    // Positive and negative correlations have different widths on
+    // a sheared chart, even at identical component variances.
+    let v = c.meshes[0].vertices
+    v[15] = 1
+    v[23] = 2
+    c.materials[2] = 82
+    grain.strength = 1
+    for sign in [1, -1] {
+        for i in 0..49 {
+            tile[4 * i + 3] = 128 + sign * (tile[4 * i + 2] - 128)
+        }
+        let row = browser.Await(drawOnce(s))
+        result.push(row[512])
+    }
+    expect(result[5] > result[4] + 15, "Lost the sign of relief covariance")
+    c.mipmaps = false
+    let noMips = open(s)
+    expect(!noMips.relief, "Allocated spreads for a single mip")
+    scene3d.destroyScene3D(noMips)
+    s.image.destroy()
+    return result
+}
+
 func grainLight(device: browser.Value) {
     let env = browser.Global()
     let s = fixture(device)
@@ -480,7 +565,7 @@ func grainLight(device: browser.Value) {
     }
     let grain = browser.Object.{ layer: 0, surface: tile }
     let bad = [true, [1], [grain, grain]]
-    for kv in [["layer", 1], ["surface", browser.New(env.Uint8Array, 12)], ["surface", browser.New(env.Float32Array, 16)], ["surface", browser.New(env.Uint8Array, 0)], ["repeat", [0, 1]], ["repeat", [1, env.NaN]], ["strength", -1], ["surface", browser.Object.{ constructor: env.Uint8Array, byteLength: 4 }]] {
+    for kv in [["layer", 1], ["surface", browser.New(env.Uint8Array, 12)], ["surface", browser.New(env.Float32Array, 16)], ["surface", browser.New(env.Uint8Array, 0)], ["repeat", [0, 1]], ["repeat", [1, env.NaN]], ["strength", -1], ["filterRelief", 1], ["surface", browser.Object.{ constructor: env.Uint8Array, byteLength: 4 }]] {
         let item = env.Object.assign(browser.Object.{  }, grain)
         item[kv[0]] = kv[1]
         bad.push([item])
@@ -723,7 +808,7 @@ func sharedDetail(device: browser.Value) {
     let world = scene.create(browser.Object.{ device: device, canvas: canvas, textureSide: 8, shadows: false, controls: false })
     let map = browser.New(env.Uint8Array, 256)
     map.fill(128)
-    let grain = browser.Object.{ surface: openpbr.bakeGrain(grainTile(1, -1), 8, null) }
+    let grain = browser.Object.{ surface: openpbr.bakeGrain(grainTile(1, -1), 8, null), filterRelief: true }
     let decal = browser.Object.{ pixels: browser.New(env.Uint8Array, [112, 44, 6, 119]), metallic: 0.4 }
     let first = browser.Object.{ detail: browser.Object.{ surface: map, repeat: [10, 7] }, grain: grain, decal: decal }
     let other = browser.Object.{ detail: browser.Object.{ surface: map, strength: 0.42 }, grain: grain, decal: decal, openPBR: browser.Object.{ coat_weight: 0.4, coat_roughness_anisotropy: 0.7 } }
@@ -734,6 +819,8 @@ func sharedDetail(device: browser.Value) {
     expect(ready && world.config.layers == 3, "Expected two base layers and one detail layer")
     let maps = world.config.details
     let grains = world.renderer.grains
+    let filters = world.renderer.relief
+    expect(filters && filters.length == 2 && filters[0][1] == filters[1][1] && filters[0][1] == 1, "Lost or repeated a relief filter")
     let decals = world.renderer.decals
     expect(decals.length == 2 && decals[0][3] == decals[1][3] && world.config.decals[1].metallic == 0.4, "Lost or repeated a shared decal")
     expect(grains.length == 2 && grains[0][3] == grains[1][3], "Repeated a shared grain tile")
@@ -2413,6 +2500,7 @@ func run() {
     report.grainBake = grainChecks()
     report.relief = reliefChecks()
     report.grainLight = browser.Await(grainLight(device))
+    report.reliefFilter = browser.Await(reliefFilter(device))
     report.decal = browser.Await(decalLight(device))
     report.decalViews = browser.Await(decalViews(device))
     report.detail = browser.Await(surfaceDetail(device))
