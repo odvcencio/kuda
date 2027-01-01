@@ -1,7 +1,7 @@
 // std.mldsa — zero-alloc pure-Kuda FIPS 204 ML-DSA-65 digital signatures
 // (KeyGen, Sign, SignDeterministic, Verify + Internal APIs).
 // Reuses std.pqc.KeccakF1600 for FIPS 202 SHAKE128/SHAKE256.
-// Zero heap allocations, zero module globals (fiber-stack safe).
+// Zero heap allocations (fiber-stack safe); uses atomic wipe fence for secret clearing.
 // Secret-handling arithmetic, NTT/InvNTT, rounding, packing, and constant-time
 // comparison primitives are marked @constant_time and verified on amd64/arm64.
 pkg std.mldsa
@@ -86,16 +86,27 @@ func mldsa_ct_eq_bytes48(a: []u8, b: []u8) -> u64 {
     return 1 - nz
 }
 
+var wipeFence: i64
+
 func mldsa_zero_bytes(mut b: []mut u8) {
     for i in 0..b.len {
         b[i] = 0
     }
+    atomic.store_i64(&mut wipeFence, 0)
 }
 
 func mldsa_zero_i32(mut b: []mut i32) {
     for i in 0..b.len {
         b[i] = 0
     }
+    atomic.store_i64(&mut wipeFence, 0)
+}
+
+func mldsa_zero_u64(mut b: []mut u64) {
+    for i in 0..b.len {
+        b[i] = 0
+    }
+    atomic.store_i64(&mut wipeFence, 0)
 }
 
 // ── Precomputed FIPS 204 NTT (zeta = 1753, Montgomery R = 2^32 mod q) ────────
@@ -283,12 +294,14 @@ func finalize_and_squeeze(mut st: []mut u64, pos: usize, rate: usize, domain: u8
 
 func shake256_bytes(msg: []u8, mut out: []mut u8, out_len: usize) {
     var st: [25]u64
+    defer mldsa_zero_u64(st[..])
     let pos = absorb_slice(st[..], 0, 136, msg)
     finalize_and_squeeze(st[..], pos, 136, 0x1f, out, out_len)
 }
 
 func shake256_mu_internal(tr: []u8, msg: []u8, mut out64: []mut u8) {
     var st: [25]u64
+    defer mldsa_zero_u64(st[..])
     var pos = absorb_slice(st[..], 0, 136, tr[0..64])
     pos = absorb_slice(st[..], pos, 136, msg)
     finalize_and_squeeze(st[..], pos, 136, 0x1f, out64, 64)
@@ -296,6 +309,7 @@ func shake256_mu_internal(tr: []u8, msg: []u8, mut out64: []mut u8) {
 
 func shake256_mu_external(tr: []u8, ctx: []u8, msg: []u8, mut out64: []mut u8) {
     var st: [25]u64
+    defer mldsa_zero_u64(st[..])
     var pos = absorb_slice(st[..], 0, 136, tr[0..64])
     pos = absorb_byte(st[..], pos, 136, 0x00)
     pos = absorb_byte(st[..], pos, 136, ctx.len as u8)
@@ -338,6 +352,7 @@ func sample_a_poly(rho: []u8, row: u8, col: u8, mut out: []mut i32) {
 // RejBoundedPoly(rho_prime || nonce_lo || nonce_hi) for eta = 4.
 func sample_eta4_poly(rho_prime: []u8, nonce: u16, mut out: []mut i32) {
     var st: [25]u64
+    defer mldsa_zero_u64(st[..])
     var pos = absorb_slice(st[..], 0, 136, rho_prime[0..64])
     pos = absorb_byte(st[..], pos, 136, (nonce & 0xff) as u8)
     pos = absorb_byte(st[..], pos, 136, ((nonce >> 8) & 0xff) as u8)
@@ -371,10 +386,14 @@ func sample_eta4_poly(rho_prime: []u8, nonce: u16, mut out: []mut i32) {
 // ExpandMask poly for gamma1 = 2^19 (640 bytes, 20 bits per coeff).
 func expand_mask_poly(rho_pp: []u8, nonce: u16, mut out: []mut i32) {
     var st: [25]u64
+    var buf: [640]u8
+    defer {
+        mldsa_zero_u64(st[..])
+        mldsa_zero_bytes(buf[..])
+    }
     var pos = absorb_slice(st[..], 0, 136, rho_pp[0..64])
     pos = absorb_byte(st[..], pos, 136, (nonce & 0xff) as u8)
     pos = absorb_byte(st[..], pos, 136, ((nonce >> 8) & 0xff) as u8)
-    var buf: [640]u8
     finalize_and_squeeze(st[..], pos, 136, 0x1f, buf[..], 640)
     poly_unpack_z(buf[..], out)
 }
@@ -599,10 +618,20 @@ func MlDsa65KeyGenInternal(xi: []u8, mut pk_out: []mut u8, mut sk_out: []mut u8)
         return false
     }
     var st: [25]u64
+    var expanded: [128]u8
+    var s1_hat: [1280]i32
+    var tmp: [256]i32
+    var t0_poly: [256]i32
+    defer {
+        mldsa_zero_u64(st[..])
+        mldsa_zero_bytes(expanded[..])
+        mldsa_zero_i32(s1_hat[..])
+        mldsa_zero_i32(tmp[..])
+        mldsa_zero_i32(t0_poly[..])
+    }
     var pos = absorb_slice(st[..], 0, 136, xi)
     pos = absorb_byte(st[..], pos, 136, MLDSA65_K as u8)
     pos = absorb_byte(st[..], pos, 136, MLDSA65_L as u8)
-    var expanded: [128]u8
     finalize_and_squeeze(st[..], pos, 136, 0x1f, expanded[..], 128)
     let rho = expanded[0..32]
     let rho_prime = expanded[32..96]
@@ -613,8 +642,6 @@ func MlDsa65KeyGenInternal(xi: []u8, mut pk_out: []mut u8, mut sk_out: []mut u8)
         sk_out[32 + i] = key[i]
     }
     // Sample s1[0..5], pack directly into sk_out, keep NTT(s1) in s1_hat.
-    var s1_hat: [1280]i32
-    var tmp: [256]i32
     for j in 0..MLDSA65_L {
         sample_eta4_poly(rho_prime, j as u16, tmp[..])
         poly_pack_eta4(tmp[..], sk_out[128 + j * 128..128 + (j + 1) * 128])
@@ -627,7 +654,6 @@ func MlDsa65KeyGenInternal(xi: []u8, mut pk_out: []mut u8, mut sk_out: []mut u8)
     var a_poly: [256]i32
     var acc: [256]i32
     var t1_poly: [256]i32
-    var t0_poly: [256]i32
     for i in 0..MLDSA65_K {
         mldsa_zero_i32(acc[..])
         for j in 0..MLDSA65_L {
@@ -647,7 +673,6 @@ func MlDsa65KeyGenInternal(xi: []u8, mut pk_out: []mut u8, mut sk_out: []mut u8)
     }
     // tr = SHAKE256(pk, 64) stored at sk_out[64..128].
     shake256_bytes(pk_out[..], sk_out[64..128], 64)
-    mldsa_zero_bytes(expanded[..])
     return true
 }
 
@@ -671,14 +696,27 @@ func mldsa65_sign_mu(sk: []u8, mu: []u8, rnd: []u8, mut sig_out: []mut u8) -> bo
     let rho = sk[0..32]
     let key = sk[32..64]
     var st: [25]u64
-    var pos = absorb_slice(st[..], 0, 136, key)
-    pos = absorb_slice(st[..], pos, 136, rnd[0..32])
-    pos = absorb_slice(st[..], pos, 136, mu[0..64])
     var rho_pp: [64]u8
-    finalize_and_squeeze(st[..], pos, 136, 0x1f, rho_pp[..], 64)
     var s1_hat: [1280]i32
     var s2_hat: [1536]i32
     var t0_hat: [1536]i32
+    var y: [1280]i32
+    var w: [1536]i32
+    var tmp: [256]i32
+    defer {
+        mldsa_zero_u64(st[..])
+        mldsa_zero_bytes(rho_pp[..])
+        mldsa_zero_i32(s1_hat[..])
+        mldsa_zero_i32(s2_hat[..])
+        mldsa_zero_i32(t0_hat[..])
+        mldsa_zero_i32(y[..])
+        mldsa_zero_i32(w[..])
+        mldsa_zero_i32(tmp[..])
+    }
+    var pos = absorb_slice(st[..], 0, 136, key)
+    pos = absorb_slice(st[..], pos, 136, rnd[0..32])
+    pos = absorb_slice(st[..], pos, 136, mu[0..64])
+    finalize_and_squeeze(st[..], pos, 136, 0x1f, rho_pp[..], 64)
     for j in 0..MLDSA65_L {
         let base = j * 256
         poly_unpack_eta4(sk[128 + j * 128..128 + (j + 1) * 128], s1_hat[base..base + 256])
@@ -691,11 +729,8 @@ func mldsa65_sign_mu(sk: []u8, mu: []u8, rnd: []u8, mut sig_out: []mut u8) -> bo
         poly_unpack_t0(sk[1536 + i * 416..1536 + (i + 1) * 416], t0_hat[base..base + 256])
         Ntt256(t0_hat[base..base + 256])
     }
-    var y: [1280]i32
-    var w: [1536]i32
     var a_poly: [256]i32
     var c_hat: [256]i32
-    var tmp: [256]i32
     var w1_poly: [256]i32
     var w1_packed: [768]u8
     var c_tilde: [48]u8
@@ -736,6 +771,7 @@ func mldsa65_sign_mu(sk: []u8, mu: []u8, rnd: []u8, mut sig_out: []mut u8) -> bo
         var hpos = absorb_slice(hst[..], 0, 136, mu[0..64])
         hpos = absorb_slice(hst[..], hpos, 136, w1_packed[..])
         finalize_and_squeeze(hst[..], hpos, 136, 0x1f, c_tilde[..], 48)
+        mldsa_zero_u64(hst[..])
         sample_in_ball(c_tilde[..], c_hat[..])
         Ntt256(c_hat[..])
         // 4. z[j] = y[j] + c * s1[j]; check ||z||_inf < gamma1 - beta (524092).
@@ -795,10 +831,8 @@ func mldsa65_sign_mu(sk: []u8, mu: []u8, rnd: []u8, mut sig_out: []mut u8) -> bo
         for i in 0..48 {
             sig_out[i] = c_tilde[i]
         }
-        mldsa_zero_bytes(rho_pp[..])
         return true
     }
-    mldsa_zero_bytes(rho_pp[..])
     mldsa_zero_bytes(sig_out)
     return false
 }
@@ -810,10 +844,9 @@ func MlDsa65SignInternal(sk: []u8, msg: []u8, rnd: []u8, mut sig_out: []mut u8) 
         return false
     }
     var mu: [64]u8
+    defer mldsa_zero_bytes(mu[..])
     shake256_mu_internal(sk[64..128], msg, mu[..])
-    let ok = mldsa65_sign_mu(sk, mu[..], rnd, sig_out)
-    mldsa_zero_bytes(mu[..])
-    return ok
+    return mldsa65_sign_mu(sk, mu[..], rnd, sig_out)
 }
 
 // Algorithm 2 (deterministic variant): ML-DSA.Sign with rnd = 0^32 and pure domain prefix.
@@ -824,10 +857,9 @@ func MlDsa65SignDeterministic(sk: []u8, msg: []u8, ctx: []u8, mut sig_out: []mut
     }
     var rnd: [32]u8
     var mu: [64]u8
+    defer mldsa_zero_bytes(mu[..])
     shake256_mu_external(sk[64..128], ctx, msg, mu[..])
-    let ok = mldsa65_sign_mu(sk, mu[..], rnd[..], sig_out)
-    mldsa_zero_bytes(mu[..])
-    return ok
+    return mldsa65_sign_mu(sk, mu[..], rnd[..], sig_out)
 }
 
 // Algorithm 2 (hedged variant): ML-DSA.Sign using OS randomness.
@@ -837,18 +869,18 @@ func MlDsa65Sign(sk: []u8, msg: []u8, ctx: []u8, mut sig_out: []mut u8) -> bool 
         return false
     }
     var rnd: [32]u8
+    var mu: [64]u8
+    defer {
+        mldsa_zero_bytes(rnd[..])
+        mldsa_zero_bytes(mu[..])
+    }
     let got = os.random(rnd[..])
     guard got.err == 0 else {
-        mldsa_zero_bytes(rnd[..])
         mldsa_zero_bytes(sig_out)
         return false
     }
-    var mu: [64]u8
     shake256_mu_external(sk[64..128], ctx, msg, mu[..])
-    let ok = mldsa65_sign_mu(sk, mu[..], rnd[..], sig_out)
-    mldsa_zero_bytes(rnd[..])
-    mldsa_zero_bytes(mu[..])
-    return ok
+    return mldsa65_sign_mu(sk, mu[..], rnd[..], sig_out)
 }
 
 // Core verification given precomputed mu (64B), pk (1952B), sig (3309B).

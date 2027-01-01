@@ -66,13 +66,18 @@ const (
     P9_DOTL_RDWR: u32 = 2
     P9_DOTL_CREATE: u32 = 64
     P9_DOTL_CREAT: u32 = 64
+    P9_DOTL_EXCL: u32 = 128
     P9_DOTL_TRUNC: u32 = 512
     P9_DOTL_APPEND: u32 = 1024
     P9_GETATTR_BASIC: u64 = 0x7ff
+    P9_GETATTR_SIZE_BLOCKS: u64 = 0x600
     P9_S_IFDIR: u32 = 0o040000
     P9_S_IFREG: u32 = 0o100000
+    P9_S_IFLNK: u32 = 0o120000
+    P9_S_IFMT: u32 = 0o170000
     P9_DT_DIR: u8 = 4
     P9_DT_REG: u8 = 8
+    P9_EXPORT_LIST_MAX: usize = 67108864
     // POSIX errno values carried in Rlerror.
     P9_ENOENT: u32 = 2
     P9_EIO: u32 = 5
@@ -2102,10 +2107,41 @@ func exportErrno(e: i32) -> u32 {
     return e as u32
 }
 
-func exportIsSymlink(path: str) -> bool uses /fs:ro {
+func exportCheckNotSymlink(path: str) -> u32 uses /fs:ro {
     var probe: [16]u8
     let r = fs.readlink(path, probe[..])
-    return r.err == 0
+    if r.err == 0 {
+        return P9_ELOOP
+    }
+    // Linux/Darwin readlink(2) returns EINVAL (22) for a non-symlink and
+    // ENOENT (2) when the path does not yet exist. All other errors fail closed.
+    if r.err == 22 || r.err == 2 {
+        return 0u32
+    }
+    return exportErrno(r.err)
+}
+
+func exportCheckRootSymlinks(root: []u8) -> u32 uses /fs:ro {
+    var i: usize = 0
+    if root.len > 0 && root[0] == BYTE_SLASH {
+        i = 1
+    }
+    while i < root.len {
+        while i < root.len && root[i] == BYTE_SLASH {
+            i += 1
+        }
+        if i >= root.len {
+            break
+        }
+        while i < root.len && root[i] != BYTE_SLASH {
+            i += 1
+        }
+        let err = exportCheckNotSymlink(root[0..i].as_str())
+        if err != 0u32 {
+            return err
+        }
+    }
+    return 0u32
 }
 
 func exportRejectSymlinks(root_dir: str, rel: []u8) -> u32 uses /fs:ro {
@@ -2115,8 +2151,9 @@ func exportRejectSymlinks(root_dir: str, rel: []u8) -> u32 uses /fs:ro {
         return P9_EINVAL
     }
     var pos = rlen.val
-    if exportIsSymlink(buf[0..pos].as_str()) {
-        return P9_ELOOP
+    let rerr = exportCheckRootSymlinks(buf[0..pos])
+    if rerr != 0u32 {
+        return rerr
     }
     if rel.len == 0 {
         return 0u32
@@ -2145,13 +2182,87 @@ func exportRejectSymlinks(root_dir: str, rel: []u8) -> u32 uses /fs:ro {
                 buf[pos + j] = seg[j]
             }
             pos += seg.len
-            if exportIsSymlink(buf[0..pos].as_str()) {
-                return P9_ELOOP
+            let serr = exportCheckNotSymlink(buf[0..pos].as_str())
+            if serr != 0u32 {
+                return serr
             }
             seg_start = i + 1
         }
     }
     return 0u32
+}
+
+func exportFillTreaddir(root_dir: str, dir_rel: []u8, raw_list: []u8, offset: u64, max_data: usize, mut resp: []mut u8, tag: u16) -> !usize uses /fs:ro {
+    var out_buf: [P9_EXPORT_IO_BUF]u8
+    var limit = max_data
+    if limit > P9_EXPORT_IO_BUF {
+        limit = P9_EXPORT_IO_BUF
+    }
+    var out_pos: usize
+    var it: sfs.DirIter
+    sfs.DirStart(&mut it, raw_list)
+    var idx: u64
+    var child_rel: [P9_FID_PATH_MAX]u8
+    var child_host: [P9_EXPORT_MAX_PATH]u8
+    while true {
+        let next = sfs.DirNext(&mut it)
+        guard next != none else {
+            break
+        }
+        let ent = next ?? sfs.DirEntry.{ name: b"", kind: sfs.EntryKind.Unknown }
+        if ent.kind == sfs.EntryKind.Symlink {
+            continue
+        }
+        let cr = exportJoinRel(dir_rel, ent.name, child_rel)
+        if cr.err != 0 {
+            idx += 1u64
+            continue
+        }
+        var is_dir = ent.kind == sfs.EntryKind.Dir
+        var dt: u8 = P9_DT_REG
+        if is_dir {
+            dt = P9_DT_DIR
+        }
+        if ent.kind == sfs.EntryKind.Unknown || ent.kind == sfs.EntryKind.Other {
+            let chp = exportHostPath(root_dir, child_rel[0..cr.val], child_host)
+            if chp.err != 0 {
+                return EncodeRlerror(resp, tag, P9_EINVAL)?
+            }
+            let cpath = child_host[0..chp.val].as_str()
+            let serr = exportCheckNotSymlink(cpath)
+            if serr == P9_ELOOP {
+                continue
+            }
+            if serr != 0u32 {
+                return EncodeRlerror(resp, tag, serr)?
+            }
+            let mres = fs.mode(cpath)
+            if mres.err != 0 {
+                return EncodeRlerror(resp, tag, exportErrno(mres.err))?
+            }
+            let ftype = (mres.val & (P9_S_IFMT as usize))
+            if ftype == (P9_S_IFLNK as usize) {
+                continue
+            }
+            is_dir = ftype == (P9_S_IFDIR as usize)
+            dt = (ftype >> 12) as u8
+        }
+        if idx < offset {
+            idx += 1u64
+            continue
+        }
+        let qid = exportQidHash(child_rel[0..cr.val], is_dir)
+        let next_pos = AppendDirent(out_buf[0..limit], out_pos, qid, idx + 1u64, dt, ent.name)
+        if next_pos.err != 0 {
+            if out_pos == 0 {
+                return EncodeRlerror(resp, tag, P9_EINVAL)?
+            }
+            break
+        }
+        out_pos = next_pos.val
+        idx += 1u64
+    }
+    return EncodeRreaddir(resp, tag, out_buf[0..out_pos])?
 }
 
 // ExportDirHandleFrame processes one 9P2000.L request frame against host directory
@@ -2165,12 +2276,12 @@ func ExportDirHandleFrame(root_dir: str, read_only: bool, st: &mut ExportDirStat
         if ver.err != 0 {
             return EncodeRlerror(resp, tag, P9_EINVAL)?
         }
+        if ver.val.msize < 256u32 {
+            return EncodeRlerror(resp, tag, P9_EINVAL)?
+        }
         var m = ver.val.msize
         if m > P9_DEFAULT_MSIZE {
             m = P9_DEFAULT_MSIZE
-        }
-        if m < 256u32 {
-            m = 256u32
         }
         st.Msize = m
         FidInit(&mut st.Fids)
@@ -2186,8 +2297,9 @@ func ExportDirHandleFrame(root_dir: str, read_only: bool, st: &mut ExportDirStat
         if rlen.err != 0 {
             return EncodeRlerror(resp, tag, P9_EINVAL)?
         }
-        if exportIsSymlink(root_buf[0..rlen.val].as_str()) {
-            return EncodeRlerror(resp, tag, P9_ELOOP)?
+        let slerr = exportRejectSymlinks(root_dir, b"")
+        if slerr != 0u32 {
+            return EncodeRlerror(resp, tag, slerr)?
         }
         let mres = fs.mode(root_buf[0..rlen.val].as_str())
         if mres.err != 0 {
@@ -2279,6 +2391,7 @@ func ExportDirHandleFrame(root_dir: str, read_only: bool, st: &mut ExportDirStat
             if w.val.newfid == w.val.fid {
                 st.Fids.Slots[src_slot].Qid = last_qid
                 st.Fids.Slots[src_slot].Kind = walk_kind
+                st.Fids.Slots[src_slot].NodeId = last_qid.path
                 st.Fids.Slots[src_slot].PathLen = cur_len
                 for j in 0..cur_len {
                     st.Fids.Slots[src_slot].Path[j] = cur_rel[j]
@@ -2320,6 +2433,20 @@ func ExportDirHandleFrame(root_dir: str, read_only: bool, st: &mut ExportDirStat
         }
         let hpath = host_buf[0..hp.val].as_str()
         if !is_dir && !read_only && (lo.val.flags & P9_DOTL_TRUNC) != 0u32 {
+            let mres = fs.mode(hpath)
+            if mres.err != 0 {
+                return EncodeRlerror(resp, tag, exportErrno(mres.err))?
+            }
+            let ftype = mres.val & (P9_S_IFMT as usize)
+            if ftype == (P9_S_IFLNK as usize) {
+                return EncodeRlerror(resp, tag, P9_ELOOP)?
+            }
+            if ftype == (P9_S_IFDIR as usize) {
+                return EncodeRlerror(resp, tag, P9_EISDIR)?
+            }
+            if ftype != (P9_S_IFREG as usize) {
+                return EncodeRlerror(resp, tag, P9_EINVAL)?
+            }
             let fd = fs.open_rw(hpath)
             if fd.err != 0 {
                 return EncodeRlerror(resp, tag, exportErrno(fd.err))?
@@ -2369,17 +2496,51 @@ func ExportDirHandleFrame(root_dir: str, read_only: bool, st: &mut ExportDirStat
             return EncodeRlerror(resp, tag, slerr)?
         }
         let hpath = host_buf[0..hp.val].as_str()
-        let fd = fs.open_rw(hpath)
-        if fd.err != 0 {
-            return EncodeRlerror(resp, tag, exportErrno(fd.err))?
-        }
-        let tr = fs.truncate(fd.val, 0u64)
-        fs.close(fd.val)
-        if tr.err != 0 {
-            return EncodeRlerror(resp, tag, exportErrno(tr.err))?
-        }
-        if (lc.val.mode & 0o777u32) != 0u32 {
-            let _ch = fs.chmod(hpath, (lc.val.mode & 0o777u32) as usize)
+        let is_excl = (lc.val.flags & P9_DOTL_EXCL) != 0u32
+        let want_trunc = (lc.val.flags & P9_DOTL_TRUNC) != 0u32
+        let new_fd = fs.open_new(hpath)
+        if new_fd.err == 0 {
+            fs.close(new_fd.val)
+            let ch = fs.chmod(hpath, (lc.val.mode & 0o777u32) as usize)
+            if ch.err != 0 {
+                fs.unlink(hpath)
+                return EncodeRlerror(resp, tag, exportErrno(ch.err))?
+            }
+        } else if new_fd.err == (P9_EEXIST as i32) {
+            if is_excl {
+                return EncodeRlerror(resp, tag, P9_EEXIST)?
+            }
+            let rerr = exportRejectSymlinks(root_dir, next_rel[0..nr.val])
+            if rerr != 0u32 {
+                return EncodeRlerror(resp, tag, rerr)?
+            }
+            let mres = fs.mode(hpath)
+            if mres.err != 0 {
+                return EncodeRlerror(resp, tag, exportErrno(mres.err))?
+            }
+            let ftype = mres.val & (P9_S_IFMT as usize)
+            if ftype == (P9_S_IFLNK as usize) {
+                return EncodeRlerror(resp, tag, P9_ELOOP)?
+            }
+            if ftype == (P9_S_IFDIR as usize) {
+                return EncodeRlerror(resp, tag, P9_EISDIR)?
+            }
+            if ftype != (P9_S_IFREG as usize) {
+                return EncodeRlerror(resp, tag, P9_EINVAL)?
+            }
+            if want_trunc {
+                let fd = fs.open_rw(hpath)
+                if fd.err != 0 {
+                    return EncodeRlerror(resp, tag, exportErrno(fd.err))?
+                }
+                let tr = fs.truncate(fd.val, 0u64)
+                fs.close(fd.val)
+                if tr.err != 0 {
+                    return EncodeRlerror(resp, tag, exportErrno(tr.err))?
+                }
+            }
+        } else {
+            return EncodeRlerror(resp, tag, exportErrno(new_fd.err))?
         }
         let qid = exportQidHash(next_rel[0..nr.val], false)
         st.Fids.Slots[slot].Qid = qid
@@ -2435,8 +2596,10 @@ func ExportDirHandleFrame(root_dir: str, read_only: bool, st: &mut ExportDirStat
         if mr.err != 0 {
             return EncodeRlerror(resp, tag, exportErrno(mr.err))?
         }
-        if (mk.val.mode & 0o777u32) != 0u32 {
-            let _ch = fs.chmod(hpath, (mk.val.mode & 0o777u32) as usize)
+        let ch = fs.chmod(hpath, (mk.val.mode & 0o777u32) as usize)
+        if ch.err != 0 {
+            let _rm = fs.rmdir(hpath)
+            return EncodeRlerror(resp, tag, exportErrno(ch.err))?
         }
         let qid = exportQidHash(next_rel[0..nr.val], true)
         return EncodeRmkdir(resp, tag, qid)?
@@ -2464,14 +2627,24 @@ func ExportDirHandleFrame(root_dir: str, read_only: bool, st: &mut ExportDirStat
         if mres.err != 0 {
             return EncodeRlerror(resp, tag, exportErrno(mres.err))?
         }
-        let is_dir = (mres.val & 0o170000) == 0o040000
+        let ftype = mres.val & (P9_S_IFMT as usize)
+        if ftype == (P9_S_IFLNK as usize) {
+            return EncodeRlerror(resp, tag, P9_ELOOP)?
+        }
+        let is_dir = ftype == (P9_S_IFDIR as usize)
+        let is_reg = ftype == (P9_S_IFREG as usize)
         var size: u64
-        if !is_dir {
+        var valid: u64 = P9_GETATTR_BASIC
+        if is_reg {
             let fd = fs.open_ro(hpath)
-            if fd.err == 0 {
+            if fd.err != 0 {
+                valid &= (~P9_GETATTR_SIZE_BLOCKS)
+            } else {
                 let sz = fs.fsize(fd.val)
                 fs.close(fd.val)
-                if sz.err == 0 {
+                if sz.err != 0 {
+                    valid &= (~P9_GETATTR_SIZE_BLOCKS)
+                } else {
                     size = sz.val
                 }
             }
@@ -2480,7 +2653,13 @@ func ExportDirHandleFrame(root_dir: str, read_only: bool, st: &mut ExportDirStat
         if is_dir {
             nlink = 2u64
         }
-        let attr = Attr.{ valid: P9_GETATTR_BASIC, qid: st.Fids.Slots[slot].Qid, mode: mres.val as u32, nlink: nlink, size: size, blksize: 4096u64, blocks: (size + 511u64) / 512u64 }
+        var qid = st.Fids.Slots[slot].Qid
+        qid.qtype = if is_dir {
+            P9_QTDIR
+        } else {
+            P9_QTFILE
+        }
+        let attr = Attr.{ valid: valid, qid: qid, mode: mres.val as u32, nlink: nlink, size: size, blksize: 4096u64, blocks: (size + 511u64) / 512u64 }
         return EncodeRgetattr(resp, tag, &attr)?
     }
     if hdr.msg_type == P9_TSTATFS {
@@ -2515,12 +2694,30 @@ func ExportDirHandleFrame(root_dir: str, read_only: bool, st: &mut ExportDirStat
         if slerr != 0u32 {
             return EncodeRlerror(resp, tag, slerr)?
         }
-        let fd = fs.open_ro(host_buf[0..hp.val].as_str())
+        let hpath = host_buf[0..hp.val].as_str()
+        let mres = fs.mode(hpath)
+        if mres.err != 0 {
+            return EncodeRlerror(resp, tag, exportErrno(mres.err))?
+        }
+        let ftype = mres.val & (P9_S_IFMT as usize)
+        if ftype == (P9_S_IFLNK as usize) {
+            return EncodeRlerror(resp, tag, P9_ELOOP)?
+        }
+        if ftype == (P9_S_IFDIR as usize) {
+            return EncodeRlerror(resp, tag, P9_EISDIR)?
+        }
+        if ftype != (P9_S_IFREG as usize) {
+            return EncodeRlerror(resp, tag, P9_EINVAL)?
+        }
+        let fd = fs.open_ro(hpath)
         if fd.err != 0 {
             return EncodeRlerror(resp, tag, exportErrno(fd.err))?
         }
         defer fs.close(fd.val)
         var max_data = P9_EXPORT_IO_BUF
+        if st.Msize > 11u32 && ((st.Msize - 11u32) as usize) < max_data {
+            max_data = (st.Msize - 11u32) as usize
+        }
         if resp.len > 11 && resp.len - 11 < max_data {
             max_data = resp.len - 11
         }
@@ -2559,12 +2756,39 @@ func ExportDirHandleFrame(root_dir: str, read_only: bool, st: &mut ExportDirStat
         if slerr != 0u32 {
             return EncodeRlerror(resp, tag, slerr)?
         }
-        let fd = fs.open_rw(host_buf[0..hp.val].as_str())
+        let hpath = host_buf[0..hp.val].as_str()
+        let mres = fs.mode(hpath)
+        if mres.err != 0 {
+            return EncodeRlerror(resp, tag, exportErrno(mres.err))?
+        }
+        let ftype = mres.val & (P9_S_IFMT as usize)
+        if ftype == (P9_S_IFLNK as usize) {
+            return EncodeRlerror(resp, tag, P9_ELOOP)?
+        }
+        if ftype == (P9_S_IFDIR as usize) {
+            return EncodeRlerror(resp, tag, P9_EISDIR)?
+        }
+        if ftype != (P9_S_IFREG as usize) {
+            return EncodeRlerror(resp, tag, P9_EINVAL)?
+        }
+        let data = WriteData(req, &wr.val)
+        if (st.Fids.Slots[slot].Mode & P9_DOTL_APPEND) != 0u32 {
+            let afd = fs.open_append(hpath)
+            if afd.err != 0 {
+                return EncodeRlerror(resp, tag, exportErrno(afd.err))?
+            }
+            defer fs.close(afd.val)
+            let wrote = fs.append(afd.val, data)
+            if wrote.err != 0 {
+                return EncodeRlerror(resp, tag, exportErrno(wrote.err))?
+            }
+            return EncodeRwrite(resp, tag, wrote.val as u32)?
+        }
+        let fd = fs.open_rw(hpath)
         if fd.err != 0 {
             return EncodeRlerror(resp, tag, exportErrno(fd.err))?
         }
         defer fs.close(fd.val)
-        let data = WriteData(req, &wr.val)
         let wrote = fs.pwrite(fd.val, wr.val.offset, data)
         if wrote.err != 0 {
             return EncodeRlerror(resp, tag, exportErrno(wrote.err))?
@@ -2592,63 +2816,47 @@ func ExportDirHandleFrame(root_dir: str, read_only: bool, st: &mut ExportDirStat
         if slerr != 0u32 {
             return EncodeRlerror(resp, tag, slerr)?
         }
-        var raw_list: [P9_EXPORT_LIST_BUF]u8
-        let nraw = fs.list(host_buf[0..hp.val].as_str(), raw_list)
-        if nraw.err != 0 {
-            return EncodeRlerror(resp, tag, exportErrno(nraw.err))?
-        }
+        let hpath = host_buf[0..hp.val].as_str()
         var max_data = P9_EXPORT_IO_BUF
+        if st.Msize > 11u32 && ((st.Msize - 11u32) as usize) < max_data {
+            max_data = (st.Msize - 11u32) as usize
+        }
         if resp.len > 11 && resp.len - 11 < max_data {
             max_data = resp.len - 11
         }
         if (rd.val.count as usize) < max_data {
             max_data = rd.val.count as usize
         }
-        var out_buf: [P9_EXPORT_IO_BUF]u8
-        var out_pos: usize
-        var it: sfs.DirIter
-        sfs.DirStart(&mut it, raw_list[0..nraw.val])
-        var idx: u64
-        var child_rel: [P9_FID_PATH_MAX]u8
-        while true {
-            let next = sfs.DirNext(&mut it)
-            guard next != none else {
-                break
-            }
-            let ent = next ?? sfs.DirEntry.{ name: b"", kind: sfs.EntryKind.Unknown }
-            if ent.kind == sfs.EntryKind.Symlink {
-                continue
-            }
-            let cr = exportJoinRel(FidPath(&st.Fids, slot), ent.name, child_rel)
-            if cr.err != 0 {
-                idx += 1u64
-                continue
-            }
-            if ent.kind == sfs.EntryKind.Unknown {
-                var child_host: [P9_EXPORT_MAX_PATH]u8
-                let chp = exportHostPath(root_dir, child_rel[0..cr.val], child_host)
-                if chp.err != 0 || exportIsSymlink(child_host[0..chp.val].as_str()) {
-                    continue
-                }
-            }
-            if idx < rd.val.offset {
-                idx += 1u64
-                continue
-            }
-            let is_dir = ent.kind == sfs.EntryKind.Dir
-            let qid = exportQidHash(child_rel[0..cr.val], is_dir)
-            var dt: u8 = P9_DT_REG
-            if is_dir {
-                dt = P9_DT_DIR
-            }
-            let next_pos = AppendDirent(out_buf[0..max_data], out_pos, qid, idx + 1u64, dt, ent.name)
-            if next_pos.err != 0 {
-                break
-            }
-            out_pos = next_pos.val
-            idx += 1u64
+        var raw_list: [P9_EXPORT_LIST_BUF]u8
+        let nraw = fs.list(hpath, raw_list)
+        if nraw.err == 0 {
+            return exportFillTreaddir(root_dir, FidPath(&st.Fids, slot), raw_list[0..nraw.val], rd.val.offset, max_data, resp, tag)?
         }
-        return EncodeRreaddir(resp, tag, out_buf[0..out_pos])?
+        if nraw.err != P9_ERR_NOSPC && nraw.err != (P9_EINVAL as i32) {
+            return EncodeRlerror(resp, tag, exportErrno(nraw.err))?
+        }
+        var list_cap: usize = 65536
+        while list_cap <= P9_EXPORT_LIST_MAX {
+            let mapped = mem.map_rw(list_cap)
+            if mapped.err != 0 {
+                return EncodeRlerror(resp, tag, exportErrno(mapped.err))?
+            }
+            let nbig = fs.list(hpath, mapped.val)
+            if nbig.err == 0 {
+                let res = exportFillTreaddir(root_dir, FidPath(&st.Fids, slot), mapped.val[0..nbig.val], rd.val.offset, max_data, resp, tag)
+                mem.unmap(mapped.val)
+                return res?
+            }
+            mem.unmap(mapped.val)
+            if nbig.err != P9_ERR_NOSPC && nbig.err != (P9_EINVAL as i32) {
+                return EncodeRlerror(resp, tag, exportErrno(nbig.err))?
+            }
+            if list_cap == P9_EXPORT_LIST_MAX {
+                break
+            }
+            list_cap *= 2
+        }
+        return EncodeRlerror(resp, tag, P9_ERR_NOSPC as u32)?
     }
     if hdr.msg_type == P9_TUNLINKAT {
         let ul = DecodeTunlinkat(req)
@@ -2703,7 +2911,10 @@ func ExportDirHandleFrame(root_dir: str, read_only: bool, st: &mut ExportDirStat
         return EncodeRclunk(resp, tag)?
     }
     if hdr.msg_type == P9_TFLUSH {
-        let _oldtag = DecodeTflush(req)
+        let oldtag = DecodeTflush(req)
+        if oldtag.err != 0 {
+            return EncodeRlerror(resp, tag, P9_EINVAL)?
+        }
         return EncodeRflush(resp, tag)?
     }
     return EncodeRlerror(resp, tag, P9_ENOSYS)?

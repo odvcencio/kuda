@@ -669,6 +669,9 @@ func IvMid(a: Interval64) -> f64 {
     guard !IvIsEmpty(a) else {
         return ivNan64()
     }
+    if a.lo == a.hi {
+        return a.lo
+    }
     let loFin = ivIsFinite64(a.lo)
     let hiFin = ivIsFinite64(a.hi)
     if !loFin && !hiFin {
@@ -680,11 +683,17 @@ func IvMid(a: Interval64) -> f64 {
     if !hiFin {
         return math.f64_from_bits(ivF64MaxBits)
     }
+    if ivAbs64(a.lo) <= ivF64HalfMax && ivAbs64(a.hi) <= ivF64HalfMax {
+        return (a.lo + a.hi) * 0.5
+    }
     return a.lo * 0.5 + a.hi * 0.5
 }
 
 func IvRad(a: Interval64) -> f64 {
     guard !IvIsEmpty(a) else {
+        return 0.0
+    }
+    if a.lo == a.hi {
         return 0.0
     }
     let m = IvMid(a)
@@ -1272,6 +1281,77 @@ func TapeDot(t: &mut GradTape64, a: []usize, b: []usize) -> usize {
     return acc
 }
 
+struct ivFrexp64 {
+    frac: f64,
+    exp: i64,
+}
+
+func ivDecompose64(x: f64) -> ivFrexp64 {
+    let bits = math.f64_bits(x)
+    let sign = bits & 0x8000000000000000u64
+    let mag = bits & 0x7fffffffffffffffu64
+    if mag == 0u64 {
+        return ivFrexp64.{ frac: x, exp: 0 }
+    }
+    var expBits = ((mag >> 52u64) & 0x7ffu64) as i64
+    if expBits == 0x7ff {
+        return ivFrexp64.{ frac: x, exp: 0 }
+    }
+    var scaled = x
+    var adj: i64
+    if expBits == 0 {
+        // Subnormal: multiply by 2^54 to normalize cleanly.
+        scaled = x * 18014398509481984.0
+        adj = -54
+        expBits = (((math.f64_bits(scaled) & 0x7fffffffffffffffu64) >> 52u64) & 0x7ffu64) as i64
+    }
+    let sbits = math.f64_bits(scaled)
+    let normBits = sign | (0x3feu64 << 52u64) | (sbits & 0x000fffffffffffffu64)
+    return ivFrexp64.{ frac: math.f64_from_bits(normBits), exp: expBits - 1022 + adj }
+}
+
+func ivLdexp64(x: f64, exp: i64) -> f64 {
+    if x == 0.0 || !ivIsFinite64(x) || exp == 0 {
+        return x
+    }
+    var v = x
+    var e = exp
+    let two512 = math.f64_from_bits(0x5ff0000000000000u64)
+    let twoNeg512 = math.f64_from_bits(0x1ff0000000000000u64)
+    while e > 512 {
+        v *= two512
+        e -= 512
+        if !ivIsFinite64(v) {
+            return v
+        }
+    }
+    while e < -512 {
+        v *= twoNeg512
+        e += 512
+        if v == 0.0 {
+            return v
+        }
+    }
+    // Now -512 <= e <= 512, so (e + 1023) is strictly in [511, 1535] (normal power of two).
+    let scale = math.f64_from_bits(((e + 1023) as u64) << 52u64)
+    return v * scale
+}
+
+func ivDivDenGrad(g: f64, num: f64, d: f64) -> f64 {
+    if num == 0.0 && ivIsFinite64(g) && ivIsFinite64(d) && d != 0.0 {
+        return 0.0
+    }
+    if !ivIsFinite64(g) || !ivIsFinite64(num) || !ivIsFinite64(d) || d == 0.0 || num == 0.0 {
+        return (g / d) * (num / d)
+    }
+    let fg = ivDecompose64(g)
+    let fn_ = ivDecompose64(num)
+    let fd = ivDecompose64(d)
+    let mant = (fg.frac * fn_.frac) / (fd.frac * fd.frac)
+    let exp = fg.exp + fn_.exp - 2 * fd.exp
+    return ivLdexp64(mant, exp)
+}
+
 func TapeBackward(t: &mut GradTape64, loss: usize) {
     let n = t.len
     for k in 0..n {
@@ -1306,7 +1386,7 @@ func TapeBackward(t: &mut GradTape64, loss: usize) {
             tapeOpDiv => {
                 let d = t.val[r]
                 t.grad[l] += g / d
-                t.grad[r] -= g * t.val[l] / (d * d)
+                t.grad[r] -= ivDivDenGrad(g, t.val[l], d)
             },
             tapeOpNeg => {
                 t.grad[l] -= g
