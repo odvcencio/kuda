@@ -682,7 +682,7 @@ browser.Await(render.capture(world, photo))
 
 Import `std.camera` as `camera`. Use your scene's aspect ratio. The tracer calls `cameraAt` synchronously in time order before the first ray. Each sample gets the midpoint of an equal part of the shutter interval from 0 to 1. Return an applied perspective camera. The tracer copies its pose, so you can reuse one rig. Keep the lens shift equal to the main camera’s. Set `aperture` or `focus` on the capture to override that property for all samples.
 
-The scene, lights and acceleration structure stay fixed. For moving objects, use [a scene exposure](#photograph-a-moving-subject). The progressive preview starts near the middle of the camera path.
+The progressive preview starts near the middle of the camera path. For a tracking shot, combine the camera path with the joint poses below.
 
 The `blades` and `squeeze` options use the same ranges as the live film. Choose zero or 3 to 16 blades and a horizontal scale from 0.2 to 4. The polygon fits inside the circular pupil before scaling. Its top edge starts horizontal. Set `bladeRotation` in radians counterclockwise before the horizontal scale. The tracer averages the light over the pupil, so changing the shape keeps a uniform background at the same brightness.
 
@@ -694,6 +694,27 @@ browser.Await(render.capture(world, portrait))
 ```
 
 The default `denoiser: "range"` compares colors alone. Both accept `denoise` from 0 to 1, with 0.05 by default. Set it to 0 for an unfiltered exposure. The guided filter needs eight additional GPU bytes per pixel. One-sample captures use the range filter. A guide records one lens sample, so thin silhouettes and reflections can still blur. Use more samples or reduce `denoise` to retain more detail.
+
+### Photograph moving parts
+
+Use `jointSamples` when a wheel, shutter or arm moves during an exposure. Draw the middle pose first. Pass the open and closed poses in the same joint order and units you use for `renderScene3D`.
+
+```kd
+let open = poses.slice()
+let close = poses.slice()
+open[28] -= 0.04
+close[28] += 0.04
+let photo = browser.Object.{ samples: 32, jointSamples: [open, close], sampling: "sobol" }
+let trace = browser.Await(render.capture(world, photo))
+```
+
+Here joint 1 moves eight centimetres along X in a metre-scale scene. Supply two to sixteen equally spaced `Float32Array` poses. The renderer copies them before it reads back the scene. The camera and moving surfaces use the same shutter times. Geometry, shadows and reflections all see the sampled pose.
+
+For a subset of the rig, set `shutterJoints` to the joint indices in the order you packed them. Each key then needs only 16 floats per listed joint. For the example above, use `shutterJoints: [1]` with `jointSamples: [open.slice(16, 32), close.slice(16, 32)]`. Joints outside that list keep their drawn transforms, even when a GPU pass supplied them.
+
+The tracer interpolates transformed vertices and normals between keys. Add intermediate poses for a curved path or a fast turn. With a single sample, the exposure uses the midpoint. The renderer makes one acceleration structure covering all the poses. `trace.movingTriangles` counts the faces updated per sample and is absent when all the selected joints stay still.
+
+Each moving vertex costs 32 bytes per key in the motion buffer. Use fewer keys or a smaller mesh if this buffer exceeds the GPU limit. Selection still uses the drawn pose. Keep all the geometry that can enter the frame during the exposure. Lights, vertex streams, UVs and material choices stay fixed. Use [a scene exposure](#photograph-a-moving-subject) when you need to change those too.
 
 ### Capture above the live resolution
 

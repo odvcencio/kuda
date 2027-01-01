@@ -3546,6 +3546,96 @@ func fineParts(device: browser.Value) {
     return browser.Object.{ emitter: measured, shadow: shadows, rejected: bad.length }
 }
 
+// One stationary light next to a moving shutter strip. Use the same
+// geometry with and without maps, and move the camera with the strip.
+func shutterMotion(device: browser.Value) {
+    let env = browser.Global()
+    let s = fixture(device)
+    s.config.environment = browser.Object.{  }
+    s.config.meshes = [panel(1.625, -2, 0.03125, 0), panel(0, -2, 0.03125, 1)]
+    for strip in s.config.meshes {
+        strip.surface[3] = 2
+    }
+    let r = open(s)
+    let c = browser.Object.{ matrix: s.frame, eye: [0, 0, 0], distance: 2, lens: 35, stop: 8 }
+    let world = browser.Object.{ renderer: r, camera: c, config: s.config }
+    scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+    let left = s.poses.slice()
+    let right = s.poses.slice()
+    left[28] = -0.78125
+    right[28] = 0.78125
+    let o = browser.Object.{ jointSamples: [left, right], rowsPerBuffer: 41, samples: 5, lights: [], aperture: 0, bounces: 0, sky: [0, 0, 0], bloom: 0, vignette: 0, grain: 0, denoise: 0 }
+    let bars = []
+    for mapped in [true, false] {
+        o.textured = mapped
+        let info = browser.Await(render.capture(world, o))
+        expect(info.movingTriangles == 2 && info.bands == 7 && info.samples == 5, "Sparse motion or strip dispatch")
+        let line = browser.Await(readLine(s))
+        let lit = line[512]
+        expect(lit > 60 && line[928] > lit, "Moving and static coverage")
+        for i in 0..5 {
+            let x = 88 + 20 * i
+            expect(line[4 * x] == lit && line[4 * x + 40] == 0, "Missing shutter position")
+        }
+        bars.push(lit)
+    }
+    // At equal velocity the camera sees a sharp strip. The callback
+    // reuses the same matrices as the application for the next frame.
+    o.cameraAt = |u: f64| {
+        left[28] = 3
+        return browser.Object.{ matrix: s.frame, eye: [1.5625 * (u - 0.5), 0, 0], distance: 2 }
+    }
+    browser.Await(render.capture(world, o))
+    let locked = browser.Await(readLine(s))
+    expect(locked[512] > bars[1] && locked[500] == 0 && locked[524] == 0, "Camera and joints used different times")
+    o.cameraAt = null
+    o.jointSamples = [s.poses, right, s.poses]
+    browser.Await(render.capture(world, o))
+    let turn = browser.Await(readLine(s))
+    expect(turn[712] == bars[1] && turn[552] > bars[1] && turn[632] > bars[1] && turn[512] == 0, "Middle pose bounds or weights")
+    // Supply the moving joint alone. The unselected joint stays on
+    // the GPU pose and a constant subset must still replace the draw.
+    o.shutterJoints = [1]
+    o.jointSamples = [s.poses.subarray(16), right.subarray(16), s.poses.subarray(16)]
+    browser.Await(render.capture(world, o))
+    let sparse = browser.Await(readLine(s))
+    expect(sparse.every(|x: f64, i: f64| x == turn[i]) && sparse[928] > 200, "Subset changed a stationary joint")
+    o.jointSamples = [right.subarray(16), right.subarray(16)]
+    let frozen = browser.Await(render.capture(world, o))
+    let held = browser.Await(readLine(s))
+    expect(!frozen.movingTriangles && held[712] == sparse[928] && held[512] == 0, "Constant shutter key")
+    let invalidSets = [[], [2], [-1], [0, 0], [1, 0], "all", null]
+    for ids in invalidSets {
+        o.shutterJoints = ids
+        let denied = browser.Await(browser.TryAsync(|unused: browser.Value| {
+            browser.Await(render.capture(world, o))
+            return false
+        }, |fault: browser.Value| true))
+        expect(denied && !r.tracing, "Invalid joint selection")
+    }
+    o.shutterJoints = null
+    let invalid = s.poses.slice()
+    invalid[0] = env.NaN
+    let singular = s.poses.slice()
+    singular[16] = 0
+    let bad = [[], [s.poses], [s.poses, null], [invalid, s.poses], [s.poses, s.poses.subarray(0, 16)], [s.poses, singular], browser.New(env.Array, 17).fill(s.poses)]
+    for poses in bad {
+        o.jointSamples = poses
+        let rejected = browser.Await(browser.TryAsync(|unused: browser.Value| {
+            browser.Await(render.capture(world, o))
+            return false
+        }, |error: browser.Value| true))
+        expect(rejected && !r.tracing, "Bad shutter poses")
+    }
+    o.jointSamples = null
+    browser.Await(render.capture(world, o))
+    let rest = browser.Await(readLine(s))
+    expect(rest[512] == locked[512] && rest[712] == 0 && s.poses[28] == 0, "Changed the live pose")
+    scene3d.destroyScene3D(r)
+    s.image.destroy()
+    return browser.Object.{ bars: bars, lock: locked[512], sweep: [turn[512], turn[552], turn[632], turn[712]], held: held[712], rejected: bad.length + invalidSets.length }
+}
+
 func run() {
     let env = browser.Global()
     let adapter = browser.Await(env.navigator.gpu.requestAdapter())
@@ -3558,6 +3648,7 @@ func run() {
     report.meshRelief = browser.Await(meshRelief(device))
     report.optics = browser.Await(traceOptics(device))
     report.smallParts = browser.Await(fineParts(device))
+    report.motion = browser.Await(shutterMotion(device))
     report.mirrorAir = browser.Await(mirrorAir(device))
     report.height = browser.Await(heightSamples(device))
     report.overlay = browser.Await(overlays(device))
