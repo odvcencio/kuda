@@ -5429,7 +5429,7 @@ func movingShadows(device: browser.Value) {
     return [dark, bright, again, pair.drawn]
 }
 
-func drawCounts(r: browser.Value) {
+func drawCommands(r: browser.Value) {
     let env = browser.Global()
     let device = r.device
     let bytes = r.args.size
@@ -5438,13 +5438,18 @@ func drawCounts(r: browser.Value) {
     enc.copyBufferToBuffer(r.args, 0, buf, 0, bytes)
     device.queue.submit([enc.finish()])
     browser.Await(buf.mapAsync(env.GPUMapMode.READ))
-    let args = browser.New(env.Uint32Array, buf.getMappedRange())
-    let counts = []
-    for i in 0..bytes / 20 {
-        counts.push(args[i * 5 + 1])
-    }
+    let args = browser.New(env.Uint32Array, buf.getMappedRange()).slice()
     buf.unmap()
     buf.destroy()
+    return args
+}
+
+func drawCounts(r: browser.Value) {
+    let args = browser.Await(drawCommands(r))
+    let counts = []
+    for i in 0..args.length / 5 {
+        counts.push(args[i * 5 + 1])
+    }
     return counts
 }
 
@@ -5616,6 +5621,108 @@ func localGrid(device: browser.Value) {
     return errors
 }
 
+// Two adjacent charts have separate UVs on the common edge. Every
+// exposed vertex stays fixed when the interior contracts.
+func simpleSurface(device: browser.Value) {
+    let env = browser.Global()
+    let vertices = []
+    let indices = []
+    for strip in 0..2 {
+        for y in 0..=20 {
+            for x in 0..=10 {
+                let i = vertices.length / 8
+                vertices.push(x / 10 + strip - 1, y / 10 - 1, 0, 0, 0, 1, x / 10, y / 20)
+                if x < 10 && y < 20 {
+                    indices.push(i, i + 1, i + 12, i, i + 12, i + 11)
+                }
+            }
+        }
+    }
+    let canvas = env.document.createElement("canvas")
+    canvas.width = 128
+    canvas.height = 128
+    let world = scene.create(browser.Object.{ device: device, canvas: canvas, textureSide: 8, controls: false, pixelRatio: 1, shadows: false })
+    let obj = scene.mesh(world, vertices, indices, "#ffffff")
+    let g = obj.geometry
+    let low = scene.simplify(g, 8)
+    expect(low && low.indices.length < indices.length * 0.9 && low.cameraOnly && low.stable && low.radius == 8, "Flat mesh stayed at full detail")
+    expect(g.indices.length == indices.length && g.vertices.length == vertices.length && g.vertices.every(|val: f64, key: f64| val == env.Math.fround(vertices[key])) && g.indices.every(|v: f64, i: f64| v == indices[i]), "Simplification mutated input")
+    let v = low.vertices
+    let ix = low.indices
+    var edges = 0
+    var area = 0
+    for i in 0..v.length / 8 {
+        let x = v[i * 8 + 6]
+        let y = v[i * 8 + 7]
+        if x == 0 || x == 1 || y == 0 || y == 1 {
+            edges += 1
+        }
+    }
+    for i in 0..ix.length / 3 {
+        let a = ix[3 * i] * 8
+        let b = ix[3 * i + 1] * 8
+        let c = ix[3 * i + 2] * 8
+        let xy = (v[b] - v[a]) * (v[c + 1] - v[a + 1]) - (v[c] - v[a]) * (v[b + 1] - v[a + 1])
+        let uv = (v[b + 6] - v[a + 6]) * (v[c + 7] - v[a + 7]) - (v[c + 6] - v[a + 6]) * (v[b + 7] - v[a + 7])
+        expect(xy > 0 && uv > 0, "Fold in simplified geometry")
+        area += xy * 0.5
+    }
+    expect(edges == 120 && env.Math.abs(area - 4) < 0.00001, "Lost seam or open boundary")
+    expect(scene.simplify(g, 128) == null, "An edge outside the budget collapsed")
+    for radius in [0, 32769, env.Number.NaN] {
+        let invalid = browser.Try(|unused: browser.Value| {
+            scene.simplify(g, radius)
+            return false
+        }, |error: browser.Value| true)
+        expect(invalid, "Invalid pixel radius")
+    }
+    let badVertices = g.vertices.slice()
+    badVertices[7] = env.Number.NaN
+    let badIndices = g.indices.slice()
+    badIndices[0] = g.vertices.length / 8
+    for broken in [browser.Object.{ vertices: badVertices, indices: g.indices }, browser.Object.{ vertices: g.vertices, indices: badIndices }] {
+        let rejected = browser.Try(|unused: browser.Value| {
+            scene.simplify(broken, 8)
+            return false
+        }, |error: browser.Value| true)
+        expect(rejected, "Invalid source geometry")
+    }
+    g.lod = low
+    let ready = browser.Await(scene.show(world))
+    expect(ready && world.config.meshes[0].lod == low && world.renderer.meshes.length == 2, "Missing alternate mesh on the scene object")
+    scene.destroy(world)
+    let s = fixture(device)
+    s.frame[42] = -0.2
+    s.frame[63] = 1
+    let plate = panel(0, -2, 0.08, 0)
+    plate.rows[5] = 0.08
+    plate.vertices = g.vertices
+    plate.indices = g.indices
+    plate.lod = low
+    s.config.meshes = [plate]
+    let r = open(s)
+    plate.lod = null
+    let full = open(s)
+    let pair = browser.Object.{ test: r, ref: full }
+    browser.Await(checkVisibility(s, pair, "0,1,1,0"))
+    let commands = browser.Await(drawCommands(r))
+    expect(commands[0] == indices.length && commands[5] == ix.length && commands[10] == indices.length, "Camera detail affected the shadow map")
+    // At 7.6 px, the previous choice wins. A camera cut to a
+    // close-up must still switch immediately, with no transition delay.
+    s.poses[14] = 0.65
+    browser.Await(checkVisibility(s, pair, "0,1,1,0"))
+    s.poses[14] = 1.5
+    browser.Await(checkVisibility(s, pair, "1,0,1,0"))
+    s.poses[14] = 0.65
+    browser.Await(checkVisibility(s, pair, "1,0,1,0"))
+    s.poses[14] = 0
+    browser.Await(checkVisibility(s, pair, "0,1,1,0"))
+    scene3d.destroyScene3D(r)
+    scene3d.destroyScene3D(full)
+    s.image.destroy()
+    return [ix.length / 3, edges]
+}
+
 func run() {
     let env = browser.Global()
     let adapter = browser.Await(env.navigator.gpu.requestAdapter())
@@ -5634,6 +5741,7 @@ func run() {
     report.movingShadows = browser.Await(movingShadows(device))
     report.occlusion = browser.Await(cameraOcclusion(device))
     report.focusGrid = browser.Await(localGrid(device))
+    report.geometry = browser.Await(simpleSurface(device))
     report.waveSpikes = browser.Await(waveSpikes(device))
     report.fieldCheck = browser.Await(fieldCheck(device))
     report.traceGrid = browser.Await(traceGrid(device))

@@ -169,6 +169,19 @@ let triangle = scene.mesh(world, [
 triangle.position[2] = 0.4
 ```
 
+## Reduce distant meshes
+
+Give a dense model a second mesh for distant views. Set it once per shared geometry before `scene.show`. Each instance switches independently as it moves.
+
+```kuda
+let g = model.objects[0].geometry
+g.lod = scene.simplify(g, 48)
+```
+
+The second argument is a radius in pixels from 1 to 32768. The camera uses the smaller mesh only when the projected box around the model's local origin fits that radius along both axes. After a close view the box must shrink below seven eighths of the limit to switch back. Shadows and reflections keep the original mesh. Traced photos use it by default. Smaller radii delay the switch and allow a coarser mesh.
+
+`scene.simplify` runs on the CPU. It contracts short edges while preserving open boundaries and the two sides of split UV and normal seams. It returns `null` if it can't cut at least 10% of the triangles. Both meshes use memory, so start with dense objects repeated across the scene. Check the change in motion, especially on small glossy objects and fine patterns. Leave `g.lod` unset to keep the original at every distance.
+
 ## Choose how it looks
 
 | Setting | Meaning |
