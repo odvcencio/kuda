@@ -464,10 +464,10 @@ func bakeVisibility(device: browser.Value, mesh: browser.Value, options: browser
 // select its low-detail geometry with "low". The model array is borrowed.
 @export("pack")
 func pack(config: browser.Value, poses: browser.Value, options: browser.Value) -> browser.Value {
-    return packScene(config, poses, options, null)
+    return packScene(config, poses, options, null, [])
 }
 
-func packScene(config: browser.Value, poses: browser.Value, options: browser.Value, streams: browser.Value) -> browser.Value {
+func packScene(config: browser.Value, poses: browser.Value, options: browser.Value, streams: browser.Value, extra: browser.Value) -> browser.Value {
     let env = browser.Global()
     let o = options ?? browser.Object.{  }
     let max = integer(o.limit ?? 524288, 1, 1048576)
@@ -476,11 +476,32 @@ func packScene(config: browser.Value, poses: browser.Value, options: browser.Val
     var count = 0
     var total = 0
     check(poses.constructor == env.Float32Array && poses.length % 16 == 0 && poses.length >= 16 && poses.every(env.Number.isFinite), "Expected finite joint matrices")
-    for item in config.meshes {
+    let meshes = config.meshes
+    for piece in 0..(meshes.length + extra.length) {
+        let glass = piece >= meshes.length
+        let spec = if glass {
+            extra[piece - meshes.length]
+        } else {
+            null
+        }
+        check(!glass || (spec && spec.mesh), "Expected a pane mesh")
+        let item = if glass {
+            spec.mesh
+        } else {
+            meshes[piece]
+        }
+        var filterColor = null
+        if glass {
+            let tint = spec.tint ?? [1, 1, 1]
+            check(tint.length == 3, "Expected an RGB glass tint")
+            filterColor = [number(tint[0], 0, 1), number(tint[1], 0, 1), number(tint[2], 0, 1), number(spec.ior ?? 1.5, 1, 3)]
+        }
         let rows = item.rows
         check(rows.constructor == env.Float32Array && rows.length % 20 == 0 && rows.every(env.Number.isFinite), "Expected finite instance rows")
-        check(item.surface.length == 4 && item.surface.every(env.Number.isFinite), "Expected material layer, tiling and emission")
-        integer(item.surface[0], 0, config.layers - 1)
+        if !glass {
+            check(item.surface.length == 4 && item.surface.every(env.Number.isFinite), "Expected material layer, tiling and emission")
+            integer(item.surface[0], 0, config.layers - 1)
+        }
         // Keep the original mesh identity for material and selection
         // callbacks. The GPU snapshot replaces only the vertex data.
         let shape = if streams && streams.has(item) {
@@ -493,7 +514,9 @@ func packScene(config: browser.Value, poses: browser.Value, options: browser.Val
                 checkMesh(geo)
             }
         }
-        let fixedUV = if (item.uvRects ?? null) == null && rows.length > 0 {
+        let fixedUV = if glass {
+            [0, 0, 1, 1]
+        } else if (item.uvRects ?? null) == null && rows.length > 0 {
             scene3d.instanceUV(item, 0)
         } else {
             null
@@ -522,7 +545,7 @@ func packScene(config: browser.Value, poses: browser.Value, options: browser.Val
             count += detail.indices.length / 3
             total += detail.vertices.length
             check(count <= max && total <= 25165824, "Trace limit exceeded. Reduce the scene or select a lower mesh detail")
-            instances.push(browser.Object.{ shape: detail, material: item, row: i * 20, joint: joint, uv: uv })
+            instances.push(browser.Object.{ shape: detail, material: item, row: i * 20, joint: joint, uv: uv, glass: filterColor })
         }
     }
     check(count > 0, "No triangles to trace")
@@ -534,11 +557,22 @@ func packScene(config: browser.Value, poses: browser.Value, options: browser.Val
         let k = item.row + 16
         let color = mat.rows
         let gloss = env.Math.min(1, env.Math.max(0, color[k + 3]))
-        let emit = env.Math.max(0, mat.surface[3])
-        t.mats.set([color[k], color[k + 1], color[k + 2], 0, 1, 1, 1, 1 - 0.48 * gloss, 1, 1, 1, 1.5, color[k], color[k + 1], color[k + 2], emit, 0.35 * gloss, 0.18, 0, 0], i * 20)
+        // Pane colors and IOR occupy the packed transmission row.
+        // Opaque materials always keep transmission weight zero.
+        if item.glass {
+            t.mats.set(item.glass, i * 20 + 8)
+            t.mats[i * 20 + 18] = 1
+        } else {
+            let emit = env.Math.max(0, mat.surface[3])
+            t.mats.set([color[k], color[k + 1], color[k + 2], 0, 1, 1, 1, 1 - 0.48 * gloss, 1, 1, 1, 1.5, color[k], color[k + 1], color[k + 2], emit, 0.35 * gloss, 0.18, 0, 0], i * 20)
+        }
         model(a, mat.rows, item.row, poses, item.joint * 16)
         transform(t.vertices.subarray(t.offset), a, geo.vertices, item.uv)
-        stage(t, geo, i, mat.surface[0])
+        stage(t, geo, i, if item.glass {
+            0
+        } else {
+            mat.surface[0]
+        })
         t.offset += geo.vertices.length
     }
     check(t.vertices.every(env.Number.isFinite) && t.mats.every(env.Number.isFinite), "Nonfinite transformed geometry")
@@ -1466,6 +1500,108 @@ func progressiveShader(base: str) -> str {
     return code + base.slice(jitter)
 }
 
+// A browser variant must match the shared kernel at every call site.
+func rewrite(base: str, from: str, to: str, count: f64) -> str {
+    var p = 0
+    var code = ""
+    for i in 0..count {
+        let k = base.indexOf(from, p)
+        check(k >= p, "Missing packed interface")
+        code += base.slice(p, k) + to
+        p = k + from.length
+    }
+    check(base.indexOf(from, p) < 0, "Unexpected packed interface")
+    return code + base.slice(p)
+}
+
+func glazing(base: str, mapped: bool) -> str {
+    let before = base.indexOf("fn shadow_visible(")
+    let after = base.indexOf("fn load_env(", before)
+    check(before > 0 && before < after, "Missing light visibility interface")
+    var code = base.slice(0, before)
+    code += "// A thin clear sheet has two interfaces. Sum internal reflections,\n"
+    code += "// then transmit straight through. There is no air gap to trace.\n"
+    code += "fn windowNormal(h:HitInfo,rd:vec3f)->vec3f \x7b\n"
+    if mapped {
+        code += "    let d=details[h.tri_idx];\n"
+        code += "    let s=d.a*(1.-h.u-h.v)+d.b*h.u+d.c*h.v;\n"
+        code += "    if dot(s,s)<1.e-14 \x7b return h.normal; }\n"
+        code += "    let n=normalize(s)*select(-1.,1.,dot(s,h.normal)>0.);\n"
+        code += "    if dot(reflect(rd,n),h.normal)<=0. \x7b return h.normal; }\n"
+        code += "    return n;\n"
+    } else {
+        code += "    return h.normal;\n"
+    }
+    code += "}\n"
+    code += "fn sheetReflectance(n:vec3f,rd:vec3f,eta:f32)->f32 \x7b\n"
+    code += "    if eta==1. \x7b return 0.; }\n"
+    code += "    let f=dielectric_fresnel(-dot(rd,n),1.,eta);\n"
+    code += "    return 2.*f/(1.+f);\n"
+    code += "}\n"
+    code += "// Keep the previous scattering point as the ray origin. This preserves\n"
+    code += "// the distance and density used to weight a light seen through glass.\n"
+    code += "fn afterSheet(t:f32)->f32 \x7b\n"
+    code += "    return t+max(0.000001,t*0.0000005);\n"
+    code += "}\n"
+    code += "fn visibilityThroughGlass(ro:vec3f,rd:vec3f,limit:f32,light:u32)->vec3f \x7b\n"
+    code += "    var lightColor=vec3f(1.);\n"
+    code += "    if limit<=RAY_MIN \x7breturn lightColor;}\n"
+    code += "    // A single opaque blocker settles visibility, in any order.\n"
+    code += "    // Only walk hits in distance order if a sheet was found first.\n"
+    code += "    let blocker=intersect_bvh(ro,rd,RAY_MIN,limit,true);\n"
+    code += "    if blocker.truncated \x7breturn vec3f(0.);}\n"
+    code += "    if blocker.hit && materials[blocker.mat_idx].coat_trans_sss.z==0. \x7breturn vec3f(0.);}\n"
+    code += "    if intersect_area_lights_exclude(ro,rd,RAY_MIN,limit,light,true,true).hit \x7breturn vec3f(0.);}\n"
+    code += "    if !blocker.hit \x7breturn lightColor;}\n"
+    code += "    var start=RAY_MIN;\n"
+    code += "    for(var pane=0u;pane<=16u;pane++)\x7b\n"
+    code += "        let h=intersect_bvh(ro,rd,start,limit,false);\n"
+    code += "        if h.truncated \x7breturn vec3f(0.);}\n"
+    code += "        if !h.hit \x7breturn lightColor;}\n"
+    code += "        let glass=materials[h.mat_idx];\n"
+    code += "        if glass.coat_trans_sss.z==0. \x7breturn vec3f(0.);}\n"
+    code += "        let filterColor=glass.transmission_color_ior;\n"
+    code += "        let r=sheetReflectance(windowNormal(h,rd),rd,filterColor.w);\n"
+    code += "        lightColor*=filterColor.xyz*(1.-r);\n"
+    code += "        start=afterSheet(h.t);\n"
+    code += "    }\n"
+    code += "    return vec3f(0.);\n"
+    code += "}\n"
+    code += base.slice(after)
+    code = rewrite(code, "if (shadow_visible(s_ro, wi, RAY_MIN, dist - 2.0 * BIAS, l_idx, true)) \x7b", "let visible=visibilityThroughGlass(s_ro,wi,dist-2.*BIAS,l_idx); if any(visible>vec3f(0)) \x7b", 2)
+    code = rewrite(code, "thru * brdf * l_emit *", "thru * brdf * l_emit * visible *", 2)
+    code = rewrite(code, "for (var bounce: u32 = 0u; bounce <= scene_meta.max_bounces; bounce = bounce + 1u) \x7b", "var start=RAY_MIN; var passed=0u; var bounce=0u;\n        for(var step=0u;step<=scene_meta.max_bounces+16u;step++) \x7b", 1)
+    code = rewrite(code, "intersect_bvh(ro, rd, RAY_MIN, FAR_T, false)", "intersect_bvh(ro,rd,start,FAR_T,false)", 1)
+    code = rewrite(code, "intersect_area_lights(ro, rd, RAY_MIN, tri_t_max)", "intersect_area_lights(ro,rd,start,tri_t_max)", 1)
+    code = rewrite(code, "thru = thru / q;\n            }", "thru = thru / q;\n            }\n            bounce++;", 1)
+    let insert = code.indexOf("            let surface = evaluate_surface(hit, mat, rd, bounce);")
+    check(insert > 0, "Missing packed surface call")
+    let tail = code.slice(insert)
+    code = code.slice(0, insert)
+    code += "            if mat.coat_trans_sss.z>0. \x7b\n"
+    code += "                let n=windowNormal(hit,rd);\n"
+    code += "                let sheet=mat.transmission_color_ior;\n"
+    code += "                let r=sheetReflectance(n,rd,sheet.w);\n"
+    code += "                if r>0. && gs_rand(&rng)<r \x7b\n"
+    code += "                    if bounce==scene_meta.max_bounces \x7bbreak;}\n"
+    code += "                    prev_was_delta=true;\n"
+    code += "                    prev_bsdf_pdf=0.;\n"
+    code += "                    ro+=rd*hit.t;\n"
+    code += "                    rd=normalize(reflect(rd,n));\n"
+    code += "                    start=0.00001;\n"
+    code += "                    bounce++;\n"
+    code += "                } else \x7b\n"
+    code += "                    if passed==16u \x7bbreak;}\n"
+    code += "                    passed++;\n"
+    code += "                    start=afterSheet(hit.t);\n"
+    code += "                    thru*=sheet.xyz;\n"
+    code += "                }\n"
+    code += "                continue;\n"
+    code += "            }\n"
+    code += "            start=RAY_MIN;\n"
+    return code + tail
+}
+
 func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> browser.Value {
     let env = browser.Global()
     let clock = env.performance
@@ -1486,6 +1622,9 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
         progressiveShader(original)
     } else {
         original
+    }
+    if t.panes.length > 0 {
+        source = glazing(source, t.mapped)
     }
     if t.guided {
         source = guideKernel(source)
@@ -1522,7 +1661,7 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
         }
     }
     let start = clock.now()
-    let packed = packScene(t.config, state.poses, o, state.streams)
+    let packed = packScene(t.config, state.poses, o, state.streams, t.panes)
     info.packMs = clock.now() - start
     info.triangles = packed.count
     info.nodes = packed.nodes.length / 8
@@ -1584,6 +1723,8 @@ func capture(world: browser.Value, options: browser.Value) -> browser.Value {
         t.sun = studioSun(world)
     }
     t.mapped = o.textured ?? true
+    t.panes = o.panes ?? []
+    check(env.Array.isArray(t.panes), "Expected an array of thin glass panes")
     t.graded = !(!(r.film && r.film.lut))
     t.settings = printSettings(t, o)
     t.samples = integer(o.samples ?? 32, 1, 4096)
