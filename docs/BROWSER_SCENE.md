@@ -658,6 +658,28 @@ browser.Await(render.capture(world, still))
 
 The default `sampling: "independent"` keeps the original random sequence. Both modes accept 1 to 4096 samples. With one sample the primary ray starts at the pixel center in either mode. A multi-sample Sobol exposure jitters the first ray too.
 
+### Light a scene with an HDR panorama
+
+When a small part of the panorama supplies most of the light, try sampling the sky directly. This shot uses a window or sun in the map as its only light source.
+
+```kd
+let still = browser.Object.{
+    environment: panorama,
+    environmentSampling: "importance",
+    lights: [],
+    samples: 32,
+    bounces: 2,
+    sampling: "sobol",
+}
+let trace = browser.Await(render.capture(world, still))
+```
+
+Use a linear latitude-longitude map with a width, height and RGB `Float32Array` of pixels. You can leave `environment` out to inherit the world's panorama. A flat `sky` color alone cannot supply this sampler.
+
+The tracer samples bright regions by luminance and solid angle. It combines each direct sample with the surface's own reflected ray, so glossy reflections can still find the sky. Occluders block direct light and thin panes tint it. The camera sees the same background. Keep at least one bounce for reflected sky light.
+
+The default `environmentSampling: "bsdf"` follows the material alone. It costs less per sample and can work better in rooms with little visible sky. Compare the two at the same render time. The importance table uses up to 512 by 256 cells in the environment buffer, about 514 KiB. The lighting and visible background still use the full-resolution map.
+
 ### Photograph small parts
 
 The tracer tests a triangle against the lengths of its edges, so a small face can stay visible as you scale down a model. Use `rayBias` to control how close an intersection can be to the surface that launched a ray. In a scene measured in metres, try `rayBias: 0.000012` for a watch mechanism.
