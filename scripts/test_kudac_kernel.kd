@@ -961,6 +961,108 @@ func testHardening() uses /proc:exec, /fs:rw, /io/stdout:wo {
     }
 }
 
+func testRuntimeDispatchAbiParity() uses /fs:rw, /proc:exec, /io/stdout:wo {
+    // Verify scalar-bearing SPIR-V emits Uniform params at binding S with
+    // u32 elements at offset 0 and scalars at offsets 4, 8 (matching
+    // linux_vulkan.kd), and Metal emits packed _Params at buffer(2S) plus
+    // BF16 uint16_t slices (matching darwin_metal.kd).
+    let abiSrc = writeSrc("runtime_abi_parity.kd", """
+        pkg abik
+        @kernel
+        func saxpy_u(a: []f32, x: []f32, scale: f32, bias: u32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = a[i] * scale + x[i] + (if bias != 0u32 { 1.0f32 } else { 0.0f32 })
+            }
+        }
+        """)
+    let abiSpv = pathJoin(tmpDir, "runtime_abi_parity.spv")
+    let abiMetal = pathJoin(tmpDir, "runtime_abi_parity.metal")
+    ok("abi parity spirv builds", runCmd(compiler, ["build", "--target=spirv", abiSrc, abiSpv]) == 0, "spirv failed")
+    let spvLen = readBin(abiSpv)
+    ok("abi parity spirv valid", validateSpirv(spvLen, 1, false), "invalid spirv")
+    let words = spvLen / 4
+    var ssboIds: [8]u32
+    var ssboCount: usize
+    var uniId: u32
+    var uniCount: usize
+    var uniBinding: u32
+    var uniSet: u32 = 99
+    var uniHasBind = false
+    var uniHasSet = false
+    var ssboMaxBind: u32
+    var pos: usize = 5
+    var scanOk = true
+    while pos < words {
+        let inst = u32le(pos * 4)
+        let wc = (inst >> 16) as usize
+        if wc == 0 || pos + wc > words {
+            scanOk = false
+            break
+        }
+        let op = inst & 0xffffu32
+        if op == 59u32 && wc >= 4 {
+            let sc = u32le((pos + 3) * 4)
+            let vid = u32le((pos + 2) * 4)
+            if sc == 12u32 && ssboCount < 8 {
+                ssboIds[ssboCount] = vid
+                ssboCount += 1
+            } else if sc == 2u32 {
+                uniId = vid
+                uniCount += 1
+            }
+        }
+        pos += wc
+    }
+    pos = 5
+    while scanOk && pos < words {
+        let inst = u32le(pos * 4)
+        let wc = (inst >> 16) as usize
+        if wc == 0 || pos + wc > words {
+            scanOk = false
+            break
+        }
+        let op = inst & 0xffffu32
+        if op == 71u32 && wc >= 4 {
+            let tid = u32le((pos + 1) * 4)
+            let dec = u32le((pos + 2) * 4)
+            let val = u32le((pos + 3) * 4)
+            if tid == uniId {
+                if dec == 33u32 {
+                    uniBinding = val
+                    uniHasBind = true
+                } else if dec == 34u32 {
+                    uniSet = val
+                    uniHasSet = true
+                }
+            } else {
+                for si in 0..ssboCount {
+                    if ssboIds[si] == tid && dec == 33u32 && val > ssboMaxBind {
+                        ssboMaxBind = val
+                    }
+                }
+            }
+        }
+        pos += wc
+    }
+    ok("abi parity spirv uniform at slot S=3 set=0", scanOk && ssboCount == 3 && ssboMaxBind == 2u32 && uniCount == 1 && uniHasSet && uniSet == 0u32 && uniHasBind && uniBinding == 3u32, "unexpected uniform binding layout")
+    ok("abi parity metal builds", runCmd(compiler, ["build", "--target=metal", abiSrc, abiMetal]) == 0, "metal failed")
+    let am = readText(abiMetal)
+    ok("abi parity metal _Params at buffer(2S=6)", am.contains("struct kuda_k0_Params {\n    float p1;\n    uint p2;\n};") && am.contains("device const float* b0 [[buffer(0)]]") && am.contains("device const float* b1 [[buffer(1)]]") && am.contains("device float* b2 [[buffer(2)]]") && am.contains("constant uint& n0 [[buffer(3)]]") && am.contains("constant uint& n1 [[buffer(4)]]") && am.contains("constant uint& n2 [[buffer(5)]]") && am.contains("constant kuda_k0_Params& params [[buffer(6)]]"), "unexpected metal _Params layout")
+    let bfSrc = writeSrc("runtime_abi_bf16.kd", """
+        pkg abibf16
+        @kernel
+        func bf_scale(x: []u16, s: f32, out: []mut u16) {
+            par for i in 0..out.len {
+                out[i] = math.bf16_bits(math.bf16_from_bits(x[i]) * s)
+            }
+        }
+        """)
+    let bfMetal = pathJoin(tmpDir, "runtime_abi_bf16.metal")
+    ok("abi parity bf16 metal builds", runCmd(compiler, ["build", "--target=metal", bfSrc, bfMetal]) == 0, "bf16 metal failed")
+    let bm = readText(bfMetal)
+    ok("abi parity bf16 metal uint16_t slices and _Params at buffer(4)", bm.contains("device const uint16_t* b0 [[buffer(0)]]") && bm.contains("device uint16_t* b1 [[buffer(1)]]") && bm.contains("constant uint& n0 [[buffer(2)]]") && bm.contains("constant uint& n1 [[buffer(3)]]") && bm.contains("constant kuda_k0_Params& params [[buffer(4)]]"), "unexpected bf16 metal layout")
+}
+
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if os.argc() < 2 {
         eprintln("usage: test_kudac_kernel <path-to-kuda>")
@@ -974,6 +1076,7 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     testCpuReference()
     testBf16AndFailures()
     testHardening()
+    testRuntimeDispatchAbiParity()
     println("test_kudac_kernel: {} passed, {} failed", passed, failed)
     if failed != 0 {
         return 1
