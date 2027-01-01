@@ -414,6 +414,25 @@ let world = scene.create(browser.Object.{ film: film })
 
 Automatic refinement runs only without `onTick` and `onEncode`. When you drive the renderer yourself, call `scene3d.refineScene3D(renderer)` once per frame after your last normal draw. Stop when it returns false. It skips renderers with custom GPU hooks. Keep geometry, lights and the camera fixed between samples.
 
+## Photograph a moving subject
+
+Use `scene.expose` for a still or a frame of offline animation. After `scene.show` completes on a scene with `film` enabled, move the subject to an absolute pose at each instant. For example, a wheel turning at six revolutions per second sweeps 18 degrees in a 1/120 second exposure.
+
+```kuda
+let radians = 6 * 2 * browser.Global().Math.PI / 120
+scene.expose(world, 16, |u: f64| {
+    wheel.rotation[2] = startAngle + (u - 0.5) * radians
+})
+```
+
+The callback runs synchronously at the midpoint of each equal interval from zero to one. It can also move the camera or lights. Kuda draws after each call, leaves the last pose in place and presents once. It does not advance the scene clock. The next animation tick or explicit draw replaces the image.
+
+Each pose costs a full render. Kuda averages linear light after the lens and before the display curve, color lookup and grain. It skips temporal color blending and velocity blur during exposure. A hot spark can light up a long streak even when it crosses many pixels in one frame.
+
+Choose 2 to 256 samples. The first exposure allocates a reusable 12-byte RGB sum per pixel, about 95 MiB at 3840 × 2160. It must fit the device's storage buffer binding limit. A regular draw needs no extra buffer.
+
+With `std.scene3d`, call `scene3d.exposeScene3D(renderer, samples, drawSample)` on an idle HDR renderer. The callback receives a zero-based index. Submit exactly one `scene3d.renderScene3D` call from each callback before it returns.
+
 ## Trace a still
 
 Import `std.render` in the same browser module. After the first draw, call `render.capture(world, browser.Object.{ samples: 64, bounces: 3 })` to trace the current pose into the canvas. Wait for the returned promise before starting another capture or destroying the scene. Pause animation and camera input during capture so live frames do not overwrite the still. For a [dynamic mesh](WEB_AND_GFX3D.md#draw-opaque-scene3d-meshes-with-gpu-culling), the tracer reads the vertices, pose and lights from the same GPU snapshot. This leaves the original mesh data untouched.

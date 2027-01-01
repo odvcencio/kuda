@@ -1181,6 +1181,92 @@ func nextFrame() {
 }
 
 // Exercise real animation callbacks, including the initial resize observer.
+// The shutter has to average light before the display curve. Three dim
+// frames and one bright one carry the same energy as four steady frames.
+func exposure(device: browser.Value, temporal: bool) {
+    let env = browser.Global()
+    let s = fixture(device)
+    let state = browser.Object.{ presents: 0 }
+    s.context.getCurrentTexture = || {
+        state.presents += 1
+        return s.image
+    }
+    let r0 = open(s)
+    let noFilm = browser.Try(|unused: browser.Value| {
+        scene3d.exposeScene3D(r0, 2, |i: f64| scene3d.renderScene3D(r0, s.frame, s.poses, s.lights))
+        return false
+    }, |err: browser.Value| true)
+    expect(noFilm && state.presents == 0, "Exposure accepted a display-only scene")
+    scene3d.destroyScene3D(r0)
+    s.config.materials.set([128, 128, 128, 0])
+    let film = browser.Object.{ grain: 0, bloom: 0, vignette: 0 }
+    if temporal {
+        film.temporal = browser.Object.{ weight: 0.94, shutter: 0.5 }
+        film.lut = scene3d.colorLut(2, |r: f64, g: f64, b: f64| [b, r, g])
+    }
+    s.config.film = film
+    let r = open(s)
+    for count in [0, 1, 2.5, 257] {
+        let bad = browser.Try(|unused: browser.Value| {
+            scene3d.exposeScene3D(r, count, |i: f64| scene3d.renderScene3D(r, s.frame, s.poses, s.lights))
+            return false
+        }, |err: browser.Value| true)
+        expect(bad && !r.sensor, "Invalid exposure allocated GPU state")
+    }
+    let levels = []
+    for level in [1, 0.0625, 3.8125] {
+        r.film.values[4] = level
+        let row = browser.Await(scan(s, r))
+        levels.push(row[512])
+    }
+    let combined = (levels[1] * 3 + levels[2]) / 4
+    expect(levels[0] > combined + 15, "Exposure fixture needs nonlinear highlights")
+    for mode in [0, 1, 2, 3, 4] {
+        let bad = browser.Try(|unused: browser.Value| {
+            scene3d.exposeScene3D(r, 3, |i: f64| {
+                if i == 1 {
+                    if mode == 0 {
+                        return null
+                    }
+                    if mode == 1 {
+                        scene3d.exposeScene3D(r, 2, |j: f64| scene3d.renderScene3D(r, s.frame, s.poses, s.lights))
+                    }
+                    if mode == 2 {
+                        scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+                    }
+                    if mode == 3 {
+                        return env.Promise.resolve()
+                    }
+                }
+                scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+                if mode == 4 && i == 2 {
+                    return env.Promise.resolve()
+                }
+                return null
+            })
+            return false
+        }, |err: browser.Value| true)
+        expect(bad && !r.exposing && state.presents == 3, "Incomplete shutter reached the display")
+    }
+    for flash in [0, 3] {
+        scene3d.exposeScene3D(r, 4, |i: f64| {
+            r.film.values[4] = if i == flash {
+                3.8125
+            } else {
+                0.0625
+            }
+            scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+        })
+        let row = browser.Await(readLine(s))
+        levels.push(row[512])
+        expect(env.Math.abs(levels[0] - row[512]) <= 1, "Shutter lost linear light")
+    }
+    expect(state.presents == 5 && !r.exposing, "Shutter exposed intermediate frames")
+    scene3d.destroyScene3D(r)
+    s.image.destroy()
+    return levels
+}
+
 func lifecycle(device: browser.Value) {
     let env = browser.Global()
     let canvas = env.document.createElement("canvas")
@@ -1209,6 +1295,14 @@ func lifecycle(device: browser.Value) {
     expect(rejected && world.lights.length == count, "Ninth spotlight changed the scene")
     let ready = browser.Await(scene.show(world))
     expect(ready && world.refining, "No initial refinement")
+    let phases = []
+    scene.expose(world, 4, |u: f64| {
+        phases.push(u)
+        world.objects[0].rotation[1] = u
+    })
+    browser.Await(nextFrame())
+    expect(phases.join(",") == "0.125,0.375,0.625,0.875" && world.pending == null && !world.refining && world.elapsed == 0, "Pose sampling advanced the clock or scheduled a redraw")
+    scene.draw(world)
     expect(world.renderer.panels.submitted[3] == 8 && world.renderer.panels.submitted[7] == 1, "High-level area light was lost")
     expect(world.renderer.spots.side == 1 && world.renderer.spots.lamps.length == 8, "Unshadowed lamp lost its cone")
     browser.Await(render.capture(world, browser.Object.{ samples: 1, bounces: 1 }))
@@ -1815,6 +1909,8 @@ func run() {
     report.probe = browser.Await(probe(s))
     report.penumbra = browser.Await(shadow(s))
     report.stationary = browser.Await(stationary(device))
+    report.exposure = browser.Await(exposure(device, false))
+    report.temporalExposure = browser.Await(exposure(device, true))
     report.lifecycle = browser.Await(lifecycle(device))
     report.energy = browser.Await(energy(device))
     report.contactColor = browser.Await(contactColor(device))
