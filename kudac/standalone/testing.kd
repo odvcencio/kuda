@@ -729,13 +729,24 @@ func numberText(n: usize) -> str {
     return join(buf[i..24].as_str(), "", "")
 }
 
+func removeTestImage(image: str) uses /fs:rw, /io/stderr:wo {
+    let removed = fs.unlink_checked(image)
+    if removed.err != 0 && removed.err != 2 {
+        eprintln("kuda test: cannot remove temporary image {} (error {})", image, removed.err)
+    }
+}
+
 // The child writes its own message for a failed check or a returned error.
 // Every other status needs one here.
 func explain(at: str, status: i32) uses /io/stderr:wo {
     if status == TestFailed || status == 70 {
         return
     }
-    if status > 128 {
+    if testCell && status > 128 {
+        // cell-run already prints signal diagnostics, and an explicit
+        // os.exit(>128) is indistinguishable from a signal here.
+        eprintln("{}: test ended with status {}", at, status)
+    } else if status > 128 {
         eprintln("{}: test stopped by signal {}", at, status - 128)
     } else {
         eprintln("{}: test exited with status {} before its end", at, status)
@@ -808,19 +819,30 @@ func runTests(target: str, changed: bool, name: str) -> i32 uses /fs:rw, /env:ro
                 continue
             }
             let at = tokens[decls[tests[i].decl].name]
+            let idx = numberText(i)
             let site = join(sourceName(at.unit), ":", numberText(at.line))
-            let args = ["cell-run", image, "--", numberText(i), site]
+            let cellArgs: [5]str = ["cell-run", image, "--", idx, site]
+            let testArgs: [2]str = [idx, site]
             // Leave the test index and source location unchanged. Never
             // retry a failed cell by running the test on the host.
             let rc = if testCell {
-                proc.spawn(driver, args[..])
+                proc.spawn(driver, cellArgs[..])
             } else {
-                proc.spawn(image, args[3..])
+                proc.spawn(image, testArgs[..])
             }
             if rc.err != 0 {
-                fs.unlink(image)
-                eprintln("cannot execute {} (error {})", image, rc.err)
+                removeTestImage(image)
+                if testCell {
+                    eprintln("cannot execute {} for test image {} (error {})", driver, image, rc.err)
+                } else {
+                    eprintln("cannot execute {} (error {})", image, rc.err)
+                }
                 return 1
+            }
+            if testCell && rc.val == CellFailed {
+                removeTestImage(image)
+                eprintln("kuda test --cell: cell startup failed for {} (status {})", site, rc.val)
+                return 2
             }
             if rc.val == TestDone {
                 tests[i].passed = true
@@ -831,7 +853,7 @@ func runTests(target: str, changed: bool, name: str) -> i32 uses /fs:rw, /env:ro
                 println("FAIL {}", testName(tests[i].decl))
             }
         }
-        fs.unlink(image)
+        removeTestImage(image)
     }
     // --list also shows these, so say that they did not run.
     var named: usize
@@ -981,7 +1003,7 @@ func runMultiTests(targets: []str, changed: bool, name: str, json: bool, listOnl
         } else {
             pkgPath
         }
-        var args: [7]str
+        var args: [8]str
         var argc: usize
         args[argc] = "test"
         argc += 1
@@ -1091,6 +1113,13 @@ func runMultiTests(targets: []str, changed: bool, name: str, json: bool, listOnl
 func testCommand() -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc > 2 && os.argv(2) == "--emit-harness" {
+        var checkIdx: usize = 3
+        while checkIdx < argc && os.argv(checkIdx) != "--" {
+            if os.argv(checkIdx) == "--cell" {
+                return testUsage()
+            }
+            checkIdx += 1
+        }
         return libraryCommand(commandNamed("test"))
     }
     var name = ""
@@ -1149,6 +1178,14 @@ func testCommand() -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /io/stdin
     if testCell && listOnly {
         return testUsage()
     }
+    if testCell && (os.windows() || os.darwin()) {
+        if json {
+            println("{\"ok\":false,\"error\":\"kuda test --cell needs Linux\"}")
+        } else {
+            eprintln("kuda test --cell needs Linux")
+        }
+        return 2
+    }
     if listOnly && targetCount == 1 && !hasRecursive && !json && !changed && name == "" && !requireTests {
         return libraryCommand(commandNamed("test"))
     }
@@ -1164,10 +1201,6 @@ func testCommand() -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /io/stdin
         path = str.slice(path, 0, path.len - 1)
     }
     if testCell {
-        if os.windows() || os.darwin() {
-            eprintln("kuda test --cell needs Linux")
-            return 2
-        }
         sealing = true
         if !sealReady() {
             return 2

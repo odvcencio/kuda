@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- On Linux, [`kuda test --cell`](kudac/standalone/README.md#run-each-test-in-a-linux-cell) runs each test in a fresh cell without access to the host filesystem or network.
+- On Linux, [`kuda test --cell`](kudac/standalone/README.md#run-each-test-in-a-linux-cell) runs each test in a fresh cell with a private filesystem containing the test executable, no project-directory grants, no network, no inherited environment, and no inherited standard input.
 - Windows supervisors can start a program with `proc.start_pipes`, exchange messages and collect its exit status.
 - [Hidden Vulkan capture](docs/SELENA_GRAPHS.md#testing-a-virtual-display) reads the centered image and margins from a direct-display swapchain. Programs can replay Linux mouse packets through the same `std.evdev` decoder as the console.
 - [Direct display](docs/SELENA_GRAPHS.md#direct-vulkan-display-on-linux) accepts an explicit Linux mouse through `KUDA_MOUSE_DEVICE`. Vulkan can require an exact GPU name.
