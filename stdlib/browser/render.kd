@@ -1220,11 +1220,26 @@ func printShader() -> str {
 
 // The first camera ray supplies one guide for the entire exposure.
 // Both packed and textured paths evaluate the surface before this hook.
-func guideKernel(base: str) -> str {
+func sampleError() -> str {
+    var code = ""
+    code += "// Each dispatch adds one sample. Welford's update for the trace\n"
+    code += "// of the covariance of the mean fits in the unused fourth channel.\n"
+    code += "// The filtered estimate never feeds back into the accumulation.\n"
+    code += "let mean_rgb = (prev.rgb*prev_w+sample_rgb)*inv_w;\n"
+    code += "let delta_rgb = sample_rgb-prev.rgb;\n"
+    code += "let error = ((prev_w-1.)*prev.w+dot(delta_rgb,delta_rgb)*inv_w)*inv_w;\n"
+    code += "accum_rgba[pix_idx] = vec4f(mean_rgb,select(0.,max(0.,error),prev_w>0.));\n"
+    return code
+}
+
+func guideKernel(base: str, guided: bool) -> str {
     let insert = base.indexOf("let n = surface.normal;")
     let storeAt = base.indexOf("accum_rgba[pix_idx] =")
     let end = base.indexOf("\n}", storeAt)
     check(insert > 0 && insert < storeAt && storeAt < end, "Missing packed hit or accumulation")
+    if !guided {
+        return base.slice(0, storeAt) + sampleError() + base.slice(end)
+    }
     var code = ""
     code += "// Keep 24 bits of axial depth so a sloping surface stays continuous\n"
     code += "// at high resolutions. Pack a normalized octahedral direction and\n"
@@ -1246,13 +1261,7 @@ func guideKernel(base: str) -> str {
     code += base.slice(0, insert)
     code += "if scene_meta.frame==0u && bounce==0u \x7b guide = captureFeatures(hit.t*dot(rd,scene_meta.cam_fwd),mat,surface.normal,emit); }\n"
     code += "            " + base.slice(insert, storeAt)
-    code += "// Each dispatch adds one sample. Welford's update for the trace\n"
-    code += "// of the covariance of the mean fits in the unused fourth channel.\n"
-    code += "// The filtered estimate never feeds back into the accumulation.\n"
-    code += "let mean_rgb = (prev.rgb*prev_w+sample_rgb)*inv_w;\n"
-    code += "let delta_rgb = sample_rgb-prev.rgb;\n"
-    code += "let error = ((prev_w-1.)*prev.w+dot(delta_rgb,delta_rgb)*inv_w)*inv_w;\n"
-    code += "accum_rgba[pix_idx] = vec4f(mean_rgb,select(0.,max(0.,error),prev_w>0.));\n"
+    code += sampleError()
     code += "if scene_meta.frame==0u \x7b\n"
     code += "    textureStore(atlas,gid.xy,vec4u(guide,0u,0u));\n"
     code += "}\n"
@@ -2220,7 +2229,7 @@ func bindTrace(t: browser.Value, meta: browser.Value, state: browser.Value, pack
     for i in 0..t.bands {
         let y = t.rows * i
         let h = env.Math.min(t.rows, t.height - y)
-        let image = allocate(t, 16 * t.width * h, if t.exr && !t.denoised {
+        let image = allocate(t, 16 * t.width * h, if (t.exr && !t.denoised) || t.noise {
             storage + flags.COPY_SRC
         } else {
             storage
@@ -2432,9 +2441,94 @@ func exrRows(pixels: browser.Value, first: f64, rows: f64, width: f64, sources: 
     return out
 }
 
+// A photo can show the same center-ray channels as a layered negative.
+// Noise uses the relative standard error of the original color samples.
+func planViews(t: browser.Value, requested: browser.Value, focus: f64) {
+    let env = browser.Global()
+    check(t.encode && env.Array.isArray(requested) && requested.length > 0 && requested.length <= 5, "Expected one to five photo views")
+    let names = ["albedo", "normals", "depth", "objects", "noise"]
+    t.inspect = []
+    t.midDepth = env.Math.max(focus, 0.000001)
+    for i in 0..requested.length {
+        let key = requested[i]
+        check(names.includes(key) && requested.indexOf(key) == i, "Unknown or repeated photo view")
+        t.inspect.push(browser.Object.{ key: key })
+        if key == "objects" {
+            t.labels = true
+        }
+        if key == "noise" {
+            t.noise = true
+        } else {
+            t.layers = true
+        }
+    }
+}
+
+func albedoByte(x: f64) -> f64 {
+    if x <= 0.0031308 {
+        return 3294.6 * x
+    }
+    return 255 * (1.055 * browser.Global().Math.pow(x, 1 / 2.4) - 0.055)
+}
+
+// One block covers full-width rows. Use the shared readback before
+// unmapping it. The texture copy can have padding, the layers never do.
+func viewRows(t: browser.Value, pixels: browser.Value, first: f64, n: f64, words: f64, raw: f64) {
+    let m = browser.Global().Math
+    let side = t.width
+    for view in t.inspect {
+        let ctx = view.ctx
+        let image = ctx.createImageData(side, n)
+        let dst = image.data
+        for i in 0..(side * n) {
+            let k = 4 * i
+            dst[k + 3] = 255
+            if view.key == "noise" {
+                let p = raw + k
+                let x = pixels[p]
+                let y = pixels[p + 1]
+                let z = pixels[p + 2]
+                let spread = m.sqrt(pixels[p + 3] / m.max(0.00000000000000000001, x * x + y * y + z * z))
+                // Black at zero, cyan at 1/16, yellow at 1/4, red at one.
+                let u = 4 * m.sqrt(spread)
+                dst[k] = 255 * (u - 1)
+                dst[k + 1] = 255 * m.min(u, (4 - u) * 0.5)
+                dst[k + 2] = 255 * m.min(u, 2 - u)
+                continue
+            }
+            let a = words + 8 * i
+            let depth = pixels[a]
+            if depth == 0 {
+                continue
+            }
+            if view.key == "objects" {
+                // An odd multiplier permutes all 24 bits of the instance ID.
+                let label = (pixels[a + 7] * 10368889) % 16777216
+                dst[k] = label & 255
+                dst[k + 1] = (label >> 8) & 255
+                dst[k + 2] = label >> 16
+            } else if view.key == "depth" {
+                let intensity = 255 * t.midDepth / (t.midDepth + depth)
+                dst[k] = intensity
+                dst[k + 1] = intensity
+                dst[k + 2] = intensity
+            } else if view.key == "normals" {
+                for j in 0..3 {
+                    dst[k + j] = 127.5 * (1 + pixels[a + 1 + j])
+                }
+            } else {
+                for j in 0..3 {
+                    dst[k + j] = albedoByte(pixels[a + 4 + j])
+                }
+            }
+        }
+        ctx.putImageData(image, 0, first)
+    }
+}
+
 // Read the final accumulation in blocks of at most 8 MiB. A Blob owns
 // each completed block before the staging buffer is unmapped and reused.
-func linearFile(t: browser.Value) {
+func readFiles(t: browser.Value) {
     let env = browser.Global()
     let u = env.GPUBufferUsage
     let d = t.device
@@ -2447,18 +2541,32 @@ func linearFile(t: browser.Value) {
     } else {
         w * 16
     }
-    let copies = if t.layers {
+    var copies = if t.layers {
         3
     } else {
         1
+    }
+    if t.denoised && t.noise {
+        copies += 1
+    }
+    let result = browser.Object.{  }
+    if t.inspect {
+        result.views = browser.Object.{  }
+        for view in t.inspect {
+            let canvas = browser.New(env.OffscreenCanvas, w, t.height)
+            view.ctx = canvas.getContext("2d", browser.Object.{ alpha: false, colorSpace: "srgb" })
+            check(view.ctx, "Expected a photo view context")
+        }
     }
     let step = m.min(t.rows, m.max(1, m.floor(8388608 / (stride * copies))))
     let read = allocate(t, step * stride * copies, u.MAP_READ + u.COPY_DST, false)
     var names = ["B", "G", "R"]
     var sources = [2, 1, 0]
-    if t.layers {
+    if t.exr == "layers" {
         names = ["B", "G", "N.X", "N.Y", "N.Z", "R", "Z", "albedo.B", "albedo.G", "albedo.R", "objectID"]
         sources = [2, 1, 5, 6, 7, 0, 4, 10, 9, 8, 11]
+    }
+    if t.layers {
         t.planes = allocate(t, 2 * step * stride, u.STORAGE + u.COPY_SRC, false)
         let entries = t.layerEntries
         for i in 0..entries.length {
@@ -2468,7 +2576,10 @@ func linearFile(t: browser.Value) {
         }
         t.layerGroup = d.createBindGroup(browser.Object.{ layout: t.trace.getBindGroupLayout(0), entries: entries })
     }
-    let pieces = [exrHeader(w, t.height, names)]
+    let pieces = []
+    if t.exr {
+        pieces.push(exrHeader(w, t.height, names))
+    }
     var row = 0
     for strip in t.dispatches {
         var at = 0
@@ -2479,10 +2590,13 @@ func linearFile(t: browser.Value) {
             let n = m.min(step, strip.rows - at)
             let bytes = n * stride
             let enc = d.createCommandEncoder()
+            var raw = 0
             if t.denoised {
                 enc.copyTextureToBuffer(browser.Object.{ texture: t.clean, origin: [0, row] }, browser.Object.{ buffer: read, bytesPerRow: stride }, [w, n])
-            } else {
-                enc.copyBufferToBuffer(strip.image, at * stride, read, 0, bytes)
+                raw = bytes * (copies - 1)
+            }
+            if t.noise || (t.exr && !t.denoised) {
+                enc.copyBufferToBuffer(strip.image, at * w * 16, read, raw, n * w * 16)
             }
             if t.layers {
                 layerRows(t, enc, read, row, n, bytes)
@@ -2490,7 +2604,12 @@ func linearFile(t: browser.Value) {
             d.queue.submit([enc.finish()])
             browser.Await(read.mapAsync(env.GPUMapMode.READ, 0, bytes * copies))
             let pixels = browser.New(env.Float32Array, read.getMappedRange(0, bytes * copies))
-            pieces.push(browser.New(env.Blob, [exrRows(pixels, row, n, w, sources, stride / 4)]))
+            if t.exr {
+                pieces.push(browser.New(env.Blob, [exrRows(pixels, row, n, w, sources, stride / 4)]))
+            }
+            if t.inspect {
+                viewRows(t, pixels, row, n, bytes / 4, raw / 4)
+            }
             read.unmap()
             row += n
             at += n
@@ -2500,7 +2619,20 @@ func linearFile(t: browser.Value) {
     if cancelled(t) {
         return null
     }
-    return browser.New(env.Blob, pieces, browser.Object.{ type: "image/x-exr" })
+    if t.exr {
+        result.exr = browser.New(env.Blob, pieces, browser.Object.{ type: "image/x-exr" })
+    }
+    if t.inspect {
+        for view in t.inspect {
+            let canvas = view.ctx.canvas
+            result.views[view.key] = browser.Await(canvas.convertToBlob(browser.Object.{ type: "image/png" }))
+            canvas.width = 1
+            if cancelled(t) {
+                return null
+            }
+        }
+    }
+    return result
 }
 
 func printFrame(t: browser.Value, enc: browser.Value) {
@@ -2950,8 +3082,8 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
     if t.importance {
         source = litSkyKernel(source, t.panes.length > 0, t.stratified)
     }
-    if t.guided {
-        source = guideKernel(source)
+    if t.guided || t.noise {
+        source = guideKernel(source, t.guided)
     }
     if t.bands > 1 {
         source = bandKernel(source)
@@ -3102,11 +3234,16 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
             o.progress(info.samples, t.samples)
         }
     }
-    if t.exr && !info.cancelled {
+    if (t.exr || t.inspect) && !info.cancelled {
         let startRead = clock.now()
-        let file = browser.Await(linearFile(t))
-        if file {
-            info.exr = file
+        let files = browser.Await(readFiles(t))
+        if files {
+            if t.exr {
+                info.exr = files.exr
+            }
+            if t.inspect {
+                info.views = files.views
+            }
             info.exportMs = clock.now() - startRead
             info.elapsedMs = clock.now() - t.start
         } else {
@@ -3121,6 +3258,9 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
             info.pngMs = clock.now() - startPNG
         } else {
             info.exr = null
+            if t.inspect {
+                info.views = null
+            }
             info.cancelled = true
         }
         info.elapsedMs = clock.now() - t.start
@@ -3151,8 +3291,15 @@ func shoot(world: browser.Value, options: browser.Value, encode: browser.Value) 
     t.layers = t.exr == "layers"
     t.denoised = t.exr == "denoised"
     check(browser.Type(t.exr) == "boolean" || t.layers || t.denoised, "Expected exr to be a boolean, layers or denoised")
+    if (o.views ?? null) != null {
+        planViews(t, o.views, if meta.values[31] > 0 {
+            meta.values[31]
+        } else {
+            world.camera.distance ?? 1
+        })
+    }
     t.objectID = o.objectID ?? null
-    check(t.objectID == null || (t.layers && browser.Type(t.objectID) == "function"), "Expected an objectID callback for layered OpenEXR")
+    check(t.objectID == null || ((t.exr == "layers" || t.labels) && browser.Type(t.objectID) == "function"), "Expected an objectID callback for the objects view or a layered OpenEXR")
     t.mapped = o.textured ?? true
     t.panes = o.panes ?? []
     check(env.Array.isArray(t.panes), "Expected an array of thin glass panes")
@@ -3160,6 +3307,7 @@ func shoot(world: browser.Value, options: browser.Value, encode: browser.Value) 
     t.settings = printSettings(t, o)
     t.glare = t.settings[4] > 0
     t.samples = integer(o.samples ?? 32, 1, 4096)
+    check(!t.noise || t.samples >= 2, "Noise view needs at least two samples")
     t.bias = if (o.rayBias ?? null) == null {
         0
     } else {

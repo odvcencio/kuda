@@ -714,6 +714,31 @@ The default photo takes 64 Sobol samples with three bounces and guided filtering
 
 The photo uses a private 8-bit RGBA or BGRA target. It leaves the live canvas at its original size. If the browser resizes the canvas during an exposure, the scene keeps the original textures until the exposure finishes or is cancelled. It then applies the latest size on the next visible frame. Set `width` or `height` to change the file resolution. Both dimensions must be whole pixels at the live aspect ratio. For example, set `width: 2560` on a 16 by 9 scene to get a 2560 by 1440 file. The PNG encoder needs an `OffscreenCanvas` and memory for a full image. `shot.pngMs` reports readback and encoding time. To display intermediate samples or supply a GPU target, use [`render.capture`](#trace-a-still).
 
+## Inspect a photo
+
+To find the source of a dark patch, compare the finished PNG with the base color and surface directions from the same exposure.
+
+```kd
+let opts = browser.Object.{ views: ["albedo", "normals", "noise"] }
+let shot = browser.Await(render.photo(world, opts))
+if !shot.cancelled {
+    let url = browser.Global().URL
+    preview.src = url.createObjectURL(shot.views.albedo)
+}
+```
+
+Pass one to five different names in `views`. Each requested view is a full-size PNG Blob in `shot.views`. You can also request any of the OpenEXR options. Revoke the URL when you replace the image.
+
+| Name | What to look for |
+|---|---|
+| `albedo` | Base color in sRGB before lighting or grading. A stain here comes from the material. |
+| `normals` | Red, green and blue show the world X, Y and Z components of the shading normal. Zero is mid-gray. Look for seams and flipped surfaces. |
+| `depth` | Near surfaces are light. The focus distance is mid-gray. With focus set to zero, the view uses the camera distance. |
+| `objects` | Each instance ID has its own color. Use the same `objectID` callback as for a [layered negative](#separate-the-subject-from-the-background). |
+| `noise` | Estimated relative error in the original RGB samples, before filtering. Black means zero, cyan about 6%, yellow 25% and red 100% or more. Use at least two samples. |
+
+The four surface views share one pass through the pixel centers. Misses are black. The noise view uses the full exposure, including edges, blur and sky. It estimates sampling variation, so a bright area suggests where more samples may help. Each view needs a four-byte canvas pixel during export. Request only the views you need. `shot.exportMs` includes their readback and encoding.
+
 ## Trace a still
 
 Import `std.render` in the same browser module. After the first draw, call `render.capture(world, browser.Object.{ samples: 64, bounces: 3 })` to trace the current pose into the canvas. Wait for the returned promise before starting another capture or destroying the scene. Pause animation and camera input during capture so live frames do not overwrite the still. For a [dynamic mesh](WEB_AND_GFX3D.md#draw-opaque-scene3d-meshes-with-gpu-culling), the tracer reads the vertices, pose and lights from the same GPU snapshot. This leaves the original mesh data untouched.
@@ -883,7 +908,7 @@ let trace = browser.Await(render.capture(world, shot))
 
 The extra channels describe the first opaque surface under the pixel center. A pinhole ray passes through thin sheets and ignores analytical lights. Misses give zero in all eight channels. The camera and geometry use the sample nearest the middle of the shutter, choosing the later sample in a tie. This keeps edges sharp for selection. The mask does not include reflections, blur or partial pixel coverage.
 
-By default each ID is the joint index plus one. The optional callback receives the source mesh, zero-based instance row and joint index. Return an integer from 1 through 16777215. The tracer calls it once for each selected instance, including thin panes. Use `objectID` only with `exr: "layers"`.
+By default each ID is the joint index plus one. The optional callback receives the source mesh, zero-based instance row and joint index. Return an integer from 1 through 16777215. The tracer calls it once for each selected instance, including thin panes. Use `objectID` with `exr: "layers"` or the [objects view](#inspect-a-photo).
 
 A 3840 by 2160 file takes about 348 MiB. The extra pass runs once after the exposure and shares the same scene buffers. It reads the film back in blocks of at most 8 MiB.
 

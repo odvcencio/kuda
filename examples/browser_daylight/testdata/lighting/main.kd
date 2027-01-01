@@ -4607,6 +4607,96 @@ func windowPhoto(device: browser.Value) {
     return result
 }
 
+func photoViews(device: browser.Value) {
+    let env = browser.Global()
+    let s = fixture(device)
+    s.config.environment = browser.Object.{  }
+    let target = s.config.meshes[0]
+    target.joints[0] = 1
+    target.rows[5] = 1
+    target.rows.set([1, 0.25, 0.0625], 16)
+    target.surface[3] = 8
+    let r = open(s)
+    let c = browser.Object.{ matrix: s.frame, eye: [0, 0, 0], distance: 2, lens: 35, stop: 8 }
+    let world = browser.Object.{ renderer: r, camera: c, config: s.config }
+    scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+    let keys = ["albedo", "normals", "depth", "objects", "noise"]
+    let o = browser.Object.{ width: 129, rowsPerBuffer: 37, textured: false, samples: 8, aperture: 0, lights: [], bounces: 0, sky: [0.03125, 0.125, 4], denoiser: "wavelet", denoise: 0.035, views: keys, exr: "denoised", grain: 0 }
+    let shot = browser.Await(render.photo(world, o))
+    let plates = shot.views
+    let center = 4 * (64 * 129 + 64)
+    let probes = []
+    for name in keys {
+        let rgba = browser.Await(pngPixels(plates[name], 129))
+        expect(rgba[0] == 0 && rgba[1] == 0 && rgba[2] == 0 && rgba[3] == 255, "Expected black behind the surface")
+        probes.push(env.Array.from(rgba.slice(center, center + 3)))
+    }
+    let flat = browser.Await(pngPixels(plates.noise, 129))
+    var maximum = 0
+    for i in 0..(129 * 129) {
+        for j in 0..3 {
+            maximum = env.Math.max(maximum, flat[4 * i + j])
+        }
+    }
+    let expected = [[255, 137, 71], [128, 128, 255], [128, 128, 128], [242, 110, 60], [0, 0, 0]]
+    for i in 0..5 {
+        for j in 0..3 {
+            expect(env.Math.abs(probes[i][j] - expected[i][j]) <= 1, "Unexpected inspection pixel")
+        }
+    }
+    expect(maximum > 200 && shot.bands == 4, "Noise should reveal the sampled edge across bands")
+    let raw = browser.New(env.Uint8Array, browser.Await(shot.exr.arrayBuffer()))
+    let bare = env.Object.assign(browser.Object.{  }, o)
+    bare.views = null
+    let same = browser.Await(render.photo(world, bare))
+    let other = browser.New(env.Uint8Array, browser.Await(same.exr.arrayBuffer()))
+    expect(raw.length == other.length && raw.every(|v: f64, i: f64| v == other[i]), "Inspection changed the filtered OpenEXR")
+    let image = browser.Await(pngPixels(shot.png, 129))
+    let before = browser.Await(pngPixels(same.png, 129))
+    expect(image.every(|v: f64, i: f64| v == before[i]), "Inspection changed the photo")
+    o.views = ["objects", "noise"]
+    o.exr = "layers"
+    o.denoise = 0
+    o.objectID = |item: browser.Value, row: f64, joint: f64| 16777215
+    let named = browser.Await(render.photo(world, o))
+    let ids = browser.Await(pngPixels(named.views.objects, 129))
+    expect(named.exr.size == 491 + 16 * 129 + 44 * 129 * 129 && ids[center] != probes[3][0], "Custom object ID and layer layout")
+    let linear = browser.New(env.Uint8Array, browser.Await(named.exr.arrayBuffer()))
+    o.views = null
+    let layered = browser.Await(render.photo(world, o))
+    let untouched = browser.New(env.Uint8Array, browser.Await(layered.exr.arrayBuffer()))
+    expect(linear.every(|v: f64, i: f64| v == untouched[i]), "Inspection changed a layered negative")
+    o.objectID = null
+    o.exr = false
+    o.views = ["depth"]
+    o.samples = 1
+    let single = browser.Await(render.photo(world, o))
+    expect(!single.exr && single.views.depth && !single.views.objects, "Unrequested view or negative")
+    let bad = [[], ["noise"], ["albedo", "albedo"], ["unknown"], "depth"]
+    for keysBad in bad {
+        o.views = keysBad
+        let rejected = browser.Try(|unused: browser.Value| {
+            render.photo(world, o)
+            return false
+        }, |err: browser.Value| true)
+        expect(rejected && !r.tracing, "Invalid view request")
+    }
+    let stop = browser.New(env.AbortController)
+    o.views = keys
+    o.samples = 4
+    o.signal = stop.signal
+    o.progress = |i: f64, total: f64| {
+        if i == total {
+            stop.abort()
+        }
+    }
+    let aborted = browser.Await(render.photo(world, o))
+    expect(aborted.cancelled && !aborted.views && !aborted.png && !r.tracing, "Cancelled photo retained a view")
+    scene3d.destroyScene3D(r)
+    s.image.destroy()
+    return browser.Object.{ probes: probes, maximum: maximum, bands: shot.bands, rejected: bad.length }
+}
+
 func run() {
     let env = browser.Global()
     let adapter = browser.Await(env.navigator.gpu.requestAdapter())
@@ -4620,6 +4710,7 @@ func run() {
     report.glare = browser.Await(glareLine(device))
     report.softboxes = browser.Await(panelVisibility(device))
     report.resizePhoto = browser.Await(windowPhoto(device))
+    report.photoViews = browser.Await(photoViews(device))
     report.movingBox = browser.Await(boxChecks(device))
     report.skyBake = browser.Await(skyBake(device))
     report.meshRelief = browser.Await(meshRelief(device))
