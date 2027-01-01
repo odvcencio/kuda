@@ -1211,6 +1211,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
         if s.uvOrigins {
             bindings.push(buf(37, s.uvOrigins))
         }
+        if s.pool && !s.pool.coversAll {
+            bindings.push(buf(128, s.pool.data))
+        }
         s.prime = d.createRenderPipeline(browser.Object.{ layout: "auto", vertex: vertex, fragment: blank, depthStencil: depth })
         s.priming = bind(s, s.prime, bindings)
         test = browser.Object.{ format: "depth24plus", depthCompare: "equal", depthWriteEnabled: false }
@@ -3250,38 +3253,57 @@ func patternShader(patterns: browser.Value) -> str {
 
 // One storage buffer holds feedback words, the virtual-to-physical
 // directory, the reverse map, scheduled jobs and 129 x 129 RGBA8 tiles.
-func poolLayout(pool: browser.Value) -> str {
+func poolLayout(pool: browser.Value, readOnly: bool) -> str {
     let env = browser.Global()
     var code = "const virtualPages=" + env.String(pool.total) + "u;\n"
     code += "const poolSize=" + env.String(pool.capacity) + "u;\n"
     code += "const pageBudget=" + env.String(pool.budget) + "u;\n"
     code += "const feedbackWords=" + env.String(pool.words) + "u;\n"
     code += "struct DetailPool \x7b\n"
-    code += "    requested:array<atomic<u32>,feedbackWords>,\n"
+    if readOnly {
+        code += "    requested:array<u32,feedbackWords>,\n"
+    } else {
+        code += "    requested:array<atomic<u32>,feedbackWords>,\n"
+    }
     code += "    lookup:array<u32,virtualPages>,\n"
     code += "    owners:array<u32,poolSize>,\n"
     code += "    jobs:array<u32,2u*pageBudget>,\n"
     code += "    cursor:u32,\n"
     code += "    texels:array<u32>\n"
     code += "}\n"
-    code += "@group(0) @binding(128) var<storage,read_write> pages:DetailPool;\n"
+    if readOnly {
+        code += "@group(0) @binding(128) var<storage,read> pages:DetailPool;\n"
+    } else {
+        code += "@group(0) @binding(128) var<storage,read_write> pages:DetailPool;\n"
+    }
     return code
 }
 
-func pagedDetail(pool: browser.Value) -> str {
-    var code = poolLayout(pool)
+func pagedDetail(pool: browser.Value, prepass: browser.Value) -> str {
+    var code = poolLayout(pool, pool.coversAll)
+    code += "fn pagePixel(data:Pattern,at:vec2f)->vec2u \x7b\n"
+    code += "    return vec2u(vec2i(floor(at))+vec2i(data.size))%data.size;\n"
+    code += "}\n"
+    code += "fn pageIndex(data:Pattern,pixel:vec2u)->u32 \x7b\n"
+    code += "    let tile=pixel>>vec2u(7);\n"
+    code += "    return data.start+tile.y*((data.size.x+127u)/128u)+tile.x;\n"
+    code += "}\n"
+    if !pool.coversAll {
+        // A missed request costs direct evaluation until a later frame.
+        code += "fn pageSample(frag:vec2f)->bool \x7b\n"
+        code += "    return all((vec2u(frag)&vec2u(7u))==vec2u(0));\n"
+        code += "}\n"
+        code += "fn requestPage(index:u32) \x7b\n"
+        code += "    atomicOr(&pages.requested[index>>5u],1u<<(index&31u));\n"
+        code += "}\n"
+    }
     code += "fn pagedPattern(data:Pattern,maps:texture_2d_array<f32>,uv:vec2f,frag:vec2f)->vec4f \x7b\n"
     code += "    let at=fract(uv)*vec2f(data.size)-.5;\n"
-    code += "    let pixel=vec2u(vec2i(floor(at))+vec2i(data.size))%data.size;\n"
-    code += "    let tile=pixel>>vec2u(7);\n"
-    code += "    let index=data.start+tile.y*((data.size.x+127u)/128u)+tile.x;\n"
-    code += "    let word=index>>5u;\n"
-    code += "    let bit=1u<<(index&31u);\n"
-    // Thin the feedback to one fragment in each 8 x 8 block. Skipping
-    // a request only costs direct evaluation until a later frame.
-    code += "    if all((vec2u(frag)&vec2u(7u))==vec2u(0)) \x7b\n"
-    code += "        atomicOr(&pages.requested[word],bit);\n"
-    code += "    }\n"
+    code += "    let pixel=pagePixel(data,at);\n"
+    code += "    let index=pageIndex(data,pixel);\n"
+    if !pool.coversAll && !prepass {
+        code += "    if pageSample(frag) \x7brequestPage(index);}\n"
+    }
     code += "    let slot=pages.lookup[index];\n"
     code += "    if slot==0u \x7b\n"
     code += "        return patternValue(data,maps,uv);\n"
@@ -3293,16 +3315,30 @@ func pagedDetail(pool: browser.Value) -> str {
     return code
 }
 
-func detailWork(s: browser.Value) -> str {
-    let env = browser.Global()
-    var code = patternShader(s.patterns) + poolLayout(s.pool)
-    code += "fn pageOwner(index:u32)->Pattern \x7b\n"
-    for p in s.patterns {
-        code += "    if index<" + env.String(p.end) + "u \x7breturn patternFor(" + env.String(p.layer) + "u);}\n"
+// If the pool covers the whole layout, fill it in bounded batches.
+// A read-only material shader lets the GPU reject covered fragments
+// before doing any lighting or looking up texture pages.
+func pageSchedule(coversAll: bool) -> str {
+    var code = ""
+    if coversAll {
+        code += "@compute @workgroup_size(1)\n"
+        code += "fn schedulePages() \x7b\n"
+        code += "    let first=pages.cursor;\n"
+        code += "    let count=min(pageBudget,poolSize-first);\n"
+        code += "    for(var i=0u;i<count;i++) \x7b\n"
+        code += "        let page=first+i;\n"
+        code += "        pages.jobs[2u*i]=page;\n"
+        code += "        pages.jobs[2u*i+1u]=page;\n"
+        code += "        pages.lookup[page]=page+1u;\n"
+        code += "        pages.owners[page]=page+1u;\n"
+        code += "    }\n"
+        code += "    pages.cursor=first+count;\n"
+        code += "    launch[0]=17u;\n"
+        code += "    launch[1]=17u;\n"
+        code += "    launch[2]=count;\n"
+        code += "}\n"
+        return code
     }
-    code += "    return patternFor(" + env.String(s.patterns[0].layer) + "u);\n}\n"
-    code += "@group(0) @binding(0) var<storage,read_write> launch:array<u32>;\n"
-    code += "@group(0) @binding(1) var sources:texture_2d_array<f32>;\n"
     code += "var<workgroup> waiting:atomic<u32>;\n"
     code += "var<workgroup> pending:array<u32,pageBudget>;\n"
     code += "\n"
@@ -3350,6 +3386,20 @@ func detailWork(s: browser.Value) -> str {
     code += "    storageBarrier();\n"
     code += "    for(var i=lane;i<feedbackWords;i+=64u) \x7batomicStore(&pages.requested[i],0u);}\n"
     code += "}\n"
+    return code
+}
+
+func detailWork(s: browser.Value) -> str {
+    let env = browser.Global()
+    var code = patternShader(s.patterns) + poolLayout(s.pool, false)
+    code += "fn pageOwner(index:u32)->Pattern \x7b\n"
+    for p in s.patterns {
+        code += "    if index<" + env.String(p.end) + "u \x7breturn patternFor(" + env.String(p.layer) + "u);}\n"
+    }
+    code += "    return patternFor(" + env.String(s.patterns[0].layer) + "u);\n}\n"
+    code += "@group(0) @binding(0) var<storage,read_write> launch:array<u32>;\n"
+    code += "@group(0) @binding(1) var sources:texture_2d_array<f32>;\n"
+    code += pageSchedule(s.pool.coversAll)
     code += "\n"
     code += "// A row and a column of wrapped neighbor texels allow bilinear filtering\n"
     code += "// even when an adjacent page is missing or belongs to another material.\n"
@@ -3385,7 +3435,7 @@ func preparePool(s: browser.Value, options: browser.Value) {
     let words = m.ceil(total / 32)
     let bytes = 4 * (words + total + slots + 2 * jobs + 1 + 129 * 129 * slots)
     require(bytes <= s.device.limits.maxStorageBufferBindingSize, "detail page pool exceeds device storage limit")
-    s.pool = browser.Object.{ total: total, capacity: slots, budget: jobs, words: words, bytes: bytes }
+    s.pool = browser.Object.{ total: total, coversAll: slots == total, capacity: slots, budget: jobs, words: words, bytes: bytes }
 }
 
 func connectPool(s: browser.Value) {
@@ -3437,7 +3487,7 @@ func detailShader(s: browser.Value, cached: bool) -> str {
         code += "    return blendPatches(data,maps,pos,a,b,c,d);\n"
         code += "}\n"
         if cached {
-            code += pagedDetail(s.pool)
+            code += pagedDetail(s.pool, s.prepass)
         }
     }
     code += "// Signed RGBA8 detail is neutral at 128 in every channel. Scale\n"
@@ -3619,7 +3669,22 @@ func lighting(s: browser.Value) -> str {
     code += "    return Varying(f.projection * f.view * p,p.xyz,normal,v.uv*item.surface.yz" + offsetUV + ",item.tint,item.surface.xw);\n"
     code += "}\n"
     code += "@vertex fn surface(v: Vertex) -> Varying " + open + " return transform(v); }\n"
-    code += "@fragment fn prime() " + open + " }\n"
+    if s.prepass && s.pool && !s.pool.coversAll {
+        // Keep storage writes out of the expensive material pass.
+        // Sample requests on an 8 x 8 grid during the depth prepass.
+        code += "@fragment fn prime(v:Varying) \x7b\n"
+        code += "    let dx=dpdx(v.uv); let dy=dpdy(v.uv);\n"
+        code += "    if pageSample(v.clip.xy) \x7b\n"
+        code += "        let data=patternFor(u32(v.mat.x));\n"
+        code += "        if data.size.x>0u && max(length(dx*vec2f(data.size)),length(dy*vec2f(data.size)))<2.5 \x7b\n"
+        code += "            let at=fract(v.uv)*vec2f(data.size)-.5;\n"
+        code += "            requestPage(pageIndex(data,pagePixel(data,at)));\n"
+        code += "        }\n"
+        code += "    }\n"
+        code += "}\n"
+    } else {
+        code += "@fragment fn prime() " + open + " }\n"
+    }
     code += "@fragment fn shade(v: Varying) -> @location(0) vec4f " + open + " return surfaceLight(v); }\n"
     code += "fn surfaceLight(v: Varying) -> vec4f " + open + "\n"
     if s.interiors {
