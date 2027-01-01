@@ -627,6 +627,15 @@ browser.Await(render.capture(world, still))
 
 The default `sampling: "independent"` keeps the original random sequence. Both modes accept 1 to 4096 samples. With one sample the primary ray starts at the pixel center in either mode. A multi-sample Sobol exposure jitters the first ray too.
 
+For a noisy still, try `denoiser: "guided"`. This display filter uses the depth, normal, color and finish of the first hit to smooth light across a surface. It estimates noise from successive samples. It relaxes the surface test where the lens blurs the image. The filter never writes back into the accumulated light.
+
+```kd
+let portrait = browser.Object.{ samples: 64, sampling: "sobol", denoiser: "guided", denoise: 0.05 }
+browser.Await(render.capture(world, portrait))
+```
+
+The default `denoiser: "range"` compares colors alone. Both accept `denoise` from 0 to 1, with 0.05 by default. Set it to 0 for an unfiltered exposure. The guided filter needs eight additional GPU bytes per pixel. One-sample captures use the range filter. A guide records one lens sample, so thin silhouettes and reflections can still blur. Use more samples or reduce `denoise` to retain more detail.
+
 By default the tracer borrows the scene's textures for the duration of the exposure. Each hit keeps its instance UV rectangle, decal pigment and finish, fine detail and grain relief. The tracer projects a camera pixel onto the triangle to filter the extra maps. For later bounces it estimates the footprint with a wider cone.
 
 If the scene supplies `openPBR`, the tracer uses the same opaque material layers as the live view at every bounce. For example, a brushed metal panel keeps the direction of its highlights in a mirror. The tracer samples the base and coat separately from the light sources. For a smoother reflection, increase `samples`.
