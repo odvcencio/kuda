@@ -489,10 +489,51 @@ func fs_mmap_ro(path: str) -> ![]u8 {
     return borrow(addr, n).bytes()
 }
 
+func fs_mmap_ro_random(path: str) -> ![]u8 {
+    return fs_mmap_ro(path)
+}
+
 func fs_munmap(view: []u8) {
     if view.len > 0 {
         UnmapViewOfFile((&view[0]) as usize)
     }
+}
+
+// Open/create path and map [0, size) read/write shared across processes.
+// Callers must coordinate initial creation/growth across processes so two
+// openers do not race on SetEndOfFile against a live view; newly extended
+// bytes are not portably zero-filled by Windows.
+func fs_mmap_rw_shared(path: str, size: usize) -> ![]mut u8 {
+    if size == 0 {
+        return lend(0, 0)
+    }
+    if (size as i64) < 0 {
+        fail 22
+    }
+    let fd = fs_open_rw(path)?
+    defer fs_close(fd)
+    let file = winHandle(fd as usize)
+    let cur = fs_fsize(fd)?
+    if cur < (size as u64) {
+        if (SetFilePointerEx(file, size, 0, 0) as u32) == 0 {
+            fail winError()
+        }
+        if (SetEndOfFile(file) as u32) == 0 {
+            fail winError()
+        }
+    }
+    let hi = (size >> 32) & 0xffffffff
+    let lo = size & 0xffffffff
+    let mapping = CreateFileMappingW(file, 0, 4, hi, lo, 0) // PAGE_READWRITE
+    if mapping == 0 {
+        fail winError()
+    }
+    defer CloseHandle(mapping)
+    let addr = MapViewOfFile(mapping, 0xf001f, 0, 0, size) // FILE_MAP_ALL_ACCESS
+    if addr == 0 {
+        fail winError()
+    }
+    return lend(addr, size)
 }
 
 func mem_map_rw(size: usize) -> ![]mut u8 {
@@ -515,6 +556,33 @@ func mem_unmap(view: []mut u8) {
     }
     VirtualFree((&view[0]) as usize, 0, 0x8000)
 }
+
+func mem_discard(buf: []mut u8) {
+    if buf.len < 4096 {
+        return
+    }
+    let addr = (&buf[0]) as usize
+    let end = addr + buf.len
+    if end < addr {
+        return
+    }
+    let start = (addr + 4095) & (0xffffffffffffffffusize ^ 4095usize)
+    let alignedEnd = end & (0xffffffffffffffffusize ^ 4095usize)
+    if start < addr || alignedEnd <= start {
+        return
+    }
+    VirtualAlloc(start, alignedEnd - start, 0x80000, 4) // MEM_RESET
+}
+
+func fs_pipe_packets() -> !u64 {
+    fail 38
+}
+
+func fs_fadvise_dontneed(fd: i32, off: u64, len: u64) {}
+
+func fs_fadvise_willneed(fd: i32, off: u64, len: u64) {}
+
+func fs_fadvise_sequential(fd: i32, off: u64, len: u64) {}
 
 func fs_exists(path: str) -> bool {
     var buf: [4096]u16
@@ -931,6 +999,76 @@ func proc_spawn(bin: str, args: []str) -> !i32 {
     defer CloseHandle(child)
     WaitForSingleObject(child, 0xffffffff)
     return winStatus(child)?
+}
+
+// Slot table for async children: winAsyncHandles holds 0 (free), -1 (reserved
+// before winStart), or the native HANDLE; winAsyncToken publishes a
+// generation-tagged ID so stale or repeated waits cannot claim a recycled slot.
+var winAsyncHandles: [256]i64
+
+var winAsyncToken: [256]i64
+
+var winAsyncGen: [256]u32
+
+func proc_spawn_async(bin: str, args: []str) -> !u64 {
+    if bin.len == 0 {
+        fail 22
+    }
+    var slot = winAsyncHandles.len
+    for i in 0..winAsyncHandles.len {
+        if atomic.load_i64(&winAsyncHandles[i]) == 0 && atomic.cas_i64(&mut winAsyncHandles[i], 0, -1) {
+            slot = i
+            break
+        }
+    }
+    if slot == winAsyncHandles.len {
+        fail 24
+    }
+    let started = winStart(bin, args, winHandle(0), winHandle(1), winHandle(2))
+    if started.err != 0 {
+        atomic.store_i64(&mut winAsyncHandles[slot], 0)
+        fail started.err
+    }
+    let child = started.val
+    if child == 0 {
+        atomic.store_i64(&mut winAsyncHandles[slot], 0)
+        fail 22
+    }
+    var gen = winAsyncGen[slot] + 1
+    if gen == 0 {
+        gen = 1
+    }
+    winAsyncGen[slot] = gen
+    let token = ((slot as u64) + 1) | ((gen as u64) << 32)
+    atomic.store_i64(&mut winAsyncHandles[slot], child as i64)
+    atomic.store_i64(&mut winAsyncToken[slot], token as i64)
+    return token
+}
+
+func proc_wait_async(handle: u64) -> !i32 {
+    let slotPlusOne = handle & 0xffffffff
+    let gen = handle >> 32
+    if slotPlusOne == 0 || slotPlusOne > (winAsyncHandles.len as u64) || gen == 0 {
+        fail 22
+    }
+    let slot = (slotPlusOne - 1) as usize
+    if !atomic.cas_i64(&mut winAsyncToken[slot], handle as i64, 0) {
+        fail 22
+    }
+    let child = atomic.load_i64(&winAsyncHandles[slot]) as usize
+    atomic.store_i64(&mut winAsyncHandles[slot], 0)
+    if child == 0 {
+        fail 22
+    }
+    let w = WaitForSingleObject(child, 0xffffffff) as u32
+    if w != 0 {
+        let err = winError()
+        CloseHandle(child)
+        fail err
+    }
+    let st = winStatus(child)
+    CloseHandle(child)
+    return st?
 }
 
 // A process cannot replace its program. Wait for the other one and end with
