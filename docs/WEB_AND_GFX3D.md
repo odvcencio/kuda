@@ -398,7 +398,7 @@ kuda build --target=browser --compact counter.kd counter.js
 
 ### The language of the browser target
 
-To ship text such as WGSL with the module, write `@export("SHADER")` above `const Shader: str = @embed_str("paint")`. Run `kuda build --target=browser --embed paint=paint.wgsl paint.kd paint.mjs`. Pass the same `--embed` arguments to `check`. The compiler quotes the UTF-8 content and preserves line breaks. Embedded files together can occupy up to 1 MiB and the emitted module must also fit in 1 MiB.
+To ship text such as WGSL with the module, write `@export("SHADER")` above `const Shader: str = @embed_str("paint")`. Run `kuda build --target=browser --embed paint=paint.wgsl paint.kd paint.mjs`. Pass the same `--embed` arguments to `check`. The compiler quotes the UTF-8 content and preserves line breaks. Embedded files together can occupy up to 1 MiB. The emitted module can occupy up to 4 MiB, including linked Kuda code and the encoded assets. Both commands check this limit. A failed build leaves an existing output file intact.
 
 Import `x.browser` to use browser operations. A library can omit `main` if it exports a function or a constant. An entry package with `func main()` calls it once on load. An entry with only the browser host and no exports becomes a classic script. Load builds with imports or exports as ES modules.
 
