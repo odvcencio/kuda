@@ -447,10 +447,153 @@ func settle(state: browser.Value) {
     }
 }
 
+// Compare complete images outside the timing loop. Hold the camera and
+// noise phase fixed, and clear temporal history on every draw so only
+// changes to the set of resident pages can move the image.
+func drawProbe(state: browser.Value, step: f64) {
+    sample(state, step, null)
+    state.frame[66] = 0.5
+    scene3d.resetHistory(state.renderer)
+    scene3d.renderScene3D(state.renderer, state.frame, state.pose, state.lights)
+}
+
+func feedback(state: browser.Value) {
+    let t = state.renderer.paging
+    if t && t.pending {
+        browser.Await(t.pending)
+    }
+    if t && t.report.failed {
+        browser.Throw(browser.New(browser.Global().Error, "Geometry readback failed"))
+    }
+}
+
+func settledPose(state: browser.Value, step: f64) {
+    let t = state.renderer.paging
+    for i in 0..160 {
+        drawProbe(state, step)
+        browser.Await(feedback(state))
+        if !t || t.queued.length == 0 {
+            return
+        }
+    }
+    browser.Throw(browser.New(browser.Global().Error, "Camera did not settle in 160 draws"))
+}
+
+func capture(state: browser.Value, step: f64, target: browser.Value) {
+    let env = browser.Global()
+    let device = state.renderer.device
+    let image = target.context.getCurrentTexture()
+    drawProbe(state, step)
+    let enc = device.createCommandEncoder()
+    enc.copyTextureToBuffer(browser.Object.{ texture: image }, browser.Object.{ buffer: target.buffer, bytesPerRow: image.width * 4 }, [image.width, image.height])
+    device.queue.submit([enc.finish()])
+    browser.Await(target.buffer.mapAsync(env.GPUMapMode.READ))
+    let pixels = browser.New(env.Uint8Array, target.buffer.getMappedRange()).slice()
+    target.buffer.unmap()
+    browser.Await(feedback(state))
+    return pixels
+}
+
+func changed(a: browser.Value, b: browser.Value) -> browser.Value {
+    let m = browser.Global().Math
+    var pixels = 0
+    var visible = 0
+    var peak = 0
+    for i in 0..(a.length / 4) {
+        let at = i * 4
+        let delta = m.max(m.abs(a[at] - b[at]), m.abs(a[at + 1] - b[at + 1]), m.abs(a[at + 2] - b[at + 2]))
+        if delta > 0 {
+            pixels += 1
+            peak = m.max(peak, delta)
+            if delta >= 8 {
+                visible += 1
+            }
+        }
+    }
+    return browser.Object.{ changed: pixels, delta8: visible, peak: peak }
+}
+
+func checkCuts(state: browser.Value, target: browser.Value) {
+    let route = state.route
+    let count = route.shots.length
+    let predict = state.predict
+    state.end = count * route.length + 1
+    var stable = 0
+    var held = 0
+    let shots = []
+    for i in 0..count {
+        let cut = 60 + (i + 1) * route.length
+        state.predict = false
+        browser.Await(settledPose(state, cut - 1))
+        let before = browser.Await(capture(state, cut - 1, target))
+        state.predict = predict
+        for j in 0..(state.lead - 1) {
+            drawProbe(state, cut - 1)
+            browser.Await(feedback(state))
+        }
+        let outgoing = changed(before, browser.Await(capture(state, cut - 1, target)))
+        let first = browser.Await(capture(state, cut, target))
+        browser.Await(settledPose(state, cut))
+        let incoming = changed(first, browser.Await(capture(state, cut, target)))
+        if outgoing.changed == 0 {
+            held += 1
+        }
+        if incoming.changed == 0 {
+            stable += 1
+        }
+        shots.push(browser.Object.{ from: route.shots[i][0], to: state.info.shot, outgoing: outgoing, incoming: incoming })
+    }
+    let pages = state.info.geometryPages
+    let active = !predict || (state.info.prefetches == count && pages.cuts == count)
+    let r = state.renderer
+    return browser.Object.{ passed: held == count && stable == count && active, width: r.width, height: r.height, lead: state.lead, firstFrameMatches: stable, outgoingMatches: held, shots: shots, terrain: state.info }
+}
+
+func cutSummary(report: browser.Value) -> str {
+    let env = browser.Global()
+    let count = report.shots.length
+    let result = if report.passed {
+        "Matched"
+    } else {
+        "Mismatch"
+    }
+    var line = "High Pass   ·   " + result + "\n"
+    line += report.firstFrameMatches + "/" + count + " first frames   ·   " + report.outgoingMatches + "/" + count + " outgoing\n\n"
+    line += "Arrival       Changed pixels\n"
+    for shot in report.shots {
+        line += shot.to.padEnd(14) + env.String(shot.incoming.changed) + "\n"
+    }
+    line += "\n" + report.width + " × " + report.height + "   ·   H hide"
+    return line
+}
+
+func verify(device: browser.Value, context: browser.Value, canvas: browser.Value, params: browser.Value) {
+    let env = browser.Global()
+    if env.Number(params.get("view") ?? 0) != 0 {
+        browser.Throw(browser.New(env.Error, "Remove view to check all three cuts"))
+    }
+    env.document.body.className = "live hud"
+    let state = browser.Await(setup(device, context, canvas, params, 0))
+    let usage = env.GPUBufferUsage
+    let buffer = device.createBuffer(browser.Object.{ size: canvas.width * canvas.height * 4, usage: usage.COPY_DST + usage.MAP_READ })
+    env.document.querySelector("pre").textContent = "High Pass · Comparing camera cuts…"
+    let target = browser.Object.{ context: context, buffer: buffer }
+    let report = browser.Await(checkCuts(state, target).finally(|| {
+        buffer.destroy()
+        scene3d.destroyScene3D(state.renderer)
+    }))
+    env.addEventListener("keydown", |event: browser.Value| {
+        if event.code == "KeyH" && !event.repeat {
+            env.document.body.classList.toggle("hud")
+        }
+    })
+    return report
+}
+
 func main() {
     let env = browser.Global()
     if env.document {
-        env.highPass = browser.Object.{ setup: setup, sample: sample, settle: settle }
+        env.highPass = browser.Object.{ setup: setup, sample: sample, settle: settle, verify: verify, summary: cutSummary }
     } else {
         env.onmessage = |event: browser.Value| {
             browser.Try(|unused: browser.Value| {

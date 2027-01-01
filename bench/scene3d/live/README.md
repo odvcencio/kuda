@@ -84,6 +84,7 @@ A worker generates a 1,025 × 1,025 grid with 2,097,152 triangles, 2,048 × 2,04
 | [Streamed](http://localhost:3131/?terrain&target&timings) | The camera draws from a cache of 255 geometry pages. The GPU requests more detail as the view moves. |
 | [Resident](http://localhost:3131/?terrain&resident&target&timings) | The full mesh stays on the GPU and casts shadows. The cameras, lighting and materials stay the same. |
 | [Live measurement](http://localhost:3131/?terrain&live&measure&timings) | Follow browser callbacks for 54 seconds. Add `sample` to stop after six seconds. |
+| [Camera cut check](http://localhost:3131/?terrain&check) | Compare each incoming image with its settled view and check the outgoing view for lost detail. Press **H** to hide the results. |
 
 The scheduled runs cover 600 steps, 200 per view. Add `long` for 3,600 steps or `view=1`, `view=2` or `view=3` to hold the opening pose of one view. In streamed mode, try `pages=127` to reduce the cache or `overview=128` to reduce the shadow mesh. Use an odd page count from 3 to 1,023. The overview accepts powers of two from 16 through 512, or 0 to use the root page.
 
@@ -92,6 +93,14 @@ High Pass starts loading the next view 24 steps before a scheduled cut or 0.4 se
 `terrain.prefetches` counts predictions started. Compare `terrain.geometryPages.cuts` with `prefetchUploads` and `prefetchRestarts` in the same report. The reserve counts toward GPU geometry bytes. See [how to preload a shot](../../../docs/BROWSER_SCENE.md#load-geometry-before-a-camera-cut) to use this in your own scene.
 
 Compare `terrain.geometryBytes` with `terrain.sourceBytes`. These count GPU geometry buffers only. Streaming also keeps the hierarchy in CPU memory, reported separately as `terrain.geometryPages.hostBytes`. High Pass gathers page vertices from the original grid into one buffer, measured by `terrain.geometryPages.stagingBytes`. Add `vertexCopies` to keep separate CPU vertex arrays on every page. The totals in `geometryPages` include warm-up. The counters `terrain.uploads`, `terrain.uploadBytes`, `terrain.evictions` and `terrain.samples` start after warm-up. Check `terrain.setupMs` for the one-time cost of generating and preparing the scene.
+
+### Check for late geometry
+
+The [camera cut check](http://localhost:3131/?terrain&check) holds each outgoing camera still, clears temporal history and fixes the grain phase. It reads the 2560 × 1440 color buffer before and after loading ahead, then compares the first frame after the cut with the image once geometry uploads stop. This includes the return to the opening shot. The readbacks run outside the timing benchmark.
+
+Look for three matching first frames and three matching outgoing views. In `window.fieldResult.shots`, `changed` counts pixels with any RGB difference, `delta8` counts pixels with a difference of at least 8 in any color channel and `peak` is the largest channel difference out of 255. The check passes only if every pair matches exactly.
+
+Try [disabling prefetch](http://localhost:3131/?terrain&check&prefetch=0) as a control. With the default cache, expect mismatches on arrival. [Keeping the full mesh resident](http://localhost:3131/?terrain&check&resident) should give stable images. A match measures stability at the selected detail level. A coarse mesh can be stable too.
 
 ## Harmonic Wave Field
 
