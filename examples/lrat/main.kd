@@ -4,6 +4,186 @@ var lastId: u64
 
 var full: bool
 
+var showStats: bool
+
+var liveClauses: usize
+
+var peakLiveClauses: usize
+
+var proofBytes: u64
+
+var statusBuf: [8192]u8
+
+// Stats-aware wrappers over input.kd so proof byte counts are exact across
+// both pipes and files without modifying input.kd or affecting default runs.
+func peekP() -> usize uses /fs:ro, /io/stdin:ro {
+    if !showStats {
+        return peek()
+    }
+    if cursor == filled {
+        let c = peek()
+        if !ioError && filled > 0 {
+            proofBytes += filled as u64
+        }
+        return c
+    }
+    return input[cursor] as usize
+}
+
+func skipSpaceP() -> usize uses /fs:ro, /io/stdin:ro {
+    if !showStats {
+        return skipSpace()
+    }
+    var c = peekP()
+    while space(c) {
+        cursor += 1
+        c = peekP()
+    }
+    return c
+}
+
+func decimalP() -> u64 uses /fs:ro, /io/stdin:ro {
+    var c = skipSpaceP()
+    let negative = c == ByteMinus
+    if negative {
+        cursor += 1
+        c = peekP()
+    }
+    guard c >= ByteZero && c <= ByteNine else {
+        return Bad
+    }
+    var value: u64
+    while c >= ByteZero && c <= ByteNine {
+        let digit = (c - ByteZero) as u64
+        guard value <= (MaxId - digit) / 10 else {
+            return Bad
+        }
+        value = value * 10 + digit
+        cursor += 1
+        c = peekP()
+    }
+    guard space(c) || c == End else {
+        return Bad
+    }
+    if negative {
+        return value * 2 + 1
+    }
+    return value * 2
+}
+
+func numberP() -> u64 uses /fs:ro, /io/stdin:ro {
+    if !showStats {
+        return number()
+    }
+    if !binary {
+        return decimalP()
+    }
+    if cursor < filled && input[cursor] < 128 {
+        let small = input[cursor]
+        cursor += 1
+        return small as u64
+    }
+    var value: u64
+    for i in 0..10 {
+        let c = peekP()
+        guard c < End && (i < 9 || c == 1) else {
+            return Bad
+        }
+        cursor += 1
+        value |= ((c & 127) as u64) << (7 * i)
+        if c < 128 {
+            guard i == 0 || c != 0 else {
+                return Bad
+            }
+            return value
+        }
+    }
+    return Bad
+}
+
+func parseVmHwmKiB(data: []u8) -> u64 {
+    let needle = b"VmHWM:"
+    var st: usize
+    var i: usize
+    while i <= data.len {
+        if i == data.len || data[i] == ByteLF {
+            let line = data[st..i]
+            if line.len >= needle.len {
+                var matched = true
+                for k in 0..needle.len {
+                    if line[k] != needle[k] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched {
+                    var p = needle.len
+                    while p < line.len && (line[p] == ByteSpace || line[p] == ByteTab) {
+                        p += 1
+                    }
+                    guard p < line.len && line[p] >= ByteZero && line[p] <= ByteNine else {
+                        return 0
+                    }
+                    var val: u64
+                    let maxU64: u64 = 0xffffffffffffffffu64
+                    while p < line.len && line[p] >= ByteZero && line[p] <= ByteNine {
+                        let d = (line[p] - ByteZero) as u64
+                        guard val <= (maxU64 - d) / 10u64 else {
+                            return 0
+                        }
+                        val = val * 10u64 + d
+                        p += 1
+                    }
+                    while p < line.len && (line[p] == ByteSpace || line[p] == ByteTab) {
+                        p += 1
+                    }
+                    guard p + 2 <= line.len && line[p] == 107u8 && line[p + 1] == 66u8 && (p + 2 == line.len || line[p + 2] == ByteCR) else {
+                        return 0
+                    }
+                    return val
+                }
+            }
+            st = i + 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+func readPeakRssKiB() -> u64 uses /fs:ro {
+    let fd = fs.open_ro("/proc/self/status")
+    guard fd.err == 0 else {
+        return 0
+    }
+    defer fs.close(fd.val)
+    var total: usize
+    while total < statusBuf.len {
+        let rd = fs.read_fd(fd.val, statusBuf[total..statusBuf.len])
+        if rd.err != 0 || rd.val == 0 {
+            break
+        }
+        total += rd.val
+    }
+    return parseVmHwmKiB(statusBuf[0..total])
+}
+
+func emitStats() uses /fs:ro, /io/stderr:wo {
+    guard showStats else {
+        return
+    }
+    eprintln("peak_rss_kib={}", readPeakRssKiB())
+    eprintln("peak_live_clauses={}", peakLiveClauses)
+    eprintln("max_clauses={}", clauses.len - 1)
+    eprintln("proof_bytes={}", proofBytes)
+}
+
+func recordInsert() {
+    liveClauses += 1
+    if liveClauses > peakLiveClauses {
+        peakLiveClauses = liveClauses
+    }
+}
+
 // The proposed literals occupy the bottom of the trail. The rest is
 // temporary propagation state, discarded before reading the next clause.
 func readClause(limit: usize) -> bool uses /fs:ro, /io/stdin:ro {
@@ -38,7 +218,11 @@ func readClause(limit: usize) -> bool uses /fs:ro, /io/stdin:ro {
             cursor = pos
             depth = n
         }
-        let value = number()
+        let value = if proof {
+            numberP()
+        } else {
+            number()
+        }
         if value == 0 {
             return true
         }
@@ -77,6 +261,7 @@ func readFormula() -> bool uses /fs:ro, /io/stdin:ro {
             full = true
             return false
         }
+        recordInsert()
     }
     return skipSpace() == End
 }
@@ -87,7 +272,7 @@ func hints(n: usize) -> bool uses /fs:ro, /io/stdin:ro {
     var candidates: u32
     var common: usize
     while true {
-        let hint = number()
+        let hint = numberP()
         guard hint != Bad else {
             return false
         }
@@ -135,17 +320,18 @@ func hints(n: usize) -> bool uses /fs:ro, /io/stdin:ro {
 
 func deletions() -> bool uses /fs:ro, /io/stdin:ro {
     cursor += 1
-    guard binary || space(peek()) else {
+    guard binary || space(peekP()) else {
         return false
     }
     while true {
-        let id = number()
+        let id = numberP()
         if id == 0 {
             return true
         }
         guard (id & 1) == 0 && forget(id >> 1) else {
             return false
         }
+        liveClauses -= 1
     }
 }
 
@@ -153,7 +339,7 @@ func checkProof() -> bool uses /fs:ro, /io/stdin:ro {
     while true {
         var id: u64
         if binary {
-            let tag = peek()
+            let tag = peekP()
             if tag == ByteDelete {
                 guard deletions() else {
                     return false
@@ -164,10 +350,10 @@ func checkProof() -> bool uses /fs:ro, /io/stdin:ro {
                 return false
             }
             cursor += 1
-            id = number()
+            id = numberP()
         } else {
-            id = number()
-            if skipSpace() == ByteDelete {
+            id = numberP()
+            if skipSpaceP() == ByteDelete {
                 guard (id & 1) == 0 && deletions() else {
                     return false
                 }
@@ -183,25 +369,42 @@ func checkProof() -> bool uses /fs:ro, /io/stdin:ro {
         }
         if n == 0 {
             if binary {
-                return peek() == End
+                return peekP() == End
             }
-            return skipSpace() == End
+            return skipSpaceP() == End
         }
         lastId = id >> 1
         guard insert(lastId, n) else {
             full = true
             return false
         }
+        recordInsert()
     }
 }
 
 func main() -> i32 uses /fs:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
-    let packed = os.argc() == 3 && os.argv(1) == "--binary"
-    guard os.argc() == 2 || packed else {
-        eprintln("usage: lrat [--binary] formula.cnf < proof.lrat")
+    var packed = false
+    var stats = false
+    var formulaPath: str
+    let argc = os.argc()
+    for i in 1..argc {
+        let arg = os.argv(i)
+        if arg == "--binary" && !packed {
+            packed = true
+        } else if arg == "--stats" && !stats {
+            stats = true
+        } else if arg.len > 0 && arg[0] != 45u8 && formulaPath.len == 0 {
+            formulaPath = arg
+        } else {
+            eprintln("usage: lrat [--binary] [--stats] formula.cnf < proof.lrat")
+            return 2
+        }
+    }
+    guard formulaPath.len > 0 else {
+        eprintln("usage: lrat [--binary] [--stats] formula.cnf < proof.lrat")
         return 2
     }
-    let file = fs.open_ro(os.argv(os.argc() - 1))
+    let file = fs.open_ro(formulaPath)
     guard file.err == 0 else {
         eprintln("cannot open formula")
         return 2
@@ -209,16 +412,22 @@ func main() -> i32 uses /fs:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     formulaFd = file.val
     let ready = readFormula()
     fs.close(formulaFd)
+    showStats = stats
     if ready {
         proof = true
         binary = packed
+        cursor = 0
+        filled = 0
+        proofBytes = 0
         if checkProof() {
             println("VERIFIED UNSAT")
+            emitStats()
             return 0
         }
     }
     if ioError || full {
         eprintln("input error or table limit after clause {}", lastId)
+        emitStats()
         return 2
     }
     eprintln("rejected {} after clause {}", if ready {
@@ -226,5 +435,6 @@ func main() -> i32 uses /fs:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     } else {
         "formula"
     }, lastId)
+    emitStats()
     return 1
 }
