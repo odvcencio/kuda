@@ -41,16 +41,20 @@ const (
     FnMaxRelocsTotal: usize = 16384
     FnMaxInlineDeps: usize = 512
     FnMaxCalledTrack: usize = 128
-    FnCacheDomain: str = "kuda-fn-cache-v2"
-    FnCacheProjectDomain: str = "kuda-fn-project-v2"
+    FnCacheDomain: str = "kuda-fn-cache-v3"
+    FnCacheProjectDomain: str = "kuda-fn-project-v3"
     // KDFN1 flags
     FnFlagMirDone: u32 = 1u32
     FnFlagArm64: u32 = 2u32
     FnFlagAbsTok: u32 = 4u32
+    FnFlagDarwin: u32 = 8u32
+    FnFlagWindows: u32 = 16u32
+    FnFlagAll: u32 = 31u32
     // PC-relative branch fixup targets
     FnRelTrap: u8 = 0u8
     FnRelOverflowAt: u8 = 1u8
     FnRelOverflowPC: u8 = 2u8
+    FnRelArm64Page: u8 = 3u8
     // Relocation kinds
     FnRefAmd64Abs: u8 = 0u8
     FnRefArm64Text: u8 = 1u8
@@ -59,6 +63,8 @@ const (
     FnValArm64Adrp: u8 = 2u8
     FnInstAmd64Rel32: u8 = 0u8
     FnInstArm64Branch: u8 = 1u8
+    FnInstArm64CondBranch: u8 = 2u8
+    FnInstArm64Adrp: u8 = 3u8
     FnTokOwnBody: u8 = 0u8
     FnTokNone: u8 = 2u8
     FnTokAbsolute: u8 = 3u8
@@ -177,6 +183,14 @@ var fnCacheSavedBss: usize
 var fnCacheSavedScopedCalls: usize
 
 var fnCacheSavedRights: usize
+
+var fnCacheSavedTextCount: usize
+
+var fnCacheSavedImportCount: usize
+
+var fnArm64TextIds: [FnMaxTextRefs]usize
+
+var fnArm64TextCount: usize
 
 var fnCacheTrackCalled: bool
 
@@ -361,9 +375,8 @@ func fnCacheModeAllowed() -> bool {
     if tracingProtocol != 0 || protocolCount != 0 {
         return false
     }
-    // Native arm64/darwin/windows/ios replay stays fail-closed until their
-    // PC-relative ADRP/LDR and ABI reloc fixups are verified on target hosts.
-    if arm64 || darwin || windows || ios {
+    // Windows has no MIR emitter yet (mirRefuses); iOS stays fail-closed.
+    if windows || ios {
         return false
     }
     return true
@@ -951,6 +964,14 @@ func fnCacheComputeLayoutHash() -> bool uses /io/stderr:wo, /io/stdout:wo {
             cachePutU64(m.reg as u64)
         }
     }
+    // Darwin libSystem import slot table (ADRP targets depend on import order)
+    if darwin {
+        cachePutU64(importCount as u64)
+        for i in 0..importCount {
+            cachePutStr(importName[i])
+            cachePutU64(importLib[i] as u64)
+        }
+    }
     if !kudac.pkg_sha256_final() {
         return false
     }
@@ -1146,10 +1167,263 @@ func fnCheckAbsFaultTokenValid(tok: usize, kind: usize) -> bool {
     return true
 }
 
+func fnSext(v: usize, bits: usize) -> usize {
+    let sign: usize = 1usize << ((bits - 1) as u64)
+    if (v & sign) != 0 {
+        return v | (0usize - (sign << 1))
+    }
+    return v
+}
+
+func fnArm64AdrpPages(ins: usize) -> usize {
+    let immLo = (ins >> 29) & 3
+    let immHi = (ins >> 5) & 0x7ffff
+    return fnSext((immHi << 2) | immLo, 21)
+}
+
+func fnArm64IsZeroBranch(ins: usize) -> bool {
+    if (ins & 0xfc000000) == 0x14000000 {
+        return (ins & 0x3ffffff) == 0
+    }
+    if (ins & 0xff000010) == 0x54000000 || (ins & 0x7e000000) == 0x34000000 {
+        return ((ins >> 5) & 0x7ffff) == 0
+    }
+    return false
+}
+
+func fnArm64IsCondSkip(ins: usize) -> bool {
+    if (ins & 0xff000010) == 0x54000000 || (ins & 0x7e000000) == 0x34000000 {
+        return ((ins >> 5) & 0x7ffff) == 2
+    }
+    return false
+}
+
+func fnArm64InDarwinImports(targetPage: usize) -> bool {
+    if !darwin {
+        return false
+    }
+    let lo = Imports >> 12
+    let hi = (Imports + importName.len * 8 + 4095) >> 12
+    return targetPage >= lo && targetPage <= hi
+}
+
+func fnArm64InCheckSet(at: usize, nChecks: usize) -> bool {
+    for j in 0..nChecks {
+        if checks[j].from == at {
+            return true
+        }
+    }
+    return false
+}
+
+func fnArm64AddTextId(id: usize) -> bool {
+    if id == 0 || id > textCount {
+        return false
+    }
+    if libraryText != 0 && id == libraryText {
+        return false
+    }
+    for i in 0..fnArm64TextCount {
+        if fnArm64TextIds[i] == id {
+            return true
+        }
+    }
+    if fnArm64TextCount >= FnMaxTextRefs {
+        return false
+    }
+    fnArm64TextIds[fnArm64TextCount] = id
+    fnArm64TextCount += 1
+    return true
+}
+
+func fnArm64CollectTextIds() -> bool {
+    fnArm64TextCount = 0
+    if textCount < fnCacheSavedTextCount {
+        return false
+    }
+    if libraryText != 0 && libraryText > fnCacheSavedTextCount {
+        return false
+    }
+    // Include every new slot created since fnCacheTryApply/mirParWorkerRun started
+    // (including literals interned during dry emitFunction) so texts[] order is exact.
+    for id in fnCacheSavedTextCount + 1..textCount + 1 {
+        if !fnArm64AddTextId(id) {
+            return false
+        }
+    }
+    // Include every existing slot referenced by MText instructions in MIR.
+    for k in 0..placed {
+        var i = blocks[mirOrder[k]].first
+        while i != 0 {
+            if insts[i].op == MText {
+                if !fnArm64AddTextId(insts[i].n) {
+                    return false
+                }
+            }
+            i = insts[i].next
+        }
+    }
+    // Sort strictly ascending so apply preflight validates slot order in one pass.
+    for i in 1..fnArm64TextCount {
+        let key = fnArm64TextIds[i]
+        var j = i
+        while j > 0 && fnArm64TextIds[j - 1] > key {
+            fnArm64TextIds[j] = fnArm64TextIds[j - 1]
+            j -= 1
+        }
+        fnArm64TextIds[j] = key
+    }
+    return true
+}
+
+func fnArm64NotePcRel(rel: usize, target: u8, ikind: u8) -> bool {
+    if fnBlobPcRelCount >= FnMaxPcRels {
+        return false
+    }
+    fnBlobPcRelOff[fnBlobPcRelCount] = rel as u32
+    fnBlobPcRelTarget[fnBlobPcRelCount] = target
+    fnBlobPcRelInst[fnBlobPcRelCount] = ikind
+    fnBlobPcRelCount += 1
+    return true
+}
+
+func fnArm64ClassifyDest(dest: usize) -> u8 {
+    if dest == trapPC {
+        return FnRelTrap
+    }
+    if overflowAt != 0 && dest == overflowAt {
+        return FnRelOverflowAt
+    }
+    if overflowPC != 0 && dest == overflowPC {
+        return FnRelOverflowPC
+    }
+    return 255u8
+}
+
+// Scan every emitted ARM64 instruction in [from.pc, from.pc + codeLen) so zero
+// PC-relative ADRP or external branch relocation can be missed or mis-patched.
+func fnArm64ScanPcRels(from: Mark, codeLen: usize, nChecks: usize) -> bool {
+    fnBlobPcRelCount = 0
+    if (from.pc & 3) != 0 || (codeLen & 3) != 0 {
+        return false
+    }
+    let endPC = from.pc + codeLen
+    // Verify all call links, value refs, and fault checks carry exact ARM64 placeholders.
+    for j in from.links..links {
+        let at = linkAt[j]
+        if at < from.pc || at + 4 > endPC || (at & 3) != 0 {
+            return false
+        }
+        if fnGetU32(image[..], at) != 0x94000000u32 {
+            return false
+        }
+    }
+    for j in from.values..valueCount {
+        let at = valueAt[j]
+        if at < from.pc || at + 8 > endPC || (at & 3) != 0 {
+            return false
+        }
+        if fnGetU32(image[..], at) != 0x90000000u32 || fnGetU32(image[..], at + 4) != 0x91000000u32 {
+            return false
+        }
+    }
+    for j in 0..nChecks {
+        let at = checks[j].from
+        if at < from.pc || at + 4 > endPC || (at & 3) != 0 {
+            return false
+        }
+        if !fnArm64IsZeroBranch(fnGetU32(image[..], at) as usize) {
+            return false
+        }
+    }
+    var rel: usize
+    while rel < codeLen {
+        let at = from.pc + rel
+        let ins = fnGetU32(image[..], at) as usize
+        if (ins & 0x9f000000) == 0x90000000 {
+            var isVal = false
+            for j in from.values..valueCount {
+                if valueAt[j] == at {
+                    isVal = true
+                    break
+                }
+            }
+            if isVal {
+                if rel + 8 > codeLen {
+                    return false
+                }
+                rel += 8
+                continue
+            }
+            let targetPage = ((Base + at) >> 12) + fnArm64AdrpPages(ins)
+            if fnArm64InDarwinImports(targetPage) {
+                return false
+            }
+            if !fnArm64NotePcRel(rel, FnRelArm64Page, FnInstArm64Adrp) {
+                return false
+            }
+        } else if (ins & 0x9f000000) == 0x10000000 {
+            // ADR (never emitted by Kuda; fail closed)
+            return false
+        } else if (ins & 0x3b000000) == 0x18000000 {
+            // PC-relative literal loads / PRFM (never emitted by Kuda; fail closed)
+            return false
+        } else if (ins & 0x7c000000) == 0x14000000 {
+            // B / BL
+            var isLink = false
+            for j in from.links..links {
+                if linkAt[j] == at {
+                    isLink = true
+                    break
+                }
+            }
+            if !isLink && !(ins == 0x14000000 && fnArm64InCheckSet(at, nChecks)) {
+                let dest = at + (fnSext(ins & 0x3ffffff, 26) << 2)
+                if dest < from.pc || dest > endPC {
+                    if (ins & 0x80000000) != 0 {
+                        // External BL not tracked by linkAt: fail closed.
+                        return false
+                    }
+                    let tk = fnArm64ClassifyDest(dest)
+                    if tk == 255u8 || !fnArm64NotePcRel(rel, tk, FnInstArm64Branch) {
+                        return false
+                    }
+                }
+            }
+        } else if (ins & 0xff000010) == 0x54000000 || (ins & 0x7e000000) == 0x34000000 {
+            // B.cond / CBZ / CBNZ
+            let imm19 = (ins >> 5) & 0x7ffff
+            if !(imm19 == 0 && fnArm64InCheckSet(at, nChecks)) {
+                let dest = at + (fnSext(imm19, 19) << 2)
+                if dest < from.pc || dest > endPC {
+                    let tk = fnArm64ClassifyDest(dest)
+                    if tk == 255u8 || !fnArm64NotePcRel(rel, tk, FnInstArm64CondBranch) {
+                        return false
+                    }
+                }
+            }
+        } else if (ins & 0x7e000000) == 0x36000000 {
+            // TBZ / TBNZ
+            let imm14 = (ins >> 5) & 0x3fff
+            let dest = at + (fnSext(imm14, 14) << 2)
+            if dest < from.pc || dest > endPC {
+                return false
+            }
+        }
+        rel += 4
+    }
+    return true
+}
+
 // Capture a relocatable KDFN1 blob for function f right after noteFunction()
 // and right before faults(). Returns encoded length, or 0 if ineligible.
 func fnBlobCapture(f: usize, from: Mark, keySha: []u8, mut out: []mut u8) -> usize uses /io/stderr:wo, /io/stdout:wo {
-    if keySha.len < FnKeyLen || out.len < FnBlobHdrLen + RightWords * 8 {
+    let armExtLen: usize = if arm64 {
+        8
+    } else {
+        0
+    }
+    if ios || keySha.len < FnKeyLen || out.len < FnBlobHdrLen + RightWords * 8 + armExtLen {
         return 0
     }
     if pc < from.pc || links < from.links || references < from.references || valueCount < from.values || edgeCount < from.edges {
@@ -1163,11 +1437,20 @@ func fnBlobCapture(f: usize, from: Mark, keySha: []u8, mut out: []mut u8) -> usi
         return 0
     }
     let nLinks = links - from.links
-    let nTexts = references - from.references
     let nVals = valueCount - from.values
-    let nPcRels = fnBlobPcRelCount
     let nChecks = checked
     let nEdges = edgeCount - from.edges
+    var nTexts = references - from.references
+    if arm64 {
+        if references != from.references || !fnArm64CollectTextIds() {
+            return 0
+        }
+        nTexts = fnArm64TextCount
+        if !fnArm64ScanPcRels(from, codeLen, nChecks) {
+            return 0
+        }
+    }
+    let nPcRels = fnBlobPcRelCount
     if nLinks > FnMaxLinks || nTexts > FnMaxTextRefs || nVals > FnMaxValueRefs || nPcRels > FnMaxPcRels || nChecks > FnMaxChecks || nEdges > FnMaxEdges {
         return 0
     }
@@ -1183,11 +1466,15 @@ func fnBlobCapture(f: usize, from: Mark, keySha: []u8, mut out: []mut u8) -> usi
     var usedAbsTok = false
     var at = FnBlobHdrLen
     // 0. needed[f] rights words (RightWords * 8 bytes)
-    if at + RightWords * 8 > out.len {
+    if at + RightWords * 8 + armExtLen > out.len {
         return 0
     }
     for i in 0..RightWords {
         fnPutU64(out, at, needed[f * RightWords + i] as u64)
+        at += 8
+    }
+    if arm64 {
+        fnPutU64(out, at, from.pc as u64)
         at += 8
     }
     // 1. Raw machine code bytes
@@ -1198,7 +1485,7 @@ func fnBlobCapture(f: usize, from: Mark, keySha: []u8, mut out: []mut u8) -> usi
         out[at + i] = image[from.pc + i]
     }
     at += codeLen
-    // 2. Call links (verify single-site 0 placeholder for safe single-site fix)
+    // 2. Call links (verify single-site placeholder for safe single-site fix)
     for j in from.links..links {
         let rel = linkAt[j] - from.pc
         if linkAt[j] < from.pc || rel + 4 > codeLen {
@@ -1218,28 +1505,42 @@ func fnBlobCapture(f: usize, from: Mark, keySha: []u8, mut out: []mut u8) -> usi
         }
         at += 6 + cnameLen
     }
-    // 3. Text/rodata refs (amd64 & arm64 descriptor kind)
-    for j in from.references..references {
-        let r = referenced[j]
-        if r.from < from.pc || r.from - from.pc + 4 > codeLen || r.text == 0 || r.text > textCount {
-            return 0
+    // 3. Text/rodata refs (amd64 patch descriptors; arm64 ordered texts[] slot records)
+    if arm64 {
+        for j in 0..nTexts {
+            let tid = fnArm64TextIds[j]
+            let lit = texts[tid].data.bytes()
+            if 13 + lit.len > out.len - at {
+                return 0
+            }
+            fnPutU32(out, at, 0u32)
+            fnPutU32(out, at + 4, tid as u32)
+            fnPutU8(out, at + 8, FnRefArm64Text)
+            fnPutU32(out, at + 9, lit.len as u32)
+            for k in 0..lit.len {
+                out[at + 13 + k] = lit[k]
+            }
+            at += 13 + lit.len
         }
-        let lit = texts[r.text].data.bytes()
-        if 13 + lit.len > out.len - at {
-            return 0
+    } else {
+        for j in from.references..references {
+            let r = referenced[j]
+            if r.from < from.pc || r.from - from.pc + 4 > codeLen || r.text == 0 || r.text > textCount {
+                return 0
+            }
+            let lit = texts[r.text].data.bytes()
+            if 13 + lit.len > out.len - at {
+                return 0
+            }
+            fnPutU32(out, at, (r.from - from.pc) as u32)
+            fnPutU32(out, at + 4, r.disp as u32)
+            fnPutU8(out, at + 8, FnRefAmd64Abs)
+            fnPutU32(out, at + 9, lit.len as u32)
+            for k in 0..lit.len {
+                out[at + 13 + k] = lit[k]
+            }
+            at += 13 + lit.len
         }
-        fnPutU32(out, at, (r.from - from.pc) as u32)
-        fnPutU32(out, at + 4, r.disp as u32)
-        var rkind = FnRefAmd64Abs
-        if arm64 {
-            rkind = FnRefArm64Text
-        }
-        fnPutU8(out, at + 8, rkind)
-        fnPutU32(out, at + 9, lit.len as u32)
-        for k in 0..lit.len {
-            out[at + 13 + k] = lit[k]
-        }
-        at += 13 + lit.len
     }
     // 4. Value/func-addr refs
     for j in from.values..valueCount {
@@ -1248,6 +1549,9 @@ func fnBlobCapture(f: usize, from: Mark, keySha: []u8, mut out: []mut u8) -> usi
             width = 8
         }
         if valueAt[j] < from.pc || valueAt[j] - from.pc + width > codeLen {
+            return 0
+        }
+        if !arm64 && fnGetU32(image[..], valueAt[j]) != 0u32 {
             return 0
         }
         let cnameLen = fnCacheFormatCanon(valueTo[j], fnCanonBuf[..])
@@ -1268,7 +1572,7 @@ func fnBlobCapture(f: usize, from: Mark, keySha: []u8, mut out: []mut u8) -> usi
         }
         at += 7 + cnameLen
     }
-    // 5. PC-relative external branch fixups (trapPC/overflowAt/overflowPC)
+    // 5. PC-relative external branch & ADRP fixups
     for j in 0..nPcRels {
         if fnBlobPcRelOff[j] as usize + 4 > codeLen || 6 > out.len - at {
             return 0
@@ -1278,7 +1582,7 @@ func fnBlobCapture(f: usize, from: Mark, keySha: []u8, mut out: []mut u8) -> usi
         fnPutU8(out, at + 5, fnBlobPcRelInst[j])
         at += 6
     }
-    // 6. Fault check records (verify single-site 0 placeholder & valid token)
+    // 6. Fault check records (verify single-site placeholder & valid token)
     for j in 0..nChecks {
         let chk = checks[j]
         if chk.from < from.pc || chk.from - from.pc + 4 > codeLen || 10 > out.len - at {
@@ -1353,6 +1657,12 @@ func fnBlobCapture(f: usize, from: Mark, keySha: []u8, mut out: []mut u8) -> usi
     if arm64 {
         flags |= FnFlagArm64
     }
+    if darwin {
+        flags |= FnFlagDarwin
+    }
+    if windows {
+        flags |= FnFlagWindows
+    }
     if usedAbsTok {
         flags |= FnFlagAbsTok
     }
@@ -1393,7 +1703,12 @@ func fnBlobCapture(f: usize, from: Mark, keySha: []u8, mut out: []mut u8) -> usi
 
 // Strictly validate KDFN1 header, key, bounds, flags, placeholders, non-overlap, and checksum.
 func fnBlobValidate(blob: []u8, expectedKey: []u8) -> bool {
-    if blob.len < FnBlobHdrLen + RightWords * 8 || !fnHasMagicKdfn(blob) {
+    let armExtLen: usize = if arm64 {
+        8
+    } else {
+        0
+    }
+    if ios || blob.len < FnBlobHdrLen + RightWords * 8 + armExtLen || !fnHasMagicKdfn(blob) {
         return false
     }
     if expectedKey.len >= FnKeyLen && !fnKeysEqual(blob[8..40], expectedKey) {
@@ -1408,13 +1723,22 @@ func fnBlobValidate(blob: []u8, expectedKey: []u8) -> bool {
     let nEdges = fnGetU32(blob, 64) as usize
     let flags = fnGetU32(blob, 68)
     let payloadLen = fnGetU64(blob, 280)
-    if (flags & FnFlagMirDone) == 0u32 || (flags & ~(FnFlagMirDone | FnFlagArm64 | FnFlagAbsTok)) != 0u32 {
+    if (flags & FnFlagMirDone) == 0u32 || (flags & ~FnFlagAll) != 0u32 {
         return false
     }
     if (flags & FnFlagAbsTok) != 0u32 && !mirParAllowAbsTok {
         return false
     }
     if ((flags & FnFlagArm64) != 0u32) != arm64 {
+        return false
+    }
+    if ((flags & FnFlagDarwin) != 0u32) != darwin {
+        return false
+    }
+    if ((flags & FnFlagWindows) != 0u32) != windows {
+        return false
+    }
+    if arm64 && (codeLen & 3) != 0 {
         return false
     }
     if codeLen == 0 || codeLen > (FnMaxCodeLen as usize) || nLinks > FnMaxLinks || nTexts > FnMaxTextRefs || nVals > FnMaxValueRefs || nPcRels > FnMaxPcRels || nChecks > FnMaxChecks || nEdges > FnMaxEdges {
@@ -1430,7 +1754,13 @@ func fnBlobValidate(blob: []u8, expectedKey: []u8) -> bool {
     if fnBlobChecksum(blob) != wantSum {
         return false
     }
-    let codeOff = FnBlobHdrLen + RightWords * 8
+    if arm64 {
+        let capPC = fnGetU64(blob, FnBlobHdrLen + RightWords * 8)
+        if (capPC & 3u64) != 0u64 || capPC > (image.len as u64) {
+            return false
+        }
+    }
+    let codeOff = FnBlobHdrLen + RightWords * 8 + armExtLen
     if codeLen > blob.len - codeOff {
         return false
     }
@@ -1445,7 +1775,11 @@ func fnBlobValidate(blob: []u8, expectedKey: []u8) -> bool {
         if rel + 4 > codeLen || nlen == 0 || 6 + nlen > blob.len - at {
             return false
         }
-        if !arm64 && fnGetU32(blob, codeOff + rel) != 0u32 {
+        if arm64 {
+            if (rel & 3) != 0 || fnGetU32(blob, codeOff + rel) != 0x94000000u32 {
+                return false
+            }
+        } else if fnGetU32(blob, codeOff + rel) != 0u32 {
             return false
         }
         fnRelocStart[nRelocs] = rel as u32
@@ -1453,19 +1787,31 @@ func fnBlobValidate(blob: []u8, expectedKey: []u8) -> bool {
         nRelocs += 1
         at += 6 + nlen
     }
+    var prevArmTextId: usize
     for _ in 0..nTexts {
         if 13 > blob.len - at {
             return false
         }
         let rel = fnGetU32(blob, at) as usize
+        let disp = fnGetU32(blob, at + 4) as usize
         let rkind = blob[at + 8]
         let llen = fnGetU32(blob, at + 9) as usize
-        if rel + 4 > codeLen || rkind > FnRefArm64Text || 13 + llen > blob.len - at {
+        if 13 + llen > blob.len - at {
             return false
         }
-        fnRelocStart[nRelocs] = rel as u32
-        fnRelocEnd[nRelocs] = (rel + 4) as u32
-        nRelocs += 1
+        if arm64 {
+            if rkind != FnRefArm64Text || rel != 0 || disp == 0 || disp >= texts.len || disp <= prevArmTextId {
+                return false
+            }
+            prevArmTextId = disp
+        } else {
+            if rkind != FnRefAmd64Abs || rel + 4 > codeLen {
+                return false
+            }
+            fnRelocStart[nRelocs] = rel as u32
+            fnRelocEnd[nRelocs] = (rel + 4) as u32
+            nRelocs += 1
+        }
         at += 13 + llen
     }
     for _ in 0..nVals {
@@ -1479,8 +1825,21 @@ func fnBlobValidate(blob: []u8, expectedKey: []u8) -> bool {
         if arm64 {
             width = 8
         }
-        if rel + width > codeLen || vkind > FnValArm64Adrp || nlen == 0 || 7 + nlen > blob.len - at {
+        if rel + width > codeLen || nlen == 0 || 7 + nlen > blob.len - at {
             return false
+        }
+        if arm64 {
+            if vkind != FnValArm64Adrp || (rel & 3) != 0 || fnGetU32(blob, codeOff + rel) != 0x90000000u32 || fnGetU32(blob, codeOff + rel + 4) != 0x91000000u32 {
+                return false
+            }
+        } else if windows {
+            if vkind != FnValWinRip || fnGetU32(blob, codeOff + rel) != 0u32 {
+                return false
+            }
+        } else {
+            if vkind != FnValAmd64Abs || fnGetU32(blob, codeOff + rel) != 0u32 {
+                return false
+            }
         }
         fnRelocStart[nRelocs] = rel as u32
         fnRelocEnd[nRelocs] = (rel + width) as u32
@@ -1494,8 +1853,33 @@ func fnBlobValidate(blob: []u8, expectedKey: []u8) -> bool {
         let rel = fnGetU32(blob, at) as usize
         let target = blob[at + 4]
         let ikind = blob[at + 5]
-        if rel + 4 > codeLen || target > FnRelOverflowPC || ikind > FnInstArm64Branch {
+        if rel + 4 > codeLen {
             return false
+        }
+        if arm64 {
+            if (rel & 3) != 0 {
+                return false
+            }
+            let ins = fnGetU32(blob, codeOff + rel) as usize
+            if ikind == FnInstArm64Branch {
+                if target > FnRelOverflowPC || (ins & 0xfc000000) != 0x14000000 {
+                    return false
+                }
+            } else if ikind == FnInstArm64CondBranch {
+                if target > FnRelOverflowPC || ((ins & 0xff000010) != 0x54000000 && (ins & 0x7e000000) != 0x34000000) {
+                    return false
+                }
+            } else if ikind == FnInstArm64Adrp {
+                if target != FnRelArm64Page || (ins & 0x9f000000) != 0x90000000 {
+                    return false
+                }
+            } else {
+                return false
+            }
+        } else {
+            if target > FnRelOverflowPC || ikind != FnInstAmd64Rel32 {
+                return false
+            }
         }
         fnRelocStart[nRelocs] = rel as u32
         fnRelocEnd[nRelocs] = (rel + 4) as u32
@@ -1512,7 +1896,11 @@ func fnBlobValidate(blob: []u8, expectedKey: []u8) -> bool {
         if rel + 4 > codeLen || kind > PanicFault || (owner != FnTokOwnBody && owner != FnTokNone && !(owner == FnTokAbsolute && (flags & FnFlagAbsTok) != 0u32 && mirParAllowAbsTok)) {
             return false
         }
-        if !arm64 && fnGetU32(blob, codeOff + rel) != 0u32 {
+        if arm64 {
+            if (rel & 3) != 0 || !fnArm64IsZeroBranch(fnGetU32(blob, codeOff + rel) as usize) {
+                return false
+            }
+        } else if fnGetU32(blob, codeOff + rel) != 0u32 {
             return false
         }
         if owner == FnTokAbsolute {
@@ -1593,7 +1981,17 @@ func fnBlobApplyWithKey(f: usize, blob: []u8, expectedKey: []u8) -> bool uses /i
     }
     let ownMate = tokens[ownBody].mate
     let ownSpan = ownMate - ownBody
-    let codeOff = rightsOff + RightWords * 8
+    let armExtLen: usize = if arm64 {
+        8
+    } else {
+        0
+    }
+    let capPC: usize = if arm64 {
+        fnGetU64(blob, rightsOff + RightWords * 8) as usize
+    } else {
+        0
+    }
+    let codeOff = rightsOff + RightWords * 8 + armExtLen
     var at = codeOff + codeLen
     // Single pure lookup-only preflight phase (zero mutations).
     for i in 0..nLinks {
@@ -1607,20 +2005,57 @@ func fnBlobApplyWithKey(f: usize, blob: []u8, expectedKey: []u8) -> bool uses /i
         at += 6 + nlen
     }
     var ipcLitBytesNeeded: usize
+    var nextArmTextId = textCount + 1
     for i in 0..nTexts {
         fnApplyTextOff[i] = fnGetU32(blob, at)
-        fnApplyTextDisp[i] = fnGetU32(blob, at + 4)
+        let dispOrId = fnGetU32(blob, at + 4)
+        fnApplyTextDisp[i] = dispOrId
         fnApplyTextKind[i] = blob[at + 8]
-        if arm64 || fnApplyTextKind[i] != FnRefAmd64Abs {
-            return false
-        }
         let llen = fnGetU32(blob, at + 9) as usize
         let lo = at + 13
-        if mirParAllowAbsTok && internExisting(blob[lo..lo + llen]) == 0 {
-            if llen > mirParLitBuf.len - mirParLitLen || ipcLitBytesNeeded > mirParLitBuf.len - mirParLitLen - llen {
+        if arm64 {
+            if fnApplyTextKind[i] != FnRefArm64Text {
                 return false
             }
-            ipcLitBytesNeeded += llen
+            let expectedId = dispOrId as usize
+            if libraryText != 0 && expectedId == libraryText {
+                return false
+            }
+            if expectedId >= 1 && expectedId <= textCount {
+                if texts[expectedId].data.bytes() != blob[lo..lo + llen] {
+                    return false
+                }
+            } else if expectedId == nextArmTextId && expectedId < texts.len && internExisting(blob[lo..lo + llen]) == 0 {
+                // Ensure no duplicate literal bytes among pending new slots in this blob.
+                for p in 0..i {
+                    if (fnApplyTextDisp[p] as usize) > textCount {
+                        let plo = fnApplyTextLitOff[p] as usize
+                        let plen = fnApplyTextLitLen[p] as usize
+                        if plen == llen && blob[plo..plo + plen] == blob[lo..lo + llen] {
+                            return false
+                        }
+                    }
+                }
+                if mirParAllowAbsTok {
+                    if llen > mirParLitBuf.len - mirParLitLen || ipcLitBytesNeeded > mirParLitBuf.len - mirParLitLen - llen {
+                        return false
+                    }
+                    ipcLitBytesNeeded += llen
+                }
+                nextArmTextId += 1
+            } else {
+                return false
+            }
+        } else {
+            if fnApplyTextKind[i] != FnRefAmd64Abs {
+                return false
+            }
+            if mirParAllowAbsTok && internExisting(blob[lo..lo + llen]) == 0 {
+                if llen > mirParLitBuf.len - mirParLitLen || ipcLitBytesNeeded > mirParLitBuf.len - mirParLitLen - llen {
+                    return false
+                }
+                ipcLitBytesNeeded += llen
+            }
         }
         fnApplyTextLitOff[i] = lo as u32
         fnApplyTextLitLen[i] = llen as u32
@@ -1629,7 +2064,15 @@ func fnBlobApplyWithKey(f: usize, blob: []u8, expectedKey: []u8) -> bool uses /i
     for i in 0..nVals {
         fnApplyValOff[i] = fnGetU32(blob, at)
         fnApplyValKind[i] = blob[at + 4]
-        if arm64 || windows || fnApplyValKind[i] != FnValAmd64Abs {
+        if arm64 {
+            if fnApplyValKind[i] != FnValArm64Adrp {
+                return false
+            }
+        } else if windows {
+            if fnApplyValKind[i] != FnValWinRip {
+                return false
+            }
+        } else if fnApplyValKind[i] != FnValAmd64Abs {
             return false
         }
         let nlen = fnGetU16(blob, at + 5) as usize
@@ -1641,31 +2084,87 @@ func fnBlobApplyWithKey(f: usize, blob: []u8, expectedKey: []u8) -> bool uses /i
         at += 7 + nlen
     }
     let basePC = pc
+    if arm64 && ((basePC & 3) != 0 || (basePC + codeLen) / 4 >= jumpNext.len) {
+        return false
+    }
     for i in 0..nPcRels {
         let rel = fnGetU32(blob, at)
         let targetKind = blob[at + 4]
         let instKind = blob[at + 5]
-        if arm64 || instKind != FnInstAmd64Rel32 {
-            return false
-        }
-        var dest = trapPC
-        if targetKind == FnRelOverflowAt {
-            if overflowAt == 0 {
+        let fixAt = basePC + (rel as usize)
+        if arm64 {
+            if instKind == FnInstArm64Adrp {
+                if targetKind != FnRelArm64Page {
+                    return false
+                }
+                let orig = fnGetU32(blob, codeOff + (rel as usize)) as usize
+                let capAt = capPC + (rel as usize)
+                let targetPage = ((Base + capAt) >> 12) + fnArm64AdrpPages(orig)
+                if fnArm64InDarwinImports(targetPage) {
+                    return false
+                }
+                let newPages = targetPage - ((Base + fixAt) >> 12)
+                if newPages + 0x100000 >= 0x200000 {
+                    return false
+                }
+            } else if instKind == FnInstArm64Branch || instKind == FnInstArm64CondBranch {
+                var dest = trapPC
+                if targetKind == FnRelOverflowAt {
+                    if overflowAt == 0 {
+                        return false
+                    }
+                    dest = overflowAt
+                } else if targetKind == FnRelOverflowPC {
+                    if overflowPC == 0 {
+                        return false
+                    }
+                    dest = overflowPC
+                } else if targetKind != FnRelTrap {
+                    return false
+                }
+                if (dest & 3) != 0 {
+                    return false
+                }
+                if instKind == FnInstArm64CondBranch {
+                    if fixAt > dest + ShortJump || (dest - fixAt) + 0x100000 >= 0x200000 {
+                        return false
+                    }
+                } else {
+                    // Reject if a 2-instruction far-branch form (B.inv +8; B dest)
+                    // would now fit in a single 1-instruction B.cond/CBZ/CBNZ.
+                    if (rel as usize) >= 4 && fnArm64IsCondSkip(fnGetU32(blob, codeOff + (rel as usize) - 4) as usize) && fixAt - 4 <= dest + ShortJump {
+                        return false
+                    }
+                    if (dest - fixAt) + 0x08000000 >= 0x10000000 {
+                        return false
+                    }
+                }
+            } else {
                 return false
             }
-            dest = overflowAt
-        } else if targetKind == FnRelOverflowPC {
-            if overflowPC == 0 {
+        } else {
+            if instKind != FnInstAmd64Rel32 {
                 return false
             }
-            dest = overflowPC
-        }
-        // If an unconditional near jmp (0xe9) would now fit in a 2-byte short jmp (0xeb),
-        // fall back to fresh compile so output stays bit-for-bit identical.
-        if (rel as usize) >= 1 && blob[codeOff + (rel as usize) - 1] == 0xe9u8 {
-            let instPC = basePC + (rel as usize) - 1
-            if dest <= instPC && instPC - dest <= 126 {
-                return false
+            var dest = trapPC
+            if targetKind == FnRelOverflowAt {
+                if overflowAt == 0 {
+                    return false
+                }
+                dest = overflowAt
+            } else if targetKind == FnRelOverflowPC {
+                if overflowPC == 0 {
+                    return false
+                }
+                dest = overflowPC
+            }
+            // If an unconditional near jmp (0xe9) would now fit in a 2-byte short jmp (0xeb),
+            // fall back to fresh compile so output stays bit-for-bit identical.
+            if (rel as usize) >= 1 && blob[codeOff + (rel as usize) - 1] == 0xe9u8 {
+                let instPC = basePC + (rel as usize) - 1
+                if dest <= instPC && instPC - dest <= 126 {
+                    return false
+                }
             }
         }
         fnApplyPcRelOff[i] = rel
@@ -1673,8 +2172,12 @@ func fnBlobApplyWithKey(f: usize, blob: []u8, expectedKey: []u8) -> bool uses /i
         fnApplyPcRelInst[i] = instKind
         at += 6
     }
+    var armHasCondCheck = false
     for i in 0..nChecks {
         fnApplyCheckFrom[i] = fnGetU32(blob, at)
+        if arm64 && (fnGetU32(blob, codeOff + (fnApplyCheckFrom[i] as usize)) & 0xfc000000u32) != 0x14000000u32 {
+            armHasCondCheck = true
+        }
         let ckind = blob[at + 4]
         let owner = blob[at + 5]
         let relTok = fnGetU32(blob, at + 6) as usize
@@ -1700,6 +2203,9 @@ func fnBlobApplyWithKey(f: usize, blob: []u8, expectedKey: []u8) -> bool uses /i
         }
         at += 10
     }
+    if armHasCondCheck && codeLen + nChecks * 256 + 16384 > ShortJump {
+        return false
+    }
     for i in 0..nEdges {
         let efLen = fnGetU16(blob, at) as usize
         let ef = fnCacheLookupFunc(blob[at + 2..at + 2 + efLen])
@@ -1719,40 +2225,89 @@ func fnBlobApplyWithKey(f: usize, blob: []u8, expectedKey: []u8) -> bool uses /i
     }
     pc = basePC + codeLen
     funcs[f].offset = basePC
-    // Patch PC-relative jumps (trapPC, overflowAt, overflowPC)
+    // Patch PC-relative jumps (trapPC, overflowAt, overflowPC) and ARM64 ADRP pages
     for i in 0..nPcRels {
-        let fixAt = basePC + (fnApplyPcRelOff[i] as usize)
-        var dest = trapPC
-        if fnApplyPcRelTarget[i] == FnRelOverflowAt {
-            dest = overflowAt
-        } else if fnApplyPcRelTarget[i] == FnRelOverflowPC {
-            dest = overflowPC
+        let rel = fnApplyPcRelOff[i] as usize
+        let fixAt = basePC + rel
+        let ikind = fnApplyPcRelInst[i]
+        if arm64 {
+            if ikind == FnInstArm64Adrp {
+                let orig = fnGetU32(image[..], fixAt) as usize
+                let targetPage = ((Base + capPC + rel) >> 12) + fnArm64AdrpPages(orig)
+                let newPages = targetPage - ((Base + fixAt) >> 12)
+                patch(fixAt, 0x90000000 | ((newPages & 3) << 29) | (((newPages >> 2) & 0x7ffff) << 5) | (orig & 31), 4)
+            } else {
+                var dest = trapPC
+                if fnApplyPcRelTarget[i] == FnRelOverflowAt {
+                    dest = overflowAt
+                } else if fnApplyPcRelTarget[i] == FnRelOverflowPC {
+                    dest = overflowPC
+                }
+                if ikind == FnInstArm64CondBranch {
+                    let far = dest - fixAt
+                    let orig = fnGetU32(image[..], fixAt) as usize
+                    patch(fixAt, (orig & 0xff00001f) | (((far >> 2) & 0x7ffff) << 5), 4)
+                } else {
+                    armReloc(fixAt, dest)
+                }
+            }
+        } else {
+            var dest = trapPC
+            if fnApplyPcRelTarget[i] == FnRelOverflowAt {
+                dest = overflowAt
+            } else if fnApplyPcRelTarget[i] == FnRelOverflowPC {
+                dest = overflowPC
+            }
+            patch(fixAt, dest - fixAt - 4, 4)
         }
-        patch(fixAt, dest - fixAt - 4, 4)
     }
     // Call links
     stackStart[f] = links
     for i in 0..nLinks {
         let callee = fnApplyLinkFn[i]
+        let callAt = basePC + (fnApplyLinkOff[i] as usize)
+        if arm64 {
+            // statement.kd patches call links via fix(), which walks jumpNext[] on arm64.
+            jumpNext[callAt / 4] = 0u32
+        }
         called[callee] = true
-        linkAt[links] = basePC + (fnApplyLinkOff[i] as usize)
+        linkAt[links] = callAt
         linkTo[links] = callee
         links += 1
     }
     stackEnd[f] = links
-    // Text/rodata refs (intern restores exact referenced[] order for writeTexts).
+    // Text/rodata refs (intern restores exact referenced[] order for writeTexts on amd64,
+    // and exact texts[] slot IDs for armTexts on arm64).
     // For same-process IPC blobs, copy newly interned literals into parent-owned
     // memory before worker mappings are unmapped.
-    for i in 0..nTexts {
-        let lo = fnApplyTextLitOff[i] as usize
-        let llen = fnApplyTextLitLen[i] as usize
-        let tid = if mirParAllowAbsTok {
-            mirParInternCopy(blob[lo..lo + llen])
-        } else {
-            intern(blob[lo..lo + llen])
+    if arm64 {
+        for i in 0..nTexts {
+            let expectedId = fnApplyTextDisp[i] as usize
+            if expectedId > textCount {
+                let lo = fnApplyTextLitOff[i] as usize
+                let llen = fnApplyTextLitLen[i] as usize
+                let tid = if mirParAllowAbsTok {
+                    mirParInternCopy(blob[lo..lo + llen])
+                } else {
+                    intern(blob[lo..lo + llen])
+                }
+                if tid != expectedId {
+                    problem("ARM64 text slot mismatch")
+                }
+            }
         }
-        referenced[references] = Reference.{ from: basePC + (fnApplyTextOff[i] as usize), text: tid, disp: fnApplyTextDisp[i] as usize }
-        references += 1
+    } else {
+        for i in 0..nTexts {
+            let lo = fnApplyTextLitOff[i] as usize
+            let llen = fnApplyTextLitLen[i] as usize
+            let tid = if mirParAllowAbsTok {
+                mirParInternCopy(blob[lo..lo + llen])
+            } else {
+                intern(blob[lo..lo + llen])
+            }
+            referenced[references] = Reference.{ from: basePC + (fnApplyTextOff[i] as usize), text: tid, disp: fnApplyTextDisp[i] as usize }
+            references += 1
+        }
     }
     // Value/func-addr refs
     for i in 0..nVals {
@@ -1796,7 +2351,12 @@ func fnBlobApplyWithKey(f: usize, blob: []u8, expectedKey: []u8) -> bool uses /i
     // Replay fault checks & stubs so recentToken/recentStub/reporters/stubBytes match exactly
     checked = nChecks
     for i in 0..nChecks {
-        checks[i] = Check.{ from: basePC + (fnApplyCheckFrom[i] as usize), token: fnApplyCheckTok[i], kind: fnApplyCheckKind[i] as usize, scope: 0 }
+        let checkAt = basePC + (fnApplyCheckFrom[i] as usize)
+        if arm64 {
+            // faults() patches checks via fix(), which walks jumpNext[] on arm64.
+            jumpNext[checkAt / 4] = 0u32
+        }
+        checks[i] = Check.{ from: checkAt, token: fnApplyCheckTok[i], kind: fnApplyCheckKind[i] as usize, scope: 0 }
     }
     stubBytes = 0
     stubFn = f
@@ -2139,6 +2699,8 @@ func fnCacheTryApply(f: usize) -> bool uses /io/stderr:wo, /io/stdout:wo {
     fnCacheSavedBss = bss
     fnCacheSavedScopedCalls = scopedCallCount
     fnCacheSavedRights = rightCount
+    fnCacheSavedTextCount = textCount
+    fnCacheSavedImportCount = importCount
     if !fnCacheActive || !mirOn || ctNoExpand {
         return false
     }
@@ -2209,6 +2771,12 @@ func fnCacheSideTablesClean(f: usize, from: Mark) -> bool {
     // Reject any function that mutated non-relocatable global side tables,
     // rights allocation, scoped capability checks, or reachability via dead calls.
     if bss != from.bss || bss != fnCacheSavedBss || assetsLink != from.assets || siteCount != from.sites || places != from.places || branchCount != from.branches || notes != from.notes || conversionCount != from.conversions || throughCount != from.throughs || nfunc != fnCacheSavedNfunc || closureCount != fnCacheSavedClosures || scopedCallCount != fnCacheSavedScopedCalls || rightCount != fnCacheSavedRights {
+        return false
+    }
+    if darwin && importCount != fnCacheSavedImportCount {
+        return false
+    }
+    if arm64 && (references != from.references || textCount < fnCacheSavedTextCount || (libraryText != 0 && libraryText > fnCacheSavedTextCount)) {
         return false
     }
     if rightCount != fnCacheBaseRightCount {
