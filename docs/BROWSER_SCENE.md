@@ -658,6 +658,12 @@ browser.Await(render.capture(world, still))
 
 The default `sampling: "independent"` keeps the original random sequence. Both modes accept 1 to 4096 samples. With one sample the primary ray starts at the pixel center in either mode. A multi-sample Sobol exposure jitters the first ray too.
 
+### Photograph small parts
+
+The tracer tests a triangle against the lengths of its edges, so a small face can stay visible as you scale down a model. Use `rayBias` to control how close an intersection can be to the surface that launched a ray. In a scene measured in metres, try `rayBias: 0.000012` for a watch mechanism.
+
+The default offset is 0.001 world units. Each ray ignores hits in its first half-offset, including camera rays. An offset larger than a gap can erase its shadow. One too small can put a ray back on the same face. Keep small parts near the world origin to preserve precision. The tracer accepts finite offsets from 0.000000001 to 1000.
+
 ### Shape the aperture and move the camera
 
 A point of light outside the focus plane takes on the shape of the aperture. Use `blades: 6` for a hexagon, or leave it at zero for a circle. Set `squeeze` below 1 for tall highlights. You can also move a second camera across a short track during one exposure.
