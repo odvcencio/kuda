@@ -1131,7 +1131,7 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
         effect += "\n" + velocityShader()
     }
     if s.details || s.grains || s.decals {
-        s.layerCode = layerShader(s)
+        s.layerCode = layerShader(s, false)
     }
     let lit = d.createShaderModule(browser.Object.{ code: declarations(s) + lighting(s) + effect })
     let lists = s.drawLists
@@ -1334,6 +1334,9 @@ func pipelines(s: browser.Value, atlas: browser.Value) {
     }
     if s.probe {
         probePipelines(s, lit, streams, base, depth)
+    }
+    if s.pool {
+        base.push(buf(128, s.pool.data))
     }
     if s.irradiance {
         base.push(entry(38, s.irradiance.view))
@@ -1707,7 +1710,10 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
         s.interiors = windowLayers(config)
     }
     if (config.details ?? null) != null {
-        s.details = detailLayers(config)
+        s.details = detailLayers(s, config)
+    }
+    if (config.detailPages ?? null) != null {
+        preparePool(s, config.detailPages)
     }
     var grain = null
     if (config.grains ?? null) != null {
@@ -1794,6 +1800,9 @@ func createScene3D(device: browser.Value, context: browser.Value, config: browse
         if s.pbr {
             let normal = textureArray(s, dims, "rgba8unorm", config.materials, false, null)
             s.materials = normal.createView(browser.Object.{ dimension: "2d-array" })
+            if s.pool {
+                connectPool(s)
+            }
             if grain {
                 s.grainViews = tileViews(s, grain, false)
                 s.grainMap = s.grainViews[0].resource
@@ -2138,6 +2147,9 @@ func renderScene3D(s: browser.Value, frame: browser.Value, poses: browser.Value,
         d.queue.writeBuffer(s.lights, 0, lights)
     }
     let enc = d.createCommandEncoder()
+    if s.pool {
+        updatePool(s.pool, enc)
+    }
     // Optional GPU simulation can update poses and lights before culling.
     if s.beforeCull {
         s.beforeCull(enc)
@@ -2674,7 +2686,7 @@ func windowShader(layers: browser.Value) -> str {
 
 // A detail layer shares the material atlas. It only needs a second
 // coordinate scale, so mesh rows and draw commands stay unchanged.
-func detailLayers(config: browser.Value) -> browser.Value {
+func detailLayers(s: browser.Value, config: browser.Value) -> browser.Value {
     let env = browser.Global()
     let items = config.details
     require(env.Array.isArray(items) && items.length <= config.layers, "expected an array of detail maps")
@@ -2696,6 +2708,24 @@ func detailLayers(config: browser.Value) -> browser.Value {
         let x = setting(scale[0], 0.001, 65536)
         let y = setting(scale[1], 0.001, 65536)
         let strength = setting(item.strength ?? 1, 0, 1)
+        let seed = item.seed ?? null
+        if seed != null {
+            require(env.Number.isInteger(seed) && seed >= 0 && seed <= 4294967295, "expected a 32-bit unsigned detail seed")
+            let side = config.textureSide
+            require(env.Number.isInteger(x) && env.Number.isInteger(y) && x * side <= 65536 && y * side <= 65536, "seeded detail needs whole repeats up to 65536 texels per axis")
+            if strength > 0 {
+                if !s.patterns {
+                    s.patterns = []
+                }
+                let start = if s.patterns.length > 0 {
+                    s.patterns[s.patterns.length - 1].end
+                } else {
+                    0
+                }
+                let end = start + env.Math.ceil(x * side / 128) * env.Math.ceil(y * side / 128)
+                s.patterns.push(browser.Object.{ layer: item.layer, source: item.source, seed: seed, width: x * side, height: y * side, start: start, end: end })
+            }
+        }
         if strength > 0 {
             entries.push([item.layer, x, y, item.source, strength])
         }
@@ -2983,20 +3013,278 @@ func grainShader(s: browser.Value) -> str {
     return code
 }
 
-func detailShader(layers: browser.Value) -> str {
-    var code = layerSwitch("detailParams", layers)
+// Generate the same virtual texels in raster and traced views.
+func patternShader(patterns: browser.Value) -> str {
+    let env = browser.Global()
+    var code = "struct Pattern \x7b size:vec2u, source:u32, seed:u32, start:u32 }\n"
+    code += "fn patternFor(layer:u32)->Pattern \x7b\n"
+    code += "    switch layer \x7b\n"
+    for p in patterns {
+        code += "        case " + env.String(p.layer) + "u: \x7b return Pattern(vec2u(" + env.String(p.width) + "," + env.String(p.height) + ")," + env.String(p.source) + "u," + env.String(p.seed) + "u," + env.String(p.start) + "u); }\n"
+    }
+    code += "        default: \x7breturn Pattern(vec2u(0),0u,0u,0u);}\n"
+    code += "    }\n"
+    code += "}\n"
+    code += "// The same corner offset is shared by adjacent tiles, including the wrap.\n"
+    code += "// Translate without rotating so tangent directions stay in the base UV frame.\n"
+    code += "fn patchOffset(cell:vec2u, seed:u32, side:u32)->vec2u \x7b\n"
+    code += "    var k=cell.x*1597334677u+cell.y*3812015801u+seed*747796405u+2891336453u;\n"
+    code += "    k=(k^(k>>16u))*2246822519u;\n"
+    code += "    k=(k^(k>>13u))*3266489917u;\n"
+    code += "    k=k^(k>>16u);\n"
+    code += "    return (vec2u(k&65535u,k>>16u)*side)>>vec2u(16);\n"
+    code += "}\n"
+    code += "fn patchValue(data:Pattern, maps:texture_2d_array<f32>, corner:vec2u, at:vec2u, side:u32)->vec4f \x7b\n"
+    code += "    let cell=corner%(data.size/side);\n"
+    code += "    let coord=(at+patchOffset(cell,data.seed,side))%vec2u(side);\n"
+    code += "    return textureLoad(maps,vec2i(coord),i32(data.source),0);\n"
+    code += "}\n"
+    code += "fn patternTexel(data:Pattern, maps:texture_2d_array<f32>, xy:vec2u)->u32 \x7b\n"
+    code += "    let side=textureDimensions(maps).x;\n"
+    code += "    let cell=xy/side;\n"
+    code += "    let at=xy%vec2u(side);\n"
+    code += "    let w=smoothstep(vec2f(.16),vec2f(.84),(vec2f(at)+.5)/f32(side));\n"
+    code += "    let blend=select(vec2f(0),w,data.size>vec2u(side));\n"
+    code += "    let a=patchValue(data,maps,cell,at,side);\n"
+    code += "    let b=patchValue(data,maps,cell+vec2u(1,0),at,side);\n"
+    code += "    let c=patchValue(data,maps,cell+vec2u(0,1),at,side);\n"
+    code += "    let d=patchValue(data,maps,cell+vec2u(1),at,side);\n"
+    code += "    let value=mix(mix(a,b,blend.x),mix(c,d,blend.x),blend.y);\n"
+    code += "    // Blending independent patches smooths away variation. Restore\n"
+    code += "    // the expected contrast around the source mean from its last mip.\n"
+    code += "    let last=textureNumLevels(maps)-1u;\n"
+    code += "    if last==0u \x7breturn pack4x8unorm(value);}\n"
+    code += "    let mean=textureLoad(maps,vec2i(0),i32(data.source),i32(last));\n"
+    code += "    let power=blend*blend+(1.-blend)*(1.-blend);\n"
+    code += "    return pack4x8unorm(mean+(value-mean)*inverseSqrt(power.x*power.y));\n"
+    code += "}\n"
+    code += "fn patternFilter(a:u32,b:u32,c:u32,d:u32,f:vec2f)->vec4f \x7b\n"
+    code += "    let row=mix(unpack4x8unorm(a),unpack4x8unorm(b),f.x);\n"
+    code += "    let next=mix(unpack4x8unorm(c),unpack4x8unorm(d),f.x);\n"
+    code += "    return mix(row,next,f.y);\n"
+    code += "}\n"
+    code += "fn patternValue(data:Pattern, maps:texture_2d_array<f32>, uv:vec2f)->vec4f \x7b\n"
+    code += "    let at=fract(uv)*vec2f(data.size)-.5;\n"
+    code += "    let base=vec2u(vec2i(floor(at))+vec2i(data.size))%data.size;\n"
+    code += "    let a=patternTexel(data,maps,base);\n"
+    code += "    let b=patternTexel(data,maps,(base+vec2u(1,0))%data.size);\n"
+    code += "    let c=patternTexel(data,maps,(base+vec2u(0,1))%data.size);\n"
+    code += "    let d=patternTexel(data,maps,(base+vec2u(1,1))%data.size);\n"
+    code += "    return patternFilter(a,b,c,d,fract(at));\n"
+    code += "}\n"
+    return code
+}
+
+// One storage buffer holds feedback words, the virtual-to-physical
+// directory, the reverse map, scheduled jobs and 129 x 129 RGBA8 tiles.
+func poolLayout(pool: browser.Value) -> str {
+    let env = browser.Global()
+    var code = "const virtualPages=" + env.String(pool.total) + "u;\n"
+    code += "const poolSize=" + env.String(pool.capacity) + "u;\n"
+    code += "const pageBudget=" + env.String(pool.budget) + "u;\n"
+    code += "const feedbackWords=" + env.String(pool.words) + "u;\n"
+    code += "struct DetailPool \x7b\n"
+    code += "    requested:array<atomic<u32>,feedbackWords>,\n"
+    code += "    lookup:array<u32,virtualPages>,\n"
+    code += "    owners:array<u32,poolSize>,\n"
+    code += "    jobs:array<u32,2u*pageBudget>,\n"
+    code += "    cursor:u32,\n"
+    code += "    texels:array<u32>\n"
+    code += "}\n"
+    code += "@group(0) @binding(128) var<storage,read_write> pages:DetailPool;\n"
+    return code
+}
+
+func pagedDetail(pool: browser.Value) -> str {
+    var code = poolLayout(pool)
+    code += "fn pagedPattern(data:Pattern,maps:texture_2d_array<f32>,uv:vec2f,frag:vec2f)->vec4f \x7b\n"
+    code += "    let at=fract(uv)*vec2f(data.size)-.5;\n"
+    code += "    let pixel=vec2u(vec2i(floor(at))+vec2i(data.size))%data.size;\n"
+    code += "    let tile=pixel>>vec2u(7);\n"
+    code += "    let index=data.start+tile.y*((data.size.x+127u)/128u)+tile.x;\n"
+    code += "    let word=index>>5u;\n"
+    code += "    let bit=1u<<(index&31u);\n"
+    // Thin the feedback to one fragment in each 8 x 8 block. Skipping
+    // a request only costs direct evaluation until a later frame.
+    code += "    if all((vec2u(frag)&vec2u(7u))==vec2u(0)) \x7b\n"
+    code += "        atomicOr(&pages.requested[word],bit);\n"
+    code += "    }\n"
+    code += "    let slot=pages.lookup[index];\n"
+    code += "    if slot==0u \x7b\n"
+    code += "        return patternValue(data,maps,uv);\n"
+    code += "    }\n"
+    code += "    let local=pixel&vec2u(127);\n"
+    code += "    let k=(slot-1u)*(129u*129u)+local.y*129u+local.x;\n"
+    code += "    return patternFilter(pages.texels[k],pages.texels[k+1u],pages.texels[k+129u],pages.texels[k+130u],fract(at));\n"
+    code += "}\n"
+    return code
+}
+
+func detailWork(s: browser.Value) -> str {
+    let env = browser.Global()
+    var code = patternShader(s.patterns) + poolLayout(s.pool)
+    code += "fn pageOwner(index:u32)->Pattern \x7b\n"
+    for p in s.patterns {
+        code += "    if index<" + env.String(p.end) + "u \x7breturn patternFor(" + env.String(p.layer) + "u);}\n"
+    }
+    code += "    return patternFor(" + env.String(s.patterns[0].layer) + "u);\n}\n"
+    code += "@group(0) @binding(0) var<storage,read_write> launch:array<u32>;\n"
+    code += "@group(0) @binding(1) var sources:texture_2d_array<f32>;\n"
+    code += "var<workgroup> waiting:atomic<u32>;\n"
+    code += "var<workgroup> pending:array<u32,pageBudget>;\n"
+    code += "\n"
+    code += "// Each frame consumes the previous view's requests. Keep every resident\n"
+    code += "// page that was used in that view, even when the pool is oversubscribed.\n"
+    code += "@compute @workgroup_size(64)\n"
+    code += "fn schedulePages(@builtin(local_invocation_index) lane:u32) \x7b\n"
+    code += "    for(var i=lane;i<feedbackWords;i+=64u) \x7b\n"
+    code += "        var bits=atomicLoad(&pages.requested[i]);\n"
+    code += "        while bits!=0u \x7b\n"
+    code += "            let index=(i<<5u)+firstTrailingBit(bits);\n"
+    code += "            if pages.lookup[index]==0u \x7b\n"
+    code += "                let n=atomicAdd(&waiting,1u);\n"
+    code += "                if n<pageBudget \x7bpending[n]=index;}\n"
+    code += "            }\n"
+    code += "            bits=bits&(bits-1u);\n"
+    code += "        }\n"
+    code += "    }\n"
+    code += "    workgroupBarrier();\n"
+    code += "    storageBarrier();\n"
+    code += "    if lane==0u \x7b\n"
+    code += "        let budget=min(atomicLoad(&waiting),pageBudget);\n"
+    code += "        var count=0u;\n"
+    code += "        for(var i=0u;i<poolSize && count<budget;i++) \x7b\n"
+    code += "            let slot=pages.cursor;\n"
+    code += "            pages.cursor=(slot+1u)%poolSize;\n"
+    code += "            let owner=pages.owners[slot];\n"
+    code += "            if owner!=0u \x7b\n"
+    code += "                let page=owner-1u;\n"
+    code += "                let feedback=atomicLoad(&pages.requested[page>>5u]);\n"
+    code += "                if (feedback&(1u<<(page&31u)))!=0u \x7bcontinue;}\n"
+    code += "                pages.lookup[page]=0u;\n"
+    code += "            }\n"
+    code += "            let index=pending[count];\n"
+    code += "            pages.jobs[2u*count]=index;\n"
+    code += "            pages.jobs[2u*count+1u]=slot;\n"
+    code += "            pages.lookup[index]=slot+1u;\n"
+    code += "            pages.owners[slot]=index+1u;\n"
+    code += "            count++;\n"
+    code += "        }\n"
+    code += "        launch[0]=17u;\n"
+    code += "        launch[1]=17u;\n"
+    code += "        launch[2]=count;\n"
+    code += "    }\n"
+    code += "    storageBarrier();\n"
+    code += "    for(var i=lane;i<feedbackWords;i+=64u) \x7batomicStore(&pages.requested[i],0u);}\n"
+    code += "}\n"
+    code += "\n"
+    code += "// A row and a column of wrapped neighbor texels allow bilinear filtering\n"
+    code += "// even when an adjacent page is missing or belongs to another material.\n"
+    code += "@compute @workgroup_size(8,8)\n"
+    code += "fn fillPages(@builtin(global_invocation_id) id:vec3u) \x7b\n"
+    code += "    if max(id.x,id.y)>128u \x7breturn;}\n"
+    code += "    let index=pages.jobs[2u*id.z];\n"
+    code += "    let slot=pages.jobs[2u*id.z+1u];\n"
+    code += "    let data=pageOwner(index);\n"
+    code += "    let row=(data.size.x+127u)/128u;\n"
+    code += "    let key=index-data.start;\n"
+    code += "    let origin=vec2u(key%row,key/row)*128u;\n"
+    code += "    let xy=(origin+id.xy)%data.size;\n"
+    code += "    pages.texels[slot*(129u*129u)+id.y*129u+id.x]=patternTexel(data,sources,xy);\n"
+    code += "}\n"
+    return code
+}
+
+func preparePool(s: browser.Value, options: browser.Value) {
+    let env = browser.Global()
+    let m = env.Math
+    require(browser.Type(options) == "object" && !env.Array.isArray(options), "expected detail page settings")
+    let size = options.capacity ?? 64
+    let budget = options.perFrame ?? m.min(size, 4)
+    require(env.Number.isInteger(size) && size >= 1 && size <= 256 && env.Number.isInteger(budget) && budget >= 1 && budget <= m.min(size, 32), "invalid detail page budget")
+    if !s.patterns {
+        return
+    }
+    let total = s.patterns[s.patterns.length - 1].end
+    require(total <= 262144, "too many virtual detail pages")
+    let slots = m.min(size, total)
+    let jobs = m.min(budget, slots)
+    let words = m.ceil(total / 32)
+    let bytes = 4 * (words + total + slots + 2 * jobs + 1 + 129 * 129 * slots)
+    require(bytes <= s.device.limits.maxStorageBufferBindingSize, "detail page pool exceeds device storage limit")
+    s.pool = browser.Object.{ total: total, capacity: slots, budget: jobs, words: words, bytes: bytes }
+}
+
+func connectPool(s: browser.Value) {
+    let env = browser.Global()
+    let u = env.GPUBufferUsage
+    let d = s.device
+    let pool = s.pool
+    pool.data = allocate(s, pool.bytes, u.STORAGE + u.COPY_SRC)
+    pool.count = allocate(s, 12, u.STORAGE + u.INDIRECT + u.COPY_SRC)
+    let shader = d.createShaderModule(browser.Object.{ code: detailWork(s) })
+    pool.schedule = d.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: shader, entryPoint: "schedulePages" } })
+    pool.fill = d.createComputePipeline(browser.Object.{ layout: "auto", compute: browser.Object.{ module: shader, entryPoint: "fillPages" } })
+    pool.requests = bind(s, pool.schedule, [buf(128, pool.data), buf(0, pool.count)])
+    pool.sources = bind(s, pool.fill, [buf(128, pool.data), entry(1, s.materials)])
+}
+
+func updatePool(pool: browser.Value, enc: browser.Value) {
+    let pass = enc.beginComputePass(browser.Object.{ label: "detail pages" })
+    pass.setPipeline(pool.schedule)
+    pass.setBindGroup(0, pool.requests)
+    pass.dispatchWorkgroups(1)
+    pass.setPipeline(pool.fill)
+    pass.setBindGroup(0, pool.sources)
+    pass.dispatchWorkgroupsIndirect(pool.count, 0)
+    pass.end()
+}
+
+func detailShader(s: browser.Value, cached: bool) -> str {
+    var code = layerSwitch("detailParams", s.details)
+    if s.patterns {
+        code += patternShader(s.patterns)
+        if cached {
+            code += pagedDetail(s.pool)
+        }
+    }
     code += "// Signed RGBA8 detail is neutral at 128 in every channel. Scale\n"
     code += "// gradients by the detail repeat before entering divergent branches.\n"
-    code += "fn microSample(v:LayerUV, maps:texture_2d_array<f32>) -> vec4f \x7b\n"
+    if cached {
+        code += "fn microSample(v:LayerUV, maps:texture_2d_array<f32>,frag:vec2f) -> vec4f \x7b\n"
+    } else {
+        code += "fn microSample(v:LayerUV, maps:texture_2d_array<f32>) -> vec4f \x7b\n"
+    }
     code += "    let p = detailParams(v.layer);\n"
     code += "    let uv = v.uv*p.xy;\n"
     code += "    let a = v.dx*p.xy;\n"
     code += "    let b = v.dy*p.xy;\n"
     code += "    if (p.w<=0.) \x7breturn vec4f(0);}\n"
     code += "    let spans = vec2f(length(a),length(b))*f32(textureDimensions(maps).x);\n"
-    code += "    let footprint = max(min(spans.x,spans.y),.25*max(spans.x,spans.y));\n"
+    if s.patterns {
+        // Seeded texels use bilinear interpolation. Fade them according
+        // to the longer axis at grazing angles to avoid shimmering.
+        code += "    let data=patternFor(v.layer);\n"
+        code += "    let span=max(spans.x,spans.y);\n"
+        code += "    let footprint=select(max(min(spans.x,spans.y),.25*span),span,data.size.x>0u);\n"
+    } else {
+        code += "    let footprint = max(min(spans.x,spans.y),.25*max(spans.x,spans.y));\n"
+    }
     code += "    if (footprint>=2.5) \x7breturn vec4f(0);}\n"
-    code += "    let sample = textureSampleGrad(maps,repeatUV,uv,i32(p.z),a,b);\n"
+    if s.patterns {
+        code += "    var sample:vec4f;\n"
+        code += "    if data.size.x>0u \x7b\n"
+        if cached {
+            code += "        sample=pagedPattern(data,maps,v.uv,frag);\n"
+        } else {
+            code += "        sample=patternValue(data,maps,v.uv);\n"
+        }
+        code += "    } else \x7b\n"
+        code += "        sample=textureSampleGrad(maps,repeatUV,uv,i32(p.z),a,b);\n"
+        code += "    }\n"
+    } else {
+        code += "    let sample = textureSampleGrad(maps,repeatUV,uv,i32(p.z),a,b);\n"
+    }
     code += "    let gain = p.w*(1.-smoothstep(.7,2.5,footprint));\n"
     code += "    return clamp((sample*255.-128.)/127.,vec4f(-1),vec4f(1))*gain;\n"
     code += "}\n"
@@ -3016,10 +3304,10 @@ func detailShader(layers: browser.Value) -> str {
 // Both raster and traced views sample the same layers. The fragment
 // shader supplies screen derivatives. The tracer projects a pixel onto
 // the hit triangle and supplies the two UV gradients explicitly.
-func layerShader(s: browser.Value) -> str {
+func layerShader(s: browser.Value, cached: bool) -> str {
     var code = "struct LayerUV \x7b layer:u32, uv:vec2f, dx:vec2f, dy:vec2f }\n"
     if s.details {
-        code += detailShader(s.details)
+        code += detailShader(s, cached)
     }
     if s.grains {
         code += grainShader(s)
@@ -3085,7 +3373,11 @@ func lighting(s: browser.Value) -> str {
         code += windowShader(s.interiors)
     }
     if s.layerCode {
-        code += s.layerCode
+        code += if s.pool {
+            layerShader(s, true)
+        } else {
+            s.layerCode
+        }
         code += "fn layerUV(v:Varying) -> LayerUV \x7b return LayerUV(u32(v.mat.x),v.uv,dpdx(v.uv),dpdy(v.uv)); }\n"
     }
     if s.panels {
@@ -3124,7 +3416,11 @@ func lighting(s: browser.Value) -> str {
         code += "    let chart = layerUV(v);\n"
     }
     if s.details {
-        code += "    let detail = microSample(chart,materials);\n"
+        if s.pool {
+            code += "    let detail = microSample(chart,materials,v.clip.xy);\n"
+        } else {
+            code += "    let detail = microSample(chart,materials);\n"
+        }
         code += "    let texel = vec4f(saturate(colorMap.rgb*(1.+detail.a)),colorMap.a);\n"
     } else {
         code += "    let texel = colorMap;\n"

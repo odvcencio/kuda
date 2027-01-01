@@ -5723,6 +5723,205 @@ func simpleSurface(device: browser.Value) {
     return [ix.length / 3, edges]
 }
 
+func patterned(device: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let s = fixture(device)
+    let c = s.config
+    let v = c.meshes[0].vertices
+    v[14] = 1
+    v[22] = 1
+    v[23] = 1
+    v[31] = 1
+    c.textureSide = 32
+    c.layers = 2
+    c.pixels = browser.New(env.Uint8Array, 8192)
+    c.materials = browser.New(env.Uint8Array, 8192)
+    for y in 0..32 {
+        for x in 0..32 {
+            let i = (32 * y + x) * 4
+            c.pixels.set([160, 160, 160, 255], i)
+            c.materials.set([128, 128, 120, 0], i)
+            c.materials.set([128, 128, 128, 48 + ((x * 29 + y * 31) % 160)], 4096 + i)
+        }
+    }
+    c.details = [browser.Object.{ layer: 0, source: 1, repeat: [4, 4] }]
+    return s
+}
+
+func scattered(device: browser.Value) {
+    let env = browser.Global()
+    let s = patterned(device)
+    let c = s.config
+    c.environment = browser.Object.{ sky: [0.5, 0.5, 0.5], ground: [0.5, 0.5, 0.5], sun: [0, 0, 0] }
+    let p = c.details[0]
+    let plain = browser.Await(drawOnce(s))
+    p.seed = 0
+    let varied = browser.Await(drawOnce(s))
+    let again = browser.Await(drawOnce(s))
+    p.seed = 4294967295
+    let second = browser.Await(drawOnce(s))
+    var count = 0
+    var changed = 0
+    var replays = 0
+    for x in 0..192 {
+        let i = 4 * x
+        if env.Math.abs(plain[i] - plain[i + 256]) > 1 {
+            replays += 1
+        }
+        if varied[i] != varied[i + 256] {
+            count += 1
+        }
+        if varied[i] != second[i] {
+            changed += 1
+        }
+    }
+    let same = again.every(|v: f64, i: f64| v == varied[i])
+    c.meshes[0].surface[1] = 2
+    let wrap = browser.Await(drawOnce(s))
+    let periodic = wrap.slice(0, 512).every(|v: f64, i: f64| env.Math.abs(v - wrap[i + 512]) <= 1)
+    var rejected = 0
+    for bad in [[-1, 4], [1.25, 4], [4294967296, 1], [0, 2.5], [0, 65536], [env.Number.NaN, 1]] {
+        p.seed = bad[0]
+        p.repeat = [bad[1], 1]
+        let failed = browser.Try(|unused: browser.Value| {
+            scene3d.destroyScene3D(open(s))
+            return false
+        }, |err: browser.Value| true)
+        if failed {
+            rejected += 1
+        }
+    }
+    expect(replays == 0 && count > 144 && changed > 144, "Expected distinct seeded repeats")
+    expect(same && periodic && rejected == 6, "Unstable or invalid detail seed")
+    p.seed = 27
+    p.repeat = [4, 4]
+    let opts = browser.Object.{ lights: [], aperture: 0, samples: 1, bounces: 0, sky: [0, 0, 0], denoise: 0, bloom: 0, vignette: 0, grain: 0, textured: true }
+    c.meshes[0].surface[1] = 1
+    c.meshes[0].surface[3] = 1
+    let direct = browser.Await(layerLine(s, opts))
+    c.detailPages = browser.Object.{ capacity: 4 }
+    let cached = browser.Await(layerLine(s, opts))
+    p.seed = 28
+    let shifted = browser.Await(layerLine(s, opts))
+    expect(direct.every(|v: f64, i: f64| v == cached[i]) && shifted.some(|v: f64, i: f64| v != direct[i]), "Traced detail depends on resident pages or lost its seed")
+    s.image.destroy()
+    return [count, changed, rejected]
+}
+
+func pageState(r: browser.Value) {
+    let env = browser.Global()
+    let d = r.device
+    let u = env.GPUBufferUsage
+    let pool = r.pool
+    let n = pool.words + pool.total + pool.capacity
+    let target = d.createBuffer(browser.Object.{ size: 12 + 4 * n, usage: u.COPY_DST + u.MAP_READ })
+    let enc = d.createCommandEncoder()
+    enc.copyBufferToBuffer(pool.count, 0, target, 0, 12)
+    enc.copyBufferToBuffer(pool.data, 0, target, 12, 4 * n)
+    d.queue.submit([enc.finish()])
+    browser.Await(target.mapAsync(env.GPUMapMode.READ))
+    let data = browser.New(env.Uint32Array, target.getMappedRange()).slice()
+    target.unmap()
+    target.destroy()
+    return data
+}
+
+func movingPages(device: browser.Value) {
+    let env = browser.Global()
+    let s = patterned(device)
+    let c = s.config
+    c.environment = browser.Object.{ sky: [0.5, 0.5, 0.5], ground: [0.5, 0.5, 0.5], sun: [0, 0, 0] }
+    let m = c.meshes[0]
+    m.rows[0] = 16
+    m.rows[5] = 16
+    let layer = c.details[0]
+    layer.repeat = [53, 59]
+    layer.seed = 317
+    for option in [true, [], browser.Object.{ capacity: 0 }, browser.Object.{ capacity: 257 }, browser.Object.{ perFrame: 0 }, browser.Object.{ perFrame: 33 }, browser.Object.{ capacity: 2, perFrame: 3 }, browser.Object.{ capacity: 1.5 }] {
+        c.detailPages = option
+        let invalid = browser.Try(|unused: browser.Value| {
+            scene3d.destroyScene3D(open(s))
+            return false
+        }, |error: browser.Value| true)
+        expect(invalid, "Invalid page budget accepted")
+    }
+    c.detailPages = null
+    let reference = open(s)
+    c.detailPages = browser.Object.{ capacity: 9, perFrame: 2 }
+    let sampled = open(s)
+    let pool = sampled.pool
+    expect(pool.total == 210 && pool.capacity == 9 && pool.budget == 2, "Wrong page layout for a partial tile")
+    let writes = []
+    var changed = 0
+    var last = null
+    for i in 0..50 {
+        if i >= 12 {
+            s.poses[12] = if i < 36 {
+                env.Math.sin(i * 0.21) * 11
+            } else {
+                -11
+            }
+            s.poses[13] = if i < 36 {
+                env.Math.cos(i * 0.31) * 7
+            } else {
+                8
+            }
+        }
+        let a = browser.Await(scan(s, reference))
+        let b = browser.Await(scan(s, sampled))
+        let state = browser.Await(pageState(sampled))
+        expect(state[2] <= 2, "Page generation exceeded the frame budget")
+        let directory = 3 + pool.words
+        let owners = directory + pool.total
+        for page in 0..pool.total {
+            let slot = state[directory + page]
+            if slot != 0 {
+                expect(slot <= 9 && state[owners + slot - 1] == page + 1, "Recycled a page without invalidating it")
+            }
+        }
+        writes.push(state[2])
+        for j in 0..1024 {
+            expect(a[j] == b[j], "A cached texel changed the image")
+            if last && a[j] != last[j] {
+                changed += 1
+            }
+        }
+        last = a
+    }
+    scene3d.destroyScene3D(sampled)
+    scene3d.destroyScene3D(reference)
+    s.image.destroy()
+    expect(writes[0] == 0 && writes[1] == 2 && writes[11] == 0 && writes[49] == 0 && writes.slice(12, 37).some(|v: f64| v > 0), "Expected cache fills only after new requests")
+    expect(changed > 5000, "The camera did not sample new detail")
+    return [writes.length, changed]
+}
+
+func seedBuilder(device: browser.Value) {
+    let env = browser.Global()
+    let canvas = env.document.createElement("canvas")
+    canvas.width = 128
+    canvas.height = 128
+    let opts = browser.Object.{ device: device, canvas: canvas, controls: false, textureSide: 8, shadows: false, detailPages: browser.Object.{ capacity: 3, perFrame: 2 } }
+    let w = scene.create(opts)
+    let map = browser.New(env.Uint8Array, 256)
+    map.fill(128)
+    let base = browser.Object.{ surface: map, repeat: [17, 1], seed: 0 }
+    let other = browser.Object.{ surface: map, repeat: [3, 7], seed: 13 }
+    scene.box(w, [-1, 0, 0], 1, browser.Object.{ detail: base })
+    scene.box(w, [1, 0, 0], 1, browser.Object.{ detail: other, openPBR: browser.Object.{ coat_weight: 0.25 } })
+    let shown = browser.Await(scene.show(w))
+    expect(shown && w.config.layers == 3 && w.renderer.pool.total == 3, "Lost a seed or duplicated the source texture")
+    expect(w.renderer.patterns[1].seed == 13 && w.renderer.patterns[1].start == 2, "Layer pages overlap")
+    scene.destroy(w)
+}
+
+func pageChecks(device: browser.Value) {
+    browser.Await(seedBuilder(device))
+    let scatter = browser.Await(scattered(device))
+    let pages = browser.Await(movingPages(device))
+    return [scatter, pages]
+}
+
 func run() {
     let env = browser.Global()
     let adapter = browser.Await(env.navigator.gpu.requestAdapter())
@@ -5742,6 +5941,7 @@ func run() {
     report.occlusion = browser.Await(cameraOcclusion(device))
     report.focusGrid = browser.Await(localGrid(device))
     report.geometry = browser.Await(simpleSurface(device))
+    report.detailPages = browser.Await(pageChecks(device))
     report.waveSpikes = browser.Await(waveSpikes(device))
     report.fieldCheck = browser.Await(fieldCheck(device))
     report.traceGrid = browser.Await(traceGrid(device))
