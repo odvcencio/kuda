@@ -1694,16 +1694,26 @@ func layoutTarget(t: browser.Value) {
         check(dest.format == r.format && dest.sampleCount == 1 && dest.dimension == "2d" && dest.depthOrArrayLayers == 1 && (dest.usage & env.GPUTextureUsage.RENDER_ATTACHMENT) != 0, "Expected a single-sample 2D render target matching the live format")
     }
     t.target = dest
-    t.width = integer(if dest {
-        dest.width
+    if t.encode {
+        check(!dest, "A photo owns its target")
+        check(r.format == "rgba8unorm" || r.format == "bgra8unorm", "Photo needs an 8-bit RGBA or BGRA display")
+        check(env.OffscreenCanvas, "OffscreenCanvas is required for PNG export")
+        let w = t.options.width
+        let h = t.options.height
+        t.width = integer(w ?? ((h ?? r.height) * r.width / r.height), 1, side)
+        t.height = integer(h ?? (t.width * r.height / r.width), 1, side)
     } else {
-        r.width
-    }, 1, side)
-    t.height = integer(if dest {
-        dest.height
-    } else {
-        r.height
-    }, 1, side)
+        t.width = integer(if dest {
+            dest.width
+        } else {
+            r.width
+        }, 1, side)
+        t.height = integer(if dest {
+            dest.height
+        } else {
+            r.height
+        }, 1, side)
+    }
     check(t.width * r.height == t.height * r.width, "Capture target must match the live aspect ratio")
     check(t.width * t.height <= 4294967295, "Capture pixel index exceeds 32 bits")
     let capacity = m.floor(m.min(lim.maxBufferSize, lim.maxStorageBufferBindingSize) / (16 * t.width))
@@ -2845,6 +2855,11 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
         info.cancelled = true
         return info
     }
+    if t.encode {
+        let use = env.GPUTextureUsage
+        t.target = d.createTexture(browser.Object.{ size: [t.width, t.height], format: r.format, usage: use.RENDER_ATTACHMENT + use.COPY_SRC })
+        t.buffers.push(t.target)
+    }
     bindTrace(t, meta, state, packed)
     let frame = meta.words.subarray(18, 19)
     let w = env.Math.ceil(t.width / 8)
@@ -2877,7 +2892,8 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
         }
         pass.end()
         let show = i == 0 || i + 1 == t.samples || (i + 1) % t.interval == 0
-        if show {
+        // A photo reports progress but has no intermediate display.
+        if show && (!t.encode || i + 1 == t.samples) {
             if t.wave {
                 wavePasses(t, enc)
             }
@@ -2902,11 +2918,27 @@ func integrate(t: browser.Value, meta: browser.Value, state: browser.Value) -> b
             info.cancelled = true
         }
     }
+    if t.encode && !info.cancelled {
+        let startPNG = clock.now()
+        let png = browser.Await(t.encode(t))
+        if png && !cancelled(t) {
+            info.png = png
+            info.pngMs = clock.now() - startPNG
+        } else {
+            info.exr = null
+            info.cancelled = true
+        }
+        info.elapsedMs = clock.now() - t.start
+    }
     return info
 }
 
 @export("capture")
 func capture(world: browser.Value, options: browser.Value) -> browser.Value {
+    return shoot(world, options, null)
+}
+
+func shoot(world: browser.Value, options: browser.Value, encode: browser.Value) -> browser.Value {
     let env = browser.Global()
     let o = options ?? browser.Object.{  }
     let r = world.renderer
@@ -2914,6 +2946,7 @@ func capture(world: browser.Value, options: browser.Value) -> browser.Value {
     check(!r.tracing, "A capture is already in progress")
     check(world.camera && world.config, "Expected a scene with camera and mesh data")
     let t = browser.Object.{ device: r.device, config: world.config, renderer: r, options: o, buffers: [], start: env.performance.now() }
+    t.encode = encode
     layoutTarget(t)
     let meta = metadata(t, world.camera, o)
     if !o.lights {
@@ -2957,7 +2990,7 @@ func capture(world: browser.Value, options: browser.Value) -> browser.Value {
     }
     // A queued subpixel pass must never overwrite the traced still,
     // even if the capture finishes before the next animation frame.
-    if world.refining {
+    if !t.encode && world.refining {
         if world.pending != null {
             env.cancelAnimationFrame(world.pending)
             world.pending = null
@@ -2981,4 +3014,73 @@ func capture(world: browser.Value, options: browser.Value) -> browser.Value {
             b.destroy()
         }
     })
+}
+
+// Copy only the completed display frame. WebGPU pads each row to
+// 256 bytes and the preferred display order may be BGRA. The PNG
+// encoder expects tightly packed RGBA, irrespective of the adapter.
+func photoFile(t: browser.Value) {
+    let env = browser.Global()
+    let d = t.device
+    let m = env.Math
+    let w = t.width
+    let h = t.height
+    if cancelled(t) {
+        return null
+    }
+    let canvas = browser.New(env.OffscreenCanvas, w, h)
+    let ctx = canvas.getContext("2d", browser.Object.{ alpha: false, colorSpace: "srgb" })
+    check(ctx, "A 2D canvas is required for PNG export")
+    let stride = m.ceil(w / 64) * 256
+    let rows = m.min(t.rows, m.max(1, m.floor(8388608 / stride)))
+    let use = env.GPUBufferUsage
+    let read = allocate(t, stride * rows, use.MAP_READ + use.COPY_DST, false)
+    let swap = t.target.format == "bgra8unorm"
+    var top = 0
+    while top < h {
+        if cancelled(t) {
+            return null
+        }
+        let count = m.min(rows, h - top)
+        let n = count * stride
+        let enc = d.createCommandEncoder()
+        enc.copyTextureToBuffer(browser.Object.{ texture: t.target, origin: [0, top] }, browser.Object.{ buffer: read, bytesPerRow: stride }, [w, count])
+        d.queue.submit([enc.finish()])
+        browser.Await(read.mapAsync(env.GPUMapMode.READ, 0, n))
+        let from = browser.New(env.Uint8Array, read.getMappedRange(0, n))
+        let block = ctx.createImageData(w, count)
+        let dst = block.data
+        for y in 0..count {
+            let start = y * stride
+            let at = y * w * 4
+            if swap {
+                for x in 0..w {
+                    let src = start + x * 4
+                    let k = at + x * 4
+                    dst[k] = from[src + 2]
+                    dst[k + 1] = from[src + 1]
+                    dst[k + 2] = from[src]
+                    dst[k + 3] = from[src + 3]
+                }
+            } else {
+                dst.set(from.subarray(start, start + 4 * w), at)
+            }
+        }
+        read.unmap()
+        ctx.putImageData(block, 0, top)
+        top += count
+    }
+    if cancelled(t) {
+        return null
+    }
+    return browser.Await(canvas.convertToBlob(browser.Object.{ type: "image/png" }))
+}
+
+// A file exposure owns the display target. Leave the live canvas,
+// camera, render options and current viewport untouched.
+@export("photo")
+func photo(world: browser.Value, options: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let o = env.Object.assign(browser.Object.{ samples: 64, bounces: 3, sampling: "sobol", denoiser: "guided", interval: 16 }, options ?? browser.Object.{  })
+    return shoot(world, o, |t: browser.Value| photoFile(t))
 }

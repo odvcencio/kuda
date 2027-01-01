@@ -4260,6 +4260,115 @@ func glbPixels(device: browser.Value) {
     return [mat.surface[0], mat.surface[1], mat.surface[2], mat.surface[3]]
 }
 
+// Decode the exported file independently from the renderer. Compare
+// it to the final display pass and make sure the live texture has not
+// changed while the offscreen exposure was in progress.
+func pngPixels(file: browser.Value, side: f64) {
+    let env = browser.Global()
+    expect(file.type == "image/png", "Expected a PNG file")
+    let decoded = browser.Await(env.createImageBitmap(file, browser.Object.{ colorSpaceConversion: "none" }))
+    let ctx = browser.New(env.OffscreenCanvas, side, side).getContext("2d")
+    expect(decoded.width == side && decoded.height == side, "Wrong PNG dimensions")
+    ctx.drawImage(decoded, 0, 0)
+    decoded.close()
+    return ctx.getImageData(0, 0, side, side).data
+}
+
+func photoCheck(device: browser.Value, format: str) {
+    let s = fixture(device)
+    let env = browser.Global()
+    let usage = env.GPUTextureUsage
+    if s.config.format != format {
+        s.image.destroy()
+        s.image = device.createTexture(browser.Object.{ size: [256, 256], format: format, usage: usage.RENDER_ATTACHMENT + usage.COPY_SRC })
+        s.context = browser.Object.{ getCurrentTexture: || s.image }
+        s.config.format = format
+    }
+    s.config.environment = browser.Object.{  }
+    let card = s.config.meshes[0]
+    card.rows[5] = 1
+    card.rows.set([1, 0.25, 0.0625], 16)
+    card.surface[3] = 8
+    let r = open(s)
+    let c = browser.Object.{ matrix: s.frame, eye: [0, 0, 0], distance: 2, lens: 35, stop: 8 }
+    let world = browser.Object.{ renderer: r, camera: c, config: s.config }
+    scene3d.renderScene3D(r, s.frame, s.poses, s.lights)
+    let original = browser.Await(targetBytes(device, s.image))
+    let opts = browser.Object.{ textured: false, samples: 4, interval: 1, denoiser: "wavelet", aperture: 0, lights: [], bounces: 0, sky: [0.03125, 0.125, 4], exposure: -0.5, grain: 0, bloom: 0, vignette: 0, exr: true }
+    let trace = browser.Await(render.photo(world, opts))
+    let preview = browser.Await(pngPixels(trace.png, 256))
+    expect(trace.samples == 4 && !trace.cancelled && !opts.target && !opts.sampling && !r.tracing && trace.pngMs >= 0 && trace.exr.size == 790841, "Photo exposure metadata")
+    let unchanged = browser.Await(targetBytes(device, s.image))
+    expect(original.every(|value: f64, i: f64| value == unchanged[i]), "Photo overwrote the live image")
+    let negative = browser.New(env.Uint8Array, browser.Await(trace.exr.arrayBuffer()))
+    opts.sampling = "sobol"
+    let shown = browser.Await(render.capture(world, opts))
+    let raw = browser.New(env.Uint8Array, browser.Await(shown.exr.arrayBuffer()))
+    expect(negative.length == raw.length && negative.every(|n: f64, i: f64| n == raw[i]), "Photo changed the negative")
+    let display = browser.Await(targetBytes(device, s.image))
+    let order = if format == "bgra8unorm" {
+        [2, 1, 0, 3]
+    } else {
+        [0, 1, 2, 3]
+    }
+    var different = 0
+    for i in 0..65536 {
+        for j in 0..4 {
+            if preview[4 * i + j] != display[4 * i + order[j]] {
+                different += 1
+            }
+        }
+    }
+    expect(different == 0, "PNG differs from the display attachment")
+    // A 129-pixel row needs 192 pixels of GPU storage. Compare every
+    // fully covered output pixel, including the last partial block.
+    opts.width = 129
+    opts.exr = false
+    opts.rowsPerBuffer = 37
+    let small = browser.Await(render.photo(world, opts))
+    let image = browser.Await(pngPixels(small.png, 129))
+    expect(small.bands == 4 && !small.exr && preview[0] < preview[2] && preview[131072] > preview[131074], "Expected blue sky and red light")
+    for y in 0..129 {
+        if y == 32 || y == 96 {
+            continue
+        }
+        let start = if y < 32 || y >= 96 {
+            0
+        } else {
+            131072
+        }
+        for x in 0..129 {
+            for j in 0..4 {
+                if image[4 * (y * 129 + x) + j] != preview[start + j] {
+                    different += 1
+                }
+            }
+        }
+    }
+    expect(different == 0, "Padded PNG read crossed a row")
+    let flag = browser.New(env.AbortController)
+    opts.signal = flag.signal
+    opts.exr = true
+    opts.progress = |done: f64, total: f64| {
+        if done == total {
+            flag.abort()
+        }
+    }
+    let aborted = browser.Await(render.photo(world, opts))
+    expect(aborted.cancelled && !aborted.png && !aborted.exr && !r.tracing, "Cancelled photo kept a file")
+    let bad = [browser.Object.{ width: 100, height: 80 }, browser.Object.{ width: 0 }, browser.Object.{ height: 1.5 }, browser.Object.{ target: s.image }]
+    for invalid in bad {
+        let rejected = browser.Await(browser.TryAsync(|unused: browser.Value| {
+            browser.Await(render.photo(world, invalid))
+            return false
+        }, |reason: browser.Value| true))
+        expect(rejected && !r.tracing, "Invalid photo size or destination")
+    }
+    scene3d.destroyScene3D(r)
+    s.image.destroy()
+    return browser.Object.{ mismatches: different, linear: negative.length, partial: small.bands, rejected: bad.length }
+}
+
 func run() {
     let env = browser.Global()
     let adapter = browser.Await(env.navigator.gpu.requestAdapter())
@@ -4269,6 +4378,7 @@ func run() {
     let report = browser.Object.{ rejected: validInput(s) }
     report.glb = browser.Await(glbLoad())
     report.glb.surface = browser.Await(glbPixels(device))
+    report.photo = [browser.Await(photoCheck(device, "rgba8unorm")), browser.Await(photoCheck(device, "bgra8unorm"))]
     report.movingBox = browser.Await(boxChecks(device))
     report.skyBake = browser.Await(skyBake(device))
     report.meshRelief = browser.Await(meshRelief(device))
