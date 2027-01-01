@@ -602,6 +602,68 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo, /clock
     let shaImp2 = fileSha256("norm_imp_app", bufB[..])
     let riRun = run(path("norm_imp_app"), emptyArgs)
     report("imported package comment edit hits cache", ri1 == 0 && ri2 == 0 && shaImp1 == shaImp2 && riRun == 9 && countCacheEntries("cache_norm", ".bin") == 12, "expected 12 cache entries and exit 9")
+    // 18. On-demand lazy library checking & transitive reachability
+    let emptyEnvLazy: [0]str = []
+    // (a) Unreachable library function body is skipped (including unused import only it uses),
+    //     while root package errors still fire immediately.
+    mkdir("lazy_skip/helper")
+    mkdir("lazy_skip/lib")
+    save("lazy_skip/kuda.toml", "[package]\nname = \"lazyskip\"\nversion = \"0.1.0\"\n")
+    save("lazy_skip/helper/helper.kd", "pkg helper\nfunc Boom() -> i32 {\n    let x: i32 = \"nope\"\n    return x\n}\n")
+    save("lazy_skip/lib/lib.kd", "pkg lib\nimport lazyskip.helper\nfunc Used() -> i32 {\n    return 42\n}\nfunc UnusedBad() -> i32 {\n    let bad: i32 = \"wrong\"\n    return bad + helper.Boom()\n}\nfunc UnusedCap() -> i32 {\n    let f = fs.open_ro(\"/nonexistent\")\n    return f.err\n}\n")
+    save("lazy_skip/main.kd", "pkg main\nimport lazyskip.lib\nfunc main() -> i32 {\n    return lib.Used()\n}\n")
+    let bLazyOk: [5]str = ["build", "--no-cache", "-o", "lazy_ok", "lazy_skip/main.kd"]
+    let rlOk = kudaWithEnv(emptyEnvLazy, bLazyOk)
+    let rlOkExit = run(path("lazy_ok"), emptyArgs)
+    report("lazy skips unreachable buggy lib fn and unused import", rlOk == 0 && rlOkExit == 42, runText())
+    // Root package type error still fires immediately even with lazy library checking
+    save("lazy_skip/root_bad.kd", "pkg main\nimport lazyskip.lib\nfunc main() -> i32 {\n    let bad: i32 = \"root-err\"\n    return lib.Used() + bad\n}\n")
+    let bLazyRootBad: [5]str = ["build", "--no-cache", "-o", "lazy_root_bad", "lazy_skip/root_bad.kd"]
+    let rlRootBad = kudaWithEnv(emptyEnvLazy, bLazyRootBad)
+    report("lazy still rejects root package type error", rlRootBad != 0 && str.contains(runText(), "KD2015"), runText())
+    // Root package capability error (KD4201) still fires immediately
+    save("lazy_skip/root_cap.kd", "pkg main\nimport lazyskip.lib\nfunc main() -> i32 {\n    let f = fs.open_ro(\"/nonexistent\")\n    return lib.Used() + f.err\n}\n")
+    let bLazyRootCap: [5]str = ["build", "--no-cache", "-o", "lazy_root_cap", "lazy_skip/root_cap.kd"]
+    let rlRootCap = kudaWithEnv(emptyEnvLazy, bLazyRootCap)
+    report("lazy still rejects root package KD4201", rlRootCap != 0 && str.contains(runText(), "KD4201"), runText())
+    // (b) Reachable library function errors (type KD2015 and capability KD4201) still fire identically
+    save("lazy_skip/call_bad.kd", "pkg main\nimport lazyskip.lib\nfunc main() -> i32 {\n    return lib.UnusedBad()\n}\n")
+    let bLazyCallBad: [5]str = ["build", "--no-cache", "-o", "lazy_call_bad", "lazy_skip/call_bad.kd"]
+    let rlCallBad = kudaWithEnv(emptyEnvLazy, bLazyCallBad)
+    report("lazy catches reachable library KD2015", rlCallBad != 0 && str.contains(runText(), "KD2015"), runText())
+    save("lazy_skip/call_cap.kd", "pkg main\nimport lazyskip.lib\nfunc main() -> i32 {\n    return lib.UnusedCap()\n}\n")
+    let bLazyCallCap: [5]str = ["build", "--no-cache", "-o", "lazy_call_cap", "lazy_skip/call_cap.kd"]
+    let rlCallCap = kudaWithEnv(emptyEnvLazy, bLazyCallCap)
+    report("lazy catches reachable library KD4201", rlCallCap != 0 && str.contains(runText(), "KD4201"), runText())
+    // (c) Transitive reachability across generics, methods, traits, function values, closures, and selective imports
+    mkdir("lazy_trans/leaf")
+    mkdir("lazy_trans/mid")
+    save("lazy_trans/kuda.toml", "[package]\nname = \"lazytrans\"\nversion = \"0.1.0\"\n")
+    save("lazy_trans/leaf/leaf.kd", "pkg leaf\nstruct Box<T> { val: T }\nfunc (b: &Box<T>) Unwrap() -> T { return b.val }\nfunc Wrap<T>(v: T) -> Box<T> { return Box.{ val: v } }\nfunc Inc(x: i32) -> i32 { return x + 1 }\nfunc Dead() -> i32 { let bad: i32 = \"dead\"; return bad }\nfunc TransBad() -> i32 { let bad: i32 = \"trans\"; return bad }\n")
+    save("lazy_trans/mid/mid.kd", "pkg mid\nimport lazytrans.leaf.{ Wrap as MakeBox, Inc, TransBad }\ntrait Scorer { func Score(self: &Self) -> i32 }\nstruct Item { base: i32 }\nimpl Scorer for Item {\n    func Score(self: &Item) -> i32 {\n        let cb = |n: i32| Inc(n)\n        let b = MakeBox(self.base)\n        return cb(b.Unwrap())\n    }\n}\nfunc ApplyFn(f: func(i32) -> i32, x: i32) -> i32 { return f(x) }\nfunc RunAll(x: i32) -> i32 {\n    let it = Item.{ base: x }\n    return ApplyFn(Inc, it.Score())\n}\nfunc CallTransBad() -> i32 { return TransBad() }\n")
+    save("lazy_trans/main.kd", "pkg main\nimport lazytrans.mid\nfunc main() -> i32 {\n    return mid.RunAll(40)\n}\n")
+    let bLazyTrans: [5]str = ["build", "--no-cache", "-o", "lazy_trans_ok", "lazy_trans/main.kd"]
+    let rlTrans = kudaWithEnv(emptyEnvLazy, bLazyTrans)
+    let rlTransText = runText()
+    let rlTransExit = if rlTrans == 0 {
+        run(path("lazy_trans_ok"), emptyArgs)
+    } else {
+        -1
+    }
+    report("lazy handles generics/methods/traits/fn-values/closures/selects", rlTrans == 0 && rlTransExit == 42, rlTransText)
+    // Transitive error through selective import still fires when reached
+    save("lazy_trans/main_bad.kd", "pkg main\nimport lazytrans.mid\nfunc main() -> i32 {\n    return mid.CallTransBad()\n}\n")
+    let bLazyTransBad: [5]str = ["build", "--no-cache", "-o", "lazy_trans_bad", "lazy_trans/main_bad.kd"]
+    let rlTransBad = kudaWithEnv(emptyEnvLazy, bLazyTransBad)
+    report("lazy catches transitive error through selective import", rlTransBad != 0 && str.contains(runText(), "KD2015"), runText())
+    // (d) Heavy stdlib (std.selena) skips vast majority of unreachable funcs and stays deterministic
+    save("lazy_selena.kd", "pkg main\nimport std.selena\nfunc main() -> i32 {\n    if selena.GridFits(1u32, 1u32, 1u32, 1u32, 1u32, 1u32) {\n        return 0\n    }\n    return 1\n}\n")
+    let bLazySel1: [6]str = ["build", "--no-cache", "--time", "-o", "lazy_sel1", "lazy_selena.kd"]
+    let bLazySel2: [5]str = ["build", "--no-cache", "-o", "lazy_sel2", "lazy_selena.kd"]
+    let rs1 = kudaWithEnv(emptyEnvLazy, bLazySel1)
+    let selTime = runText()
+    let rs2 = kudaWithEnv(emptyEnvLazy, bLazySel2)
+    report("lazy std.selena prunes unreachable funcs deterministically", rs1 == 0 && rs2 == 0 && str.contains(selTime, "kuda lazy: reachable=1/") && same("lazy_sel1", "lazy_sel2") && run(path("lazy_sel1"), emptyArgs) == 0, selTime)
     let cleanup: [3]str = ["-rf", "--", folder]
     let cleaned = run("/bin/rm", cleanup)
     if failed != 0 {
