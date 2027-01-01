@@ -182,24 +182,40 @@ Write one of these before a function or a type. If it is false, the command stop
 
 On a method in an `impl` block or a trait, the build refuses `@no_panic`, `@budget(steps)` and `@deterministic` (`KD2415`), because it cannot check them there yet.
 
-## Promises that nothing enforces
+## Function contracts (`@requires` and `@ensures`)
 
-**`@requires` and `@ensures` on a function are not proved and not checked at run time.** The compiler checks only that the names in them exist. This program builds, `kuda verify` passes it, and it prints 18446744073709551596:
+`kuda verify` statically checks `@requires(...)` and `@ensures(...)` on top-level non-generic functions over integer types (`u8`..`u64`, `usize`, `i8`..`i64`, `isize`) and `bool`, reusing the same immutable order, overflow-checked arithmetic, and finite-domain solver as `verify` blocks:
+
+- **`@ensures` postconditions:** assuming the function's `@requires(...)` clauses, checks that every reachable return path satisfies every `@ensures(...)` clause with `result` bound to the returned expression and parameter names referring to the immutable entry parameter values (not shadowing locals).
+- **Call-site `@requires` preconditions:** at each call to a unique top-level function `g` declaring `@requires(...)`, checks that the caller's `@requires(...)` plus dominating `if` / `else` / `guard` / short-circuit `&&`/`||` path conditions imply `g`'s preconditions with formals substituted by actual arguments in an isolated callee frame (no variable capture). Verification is modular (assume-guarantee), so mutual recursion terminates without inlining.
+
+Contract results are emitted alongside `verify` blocks (in stdout and under `"verify_blocks"` in `--json`, using `ensures_proved`/`ensures_violated`/`ensures_unproven` and `requires_proved`/`requires_violated`/`requires_unproven`):
+
+| Result | Exit status | Meaning |
+| --- | --- | --- |
+| `PROVED` | `0` | Every return path (for `@ensures`) or every precondition clause (for a call site) is proved in the decidable fragment. |
+| `COUNTEREXAMPLE` | `1` | Concrete replay confirmed an input tuple that satisfies the enclosing `@requires`, reaches the return or call site without overflow, and evaluates the target contract to `false`. |
+| `UNPROVEN` | `0` | At least one path or expression exceeded the decidable fragment (for example `/`, `%`, loops, `match`, non-scalar/reference/field/index expressions, arbitrary calls in values, generics, potential overflow, or exhausted solver tables). This is never reported as `PROVED`. |
+
+Unlike contract `UNPROVEN`, an `UNPROVEN` `verify` block still ends `kuda verify` with status `1`.
 
 ```kuda
 pkg main
 
 @requires(balance >= amount)
+@ensures(result <= balance)
 func Settle(balance: u64, amount: u64) -> u64 {
     return balance - amount
 }
 
-func main() uses /io/stdout:wo {
-    println("{}", Settle(10, 30))
+func BadCaller(balance: u64, amount: u64) -> u64 {
+    return Settle(balance, amount) // COUNTEREXAMPLE: requires_violated inputs [0,1]
 }
 ```
 
-The same is true for `@invariant`, `@decreases` and `@equiv_to` on a function. Use a `guard`, an `assert` or a `verify` block where you need the rule to hold.
+## Promises that nothing enforces
+
+**`kuda check` and `kuda build` do not check `@requires` or `@ensures` on functions at compile time or run time** — only `kuda verify` checks them statically, and only within the decidable fragment above. Outside that fragment (and for `@invariant`, `@decreases`, and `@equiv_to` on a function, as well as `impl` methods and generic functions), nothing enforces the contract automatically. Use a `guard`, an `assert` or a `verify` block where you need the rule to hold unconditionally or at run time.
 
 ## Check the order of events
 
@@ -289,9 +305,10 @@ kuda verify-receipt --require-signed --pubkey "$TRUSTED_PUBLIC_KEY" --require-fa
 
 | Question | Status |
 | --- | --- |
-| Does an invariant inside a `verify` block hold for all inputs in the supported fragment? | **Proved** (`PROVED` / `COUNTEREXAMPLE` / `UNPROVEN`) |
+| Does an invariant inside a `verify` block hold for all inputs in the supported fragment? | **Proved** (`PROVED` / `COUNTEREXAMPLE` / `UNPROVEN`; `UNPROVEN` exits `1`) |
+| Do `@requires`/`@ensures` on top-level non-generic integer/`bool` functions hold within the decidable fragment? | **Statically verified by `kuda verify`** (`PROVED` / `COUNTEREXAMPLE` / `UNPROVEN`; `COUNTEREXAMPLE` exits `1`, `UNPROVEN` exits `0`) |
 | Do types, error handling, transitive `KD4202` capabilities, `@constant_time` static/machine-code rules, `mirAuditEmit` bounds, and seal/facts digests match? | **Checked** |
-| Do `@requires`/`@ensures` on functions hold, does `@constant_time` run in equal wall-clock time, or does code outside `verify` blocks call functions at the right moment? | **Unchecked** |
+| Do `@requires`/`@ensures` outside the decidable fragment (division, loops, `match`, refs, generics, `impl` methods, runtime calls), `@constant_time` wall-clock timing, or arbitrary code outside `verify` blocks hold? | **Unchecked** |
 
 For numerical proofs in Kuda itself, [`stdlib/sci_interval.kd`](../stdlib/sci_interval.kd) provides outward-rounded IEEE-754 interval enclosures (`Interval64` and `Interval32`) built from bit-exact `NextUp`/`NextDown` steps and error-free transformations (`TwoSum64`, `TwoProd64`). Directed rounding runs purely on IEEE-754 bit patterns without mutating CPU rounding-mode state, so enclosures are identical across `amd64`, `arm64`, and `wasm32`.
 
