@@ -882,6 +882,148 @@ func wholePrograms() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     flooded("deluge", 6, 4300000, number(ProgramSource), "bytes of source in all packages", "a program of six packages with about 25,800,000 bytes of source is refused with the limit in both check and build")
 }
 
+// Verify on-demand transitive stdlib unpacking, cross targets, --seal,
+// cache invalidation soundness, and symbol-indexed method dispatch.
+func readHead(file: str, mut dst: []mut u8) -> usize uses /fs:ro {
+    let f = fs.open_ro(file)
+    if f.err != 0 {
+        return 0
+    }
+    defer fs.close(f.val)
+    let r = fs.pread(f.val, 0, dst)
+    if r.err != 0 {
+        return 0
+    }
+    return r.val
+}
+
+func countExt(dir: str, ext: str) -> usize uses /fs:ro {
+    var buf: [65536]u8
+    let res = fs.list(dir, buf)
+    if res.err != 0 {
+        return 0
+    }
+    var n: usize
+    var p: usize
+    while p + 19 < res.val {
+        let width = (buf[p + 16] as usize) + (buf[p + 17] as usize) * 256
+        if width < 20 || width > res.val - p {
+            break
+        }
+        var end = p + 19
+        while end < p + width && buf[end] != 0u8 {
+            end += 1
+        }
+        if buf[p + 19..end].as_str().ends_with(ext) {
+            n += 1
+        }
+        p += width
+    }
+    return n
+}
+
+func unpackAndTargets() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    // 1. Transitive std.* -> std.* on-demand unpacking (std.mldsa -> std.pqc -> std.x25519).
+    let transDir = start("transitive-std")
+    put("pkg main\n\nimport std.mldsa\n\nfunc main() -> i32 uses /io/stdout:wo {\n    var poly: [256]i32\n    mldsa.Ntt256(poly[..])\n    println(\"mldsa-ok\")\n    return 0\n}\n")
+    save(transDir, "main.kd")
+    var ok = check(transDir) == 0 && has("check passed") && build(transDir) == 0
+    var noArgs: [0]str
+    ok = ok && run(cat(transDir, ".bin"), noArgs[0..0]) == 0 && text() == "mldsa-ok\n"
+    report(ok, "transitive std.mldsa -> std.pqc -> std.x25519 unpacks, checks, builds and runs")
+    finish(transDir)
+    // 2. Transitive std.https -> std.tls + std.x509 on-demand unpacking.
+    let httpsDir = start("transitive-https")
+    put("pkg main\n\nimport std.https\n\nfunc useClient(c: https.Client) -> i32 {\n    let _ = c\n    return 0\n}\n\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"https-ok\")\n    return 0\n}\n")
+    save(httpsDir, "main.kd")
+    ok = check(httpsDir) == 0 && has("check passed") && build(httpsDir) == 0
+    ok = ok && run(cat(httpsDir, ".bin"), noArgs[0..0]) == 0 && text() == "https-ok\n"
+    report(ok, "transitive std.https -> std.tls + std.x509 unpacks, checks, builds and runs")
+    finish(httpsDir)
+    // 3. --target=browser check & build.
+    let brDir = start("target-browser")
+    put("pkg view\n\nimport x.browser\n\nfunc main() {\n    let env = browser.Global()\n    guard env.document != null else { return }\n    env.set(\"ready\", true)\n}\n")
+    save(brDir, "view.kd")
+    let brSrc = cat(brDir, "/view.kd")
+    let brOut = cat(brDir, "/view.js")
+    let brCheckArgs: [3]str = ["check", "--target=browser", brSrc]
+    let brBuildArgs: [4]str = ["build", "--target=browser", brSrc, brOut]
+    var brHead: [64]u8
+    ok = run(compiler, brCheckArgs) == 0 && run(compiler, brBuildArgs) == 0 && readHead(brOut, brHead[..]) > 0
+    report(ok, "--target=browser checks and builds non-empty output")
+    finish(brDir)
+    // 4. Cross-platform builds: darwin/arm64 (Mach-O) and windows/amd64 (PE/MZ).
+    let xDir = start("cross-targets")
+    put("pkg main\n\nimport (\n    std.text\n    std.time\n)\n\nfunc main() -> i32 {\n    if time.IsLeapYear(2024) && text.IndexOfByte(b\"kuda\", 117u8) == 1 { return 0 }\n    return 1\n}\n")
+    save(xDir, "main.kd")
+    let macOut = cat(xDir, "/app-darwin")
+    let macArgs: [5]str = ["build", "--no-cache", "--platform=darwin/arm64", "-o", macOut]
+    var macFull: [6]str
+    for i, s in macArgs {
+        macFull[i] = s
+    }
+    macFull[5] = xDir
+    var magic: [4]u8
+    ok = run(compiler, macFull) == 0 && readHead(macOut, magic[..]) == 4 && magic[0] == 0xcfu8 && magic[1] == 0xfau8 && magic[2] == 0xedu8 && magic[3] == 0xfeu8
+    report(ok, "--platform=darwin/arm64 builds a Mach-O arm64 binary")
+    let winOut = cat(xDir, "/app-windows.exe")
+    let winArgs: [5]str = ["build", "--no-cache", "--platform=windows/amd64", "-o", winOut]
+    var winFull: [6]str
+    for i, s in winArgs {
+        winFull[i] = s
+    }
+    winFull[5] = xDir
+    ok = run(compiler, winFull) == 0 && readHead(winOut, magic[..]) == 4 && magic[0] == 77u8 && magic[1] == 90u8
+    report(ok, "--platform=windows/amd64 builds a PE/MZ amd64 binary")
+    finish(xDir)
+    // 5. --seal build emits binary and non-empty .seal.json sidecar.
+    // Hosts without Landlock ABI 3 exit 71 at startup; accept that after checking the artifact.
+    let sealDir = start("seal-build")
+    put("pkg main\n\nimport std.web\n\nfunc main() -> i32 uses /io/stdout:wo {\n    if web.HttpStatusOk(200) {\n        println(\"sealed-ok\")\n        return 0\n    }\n    return 1\n}\n")
+    save(sealDir, "main.kd")
+    let sealOut = cat(sealDir, "/sealed")
+    let sealArgs: [5]str = ["build", "--no-cache", "--seal", "-o", sealOut]
+    var sealFull: [6]str
+    for i, s in sealArgs {
+        sealFull[i] = s
+    }
+    sealFull[5] = sealDir
+    var sealHead: [64]u8
+    let sealBuilt = run(compiler, sealFull) == 0 && readHead(cat(sealOut, ".seal.json"), sealHead[..]) > 0
+    let sealRc = run(sealOut, noArgs[0..0])
+    ok = sealBuilt && ((sealRc == 0 && text() == "sealed-ok\n") || sealRc == 71)
+    report(ok, "--seal builds, writes .seal.json, and runs (or exits 71 without Landlock)")
+    finish(sealDir)
+    // 6. Cache invalidation soundness across comment-only and behavior edits.
+    let cDir = start("cache-sound")
+    let cStore = cat(cDir, "/cache")
+    let cBin = cat(cDir, "/app")
+    let cEnv = cat("KUDA_CACHE_DIR=", cStore)
+    let cArgs: [6]str = [cEnv, compiler, "build", "-o", cBin, cDir]
+    put("pkg main\n\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"v1\")\n    return 0\n}\n")
+    save(cDir, "main.kd")
+    ok = run("/usr/bin/env", cArgs) == 0 && countExt(cStore, ".bin") == 1 && run(cBin, noArgs[0..0]) == 0 && text() == "v1\n"
+    // Warm hit reuses the single cache entry.
+    ok = ok && run("/usr/bin/env", cArgs) == 0 && countExt(cStore, ".bin") == 1 && run(cBin, noArgs[0..0]) == 0 && text() == "v1\n"
+    // Replacing the existing blank line with a comment preserves line numbers and cache key.
+    put("pkg main\n// normalized comment\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"v1\")\n    return 0\n}\n")
+    save(cDir, "main.kd")
+    ok = ok && run("/usr/bin/env", cArgs) == 0 && countExt(cStore, ".bin") == 1 && run(cBin, noArgs[0..0]) == 0 && text() == "v1\n"
+    // Behavior change inside string literal MUST create a new cache entry.
+    put("pkg main\n// normalized comment\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"v2\")\n    return 0\n}\n")
+    save(cDir, "main.kd")
+    ok = ok && run("/usr/bin/env", cArgs) == 0 && countExt(cStore, ".bin") == 2 && run(cBin, noArgs[0..0]) == 0 && text() == "v2\n"
+    report(ok, "build cache hits on identical/comment-only edits and invalidates on behavior change")
+    finish(cDir)
+    // 7. Method dispatch symbol-index correctness (same method name across types + trait precedence).
+    let mDir = start("method-index")
+    put("pkg main\n\ntrait Label {\n    func tag(self: &Self) -> i32\n}\nstruct Alpha { v: i32 }\nstruct Beta { v: i32 }\nimpl Label for Alpha {\n    func tag(self: &Alpha) -> i32 { return self.v + 1 }\n}\nimpl Label for Beta {\n    func tag(self: &Beta) -> i32 { return self.v + 2 }\n}\nfunc (a: Alpha) val() -> i32 { return a.v * 2 }\nfunc (b: Beta) val() -> i32 { return b.v * 3 }\nfunc main() -> i32 {\n    let a = Alpha.{ v: 10 }\n    let b = Beta.{ v: 10 }\n    if a.tag() != 11 || b.tag() != 12 || a.val() != 20 || b.val() != 30 { return 1 }\n    return 0\n}\n")
+    save(mDir, "main.kd")
+    ok = check(mDir) == 0 && has("check passed") && build(mDir) == 0 && run(cat(mDir, ".bin"), noArgs[0..0]) == 0
+    report(ok, "symbol-indexed method dispatch resolves trait and inherent methods accurately")
+    finish(mDir)
+}
+
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     guard os.argc() == 2 else {
         eprintln("usage: test_kudac_capacity path-to-compiler")
@@ -905,6 +1047,7 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     declarations()
     dense()
     library()
+    unpackAndTargets()
     let cleanup: [3]str = ["-rf", "--", folder]
     if run("/bin/rm", cleanup) != 0 || failures != 0 {
         return 1
