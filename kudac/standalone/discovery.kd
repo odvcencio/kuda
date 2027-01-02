@@ -233,7 +233,12 @@ func discIsIdentPart(b: u8) -> bool {
 // strings, and triple-quoted raw strings. Works across arbitrary chunk boundaries
 // and fails closed on read errors.
 func discFileHasInlineTest(path: str) -> bool uses /fs:ro, /io/stderr:wo, /io/stdout:wo {
-    let fd = fs.open_ro(path)
+    var ovlBuf: [OvlMaxPath]u8
+    let phys = ovlResolve(path, ovlBuf[..])
+    if phys == "" {
+        return false
+    }
+    let fd = fs.open_ro(phys)
     if fd.err != 0 {
         discFail(join("kuda test: cannot read ", path, ""))
         return false
@@ -495,19 +500,26 @@ func discWorkspaceMembers(rootDir: str, mut outSpans: []mut DiscSpan) -> usize u
     if manifestPath == "" {
         return 0
     }
-    let mk = fs.lkind(manifestPath)
-    if mk.err != 0 {
-        discFail(join("kuda test: cannot stat ", manifestPath, ""))
+    var ovlBuf: [OvlMaxPath]u8
+    let physManifest = ovlResolve(manifestPath, ovlBuf[..])
+    if physManifest == "" {
         return 0
     }
-    if mk.val == 0 {
-        return 0
+    if !ovlIsReplaced(manifestPath) {
+        let mk = fs.lkind(manifestPath)
+        if mk.err != 0 {
+            discFail(join("kuda test: cannot stat ", manifestPath, ""))
+            return 0
+        }
+        if mk.val == 0 {
+            return 0
+        }
+        if mk.val == 10 {
+            discFail(join("kuda test: symlinked manifest disallowed: ", manifestPath, ""))
+            return 0
+        }
     }
-    if mk.val == 10 {
-        discFail(join("kuda test: symlinked manifest disallowed: ", manifestPath, ""))
-        return 0
-    }
-    let fd = fs.open_ro(manifestPath)
+    let fd = fs.open_ro(physManifest)
     if fd.err != 0 {
         discFail(join("kuda test: cannot read ", manifestPath, ""))
         return 0
@@ -645,71 +657,106 @@ func discWorkspaceMembers(rootDir: str, mut outSpans: []mut DiscSpan) -> usize u
 
 func discDirHasTests(dir: str) -> bool uses /fs:rw, /io/stderr:wo, /io/stdout:wo {
     var listBuf: [DiscListBuf]u8
-    let listed = fs.list(dir, listBuf[..])
-    if listed.err != 0 {
-        discFail(join("kuda test: cannot list directory ", dir, ""))
-        return false
-    }
-    if listed.val >= DiscListBuf {
-        discFail(join("kuda test: directory listing exceeds buffer limit: ", dir, ""))
-        return false
-    }
     var inlineFiles: [512]DiscSpan
     var inlineCount: usize
     var hasTestFile = false
-    var p: usize
-    while p < listed.val {
-        if listed.val - p < 20 {
-            discFail("invalid directory record")
+    let listed = fs.list(dir, listBuf[..])
+    if listed.err != 0 {
+        if !(listed.err == 2 && ovlHasVirtualInDir(dir)) {
+            discFail(join("kuda test: cannot list directory ", dir, ""))
             return false
         }
-        let width = (listBuf[p + 16] as usize) + (listBuf[p + 17] as usize) * 256
-        if width < 20 || width > listed.val - p {
-            discFail("invalid directory record")
+    } else {
+        if listed.val >= DiscListBuf {
+            discFail(join("kuda test: directory listing exceeds buffer limit: ", dir, ""))
             return false
         }
-        let dtype = listBuf[p + 18]
-        let nStart = p + 19
-        var nEnd = nStart
-        while nEnd < p + width && listBuf[nEnd] != 0 {
-            nEnd += 1
-        }
-        let name = listBuf[nStart..nEnd].as_str()
-        p += width
-        if name == "" || name == "." || name == ".." {
-            continue
-        }
-        var childBuf: [DiscMaxPath]u8
-        let childPath = discJoin(dir, name, childBuf[..])
-        if discError != "" {
-            return false
-        }
-        var kind = dtype
-        if kind == 0 {
-            let lk = fs.lkind(childPath)
-            if lk.err != 0 {
-                discFail(join("kuda test: cannot stat ", childPath, ""))
+        var p: usize
+        while p < listed.val {
+            if listed.val - p < 20 {
+                discFail("invalid directory record")
                 return false
             }
-            kind = lk.val as u8
-        }
-        if kind == 10 && (suffix(name, ".kd") || suffix(name, ".kdm")) {
-            discFail(join("kuda test: symlinked source disallowed: ", childPath, ""))
-            return false
-        }
-        if kind == 8 && name[0] != ByteDot && targetSource(name) {
-            if suffix(name, "_test.kd") {
-                hasTestFile = true
-            } else if suffix(name, ".kd") && !hasTestFile {
-                if inlineCount >= inlineFiles.len {
-                    discFail(join("kuda test: too many source files in ", dir, ""))
+            let width = (listBuf[p + 16] as usize) + (listBuf[p + 17] as usize) * 256
+            if width < 20 || width > listed.val - p {
+                discFail("invalid directory record")
+                return false
+            }
+            let dtype = listBuf[p + 18]
+            let nStart = p + 19
+            var nEnd = nStart
+            while nEnd < p + width && listBuf[nEnd] != 0 {
+                nEnd += 1
+            }
+            let name = listBuf[nStart..nEnd].as_str()
+            p += width
+            if name == "" || name == "." || name == ".." {
+                continue
+            }
+            var childBuf: [DiscMaxPath]u8
+            let childPath = discJoin(dir, name, childBuf[..])
+            if discError != "" {
+                return false
+            }
+            if ovlIsHidden(childPath) {
+                continue
+            }
+            var kind = dtype
+            if kind == 0 {
+                let lk = fs.lkind(childPath)
+                if lk.err != 0 {
+                    discFail(join("kuda test: cannot stat ", childPath, ""))
                     return false
                 }
-                inlineFiles[inlineCount] = discAlloc(childPath)
-                if discError != "" {
-                    return false
+                kind = lk.val as u8
+            }
+            if kind == 10 && !ovlIsReplaced(childPath) && (suffix(name, ".kd") || suffix(name, ".kdm")) {
+                discFail(join("kuda test: symlinked source disallowed: ", childPath, ""))
+                return false
+            }
+            if kind == 8 && name[0] != ByteDot && targetSource(name) && !ovlIsReplaced(childPath) {
+                if suffix(name, "_test.kd") {
+                    hasTestFile = true
+                } else if suffix(name, ".kd") && !hasTestFile {
+                    if inlineCount >= inlineFiles.len {
+                        discFail(join("kuda test: too many source files in ", dir, ""))
+                        return false
+                    }
+                    inlineFiles[inlineCount] = discAlloc(childPath)
+                    if discError != "" {
+                        return false
+                    }
+                    inlineCount += 1
                 }
-                inlineCount += 1
+            }
+        }
+    }
+    if ovlActive {
+        var ovlDirBuf: [OvlMaxPath]u8
+        let normOvlDir = ovlNormalize(dir, ovlDirBuf[..])
+        if normOvlDir != "" {
+            for oi in 0..ovlCount {
+                let oe = ovlEntries[oi]
+                if oe.hidden || ovlSpanText(oe.dir) != normOvlDir {
+                    continue
+                }
+                let oname = ovlSpanText(oe.name)
+                if oname == "" || oname[0] == ByteDot || !targetSource(oname) {
+                    continue
+                }
+                if suffix(oname, "_test.kd") {
+                    hasTestFile = true
+                } else if suffix(oname, ".kd") && !hasTestFile {
+                    if inlineCount >= inlineFiles.len {
+                        discFail(join("kuda test: too many source files in ", dir, ""))
+                        return false
+                    }
+                    inlineFiles[inlineCount] = discAlloc(ovlSpanText(oe.logical))
+                    if discError != "" {
+                        return false
+                    }
+                    inlineCount += 1
+                }
             }
         }
     }
@@ -791,6 +838,9 @@ func discWalkRoot(rootDir: str) uses /fs:rw, /io/stderr:wo, /io/stdout:wo {
             if discError != "" {
                 return
             }
+            if ovlIsHidden(childPath) {
+                continue
+            }
             var kind = dtype
             if kind == 0 {
                 let lk = fs.lkind(childPath)
@@ -801,7 +851,7 @@ func discWalkRoot(rootDir: str) uses /fs:rw, /io/stderr:wo, /io/stdout:wo {
                 kind = lk.val as u8
             }
             // Refuse symlinked source files to match kuda lock.
-            if kind == 10 && (suffix(name, ".kd") || suffix(name, ".kdm")) {
+            if kind == 10 && !ovlIsReplaced(childPath) && (suffix(name, ".kd") || suffix(name, ".kdm")) {
                 discFail(join("kuda test: symlinked source disallowed: ", childPath, ""))
                 return
             }
@@ -820,7 +870,7 @@ func discWalkRoot(rootDir: str) uses /fs:rw, /io/stderr:wo, /io/stdout:wo {
                     discFail(join("kuda test: cannot stat ", nestedManifest, ""))
                     return
                 }
-                if nmk.val != 0 {
+                if (nmk.val != 0 && !ovlIsHidden(nestedManifest)) || ovlIsReplaced(nestedManifest) {
                     discAddSkipped(childPath)
                     if discError != "" {
                         return
@@ -844,7 +894,7 @@ func discWalkRoot(rootDir: str) uses /fs:rw, /io/stderr:wo, /io/stdout:wo {
                 subCount += 1
                 continue
             }
-            if kind == 8 && name[0] != ByteDot && targetSource(name) {
+            if kind == 8 && name[0] != ByteDot && targetSource(name) && !ovlIsReplaced(childPath) {
                 if suffix(name, "_test.kd") {
                     hasTestFile = true
                 } else if suffix(name, ".kd") && !hasTestFile {
@@ -857,6 +907,35 @@ func discWalkRoot(rootDir: str) uses /fs:rw, /io/stderr:wo, /io/stdout:wo {
                         return
                     }
                     inlineCount += 1
+                }
+            }
+        }
+        if ovlActive {
+            var ovlDirBuf: [OvlMaxPath]u8
+            let normOvlDir = ovlNormalize(dir, ovlDirBuf[..])
+            if normOvlDir != "" {
+                for oi in 0..ovlCount {
+                    let oe = ovlEntries[oi]
+                    if oe.hidden || ovlSpanText(oe.dir) != normOvlDir {
+                        continue
+                    }
+                    let oname = ovlSpanText(oe.name)
+                    if oname == "" || oname[0] == ByteDot || !targetSource(oname) {
+                        continue
+                    }
+                    if suffix(oname, "_test.kd") {
+                        hasTestFile = true
+                    } else if suffix(oname, ".kd") && !hasTestFile {
+                        if inlineCount >= inlineFiles.len {
+                            discFail(join("kuda test: too many source files in ", dir, ""))
+                            return
+                        }
+                        inlineFiles[inlineCount] = discAlloc(ovlSpanText(oe.logical))
+                        if discError != "" {
+                            return
+                        }
+                        inlineCount += 1
+                    }
                 }
             }
         }
@@ -972,12 +1051,39 @@ func discCollect(targets: []str, filterEmptyExplicit: bool) -> bool uses /fs:rw,
         if discError != "" {
             return false
         }
+        if ovlIsHidden(normBase) {
+            discFail(join("kuda test: ", normBase, " does not exist"))
+            return false
+        }
         let lk = fs.lkind(normBase)
         if lk.err != 0 {
             discFail(join("kuda test: cannot stat ", normBase, ""))
             return false
         }
         if lk.val == 0 {
+            if !recursive && ovlIsReplaced(normBase) {
+                discAddPkg(normBase)
+                if discError != "" {
+                    return false
+                }
+                continue
+            }
+            if !recursive && ovlHasVirtualInDir(normBase) {
+                if filterEmptyExplicit {
+                    if discDirHasTests(normBase) {
+                        discAddPkg(normBase)
+                    }
+                    if discError != "" {
+                        return false
+                    }
+                } else {
+                    discAddPkg(normBase)
+                    if discError != "" {
+                        return false
+                    }
+                }
+                continue
+            }
             discFail(join("kuda test: ", normBase, " does not exist"))
             return false
         }

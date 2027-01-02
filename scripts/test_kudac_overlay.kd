@@ -1,0 +1,356 @@
+#!/usr/bin/env -S kuda run
+
+// Tests for Go-style `--overlay <map.json>` compiler remapping across
+// `build`, `run`, `check`, `verify`, and `test`.
+//
+//   kuda run scripts/test_kudac_overlay.kd -- <compiler>
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+var cases: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return cat(output[0..outputSize].as_str(), "")
+}
+
+func save(name: str, data: str) uses /fs:rw {
+    let res = fs.write_file(path(name), data.bytes())
+    assert(res.err == 0 && res.val == data.len)
+}
+
+func readText(p: str) -> str uses /fs:ro {
+    let fd = fs.open_ro(p)
+    assert(fd.err == 0)
+    defer fs.close(fd.val)
+    var buf: [65536]u8
+    let r = fs.read_fd(fd.val, buf[..])
+    assert(r.err == 0)
+    return cat(buf[0..r.val].as_str(), "")
+}
+
+func kudaIn(cwd: str, cacheDir: str, line: str) -> i32 uses /proc:exec {
+    var args: [32]str
+    args[0] = "-i"
+    args[1] = "-C"
+    args[2] = cwd
+    args[3] = "PATH="
+    args[4] = cat("HOME=", folder)
+    args[5] = cat("KUDA_CACHE_DIR=", cacheDir)
+    args[6] = compiler
+    var n: usize = 7
+    var from: usize
+    for i in 0..line.len + 1 {
+        if i < line.len && line[i] != 32 {
+            continue
+        }
+        if i > from {
+            args[n] = str.slice(line, from, i)
+            n += 1
+        }
+        from = i + 1
+    }
+    return run("/usr/bin/env", args[0..n])
+}
+
+func kuda(line: str) -> i32 uses /proc:exec {
+    return kudaIn(folder, path("cache"), line)
+}
+
+func runBin(binPath: str) -> i32 uses /proc:exec {
+    let args: [0]str = []
+    return run(binPath, args)
+}
+
+func report(name: str, ok: bool, got: str) uses /io/stdout:wo {
+    cases += 1
+    if ok {
+        println("PASS {}", name)
+        return
+    }
+    failed += 1
+    println("FAIL {}\n{}", name, got)
+}
+
+func writeJsonReplace(mapName: str, logical: str, physical: str) uses /fs:rw {
+    save(mapName, cat("{\"Replace\":{\"", cat(logical, cat("\":\"", cat(physical, "\"}}")))))
+}
+
+func caseHelpAndFlags() uses /io/stdout:wo, /proc:exec {
+    var rc = kuda("help build")
+    var out = text()
+    report("help build lists --overlay", rc == 0 && str.contains(out, "--overlay"), out)
+    rc = kuda("help check")
+    out = text()
+    report("help check lists --overlay", rc == 0 && str.contains(out, "--overlay"), out)
+    rc = kuda("help verify")
+    out = text()
+    report("help verify lists --overlay", rc == 0 && str.contains(out, "--overlay"), out)
+    rc = kuda("help test")
+    out = text()
+    report("help test lists --overlay", rc == 0 && str.contains(out, "--overlay"), out)
+    rc = kuda("help run")
+    out = text()
+    report("help run lists --overlay", rc == 0 && str.contains(out, "--overlay"), out)
+}
+
+func caseReplaceAllCommands() uses /fs:rw, /io/stdout:wo, /proc:exec {
+    let mk = fs.mkdir_all(path("rep"))
+    assert(mk.err == 0)
+    let origSrc = "pkg main\n\nfunc main() uses /io/stdout:wo {\n    println(\"ORIGINAL\")\n}\n\ntest \"orig\" {\n    assert(1 == 1)\n}\n"
+    let altSrc = "pkg main\n\nfunc main() uses /io/stdout:wo {\n    println(\"REPLACED\")\n}\n\ntest \"replaced_ok\" {\n    assert(2 == 2)\n}\n"
+    let badSrc = "pkg main\n\nfunc main() {\n    let x: i32 = \"nope\"\n}\n"
+    save("rep/main.kd", origSrc)
+    save("rep/alt.kd", altSrc)
+    save("rep/bad.kd", badSrc)
+    // Absolute key + physical path
+    writeJsonReplace("rep/map_abs.json", path("rep/main.kd"), path("rep/alt.kd"))
+    writeJsonReplace("rep/map_bad.json", path("rep/main.kd"), path("rep/bad.kd"))
+    // Relative key + physical path
+    writeJsonReplace("rep/map_rel.json", "rep/main.kd", "rep/alt.kd")
+    // build with --overlay <file>
+    var rc = kuda("build --overlay rep/map_abs.json -o rep/bin_abs rep/main.kd")
+    var out = text()
+    var ok = rc == 0 && runBin(path("rep/bin_abs")) == 0 && str.contains(text(), "REPLACED")
+    report("build --overlay replaces source (abs)", ok, out)
+    // build with --overlay=<file> and relative paths
+    rc = kuda("build --overlay=rep/map_rel.json -o rep/bin_rel rep/main.kd")
+    out = text()
+    ok = rc == 0 && runBin(path("rep/bin_rel")) == 0 && str.contains(text(), "REPLACED")
+    report("build --overlay= replaces source (rel)", ok, out)
+    // run with --overlay
+    rc = kuda("run --overlay rep/map_abs.json rep/main.kd")
+    out = text()
+    report("run --overlay executes replacement", rc == 0 && str.contains(out, "REPLACED"), out)
+    // check & verify fail on broken replacement and keep LOGICAL path in diagnostic
+    rc = kuda("check --overlay rep/map_bad.json rep/main.kd")
+    out = text()
+    report("check --overlay fails and keeps logical path", rc != 0 && str.contains(out, "rep/main.kd") && !str.contains(out, "rep/bad.kd"), out)
+    rc = kuda("verify --overlay rep/map_bad.json rep/main.kd")
+    out = text()
+    report("verify --overlay fails and keeps logical path", rc != 0 && str.contains(out, "rep/main.kd") && !str.contains(out, "rep/bad.kd"), out)
+    // check & verify succeed on valid replacement
+    rc = kuda("check --overlay rep/map_abs.json rep/main.kd")
+    out = text()
+    report("check --overlay passes valid replacement", rc == 0, out)
+    rc = kuda("verify --overlay rep/map_abs.json rep/main.kd")
+    out = text()
+    report("verify --overlay passes valid replacement", rc == 0, out)
+    // check single non-main library file with --overlay (exercises kudac.CheckFile path)
+    save("rep/lib.kd", "pkg mylib\nfunc Value() -> i32 { return 1 }\n")
+    save("rep/lib_bad.kd", "pkg mylib\nfunc Value() -> i32 { return \"bad\" }\n")
+    writeJsonReplace("rep/map_lib.json", "rep/lib.kd", "rep/lib_bad.kd")
+    rc = kuda("check --overlay rep/map_lib.json rep/lib.kd")
+    out = text()
+    report("check --overlay non-main file keeps logical path", rc != 0 && str.contains(out, "rep/lib.kd") && !str.contains(out, "rep/lib_bad.kd"), out)
+    // test with --overlay runs replacement test
+    rc = kuda("test --overlay rep/map_abs.json rep/main.kd")
+    out = text()
+    report("test --overlay runs replacement tests", rc == 0 && str.contains(out, "replaced_ok") && !str.contains(out, "orig"), out)
+    // Original file on disk must remain unchanged
+    let after = readText(path("rep/main.kd"))
+    report("original file untouched on disk", after == origSrc, after)
+}
+
+func caseVirtualNewFile() uses /fs:rw, /io/stdout:wo, /proc:exec {
+    let m1 = fs.mkdir_all(path("virt/pkg"))
+    assert(m1.err == 0)
+    let m2 = fs.mkdir_all(path("virt/stage"))
+    assert(m2.err == 0)
+    save("virt/pkg/main.kd", "pkg main\n\nfunc main() uses /io/stdout:wo {\n    println(\"{}\", virtualMsg())\n}\n")
+    save("virt/stage/helper.kd", "pkg main\n\nfunc virtualMsg() -> str {\n    return \"HELLO_VIRTUAL\"\n}\n")
+    save("virt/stage/helper_test.kd", "pkg main\n\ntest \"virtual_test_block\" {\n    assert(virtualMsg() == \"HELLO_VIRTUAL\")\n}\n")
+    let mapJson = cat("{\"Replace\":{\"", cat(path("virt/pkg/helper.kd"), cat("\":\"", cat(path("virt/stage/helper.kd"), cat("\",\"", cat(path("virt/pkg/helper_test.kd"), cat("\":\"", cat(path("virt/stage/helper_test.kd"), "\"}}"))))))))
+    save("virt/map.json", mapJson)
+    var rc = kuda("build --overlay virt/map.json -o virt/bin virt/pkg")
+    var out = text()
+    var ok = rc == 0 && runBin(path("virt/bin")) == 0 && str.contains(text(), "HELLO_VIRTUAL")
+    report("build discovers virtual new .kd file", ok, out)
+    rc = kuda("test --overlay virt/map.json virt/pkg")
+    out = text()
+    report("test discovers virtual new _test.kd file", rc == 0 && str.contains(out, "virtual_test_block"), out)
+    // Virtual inline test in a directory that has no tests on disk
+    let m3 = fs.mkdir_all(path("virt/inline"))
+    assert(m3.err == 0)
+    save("virt/inline/a.kd", "pkg main\nfunc helper() -> i32 { return 7 }\n")
+    save("virt/stage/inline_test.kd", "pkg main\ntest \"virtual_inline_test\" {\n    assert(helper() == 7)\n}\n")
+    writeJsonReplace("virt/inline_map.json", "virt/inline/v.kd", "virt/stage/inline_test.kd")
+    rc = kuda("test --list --overlay virt/inline_map.json virt/inline/...")
+    out = text()
+    report("test --list discovers virtual inline test package", rc == 0 && str.contains(out, "virt/inline"), out)
+}
+
+func caseHideFile() uses /fs:rw, /io/stdout:wo, /proc:exec {
+    let m1 = fs.mkdir_all(path("hide/pkg"))
+    assert(m1.err == 0)
+    save("hide/pkg/main.kd", "pkg main\n\nfunc main() uses /io/stdout:wo {\n    println(\"ALIVE\")\n}\n")
+    save("hide/pkg/broken.kd", "pkg main\nfunc nope() -> i32 { return \"broken\" }\n")
+    save("hide/pkg/broken_test.kd", "pkg main\ntest \"hidden_fail\" { assert(false) }\n")
+    // Confirm un-overlaid build fails due to broken.kd
+    var rc = kuda("build -o hide/bin_fail hide/pkg")
+    var out = text()
+    report("un-overlaid build fails on broken.kd", rc != 0, out)
+    // Hide both broken.kd and broken_test.kd via ""
+    let mapJson = cat("{\"Replace\":{\"", cat(path("hide/pkg/broken.kd"), cat("\":\"\",\"", cat(path("hide/pkg/broken_test.kd"), "\":\"\"}}"))))
+    save("hide/map.json", mapJson)
+    rc = kuda("build --overlay hide/map.json -o hide/bin_ok hide/pkg")
+    out = text()
+    var ok = rc == 0 && runBin(path("hide/bin_ok")) == 0 && str.contains(text(), "ALIVE")
+    report("build succeeds when broken.kd is hidden", ok, out)
+    rc = kuda("test --overlay hide/map.json hide/pkg")
+    out = text()
+    report("test ignores hidden broken_test.kd", rc == 0 && !str.contains(out, "hidden_fail"), out)
+    rc = kuda("check --overlay hide/map.json hide/pkg/broken.kd")
+    out = text()
+    report("check fails closed on directly hidden file", rc != 0 && str.contains(out, "hidden by overlay"), out)
+}
+
+func caseCacheIsolation() uses /fs:rw, /io/stdout:wo, /proc:exec {
+    let m1 = fs.mkdir_all(path("iso"))
+    assert(m1.err == 0)
+    let m2 = fs.mkdir_all(path("iso_cache"))
+    assert(m2.err == 0)
+    save("iso/main.kd", "pkg main\n\nfunc main() uses /io/stdout:wo {\n    println(\"BASE_OUT\")\n}\n")
+    save("iso/alt.kd", "pkg main\n\nfunc main() uses /io/stdout:wo {\n    println(\"OVL_OUT\")\n}\n")
+    writeJsonReplace("iso/map.json", "iso/main.kd", "iso/alt.kd")
+    // 1. Non-overlay build populates cache
+    var rc = kudaIn(folder, path("iso_cache"), "build -o iso/b1 iso/main.kd")
+    var out = text()
+    var ok = rc == 0 && runBin(path("iso/b1")) == 0 && str.contains(text(), "BASE_OUT")
+    report("cache isolation step 1 (base)", ok, out)
+    // 2. Overlay build must NOT hit base cache
+    rc = kudaIn(folder, path("iso_cache"), "build --overlay iso/map.json -o iso/b2 iso/main.kd")
+    out = text()
+    ok = rc == 0 && runBin(path("iso/b2")) == 0 && str.contains(text(), "OVL_OUT")
+    report("cache isolation step 2 (overlay)", ok, out)
+    // 3. Non-overlay build must NOT hit overlay output
+    rc = kudaIn(folder, path("iso_cache"), "build -o iso/b3 iso/main.kd")
+    out = text()
+    ok = rc == 0 && runBin(path("iso/b3")) == 0 && str.contains(text(), "BASE_OUT")
+    report("cache isolation step 3 (base again)", ok, out)
+}
+
+func caseFailClosedErrors() uses /fs:rw, /io/stdout:wo, /proc:exec {
+    let m1 = fs.mkdir_all(path("err"))
+    assert(m1.err == 0)
+    save("err/main.kd", "pkg main\nfunc main() {}\n")
+    // Invalid JSON
+    save("err/bad_json.json", "{not valid json")
+    var rc = kuda("build --overlay err/bad_json.json -o err/out err/main.kd")
+    var out = text()
+    report("reject invalid JSON", rc == 2 && str.contains(out, "--overlay"), out)
+    // Trailing garbage
+    save("err/trailing.json", "{\"Replace\":{}} trailing")
+    rc = kuda("build --overlay err/trailing.json -o err/out err/main.kd")
+    out = text()
+    report("reject trailing garbage after JSON", rc == 2 && str.contains(out, "--overlay"), out)
+    // Missing Replace key
+    save("err/no_replace.json", "{\"Other\":{}}")
+    rc = kuda("check --overlay err/no_replace.json err/main.kd")
+    out = text()
+    report("reject missing Replace object", rc == 2 && str.contains(out, "Replace"), out)
+    // Non-object Replace
+    save("err/bad_replace.json", "{\"Replace\":[]}")
+    rc = kuda("verify --overlay err/bad_replace.json err/main.kd")
+    out = text()
+    report("reject non-object Replace", rc == 2 && str.contains(out, "Replace"), out)
+    // Non-string entry value
+    save("err/bad_val.json", "{\"Replace\":{\"err/main.kd\":123}}")
+    rc = kuda("test --overlay err/bad_val.json err/main.kd")
+    out = text()
+    report("reject non-string Replace value", rc == 2 && str.contains(out, "string"), out)
+    // Missing physical replacement file
+    writeJsonReplace("err/missing_phys.json", "err/main.kd", "err/does_not_exist.kd")
+    rc = kuda("run --overlay err/missing_phys.json err/main.kd")
+    out = text()
+    report("reject missing physical replacement file", rc == 2 && str.contains(out, "does_not_exist.kd"), out)
+    // Missing overlay map file
+    rc = kuda("build --overlay err/no_such_map.json -o err/out err/main.kd")
+    out = text()
+    report("reject missing overlay map file", rc == 2 && str.contains(out, "--overlay"), out)
+    // Directory as physical replacement
+    let md = fs.mkdir_all(path("err/adir"))
+    assert(md.err == 0)
+    writeJsonReplace("err/dir_phys.json", "err/main.kd", "err/adir")
+    rc = kuda("build --overlay err/dir_phys.json -o err/out err/main.kd")
+    out = text()
+    report("reject directory physical replacement", rc == 2 && str.contains(out, "directory"), out)
+    // Duplicate --overlay flag
+    save("err/empty.json", "{\"Replace\":{}}")
+    rc = kuda("check --overlay err/empty.json --overlay err/empty.json err/main.kd")
+    out = text()
+    report("reject duplicate --overlay flag", rc == 2 && str.contains(out, "once"), out)
+    // --daemon with --overlay fails closed
+    rc = kuda("check --daemon --overlay err/empty.json err/main.kd")
+    out = text()
+    report("reject --daemon combined with --overlay", rc == 2 && str.contains(out, "--daemon"), out)
+}
+
+func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_overlay <compiler>")
+        return 2
+    }
+    var here: [4096]u8
+    compiler = os.argv(1)
+    if !compiler.starts_with("/") {
+        let len = fs.readlink("/proc/self/cwd", here[..]) ?? 0
+        compiler = cat(here[0..len].as_str(), cat("/", compiler))
+    }
+    var number: [24]u8
+    let base = os.env("TMPDIR") ?? "/tmp"
+    folder = cat(base, cat("/kuda-overlay-test-", format(number[..], "{}", os.pid()) ?? "0"))
+    let mk = fs.mkdir_all(folder)
+    assert(mk.err == 0)
+    let mc = fs.mkdir_all(path("cache"))
+    assert(mc.err == 0)
+    caseHelpAndFlags()
+    caseReplaceAllCommands()
+    caseVirtualNewFile()
+    caseHideFile()
+    caseCacheIsolation()
+    caseFailClosedErrors()
+    let rmArgs: [3]str = ["-rf", "--", folder]
+    let _rm = run("/bin/rm", rmArgs)
+    println("test_kudac_overlay: {} cases, {} failed", cases, failed)
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}

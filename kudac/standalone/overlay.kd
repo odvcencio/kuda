@@ -1,0 +1,623 @@
+pkg main
+
+import (
+    std.json
+    std.path
+)
+
+// Go-style `--overlay <map.json>` source file remapping.
+// JSON schema: {"Replace": {"<logical-path>": "<physical-path>", "<hidden-path>": ""}}
+// Both keys and non-empty values are normalized against the current working
+// directory when relative. Diagnostics and package grouping keep logical paths.
+const (
+    OvlMaxEntries: usize = 1024
+    OvlMaxPath: usize = 4096
+    OvlPoolCap: usize = 524288
+    OvlJsonCap: usize = 524288
+    OvlByteSlash: u8 = 47
+    OvlByteBackslash: u8 = 92
+    OvlByteColon: u8 = 58
+    OvlByteQuote: u8 = 34
+    OvlByteLBrace: u8 = 123
+    OvlByteDot: u8 = 46
+)
+
+struct OvlSpan {
+    start: usize,
+    end: usize,
+}
+
+struct OvlEntry {
+    logical: OvlSpan,
+    physical: OvlSpan,
+    dir: OvlSpan,
+    name: OvlSpan,
+    hidden: bool,
+}
+
+var ovlActive: bool
+
+var ovlMapPath: str
+
+var ovlPool: [OvlPoolCap]u8
+
+var ovlUsed: usize
+
+var ovlJsonBuf: [OvlJsonCap]u8
+
+var ovlEntries: [OvlMaxEntries]OvlEntry
+
+var ovlCount: usize
+
+var ovlCwdBuf: [OvlMaxPath]u8
+
+var ovlCwd: str
+
+var ovlCwdReady: bool
+
+func ovlSpanText(sp: OvlSpan) -> str {
+    return ovlPool[sp.start..sp.end].as_str()
+}
+
+func ovlHasNul(data: []u8) -> bool {
+    for b in data {
+        if b == 0 {
+            return true
+        }
+    }
+    return false
+}
+
+func ovlFail(msg: str) -> bool uses /io/stderr:wo {
+    eprintln("kuda: --overlay: {}", msg)
+    return false
+}
+
+func ovlFailPath(msg: str, p: str) -> bool uses /io/stderr:wo {
+    eprintln("kuda: --overlay: {}: {}", msg, p)
+    return false
+}
+
+func ovlInitCwd() uses /fs:ro, /env:ro {
+    if ovlCwdReady {
+        return
+    }
+    ovlCwdReady = true
+    if !os.darwin() && !os.windows() {
+        let rl = fs.readlink("/proc/self/cwd", ovlCwdBuf[..])
+        if rl.err == 0 && rl.val > 0 && rl.val <= ovlCwdBuf.len {
+            ovlCwd = ovlCwdBuf[0..rl.val].as_str()
+            return
+        }
+    }
+    let pwd = os.env("PWD") ?? ""
+    if pwd != "" && pwd.len <= ovlCwdBuf.len {
+        var slashBuf: [OvlMaxPath]u8
+        let s = path.ToSlash(pwd, slashBuf[..])
+        if s != "" && s.len <= ovlCwdBuf.len {
+            let b = s.bytes()
+            for i in 0..b.len {
+                ovlCwdBuf[i] = b[i]
+            }
+            ovlCwd = ovlCwdBuf[0..b.len].as_str()
+        }
+    }
+}
+
+func ovlIsAbs(s: str) -> bool {
+    if s.len == 0 {
+        return false
+    }
+    if s[0] == OvlByteSlash {
+        return true
+    }
+    return os.windows() && s.len >= 3 && s[1] == OvlByteColon && s[2] == OvlByteSlash
+}
+
+func ovlNormalize(raw: str, mut out: []mut u8) -> str {
+    if raw == "" {
+        return ""
+    }
+    var slashBuf: [OvlMaxPath]u8
+    let slashed = if os.windows() {
+        path.ToSlash(raw, slashBuf[..])
+    } else {
+        raw
+    }
+    if slashed == "" {
+        return ""
+    }
+    var joinBuf: [OvlMaxPath]u8
+    var src = slashed
+    if !ovlIsAbs(src) && ovlCwd != "" && ovlIsAbs(ovlCwd) {
+        let cb = ovlCwd.bytes()
+        let sb = src.bytes()
+        let needSlash = cb[cb.len - 1] != OvlByteSlash
+        var extra: usize
+        if needSlash {
+            extra = 1
+        }
+        if cb.len + extra + sb.len > joinBuf.len {
+            return ""
+        }
+        for i in 0..cb.len {
+            joinBuf[i] = cb[i]
+        }
+        if needSlash {
+            joinBuf[cb.len] = OvlByteSlash
+        }
+        for i in 0..sb.len {
+            joinBuf[cb.len + extra + i] = sb[i]
+        }
+        src = joinBuf[0..cb.len + extra + sb.len].as_str()
+    }
+    // Preserve Windows drive prefix (e.g. "C:") across POSIX path.Normalize.
+    if os.windows() && src.len >= 3 && src[1] == OvlByteColon && src[2] == OvlByteSlash {
+        if out.len < 3 {
+            return ""
+        }
+        let normRes = path.Normalize(src[2..src.len].bytes(), out[2..out.len])
+        if normRes.err != 0 {
+            return ""
+        }
+        out[0] = src[0]
+        out[1] = OvlByteColon
+        return out[0..2 + normRes.val.len].as_str()
+    }
+    let normRes = path.Normalize(src.bytes(), out)
+    if normRes.err != 0 {
+        return ""
+    }
+    return normRes.val.as_str()
+}
+
+func ovlAlloc(s: str) -> OvlSpan {
+    let b = s.bytes()
+    if b.len > OvlPoolCap - ovlUsed {
+        return OvlSpan.{ start: 0, end: 0 }
+    }
+    let st = ovlUsed
+    for i in 0..b.len {
+        ovlPool[st + i] = b[i]
+    }
+    ovlUsed += b.len
+    return OvlSpan.{ start: st, end: ovlUsed }
+}
+
+func ovlSplitDirName(norm: OvlSpan, dirOut: &mut OvlSpan, nameOut: &mut OvlSpan) {
+    let s = ovlSpanText(norm)
+    let b = s.bytes()
+    var end = b.len
+    while end > 1 && b[end - 1] == OvlByteSlash {
+        end -= 1
+    }
+    var slash = end
+    while slash > 0 && b[slash - 1] != OvlByteSlash {
+        slash -= 1
+    }
+    if slash == 0 {
+        *dirOut = OvlSpan.{ start: 0, end: 0 }
+        * nameOut = OvlSpan.{ start: norm.start, end: norm.start + end }
+        return
+    }
+    var dEnd = slash - 1
+    while dEnd > 0 && b[dEnd] == OvlByteSlash {
+        dEnd -= 1
+    }
+    if dEnd == 0 && b[0] == OvlByteSlash {
+        *dirOut = OvlSpan.{ start: norm.start, end: norm.start + 1 }
+    } else if os.windows() && dEnd == 1 && b[1] == OvlByteColon {
+        *dirOut = OvlSpan.{ start: norm.start, end: norm.start + 3 }
+    } else {
+        *dirOut = OvlSpan.{ start: norm.start, end: norm.start + dEnd + 1 }
+    }
+    * nameOut = OvlSpan.{ start: norm.start + slash, end: norm.start + end }
+}
+
+func ovlFind(logicalPath: str) -> isize {
+    if !ovlActive || ovlCount == 0 {
+        return -1
+    }
+    var normBuf: [OvlMaxPath]u8
+    let norm = ovlNormalize(logicalPath, normBuf[..])
+    if norm == "" {
+        return -1
+    }
+    for i in 0..ovlCount {
+        if ovlSpanText(ovlEntries[i].logical) == norm {
+            return i as isize
+        }
+    }
+    return -1
+}
+
+// Resolve a logical source path to its physical replacement path.
+// Returns "" if the path is hidden by the overlay (mapped to "").
+// Returns logicalPath unchanged if the overlay is inactive or has no entry for it.
+func ovlResolve(logicalPath: str, mut outBuf: []mut u8) -> str {
+    if !ovlActive {
+        return logicalPath
+    }
+    let idx = ovlFind(logicalPath)
+    if idx < 0 {
+        return logicalPath
+    }
+    let e = ovlEntries[idx as usize]
+    if e.hidden {
+        return ""
+    }
+    let phys = ovlSpanText(e.physical)
+    let pb = phys.bytes()
+    if pb.len > outBuf.len {
+        return ""
+    }
+    for i in 0..pb.len {
+        outBuf[i] = pb[i]
+    }
+    return outBuf[0..pb.len].as_str()
+}
+
+func ovlIsHidden(logicalPath: str) -> bool {
+    if !ovlActive {
+        return false
+    }
+    let idx = ovlFind(logicalPath)
+    return idx >= 0 && ovlEntries[idx as usize].hidden
+}
+
+func ovlIsHiddenInDir(dirPath: str, name: str) -> bool {
+    if !ovlActive || ovlCount == 0 {
+        return false
+    }
+    var normBuf: [OvlMaxPath]u8
+    let normDir = ovlNormalize(dirPath, normBuf[..])
+    if normDir == "" {
+        return false
+    }
+    for i in 0..ovlCount {
+        let e = ovlEntries[i]
+        if e.hidden && ovlSpanText(e.dir) == normDir && ovlSpanText(e.name) == name {
+            return true
+        }
+    }
+    return false
+}
+
+func ovlIsReplaced(logicalPath: str) -> bool {
+    if !ovlActive {
+        return false
+    }
+    let idx = ovlFind(logicalPath)
+    return idx >= 0 && !ovlEntries[idx as usize].hidden
+}
+
+func ovlExists(logicalPath: str) -> bool uses /fs:ro {
+    if !ovlActive {
+        return fs.exists(logicalPath)
+    }
+    let idx = ovlFind(logicalPath)
+    if idx >= 0 {
+        return !ovlEntries[idx as usize].hidden
+    }
+    return fs.exists(logicalPath)
+}
+
+func ovlHasVirtualInDir(dirPath: str) -> bool {
+    if !ovlActive || ovlCount == 0 {
+        return false
+    }
+    var normBuf: [OvlMaxPath]u8
+    let normDir = ovlNormalize(dirPath, normBuf[..])
+    if normDir == "" {
+        return false
+    }
+    for i in 0..ovlCount {
+        let e = ovlEntries[i]
+        if !e.hidden && ovlSpanText(e.dir) == normDir {
+            return true
+        }
+    }
+    return false
+}
+
+func ovlHasVirtualSourceInDir(dirPath: str, allowKdm: bool) -> bool {
+    if !ovlActive || ovlCount == 0 {
+        return false
+    }
+    var normBuf: [OvlMaxPath]u8
+    let normDir = ovlNormalize(dirPath, normBuf[..])
+    if normDir == "" {
+        return false
+    }
+    for i in 0..ovlCount {
+        let e = ovlEntries[i]
+        if e.hidden || ovlSpanText(e.dir) != normDir {
+            continue
+        }
+        let name = ovlSpanText(e.name)
+        let matchExt = suffix(name, ".kd") || (allowKdm && suffix(name, ".kdm"))
+        if name.len > 0 && name[0] != OvlByteDot && matchExt && targetSource(name) && !suffix(name, "_test.kd") {
+            return true
+        }
+    }
+    return false
+}
+
+func ovlAddVirtualFiles(dirPath: str, mut files: []mut str, count: &mut usize, includeTests: bool) uses /io/stderr:wo, /io/stdout:wo {
+    if !ovlActive || ovlCount == 0 {
+        return
+    }
+    var normBuf: [OvlMaxPath]u8
+    let normDir = ovlNormalize(dirPath, normBuf[..])
+    if normDir == "" {
+        return
+    }
+    for i in 0..ovlCount {
+        let e = ovlEntries[i]
+        if e.hidden || ovlSpanText(e.dir) != normDir {
+            continue
+        }
+        let name = ovlSpanText(e.name)
+        if name.len == 0 || name[0] == OvlByteDot || !targetSource(name) {
+            continue
+        }
+        if suffix(name, "_test.kd") && !includeTests {
+            continue
+        }
+        var seen = false
+        for k in 0..* count {
+            if files[k] == name {
+                seen = true
+                break
+            }
+        }
+        if seen {
+            continue
+        }
+        if *count == files.len {
+            full(pos, *count, "files in one package")
+        }
+        var j = *count
+        while j > 0 && afterName(files[j - 1], name) {
+            files[j] = files[j - 1]
+            j -= 1
+        }
+        files[j] = name
+        * count += 1
+    }
+}
+
+func ovlAddVirtualBeside(dirPrefix: str, dirPath: str, own: str, mut files: []mut str, count: &mut usize) -> bool uses /io/stderr:wo, /io/stdout:wo {
+    if !ovlActive || ovlCount == 0 {
+        return true
+    }
+    var normBuf: [OvlMaxPath]u8
+    let normDir = ovlNormalize(dirPath, normBuf[..])
+    if normDir == "" {
+        return true
+    }
+    for i in 0..ovlCount {
+        let e = ovlEntries[i]
+        if e.hidden || ovlSpanText(e.dir) != normDir {
+            continue
+        }
+        let name = ovlSpanText(e.name)
+        if name.len == 0 || name[0] == OvlByteDot || !targetSource(name) || name == own {
+            continue
+        }
+        let fullPath = join(dirPrefix, name, "")
+        var seen = false
+        for k in 0..* count {
+            if files[k] == fullPath {
+                seen = true
+                break
+            }
+        }
+        if seen {
+            continue
+        }
+        if *count == files.len {
+            return false
+        }
+        var j = *count
+        while j > 0 && afterName(files[j - 1], fullPath) {
+            files[j] = files[j - 1]
+            j -= 1
+        }
+        files[j] = fullPath
+        * count += 1
+    }
+    return true
+}
+
+func ovlCheckPhysicalFile(phys: str) -> bool uses /fs:rw, /io/stderr:wo {
+    var id: [2]usize
+    if fs.identity(phys, id) == Folder {
+        return ovlFailPath("replacement path is a directory", phys)
+    }
+    let fd = fs.open_ro(phys)
+    if fd.err != 0 {
+        return ovlFailPath("missing or unreadable replacement file", phys)
+    }
+    defer fs.close(fd.val)
+    let sz = fs.fsize(fd.val)
+    if sz.err != 0 {
+        return ovlFailPath("cannot stat replacement file", phys)
+    }
+    return true
+}
+
+func ovlLoad(mapPath: str) -> bool uses /fs:rw, /io/stderr:wo {
+    if ovlActive {
+        return ovlFail("supply --overlay only once")
+    }
+    if mapPath == "" {
+        return ovlFail("empty overlay map path")
+    }
+    if ovlHasNul(mapPath.bytes()) {
+        return ovlFail("overlay map path contains NUL byte")
+    }
+    var id: [2]usize
+    if fs.identity(mapPath, id) == Folder {
+        return ovlFailPath("overlay map path is a directory", mapPath)
+    }
+    let fd = fs.open_ro(mapPath)
+    if fd.err != 0 {
+        return ovlFailPath("cannot open overlay map", mapPath)
+    }
+    defer fs.close(fd.val)
+    let sz = fs.fsize(fd.val)
+    if sz.err != 0 {
+        return ovlFailPath("cannot stat overlay map", mapPath)
+    }
+    if sz.val > (OvlJsonCap as u64) {
+        return ovlFailPath("overlay map exceeds 512 KiB limit", mapPath)
+    }
+    let total = sz.val as usize
+    var off: usize
+    while off < total {
+        let got = fs.pread(fd.val, off as u64, ovlJsonBuf[off..total])
+        if got.err != 0 || got.val == 0 {
+            return ovlFailPath("failed reading overlay map", mapPath)
+        }
+        off += got.val
+    }
+    let data = ovlJsonBuf[0..total]
+    let rootRes = json.ReadValue(data, 0)
+    if rootRes.err != 0 {
+        return ovlFailPath("invalid JSON in overlay map", mapPath)
+    }
+    let rootSpan = rootRes.val
+    if rootSpan.start >= rootSpan.end || data[rootSpan.start] != OvlByteLBrace {
+        return ovlFailPath("overlay map must be a JSON object", mapPath)
+    }
+    if json.SkipWs(data, rootSpan.end) != data.len {
+        return ovlFailPath("trailing data after JSON object", mapPath)
+    }
+    var topIterRes = json.NewObjIter(data[rootSpan.start..rootSpan.end])
+    if topIterRes.err != 0 {
+        return ovlFailPath("invalid JSON object in overlay map", mapPath)
+    }
+    var topIter = topIterRes.val
+    var foundReplace = false
+    var replaceVal: []u8 = b""
+    var keyBuf: [OvlMaxPath]u8
+    var valBuf: [OvlMaxPath]u8
+    var normKeyBuf: [OvlMaxPath]u8
+    var normValBuf: [OvlMaxPath]u8
+    while true {
+        let nextRes = topIter.Next()
+        if nextRes.err != 0 {
+            return ovlFailPath("invalid JSON field in overlay map", mapPath)
+        }
+        let entry = nextRes.val
+        if entry.key.len == 0 {
+            break
+        }
+        let ukRes = json.UnescapeString(entry.key, keyBuf[..])
+        if ukRes.err != 0 {
+            return ovlFailPath("invalid JSON key in overlay map", mapPath)
+        }
+        let k = ukRes.val.as_str()
+        if k == "Replace" {
+            if foundReplace {
+                return ovlFailPath("duplicate Replace key in overlay map", mapPath)
+            }
+            if entry.value.len == 0 || entry.value[0] != OvlByteLBrace {
+                return ovlFailPath("Replace field must be a JSON object", mapPath)
+            }
+            foundReplace = true
+            replaceVal = entry.value
+        }
+    }
+    if !foundReplace {
+        return ovlFailPath("missing Replace object in overlay map", mapPath)
+    }
+    var repIterRes = json.NewObjIter(replaceVal)
+    if repIterRes.err != 0 {
+        return ovlFailPath("invalid Replace object in overlay map", mapPath)
+    }
+    var repIter = repIterRes.val
+    ovlUsed = 0
+    ovlCount = 0
+    while true {
+        let nextRes = repIter.Next()
+        if nextRes.err != 0 {
+            return ovlFailPath("invalid entry in Replace object", mapPath)
+        }
+        let entry = nextRes.val
+        if entry.key.len == 0 {
+            break
+        }
+        if entry.value.len < 2 || entry.value[0] != OvlByteQuote {
+            return ovlFail("Replace entry value must be a JSON string")
+        }
+        let ukRes = json.UnescapeString(entry.key, keyBuf[..])
+        if ukRes.err != 0 {
+            return ovlFail("invalid logical path string in Replace")
+        }
+        if ukRes.val.len == 0 || ovlHasNul(ukRes.val) {
+            return ovlFail("logical path in Replace must be non-empty and contain no NUL bytes")
+        }
+        let uvRes = json.UnescapeString(entry.value, valBuf[..])
+        if uvRes.err != 0 {
+            return ovlFail("invalid physical path string in Replace")
+        }
+        if ovlHasNul(uvRes.val) {
+            return ovlFail("physical path in Replace contains NUL byte")
+        }
+        let rawKey = ukRes.val.as_str()
+        let rawVal = uvRes.val.as_str()
+        let normKey = ovlNormalize(rawKey, normKeyBuf[..])
+        if normKey == "" {
+            return ovlFailPath("invalid or overly long logical path", rawKey)
+        }
+        for i in 0..ovlCount {
+            if ovlSpanText(ovlEntries[i].logical) == normKey {
+                return ovlFailPath("duplicate normalized logical path in Replace", normKey)
+            }
+        }
+        if ovlCount >= OvlMaxEntries {
+            return ovlFail("exceeded maximum overlay entry count")
+        }
+        if normKey.len > OvlPoolCap - ovlUsed {
+            return ovlFail("overlay path pool exhausted")
+        }
+        let logSpan = ovlAlloc(normKey)
+        var dirSpan = OvlSpan.{ start: 0, end: 0 }
+        var nameSpan = OvlSpan.{ start: 0, end: 0 }
+        ovlSplitDirName(logSpan, &mut dirSpan, &mut nameSpan)
+        var physSpan = OvlSpan.{ start: 0, end: 0 }
+        var hidden = true
+        if rawVal != "" {
+            hidden = false
+            let normVal = ovlNormalize(rawVal, normValBuf[..])
+            if normVal == "" {
+                return ovlFailPath("invalid or overly long replacement path", rawVal)
+            }
+            if !ovlCheckPhysicalFile(normVal) {
+                return false
+            }
+            if normVal.len > OvlPoolCap - ovlUsed {
+                return ovlFail("overlay path pool exhausted")
+            }
+            physSpan = ovlAlloc(normVal)
+        }
+        ovlEntries[ovlCount] = OvlEntry.{ logical: logSpan, physical: physSpan, dir: dirSpan, name: nameSpan, hidden: hidden }
+        ovlCount += 1
+    }
+    var mapNormBuf: [OvlMaxPath]u8
+    let mapNorm = ovlNormalize(mapPath, mapNormBuf[..])
+    let savedMap = if mapNorm != "" && mapNorm.len <= OvlPoolCap - ovlUsed {
+        mapNorm
+    } else {
+        mapPath
+    }
+    if savedMap.len <= OvlPoolCap - ovlUsed {
+        ovlMapPath = ovlSpanText(ovlAlloc(savedMap))
+    } else {
+        ovlMapPath = mapPath
+    }
+    ovlActive = true
+    return true
+}
