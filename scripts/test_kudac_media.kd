@@ -1,0 +1,365 @@
+// End-to-end verification suite for std.media (backwards-compatibility,
+// subs, mp4, hls, h264enc) plus optional artifact emission for ffmpeg/ffprobe
+// external oracle verification.
+//
+// Usage:
+//   kuda run scripts/test_kudac_media.kd
+//   kuda run scripts/test_kudac_media.kd -- --emit=<dir>
+//   kuda run scripts/test_kudac_media.kd -- --probe=<file.mp4>
+pkg main
+
+import std.media
+
+const (
+    OracleW: usize = 64
+    OracleH: usize = 64
+    OracleFps: u32 = 15
+    OracleFrames: usize = 12
+)
+
+func check(name: str, ok: bool) -> bool uses /io/stdout:wo {
+    if ok {
+        println("PASS {}", name)
+    } else {
+        println("FAIL {}", name)
+    }
+    return ok
+}
+
+func pathJoin(dir: str, name: str, buf: []mut u8) -> str ! media.MediaErr {
+    guard dir.len + 1 + name.len <= buf.len else {
+        fail media.MediaErr.BufferTooSmall
+    }
+    var n: usize
+    for i in 0..dir.len {
+        buf[n] = dir[i]
+        n += 1
+    }
+    if n > 0 && buf[n - 1] != 47 {
+        buf[n] = 47
+        n += 1
+    }
+    for i in 0..name.len {
+        buf[n] = name[i]
+        n += 1
+    }
+    return str.from_bytes(buf[0..n])
+}
+
+func fillSyntheticRgb(frame: usize, mut rgb: []mut u8) {
+    let bx = (frame * 3) % (OracleW - 16)
+    let by = (frame * 2) % (OracleH - 16)
+    for y in 0..OracleH {
+        for x in 0..OracleW {
+            let off = (y * OracleW + x) * 3
+            var r: u8 = ((x * 3) & 255) as u8
+            var g: u8 = ((y * 3) & 255) as u8
+            var b: u8 = (((frame * 16) + 64) & 255) as u8
+            if x >= bx && x < bx + 16 && y >= by && y < by + 16 {
+                r = 240
+                g = 220
+                b = 40
+            }
+            rgb[off] = r
+            rgb[off + 1] = g
+            rgb[off + 2] = b
+        }
+    }
+}
+
+func emitArtifacts(dir: str) -> bool uses /fs:rw, /io/stdout:wo {
+    let mk = fs.mkdir_all(dir)
+    if mk.err != 0 {
+        println("FAIL mkdir_all {}: err={}", dir, mk.err)
+        return false
+    }
+    var pbuf: [512]u8
+    let cfg = media.H264EncConfig.{ width: OracleW, height: OracleH, fps_num: OracleFps, fps_den: 1, qp: 20, gop_size: 6 }
+    var sps: [128]u8
+    var pps: [64]u8
+    let sps_len = media.H264WriteSps(cfg, sps[..])
+    let pps_len = media.H264WritePps(pps[..])
+    guard sps_len.err == 0 && pps_len.err == 0 else {
+        return check("emit sps/pps", false)
+    }
+    var enc_r = media.H264EncoderNew(cfg)
+    guard enc_r.err == 0 else {
+        return check("emit encoder init", false)
+    }
+    var enc = enc_r.val
+    var rgb: [12288]u8 // 64*64*3
+    var y: [4096]u8
+    var u: [1024]u8
+    var v: [1024]u8
+    var ry: [4096]u8
+    var ru: [1024]u8
+    var rv: [1024]u8
+    var py: [4096]u8
+    var pu: [1024]u8
+    var pv: [1024]u8
+    var nnz: [384]u8 // 4*4*24
+    var mvs: [32]i16 // 4*4*2
+    var avcc: [262144]u8
+    var avcc_pos: usize
+    var raw_yuv: [73728]u8 // 12 * (4096 + 1024 + 1024)
+    var yuv_pos: usize
+    var frames: [12]media.Mp4Frame
+    for f in 0..OracleFrames {
+        fillSyntheticRgb(f, rgb[..])
+        let cr = media.RgbToYuv420(rgb[..], OracleW, OracleH, OracleW * 3, 3, y[..], u[..], v[..])
+        guard cr.err == 0 else {
+            return check("emit RgbToYuv420", false)
+        }
+        for i in 0..4096 {
+            raw_yuv[yuv_pos + i] = y[i]
+        }
+        yuv_pos += 4096
+        for i in 0..1024 {
+            raw_yuv[yuv_pos + i] = u[i]
+        }
+        yuv_pos += 1024
+        for i in 0..1024 {
+            raw_yuv[yuv_pos + i] = v[i]
+        }
+        yuv_pos += 1024
+        let er = media.H264EncodeFrame(&mut enc, y[..], u[..], v[..], ry[..], ru[..], rv[..], py[..], pu[..], pv[..], nnz[..], mvs[..], false, true, avcc[avcc_pos..avcc.len])
+        guard er.err == 0 else {
+            println("FAIL encode frame {}: err={}", f, media.MediaErrName(er.err))
+            return false
+        }
+        frames[f] = media.Mp4Frame.{ offset: avcc_pos, len: er.val.bytes, duration: 1, key: er.val.key }
+        avcc_pos += er.val.bytes
+    }
+    // Write reference raw YUV420p (matches what encoder received)
+    let ref_path = pathJoin(dir, "ref.yuv", pbuf[..])
+    guard ref_path.err == 0 else {
+        return check("pathJoin ref.yuv", false)
+    }
+    if fs.write_file(ref_path.val, raw_yuv[0..yuv_pos]).err != 0 {
+        return check("write ref.yuv", false)
+    }
+    // Mux fast-start MP4
+    var mp4: [262144]u8
+    let mcfg = media.Mp4H264Config.{ width: OracleW as u16, height: OracleH as u16, timescale: OracleFps }
+    let mn = media.MuxMp4H264(sps[0..sps_len.val], pps[0..pps_len.val], frames[..], avcc[0..avcc_pos], mcfg, mp4[..])
+    guard mn.err == 0 else {
+        return check("emit MuxMp4H264", false)
+    }
+    let mp4_path = pathJoin(dir, "out.mp4", pbuf[..])
+    guard mp4_path.err == 0 else {
+        return check("pathJoin out.mp4", false)
+    }
+    if fs.write_file(mp4_path.val, mp4[0..mn.val]).err != 0 {
+        return check("write out.mp4", false)
+    }
+    let pi = media.ProbeMp4(mp4[0..mn.val])
+    if !check("probe self-muxed MP4", pi.err == 0 && pi.val.moov_before_mdat && pi.val.track_count == 1 && pi.val.tracks[0].sample_count == OracleFrames as u32) {
+        return false
+    }
+    // Write fMP4 init + 2 segments + HLS media playlist
+    var init_buf: [2048]u8
+    let in_len = media.WriteFmp4Init(sps[0..sps_len.val], pps[0..pps_len.val], mcfg, init_buf[..])
+    guard in_len.err == 0 else {
+        return check("emit WriteFmp4Init", false)
+    }
+    let init_path = pathJoin(dir, "init.mp4", pbuf[..])
+    guard init_path.err == 0 else {
+        return check("pathJoin init.mp4", false)
+    }
+    if fs.write_file(init_path.val, init_buf[0..in_len.val]).err != 0 {
+        return check("write init.mp4", false)
+    }
+    var seg_buf: [131072]u8
+    let s0n = media.WriteFmp4Segment(1, 0, frames[0..6], avcc[0..avcc_pos], seg_buf[..])
+    guard s0n.err == 0 else {
+        return check("emit seg0", false)
+    }
+    let seg0_path = pathJoin(dir, "seg00000.m4s", pbuf[..])
+    guard seg0_path.err == 0 else {
+        return check("pathJoin seg0", false)
+    }
+    if fs.write_file(seg0_path.val, seg_buf[0..s0n.val]).err != 0 {
+        return check("write seg0", false)
+    }
+    let s1n = media.WriteFmp4Segment(2, 6, frames[6..12], avcc[0..avcc_pos], seg_buf[..])
+    guard s1n.err == 0 else {
+        return check("emit seg1", false)
+    }
+    let seg1_path = pathJoin(dir, "seg00001.m4s", pbuf[..])
+    guard seg1_path.err == 0 else {
+        return check("pathJoin seg1", false)
+    }
+    if fs.write_file(seg1_path.val, seg_buf[0..s1n.val]).err != 0 {
+        return check("write seg1", false)
+    }
+    var hls_entries: [2]media.HlsMediaEntry
+    hls_entries[0] = media.HlsMediaEntry.{ uri: b"seg00000.m4s", duration_us: 400000 }
+    hls_entries[1] = media.HlsMediaEntry.{ uri: b"seg00001.m4s", duration_us: 400000 }
+    let hcfg = media.HlsMediaConfig.{ target_duration: 1, media_sequence: 0, vod: true, end_list: true, independent: true, map_uri: b"init.mp4" }
+    var m3u8: [1024]u8
+    let hlen = media.WriteHlsMedia(hcfg, hls_entries[..], m3u8[..])
+    guard hlen.err == 0 else {
+        return check("emit WriteHlsMedia", false)
+    }
+    let m3u8_path = pathJoin(dir, "index.m3u8", pbuf[..])
+    guard m3u8_path.err == 0 else {
+        return check("pathJoin index.m3u8", false)
+    }
+    if fs.write_file(m3u8_path.val, m3u8[0..hlen.val]).err != 0 {
+        return check("write index.m3u8", false)
+    }
+    // Subtitles: SRT, VTT, ASS
+    let srt_src = b"1\n00:00:00,000 --> 00:00:00,400\nHello Kuda\n\n2\n00:00:00,400 --> 00:00:00,800\nPure H.264\n\n"
+    var cues: [8]media.SubCue
+    let sc = media.ParseSrt(srt_src, cues[..])
+    guard sc.err == 0 && sc.val.count == 2 else {
+        return check("emit ParseSrt", false)
+    }
+    var sbuf: [2048]u8
+    let sn_srt = media.WriteSrt(srt_src, cues[0..2], sbuf[..])
+    guard sn_srt.err == 0 else {
+        return check("emit WriteSrt", false)
+    }
+    let srt_path = pathJoin(dir, "out.srt", pbuf[..])
+    guard srt_path.err == 0 else {
+        return check("pathJoin out.srt", false)
+    }
+    if fs.write_file(srt_path.val, sbuf[0..sn_srt.val]).err != 0 {
+        return check("write out.srt", false)
+    }
+    let sn_vtt = media.WriteVtt(srt_src, cues[0..2], sbuf[..])
+    guard sn_vtt.err == 0 else {
+        return check("emit WriteVtt", false)
+    }
+    let vtt_path = pathJoin(dir, "out.vtt", pbuf[..])
+    guard vtt_path.err == 0 else {
+        return check("pathJoin out.vtt", false)
+    }
+    if fs.write_file(vtt_path.val, sbuf[0..sn_vtt.val]).err != 0 {
+        return check("write out.vtt", false)
+    }
+    let sn_ass = media.WriteAss(srt_src, cues[0..2], media.SubFormat.Ass, sbuf[..])
+    guard sn_ass.err == 0 else {
+        return check("emit WriteAss", false)
+    }
+    let ass_path = pathJoin(dir, "out.ass", pbuf[..])
+    guard ass_path.err == 0 else {
+        return check("pathJoin out.ass", false)
+    }
+    if fs.write_file(ass_path.val, sbuf[0..sn_ass.val]).err != 0 {
+        return check("write out.ass", false)
+    }
+    println("EMITTED {} bytes MP4, {} bytes AVCC, {} bytes init, {}+{} bytes segs", mn.val, avcc_pos, in_len.val, s0n.val, s1n.val)
+    return true
+}
+
+func probeExternal(path: str) -> bool uses /fs:ro, /io/stdout:wo {
+    let fd = fs.open_ro(path)
+    if fd.err != 0 {
+        println("FAIL open_ro {}: err={}", path, fd.err)
+        return false
+    }
+    defer fs.close(fd.val)
+    var buf: [262145]u8
+    let n = fs.read_fd(fd.val, buf[..])
+    if n.err != 0 || n.val == 0 {
+        return check("read external MP4", false)
+    }
+    if n.val == buf.len {
+        println("FAIL external MP4 exceeds 256 KiB probe buffer limit: {}", path)
+        return false
+    }
+    let info = media.ProbeMp4(buf[0..n.val])
+    if info.err != 0 {
+        println("FAIL ProbeMp4 {}: {}", path, media.MediaErrName(info.err))
+        return false
+    }
+    let t = info.val.tracks[0]
+    println("PROBE brand=0x{:x} ts={} dur={} tracks={} w={} h={} samples={} sync={} codec=0x{:x}", info.val.brand, info.val.timescale, info.val.duration, info.val.track_count, t.width, t.height, t.sample_count, t.sync_sample_count, t.codec_fourcc)
+    return check("probe external MP4", info.val.track_count >= 1 && t.width > 0 && t.height > 0 && t.sample_count > 0)
+}
+
+func main() -> i32 uses /fs:rw, /io/stdout:wo {
+    var all_ok = true
+    var emit_dir: str = ""
+    var probe_path: str = ""
+    for i in 1..os.argc() {
+        let a = os.argv(i)
+        if a.starts_with("--emit=") {
+            emit_dir = str.slice(a, 7, a.len)
+        } else if a.starts_with("--probe=") {
+            probe_path = str.slice(a, 8, a.len)
+        }
+    }
+    // 1. Backwards-compatibility checks for original std.media exports.
+    let br = media.BitReaderNew(4)
+    let bits_data = b"\xB5\x00\x00\x00"
+    all_ok = check("legacy ReadBit", media.ReadBit(bits_data, br) == 1) && all_ok
+    all_ok = check("legacy ReadBits", media.ReadBits(bits_data, 0, 8) == 0xB5) && all_ok
+    all_ok = check("legacy ReadUe", media.ReadUe(b"\x20\x00", 0) == 3) && all_ok
+    let a4 = b"\x10\x10\x10\x10\x10\x10\x10\x10\x10\x10\x10\x10\x10\x10\x10\x10"
+    let b4 = b"\x12\x12\x12\x12\x12\x12\x12\x12\x12\x12\x12\x12\x12\x12\x12\x12"
+    all_ok = check("legacy Sad4x4", media.Sad4x4(a4, 4, b4, 4) == 32) && all_ok
+    all_ok = check("legacy YuvToRgbPixel", (media.YuvToRgbPixel(128, 128, 128) & 255) == 255) && all_ok
+    all_ok = check("legacy MixPcm16Clamped", media.MixPcm16Clamped(30000, 10000) == 32767) && all_ok
+    // 2. Subtitle smoke check
+    let srt = b"1\n00:00:01,000 --> 00:00:02,500\nHi\n\n"
+    var cues: [4]media.SubCue
+    let sc = media.ParseSrt(srt, cues[..])
+    all_ok = check("subs ParseSrt", sc.err == 0 && sc.val.count == 1 && cues[0].start_ms == 1000) && all_ok
+    // 3. HLS smoke check
+    var segs: [4]media.HlsSegment
+    var vars: [4]media.HlsVariant
+    let m3u8 = b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.000000,\nseg0.m4s\n#EXT-X-ENDLIST\n"
+    let pl = media.ParseHlsPlaylist(m3u8, segs[..], vars[..])
+    all_ok = check("hls ParseHlsPlaylist", pl.err == 0 && pl.val.has_map && pl.val.segment_count == 1) && all_ok
+    // 4. Default in-memory H.264 encode + MP4 fast-start mux + fMP4 round-trip
+    let enc_cfg = media.H264EncConfig.{ width: 32, height: 32, fps_num: 15, fps_den: 1, qp: 24, gop_size: 4 }
+    var sps: [128]u8
+    var pps: [64]u8
+    let sps_len = media.H264WriteSps(enc_cfg, sps[..])
+    let pps_len = media.H264WritePps(pps[..])
+    var enc_r = media.H264EncoderNew(enc_cfg)
+    var y: [1024]u8
+    var u: [256]u8
+    var v: [256]u8
+    var ry: [1024]u8
+    var ru: [256]u8
+    var rv: [256]u8
+    var py: [1024]u8
+    var pu: [256]u8
+    var pv: [256]u8
+    var nnz: [96]u8
+    var mvs: [8]i16
+    for i in 0..1024 {
+        y[i] = 120
+    }
+    for i in 0..256 {
+        u[i] = 128
+        v[i] = 128
+    }
+    var avcc: [16384]u8
+    var enc = enc_r.val
+    let r0 = media.H264EncodeFrame(&mut enc, y[..], u[..], v[..], ry[..], ru[..], rv[..], py[..], pu[..], pv[..], nnz[..], mvs[..], true, true, avcc[..])
+    let r1 = media.H264EncodeFrame(&mut enc, y[..], u[..], v[..], ry[..], ru[..], rv[..], py[..], pu[..], pv[..], nnz[..], mvs[..], false, true, avcc[r0.val.bytes..avcc.len])
+    var frames: [2]media.Mp4Frame
+    frames[0] = media.Mp4Frame.{ offset: 0, len: r0.val.bytes, duration: 1, key: true }
+    frames[1] = media.Mp4Frame.{ offset: r0.val.bytes, len: r1.val.bytes, duration: 1, key: false }
+    var mp4: [32768]u8
+    let mcfg = media.Mp4H264Config.{ width: 32, height: 32, timescale: 15 }
+    let mn = media.MuxMp4H264(sps[0..sps_len.val], pps[0..pps_len.val], frames[..], avcc[0..r0.val.bytes + r1.val.bytes], mcfg, mp4[..])
+    let pi = media.ProbeMp4(mp4[0..mn.val])
+    all_ok = check("h264+mp4 default round-trip", sps_len.err == 0 && pps_len.err == 0 && r0.err == 0 && r1.err == 0 && mn.err == 0 && pi.err == 0 && pi.val.moov_before_mdat && pi.val.tracks[0].sample_count == 2) && all_ok
+    // 5. Optional artifact emission & external probe
+    if emit_dir != "" {
+        all_ok = emitArtifacts(emit_dir) && all_ok
+    }
+    if probe_path != "" {
+        all_ok = probeExternal(probe_path) && all_ok
+    }
+    return if all_ok {
+        0
+    } else {
+        1
+    }
+}

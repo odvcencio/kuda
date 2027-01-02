@@ -1,0 +1,1132 @@
+// std.media — zero-alloc SRT, WebVTT, and ASS/SSA subtitle parser, formatter,
+// converter, and cue timeline (ported from smear/libs/subs, MIT).
+pkg std.media
+
+const (
+    SubByteTab: u8 = 9
+    SubByteLF: u8 = 10
+    SubByteFF: u8 = 12
+    SubByteCR: u8 = 13
+    SubByteSpace: u8 = 32
+    SubByteBang: u8 = 33
+    SubByteComma: u8 = 44
+    SubByteMinus: u8 = 45
+    SubByteDot: u8 = 46
+    SubByteZero: u8 = 48
+    SubByteNine: u8 = 57
+    SubByteColon: u8 = 58
+    SubByteSemi: u8 = 59
+    SubByteGt: u8 = 62
+    SubByteUpperA: u8 = 65
+    SubByteUpperZ: u8 = 90
+    SubByteLBracket: u8 = 91
+    SubByteBackslash: u8 = 92
+    SubByteRBracket: u8 = 93
+    SubByteUpperN: u8 = 78
+    SubMaxAssFields: usize = 32
+)
+
+@derive(Eq, Debug)
+enum SubFormat : u8 {
+    Srt,
+    Vtt,
+    Ass,
+    Ssa,
+}
+
+@derive(Eq, Debug)
+struct SubCue {
+    start_ms: i64,
+    end_ms: i64,
+    text: MediaSpan,
+    id: MediaSpan,
+    settings: MediaSpan,
+    silent: bool,
+}
+
+@derive(Eq, Debug)
+struct SubScript {
+    format: SubFormat,
+    head: MediaSpan,
+    count: usize,
+    truncated: bool,
+}
+
+// ── Byte & ASCII helpers ─────────────────────────────────────────────────────
+func sub_is_digit(c: u8) -> bool {
+    return c >= SubByteZero && c <= SubByteNine
+}
+
+func sub_is_blank(c: u8) -> bool {
+    return c == SubByteSpace || c == SubByteTab || c == SubByteFF
+}
+
+func sub_lower(c: u8) -> u8 {
+    if c >= SubByteUpperA && c <= SubByteUpperZ {
+        return c + 32
+    }
+    return c
+}
+
+func sub_skip_bom(src: []u8) -> usize {
+    if src.len >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
+        return 3
+    }
+    return 0
+}
+
+func sub_line_end(src: []u8, pos: usize) -> usize {
+    var i = pos
+    while i < src.len && src[i] != SubByteLF {
+        i += 1
+    }
+    return i
+}
+
+// Return end offset excluding trailing CR if present.
+func sub_trim_cr(src: []u8, start: usize, end: usize) -> usize {
+    if end > start && end <= src.len && src[end - 1] == SubByteCR {
+        return end - 1
+    }
+    return end
+}
+
+func sub_trim_blank_span(src: []u8, start: usize, end: usize) -> MediaSpan {
+    var s = start
+    var e = end
+    if e > src.len {
+        e = src.len
+    }
+    while s < e && sub_is_blank(src[s]) {
+        s += 1
+    }
+    while e > s && (sub_is_blank(src[e - 1]) || src[e - 1] == SubByteCR) {
+        e -= 1
+    }
+    return MediaSpan.{ start: s, end: e }
+}
+
+func sub_trim_lines_span(src: []u8, start: usize, end: usize) -> MediaSpan {
+    var e = end
+    if e > src.len {
+        e = src.len
+    }
+    var from = start
+    var at = start
+    while at < e && (sub_is_blank(src[at]) || src[at] == SubByteLF || src[at] == SubByteCR) {
+        let b = src[at]
+        at += 1
+        if b == SubByteLF {
+            from = at
+        }
+    }
+    if at >= e {
+        return MediaSpan.{ start: e, end: e }
+    }
+    while e > from && (sub_is_blank(src[e - 1]) || src[e - 1] == SubByteLF || src[e - 1] == SubByteCR) {
+        e -= 1
+    }
+    return MediaSpan.{ start: from, end: e }
+}
+
+func sub_eq_ci(src: []u8, start: usize, end: usize, lower: []u8) -> bool {
+    guard end >= start && end <= src.len && end - start == lower.len else {
+        return false
+    }
+    for i in 0..lower.len {
+        if sub_lower(src[start + i]) != lower[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func sub_find_byte(src: []u8, start: usize, end: usize, needle: u8) -> usize {
+    var e = end
+    if e > src.len {
+        e = src.len
+    }
+    var i = start
+    while i < e {
+        if src[i] == needle {
+            return i
+        }
+        i += 1
+    }
+    return e
+}
+
+func sub_has_arrow(src: []u8, start: usize, end: usize) -> bool {
+    var e = end
+    if e > src.len {
+        e = src.len
+    }
+    var i = start
+    while i + 3 <= e {
+        if src[i] == SubByteMinus && src[i + 1] == SubByteMinus && src[i + 2] == SubByteGt {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+struct SubDigits {
+    val: u64,
+    count: usize,
+    next: usize,
+    ok: bool,
+}
+
+func sub_parse_digits(src: []u8, pos: usize, end: usize) -> SubDigits {
+    var e = end
+    if e > src.len {
+        e = src.len
+    }
+    var at = pos
+    var v: u64
+    var n: usize
+    while at < e && sub_is_digit(src[at]) {
+        if n == 9 {
+            return SubDigits.{ ok: false }
+        }
+        v = v * 10 + ((src[at] - SubByteZero) as u64)
+        n += 1
+        at += 1
+    }
+    return SubDigits.{ val: v, count: n, next: at, ok: n > 0 }
+}
+
+func sub_is_number_line(src: []u8, start: usize, end: usize) -> bool {
+    let sp = sub_trim_blank_span(src, start, end)
+    if sp.end <= sp.start {
+        return false
+    }
+    for i in sp.start..sp.end {
+        if !sub_is_digit(src[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func sub_put_byte(mut out: []mut u8, pos: usize, b: u8) -> usize ! MediaErr {
+    guard pos < out.len else {
+        fail MediaErr.BufferTooSmall
+    }
+    out[pos] = b
+    return pos + 1
+}
+
+func sub_put_bytes(mut out: []mut u8, pos: usize, s: []u8) -> usize ! MediaErr {
+    guard pos <= out.len && out.len - pos >= s.len else {
+        fail MediaErr.BufferTooSmall
+    }
+    for i in 0..s.len {
+        out[pos + i] = s[i]
+    }
+    return pos + s.len
+}
+
+func sub_put_u64(mut out: []mut u8, pos: usize, v: u64) -> usize ! MediaErr {
+    var tmp: [20]u8
+    var n: usize
+    var x = v
+    if x == 0 {
+        return sub_put_byte(out, pos, SubByteZero)
+    }
+    while x > 0 && n < 20 {
+        tmp[n] = SubByteZero + ((x % 10) as u8)
+        n += 1
+        x /= 10
+    }
+    var p = pos
+    var i = n
+    while i > 0 {
+        i -= 1
+        p = sub_put_byte(out, p, tmp[i])?
+    }
+    return p
+}
+
+func sub_put_digits(mut out: []mut u8, pos: usize, v: u64, width: usize) -> usize ! MediaErr {
+    var p = pos
+    var limit: u64 = 1
+    var k: usize = 1
+    while k < width {
+        limit *= 10
+        k += 1
+    }
+    while limit > 1 && v < limit {
+        p = sub_put_byte(out, p, SubByteZero)?
+        limit /= 10
+    }
+    return sub_put_u64(out, p, v)?
+}
+
+func sub_put_hms_ms(mut out: []mut u8, pos: usize, t_ms: i64, point: u8) -> usize ! MediaErr {
+    guard t_ms >= 0 - SubMaxTimeMs && t_ms <= SubMaxTimeMs else {
+        fail MediaErr.Overflow
+    }
+    let ms: u64 = if t_ms <= 0 {
+        0u64
+    } else {
+        t_ms as u64
+    }
+    var p = sub_put_digits(out, pos, ms / 3600000, 2)?
+    p = sub_put_byte(out, p, SubByteColon)?
+    p = sub_put_digits(out, p, (ms / 60000) % 60, 2)?
+    p = sub_put_byte(out, p, SubByteColon)?
+    p = sub_put_digits(out, p, (ms / 1000) % 60, 2)?
+    p = sub_put_byte(out, p, point)?
+    return sub_put_digits(out, p, ms % 1000, 3)?
+}
+
+func sub_put_ass_stamp(mut out: []mut u8, pos: usize, t_ms: i64) -> usize ! MediaErr {
+    guard t_ms >= 0 - SubMaxTimeMs && t_ms <= SubMaxTimeMs else {
+        fail MediaErr.Overflow
+    }
+    var cs: u64
+    if t_ms > 0 {
+        let um = t_ms as u64
+        let round_up: u64 = if (um % 10) >= 5 {
+            1u64
+        } else {
+            0u64
+        }
+        cs = (um / 10) + round_up
+    }
+    var p = sub_put_u64(out, pos, cs / 360000)?
+    p = sub_put_byte(out, p, SubByteColon)?
+    p = sub_put_digits(out, p, (cs / 6000) % 60, 2)?
+    p = sub_put_byte(out, p, SubByteColon)?
+    p = sub_put_digits(out, p, (cs / 100) % 60, 2)?
+    p = sub_put_byte(out, p, SubByteDot)?
+    return sub_put_digits(out, p, cs % 100, 2)?
+}
+
+func SubTimeMs(h: i64, m: i64, s: i64, ms: i64) -> i64 ! MediaErr {
+    guard h >= -100000 && h <= 100000 && m >= 0 && m <= 59 && s >= 0 && s <= 59 && ms >= 0 && ms <= 999 else {
+        fail MediaErr.InvalidInput
+    }
+    let neg = h < 0
+    let ah = if neg {
+        0 - h
+    } else {
+        h
+    }
+    let t = (((ah * 60 + m) * 60 + s) * 1000) + ms
+    guard t <= SubMaxTimeMs else {
+        fail MediaErr.Overflow
+    }
+    return if neg {
+        0 - t
+    } else {
+        t
+    }
+}
+
+// ── SRT Parser & Writer ──────────────────────────────────────────────────────
+struct SubTimes {
+    from_ms: i64,
+    to_ms: i64,
+    settings: MediaSpan,
+    ok: bool,
+}
+
+func sub_parse_srt_stamp(src: []u8, pos: usize, end: usize) -> SubDigits {
+    var e = end
+    if e > src.len {
+        e = src.len
+    }
+    var at = pos
+    var neg = false
+    if at < e && src[at] == SubByteMinus {
+        neg = true
+        at += 1
+    }
+    let hd = sub_parse_digits(src, at, e)
+    if !hd.ok || hd.next >= e || src[hd.next] != SubByteColon {
+        return SubDigits.{ ok: false }
+    }
+    let md = sub_parse_digits(src, hd.next + 1, e)
+    if !md.ok || md.next >= e || src[md.next] != SubByteColon {
+        return SubDigits.{ ok: false }
+    }
+    let sd = sub_parse_digits(src, md.next + 1, e)
+    if !sd.ok || hd.val > 100000 || md.val > 59 || sd.val > 59 {
+        return SubDigits.{ ok: false }
+    }
+    var cur = sd.next
+    var ms: u64
+    if cur < e && (src[cur] == SubByteComma || src[cur] == SubByteDot) {
+        let msd = sub_parse_digits(src, cur + 1, e)
+        if !msd.ok || msd.val > 999 {
+            return SubDigits.{ ok: false }
+        }
+        ms = msd.val
+        cur = msd.next
+    }
+    let t: i64 = (((hd.val * 60 + md.val) * 60 + sd.val) * 1000 + ms) as i64
+    if t > SubMaxTimeMs {
+        return SubDigits.{ ok: false }
+    }
+    // Encode sign in val via count (count=1 => negative).
+    return SubDigits.{ val: t as u64, count: if neg {
+        1
+    } else {
+        0
+    }, next: cur, ok: true }
+}
+
+func sub_parse_srt_times(src: []u8, start: usize, end: usize) -> SubTimes {
+    var e = sub_trim_cr(src, start, end)
+    if e > src.len {
+        e = src.len
+    }
+    var at = start
+    while at < e && sub_is_blank(src[at]) {
+        at += 1
+    }
+    if at >= e || (!sub_is_digit(src[at]) && src[at] != SubByteMinus) || e - at < 12 {
+        return SubTimes.{ ok: false }
+    }
+    let a = sub_parse_srt_stamp(src, at, e)
+    if !a.ok {
+        return SubTimes.{ ok: false }
+    }
+    at = a.next
+    while at < e && sub_is_blank(src[at]) {
+        at += 1
+    }
+    if at + 2 > e || src[at] != SubByteMinus {
+        return SubTimes.{ ok: false }
+    }
+    if at + 3 <= e && src[at + 1] == SubByteMinus && src[at + 2] == SubByteGt {
+        at += 3
+    } else if src[at + 1] == SubByteGt {
+        at += 2
+    } else {
+        return SubTimes.{ ok: false }
+    }
+    while at < e && sub_is_blank(src[at]) {
+        at += 1
+    }
+    let b = sub_parse_srt_stamp(src, at, e)
+    if !b.ok {
+        return SubTimes.{ ok: false }
+    }
+    let set = sub_trim_blank_span(src, b.next, e)
+    let from_ms: i64 = if a.count == 1 {
+        0 - (a.val as i64)
+    } else {
+        a.val as i64
+    }
+    let to_ms: i64 = if b.count == 1 {
+        0 - (b.val as i64)
+    } else {
+        b.val as i64
+    }
+    return SubTimes.{ from_ms: from_ms, to_ms: to_ms, settings: set, ok: true }
+}
+
+func ParseSrt(src: []u8, mut cues: []mut SubCue) -> SubScript ! MediaErr {
+    var script = SubScript.{ format: SubFormat.Srt }
+    var at = sub_skip_bom(src)
+    var cur_times: SubTimes
+    var cur_line_end = at
+    while at < src.len {
+        let e = sub_line_end(src, at)
+        let t = sub_parse_srt_times(src, at, e)
+        if t.ok {
+            cur_times = t
+            cur_line_end = e
+            break
+        }
+        at = if e < src.len {
+            e + 1
+        } else {
+            src.len
+        }
+    }
+    while cur_times.ok {
+        let first = if cur_line_end < src.len {
+            cur_line_end + 1
+        } else {
+            src.len
+        }
+        var last = first
+        var num_line = first
+        var have_line = false
+        var x = first
+        var next_times: SubTimes
+        var next_line_end = src.len
+        while x < src.len {
+            let e = sub_line_end(src, x)
+            let nt = sub_parse_srt_times(src, x, e)
+            if nt.ok {
+                next_times = nt
+                next_line_end = e
+                break
+            }
+            num_line = x
+            have_line = true
+            x = if e < src.len {
+                e + 1
+            } else {
+                src.len
+            }
+            last = x
+        }
+        if next_times.ok && have_line {
+            let ne = sub_line_end(src, num_line)
+            if sub_is_number_line(src, num_line, ne) {
+                last = num_line
+            }
+        }
+        guard script.count < cues.len else {
+            script.truncated = true
+            break
+        }
+        let body = sub_trim_lines_span(src, first, last)
+        let idx = script.count
+        cues[idx] = SubCue.{ start_ms: cur_times.from_ms, end_ms: cur_times.to_ms, text: body, settings: cur_times.settings }
+        script.count = idx + 1
+        cur_times = next_times
+        cur_line_end = next_line_end
+    }
+    guard script.count > 0 else {
+        if script.truncated {
+            fail MediaErr.BufferTooSmall
+        }
+        fail MediaErr.InvalidInput
+    }
+    return script
+}
+
+func sub_put_text_from_ass(mut out: []mut u8, pos: usize, s: []u8) -> usize ! MediaErr {
+    var p = pos
+    var i: usize
+    while i < s.len {
+        if s[i] == SubByteBackslash && i + 1 < s.len {
+            let nxt = s[i + 1]
+            if nxt == SubByteUpperN || nxt == 110 {
+                p = sub_put_byte(out, p, SubByteLF)?
+                i += 2
+                continue
+            }
+            if nxt == 104 {
+                p = sub_put_byte(out, p, SubByteSpace)?
+                i += 2
+                continue
+            }
+        }
+        p = sub_put_byte(out, p, s[i])?
+        i += 1
+    }
+    return p
+}
+
+func sub_write_srt_impl(src: []u8, cues: []SubCue, unescape_ass: bool, mut out: []mut u8) -> usize ! MediaErr {
+    var p: usize
+    var seq: u64
+    for i in 0..cues.len {
+        let c = cues[i]
+        if c.silent {
+            continue
+        }
+        seq += 1
+        p = sub_put_u64(out, p, seq)?
+        p = sub_put_byte(out, p, SubByteLF)?
+        p = sub_put_hms_ms(out, p, c.start_ms, SubByteComma)?
+        p = sub_put_bytes(out, p, b" --> ")?
+        p = sub_put_hms_ms(out, p, c.end_ms, SubByteComma)?
+        if SpanLen(c.settings) > 0 {
+            p = sub_put_bytes(out, p, b"  ")?
+            p = sub_put_bytes(out, p, SpanSlice(src, c.settings))?
+        }
+        p = sub_put_byte(out, p, SubByteLF)?
+        if unescape_ass {
+            p = sub_put_text_from_ass(out, p, SpanSlice(src, c.text))?
+        } else {
+            p = sub_put_bytes(out, p, SpanSlice(src, c.text))?
+        }
+        p = sub_put_bytes(out, p, b"\n\n")?
+    }
+    return p
+}
+
+func WriteSrt(src: []u8, cues: []SubCue, mut out: []mut u8) -> usize ! MediaErr {
+    return sub_write_srt_impl(src, cues, false, out)
+}
+
+// ── WebVTT Parser & Writer ───────────────────────────────────────────────────
+func IsWebVtt(src: []u8) -> bool {
+    let start = sub_skip_bom(src)
+    guard src.len - start >= 6 else {
+        return false
+    }
+    if src[start] != 87 || src[start + 1] != 69 || src[start + 2] != 66 || src[start + 3] != 86 || src[start + 4] != 84 || src[start + 5] != 84 {
+        return false
+    }
+    if src.len - start == 6 {
+        return true
+    }
+    let next = src[start + 6]
+    return next == SubByteSpace || next == SubByteTab || next == SubByteLF || next == SubByteCR
+}
+
+func sub_parse_vtt_stamp(src: []u8, pos: usize, end: usize) -> SubDigits {
+    var e = end
+    if e > src.len {
+        e = src.len
+    }
+    let a = sub_parse_digits(src, pos, e)
+    if !a.ok || a.next >= e || src[a.next] != SubByteColon {
+        return SubDigits.{ ok: false }
+    }
+    let m = sub_parse_digits(src, a.next + 1, e)
+    if !m.ok || m.count != 2 {
+        return SubDigits.{ ok: false }
+    }
+    var h: u64
+    var min = a.val
+    var sec = m.val
+    var cur = m.next
+    if a.count != 2 || a.val > 59 || (cur < e && src[cur] == SubByteColon) {
+        if cur >= e || src[cur] != SubByteColon {
+            return SubDigits.{ ok: false }
+        }
+        let s = sub_parse_digits(src, cur + 1, e)
+        if !s.ok || s.count != 2 {
+            return SubDigits.{ ok: false }
+        }
+        h = a.val
+        min = m.val
+        sec = s.val
+        cur = s.next
+    }
+    if cur >= e || src[cur] != SubByteDot {
+        return SubDigits.{ ok: false }
+    }
+    let ms = sub_parse_digits(src, cur + 1, e)
+    if !ms.ok || ms.count != 3 || min > 59 || sec > 59 || h > 100000 {
+        return SubDigits.{ ok: false }
+    }
+    let t: i64 = (((h * 60 + min) * 60 + sec) * 1000 + ms.val) as i64
+    if t > SubMaxTimeMs {
+        return SubDigits.{ ok: false }
+    }
+    return SubDigits.{ val: t as u64, next: ms.next, ok: true }
+}
+
+func sub_parse_vtt_times(src: []u8, start: usize, end: usize) -> SubTimes {
+    var e = sub_trim_cr(src, start, end)
+    if e > src.len {
+        e = src.len
+    }
+    var at = start
+    while at < e && sub_is_blank(src[at]) {
+        at += 1
+    }
+    let a = sub_parse_vtt_stamp(src, at, e)
+    if !a.ok {
+        return SubTimes.{ ok: false }
+    }
+    at = a.next
+    while at < e && sub_is_blank(src[at]) {
+        at += 1
+    }
+    if e - at < 3 || src[at] != SubByteMinus || src[at + 1] != SubByteMinus || src[at + 2] != SubByteGt {
+        return SubTimes.{ ok: false }
+    }
+    at += 3
+    while at < e && sub_is_blank(src[at]) {
+        at += 1
+    }
+    let b = sub_parse_vtt_stamp(src, at, e)
+    if !b.ok {
+        return SubTimes.{ ok: false }
+    }
+    let set = sub_trim_blank_span(src, b.next, e)
+    return SubTimes.{ from_ms: a.val as i64, to_ms: b.val as i64, settings: set, ok: true }
+}
+
+func ParseVtt(src: []u8, mut cues: []mut SubCue) -> SubScript ! MediaErr {
+    guard IsWebVtt(src) else {
+        fail MediaErr.InvalidInput
+    }
+    let bom_end = sub_skip_bom(src)
+    let hdr_end = sub_line_end(src, bom_end)
+    var at = if hdr_end < src.len {
+        hdr_end + 1
+    } else {
+        src.len
+    }
+    // Skip optional header lines up to first blank line (or cue timing line).
+    while at < src.len {
+        let e = sub_line_end(src, at)
+        let te = sub_trim_cr(src, at, e)
+        if te == at {
+            at = if e < src.len {
+                e + 1
+            } else {
+                src.len
+            }
+            break
+        }
+        if sub_has_arrow(src, at, te) {
+            break
+        }
+        at = if e < src.len {
+            e + 1
+        } else {
+            src.len
+        }
+    }
+    var script = SubScript.{ format: SubFormat.Vtt, head: MediaSpan.{ start: bom_end, end: sub_trim_cr(src, bom_end, hdr_end) } }
+    while at < src.len {
+        var e = sub_line_end(src, at)
+        var te = sub_trim_cr(src, at, e)
+        if te == at {
+            at = if e < src.len {
+                e + 1
+            } else {
+                src.len
+            }
+            continue
+        }
+        var cue_id: MediaSpan
+        var time_start = at
+        var time_end = te
+        if !sub_has_arrow(src, at, te) && e + 1 < src.len {
+            let s2 = e + 1
+            let e2 = sub_line_end(src, s2)
+            let te2 = sub_trim_cr(src, s2, e2)
+            if sub_has_arrow(src, s2, te2) {
+                cue_id = sub_trim_blank_span(src, at, te)
+                time_start = s2
+                time_end = te2
+                e = e2
+            }
+        }
+        let arrow = sub_has_arrow(src, time_start, time_end)
+        let times = if arrow {
+            sub_parse_vtt_times(src, time_start, time_end)
+        } else {
+            SubTimes.{ ok: false }
+        }
+        var x = if e < src.len {
+            e + 1
+        } else {
+            src.len
+        }
+        let body_start = x
+        var body_end = x
+        while x < src.len {
+            let le = sub_line_end(src, x)
+            let lte = sub_trim_cr(src, x, le)
+            if lte == x {
+                x = if le < src.len {
+                    le + 1
+                } else {
+                    src.len
+                }
+                break
+            }
+            if sub_has_arrow(src, x, lte) {
+                break
+            }
+            body_end = lte
+            x = if le < src.len {
+                le + 1
+            } else {
+                src.len
+            }
+        }
+        if arrow && times.ok {
+            guard script.count < cues.len else {
+                script.truncated = true
+                break
+            }
+            let idx = script.count
+            cues[idx] = SubCue.{ start_ms: times.from_ms, end_ms: times.to_ms, text: MediaSpan.{ start: body_start, end: body_end }, id: cue_id, settings: times.settings }
+            script.count = idx + 1
+        }
+        at = x
+    }
+    return script
+}
+
+func sub_write_vtt_impl(src: []u8, cues: []SubCue, unescape_ass: bool, mut out: []mut u8) -> usize ! MediaErr {
+    var p = sub_put_bytes(out, 0, b"WEBVTT\n")?
+    for i in 0..cues.len {
+        let c = cues[i]
+        if c.silent {
+            continue
+        }
+        p = sub_put_byte(out, p, SubByteLF)?
+        if SpanLen(c.id) > 0 {
+            p = sub_put_bytes(out, p, SpanSlice(src, c.id))?
+            p = sub_put_byte(out, p, SubByteLF)?
+        }
+        p = sub_put_hms_ms(out, p, c.start_ms, SubByteDot)?
+        p = sub_put_bytes(out, p, b" --> ")?
+        p = sub_put_hms_ms(out, p, c.end_ms, SubByteDot)?
+        if SpanLen(c.settings) > 0 {
+            p = sub_put_byte(out, p, SubByteSpace)?
+            p = sub_put_bytes(out, p, SpanSlice(src, c.settings))?
+        }
+        p = sub_put_byte(out, p, SubByteLF)?
+        if SpanLen(c.text) > 0 {
+            if unescape_ass {
+                p = sub_put_text_from_ass(out, p, SpanSlice(src, c.text))?
+            } else {
+                p = sub_put_bytes(out, p, SpanSlice(src, c.text))?
+            }
+            p = sub_put_byte(out, p, SubByteLF)?
+        }
+    }
+    return p
+}
+
+func WriteVtt(src: []u8, cues: []SubCue, mut out: []mut u8) -> usize ! MediaErr {
+    return sub_write_vtt_impl(src, cues, false, out)
+}
+
+// ── ASS / SSA Parser & Writer ────────────────────────────────────────────────
+const (
+    AssFieldIgnore: u8 = 255
+    AssFieldStart: u8 = 7
+    AssFieldEnd: u8 = 8
+    AssFieldText: u8 = 9
+)
+
+struct AssFormat {
+    fields: [32]u8,
+    count: usize,
+}
+
+func sub_read_ass_format(src: []u8, start: usize, end: usize) -> AssFormat {
+    var fmt: AssFormat
+    var at = start
+    while at <= end && fmt.count < SubMaxAssFields {
+        let comma = sub_find_byte(src, at, end, SubByteComma)
+        let w = sub_trim_blank_span(src, at, comma)
+        var code: u8 = AssFieldIgnore
+        if sub_eq_ci(src, w.start, w.end, b"start") {
+            code = AssFieldStart
+        } else if sub_eq_ci(src, w.start, w.end, b"end") {
+            code = AssFieldEnd
+        } else if sub_eq_ci(src, w.start, w.end, b"text") {
+            code = AssFieldText
+        }
+        let idx = fmt.count
+        fmt.fields[idx] = code
+        fmt.count = idx + 1
+        if comma >= end {
+            break
+        }
+        at = comma + 1
+    }
+    return fmt
+}
+
+func sub_default_ass_format() -> AssFormat {
+    var fmt: AssFormat
+    fmt.fields[0] = AssFieldIgnore // Layer
+    fmt.fields[1] = AssFieldStart // Start
+    fmt.fields[2] = AssFieldEnd // End
+    fmt.fields[3] = AssFieldIgnore // Style
+    fmt.fields[4] = AssFieldIgnore // Name
+    fmt.fields[5] = AssFieldIgnore // MarginL
+    fmt.fields[6] = AssFieldIgnore // MarginR
+    fmt.fields[7] = AssFieldIgnore // MarginV
+    fmt.fields[8] = AssFieldIgnore // Effect
+    fmt.fields[9] = AssFieldText // Text
+    fmt.count = 10
+    return fmt
+}
+
+func sub_parse_ass_stamp(src: []u8, start: usize, end: usize) -> SubDigits {
+    let sp = sub_trim_blank_span(src, start, end)
+    var at = sp.start
+    var neg = false
+    if at < sp.end && src[at] == SubByteMinus {
+        neg = true
+        at += 1
+    }
+    let hd = sub_parse_digits(src, at, sp.end)
+    if !hd.ok || hd.next >= sp.end || src[hd.next] != SubByteColon {
+        return SubDigits.{ ok: false }
+    }
+    let md = sub_parse_digits(src, hd.next + 1, sp.end)
+    if !md.ok || md.next >= sp.end || src[md.next] != SubByteColon {
+        return SubDigits.{ ok: false }
+    }
+    let sd = sub_parse_digits(src, md.next + 1, sp.end)
+    if !sd.ok {
+        return SubDigits.{ ok: false }
+    }
+    var cs: u64
+    var cur = sd.next
+    if cur < sp.end && (src[cur] == SubByteDot || src[cur] == SubByteColon || src[cur] == SubByteComma) {
+        let cd = sub_parse_digits(src, cur + 1, sp.end)
+        if !cd.ok {
+            return SubDigits.{ ok: false }
+        }
+        cs = cd.val
+        cur = cd.next
+    }
+    if cur != sp.end || hd.val > 100000 || md.val > 59 || sd.val > 59 || cs > 99 {
+        return SubDigits.{ ok: false }
+    }
+    let t: i64 = (((hd.val * 60 + md.val) * 60 + sd.val) * 100 + cs) as i64 * 10
+    if t > SubMaxTimeMs {
+        return SubDigits.{ ok: false }
+    }
+    return SubDigits.{ val: t as u64, count: if neg {
+        1
+    } else {
+        0
+    }, next: sp.end, ok: true }
+}
+
+func IsAss(src: []u8) -> bool {
+    var at = sub_skip_bom(src)
+    var lines: usize
+    while at < src.len && lines < 1000 {
+        lines += 1
+        let e = sub_line_end(src, at)
+        let sp = sub_trim_blank_span(src, at, e)
+        if sp.end > sp.start && src[sp.start] != SubByteSemi && src[sp.start] != SubByteBang {
+            return sub_eq_ci(src, sp.start, sp.end, b"[script info]") || sub_eq_ci(src, sp.start, sp.end, b"[v4+ styles]") || sub_eq_ci(src, sp.start, sp.end, b"[v4 styles]") || sub_eq_ci(src, sp.start, sp.end, b"[events]")
+        }
+        at = if e < src.len {
+            e + 1
+        } else {
+            src.len
+        }
+    }
+    return false
+}
+
+func ParseAss(src: []u8, mut cues: []mut SubCue) -> SubScript ! MediaErr {
+    var script = SubScript.{ format: SubFormat.Ass }
+    var fmt = sub_default_ass_format()
+    var part: u8 // 0=header, 1=events, 2=tail
+    var at = sub_skip_bom(src)
+    while at < src.len {
+        let e = sub_line_end(src, at)
+        let te = sub_trim_cr(src, at, e)
+        let sp = sub_trim_blank_span(src, at, te)
+        at = if e < src.len {
+            e + 1
+        } else {
+            src.len
+        }
+        if sp.end - sp.start >= 2 && src[sp.start] == SubByteLBracket && src[sp.end - 1] == SubByteRBracket {
+            if sub_eq_ci(src, sp.start, sp.end, b"[events]") {
+                part = 1
+                continue
+            } else if sub_eq_ci(src, sp.start, sp.end, b"[v4 styles]") {
+                script.format = SubFormat.Ssa
+                part = 0
+            } else if sub_eq_ci(src, sp.start, sp.end, b"[fonts]") || sub_eq_ci(src, sp.start, sp.end, b"[graphics]") || script.count > 0 {
+                part = 2
+            } else {
+                part = 0
+            }
+        }
+        if part == 0 {
+            script.head = MediaSpan.{ start: 0, end: te }
+            continue
+        }
+        if part != 1 {
+            continue
+        }
+        let colon = sub_find_byte(src, sp.start, sp.end, SubByteColon)
+        if colon >= sp.end {
+            continue
+        }
+        if sub_eq_ci(src, sp.start, colon, b"format") {
+            fmt = sub_read_ass_format(src, colon + 1, sp.end)
+            continue
+        }
+        let is_comment = sub_eq_ci(src, sp.start, colon, b"comment")
+        let is_dialogue = sub_eq_ci(src, sp.start, colon, b"dialogue")
+        if !is_comment && !is_dialogue {
+            continue
+        }
+        var fa = colon + 1
+        while fa < sp.end && sub_is_blank(src[fa]) {
+            fa += 1
+        }
+        var from_ms: i64
+        var to_ms: i64
+        var got_from = false
+        var got_to = false
+        var text_span: MediaSpan
+        for i in 0..fmt.count {
+            if fa > sp.end {
+                break
+            }
+            let last = i + 1 == fmt.count
+            let fe = if last {
+                sp.end
+            } else {
+                sub_find_byte(src, fa, sp.end, SubByteComma)
+            }
+            let code = fmt.fields[i]
+            if code == AssFieldText {
+                text_span = MediaSpan.{ start: fa, end: fe }
+            } else if code == AssFieldStart {
+                let d = sub_parse_ass_stamp(src, fa, fe)
+                if d.ok {
+                    from_ms = if d.count == 1 {
+                        0 - (d.val as i64)
+                    } else {
+                        d.val as i64
+                    }
+                    got_from = true
+                }
+            } else if code == AssFieldEnd {
+                let d = sub_parse_ass_stamp(src, fa, fe)
+                if d.ok {
+                    to_ms = if d.count == 1 {
+                        0 - (d.val as i64)
+                    } else {
+                        d.val as i64
+                    }
+                    got_to = true
+                }
+            }
+            if last || fe >= sp.end {
+                break
+            }
+            fa = fe + 1
+        }
+        if got_from && got_to {
+            guard script.count < cues.len else {
+                script.truncated = true
+                break
+            }
+            let idx = script.count
+            cues[idx] = SubCue.{ start_ms: from_ms, end_ms: to_ms, text: text_span, silent: is_comment }
+            script.count = idx + 1
+        }
+    }
+    return script
+}
+
+func WriteAss(src: []u8, cues: []SubCue, format: SubFormat, mut out: []mut u8) -> usize ! MediaErr {
+    var p: usize
+    if format == SubFormat.Ssa {
+        let ssa_hdr = b"[Script Info]\nScriptType: v4.00\nPlayResX: 384\nPlayResY: 288\n\n[V4 Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding\nStyle: Default,Arial,16,16777215,16777215,0,0,0,0,1,1,0,2,10,10,10,0,1\n\n[Events]\nFormat: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        p = sub_put_bytes(out, 0, ssa_hdr)?
+    } else {
+        let ass_hdr = b"[Script Info]\nScriptType: v4.00+\nPlayResX: 384\nPlayResY: 288\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,16,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        p = sub_put_bytes(out, 0, ass_hdr)?
+    }
+    for i in 0..cues.len {
+        let c = cues[i]
+        if format == SubFormat.Ssa {
+            if c.silent {
+                p = sub_put_bytes(out, p, b"Comment: Marked=0,")?
+            } else {
+                p = sub_put_bytes(out, p, b"Dialogue: Marked=0,")?
+            }
+        } else {
+            if c.silent {
+                p = sub_put_bytes(out, p, b"Comment: 0,")?
+            } else {
+                p = sub_put_bytes(out, p, b"Dialogue: 0,")?
+            }
+        }
+        p = sub_put_ass_stamp(out, p, c.start_ms)?
+        p = sub_put_byte(out, p, SubByteComma)?
+        p = sub_put_ass_stamp(out, p, c.end_ms)?
+        p = sub_put_bytes(out, p, b",Default,,0,0,0,,")?
+        let txt = SpanSlice(src, c.text)
+        for j in 0..txt.len {
+            let b = txt[j]
+            if b == SubByteCR {
+                continue
+            } else if b == SubByteLF {
+                p = sub_put_byte(out, p, SubByteBackslash)?
+                p = sub_put_byte(out, p, SubByteUpperN)?
+            } else {
+                p = sub_put_byte(out, p, b)?
+            }
+        }
+        p = sub_put_byte(out, p, SubByteLF)?
+    }
+    return p
+}
+
+// ── Cue Timeline Operations ──────────────────────────────────────────────────
+// Stable insertion sort by start_ms.
+func SortCues(mut cues: []mut SubCue) {
+    if cues.len <= 1 {
+        return
+    }
+    for i in 1..cues.len {
+        let key = cues[i]
+        var j = i
+        while j > 0 && cues[j - 1].start_ms > key.start_ms {
+            cues[j] = cues[j - 1]
+            j -= 1
+        }
+        cues[j] = key
+    }
+}
+
+// Shift all cues by offset_ms, clamping negative starts to 0 and dropping cues
+// that end before 0. Returns the new cue count.
+func ShiftCues(mut cues: []mut SubCue, offset_ms: i64) -> usize ! MediaErr {
+    guard offset_ms >= 0 - SubMaxTimeMs && offset_ms <= SubMaxTimeMs else {
+        fail MediaErr.Overflow
+    }
+    var write_idx: usize
+    for i in 0..cues.len {
+        let c = cues[i]
+        guard c.start_ms >= 0 - SubMaxTimeMs && c.start_ms <= SubMaxTimeMs && c.end_ms >= 0 - SubMaxTimeMs && c.end_ms <= SubMaxTimeMs else {
+            fail MediaErr.Overflow
+        }
+        var s = c.start_ms + offset_ms
+        let e = c.end_ms + offset_ms
+        guard s >= 0 - SubMaxTimeMs && s <= SubMaxTimeMs && e >= 0 - SubMaxTimeMs && e <= SubMaxTimeMs else {
+            fail MediaErr.Overflow
+        }
+        if e < 0 || (e == 0 && s < 0) {
+            continue
+        }
+        if s < 0 {
+            s = 0
+        }
+        cues[write_idx] = SubCue.{ start_ms: s, end_ms: e, text: c.text, id: c.id, settings: c.settings, silent: c.silent }
+        write_idx += 1
+    }
+    return write_idx
+}
+
+// Parse subtitles in `from` format and serialize into `to` format.
+func ConvertSubs(src: []u8, from: SubFormat, to: SubFormat, mut cues: []mut SubCue, mut out: []mut u8) -> usize ! MediaErr {
+    let script = match from {
+        SubFormat.Srt => ParseSrt(src, cues)?,
+        SubFormat.Vtt => ParseVtt(src, cues)?,
+        SubFormat.Ass => ParseAss(src, cues)?,
+        SubFormat.Ssa => ParseAss(src, cues)?,
+    }
+    guard !script.truncated else {
+        fail MediaErr.BufferTooSmall
+    }
+    let slice = cues[0..script.count]
+    let from_ass = from == SubFormat.Ass || from == SubFormat.Ssa
+    return match to {
+        SubFormat.Srt => sub_write_srt_impl(src, slice, from_ass, out)?,
+        SubFormat.Vtt => sub_write_vtt_impl(src, slice, from_ass, out)?,
+        SubFormat.Ass => WriteAss(src, slice, SubFormat.Ass, out)?,
+        SubFormat.Ssa => WriteAss(src, slice, SubFormat.Ssa, out)?,
+    }
+}

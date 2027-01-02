@@ -8,6 +8,16 @@ following third-party projects and specifications.
 `stdlib/image/{scale,gif,jpeg,webp}.kd` are pure-Kuda, zero-allocation ports
 adapted from `https://github.com/alecharmon/smear` (`libs/{scale,gif,jpeg,webp}`).
 
+## `std.media` — `alecharmon/smear` (MIT License)
+
+`stdlib/media/{mp4,subs,hls,h264enc}.kd` are pure-Kuda, zero-allocation ports
+adapted from `https://github.com/alecharmon/smear`:
+
+- `libs/mp4`: ISOBMFF/MP4 box parsing, fast-start muxing, and fragmented MP4 init/segment layout
+- `libs/subs`: SRT, WebVTT, and ASS/SSA subtitle parsing, formatting, and timestamp handling
+- `libs/hls`: RFC 8216 HLS `.m3u8` master/media playlist parsing and writing
+- `libs/h264enc`: H.264 CAVLC entropy coding, quantization, and scaling tables
+
 ```text
 MIT License
 
@@ -59,14 +69,10 @@ o  Neither the name of Google nor the names of its contributors may
 
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
 "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
-A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT
-HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
-INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
-OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
-AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY
-WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```

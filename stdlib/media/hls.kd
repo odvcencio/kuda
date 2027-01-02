@@ -1,0 +1,762 @@
+// std.media — zero-alloc RFC 8216 HLS (.m3u8) master & media playlist parser
+// and writer (ported from smear/libs/hls, MIT).
+pkg std.media
+
+const (
+    HlsByteTab: u8 = 9
+    HlsByteLF: u8 = 10
+    HlsByteCR: u8 = 13
+    HlsByteSpace: u8 = 32
+    HlsByteQuote: u8 = 34
+    HlsByteHash: u8 = 35
+    HlsByteComma: u8 = 44
+    HlsByteDot: u8 = 46
+    HlsByteSlash: u8 = 47
+    HlsByteZero: u8 = 48
+    HlsByteNine: u8 = 57
+    HlsByteColon: u8 = 58
+    HlsByteEq: u8 = 61
+    HlsByteAt: u8 = 64
+    HlsByteBackslash: u8 = 92
+    HlsByteLowerX: u8 = 120
+    HlsByteUpperX: u8 = 88
+    HlsMaxSegments: usize = 100000
+    HlsMaxVariants: usize = 64
+)
+
+@derive(Eq, Debug)
+enum HlsKind : u8 {
+    Media,
+    Master,
+}
+
+@derive(Eq, Debug)
+struct HlsSegment {
+    uri: MediaSpan,
+    duration_us: u64,
+    byte_range_len: u64,
+    byte_range_off: u64,
+    has_byte_range: bool,
+    has_byte_range_off: bool,
+    discontinuity: bool,
+    gap: bool,
+    has_map: bool,
+}
+
+@derive(Eq, Debug)
+struct HlsVariant {
+    uri: MediaSpan,
+    bandwidth: u64,
+    width: u32,
+    height: u32,
+    codecs: MediaSpan,
+}
+
+@derive(Eq, Debug)
+struct HlsPlaylist {
+    kind: HlsKind,
+    version: u32,
+    target_duration: u64,
+    media_sequence: u64,
+    vod: bool,
+    end_list: bool,
+    independent: bool,
+    has_map: bool,
+    map_uri: MediaSpan,
+    segment_count: usize,
+    variant_count: usize,
+}
+
+struct HlsMasterEntry {
+    uri: []u8,
+    bandwidth: u64,
+    width: u32,
+    height: u32,
+    codecs: []u8,
+}
+
+struct HlsMediaConfig {
+    target_duration: u64,
+    media_sequence: u64,
+    vod: bool,
+    end_list: bool,
+    independent: bool,
+    map_uri: []u8,
+}
+
+struct HlsMediaEntry {
+    uri: []u8,
+    duration_us: u64,
+    discontinuity: bool,
+    has_byte_range: bool,
+    byte_range_len: u64,
+    byte_range_off: u64,
+}
+
+// ── Byte & ASCII helpers ─────────────────────────────────────────────────────
+func hls_starts_with(src: []u8, start: usize, end: usize, prefix: []u8) -> bool {
+    guard end >= start && end <= src.len && end - start >= prefix.len else {
+        return false
+    }
+    for i in 0..prefix.len {
+        if src[start + i] != prefix[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func hls_eq(src: []u8, start: usize, end: usize, target: []u8) -> bool {
+    guard end >= start && end <= src.len && end - start == target.len else {
+        return false
+    }
+    for i in 0..target.len {
+        if src[start + i] != target[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func hls_trim(src: []u8, start: usize, end: usize) -> MediaSpan {
+    var s = start
+    var e = end
+    if e > src.len {
+        e = src.len
+    }
+    while s < e && (src[s] == HlsByteSpace || src[s] == HlsByteTab || src[s] == HlsByteCR) {
+        s += 1
+    }
+    while e > s && (src[e - 1] == HlsByteSpace || src[e - 1] == HlsByteTab || src[e - 1] == HlsByteCR) {
+        e -= 1
+    }
+    return MediaSpan.{ start: s, end: e }
+}
+
+func hls_parse_u64(src: []u8, start: usize, end: usize) -> u64 ! MediaErr {
+    let sp = hls_trim(src, start, end)
+    guard sp.end > sp.start else {
+        fail MediaErr.InvalidInput
+    }
+    var val: u64
+    for i in sp.start..sp.end {
+        let c = src[i]
+        guard c >= HlsByteZero && c <= HlsByteNine else {
+            fail MediaErr.InvalidInput
+        }
+        let d = (c - HlsByteZero) as u64
+        guard val <= (0xFFFFFFFFFFFFFFFFu64 - d) / 10 else {
+            fail MediaErr.Overflow
+        }
+        val = val * 10 + d
+    }
+    return val
+}
+
+func hls_parse_duration_us(src: []u8, start: usize, end: usize) -> u64 ! MediaErr {
+    var stop = end
+    if stop > src.len {
+        stop = src.len
+    }
+    for i in start..stop {
+        if src[i] == HlsByteComma {
+            stop = i
+            break
+        }
+    }
+    let sp = hls_trim(src, start, stop)
+    guard sp.end > sp.start else {
+        fail MediaErr.InvalidInput
+    }
+    var sec: u64
+    var i = sp.start
+    var saw_int = false
+    while i < sp.end && src[i] >= HlsByteZero && src[i] <= HlsByteNine {
+        let d = (src[i] - HlsByteZero) as u64
+        guard sec <= (0xFFFFFFFFFFFFFFFFu64 / 1000000 - d) / 10 else {
+            fail MediaErr.Overflow
+        }
+        sec = sec * 10 + d
+        saw_int = true
+        i += 1
+    }
+    guard saw_int else {
+        fail MediaErr.InvalidInput
+    }
+    var frac: u64
+    var scale: u64 = 100000
+    if i < sp.end && src[i] == HlsByteDot {
+        i += 1
+        var saw_frac = false
+        while i < sp.end && src[i] >= HlsByteZero && src[i] <= HlsByteNine {
+            saw_frac = true
+            if scale > 0 {
+                frac += ((src[i] - HlsByteZero) as u64) * scale
+                scale /= 10
+            }
+            i += 1
+        }
+        guard saw_frac else {
+            fail MediaErr.InvalidInput
+        }
+    }
+    // Reject trailing non-numeric junk before the comma.
+    guard i == sp.end else {
+        fail MediaErr.InvalidInput
+    }
+    let sec_us = sec * 1000000
+    guard sec_us <= 0xFFFFFFFFFFFFFFFFu64 - frac else {
+        fail MediaErr.Overflow
+    }
+    return sec_us + frac
+}
+
+// Find an attribute value (without surrounding quotes) inside an HLS attribute list.
+func hls_find_attr(src: []u8, start: usize, end: usize, key: []u8) -> MediaSpan {
+    var stop = end
+    if stop > src.len {
+        stop = src.len
+    }
+    var at = start
+    while at < stop {
+        while at < stop && (src[at] == HlsByteSpace || src[at] == HlsByteTab || src[at] == HlsByteComma) {
+            at += 1
+        }
+        var eq = at
+        while eq < stop && src[eq] != HlsByteEq && src[eq] != HlsByteComma {
+            eq += 1
+        }
+        if eq >= stop || src[eq] != HlsByteEq {
+            at = eq + 1
+            continue
+        }
+        let ksp = hls_trim(src, at, eq)
+        var vstart = eq + 1
+        var vend = vstart
+        var quoted = false
+        if vstart < stop && src[vstart] == HlsByteQuote {
+            quoted = true
+            vstart += 1
+            vend = vstart
+            while vend < stop && src[vend] != HlsByteQuote {
+                vend += 1
+            }
+        } else {
+            while vend < stop && src[vend] != HlsByteComma {
+                vend += 1
+            }
+        }
+        if hls_eq(src, ksp.start, ksp.end, key) {
+            return MediaSpan.{ start: vstart, end: vend }
+        }
+        at = if quoted && vend < stop {
+            vend + 1
+        } else {
+            vend
+        }
+        while at < stop && src[at] != HlsByteComma {
+            at += 1
+        }
+        if at < stop {
+            at += 1
+        }
+    }
+    return MediaSpan.{ start: 0, end: 0 }
+}
+
+func hls_hex_val(c: u8) -> u8 {
+    if c >= HlsByteZero && c <= HlsByteNine {
+        return c - HlsByteZero
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55
+    }
+    return 16
+}
+
+// Validate a local relative playlist URI (rejects absolute paths, schemes, NUL, backslash, "..",
+// and percent-encoded separators/traversal bytes).
+func hls_validate_local_uri(src: []u8, span: MediaSpan) -> void ! MediaErr {
+    guard span.start < span.end && span.end <= src.len else {
+        fail MediaErr.InvalidInput
+    }
+    let s = src[span.start..span.end]
+    if s[0] == HlsByteSlash {
+        fail MediaErr.InvalidInput
+    }
+    if s.len >= 2 && s[0] == HlsByteSlash && s[1] == HlsByteSlash {
+        fail MediaErr.InvalidInput
+    }
+    var slash = s.len
+    var i: usize
+    while i < s.len {
+        let b = s[i]
+        if b == 0 || b == HlsByteBackslash {
+            fail MediaErr.InvalidInput
+        }
+        if b == 37 && i + 2 < s.len {
+            let hi = hls_hex_val(s[i + 1])
+            let lo = hls_hex_val(s[i + 2])
+            if hi < 16 && lo < 16 {
+                let dec: u8 = (hi << 4) | lo
+                if dec == 0 || dec == HlsByteSlash || dec == HlsByteBackslash || dec == HlsByteDot || dec == HlsByteColon {
+                    fail MediaErr.InvalidInput
+                }
+            }
+        }
+        if b == HlsByteSlash && slash == s.len {
+            slash = i
+        }
+        i += 1
+    }
+    // Reject URI scheme before first slash (e.g., "http://...").
+    for j in 0..slash {
+        if s[j] == HlsByteColon {
+            fail MediaErr.InvalidInput
+        }
+    }
+    // Reject ".." path components.
+    var part_start: usize
+    for j in 0..s.len + 1 {
+        if j == s.len || s[j] == HlsByteSlash {
+            if j - part_start == 2 && s[part_start] == HlsByteDot && s[part_start + 1] == HlsByteDot {
+                fail MediaErr.InvalidInput
+            }
+            part_start = j + 1
+        }
+    }
+}
+
+func hls_put_byte(mut out: []mut u8, pos: usize, b: u8) -> usize ! MediaErr {
+    guard pos < out.len else {
+        fail MediaErr.BufferTooSmall
+    }
+    out[pos] = b
+    return pos + 1
+}
+
+func hls_put_bytes(mut out: []mut u8, pos: usize, s: []u8) -> usize ! MediaErr {
+    guard pos <= out.len && out.len - pos >= s.len else {
+        fail MediaErr.BufferTooSmall
+    }
+    for i in 0..s.len {
+        out[pos + i] = s[i]
+    }
+    return pos + s.len
+}
+
+func hls_put_u64(mut out: []mut u8, pos: usize, v: u64) -> usize ! MediaErr {
+    var tmp: [20]u8
+    var n: usize
+    var x = v
+    if x == 0 {
+        return hls_put_byte(out, pos, HlsByteZero)
+    }
+    while x > 0 && n < 20 {
+        tmp[n] = HlsByteZero + ((x % 10) as u8)
+        n += 1
+        x /= 10
+    }
+    var p = pos
+    var i = n
+    while i > 0 {
+        i -= 1
+        p = hls_put_byte(out, p, tmp[i])?
+    }
+    return p
+}
+
+func hls_put_us6(mut out: []mut u8, pos: usize, us: u64) -> usize ! MediaErr {
+    var p = hls_put_u64(out, pos, us / 1000000)?
+    p = hls_put_byte(out, p, HlsByteDot)?
+    let rem = us % 1000000
+    var div: u64 = 100000
+    while div > 0 {
+        let d = (rem / div) % 10
+        p = hls_put_byte(out, p, HlsByteZero + (d as u8))?
+        div /= 10
+    }
+    return p
+}
+
+func hls_parse_resolution(src: []u8, span: MediaSpan, w: &mut u32, h: &mut u32) {
+    if span.end <= span.start || span.end > src.len {
+        return
+    }
+    var x_pos = span.end
+    for i in span.start..span.end {
+        if src[i] == HlsByteLowerX || src[i] == HlsByteUpperX {
+            x_pos = i
+            break
+        }
+    }
+    if x_pos >= span.end {
+        return
+    }
+    let wres = hls_parse_u64(src, span.start, x_pos)
+    let hres = hls_parse_u64(src, x_pos + 1, span.end)
+    if wres.err == 0 && hres.err == 0 && wres.val <= 0xFFFFFFFFu64 && hres.val <= 0xFFFFFFFFu64 {
+        *w = wres.val as u32
+        * h = hres.val as u32
+    }
+}
+
+// ── Public API ───────────────────────────────────────────────────────────────
+func hls_check_header_value(s: []u8) -> void ! MediaErr {
+    for i in 0..s.len {
+        let b = s[i]
+        guard b != 0 && b != HlsByteCR && b != HlsByteLF && b != HlsByteQuote else {
+            fail MediaErr.InvalidInput
+        }
+    }
+}
+
+func hls_check_uri(s: []u8) -> void ! MediaErr {
+    guard s.len > 0 else {
+        fail MediaErr.InvalidInput
+    }
+    hls_check_header_value(s)?
+    var all_ws = true
+    var first_non_ws: u8
+    for i in 0..s.len {
+        let b = s[i]
+        if b != HlsByteSpace && b != HlsByteTab {
+            if all_ws {
+                first_non_ws = b
+                all_ws = false
+            }
+        }
+    }
+    guard !all_ws && first_non_ws != HlsByteHash else {
+        fail MediaErr.InvalidInput
+    }
+}
+
+func WriteHlsMaster(variants: []HlsMasterEntry, mut out: []mut u8) -> usize ! MediaErr {
+    guard variants.len > 0 && variants.len <= HlsMaxVariants else {
+        fail MediaErr.InvalidInput
+    }
+    var p = hls_put_bytes(out, 0, b"#EXTM3U\n#EXT-X-VERSION:7\n")?
+    for i in 0..variants.len {
+        let v = variants[i]
+        guard v.uri.len > 0 && v.bandwidth > 0 else {
+            fail MediaErr.InvalidInput
+        }
+        hls_check_uri(v.uri)?
+        hls_check_header_value(v.codecs)?
+        p = hls_put_bytes(out, p, b"#EXT-X-STREAM-INF:BANDWIDTH=")?
+        p = hls_put_u64(out, p, v.bandwidth)?
+        if v.width > 0 && v.height > 0 {
+            p = hls_put_bytes(out, p, b",RESOLUTION=")?
+            p = hls_put_u64(out, p, v.width as u64)?
+            p = hls_put_byte(out, p, HlsByteLowerX)?
+            p = hls_put_u64(out, p, v.height as u64)?
+        }
+        if v.codecs.len > 0 {
+            p = hls_put_bytes(out, p, b",CODECS=\"")?
+            p = hls_put_bytes(out, p, v.codecs)?
+            p = hls_put_byte(out, p, HlsByteQuote)?
+        }
+        p = hls_put_byte(out, p, HlsByteLF)?
+        p = hls_put_bytes(out, p, v.uri)?
+        p = hls_put_byte(out, p, HlsByteLF)?
+    }
+    return p
+}
+
+func WriteHlsMedia(cfg: HlsMediaConfig, segments: []HlsMediaEntry, mut out: []mut u8) -> usize ! MediaErr {
+    guard segments.len > 0 && segments.len <= HlsMaxSegments else {
+        fail MediaErr.InvalidInput
+    }
+    var max_secs: u64 = 1
+    var any_byte_range = false
+    for i in 0..segments.len {
+        let seg = segments[i]
+        guard seg.uri.len > 0 else {
+            fail MediaErr.InvalidInput
+        }
+        hls_check_uri(seg.uri)?
+        if seg.has_byte_range {
+            any_byte_range = true
+        }
+        let secs = (seg.duration_us / 1000000) + (if (seg.duration_us % 1000000) >= 500000 {
+            1u64
+        } else {
+            0u64
+        }
+        )
+        if secs > max_secs {
+            max_secs = secs
+        }
+    }
+    var target = cfg.target_duration
+    if target == 0 {
+        target = max_secs
+    } else {
+        guard target >= max_secs else {
+            fail MediaErr.InvalidInput
+        }
+    }
+    let has_map = cfg.map_uri.len > 0
+    if has_map {
+        hls_check_uri(cfg.map_uri)?
+    }
+    var p = hls_put_bytes(out, 0, b"#EXTM3U\n#EXT-X-VERSION:")?
+    p = hls_put_bytes(out, p, if has_map {
+        b"7"
+    } else if any_byte_range {
+        b"4"
+    } else {
+        b"3"
+    })?
+    p = hls_put_bytes(out, p, b"\n#EXT-X-TARGETDURATION:")?
+    p = hls_put_u64(out, p, target)?
+    p = hls_put_bytes(out, p, b"\n#EXT-X-MEDIA-SEQUENCE:")?
+    p = hls_put_u64(out, p, cfg.media_sequence)?
+    p = hls_put_byte(out, p, HlsByteLF)?
+    if cfg.vod {
+        p = hls_put_bytes(out, p, b"#EXT-X-PLAYLIST-TYPE:VOD\n")?
+    }
+    if cfg.independent {
+        p = hls_put_bytes(out, p, b"#EXT-X-INDEPENDENT-SEGMENTS\n")?
+    }
+    if has_map {
+        p = hls_put_bytes(out, p, b"#EXT-X-MAP:URI=\"")?
+        p = hls_put_bytes(out, p, cfg.map_uri)?
+        p = hls_put_bytes(out, p, b"\"\n")?
+    }
+    for i in 0..segments.len {
+        let seg = segments[i]
+        guard seg.uri.len > 0 else {
+            fail MediaErr.InvalidInput
+        }
+        if seg.discontinuity {
+            p = hls_put_bytes(out, p, b"#EXT-X-DISCONTINUITY\n")?
+        }
+        if seg.has_byte_range {
+            p = hls_put_bytes(out, p, b"#EXT-X-BYTERANGE:")?
+            p = hls_put_u64(out, p, seg.byte_range_len)?
+            p = hls_put_byte(out, p, HlsByteAt)?
+            p = hls_put_u64(out, p, seg.byte_range_off)?
+            p = hls_put_byte(out, p, HlsByteLF)?
+        }
+        p = hls_put_bytes(out, p, b"#EXTINF:")?
+        p = hls_put_us6(out, p, seg.duration_us)?
+        p = hls_put_bytes(out, p, b",\n")?
+        p = hls_put_bytes(out, p, seg.uri)?
+        p = hls_put_byte(out, p, HlsByteLF)?
+    }
+    if cfg.end_list {
+        p = hls_put_bytes(out, p, b"#EXT-X-ENDLIST\n")?
+    }
+    return p
+}
+
+func ParseHlsPlaylist(src: []u8, mut segments: []mut HlsSegment, mut variants: []mut HlsVariant) -> HlsPlaylist ! MediaErr {
+    var pl = HlsPlaylist.{ kind: HlsKind.Media }
+    var at: usize
+    if src.len >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
+        at = 3
+    }
+    var line_num: usize
+    var have_extinf = false
+    var cur_dur_us: u64
+    var cur_discont = false
+    var cur_gap = false
+    var cur_has_br = false
+    var cur_has_br_off = false
+    var cur_br_len: u64
+    var cur_br_off: u64
+    var have_stream_inf = false
+    var cur_variant: HlsVariant
+    var last_seg_uri: MediaSpan
+    var seen_media_tag = false
+    var seen_master_tag = false
+    var have_target_dur = false
+    while at < src.len {
+        var end = at
+        while end < src.len && src[end] != HlsByteLF {
+            end += 1
+        }
+        let line = hls_trim(src, at, end)
+        at = if end < src.len {
+            end + 1
+        } else {
+            src.len
+        }
+        line_num += 1
+        if line_num == 1 {
+            guard hls_eq(src, line.start, line.end, b"#EXTM3U") else {
+                fail MediaErr.InvalidInput
+            }
+            continue
+        }
+        if line.end <= line.start {
+            continue
+        }
+        if src[line.start] != HlsByteHash {
+            if have_stream_inf {
+                guard pl.variant_count < variants.len && pl.variant_count < HlsMaxVariants else {
+                    fail MediaErr.BufferTooSmall
+                }
+                hls_validate_local_uri(src, line)?
+                cur_variant.uri = line
+                let vi = pl.variant_count
+                variants[vi] = cur_variant
+                pl.variant_count = vi + 1
+                have_stream_inf = false
+                cur_variant = HlsVariant.{  }
+                continue
+            }
+            guard have_extinf else {
+                fail MediaErr.InvalidInput
+            }
+            if cur_has_br && !cur_has_br_off {
+                guard last_seg_uri.end > last_seg_uri.start && hls_eq(src, line.start, line.end, src[last_seg_uri.start..last_seg_uri.end]) else {
+                    fail MediaErr.InvalidInput
+                }
+            }
+            guard pl.segment_count < segments.len && pl.segment_count < HlsMaxSegments else {
+                fail MediaErr.BufferTooSmall
+            }
+            hls_validate_local_uri(src, line)?
+            let si = pl.segment_count
+            segments[si] = HlsSegment.{ uri: line, duration_us: cur_dur_us, byte_range_len: cur_br_len, byte_range_off: cur_br_off, has_byte_range: cur_has_br, has_byte_range_off: cur_has_br_off, discontinuity: cur_discont, gap: cur_gap, has_map: pl.has_map }
+            pl.segment_count = si + 1
+            last_seg_uri = line
+            have_extinf = false
+            cur_discont = false
+            cur_gap = false
+            cur_has_br = false
+            cur_has_br_off = false
+            continue
+        }
+        if hls_starts_with(src, line.start, line.end, b"#EXT-X-VERSION:") {
+            let v = hls_parse_u64(src, line.start + 15, line.end)?
+            guard v <= 0xFFFFFFFFu64 else {
+                fail MediaErr.Overflow
+            }
+            pl.version = v as u32
+        } else if hls_starts_with(src, line.start, line.end, b"#EXT-X-TARGETDURATION:") {
+            seen_media_tag = true
+            have_target_dur = true
+            pl.target_duration = hls_parse_u64(src, line.start + 22, line.end)?
+        } else if hls_starts_with(src, line.start, line.end, b"#EXT-X-MEDIA-SEQUENCE:") {
+            seen_media_tag = true
+            pl.media_sequence = hls_parse_u64(src, line.start + 22, line.end)?
+        } else if hls_starts_with(src, line.start, line.end, b"#EXT-X-PLAYLIST-TYPE:") {
+            seen_media_tag = true
+            let pt = hls_trim(src, line.start + 21, line.end)
+            if hls_eq(src, pt.start, pt.end, b"VOD") {
+                pl.vod = true
+            } else if hls_eq(src, pt.start, pt.end, b"EVENT") {
+                pl.vod = false
+            } else {
+                fail MediaErr.InvalidInput
+            }
+        } else if hls_eq(src, line.start, line.end, b"#EXT-X-INDEPENDENT-SEGMENTS") {
+            pl.independent = true
+        } else if hls_eq(src, line.start, line.end, b"#EXT-X-ENDLIST") {
+            seen_media_tag = true
+            pl.end_list = true
+        } else if hls_eq(src, line.start, line.end, b"#EXT-X-DISCONTINUITY") {
+            seen_media_tag = true
+            cur_discont = true
+        } else if hls_eq(src, line.start, line.end, b"#EXT-X-GAP") {
+            seen_media_tag = true
+            cur_gap = true
+        } else if hls_starts_with(src, line.start, line.end, b"#EXTINF:") {
+            seen_media_tag = true
+            guard !have_extinf else {
+                fail MediaErr.InvalidInput
+            }
+            have_extinf = true
+            cur_dur_us = hls_parse_duration_us(src, line.start + 8, line.end)?
+        } else if hls_starts_with(src, line.start, line.end, b"#EXT-X-BYTERANGE:") {
+            seen_media_tag = true
+            guard !cur_has_br else {
+                fail MediaErr.InvalidInput
+            }
+            let br_start = line.start + 17
+            var at_pos = line.end
+            for i in br_start..line.end {
+                if src[i] == HlsByteAt {
+                    at_pos = i
+                    break
+                }
+            }
+            cur_br_len = hls_parse_u64(src, br_start, at_pos)?
+            if at_pos < line.end {
+                cur_br_off = hls_parse_u64(src, at_pos + 1, line.end)?
+                cur_has_br_off = true
+            } else {
+                cur_br_off = 0
+                cur_has_br_off = false
+            }
+            cur_has_br = true
+        } else if hls_starts_with(src, line.start, line.end, b"#EXT-X-MAP:") {
+            seen_media_tag = true
+            let br_attr = hls_find_attr(src, line.start + 11, line.end, b"BYTERANGE")
+            guard br_attr.end <= br_attr.start else {
+                fail MediaErr.Unsupported
+            }
+            let uri = hls_find_attr(src, line.start + 11, line.end, b"URI")
+            hls_validate_local_uri(src, uri)?
+            if pl.has_map {
+                guard hls_eq(src, uri.start, uri.end, src[pl.map_uri.start..pl.map_uri.end]) else {
+                    fail MediaErr.Unsupported
+                }
+            }
+            pl.has_map = true
+            pl.map_uri = uri
+        } else if hls_starts_with(src, line.start, line.end, b"#EXT-X-KEY:") {
+            seen_media_tag = true
+            let method = hls_find_attr(src, line.start + 11, line.end, b"METHOD")
+            guard hls_eq(src, method.start, method.end, b"NONE") else {
+                fail MediaErr.Unsupported
+            }
+        } else if hls_starts_with(src, line.start, line.end, b"#EXT-X-STREAM-INF:") {
+            seen_master_tag = true
+            guard !have_stream_inf else {
+                fail MediaErr.InvalidInput
+            }
+            pl.kind = HlsKind.Master
+            have_stream_inf = true
+            cur_variant = HlsVariant.{  }
+            let bw = hls_find_attr(src, line.start + 18, line.end, b"BANDWIDTH")
+            guard bw.end > bw.start else {
+                fail MediaErr.InvalidInput
+            }
+            cur_variant.bandwidth = hls_parse_u64(src, bw.start, bw.end)?
+            let res = hls_find_attr(src, line.start + 18, line.end, b"RESOLUTION")
+            var w: u32
+            var h: u32
+            hls_parse_resolution(src, res, &mut w, &mut h)
+            cur_variant.width = w
+            cur_variant.height = h
+            cur_variant.codecs = hls_find_attr(src, line.start + 18, line.end, b"CODECS")
+        }
+    }
+    guard line_num > 0 else {
+        fail MediaErr.InvalidInput
+    }
+    guard !(seen_media_tag && seen_master_tag) else {
+        fail MediaErr.InvalidInput
+    }
+    guard !have_extinf && !have_stream_inf && !cur_discont && !cur_gap && !cur_has_br else {
+        fail MediaErr.InvalidInput
+    }
+    if pl.kind == HlsKind.Master {
+        guard pl.variant_count > 0 else {
+            fail MediaErr.InvalidInput
+        }
+    } else {
+        guard pl.segment_count > 0 && have_target_dur else {
+            fail MediaErr.InvalidInput
+        }
+    }
+    return pl
+}
