@@ -73,6 +73,28 @@ var daemonSelfIdReady: bool
 
 var daemonWarmed: bool
 
+var daemonWarmRuntime: bool
+
+var daemonWarmFilled: usize
+
+var daemonWarmCount: usize
+
+var daemonWarmWritten: usize
+
+var daemonWarmUnitCount: usize
+
+var daemonWarmNpkg: usize
+
+var daemonWarmSystemNS: usize
+
+var daemonWarmNetNS: usize
+
+var daemonSelfMix: [4]u64
+
+var daemonSelfShaHex: [CacheKeyHexLen]u8
+
+var daemonSelfCacheReady: bool
+
 var daemonParentModCache: str = ""
 
 var daemonParentXdgCache: str = ""
@@ -650,6 +672,273 @@ func daemonDrainWorkersOnStop() uses /clock:ro {
     }
 }
 
+func daemonCacheWarmSelf() uses /fs:ro {
+    if daemonSelfCacheReady {
+        return
+    }
+    kudac.pkg_sha256_init()
+    for i in 0..cacheMix.len {
+        cacheMix[i] = (i + 1) as u64
+    }
+    if !cacheHashCompiler() {
+        return
+    }
+    for i in 0..cacheMix.len {
+        daemonSelfMix[i] = cacheMix[i]
+        cachePutU64(cacheMix[i])
+    }
+    if !kudac.pkg_sha256_final() {
+        return
+    }
+    cacheFormatSha(daemonSelfShaHex[..])
+    daemonSelfCacheReady = true
+}
+
+func daemonCachePrepareAux(noCacheEnv: str) uses /fs:ro, /env:ro {
+    if !daemonSelfCacheReady {
+        cachePrepareAux()
+        return
+    }
+    cacheAuxEnabled = false
+    cacheSelfReady = false
+    for i in 0..cachePkgDepsMix.len {
+        cachePkgDepsMix[i] = (i + 1) as u64
+    }
+    if noCache || noCacheEnv != "" {
+        return
+    }
+    if !cacheResolveDir() {
+        return
+    }
+    for i in 0..cacheSelfMix.len {
+        cacheSelfMix[i] = daemonSelfMix[i]
+    }
+    for i in 0..CacheKeyHexLen {
+        cacheSelfShaHex[i] = daemonSelfShaHex[i]
+    }
+    cacheSelfReady = true
+    cacheAuxEnabled = true
+}
+
+func daemonCacheKnowsArguments(args: []str) -> bool {
+    var i: usize = 1
+    while i < args.len {
+        let s = args[i]
+        if s == "-o" || s == "-j" {
+            i += 1
+        } else if s == "--daemon" {
+            i += 1
+            continue
+        } else if s.starts_with("-") && !cacheKnows(s) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+func daemonCachePutArguments(args: []str) {
+    var kept: usize
+    var i: usize = 1
+    while i < args.len {
+        let s = args[i]
+        if s == "-o" || s == "-j" {
+            i += 1
+        } else if s != "--daemon" && !s.starts_with("--jobs=") {
+            kept += 1
+        }
+        i += 1
+    }
+    cachePutU64(kept as u64)
+    i = 1
+    while i < args.len {
+        let s = args[i]
+        if s == "-o" || s == "-j" {
+            i += 1
+        } else if s != "--daemon" && !s.starts_with("--jobs=") {
+            cachePutStr(s)
+        }
+        i += 1
+    }
+}
+
+func daemonCacheComputeKey(args: []str, modCache: str, xdgCache: str, home: str, replace: str) -> bool uses /fs:ro, /io/stderr:wo, /io/stdout:wo {
+    kudac.pkg_sha256_init()
+    cachePutStr(CacheDomain)
+    for i in 0..cacheMix.len {
+        cacheMix[i] = (i + 1) as u64
+    }
+    if cacheSelfReady {
+        for i in 0..cacheMix.len {
+            cacheMix[i] = cacheSelfMix[i]
+        }
+    } else if !cacheHashCompiler() {
+        return false
+    }
+    daemonCachePutArguments(args)
+    cachePutStr(modCache)
+    cachePutStr(xdgCache)
+    cachePutStr(home)
+    cachePutStr(replace)
+    if !cachePutProject() {
+        return false
+    }
+    cachePutStr(platformName())
+    cachePutBool(!mirOff)
+    cachePutBool(vectors)
+    cachePutBool(proofs)
+    cachePutBool(sealing)
+    cachePutBool(ringing)
+    cachePutBool(testing)
+    cachePutBool(cpuAvx2)
+    cachePutBool(cpuFma)
+    cachePutBool(fastMath)
+    cachePutU64(unitCount as u64)
+    for u in 1..unitCount + 1 {
+        cachePutBool(trusted[u])
+        cachePutU64(module[u] as u64)
+        cachePutStr(unitName[u])
+        let begin = inputStart[u]
+        let end = inputEnd[u]
+        if end < begin || end > storage.len {
+            return false
+        }
+        if trusted[u] {
+            cacheMixBytes(storage[begin..end])
+        } else if suffix(unitName[u], ".kd") {
+            cachePutNormalizedKuda(storage[begin..end])
+        } else {
+            cachePutBytes(storage[begin..end])
+        }
+    }
+    cachePutU64(publicCount as u64)
+    for i in 0..publicCount {
+        cachePutStr(publicAssets[i].name)
+        cachePutBytes(publicAssets[i].data)
+    }
+    cachePutU64(pageCount as u64)
+    for i in 0..pageCount {
+        cachePutStr(pages[i].path)
+        cachePutBytes(pageBytes[pages[i].start..pages[i].end])
+    }
+    for i in 0..cacheMix.len {
+        cachePutU64(cacheMix[i])
+    }
+    if !kudac.pkg_sha256_final() {
+        return false
+    }
+    cacheFormatSha(cacheKeyHex[..])
+    return cacheBuildPaths()
+}
+
+// Daemon cache lookup using client arguments and environment (never the
+// daemon process's own os.argv/env). Produces the exact same key as cache.kd.
+func daemonCacheLookup(args: []str, modCache: str, xdgCache: str, home: str, replace: str, noCacheEnv: str) -> usize uses /fs:rw, /env:ro, /io/stderr:wo, /io/stdout:wo {
+    cacheReady = false
+    if noCache || noCacheEnv != "" || !daemonCacheKnowsArguments(args) {
+        return 0
+    }
+    if taping || pprofing || counting || facting || sealing || bundle || tablePath != "" || profilePath != "" || mirNote || mirShow || mirVerified || mirPath != "" || dryBuild || proofReport {
+        return 0
+    }
+    if !cacheResolveDir() {
+        return 0
+    }
+    if !daemonCacheComputeKey(args, modCache, xdgCache, home, replace) {
+        return 0
+    }
+    cacheReady = true
+    if !cacheReadExpectedSha() {
+        return 0
+    }
+    let binPath = cacheBinBuf[0..cacheBinLen].as_str()
+    let opened = fs.open_ro(binPath)
+    if opened.err != 0 {
+        return 0
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    let szRes = fs.fsize(fd)
+    if szRes.err != 0 || szRes.val == 0u64 || szRes.val > (image.len as u64) {
+        return 0
+    }
+    let size = szRes.val as usize
+    var off: usize
+    while off < size {
+        var end = off + CacheChunk
+        if end > size {
+            end = size
+        }
+        let r = fs.pread(fd, off as u64, image[off..end])
+        if r.err != 0 || r.val == 0 {
+            cacheZeroImage(off)
+            return 0
+        }
+        off += r.val
+    }
+    if !hashDataHex(image[0..size], cacheShaHex[..]) {
+        cacheZeroImage(size)
+        return 0
+    }
+    var diff: u8
+    for i in 0..CacheKeyHexLen {
+        diff |= (cacheShaHex[i] ^ cacheReadSha[i])
+    }
+    if diff != 0u8 {
+        cacheZeroImage(size)
+        fs.unlink(cacheShaBuf[0..cacheShaLen].as_str())
+        fs.unlink(binPath)
+        return 0
+    }
+    return size
+}
+
+func daemonResetWarmedRuntime() {
+    var tokEnd = daemonWarmCount + 1
+    if tokEnd > tokens.len {
+        tokEnd = tokens.len
+    }
+    for i in 1..tokEnd {
+        tokens[i] = Token.{ word: "", kind: 0, line: 0, unit: 0, mate: 0, from: 0, to: 0 }
+        tokenSym[i] = 0u32
+    }
+    for u in 1..daemonWarmUnitCount + 1 {
+        if u >= unitName.len {
+            break
+        }
+        first[u] = 0
+        last[u] = 0
+        module[u] = 0
+        trusted[u] = false
+        unitOwner[u] = 0
+        unitName[u] = ""
+        inputStart[u] = 0
+        inputEnd[u] = 0
+    }
+    for p in 1..daemonWarmNpkg + 1 {
+        if p >= packages.len {
+            break
+        }
+        packages[p] = 0
+        packagePath[p] = ""
+    }
+    filled = 0
+    count = 1
+    written = 0
+    unitCount = 0
+    npkg = 0
+    systemNS = 0
+    netNS = 0
+    root = 0
+    darwinUnit = 0
+    windowsUnit = 0
+    winsockUnit = 0
+    tasksUnit = 0
+    ringUnit = 0
+    pos = 0
+    daemonWarmRuntime = false
+}
+
 func daemonWarmCaches() uses /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
     if daemonWarmed {
         return
@@ -664,8 +953,21 @@ func daemonWarmCaches() uses /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
     daemonParentJobs = os.env("KUDA_JOBS") ?? ""
     daemonParentCacheDir = os.env("KUDA_CACHE_DIR") ?? ""
     daemonParentNoCache = os.env("KUDA_NO_CACHE") ?? ""
+    daemonCacheWarmSelf()
     embeddedLibrary()
     ensureBundleIndex(libBytes())
+    if !darwin && !ios && !windows && !taping && !pprofing && !ringing {
+        unpackRuntime()
+        pos = 0
+        daemonWarmFilled = filled
+        daemonWarmCount = count
+        daemonWarmWritten = written
+        daemonWarmUnitCount = unitCount
+        daemonWarmNpkg = npkg
+        daemonWarmSystemNS = systemNS
+        daemonWarmNetNS = netNS
+        daemonWarmRuntime = true
+    }
     var dummyFiles: [1]str = ["<warm>"]
     var dummyEnds: [1]usize = [6]
     let scratch = image[image.len / 2..image.len]
@@ -794,6 +1096,125 @@ func daemonParseRunPayload(payload: []u8, cwdOut: &mut str, umaskOut: &mut usize
     return true
 }
 
+// Warm-runtime equivalent of checkSources(): user files sit in storage[userStart..filled]
+// directly after the parent's CoW-pre-unpacked runtime sources and tokens.
+func daemonCheckSources(cmd: str, single: bool, json: bool, userStart: usize) -> i32 uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    if !daemonWarmRuntime {
+        return checkSources(cmd, single, json)
+    }
+    let raw = storage[userStart..filled]
+    var files: [UnitLimit]str
+    var ends: [UnitLimit]usize
+    let scratch = image[image.len / 2..image.len]
+    let n = checkCount
+    for i in 0..n {
+        files[i] = checkFiles[i]
+        ends[i] = checkEnds[i] - userStart
+    }
+    var status = kudac.CheckPackageIn("headers", raw, files[0..n], ends[0..n], json, scratch)
+    if status != 0 {
+        return status
+    }
+    let link = cmd == "wasm32" && kudac.HasImports()
+    var pass = cmd
+    if link {
+        pass = "check"
+    }
+    var start = userStart
+    let around = ownWords
+    noteWords(raw)
+    for i in 0..n {
+        let absEnd = userStart + ends[i]
+        // Each file ends in one added newline.
+        registerUnit(files[i], start, absEnd - 1, false)
+        start = absEnd
+    }
+    ownWords = around
+    findPart()
+    resolve()
+    status = inputsAllowed()
+    if status != 0 {
+        return status
+    }
+    if cmd == "wasm32" && !link {
+        return kudac.CheckPackageIn(cmd, raw, files[0..n], ends[0..n], false, scratch)
+    }
+    if cmd == "check" {
+        deprecatedImports()
+    }
+    kudac.HoldReport()
+    if !checkInputs() {
+        return 1
+    }
+    codecImports(root, raw)
+    if single {
+        status = kudac.CheckFile(cmd, raw[0..raw.len - 1], files[0], json, scratch)
+    } else {
+        for i in 0..n {
+            if partTotal != 0 && files[i] == partPath {
+                kudac.VerifyOnly(i)
+            }
+        }
+        status = kudac.CheckPackageIn(pass, raw, files[0..n], ends[0..n], json, scratch)
+    }
+    if status != 0 {
+        return status
+    }
+    let src = scratch[0..kudac.ASILength()]
+    var old = ""
+    if cmd == "check" && !json {
+        old = deprecatedCalls(raw, src)
+    }
+    wholeLibrary = link || (!kudac.HasMain(src) && tokens[packages[root]].word != "main")
+    if partUnit != 0 && !declaresMain(storage[inputStart[partUnit]..inputEnd[partUnit]]) {
+        wholeLibrary = true
+    }
+    rootDecls = kudac.HeldDecls()
+    emitAssets()
+    wasmCollect = link && wholeLibrary
+    compile()
+    if protocolCount != 0 {
+        protocolReport()
+    }
+    if link {
+        checking = false
+        wasmLinkPass = true
+        kudac.WasmLinkBegin(root as u32)
+        if !checkInputs() {
+            return 1
+        }
+        return 0
+    }
+    if mergeChecking {
+        return 0
+    }
+    var units = n
+    if single || partUnit != 0 {
+        units = 0
+    }
+    status = kudac.ReleaseReport(cmd, json, rootDecls, files[0..units], ends[0..units])
+    if old != "" {
+        eprintln("{}", old)
+    }
+    return status
+}
+
+func daemonCheckDirectory(path: str, json: bool) -> i32 uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    let status = startCheck(path, json)
+    if status != 0 {
+        return status
+    }
+    var userStart: usize
+    if daemonWarmRuntime {
+        userStart = daemonWarmFilled
+        filled = userStart
+    }
+    checkingPackage = true
+    directory(path)
+    checkingPackage = false
+    return daemonCheckSources("check", false, json, userStart)
+}
+
 // Run `check` inside the isolated CoW runner child using argv[0..argc].
 func daemonRunCheck(args: []str) -> i32 uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     var json = false
@@ -835,13 +1256,18 @@ func daemonRunCheck(args: []str) -> i32 uses /fs:rw, /proc:exec, /proc/fork:ctl,
             eprintln("kuda: missing input {}", path)
             return 2
         }
+        var userStart: usize
+        if daemonWarmRuntime {
+            userStart = daemonWarmFilled
+            filled = userStart
+        }
         checking = true
         checkJson = json
         readSource(path)
         checking = false
         checkJson = false
-        if !declaresMain(storage[0..filled]) {
-            if filled > 1572864 {
+        if !declaresMain(storage[userStart..filled]) {
+            if filled - userStart > 1572864 {
                 if json {
                     println("{\"ok\":false,\"stage\":\"input read or capacity\",\"errors\":1,\"decls\":0,\"codes\":[]}")
                 } else {
@@ -850,16 +1276,16 @@ func daemonRunCheck(args: []str) -> i32 uses /fs:rw, /proc:exec, /proc/fork:ctl,
                 return 1
             }
             let scratch = image[image.len / 2..image.len]
-            return kudac.CheckFile("check", storage[0..filled], path, json, scratch)
+            return kudac.CheckFile("check", storage[userStart..filled], path, json, scratch)
         }
         let status = startCheck(path, json)
         if status != 0 {
             return status
         }
-        includeSource(path, 0)
-        scriptHeader(0)
-        endSource(path, 0)
-        let res = checkSources("check", true, json)
+        includeSource(path, userStart)
+        scriptHeader(userStart)
+        endSource(path, userStart)
+        let res = daemonCheckSources("check", true, json, userStart)
         if res != 0 && !json {
             mixedNote()
         }
@@ -873,15 +1299,15 @@ func daemonRunCheck(args: []str) -> i32 uses /fs:rw, /proc:exec, /proc/fork:ctl,
         if !fs.exists(join(dir, "/", "kuda.lock")) {
             let srcDir = join(dir, "/", "src")
             if fs.exists(srcDir) && dirHasKudaSource(srcDir) {
-                return checkDirectory(srcDir, "check", json)
+                return daemonCheckDirectory(srcDir, json)
             }
             if dirHasKudaSource(dir) {
-                return checkDirectory(dir, "check", json)
+                return daemonCheckDirectory(dir, json)
             }
         }
         return kudac.CheckManifest(path, dir, json)
     }
-    return checkDirectory(path, "check", json)
+    return daemonCheckDirectory(path, json)
 }
 
 func daemonOutputApart(path: str, outputAt: usize, args: []str) -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
@@ -950,8 +1376,9 @@ func daemonOutputApart(path: str, outputAt: usize, args: []str) -> bool uses /fs
 }
 
 // Run native package `build` inside the isolated CoW runner child.
-// Reuses the parent's pre-warmed embedded bundle index when `!bundle`.
-func daemonRunBuild(args: []str, jobsEnv: str, hasJobsEnv: bool) -> i32 uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro, /rand:ro {
+// Reuses the parent's pre-warmed embedded bundle index and unpacked runtime
+// when building with default host runtime options.
+func daemonRunBuild(args: []str, jobsEnv: str, hasJobsEnv: bool, modCache: str, xdgCache: str, home: str, replace: str, noCacheEnv: str) -> i32 uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro, /rand:ro {
     var list: str = ""
     var arg: usize = 1
     var outputAt: usize
@@ -1179,8 +1606,9 @@ func daemonRunBuild(args: []str, jobsEnv: str, hasJobsEnv: bool) -> i32 uses /fs
     if timing {
         tStart = clock.mono_ns()
     }
-    cachePrepareAux()
+    daemonCachePrepareAux(noCacheEnv)
     if bundle {
+        daemonResetWarmedRuntime()
         libSize = 0
         libPacked = false
         bundleIndexed = false
@@ -1192,10 +1620,19 @@ func daemonRunBuild(args: []str, jobsEnv: str, hasJobsEnv: bool) -> i32 uses /fs
         bundleInputCount = 0
         bundleInputOverflow = false
         packList(list)
-    } else if !daemonWarmed || !bundleIndexed {
-        embeddedLibrary()
+        unpackRuntime()
+    } else if taping || pprofing || ringing || darwin || ios || windows {
+        daemonResetWarmedRuntime()
+        if !daemonWarmed || !bundleIndexed {
+            embeddedLibrary()
+        }
+        unpackRuntime()
+    } else if !daemonWarmRuntime {
+        if !daemonWarmed || !bundleIndexed {
+            embeddedLibrary()
+        }
+        unpackRuntime()
     }
-    unpackRuntime()
     if taping {
         unpack("--tape")
     }
@@ -1238,7 +1675,7 @@ func daemonRunBuild(args: []str, jobsEnv: str, hasJobsEnv: bool) -> i32 uses /fs
     if !daemonOutputApart(outputPath, outputAt, args) || !daemonOutputApart(sealPath, outputAt, args) || !daemonOutputApart(factsPath, outputAt, args) || !daemonOutputApart(proofPath, outputAt, args) {
         return 1
     }
-    let earlyCached = cacheLookup()
+    let earlyCached = daemonCacheLookup(args, modCache, xdgCache, home, replace, noCacheEnv)
     if earlyCached != 0 {
         if !stageFile(outputPath, image[0..earlyCached], ProgramMode) || !publishWithStale(outputPath, sealing, facting, sealProofPath != "") {
             return 1
@@ -1425,7 +1862,7 @@ func daemonWorkerMain(conn: i32, listenFd: i32, dirfd: i32, runnerReportW: i32, 
         if cmd == "check" {
             rc = daemonRunCheck(daemonArgSlices[0..argc])
         } else {
-            rc = daemonRunBuild(daemonArgSlices[0..argc], jobs, hasJobs)
+            rc = daemonRunBuild(daemonArgSlices[0..argc], jobs, hasJobs, modCache, xdgCache, home, replace, noCacheEnv)
         }
         os.exit(rc)
     }

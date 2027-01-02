@@ -1377,7 +1377,7 @@ test "a line has a name and a number" {
 
 ## 9. Release-candidate contract baseline (targeting `v0.30.0`)
 
-This section defines the stabilized contract baseline established in `v0.25.0` ahead of the planned `v0.30.0` release-candidate freeze.
+This section defines the stabilized contract baseline established in `v0.25.0` and extended in `v0.26.0` ahead of the planned `v0.30.0` release-candidate freeze.
 
 ### Stabilized baseline (frozen at `v0.30.0` RC)
 
@@ -1386,8 +1386,14 @@ Changes to these surfaces after the `v0.30.0` freeze will require explicit compa
 - **Core syntax and `GLR=0` grammar:** the language constructs in Sections 2–5 and the canonical parser productions in `grammar/kuda.rules` (`conflicts=0`).
 - **Project manifest and lockfile schemas:** `kuda.toml` and `kuda.lock`, including `[capabilities] allow` ceilings and `[package.tests]` SHA-256 digests.
 - **Diagnostic code assignments:** `KDxxxx` identifiers documented by `kuda explain-error <KDxxxx>`.
-- **Capability grammar:** `uses /path:mode` syntax and mode ordering (`none < stat < ro, wo < rw < ctl`, plus `exec`).
+- **Capability grammar and enforcement:** `uses /path:mode` syntax, mode ordering (`none < stat < ro, wo < rw < ctl`, plus `exec`), and full non-`main` `uses` capability boundary enforcement (`KD4201`, `#715`; `@audited_unsafe` encapsulates `/unsafe/*` rights).
+- **Static verification and MCP contract schema:** `kuda verify --strict` fail-closed contract mode (exits nonzero on `UNPROVEN` findings) and MCP `contracts` JSON entries (`kind`: `slice_bounds` | `div_non_zero`, `status`, `count`, optional `reason`, `offsets`, `lines`; `#712`).
 - **Receipt wire schema:** `.seal.json` (`"format": "kuda-seal-1"`, including `platform`, `main_uses`, `operations`, `file_writes`, optional `landlock_paths`, `system_calls`, and `seal_deny`), `--facts` reports (`<binary>.facts.json` bound by `facts_sha256`), raw supplied verdict files (`<binary>.proof.json` bound by `proof_sha256`), and the embedded `.kuda.seal` receipt (optionally ML-DSA-65 signed with `signer_pubkey` and `seal_signature`; when `--sign-key` is supplied, the signed receipt is also written to `.seal.json`). `kuda verify-receipt` reads the embedded `.kuda.seal` receipt plus the optional facts and proof files (it does not read the external `.seal.json`).
+- **Compiler daemon protocol and security boundary (`kuda daemon`):** Linux `AF_UNIX` `KDD1` framed protocol (`0700` parent directory, `0600` socket, symlink refusal across directory and socket components, `SO_PEERCRED` peer-UID check, inode-tuple fast check with SHA-256 binary digest fallback, bounded frame/payload limits, client environment/umask/cache-key isolation, and CoW fork workers with clean reaping; `#720`).
+- **Multi-OS incremental cache and parallel MIR codegen:** `KDFC1` `.kfc` container / `KDFN1` relocatable function-blob cache format across Linux/arm64/macOS and deterministic `--jobs=<N>` parallel MIR codegen (`#718`).
+- **Runtime portability and GPU kernel dispatch parity:** Windows `readlink` (`sys_89` via Win32 reparse-point inspection) and Vulkan/Metal `@kernel` descriptor-validated dispatch parity (`#714`).
+- **Certified interval arithmetic:** outward-rounded `Interval64` transcendentals in `std.sci` (`IvExp`, `IvLog`, `IvSin`, `IvCos`, `IvPowInt`, `IvPow`; `#713`).
+- **Differential cryptographic verification:** Wycheproof test-vector coverage and OpenSSL differential verification for `std.crypto` / `std.aead` / `std.x25519` / `std.ec` (`PR 4B`).
 - **Tier-1 `std.*` core modules:** `std.text`, `std.json`, `std.path`, `std.collections`, `std.crypto`, `std.aead`, `std.x25519`, `std.ec`, `std.pqc`, `std.mldsa`, `std.tls`, `std.http`, `std.sci`, `std.cell`, and `std.window`.
 
 ### Evolving (outside the `v1.0.0` stability guarantee)
@@ -1395,6 +1401,5 @@ Changes to these surfaces after the `v0.30.0` freeze will require explicit compa
 These areas continue to change in `v0.x` releases and are held outside the frozen contract:
 
 - **3D, studio, and browser scene APIs:** `std.render`, `std.scene3d`, `std.studio`, and `stdlib/browser/*`.
-- **Differentiable and cross-GPU lowering:** MIR-lowered `@grad` (`@grad_of`/`@value_and_grad`, shipped for pure scalar `f32`/`f64` functions on `linux/amd64` with `arm64`/Windows/macOS runtime verification pending) and portable cross-GPU `@kernel` (`--target=ptx|wgsl|metal|spirv`, real GPU dispatch parity pending).
-- **Remaining compiler-internal capability rollout:** tightening unannotated non-`main` `uses` boundaries across remaining compiler-internal helper functions.
-- **`v1.0.0` hold criteria:** Kuda remains `v0.x.y` until it has sustained external users, production reliability across its target platforms, and explicit maintainer sign-off.
+- **Differentiable and cross-GPU lowering:** MIR-lowered `@grad` (`@grad_of`/`@value_and_grad`, shipped for pure scalar `f32`/`f64` functions on `linux/amd64` with `arm64`/Windows/macOS runtime verification pending) and cross-vendor hardware validation of portable `@kernel` backends (`--target=ptx|wgsl|metal|spirv`; Vulkan/Metal dispatch parity landed in `#714`).
+- **`v1.0.0` hold criteria:** Kuda remains `v0.x.y` until it has sustained external users, production reliability across its target platforms, and explicit maintainer sign-off. The formal RC contract freeze target remains `v0.30.0`.
