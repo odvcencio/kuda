@@ -110,6 +110,17 @@ The GPU modes drive a cable and its moving light with a 16³ wind grid and 64 in
 - `physics=direct` uses weighted Jacobi and an exact two-contact solve.
 - `physics=coarse` adds a conventional coarse pressure correction to the direct mode.
 
+With the local model loaded, [profile the solver stages](http://localhost:3131/?dock&story&seed=413&varied&caustics&physics=nedo&pprof&profilePhysics). Save the profile and run
+
+```sh
+kuda pprof top --focus "compute.contacts" --cum dock-07.pb.gz
+kuda pprof top --focus "compute.oil" --cum dock-07.pb.gz
+```
+
+`profilePhysics` takes effect only with `pprof`. It separates the inputs and pressure solve, contact solve, and cable and pose updates into named compute passes. The oil pass runs during the pour. A return flow without a pour has its own `compute.oil return` entry. A paused redraw only updates the pose after any liquid work.
+
+Extra pass boundaries can change GPU scheduling. Omit `profilePhysics` to measure the combined `compute.physics` pass. Omit both profiling options when comparing frame pacing.
+
 Use `iterations=12` to change the default eight pressure sweeps. The short benchmark reports `physicsMs` when timestamp queries are supported. After timing, the page reports the final RMS velocity divergence, RMS projected contact residual and number of refined pairs. Compare errors as well as time.
 
 ## Fly over High Pass

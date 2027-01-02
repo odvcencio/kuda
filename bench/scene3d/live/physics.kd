@@ -35,9 +35,8 @@ func runStage(pass: browser.Value, pipeline: browser.Value, groups: f64) {
     pass.dispatchWorkgroups(groups)
 }
 
-func project(s: browser.Value, pass: browser.Value) {
+func projectWind(s: browser.Value, pass: browser.Value) {
     let wind = s.wind
-    let pairs = s.impacts
     if !s.pressure || s.pressure.mode == "reference" {
         solver.encodeFluidGPU(wind, pass, s.iterations)
     } else {
@@ -62,6 +61,10 @@ func project(s: browser.Value, pass: browser.Value) {
         runStage(pass, k.fit, 1)
         runStage(pass, k.project, count)
     }
+}
+
+func solveContacts(s: browser.Value, pass: browser.Value) {
+    let pairs = s.impacts
     if !s.contacts || s.contacts.mode == "reference" {
         solver.encodeContactPairsGPU(pairs, pass)
     } else {
@@ -82,14 +85,27 @@ func encode(s: browser.Value, enc: browser.Value) {
         let t = s.liquid.tea
         let name = if t.wet && t.flowing {
             "oil"
+        } else if s.profileStages && t.wet && t.returning {
+            "oil return"
         } else {
             "idleOil"
         }
-        let sheet = enc.beginComputePass(browser.Object.{ label: name })
-        viscosity.encode(s.liquid, sheet)
-        sheet.end()
+        // Scheduled runs reserve one timestamp pair per frame. Live
+        // profiles only need an oil pass when it dispatches work.
+        if !s.profileStages || name != "idleOil" {
+            let sheet = enc.beginComputePass(browser.Object.{ label: name })
+            viscosity.encode(s.liquid, sheet)
+            sheet.end()
+        }
     }
-    let pass = enc.beginComputePass(browser.Object.{ label: "physics" })
+    let label = if !s.profileStages {
+        "physics"
+    } else if s.paused {
+        "pose"
+    } else {
+        "drive and pressure"
+    }
+    var pass = enc.beginComputePass(browser.Object.{ label: label })
     if s.liquid && !s.profileOil {
         viscosity.encode(s.liquid, pass)
     }
@@ -99,9 +115,18 @@ func encode(s: browser.Value, enc: browser.Value) {
         return
     }
     dispatch(pass, s.drive, 32)
-    project(s, pass)
+    projectWind(s, pass)
+    if s.profileStages {
+        pass.end()
+        pass = enc.beginComputePass(browser.Object.{ label: "contacts" })
+    }
+    solveContacts(s, pass)
     if s.polish {
         dispatch(pass, s.polish, 1)
+    }
+    if s.profileStages {
+        pass.end()
+        pass = enc.beginComputePass(browser.Object.{ label: "cable and pose" })
     }
     if s.sample != s.prior {
         dispatch(pass, s.residual, 1)
@@ -185,11 +210,12 @@ func setup(scene: browser.Value, params: browser.Value, weights: browser.Value) 
     s.residual = kernel(s, shader, "residual", [0, 1, 2, 6, 7], [s.uniform, s.state, s.cable.gradient, s.wind.flow, s.impacts.solution])
     s.accept = kernel(s, shader, "acceptStep", [1, 2, 3, 6, 7], [s.state, s.cable.gradient, s.cable.step, s.wind.flow, s.impacts.solution])
     s.animate = kernel(s, shader, "animate", [0, 1, 4, 5], [s.uniform, s.state, renderer.poses, renderer.lights])
+    s.profileStages = params.has("pprof") && params.has("profilePhysics")
     if scene.tea {
         let enabled = neural && !params.has("directOil")
         let mesh = scene3d.vertexBuffer(renderer, scene.tea.fluid)
         s.liquid = viscosity.build(device, net, scene.tea, mesh, enabled, params.get("oilNetwork"))
-        s.profileOil = params.has("profileOil") && !params.has("live")
+        s.profileOil = s.profileStages || (params.has("profileOil") && !params.has("live"))
         for resource in s.liquid.owned {
             renderer.owned.push(resource)
         }
