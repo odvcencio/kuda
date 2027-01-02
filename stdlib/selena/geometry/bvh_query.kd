@@ -2,6 +2,13 @@ pkg std.selena
 
 import std.math as numeric
 
+const (
+    bvhMinNormalDir: f64 = 1.0e-290
+    bvhMaxNormalDir: f64 = 1.0e290
+    bvhStackCap: usize = 64
+    bvhUlp16: f64 = 7.90505033345994e-323
+)
+
 // Query the closed interval [tMin,tMax] on origin + t*direction.
 // An infinite upper endpoint is valid. The direction need not be unit length.
 struct BVHRay {
@@ -18,6 +25,37 @@ struct BVHHit {
     weights: Vec3,
     nodeTests: usize,
     triangleTests: usize,
+}
+
+struct bvhRayPrep {
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    invX: f64,
+    invY: f64,
+    invZ: f64,
+    zeroX: bool,
+    zeroY: bool,
+    zeroZ: bool,
+    divX: bool,
+    divY: bool,
+    divZ: bool,
+    tMin: f64,
+    tMax: f64,
+}
+
+struct bvhStackItem {
+    idx: u32,
+    near: f64,
+}
+
+struct bvhPacketItem {
+    idx: u32,
+    near: [4]f64,
+    mask: u8,
 }
 
 // Zero direction needs a containment test. Multiplying a zero offset
@@ -59,8 +97,245 @@ func bvhVisible(n: &BVHNode, ray: &BVHRay, limit: f64) -> bool {
     return bvhSlab(n.lo.x, n.hi.x, ray.origin.x, ray.direction.x, &mut near, &mut far) && bvhSlab(n.lo.y, n.hi.y, ray.origin.y, ray.direction.y, &mut near, &mut far) && bvhSlab(n.lo.z, n.hi.z, ray.origin.z, ray.direction.z, &mut near, &mut far)
 }
 
-func bvhTrace(points: []Vec3, indices: []u32, nodes: []BVHNode, order: []u32, ray: BVHRay, stopAtFirst: bool) -> BVHHit {
-    if nodes.len == 0 || (nodes[0].skip as usize) != nodes.len || indices.len % 3 != 0 || indices.len / 3 != order.len || !vecFinite(ray.origin) || !vecFinite(ray.direction) || (ray.direction.x == 0 && ray.direction.y == 0 && ray.direction.z == 0) || !numeric.IsFiniteF64(ray.tMin) || !(ray.tMin >= 0 && ray.tMax >= ray.tMin) {
+func bvhPrepRay(ray: &BVHRay) -> bvhRayPrep {
+    var p = bvhRayPrep.{ ox: ray.origin.x, oy: ray.origin.y, oz: ray.origin.z, dx: ray.direction.x, dy: ray.direction.y, dz: ray.direction.z, tMin: ray.tMin, tMax: ray.tMax }
+    if p.dx == 0.0 {
+        p.zeroX = true
+    } else {
+        let ad = math.abs(p.dx)
+        if ad >= bvhMinNormalDir && ad <= bvhMaxNormalDir {
+            let inv = 1.0 / p.dx
+            if numeric.IsFiniteF64(inv) && inv != 0.0 {
+                p.invX = inv
+            } else {
+                p.divX = true
+            }
+        } else {
+            p.divX = true
+        }
+    }
+    if p.dy == 0.0 {
+        p.zeroY = true
+    } else {
+        let ad = math.abs(p.dy)
+        if ad >= bvhMinNormalDir && ad <= bvhMaxNormalDir {
+            let inv = 1.0 / p.dy
+            if numeric.IsFiniteF64(inv) && inv != 0.0 {
+                p.invY = inv
+            } else {
+                p.divY = true
+            }
+        } else {
+            p.divY = true
+        }
+    }
+    if p.dz == 0.0 {
+        p.zeroZ = true
+    } else {
+        let ad = math.abs(p.dz)
+        if ad >= bvhMinNormalDir && ad <= bvhMaxNormalDir {
+            let inv = 1.0 / p.dz
+            if numeric.IsFiniteF64(inv) && inv != 0.0 {
+                p.invZ = inv
+            } else {
+                p.divZ = true
+            }
+        } else {
+            p.divZ = true
+        }
+    }
+    return p
+}
+
+// Conservative subnormal-safe slab check using the original ray [tMin, tMax]
+// (never tightened hit distance) so equal-t tie-breaking stays exact even
+// when RayTriangle rounds a subnormal hit below a tightened box entry.
+func bvhNodeNearSubnormal(n: &BVHNode, p: &bvhRayPrep) -> f64 {
+    var near = p.tMin
+    var far = p.tMax
+    if bvhSlab(n.lo.x, n.hi.x, p.ox, p.dx, &mut near, &mut far) && bvhSlab(n.lo.y, n.hi.y, p.oy, p.dy, &mut near, &mut far) && bvhSlab(n.lo.z, n.hi.z, p.oz, p.dz, &mut near, &mut far) {
+        return p.tMin
+    }
+    return -1.0
+}
+
+// Fast slab intersection using precomputed reciprocal and simple ordered
+// comparisons instead of NaN-payload-preserving math.min/math.max.
+// Falls back to bvhNodeNearSubnormal (using original ray.tMax and returning
+// p.tMin) whenever any axis uses fallback division or sees a near-subnormal
+// offset. Returns entry distance (>= 0.0) on hit, or -1.0 on miss.
+func bvhNodeNear(n: &BVHNode, p: &bvhRayPrep, limit: f64) -> f64 {
+    if p.divX || p.divY || p.divZ {
+        return bvhNodeNearSubnormal(n, p)
+    }
+    var near = p.tMin
+    var far = limit
+    // X axis
+    if p.zeroX {
+        if p.ox < n.lo.x || p.ox > n.hi.x {
+            return -1.0
+        }
+    } else {
+        let a = n.lo.x - p.ox
+        let b = n.hi.x - p.ox
+        if numeric.IsFiniteF64(a) && numeric.IsFiniteF64(b) {
+            if (a != 0.0 && a > -bvhMinNormalDir && a < bvhMinNormalDir) || (b != 0.0 && b > -bvhMinNormalDir && b < bvhMinNormalDir) {
+                return bvhNodeNearSubnormal(n, p)
+            }
+            let t0 = a * p.invX
+            let t1 = b * p.invX
+            if !numeric.IsFiniteF64(t0) || !numeric.IsFiniteF64(t1) {
+                return bvhNodeNearSubnormal(n, p)
+            }
+            var enter = t0
+            var leave = t1
+            if t1 < t0 {
+                enter = t1
+                leave = t0
+            }
+            if enter > near {
+                let widened = enter - 4.0e-15 * (if enter < 0.0 {
+                    -enter
+                } else {
+                    enter
+                }
+                ) - bvhUlp16
+                if widened > near {
+                    near = widened
+                }
+            }
+            if leave < far {
+                let widened = leave + 4.0e-15 * (if leave < 0.0 {
+                    -leave
+                } else {
+                    leave
+                }
+                ) + bvhUlp16
+                if widened < far {
+                    far = widened
+                }
+            }
+            if near > far {
+                return -1.0
+            }
+        }
+    }
+    // Y axis
+    if p.zeroY {
+        if p.oy < n.lo.y || p.oy > n.hi.y {
+            return -1.0
+        }
+    } else {
+        let a = n.lo.y - p.oy
+        let b = n.hi.y - p.oy
+        if numeric.IsFiniteF64(a) && numeric.IsFiniteF64(b) {
+            if (a != 0.0 && a > -bvhMinNormalDir && a < bvhMinNormalDir) || (b != 0.0 && b > -bvhMinNormalDir && b < bvhMinNormalDir) {
+                return bvhNodeNearSubnormal(n, p)
+            }
+            let t0 = a * p.invY
+            let t1 = b * p.invY
+            if !numeric.IsFiniteF64(t0) || !numeric.IsFiniteF64(t1) {
+                return bvhNodeNearSubnormal(n, p)
+            }
+            var enter = t0
+            var leave = t1
+            if t1 < t0 {
+                enter = t1
+                leave = t0
+            }
+            if enter > near {
+                let widened = enter - 4.0e-15 * (if enter < 0.0 {
+                    -enter
+                } else {
+                    enter
+                }
+                ) - bvhUlp16
+                if widened > near {
+                    near = widened
+                }
+            }
+            if leave < far {
+                let widened = leave + 4.0e-15 * (if leave < 0.0 {
+                    -leave
+                } else {
+                    leave
+                }
+                ) + bvhUlp16
+                if widened < far {
+                    far = widened
+                }
+            }
+            if near > far {
+                return -1.0
+            }
+        }
+    }
+    // Z axis
+    if p.zeroZ {
+        if p.oz < n.lo.z || p.oz > n.hi.z {
+            return -1.0
+        }
+    } else {
+        let a = n.lo.z - p.oz
+        let b = n.hi.z - p.oz
+        if numeric.IsFiniteF64(a) && numeric.IsFiniteF64(b) {
+            if (a != 0.0 && a > -bvhMinNormalDir && a < bvhMinNormalDir) || (b != 0.0 && b > -bvhMinNormalDir && b < bvhMinNormalDir) {
+                return bvhNodeNearSubnormal(n, p)
+            }
+            let t0 = a * p.invZ
+            let t1 = b * p.invZ
+            if !numeric.IsFiniteF64(t0) || !numeric.IsFiniteF64(t1) {
+                return bvhNodeNearSubnormal(n, p)
+            }
+            var enter = t0
+            var leave = t1
+            if t1 < t0 {
+                enter = t1
+                leave = t0
+            }
+            if enter > near {
+                let widened = enter - 4.0e-15 * (if enter < 0.0 {
+                    -enter
+                } else {
+                    enter
+                }
+                ) - bvhUlp16
+                if widened > near {
+                    near = widened
+                }
+            }
+            if leave < far {
+                let widened = leave + 4.0e-15 * (if leave < 0.0 {
+                    -leave
+                } else {
+                    leave
+                }
+                ) + bvhUlp16
+                if widened < far {
+                    far = widened
+                }
+            }
+            if near > far {
+                return -1.0
+            }
+        }
+    }
+    return near
+}
+
+func bvhRayValid(ray: &BVHRay) -> bool {
+    return vecFinite(ray.origin) && vecFinite(ray.direction) && !(ray.direction.x == 0.0 && ray.direction.y == 0.0 && ray.direction.z == 0.0) && numeric.IsFiniteF64(ray.tMin) && ray.tMin >= 0.0 && ray.tMax >= ray.tMin
+}
+
+func bvhTreeValid(indices: []u32, nodes: []BVHNode, order: []u32) -> bool {
+    return nodes.len > 0 && (nodes[0].skip as usize) == nodes.len && indices.len % 3 == 0 && indices.len / 3 == order.len
+}
+
+// Reference linear skip-link traversal retained as a safe zero-alloc fallback
+// when an adversarial tree exceeds the fixed 64-entry traversal stack.
+// Validates full binary topology and contiguous leaf coverage via bvhSlots.
+func bvhTraceLinear(points: []Vec3, indices: []u32, nodes: []BVHNode, order: []u32, ray: BVHRay, prep: &bvhRayPrep, stopAtFirst: bool) -> BVHHit {
+    if order.len == 0 || bvhSlots(nodes) != order.len {
         return BVHHit.{  }
     }
     var result: BVHHit
@@ -73,7 +348,7 @@ func bvhTrace(points: []Vec3, indices: []u32, nodes: []BVHNode, order: []u32, ra
             return BVHHit.{  }
         }
         result.nodeTests += 1
-        if !bvhVisible(&node, &ray, limit) {
+        if bvhNodeNear(&node, prep, limit) < 0.0 {
             i = next
             continue
         }
@@ -83,7 +358,110 @@ func bvhTrace(points: []Vec3, indices: []u32, nodes: []BVHNode, order: []u32, ra
             continue
         }
         let first = node.first as usize
-        if count > 4 || first > order.len || count > order.len - first {
+        if next != i || count > 4 || first > order.len || count > order.len - first {
+            return BVHHit.{  }
+        }
+        for slot in first..(first + count) {
+            let face = order[slot] as usize
+            if face >= order.len {
+                return BVHHit.{  }
+            }
+            let a = indices[3 * face] as usize
+            let b = indices[3 * face + 1] as usize
+            let c = indices[3 * face + 2] as usize
+            if a >= points.len || b >= points.len || c >= points.len {
+                return BVHHit.{  }
+            }
+            result.triangleTests += 1
+            let hit = RayTriangle(ray.origin, ray.direction, points[a], points[b], points[c])
+            if !hit.valid || hit.t < ray.tMin || hit.t > limit {
+                continue
+            }
+            if result.valid && hit.t == limit && face >= result.face {
+                continue
+            }
+            result.valid = true
+            result.face = face
+            result.t = hit.t
+            result.weights = hit.weights
+            if stopAtFirst {
+                return result
+            }
+            limit = hit.t
+        }
+    }
+    return result
+}
+
+func bvhTrace(points: []Vec3, indices: []u32, nodes: []BVHNode, order: []u32, ray: BVHRay, stopAtFirst: bool) -> BVHHit {
+    if !bvhTreeValid(indices, nodes, order) || !bvhRayValid(&ray) {
+        return BVHHit.{  }
+    }
+    let prep = bvhPrepRay(&ray)
+    var result: BVHHit
+    var limit = ray.tMax
+    result.nodeTests = 1
+    let rootNear = bvhNodeNear(&nodes[0], &prep, limit)
+    if rootNear < 0.0 {
+        return result
+    }
+    var stack: [64]bvhStackItem
+    stack[0] = bvhStackItem.{ idx: 0, near: rootNear }
+    var top: usize = 1
+    while top > 0 {
+        top -= 1
+        let item = stack[top]
+        if item.near > limit {
+            continue
+        }
+        let i = item.idx as usize
+        let node = nodes[i]
+        let next = node.skip as usize
+        if next <= i || next > nodes.len {
+            return BVHHit.{  }
+        }
+        let count = node.count as usize
+        if count == 0 {
+            let leftIdx = i + 1
+            if leftIdx >= next {
+                return BVHHit.{  }
+            }
+            let rightIdx = nodes[leftIdx].skip as usize
+            if rightIdx <= leftIdx || rightIdx >= next || (nodes[rightIdx].skip as usize) != next {
+                return BVHHit.{  }
+            }
+            result.nodeTests += 2
+            let lNear = bvhNodeNear(&nodes[leftIdx], &prep, limit)
+            let rNear = bvhNodeNear(&nodes[rightIdx], &prep, limit)
+            if lNear >= 0.0 && rNear >= 0.0 {
+                if top + 2 > bvhStackCap {
+                    return bvhTraceLinear(points, indices, nodes, order, ray, &prep, stopAtFirst)
+                }
+                if lNear <= rNear {
+                    stack[top] = bvhStackItem.{ idx: rightIdx as u32, near: rNear }
+                    stack[top + 1] = bvhStackItem.{ idx: leftIdx as u32, near: lNear }
+                } else {
+                    stack[top] = bvhStackItem.{ idx: leftIdx as u32, near: lNear }
+                    stack[top + 1] = bvhStackItem.{ idx: rightIdx as u32, near: rNear }
+                }
+                top += 2
+            } else if lNear >= 0.0 {
+                if top + 1 > bvhStackCap {
+                    return bvhTraceLinear(points, indices, nodes, order, ray, &prep, stopAtFirst)
+                }
+                stack[top] = bvhStackItem.{ idx: leftIdx as u32, near: lNear }
+                top += 1
+            } else if rNear >= 0.0 {
+                if top + 1 > bvhStackCap {
+                    return bvhTraceLinear(points, indices, nodes, order, ray, &prep, stopAtFirst)
+                }
+                stack[top] = bvhStackItem.{ idx: rightIdx as u32, near: rNear }
+                top += 1
+            }
+            continue
+        }
+        let first = node.first as usize
+        if next != i + 1 || count > 4 || first > order.len || count > order.len - first {
             return BVHHit.{  }
         }
         for slot in first..(first + count) {
@@ -127,4 +505,174 @@ func ClosestBVH(points: []Vec3, indices: []u32, nodes: []BVHNode, order: []u32, 
 // A bounded visibility query can stop at the first two-sided intersection.
 func AnyBVH(points: []Vec3, indices: []u32, nodes: []BVHNode, order: []u32, ray: BVHRay) -> bool {
     return bvhTrace(points, indices, nodes, order, ray, true).valid
+}
+
+func bvhPacketFallbackScalar(points: []Vec3, indices: []u32, nodes: []BVHNode, order: []u32, rays: [4]BVHRay) -> [4]BVHHit {
+    return [ClosestBVH(points, indices, nodes, order, rays[0]), ClosestBVH(points, indices, nodes, order, rays[1]), ClosestBVH(points, indices, nodes, order, rays[2]), ClosestBVH(points, indices, nodes, order, rays[3])]
+}
+
+// Zero-alloc 4-ray packet traversal sharing a single 64-entry near-child-first
+// stack and reusing leaf triangle vertex loads across active lanes.
+// Results match ClosestBVH per ray including deterministic face tie-breaking.
+// If active lanes disagree on child visit order or hit malformed data, falls
+// back to independent scalar ClosestBVH queries to preserve exact equivalence.
+func TracePacket4BVH(points: []Vec3, indices: []u32, nodes: []BVHNode, order: []u32, rays: [4]BVHRay) -> [4]BVHHit {
+    var results: [4]BVHHit
+    if !bvhTreeValid(indices, nodes, order) {
+        return results
+    }
+    var preps: [4]bvhRayPrep
+    var limits: [4]f64
+    var rootItem: bvhPacketItem
+    for k in 0..4 {
+        if !bvhRayValid(&rays[k]) {
+            continue
+        }
+        let bit = (1u32 << (k as u32)) as u8
+        preps[k] = bvhPrepRay(&rays[k])
+        limits[k] = rays[k].tMax
+        results[k].nodeTests = 1
+        let rn = bvhNodeNear(&nodes[0], &preps[k], limits[k])
+        if rn >= 0.0 {
+            rootItem.mask |= bit
+            rootItem.near[k] = rn
+        }
+    }
+    if rootItem.mask == 0 {
+        return results
+    }
+    var stack: [64]bvhPacketItem
+    stack[0] = rootItem
+    var top: usize = 1
+    while top > 0 {
+        top -= 1
+        let item = stack[top]
+        var mask = item.mask
+        for k in 0..4 {
+            let bit = (1u32 << (k as u32)) as u8
+            if (mask & bit) != 0 && item.near[k] > limits[k] {
+                mask &= ~bit
+            }
+        }
+        if mask == 0 {
+            continue
+        }
+        let i = item.idx as usize
+        let node = nodes[i]
+        let next = node.skip as usize
+        if next <= i || next > nodes.len {
+            return bvhPacketFallbackScalar(points, indices, nodes, order, rays)
+        }
+        let count = node.count as usize
+        if count == 0 {
+            let leftIdx = i + 1
+            if leftIdx >= next {
+                return bvhPacketFallbackScalar(points, indices, nodes, order, rays)
+            }
+            let rightIdx = nodes[leftIdx].skip as usize
+            if rightIdx <= leftIdx || rightIdx >= next || (nodes[rightIdx].skip as usize) != next {
+                return bvhPacketFallbackScalar(points, indices, nodes, order, rays)
+            }
+            var lItem = bvhPacketItem.{ idx: leftIdx as u32 }
+            var rItem = bvhPacketItem.{ idx: rightIdx as u32 }
+            var lMin = math.f64_from_bits(0x7ff0000000000000)
+            var rMin = math.f64_from_bits(0x7ff0000000000000)
+            for k in 0..4 {
+                let bit = (1u32 << (k as u32)) as u8
+                if (mask & bit) == 0 {
+                    continue
+                }
+                results[k].nodeTests += 2
+                let ln = bvhNodeNear(&nodes[leftIdx], &preps[k], limits[k])
+                if ln >= 0.0 {
+                    lItem.mask |= bit
+                    lItem.near[k] = ln
+                    if ln < lMin {
+                        lMin = ln
+                    }
+                }
+                let rn = bvhNodeNear(&nodes[rightIdx], &preps[k], limits[k])
+                if rn >= 0.0 {
+                    rItem.mask |= bit
+                    rItem.near[k] = rn
+                    if rn < rMin {
+                        rMin = rn
+                    }
+                }
+            }
+            if lItem.mask != 0 && rItem.mask != 0 {
+                let pickLeftFirst = lMin <= rMin
+                let bothMask = lItem.mask & rItem.mask
+                for k in 0..4 {
+                    let bit = (1u32 << (k as u32)) as u8
+                    if (bothMask & bit) != 0 && (lItem.near[k] <= rItem.near[k]) != pickLeftFirst {
+                        return bvhPacketFallbackScalar(points, indices, nodes, order, rays)
+                    }
+                }
+                if top + 2 > bvhStackCap {
+                    return bvhPacketFallbackScalar(points, indices, nodes, order, rays)
+                }
+                if pickLeftFirst {
+                    stack[top] = rItem
+                    stack[top + 1] = lItem
+                } else {
+                    stack[top] = lItem
+                    stack[top + 1] = rItem
+                }
+                top += 2
+            } else if lItem.mask != 0 {
+                if top + 1 > bvhStackCap {
+                    return bvhPacketFallbackScalar(points, indices, nodes, order, rays)
+                }
+                stack[top] = lItem
+                top += 1
+            } else if rItem.mask != 0 {
+                if top + 1 > bvhStackCap {
+                    return bvhPacketFallbackScalar(points, indices, nodes, order, rays)
+                }
+                stack[top] = rItem
+                top += 1
+            }
+            continue
+        }
+        let first = node.first as usize
+        if next != i + 1 || count > 4 || first > order.len || count > order.len - first {
+            return bvhPacketFallbackScalar(points, indices, nodes, order, rays)
+        }
+        for slot in first..(first + count) {
+            let face = order[slot] as usize
+            if face >= order.len {
+                return bvhPacketFallbackScalar(points, indices, nodes, order, rays)
+            }
+            let a = indices[3 * face] as usize
+            let b = indices[3 * face + 1] as usize
+            let c = indices[3 * face + 2] as usize
+            if a >= points.len || b >= points.len || c >= points.len {
+                return bvhPacketFallbackScalar(points, indices, nodes, order, rays)
+            }
+            let pa = points[a]
+            let pb = points[b]
+            let pc = points[c]
+            for k in 0..4 {
+                let bit = (1u32 << (k as u32)) as u8
+                if (mask & bit) == 0 {
+                    continue
+                }
+                results[k].triangleTests += 1
+                let hit = RayTriangle(rays[k].origin, rays[k].direction, pa, pb, pc)
+                if !hit.valid || hit.t < rays[k].tMin || hit.t > limits[k] {
+                    continue
+                }
+                if results[k].valid && hit.t == limits[k] && face >= results[k].face {
+                    continue
+                }
+                results[k].valid = true
+                results[k].face = face
+                results[k].t = hit.t
+                results[k].weights = hit.weights
+                limits[k] = hit.t
+            }
+        }
+    }
+    return results
 }
