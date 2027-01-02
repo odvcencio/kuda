@@ -62,6 +62,22 @@ Dock 07 advances the water at 120 Hz. When two through six ticks fall between dr
 
 For example, a GPU span of 5 ms followed by 12 ms before the next frame starts leaves room to investigate the browser schedule. Check `scheduledMs` and `deadlines` alongside the GPU times. An average of 120 submissions per second can include late completions.
 
+## Profile a GPU pass
+
+Open the [54-second Dock 07 profile](http://localhost:3131/?dock&story&pprof&varied&seed=413&caustics&gpuBudgetMs=6.5). After the run, select **Save pprof**. From the directory containing the download, run
+
+```sh
+kuda pprof top -n 6 dock-07.pb.gz
+kuda pprof top --cum dock-07.pb.gz
+kuda pprof top --focus "Oil grade" dock-07.pb.gz
+```
+
+The first report ranks passes by total GPU time. The second includes each camera shot. The third isolates the oil close-up. Use the full run for that shot. The six-second sample ends before it starts.
+
+All five scenes support `pprof`. You can also select **Profile GPU** on a timed live result to repeat the run with pass timestamps. The button requires WebGPU timestamp queries and browser gzip support. **Run without profiling** removes the option if capture fails.
+
+**Save JSON** includes `gpuProfile` only for a recorded run. Its `passes` and `gpuNs` match the profile totals. `stacks` counts distinct paths through the profile. `skipped` counts passes that already write their own timestamps. Keep a separate run without `pprof` to measure frame pacing. The pass totals exclude work between passes and profiling itself can affect the frame rate.
+
 ## Water, light and orbital motion
 
 The local preview includes three more scenes. Each link below warms up 60 frames and then measures six seconds at 2560 × 1440.
