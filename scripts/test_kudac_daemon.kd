@@ -159,6 +159,32 @@ func medianMs(mut samples: []mut u64) -> u64 {
     return samples[samples.len / 2] / 1000000u64
 }
 
+func countDirSuffix(dirPath: str, ext: str) -> usize uses /fs:ro {
+    var dents: [65536]u8
+    let r = fs.list(dirPath, dents[..])
+    if r.err != 0 {
+        return 0
+    }
+    var n: usize
+    var p: usize
+    while p < r.val {
+        let width = (dents[p + 16] as usize) + (dents[p + 17] as usize) * 256
+        if width < 20 || width > r.val - p {
+            break
+        }
+        let s = p + 19
+        var e = s
+        while e < p + width && dents[e] != 0u8 {
+            e += 1
+        }
+        if dents[s..e].as_str().ends_with(ext) {
+            n += 1
+        }
+        p += width
+    }
+    return n
+}
+
 func main() ! uses /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     if os.darwin() || os.windows() {
         println("SKIP test_kudac_daemon (Linux only)")
@@ -421,15 +447,23 @@ func main() ! uses /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     let dMirOff2 = path("dmir_off2")
     let dMirOn2 = path("dmir_on2")
     let rOff = envRun(sockEnv, dCacheEnv, "build", "--no-cache", "--mir=off", "-o", refMirOff, path("proj/main.kd"))
+    let rOffTxt = runText()
     let rOn = envRun(sockEnv, dCacheEnv, "build", "--no-cache", "--mir", "-o", refMirOn, path("proj/main.kd"))
+    let rOnTxt = runText()
     var dcArgs1: [9]str = [sockEnv, dCacheEnv, compiler, "build", "--daemon", "--mir=off", "-o", dMirOff1, path("proj/main.kd")]
     var dcArgs2: [9]str = [sockEnv, dCacheEnv, compiler, "build", "--daemon", "--mir", "-o", dMirOn1, path("proj/main.kd")]
     var dcArgs3: [9]str = [sockEnv, dCacheEnv, compiler, "build", "--daemon", "--mir=off", "-o", dMirOff2, path("proj/main.kd")]
     var dcArgs4: [9]str = [sockEnv, dCacheEnv, compiler, "build", "--daemon", "--mir", "-o", dMirOn2, path("proj/main.kd")]
     let do1 = run("/usr/bin/env", dcArgs1[..])
+    let do1Txt = runText()
     let dn1 = run("/usr/bin/env", dcArgs2[..])
+    let dn1Txt = runText()
     let do2 = run("/usr/bin/env", dcArgs3[..])
+    let do2Txt = runText()
     let dn2 = run("/usr/bin/env", dcArgs4[..])
+    let dn2Txt = runText()
+    let binCount = countDirSuffix(dCache, ".bin")
+    let shaCount = countDirSuffix(dCache, ".sha")
     var cacheParityOk = false
     if rOff == 0 && rOn == 0 && do1 == 0 && dn1 == 0 && do2 == 0 && dn2 == 0 {
         let lenRO = readFileAll(refMirOff, bufA[..])
@@ -444,20 +478,42 @@ func main() ! uses /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
         let sumN1 = sha256Hex(bufB[0..lenN1])
         let lenN2 = readFileAll(dMirOn2, bufB[..])
         let sumN2 = sha256Hex(bufB[0..lenN2])
-        cacheParityOk = lenRO == lenO1 && sumRO == sumO1 && lenRO == lenO2 && sumRO == sumO2 && lenRN == lenN1 && sumRN == sumN1 && lenRN == lenN2 && sumRN == sumN2
+        cacheParityOk = binCount == 2 && shaCount == 2 && lenRO == lenO1 && sumRO == sumO1 && lenRO == lenO2 && sumRO == sumO2 && lenRN == lenN1 && sumRN == sumN1 && lenRN == lenN2 && sumRN == sumN2
     }
-    check("build_daemon_cache_key_parity_no_poisoning", cacheParityOk, runText())
-    // Cold CLI hits the cache entry populated by the daemon for --mir.
+    let cacheErr = cat(cat(rOffTxt, rOnTxt), cat(cat(do1Txt, dn1Txt), cat(do2Txt, dn2Txt)))
+    check("build_daemon_cache_key_parity_no_poisoning", cacheParityOk, cacheErr)
+    // Cold CLI hits the cache entry populated by the daemon for --mir (still 2 entries).
     let coldHit = path("cold_hit")
     var chArgs: [8]str = [sockEnv, dCacheEnv, compiler, "build", "--mir", "-o", coldHit, path("proj/main.kd")]
     let chRc = run("/usr/bin/env", chArgs[..])
+    let chTxt = runText()
     var coldHitOk = false
     if chRc == 0 && cacheParityOk {
         let lenRN = readFileAll(refMirOn, bufA[..])
         let lenCH = readFileAll(coldHit, bufB[..])
-        coldHitOk = lenRN == lenCH && sha256Hex(bufA[0..lenRN]) == sha256Hex(bufB[0..lenCH])
+        let binsAfter = countDirSuffix(dCache, ".bin")
+        coldHitOk = binsAfter == 2 && lenRN == lenCH && sha256Hex(bufA[0..lenRN]) == sha256Hex(bufB[0..lenCH])
     }
-    check("build_daemon_shares_cache_with_cold_cli", coldHitOk, runText())
+    check("build_daemon_shares_cache_with_cold_cli", coldHitOk, chTxt)
+    // Verify --time cache hit check reports check=0ms codegen=0ms on repeated daemon build.
+    let timeHit1 = path("time_hit1")
+    let timeHit2 = path("time_hit2")
+    var thArgs1: [9]str = [sockEnv, dCacheEnv, compiler, "build", "--daemon", "--time", "-o", timeHit1, path("proj/main.kd")]
+    var thArgs2: [9]str = [sockEnv, dCacheEnv, compiler, "build", "--daemon", "--time", "-o", timeHit2, path("proj/main.kd")]
+    let th1 = run("/usr/bin/env", thArgs1[..])
+    let th2 = run("/usr/bin/env", thArgs2[..])
+    let th2Txt = runText()
+    check("build_daemon_time_reports_cache_hit", th1 == 0 && th2 == 0 && str.contains(th2Txt, "check=0ms codegen=0ms"), th2Txt)
+    // Verify daemonResetWarmedRuntime() clears stale tokens cleanly on non-default builds.
+    let resetBin = path("reset_uring")
+    var rstArgs: [10]str = [sockEnv, dCacheEnv, compiler, "build", "--daemon", "--no-cache", "--io=uring", "-o", resetBin, path("proj/main.kd")]
+    let rstRc = run("/usr/bin/env", rstArgs[..])
+    let rstExec = if rstRc == 0 {
+        run(resetBin, emptyArgs[..])
+    } else {
+        -1
+    }
+    check("build_daemon_reset_warmed_runtime_uring", rstRc == 0 && rstExec == 0 && str.contains(runText(), "res=37"), runText())
     let cStop = envRun(sockEnv, dCacheEnv, "daemon", "stop", "", "", "", "")
     assert(cStop == 0)
     println("test_kudac_daemon: {}/{} passed", cases - failed, cases)
