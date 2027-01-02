@@ -26,7 +26,7 @@ func expectRejects(promise: browser.Value, label: str) {
 
 func makeMockDevice() -> browser.Value {
     let env = browser.Global()
-    let state = browser.Object.{ textures: [], buffers: [], copies: [], submits: 0, maps: 0, unmaps: 0, failRange: false }
+    let state = browser.Object.{ textures: [], buffers: [], copies: [], submits: 0, maps: 0, unmaps: 0, failRange: false, onMap: null }
     let makeTexture = |desc: browser.Value| {
         state.textures.push(desc)
         return browser.Object.{ desc: desc }
@@ -38,6 +38,9 @@ func makeMockDevice() -> browser.Value {
         buf.mapAsync = |mode: browser.Value| {
             state.maps += 1
             buf.mapped = true
+            if state.onMap {
+                state.onMap()
+            }
             return env.Promise.resolve()
         }
         buf.getMappedRange = |offset: browser.Value, size: browser.Value| {
@@ -169,6 +172,10 @@ func testCameraRig() {
     expect(rig.token == beforeToken + 1 && rig.dirty == true, "reset bumps token")
     // Base shot framing survives operator reset.
     expect(rig.take == "arrival" && rig.lens == 50 && rig.eye[0] == 1, "reset preserves shot framing")
+    // Aliased eye/target swap must snapshot inputs before mutating destinations.
+    sk.frameShot(rig, "reverse", rig.target, rig.eye, 35, 4)
+    expect(rig.eye[0] == 0.5 && rig.eye[1] == 1.2 && rig.eye[2] == -1, "aliased reverse eye")
+    expect(rig.target[0] == 1 && rig.target[1] == 3 && rig.target[2] == 7, "aliased reverse target")
     browser.Await(expectThrows(|| sk.frameShot(rig, "bad", [0, 0, 0], [0, 0, 1], 0, 4), "zero lens rejected"))
 }
 
@@ -193,7 +200,7 @@ func testGpuHelpers() {
         s.frame[66] = sec
         return 68 * 4
     }
-    let image = browser.Object.{ width: 4, height: 2 }
+    let image = browser.Object.{ width: 4, height: 2, format: "rgba8unorm" }
     let context = browser.Object.{ getCurrentTexture: || image }
     let target = browser.Object.{ device: device, context: context, state: state, draw: draw, read: readAligned }
     let pixels = browser.Await(sk.capturePixels(target, 0.5))
@@ -202,21 +209,45 @@ func testGpuHelpers() {
     expect(pixels[16] == 5 && pixels[17] == 31 && pixels[18] == 128 && pixels[19] == 255, "row 1 pixel 0 stripped padding")
     expect(device.state.copies[0].dst.bytesPerRow == 256, "bytesPerRow aligned to 256")
     expect(device.state.maps == 1 && device.state.unmaps == 1 && !readAligned.mapped, "unmapped after capture")
+    // BGRA8 padded path swaps blue/red channels into RGBA8 order.
+    let bgraPadded = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 4, height: 2, format: "bgra8unorm" } }, state: state, draw: draw, read: readAligned }
+    let bgraPixels = browser.Await(sk.capturePixels(bgraPadded, 0.75))
+    expect(bgraPixels[0] == 128 && bgraPixels[1] == 0 && bgraPixels[2] == 0 && bgraPixels[3] == 255, "bgra padded R/B swapped")
+    expect(bgraPixels[16] == 128 && bgraPixels[17] == 31 && bgraPixels[18] == 5 && bgraPixels[19] == 255, "bgra padded row 1 R/B swapped")
+    expect(device.state.maps == 2 && device.state.unmaps == 2 && !readAligned.mapped, "bgra padded unmapped")
     // Verify unmap() still runs if getMappedRange throws after mapAsync succeeds.
     device.state.failRange = true
     browser.Await(expectRejects(sk.capturePixels(target, 1.0), "getMappedRange failure propagates"))
-    expect(device.state.maps == 2 && device.state.unmaps == 2 && !readAligned.mapped, "unmap ran after failure")
+    expect(device.state.maps == 3 && device.state.unmaps == 3 && !readAligned.mapped, "unmap ran after failure")
     device.state.failRange = false
+    // Replacing target.read during mapAsync must still read/unmap the original buffer.
+    let originalRead = sk.createReadbackBuffer(device, 4, 2)
+    let replacementRead = sk.createReadbackBuffer(device, 4, 2)
+    let swapTarget = browser.Object.{ device: device, context: context, state: state, draw: draw, read: originalRead }
+    device.state.onMap = || {
+        swapTarget.read = replacementRead
+    }
+    let swappedPixels = browser.Await(sk.capturePixels(swapTarget, 1.25))
+    device.state.onMap = null
+    expect(swappedPixels.length == 4 * 2 * 4 && !originalRead.mapped && !replacementRead.mapped, "original buffer unmapped after target.read swap")
+    expect(device.state.maps == 4 && device.state.unmaps == 4, "swap readback map/unmap balanced")
+    // Unsupported format rejects before draw or mapping.
+    let badFormat = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 4, height: 2, format: "rgba16float" } }, state: state, draw: draw, read: readAligned }
+    browser.Await(expectRejects(sk.capturePixels(badFormat, 1.0), "unsupported texture format"))
+    expect(device.state.maps == 4 && device.state.unmaps == 4, "no map/unmap on unsupported format")
     // Undersized buffer rejects before mapping or unmapping.
     let tiny = device.createBuffer(browser.Object.{ size: 16, usage: env.GPUBufferUsage.COPY_DST + env.GPUBufferUsage.MAP_READ })
     let badTarget = browser.Object.{ device: device, context: context, state: state, draw: draw, read: tiny }
     browser.Await(expectRejects(sk.capturePixels(badTarget, 1.0), "undersized readback buffer"))
-    expect(device.state.maps == 2 && device.state.unmaps == 2, "no map/unmap on undersized buffer")
-    // Exact aligned path (64x2) returns tightly packed copy without repacking.
-    let alignedTarget = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 64, height: 2 } }, state: state, draw: draw, read: readExact }
+    expect(device.state.maps == 4 && device.state.unmaps == 4, "no map/unmap on undersized buffer")
+    // Exact aligned path (64x2) for both rgba8unorm and bgra8unorm.
+    let alignedTarget = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 64, height: 2, format: "rgba8unorm" } }, state: state, draw: draw, read: readExact }
     let exactPixels = browser.Await(sk.capturePixels(alignedTarget, 1.5))
-    expect(exactPixels.length == 64 * 2 * 4, "exact aligned capture length")
-    expect(device.state.unmaps == 3 && !readExact.mapped, "exact aligned unmapped")
+    expect(exactPixels.length == 64 * 2 * 4 && exactPixels[0] == 0 && exactPixels[2] == 128, "exact aligned rgba capture")
+    let alignedBgra = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 64, height: 2, format: "bgra8unorm" } }, state: state, draw: draw, read: readExact }
+    let exactBgraPixels = browser.Await(sk.capturePixels(alignedBgra, 1.75))
+    expect(exactBgraPixels.length == 64 * 2 * 4 && exactBgraPixels[0] == 128 && exactBgraPixels[2] == 0, "exact aligned bgra R/B swapped")
+    expect(device.state.unmaps == 6 && !readExact.mapped, "exact aligned unmapped")
 }
 
 func testTimingAndCadence() {

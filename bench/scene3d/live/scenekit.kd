@@ -206,13 +206,19 @@ func frameShot(rig: browser.Value, take: str, eye: browser.Value, target: browse
     requireVec3(target, "shot target")
     require(isFinite(lens) && lens > 0, "lens focal length must be finite and positive")
     require(isFinite(stop) && stop > 0, "aperture stop must be finite and positive")
+    let ex = eye[0]
+    let ey = eye[1]
+    let ez = eye[2]
+    let tx = target[0]
+    let ty = target[1]
+    let tz = target[2]
     rig.take = take
-    rig.eye[0] = eye[0]
-    rig.eye[1] = eye[1]
-    rig.eye[2] = eye[2]
-    rig.target[0] = target[0]
-    rig.target[1] = target[1]
-    rig.target[2] = target[2]
+    rig.eye[0] = ex
+    rig.eye[1] = ey
+    rig.eye[2] = ez
+    rig.target[0] = tx
+    rig.target[1] = ty
+    rig.target[2] = tz
     rig.lens = lens
     rig.stop = stop
     rig.dirty = true
@@ -270,44 +276,63 @@ func createReadbackBuffer(device: browser.Value, width: f64, height: f64) -> bro
 }
 
 // Draw target at `seconds`, copy the current swapchain texture into target.read,
-// and return a tightly packed RGBA8 Uint8Array copy. Guarantees unmap() after mapAsync succeeds.
+// and return a tightly packed RGBA8 Uint8Array copy (swapping B/R for BGRA8 formats).
+// Captures target references before awaiting and guarantees unmap() after mapAsync succeeds.
 @export("capturePixels")
 func capturePixels(target: browser.Value, seconds: f64) -> browser.Value {
     let env = browser.Global()
     require(env.Number.isFinite(seconds), "capture time must be finite")
     require(target && target.device && target.context && target.state && target.draw && target.read, "invalid capture target")
     require(env.GPUMapMode, "GPUMapMode is required")
-    require(target.read.mapAsync && target.read.getMappedRange && target.read.unmap, "readback buffer must support mapAsync, getMappedRange and unmap")
     let device = target.device
-    let image = target.context.getCurrentTexture()
-    require(image, "missing current texture")
-    requireDimension(image.width, "capture image width")
-    requireDimension(image.height, "capture image height")
-    let rowBytes = image.width * 4
-    let bytesPerRow = readbackRowStride(image.width)
-    let requiredBytes = bytesPerRow * image.height
-    require(env.Number.isSafeInteger(requiredBytes) && requiredBytes > 0, "capture readback size overflow")
-    require(env.Number.isFinite(target.read.size) && target.read.size >= requiredBytes, "readback buffer is smaller than capture region")
+    let context = target.context
     let state = target.state
-    let bytes = target.draw(state, env.Math.round(seconds * ReadbackStepHz), seconds)
+    let draw = target.draw
+    let read = target.read
+    require(read.mapAsync && read.getMappedRange && read.unmap, "readback buffer must support mapAsync, getMappedRange and unmap")
+    let image = context.getCurrentTexture()
+    require(image, "missing current texture")
+    let width = image.width
+    let height = image.height
+    let format = image.format
+    let isBgra = format == "bgra8unorm" || format == "bgra8unorm-srgb"
+    let isRgba = format == "rgba8unorm" || format == "rgba8unorm-srgb"
+    require(isBgra || isRgba, "unsupported capture texture format")
+    requireDimension(width, "capture image width")
+    requireDimension(height, "capture image height")
+    let rowBytes = width * 4
+    let bytesPerRow = readbackRowStride(width)
+    let requiredBytes = bytesPerRow * height
+    require(env.Number.isSafeInteger(requiredBytes) && requiredBytes > 0, "capture readback size overflow")
+    require(env.Number.isFinite(read.size) && read.size >= requiredBytes, "readback buffer is smaller than capture region")
+    let bytes = draw(state, env.Math.round(seconds * ReadbackStepHz), seconds)
     require(env.Number.isFinite(bytes) && bytes > 0 && state.frame && env.Number.isFinite(state.frame[ReadbackTimeSlot]) && env.Math.abs(state.frame[ReadbackTimeSlot] - seconds) < ReadbackTimeTolerance, "unexpected time or empty frame")
     let enc = device.createCommandEncoder()
-    enc.copyTextureToBuffer(browser.Object.{ texture: image }, browser.Object.{ buffer: target.read, bytesPerRow: bytesPerRow }, [image.width, image.height])
+    enc.copyTextureToBuffer(browser.Object.{ texture: image }, browser.Object.{ buffer: read, bytesPerRow: bytesPerRow }, [width, height])
     device.queue.submit([enc.finish()])
-    browser.Await(target.read.mapAsync(env.GPUMapMode.READ))
-    defer target.read.unmap()
-    let raw = target.read.getMappedRange(0, requiredBytes)
+    browser.Await(read.mapAsync(env.GPUMapMode.READ))
+    defer read.unmap()
+    let raw = read.getMappedRange(0, requiredBytes)
     require(raw && env.Number.isFinite(raw.byteLength) && raw.byteLength >= requiredBytes, "mapped readback range is smaller than capture region")
     let src = browser.New(env.Uint8Array, raw, 0, requiredBytes)
-    if bytesPerRow == rowBytes {
+    if !isBgra && bytesPerRow == rowBytes {
         return src.slice()
     }
-    let packedBytes = rowBytes * image.height
+    let packedBytes = rowBytes * height
     require(env.Number.isSafeInteger(packedBytes) && packedBytes > 0, "packed pixel buffer overflow")
     let packed = browser.New(env.Uint8Array, packedBytes)
-    for y in 0..image.height {
+    for y in 0..height {
         let srcStart = y * bytesPerRow
-        packed.set(src.subarray(srcStart, srcStart + rowBytes), y * rowBytes)
+        let dstStart = y * rowBytes
+        packed.set(src.subarray(srcStart, srcStart + rowBytes), dstStart)
+        if isBgra {
+            for x in 0..width {
+                let p = dstStart + x * 4
+                let blue = packed[p]
+                packed[p] = packed[p + 2]
+                packed[p + 2] = blue
+            }
+        }
     }
     return packed
 }
