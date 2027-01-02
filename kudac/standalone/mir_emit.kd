@@ -313,24 +313,120 @@ func mirTestZero(r: usize) uses /io/stderr:wo, /io/stdout:wo {
 }
 
 func mirFpChoose(i: usize) uses /io/stderr:wo, /io/stdout:wo {
+    let ty = insts[i].ty
     let c = insts[i].c
+    let a = insts[i].a
+    let b = insts[i].b
+    if mirFused[c] && insts[c].op == MFcmp {
+        let rel = insts[c].s
+        let isMin = (insts[c].a == a && rel == CmpUlt) || (insts[c].a == b && rel == CmpUgt)
+        if arm64 {
+            var sz: usize
+            if ty == F64 {
+                sz = 1 << 22
+            }
+            let rA = mirFpRegOf(a, 0)
+            let rB = mirFpRegOf(b, 1)
+            let dst = mirFpGoal(i)
+            var rCmpL = rA
+            var rCmpR = rB
+            if insts[c].a != a {
+                rCmpL = rB
+                rCmpR = rA
+            }
+            var cond: usize = 12 // gt
+            if rel == CmpUlt {
+                cond = 4 // mi
+            }
+            arm(0x1e202000 | sz | (rCmpR << 16) | (rCmpL << 5)) // fcmp
+            arm(0x1e200c00 | sz | (rB << 16) | (cond << 12) | (rA << 5) | dst) // fcsel
+            mirFpDone(i, dst)
+            return
+        }
+        var op2: usize = 0x5f // maxss/maxsd
+        if isMin {
+            op2 = 0x5d // minss/minsd
+        }
+        var dst = mirFpGoal(i)
+        let rhs = mirFpRegOf(b, 1)
+        if cpuAvx2 && vectors {
+            let lhs = mirFpRegOf(a, 0)
+            let prefix = if ty == F32 {
+                2usize // F3
+            } else {
+                3usize // F2
+            }
+            mirVexReg(1, prefix, op2, dst, lhs, rhs)
+            mirFpDone(i, dst)
+            return
+        }
+        var pfx: usize = 0xf2
+        if ty == F32 {
+            pfx = 0xf3
+        }
+        if rhs == dst {
+            dst = 0
+        }
+        mirFpFetch(dst, a)
+        mirXmmReg(pfx, 0x0f, op2, dst, rhs)
+        mirFpDone(i, dst)
+        return
+    }
+    if arm64 {
+        var sz: usize
+        if ty == F64 {
+            sz = 1 << 22
+        }
+        // Fetch FP operands before setting NZCV flags so loads never disturb them.
+        let rA = mirFpRegOf(a, 0)
+        let rB = mirFpRegOf(b, 1)
+        var cc: usize = 5
+        if mirFused[c] {
+            cc = mirFlags(c)
+        } else {
+            mirTestZero(mirRegister(c, 0))
+        }
+        let dst = mirFpGoal(i)
+        arm(0x1e200c00 | sz | (rB << 16) | (armCond(cc) << 12) | (rA << 5) | dst) // fcsel
+        mirFpDone(i, dst)
+        return
+    }
     var cc: usize = 5
     if mirFused[c] {
         cc = mirFlags(c)
     } else {
         mirTestZero(mirRegister(c, 0))
     }
-    let a = insts[i].a
-    let b = insts[i].b
-    mirFetch(1, b)
-    mirFetch(0, a)
-    if arm64 {
-        mirArmThree(0x9a800000 | (armCond(cc) << 12), 0, 0, 1)
-    } else {
-        registers(0x0f40 + cc, 1, 0, true)
-        move(0, 1, U64)
+    // Build a 0 / all-ones mask in xmm2 from flags before fetching FP operands.
+    byte(0x0f)
+    byte(0x90 + cc)
+    byte(0xc0) // setcc al
+    raw(b"\x0f\xb6\xc0") // movzx eax, al
+    raw(b"\x48\xf7\xd8") // neg rax
+    if cpuAvx2 && vectors {
+        raw(b"\xc4\xe1\xf9\x6e\xd0") // vmovq xmm2, rax
+        let rA = mirFpRegOf(a, 0)
+        let rB = mirFpRegOf(b, 1)
+        let dst = mirFpGoal(i)
+        var blendOp: usize = 0x4b // vblendvpd
+        if ty == F32 {
+            blendOp = 0x4a // vblendvps
+        }
+        mirVex(3, 1, dst, rB, rA >= 8, false)
+        byte(blendOp)
+        byte(0xc0 | ((dst & 7) << 3) | (rA & 7))
+        byte(0x20) // mask in xmm2
+        mirFpDone(i, dst)
+        return
     }
-    mirDone1(i, 0)
+    raw(b"\x66\x48\x0f\x6e\xd0") // movq xmm2, rax
+    let rA = mirFpRegOf(a, 0)
+    let rB = mirFpRegOf(b, 1)
+    mirFpCopy(0, rA, ty)
+    mirXmmReg(0, 0x0f, 0x54, 0, 2) // andps xmm0, xmm2
+    mirXmmReg(0, 0x0f, 0x55, 2, rB) // andnps xmm2, rB
+    mirXmmReg(0, 0x0f, 0x56, 0, 2) // orps xmm0, xmm2
+    mirFpDone(i, 0)
 }
 
 func mirFloat(i: usize) uses /io/stderr:wo, /io/stdout:wo {
@@ -771,6 +867,12 @@ func mirOne(i: usize, next: usize) uses /io/stderr:wo, /io/stdout:wo {
             mirXmmReg(prefix, 0x0f, 0x51, dst, src) // sqrtss or sqrtsd
         }
         mirFpDone(i, dst)
+    } else if op == MFma {
+        if arm64 {
+            mirArmFma(i)
+        } else {
+            mirAmd64Fma(i)
+        }
     } else if op == MNeg || op == MNot {
         if op == MNeg && floating(insts[i].ty) {
             if arm64 {
@@ -798,7 +900,7 @@ func mirOne(i: usize, next: usize) uses /io/stderr:wo, /io/stdout:wo {
         }
         mirDone1(i, to)
     } else if op == MPick {
-        if floating(insts[i].ty) && (mirFpReg[i] != 0 || mirFpReg[insts[i].a] != 0 || mirFpReg[insts[i].b] != 0) {
+        if floating(insts[i].ty) && (mirFpReg[i] != 0 || mirFpReg[insts[i].a] != 0 || mirFpReg[insts[i].b] != 0 || (mirFused[insts[i].c] && insts[insts[i].c].op == MFcmp)) {
             mirFpChoose(i)
         } else if arm64 {
             mirArmChoose(i)

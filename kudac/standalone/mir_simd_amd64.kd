@@ -164,17 +164,21 @@ func mirSimdMoveOut(i: usize) uses /io/stderr:wo, /io/stdout:wo {
 // Elementwise vector loop via 256-bit AVX2 (when cpuAvx2) + 128-bit SSE2 +
 // scalar tail, with runtime aliasing guard. Tags:
 // 1..3 = i32/u32 (+, -, *), 4..6 = f32 (+, -, *), 7..9 = f64 (+, -, *),
-// 10..12 = i32/u32 (&, |, ^), 13..17 = i64/u64 (+, -, &, |, ^).
+// 10..12 = i32/u32 (&, |, ^), 13..17 = i64/u64 (+, -, &, |, ^),
+// 18..19 = f32/f64 (/), 20..23 = f32/f64 (min, max), 24..25 = f32/f64 axpy.
 func mirSimdVecOut(i: usize) uses /io/stderr:wo, /io/stdout:wo {
     let tag = insts[i].s
     let bytes = insts[i].n
+    let isAxpy = tag == VecF32Axpy || tag == VecF64Axpy
     mirMoves = 0
     mirAddMove(mirWhere(insts[i].a), 7) // rdi = dst
     mirAddMove(mirWhere(insts[i].b), 6) // rsi = srcA
     mirAddMove(mirWhere(insts[i].c), 2) // rdx = count
     mirShuffle()
-    // movq rax, xmm2 (srcB)
-    raw(b"\x66\x48\x0f\x7e\xd0")
+    if !isAxpy {
+        // movq rax, xmm2 (srcB)
+        raw(b"\x66\x48\x0f\x7e\xd0")
+    }
     // test rdx, rdx; je done
     raw(b"\x48\x85\xd2")
     let done0 = jump(4)
@@ -186,13 +190,87 @@ func mirSimdVecOut(i: usize) uses /io/stderr:wo, /io/stdout:wo {
     raw(b"\x48\x89\xf9\x48\x29\xf1\x48\x39\xd1")
     let scalarA = jump(2)
     here(okA)
+    if isAxpy {
+        var doneAvx: usize
+        if cpuAvx2 {
+            if tag == VecF32Axpy {
+                raw(b"\xc4\xe2\x7d\x18\xd2") // vbroadcastss ymm2, xmm2
+            } else {
+                raw(b"\xc4\xe2\x7d\x19\xd2") // vbroadcastsd ymm2, xmm2
+            }
+            raw(b"\x48\x83\xea\x20")
+            let tail32 = jump(2)
+            let loop32 = pc
+            raw(b"\xc5\xfc\x10\x06") // vmovups ymm0, [rsi]
+            raw(b"\xc5\xfc\x10\x0f") // vmovups ymm1, [rdi]
+            if cpuFma && fastMath {
+                if tag == VecF32Axpy {
+                    raw(b"\xc4\xe2\x7d\xb8\xca") // vfmadd231ps ymm1, ymm0, ymm2
+                } else {
+                    raw(b"\xc4\xe2\xfd\xb8\xca") // vfmadd231pd ymm1, ymm0, ymm2
+                }
+                raw(b"\xc5\xfc\x11\x0f") // vmovups [rdi], ymm1
+            } else {
+                if tag == VecF32Axpy {
+                    raw(b"\xc5\xfc\x59\xc2\xc5\xf4\x58\xc0") // vmulps ymm0, ymm0, ymm2; vaddps ymm0, ymm1, ymm0
+                } else {
+                    raw(b"\xc5\xfd\x59\xc2\xc5\xf5\x58\xc0") // vmulpd ymm0, ymm0, ymm2; vaddpd ymm0, ymm1, ymm0
+                }
+                raw(b"\xc5\xfc\x11\x07") // vmovups [rdi], ymm0
+            }
+            raw(b"\x48\x83\xc6\x20\x48\x83\xc7\x20\x48\x83\xea\x20")
+            fix(jump(3), loop32)
+            here(tail32)
+            raw(b"\xc5\xf8\x77\x48\x83\xc2\x20") // vzeroupper; add rdx, 32
+            doneAvx = jump(4)
+        }
+        // 16-byte SSE2 loop (xmm2 low lane still holds scalar s after vzeroupper).
+        if tag == VecF32Axpy {
+            raw(b"\x0f\xc6\xd2\x00") // shufps xmm2, xmm2, 0
+        } else {
+            raw(b"\x66\x0f\x14\xd2") // unpcklpd xmm2, xmm2
+        }
+        raw(b"\x48\x83\xea\x10")
+        let tail16 = jump(2)
+        let loop16 = pc
+        raw(b"\x0f\x10\x06\x0f\x10\x0f") // movups xmm0, [rsi]; movups xmm1, [rdi]
+        if tag == VecF32Axpy {
+            raw(b"\x0f\x59\xc2\x0f\x58\xc8") // mulps xmm0, xmm2; addps xmm1, xmm0
+        } else {
+            raw(b"\x66\x0f\x59\xc2\x66\x0f\x58\xc8") // mulpd xmm0, xmm2; addpd xmm1, xmm0
+        }
+        raw(b"\x0f\x11\x0f\x48\x83\xc6\x10\x48\x83\xc7\x10\x48\x83\xea\x10")
+        fix(jump(3), loop16)
+        here(tail16)
+        raw(b"\x48\x83\xc2\x10")
+        let done1 = jump(4)
+        here(scalarA)
+        let sc = pc
+        if tag == VecF32Axpy {
+            // movss xmm0, [rsi]; mulss xmm0, xmm2; movss xmm1, [rdi]; addss xmm1, xmm0; movss [rdi], xmm1
+            raw(b"\xf3\x0f\x10\x06\xf3\x0f\x59\xc2\xf3\x0f\x10\x0f\xf3\x0f\x58\xc8\xf3\x0f\x11\x0f")
+        } else {
+            // movsd xmm0, [rsi]; mulsd xmm0, xmm2; movsd xmm1, [rdi]; addsd xmm1, xmm0; movsd [rdi], xmm1
+            raw(b"\xf2\x0f\x10\x06\xf2\x0f\x59\xc2\xf2\x0f\x10\x0f\xf2\x0f\x58\xc8\xf2\x0f\x11\x0f")
+        }
+        arith(0, 6, constant(bytes), true)
+        arith(0, 7, constant(bytes), true)
+        arith(5, 2, constant(bytes), true)
+        fix(jump(5), sc)
+        here(done0)
+        if doneAvx != 0 {
+            here(doneAvx)
+        }
+        here(done1)
+        return
+    }
     // Aliasing guard: if (dst > srcB && dst - srcB < totalBytes) -> scalar
     raw(b"\x48\x39\xc7")
     let okB = jump(6)
     raw(b"\x48\x89\xf9\x48\x29\xc1\x48\x39\xd1")
     let scalarB = jump(2)
     here(okB)
-    let isFloat = tag >= VecF32Add && tag <= VecF64Mul
+    let isFloat = tag >= VecF32Add && tag <= VecF64Mul || tag >= VecF32Div
     var doneAvx: usize
     if cpuAvx2 {
         // sub rdx, 32; jb tail32
@@ -213,9 +291,15 @@ func mirSimdVecOut(i: usize) uses /io/stderr:wo, /io/stdout:wo {
             VecF32Add => raw(b"\xc5\xfc\x58\xc1"), // vaddps ymm0, ymm0, ymm1
             VecF32Sub => raw(b"\xc5\xfc\x5c\xc1"), // vsubps ymm0, ymm0, ymm1
             VecF32Mul => raw(b"\xc5\xfc\x59\xc1"), // vmulps ymm0, ymm0, ymm1
+            VecF32Div => raw(b"\xc5\xfc\x5e\xc1"), // vdivps ymm0, ymm0, ymm1
+            VecF32Min => raw(b"\xc5\xfc\x5d\xc1"), // vminps ymm0, ymm0, ymm1
+            VecF32Max => raw(b"\xc5\xfc\x5f\xc1"), // vmaxps ymm0, ymm0, ymm1
             VecF64Add => raw(b"\xc5\xfd\x58\xc1"), // vaddpd ymm0, ymm0, ymm1
             VecF64Sub => raw(b"\xc5\xfd\x5c\xc1"), // vsubpd ymm0, ymm0, ymm1
             VecF64Mul => raw(b"\xc5\xfd\x59\xc1"), // vmulpd ymm0, ymm0, ymm1
+            VecF64Div => raw(b"\xc5\xfd\x5e\xc1"), // vdivpd ymm0, ymm0, ymm1
+            VecF64Min => raw(b"\xc5\xfd\x5d\xc1"), // vminpd ymm0, ymm0, ymm1
+            VecF64Max => raw(b"\xc5\xfd\x5f\xc1"), // vmaxpd ymm0, ymm0, ymm1
             VecI32And => raw(b"\xc5\xfd\xdb\xc1"), // vpand ymm0, ymm0, ymm1
             VecI64And => raw(b"\xc5\xfd\xdb\xc1"), // vpand ymm0, ymm0, ymm1
             VecI32Or => raw(b"\xc5\xfd\xeb\xc1"), // vpor ymm0, ymm0, ymm1
@@ -261,9 +345,15 @@ func mirSimdVecOut(i: usize) uses /io/stderr:wo, /io/stdout:wo {
         VecF32Add => raw(b"\x0f\x58\xc1"), // addps xmm0, xmm1
         VecF32Sub => raw(b"\x0f\x5c\xc1"), // subps xmm0, xmm1
         VecF32Mul => raw(b"\x0f\x59\xc1"), // mulps xmm0, xmm1
+        VecF32Div => raw(b"\x0f\x5e\xc1"), // divps xmm0, xmm1
+        VecF32Min => raw(b"\x0f\x5d\xc1"), // minps xmm0, xmm1
+        VecF32Max => raw(b"\x0f\x5f\xc1"), // maxps xmm0, xmm1
         VecF64Add => raw(b"\x66\x0f\x58\xc1"), // addpd xmm0, xmm1
         VecF64Sub => raw(b"\x66\x0f\x5c\xc1"), // subpd xmm0, xmm1
         VecF64Mul => raw(b"\x66\x0f\x59\xc1"), // mulpd xmm0, xmm1
+        VecF64Div => raw(b"\x66\x0f\x5e\xc1"), // divpd xmm0, xmm1
+        VecF64Min => raw(b"\x66\x0f\x5d\xc1"), // minpd xmm0, xmm1
+        VecF64Max => raw(b"\x66\x0f\x5f\xc1"), // maxpd xmm0, xmm1
         VecI32And => raw(b"\x66\x0f\xdb\xc1"), // pand xmm0, xmm1
         VecI64And => raw(b"\x66\x0f\xdb\xc1"), // pand xmm0, xmm1
         VecI32Or => raw(b"\x66\x0f\xeb\xc1"), // por xmm0, xmm1
@@ -293,19 +383,25 @@ func mirSimdVecOut(i: usize) uses /io/stderr:wo, /io/stdout:wo {
             _ => raw(b"\x33\x08"), // xor ecx, [rax]
         }
         raw(b"\x89\x0f") // mov [rdi], ecx
-    } else if tag <= VecF32Mul {
+    } else if tag <= VecF32Mul || tag == VecF32Div || tag == VecF32Min || tag == VecF32Max {
         raw(b"\xf3\x0f\x10\x06") // movss xmm0, [rsi]
         match tag {
             VecF32Add => raw(b"\xf3\x0f\x58\x00"), // addss xmm0, [rax]
             VecF32Sub => raw(b"\xf3\x0f\x5c\x00"), // subss xmm0, [rax]
+            VecF32Div => raw(b"\xf3\x0f\x5e\x00"), // divss xmm0, [rax]
+            VecF32Min => raw(b"\xf3\x0f\x5d\x00"), // minss xmm0, [rax]
+            VecF32Max => raw(b"\xf3\x0f\x5f\x00"), // maxss xmm0, [rax]
             _ => raw(b"\xf3\x0f\x59\x00"), // mulss xmm0, [rax]
         }
         raw(b"\xf3\x0f\x11\x07") // movss [rdi], xmm0
-    } else if tag <= VecF64Mul {
+    } else if tag <= VecF64Mul || tag == VecF64Div || tag == VecF64Min || tag == VecF64Max {
         raw(b"\xf2\x0f\x10\x06") // movsd xmm0, [rsi]
         match tag {
             VecF64Add => raw(b"\xf2\x0f\x58\x00"), // addsd xmm0, [rax]
             VecF64Sub => raw(b"\xf2\x0f\x5c\x00"), // subsd xmm0, [rax]
+            VecF64Div => raw(b"\xf2\x0f\x5e\x00"), // divsd xmm0, [rax]
+            VecF64Min => raw(b"\xf2\x0f\x5d\x00"), // minsd xmm0, [rax]
+            VecF64Max => raw(b"\xf2\x0f\x5f\x00"), // maxsd xmm0, [rax]
             _ => raw(b"\xf2\x0f\x59\x00"), // mulsd xmm0, [rax]
         }
         raw(b"\xf2\x0f\x11\x07") // movsd [rdi], xmm0
